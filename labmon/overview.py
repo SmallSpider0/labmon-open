@@ -1088,6 +1088,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             for j in ln.get("jobs") or []:
                 if j.get("run") and j.get("t1") is not None:
                     plan_run_t1[(ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))] = j["t1"]
+        has_live_running = isinstance(st.get("running"), list)
         live_running = st.get("running") or []
         seen_run: set[tuple] = set()
         now = st.get("t") or time.time()
@@ -1109,10 +1110,13 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
             if pt1 is not None and pt1 > t0:
                 t1 = pt1
             else:
+                prog_eta = (j.get("prog") or {}).get("eta_ts")
                 eta = j.get("eta")
                 jt1 = j.get("t1")
                 dur = j.get("dur") if j.get("dur") is not None else j.get("est_min")
-                if eta is not None and eta > t0:
+                if prog_eta is not None and prog_eta > t0:
+                    t1 = prog_eta
+                elif eta is not None and eta > t0:
                     t1 = eta
                 elif jt1 is not None and jt1 > t0:
                     t1 = jt1
@@ -1120,6 +1124,8 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                     t1 = t0 + dur * 60
                 else:
                     t1 = max(now, t0 + 60)
+            if t1 < now:
+                t1 = max(now, t0 + 60)
             rows.append({"p": j.get("project"), "n": j["name"], "lane": names.get((h["id"], j.get("root"), j.get("queue"))),
                          "t0": t0, "t1": t1, "g": g, "st": "run"})
         for ln in plan_lanes:
@@ -1130,7 +1136,7 @@ def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str |
                 key = (ln.get("project"), ln.get("root"), ln.get("queue"), j.get("name"))
                 if key in seen_run:
                     continue
-                if j.get("run") and live_running:
+                if j.get("run") and has_live_running:
                     continue
                 if not j.get("t1"):
                     continue

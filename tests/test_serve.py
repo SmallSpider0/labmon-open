@@ -2642,9 +2642,11 @@ class StateFilesTest(unittest.TestCase):
                     {"project": "b", "root": "/o", "queue": "q.txt", "name": "no_est_new", "gpus": [1], "t0": 990},
                     # 4. 与 plan 同时存在的在跑任务：复用 plan.t1 且只输出 1 条
                     {"project": "a", "root": "/r", "queue": "q.txt", "name": "both_run", "gpus": ["G0"], "t0": 900, "eta": 1200},
-                    # 5. 纯 CPU 实时在跑任务（测试 include_cpu 与 skip）
-                    {"project": "b", "root": "/o", "queue": "q.txt", "name": "live_cpu", "gpus": [], "t0": 960, "eta": 1100},
-                    # 6. 占位任务不展示
+                    # 5. 纯 CPU 实时在跑任务（测试 prog.eta_ts 优先于 eta，以及 include_cpu 与 skip）
+                    {"project": "b", "root": "/o", "queue": "q.txt", "name": "live_cpu", "gpus": [], "t0": 960, "prog": {"eta_ts": 1250}, "eta": 1100},
+                    # 6. 超估时在跑任务（t0 + est_min*60 < status.t）：兜底 t1 >= now
+                    {"project": "b", "root": "/o", "queue": "q.txt", "name": "overrun_est", "gpus": ["G0"], "t0": 600, "est_min": 2},
+                    # 7. 占位任务不展示
                     {"project": "b", "root": "/o", "queue": "q.txt", "name": "hold_live", "gpus": ["G0"], "t0": 900, "hold": True},
                 ],
                 "plan": {
@@ -2678,14 +2680,32 @@ class StateFilesTest(unittest.TestCase):
                 ("a", "no_est_old", "车道 A", 800, 1000, [1], "run"),
                 ("b", "no_est_new", "车道 B", 990, 1050, [1], "run"),
                 ("a", "both_run", "车道 A", 900, 1500, [0], "run"),
-                ("b", "live_cpu", "车道 B", 960, 1100, [], "run"),
+                ("b", "live_cpu", "车道 B", 960, 1250, [], "run"),
+                ("b", "overrun_est", "车道 B", 600, 1000, [0], "run"),
                 ("a", "queued_next", "车道 A", 1500, 1800, [0], "plan"),
                 ("b", "b_queued", "车道 B", 1100, 1300, [1], "plan"),
             ],
         )
         # skip="a" 默认不带纯 CPU；传 cpu=True 时带上纯 CPU，且均过滤掉 a 与占位任务
-        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a")["h"]], ["no_est_new", "b_queued"])
-        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a", cpu=True)["h"]], ["no_est_new", "live_cpu", "b_queued"])
+        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a")["h"]], ["no_est_new", "overrun_est", "b_queued"])
+        self.assertEqual([r["n"] for r in O.occupancy(hosts, projects, 0, skip="a", cpu=True)["h"]], ["no_est_new", "live_cpu", "overrun_est", "b_queued"])
+        # running 为显式空列表 []（最后一个任务刚结束而 plan 尚未重算）时，过滤 plan 残留的 run: True 僵尸条，仅保留排队条目
+        empty_run_hosts = [{
+            "id": "h",
+            "status": {
+                "t": 1000,
+                "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                "running": [],
+                "plan": {"lanes": [{"root": "/r", "queue": "q.txt", "project": "a", "jobs": [
+                    {"name": "zombie_run", "t0": 800, "t1": 1200, "gpus": [0], "run": True},
+                    {"name": "still_queued", "t0": 1200, "t1": 1500, "gpus": [0]},
+                ]}]},
+            },
+        }]
+        self.assertEqual(
+            [(r["n"], r["st"]) for r in O.occupancy(empty_run_hosts, projects, 0)["h"]],
+            [("still_queued", "plan")],
+        )
 
     def test_proj_events_includes_other_cpu_and_excludes_other_member_auto(self):
         # #244：项目页 events.json 的 occ 包含同机其他项目纯 CPU 任务（与 GPU 任务对称），并排除他人 member_auto 主机的实时占用
