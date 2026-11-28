@@ -67,16 +67,27 @@ def check_queue_path(root: str, jobs: str) -> tuple[str, str]:
     return nr, nj
 
 
-def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = None, *, home: str | None = None) -> None:
-    """全机/同共享域跨项目互斥校验：同一规整 (root, jobs) 只允许归属一个项目，冲突抛 409。"""
+def check_cross_project(root: str, jobs: str, project: str, snap: dict | None = None, *,
+                        home: str | None = None, host: str | None = None, standalone: bool = False) -> None:
+    """跨项目互斥校验：同一文件系统作用域内同一规整 (root, jobs) 只允许归属一个项目，冲突抛 409。
+    - 独立主机（standalone=True）：文件系统不共享，仅比对同一 host；
+    - 共享盘主机（给了 home）：仅比对同一 worker_home（跳过独立主机与其他共享盘域）。"""
     nr, nj = check_queue_path(root, jobs)
     snap = snapshot() if snap is None else snap
     wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
     others: list[str] = []
     for x in (snap or {}).get("regs") or []:
-        xh = x.get("home")
-        if wh_norm and isinstance(xh, str) and xh and xh.rstrip("/") != wh_norm:
-            continue
+        xh = str(x.get("host") or "")
+        x_sa = bool(x.get("standalone"))
+        if standalone:
+            if host and xh != str(host):
+                continue
+        elif wh_norm:
+            if x_sa:
+                continue
+            xhome = x.get("home")
+            if isinstance(xhome, str) and xhome and xhome.rstrip("/") != wh_norm:
+                continue
         for q in x.get("queues") or []:
             if WP.same_list(q, nr, nj):
                 qp = q.get("project")
@@ -277,7 +288,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
             if qp == project:
                 matches.append({
                     "host": xh, "root": str(qr), "jobs": str(qj), "project": project,
-                    "pool": _reg_pool_id(q), "home": xhome,
+                    "pool": _reg_pool_id(q), "home": xhome, "standalone": bool(x.get("standalone")),
                     "is_pool": bool(WP.is_pool_id(xh) or _reg_pool_id(q)),
                 })
             elif qp:
@@ -304,7 +315,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     chosen = next(iter(uniq.values()))
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
-    check_cross_project(nr, nj, project, snap, home=chosen["home"])
+    check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else None)
     check_user_root_fence(who, nr, eff_pool)
     return chosen
@@ -319,11 +330,6 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str) -> set[str]:
             if j.get("name") and WP.same_list({"root": j.get("root"), "jobs": j.get("queue")}, root, jobs):
                 out.add(str(j["name"]))
     return out
-
-
-def _snap_done_keys(snap: dict | None, project: str) -> set[str]:
-    """从全局快照的各主机状态（plan/running）辅助推断：仅作补充，主要依赖远端状态目录 .done。"""
-    return set()
 
 
 def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None) -> dict:

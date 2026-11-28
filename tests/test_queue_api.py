@@ -110,12 +110,27 @@ class QueueValidationTest(unittest.TestCase):
                     QCTL.check_queue_path(bad_r, bad_j)
                 self.assertEqual(cm.exception.code, 400)
 
-        snap = {"regs": [{"host": "h1", "home": "/data/labmon", "queues": [
-            {"root": "/data/p1", "jobs": "jobs.txt", "project": "p1"},
-        ]}]}
-        QCTL.check_cross_project("/data/p1", "jobs.txt", "p1", snap)
+        snap = {"regs": [
+            {"host": "h1", "home": "/data1/labmon", "queues": [
+                {"root": "/workspace", "jobs": "jobs.txt", "project": "p1"},
+            ]},
+            {"host": "ext1", "home": "/ext1/labmon", "standalone": True, "queues": [
+                {"root": "/workspace", "jobs": "jobs.txt", "project": "p3"},
+            ]},
+        ]}
+        # 同共享盘同项目允许
+        QCTL.check_cross_project("/workspace", "jobs.txt", "p1", snap, home="/data1/labmon", host="h2")
+        # 同共享盘不同项目拦 409
         with self.assertRaises(QCTL.QueueError) as cm:
-            QCTL.check_cross_project("/data/p1", "./jobs.txt", "p2", snap)
+            QCTL.check_cross_project("/workspace", "./jobs.txt", "p2", snap, home="/data1/labmon", host="h2")
+        self.assertEqual(cm.exception.code, 409)
+        # 不同共享盘（不同 worker_home）同名路径允许不同项目登记
+        QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, home="/data2/labmon", host="h3")
+        # 不同独立主机同名路径允许不同项目登记
+        QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, home="/ext2/labmon", host="ext2", standalone=True)
+        # 同一独立主机不同项目拦 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.check_cross_project("/workspace", "jobs.txt", "p2", snap, home="/ext1/labmon", host="ext1", standalone=True)
         self.assertEqual(cm.exception.code, 409)
 
     def test_worker_cli_add_blocks_cross_project(self):
@@ -323,6 +338,10 @@ class QueueOpsAndServerTest(unittest.TestCase):
         # 越界目录拦截 403
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.check_user_root_fence(amy, str(self.pa_out), pool_cfg)
+        self.assertEqual(cm.exception.code, 403)
+        # 相似前缀绕过（.../users/amy2/pa 不能匹配 .../users/amy）同样拦 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.check_user_root_fence(amy, str(self.base / "shared" / "users" / "amy2" / "pa"), pool_cfg)
         self.assertEqual(cm.exception.code, 403)
         # 管理员不受普通用户前缀限制
         QCTL.check_user_root_fence(boss, str(self.pa_out), pool_cfg)
