@@ -33,7 +33,7 @@ from .fleet import worker_fresh
 from .health import link_step
 from .state import load_json, load_rows, save_json, snapshot, usage_file, usage_hosts, write_atomic
 from .worker.pure import IDLE_REG_S, OVER_FRAC, OVER_MIN_S, is_hold, list_path, overrun_left  # noqa: F401 — 与 worker 共用唯一实现
-from .worker.queue import hints as job_hints  # noqa: F401 — 清单行资源提示唯一实现
+from .worker.queue import hints as job_hints  # 清单行资源提示唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
