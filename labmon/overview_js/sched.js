@@ -838,10 +838,10 @@ const goRenew = (x, primary = false) => !x ? "" : opPop("renew", x,
   () => `<button class="btn pri${FRISKY(x) ? " dz" : ""}" data-fop="renew1" data-id="${esc(x.id)}" ${FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>${FBUSY(x) ? "中断并续租" : "续租"}</button>`);
 // 续租一台的确认（分层见 riskSay）：自用主机补不了的本地文件也进结论，明细（lossNote）与管整台主机的项目折在「细节」里
 function renewAsk(x) {
-  const h = x.mine ? D.hosts.find(e => e.id === x.id) : null, fatal = (h?.status?.local?.jobs || []).filter(r => !r.heal);
+  const br = rpBorrowed(x), h = (x.mine || br) ? D.hosts.find(e => e.id === x.id) : null, fatal = (h?.status?.local?.jobs || []).filter(r => !r.heal);
   return `<div class="rk-say"><b>续租${myFleetHost(x) ? "" : " " + esc(x.holder)}</b>：${esc(riskSay(x, fatal.length ? [`丢掉 ${fatal.length} 格待跑任务要的本地文件`] : []))}</div>`
     + riskNeed(x, "续租", "data-pack", POP.ack)
-    + riskMore(`<div>停旧作业 → 提交新作业、等运行 → ${x.mine ? "等 ssh、拉起 worker（ssh 断开约 2 分钟）" : "ssh 上去开保活"}。开始前会再${x.mine ? "看" : "探"}一次，在跑而这里没确认的就不动。</div>`
+    + riskMore(`<div>停旧作业 → 提交新作业、等运行 → ${x.mine || br ? "等 ssh、拉起 worker（ssh 断开约 2 分钟）" : "ssh 上去开保活"}。${br ? "续租后保持借用状态不归还。" : ""}开始前会再${x.mine || br ? "看" : "探"}一次，在跑而这里没确认的就不动。</div>`
       + renewWarn(x, {local: false, risk: false}).map(t => `<div class="pop-w">${esc(t)}</div>`).join("") + (h ? affects(h) + lossNote(h) : ""));
 }
 // 自用主机的续租按钮（概况条）：预备续租 ↔ 取消预备原地换，续租；续租完保持不放行时只有「恢复放行」。
@@ -867,12 +867,13 @@ function renewBtns(h) {
 }
 // 续租卡：只在续租进行中、停下了、在面板里输验证码时出现（进度与「继续」）；按钮都在概况条里
 function renewCard(h) {
-  if (!h.platform || (h.platform_kind && h.platform_kind !== "scm")) return "";
+  const lent = h.borrow && !h.borrow.swap && LIVE && srvById(h.id);
+  if ((!h.platform && !lent) || (h.platform_kind && h.platform_kind !== "scm")) return "";
   const run = renewOp(h.id), P = fPanel(srvById(h.id) || {id: h.id});
   if (!P.h) return "";
   const lease = h.lease_end ? `${ts(h.lease_end)} 到期（${leaseRem(h.lease_end)}）` : "租期未知";
   const k = P.h.lastIndexOf('<div class="rn">'), go = `<button class="btn pri" data-fop="ka" data-id="${esc(h.id)}" ${tip("只等 ssh、拉起 worker，不碰平台")}>${icon("renew")}继续</button>`;
-  const body = run?.error && run.servers?.[h.id]?.up && k >= 0 ? P.h.slice(0, k + 16) + go + P.h.slice(k + 16) : P.h;     // 「继续」放在「知道了」前面
+  const body = !lent && run?.error && run.servers?.[h.id]?.up && k >= 0 ? P.h.slice(0, k + 16) + go + P.h.slice(k + 16) : P.h;     // 「继续」放在「知道了」前面
   return `<div class="card"><div class="chd"><b style="display:inline-flex;align-items:center;gap:6px">${icon("cloud")}平台续租</b><span class="sm mut">${lease}</span></div>${body}</div>`;
 }
 async function renewAct(act, id) {               // 预备续租、取消预备（续租本身走组内操作）

@@ -351,18 +351,17 @@ function renewWarn(x, {local = true, risk = true} = {}) {
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}
 const rpList = () => [...D.fleet.servers, ...D.fleet.mine];
 const rpBorrowed = x => !x.mine && borrowOf(x);
-const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off && !rpBorrowed(x)).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
+const rpBody = R => { const ids = rpList().filter(x => R.sel.has(x.id) && !x.off).map(x => x.id); return {ids, ack: ids.filter(i => R.ack.has(i))}; };
 function renewDrawer(id) {
   const key = DH.renew(id), op = fops().op, sv = rpList(), ops = canOps();
-  if (RPICK?.key !== key) {                         // 换了地址就是另一份勾选：缺省勾上 24 小时内到期、没在跑实验且没借用中的；上一份的验证码作废（要提交的记在 FCAP.next 里，不跟着变）
+  if (RPICK?.key !== key) {                         // 换了地址就是另一份勾选：缺省勾上 24 小时内到期、没在跑实验且没借用中的；从单台入口打开（id 有值）时默认勾上它；上一份的验证码作废
     RPICK = {key, sel: new Set(id ? [id] : fleetDue().filter(x => !FRISKY(x) && !rpBorrowed(x)).map(x => x.id)), ack: new Set()};
     if (FCAP?.pop === "renew") FCAP = null;
   }
   const R = RPICK, lock = !ops || FCAP?.pop === "renew" || R.busy, {ids} = rpBody(R), need = sv.filter(x => ids.includes(x.id) && FRISKY(x) && !R.ack.has(x.id));
-  const row = x => { const br = rpBorrowed(x), dis = x.off || !!br, on = R.sel.has(x.id) && !dis;
+  const row = x => { const br = rpBorrowed(x), dis = !!x.off, on = R.sel.has(x.id) && !dis;
     const w = x.off ? ["已关机：要用就开机"]
-      : br ? ["正借来在用：先在它的「借用」里还掉（若已被平台停掉连不上，先点「与平台核对」，确认作业不在运行后会自动归还）再续租"]
-      : renewWarn(x), nm = x.mine ? x.label : x.holder;
+      : [...(br ? ["正借来在用：续租会重启容器并重新拉起借用 worker"] : []), ...renewWarn(x)], nm = x.mine ? x.label : x.holder;
     return `<div class="rp-row"><input type="checkbox" data-rsel="${esc(x.id)}" ${on ? "checked" : ""} ${dis || lock ? "disabled" : ""} aria-label="续租 ${esc(nm)}">
       <div class="rp-m"><div class="rp-h"><b>${esc(nm)}</b><span class="sm mut">${esc(x.id)} · ${fKind(x)}</span>${fState(x)}<span class="sp"></span><span class="sm nw">${x.lease_end ? leaseHtml(x.lease_end) : "—"}</span></div>
       ${w.length ? `<div class="sm rp-w">${esc(w.join("；"))}</div>` : ""}
@@ -371,7 +370,7 @@ function renewDrawer(id) {
   const foot = !ops ? `<div class="rn">${opsNote()}</div>` : FCAP?.pop === "renew" ? capBox()
     : `<div class="rn"><button class="btn pri" data-fop="renewgo" ${!ids.length || need.length || R.busy || op?.active ? "disabled" : ""}>续租所选（${ids.length} 台）</button>
       <button class="btn" data-dclose>取消</button>${why ? `<span class="sm" style="color:${ids.length ? "var(--warn)" : "var(--muted)"}">${esc(why)}</span>` : ""}</div>`;
-  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用主机是拉起 worker）；一台续完再动下一台")
+  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用主机与借用中服务器是拉起 worker）；一台续完再动下一台")
     + `<div class="db">${op?.steps && op.kind === "renew" ? `<div class="card">${opProgress(op)}</div>` : ""}
       ${dSec("服务器", sv.map(row).join("") || `<div class="empty">没有服务器。</div>`, `<span class="sm mut">开始前会再探一次各台，在跑实验或本地盘写得多而这里没确认的就停，哪台都不动。状态是 ${D.fleet.interval / 60 | 0} 分钟内探的</span>`)}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;
