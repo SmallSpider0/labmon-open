@@ -695,6 +695,46 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(FO.boot()["b"]["src"], "续租")
         self.assertNotIn("b", R.state()["res"])                            # 不写入自用主机预备续租状态
 
+    def test_renew_borrowed_cpu_and_worker_lw_aligned(self):
+        """#316 审查回归：借用中服务器跑纯 CPU 任务或仅有 worker 侧 lw.risk 时，fleetview.view 与 fleetops._probe_mine / _lw 同源对齐，前后端风险口径一致。"""
+        self.sync()
+        c = cfg(self.plat.url)
+        c["servers"][1].update(borrow_since="2026-11-06 10:00")
+        t_now = time.time()
+        lw_risk = {"ok": True, "used": 3.2, "lab": 0.2, "user": 3.0, "shm": 0.0, "risk": True, "top": [["/root/out", 3.0, round(t_now)]]}
+        st_cpu = fake_status(t=t_now, running=[{"name": "cpu_only"}], gpu_procs=[{"owner": "keepalive", "pid": 10, "mb": 500, "comm": "python"}])
+        host_cpu = {"id": "b", "worker_up": True, "lan_off": False, "status": st_cpu, "lw": lw_risk,
+                    "health": {"state": "ok", "fails": 0, "since": None, "why": None}}
+        save_json(state_dir() / "snapshot.json", {"hosts": [host_cpu]})
+        # 1. 纯 CPU 任务 + worker 侧 lw.risk：fleetview.view 与 fleetops._probe_mine / _lw 口径完全一致
+        v_b = FV.view([host_cpu], t_now, c)["servers"][1]
+        self.assertEqual(v_b["state"], "job")
+        self.assertEqual(v_b["work"], [{"kind": "job", "label": "cpu_only", "mb": None}])
+        self.assertEqual(v_b["lw"], lw_risk)
+        self.assertEqual(FO._probe_mine("b"), ("job", "cpu_only"))
+        self.assertEqual(FO._lw(c["servers"][1]), lw_risk)
+        # 2. 无在跑任务但 worker 侧 lw.risk=True（探针无 lw）：fleetview 透出 lw.risk，后端无 ack 拦截、带 ack 放行
+        st_idle = fake_status(t=t_now, running=[], gpu_procs=[{"owner": "keepalive", "pid": 10, "mb": 500, "comm": "python"}])
+        host_lw = {**host_cpu, "status": st_idle}
+        save_json(state_dir() / "snapshot.json", {"hosts": [host_lw]})
+        self.assertTrue(FV.view([host_lw], t_now, c)["servers"][1]["lw"]["risk"])
+        seq, n = [], len(self.plat.calls)
+        rem = Remote(down=0)
+        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIn("本地盘", FO.op()["error"])
+        self.assertEqual((self.paths(n), seq), ([], []))
+        FO.start("renew", c, None, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIsNone(FO.op()["error"])
+        self.assertEqual(seq, ["start"])
+
     def test_busy_server_not_probed(self):
         """正在做平台操作的服务器只有一种问法（fleetops.busy）：探测跳过它，掉线判定、自动预备、借用都按它。线程没了的不算在做。"""
         c = cfg(self.plat.url)

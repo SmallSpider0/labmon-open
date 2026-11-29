@@ -221,17 +221,18 @@ const FRISKY = x => FBUSY(x) || !!x.lw?.risk;
 // 勾选框的文字（续租一台、批量续租、关机、换人共用）
 const ackText = x => { const w = [FBUSY(x) && "可以中断", x.lw?.risk && "本地盘可以清空"].filter(Boolean).join("、");
   return myFleetHost(x) ? `确认${w}` : `已和 ${esc(x.holder)} 说好，${w}`; };
-const workOf = x => (x.sample?.work || x.work || []).filter(v => v.kind !== "keepalive").map(v => v.label).slice(0, 2).join("、");
+const workOf = x => (x.work || x.sample?.work || []).filter(v => v.kind !== "keepalive").map(v => v.label).slice(0, 2).join("、");
 // 会中断什么（FBUSY 时）：批量续租的注意、确认里要勾的风险共用；verb：续租、关机、换人
-const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x);
-  return `${x.state === "job" ? `在跑${x.mine ? "任务" : "实验"}` : x.mine ? "有 labmon 之外的 GPU 进程" : "有未识别的 GPU 进程"}${w ? `（${w}）` : ""}，${verb}会中断它`; };
+const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x), wk = x.mine || rpBorrowed(x);
+  return `${x.state === "job" ? `在跑${wk ? "任务" : "实验"}` : wk ? "有 labmon 之外的 GPU 进程" : "有未识别的 GPU 进程"}${w ? `（${w}）` : ""}，${verb}会中断它`; };
 // 平台操作（续租一台、关机、换人）确认的分层（#14）：一句结论 riskSay → 要勾才动的风险 riskNeed（同 FRISKY，后端 fleetops._risk）→ 其余折进 riskMore。
 // 结论只说会中断、清空、丢掉什么（lose：调用处另加的，如自用主机补不了的本地文件），具体的进程与路径在 riskNeed 里
 function riskSay(x, lose = []) {
-  const hit = [FBUSY(x) && (x.state === "job" ? `中断在跑的${x.mine ? "任务" : "实验"}` : x.mine ? "中断 labmon 之外的 GPU 进程" : "中断未识别的 GPU 进程"),
+  const wk = x.mine || rpBorrowed(x);
+  const hit = [FBUSY(x) && (x.state === "job" ? `中断在跑的${wk ? "任务" : "实验"}` : wk ? "中断 labmon 之外的 GPU 进程" : "中断未识别的 GPU 进程"),
     x.lw?.risk && `清空本地盘上 labmon 之外写的 ${g1(lwOut(x.lw))} GiB`, ...lose].filter(Boolean);
   return hit.length ? `会${hit.join("，")}。` : x.state === "down" ? "现在连不上，看不到在跑什么。" : !x.state ? "还没探到在跑什么。"
-    : `现在没有${x.mine ? "任务" : "实验"}在跑，本地盘也没写多少。`;
+    : `现在没有${wk ? "任务" : "实验"}在跑，本地盘也没写多少。`;
 }
 // 要勾才动的风险：琥珀框里逐条写会中断的进程、会清空的本地盘（路径能断行），下面是勾选框（attr：弹窗 data-pack 记进 POP.ack，换人向导 data-wack 记进 FWIZ.ack）
 const riskNeed = (x, verb, attr, on) => !FRISKY(x) ? "" : `<div class="rk-need"><ul>${[busyText(x, verb), lwText(x.lw, verb)].filter(Boolean).map(t => `<li>${esc(t)}</li>`).join("")}</ul>

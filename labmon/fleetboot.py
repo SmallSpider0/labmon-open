@@ -38,16 +38,17 @@ def image_of(e: dict) -> str | None:
 
 
 def worker_probe_state(e: dict | None) -> tuple[str | None, list[dict]]:
-    """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine 与 fleetops._probe_mine 共用）：
-    worker 的任务在跑（含只用 CPU 的）算 job、labmon 之外的 GPU 进程算 unknown、只有保活算 keepalive、没状态是 None。"""
+    """自用主机与借用中组内服务器的平台操作口径状态与负载列表（fleetboot.mine、fleetview.view 与 fleetops._probe_mine 共用）：
+    worker 的任务在跑（含只用 CPU 的）算 job、labmon 之外的非保活 GPU 进程算 unknown、只有保活（含 p.ka）算 keepalive、没状态是 None。"""
     e = e or {}
     st, hl = e.get("status") or {}, e.get("health") or {}
-    owners = {p.get("owner") for p in st.get("gpu_procs") or []}
+    procs = st.get("gpu_procs") or []
+    owners = {"keepalive" if p.get("ka") else p.get("owner") for p in procs}
     state = ("down" if hl.get("state") == "down" else "job" if "job" in owners or st.get("running")
              else "unknown" if "other" in owners else "keepalive" if "keepalive" in owners else "idle" if st else None)
     work = ([{"kind": "job", "label": j.get("name"), "mb": None} for j in st.get("running") or []]
             + [{"kind": "unknown", "label": p.get("comm") or "labmon 之外的进程", "mb": p.get("mb")}
-               for p in st.get("gpu_procs") or [] if p.get("owner") == "other"])
+               for p in procs if p.get("owner") == "other" and not p.get("ka")])
     return state, work
 
 

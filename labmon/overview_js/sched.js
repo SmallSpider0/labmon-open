@@ -811,14 +811,14 @@ const missW = h => (h.status?.waiting || []).filter(w => w.miss);
 const healText = rs => { const how = new Set(rs.map(r => r.heal ? r.how || "redo" : "fail")), b = rs.reduce((s, r) => s + (r.how === "copy" ? r.bytes : 0), 0);
   return how.size > 1 || how.has("mixed") ? "拷贝与重算" : how.has("copy") ? `从共享盘拷，约 ${dur(b / 1e8)}` : how.has("redo") ? "能自愈：重算" : "会失败"; };
 // 续租会重启容器、清空本地盘：worker 扫出的待跑任务依赖的本地文件（会失败的 / 有主副本拷回的 / 命令能自己补的）
-function lossNote(h) {
+function lossNote(h, {hold = true} = {}) {
   const rows = h.status?.local?.jobs || [];
   if (!rows.length) return "";
   const bad = rows.filter(r => !r.heal), cp = rows.filter(r => r.how === "copy"), ok = rows.filter(r => r.heal && r.how !== "copy");
   const nm = rs => rs.slice(0, 3).map(r => `<b>${esc(r.job)}</b>`).join("、") + (rs.length > 3 ? ` 等 ${rs.length} 格` : "");
   const dirs = [...new Set(bad.flatMap(r => r.files.map(f => f.replace(/\/[^/]*$/, ""))))].slice(0, 3).map(esc).join("、");
   return (bad.length ? `<div class="rn-state bad">续租会重启容器、清空本地盘：${nm(bad)} 要用的本地文件（${dirs}）会丢，这些任务会失败。
-      续租完先不恢复放行，等你处理。最好提前让命令能自己补（先 <code>[ -f 文件 ] ||</code> 重新生成），或在共享盘留主副本（needs=本地&lt;主副本）。</div>` : "")
+      ${hold ? "续租完先不恢复放行，等你处理。" : "续租完会直接拉起借用 worker 放行，请提前处理或先暂停相关队列。"}最好提前让命令能自己补（先 <code>[ -f 文件 ] ||</code> 重新生成），或在共享盘留主副本（needs=本地&lt;主副本）。</div>` : "")
     + (cp.length ? `<div class="rn-state">${nm(cp)} 的本地文件会丢，共享盘有主副本，续租后放行前拷回来（${healText(cp)}）。</div>` : "")
     + (ok.length ? `<div class="rn-state">${nm(ok)} 的本地文件会丢，命令能自己补，续租后重新生成（要多花些时间）。</div>` : "");
 }
@@ -842,7 +842,7 @@ function renewAsk(x) {
   return `<div class="rk-say"><b>续租${myFleetHost(x) ? "" : " " + esc(x.holder)}</b>：${esc(riskSay(x, fatal.length ? [`丢掉 ${fatal.length} 格待跑任务要的本地文件`] : []))}</div>`
     + riskNeed(x, "续租", "data-pack", POP.ack)
     + riskMore(`<div>停旧作业 → 提交新作业、等运行 → ${x.mine || br ? "等 ssh、拉起 worker（ssh 断开约 2 分钟）" : "ssh 上去开保活"}。${br ? "续租后保持借用状态不归还。" : ""}开始前会再${x.mine || br ? "看" : "探"}一次，在跑而这里没确认的就不动。</div>`
-      + renewWarn(x, {local: false, risk: false}).map(t => `<div class="pop-w">${esc(t)}</div>`).join("") + (h ? affects(h) + lossNote(h) : ""));
+      + renewWarn(x, {local: false, risk: false}).map(t => `<div class="pop-w">${esc(t)}</div>`).join("") + (h ? affects(h) + lossNote(h, {hold: !br}) : ""));
 }
 // 自用主机的续租按钮（概况条）：预备续租 ↔ 取消预备原地换，续租；续租完保持不放行时只有「恢复放行」。
 // 预备续租先在按钮旁确认；取消预备一点就生效，只有在自动预备的时段里（取消后这一期不再自动预备）才先确认
