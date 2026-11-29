@@ -15,8 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, fleet_cfg, make_token, post_req, register  # noqa: E402
-from test_fleetops import FleetPlat, PRIV, PUB, cfg as plat_fleet_cfg  # noqa: E402
+from fixtures import NO_HOSTS, board, make_token, post_req, register  # noqa: E402
+from test_fleetops import FleetPlat, PRIV, cfg as plat_fleet_cfg  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 
 os.environ["LABMON_LAN"] = "on"
@@ -27,7 +27,6 @@ os.environ["LABMON_NO_KEYCHAIN"] = "1"
 from labmon import fleet as F  # noqa: E402
 from labmon import fleetops as FO  # noqa: E402
 from labmon import lease as LS  # noqa: E402
-from labmon import overview as O  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import renew as R  # noqa: E402
@@ -93,15 +92,18 @@ class AutoRenewTest(unittest.TestCase):
         FO._mark_session_ok(now)
         return cli
 
-    def _set_fleet_state(self, sid: str, *, lease_end: float, state: str = "keepalive", work=None, down: bool = False):
+    def _set_fleet_state(self, sid: str, *, lease_end: float, state: str = "keepalive", work=None, down: bool = False, extra_sample: dict | None = None):
         started = lease_end - 7 * 86400
         sts = F._load_state()
+        smp = {"state": state, "work": work or [], "started": started, "share": state in ("idle", "keepalive")}
+        if extra_sample:
+            smp.update(extra_sample)
         sts[sid] = {
             "started": started,
             "last": lease_end - 3600,
             "down": "连不上" if down else None,
             "fails": 3 if down else 0,
-            "sample": {"state": state, "work": work or [], "started": started},
+            "sample": smp,
         }
         F._save_state(sts)
 
@@ -384,6 +386,75 @@ class AutoRenewTest(unittest.TestCase):
         # p2 只用 h2：不被误唤醒
         got2 = WT.wait_check(PJ.load_cfg("p2"), PJ.out_dir("p2"), WT.state_file(PJ.out_dir("p2")), overview=ov_path)
         self.assertEqual(got2, {})
+
+    def test_gentle_skips_high_cpu_or_mem_load_on_fleet_server(self):
+        """阻塞 2 回归：组内他人机仅保活但纯 CPU/内存高负载（share=False 或 cpu_real/mem_anon 超阈值）不触发第一段温和续租。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        self._login_sess(now)
+        # a 只有保活但纯 CPU 跑满（share=False）；b 只有保活但内存超阈值（share 未设，按 cpu_real/mem_anon 兜底拦截）
+        self._set_fleet_state("a", lease_end=now + 8 * 3600, state="keepalive",
+                              extra_sample={"share": False, "cpu_real": 12.0, "cpu_quota": 16.0})
+        self._set_fleet_state("b", lease_end=now + 10 * 3600, state="keepalive",
+                              extra_sample={"share": None, "mem_anon": 80.0, "mem_limit": 100.0})
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+    def test_gentle_failure_does_not_swallow_force_warn_and_force_renew(self):
+        """阻塞 3 回归：第一段温和续租失败或安全中止后，本段熔断不重试，但绝不吞掉 60m 高优预警与 30m 强续保卡；force 失败后本段熔断。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+        end = now + 10 * 3600
+        self._login_sess(now)
+        self._set_fleet_state("a", lease_end=end, state="idle")
+        # 1. 第一段 gentle 失败 → gentle 段熔断，同窗口内不重试
+        def fail_gentle(*a, **kw):
+            raise P.PlatformError("现场复核发现新任务，安全中止")
+        msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now, start_fn=fail_gentle)
+        self.assertTrue(any("熔断" in m for m in msgs1))
+        called = []
+        FO.auto_renew_tick(cfg, hosts=[], t=now + 600, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(called, [])
+
+        # 2. 进入到期前 45 分钟 → 60 分钟高优预警仍正常发出（不被 gentle 失败吞掉）
+        msgs2 = FO.auto_renew_tick(cfg, hosts=[], t=end - 45 * 60, start_fn=lambda *a, **kw: called.append((a, kw)))
+        self.assertEqual(len(msgs2), 1)
+        self.assertIn("高优预警", msgs2[0])
+        self.assertEqual(called, [])
+
+        # 3. 进入到期前 20 分钟 → 30 分钟临期强续保卡仍正常触发，且若失败则 force 段熔断不再重试
+        self._login_sess(end - 20 * 60)
+        force_calls = []
+        def fail_force(*a, **kw):
+            force_calls.append(kw)
+            raise P.PlatformError("模拟平台异常")
+        msgs3 = FO.auto_renew_tick(cfg, hosts=[], t=end - 20 * 60, start_fn=fail_force)
+        self.assertEqual(len(force_calls), 1)
+        self.assertEqual(force_calls[0]["auto_mode"], "force")
+        self.assertEqual(force_calls[0]["ack"], ["a"])
+        self.assertTrue(any("熔断" in m for m in msgs3))
+        # 再次 tick：force 段已熔断，绝不重试
+        force_calls.clear()
+        FO.auto_renew_tick(cfg, hosts=[], t=end - 15 * 60, start_fn=fail_force)
+        self.assertEqual(force_calls, [])
+
+    def test_probe_session_auth_error_does_not_logout_newer_session(self):
+        """并发加固回归：探活旧 cli 返回 AuthError 时若 SESS['cli'] 已被补登换成新会话，不误清刚登录的新会话。"""
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        old_cli = self._login_sess(now, ttl_s=40 * 3600)
+        new_cli = P.Client(self.plat.url)
+        new_cli.token = _jwt_with_exp(now + 48 * 3600)
+        def fake_pools():
+            # 模拟探活在途时首页完成了纯补登，换上了 new_cli
+            FO.SESS["cli"] = new_cli
+            raise P.AuthError("旧令牌被顶掉")
+        old_cli.pools = fake_pools
+        r = FO.probe_session(cfg, hosts=[], t=now + FO.PROBE_INTERVAL_S + 10, client=old_cli)
+        self.assertEqual(r["action"], "auth_failed")
+        self.assertIs(FO.SESS["cli"], new_cli)
+        self.assertTrue(FO.session(now + FO.PROBE_INTERVAL_S + 10)["logged_in"])
 
 
 if __name__ == "__main__":

@@ -1254,6 +1254,21 @@ def _holder_accounts(holder: str | None) -> list[str]:
     return [acct for acct, (person, _) in people_of().items() if person == holder]
 
 
+def _fleet_low_load(smp: dict, cfg: dict) -> bool:
+    """组内他人机除保活外的 CPU / 内存是否处于低负载（复用 [fleet] share 阈值，避免误杀纯 CPU / 内存实验，#319）。"""
+    if smp.get("share") is False:
+        return False
+    sh = cfg.get("share") or {"cpu": 0.3, "mem": 0.3}
+    cr, cq = smp.get("cpu_real"), smp.get("cpu_quota")
+    if cr is not None and cq and cr / cq >= sh.get("cpu", 0.3):
+        return False
+    mr = smp.get("mem_anon") if smp.get("mem_anon") is not None else smp.get("mem_real")
+    ml = smp.get("mem_limit")
+    if mr is not None and ml and mr / ml >= sh.get("mem", 0.3):
+        return False
+    return True
+
+
 def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[float | None, bool, str, bool]:
     """一台主机（自用 / 借用 / 组内）的 (lease_end, 是否满足第一段空闲自动续租, 占用摘要, 是否 worker 侧)。"""
     sid = s["id"]
@@ -1267,7 +1282,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
         if not live:
             return end, False, "worker 状态不可用", True
         st, work = FB.worker_probe_state(e)
-        lw = (e or {}).get("lw")
+        lw = (e or {}).get("lw") or (F.server_lw(fleet_sts.get(sid) or {}) if F.borrowed(s) else None)
         idle = st in ("idle", "keepalive") and not (lw and lw.get("risk"))
         what = "、".join(w["label"] for w in work if w.get("label"))
         summary = what or F.NAMES.get(st, str(st or "状态未知"))
@@ -1276,9 +1291,12 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
     end = F.lease_end(fst, cfg)
     smp = fst.get("sample") or {}
     lw = F.server_lw(fst)
+    low_load = _fleet_low_load(smp, cfg)
     idle = (bool(smp) and not fst.get("down") and not fst.get("fails")
-            and smp.get("state") in ("idle", "keepalive") and not (lw and lw.get("risk")))
+            and smp.get("state") in ("idle", "keepalive") and low_load and not (lw and lw.get("risk")))
     summary = F._brief_work(smp) if smp.get("work") else F.NAMES.get("down" if fst.get("down") else smp.get("state"), "状态未知")
+    if smp and not low_load and smp.get("state") in ("idle", "keepalive"):
+        summary = f"{summary}（CPU/内存高负载）"
     return end, idle, summary, False
 
 
@@ -1297,13 +1315,37 @@ def auto_renew_state() -> dict:
     return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}), "warned": dict(st.get("warned") or {})}
 
 
+def _tried_mode(ar: dict, sid: str, end: float, mode: str) -> dict | None:
+    """取同一主机同一期号在指定段（gentle / force）的尝试记录；换期自动返回 None。"""
+    rec = (ar.get("tried") or {}).get(sid)
+    if not isinstance(rec, dict) or not _same_period(rec.get("lease_end"), end):
+        return None
+    sub = rec.get(mode)
+    return sub if isinstance(sub, dict) else None
+
+
+def _mark_auto_try(sid: str, end: int, mode: str, now: float) -> None:
+    ts = round(now)
+    def f(d):
+        tried = d.setdefault("tried", {})
+        cur = tried.get(sid)
+        if not isinstance(cur, dict) or not _same_period(cur.get("lease_end"), end):
+            cur = {"lease_end": end}
+        cur[mode] = {"t": ts, "ok": None, "err": None}
+        tried[sid] = cur
+    F.edit_state("auto_renew.json", f)
+
+
 def _finish_auto_try(sid: str, end: int | None, mode: str, *, ok: bool, err: str | None, t: float | None = None) -> None:
     now = round(time.time() if t is None else t)
     def f(d):
         tried = d.setdefault("tried", {})
-        cur = tried.get(sid) or {}
-        tried[sid] = {"lease_end": end or cur.get("lease_end"), "mode": mode, "t": cur.get("t") or now,
-                      "done_t": now, "ok": ok, "err": err}
+        cur = tried.get(sid)
+        if not isinstance(cur, dict) or (end and not _same_period(cur.get("lease_end"), end)):
+            cur = {"lease_end": end}
+        prev = cur.get(mode) if isinstance(cur.get(mode), dict) else {}
+        cur[mode] = {"t": prev.get("t") or now, "done_t": now, "ok": ok, "err": err}
+        tried[sid] = cur
     F.edit_state("auto_renew.json", f)
 
 
@@ -1376,11 +1418,14 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
     try:
         cli.pools()
     except P.AuthError as x:
-        logout(f"平台登录探活失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now)
-        return {"action": "auth_failed", "error": str(x)}
+        err = str(x)
+        if SESS.get("cli") is cli:                    # 并发核对：探活期间若首页已补登成新会话，不误清它
+            logout(f"平台登录探活失效，已退出：{err}", mark_expired=True, lost_why=err, t=now)
+        return {"action": "auth_failed", "error": err}
     except (P.PlatformError, OSError) as x:
-        F.edit_state("session_probe.json", lambda d: d.update(probe_t=round(now), probe_err=str(x)))
-        return {"action": "error", "error": str(x)}
+        err = str(x)
+        F.edit_state("session_probe.json", lambda d, err=err: d.update(probe_t=round(now), probe_err=err))
+        return {"action": "error", "error": err}
     def upd(d):
         d.update(probe_t=round(now), probe_err=None, lost_at=None, lost_why=None)
         if pre_targets:
@@ -1475,13 +1520,17 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
         if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end):
             continue
-        if _same_period((ar["tried"].get(sid) or {}).get("lease_end"), end):
+        gentle_rec = _tried_mode(ar, sid, end, "gentle")
+        force_rec = _tried_mode(ar, sid, end, "force")
+        if (gentle_rec and gentle_rec.get("ok") is True) or (force_rec and force_rec.get("ok") is True):
             continue
         warned = ar["warned"].get(sid) or {}
         same_warn = _same_period(warned.get("lease_end"), end)
 
-        # 第二段：临期强续保卡
+        # 第二段：临期强续保卡（与第一段按段独立熔断：第一段温和续租失败或中止绝不吞掉本段强续）
         if force_s > 0 and left <= force_s:
+            if force_rec is not None:
+                continue
             if not logged_in:
                 if not (same_warn and warned.get("kind") == "auth_lost"):
                     F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
@@ -1490,8 +1539,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
                     _alert_holder_and_admin(s, msg)
                 continue
-            F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("tried", {}).__setitem__(
-                sid, {"lease_end": round(end), "mode": "force", "t": round(now), "ok": None, "err": None}))
+            _mark_auto_try(sid, round(end), "force", now)
             audit_msg = f"临期强制续租保卡：{label} 约剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前占用：{summary}"
             log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
             try:
@@ -1506,7 +1554,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
             _alert_holder_and_admin(s, audit_msg)
             break
 
-        # 第二段前哨：到期前 force_warn_min 分钟预警
+        # 第二段前哨：到期前 force_warn_min 分钟预警（第一段温和续租失败绝不吞掉预警）
         if warn_s > 0 and left <= warn_s:
             if not (same_warn and warned.get("kind") in ("force_warn", "auth_lost")):
                 F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
@@ -1517,12 +1565,11 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                 _alert_holder_and_admin(s, msg)
             continue
 
-        # 第一段：温和空闲自动续租
+        # 第一段：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
         if win_s > 0 and left <= win_s and is_idle:
-            if not logged_in:
+            if gentle_rec is not None or not logged_in:
                 continue
-            F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("tried", {}).__setitem__(
-                sid, {"lease_end": round(end), "mode": "gentle", "t": round(now), "ok": None, "err": None}))
+            _mark_auto_try(sid, round(end), "gentle", now)
             msg = f"空闲自动续租：{label} 约剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
             log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
             try:
