@@ -107,7 +107,8 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr) -> 
     if rc:
         raise P.PlatformError(f"给 worker 下指令失败（退出码 {rc}）")
     def put(st):
-        st["res"][hid] = {"t": round(time.time()), "auto": auto, "mode": mode, "state": "waiting", "deadline": dl}
+        st["res"][hid] = {"t": round(time.time()), "auto": auto, "mode": mode, "state": "waiting", "deadline": dl,
+                          "end": round(lease_end) if lease_end else None}
         st["kept"].pop(hid, None)
         st["done"].pop(hid, None)
     _update(put)
@@ -223,9 +224,18 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         if r is None:
             e["renew"] = None
             continue
-        if r.get("state") == "held":              # 续租完、本地文件已丢：等人处理后点「恢复放行」
+        if r.get("state") == "held":              # 续租完、本地文件已丢：等人处理后点「恢复放行」，绝不因换新租期自动解除
             e["renew"] = r
             continue
+        old_end = r.get("end") or (r["deadline"] + MARGIN_S if r.get("deadline") else None)
+        if end and old_end and end > old_end + 600:  # 已换新租期（如网页手动续租或历史竞态残留）：自动解除旧预备/drain 并唤醒实验会话
+            if _release(e["id"], ovr) == 0:
+                now_i = round(t)
+                wake_msg = f"{e['label']} 已换新租期（约到 {fmt_time(end)}），旧预备续租已自动解除、可恢复安排任务"
+                change(lambda s, hid=e["id"], wm=wake_msg, ni=now_i: (s["res"].pop(hid, None), _add_wake(s, hid, wm, ni)))
+                _event(e["id"], f"{e['label']} 已换新租期（约到 {fmt_time(end)}），自动解除旧预备续租")
+                e["renew"] = None
+                continue
         sts = e.get("status") or {}
         # 暂停占位（等人删标记才退出）不算在跑：不等它，续租打断了也只是重开后接着停（同借卡的跑完就还）
         run, wait = [j for j in sts.get("running", []) if not j.get("hold")], sts.get("waiting", [])

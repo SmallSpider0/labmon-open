@@ -456,6 +456,37 @@ class AutoRenewTest(unittest.TestCase):
         self.assertIs(FO.SESS["cli"], new_cli)
         self.assertTrue(FO.session(now + FO.PROBE_INTERVAL_S + 10)["logged_in"])
 
+    def test_check_auto_releases_stale_reserve_on_new_lease_end(self):
+        """自愈逻辑：旧预备/drain 残留但 lease_end 已换新租期（> old_end + 600）时 check() 自动解除并唤醒实验会话；state=='held' 不自动解除。"""
+        now = 1_800_000_000.0
+        old_end = now + 3600
+        new_end = old_end + 7 * 86400
+        cfg = {"h1": {"id": "h1", "platform": self.plat.url, "lease_days": 7},
+               "h2": {"id": "h2", "platform": self.plat.url, "lease_days": 7}}
+
+        # 1. h1 处于普通预备（带 end）且换上了新租期 → check() 自动 _release、清 res、发 renew_ready
+        R.reserve("h1", old_end, auto=False, ovr=lambda *a: 0)
+        self.assertEqual(R.state()["res"]["h1"]["end"], round(old_end))
+        released = []
+        hosts = [{"id": "h1", "label": "主机1", "lease_end": new_end, "status": {"running": [], "waiting": []}}]
+        R.check(hosts, cfg, now + 60, ovr=lambda act, kind, hid, *a: released.append((act, kind, hid)) or 0)
+        self.assertIsNone(hosts[0]["renew"])
+        self.assertNotIn("h1", R.state()["res"])
+        self.assertIn(("rm", "drain", "h1"), released)
+        self.assertIn(("rm", "deadline", "h1"), released)
+        self.assertTrue(any(w["key"].startswith("renew_ready:h1:") for w in R.wakes(now + 120)))
+
+        # 2. h2 处于 state=='held'（fatal 本地文件缺失保持不放行）即使 lease_end 更新也绝不自动解除
+        R._update(lambda st: st["res"].__setitem__("h2", {
+            "t": round(now), "auto": False, "mode": "drain", "state": "held", "end": round(old_end), "why": "本地文件清空"
+        }))
+        released.clear()
+        hosts2 = [{"id": "h2", "label": "主机2", "lease_end": new_end, "status": {"running": [], "waiting": []}}]
+        R.check(hosts2, cfg, now + 60, ovr=lambda act, kind, hid, *a: released.append((act, kind, hid)) or 0)
+        self.assertEqual(hosts2[0]["renew"]["state"], "held")
+        self.assertIn("h2", R.state()["res"])
+        self.assertEqual(released, [])
+
 
 if __name__ == "__main__":
     unittest.main()
