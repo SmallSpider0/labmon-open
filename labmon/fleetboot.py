@@ -343,7 +343,7 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     if not specs:
         if cached:
             return None, (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
-                          if checked_at else "还没读过这个池的规格列表，先「与平台核对」或「查平台余量」")
+                          if checked_at else "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」")
         return None, "平台未返回该池的规格列表，没核对"
     if not _has_spec_id(specs):
         return None, "规格列表格式认不出，没核对"

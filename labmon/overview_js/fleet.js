@@ -142,7 +142,7 @@ function fPools() {
   if (!F) return [];
   const pp = F.quota?.private_pools || [], m = new Map();
   for (const x of [...F.servers, ...F.mine]) if (!m.has(x.pool || "")) m.set(x.pool || "", F.quota ? pp.includes(x.pool) : !x.public);
-  for (const [p, v] of Object.entries(fops().pools || {})) if (!m.has(p)) m.set(p, !!v.private);
+  for (const [p, v] of Object.entries(fops().pools || {})) if (!m.has(p) && v?.known !== false) m.set(p, !!v.private);
   return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
 }
 const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});

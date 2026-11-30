@@ -51,6 +51,7 @@ from .users import people_of, person_of
 from .workerctl import clear_overrides
 
 LOCK = threading.Lock()
+_POOL_REFRESH_LOCK = threading.Lock()   # 防止并发刷新穿透 60s 冷却并发打平台（#328）
 CAPTCHA_GAP = 10                 # 换验证码至少隔这么多秒（像人点“换一张”）
 POOL_REFRESH_COOL_S = 60         # 资源池余量只读刷新的冷却节流（秒，#328）
 PROBE_INTERVAL_S = 5 * 3600      # 平台登录态低频探活间隔（4–6 小时，单次只读 pools()，失败即停不重试，#319）
@@ -1994,15 +1995,18 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
 # ---------- 给页面与命令行 ----------
 def _pools_data(cfg: dict | None, info: dict | None = None) -> dict:
     """资源池展示结构唯一组装实现（view、pools_view、refresh_pools 共用，#328）。
-    合并配置/开机参数里已知的池与 pools.json 中的全部平台资源池。"""
+    合并配置/开机参数里已知的池与 pools.json 中的全部平台资源池，并用 known 标出本组认得的池。"""
     info = FB.pools_info() if info is None else info
     raw_pools = info.get("pools") or {}
-    names = list(dict.fromkeys((FB.pool_names(cfg) if cfg else []) + list(raw_pools.keys())))
+    known_list = FB.pool_names(cfg) if cfg else []
+    known_set = set(known_list)
+    names = list(dict.fromkeys(known_list + list(raw_pools.keys())))
     pools = {}
     for name in names:
         p = raw_pools.get(name) or {}
         _, base, rsid = FB.ref(name)
         pools[name] = {"id": p.get("id") or ((base or {}).get("poolId")),
+                       "known": name in known_set,
                        "private": FB.is_private(cfg, name) if cfg else False,
                        "ref": rsid, "spec": FB.summary(base)["spec"] if base else None,
                        "hosts": p.get("hosts") or [], "specs": p.get("specs") or [],
@@ -2026,6 +2030,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
     """复用主看板现有热登录态只读刷新各资源池可用余量（#328）：
     - 仅主租约节点（LS.need()）；
     - 在途平台操作期间不并发碰平台，返回上次缓存；
+    - 非阻塞互斥锁防止并发请求穿透冷却；
     - 冷却节流 POOL_REFRESH_COOL_S 秒；
     - 无会话或令牌距过期 ≤ 600s 绝不自动登录、绝不碰平台；
     - 遇 AuthError 并发核对后立即 logout(..., mark_expired=True) 绝不重试；网络/平台错返回错误与缓存绝不重试。"""
@@ -2047,43 +2052,49 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
 
     if op().get("active"):
         return _ret(True, False, "平台操作进行中，返回上次缓存", info)
-    last_t = info.get("t")
-    if last_t is not None and (now - float(last_t)) < POOL_REFRESH_COOL_S:
-        return _ret(True, False, f"距上次刷新不足 {POOL_REFRESH_COOL_S} 秒，返回上次缓存", info)
-    _restore()
-    cli = client or SESS.get("cli")
-    if cli is None:
-        return _ret(True, True, "平台未登录，请先在首页补登后再刷新", info)
-    at = SESS.get("at") if cli is SESS.get("cli") else None
-    until = P.token_exp(getattr(cli, "token", None), at)
-    if until is not None and until - now <= 600:
-        return _ret(True, True, "平台登录即将过期或已失效，请先在首页补登后再刷新", info)
-    pace_fn = human if human is not None else (lambda: time.sleep(0.5))
+    if not _POOL_REFRESH_LOCK.acquire(blocking=False):
+        return _ret(True, False, "正在刷新资源池余量，返回上次缓存", info)
     try:
-        rows = cli.pools()
-        row_ids = {r.get("poolName"): r.get("poolId") for r in rows or []
-                   if isinstance(r, dict) and r.get("poolName") and r.get("poolId") not in (None, "")}
-        extra_specs: dict[str, list[dict]] = {}
-        extra_ids: dict[str, object] = {}
-        for name in FB.pool_names(cfg) if cfg else []:
-            pid = row_ids.get(name) or ((FB.ref(name)[1] or {}).get("poolId"))
-            if pid and not FB.specs_from_pools(rows, pid):
-                extra_ids[name] = pid
-                pace_fn()
-                raw = cli.specs(pid)
-                if FB._has_spec_id(raw) or raw == []:
-                    extra_specs[name] = raw
-    except P.AuthError as x:
-        err = str(x)
-        if SESS.get("cli") is cli:
-            logout(f"刷新资源池余量时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now)
-        return _ret(True, True, f"平台登录已失效：{err}", info, error=err)
-    except (P.PlatformError, OSError) as x:
-        err = str(x)
-        return _ret(True, False, f"查询平台余量失败：{err}", info, error=err)
-    info = FB.merge_pool_rows(rows, now, extra_specs=extra_specs or None, extra_ids=extra_ids or None)
-    _mark_session_ok(now)
-    return _ret(False, False, None, info)
+        info = FB.pools_info()
+        last_t = info.get("t")
+        if last_t is not None and (now - float(last_t)) < POOL_REFRESH_COOL_S:
+            return _ret(True, False, f"距上次刷新不足 {POOL_REFRESH_COOL_S} 秒，返回上次缓存", info)
+        _restore()
+        cli = client or SESS.get("cli")
+        if cli is None:
+            return _ret(True, True, "平台未登录，请先在首页补登后再刷新", info)
+        at = SESS.get("at") if cli is SESS.get("cli") else None
+        until = P.token_exp(getattr(cli, "token", None), at)
+        if until is not None and until - now <= 600:
+            return _ret(True, True, "平台登录即将过期或已失效，请先在首页补登后再刷新", info)
+        pace_fn = human if human is not None else (lambda: time.sleep(0.5))
+        try:
+            rows = cli.pools()
+            row_ids = {r.get("poolName"): r.get("poolId") for r in rows or []
+                       if isinstance(r, dict) and r.get("poolName") and r.get("poolId") not in (None, "")}
+            extra_specs: dict[str, list[dict]] = {}
+            extra_ids: dict[str, object] = {}
+            for name in FB.pool_names(cfg) if cfg else []:
+                pid = row_ids.get(name) or ((FB.ref(name)[1] or {}).get("poolId"))
+                if pid and not FB.specs_from_pools(rows, pid):
+                    extra_ids[name] = pid
+                    pace_fn()
+                    raw = cli.specs(pid)
+                    if FB._has_spec_id(raw) or raw == []:
+                        extra_specs[name] = raw
+        except P.AuthError as x:
+            err = str(x)
+            if SESS.get("cli") is cli:
+                logout(f"刷新资源池余量时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now)
+            return _ret(True, True, f"平台登录已失效：{err}", info, error=err)
+        except (P.PlatformError, OSError) as x:
+            err = str(x)
+            return _ret(True, False, f"查询平台余量失败：{err}", info, error=err)
+        info = FB.merge_pool_rows(rows, now, extra_specs=extra_specs or None, extra_ids=extra_ids or None)
+        _mark_session_ok(now)
+        return _ret(False, False, None, info)
+    finally:
+        _POOL_REFRESH_LOCK.release()
 
 
 def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float | None = None) -> dict:

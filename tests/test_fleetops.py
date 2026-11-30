@@ -1668,7 +1668,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 2) check_spec 区分空列表（从未查过 / 已查过可能已满）与字段不匹配
         self.assertEqual(FB.check_spec([], "sA"), (None, "平台未返回该池的规格列表，没核对"))
-        self.assertEqual(FB.check_spec([], "sA", cached=True), (None, "还没读过这个池的规格列表，先「与平台核对」或「查平台余量」"))
+        self.assertEqual(FB.check_spec([], "sA", cached=True), (None, "还没读过这个池的规格列表，先「与平台核对」或在「池余量」里点「刷新余量」"))
         ok_full, note_full = FB.check_spec([], "sA", cached=True, checked_at=1794000000)
         self.assertIsNone(ok_full)
         self.assertIn("该池暂无可用规格（可能已满）", note_full)
@@ -1883,11 +1883,23 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(r_ok["pools"]["pool-extra"]["specs"][0]["specificationName"], "8GPU")
         self.assertEqual(FO._probe_state().get("probe_t"), t0)
         self.assertIsNone(FO._probe_state().get("probe_err"))
-        # pools_view 与 view 同源返回全部平台资源池（含未在 hosts.toml 登记的 pool-extra）
+        # pools_view 与 view 同源返回全部平台资源池，并用 known 区分本组认得的池与陌生池
         pv = FO.pools_view(c, t=t0)
         v = FO.view(c, t=t0)
         self.assertEqual(pv["pools"], v["pools"])
         self.assertIn("pool-extra", pv["pools"])
+        self.assertTrue(pv["pools"][PRIV]["known"])
+        self.assertFalse(pv["pools"]["pool-extra"]["known"])
+
+        # 6b) 并发刷新非阻塞互斥锁：已有刷新持锁时直接返回缓存，不穿透 60s 冷却并发打平台
+        self.assertTrue(FO._POOL_REFRESH_LOCK.acquire(blocking=False))
+        try:
+            r_busy = FO.refresh_pools(c, t=t0 + 120, human=lambda: None)
+        finally:
+            FO._POOL_REFRESH_LOCK.release()
+        self.assertTrue(r_busy["cached"])
+        self.assertIn("正在刷新", r_busy["note"])
+        self.assertEqual(calls, ["pools", ("specs", "p-priv")])
 
         # 7) 遇 AuthError：并发核对 SESS["cli"] is cli 后立即 logout(..., mark_expired=True) 绝不重试
         class AuthFailCli:

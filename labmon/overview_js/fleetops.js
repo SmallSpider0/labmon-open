@@ -718,7 +718,7 @@ function autoCfgPop(slot = "fleet") {
   return popConfirm(btn, open, body, `<button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>保存</button>`, true);
 }
 // 平台资源池实时可用余量（#328）：展示所有平台资源池与规格余量，支持复用热登录态只读刷新，绝不触发验证码
-const poolEmptyText = t => t ? `上次查询（${ts(t)}）时该池暂无可用规格（可能已满）` : "还没读过这个池的规格列表：先点「与平台核对」或「查平台余量」";
+const poolEmptyText = t => t ? `上次查询（${ts(t)}）时该池暂无可用规格（可能已满）` : "还没读过这个池的规格列表：先点「与平台核对」或在「池余量」里点「刷新余量」";
 function syncPoolsState(j) {
   if (!j || typeof j !== "object") return;
   if (!OPS) OPS = {...(D.fleet?.ops || {})};
@@ -736,7 +736,9 @@ async function refreshPools() {
   const pop = POP;
   pop.busy = true; pop.err = null; pop.note = null; render(false);
   try {
-    const j = await postJSON("fleet/pools/refresh", {});
+    const r = await postJSON("fleet/pools/refresh", {});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     syncPoolsState(j);
     if (POP === pop) {
       if (j.error) pop.err = j.error;
