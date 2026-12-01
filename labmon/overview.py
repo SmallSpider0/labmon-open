@@ -1136,12 +1136,13 @@ LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照
 
 
 def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
-    """把 worker 事件（只取最近 100 条）续写进本机 hostlog/<主机>.jsonl，存 30 天：
+    """把 worker 事件续写进本机 hostlog/<主机>.jsonl，存 30 天：
     worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
     f = sd / "hostlog" / f"{hid}.jsonl"
     old = f.read_text().splitlines() if f.exists() else []
-    seen = set(old[-400:])
-    new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events if e.get("kind") not in LOG_SKIP and e.get("t")]
+    seen = set(old)
+    new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events
+           if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S]
     new = [l for l in dict.fromkeys(new) if l not in seen]
     if not new:
         return
@@ -1159,11 +1160,12 @@ USAGE_KEEP_S = 30 * 86400
 
 def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> None:
     """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
-    worker 那边的 usage.jsonl 每次只取最后 60 行，时间线画已跑的占用要更长的。按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
+    SSH 每次取最后 60 行，Agent 保留最多 3000 行重放缓冲；去重集合覆盖完整已落盘 30 天文件，杜绝超过 500 条时重复追加。
+    按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
     f = usage_file(hid)
     old = load_rows(f)
-    seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old[-500:]}
+    seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old}
     for r in rows:
         s0, e = r.get("t0"), r.get("t1")
         if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:

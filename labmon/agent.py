@@ -438,13 +438,14 @@ def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:
 
 
 def unregister_project(project_id: str, keep_hids: set[str] | None = None) -> None:
-    """项目归档、删除或移出主机时，从不再包含该项目的 Agent 主机注销其探针规格。"""
+    """项目归档、删除或移出主机时，从当前状态目录下不再包含该项目的 Agent 主机注销其探针规格。"""
     pid = str(project_id)
     keep = keep_hids or set()
+    ad = str(_agent_dir())
     with _HUB_LOCK:
         items = list(_HUBS.items())
-    for hid, ch in items:
-        if hid in keep:
+    for (adir, hid), ch in items:
+        if adir != ad or hid in keep:
             continue
         with ch.cond:
             ch.probe_specs.pop(pid, None)

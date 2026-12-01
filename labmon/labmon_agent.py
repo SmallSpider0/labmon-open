@@ -684,8 +684,15 @@ class LabmonAgent:
             self._wake_sync.set()
         return wh_changed
 
-    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    @staticmethod
+    def _clean_child_env() -> Dict[str, str]:
+        """构造供 worker、探针与系统子进程继承的干净环境，绝不透传 Agent 主机令牌。"""
         env = dict(os.environ)
+        env.pop("LABMON_AGENT_TOKEN", None)
+        return env
+
+    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        env = self._clean_child_env()
         with self._cfg_lock:
             hc = dict(self._host_cfg)
         if hc.get("data_root"):
@@ -716,6 +723,8 @@ class LabmonAgent:
             env["KA_BIN"] = _expand(hc["ka_bin"])
         if extra_env:
             for k, v in extra_env.items():
+                if k == "LABMON_AGENT_TOKEN":
+                    continue
                 if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
                     if k in ("LABMON_DATA_ROOT", "LABMON_LOCAL", "KA_BIN"):
                         env[k] = _expand(v)
@@ -916,7 +925,7 @@ class LabmonAgent:
         try:
             r = subprocess.run(
                 [self._effective_python(), ppath, arg],
-                capture_output=True, text=True, timeout=60, shell=False,
+                capture_output=True, text=True, env=self._clean_child_env(), timeout=60, shell=False,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -963,7 +972,7 @@ class LabmonAgent:
             if nvs:
                 out = subprocess.check_output(
                     [nvs, "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                    text=True, timeout=6, shell=False,
+                    text=True, env=self._clean_child_env(), timeout=6, shell=False,
                 )
                 gpus = [x.strip() for x in out.splitlines() if x.strip()]
             elif sys.platform == "darwin" and sys_arch == "arm64":
@@ -2012,7 +2021,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd）")):
         p = sub.add_parser(name, help=desc)
-        p.add_argument("--url", required=True, help="看板根地址（多个地址用逗号分隔，主备自动切换）")
+        p.add_argument("--url", "--server", dest="url", required=True, help="看板根地址（多个地址用逗号分隔，主备自动切换）")
         p.add_argument("--host", required=True, help="在看板注册的 host_id")
         p.add_argument("--token", help="主机 Agent 令牌（推荐改用环境变量 LABMON_AGENT_TOKEN 或 --token-file）")
         p.add_argument("--token-file", help="存放主机 Agent 令牌的 600 权限文件")
@@ -2027,13 +2036,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
 
-    args = ap.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # 兼容 Windows 计划任务脚本（tools/win/install-worker-task.ps1）省略 run 子命令直接传 --host/--server 的写法
+    if raw_argv and raw_argv[0] not in ("run", "install", "uninstall", "-h", "--help"):
+        raw_argv = ["run"] + raw_argv
+    args = ap.parse_args(raw_argv)
     if args.cmd == "install":
         return _install_service(args)
     if args.cmd == "uninstall":
         return _uninstall_service(args)
 
     tok = _resolve_token(args.token, args.token_file, args.host)
+    # 解析令牌后立即从本进程环境抹除，确保后续任何 worker/探针/实验子进程都不可能继承凭据
+    os.environ.pop("LABMON_AGENT_TOKEN", None)
     tok_file = args.token_file or (_token_file_path(args.host) if os.path.isfile(_token_file_path(args.host)) else None)
     urls = [u.strip() for u in args.url.split(",") if u.strip()]
     agent = LabmonAgent(

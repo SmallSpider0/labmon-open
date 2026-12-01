@@ -1108,6 +1108,121 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         merged = AG._merged_probe_spec("ag-node", next(x for x in CF.active_hosts() if x["id"] == "ag-node"))
         self.assertEqual(merged["checks"], [], f"已归档项目的检查不应继续出现在合并探针中：{merged['checks']}")
 
+    def test_unregister_project_keeps_active_agent_host_specs(self):
+        """P1 回归：unregister_project 解包 _HUBS 的 (state_root, hid) 元组键，保留 keep_hids 内的活跃主机规格。"""
+        PJ.put_config("proj-keep-ag", (
+            'id = "proj-keep-ag"\ntitle = "Keep"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "keep_chk"\nlabel = "保留检查"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        cfg = PJ.load_cfg("proj-keep-ag")
+        h = next(x for x in cfg["hosts"] if x["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-keep-ag", C.probe_spec(cfg, h))
+        # 模拟 collect.collect() 每轮以字符串主机 ID 集合调用 unregister_project
+        AG.unregister_project("proj-keep-ag", keep_hids={"ag-node"})
+        merged = AG._merged_probe_spec("ag-node", h)
+        self.assertEqual(len(merged["checks"]), 1, f"仍在采集的 ag-node 规格不应被误删：{merged}")
+        # 项目移出 ag-node 后才应注销
+        AG.unregister_project("proj-keep-ag", keep_hids=set())
+        merged2 = AG._merged_probe_spec("ag-node", h)
+        self.assertEqual(merged2["checks"], [])
+
+    def test_overview_keep_usage_and_log_dedup_above_500_rows(self):
+        """P1 回归：Agent 重放超过 500 条 usage 与 400 条 events 连续多轮采集时，去重覆盖完整窗口绝不重复追加。"""
+        now = round(time.time())
+        usage_rows = [
+            {"t0": now - 2000 + i, "t1": now - 1000 + i, "name": f"job_{i}", "project": "p1",
+             "root": "/tmp/r", "queue": "q.jobs", "rc": "0", "gpus": []}
+            for i in range(600)
+        ]
+        ev_rows = [
+            {"t": now - 2000 + i, "kind": "wait", "msg": f"ev_{i}"}
+            for i in range(400)
+        ]
+        c_sync, _ = self._req("POST", "/api/agent/sync", {
+            "status": {"t": now, "running": [], "waiting": [], "queues": [], "info": {"gpus": []}},
+            "clock": now,
+            "usage": usage_rows,
+            "events": ev_rows,
+        }, token=self.agent_tok)
+        self.assertEqual(c_sync, 200)
+
+        sd = O.state_dir()
+        # 预先写入另外 150 条较晚事件使 hostlog 总数超 400，再连续 3 轮重放 400 条旧事件也不得重复追加
+        O._keep_log(sd, "ag-node", [{"t": now - 500 + i, "kind": "wait", "msg": f"extra_{i}"} for i in range(150)], now)
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-node")
+        for _ in range(3):
+            raw, err = AG.fetch_overview(h, t=now + 1)
+            self.assertIsNone(err)
+            O._host_entry(h, raw, err, False, None, sd, now + 1)
+
+        saved_usage = O.load_rows(O.usage_file("ag-node"))
+        self.assertEqual(len(saved_usage), 600, f"连续 3 轮采集后 usage 行数应严格等于 600，实际 {len(saved_usage)}")
+        saved_events = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(saved_events), 550, f"连续 3 轮采集后 events 行数应严格等于 550，实际 {len(saved_events)}")
+
+    def test_agent_strips_token_from_worker_and_probe_child_env(self):
+        """P1 回归：Agent 启动 worker 与执行探针检查时必须彻底移除 LABMON_AGENT_TOKEN，防止凭据流入子进程或实验日志。"""
+        import sys
+        secret = "lma_synthetic_do_not_leak_999"
+        old_env = os.environ.get("LABMON_AGENT_TOKEN")
+        os.environ["LABMON_AGENT_TOKEN"] = secret
+        try:
+            agent = LA.LabmonAgent(
+                [self.url], "ag-node", self.agent_tok,
+                data_root=str(self.work_dir),
+                worker_home=str(self.wh_dir),
+                python_bin=sys.executable,
+            )
+            wenv = agent._build_worker_env(extra_env={"LABMON_AGENT_TOKEN": secret, "LABMON_TEST_FLAG": "1"})
+            self.assertNotIn("LABMON_AGENT_TOKEN", wenv)
+            self.assertEqual(wenv.get("LABMON_TEST_FLAG"), "1")
+
+            # 真实拉取 probe.py 并运行自定义检查输出 LABMON_AGENT_TOKEN，核实子进程环境为空
+            ok, msg = agent.ensure_bundle(force=True)
+            self.assertTrue(ok, msg)
+            out = agent._run_probe_spec({
+                "mounts": [],
+                "queues": [],
+                "checks": [{"id": "leak_chk", "cmd": "printf '%s' \"${LABMON_AGENT_TOKEN:-CLEAN}\""}],
+            })
+            self.assertIsNotNone(out)
+            chk = next((c for c in (out.get("checks") or []) if c.get("id") == "leak_chk"), None)
+            self.assertIsNotNone(chk, out)
+            self.assertEqual(chk.get("out"), "CLEAN")
+            self.assertNotIn(secret, json.dumps(out))
+        finally:
+            if old_env is None:
+                os.environ.pop("LABMON_AGENT_TOKEN", None)
+            else:
+                os.environ["LABMON_AGENT_TOKEN"] = old_env
+
+    def test_agent_cli_compat_with_windows_task_flags(self):
+        """兼容 #403 Windows 计划任务脚本的 --server / 省略 run 写法，并验证 main 解析后抹除 LABMON_AGENT_TOKEN。"""
+        tf = self.work_dir / "tok.secret"
+        tf.write_text(self.agent_tok + "\n", encoding="utf-8")
+        # 1. --token-file + --server + 省略 run
+        os.environ.pop("LABMON_AGENT_TOKEN", None)
+        rc1 = LA.main([
+            "--host", "ag-node",
+            "--server", self.url,
+            "--token-file", str(tf),
+            "--data-root", str(self.work_dir),
+            "--once",
+        ])
+        self.assertEqual(rc1, 0)
+        # 2. 经环境变量传入令牌时，main() 解析后必须立即从 os.environ 抹除
+        os.environ["LABMON_AGENT_TOKEN"] = self.agent_tok
+        try:
+            rc2 = LA.main([
+                "run", "--host", "ag-node", "--url", self.url,
+                "--data-root", str(self.work_dir), "--once",
+            ])
+            self.assertEqual(rc2, 0)
+            self.assertNotIn("LABMON_AGENT_TOKEN", os.environ)
+        finally:
+            os.environ.pop("LABMON_AGENT_TOKEN", None)
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""
