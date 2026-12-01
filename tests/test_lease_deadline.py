@@ -213,6 +213,28 @@ class WorkerLeaseDeadlineAdmissionTest(unittest.TestCase):
             self.assertIn("没有估时", hit_unk[1])
             self.assertEqual(self.w.cutoff(), (float(self.lease_dl), False))
 
+    def test_lease_deadline_emits_override_events_for_timeline(self):
+        with mock.patch.object(self.W.time, "time", return_value=self.now):
+            # 1. 首次下发 lease_deadline → 记 add 事件
+            self._write_sched({"lease_deadline": self.lease_dl})
+            self.w.load_overrides()
+            # 2. 不变重读 → 不重复记事件
+            self.w.load_overrides()
+            # 3. 续租延后 lease_deadline → 记新 add 事件
+            new_dl = self.lease_dl + 7200
+            self._write_sched({"lease_deadline": new_dl})
+            self.w.load_overrides()
+            # 4. 清除 lease_deadline → 记 rm 事件
+            self._write_sched({})
+            self.w.load_overrides()
+        rows = [json.loads(line) for line in Path(self.w.p.events).read_text(encoding="utf-8").splitlines() if line.strip()]
+        ovr_rows = [r for r in rows if r.get("kind") == "override" and r.get("okind") == "deadline" and r.get("target") == "lease"]
+        self.assertEqual([(r["act"], r["at"]) for r in ovr_rows], [
+            ("add", float(self.lease_dl)),
+            ("add", float(new_dl)),
+            ("rm", float(new_dl)),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
