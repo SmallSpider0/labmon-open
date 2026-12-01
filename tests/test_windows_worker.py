@@ -565,7 +565,8 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             dr = Path(td) / "work"
             dr.mkdir(parents=True, exist_ok=True)
             fake_du = shutil._ntuple_diskusage(500 * W.GIB, 200 * W.GIB, 300 * W.GIB)
-            with mock.patch.object(shutil, "disk_usage", return_value=fake_du):
+            with mock.patch.object(shutil, "disk_usage", return_value=fake_du), \
+                    mock.patch.object(os, "cpu_count", return_value=12):
                 info = W.host_info([], str(dr))
             self.assertEqual(info["os"], "windows")
             self.assertEqual(info["mem"]["src"], "win32")
