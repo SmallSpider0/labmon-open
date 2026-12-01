@@ -18,7 +18,9 @@ from . import config as CF
 from . import lease as LS
 from . import pool as PO
 from . import projects as PJ
+from . import state as ST
 from . import users as U
+from . import waits as WA
 from . import workerctl as W
 from .records import log_events
 from .state import snapshot
@@ -454,15 +456,117 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     return chosen
 
 
-def _snap_running_names(snap: dict | None, root: str, jobs: str) -> set[str]:
-    """从全局快照中查该清单此刻正在运行的任务名集合（用于写前快速拦截）。"""
+def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
+                        host: str | None = None, home: str | None = None,
+                        standalone: bool = False) -> set[str]:
+    """从全局快照中查该清单此刻正在运行的任务名集合（用于写前快速拦截），按主机或共享盘域隔离。"""
+    reg_meta: dict[str, tuple[str | None, bool]] = {}
+    for x in (snap or {}).get("regs") or []:
+        xh = str(x.get("host") or "")
+        if xh:
+            xhome = x.get("home")
+            reg_meta[xh] = (xhome.rstrip("/") if isinstance(xhome, str) and xhome else None, bool(x.get("standalone")))
+
+    wh_norm = home.rstrip("/") if isinstance(home, str) and home else None
+    pool_hosts: set[str] | None = None
+    if host and (WP.is_pool_id(host) or str(host).startswith("pool:")):
+        pcfg = pool_for_target(host)
+        if pcfg:
+            pool_hosts = set(pcfg.get("hosts") or ())
+
     out: set[str] = set()
     for e in (snap or {}).get("hosts") or []:
+        eh = str(e.get("id") or "")
+        ehome_raw = e.get("home")
+        ehome = ehome_raw.rstrip("/") if isinstance(ehome_raw, str) and ehome_raw else reg_meta.get(eh, (None, False))[0]
+        e_sa = bool(e.get("standalone")) or reg_meta.get(eh, (None, False))[1]
+        if standalone:
+            if host and eh != str(host):
+                continue
+        elif wh_norm:
+            if e_sa:
+                continue
+            if ehome and ehome != wh_norm:
+                continue
+            if not ehome and host and eh != str(host) and (pool_hosts is None or eh not in pool_hosts):
+                continue
+        elif host:
+            if pool_hosts is not None:
+                if eh not in pool_hosts:
+                    continue
+            elif eh != str(host):
+                continue
         st = e.get("status") or {}
         for j in (st.get("running") or []) + (st.get("external") or []):
             if j.get("name") and WP.same_list({"root": j.get("root"), "jobs": j.get("queue")}, root, jobs):
                 out.add(str(j["name"]))
     return out
+
+
+def _dep_status_context(src: dict, snap: dict | None) -> dict:
+    """汇总项目级/跨项目依赖完成状态上下文（同域其他已登记清单 + 看板 waits.job_state 快照），
+    供 --before 依赖护栏在跨清单/跨项目场景下与 worker.deps.Worker.dep_state 同口径判定。"""
+    src_host = str(src.get("host") or "")
+    src_sa = bool(src.get("standalone"))
+    src_home = src.get("home").rstrip("/") if isinstance(src.get("home"), str) and src.get("home") else None
+    src_r, src_j = posixpath.normpath(str(src["root"])), posixpath.normpath(str(src["jobs"]))
+
+    peer_queues: list[list[str]] = []
+    seen_peers: set[tuple[str, str, str]] = set()
+    for x in (snap or {}).get("regs") or []:
+        xh = str(x.get("host") or "")
+        x_sa = bool(x.get("standalone"))
+        xhome = x.get("home").rstrip("/") if isinstance(x.get("home"), str) and x.get("home") else None
+        if src_sa:
+            if xh != src_host:
+                continue
+        elif src_home:
+            if x_sa or (xhome and xhome != src_home):
+                continue
+        elif xh != src_host:
+            continue
+        for q in x.get("queues") or []:
+            qp, qr, qj = q.get("project"), q.get("root"), q.get("jobs")
+            if not (qp and qr and qj):
+                continue
+            nr, nj = posixpath.normpath(str(qr)), posixpath.normpath(str(qj))
+            if nr == src_r and nj == src_j:
+                continue
+            k = (str(qp), nr, nj)
+            if k not in seen_peers:
+                seen_peers.add(k)
+                peer_queues.append([str(qp), nr, nj])
+
+    # 按项目复用 waits.job_state（唯一实现表 #89）汇总看板已知的 done/failed/pending 任务
+    usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
+    for h in ST.usage_hosts():
+        for row in ST.load_rows(ST.usage_file(h)):
+            p, nm = row.get("project"), row.get("name")
+            if p and nm:
+                usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((h, row))
+
+    proj_ids = set(PJ.project_ids()) | set(usage_by_proj)
+    board_done: list[list[str]] = []
+    board_failed: list[list[str]] = []
+    board_pending: list[list[str]] = []
+    for pid in sorted(proj_ids):
+        psnap = ST.load_json(PJ.out_dir(pid) / "snapshot.json", None) if pid in PJ.registered() else None
+        rows_map = usage_by_proj.get(pid) or {}
+        names = {str(j["id"]) for j in (psnap or {}).get("jobs") or [] if j.get("id")} | set(rows_map)
+        for nm in sorted(names):
+            st = WA.job_state(psnap, nm, rows_map.get(nm) or []).get("st")
+            if st == "done":
+                board_done.append([pid, nm])
+            elif st == "failed":
+                board_failed.append([pid, nm])
+            elif st in ("running", "queued"):
+                board_pending.append([pid, nm])
+    return {
+        "peer_queues": peer_queues,
+        "board_done": board_done,
+        "board_failed": board_failed,
+        "board_pending": board_pending,
+    }
 
 
 def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None) -> dict:
@@ -559,6 +663,31 @@ _REMOTE_COMMON = (
     "    return out\n"
     "def _dep_keys(cmd, project):\n"
     "    return [(p, n) for p, n, _ in _dep_keys_full(cmd, project)]\n"
+    "def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queues):\n"
+    "    d_done = {(project, n) for n in done}\n"
+    "    d_failed = {(project, n) for n in failed}\n"
+    "    d_pending = {(project, nm) for _, nm, _, _ in parsed if nm not in done and nm not in failed} | {(project, n) for n in cur}\n"
+    "    for item in (peer_queues or ()):\n"
+    "        qp, pr, pj = item[0], item[1], item[2]\n"
+    "        p_cur, p_done, p_failed = _read_state(_env_state(pr, pj))\n"
+    "        d_done |= {(qp, n) for n in p_done}\n"
+    "        d_failed |= {(qp, n) for n in p_failed}\n"
+    "        d_pending |= {(qp, n) for n in p_cur}\n"
+    "        pjp = os.path.join(pr, pj)\n"
+    "        if os.path.isfile(pjp):\n"
+    "            try:\n"
+    "                ptxt = open(pjp).read()\n"
+    "                for _, pnm, _, _ in _parse_lines(ptxt):\n"
+    "                    if pnm not in p_done and pnm not in p_failed:\n"
+    "                        d_pending.add((qp, pnm))\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "    return d_done, d_failed, d_pending\n"
+    "def _merge_dep_sets(cfg, d_done, d_failed, d_pending):\n"
+    "    done_k = {(x[0], x[1]) for x in (cfg.get('board_done') or ())} | d_done\n"
+    "    fail_k = {(x[0], x[1]) for x in (cfg.get('board_failed') or ())} | d_failed\n"
+    "    pend_k = ({(x[0], x[1]) for x in (cfg.get('board_pending') or ())} - (d_done | d_failed)) | d_pending\n"
+    "    return done_k, fail_k, pend_k\n"
     "def _check_cycle(text, project, done, failed, running=()):\n"
     "    m = PAR_RE.search(text or '')\n"
     "    par = max(1, int(m.group(1))) if m else 1\n"
@@ -771,15 +900,17 @@ _REMOTE_EXTRACT = _REMOTE_COMMON + (
     "    if ended:\n"
     "        print(json.dumps({'ok': False, 'code': 409, 'error': '源任务已结束（.done/.failed），不能挪行：%s' % '、'.join(ended)}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"
+    "    parsed = _parse_lines(txt)\n"
     "    by_name = {}\n"
-    "    for _, nm, _, raw in _parse_lines(txt):\n"
+    "    for _, nm, _, raw in parsed:\n"
     "        by_name.setdefault(nm, raw.strip())\n"
     "    missing = [n for n in names if n not in by_name]\n"
     "    if missing:\n"
     "        print(json.dumps({'ok': False, 'code': 404, 'error': '源清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"
     "    lines = [by_name[n] for n in names]\n"
-    "print(json.dumps({'ok': True, 'lines': lines, 'done': sorted(done), 'failed': sorted(failed)}, ensure_ascii=False))\n"
+    "    d_done, d_failed, d_pending = _collect_disk_deps(cfg.get('project') or '', root, jobs, parsed, cur, done, failed, cfg.get('peer_queues'))\n"
+    "print(json.dumps({'ok': True, 'lines': lines, 'done': sorted(done), 'failed': sorted(failed), 'disk_done': [list(x) for x in d_done], 'disk_failed': [list(x) for x in d_failed], 'disk_pending': [list(x) for x in d_pending]}, ensure_ascii=False))\n"
 )
 
 _REMOTE_REORDER = _REMOTE_COMMON + (
@@ -829,10 +960,13 @@ _REMOTE_REORDER = _REMOTE_COMMON + (
     "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务 %s 已在运行或已结束，不能插在它前面' % before}, ensure_ascii=False))\n"
     "            sys.exit(2)\n"
     "        before_idx = first_row[before][0]\n"
+    "        d_done, d_failed, d_pending = _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, cfg.get('peer_queues'))\n"
+    "        done_k, fail_k, pend_k = _merge_dep_sets(cfg, d_done, d_failed, d_pending)\n"
     "        dep_blocked = []\n"
     "        for n in names:\n"
     "            for p, dn, anyok in _dep_keys_full(first_row[n][1], project):\n"
-    "                satisfied = (p == project and (dn in done or (anyok and dn in failed)))\n"
+    "                key = (p, dn)\n"
+    "                satisfied = (key not in pend_k) and ((key in done_k) or (anyok and key in fail_k))\n"
     "                if not satisfied:\n"
     "                    dep_blocked.append(n)\n"
     "                    break\n"
@@ -1066,12 +1200,13 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             found.append({
                 "host": xh, "root": posixpath.normpath(str(qr)), "jobs": posixpath.normpath(str(qj)),
                 "project": project, "pool": _reg_pool_id(q), "home": xhome,
+                "standalone": bool(x.get("standalone")),
             })
 
     # 按共享域/主机分组批量读，减少 SSH 次数
     groups: dict[tuple[str, str], list[dict]] = {}
     for it in found:
-        gkey = ("home", it["home"].rstrip("/")) if it["home"] else ("host", it["host"])
+        gkey = ("home", it["home"].rstrip("/")) if it["home"] and not it.get("standalone") else ("host", it["host"])
         groups.setdefault(gkey, []).append(it)
 
     queues_out: list[dict] = []
@@ -1083,7 +1218,10 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
         for it in items:
             raw = by_rj.get((it["root"], it["jobs"])) or {}
-            snap_run = _snap_running_names(snap, it["root"], it["jobs"])
+            snap_run = _snap_running_names(
+                snap, it["root"], it["jobs"],
+                host=it["host"], home=it["home"], standalone=it.get("standalone", False),
+            )
             rows = []
             counts = {"total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0}
             for row in raw.get("rows") or []:
@@ -1179,7 +1317,10 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 
     snap = snapshot() if snap is None else snap
     target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
-    snap_run = _snap_running_names(snap, target["root"], target["jobs"])
+    snap_run = _snap_running_names(
+        snap, target["root"], target["jobs"],
+        host=target["host"], home=target["home"], standalone=target.get("standalone", False),
+    )
     busy = [n for n in clean_names if n in snap_run]
     if busy:
         raise QueueError(409, f"任务正在运行中，禁止删除：{'、'.join(busy)}")
@@ -1241,16 +1382,21 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if same_file:
         if before_name and before_name in clean_names:
             raise QueueError(400, f"插前目标 {before_name} 不能与被重排任务同名")
-        snap_run = _snap_running_names(snap, src["root"], src["jobs"])
+        snap_run = _snap_running_names(
+            snap, src["root"], src["jobs"],
+            host=src["host"], home=src["home"], standalone=src.get("standalone", False),
+        )
         busy = [n for n in clean_names if n in snap_run]
         if busy:
             raise QueueError(409, f"任务正在运行中，禁止重排：{'、'.join(busy)}")
         if before_name and before_name in snap_run:
             raise QueueError(409, f"任务 {before_name} 已在运行，不能插在它前面")
 
+        dep_ctx = _dep_status_context(src, snap) if before_name else {}
         res = _run_remote(src["host"], src["home"], _REMOTE_REORDER, {
             "root": src["root"], "jobs": src["jobs"], "project": project,
             "names": clean_names, "before": before_name,
+            **dep_ctx,
         }, ssh_fn=ssh_fn)
         changed = bool(res.get("changed"))
         actor = who.name if who else "system"
@@ -1275,18 +1421,26 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
             "out": f"[labmon] {msg}\n",
         }
 
-    snap_run = _snap_running_names(snap, src["root"], src["jobs"])
+    snap_run = _snap_running_names(
+        snap, src["root"], src["jobs"],
+        host=src["host"], home=src["home"], standalone=src.get("standalone", False),
+    )
     busy = [n for n in clean_names if n in snap_run]
     if busy:
         raise QueueError(409, f"源任务正在运行中，禁止挪行：{'、'.join(busy)}")
 
+    dep_ctx = _dep_status_context(src, snap) if before_name else {}
+
     # 步骤 1：在源清单锁内预检并抽取原行
     ext = _run_remote(src["host"], src["home"], _REMOTE_EXTRACT, {
         "root": src["root"], "jobs": src["jobs"], "names": clean_names,
+        "project": project,
+        **({"peer_queues": dep_ctx["peer_queues"]} if dep_ctx else {}),
     }, ssh_fn=ssh_fn)
     raw_lines = ext.get("lines") or []
-    src_done = set(ext.get("done") or ())
-    src_failed = set(ext.get("failed") or ())
+    d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
+    d_failed = {(x[0], x[1]) for x in (ext.get("disk_failed") or ())}
+    d_pending = {(x[0], x[1]) for x in (ext.get("disk_pending") or ())}
 
     parsed_items: list[dict] = []
     for ln in raw_lines:
@@ -1296,11 +1450,15 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if before_name:
         if before_name in clean_names:
             raise QueueError(400, f"插前目标 {before_name} 不能与被迁任务同名")
+        done_k = {(x[0], x[1]) for x in (dep_ctx.get("board_done") or ())} | d_done
+        fail_k = {(x[0], x[1]) for x in (dep_ctx.get("board_failed") or ())} | d_failed
+        pend_k = ({(x[0], x[1]) for x in (dep_ctx.get("board_pending") or ())} - (d_done | d_failed)) | d_pending
         dep_blocked = []
         for it in parsed_items:
             keys = WD.dep_keys(dict(it["job"], project=project))
             for p, dn, anyok in keys:
-                satisfied = (p == project and (dn in src_done or (anyok and dn in src_failed)))
+                key = (p, dn)
+                satisfied = (key not in pend_k) and ((key in done_k) or (anyok and key in fail_k))
                 if not satisfied:
                     dep_blocked.append(it["name"])
                     break

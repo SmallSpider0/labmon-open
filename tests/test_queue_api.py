@@ -537,6 +537,67 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(evs[0]["actor"], "amy")
         self.assertEqual(evs[0]["project"], "pa")
 
+    def test_move_reorder_cross_list_deps_and_standalone_isolation(self):
+        """#400 复审回归：跨清单/跨项目已完成依赖允许插前（pending 覆盖旧结果），独立主机同名路径运行快照不误拦。"""
+        amy = self._ident("amy", "user")
+
+        # 1. 跨清单依赖：q2 中 t1 已 .done，q1 中 t_ready 依赖 after=t1，允许插到 t_wait 前
+        (self.pa_root / "q2.txt").write_text("t1 | echo t1\n")
+        (self.pa_root / "results" / "_q2" / "t1.done").write_text("")
+        (self.pa_root / "q1.txt").write_text(
+            "# labmon: par=2\n"
+            "t_wait | echo wait  # after=ext_missing\n"
+            "t_ready | echo ready  # after=t1\n"
+            "t_xproj | echo xproj  # after=pb/b_done\n"
+        )
+        (self.pa_root / "results" / "_q1" / "current").write_text("")
+        r_peer = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_wait", snap=self.snap)
+        self.assertTrue(r_peer["changed"])
+        lines_p = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_p, ["t_ready", "t_wait", "t_xproj"])
+
+        # 2. 跨项目依赖：pb 项目快照里 b_done 已 done，允许 t_xproj 插到 t_wait 前
+        ST.save_json(PJ.out_dir("pb") / "snapshot.json", {
+            "lanes": [{"id": "l1", "host": "h3", "label": "qb", "logs_dir": "logs"}],
+            "hosts": [{"id": "h3", "label": "h3"}],
+            "jobs": [{"id": "b_done", "lane": "l1", "status": "done", "end_ts": 1700000000}],
+        })
+        r_xp = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_xproj"], before="t_wait", snap=self.snap)
+        self.assertTrue(r_xp["changed"])
+        lines_xp = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_xp, ["t_ready", "t_xproj", "t_wait"])
+
+        # 3. 跨清单 t1.done 被删（回到 pending），即使看板快照曾有旧 done 记录，也按实盘 pending 覆盖并拒绝插前 400
+        (self.pa_root / "results" / "_q2" / "t1.done").unlink()
+        ST.save_json(PJ.out_dir("pa") / "snapshot.json", {
+            "lanes": [{"id": "l2", "host": "h2", "label": "q2", "logs_dir": "logs"}],
+            "hosts": [{"id": "h2", "label": "h2"}],
+            "jobs": [{"id": "t1", "lane": "l2", "status": "done", "end_ts": 1700000000}],
+        })
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 4. 独立主机快照里有同路径同名的运行中任务，不得误拦本机重排
+        iso_snap = json.loads(json.dumps(self.snap))
+        iso_snap["hosts"].append({
+            "id": "ext1", "worker_up": True, "standalone": True, "home": "/ext1/labmon",
+            "status": {
+                "running": [
+                    {"project": "pa", "name": "t_xproj", "root": str(self.pa_root), "queue": "q1.txt"},
+                    {"project": "pa", "name": "t_ready", "root": str(self.pa_root), "queue": "q1.txt"},
+                ],
+            },
+        })
+        iso_snap["regs"].append({
+            "host": "ext1", "home": "/ext1/labmon", "standalone": True,
+            "queues": [{"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa"}],
+        })
+        r_iso = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_xproj"], before="t_ready", snap=iso_snap)
+        self.assertTrue(r_iso["changed"])
+        lines_iso = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_iso, ["t_xproj", "t_ready", "t_wait"])
+
     def test_set_par_update_and_window_deadlock_reject(self):
         """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""
         amy = self._ident("amy", "user")
