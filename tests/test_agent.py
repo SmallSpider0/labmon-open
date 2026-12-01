@@ -1298,6 +1298,85 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             ("unlock", ("win32_tok", lock_path)),
         ])
 
+    def test_vram_quota_propagated_to_status_and_fit_snapshot(self):
+        """P2 回归：vram_quota_gb 写入 status.json 的 room.vram_cap，fit_snapshot 还原后与真实 place 同口径。"""
+        from labmon.worker import common as WC
+        from labmon.worker import core as WK
+        from labmon.worker import sched as WS
+        from labmon.worker.fit import fit_snapshot
+        old_home = WC.HOME
+        WC.HOME = str(self.wh_dir)
+        try:
+            w = WK.Worker("ag-node", standalone=True)
+            Path(w.p.status).parent.mkdir(parents=True, exist_ok=True)
+            w.info = {
+                "os": "linux",
+                "mem": {"limit": 64.0, "used": 8.0, "anon": 4.0},
+                "gpus": [{"i": 0, "uuid": "G0", "total": 24576.0, "free": 24000.0, "used": 576.0}],
+                "cpus": 16,
+                "cpu_quota": 16.0,
+            }
+            w._vram_quota_gb = 8.0
+
+            now = time.time()
+            w.write_status([], [], {"tags": {}}, {"cap": 3600, "hl": 3600, "w": {}}, {}, now)
+            st = json.loads(Path(w.p.status).read_text(encoding="utf-8"))
+            self.assertEqual((st.get("room") or {}).get("vram_cap"), {"G0": 8192})
+
+            S_real = w.snapshot({"tags": {}})
+            S_fit = fit_snapshot(st)
+            self.assertEqual(S_fit["cards"][0].get("vram_cap"), 8192.0)
+
+            # 1. 历史估计 12 GiB：在 8 GiB 配额下应按有效上限封顶为整卡放行，真实 place 与 fit_snapshot 一致放行
+            req_hist = {
+                "key": "q_hist", "kind": "queue", "project": "proj-a", "name": "hist_12g", "allowed": None,
+                "ngpu": 1, "vram": 12.0, "src": "历史", "ram": 1.0, "ram_src": "提示值",
+                "cpus": 1, "cpu_src": "提示值", "excl": None, "tag": None, "hold": False, "cards": 1.0, "dur": 10.0,
+            }
+            cs_real, why_real, _ = WS.place(req_hist, S_real, now)
+            cs_fit, why_fit, _ = WS.place(req_hist, S_fit, now)
+            self.assertIsNotNone(cs_real, why_real)
+            self.assertIsNotNone(cs_fit, f"fit_snapshot 应与真实 place 一致放行历史估计任务：{why_fit}")
+
+            # 2. 显式提示值 12 GiB：超过 8 GiB 配额，fit_snapshot 与真实 place 同样判 nofit_vram 且 res=False
+            req_hint = dict(req_hist, key="q_hint", name="hint_12g", src="提示值")
+            cs_h_real, why_h_real, res_h_real = WS.place(req_hint, S_real, now)
+            cs_h_fit, why_h_fit, res_h_fit = WS.place(req_hint, S_fit, now)
+            self.assertIsNone(cs_h_real)
+            self.assertIsNone(cs_h_fit)
+            self.assertFalse(res_h_real)
+            self.assertFalse(res_h_fit)
+        finally:
+            WC.HOME = old_home
+
+    def test_queuectl_accepts_windows_drive_paths_on_agent(self):
+        """P2 回归：原生 Windows Agent 登记的盘符路径（C:/... 或 C:\\...）在 queuectl 与 workerctl 校验全链路通过。"""
+        from labmon import queuectl as QC
+        from labmon import workerctl as WCtl
+        nr, nj = QC.check_queue_path(r"C:\Users\alice\work\projects\proj-a", r"jobs\q1.txt")
+        self.assertEqual(nr, "C:/Users/alice/work/projects/proj-a")
+        self.assertEqual(nj, "jobs/q1.txt")
+        # 绝对 jobs 与 .. 穿越仍被 400 拒绝
+        with self.assertRaises(QC.QueueError):
+            QC.check_queue_path("C:/Users/alice/work", "C:/other/q.txt")
+        with self.assertRaises(QC.QueueError):
+            QC.check_queue_path("C:/Users/alice/work", r"..\escape.txt")
+        # 独立主机边界校验兼容 Windows 盘符与大小写
+        wh = CF.host_defaults({
+            "id": "win-ag", "transport": "agent",
+            "data_root": r"C:\Users\alice\work",
+        })
+        self.assertIsNone(WCtl._check_standalone_root(wh, "c:/users/alice/work/projects/proj-a"))
+        self.assertIsNotNone(WCtl._check_standalone_root(wh, "C:/Users/alice/other/proj-a"))
+        # _resolve_reg 匹配 Windows 盘符登记并放行
+        snap = {"regs": [{
+            "host": "ag-node", "home": None, "standalone": True,
+            "queues": [{"root": "C:/Users/alice/work/projects/proj-a", "jobs": "jobs/q1.txt", "project": "proj-a"}],
+        }]}
+        reg = QC._resolve_reg(None, "proj-a", "ag-node", "jobs/q1.txt", snap=snap)
+        self.assertEqual(reg["root"], "C:/Users/alice/work/projects/proj-a")
+        self.assertEqual(reg["jobs"], "jobs/q1.txt")
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""

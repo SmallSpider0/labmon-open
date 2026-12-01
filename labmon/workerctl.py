@@ -28,7 +28,7 @@ import shlex
 import subprocess
 import tarfile
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import agent as AG
 from . import lan as L
@@ -583,17 +583,14 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
         if dr.startswith("~") or root.startswith("~"):
             return None
         rt = root
-    if ".." in PurePosixPath(rt).parts:
-        return (f"独立主机须在 {dr.rstrip('/')}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
+    from .worker import pure as _WP
+    dr_disp = _WP.norm_path(dr).rstrip("/")
+    if ".." in _WP.path_parts(rt):
+        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
                 "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
-    proj = PurePosixPath(dr.rstrip("/")) / "projects"
-    target = PurePosixPath(rt)
-    try:
-        rel = target.relative_to(proj)
-    except ValueError:
-        rel = None
-    if not rel or not rel.parts:
-        return (f"独立主机须在 {dr.rstrip('/')}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
+    proj = _WP.list_path(dr, "projects")
+    if not _WP.path_under(rt, proj) or _WP.path_key(rt) == _WP.path_key(proj):
+        return (f"独立主机须在 {dr_disp}/projects/<项目>/ 下运行，避免日志与产物污染原代码仓库"
                 "（如确需原地运行，可在 hosts.toml 设 allow_outside_root = true）")
     return None
 

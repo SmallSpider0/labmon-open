@@ -7,12 +7,10 @@ from __future__ import annotations
 
 import inspect
 import json
-import posixpath
 import re
 import shlex
 import time
 import uuid
-from pathlib import PurePosixPath
 
 from . import agent as AG
 from . import config as CF
@@ -48,7 +46,7 @@ class QueueError(Exception):
 
 # ---------- 路径围栏、跨项目互斥与用户目录围栏 ----------
 def check_queue_path(root: str, jobs: str) -> tuple[str, str]:
-    """校验并规整 (root, jobs) 路径（防 .. 穿越、相对 root、绝对 jobs 与空字节/换行注入）。"""
+    """校验并规整 (root, jobs) 路径（复用 worker.pure 跨平台路径规则，防 .. 穿越、相对 root、绝对 jobs 与控制字符）。"""
     if not isinstance(root, str) or not root.strip():
         raise QueueError(400, "缺少清单目录 root")
     if not isinstance(jobs, str) or not jobs.strip():
@@ -57,21 +55,20 @@ def check_queue_path(root: str, jobs: str) -> tuple[str, str]:
         if "\x00" in val or "\r" in val or "\n" in val:
             raise QueueError(400, f"{label} 包含非法控制字符")
     r_raw, j_raw = root.strip(), jobs.strip()
-    if not posixpath.isabs(r_raw):
+    if not WP.is_abs_path(r_raw):
         raise QueueError(400, f"清单目录 root 必须是绝对路径：{r_raw}")
-    if ".." in PurePosixPath(r_raw).parts:
+    if ".." in WP.path_parts(r_raw):
         raise QueueError(400, f"清单目录 root 不允许包含 .. 路径穿越：{r_raw}")
-    if posixpath.isabs(j_raw):
+    if WP.is_abs_path(j_raw):
         raise QueueError(400, f"清单文件 jobs 必须是相对 root 的路径：{j_raw}")
-    if ".." in PurePosixPath(j_raw).parts:
+    if ".." in WP.path_parts(j_raw):
         raise QueueError(400, f"清单文件 jobs 不允许包含 .. 路径穿越：{j_raw}")
-    nr = posixpath.normpath(r_raw)
-    nj = posixpath.normpath(j_raw)
+    nr = WP.norm_path(r_raw)
+    nj = WP.norm_path(j_raw)
     if nj in ("", ".", "/"):
         raise QueueError(400, f"清单文件 jobs 路径无效：{j_raw}")
-    joined = posixpath.normpath(posixpath.join(nr, nj))
-    prefix = "/" if nr == "/" else nr + "/"
-    if not joined.startswith(prefix):
+    joined = WP.list_path(nr, nj)
+    if not WP.path_under(joined, nr) or WP.path_key(joined) == WP.path_key(nr):
         raise QueueError(400, f"清单文件 {j_raw} 逃逸出目录 {nr}")
     return nr, nj
 
@@ -139,10 +136,10 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None)
     if "{user}" in tmpl or "{person}" in tmpl:
         expanded = tmpl.replace("{user}", who.name).replace("{person}", person or who.name)
     else:
-        expanded = posixpath.join(tmpl.rstrip("/"), who.name)
-    pref = posixpath.normpath(expanded)
-    nr = posixpath.normpath(root)
-    if nr != pref and not nr.startswith(pref + "/"):
+        expanded = WP.list_path(tmpl, who.name)
+    pref = WP.norm_path(expanded)
+    nr = WP.norm_path(root)
+    if not WP.path_under(nr, pref):
         raise QueueError(403, f"共有算力池「{pool_cfg['label']}」要求普通用户的清单目录位于 {pref}/ 下（当前：{nr}）")
 
 
@@ -221,15 +218,15 @@ def validate_new_queue_name(jobs: str) -> str:
     if "\x00" in jobs or "\r" in jobs or "\n" in jobs:
         raise QueueError(400, "清单文件名包含非法控制字符")
     raw = jobs.strip()
-    if posixpath.isabs(raw):
+    if WP.is_abs_path(raw):
         raise QueueError(400, f"新清单文件名必须是相对路径：{raw}")
-    parts = PurePosixPath(raw).parts
+    parts = WP.path_parts(raw)
     if not parts or ".." in parts:
         raise QueueError(400, f"新清单文件名不允许包含 .. 路径穿越：{raw}")
-    nj = posixpath.normpath(raw)
+    nj = WP.norm_path(raw)
     if nj in ("", ".", "/"):
         raise QueueError(400, f"新清单文件名无效：{raw}")
-    for seg in PurePosixPath(nj).parts:
+    for seg in WP.path_parts(nj):
         if seg in (".", "..") or not _QUEUE_SEG_RE.fullmatch(seg):
             raise QueueError(400, f"新清单文件名含非法字符「{seg}」（仅允许字母、数字、_、.、-）")
     if not nj.endswith(".txt") or nj == ".txt" or nj.endswith("/.txt"):
@@ -250,9 +247,9 @@ def build_env_text(jobs: str, base_env: str | None = None) -> tuple[str, str, st
     old_lg_m = re.search(r"^QUEUE_LOGS=(\S+)", base_env, re.M)
     old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
     old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
-    if old_st and posixpath.normpath(old_st) == posixpath.normpath(state_rel):
+    if old_st and WP.norm_path(old_st) == WP.norm_path(state_rel):
         state_rel = f"{state_rel}_new"
-    if old_lg and posixpath.normpath(old_lg) == posixpath.normpath(logs_rel):
+    if old_lg and WP.norm_path(old_lg) == WP.norm_path(logs_rel):
         logs_rel = f"{logs_rel}_new"
 
     out_lines: list[str] = []
@@ -397,7 +394,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         raise QueueError(400, "缺少清单文件名 jobs")
     if root is not None:
         check_queue_path(root, jobs)
-    elif "\x00" in jobs or "\r" in jobs or "\n" in jobs or posixpath.isabs(jobs) or ".." in PurePosixPath(jobs).parts:
+    elif "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.is_abs_path(jobs) or ".." in WP.path_parts(jobs):
         raise QueueError(400, f"清单文件 jobs 路径无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
@@ -406,7 +403,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     if want_pool_entry and pcfg is None:
         raise QueueError(404, f"未配置算力池 {hid}")
 
-    norm_j = posixpath.normpath(jobs.strip())
+    norm_j = WP.norm_path(jobs.strip())
     matches: list[dict] = []
     foreign: list[str] = []
     for x in (snap or {}).get("regs") or []:
@@ -418,7 +415,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                 continue
             if not _host_matches(xh, q, hid, pcfg if want_pool_entry else None):
                 continue
-            hit = WP.same_list(q, root, jobs) if root else (posixpath.normpath(str(qj)) == norm_j)
+            hit = WP.same_list(q, root, jobs) if root else (WP.norm_path(str(qj)) == norm_j)
             if not hit:
                 continue
             if qp == project:
@@ -441,7 +438,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     # 同清单既在待放又在落机瞬间重复时优先取已落机的非池主机
     uniq: dict[tuple[str, str], dict] = {}
     for m in matches:
-        k = (posixpath.normpath(m["root"]), posixpath.normpath(m["jobs"]))
+        k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
         if k not in uniq or (WP.is_pool_id(uniq[k]["host"]) and not WP.is_pool_id(m["host"])):
             uniq[k] = m
     if len(uniq) > 1:
@@ -510,7 +507,7 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
     src_host = str(src.get("host") or "")
     src_sa = bool(src.get("standalone"))
     src_home = src.get("home").rstrip("/") if isinstance(src.get("home"), str) and src.get("home") else None
-    src_r, src_j = posixpath.normpath(str(src["root"])), posixpath.normpath(str(src["jobs"]))
+    src_r, src_j = WP.norm_path(str(src["root"])), WP.norm_path(str(src["jobs"]))
 
     peer_queues: list[list[str]] = []
     seen_peers: set[tuple[str, str, str]] = set()
@@ -530,8 +527,8 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
             qp, qr, qj = q.get("project"), q.get("root"), q.get("jobs")
             if not (qp and qr and qj):
                 continue
-            nr, nj = posixpath.normpath(str(qr)), posixpath.normpath(str(qj))
-            if nr == src_r and nj == src_j:
+            nr, nj = WP.norm_path(str(qr)), WP.norm_path(str(qj))
+            if WP.path_key(nr) == WP.path_key(src_r) and WP.path_key(nj) == WP.path_key(src_j):
                 continue
             k = (str(qp), nr, nj)
             if k not in seen_peers:
@@ -1156,10 +1153,10 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     if root is not None and jobs is not None:
         check_queue_path(root, jobs)
     elif root is not None:
-        if "\x00" in root or "\r" in root or "\n" in root or not posixpath.isabs(root) or ".." in PurePosixPath(root).parts:
+        if "\x00" in root or "\r" in root or "\n" in root or not WP.is_abs_path(root) or ".." in WP.path_parts(root):
             raise QueueError(400, f"清单目录 root 无效：{root}")
     elif jobs is not None:
-        if "\x00" in jobs or "\r" in jobs or "\n" in jobs or posixpath.isabs(jobs) or ".." in PurePosixPath(jobs).parts:
+        if "\x00" in jobs or "\r" in jobs or "\n" in jobs or WP.is_abs_path(jobs) or ".." in WP.path_parts(jobs):
             raise QueueError(400, f"清单文件 jobs 无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
@@ -1168,8 +1165,8 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     if want_pool and pcfg is None:
         raise QueueError(404, f"未配置算力池 {host}")
 
-    norm_j = posixpath.normpath(jobs.strip()) if jobs else None
-    norm_r = posixpath.normpath(root.strip()) if root else None
+    norm_j = WP.norm_path(jobs.strip()) if jobs else None
+    norm_r = WP.norm_path(root.strip()) if root else None
     found: list[dict] = []
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
@@ -1190,13 +1187,13 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 if not WP.same_list(q, norm_r, norm_j):
                     continue
             elif norm_r:
-                if posixpath.normpath(str(qr)) != norm_r:
+                if WP.path_key(str(qr)) != WP.path_key(norm_r):
                     continue
             elif norm_j:
-                if posixpath.normpath(str(qj)) != norm_j:
+                if WP.norm_path(str(qj)) != norm_j:
                     continue
             found.append({
-                "host": xh, "root": posixpath.normpath(str(qr)), "jobs": posixpath.normpath(str(qj)),
+                "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
                 "project": project, "pool": _reg_pool_id(q), "home": xhome,
                 "standalone": bool(x.get("standalone")),
             })
@@ -1574,10 +1571,10 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
                 raise QueueError(403, f"你没有使用源主机 {sh} 的权限")
         return _resolve_reg(who, project, sh, sj, root=root, snap=snap)
 
-    if posixpath.isabs(raw) or ".." in PurePosixPath(raw).parts:
+    if WP.is_abs_path(raw) or ".." in WP.path_parts(raw):
         raise QueueError(400, f"--env-from 清单路径无效：{raw}")
-    norm_j = posixpath.normpath(raw)
-    norm_r = posixpath.normpath(root.strip()) if root else None
+    norm_j = WP.norm_path(raw)
+    norm_r = WP.norm_path(root.strip()) if root else None
     matches: list[dict] = []
     foreign: list[str] = []
     for x in (snap or {}).get("regs") or []:
@@ -1587,7 +1584,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             qr, qj, qp = q.get("root"), q.get("jobs"), q.get("project")
             if not (qr and qj):
                 continue
-            if posixpath.normpath(str(qj)) != norm_j:
+            if WP.norm_path(str(qj)) != norm_j:
                 continue
             if qp == project:
                 if who is not None and who.role != "admin" and not U.may_host(who, xh):
@@ -1595,7 +1592,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
                     if not (qpool and PO.member(who, qpool)):
                         continue
                 matches.append({
-                    "host": xh, "root": posixpath.normpath(str(qr)), "jobs": posixpath.normpath(str(qj)),
+                    "host": xh, "root": WP.norm_path(str(qr)), "jobs": WP.norm_path(str(qj)),
                     "project": project, "pool": _reg_pool_id(q), "home": xhome,
                     "standalone": bool(x.get("standalone")),
                 })
@@ -1611,11 +1608,12 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
 
     uniq: dict[tuple[str, str], dict] = {}
     for m in matches:
-        k = (m["root"], m["jobs"])
+        k = (WP.path_key(m["root"]), WP.path_key(m["jobs"]))
         if k not in uniq or (WP.is_pool_id(uniq[k]["host"]) and not WP.is_pool_id(m["host"])):
             uniq[k] = m
     if len(uniq) > 1 and norm_r:
-        filtered = {k: v for k, v in uniq.items() if k[0] == norm_r}
+        nr_k = WP.path_key(norm_r)
+        filtered = {k: v for k, v in uniq.items() if k[0] == nr_k}
         if filtered:
             uniq = filtered
     if len(uniq) > 1:
@@ -1715,7 +1713,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                     continue
             for q in x.get("queues") or []:
                 if q.get("project") == project and q.get("root"):
-                    cand_roots.add(posixpath.normpath(str(q["root"])))
+                    cand_roots.add(WP.norm_path(str(q["root"])))
         if len(cand_roots) == 1:
             eff_root = next(iter(cand_roots))
         else:
@@ -1723,10 +1721,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
-    if data_root and posixpath.isabs(data_root):
-        proj_base = posixpath.normpath(posixpath.join(data_root, "projects"))
-        if nr == proj_base or not nr.startswith(proj_base + "/"):
-            raise QueueError(400, f"独立主机须在 {data_root.rstrip('/')}/projects/<项目>/ 下创建清单，避免污染原代码仓库")
+    if data_root and WP.is_abs_path(data_root):
+        proj_base = WP.list_path(data_root, "projects")
+        if WP.path_key(nr) == WP.path_key(proj_base) or not WP.path_under(nr, proj_base):
+            dr_disp = WP.norm_path(data_root).rstrip("/")
+            raise QueueError(400, f"独立主机须在 {dr_disp}/projects/<项目>/ 下创建清单，避免污染原代码仓库")
     check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
     check_user_root_fence(who, nr, eff_pool)
 
@@ -1799,9 +1798,9 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     norm_r: str | None = None
     if root is not None and str(root).strip():
         r_raw = str(root).strip()
-        if "\x00" in r_raw or "\r" in r_raw or "\n" in r_raw or not posixpath.isabs(r_raw) or ".." in PurePosixPath(r_raw).parts:
+        if "\x00" in r_raw or "\r" in r_raw or "\n" in r_raw or not WP.is_abs_path(r_raw) or ".." in WP.path_parts(r_raw):
             raise QueueError(400, f"清单目录 root 无效：{root}")
-        norm_r = posixpath.normpath(r_raw)
+        norm_r = WP.norm_path(r_raw)
 
     want_pool = WP.is_pool_id(hid) or hid.startswith("pool:")
     pcfg: dict | None = None
@@ -1843,8 +1842,8 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         for j in st.get("running") or []:
             if not isinstance(j, dict) or j.get("name") != job_name:
                 continue
-            jr = posixpath.normpath(str(j["root"])) if j.get("root") else None
-            if norm_r and jr and jr != norm_r:
+            jr = WP.norm_path(str(j["root"])) if j.get("root") else None
+            if norm_r and jr and WP.path_key(jr) != WP.path_key(norm_r):
                 continue
             if j.get("project") == project:
                 matches.append({"host": th, "entry": e, "job": j, "root": jr, "queue": j.get("queue")})
