@@ -4958,6 +4958,65 @@ ta("auth", "#352 推送弹窗指引、类别开关免重填密钥、令牌/Colab
   has(homeH, "设置手机推送", "空首页引导应提供设置手机推送入口");
 });
 
+/* ---------- 实验会话主动推送 GUI（#370） ---------- */
+ta("auth", "#370 实验会话主动推送卡片、实时状态、节假日过期提示、跨午夜与局部保密钥保存", async () => {
+  const cats = [
+    {id: "project_alert", label: "项目异常与告警", desc: "项目告警"},
+    {id: "host_lease", label: "主机掉线与租期", desc: "掉线与租期"},
+    {id: "session_action", label: "实验会话请求操作", desc: "会话主动推送"},
+  ];
+  const uMe = {
+    ...OWNER_ME,
+    push: {
+      set: true, kind: "bark", target: "Bark https://api.day.app，设备 key abc…yz，推送加密",
+      mute: [], cats,
+      session: {projects: [], tz: "Asia/Shanghai", cn_holidays: true, windows: []},
+      session_status: {
+        allowed: false, code: "outside_window", reason: "当前不在允许推送时段内（下次窗口：今日 18:30）",
+        next_window_text: "今日 18:30", day_kind: "weekday",
+        holiday_status: {year: 2028, covered: false, years: [2026, 2027], expired: true,
+                         warning: "2028 年中国法定节假日表尚未配置，已平滑退化为普通星期" + BAD},
+      },
+    },
+  };
+  const U = accCtx(OVU, uMe, "#/me/push");
+  run(U, "ACC.at.me = 1; ACC.me = " + JSON.stringify(uMe));
+  const h0 = page(U, "#/me/push");
+  clean(h0, "#370 session push default closed");
+  has(h0, "实验会话主动推送", "应渲染实验会话主动推送卡片");
+  has(h0, "当前拦截", "应展示顶部实时状态条");
+  has(h0, "下次窗口：今日 18:30", "应展示后端算好的下次窗口");
+  has(h0, "2028 年中国法定节假日表尚未配置", "节假日表过期时应展示温和提示且转义恶意文本");
+  has(h0, 'data-sess="mode" data-val="off"');
+  has(h0, 'data-sess="mode" data-val="all"');
+  has(h0, 'data-sess="mode" data-val="pick"');
+
+  // 切换到「指定项目」：自动填充推荐预设「非工作时间」，显示项目勾选框与预设按钮
+  run(U, 'sessAct("mode", {val: "pick"})');
+  const h1 = el(U, "view").innerHTML;
+  clean(h1, "#370 pick mode");
+  has(h1, 'data-sessproj="proj-a"', "指定项目模式应列出本人项目");
+  has(h1, "非工作时间（推荐）");
+  has(h1, "仅周末与节假日");
+  has(h1, "全天候");
+  has(h1, "跟随中国法定节假日与调休");
+
+  // 勾选项目并添加一条跨午夜时段（18:30 -> 09:00），验证跨午夜实时提示
+  run(U, 'ACC.sess.projects.add("proj-a"); sessAct("preset", {val: "custom"}); ACC.sess.windows = [{days: [1, 2, 3, 4, 5], start: "18:30", end: "09:00"}]; render(false)');
+  const h2 = el(U, "view").innerHTML;
+  clean(h2, "#370 overnight window");
+  has(h2, "跨午夜至次日 09:00（按前一天日类型）", "结束早于开始应实时提示跨午夜语义");
+
+  // 点击保存：仅提交 {session: ...}，不提交 push/key/mute
+  run(U, 'SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已保存实验会话主动推送规则"})}); };');
+  await run(U, 'sessAct("save")');
+  const sent = run(U, "SF");
+  ok(sent.length === 1 && sent[0][0] === "api/push", "保存规则应调用 api/push");
+  ok(Object.keys(sent[0][1]).join(",") === "session", "保存规则应只传 session 字段以保留原密钥");
+  ok(JSON.stringify(sent[0][1].session.projects) === JSON.stringify(["proj-a"]), "应提交勾选的项目白名单");
+  ok(sent[0][1].session.windows[0].start === "18:30" && sent[0][1].session.windows[0].end === "09:00", "应提交自定义跨午夜时段");
+});
+
 /* ---------- 移动端防溢出与首屏优先级布局回归（#354） ---------- */
 // 检查一段渲染出的 HTML 里所有 <table 均位于 .scroll 容器内，防止裸表格在窄屏下撑爆视口
 function assertAllTablesInScroll(html, label) {
