@@ -2019,13 +2019,13 @@ def _norm_queue(q: dict, hosts: list[dict], hide: float = 24) -> dict:
     return q
 
 
-def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[str] | None = None) -> dict:
+def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[str] | None = None, extra_hosts: set[str] | None = None) -> dict:
     """项目配置换一组队列（collect.reg_queues 按 worker 登记拼的），返回新配置、不改原来的：队列用到、项目里还没有的主机
     从用户级主机清单取（同 _resolve_hosts，他人 member_auto 按项目主人降级为已归还态，#244），已在的主机不动；队列在已归还的主机上、项目里又没有能代读它的在用主机时，
     也从清单里补一台（_reader 的规则）；队列补全同 load（主机换了，代读的主机跟着重算）。用户级主机清单里也没有的主机，它的队列丢掉。
     算力池里的登记（host 为 POOL，#24）：补一台合成主机 {id: pool, pool: true}（不探测），代读它的在用主机项目里没有时补进来、标 reader_only。
     scope_hosts 非 None 时（#417）：按项目级可用算力范围（projects.compute_scope）唯一收口——范围内主机按 scope_hosts 顺序补全并前置，
-    不在范围内但仍有队列的主机保留并标 out_of_scope=True（仅代读的标 reader_only=True），无队列的历史僵尸主机直接丢弃。"""
+    不在范围内但仍有队列或仍在跑跨机任务（extra_hosts）的主机保留并标 out_of_scope=True（仅代读的标 reader_only=True），无队列的历史僵尸主机直接丢弃。"""
     eff_owner = _project_owner(cfg.get("id"), owner)
     hosts = [_norm_host(project_host_for_owner(h, eff_owner)) if is_other_member_auto(h, eff_owner) else h for h in cfg["hosts"]]
     ids = {h["id"] for h in hosts}
@@ -2043,6 +2043,10 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
             ids.add(hid)
     if scope_hosts is not None:
         for hid in scope_hosts:
+            if hid not in ids:
+                add(hid)
+    if extra_hosts:
+        for hid in sorted(extra_hosts):
             if hid not in ids:
                 add(hid)
     for q in queues:
@@ -2089,7 +2093,7 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
             if h.get("pool") or h.get("ephemeral"):
                 ordered.append(h)
                 seen.add(hid)
-            elif hid in q_hosts:
+            elif hid in q_hosts or (extra_hosts and hid in extra_hosts):
                 ordered.append({**{k: v for k, v in h.items() if k != "reader_only"}, "out_of_scope": True})
                 seen.add(hid)
         for hid in via_hosts:

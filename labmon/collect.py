@@ -151,11 +151,17 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     if save:
         save_json(f, mem)
     scope_hosts: list[str] | None = None
+    running_hosts: set[str] | None = None
     pid = cfg.get("id")
     if apply_scope and pid and (PJ.compute(pid) is not None or user_hosts()):
         sc = PJ.compute_scope(pid)
         scope_hosts = list(dict.fromkeys([*sc["static_hosts"], *sc["pool_hosts"], *sc["borrowed_hosts"]]))
-    return with_queues(cfg, qs, scope_hosts=scope_hosts)
+        # 登记已搬走但原主机上仍有本项目在跑的跨机任务时，将其纳入候选探测列表，交由 _prune_out_of_scope_hosts 按实际状态裁剪
+        running_hosts = {
+            str(e["id"]) for e in (glob_snap.get("hosts") or [])
+            if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or [])
+        }
+    return with_queues(cfg, qs, scope_hosts=scope_hosts, extra_hosts=running_hosts)
 
 
 def run_probe(cfg: dict, host: dict) -> tuple[dict | None, str | None]:
@@ -826,8 +832,12 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
 
 
 def _prune_out_of_scope_hosts(snap: dict) -> None:
-    """仅在范围外主机仍有未完成车道或跨机在跑/排队任务时保留在 snap['hosts'] 中，彻底清除无活跃任务的历史僵尸主机（#417）。"""
-    active_job_hosts = {ln["host"] for ln in snap["lanes"] if ln.get("unfinished") and ln.get("host")}
+    """仅在范围外主机仍有未完成车道、跨机在跑/排队任务、或在用主机因探针失败未读到车道状态（missing 且非 returned）时保留在 snap['hosts'] 中，
+    彻底清除已确认无活跃任务的历史僵尸主机（#417）。"""
+    active_job_hosts = {
+        ln["host"] for ln in snap["lanes"]
+        if ln.get("host") and (ln.get("unfinished") or (ln.get("missing") and not ln.get("returned")))
+    }
     active_job_hosts |= {j["host"] for j in snap["jobs"] if j.get("host") and j.get("status") in ("running", "queued")}
     drop = {h["id"] for h in snap["hosts"]
             if h.get("out_of_scope") and not h.get("pool") and not h.get("ephemeral") and h["id"] not in active_job_hosts}
