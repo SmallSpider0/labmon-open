@@ -189,6 +189,12 @@ module.exports = function register(ctx) {
     has(ot, `<td class="nw">全部</td>`); has(ot, "可在调度卡撤销"); ok(!ot.includes("labmon unfocus") && !ot.includes("labmon resume"), "临时指令表不应暴露裸 CLI"); has(ot, 'data-ovr="open" data-kind="pause" data-host="srv-a" data-target="proj-b"');
     const dt = run(O, `ovrTable([{kind: "drain", target: null, h: D.hosts[0]}], false)`);
     has(dt, 'data-ovr="open" data-kind="drain" data-host="srv-a" data-target=""', "drain 的撤销按钮"); ok(!dt.includes("labmon undrain"), "drain 撤销按钮悬停不应暴露裸 CLI");
+    // 单机 focus 对管理员同样给出 GUI 撤销按钮（经 POST api/override/unfocus）
+    const ft = run(O, `ovrTable([{kind: "focus", target: "proj-b", h: D.hosts[0]}], false)`);
+    has(ft, 'data-ovr="open" data-kind="focus" data-host="srv-a" data-target="proj-b"', "单机 focus 应对管理员提供撤销按钮");
+    run(O, `POP = null; SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return new Promise(() => {}); }; ovrUndoAct("open", {kind: "focus", host: "srv-a", target: "proj-b"}); ovrUndoAct("go", {kind: "focus", host: "srv-a", target: "proj-b"})`);
+    ok(JSON.stringify(run(O, "SF")) === JSON.stringify([["api/override/unfocus", {target: "proj-b", hosts: ["srv-a"]}]]), "单机 focus 撤销应调用 api/override/unfocus：" + JSON.stringify(run(O, "SF")));
+    run(O, "POP = null");
     has(run(O, `(() => { ST.set("cardOpen", {"rec:home": true}); ST.set("recTab", {home: "ovr"}); const r = home(); ST.set("cardOpen", {}); return r; })()`), `临时指令<span class="mut">4 条</span>`, "项目级的只列一次");
   });
   t("overview", "记录：按天分组只写时分，片段写月-日 时分；平台操作合成一事；同类合并 ×N", () => {

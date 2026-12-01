@@ -8,18 +8,22 @@ function ovrTarget(o) {
 }
 let OMSG = null, OMT = 0;
 const omsg = m => { OMSG = m; clearTimeout(OMT); OMT = setTimeout(() => { OMSG = null; render(false); }, 30000); };
-// 临时指令表单机撤销权限（#241）：单机 drain 仅管理员（POST /api/override/undrain），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
+// 临时指令表单机撤销权限（#241、#396）：单机 drain / focus 仅管理员（POST /api/override/undrain|unfocus），单机 pause 管理员或符合 pauseMine 的项目主人（POST /api/override/resume）
 function canOvrUndo(o) {
   if (!LIVE || !ME || o.global || !o.h?.id) return false;
   if (o.kind === "drain") return canWeight();
+  if (o.kind === "focus") return !!o.target && canWeight();
   if (o.kind === "pause") return !!o.target && canWrite(o.target) && (!!ME.admin || (canUseHost(o.h.id) && pauseMine(o)));
   return false;
 }
 function ovrUndoPop(o) {
   const key = `${o.kind}:${o.h.id}:${o.target || ""}`, open = popIs("ovru", key);
-  const btn = `<button type="button" class="btn mini-btn undo" data-ovr="open" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(o.kind === "drain" ? "撤销这台主机的 drain 状态" : "撤销该项目在这台主机上的暂停")}>撤销</button>`;
+  const hint = o.kind === "drain" ? "撤销这台主机的 drain 状态" : o.kind === "focus" ? "撤销该项目在这台主机上的优先" : "撤销该项目在这台主机上的暂停";
+  const btn = `<button type="button" class="btn mini-btn undo" data-ovr="open" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" aria-haspopup="dialog" aria-expanded="${open}" ${tip(hint)}>撤销</button>`;
   const body = !open ? "" : (o.kind === "drain"
     ? `<b>撤销 ${esc(hostShort(o.h))} 的 drain？</b><div class="rn-note">该主机下一轮起恢复放行新任务。</div>`
+    : o.kind === "focus"
+    ? `<b>撤销 ${esc(pname(o.target))} 在 ${esc(hostShort(o.h))} 上的优先？</b><div class="rn-note">该主机下一轮起在同一人的项目之间按份额排。</div>`
     : `<b>撤销 ${esc(pname(o.target))} 在 ${esc(hostShort(o.h))} 上的暂停？</b><div class="rn-note">该主机下一轮起恢复放行此项目的新任务。</div>`)
     + (POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "");
   const go = !open ? "" : `<button type="button" class="btn pri" data-ovr="go" data-kind="${esc(o.kind)}" data-host="${esc(o.h.id)}" data-target="${esc(o.target || "")}" ${POP?.busy ? "disabled" : ""}>${POP?.busy ? "撤销中…" : "确认撤销"}</button>`;
@@ -27,7 +31,7 @@ function ovrUndoPop(o) {
 }
 async function ovrUndoAct(act, d = {}) {
   const kind = d.kind || "", host = d.host || "", target = d.target || "";
-  if (kind !== "drain" && kind !== "pause" || !host) return;
+  if (kind !== "drain" && kind !== "pause" && kind !== "focus" || !host) return;
   const h = D.hosts.find(x => x.id === host);
   const row = h?.status?.overrides?.find(x => x.kind === kind && !x.global && (x.target || "") === target);
   if (!canOvrUndo({kind, target: target || null, by: row?.by, h: h || {id: host}})) return;
@@ -36,12 +40,12 @@ async function ovrUndoAct(act, d = {}) {
   if (act !== "go" || !popIs("ovru", key) || POP.busy) return;
   POP.busy = true; POP.err = null; render(false);
   try {
-    const url = kind === "drain" ? "api/override/undrain" : "api/override/resume";
+    const url = kind === "drain" ? "api/override/undrain" : kind === "focus" ? "api/override/unfocus" : "api/override/resume";
     const body = kind === "drain" ? {target: host} : {target, hosts: [host]};
     const r = await postJSON(url, body);
     const j = await r.json().catch(() => ({}));
     if (!r.ok || (j.rc != null && j.rc !== 0)) throw new Error(j.error || (j.err || j.out || "").trim() || ("HTTP " + r.status));
-    omsg((j.out || "").trim() || (kind === "drain" ? `已撤销 ${host} 的 drain` : `已恢复 ${target}（${host}）`));
+    omsg((j.out || "").trim() || (kind === "drain" ? `已撤销 ${host} 的 drain` : kind === "focus" ? `已撤销 ${target} 的优先（${host}）` : `已恢复 ${target}（${host}）`));
     POP = null;
     return collectNow(true);
   } catch (e) {
@@ -90,6 +94,9 @@ function flagTip(k, p) {
   const f = p[k], [what] = SFLAG[k];
   const theirs = k === "paused" && f.hosts && f.by && canWrite(p.id) && !canWeight() ? f.hosts.filter(h => h in f.by && !pauseMine({by: f.by[h]})) : [];
   if (f.hosts) {
+    if (k === "focus" && !canWeight()) {
+      return `只在 ${flagHosts(f)} 上单独下的${what}${f.until ? `，到 ${tsNear(f.until)}` : ""}；撤销请联系管理员`;
+    }
     const mine = f.hosts.filter(h => !theirs.includes(h));
     const parts = [];
     if (mine.length) parts.push(`可在 ${flagHosts({hosts: mine})} 主机页的「临时指令」撤销`);
