@@ -246,7 +246,9 @@ def collect_cpu_count(cg_root: Optional[str] = None) -> Optional[float]:
     host_n = os.cpu_count()
     if quota is not None:
         eff = min(quota, float(host_n)) if host_n else quota
-        eff = round(eff, 2)
+        eff = round(eff, 4)
+        if eff <= 0.0:
+            eff = 0.0001
         return float(int(eff)) if eff == int(eff) else eff
     return float(host_n) if host_n else None
 

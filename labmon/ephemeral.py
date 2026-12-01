@@ -529,7 +529,9 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
 
     gpus = _norm_gpus(body.get("gpus"), hid)
     cpu_pct = _num(body.get("cpu_pct"), "cpu_pct", lo=0.0, hi=100.0)
-    cpu_count = _num(body.get("cpu_count"), "cpu_count", lo=0.1, hi=1024.0)
+    cpu_count = _num(body.get("cpu_count"), "cpu_count", lo=0.0, hi=1024.0)
+    if cpu_count is not None and cpu_count <= 0.0:
+        raise EphemeralError(400, "cpu_count 须大于 0")
     mem = _norm_mem(body.get("mem"))
     storage = _norm_storage(body.get("storage"))
     raw_started_at = _cal_ts(body.get("started_at"), offset, t)
@@ -679,7 +681,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             "client_offset": round(eff_offset, 3),
             "gpus": gpus,
             "cpu_pct": round(cpu_pct, 1) if cpu_pct is not None else None,
-            "cpu_count": (int(cpu_count) if cpu_count == int(cpu_count) else round(cpu_count, 2)) if cpu_count is not None else None,
+            "cpu_count": (int(cpu_count) if cpu_count == int(cpu_count) else round(cpu_count, 4)) if cpu_count is not None else None,
             "mem": mem,
             "storage": storage,
             "jobs": jobs,

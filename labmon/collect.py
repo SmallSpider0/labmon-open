@@ -645,7 +645,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                         rec["cpu_pct"] = round(min(100.0, max(0.0, float(cpu_pct))), 1)
                         used_c = round(rec["cpu_pct"] / 100.0 * cpu_cnt, 2) if cpu_cnt else None
                         hd["cpu"] = {"used": used_c, "quota": float(cpu_cnt) if cpu_cnt else None,
-                                     "cpus": (int(cpu_cnt) if cpu_cnt == int(cpu_cnt) else round(float(cpu_cnt), 2)) if cpu_cnt else None,
+                                     "cpus": (int(cpu_cnt) if cpu_cnt == int(cpu_cnt) else round(float(cpu_cnt), 4)) if cpu_cnt else None,
                                      "pct": rec["cpu_pct"]}
                         hd["cpu_pct"] = rec["cpu_pct"]
                 hd["mounts"] = []

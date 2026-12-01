@@ -1342,13 +1342,29 @@ class EphemeralGpuMetricsTest(unittest.TestCase):
             (cg1 / "cpuacct" / "cpuacct.usage").write_text(str(3_000_000_000))  # +2s over 4s with 2 cores = 25%
             self.assertEqual(s1.sample(now_mono=204.0), 25.0)
 
-        # 3. 服务端接受小数 cgroup cpu_count（如 1.5）
+        # 3. 服务端接受小数与极小正数 cgroup cpu_count（如 1.5 与 0.05），拒绝 <= 0
         t0 = 1_800_000_000.0
         body = _sample_payload(host_id="colab-frac", instance_id="inst-frac", client_t=t0)
         body["cpu_count"] = 1.5
         res, _ = EP.push(body, who="boss", t=t0)
         self.assertTrue(res["ok"])
         self.assertEqual(ST.load_json(EP._file("colab-frac"), {})["cpu_count"], 1.5)
+
+        (cg2 / "cpu.max").write_text("5000 100000\n")
+        with mock.patch.object(LE.os, "cpu_count", return_value=8):
+            small_c = LE.collect_cpu_count(str(cg2))
+        self.assertEqual(small_c, 0.05)
+        body_small = _sample_payload(host_id="colab-small", instance_id="inst-small", client_t=t0)
+        body_small["cpu_count"] = small_c
+        res_s, _ = EP.push(body_small, who="boss", t=t0)
+        self.assertTrue(res_s["ok"])
+        self.assertEqual(ST.load_json(EP._file("colab-small"), {})["cpu_count"], 0.05)
+
+        body_zero = _sample_payload(host_id="colab-zero", instance_id="inst-zero", client_t=t0)
+        body_zero["cpu_count"] = 0.0
+        with self.assertRaises(EP.EphemeralError) as cm:
+            EP.push(body_zero, who="boss", t=t0)
+        self.assertEqual(cm.exception.code, 400)
 
 
 if __name__ == "__main__":
