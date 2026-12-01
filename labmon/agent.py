@@ -445,6 +445,17 @@ def _merged_queue_id(q: dict) -> str:
     return "q:" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
+def _merged_check_id(c: dict) -> str:
+    """为跨项目合并后的自定义检查生成基于完整命令规格的唯一 ID，杜绝不同项目同名检查互相覆盖。"""
+    payload = json.dumps({
+        "if": c.get("if"),
+        "cmd": c.get("cmd"),
+        "detail": list(c.get("detail") or []),
+        "timeout": c.get("timeout", 20),
+    }, sort_keys=True, ensure_ascii=False)
+    return "c:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _merged_probe_spec(hid: str, h: dict) -> dict:
     """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目。"""
     ch = _chan(hid)
@@ -459,8 +470,10 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
             if m not in mounts:
                 mounts.append(m)
         for c in sp.get("checks") or []:
-            if isinstance(c, dict) and c.get("id") and c["id"] not in checks_by_id:
-                checks_by_id[c["id"]] = c
+            if isinstance(c, dict) and c.get("id"):
+                mcid = _merged_check_id(c)
+                if mcid not in checks_by_id:
+                    checks_by_id[mcid] = dict(c, id=mcid)
         for q in sp.get("queues") or []:
             if not isinstance(q, dict):
                 continue
@@ -788,7 +801,10 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
 
     probe = st.get("probe") if isinstance(st.get("probe"), dict) else None
     want_qs = [q for q in spec.get("queues") or [] if not _is_wildcard_queue(q)]
+    want_cs = [c for c in spec.get("checks") or [] if isinstance(c, dict) and c.get("id")]
     p_qs = (probe.get("queues") or {}) if probe else {}
+    raw_cs = (probe.get("checks") or []) if probe else []
+    p_cs = {str(x["id"]): x for x in raw_cs if isinstance(x, dict) and x.get("id")} if isinstance(raw_cs, list) else (raw_cs if isinstance(raw_cs, dict) else {})
 
     def _find_queue_res(q: dict) -> dict | None:
         """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果。"""
@@ -805,11 +821,27 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
             return p_qs[qid]
         return None
 
-    # 若探针结果缺失本项目任一普通队列（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
+    def _find_check_res(c: dict) -> dict | None:
+        """只按完整检查规格生成的唯一探针键匹配，绝不误拿其他项目同名检查的结果。"""
+        mcid = _merged_check_id(c)
+        if mcid in p_cs and isinstance(p_cs[mcid], dict):
+            return p_cs[mcid]
+        # 兼容单项目未合并探针（p_cs 不含任何 c: 合并键时按原 id 回退）
+        cid = str(c.get("id") or "")
+        if cid and cid in p_cs and isinstance(p_cs[cid], dict) and not any(k.startswith("c:") for k in p_cs):
+            return p_cs[cid]
+        return None
+
+    # 若探针结果缺失本项目任一普通队列或自定义检查（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
     need_now = probe is None
     if not need_now and want_qs:
         for q in want_qs:
             if _find_queue_res(q) is None:
+                need_now = True
+                break
+    if not need_now and want_cs:
+        for c in want_cs:
+            if _find_check_res(c) is None:
                 need_now = True
                 break
     if need_now:
@@ -819,7 +851,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if probe is None:
             return None, res.get("error") or "Agent 暂未上报探针数据"
 
-    # 只回映当前项目 spec 声明的队列（普通队列按 q["id"]，通配符发现队列按 f"{qid}:{sub}" 保留展开子条目）
+    # 只回映当前项目 spec 声明的队列与检查，按本项目自己的 id 索引，不混入其他项目的结果
     out = dict(probe)
     mapped_q: dict = {}
     for q in spec.get("queues") or []:
@@ -848,6 +880,12 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if found is not None:
             mapped_q[qid] = found
     out["queues"] = mapped_q
+    mapped_c: list[dict] = []
+    for c in want_cs:
+        found_c = _find_check_res(c)
+        if found_c is not None:
+            mapped_c.append(dict(found_c, id=str(c["id"])))
+    out["checks"] = mapped_c
     return out, None
 
 

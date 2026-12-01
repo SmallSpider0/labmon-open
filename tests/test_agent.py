@@ -819,6 +819,99 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         c_ok, _ = hc.request("POST", "/api/agent/sync", body={"status": {}}, timeout=10.0)
         self.assertEqual(c_ok, 200)
 
+    def test_merged_probe_unique_check_ids_across_projects(self):
+        """P2 回归：同一 Agent 主机上两个项目配置同名自定义检查（如 ready）但命令不同，互不覆盖并各自精准回映。"""
+        PJ.put_config("proj-c1", (
+            'id = "proj-c1"\ntitle = "C1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "ready"\nlabel = "检查1"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-c2", (
+            'id = "proj-c2"\ntitle = "C2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "ready"\nlabel = "检查2"\ncmd = "false"\n'
+        ), {}, None, owner="boss")
+        cfg1, cfg2 = PJ.load_cfg("proj-c1"), PJ.load_cfg("proj-c2")
+        h1 = next(h for h in cfg1["hosts"] if h["id"] == "ag-node")
+        h2 = next(h for h in cfg2["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-c1", C.probe_spec(cfg1, h1))
+        AG.register_probe_spec("ag-node", "proj-c2", C.probe_spec(cfg2, h2))
+
+        merged = AG._merged_probe_spec("ag-node", next(h for h in CF.active_hosts() if h["id"] == "ag-node"))
+        cids = [c["id"] for c in merged["checks"]]
+        self.assertEqual(len(cids), 2)
+        self.assertEqual(len(set(cids)), 2)
+
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+
+        p1, e1 = AG.probe_for_project(cfg1, h1)
+        p2, e2 = AG.probe_for_project(cfg2, h2)
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        c1_map = {x["id"]: x for x in p1["checks"]}
+        c2_map = {x["id"]: x for x in p2["checks"]}
+        self.assertEqual(set(c1_map.keys()), {"ready"})
+        self.assertEqual(set(c2_map.keys()), {"ready"})
+        self.assertEqual(c1_map["ready"]["state"], "ok", p1["checks"])
+        self.assertEqual(c2_map["ready"]["state"], "fail", p2["checks"])
+
+    def test_incremental_jsonl_batched_without_skipping_rows(self):
+        """P2 回归：两次同步间新增超过 max_rows（如 121 条）usage 时，分批发送且游标只推到本批末尾，第 1 条永不丢失。"""
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        lines = [json.dumps({"t0": now - 10, "t1": now, "name": f"job_{i:03d}", "project": "proj-a"}) for i in range(125)]
+        (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        got_names = []
+        orig_req = self.agent.http.request
+
+        def spy_req(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                got_names.extend([r["name"] for r in (body.get("usage") or [])])
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=spy_req):
+            ok1, _ = self.agent.sync_once()
+            self.assertTrue(ok1)
+            ok2, _ = self.agent.sync_once()
+            self.assertTrue(ok2)
+        # 第一批 120 条（job_000..job_119），第二批 5 条（job_120..job_124），全部 125 条按序无遗漏
+        self.assertEqual(len(got_names), 125)
+        self.assertEqual(got_names[0], "job_000")
+        self.assertEqual(got_names[-1], "job_124")
+
+    def test_poll_loop_does_not_tight_loop_while_put_pending_sync(self):
+        """P2 回归：服务端有新 put 但 sync 线程尚未落盘时，长轮询记录已见 put_sig 并阻塞等待，不退化为紧密高频循环。"""
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": False}}})
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        # 服务端更新 put，但此时不跑 sync_once，只跑 _poll_loop
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": True}}})
+        poll_calls = []
+        orig_req = self.agent.http.request
+
+        def spy_poll(method, path, body=None, timeout=30.0):
+            if path.startswith("/api/agent/poll"):
+                poll_calls.append(path)
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=spy_poll):
+            self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+            self._poll_thread.start()
+            time.sleep(0.35)
+            self.agent.stop()
+            self._poll_thread.join(timeout=3)
+            self._poll_thread = None
+        # 首次立即收到 has_put=True 唤醒 sync，第二次携带已获知 put_sig 阻塞等待（poll_timeout=1s），0.35s 内最多 2 次请求
+        self.assertLessEqual(len(poll_calls), 3, f"长轮询疑似退化为紧密循环：{len(poll_calls)} 次")
+        self.assertTrue(self.agent._wake_sync.is_set())
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""

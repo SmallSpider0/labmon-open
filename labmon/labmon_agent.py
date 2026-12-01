@@ -627,6 +627,7 @@ class LabmonAgent:
         self._host_cfg: Dict[str, Any] = {}
         self._probe_spec: Optional[Dict[str, Any]] = None
         self._put_sig: str = ""
+        self._poll_seen_put_sig: str = ""
         self._bundle_sha: Optional[str] = self._read_bundle_sha()
         self._ev_offset: int = 0
         self._usage_offset: int = 0
@@ -673,6 +674,7 @@ class LabmonAgent:
         if wh_changed:
             # 目录切换：旧目录的 put 签名、bundle 版本与日志游标全部失效，确保新目录完整落盘配置与代码包
             self._put_sig = ""
+            self._poll_seen_put_sig = ""
             self._bundle_sha = self._read_bundle_sha()
             self._ev_offset = 0
             self._usage_offset = 0
@@ -786,37 +788,81 @@ class LabmonAgent:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---------------- 采集与探针 ----------------
-    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False) -> Tuple[List[dict], int]:
-        """只读增量 JSONL 并返回 (行列表, 新游标)，绝不提前修改自身游标（仅在 sync 成功后由调用方提交）。"""
+    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False) -> Tuple[List[dict], int, bool]:
+        """读取增量 JSONL 并返回 (行列表, 本批提交游标, 是否还有未读完的后续行)，绝不提前修改自身游标：
+        - 首次启动 full=True：读取尾部最近 max_rows 行并将游标置为已读完整行末尾（避免老主机历史大文件淹没首次同步）；
+        - 常规增量 full=False：从旧游标顺序逐行读取最多 max_rows 条有效 JSON 记录，游标仅推进到本批实际读完的字节末尾，
+          不截断跳过前面记录；末尾未写完的半行（无换行符）不推进游标，留待下一轮继续读取。"""
         cur_off = getattr(self, offset_attr, 0)
         if not os.path.isfile(path):
-            return [], 0
+            return [], 0, False
         try:
             sz = os.path.getsize(path)
             off = 0 if full else cur_off
             if off > sz:
                 off = 0
             if not full and off == sz:
-                return [], off
+                return [], off, False
+            if full:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                last_nl = raw.rfind(b"\n")
+                if last_nl >= 0:
+                    complete = raw[:last_nl + 1]
+                    new_off = last_nl + 1
+                else:
+                    complete = raw
+                    new_off = len(raw)
+                rows = []
+                for line in complete.decode("utf-8", "replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                        if isinstance(d, dict):
+                            rows.append(d)
+                    except ValueError:
+                        continue
+                return rows[-max_rows:], new_off, False
+            rows = []
+            new_off = off
+            has_more = False
             with open(path, "rb") as fh:
                 if off > 0:
                     fh.seek(off)
-                raw = fh.read()
-                new_off = fh.tell()
-            rows = []
-            for line in raw.decode("utf-8", "replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                    if isinstance(d, dict):
-                        rows.append(d)
-                except ValueError:
-                    continue
-            return rows[-max_rows:], new_off
+                while len(rows) < max_rows:
+                    pos_before = fh.tell()
+                    bline = fh.readline()
+                    if not bline:
+                        break
+                    # 仅当读到完整换行或文件已达末尾且为有效 JSON 时推进游标
+                    is_complete = bline.endswith(b"\n")
+                    line = bline.decode("utf-8", "replace").strip()
+                    if not line:
+                        if is_complete:
+                            new_off = fh.tell()
+                        else:
+                            new_off = pos_before
+                            break
+                        continue
+                    try:
+                        d = json.loads(line)
+                        if isinstance(d, dict):
+                            rows.append(d)
+                        new_off = fh.tell()
+                    except ValueError:
+                        if is_complete:
+                            # 完整行但本身损坏，跳过避免永久卡死游标
+                            new_off = fh.tell()
+                        else:
+                            # 尚未写完的半行，不推进游标等下一轮补全
+                            new_off = pos_before
+                            break
+                has_more = new_off < sz
+            return rows, new_off, has_more
         except OSError:
-            return [], cur_off
+            return [], cur_off, False
 
     def _read_log_tail(self, path: str, max_lines: int = 80) -> List[str]:
         if not os.path.isfile(path):
@@ -974,8 +1020,8 @@ class LabmonAgent:
                 stopped = None
 
         full = self._first_sync
-        events, next_ev_off = self._read_tail_jsonl(os.path.join(hdir, "events.jsonl"), "_ev_offset", 200, full=full)
-        usage, next_usage_off = self._read_tail_jsonl(os.path.join(hdir, "usage.jsonl"), "_usage_offset", 3000 if full else 120, full=full)
+        events, next_ev_off, more_ev = self._read_tail_jsonl(os.path.join(hdir, "events.jsonl"), "_ev_offset", 200, full=full)
+        usage, next_usage_off, more_usage = self._read_tail_jsonl(os.path.join(hdir, "usage.jsonl"), "_usage_offset", 3000 if full else 120, full=full)
         log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60)
         regs = self._read_local_regs(hdir) if status is None else []
 
@@ -1005,10 +1051,12 @@ class LabmonAgent:
         code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
             return False, code
-        # 仅在服务端确认 200 后才提交增量日志游标，失败时下次自动重发不丢记录
+        # 仅在服务端确认 200 后才提交增量日志游标，失败时下次自动重发不丢记录；若有后续批次立刻唤醒续传
         self._ev_offset = next_ev_off
         self._usage_offset = next_usage_off
         self._first_sync = False
+        if more_ev or more_usage:
+            self._wake_sync.set()
 
         if isinstance(resp.get("sync_interval"), (int, float)) and resp["sync_interval"] >= 5:
             self.interval = int(resp["sync_interval"])
@@ -1021,9 +1069,11 @@ class LabmonAgent:
         if isinstance(resp.get("put"), dict):
             self._write_put_files(resp["put"])
             self._put_sig = str(resp.get("put_sig") or "")
+            self._poll_seen_put_sig = self._put_sig
         elif resp.get("put_sig") and not wh_changed:
             # 目录切换时绝不确认旧目录的 put_sig，等新目录拿到完整 put 后再记签名
             self._put_sig = str(resp["put_sig"])
+            self._poll_seen_put_sig = self._put_sig
 
         # 按需拉取最新 worker/probe 代码包（仅在需要时）
         want_sha = resp.get("worker_bundle_sha")
@@ -1744,7 +1794,8 @@ class LabmonAgent:
                 backoff = 2.0   # 检测到系统休眠唤醒，立即重置退避快速恢复
             last_wall = now_wall
             try:
-                qs = urllib.parse.urlencode({"timeout": self.poll_timeout, "put_sig": self._put_sig})
+                poll_sig = self._poll_seen_put_sig or self._put_sig
+                qs = urllib.parse.urlencode({"timeout": self.poll_timeout, "put_sig": poll_sig})
                 code, resp = self.http.request("GET", "/api/agent/poll?" + qs, timeout=self.poll_timeout + 10)
                 if code == 200 and isinstance(resp, dict):
                     backoff = 2.0
@@ -1752,6 +1803,13 @@ class LabmonAgent:
                     for cmd in cmds:
                         self._handle_and_ack(cmd)
                     if resp.get("has_put"):
+                        srv_sig = str(resp.get("put_sig") or "")
+                        if srv_sig and srv_sig != self._poll_seen_put_sig:
+                            # 单独记录长轮询已获知的配置签名，防止同步落盘前长轮询退化为高频紧密循环；
+                            # 真正落盘确认仍由 sync_once() 使用 self._put_sig 完成
+                            self._poll_seen_put_sig = srv_sig
+                        elif not srv_sig:
+                            self._stop.wait(1.0)
                         self._wake_sync.set()
                     continue
                 if code == 401:
