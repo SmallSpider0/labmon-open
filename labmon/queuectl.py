@@ -543,7 +543,7 @@ _REMOTE_COMMON = (
     "            nm, cmd = line.split('|', 1)\n"
     "            rows.append((idx, nm.strip(), cmd, line))\n"
     "    return rows\n"
-    "def _dep_keys(cmd, project):\n"
+    "def _dep_keys_full(cmd, project):\n"
     "    tail = cmd[len(re.split(r'\\s#', cmd, 1)[0]):]\n"
     "    out = []\n"
     "    for k in ('after', 'afterany'):\n"
@@ -555,8 +555,10 @@ _REMOTE_COMMON = (
     "                    p, n = a.split('/', 1)\n"
     "                else:\n"
     "                    p, n = project, a\n"
-    "                out.append((p, n))\n"
+    "                out.append((p, n, k == 'afterany'))\n"
     "    return out\n"
+    "def _dep_keys(cmd, project):\n"
+    "    return [(p, n) for p, n, _ in _dep_keys_full(cmd, project)]\n"
     "def _check_cycle(text, project, done, failed, running=()):\n"
     "    m = PAR_RE.search(text or '')\n"
     "    par = max(1, int(m.group(1))) if m else 1\n"
@@ -778,6 +780,86 @@ _REMOTE_EXTRACT = _REMOTE_COMMON + (
     "        sys.exit(2)\n"
     "    lines = [by_name[n] for n in names]\n"
     "print(json.dumps({'ok': True, 'lines': lines, 'done': sorted(done), 'failed': sorted(failed)}, ensure_ascii=False))\n"
+)
+
+_REMOTE_REORDER = _REMOTE_COMMON + (
+    "cfg = json.loads(sys.argv[1])\n"
+    "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
+    "names = cfg['names']\n"
+    "before = cfg.get('before')\n"
+    "want = set(names)\n"
+    "jp = os.path.join(root, jobs)\n"
+    "if not os.path.isfile(jp):\n"
+    "    print(json.dumps({'ok': False, 'code': 404, 'error': '清单文件不存在：%s' % jp}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "lk_path = jp + '.lock'\n"
+    "with open(lk_path, 'w') as lk:\n"
+    "    try:\n"
+    "        fcntl.flock(lk, fcntl.LOCK_EX)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    txt = open(jp).read()\n"
+    "    st_dir = _env_state(root, jobs)\n"
+    "    cur, done, failed = _read_state(st_dir)\n"
+    "    busy = [n for n in names if n in cur]\n"
+    "    if busy:\n"
+    "        print(json.dumps({'ok': False, 'code': 409, 'error': '任务正在运行中，禁止重排：%s' % '、'.join(busy)}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    ended = [n for n in names if n in done or n in failed]\n"
+    "    if ended:\n"
+    "        print(json.dumps({'ok': False, 'code': 409, 'error': '任务已结束（.done/.failed），不能重排：%s' % '、'.join(ended)}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    parsed = _parse_lines(txt)\n"
+    "    first_row = {}\n"
+    "    for idx, nm, cmd, raw in parsed:\n"
+    "        first_row.setdefault(nm, (idx, cmd, raw))\n"
+    "    missing = [n for n in names if n not in first_row]\n"
+    "    if missing:\n"
+    "        print(json.dumps({'ok': False, 'code': 404, 'error': '清单中找不到任务：%s' % '、'.join(missing)}, ensure_ascii=False))\n"
+    "        sys.exit(2)\n"
+    "    before_idx = None\n"
+    "    if before:\n"
+    "        if before in want:\n"
+    "            print(json.dumps({'ok': False, 'code': 400, 'error': '插前目标 %s 不能与被重排任务同名' % before}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        if before not in first_row:\n"
+    "            print(json.dumps({'ok': False, 'code': 404, 'error': '找不到插前目标任务：%s' % before}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        if before in cur or before in done or before in failed:\n"
+    "            print(json.dumps({'ok': False, 'code': 409, 'error': '任务 %s 已在运行或已结束，不能插在它前面' % before}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        before_idx = first_row[before][0]\n"
+    "        dep_blocked = []\n"
+    "        for n in names:\n"
+    "            for p, dn, anyok in _dep_keys_full(first_row[n][1], project):\n"
+    "                satisfied = (p == project and (dn in done or (anyok and dn in failed)))\n"
+    "                if not satisfied:\n"
+    "                    dep_blocked.append(n)\n"
+    "                    break\n"
+    "        if dep_blocked:\n"
+    "            print(json.dumps({'ok': False, 'code': 400, 'error': '被重排任务 %s 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 %s 前面（防止逆序阻塞或成环）' % ('、'.join(dep_blocked), before)}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "    move_idx = {idx for idx, nm, _, _ in parsed if nm in want}\n"
+    "    raw_lines = txt.splitlines()\n"
+    "    kept = [(i, l) for i, l in enumerate(raw_lines) if i not in move_idx]\n"
+    "    moved_lines = [first_row[n][2] for n in names]\n"
+    "    if before_idx is not None:\n"
+    "        ins_pos = next(pos for pos, (i, _) in enumerate(kept) if i == before_idx)\n"
+    "        new_lines = [l for _, l in kept[:ins_pos]] + moved_lines + [l for _, l in kept[ins_pos:]]\n"
+    "    else:\n"
+    "        new_lines = [l for _, l in kept] + moved_lines\n"
+    "    changed = (new_lines != raw_lines)\n"
+    "    if changed:\n"
+    "        new_txt = '\\n'.join(new_lines) + ('\\n' if new_lines else '')\n"
+    "        cyc = _check_cycle(new_txt, project, done, failed, cur)\n"
+    "        if cyc:\n"
+    "            print(json.dumps({'ok': False, 'code': 400, 'error': '重排后依赖成环或窗口死锁，已拒绝落盘：%s' % cyc}, ensure_ascii=False))\n"
+    "            sys.exit(2)\n"
+    "        tmp = '%s.tmp.%d' % (jp, os.getpid())\n"
+    "        with open(tmp, 'w') as f:\n"
+    "            f.write(new_txt)\n"
+    "        os.replace(tmp, jp)\n"
+    "print(json.dumps({'ok': True, 'reordered': names, 'changed': changed, 'total': len(_parse_lines('\\n'.join(new_lines)))}, ensure_ascii=False))\n"
 )
 
 _REMOTE_PAR = _REMOTE_COMMON + (
@@ -1124,12 +1206,15 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str, to_host: str, to_jobs: str,
               job_names: list[str], *, from_root: str | None = None, to_root: str | None = None,
               before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
-    """同项目跨清单安全挪行（服务 rebalance: 闭环）：
-    1. 校验源/目标同项目归属、权限与路径围栏；
-    2. 在源清单锁内预检并抽取原行，核对均未跑/未结束；若指定 before 且被迁行带未完 after=/afterany= 依赖则硬拒 400（复用 #291 口径）；
-    3. 先原子写入目标清单（校验重名与成环；失败则源端毫发无损）；
-    4. 再原子从源清单移除（若源端异常则明确报错并提示已写入目标，绝不静默丢任务）；
-    5. 记录看板审计日志。"""
+    """同项目跨清单安全挪行（服务 rebalance: 闭环）与同清单内原子重排（#400）：
+    - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（_REMOTE_REORDER）：
+      核对未运行/未结束、--before 锚点与未完成依赖护栏、过 _check_cycle（含 par_window_blocks）后原子落盘并记审计；
+    - 跨清单时：
+      1. 校验源/目标同项目归属、权限与路径围栏；
+      2. 在源清单锁内预检并抽取原行，核对均未跑/未结束；若指定 before 且被迁行带未完 after=/afterany= 依赖则硬拒 400（复用 #291 口径）；
+      3. 先原子写入目标清单（校验重名与成环；失败则源端毫发无损）；
+      4. 再原子从源清单移除（若源端异常则明确报错并提示已写入目标，绝不静默丢任务）；
+      5. 记录看板审计日志。"""
     try:
         LS.need("修改队列清单")
     except CF.ConfigError as e:
@@ -1144,10 +1229,51 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     snap = snapshot() if snap is None else snap
     src = _resolve_reg(who, project, from_host, from_jobs, root=from_root, snap=snap)
     dst = _resolve_reg(who, project, to_host, to_jobs, root=to_root, snap=snap)
-    if src["host"] == dst["host"] and WP.same_list(src, dst["root"], dst["jobs"]):
-        raise QueueError(400, "源清单与目标清单是同一条清单，无需挪行")
-    if src["home"] and dst["home"] and src["home"].rstrip("/") == dst["home"].rstrip("/") and WP.same_list(src, dst["root"], dst["jobs"]):
-        raise QueueError(400, "源清单与目标清单指向同一共享盘文件，无需挪行")
+    same_file = (
+        (src["host"] == dst["host"] and WP.same_list(src, dst["root"], dst["jobs"]))
+        or (
+            not src.get("standalone") and not dst.get("standalone")
+            and bool(src["home"] and dst["home"])
+            and src["home"].rstrip("/") == dst["home"].rstrip("/")
+            and WP.same_list(src, dst["root"], dst["jobs"])
+        )
+    )
+    if same_file:
+        if before_name and before_name in clean_names:
+            raise QueueError(400, f"插前目标 {before_name} 不能与被重排任务同名")
+        snap_run = _snap_running_names(snap, src["root"], src["jobs"])
+        busy = [n for n in clean_names if n in snap_run]
+        if busy:
+            raise QueueError(409, f"任务正在运行中，禁止重排：{'、'.join(busy)}")
+        if before_name and before_name in snap_run:
+            raise QueueError(409, f"任务 {before_name} 已在运行，不能插在它前面")
+
+        res = _run_remote(src["host"], src["home"], _REMOTE_REORDER, {
+            "root": src["root"], "jobs": src["jobs"], "project": project,
+            "names": clean_names, "before": before_name,
+        }, ssh_fn=ssh_fn)
+        changed = bool(res.get("changed"))
+        actor = who.name if who else "system"
+        pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
+        summary = "、".join(clean_names[:5]) + (f" 等 {len(clean_names)} 条" if len(clean_names) > 5 else "")
+        if changed:
+            msg = f"{actor} 重排 {src['host']}:{src['jobs']} 的 {len(clean_names)} 条任务（{pos}）：{summary}"
+            log_events([{
+                "kind": "queue_edit", "host": src["host"], "project": project,
+                "action": "reorder", "actor": actor,
+                "queue": f"{src['root']}/{src['jobs']}",
+                "jobs": clean_names, "before": before_name, "msg": msg,
+            }])
+        else:
+            msg = f"{src['host']}:{src['jobs']} 任务顺序无变化（{pos}）：{summary}"
+        return {
+            "ok": True, "project": project,
+            "from": {"host": src["host"], "root": src["root"], "jobs": src["jobs"]},
+            "to": {"host": dst["host"], "root": dst["root"], "jobs": dst["jobs"]},
+            "moved": clean_names, "before": before_name,
+            "reordered": True, "changed": changed,
+            "out": f"[labmon] {msg}\n",
+        }
 
     snap_run = _snap_running_names(snap, src["root"], src["jobs"])
     busy = [n for n in clean_names if n in snap_run]

@@ -404,6 +404,139 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["jobs"], ["j3"])
 
+    def test_move_same_list_reorder(self):
+        """#400：同清单（含同共享盘不同入口）单锁原子重排（插前/置尾/幂等/运行中与已完成 409/锚点冲突/依赖护栏/死锁拒绝/审计）。"""
+        amy = self._ident("amy", "user")
+
+        # 准备并行清单：j1 已 done，j2 运行中，其余未跑；t_wait 等外部未完成任务 ext_u
+        (self.pa_root / "q1.txt").write_text(
+            "# labmon: par=2\n"
+            "j1 | echo 1\n"
+            "j2 | echo 2\n"
+            "t_wait | echo wait  # after=ext_u\n"
+            "t1 | echo t1\n"
+            "t2 | echo t2\n"
+            "t3 | echo t3\n"
+        )
+        (self.pa_root / "results" / "_q1" / "j1.done").write_text("")
+        (self.pa_root / "results" / "_q1" / "j_fail.failed").write_text("")
+        (self.pa_root / "results" / "_q1" / "current").write_text("j2 99999 2026-11-29 07:00:00 h1\n")
+
+        # 1. 同清单 --before 插前（按传入顺序 [t3, t2] 插到 t_wait 前）
+        r1 = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t3", "t2"], before="t_wait", snap=self.snap)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["reordered"])
+        self.assertTrue(r1["changed"])
+        self.assertEqual(r1["moved"], ["t3", "t2"])
+        self.assertEqual(r1["before"], "t_wait")
+        lines1 = [ln for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(
+            [ln.split("|", 1)[0].strip() for ln in lines1],
+            ["j1", "j2", "t3", "t2", "t_wait", "t1"],
+        )
+
+        # 2. 同清单省 --before 置尾（带未完成 after= 依赖允许置尾）
+        r2 = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_wait"], snap=self.snap)
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["reordered"])
+        self.assertTrue(r2["changed"])
+        lines2 = [ln for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(
+            [ln.split("|", 1)[0].strip() for ln in lines2],
+            ["j1", "j2", "t3", "t2", "t1", "t_wait"],
+        )
+
+        # 3. 幂等：顺序未变化时不改盘、返回 changed=False
+        before_txt = (self.pa_root / "q1.txt").read_text()
+        r3 = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_wait"], snap=self.snap)
+        self.assertTrue(r3["ok"])
+        self.assertTrue(r3["reordered"])
+        self.assertFalse(r3["changed"])
+        self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
+
+        # 4. 运行中、已完成(.done) 或已失败(.failed) 任务重排拒绝 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["j2"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["j1"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["j_fail"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 5. --before 锚点同名 400、缺失 404、已运行/已完成 409
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t1"], before="t1", snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t1"], before="no_such", snap=self.snap)
+        self.assertEqual(cm.exception.code, 404)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t1"], before="j2", snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t1"], before="j1", snap=self.snap)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 6. 带未完成 after= 依赖的任务禁止 --before 插前（返 400），原文件不变
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_wait"], before="t3", snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("after=/afterany=", cm.exception.msg)
+        self.assertEqual((self.pa_root / "q1.txt").read_text(), before_txt)
+
+        # 7. 带已满足依赖（after=j1 且 j1 已 done，afterany=j_fail 且 j_fail 已 failed）允许 --before 插前
+        (self.pa_root / "q1.txt").write_text(
+            "# labmon: par=2\n"
+            "j1 | echo 1\n"
+            "t1 | echo t1\n"
+            "t_ok_after | echo ok  # after=j1\n"
+            "t_ok_any | echo any  # afterany=j_fail\n"
+        )
+        r_ok = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ok_after", "t_ok_any"], before="t1", snap=self.snap)
+        self.assertTrue(r_ok["changed"])
+        lines_ok = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_ok, ["j1", "t_ok_after", "t_ok_any", "t1"])
+
+        # 8. 重排引入串行逆序依赖（u1 被置尾排到等它的 d1 后面）-> _check_cycle 拒绝 400、不落盘
+        (self.pa_root / "q2.txt").write_text("u1 | echo u1\nd1 | echo d1  # after=u1\n")
+        q2_serial = (self.pa_root / "q2.txt").read_text()
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h2", "q2.txt", "h2", "q2.txt", ["u1"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_serial)
+
+        # 9. 重排引入并行窗口死锁（par=2，把上游 u1 置尾导致前两行 a1/a2 均等窗口外 u1）-> 拒绝 400、不落盘
+        (self.pa_root / "q2.txt").write_text(
+            "# labmon: par=2\n"
+            "u1 | echo u1\n"
+            "a1 | echo a1  # after=u1\n"
+            "a2 | echo a2  # after=u1\n"
+        )
+        q2_par = (self.pa_root / "q2.txt").read_text()
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h2", "q2.txt", "h2", "q2.txt", ["u1"], snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("并行窗口 par=2 被占满", cm.exception.msg)
+        self.assertEqual((self.pa_root / "q2.txt").read_text(), q2_par)
+
+        # 10. 同共享盘域不同主机入口指向同一文件时同样走单锁原子重排
+        shared_snap = json.loads(json.dumps(self.snap))
+        shared_snap["regs"][1]["queues"].append({"root": str(self.pa_root), "jobs": "q1.txt", "project": "pa"})
+        r_shared = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h2", "q1.txt", ["t1"], before="t_ok_after", snap=shared_snap)
+        self.assertTrue(r_shared["reordered"])
+        self.assertTrue(r_shared["changed"])
+        lines_sh = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_sh, ["j1", "t1", "t_ok_after", "t_ok_any"])
+
+        # 11. 审计日志落盘：仅对实际变更的 4 次（r1、r2、r_ok、r_shared）写入 queue_edit(action="reorder")，幂等 r3 不写
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "reorder"]
+        self.assertEqual(len(evs), 4)
+        self.assertEqual(evs[0]["jobs"], ["t1"])
+        self.assertEqual(evs[0]["actor"], "amy")
+        self.assertEqual(evs[0]["project"], "pa")
+
     def test_set_par_update_and_window_deadlock_reject(self):
         """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""
         amy = self._ident("amy", "user")
@@ -687,6 +820,17 @@ class QueueOpsAndServerTest(unittest.TestCase):
             })) as r:
                 d = json.loads(r.read())
                 self.assertEqual(d["added"], ["j9"])
+
+            # #400：POST /api/queue/move 同清单原子重排 200（把 j9 插到 j2 前）
+            with amy_op.open(_post("/api/queue/move", {
+                "project": "pa", "from_host": "h1", "from_jobs": "q1.txt",
+                "to_host": "h1", "to_jobs": "q1.txt", "names": ["j9"], "before": "j2",
+            })) as r:
+                d = json.loads(r.read())
+                self.assertTrue(d["ok"])
+                self.assertTrue(d["reordered"])
+                self.assertTrue(d["changed"])
+                self.assertEqual(d["moved"], ["j9"])
 
             # 超 256 KiB 请求体 413
             big_payload = {"project": "pa", "host": "h1", "jobs": "q1.txt", "lines": ["j10 | " + "a" * (QCTL.QUEUE_MAX_BYTES + 100)]}
