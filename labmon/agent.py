@@ -431,9 +431,17 @@ def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:
         ch.probe_specs[str(project_id)] = spec
 
 
+def _is_wildcard_queue(q: dict) -> bool:
+    """队列规格是否为通配符自动发现（discover 或 root/jobs 含 glob 通配符）。"""
+    if q.get("discover"):
+        return True
+    s = f"{q.get('root') or ''}{q.get('jobs') or ''}"
+    return any(c in s for c in "*?[")
+
+
 def _merged_queue_id(q: dict) -> str:
-    """为跨项目合并后的探针队列生成基于路径的唯一 ID，杜绝不同项目同名队列（如 train）互相覆盖。"""
-    key = f"{q.get('type') or ''}|{q.get('root') or ''}|{q.get('jobs') or ''}"
+    """为跨项目合并后的探针队列生成基于路径的唯一 ID，杜绝不同项目同名队列（如 train 或 auto）互相覆盖。"""
+    key = f"{q.get('type') or ''}|{q.get('root') or ''}|{q.get('jobs') or ''}|{bool(q.get('discover'))}"
     return "q:" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
@@ -456,12 +464,11 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
         for q in sp.get("queues") or []:
             if not isinstance(q, dict):
                 continue
-            qk = (q.get("type"), q.get("root"), q.get("jobs"))
+            qk = (q.get("type"), q.get("root"), q.get("jobs"), bool(q.get("discover")))
             # 同一条清单在多个规格中出现时保留完整配置（若某一方未开 sleep_skip 则不短路）
-            # 并统一分配跨项目唯一的路径探针 ID，避免不同项目同名 id（如 train）在 probe.main() 中互相覆盖
+            # 普通队列与通配符发现队列均分配跨项目唯一的路径探针 ID，避免同名 id（如 train / auto）互覆盖
             q_copy = dict(q)
-            if not q_copy.get("discover"):
-                q_copy["id"] = _merged_queue_id(q_copy)
+            q_copy["id"] = _merged_queue_id(q_copy)
             prev = queues_by_key.get(qk)
             if prev is None:
                 queues_by_key[qk] = q_copy
@@ -780,7 +787,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         return None, f"Agent 心跳超时（{round(age)} 秒未同步）"
 
     probe = st.get("probe") if isinstance(st.get("probe"), dict) else None
-    want_qs = [q for q in spec.get("queues") or [] if not q.get("discover")]
+    want_qs = [q for q in spec.get("queues") or [] if not _is_wildcard_queue(q)]
     p_qs = (probe.get("queues") or {}) if probe else {}
 
     def _find_queue_res(q: dict) -> dict | None:
@@ -798,7 +805,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
             return p_qs[qid]
         return None
 
-    # 若探针结果缺失本项目任一队列（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
+    # 若探针结果缺失本项目任一普通队列（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
     need_now = probe is None
     if not need_now and want_qs:
         for q in want_qs:
@@ -812,12 +819,30 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if probe is None:
             return None, res.get("error") or "Agent 暂未上报探针数据"
 
-    # 只回映当前项目 spec 声明的队列，按本项目自己的 q["id"] 索引，不混入其他项目的队列结果
+    # 只回映当前项目 spec 声明的队列（普通队列按 q["id"]，通配符发现队列按 f"{qid}:{sub}" 保留展开子条目）
     out = dict(probe)
     mapped_q: dict = {}
     for q in spec.get("queues") or []:
         qid = q.get("id")
         if not qid:
+            continue
+        if _is_wildcard_queue(q):
+            mid = _merged_queue_id(q)
+            prefix_merged = mid + ":"
+            matched_any = False
+            for pk, pv in p_qs.items():
+                if isinstance(pk, str) and pk.startswith(prefix_merged) and isinstance(pv, dict):
+                    item = dict(pv)
+                    if isinstance(item.get("discovered"), dict):
+                        item["discovered"] = dict(item["discovered"], **{"from": qid})
+                    mapped_q[f"{qid}:{pk[len(prefix_merged):]}"] = item
+                    matched_any = True
+            if not matched_any:
+                # 兼容未合并单项目探针直接产出 f"{qid}:{sub}" 的情形
+                prefix_raw = qid + ":"
+                for pk, pv in p_qs.items():
+                    if isinstance(pk, str) and pk.startswith(prefix_raw) and isinstance(pv, dict) and not pv.get("_key"):
+                        mapped_q[pk] = pv
             continue
         found = _find_queue_res(q)
         if found is not None:

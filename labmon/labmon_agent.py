@@ -252,6 +252,88 @@ def _par_window_blocks(lanes, todo_keys, worker_home: Optional[str] = None):
     return _par_window_blocks_fallback(lanes, todo_keys)
 
 
+def _list_dep_marks(names, done, failed, running=(), worker_home: Optional[str] = None):
+    """按清单正文筛选实盘标记：优先复用唯一 worker.pure.list_dep_marks。"""
+    mod = _load_worker_pure(worker_home)
+    fn = getattr(mod, "list_dep_marks", None) if mod is not None else None
+    if callable(fn):
+        return fn(names, done, failed, running)
+    present = set(names or ())
+    d_set = set(done or ())
+    f_set = set(failed or ())
+    r_set = set(running or ())
+    m_done = {n for n in present if n in d_set}
+    m_failed = {n for n in present if n not in d_set and n in f_set}
+    m_pending = {n for n in present if n not in d_set and n not in f_set} | r_set
+    return m_done, m_failed, m_pending
+
+
+def _merge_dep_state(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending,
+                     worker_home: Optional[str] = None):
+    """合并看板快照与远端实盘依赖状态表：优先复用唯一 worker.pure.merge_dep_state。"""
+    mod = _load_worker_pure(worker_home)
+    fn = getattr(mod, "merge_dep_state", None) if mod is not None else None
+    if callable(fn):
+        return fn(board_done, board_failed, board_pending, disk_done, disk_failed, disk_pending)
+    idx = {}
+    for x in (board_done or ()):
+        idx[(x[0], x[1])] = "done"
+    for x in (board_failed or ()):
+        idx[(x[0], x[1])] = "failed"
+    for x in (board_pending or ()):
+        idx[(x[0], x[1])] = "pending"
+    for x in (disk_done or ()):
+        idx[(x[0], x[1])] = "done"
+    for x in (disk_failed or ()):
+        idx[(x[0], x[1])] = "failed"
+    for x in (disk_pending or ()):
+        idx[(x[0], x[1])] = "pending"
+    return idx
+
+
+def _dep_keys_full(cmd: str, project: str) -> List[Tuple[str, str, bool]]:
+    tail = cmd[len(re.split(r"\s#", cmd, 1)[0]):]
+    out = []
+    for k in ("after", "afterany"):
+        for v in re.findall(r"(?<![\w-])%s=(\S+)" % k, tail):
+            for a in v.split(","):
+                if not a:
+                    continue
+                if "/" in a:
+                    p, n = a.split("/", 1)
+                else:
+                    p, n = project, a
+                out.append((p, n, k == "afterany"))
+    return out
+
+
+def _collect_disk_deps(project: str, root: str, jobs: str, parsed, cur: set, done: set, failed: set,
+                       peer_queues, worker_home: Optional[str] = None):
+    """与 queuectl._REMOTE_COMMON._collect_disk_deps 同口径收集本清单及同域其他已登记清单的实盘依赖状态。"""
+    m_done, m_failed, m_pending = _list_dep_marks([nm for _, nm, _, _ in parsed], done, failed, cur, worker_home=worker_home)
+    d_done = {(project, n) for n in m_done}
+    d_failed = {(project, n) for n in m_failed}
+    d_pending = {(project, n) for n in m_pending}
+    for item in (peer_queues or ()):
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        qp, pr, pj = item[0], item[1], item[2]
+        p_cur, p_done, p_failed = _read_queue_state(_env_var(pr, pj, "QUEUE_STATE", "results/_queue"))
+        p_names = []
+        pjp = _safe_join(pr, pj)
+        if pjp and os.path.isfile(pjp):
+            try:
+                with open(pjp, "r", encoding="utf-8", errors="replace") as pfh:
+                    p_names = [pnm for _, pnm, _, _ in _parse_queue_lines(pfh.read())]
+            except OSError:
+                p_names = []
+        pm_done, pm_failed, pm_pending = _list_dep_marks(p_names, p_done, p_failed, p_cur, worker_home=worker_home)
+        d_done |= {(qp, n) for n in pm_done}
+        d_failed |= {(qp, n) for n in pm_failed}
+        d_pending |= {(qp, n) for n in pm_pending}
+    return d_done, d_failed, d_pending
+
+
 def _env_path_for(root: str, jobs: str) -> str:
     return os.path.join(root, re.sub(r"\.txt$", ".env", jobs))
 
@@ -423,11 +505,13 @@ def _safe_inside_projects(data_root: str, root: str) -> bool:
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA 与多地址切换） ----------------
 class _HttpClient:
-    def __init__(self, urls: List[str], token: str, ca_path: Optional[str] = None) -> None:
+    def __init__(self, urls: List[str], token: str, ca_path: Optional[str] = None,
+                 token_file: Optional[str] = None) -> None:
         self.urls = [u.rstrip("/") for u in urls if u.strip()]
         if not self.urls:
             raise RuntimeError("至少需要一个看板地址（--url）")
         self._token = token
+        self._token_file = _expand(token_file) if token_file else None
         self._idx = 0
         self._lock = threading.Lock()
         ctx: Optional[ssl.SSLContext] = None
@@ -440,6 +524,21 @@ class _HttpClient:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self._opener = urllib.request.build_opener(*handlers)
 
+    def _reload_token(self) -> bool:
+        """若配置了 token_file 且文件内容已更新为新令牌，则热更新内存中的令牌并返回 True。"""
+        if not self._token_file or not os.path.isfile(self._token_file):
+            return False
+        try:
+            with open(self._token_file, "r", encoding="utf-8") as fh:
+                fresh = fh.read().strip()
+        except OSError:
+            return False
+        with self._lock:
+            if fresh and fresh != self._token:
+                self._token = fresh
+                return True
+        return False
+
     def current_url(self) -> str:
         with self._lock:
             return self.urls[self._idx % len(self.urls)]
@@ -450,15 +549,18 @@ class _HttpClient:
                 self._idx = (self._idx + 1) % len(self.urls)
 
     def request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 30.0) -> Tuple[int, dict]:
-        """发送 JSON 请求；遇 409 standby 或网络错误且有多地址时自动轮转下一个地址。"""
+        """发送 JSON 请求；遇 409 standby 或网络错误且有多地址时自动轮转；遇 401 尝试从 token_file 热重载一次。"""
         tried = 0
+        reloaded = False
         last_err: Optional[Exception] = None
         while tried < len(self.urls):
             tried += 1
             base = self.current_url()
             url = base + path
+            with self._lock:
+                tok = self._token
             headers = {
-                "Authorization": "Bearer " + self._token,
+                "Authorization": "Bearer " + tok,
                 "Accept": "application/json",
             }
             data = None
@@ -476,6 +578,10 @@ class _HttpClient:
                     j = json.loads(raw) if raw.strip() else {"error": str(e)}
                 except ValueError:
                     j = {"error": raw[:300] or str(e)}
+                if e.code == 401 and not reloaded and self._reload_token():
+                    reloaded = True
+                    tried -= 1
+                    continue
                 if e.code == 409 and j.get("standby") and len(self.urls) > 1 and tried < len(self.urls):
                     self._rotate()
                     continue
@@ -505,9 +611,10 @@ class LabmonAgent:
         python_bin: Optional[str] = None,
         interval: int = DEFAULT_INTERVAL,
         poll_timeout: int = POLL_TIMEOUT_S,
+        token_file: Optional[str] = None,
     ) -> None:
         self.host_id = host_id
-        self.http = _HttpClient(urls, token, ca_path=ca_path)
+        self.http = _HttpClient(urls, token, ca_path=ca_path, token_file=token_file)
         self.data_root = _expand(data_root)
         self.worker_home = _expand(worker_home) if worker_home else os.path.join(self.data_root, "labmon")
         self.python_bin = python_bin or sys.executable or "python3"
@@ -1412,6 +1519,30 @@ class LabmonAgent:
                     return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "找不到插前目标任务：%s" % before}}
                 if before in cur or before in done or before in failed:
                     return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "任务 %s 已在运行或已结束，不能插在它前面" % before}}
+                # 与 queuectl._REMOTE_REORDER 同口径：复用唯一 list_dep_marks + merge_dep_state 拦截未完成依赖插前
+                d_done, d_failed, d_pending = _collect_disk_deps(
+                    project, root, jobs, parsed, cur, done, failed, p.get("peer_queues"), worker_home=self.worker_home,
+                )
+                dep_idx = _merge_dep_state(
+                    p.get("board_done"), p.get("board_failed"), p.get("board_pending"),
+                    d_done, d_failed, d_pending, worker_home=self.worker_home,
+                )
+                dep_blocked = []
+                for n in names:
+                    for dp, dn, anyok in _dep_keys_full(first_row[n][1], project):
+                        st = dep_idx.get((dp, dn))
+                        satisfied = (st == "done") or (anyok and st == "failed")
+                        if not satisfied:
+                            dep_blocked.append(n)
+                            break
+                if dep_blocked:
+                    return {
+                        "ok": False, "rc": 2,
+                        "data": {
+                            "ok": False, "code": 400,
+                            "error": "被重排任务 %s 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 %s 前面（防止逆序阻塞或成环）" % ("、".join(dep_blocked), before),
+                        },
+                    }
             drop_idx = {idx for idx, nm, _, _ in parsed if nm in want}
             moved_lines = [first_row[n][2] for n in names]
             raw_lines = txt.splitlines()
@@ -1454,14 +1585,27 @@ class LabmonAgent:
             ended = [n for n in names if n in done or n in failed]
             if ended:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "源任务已结束（.done/.failed），不能挪行：%s" % "、".join(ended)}}
+            parsed = _parse_queue_lines(txt)
             by_name = {}
-            for _, nm, _, raw in _parse_queue_lines(txt):
+            for _, nm, _, raw in parsed:
                 by_name.setdefault(nm, raw.strip())
             missing = [n for n in names if n not in by_name]
             if missing:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "源清单中找不到任务：%s" % "、".join(missing)}}
             lines = [by_name[n] for n in names]
-        return {"ok": True, "rc": 0, "data": {"ok": True, "lines": lines, "done": sorted(done), "failed": sorted(failed)}}
+            d_done, d_failed, d_pending = _collect_disk_deps(
+                p.get("project") or "", root, jobs, parsed, cur, done, failed,
+                p.get("peer_queues"), worker_home=self.worker_home,
+            )
+        return {
+            "ok": True, "rc": 0,
+            "data": {
+                "ok": True, "lines": lines, "done": sorted(done), "failed": sorted(failed),
+                "disk_done": [list(x) for x in d_done],
+                "disk_failed": [list(x) for x in d_failed],
+                "disk_pending": [list(x) for x in d_pending],
+            },
+        }
 
     def _op_queue_par(self, p: dict) -> dict:
         root, jobs, project, par = p["root"], p["jobs"], p["project"], int(p["par"])
@@ -1734,11 +1878,16 @@ def _install_service(args: argparse.Namespace) -> int:
         ) % (hid, exec_s)
         _write_atomic(unit_path, unit)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, shell=False)
-        r = subprocess.run(["systemctl", "--user", "enable", "--now", unit_name], capture_output=True, text=True, shell=False)
-        if r.returncode != 0:
-            _log("systemctl --user enable --now 失败：%s" % (r.stderr or r.stdout).strip())
+        r_en = subprocess.run(["systemctl", "--user", "enable", unit_name], capture_output=True, text=True, shell=False)
+        if r_en.returncode != 0:
+            _log("systemctl --user enable 失败：%s" % (r_en.stderr or r_en.stdout).strip())
             return 1
-        print("[labmon-agent] 已安装并启动 systemd 用户服务：%s" % unit_name)
+        # 使用 restart 而非 enable --now，确保已运行的 Agent 在令牌轮换重装后立即重载新令牌与配置
+        r = subprocess.run(["systemctl", "--user", "restart", unit_name], capture_output=True, text=True, shell=False)
+        if r.returncode != 0:
+            _log("systemctl --user restart 失败：%s" % (r.stderr or r.stdout).strip())
+            return 1
+        print("[labmon-agent] 已安装并重启 systemd 用户服务：%s" % unit_name)
         return 0
 
     print("[labmon-agent] 当前平台（%s）请使用对应平台任务计划运行：%s" % (sys.platform, " ".join(argv)))
@@ -1797,6 +1946,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _uninstall_service(args)
 
     tok = _resolve_token(args.token, args.token_file, args.host)
+    tok_file = args.token_file or (_token_file_path(args.host) if os.path.isfile(_token_file_path(args.host)) else None)
     urls = [u.strip() for u in args.url.split(",") if u.strip()]
     agent = LabmonAgent(
         urls, args.host, tok,
@@ -1805,6 +1955,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         worker_home=args.worker_home,
         python_bin=args.python,
         interval=args.interval,
+        token_file=tok_file,
     )
     if args.once:
         ok, code = agent.sync_once()

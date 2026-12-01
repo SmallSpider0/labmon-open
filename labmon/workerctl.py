@@ -575,7 +575,7 @@ def _check_standalone_root(h: dict, root: str) -> str | None:
     dr = str(h.get("data_root") or "")
     if not dr:
         return None
-    if not h.get("ssh"):
+    if not h.get("ssh") and not is_agent(h):
         import os as _os
         dr = _os.path.expanduser(dr)
         rt = _os.path.expanduser(root)

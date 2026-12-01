@@ -1311,22 +1311,34 @@ class SchedMixin:
         至少 1（写 cpus=0 的不记账，也给 1）。"""
         return cpus_export(cpu_threads(j["est"]), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), job_ngpu(j), self.info.get("gpus") or ())
 
-    def mem_room(self):
-        """labmon 的任务全停时容器内存还能放多少（GiB）：上限 − labmon 之外收不回的内存 − 借来的主机上给对方留着、对方还没用上的部分。
-        labmon 之外 = 收不回的内存（mem.anon，不算页缓存）− 我们任务的实测：读数据留下的页缓存内核会先回收，不算别人的（#4 维护者定）。
-        若主机配置了 mem_quota_gb（个人电脑/独立机防卡顿软上限，#402），可用容量同时受 mem_quota_gb 封顶。
-        读不到上限时为 None。在跑任务的记账由快照（snapshot）里的 jobs 扣（ram_free）。"""
+    def _mem_bounds(self):
+        """统一计算内存可用上限与安全余量 (room, margin)（GiB）：
+        - 未配 mem_quota_gb 或配额不低于物理上限时，按物理上限与 ram_margin(limit) 计算；
+        - 配了小于物理上限的 mem_quota_gb 时，余量按 ram_margin(mem_quota_gb) 缩放到配额口径（避免整机大余量吃光小配额），
+          同时 room 受 phys_room - phys_margin + eff_margin 封顶，保证物理紧张时仍严守物理安全线。"""
         m = self.info.get("mem")
         if not m or not m.get("limit"):
-            return None
+            return None, None
+        limit = float(m["limit"])
         obs = sum((j.get("use") or {}).get("ram") or 0.0 for j in self.running.values())
         k = self.keep() or {}
         left = max(0.0, k["ram"] - (self.other["ram"] or 0.0)) if k.get("ram") and self.held() else 0.0
-        room = m["limit"] - max(0.0, m["anon"] - obs) - left
+        phys_room = limit - max(0.0, m["anon"] - obs) - left
+        phys_margin = ram_margin(limit)
         mq = getattr(self, "_mem_quota_gb", None)
-        if mq is not None and mq > 0:
-            room = min(room, float(mq))
-        return room
+        if mq is not None and mq > 0 and float(mq) < limit:
+            mq_f = float(mq)
+            eff_margin = ram_margin(mq_f)
+            room = min(mq_f, phys_room - phys_margin + eff_margin)
+            return room, eff_margin
+        return phys_room, phys_margin
+
+    def mem_room(self):
+        """labmon 的任务全停时容器内存还能放多少（GiB）：上限 − labmon 之外收不回的内存 − 借来的主机上给对方留着、对方还没用上的部分。
+        labmon 之外 = 收不回的内存（mem.anon，不算页缓存）− 我们任务的实测：读数据留下的页缓存内核会先回收，不算别人的（#4 维护者定）。
+        若主机配置了 mem_quota_gb（个人电脑/独立机防卡顿软上限，#402），由 _mem_bounds 与安全余量统一协调口径。
+        读不到上限时为 None。在跑任务的记账由快照（snapshot）里的 jobs 扣（ram_free）。"""
+        return self._mem_bounds()[0]
 
     def cpu_room(self):
         """labmon 的任务全停时还能给多少核（与 mem_room 同构）：记账上限（配额向下取整）− labmon 之外的 − 给对方留的 − ka.sh 停不了的保活。
@@ -1381,7 +1393,8 @@ class SchedMixin:
                           "unacct_mb": (unacct.get(u) or {}).get("deduct") or 0.0,
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})
-        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": self.mem_room(), "margin": ram_margin(m["limit"]) if m.get("limit") else None,
+        mem_room, mem_margin = self._mem_bounds()
+        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": list(gp), "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},

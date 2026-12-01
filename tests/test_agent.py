@@ -170,6 +170,35 @@ class AgentConfigAndPermTest(unittest.TestCase):
         sim2 = wm.sim_snapshot(sim, cut=None)
         self.assertAlmostEqual(sim2["cards"][0]["free"], 8.0 * 1024.0, places=1)
 
+        # P2 回归：64 GiB 物理机配 mem_quota_gb=8.0 时，不应被整机 8 GiB margin 吃光导致 1 GiB 任务放不下
+        Path(w.p.sched).write_text(json.dumps({
+            "standalone": True, "cpu_quota": 4, "mem_quota_gb": 8.0, "vram_quota_gb": 8.0,
+        }), encoding="utf-8")
+        w.policy()
+        snap_small = w.snapshot({"tags": {}})
+        self.assertAlmostEqual(snap_small["room"] - snap_small["margin"], 7.0, places=1)
+        req_1g = {
+            "key": "q1", "kind": "queue", "project": "p1", "name": "j1", "allowed": None,
+            "ngpu": 0, "vram": 0.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+            "cpus": 1, "excl": None, "tag": None, "hold": False, "cards": 0.0, "dur": 10.0,
+        }
+        cs_ok, why_ok, _ = wm.place(req_1g, snap_small, time.time())
+        self.assertIsNotNone(cs_ok, f"8 GiB 配额下 1 GiB 任务应放行，实际拒绝：{why_ok}")
+        # 物理内存真紧缺时（64 GiB 物理机 anon=54 → 物理净可用 64-54-8=2 GiB），仍严守物理安全线
+        w.info["mem"] = {"limit": 64.0, "used": 56.0, "anon": 54.0}
+        snap_tight = w.snapshot({"tags": {}})
+        self.assertAlmostEqual(snap_tight["room"] - snap_tight["margin"], 2.0, places=1)
+
+    def test_check_standalone_root_treats_agent_as_remote(self):
+        """P1 回归：Agent 主机默认 data_root 含 ~ 时按远端主机处理，不按看板本机 HOME 误拒目标机路径。"""
+        h = CF.host_defaults({
+            "id": "mac-agent",
+            "transport": "agent",
+            "data_root": "~/.local/share/labmon/work",
+        })
+        err = W._check_standalone_root(h, "/Users/remote_alice/.local/share/labmon/work/projects/demo")
+        self.assertIsNone(err)
+
 
 class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
     """临时看板 + 真实 LabmonAgent 端到端闭环：鉴权隔离、白名单防注入、长轮询控制、队列/日志/同步。"""
@@ -660,6 +689,135 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         new_sched = new_root / "labmon" / "hosts" / "ag-node" / "sched.json"
         self.assertTrue(new_sched.is_file(), f"新 worker_home 缺少 sched.json（当前 worker_home={self.agent.worker_home}）")
         self.assertTrue(json.loads(new_sched.read_text(encoding="utf-8")).get("pause", {}).get("proj-a"))
+
+    def test_agent_reorder_enforces_cross_list_unfinished_dep_before_guard(self):
+        """P1 回归：Agent 重排 --before 复用未完成依赖护栏，拦截跨清单未完成依赖插前并允许已完成依赖插前。"""
+        proj_root = self.work_dir / "reorder_proj"
+        (proj_root / "queues").mkdir(parents=True, exist_ok=True)
+        (proj_root / "queues" / "q1.txt").write_text("c|echo c\na|echo a # after=b\n", encoding="utf-8")
+        (proj_root / "queues" / "q2.txt").write_text("b|echo b # after=c\n", encoding="utf-8")
+        # 两个队列都在 ag-node 上登记
+        qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "proj-a__q1.json").write_text(json.dumps({
+            "project": "proj-a", "root": str(proj_root), "jobs": "queues/q1.txt",
+        }), encoding="utf-8")
+        (qdir / "proj-a__q2.json").write_text(json.dumps({
+            "project": "proj-a", "root": str(proj_root), "jobs": "queues/q2.txt",
+        }), encoding="utf-8")
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        O.collect([], use_ssh=False)
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+
+        # b 尚未完成，将 a（after=b）插到 c 前面必须被 400 拒绝且不改盘
+        code_blk, res_blk = self._req("POST", "/api/queue/move", {
+            "project": "proj-a",
+            "from_host": "ag-node", "from_root": str(proj_root), "from_jobs": "queues/q1.txt",
+            "to_host": "ag-node", "to_root": str(proj_root), "to_jobs": "queues/q1.txt",
+            "names": ["a"],
+            "before": "c",
+        }, token=self.admin_tok)
+        self.assertEqual(code_blk, 400, res_blk)
+        self.assertIn("未完成", res_blk.get("error") or "")
+        self.assertEqual((proj_root / "queues" / "q1.txt").read_text(encoding="utf-8").splitlines()[0], "c|echo c")
+
+        # 标记 q2 的 b 已完成（.done）后，再次 --before c 应放行
+        st_q2 = proj_root / "results" / "_queue"
+        st_q2.mkdir(parents=True, exist_ok=True)
+        (st_q2 / "b.done").write_text("", encoding="utf-8")
+        code_ok, res_ok = self._req("POST", "/api/queue/move", {
+            "project": "proj-a",
+            "from_host": "ag-node", "from_root": str(proj_root), "from_jobs": "queues/q1.txt",
+            "to_host": "ag-node", "to_root": str(proj_root), "to_jobs": "queues/q1.txt",
+            "names": ["a"],
+            "before": "c",
+        }, token=self.admin_tok)
+        self.assertEqual(code_ok, 200, res_ok)
+        self.assertTrue((proj_root / "queues" / "q1.txt").read_text(encoding="utf-8").splitlines()[0].startswith("a|"))
+
+    def test_agent_probe_preserves_wildcard_discover_queues(self):
+        """P2 回归：通配符自动发现队列在合并探针展开为 auto:q 后，probe_for_project 正确保留并隔离回映。"""
+        root_w1 = self.work_dir / "wild1"
+        root_w2 = self.work_dir / "wild2"
+        (root_w1 / "queues").mkdir(parents=True, exist_ok=True)
+        (root_w2 / "queues").mkdir(parents=True, exist_ok=True)
+        (root_w1 / "queues" / "s1.txt").write_text("w1_job|echo 1\n", encoding="utf-8")
+        (root_w2 / "queues" / "s1.txt").write_text("w2_job|echo 2\n", encoding="utf-8")
+        (root_w1 / "results" / "_queue").mkdir(parents=True, exist_ok=True)
+        (root_w2 / "results" / "_queue").mkdir(parents=True, exist_ok=True)
+        (root_w1 / "results" / "_queue" / "queue.log").write_text("active\n", encoding="utf-8")
+        (root_w2 / "results" / "_queue" / "queue.log").write_text("active\n", encoding="utf-8")
+        PJ.put_config("proj-w1", (
+            'id = "proj-w1"\ntitle = "W1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "auto"\nhost = "ag-node"\n'
+            f'root = "{root_w1}"\njobs = "queues/*.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-w2", (
+            'id = "proj-w2"\ntitle = "W2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "auto"\nhost = "ag-node"\n'
+            f'root = "{root_w2}"\njobs = "queues/*.txt"\n'
+        ), {}, None, owner="boss")
+        cfg1, cfg2 = PJ.load_cfg("proj-w1"), PJ.load_cfg("proj-w2")
+        h1 = next(h for h in cfg1["hosts"] if h["id"] == "ag-node")
+        h2 = next(h for h in cfg2["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-w1", C.probe_spec(cfg1, h1))
+        AG.register_probe_spec("ag-node", "proj-w2", C.probe_spec(cfg2, h2))
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        p1, e1 = AG.probe_for_project(cfg1, h1)
+        p2, e2 = AG.probe_for_project(cfg2, h2)
+        self.assertIsNone(e1)
+        self.assertIsNone(e2)
+        self.assertIn("auto:s1", p1["queues"], p1["queues"])
+        self.assertIn("auto:s1", p2["queues"], p2["queues"])
+        self.assertEqual([j["name"] for j in p1["queues"]["auto:s1"]["jobs"]], ["w1_job"])
+        self.assertEqual([j["name"] for j in p2["queues"]["auto:s1"]["jobs"]], ["w2_job"])
+        self.assertEqual(p1["queues"]["auto:s1"]["discovered"]["from"], "auto")
+        self.assertEqual(p2["queues"]["auto:s1"]["discovered"]["from"], "auto")
+
+    def test_linux_install_restarts_systemd_and_http_reloads_token_file(self):
+        """P2 回归：Linux 重新安装服务显式 restart 加载新令牌，且 _HttpClient 遇 401 自动从 token_file 重载。"""
+        import argparse
+        import subprocess
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        args = argparse.Namespace(
+            url=self.url, host="ag-node", token=self.agent_tok, token_file=None,
+            ca=None, data_root=str(self.work_dir), worker_home=str(self.wh_dir),
+            python=None, interval=15,
+        )
+        fake_home = self.tmp / "linux_home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(LA.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}), \
+                mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
+            rc = LA._install_service(args)
+            self.assertEqual(rc, 0)
+        self.assertTrue(
+            any("restart" in c and "labmon-agent-ag-node.service" in c for c in calls),
+            f"Linux 重新安装必须执行 systemctl --user restart 以加载新令牌，实际命令：{calls}",
+        )
+
+        # 同时验证运行中 _HttpClient 遇 401 时可从 token_file 热重载新令牌并成功
+        code, rot = self._req("POST", "/api/hosts/external/ag-node/token", {"rotate": True}, token=self.admin_tok)
+        self.assertEqual(code, 200, rot)
+        new_tok = rot["agent_token"]
+        tf = self.tmp / "live.token"
+        tf.write_text(new_tok + "\n", encoding="utf-8")
+        hc = LA._HttpClient([self.url], self.agent_tok, token_file=str(tf))
+        c_ok, _ = hc.request("POST", "/api/agent/sync", body={"status": {}}, timeout=10.0)
+        self.assertEqual(c_ok, 200)
 
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
