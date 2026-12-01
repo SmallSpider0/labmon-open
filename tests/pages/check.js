@@ -327,6 +327,18 @@ t("overview", "问题报告可在记录页逐条查看，现象和多行证据�
   const popHtml = el(adm, "view").innerHTML;
   has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
   has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
+  // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
+  const mixed = [
+    {kind: "report_triage", report_id: "R-a", reporter: "amy", status: "accepted", issue: 379, by: "boss",
+     t: NOW + 10, msg: "R-a · boss 标为已采纳（#379）"},
+    rows[0],
+  ];
+  const admAll = ovCtx(OV, mixed);
+  run(admAll, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+  const allOut = page(admAll, "#/log");
+  has(allOut, "R-a · boss 标为已采纳（#379）", "审计行照常显示");
+  has(allOut, ">故障</span>", "原报告分类徽标未因相邻审计行被合并丢失");
+  has(allOut, 'data-rtriage="open" data-rid="R-a">改处置</button>', "原报告改处置入口未因相邻审计行被合并丢失");
   // 普通用户视角：可见自己的报告分类与处置回执，但绝无「处置 / 改处置」入口
   const usr = ovCtx(OV, rows);
   run(usr, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');

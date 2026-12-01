@@ -770,7 +770,7 @@ function recGroup(rows) {
   for (const e of rows) {
     const o = inOp.get(e);
     if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
-    const p = out.at(-1), k = e.report_id || e.kind + "|" + hostsOf(e).join(",");
+    const p = out.at(-1), k = e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
     if (p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === new Date(e.t * 1000).toDateString()) p.rows.push(e);
     else out.push({k, rows: [e]});
   }

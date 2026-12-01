@@ -749,7 +749,7 @@ def _cmd_report_triage(argv: list[str]) -> int:
     if a.issue is not None and a.issue < 1:
         ap.error("--issue 要是正整数")
     return client.run("POST", "/api/report/triage", {"report_id": a.report_id, "status": a.status,
-                                                      "issue": a.issue, "note": a.note}, ap=ap, timeout=30)
+                                                      "issue": a.issue, "note": a.note}, admin=True, ap=ap, timeout=30)
 
 
 def cmd_report(argv: list[str]) -> int:

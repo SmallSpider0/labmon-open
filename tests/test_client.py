@@ -117,6 +117,14 @@ class CallTest(_Base):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
             M.main(["report", "triage", "R-abc", "accepted", "--issue", "0"])
         self.assertEqual(e.exception.code, 2)
+        # 未设 LABMON_TOKEN 时，labmon report triage 优先使用 admin.token
+        (self.d / "client.token").write_text("user-tok\n")
+        (self.d / "admin.token").write_text("admin-tok\n")
+        base2, hits2 = self.fake([(200, {"rc": 0, "out": "已更新处置"})])
+        self.servers(base2)
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": ""}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main(["report", "triage", "R-abc", "duplicate", "--note", "重复"]), 0)
+        self.assertEqual(hits2[0][2]["Authorization"], "Bearer admin-tok")
 
     def test_fallback_and_backoff(self):
         # 第一个地址连不上、第二个先 503 两次：做两遍也没事的 GET 依次试、退避 1、2 秒后拿到
