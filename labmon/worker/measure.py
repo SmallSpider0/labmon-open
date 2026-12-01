@@ -778,18 +778,21 @@ def cpu_since(ticks, prev):
     return max(0.0, (ticks - prev) / _OS.clk_tck()) if prev is not None else 0.0
 
 
-def job_procs(procs, jobs, self_pid=None):
+def job_procs(procs, jobs, self_pid=None, extra_pids=None):
     """各任务此刻的进程 {id(任务): [pid]}：统一经 proc_tree 归集，排除 worker 自身子树及其他运行中任务的根树。
     - 单元（slot）先归集：按根进程 PPID 树认；当根拥有独立进程组（pgid == root_pid 且不同于 worker 自身 pgid）时，
       并入同 pgid 进程及其子孙（脱壳/孤儿子进程不漏计；与其他进程共享 pgid 时不按 pgid 合并，避免误拉）。
     - 清单任务（及旧 gpu_queue.sh 的 ext）后归集：按根进程 PPID 树认；根拥有独立会话（sid == root_pid 且不同于 worker 自身 sid）时
       并入同 sid 进程，拥有独立进程组（pgid == root_pid 且不同于 worker 自身 pgid）时并入同 pgid 进程，再统一展开其子孙；
-      已归属单元（如登记成清单任务的监督进程所起的单元）或其他任务的进程不重复记。"""
+      已归属单元（如登记成清单任务的监督进程所起的单元）或其他任务的进程不重复记。
+    - extra_pids（可选，{根 PID: [扩展成员 PID]}，如 Windows WinJob.pids()）：在同一排他规则（跳过 worker_pids、已归属
+      claimed 与其他任务根）内并入根集合再经 proc_tree 展开，确保外层清单的 Job Object 不会把内层 slot 的进程抢回。"""
     wpid = os.getpid() if self_pid is None else self_pid
     wp = procs.get(wpid) or {}
     w_pgid, w_sid = wp.get("pgid"), wp.get("sid")
     all_roots = {j["pid"] for j in jobs}
     worker_pids = set(proc_tree(procs, [wpid], exclude=all_roots - {wpid})) | ({wpid} if wpid is not None else set())
+    extra_map = extra_pids or {}
 
     def collect(j, claimed, use_sid):
         rpid = j["pid"]
@@ -806,6 +809,9 @@ def job_procs(procs, jobs, self_pid=None):
                 pgids = (rpid,)
             if use_sid and rpid != w_sid:
                 roots += [pid for pid, x in procs.items() if x.get("sid") == rpid]
+        for ep in (extra_map.get(rpid) or ()):
+            if ep in procs and ep not in excl:
+                roots.append(ep)
         return proc_tree(procs, roots, pgids=pgids, exclude=excl)
 
     mine, claimed = {}, set()

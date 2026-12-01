@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import ctypes
 import json
@@ -534,7 +535,7 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             rcf = r"C:\work\proj\state\j'1.rc"
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
                 argv, env, use_nice = OS.build_job_command(
-                    "j1", "python train.py --lr 1e-3   # gpus=0 cpus=2", str(ef), rcf,
+                    "j1", "python train.py --lr 1e-3; exit 0   # gpus=0 cpus=2", str(ef), rcf,
                     env={"OMP_NUM_THREADS": "2"}, nice_inc=10,
                 )
             self.assertFalse(use_nice)
@@ -544,9 +545,14 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("-Command", argv)
             script = argv[-1]
             self.assertIn("# labmon-job:j1", script)
+            # 外层以独立子 PowerShell（-EncodedCommand）执行用户命令，确保 `exit 0` 不跳过写 .rc
+            m_enc = re.search(r"-EncodedCommand '([A-Za-z0-9+/=]+)'", script)
+            self.assertIsNotNone(m_enc)
+            inner = base64.b64decode(m_enc.group(1)).decode("utf-16-le")
             # 闭合花括号必须位于独立行，绝不被行尾 `# gpus=0 cpus=2` 注释吞掉
-            self.assertIn("& {\npython train.py --lr 1e-3   # gpus=0 cpus=2\n  }", script)
+            self.assertIn("& {\npython train.py --lr 1e-3; exit 0   # gpus=0 cpus=2\n  }", inner)
             self.assertIn("'C:\\work\\proj\\state\\j''1.rc'", script)
+            self.assertIn("WriteAllText", script)
             self.assertIn("$LASTEXITCODE", script)
 
             # cmd 模式：不用 rem 吞掉整行 `&`，且剥离行尾 `#` 资源提示避免传给目标程序
@@ -886,6 +892,23 @@ class WindowsReviewRegressionTest(unittest.TestCase):
                 self.assertEqual(empty["n"], 0)
                 self.assertEqual(empty["b"], 0)
 
+    def test_job_procs_winjob_extra_pids_preserves_slot_exclusivity(self):
+        """外层清单 WinJob 含内层 slot 进程时，job_procs(extra_pids=...) 必须保持 slot 独占，绝不重复归属给外层清单。"""
+        procs = {
+            10: {"ppid": 1, "pgid": 10, "sid": 10},       # worker 自身
+            100: {"ppid": 10, "pgid": 100, "sid": 10},    # 外层清单任务根
+            105: {"ppid": 1, "pgid": 100, "sid": 10},     # 外层清单的脱壳孤儿子进程（仅靠 WinJob 追踪）
+            200: {"ppid": 100, "pgid": 200, "sid": 10},   # 外层清单内发起的 slot 单元根
+            201: {"ppid": 200, "pgid": 200, "sid": 10},   # slot 单元的子进程
+        }
+        q_job = {"kind": "queue", "pid": 100, "name": "outer"}
+        s_job = {"kind": "slot", "pid": 200, "name": "inner_slot"}
+        # Windows 上内层 slot 及其子进程也继承在外层清单的 WinJob 中
+        mine = W.job_procs(procs, [q_job, s_job], self_pid=10, extra_pids={100: [100, 105, 200, 201]})
+        self.assertEqual(set(mine[id(s_job)]), {200, 201})
+        self.assertEqual(set(mine[id(q_job)]), {100, 105})
+        self.assertTrue(set(mine[id(s_job)]).isdisjoint(mine[id(q_job)]))
+
 
 class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
@@ -900,8 +923,13 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
             "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert",
         ):
             self.assertIn(needle, inst, f"install-worker-task.ps1 缺少关键配置：{needle}")
-        for needle in ("UserLogon", "MachineBoot", "Unregister-ScheduledTask", "stop.req", "stopped", r"C:\ProgramData\labmon\runtime"):
+        for needle in (
+            "UserLogon", "MachineBoot", "Unregister-ScheduledTask",
+            "stop.req", "stopped", r"C:\ProgramData\labmon\runtime",
+            "Get-Process -Id $targetPid", "$WaitSeconds", "$ForceStop",
+        ):
             self.assertIn(needle, uninst, f"uninstall-worker-task.ps1 缺少关键逻辑：{needle}")
+        self.assertNotIn("Start-Sleep -Seconds 2", uninst)
 
     def test_write_mask_excludes_read_and_execute_bits_and_intro_synced(self):
         """$writeMask 绝不并入含读取/执行位的 Modify/FullControl，且介绍页同步原生 Windows 支持。"""

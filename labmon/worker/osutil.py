@@ -9,6 +9,7 @@
 5. Win32 资源与进程树采集（GlobalMemoryStatusEx / GetSystemTimes / GetTickCount64 / CreateToolhelp32Snapshot / GetProcessMemoryInfo）；
 6. Windows 安全停止请求文件写入（write_queue_stop_win，校验路径围栏并防符号链接/重解析点）。
 """
+import base64
 import ctypes
 import os
 import re
@@ -810,23 +811,35 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         return [exe, "/v:on", "/d", "/c", line], job_env, False
     exe = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     rc_ps = _ps_single_quote(rcf)
-    # 将命令与右花括号分置独立行，避免行尾 `# gpus=0 cpus=2` 资源提示把闭合花括号一并注释导致脚本解析失败
-    ps_script = (
-        "# labmon-job:%s\n"
+    exe_ps = _ps_single_quote(exe)
+    # 独立子 PowerShell 执行用户命令（UTF-16LE Base64 传给 -EncodedCommand）：
+    # 1) 用户命令内执行 `exit 0` / `exit N` 仅退出内层子进程，绝不跳过外层写 `.rc`；
+    # 2) 命令与闭合花括号分置独立行，行尾 `# gpus=0 cpus=2` 资源提示不会注释掉 `}`；
+    # 3) 外层保留 `# labmon-job:<name>` 标识，且父子进程同属外层 WinJob 便于统一归集与终止。
+    inner_ps = (
         "$ErrorActionPreference = 'Continue'\n"
         "$global:LASTEXITCODE = 0\n"
         "try {\n"
         "  & {\n"
         "%s\n"
         "  }\n"
-        "  $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
+        "  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }\n"
+        "  if ($?) { exit 0 } else { exit 1 }\n"
         "} catch {\n"
         "  Write-Error $_\n"
-        "  $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } else { 1 }\n"
-        "}\n"
+        "  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }\n"
+        "  exit 1\n"
+        "}"
+    ) % cmd
+    enc = base64.b64encode(inner_ps.encode("utf-16-le")).decode("ascii")
+    ps_script = (
+        "# labmon-job:%s\n"
+        "$__exe = %s\n"
+        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '%s'\n"
+        "$__rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
         "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
         "exit $__rc"
-    ) % (safe_name, cmd, rc_ps)
+    ) % (safe_name, exe_ps, enc, rc_ps)
     return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script], job_env, False
 
 

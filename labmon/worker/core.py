@@ -1120,18 +1120,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self._proc_ticks_prev = None
         self.ext = self.ext_jobs(queues)
         jobs = list(self.running.values()) + list(self.ext.values())
-        mine = _M.job_procs(procs, jobs)
-        if self._win_jobs:
-            for j in jobs:
-                wj = self._win_jobs.get(j.get("pid"))
-                if wj is not None and wj.handle:
-                    jpids = wj.pids()
-                    if jpids:
-                        cur_set = set(mine[id(j)])
-                        for p in jpids:
-                            if p in procs and p not in cur_set:
-                                mine[id(j)].append(p)
-                                cur_set.add(p)
+        extra_pids = {pid: wj.pids() for pid, wj in self._win_jobs.items() if wj is not None and wj.handle} if self._win_jobs else None
+        mine = _M.job_procs(procs, jobs, extra_pids=extra_pids)
         gp = _K.gpu_owners(apps, procs, {pid: j for j in jobs for pid in mine[id(j)]}, self.ka_full if self.guest() else None, no_ka=self.no_ka)
         self.util_window(gpus, gp, t)
         util = {g["uuid"]: g.get("util") for g in gpus}

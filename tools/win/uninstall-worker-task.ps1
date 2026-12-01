@@ -20,7 +20,9 @@ param(
   [string]$DataRoot = '',
   [string]$WorkerHome = '',
   [string]$WrapperDir = '',
-  [bool]$RemoveWrapper = $true
+  [bool]$RemoveWrapper = $true,
+  [int]$WaitSeconds = 60,
+  [switch]$ForceStop
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,8 +50,10 @@ if ($isMachine) {
   if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
 }
 
-# 先写 stopped / stop.req 触发 worker 优雅退出（detach Job Object，不误杀正在跑的训练任务）
+# 先写 stopped / stop.req 触发 worker 优雅退出（必须等其完成 finally 里的 _detach_win_jobs 再停计划任务，防止误杀在跑训练任务）
 $hostDir = Join-Path (Join-Path $WorkerHome 'hosts') $HostId
+$workerStillAlive = $false
+$targetPid = $null
 if (Test-Path -LiteralPath $hostDir -PathType Container) {
   $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
   Set-Content -LiteralPath (Join-Path $hostDir 'stopped') -Value "manual:$ts" -Encoding UTF8
@@ -57,10 +61,24 @@ if (Test-Path -LiteralPath $hostDir -PathType Container) {
   if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
     $wpid = (Get-Content -LiteralPath $pidFile -Raw).Trim()
     if ($wpid -match '^\d+$') {
+      $targetPid = [int]$wpid
       Set-Content -LiteralPath (Join-Path $hostDir 'stop.req') -Value "$wpid stop" -Encoding UTF8
-      Start-Sleep -Seconds 2
+      $deadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
+      while ($true) {
+        $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+        if (-not $proc) { break }
+        if ((Get-Date) -ge $deadline) {
+          $workerStillAlive = $true
+          break
+        }
+        Start-Sleep -Milliseconds 500
+      }
     }
   }
+}
+
+if ($workerStillAlive -and -not $ForceStop) {
+  throw "worker (PID $targetPid) 在等待 $WaitSeconds 秒后仍未完成优雅退出与 Job Object 解绑；为避免 Stop-ScheduledTask 误杀正在运行的实验任务，本次已中止卸载。请稍后重试或加大 -WaitSeconds；确认无在跑任务时可加 -ForceStop。"
 }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
