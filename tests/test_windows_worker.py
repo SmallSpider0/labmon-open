@@ -542,9 +542,12 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertEqual(env["OMP_NUM_THREADS"], "8")   # .env 覆盖默认线程数
             self.assertEqual(env["CUSTOM_X"], "42")
             self.assertIn("-NoProfile", argv)
+            self.assertIn("-OutputFormat", argv)
+            self.assertEqual(argv[argv.index("-OutputFormat") + 1], "Text")
             self.assertIn("-Command", argv)
             script = argv[-1]
             self.assertIn("# labmon-job:j1", script)
+            self.assertIn("-OutputFormat Text -EncodedCommand", script)
             # 外层以独立子 PowerShell（-EncodedCommand）执行用户命令，确保 `exit 0` 不跳过写 .rc
             m_enc = re.search(r"-EncodedCommand '([A-Za-z0-9+/=]+)'", script)
             self.assertIsNotNone(m_enc)

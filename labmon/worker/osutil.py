@@ -1004,14 +1004,14 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     ps_script = (
         "# labmon-job:%s\n"
         "$__exe = %s\n"
-        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '%s'\n"
+        "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '%s'\n"
         "$__ok = $?\n"
         "$__lec = $LASTEXITCODE\n"
         "$__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
         "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
         "exit $__rc"
     ) % (safe_name, exe_ps, enc, rc_ps)
-    return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script], job_env, False
+    return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command", ps_script], job_env, False
 
 
 # ---------- Windows 重解析点判定与安全写停止请求文件 ----------
