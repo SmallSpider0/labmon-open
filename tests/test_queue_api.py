@@ -490,6 +490,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         (self.pa_root / "q1.txt").write_text(
             "# labmon: par=2\n"
             "j1 | echo 1\n"
+            "j_fail | echo fail\n"
             "t1 | echo t1\n"
             "t_ok_after | echo ok  # after=j1\n"
             "t_ok_any | echo any  # afterany=j_fail\n"
@@ -497,7 +498,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         r_ok = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ok_after", "t_ok_any"], before="t1", snap=self.snap)
         self.assertTrue(r_ok["changed"])
         lines_ok = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
-        self.assertEqual(lines_ok, ["j1", "t_ok_after", "t_ok_any", "t1"])
+        self.assertEqual(lines_ok, ["j1", "j_fail", "t_ok_after", "t_ok_any", "t1"])
 
         # 8. 重排引入串行逆序依赖（u1 被置尾排到等它的 d1 后面）-> _check_cycle 拒绝 400、不落盘
         (self.pa_root / "q2.txt").write_text("u1 | echo u1\nd1 | echo d1  # after=u1\n")
@@ -528,7 +529,7 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertTrue(r_shared["reordered"])
         self.assertTrue(r_shared["changed"])
         lines_sh = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
-        self.assertEqual(lines_sh, ["j1", "t1", "t_ok_after", "t_ok_any"])
+        self.assertEqual(lines_sh, ["j1", "j_fail", "t1", "t_ok_after", "t_ok_any"])
 
         # 11. 审计日志落盘：仅对实际变更的 4 次（r1、r2、r_ok、r_shared）写入 queue_edit(action="reorder")，幂等 r3 不写
         evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "reorder"]
@@ -578,12 +579,25 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
         self.assertEqual(cm.exception.code, 400)
 
-        # 3b. 实盘 t1.failed 覆盖旧快照 done：after=t1 拒绝插前 400（不误放行），afterany=t1 允许插前
+        # 3b. 实盘 t1.failed 覆盖旧快照 done：after=t1 拒绝插前 400（不误放行）
         (self.pa_root / "results" / "_q2" / "t1.failed").write_text("")
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
         self.assertEqual(cm.exception.code, 400)
         (self.pa_root / "results" / "_q2" / "t1.failed").unlink()
+
+        # 3c. 孤立残留标记（q2 正文已移除 t1，但留着旧 t1.done；看板最新快照记 t1 为 failed）不得覆盖看板失败 -> 拒绝插前 400
+        (self.pa_root / "q2.txt").write_text("other | echo other\n")
+        (self.pa_root / "results" / "_q2" / "t1.done").write_text("")
+        ST.save_json(PJ.out_dir("pa") / "snapshot.json", {
+            "lanes": [{"id": "l2", "host": "h2", "label": "q2", "logs_dir": "logs"}],
+            "hosts": [{"id": "h2", "label": "h2"}],
+            "jobs": [{"id": "t1", "lane": "l2", "status": "failed", "end_ts": 1700000100}],
+        })
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        (self.pa_root / "results" / "_q2" / "t1.done").unlink()
 
         # 4. 独立主机快照里有同路径同名的运行中任务，不得误拦本机重排
         iso_snap = json.loads(json.dumps(self.snap))
