@@ -178,11 +178,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         d = os.path.dirname(self.p.log)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(self.p.log, "a") as f:
+        with open(self.p.log, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (_C.now_str(), msg))
 
     def qlog(self, q, msg):
-        with open(os.path.join(q["state"], "queue.log"), "a") as f:
+        with open(os.path.join(q["state"], "queue.log"), "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (_C.now_str(), msg))
 
     def event(self, kind, msg, **kw):
@@ -199,7 +199,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         返回这些再接上看板写来的项目级暂停、优先（sched_ovr，所有主机生效）。"""
         with _C.flock(self.p.overrides):
             try:
-                with open(self.p.overrides) as f:
+                with open(self.p.overrides, encoding="utf-8") as f:
                     ovr = json.load(f)
             except (OSError, ValueError):
                 ovr = []
@@ -777,7 +777,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     failed = True
                     if state_ok:
-                        with open(os.path.join(q["state"], name + ".failed"), "w") as ff:
+                        with open(os.path.join(q["state"], name + ".failed"), "w", encoding="utf-8") as ff:
                             ff.write("人工终止（操作人 %s）\n" % actor)
                     if state_ok:
                         self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"))
@@ -878,7 +878,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """读上一个 worker 的状态：接管任务时找回所用的卡、估计值与用量峰值（搬走的清单上手里的任务只靠它找，adopt_left），
         以及近一天的作废记录。构造时读一次；run --replace 等旧 worker 跑完最后一轮退出后再读一次，它最后一轮放的也接得上（Codex 审查 #120）。"""
         try:
-            with open(self.p.status) as f:
+            with open(self.p.status, encoding="utf-8") as f:
                 old = json.load(f)
             self.prev = {(j.get("root"), j.get("queue"), j["name"], j["pid"]): j for j in old.get("running", [])}
             self.voided = [v for v in old.get("voided") or [] if v.get("t", 0) > _C.time.time() - _C.VOID_KEEP_S]
@@ -1047,7 +1047,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if key in self.running:
                 continue
             try:
-                with open(f) as fh:
+                with open(f, encoding="utf-8") as fh:
                     r = json.load(fh)
             except (OSError, ValueError):
                 continue

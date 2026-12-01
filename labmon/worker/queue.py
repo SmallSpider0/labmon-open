@@ -37,7 +37,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             else:
                 changed = cached is not None
                 try:
-                    with open(f) as fh:
+                    with open(f, encoding="utf-8") as fh:
                         reg = json.load(fh)
                     if not isinstance(reg, dict):
                         raise TypeError("登记文件不是 JSON 对象")
@@ -52,7 +52,7 @@ def regs(qdir, *, cache=None, with_meta=False):
             out.append((f, reg, rsig, mtime, changed) if with_meta else (f, reg))
         else:
             try:
-                with open(f) as fh:
+                with open(f, encoding="utf-8") as fh:
                     reg = json.load(fh)
                 if not isinstance(reg, dict):
                     raise TypeError("登记文件不是 JSON 对象")

@@ -374,7 +374,7 @@ def now_str(t=None):
 
 def read(p, default=None):
     try:
-        with open(p) as f:
+        with open(p, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
     except OSError:
         return default
@@ -442,7 +442,7 @@ def write_queue_stop(root, mode, text):
         tmp = ".labmon-stop-" + os.urandom(12).hex()
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=directory)
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
             os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
         except BaseException:
@@ -705,12 +705,12 @@ def load_jsonl(path):
 def append_jsonl(path, row, keep_s=None):
     """JSONL 续写一行（用量记录、事件、主机压力历史共用；要互斥的调用方自己加 flock）。
     keep_s：按行里的 t 修剪，第一行早于保留期一天以上时整份重写一次（不是每次追加都重写）。"""
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     if keep_s:
         now = time.time()
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="replace") as f:
                 first = json.loads(f.readline()).get("t") or 0
         except (OSError, ValueError, AttributeError):
             first = 0

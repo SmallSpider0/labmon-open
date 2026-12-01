@@ -501,27 +501,48 @@ def _win_terminate_pid(pid, exit_code=1, k32=None):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
-    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现）：
-    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL)，单元任务发 os.kill；
-    - Windows：
-      * force=False：发 CTRL_BREAK_EVENT 给 CREATE_NEW_PROCESS_GROUP 进程组；
-      * force=True：优先 job.terminate(1) 原子清理整棵 Job 进程树，无 Job 句柄时枚举 procs 进程树逐一 TerminateProcess。"""
-    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
-        raise ValueError("非法的目标 PID：%r" % (pid,))
-    if not is_windows():
-        sig = signal.SIGKILL if force else signal.SIGTERM
-        if not is_slot:
-            if hasattr(os, "getpgrp") and pid == os.getpgrp():
-                raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
-            os.killpg(pid, sig)
-        else:
+def _win_send_ctrl_break(pid, k32=None):
+    """向拥有独立进程组的 Windows 任务发送 CTRL_BREAK_EVENT：
+    1. 优先通过 Win32 AttachConsole(pid) + GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) 支持脱离后台 worker（DETACHED_PROCESS）
+       向 CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW 子进程发送优雅中断；
+    2. 未成功时回退 os.kill(pid, CTRL_BREAK_EVENT)（覆盖共享控制台场景）；
+    成功返回 True，无控制台/不可达返回 False（不抛异常，由上层降级强杀整树）。"""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    k32 = _win_dll("kernel32") if k32 is None else k32
+    if k32 is not None and all(hasattr(k32, fn) for fn in ("AttachConsole", "GenerateConsoleCtrlEvent", "FreeConsole")):
+        attached = False
+        try:
+            if k32.AttachConsole(int(pid)):
+                attached = True
+                if hasattr(k32, "SetConsoleCtrlHandler"):
+                    k32.SetConsoleCtrlHandler(None, True)
+                try:
+                    if k32.GenerateConsoleCtrlEvent(1, int(pid)):
+                        return True
+                finally:
+                    k32.FreeConsole()
+                    attached = False
+                    if hasattr(k32, "SetConsoleCtrlHandler"):
+                        k32.SetConsoleCtrlHandler(None, False)
+        except OSError:
+            if attached:
+                try:
+                    k32.FreeConsole()
+                except OSError:
+                    pass
+    sig = getattr(signal, "CTRL_BREAK_EVENT", None)
+    if sig is not None:
+        try:
             os.kill(pid, sig)
-        return
-    if not force:
-        sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
-        os.kill(pid, sig)
-        return
+            return True
+        except (OSError, SystemError):
+            return False
+    return False
+
+
+def _win_force_kill_tree(pid, *, job=None, procs=None):
+    """强杀 Windows 进程树：优先 Win32 Job Object TerminateJobObject，缺失句柄时按 proc_tree 逆序 TerminateProcess。"""
     if job is not None and getattr(job, "handle", None):
         if job.terminate(1):
             return
@@ -535,6 +556,33 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
                 killed = True
     if not killed and is_pid_alive(pid):
         raise OSError("TerminateProcess 终止 PID %d 失败" % pid)
+
+
+def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
+    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现）：
+    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL)，单元任务发 os.kill；
+    - Windows：
+      * force=False：先尝试经 AttachConsole/GenerateConsoleCtrlEvent 或 os.kill 发 CTRL_BREAK_EVENT；
+        若目标无控制台或后台 worker 无法附加控制台导致发送失败，自动兜底经 WinJob.terminate(1) / 进程树 TerminateProcess
+        立即终止，确保 pause --now 与 load_kills() 绝不因无控制台静默失效或丢弃 killing 状态；
+      * force=True：优先 job.terminate(1) 原子清理整棵 Job 进程树，无 Job 句柄时枚举 procs 进程树逐一 TerminateProcess。"""
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        raise ValueError("非法的目标 PID：%r" % (pid,))
+    if not is_windows():
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        if not is_slot:
+            if hasattr(os, "getpgrp") and pid == os.getpgrp():
+                raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+        return
+    if not force:
+        if _win_send_ctrl_break(pid):
+            return
+        _win_force_kill_tree(pid, job=job, procs=procs)
+        return
+    _win_force_kill_tree(pid, job=job, procs=procs)
 
 
 def stop_worker_process(paths, pid, *, replace=False):
@@ -754,16 +802,22 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     if kind == "cmd":
         exe = shutil.which("cmd.exe") or os.environ.get("COMSPEC") or "cmd.exe"
         rc_q = str(rcf).replace('"', '""')
-        line = 'rem labmon-job:%s & (%s) & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (safe_name, cmd, rc_q)
+        # cmd.exe 不认 `#` 注释且 `rem` 会吞掉整行后续 `&`，先剥离行尾 `#` 资源提示并用 set 携带任务标识
+        cmd_body = re.split(r"\s#", str(cmd or ""), 1)[0].strip()
+        job_tag = safe_name.replace('"', "")
+        line = '(set "LABMON_JOB=labmon-job:%s") & (%s) & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (job_tag, cmd_body, rc_q)
         return [exe, "/v:on", "/d", "/c", line], job_env, False
     exe = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     rc_ps = _ps_single_quote(rcf)
+    # 将命令与右花括号分置独立行，避免行尾 `# gpus=0 cpus=2` 资源提示把闭合花括号一并注释导致脚本解析失败
     ps_script = (
         "# labmon-job:%s\n"
         "$ErrorActionPreference = 'Continue'\n"
         "$global:LASTEXITCODE = 0\n"
         "try {\n"
-        "  & { %s }\n"
+        "  & {\n"
+        "%s\n"
+        "  }\n"
         "  $__rc = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
         "} catch {\n"
         "  Write-Error $_\n"

@@ -82,6 +82,9 @@ class _FakeKernel32:
         self.image_names = {1000: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"}
         self.priority_calls = []
         self.reparse_paths = set()
+        self.attach_console_ok = True
+        self.ctrl_events = []
+        self.console_attached = False
         self._open_handles = {}
         self._snap_cursors = {}
 
@@ -261,6 +264,27 @@ class _FakeKernel32:
             return OS.FILE_ATTRIBUTE_REPARSE_POINT
         return 0
 
+    def AttachConsole(self, pid):
+        if not self.attach_console_ok:
+            return 0
+        self.console_attached = True
+        self.calls.append(("AttachConsole", int(pid)))
+        return 1
+
+    def SetConsoleCtrlHandler(self, handler, add):
+        self.calls.append(("SetConsoleCtrlHandler", bool(add)))
+        return 1
+
+    def GenerateConsoleCtrlEvent(self, evt, pid):
+        self.ctrl_events.append((int(evt), int(pid)))
+        self.calls.append(("GenerateConsoleCtrlEvent", int(evt), int(pid)))
+        return 1
+
+    def FreeConsole(self):
+        self.console_attached = False
+        self.calls.append(("FreeConsole",))
+        return 1
+
 
 class NoTopLevelFcntlTest(unittest.TestCase):
     def test_worker_package_has_no_top_level_fcntl_import(self):
@@ -418,16 +442,17 @@ class WindowsJobObjectAndProcessTest(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
                 mock.patch.object(OS, "_win_dll", return_value=k32):
-            # 优雅停发送 CTRL_BREAK_EVENT（Linux/macOS 上用 getattr 兜底 SIGTERM 桩测）
-            sent = []
-            with mock.patch.object(os, "kill", side_effect=lambda pid, sig: sent.append((pid, sig))):
-                OS.stop_process_tree(1000, force=False, job=wj, procs=procs)
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0][0], 1000)
+            # 优雅停：先通过 AttachConsole + GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT=1, pid) + FreeConsole 发送
+            OS.stop_process_tree(1000, force=False, job=wj, procs=procs)
+            self.assertEqual(k32.ctrl_events, [(1, 1000)])
+            self.assertFalse(k32.console_attached)
+            self.assertEqual(k32.terminated_jobs, [])
 
-            # 强杀优先走 Job Object TerminateJobObject
+            # 无控制台场景（AttachConsole 失败且 os.kill 抛 OSError）：自动降级经 WinJob.terminate(1) 强杀，不抛异常
+            k32.attach_console_ok = False
             h = wj.handle
-            OS.stop_process_tree(1000, force=True, job=wj, procs=procs)
+            with mock.patch.object(os, "kill", side_effect=OSError("no console")):
+                OS.stop_process_tree(1000, force=False, job=wj, procs=procs)
             self.assertEqual(k32.terminated_jobs, [(h, 1)])
 
             # 无 Job 句柄（如重启接管后）回退枚举进程树逆序 TerminateProcess
@@ -507,7 +532,7 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             rcf = r"C:\work\proj\state\j'1.rc"
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
                 argv, env, use_nice = OS.build_job_command(
-                    "j1", "python train.py --lr 1e-3", str(ef), rcf,
+                    "j1", "python train.py --lr 1e-3   # gpus=0 cpus=2", str(ef), rcf,
                     env={"OMP_NUM_THREADS": "2"}, nice_inc=10,
                 )
             self.assertFalse(use_nice)
@@ -517,15 +542,19 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("-Command", argv)
             script = argv[-1]
             self.assertIn("# labmon-job:j1", script)
-            self.assertIn("python train.py --lr 1e-3", script)
+            # 闭合花括号必须位于独立行，绝不被行尾 `# gpus=0 cpus=2` 注释吞掉
+            self.assertIn("& {\npython train.py --lr 1e-3   # gpus=0 cpus=2\n  }", script)
             self.assertIn("'C:\\work\\proj\\state\\j''1.rc'", script)
             self.assertIn("$LASTEXITCODE", script)
 
-            # cmd 模式
+            # cmd 模式：不用 rem 吞掉整行 `&`，且剥离行尾 `#` 资源提示避免传给目标程序
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
-                argv_cmd, _, _ = OS.build_job_command("j1", "python train.py", str(ef), r"C:\work\j1.rc", env={})
+                argv_cmd, _, _ = OS.build_job_command("j1", "python train.py   # gpus=0 cpus=2", str(ef), r"C:\work\j1.rc", env={})
             self.assertIn("/v:on", argv_cmd)
-            self.assertIn("rem labmon-job:j1", argv_cmd[-1])
+            self.assertNotIn("rem labmon-job:", argv_cmd[-1])
+            self.assertIn('set "LABMON_JOB=labmon-job:j1"', argv_cmd[-1])
+            self.assertIn("(python train.py)", argv_cmd[-1])
+            self.assertNotIn("# gpus=0", argv_cmd[-1])
             self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
 
     def test_write_queue_stop_windows_and_reparse_guard(self):
@@ -673,6 +702,51 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertFalse(OS.win_probe_ok("/proc"))
 
 
+class Utf8EncodingConsistencyTest(unittest.TestCase):
+    def test_state_files_read_write_utf8_under_non_utf8_default_locale(self):
+        """模拟非 UTF-8 默认编码（如 Windows cp1252/ascii）：验证状态/事件/登记/日志读写全链路统一 UTF-8 无乱码不抛错。"""
+        import builtins
+        import json
+
+        real_open = builtins.open
+
+        def ascii_default_open(file, mode="r", *args, **kwargs):
+            if "b" not in mode and "encoding" not in kwargs:
+                kwargs["encoding"] = "ascii"
+            return real_open(file, mode, *args, **kwargs)
+
+        k32 = _FakeKernel32()
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 901)
+        with tempfile.TemporaryDirectory() as td, \
+                _iso_win_worker(td), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt), \
+                mock.patch.object(builtins, "open", side_effect=ascii_default_open):
+            w = W.Worker("win-pc", standalone=True)
+            os.makedirs(w.p.queues, exist_ok=True)
+            W.write(w.p.status, json.dumps({
+                "t": 1000.0,
+                "running": [{"root": r"C:\数据\项目", "queue": "q.txt", "name": "训练1", "pid": 1234, "why": "运行中"}],
+            }, ensure_ascii=False))
+            self.assertIn("运行中", W.read(w.p.status))
+            w.load_prev()
+            self.assertIn((r"C:\数据\项目", "q.txt", "训练1", 1234), w.prev)
+
+            W.append_jsonl(w.p.events, {"t": 1000, "kind": "worker", "msg": "中文事件：测试"})
+            self.assertEqual(W.load_jsonl(w.p.events)[-1]["msg"], "中文事件：测试")
+
+            W.write(os.path.join(w.p.queues, "q1.json"), json.dumps({
+                "root": r"C:\数据\项目", "jobs": "q.txt", "project": "项目甲",
+            }, ensure_ascii=False))
+            got_regs = W.regs(w.p.queues)
+            self.assertEqual(len(got_regs), 1)
+            self.assertEqual(got_regs[0][1]["project"], "项目甲")
+
+            W.write(w.p.overrides, json.dumps([{"kind": "pause", "target": "项目甲", "until": None}], ensure_ascii=False))
+            self.assertEqual(len(w.load_overrides()), 1)
+            w.wlog("中文日志行")
+
+
 class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
         inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
@@ -680,12 +754,13 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
         for needle in (
             "UserLogon", "MachineBoot",
             "S-1-5-18", "S-1-5-32-544", "ReparsePoint",
+            "Assert-NoReparseChain", "Protect-TrustedDir", r"C:\ProgramData\labmon\runtime",
             "ExecutionTimeLimit ([TimeSpan]::Zero)", "RestartCount 999",
             "DontStopIfGoingOnBatteries", "LABMON_NO_KA", "LABMON_LOW_PRIORITY",
             "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert",
         ):
             self.assertIn(needle, inst, f"install-worker-task.ps1 缺少关键配置：{needle}")
-        for needle in ("UserLogon", "MachineBoot", "Unregister-ScheduledTask", "stop.req", "stopped"):
+        for needle in ("UserLogon", "MachineBoot", "Unregister-ScheduledTask", "stop.req", "stopped", r"C:\ProgramData\labmon\runtime"):
             self.assertIn(needle, uninst, f"uninstall-worker-task.ps1 缺少关键逻辑：{needle}")
 
 

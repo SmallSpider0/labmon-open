@@ -284,7 +284,7 @@ labmon server restore ~/Library/Application\ Support/labmon/backups/labmon-backu
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId lab-win-01 -Mode MachineBoot
    ```
-   - 包装脚本落在 `C:\ProgramData\labmon\worker`（严格校验目录与文件非重解析点，仅允许 `SYSTEM` 与 `Administrators` 修改、普通用户只读）；默认以 `SYSTEM`（可用 `-RunAsUser` 指定服务账号）在开机时自启，默认不开启低优先级以满速利用 GPU/CPU。
+   - 包装脚本落在 `C:\ProgramData\labmon\worker`，实际执行的代码目录（缺省 `C:\ProgramData\labmon\runtime`，与工作区 `DataRoot` 分离）及入口脚本/令牌目录链一并接受严格校验与 ACL 加固（拒绝重解析点、仅允许 `SYSTEM` 与 `Administrators` 写入、普通用户只读）；默认以 `SYSTEM`（可用 `-RunAsUser` 指定服务账号）在开机时自启，默认不开启低优先级以满速利用 GPU/CPU。
 3. **通用稳定性与 `#402` Agent 参数预留**：
    - 计划任务强制设置 `ExecutionTimeLimit = 0`（避免 Windows 计划任务默认 72 小时强杀长训练）、异常退出每 1 分钟自动重试（最多 999 次）、笔记本插拔电源不中断；
    - 如需接入 `#402` 出站 HTTPS Agent，可传入 `-AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>]`（令牌仅经受保护文件读取，绝不写入计划任务命令行）。

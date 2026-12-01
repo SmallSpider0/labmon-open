@@ -93,13 +93,15 @@ if ($isMachine) {
   }
   if (-not $DataRoot) { $DataRoot = 'C:\ProgramData\labmon\work' }
   if (-not $WrapperDir) { $WrapperDir = 'C:\ProgramData\labmon\worker' }
+  # MachineBoot 模式下将实际执行的代码目录（WorkerHome）默认与工作区分离并纳入 SYSTEM/Administrators ACL 保护
+  if (-not $WorkerHome) { $WorkerHome = 'C:\ProgramData\labmon\runtime' }
 } else {
   $baseLocal = Join-Path $env:LOCALAPPDATA 'labmon'
   if (-not $DataRoot) { $DataRoot = Join-Path $baseLocal 'work' }
   if (-not $WrapperDir) { $WrapperDir = Join-Path $baseLocal 'service' }
+  if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
 }
 
-if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
 if (-not $LocalDir) { $LocalDir = Join-Path $DataRoot '.tmp' }
 if (-not $WorkerScript) { $WorkerScript = Join-Path $WorkerHome 'labmon_worker.py' }
 
@@ -109,7 +111,7 @@ if ($useAgent) {
   if (-not $TokenFile) { throw '启用 Agent 模式（-AgentScript / -ServerUrl）时必须通过 -TokenFile 指定主机令牌文件路径（禁止明文传参）' }
 }
 
-# MachineBoot 模式下严格校验并加固 WrapperDir ACL（与 install-wu-task.ps1 同口径，防普通用户劫持提权）
+# MachineBoot 模式下严格校验并加固包装脚本目录与实际执行代码目录链（与 install-wu-task.ps1 同口径，防普通用户替换 .py 提权到 SYSTEM）
 $reparse = [IO.FileAttributes]::ReparsePoint
 if ($isMachine) {
   $trusted = @('S-1-5-18', 'S-1-5-32-544')                 # SYSTEM、Administrators（SID 与界面语言无关）
@@ -117,41 +119,134 @@ if ($isMachine) {
   $admins = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
   function OwnerOf($p) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
 
-  $fix = "先看清里面是什么、删掉 $WrapperDir，再跑本脚本"
-  $parentDir = Split-Path -Parent $WrapperDir
-  if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
-    New-Item -ItemType Directory -Path $parentDir | Out-Null
-  }
-  if (Test-Path -LiteralPath $WrapperDir) {
-    $it = Get-Item -LiteralPath $WrapperDir -Force
-    if (-not $it.PSIsContainer -or ($it.Attributes -band $reparse)) { throw "$WrapperDir 不是普通目录（是文件或链接）：$fix" }
-    $own = OwnerOf $WrapperDir
-    if ($owners -notcontains $own) { throw "$WrapperDir 已存在，所有者是 $own（不是 SYSTEM 或管理员）：$fix" }
-  } else {
-    New-Item -ItemType Directory -Path $WrapperDir | Out-Null
+  function Assert-NoReparseChain([string]$targetPath) {
+    $full = [IO.Path]::GetFullPath($targetPath)
+    $root = [IO.Path]::GetPathRoot($full)
+    $cur = $full
+    while ($cur -and ($cur -ne $root)) {
+      if (Test-Path -LiteralPath $cur) {
+        $item = Get-Item -LiteralPath $cur -Force
+        if ($item.Attributes -band $reparse) {
+          throw "路径链包含符号链接或重解析点（拒绝以 SYSTEM/高权限运行）：$cur"
+        }
+      }
+      $next = Split-Path -Parent $cur
+      if (-not $next -or $next -eq $cur) { break }
+      $cur = $next
+    }
   }
 
-  $acl = New-Object Security.AccessControl.DirectorySecurity
-  $acl.SetOwner($admins)
-  $acl.SetAccessRuleProtection($true, $false)
-  $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-  $none = [Security.AccessControl.PropagationFlags]::None
-  foreach ($who in $trusted) {
-    $sid = New-Object Security.Principal.SecurityIdentifier($who)
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, $none, 'Allow')))
-  }
-  $users = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
-  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inh, $none, 'Allow')))
-  Set-Acl -LiteralPath $WrapperDir -AclObject $acl
-  if ((OwnerOf $WrapperDir) -ne $admins.Value) { throw "没能把 $WrapperDir 的所有者改成 Administrators：$fix" }
+  function Protect-TrustedDir([string]$dir, [bool]$allowSubdirs, [bool]$usersRead) {
+    Assert-NoReparseChain $dir
+    $fix = "先看清里面是什么、删掉 $dir，再跑本脚本"
+    $parentDir = Split-Path -Parent $dir
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+      New-Item -ItemType Directory -Path $parentDir | Out-Null
+    }
+    if (Test-Path -LiteralPath $dir) {
+      $it = Get-Item -LiteralPath $dir -Force
+      if (-not $it.PSIsContainer -or ($it.Attributes -band $reparse)) { throw "$dir 不是普通目录（是文件或链接）：$fix" }
+      $own = OwnerOf $dir
+      if ($owners -notcontains $own) { throw "$dir 已存在，所有者是 $own（不是 SYSTEM 或管理员）：$fix" }
+    } else {
+      New-Item -ItemType Directory -Path $dir | Out-Null
+    }
 
-  $bad = @(Get-ChildItem -LiteralPath $WrapperDir -Force | Where-Object {
-    $_.PSIsContainer -or ($_.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $_.FullName)) })
-  if ($bad.Count) { throw "$WrapperDir 里有不认的东西（子目录、链接或不是 SYSTEM / 管理员的文件）：$(($bad | ForEach-Object Name) -join '、')；$fix" }
-  foreach ($f in Get-ChildItem -LiteralPath $WrapperDir -Force) {
-    & icacls.exe $f.FullName /reset /Q | Out-Null
-    if ($LASTEXITCODE) { throw "没能重置 $($f.FullName) 的权限（icacls 退出码 $LASTEXITCODE）：$fix" }
-    if (@((Get-Acl -LiteralPath $f.FullName).Access | Where-Object { -not $_.IsInherited }).Count) { throw "$($f.FullName) 还带着自己的权限：$fix" }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetOwner($admins)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [Security.AccessControl.PropagationFlags]::None
+    foreach ($who in $trusted) {
+      $sid = New-Object Security.Principal.SecurityIdentifier($who)
+      $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, $none, 'Allow')))
+    }
+    if ($usersRead) {
+      $users = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+      $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inh, $none, 'Allow')))
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl
+    if ((OwnerOf $dir) -ne $admins.Value) { throw "没能把 $dir 的所有者改成 Administrators：$fix" }
+
+    $items = if ($allowSubdirs) { @(Get-ChildItem -LiteralPath $dir -Force -Recurse) } else { @(Get-ChildItem -LiteralPath $dir -Force) }
+    $bad = @($items | Where-Object {
+      (((-not $allowSubdirs) -and $_.PSIsContainer) -or ($_.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $_.FullName))) })
+    if ($bad.Count) {
+      throw "$dir 里有不认的东西（未授权子目录、链接或不是 SYSTEM / 管理员的文件）：$(($bad | ForEach-Object FullName) -join '、')；$fix"
+    }
+    foreach ($f in $items) {
+      & icacls.exe $f.FullName /reset /Q | Out-Null
+      if ($LASTEXITCODE) { throw "没能重置 $($f.FullName) 的权限（icacls 退出码 $LASTEXITCODE）：$fix" }
+      if (@((Get-Acl -LiteralPath $f.FullName).Access | Where-Object { -not $_.IsInherited }).Count) { throw "$($f.FullName) 还带着自己的权限：$fix" }
+    }
+  }
+
+  # 1. 加固包装脚本目录（仅允许 SYSTEM/Administrators 写、禁止子目录）
+  Protect-TrustedDir $WrapperDir $false $true
+
+  # 2. 加固实际执行的代码目录（WorkerHome、WorkerScript 与 AgentScript 所在目录及同级 worker/ 模块，防止普通用户替换 .py 提权）
+  $codeDirs = [System.Collections.Generic.List[string]]::new()
+  foreach ($cand in @($WorkerHome, (Split-Path -Parent $WorkerScript), $(if ($useAgent) { Split-Path -Parent $AgentScript }))) {
+    if ($cand) {
+      $norm = [IO.Path]::GetFullPath($cand)
+      if (-not $codeDirs.Contains($norm)) { $codeDirs.Add($norm) }
+    }
+  }
+  foreach ($cd in $codeDirs) {
+    Protect-TrustedDir $cd $true $true
+  }
+  foreach ($entryFile in @($WorkerScript, $(if ($useAgent) { $AgentScript }))) {
+    if ($entryFile -and (Test-Path -LiteralPath $entryFile)) {
+      Assert-NoReparseChain $entryFile
+      $ef = Get-Item -LiteralPath $entryFile -Force
+      if ($ef.PSIsContainer -or ($ef.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $ef.FullName))) {
+        throw "入口脚本不受信任（非普通文件、含链接或非 SYSTEM/管理员所有）：$entryFile"
+      }
+    }
+  }
+  # 3. 校验 Python 解释器与令牌文件路径链（禁止重解析点、普通用户可写 Python 目录及非管理员可读/写令牌）
+  Assert-NoReparseChain $PythonExe
+  $untrustedWriteSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+  $writeMask = [Security.AccessControl.FileSystemRights]::Write `
+    -bor [Security.AccessControl.FileSystemRights]::Modify `
+    -bor [Security.AccessControl.FileSystemRights]::FullControl `
+    -bor [Security.AccessControl.FileSystemRights]::TakeOwnership `
+    -bor [Security.AccessControl.FileSystemRights]::ChangePermissions
+  foreach ($pyTarget in @($PythonExe, (Split-Path -Parent ([IO.Path]::GetFullPath($PythonExe))))) {
+    if ($pyTarget -and (Test-Path -LiteralPath $pyTarget)) {
+      $pyAcl = Get-Acl -LiteralPath $pyTarget
+      foreach ($rule in $pyAcl.Access) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        $ruleSid = $null
+        try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+        if (($untrustedWriteSids -contains $ruleSid) -and (($rule.FileSystemRights -band $writeMask) -ne 0)) {
+          throw "MachineBoot 拒绝使用普通用户可写路径下的 Python：$pyTarget（请安装到 Program Files 或管理员专属目录）"
+        }
+      }
+    }
+  }
+  if ($useAgent -and $TokenFile) {
+    Assert-NoReparseChain $TokenFile
+    $tokenFull = [IO.Path]::GetFullPath($TokenFile)
+    $tokenDir = Split-Path -Parent $tokenFull
+    $protectedDirs = @([IO.Path]::GetFullPath($WrapperDir)) + @($codeDirs)
+    if ($tokenDir -and ($protectedDirs -notcontains $tokenDir)) {
+      Protect-TrustedDir $tokenDir $false $false
+    }
+    if (Test-Path -LiteralPath $tokenFull) {
+      $tf = Get-Item -LiteralPath $tokenFull -Force
+      if ($tf.PSIsContainer -or ($tf.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $tf.FullName))) {
+        throw "令牌文件不受信任（非普通文件、含链接或非 SYSTEM/管理员所有）：$TokenFile"
+      }
+      $tfAcl = New-Object Security.AccessControl.FileSecurity
+      $tfAcl.SetOwner($admins)
+      $tfAcl.SetAccessRuleProtection($true, $false)
+      foreach ($who in $trusted) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($who)
+        $tfAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
+      }
+      Set-Acl -LiteralPath $tokenFull -AclObject $tfAcl
+    }
   }
 } else {
   if (-not (Test-Path -LiteralPath $WrapperDir)) {

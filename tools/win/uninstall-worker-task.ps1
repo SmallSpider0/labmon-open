@@ -40,12 +40,13 @@ if ($isMachine) {
   }
   if (-not $DataRoot) { $DataRoot = 'C:\ProgramData\labmon\work' }
   if (-not $WrapperDir) { $WrapperDir = 'C:\ProgramData\labmon\worker' }
+  if (-not $WorkerHome) { $WorkerHome = 'C:\ProgramData\labmon\runtime' }
 } else {
   $baseLocal = Join-Path $env:LOCALAPPDATA 'labmon'
   if (-not $DataRoot) { $DataRoot = Join-Path $baseLocal 'work' }
   if (-not $WrapperDir) { $WrapperDir = Join-Path $baseLocal 'service' }
+  if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
 }
-if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
 
 # 先写 stopped / stop.req 触发 worker 优雅退出（detach Job Object，不误杀正在跑的训练任务）
 $hostDir = Join-Path (Join-Path $WorkerHome 'hosts') $HostId
