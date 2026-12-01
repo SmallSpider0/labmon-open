@@ -356,7 +356,7 @@ t("overview", "主机页：借来的主机写借用、归还约定与留量；�
 t("overview", "主机压力与任务读写：主机页的限流、共享盘读写与基线、本地盘读写；任务详情与跑完的悬停", () => {
   const a = page(O, "#/host/srv-a"), ta = tips(a);
   has(a, "限流 38.5%"); has(a, "共享盘读写"); has(a, "31.4 ms/次"); has(a, "基线 20.0"); has(a, "本地盘读写"); has(a, "忙 38%");
-  has(a, "background:var(--bad)", "比基线慢标红"); has(ta, "样本 120 / 288 个，还不够，先取 20 ms"); has(ta, "nvme0n1"); has(ta, "192.0.2.7");
+  has(a, "background-color:var(--bad)", "比基线慢标红"); has(ta, "样本 120 / 288 个，还不够，先取 20 ms"); has(ta, "nvme0n1"); has(ta, "192.0.2.7");
   const b = page(O, "#/host/srv-b"), tb = tips(b);
   has(b, "此刻没有读写"); has(b, "基线 26.8"); has(tb, "3900 个样本"); has(tb, "PSI：近 60 秒有任务在等读写的时间占 2.1%");
   ok(!b.includes("本地盘读写"), "没找到本地盘的设备也画了一行"); ok(!b.includes("限流"), "没有限流计数也写了");
@@ -5036,6 +5036,8 @@ t("overview", "#367 全站分段条定宽 .bar-fill（无 gap/无 0% 细线/多�
   has(exactBar, '<span class="bar-fill" style="width:38%">', "总宽应严格等于有效段之和 38%");
   has(exactBar, "flex:12.5 1 0", "子段应按 flex 权重分配而非 width:%");
   has(exactBar, "flex:25.5 1 0", "有效第二段应按 flex 权重分配");
+  has(exactBar, "background-color:#111", "子段应只设 background-color，避免 background 简写覆盖 .ovr/.hatch/.resv 条纹背景图");
+  ok(!exactBar.includes(";background:"), "子段不应使用 background 简写覆盖 background-image");
   ok((exactBar.match(/<i\b/g) || []).length === 2, "0% 空段应被过滤");
   const manyBar = run(O, `segBar(Array.from({length: 35}, (_, i) => ({w: 1, bg: "#444"})), {cls: "bar big"})`);
   has(manyBar, '<span class="bar-fill" style="width:35%">', "35 段各 1% 的总宽应严格为 35%，不因 gap/min-width 撑宽");

@@ -819,7 +819,7 @@ function segBar(segs, {cls = "bar big", style = "", tip: barTip = "", marks = ""
   if (valid.length) {
     const sumW = Math.min(100, valid.reduce((a, s) => a + s.w, 0));
     const items = valid.map(s => {
-      const st = [`flex:${s.w} 1 0`, `background:${s.bg}`];
+      const st = [`flex:${s.w} 1 0`, `background-color:${s.bg}`];
       if (s.op != null && s.op !== 1) st.push(`opacity:${s.op}`);
       const c = s.cls ? ` class="${s.cls}"` : "";
       const t = s.tip ? " " + tip(s.tip) : "";
