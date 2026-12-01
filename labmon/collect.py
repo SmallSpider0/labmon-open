@@ -1030,8 +1030,9 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         j["eta_ts"] = t + rem
         # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
         run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
-        # 运行中有效静默时长：仅在已知本次开跑时刻、未挂起、非占位且有 log_mtime 时计，且不超过本次已用时长 el（#339）
-        silent_s = min(el, max(0.0, t - j["log_mtime"])) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
+        # 运行中有效静默时长：扣除本次 log_mtime 之后累计的挂起时长，且仅在已知开跑时刻、未挂起、非占位时计（#339）
+        sus_after_log = max(0.0, sr["s"] - sr.get("log_s", sr["s"]))
+        silent_s = min(el, max(0.0, t - j["log_mtime"] - sus_after_log)) if run and j.get("log_mtime") and not j.get("suspended") and not j["hold"] else 0.0
         if fresh and j.get("overrun_min") and not seg.get("seen") and not j.get("suspended") and el >= NOPROG_MIN_S:
             # 超了折算估时、这一次一直没见过进度行：看板估不出到哪了，让漏写进度行的项目自己暴露（#68）。占位任务不设 overrun_min
             dur_s = (j["dur_min"] or 0.0) * 60
@@ -1601,15 +1602,20 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
 
 def _suspend_track(susp: dict, key: str, j: dict, t: float) -> dict:
     """累计运行中任务被挂起的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
-    之后相邻两次采集都看到挂起，就把这段间隔记上。"""
+    之后相邻两次采集都看到挂起，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
+    供 _job_times 扣除日志最后更新之后的挂起区间（#339）。"""
     sr = susp.get(key)
     if not sr or sr.get("start") != j["start_ts"]:          # 新的一次运行（如失败后重跑）：重新计
         sr = susp[key] = {"start": j["start_ts"], "s": 0.0, "last": None, "t": t}
+    mt = j.get("log_mtime")
+    if mt and sr.get("log_t") != mt:                        # 必须在累加本轮挂起前记 log_s，使首次发现挂起的那段也算在 log_mtime 之后
+        sr["log_t"] = mt
+        sr["log_s"] = sr["s"]
     if j.get("suspended"):
         if sr["last"] is not None:
             sr["s"] += t - sr["last"]
-        elif j.get("log_mtime") and j["start_ts"] < j["log_mtime"] < t:
-            sr["s"] += t - j["log_mtime"]
+        elif mt and j["start_ts"] < mt < t:
+            sr["s"] += t - mt
         sr["last"] = t
     else:
         sr["last"] = None

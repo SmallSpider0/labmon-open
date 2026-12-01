@@ -967,6 +967,33 @@ class NoProgressTest(unittest.TestCase):
         self.assertEqual(ls_keys(2 * 3600, 60), [f"{base}:2h"])                  # 配了 60m：满 2h 才升 :2h
         self.assertEqual(ls_keys(2 * 3600, 10, suspended=True), [base])          # 挂起中不升级
 
+    def test_suspend_resume_excludes_paused_silence(self):
+        """#339：任务正常输出日志后被挂起数小时再恢复，有效静默计时扣除日志更新后的挂起区间，不误触发升级。"""
+        start = self.T
+        base_np = f"noprogress:x:{int(start)}"
+        base_ls = f"log_silent:x:{int(start)}"
+
+        def tick(dt_s, log_dt, *, suspended=False):
+            t = start + dt_s
+            j = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 30.0,
+                 "dur": None, "plan": None, "hold": False, "group": None,
+                 "log_mtime": start + log_dt, "suspended": suspended}
+            alerts = []
+            C._job_times(j, "q", "p", {"log_silent_min": 10}, self.work, alerts, t, "29 车道 1")
+            return [a["key"] for a in alerts]
+
+        # 已跑 2h，日志刚更新（t=2h-60），随后被挂起 4h（t=2h..6h）
+        self.assertEqual(tick(2 * 3600, 2 * 3600 - 60, suspended=False), [base_np])
+        self.assertEqual(tick(2 * 3600 + 60, 2 * 3600 - 60, suspended=True), [])
+        self.assertEqual(tick(6 * 3600, 2 * 3600 - 60, suspended=True), [base_ls])
+        # 恢复运行 1 分钟后首次采集：恢复后仅静默约 1 分钟，两者均不升级
+        self.assertEqual(tick(6 * 3600 + 60, 2 * 3600 - 60, suspended=False), [base_np, base_ls])
+        # 恢复后持续真正卡死满 1h（t=7h）：扣除 4h 挂起后有效静默满 1h，正常升 :1h
+        self.assertEqual(tick(7 * 3600, 2 * 3600 - 60, suspended=False), [f"{base_np}:1h", f"{base_ls}:1h"])
+        # 恢复后吐出新日志（t=7h+60）再静默满 1h（t=8h+60）：历史 4h 挂起不抵扣新静默，正常升 :1h
+        self.assertEqual(tick(7 * 3600 + 120, 7 * 3600 + 60, suspended=False), [base_np])
+        self.assertEqual(tick(8 * 3600 + 60, 7 * 3600 + 60, suspended=False), [f"{base_np}:1h", f"{base_ls}:1h"])
+
     def test_seen_this_run(self):
         """这一次见过进度行、后来滚出日志末尾读不到了：不报；重跑（开始时刻变了）重新算。"""
         start = self.T - 50 * 60
