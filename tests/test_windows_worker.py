@@ -1,0 +1,692 @@
+"""Issue #403 原生 Windows Worker 跨平台 OS 适配层与计划任务脚本离线单测。
+
+在 macOS / Linux CI 环境下通过 mock `LABMON_OS=windows` / `os.name == "nt"` 与 Win32 ctypes / subprocess 桩
+全面覆盖：跨平台文件锁、Win32 Job Object 进程树与 detach、后台 --daemon 与 stop.req 协同退出、
+纯 Python .env 解析、PowerShell / cmd 命令包装、Win32 资源与进程采集、路径归一化、保活旁路与 PS1 安全配置。
+
+    LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3.11 -m unittest tests.test_windows_worker -v
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import ctypes
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixtures as FX  # noqa: E402
+from labmon import worker as W  # noqa: E402
+from labmon.worker import osutil as OS  # noqa: E402
+from labmon.worker import pure as P  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@contextlib.contextmanager
+def _iso_win_worker(td, extra_env=None):
+    """隔离 worker 路径到临时目录并开启 Windows 模式（屏蔽真实 /proc 与宿主状态）。"""
+    d = Path(td).resolve()
+    env = FX.no_host(d)
+    home = str(d / "labmon")
+    work = str(d / "work")
+    local = str(d / "local")
+    slots = str(d / "local" / "slots")
+    patch_env = {**env, "LABMON_OS": "windows", "LABMON_HOME": home, "LABMON_DATA_ROOT": work, "LABMON_LOCAL": local}
+    if extra_env:
+        patch_env.update(extra_env)
+    with mock.patch.dict(os.environ, patch_env, clear=False), \
+            mock.patch.object(W, "HOME", home), \
+            mock.patch.object(W, "DATA_ROOT", work), \
+            mock.patch.object(W, "LOCAL", local), \
+            mock.patch.object(W, "SLOTS", slots), \
+            mock.patch.object(W, "PROC", env["LABMON_PROC"]), \
+            mock.patch.object(W, "CG", env["LABMON_CGROUP"]), \
+            mock.patch.object(W, "ROOTFS", env["LABMON_ROOTFS"]):
+        yield d
+
+
+class _FakeKernel32:
+    """可控 Win32 kernel32 / psapi 桩：覆盖锁、Job Object、内存、CPU、进程快照与终止。"""
+
+    def __init__(self):
+        self.calls = []
+        self.next_handle = 100
+        self.lock_ok = True
+        self.job_flags = {}
+        self.job_assigned = {}
+        self.job_pids = {}
+        self.closed = set()
+        self.terminated_jobs = []
+        self.terminated_pids = []
+        self.alive_pids = {1000, 1001, 1002}
+        self.exit_codes = {}
+        self.mem_total = 32 * 1024 ** 3
+        self.mem_avail = 20 * 1024 ** 3
+        self.sys_idle = 1000 * 100000
+        self.sys_kernel = 1500 * 100000   # 含 idle：busy_kernel = 500 ticks
+        self.sys_user = 300 * 100000      # busy_total = 800 ticks
+        self.tick_count_ms = 3600 * 1000
+        self.proc_list = [
+            (1000, 1, "powershell.exe", 20 * 100000, 10 * 100000, 64 * 1024 * 1024, 1730000100),
+            (1001, 1000, "python.exe", 120 * 100000, 80 * 100000, 512 * 1024 * 1024, 1730000101),
+            (1002, 1001, "python.exe", 50 * 100000, 40 * 100000, 256 * 1024 * 1024, 1730000102),
+            (2000, 1, "other.exe", 10 * 100000, 5 * 100000, 32 * 1024 * 1024, 1730000050),
+        ]
+        self.image_names = {1000: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"}
+        self.priority_calls = []
+        self.reparse_paths = set()
+        self._open_handles = {}
+        self._snap_cursors = {}
+
+    def _alloc(self):
+        self.next_handle += 1
+        return self.next_handle
+
+    def _ptr(self, p):
+        return p._obj if hasattr(p, "_obj") else p
+
+    def _hval(self, h):
+        return h.value if isinstance(h, ctypes.c_void_p) else int(h or 0)
+
+    def LockFileEx(self, h, flags, reserved, lo, hi, ov):
+        self.calls.append(("LockFileEx", self._hval(h), flags))
+        return 1 if self.lock_ok else 0
+
+    def UnlockFileEx(self, h, reserved, lo, hi, ov):
+        self.calls.append(("UnlockFileEx", self._hval(h)))
+        return 1
+
+    def CreateJobObjectW(self, attr, name):
+        h = self._alloc()
+        self.job_flags[h] = 0
+        self.job_assigned[h] = []
+        self.calls.append(("CreateJobObjectW", h))
+        return h
+
+    def SetInformationJobObject(self, h, cls, info_ptr, size):
+        hv = self._hval(h)
+        info = self._ptr(info_ptr)
+        flags = int(info.BasicLimitInformation.LimitFlags)
+        self.job_flags[hv] = flags
+        self.calls.append(("SetInformationJobObject", hv, cls, flags, size))
+        return 1
+
+    def AssignProcessToJobObject(self, h_job, h_proc):
+        hv, pv = self._hval(h_job), self._hval(h_proc)
+        self.job_assigned.setdefault(hv, []).append(pv)
+        self.calls.append(("AssignProcessToJobObject", hv, pv))
+        return 1
+
+    def QueryInformationJobObject(self, h_job, cls, buf_ptr, size, ret_ptr):
+        hv = self._hval(h_job)
+        buf = self._ptr(buf_ptr)
+        pids = list(self.job_pids.get(hv, []))
+        buf.NumberOfAssignedProcesses = len(pids)
+        buf.NumberOfProcessIdsInList = len(pids)
+        for i, pid in enumerate(pids):
+            buf.ProcessIdList[i] = pid
+        return 1
+
+    def TerminateJobObject(self, h_job, code):
+        hv = self._hval(h_job)
+        self.terminated_jobs.append((hv, int(code)))
+        for p in self.job_pids.get(hv, []):
+            self.alive_pids.discard(p)
+        self.job_pids[hv] = []
+        self.calls.append(("TerminateJobObject", hv, int(code)))
+        return 1
+
+    def OpenProcess(self, access, inherit, pid):
+        pid = int(pid)
+        if pid not in self.alive_pids and pid not in {r[0] for r in self.proc_list} and pid not in self.exit_codes:
+            return 0
+        h = self._alloc()
+        self._open_handles[h] = pid
+        return h
+
+    def GetExitCodeProcess(self, h, code_ptr):
+        pid = self._open_handles.get(self._hval(h))
+        if pid is None:
+            return 0
+        code = self._ptr(code_ptr)
+        if pid in self.exit_codes:
+            code.value = self.exit_codes[pid]
+        else:
+            code.value = OS.STILL_ACTIVE if pid in self.alive_pids else 0
+        return 1
+
+    def TerminateProcess(self, h, code):
+        pid = self._open_handles.get(self._hval(h))
+        if pid is None:
+            return 0
+        self.terminated_pids.append((pid, int(code)))
+        self.alive_pids.discard(pid)
+        return 1
+
+    def CloseHandle(self, h):
+        hv = self._hval(h)
+        self.closed.add(hv)
+        self._open_handles.pop(hv, None)
+        self._snap_cursors.pop(hv, None)
+        self.calls.append(("CloseHandle", hv))
+        return 1
+
+    def GlobalMemoryStatusEx(self, st_ptr):
+        st = self._ptr(st_ptr)
+        st.ullTotalPhys = self.mem_total
+        st.ullAvailPhys = self.mem_avail
+        return 1
+
+    def GetSystemTimes(self, idle_p, kernel_p, user_p):
+        for p, v in ((idle_p, self.sys_idle), (kernel_p, self.sys_kernel), (user_p, self.sys_user)):
+            ft = self._ptr(p)
+            ft.dwLowDateTime = v & 0xFFFFFFFF
+            ft.dwHighDateTime = (v >> 32) & 0xFFFFFFFF
+        return 1
+
+    def GetTickCount64(self):
+        return self.tick_count_ms
+
+    def CreateToolhelp32Snapshot(self, flags, pid):
+        h = self._alloc()
+        self._snap_cursors[h] = 0
+        return h
+
+    def _fill_pe(self, h, pe_ptr):
+        hv = self._hval(h)
+        idx = self._snap_cursors.get(hv, 0)
+        if idx >= len(self.proc_list):
+            return 0
+        pid, ppid, exe, *_ = self.proc_list[idx]
+        self._snap_cursors[hv] = idx + 1
+        pe = self._ptr(pe_ptr)
+        pe.th32ProcessID = pid
+        pe.th32ParentProcessID = ppid
+        pe.szExeFile = exe
+        return 1
+
+    def Process32FirstW(self, h, pe_ptr):
+        return self._fill_pe(h, pe_ptr)
+
+    def Process32NextW(self, h, pe_ptr):
+        return self._fill_pe(h, pe_ptr)
+
+    def GetProcessTimes(self, h, ct_p, et_p, kt_p, ut_p):
+        pid = self._open_handles.get(self._hval(h))
+        row = next((r for r in self.proc_list if r[0] == pid), None)
+        if row is None:
+            return 0
+        _, _, _, kt, ut, _, cepoch = row
+        cft = OS._FILETIME_EPOCH_DIFF + cepoch * 10000000
+        for p, v in ((ct_p, cft), (kt_p, kt), (ut_p, ut)):
+            ft = self._ptr(p)
+            ft.dwLowDateTime = v & 0xFFFFFFFF
+            ft.dwHighDateTime = (v >> 32) & 0xFFFFFFFF
+        return 1
+
+    def K32GetProcessMemoryInfo(self, h, pmc_ptr, cb):
+        pid = self._open_handles.get(self._hval(h))
+        row = next((r for r in self.proc_list if r[0] == pid), None)
+        if row is None:
+            return 0
+        pmc = self._ptr(pmc_ptr)
+        pmc.WorkingSetSize = row[5]
+        return 1
+
+    def QueryFullProcessImageNameW(self, h, flags, buf, len_ptr):
+        pid = self._open_handles.get(self._hval(h))
+        img = self.image_names.get(pid)
+        if not img:
+            return 0
+        buf.value = img
+        self._ptr(len_ptr).value = len(img)
+        return 1
+
+    def GetCurrentProcess(self):
+        return 999
+
+    def SetPriorityClass(self, h, cls):
+        self.priority_calls.append((self._hval(h), int(cls)))
+        return 1
+
+    def GetFileAttributesW(self, path):
+        if str(path) in self.reparse_paths:
+            return OS.FILE_ATTRIBUTE_REPARSE_POINT
+        return 0
+
+
+class NoTopLevelFcntlTest(unittest.TestCase):
+    def test_worker_package_has_no_top_level_fcntl_import(self):
+        """确保 labmon/worker/*.py 不再在模块顶层硬 import fcntl（Windows 导入不抛 ModuleNotFoundError）。"""
+        for py in sorted((REPO_ROOT / "labmon" / "worker").glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                    self.assertNotIn("fcntl", names, f"{py.name} 顶层不应硬 import fcntl")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, "fcntl", f"{py.name} 顶层不应硬 from fcntl import")
+
+
+class PathNormalizationTest(unittest.TestCase):
+    def test_norm_path_and_list_path_windows_and_posix(self):
+        # Windows 盘符与反斜杠路径规整一致
+        self.assertEqual(P.norm_path("c:\\work\\proj\\sub\\..\\"), "C:/work/proj")
+        self.assertEqual(P.norm_path("c:\\"), "C:/")
+        self.assertEqual(P.norm_path(r"\\srv\share\a\b\..\c"), "//srv/share/a/c")
+        self.assertEqual(P.list_path(r"c:\work\proj", r"queues\q.txt"), "C:/work/proj/queues/q.txt")
+        self.assertEqual(P.list_path("C:/work/proj/", "./sub/../queues/q.txt"), "C:/work/proj/queues/q.txt")
+        self.assertTrue(P.same_list({"root": r"c:\work\proj", "jobs": r"queues\q.txt"}, "C:/work/proj", "queues/q.txt"))
+        self.assertTrue(P.same_list({"root": r"C:\work\proj\queues", "jobs": "q.txt"}, r"c:\work\proj", r"queues\q.txt"))
+        # 纯 POSIX 路径保持原样不变
+        self.assertEqual(P.norm_path("/root/data1/proj/"), "/root/data1/proj")
+        self.assertEqual(P.norm_path("/"), "/")
+        self.assertEqual(P.list_path("/root/data1/proj", "jobs/q.txt"), "/root/data1/proj/jobs/q.txt")
+        # path_under 支持大小写不敏感的 Windows 路径与大小写敏感的 POSIX 路径
+        self.assertTrue(P.path_under(r"c:\Work\Projects\p1", r"C:\work"))
+        self.assertFalse(P.path_under(r"D:\work\p1", r"C:\work"))
+        self.assertTrue(P.path_under("/data/projects/p1", "/data"))
+        self.assertFalse(P.path_under("/Data/projects/p1", "/data"))
+
+    def test_project_dir_and_project_of_windows_paths(self):
+        with mock.patch.object(W, "DATA_ROOT", r"C:\work"):
+            self.assertEqual(W.project_dir(r"c:\work\projects\proj-a\code"), r"C:\work\projects\proj-a")
+            self.assertEqual(W.project_of(r"c:\work\projects\proj-a\code"), "proj-a")
+            self.assertIsNone(W.project_dir(r"D:\other\proj"))
+        # qslug 兼容 Windows 路径且对 POSIX 路径结果不变
+        slug_win = W.qslug(r"C:\work\projects\proj-a", r"queues\train.txt")
+        self.assertTrue(slug_win.startswith("proj-a__queues_train.txt__"))
+
+    def test_disk_scan_unit_without_st_blocks_and_workdisk_windows_keys(self):
+        """Windows os.stat_result 无 st_blocks 属性时回退 st_size，WorkDisk 正确归类 Windows 路径。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            f = d / "a.bin"
+            f.write_bytes(b"x" * 1234)
+            real_stat = os.lstat(f)
+            fake_st = types.SimpleNamespace(
+                st_mode=real_stat.st_mode, st_nlink=1, st_dev=0, st_ino=0,
+                st_size=1234, st_mtime=real_stat.st_mtime, st_ctime=real_stat.st_ctime,
+            )
+            fake_entry = mock.Mock()
+            fake_entry.name = "a.bin"
+            fake_entry.path = str(f)
+            fake_entry.stat.return_value = fake_st
+            with mock.patch.object(os, "scandir", return_value=[fake_entry]):
+                res = W.scan_unit(str(d), 1000.0, W.Pace(1000))
+            self.assertEqual(res["b"], 1234)
+            self.assertEqual(res["n"], 1)
+
+        with mock.patch.object(W, "DATA_ROOT", r"C:\work"), mock.patch.object(W, "LOCAL", r"C:\work\.tmp"):
+            wd = W.WorkDisk("win-pc", r"C:\work")
+            wd.ix = {
+                "t": 1000,
+                "units": {
+                    "C:/work/projects/p1/runs": {"b": 4096, "n": 2, "m": 990},
+                    "C:/work/.tmp/cache/proj-1": {"b": 2048, "n": 1, "m": 995},
+                    "C:/work/datasets/coco": {"b": 8192, "n": 3, "m": 980},
+                },
+            }
+            wk, loc = wd.summary({r"C:\work\projects\p1": "proj-1"})
+            self.assertEqual(wk["projects"]["proj-1"]["b"], 4096)
+            self.assertEqual(wk["common"]["datasets"], 8192)
+            self.assertEqual(wk["common"]["tmp"], 2048)
+            self.assertEqual(loc["proj-1"]["cache"], 2048)
+
+
+class WindowsFileLockTest(unittest.TestCase):
+    def test_win32_lockfileex_and_unlock(self):
+        k32 = _FakeKernel32()
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 777)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt):
+            p = os.path.join(td, "overrides.json")
+            with W.flock(p, required=True):
+                self.assertIn(("LockFileEx", 777, OS.LOCKFILE_EXCLUSIVE_LOCK), k32.calls)
+            self.assertIn(("UnlockFileEx", 777), k32.calls)
+
+            # 加锁失败：required=True 抛 OSError，required=False 降级放行
+            k32.lock_ok = False
+            with self.assertRaises(OSError):
+                with W.flock(p, required=True):
+                    pass
+            entered = False
+            with W.flock(p, required=False):
+                entered = True
+            self.assertTrue(entered)
+
+    def test_msvcrt_fallback_lock(self):
+        calls = []
+        fake_msvcrt = types.SimpleNamespace(
+            LK_LOCK=1, LK_UNLCK=0,
+            locking=lambda fd, mode, n: calls.append((mode, n)),
+        )
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=None), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt):
+            p = os.path.join(td, "events.jsonl")
+            with W.flock(p, required=True):
+                pass
+        self.assertEqual(calls, [(1, 1), (0, 1)])
+
+
+class WindowsJobObjectAndProcessTest(unittest.TestCase):
+    def test_winjob_lifecycle_terminate_and_detach(self):
+        k32 = _FakeKernel32()
+        wj = OS.WinJob(k32=k32)
+        self.assertIsNotNone(wj.handle)
+        h = wj.handle
+        # 创建时已开启 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        self.assertEqual(k32.job_flags[h], OS.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        self.assertTrue(wj.assign(proc_handle=555))
+        self.assertEqual(k32.job_assigned[h], [555])
+        k32.job_pids[h] = [1000, 1001, 1002]
+        self.assertEqual(wj.pids(), [1000, 1001, 1002])
+        self.assertTrue(wj.has_alive())
+        # terminate() 强杀整棵树并关闭句柄
+        self.assertTrue(wj.terminate(1))
+        self.assertEqual(k32.terminated_jobs, [(h, 1)])
+        self.assertIsNone(wj.handle)
+        self.assertIn(h, k32.closed)
+
+        # detach() 在 worker 正常退出前先清零 LimitFlags 再关闭句柄，不杀任务
+        wj2 = OS.WinJob(k32=k32)
+        h2 = wj2.handle
+        wj2.detach()
+        self.assertEqual(k32.job_flags[h2], 0)
+        self.assertIn(h2, k32.closed)
+        self.assertEqual(k32.terminated_jobs, [(h, 1)])
+
+    def test_stop_process_tree_windows_graceful_job_and_tree_fallback(self):
+        k32 = _FakeKernel32()
+        wj = OS.WinJob(k32=k32)
+        k32.job_pids[wj.handle] = [1000, 1001]
+        procs = {
+            1000: {"ppid": 1, "pgid": 1000},
+            1001: {"ppid": 1000, "pgid": 1001},
+            1002: {"ppid": 1001, "pgid": 1002},
+        }
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32):
+            # 优雅停发送 CTRL_BREAK_EVENT（Linux/macOS 上用 getattr 兜底 SIGTERM 桩测）
+            sent = []
+            with mock.patch.object(os, "kill", side_effect=lambda pid, sig: sent.append((pid, sig))):
+                OS.stop_process_tree(1000, force=False, job=wj, procs=procs)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], 1000)
+
+            # 强杀优先走 Job Object TerminateJobObject
+            h = wj.handle
+            OS.stop_process_tree(1000, force=True, job=wj, procs=procs)
+            self.assertEqual(k32.terminated_jobs, [(h, 1)])
+
+            # 无 Job 句柄（如重启接管后）回退枚举进程树逆序 TerminateProcess
+            k32.alive_pids = {1000, 1001, 1002}
+            OS.stop_process_tree(1000, force=True, job=None, procs=procs)
+            self.assertEqual({p for p, _ in k32.terminated_pids}, {1000, 1001, 1002})
+
+    def test_daemon_and_job_popen_kwargs_and_stop_req(self):
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False):
+            dkw = OS.daemon_popen_kwargs()
+            self.assertNotIn("start_new_session", dkw)
+            self.assertEqual(
+                dkw["creationflags"],
+                OS.CREATE_NEW_PROCESS_GROUP | OS.DETACHED_PROCESS | OS.CREATE_NO_WINDOW,
+            )
+            jkw_norm = OS.job_popen_kwargs(nice_inc=0)
+            self.assertEqual(jkw_norm["creationflags"], OS.CREATE_NEW_PROCESS_GROUP | OS.CREATE_NO_WINDOW)
+            jkw_low = OS.job_popen_kwargs(nice_inc=10)
+            self.assertTrue(jkw_low["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
+            with mock.patch.dict(os.environ, {"LABMON_LOW_PRIORITY": "1"}, clear=False):
+                jkw_env_low = OS.job_popen_kwargs(nice_inc=0)
+                self.assertTrue(jkw_env_low["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
+
+            # stop_worker_process / stop_requested / clear_stop_request 协同退出
+            with tempfile.TemporaryDirectory() as td, _iso_win_worker(td):
+                p = W.Paths("win-pc")
+                OS.stop_worker_process(p, 4321, replace=True)
+                self.assertTrue(OS.stop_requested(p, my_pid=4321))
+                self.assertFalse(OS.stop_requested(p, my_pid=9999))
+                OS.clear_stop_request(p, my_pid=4321)
+                self.assertFalse(OS.stop_requested(p, my_pid=4321))
+
+
+class DotenvAndCommandWrapTest(unittest.TestCase):
+    def test_parse_dotenv_variants(self):
+        txt = (
+            "\ufeff# 注释行\r\n"
+            "BASE=C:\\work\\proj\r\n"
+            "export PY=\"$BASE\\venv\\python.exe\"\r\n"
+            "SINGLE='$BASE literal # keep'\r\n"
+            "ESCAPED=\"line1\\nline2 \\\"ok\\\" \\$NO_EXP\"\r\n"
+            "WITH_COMMENT=hello_world   # trailing comment\r\n"
+            "DEF_VAL=${MISSING_VAR:-fallback}\r\n"
+            "EMPTY=\r\n"
+        )
+        got = OS.parse_dotenv(txt, {"EXISTING": "1"})
+        self.assertEqual(got["EXISTING"], "1")
+        self.assertEqual(got["BASE"], r"C:\work\proj")
+        self.assertEqual(got["PY"], r"C:\work\proj\venv\python.exe")
+        self.assertEqual(got["SINGLE"], "$BASE literal # keep")
+        self.assertEqual(got["ESCAPED"], 'line1\nline2 "ok" $NO_EXP')
+        self.assertEqual(got["WITH_COMMENT"], "hello_world")
+        self.assertEqual(got["DEF_VAL"], "fallback")
+        self.assertEqual(got["EMPTY"], "")
+
+    def test_env_of_and_load_queue_use_pure_python_on_windows(self):
+        with tempfile.TemporaryDirectory() as td, _iso_win_worker(td):
+            root = Path(td) / "work" / "projects" / "p1"
+            (root / "queues").mkdir(parents=True)
+            (root / "queues" / "q.txt").write_text("j1|python train.py\n", encoding="utf-8")
+            (root / "queues" / "q.env").write_text(
+                "export QUEUE_STATE=results/_q1\r\nQUEUE_LOGS=\"results/_l1\"\r\nMY_FLAG=abc # cmt\r\n",
+                encoding="utf-8",
+            )
+            q = W.load_queue({"_slug": "s1", "root": str(root), "jobs": "queues/q.txt", "project": "p1"})
+            self.assertEqual(P.norm_path(q["state"]), P.norm_path(os.path.join(str(root), "results/_q1")))
+            self.assertEqual(P.norm_path(q["logs"]), P.norm_path(os.path.join(str(root), "results/_l1")))
+            with mock.patch.object(W.queue.subprocess, "run", side_effect=AssertionError("Windows 不应调用 bash")):
+                env = W.env_of(q)
+            self.assertEqual(env["MY_FLAG"], "abc")
+            self.assertEqual(env["QUEUE_ROOT"], str(root))
+
+    def test_build_job_command_powershell_and_cmd(self):
+        with tempfile.TemporaryDirectory() as td:
+            ef = Path(td) / "q.env"
+            ef.write_text("OMP_NUM_THREADS=8\nCUSTOM_X=42\n", encoding="utf-8")
+            rcf = r"C:\work\proj\state\j'1.rc"
+            with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell"}, clear=False):
+                argv, env, use_nice = OS.build_job_command(
+                    "j1", "python train.py --lr 1e-3", str(ef), rcf,
+                    env={"OMP_NUM_THREADS": "2"}, nice_inc=10,
+                )
+            self.assertFalse(use_nice)
+            self.assertEqual(env["OMP_NUM_THREADS"], "8")   # .env 覆盖默认线程数
+            self.assertEqual(env["CUSTOM_X"], "42")
+            self.assertIn("-NoProfile", argv)
+            self.assertIn("-Command", argv)
+            script = argv[-1]
+            self.assertIn("# labmon-job:j1", script)
+            self.assertIn("python train.py --lr 1e-3", script)
+            self.assertIn("'C:\\work\\proj\\state\\j''1.rc'", script)
+            self.assertIn("$LASTEXITCODE", script)
+
+            # cmd 模式
+            with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
+                argv_cmd, _, _ = OS.build_job_command("j1", "python train.py", str(ef), r"C:\work\j1.rc", env={})
+            self.assertIn("/v:on", argv_cmd)
+            self.assertIn("rem labmon-job:j1", argv_cmd[-1])
+            self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
+
+    def test_write_queue_stop_windows_and_reparse_guard(self):
+        k32 = _FakeKernel32()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32):
+            root = Path(td) / "proj"
+            (root / "sub").mkdir(parents=True)
+            W.write_queue_stop(str(root), "file:sub/stop.flag", "stop now\n")
+            self.assertEqual((root / "sub" / "stop.flag").read_text(encoding="utf-8"), "stop now\n")
+
+            # 禁止盘符绝对路径与越界 ..
+            with self.assertRaises(ValueError):
+                W.queue_stop_path(r"file:C:\evil.flag", str(root))
+            with self.assertRaises(ValueError):
+                W.queue_stop_path("file:../evil.flag", str(root))
+
+            # 拦截 NTFS 重解析点（junction/symlink）
+            k32.reparse_paths.add(os.path.realpath(str(root / "sub")))
+            with self.assertRaises(OSError):
+                W.write_queue_stop(str(root), "file:sub/stop2.flag", "nope\n")
+
+
+class Win32SamplingAndWorkerTest(unittest.TestCase):
+    def test_win32_host_info_procs_cpu_and_no_ka_bypass(self):
+        k32 = _FakeKernel32()
+        with tempfile.TemporaryDirectory() as td, \
+                _iso_win_worker(td, {"LABMON_WIN_PROBE": "1"}), \
+                mock.patch.object(OS, "_win_dll", return_value=k32):
+            # Windows 下 posix_fallback_ok 恒为 False
+            self.assertFalse(W.posix_fallback_ok())
+            self.assertTrue(OS.win_probe_ok(W.PROC))
+            self.assertEqual(OS.clk_tck(), 100)
+
+            # host_info：内存来自 GlobalMemoryStatusEx、os="windows"、rootfs=None、disk 来自 shutil.disk_usage
+            dr = Path(td) / "work"
+            dr.mkdir(parents=True, exist_ok=True)
+            fake_du = shutil._ntuple_diskusage(500 * W.GIB, 200 * W.GIB, 300 * W.GIB)
+            with mock.patch.object(shutil, "disk_usage", return_value=fake_du):
+                info = W.host_info([], str(dr))
+            self.assertEqual(info["os"], "windows")
+            self.assertEqual(info["mem"]["src"], "win32")
+            self.assertAlmostEqual(info["mem"]["limit"], 32.0, places=3)
+            self.assertAlmostEqual(info["mem"]["used"], 12.0, places=3)
+            self.assertIsNone(info["rootfs"])
+            self.assertAlmostEqual(info["disk"][0]["free"], 300.0, places=3)
+            self.assertIsNotNone(info["started"])
+
+            # 全机 CPU ticks（GetSystemTimes）与进程扫描（CreateToolhelp32Snapshot + GetProcessMemoryInfo）
+            self.assertEqual(W.host_cpu_ticks(), 800)
+            procs = W.scan_procs()
+            self.assertEqual(set(procs), {1000, 1001, 1002, 2000})
+            self.assertEqual(procs[1001]["comm"], "python.exe")
+            self.assertEqual(procs[1001]["ticks"], 200)
+            self.assertEqual(W.mem_of(1001, procs), 512 * 1024 * 1024)
+            self.assertAlmostEqual(W.cpu_since(250, 100), 1.5, places=3)
+
+            # 进程树归集：powershell(1000) -> python(1001) -> worker(1002)
+            j1 = {"pid": 1000, "kind": "queue"}
+            mine = W.job_procs(procs, [j1], self_pid=9999)
+            self.assertEqual(set(mine[id(j1)]), {1000, 1001, 1002})
+
+            # win_cmdline 回退映像名，已退出进程返回 None
+            self.assertIn("powershell.exe", W.cmdline(1000))
+            k32.exit_codes[1000] = 0
+            self.assertIsNone(W.cmdline(1000))
+
+            # Worker 初始化在 Windows 下自动旁路保活与 Linux 绑核，且接入同一套 sched/apply_cpu_quota
+            w = W.Worker("win-pc", standalone=True)
+            self.assertTrue(w.no_ka)
+            self.assertIsNone(w.ka_reg)
+            self.assertEqual(w._cpu_affinity_pool(), (None, None))
+            w.apply_cpu_quota(info, {"cpu_quota": 6.0})
+            self.assertEqual(info["cpu_quota"], 6.0)
+            self.assertEqual(info["cpu_quota_src"], "config")
+            cl = W.cpu_line({"info": info, "room": {"cpu": 6.0, "cpu_cap": 6}, "running": []})
+            self.assertIn("本机", cl)
+            self.assertIn("配额 6 核", cl)
+
+    def test_worker_start_binds_winjob_and_detaches_on_exit(self):
+        """Worker.start() 在 Windows 下用 PowerShell 启动、纯 CPU 设 BELOW_NORMAL、绑定 WinJob、退出前 detach。"""
+        k32 = _FakeKernel32()
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 888)
+        with tempfile.TemporaryDirectory() as td, \
+                _iso_win_worker(td, {"LABMON_WIN_SHELL": "powershell"}), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt):
+            root = Path(td) / "work" / "projects" / "p1"
+            st_dir = root / "state"
+            lg_dir = root / "logs"
+            (root / "queues").mkdir(parents=True)
+            st_dir.mkdir(parents=True)
+            lg_dir.mkdir(parents=True)
+            (root / "queues" / "q.txt").write_text("cpu1|python run.py   # gpus=0\n", encoding="utf-8")
+            (root / "queues" / "q.env").write_text("QUEUE_STATE=state\nQUEUE_LOGS=logs\nFOO=bar\n", encoding="utf-8")
+            w = W.Worker("win-pc", standalone=True)
+            os.makedirs(w.p.dir, exist_ok=True)
+            w.info = {"os": "windows", "gpus": [{"i": 0, "uuid": "GPU-0"}], "nproc": 8, "mem": {"limit": 32.0, "used": 8.0, "anon": 8.0, "src": "win32"}}
+            q = W.load_queue({"_slug": "s1", "root": str(root), "jobs": "queues/q.txt", "project": "p1"})
+            job = W.queue_req(q, W.job_of("cpu1", "python run.py   # gpus=0"))
+            job["est"] = {"ram": 1.0, "vram": 0.0, "cpus": 1}
+
+            popen_seen = []
+
+            def fake_popen(args, **kw):
+                popen_seen.append((args, kw))
+                pr = mock.Mock()
+                pr.pid = 4567
+                pr._handle = 7654
+                pr.poll.return_value = None
+                return pr
+
+            k32.alive_pids.add(4567)
+            with mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
+                ret = w.start(q, job, [])
+            self.assertIsNone(ret)
+            self.assertEqual(len(popen_seen), 1)
+            argv, kw = popen_seen[0]
+            self.assertNotIn("start_new_session", kw)
+            self.assertTrue(kw["creationflags"] & OS.CREATE_NEW_PROCESS_GROUP)
+            self.assertTrue(kw["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
+            self.assertEqual(kw["env"]["FOO"], "bar")
+            self.assertIn("# labmon-job:cpu1", argv[-1])
+            self.assertIn(4567, w._win_jobs)
+            jh = w._win_jobs[4567].handle
+            self.assertEqual(k32.job_flags[jh], OS.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+            self.assertEqual(k32.job_assigned[jh], [7654])
+
+            # 退出前解绑：清零 LimitFlags 后关闭句柄，不强杀任务
+            w._detach_win_jobs()
+            self.assertEqual(w._win_jobs, {})
+            self.assertEqual(k32.job_flags[jh], 0)
+            self.assertIn(jh, k32.closed)
+            self.assertEqual(k32.terminated_jobs, [])
+
+    def test_win_probe_gate_isolation(self):
+        """假 PROC 目录且未设 LABMON_WIN_PROBE 时绝不误触宿主 Win32 采集；LABMON_NO_WIN=1 强制关闭。"""
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False):
+            os.environ.pop("LABMON_WIN_PROBE", None)
+            os.environ.pop("LABMON_NO_WIN", None)
+            self.assertFalse(OS.win_probe_ok("/tmp/fake_proc_dir"))
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_PROBE": "1", "LABMON_NO_WIN": "1"}, clear=False):
+            self.assertFalse(OS.win_probe_ok("/proc"))
+
+
+class WindowsTaskScriptContractTest(unittest.TestCase):
+    def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
+        inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
+        uninst = (REPO_ROOT / "tools" / "win" / "uninstall-worker-task.ps1").read_text(encoding="utf-8")
+        for needle in (
+            "UserLogon", "MachineBoot",
+            "S-1-5-18", "S-1-5-32-544", "ReparsePoint",
+            "ExecutionTimeLimit ([TimeSpan]::Zero)", "RestartCount 999",
+            "DontStopIfGoingOnBatteries", "LABMON_NO_KA", "LABMON_LOW_PRIORITY",
+            "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert",
+        ):
+            self.assertIn(needle, inst, f"install-worker-task.ps1 缺少关键配置：{needle}")
+        for needle in ("UserLogon", "MachineBoot", "Unregister-ScheduledTask", "stop.req", "stopped"):
+            self.assertIn(needle, uninst, f"uninstall-worker-task.ps1 缺少关键逻辑：{needle}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,273 @@
+﻿<#
+labmon：原生 Windows Worker（及 #402 出站 Agent）常驻计划任务安装脚本（#403）。
+不依赖 WSL2；沿用 install-wu-task.ps1 风格，支持两种部署模式：
+
+1. 个人机登录自启（默认，-Mode UserLogon，免管理员权限）：
+     powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId win-pc
+   当前用户登录 Windows 后自动在后台常驻运行，默认启用低优先级（BELOW_NORMAL_PRIORITY_CLASS）避免影响桌面交互。
+
+2. 实验室固定 Windows GPU 服务器开机自启（-Mode MachineBoot，需“以管理员身份运行”）：
+     powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\install-worker-task.ps1 -HostId lab-win-01 -Mode MachineBoot
+   以 SYSTEM（或 -RunAsUser 指定服务账号）在开机时自动拉起；安装目录（缺省 C:\ProgramData\labmon\worker）仅允许
+   SYSTEM 与 Administrators 修改、普通用户只读，拒绝目录或文件为符号链接/重解析点或被非管理员提前占位。
+
+前向兼容 #402（出站 HTTPS Agent）：
+  可传入 -AgentScript <labmon_agent.py 路径> -ServerUrl <看板 URL> -TokenFile <主机令牌文件路径> [-CaCert <CA 证书路径>]；
+  令牌一律经受保护文件传入，绝不把明文令牌写入计划任务命令行。
+
+再次运行本脚本即幂等更新（覆盖包装脚本、重建计划任务）。
+卸载请运行同目录下的 uninstall-worker-task.ps1。
+#>
+param(
+  [Parameter(Mandatory = $true)]
+  [string]$HostId,
+
+  [ValidateSet('UserLogon', 'MachineBoot')]
+  [string]$Mode = 'UserLogon',
+
+  [string]$TaskName = '',
+  [string]$PythonExe = '',
+  [string]$DataRoot = '',
+  [string]$WorkerHome = '',
+  [string]$LocalDir = '',
+  [string]$WorkerScript = '',
+  [string]$WrapperDir = '',
+  [string]$RunAsUser = 'SYSTEM',
+
+  [bool]$Standalone = $true,
+  [string]$Shared = '',
+  [ValidateSet('', 'powershell', 'cmd')]
+  [string]$WinShell = 'powershell',
+  [double]$CpuQuota = 0,
+  [switch]$AllowOutsideRoot,
+  [switch]$AllowSharedGpu,
+  [Nullable[bool]]$LowPriority = $null,
+
+  # 前向兼容 #402 出站 HTTPS Agent 启动参数（令牌仅经文件读取，不入命令行）
+  [string]$AgentScript = '',
+  [string]$ServerUrl = '',
+  [string]$TokenFile = '',
+  [string]$CaCert = '',
+  [string[]]$ExtraArgs = @(),
+
+  [switch]$NoStart
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ($HostId -notmatch '^[A-Za-z0-9_.-]{1,64}$') {
+  throw "HostId 不合法：$HostId（仅允许字母、数字、_、.、-，长度 1-64）"
+}
+
+if (-not $TaskName) {
+  $TaskName = "labmon-worker-$HostId"
+}
+
+$isMachine = ($Mode -eq 'MachineBoot')
+if ($null -eq $LowPriority) {
+  # 个人机默认开启低优先级防桌面卡顿；固定服务器默认关闭以满速跑实验
+  $useLowPriority = (-not $isMachine)
+} else {
+  $useLowPriority = [bool]$LowPriority
+}
+
+# 定位 Python 解释器
+if (-not $PythonExe) {
+  $cmdPy = Get-Command python.exe -ErrorAction SilentlyContinue
+  if (-not $cmdPy) { $cmdPy = Get-Command python -ErrorAction SilentlyContinue }
+  if ($cmdPy) {
+    $PythonExe = $cmdPy.Source
+  } else {
+    throw '未在 PATH 中找到 python.exe，请通过 -PythonExe 指定 Python 3.8+ 解释器路径'
+  }
+}
+if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+  throw "指定的 Python 解释器不存在：$PythonExe"
+}
+
+# 解析默认路径
+if ($isMachine) {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  if (-not (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'MachineBoot 模式要用“以管理员身份运行”的 PowerShell 跑'
+  }
+  if (-not $DataRoot) { $DataRoot = 'C:\ProgramData\labmon\work' }
+  if (-not $WrapperDir) { $WrapperDir = 'C:\ProgramData\labmon\worker' }
+} else {
+  $baseLocal = Join-Path $env:LOCALAPPDATA 'labmon'
+  if (-not $DataRoot) { $DataRoot = Join-Path $baseLocal 'work' }
+  if (-not $WrapperDir) { $WrapperDir = Join-Path $baseLocal 'service' }
+}
+
+if (-not $WorkerHome) { $WorkerHome = Join-Path $DataRoot 'labmon' }
+if (-not $LocalDir) { $LocalDir = Join-Path $DataRoot '.tmp' }
+if (-not $WorkerScript) { $WorkerScript = Join-Path $WorkerHome 'labmon_worker.py' }
+
+$useAgent = [bool]($AgentScript -or $ServerUrl)
+if ($useAgent) {
+  if (-not $AgentScript) { $AgentScript = Join-Path $WorkerHome 'labmon_agent.py' }
+  if (-not $TokenFile) { throw '启用 Agent 模式（-AgentScript / -ServerUrl）时必须通过 -TokenFile 指定主机令牌文件路径（禁止明文传参）' }
+}
+
+# MachineBoot 模式下严格校验并加固 WrapperDir ACL（与 install-wu-task.ps1 同口径，防普通用户劫持提权）
+$reparse = [IO.FileAttributes]::ReparsePoint
+if ($isMachine) {
+  $trusted = @('S-1-5-18', 'S-1-5-32-544')                 # SYSTEM、Administrators（SID 与界面语言无关）
+  $owners = $trusted + $id.User.Value
+  $admins = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+  function OwnerOf($p) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+
+  $fix = "先看清里面是什么、删掉 $WrapperDir，再跑本脚本"
+  $parentDir = Split-Path -Parent $WrapperDir
+  if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+    New-Item -ItemType Directory -Path $parentDir | Out-Null
+  }
+  if (Test-Path -LiteralPath $WrapperDir) {
+    $it = Get-Item -LiteralPath $WrapperDir -Force
+    if (-not $it.PSIsContainer -or ($it.Attributes -band $reparse)) { throw "$WrapperDir 不是普通目录（是文件或链接）：$fix" }
+    $own = OwnerOf $WrapperDir
+    if ($owners -notcontains $own) { throw "$WrapperDir 已存在，所有者是 $own（不是 SYSTEM 或管理员）：$fix" }
+  } else {
+    New-Item -ItemType Directory -Path $WrapperDir | Out-Null
+  }
+
+  $acl = New-Object Security.AccessControl.DirectorySecurity
+  $acl.SetOwner($admins)
+  $acl.SetAccessRuleProtection($true, $false)
+  $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+  $none = [Security.AccessControl.PropagationFlags]::None
+  foreach ($who in $trusted) {
+    $sid = New-Object Security.Principal.SecurityIdentifier($who)
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, $none, 'Allow')))
+  }
+  $users = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inh, $none, 'Allow')))
+  Set-Acl -LiteralPath $WrapperDir -AclObject $acl
+  if ((OwnerOf $WrapperDir) -ne $admins.Value) { throw "没能把 $WrapperDir 的所有者改成 Administrators：$fix" }
+
+  $bad = @(Get-ChildItem -LiteralPath $WrapperDir -Force | Where-Object {
+    $_.PSIsContainer -or ($_.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $_.FullName)) })
+  if ($bad.Count) { throw "$WrapperDir 里有不认的东西（子目录、链接或不是 SYSTEM / 管理员的文件）：$(($bad | ForEach-Object Name) -join '、')；$fix" }
+  foreach ($f in Get-ChildItem -LiteralPath $WrapperDir -Force) {
+    & icacls.exe $f.FullName /reset /Q | Out-Null
+    if ($LASTEXITCODE) { throw "没能重置 $($f.FullName) 的权限（icacls 退出码 $LASTEXITCODE）：$fix" }
+    if (@((Get-Acl -LiteralPath $f.FullName).Access | Where-Object { -not $_.IsInherited }).Count) { throw "$($f.FullName) 还带着自己的权限：$fix" }
+  }
+} else {
+  if (-not (Test-Path -LiteralPath $WrapperDir)) {
+    New-Item -ItemType Directory -Path $WrapperDir -Force | Out-Null
+  }
+}
+
+# 准备基础工作目录（不覆盖已有用户数据）
+foreach ($d in @($DataRoot, $WorkerHome, $LocalDir)) {
+  if (-not (Test-Path -LiteralPath $d)) {
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+  }
+}
+
+function PsQuote([string]$s) {
+  return "'" + $s.Replace("'", "''") + "'"
+}
+
+# 生成受控启动包装脚本：前台运行 worker/agent，便于任务计划程序精确监控存活与自动重启
+$wrapperPath = Join-Path $WrapperDir ("run-worker-$HostId.ps1")
+$envLines = @(
+  '$ErrorActionPreference = ''Stop''',
+  ('$env:LABMON_HOME = ' + (PsQuote $WorkerHome)),
+  ('$env:LABMON_DATA_ROOT = ' + (PsQuote $DataRoot)),
+  ('$env:LABMON_LOCAL = ' + (PsQuote $LocalDir)),
+  '$env:LABMON_NO_KA = ''1''',
+  '$env:PYTHONUNBUFFERED = ''1'''
+)
+if ($Standalone) { $envLines += '$env:LABMON_STANDALONE = ''1''' }
+if ($WinShell) { $envLines += ('$env:LABMON_WIN_SHELL = ' + (PsQuote $WinShell)) }
+if ($CpuQuota -gt 0) { $envLines += ('$env:LABMON_CPU_QUOTA = ' + (PsQuote ([string]$CpuQuota))) }
+if ($AllowOutsideRoot) { $envLines += '$env:LABMON_ALLOW_OUTSIDE_ROOT = ''1''' }
+if ($AllowSharedGpu) { $envLines += '$env:LABMON_ALLOW_SHARED_GPU = ''1''' }
+if ($useLowPriority) { $envLines += '$env:LABMON_LOW_PRIORITY = ''1''' }
+
+$argTokens = @()
+if ($useAgent) {
+  $argTokens += (PsQuote $AgentScript)
+  $argTokens += "'--host'"
+  $argTokens += (PsQuote $HostId)
+  if ($ServerUrl) {
+    $argTokens += "'--server'"
+    $argTokens += (PsQuote $ServerUrl)
+  }
+  $argTokens += "'--token-file'"
+  $argTokens += (PsQuote $TokenFile)
+  if ($CaCert) {
+    $argTokens += "'--ca'"
+    $argTokens += (PsQuote $CaCert)
+  }
+} else {
+  $argTokens += (PsQuote $WorkerScript)
+  $argTokens += "'run'"
+  $argTokens += "'--host'"
+  $argTokens += (PsQuote $HostId)
+  $argTokens += "'--replace'"
+  if ($Standalone) { $argTokens += "'--standalone'" }
+  if ($Shared -and -not $Standalone) {
+    $argTokens += "'--shared'"
+    $argTokens += (PsQuote $Shared)
+  }
+}
+foreach ($ea in $ExtraArgs) {
+  if ($null -ne $ea -and $ea -ne '') {
+    $argTokens += (PsQuote $ea)
+  }
+}
+
+$wrapperBody = @"
+# 自动生成：labmon 原生 Windows 常驻守护包装脚本（主机：$HostId，模式：$Mode，#403）
+$($envLines -join "`r`n")
+`$py = $(PsQuote $PythonExe)
+`$argsList = @(
+  $($argTokens -join ",`r`n  ")
+)
+& `$py @argsList
+exit `$LASTEXITCODE
+"@
+
+Set-Content -LiteralPath $wrapperPath -Value $wrapperBody -Encoding UTF8
+
+# 注册计划任务：ExecutionTimeLimit=0 禁止 72 小时自动强杀；异常退出每分钟重试最多 999 次；笔记本电池不断电
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+  -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapperPath`"" `
+  -WorkingDirectory $DataRoot
+
+if ($isMachine) {
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  if ($RunAsUser -eq 'SYSTEM') {
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  } else {
+    $principal = New-ScheduledTaskPrincipal -UserId $RunAsUser -LogonType S4U -RunLevel Highest
+  }
+} else {
+  $curUser = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $curUser
+  $principal = New-ScheduledTaskPrincipal -UserId $curUser -LogonType Interactive -RunLevel Limited
+}
+
+$settings = New-ScheduledTaskSettingsSet `
+  -StartWhenAvailable `
+  -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries `
+  -MultipleInstances IgnoreNew `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -RestartCount 999 `
+  -RestartInterval (New-TimeSpan -Minutes 1)
+
+$desc = "labmon 原生 Windows 常驻守护（主机 $HostId，模式 $Mode，#403）"
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $desc -Force | Out-Null
+
+if (-not $NoStart) {
+  Start-ScheduledTask -TaskName $TaskName
+}
+
+Write-Host "已装：计划任务 $TaskName（模式 $Mode，包装脚本 $wrapperPath，工作目录 $DataRoot，低优先级 $useLowPriority）。"
+if (-not $useAgent -and -not (Test-Path -LiteralPath $WorkerScript)) {
+  Write-Warning "尚未检测到 $WorkerScript：请先将 labmon_worker.py 与 worker/ 目录部署到 $WorkerHome 后再确认运行状态。"
+}
