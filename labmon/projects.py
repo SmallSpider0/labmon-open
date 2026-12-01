@@ -33,7 +33,7 @@ from stat import S_ISDIR
 from . import lan as L
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_users, is_other_member_auto, is_pool_id, load, member_owner, pool_host_id, pool_id_of, pools, sched,
+                     host_users, is_other_member_auto, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
@@ -182,16 +182,6 @@ def _is_pool_ref(item: str) -> bool:
     return is_pool_id(item) or item.startswith(POOL_PREFIX)
 
 
-def _resolve_pool_id(item: str, pm: dict[str, dict]) -> str | None:
-    """将配置/目标中的池写法（pool 或 pool:<id>）解析为 pm 中已配置的池 id；不存在返回 None。"""
-    if item == POOL:
-        if POOL in pm:
-            return POOL
-        return next(iter(pm)) if len(pm) == 1 else None
-    pid = pool_id_of(item)
-    return pid if pid and pid in pm else None
-
-
 def _scope_actor(pid: str, who=None):
     """解析 compute_scope 的有效权限主体：显式传入 who 时用 who，后台未传时按项目主人构造虚拟主体。"""
     if who is not None:
@@ -263,11 +253,14 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
     if restricted:
         for item in configured:
             if _is_pool_ref(item):
-                pool_id = _resolve_pool_id(item, pm)
-                if pool_id is None:
+                try:
+                    pcfg = resolve_pool(item, pm)
+                except ConfigError:
+                    pcfg = None
+                if pcfg is None:
                     stale.append(item)
-                elif _actor_can_pool(pool_id, actor, pm) and pool_id not in matched_pools:
-                    matched_pools.append(pool_id)
+                elif _actor_can_pool(pcfg["id"], actor, pm) and pcfg["id"] not in matched_pools:
+                    matched_pools.append(pcfg["id"])
             else:
                 h = act_by_id.get(item)
                 if h is None or _is_direct_borrow(h) or PO.exclusive_pool(item, pm):
@@ -369,14 +362,16 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
         return "、".join(items) if items else "暂未勾选任何主机或算力池"
 
     if _is_pool_ref(t):
-        pool_id = _resolve_pool_id(t, pm)
-        if pool_id is None:
+        try:
+            pcfg = resolve_pool(t, pm)
+        except ConfigError:
             return None
-        if pool_id in sc["pools"]:
+        if pcfg is None:
+            return None
+        if pcfg["id"] in sc["pools"]:
             return None
         if sc["restricted"]:
-            p = pm[pool_id]
-            return (f"算力池「{p['label']}」（{p['host_id']}）不在项目 {pid} 的可用算力范围内（当前可用：{_allowed_desc()}）；"
+            return (f"算力池「{pcfg['label']}」（{pcfg['host_id']}）不在项目 {pid} 的可用算力范围内（当前可用：{_allowed_desc()}）；"
                     f"请前往看板项目「管理 → 主机与队列 → 可用算力」勾选该算力池后再试")
         return None
 
@@ -431,16 +426,24 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                 if not s:
                     raise ConfigError("可用算力列表中包含空白项")
                 if _is_pool_ref(s):
-                    pool_id = _resolve_pool_id(s, pm)
-                    if pool_id is None:
+                    try:
+                        pcfg = resolve_pool(s, pm)
+                    except ConfigError:
                         if s in old_set:
                             key = s
                         else:
-                            raise ConfigError(f"未配置共有算力池 {s}")
+                            raise
                     else:
-                        if who is not None and who.role != "admin" and not PO.member(who, pool_id, pm):
-                            raise ConfigError(f"你不是共有算力池 {pm[pool_id]['host_id']} 的成员，不能将其加入项目可用算力")
-                        key = f"{POOL_PREFIX}{pool_id}"
+                        if pcfg is None:
+                            if s in old_set:
+                                key = s
+                            else:
+                                raise ConfigError(f"未配置共有算力池 {s}")
+                        else:
+                            pool_id = pcfg["id"]
+                            if who is not None and who.role != "admin" and not PO.member(who, pool_id, pm):
+                                raise ConfigError(f"你不是共有算力池 {pcfg['host_id']} 的成员，不能将其加入项目可用算力")
+                            key = f"{POOL_PREFIX}{pool_id}"
                 else:
                     h = act_by_id.get(s)
                     if h is None:
@@ -448,11 +451,17 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
                             key = s
                         else:
                             raise ConfigError(f"主机清单里没有在用主机 {s}")
-                    else:
-                        if _is_direct_borrow(h):
+                    elif _is_direct_borrow(h):
+                        if s in old_set:
+                            key = s
+                        else:
                             raise ConfigError(f"{s} 是借用中的组内服务器：借用机按借用约定自动关联，无需写入项目可用算力")
-                        if ep := PO.exclusive_pool(s, pm):
+                    elif ep := PO.exclusive_pool(s, pm):
+                        if s in old_set:
+                            key = s
+                        else:
                             raise ConfigError(f"主机 {s} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），请改选算力池 {POOL_PREFIX}{ep['id']}")
+                    else:
                         if who is not None and who.role != "admin":
                             if who.name.lower() not in host_users(h):
                                 raise ConfigError(f"主机 {s} 没开给你用，不能加入项目可用算力")

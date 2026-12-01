@@ -225,6 +225,37 @@ borrow_for = ["p1"]
         self.assertEqual(sc["pools"], [])
         self.assertEqual(set(sc["borrowed_hosts"]), {"lent-any", "lent-p2"})
 
+    def test_stale_moved_into_exclusive_pool_and_multi_pool_resolve(self):
+        # Codex P1/P2 回归：
+        # 1. 原静态主机 srv-a 后来转入独占共有池后成为 stale，保留原项同时勾选 srv-b 保存不报 409，同时仍拒绝新增独占池单机 p-1
+        _write_hosts(self.hf, self._base_hosts_toml())
+        PJ.set_compute("p2", ["srv-a"], "boss", who=self.admin_id)
+        # srv-a 被移入独占共有池 gpu，同时新增第二个池 gpu2 以测试多池下裸写 "pool" 复用 config.resolve_pool 的歧义报错
+        _write_hosts(self.hf, self._base_hosts_toml(pool_hosts='["srv-a", "p-1"]', extra_hosts="""
+[pools.gpu2]
+label = "第二共有池"
+hosts = ["p-2"]
+members = ["amy"]
+exclusive = true
+"""))
+        sc = PJ.compute_scope("p2", who=self.admin_id)
+        self.assertEqual(sc["stale"], ["srv-a"])
+        self.assertEqual(sc["static_hosts"], [])
+        # 保留原失效项 srv-a 并勾选正常静态机 srv-b，应允许保存（srv-a 仍为 stale 不参与求值）
+        PJ.set_compute("p2", ["srv-a", "srv-b"], "boss", who=self.admin_id)
+        sc2 = PJ.compute_scope("p2", who=self.admin_id)
+        self.assertEqual(sc2["stale"], ["srv-a"])
+        self.assertEqual(sc2["static_hosts"], ["srv-b"])
+        self.assertNotIn("srv-a", sc2["hosts"])
+        # 新增独占池单机 p-1 依然严格拒绝
+        with self.assertRaises(C.ConfigError) as e_ex:
+            PJ.set_compute("p2", ["srv-a", "srv-b", "p-1"], "boss", who=self.admin_id)
+        self.assertIn("独占共有算力池", str(e_ex.exception))
+        # 多池下新增裸 "pool" 直接复用 config.resolve_pool 的明确歧义报错
+        with self.assertRaises(C.ConfigError) as e_amb:
+            PJ.set_compute("p2", ["pool"], "boss", who=self.admin_id)
+        self.assertIn("多个算力池", str(e_amb.exception))
+
     def test_hard_constraints_across_worker_add_queue_new_and_reg_move(self):
         _write_hosts(self.hf, self._base_hosts_toml())
         PJ.set_compute("p2", ["srv-a", "pool:gpu"], "boss", who=self.admin_id)
