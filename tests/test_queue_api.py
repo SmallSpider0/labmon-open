@@ -578,6 +578,13 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
         self.assertEqual(cm.exception.code, 400)
 
+        # 3b. 实盘 t1.failed 覆盖旧快照 done：after=t1 拒绝插前 400（不误放行），afterany=t1 允许插前
+        (self.pa_root / "results" / "_q2" / "t1.failed").write_text("")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["t_ready"], before="t_xproj", snap=self.snap)
+        self.assertEqual(cm.exception.code, 400)
+        (self.pa_root / "results" / "_q2" / "t1.failed").unlink()
+
         # 4. 独立主机快照里有同路径同名的运行中任务，不得误拦本机重排
         iso_snap = json.loads(json.dumps(self.snap))
         iso_snap["hosts"].append({
@@ -597,6 +604,19 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertTrue(r_iso["changed"])
         lines_iso = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
         self.assertEqual(lines_iso, ["t_xproj", "t_ready", "t_wait"])
+
+        # 5. 大规模无关项目快照（4000 条已完成任务，>160 KiB）经 stdin 传递，不触发 Argument list too long
+        ST.save_json(PJ.out_dir("pb") / "snapshot.json", {
+            "lanes": [{"id": "l1", "host": "h3", "label": "qb", "logs_dir": "logs"}],
+            "hosts": [{"id": "h3", "label": "h3"}],
+            "jobs": [{"id": f"bulk_done_job_{i:05d}", "lane": "l1", "status": "done", "end_ts": 1700000000} for i in range(4000)]
+            + [{"id": "b_done", "lane": "l1", "status": "done", "end_ts": 1700000000}],
+        })
+        (self.pa_root / "q1.txt").write_text("a1 | echo 1\na2 | echo 2\na3 | echo 3\n")
+        r_big = QCTL.move_jobs(amy, "pa", "h1", "q1.txt", "h1", "q1.txt", ["a3"], before="a1", snap=self.snap)
+        self.assertTrue(r_big["changed"])
+        lines_big = [ln.split("|", 1)[0].strip() for ln in (self.pa_root / "q1.txt").read_text().splitlines() if "|" in ln]
+        self.assertEqual(lines_big, ["a3", "a1", "a2"])
 
     def test_set_par_update_and_window_deadlock_reject(self):
         """#336：set_par 正常插入/更新头部、缩窄触发窗口死锁 400 拒绝不落盘、写审计日志。"""

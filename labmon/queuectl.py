@@ -579,8 +579,8 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
     payload = json.dumps(spec, ensure_ascii=False)
     last_err = ""
     for cand in cands:
-        cmd = f"{shlex.quote(cand['python'])} -c {shlex.quote(script)} {shlex.quote(payload)}"
-        rc, out = run(cand, cmd)
+        cmd = f"{shlex.quote(cand['python'])} -c {shlex.quote(script)}"
+        rc, out = run(cand, cmd, stdin=payload)
         if rc == 255:
             last_err = f"{cand['id']}：{(out or '').strip() or 'SSH 连接失败'}"
             continue
@@ -683,11 +683,6 @@ _REMOTE_COMMON = (
     "            except OSError:\n"
     "                pass\n"
     "    return d_done, d_failed, d_pending\n"
-    "def _merge_dep_sets(cfg, d_done, d_failed, d_pending):\n"
-    "    done_k = {(x[0], x[1]) for x in (cfg.get('board_done') or ())} | d_done\n"
-    "    fail_k = {(x[0], x[1]) for x in (cfg.get('board_failed') or ())} | d_failed\n"
-    "    pend_k = ({(x[0], x[1]) for x in (cfg.get('board_pending') or ())} - (d_done | d_failed)) | d_pending\n"
-    "    return done_k, fail_k, pend_k\n"
     "def _check_cycle(text, project, done, failed, running=()):\n"
     "    m = PAR_RE.search(text or '')\n"
     "    par = max(1, int(m.group(1))) if m else 1\n"
@@ -756,10 +751,10 @@ _REMOTE_COMMON = (
     "            path = find_cycle(w_adj) or ('%s → %s → %s' % (win[0], outside[0], win[0]))\n"
     "            return '%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）' % (path, par, '、'.join(win))\n"
     "    return None\n"
-) + inspect.getsource(WP.par_window_blocks) + "\n"
+) + inspect.getsource(WP.par_window_blocks) + "\n" + inspect.getsource(WP.merge_dep_state) + "\n"
 
 _REMOTE_LS = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "out = []\n"
     "for item in cfg['items']:\n"
     "    root, jobs = item['root'], item['jobs']\n"
@@ -785,7 +780,7 @@ _REMOTE_LS = _REMOTE_COMMON + (
 )
 
 _REMOTE_ADD = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
     "new_items = cfg['items']\n"
     "before = cfg.get('before')\n"
@@ -838,7 +833,7 @@ _REMOTE_ADD = _REMOTE_COMMON + (
 )
 
 _REMOTE_RM = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "names = cfg['names']\n"
     "want = set(names)\n"
@@ -877,7 +872,7 @@ _REMOTE_RM = _REMOTE_COMMON + (
 )
 
 _REMOTE_EXTRACT = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs, names = cfg['root'], cfg['jobs'], cfg['names']\n"
     "jp = os.path.join(root, jobs)\n"
     "if not os.path.isfile(jp):\n"
@@ -914,7 +909,7 @@ _REMOTE_EXTRACT = _REMOTE_COMMON + (
 )
 
 _REMOTE_REORDER = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs, project = cfg['root'], cfg['jobs'], cfg['project']\n"
     "names = cfg['names']\n"
     "before = cfg.get('before')\n"
@@ -961,12 +956,12 @@ _REMOTE_REORDER = _REMOTE_COMMON + (
     "            sys.exit(2)\n"
     "        before_idx = first_row[before][0]\n"
     "        d_done, d_failed, d_pending = _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, cfg.get('peer_queues'))\n"
-    "        done_k, fail_k, pend_k = _merge_dep_sets(cfg, d_done, d_failed, d_pending)\n"
+    "        dep_idx = merge_dep_state(cfg.get('board_done'), cfg.get('board_failed'), cfg.get('board_pending'), d_done, d_failed, d_pending)\n"
     "        dep_blocked = []\n"
     "        for n in names:\n"
     "            for p, dn, anyok in _dep_keys_full(first_row[n][1], project):\n"
-    "                key = (p, dn)\n"
-    "                satisfied = (key not in pend_k) and ((key in done_k) or (anyok and key in fail_k))\n"
+    "                st = dep_idx.get((p, dn))\n"
+    "                satisfied = (st == 'done') or (anyok and st == 'failed')\n"
     "                if not satisfied:\n"
     "                    dep_blocked.append(n)\n"
     "                    break\n"
@@ -997,7 +992,7 @@ _REMOTE_REORDER = _REMOTE_COMMON + (
 )
 
 _REMOTE_PAR = _REMOTE_COMMON + (
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs, project, par = cfg['root'], cfg['jobs'], cfg['project'], int(cfg['par'])\n"
     "jp = os.path.join(root, jobs)\n"
     "if not os.path.isfile(jp):\n"
@@ -1037,7 +1032,7 @@ _REMOTE_PAR = _REMOTE_COMMON + (
 
 _REMOTE_READ_ENV = (
     "import json, os, re, sys\n"
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
     "if not os.path.isfile(envf):\n"
@@ -1053,7 +1048,7 @@ _REMOTE_READ_ENV = (
 
 _REMOTE_NEW = (
     "import fcntl, json, os, re, sys\n"
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
     "data_root = cfg.get('data_root')\n"
@@ -1101,7 +1096,7 @@ _REMOTE_NEW = (
 
 _REMOTE_ROLLBACK_NEW = (
     "import json, os, re, sys\n"
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "for p in (os.path.join(root, jobs), os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))):\n"
     "    try:\n"
@@ -1114,7 +1109,7 @@ _REMOTE_ROLLBACK_NEW = (
 
 _REMOTE_KILL = (
     "import fcntl, json, os, sys\n"
-    "cfg = json.loads(sys.argv[1])\n"
+    "cfg = json.loads(sys.stdin.read())\n"
     "wh = os.path.expanduser(cfg.get('worker_home') or '')\n"
     "host = str(cfg.get('host') or '')\n"
     "req = cfg.get('req') or {}\n"
@@ -1450,15 +1445,16 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if before_name:
         if before_name in clean_names:
             raise QueueError(400, f"插前目标 {before_name} 不能与被迁任务同名")
-        done_k = {(x[0], x[1]) for x in (dep_ctx.get("board_done") or ())} | d_done
-        fail_k = {(x[0], x[1]) for x in (dep_ctx.get("board_failed") or ())} | d_failed
-        pend_k = ({(x[0], x[1]) for x in (dep_ctx.get("board_pending") or ())} - (d_done | d_failed)) | d_pending
+        dep_idx = WP.merge_dep_state(
+            dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
+            d_done, d_failed, d_pending,
+        )
         dep_blocked = []
         for it in parsed_items:
             keys = WD.dep_keys(dict(it["job"], project=project))
             for p, dn, anyok in keys:
-                key = (p, dn)
-                satisfied = (key not in pend_k) and ((key in done_k) or (anyok and key in fail_k))
+                st = dep_idx.get((p, dn))
+                satisfied = (st == "done") or (anyok and st == "failed")
                 if not satisfied:
                     dep_blocked.append(it["name"])
                     break
