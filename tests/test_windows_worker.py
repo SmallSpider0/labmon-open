@@ -557,14 +557,17 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertIn("WriteAllText", script)
             self.assertIn("$__ok = $?\n$__lec = $LASTEXITCODE\n", script)
 
-            # cmd 模式：不用 rem 吞掉整行 `&`，且剥离行尾 `#` 资源提示避免传给目标程序
+            # cmd 模式：不用 rem 吞掉整行 `&`，剥离行尾 `#` 提示并经独立子 cmd.exe（LABMON_CMD）隔离 exit /b 0
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
-                argv_cmd, _, _ = OS.build_job_command("j1", "python train.py   # gpus=0 cpus=2", str(ef), r"C:\work\j1.rc", env={})
+                argv_cmd, env_cmd, _ = OS.build_job_command(
+                    "j1", "python train.py & exit /b 0   # gpus=0 cpus=2", str(ef), r"C:\work\j1.rc", env={}
+                )
             self.assertIn("/v:on", argv_cmd)
             self.assertNotIn("rem labmon-job:", argv_cmd[-1])
             self.assertIn('set "LABMON_JOB=labmon-job:j1"', argv_cmd[-1])
-            self.assertIn("(python train.py)", argv_cmd[-1])
-            self.assertNotIn("# gpus=0", argv_cmd[-1])
+            self.assertIn('/d /s /c "!LABMON_CMD!"', argv_cmd[-1])
+            self.assertEqual(env_cmd["LABMON_CMD"], "python train.py & exit /b 0")
+            self.assertNotIn("# gpus=0", env_cmd["LABMON_CMD"])
             self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
 
     def test_write_queue_stop_windows_and_reparse_guard(self):

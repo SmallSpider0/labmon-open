@@ -803,11 +803,17 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     kind = win_shell_kind(shell)
     if kind == "cmd":
         exe = shutil.which("cmd.exe") or os.environ.get("COMSPEC") or "cmd.exe"
+        exe_q = str(exe).replace('"', '""')
         rc_q = str(rcf).replace('"', '""')
-        # cmd.exe 不认 `#` 注释且 `rem` 会吞掉整行后续 `&`，先剥离行尾 `#` 资源提示并用 set 携带任务标识
+        # cmd.exe 不认 `#` 注释且 `rem` 会吞掉整行后续 `&`，先剥离行尾 `#` 资源提示；
+        # 通过环境变量 LABMON_CMD + 独立子 cmd.exe（/d /s /c "!LABMON_CMD!"）隔离用户命令，
+        # 确保命令内 `exit` / `exit /b` 仅退出子进程，外层稳定捕获 !ERRORLEVEL! 并写入 .rc。
         cmd_body = re.split(r"\s#", str(cmd or ""), 1)[0].strip()
+        job_env["LABMON_CMD"] = cmd_body
         job_tag = safe_name.replace('"', "")
-        line = '(set "LABMON_JOB=labmon-job:%s") & (%s) & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (job_tag, cmd_body, rc_q)
+        line = '(set "LABMON_JOB=labmon-job:%s") & ("%s" /d /s /c "!LABMON_CMD!") & (>"%s" echo !ERRORLEVEL!) & exit /b !ERRORLEVEL!' % (
+            job_tag, exe_q, rc_q
+        )
         return [exe, "/v:on", "/d", "/c", line], job_env, False
     exe = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
     rc_ps = _ps_single_quote(rcf)
