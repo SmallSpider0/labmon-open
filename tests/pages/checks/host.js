@@ -566,8 +566,13 @@ module.exports = function register(ctx) {
     clean(drwAor, "外部主机抽屉开启 allow_outside_root 且公共主机提示");
     has(drwAor, 'data-extadv open');
     has(drwAor, "公共多人共享主机，默认关闭且仅管理员可配");
-    run(C, 'EXT.form.allow_outside_root = false; EXT.form.owner = "amy"; render(false)');
+    // 私有主机开启 allow_outside_root 后被管理员改为多人共享：自动复位 allow_outside_root 为 false
+    run(C, 'EXT.form.owner = "amy"; EXT.form.users = "amy"; EXT.form.allow_outside_root = true; render(false)');
     ok(!el(C, "drwp").innerHTML.includes("公共多人共享主机，默认关闭"), "私有个人主机不应显示公共多人共享主机提醒");
+    run(C, 'extInput({dataset: {extf: "users"}, type: "text", value: "amy, bob"}, "change")');
+    ok(run(C, "EXT.form.allow_outside_root") === false, "管理员把私有主机改为多人共享时应自动复位 allow_outside_root");
+    run(C, 'EXT.form.owner = "amy"; EXT.form.users = "amy"; EXT.form.allow_outside_root = true; extInput({dataset: {extf: "owner"}, type: "text", value: ""}, "change")');
+    ok(run(C, "EXT.form.allow_outside_root") === false, "管理员清空 owner 转为公共主机时应自动复位 allow_outside_root");
     run(C, 'ME = null; render(false)');
     run(C, 'EXT.form.data_root = "/mnt/c/labmon/work"; render(false)');
     const drwMnt = el(C, "drwp").innerHTML;

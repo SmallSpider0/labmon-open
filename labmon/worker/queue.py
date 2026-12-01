@@ -181,7 +181,7 @@ def load_queue(reg, *, read_env=True):
         def env(key, default):
             val = parsed_env.get(key)
             if not val:
-                m = re.search(r"^(?:export\s+)?%s=(\S+)" % key, env_txt, re.M)
+                m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, env_txt, re.M)
                 val = (m.group(1) if m else default).strip("\"'")
             return os.path.join(root, os.path.expanduser(val))
 

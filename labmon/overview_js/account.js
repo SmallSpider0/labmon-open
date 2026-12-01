@@ -845,11 +845,22 @@ async function extLoad(id) {
   } catch (e) { if (EXT === st && st.visit === visit) st.err = e.message || String(e); }
   if (EXT === st && st.visit === visit) { st.loading = false; render(false); }
 }
+function extIsShared(f) {
+  const owner = (f?.owner || "").trim().toLowerCase();
+  if (!owner) return true;
+  const users = (f?.users || "").split(/[,，]/).map(x => x.trim().toLowerCase()).filter(Boolean);
+  return users.some(u => u !== owner);
+}
 function extInput(el, ev) {
   if (!EXT) return;
   const k = el.dataset.extf;
   if (k === "forceDel") { EXT.forceDel = !!el.checked; return render(false); }
+  const wasShared = extIsShared(EXT.form);
   EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
+  // 管理员把单人私有主机切换为公共多人共享时，自动复位继承来的 allow_outside_root，避免无意沿用开启态
+  if (ME?.admin && (k === "owner" || k === "users") && !wasShared && extIsShared(EXT.form) && EXT.form.allow_outside_root) {
+    EXT.form.allow_outside_root = false;
+  }
   if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root" || k === "owner" || k === "users")) render(false);
 }
 async function extAct(act, d = {}) {
@@ -1032,8 +1043,7 @@ function extHostDrawer(id) {
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
     ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
-  const extUsers = (f.users || "").split(/[,，]/).map(x => x.trim()).filter(Boolean);
-  const isSharedHost = !!ME?.admin && (!(f.owner || "").trim() || extUsers.some(u => u.toLowerCase() !== (f.owner || "").trim().toLowerCase()));
+  const isSharedHost = !!ME?.admin && extIsShared(f);
   const advDirty = hasWslWarn
     || !!f.allow_outside_root
     || (f.python || "python3").trim() !== "python3"

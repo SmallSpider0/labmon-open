@@ -280,7 +280,7 @@ def queue_gpu_queue(q):
     env_txt = env_raw or ""
 
     def env(key, default):
-        m = re.search(r"^%s=(\S+)" % key, env_txt, re.M)
+        m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, env_txt, re.M)
         return os.path.join(root, os.path.expanduser((m.group(1) if m else default).strip("\"'")))
 
     state = env("QUEUE_STATE", q.get("state", "results/_queue"))

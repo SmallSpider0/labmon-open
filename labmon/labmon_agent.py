@@ -603,38 +603,12 @@ def _safe_inside_projects(data_root: str, root: str) -> bool:
 
 
 def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> Optional[str]:
-    """独立主机清单目录安全底线校验：优先复用唯一 worker.pure.sensitive_root_reason。"""
+    """独立主机清单目录安全底线校验：严格调用唯一实现 worker.pure.sensitive_root_reason（缺失时 fail-closed，绝不另写第二套黑名单）。"""
     mod = _load_worker_pure(worker_home)
     fn = getattr(mod, "sensitive_root_reason", None) if mod is not None else None
-    if callable(fn):
-        return fn(path)
-    if not isinstance(path, str) or not path.strip():
-        return "清单目录路径无效"
-    raw = path.strip()
-    if any(ord(c) < 32 or c == "\x7f" for c in raw):
-        return "清单目录不能包含换行或控制字符"
-    parts = [x for x in re.split(r"[\\/]+", raw) if x and x != "."]
-    if ".." in parts:
-        return "清单目录不允许包含 .. 路径穿越：%s" % raw
-    norm = raw.replace("\\", "/")
-    if norm in ("", ".", "/") or (re.match(r"^[A-Za-z]:/?$", norm)):
-        return "禁止直接使用根目录作为清单目录：%s" % raw
-    low = norm.rstrip("/").lower()
-    for bad in ("/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin",
-                "/usr", "/lib", "/lib64", "/run", "/var/run", "/private/var/run",
-                "/system", "/library", "/applications", "/private/var/db"):
-        if low == bad or low.startswith(bad + "/"):
-            return "禁止在敏感系统目录（%s）下运行清单" % norm
-    if re.match(r"^[a-z]:/", low):
-        tail = low[2:]
-        for bad in ("/windows", "/program files", "/program files (x86)",
-                    "/programdata", "/system volume information", "/$recycle.bin"):
-            if tail == bad or tail.startswith(bad + "/"):
-                return "禁止在敏感系统目录（%s）下运行清单" % norm
-    for seg in parts:
-        if seg.lower() in (".ssh", ".gnupg"):
-            return "禁止在敏感凭据目录（%s）下运行清单" % seg
-    return None
+    if not callable(fn):
+        return "尚未同步最新 worker 代码包（缺少 worker.pure.sensitive_root_reason），无法校验清单目录安全边界"
+    return fn(path)
 
 
 def _replace_env_paths(txt: str, st: str, lg: str) -> str:
@@ -1967,6 +1941,8 @@ class LabmonAgent:
         if not os.path.isdir(root):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单目录不存在：%s（请先确认项目目录已初始化）" % root}}
         real_root = os.path.realpath(os.path.expanduser(root))
+        if not os.path.isfile(os.path.join(self.worker_home, "worker", "pure.py")):
+            self.ensure_bundle()
         bad_root = _sensitive_root_reason(real_root, worker_home=self.worker_home)
         if bad_root:
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": bad_root}}
@@ -2058,7 +2034,18 @@ class LabmonAgent:
         except OSError:
             pass
         eff_dr = p.get("data_root") or self.data_root
-        runs_real = os.path.realpath(os.path.join(_expand(eff_dr), "runs")) if eff_dr else None
+        ext_run_real = None
+        ext_run_rel = p.get("ext_run_rel")
+        if eff_dr and ext_run_rel:
+            rel_parts = [x for x in str(ext_run_rel).replace("\\", "/").split("/") if x and x != "."]
+            if rel_parts and ".." not in rel_parts and rel_parts[0] == "runs" and len(rel_parts) >= 3:
+                runs_base = os.path.realpath(os.path.join(_expand(eff_dr), "runs"))
+                cand_run = os.path.realpath(os.path.join(_expand(eff_dr), *rel_parts))
+                try:
+                    if cand_run != runs_base and os.path.commonpath((runs_base, cand_run)) == runs_base:
+                        ext_run_real = cand_run
+                except ValueError:
+                    pass
 
         def _dir_allowed(d: str) -> bool:
             try:
@@ -2066,9 +2053,9 @@ class LabmonAgent:
                     return True
             except ValueError:
                 pass
-            if runs_real:
+            if ext_run_real:
                 try:
-                    if d != runs_real and os.path.commonpath((runs_real, d)) == runs_real:
+                    if d != ext_run_real and os.path.commonpath((ext_run_real, d)) == ext_run_real:
                         return True
                 except ValueError:
                     pass

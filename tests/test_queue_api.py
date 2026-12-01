@@ -789,6 +789,46 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.read_job_log(amy, "pa", "mac1", "train.txt", "exp1", root=str(repo_a), snap=snap_mac)
         self.assertEqual(cm.exception.code, 403)
 
+        # 4b. 跨项目外置 runs 越权拦截：把空清单的 QUEUE_STATE/QUEUE_LOGS 指向另一项目 runs/pb/...，403 拒绝
+        pb_st = dr / "runs" / "pb" / "secret_111111" / "state"
+        pb_lg = dr / "runs" / "pb" / "secret_111111" / "logs"
+        pb_st.mkdir(parents=True)
+        pb_lg.mkdir(parents=True)
+        (pb_st / "secret_job.done").write_text("", encoding="utf-8")
+        (pb_lg / "secret_job.log").write_text("top secret\n", encoding="utf-8")
+        (repo_a / "train.txt").write_text("", encoding="utf-8")
+        (repo_a / "train.env").write_text(f"QUEUE_STATE={pb_st}\nQUEUE_LOGS={pb_lg}\n", encoding="utf-8")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.read_job_log(amy, "pa", "mac1", "train.txt", "secret_job", root=str(repo_a), snap=snap_mac)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 4c. 绝对路径 data_root 下 projects/ 内的符号链接指向外部源码仓时，执行端按 realpath 判定仍外置
+        repo_sym_target = self.base / "repo_sym_target"
+        repo_sym_target.mkdir()
+        sym_in_proj = dr / "projects" / "pa_symlink"
+        sym_in_proj.symlink_to(repo_sym_target)
+        r_sym = QCTL.new_queue(amy, "pa", "mac1", "symq.txt", root=str(sym_in_proj), snap=self.snap, worker_fn=ok_worker)
+        self.assertTrue(r_sym["queue_state"].startswith(f"{dr}/runs/pa/symq_"), r_sym)
+        self.assertTrue(r_sym["queue_logs"].startswith(f"{dr}/runs/pa/symq_"), r_sym)
+
+        # 4d. probe.queue_gpu_queue 完整解析带空格引号包裹的外置 QUEUE_STATE/QUEUE_LOGS
+        from labmon import probe as PR
+        space_dr = self.base / "work space"
+        sp_st = space_dr / "runs" / "pa" / "sp_123456" / "state"
+        sp_lg = space_dr / "runs" / "pa" / "sp_123456" / "logs"
+        sp_st.mkdir(parents=True)
+        sp_lg.mkdir(parents=True)
+        (sp_st / "j_sp.done").write_text("", encoding="utf-8")
+        sp_repo = self.base / "sp_repo"
+        sp_repo.mkdir()
+        (sp_repo / "sp.txt").write_text("j_sp | echo ok\n", encoding="utf-8")
+        env_sp, _, _ = QCTL.build_env_text("sp.txt", state_dir=str(sp_st), logs_dir=str(sp_lg))
+        (sp_repo / "sp.env").write_text(env_sp, encoding="utf-8")
+        pq = PR.queue_gpu_queue({"root": str(sp_repo), "jobs": "sp.txt"})
+        self.assertEqual(pq["state_dir"], str(sp_st))
+        self.assertEqual(pq["logs_dir"], str(sp_lg))
+        self.assertIn("j_sp.done", pq["marks"])
+
         # 5. 即使开 allow_outside_root，敏感系统目录仍被 400 拒绝
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.new_queue(amy, "pa", "mac1", "bad.txt", root="/etc", snap=self.snap, worker_fn=ok_worker)

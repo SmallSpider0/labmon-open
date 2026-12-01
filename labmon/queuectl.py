@@ -1825,23 +1825,16 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     if standalone and allow_outside and host_data_root:
         fb_env, fb_st, fb_lg = build_env_text(nj, base_env)
         ext_st, ext_lg, ext_slug = external_run_dirs(host_data_root, project, nr, nj)
-        if WP.is_abs_path(host_data_root):
-            proj_base = WP.list_path(host_data_root, "projects")
-            outside = WP.path_key(nr) == WP.path_key(proj_base) or not WP.path_under(nr, proj_base)
-            if outside:
-                env_text, state_rel, logs_rel = build_env_text(nj, base_env, state_dir=ext_st, logs_dir=ext_lg)
-            else:
-                env_text, state_rel, logs_rel = fb_env, fb_st, fb_lg
-        else:
-            env_text, state_rel, logs_rel = build_env_text(nj, base_env, state_dir=ext_st, logs_dir=ext_lg)
-            external_runs = {
-                "data_root": host_data_root,
-                "project": project,
-                "slug": ext_slug,
-                "fallback_env_text": fb_env,
-                "fallback_state": fb_st,
-                "fallback_logs": fb_lg,
-            }
+        # 无论 data_root 是绝对路径还是 ~，一律交由执行端按 os.path.realpath 精确判定是否在 projects/ 之外（防符号链接误判）
+        env_text, state_rel, logs_rel = build_env_text(nj, base_env, state_dir=ext_st, logs_dir=ext_lg)
+        external_runs = {
+            "data_root": host_data_root,
+            "project": project,
+            "slug": ext_slug,
+            "fallback_env_text": fb_env,
+            "fallback_state": fb_st,
+            "fallback_logs": fb_lg,
+        }
     else:
         env_text, state_rel, logs_rel = build_env_text(nj, base_env)
     jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
@@ -2067,18 +2060,26 @@ _REMOTE_JOB_LOG = (
     "def _env_rel(key, default):\n"
     "    m = re.search(r'^%s=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)' % key, txt, re.M)\n"
     "    return m.group(1).strip('\"\\'') if m else default\n"
-    "runs_real = None\n"
-    "if cfg.get('data_root'):\n"
-    "    runs_real = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), 'runs'))\n"
+    "ext_run_real = None\n"
+    "if cfg.get('data_root') and cfg.get('ext_run_rel'):\n"
+    "    rel_parts = [x for x in str(cfg['ext_run_rel']).replace('\\\\', '/').split('/') if x and x != '.']\n"
+    "    if rel_parts and '..' not in rel_parts and rel_parts[0] == 'runs' and len(rel_parts) >= 3:\n"
+    "        runs_base = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), 'runs'))\n"
+    "        cand_run = os.path.realpath(os.path.join(os.path.expanduser(cfg['data_root']), *rel_parts))\n"
+    "        try:\n"
+    "            if cand_run != runs_base and os.path.commonpath((runs_base, cand_run)) == runs_base:\n"
+    "                ext_run_real = cand_run\n"
+    "        except ValueError:\n"
+    "            pass\n"
     "def _dir_allowed(d):\n"
     "    try:\n"
     "        if os.path.commonpath((root_real, d)) == root_real:\n"
     "            return True\n"
     "    except ValueError:\n"
     "        pass\n"
-    "    if runs_real:\n"
+    "    if ext_run_real:\n"
     "        try:\n"
-    "            if d != runs_real and os.path.commonpath((runs_real, d)) == runs_real:\n"
+    "            if d != ext_run_real and os.path.commonpath((ext_run_real, d)) == ext_run_real:\n"
     "                return True\n"
     "        except ValueError:\n"
     "            pass\n"
@@ -2155,7 +2156,9 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
     }
     hc = next((h for h in CF.all_hosts() if str(h.get("id")) == target["host"]), None)
     if hc and CF.is_standalone(hc) and hc.get("data_root"):
+        _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
         log_spec["data_root"] = str(hc["data_root"])
+        log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
     res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, log_spec, ssh_fn=ssh_fn, op="job_log")
     out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
     return {
