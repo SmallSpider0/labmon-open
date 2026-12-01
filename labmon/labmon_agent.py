@@ -633,6 +633,7 @@ class LabmonAgent:
         self._usage_offset: int = 0
         self._log_offset: int = 0
         self._first_sync: bool = True
+        self._batch_bytes: int = 512 * 1024  # 单类 JSONL 批次默认字节预算（512 KiB），遇 413 自动减半缩批
 
     def _host_dir(self, wh: Optional[str] = None) -> str:
         return os.path.join(wh or self.worker_home, "hosts", self.host_id)
@@ -788,46 +789,36 @@ class LabmonAgent:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---------------- 采集与探针 ----------------
-    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False) -> Tuple[List[dict], int, bool]:
-        """读取增量 JSONL 并返回 (行列表, 本批提交游标, 是否还有未读完的后续行)，绝不提前修改自身游标：
-        - 首次启动 full=True：读取尾部最近 max_rows 行并将游标置为已读完整行末尾（避免老主机历史大文件淹没首次同步）；
-        - 常规增量 full=False：从旧游标顺序逐行读取最多 max_rows 条有效 JSON 记录，游标仅推进到本批实际读完的字节末尾，
-          不截断跳过前面记录；末尾未写完的半行（无换行符）不推进游标，留待下一轮继续读取。"""
+    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False,
+                         max_bytes: int = 512 * 1024) -> Tuple[List[dict], int, bool]:
+        """按条数与字节预算双重约束分批读取增量 JSONL，返回 (行列表, 本批提交游标, 是否还有后续未读行)，绝不提前修改自身游标：
+        - 首次启动 full=True：若文件大于 4 MiB 则从末尾 4 MiB 之后的下一个完整行起步，避免远古大文件拖慢，并同样受 max_bytes/max_rows 分批约束；
+        - 常规增量与首次续传：从旧游标顺序逐行读取，既不超过 max_rows 条、也不超过 max_bytes 字节，游标仅推进到本批实际读完的完整行末尾，
+          不截断跳过前段记录；末尾未写完的半行（无换行符）不推进游标，留待下一轮继续读取。"""
         cur_off = getattr(self, offset_attr, 0)
-        if not os.path.isfile(path):
-            return [], 0, False
+        if not os.path.isfile(path) or max_rows <= 0 or max_bytes <= 0:
+            return [], cur_off if os.path.isfile(path) else 0, False
         try:
             sz = os.path.getsize(path)
-            off = 0 if full else cur_off
-            if off > sz:
-                off = 0
-            if not full and off == sz:
-                return [], off, False
             if full:
-                with open(path, "rb") as fh:
-                    raw = fh.read()
-                last_nl = raw.rfind(b"\n")
-                if last_nl >= 0:
-                    complete = raw[:last_nl + 1]
-                    new_off = last_nl + 1
+                # 首次同步大历史文件：最多回看末尾 4 MiB 完整行，然后逐批上送，绝不单次超 2 MiB 触发 413
+                win = 4 * 1024 * 1024
+                if sz > win:
+                    with open(path, "rb") as fh:
+                        fh.seek(sz - win)
+                        fh.readline()
+                        off = fh.tell()
                 else:
-                    complete = raw
-                    new_off = len(raw)
-                rows = []
-                for line in complete.decode("utf-8", "replace").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                        if isinstance(d, dict):
-                            rows.append(d)
-                    except ValueError:
-                        continue
-                return rows[-max_rows:], new_off, False
-            rows = []
+                    off = 0
+            else:
+                off = cur_off
+                if off > sz:
+                    off = 0
+            if off >= sz:
+                return [], off, False
+            rows: List[dict] = []
+            used_bytes = 0
             new_off = off
-            has_more = False
             with open(path, "rb") as fh:
                 if off > 0:
                     fh.seek(off)
@@ -836,7 +827,6 @@ class LabmonAgent:
                     bline = fh.readline()
                     if not bline:
                         break
-                    # 仅当读到完整换行或文件已达末尾且为有效 JSON 时推进游标
                     is_complete = bline.endswith(b"\n")
                     line = bline.decode("utf-8", "replace").strip()
                     if not line:
@@ -848,9 +838,6 @@ class LabmonAgent:
                         continue
                     try:
                         d = json.loads(line)
-                        if isinstance(d, dict):
-                            rows.append(d)
-                        new_off = fh.tell()
                     except ValueError:
                         if is_complete:
                             # 完整行但本身损坏，跳过避免永久卡死游标
@@ -859,7 +846,17 @@ class LabmonAgent:
                             # 尚未写完的半行，不推进游标等下一轮补全
                             new_off = pos_before
                             break
-                has_more = new_off < sz
+                        continue
+                    row_bytes = len(bline) + 4
+                    if rows and used_bytes + row_bytes > max_bytes:
+                        # 超出本批字节预算：回退本行，留给下一批继续发送
+                        new_off = pos_before
+                        break
+                    if isinstance(d, dict):
+                        rows.append(d)
+                        used_bytes += row_bytes
+                    new_off = fh.tell()
+            has_more = new_off < sz
             return rows, new_off, has_more
         except OSError:
             return [], cur_off, False
@@ -1020,9 +1017,16 @@ class LabmonAgent:
                 stopped = None
 
         full = self._first_sync
-        events, next_ev_off, more_ev = self._read_tail_jsonl(os.path.join(hdir, "events.jsonl"), "_ev_offset", 200, full=full)
-        usage, next_usage_off, more_usage = self._read_tail_jsonl(os.path.join(hdir, "usage.jsonl"), "_usage_offset", 3000 if full else 120, full=full)
-        log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60)
+        budget = max(16 * 1024, min(self._batch_bytes, 512 * 1024))
+        ev_rows_lim = 200 if budget >= 64 * 1024 else max(1, budget // 512)
+        usage_rows_lim = (400 if full else 120) if budget >= 64 * 1024 else max(1, budget // 1024)
+        events, next_ev_off, more_ev = self._read_tail_jsonl(
+            os.path.join(hdir, "events.jsonl"), "_ev_offset", ev_rows_lim, full=full, max_bytes=budget,
+        )
+        usage, next_usage_off, more_usage = self._read_tail_jsonl(
+            os.path.join(hdir, "usage.jsonl"), "_usage_offset", usage_rows_lim, full=full, max_bytes=budget,
+        )
+        log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60 if budget >= 64 * 1024 else 10)
         regs = self._read_local_regs(hdir) if status is None else []
 
         with self._cfg_lock:
@@ -1050,11 +1054,17 @@ class LabmonAgent:
         }
         code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
+            if code == 413:
+                # 请求体超限：立即减半批次预算并唤醒下一轮缩批重试，防止永久 413 死锁
+                self._batch_bytes = max(16 * 1024, self._batch_bytes // 2)
+                self._wake_sync.set()
             return False, code
         # 仅在服务端确认 200 后才提交增量日志游标，失败时下次自动重发不丢记录；若有后续批次立刻唤醒续传
         self._ev_offset = next_ev_off
         self._usage_offset = next_usage_off
         self._first_sync = False
+        if self._batch_bytes < 512 * 1024:
+            self._batch_bytes = min(512 * 1024, self._batch_bytes * 2)
         if more_ev or more_usage:
             self._wake_sync.set()
 
@@ -1760,6 +1770,26 @@ class LabmonAgent:
         lines_n = max(1, min(int(p.get("lines") or 200), 1000))
         max_bytes = max(1024, min(int(p.get("max_bytes") or JOB_LOG_MAX_BYTES), JOB_LOG_MAX_BYTES))
         root_real = os.path.realpath(os.path.expanduser(root))
+        jp = _safe_join(root_real, jobs)
+        if not jp or not os.path.isfile(jp):
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % jobs}}
+        # 强制核对 job 属于目标清单正文或该清单专属 QUEUE_STATE，防止同 root 共用 QUEUE_LOGS 时跨项目越权读日志
+        allowed_jobs = set()
+        try:
+            with open(jp, "r", encoding="utf-8", errors="replace") as jfh:
+                for _, nm, _, _ in _parse_queue_lines(jfh.read()):
+                    allowed_jobs.add(nm)
+        except OSError:
+            pass
+        st_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
+        try:
+            if os.path.commonpath((root_real, st_dir)) == root_real:
+                cur_j, done_j, fail_j = _read_queue_state(st_dir)
+                allowed_jobs |= cur_j | done_j | fail_j
+        except ValueError:
+            pass
+        if job not in allowed_jobs:
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs)}}
         logs_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
         try:
             if os.path.commonpath((root_real, logs_dir)) != root_real:

@@ -912,6 +912,132 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertLessEqual(len(poll_calls), 3, f"长轮询疑似退化为紧密循环：{len(poll_calls)} 次")
         self.assertTrue(self.agent._wake_sync.is_set())
 
+    def test_job_log_rejects_cross_project_job_sharing_queue_logs_dir(self):
+        """P1 回归：同 root 共用 QUEUE_LOGS 时，alice 持自己清单读 bob 项目的任务日志必须被 403 拒绝（Agent 与 SSH 同口径）。"""
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        alice_tok = fixtures.make_token("alice", "user", ("read", "project"))
+        code, res = self._req("PUT", "/api/hosts/external/ag-node", {
+            "owner": "", "users": ["alice", "bob"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+
+        shared_root = self.work_dir / "shared_proj_root"
+        (shared_root / "queues").mkdir(parents=True, exist_ok=True)
+        (shared_root / "queues" / "alice.txt").write_text("a1|echo a1\n", encoding="utf-8")
+        (shared_root / "queues" / "alice.env").write_text("QUEUE_STATE=state_a\nQUEUE_LOGS=results/_logs\n", encoding="utf-8")
+        (shared_root / "queues" / "bob.txt").write_text("b1|echo b1\n", encoding="utf-8")
+        (shared_root / "queues" / "bob.env").write_text("QUEUE_STATE=state_b\nQUEUE_LOGS=results/_logs\n", encoding="utf-8")
+        (shared_root / "results" / "_logs").mkdir(parents=True, exist_ok=True)
+        (shared_root / "results" / "_logs" / "a1.log").write_text("alice secret\n", encoding="utf-8")
+        (shared_root / "results" / "_logs" / "b1.log").write_text("bob top secret\n", encoding="utf-8")
+
+        PJ.put_config("proj-alice-log", 'id = "proj-alice-log"\ntitle = "A"\n', {}, None, owner="alice")
+        PJ.put_config("proj-bob-log", 'id = "proj-bob-log"\ntitle = "B"\n', {}, None, owner="bob")
+        qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "proj-alice-log__alice.json").write_text(json.dumps({
+            "project": "proj-alice-log", "root": str(shared_root), "jobs": "queues/alice.txt",
+        }), encoding="utf-8")
+        (qdir / "proj-bob-log__bob.json").write_text(json.dumps({
+            "project": "proj-bob-log", "root": str(shared_root), "jobs": "queues/bob.txt",
+        }), encoding="utf-8")
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        O.collect([], use_ssh=False)
+        self._poll_thread = threading.Thread(target=self.agent._poll_loop, daemon=True)
+        self._poll_thread.start()
+        time.sleep(0.15)
+
+        # Agent 路径：alice 读自己清单的 a1 允许，读同目录 bob 的 b1 必须 403 拒绝
+        c_ok, d_ok = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=a1&host=ag-node&root={shared_root}", token=alice_tok)
+        self.assertEqual(c_ok, 200, d_ok)
+        self.assertIn("alice secret", "\n".join(d_ok["lines"]))
+        c_cross, d_cross = self._req("GET", f"/api/queue/log?project=proj-alice-log&jobs=queues/alice.txt&job=b1&host=ag-node&root={shared_root}", token=alice_tok)
+        self.assertEqual(c_cross, 403, d_cross)
+
+        # SSH 远端脚本 _REMOTE_JOB_LOG 同口径校验：拒绝不属于该清单的 b1，放行 a1
+        import subprocess, sys
+        p_deny = subprocess.run(
+            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
+            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "b1"}),
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(p_deny.returncode, 0)
+        self.assertEqual(json.loads(p_deny.stdout.strip())["code"], 403)
+        p_ok = subprocess.run(
+            [sys.executable, "-c", QCTL._REMOTE_JOB_LOG],
+            input=json.dumps({"root": str(shared_root), "jobs": "queues/alice.txt", "job": "a1"}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+    def test_first_sync_respects_byte_budget_and_shrinks_on_413(self):
+        """P1 回归：大量历史 usage 首次同步按字节分批不超 2 MiB，且遇 413 自动缩批恢复不死循环。"""
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        pad = "x" * 700
+        # 写入 3000 条大体积 usage（总计 ~2.4 MiB，单次全发必超 2 MiB 触发 413）
+        lines = [json.dumps({"t0": now - 10, "t1": now, "name": f"big_{i:04d}", "project": "proj-a", "cmd": pad}) for i in range(3000)]
+        (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # 全新 Agent 首次同步必须成功返回 200（不再一次性塞 3000 条炸 413）
+        fresh = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        ok, code = fresh.sync_once()
+        self.assertTrue(ok, f"首次同步大历史应按字节分批成功，实际 HTTP {code}")
+        self.assertEqual(code, 200)
+
+        # 模拟服务端因超严上限首次回 413，第二次应自动缩批后恢复 200
+        (hdir / "usage.jsonl").write_text("\n".join(lines[:400]) + "\n", encoding="utf-8")
+        fresh2 = LA.LabmonAgent(
+            [self.url], "ag-node", self.agent_tok,
+            data_root=str(self.work_dir), worker_home=str(self.wh_dir), interval=5, poll_timeout=1,
+        )
+        orig_req = fresh2.http.request
+        sizes = []
+
+        def fake_413_once(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                sizes.append(len(body.get("usage") or []))
+                if len(sizes) == 1:
+                    return 413, {"error": "too large"}
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(fresh2.http, "request", side_effect=fake_413_once):
+            ok_fail, c_fail = fresh2.sync_once()
+            self.assertFalse(ok_fail)
+            self.assertEqual(c_fail, 413)
+            ok_rec, c_rec = fresh2.sync_once()
+            self.assertTrue(ok_rec)
+            self.assertEqual(c_rec, 200)
+        self.assertLess(sizes[1], sizes[0], f"收到 413 后下一轮必须缩小批次：{sizes}")
+
+    def test_agent_hist_shared_cleared_when_history_expires(self):
+        """P2 回归：Agent 已下发过 hist_shared.json 后历史全部过期，下轮必须下发空 rows 清空旧文件。"""
+        now = time.time()
+        sd = O.state_dir()
+        # 模拟另一台主机 srv-other 上有 proj-a 的近期用量
+        O._keep_usage(sd, "srv-other", [
+            {"t0": round(now - 300), "t1": round(now - 100), "name": "hist_job", "project": "proj-a", "ram_peak": 8.0, "gpus": ["G0"], "rc": "0"},
+        ], now, {"G0": 0})
+        O.collect([{"id": "proj-a", "lanes": []}], use_ssh=False)
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        hf = self.wh_dir / "hosts" / "ag-node" / "hist_shared.json"
+        self.assertTrue(hf.is_file())
+        self.assertEqual(len(json.loads(hf.read_text(encoding="utf-8")).get("rows") or []), 1)
+
+        # 清掉 srv-other 的全部历史（模拟全部过期），再次采集并同步
+        (sd / "usage" / "srv-other.jsonl").unlink()
+        O.collect([{"id": "proj-a", "lanes": []}], use_ssh=False)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        self.assertEqual(json.loads(hf.read_text(encoding="utf-8")).get("rows"), [], "历史全部过期后必须下发空 rows 覆盖旧 hist_shared.json")
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""

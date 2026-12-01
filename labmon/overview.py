@@ -497,8 +497,9 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     target_pids = reg_pids or {p["id"] for p in projects}
     if allowed is not None:
         target_pids = target_pids & allowed
+    had_hist = (hid, "hist_shared.json") in _SENT or (is_agent(h) and AG.has_put_file(hid, "hist_shared.json"))
     if not target_pids:
-        return {"t": round(t), "rows": []} if (hid, "hist_shared.json") in _SENT else None
+        return {"t": round(t), "rows": []} if had_hist else None
     resets = [r for r in load_board_hist_resets(now=t) if r.get("project") in target_pids]
     cands = []
     for src_hid in usage_hosts():
@@ -543,7 +544,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
         if len(rows) >= HIST_SHARED_MAX:
             break
     rows.sort(key=lambda x: (x.get("t1") or 0, x.get("host") or "", x.get("name") or ""))
-    if not rows and not resets and (hid, "hist_shared.json") not in _SENT:
+    if not rows and not resets and not had_hist:
         return None
     payload = {"t": round(t), "rows": rows}
     if resets:
@@ -845,7 +846,12 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         if not by_lease or (lan["ok"] and not lan2["ok"]):
             lan = lan2
     for hid, h in by_other_agent.items():                  # 出站 HTTPS Agent 主机（#402）：不走入站 SSH，直接取同步状态并更新待下发 put
-        got[hid] = AG.fetch_overview(h, put=h.get("put"), t=t)
+        put_map = h.get("put")
+        got[hid] = AG.fetch_overview(h, put=put_map, t=t)
+        if isinstance(put_map, dict):
+            for pn, pv in put_map.items():
+                if _PUT_NAME_RE.fullmatch(str(pn)) and isinstance(pv, dict):
+                    _SENT[(hid, pn)] = _sig(pv)
     if lan["ok"]:                                          # 共享域首选登记代读节点本轮失联时，立即切换到同域本轮可达节点补读登记（#212）
         for hk, group in by_key.items():
             if hk[0] == "host":

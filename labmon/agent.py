@@ -391,6 +391,12 @@ def _json_sig(obj) -> str:
     return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def has_put_file(hid: str, name: str) -> bool:
+    """判断 Agent 主机最近一次待下发/已下发 put 缓存中是否包含指定文件（用于重启后仍触发空 hist_shared 清空）。"""
+    files, _ = _load_put(hid)
+    return name in files
+
+
 def set_put(hid: str, put_files: dict | None) -> bool:
     """更新待下发给 Agent 的文件集（sched.json/eta.json/returned.json/hist_shared.json），变更时唤醒长轮询。"""
     if not put_files:
