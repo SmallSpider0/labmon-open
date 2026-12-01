@@ -189,6 +189,24 @@ class AgentConfigAndPermTest(unittest.TestCase):
         snap_tight = w.snapshot({"tags": {}})
         self.assertAlmostEqual(snap_tight["room"] - snap_tight["margin"], 2.0, places=1)
 
+        # P1 回归：24 GiB 物理卡配 vram_quota_gb=8，显式声明 vram=12 时，真实 place 与推演快照均判 nofit_vram（res=False，不成屏障）
+        w.info["mem"] = {"limit": 64.0, "used": 8.0, "anon": 4.0}
+        snap_vq = w.snapshot({"tags": {}})
+        req_12g = {
+            "key": "q_big", "kind": "queue", "project": "p1", "name": "big_vram", "allowed": None,
+            "ngpu": 1, "vram": 12.0, "src": "提示值", "ram": 1.0, "ram_src": "提示值",
+            "cpus": 1, "excl": None, "tag": None, "hold": False, "cards": 1.0, "dur": 10.0,
+        }
+        cs_real, why_real, res_real = wm.place(req_12g, snap_vq, time.time())
+        self.assertIsNone(cs_real)
+        self.assertFalse(res_real, f"超过 vram_quota_gb 的请求不应成屏障：{why_real}")
+        self.assertIn("8", why_real)
+        sim_vq = wm.sim_snapshot(snap_vq, cut=None)
+        cs_sim, why_sim, res_sim = wm.place(req_12g, sim_vq, time.time())
+        self.assertIsNone(cs_sim)
+        self.assertFalse(res_sim)
+        self.assertIn("放不下", why_sim)
+
     def test_check_standalone_root_treats_agent_as_remote(self):
         """P1 回归：Agent 主机默认 data_root 含 ~ 时按远端主机处理，不按看板本机 HOME 误拒目标机路径。"""
         h = CF.host_defaults({
@@ -1037,6 +1055,58 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         ok2, _ = self.agent.sync_once()
         self.assertTrue(ok2)
         self.assertEqual(json.loads(hf.read_text(encoding="utf-8")).get("rows"), [], "历史全部过期后必须下发空 rows 覆盖旧 hist_shared.json")
+
+    def test_owner_transfer_rotates_agent_token_immediately(self):
+        """P1 回归：管理员变更 Agent 主机归属（alice -> bob）时必须立即吊销旧令牌并颁发新令牌。"""
+        fixtures.add_account("alice", "user", "boss", person="ALICE")
+        fixtures.add_account("bob", "user", "boss", person="BOB")
+        code, created = self._req("POST", "/api/hosts/external", {
+            "id": "transfer-ag", "label": "可转交机", "transport": "agent",
+            "platform_kind": "none", "owner": "alice", "users": ["alice"],
+        }, token=self.admin_tok)
+        self.assertEqual(code, 201, created)
+        old_tok = created["agent_token"]
+
+        # 管理员把主机转交给 bob 并收窄 users 为仅 bob
+        c_edit, edited = self._req("PUT", "/api/hosts/external/transfer-ag", {
+            "owner": "bob", "users": ["bob"],
+        }, token=self.admin_tok)
+        self.assertEqual(c_edit, 200, edited)
+        new_tok = edited.get("agent_token")
+        self.assertTrue(new_tok and new_tok != old_tok, f"变更归属必须轮换并下发新令牌：{edited}")
+
+        # alice 持有的旧令牌立刻 401，新令牌 200 生效
+        c_old, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=old_tok)
+        self.assertEqual(c_old, 401)
+        c_new, _ = self._req("POST", "/api/agent/sync", {"status": {}}, token=new_tok)
+        self.assertEqual(c_new, 200)
+
+    def test_archived_project_unregisters_agent_probe_spec(self):
+        """P2 回归：项目归档后必须从 Agent 合并探针规格中注销，不再继续执行已归档项目的检查命令。"""
+        PJ.put_config("proj-arch-ag", (
+            'id = "proj-arch-ag"\ntitle = "Arch"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[hosts.checks]]\nid = "arch_chk"\nlabel = "归档检查"\ncmd = "true"\n'
+        ), {}, None, owner="boss")
+        cfg = PJ.load_cfg("proj-arch-ag")
+        h = next(x for x in cfg["hosts"] if x["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-arch-ag", C.probe_spec(cfg, h))
+        self.srv.sync()
+        self.assertIn("proj-arch-ag", self.srv.projects)
+
+        # 归档项目并同步服务状态
+        now = time.time()
+        PJ.archive(
+            "proj-arch-ag",
+            {"generated": now, "lanes": [], "no_work_since": now - 60},
+            {"generated": now, "hosts": [], "regs": []},
+            by="boss",
+        )
+        self.srv.sync()
+        self.assertNotIn("proj-arch-ag", self.srv.projects)
+
+        merged = AG._merged_probe_spec("ag-node", next(x for x in CF.active_hosts() if x["id"] == "ag-node"))
+        self.assertEqual(merged["checks"], [], f"已归档项目的检查不应继续出现在合并探针中：{merged['checks']}")
 
 
 class AgentMultiHostIsolationTest(unittest.TestCase):

@@ -59,13 +59,20 @@ def need_mb(vram_gib):
     return (vram_gib + 1) * 1024
 
 
+def _card_cap(c):
+    """单张卡的有效显存上限（MB）：配置了 vram_quota_gb（vram_cap）时取 min(total, vram_cap)，card_need 与 nofit 共用。"""
+    vcap = c.get("vram_cap")
+    if vcap and c["total"]:
+        return min(c["total"], vcap)
+    return vcap or c["total"]
+
+
 def card_need(x, c):
     """请求 x 在卡 c 上要有多少空闲显存（MB）才放（place、nofit 用）：need_mb；按历史估的（不是清单写的提示值）超过这张卡腾空后能给的
     （总显存 − 给对方留的 − 1 GiB，1 GiB 盖过驱动保留的几百 MB；配了 vram_quota_gb 时以配额为上限），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
     n = need_mb(x["vram"])
-    vcap = c.get("vram_cap")
-    cap_tot = min(c["total"], vcap) if (vcap and c["total"]) else (vcap or c["total"])
+    cap_tot = _card_cap(c)
     return n if x["src"] == "提示值" or not cap_tot else min(n, cap_tot - c["keep"] - 1024)
 
 
@@ -425,11 +432,11 @@ def nofit(x, S):
                     available = f"这台检测到 {len(cards)} 张，清单限制后只有 {count} 张可选"
                     advice = "调整清单的选卡范围"
                 return why_of(S, "nofit_gpu_count", ngpu=ngpu, count=count, available=available, advice=advice)
-            enough = sum(c["total"] >= card_need(x, c) for c in cs)
+            enough = sum(_card_cap(c) >= card_need(x, c) for c in cs)
             if enough < ngpu:
                 if enough:
                     return why_of(S, "nofit_vram_count", vram=x["vram"], src=x["src"], ngpu=ngpu, count=enough)
-                return why_of(S, "nofit_vram", vram=x["vram"], src=x["src"], ngpu=ngpu, max=max(c["total"] for c in cs) / 1024)
+                return why_of(S, "nofit_vram", vram=x["vram"], src=x["src"], ngpu=ngpu, max=max(_card_cap(c) for c in cs) / 1024)
     room_cpu = cpu_room_for(x, S)
     n, src = cpu_need(x, S) if room_cpu is not None else (0, None)
     if n > 0 and n > room_cpu + 1e-6:           # 要的比配额还多才是真放不下；没超配额、只是 labmon 之外、预留或 GPU 保底核占着的另说（cpu_other：等它们退下）

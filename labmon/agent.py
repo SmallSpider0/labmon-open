@@ -437,6 +437,19 @@ def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:
         ch.probe_specs[str(project_id)] = spec
 
 
+def unregister_project(project_id: str, keep_hids: set[str] | None = None) -> None:
+    """项目归档、删除或移出主机时，从不再包含该项目的 Agent 主机注销其探针规格。"""
+    pid = str(project_id)
+    keep = keep_hids or set()
+    with _HUB_LOCK:
+        items = list(_HUBS.items())
+    for hid, ch in items:
+        if hid in keep:
+            continue
+        with ch.cond:
+            ch.probe_specs.pop(pid, None)
+
+
 def _is_wildcard_queue(q: dict) -> bool:
     """队列规格是否为通配符自动发现（discover 或 root/jobs 含 glob 通配符）。"""
     if q.get("discover"):
@@ -463,9 +476,13 @@ def _merged_check_id(c: dict) -> str:
 
 
 def _merged_probe_spec(hid: str, h: dict) -> dict:
-    """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目。"""
+    """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目（自动过滤已归档/已删项目）。"""
+    from . import projects as PJ
+    gone = PJ.archived()
     ch = _chan(hid)
     with ch.cond:
+        for pid in [k for k in ch.probe_specs if k in gone]:
+            ch.probe_specs.pop(pid, None)
         specs = list(ch.probe_specs.values())
     mounts: list[str] = []
     checks_by_id: dict[str, dict] = {}

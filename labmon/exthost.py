@@ -522,7 +522,7 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
             edit_host(hid, updates, f"{who.name} 修改了外部主机 {hid} 的配置")
         except ConfigError as e:
             raise U.Denied(409, str(e)) from e
-        if conn_changed or dir_changed:
+        if conn_changed or dir_changed or owner_changed:
             from . import overview as OV
             OV.clear_sent(hid)
         if (not old_ag) and (conn_changed or owner_changed or (old_managed and not new_managed)):
@@ -534,7 +534,8 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
         if old_ag and not new_ag:
             AG.revoke_token(hid, who.name)
             AG.clear_host(hid)
-        elif new_ag and (not old_ag or AG.token_info(hid) is None):
+        elif new_ag and (not old_ag or owner_changed or AG.token_info(hid) is None):
+            # 切入 Agent 或变更归属时立即吊销旧令牌并颁发新令牌，防止旧持有人继续访问新主人配置
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     out = {
         "host": _host_view(new, key_info),

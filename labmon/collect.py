@@ -1718,9 +1718,12 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True) -> dic
     live = {h["id"]: h for h in cfg["hosts"] if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and not is_agent(h)}     # 算力池、临时主机与 Agent 主机都不走 SSH 探测
     lan, probes = L.gather(live, lambda h: run_probe(cfg, h) if (use_ssh or not h["ssh"]) else (None, "未连接（--no-ssh）"),
                            lambda k: use_ssh and bool(live[k]["ssh"])) if live else ({"ok": True, "since": None}, {})     # 本机不在内网：不连，也不算探针失败
+    active_agent_hids: set[str] = set()
     for h in cfg["hosts"]:
         if not h["returned"] and not h.get("pool") and not h.get("ephemeral") and is_agent(h):
+            active_agent_hids.add(h["id"])
             probes[h["id"]] = AG.probe_for_project(cfg, h, now)
+    AG.unregister_project(str(cfg["id"]), keep_hids=active_agent_hids)
     probes.update({h["id"]: (None, "已归还") for h in cfg["hosts"] if h["returned"]})     # 不再连接
     probes.update({h["id"]: (None, POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})
     probes.update({h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")})

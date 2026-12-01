@@ -483,6 +483,7 @@ class Server(ThreadingHTTPServer):
             for p in [p for p in self.projects.values() if p.id in gone]:
                 p.stop = True
                 p.wake.set()
+                AG.unregister_project(p.id)
                 self.held.add(p.id)
                 self.leaving[p.id] = p
                 self.projects = {k: v for k, v in self.projects.items() if k != p.id}
@@ -535,6 +536,7 @@ class Server(ThreadingHTTPServer):
 
         with self.lock:
             msg = PJ.delete(pid, revision, who, check_collector)
+            AG.unregister_project(pid)
             self.held.discard(pid)
             self.leaving.pop(pid, None)
             self.bad.pop(pid, None)
