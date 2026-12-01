@@ -281,7 +281,7 @@ def queue_gpu_queue(q):
 
     def env(key, default):
         m = re.search(r"^%s=(\S+)" % key, env_txt, re.M)
-        return os.path.join(root, (m.group(1) if m else default).strip("\"'"))
+        return os.path.join(root, os.path.expanduser((m.group(1) if m else default).strip("\"'")))
 
     state = env("QUEUE_STATE", q.get("state", "results/_queue"))
     logs = env("QUEUE_LOGS", q.get("logs", "results/_logs"))

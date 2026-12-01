@@ -185,6 +185,53 @@ def same_list(q, root, jobs):
     return bool(q.get("root") and q.get("jobs")) and path_key(list_path(q["root"], q["jobs"])) == path_key(list_path(root, jobs))
 
 
+_SENSITIVE_POSIX_ROOTS = (
+    "/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot",
+    "/bin", "/sbin", "/usr", "/lib", "/lib64",
+    "/run", "/var/run", "/private/var/run",
+    "/system", "/library", "/applications", "/private/var/db",
+)
+_SENSITIVE_WIN_TAILS = (
+    "/windows", "/program files", "/program files (x86)",
+    "/programdata", "/system volume information", "/$recycle.bin",
+)
+_SENSITIVE_SEGMENTS = frozenset({".ssh", ".gnupg"})
+
+
+def sensitive_root_reason(path):
+    """独立主机与受控队列的清单目录安全底线校验（唯一实现，#422）：
+    即使开启 allow_outside_root，仍禁止控制字符、.. 路径穿越、根目录、系统敏感目录与 .ssh/.gnupg 凭据目录。
+    安全返回 None，拒绝返回中文原因。"""
+    if not isinstance(path, str) or not path.strip():
+        return "清单目录路径无效"
+    raw = path.strip()
+    if any(ord(c) < 32 or c == "\x7f" for c in raw):
+        return "清单目录不能包含换行或控制字符"
+    if ".." in path_parts(raw):
+        return "清单目录不允许包含 .. 路径穿越：%s" % raw
+    norm = norm_path(raw)
+    if not norm or norm in (".", "/"):
+        return "禁止直接使用系统根目录作为清单目录：%s" % raw
+    if norm.startswith("//") and not path_parts(norm):
+        return "禁止直接使用网络根目录作为清单目录：%s" % raw
+    if WIN_DRIVE_RE.match(norm):
+        tail = norm[2:].lower()
+        if not tail or tail == "/":
+            return "禁止直接使用盘符根目录作为清单目录：%s" % raw
+        for bad in _SENSITIVE_WIN_TAILS:
+            if tail == bad or tail.startswith(bad + "/"):
+                return "禁止在敏感系统目录（%s）下运行清单" % norm
+    else:
+        low = norm.lower()
+        for bad in _SENSITIVE_POSIX_ROOTS:
+            if low == bad or low.startswith(bad + "/"):
+                return "禁止在敏感系统目录（%s）下运行清单" % norm
+    for seg in path_parts(norm):
+        if seg.lower() in _SENSITIVE_SEGMENTS:
+            return "禁止在敏感凭据目录（%s）下运行清单" % seg
+    return None
+
+
 def is_hold(name):
     """占位任务认定：名字里按词认 hold / pause——开头、结尾，或被 _ . - 或数字隔开。"""
     return bool(HOLD_RE.search(name or ""))

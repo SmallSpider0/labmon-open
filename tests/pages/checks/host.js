@@ -554,11 +554,21 @@ module.exports = function register(ctx) {
     clean(hpShared, "WSL2 共享模式主机页");
     has(hpShared, "外部占 6.3 GiB");
     ok(!hpShared.includes("外部占卡暂停放行"), "共享模式不应显示暂停放行徽章");
-    // 外部主机抽屉：allow_shared_gpu 开关与 /mnt/[a-z]/ 9p 性能风险提示
+    // 外部主机抽屉：allow_shared_gpu、allow_outside_root 开关与 /mnt/[a-z]/ 9p 性能风险提示
     const drw = page(C, "#/ext/new");
-    clean(drw, "外部主机抽屉含 allow_shared_gpu");
+    clean(drw, "外部主机抽屉含 allow_shared_gpu 与 allow_outside_root");
     has(drw, 'data-extf="allow_shared_gpu"');
+    has(drw, 'data-extf="allow_outside_root"');
+    has(drw, "runs/");
     ok(!drw.includes("9p 挂载"), "默认 ext4 路径不应显示 9p 警告");
+    run(C, 'ME = {admin: true, name: "boss", write: true}; EXT.form.allow_outside_root = true; EXT.form.owner = ""; render(false)');
+    const drwAor = el(C, "drwp").innerHTML;
+    clean(drwAor, "外部主机抽屉开启 allow_outside_root 且公共主机提示");
+    has(drwAor, 'data-extadv open');
+    has(drwAor, "公共多人共享主机，默认关闭且仅管理员可配");
+    run(C, 'EXT.form.allow_outside_root = false; EXT.form.owner = "amy"; render(false)');
+    ok(!el(C, "drwp").innerHTML.includes("公共多人共享主机，默认关闭"), "私有个人主机不应显示公共多人共享主机提醒");
+    run(C, 'ME = null; render(false)');
     run(C, 'EXT.form.data_root = "/mnt/c/labmon/work"; render(false)');
     const drwMnt = el(C, "drwp").innerHTML;
     clean(drwMnt, "抽屉 /mnt/c 提醒");

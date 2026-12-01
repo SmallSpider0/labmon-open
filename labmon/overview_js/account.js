@@ -813,6 +813,7 @@ function extDefaultForm(h = null) {
     vram_quota_gb: h?.vram_quota_gb != null ? String(h.vram_quota_gb) : "",
     mps_vram_gb: h?.mps_vram_gb != null ? String(h.mps_vram_gb) : "",
     allow_shared_gpu: !!h?.allow_shared_gpu,
+    allow_outside_root: !!h?.allow_outside_root,
   };
 }
 async function extLoad(id) {
@@ -849,7 +850,7 @@ function extInput(el, ev) {
   const k = el.dataset.extf;
   if (k === "forceDel") { EXT.forceDel = !!el.checked; return render(false); }
   EXT.form[k] = el.type === "checkbox" ? !!el.checked : el.value;
-  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "data_root")) render(false);
+  if (ev === "change" && (k === "ssh_key" || k === "platform_kind" || k === "transport" || k === "allow_shared_gpu" || k === "allow_outside_root" || k === "data_root" || k === "owner" || k === "users")) render(false);
 }
 async function extAct(act, d = {}) {
   if (!EXT || EXT.busy) return;
@@ -882,6 +883,7 @@ async function extAct(act, d = {}) {
       vram_quota_gb: f.vram_quota_gb === "" ? null : Number(f.vram_quota_gb),
       mps_vram_gb: f.mps_vram_gb === "" ? null : Number(f.mps_vram_gb),
       allow_shared_gpu: !!f.allow_shared_gpu,
+      allow_outside_root: !!f.allow_outside_root,
     };
     if (st.isNew && !body.id) { st.err = "请填写主机 id（小写字母、数字、- 或 _）"; return render(false); }
     if (!isAg && !ME?.admin && !body.ssh) { st.err = "请填写 SSH 地址（如 user@203.0.113.10），或切换为出站 Agent 模式"; return render(false); }
@@ -1030,17 +1032,22 @@ function extHostDrawer(id) {
   const hasWslWarn = /^\/mnt\/[a-zA-Z](?:\/|$)/.test((f.data_root || "").trim());
   const wslMntWarn = hasWslWarn
     ? `<div class="sm ext-span" style="color:var(--warn)">⚠ 路径指向 Windows 盘（WSL2 9p 挂载），大量小文件、日志与检查点读写极慢；WSL2 下建议改到 Linux ext4 盘（如 ~/.local/share/labmon/work）</div>` : "";
+  const extUsers = (f.users || "").split(/[,，]/).map(x => x.trim()).filter(Boolean);
+  const isSharedHost = !!ME?.admin && (!(f.owner || "").trim() || extUsers.some(u => u.toLowerCase() !== (f.owner || "").trim().toLowerCase()));
   const advDirty = hasWslWarn
+    || !!f.allow_outside_root
     || (f.python || "python3").trim() !== "python3"
     || (f.data_root || "~/.local/share/labmon/work").trim() !== "~/.local/share/labmon/work"
     || String(f.disk_warn_gb ?? "20") !== "20"
     || String(f.disk_stop_gb ?? "10") !== "10"
     || String(f.disk_quota_gb ?? "").trim() !== "";
   const adv = `<details class="dfold" data-extadv${st.advOpen || advDirty ? " open" : ""}>
-      <summary>高级选项（工作目录、Python 与磁盘水位）</summary>
+      <summary>高级选项（工作目录、原地直跑、Python 与磁盘水位）</summary>
       <div class="aform ext-grid" style="margin-top:8px">
         ${inp("data_root", "工作目录", isAg ? "~/.local/share/labmon/work 或 D:/labmon-work" : "~/.local/share/labmon/work", "", "ext-span")}
         ${wslMntWarn}
+        <label class="sm pop-ck ext-span"><input type="checkbox" data-extf="allow_outside_root" ${f.allow_outside_root ? "checked" : ""} ${dis}> 允许在工作目录外原地运行项目（<code>labmon queue new</code> 自动将状态与日志外置到工作目录 <code>runs/</code>，不污染 Git 仓库；仍禁止敏感系统目录）</label>
+        ${isSharedHost ? `<div class="sm mut ext-span">当前为公共多人共享主机，默认关闭且仅管理员可配；建议保持关闭，仅个人专用本机按需开启。</div>` : ""}
         ${inp("python", "远端 Python", isAg ? "python3 或 C:/Python311/python.exe" : "python3")}
         ${inp("disk_quota_gb", "工作区配额（GiB）", "留空不限", 'type="number" min="1"')}
         ${inp("disk_warn_gb", "磁盘预警线（GiB）", "20", 'type="number" min="0"')}

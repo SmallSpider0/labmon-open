@@ -448,7 +448,7 @@ def _env_var(root: str, jobs: str, key: str, default: str, *, worker_home: Optio
                     rel = rhs[1:rhs.find('"', 1)]
                 else:
                     rel = re.split(r"\s+#", rhs, 1)[0].strip()
-    return os.path.join(root, rel or default)
+    return os.path.join(root, os.path.expanduser(rel or default))
 
 
 def _read_queue_state(st_dir: str) -> Tuple[set, set, set]:
@@ -600,6 +600,63 @@ def _safe_inside_projects(data_root: str, root: str) -> bool:
         return real_root != proj_base and os.path.commonpath((proj_base, real_root)) == proj_base
     except ValueError:
         return False
+
+
+def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> Optional[str]:
+    """独立主机清单目录安全底线校验：优先复用唯一 worker.pure.sensitive_root_reason。"""
+    mod = _load_worker_pure(worker_home)
+    fn = getattr(mod, "sensitive_root_reason", None) if mod is not None else None
+    if callable(fn):
+        return fn(path)
+    if not isinstance(path, str) or not path.strip():
+        return "清单目录路径无效"
+    raw = path.strip()
+    if any(ord(c) < 32 or c == "\x7f" for c in raw):
+        return "清单目录不能包含换行或控制字符"
+    parts = [x for x in re.split(r"[\\/]+", raw) if x and x != "."]
+    if ".." in parts:
+        return "清单目录不允许包含 .. 路径穿越：%s" % raw
+    norm = raw.replace("\\", "/")
+    if norm in ("", ".", "/") or (re.match(r"^[A-Za-z]:/?$", norm)):
+        return "禁止直接使用根目录作为清单目录：%s" % raw
+    low = norm.rstrip("/").lower()
+    for bad in ("/etc", "/private/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin",
+                "/usr", "/lib", "/lib64", "/run", "/var/run", "/private/var/run",
+                "/system", "/library", "/applications", "/private/var/db"):
+        if low == bad or low.startswith(bad + "/"):
+            return "禁止在敏感系统目录（%s）下运行清单" % norm
+    if re.match(r"^[a-z]:/", low):
+        tail = low[2:]
+        for bad in ("/windows", "/program files", "/program files (x86)",
+                    "/programdata", "/system volume information", "/$recycle.bin"):
+            if tail == bad or tail.startswith(bad + "/"):
+                return "禁止在敏感系统目录（%s）下运行清单" % norm
+    for seg in parts:
+        if seg.lower() in (".ssh", ".gnupg"):
+            return "禁止在敏感凭据目录（%s）下运行清单" % seg
+    return None
+
+
+def _replace_env_paths(txt: str, st: str, lg: str) -> str:
+    fmt = lambda v: '"%s"' % v if any(c.isspace() for c in v) else v
+    lines, s_ok, l_ok = [], False, False
+    for ln in (txt or "").splitlines():
+        if re.match(r"^QUEUE_STATE=", ln):
+            if not s_ok:
+                lines.append("QUEUE_STATE=" + fmt(st))
+                s_ok = True
+            continue
+        if re.match(r"^QUEUE_LOGS=", ln):
+            if not l_ok:
+                lines.append("QUEUE_LOGS=" + fmt(lg))
+                l_ok = True
+            continue
+        lines.append(ln)
+    if not s_ok:
+        lines.append("QUEUE_STATE=" + fmt(st))
+    if not l_ok:
+        lines.append("QUEUE_LOGS=" + fmt(lg))
+    return "\n".join(lines) + "\n"
 
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
@@ -1906,10 +1963,27 @@ class LabmonAgent:
         root, jobs = p["root"], p["jobs"]
         jobs_text, env_text = p.get("jobs_text", ""), p.get("env_text", "")
         data_root = p.get("data_root")
+        ext_runs = p.get("external_runs")
         if not os.path.isdir(root):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单目录不存在：%s（请先确认项目目录已初始化）" % root}}
+        real_root = os.path.realpath(os.path.expanduser(root))
+        bad_root = _sensitive_root_reason(real_root, worker_home=self.worker_home)
+        if bad_root:
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": bad_root}}
         if data_root and not _safe_inside_projects(data_root, root):
-            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库" % _expand(data_root).rstrip("/")}}
+            return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "独立主机须在 %s/projects/<项目>/ 下创建清单，避免污染原代码仓库（如确需原地运行，可开启 allow_outside_root）" % _expand(data_root).rstrip("/\\")}}
+        final_state, final_logs = None, None
+        if isinstance(ext_runs, dict) and ext_runs.get("data_root"):
+            if _safe_inside_projects(ext_runs["data_root"], root):
+                env_text = ext_runs.get("fallback_env_text", env_text)
+                final_state = ext_runs.get("fallback_state")
+                final_logs = ext_runs.get("fallback_logs")
+            else:
+                dr_exp = _expand(ext_runs["data_root"])
+                run_base = os.path.join(dr_exp, "runs", ext_runs["project"], ext_runs["slug"])
+                final_state = os.path.join(run_base, "state")
+                final_logs = os.path.join(run_base, "logs")
+                env_text = _replace_env_paths(env_text, final_state, final_logs)
         jp = _safe_join(root, jobs)
         ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
         if not jp or not ep:
@@ -1924,7 +1998,12 @@ class LabmonAgent:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "配套 .env 文件已存在，禁止覆盖：%s" % ep}}
             _write_atomic(ep, env_text)
             _write_atomic(jp, jobs_text)
-        return {"ok": True, "rc": 0, "data": {"ok": True, "jobs_path": jp, "env_path": ep}}
+        data: Dict[str, Any] = {"ok": True, "jobs_path": jp, "env_path": ep}
+        if final_state:
+            data["queue_state"] = final_state
+        if final_logs:
+            data["queue_logs"] = final_logs
+        return {"ok": True, "rc": 0, "data": data}
 
     def _op_queue_rollback_new(self, p: dict) -> dict:
         root, jobs = p["root"], p["jobs"]
@@ -1978,20 +2057,31 @@ class LabmonAgent:
                     allowed_jobs.add(nm)
         except OSError:
             pass
+        eff_dr = p.get("data_root") or self.data_root
+        runs_real = os.path.realpath(os.path.join(_expand(eff_dr), "runs")) if eff_dr else None
+
+        def _dir_allowed(d: str) -> bool:
+            try:
+                if os.path.commonpath((root_real, d)) == root_real:
+                    return True
+            except ValueError:
+                pass
+            if runs_real:
+                try:
+                    if d != runs_real and os.path.commonpath((runs_real, d)) == runs_real:
+                        return True
+                except ValueError:
+                    pass
+            return False
+
         st_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
-        try:
-            if os.path.commonpath((root_real, st_dir)) == root_real:
-                cur_j, done_j, fail_j = _read_queue_state(st_dir)
-                allowed_jobs |= cur_j | done_j | fail_j
-        except ValueError:
-            pass
+        if _dir_allowed(st_dir):
+            cur_j, done_j, fail_j = _read_queue_state(st_dir)
+            allowed_jobs |= cur_j | done_j | fail_j
         if job not in allowed_jobs:
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs)}}
         logs_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
-        try:
-            if os.path.commonpath((root_real, logs_dir)) != root_real:
-                return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "QUEUE_LOGS 越出队列目录边界"}}
-        except ValueError:
+        if not _dir_allowed(logs_dir):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "QUEUE_LOGS 越出队列目录边界"}}
         lf = os.path.realpath(os.path.join(logs_dir, job + ".log"))
         try:

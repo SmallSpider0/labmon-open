@@ -1814,6 +1814,57 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.assertIn("--tls-server-name", prog_args)
             self.assertEqual(prog_args[prog_args.index("--tls-server-name") + 1], "192.0.2.10")
 
+    def test_agent_queue_new_external_runs_and_job_log_fence(self):
+        """#422：Agent 端 _op_queue_new 拦截敏感目录、展开 external_runs 外置路径，且 _op_job_log 放行 data_root/runs/。"""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            dr = d / "work"
+            dr.mkdir()
+            repo = d / "repo"
+            repo.mkdir()
+            ag = LA.LabmonAgent(["http://127.0.0.1:1"], "ag-mac", "lma_test", data_root=str(dr), worker_home=str(dr / "labmon"))
+            ag.ensure_bundle = lambda *_a, **_kw: (True, "ok")
+
+            # 1. 敏感目录被拒（即使不传 data_root 强拦）
+            r_bad = ag._op_queue_new({"root": "/etc", "jobs": "q.txt", "jobs_text": "", "env_text": ""})
+            self.assertFalse(r_bad["ok"])
+            self.assertEqual(r_bad["data"]["code"], 400)
+
+            # 2. external_runs 展开写入绝对路径
+            r_new = ag._op_queue_new({
+                "root": str(repo),
+                "jobs": "q.txt",
+                "jobs_text": "j1 | echo ok\n",
+                "env_text": "QUEUE_STATE=placeholder\nQUEUE_LOGS=placeholder\n",
+                "external_runs": {
+                    "data_root": str(dr),
+                    "project": "pa",
+                    "slug": "q_123456",
+                    "fallback_env_text": "QUEUE_STATE=results/_queue_q\nQUEUE_LOGS=results/_logs_q\n",
+                    "fallback_state": "results/_queue_q",
+                    "fallback_logs": "results/_logs_q",
+                },
+            })
+            self.assertTrue(r_new["ok"], r_new)
+            exp_logs = str(dr / "runs" / "pa" / "q_123456" / "logs")
+            self.assertEqual(r_new["data"]["queue_logs"], exp_logs)
+            Path(exp_logs).mkdir(parents=True, exist_ok=True)
+            (Path(exp_logs) / "j1.log").write_text("agent log ok\n", encoding="utf-8")
+
+            # 3. _op_job_log 放行外置 logs 目录
+            r_log = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1"})
+            self.assertTrue(r_log["ok"], r_log)
+            self.assertEqual(r_log["data"]["lines"], ["agent log ok"])
+
+            # 4. 篡改 QUEUE_LOGS 到 data_root/runs 之外时 403 拒绝
+            evil = d / "evil"
+            evil.mkdir()
+            (evil / "j1.log").write_text("nope\n", encoding="utf-8")
+            (repo / "q.env").write_text(f"QUEUE_STATE={dr}/runs/pa/q_123456/state\nQUEUE_LOGS={evil}\n", encoding="utf-8")
+            r_deny = ag._op_job_log({"root": str(repo), "jobs": "q.txt", "job": "j1"})
+            self.assertFalse(r_deny["ok"])
+            self.assertEqual(r_deny["data"]["code"], 403)
+
 
 if __name__ == "__main__":
     unittest.main()

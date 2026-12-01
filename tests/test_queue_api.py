@@ -725,6 +725,91 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(evs[0]["par"], 3)
         self.assertEqual(evs[0]["env_from"], "h1:q1.txt")
 
+    def test_standalone_allow_outside_root_externalizes_runs_and_reads_logs(self):
+        """#422：独立主机开 allow_outside_root 时，原地目录 queue new 外置 QUEUE_STATE/QUEUE_LOGS 到 data_root/runs/，且 queue logs 放行外置目录。"""
+        amy = self._ident("amy", "user")
+        dr = self.base / "mac_work"
+        (dr / "projects" / "pa").mkdir(parents=True)
+        repo_a = self.base / "repo_a"
+        repo_b = self.base / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        # 在 hosts.toml 中增加一台开启 allow_outside_root 的独立主机（本机直连 ssh="" 供 _run_remote 本地执行）
+        with open(self.hosts_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                f'\n[[hosts]]\nid = "mac1"\nplatform_kind = "none"\nstandalone = true\n'
+                f'owner = "amy"\nusers = ["amy"]\ndata_root = "{dr}"\nallow_outside_root = true\n'
+                f'python = "{sys.executable}"\n'
+            )
+
+        def ok_worker(sub, hid, rest, **kw):
+            return {"rc": 0, "out": "added\n", "err": ""}
+
+        # 1. 原地源码仓 repo_a 建清单：QUEUE_STATE/QUEUE_LOGS 外置到 <data_root>/runs/pa/<slug>/{state,logs}
+        r_a = QCTL.new_queue(amy, "pa", "mac1", "train.txt", root=str(repo_a), snap=self.snap, worker_fn=ok_worker)
+        self.assertTrue(r_a["queue_state"].startswith(f"{dr}/runs/pa/train_"))
+        self.assertTrue(r_a["queue_state"].endswith("/state"))
+        self.assertTrue(r_a["queue_logs"].startswith(f"{dr}/runs/pa/train_"))
+        self.assertTrue(r_a["queue_logs"].endswith("/logs"))
+        env_a = (repo_a / "train.env").read_text(encoding="utf-8")
+        self.assertIn(f"QUEUE_STATE={r_a['queue_state']}\n", env_a)
+        self.assertIn(f"QUEUE_LOGS={r_a['queue_logs']}\n", env_a)
+        self.assertFalse((repo_a / "results").exists())
+
+        # 2. 同项目另一原地目录 repo_b 建同名 train.txt：slug 不同，状态目录互不冲突
+        r_b = QCTL.new_queue(amy, "pa", "mac1", "train.txt", root=str(repo_b), snap=self.snap, worker_fn=ok_worker)
+        self.assertNotEqual(r_a["queue_state"], r_b["queue_state"])
+        self.assertNotEqual(r_a["queue_logs"], r_b["queue_logs"])
+
+        # 3. 位于 <data_root>/projects/pa 内的目录不外置，仍用相对路径 results/_queue_...
+        r_in = QCTL.new_queue(amy, "pa", "mac1", "in_proj.txt", root=str(dr / "projects" / "pa"), snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(r_in["queue_state"], "results/_queue_in_proj")
+        self.assertEqual(r_in["queue_logs"], "results/_logs_in_proj")
+
+        # 4. read_job_log 放行外置 <data_root>/runs/ 目录下的任务日志，拦截任意越界目录
+        (repo_a / "train.txt").write_text("exp1 | echo hi\n", encoding="utf-8")
+        Path(r_a["queue_logs"]).mkdir(parents=True, exist_ok=True)
+        (Path(r_a["queue_logs"]) / "exp1.log").write_text("epoch 1 ok\n", encoding="utf-8")
+        snap_mac = {
+            **self.snap,
+            "regs": self.snap["regs"] + [{
+                "host": "mac1", "home": str(dr / "labmon"), "standalone": True,
+                "queues": [{"project": "pa", "root": str(repo_a), "jobs": "train.txt"}],
+            }],
+        }
+        log_res = QCTL.read_job_log(amy, "pa", "mac1", "train.txt", "exp1", root=str(repo_a), snap=snap_mac)
+        self.assertEqual(log_res["lines"], ["epoch 1 ok"])
+
+        # 把 QUEUE_LOGS 篡改到非 runs/ 且非 root 的目录：403 拒绝
+        evil_dir = self.base / "evil_logs"
+        evil_dir.mkdir()
+        (evil_dir / "exp1.log").write_text("secret\n", encoding="utf-8")
+        (repo_a / "train.env").write_text(f"QUEUE_STATE={r_a['queue_state']}\nQUEUE_LOGS={evil_dir}\n", encoding="utf-8")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.read_job_log(amy, "pa", "mac1", "train.txt", "exp1", root=str(repo_a), snap=snap_mac)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 5. 即使开 allow_outside_root，敏感系统目录仍被 400 拒绝
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(amy, "pa", "mac1", "bad.txt", root="/etc", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 6. data_root 以 ~ 开头时，远端展开并写入真实绝对路径（不留未展开的 ~）
+        fake_home = self.base / "fake_home"
+        fake_home.mkdir()
+        repo_c = self.base / "repo_c"
+        repo_c.mkdir()
+        with open(self.hosts_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                f'\n[[hosts]]\nid = "mac2"\nplatform_kind = "none"\nstandalone = true\n'
+                f'owner = "amy"\nusers = ["amy"]\ndata_root = "~/labmon_work"\nallow_outside_root = true\n'
+                f'python = "{sys.executable}"\n'
+            )
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            r_c = QCTL.new_queue(amy, "pa", "mac2", "tilde.txt", root=str(repo_c), snap=self.snap, worker_fn=ok_worker)
+        self.assertTrue(r_c["queue_state"].startswith(str(fake_home / "labmon_work" / "runs" / "pa" / "tilde_")))
+        self.assertNotIn("~", (repo_c / "tilde.env").read_text(encoding="utf-8"))
+
     def test_pool_user_root_prefix_fence(self):
         """共有池可选 user_root_prefix 围栏：普通用户越界 403，合法目录放行，管理员不受限。"""
         # 用非回环 ssh 字符串测试 config.pools() 校验，再通过 pool_cfg 直接测围栏函数
