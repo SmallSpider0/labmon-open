@@ -120,38 +120,114 @@ def _write_atomic(path: str, text: str, mode: Optional[int] = None) -> None:
     os.replace(tmp, path)
 
 
+_OSUTIL_MOD_CACHE: Dict[str, Any] = {}
+
+
+def _load_worker_osutil(worker_home: Optional[str] = None):
+    """优先复用唯一共享模块 worker/osutil.py（已部署到 worker_home 或与本文件同目录），保证跨平台文件锁与 worker 同一实现。"""
+    import importlib.util
+    import types
+    cands = []
+    if worker_home:
+        cands.append(os.path.join(worker_home, "worker"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker"))
+    for wdir in cands:
+        op = os.path.join(wdir, "osutil.py")
+        pp = os.path.join(wdir, "pure.py")
+        if not (os.path.isfile(op) and os.path.isfile(pp)):
+            continue
+        try:
+            st_o, st_p = os.stat(op), os.stat(pp)
+            key = "%s:%d:%d:%d:%d" % (wdir, st_o.st_mtime_ns, st_o.st_size, st_p.st_mtime_ns, st_p.st_size)
+            cached = _OSUTIL_MOD_CACHE.get(key)
+            if cached is not None:
+                return cached
+            pkg_name = "_labmon_agent_worker"
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [wdir]
+            sys.modules[pkg_name] = pkg
+            sp_pure = importlib.util.spec_from_file_location(pkg_name + ".pure", pp)
+            if not (sp_pure and sp_pure.loader):
+                continue
+            m_pure = importlib.util.module_from_spec(sp_pure)
+            sys.modules[pkg_name + ".pure"] = m_pure
+            sp_pure.loader.exec_module(m_pure)
+            sp_os = importlib.util.spec_from_file_location(pkg_name + ".osutil", op)
+            if not (sp_os and sp_os.loader):
+                continue
+            m_os = importlib.util.module_from_spec(sp_os)
+            sys.modules[pkg_name + ".osutil"] = m_os
+            sp_os.loader.exec_module(m_os)
+            _OSUTIL_MOD_CACHE.clear()
+            _OSUTIL_MOD_CACHE[key] = m_os
+            return m_os
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 class _FileLock:
-    """跨平台轻量文件锁（POSIX fcntl.flock，无 fcntl 时退化进程内锁）。"""
+    """跨进程文件锁：复用唯一 worker.osutil.lock_file/unlock_file（POSIX fcntl.flock、Windows Win32 LockFileEx），
+    保证与独立 worker 进程（worker.common.flock）锁住同一个 .lock 文件且永不退化为假进程内锁。"""
 
-    _MEM_LOCK = threading.Lock()
-
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, worker_home: Optional[str] = None) -> None:
         self._path = path
+        self._worker_home = worker_home
         self._fh = None
+        self._osutil = None
+        self._tok = None
+        self._msvcrt = None
 
     def __enter__(self):
         parent = os.path.dirname(self._path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        if fcntl is not None:
-            self._fh = open(self._path, "w")
-            try:
+        # 与 worker/common.py 的 flock() 同口径使用 "a+"，避免截断或触发 Windows 并发写共享冲突
+        self._fh = open(self._path, "a+")
+        try:
+            osutil = _load_worker_osutil(self._worker_home)
+            if osutil is not None:
+                self._osutil = osutil
+                self._tok = osutil.lock_file(self._fh)
+            elif fcntl is not None:
                 fcntl.flock(self._fh, fcntl.LOCK_EX)
-            except OSError:
-                pass
-        else:
-            self._MEM_LOCK.acquire()
-        return self
-
-    def __exit__(self, *exc):
-        if self._fh is not None:
+            else:
+                try:
+                    import msvcrt as _msvcrt
+                except ImportError as e:
+                    raise OSError("当前环境缺少 worker.osutil、fcntl 与 msvcrt 跨进程文件锁实现") from e
+                self._fh.seek(0)
+                _msvcrt.locking(self._fh.fileno(), getattr(_msvcrt, "LK_LOCK", 1), 1)
+                self._msvcrt = _msvcrt
+        except BaseException:
             try:
                 self._fh.close()
             except OSError:
                 pass
             self._fh = None
-        else:
-            self._MEM_LOCK.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            try:
+                if self._osutil is not None and self._tok is not None:
+                    self._osutil.unlock_file(self._tok)
+                elif self._msvcrt is not None:
+                    try:
+                        self._fh.seek(0)
+                        self._msvcrt.locking(self._fh.fileno(), getattr(self._msvcrt, "LK_UNLCK", 0), 1)
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
+                self._osutil = None
+                self._tok = None
+                self._msvcrt = None
 
 
 # ---------------- 队列纯 Python 逻辑（与 queuectl.py / worker/pure.py 同口径） ----------------
@@ -909,6 +985,12 @@ class LabmonAgent:
                 continue
         return out
 
+    def _file_lock(self, path: str) -> _FileLock:
+        """获取与本机 worker 共用的跨进程文件锁（复用 worker_home/worker/osutil.py）。"""
+        if not os.path.isfile(os.path.join(self.worker_home, "worker", "osutil.py")):
+            self.ensure_bundle()
+        return _FileLock(path, worker_home=self.worker_home)
+
     def _run_probe_spec(self, spec: dict) -> Optional[dict]:
         """复用本机同步的 probe.py 执行只读探针采集（shell=False）。"""
         ppath = os.path.join(self.worker_home, "probe.py")
@@ -922,10 +1004,13 @@ class LabmonAgent:
             sp["worker_status"] = _expand(sp["worker_status"])
         sp["mounts"] = [_expand(m) for m in (sp.get("mounts") or [])]
         arg = base64.b64encode(json.dumps(sp, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        penv = self._clean_child_env()
+        penv["PYTHONIOENCODING"] = "utf-8"
         try:
             r = subprocess.run(
                 [self._effective_python(), ppath, arg],
-                capture_output=True, text=True, env=self._clean_child_env(), timeout=60, shell=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                env=penv, timeout=60, shell=False,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -1286,7 +1371,7 @@ class LabmonAgent:
         norm_name = re.sub(r"([_-](s|seed|rep)\d+)+$", "", raw_name) if raw_name else None
         if not proj:
             return {"ok": False, "rc": 2, "error": "缺少 project"}
-        with _FileLock(fp + ".lock"):
+        with self._file_lock(fp + ".lock"):
             rules = []
             if os.path.exists(fp):
                 try:
@@ -1341,7 +1426,7 @@ class LabmonAgent:
         if p.get("borrow_only"):
             n = 0
             if os.path.exists(ovr):
-                with _FileLock(ovr + ".lock"):
+                with self._file_lock(ovr + ".lock"):
                     try:
                         with open(ovr, "r", encoding="utf-8") as fh:
                             cur = json.loads(fh.read().strip() or "[]")
@@ -1360,7 +1445,7 @@ class LabmonAgent:
         if isinstance(cq, dict):
             qd = os.path.join(hd, "queues")
             if os.path.isdir(qd):
-                with _FileLock(os.path.join(wh, "reg.lock")):
+                with self._file_lock(os.path.join(wh, "reg.lock")):
                     keep_s = set(cq["keep"]) if cq.get("keep") is not None else None
                     drop_s = set(cq["drop"]) if cq.get("drop") else None
                     since = cq.get("since")
@@ -1497,7 +1582,7 @@ class LabmonAgent:
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
             st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -1536,7 +1621,7 @@ class LabmonAgent:
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
             st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -1563,7 +1648,7 @@ class LabmonAgent:
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
             st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -1643,7 +1728,7 @@ class LabmonAgent:
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "源清单文件不存在：%s" % (jp or jobs)}}
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
             st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -1681,7 +1766,7 @@ class LabmonAgent:
         jp = _safe_join(root, jobs)
         if not jp or not os.path.isfile(jp):
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 404, "error": "清单文件不存在：%s" % (jp or jobs)}}
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
             m = PAR_RE.search(txt or "")
@@ -1729,7 +1814,7 @@ class LabmonAgent:
         parent = os.path.dirname(jp)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with _FileLock(jp + ".lock"):
+        with self._file_lock(jp + ".lock"):
             if os.path.exists(jp):
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 409, "error": "清单文件已存在，禁止覆盖：%s" % jp}}
             if os.path.exists(ep):
@@ -1755,7 +1840,7 @@ class LabmonAgent:
         hdir = os.path.join(wh, "hosts", self.host_id)
         os.makedirs(hdir, exist_ok=True)
         kp = os.path.join(hdir, "kills.json")
-        with _FileLock(kp + ".lock"):
+        with self._file_lock(kp + ".lock"):
             cur = []
             if os.path.exists(kp):
                 try:

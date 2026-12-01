@@ -1223,6 +1223,76 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         finally:
             os.environ.pop("LABMON_AGENT_TOKEN", None)
 
+    def test_probe_py_runs_without_posix_uname_statvfs_getloadavg(self):
+        """P1 回归：原生 Windows 缺少 os.uname / os.statvfs / os.getloadavg 时，probe.py 正常采集挂载点、队列与检查。"""
+        import base64
+        import subprocess
+        import sys
+        qdir = self.work_dir / "win_proj"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "q.txt").write_text("j1|echo ok est_min=5\n", encoding="utf-8")
+        spec = {
+            "host": "win-node",
+            "mounts": [str(self.work_dir)],
+            "checks": [{"id": "c1", "cmd": "echo win_ok"}],
+            "queues": [{"id": "q1", "type": "gpu_queue", "root": str(qdir), "jobs": "q.txt"}],
+        }
+        arg = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+        probe_path = Path(LA.__file__).resolve().parent / "probe.py"
+        # 在隔离 Python 子进程中删去 POSIX 专属 API 模拟原生 Windows 执行 probe.py（模拟 Windows 的 shutil.disk_usage）
+        runner = (
+            "import os, runpy, shutil, sys\n"
+            "_real_du = shutil.disk_usage(sys.argv[3])\n"
+            "shutil.disk_usage = lambda _p: _real_du\n"
+            "for attr in ('uname', 'statvfs', 'getloadavg'):\n"
+            "    if hasattr(os, attr): delattr(os, attr)\n"
+            "p = sys.argv[1]\n"
+            "sys.argv = [p, sys.argv[2]]\n"
+            "runpy.run_path(p, run_name='__main__')\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-c", runner, str(probe_path), arg, str(self.work_dir)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(r.returncode, 0, f"Windows 模拟下 probe.py 失败：stderr={r.stderr}")
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(out.get("host"))
+        self.assertEqual(out.get("loadavg"), [])
+        self.assertIn(str(self.work_dir), out.get("mounts") or {})
+        self.assertGreater(out["mounts"][str(self.work_dir)]["total"], 0)
+        self.assertEqual([j["name"] for j in out["queues"]["q1"]["jobs"]], ["j1"])
+        self.assertEqual(out["checks"][0]["state"], "ok")
+
+    def test_agent_file_lock_reuses_worker_osutil_when_no_fcntl(self):
+        """P1 回归：无 fcntl 时 _FileLock 必须复用唯一 worker.osutil.lock_file/unlock_file，与独立 worker 跨进程互斥。"""
+        from unittest import mock
+        # 先验证 _load_worker_osutil 能从仓库同级 worker/ 加载真实模块
+        osutil = LA._load_worker_osutil(None)
+        self.assertIsNotNone(osutil)
+        self.assertTrue(callable(osutil.lock_file))
+        self.assertTrue(callable(osutil.unlock_file))
+
+        calls = []
+
+        class _FakeOsUtil:
+            @staticmethod
+            def lock_file(fh):
+                calls.append(("lock", fh.name, fh.mode))
+                return ("win32_tok", fh.name)
+
+            @staticmethod
+            def unlock_file(tok):
+                calls.append(("unlock", tok))
+
+        lock_path = str(self.work_dir / "kills.json.lock")
+        with mock.patch.object(LA, "fcntl", None), mock.patch.object(LA, "_load_worker_osutil", return_value=_FakeOsUtil):
+            with LA._FileLock(lock_path, worker_home=str(self.wh_dir)):
+                self.assertEqual(calls, [("lock", lock_path, "a+")])
+        self.assertEqual(calls, [
+            ("lock", lock_path, "a+"),
+            ("unlock", ("win32_tok", lock_path)),
+        ])
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""
