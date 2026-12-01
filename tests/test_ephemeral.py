@@ -1802,6 +1802,72 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertAlmostEqual(dboss["total_gpu_hours"], 3.5, delta=0.05)
         self.assertIn("colab-l4-b", {x["host_id"] for x in dboss["instances"]})
 
+    def test_cpu_only_zero_gpu_hours_concurrent_cu_union_and_dst_boundary(self):
+        """Codex P2 回归：纯 CPU 保留 0 GPU 卡时、同实例并发任务按并集计 CU 不重复计费、跨夏令时自然日边界准确。"""
+        now = time.time()
+        # 1) 纯 CPU 任务（gpus=[]，运行时长 1 小时，速率 0.5 CU/hr）：任务数=1，GPU 卡时=0，CU=0.5
+        body_cpu = _sample_payload(
+            host_id="colab-cpu-1", label="Colab CPU", instance_id="inst-cpu",
+            project="proj-a", client_t=now, closing=True,
+            jobs=[{"id": "cpu_job", "status": "done", "gpus": [], "start_ts": now - 3600, "end_ts": now, "rc": 0}],
+        )
+        body_cpu["gpus"] = []
+        body_cpu["accel"] = "CPU"
+        body_cpu["cu_rate"] = 0.5
+        EP.push(body_cpu, who="amy", t=now)
+
+        # 2) 同实例两个时间重叠的 1 小时任务（速率 1.96 CU/hr）：CU 应按 1h 并集估算 1.96，而非 3.92
+        body_ov = _sample_payload(
+            host_id="colab-t4-ov", label="Colab T4 OV", instance_id="inst-ov",
+            project="proj-a", client_t=now, closing=True,
+            jobs=[
+                {"id": "ov_1", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0},
+                {"id": "ov_2", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0},
+            ],
+        )
+        body_ov["accel"] = "T4"
+        body_ov["cu_rate"] = 1.96
+        EP.push(body_ov, who="amy", t=now)
+
+        code, res = self._get("/api/ephemeral/usage?days=7", token=self.amy_tok)
+        self.assertEqual(code, 200)
+        by_id = {x["host_id"]: x for x in res["instances"]}
+        self.assertEqual(by_id["colab-cpu-1"]["gpu_hours"], 0.0)
+        self.assertEqual(by_id["colab-cpu-1"]["jobs_done"], 1)
+        self.assertAlmostEqual(by_id["colab-cpu-1"]["cu"], 0.5, delta=0.02)
+        self.assertEqual(by_id["colab-t4-ov"]["jobs_done"], 2)
+        self.assertAlmostEqual(by_id["colab-t4-ov"]["cu"], 1.96, delta=0.05)
+
+        # 3) 跨夏令时切换（America/New_York 2026-11-01 回拨 1 小时）：10-31 当地 00:10–00:40 必须落在 2026-10-31
+        old_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "America/New_York"
+            if hasattr(time, "tzset"):
+                time.tzset()
+            import datetime as _dt
+            t_now = _dt.datetime(2026, 11, 2, 12, 0, 0).timestamp()
+            t_s = _dt.datetime(2026, 10, 31, 0, 10, 0).timestamp()
+            t_e = _dt.datetime(2026, 10, 31, 0, 40, 0).timestamp()
+            ST.append_row(
+                ST.usage_file("colab-dst"),
+                {"t": round(t_e), "s": round(t_s), "n": "dst_job", "p": "proj-a",
+                 "root": "ephemeral/colab-dst", "queue": EP.EPHEMERAL_QUEUE,
+                 "g": ["g0"], "gi": [0], "st": "done", "wait": 0.0, "ngpu": 1, "accel": "T4", "cu_rate": 2.0},
+                O.USAGE_KEEP_S, t_now,
+            )
+            ident = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+            dst_res = EP.usage_summary(ident, days=7, now=t_now)
+            day_map = {d["date"]: d for d in dst_res["daily"]}
+            self.assertAlmostEqual(day_map["2026-10-31"]["gpu_hours"], 0.5, delta=0.02)
+            self.assertEqual(day_map["2026-10-30"]["gpu_hours"], 0.0)
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            if hasattr(time, "tzset"):
+                time.tzset()
+
 
 if __name__ == "__main__":
     unittest.main()

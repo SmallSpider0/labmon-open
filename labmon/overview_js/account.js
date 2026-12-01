@@ -128,14 +128,11 @@ async function accAct(act, d = {}) {
   }
   if (act === "colab-days") {
     const days = Number(d.days) === 30 ? 30 : 7;
-    if (ACC.colabUsageDays !== days || ACC.colabUsageAt !== days) {
-      ACC.colabUsageDays = days;
-      ACC.colabUsageAt = null;
-      ACC.colabUsageErr = null;
-      if (LIVE && ME) colabUsageLoad(days);
-      return render(false);
-    }
-    return;
+    ACC.colabUsageDays = days;
+    ACC.colabUsageAt = null;
+    ACC.colabUsageErr = null;
+    if (LIVE && ME) colabUsageLoad(days);
+    return render(false);
   }
   if (act === "colab-usage-reload") {
     ACC.colabUsageAt = null;
@@ -531,9 +528,11 @@ function colabSummaryParts(M) {
     ].filter(Boolean),
   };
 }
+const COLAB_USAGE_TTL_MS = 30000;
 async function colabUsageLoad(days = 7) {
   const d = Number(days) === 30 ? 30 : 7;
   const seq = ++ACC.colabUsageReq;
+  const gen = D.generated || 0;
   ACC.colabUsageLoad = true;
   ACC.colabUsageErr = null;
   try {
@@ -542,11 +541,11 @@ async function colabUsageLoad(days = 7) {
     if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     if (seq !== ACC.colabUsageReq) return;
     ACC.colabUsage = j;
-    ACC.colabUsageAt = d;
+    ACC.colabUsageAt = {days: d, ts: Date.now(), gen};
     ACC.colabUsageErr = null;
   } catch (e) {
     if (seq !== ACC.colabUsageReq) return;
-    ACC.colabUsageAt = d;
+    ACC.colabUsageAt = {days: d, ts: Date.now(), gen};
     ACC.colabUsageErr = "读取近期用量失败：" + (e.message || e);
   }
   ACC.colabUsageLoad = false;
@@ -597,7 +596,11 @@ function colabUsageChart(daily, days) {
 }
 function colabUsageSec() {
   const days = ACC.colabUsageDays === 30 ? 30 : 7;
-  if (LIVE && ME && !ACC.colabUsageLoad && ACC.colabUsageAt !== days) colabUsageLoad(days);
+  const at = ACC.colabUsageAt;
+  const stale = !at || at.days !== days
+    || (D.generated && at.gen !== D.generated)
+    || (Date.now() - at.ts >= COLAB_USAGE_TTL_MS);
+  if (LIVE && ME && !ACC.colabUsageLoad && stale) colabUsageLoad(days);
   const U = (ACC.colabUsage && Number(ACC.colabUsage.days) === days)
     ? ACC.colabUsage
     : (!LIVE && D.ephemeral_usage ? D.ephemeral_usage : null);

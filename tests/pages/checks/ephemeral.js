@@ -259,6 +259,11 @@ module.exports = function register(ctx) {
     ok(!drwHtml.includes("google-colab-cli 无头接入"), "抽屉内不应再显示无头 CLI 接入命令块");
     has(drwHtml, "近期使用情况"); has(drwHtml, 'class="colab-usage-svg"');
     has(drwHtml, 'data-ephstop="open"'); has(drwHtml, 'data-ephclean="open"');
+    // 保持抽屉打开时，快照更新（D.generated 变化）应自动刷新近期用量（Codex P2 回归）
+    const usageCallsBefore = calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length;
+    run(C, "D.generated += 15; render(false);");
+    await new Promise(r => setTimeout(r, 0));
+    ok(calls.filter(([u]) => u === "api/ephemeral/usage?days=7").length > usageCallsBefore, "快照更新后保持打开的抽屉应自动刷新近期用量");
     // 抽屉内切换开关：即时同步 D.my_colab 并隐藏背景总览 .colab-bar，抽屉保持打开
     await run(C, 'accAct("colab-toggle")');
     ok(!run(C, "D.my_colab"), "抽屉关闭总览摘要后应立即清除 D.my_colab");
