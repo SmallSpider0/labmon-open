@@ -851,5 +851,16 @@ module.exports = function register(ctx) {
     clean(topE, "空范围顶栏"); clean(rcE, "空范围资源卡");
     has(topE, "暂无可用主机", "空范围顶栏应显示「暂无可用主机」");
     has(rcE, "当前可用算力范围内暂无活跃主机。", "空范围资源卡应显示空态提示");
+    // 范围外主机已从 D.hosts 移除，但其已完成的历史车道仍保留在 D.lanes 且任务无显式 host：时间线应通过 lane.host 保留入口，点「全部」可见
+    const SH = pjCtx({
+      ...PJ,
+      hosts: [PJ.hosts[0]],
+      lanes: [{id: "old/jobs.txt", label: "车道 1", host: "srv-removed", type: "gpu_queue", total: 1, done: 1, failed: 0, unfinished: 0}],
+      jobs: [{id: "done_job", lane: "old/jobs.txt", status: "done", start_ts: NOW - 1800, end_ts: NOW - 600}],
+    }, {events: {}, occ: {}, colors: {}});
+    run(SH, 'LS.set("tlall", true); drawTimeline()');
+    const tlRemoved = el(SH, "tlbox").innerHTML;
+    has(tlRemoved, ">srv-removed</text>", "已从 D.hosts 移除但保留历史车道的主机应在时间线中可见");
+    has(tlRemoved, "done_job", "历史车道已完成任务应在时间线中可见");
   });
 };

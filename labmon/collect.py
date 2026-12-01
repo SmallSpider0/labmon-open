@@ -530,7 +530,7 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     # 算力池里这个项目待放的清单为什么还没放、从何时起等（全局快照 pool.lists）：池车道的等待原因与 pool_wait 告警用
     snap["pool"] = {k: v for k, v in ((glob_snap.get("pool") or {}).get("lists") or {}).items() if v.get("project") == cfg["id"]}
     ratios, quiet = _lanes(cfg, snap, state, raw_by_host, t)
-    _prune_out_of_scope_hosts(snap)
+    _prune_out_of_scope_hosts(snap, cfg["id"], glob_snap)
     _sync_returned_done(cfg, raw_by_host, sd, t)
     _groups(cfg, snap, state, ratios)
     _host_alerts(cfg, snap, state, hist, glob_snap, t)
@@ -831,14 +831,19 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float) -> t
     return work["ratios"], quiet
 
 
-def _prune_out_of_scope_hosts(snap: dict) -> None:
-    """仅在范围外主机仍有未完成车道、跨机在跑/排队任务、或在用主机因探针失败未读到车道状态（missing 且非 returned）时保留在 snap['hosts'] 中，
+def _prune_out_of_scope_hosts(snap: dict, pid: str | None = None, glob_snap: dict | None = None) -> None:
+    """仅在范围外主机仍有未完成车道、跨机在跑/排队任务、全局 worker 状态中的本项目运行中任务（含单元申请 slot），
+    或在用主机因探针失败未读到车道状态（missing 且非 returned）时保留在 snap['hosts'] 中，
     彻底清除已确认无活跃任务的历史僵尸主机（#417）。"""
     active_job_hosts = {
         ln["host"] for ln in snap["lanes"]
         if ln.get("host") and (ln.get("unfinished") or (ln.get("missing") and not ln.get("returned")))
     }
     active_job_hosts |= {j["host"] for j in snap["jobs"] if j.get("host") and j.get("status") in ("running", "queued")}
+    if pid and glob_snap:
+        for e in glob_snap.get("hosts") or []:
+            if e.get("id") and any(j.get("project") == pid for j in (e.get("status") or {}).get("running") or []):
+                active_job_hosts.add(str(e["id"]))
     drop = {h["id"] for h in snap["hosts"]
             if h.get("out_of_scope") and not h.get("pool") and not h.get("ephemeral") and h["id"] not in active_job_hosts}
     if not drop:

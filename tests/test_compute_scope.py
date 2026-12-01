@@ -630,6 +630,22 @@ borrow_for = ["p2"]
         self.assertIn("srv-a", by_away)
         self.assertTrue(by_away["srv-a"].get("out_of_scope"))
 
+        # 4d. 范围外主机 srv-a 上无队列车道但有单元申请（kind="slot"）在跑：须保留在 snap["hosts"] 并标 out_of_scope=True
+        save_json(state_dir() / "snapshot.json", {
+            "generated": now + 340,
+            "hosts": [{"id": "srv-a", "worker_up": True, "status": {"running": [{"project": "p1", "kind": "slot", "name": "slot-1"}]}}],
+            "regs": [],
+        })
+        rl_f0 = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
+        if rl_f0.exists():
+            rl_f0.unlink()
+        with mock.patch.object(CO, "run_probe", side_effect=_fake_probe), \
+                mock.patch.object(AG, "probe_for_project", return_value=(dict(ok_probe), None)):
+            snap_slot = CO.collect(PJ.load_cfg("p1"), out_dir=PJ.out_dir("p1"), use_ssh=True)
+        by_slot = {h["id"]: h for h in snap_slot["hosts"]}
+        self.assertIn("srv-a", by_slot)
+        self.assertTrue(by_slot["srv-a"].get("out_of_scope"))
+
         # 5. 清空可用算力范围（compute=[]）且无活跃静态任务时，临时主机仍正常展示且不标 out_of_scope
         PJ.set_compute("p1", [], "amy", who=self.amy_id)
         rl_f = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"

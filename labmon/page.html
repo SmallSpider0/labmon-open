@@ -854,7 +854,11 @@ function drawTimeline() {
   const showAll = LS.get("tlall", false), rows = [], used = new Set();
   const foldDone = D.lanes.some(l => !l.done_lane && l.unfinished) || D.lanes.filter(l => l.done_lane).length > 6;   // 有未完成车道或已跑完超过 6 条时默认折起已跑完的无编号车道（#164）
   let hidden = 0, hiddenDone = 0;
-  const att = D.attempts || [], extra = [...new Set([...D.jobs, ...att].map(j => j.host).filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
+  const att = D.attempts || [], extra = [...new Set([
+    ...D.lanes.filter(l => !l.pool).map(l => l.host),
+    ...D.jobs.map(j => j.host),
+    ...att.map(j => j.host),
+  ].filter(id => id && !D.hosts.some(h => h.id === id)))].map(hostOf);
   const allShown = [...D.hosts.filter(h => !h.pool), ...extra].map(h => {
     const lanes = D.lanes.filter(l => l.host === h.id && !l.missing), ran = (l, hid) => att.some(x => x.lane === l.id && (x.host || l.host) === hid && win(x.t0, x.t1));
     const vis = [];
