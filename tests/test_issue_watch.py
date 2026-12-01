@@ -348,6 +348,44 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["report_id"], rid)
 
+    def test_add_allows_state_revert_after_intermediate_decision(self):
+        """A→B→A 裁决回转且沿用原摘要时必须追加落账，仅对同一来源最新记录做幂等去重。"""
+        rid = "R-" + "c" * 32
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "ACCEPT_AUTO", "--issue", "385", "--summary", "已补复现并确认 bug",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        # 撤回为 NEED_INFO 并沿用原摘要：应追加新行而非命中历史 A 跳过
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已记录", out)
+
+        rc, out, _ = self._run_cli(["triage", "list", "--limit", "1", "--json"])
+        self.assertEqual(rc, 0)
+        latest = json.loads(out)
+        self.assertEqual(len(latest), 1)
+        self.assertEqual(latest[0]["decision"], "NEED_INFO")
+
+        # 紧接着再提交一次完全相同的最新裁决，才幂等跳过
+        self.t += 60
+        rc, out, _ = self._run_cli([
+            "triage", "add", "--report", rid, "--decision", "NEED_INFO", "--summary", "缺少复现步骤",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("已存在相同分诊记录", out)
+
     def test_triage_validation_errors(self):
         bad_argvs = [
             # 缺少 --report / --ext-issue

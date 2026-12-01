@@ -199,6 +199,10 @@ def _parse_issue_num(raw: str) -> int:
     return int(s)
 
 
+def _triage_source(row: dict) -> tuple:
+    return (row.get("report_id") or "", row.get("ext_issue"))
+
+
 def _triage_key(row: dict) -> tuple:
     return (
         row.get("report_id") or "",
@@ -242,10 +246,13 @@ def triage_add(
         "issue": issue,
         "summary": summary,
     }
+    src = _triage_source(row)
     key = _triage_key(row)
-    for existing in load_rows(path):
-        if _triage_key(existing) == key:
-            return existing, False
+    for existing in reversed(load_rows(path)):
+        if _triage_source(existing) == src:
+            if _triage_key(existing) == key:
+                return existing, False
+            break
     append_row(path, row)
     return row, True
 
