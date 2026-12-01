@@ -1377,6 +1377,65 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertEqual(reg["root"], "C:/Users/alice/work/projects/proj-a")
         self.assertEqual(reg["jobs"], "jobs/q1.txt")
 
+    def test_worker_cmd_overrides_inherited_labmon_home_and_enforces_utf8(self):
+        """P1 回归：父进程继承外部 LABMON_HOME 与非 UTF-8 PYTHONIOENCODING=cp1252 时，worker 子进程仍用 Agent 目录且 UTF-8 输出中文正常。"""
+        other_home = self.tmp / "inherited_other_home"
+        other_home.mkdir(parents=True, exist_ok=True)
+        old_lh = os.environ.get("LABMON_HOME")
+        old_io = os.environ.get("PYTHONIOENCODING")
+        os.environ["LABMON_HOME"] = str(other_home)
+        os.environ["PYTHONIOENCODING"] = "cp1252"
+        try:
+            ok, msg = self.agent.ensure_bundle(force=True)
+            self.assertTrue(ok, msg)
+            # 1. worker_cmd limit 必须把 limits.json 写入 Agent 自己的 worker_home，而不是继承来的 other_home
+            r_lim = self.agent._op_worker_cmd({"sub": "limit", "args": ["tagA", "2"]})
+            self.assertTrue(r_lim.get("ok"), r_lim)
+            self.assertTrue((self.wh_dir / "hosts" / "ag-node" / "limits.json").is_file(), "limits.json 应写入 Agent 自己的 worker_home")
+            self.assertFalse((other_home / "hosts" / "ag-node" / "limits.json").exists(), "不应写入外部继承的 LABMON_HOME")
+            # 2. worker_cmd ls 输出中文，在父进程 PYTHONIOENCODING=cp1252 下也不得报 UnicodeEncodeError
+            r_ls = self.agent._op_worker_cmd({"sub": "ls"})
+            self.assertEqual(r_ls.get("rc"), 0, r_ls)
+            self.assertIn("worker", r_ls.get("out") or "")
+        finally:
+            if old_lh is None:
+                os.environ.pop("LABMON_HOME", None)
+            else:
+                os.environ["LABMON_HOME"] = old_lh
+            if old_io is None:
+                os.environ.pop("PYTHONIOENCODING", None)
+            else:
+                os.environ["PYTHONIOENCODING"] = old_io
+
+    def test_agent_dotenv_reuses_worker_parse_dotenv_for_export_and_spaces(self):
+        """P1 回归：.env 使用 export 与带空格引号路径时，Agent 复用 worker.osutil.parse_dotenv 正确识别已完成任务与日志目录。"""
+        qroot = self.work_dir / "projects" / "proj-a"
+        qroot.mkdir(parents=True, exist_ok=True)
+        (qroot / "q.txt").write_text("donejob|echo 1\npendingjob|echo 2\n", encoding="utf-8")
+        (qroot / "q.env").write_text(
+            'export QUEUE_STATE="results/my queue"\n'
+            'export QUEUE_LOGS="results/my logs"\n',
+            encoding="utf-8",
+        )
+        st_dir = qroot / "results" / "my queue"
+        lg_dir = qroot / "results" / "my logs"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        lg_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "donejob.done").write_text("0\n", encoding="utf-8")
+        (lg_dir / "donejob.log").write_text("line1\ndone_ok\n", encoding="utf-8")
+
+        # 1. queue_extract 必须认出 donejob 已完成并拒绝迁移（不可误当成 pending）
+        r_ext = self.agent._op_queue_extract({
+            "root": str(qroot), "jobs": "q.txt", "names": ["donejob"],
+        })
+        self.assertFalse(r_ext.get("ok"), f"已完成任务 donejob 不应被误提取：{r_ext}")
+        # 2. job_log 必须从带空格的 QUEUE_LOGS 目录正确读出日志
+        r_log = self.agent._op_job_log({
+            "root": str(qroot), "jobs": "q.txt", "job": "donejob", "lines": 20, "max_bytes": 4096,
+        })
+        self.assertTrue(r_log.get("ok"), r_log)
+        self.assertIn("done_ok", (r_log.get("data") or {}).get("lines") or [])
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""

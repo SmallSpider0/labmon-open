@@ -394,7 +394,7 @@ def _collect_disk_deps(project: str, root: str, jobs: str, parsed, cur: set, don
         if not isinstance(item, (list, tuple)) or len(item) < 3:
             continue
         qp, pr, pj = item[0], item[1], item[2]
-        p_cur, p_done, p_failed = _read_queue_state(_env_var(pr, pj, "QUEUE_STATE", "results/_queue"))
+        p_cur, p_done, p_failed = _read_queue_state(_env_var(pr, pj, "QUEUE_STATE", "results/_queue", worker_home=worker_home))
         p_names = []
         pjp = _safe_join(pr, pj)
         if pjp and os.path.isfile(pjp):
@@ -414,7 +414,8 @@ def _env_path_for(root: str, jobs: str) -> str:
     return os.path.join(root, re.sub(r"\.txt$", ".env", jobs))
 
 
-def _env_var(root: str, jobs: str, key: str, default: str) -> str:
+def _env_var(root: str, jobs: str, key: str, default: str, *, worker_home: Optional[str] = None) -> str:
+    """读取清单同名 .env 中的变量（复用唯一 worker.osutil.parse_dotenv，兼容 export 与带空格引号路径）。"""
     envf = _env_path_for(root, jobs)
     txt = ""
     if os.path.isfile(envf):
@@ -423,9 +424,30 @@ def _env_var(root: str, jobs: str, key: str, default: str) -> str:
                 txt = fh.read()
         except OSError:
             txt = ""
-    m = re.search(r"^%s=(\S+)" % re.escape(key), txt, re.M)
-    rel = m.group(1).strip("\"'") if m else default
-    return os.path.join(root, rel)
+    rel = ""
+    if txt:
+        osutil = _load_worker_osutil(worker_home)
+        if osutil is not None and hasattr(osutil, "parse_dotenv"):
+            parsed = osutil.parse_dotenv(txt)
+            rel = str(parsed.get(key) or "").strip()
+        else:
+            # 未拉取 worker/osutil.py 时的最小同口径兜底：支持 export 前缀与单/双引号内空格
+            pat = re.compile(r"^\s*(?:export\s+)?%s\s*=\s*(.*)$" % re.escape(key))
+            for line in txt.lstrip("\ufeff").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = pat.match(s)
+                if not m:
+                    continue
+                rhs = m.group(1).strip()
+                if len(rhs) >= 2 and rhs[0] == "'" and "'" in rhs[1:]:
+                    rel = rhs[1:rhs.find("'", 1)]
+                elif len(rhs) >= 2 and rhs[0] == '"' and '"' in rhs[1:]:
+                    rel = rhs[1:rhs.find('"', 1)]
+                else:
+                    rel = re.split(r"\s+#", rhs, 1)[0].strip()
+    return os.path.join(root, rel or default)
 
 
 def _read_queue_state(st_dir: str) -> Tuple[set, set, set]:
@@ -767,10 +789,16 @@ class LabmonAgent:
         env.pop("LABMON_AGENT_TOKEN", None)
         return env
 
-    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = self._clean_child_env()
         with self._cfg_lock:
             hc = dict(self._host_cfg)
+            eff_wh = _expand(worker_home or self.worker_home)
+        # 显式同步 LABMON_HOME 为 Agent 本轮实际读写目录，避免继承外部安装环境变量（如 Windows 计划任务包装脚本）导致双目录分裂
+        env["LABMON_HOME"] = eff_wh
+        # 双向锁定 UTF-8 编码契约，防止非中文代码页 Windows（如 cp1252）下 worker 输出中文抛出 UnicodeEncodeError
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
         if hc.get("data_root"):
             env["LABMON_DATA_ROOT"] = _expand(hc["data_root"])
         else:
@@ -799,7 +827,7 @@ class LabmonAgent:
             env["KA_BIN"] = _expand(hc["ka_bin"])
         if extra_env:
             for k, v in extra_env.items():
-                if k == "LABMON_AGENT_TOKEN":
+                if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
                     continue
                 if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
                     if k in ("LABMON_DATA_ROOT", "LABMON_LOCAL", "KA_BIN"):
@@ -990,6 +1018,12 @@ class LabmonAgent:
         if not os.path.isfile(os.path.join(self.worker_home, "worker", "osutil.py")):
             self.ensure_bundle()
         return _FileLock(path, worker_home=self.worker_home)
+
+    def _env_var(self, root: str, jobs: str, key: str, default: str) -> str:
+        """读取清单同名 .env 中的变量（确保已同步 worker/osutil.py 后复用唯一 parse_dotenv）。"""
+        if not os.path.isfile(os.path.join(self.worker_home, "worker", "osutil.py")):
+            self.ensure_bundle()
+        return _env_var(root, jobs, key, default, worker_home=self.worker_home)
 
     def _run_probe_spec(self, spec: dict) -> Optional[dict]:
         """复用本机同步的 probe.py 执行只读探针采集（shell=False）。"""
@@ -1246,7 +1280,7 @@ class LabmonAgent:
     def _worker_script(self, p: dict) -> Tuple[str, str, Dict[str, str]]:
         wh = _expand(p.get("worker_home") or self.worker_home)
         py = self._effective_python(p.get("python"))
-        env = self._build_worker_env(p.get("env") if isinstance(p.get("env"), dict) else None)
+        env = self._build_worker_env(p.get("env") if isinstance(p.get("env"), dict) else None, worker_home=wh)
         return wh, py, env
 
     def _op_worker_start(self, p: dict) -> dict:
@@ -1260,7 +1294,7 @@ class LabmonAgent:
                 ok, msg = self.ensure_bundle(expected_sha=want_sha, force=True)
                 if not ok:
                     return {"ok": False, "rc": 1, "out": msg, "error": msg}
-            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, env=env, timeout=15, shell=False)
+            r_ls = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False)
             if (r_ls.stdout or "").strip().startswith("worker：运行中"):
                 return {"ok": True, "rc": 0, "out": r_ls.stdout}
             cmd = [py, wpath, "run", "--host", hid, "--daemon"]
@@ -1271,11 +1305,11 @@ class LabmonAgent:
             cmd = [py, wpath, "run", "--host", hid, "--replace", "--daemon"]
         if p.get("standalone", True):
             cmd.append("--standalone")
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=20, shell=False)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
         if r.returncode != 0:
             return {"ok": False, "rc": r.returncode, "out": r.stdout + r.stderr, "error": (r.stderr or r.stdout).strip()}
         time.sleep(START_CHECK_S)
-        r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, env=env, timeout=15, shell=False)
+        r_chk = subprocess.run([py, wpath, "ls", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15, shell=False)
         out = (r_chk.stdout or "") + (r_chk.stderr or "")
         if out.strip().startswith("worker：运行中"):
             return {"ok": True, "rc": 0, "out": out}
@@ -1288,7 +1322,7 @@ class LabmonAgent:
         wpath = os.path.join(wh, "labmon_worker.py")
         if not os.path.isfile(wpath):
             return {"ok": True, "rc": 0, "out": "worker 未安装"}
-        r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, env=env, timeout=20, shell=False)
+        r = subprocess.run([py, wpath, "stop", "--host", hid], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
         reason = p.get("reason")
         if r.returncode == 0 or reason:
             hdir = os.path.join(wh, "hosts", hid)
@@ -1324,7 +1358,7 @@ class LabmonAgent:
             if opts.get(k):
                 argv.extend([flag, str(opts[k])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=25, shell=False)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=25, shell=False)
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_override(self, p: dict) -> dict:
@@ -1356,7 +1390,7 @@ class LabmonAgent:
         if p.get("expect_by") is not None:
             argv.extend(["--expect-by", str(p["expect_by"])])
         argv.extend(["--host", self.host_id])
-        r = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=20, shell=False)
+        r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False)
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}
 
     def _op_reset_hist(self, p: dict) -> dict:
@@ -1563,7 +1597,7 @@ class LabmonAgent:
             except OSError as e:
                 out.append({"root": root, "jobs": jobs, "error": str(e), "rows": [], "par": 1})
                 continue
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
             m = PAR_RE.search(txt or "")
             par = max(1, int(m.group(1))) if m else 1
@@ -1585,7 +1619,7 @@ class LabmonAgent:
         with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
             parsed = _parse_queue_lines(txt)
             existing = {nm for _, nm, _, _ in parsed} | cur
@@ -1624,7 +1658,7 @@ class LabmonAgent:
         with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, _done, _failed = _read_queue_state(st_dir)
             busy = [n for n in names if n in cur]
             if busy:
@@ -1651,7 +1685,7 @@ class LabmonAgent:
         with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
             busy = [n for n in names if n in cur]
             if busy:
@@ -1731,7 +1765,7 @@ class LabmonAgent:
         with self._file_lock(jp + ".lock"):
             with open(jp, "r", encoding="utf-8", errors="replace") as fh:
                 txt = fh.read()
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
             busy = [n for n in names if n in cur]
             if busy:
@@ -1781,7 +1815,7 @@ class LabmonAgent:
             if not replaced:
                 raw_lines.insert(0, "# labmon: par=%d" % par)
             new_txt = "\n".join(raw_lines) + "\n"
-            st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
+            st_dir = self._env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
             cyc = _check_cycle(new_txt, project, done, failed, cur, worker_home=self.worker_home)
             if cyc:
@@ -1875,7 +1909,7 @@ class LabmonAgent:
                     allowed_jobs.add(nm)
         except OSError:
             pass
-        st_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
+        st_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_STATE", "results/_queue"))
         try:
             if os.path.commonpath((root_real, st_dir)) == root_real:
                 cur_j, done_j, fail_j = _read_queue_state(st_dir)
@@ -1884,7 +1918,7 @@ class LabmonAgent:
             pass
         if job not in allowed_jobs:
             return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "任务 %s 不属于清单 %s，拒绝读取日志" % (job, jobs)}}
-        logs_dir = os.path.realpath(_env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
+        logs_dir = os.path.realpath(self._env_var(root_real, jobs, "QUEUE_LOGS", "results/_logs"))
         try:
             if os.path.commonpath((root_real, logs_dir)) != root_real:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 403, "error": "QUEUE_LOGS 越出队列目录边界"}}
@@ -2111,8 +2145,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--token", help="主机 Agent 令牌（推荐改用环境变量 LABMON_AGENT_TOKEN 或 --token-file）")
         p.add_argument("--token-file", help="存放主机 Agent 令牌的 600 权限文件")
         p.add_argument("--ca", help="自定义服务端 CA 证书 PEM 路径")
-        p.add_argument("--data-root", default=DEFAULT_DATA_ROOT, help="独立主机工作根目录")
-        p.add_argument("--worker-home", help="worker 目录（缺省 <data-root>/labmon）")
+        p.add_argument("--data-root", default=os.environ.get("LABMON_DATA_ROOT") or DEFAULT_DATA_ROOT, help="独立主机工作根目录")
+        p.add_argument("--worker-home", default=os.environ.get("LABMON_HOME") or None, help="worker 目录（缺省 <data-root>/labmon）")
         p.add_argument("--python", help="启动 worker 与探针使用的 Python 路径")
         p.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="状态同步间隔秒数（缺省 15）")
         if name == "run":
