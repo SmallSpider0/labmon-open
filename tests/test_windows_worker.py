@@ -11,7 +11,9 @@ from __future__ import annotations
 import ast
 import contextlib
 import ctypes
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -747,6 +749,144 @@ class Utf8EncodingConsistencyTest(unittest.TestCase):
             w.wlog("中文日志行")
 
 
+class WindowsReviewRegressionTest(unittest.TestCase):
+    def test_replace_waits_for_old_worker_without_force_terminate(self):
+        """Windows run --replace 超过 15 秒也不得 TerminateProcess 强杀旧 worker，防止未 detach 误杀在跑任务。"""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            work = Path(td) / "work"
+            home.mkdir()
+            work.mkdir()
+            now_box = [1000.0]
+            alive_calls = [0]
+
+            def fake_sleep(dt):
+                now_box[0] += dt
+
+            def fake_alive(pid, words=()):
+                # 前 50 次（模拟 25 秒，> 旧 15 秒上限）旧 worker 仍在处理 nvidia-smi，随后优雅退出
+                alive_calls[0] += 1
+                return alive_calls[0] <= 50
+
+            with mock.patch.object(W.common, "HOME", str(home)), \
+                 mock.patch.object(W.common, "DATA_ROOT", str(work)), \
+                 mock.patch.object(W.common, "SLOTS", str(home / "slots")), \
+                 mock.patch.object(OS, "is_windows", return_value=True), \
+                 mock.patch.object(W.common.time, "time", side_effect=lambda: now_box[0]), \
+                 mock.patch.object(W.common.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(W.common, "alive", side_effect=fake_alive), \
+                 mock.patch.object(OS, "_win_terminate_pid") as m_term, \
+                 mock.patch.object(OS, "stop_worker_process") as m_stop_req, \
+                 mock.patch.object(OS, "stop_requested", return_value=True), \
+                 mock.patch.object(W.measure, "host_info", return_value={"os": "windows", "started": 900}), \
+                 mock.patch.object(W.Worker, "tick", return_value=None):
+                w = W.Worker("win-host", standalone=True)
+                os.makedirs(w.p.dir, exist_ok=True)
+                W.write(w.p.pid, "99999")
+                detach_called = []
+                w._detach_win_jobs = lambda: detach_called.append(True)
+                rc = w.run(replace=True)
+
+            self.assertEqual(rc, 0)
+            m_stop_req.assert_called_once()
+            m_term.assert_not_called()
+            self.assertGreater(alive_calls[0], 50)
+            self.assertEqual(detach_called, [True])
+
+    def test_queue_state_conflict_windows_case_insensitive_and_samefile(self):
+        """Windows 路径语义下仅大小写不同的 QUEUE_STATE 必须检出冲突，且同目录软链别名经 samefile 检出。"""
+        with tempfile.TemporaryDirectory() as td:
+            qdir = Path(td) / "queues"
+            qdir.mkdir()
+            root = Path(td) / "proj"
+            root.mkdir()
+            (root / "q1.txt").write_text("j1|echo 1\n", encoding="utf-8")
+            (root / "q2.txt").write_text("j2|echo 2\n", encoding="utf-8")
+            (root / "q1.env").write_text("QUEUE_STATE=results/state\n", encoding="utf-8")
+            (root / "q2.env").write_text("QUEUE_STATE=results/STATE\n", encoding="utf-8")
+            (qdir / "r1.json").write_text(json.dumps({
+                "root": str(root), "jobs": "q1.txt", "project": "p1",
+            }), encoding="utf-8")
+
+            # 1) 模拟 Windows（os.name == "nt"）：results/state 与 results/STATE 判为同一状态目录冲突
+            with mock.patch.object(P.os, "name", "nt"):
+                q2 = W.load_queue({"_slug": "r2", "root": str(root), "jobs": "q2.txt", "project": "p1"})
+                err = W.queue_state_conflict(q2, "win-pc", {"win-pc": str(qdir)})
+                self.assertIsNotNone(err)
+                self.assertIn("状态目录", err)
+
+                # 同一清单仅大小写不同不算冲突
+                self.assertTrue(W.same_list({"root": r"C:\Work\Proj", "jobs": "Q1.txt"}, r"c:\work\proj", "q1.txt"))
+
+            # 2) POSIX 下存在不同路径名指向同一目录（软链别名）：经 os.path.samefile 检出冲突
+            real_state = root / "results" / "state"
+            real_state.mkdir(parents=True)
+            alias_state = root / "results" / "alias_state"
+            alias_state.symlink_to(real_state, target_is_directory=True)
+            (root / "q2.env").write_text("QUEUE_STATE=results/alias_state\n", encoding="utf-8")
+            q2_alias = W.load_queue({"_slug": "r2", "root": str(root), "jobs": "q2.txt", "project": "p1"})
+            err_alias = W.queue_state_conflict(q2_alias, "linux-pc", {"linux-pc": str(qdir)})
+            self.assertIsNotNone(err_alias)
+            self.assertIn("状态目录", err_alias)
+
+    def test_scan_units_and_scan_unit_skip_windows_ntfs_junction(self):
+        """模拟 Windows NTFS junction（S_ISDIR=True 但 st_file_attributes 含 REPARSE_POINT=0x0400）：绝不递归进入。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "work"
+            proj = root / "projects"
+            real_sub = proj / "good"
+            junc_sub = proj / "junction_to_outside"
+            real_sub.mkdir(parents=True)
+            junc_sub.mkdir(parents=True)
+            (real_sub / "ok.bin").write_bytes(b"a" * 1024)
+            (junc_sub / "huge_outside.bin").write_bytes(b"b" * 99999)
+
+            class FakeStat:
+                def __init__(self, real_st, reparse=False):
+                    self.st_mode = real_st.st_mode
+                    self.st_dev = real_st.st_dev
+                    self.st_ino = real_st.st_ino
+                    self.st_nlink = real_st.st_nlink
+                    self.st_size = real_st.st_size
+                    self.st_mtime = real_st.st_mtime
+                    self.st_ctime = real_st.st_ctime
+                    self.st_file_attributes = 0x0410 if reparse else 0x0010
+
+            class FakeEntry:
+                def __init__(self, real_e):
+                    self._e = real_e
+                    self.name = real_e.name
+                    self.path = real_e.path
+
+                def is_dir(self, follow_symlinks=True):
+                    # 复现 CPython Windows 行为：NTFS junction 的 is_dir(follow_symlinks=False) 仍返回 True
+                    return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+                def stat(self, follow_symlinks=True):
+                    st = self._e.stat(follow_symlinks=follow_symlinks)
+                    return FakeStat(st, reparse=(self.name == "junction_to_outside"))
+
+            real_scandir = os.scandir
+
+            def fake_scandir(p):
+                return [FakeEntry(e) for e in real_scandir(p)]
+
+            with mock.patch.object(os, "scandir", side_effect=fake_scandir):
+                units = W.scan_units(str(root), (), W.Pace(1000))
+                self.assertIn(W.norm_path(str(real_sub)), units)
+                self.assertNotIn(W.norm_path(str(junc_sub)), units)
+
+                res = W.scan_unit(str(proj), 1000.0, W.Pace(1000))
+                self.assertEqual(res["n"], 1)
+                self.assertEqual(res["b"], 1024)
+
+            # 入口本身就是重解析点时直接返回空统计
+            with mock.patch.object(OS, "is_reparse_point", return_value=True):
+                empty = W.scan_unit(str(junc_sub), 1000.0, W.Pace(1000))
+                self.assertEqual(empty["n"], 0)
+                self.assertEqual(empty["b"], 0)
+
+
 class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
         inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
@@ -762,6 +902,29 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
             self.assertIn(needle, inst, f"install-worker-task.ps1 缺少关键配置：{needle}")
         for needle in ("UserLogon", "MachineBoot", "Unregister-ScheduledTask", "stop.req", "stopped", r"C:\ProgramData\labmon\runtime"):
             self.assertIn(needle, uninst, f"uninstall-worker-task.ps1 缺少关键逻辑：{needle}")
+
+    def test_write_mask_excludes_read_and_execute_bits_and_intro_synced(self):
+        """$writeMask 绝不并入含读取/执行位的 Modify/FullControl，且介绍页同步原生 Windows 支持。"""
+        inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
+        m = re.search(r"\$writeMask\s*=(.+?)\n\s*foreach", inst, re.S)
+        self.assertIsNotNone(m)
+        mask_block = m.group(1)
+        self.assertNotIn("FileSystemRights]::Modify", mask_block)
+        self.assertNotIn("FileSystemRights]::FullControl", mask_block)
+        for bit in ("Write", "Delete", "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"):
+            self.assertIn(f"FileSystemRights]::{bit}", mask_block)
+        # 按 .NET FileSystemRights 位值验证：Users 的 ReadAndExecute 与 $writeMask 无交集，Modify/FullControl/Write 有交集
+        read_and_execute = 0x200A9
+        write_mask = 0x00000116 | 0x00010000 | 0x00000040 | 0x00040000 | 0x00080000
+        self.assertEqual(read_and_execute & write_mask, 0)
+        self.assertNotEqual(0x000301BF & write_mask, 0)   # Modify
+        self.assertNotEqual(0x001F01FF & write_mask, 0)   # FullControl
+        self.assertNotEqual(0x00000116 & write_mask, 0)   # Write
+
+        intro = (REPO_ROOT / "docs" / "intro.html").read_text(encoding="utf-8")
+        self.assertIn("原生 Windows", intro)
+        self.assertIn("install-worker-task.ps1", intro)
+        self.assertIn("docs/deploy.md#原生-windows-worker-常驻计划任务", intro)
 
 
 if __name__ == "__main__":

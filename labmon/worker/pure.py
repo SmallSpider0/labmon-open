@@ -134,15 +134,24 @@ def path_parts(path):
     return [x for x in re.split(r"[\\/]+", str(path or "")) if x and x != "."]
 
 
-def path_under(path, base):
-    """判断 path 是否等于 base 或位于 base 目录之下（兼容 POSIX 与 Windows 盘符/反斜杠路径）。"""
+def path_key(path, *, casefold=None):
+    """跨平台路径比较键（唯一实现）：
+    - 先经 norm_path 统一分隔符与盘符大写；
+    - 当 casefold=True，或 casefold=None 且处于 Windows 运行时（os.name == "nt"）或路径本身是 Windows 盘符/UNC 路径时，
+      按大小写不敏感转小写，使 Windows 上不同大小写的同一路径正确判等。"""
     p = norm_path(path)
-    b = norm_path(base)
+    if not p:
+        return ""
+    fold = (os.name == "nt" or bool(WIN_DRIVE_RE.match(p)) or p.startswith("//")) if casefold is None else bool(casefold)
+    return p.lower() if fold else p
+
+
+def path_under(path, base):
+    """判断 path 是否等于 base 或位于 base 目录之下（兼容 POSIX 与 Windows 盘符/反斜杠及大小写语义）。"""
+    p = path_key(path)
+    b = path_key(base)
     if not p or not b:
         return False
-    is_win = bool(WIN_DRIVE_RE.match(b)) or b.startswith("//")
-    if is_win:
-        p, b = p.lower(), b.lower()
     if p == b:
         return True
     prefix = b if b.endswith("/") else b + "/"
@@ -164,8 +173,8 @@ def list_path(root, jobs):
 
 def same_list(q, root, jobs):
     """登记 q（dict，含 root/jobs）是不是这条清单（ROOT、JOBS）：拼起来规整后是同一个清单文件就算
-    （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77）。"""
-    return bool(q.get("root") and q.get("jobs")) and list_path(q["root"], q["jobs"]) == list_path(root, jobs)
+    （./q.txt、a/../q.txt 与 q.txt 是同一条，#18；ROOT/JOBS 从哪里断开都一样，#77；Windows 路径不区分大小写，#403）。"""
+    return bool(q.get("root") and q.get("jobs")) and path_key(list_path(q["root"], q["jobs"])) == path_key(list_path(root, jobs))
 
 
 def is_hold(name):

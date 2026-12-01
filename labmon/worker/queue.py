@@ -86,7 +86,7 @@ def matching_regs(qdir, root, jobs, *, aliases=False, by_file=False):
     只比文字、不碰文件，目录已经删了的也认得。aliases：另认经符号链接是同一个文件的（文件要还在）。"""
     def same(reg):
         r, j = reg.get("root"), reg.get("jobs")
-        if _P.norm_path(r or "") == _P.norm_path(root) and str(j or "").replace("\\", "/") == str(jobs or "").replace("\\", "/"):
+        if _P.path_key(r or "") == _P.path_key(root) and _P.path_key(j or "") == _P.path_key(jobs):
             return True
         if by_file and _P.same_list(reg, root, jobs):
             return True
@@ -125,11 +125,20 @@ def queue_state_conflict(queue, host, directories):
     if not q_state:
         return None
     st_norm = _P.norm_path(q_state)
+    st_key = _P.path_key(q_state)
     q_path = queue.get("jobs_path") or os.path.join(queue["root"], queue["jobs"])
     for h, directory in directories.items():
         for other in registry(directory)[0]:
             o_state = other.get("state")
-            if not o_state or _P.norm_path(o_state) != st_norm:
+            if not o_state:
+                continue
+            same_state = (_P.path_key(o_state) == st_key)
+            if not same_state:
+                try:
+                    same_state = os.path.samefile(o_state, q_state)
+                except OSError:
+                    same_state = False
+            if not same_state:
                 continue
             same = _P.same_list(other, queue["root"], queue["jobs"])
             if not same:

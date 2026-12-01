@@ -6,6 +6,7 @@ import stat
 import threading
 
 from . import common as _C
+from . import osutil as _OS
 from . import pure as _P
 
 
@@ -114,6 +115,9 @@ def scan_units(root, split, pace, prune=None, skip=()):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
+            # Windows 上 NTFS junction 的 is_dir(follow_symlinks=False) 仍为真：必须显式过滤重解析点，防越界或回环扫盘（#403）
+            if _OS.is_reparse_point(e.path, st):
+                continue
             ep = _P.norm_path(e.path)
             if prune is not None and (ep in skip_n or st.st_dev != dev or st.st_ctime < prune):
                 continue
@@ -145,6 +149,8 @@ def scan_unit(path, now, pace, prune=None, since=None):
             first = head_p
     else:
         first = p_norm
+    if _OS.is_reparse_point(first):
+        return {"b": 0, "n": 0, "m": None, "age": age, "top": []}
     dev = os.stat(first).st_dev if prune is not None else None
     stack = [(first, None)]
     while stack:
@@ -160,7 +166,10 @@ def scan_unit(path, now, pace, prune=None, since=None):
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
+            # 跳过目录型重解析点（Windows NTFS junction / 挂载点），防止越界扫外部盘或指回祖先死循环
             isdir = stat.S_ISDIR(st.st_mode)
+            if isdir and _OS.is_reparse_point(e.path, st):
+                continue
             if isdir and (flat or prune is not None and (st.st_dev != dev or st.st_ctime < prune)):
                 continue
             if not isdir and st.st_nlink > 1 and st.st_ino:

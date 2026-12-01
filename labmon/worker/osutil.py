@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -829,10 +830,29 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
     return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script], job_env, False
 
 
-# ---------- Windows 安全写停止请求文件 ----------
-def _win_is_reparse(path, k32=None):
-    if os.path.islink(path):
-        return True
+# ---------- Windows 重解析点判定与安全写停止请求文件 ----------
+def is_reparse_point(path=None, st=None, k32=None):
+    """判定路径是否为符号链接或 Windows 重解析点（NTFS junction / 挂载点，唯一实现）：
+    - 优先读取已取得的 stat_result（零额外 syscall）：检查 S_ISLNK、st_file_attributes(0x0400) 与 st_reparse_tag；
+    - 未传 st 时通过 os.lstat 检查；
+    - 在 Windows 上若 stat_result 未携带 st_file_attributes（或测试注入 k32），回退 Win32 GetFileAttributesW。"""
+    if st is None and path:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+    if st is not None:
+        if stat.S_ISLNK(getattr(st, "st_mode", 0)):
+            return True
+        attrs = getattr(st, "st_file_attributes", None)
+        if attrs is not None and (int(attrs) & FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+        if attrs is not None or not is_windows() or not path:
+            return False
+    elif not path:
+        return False
     k32 = _win_dll("kernel32") if k32 is None else k32
     if k32 is None:
         return False
@@ -862,9 +882,9 @@ def write_queue_stop_win(root, target, text):
             if seg == "..":
                 raise ValueError("停止请求路径不允许包含 ..")
             cur = os.path.join(cur, seg)
-            if _win_is_reparse(cur):
+            if is_reparse_point(cur):
                 raise OSError("拒绝沿符号链接/重解析点写入停止请求：%s" % cur)
-    if os.path.lexists(target) and _win_is_reparse(target):
+    if os.path.lexists(target) and is_reparse_point(target):
         raise OSError("拒绝覆盖符号链接/重解析点：%s" % target)
     tmp = os.path.join(parent, ".labmon-stop-" + os.urandom(12).hex())
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)

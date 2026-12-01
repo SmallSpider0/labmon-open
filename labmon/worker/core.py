@@ -1873,11 +1873,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         old = _C.read_pid(self.p.pid)
         if replace and old != os.getpid() and _C.alive(old, ("labmon_worker",)):
             _OS.stop_worker_process(self.p, old, replace=True)          # 升级：旧 worker 这一轮 tick 结束就退、任务不动，由本进程接管
-            wait_t0 = _C.time.time()
-            while _C.alive(old, ("labmon_worker",)):   # 一直等到它退出：任何时候只能有一个 worker 在放行（本进程由 workerctl 放在后台，等多久都不卡命令行）
-                if _OS.is_windows() and _C.time.time() - wait_t0 >= 15.0:
-                    _OS._win_terminate_pid(old, 1)
-                    break
+            while _C.alive(old, ("labmon_worker",)):   # 一直等到它退出（含 Windows 等待旧进程走完 finally 解绑 Job Object，绝不强杀以免误杀运行中任务）
                 _C.time.sleep(0.5)
         if old != os.getpid() and _C.alive(old, ("labmon_worker",)):
             print("worker 已在运行（PID %d）" % old)
@@ -1911,6 +1907,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     self.wlog("worker 出错退出（运行中的任务继续跑，下次启动时接管）：\n" + traceback.format_exc().rstrip())
                     raise
                 first = False
+                if stop or _OS.stop_requested(self.p):
+                    if not stop:
+                        stop.append(1)
+                    break
                 for i in range(int(_C.TICK * 2)):
                     if stop or _OS.stop_requested(self.p):
                         if not stop:

@@ -207,11 +207,12 @@ if ($isMachine) {
   # 3. 校验 Python 解释器与令牌文件路径链（禁止重解析点、普通用户可写 Python 目录及非管理员可读/写令牌）
   Assert-NoReparseChain $PythonExe
   $untrustedWriteSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+  # 仅包含写入/删除/改权/取得所有权等危险位（绝不并入含读取/执行位的 Modify/FullControl，免误伤 Program Files 的 Users:ReadAndExecute）
   $writeMask = [Security.AccessControl.FileSystemRights]::Write `
-    -bor [Security.AccessControl.FileSystemRights]::Modify `
-    -bor [Security.AccessControl.FileSystemRights]::FullControl `
-    -bor [Security.AccessControl.FileSystemRights]::TakeOwnership `
-    -bor [Security.AccessControl.FileSystemRights]::ChangePermissions
+    -bor [Security.AccessControl.FileSystemRights]::Delete `
+    -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles `
+    -bor [Security.AccessControl.FileSystemRights]::ChangePermissions `
+    -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
   foreach ($pyTarget in @($PythonExe, (Split-Path -Parent ([IO.Path]::GetFullPath($PythonExe))))) {
     if ($pyTarget -and (Test-Path -LiteralPath $pyTarget)) {
       $pyAcl = Get-Acl -LiteralPath $pyTarget
