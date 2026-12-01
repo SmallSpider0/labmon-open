@@ -735,3 +735,17 @@ raise SystemExit(main(["host", "list"]))
                 with self.assertRaises(dist.Unavailable):
                     dist.install_sh("https://192.0.2.10:8443/" if not is_pub else "https://tx.example/",
                                     None, is_pub, self.commit, peer_base=bad_peer)
+
+    def test_cli_version_flag(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from labmon import __main__ as cli_main
+
+        with mock.patch.object(dist, "version", return_value=self.commit):
+            for flag in ("--version", "-V"):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main.main([flag])
+                self.assertEqual(0, rc)
+                self.assertEqual(f"labmon {self.commit}\n", buf.getvalue())
