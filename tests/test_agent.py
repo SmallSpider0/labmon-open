@@ -1558,6 +1558,10 @@ class AgentWindowsPathValidationTest(unittest.TestCase):
         h_root = CF.host_defaults({"id": "win-root", "transport": "agent", "standalone": True, "data_root": "D:\\"})
         self.assertEqual(h_root["worker_home"], "D:/labmon")
         self.assertEqual(h_root["local_dir"], "D:/.tmp")
+        # 纯 POSIX 路径含符号链接/.. 时保持既有解析语义，不提前折叠
+        h_posix = CF.host_defaults({"id": "posix-a", "ssh": "u@h", "data_root": "/mnt/alias/../work/"})
+        self.assertEqual(h_posix["worker_home"], "/mnt/alias/../work/labmon")
+        self.assertEqual(CF.home_key(h_posix), ("shared", "/mnt/alias/../work/labmon"))
 
     def test_agent_rejects_unsafe_windows_data_root_and_python(self):
         bad_roots = [
