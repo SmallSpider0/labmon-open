@@ -29,7 +29,7 @@ from . import lease as LS
 from . import projects as PJ
 from .config import GIB, POOL, all_hosts, pick_color
 from .records import log_events
-from .state import load_json, load_rows, save_json, state_dir, usage_file, write_atomic
+from .state import load_json, load_rows, save_json, state_dir, usage_file, usage_hosts, write_atomic
 from .worker.pure import overrun_left
 
 EPHEMERAL_QUEUE = "ephemeral"
@@ -382,6 +382,10 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             row["vram_peak"] = j["vram_peak"]
         if j.get("ram_peak") is not None:
             row["ram_peak"] = j["ram_peak"]
+        if rec.get("accel"):
+            row["accel"] = rec["accel"]
+        if rec.get("cu_rate") is not None:
+            row["cu_rate"] = rec["cu_rate"]
         if j.get("timeout_settled") and rec.get("instance_id"):
             row["timeout_inst"] = rec["instance_id"]
         rows.append(row)
@@ -1449,3 +1453,188 @@ def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_e
     msg = res.get("msg") if isinstance(res, dict) else None
     print(f"[labmon] {msg or '已完成清理。'}")
     return 0
+
+
+USAGE_DAYS_ALLOWED = frozenset({7, 30})
+
+
+def _valid_cu_rate(val) -> float | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    x = float(val)
+    return x if math.isfinite(x) and x >= 0.0 else None
+
+
+def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
+    """聚合近 days（7 或 30）天临时主机用量（#395）：合并 usage/*.jsonl 中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
+    严格按登录用户有权查看的项目过滤，历史无 cu_rate 的行单独计入 unrated_hours 绝不瞎估。"""
+    from . import users as U
+
+    if isinstance(days, bool) or days not in USAGE_DAYS_ALLOWED:
+        raise EphemeralError(400, "days 只接受 7 或 30")
+    t = float(time.time() if now is None else now)
+    is_admin = getattr(who, "role", None) == "admin"
+    allowed_projects = None if is_admin else set(U.access(who).projects)
+
+    local_now = datetime.datetime.fromtimestamp(t).astimezone()
+    tz = local_now.tzinfo
+    today = local_now.date()
+    start_day = today - datetime.timedelta(days=days - 1)
+    buckets: list[tuple[float, float, str, str]] = []
+    daily: list[dict] = []
+    for i in range(days):
+        d = start_day + datetime.timedelta(days=i)
+        d0 = datetime.datetime(d.year, d.month, d.day, tzinfo=tz).timestamp()
+        d1 = datetime.datetime(d.year, d.month, d.day, tzinfo=tz) + datetime.timedelta(days=1)
+        d1_ts = d1.timestamp()
+        ds = d.strftime("%Y-%m-%d")
+        lb = d.strftime("%m-%d")
+        buckets.append((d0, d1_ts, ds, lb))
+        daily.append({"date": ds, "label": lb, "gpu_hours": 0.0, "cu": 0.0, "unrated_hours": 0.0, "jobs": 0})
+
+    win_start = buckets[0][0]
+    win_end = t
+
+    total_gpu_h = 0.0
+    total_cu = 0.0
+    unrated_h = 0.0
+    jobs_done = 0
+    jobs_failed = 0
+    jobs_running = 0
+    inst_map: dict[tuple[str, str], dict] = {}
+
+    def _add_span(s0: float, e1: float, cards: int, cu_rate: float | None, st: str, hid: str, accel: str, pid: str) -> None:
+        nonlocal total_gpu_h, total_cu, unrated_h, jobs_done, jobs_failed, jobs_running
+        if e1 < s0:
+            s0 = e1
+        if e1 < win_start or s0 > win_end:
+            return
+        cs = max(s0, win_start)
+        ce = min(e1, win_end)
+        span_h = max(0.0, ce - cs) / 3600.0
+        gpu_h = span_h * max(1, cards)
+        est_cu = (span_h * cu_rate) if cu_rate is not None else None
+
+        total_gpu_h += gpu_h
+        if est_cu is not None:
+            total_cu += est_cu
+        else:
+            unrated_h += gpu_h
+
+        if st == "done":
+            jobs_done += 1
+        elif st == "failed":
+            jobs_failed += 1
+        elif st == "running":
+            jobs_running += 1
+
+        end_idx = days - 1
+        for idx, (d0, d1_ts, _, _) in enumerate(buckets):
+            if d0 <= ce < d1_ts:
+                end_idx = idx
+            ov = min(ce, d1_ts) - max(cs, d0)
+            if ov > 0:
+                dh = ov / 3600.0
+                d_gpu_h = dh * max(1, cards)
+                daily[idx]["gpu_hours"] += d_gpu_h
+                if cu_rate is not None:
+                    daily[idx]["cu"] += dh * cu_rate
+                else:
+                    daily[idx]["unrated_hours"] += d_gpu_h
+        daily[end_idx]["jobs"] += 1
+
+        key = (hid, accel)
+        item = inst_map.get(key)
+        if item is None:
+            item = {
+                "host_id": hid, "accel": accel, "gpu_hours": 0.0, "cu": 0.0,
+                "unrated_hours": 0.0, "jobs_done": 0, "jobs_failed": 0,
+                "jobs_running": 0, "projects": set(), "last_active": 0.0,
+            }
+            inst_map[key] = item
+        item["gpu_hours"] += gpu_h
+        if est_cu is not None:
+            item["cu"] += est_cu
+        else:
+            item["unrated_hours"] += gpu_h
+        if st == "done":
+            item["jobs_done"] += 1
+        elif st == "failed":
+            item["jobs_failed"] += 1
+        elif st == "running":
+            item["jobs_running"] += 1
+        item["projects"].add(pid)
+        if ce > item["last_active"]:
+            item["last_active"] = ce
+
+    # 1) 历史终态行（usage/<host_id>.jsonl，仅限 queue == EPHEMERAL_QUEUE）
+    for hid in usage_hosts():
+        for r in load_rows(usage_file(hid)):
+            if r.get("queue") != EPHEMERAL_QUEUE:
+                continue
+            pid = str(r.get("p") or "").strip()
+            if not pid or (allowed_projects is not None and pid not in allowed_projects):
+                continue
+            s_raw, e_raw = r.get("s"), r.get("t")
+            if isinstance(s_raw, bool) or isinstance(e_raw, bool) or not isinstance(s_raw, (int, float)) or not isinstance(e_raw, (int, float)):
+                continue
+            ngpu = r.get("ngpu")
+            if isinstance(ngpu, bool) or not isinstance(ngpu, int) or ngpu <= 0:
+                ngpu = len(r.get("g") or []) or 1
+            accel = str(r.get("accel") or "").strip()
+            cu_rate = _valid_cu_rate(r.get("cu_rate"))
+            st = str(r.get("st") or "done")
+            _add_span(float(s_raw), float(e_raw), ngpu, cu_rate, st, hid, accel, pid)
+
+    # 2) 当前运行中临时主机的实时任务
+    with _locked():
+        live_recs = [rec for rec in _load_all_unlocked() if rec.get("state") == "online"]
+    for rec in live_recs:
+        pid = str(rec.get("project") or "").strip()
+        if not pid or (allowed_projects is not None and pid not in allowed_projects):
+            continue
+        hid = str(rec.get("host_id") or "")
+        accel = str(rec.get("accel") or "").strip()
+        cu_rate = _valid_cu_rate(rec.get("cu_rate"))
+        for j in rec.get("jobs") or []:
+            if j.get("status") != "running":
+                continue
+            s_raw = j.get("start_ts")
+            s0 = float(s_raw) if isinstance(s_raw, (int, float)) and not isinstance(s_raw, bool) else win_end
+            ngpu = len(j.get("gpus") or []) or 1
+            _add_span(s0, win_end, ngpu, cu_rate, "running", hid, accel, pid)
+
+    for b in daily:
+        b["gpu_hours"] = round(b["gpu_hours"], 2)
+        b["cu"] = round(b["cu"], 2)
+        b["unrated_hours"] = round(b["unrated_hours"], 2)
+
+    instances = []
+    for item in sorted(inst_map.values(), key=lambda x: (-x["last_active"], x["host_id"], x["accel"])):
+        instances.append({
+            "host_id": item["host_id"],
+            "accel": item["accel"],
+            "gpu_hours": round(item["gpu_hours"], 2),
+            "cu": round(item["cu"], 2),
+            "unrated_hours": round(item["unrated_hours"], 2),
+            "jobs_done": item["jobs_done"],
+            "jobs_failed": item["jobs_failed"],
+            "jobs_running": item["jobs_running"],
+            "projects": sorted(item["projects"]),
+            "last_active": round(item["last_active"]),
+        })
+
+    return {
+        "days": days,
+        "since": round(win_start),
+        "until": round(win_end),
+        "total_gpu_hours": round(total_gpu_h, 2),
+        "total_cu": round(total_cu, 2),
+        "unrated_hours": round(unrated_h, 2),
+        "jobs_done": jobs_done,
+        "jobs_failed": jobs_failed,
+        "jobs_running": jobs_running,
+        "instance_count": len(instances),
+        "daily": daily,
+        "instances": instances,
+    }
