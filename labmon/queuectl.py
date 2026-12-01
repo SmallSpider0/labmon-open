@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import PurePosixPath
 
+from . import agent as AG
 from . import config as CF
 from . import lease as LS
 from . import pool as PO
@@ -569,8 +570,8 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
     }
 
 
-def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None) -> dict:
-    """经 workerctl 共用长连接在远端（或同共享域代办主机）执行一条 Python 3.8+ 原子脚本。"""
+def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None, op: str | None = None) -> dict:
+    """经 workerctl 共用长连接（SSH 主机）或白名单结构化控制指令（Agent 主机，#402）执行远端受控队列原子操作。"""
     run = ssh_fn or W.ssh
     try:
         cands = W.via_candidates(hid, home)
@@ -579,6 +580,8 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
     payload = json.dumps(spec, ensure_ascii=False)
     last_err = ""
     for cand in cands:
+        if ssh_fn is None and op and CF.is_agent(cand):
+            return AG.queue_op(cand, op, spec)
         cmd = f"{shlex.quote(cand['python'])} -c {shlex.quote(script)}"
         rc, out = run(cand, cmd, stdin=payload)
         if rc == 255:
@@ -1209,7 +1212,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         rep = items[0]
         res = _run_remote(rep["host"], rep["home"], _REMOTE_LS,
                           {"items": [{"root": it["root"], "jobs": it["jobs"]} for it in items]},
-                          ssh_fn=ssh_fn)
+                          ssh_fn=ssh_fn, op="queue_ls")
         by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
         for it in items:
             raw = by_rj.get((it["root"], it["jobs"])) or {}
@@ -1279,7 +1282,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_add")
 
     added = res.get("added") or [it["name"] for it in parsed_items]
     actor = who.name if who else "system"
@@ -1322,7 +1325,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 
     res = _run_remote(target["host"], target["home"], _REMOTE_RM, {
         "root": target["root"], "jobs": target["jobs"], "names": clean_names,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_rm")
 
     removed = res.get("removed") or clean_names
     actor = who.name if who else "system"
@@ -1392,7 +1395,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
             "root": src["root"], "jobs": src["jobs"], "project": project,
             "names": clean_names, "before": before_name,
             **dep_ctx,
-        }, ssh_fn=ssh_fn)
+        }, ssh_fn=ssh_fn, op="queue_reorder")
         changed = bool(res.get("changed"))
         actor = who.name if who else "system"
         pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
@@ -1431,7 +1434,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         "root": src["root"], "jobs": src["jobs"], "names": clean_names,
         "project": project,
         **({"peer_queues": dep_ctx["peer_queues"]} if dep_ctx else {}),
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_extract")
     raw_lines = ext.get("lines") or []
     d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
     d_failed = {(x[0], x[1]) for x in (ext.get("disk_failed") or ())}
@@ -1469,13 +1472,13 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         "root": dst["root"], "jobs": dst["jobs"], "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_add")
 
     # 步骤 3：再原子从源清单移除（若此时源端异常，绝不静默丢任务，明确提示已写入目标）
     try:
         _run_remote(src["host"], src["home"], _REMOTE_RM, {
             "root": src["root"], "jobs": src["jobs"], "names": clean_names,
-        }, ssh_fn=ssh_fn)
+        }, ssh_fn=ssh_fn, op="queue_rm")
     except QueueError as e:
         raise QueueError(
             502 if e.code >= 500 else e.code,
@@ -1531,7 +1534,7 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par, *,
 
     res = _run_remote(target["host"], target["home"], _REMOTE_PAR, {
         "root": target["root"], "jobs": target["jobs"], "project": project, "par": par_val,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_par")
 
     old_par = int(res.get("old_par") or 1)
     actor = who.name if who else "system"
@@ -1731,7 +1734,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     if src_reg:
         env_res = _run_remote(src_reg["host"], src_reg["home"], _REMOTE_READ_ENV, {
             "root": src_reg["root"], "jobs": src_reg["jobs"],
-        }, ssh_fn=ssh_fn)
+        }, ssh_fn=ssh_fn, op="queue_read_env")
         base_env = env_res.get("text") if env_res.get("exists") else None
 
     env_text, state_rel, logs_rel = build_env_text(nj, base_env)
@@ -1740,11 +1743,11 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     _run_remote(target_hid, target_home, _REMOTE_NEW, {
         "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text, "data_root": data_root,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_new")
 
     def _rollback():
         try:
-            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn)
+            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, op="queue_rollback_new")
         except Exception:
             pass
 
@@ -1902,7 +1905,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     }
     res = _run_remote(th, target_home, _REMOTE_KILL, {
         "worker_home": target_home, "host": th, "req": req,
-    }, ssh_fn=ssh_fn)
+    }, ssh_fn=ssh_fn, op="queue_kill")
 
     mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
     via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）" if pcfg else ""
@@ -1920,4 +1923,79 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         "pid": pid, "t0": j.get("t0"), "root": chosen["root"], "queue": chosen["queue"],
         "requeue": bool(requeue), "dedup": bool(res.get("dedup")),
         "out": f"[labmon] {msg}；worker 将向进程组发 SIGTERM（宽限 10s 未退再发 SIGKILL）\n",
+    }
+
+
+JOB_LOG_MAX_BYTES = 64 * 1024  # 读取受限任务日志单次字节上限（64 KiB）
+
+_REMOTE_JOB_LOG = (
+    "import json, os, re, sys\n"
+    "cfg = json.loads(sys.stdin.read())\n"
+    "root, jobs, job = cfg['root'], cfg['jobs'], cfg['job']\n"
+    "lines_n = max(1, min(int(cfg.get('lines') or 200), 1000))\n"
+    "max_bytes = max(1024, min(int(cfg.get('max_bytes') or 65536), 65536))\n"
+    "envf = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
+    "txt = ''\n"
+    "if os.path.isfile(envf):\n"
+    "    try:\n"
+    "        txt = open(envf).read()\n"
+    "    except OSError:\n"
+    "        txt = ''\n"
+    "m = re.search(r'^QUEUE_LOGS=(\\S+)', txt, re.M)\n"
+    "rel = m.group(1).strip('\"\\'') if m else 'results/_logs'\n"
+    "logs_dir = os.path.realpath(os.path.join(root, rel))\n"
+    "root_real = os.path.realpath(root)\n"
+    "try:\n"
+    "    inside = os.path.commonpath((root_real, logs_dir)) == root_real\n"
+    "except ValueError:\n"
+    "    inside = False\n"
+    "if not inside:\n"
+    "    print(json.dumps({'ok': False, 'code': 403, 'error': 'QUEUE_LOGS 越出队列目录边界'}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "lf = os.path.realpath(os.path.join(logs_dir, job + '.log'))\n"
+    "try:\n"
+    "    lf_ok = os.path.commonpath((logs_dir, lf)) == logs_dir\n"
+    "except ValueError:\n"
+    "    lf_ok = False\n"
+    "if not lf_ok:\n"
+    "    print(json.dumps({'ok': False, 'code': 403, 'error': '日志文件路径越界'}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "if not os.path.isfile(lf):\n"
+    "    print(json.dumps({'ok': False, 'code': 404, 'error': '任务日志不存在：%s' % (job + '.log')}, ensure_ascii=False))\n"
+    "    sys.exit(2)\n"
+    "with open(lf, 'rb') as f:\n"
+    "    f.seek(0, 2)\n"
+    "    sz = f.tell()\n"
+    "    f.seek(max(0, sz - max_bytes))\n"
+    "    raw = f.read().decode('utf-8', 'replace')\n"
+    "if sz > max_bytes and '\\n' in raw:\n"
+    "    raw = raw.split('\\n', 1)[1]\n"
+    "ls = raw.splitlines()[-lines_n:]\n"
+    "print(json.dumps({'ok': True, 'path': lf, 'size': sz, 'truncated': sz > max_bytes, 'lines': ls}, ensure_ascii=False))\n"
+)
+
+
+def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: str, *,
+                 root: str | None = None, lines: int = 200, snap: dict | None = None, ssh_fn=None) -> dict:
+    """读取已登记队列下指定任务的受限日志尾部（SSH 与 Agent 统一实现，严守队列归属与日志目录围栏，#402）。"""
+    job_name = validate_job_name(job)
+    if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
+        raise QueueError(400, "lines 必须是 1..1000 之间的整数")
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
+    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, {
+        "root": target["root"], "jobs": target["jobs"], "job": job_name,
+        "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,
+    }, ssh_fn=ssh_fn, op="job_log")
+    out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
+    return {
+        "ok": True,
+        "project": project,
+        "host": target["host"],
+        "root": target["root"],
+        "jobs": target["jobs"],
+        "job": job_name,
+        "size": res.get("size", 0),
+        "truncated": bool(res.get("truncated")),
+        "lines": out_lines,
+        "text": "\n".join(out_lines) + ("\n" if out_lines else ""),
     }
