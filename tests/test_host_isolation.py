@@ -414,6 +414,28 @@ class WorkerPathAndInitTest(unittest.TestCase):
         self.assertEqual(r_sym.returncode, 2)
         self.assertIn("敏感系统目录", r_sym.stderr)
 
+    def test_workdisk_attributes_external_runs_to_project(self):
+        """#422：独立主机 WorkDisk 将 <data_root>/runs/<project> 外置运行目录归属到对应项目，不漏入 common.other。"""
+        from labmon.worker import disk as WDK
+        dr = self.d / "work_runs"
+        (dr / "runs" / "pa" / "train_123456").mkdir(parents=True)
+        (dr / "labmon").mkdir(parents=True)
+        with mock.patch.object(WMOD, "LOCAL", str(dr / ".tmp")), \
+             mock.patch.object(WMOD, "HOME", str(dr / "labmon")):
+            wd = WDK.WorkDisk("mac1", str(dr))
+            self.assertIn(f"{dr}/runs", wd.splits(set()))
+            wd.ix = {
+                "t": 1700000000,
+                "units": {
+                    f"{dr}/runs/pa": {"b": 4096, "m": 1700000000, "t": 1700000000},
+                },
+            }
+            work, _ = wd.summary({})
+        self.assertIn("pa", work["projects"])
+        self.assertEqual(work["projects"]["pa"]["b"], 4096)
+        self.assertEqual(work["projects"]["pa"]["dir"], "runs/pa")
+        self.assertEqual(work["common"]["other"], 0)
+
     def test_via_refuses_returned_standalone_host(self):
         self.hf.write_text(
             '[[hosts]]\nid = "c1"\nplatform_job = "A"\ndata_root = "/data/labmon"\n\n'

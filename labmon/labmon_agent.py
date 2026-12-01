@@ -611,26 +611,13 @@ def _sensitive_root_reason(path: str, *, worker_home: Optional[str] = None) -> O
     return fn(path)
 
 
-def _replace_env_paths(txt: str, st: str, lg: str) -> str:
-    fmt = lambda v: '"%s"' % v if any(c.isspace() for c in v) else v
-    lines, s_ok, l_ok = [], False, False
-    for ln in (txt or "").splitlines():
-        if re.match(r"^QUEUE_STATE=", ln):
-            if not s_ok:
-                lines.append("QUEUE_STATE=" + fmt(st))
-                s_ok = True
-            continue
-        if re.match(r"^QUEUE_LOGS=", ln):
-            if not l_ok:
-                lines.append("QUEUE_LOGS=" + fmt(lg))
-                l_ok = True
-            continue
-        lines.append(ln)
-    if not s_ok:
-        lines.append("QUEUE_STATE=" + fmt(st))
-    if not l_ok:
-        lines.append("QUEUE_LOGS=" + fmt(lg))
-    return "\n".join(lines) + "\n"
+def _rewrite_queue_env(txt: str, st: str, lg: str, *, worker_home: Optional[str] = None) -> Tuple[str, str, str]:
+    """重写清单 .env 的 QUEUE_STATE / QUEUE_LOGS：严格复用唯一实现 worker.pure.rewrite_queue_env。"""
+    mod = _load_worker_pure(worker_home)
+    fn = getattr(mod, "rewrite_queue_env", None) if mod is not None else None
+    if not callable(fn):
+        raise RuntimeError("尚未同步最新 worker 代码包（缺少 worker.pure.rewrite_queue_env）")
+    return fn(txt, st, lg)
 
 
 # ---------------- HTTP 客户端（直连不走代理，支持自定义 CA、TLS server_hostname 与多地址切换） ----------------
@@ -1957,9 +1944,15 @@ class LabmonAgent:
             else:
                 dr_exp = _expand(ext_runs["data_root"])
                 run_base = os.path.join(dr_exp, "runs", ext_runs["project"], ext_runs["slug"])
-                final_state = os.path.join(run_base, "state")
-                final_logs = os.path.join(run_base, "logs")
-                env_text = _replace_env_paths(env_text, final_state, final_logs)
+                try:
+                    env_text, final_state, final_logs = _rewrite_queue_env(
+                        env_text,
+                        os.path.join(run_base, "state"),
+                        os.path.join(run_base, "logs"),
+                        worker_home=self.worker_home,
+                    )
+                except RuntimeError as e:
+                    return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": str(e)}}
         jp = _safe_join(root, jobs)
         ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
         if not jp or not ep:

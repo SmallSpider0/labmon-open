@@ -248,53 +248,23 @@ def external_run_dirs(data_root: str, project: str, root: str, jobs: str) -> tup
     return WP.list_path(base, "state"), WP.list_path(base, "logs"), slug
 
 
-def _fmt_env_val(val: str) -> str:
-    return f'"{val}"' if any(c.isspace() for c in val) else val
-
-
 def build_env_text(jobs: str, base_env: str | None = None, *,
                    state_dir: str | None = None, logs_dir: str | None = None) -> tuple[str, str, str]:
-    """生成新清单配套 .env 内容与独立的 QUEUE_STATE / QUEUE_LOGS 路径（默认相对路径，原地直跑可外置到 data_root/runs/）。
+    """生成新清单配套 .env 内容与独立的 QUEUE_STATE / QUEUE_LOGS 路径（复用唯一实现 worker.pure.rewrite_queue_env）。
     若提供 base_env（--env-from），复用其余环境变量并强制重写为与原清单隔离的新目录。"""
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
     state_rel = state_dir or f"results/_queue_{stem}"
     logs_rel = logs_dir or f"results/_logs_{stem}"
-    if not base_env:
-        return (
-            f"QUEUE_STATE={_fmt_env_val(state_rel)}\nQUEUE_LOGS={_fmt_env_val(logs_rel)}\n",
-            state_rel,
-            logs_rel,
-        )
-
-    old_st_m = re.search(r'^QUEUE_STATE=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
-    old_lg_m = re.search(r'^QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
-    old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
-    old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
-    if old_st and WP.path_key(old_st) == WP.path_key(state_rel):
-        state_rel = f"{state_rel}_new"
-    if old_lg and WP.path_key(old_lg) == WP.path_key(logs_rel):
-        logs_rel = f"{logs_rel}_new"
-
-    out_lines: list[str] = []
-    seen_st = False
-    seen_lg = False
-    for ln in base_env.splitlines():
-        if re.match(r"^QUEUE_STATE=", ln):
-            if not seen_st:
-                out_lines.append(f"QUEUE_STATE={_fmt_env_val(state_rel)}")
-                seen_st = True
-            continue
-        if re.match(r"^QUEUE_LOGS=", ln):
-            if not seen_lg:
-                out_lines.append(f"QUEUE_LOGS={_fmt_env_val(logs_rel)}")
-                seen_lg = True
-            continue
-        out_lines.append(ln)
-    if not seen_st:
-        out_lines.append(f"QUEUE_STATE={_fmt_env_val(state_rel)}")
-    if not seen_lg:
-        out_lines.append(f"QUEUE_LOGS={_fmt_env_val(logs_rel)}")
-    return "\n".join(out_lines) + "\n", state_rel, logs_rel
+    if base_env:
+        old_st_m = re.search(r'^(?:export\s+)?QUEUE_STATE=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
+        old_lg_m = re.search(r'^(?:export\s+)?QUEUE_LOGS=("[^"]*"|\'[^\']*\'|\S+)', base_env, re.M)
+        old_st = old_st_m.group(1).strip("\"'") if old_st_m else None
+        old_lg = old_lg_m.group(1).strip("\"'") if old_lg_m else None
+        if old_st and WP.path_key(old_st) == WP.path_key(state_rel):
+            state_rel = f"{state_rel}_new"
+        if old_lg and WP.path_key(old_lg) == WP.path_key(logs_rel):
+            logs_rel = f"{logs_rel}_new"
+    return WP.rewrite_queue_env(base_env, state_rel, logs_rel)
 
 
 def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, failed: set[str] | None = None,
@@ -1075,28 +1045,7 @@ _REMOTE_NEW = (
     f"_SENSITIVE_POSIX_ROOTS = {WP._SENSITIVE_POSIX_ROOTS!r}\n"
     f"_SENSITIVE_WIN_TAILS = {WP._SENSITIVE_WIN_TAILS!r}\n"
     f"_SENSITIVE_SEGMENTS = frozenset({sorted(WP._SENSITIVE_SEGMENTS)!r})\n"
-) + inspect.getsource(WP.norm_path) + "\n" + inspect.getsource(WP.path_parts) + "\n" + inspect.getsource(WP.sensitive_root_reason) + "\n" + (
-    "def _fmt_ev(v):\n"
-    "    return '\"%s\"' % v if any(c.isspace() for c in v) else v\n"
-    "def _replace_env_paths(txt, st, lg):\n"
-    "    lines, s_ok, l_ok = [], False, False\n"
-    "    for ln in (txt or '').splitlines():\n"
-    "        if re.match(r'^QUEUE_STATE=', ln):\n"
-    "            if not s_ok:\n"
-    "                lines.append('QUEUE_STATE=' + _fmt_ev(st))\n"
-    "                s_ok = True\n"
-    "            continue\n"
-    "        if re.match(r'^QUEUE_LOGS=', ln):\n"
-    "            if not l_ok:\n"
-    "                lines.append('QUEUE_LOGS=' + _fmt_ev(lg))\n"
-    "                l_ok = True\n"
-    "            continue\n"
-    "        lines.append(ln)\n"
-    "    if not s_ok:\n"
-    "        lines.append('QUEUE_STATE=' + _fmt_ev(st))\n"
-    "    if not l_ok:\n"
-    "        lines.append('QUEUE_LOGS=' + _fmt_ev(lg))\n"
-    "    return '\\n'.join(lines) + '\\n'\n"
+) + inspect.getsource(WP.norm_path) + "\n" + inspect.getsource(WP.path_parts) + "\n" + inspect.getsource(WP.sensitive_root_reason) + "\n" + inspect.getsource(WP.rewrite_queue_env) + "\n" + (
     "cfg = json.loads(sys.stdin.read())\n"
     "root, jobs = cfg['root'], cfg['jobs']\n"
     "jobs_text, env_text = cfg['jobs_text'], cfg['env_text']\n"
@@ -1134,9 +1083,7 @@ _REMOTE_NEW = (
     "        final_logs = ext_runs.get('fallback_logs')\n"
     "    else:\n"
     "        run_base = os.path.join(dr_exp, 'runs', ext_runs['project'], ext_runs['slug'])\n"
-    "        final_state = os.path.join(run_base, 'state')\n"
-    "        final_logs = os.path.join(run_base, 'logs')\n"
-    "        env_text = _replace_env_paths(env_text, final_state, final_logs)\n"
+    "        env_text, final_state, final_logs = rewrite_queue_env(env_text, os.path.join(run_base, 'state'), os.path.join(run_base, 'logs'))\n"
     "jp = os.path.join(root, jobs)\n"
     "ep = os.path.join(root, re.sub(r'\\.txt$', '.env', jobs))\n"
     "parent = os.path.dirname(jp)\n"

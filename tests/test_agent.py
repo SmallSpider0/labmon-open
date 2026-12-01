@@ -1892,6 +1892,18 @@ class AgentTlsServerNameTest(unittest.TestCase):
             self.assertFalse(r_deny["ok"])
             self.assertEqual(r_deny["data"]["code"], 403)
 
+            # 6. Windows 含空格反斜杠路径经唯一 rewrite_queue_env 序列化为正斜杠，osutil.parse_dotenv 还原不触发 \r/\t 转义
+            from labmon.worker import osutil as WOS
+            win_st = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\state"
+            win_lg = r"C:\Users\Amy Smith\labmon-work\runs\pa\train_123456\logs"
+            env_txt, norm_st, norm_lg = LA._rewrite_queue_env("FOO=bar\nQUEUE_STATE=old\n", win_st, win_lg, worker_home=str(wh))
+            self.assertEqual(norm_st, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/state")
+            self.assertEqual(norm_lg, "C:/Users/Amy Smith/labmon-work/runs/pa/train_123456/logs")
+            parsed = WOS.parse_dotenv(env_txt)
+            self.assertEqual(parsed["QUEUE_STATE"], norm_st)
+            self.assertEqual(parsed["QUEUE_LOGS"], norm_lg)
+            self.assertEqual(parsed["FOO"], "bar")
+
 
 if __name__ == "__main__":
     unittest.main()

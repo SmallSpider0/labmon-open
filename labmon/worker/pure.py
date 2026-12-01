@@ -232,6 +232,43 @@ def sensitive_root_reason(path):
     return None
 
 
+def rewrite_queue_env(base_env, state_dir, logs_dir):
+    """重写清单配套 .env 中的 QUEUE_STATE 与 QUEUE_LOGS（看板、SSH 远端脚本与 Agent 共用唯一实现，#422）：
+    - 路径先经 norm_path 统一转为正斜杠，彻底避免 Windows 反斜杠在双引号中被 parse_dotenv 解码为 \\r/\\t 等控制字符；
+    - 路径含空白字符时用双引号包裹并转义双引号；
+    - 保留 base_env 其余变量行，原位替换首次出现的 QUEUE_STATE/QUEUE_LOGS、去除重复项并在缺失时补齐。
+    返回 (env_text, norm_state, norm_logs)。"""
+    st = norm_path(state_dir)
+    lg = norm_path(logs_dir)
+
+    def _fmt(val):
+        if any(c.isspace() for c in val) or '"' in val:
+            return '"%s"' % val.replace("\\", "\\\\").replace('"', '\\"')
+        return val
+
+    if not base_env:
+        return "QUEUE_STATE=%s\nQUEUE_LOGS=%s\n" % (_fmt(st), _fmt(lg)), st, lg
+
+    lines, seen_st, seen_lg = [], False, False
+    for ln in str(base_env).splitlines():
+        if re.match(r"^(?:export\s+)?QUEUE_STATE=", ln):
+            if not seen_st:
+                lines.append("QUEUE_STATE=" + _fmt(st))
+                seen_st = True
+            continue
+        if re.match(r"^(?:export\s+)?QUEUE_LOGS=", ln):
+            if not seen_lg:
+                lines.append("QUEUE_LOGS=" + _fmt(lg))
+                seen_lg = True
+            continue
+        lines.append(ln)
+    if not seen_st:
+        lines.append("QUEUE_STATE=" + _fmt(st))
+    if not seen_lg:
+        lines.append("QUEUE_LOGS=" + _fmt(lg))
+    return "\n".join(lines) + "\n", st, lg
+
+
 def is_hold(name):
     """占位任务认定：名字里按词认 hold / pause——开头、结尾，或被 _ . - 或数字隔开。"""
     return bool(HOLD_RE.search(name or ""))
