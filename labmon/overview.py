@@ -21,6 +21,7 @@ import json
 import re
 import shlex
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -1133,26 +1134,30 @@ def relaunch(snap: dict, start=None) -> list[str]:
 
 LOG_KEEP_S = 30 * 86400
 LOG_SKIP = {"start", "grant", "done", "end", "failed"}   # 这几类项目快照里已有（任务起止），不重复存
+_KEEP_LOCK = threading.Lock()                            # Agent sync 线程与 overview 采集线程并发写 hostlog/usage 时的互斥锁
 
 
 def _keep_log(sd: Path, hid: str, events: list[dict], t: float) -> None:
     """把 worker 事件续写进本机 hostlog/<主机>.jsonl，存 30 天：
     worker 重启只留 2000 行、换容器会丢，项目页时间线要靠这里解释空档（drain、等待原因、队列结束等）。"""
-    f = sd / "hostlog" / f"{hid}.jsonl"
-    old = f.read_text().splitlines() if f.exists() else []
-    seen = set(old)
-    new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events
-           if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S]
-    new = [l for l in dict.fromkeys(new) if l not in seen]
-    if not new:
+    if not events:
         return
-    f.parent.mkdir(exist_ok=True)
-    if len(old) > 3000:                               # 偶尔整理一次：去掉 30 天前的；写到一半的坏行（服务被杀时）一并丢掉
-        keep = [l for l in old + new for r in parse_rows(l) if (r.get("t") or 0) >= t - LOG_KEEP_S]
-        write_atomic(f, "\n".join(keep) + "\n")
-    else:
-        with open(f, "a") as fh:
-            fh.write("\n".join(new) + "\n")
+    with _KEEP_LOCK:
+        f = sd / "hostlog" / f"{hid}.jsonl"
+        old = f.read_text().splitlines() if f.exists() else []
+        seen = set(old)
+        new = [json.dumps(e, ensure_ascii=False, sort_keys=True) for e in events
+               if e.get("kind") not in LOG_SKIP and (e.get("t") or 0) >= t - LOG_KEEP_S]
+        new = [l for l in dict.fromkeys(new) if l not in seen]
+        if not new:
+            return
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if len(old) > 3000:                               # 偶尔整理一次：去掉 30 天前的；写到一半的坏行（服务被杀时）一并丢掉
+            keep = [l for l in old + new for r in parse_rows(l) if (r.get("t") or 0) >= t - LOG_KEEP_S]
+            write_atomic(f, "\n".join(keep) + "\n")
+        else:
+            with open(f, "a") as fh:
+                fh.write("\n".join(new) + "\n")
 
 
 USAGE_KEEP_S = 30 * 86400
@@ -1160,28 +1165,31 @@ USAGE_KEEP_S = 30 * 86400
 
 def _keep_usage(sd: Path, hid: str, rows: list[dict], t: float, idx: dict) -> None:
     """worker 的用量记录（任务结束时一行）续写进本机 usage/<主机>.jsonl，存 30 天，只留时间线与调度卡要的几项：
-    SSH 每次取最后 60 行，Agent 保留最多 3000 行重放缓冲；去重集合覆盖完整已落盘 30 天文件，杜绝超过 500 条时重复追加。
+    SSH 每次取最后 60 行，Agent 同步返回 200 前即直落本文件；去重集合覆盖完整已落盘 30 天文件，绝不丢失也不重复追加。
     按 开始|任务|目录|清单 去重（同目录的两条清单可以有同名任务）。起止 s、t 是 epoch 秒（worker 行的 t0、t1）。
     idx：这台此刻各卡 uuid → 序号；用的卡除了 uuid（g）也存下序号（gi），换容器后 uuid 全变了还能按序号画。"""
-    f = usage_file(hid)
-    old = load_rows(f)
-    seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old}
-    for r in rows:
-        s0, e = r.get("t0"), r.get("t1")
-        if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
-            continue
-        st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
-        g = r.get("gpus") or []
-        row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
-               "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
-               "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
-        # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
-        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate"):
-            if r.get(k) is not None:
-                row[k] = r[k]
-        row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
-        append_row(f, row, USAGE_KEEP_S, t)
-        seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
+    if not rows:
+        return
+    with _KEEP_LOCK:
+        f = usage_file(hid)
+        old = load_rows(f)
+        seen = {(r["s"], r["n"], r.get("root"), r.get("queue")) for r in old}
+        for r in rows:
+            s0, e = r.get("t0"), r.get("t1")
+            if s0 is None or e is None or (s0, r.get("name"), r.get("root"), r.get("queue")) in seen or e < t - USAGE_KEEP_S:
+                continue
+            st = "stop" if r.get("requeued") or r.get("void") else "done" if r.get("rc") == "0" or (r.get("rc") is None and r.get("kind") == "slot") else "failed"
+            g = r.get("gpus") or []
+            row = {"t": e, "s": s0, "n": r.get("name"), "p": r.get("project"), "root": r.get("root"), "queue": r.get("queue"),
+                   "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
+                   "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
+            # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）
+            for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate"):
+                if r.get(k) is not None:
+                    row[k] = r[k]
+            row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)
+            append_row(f, row, USAGE_KEEP_S, t)
+            seen.add((s0, r.get("name"), r.get("root"), r.get("queue")))
 
 
 def occupancy(hosts: list[dict], projects: list[dict], since: float, skip: str | None = None, *, cpu: bool | None = None) -> dict:

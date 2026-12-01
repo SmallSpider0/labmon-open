@@ -1436,6 +1436,42 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertTrue(r_log.get("ok"), r_log)
         self.assertIn("done_ok", (r_log.get("data") or {}).get("lines") or [])
 
+    def test_sync_persists_all_backfill_events_and_usage_before_overview_consumes(self):
+        """P2 回归：连续多批补传超过旧缓冲上限（3×200 条 events、4×900 条 usage）时，即使 overview 尚未消费也全部可靠落盘不丢一行。"""
+        now = round(time.time())
+        st = {"t": now, "running": [], "waiting": [], "queues": [], "info": {"gpus": [{"i": 0, "uuid": "G0"}]}}
+        # 连续 3 批各 200 条 events = 600 条（超旧 400 上限）
+        for batch in range(3):
+            evs = [{"t": now - 1000 + batch * 200 + i, "kind": "wait", "msg": f"bf_ev_{batch}_{i}"} for i in range(200)]
+            code, _ = self._req("POST", "/api/agent/sync", {"status": st, "clock": now, "events": evs}, token=self.agent_tok)
+            self.assertEqual(code, 200)
+        # 连续 4 批各 900 条 usage = 3600 条（超旧 3000 上限）
+        for batch in range(4):
+            us = [
+                {"t0": now - 5000 + batch * 900 + i, "t1": now - 4900 + batch * 900 + i,
+                 "name": f"bf_job_{batch}_{i}", "project": "proj-a", "root": "/tmp/r", "queue": "q.txt",
+                 "rc": "0", "gpus": ["G0"]}
+                for i in range(900)
+            ]
+            code, _ = self._req("POST", "/api/agent/sync", {"status": st, "clock": now, "usage": us}, token=self.agent_tok)
+            self.assertEqual(code, 200)
+
+        # 此时 overview.collect 一次都未运行，但 600 条 events 与 3600 条 usage 必须已完整落盘
+        sd = O.state_dir()
+        ev_lines = (sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(ev_lines), 600, f"未消费前应完整落盘全部 600 条 events，实际 {len(ev_lines)}")
+        us_rows = O.load_rows(O.usage_file("ag-node"))
+        self.assertEqual(len(us_rows), 3600, f"未消费前应完整落盘全部 3600 条 usage，实际 {len(us_rows)}")
+
+        # 随后 overview._host_entry 连续跑 2 轮，行数严格不变、零重复
+        h = next(x for x in CF.active_hosts() if x["id"] == "ag-node")
+        for _ in range(2):
+            raw, err = AG.fetch_overview(h, t=now + 1)
+            self.assertIsNone(err)
+            O._host_entry(h, raw, err, False, None, sd, now + 1)
+        self.assertEqual(len((sd / "hostlog" / "ag-node.jsonl").read_text(encoding="utf-8").splitlines()), 600)
+        self.assertEqual(len(O.load_rows(O.usage_file("ag-node"))), 3600)
+
 
 class AgentMultiHostIsolationTest(unittest.TestCase):
     """混合多主机（集群 SSH + 公共 Agent + 普通用户私有 Agent）跨机历史裁剪与隐私隔离。"""

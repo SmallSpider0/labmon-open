@@ -600,11 +600,27 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         if k in meta
     }
 
-    # 合并历史增量缓冲（events / usage 在 overview.collect 消费前不丢失，由 overview._keep_log / _keep_usage 去重）
+    # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
+    # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+    if events or usage:
+        from . import overview as OV
+        sd = OV.state_dir()
+        if events:
+            OV._keep_log(sd, hid, events, t)
+        if usage:
+            st_idx = status if isinstance(status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
+            gpu_idx = {
+                g["uuid"]: g["i"]
+                for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
+                if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
+            }
+            OV._keep_usage(sd, hid, usage, t, gpu_idx)
+
+    # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
     prev_events = prev.get("events") if isinstance(prev, dict) and isinstance(prev.get("events"), list) else []
     prev_usage = prev.get("usage") if isinstance(prev, dict) and isinstance(prev.get("usage"), list) else []
-    merged_events = (prev_events + events)[-EVENTS_MAX_ROWS:] if events else prev_events[-EVENTS_MAX_ROWS:]
-    merged_usage = (prev_usage + usage)[-USAGE_MAX_ROWS:] if usage else prev_usage[-USAGE_MAX_ROWS:]
+    recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
+    recent_usage = (prev_usage + usage)[-60:] if usage else prev_usage[-60:]
     if not log_lines and isinstance(prev, dict) and isinstance(prev.get("log"), list):
         log_lines = prev["log"][-LOG_MAX_LINES:]
 
@@ -616,8 +632,8 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         "status_error": status_error,
         "stopped": stopped,
         "log": log_lines,
-        "events": merged_events,
-        "usage": merged_usage,
+        "events": recent_events,
+        "usage": recent_usage,
         "regs": regs,
         "probe": probe,
         "meta": clean_meta,
