@@ -66,6 +66,20 @@ class LeaseDeadlineHealthAndOverviewTest(unittest.TestCase):
             sh_scm = for_host(h_scm)["sched.json"]
             self.assertNotIn("lease_deadline", sh_scm)
 
+    def test_to_worker_adjusts_lease_deadline_for_clock_skew(self):
+        ts_str = "2026-12-10 18:00"
+        want_dl = H.lease_deadline(ts_str)
+        t = float(want_dl - 3600)
+        sw = {"weight": {}, "pause": {}, "focus": {}}
+        h_ext = CF.host_defaults({"id": "rent_skew", "platform_kind": "other", "lease_until": ts_str})
+        with mock.patch.object(O, "user_hosts", return_value=[]), mock.patch.dict(O._CLOCK, {"rent_skew": -3600}, clear=False):
+            _, for_host = O._to_worker([], t, sw, None)
+            self.assertEqual(for_host(h_ext)["sched.json"].get("lease_deadline"), want_dl - 3600)
+        # 秒级小抖动（< 60s）不调整，避免每轮重写 sched.json
+        with mock.patch.object(O, "user_hosts", return_value=[]), mock.patch.dict(O._CLOCK, {"rent_skew": -12}, clear=False):
+            _, for_host = O._to_worker([], t, sw, None)
+            self.assertEqual(for_host(h_ext)["sched.json"].get("lease_deadline"), want_dl)
+
     def test_pool_has_override_skips_lease_deadline(self):
         t = 1700000000.0
         st = {"overrides": [{"kind": "deadline", "target": "lease", "at": t + 3600, "until": None}]}
@@ -192,8 +206,12 @@ class WorkerLeaseDeadlineAdmissionTest(unittest.TestCase):
             self.assertIsNotNone(hit)
             self.assertEqual(hit[0], "deadline")
             self.assertIn("租期截止", hit[1])
-            # 推演 cutoff 也取更早的 lease_deadline
-            self.assertEqual(self.w.cutoff(), (float(self.lease_dl), True))
+            # 无估时任务被更晚但严格的手动 deadline 拦截，推演 cutoff() 合并无估时限制后同样为 False
+            hit_unk = self.w.override_hit(self._req("no_est", est_min=None))
+            self.assertIsNotNone(hit_unk)
+            self.assertEqual(hit_unk[0], "deadline")
+            self.assertIn("没有估时", hit_unk[1])
+            self.assertEqual(self.w.cutoff(), (float(self.lease_dl), False))
 
 
 if __name__ == "__main__":

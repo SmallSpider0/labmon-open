@@ -599,11 +599,13 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
         if standalone or h.get("mps_vram_gb") is not None:
             sh["mps_vram_gb"] = h.get("mps_vram_gb")
-        # 外租短租主机（配置了 lease_until 的非 SCM 主机）自动下发到期前安全缓冲截止（#421），复用唯一 deadline 准入机制
+        # 外租短租主机（配置了 lease_until 的非 SCM 主机）自动下发到期前安全缓冲截止（#421），复用唯一 deadline 准入机制；
+        # 目标主机与看板存在分钟级时钟偏差（_CLOCK）时按整分钟换算到目标主机时钟，避免提前停放或放行跑不完的任务，同时防秒级抖动重写
         if host_platform(h) != "scm" and h.get("lease_until"):
             dl = lease_deadline(h.get("lease_until"))
             if dl is not None:
-                sh["lease_deadline"] = dl
+                skew = _CLOCK.get(h["id"], 0)
+                sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
         out = {"eta.json": {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog},
                "sched.json": sh, "returned.json": {"hosts": []} if standalone else gone}
         hp = _hist_payload(h, projects, t, snap)
