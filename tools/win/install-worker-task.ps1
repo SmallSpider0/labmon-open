@@ -117,6 +117,15 @@ if ($isMachine) {
   $trusted = @('S-1-5-18', 'S-1-5-32-544')                 # SYSTEM、Administrators（SID 与界面语言无关）
   $owners = $trusted + $id.User.Value
   $admins = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+  $svcSid = $null
+  if ($RunAsUser -and ($RunAsUser -ine 'SYSTEM') -and ($RunAsUser -ine 'NT AUTHORITY\SYSTEM')) {
+    try {
+      $candSid = (New-Object Security.Principal.NTAccount($RunAsUser)).Translate([Security.Principal.SecurityIdentifier])
+      if ($trusted -notcontains $candSid.Value) { $svcSid = $candSid }
+    } catch {
+      throw "无法解析 -RunAsUser 账号 '$RunAsUser' 的 SID：$($_.Exception.Message)"
+    }
+  }
   function OwnerOf($p) { (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
 
   function Assert-NoReparseChain([string]$targetPath) {
@@ -136,7 +145,7 @@ if ($isMachine) {
     }
   }
 
-  function Protect-TrustedDir([string]$dir, [bool]$allowSubdirs, [bool]$usersRead) {
+  function Protect-TrustedDir([string]$dir, [bool]$allowSubdirs, [bool]$usersRead, [string[]]$skipSubdirs = @(), [Security.Principal.SecurityIdentifier]$extraReadSid = $null) {
     Assert-NoReparseChain $dir
     $fix = "先看清里面是什么、删掉 $dir，再跑本脚本"
     $parentDir = Split-Path -Parent $dir
@@ -165,10 +174,26 @@ if ($isMachine) {
       $users = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
       $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inh, $none, 'Allow')))
     }
+    if ($null -ne $extraReadSid) {
+      $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($extraReadSid, 'ReadAndExecute', $inh, $none, 'Allow')))
+    }
     Set-Acl -LiteralPath $dir -AclObject $acl
     if ((OwnerOf $dir) -ne $admins.Value) { throw "没能把 $dir 的所有者改成 Administrators：$fix" }
 
-    $items = if ($allowSubdirs) { @(Get-ChildItem -LiteralPath $dir -Force -Recurse) } else { @(Get-ChildItem -LiteralPath $dir -Force) }
+    $items = [System.Collections.Generic.List[object]]::new()
+    if ($allowSubdirs) {
+      foreach ($top in @(Get-ChildItem -LiteralPath $dir -Force)) {
+        if ($top.PSIsContainer -and ($skipSubdirs -contains $top.Name)) { continue }
+        $items.Add($top)
+        if ($top.PSIsContainer -and -not ($top.Attributes -band $reparse)) {
+          foreach ($sub in @(Get-ChildItem -LiteralPath $top.FullName -Force -Recurse)) {
+            $items.Add($sub)
+          }
+        }
+      }
+    } else {
+      foreach ($top in @(Get-ChildItem -LiteralPath $dir -Force)) { $items.Add($top) }
+    }
     $bad = @($items | Where-Object {
       (((-not $allowSubdirs) -and $_.PSIsContainer) -or ($_.Attributes -band $reparse) -or ($owners -notcontains (OwnerOf $_.FullName))) })
     if ($bad.Count) {
@@ -181,10 +206,34 @@ if ($isMachine) {
     }
   }
 
+  function Grant-ServiceStateDir([string]$dir, [Security.Principal.SecurityIdentifier]$accountSid) {
+    Assert-NoReparseChain $dir
+    if (-not (Test-Path -LiteralPath $dir)) {
+      New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $it = Get-Item -LiteralPath $dir -Force
+    if (-not $it.PSIsContainer -or ($it.Attributes -band $reparse)) {
+      throw "状态目录不受信任（非普通目录或含链接）：$dir"
+    }
+    $acl = Get-Acl -LiteralPath $dir
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [Security.AccessControl.PropagationFlags]::None
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($who in $trusted) {
+      $sid = New-Object Security.Principal.SecurityIdentifier($who)
+      $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inh, $none, 'Allow')))
+    }
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($accountSid, 'Modify', $inh, $none, 'Allow')))
+    Set-Acl -LiteralPath $dir -AclObject $acl
+  }
+
   # 1. 加固包装脚本目录（仅允许 SYSTEM/Administrators 写、禁止子目录）
   Protect-TrustedDir $WrapperDir $false $true
 
   # 2. 加固实际执行的代码目录（WorkerHome、WorkerScript 与 AgentScript 所在目录及同级 worker/ 模块，防止普通用户替换 .py 提权）
+  # 若使用非管理员服务账号（-RunAsUser），WorkerHome 根目录及 .py 代码仍保持只读，仅对其运行状态子目录（hosts/disk/slots）授予写权限
+  $stateSubdirs = @('hosts', 'disk', 'slots')
+  $workerHomeFull = [IO.Path]::GetFullPath($WorkerHome)
   $codeDirs = [System.Collections.Generic.List[string]]::new()
   foreach ($cand in @($WorkerHome, (Split-Path -Parent $WorkerScript), $(if ($useAgent) { Split-Path -Parent $AgentScript }))) {
     if ($cand) {
@@ -193,7 +242,15 @@ if ($isMachine) {
     }
   }
   foreach ($cd in $codeDirs) {
-    Protect-TrustedDir $cd $true $true
+    $skip = if (($null -ne $svcSid) -and ($cd -ieq $workerHomeFull)) { $stateSubdirs } else { @() }
+    Protect-TrustedDir $cd $true $true $skip
+  }
+  if ($null -ne $svcSid) {
+    foreach ($sub in $stateSubdirs) {
+      Grant-ServiceStateDir (Join-Path $WorkerHome $sub) $svcSid
+    }
+    Grant-ServiceStateDir $DataRoot $svcSid
+    Grant-ServiceStateDir $LocalDir $svcSid
   }
   foreach ($entryFile in @($WorkerScript, $(if ($useAgent) { $AgentScript }))) {
     if ($entryFile -and (Test-Path -LiteralPath $entryFile)) {
@@ -232,7 +289,7 @@ if ($isMachine) {
     $tokenDir = Split-Path -Parent $tokenFull
     $protectedDirs = @([IO.Path]::GetFullPath($WrapperDir)) + @($codeDirs)
     if ($tokenDir -and ($protectedDirs -notcontains $tokenDir)) {
-      Protect-TrustedDir $tokenDir $false $false
+      Protect-TrustedDir $tokenDir $false $false @() $svcSid
     }
     if (Test-Path -LiteralPath $tokenFull) {
       $tf = Get-Item -LiteralPath $tokenFull -Force
@@ -245,6 +302,9 @@ if ($isMachine) {
       foreach ($who in $trusted) {
         $sid = New-Object Security.Principal.SecurityIdentifier($who)
         $tfAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')))
+      }
+      if ($null -ne $svcSid) {
+        $tfAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($svcSid, 'Read', 'Allow')))
       }
       Set-Acl -LiteralPath $tokenFull -AclObject $tfAcl
     }

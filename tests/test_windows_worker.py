@@ -551,9 +551,11 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             inner = base64.b64decode(m_enc.group(1)).decode("utf-16-le")
             # 闭合花括号必须位于独立行，绝不被行尾 `# gpus=0 cpus=2` 注释吞掉
             self.assertIn("& {\npython train.py --lr 1e-3; exit 0   # gpus=0 cpus=2\n  }", inner)
+            # 在求值任何条件前先保存 $?，确保失败的 cmdlet 不会丢失非终止错误状态
+            self.assertIn("  }\n  $__ok = $?\n  $__lec = $LASTEXITCODE\n", inner)
             self.assertIn("'C:\\work\\proj\\state\\j''1.rc'", script)
             self.assertIn("WriteAllText", script)
-            self.assertIn("$LASTEXITCODE", script)
+            self.assertIn("$__ok = $?\n$__lec = $LASTEXITCODE\n", script)
 
             # cmd 模式：不用 rem 吞掉整行 `&`，且剥离行尾 `#` 资源提示避免传给目标程序
             with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
@@ -909,6 +911,51 @@ class WindowsReviewRegressionTest(unittest.TestCase):
         self.assertEqual(set(mine[id(q_job)]), {100, 105})
         self.assertTrue(set(mine[id(s_job)]).isdisjoint(mine[id(q_job)]))
 
+    def test_win_scan_procs_sets_hpid_for_gpu_owners(self):
+        """Windows 进程表必须写入 hpid=pid，确保 gpu_owners 将训练进程正确归属为 job 而非 other。"""
+        k32 = _FakeKernel32()
+        k32.proc_list = [
+            (200, 10, "powershell.exe", 200 * 100000, 300 * 100000, 50 * 1024 * 1024, 1700000000),
+            (201, 200, "python.exe", 800 * 100000, 1200 * 100000, 2048 * 1024 * 1024, 1700000001),
+        ]
+        procs = OS.win_scan_procs(k32=k32, psapi=k32)
+        self.assertEqual(procs[200]["hpid"], 200)
+        self.assertEqual(procs[201]["hpid"], 201)
+        j = {"kind": "queue", "pid": 200, "name": "train", "project": "p1", "gpus": ["GPU-0"]}
+        mine = W.job_procs(procs, [j], self_pid=10)
+        gp = W.gpu_owners(
+            [(201, 8192.0, "GPU-0")],
+            procs,
+            {pid: j for pid in mine[id(j)]},
+            None,
+            no_ka=True,
+        )
+        self.assertEqual(len(gp), 1)
+        self.assertEqual(gp[0]["owner"], "job")
+        self.assertIs(gp[0]["_j"], j)
+
+    def test_win_measure_preserves_parent_cpu_delta_when_child_exits(self):
+        """Windows 子进程退出不向父进程累加 CPU：按 (pid, start) 逐成员差分，父进程增量不被抵消为 0。"""
+        with tempfile.TemporaryDirectory() as td, _iso_win_worker(td):
+            w = W.Worker("win-pc", standalone=True)
+            j = {"kind": "queue", "pid": 200, "name": "train", "project": "p1", "gpus": [], "t0": 1000.0}
+            # 第 1 拍：父进程累计 10s (1000 ticks)，DataLoader 子进程累计 100s (10000 ticks)
+            procs1 = {
+                200: {"comm": "python.exe", "state": "R", "ppid": 10, "pgid": 200, "sid": None,
+                      "ticks": 1000, "hpid": 200, "rss": 1024 * 1024, "start": 500001},
+                201: {"comm": "python.exe", "state": "R", "ppid": 200, "pgid": 201, "sid": None,
+                      "ticks": 10000, "hpid": 201, "rss": 1024 * 1024, "start": 500002},
+            }
+            w.measure(j, [200, 201], procs1, [], {}, {}, [j], 1010.0)
+            # 第 2 拍（+10s）：子进程 201 已退出，父进程 200 累计升至 20s (2000 ticks)
+            procs2 = {
+                200: {"comm": "python.exe", "state": "R", "ppid": 10, "pgid": 200, "sid": None,
+                      "ticks": 2000, "hpid": 200, "rss": 1024 * 1024, "start": 500001},
+            }
+            w.measure(j, [200], procs2, [], {}, {}, [j], 1020.0)
+            self.assertAlmostEqual(j["use"]["cpu_s"], 10.0, places=2)
+            self.assertAlmostEqual(j["use"]["cores"], 1.0, places=2)
+
 
 class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
@@ -917,7 +964,7 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
         for needle in (
             "UserLogon", "MachineBoot",
             "S-1-5-18", "S-1-5-32-544", "ReparsePoint",
-            "Assert-NoReparseChain", "Protect-TrustedDir", r"C:\ProgramData\labmon\runtime",
+            "Assert-NoReparseChain", "Protect-TrustedDir", "Grant-ServiceStateDir", "$svcSid", r"C:\ProgramData\labmon\runtime",
             "ExecutionTimeLimit ([TimeSpan]::Zero)", "RestartCount 999",
             "DontStopIfGoingOnBatteries", "LABMON_NO_KA", "LABMON_LOW_PRIORITY",
             "-AgentScript", "-ServerUrl", "-TokenFile", "-CaCert",

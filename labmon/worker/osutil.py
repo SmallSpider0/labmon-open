@@ -823,11 +823,14 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         "  & {\n"
         "%s\n"
         "  }\n"
-        "  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }\n"
-        "  if ($?) { exit 0 } else { exit 1 }\n"
+        "  $__ok = $?\n"
+        "  $__lec = $LASTEXITCODE\n"
+        "  if ($null -ne $__lec -and $__lec -ne 0) { exit [int]$__lec }\n"
+        "  if ($__ok) { exit 0 } else { exit 1 }\n"
         "} catch {\n"
         "  Write-Error $_\n"
-        "  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit [int]$LASTEXITCODE }\n"
+        "  $__lec = $LASTEXITCODE\n"
+        "  if ($null -ne $__lec -and $__lec -ne 0) { exit [int]$__lec }\n"
         "  exit 1\n"
         "}"
     ) % cmd
@@ -836,7 +839,9 @@ def build_job_command(name, cmd, env_file, rcf, *, env=None, guest_adj=None, nic
         "# labmon-job:%s\n"
         "$__exe = %s\n"
         "& $__exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '%s'\n"
-        "$__rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
+        "$__ok = $?\n"
+        "$__lec = $LASTEXITCODE\n"
+        "$__rc = if ($null -ne $__lec) { [int]$__lec } elseif ($__ok) { 0 } else { 1 }\n"
         "[System.IO.File]::WriteAllText(%s, \"$__rc`n\")\n"
         "exit $__rc"
     ) % (safe_name, exe_ps, enc, rc_ps)
@@ -997,15 +1002,18 @@ def win_proc_start(pid, k32=None):
 
 
 def _win_proc_metrics(pid, k32, psapi):
-    """查询单个 Windows 进程的 (ticks_100hz, rss_bytes)。权限不足或已退出返回 (0, 0)。"""
+    """查询单个 Windows 进程的 (ticks_100hz, rss_bytes, start_ft_u64)。权限不足或已退出返回 (0, 0, None)。"""
     h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not h:
-        return 0, 0
-    ticks, rss = 0, 0
+        return 0, 0, None
+    ticks, rss, start_u64 = 0, 0, None
     try:
         ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
         if k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
             ticks = (_ft_u64(kt) + _ft_u64(ut)) // 100000
+            cv = _ft_u64(ct)
+            if cv > 0:
+                start_u64 = cv
         mem_fn = getattr(k32, "K32GetProcessMemoryInfo", None) or (getattr(psapi, "GetProcessMemoryInfo", None) if psapi is not None else None)
         if mem_fn is not None:
             pmc = PROCESS_MEMORY_COUNTERS()
@@ -1016,12 +1024,12 @@ def _win_proc_metrics(pid, k32, psapi):
         pass
     finally:
         k32.CloseHandle(ctypes.c_void_p(h))
-    return ticks, rss
+    return ticks, rss, start_u64
 
 
 def win_scan_procs(k32=None, psapi=None):
     """Win32 CreateToolhelp32Snapshot + GetProcessTimes + GetProcessMemoryInfo 采集全机进程表，
-    返回与 measure.scan_procs 同形字典：{pid: {comm, state, ppid, pgid, sid, ticks, hpid, rss}}。"""
+    返回与 measure.scan_procs 同形字典：{pid: {comm, state, ppid, pgid, sid, ticks, hpid, rss, start}}。"""
     k32 = _win_dll("kernel32") if k32 is None else k32
     if k32 is None:
         return {}
@@ -1040,10 +1048,10 @@ def win_scan_procs(k32=None, psapi=None):
             if pid > 0:
                 ppid = int(pe.th32ParentProcessID)
                 comm = str(pe.szExeFile or "")
-                ticks, rss = _win_proc_metrics(pid, k32, psapi)
+                ticks, rss, start_u64 = _win_proc_metrics(pid, k32, psapi)
                 out[pid] = {
                     "comm": comm, "state": "R", "ppid": ppid, "pgid": pid, "sid": None,
-                    "ticks": ticks, "hpid": None, "rss": rss,
+                    "ticks": ticks, "hpid": pid, "rss": rss, "start": start_u64,
                 }
             ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
     finally:

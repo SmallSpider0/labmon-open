@@ -977,6 +977,7 @@ class MeasureMixin:
         u = j.setdefault("use", {})
         ram = sum(mem_of(p, procs) for p in pids) / _C.GIB
         ticks = sum(procs[p]["ticks"] for p in pids)
+        cur_pticks = {p: (procs[p].get("start"), procs[p]["ticks"]) for p in pids} if _OS.is_windows() else None
         io = [proc_io(p) for p in pids]
         rd, wr = sum(x[0] for x in io), sum(x[1] for x in io)
         vr = [g for g in gp if g["_j"] is j]
@@ -994,7 +995,20 @@ class MeasureMixin:
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:
                 u["sus_s"] = round(u.get("sus_s", 0.0) + t - u["t"], 1)
-            dc = cpu_since(ticks, u.get("ticks"))
+            prev_pticks = j.get("_pticks")
+            if cur_pticks is not None and prev_pticks is not None:
+                # Windows GetProcessTimes 不向父进程累加已退出子进程 CPU：按 (pid, start) 逐成员差分再汇总，
+                # 避免 DataLoader 等子进程退出时把父进程或其他成员的真实 CPU 增量扣掉（#403）
+                dticks = 0
+                for p, (pst, ptk) in cur_pticks.items():
+                    prev = prev_pticks.get(p)
+                    if prev is not None and prev[0] == pst:
+                        dticks += max(0, ptk - prev[1])
+                    else:
+                        dticks += max(0, ptk)
+                dc = dticks / _OS.clk_tck()
+            else:
+                dc = cpu_since(ticks, u.get("ticks"))
             u["cores"] = round(dc / (t - u["t"]), 2)
             u["cpu_s"], u["wall_s"] = u.get("cpu_s", 0) + dc, u.get("wall_s", 0) + t - u["t"]
             drd, dwr = max(0, rd - u.get("rchar", rd)), max(0, wr - u.get("wchar", wr))
@@ -1023,6 +1037,8 @@ class MeasureMixin:
             u["sus_on"] = True
         else:
             u.pop("sus_on", None)
+        if cur_pticks is not None:
+            j["_pticks"] = cur_pticks
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=round(ram, 2), ram_peak=round(max(ram, u.get("ram_peak") or 0), 2),
                  vram=None if vram_unmeasured else vram,
                  vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),
