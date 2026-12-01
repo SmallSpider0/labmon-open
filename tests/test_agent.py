@@ -162,6 +162,13 @@ class AgentConfigAndPermTest(unittest.TestCase):
         self.assertLessEqual(w.mem_room(), 12.0)
         snap = w.snapshot({"tags": {}})
         self.assertAlmostEqual(snap["cards"][0]["free"], 8.0 * 1024.0, places=1)
+        # P2 回归：sim_snapshot 推演快照同样保留 vram_quota_gb 上限，不恢复成 24 GiB
+        sim = wm.sim_snapshot(snap, cut=None)
+        self.assertAlmostEqual(sim["cards"][0]["free"], 8.0 * 1024.0, places=1)
+        self.assertLessEqual(sim["cards"][0]["total"], 8.0 * 1024.0 + 0.1)
+        # 二次 sim_snapshot 幂等
+        sim2 = wm.sim_snapshot(sim, cut=None)
+        self.assertAlmostEqual(sim2["cards"][0]["free"], 8.0 * 1024.0, places=1)
 
 
 class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
@@ -522,6 +529,137 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         self.assertIn("alice log ok", "\n".join(d_ok["lines"]))
         c_deny, _ = self._req("GET", f"/api/queue/log?project=proj-alice&jobs=queues/gpu.txt&job=a1&host=ag-node&root={proj_root}", token=bob_tok)
         self.assertEqual(c_deny, 403)
+
+    def test_sync_failure_preserves_jsonl_offsets_until_200(self):
+        """P1 回归：sync_once 遇到 503/断网失败时不推进 _ev_offset/_usage_offset，恢复后完整重发不丢数据。"""
+        ok, _ = self.agent.sync_once()
+        self.assertTrue(ok)
+        hdir = self.wh_dir / "hosts" / "ag-node"
+        hdir.mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        (hdir / "usage.jsonl").write_text(json.dumps({"t0": now - 60, "t1": now, "name": "u1", "project": "proj-a"}) + "\n", encoding="utf-8")
+        (hdir / "events.jsonl").write_text(json.dumps({"t": now, "kind": "start", "msg": "ev1"}) + "\n", encoding="utf-8")
+
+        sent_batches = []
+        orig_req = self.agent.http.request
+
+        def fake_req(method, path, body=None, timeout=30.0):
+            if path == "/api/agent/sync":
+                sent_batches.append((len(body.get("usage") or []), len(body.get("events") or [])))
+                if len(sent_batches) == 1:
+                    return 503, {"error": "unavailable"}
+            return orig_req(method, path, body=body, timeout=timeout)
+
+        with mock.patch.object(self.agent.http, "request", side_effect=fake_req):
+            ok1, c1 = self.agent.sync_once()
+            self.assertFalse(ok1)
+            self.assertEqual(c1, 503)
+            ok2, c2 = self.agent.sync_once()
+            self.assertTrue(ok2)
+            self.assertEqual(c2, 200)
+        # 第一次 503 发了 (1, 1)，第二次恢复 200 必须再次发送 (1, 1) 而非 (0, 0)
+        self.assertEqual(sent_batches, [(1, 1), (1, 1)])
+
+    def test_merged_probe_unique_queue_ids_across_projects(self):
+        """P1 回归：同一 Agent 主机上两个项目有同名队列 id（如 train）但路径不同，合并探针不互覆盖、各项目精准回映。"""
+        root_a = self.work_dir / "proj_a"
+        root_b = self.work_dir / "proj_b"
+        (root_a / "queues").mkdir(parents=True, exist_ok=True)
+        (root_b / "queues").mkdir(parents=True, exist_ok=True)
+        (root_a / "queues" / "train.txt").write_text("job_a|echo a\n", encoding="utf-8")
+        (root_b / "queues" / "train.txt").write_text("job_b|echo b\n", encoding="utf-8")
+        PJ.put_config("proj-m1", (
+            'id = "proj-m1"\ntitle = "M1"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "train"\nhost = "ag-node"\n'
+            f'root = "{root_a}"\njobs = "queues/train.txt"\n'
+        ), {}, None, owner="boss")
+        PJ.put_config("proj-m2", (
+            'id = "proj-m2"\ntitle = "M2"\n'
+            '[[hosts]]\nid = "ag-node"\n'
+            '[[queues]]\nid = "train"\nhost = "ag-node"\n'
+            f'root = "{root_b}"\njobs = "queues/train.txt"\n'
+        ), {}, None, owner="boss")
+
+        cfg_a = PJ.load_cfg("proj-m1")
+        cfg_b = PJ.load_cfg("proj-m2")
+        host_a = next(h for h in cfg_a["hosts"] if h["id"] == "ag-node")
+        host_b = next(h for h in cfg_b["hosts"] if h["id"] == "ag-node")
+        AG.register_probe_spec("ag-node", "proj-m1", C.probe_spec(cfg_a, host_a))
+        AG.register_probe_spec("ag-node", "proj-m2", C.probe_spec(cfg_b, host_b))
+
+        merged = AG._merged_probe_spec("ag-node", next(h for h in CF.active_hosts() if h["id"] == "ag-node"))
+        qids = [q["id"] for q in merged["queues"]]
+        self.assertEqual(len(qids), 2)
+        self.assertEqual(len(set(qids)), 2)
+
+        # 用真实的 probe.py 采集（通过 sync_once 拉取 bundle 后再跑一次同步）
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+
+        pa, ea = AG.probe_for_project(cfg_a, host_a)
+        pb, eb = AG.probe_for_project(cfg_b, host_b)
+        self.assertIsNone(ea)
+        self.assertIsNone(eb)
+        names_a = [j["name"] for j in pa["queues"]["train"]["jobs"]]
+        names_b = [j["name"] for j in pb["queues"]["train"]["jobs"]]
+        self.assertEqual(names_a, ["job_a"])
+        self.assertEqual(names_b, ["job_b"])
+        # 确认各项目拿到的探针 queues 只含本项目自己的队列，不混入其他项目
+        self.assertEqual(set(pa["queues"].keys()), {"train"})
+        self.assertEqual(set(pb["queues"].keys()), {"train"})
+
+    def test_sliding_par_window_deadlock_matches_worker_pure(self):
+        """P1 回归：par=2 任务顺序 a,b,c,d 且 b,c 都依赖 d（窗口滑动后死锁）必须被 Agent 与 worker.pure 一致拒绝。"""
+        from labmon.worker import pure as WP
+        txt = (
+            "# labmon: par=2\n"
+            "a|echo a\n"
+            "b|echo b # after=d\n"
+            "c|echo c # after=d\n"
+            "d|echo d\n"
+        )
+        # 核对 worker.pure 确实判死锁
+        blk = WP.par_window_blocks([("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
+                                   {("proj-a", n) for n in ("a", "b", "c", "d")})
+        self.assertTrue(blk)
+        # 核对 labmon_agent._check_cycle 同样拒绝（共享 worker.pure 与离线 fallback 均一致）
+        cyc = LA._check_cycle(txt, "proj-a", set(), set(), set())
+        self.assertIsNotNone(cyc)
+        self.assertIn("并行窗口 par=2 被占满", cyc)
+        self.assertEqual(
+            LA._par_window_blocks_fallback(
+                [("proj-a", ["a", "b", "c", "d"], {"b": [("proj-a", "d")], "c": [("proj-a", "d")]}, 2)],
+                {("proj-a", n) for n in ("a", "b", "c", "d")},
+            ),
+            blk,
+        )
+
+    def test_worker_home_change_invalidates_put_sig_and_syncs_sched(self):
+        """P1 回归：外部机修改 data_root 切换 worker_home 后，必须使旧 _put_sig 失效并在新目录落盘 sched.json。"""
+        # 给 ag-node 放一份 sched.json 下发数据
+        AG.set_put("ag-node", {"sched.json": {"pause": {"proj-a": True}}})
+        ok1, _ = self.agent.sync_once()
+        self.assertTrue(ok1)
+        old_sched = self.wh_dir / "hosts" / "ag-node" / "sched.json"
+        self.assertTrue(old_sched.is_file())
+
+        # 通过外部机编辑接口把 data_root 切到新目录（sched 内容不变）
+        new_root = self.tmp / "agent_work_v2"
+        new_root.mkdir(parents=True, exist_ok=True)
+        code, res = self._req("PUT", "/api/hosts/external/ag-node", {
+            "data_root": str(new_root),
+        }, token=self.admin_tok)
+        self.assertEqual(code, 200, res)
+
+        # 下一轮 sync 必须把 sched.json 写进新的 worker_home，而非继续确认旧目录签名
+        ok2, _ = self.agent.sync_once()
+        self.assertTrue(ok2)
+        new_sched = new_root / "labmon" / "hosts" / "ag-node" / "sched.json"
+        self.assertTrue(new_sched.is_file(), f"新 worker_home 缺少 sched.json（当前 worker_home={self.agent.worker_home}）")
+        self.assertTrue(json.loads(new_sched.read_text(encoding="utf-8")).get("pause", {}).get("proj-a"))
 
 
 class AgentMultiHostIsolationTest(unittest.TestCase):

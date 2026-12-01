@@ -155,39 +155,101 @@ class _FileLock:
 
 
 # ---------------- 队列纯 Python 逻辑（与 queuectl.py / worker/pure.py 同口径） ----------------
-def _par_window_blocks(lanes, todo_keys):
-    """并行清单窗口死锁唯一判定（与 worker/pure.py:par_window_blocks 同算法）。"""
+_PURE_MOD_CACHE: Dict[str, Any] = {}
+
+
+def _load_worker_pure(worker_home: Optional[str] = None):
+    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home 或与本文件同目录）。"""
+    import importlib.util
+    cands = []
+    if worker_home:
+        cands.append(os.path.join(worker_home, "worker", "pure.py"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker", "pure.py"))
+    for p in cands:
+        if not os.path.isfile(p):
+            continue
+        try:
+            st = os.stat(p)
+            key = "%s:%d:%d" % (p, st.st_mtime_ns, st.st_size)
+            cached = _PURE_MOD_CACHE.get(key)
+            if cached is not None:
+                return cached
+            spec = importlib.util.spec_from_file_location("_labmon_agent_worker_pure", p)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _PURE_MOD_CACHE.clear()
+                _PURE_MOD_CACHE[key] = mod
+                return mod
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _par_window_blocks_fallback(lanes, active, gangs=None):
+    """未拉取 worker/pure.py 时的离线兜底：与 worker.pure.par_window_blocks 逐行同口径的不动点滑窗判定。"""
+    act = set(active or ())
+    gang_map = gangs or {}
+    rems = [list(jobs) for _, jobs, _, _ in lanes]
+    node_deps = {}
+    node_lanes = {}
+    for i, (proj, jobs, deps, _par) in enumerate(lanes):
+        dmap = deps or {}
+        for n in jobs:
+            k = (proj, n)
+            node_lanes.setdefault(k, []).append(i)
+            ds = node_deps.setdefault(k, set())
+            for dep in dmap.get(n) or ():
+                dk = (dep[0], dep[1])
+                if dk in act:
+                    ds.add(dk)
+    nodes = set(node_lanes)
+    ok = set()
+    changed = True
+    while changed:
+        changed = False
+        in_win = []
+        for i, (proj, _jobs, _deps, par) in enumerate(lanes):
+            p_eff = par if par and par > 1 else 1
+            in_win.append({(proj, n) for n in rems[i][:p_eff]})
+        ready = set()
+        for k in nodes - ok:
+            if not node_deps.get(k, set()).issubset(ok):
+                continue
+            if all(k in in_win[i] for i in node_lanes[k]):
+                ready.add(k)
+        if not ready:
+            break
+        add = set()
+        for k in ready:
+            mates = gang_map.get(k)
+            if mates:
+                grp = (set(mates) | {k}) & nodes
+                if grp.issubset(ready | ok):
+                    add.add(k)
+            else:
+                add.add(k)
+        if not add:
+            break
+        ok |= add
+        changed = True
+        for i, (proj, _jobs, _deps, _par) in enumerate(lanes):
+            rems[i] = [n for n in rems[i] if (proj, n) not in ok]
     out = {}
-    for idx, (proj, order, deps_map, par) in enumerate(lanes):
-        if par <= 1 or len(order) <= par:
-            continue
-        win = order[:par]
-        outside = set(order[par:])
-        if not outside:
-            continue
-        need = {}
-        all_blocked = True
-        for nm in win:
-            ds = deps_map.get(nm) or []
-            if not ds:
-                all_blocked = False
-                break
-            has_out = False
-            for dp, dn in ds:
-                if dp == proj and dn in outside:
-                    has_out = True
-                    need[dn] = True
-                elif (dp, dn) in todo_keys:
-                    pass
-                else:
-                    all_blocked = False
-                    break
-            if not all_blocked or not has_out:
-                all_blocked = False
-                break
-        if all_blocked and need:
-            out[idx] = (list(win), [n for n in order[par:] if n in need])
+    for i, (_proj, _jobs, _deps, par) in enumerate(lanes):
+        p_eff = par if par and par > 1 else 1
+        if p_eff > 1 and len(rems[i]) > p_eff:
+            out[i] = (rems[i][:p_eff], rems[i][p_eff:])
     return out
+
+
+def _par_window_blocks(lanes, todo_keys, worker_home: Optional[str] = None):
+    """并行清单窗口死锁判定：直接复用唯一 worker.pure.par_window_blocks（离线未解包时回退同算法）。"""
+    mod = _load_worker_pure(worker_home)
+    fn = getattr(mod, "par_window_blocks", None) if mod is not None else None
+    if callable(fn):
+        return fn(lanes, todo_keys)
+    return _par_window_blocks_fallback(lanes, todo_keys)
 
 
 def _env_path_for(root: str, jobs: str) -> str:
@@ -256,7 +318,8 @@ def _dep_keys(cmd: str, project: str) -> List[Tuple[str, str]]:
     return out
 
 
-def _check_cycle(text: str, project: str, done: set, failed: set, running: set) -> Optional[str]:
+def _check_cycle(text: str, project: str, done: set, failed: set, running: set,
+                 worker_home: Optional[str] = None) -> Optional[str]:
     m = PAR_RE.search(text or "")
     par = max(1, int(m.group(1))) if m else 1
     run_order, wait_order, cmds = [], [], {}
@@ -316,7 +379,7 @@ def _check_cycle(text: str, project: str, done: set, failed: set, running: set) 
     if direct:
         return direct
     if par > 1:
-        win_blk = _par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order})
+        win_blk = _par_window_blocks([(project, order, deps_map, par)], {(project, n) for n in order}, worker_home=worker_home)
         if 0 in win_blk:
             win, outside = win_blk[0]
             w_adj = {n: list(vs) for n, vs in adj.items()}
@@ -483,15 +546,33 @@ class LabmonAgent:
             pass
         self._bundle_sha = sha
 
-    def _apply_host_cfg(self, hcfg: dict) -> None:
+    def _apply_host_cfg(self, hcfg: dict) -> bool:
+        """应用服务端下发的主机配置；若 worker_home 发生变化，使旧目录的路径相关缓存失效并返回 True。"""
         if not isinstance(hcfg, dict):
-            return
+            return False
+        wh_changed = False
         with self._cfg_lock:
+            old_wh = os.path.normpath(self.worker_home)
             self._host_cfg = dict(hcfg)
             if hcfg.get("data_root"):
                 self.data_root = _expand(hcfg["data_root"])
             if hcfg.get("worker_home"):
                 self.worker_home = _expand(hcfg["worker_home"])
+            elif hcfg.get("data_root"):
+                self.worker_home = os.path.join(self.data_root, "labmon")
+            new_wh = os.path.normpath(self.worker_home)
+            if new_wh != old_wh:
+                wh_changed = True
+        if wh_changed:
+            # 目录切换：旧目录的 put 签名、bundle 版本与日志游标全部失效，确保新目录完整落盘配置与代码包
+            self._put_sig = ""
+            self._bundle_sha = self._read_bundle_sha()
+            self._ev_offset = 0
+            self._usage_offset = 0
+            self._log_offset = 0
+            self._first_sync = True
+            self._wake_sync.set()
+        return wh_changed
 
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         env = dict(os.environ)
@@ -598,22 +679,23 @@ class LabmonAgent:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---------------- 采集与探针 ----------------
-    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False) -> List[dict]:
+    def _read_tail_jsonl(self, path: str, offset_attr: str, max_rows: int, full: bool = False) -> Tuple[List[dict], int]:
+        """只读增量 JSONL 并返回 (行列表, 新游标)，绝不提前修改自身游标（仅在 sync 成功后由调用方提交）。"""
+        cur_off = getattr(self, offset_attr, 0)
         if not os.path.isfile(path):
-            return []
+            return [], 0
         try:
             sz = os.path.getsize(path)
-            off = 0 if full else getattr(self, offset_attr, 0)
+            off = 0 if full else cur_off
             if off > sz:
                 off = 0
             if not full and off == sz:
-                return []
+                return [], off
             with open(path, "rb") as fh:
                 if off > 0:
                     fh.seek(off)
                 raw = fh.read()
                 new_off = fh.tell()
-            setattr(self, offset_attr, new_off)
             rows = []
             for line in raw.decode("utf-8", "replace").splitlines():
                 line = line.strip()
@@ -625,9 +707,9 @@ class LabmonAgent:
                         rows.append(d)
                 except ValueError:
                     continue
-            return rows[-max_rows:]
+            return rows[-max_rows:], new_off
         except OSError:
-            return []
+            return [], cur_off
 
     def _read_log_tail(self, path: str, max_lines: int = 80) -> List[str]:
         if not os.path.isfile(path):
@@ -761,7 +843,7 @@ class LabmonAgent:
             target = os.path.join(hdir, name)
             _write_atomic(target, json.dumps(val, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-    def sync_once(self) -> Tuple[bool, int]:
+    def sync_once(self, _retry_wh: bool = True) -> Tuple[bool, int]:
         """执行一轮 sync 上报并处理响应。返回 (是否成功, HTTP 状态码)。"""
         hdir = self._host_dir()
         status = None
@@ -785,14 +867,20 @@ class LabmonAgent:
                 stopped = None
 
         full = self._first_sync
-        events = self._read_tail_jsonl(os.path.join(hdir, "events.jsonl"), "_ev_offset", 200, full=full)
-        usage = self._read_tail_jsonl(os.path.join(hdir, "usage.jsonl"), "_usage_offset", 3000 if full else 120, full=full)
+        events, next_ev_off = self._read_tail_jsonl(os.path.join(hdir, "events.jsonl"), "_ev_offset", 200, full=full)
+        usage, next_usage_off = self._read_tail_jsonl(os.path.join(hdir, "usage.jsonl"), "_usage_offset", 3000 if full else 120, full=full)
         log_lines = self._read_log_tail(os.path.join(hdir, "worker.log"), 60)
         regs = self._read_local_regs(hdir) if status is None else []
 
         with self._cfg_lock:
             pspec = dict(self._probe_spec) if isinstance(self._probe_spec, dict) else None
         probe = self._run_probe_spec(pspec) if pspec else None
+
+        # 若本地 host 目录尚缺 sched.json（如目录新建/被清），强制清空 put_sig 请求完整下发
+        send_put_sig = self._put_sig
+        if send_put_sig and not os.path.isfile(os.path.join(hdir, "sched.json")):
+            send_put_sig = ""
+            self._put_sig = ""
 
         body = {
             "clock": int(time.time()),
@@ -804,24 +892,30 @@ class LabmonAgent:
             "usage": usage,
             "regs": regs,
             "probe": probe,
-            "put_sig": self._put_sig,
+            "put_sig": send_put_sig,
             "meta": self._collect_meta(),
         }
         code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0)
         if code != 200 or not isinstance(resp, dict):
             return False, code
+        # 仅在服务端确认 200 后才提交增量日志游标，失败时下次自动重发不丢记录
+        self._ev_offset = next_ev_off
+        self._usage_offset = next_usage_off
         self._first_sync = False
+
         if isinstance(resp.get("sync_interval"), (int, float)) and resp["sync_interval"] >= 5:
             self.interval = int(resp["sync_interval"])
+        wh_changed = False
         if isinstance(resp.get("host_cfg"), dict):
-            self._apply_host_cfg(resp["host_cfg"])
+            wh_changed = self._apply_host_cfg(resp["host_cfg"])
         if isinstance(resp.get("probe_spec"), dict):
             with self._cfg_lock:
                 self._probe_spec = resp["probe_spec"]
         if isinstance(resp.get("put"), dict):
             self._write_put_files(resp["put"])
             self._put_sig = str(resp.get("put_sig") or "")
-        elif resp.get("put_sig"):
+        elif resp.get("put_sig") and not wh_changed:
+            # 目录切换时绝不确认旧目录的 put_sig，等新目录拿到完整 put 后再记签名
             self._put_sig = str(resp["put_sig"])
 
         # 按需拉取最新 worker/probe 代码包（仅在需要时）
@@ -833,6 +927,10 @@ class LabmonAgent:
 
         for cmd in resp.get("commands") or []:
             self._handle_and_ack(cmd)
+
+        # 若本轮切换了 worker_home 且响应未携带 put，立即以空 put_sig 补发一轮，确保新目录立刻落盘 sched.json 等配置
+        if wh_changed and not isinstance(resp.get("put"), dict) and _retry_wh:
+            return self.sync_once(_retry_wh=False)
         return True, code
 
     # ---------------- 白名单结构化控制动作执行 ----------------
@@ -1249,7 +1347,7 @@ class LabmonAgent:
             else:
                 merged_lines = raw_lines + ins_lines
             merged_txt = "\n".join(merged_lines) + ("\n" if merged_lines else "")
-            cyc = _check_cycle(merged_txt, project, done, failed, cur)
+            cyc = _check_cycle(merged_txt, project, done, failed, cur, worker_home=self.worker_home)
             if cyc:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "写入后依赖成环，已拒绝落盘：%s" % cyc}}
             _write_atomic(jp, merged_txt)
@@ -1332,7 +1430,7 @@ class LabmonAgent:
             else:
                 out_lines = [l for i, l in enumerate(raw_lines) if i not in drop_idx] + moved_lines
             new_txt = "\n".join(out_lines) + ("\n" if out_lines else "")
-            cyc = _check_cycle(new_txt, project, done, failed, cur)
+            cyc = _check_cycle(new_txt, project, done, failed, cur, worker_home=self.worker_home)
             if cyc:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "重排后依赖成环，已拒绝落盘：%s" % cyc}}
             changed = new_txt != txt
@@ -1387,7 +1485,7 @@ class LabmonAgent:
             new_txt = "\n".join(raw_lines) + "\n"
             st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
             cur, done, failed = _read_queue_state(st_dir)
-            cyc = _check_cycle(new_txt, project, done, failed, cur)
+            cyc = _check_cycle(new_txt, project, done, failed, cur, worker_home=self.worker_home)
             if cyc:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "调整并行数后依赖成环或窗口死锁，已拒绝落盘：%s" % cyc}}
             _write_atomic(jp, new_txt)

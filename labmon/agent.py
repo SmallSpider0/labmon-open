@@ -431,6 +431,12 @@ def register_probe_spec(hid: str, project_id: str, spec: dict) -> None:
         ch.probe_specs[str(project_id)] = spec
 
 
+def _merged_queue_id(q: dict) -> str:
+    """为跨项目合并后的探针队列生成基于路径的唯一 ID，杜绝不同项目同名队列（如 train）互相覆盖。"""
+    key = f"{q.get('type') or ''}|{q.get('root') or ''}|{q.get('jobs') or ''}"
+    return "q:" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
 def _merged_probe_spec(hid: str, h: dict) -> dict:
     """合并该主机上所有活跃项目登记的 probe_spec，供 Agent 本地一次运行 probe 满足全部项目。"""
     ch = _chan(hid)
@@ -452,11 +458,15 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
                 continue
             qk = (q.get("type"), q.get("root"), q.get("jobs"))
             # 同一条清单在多个规格中出现时保留完整配置（若某一方未开 sleep_skip 则不短路）
+            # 并统一分配跨项目唯一的路径探针 ID，避免不同项目同名 id（如 train）在 probe.main() 中互相覆盖
+            q_copy = dict(q)
+            if not q_copy.get("discover"):
+                q_copy["id"] = _merged_queue_id(q_copy)
             prev = queues_by_key.get(qk)
             if prev is None:
-                queues_by_key[qk] = dict(q)
-            elif prev.get("sleep_skip") and not q.get("sleep_skip"):
-                queues_by_key[qk] = dict(q)
+                queues_by_key[qk] = q_copy
+            elif prev.get("sleep_skip") and not q_copy.get("sleep_skip"):
+                queues_by_key[qk] = q_copy
         for ej in sp.get("explicit_jobs") or []:
             explicit_jobs.add(str(ej))
     wh = h["worker_home"].rstrip("/")
@@ -772,16 +782,27 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
     probe = st.get("probe") if isinstance(st.get("probe"), dict) else None
     want_qs = [q for q in spec.get("queues") or [] if not q.get("discover")]
     p_qs = (probe.get("queues") or {}) if probe else {}
+
+    def _find_queue_res(q: dict) -> dict | None:
+        """只按唯一探针 ID 或路径键匹配当前项目队列，绝不误拿其他项目同名 id 的结果。"""
+        mid = _merged_queue_id(q)
+        if mid in p_qs and isinstance(p_qs[mid], dict):
+            return p_qs[mid]
+        qk = f"{q.get('root')}|{q.get('jobs')}"
+        for qv in p_qs.values():
+            if isinstance(qv, dict) and qv.get("_key") == qk:
+                return qv
+        # 兼容单项目未合并探针（条目未打 _key 时按原 id 回退）
+        qid = q.get("id")
+        if qid and qid in p_qs and isinstance(p_qs[qid], dict) and not p_qs[qid].get("_key"):
+            return p_qs[qid]
+        return None
+
     # 若探针结果缺失本项目任一队列（例如刚 worker add 或首次采集），在线时同步触发一次 probe_now
     need_now = probe is None
     if not need_now and want_qs:
-        have_paths = set()
-        for qv in p_qs.values():
-            if isinstance(qv, dict) and qv.get("_key"):
-                have_paths.add(qv["_key"])
         for q in want_qs:
-            qk = f"{q.get('root')}|{q.get('jobs')}"
-            if q.get("id") not in p_qs and qk not in have_paths:
+            if _find_queue_res(q) is None:
                 need_now = True
                 break
     if need_now:
@@ -791,18 +812,16 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
         if probe is None:
             return None, res.get("error") or "Agent 暂未上报探针数据"
 
-    # 按本项目 spec 的队列 id 映射（Agent 合并多项目探针时按 (root, jobs) 产出并附 _key）
+    # 只回映当前项目 spec 声明的队列，按本项目自己的 q["id"] 索引，不混入其他项目的队列结果
     out = dict(probe)
-    mapped_q = dict(p_qs)
-    by_key = {}
-    for qid, qv in p_qs.items():
-        if isinstance(qv, dict) and qv.get("_key"):
-            by_key[qv["_key"]] = qv
+    mapped_q: dict = {}
     for q in spec.get("queues") or []:
         qid = q.get("id")
-        qk = f"{q.get('root')}|{q.get('jobs')}"
-        if qid and qid not in mapped_q and qk in by_key:
-            mapped_q[qid] = by_key[qk]
+        if not qid:
+            continue
+        found = _find_queue_res(q)
+        if found is not None:
+            mapped_q[qid] = found
     out["queues"] = mapped_q
     return out, None
 
