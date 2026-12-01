@@ -1239,9 +1239,14 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         }
         arg = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
         probe_path = Path(LA.__file__).resolve().parent / "probe.py"
-        # 在隔离 Python 子进程中删去 POSIX 专属 API 模拟原生 Windows 执行 probe.py（模拟 Windows 的 shutil.disk_usage）
+        # 在隔离 Python 子进程中删去 POSIX 专属 API 并屏蔽 /proc/loadavg，模拟原生 Windows 执行 probe.py
         runner = (
-            "import os, runpy, shutil, sys\n"
+            "import builtins, os, runpy, shutil, sys\n"
+            "_real_open = builtins.open\n"
+            "def _open(path, *a, **kw):\n"
+            "    if str(path) == '/proc/loadavg': raise FileNotFoundError(path)\n"
+            "    return _real_open(path, *a, **kw)\n"
+            "builtins.open = _open\n"
             "_real_du = shutil.disk_usage(sys.argv[3])\n"
             "shutil.disk_usage = lambda _p: _real_du\n"
             "for attr in ('uname', 'statvfs', 'getloadavg'):\n"
