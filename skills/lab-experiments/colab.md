@@ -90,7 +90,7 @@
 
 ### 短跑免 Drive 模式（0 弹窗）
 单次几小时内可跑完、无需跨 VM 自动续跑的短周期实验（如快速消融、单次评测），可直接跳过 `colab drivemount`，全程在容器热盘 `/content/work/` 运行，实现 **0 浏览器弹窗**：
-1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；期间若在看板点远程停止会跳过宽限立刻释放止损）：
+1. 启动训练时，`labmon_ephemeral.py run` **省略 `--drive-root`**，保留 `--artifact-dir /content/work/runs/<job_id>` 指明热盘产物路径；**不要传立即释放的 `--unassign`**，推荐改传 **`--unassign-delay 300`**（子进程正常或失败退出后先上报 `closing=True` 立即唤醒本地 `labmon wait`，随后保留 300 秒宽限期供本机拉取产物，若本机断网或会话异常中止则超时后远端自动 `unassign()` 兜底防空烧；若在**运行期间**收到看板远程停止，会跳过宽限立刻释放止损；进入宽限期后看板已标为结束，拉完产物直接在本机执行 `colab stop` 即可）：
    ```bash
    python3 /content/labmon_ephemeral.py run \
      --url "$LABMON_URL" \
