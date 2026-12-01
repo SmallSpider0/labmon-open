@@ -243,7 +243,7 @@ class ForecastMixin:
 
     def cutoff(self):
         """推演里的截止：最早的 deadline 指令 (时刻, 没估时的放不放)；没有为 None。真放行里截止由 override_hit 挡。"""
-        dl = sorted((o["at"], o.get("target") == "borrow") for o in self.ovr if o["kind"] == "deadline" and o.get("at"))
+        dl = sorted((o["at"], o.get("target") in ("borrow", "lease")) for o in self.ovr if o["kind"] == "deadline" and o.get("at"))
         return dl[0] if dl else None
 
     def shadow(self, r, now, pol, focus, limits):

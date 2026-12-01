@@ -242,6 +242,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             allowed = self.allowed_projects()
             if allowed is not None and r.get("project") not in allowed:
                 return "owner", "项目 %s 不在当前持有人允许范围内，拒绝放行" % (r.get("project") or "?")
+        deadlines = sorted((o for o in self.ovr if o["kind"] == "deadline" and o.get("at")),
+                           key=lambda o: (o["at"], o.get("target") in ("borrow", "lease")))
+        dl_idx = 0
         for o in self.ovr:
             if kinds and o["kind"] not in kinds:
                 continue
@@ -255,11 +258,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 if why:
                     return "guest", why
             if o["kind"] == "deadline" and o.get("at") and not _C.is_hold(r.get("name")):
+                o = deadlines[dl_idx]
+                dl_idx += 1
                 (d, why), lab, at = self.req_dur(r, src=True, cut=True), _C.deadline_name(o), _C.now_str(o["at"])[5:16]
                 if _C.time.time() >= o["at"]:
                     return "deadline", "%s %s 已到，不再放行" % (lab, at)
                 if d is None:
-                    if o.get("target") == "borrow":   # 约定归还到点不停正在跑的，没估时的照常放（续租会重启容器，不放）
+                    if o.get("target") in ("borrow", "lease"):   # 约定归还与外租短租机到点前没估时的照常放，到点后一律不放（续租会重启容器，不放）
                         continue
                     return "deadline", "%s %s 前：没有估时，不放行" % (lab, at)
                 if not _S.fits_before(_C.time.time(), d, o["at"], 1):
