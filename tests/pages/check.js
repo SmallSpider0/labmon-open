@@ -5015,6 +5015,29 @@ ta("auth", "#370 实验会话主动推送卡片、实时状态、节假日过期
   ok(Object.keys(sent[0][1]).join(",") === "session", "保存规则应只传 session 字段以保留原密钥");
   ok(JSON.stringify(sent[0][1].session.projects) === JSON.stringify(["proj-a"]), "应提交勾选的项目白名单");
   ok(sent[0][1].session.windows[0].start === "18:30" && sent[0][1].session.windows[0].end === "09:00", "应提交自定义跨午夜时段");
+
+  // 停留在 #/me/push 跨过 next_window 边界或满 60 秒时自动刷新 /api/me 更新状态条，同时保留未保存草稿
+  const boundarySec = 1796000000;
+  const uRefresh = {...uMe, push: {...uMe.push, session_status: {...uMe.push.session_status, next_window: boundarySec}}};
+  const UR = accCtx(OVU, uRefresh, "#/me/push");
+  run(UR, `ACC.load.me = false; ACC.at.me = ${(boundarySec - 10) * 1000}; ACC.me = ${JSON.stringify(uRefresh)}; render(false); sessAct("mode", {val: "all"});`);
+  run(UR, `ME_CALLS = []; api = u => { ME_CALLS.push(u); return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify({...uRefresh, push: {...uRefresh.push, session_status: {allowed: true, code: "ok", reason: "命中当前允许推送时段", day_kind: "weekday", holiday_status: {year: 2026, covered: true, years: [2026, 2027], expired: false, warning: null}}}})})}); };`);
+  // 边界前 5 秒不触发
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec - 5) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "未跨边界且未满 60 秒不应重复拉 /api/me");
+  // 跨过 next_window 立即刷新并更新状态条，且未保存草稿 mode="all" 保留
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 1) * 1000})`) === true, "跨过 next_window 应触发刷新 /api/me");
+  await new Promise(r => setTimeout(r, 0));
+  ok(run(UR, "ME_CALLS.length") === 1 && run(UR, "ME_CALLS[0]") === "api/me", "应请求 api/me 刷新状态条");
+  const refreshedH = el(UR, "view").innerHTML;
+  has(refreshedH, "当前允许推送", "跨边界刷新后顶部状态条应更新为当前允许推送");
+  ok(run(UR, "ACC.sess.mode") === "all", "后台刷新 session_status 不应覆盖未保存草稿");
+  // 无 next_window 时满 60 秒也触发刷新（覆盖允许 -> 拦截及跨午夜日类型变化）
+  run(UR, `ME_CALLS = []; ACC.at.me = ${(boundarySec + 1) * 1000};`);
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 62) * 1000})`) === true && run(UR, "ME_CALLS.length") === 1, "满 60 秒应定期刷新 /api/me");
+  await new Promise(r => setTimeout(r, 0));
+  // 非 #/me/push 路由即使超过 60 秒也不刷新
+  run(UR, `location.hash = "#/"; ME_CALLS = [];`);
+  ok(run(UR, `mePushRefreshIfDue(${(boundarySec + 180) * 1000})`) === false && run(UR, "ME_CALLS.length") === 0, "离开推送页后不应触发状态条刷新");
 });
 
 /* ---------- 移动端防溢出与首屏优先级布局回归（#354） ---------- */

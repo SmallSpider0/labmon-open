@@ -502,6 +502,17 @@ class SessionPushRuleTest(NotifyBase):
         conf_wd_only = {**conf, "session": {**conf["session"], "windows": [{"days": [1, 2, 3, 4, 5], "start": "22:00", "end": "06:00"}]}}
         self.assertFalse(P.allow_session(conf_wd_only, "proj-a", now=_cn_ts(2026, 5, 6, 2, 0))["allowed"])
 
+        # 5b. 2027 年国务院放假表校验（国办发明电〔2026〕10号）：春节含 2/13、1/31 补班、端午仅 6/9、中秋仅 9/15
+        conf_hol_only = {**conf, "session": {**conf["session"], "windows": []}}
+        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 2, 13, 12, 0))["allowed"])
+        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 6, 9, 12, 0))["allowed"])
+        self.assertFalse(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 6, 10, 12, 0))["allowed"])
+        self.assertTrue(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 9, 15, 12, 0))["allowed"])
+        self.assertFalse(P.allow_session(conf_hol_only, "proj-a", now=_cn_ts(2027, 9, 16, 12, 0))["allowed"])
+        r_2027_makeup = P.allow_session(conf, "proj-a", now=_cn_ts(2027, 1, 31, 14, 0))
+        self.assertFalse(r_2027_makeup["allowed"])
+        self.assertEqual(r_2027_makeup["day_kind"], "workday_makeup")
+
         # 6. 跨年超期（2028 年无覆写）：平滑退化为普通星期，并带 expired warning
         r_exp = P.allow_session(conf, "proj-a", now=_cn_ts(2028, 10, 1, 14, 0))    # 2028-10-01 是周日
         self.assertTrue(r_exp["allowed"])                                         # 退化为周日命中周末窗口

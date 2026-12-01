@@ -236,6 +236,18 @@ const SESS_PRESETS = {
   },
 };
 const SESS_MAX_WIN = 8;
+const ME_PUSH_POLL_MS = 60000;
+function mePushRefreshIfDue(nowMs = Date.now()) {
+  if (!LIVE || !ME?.account || ACC.busy || ACC.load.me || POP) return false;
+  const r = route();
+  if (r.kind !== "me" || r.tab !== "push") return false;
+  const last = ACC.at.me || 0;
+  const nw = (ACC.me || ME)?.push?.session_status?.next_window;
+  const crossed = typeof nw === "number" && Number.isFinite(nw) && nowMs / 1000 >= nw && last / 1000 < nw;
+  if (!crossed && nowMs - last < ME_PUSH_POLL_MS) return false;
+  accLoad("me");
+  return true;
+}
 const cloneWins = ws => (ws || []).map(w => ({days: [...(w.days || [])].sort((a, b) => a - b), start: String(w.start || "00:00"), end: String(w.end || "24:00")}));
 function sessNorm(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
