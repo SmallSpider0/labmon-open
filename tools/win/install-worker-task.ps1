@@ -261,24 +261,41 @@ if ($isMachine) {
       }
     }
   }
-  # 3. 校验 Python 解释器与令牌文件路径链（禁止重解析点、普通用户可写 Python 目录及非管理员可读/写令牌）
+  # 3. 校验 Python 解释器与令牌文件路径链（白名单核验所有者与所有写权限主体，防止任意具体普通用户/自定义组替换解释器提权）
   Assert-NoReparseChain $PythonExe
-  $untrustedWriteSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+  $trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  $trustedPyOwnerSids = @('S-1-5-18', 'S-1-5-32-544', $trustedInstallerSid)
+  $trustedPyWriteSids = $trustedPyOwnerSids + @('S-1-3-0')   # CREATOR OWNER 仅继承占位，实际所有者已由 $trustedPyOwnerSids 约束
   # 仅包含写入/删除/改权/取得所有权等危险位（绝不并入含读取/执行位的 Modify/FullControl，免误伤 Program Files 的 Users:ReadAndExecute）
   $writeMask = [Security.AccessControl.FileSystemRights]::Write `
     -bor [Security.AccessControl.FileSystemRights]::Delete `
     -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles `
     -bor [Security.AccessControl.FileSystemRights]::ChangePermissions `
     -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
-  foreach ($pyTarget in @($PythonExe, (Split-Path -Parent ([IO.Path]::GetFullPath($PythonExe))))) {
+  $pyChain = [System.Collections.Generic.List[string]]::new()
+  $pyCur = [IO.Path]::GetFullPath($PythonExe)
+  $pyRoot = [IO.Path]::GetPathRoot($pyCur)
+  while ($pyCur -and ($pyCur -ine $pyRoot)) {
+    $pyChain.Add($pyCur)
+    $pyNext = Split-Path -Parent $pyCur
+    if (-not $pyNext -or ($pyNext -ieq $pyCur)) { break }
+    $pyCur = $pyNext
+  }
+  foreach ($pyTarget in $pyChain) {
     if ($pyTarget -and (Test-Path -LiteralPath $pyTarget)) {
+      $pyOwner = OwnerOf $pyTarget
+      if ($trustedPyOwnerSids -notcontains $pyOwner) {
+        throw "MachineBoot 拒绝使用非系统/管理员所有的 Python 路径：$pyTarget（所有者 $pyOwner；请安装到 Program Files 或管理员专属目录）"
+      }
       $pyAcl = Get-Acl -LiteralPath $pyTarget
       foreach ($rule in $pyAcl.Access) {
         if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+        if (($rule.FileSystemRights -band $writeMask) -eq 0) { continue }
         $ruleSid = $null
-        try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
-        if (($untrustedWriteSids -contains $ruleSid) -and (($rule.FileSystemRights -band $writeMask) -ne 0)) {
-          throw "MachineBoot 拒绝使用普通用户可写路径下的 Python：$pyTarget（请安装到 Program Files 或管理员专属目录）"
+        try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $ruleSid = $null }
+        if (-not $ruleSid -or ($trustedPyWriteSids -notcontains $ruleSid)) {
+          throw "MachineBoot 拒绝使用存在非可信主体写权限的 Python 路径：$pyTarget（主体 $($rule.IdentityReference)；请安装到 Program Files 或管理员专属目录）"
         }
       }
     }

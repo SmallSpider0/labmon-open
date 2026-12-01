@@ -579,28 +579,48 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     except OSError:
                         pass
                 preexec = _apply_aff
-            popen_kw = _OS.job_popen_kwargs(preexec=preexec, nice_inc=nice_inc)
+            wj = None
+            if _OS.is_windows():
+                try:
+                    wj = _OS.WinJob()
+                    if not wj.handle:
+                        wj.close()
+                        wj = None
+                except OSError as e:
+                    self.wlog("创建 Windows Job Object 失败（将退回进程树终止）：%s" % e)
+                    wj = None
+            use_suspended = bool(wj is not None and wj.handle)
+            popen_kw = _OS.job_popen_kwargs(preexec=preexec, nice_inc=nice_inc, suspended=use_suspended)
             # 与 clean_local 共用 scratch_lock：建单格临时目录、起进程并写 active_scratch 原子互斥，防止 clean 扫描到删除窗口误删新起任务
             with _C.flock(self.p.scratch_lock):
                 for d in (sd, cd):
                     os.makedirs(d, exist_ok=True)
-                with open(os.path.join(lg, job["name"] + ".log"), "a", encoding="utf-8") as out:
-                    g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
-                    out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
-                    out.flush()
-                    pr = subprocess.Popen(args,
-                                          cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                          **popen_kw)
+                try:
+                    with open(os.path.join(lg, job["name"] + ".log"), "a", encoding="utf-8") as out:
+                        g_lbl = ",".join("%d (MPS)" % c["i"] if c.get("backend") == "mps" else str(c["i"]) for c in gpus) or "无"
+                        out.write("===== %s labmon 开始（GPU %s）=====\n" % (_C.now_str(), g_lbl))   # 分隔行，见 START_RE
+                        out.flush()
+                        pr = subprocess.Popen(args,
+                                              cwd=q["root"], env=job_env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                              **popen_kw)
+                except BaseException:
+                    if wj is not None:
+                        wj.close()
+                    raise
                 if _OS.is_windows():
                     self._procs[pr.pid] = pr
-                    try:
-                        wj = _OS.WinJob()
-                        if wj.handle and wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
-                            self._win_jobs[pr.pid] = wj
-                        else:
+                    if wj is not None:
+                        try:
+                            if wj.assign(proc_handle=getattr(pr, "_handle", None), pid=pr.pid):
+                                self._win_jobs[pr.pid] = wj
+                            else:
+                                wj.close()
+                        except OSError as e:
+                            self.wlog("绑定 Windows Job Object 失败（PID %d，将退回进程树终止）：%s" % (pr.pid, e))
                             wj.close()
-                    except OSError as e:
-                        self.wlog("绑定 Windows Job Object 失败（PID %d，将退回进程树终止）：%s" % (pr.pid, e))
+                        finally:
+                            if use_suspended:
+                                _OS.resume_process_threads(pr.pid)
                 self._note_scratch(q["project"], job["name"], pr.pid)
             if not _OS.is_windows() and nice_inc and not use_nice_cmd:
                 try:

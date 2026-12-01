@@ -35,6 +35,7 @@ except ImportError:
 
 # ---------- Win32 常量 ----------
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_SUSPENDED = 0x00000004
 DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
@@ -52,8 +53,10 @@ PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
 STILL_ACTIVE = 259
+THREAD_SUSPEND_RESUME = 0x0002
 
 TH32CS_SNAPPROCESS = 0x00000002
+TH32CS_SNAPTHREAD = 0x00000004
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
@@ -237,6 +240,18 @@ class UNICODE_STRING(ctypes.Structure):
         ("Length", ctypes.c_uint16),
         ("MaximumLength", ctypes.c_uint16),
         ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ThreadID", ctypes.c_uint32),
+        ("th32OwnerProcessID", ctypes.c_uint32),
+        ("tpBasePri", ctypes.c_long),
+        ("tpDeltaPri", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
     ]
 
 
@@ -543,15 +558,49 @@ def _win_send_ctrl_break(pid, k32=None):
     return False
 
 
+def resume_process_threads(pid, k32=None):
+    """恢复以 CREATE_SUSPENDED 创建的 Windows 进程全部线程（完成 WinJob 绑定后再放行执行，消除先运行后绑定竞态）。
+    返回成功调用 ResumeThread 的线程数；非 Windows 或无 kernel32 时返回 0。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return 0
+    k32 = _win_dll("kernel32") if k32 is None else k32
+    if k32 is None:
+        return 0
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return 0
+    resumed = 0
+    try:
+        te = THREADENTRY32()
+        te.dwSize = ctypes.sizeof(te)
+        ok = k32.Thread32First(ctypes.c_void_p(snap), ctypes.byref(te))
+        while ok:
+            if int(te.th32OwnerProcessID) == pid:
+                ht = k32.OpenThread(THREAD_SUSPEND_RESUME, False, int(te.th32ThreadID))
+                if ht:
+                    try:
+                        k32.ResumeThread(ctypes.c_void_p(ht))
+                        resumed += 1
+                    finally:
+                        k32.CloseHandle(ctypes.c_void_p(ht))
+            te.dwSize = ctypes.sizeof(te)
+            ok = k32.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(te))
+    except (AttributeError, OSError):
+        pass
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(snap))
+    return resumed
+
+
 def _win_force_kill_tree(pid, *, job=None, procs=None):
-    """强杀 Windows 进程树：优先 Win32 Job Object TerminateJobObject，缺失句柄时按 proc_tree 逆序 TerminateProcess。"""
+    """强杀 Windows 进程树：优先 Win32 Job Object TerminateJobObject，并补查 procs 树中残留后代逐一 TerminateProcess。"""
+    killed = False
     if job is not None and getattr(job, "handle", None):
         if job.terminate(1):
-            return
+            killed = True
     targets = _P.proc_tree(procs, [pid]) if procs else []
-    if pid not in targets:
+    if not killed and pid not in targets:
         targets.append(pid)
-    killed = False
     for p in reversed(targets):
         if p > 1 and p != os.getpid():
             if _win_terminate_pid(p, 1):
@@ -645,14 +694,16 @@ def daemon_popen_kwargs():
     return {"start_new_session": True, "close_fds": True}
 
 
-def job_popen_kwargs(*, preexec=None, nice_inc=0):
+def job_popen_kwargs(*, preexec=None, nice_inc=0, suspended=False):
     """启动清单任务时的 subprocess.Popen 平台参数（跨平台唯一实现）。
     Windows 上将 cpu_only_nice / LABMON_LOW_PRIORITY=1 统一映射为 BELOW_NORMAL_PRIORITY_CLASS，
-    避免训练/预处理抢占桌面交互响应（#403）。"""
+    避免训练/预处理抢占桌面交互响应（#403）；suspended=True 时附加 CREATE_SUSPENDED 供绑定 WinJob 后再恢复执行。"""
     if is_windows():
         flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         if (nice_inc and nice_inc > 0) or os.environ.get("LABMON_LOW_PRIORITY") == "1":
             flags |= BELOW_NORMAL_PRIORITY_CLASS
+        if suspended:
+            flags |= CREATE_SUSPENDED
         return {"creationflags": flags}
     return {"start_new_session": True, "preexec_fn": preexec}
 

@@ -673,8 +673,10 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             job["est"] = {"ram": 1.0, "vram": 0.0, "cpus": 1}
 
             popen_seen = []
+            order = []
 
             def fake_popen(args, **kw):
+                order.append("popen")
                 popen_seen.append((args, kw))
                 pr = mock.Mock()
                 pr.pid = 4567
@@ -682,15 +684,29 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
                 pr.poll.return_value = None
                 return pr
 
+            orig_assign = k32.AssignProcessToJobObject
+
+            def track_assign(jh, ph):
+                order.append("assign")
+                return orig_assign(jh, ph)
+
+            def track_resume(pid, k32=None):
+                order.append(("resume", pid))
+                return 1
+
             k32.alive_pids.add(4567)
-            with mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
+            with mock.patch.object(k32, "AssignProcessToJobObject", side_effect=track_assign), \
+                 mock.patch.object(OS, "resume_process_threads", side_effect=track_resume), \
+                 mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
                 ret = w.start(q, job, [])
             self.assertIsNone(ret)
             self.assertEqual(len(popen_seen), 1)
             argv, kw = popen_seen[0]
             self.assertNotIn("start_new_session", kw)
             self.assertTrue(kw["creationflags"] & OS.CREATE_NEW_PROCESS_GROUP)
+            self.assertTrue(kw["creationflags"] & OS.CREATE_SUSPENDED)
             self.assertTrue(kw["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
+            self.assertEqual(order, ["popen", "assign", ("resume", 4567)])
             self.assertEqual(kw["env"]["FOO"], "bar")
             self.assertIn("# labmon-job:cpu1", argv[-1])
             self.assertIn(4567, w._win_jobs)
@@ -959,6 +975,55 @@ class WindowsReviewRegressionTest(unittest.TestCase):
             self.assertAlmostEqual(j["use"]["cpu_s"], 10.0, places=2)
             self.assertAlmostEqual(j["use"]["cores"], 1.0, places=2)
 
+    def test_resume_process_threads_only_resumes_target_pid(self):
+        """resume_process_threads 仅恢复目标 PID 所属线程，不触碰其他进程线程。"""
+        resumed_tids = []
+
+        class FakeThreadK32:
+            def __init__(self):
+                self._threads = [(1001, 4567), (1002, 9999), (1003, 4567)]
+                self._idx = 0
+                self._opened = {}
+
+            def CreateToolhelp32Snapshot(self, flags, pid):
+                self.snap_flags = flags
+                self._idx = 0
+                return 77
+
+            def _fill(self, ptr):
+                if self._idx >= len(self._threads):
+                    return 0
+                tid, owner = self._threads[self._idx]
+                self._idx += 1
+                te = ptr._obj
+                te.th32ThreadID = tid
+                te.th32OwnerProcessID = owner
+                return 1
+
+            def Thread32First(self, snap, ptr):
+                return self._fill(ptr)
+
+            def Thread32Next(self, snap, ptr):
+                return self._fill(ptr)
+
+            def OpenThread(self, access, inherit, tid):
+                h = 5000 + tid
+                self._opened[h] = tid
+                return h
+
+            def ResumeThread(self, h):
+                resumed_tids.append(self._opened[h.value])
+                return 1
+
+            def CloseHandle(self, h):
+                return 1
+
+        fk = FakeThreadK32()
+        n = OS.resume_process_threads(4567, k32=fk)
+        self.assertEqual(fk.snap_flags, OS.TH32CS_SNAPTHREAD)
+        self.assertEqual(n, 2)
+        self.assertEqual(resumed_tids, [1001, 1003])
+
 
 class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
@@ -984,13 +1049,18 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
     def test_write_mask_excludes_read_and_execute_bits_and_intro_synced(self):
         """$writeMask 绝不并入含读取/执行位的 Modify/FullControl，且介绍页同步原生 Windows 支持。"""
         inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
-        m = re.search(r"\$writeMask\s*=(.+?)\n\s*foreach", inst, re.S)
+        m = re.search(r"\$writeMask\s*=(.+?)\n\s*\$pyChain", inst, re.S)
         self.assertIsNotNone(m)
         mask_block = m.group(1)
         self.assertNotIn("FileSystemRights]::Modify", mask_block)
         self.assertNotIn("FileSystemRights]::FullControl", mask_block)
         for bit in ("Write", "Delete", "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"):
             self.assertIn(f"FileSystemRights]::{bit}", mask_block)
+        # Python 路径校验必须采用白名单核验所有者与所有写权限主体，而非仅黑名单 3 个公共组
+        self.assertNotIn("$untrustedWriteSids", inst)
+        self.assertIn("$trustedPyOwnerSids", inst)
+        self.assertIn("$trustedPyWriteSids", inst)
+        self.assertIn("InheritOnly", inst)
         # 按 .NET FileSystemRights 位值验证：Users 的 ReadAndExecute 与 $writeMask 无交集，Modify/FullControl/Write 有交集
         read_and_execute = 0x200A9
         write_mask = 0x00000116 | 0x00010000 | 0x00000040 | 0x00040000 | 0x00080000
