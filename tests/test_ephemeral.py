@@ -1135,6 +1135,79 @@ class EphemeralClientTest(unittest.TestCase):
             tr3.finish(ok=True, rc=0)
         self.assertEqual(seq, ["open:https://edge.example.com", "close:edge:fail", "close:main:ok", "unassign"])
 
+    def test_failover_refreshes_client_t_and_closing_hard_deadline_on_drip_response(self):
+        """#427 Codex P2 回归：切换备用入口前刷新 client_t；慢速流式响应下终态仍严格遵守总耗时上限。"""
+        # 1) 入口 1 延迟超时后切入口 2：每次切换前都刷新 client_t，避免把等待时间误算成时钟偏差
+        ts_by_url: list[tuple[str, float]] = []
+
+        def delayed_failover(url, token, body, timeout=8.0):
+            ts_by_url.append((url, float(body["client_t"])))
+            if url == "https://edge.example.com":
+                time.sleep(0.15)
+                return 0, {"error": "timed out"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(
+                url="https://edge.example.com,https://main.example.com",
+                token="lm_test", project="proj-a", host_id="colab-ts", job="ts_1",
+                interval=999, poster=delayed_failover,
+            )
+            code, _ = tr.push_once(closing=False)
+        self.assertEqual(code, 200)
+        self.assertEqual([u for u, _ in ts_by_url], ["https://edge.example.com", "https://main.example.com"])
+        self.assertGreaterEqual(ts_by_url[1][1] - ts_by_url[0][1], 0.1, f"切换备用入口未刷新 client_t：{ts_by_url}")
+
+        # 2) 本地真实 HTTP 服务慢速滴答响应（单次发送间隔 < socket timeout，但总时长远超 finish_budget）
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        stop_drip = threading.Event()
+
+        class _DripHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                if n > 0:
+                    self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                for ch in b'{"ok":true,"warnings":[]}':
+                    if stop_drip.is_set():
+                        break
+                    try:
+                        self.wfile.write(bytes([ch]))
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+            def log_message(self, fmt, *args):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DripHandler)
+        srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_th.start()
+        unassigned: list[float] = []
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}"
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+                tr_drip = LE.EphemeralTracker(
+                    url=url, token="lm_test", project="proj-a", host_id="colab-drip", job="drip_1",
+                    interval=999, unassign=True,
+                    finish_timeout=0.15, finish_budget=0.25, finish_lock_wait=0.2,
+                )
+                t0 = time.monotonic()
+                tr_drip.finish(ok=True, rc=0)
+                elapsed = time.monotonic() - t0
+        finally:
+            stop_drip.set()
+            srv.shutdown()
+            srv.server_close()
+            srv_th.join(timeout=1.0)
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 0.65, f"慢速滴答响应绕过了 finish_budget 上限：elapsed={elapsed:.2f}s")
+
 
 class EphemeralColabV2Test(unittest.TestCase):
     """#281：个人 Colab 状态隔离存储、API 鉴权、started_at/accel/cu_rate 透传与删账号清理。"""

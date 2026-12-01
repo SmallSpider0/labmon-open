@@ -920,6 +920,26 @@ class EphemeralTracker:
             kwargs["ca"] = self.ca
         return self._poster(target_url, self.token, payload, **kwargs)
 
+    def _call_poster_bounded(self, target_url: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+        """在独立 daemon 线程中执行上报并做墙钟截止时间等待，防止慢速流式响应或慢 DNS 绕过 socket timeout。"""
+        wait_s = max(0.05, float(timeout))
+        done = threading.Event()
+        box: List[Tuple[int, Dict[str, Any]]] = []
+
+        def _worker() -> None:
+            try:
+                res = self._call_poster(target_url, payload, wait_s)
+            except Exception as exc:  # noqa: BLE001
+                res = (0, {"error": str(exc)})
+            box.append(res)
+            done.set()
+
+        th = threading.Thread(target=_worker, name="labmon-ephemeral-post", daemon=True)
+        th.start()
+        if not done.wait(timeout=wait_s):
+            return 0, {"error": "request deadline exceeded"}
+        return box[0] if box else (0, {"error": "empty response"})
+
     @staticmethod
     def _is_non_retryable_4xx(code: int) -> bool:
         """4xx 鉴权/参数/冲突/载荷错误（除 429 限流外）不盲目切换其他入口或重试。"""
@@ -967,8 +987,6 @@ class EphemeralTracker:
             succeeded = False
             non_retryable = False
             for attempt in range(retries):
-                if attempt > 0:
-                    payload["client_t"] = round(time.time(), 3)
                 start_idx = self._url_idx
                 for offset in range(n_urls):
                     if deadline is not None:
@@ -980,7 +998,12 @@ class EphemeralTracker:
                         req_timeout = per_try_timeout
                     idx = (start_idx + offset) % n_urls
                     target_url = self.urls[idx]
-                    code, body = self._call_poster(target_url, payload, req_timeout)
+                    req_payload = dict(payload)
+                    req_payload["client_t"] = round(time.time(), 3)
+                    if closing:
+                        code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
+                    else:
+                        code, body = self._call_poster(target_url, req_payload, req_timeout)
                     if code == 200:
                         succeeded = True
                         if idx != self._url_idx:
