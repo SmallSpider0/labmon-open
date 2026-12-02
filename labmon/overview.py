@@ -786,7 +786,8 @@ def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]
 
 
 def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None,
-             groups: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
+             groups: dict[str, list[str]] | None = None,
+             per_user: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
     groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。"""
@@ -796,7 +797,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001 — fleet 配置异常降级，不影响工作台主流程
         cfg_err = x
     fleet_ids = {str(s["id"]) for s in (cfg or {}).get("servers") or [] if s.get("id")}
-    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids)
+    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, per_user=per_user)
     host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     ops_msgs: list[str] = []
     try:
@@ -920,8 +921,9 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     eph_hosts = EP.overview_hosts(projects, prog, colors, t)
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
+    per_user: dict[str, list[str]] = {}
     notice_groups: dict[str, list[str]] = {}
-    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups)
+    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user)
     if lan["ok"]:
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
@@ -950,6 +952,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
             "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给能用这台的人，#167）
+            "user_notices": per_user,                 # 公共主机上属于特定普通用户的任务告警（仅定向推给项目主人，#479）
             # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
             "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
@@ -1100,7 +1103,8 @@ def platform_ok(url: str) -> bool:
 
 
 def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
-           fleet_ids: set[str] | frozenset[str] | None = None) -> list[str]:
+           fleet_ids: set[str] | frozenset[str] | None = None,
+           per_user: dict[str, list[str]] | None = None) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 events.jsonl。
     返回要弹系统通知的消息。per_host 给了的，掉线、恢复的消息另按主机记进去（{主机: [消息]}：另推给主机清单里这台 users 列着的人，#167）。判定在 health.py（link_step、container_step、lease_due），与组内服务器、项目页共用。
 
@@ -1193,6 +1197,9 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 proj_is_user = bool(proj_owner and (U.account(proj_owner) or {}).get("role") != "admin")
                 if not is_priv and not proj_is_user:
                     out.append(msg)
+                elif proj_is_user and not is_priv:
+                    if per_user is not None and proj_owner:
+                        per_user.setdefault(proj_owner, []).append(msg)
                 elif is_priv and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         if e.get("status") is not None:

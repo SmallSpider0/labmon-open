@@ -2039,6 +2039,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
             out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
         if isinstance(snap.get("notice_groups"), dict):
             out["notice_groups"] = {k: [m for m in (v or []) if m not in hidden_msgs] for k, v in snap["notice_groups"].items()}
+        out.pop("host_notices", None)
+        out.pop("user_notices", None)
         if isinstance(snap.get("wake"), list):
             out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
         return out

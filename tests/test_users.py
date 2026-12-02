@@ -1615,16 +1615,24 @@ class AdminIsolation479Test(UsersBase):
         by_to = {to: msgs for to, msgs, _ in pushed}
         self.assertIn(("carol",), by_to)
         self.assertIn(("boss",), by_to)
-        # 5b. 公共主机上普通用户项目的缺文件任务告警绝不进全局 notices / notice_groups，也不泄露给管理员
+        # 5b. 公共主机上普通用户项目的缺文件任务告警绝不进全局 notices / notice_groups，改为经 per_user 定向推给项目主人
         PJ.put_config("p-carol", 'id = "p-carol"\n', owner="carol")
+        per_user: dict[str, list[str]] = {}
         miss_msgs = OV.health(
             [{"id": "pub-lease", "label": "公共机", "error": None, "status": {
                 "info": {"started": t_due - 3600},
                 "waiting": [{"name": "carol-secret-train", "project": "p-carol", "miss": True, "why": "缺少 /data/carol/private/model.pt"}],
             }}],
-            cfg_map, t_due + 10, per_host={},
+            cfg_map, t_due + 10, per_host={}, per_user=per_user,
         )
         self.assertFalse(any("carol-secret-train" in m for m in miss_msgs), miss_msgs)
+        self.assertEqual(list(per_user), ["carol"])
+        self.assertTrue(any("carol-secret-train" in m for m in per_user["carol"]))
+        pushed_u: list[tuple] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed_u.append((tuple(to or ()), msgs, cat))):
+            SV.push_host_users({}, per_user)
+        self.assertEqual(len(pushed_u), 1)
+        self.assertEqual(pushed_u[0][0], ("carol",))
         va_miss = U.view(boss, {
             "generated": T0, "lan": {"ok": True},
             "hosts": [{"id": "pub-lease", "label": "公共机", "status": {
@@ -1633,9 +1641,11 @@ class AdminIsolation479Test(UsersBase):
             "projects": [],
             "notices": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"],
             "notice_groups": {"host_lease": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"]},
+            "user_notices": per_user,
         })
         self.assertEqual(va_miss["notices"], ["公共机 掉线"])
         self.assertEqual(va_miss["notice_groups"]["host_lease"], ["公共机 掉线"])
+        self.assertNotIn("user_notices", va_miss)
 
 
 if __name__ == "__main__":

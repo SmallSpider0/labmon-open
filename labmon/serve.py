@@ -441,7 +441,7 @@ class Overview(_Collector):
                 notify(snap["notices"], cat="host_lease")
             if auto_msgs:
                 notify(auto_msgs, cat="fleet_ops")
-            push_host_users(snap.get("host_notices") or {})
+            push_host_users(snap.get("host_notices") or {}, snap.get("user_notices") or {})
             for msg in snap["notices"] + auto_msgs + O.relaunch(snap):   # 容器重启后自动拉起 worker（主机清单 worker = "auto"）
                 log("全局页：" + msg)
             trouble("工作台", None)
@@ -465,12 +465,13 @@ class Overview(_Collector):
         return woke
 
 
-def push_host_users(per_host: dict[str, list[str]]) -> None:
-    """一台主机的掉线、恢复、租期提醒（overview.health 的 per_host）另推给相关用户（#167/#479）：
+def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str]] | None = None) -> None:
+    """一台主机的掉线、恢复、租期提醒（overview.health 的 per_host）与定向任务告警（per_user）另推给相关用户（#167/#479）：
     - 个人私有主机（member_auto 与私人独立机）精准推给机主本人（不论其角色为 user 还是 admin，因不再进全局 notices）；
-    - 公共主机另推给主机清单 users 列着的普通用户（管理员照旧经全局 notices 收到）。"""
+    - 公共主机另推给主机清单 users 列着的普通用户（管理员照旧经全局 notices 收到）；
+    - 公共主机上属于普通用户项目的缺文件任务告警（per_user）定向推给项目主人本人，不泄露给管理员或其他用户。"""
     hs = {str(h.get("id")): h for h in user_hosts()}
-    for hid, msgs in per_host.items():
+    for hid, msgs in (per_host or {}).items():
         if not msgs:
             continue
         h = hs.get(hid)
@@ -482,6 +483,12 @@ def push_host_users(per_host: dict[str, list[str]]) -> None:
             who = [n for n in host_users(h) if (U.account(n) or {}).get("role") == "user"]
         if who:
             notify(msgs, to=who, cat="host_lease")
+    for uname, msgs in (per_user or {}).items():
+        if not msgs:
+            continue
+        acc = U.account(uname)
+        if acc:
+            notify(msgs, to=[acc["name"]], cat="host_lease")
 
 
 class Fleet:
