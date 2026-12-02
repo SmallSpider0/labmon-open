@@ -791,7 +791,7 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
             calls.append((method, path, body, admin))
             return 0
 
-        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cli_toml)}), \
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(cli_toml), "LABMON_TOKEN": ""}), \
              mock.patch.object(CL, "run", side_effect=fake_run):
             # 1. 普通用户无 admin.token：worker start/stop/limit 默认 admin=False
             for sub, extra in (("start", []), ("stop", []), ("limit", ["heavy=2"])):
