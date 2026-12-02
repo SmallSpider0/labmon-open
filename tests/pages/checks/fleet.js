@@ -1010,6 +1010,45 @@ module.exports = function register(ctx) {
     has(hNoCpu, "暂无 CPU 数据", "无 CPU 数据时池顶应优雅回退提示");
     has(hNoCpu, "运行 0 · 排队 0", "无任务时底部应保持运行 0 · 排队 0");
     ok(!hNoCpu.includes('class="prc-cpu"'), "无 CPU 配额/核数时单机架卡不渲染空 CPU 栏");
+
+    // Codex P2 回归：1) 逐机归一化后再汇总全池 CPU；2) 尚未上报 cpu_used 的主机核数记为「待采集」而不计为空闲
+    const SP = JSON.parse(JSON.stringify(S));
+    SP.hosts = [
+      {
+        id: "srv-n1", label: "srv-n1", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {
+          t: NOW - 5,
+          info: {cpu_quota: 10, nproc: 10, cpu_used: 2.0, gpus: []},
+          running: [{project: "proj-a", name: "alpha_burst", gpus: [], hold: false, t0: NOW - 60, use: {cores: 4.0}}],
+          external: [], gpu_procs: [], queues: [], waiting: [], overrides: [],
+        },
+        busy: [],
+      },
+      {
+        id: "srv-n2", label: "srv-n2", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {t: NOW - 5, info: {cpu_quota: 10, nproc: 10, cpu_used: 8.0, gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+        busy: [],
+      },
+      {
+        id: "srv-n3", label: "srv-n3", pool_id: "shared", pool_label: "共有算力池",
+        worker_up: true, error: null, lease_end: null,
+        status: {t: NOW - 5, info: {cpu_quota: 10, nproc: 10, cpu_used: null, gpus: []}, running: [], external: [], gpu_procs: [], queues: [], waiting: [], overrides: []},
+        busy: [],
+      },
+    ];
+    SP.pool.pools[0].online = 3; SP.pool.pools[0].total = 3; SP.pool.pools[0].gpus = 0; SP.pool.pools[0].free_gpus = 0;
+    SP.pool.pools[0].hosts = SP.hosts.map(x => ({id: x.id, label: x.label, online: true, returned: false, drain: false, deadline: false, gpus: 0, free_gpus: 0, running: 0, queued: 0, until: null, lease_end: null}));
+    const P = accCtx(SP, ADMIN_ME);
+    const hNorm = page(P, "#/pool");
+    clean(hNorm, "#496 逐机归一化与待采集核数回归");
+    // srv-n1 归一化后纯 CPU 为 2.0 核（非 4.0），srv-n2 系统 8.0 核，srv-n3 10.0 核待采集 -> 已知空闲 10.0 / 30.0 核（非 20.0），bar-fill 总宽 = (2+8+10)/30 = 66.67%
+    has(hNorm, "待采集 <b class=\"num\">10.0</b>", "未上报 cpu_used 的主机核数应标示为待采集");
+    has(hNorm, "空闲 <b class=\"num\">10.0</b><span class=\"mut\"> / 30.0 核</span>", "未知用量主机核数不得计为空闲");
+    has(hNorm, 'class="bar prc-cpu-bar empty-bar"', "单机暂无用量时 CPU 条应使用灰色空态");
+    const cpuBarM = hNorm.match(/class="bar pool-bar pool-bar-cpu"[\s\S]*?class="bar-fill" style="width:([\d.]+)%"/);
+    ok(cpuBarM && Math.abs(parseFloat(cpuBarM[1]) - (20 / 30 * 100)) < 0.2, "全池 CPU 条应先逐机归一化并含待采集段，实际宽：" + (cpuBarM?.[1] || "none"));
   });
 
   ta("overview", "#448/#483 组内服务器侧栏平级子页、独立主机权限隔离、本人主机 worker 启停、Colab 子页与 #/me 收口", async () => {
