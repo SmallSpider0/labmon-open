@@ -451,6 +451,33 @@ def _expire(t: float) -> None:
             log(f"到期的暂停、优先没删掉（不影响生效）：{e}")
 
 
+def _projects_for_accounts(accts: set[str]) -> set[str]:
+    """解析给定账号集合名下全部已登记项目（唯一口径，#481）：
+    普通账号取其名下项目；管理员账号含其名下项目与历史无主项目，绝不含未授权他人的私人项目。"""
+    if not accts:
+        return set()
+    want_names: set[str] = set()
+    allow_unowned = False
+    for u in accts:
+        acc = U.account(u)
+        if acc:
+            want_names.add(acc["name"])
+            if acc.get("role") == "admin":
+                allow_unowned = True
+        else:
+            want_names.add(u)
+    want_low = {x.lower() for x in want_names}
+    out: set[str] = set()
+    for pid in registered():
+        po = U.owner_of(pid)
+        if po is None:
+            if allow_unowned:
+                out.add(pid)
+        elif po in want_names or po.lower() in want_low:
+            out.add(pid)
+    return out
+
+
 def _host_allowed_projects(h: dict) -> set[str] | None:
     """个人主机（个人独立主机或自动接入组员服务器，#224/#479/#481）允许下发历史/eta/sched 及放行的项目集合：
     - 非个人主机（公共集群机、公共固定独立机、借用机）：返回 None（不限）；
@@ -465,28 +492,19 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
         accts.add(owner)
     if not h.get("member_auto"):
         accts.update(host_users(h))
-    if not accts:
-        return set()
-    want_names: set[str] = set()
-    allow_unowned = False
-    for u in accts:
-        acc = U.account(u)
-        if acc:
-            want_names.add(acc["name"])
-            if acc.get("role") == "admin":
-                allow_unowned = True
-        else:
-            want_names.add(u)
-    want_low = {x.lower() for x in want_names}
-    allowed: set[str] = set()
-    for pid in registered():
-        po = U.owner_of(pid)
-        if po is None:
-            if allow_unowned:
-                allowed.add(pid)
-        elif po in want_names or po.lower() in want_low:
-            allowed.add(pid)
-    return allowed
+    return _projects_for_accounts(accts)
+
+
+def _host_owner_projects(h: dict) -> list[str] | None:
+    """个人共享独立主机上享有非抢占优先权的机主本人项目列表（唯一口径，#481）：
+    - 仅对已共享给他人的个人独立主机（is_personal_host 且非 member_auto 且 host_shared_users 非空）返回机主本人名下项目排序列表；
+    - 其余主机（纯个人私有机、member_auto、公共机、借用机）返回 None（不下发或显式清除残留）。"""
+    if h.get("member_auto") or not is_personal_host(h) or not host_shared_users(h):
+        return None
+    owner = host_owner(h)
+    if not owner:
+        return None
+    return sorted(_projects_for_accounts({owner}))
 
 
 def load_board_hist_resets(now: float | None = None) -> list[dict]:
@@ -601,6 +619,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         sh = dict(sw)
         sh.pop("person_weight", None)
         sh.pop("pool", None)
+        sh.pop("owner_projects", None)
         standalone = is_standalone(h)
         member_auto = bool(h.get("member_auto"))
         if not standalone and not member_auto:
@@ -624,6 +643,11 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             h_jobs, h_prog = jobs, by_prog
             if standalone or member_auto:
                 sh["allowed_projects"] = None
+        owner_projs = _host_owner_projects(h)
+        if owner_projs is not None:
+            sh["owner_projects"] = owner_projs
+        elif standalone:
+            sh["owner_projects"] = None
         if standalone:
             sh["standalone"] = True
         for k in ("disk_warn_gb", "disk_stop_gb", "disk_quota_gb"):

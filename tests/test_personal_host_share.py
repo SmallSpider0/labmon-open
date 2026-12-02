@@ -273,6 +273,7 @@ class PersonalHostShareP1Test(unittest.TestCase):
 
                 # 外部机编辑/删除/测连通/换钥/换令牌：被共享管理员一律 403
                 self.assertEqual(call("PUT", "/api/hosts/external/bob-shared", {"label": "hack"})[0], 403)
+                self.assertEqual(call("PATCH", "/api/hosts/external/bob-shared", {"users": ["bob"]})[0], 403)
                 self.assertEqual(call("DELETE", "/api/hosts/external/bob-shared", {})[0], 403)
                 self.assertEqual(call("POST", "/api/hosts/external/bob-shared/test", {})[0], 403)
                 self.assertEqual(call("POST", "/api/hosts/external/bob-shared/key", {})[0], 403)
@@ -758,6 +759,257 @@ class PersonalHostShareP1Test(unittest.TestCase):
             self.assertEqual(rc_sym, 2)
             self.assertNotIn("bob_secret_job", buf_out2.getvalue())
             self.assertIn("受控用户目录", buf_err2.getvalue())
+
+
+class PersonalHostShareP2Test(unittest.TestCase):
+    """Issue #481 PR 2 端到端集成测试：候选人接口脱敏、PATCH/PUT 更新共享、温和收尾与可选强停、CLI --users/--stop-revoked、owner_projects 下发。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.state = self.base / "state"
+        self.hosts_path = self.base / "hosts.toml"
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.state),
+            "LABMON_HOSTS": str(self.hosts_path),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self.env.start()
+        from labmon import api as API, config as CF, exthost as EH, overview as OV, projects as PJ, records as RC, state as ST, users as U
+        self.API, self.CF, self.EH, self.OV, self.PJ, self.RC, self.ST, self.U = API, CF, EH, OV, PJ, RC, ST, U
+        self.OV._SENT.clear()
+        fixtures.add_account("boss", "admin", "init", t=T0)
+        fixtures.add_account("bob", "user", "boss", t=T0)
+        fixtures.add_account("alice", "user", "boss", t=T0)
+        fixtures.add_account("carol", "user", "boss", t=T0)
+
+    def tearDown(self):
+        self.OV._SENT.clear()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _ident(self, name: str, role: str):
+        scopes = frozenset({"read", "project", "admin", "deploy"}) if role == "admin" else frozenset({"read", "project"})
+        return self.U.Ident(name, role, scopes, "token", f"tok-{name}")
+
+    def _reg_proj(self, pid: str, owner: str | None):
+        self.PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\n', {}, None, owner=owner or "boss", by="test")
+        if owner is None:
+            meta_p = self.PJ.root(pid) / "meta.json"
+            m = json.loads(meta_p.read_text())
+            m.pop("owner", None)
+            meta_p.write_text(json.dumps(m))
+
+    def _write_hosts(self, text: str):
+        self.hosts_path.write_text(text)
+
+    def test_candidates_api_auth_and_redaction(self):
+        """GET /api/hosts/external/candidates：未登录 401；普通用户与管理员均可读，返回排序且零敏感字段。"""
+        self._write_hosts('[[hosts]]\nid = "bob-pc"\ntransport = "agent"\nstandalone = true\nowner = "bob"\nusers = ["bob"]\n')
+        tok_bob = self.U.token_add("bob", "测试", ["project"])[0]
+        tok_boss = self.U.token_add("boss", "测试", ["admin"])[0]
+        # 给 alice 设置自定义头像（验证 avatar_v 透传）
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+            b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        self.U.set_avatar("alice", png_1x1)
+
+        from labmon import serve as SV
+        import threading
+        import urllib.error
+        import urllib.request
+        with mock.patch.object(SV.LS, "primary", return_value=True):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                def get_json(path, tok=None):
+                    hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+                    req = urllib.request.Request(base + path, headers=hdrs, method="GET")
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode())
+
+                # 未登录 401
+                code0, _ = get_json("/api/hosts/external/candidates")
+                self.assertEqual(code0, 401)
+                # 普通用户与管理员均可访问
+                for tok in (tok_bob, tok_boss):
+                    code, body = get_json("/api/hosts/external/candidates", tok=tok)
+                    self.assertEqual(code, 200)
+                    cands = body["candidates"]
+                    names = [c["name"] for c in cands]
+                    self.assertEqual(names, ["alice", "bob", "boss", "carol"])
+                    for c in cands:
+                        self.assertEqual(set(c.keys()), {"name", "person", "avatar_v"})
+                    alice_c = next(c for c in cands if c["name"] == "alice")
+                    self.assertTrue(alice_c["avatar_v"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_patch_share_revoke_graceful_and_force_stop(self):
+        """个人机共享修改 + 撤回温和收尾（records.tell + 清 sent 缓存）+ 勾选 force_stop_revoked 精准强停（绝不误伤机主与其他成员）。"""
+        self._write_hosts(
+            '[[hosts]]\nid = "bob-pc"\nlabel = "Bob个人机"\ntransport = "agent"\nstandalone = true\n'
+            'data_root = "/work"\nowner = "bob"\nusers = ["bob", "alice", "boss"]\n'
+        )
+        self._reg_proj("p-bob", "bob")
+        self._reg_proj("p-alice", "alice")
+        self._reg_proj("p-boss", "boss")
+        self._reg_proj("p-carol", "carol")
+
+        snap = {
+            "generated": T0,
+            "hosts": [{
+                "id": "bob-pc", "label": "Bob个人机", "standalone": True, "owner": "bob",
+                "host_kind": "owner_shared", "shared_count": 2, "worker_up": True, "error": None,
+                "status": {
+                    "running": [
+                        {"project": "p-bob", "name": "bob_train", "pid": 1001, "t0": T0 - 60, "root": "/work/projects/p-bob", "queue": "q.txt"},
+                        {"project": "p-alice", "name": "alice_secret_run", "pid": 2002, "t0": T0 - 50, "root": "/work/users/alice/projects/p-alice", "queue": "q.txt"},
+                        {"project": "p-boss", "name": "boss_run", "pid": 3003, "t0": T0 - 40, "root": "/work/users/boss/projects/p-boss", "queue": "q.txt"},
+                    ],
+                    "waiting": [
+                        {"project": "p-alice", "name": "alice_wait_1"},
+                    ],
+                    "queues": [
+                        {"project": "p-alice", "root": "/work/users/alice/projects/p-alice", "jobs": "q.txt"},
+                    ],
+                },
+            }],
+            "regs": [],
+        }
+        self.ST.save_json(self.ST.state_dir() / "snapshot.json", snap)
+
+        bob_id = self._ident("bob", "user")
+        boss_id = self._ident("boss", "admin")
+        alice_id = self._ident("alice", "user")
+
+        # 1. GET /api/hosts：仅机主 bob 收到纯数字 user_activity（零项目名/任务名），被共享者（alice 与 boss）均不可见 users/user_activity
+        h_bob = self.API.hosts(bob_id)["hosts"][0]
+        self.assertEqual(h_bob["user_activity"], {
+            "bob": {"running": 1, "queued": 0, "queues": 0},
+            "alice": {"running": 1, "queued": 1, "queues": 1},
+            "boss": {"running": 1, "queued": 0, "queues": 0},
+        })
+        self.assertNotIn("p-alice", json.dumps(h_bob))
+        self.assertNotIn("alice_secret_run", json.dumps(h_bob))
+        for other in (alice_id, boss_id):
+            ho = self.API.hosts(other)["hosts"][0]
+            self.assertNotIn("users", ho)
+            self.assertNotIn("user_activity", ho)
+
+        # 2. 不存在账号拒绝 400
+        with self.assertRaises(self.U.Denied) as cm:
+            self.EH.edit_external("bob-pc", {"users": ["alice", "ghost-user"]}, bob_id)
+        self.assertEqual(cm.exception.code, 400)
+
+        # 3. 撤回 alice（温和收尾，默认 force_stop_revoked=False）：清 _SENT 缓存、发 records.tell、不调 kill_job、回执脱敏零泄露
+        self.OV._SENT[("bob-pc", "sched.json")] = "old-sig"
+        with mock.patch("labmon.queuectl.kill_job") as mkill:
+            res = self.EH.edit_external("bob-pc", {"users": ["BOB", "Boss"]}, bob_id, snap=snap)
+            mkill.assert_not_called()
+        self.assertNotIn(("bob-pc", "sched.json"), self.OV._SENT, "撤回共享必须清 _SENT 缓存以立即下发新 sched.json")
+        # 机主自身自动去重保留在首位，大小写规范化为账号库大小写
+        self.assertEqual(res["host"]["users"], ["bob", "boss"])
+        self.assertEqual(res["host"]["host_kind"], "owner_shared")
+        self.assertEqual(res["host"]["shared_count"], 1)
+        rev = res["revoked_summary"]
+        self.assertEqual(rev["revoked"], ["alice"])
+        self.assertEqual(rev["mode"], "graceful")
+        self.assertEqual(rev["graceful_running_count"], 1)
+        self.assertEqual(rev["stopped_count"], 0)
+        self.assertNotIn("p-alice", json.dumps(res, ensure_ascii=False))
+        self.assertNotIn("alice_secret_run", json.dumps(res, ensure_ascii=False))
+        # records.tell 已写入给 p-alice，未误发给 p-bob / p-boss
+        told = self.RC.told()
+        self.assertTrue(any(x["projects"] == ["p-alice"] and "host_share" in x["key"] and "自然跑完" in x["msg"] for x in told))
+        self.assertFalse(any(x["projects"] == ["p-bob"] or x["projects"] == ["p-boss"] for x in told))
+
+        # 4. 重新共享给 alice 后，再次撤回 alice 并勾选 force_stop_revoked=True：精准只停 p-alice 的在跑任务，绝不误伤 p-bob 与 p-boss！
+        self.EH.edit_external("bob-pc", {"users": ["alice", "boss"]}, bob_id, snap=snap)
+        killed_calls: list[tuple] = []
+
+        def fake_kill(who, project, host, job, **kw):
+            killed_calls.append((who, project, host, job, kw.get("actor_override")))
+            return {"ok": True}
+
+        with mock.patch("labmon.queuectl.kill_job", side_effect=fake_kill):
+            res2 = self.EH.edit_external("bob-pc", {"users": ["boss"], "force_stop_revoked": True}, bob_id, snap=snap)
+        self.assertEqual(len(killed_calls), 1)
+        self.assertEqual(killed_calls[0], (None, "p-alice", "bob-pc", "alice_secret_run", "bob"))
+        self.assertEqual(res2["revoked_summary"]["mode"], "force_stop")
+        self.assertEqual(res2["revoked_summary"]["stopped_count"], 1)
+        self.assertNotIn("alice_secret_run", json.dumps(res2, ensure_ascii=False))
+        told2 = self.RC.told()
+        self.assertTrue(any(x["projects"] == ["p-alice"] and "alice_secret_run" in x["msg"] and "受控终止" in x["msg"] for x in told2))
+
+        # 5. 清空共享（传空串 ""）：还原为 personal
+        res3 = self.EH.edit_external("bob-pc", {"users": ""}, bob_id, snap=snap)
+        self.assertEqual(res3["host"]["users"], ["bob"])
+        self.assertEqual(res3["host"]["host_kind"], "personal")
+        self.assertEqual(res3["host"]["shared_count"], 0)
+
+    def test_owner_projects_in_to_worker_and_cli_host_edit_users(self):
+        """overview._to_worker 为个人共享机下发 owner_projects（取消共享/公共机显式清 None）+ CLI labmon host edit --users / --stop-revoked。"""
+        self._write_hosts(
+            '[[hosts]]\nid = "bob-pc"\nlabel = "Bob个人机"\ntransport = "agent"\nstandalone = true\n'
+            'owner = "bob"\nusers = ["bob", "alice"]\n\n'
+            '[[hosts]]\nid = "pub-fix"\nlabel = "实验室公共机"\ntransport = "agent"\nstandalone = true\n'
+            'users = ["alice"]\n'
+        )
+        self._reg_proj("p-bob", "bob")
+        self._reg_proj("p-bob-2", "bob")
+        self._reg_proj("p-alice", "alice")
+
+        # 1. 真实上游 overview._to_worker：个人共享机下发 owner_projects = ["p-bob", "p-bob-2"]，公共机显式下发 None
+        _, for_host = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        hs = {h["id"]: h for h in self.CF.active_hosts()}
+        sh_shared = for_host(hs["bob-pc"])["sched.json"]
+        self.assertEqual(sh_shared["owner_projects"], ["p-bob", "p-bob-2"])
+        self.assertEqual(sh_shared["allowed_projects"], ["p-alice", "p-bob", "p-bob-2"])
+        sh_pub = for_host(hs["pub-fix"])["sched.json"]
+        self.assertIn("owner_projects", sh_pub)
+        self.assertIsNone(sh_pub["owner_projects"])
+
+        # 2. HTTP PATCH + CLI `labmon host edit --users` 与 `--stop-revoked`
+        tok_bob = self.U.token_add("bob", "测试", ["project"])[0]
+        from labmon import __main__ as CLI, client as CL, serve as SV
+        import contextlib
+        import io
+        import threading
+        with mock.patch.object(SV.LS, "primary", return_value=True):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                with mock.patch.object(CL, "servers", return_value=[{"url": url, "ctx": None}]), \
+                     mock.patch.object(CL, "token", return_value=tok_bob):
+                    # 用 CLI 清空共享（--users ""）并携带 --stop-revoked
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = CLI.cmd_host(["edit", "bob-pc", "--users", "", "--stop-revoked"])
+                    self.assertEqual(rc, 0, buf.getvalue())
+                    self.assertIn("已撤回共享：alice", buf.getvalue())
+                    self.assertIn("同时强停在跑任务", buf.getvalue())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 清空共享后，_to_worker 显式下发 owner_projects=None 清除残留，allowed_projects 仅剩机主项目
+        _, for_host2 = self.OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        h_bob_priv = next(h for h in self.CF.active_hosts() if h["id"] == "bob-pc")
+        sh_priv = for_host2(h_bob_priv)["sched.json"]
+        self.assertIsNone(sh_priv["owner_projects"])
+        self.assertEqual(sh_priv["allowed_projects"], ["p-bob", "p-bob-2"])
 
 
 if __name__ == "__main__":
