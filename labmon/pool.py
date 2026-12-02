@@ -876,9 +876,8 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         if not s.get("ssh"):
             raise CF.ConfigError(f"组内服务器 {sid} 缺少 ssh 地址")
         if ms.get("on") and ms.get("account"):
-            mh = CF.member_host(s, raw_hosts, ms["account"], fcfg)
-            if mh.get("member_restrict"):
-                old_restricted_h = mh
+            # 所有 member_auto 启动时均带 LABMON_NO_KA=1（普通账号另带 LABMON_RESTRICT_PROJECTS=1），升格常驻后需平滑重启旧 worker 切换运行模式
+            old_restricted_h = CF.member_host(s, raw_hosts, ms["account"], fcfg)
         tpl = CF._guest_tpl(raw_hosts)
         entry: dict = {}
         inherit_keys = ("python", "data_root", "worker_home", "ka_bin", "shared", "lease_days")
@@ -975,25 +974,23 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
         rem_hosts = [h for h in raw_hosts if str(h["id"]) != sid]
         ms_after = CF.member_manage_state(s, rem_hosts, off=F.off_servers())
         need_monitor_stop = not ms_after.get("on")
-        need_restrict_stop = bool(
-            ms_after.get("on") and ms_after.get("account")
-            and CF.member_host(s, rem_hosts, ms_after["account"], fcfg).get("member_restrict")
-        )
-        return s, old_h, need_monitor_stop, need_restrict_stop
+        # 撤回后回落为任何 member_auto（无论管理员还是普通账号，均需启用 LABMON_NO_KA=1，普通账号另需 LABMON_RESTRICT_PROJECTS=1）也须平滑重启旧常驻 worker
+        need_member_switch = bool(ms_after.get("on") and ms_after.get("account"))
+        return s, old_h, need_monitor_stop, need_member_switch
 
     with CF.HOSTS_LOCK:
-        s, old_h, need_monitor_stop, need_restrict_stop = _validate_locked()
+        s, old_h, need_monitor_stop, need_member_switch = _validate_locked()
     switch_note = ""
     if need_monitor_stop and worker_up:
         # 先在锁外确认成功停止远端常驻 worker，失败直接中止而不删 [[hosts]]
         switch_note = _stop_worker_for_mode_switch(old_h, "demote", stop_fn=stop_fn, strict=True)
     with CF.HOSTS_LOCK:
-        s, old_h, _, need_restrict_stop = _validate_locked()
+        s, old_h, _, need_member_switch = _validate_locked()
         holder = str(s.get("holder") or "").strip()
         who_tag = f"（持有人 {holder}）" if holder else ""
         why = f"{by} 撤回组内服务器 {sid}{who_tag} 的常驻主机登记"
         CF.remove_host(sid, why)
-    if not need_monitor_stop and need_restrict_stop and worker_up:
+    if not need_monitor_stop and need_member_switch and worker_up:
         switch_note = _stop_worker_for_mode_switch(old_h, "demote", stop_fn=stop_fn)
     O.clear_sent(sid)
     O.clear_relaunch(sid)

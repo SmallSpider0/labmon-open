@@ -1596,6 +1596,24 @@ manage = false
             P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
             self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
             self.assertFalse(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
+            # 9. 管理员本人持有的 member_auto（member_restrict=False 但带 LABMON_NO_KA=1）升格/撤回同样须平滑切换 worker
+            (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
+[[fleet.servers]]
+id = "fsrv_adm"
+holder = "BOSS_P"
+ssh = "root@10.0.0.89"
+port = 15089
+pool = "P"
+""")
+            with mock.patch.object(U, "people_of", return_value={"boss": ("BOSS_P", None), "alice": ("AA", None)}):
+                stopped.clear()
+                snap_adm = {"hosts": [{"id": "fsrv_adm", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+                P.promote_fleet_server("fsrv_adm", confirmed=True, by="boss", snap=snap_adm, stop_fn=fake_stop)
+                self.assertEqual(stopped, [("fsrv_adm", "promote", False)])
+                stopped.clear()
+                P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=fake_stop)
+                self.assertEqual(stopped, [("fsrv_adm", "demote", False)])
             with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
                 with self.assertRaises(CF.ConfigError) as cm_pbusy:
                     P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
