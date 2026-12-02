@@ -284,6 +284,7 @@ document.addEventListener("keydown", e => {
   if ((e.key === "Enter" || e.key === " ") && e.target.matches?.("[tabindex][data-go],[tabindex][data-job],[tabindex][data-drw],[data-sec],[data-pfold]")) { e.preventDefault(); e.target.click(); }
 });
 document.addEventListener("click", e => {
+  const fromBar = !!e.target.closest?.("#side, #tabbar, #more, #projpop");
   if (!e.target.closest?.(".popw")) closePop(false);     // 点弹窗外面：等于取消（里面有输入的不关）
   if (e.target.closest?.("[data-now]")) return collectNow();
   const tz = e.target.closest?.("#tlbox [data-tz], #tlbar [data-tl], #tlbar [data-tz], #tlkey [data-tlkey]");
@@ -446,7 +447,7 @@ document.addEventListener("click", e => {
   const go = e.target.closest?.("tr[data-go], .rr[data-go], .hc[data-go], .prc[data-go]");
   if (go && !e.target.closest("a, button, .popw") && !selecting()) return nav(go.dataset.go);
   const a = e.target.closest?.('a[href^="#/"]');          // 页内链接都经 nav；⌘、Ctrl、Shift 点照常在新标签页、新窗口打开
-  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), !!a.closest("#side, #tabbar, #more, #projpop")); }
+  if (a && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) { e.preventDefault(); nav(a.getAttribute("href"), fromBar); }
 });
 // 手机端长按底栏任意项（500ms）直接打开「更多」并进入底栏编辑态
 let LP_T = 0, LP_X = 0, LP_Y = 0, LP_FIRED = false;

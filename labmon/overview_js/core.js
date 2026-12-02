@@ -290,11 +290,11 @@ function navModel(r) {
   }
   if (LIVE) top.push({k: "log", href: "#/log", ico: icon("clock"), label: "记录", on: r.kind === "log", full: "记录：事件、平台操作、配置改动", sub: "事件、平台操作、配置改动"});
   const secs = [
-    {id: "host", name: "主机", ct: D.hosts.length, empty: "没有在用的主机", items: D.hosts.map(h => ({href: `#/host/${encodeURIComponent(h.id)}`, on: r.kind === "host" && r.id === h.id,
+    {id: "host", name: "主机", ct: D.hosts.length, empty: "没有在用的主机", items: D.hosts.map(h => ({id: h.id, href: `#/host/${encodeURIComponent(h.id)}`, on: r.kind === "host" && r.id === h.id,
       ico: `<span class="hico">${icon(h.ephemeral ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`, label: h.label, bad: hal(h), ab: short(h.label),
       full: `${h.label}（${hostState(h)}）：运行 ${jobsOf(h).length}，等待 ${(h.status?.waiting || []).length}${hal(h) ? `，${hal(h)} 条告警` : ""}`,
       sub: `${hostState(h)} · 运行 ${jobsOf(h).length} · 等待 ${(h.status?.waiting || []).length}`}))},
-    {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
+    {id: "proj", name: "项目", ct: D.projects.length, empty: "没有项目", items: D.projects.map(p => ({id: p.id, href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
       ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`, label: p.title || p.id, bad: p.alerts || 0,
       full: `${p.title || p.id}${p.alerts ? `：${p.alerts} 条告警` : ""}${p.no_work_since ? `（${NO_WORK}）` : ""}`,
       sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : ""})).concat(archItem(r))},
@@ -415,7 +415,7 @@ function tabbarCatalog(r) {
   const fsec = secs.find(g => g.id === "fleet" || g.id === "myres");
   const pBad = (D.projects || []).reduce((a, p) => a + (p.alerts || 0), 0);
   const items = [];
-  const push = (id, grp, x) => items.push({id, grp, ...x});
+  const push = (id, grp, x) => items.push({...x, id, grp});
   const home = top.find(x => x.k === "home");
   if (home) push("home", "常用功能", {...home, tbLabel: "总览"});
   push("projects", "常用功能", {
@@ -438,22 +438,11 @@ function tabbarCatalog(r) {
     push("fleet:disk", fsec?.name || "服务器", {href: "#/fleet/disk", ico: icon("db"), label: "共享盘", tbLabel: "共享盘",
       on: r.kind === "fleet" && r.tab === "disk", bad: da, sub: `剩 ${GB(D.disk.df.free)} GiB`});
   }
-  for (const p of D.projects || []) {
-    push(`p:${p.id}`, "项目", {
-      href: `#/p/${encodeURIComponent(p.id)}`, on: r.kind === "p" && r.id === p.id,
-      ico: `<span class="av" style="background:${color(p.id)};color:${inkOn(D.colors[p.id])}">${esc(abbr(p.id))}</span>`,
-      label: p.title || p.id, tbLabel: short(p.title || p.id), bad: p.alerts || 0,
-      sub: p.no_work_since ? NO_WORK : p.generated ? `${ts(p.generated)} 更新` : "",
-    });
+  for (const x of secs.find(g => g.id === "proj")?.items || []) {
+    if (x.id) push(`p:${x.id}`, "项目", {...x, tbLabel: short(x.label)});
   }
-  for (const h of D.hosts || []) {
-    const b = forUser(alertsOf(h)).length;
-    push(`host:${h.id}`, "主机", {
-      href: `#/host/${encodeURIComponent(h.id)}`, on: r.kind === "host" && r.id === h.id,
-      ico: `<span class="hico">${icon(h.ephemeral ? "cloud" : "server")}<span class="cdot" style="background:${hostDot(h)}"></span></span>`,
-      label: h.label || h.id, tbLabel: short(h.label || h.id), bad: b,
-      sub: `${h.ephemeral ? ephemeralState(h).label : h.worker_up ? "运行中" : "异常"} · ${h.id}`,
-    });
+  for (const x of secs.find(g => g.id === "host")?.items || []) {
+    if (x.id) push(`host:${x.id}`, "主机", {...x, tbLabel: x.ab || short(x.label)});
   }
   return items;
 }

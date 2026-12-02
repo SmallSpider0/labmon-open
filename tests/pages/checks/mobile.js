@@ -163,5 +163,45 @@ module.exports = function register(ctx) {
     run(U, `ST.set(tabbarKey(), ["fleet:people", "p:deleted-proj", "host:gone"])`);
     const uFallback = run(U, `tabbarSlots(route()).ids`);
     ok(JSON.stringify(uFallback) === JSON.stringify(["home", "projects", "fleet:standalone", "fleet:colab"]), "失效或越权槽位应自动过滤并回退默认：" + JSON.stringify(uFallback));
+
+    // 6. Codex P1 回归：tabbarCatalog 必须直接复用 navModel 的主机状态（lan_off=true 且保留旧 worker_up=true 时必须显示「本机不在内网」而非「运行中」）
+    const SLan = JSON.parse(JSON.stringify(OV));
+    SLan.hosts[0].lan_off = true;
+    SLan.hosts[0].worker_up = true;
+    const ALan = accCtx(SLan, ADMIN_ME, "#/");
+    const navSub = run(ALan, `navModel(route()).secs.find(g => g.id === "host").items[0].sub`);
+    const catSub = run(ALan, `tabbarCatalog(route()).find(x => x.id === "host:" + D.hosts[0].id).sub`);
+    ok(catSub === navSub && catSub.includes("本机不在内网"), `tabbarCatalog 主机状态应与 navModel 唯一一致：got=${catSub} want=${navSub}`);
+
+    // 7. Codex P2 回归：点击 #projpop 中项目链接后虽先重画清掉浮层，但仍须保留 fromBar=true 传给 nav(href, true)
+    const {fire} = ctx;
+    const AP = accCtx(OV, ADMIN_ME, "#/");
+    page(AP, "#/");
+    run(AP, `
+      globalThis.__navCalls = [];
+      const __origNav = nav;
+      nav = (href, bar) => { globalThis.__navCalls.push([href, !!bar]); return __origNav(href, bar); };
+      globalThis.__mkProjLink = href => {
+        let detached = false;
+        const a = {
+          getAttribute: k => k === "href" ? href : null,
+          closest: sel => {
+            if (sel === "#projpop a") return detached ? null : a;
+            if (sel === 'a[href^="#/"]') return a;
+            if (sel.includes("#projpop")) return detached ? null : a;
+            return null;
+          },
+        };
+        const origDraw = drawNav;
+        drawNav = (...args) => { detached = true; drawNav = origDraw; return origDraw(...args); };
+        return a;
+      };
+      PROJ_POP = true;
+    `);
+    fire(AP, "click", run(AP, `__mkProjLink("#/p/proj-a")`));
+    run(AP, `PROJ_POP = true;`);
+    fire(AP, "click", run(AP, `__mkProjLink("#/p/proj-b")`));
+    const navCalls = run(AP, `globalThis.__navCalls`);
+    ok(JSON.stringify(navCalls) === JSON.stringify([["#/p/proj-a", true], ["#/p/proj-b", true]]), "点击 #projpop 链接须以 bar=true 调用 nav：" + JSON.stringify(navCalls));
   });
 };
