@@ -581,7 +581,7 @@ if (LIVE && D.fleet?.ops?.op?.active) pollOps();                                
 if (LIVE) visPoll(poll, 15000);
 else setTimeout(() => location.reload(), 60000);
 let rzT; window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); clearTimeout(rzT); rzT = setTimeout(drawTimeline, 150); });
-document.addEventListener("scroll", () => { if (HTIP) helpTipClose(); }, true);
+document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);

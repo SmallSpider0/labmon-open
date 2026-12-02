@@ -1243,8 +1243,8 @@ body.more-open { overflow: hidden; }
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(60vh, 360px); overflow: hidden; display: none; }
 /* 两层内嵌使用说明（#456）：就地 ? 微提示按钮、视口气泡与 #/help 抽屉 */
 .htip-btn { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; margin: 0 2px; border-radius: 999px; border: 1px solid var(--line); background: var(--soft); color: var(--muted); font: 600 11px/1 var(--sans); cursor: pointer; vertical-align: middle; flex: none; transition: border-color .15s, color .15s, background .15s; }
-.htip-btn:hover, .htip-btn[aria-expanded="true"] { border-color: var(--acc); color: var(--acc); background: color-mix(in srgb, var(--acc) 10%, var(--card)); }
-.htip-btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.htip-btn:hover, .htip-btn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
+.htip-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .htip-pop { position: fixed; z-index: 120; width: min(340px, calc(100vw - 20px)); max-height: calc(100vh - 20px); overflow-y: auto; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--fg); box-shadow: 0 10px 30px rgba(15, 23, 42, .18); font-size: 13px; line-height: 1.55; }
 .htip-pop[hidden] { display: none; }
 .htip-hd { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
@@ -1253,13 +1253,13 @@ body.more-open { overflow: hidden; }
 .htip-def { margin: 0 0 6px; color: var(--fg); }
 .htip-pts { margin: 0; padding-left: 16px; color: var(--muted); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
 .htip-ft { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; }
-.htip-more { font-size: 12.5px; font-weight: 600; color: var(--acc); text-decoration: none; }
+.htip-more { font-size: 12.5px; font-weight: 600; color: var(--accent); text-decoration: none; }
 .htip-more:hover { text-decoration: underline; }
 .help-db { gap: 12px; }
 .help-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 .help-tab { display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-size: 12.5px; font-weight: 500; text-decoration: none; white-space: nowrap; }
-.help-tab:hover { border-color: var(--acc); color: var(--fg); }
-.help-tab.on { background: var(--acc); border-color: var(--acc); color: #fff; }
+.help-tab:hover { border-color: var(--accent); color: var(--fg); }
+.help-tab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .help-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .help-chd h2 { margin: 0 0 4px; font-size: 16px; }
 .help-chd p { margin: 0; }

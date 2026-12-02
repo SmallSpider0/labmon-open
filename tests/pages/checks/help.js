@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {ok, t, text, clean, has, ovSrc, OV, mkCtx, run} = ctx;
+  const {ok, t, text, clean, has, ovSrc, ovHtml, OV, mkCtx, run} = ctx;
   const drwHtml = C => C.document.getElementById("drwp").innerHTML;
 
   function makeOv(opts = {}) {
@@ -164,5 +164,16 @@ module.exports = function register(ctx) {
     const popHtml2 = run(C, 'document.getElementById("htip").innerHTML');
     has(popHtml2, 'href="#/help/overview"', "普通用户打开 pool_mode 微提示时详细链接应指向 #/help/overview");
     ok(!popHtml2.includes("#/help/pool"), "普通用户微提示不得露出管理员章节 #/help/pool");
+
+    // #htip 内部滚动不得关闭气泡，外部滚动才关闭（Codex 审查回归）
+    ok(!ovHtml.includes("var(--acc)"), "overview.html 不得引用未定义变量 var(--acc)，应统一使用 var(--accent)");
+    run(C, `(() => {
+      for (const h of document.on.scroll || []) h.fn({target: {id: "htip", closest: s => s === "#htip" ? {} : null}});
+    })()`);
+    ok(run(C, 'document.getElementById("htip").hidden') === false, "#htip 自身滚动不得关闭气泡");
+    run(C, `(() => {
+      for (const h of document.on.scroll || []) h.fn({target: {id: "main", closest: () => null}});
+    })()`);
+    ok(run(C, 'document.getElementById("htip").hidden') === true, "背景页面滚动应关闭气泡");
   });
 };
