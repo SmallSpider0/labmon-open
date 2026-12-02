@@ -399,6 +399,14 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             pm = {}
     else:
         pm = pool_map
+    host_pool_id = {str(e["id"]): e.get("pool_id") for e in hosts if e.get("id") and e.get("pool_id")}
+    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
+    for pid, pcfg in (pm or {}).items():
+        for hid in pcfg.get("hosts") or []:
+            h_s = str(hid)
+            host_pool_id.setdefault(h_s, pid)
+            if pcfg.get("exclusive"):
+                excl_hosts.add(h_s)
     scope_cache: dict[str, dict] = {}
     for e in hosts:
         st = e.get("status") or {}
@@ -406,15 +414,23 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             got = st.get("offers") or []
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
-        cfg_h = cfg_by_id.get(str(e["id"]), e)
+        eid = str(e["id"])
+        cfg_h = cfg_by_id.get(eid, e)
+        tgt_pool = host_pool_id.get(eid)
+        tgt_excl = eid in excl_hosts
         for o in got:
             proj = o["project"]
+            src_pools = {str(j["src_pool"]) for j in (o.get("jobs") or []) if j.get("src_pool")}
+            src_pools.update(str(v) for v in (o.get("end_pools") or {}).values() if v)
+            if src_pools:
+                # 共有算力池清单的分流建议只允许指向池外可用主机（#498）：双保险拒绝同机、独占池主机与同池兄弟主机，防配置切换瞬间或旧版 worker 误报
+                if o.get("local") or tgt_excl or (tgt_pool and (tgt_pool in src_pools or "pool" in src_pools)):
+                    continue
             if not _priv_host_allows_project(cfg_h, proj, owner_fn):
                 continue
             sc = scope_cache.get(proj)
             if sc is None:
                 sc = scope_cache[proj] = PJ.compute_scope(proj, hosts=scope_h, pool_map=pm)
-            eid = str(e["id"])
             if sc["restricted"]:
                 if eid not in sc["hosts"]:
                     continue
