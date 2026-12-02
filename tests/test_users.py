@@ -1543,7 +1543,7 @@ class AdminIsolation479Test(UsersBase):
         u_alice = next(u for u in lst["users"] if u["name"] == "alice")
         self.assertEqual(u_alice["hosts"], ["pub-1"])
         self.assertEqual(u_alice["archived"], [{"id": "p-a-arch", "title": "A归档", "revision": "rev123"}])
-        # 4b. 历史无主项目 p-legacy 在前台管理员身份与后台无身份（who=None）下对 ext-boss/ext-a 权限判定完全一致
+        # 4b. 历史无主项目 p-legacy 在前台管理员身份与后台无身份（who=None）下对 ext-boss/ext-a 权限判定完全一致，且 config.load 不崩溃
         sc_fg = PJ.compute_scope("p-legacy", who=boss)
         sc_bg = PJ.compute_scope("p-legacy", who=None)
         self.assertIn("ext-boss", sc_fg["hosts"])
@@ -1553,6 +1553,17 @@ class AdminIsolation479Test(UsersBase):
         raw_map = {h["id"]: h for h in CF.active_hosts()}
         self.assertFalse(CF.project_host_for_owner(raw_map["ext-boss"], None).get("returned"))
         self.assertTrue(CF.project_host_for_owner(raw_map["ext-a"], None).get("returned"))
+        PJ.put_config("p-legacy-h", 'id = "p-legacy-h"\n[[hosts]]\nid = "ext-boss"\n', owner=None)
+        cfg_leg = CF.load(PJ.cfg_file("p-legacy-h"), owner=None)
+        self.assertEqual([h["id"] for h in cfg_leg["hosts"]], ["ext-boss"])
+        self.assertFalse(cfg_leg["hosts"][0].get("returned"))
+        # 4c. 已授权多人使用的公共固定独立机（is_public_standalone）不被误判为个人私有独占机
+        pub_multi = {"id": "pub-sa", "ssh": "u@203.0.113.12", "standalone": True, "share": "private",
+                     "owner": "alice", "users": ["alice", "bob"]}
+        self.assertTrue(CF.is_public_standalone(pub_multi))
+        self.assertFalse(CF.is_other_private_host(pub_multi, boss))
+        self.assertFalse(CF.is_other_private_host(pub_multi, "bob"))
+        self.assertIs(CF.project_host_for_owner(pub_multi, "bob"), pub_multi)
 
         with self.assertRaises(CF.ConfigError):
             CF.set_host_users("bob", ["ext-a"], "boss")
@@ -1568,21 +1579,25 @@ class AdminIsolation479Test(UsersBase):
         self.assertIn("pub-1", rem_ids)
         self.assertIn("ext-boss", rem_ids)
 
-        # 5. overview.health() 与 serve.push_host_users()：个人私有机掉线与租期提醒只进 per_host 推机主本人，绝不进全局 notices
+        # 5. overview.health() 与 serve.push_host_users()：个人私有机租期提醒只进 per_host 推机主本人，公共主机租期提醒只进全局 notices 不进 per_host
         fixtures.add_account("carol", "user", "boss", t=T0)
         hf.write_text(
             '[[hosts]]\nid = "ext-c"\nlabel = "Carol私有机"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "carol"\nusers = ["carol"]\nlease_until = "2026-12-03 12:00"\n\n'
-            '[[hosts]]\nid = "ext-boss"\nlabel = "Boss私有机"\nssh = "u@203.0.113.21"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\nlease_until = "2026-12-03 12:00"\n'
+            '[[hosts]]\nid = "ext-boss"\nlabel = "Boss私有机"\nssh = "u@203.0.113.21"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\nlease_until = "2026-12-03 12:00"\n\n'
+            '[[hosts]]\nid = "pub-lease"\nlabel = "公共机"\nssh = "u@192.0.2.30"\nusers = ["carol"]\nlease_until = "2026-12-03 12:00"\n'
         )
         t_due = CF.parse_time("2026-12-03 10:00")
         cfg_map = {h["id"]: h for h in CF.active_hosts()}
         per_host: dict[str, list[str]] = {}
         global_msgs = OV.health(
             [{"id": "ext-c", "label": "Carol私有机", "error": None, "status": {"info": {"started": t_due - 3600}}},
-             {"id": "ext-boss", "label": "Boss私有机", "error": None, "status": {"info": {"started": t_due - 3600}}}],
+             {"id": "ext-boss", "label": "Boss私有机", "error": None, "status": {"info": {"started": t_due - 3600}}},
+             {"id": "pub-lease", "label": "公共机", "error": None, "status": {"info": {"started": t_due - 3600}}}],
             cfg_map, t_due, per_host=per_host,
         )
-        self.assertEqual(global_msgs, [], "个人私有主机租期提醒绝不可进入全局 notices")
+        self.assertEqual(len(global_msgs), 1, "仅公共机租期提醒进全局 notices，个人私有机绝不进")
+        self.assertIn("公共机", global_msgs[0])
+        self.assertNotIn("pub-lease", per_host, "公共主机租期提醒不得写进 per_host 推给无权续租的普通成员")
         self.assertTrue(per_host.get("ext-c") and per_host.get("ext-boss"))
         pushed: list[tuple] = []
         with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), msgs, cat))):

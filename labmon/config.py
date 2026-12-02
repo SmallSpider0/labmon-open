@@ -435,7 +435,7 @@ def is_other_private_host(h: dict | None, who=None) -> bool:
         return False
     if is_other_member_auto(h, who):
         return True
-    if not is_standalone(h) or host_share(h) != "private":
+    if not is_standalone(h) or host_share(h) != "private" or is_public_standalone(h):
         return False
     owner = str(h.get("owner") or "").strip().lower()
     if not owner:
@@ -1587,8 +1587,8 @@ def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
         if "id" not in h:
             raise ConfigError("[[hosts]] 缺 id")
         raw = user.get(str(h["id"]), {})
-        if is_other_private_host(raw, eff_owner):
-            base = project_host_for_owner(raw, eff_owner)
+        base = project_host_for_owner(raw, eff_owner)
+        if base is not raw:
             merged = _merge_host(base, {k: v for k, v in h.items() if k not in ("ssh", "port", "checks", "mounts", "worker", "returned")})
             merged["returned"] = base["returned"]
             hosts.append(merged)
