@@ -3,6 +3,7 @@ import math
 import os
 import re
 
+from . import pure as _P
 from . import common as _C
 from . import queue as _Q
 from . import measure as _M
@@ -109,7 +110,7 @@ class OffersMixin:
             if j.get("q"):
                 mine.setdefault((j["q"]["root"], j["q"]["jobs"]), set()).add(j["name"])
         own = self.proj_lanes(self.host, self.todo, self.plan, mine, held)
-        self_pool = (pol.get("pool") if isinstance(pol, dict) and "pool" in pol else self.policy().get("pool")) or None
+        self_pool = (pol.get("pool") if isinstance(pol, dict) else None) or None
         inc_pool = not self_pool
         others, waiters = [], self.dep_waiters(sim=True)
         for h, st in sorted(self.peer_st.items()):
@@ -121,7 +122,7 @@ class OffersMixin:
         for h, age, _, ln in self.peer_todo:      # 那台 worker 不在（续租、重启）：它的清单还会跑、看不到何时跑完，整批推不出（#25 第 8 条）
             # 算力池里待放的（#24）不算 worker 不在：放到哪台由看板定，不挡挪法建议
             lp_pool = ln.get("pool")
-            if (h not in self.peer_st and h not in self.gone and not _C.is_pool_host(h)
+            if (h not in self.peer_st and h not in self.gone and not _P.is_pool_id(h)
                     and ln.get("queue") and ln.get("jobs") and ln.get("held") not in ("paused", "pause")
                     and (not lp_pool or (inc_pool and (not self_pool or lp_pool != self_pool)))):
                 others.append({"host": h, "root": ln["root"], "queue": ln["queue"], "project": ln["project"], "pend": [], "run": 0, "end": None,
