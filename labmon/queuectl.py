@@ -424,7 +424,7 @@ def check_local_cycle(text: str, project: str, *, done: set[str] | None = None, 
 # ---------- 已登记队列解析与远端执行 ----------
 _RECENT_REG_TTL = 90.0
 _RECENT_REGS_LOCK = threading.Lock()
-_RECENT_REGS: dict[tuple[str, str, str, str], dict] = {}   # (state_dir, host, root_key, jobs_key) -> entry
+_RECENT_REGS: dict[tuple[str, str, str], dict] = {}   # (state_dir, host, list_path_key) -> entry
 
 
 def _merge_reg_into_regs(regs: list, entry: dict) -> None:
@@ -495,7 +495,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "platform_pool": platform_pool,
         "queue": q_entry,
     }
-    k = (sd_key, str(host), WP.path_key(nr), WP.path_key(nj))
+    k = (sd_key, str(host), WP.path_key(WP.list_path(nr, nj)))
     with _RECENT_REGS_LOCK:
         _RECENT_REGS[k] = entry
 
@@ -520,16 +520,17 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
 
 
 def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False) -> None:
-    """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。"""
+    """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。
+    清单身份复用 worker.pure.same_list（docs/concepts.md 第 33 项），主机/共享盘域严格隔离，不误伤独立主机。"""
     try:
-        rk, jk = WP.path_key(WP.norm_path(root)), WP.path_key(WP.norm_path(jobs))
+        nr, nj = WP.norm_path(root), WP.norm_path(jobs)
     except Exception:
         return
     sd_key = str(ST.state_dir())
     h_norm = home.rstrip("/") if isinstance(home, str) and home else None
     with _RECENT_REGS_LOCK:
         for k, entry in list(_RECENT_REGS.items()):
-            if k[0] != sd_key or k[2] != rk or k[3] != jk:
+            if k[0] != sd_key or not WP.same_list(entry["queue"], nr, nj):
                 continue
             if peer_only:
                 if not h_norm or entry.get("standalone"):
@@ -538,7 +539,7 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
                 eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
                 if eh_norm == h_norm and k[1] != str(host):
                     _RECENT_REGS.pop(k, None)
-            elif k[1] == str(host) or WP.is_pool_id(str(host)):
+            elif k[1] == str(host):
                 _RECENT_REGS.pop(k, None)
 
 

@@ -778,8 +778,13 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(moved_regs[0]["queues"], [])
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in moved_regs[2]["queues"]))
 
-        # 6. 撤登记 forget_reg 后不再被补回
-        QCTL.forget_reg("mac1", str(self.pa_root), "queues/immediate.txt")
+        # 6. 算力池撤登记不误伤独立主机同名路径；且改写 ROOT/JOBS 分界（same_list 等价）能准确清除对应保护项
+        QCTL.forget_reg("pool:lab", str(self.pa_root), "queues/immediate.txt")
+        still_mac = [{"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []}]
+        QCTL.merge_recent_regs(still_mac)
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in still_mac[0]["queues"]))
+
+        QCTL.forget_reg("mac1", str(self.pa_root / "queues"), "immediate.txt")
         stale_regs2 = [{"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs2)
         self.assertEqual(stale_regs2[0]["queues"], [])
