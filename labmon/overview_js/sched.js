@@ -344,7 +344,7 @@ function poolRackCard(h, eh, cards, admin, now) {
     ? (h.free_gpus > 0
       ? `<span class="prc-free num">空 ${h.free_gpus}/${h.gpus}</span>`
       : h.until && h.until > now
-      ? `<span class="prc-eta num" ${tip(`预计最早空出：${ts(h.until)}`)}>~${esc(dur(h.until - now))} 空出</span>`
+      ? `<span class="prc-eta num" ${tip(`整机预计忙至：${ts(h.until)}（含在跑与排队推演）`)}>忙约 ${esc(dur(h.until - now))}</span>`
       : `<span class="prc-busy num">满载</span>`)
     : "";
   let slotsHtml = "";
@@ -360,7 +360,8 @@ function poolRackCard(h, eh, cards, admin, now) {
       const cls = c.kind === "run" ? "run" : c.kind === "other_proj" ? "other" : "ext";
       const sty = c.kind === "run" ? ` style="--sc:${c.bg}"` : "";
       const memTxt = c.total ? `${Math.round((c.used || 0) / 1024)}G` : "";
-      return `<div class="pslot ${cls}"${sty} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${memTxt ? `<span class="ps-mem num">${memTxt}</span>` : ""}</div><span class="ps-bar"><b style="width:${c.vPct}%"></b></span></div>`;
+      const vbar = segBar([{w: c.vPct, bg: c.bg}], {cls: "bar ps-bar"});
+      return `<div class="pslot ${cls}"${sty} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${memTxt ? `<span class="ps-mem num">${memTxt}</span>` : ""}</div>${vbar}</div>`;
     }).join("")}</div>`;
   } else {
     slotsHtml = `<div class="prc-empty sm mut">在线 · 空 ${h.free_gpus}/${h.gpus} 卡</div>`;

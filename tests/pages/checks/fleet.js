@@ -834,7 +834,10 @@ module.exports = function register(ctx) {
     has(hAdmin, 'data-go="#/host/srv-4g"', "机架卡应支持整卡点击跳主机页");
     has(hAdmin, "A100 ×4", "机架卡头应展示 GPU 型号简写与卡数");
     has(hAdmin, "H100 ×8", "8 卡机架卡应展示 H100 ×8");
-    has(hAdmin, "~18 分钟 空出", "全忙且有 until 的主机应展示预计空出时间");
+    has(hAdmin, "忙约 18 分钟", "全忙且有 until 的主机应明确展示整机预计忙至时长");
+    has(tips(hAdmin), "整机预计忙至：", "until 悬停应写明整机预计忙至口径（含在跑与排队推演）");
+    has(hAdmin, 'class="bar ps-bar"', "卡槽显存微条必须复用 segBar（class=bar ps-bar）");
+    ok(!hAdmin.includes('<span class="ps-bar">'), "卡槽显存微条不得手写平行 .ps-bar DOM");
     has(hAdmin, 'class="pslots c4"', "4 卡主机应使用 2x2 矩阵类 .c4");
     has(hAdmin, 'class="pslots c8"', "8 卡主机应使用 4 列矩阵类 .c8");
     has(hAdmin, 'class="pslot run"', "在跑卡应渲染 .pslot.run");
