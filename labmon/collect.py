@@ -330,13 +330,14 @@ def _sleeping_of(q: dict, raw: dict | None, pool: dict | None = None) -> bool:
 
 
 def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | None = None) -> bool:
-    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431）：
+    """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431、#463）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
     - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
     - 队列进程还在跑（已归还无代读除外）：不收；
-    - 清单里还有在跑或排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
+    - 清单里还有在跑的任务：不收；
+    - 已摘登记（worker rm，reg_live 为 False）且无锁、无在跑任务（即便磁盘残留废弃清单仍有 queued/failed 行或目录已删导致 jobs_err）：立即收起；
+    - 清单里还有排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
     - 其余情况下若已休眠（含算力池休眠）：立即收起；
-    - 已摘登记（worker rm，reg_live 为 False）且无锁、无未完成任务（含目录已删导致的 jobs_err）：立即收起；
     - 探针正文读取失败（jobs_err）：对在管清单与自动发现队列不误判为空清单或已跑完而收起；
     - 0 个任务的空清单：不出车道，立即收起；
     - 已归还主机上没有未完成也没有失败任务：立即收起；
@@ -348,11 +349,13 @@ def _quiet(q: dict, raw: dict | None, returned: bool, t: float, pool: dict | Non
     if raw.get("lock_alive") and not (returned and not q.get("read_via")):
         return False
     jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
-    if any(j["status"] in ("running", "queued") for j in jobs):
+    if any(j["status"] == "running" for j in jobs):
+        return False
+    if q.get("reg") and not q.get("reg_live", True):
+        return True
+    if any(j["status"] == "queued" for j in jobs):
         return False
     if _sleeping_of(q, raw, pool):
-        return True
-    if q.get("reg") and not q.get("reg_live", True):
         return True
     if raw.get("jobs_err"):
         return False
