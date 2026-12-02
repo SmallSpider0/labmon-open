@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # labmon 命令行一键安装脚本（macOS / Linux / WSL2）
-# 复用仓库唯一的 dist.wheel + dist.install_wheel 流程，完整保留提交标识、skill 同步与 labmon update / wait 自动更新能力。
+# 复用仓库唯一的 dist.bootstrap_install（dist.wheel + dist.install_wheel + dist.upsert_client_toml）。
 # 用法：
 #   curl -fsSL https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.sh | bash -s -- --url <看板地址> [--ca-file <路径>] [--public-url <地址>] [--repo <git地址>]
 set -euo pipefail
@@ -103,127 +103,20 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 SRC_DIR="$TMP_DIR/repo"
+ARGS_JSON="$TMP_DIR/args.json"
+FIXED_OUT="$TMP_DIR/fixed_bin"
 
 echo "[labmon] 拉取仓库（${REPO}）..."
 git clone --depth 1 --branch main "$REPO" "$SRC_DIR"
 COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
 
-echo "[labmon] 通过 dist.wheel / dist.install_wheel 安装到独立虚拟环境（提交 ${COMMIT:0:7}）..."
-"$PY" -I -c '
-import hashlib
-import json
-import os
-import shutil
-import sys
-import tomllib
-from pathlib import Path
+echo "[labmon] 通过 dist.bootstrap_install 安装到独立虚拟环境（提交 ${COMMIT:0:7}）..."
+"$PY" -c 'import json, sys; open(sys.argv[1], "w", encoding="utf-8").write(json.dumps({"commit": sys.argv[2], "url": sys.argv[3], "public_url": sys.argv[4], "ca_file": sys.argv[5], "fixed_out": sys.argv[6], "source": "install.sh"}))' \
+  "$ARGS_JSON" "$COMMIT" "$BOARD_URL" "$PUBLIC_URL" "$CA_FILE" "$FIXED_OUT"
 
-src_dir = Path(sys.argv[1]).resolve()
-tmp_dir = Path(sys.argv[2]).resolve()
-commit = sys.argv[3].strip()
-board_url = sys.argv[4].strip()
-public_url = sys.argv[5].strip()
-ca_file = sys.argv[6].strip()
+(cd "$SRC_DIR" && "$PY" -m labmon.dist --bootstrap-json "$ARGS_JSON")
 
-sys.path.insert(0, str(src_dir))
-from labmon import dist
-
-whl_name, whl_bytes, built_commit = dist.wheel(commit)
-whl_path = tmp_dir / whl_name
-whl_path.write_bytes(whl_bytes)
-got = dist.install_wheel(whl_path, built_commit)
-for note in got.notes:
-    print(f"[labmon] {note}", file=sys.stderr)
-
-def norm_url(u: str) -> str:
-    return u.strip().rstrip("/")
-
-if board_url or public_url:
-    for label, u in (("--url", board_url), ("--public-url", public_url)):
-        if u and not u.startswith(("http://", "https://")):
-            sys.exit(f"[labmon] {label} 须以 http:// 或 https:// 开头：{u}")
-    conf_path = Path(os.environ.get("LABMON_CLIENT") or "~/.config/labmon/client.toml").expanduser()
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    ca_dest = None
-    if ca_file:
-        src_ca = Path(ca_file).expanduser()
-        if not src_ca.is_file():
-            sys.exit(f"[labmon] 找不到 CA 证书文件：{src_ca}")
-        pem = dist.ca_cert(src_ca.read_bytes())
-        ca_dir = conf_path.parent / "ca"
-        ca_dir.mkdir(parents=True, exist_ok=True)
-        ca_dest = ca_dir / f"labmon-ca-{hashlib.sha256(pem).hexdigest()[:16]}.crt"
-        ca_dest.write_bytes(pem)
-        try:
-            os.chmod(ca_dest, 0o600)
-        except OSError:
-            pass
-        print(f"[labmon] 已保存 CA 公钥证书：{ca_dest}", file=sys.stderr)
-
-    new_items = []
-    if board_url:
-        new_items.append((norm_url(board_url), str(ca_dest) if (ca_dest and board_url.startswith("https://")) else None))
-    if public_url and norm_url(public_url).lower() != norm_url(board_url).lower():
-        new_items.append((norm_url(public_url), None))
-
-    if not conf_path.exists():
-        lines = ["# labmon 命令行看板配置（由 install.sh 生成）"]
-        for i, (u, ca_p) in enumerate(new_items):
-            if i:
-                lines.append("")
-            lines += ["[[servers]]", f"url = {json.dumps(u)}"]
-            if ca_p:
-                lines.append(f"ca = {json.dumps(ca_p)}")
-        tmp = conf_path.with_name(conf_path.name + ".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(conf_path)
-        print(f"[labmon] 已写入客户端配置：{conf_path}", file=sys.stderr)
-    else:
-        raw = conf_path.read_text(encoding="utf-8")
-        try:
-            parsed = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError as exc:
-            sys.exit(f"[labmon] 现有配置 {conf_path} 解析失败（未改动）：{exc}")
-        existing = parsed.get("servers") or []
-        existing_urls = {norm_url(str(s.get("url") or "")).lower() for s in existing if isinstance(s, dict)}
-        add_blocks = []
-        for u, ca_p in new_items:
-            if u.lower() in existing_urls:
-                if ca_p:
-                    print(f"[labmon] 提示：{conf_path} 已包含 {u}；如需启用新 CA，请确认该段 ca = {json.dumps(ca_p)}", file=sys.stderr)
-                else:
-                    print(f"[labmon] 客户端配置已包含 {u}，保留现有配置（未覆盖证书/私钥）。", file=sys.stderr)
-                continue
-            blk = ["[[servers]]", f"url = {json.dumps(u)}"]
-            if ca_p:
-                blk.append(f"ca = {json.dumps(ca_p)}")
-            add_blocks.append("\n".join(blk))
-        if add_blocks:
-            bak = conf_path.with_name(conf_path.name + ".bak")
-            shutil.copy2(conf_path, bak)
-            try:
-                os.chmod(bak, 0o600)
-            except OSError:
-                pass
-            merged = raw.rstrip("\n") + "\n\n" + "\n\n".join(add_blocks) + "\n"
-            tmp = conf_path.with_name(conf_path.name + ".tmp")
-            tmp.write_text(merged, encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            tmp.replace(conf_path)
-            print(f"[labmon] 已增量更新客户端配置：{conf_path}（原配置已备份至 {bak}，未覆盖已有条目）", file=sys.stderr)
-
-(tmp_dir / "fixed_bin").write_text(str(got.fixed), encoding="utf-8")
-' "$SRC_DIR" "$TMP_DIR" "$COMMIT" "$BOARD_URL" "$PUBLIC_URL" "$CA_FILE"
-
-LABMON_BIN="$(cat "$TMP_DIR/fixed_bin")"
-
+LABMON_BIN="$(cat "$FIXED_OUT")"
 "$LABMON_BIN" skill sync
 "$LABMON_BIN" --version
 

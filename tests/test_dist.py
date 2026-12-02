@@ -787,9 +787,9 @@ raise SystemExit(main(["host", "list"]))
         self.assertIn("--ca-file", h.stdout)
         bad = subprocess.run(["bash", str(sh_path), "--unknown-flag"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
-        # install.ps1 关键跨平台契约核对（复用唯一 dist.wheel / dist.install_wheel）
+        # install.ps1 关键跨平台契约核对（JSON 传参免疫 PS 5.1 空参数/引号问题，并复用唯一 labmon.dist --bootstrap-json）
         ps_text = ps_path.read_text(encoding="utf-8")
-        for kw in ("[string]$Url", "[string]$CaFile", "dist.wheel", "dist.install_wheel", ".config/labmon/client.toml", "LABMON_CLIENT", "labmon login"):
+        for kw in ("[string]$Url", "[string]$CaFile", "ConvertTo-Json", "--bootstrap-json", "labmon.dist", "labmon login"):
             self.assertIn(kw, ps_text)
         # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
         home = self.root / "sh_home"
@@ -840,6 +840,42 @@ raise SystemExit(main(["host", "list"]))
             env={**env, "PYTHONPATH": str(repo_root)}, capture_output=True, text=True, check=True,
         )
         self.assertEqual(win_probe.returncode, 0)
+        # dist.resolve_fixed 解析 Windows .cmd 固定入口返回实际版本可执行文件
+        fake_exe = self.root / "versions" / self.commit / "Scripts" / "labmon.exe"
+        fake_exe.parent.mkdir(parents=True, exist_ok=True)
+        fake_exe.write_text("exe", encoding="utf-8")
+        fake_cmd = self.root / "bin" / "labmon.cmd"
+        fake_cmd.parent.mkdir(parents=True, exist_ok=True)
+        fake_cmd.write_text(f'@echo off\r\n"{fake_exe}" %*\r\n', encoding="utf-8")
+        resolved = dist.resolve_fixed(fake_cmd)
+        self.assertEqual(resolved, fake_exe.resolve())
+        self.assertEqual(resolved.parent.parent.name, self.commit)
+        # Windows 无软链权限回退复制：托管副本随版本自动更新，且漂移时 skill_status 准确报 stale_copy
+        win_home = self.root / "win_home"
+        (win_home / ".claude").mkdir(parents=True)
+        v1 = self.root / "skill_v1"
+        v2 = self.root / "skill_v2"
+        v1.mkdir()
+        v2.mkdir()
+        (v1 / "SKILL.md").write_text("# v1\n", encoding="utf-8")
+        (v2 / "SKILL.md").write_text("# v2\n", encoding="utf-8")
+        with (patch.object(dist, "_is_win", return_value=True),
+              patch.object(Path, "home", return_value=win_home),
+              patch.dict(os.environ, {"XDG_DATA_HOME": str(win_home / "data")}),
+              patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege"))):
+            dist._link_skill(v1)
+            client_skill = win_home / ".claude/skills/lab-experiments"
+            self.assertEqual((client_skill / "SKILL.md").read_text(encoding="utf-8"), "# v1\n")
+            self.assertTrue(dist.skill_status()["ok"])
+            # 更新为 v2：无需 force 自动同步刷新客户端托管副本
+            dist._link_skill(v2)
+            self.assertEqual((client_skill / "SKILL.md").read_text(encoding="utf-8"), "# v2\n")
+            self.assertTrue(dist.skill_status()["ok"])
+            # 若客户端副本停留在旧版本，skill_status 报告 stale_copy
+            (client_skill / dist.MANAGED_SKILL_MARK).write_text("outdated-sig\n", encoding="utf-8")
+            st_drift = dist.skill_status()
+            self.assertFalse(st_drift["ok"])
+            self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")

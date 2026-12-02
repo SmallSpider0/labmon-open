@@ -24,6 +24,7 @@ except ImportError:
 import functools
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -316,17 +317,51 @@ def _swap(link: Path, target: Path) -> None:
     pending.replace(link)
 
 
+MANAGED_SKILL_MARK = ".labmon-managed"
+
+
+def resolve_fixed(fixed: Path) -> Path:
+    """解析固定命令入口对应的实际可执行文件（POSIX 软链 / Windows .cmd 包装统一返回 versions/<commit>/{bin,Scripts}/labmon）。"""
+    if fixed.is_symlink():
+        return fixed.resolve()
+    if fixed.suffix.lower() == ".cmd" and fixed.is_file():
+        text = fixed.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'"([^"]+(?:labmon(?:\.exe)?))"', text, re.IGNORECASE)
+        if m:
+            return Path(m.group(1)).resolve()
+    return fixed.resolve()
+
+
+def _managed_sig(src: Path) -> str:
+    """生成 skill 目录的托管签名（用于 Windows 无软链权限回退复制后的版本比对与自动刷新）。"""
+    mark = src / MANAGED_SKILL_MARK
+    if mark.is_file():
+        return mark.read_text(encoding="utf-8", errors="ignore").strip()
+    h = hashlib.sha256()
+    for p in sorted(src.rglob("*")):
+        if not p.is_file() or p.name == MANAGED_SKILL_MARK:
+            continue
+        rel = p.relative_to(src).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def _sync_dir(dst: Path, src: Path) -> None:
-    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为目录复制。"""
+    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为受托管目录复制（带 .labmon-managed 签名）。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         _swap(dst, src)
     except OSError:
         if not _is_win():
             raise
+        sig = _managed_sig(src)
         if os.path.lexists(dst):
             _remove_path(dst)
         shutil.copytree(src, dst)
+        (dst / MANAGED_SKILL_MARK).write_text(sig + "\n", encoding="utf-8")
 
 
 SKILL_STATUS_TEXT = {
@@ -377,8 +412,11 @@ def _entry_state(path: Path, fixed: Path | None) -> dict:
         if not (path / "SKILL.md").is_file():
             return {"path": str(path), "status": "no_skill", "target": str(target)}
         return {"path": str(path), "status": "ok", "target": str(target)}
-    if _is_win() and path.is_dir() and (path / "SKILL.md").is_file():
-        return {"path": str(path), "status": "ok", "target": None}
+    if _is_win() and path.is_dir() and (path / MANAGED_SKILL_MARK).is_file() and (path / "SKILL.md").is_file():
+        if is_fixed:
+            return {"path": str(path), "status": "ok", "target": None}
+        if fixed is not None and fixed.exists() and _managed_sig(path) == _managed_sig(fixed):
+            return {"path": str(path), "status": "ok", "target": str(fixed)}
     return {"path": str(path), "status": "stale_copy", "target": None}
 
 
@@ -465,6 +503,13 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
             notes.append(f"已自动修复断链 {e}（原指向 {old_target} → 现指向 {fixed}）")
             continue
         if os.path.lexists(e):
+            if _is_win() and not e.is_symlink() and e.is_dir() and (e / MANAGED_SKILL_MARK).is_file():
+                try:
+                    _sync_dir(e, fixed)
+                except OSError as err:
+                    notes.append(f"{e} 同步更新失败（{err.strerror or err}）")
+                    continue
+                continue
             now = f"指向 {e.readlink()}" if e.is_symlink() else "是旧副本目录或文件"
             if not force:
                 notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
@@ -500,9 +545,9 @@ def ensure_skill(*, force: bool = False) -> list[str]:
                 return []
             if _is_win():
                 shim = root / "bin" / f"{NAME}.cmd"
-                if not shim.is_file() or str(cur) not in shim.read_text(encoding="utf-8", errors="ignore"):
+                if not shim.is_file() or resolve_fixed(shim).parent.parent != cur:
                     return []
-            elif (root / "bin" / NAME).resolve().parent.parent != cur:
+            elif resolve_fixed(root / "bin" / NAME).parent.parent != cur:
                 return []
             return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
@@ -547,9 +592,7 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
                 raise
         prev = None
         if win:
-            if fixed.is_file():
-                m = re.search(r'versions[\\/]([0-9a-f]{40})[\\/]', fixed.read_text(encoding="utf-8", errors="ignore"))
-                prev = m.group(1) if m else None
+            prev = _version_dir(resolve_fixed(fixed), versions) if fixed.is_file() else None
             write_atomic(fixed, f'@echo off\r\n"{cmd}" %*\r\n')
             pkg = venv / "Lib/site-packages" / NAME
         else:
@@ -877,3 +920,115 @@ LABMON_INSTALL
 echo "[labmon] 安装完成（提交 {short(commit)}）。下一步：labmon login。"
 """
     return "labmon-install.sh", sh
+
+
+def upsert_client_toml(*, url: str = "", public_url: str = "", ca_file: str = "",
+                       conf_path: Path | None = None, source: str = "install") -> list[str]:
+    """唯一客户端增量配置写入（install.sh / install.ps1 共用）：复用 parse_base、ca_cert、_ca_name 与 write_atomic，
+    不覆盖已有证书/私钥及其他 [[servers]] 条目，按规范化 URL 去重。"""
+    board_url = str(url or "").strip()
+    pub_url = str(public_url or "").strip()
+    ca_arg = str(ca_file or "").strip()
+    if not board_url and not pub_url:
+        return []
+    for label, u in (("url", board_url), ("public_url", pub_url)):
+        if u and not parse_base(u):
+            raise Unavailable(f"{label} 不是合法的看板根地址：{u}")
+    target = (conf_path or Path(os.environ.get("LABMON_CLIENT") or "~/.config/labmon/client.toml")).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    notes: list[str] = []
+    ca_dest: Path | None = None
+    if ca_arg:
+        src_ca = Path(ca_arg).expanduser()
+        if not src_ca.is_file():
+            raise Unavailable(f"找不到 CA 证书文件：{src_ca}")
+        pem = ca_cert(src_ca.read_bytes())
+        ca_name = _ca_name(pem)
+        ca_dest = target.parent / "ca" / ca_name
+        ca_dest.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(ca_dest, pem.decode("ascii"), mode=0o600)
+        notes.append(f"已保存 CA 公钥证书：{ca_dest}")
+
+    def _norm(u: str) -> str:
+        return u.strip().rstrip("/")
+
+    new_items: list[tuple[str, str | None]] = []
+    if board_url:
+        new_items.append((_norm(board_url), str(ca_dest) if (ca_dest and board_url.startswith("https://")) else None))
+    if pub_url and _norm(pub_url).lower() != _norm(board_url).lower():
+        new_items.append((_norm(pub_url), None))
+
+    if not target.exists():
+        lines = [f"# labmon 命令行看板配置（由 {source} 生成）"]
+        for i, (u, ca_p) in enumerate(new_items):
+            if i:
+                lines.append("")
+            lines += ["[[servers]]", f"url = {json.dumps(u)}"]
+            if ca_p:
+                lines.append(f"ca = {json.dumps(ca_p)}")
+        write_atomic(target, "\n".join(lines) + "\n", mode=0o600)
+        notes.append(f"已写入客户端配置：{target}")
+        return notes
+
+    raw = target.read_text(encoding="utf-8")
+    try:
+        parsed = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise Unavailable(f"现有配置 {target} 解析失败（未改动）：{exc}") from exc
+    existing = parsed.get("servers") or []
+    existing_urls = {_norm(str(s.get("url") or "")).lower() for s in existing if isinstance(s, dict)}
+    add_blocks: list[str] = []
+    for u, ca_p in new_items:
+        if u.lower() in existing_urls:
+            if ca_p:
+                notes.append(f"提示：{target} 已包含 {u}；如需启用新 CA，请确认该段 ca = {json.dumps(ca_p)}")
+            else:
+                notes.append(f"客户端配置已包含 {u}，保留现有配置（未覆盖证书/私钥）。")
+            continue
+        blk = ["[[servers]]", f"url = {json.dumps(u)}"]
+        if ca_p:
+            blk.append(f"ca = {json.dumps(ca_p)}")
+        add_blocks.append("\n".join(blk))
+    if not add_blocks:
+        return notes
+    bak = target.with_name(target.name + ".bak")
+    write_atomic(bak, raw, mode=0o600)
+    merged = raw.rstrip("\n") + "\n\n" + "\n\n".join(add_blocks) + "\n"
+    write_atomic(target, merged, mode=0o600)
+    notes.append(f"已增量更新客户端配置：{target}（原配置已备份至 {bak}，未覆盖已有条目）")
+    return notes
+
+
+def bootstrap_install(commit: str, *, url: str = "", public_url: str = "", ca_file: str = "",
+                      fixed_out: Path | None = None, source: str = "install") -> Installed:
+    """跨平台一键引导安装入口（install.sh / install.ps1 共用）：复用 wheel + install_wheel + upsert_client_toml。"""
+    whl_name, whl_bytes, built_commit = wheel(commit)
+    with tempfile.TemporaryDirectory() as td:
+        whl_path = Path(td) / whl_name
+        whl_path.write_bytes(whl_bytes)
+        got = install_wheel(whl_path, built_commit)
+    for note in got.notes:
+        print(f"[labmon] {note}", file=sys.stderr)
+    for note in upsert_client_toml(url=url, public_url=public_url, ca_file=ca_file, source=source):
+        print(f"[labmon] {note}", file=sys.stderr)
+    if fixed_out is not None:
+        Path(fixed_out).write_text(str(got.fixed), encoding="utf-8")
+    return got
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--bootstrap-json":
+        cfg = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8-sig"))
+        try:
+            bootstrap_install(
+                str(cfg.get("commit") or "").strip(),
+                url=str(cfg.get("url") or ""),
+                public_url=str(cfg.get("public_url") or ""),
+                ca_file=str(cfg.get("ca_file") or ""),
+                fixed_out=Path(cfg["fixed_out"]) if cfg.get("fixed_out") else None,
+                source=str(cfg.get("source") or "install"),
+            )
+        except (Unavailable, OSError, subprocess.SubprocessError) as exc:
+            sys.exit(f"[labmon] 安装失败：{exc}")
+    else:
+        sys.exit("用法：python -m labmon.dist --bootstrap-json <json>")
