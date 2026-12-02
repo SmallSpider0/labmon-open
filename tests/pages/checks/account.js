@@ -66,6 +66,16 @@ module.exports = function register(ctx) {
     has(multi[0], "按份额轮流（");
     has(multi[1], "/ 50%", "people_n=2 时本人单项目应得份额应为 50%");
     has(tips(multi[1]), "应得 1 ÷ 2 人");
+    // 共享主机上他人等待任务的 rankTip（#441）：他人调度条目不在 D.sched.projects 时，省略不可见的权重与归属，不误写「权重 1」或「看板上没有的项目」
+    const rt = run(U, `(() => { const old = D.sched.people_n, h = D.hosts[0]; D.sched.people_n = 2;
+      const other1 = {project: "proj-b", name: "b1", h, pos: {n: 1, puse: 0.5, focus: false, ratio: 0.2}, since: D.generated - 60, why: "放不下"};
+      const mine = {project: "proj-a", name: "a1", h, pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0}, since: D.generated - 60, why: "放不下"};
+      const out = [rankTip(other1, [other1, mine]), rankTip(mine, [other1, mine])]; D.sched.people_n = old; return out; })()`);
+    ok(!rt[0].includes("权重 1") && !rt[0].includes("看板上没有的项目"), "他人任务的 rankTip 不应回退写权重 1 或看板上没有的项目：" + rt[0]);
+    has(rt[0], "所属人员名下几个项目的用量合计 0.5 卡·时");
+    ok(!rt[1].includes("看板上没有的项目"), "排在他人后面的本人任务 rankTip 不应把他人项目标成看板上没有的项目：" + rt[1]);
+    has(rt[1], "前面的 proj-b 所属人员近期用得更少（0.5 < 1.0 卡·时）");
+    has(rt[1], "（权重 1）", "本人项目元数据可见时仍显示准确权重");
     // 名下无任何调度项目的普通用户：总览页与算力池页均隐藏调度卡
     const U0 = accCtx({...JSON.parse(JSON.stringify(OVU)), projects: [], sched: {...OVU.sched, projects: [], people_n: 2}}, {...OWNER_ME, own: []});
     ok(run(U0, "schedCard()") === "", "无项目的普通用户应隐藏调度卡");
