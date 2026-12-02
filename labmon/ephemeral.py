@@ -1194,23 +1194,26 @@ def _record_colab_ended_unlocked(rec: dict, ended_at: float) -> None:
     if not pid:
         return
     from . import users as U
+    cands: list[str] = []
     owner = U.owner_of(pid)
-    targets: list[str] = []
     if owner:
-        targets = [owner]
-    else:
-        pushed_by = rec.get("pushed_by")
-        if pushed_by:
-            acc = U.account(pushed_by)
-            if acc and acc.get("role") == "admin":
-                targets = [acc["name"]]
-        else:
-            ud = _user_colab_dir()
-            if ud.is_dir():
-                for uf in ud.glob("*.json"):
-                    acc = U.account(uf.stem)
-                    if acc and acc.get("role") == "admin":
-                        targets.append(acc["name"])
+        cands.append(owner)
+    pushed_by = rec.get("pushed_by")
+    if isinstance(pushed_by, str) and pushed_by:
+        cands.append(pushed_by)
+    ud = _user_colab_dir()
+    if ud.is_dir():
+        for uf in ud.glob("*.json"):
+            cands.append(uf.stem)
+    seen: set[str] = set()
+    targets: list[str] = []
+    for cand in cands:
+        acc = U.account(cand)
+        if acc is None or acc["name"] in seen:
+            continue
+        seen.add(acc["name"])
+        if _belongs_to_user(rec, acc):
+            targets.append(acc["name"])
     for u in targets:
         if not isinstance(u, str) or not USER_ID_RE.fullmatch(u):
             continue
