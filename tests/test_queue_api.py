@@ -752,13 +752,16 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.add_jobs(bob, "pb", "h1", "queues/immediate.txt", ["t2 | echo x # gpus=0"])
         self.assertEqual(cm.exception.code, 403)
 
-        # 4. 模拟两轮远端未刷新前的旧采集（含落盘前 prune=False 二次合并）：短期保护窗口不被提前消费，两轮均保留新登记
+        # 4. 模拟连接失败沿用 stale 旧快照、落盘前 prune=False 二次合并与远端未刷新前的旧采集：保护项均不被提前消费
         h1_home = self.snap["regs"][0].get("home")
-        stale_regs = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "queues": []}]
+        prev_fallback = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": True,
+                          "queues": [{"root": str(self.pa_root), "jobs": "queues/immediate.txt", "project": "pa"}]}]
+        QCTL.merge_recent_regs(prev_fallback)
+        stale_regs = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs)
         QCTL.merge_recent_regs(stale_regs, prune=False)
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs[0]["queues"]))
-        stale_regs_round2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "queues": []}]
+        stale_regs_round2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs_round2)
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs_round2[0]["queues"]))
 

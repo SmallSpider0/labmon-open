@@ -533,8 +533,8 @@ def forget_reg(host: str, root: str, jobs: str) -> None:
 
 
 def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
-    """供 overview 合并短期新登记：prune=True（_regs 原始远端结果）时远端已上报即清除保护项；
-    prune=False（落盘锁内二次合并）时仅补入并发新登记，避免把 _regs 刚补入的条目误判为远端已确认。"""
+    """供 overview 合并短期新登记：仅当 prune=True 且该主机条目非 stale（本轮真实远端读取）
+    已包含该登记时清除保护项；stale 沿用旧快照或落盘锁内 prune=False 二次合并均不提前消费。"""
     t = time.time() if now is None else float(now)
     sd_key = str(ST.state_dir())
     with _RECENT_REGS_LOCK:
@@ -548,17 +548,20 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
             q = entry["queue"]
             nr, nj = q["root"], q["jobs"]
             already = False
+            fresh = False
             for x in regs:
                 if not isinstance(x, dict) or str(x.get("host") or "") != hid:
                     continue
                 for cur in x.get("queues") or []:
                     if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                         already = True
+                        if not x.get("stale"):
+                            fresh = True
                         break
                 if already:
                     break
             if already:
-                if prune:
+                if prune and fresh:
                     _RECENT_REGS.pop(k, None)
             else:
                 _merge_reg_into_regs(regs, entry)
