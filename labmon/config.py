@@ -1627,8 +1627,9 @@ def _check_hosts_toml(text: str) -> dict:
 
 
 @_hosts_edit
-def add_host(entry: dict, why: str) -> Path:
-    """在用户级主机清单追加一块 [[hosts]]（外部主机唯一落盘入口），跳过值为 None 的键，全文件过 _check_hosts_toml 后原子写入。"""
+def add_host(entry: dict, why: str, *, allow_fleet_id: bool = False) -> Path:
+    """在用户级主机清单追加一块 [[hosts]]（外部主机与组内服务器登记常驻的唯一落盘入口），跳过值为 None 的键，全文件过 _check_hosts_toml 后原子写入。
+    allow_fleet_id=True 仅用于将 [[fleet.servers]] 登记为同 id 常驻 [[hosts]]（#434）；外部主机保持默认 False 拦截重名。"""
     p = hosts_file()
     hid = str(entry.get("id") or "").strip()
     if not hid:
@@ -1639,7 +1640,7 @@ def add_host(entry: dict, why: str) -> Path:
     raw = _read_toml(p) if p.exists() else {}
     if any(str(x.get("id")) == hid for x in raw.get("hosts") or []):
         raise ConfigError(f"主机清单里已有主机 {hid}")
-    if any(str(x.get("id")) == hid for x in (raw.get("fleet") or {}).get("servers") or []):
+    if not allow_fleet_id and any(str(x.get("id")) == hid for x in (raw.get("fleet") or {}).get("servers") or []):
         raise ConfigError(f"主机 id {hid} 与组内服务器重名")
     row = {k: v for k, v in entry.items() if v is not None}
     updated = _append_blocks(lines, "[[hosts]]", [row])

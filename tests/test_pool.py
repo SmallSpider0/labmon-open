@@ -1181,7 +1181,9 @@ pool = "P"
         self.assertEqual(fs_by_id["fsrv1"]["holder"], "AA")
         self.assertEqual(fs_by_id["fsrv1"]["pool"], "P")
         self.assertEqual(fs_by_id["fsrv1"]["state"], "member_auto")
-        self.assertIn("尚未登记为常驻 [[hosts]]", fs_by_id["fsrv1"]["why"])
+        self.assertTrue(fs_by_id["fsrv1"]["can_promote"])
+        self.assertIn("尚未登记为常驻主机", fs_by_id["fsrv1"]["why"])
+        self.assertNotIn("请先在 hosts.toml 登记", fs_by_id["fsrv1"]["why"])
         unames = [u["name"] for u in data["users"]]
         self.assertIn("alice", unames)
         self.assertNotIn("boss", unames)
@@ -1332,6 +1334,8 @@ pool = "P2"
                 ("GET", "/api/pools/options", None),
                 ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
                 ("POST", "/api/pools/remove", {"id": "a100"}),
+                ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
+                ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
             ):
                 st, err = call(lan_base, method, path, user_tok, body)
                 self.assertEqual(st, 403, f"普通用户应 403：{method} {path} → {st} {err}")
@@ -1341,14 +1345,43 @@ pool = "P2"
                 ("GET", "/api/pools/options", None),
                 ("POST", "/api/pools/save", {"id": "p2", "hosts": ["h3"], "members": [], "create": True}),
                 ("POST", "/api/pools/remove", {"id": "a100"}),
+                ("POST", "/api/fleet/promote", {"id": "fsrv1", "confirmed": True}),
+                ("POST", "/api/fleet/demote", {"id": "fsrv1"}),
             ):
                 st, err = call(pub_base, method, path, admin_tok, body)
                 self.assertEqual(st, 404, f"公网入口应 404：{method} {path} → {st} {err}")
 
-            # 4. 校验失败返回 409
+            # 4. 校验失败返回 409（含未确认 confirmed=false）
             st, err = call(lan_base, "POST", "/api/pools/save", admin_tok,
                            {"id": "bad_mix", "hosts": ["h1", "h3"], "members": [], "create": True})
             self.assertEqual(st, 409, err)
+            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                           {"id": "fsrv1", "confirmed": False})
+            self.assertEqual(st, 409, err)
+            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                           {"id": "fsrv1", "confirmed": "yes"})
+            self.assertEqual(st, 400, err)
+
+            # 4b. 内网管理员一键 promote 与 demote（均唤醒采集并写 config 审计）
+            srv.overview.wake.clear()
+            st, out = call(lan_base, "POST", "/api/fleet/promote", admin_tok,
+                           {"id": "fsrv1", "confirmed": True})
+            self.assertEqual(st, 200, out)
+            self.assertTrue(srv.overview.wake.is_set())
+            self.assertEqual(out["id"], "fsrv1")
+            st, opts2 = call(lan_base, "GET", "/api/pools/options", admin_tok)
+            self.assertEqual(st, 200, opts2)
+            self.assertTrue(any(h["id"] == "fsrv1" and h["from_fleet"] and h["can_demote"] for h in opts2["hosts"]))
+            self.assertFalse(any(f["id"] == "fsrv1" for f in opts2["fleet_servers"]))
+
+            srv.overview.wake.clear()
+            st, out = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
+            self.assertEqual(st, 200, out)
+            self.assertTrue(srv.overview.wake.is_set())
+            st, opts3 = call(lan_base, "GET", "/api/pools/options", admin_tok)
+            self.assertEqual(st, 200, opts3)
+            self.assertFalse(any(h["id"] == "fsrv1" for h in opts3["hosts"]))
+            self.assertTrue(any(f["id"] == "fsrv1" and f["can_promote"] for f in opts3["fleet_servers"]))
 
             # 5. 内网管理员正常删除
             srv.overview.wake.clear()
@@ -1366,6 +1399,115 @@ pool = "P2"
             st, err = call(lan_base, "POST", "/api/pools/remove", admin_tok, {"id": "sb"})
             self.assertEqual(st, 409, err)
             self.assertTrue(err.get("standby"))
+            st, err = call(lan_base, "POST", "/api/fleet/promote", admin_tok, {"id": "fsrv1", "confirmed": True})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
+            st, err = call(lan_base, "POST", "/api/fleet/demote", admin_tok, {"id": "fsrv1"})
+            self.assertEqual(st, 409, err)
+            self.assertTrue(err.get("standby"))
+
+    def test_promote_and_demote_fleet_server_lifecycle(self):
+        """#434：promote/demote 继承字段、拦截各类边界条件（未确认/已关机/借用中/已登记/入池中/有活跃任务/非组内来源）并记审计。"""
+        from labmon import fleet as F
+        from labmon.state import load_rows, state_dir
+
+        extra = """
+[[fleet.servers]]
+id = "fsrv_borrow"
+holder = "BB"
+ssh = "root@10.0.0.21"
+port = 15021
+pool = "P"
+borrow_since = "2026-11-30 10:00"
+
+[[fleet.servers]]
+id = "fsrv_off"
+holder = "CC"
+ssh = "root@10.0.0.22"
+port = 15022
+pool = "P"
+
+[[fleet.servers]]
+id = "fsrv_custom"
+holder = "DD"
+label = "DD-A100"
+ssh = "root@10.0.0.23"
+port = 15023
+pool = "P"
+worker_home = "/data/lab/labmon"
+ka_bin = "/data/lab/ka/bin"
+"""
+        (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + extra)
+
+        with mock.patch.object(LS, "primary", return_value=True), \
+             mock.patch.object(F, "off_servers", return_value={"fsrv_off": {"since": 1700000000}}):
+            # 未确认拒绝
+            with self.assertRaises(CF.ConfigError):
+                P.promote_fleet_server("fsrv_custom", confirmed=False, by="boss")
+            # 不存在、已关机、借用中拒绝
+            with self.assertRaises(CF.ConfigError):
+                P.promote_fleet_server("no_such", confirmed=True, by="boss")
+            with self.assertRaises(CF.ConfigError):
+                P.promote_fleet_server("fsrv_off", confirmed=True, by="boss")
+            with self.assertRaises(CF.ConfigError):
+                P.promote_fleet_server("fsrv_borrow", confirmed=True, by="boss")
+
+            # 正常 promote：继承 label/ssh/port/worker_home/ka_bin，写入 worker=auto、share=pool
+            res = P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
+            self.assertEqual(res["id"], "fsrv_custom")
+            raw = CF._read_toml(self.d / "hosts.toml")
+            h_ent = next(h for h in raw["hosts"] if h["id"] == "fsrv_custom")
+            self.assertEqual(h_ent["label"], "DD-A100")
+            self.assertEqual(h_ent["ssh"], "root@10.0.0.23")
+            self.assertEqual(h_ent["port"], 15023)
+            self.assertEqual(h_ent["worker_home"], "/data/lab/labmon")
+            self.assertEqual(h_ent["ka_bin"], "/data/lab/ka/bin")
+            self.assertEqual(h_ent["worker"], "auto")
+            self.assertEqual(h_ent["share"], "pool")
+            self.assertIn("known_hosts", h_ent)
+
+            # 重复 promote 拒绝
+            with self.assertRaises(CF.ConfigError):
+                P.promote_fleet_server("fsrv_custom", confirmed=True, by="boss")
+
+            # 非源自组内服务器的常驻主机不能 demote
+            with self.assertRaises(CF.ConfigError):
+                P.demote_fleet_server("h1", by="boss", snap={"hosts": [], "regs": []})
+
+            # 入池后不可 demote
+            CF.save_pool("p_test", label="测试池", hosts=["fsrv_custom"], members=["alice"], create=True, by="boss")
+            with self.assertRaises(CF.ConfigError) as cm:
+                P.demote_fleet_server("fsrv_custom", by="boss", snap={"hosts": [], "regs": []})
+            self.assertIn("测试池", str(cm.exception))
+            CF.remove_pool("p_test", by="boss", snap={"regs": [], "pool": {"lists": {}}})
+
+            # 有在跑任务、排队任务或活跃登记队列时不可 demote，且 manage_data 标 can_demote=False
+            snap_run = {"hosts": [{"id": "fsrv_custom", "status": {"running": [{"name": "j1"}], "waiting": []}}], "regs": []}
+            data_run = P.manage_data(snap_run)
+            hc = next(h for h in data_run["hosts"] if h["id"] == "fsrv_custom")
+            self.assertTrue(hc["from_fleet"])
+            self.assertFalse(hc["can_demote"])
+            self.assertIn("1 个在跑", hc["demote_why"])
+            with self.assertRaises(CF.ConfigError):
+                P.demote_fleet_server("fsrv_custom", by="boss", snap=snap_run)
+
+            snap_wait = {"hosts": [{"id": "fsrv_custom", "status": {"running": [], "waiting": [{"name": "j2"}]}}], "regs": []}
+            with self.assertRaises(CF.ConfigError):
+                P.demote_fleet_server("fsrv_custom", by="boss", snap=snap_wait)
+
+            snap_reg = {"hosts": [], "regs": [{"host": "fsrv_custom", "queues": [{"root": "/r", "jobs": "q.txt", "empty": False}]}]}
+            with self.assertRaises(CF.ConfigError):
+                P.demote_fleet_server("fsrv_custom", by="boss", snap=snap_reg)
+
+            # 空闲且未入池时正常 demote，移除 [[hosts]] 块并记审计
+            res_d = P.demote_fleet_server("fsrv_custom", by="boss", snap={"hosts": [], "regs": []})
+            self.assertEqual(res_d["id"], "fsrv_custom")
+            raw2 = CF._read_toml(self.d / "hosts.toml")
+            self.assertFalse(any(h["id"] == "fsrv_custom" for h in raw2["hosts"]))
+            evs = load_rows(state_dir() / "events.jsonl")
+            msgs = [e.get("msg", "") for e in evs if e.get("kind") == "config" and e.get("host") == "fsrv_custom"]
+            self.assertTrue(any("登记为常驻主机" in m for m in msgs), msgs)
+            self.assertTrue(any("撤回组内服务器" in m for m in msgs), msgs)
 
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
         """Codex P2-1：池仍有待放或已落机清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
