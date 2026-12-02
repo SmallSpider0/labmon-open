@@ -1036,6 +1036,8 @@ def remove(name: str, by: str, *, stop_fn=None) -> str:
         del d["users"][k]
         for kind in ("sessions", "tokens"):
             d[kind] = {h: r for h, r in d[kind].items() if r.get("user") != k}
+    from . import exthost as EH
+    EH.cleanup_user_private_hosts(k, by)
     if auto_hosts:
         from . import lan as L
         from . import lease as LS
@@ -1071,6 +1073,14 @@ def listing(t: float | None = None, *, directory=False) -> dict:
             raise
         hs, host_error = [], str(e)
     owners = {pid: owner_of(pid, d["users"]) for pid in PJ.registered()}
+    arch_by_owner: dict[str, list[dict]] = {}
+    for pid, e in PJ.archived().items():
+        own = owner_of(pid, d["users"])
+        if pid and own and isinstance(e, dict):
+            arch_by_owner.setdefault(own, []).append({
+                "id": pid, "title": str(e.get("title") or pid),
+                "revision": str(e.get("revision") or ""),
+            })
     for k, u in sorted(d["users"].items(), key=lambda x: (x[1].get("role") != "admin", x[0].lower())):
         ss = [_sess_view(h, r) for h, r in d["sessions"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
         ts = [_tok_view(h, r) for h, r in d["tokens"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
@@ -1083,7 +1093,8 @@ def listing(t: float | None = None, *, directory=False) -> dict:
                     # 能用的主机（主机清单 [[hosts]] 里列着这人的，#167/#479；排除个人私有主机与自动接入组员服务器，避免暴露私有机或分配保存时误改）
                     "hosts": [str(h["id"]) for h in hs if not is_other_private_host(h, None) and k.lower() in host_users(h)] if u.get("role") != "admin" else None,
                     "member_hosts": [str(h["id"]) for h in hs if h.get("member_auto") and k.lower() in host_users(h)],
-                    "projects": sorted(p for p, o in owners.items() if o == k)})
+                    "projects": sorted(p for p, o in owners.items() if o == k),
+                    "archived": sorted(arch_by_owner.get(k, []), key=lambda x: x["id"])})
     pick = [{"id": str(h["id"]), "label": h.get("label") or str(h["id"]), "returned": bool(h.get("returned"))}
             for h in hs if "id" in h and share_host(h) and not h.get("borrow") and not is_other_private_host(h, None)]
     result = {"users": out, "admins": len(_admins(d)), "roles": ROLES, "scope_info": scope_info(), "hosts": pick}

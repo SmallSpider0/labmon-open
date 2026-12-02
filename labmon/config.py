@@ -446,6 +446,18 @@ def is_other_private_host(h: dict | None, who=None) -> bool:
     return owner != name
 
 
+def is_admin_private_host(h: dict) -> bool:
+    """判断主机 h 是否属于管理员账号的个人私有主机（供历史无主项目后台采集与前台管理员权限对齐，#479）。"""
+    if not h or not is_other_private_host(h, None):
+        return False
+    owner = member_owner(h) if h.get("member_auto") else str(h.get("owner") or "").strip().lower()
+    if not owner:
+        return False
+    from .users import account as _account
+    acc = _account(owner)
+    return bool(acc and acc.get("role") == "admin")
+
+
 def own_hosts(who=None, *, hosts: list[dict] | None = None) -> list[dict]:
     """在用主机中排除他人个人私有主机（唯一实现，#236/#479）：管理员总览/CLI 默认主机列表共用。"""
     src = active_hosts() if hosts is None else hosts
@@ -467,10 +479,10 @@ def _project_owner(pid: str | None, owner=_UNSET):
 
 def project_host_for_owner(h: dict, owner=None) -> dict:
     """将用户级主机清单里的主机适配为某项目（主人为 owner）视角的主机条目（唯一实现，#244/#479）：
-    - 非他人个人私有主机原样返回；
+    - 非他人个人私有主机原样返回；历史无主项目（owner is None）归管理员使用，同步放行管理员名下的个人私有主机；
     - 属于他人的个人私有主机（含 member_auto 与他人私有独立机）一律降级为已归还态，
       剥离 SSH/探针/实时字段（保留历史 borrow_returned 与共享盘代读所需字段），绝不当成本项目在用主机采集或计入 KPI。"""
-    if not is_other_private_host(h, owner):
+    if not is_other_private_host(h, owner) or (owner is None and is_admin_private_host(h)):
         return h
     out = {
         "id": str(h["id"]),

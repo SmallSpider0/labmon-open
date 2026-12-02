@@ -36,7 +36,7 @@ from stat import S_ISDIR
 from . import lan as L
 from . import workerctl as W
 from .config import (HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
-                     host_users, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
+                     host_users, is_admin_private_host, is_other_private_host, is_pool_id, load, member_owner, pool_host_id, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import load_json, load_rows, save_json, snapshot, state_dir, state_root, write_atomic
@@ -199,7 +199,9 @@ def _scope_actor(pid: str, who=None):
 
 
 def _actor_can_host(h: dict, actor) -> bool:
-    if actor is None or actor.role == "admin":
+    if actor is None:
+        return not is_other_private_host(h, None) or is_admin_private_host(h)
+    if actor.role == "admin":
         return not is_other_private_host(h, actor)
     return actor.name.lower() in host_users(h)
 
