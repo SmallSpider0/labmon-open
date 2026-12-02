@@ -434,6 +434,26 @@ module.exports = function register(ctx) {
     }`);
     await run(O, "collectNow()");
     ok(!run(O, 'ETAGS["overview.json"]'), "collectNow 成功后应清除旧 ETag");
+    // 响应体读取/解析失败时不得提前写入 ETag（Codex P2）
+    run(O, `
+      ETAGS["overview.json"] = '"ov-old"';
+      fetch = () => Promise.resolve({
+        ok: true, status: 200,
+        headers: {get: k => k.toLowerCase() === "etag" ? '"ov-broken"' : null},
+        json: async () => { throw new TypeError("Load failed"); },
+      });
+    `);
+    await run(O, "poll()");
+    ok(run(O, 'ETAGS["overview.json"]') === '"ov-old"', "响应体读取失败不应写入新 ETag：" + run(O, 'ETAGS["overview.json"]'));
+    // 后台状态下在途请求断连失败时不得重新安排 pollNet 重试定时器（Codex P2）
+    run(O, `
+      RETRY_T = [];
+      setTimeout = (fn, ms) => { RETRY_T.push(ms); return 1; };
+      document.hidden = true;
+      fetch = () => Promise.reject(new TypeError("Load failed"));
+    `);
+    await run(O, "poll()");
+    ok(run(O, "RETRY_T.length") === 0, "隐藏页断连失败不应启动重试定时器：" + run(O, "JSON.stringify(RETRY_T)"));
   });
 
   ta("project", "项目页 ETag/304 跳过解析与重绘、visibilitychange 后台暂停与切回前台补拉（#460）", async () => {

@@ -169,7 +169,9 @@ function pollNet(e, again) {
   clearTimeout(NETT);
   if (!e) { NETN = 0; return null; }
   if (!e.down) return "看板服务出错（" + (e.message || e) + "）";
-  NETT = setTimeout(again, NET_WAIT[Math.min(NETN++, NET_WAIT.length - 1)] * 1000);
+  if (!document.hidden) {
+    NETT = setTimeout(() => { if (!document.hidden) again(); }, NET_WAIT[Math.min(NETN++, NET_WAIT.length - 1)] * 1000);
+  }
   return netText("poll");
 }
 // 条件轮询（ETag / 304，#460）：请求带 If-None-Match 让浏览器透传 304，未变化时跳过 JSON.parse 与重绘；手动立即采集后调 etagClear 清除旧标记
@@ -179,10 +181,11 @@ async function etagFetch(url, key = url, how) {
   const r = await api(url, headers ? {cache: "no-cache", headers} : {cache: "no-cache"}, how);
   if (r.status === 304) return {notModified: true, ok: true, status: 304, r};
   if (!r.ok) throw new Error("HTTP " + r.status);
+  const body = await r.json();
   const tag = r.headers?.get?.("etag");
   if (tag) ETAGS[key] = tag;
   else delete ETAGS[key];
-  return {notModified: false, ok: true, status: r.status, body: await r.json(), r};
+  return {notModified: false, ok: true, status: r.status, body, r};
 }
 function etagClear(key) {
   if (key == null) { for (const k of Object.keys(ETAGS)) delete ETAGS[k]; }
@@ -192,7 +195,7 @@ function etagClear(key) {
 function visPoll(fn, ms) {
   let tid = 0;
   const stop = () => { if (tid) { clearInterval(tid); tid = 0; } clearTimeout(NETT); };
-  const start = () => { if (!tid && !document.hidden) tid = setInterval(fn, ms); };
+  const start = () => { if (!tid && !document.hidden) tid = setInterval(() => { if (!document.hidden) fn(); }, ms); };
   start();
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop();
