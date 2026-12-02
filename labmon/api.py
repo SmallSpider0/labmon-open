@@ -362,7 +362,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if who is not None and is_other_private_host(hc_any, who):
                 return {"rc": 2, "out": "",
                         "err": f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用\n"}
-            non_owner_personal = bool(who is not None and hc_any is not None and is_personal_host(hc_any) and not U.can_manage_host(who, hc_any))
+            non_owner_personal = U.is_non_owner_personal(who, hc_any)
             if sub in ("start", "stop", "limit") and who is not None and hc_any is not None and not U.can_manage_host(who, hc_any):
                 return {"rc": 2, "out": "",
                         "err": f"[labmon] 主机 {hid} 是他人的个人主机，仅归机主本人独占管理\n"}

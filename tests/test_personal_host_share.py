@@ -512,10 +512,11 @@ class PersonalHostShareP1Test(unittest.TestCase):
 
         self.hosts_path.write_text(
             '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nusers = ["bob"]\n\n'
-            '[[hosts]]\nid = "bob-shared"\nlabel = "Bob共享"\nssh = "u@203.0.113.3"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n'
+            '[[hosts]]\nid = "bob-shared"\nlabel = "Bob共享"\nssh = "u@203.0.113.3"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\ndata_root = "/work"\n'
         )
         PJ.put_config("p-bob", 'id = "p-bob"\n', owner="bob")
         PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-boss2", 'id = "p-boss2"\n', owner="boss")
         PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
 
         sd = self.state / "overview"
@@ -531,6 +532,9 @@ class PersonalHostShareP1Test(unittest.TestCase):
                 {"host": "bob-shared", "standalone": True, "state": "active", "queues": [
                     {"project": "p-bob", "root": "/work/projects/p-bob", "jobs": "q_bob.txt"},
                     {"project": "p-boss", "root": "/work/users/boss/projects/p-boss", "jobs": "q_boss.txt"},
+                ]},
+                {"host": "pub-fix", "standalone": True, "state": "active", "queues": [
+                    {"project": "p-boss2", "root": "/work/users/boss/projects/p-boss", "jobs": "q_same_path.txt"},
                 ]},
             ],
         }
@@ -625,6 +629,40 @@ class PersonalHostShareP1Test(unittest.TestCase):
                     st_foc, r_foc = call("POST", "/api/override/focus", {"target": "p-bob", "hosts": ["bob-shared"]})
                     self.assertEqual(st_foc, 403, r_foc)
                     self.assertEqual(oe.call_count, 0)
+
+                # 2c. 独立主机作用域清单互斥（复用 queuectl.check_cross_project，QueueError 显式转 U.Denied 不 500）：
+                # pub-fix（另一台独立机）上已有同路径登记在 p-boss2 名下，在 bob-shared 上登记/评估 p-boss 绝不误拒
+                with mock.patch.object(API.W, "run_out", return_value=(0, "ok\n")) as ro:
+                    st_add_ok, r_add_ok = call("POST", "/api/worker/add", {
+                        "host": "bob-shared", "project": "p-boss",
+                        "args": ["/work/users/boss/projects/p-boss", "q_same_path.txt"],
+                    })
+                    self.assertEqual(st_add_ok, 200, r_add_ok)
+                    self.assertEqual(ro.call_count, 1)
+                    st_fit_ok, r_fit_ok = call("POST", "/api/worker/fit", {
+                        "host": "bob-shared", "project": "p-boss", "list": True,
+                        "args": ["/work/users/boss/projects/p-boss", "q_same_path.txt"],
+                    })
+                    self.assertEqual(st_fit_ok, 200, r_fit_ok)
+                    self.assertEqual(ro.call_count, 2)
+                # 同一独立机 bob-shared 上已有 p-bob 登记的同路径：worker add 拦 409、worker fit --list 拦 403，非法相对路径拦 400
+                with mock.patch.object(API.W, "run_out", return_value=(0, "ok\n")) as ro:
+                    st_add_dup, r_add_dup = call("POST", "/api/worker/add", {
+                        "host": "bob-shared", "project": "p-boss",
+                        "args": ["/work/projects/p-bob", "q_bob.txt"],
+                    })
+                    self.assertEqual(st_add_dup, 409, r_add_dup)
+                    st_fit_dup, r_fit_dup = call("POST", "/api/worker/fit", {
+                        "host": "bob-shared", "project": "p-boss", "list": True,
+                        "args": ["/work/projects/p-bob", "q_bob.txt"],
+                    })
+                    self.assertEqual(st_fit_dup, 403, r_fit_dup)
+                    st_fit_bad, r_fit_bad = call("POST", "/api/worker/fit", {
+                        "host": "bob-shared", "project": "p-boss", "list": True,
+                        "args": ["rel/path", "q.txt"],
+                    })
+                    self.assertEqual(st_fit_bad, 400, r_fit_bad)
+                    self.assertEqual(ro.call_count, 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

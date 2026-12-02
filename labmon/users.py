@@ -1309,13 +1309,14 @@ def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: 
 
 
 def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
+                      own_projs: set[str] | None = None,
                       msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
     """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（复用 can_host_project，唯一实现，#481）。
     非个人主机或机主本人不额外限制。"""
     if who is None:
         return
     h = host_cfg if host_cfg is not None else next((x for x in user_hosts() if str(x.get("id")) == str(hid)), None)
-    if not can_host_project(who, h, pid):
+    if not can_host_project(who, h, pid, own_projs=own_projs):
         raise Denied(403, msg)
 
 

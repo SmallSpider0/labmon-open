@@ -1041,23 +1041,34 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_project(who, proj.strip())
             return True
         if who.role == "admin":
-            # 管理员同样严禁使用他人未共享私有机（#479），且在被共享的他人个人主机上仅限操作本人项目（#481）
+            # 管理员同样严禁使用他人未共享私有机（#479），且在被共享的他人个人主机上仅限操作本人项目（#481，全量委托 users 唯一判定与 queuectl.check_cross_project）
             _adm_projs_cache: list[set[str] | None] = [None]
             _uh_cache: list[dict[str, dict] | None] = [None]
 
-            def _is_non_owner_personal(hid_chk: str) -> bool:
+            def _hcfg(hid_chk: str) -> dict | None:
                 if not hid_chk or is_pool_id(hid_chk) or hid_chk.startswith("pool:"):
-                    return False
+                    return None
                 if _uh_cache[0] is None:
                     _uh_cache[0] = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
-                raw = _uh_cache[0].get(hid_chk)
-                return bool(raw is not None and is_personal_host(raw) and not U.can_manage_host(who, raw))
+                return _uh_cache[0].get(hid_chk)
 
-            def _need_admin_own_proj(pid_chk: str, err_msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
+            def _own_projs() -> set[str]:
                 if _adm_projs_cache[0] is None:
                     _adm_projs_cache[0] = U.admin_projects(who)
-                if not pid_chk or pid_chk not in _adm_projs_cache[0]:
-                    raise U.Denied(403, err_msg)
+                return _adm_projs_cache[0]
+
+            def _check_cross_in_scope(hid_t: str, root_t: str, jobs_t: str, pid_t: str, snap_t: dict, conflict_code: int = 409) -> None:
+                tp = QCTL.pool_for_target(hid_t)
+                if tp and (is_pool_id(hid_t) or hid_t.startswith("pool:")):
+                    t_home, t_sa = tp.get("worker_home"), False
+                else:
+                    hc_t = _hcfg(hid_t)
+                    t_home = hc_t.get("worker_home") if hc_t else None
+                    t_sa = bool(hc_t and is_standalone(hc_t))
+                try:
+                    QCTL.check_cross_project(root_t, jobs_t, pid_t, snap_t, home=t_home, host=hid_t, standalone=t_sa)
+                except QCTL.QueueError as e:
+                    raise U.Denied(conflict_code if e.code == 409 else e.code, e.msg) from e
 
             if r.own == "queue":
                 if r.method == "GET":
@@ -1065,8 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
                     qh = (qs.get("host") or "").strip()
                     if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
                         U.need_host(who, qh)
-                        if _is_non_owner_personal(qh):
-                            _need_admin_own_proj((qs.get("project") or "").strip())
+                        U.need_host_project(who, qh, (qs.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
                 else:
                     body = self._body()
                     if body is None:
@@ -1076,8 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
                     for qh in hs_chk:
                         if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
                             U.need_host(who, qh)
-                            if _is_non_owner_personal(qh):
-                                _need_admin_own_proj(str(body.get("project") or "").strip())
+                            U.need_host_project(who, qh, str(body.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
             elif r.own in ("worker", "init", "override", "reg"):
                 body = self._body()
                 if body is None:
@@ -1088,40 +1097,35 @@ class Handler(BaseHTTPRequestHandler):
                     hid = s("host")
                     if hid and not (sub == "reset-hist" and hid == "all") and not (is_pool_id(hid) or hid.startswith("pool:")):
                         U.need_host(who, hid)
-                        if _is_non_owner_personal(hid):
+                        hc = _hcfg(hid)
+                        if U.is_non_owner_personal(who, hc):
                             args = _worker_args(sub, body)
                             if sub == "clean":
                                 if not body.get("project"):
                                     raise U.Denied(403, "在他人共享的个人主机上运行 worker clean 必须通过 --project 指定自己的项目")
-                                _need_admin_own_proj(s("project"))
+                                U.need_host_project(who, hid, s("project"), host_cfg=hc, own_projs=_own_projs())
                             elif sub == "fit":
                                 pid_f = s("project").strip()
                                 if not pid_f:
                                     raise U.Denied(403, "在他人共享的个人主机上运行 worker fit 必须通过 --project 指定自己的项目")
-                                _need_admin_own_proj(pid_f)
+                                U.need_host_project(who, hid, pid_f, host_cfg=hc, own_projs=_own_projs())
                                 if body.get("list") and len(args) == 2:
-                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - {pid_f}
-                                    if other_p:
-                                        raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上越权评估")
+                                    _check_cross_in_scope(hid, args[0], args[1], pid_f, snapshot(), conflict_code=403)
                             elif sub == "add":
                                 pid_a = s("project").strip()
                                 if not pid_a:
                                     raise U.Denied(403, "在他人共享的个人主机上运行 worker add 必须通过 --project 指定自己的项目")
-                                _need_admin_own_proj(pid_a)
+                                U.need_host_project(who, hid, pid_a, host_cfg=hc, own_projs=_own_projs())
                                 if len(args) == 2:
-                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - {pid_a}
-                                    if other_p:
-                                        raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上覆盖登记")
+                                    _check_cross_in_scope(hid, args[0], args[1], pid_a, snapshot(), conflict_code=409)
                             elif sub == "rm":
                                 if len(args) == 2:
                                     ps = U.reg_projects(snapshot(), args[0], args[1], hid)
-                                    if _adm_projs_cache[0] is None:
-                                        _adm_projs_cache[0] = U.admin_projects(who)
-                                    if not ps or len(ps) != 1 or not all(p in _adm_projs_cache[0] for p in ps):
+                                    if not ps or len(ps) != 1 or not U.can_host_project(who, hc, next(iter(ps)), own_projs=_own_projs()):
                                         raise U.Denied(403, f"在他人共享的个人主机 {hid} 上只能移除你自己项目的队列登记")
                                     body["project"] = next(iter(ps))
                             elif sub == "reset-hist":
-                                _need_admin_own_proj(s("project"))
+                                U.need_host_project(who, hid, s("project"), host_cfg=hc, own_projs=_own_projs())
                 elif r.own == "init":
                     if s("host"):
                         U.need_host(who, s("host"))
@@ -1129,49 +1133,48 @@ class Handler(BaseHTTPRequestHandler):
                     ov_hosts = _strings(body, "hosts")
                     for h in ov_hosts:
                         U.need_host(who, h)
-                    if any(_is_non_owner_personal(h) for h in ov_hosts):
-                        _need_admin_own_proj(s("target"))
+                        U.need_host_project(who, h, s("target"), host_cfg=_hcfg(h), own_projs=_own_projs())
                 elif r.own == "reg":
                     items = _reg_items(body, move=path.endswith("/move"))
-                    hit_non_owner = False
+                    snap_r = snapshot()
                     if path.endswith("/move"):
                         to_h = s("to")
+                        to_cfg = None
                         if to_h and not (is_pool_id(to_h) or to_h.startswith("pool:")):
                             U.need_host(who, to_h)
-                            hit_non_owner |= _is_non_owner_personal(to_h)
+                            to_cfg = _hcfg(to_h)
                         for it in items:
                             fh = it.get("host") or ""
+                            fh_cfg = None
                             if fh and not (is_pool_id(fh) or fh.startswith("pool:")):
                                 U.need_host(who, fh)
-                                hit_non_owner |= _is_non_owner_personal(fh)
-                    else:
-                        if s("host") and not (is_pool_id(s("host")) or s("host").startswith("pool:")):
-                            U.need_host(who, s("host"))
-                            hit_non_owner |= _is_non_owner_personal(s("host"))
-                    if hit_non_owner:
-                        snap_r = snapshot()
-                        if _adm_projs_cache[0] is None:
-                            _adm_projs_cache[0] = U.admin_projects(who)
-                        if path.endswith("/move"):
-                            for it in items:
+                                fh_cfg = _hcfg(fh)
+                            if U.is_non_owner_personal(who, to_cfg) or U.is_non_owner_personal(who, fh_cfg):
                                 pid_r = str(it.get("project") or "")
-                                _need_admin_own_proj(pid_r)
-                                fh = it.get("host") or ""
+                                if U.is_non_owner_personal(who, to_cfg):
+                                    U.need_host_project(who, to_h, pid_r, host_cfg=to_cfg, own_projs=_own_projs())
+                                if U.is_non_owner_personal(who, fh_cfg):
+                                    U.need_host_project(who, fh, pid_r, host_cfg=fh_cfg, own_projs=_own_projs())
                                 root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
                                 if fh and root_r and jobs_r:
                                     ps = U.reg_projects(snap_r, root_r, jobs_r, fh)
                                     if not ps or ps != {pid_r}:
                                         raise U.Denied(403, f"在他人共享的个人主机上只能搬移你自己项目的真实登记（{jobs_r}）")
-                                if root_r and jobs_r and (U.reg_projects(snap_r, root_r, jobs_r) - {pid_r}):
-                                    raise U.Denied(403, f"清单 {jobs_r} 已登记在他人项目名下，不能覆盖")
-                        else:
-                            hid_r = s("host")
+                                if to_h and root_r and jobs_r:
+                                    _check_cross_in_scope(to_h, root_r, jobs_r, pid_r, snap_r, conflict_code=409)
+                    else:
+                        hid_r = s("host")
+                        hc_r = None
+                        if hid_r and not (is_pool_id(hid_r) or hid_r.startswith("pool:")):
+                            U.need_host(who, hid_r)
+                            hc_r = _hcfg(hid_r)
+                        if U.is_non_owner_personal(who, hc_r):
                             pid_r = s("project").strip()
-                            _need_admin_own_proj(pid_r)
+                            U.need_host_project(who, hid_r, pid_r, host_cfg=hc_r, own_projs=_own_projs())
                             for it in items:
                                 root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
                                 ps = U.reg_projects(snap_r, root_r, jobs_r, hid_r) if (root_r and jobs_r) else set()
-                                if not ps or len(ps) != 1 or ps != {pid_r} or not all(p in _adm_projs_cache[0] for p in ps):
+                                if not ps or ps != {pid_r}:
                                     raise U.Denied(403, f"在他人共享的个人主机 {hid_r} 上只能移除你自己项目的真实登记")
             return True
         if r.own == "self" or (r.own is None and r.method == "GET"):

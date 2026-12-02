@@ -2013,7 +2013,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         target_home = hc.get("worker_home")
         standalone = CF.is_standalone(hc)
         eff_pool = pool_for_target(target_hid)
-        non_owner_personal = bool(who is not None and CF.is_personal_host(hc) and CF.host_owner(hc) != who.name.lower())
+        non_owner_personal = U.is_non_owner_personal(who, hc)
         if standalone and hc.get("data_root"):
             host_data_root = str(hc["data_root"])
             # 个人共享独立机上非机主（含被共享管理员）不受机主 allow_outside_root 豁免
