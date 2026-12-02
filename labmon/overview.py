@@ -249,7 +249,8 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     rest += [{**x, **tag(hid), "stale": True} for hid, x in prev.items()
              if hid not in act | seen and _prev_key(hid, x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
-    return out + rest
+    from . import queuectl as QCTL
+    return QCTL.merge_recent_regs(out + rest, t)
 
 
 def _project_worker_state(host: dict) -> tuple[str | None, str | None]:

@@ -395,6 +395,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                                 **({"expect_project": project} if own and sub in ("add", "rm") else {}), **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
+            if sub == "rm" and rc == 0 and len(rest) == 2:
+                QCTL.forget_reg(hid, rest[0], rest[1])
     except ConfigError as e:
         return {"rc": 3, "out": "", "err": f"[labmon] {e}\n"}
     extra = home_text(hid, may, who=who) if sub == "status" and rc == 0 else ""
