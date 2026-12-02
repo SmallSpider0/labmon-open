@@ -903,6 +903,17 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
         self.assertEqual(len(w2), 1)
         self.assertIn("指向算力池 pool:demo（可落机 池机p2）", w2[0]["msg"])
 
+        # 3) 快照主机项未填 pool_id/pool_exclusive 时，经共用 _pool_maps 从 pool_map 解析仍与 suggest() 口径一致
+        hp_cfg_only = {
+            "id": "p2", "label": "池机p2", "worker_up": True,
+            "status": {"info": {"gpus": [{"uuid": "g1"}]}, "running": [], "todo": []},
+        }
+        pm_cfg = {"demo": {"id": "demo", "host_id": "pool:demo", "label": "Demo", "hosts": ["p2"], "active_hosts": ["p2"], "exclusive": True}}
+        w3 = RB.dep_chain_wakes([hb_down, hc_wait, hp_cfg_only], {}, NOW, pool_map=pm_cfg)
+        self.assertEqual(len(w3), 1)
+        self.assertIn("labmon queue new pool:demo 新清单.txt --env-from q.txt --root /proj --project pa", w3[0]["msg"])
+        self.assertNotIn("labmon worker add p2", w3[0]["msg"])
+
     def test_cpu_only_idle_borrow_host_produces_pool_rebalance(self):
         """纯 CPU 空闲借用机（ngpus=0）对共有池纯 CPU 排队清单正常产出分流建议。"""
         pm = {"a100": {"id": "a100", "host_id": "pool:a100", "label": "A100", "hosts": ["p1"], "active_hosts": ["p1"], "exclusive": True}}

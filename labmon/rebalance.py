@@ -86,12 +86,35 @@ def _blocked_count(jobs: list) -> int:
     return max(len(names), max_n)
 
 
+def _pool_maps(hosts: list[dict], pool_map: dict[str, dict] | None = None) -> tuple[dict[str, dict], dict[str, str], set[str], dict[str, str]]:
+    """合并快照主机项与共有池配置的唯一算力池归属与独占目标解析（#516）：
+    返回 (pm 池配置映射, host_pool_id {主机 id: 池 id}, excl_hosts 独占池主机 id 集合, pool_target {独占主机 id: pool / pool:<id>})。
+    pool_map 显式传入时直接使用（不读盘，保留单测/调用方注入能力），缺省时经 config.pools() 读取。"""
+    if pool_map is None:
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = {}
+    else:
+        pm = pool_map
+    host_pool_id = {str(e["id"]): str(e["pool_id"]) for e in hosts if e.get("id") and e.get("pool_id")}
+    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
+    for pid, pcfg in (pm or {}).items():
+        for hid in pcfg.get("hosts") or []:
+            h_s = str(hid)
+            host_pool_id.setdefault(h_s, str(pid))
+            if pcfg.get("exclusive"):
+                excl_hosts.add(h_s)
+    pool_target = {hid: pool_host_id(host_pool_id[hid]) for hid in excl_hosts if hid in host_pool_id}
+    return pm, host_pool_id, excl_hosts, pool_target
+
+
 def _pool_entry_for(p: dict, pool_target: dict | None, host_pool: dict | None = None) -> str | None:
     """解析建议操作应使用的共有算力池入口（pool / pool:<id>）：
     - 目标属于独占共有池（pool_target[tid]）：一律返回池入口，绝不诱导直投物理机；
     - 属于同池长清单拆分（源清单 src_pool 与目标所属池一致，即使该池为开放模式）：同样返回池入口交 pool.tick 自动落机；
     - 其余返回 None（按普通单机处理）。"""
-    tid = p["target"]
+    tid = str(p["target"])
     if pool_target and tid in pool_target:
         return pool_target[tid]
     tp = (host_pool or {}).get(tid)
@@ -254,10 +277,7 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
     - 未配置算力池（或主机不属于 pm 中的池）时，仅读取该目标主机自身上报的 status.share.person_weight（叠加显式 sw.person_weight），
       绝不跨主机借用全站最新上报的 person_weight，避免上报先后影响排序或跨池污染。"""
     sw_pw = dict((sw or {}).get("person_weight") or {})
-    host_pool = {e["id"]: e["pool_id"] for e in hosts if e.get("id") and e.get("pool_id")}
-    for pid, pcfg in (pm or {}).items():
-        for hid in pcfg.get("hosts") or []:
-            host_pool.setdefault(hid, pid)
+    _, host_pool, _, _ = _pool_maps(hosts, pm or {})
     pool_pw: dict[str, dict[str, float]] = {}
     if pm:
         has_mw = any(pcfg.get("member_weights") for pcfg in pm.values())
@@ -277,7 +297,7 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
     out: dict[str, dict[str, float]] = {}
     for e in hosts:
         hid = e["id"]
-        pid = host_pool.get(hid)
+        pid = host_pool.get(str(hid))
         if pid and pid in pool_pw:
             out[hid] = pool_pw[pid]
         elif pm:
@@ -453,22 +473,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         from . import users as U
         owner_fn = U.owner_of
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
-    if pool_map is None:
-        try:
-            pm = pools()
-        except ConfigError:
-            pm = {}
-    else:
-        pm = pool_map
-    host_pool_id = {str(e["id"]): e.get("pool_id") for e in hosts if e.get("id") and e.get("pool_id")}
-    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
-    for pid, pcfg in (pm or {}).items():
-        for hid in pcfg.get("hosts") or []:
-            h_s = str(hid)
-            host_pool_id.setdefault(h_s, pid)
-            if pcfg.get("exclusive"):
-                excl_hosts.add(h_s)
-    pool_target = {hid: pool_host_id(host_pool_id[hid]) for hid in excl_hosts if hid in host_pool_id}
+    pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
     scope_cache: dict[str, dict] = {}
     for e in hosts:
         st = e.get("status") or {}
@@ -702,26 +707,15 @@ def _est_text(est: list, proj: str, label: dict) -> str:
             f"给这类行写 est_min=（分钟，粗估就行），或 labmon worker fit <主机> <目录> <清单> --list --project {proj} 看此刻能再开几条车道")
 
 
-def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dict]:
+def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
+                    pool_map: dict[str, dict] | None = None) -> list[dict]:
     """全局穿透识别「上游滞留在持续受阻车道导致下游 after= 链路空等」并生成去重 wake（#333）：
     - 受阻源：掉线（health.down）、worker 停止（stopped）、drain、借用约定截止（borrow.late）、借用机持续对方用回（guest.stuck 或 borrow.back 满 GUEST_STUCK_S）；
     - 下游穿透：沿全集群未暂停车道的 todo[].deps 与串行顺序 BFS 收集受阻下游任务；
     - 仅当集群存在其他可用空位（本轮 rebalance 跨机建议或其他可达非受阻主机有空闲卡/完全空闲）时发出，key 按 dep_blocked:<项目>:<上游主机>:<上游任务> 去重。"""
     rebal = rebal or {}
     label = {e["id"]: e.get("label") or e["id"] for e in hosts}
-    try:
-        pm = pools()
-    except ConfigError:
-        pm = {}
-    host_pool_id = {str(e["id"]): e.get("pool_id") for e in hosts if e.get("id") and e.get("pool_id")}
-    excl_hosts = {str(e["id"]) for e in hosts if e.get("id") and e.get("pool_exclusive")}
-    for pid, pcfg in (pm or {}).items():
-        for hid in pcfg.get("hosts") or []:
-            h_s = str(hid)
-            host_pool_id.setdefault(h_s, pid)
-            if pcfg.get("exclusive"):
-                excl_hosts.add(h_s)
-    pool_target = {hid: pool_host_id(host_pool_id[hid]) for hid in excl_hosts if hid in host_pool_id}
+    _, _, _, pool_target = _pool_maps(hosts, pool_map)
     blocked_up: dict[tuple[str, str], dict] = {}
     direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
     serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
@@ -831,14 +825,14 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
             if not rb_target and not avail:
                 continue
             if rb_target:
-                tgt_pool = pool_target.get(rb_target)
+                tgt_pool = pool_target.get(str(rb_target))
                 if tgt_pool:
                     hint = f"已有跨机挪法建议指向算力池 {tgt_pool}（可落机 {label.get(rb_target, rb_target)}），请尽快挪走该上游任务解堵"
                 else:
                     hint = f"已有跨机挪法建议指向 {label.get(rb_target, rb_target)}（目标 {rb_target}），请尽快挪走该上游任务解堵"
             else:
                 top = [f"{label.get(e['id'], e['id'])}" + (f"（空 {ic} 卡）" if ic > 0 else "（空闲）") for e, ic in avail[:3]]
-                first_pool = pool_target.get(avail[0][0]["id"])
+                first_pool = pool_target.get(str(avail[0][0]["id"]))
                 if first_pool:
                     hint = (f"集群仍有空闲主机：{'、'.join(top)}；建议把 {up['name']} 拆到算力池 {first_pool} 跑"
                             f"（labmon queue new {first_pool} 新清单.txt --env-from {up['queue']} --root {up['root']} --project {up['proj']}，"
