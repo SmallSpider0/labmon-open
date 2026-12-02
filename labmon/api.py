@@ -424,7 +424,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             fl = {"list": True, "hosts": ",".join(h for h in home_peers(hid, peer_pool) if h == hid or may is None or may(h))} if lst and sub == "fit" else {}
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
-                                **({"who": who} if who is not None else {}),
+                                **({"who": who} if who is not None and (sub == "add" or (sub == "fit" and lst)) else {}),
                                 **({"home": rm_home} if sub == "rm" and rm_home else {}),
                                 **({"expect_project": project} if (own or non_owner_personal) and sub in ("add", "rm") and project else {}),
                                 **fl, **cl, **add_fence)
