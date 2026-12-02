@@ -43,7 +43,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_other_private_host, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_other_private_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -644,6 +644,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
          "lan_off": lan_off, "auto": h.get("worker") == "auto", "member_auto": is_ma,
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
          "platform_kind": pk, "share": host_share(h), "standalone": standalone,
+         "public_standalone": is_public_standalone(h),
          "owner": h.get("owner"), "data_root": h.get("data_root"),
          "allow_outside_root": bool(h.get("allow_outside_root")),
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),

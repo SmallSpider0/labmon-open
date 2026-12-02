@@ -370,16 +370,17 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     offs: dict = {}
     host_offs: dict[str, list[dict]] = {}
     live = _live(hosts)
-    has_priv = any(is_other_private_host(e, None) for e in hosts)
-    owner_fn = acc_fn = None
-    if has_priv:
-        from . import users as U
-        owner_fn, acc_fn = U.owner_of, U.account
     if scope_hosts is None:
         cfg_hosts = active_hosts()
         scope_h = cfg_hosts if cfg_hosts else hosts
     else:
         scope_h = scope_hosts
+    cfg_by_id = {str(x["id"]): x for x in scope_h if isinstance(x, dict) and x.get("id")}
+    has_priv = any(is_other_private_host(cfg_by_id.get(str(e["id"]), e), None) for e in hosts)
+    owner_fn = acc_fn = None
+    if has_priv:
+        from . import users as U
+        owner_fn, acc_fn = U.owner_of, U.account
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     if pool_map is None:
         try:
@@ -395,7 +396,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             got = st.get("offers") or []
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
-        priv_h = is_other_private_host(e, None)
+        priv_h = is_other_private_host(cfg_by_id.get(str(e["id"]), e), None)
         ma_owner = (member_owner(e) or str(e.get("owner") or "").strip().lower() or None) if priv_h else None
         ma_acc = acc_fn(ma_owner) if (ma_owner and acc_fn) else None
         ma_admin = bool(ma_acc and ma_acc.get("role") == "admin")

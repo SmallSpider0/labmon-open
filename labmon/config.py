@@ -757,6 +757,8 @@ def is_public_standalone(h: dict | None) -> bool:
     或已授权普通用户（host_users 非空）且非单一 owner 私有个人机。"""
     if not h or not is_standalone(h) or h.get("borrow") or h.get("member_auto"):
         return False
+    if h.get("public_standalone"):
+        return True
     if h.get("user_root_prefix"):
         return True
     us = host_users(h)
