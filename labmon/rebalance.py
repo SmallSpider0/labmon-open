@@ -196,7 +196,8 @@ def _order_projects(projs: list[str], hosts: list[dict], sw: dict | None, t: flo
     sh = max(sts, key=lambda s: s.get("t", 0))["share"] if sts else {}
     sw = sw or {}
     w = {**(sh.get("weight") or {}), **(sw.get("weight") or {})}
-    pol = {"own": dict(sw.get("owner") or {}), "w": w}
+    pw = {**(sh.get("person_weight") or {}), **(sw.get("person_weight") or {})}
+    pol = {"own": dict(sw.get("owner") or {}), "w": w, "pw": pw}
     use = dict(sh.get("use") or {})
     focus = set(sw.get("focus") or ())
     for h in valid:
