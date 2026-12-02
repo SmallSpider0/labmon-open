@@ -1088,5 +1088,25 @@ module.exports = function register(ctx) {
     run(P, `TL.v = {a: -20 * 86400, b: 3600}; drawTimeline()`);
     for (let i = 0; i < 20; i++) await Promise.resolve();
     ok(run(P, "CALLS.length === 4 && CALLS[3][0] === 'events.json?days=30' && CALLS[3][1] === null && EV_DAYS === 30"), "拖到 20 天前应补拉 events.json?days=30：" + run(P, "JSON.stringify(CALLS)"));
+    // 3. 慢响应合并同窗口在途请求：首次 loadEvents 尚未完成时 poll() 复用在途 Promise，不递增 EV_REQ 作废它
+    run(P, `
+      TL.v = null; LS.set("tl", "near");
+      EVOK = false; EV_DAYS = 0; EV_INFLIGHT = 0; EV_PROM = null; etagClear();
+      SLOW_EV_CALLS = 0; SLOW_RESOLVE = null;
+      fetch = u => {
+        if (u.startsWith("snapshot.json")) {
+          return Promise.resolve({ok: false, status: 304, headers: {get: () => null}, json: async () => ({})});
+        }
+        SLOW_EV_CALLS++;
+        return new Promise(res => { SLOW_RESOLVE = () => res({ok: true, status: 200, headers: {get: () => '"e2s"'}, json: async () => (${JSON.stringify(EVN)})}); });
+      };
+      P1 = loadEvents();
+      P2 = poll();
+    `);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    ok(run(P, "SLOW_EV_CALLS === 1"), "同窗口在途请求期间 poll() 应复用在途 Promise 而非重发：" + run(P, "SLOW_EV_CALLS"));
+    run(P, "SLOW_RESOLVE()");
+    await run(P, "Promise.all([P1, P2])");
+    ok(run(P, "EVOK === true && EV_DAYS === 2 && EV_PROM === null"), "慢响应完成后应正常置位 EVOK 与 EV_DAYS");
   });
 };

@@ -212,6 +212,64 @@ class RecordsCacheAndBucketTest(unittest.TestCase):
         self.assertEqual(len(rows_tr), 1)
         self.assertEqual(rows_tr[0]["report_id"], "R-10")
 
+    def test_unstable_read_not_cached_in_events_triage_cache(self):
+        """#509：f.read() 后、二次 fstat() 前发生并发追加（stable=False）时，_cached_events 不得缓存不完整结果。"""
+        t0 = 1700000900
+        ev_file = ST.state_dir() / "events.jsonl"
+        line1 = (json.dumps({"t": t0, "kind": "lease", "host": "h1", "msg": "第一条"}, ensure_ascii=False) + "\n").encode("utf-8")
+        line2 = (json.dumps({"t": t0 + 1, "kind": "lease", "host": "h1", "msg": "并发第二条"}, ensure_ascii=False) + "\n").encode("utf-8")
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_bytes(line1)
+
+        orig_read = RC._read_jsonl_from
+        injected = {"done": False}
+
+        def racy_read(path, offset=0, expect_ino=None):
+            if not injected["done"] and path == ev_file:
+                injected["done"] = True
+                # 模拟 f.read() 已读完 line1，在二次 fstat() 前并发追加了 line2 → 返回新 sig 但 chunk 只有 line1、stable=False
+                with open(path, "ab") as f:
+                    f.write(line2)
+                sig_new = ST.file_sig(path)
+                return sig_new, line1, False
+            return orig_read(path, offset, expect_ino)
+
+        with mock.patch.object(RC, "_read_jsonl_from", side_effect=racy_read):
+            ev_racy = RC._cached_events()
+            self.assertEqual([e["msg"] for e in ev_racy], ["第一条"])
+            self.assertNotIn(str(ev_file), RC._EVENTS_TRIAGE_CACHE)
+            # 紧接着下一次正常读取必须读到完整两条，不被旧结果污染
+            ev_next = RC._cached_events()
+            self.assertEqual([e["msg"] for e in ev_next], ["第一条", "并发第二条"])
+            self.assertIn(str(ev_file), RC._EVENTS_TRIAGE_CACHE)
+
+    def test_project_host_events_carry_open_states_across_window(self):
+        """#509：carry_since < since 时，保留窗口前仍未闭合/未过期的掉线与临时指令起点，丢弃已闭合/已过期/普通旧事件。"""
+        now = 1700500000
+        since = now - 2 * 86400
+        carry_since = now - 30 * 86400
+        ev_file = ST.state_dir() / "events.jsonl"
+        _write_jsonl(ev_file, [
+            # 5 天前的普通事件：不应被带入 2 天窗口
+            {"t": now - 5 * 86400, "kind": "lease", "host": "h1", "msg": "旧租期"},
+            # h1：6 天前掉线、4 天前恢复（已闭合）→ 不保留
+            {"t": now - 6 * 86400, "kind": "host_down", "host": "h1", "msg": "h1 已恢复掉线"},
+            {"t": now - 4 * 86400, "kind": "host_up", "host": "h1", "msg": "h1 恢复"},
+            # h2：5 天前掉线至今未恢复（未闭合）→ 保留
+            {"t": now - 5 * 86400, "kind": "host_down", "host": "h2", "msg": "h2 持续掉线"},
+            # 全局暂停 p1：4 天前下达且无 until（持续生效）→ 保留
+            {"t": now - 4 * 86400, "kind": "override", "okind": "pause", "target": "p1", "act": "add", "msg": "全局暂停 p1"},
+            # h1：5 天前 drain 但在 3 天前已过期（until <= since）→ 不保留
+            {"t": now - 5 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now - 3 * 86400, "msg": "已过期 drain"},
+            # h1：4 天前 drain 且 until 在未来（持续生效）→ 保留
+            {"t": now - 4 * 86400, "kind": "override", "okind": "drain", "host": "h1", "act": "add", "until": now + 3600, "msg": "持续 drain"},
+            # 窗口内正常事件
+            {"t": now - 3600, "kind": "config", "host": "h1", "msg": "窗口内改配置"},
+        ])
+        got = RC.project_host_events("p1", ["h1", "h2"], since, carry_since=carry_since)
+        self.assertEqual([e["msg"] for e in got["h1"]], ["持续 drain", "全局暂停 p1", "窗口内改配置"])
+        self.assertEqual([e["msg"] for e in got["h2"]], ["h2 持续掉线", "全局暂停 p1"])
+
     def test_project_host_events_equivalence_and_skips_unrelated_hostlogs(self):
         """project_host_events 与旧 N+1 逻辑逐条等价（含 glob、多机、跨项目过滤与同秒顺序），且不读无关主机 hostlog。"""
         t0 = 1700001000
