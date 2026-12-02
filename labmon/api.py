@@ -23,8 +23,8 @@ from . import users as U
 from . import workerctl as W
 from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_member_auto, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
-from .worker import base_name, cpu_line, dep_names, ka_lines, now_str, ovr_text, shrunk_text, unacct_lines
-from .worker.pure import IDLE_REG_S, is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
+from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
+from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
 from .records import EVENT_KINDS, log_events, project_rows
 from .state import load_json, snapshot
 
@@ -213,115 +213,14 @@ def _filter_override_out(text: str, target: str) -> str:
 
 def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: float | None = None) -> str:
     """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
-    复用全局快照与 worker.pure.other_load 口径，仅输出主机状态、整机与本人项目临时指令、本人队列/运行/等待/依赖与他人匿名聚合负载，
-    绝不回显他人项目名、任务名、清单目录或 overrides.by。"""
-    now = time.time() if now is None else now
+    从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
     snap = snap or {}
     e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and not x.get("ephemeral")), None)
     if e is None:
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
         return f"worker：连不上（{e['error']}）\n"
-    st = e.get("status") or {}
-    up = bool(e.get("worker_up"))
-    lines = ["worker：" + ("运行中" if up else "未运行") + (f"（状态 {now_str(st['t'])}）" if st.get("t") else "")]
-    if (st.get("gate") or {}).get("on"):
-        lines.append("  内存闸门关闭中：停止放行")
-    if (st.get("disk_gate") or {}).get("on"):
-        lines.append("  " + (st["disk_gate"].get("why") or "磁盘闸门关闭中：暂停放新任务"))
-    for ln in unacct_lines(st):
-        lines.append("  " + ln)
-    for o in st.get("overrides") or []:
-        okind = o.get("kind")
-        if okind in ("drain", "deadline"):
-            lines.append("  临时指令 " + ovr_text(o))
-        elif okind in ("pause", "focus") and o.get("target") in projects:
-            lines.append("  临时指令 " + ovr_text(o))
-        elif okind == "guest":
-            tgts = [x for x in (o.get("target") or "").split(",") if x]
-            if not tgts or any(x in projects for x in tgts):
-                lines.append("  临时指令 借来的主机")
-    for ln in ka_lines(st):
-        lines.append("  " + ln)
-    if cl := cpu_line(st):
-        lines.append("  " + cl)
-    th = st.get("throttle")
-    if th:
-        over = th.get("over") or []
-        mine_over = [o for o in over if o.get("project") in projects]
-        other_n = len(over) - len(mine_over)
-        over_bits = [f"{o['project']}/{o['name']} {o['cores']:.1f} 核（给 {o['give']}）" for o in mine_over]
-        if other_n > 0:
-            over_bits.append(f"另有 {other_n} 个他项任务超核")
-        lines.append(
-            "  CPU 被配额限流 %s%%（%s 起，%d 分钟%s）%s"
-            % (th.get("thr"), now_str(th["since"])[5:16], th["for"] // 60, "，已告警" if th.get("alert") else "",
-               "；超核：" + "、".join(over_bits) if over_bits else "")
-        )
-    if (st.get("limits") or {}).get("tags"):
-        lines.append("  tag 限额 " + "，".join(f"{k}={v}" for k, v in sorted(st["limits"]["tags"].items())))
-    ld = other_load(st, projects)
-    ld_txt = other_load_text(ld, now=now, show_until=True)
-    if ld_txt:
-        lines.append(f"  其他项目负载：{ld_txt}")
-    qs = [q for q in st.get("queues") or [] if q.get("project") in projects]
-    awake, asleep = [q for q in qs if not q.get("sleeping")], [q for q in qs if q.get("sleeping")]
-    days = IDLE_REG_S // 86400
-    for q in awake + (asleep if len(asleep) <= 3 else []):
-        lines.append(
-            "  队列 %s %s/%s%s%s"
-            % (q.get("project"), q["root"], q["jobs"], f"（卡 {q['gpus']}）" if q.get("gpus") else "",
-               f"（已休眠：空满 {days} 天，清单变动自动唤醒）" if q.get("sleeping")
-               else "（空着：清单里没有待办，不占卡）" if q.get("empty") else "")
-        )
-    if len(asleep) > 3:
-        by_p: dict[str, int] = {}
-        for q in asleep:
-            pk = q.get("project") or "?"
-            by_p[pk] = by_p.get(pk, 0) + 1
-        lines.append(
-            "  另有 %d 条已休眠的登记（空满 %d 天，清单变动自动唤醒：%s）"
-            % (len(asleep), days, "、".join(f"{k} {v} 条" for k, v in sorted(by_p.items())))
-        )
-    for j in st.get("running") or []:
-        if j.get("project") not in projects:
-            continue
-        gw = [w for w in j.get("gang_with") or [] if len(w) >= 2 and w[0] in projects]
-        gang = "，成组 %s（与 %s 一起开跑）" % (j["gang"], "、".join(f"{w[1]}（{w[0]}）" for w in gw) or "—") if j.get("gang") else ""
-        cores = (j.get("acct") or {}).get("cpu")
-        lines.append(
-            "  运行 %s：%s（PID %d，%s 起，GPU %s%s%s）%s"
-            % (j.get("queue") or "单元 " + str(j.get("project")), j["name"], j["pid"], now_str(j["t0"]),
-               ",".join(j.get("gpus") or []) or "无", f"，CPU 记 {cores:g} 核" if cores else "", gang, shrunk_text(j.get("est")))
-        )
-    for w in st.get("waiting") or []:
-        if w.get("project") not in projects:
-            continue
-        pos, start = w.get("pos"), w.get("start")
-        rank = (
-            "（排第 %d%s，预计开始 %s）"
-            % (pos["n"], "，屏障" if pos.get("barrier") else "",
-               ("马上" if start <= st.get("t", 0) + 60 else now_str(start)[5:16]) if start else "—")
-            if pos else ""
-        )
-        lines.append(
-            "  等待 %s%s：%s%s%s"
-            % (w.get("queue") or "单元 " + str(w.get("project")), " 的 " + w["name"] if w.get("name") else "",
-               w["why"], rank, shrunk_text(w.get("est")))
-        )
-    for ln in (st.get("plan") or {}).get("lanes") or []:
-        if ln.get("project") not in projects:
-            continue
-        for j in ln.get("jobs") or []:
-            if j.get("deps") and not j.get("run"):
-                ok_d, done_d = (
-                    [(d[0], d[1], 0) if d[0] in projects else (ln.get("project"), "他项任务", 0)
-                     for d in j["deps"] if (len(d) > 2) == flag]
-                    for flag in (False, True)
-                )
-                what = "、".join(fmt % dep_names(ks, ln.get("project")) for fmt, ks in (("%s 跑成功", ok_d), ("%s 跑完", done_d)) if ks)
-                lines.append("  依赖 %s 的 %s：等 %s，预计 %s 开始" % (ln.get("queue") or "单元", j["name"], what, now_str(j["t0"])[5:16]))
-    return "\n".join(lines) + "\n"
+    return format_status(e.get("status") or {}, up=bool(e.get("worker_up")), projects=projects, now=now)
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,

@@ -229,6 +229,20 @@ class SingleSourceIdentityTest(unittest.TestCase):
             self.assertEqual(rc_a, 0)
             self.assertIn("p_other", buf_a.getvalue())
 
+            # 共用 format_status：全量与按 projects 集合脱敏同一份实现
+            st_full = dict(st, running=[
+                {"project": "p1", "name": "my_a", "queue": "q1", "pid": 11, "t0": now - 10, "gpus": ["GPU-0"]},
+                {"project": "p_other", "name": "secret_run", "queue": "q2", "pid": 22, "t0": now - 20, "gpus": ["GPU-0"]},
+            ])
+            full_txt = WC.format_status(st_full, up=True, pid=999, now=now)
+            scoped_txt = WC.format_status(st_full, up=True, pid=999, projects={"p1"}, now=now)
+            self.assertIn("PID 999", full_txt)
+            self.assertIn("secret_run", full_txt)
+            self.assertNotIn("PID 999", scoped_txt)
+            self.assertNotIn("secret_run", scoped_txt)
+            self.assertIn("my_a", scoped_txt)
+            self.assertIn("其他项目负载：", scoped_txt)
+
     def test_standalone_worker_import_has_no_labmon_dependency(self):
         """模拟服务器上脱离 labmon 包直接导入 labmon_worker 与 worker.pure，不导入 labmon 其余模块。"""
         pkg_dir = Path(__file__).resolve().parent.parent / "labmon"
