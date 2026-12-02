@@ -160,6 +160,11 @@ module.exports = function register(ctx) {
     ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/pool/new 不应绕过管理员校验");
     run(U, `nav("#/fleet/auto")`);
     ok(run(U, `!DKEY && !document.getElementById("drw").classList.contains("on")`), "普通用户在总览打开 #/fleet/auto 不应绕过管理员校验");
+    // 8) 在非 fleet 底页打开人员账号抽屉时，accLeave 同样按抽屉类型追踪并清理一次性设置码原文
+    const P1 = accCtx(OV, ADMIN_ME, "#/host/srv-a");
+    installHist(P1);
+    run(P1, `nav("#/fleet/people/OWNER/account"); ACC.show = {page: "users", k: "code", where: "list", name: "amy", v: "host-bg-secret"}; const v0 = ACC.visit; closeDrw(); globalThis.__v1 = ACC.visit; nav("#/fleet/people/OWNER/account"); globalThis.__v2 = ACC.visit; globalThis.__v0 = v0;`);
+    ok(run(P1, `ACC.show === null && __v1 > __v0 && __v2 > __v1`), "非 fleet 底页关闭人员账号抽屉应清理 ACC.show 并推进 ACC.visit");
   });
   t("common", "租期：「一天内到期」只由 leaseSoon 判，带配色的只由 leaseHtml 出；页面上别处不再算 lease_end - now", () => {
     ok(!/lease_end\s*-\s*(now|D\.generated)\b/.test(ovSrc), "还有自己算租期剩余的：" + (/.{0,60}lease_end\s*-\s*(now|D\.generated).{0,40}/.exec(ovSrc) || [])[0]);
