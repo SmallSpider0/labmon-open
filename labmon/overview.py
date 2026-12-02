@@ -788,10 +788,12 @@ def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]
 
 def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = None,
              groups: dict[str, list[str]] | None = None,
-             per_user: dict[str, list[str]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
+             per_user: dict[str, list[str]] | None = None,
+             user_groups: dict[str, dict[str, list[str]]] | None = None) -> tuple[list[str], list[dict], dict, dict, dict | None]:
     """采完各台后的判定：连通与租期（health）、预备续租、借用、共享盘、组内服务器。后三样出错不影响全局页。
     返回 (提醒, wake, 共享盘, 组内服务器, 组内配置)；wake 另有作废的任务（_voided）与页面上的改动（records.told）。per_host 见 health。
-    groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。"""
+    groups（可选）：按推送类别拆分（host_lease / fleet_ops），供 serve.Overview.once 按类别推送。
+    user_groups（可选）：按推送类别拆分的定向用户推送（如共享盘个人超线/暴涨归 project_alert，#489）。"""
     cfg, cfg_err = None, None
     try:
         cfg = F.conf()
@@ -806,11 +808,17 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001
         msgs, wake = [f"借用的检查出错：{x}"], []
     ops_msgs += msgs
+    disk_per_user: dict[str, list[str]] = {}
     try:
-        disk, msgs = DK.update(hosts, t)              # 共享盘：总量、按人与目录的用量、增量与告警
+        disk, msgs = DK.update(hosts, t, per_user=disk_per_user if user_groups is not None else None)   # 共享盘：总量、按人与目录的用量、增量与告警
     except Exception as x:  # noqa: BLE001
         disk, msgs = {"error": f"共享盘数据读不了：{x}"}, []
     ops_msgs += msgs
+    if user_groups is not None and disk_per_user:
+        bucket = user_groups.setdefault("project_alert", {})
+        for acct, umsgs in disk_per_user.items():
+            if umsgs:
+                bucket.setdefault(acct, []).extend(umsgs)
     try:
         if cfg_err is not None:
             raise cfg_err
@@ -923,8 +931,10 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
+    user_notice_groups: dict[str, dict[str, list[str]]] = {}
     notice_groups: dict[str, list[str]] = {}
-    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user)
+    notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
+                                                     user_groups=user_notice_groups)
     if lan["ok"]:
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
@@ -952,8 +962,9 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
-            "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给能用这台的人，#167）
+            "host_notices": per_host,                 # 各主机这一轮的掉线、恢复（serve.Overview.once 另推给相关成员，#167/#489）
             "user_notices": per_user,                 # 公共主机上属于特定普通用户的任务告警（仅定向推给项目主人，#479）
+            "user_notice_groups": user_notice_groups,  # 按推送类别拆分的定向用户通知（如共享盘个人超线/暴涨，#489）
             # 各项目的挪法建议（worker 的 offers 汇的；项目看板据此告警）；不在内网时沿用上一轮的，回来后不重复叫醒
             "rebalance": rebal,
             "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
