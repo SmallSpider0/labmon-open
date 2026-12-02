@@ -1579,10 +1579,19 @@ manage = false
                     FO._check_start(op_kind, cfg_f, ["fsrv_mon"], dict(op_kw))
                 self.assertIn("撤回常驻登记", str(cm_op.exception))
 
+            # 7. 存在在途平台操作（fleetops.busy）时拒绝登记与撤回
+            with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
+                with self.assertRaises(CF.ConfigError) as cm_busy:
+                    P.demote_fleet_server("fsrv_mon", by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
+                self.assertIn("平台操作", str(cm_busy.exception))
             stopped.clear()
             snap_mon = {"hosts": [{"id": "fsrv_mon", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
             P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
             self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
+            with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
+                with self.assertRaises(CF.ConfigError) as cm_pbusy:
+                    P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
+                self.assertIn("平台操作", str(cm_pbusy.exception))
 
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
         """Codex P2-1：池仍有待放或已落机清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""

@@ -838,6 +838,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
     if confirmed is not True:
         raise CF.ConfigError("将组内服务器登记为常驻主机前，须先确认已与持有人说好（confirmed=true）")
     from . import fleet as F
+    from . import fleetops as FO
     from . import overview as O
     old_restricted_h = None
     with CF.HOSTS_LOCK:
@@ -856,6 +857,8 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
             raise CF.ConfigError(f"{sid} 当前已关机，请先在组内页开机后再登记为常驻主机")
         if F.borrowed(s):
             raise CF.ConfigError(f"{sid} 当前处于借用中，请先归还后再登记为常驻主机")
+        if sid in FO.busy():
+            raise CF.ConfigError(f"{sid} 正在执行平台操作，请等操作结束后再登记为常驻主机")
         ms = CF.member_manage_state(s, raw_hosts, off=off)
         if ms.get("hosted"):
             raise CF.ConfigError(f"{sid} 已登记在常驻主机 [[hosts]] 中")
@@ -920,6 +923,7 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     if not sid:
         raise CF.ConfigError("服务器 id 不能为空")
     from . import fleet as F
+    from . import fleetops as FO
     from . import overview as O
     snap = snapshot() if snap is None else snap
     switch_h = None
@@ -934,6 +938,8 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
         s = next((x for x in servers if str(x["id"]) == sid), None)
         if not s:
             raise CF.ConfigError(f"{sid} 不是源自组内服务器，不能在此撤回常驻登记")
+        if sid in FO.busy():
+            raise CF.ConfigError(f"{sid} 正在执行平台操作，请等操作结束后再撤回常驻登记")
         old_h = next((h for h in raw_hosts if str(h["id"]) == sid), None)
         if old_h is None:
             raise CF.ConfigError(f"{sid} 当前未登记在常驻主机 [[hosts]] 中")
