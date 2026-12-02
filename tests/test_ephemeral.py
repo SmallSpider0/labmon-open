@@ -1301,6 +1301,21 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertIsNotNone(EP.colab_view("alice"))
         self.assertIsNone(EP.colab_view("boss"), "管理员绝不把普通用户的 Colab 主机计为自己的 my_colab")
 
+        # 用量历史缓存：普通服务器 usage/*.jsonl 首次扫描后命中 mtime/size 缓存，后续轮询不重读文件内容；追加后自动失效
+        uf = ST.usage_file("srv-regular")
+        uf.parent.mkdir(parents=True, exist_ok=True)
+        uf.write_text(json.dumps({"p": "proj-alice-colab", "queue": "gpu_0", "s": 100, "t": 200}) + "\n")
+        EP._USAGE_COLAB_CACHE.clear()
+        self.assertIsNone(EP.colab_view("boss"))
+        with mock.patch.object(EP, "load_rows", wraps=EP.load_rows) as m_load:
+            self.assertIsNone(EP.colab_view("boss"))
+            m_load.assert_not_called()
+        # 写入一条归属管理员无主项目的 Colab 用量历史，文件变更后自动失效并命中
+        PJ.put_config("proj-adm-colab", 'id = "proj-adm-colab"\ntitle = "Adm Colab"\n', by="boss")
+        cuf = ST.usage_file("colab-adm-hist")
+        cuf.write_text(json.dumps({"p": "proj-adm-colab", "queue": EP.EPHEMERAL_QUEUE, "accel": "T4", "s": 100, "t": 200}) + "\n")
+        self.assertIsNotNone(EP.colab_view("boss"))
+
     def test_push_started_at_accel_cu_rate_passthrough(self):
         cfg_toml = 'id = "proj-v2"\ntitle = "V2"\n'
         PJ.put_config("proj-v2", cfg_toml, by="admin")

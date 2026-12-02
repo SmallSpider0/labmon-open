@@ -1077,6 +1077,39 @@ def get_colab(user: str) -> dict:
     return base
 
 
+_USAGE_COLAB_CACHE: dict[str, tuple[int, int, frozenset[str]]] = {}
+
+
+def _usage_colab_projects(hid: str) -> frozenset[str]:
+    """按文件 (mtime_ns, size) 缓存单个 usage/<hid>.jsonl 中的 Colab 项目集合，避免轮询反复解析普通服务器历史。"""
+    p = usage_file(hid)
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError:
+        _USAGE_COLAB_CACHE.pop(key, None)
+        return frozenset()
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _USAGE_COLAB_CACHE.get(key)
+    if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
+        return hit[2]
+    hid_is_colab = hid.lower().startswith("colab")
+    projs: set[str] = set()
+    for r in load_rows(p):
+        if r.get("queue") != EPHEMERAL_QUEUE:
+            continue
+        if not (hid_is_colab or r.get("accel")):
+            continue
+        pid = str(r.get("p") or "").strip()
+        if pid:
+            projs.add(pid)
+    res = frozenset(projs)
+    if len(_USAGE_COLAB_CACHE) > 256:
+        _USAGE_COLAB_CACHE.clear()
+    _USAGE_COLAB_CACHE[key] = (sig[0], sig[1], res)
+    return res
+
+
 def _user_used_colab_hosts(user: str) -> bool:
     """只读检查是否存在归属该用户的 Colab 临时主机（在线或近期记录）或 Colab 用量历史。"""
     from . import users as U
@@ -1090,19 +1123,11 @@ def _user_used_colab_hosts(user: str) -> bool:
     for rec in recs:
         if _is_colab_rec(rec) and _belongs_to_user(rec, acc):
             return True
-    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史
+    # 2) 检查 usage/<host_id>.jsonl 中的 Colab 用量历史（经 mtime/size 元数据缓存避免轮询重读）
     is_admin = acc.get("role") == "admin"
     me = acc["name"]
     for hid in usage_hosts():
-        hid_is_colab = hid.lower().startswith("colab")
-        for r in load_rows(usage_file(hid)):
-            if r.get("queue") != EPHEMERAL_QUEUE:
-                continue
-            if not (hid_is_colab or r.get("accel")):
-                continue
-            pid = str(r.get("p") or "").strip()
-            if not pid:
-                continue
+        for pid in _usage_colab_projects(hid):
             owner = U.owner_of(pid)
             if owner == me or (owner is None and is_admin):
                 return True

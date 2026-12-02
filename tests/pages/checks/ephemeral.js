@@ -198,10 +198,13 @@ module.exports = function register(ctx) {
     has(el(C, "view").innerHTML, "71.2 CU");
     has(el(C, "view").innerHTML, "2.4 CU/hr");
     ok(run(C, "ME.colab.balance") === 71.2 && run(C, "ME.colab.rate") === 2.4, "poll 应同步更新 ME.colab");
-    // 2) 未用过 Colab（D.my_colab 消失）：poll() 自动隐藏摘要条
+    // 2) 另一端清空个人摘要（D.my_colab 消失）：poll() 自动隐藏摘要条并同步清空 ME.colab / ACC.me.colab 缓存
+    run(C, "ACC.me = {...ME};");
     delete nextSnap.my_colab;
     await run(C, "poll()");
     ok(!el(C, "view").innerHTML.includes("我的 Colab"), "无 my_colab 时总览应自动隐藏 Colab 摘要条");
+    ok(run(C, "ME.colab?.balance === null && ME.colab?.expire_at === null"), "my_colab 消失时应清空 ME.colab 缓存");
+    ok(run(C, "ACC.me?.colab?.balance === null && ACC.me?.colab?.expire_at === null"), "my_colab 消失时应清空 ACC.me.colab 缓存");
     // 3) 在「Colab」独立子页不再出现手动开关与冗余说明；保存到期日后 D.my_colab 与 ME.colab 立即同步，切回总览立刻可见
     const colabSub = page(C, "#/fleet/colab");
     ok(!colabSub.includes("colab-toggle") && !colabSub.includes("开启总览摘要") && !colabSub.includes("关闭总览摘要"), "Colab 子页不应再显示手动开关");
