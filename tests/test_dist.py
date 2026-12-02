@@ -772,3 +772,35 @@ raise SystemExit(main(["host", "list"]))
         self.assertLessEqual(len(capped), 64)
         self.assertTrue(capped.startswith("file_000.md,"))
         self.assertEqual(dist.decode_skill_header(capped)[0], "file_000.md")
+
+    def test_ca_cert_validation_and_root_install_scripts(self):
+        """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        sh_path = repo_root / "install.sh"
+        ps_path = repo_root / "install.ps1"
+        self.assertTrue(sh_path.is_file(), "缺少根目录 install.sh")
+        self.assertTrue(ps_path.is_file(), "缺少根目录 install.ps1")
+        # bash -n 语法检查与 --help 参数解析
+        subprocess.run(["bash", "-n", str(sh_path)], check=True, capture_output=True)
+        h = subprocess.run(["bash", str(sh_path), "--help"], check=True, capture_output=True, text=True)
+        self.assertIn("--url", h.stdout)
+        self.assertIn("--ca-file", h.stdout)
+        bad = subprocess.run(["bash", str(sh_path), "--unknown-flag"], capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        # install.ps1 关键跨平台契约核对
+        ps_text = ps_path.read_text(encoding="utf-8")
+        for kw in ("[string]$Url", "[string]$CaFile", "LOCALAPPDATA", ".config/labmon/client.toml", "LABMON_CLIENT", "labmon login"):
+            self.assertIn(kw, ps_text)
+        # dist.ca_cert 拒绝私钥与非法内容
+        with self.assertRaises(dist.Unavailable):
+            dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
+        if shutil.which("openssl"):
+            ca_crt = self.root / "ca_only.crt"
+            ca_key = self.root / "ca_only.key"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
+                check=True, capture_output=True,
+            )
+            pem = ca_crt.read_bytes()
+            self.assertEqual(dist.ca_cert(pem), pem)

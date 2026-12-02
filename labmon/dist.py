@@ -207,6 +207,12 @@ def _ca_name(pem: bytes) -> str:
     return f"labmon-ca-{hashlib.sha256(pem).hexdigest()[:16]}.crt"
 
 
+def ca_cert(pem: bytes) -> bytes:
+    """校验并返回纯 PEM 公钥证书字节（/api/client/ca.crt 与离线脚本共用唯一校验规则，绝不含私钥）。"""
+    _ca_name(pem)
+    return pem
+
+
 def _server_entries(base: str, public: bool, peer_base: str | None = None) -> list[tuple[str, bool]]:
     """把当前入口与可选另一入口排成 [(url, is_public), ...]：内网在前、公网在后，按规范化地址去重。"""
     if not parse_base(base) or (public and not base.startswith("https://")):
