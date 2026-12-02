@@ -325,9 +325,10 @@ module.exports = function register(ctx) {
       daily: [{date: "2026-11-26", label: "11-26", gpu_hours: 1.5, cu: 2.9, unrated_hours: 0, jobs: 1}, {date: "2026-11-27", label: "11-27", gpu_hours: 3.0, cu: 5.9, unrated_hours: 0, jobs: 2}],
       instances: [{host_id: "colab-t4-live", accel: "T4", gpu_hours: 4.5, cu: 8.8, unrated_hours: 0, jobs_done: 3, jobs_failed: 0, jobs_running: 1, projects: ["proj-a"], last_active: S.generated - 10}],
     };
+    let hostMetaCalls = 0;
     const mkFetch = (isAdm) => async u => {
       if (u.startsWith("api/ephemeral/usage")) return {ok: true, status: 200, json: async () => structuredClone(usageResp)};
-      if (u === "api/hosts") return {ok: true, status: 200, json: async () => ({hosts: [{id: "ext-pub-1", standalone: true, users: isAdm ? ["alice", "bob"] : undefined}, {id: "ext-own-1", standalone: true, ssh: "u@h.test", port: 2222}]})};
+      if (u === "api/hosts") { hostMetaCalls++; return {ok: true, status: 200, json: async () => ({hosts: [{id: "ext-pub-1", standalone: true, users: isAdm ? ["alice", "bob"] : undefined}, {id: "ext-own-1", standalone: true, ssh: "u@h.test", port: 2222}]})}; }
       if (u === "api/users") return {ok: true, status: 200, json: async () => ({users: [], people: [], roles: {}})};
       if (u === "api/me") return {ok: true, status: 200, json: async () => isAdm ? {...ADMIN_ME, colab: S.my_colab} : {name: "alice", role: "user", account: true, admin: false, write: true, own: ["proj-a"], colab: S.my_colab}};
       return {ok: true, status: 200, json: async () => structuredClone(S)};
@@ -400,6 +401,15 @@ module.exports = function register(ctx) {
     ok(!usrHostDrw.includes("bob") && !usrHostDrw.includes("secret-job") && !usrHostDrw.includes("编辑配置"), "普通用户查看公共固定机抽屉不得泄露授权名单、他人任务或编辑按钮");
     run(Usr, "closeDrw()");
     ok(Usr.location.hash === "#/fleet/standalone", "普通用户关闭抽屉应留在 #/fleet/standalone");
+    // 6. Codex P2 回归：在总览等非 #/fleet/standalone 底页打开 #/host-drw/<id> 时，standaloneLeave 不得反复清空缓存导致 api/hosts 请求循环
+    page(Adm, "#/");
+    hostMetaCalls = 0;
+    run(Adm, 'nav("#/host-drw/ext-pub-1")');
+    await new Promise(r => setTimeout(r, 30));
+    ok(hostMetaCalls === 1, `非独立主机底页打开主机抽屉 api/hosts 应只请求 1 次，实际 ${hostMetaCalls} 次`);
+    has(el(Adm, "drwp").innerHTML, "alice、bob");
+    run(Adm, "closeDrw()");
+    ok(Adm.location.hash === "#/", "从总览打开的抽屉关闭后应留在 #/");
   });
   t("project", "项目页临时主机与云盘存储（#213、#281、#366）：Colab 徽标、已释放与已离线区分、资源卡区隔实验室共享盘与云盘、云盘 < 1 GiB 标红、时间线与明细展示 artifact_dir 及三类告警", () => {
     const C = pjCtx(PJEPH, EVN), h = app(C);
