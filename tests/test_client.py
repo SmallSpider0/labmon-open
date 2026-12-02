@@ -610,7 +610,9 @@ class EphemeralUrlsTest(unittest.TestCase):
             'ephemeral_urls = ["https://a.example.com,https://b.example.com"]\n',  # 含逗号
             'ephemeral_urls = ["https://user:pass@edge.example.com"]\n',     # 含凭据
             'ephemeral_urls = ["https://edge.example.com?a=1"]\n',           # 含 query
+            'ephemeral_urls = ["https://edge.example.com/pfx?"]\n',          # 含空 query 分隔符
             'ephemeral_urls = ["https://edge.example.com#frag"]\n',          # 含 fragment
+            'ephemeral_urls = ["https://edge.example.com/pfx#"]\n',          # 含空 fragment 分隔符
             'ephemeral_urls = ["https://edge.example.com:70000"]\n',         # 端口越界
             'ephemeral_urls = ["https://"]\n',                               # 缺主机名
         ]

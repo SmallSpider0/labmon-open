@@ -821,7 +821,7 @@ def _check_ephemeral_urls(hf: Path, raw) -> list[str]:
             raise ConfigError(f"{hf} 的 [server] ephemeral_urls 只接受 https:// 入口：{x!r}")
         u = urlsplit(x)
         hp = host_pair(u.netloc, 443)
-        if u.username is not None or u.password is not None or u.query or u.fragment or hp is None or not (1 <= hp[1] <= 65535):
+        if "?" in x or "#" in x or u.username is not None or u.password is not None or u.query or u.fragment or hp is None or not (1 <= hp[1] <= 65535):
             raise ConfigError(f"{hf} 的 [server] ephemeral_urls 须为不含凭据与查询串的合法 https:// URL：{x!r}")
         out.append(x.rstrip("/"))
     return list(dict.fromkeys(out))

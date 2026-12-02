@@ -560,7 +560,8 @@ def url_info(pid: str | None = None) -> dict:
         raw = me.get("ephemeral_urls") if isinstance(me, dict) else None
         if isinstance(raw, list):
             ephemeral = list(dict.fromkeys(
-                x.strip().rstrip("/") for x in raw if isinstance(x, str) and x.strip().startswith("https://")
+                x.strip().rstrip("/") for x in raw
+                if isinstance(x, str) and x.strip().startswith("https://") and "?" not in x and "#" not in x and "," not in x
             ))
     pub_urls = [s["url"].rstrip("/") for s in srvs if _is_public_url(s["url"])]
     merged = list(dict.fromkeys([*ephemeral, *pub_urls]))
