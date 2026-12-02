@@ -902,6 +902,10 @@ raise SystemExit(main(["host", "list"]))
         with patch.object(ST, "os", fake_os):
             dist.upsert_client_toml(url="https://board.example/pfx/", conf_path=win_conf, source="install.ps1")
         self.assertIn('url = "https://board.example/pfx"', win_conf.read_text(encoding="utf-8"))
+        # client.servers() 显式按 UTF-8 读取含中文注释的 client.toml（即使默认 locale 非 UTF-8）
+        from labmon import client as CL
+        with patch.dict(os.environ, {"LABMON_CLIENT": str(win_conf)}):
+            self.assertEqual([s["url"] for s in CL.servers()], ["https://board.example/pfx"])
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")

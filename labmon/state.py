@@ -44,7 +44,7 @@ def usage_hosts() -> list[str]:
 def load_json(path: Path, default):
     """读状态文件；没有或坏了返回 default。"""
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return default
 
@@ -91,7 +91,7 @@ def _lock(path: Path) -> threading.Lock:
 
 
 def load_rows(path: Path) -> list[dict]:
-    return parse_rows(path.read_text()) if path.exists() else []
+    return parse_rows(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
 def append_row(path: Path, row: dict, keep: float | None = None, t: float = 0, slack: float = 86400) -> None:
