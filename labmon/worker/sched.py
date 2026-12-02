@@ -1609,11 +1609,14 @@ class SchedMixin:
                 return float(v)
             except (TypeError, ValueError):
                 return default
+        pool_raw = d.get("pool")
+        pool_id = pool_raw.strip() if isinstance(pool_raw, str) and pool_raw.strip() else None
         out = {"cap": float(d["wait_cap_min"]) * 60 if d.get("wait_cap_min") else _C.POLICY["cap"],
                "hl": float(d["half_life_h"]) * 3600 if d.get("half_life_h") else _C.POLICY["hl"],
                "w": {str(k): float(v) for k, v in (d.get("weight") or {}).items()},
                "own": {str(k): str(v) for k, v in own.items() if v},
-               "pw": pw}
+               "pw": pw,
+               "pool": pool_id}
         if "allowed_projects" in d:
             ap = d.get("allowed_projects")
             out["allowed_projects"] = [str(x) for x in ap] if isinstance(ap, list) else None
