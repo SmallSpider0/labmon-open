@@ -488,18 +488,12 @@ document.addEventListener("submit", e => {                // 账号表单（回�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
-// 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364）：关闭时仅更新 enabled=false，保留历史余额与到期日
+// 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364、#468）
 function syncColabFromSnap() {
-  if (!ME) return;
-  if (D.my_colab) {
-    if (JSON.stringify(ME.colab ?? null) !== JSON.stringify(D.my_colab)) {
-      ME = {...ME, colab: D.my_colab};
-      if (ACC.me) ACC.me = {...ACC.me, colab: D.my_colab};
-    }
-  } else if (ME.colab?.enabled) {
-    const nextC = {...ME.colab, enabled: false};
-    ME = {...ME, colab: nextC};
-    if (ACC.me) ACC.me = {...ACC.me, colab: nextC};
+  if (!ME || !D.my_colab) return;
+  if (JSON.stringify(ME.colab ?? null) !== JSON.stringify(D.my_colab)) {
+    ME = {...ME, colab: D.my_colab};
+    if (ACC.me) ACC.me = {...ACC.me, colab: D.my_colab};
   }
 }
 // 将快照里的 D.avatars 同步回本人 ME.avatar_v / ACC.me.avatar_v（#458）：多标签页或换设备更新/清除头像后，轮询即自动生效
