@@ -736,5 +736,16 @@ module.exports = function register(ctx) {
     ok(run(DPool, `route().kind === "pool" && DKEY === "host:srv-a"`), "直达算力池机抽屉应回退到 pool 底页");
     const DHome = accCtx(S, ADMIN_ME, "#/host-drw/srv-b");
     ok(run(DHome, `route().kind === "home" && DKEY === "host:srv-b"`), "直达借用机/普通集群机抽屉应回退到 home 底页");
+
+    // 9. Codex P1 回归：首次打开在线 srvDrawer 时，仅由共用组件 srvNowSec 调度 1 次七天曲线加载（不重复安排）
+    const serSched = run(C, `(() => {
+      delete SER["srv-a"];
+      let n = 0;
+      const orig = setTimeout;
+      setTimeout = fn => { if (String(fn).includes("loadSer")) n++; return 0; };
+      try { nav("#/fleet/srv/srv-a"); } finally { setTimeout = orig; }
+      return n;
+    })()`);
+    ok(serSched === 1, `首次打开 srvDrawer 应仅安排 1 次 loadSer，实际 ${serSched} 次`);
   });
 };
