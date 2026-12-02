@@ -1565,13 +1565,21 @@ class AdminIsolation479Test(UsersBase):
         cfg_leg = CF.load(PJ.cfg_file("p-legacy-h"), owner=None)
         self.assertEqual([h["id"] for h in cfg_leg["hosts"]], ["ext-boss"])
         self.assertFalse(cfg_leg["hosts"][0].get("returned"))
-        # 4c. 已授权多人使用的公共固定独立机（is_public_standalone）不被误判为个人私有独占机
+        # 4c. 已授权多人使用的公共固定独立机（is_public_standalone）不被误判为个人私有独占机（含缺 users 字段的快照条目）
         pub_multi = {"id": "pub-sa", "ssh": "u@203.0.113.12", "standalone": True, "share": "private",
                      "owner": "alice", "users": ["alice", "bob"]}
         self.assertTrue(CF.is_public_standalone(pub_multi))
         self.assertFalse(CF.is_other_private_host(pub_multi, boss))
         self.assertFalse(CF.is_other_private_host(pub_multi, "bob"))
         self.assertIs(CF.project_host_for_owner(pub_multi, "bob"), pub_multi)
+        va_pub_sa = U.view(boss, {
+            "generated": T0, "lan": {"ok": True}, "projects": [],
+            "hosts": [
+                {"id": "pub-sa-multi", "label": "多人公共独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
+                {"id": "ext-a", "label": "A私有独立机", "standalone": True, "share": "private", "owner": "alice", "status": {}},
+            ],
+        })
+        self.assertEqual([h["id"] for h in va_pub_sa["hosts"]], ["pub-sa-multi"])
 
         with self.assertRaises(CF.ConfigError):
             CF.set_host_users("bob", ["ext-a"], "boss")

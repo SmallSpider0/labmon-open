@@ -1359,19 +1359,27 @@ def _related(e: dict, acc: Access) -> bool:
 
 def _admin_hidden_hosts(who: Ident, snap: dict | None, adm_projs: set[str]) -> set[str]:
     """管理员视角下需要隐藏的主机 ID 集合（唯一实现，#479）：
-    他人个人私有主机（member_auto 与 standalone+private+他人 owner）+ 非管理员项目的临时主机（ephemeral）。"""
+    他人个人私有主机（member_auto 与 standalone+private+他人 owner）+ 非管理员项目的临时主机（ephemeral）。
+    对已知存在于主机清单的主机优先使用完整配置判定，避免快照条目省略 users/user_root_prefix 误伤公共固定独立机。"""
     hidden: set[str] = set()
+    cfg_by_id: dict[str, dict] = {}
     try:
         for h in user_hosts():
-            if h.get("id") and is_other_private_host(h, who):
-                hidden.add(str(h["id"]))
+            if h.get("id"):
+                hid = str(h["id"])
+                cfg_by_id[hid] = h
+                if is_other_private_host(h, who):
+                    hidden.add(hid)
     except ConfigError:
         pass
     for h in (snap or {}).get("hosts") or []:
         if not isinstance(h, dict) or not h.get("id"):
             continue
-        if is_other_private_host(h, who) or (h.get("ephemeral") and h.get("project") not in adm_projs):
-            hidden.add(str(h["id"]))
+        hid = str(h["id"])
+        if h.get("ephemeral") and h.get("project") not in adm_projs:
+            hidden.add(hid)
+        elif hid not in cfg_by_id and is_other_private_host(h, who):
+            hidden.add(hid)
     return hidden
 
 
