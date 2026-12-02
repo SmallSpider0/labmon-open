@@ -21,7 +21,7 @@ from . import projects as PJ
 from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
-from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_platform, host_pool, host_share, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
+from .config import GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts
 from .health import lease_end as _lease_end
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
 from .worker.pure import is_wsl_mnt, other_load, other_load_text, wsl_mnt_warn
@@ -115,8 +115,9 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         h = full.get(hid) or raw
         tr = host_transport(h)
         sk = None if tr == "agent" else host_ssh_key(h)
+        can_mgr = U.can_manage_host(who, h)
         fp = None
-        if tr != "agent" and sk == "managed":
+        if can_mgr and tr != "agent" and sk == "managed":
             try:
                 info = PF.ssh_key_info(h.get("owner"), hid)
                 fp = info.get("fingerprint") if info else None
@@ -138,6 +139,8 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "platform_kind": host_platform(h),
             "share": host_share(h),
             "standalone": is_standalone(h),
+            "host_kind": host_kind(h),
+            "shared_count": len(host_shared_users(h)),
             "ssh_key_mode": sk,
             "ssh_key_fp": fp,
             "home_with": [x for x in home_peers(hid, act) if x != hid],
@@ -145,9 +148,9 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
             "pool_host_id": hp["host_id"] if hp else None,
             "pool_exclusive": bool(hp["exclusive"]) if hp else False,
         }
-        if who is None or who.role == "admin":
+        if can_mgr:
             row["users"] = list(raw.get("users") or []) if isinstance(raw.get("users"), list) else []
-        elif isinstance(row.get("borrow"), dict):
+        if who is not None and who.role != "admin" and isinstance(row.get("borrow"), dict):
             row["borrow"] = {k: row["borrow"][k] for k in U.SELF_BORROW_KEYS if k in row["borrow"]} or None
         if tr == "agent":
             row["agent"] = AG.host_runtime_view(hid)
@@ -170,8 +173,8 @@ def host(sub: str, target: str, at: float | None = None, now: bool = False, *, w
     if sub not in ("return", "restore") or not target:
         return usage("用法：labmon host list | labmon host return <id> [--at 时间 | --now] | labmon host restore <id>（借来的：撤销跑完就还）")
     h = next((x for x in user_hosts() if str(x.get("id")) == target), None)
-    if who is not None and is_other_private_host(h, who):
-        raise U.Denied(403, f"主机 {target} 是他人的个人私有主机，仅归机主本人独占管理")
+    if who is not None and h is not None and not U.can_manage_host(who, h):
+        raise U.Denied(403, f"主机 {target} 是他人的个人主机，仅归机主本人独占管理")
     try:
         if h and h.get("borrow") and not h["borrow"].get("swap"):
             if sub == "restore":                       # 借来的：撤销跑完就还（已经还了的要再借）
@@ -247,7 +250,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 if host_ids:
                     return usage("drain / undrain 的主机写在位置参数上（labmon drain 29），不用 --host")
                 if who is not None:
-                    U.need_host(who, target)
+                    U.need_host_manage(who, target)
                 hs, tgt = [target], None
             else:
                 if who is not None and host_ids:
@@ -295,6 +298,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
     if sub not in WORKER_ACTS or not hid:
         return usage(f"不认识的 worker 动作 {sub}")
     rm_home: str | None = None
+    non_owner_personal = False
     try:
         if is_pool_id(hid) or hid.startswith("pool:"):
             if sub not in ("add", "rm", "status", "fit"):
@@ -352,8 +356,12 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if who is not None and is_other_private_host(hc_any, who):
                 return {"rc": 2, "out": "",
                         "err": f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用\n"}
-            if sub == "status" and own:
-                projs = U.access(who).projects if who else set()
+            non_owner_personal = bool(who is not None and hc_any is not None and is_personal_host(hc_any) and not U.can_manage_host(who, hc_any))
+            if sub in ("start", "stop", "limit") and who is not None and hc_any is not None and not U.can_manage_host(who, hc_any):
+                return {"rc": 2, "out": "",
+                        "err": f"[labmon] 主机 {hid} 是他人的个人主机，仅归机主本人独占管理\n"}
+            if sub == "status" and (own or non_owner_personal):
+                projs = (U.access(who).projects if own else U.admin_projects(who)) if who else set()
                 out = _worker_status_text(hid, snapshot(), projs)
                 extra = home_text(hid, may, who=who)
                 if extra:
@@ -367,15 +375,15 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                                    "（如需允许直投，在 hosts.toml 对应池下设 exclusive = false）\n"}
                 hc = next((h for h in active_hosts() if str(h["id"]) == str(hid)), None)
                 if hc and is_other_private_host(hc, who):
-                    holder = hc.get("member_holder") or member_owner(hc) or hc.get("owner") or "他人"
+                    holder = hc.get("member_holder") or host_owner(hc) or "他人"
                     return {"rc": 2, "out": "",
                             "err": f"[labmon] 主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用\n"}
-                if hc and (hc.get("member_auto") or (is_standalone(hc) and host_share(hc) == "private" and hc.get("owner"))) and project:
+                if hc and is_personal_host(hc) and project:
                     from . import overview as O
                     allowed = O._host_allowed_projects(hc)
                     if allowed is not None and project not in allowed:
                         return {"rc": 2, "out": "",
-                                "err": f"[labmon] 主机 {hid} 仅限持有人本人名下的项目使用，不能登记项目 {project}\n"}
+                                "err": f"[labmon] 主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}\n"}
         if sub == "add" and project:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
@@ -403,7 +411,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
                                 **({"home": rm_home} if sub == "rm" and rm_home else {}),
-                                **({"expect_project": project} if own and sub in ("add", "rm") else {}), **fl, **cl, **add_fence)
+                                **({"expect_project": project} if (own or non_owner_personal) and sub in ("add", "rm") and project else {}),
+                                **fl, **cl, **add_fence)
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
     except ConfigError as e:

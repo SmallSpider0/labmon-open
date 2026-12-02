@@ -163,42 +163,58 @@ def _tilde_prefix_ok(nr: str, tilde_pref: str, require_child: bool) -> bool:
     return False
 
 
+def _standalone_user_fence(hc: dict, who: U.Ident, desc: str) -> tuple[str, str, bool]:
+    """独立主机（公共固定独立机或个人共享独立机）受控目录前缀拼装唯一实现（#423/#481）。"""
+    if hc.get("user_root_prefix"):
+        expanded = _expand_user_prefix(str(hc["user_root_prefix"]), who)
+        if expanded.startswith("~/"):
+            pref = "~/" + WP.norm_path(expanded[2:]).lstrip("/")
+        else:
+            pref = WP.norm_path(expanded)
+        return pref, desc, False
+    dr = str(hc.get("data_root") or CF.STANDALONE_DATA_ROOT)
+    if dr.startswith("~/") and CF.is_agent(hc):
+        rep = AG.reported_data_root(str(hc["id"]))
+        if rep and WP.is_abs_path(rep):
+            dr = rep
+    if dr.startswith("~/"):
+        pref = "~/" + WP.list_path(WP.norm_path(dr[2:]).lstrip("/"), f"users/{who.name}/projects")
+    else:
+        pref = WP.norm_path(WP.list_path(dr, f"users/{who.name}/projects"))
+    return pref, desc, True
+
+
 def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
                          host_cfg: dict | None = None, hid: str | None = None) -> tuple[str | None, str, bool]:
-    """解析普通用户在共有算力池或公共固定独立主机上的受控目录前缀（唯一实现，#423）。
-    返回 (prefix_path, target_desc, require_child)；管理员或无围栏主机返回 (None, "", False)。"""
-    if who is None or who.role == "admin":
+    """解析用户在共有算力池、公共固定独立主机或他人共享个人独立主机上的受控目录前缀（唯一实现，#423/#481）。
+    返回 (prefix_path, target_desc, require_child)：
+    - 个人独立主机（is_personal_host 且 is_standalone）：按 who.name.lower() != host_owner(hc) 判定，不再豁免 admin；
+      非机主（含被共享管理员）一律强制围栏至 <data_root>/users/<账号>/projects/<项目>/（或机主 user_root_prefix）；机主本人不受限。
+    - 共有算力池与公共固定独立主机（is_public_standalone）：普通用户受围栏约束，管理员豁免。"""
+    if who is None:
+        return None, "", False
+    hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
+    if hc and CF.is_personal_host(hc) and CF.is_standalone(hc):
+        owner = CF.host_owner(hc)
+        if owner and who.name.lower() != owner:
+            label = str(hc.get("label") or hc.get("id") or hid or "个人共享主机")
+            return _standalone_user_fence(hc, who, f"个人共享主机「{label}」")
+        return None, "", False
+    if who.role == "admin":
         return None, "", False
     if pool_cfg and pool_cfg.get("user_root_prefix"):
         pref = WP.norm_path(_expand_user_prefix(str(pool_cfg["user_root_prefix"]), who))
         return pref, f"共有算力池「{pool_cfg['label']}」", False
-    hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     if hc and CF.is_public_standalone(hc):
         label = str(hc.get("label") or hc.get("id") or hid or "公共主机")
-        if hc.get("user_root_prefix"):
-            expanded = _expand_user_prefix(str(hc["user_root_prefix"]), who)
-            if expanded.startswith("~/"):
-                pref = "~/" + WP.norm_path(expanded[2:]).lstrip("/")
-            else:
-                pref = WP.norm_path(expanded)
-            return pref, f"公共固定主机「{label}」", False
-        dr = str(hc.get("data_root") or CF.STANDALONE_DATA_ROOT)
-        if dr.startswith("~/") and CF.is_agent(hc):
-            rep = AG.reported_data_root(str(hc["id"]))
-            if rep and WP.is_abs_path(rep):
-                dr = rep
-        if dr.startswith("~/"):
-            pref = "~/" + WP.list_path(WP.norm_path(dr[2:]).lstrip("/"), f"users/{who.name}/projects")
-        else:
-            pref = WP.norm_path(WP.list_path(dr, f"users/{who.name}/projects"))
-        return pref, f"公共固定主机「{label}」", True
+        return _standalone_user_fence(hc, who, f"公共固定主机「{label}」")
     return None, "", False
 
 
 def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None = None, *,
                           host_cfg: dict | None = None, hid: str | None = None) -> None:
-    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix 与公共固定独立主机（#423）。
-    仅对普通用户生效，管理员不受限；越界抛 403。"""
+    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）。
+    越界抛 403。"""
     pref, desc, req_child = user_root_prefix_for(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid)
     if not pref:
         return
@@ -209,7 +225,8 @@ def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None 
         ok = WP.path_under(nr, pref) and (not req_child or WP.path_key(nr) != WP.path_key(pref))
     if not ok:
         hint = f"{pref}/<项目>/" if req_child else f"{pref}/"
-        raise QueueError(403, f"{desc}要求普通用户的清单目录位于 {hint} 下（当前：{nr}）")
+        who_label = "非机主成员" if (who is not None and who.role == "admin") else "普通用户"
+        raise QueueError(403, f"{desc}要求{who_label}的清单目录位于 {hint} 下（当前：{nr}）")
 
 
 # ---------- 写前强校验（复用 worker/queue.py 与 worker/deps.py） ----------
@@ -1945,6 +1962,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     data_root: str | None = None
     host_data_root: str | None = None
     allow_outside = False
+    non_owner_personal = False
     if want_pool:
         try:
             pcfg = CF.resolve_pool(hid)
@@ -1969,20 +1987,22 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         if hc is None:
             raise QueueError(404, f"主机清单中没有在用主机 {hid}")
         if CF.is_other_private_host(hc, who):
-            holder = hc.get("member_holder") or CF.member_owner(hc) or hc.get("owner") or "他人"
+            holder = hc.get("member_holder") or CF.host_owner(hc) or "他人"
             raise QueueError(403, f"主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用")
-        if hc.get("member_auto") or (CF.is_standalone(hc) and CF.host_share(hc) == "private" and hc.get("owner")):
+        if CF.is_personal_host(hc):
             from . import overview as O
             allowed = O._host_allowed_projects(hc)
             if allowed is not None and project not in allowed:
-                raise QueueError(403, f"主机 {hid} 仅限持有人本人名下的项目使用，不能登记项目 {project}")
+                raise QueueError(403, f"主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}")
         target_hid = str(hc["id"])
         target_home = hc.get("worker_home")
         standalone = CF.is_standalone(hc)
         eff_pool = pool_for_target(target_hid)
+        non_owner_personal = bool(who is not None and CF.is_personal_host(hc) and CF.host_owner(hc) != who.name.lower())
         if standalone and hc.get("data_root"):
             host_data_root = str(hc["data_root"])
-            allow_outside = bool(hc.get("allow_outside_root"))
+            # 个人共享独立机上非机主（含被共享管理员）不受机主 allow_outside_root 豁免
+            allow_outside = bool(hc.get("allow_outside_root")) and not non_owner_personal
             if not allow_outside:
                 data_root = host_data_root
 
@@ -2083,7 +2103,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     wfn = worker_fn or API.worker
     try:
         wres = wfn("add", hid, [nr, nj], project=project, stop=stop,
-                   own=bool(who and who.role != "admin"), who=who)
+                   own=bool(who and (who.role != "admin" or non_owner_personal)), who=who)
     except Exception:
         _rollback()
         raise

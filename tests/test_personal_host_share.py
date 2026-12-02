@@ -1,0 +1,504 @@
+"""Issue #481 PR 1 端到端集成测试：三类独立主机唯一分类、配置/快照等价性、管理权与使用权解耦、目录围栏不豁免管理员与 worker 硬隔离。"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests import fixtures
+
+T0 = 1_760_000_000.0
+
+
+class PersonalHostShareP1Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.state = self.base / "state"
+        self.hosts_path = self.base / "hosts.toml"
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.state),
+            "LABMON_HOSTS": str(self.hosts_path),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        self.env.start()
+        from labmon import config as CF, overview as OV, projects as PJ, users as U
+        self.CF, self.OV, self.PJ, self.U = CF, OV, PJ, U
+        self.OV._SENT.clear()
+        fixtures.add_account("boss", "admin", "init", t=T0)
+        fixtures.add_account("boss2", "admin", "boss", t=T0)
+        fixtures.add_account("bob", "user", "boss", t=T0)
+        fixtures.add_account("alice", "user", "boss", t=T0)
+        fixtures.add_account("carol", "user", "boss", t=T0)
+
+    def tearDown(self):
+        self.OV._SENT.clear()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _ident(self, name: str, role: str):
+        scopes = frozenset({"read", "project", "admin", "deploy"}) if role == "admin" else frozenset({"read", "project"})
+        return self.U.Ident(name, role, scopes, "token", f"tok-{name}")
+
+    def test_config_vs_snapshot_classification_equivalence_matrix(self):
+        """矩阵 1：全类型主机配置态 vs 真实 overview._host_entry() 快照态分类 100% 等价，无 public_standalone 过渡键且不泄露 users。"""
+        CF, OV = self.CF, self.OV
+        sd = self.state / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+        cases = [
+            # (描述, 原始主机配置, 期望 host_owner, is_personal, is_public_standalone, host_kind, shared_count)
+            ("公共固定独立机(无users)", {"id": "pub-empty", "ssh": "u@203.0.113.1", "standalone": True},
+             None, False, True, "public", 0),
+            ("公共固定独立机(有users)", {"id": "pub-users", "ssh": "u@203.0.113.2", "standalone": True, "users": ["alice", "bob"]},
+             None, False, True, "public", 0),
+            ("公共固定独立机(有urp)", {"id": "pub-urp", "transport": "agent", "standalone": True, "user_root_prefix": "/srv/u/{user}"},
+             None, False, True, "public", 0),
+            ("个人私有独立机(普通用户)", {"id": "bob-priv", "ssh": "u@203.0.113.10", "standalone": True, "owner": "bob", "users": ["bob"]},
+             "bob", True, False, "personal", 0),
+            ("个人私有独立机(管理员)", {"id": "boss-priv", "transport": "agent", "standalone": True, "owner": "boss", "users": ["boss"]},
+             "boss", True, False, "personal", 0),
+            ("个人已共享独立机(共享给普通用户)", {"id": "bob-sh-u", "ssh": "u@203.0.113.11", "standalone": True, "owner": "bob", "users": ["bob", "alice"]},
+             "bob", True, False, "owner_shared", 1),
+            ("个人已共享独立机(共享给普通用户+管理员)", {"id": "bob-sh-ua", "transport": "agent", "standalone": True, "owner": "bob", "users": ["bob", "alice", "boss"]},
+             "bob", True, False, "owner_shared", 2),
+            ("自动接入组员服务器(普通用户)", {"id": "ma-bob", "ssh": "u@10.0.0.5", "platform_kind": "scm", "member_auto": True, "member_account": "bob", "users": ["bob"]},
+             "bob", True, False, "personal", 0),
+            ("自动接入组员服务器(管理员)", {"id": "ma-boss", "ssh": "u@10.0.0.6", "platform_kind": "scm", "member_auto": True, "member_account": "boss", "users": ["boss"]},
+             "boss", True, False, "personal", 0),
+            ("SCM集群公共机", {"id": "scm-1", "ssh": "u@10.0.0.1", "platform_kind": "scm", "users": ["alice"]},
+             None, False, False, "public", 0),
+            ("借用机", {"id": "brw-1", "ssh": "u@10.0.0.2", "platform_kind": "scm", "borrow": {"holder": "张三", "since": T0}},
+             None, False, False, "public", 0),
+        ]
+        for desc, raw, exp_owner, exp_personal, exp_pub_sa, exp_kind, exp_sc in cases:
+            cfg = CF.host_defaults(dict(raw))
+            snap_e = OV._host_entry(cfg, None, None, False, None, sd, T0)
+            with self.subTest(case=desc):
+                self.assertNotIn("public_standalone", snap_e)
+                self.assertNotIn("users", snap_e, "快照条目绝不能暴露 users 白名单")
+                self.assertEqual(snap_e["host_kind"], exp_kind)
+                self.assertEqual(snap_e["shared_count"], exp_sc)
+                # 配置态与快照态全部唯一原语严格等价
+                self.assertEqual(CF.host_owner(cfg), exp_owner)
+                self.assertEqual(CF.host_owner(snap_e), exp_owner)
+                self.assertEqual(CF.is_personal_host(cfg), exp_personal)
+                self.assertEqual(CF.is_personal_host(snap_e), exp_personal)
+                self.assertEqual(CF.is_public_standalone(cfg), exp_pub_sa)
+                self.assertEqual(CF.is_public_standalone(snap_e), exp_pub_sa)
+                self.assertEqual(CF.host_kind(cfg), exp_kind)
+                self.assertEqual(CF.host_kind(snap_e), exp_kind)
+                self.assertEqual(CF.is_other_private_host(cfg, None), exp_personal)
+                self.assertEqual(CF.is_other_private_host(snap_e, None), exp_personal)
+                self.assertEqual(len(CF.host_shared_users(cfg)), exp_sc)
+
+    def test_permissions_projection_and_http_zero_manage_matrix(self):
+        """矩阵 2：3 类独立机 × 5 种身份的可见性、脱敏、零管理权（含被共享管理员 HTTP 全路由 403）与 set_host_users 保护。"""
+        from labmon import api as API, exthost as EX, serve as SV
+        CF, OV, PJ, U = self.CF, self.OV, self.PJ, self.U
+
+        self.hosts_path.write_text(
+            '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nssh_key = "managed"\nusers = ["alice", "bob"]\n\n'
+            '[[hosts]]\nid = "bob-priv"\nlabel = "Bob私有"\nssh = "u@203.0.113.2"\nstandalone = true\nshare = "private"\nssh_key = "managed"\nowner = "bob"\nusers = ["bob"]\n\n'
+            '[[hosts]]\nid = "bob-shared"\nlabel = "Bob共享"\nssh = "u@203.0.113.3"\nstandalone = true\nshare = "private"\nssh_key = "managed"\nowner = "bob"\nusers = ["bob", "alice", "boss"]\n\n'
+            '[[hosts]]\nid = "bob-ag"\nlabel = "BobAgent共享"\ntransport = "agent"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n'
+        )
+        PJ.put_config("p-bob", 'id = "p-bob"\ntitle = "Bob项目"\n', owner="bob")
+        PJ.put_config("p-alice", 'id = "p-alice"\ntitle = "Alice项目"\n', owner="alice")
+        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "Boss项目"\n', owner="boss")
+        PJ.put_config("p-carol", 'id = "p-carol"\ntitle = "Carol项目"\n', owner="carol")
+
+        bob = self._ident("bob", "user")
+        alice = self._ident("alice", "user")
+        boss = self._ident("boss", "admin")
+        boss2 = self._ident("boss2", "admin")
+        carol = self._ident("carol", "user")
+
+        raw_map = {h["id"]: h for h in CF.active_hosts()}
+        # 1. is_other_private_host / may_host / can_manage_host 3×5 矩阵
+        # pub-fix: 公共固定机（alice/bob/boss/boss2 可用，carol 未列入 users 不可用；仅管理员可管）
+        self.assertTrue(U.may_host(bob, "pub-fix"))
+        self.assertTrue(U.may_host(alice, "pub-fix"))
+        self.assertTrue(U.may_host(boss, "pub-fix"))
+        self.assertTrue(U.may_host(boss2, "pub-fix"))
+        self.assertFalse(U.may_host(carol, "pub-fix"))
+        self.assertTrue(U.can_manage_host(boss, raw_map["pub-fix"]))
+        self.assertFalse(U.can_manage_host(bob, raw_map["pub-fix"]))
+
+        # bob-priv: 个人私有（仅 bob 可用可管，连 boss/boss2 均不可用不可管）
+        self.assertTrue(U.may_host(bob, "bob-priv"))
+        for other in (alice, boss, boss2, carol):
+            self.assertFalse(U.may_host(other, "bob-priv"), other.name)
+            self.assertFalse(U.can_manage_host(other, raw_map["bob-priv"]), other.name)
+        self.assertTrue(U.can_manage_host(bob, raw_map["bob-priv"]))
+
+        # bob-shared: 个人已共享给 alice 与 boss（bob/alice/boss 可用，boss2/carol 不可用；仅 bob 本人可管，boss 零管理权！）
+        for u_ok in (bob, alice, boss):
+            self.assertTrue(U.may_host(u_ok, "bob-shared"), u_ok.name)
+        for u_no in (boss2, carol):
+            self.assertFalse(U.may_host(u_no, "bob-shared"), u_no.name)
+        self.assertTrue(U.can_manage_host(bob, raw_map["bob-shared"]))
+        for non_owner in (alice, boss, boss2, carol):
+            self.assertFalse(U.can_manage_host(non_owner, raw_map["bob-shared"]), non_owner.name)
+            with self.assertRaises(U.Denied) as cm:
+                U.need_external_host(non_owner, "bob-shared")
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(U.Denied) as cm2:
+                U.need_host_manage(non_owner, "bob-shared")
+            self.assertEqual(cm2.exception.code, 403)
+
+        # 2. 真实 _host_entry() + users.view() 快照投影脱敏矩阵
+        sd = self.state / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+        shared_st = {
+            "t": T0,
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "RTX 4090", "mem_mb": 24576, "used_mb": 8000, "util": 50}]},
+            "running": [
+                {"project": "p-bob", "name": "bob_secret_job", "pid": 1001, "gpus": ["GPU-0"], "t0": T0 - 60, "use": {"vram": 4096}},
+                {"project": "p-boss", "name": "boss_job", "pid": 1002, "gpus": ["GPU-0"], "t0": T0 - 30, "use": {"vram": 2048}},
+                {"project": "p-alice", "name": "alice_job", "pid": 1003, "gpus": ["GPU-0"], "t0": T0 - 10, "use": {"vram": 1024}},
+            ],
+            "waiting": [
+                {"project": "p-bob", "name": "bob_wait", "why": "显存不够"},
+                {"project": "p-boss", "name": "boss_wait", "why": "显存不够"},
+            ],
+            "queues": [
+                {"project": "p-bob", "root": "/work/projects/p-bob", "jobs": "q.txt"},
+                {"project": "p-boss", "root": "/work/users/boss/projects/p-boss", "jobs": "q.txt"},
+            ],
+        }
+        e_pub = OV._host_entry(raw_map["pub-fix"], None, None, False, None, sd, T0)
+        e_priv = OV._host_entry(raw_map["bob-priv"], None, None, False, None, sd, T0)
+        e_sh = OV._host_entry(raw_map["bob-shared"], {"status": shared_st}, None, False, None, sd, T0)
+        e_sh["worker_up"] = True
+        full_snap = {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": [e_pub, e_priv, e_sh],
+            "projects": [{"id": "p-bob"}, {"id": "p-alice"}, {"id": "p-boss"}, {"id": "p-carol"}],
+            "regs": [
+                {"host": "bob-shared", "queues": [
+                    {"project": "p-bob", "root": "/work/projects/p-bob", "jobs": "q.txt"},
+                    {"project": "p-boss", "root": "/work/users/boss/projects/p-boss", "jobs": "q.txt"},
+                ]},
+            ],
+        }
+        from labmon import state as ST
+        ST.save_json(sd / "snapshot.json", full_snap)
+
+        # 未共享管理员 boss2：只能看到 pub-fix，彻底看不到 bob-priv 与 bob-shared
+        v_boss2 = U.view(boss2, full_snap)
+        self.assertEqual([h["id"] for h in v_boss2["hosts"]], ["pub-fix"])
+
+        # 被共享管理员 boss：可见 pub-fix 与 bob-shared（不可见 bob-priv），且 bob-shared 上 bob/alice 的任务严格匿名脱敏
+        v_boss = U.view(boss, full_snap)
+        self.assertEqual([h["id"] for h in v_boss["hosts"]], ["pub-fix", "bob-shared"])
+        vh_sh_boss = next(h for h in v_boss["hosts"] if h["id"] == "bob-shared")
+        self.assertEqual(vh_sh_boss["host_kind"], "owner_shared")
+        self.assertEqual(vh_sh_boss["shared_count"], 2)
+        self.assertNotIn("users", vh_sh_boss)
+        boss_blob = json.dumps(vh_sh_boss, ensure_ascii=False)
+        self.assertIn("boss_job", boss_blob)
+        self.assertNotIn("bob_secret_job", boss_blob)
+        self.assertNotIn("alice_job", boss_blob)
+        self.assertNotIn("bob_wait", boss_blob)
+        self.assertNotIn("/work/projects/p-bob", boss_blob)
+        self.assertEqual(sum(1 for j in vh_sh_boss["status"]["running"] if j.get("other")), 2)
+
+        # 被共享普通成员 alice：可见 pub-fix 与 bob-shared，看不到 bob-priv，bob/boss 任务脱敏
+        v_alice = U.view(alice, full_snap)
+        self.assertEqual(sorted(h["id"] for h in v_alice["hosts"]), ["bob-shared", "pub-fix"])
+        vh_sh_alice = next(h for h in v_alice["hosts"] if h["id"] == "bob-shared")
+        alice_blob = json.dumps(vh_sh_alice, ensure_ascii=False)
+        self.assertIn("alice_job", alice_blob)
+        self.assertNotIn("bob_secret_job", alice_blob)
+        self.assertNotIn("boss_job", alice_blob)
+
+        # 未共享普通用户 carol：三台都不可见
+        v_carol = U.view(carol, full_snap)
+        self.assertEqual(v_carol["hosts"], [])
+
+        # 3. GET /api/hosts 脱敏：仅机主与公共机管理员看到 users 和 ssh_key_fp
+        with mock.patch("labmon.api.PF.ssh_key_info", return_value={"fingerprint": "SHA256:secretfp"}):
+            h_boss = {h["id"]: h for h in API.hosts(who=boss)["hosts"]}
+            self.assertEqual(set(h_boss), {"pub-fix", "bob-shared", "bob-ag"})
+            self.assertEqual(h_boss["pub-fix"]["ssh_key_fp"], "SHA256:secretfp")
+            self.assertEqual(h_boss["pub-fix"]["users"], ["alice", "bob"])
+            self.assertEqual(h_boss["pub-fix"]["host_kind"], "public")
+            # boss 看 bob-shared：被共享管理员不看 users 也不看 ssh_key_fp！
+            self.assertIsNone(h_boss["bob-shared"]["ssh_key_fp"])
+            self.assertNotIn("users", h_boss["bob-shared"])
+            self.assertEqual(h_boss["bob-shared"]["host_kind"], "owner_shared")
+            self.assertEqual(h_boss["bob-shared"]["shared_count"], 2)
+            # bob 看自己的 bob-shared：机主本人看到 users 和 ssh_key_fp
+            h_bob = {h["id"]: h for h in API.hosts(who=bob)["hosts"]}
+            self.assertEqual(h_bob["bob-shared"]["ssh_key_fp"], "SHA256:secretfp")
+            self.assertEqual(h_bob["bob-shared"]["users"], ["bob", "alice", "boss"])
+            self.assertIsNone(h_bob["pub-fix"]["ssh_key_fp"])
+            self.assertNotIn("users", h_bob["pub-fix"])
+
+        # 4. api.worker("status") 对被共享管理员走脱敏 _worker_status_text
+        res_st = API.worker("status", "bob-shared", [], own=False, who=boss)
+        self.assertEqual(res_st["rc"], 0)
+        self.assertIn("boss_job", res_st["out"])
+        self.assertNotIn("bob_secret_job", res_st["out"])
+        self.assertNotIn("alice_job", res_st["out"])
+
+        # 5. HTTP 端到端零管理权矩阵（被共享管理员 boss 对 bob-shared / bob-ag 一律 403）
+        tok_boss = fixtures.make_token("boss", role="admin", scopes=("admin", "deploy", "project", "read"))
+        tok_bob = fixtures.make_token("bob", role="user", scopes=("project", "read"))
+        with mock.patch.object(SV.LS, "primary", return_value=True):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            import threading
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                def call(method, path, body=None, tok=tok_boss):
+                    import urllib.error
+                    import urllib.request
+                    data = None if body is None else json.dumps(body).encode()
+                    hdrs = {"Authorization": f"Bearer {tok}"}
+                    if data is not None:
+                        hdrs["Content-Type"] = "application/json"
+                    req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode())
+
+                # 外部机编辑/删除/测连通/换钥/换令牌：被共享管理员一律 403
+                self.assertEqual(call("PUT", "/api/hosts/external/bob-shared", {"label": "hack"})[0], 403)
+                self.assertEqual(call("DELETE", "/api/hosts/external/bob-shared", {})[0], 403)
+                self.assertEqual(call("POST", "/api/hosts/external/bob-shared/test", {})[0], 403)
+                self.assertEqual(call("POST", "/api/hosts/external/bob-shared/key", {})[0], 403)
+                self.assertEqual(call("POST", "/api/hosts/external/bob-ag/token", {})[0], 403)
+                # worker start/stop/limit 与整机 drain/undrain 与 host return/restore：被共享管理员一律 403
+                for p, b in (
+                    ("/api/worker/start", {"host": "bob-shared"}),
+                    ("/api/worker/stop", {"host": "bob-shared"}),
+                    ("/api/worker/limit", {"host": "bob-shared", "args": ["t=1"]}),
+                    ("/api/override/drain", {"target": "bob-shared"}),
+                    ("/api/override/undrain", {"target": "bob-shared"}),
+                    ("/api/host/return", {"id": "bob-shared"}),
+                    ("/api/host/restore", {"id": "bob-shared"}),
+                ):
+                    st, r = call("POST", p, b)
+                    self.assertEqual(st, 403, (p, r))
+                # worker clean 在他人共享个人机上：不带 --project 或指定机主项目均 403；指定管理员自己项目才放行
+                self.assertEqual(call("POST", "/api/worker/clean", {"host": "bob-shared"})[0], 403)
+                self.assertEqual(call("POST", "/api/worker/clean", {"host": "bob-shared", "project": "p-bob"})[0], 403)
+                with mock.patch.object(SV.W, "run_out", return_value=(0, "dry ok\n")):
+                    st_ok, r_ok = call("POST", "/api/worker/clean", {"host": "bob-shared", "project": "p-boss"})
+                    self.assertEqual(st_ok, 200, r_ok)
+                # 受控队列 API 在他人共享个人机上：查看/编辑机主项目一律 403
+                self.assertEqual(call("GET", "/api/queue/ls?project=p-bob&host=bob-shared")[0], 403)
+                self.assertEqual(call("POST", "/api/queue/add", {"project": "p-bob", "host": "bob-shared", "jobs": "q.txt", "lines": ["a | echo 1"]})[0], 403)
+                # 机主 bob 编辑自己已共享主机 label 时，不误清空 users 白名单
+                with mock.patch("labmon.exthost.PF.ensure_ssh_key", return_value={"pubkey": "ssh-ed25519 AAA", "fingerprint": "SHA256:fp", "auth_cmd": "ok"}), \
+                     mock.patch("labmon.exthost.PF.ssh_key_info", return_value={"fingerprint": "SHA256:fp"}):
+                    st_e, r_e = call("PUT", "/api/hosts/external/bob-shared", {"label": "Bob新名"}, tok=tok_bob)
+                    self.assertEqual(st_e, 200, r_e)
+                    self.assertEqual(r_e["host"]["users"], ["bob", "alice", "boss"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 6. set_host_users(removing=False) 跳过个人机，绝不误删共享授权；removing=True 删号照常清理
+        with self.assertRaises(CF.ConfigError):
+            CF.set_host_users("carol", ["bob-shared"], "boss")
+        CF.set_host_users("alice", [], "boss")
+        after_pub = {h["id"]: h for h in CF.user_hosts()}
+        self.assertEqual(after_pub["bob-shared"].get("users"), ["bob", "alice", "boss"], "改公共机分配绝不能误删他人共享授权")
+        self.assertNotIn("alice", after_pub["pub-fix"].get("users") or [])
+        U.remove("alice", "boss")
+        after_rm = {h["id"]: h for h in CF.user_hosts()}
+        self.assertEqual(after_rm["bob-shared"].get("users"), ["bob", "boss"], "删号 removing=True 须清理被删账号在他人共享机的授权")
+
+    def test_fence_no_admin_exemption_and_no_allow_outside_exemption(self):
+        """矩阵 3：个人共享独立机目录围栏不豁免管理员，且非机主绝不受机主 allow_outside_root 豁免。"""
+        from labmon import queuectl as QCTL, workerctl as WCTL
+        CF, PJ = self.CF, self.PJ
+
+        work = self.base / "bob_work"
+        work.mkdir(parents=True, exist_ok=True)
+        self.hosts_path.write_text(
+            f'[[hosts]]\nid = "bob-sh"\nlabel = "Bob共享机"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\n'
+            f'owner = "bob"\nusers = ["bob", "alice", "boss"]\ndata_root = "{work}"\nallow_outside_root = true\n\n'
+            f'[[hosts]]\nid = "bob-urp"\nlabel = "Bob自定义围栏"\ntransport = "agent"\nstandalone = true\nshare = "private"\n'
+            f'owner = "bob"\nusers = ["bob", "boss"]\ndata_root = "{work}"\nuser_root_prefix = "{work}/guests/{{user}}"\n\n'
+            f'[[hosts]]\nid = "pub-sa"\nlabel = "公共独立机"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\n'
+            f'users = ["alice"]\ndata_root = "{work}"\n'
+        )
+        PJ.put_config("p-bob", 'id = "p-bob"\n', owner="bob")
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+
+        bob = self._ident("bob", "user")
+        alice = self._ident("alice", "user")
+        boss = self._ident("boss", "admin")
+        h_map = {h["id"]: h for h in CF.active_hosts()}
+
+        # 1. 机主本人不受围栏约束，且享受 allow_outside_root
+        self.assertEqual(QCTL.user_root_prefix_for(bob, host_cfg=h_map["bob-sh"]), (None, "", False))
+        QCTL.check_user_root_fence(bob, str(work / "projects" / "p-bob"), host_cfg=h_map["bob-sh"])
+        QCTL.check_user_root_fence(bob, "/tmp/bob-git-repo", host_cfg=h_map["bob-sh"])
+        self.assertIsNone(WCTL._check_standalone_root(h_map["bob-sh"], "/tmp/bob-git-repo", who=bob))
+
+        # 2. 被共享管理员 boss：强制围栏至 <data_root>/users/boss/projects/<项目>/，绝不受机主 allow_outside_root 豁免！
+        pref_boss, desc_boss, req_child = QCTL.user_root_prefix_for(boss, host_cfg=h_map["bob-sh"])
+        self.assertEqual(pref_boss, str(work / "users" / "boss" / "projects"))
+        self.assertIn("Bob共享机", desc_boss)
+        self.assertTrue(req_child)
+        QCTL.check_user_root_fence(boss, str(work / "users" / "boss" / "projects" / "p-boss"), host_cfg=h_map["bob-sh"])
+        for bad_dir in (
+            work / "projects" / "p-boss",
+            work / "projects" / "p-bob",
+            work / "users" / "bob" / "projects" / "p-boss",
+            work / "users" / "boss" / "projects",
+            Path("/tmp/boss-outside"),
+        ):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.check_user_root_fence(boss, str(bad_dir), host_cfg=h_map["bob-sh"])
+            self.assertEqual(cm.exception.code, 403, bad_dir)
+        # workerctl._check_standalone_root 对非机主也不豁免 allow_outside_root
+        self.assertIsNotNone(WCTL._check_standalone_root(h_map["bob-sh"], "/tmp/boss-outside", who=boss))
+        # queuectl.new_queue 对被共享管理员同样拦截越界目录（即使 allow_outside_root=True）
+        with self.assertRaises(QCTL.QueueError) as cm_nq:
+            QCTL.new_queue(boss, "p-boss", "bob-sh", "q1.txt", root=str(work / "projects" / "p-boss"))
+        self.assertEqual(cm_nq.exception.code, 403)
+        with self.assertRaises(QCTL.QueueError) as cm_nq2:
+            QCTL.new_queue(boss, "p-boss", "bob-sh", "q1.txt", root="/tmp/boss-outside")
+        self.assertEqual(cm_nq2.exception.code, 403)
+
+        # 3. 显式 user_root_prefix 同样对被共享管理员生效
+        pref_urp, _, rc_urp = QCTL.user_root_prefix_for(boss, host_cfg=h_map["bob-urp"])
+        self.assertEqual(pref_urp, str(work / "guests" / "boss"))
+        self.assertFalse(rc_urp)
+        QCTL.check_user_root_fence(boss, str(work / "guests" / "boss" / "p-boss"), host_cfg=h_map["bob-urp"])
+        with self.assertRaises(QCTL.QueueError):
+            QCTL.check_user_root_fence(boss, str(work / "projects" / "p-boss"), host_cfg=h_map["bob-urp"])
+
+        # 4. 被共享普通用户 alice 同样受强围栏且不受 allow_outside_root 豁免
+        pref_alice, _, _ = QCTL.user_root_prefix_for(alice, host_cfg=h_map["bob-sh"])
+        self.assertEqual(pref_alice, str(work / "users" / "alice" / "projects"))
+        self.assertIsNotNone(WCTL._check_standalone_root(h_map["bob-sh"], "/tmp/alice-outside", who=alice))
+
+        # 5. project_init 对被共享管理员建到 users/boss/projects/<项目>/，而非机主 projects/
+        captured: list[str] = []
+        with mock.patch.object(WCTL, "ssh", side_effect=lambda h, cmd, stdin="": (captured.append(cmd), (0, "ok"))[1]), \
+             mock.patch.object(WCTL, "committed", return_value="# readme"):
+            rc, _ = WCTL.project_init("bob-sh", "p-boss", who=boss)
+            self.assertEqual(rc, 0)
+            self.assertIn("users/boss/projects/p-boss/code", captured[-1])
+            self.assertNotIn(" projects/p-boss", captured[-1])
+
+        # 6. 公共固定独立机（owner 留空）仍对管理员豁免、对普通用户围栏
+        self.assertEqual(QCTL.user_root_prefix_for(boss, host_cfg=h_map["pub-sa"]), (None, "", False))
+        self.assertEqual(QCTL.user_root_prefix_for(alice, host_cfg=h_map["pub-sa"])[0], str(work / "users" / "alice" / "projects"))
+
+    def test_worker_allowed_projects_restrict_env_rebalance_and_notify_isolation(self):
+        """矩阵 4：_host_allowed_projects / sched.json allowed_projects / LABMON_RESTRICT_PROJECTS / rebalance / miss 通知隔离。"""
+        from labmon import agent as AG, labmon_agent as LA, rebalance as RB, serve as SV, workerctl as WCTL
+        CF, OV, PJ = self.CF, self.OV, self.PJ
+
+        self.hosts_path.write_text(
+            '[[hosts]]\nid = "bob-sh"\nlabel = "Bob共享"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "alice", "boss"]\n\n'
+            '[[hosts]]\nid = "boss-priv"\nlabel = "Boss私有"\ntransport = "agent"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\n\n'
+            '[[hosts]]\nid = "pub-sa"\nlabel = "公共独立机"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nusers = ["alice", "carol"]\n'
+        )
+        PJ.put_config("p-bob", 'id = "p-bob"\n', owner="bob")
+        PJ.put_config("p-alice", 'id = "p-alice"\n', owner="alice")
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-carol", 'id = "p-carol"\n', owner="carol")
+        PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
+
+        h_map = {h["id"]: h for h in CF.active_hosts()}
+        # 1. _host_allowed_projects 覆盖机主 + 全部被共享成员（含普通与管理员），绝不含未共享成员 carol
+        self.assertEqual(OV._host_allowed_projects(h_map["bob-sh"]), {"p-bob", "p-alice", "p-boss", "p-legacy"})
+        self.assertEqual(OV._host_allowed_projects(h_map["boss-priv"]), {"p-boss", "p-legacy"})
+        self.assertIsNone(OV._host_allowed_projects(h_map["pub-sa"]))
+
+        # 2. _to_worker 为所有个人独立机下发 sched.json allowed_projects，并过滤 eta.json
+        _, for_host = OV._to_worker(
+            [
+                {"id": "p-bob", "running": [{"id": "j1", "eta_ts": T0 + 600}]},
+                {"id": "p-alice", "running": [{"id": "j2", "eta_ts": T0 + 600}]},
+                {"id": "p-carol", "running": [{"id": "j3", "eta_ts": T0 + 600}]},
+            ],
+            T0,
+            {"weight": {"p-bob": 1, "p-alice": 1, "p-carol": 1}, "pause": {}, "focus": {}, "owner": {}},
+        )
+        out_sh = for_host(h_map["bob-sh"])
+        self.assertEqual(out_sh["sched.json"]["allowed_projects"], ["p-alice", "p-bob", "p-boss", "p-legacy"])
+        self.assertIn("p-bob|j1", out_sh["eta.json"]["jobs"])
+        self.assertIn("p-alice|j2", out_sh["eta.json"]["jobs"])
+        self.assertNotIn("p-carol|j3", out_sh["eta.json"]["jobs"])
+        out_boss = for_host(h_map["boss-priv"])
+        self.assertEqual(out_boss["sched.json"]["allowed_projects"], ["p-boss", "p-legacy"])
+        out_pub = for_host(h_map["pub-sa"])
+        self.assertNotIn("allowed_projects", out_pub["sched.json"])
+
+        # 3. 启动环境变量 LABMON_RESTRICT_PROJECTS=1（SSH + Agent + labmon_agent 客户端三处一致）
+        self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["bob-sh"]))
+        self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["boss-priv"]))
+        self.assertNotIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["pub-sa"]))
+
+        self.assertEqual(AG._worker_env_dict(h_map["bob-sh"]).get("LABMON_RESTRICT_PROJECTS"), "1")
+        self.assertEqual(AG._worker_env_dict(h_map["boss-priv"]).get("LABMON_RESTRICT_PROJECTS"), "1")
+        self.assertNotIn("LABMON_RESTRICT_PROJECTS", AG._worker_env_dict(h_map["pub-sa"]))
+
+        cfg_p = AG._host_cfg_payload(h_map["boss-priv"])
+        self.assertTrue(cfg_p["restrict_projects"])
+        self.assertTrue(cfg_p["member_restrict"])
+        self.assertFalse(AG._host_cfg_payload(h_map["pub-sa"])["restrict_projects"])
+
+        ag = LA.LabmonAgent(
+            host_id="boss-priv", urls=["http://127.0.0.1:1"], token="lma_test",
+            worker_home=str(self.base / "wh"), data_root=str(self.base / "dr"),
+        )
+        ag._host_cfg = cfg_p
+        self.assertEqual(ag._build_worker_env().get("LABMON_RESTRICT_PROJECTS"), "1")
+
+        # 4. 撤回 alice 共享后 allowed_projects 立即剔除 p-alice
+        h_revoked = dict(h_map["bob-sh"], users=["bob", "boss"])
+        self.assertEqual(OV._host_allowed_projects(h_revoked), {"p-bob", "p-boss", "p-legacy"})
+
+        # 5. rebalance 放行机主与被共享成员、拦截未共享成员 carol
+        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-bob", self.U.owner_of))
+        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-alice", self.U.owner_of))
+        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-boss", self.U.owner_of))
+        self.assertTrue(RB._priv_host_allows_project(h_map["bob-sh"], "p-legacy", self.U.owner_of))
+        self.assertFalse(RB._priv_host_allows_project(h_map["bob-sh"], "p-carol", self.U.owner_of))
+        self.assertFalse(RB._priv_host_allows_project(h_map["boss-priv"], "p-alice", self.U.owner_of))
+
+        # 6. overview.health + push_host_users：个人共享机上被共享成员项目缺文件告警仅推给该项目主人，不泄露给机主
+        per_host: dict[str, list[str]] = {}
+        per_user: dict[str, list[str]] = {}
+        global_msgs = OV.health(
+            [{
+                "id": "bob-sh", "label": "Bob共享", "error": None,
+                "status": {
+                    "info": {"started": T0 - 3600},
+                    "waiting": [{"project": "p-alice", "name": "alice_secret_task", "miss": True, "why": "缺少 data.bin"}],
+                },
+            }],
+            h_map, T0, per_host=per_host, per_user=per_user,
+        )
+        self.assertEqual(global_msgs, [])
+        self.assertEqual(per_host, {}, "被共享成员项目的缺文件告警绝不能经 per_host 泄露给机主")
+        self.assertIn("alice", per_user)
+        self.assertTrue(any("alice_secret_task" in m for m in per_user["alice"]))
+        sent: list[tuple[list[str], list[str] | None, str]] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat="": sent.append((list(msgs), list(to) if to else None, cat))):
+            SV.push_host_users(per_host, per_user)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], ["alice"])
+
+
+if __name__ == "__main__":
+    unittest.main()

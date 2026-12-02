@@ -135,7 +135,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_pair, host_share, hosts_file, is_other_private_host, is_pool_id, is_standalone, member_owner, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_other_private_host, is_personal_host, is_pool_id, is_standalone, own_hosts, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, cat_of, log_events,
                       project_mine, records, report, report_headers, schedule_project, tell, triage_report)
@@ -520,10 +520,22 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
         if not msgs:
             continue
         h = hs.get(hid)
-        if is_other_private_host(h, None):
-            owner = member_owner(h) or str((h or {}).get("owner") or "").strip().lower()
-            acc = U.account(owner) if owner else None
-            who = [acc["name"]] if acc else []
+        if is_personal_host(h):
+            who, seen = [], set()
+            own_name = host_owner(h)
+            if own_name and (acc := U.account(own_name)):
+                seen.add(acc["name"].lower())
+                who.append(acc["name"])
+            shared_set = set(host_shared_users(h))
+            if shared_set:
+                if cur_snap is None:
+                    cur_snap = snapshot()
+                for pid in sorted(_active_host_projects(str(hid), cur_snap)):
+                    po = U.owner_of(pid)
+                    acc = U.account(po) if po else None
+                    if acc and acc["name"].lower() in shared_set and acc["name"].lower() not in seen:
+                        seen.add(acc["name"].lower())
+                        who.append(acc["name"])
         else:
             if cur_snap is None:
                 cur_snap = snapshot()
@@ -587,7 +599,8 @@ def proj_events(proj: Project, days: int = 30) -> dict:
     hosts = [h["id"] for h in (proj.snapshot() or {}).get("hosts", [])]
     owner = U.owner_of(proj.id)
     ov = snapshot()
-    occ = O.occupancy([h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(h, owner)],
+    cfg_by_id = {str(h["id"]): h for h in user_hosts() if h.get("id")}
+    occ = O.occupancy([h for h in ov.get("hosts", []) if h["id"] in hosts and not is_other_private_host(cfg_by_id.get(str(h["id"]), h), owner)],
                       ov.get("projects", []), since, skip=proj.id, cpu=True)
     glob = [{**e, "glob": True} for e in records(cat="queue", since=since)          # glob：时间线与单台的同种指令分开配对增撤（Codex P2）
             if schedule_project(e) == proj.id and not e.get("host") and not e.get("hosts")]
@@ -965,8 +978,12 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 U.need_external_host(who, unquote(m[1]))
             return True
-        if r.own == "worker_ctrl":                     # worker start/stop/limit 双路径鉴权（#483）：管理员沿原规则，普通用户仅限本人名下独立外部主机
+        if r.own == "worker_ctrl":                     # worker start/stop/limit 双路径鉴权（#483/#481）：个人主机严格仅机主本人可管（被共享管理员一律 403）
             sub = path.rsplit("/", 1)[-1]
+            body = self._body()
+            if body is None:
+                return False
+            hid = str(body.get("host") or "").strip()
             if who.role == "admin":
                 if sub == "start":
                     if self.entry != "lan":
@@ -975,11 +992,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise U.Denied(403, "这个令牌没有「部署」或「管理员」权限：请在内网入口使用管理员令牌（labmon login --admin）")
                 elif "admin" not in who.scopes:
                     raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
+                if hid:
+                    U.need_host_manage(who, hid)
                 return True
-            body = self._body()
-            if body is None:
-                return False
-            hid = str(body.get("host") or "").strip()
             U.need_external_host(who, hid)
             return True
         if r.own == "fleet_manage":                    # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
@@ -1018,13 +1033,32 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_project(who, proj.strip())
             return True
         if who.role == "admin":
-            # 管理员同样严禁使用或操作他人个人私有主机（#479）
+            # 管理员同样严禁使用他人未共享私有机（#479），且在被共享的他人个人主机上仅限操作本人项目（#481）
+            _adm_projs_cache: list[set[str] | None] = [None]
+            _uh_cache: list[dict[str, dict] | None] = [None]
+
+            def _is_non_owner_personal(hid_chk: str) -> bool:
+                if not hid_chk or is_pool_id(hid_chk) or hid_chk.startswith("pool:"):
+                    return False
+                if _uh_cache[0] is None:
+                    _uh_cache[0] = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
+                raw = _uh_cache[0].get(hid_chk)
+                return bool(raw is not None and is_personal_host(raw) and not U.can_manage_host(who, raw))
+
+            def _need_admin_own_proj(pid_chk: str, err_msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
+                if _adm_projs_cache[0] is None:
+                    _adm_projs_cache[0] = U.admin_projects(who)
+                if not pid_chk or pid_chk not in _adm_projs_cache[0]:
+                    raise U.Denied(403, err_msg)
+
             if r.own == "queue":
                 if r.method == "GET":
                     qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
                     qh = (qs.get("host") or "").strip()
                     if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
                         U.need_host(who, qh)
+                        if _is_non_owner_personal(qh):
+                            _need_admin_own_proj((qs.get("project") or "").strip())
                 else:
                     body = self._body()
                     if body is None:
@@ -1034,6 +1068,8 @@ class Handler(BaseHTTPRequestHandler):
                     for qh in hs_chk:
                         if qh and not (is_pool_id(qh) or qh.startswith("pool:")):
                             U.need_host(who, qh)
+                            if _is_non_owner_personal(qh):
+                                _need_admin_own_proj(str(body.get("project") or "").strip())
             elif r.own in ("worker", "init", "override", "reg"):
                 body = self._body()
                 if body is None:
@@ -1044,25 +1080,68 @@ class Handler(BaseHTTPRequestHandler):
                     hid = s("host")
                     if hid and not (sub == "reset-hist" and hid == "all") and not (is_pool_id(hid) or hid.startswith("pool:")):
                         U.need_host(who, hid)
+                        if _is_non_owner_personal(hid):
+                            args = _worker_args(sub, body)
+                            if sub == "clean":
+                                if not body.get("project"):
+                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker clean 必须通过 --project 指定自己的项目")
+                                _need_admin_own_proj(s("project"))
+                            elif sub == "fit":
+                                pid_f = s("project").strip()
+                                if not pid_f:
+                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker fit 必须通过 --project 指定自己的项目")
+                                _need_admin_own_proj(pid_f)
+                                if body.get("list") and len(args) == 2:
+                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - {pid_f}
+                                    if other_p:
+                                        raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上越权评估")
+                            elif sub == "add":
+                                pid_a = s("project").strip()
+                                if pid_a:
+                                    _need_admin_own_proj(pid_a)
+                                if len(args) == 2:
+                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - ({pid_a} if pid_a else set())
+                                    if other_p:
+                                        raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上覆盖登记")
+                            elif sub == "rm":
+                                if len(args) == 2:
+                                    ps = U.reg_projects(snapshot(), args[0], args[1], hid)
+                                    if _adm_projs_cache[0] is None:
+                                        _adm_projs_cache[0] = U.admin_projects(who)
+                                    if not ps or len(ps) != 1 or not all(p in _adm_projs_cache[0] for p in ps):
+                                        raise U.Denied(403, f"在他人共享的个人主机 {hid} 上只能移除你自己项目的队列登记")
+                                    body["project"] = next(iter(ps))
+                            elif sub == "reset-hist":
+                                _need_admin_own_proj(s("project"))
                 elif r.own == "init":
                     if s("host"):
                         U.need_host(who, s("host"))
                 elif r.own == "override":
-                    for h in _strings(body, "hosts"):
+                    ov_hosts = _strings(body, "hosts")
+                    for h in ov_hosts:
                         U.need_host(who, h)
+                    if any(_is_non_owner_personal(h) for h in ov_hosts):
+                        _need_admin_own_proj(s("target"))
                 elif r.own == "reg":
                     items = _reg_items(body, move=path.endswith("/move"))
+                    hit_non_owner = False
                     if path.endswith("/move"):
                         to_h = s("to")
                         if to_h and not (is_pool_id(to_h) or to_h.startswith("pool:")):
                             U.need_host(who, to_h)
+                            hit_non_owner |= _is_non_owner_personal(to_h)
                         for it in items:
                             fh = it.get("host") or ""
                             if fh and not (is_pool_id(fh) or fh.startswith("pool:")):
                                 U.need_host(who, fh)
+                                hit_non_owner |= _is_non_owner_personal(fh)
                     else:
                         if s("host") and not (is_pool_id(s("host")) or s("host").startswith("pool:")):
                             U.need_host(who, s("host"))
+                            hit_non_owner |= _is_non_owner_personal(s("host"))
+                    if hit_non_owner:
+                        for it in items:
+                            _need_admin_own_proj(str(it.get("project") or s("project") or ""))
             return True
         if r.own == "self" or (r.own is None and r.method == "GET"):
             return True
@@ -2132,7 +2211,7 @@ class Handler(BaseHTTPRequestHandler):
             sub = act[len("worker/"):]
             args = _worker_args(sub, body)
             if sub in ("start", "stop", "limit") and s("host"):
-                U.need_host(who, s("host"))
+                U.need_host_manage(who, s("host"))
             may = lambda hid: U.may_host(who, hid)
             if sub == "reset-hist":
                 r = A.reset_hist(s("host"), body.get("project") or None, body.get("tag") or None, body.get("name") or None,
@@ -2152,7 +2231,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise U.Denied(400, "now 要是布尔值")
             hosts = _strings(body, "hosts")
             if verb in ("drain", "undrain") and s("target"):
-                U.need_host(who, s("target"))
+                U.need_host_manage(who, s("target"))
             elif hosts:
                 for h in hosts:
                     U.need_host(who, h)
@@ -2172,7 +2251,7 @@ class Handler(BaseHTTPRequestHandler):
             r, what = A.borrow(s("id"), num("until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name), f"borrow {s('id')}"
         elif act.startswith("host/"):
             if s("id"):
-                U.need_host(who, s("id"))
+                U.need_host_manage(who, s("id"))
             r, what = A.host(act[len("host/"):], s("id"), num("at"), bool(body.get("now")), who=who), f"host {act[len('host/'):]} {s('id')}"
         else:
             return None
@@ -2653,9 +2732,9 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
     to_ma_allowed = None
     if to_h:
         if pool is None and is_other_private_host(to_h, who):
-            holder = to_h.get("member_holder") or member_owner(to_h) or to_h.get("owner") or "他人"
+            holder = to_h.get("member_holder") or host_owner(to_h) or "他人"
             raise ConfigError(f"{to} 是 {holder} 的个人私有主机，不能把他人项目的登记搬过去")
-        if to_h.get("member_auto") or (is_standalone(to_h) and host_share(to_h) == "private" and to_h.get("owner")):
+        if is_personal_host(to_h):
             to_ma_allowed = O._host_allowed_projects(to_h)
     done, moved = [], {}
     try:
@@ -2666,7 +2745,7 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
             if pool is None and who is not None and frm and is_other_private_host(known.get(frm), who):
                 raise ConfigError(f"{frm} 是他人的个人私有主机，不能操作其队列登记")
             if to_ma_allowed is not None and pid not in to_ma_allowed:
-                raise ConfigError(f"{to} 仅限持有人本人名下的项目使用，不能把项目 {pid} 搬过去")
+                raise ConfigError(f"{to} 仅限机主及已授权成员名下的项目使用，不能把项目 {pid} 搬过去")
             if pool is None and (err := PJ.check_compute_target(pid, to, who=who)):
                 raise ConfigError(err)
             if frm and frm != to:
