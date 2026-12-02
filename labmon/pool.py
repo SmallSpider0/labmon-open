@@ -805,20 +805,31 @@ def _host_busy_why(hid: str, snap: dict | None) -> str:
     return ""
 
 
-def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn=None) -> str:
+def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn=None, strict: bool = False) -> str:
     """在受限 member_auto 与常驻 [[hosts]] 之间切换权限模式时，停止旧模式 worker（写 auto:<reason>，不中断在跑任务），
-    交由下一轮 overview.relaunch 按新权限模式自动重新拉起（#434）。"""
+    交由下一轮 overview.relaunch 按新权限模式自动重新拉起或恢复仅监控（#434）。
+    strict=True（撤回为仅监控且 worker 在跑）时，若不在内网或停止失败直接抛 ConfigError 中止撤回，防遗留无限制 worker 脱离纳管。"""
     from . import lan as L
     from . import workerctl as W
     if stop_fn is None and not L.check()["ok"]:
+        if strict:
+            raise CF.ConfigError(f"当前不在内网，无法停止 {h.get('id')} 上的常驻 worker，已中止撤回（恢复内网后重试）")
         return "（当前不在内网，未切换远端旧 worker 进程，待回到内网后由看板自动切换）"
     try:
         rc, out = stop_fn(h, reason) if stop_fn is not None else W.stop_managed_worker(h, reason)
         if rc == 0:
-            return "（已平滑停止旧权限模式 worker，下一轮采集将按新模式自动拉起，不中断在跑任务）"
+            return "（已平滑停止旧模式 worker，不中断在跑任务）"
         tail = ((out or "").strip().splitlines() or [f"退出码 {rc}"])[-1][:120]
+        if strict:
+            raise CF.ConfigError(f"未能停止 {h.get('id')} 上的常驻 worker（{tail}），已中止撤回以防遗留进程脱离监控")
         return f"（切换旧 worker 进程未完成：{tail}）"
-    except (CF.ConfigError, OSError) as x:
+    except CF.ConfigError:
+        if strict:
+            raise
+        return "（切换旧 worker 进程未完成）"
+    except OSError as x:
+        if strict:
+            raise CF.ConfigError(f"未能停止 {h.get('id')} 上的常驻 worker（{x}），已中止撤回以防遗留进程脱离监控") from x
         return f"（切换旧 worker 进程未完成：{x}）"
 
 
@@ -916,8 +927,10 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
 def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=None) -> dict:
     """将源自 [[fleet.servers]]、已不在任何共有算力池且无活跃任务的常驻 [[hosts]] 一键撤回（#434，POST /api/fleet/demote 唯一实现）：
     - 严格过 lease.need 与 HOSTS_LOCK；
-    - 校验目标同时属于 [[fleet.servers]] 与 [[hosts]]、不在任何共有算力池中、且无在跑/排队任务或未完成队列（状态/队列不可读时拒撤回）；
-    - 复用 config.remove_host 原子移除并记 config 审计事件；若撤回后回落为普通持有人受限 member_auto，平滑停止旧常驻 worker 以切换回受限模式，清理 sent/relaunch 缓存。"""
+    - 校验目标同时属于 [[fleet.servers]] 与 [[hosts]]、不在任何共有算力池中、无在途平台操作、且无在跑/排队任务或未完成队列（状态/队列不可读时拒撤回）；
+    - 若撤回后回落为仅监控（manage=false 或未开账号）且旧常驻 worker 正在运行，先确认停止旧 worker 成功后再移除 [[hosts]]（防停机失败导致遗留无限制 worker 脱离纳管）；
+    - 若撤回后回落为普通持有人受限 member_auto，平滑停止旧常驻 worker 以切换回受限模式；
+    - 复用 config.remove_host 原子移除并记 config 审计事件，清理 sent/relaunch 缓存。"""
     LS.need("撤回组内服务器的常驻主机登记")
     sid = str(sid or "").strip()
     if not sid:
@@ -926,8 +939,10 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     from . import fleetops as FO
     from . import overview as O
     snap = snapshot() if snap is None else snap
-    switch_h = None
-    with CF.HOSTS_LOCK:
+    snap_e = next((x for x in ((snap or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
+    worker_up = bool(snap_e is not None and snap_e.get("worker_up"))
+
+    def _validate_locked():
         hf = CF.hosts_file()
         if not hf.exists():
             raise CF.ConfigError("主机清单不存在")
@@ -959,22 +974,27 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
             raise CF.ConfigError(f"{sid} 暂不可撤回常驻登记：{busy_why}，请等任务结束或恢复核实后再试")
         rem_hosts = [h for h in raw_hosts if str(h["id"]) != sid]
         ms_after = CF.member_manage_state(s, rem_hosts, off=F.off_servers())
-        if not ms_after.get("on"):
-            # 撤回后回到仅监控/未开账号状态：必须停止旧常驻 worker，防遗留无限制进程在队列变更时继续放行
-            switch_h = old_h
-        elif ms_after.get("account"):
-            mh = CF.member_host(s, rem_hosts, ms_after["account"], fcfg)
-            if mh.get("member_restrict"):
-                switch_h = old_h
+        need_monitor_stop = not ms_after.get("on")
+        need_restrict_stop = bool(
+            ms_after.get("on") and ms_after.get("account")
+            and CF.member_host(s, rem_hosts, ms_after["account"], fcfg).get("member_restrict")
+        )
+        return s, old_h, need_monitor_stop, need_restrict_stop
+
+    with CF.HOSTS_LOCK:
+        s, old_h, need_monitor_stop, need_restrict_stop = _validate_locked()
+    switch_note = ""
+    if need_monitor_stop and worker_up:
+        # 先在锁外确认成功停止远端常驻 worker，失败直接中止而不删 [[hosts]]
+        switch_note = _stop_worker_for_mode_switch(old_h, "demote", stop_fn=stop_fn, strict=True)
+    with CF.HOSTS_LOCK:
+        s, old_h, _, need_restrict_stop = _validate_locked()
         holder = str(s.get("holder") or "").strip()
         who_tag = f"（持有人 {holder}）" if holder else ""
         why = f"{by} 撤回组内服务器 {sid}{who_tag} 的常驻主机登记"
         CF.remove_host(sid, why)
-    switch_note = ""
-    if switch_h is not None:
-        snap_e = next((x for x in ((snap or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
-        if snap_e is None or snap_e.get("worker_up", True):
-            switch_note = _stop_worker_for_mode_switch(switch_h, "demote", stop_fn=stop_fn)
+    if not need_monitor_stop and need_restrict_stop and worker_up:
+        switch_note = _stop_worker_for_mode_switch(old_h, "demote", stop_fn=stop_fn)
     O.clear_sent(sid)
     O.clear_relaunch(sid)
     return {

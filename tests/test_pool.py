@@ -1586,8 +1586,16 @@ manage = false
                 self.assertIn("平台操作", str(cm_busy.exception))
             stopped.clear()
             snap_mon = {"hosts": [{"id": "fsrv_mon", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+            # 8. 撤回为仅监控且旧 worker 在跑时，若停止失败必须中止撤回并保留 [[hosts]]
+            with self.assertRaises(CF.ConfigError) as cm_stopfail:
+                P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=lambda h, r: (255, "ssh timeout"))
+            self.assertIn("已中止撤回", str(cm_stopfail.exception))
+            self.assertTrue(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
+            # 停止成功后才真正移除 [[hosts]]
             P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
             self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
+            self.assertFalse(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
             with mock.patch.object(FO, "busy", return_value={"fsrv_mon": "move"}):
                 with self.assertRaises(CF.ConfigError) as cm_pbusy:
                     P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
