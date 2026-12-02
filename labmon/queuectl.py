@@ -1499,7 +1499,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 qp = _reg_pool_id(q)
                 if who.role == "admin" or not (qp and PO.member(who, qp)):
                     continue
-            if adm_projs is not None and not WP.is_pool_id(xh) and U.is_non_owner_personal(who, cfg_by_id.get(xh)) and project not in adm_projs:
+            if adm_projs is not None and not WP.is_pool_id(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
                 blocked_personal = True
                 continue
             if norm_r and norm_j:

@@ -1298,17 +1298,24 @@ def is_non_owner_personal(who: Ident | None, h: dict | None) -> bool:
     return bool(who is not None and h is not None and is_personal_host(h) and not can_manage_host(who, h))
 
 
+def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: set[str] | None = None) -> bool:
+    """who 在主机 h 上是否允许操作项目 pid（唯一判定，#481）：
+    - 非个人主机、who 为 None 或 who 为该机机主本人：返回 True；
+    - who 为该个人主机的非机主使用者（含被共享管理员）：仅当 pid 归属 who 本人项目（管理员为 admin_projects，普通用户为 access.projects）返回 True。"""
+    if who is None or not is_non_owner_personal(who, h):
+        return True
+    allowed = own_projs if own_projs is not None else (admin_projects(who) if who.role == "admin" else access(who).projects)
+    return bool(pid) and pid in allowed
+
+
 def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
                       msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
-    """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（管理员按 admin_projects，普通用户按 access.projects，唯一实现，#481）。
+    """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（复用 can_host_project，唯一实现，#481）。
     非个人主机或机主本人不额外限制。"""
     if who is None:
         return
     h = host_cfg if host_cfg is not None else next((x for x in user_hosts() if str(x.get("id")) == str(hid)), None)
-    if not is_non_owner_personal(who, h):
-        return
-    allowed = admin_projects(who) if who.role == "admin" else access(who).projects
-    if not pid or pid not in allowed:
+    if not can_host_project(who, h, pid):
         raise Denied(403, msg)
 
 

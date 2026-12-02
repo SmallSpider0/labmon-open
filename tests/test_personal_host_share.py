@@ -98,7 +98,7 @@ class PersonalHostShareP1Test(unittest.TestCase):
 
     def test_permissions_projection_and_http_zero_manage_matrix(self):
         """矩阵 2：3 类独立机 × 5 种身份的可见性、脱敏、零管理权（含被共享管理员 HTTP 全路由 403）与 set_host_users 保护。"""
-        from labmon import api as API, exthost as EX, serve as SV
+        from labmon import api as API, serve as SV
         CF, OV, PJ, U = self.CF, self.OV, self.PJ, self.U
 
         self.hosts_path.write_text(
@@ -506,7 +506,7 @@ class PersonalHostShareP1Test(unittest.TestCase):
         2. POST /reg/rm 伪造顶层 project 删除机主队列返回 403，删本人真实登记强绑 expect_project；
         3. 个人独立机转公共固定独立机时 sched.json 显式下发 allowed_projects=None，旧 LABMON_RESTRICT_PROJECTS=1 worker 免重启解限；
         4. 个人共享机上活跃无主项目掉线通知推给已获共享授权管理员（不推未共享管理员），缺文件 miss 仅推给该管理员不泄露给普通机主。"""
-        from labmon import queuectl as QCTL, serve as SV, state as ST
+        from labmon import api as API, queuectl as QCTL, serve as SV, state as ST
         from labmon.worker import core as WCORE
         CF, OV, PJ = self.CF, self.OV, self.PJ
 
@@ -594,6 +594,37 @@ class PersonalHostShareP1Test(unittest.TestCase):
                     self.assertEqual(st_rm_ok, 200, r_rm_ok)
                     self.assertEqual(ro.call_count, 1)
                     self.assertEqual(ro.call_args.kwargs.get("expect_project"), "p-boss")
+
+                # 2b. POST /api/worker/reset-hist host="all" 与 POST /api/override/* 聚合展开鉴权
+                # 当同时存在公共机 pub-fix 与他人共享机 bob-shared 时，boss 重置机主项目 p-bob 只能触达 pub-fix
+                with mock.patch.object(API.W, "reset_hist", return_value=[{"hosts": ["pub-fix"], "via": "pub-fix", "home": "/tmp/lm", "rc": 0, "out": "ok", "t": T0}]) as rh:
+                    st_rh, r_rh = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-bob", "tag": "exp"})
+                    self.assertEqual(st_rh, 200, r_rh)
+                    self.assertEqual(rh.call_count, 1)
+                    self.assertEqual([h["id"] for h in rh.call_args.args[0]], ["pub-fix"])
+                # 若重置本人项目 p-boss，则 targets 正常包含 bob-shared
+                with mock.patch.object(API.W, "reset_hist", return_value=[{"hosts": ["bob-shared"], "via": "bob-shared", "home": "/tmp/lm", "rc": 0, "out": "ok", "t": T0}]) as rh:
+                    st_rh_own, r_rh_own = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-boss", "tag": "exp"})
+                    self.assertEqual(st_rh_own, 200, r_rh_own)
+                    self.assertIn("bob-shared", [h["id"] for h in rh.call_args.args[0]])
+                # 仅存在他人共享个人机（无公共机）时，reset-hist host="all" 对机主项目返回 403 且绝不调 W.reset_hist
+                only_shared = [h for h in CF.active_hosts() if h["id"] == "bob-shared"]
+                with mock.patch.object(API, "own_hosts", return_value=only_shared), \
+                     mock.patch.object(API.W, "reset_hist") as rh:
+                    st_rh_deny, r_rh_deny = call("POST", "/api/worker/reset-hist", {"host": "all", "project": "p-bob", "tag": "exp"})
+                    self.assertEqual(st_rh_deny, 403, r_rh_deny)
+                    self.assertEqual(rh.call_count, 0)
+                # override/pause 省略 hosts 带 now=True：对 p-bob 下发立即暂停时不得波及 bob-shared
+                with mock.patch.object(API.W, "override_each", return_value=[{"host": "pub-fix", "rc": 0, "out": "ok"}]) as oe:
+                    st_ov, r_ov = call("POST", "/api/override/pause", {"target": "p-bob", "now": True})
+                    self.assertEqual(st_ov, 200, r_ov)
+                    self.assertEqual(oe.call_count, 1)
+                    self.assertEqual(oe.call_args.args[3], ["pub-fix"])
+                # override/focus 显式指定 bob-shared 操作机主项目 p-bob：业务层拦 403
+                with mock.patch.object(API.W, "override_each") as oe:
+                    st_foc, r_foc = call("POST", "/api/override/focus", {"target": "p-bob", "hosts": ["bob-shared"]})
+                    self.assertEqual(st_foc, 403, r_foc)
+                    self.assertEqual(oe.call_count, 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

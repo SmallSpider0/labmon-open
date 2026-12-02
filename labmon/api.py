@@ -256,7 +256,12 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 if who is not None and host_ids:
                     for h in host_ids:
                         U.need_host(who, h)
-                hs, tgt = host_ids or [h["id"] for h in own_hosts(who)], target
+                        U.need_host_project(who, h, target)
+                if host_ids:
+                    hs, tgt = host_ids, target
+                else:
+                    own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
+                    hs, tgt = [h["id"] for h in own_hosts(who) if U.can_host_project(who, h, target, own_projs=own_p)], target
                 if action == "add" and (bad := unknown_project(tgt, require=True)):
                     o.err(f"[labmon] {bad}")
                     return o.done(3)
@@ -266,7 +271,8 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 o.p("[labmon] " + set_sched_ovr(kind, tgt, action == "add", until if action == "add" else None, by=by))
                 if not (now and kind == "pause" and action == "add"):
                     return o.done(0)
-                rs = W.override_each("add", "pause", tgt, hs if immediate_hosts is None else immediate_hosts, None, True, once=True)
+                imm = hs if immediate_hosts is None else ([x for x in immediate_hosts if x in set(hs)] if who is not None else immediate_hosts)
+                rs = W.override_each("add", "pause", tgt, imm, None, True, once=True)
             else:
                 if kind == "pause" and check is not None:
                     for h in hs:
@@ -442,8 +448,12 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
     try:
         if hid == "all":
             pool_hosts = own_hosts(who)
-            targets = [h for h in pool_hosts if may is None or may(str(h["id"]))]
+            own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
+            cands = [h for h in pool_hosts if may is None or may(str(h["id"]))]
+            targets = [h for h in cands if U.can_host_project(who, h, proj, own_projs=own_p)]
             if not targets:
+                if cands:
+                    raise U.Denied(403, "在他人共享的个人主机上只能操作你自己名下的项目")
                 o.err("[labmon] 没有可用的在用主机可写入历史峰值水印")
                 return o.done(3)
         elif is_pool_id(hid) or hid.startswith("pool:"):
@@ -461,6 +471,7 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
             if who is not None and is_other_private_host(hc, who):
                 o.err(f"[labmon] 主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用")
                 return o.done(2)
+            U.need_host_project(who, hid, proj, host_cfg=hc)
             targets = [hc]
         res = W.reset_hist(targets, proj, tag=tg, name=nm)
     except ConfigError as e:
