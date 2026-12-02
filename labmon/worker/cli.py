@@ -509,6 +509,8 @@ def main(argv=None):
         else:
             ovr = json.loads(_C.read(p.overrides, "[]") or "[]")
         ovr = [o for o in ovr if not o.get("once")] + _C.sched_ovr(p.sched)
+        if a.expect_by is not None and a.args[:1] in (["add"], ["rm"]):
+            ovr = [o for o in ovr if o.get("target") == target and o.get("kind") in ("pause", "focus")]
         print("生效中：" + ("；".join(_C.ovr_text(o) for o in ovr) or "无"))
         return 0
     pid = _C.read_pid(p.pid)
