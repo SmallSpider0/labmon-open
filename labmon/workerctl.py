@@ -663,6 +663,9 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1])
+        elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
+            from . import queuectl as QCTL
+            QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
         return rc, out
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
@@ -767,4 +770,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1])
+    elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
+        from . import queuectl as QCTL
+        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
     return rc, out

@@ -519,22 +519,32 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                 ST.save_json(snap_path, disk)
 
 
-def forget_reg(host: str, root: str, jobs: str) -> None:
-    """撤登记（worker rm）后清除短期保护窗口中的对应条目，避免被旧窗口重新补回。"""
+def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False) -> None:
+    """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。"""
     try:
         rk, jk = WP.path_key(WP.norm_path(root)), WP.path_key(WP.norm_path(jobs))
     except Exception:
         return
     sd_key = str(ST.state_dir())
+    h_norm = home.rstrip("/") if isinstance(home, str) and home else None
     with _RECENT_REGS_LOCK:
-        for k in list(_RECENT_REGS):
-            if k[0] == sd_key and k[2] == rk and k[3] == jk and (k[1] == str(host) or WP.is_pool_id(str(host))):
+        for k, entry in list(_RECENT_REGS.items()):
+            if k[0] != sd_key or k[2] != rk or k[3] != jk:
+                continue
+            if peer_only:
+                if not h_norm or entry.get("standalone"):
+                    continue
+                eh = entry.get("home")
+                eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
+                if eh_norm == h_norm and k[1] != str(host):
+                    _RECENT_REGS.pop(k, None)
+            elif k[1] == str(host) or WP.is_pool_id(str(host)):
                 _RECENT_REGS.pop(k, None)
 
 
 def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
-    """供 overview 合并短期新登记：仅当 prune=True 且该主机条目非 stale（本轮真实远端读取）
-    已包含该登记时清除保护项；stale 沿用旧快照或落盘锁内 prune=False 二次合并均不提前消费。"""
+    """供 overview 合并短期新登记：仅当 prune=True 且本轮非 stale 真实远端读取已确认该登记（本机已上报，
+    或非独立共享盘清单已出现在同 worker_home 其他非独立主机）时清除保护项；stale 旧快照与落盘锁内 prune=False 均不提前消费。"""
     t = time.time() if now is None else float(now)
     sd_key = str(ST.state_dir())
     with _RECENT_REGS_LOCK:
@@ -547,22 +557,36 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
             hid = str(entry["host"])
             q = entry["queue"]
             nr, nj = q["root"], q["jobs"]
+            e_sa = bool(entry.get("standalone"))
+            eh = entry.get("home")
+            eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
             already = False
             fresh = False
+            moved_elsewhere = False
             for x in regs:
-                if not isinstance(x, dict) or str(x.get("host") or "") != hid:
+                if not isinstance(x, dict):
                     continue
-                for cur in x.get("queues") or []:
-                    if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
-                        already = True
-                        if not x.get("stale"):
-                            fresh = True
-                        break
-                if already:
-                    break
+                xh = str(x.get("host") or "")
+                x_stale = bool(x.get("stale"))
+                if xh == hid:
+                    for cur in x.get("queues") or []:
+                        if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
+                            already = True
+                            if not x_stale:
+                                fresh = True
+                            break
+                elif prune and not e_sa and eh_norm and not x_stale and not x.get("standalone"):
+                    xhm = x.get("home")
+                    if isinstance(xhm, str) and xhm and xhm.rstrip("/") == eh_norm:
+                        for cur in x.get("queues") or []:
+                            if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
+                                moved_elsewhere = True
+                                break
             if already:
                 if prune and fresh:
                     _RECENT_REGS.pop(k, None)
+            elif moved_elsewhere:
+                _RECENT_REGS.pop(k, None)
             else:
                 _merge_reg_into_regs(regs, entry)
     return regs

@@ -765,9 +765,22 @@ class QueueOpsAndServerTest(unittest.TestCase):
         QCTL.merge_recent_regs(stale_regs_round2)
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs_round2[0]["queues"]))
 
-        # 5. 撤登记 forget_reg 后不再被补回
-        QCTL.forget_reg("h1", str(self.pa_root), "queues/immediate.txt")
-        stale_regs2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "queues": []}]
+        # 5. 共享盘搬移（同 worker_home 另一台非独立主机已上报该清单）：原主机保护项自动失效，不影响独立主机同名路径
+        QCTL.record_reg(None, host="mac1", root=str(self.pa_root), jobs="queues/immediate.txt",
+                        project="pa", home="/mac/wh", standalone=True)
+        moved_regs = [
+            {"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "stale": False, "queues": []},
+            {"host": "h2", "label": "H2", "state": "active", "home": h1_home, "standalone": False, "stale": False,
+             "queues": [{"root": str(self.pa_root), "jobs": "queues/immediate.txt", "project": "pa"}]},
+            {"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []},
+        ]
+        QCTL.merge_recent_regs(moved_regs)
+        self.assertEqual(moved_regs[0]["queues"], [])
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in moved_regs[2]["queues"]))
+
+        # 6. 撤登记 forget_reg 后不再被补回
+        QCTL.forget_reg("mac1", str(self.pa_root), "queues/immediate.txt")
+        stale_regs2 = [{"host": "mac1", "label": "Mac1", "state": "active", "home": "/mac/wh", "standalone": True, "stale": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs2)
         self.assertEqual(stale_regs2[0]["queues"], [])
 
