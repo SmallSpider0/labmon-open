@@ -953,7 +953,10 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
             raise CF.ConfigError(f"{sid} 暂不可撤回常驻登记：{busy_why}，请等任务结束或恢复核实后再试")
         rem_hosts = [h for h in raw_hosts if str(h["id"]) != sid]
         ms_after = CF.member_manage_state(s, rem_hosts, off=F.off_servers())
-        if ms_after.get("on") and ms_after.get("account"):
+        if not ms_after.get("on"):
+            # 撤回后回到仅监控/未开账号状态：必须停止旧常驻 worker，防遗留无限制进程在队列变更时继续放行
+            switch_h = old_h
+        elif ms_after.get("account"):
             mh = CF.member_host(s, rem_hosts, ms_after["account"], fcfg)
             if mh.get("member_restrict"):
                 switch_h = old_h
@@ -964,7 +967,7 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     switch_note = ""
     if switch_h is not None:
         snap_e = next((x for x in ((snap or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
-        if snap_e is not None and snap_e.get("worker_up"):
+        if snap_e is None or snap_e.get("worker_up", True):
             switch_note = _stop_worker_for_mode_switch(switch_h, "demote", stop_fn=stop_fn)
     O.clear_sent(sid)
     O.clear_relaunch(sid)

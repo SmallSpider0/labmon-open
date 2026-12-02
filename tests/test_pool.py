@@ -1559,6 +1559,31 @@ ka_bin = "/data/lab/ka/bin"
             self.assertEqual(res_d["id"], "fsrv1")
             self.assertEqual(stopped, [("fsrv1", "demote", False)])
 
+            # 5. 撤回后回到仅监控（manage=false / 未开账号）时同样必须停止遗留常驻 worker
+            (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
+[[fleet.servers]]
+id = "fsrv_mon"
+holder = "NOACCT"
+ssh = "root@10.0.0.88"
+port = 15088
+pool = "P"
+manage = false
+""")
+            P.promote_fleet_server("fsrv_mon", confirmed=True, by="boss", snap={"hosts": [], "regs": []}, stop_fn=fake_stop)
+
+            # 6. 已登记常驻的组内服务器在换节点/换人/关机前应被拦截，提示先移出池并撤回常驻登记
+            from labmon import fleetops as FO, platform as PL
+            cfg_f = F.conf(self.d / "hosts.toml")
+            for op_kind, op_kw in (("move", {"spec": "A100"}), ("swap", {"person": "AA"}), ("off", {})):
+                with self.assertRaises(PL.PlatformError) as cm_op:
+                    FO._check_start(op_kind, cfg_f, ["fsrv_mon"], dict(op_kw))
+                self.assertIn("撤回常驻登记", str(cm_op.exception))
+
+            stopped.clear()
+            snap_mon = {"hosts": [{"id": "fsrv_mon", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+            P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=fake_stop)
+            self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
+
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
         """Codex P2-1：池仍有待放或已落机清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
