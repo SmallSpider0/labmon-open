@@ -1181,14 +1181,19 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                     out.append(msg)
                 elif per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
-        miss = {w["name"]: w["why"] for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
-        for n, why in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
+        miss = {w["name"]: (w["why"], w.get("project")) for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
+        for n, (why, proj) in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
             if n not in hs.setdefault("miss", []):
                 msg = f"{label} 的 {n} {why}"
-                evs.append({"host": e["id"], "kind": "missing", "msg": msg})
-                if not is_priv:
+                ev = {"host": e["id"], "kind": "missing", "msg": msg}
+                if proj:
+                    ev["project"] = proj
+                evs.append(ev)
+                proj_owner = U.owner_of(str(proj)) if proj else None
+                proj_is_user = bool(proj_owner and (U.account(proj_owner) or {}).get("role") != "admin")
+                if not is_priv and not proj_is_user:
                     out.append(msg)
-                elif per_host is not None:
+                elif is_priv and per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
         if e.get("status") is not None:
             hs["miss"] = list(miss)

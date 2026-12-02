@@ -1079,7 +1079,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         if pid and own and isinstance(e, dict):
             arch_by_owner.setdefault(own, []).append({
                 "id": pid, "title": str(e.get("title") or pid),
-                "revision": str(e.get("revision") or ""),
+                "revision": str(e.get("revision") or e.get("t") or ""),
             })
     for k, u in sorted(d["users"].items(), key=lambda x: (x[1].get("role") != "admin", x[0].lower())):
         ss = [_sess_view(h, r) for h, r in d["sessions"].items() if r.get("user") == k and not (r.get("until") and r["until"] < t)]
@@ -2027,6 +2027,14 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
             }
         hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()
                        if str(hid) in hidden for m in (ms or [])}
+        # 过滤可见公共/算力池主机上属于他人项目的缺文件任务告警，避免在 notices/notice_groups 泄露他人任务名与路径（#479）
+        for h in (snap.get("hosts") or []):
+            if not isinstance(h, dict):
+                continue
+            hlbl = h.get("label") or h.get("id") or ""
+            for w in ((h.get("status") or {}).get("waiting") or []):
+                if isinstance(w, dict) and w.get("miss") and w.get("name") and w.get("project") and w.get("project") not in adm_projs:
+                    hidden_msgs.add(f"{hlbl} 的 {w['name']} {w.get('why') or ''}")
         if isinstance(snap.get("notices"), list):
             out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
         if isinstance(snap.get("notice_groups"), dict):

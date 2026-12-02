@@ -1536,14 +1536,21 @@ class AdminIsolation479Test(UsersBase):
             '[[hosts]]\nid = "ext-a"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
             '[[hosts]]\nid = "ext-boss"\nssh = "u@203.0.113.11"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\n'
         )
-        # 4a. 归档项目在 U.listing() 中仍可查到（含 revision 供管理员在人员管理中恢复/永久删除），绝不进工作台 D.archived
+        # 4a. 归档项目在 U.listing() 中仍可查到（含 revision 及历史无 revision 回退 t，供管理员在人员管理中恢复/永久删除），绝不进工作台 D.archived
         PJ.put_config("p-a-arch", 'id = "p-a-arch"\ntitle = "A归档"\n', owner="alice")
-        PJ._save({"p-a-arch": {"id": "p-a-arch", "title": "A归档", "t": T0, "revision": "rev123"}})
+        PJ.put_config("p-a-old", 'id = "p-a-old"\ntitle = "A旧归档"\n', owner="alice")
+        PJ._save({
+            "p-a-arch": {"id": "p-a-arch", "title": "A归档", "t": T0, "revision": "rev123"},
+            "p-a-old": {"id": "p-a-old", "title": "A旧归档", "t": T0},
+        })
         lst = U.listing()
         self.assertEqual([h["id"] for h in lst["hosts"]], ["pub-1", "pub-sa-multi"])
         u_alice = next(u for u in lst["users"] if u["name"] == "alice")
         self.assertEqual(u_alice["hosts"], ["pub-1", "pub-sa-multi"])
-        self.assertEqual(u_alice["archived"], [{"id": "p-a-arch", "title": "A归档", "revision": "rev123"}])
+        self.assertEqual(u_alice["archived"], [
+            {"id": "p-a-arch", "title": "A归档", "revision": "rev123"},
+            {"id": "p-a-old", "title": "A旧归档", "revision": str(T0)},
+        ])
         # 4b. 历史无主项目 p-legacy 在前台管理员身份与后台无身份（who=None）下对 ext-boss/ext-a 权限判定完全一致，且 config.load 不崩溃
         sc_fg = PJ.compute_scope("p-legacy", who=boss)
         sc_bg = PJ.compute_scope("p-legacy", who=None)
@@ -1608,6 +1615,27 @@ class AdminIsolation479Test(UsersBase):
         by_to = {to: msgs for to, msgs, _ in pushed}
         self.assertIn(("carol",), by_to)
         self.assertIn(("boss",), by_to)
+        # 5b. 公共主机上普通用户项目的缺文件任务告警绝不进全局 notices / notice_groups，也不泄露给管理员
+        PJ.put_config("p-carol", 'id = "p-carol"\n', owner="carol")
+        miss_msgs = OV.health(
+            [{"id": "pub-lease", "label": "公共机", "error": None, "status": {
+                "info": {"started": t_due - 3600},
+                "waiting": [{"name": "carol-secret-train", "project": "p-carol", "miss": True, "why": "缺少 /data/carol/private/model.pt"}],
+            }}],
+            cfg_map, t_due + 10, per_host={},
+        )
+        self.assertFalse(any("carol-secret-train" in m for m in miss_msgs), miss_msgs)
+        va_miss = U.view(boss, {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": [{"id": "pub-lease", "label": "公共机", "status": {
+                "waiting": [{"name": "carol-secret-train", "project": "p-carol", "miss": True, "why": "缺少 /data/carol/private/model.pt"}],
+            }}],
+            "projects": [],
+            "notices": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"],
+            "notice_groups": {"host_lease": ["公共机 掉线", "公共机 的 carol-secret-train 缺少 /data/carol/private/model.pt"]},
+        })
+        self.assertEqual(va_miss["notices"], ["公共机 掉线"])
+        self.assertEqual(va_miss["notice_groups"]["host_lease"], ["公共机 掉线"])
 
 
 if __name__ == "__main__":
