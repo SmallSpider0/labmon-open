@@ -954,7 +954,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
     snap_path = sd / "snapshot.json"
     with _state_lock(snap_path):
         from . import queuectl as QCTL
-        QCTL.merge_recent_regs(snap["regs"], t)
+        QCTL.merge_recent_regs(snap["regs"], t, prune=False)
         save_json(snap_path, snap)
     write_page("overview.html", snap, sd / "index.html")
     return snap

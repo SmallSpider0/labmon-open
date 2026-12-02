@@ -532,8 +532,9 @@ def forget_reg(host: str, root: str, jobs: str) -> None:
                 _RECENT_REGS.pop(k, None)
 
 
-def merge_recent_regs(regs: list[dict], now: float | None = None) -> list[dict]:
-    """供 overview._regs 末尾合并短期新登记：远端已上报或超时自动清除，尚未刷新前保留以防 404 竞态。"""
+def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:
+    """供 overview 合并短期新登记：prune=True（_regs 原始远端结果）时远端已上报即清除保护项；
+    prune=False（落盘锁内二次合并）时仅补入并发新登记，避免把 _regs 刚补入的条目误判为远端已确认。"""
     t = time.time() if now is None else float(now)
     sd_key = str(ST.state_dir())
     with _RECENT_REGS_LOCK:
@@ -557,7 +558,8 @@ def merge_recent_regs(regs: list[dict], now: float | None = None) -> list[dict]:
                 if already:
                     break
             if already:
-                _RECENT_REGS.pop(k, None)
+                if prune:
+                    _RECENT_REGS.pop(k, None)
             else:
                 _merge_reg_into_regs(regs, entry)
     return regs

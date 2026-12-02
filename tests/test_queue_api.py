@@ -752,11 +752,15 @@ class QueueOpsAndServerTest(unittest.TestCase):
             QCTL.add_jobs(bob, "pb", "h1", "queues/immediate.txt", ["t2 | echo x # gpus=0"])
         self.assertEqual(cm.exception.code, 403)
 
-        # 4. 模拟紧接着被唤醒的 overview._regs 采到远端未刷新前的旧列表：短期保护窗口保留新登记，不闪现 404
+        # 4. 模拟两轮远端未刷新前的旧采集（含落盘前 prune=False 二次合并）：短期保护窗口不被提前消费，两轮均保留新登记
         h1_home = self.snap["regs"][0].get("home")
         stale_regs = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "queues": []}]
         QCTL.merge_recent_regs(stale_regs)
+        QCTL.merge_recent_regs(stale_regs, prune=False)
         self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs[0]["queues"]))
+        stale_regs_round2 = [{"host": "h1", "label": "H1", "state": "active", "home": h1_home, "standalone": False, "queues": []}]
+        QCTL.merge_recent_regs(stale_regs_round2)
+        self.assertTrue(any(q.get("jobs") == "queues/immediate.txt" for q in stale_regs_round2[0]["queues"]))
 
         # 5. 撤登记 forget_reg 后不再被补回
         QCTL.forget_reg("h1", str(self.pa_root), "queues/immediate.txt")
