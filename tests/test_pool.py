@@ -1529,6 +1529,13 @@ ka_bin = "/data/lab/ka/bin"
             self.assertEqual(CF.member_host(s_ws, [], "alice")["label"], CF.fleet_host_label(s_ws))
 
             snap_up = {"hosts": [{"id": "fsrv1", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+            # promote 旧 member_auto 在跑或状态不可读时，若停旧 worker 失败须中止且不写 [[hosts]]
+            for fail_snap in (snap_up, {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []}):
+                with self.assertRaises(CF.ConfigError) as cm_pf:
+                    P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=fail_snap, stop_fn=lambda h, r: (255, "ssh timeout"))
+                self.assertIn("已中止操作", str(cm_pf.exception))
+                self.assertFalse(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
+
             res_p = P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=snap_up, stop_fn=fake_stop)
             self.assertEqual(res_p["id"], "fsrv1")
             self.assertEqual(stopped, [("fsrv1", "promote", True)])
@@ -1553,7 +1560,11 @@ ka_bin = "/data/lab/ka/bin"
                 with self.assertRaises(CF.ConfigError):
                     P.demote_fleet_server("fsrv1", by="boss", snap=bs, stop_fn=fake_stop)
 
-            # 4. 恢复正常空闲快照后允许撤回，并平滑停止旧常驻 worker 以切换回受限 member_auto
+            # 4. 回落普通用户 member_auto 且 worker 在跑时，停旧 worker 失败须中止且保留 [[hosts]]；成功后才撤回
+            with self.assertRaises(CF.ConfigError) as cm_df:
+                P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=lambda h, r: (255, "ssh timeout"))
+            self.assertIn("已中止操作", str(cm_df.exception))
+            self.assertTrue(any(h["id"] == "fsrv1" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
             stopped.clear()
             res_d = P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=fake_stop)
             self.assertEqual(res_d["id"], "fsrv1")
@@ -1589,7 +1600,7 @@ manage = false
             # 8. 撤回为仅监控且旧 worker 在跑时，若停止失败必须中止撤回并保留 [[hosts]]
             with self.assertRaises(CF.ConfigError) as cm_stopfail:
                 P.demote_fleet_server("fsrv_mon", by="boss", snap=snap_mon, stop_fn=lambda h, r: (255, "ssh timeout"))
-            self.assertIn("已中止撤回", str(cm_stopfail.exception))
+            self.assertIn("已中止操作", str(cm_stopfail.exception))
             self.assertTrue(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
 
             # 停止成功后才真正移除 [[hosts]]
@@ -1597,7 +1608,7 @@ manage = false
             self.assertEqual(stopped, [("fsrv_mon", "demote", False)])
             self.assertFalse(any(h["id"] == "fsrv_mon" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
 
-            # 9. 管理员本人持有的 member_auto（member_restrict=False 但带 LABMON_NO_KA=1）升格/撤回同样须平滑切换 worker
+            # 9. 管理员本人持有的 member_auto（member_restrict=False 但带 LABMON_NO_KA=1）升格/撤回同样须先严格停旧 worker
             (self.d / "hosts.toml").write_text((self.d / "hosts.toml").read_text() + """
 [[fleet.servers]]
 id = "fsrv_adm"
@@ -1611,6 +1622,10 @@ pool = "P"
                 snap_adm = {"hosts": [{"id": "fsrv_adm", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
                 P.promote_fleet_server("fsrv_adm", confirmed=True, by="boss", snap=snap_adm, stop_fn=fake_stop)
                 self.assertEqual(stopped, [("fsrv_adm", "promote", False)])
+                with self.assertRaises(CF.ConfigError) as cm_admf:
+                    P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=lambda h, r: (255, "ssh timeout"))
+                self.assertIn("已中止操作", str(cm_admf.exception))
+                self.assertTrue(any(h["id"] == "fsrv_adm" for h in CF._read_toml(self.d / "hosts.toml")["hosts"]))
                 stopped.clear()
                 P.demote_fleet_server("fsrv_adm", by="boss", snap=snap_adm, stop_fn=fake_stop)
                 self.assertEqual(stopped, [("fsrv_adm", "demote", False)])
