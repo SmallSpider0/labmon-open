@@ -8,19 +8,25 @@ const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([
 async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面），"old" 是加载更早
   const L = LOG, q = {...f, limit: LOGN};
   if (mode === "old") q.before = L.rows.at(-1).t + 1;          // 同一秒的可能跨页：含上这一秒、去重
-  else q.cats = 1;
+  else if (mode !== "new" || !L.cats) q.cats = 1;              // 定时增量刷新不重复触发全量分类统计（#519）
+  const qs = new URLSearchParams(q).toString();
   L.busy = true; L.gen = D.generated;
+  let unchanged = false;
   try {
-    const r = await api("records.json?" + new URLSearchParams(q), {cache: "no-store"}, {retry: true});
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const j = await r.json(), seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
-    L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
-    if (mode !== "new") L.more = j.more;
-    if (j.cats) L.cats = j.cats;
-    L.err = null;
+    const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
+    if (res.notModified) {
+      unchanged = true;
+      L.err = null;
+    } else {
+      const j = res.body, seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
+      L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      if (mode !== "new") L.more = j.more;
+      if (j.cats) L.cats = j.cats;
+      L.err = null;
+    }
   } catch (e) { L.err = "记录读不了：" + (e.message || e); L.rows ||= []; }
   L.busy = L.stale = false;
-  if (LOG !== L) return;
+  if (LOG !== L || unchanged) return;
   if (document.activeElement?.id === "lgq") { FFOCUS = "lgq"; render("keep"); }     // 正在搜索框里打字：照样重画，光标放回去
   else render(false);
 }
