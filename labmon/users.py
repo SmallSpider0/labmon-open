@@ -1300,9 +1300,15 @@ def can_manage_host(who: Ident | None, h: dict | None) -> bool:
     return who.role == "admin"
 
 
-def is_non_owner_personal(who: Ident | None, h: dict | None) -> bool:
-    """who 是否为某台个人主机的非机主使用者（含被共享普通成员与被共享管理员，唯一判定，#481）。"""
-    return bool(who is not None and h is not None and is_personal_host(h) and not can_manage_host(who, h))
+def is_non_owner_personal(who: Ident | str | None, h: dict | None) -> bool:
+    """who 是否为某台个人主机的非机主使用者（含被共享普通成员与被共享管理员，唯一判定，#481）。
+    接受 Ident 或账号名字符串；who 为空或 h 非个人主机时返回 False。"""
+    if who is None or h is None or not is_personal_host(h):
+        return False
+    if isinstance(who, str):
+        name = who.strip()
+        return bool(name) and not _is(host_owner(h), name)
+    return not can_manage_host(who, h)
 
 
 def can_host_project(who: Ident | None, h: dict | None, pid: str, *, own_projs: set[str] | None = None) -> bool:

@@ -33,7 +33,7 @@ from pathlib import Path
 from . import agent as AG
 from . import lan as L
 from . import lease as LS
-from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_owner, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
+from .config import POOL, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_agent, is_other_private_host, is_personal_host, is_pool_id, is_standalone, pool_home, resolve_pool, shell_path, user_hosts
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -709,9 +709,8 @@ def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
         rt = root
     if bad := _WP.sensitive_root_reason(rt):
         return bad
-    who_name = (who.name if hasattr(who, "name") else str(who)).strip().lower() if who is not None else None
-    non_owner_personal = bool(who_name and is_personal_host(h) and host_owner(h) != who_name)
-    if h.get("allow_outside_root") and not non_owner_personal:
+    from . import users as _U
+    if h.get("allow_outside_root") and not _U.is_non_owner_personal(who, h):
         return None
     dr = str(h.get("data_root") or "")
     if not dr:

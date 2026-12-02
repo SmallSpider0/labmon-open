@@ -201,8 +201,7 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
         return None, "", False
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     if hc and CF.is_personal_host(hc) and CF.is_standalone(hc):
-        owner = CF.host_owner(hc)
-        if owner and who.name.lower() != owner:
+        if U.is_non_owner_personal(who, hc):
             label = str(hc.get("label") or hc.get("id") or hid or "个人共享主机")
             return _standalone_user_fence(hc, who, f"个人共享主机「{label}」")
         return None, "", False
