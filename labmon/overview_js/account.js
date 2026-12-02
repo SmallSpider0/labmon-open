@@ -966,8 +966,10 @@ async function extAct(act, d = {}) {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
       if (EXT === st && st.visit === visit) {
+        const onDeleted = BG?.kind === "host" && BG.id === st.id;
         extLeave();
         if (ME?.admin) collectNow(true); else poll();
+        if (onDeleted) { BG = null; return nav("#/"); }
         return closeDrw();
       }
     } catch (e) { if (EXT === st && st.visit === visit) { st.err = e.message || String(e); st.busy = false; render(false); } }
