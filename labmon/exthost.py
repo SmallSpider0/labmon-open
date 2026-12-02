@@ -29,8 +29,8 @@ from . import users as U
 from .config import (
     DISK_STOP_GB, DISK_WARN_GB, HOSTS_LOCK, LABEL_MAX, PLATFORM_KINDS,
     STANDALONE_DATA_ROOT, TRANSPORT_MODES, ConfigError, add_host, check_user_root_prefix,
-    edit_host, fmt_time, host_defaults, host_platform, host_share, host_ssh_key, host_transport,
-    is_agent, is_standalone, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
+    edit_host, fmt_time, host_defaults, host_platform, host_ssh_key, host_transport,
+    is_agent, is_other_private_host, parse_time, remove_host, server as server_conf, shell_path, user_hosts,
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
@@ -658,7 +658,7 @@ def cleanup_user_private_hosts(user: str, by: str) -> list[str]:
             return []
         targets = [
             h for h in hs
-            if not h.get("member_auto") and is_standalone(h) and host_share(h) == "private"
+            if not h.get("member_auto") and is_other_private_host(h, None)
             and str(h.get("owner") or "").strip().lower() == low
         ]
         for h in targets:

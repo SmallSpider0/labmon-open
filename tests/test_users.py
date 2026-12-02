@@ -1528,10 +1528,11 @@ class AdminIsolation479Test(UsersBase):
         for secret in ("alice_secret_job", "alice_secret.py", "alice_wait", "ext-a", "ma-a", "colab-alice"):
             self.assertNotIn(secret, dumped_work)
 
-        # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理私有独立主机
+        # 4. listing / set_host_users / 无主项目前后台一致 / remove 清理私有独立主机（且不误删多人公共独立主机）
         hf = CF.hosts_file()
         hf.write_text(
             '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.1"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "pub-sa-multi"\nssh = "u@203.0.113.12"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice", "bob"]\n\n'
             '[[hosts]]\nid = "ext-a"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
             '[[hosts]]\nid = "ext-boss"\nssh = "u@203.0.113.11"\nstandalone = true\nshare = "private"\nowner = "boss"\nusers = ["boss"]\n'
         )
@@ -1539,9 +1540,9 @@ class AdminIsolation479Test(UsersBase):
         PJ.put_config("p-a-arch", 'id = "p-a-arch"\ntitle = "A归档"\n', owner="alice")
         PJ._save({"p-a-arch": {"id": "p-a-arch", "title": "A归档", "t": T0, "revision": "rev123"}})
         lst = U.listing()
-        self.assertEqual([h["id"] for h in lst["hosts"]], ["pub-1"])
+        self.assertEqual([h["id"] for h in lst["hosts"]], ["pub-1", "pub-sa-multi"])
         u_alice = next(u for u in lst["users"] if u["name"] == "alice")
-        self.assertEqual(u_alice["hosts"], ["pub-1"])
+        self.assertEqual(u_alice["hosts"], ["pub-1", "pub-sa-multi"])
         self.assertEqual(u_alice["archived"], [{"id": "p-a-arch", "title": "A归档", "revision": "rev123"}])
         # 4b. 历史无主项目 p-legacy 在前台管理员身份与后台无身份（who=None）下对 ext-boss/ext-a 权限判定完全一致，且 config.load 不崩溃
         sc_fg = PJ.compute_scope("p-legacy", who=boss)
@@ -1571,13 +1572,15 @@ class AdminIsolation479Test(UsersBase):
         CF.set_host_users("alice", [], "boss")
         raw_after = {h["id"]: h for h in CF.user_hosts()}
         self.assertEqual(raw_after["ext-a"].get("users"), ["alice"])
-        # 删号 users.remove 同步移除遗留个人私有独立主机 ext-a，避免残留孤儿配置
+        # 删号 users.remove 同步移除遗留个人私有独立主机 ext-a，但不误删多人公共独立主机 pub-sa-multi
         U.remove("alice", "boss")
         self.assertNotIn("alice", U._read()["users"])
-        rem_ids = {h["id"] for h in CF.user_hosts()}
-        self.assertNotIn("ext-a", rem_ids)
-        self.assertIn("pub-1", rem_ids)
-        self.assertIn("ext-boss", rem_ids)
+        rem_map = {h["id"]: h for h in CF.user_hosts()}
+        self.assertNotIn("ext-a", rem_map)
+        self.assertIn("pub-1", rem_map)
+        self.assertIn("ext-boss", rem_map)
+        self.assertIn("pub-sa-multi", rem_map)
+        self.assertEqual(rem_map["pub-sa-multi"].get("users"), ["bob"])
 
         # 5. overview.health() 与 serve.push_host_users()：个人私有机租期提醒只进 per_host 推机主本人，公共主机租期提醒只进全局 notices 不进 per_host
         fixtures.add_account("carol", "user", "boss", t=T0)
