@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 
-from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, member_owner, pool_host_id, pools
+from .config import STALE_S, ConfigError, active_hosts, fmt_dur, fmt_time, is_other_private_host, member_owner, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
 from .worker.pure import is_hold, person_use
@@ -370,9 +370,9 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     offs: dict = {}
     host_offs: dict[str, list[dict]] = {}
     live = _live(hosts)
-    has_ma = any(e.get("member_auto") for e in hosts)
+    has_priv = any(is_other_private_host(e, None) for e in hosts)
     owner_fn = acc_fn = None
-    if has_ma:
+    if has_priv:
         from . import users as U
         owner_fn, acc_fn = U.owner_of, U.account
     if scope_hosts is None:
@@ -395,13 +395,14 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             got = st.get("offers") or []
         else:
             got = (e.get("offers_kept") or {}).get("offers") or []
-        ma_owner = member_owner(e) if e.get("member_auto") else None
+        priv_h = is_other_private_host(e, None)
+        ma_owner = (member_owner(e) or str(e.get("owner") or "").strip().lower() or None) if priv_h else None
         ma_acc = acc_fn(ma_owner) if (ma_owner and acc_fn) else None
         ma_admin = bool(ma_acc and ma_acc.get("role") == "admin")
         for o in got:
             proj = o["project"]
-            if e.get("member_auto"):
-                # 组员自动接入服务器（member_auto，#236）绝不向非归属人项目产出挪法建议或 why
+            if priv_h:
+                # 个人私有主机（member_auto 与私人独立机，#236/#479）绝不向非归属人项目产出挪法建议或 why
                 if not ma_owner:
                     continue
                 po = (owner_fn(proj) or "").lower() if owner_fn else ""
@@ -617,9 +618,9 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
     direct_deps: dict[tuple[str, str], set[tuple[str, str]]] = {}
     serial_next: dict[tuple[str, str], set[tuple[str, str]]] = {}
     free_cands: list[tuple[dict, int]] = []
-    has_ma = any(e.get("member_auto") for e in hosts)
+    has_priv = any(is_other_private_host(e, None) for e in hosts)
     owner_fn = acc_fn = None
-    if has_ma:
+    if has_priv:
         from . import users as U
         owner_fn, acc_fn = U.owner_of, U.account
 
@@ -687,9 +688,9 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float) -> list[dic
         return []
 
     def can_use(e: dict, proj: str) -> bool:
-        if not e.get("member_auto"):
+        if not is_other_private_host(e, None):
             return True
-        mo = member_owner(e)
+        mo = member_owner(e) or str(e.get("owner") or "").strip().lower() or None
         if not mo:
             return False
         ma = acc_fn(mo) if acc_fn else None

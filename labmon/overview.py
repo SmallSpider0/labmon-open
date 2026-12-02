@@ -43,7 +43,7 @@ from . import renew as R
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_other_private_host, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
@@ -452,7 +452,10 @@ def _expire(t: float) -> None:
 
 
 def _host_allowed_projects(h: dict) -> set[str] | None:
-    """外部主机或自动接入的组员服务器（#224）归属普通用户时，返回其名下允许下发历史/eta/sched 及放行的项目集合；管理员或无普通归属主返回 None（不限）。"""
+    """个人私有独立主机或自动接入组员服务器（#224/#479）有明确归属人时，返回其允许下发历史/eta/sched 及放行的项目集合：
+    - 归属普通用户：仅限该用户本人名下项目；
+    - 归属管理员：仅限该管理员本人名下与历史无主项目（不包含他人私人项目）；
+    - 无归属人（公共主机）：返回 None（不限）。"""
     owner = h.get("owner")
     if not owner and h.get("member_auto"):
         us = h.get("users") or []
@@ -461,7 +464,8 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
         return None
     acc = U.account(owner)
     if acc and acc.get("role") == "admin":
-        return None
+        want = acc["name"]
+        return {pid for pid in registered() if U.owner_of(pid) in (None, want)}
     want = acc["name"] if acc else owner
     return {pid for pid in registered() if U.owner_of(pid) == want}
 
@@ -1129,6 +1133,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
         in_fleet = bool(c.get("member_auto")) or str(e["id"]) in fids
         pk = host_platform(c, fleet_ids=fids)
+        is_priv = is_other_private_host(c, None)
         if e.get("lan_off"):
             pass
         elif e.get("error"):
@@ -1145,7 +1150,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 hs["down"] = why
                 msg = f"{label} 掉线（{fmt_time(hs['since'], date=False)} 起连不上）：{why}"
                 evs.append({"host": e["id"], "kind": "host_down", "msg": msg})
-                if not in_fleet:                     # 同时在 [[fleet.servers]] 的主机由 fleet.tick 统一给管理员报掉线，不重复发全局通知；普通用户仍走 per_host
+                if not in_fleet and not is_priv:     # 组内服务器由 fleet.tick 统一报给管理员（#486），个人私有主机只走 per_host 给机主本人（#479）
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1153,7 +1158,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
             if step == "up":
                 msg = f"{label} 恢复连接（离线 {round((t - hs['since']) / 60)} 分钟）"
                 evs.append({"host": e["id"], "kind": "host_up", "msg": msg})
-                if not in_fleet:
+                if not in_fleet and not is_priv:
                     out.append(msg)
                 if per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
@@ -1172,13 +1177,16 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 hint = "请在外平台手动续租或提前迁移任务" if pk == "other" else "可在看板主机页点「预备续租」，等这格跑完再续"
                 msg = f"{label} 租期约剩 {(end - t) / 3600:.0f} 小时（{fmt_time(end)} 到期），{hint}"
                 evs.append({"host": e["id"], "kind": "lease", "msg": msg})
-                out.append(msg)
+                if not is_priv:
+                    out.append(msg)
+                elif per_host is not None:
+                    per_host.setdefault(e["id"], []).append(msg)
         miss = {w["name"]: w["why"] for w in ((e.get("status") or {}).get("waiting") or []) if w.get("miss")}
         for n, why in miss.items():               # 声明的本地依赖缺了：任务挡在队首不放行，通知一次
             if n not in hs.setdefault("miss", []):
                 msg = f"{label} 的 {n} {why}"
                 evs.append({"host": e["id"], "kind": "missing", "msg": msg})
-                if not c.get("member_auto"):
+                if not is_priv:
                     out.append(msg)
                 elif per_host is not None:
                     per_host.setdefault(e["id"], []).append(msg)
