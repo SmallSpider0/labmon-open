@@ -554,22 +554,36 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         picked.sort()
         return picked, (start + k) % n
 
+    def fail_unstarted(self, q, job, why, *, now=None):
+        """未开跑任务的失败收尾唯一实现（供 start 启动异常与 deps.gang_doomed / gang_commit 共用）：
+        写 .failed、qlog、failed 事件、0 分钟用量行（rc 为 null），成组任务同步写 gang_end("fail")。"""
+        st, name = q["state"], job["name"]
+        state_ok = os.path.isdir(st)
+        if state_ok:
+            try:
+                open(os.path.join(st, name + ".failed"), "w").close()
+            except OSError:
+                pass
+            self.qlog(q, "失败 %s（%s）" % (name, why))
+        self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
+        j = dict(job, kind="queue", q=q, project=q["project"],
+                 t0=_C.time.time() if now is None else now,
+                 gpus=[], use={}, est=None, excl=None, wait=job.get("wait"), void=None)
+        if job.get("gang"):
+            self.gang_end(j, "fail")
+        with _C.flock(self.p.usage):
+            _C.append_jsonl(self.p.usage, self.usage_rec(j, None, None, False))
+
     def _fail_start(self, q, job, err, *, log_written=False):
         """单条任务启动阶段（写临时脚本 / 打开日志 / Popen）遇 OSError 时的隔离收尾（#508）：
-        不留僵尸 current、不进 running，按普通失败同口径记 .failed / 任务日志 / qlog / failed 事件 / 0 分钟用量行，
+        不留僵尸 current、不进 running，补写任务日志后复用 fail_unstarted 记失败，
         让 worker 进程继续存活并调度同机其他正常任务。"""
-        st, lg, name = q["state"], q["logs"], job["name"]
+        lg, name = q["logs"], job["name"]
         if not log_written:
             try:
                 os.makedirs(lg, exist_ok=True)
                 with open(os.path.join(lg, name + ".log"), "a", encoding="utf-8") as out:
                     out.write("===== %s labmon 启动失败：%s =====\n" % (_C.now_str(), err))
-            except OSError:
-                pass
-        state_ok = os.path.isdir(st)
-        if state_ok:
-            try:
-                open(os.path.join(st, name + ".failed"), "w").close()
             except OSError:
                 pass
         try:
@@ -580,15 +594,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         log = "见 %s/%s.log" % (lg_disp.rstrip("/\\"), name)
         why = "启动失败：%s，%s" % (err, log)
         self.wlog("启动 %s 失败（已记 .failed）：%s" % (name, err))
-        if state_ok:
-            self.qlog(q, "失败 %s（%s）" % (name, why))
-        self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
-        j = dict(job, kind="queue", q=q, project=q["project"], t0=_C.time.time(),
-                 gpus=[], use={}, est=None, excl=None, wait=job.get("wait"), void=None)
-        if job.get("gang"):
-            self.gang_end(j, "fail")
-        with _C.flock(self.p.usage):
-            _C.append_jsonl(self.p.usage, self.usage_rec(j, None, None, False))
+        self.fail_unstarted(q, job, why)
         return None
 
     def start(self, q, job, gpus):
@@ -712,7 +718,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.qlog(q, "开始 %s" % job["name"] + ("（%s）" % "；".join(notes) if notes else ""))
         k = _Q.run_key(q, job["name"])
         self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, q=q, gpus=[c["uuid"] for c in gpus], use={},
-                                      project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")))
+                                      project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
+                                      tmp_scripts=list(tmp_scripts))
         if aff_cores:
             self.cpu_aff[k] = aff_cores
             self._aff_cursor = aff_next
@@ -831,6 +838,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if wj is not None:
             wj.close()
         self._procs.pop(j.get("pid"), None)
+        _OS.cleanup_job_files(j.get("tmp_scripts"))
         name, rc, oom, sq, requeue, failed = j["name"], None, None, None, False, False
         now = _C.time.time()
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)

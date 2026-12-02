@@ -837,7 +837,63 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
                 self.assertEqual(w.running["k1"]["name"], "ok2")
                 self.assertIn("ok2 5678 ", (st / "current").read_text(encoding="utf-8"))
                 self.assertIn(5678, w._win_jobs)
-                w._detach_win_jobs()
+                # 正常启动后临时 .ps1 存在，若被强杀/中止未跑到 PS finally，finish() 必须兜底清理
+                self.assertEqual(len(list(st.glob(".labmon-ps-*.ps1"))), 2)
+                w.finish("k1")
+                self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
+                self.assertEqual(w._win_jobs, {})
+
+    def test_gang_commit_stops_remaining_members_when_first_start_fails(self):
+        """同机双成员成组任务首成员 Popen 抛 OSError 时，阻断次成员放行并复用 fail_unstarted 双双记 .failed。"""
+        k32 = _FakeKernel32()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "powershell",
+                                             "LABMON_HOME": td, "LABMON_LOCAL": os.path.join(td, "loc"),
+                                             "LABMON_NO_WIN": "1"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(W.common, "HOME", td), \
+                mock.patch.object(W.common, "LOCAL", os.path.join(td, "loc")):
+            root = Path(td) / "proj"
+            q1_st, q1_lg = root / "st1", root / "lg1"
+            q2_st, q2_lg = root / "st2", root / "lg2"
+            for d in (q1_st, q1_lg, q2_st, q2_lg):
+                d.mkdir(parents=True)
+            ef = root / "q.env"
+            ef.write_text("", encoding="utf-8")
+            w = W.Worker("winbox")
+            os.makedirs(w.p.dir, exist_ok=True)
+            w.info = {"gpus": [], "cpus": 8, "mem": {"limit": 16.0, "used": 2.0, "anon": 2.0}}
+            q1 = {"key": "k1", "root": str(root), "jobs": "q1.txt", "state": str(q1_st), "logs": str(q1_lg),
+                  "env": str(ef), "project": "demo", "stop": "term"}
+            q2 = {"key": "k2", "root": str(root), "jobs": "q2.txt", "state": str(q2_st), "logs": str(q2_lg),
+                  "env": str(ef), "project": "demo", "stop": "term"}
+            r1 = {"key": "k1", "kind": "queue", "q": q1, "project": "demo", "name": "m1", "cmd": "python m1.py",
+                  "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}, "gang": "g1", "gn": 2}
+            r2 = {"key": "k2", "kind": "queue", "q": q2, "project": "demo", "name": "m2", "cmd": "python m2.py",
+                  "ngpu": 0, "excl": None, "cpus": 1, "est": {"cpus": 1}, "gang": "g1", "gn": 2}
+            w.gctx = {("demo", "g1"): {"now": True, "mem": {("demo", "m1"): {"host": None, "n": 2},
+                                                            ("demo", "m2"): {"host": None, "n": 2}}}}
+            w.gang_hold = {"k1": {"name": "m1", "cards": []}, "k2": {"name": "m2", "cards": []}}
+            waiting = [{"key": "k1", "name": "m1"}, {"key": "k2", "name": "m2"}]
+            popen_calls = []
+
+            def fail_popen(argv, **kw):
+                popen_calls.append(argv)
+                raise FileNotFoundError(206, "文件名或扩展名太长")
+
+            with mock.patch.object(W.core.subprocess, "Popen", side_effect=fail_popen):
+                w.gang_commit([r1, r2], waiting, 1000.0)
+
+            self.assertEqual(len(popen_calls), 1)   # 首成员启动失败后绝不再拉起次成员
+            self.assertEqual(w.running, {})
+            self.assertEqual(w.gang_hold, {})
+            self.assertEqual(waiting, [])
+            self.assertTrue((q1_st / "m1.failed").exists())
+            self.assertTrue((q2_st / "m2.failed").exists())
+            self.assertFalse((q1_st / "current").exists())
+            self.assertFalse((q2_st / "current").exists())
+            self.assertEqual(list(q1_st.glob(".labmon-ps-*.ps1")), [])
+            self.assertEqual(list(q2_st.glob(".labmon-ps-*.ps1")), [])
 
     def test_win_probe_gate_isolation(self):
         """假 PROC 目录且未设 LABMON_WIN_PROBE 时绝不误触宿主 Win32 采集；LABMON_NO_WIN=1 强制关闭。"""
