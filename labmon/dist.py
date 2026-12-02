@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import functools
 import hashlib
 import io
@@ -38,7 +41,8 @@ from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit
 
 from .config import COMMIT_RE, fmt_time
-from .state import load_json, save_json
+from .state import load_json, save_json, write_atomic
+from .worker import osutil
 from .workerctl import DEPLOY_REF
 
 HERE = Path(__file__).resolve().parent
@@ -261,12 +265,31 @@ class Installed(NamedTuple):
     notes: list[str]            # skill 入口的提示（已有的没改、新建了哪个）
 
 
+def _is_win() -> bool:
+    return os.name == "nt" or sys.platform == "win32"
+
+
 def _data_root() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / NAME
+    if os.environ.get("XDG_DATA_HOME"):
+        return Path(os.environ["XDG_DATA_HOME"]) / NAME
+    if _is_win():
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local"))
+        return base / NAME
+    return Path.home() / ".local/share" / NAME
+
+
+def _venv_root(pkg: Path) -> Path | None:
+    """从包目录（HERE）反推所属 versions/<commit> 目录，兼容 POSIX 与 Windows venv 布局。"""
+    p = pkg.resolve()
+    for idx in (2, 3):
+        if len(p.parents) > idx and (p.parents[idx] / "ready").exists():
+            return p.parents[idx]
+    idx = 2 if _is_win() else 3
+    return p.parents[idx] if len(p.parents) > idx else None
 
 
 def skill_entry() -> Path:
-    """skill 的固定入口：软链，指着当前版本里的那份（随命令一起切换）。"""
+    """skill 的固定入口：软链（Windows 无软链权限时为目录副本），指着当前版本里的那份（随命令一起切换）。"""
     return _data_root() / "skills" / SKILL
 
 
@@ -278,16 +301,32 @@ def skill_of(pkg: Path) -> Path:
 def _install_lock(root: Path):
     root.mkdir(parents=True, exist_ok=True)
     with (root / "install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        tok = osutil.lock_file(lock)
+        try:
+            yield
+        finally:
+            osutil.unlock_file(tok)
 
 
 def _swap(link: Path, target: Path) -> None:
     """先建好再改名：别的进程看到的入口要么是旧的、要么是新的。"""
     pending = link.with_name(f".{link.name}.next")
     pending.unlink(missing_ok=True)
-    pending.symlink_to(target)
+    pending.symlink_to(target, target_is_directory=target.is_dir())
     pending.replace(link)
+
+
+def _sync_dir(dst: Path, src: Path) -> None:
+    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为目录复制。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _swap(dst, src)
+    except OSError:
+        if not _is_win():
+            raise
+        if os.path.lexists(dst):
+            _remove_path(dst)
+        shutil.copytree(src, dst)
 
 
 SKILL_STATUS_TEXT = {
@@ -338,6 +377,8 @@ def _entry_state(path: Path, fixed: Path | None) -> dict:
         if not (path / "SKILL.md").is_file():
             return {"path": str(path), "status": "no_skill", "target": str(target)}
         return {"path": str(path), "status": "ok", "target": str(target)}
+    if _is_win() and path.is_dir() and (path / "SKILL.md").is_file():
+        return {"path": str(path), "status": "ok", "target": None}
     return {"path": str(path), "status": "stale_copy", "target": None}
 
 
@@ -399,7 +440,7 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
         return []
     fixed = skill_entry()
     if os.path.lexists(fixed) and not fixed.is_symlink():
-        if not force:
+        if not force and not _is_win():
             return [f"告警：skill 固定入口 {fixed} 已被占用，没有更新；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖，或移开后跑 labmon update"]
         try:
             _remove_path(fixed)
@@ -407,7 +448,7 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
             return [f"skill 固定入口 {fixed} 没能覆盖（{err.strerror or err}）"]
     try:
         fixed.parent.mkdir(parents=True, exist_ok=True)
-        _swap(fixed, src)
+        _sync_dir(fixed, src)
     except OSError as err:
         return [f"skill 固定入口 {fixed} 没能更新（{err.strerror or err}）"]
     entries, notes = _skill_entries(), []
@@ -417,7 +458,7 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
         if e.is_symlink() and not e.exists():          # 断链：默认自动修复
             old_target = e.readlink()
             try:
-                _swap(e, fixed)
+                _sync_dir(e, fixed)
             except OSError as err:
                 notes.append(f"{e} 断链没能修复（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
                 continue
@@ -429,19 +470,15 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
                 notes.append(f"告警：{e} 已有（{now}），没改；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖为随命令行更新的入口")
                 continue
             try:
-                if e.is_symlink():
-                    _swap(e, fixed)
-                else:
-                    _remove_path(e)
-                    e.symlink_to(fixed)
+                _remove_path(e)
+                _sync_dir(e, fixed)
             except OSError as err:
                 notes.append(f"{e} 强制覆盖失败（{err.strerror or err}）")
                 continue
             notes.append(f"已强制覆盖 {e}（原为 {now} → 现指向 {fixed}，随命令行更新）")
         else:
             try:
-                e.parent.mkdir(parents=True, exist_ok=True)
-                e.symlink_to(fixed)
+                _sync_dir(e, fixed)
             except OSError as err:                     # 建不了只提示：命令已切换好，不能因此报成装失败
                 notes.append(f"{e} 建不了（{err.strerror or err}），把 {fixed} 软链到所用客户端的 skills 目录")
                 continue
@@ -458,7 +495,14 @@ def ensure_skill(*, force: bool = False) -> list[str]:
     root = _data_root()
     try:
         with _install_lock(root):
-            if (root / "bin" / NAME).resolve().parent.parent != HERE.resolve().parents[3]:     # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
+            cur = _venv_root(HERE)
+            if cur is None:
+                return []
+            if _is_win():
+                shim = root / "bin" / f"{NAME}.cmd"
+                if not shim.is_file() or str(cur) not in shim.read_text(encoding="utf-8", errors="ignore"):
+                    return []
+            elif (root / "bin" / NAME).resolve().parent.parent != cur:
                 return []
             return _link_skill(skill_of(HERE), force=force)
     except (OSError, IndexError):
@@ -466,7 +510,7 @@ def ensure_skill(*, force: bool = False) -> list[str]:
 
 
 def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -> Installed:
-    """把 wheel 装进独立环境，验证通过后原子切换命令与 skill 的固定入口。"""
+    """把 wheel 装进独立环境，验证通过后原子切换命令与 skill 的固定入口（兼容 POSIX 与 Windows）。"""
     wheel_path = wheel_path.resolve()
     if not wheel_name_ok(wheel_path.name, commit):
         raise Unavailable("安装包文件名或版本不对")
@@ -474,17 +518,18 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
     root = _data_root()
     versions = root / "versions"
     versions.mkdir(parents=True, exist_ok=True)
-    fixed = root / "bin" / NAME
-    short_path = home / ".local/bin" / NAME
+    win = _is_win()
+    fixed = root / "bin" / (f"{NAME}.cmd" if win else NAME)
+    short_path = fixed if win else (home / ".local/bin" / NAME)
     fixed.parent.mkdir(parents=True, exist_ok=True)
     short_path.parent.mkdir(parents=True, exist_ok=True)
     with _install_lock(root):
-        if fixed.exists() and not fixed.is_symlink():
+        if not win and fixed.exists() and not fixed.is_symlink():
             raise Unavailable(f"命令入口 {fixed} 已被占用，请先移开原文件")
         venv = versions / commit
         ready = venv / "ready"
-        python = venv / "bin/python"
-        cmd = venv / "bin" / NAME
+        python = venv / ("Scripts/python.exe" if win else "bin/python")
+        cmd = venv / ("Scripts" if win else "bin") / (f"{NAME}.exe" if win else NAME)
         if not (ready.is_file() and python.is_file() and cmd.is_file()):
             if venv.exists():
                 shutil.rmtree(venv)
@@ -500,15 +545,24 @@ def install_wheel(wheel_path: Path, commit: str, *, force_skill: bool = False) -
             except (OSError, subprocess.SubprocessError, Unavailable):
                 shutil.rmtree(venv, ignore_errors=True)
                 raise
-        prev = _version_dir(fixed, versions)
-        _swap(fixed, cmd)
-        pkg = next(venv.glob(f"lib/python*/site-packages/{NAME}"), None)
+        prev = None
+        if win:
+            if fixed.is_file():
+                m = re.search(r'versions[\\/]([0-9a-f]{40})[\\/]', fixed.read_text(encoding="utf-8", errors="ignore"))
+                prev = m.group(1) if m else None
+            write_atomic(fixed, f'@echo off\r\n"{cmd}" %*\r\n')
+            pkg = venv / "Lib/site-packages" / NAME
+        else:
+            prev = _version_dir(fixed, versions)
+            _swap(fixed, cmd)
+            pkg = next(venv.glob(f"lib/python*/site-packages/{NAME}"), None)
         skill = skill_of(pkg) if pkg and (skill_of(pkg) / "SKILL.md").is_file() else None
         notes = _link_skill(skill, force=force_skill) if skill else []
-        try:
-            short_path.symlink_to(fixed)
-        except FileExistsError:
-            pass
+        if not win:
+            try:
+                short_path.symlink_to(fixed)
+            except FileExistsError:
+                pass
         _prune(versions, {commit, prev, _version_dir(skill_entry(), versions), _version_dir(HERE, versions)})
     return Installed(fixed, short_path, skill, notes)
 
@@ -529,11 +583,14 @@ def hold_version() -> None:
     """看板装的命令行一起来就对自己这版的 ready 加共享锁，持到进程结束（exec 换版本时随 O_CLOEXEC 放掉；__main__.main 调）：
     清旧版本（_prune）跳过有进程在用的，别的会话里退避中的旧 wait 不会被删掉自己那版（#18）。加不上（ready 正被删）就算了。"""
     global _HOLD
-    if _HOLD is not None or not installed():
+    if _HOLD is not None or not installed() or fcntl is None:
+        return
+    vr = _venv_root(HERE)
+    if vr is None:
         return
     try:
-        fh = open(HERE.parents[3] / "ready", "rb")      # HERE = versions/<提交>/lib/pythonX.Y/site-packages/labmon
-    except (OSError, IndexError):
+        fh = open(vr / "ready", "rb")
+    except OSError:
         return
     try:
         fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -556,10 +613,11 @@ def _prune(versions: Path, keep: set) -> None:
             shutil.rmtree(d, ignore_errors=True)
             continue
         with fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
             shutil.rmtree(d, ignore_errors=True)
 
 

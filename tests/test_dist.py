@@ -787,10 +787,59 @@ raise SystemExit(main(["host", "list"]))
         self.assertIn("--ca-file", h.stdout)
         bad = subprocess.run(["bash", str(sh_path), "--unknown-flag"], capture_output=True, text=True)
         self.assertEqual(bad.returncode, 2)
-        # install.ps1 关键跨平台契约核对
+        # install.ps1 关键跨平台契约核对（复用唯一 dist.wheel / dist.install_wheel）
         ps_text = ps_path.read_text(encoding="utf-8")
-        for kw in ("[string]$Url", "[string]$CaFile", "LOCALAPPDATA", ".config/labmon/client.toml", "LABMON_CLIENT", "labmon login"):
+        for kw in ("[string]$Url", "[string]$CaFile", "dist.wheel", "dist.install_wheel", ".config/labmon/client.toml", "LABMON_CLIENT", "labmon login"):
             self.assertIn(kw, ps_text)
+        # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
+        home = self.root / "sh_home"
+        (home / ".claude").mkdir(parents=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update({"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                    "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "PYTHON": sys.executable})
+        env.pop("LABMON_CLIENT", None)
+        res = subprocess.run(
+            ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn(f"labmon {self.commit}", res.stdout)
+        cli = home / ".local/bin/labmon"
+        self.assertTrue(cli.is_symlink())
+        chk = subprocess.run(
+            [str(cli.resolve().parent / "python"), "-Ic",
+             "from labmon import dist; print(dist.installed(), dist.version())"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(chk.stdout.strip(), f"True {self.commit}")
+        self.assertTrue((home / ".claude/skills/lab-experiments/SKILL.md").is_file())
+        conf = home / ".config/labmon/client.toml"
+        self.assertIn('url = "https://192.0.2.10:8443"', conf.read_text(encoding="utf-8"))
+        # 已有证书配置时二次运行增量保留，绝不覆盖
+        conf.write_text('[[servers]]\nurl = "https://192.0.2.10:8443"\ncert = "/tmp/my.crt"\nkey = "/tmp/my.key"\n', encoding="utf-8")
+        subprocess.run(
+            ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/", "--public-url", "https://board.example/pfx/"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        merged = tomllib.loads(conf.read_text(encoding="utf-8"))
+        self.assertEqual(len(merged["servers"]), 2)
+        self.assertEqual(merged["servers"][0]["cert"], "/tmp/my.crt")
+        self.assertEqual(merged["servers"][1]["url"], "https://board.example/pfx")
+        # 模拟 Windows 无 fcntl 环境：labmon.__main__ 可导入且 --version 正常返回 0
+        win_probe = subprocess.run(
+            [sys.executable, "-c",
+             "import builtins, io, contextlib\n"
+             "orig = builtins.__import__\n"
+             "def hook(name, *a, **kw):\n"
+             "    if name == 'fcntl': raise ImportError('no fcntl on win')\n"
+             "    return orig(name, *a, **kw)\n"
+             "builtins.__import__ = hook\n"
+             "import labmon.__main__ as m\n"
+             "buf = io.StringIO()\n"
+             "with contextlib.redirect_stdout(buf): rc = m.main(['--version'])\n"
+             "assert rc == 0 and buf.getvalue().startswith('labmon ')\n"],
+            env={**env, "PYTHONPATH": str(repo_root)}, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(win_probe.returncode, 0)
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
