@@ -382,8 +382,6 @@ function chartHover(svg, e) {
 }
 
 /* ---------- 顶栏与告警 ---------- */
-// 顶栏单机短名（#473）：去掉 h.label 末尾括号备注以缩窄顶栏占位，完整 h.label 保留在悬停 tip 中
-const topHostName = h => (h.label || h.id || "").replace(/\s*[（(][^）)]*[）)]\s*$/, "").trim() || hostShort(h);
 // 范围外但仍有活跃任务的边界主机徽章（#417，顶栏与资源卡共用唯一实现）
 const outOfScopeBadge = h => h.out_of_scope && !h.returned
   ? ` <span class="badge b-warn" ${tip("该主机已不在本项目的可用算力范围内，仅因仍有在跑或排队任务而保留显示；任务结束后自动消失")}>范围外</span>` : "";
@@ -408,7 +406,7 @@ function topline() {
       const ph = pl.filter(l => l.host === h.id);
       return `<span class="nw ${h.ok ? "mut" : ""}" style="${h.ok ? "" : "color:var(--bad)"}" ${tip("交给算力池、还没放到哪台的清单：看板挑一台算力池服务器放过去\n" + (ph.map(l => `${laneName(l, D.hosts)}：${laneState(l)}`).join("\n") || "") + (h.ok ? "" : "\n" + (h.error || "这一轮没读到池里的清单")))}>${esc(h.label || "算力池")}里待放 ${ph.length} 条清单</span>`;
     }
-    const shortName = topHostName(h), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
+    const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;
     if (h.ephemeral) {
       const cv = h.ok ? cpuView(h) : null, up = ephemeralUptime(h, NOW), st = ephemeralState(h), rt = ephemeralRateHtml(h, "mut sm");

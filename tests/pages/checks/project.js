@@ -766,7 +766,7 @@ module.exports = function register(ctx) {
     has(tips(top), "共有算力池：pool-alpha（7 台在线）", "聚合悬停含池摘要");
     has(tips(top), "node-1：在线", "聚合悬停含完整主机清单");
     has(tips(top), "node-6：在线", "聚合悬停含完整主机清单");
-    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("node-brw"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("pool-alpha · 7台");
+    const idxOff = top.indexOf("node-off"), idxBrw = top.indexOf("借 PEER"), idxThr = top.indexOf("node-7"), idxAgg = top.indexOf("pool-alpha · 7台");
     ok(idxOff > 0 && idxBrw > 0 && idxThr > 0 && idxAgg > 0, "离线、借用、限流告警与聚合胶囊都应出现");
     ok(idxOff < idxAgg && idxBrw < idxAgg && idxThr < idxAgg, "离线、借用与限流告警主机应排在聚合胶囊之前");
 
@@ -934,7 +934,8 @@ module.exports = function register(ctx) {
     has(tips(top), "共有算力池：共有池A（2 台在线）", "折叠药丸悬停应含逐台在线摘要");
     has(tips(top), "pool-1（A100 节点）：在线", "折叠药丸悬停应含完整主机名");
     ok(!top.includes("pool-1（A100 节点）</span>"), "折叠后的同池正常主机不应再单列在顶栏");
-    ok(top.indexOf("pool-3") < top.indexOf("共有池A · 2台") && top.indexOf("brw-1") < top.indexOf("共有池A · 2台"), "离线与借用主机应前置在折叠药丸之前");
+    ok(top.indexOf("pool-3") < top.indexOf("共有池A · 2台") && top.indexOf("借 PEER") < top.indexOf("共有池A · 2台"), "离线与借用主机应前置在折叠药丸之前，且借用主机顶栏统一用 hostShort 的「借 PEER」");
+    has(tips(top), "brw-1（借自 PEER）", "借用主机完整 h.label 仍保留在悬停 tip 中");
     // 2. 顶栏单机用短名去掉括号备注，完整 h.label 放 tip，资源卡仍显示完整 h.label
     has(top, "> 34</span>", "顶栏单机应去掉括号内长备注");
     ok(!top.includes("RTX 3090 原生 Win</span>"), "顶栏正文不应出现括号备注");
