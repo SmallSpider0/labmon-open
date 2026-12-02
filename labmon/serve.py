@@ -579,7 +579,7 @@ class Fleet:
             log("组内服务器：" + m)
 
 
-def proj_events(proj: Project, days: int = 30) -> dict:
+def proj_events(proj: Project, days: int | float = 30) -> dict:
     """项目页时间线要的主机事件（30 天）、同机别的项目的占用（occupancy，已跑的、在跑的与推演的排队，含 GPU 与纯 CPU 任务，#244）与配色（本项目的存储在项目快照的 storage，#53）：
     主机按项目快照里的主机（monitor.toml 写的加上登记所在的，collect.lanes_cfg；他人 member_auto 主机不带入实时占用）。同机别的项目的事件（它的任务作废、被挤掉，对它的暂停、优先）不给：会画进本项目的事件带、被当成本项目空档的原因；
     它们占卡与纯 CPU 任务的情况画在“同机别的项目”一行。本项目的项目级暂停、优先（所有主机的，记录里没有 host）并进每台主机的事件，暂停区间照画（#96）。"""
@@ -1558,7 +1558,16 @@ class Handler(BaseHTTPRequestHandler):
             f = proj.out / "snapshot.json"
             return self._send(200, f.read_bytes(), "application/json", cache="private, no-cache", etag=True) if f.exists() else self._send(503, "{}", "application/json")
         if rest == "events.json":
-            ev = proj_events(proj)
+            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            days: int | float = 30
+            if "days" in q:
+                try:
+                    d = float(q["days"])
+                    if math.isfinite(d):
+                        days = max(1, min(30, d))
+                except (ValueError, TypeError):
+                    pass
+            ev = proj_events(proj, days=days)
             if who.role == "admin":
                 own_projs = U.admin_projects(who)
                 see = U.visible(who)

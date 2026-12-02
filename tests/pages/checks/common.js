@@ -370,7 +370,7 @@ module.exports = function register(ctx) {
     ok(run(P, "DONE"), "events.json 连不上时 loadEvents 在等重试，首次渲染被挡住");
     run(P, `SF = []; EVJ = ${JSON.stringify(JSON.stringify(EVN))}; fetch = u => { SF.push(u); return Promise.resolve({ok: true, json: () => Promise.resolve(u.startsWith("events") ? JSON.parse(EVJ) : JSON.parse(JSON.stringify(D)))}); }`);
     await run(P, "poll()");
-    ok(run(P, "SF.includes('events.json')") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
+    ok(run(P, "SF.some(u => u.startsWith('events.json?days='))") && run(P, "EVOK"), "快照没变时下一轮没补取事件：" + run(P, "JSON.stringify(SF)"));
   });
 
   t("common", "etagFetch / etagClear / visPoll 只在 common.js 定义一次（#460）", () => {
