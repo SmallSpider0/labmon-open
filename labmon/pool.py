@@ -777,44 +777,59 @@ def pool_activity(pid: str, *, snap: dict | None = None, pool_map: dict[str, dic
 
 
 def _host_busy_why(hid: str, snap: dict | None) -> str:
-    """检查常驻主机 hid 当前是否有在跑/排队任务或未完成登记队列（manage_data 与 demote_fleet_server 共用，#434）。"""
+    """检查常驻主机 hid 当前是否有在跑/排队任务、未完成登记队列，或状态/队列无法核实（manage_data 与 demote_fleet_server 共用，#434）。"""
     if not isinstance(snap, dict):
-        return ""
+        return "无法读取主机任务状态"
     e = next((x for x in (snap.get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == hid and not x.get("ephemeral")), None)
-    st = (e or {}).get("status") or {}
-    running = [j for j in (st.get("running") or []) if isinstance(j, dict)]
-    waiting = [w for w in (st.get("waiting") or []) if isinstance(w, dict)]
-    if running or waiting:
-        parts = []
-        if running:
-            parts.append(f"{len(running)} 个在跑")
-        if waiting:
-            parts.append(f"{len(waiting)} 个排队")
-        return f"主机上仍有 {' / '.join(parts)} 任务"
+    if e is not None:
+        if e.get("error") or e.get("stale") or not isinstance(e.get("status"), dict):
+            return "无法读取主机任务状态（离线或采集失败）"
+        st = e["status"]
+        running = [j for j in (st.get("running") or []) if isinstance(j, dict)]
+        waiting = [w for w in (st.get("waiting") or []) if isinstance(w, dict)]
+        if running or waiting:
+            parts = []
+            if running:
+                parts.append(f"{len(running)} 个在跑")
+            if waiting:
+                parts.append(f"{len(waiting)} 个排队")
+            return f"主机上仍有 {' / '.join(parts)} 任务"
     for x in snap.get("regs") or []:
         if not isinstance(x, dict) or str(x.get("host") or "") != hid:
             continue
-        active_qs = [q for q in (x.get("queues") or []) if isinstance(q, dict) and not q.get("empty") and not q.get("sleeping")]
+        if x.get("queues") is None or x.get("stale"):
+            return "无法读取主机登记队列状态"
+        active_qs = [q for q in x["queues"] if isinstance(q, dict) and not q.get("empty") and not q.get("sleeping")]
         if active_qs:
             return f"主机上仍有 {len(active_qs)} 条未完成登记队列"
     return ""
 
 
-def _fleet_host_label(s: dict) -> str:
-    """组内服务器登记为常驻主机时的默认显示名（与 config.member_host 同口径）。"""
-    sid = str(s["id"])
-    node = str(s.get("ssh") or "").rsplit(".", 1)[-1] or sid
-    lbl = str(s.get("label") or "").strip()
-    holder = str(s.get("holder") or "").strip()
-    return lbl if lbl and lbl != holder else (f"{node}（{holder}）" if holder else node)
+def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn=None) -> str:
+    """在受限 member_auto 与常驻 [[hosts]] 之间切换权限模式时，停止旧模式 worker（写 auto:<reason>，不中断在跑任务），
+    交由下一轮 overview.relaunch 按新权限模式自动重新拉起（#434）。"""
+    from . import lan as L
+    from . import workerctl as W
+    if stop_fn is None and not L.check()["ok"]:
+        return "（当前不在内网，未切换远端旧 worker 进程，待回到内网后由看板自动切换）"
+    try:
+        rc, out = stop_fn(h, reason) if stop_fn is not None else W.stop_managed_worker(h, reason)
+        if rc == 0:
+            return "（已平滑停止旧权限模式 worker，下一轮采集将按新模式自动拉起，不中断在跑任务）"
+        tail = ((out or "").strip().splitlines() or [f"退出码 {rc}"])[-1][:120]
+        return f"（切换旧 worker 进程未完成：{tail}）"
+    except (CF.ConfigError, OSError) as x:
+        return f"（切换旧 worker 进程未完成：{x}）"
 
 
-def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | None = None) -> dict:
+def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | None = None, stop_fn=None) -> dict:
     """将 [[fleet.servers]] 中在线、未借用、尚未登记为 [[hosts]] 的组内服务器一键登记为常驻主机（#434，POST /api/fleet/promote 唯一实现）：
     - 严格过 lease.need 与 HOSTS_LOCK；
     - 要求显式 confirmed=True（遵守组内他人服务器“已说好”规则）；
-    - 自动继承模板/_guest_tpl → [fleet] → [[fleet.servers]] 的 python/data_root/worker_home/ka_bin/shared/lease_days 及 ssh/port/label，
+    - 自动继承模板/_guest_tpl → [fleet] → [[fleet.servers]] 的 python/data_root/worker_home/ka_bin/shared/lease_days 及 ssh/port/label（复用 config.fleet_host_label），
       沿用组内 known_hosts，设 worker="auto"、share="pool"；
+    - 若目标原为普通持有人自动接入的受限 worker（member_restrict=True），同步平滑停止旧受限 worker（auto:promote，不中断在跑任务），
+      由下一轮 relaunch 按常驻无受限模式自动拉起，避免旧 LABMON_RESTRICT_PROJECTS=1 进程因不再下发 allowed_projects 而停摆；
     - 复用 config.add_host(..., allow_fleet_id=True) 原子落盘并记 config 审计事件，清理 sent/relaunch 缓存。"""
     LS.need("将组内服务器登记为常驻主机")
     sid = str(sid or "").strip()
@@ -824,6 +839,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         raise CF.ConfigError("将组内服务器登记为常驻主机前，须先确认已与持有人说好（confirmed=true）")
     from . import fleet as F
     from . import overview as O
+    old_restricted_h = None
     with CF.HOSTS_LOCK:
         hf = CF.hosts_file()
         if not hf.exists():
@@ -845,6 +861,10 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
             raise CF.ConfigError(f"{sid} 已登记在常驻主机 [[hosts]] 中")
         if not s.get("ssh"):
             raise CF.ConfigError(f"组内服务器 {sid} 缺少 ssh 地址")
+        if ms.get("on") and ms.get("account"):
+            mh = CF.member_host(s, raw_hosts, ms["account"], fcfg)
+            if mh.get("member_restrict"):
+                old_restricted_h = mh
         tpl = CF._guest_tpl(raw_hosts)
         entry: dict = {}
         inherit_keys = ("python", "data_root", "worker_home", "ka_bin", "shared", "lease_days")
@@ -861,7 +881,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
                 entry["ka_bin"] = src["ka"]
         entry.update({
             "id": sid,
-            "label": _fleet_host_label(s),
+            "label": CF.fleet_host_label(s),
             "ssh": str(s["ssh"]),
             "port": int(s.get("port") or CF.PORT),
             "known_hosts": str(F.state_file("known_hosts")),
@@ -875,37 +895,47 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         who_tag = f"（持有人 {holder}）" if holder else ""
         why = f"{by} 将组内服务器 {sid}{who_tag} 登记为常驻主机（share=pool，已与持有人确认）"
         CF.add_host(entry, why, allow_fleet_id=True)
+    switch_note = ""
+    if old_restricted_h is not None:
+        snap_cur = snapshot() if snap is None else snap
+        snap_e = next((x for x in ((snap_cur or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
+        if snap_e is None or snap_e.get("worker_up", True):
+            switch_note = _stop_worker_for_mode_switch(old_restricted_h, "promote", stop_fn=stop_fn)
     O.clear_sent(sid)
     O.clear_relaunch(sid)
     return {
         "id": sid,
-        "msg": f"已将组内服务器 {sid} 登记为常驻主机（share=pool），可在算力池中勾选入池",
+        "msg": f"已将组内服务器 {sid} 登记为常驻主机（share=pool），可在算力池中勾选入池{switch_note}",
         "host": entry,
     }
 
 
-def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None) -> dict:
+def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=None) -> dict:
     """将源自 [[fleet.servers]]、已不在任何共有算力池且无活跃任务的常驻 [[hosts]] 一键撤回（#434，POST /api/fleet/demote 唯一实现）：
     - 严格过 lease.need 与 HOSTS_LOCK；
-    - 校验目标同时属于 [[fleet.servers]] 与 [[hosts]]、不在任何共有算力池中、且无在跑/排队任务或未完成队列；
-    - 复用 config.remove_host 原子移除并记 config 审计事件，清理 sent/relaunch 缓存。"""
+    - 校验目标同时属于 [[fleet.servers]] 与 [[hosts]]、不在任何共有算力池中、且无在跑/排队任务或未完成队列（状态/队列不可读时拒撤回）；
+    - 复用 config.remove_host 原子移除并记 config 审计事件；若撤回后回落为普通持有人受限 member_auto，平滑停止旧常驻 worker 以切换回受限模式，清理 sent/relaunch 缓存。"""
     LS.need("撤回组内服务器的常驻主机登记")
     sid = str(sid or "").strip()
     if not sid:
         raise CF.ConfigError("服务器 id 不能为空")
+    from . import fleet as F
     from . import overview as O
     snap = snapshot() if snap is None else snap
+    switch_h = None
     with CF.HOSTS_LOCK:
         hf = CF.hosts_file()
         if not hf.exists():
             raise CF.ConfigError("主机清单不存在")
         raw = CF._read_toml(hf)
         raw_hosts = [dict(h) for h in raw.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
-        servers = [dict(s) for s in (raw.get("fleet") or {}).get("servers") or [] if isinstance(s, dict) and s.get("id")]
+        fcfg = raw.get("fleet") or {}
+        servers = [dict(s) for s in fcfg.get("servers") or [] if isinstance(s, dict) and s.get("id")]
         s = next((x for x in servers if str(x["id"]) == sid), None)
         if not s:
             raise CF.ConfigError(f"{sid} 不是源自组内服务器，不能在此撤回常驻登记")
-        if not any(str(h["id"]) == sid for h in raw_hosts):
+        old_h = next((h for h in raw_hosts if str(h["id"]) == sid), None)
+        if old_h is None:
             raise CF.ConfigError(f"{sid} 当前未登记在常驻主机 [[hosts]] 中")
         try:
             pm = CF.pools(raw)
@@ -920,16 +950,27 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None) -> dict:
                 raise CF.ConfigError(f"{sid} 仍在算力池「{pcfg['label']}」中，请先将其移出算力池后再撤回常驻登记")
         busy_why = _host_busy_why(sid, snap)
         if busy_why:
-            raise CF.ConfigError(f"{sid} 暂不可撤回常驻登记：{busy_why}，请等任务结束或迁走后再试")
+            raise CF.ConfigError(f"{sid} 暂不可撤回常驻登记：{busy_why}，请等任务结束或恢复核实后再试")
+        rem_hosts = [h for h in raw_hosts if str(h["id"]) != sid]
+        ms_after = CF.member_manage_state(s, rem_hosts, off=F.off_servers())
+        if ms_after.get("on") and ms_after.get("account"):
+            mh = CF.member_host(s, rem_hosts, ms_after["account"], fcfg)
+            if mh.get("member_restrict"):
+                switch_h = old_h
         holder = str(s.get("holder") or "").strip()
         who_tag = f"（持有人 {holder}）" if holder else ""
         why = f"{by} 撤回组内服务器 {sid}{who_tag} 的常驻主机登记"
         CF.remove_host(sid, why)
+    switch_note = ""
+    if switch_h is not None:
+        snap_e = next((x for x in ((snap or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
+        if snap_e is not None and snap_e.get("worker_up"):
+            switch_note = _stop_worker_for_mode_switch(switch_h, "demote", stop_fn=stop_fn)
     O.clear_sent(sid)
     O.clear_relaunch(sid)
     return {
         "id": sid,
-        "msg": f"已撤回 {sid} 的常驻主机登记（恢复按组内服务器管理）",
+        "msg": f"已撤回 {sid} 的常驻主机登记（恢复按组内服务器管理）{switch_note}",
     }
 
 

@@ -558,6 +558,14 @@ def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None
             "why": why}
 
 
+def fleet_host_label(s: dict) -> str:
+    """组内服务器作为受管/常驻主机时的显示名唯一实现（member_host 与 pool.promote_fleet_server 共用，#434）。"""
+    node = str(s.get("ssh") or "").rsplit(".", 1)[-1] or str(s["id"])
+    lbl = str(s.get("label") or "").strip()
+    holder = str(s.get("holder") or "").strip()
+    return lbl if lbl and lbl != holder else (f"{node}（{holder}）" if holder else node)
+
+
 def member_host(s: dict, hosts: list[dict], acct: str, fleet_cfg: dict | None = None) -> dict:
     """已开账号的组员名下 [[fleet.servers]] 自动接入本人调度时的受管主机条目（#224/#236）：
     复用模板或 [fleet] 的 SSH/python/data_root/worker_home/shared/mounts/checks，不继承 ka_bin（不碰用户自开保活），
@@ -573,10 +581,8 @@ def member_host(s: dict, hosts: list[dict], acct: str, fleet_cfg: dict | None = 
             base[k] = fcfg[k]
         if s.get(k):
             base[k] = s[k]
-    node = str(s.get("ssh", "")).rsplit(".", 1)[-1] or str(s["id"])
-    lbl = str(s.get("label") or "").strip()
     holder = str(s.get("holder") or "")
-    label = lbl if lbl and lbl != holder else f"{node}（{holder}）" if holder else node
+    label = fleet_host_label(s)
     acc = _account(acct)
     out = {**base,
            "id": str(s["id"]), "label": label, "ssh": s.get("ssh"), "port": s.get("port", PORT),
@@ -619,10 +625,12 @@ def user_hosts() -> list[dict]:
         from .users import people_of
         links, off = people_of(), off_servers()
         for s in servers:
+            ms = member_manage_state(s, hosts, links=links, off=off)
+            if ms.get("hosted"):
+                continue
             if s.get("borrow_since") and not s.get("borrow_returned"):
                 extra.append(guest_host(s, hosts))
                 continue
-            ms = member_manage_state(s, hosts, links=links, off=off)
             if ms["on"] and ms["account"]:
                 extra.append(member_host(s, hosts, ms["account"], fleet_raw))
             elif s.get("borrow_since"):

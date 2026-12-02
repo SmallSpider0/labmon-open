@@ -1509,6 +1509,56 @@ ka_bin = "/data/lab/ka/bin"
             self.assertTrue(any("登记为常驻主机" in m for m in msgs), msgs)
             self.assertTrue(any("撤回组内服务器" in m for m in msgs), msgs)
 
+    def test_promote_demote_codex_fixes(self):
+        """#434 审查回归：受限 worker 权限模式切换、唯一显示名复用、常驻机禁止个人借用、状态不可读拒撤回。"""
+        from labmon import borrow as B
+        from labmon import fleet as F
+
+        # 1. 受限 member_auto（fsrv1，持有人 AA 对应普通用户 alice）promote/demote 均平滑停止旧模式 worker
+        stopped: list[tuple[str, str, bool]] = []
+
+        def fake_stop(h, reason):
+            stopped.append((h["id"], reason, bool(h.get("member_restrict"))))
+            return 0, ""
+
+        with mock.patch.object(LS, "primary", return_value=True), \
+             mock.patch.object(F, "off_servers", return_value={}):
+            # 验证 config.fleet_host_label 与 member_host 同口径（含持有人前后空白）
+            s_ws = {"id": "fsrv_ws", "ssh": "root@10.0.0.99", "holder": " AA ", "label": " AA "}
+            self.assertEqual(CF.fleet_host_label(s_ws), "99（AA）")
+            self.assertEqual(CF.member_host(s_ws, [], "alice")["label"], CF.fleet_host_label(s_ws))
+
+            snap_up = {"hosts": [{"id": "fsrv1", "worker_up": True, "status": {"running": [], "waiting": []}}], "regs": []}
+            res_p = P.promote_fleet_server("fsrv1", confirmed=True, by="boss", snap=snap_up, stop_fn=fake_stop)
+            self.assertEqual(res_p["id"], "fsrv1")
+            self.assertEqual(stopped, [("fsrv1", "promote", True)])
+
+            # 2. 已登记常驻的服务器禁止再进入个人借用流程
+            with self.assertRaises(CF.ConfigError) as cm:
+                B.begin("fsrv1", account="boss")
+            self.assertIn("已登记为常驻主机", str(cm.exception))
+
+            # 3. 无法读取任务状态（error / status=None / stale）或队列未知（queues=None / stale）一律拒撤回
+            bad_snaps = [
+                {"hosts": [{"id": "fsrv1", "error": "ssh timeout", "status": None}], "regs": []},
+                {"hosts": [{"id": "fsrv1", "status": None}], "regs": []},
+                {"hosts": [{"id": "fsrv1", "stale": True, "status": {"running": [], "waiting": []}}], "regs": []},
+                {"hosts": [{"id": "fsrv1", "status": {"running": [], "waiting": []}}], "regs": [{"host": "fsrv1", "queues": None, "stale": True}]},
+            ]
+            for bs in bad_snaps:
+                data = P.manage_data(bs)
+                hf = next(h for h in data["hosts"] if h["id"] == "fsrv1")
+                self.assertFalse(hf["can_demote"], f"不可读状态应禁止撤回：{bs}")
+                self.assertIn("无法读取", hf["demote_why"])
+                with self.assertRaises(CF.ConfigError):
+                    P.demote_fleet_server("fsrv1", by="boss", snap=bs, stop_fn=fake_stop)
+
+            # 4. 恢复正常空闲快照后允许撤回，并平滑停止旧常驻 worker 以切换回受限 member_auto
+            stopped.clear()
+            res_d = P.demote_fleet_server("fsrv1", by="boss", snap=snap_up, stop_fn=fake_stop)
+            self.assertEqual(res_d["id"], "fsrv1")
+            self.assertEqual(stopped, [("fsrv1", "demote", False)])
+
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
         """Codex P2-1：池仍有待放或已落机清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
