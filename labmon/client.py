@@ -540,17 +540,18 @@ def _is_public_url(url: str) -> bool:
     return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or any(ip in net for net in _PRIVATE_NETS))
 
 
-def urls(pid: str) -> list[str]:
-    """labmon url：看板上这个项目的链接，每个入口一个（client.toml 的顺序）。"""
-    return [f"{s['url']}/p/{pid}/" for s in servers()]
+def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:
+    """看板入口链接的唯一生成实现（每个入口一个，按 client.toml 顺序）：传入 pid 返回项目页链接，省略则返回看板根地址。"""
+    items = servers() if srvs is None else srvs
+    return [f"{s['url']}/p/{pid}/" for s in items] if pid else [f"{s['url']}/" for s in items]
 
 
 def url_info(pid: str | None = None) -> dict:
-    """labmon url [project] 的完整入口信息（#435）：本地入口链接 + 服务端下发的推模式边缘入口与主备 LABMON_URL。
+    """labmon url [project] 的完整入口信息（#435）：复用 urls() 生成本地入口链接，再合并服务端下发的推模式边缘入口与主备 LABMON_URL。
     若本机有令牌，以短超时（patience=0）拉取 GET /api/me 读取 ephemeral_urls；连不上或未登录时静默降级为 []，保持离线可用。
     labmon_url 按「ephemeral_urls 在前、本地公网 HTTPS 入口根地址在后」保序去重拼接。"""
     srvs = servers()
-    page_urls = [f"{s['url']}/p/{pid}/" for s in srvs] if pid else [f"{s['url']}/" for s in srvs]
+    page_urls = urls(pid, srvs=srvs)
     ephemeral: list[str] = []
     if token():
         try:

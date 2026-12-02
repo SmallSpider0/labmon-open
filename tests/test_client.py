@@ -287,6 +287,7 @@ class CallTest(_Base):
         (self.d / "admin.token").write_text("adm\n")
         self.assertEqual((client.token(), client.token(admin=True)), ("proj", "adm"))
         self.assertEqual(client.urls("p1"), ["http://127.0.0.1:1/p/p1/"])
+        self.assertEqual(client.urls(), ["http://127.0.0.1:1/"])
 
 
 class SessionIdTest(unittest.TestCase):
