@@ -116,13 +116,13 @@ def raise_add_conflict(out: str) -> None:
         raise QueueError(409, msg)
 
 
-def pool_for_target(hid: str) -> dict | None:
+def pool_for_target(hid: str, *, who=None) -> dict | None:
     """返回主机或池入口所属的共有池配置 dict；不属于共有池返回 None。"""
     if not hid:
         return None
     try:
         if WP.is_pool_id(hid) or str(hid).startswith("pool:"):
-            return CF.resolve_pool(str(hid))
+            return CF.resolve_pool(str(hid), who=who)
         return CF.host_pool(str(hid))
     except CF.ConfigError:
         return None
@@ -139,8 +139,14 @@ def _host_cfg_for(hid: str | None) -> dict | None:
 
 def _expand_user_prefix(tmpl: str, who: U.Ident) -> str:
     person, _ = U.person_of(who.name)
-    if "{user}" in tmpl or "{person}" in tmpl:
-        return tmpl.replace("{user}", who.name).replace("{person}", person or who.name)
+    if any(tok in tmpl for tok in ("{user}", "{user_lower}", "{person}", "{disk_dir}")):
+        out = (tmpl.replace("{user}", who.name)
+               .replace("{user_lower}", who.name.lower())
+               .replace("{person}", person or who.name))
+        if "{disk_dir}" in out:
+            from . import disk as DK
+            out = out.replace("{disk_dir}", DK.person_disk_dir(who.name, person))
+        return out
     return WP.list_path(tmpl, who.name)
 
 
@@ -628,10 +634,18 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         raise QueueError(400, f"清单文件 jobs 路径无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
-    pcfg = pool_for_target(hid)
     want_pool_entry = WP.is_pool_id(hid) or str(hid).startswith("pool:")
-    if want_pool_entry and pcfg is None:
-        raise QueueError(404, f"未配置算力池 {hid}")
+    if want_pool_entry:
+        try:
+            pcfg = CF.resolve_pool(str(hid), who=who)
+        except CF.ConfigError as e:
+            raise QueueError(400, str(e)) from e
+        if pcfg is None:
+            if who is not None and who.role != "admin":
+                raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
+            raise QueueError(404, f"未配置算力池 {hid}")
+    else:
+        pcfg = pool_for_target(hid, who=who)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
             try:
@@ -699,7 +713,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
-    eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else None)
+    eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else None)
     check_user_root_fence(who, nr, eff_pool, hid=chosen["host"])
     return chosen
 
@@ -821,7 +835,7 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
     """经 workerctl 共用长连接（SSH 主机）或白名单结构化控制指令（Agent 主机，#402）执行远端受控队列原子操作。"""
     run = ssh_fn or W.ssh
     try:
-        cands = W.via_candidates(hid, home)
+        cands = W.via_candidates(hid, home, fallback_peers=True)
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
     payload = json.dumps(spec, ensure_ascii=False)
@@ -1443,10 +1457,18 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
             raise QueueError(400, f"清单文件 jobs 无效：{jobs}")
 
     snap = snapshot() if snap is None else snap
-    pcfg = pool_for_target(host) if host else None
     want_pool = bool(host and (WP.is_pool_id(host) or str(host).startswith("pool:")))
-    if want_pool and pcfg is None:
-        raise QueueError(404, f"未配置算力池 {host}")
+    if want_pool:
+        try:
+            pcfg = CF.resolve_pool(str(host), who=who)
+        except CF.ConfigError as e:
+            raise QueueError(400, str(e)) from e
+        if pcfg is None:
+            if who is not None and who.role != "admin":
+                raise QueueError(403, f"你没有使用算力池 {host} 的权限或尚未配置可用算力池")
+            raise QueueError(404, f"未配置算力池 {host}")
+    else:
+        pcfg = pool_for_target(host, who=who) if host else None
     if who is not None and host and not want_pool:
         if who.role == "admin":
             try:
@@ -1804,7 +1826,14 @@ def parse_queue_target(spec: str) -> tuple[str, str]:
         if len(parts) == 3 and parts[1] and parts[2]:
             return f"pool:{parts[1]}", parts[2]
         if len(parts) == 2 and parts[1]:
-            return "pool", parts[1]
+            p1 = parts[1].strip()
+            try:
+                pm = CF.pools()
+            except CF.ConfigError:
+                pm = {}
+            if p1 in pm or (".txt" not in p1 and "/" not in p1):
+                raise ValueError(f"目标缺少清单文件名：{spec}（命名池应写为 pool:<id>:<清单文件名>，如 {spec}:jobs.txt）")
+            return "pool", p1
         raise ValueError(f"目标格式不对：{spec}（应为 <主机|pool|pool:<id>>:<清单文件名>）")
     host, sep, jobs = s.partition(":")
     if not sep or not host.strip() or not jobs.strip():
@@ -1857,7 +1886,10 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
             raise QueueError(400, str(e)) from e
         if who is not None and who.role != "admin":
             if WP.is_pool_id(sh) or sh.startswith("pool:"):
-                pcfg = pool_for_target(sh)
+                try:
+                    pcfg = CF.resolve_pool(sh, who=who)
+                except CF.ConfigError as e:
+                    raise QueueError(400, str(e)) from e
                 if pcfg is None or not PO.member(who, pcfg["id"]):
                     raise QueueError(403, f"你没有使用源算力池 {sh} 的权限")
             elif not U.may_host(who, sh):
@@ -1913,7 +1945,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         dirs = "、".join(sorted({m["root"] for m in uniq.values()}))
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))
-    eff_pool = pool_for_target(f"pool:{chosen['pool']}") if chosen["pool"] else pool_for_target(chosen["host"])
+    eff_pool = pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else pool_for_target(chosen["host"], who=who)
     check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"])
     return chosen
 
@@ -1947,10 +1979,12 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     allow_outside = False
     if want_pool:
         try:
-            pcfg = CF.resolve_pool(hid)
+            pcfg = CF.resolve_pool(hid, who=who)
         except CF.ConfigError as e:
             raise QueueError(400, str(e)) from e
         if pcfg is None:
+            if who is not None and who.role != "admin":
+                raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
             raise QueueError(404, f"未配置算力池 {hid}")
         if not pcfg.get("active_hosts"):
             raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
@@ -1979,7 +2013,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         target_hid = str(hc["id"])
         target_home = hc.get("worker_home")
         standalone = CF.is_standalone(hc)
-        eff_pool = pool_for_target(target_hid)
+        eff_pool = pool_for_target(target_hid, who=who)
         if standalone and hc.get("data_root"):
             host_data_root = str(hc["data_root"])
             allow_outside = bool(hc.get("allow_outside_root"))
@@ -2015,7 +2049,29 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         if len(cand_roots) == 1:
             eff_root = next(iter(cand_roots))
         else:
-            hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）" if cand_roots else ""
+            if cand_roots:
+                hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）"
+            else:
+                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+                if u_pref:
+                    base = u_pref.rstrip("/")
+                    pbase = base if base.endswith("/projects") else f"{base}/projects"
+                    sample_root = f"{pbase}/{project}"
+                else:
+                    dr = None
+                    if not want_pool and hc and hc.get("data_root"):
+                        dr = str(hc["data_root"])
+                    elif want_pool and eff_pool:
+                        act_map = {str(h["id"]): h for h in CF.active_hosts()}
+                        for ph in eff_pool.get("active_hosts") or []:
+                            if ph in act_map and act_map[ph].get("data_root"):
+                                dr = str(act_map[ph]["data_root"])
+                                break
+                    sample_root = f"{dr.rstrip('/')}/projects/{project}" if dr else None
+                hint = (
+                    f"（例如 --root {sample_root}；尚未建目录可先运行：labmon project init {target_hid} {project}）"
+                    if sample_root else f"（尚未建目录可先运行：labmon project init {target_hid} {project}）"
+                )
             raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
@@ -2151,10 +2207,12 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     pcfg: dict | None = None
     if want_pool:
         try:
-            pcfg = CF.resolve_pool(hid)
+            pcfg = CF.resolve_pool(hid, who=who)
         except CF.ConfigError as e:
             raise QueueError(400, str(e)) from e
         if pcfg is None:
+            if who is not None and who.role != "admin":
+                raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
             raise QueueError(404, f"未配置算力池 {hid}")
         target_hosts = [str(x) for x in (pcfg.get("active_hosts") or [])]
         if not target_hosts:
@@ -2226,7 +2284,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")
 
     if chosen["root"]:
-        eff_pool = pcfg or pool_for_target(th)
+        eff_pool = pcfg or pool_for_target(th, who=who)
         check_user_root_fence(who, chosen["root"], eff_pool, hid=th)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
