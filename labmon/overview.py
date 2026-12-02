@@ -959,40 +959,58 @@ WAIT_WINDOW_S = 86400
 
 
 def _sched_person_weights(hosts: list[dict], pool_map: dict[str, dict] | None, fcfg: dict | None,
-                          sh_pw: dict | None) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
-    """计算调度卡展示用的人员权重（#455）：返回 (全局默认 {pk: pw}, 按池 {pool_id: {pk: pw}})。
+                          sh_pw: dict | None) -> dict[str, float]:
+    """计算全局调度卡展示用的一致人员权重 {pk: pw}（#455）：
     优先读取 hosts.toml 的 [pools.*].member_weights（保存后立即所见即所得）；
-    同一人在单池设权时直接取该权重，跨多池且存在不同权重时按各池在线 GPU 数（无在线按主机数）加权折算；
-    未配任何算力池权重时回退 worker 上报的 share.person_weight（兼容单测夹具）。"""
+    同一人员在全局调度卡所有项目中统一使用其跨所属算力池按在线 GPU 数（无在线按主机数）加权折算的唯一权重
+    （所属池未显式设权时该池按默认 1.0 参与折算），保证分子/分母与 users.view 的 people_w 严格一致且与项目顺序无关；
+    全站未配任何算力池权重时回退 worker 上报的 share.person_weight（兼容单测夹具）。"""
     if pool_map is None:
         try:
             pool_map = pools()
         except ConfigError:
             pool_map = {}
     by_pool: dict[str, dict[str, float]] = {}
+    mem_by_pool: dict[str, set[str]] = {}
+    star_pools: set[str] = set()
     cap_by_pool: dict[str, float] = {}
     by_host = {h.get("id"): h for h in hosts if h.get("id")}
+    has_any_mw = any(pcfg.get("member_weights") for pcfg in (pool_map or {}).values())
+    users_map = (U._read().get("users") or {}) if has_any_mw else None
+    names = U.people_of(users_map) if users_map is not None else None
     for pid, pcfg in (pool_map or {}).items():
-        pw_map = F.pool_person_weights(pcfg.get("member_weights") or {}, fcfg)
-        if pw_map:
-            by_pool[pid] = {k: float(v) for k, v in pw_map.items()}
-            gpus = sum(len(((by_host.get(hid) or {}).get("status") or {}).get("info", {}).get("gpus") or [])
-                       for hid in pcfg.get("hosts") or [])
-            cap_by_pool[pid] = float(gpus or len(pcfg.get("active_hosts") or pcfg.get("hosts") or []) or 1)
-    if not by_pool:
-        base = {str(k): float(v) for k, v in (sh_pw or {}).items()
+        mw = pcfg.get("member_weights") or {}
+        pw_map = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+        by_pool[pid] = {k: float(v) for k, v in pw_map.items()}
+        gpus = sum(len(((by_host.get(hid) or {}).get("status") or {}).get("info", {}).get("gpus") or [])
+                   for hid in pcfg.get("hosts") or [])
+        cap_by_pool[pid] = float(gpus or len(pcfg.get("active_hosts") or pcfg.get("hosts") or []) or 1)
+        mems = pcfg.get("members") or []
+        if "*" in mems:
+            star_pools.add(pid)
+            mem_by_pool[pid] = set(by_pool[pid])
+        else:
+            pks = set(by_pool[pid])
+            if has_any_mw:
+                for u in mems:
+                    p = F.account_person(u, fcfg, users_map=users_map, names=names)
+                    if p:
+                        pks.add(F.share_key(p))
+            mem_by_pool[pid] = pks
+    if not any(by_pool.values()):
+        return {str(k): float(v) for k, v in (sh_pw or {}).items()
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0}
-        return base, {}
     pks = {pk for m in by_pool.values() for pk in m}
     eff: dict[str, float] = {}
     for pk in pks:
-        hits = [(pid, m[pk], cap_by_pool[pid]) for pid, m in by_pool.items() if pk in m]
+        hits = [(by_pool[pid].get(pk, 1.0), cap_by_pool[pid])
+                for pid in by_pool if pk in mem_by_pool[pid] or pid in star_pools]
         if len(hits) == 1:
-            eff[pk] = hits[0][1]
-        else:
-            tot_c = sum(c for _, _, c in hits)
-            eff[pk] = sum(w * c for _, w, c in hits) / tot_c if tot_c > 0 else hits[0][1]
-    return eff, by_pool
+            eff[pk] = hits[0][0]
+        elif hits:
+            tot_c = sum(c for _, c in hits)
+            eff[pk] = sum(w * c for w, c in hits) / tot_c if tot_c > 0 else hits[0][0]
+    return eff
 
 
 def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | None = None, people: dict | None = None,
@@ -1040,35 +1058,13 @@ def sched_view(hosts: list[dict], projects: list[dict], t: float, sw: dict | Non
                 **({"by": {h: o.get("by") for h, o in on if not o.get("once")}} if kind == "pause" else {})}
     keys = {p: F.share_key(n) for p, n in people.items() if n}
     puse = person_use({"own": keys}, sh["use"])
-    eff_pw, pool_pw = _sched_person_weights(hosts, pool_map, fcfg, sh.get("person_weight"))
-    # 若项目当前仅活跃在单一算力池主机上，按该池权重精确对应
-    host_to_pool = {h["id"]: h["pool_id"] for h in hosts if h.get("id") and h.get("pool_id")}
-    if pool_map and not host_to_pool:
-        for ppid, pcfg in pool_map.items():
-            for hid in pcfg.get("hosts") or []:
-                host_to_pool[hid] = ppid
-    proj_pools: dict[str, set[str]] = {}
-    for h in hosts:
-        ppid = host_to_pool.get(h.get("id"))
-        if not ppid:
-            continue
-        st = h.get("status") or {}
-        for j in (st.get("running") or []) + (st.get("waiting") or []):
-            if j.get("project"):
-                proj_pools.setdefault(j["project"], set()).add(ppid)
+    eff_pw = _sched_person_weights(hosts, pool_map, fcfg, sh.get("person_weight"))
     out = []
     for pid in ids:
         waits = [w for p, w in recent if p == pid and w is not None]
         who, pk = people.get(pid), keys.get(pid)
         w = cfg_w.get(pid, 1) if cfg_w is not None else sh["weight"].get(pid, 1)
-        pw_v: float = 1.0
-        if pk is not None:
-            pps = proj_pools.get(pid)
-            if pps and len(pps) == 1:
-                only_p = next(iter(pps))
-                pw_v = pool_pw.get(only_p, {}).get(pk, 1.0)
-            else:
-                pw_v = eff_pw.get(pk, 1.0)
+        pw_v = eff_pw.get(pk, 1.0) if pk is not None else 1.0
         pw_out = int(round(pw_v)) if abs(pw_v - round(pw_v)) < 1e-9 else round(pw_v, 3)
         out.append({"id": pid, "person": who, "pk": pk, "puse": round(puse.get(pk, 0.0), 3), "pw": pw_out, "w": w, "use": sh["use"].get(pid, 0.0),
                     "cards": round(sum(r[1] for st in allst for r in (st.get("share") or {}).get("run") or [] if r[0] == pid), 2),
