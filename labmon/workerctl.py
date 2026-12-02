@@ -663,7 +663,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
         if is_other_private_host(target_h, who):
             return 2, f"主机 {hid} 是他人的个人私有主机，仅归机主本人独占使用"
-    if sub == "add" and not is_pool_id(hid) and args:
+    if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_pool_id(hid) and args:
         if bad := _check_standalone_root(h, args[0], who=who):
             return 2, bad
     user_fence = opts.pop("user_fence", None)
@@ -680,7 +680,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     hq = shlex.quote(hid)
     def _wcmd(hc: dict) -> str:
         we = worker_env(hc)
-        if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+        if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
             extra_f = f"LABMON_USER_FENCE={shell_path(user_fence.strip())}"
             if user_fence_child:
                 extra_f += " LABMON_USER_FENCE_CHILD=1"

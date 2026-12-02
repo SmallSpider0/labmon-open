@@ -282,10 +282,11 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
+    host_by_id = {str(h["id"]): h for h in all_hosts()} if (who is not None and not own) else {}
     rc = 0
     for r in rs:
         text = r["out"].strip()
-        if own and r["rc"] == 0 and tgt:
+        if (own or U.is_non_owner_personal(who, host_by_id.get(str(r["host"])))) and r["rc"] == 0 and tgt:
             text = _filter_override_out(text, tgt)
         o.p(f"[{r['host']}] {text or ('完成' if r['rc'] == 0 else '退出码 %d' % r['rc'])}")
         rc |= r["rc"]
@@ -346,9 +347,16 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                         key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
                     )
                     hosts_arg = ",".join(pcfg["active_hosts"])
+                    fit_fence: dict = {}
+                    if len(rest) == 2:
+                        QCTL.check_queue_path(rest[0], rest[1])
+                        QCTL.check_user_root_fence(who, rest[0], pcfg)
+                        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=pcfg)
+                        if uf:
+                            fit_fence = {"user_fence": uf, "user_fence_child": uf_child}
                     rc, out = 3, ""
                     for via in cands:
-                        rc, out = W.run_out("fit", via, rest, project=project, list=True, hosts=hosts_arg)
+                        rc, out = W.run_out("fit", via, rest, project=project, list=True, hosts=hosts_arg, **fit_fence)
                         if rc == 0:
                             break
                     return {"rc": rc, "out": out, "err": ""}
@@ -394,10 +402,10 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
         add_fence: dict = {}
-        if sub == "add" and len(rest) == 2:
+        if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
             QCTL.check_queue_path(rest[0], rest[1])
             target_pool = QCTL.pool_for_target(hid)
-            if project:
+            if sub == "add" and project:
                 if target_pool and (is_pool_id(hid) or hid.startswith("pool:")):
                     t_home, t_sa = target_pool.get("worker_home"), False
                 else:
@@ -416,6 +424,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             fl = {"list": True, "hosts": ",".join(h for h in home_peers(hid, peer_pool) if h == hid or may is None or may(h))} if lst and sub == "fit" else {}
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
+                                **({"who": who} if who is not None else {}),
                                 **({"home": rm_home} if sub == "rm" and rm_home else {}),
                                 **({"expect_project": project} if (own or non_owner_personal) and sub in ("add", "rm") and project else {}),
                                 **fl, **cl, **add_fence)

@@ -984,7 +984,7 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
     env = _worker_env_dict(h)
     user_fence = opts.pop("user_fence", None)
     user_fence_child = bool(opts.pop("user_fence_child", False))
-    if sub == "add" and isinstance(user_fence, str) and user_fence.strip():
+    if sub in ("add", "fit") and isinstance(user_fence, str) and user_fence.strip():
         env["LABMON_USER_FENCE"] = user_fence.strip()
         if user_fence_child:
             env["LABMON_USER_FENCE_CHILD"] = "1"

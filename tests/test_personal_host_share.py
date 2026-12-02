@@ -645,7 +645,11 @@ class PersonalHostShareP1Test(unittest.TestCase):
                     })
                     self.assertEqual(st_fit_ok, 200, r_fit_ok)
                     self.assertEqual(ro.call_count, 2)
+                    # fit --list 必须将 user_fence / user_fence_child 透传至 worker 端做真实路径校验
+                    self.assertEqual(ro.call_args.kwargs.get("user_fence"), "/work/users/boss/projects")
+                    self.assertTrue(ro.call_args.kwargs.get("user_fence_child"))
                 # 同一独立机 bob-shared 上已有 p-bob 登记的同路径：worker add 拦 409、worker fit --list 拦 403，非法相对路径拦 400
+                # 指向机主目录下未登记清单的 worker fit --list：被目录围栏拦截 403 且绝不调用 worker
                 with mock.patch.object(API.W, "run_out", return_value=(0, "ok\n")) as ro:
                     st_add_dup, r_add_dup = call("POST", "/api/worker/add", {
                         "host": "bob-shared", "project": "p-boss",
@@ -657,12 +661,25 @@ class PersonalHostShareP1Test(unittest.TestCase):
                         "args": ["/work/projects/p-bob", "q_bob.txt"],
                     })
                     self.assertEqual(st_fit_dup, 403, r_fit_dup)
+                    st_fit_unreg, r_fit_unreg = call("POST", "/api/worker/fit", {
+                        "host": "bob-shared", "project": "p-boss", "list": True,
+                        "args": ["/work/projects/bob-private", "unregistered.txt"],
+                    })
+                    self.assertEqual(st_fit_unreg, 403, r_fit_unreg)
                     st_fit_bad, r_fit_bad = call("POST", "/api/worker/fit", {
                         "host": "bob-shared", "project": "p-boss", "list": True,
                         "args": ["rel/path", "q.txt"],
                     })
                     self.assertEqual(st_fit_bad, 400, r_fit_bad)
                     self.assertEqual(ro.call_count, 0)
+
+                # 2d. 被共享管理员在他人共享个人机上对本人项目执行 override：响应必须脱敏过滤机主项目的暂停/优先回显
+                ovr_raw = "生效中：暂停 p-bob-private，无期限；优先 p-boss，无期限\n"
+                with mock.patch.object(API.W, "override_each", return_value=[{"host": "bob-shared", "rc": 0, "out": ovr_raw}]):
+                    st_foc_own, r_foc_own = call("POST", "/api/override/focus", {"target": "p-boss", "hosts": ["bob-shared"]})
+                    self.assertEqual(st_foc_own, 200, r_foc_own)
+                    self.assertIn("p-boss", r_foc_own["out"])
+                    self.assertNotIn("p-bob-private", r_foc_own["out"])
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -704,6 +721,43 @@ class PersonalHostShareP1Test(unittest.TestCase):
         self.assertIn("boss", per_user2)
         self.assertNotIn("bob", per_user2)
         self.assertNotIn("boss2", per_user2)
+
+        # 5. worker 端真实 fit --list 围栏校验：禁止通过未登记路径或符号链接读取机主私有清单
+        import contextlib
+        import io
+        from labmon.worker import cli as WCLI
+        w_root = self.base / "w_fs"
+        boss_fence = w_root / "users" / "boss" / "projects"
+        boss_proj = boss_fence / "p-boss"
+        bob_priv = w_root / "projects" / "bob-private"
+        boss_proj.mkdir(parents=True)
+        bob_priv.mkdir(parents=True)
+        bob_list = bob_priv / "unregistered.txt"
+        bob_list.write_text("bob_secret_job | python train_secret.py\n")
+        evil_link = boss_proj / "evil_link.txt"
+        evil_link.symlink_to(bob_list)
+        wh = self.base / "w_home"
+        wh.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {
+            "LABMON_HOME": str(wh),
+            "LABMON_HOST": "bob-shared",
+            "LABMON_USER_FENCE": str(boss_fence),
+            "LABMON_USER_FENCE_CHILD": "1",
+        }):
+            # 5a. 直接指向机主目录：返回退出码 2，绝不输出机主私有任务名
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                rc_dir = WCLI.main(["fit", str(bob_priv), "unregistered.txt", "--host", "bob-shared", "--list", "--project", "p-boss"])
+            self.assertEqual(rc_dir, 2)
+            self.assertNotIn("bob_secret_job", buf_out.getvalue())
+            self.assertIn("受控用户目录", buf_err.getvalue())
+            # 5b. 伪造符号链接指向机主清单：realpath 校验同样拦截退出码 2，绝不泄露内容
+            buf_out2, buf_err2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out2), contextlib.redirect_stderr(buf_err2):
+                rc_sym = WCLI.main(["fit", str(boss_proj), "evil_link.txt", "--host", "bob-shared", "--list", "--project", "p-boss"])
+            self.assertEqual(rc_sym, 2)
+            self.assertNotIn("bob_secret_job", buf_out2.getvalue())
+            self.assertIn("受控用户目录", buf_err2.getvalue())
 
 
 if __name__ == "__main__":
