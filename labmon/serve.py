@@ -471,30 +471,26 @@ class Overview(_Collector):
 
 
 def _active_host_projects(hid: str, snap: dict | None) -> set[str]:
-    """公共主机或共有算力池物理机上当前有活跃任务或未完成队列（含运行中/排队）的项目集合（唯一实现，#489）。
-    同时结合 hosts[].status（在线/刚恢复）、regs（掉线时沿用的未完成登记队列）与 projects[].lanes（项目快照未完成/在跑车道），
-    确保主机掉线当轮 status 为空时仍能精准定位正在该机跑实验的成员。"""
+    """公共主机或共有算力池物理机上当前有活跃任务（含 slot 单元申请）或未完成队列（含运行中/排队）的项目集合（唯一实现，#489）。
+    同时结合 hosts[].status（在线/刚恢复）、host_active_projects（health.json 保留的掉线前最后一次在线活跃项目，覆盖无清单登记的 slot 任务）、
+    regs（掉线时沿用的未完成登记队列）与 projects[].lanes（项目快照未完成/在跑车道），
+    确保主机连续多轮连不上触发掉线时仍能精准定位正在该机跑实验的成员。"""
     if not isinstance(snap, dict):
         return set()
     pids: set[str] = set()
+    has_live_status = False
     for e in snap.get("hosts") or []:
         if not isinstance(e, dict) or str(e.get("id")) != hid:
             continue
-        st = e.get("status") or {}
-        if not isinstance(st, dict):
-            continue
-        for j in st.get("running") or []:
-            if isinstance(j, dict) and j.get("project") and not j.get("hold"):
-                pids.add(str(j["project"]))
-        for j in st.get("waiting") or []:
-            if isinstance(j, dict) and j.get("project"):
-                pids.add(str(j["project"]))
-        for q in st.get("queues") or []:
-            if isinstance(q, dict) and q.get("project") and not q.get("empty") and not q.get("sleeping"):
-                pids.add(str(q["project"]))
-        for ln in (st.get("plan") or {}).get("lanes") or []:
-            if isinstance(ln, dict) and ln.get("project") and ln.get("jobs"):
-                pids.add(str(ln["project"]))
+        st = e.get("status")
+        if isinstance(st, dict):
+            has_live_status = True
+            pids.update(O.status_active_projects(st))
+    if not has_live_status:
+        # 掉线当轮 status 为 None：回退至 health.json 记录的掉线前最后一次在线活跃项目（含 slot 单元申请）
+        cached = (snap.get("host_active_projects") or {}).get(hid)
+        if isinstance(cached, list):
+            pids.update(str(p) for p in cached if p)
     for r in snap.get("regs") or []:
         if not isinstance(r, dict) or str(r.get("host")) != hid:
             continue

@@ -2070,6 +2070,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None) -> dict:
         if isinstance(snap.get("notice_groups"), dict):
             out["notice_groups"] = {k: [m for m in (v or []) if m not in hidden_msgs] for k, v in snap["notice_groups"].items()}
         out.pop("host_notices", None)
+        out.pop("host_active_projects", None)
         out.pop("user_notices", None)
         out.pop("user_notice_groups", None)
         if isinstance(snap.get("wake"), list):

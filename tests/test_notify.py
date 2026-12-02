@@ -1106,6 +1106,40 @@ class NotifyMatrixIntegrationTest(NotifyBase):
             SV.push_host_users({"pub1": ["公共机 恢复连接"], "pool1": ["池物理机 恢复连接"]}, snap=snap_up)
         self.assertEqual(pushed, [(("bob",), ["池物理机 恢复连接"], "host_lease")])
 
+        # 场景 C（Codex P2 回归）：仅通过 labmon_worker.py slot 运行实验（无 regs 登记、无项目清单车道），
+        # 主机连续多轮失联触发掉线时 hosts[].status=None，经 health.json -> host_active_projects 仍精准推给该成员，且 users.view() 不外泄
+        from labmon import config as CF, overview as O
+        hcfg = {h["id"]: CF.host_defaults(h) for h in CF.active_hosts()}
+        t_slot = 1_800_005_000
+        # 第 1 轮在线：amy 在 pool1 上仅跑一个 slot 任务（无 queues/regs）
+        ha1: dict[str, list[str]] = {}
+        O.health([{"id": "pool1", "label": "池物理机", "error": None,
+                   "status": {"running": [{"project": "p-amy", "name": "slot-1", "kind": "slot"}], "waiting": [], "queues": []}}],
+                 hcfg, t_slot, host_active=ha1)
+        self.assertEqual(ha1.get("pool1"), ["p-amy"])
+        # 第 2、3 轮连续失联（status=None）：第 3 轮触发掉线，host_active 仍保留掉线前的 ["p-amy"]
+        ph_down, ha_down = {}, {}
+        O.health([{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}], hcfg, t_slot + 60, per_host=ph_down, host_active=ha_down)
+        self.assertEqual(ph_down, {})
+        O.health([{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}], hcfg, t_slot + 240, per_host=ph_down, host_active=ha_down)
+        self.assertEqual(len(ph_down.get("pool1") or []), 1)
+        self.assertEqual(ha_down.get("pool1"), ["p-amy"])
+        snap_slot_down = {
+            "hosts": [{"id": "pool1", "label": "池物理机", "error": "timeout", "status": None}],
+            "host_active_projects": ha_down,
+            "regs": [],
+            "projects": [],
+        }
+        pushed.clear()
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat=None: pushed.append((tuple(to or ()), list(msgs), cat))):
+            SV.push_host_users(ph_down, snap=snap_slot_down)
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][0], ("amy",))
+        self.assertIn("掉线", pushed[0][1][0])
+        ident_boss = self.U.Ident("boss1", "admin", frozenset(self.U.SCOPES), "session", "k")
+        v_adm = self.U.view(ident_boss, {"generated": t_slot + 240, "lan": {"ok": True}, **snap_slot_down})
+        self.assertNotIn("host_active_projects", v_adm)
+
     def test_admin_project_alert_real_switch_and_frontend_cats_sync(self):
         from labmon import serve as SV
         self.PJ.put_config("p-boss1", 'title = "管理员项目"\nid = "p-boss1"\n', {}, None, owner="boss1", by="test", ops=True)
