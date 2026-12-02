@@ -158,9 +158,16 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
         owners_map = settings().get("owners") or {}
     except Exception:
         owners_map = {}
+    explicit_owners: dict[str, str] = {}
     for top, own in owners_map.items():
-        if isinstance(own, str) and own.strip() != PUBLIC and own.strip().lower() in want_owners:
-            _add(top)
+        if not (isinstance(top, str) and isinstance(own, str) and own.strip()):
+            continue
+        ts = _valid_seg(top)
+        os_val = own.strip()
+        if ts:
+            explicit_owners[ts] = os_val
+            if os_val != PUBLIC and os_val.lower() in want_owners:
+                _add(ts)
 
     cur_snap = snapshot() if snap is None else snap
     dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
@@ -170,7 +177,14 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
         ename = entry.get("name")
         if isinstance(ename, str) and ename.strip().lower() in want_owners:
             for d in entry.get("dirs") or []:
-                _add(d)
+                ds = _valid_seg(d)
+                if not ds:
+                    continue
+                # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
+                cur_own = explicit_owners.get(ds)
+                if cur_own is not None and (cur_own == PUBLIC or cur_own.lower() not in want_owners):
+                    continue
+                _add(ds)
 
     if not cands:
         return u_low

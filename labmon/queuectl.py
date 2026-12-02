@@ -139,7 +139,7 @@ def _host_cfg_for(hid: str | None) -> dict | None:
 
 def _expand_user_prefix(tmpl: str, who: U.Ident) -> str:
     person, _ = U.person_of(who.name)
-    if any(tok in tmpl for tok in ("{user}", "{user_lower}", "{person}", "{disk_dir}")):
+    if any(tok in tmpl for tok in WP.USER_PREFIX_PLACEHOLDERS):
         out = (tmpl.replace("{user}", who.name)
                .replace("{user_lower}", who.name.lower())
                .replace("{person}", person or who.name))
@@ -831,11 +831,11 @@ def _dep_status_context(src: dict, snap: dict | None) -> dict:
     }
 
 
-def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None, op: str | None = None) -> dict:
+def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=None, op: str | None = None, who=None) -> dict:
     """经 workerctl 共用长连接（SSH 主机）或白名单结构化控制指令（Agent 主机，#402）执行远端受控队列原子操作。"""
     run = ssh_fn or W.ssh
     try:
-        cands = W.via_candidates(hid, home, fallback_peers=True)
+        cands = W.via_candidates(hid, home, fallback_peers=True, who=who)
     except CF.ConfigError as e:
         raise QueueError(409, str(e)) from e
     payload = json.dumps(spec, ensure_ascii=False)
@@ -1313,6 +1313,7 @@ _REMOTE_READ_ENV = (
 _REMOTE_NEW = (
     "import fcntl, json, os, posixpath, re, sys\n"
     "WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:(?:[\\\\/]|$)')\n"
+    f"USER_PREFIX_PLACEHOLDERS = {WP.USER_PREFIX_PLACEHOLDERS!r}\n"
     f"_SENSITIVE_POSIX_ROOTS = {WP._SENSITIVE_POSIX_ROOTS!r}\n"
     f"_SENSITIVE_WIN_TAILS = {WP._SENSITIVE_WIN_TAILS!r}\n"
     f"_SENSITIVE_SEGMENTS = frozenset({sorted(WP._SENSITIVE_SEGMENTS)!r})\n"
@@ -1524,7 +1525,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         rep = items[0]
         res = _run_remote(rep["host"], rep["home"], _REMOTE_LS,
                           {"items": [{"root": it["root"], "jobs": it["jobs"]} for it in items]},
-                          ssh_fn=ssh_fn, op="queue_ls")
+                          ssh_fn=ssh_fn, op="queue_ls", who=who)
         by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
         for it in items:
             raw = by_rj.get((it["root"], it["jobs"])) or {}
@@ -1594,7 +1595,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
         "root": target["root"], "jobs": target["jobs"], "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, ssh_fn=ssh_fn, op="queue_add")
+    }, ssh_fn=ssh_fn, op="queue_add", who=who)
 
     added = res.get("added") or [it["name"] for it in parsed_items]
     actor = who.name if who else "system"
@@ -1637,7 +1638,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 
     res = _run_remote(target["host"], target["home"], _REMOTE_RM, {
         "root": target["root"], "jobs": target["jobs"], "names": clean_names,
-    }, ssh_fn=ssh_fn, op="queue_rm")
+    }, ssh_fn=ssh_fn, op="queue_rm", who=who)
 
     removed = res.get("removed") or clean_names
     actor = who.name if who else "system"
@@ -1707,7 +1708,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
             "root": src["root"], "jobs": src["jobs"], "project": project,
             "names": clean_names, "before": before_name,
             **dep_ctx,
-        }, ssh_fn=ssh_fn, op="queue_reorder")
+        }, ssh_fn=ssh_fn, op="queue_reorder", who=who)
         changed = bool(res.get("changed"))
         actor = who.name if who else "system"
         pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
@@ -1746,7 +1747,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         "root": src["root"], "jobs": src["jobs"], "names": clean_names,
         "project": project,
         **({"peer_queues": dep_ctx["peer_queues"]} if dep_ctx else {}),
-    }, ssh_fn=ssh_fn, op="queue_extract")
+    }, ssh_fn=ssh_fn, op="queue_extract", who=who)
     raw_lines = ext.get("lines") or []
     d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
     d_failed = {(x[0], x[1]) for x in (ext.get("disk_failed") or ())}
@@ -1784,13 +1785,13 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         "root": dst["root"], "jobs": dst["jobs"], "project": project,
         "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
         "before": before_name,
-    }, ssh_fn=ssh_fn, op="queue_add")
+    }, ssh_fn=ssh_fn, op="queue_add", who=who)
 
     # 步骤 3：再原子从源清单移除（若此时源端异常，绝不静默丢任务，明确提示已写入目标）
     try:
         _run_remote(src["host"], src["home"], _REMOTE_RM, {
             "root": src["root"], "jobs": src["jobs"], "names": clean_names,
-        }, ssh_fn=ssh_fn, op="queue_rm")
+        }, ssh_fn=ssh_fn, op="queue_rm", who=who)
     except QueueError as e:
         raise QueueError(
             502 if e.code >= 500 else e.code,
@@ -1853,7 +1854,7 @@ def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par, *,
 
     res = _run_remote(target["host"], target["home"], _REMOTE_PAR, {
         "root": target["root"], "jobs": target["jobs"], "project": project, "par": par_val,
-    }, ssh_fn=ssh_fn, op="queue_par")
+    }, ssh_fn=ssh_fn, op="queue_par", who=who)
 
     old_par = int(res.get("old_par") or 1)
     actor = who.name if who else "system"
@@ -2093,7 +2094,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     if src_reg:
         env_res = _run_remote(src_reg["host"], src_reg["home"], _REMOTE_READ_ENV, {
             "root": src_reg["root"], "jobs": src_reg["jobs"],
-        }, ssh_fn=ssh_fn, op="queue_read_env")
+        }, ssh_fn=ssh_fn, op="queue_read_env", who=who)
         base_env = env_res.get("text") if env_res.get("exists") else None
 
     external_runs: dict | None = None
@@ -2123,7 +2124,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs
-    new_res = _run_remote(target_hid, target_home, _REMOTE_NEW, new_spec, ssh_fn=ssh_fn, op="queue_new")
+    new_res = _run_remote(target_hid, target_home, _REMOTE_NEW, new_spec, ssh_fn=ssh_fn, op="queue_new", who=who)
     if isinstance(new_res, dict):
         if new_res.get("queue_state"):
             state_rel = str(new_res["queue_state"])
@@ -2132,7 +2133,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
 
     def _rollback():
         try:
-            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, op="queue_rollback_new")
+            _run_remote(target_hid, target_home, _REMOTE_ROLLBACK_NEW, {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, op="queue_rollback_new", who=who)
         except Exception:
             pass
 
@@ -2308,7 +2309,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     }
     res = _run_remote(th, target_home, _REMOTE_KILL, {
         "worker_home": target_home, "host": th, "req": req,
-    }, ssh_fn=ssh_fn, op="queue_kill")
+    }, ssh_fn=ssh_fn, op="queue_kill", who=who)
 
     mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
     via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）" if pcfg else ""
@@ -2455,7 +2456,7 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         _, _, slug = external_run_dirs(str(hc["data_root"]), project, target["root"], target["jobs"])
         log_spec["data_root"] = str(hc["data_root"])
         log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
-    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, log_spec, ssh_fn=ssh_fn, op="job_log")
+    res = _run_remote(target["host"], target["home"], _REMOTE_JOB_LOG, log_spec, ssh_fn=ssh_fn, op="job_log", who=who)
     out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
     return {
         "ok": True,

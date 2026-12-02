@@ -60,17 +60,27 @@ def _rank_online(cands: list[dict]) -> list[dict]:
     return cands
 
 
-def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers: bool = False) -> list[dict]:
+def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers: bool = False, who=None) -> list[dict]:
     """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
-    - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选；
-    - 已归还、清单已无或共有池入口（is_pool_id）返回同共享域的所有在用主机（非独立主机），优先按全局快照把在线主机排前。"""
+    - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选
+      （严格排除他人个人私有主机，对普通用户还须满足 users.may_host 权限边界）；
+    - 已归还、清单已无或共有池入口（is_pool_id）返回同共享域的非私有在用主机（非独立主机），优先按全局快照把在线主机排前。"""
+    from . import users as U
     act = active_hosts()
+    non_admin = who is not None and getattr(who, "role", None) != "admin"
     if any(str(h["id"]) == hid for h in act):
         h0 = host_conf(hid)
         if not fallback_peers or is_standalone(h0):
             return [h0]
         key = home_key(h0)
-        peers, rest = [], [x for x in act if str(x["id"]) != hid and not is_standalone(x)]
+        rest = [
+            x for x in act
+            if str(x["id"]) != hid
+            and not is_standalone(x)
+            and not is_other_private_host(x, who)
+            and (not non_admin or U.may_host(who, str(x["id"])))
+        ]
+        peers = []
         while (o := home_host(key, rest)) is not None:
             peers.append(host_conf(str(o["id"])))
             rest.remove(o)
@@ -83,7 +93,7 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
     if old_h and is_standalone(old_h):
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
     key = home_key(old_h) if old_h else (("shared", home.rstrip("/")) if isinstance(home, str) else home)
-    cands, rest = [], list(act)
+    cands, rest = [], [x for x in act if not is_other_private_host(x, who)]
     if key:
         while (o := home_host(key, rest)) is not None:
             cands.append(host_conf(str(o["id"])))
@@ -208,7 +218,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
         if not active:
             raise ConfigError(f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
         active_set = set(active)
-        cands = [c for c in via_candidates(pcfg["host_id"], pcfg.get("worker_home")) if str(c["id"]) in active_set]
+        cands = [c for c in via_candidates(pcfg["host_id"], pcfg.get("worker_home"), who=who) if str(c["id"]) in active_set]
         if not cands:
             cands = _rank_online([host_conf(x) for x in active])
     else:
@@ -734,7 +744,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             return 2, str(e)
     if sub in CHANGE or (sub == "clean" and opts.get("yes")):
         LS.need(f"worker {sub}")
-    cands = via_candidates(hid, home) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
+    cands = via_candidates(hid, home, who=who) if (sub == "rm" or is_pool_id(hid)) else [host_conf(hid)]
     h = cands[0]
     if who is not None and not is_pool_id(hid):
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h

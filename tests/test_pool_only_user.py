@@ -220,6 +220,16 @@ exclusive = true
         ]}}
         self.assertEqual(DK.person_disk_dir("BOB", "Bob Li", snap=snap), "bob_home")
 
+        # ④b Codex P2 回归：owners.json 已将旧同名目录重新分配给他人或公共目录时，绝不采用尚未刷新的过期快照目录
+        ST.save_json(DK._f("owners.json"), {
+            "owners": {"alice": "Bob Li", "alice_pub": DK.PUBLIC, "alice_new": "Alice Zhang"},
+            "limits": {},
+        })
+        stale_snap = {"disk": {"owners": [
+            {"name": "Alice Zhang", "public": False, "dirs": ["alice", "alice_pub", "alice_new"]},
+        ]}}
+        self.assertEqual(DK.person_disk_dir("alice", "Alice Zhang", snap=stale_snap), "alice_new")
+
         # ⑤ _expand_user_prefix / user_root_prefix_for 支持 {user_lower} 与 {disk_dir}
         ST.save_json(DK._f("owners.json"), {"owners": {"alice_work": "ALICE"}, "limits": {}})
         pcfg_lower = {"id": "p1", "label": "P1", "user_root_prefix": "/data/{user_lower}"}
@@ -570,6 +580,85 @@ exclusive = true
         self.assertEqual(by_u["ALICE"]["pools"], ["a100", "h800"])
         self.assertEqual(by_u["bob"]["pools"], ["h800"])
         self.assertEqual(by_u["boss"]["pools"], ["a100", "h800", "secret"])
+
+    # ---------- 7. Codex 审查回归：私有主机回退隔离 + 独立主机新占位符全链路 ----------
+    def test_codex_regression_private_fallback_and_standalone_placeholders(self):
+        import subprocess
+        from labmon.worker import pure as WP
+
+        # 7a. 同 worker_home 下存在他人 member_auto 私有服务器时，via_candidates 与 _run_remote 绝不回退到他人私有机或普通用户无权机
+        wh = str(self.shared / "labmon")
+        dr = str(self.shared / "admin")
+        self.write_hosts(extra=f"""
+[[hosts]]
+id = "srv-carol"
+ssh = "u@192.0.2.99"
+data_root = "{dr}"
+worker_home = "{wh}"
+member_auto = true
+users = ["carol"]
+""")
+        ST.save_json(ST.state_dir() / "snapshot.json", {
+            "hosts": [
+                {"id": "h1", "worker_up": False, "error": "down"},
+                {"id": "h2", "worker_up": False, "error": "down"},
+                {"id": "h3", "worker_up": False, "error": "down"},
+                {"id": "h4", "worker_up": True, "error": None},
+                {"id": "srv-carol", "worker_up": True, "error": None},
+            ],
+        })
+        c_alice = [c["id"] for c in W.via_candidates("h1", fallback_peers=True, who=self.alice)]
+        self.assertNotIn("srv-carol", c_alice)
+        self.assertNotIn("h4", c_alice)
+        self.assertEqual(set(c_alice), {"h1", "h2", "h3"})
+
+        c_boss = [c["id"] for c in W.via_candidates("h1", fallback_peers=True, who=self.boss)]
+        self.assertNotIn("srv-carol", c_boss)
+        self.assertEqual(set(c_boss), {"h1", "h2", "h3", "h4"})
+
+        # _run_remote 对普通用户 ALICE 在其有权机全 255 时直接 502，绝不触碰 srv-carol 或 h4
+        touched = []
+        with self.assertRaises(QCTL.QueueError) as qe_fb:
+            QCTL._run_remote(
+                "h1", wh, "print('{}')", {},
+                ssh_fn=lambda cand, cmd, stdin="": touched.append(cand["id"]) or (255, "down"),
+                who=self.alice,
+            )
+        self.assertEqual(qe_fb.exception.code, 502)
+        self.assertNotIn("srv-carol", touched)
+        self.assertNotIn("h4", touched)
+
+        # 7b. 公共独立主机配置 {user_lower} / {disk_dir} 位于 data_root 之外时，pure / _check_standalone_root / _REMOTE_NEW 均一致放行
+        team_dir = self.d / "ext_team" / "alice" / "projects" / "pa"
+        team_dir.mkdir(parents=True)
+        solo_dr = str(self.d / "solo_work")
+        tmpl_lower = f"{self.d / 'ext_team'}/{{user_lower}}"
+        tmpl_disk = f"{self.d / 'ext_team'}/{{disk_dir}}"
+        self.assertTrue(WP.standalone_root_inside(str(team_dir), solo_dr, user_root_prefix=tmpl_lower, resolve=False))
+        self.assertTrue(WP.standalone_root_inside(str(team_dir), solo_dr, user_root_prefix=tmpl_lower, resolve=True))
+        self.assertTrue(WP.standalone_root_inside(str(team_dir), solo_dr, user_root_prefix=tmpl_disk, resolve=True))
+
+        in_dr_root = f"{solo_dr}/team/alice/projects/pa/sub"
+        in_dr_tmpl = f"{solo_dr}/team/{{user_lower}}"
+        self.assertEqual(WP.standalone_project_root(in_dr_root, solo_dr, user_root_prefix=in_dr_tmpl), f"{solo_dr}/team/alice/projects/pa")
+
+        h_sa = CF.host_defaults({
+            "id": "pub-lower", "ssh": "u@203.0.113.20", "standalone": True,
+            "platform_kind": "none", "share": "pool", "data_root": solo_dr,
+            "user_root_prefix": tmpl_lower,
+        })
+        self.assertIsNone(W._check_standalone_root(h_sa, str(team_dir)))
+
+        # 真实运行 _REMOTE_NEW 远端脚本验证 USER_PREFIX_PLACEHOLDERS 注入与 resolve=True 放行
+        payload = json.dumps({
+            "root": str(team_dir), "jobs": "q1.txt", "jobs_text": "", "env_text": "QUEUE_STATE=.s\nQUEUE_LOGS=.l\n",
+            "data_root": solo_dr, "user_root_prefix": tmpl_lower,
+            "user_fence": str(self.d / "ext_team" / "alice"), "user_fence_child": False,
+        })
+        proc = subprocess.run([sys.executable, "-c", QCTL._REMOTE_NEW], input=payload, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout.strip())["ok"])
+        self.assertTrue((team_dir / "q1.txt").is_file())
 
 
 if __name__ == "__main__":
