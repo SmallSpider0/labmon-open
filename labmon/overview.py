@@ -619,7 +619,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
                 sh["allowed_projects"] = sorted(allowed)
         else:
             h_jobs, h_prog = jobs, by_prog
-            if is_pers:
+            if standalone or member_auto:
                 sh["allowed_projects"] = None
         if standalone:
             sh["standalone"] = True
@@ -1258,9 +1258,19 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                     if per_user is not None and proj_owner:
                         per_user.setdefault(proj_owner, []).append(msg)
                 elif is_priv:
-                    # 个人主机（含已共享个人机）的项目缺文件告警优先定向推给该项目主人，绝不经 per_host 把被共享成员的任务名泄露给机主或他人
+                    # 个人主机（含已共享个人机）的项目缺文件告警定向推给项目主人；无主项目归管理员，仅推给获权使用该机的管理员，绝不泄露给普通机主
                     if proj_owner and per_user is not None:
                         per_user.setdefault(proj_owner, []).append(msg)
+                    elif proj_owner is None and per_user is not None:
+                        adm_targets = [
+                            acc["name"] for u in dict.fromkeys(x for x in [host_owner(c), *host_shared_users(c)] if x)
+                            if (acc := U.account(u)) and acc.get("role") == "admin"
+                        ]
+                        if adm_targets:
+                            for an in adm_targets:
+                                per_user.setdefault(an, []).append(msg)
+                        elif per_host is not None:
+                            per_host.setdefault(e["id"], []).append(msg)
                     elif per_host is not None:
                         per_host.setdefault(e["id"], []).append(msg)
         if e.get("status") is not None:

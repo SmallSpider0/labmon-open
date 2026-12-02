@@ -441,7 +441,8 @@ class PersonalHostShareP1Test(unittest.TestCase):
         out_boss = for_host(h_map["boss-priv"])
         self.assertEqual(out_boss["sched.json"]["allowed_projects"], ["p-boss", "p-legacy"])
         out_pub = for_host(h_map["pub-sa"])
-        self.assertNotIn("allowed_projects", out_pub["sched.json"])
+        self.assertIn("allowed_projects", out_pub["sched.json"])
+        self.assertIsNone(out_pub["sched.json"]["allowed_projects"])
 
         # 3. 启动环境变量 LABMON_RESTRICT_PROJECTS=1（SSH + Agent + labmon_agent 客户端三处一致）
         self.assertIn("LABMON_RESTRICT_PROJECTS=1", WCTL.worker_env(h_map["bob-sh"]))
@@ -498,6 +499,142 @@ class PersonalHostShareP1Test(unittest.TestCase):
             SV.push_host_users(per_host, per_user)
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0][1], ["alice"])
+
+    def test_codex_review_regressions_queue_reg_public_convert_and_unowned_notify(self):
+        """回归验证（PR #500 复审 4 项）：
+        1. GET /api/queue/ls 省略 host 时不绕过他人共享个人机项目隔离；
+        2. POST /reg/rm 伪造顶层 project 删除机主队列返回 403，删本人真实登记强绑 expect_project；
+        3. 个人独立机转公共固定独立机时 sched.json 显式下发 allowed_projects=None，旧 LABMON_RESTRICT_PROJECTS=1 worker 免重启解限；
+        4. 个人共享机上活跃无主项目掉线通知推给已获共享授权管理员（不推未共享管理员），缺文件 miss 仅推给该管理员不泄露给普通机主。"""
+        from labmon import queuectl as QCTL, serve as SV, state as ST
+        from labmon.worker import core as WCORE
+        CF, OV, PJ = self.CF, self.OV, self.PJ
+
+        self.hosts_path.write_text(
+            '[[hosts]]\nid = "pub-fix"\nlabel = "公共固定机"\nssh = "u@203.0.113.1"\nstandalone = true\nshare = "private"\nusers = ["bob"]\n\n'
+            '[[hosts]]\nid = "bob-shared"\nlabel = "Bob共享"\nssh = "u@203.0.113.3"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n'
+        )
+        PJ.put_config("p-bob", 'id = "p-bob"\n', owner="bob")
+        PJ.put_config("p-boss", 'id = "p-boss"\n', owner="boss")
+        PJ.put_config("p-legacy", 'id = "p-legacy"\n', owner=None)
+
+        sd = self.state / "overview"
+        sd.mkdir(parents=True, exist_ok=True)
+        snap = {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": [
+                {"id": "bob-shared", "label": "Bob共享", "standalone": True, "owner": "bob", "host_kind": "owner_shared", "shared_count": 1,
+                 "status": {"running": [{"project": "p-legacy", "name": "leg_job", "pid": 42, "t0": T0 - 10}]}},
+                {"id": "pub-fix", "label": "公共固定机", "standalone": True, "owner": None, "host_kind": "public", "shared_count": 0, "status": {}},
+            ],
+            "regs": [
+                {"host": "bob-shared", "standalone": True, "state": "active", "queues": [
+                    {"project": "p-bob", "root": "/work/projects/p-bob", "jobs": "q_bob.txt"},
+                    {"project": "p-boss", "root": "/work/users/boss/projects/p-boss", "jobs": "q_boss.txt"},
+                ]},
+            ],
+        }
+        ST.save_json(sd / "snapshot.json", snap)
+
+        tok_boss = fixtures.make_token("boss", role="admin", scopes=("admin", "deploy", "project", "read"))
+        with mock.patch.object(SV.LS, "primary", return_value=True), \
+             mock.patch.object(SV.L, "check", return_value={"ok": True}):
+            srv = SV.Server(("127.0.0.1", 0), [])
+            import threading
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                def call(method, path, body=None, tok=tok_boss):
+                    import urllib.error
+                    import urllib.request
+                    data = None if body is None else json.dumps(body).encode()
+                    hdrs = {"Authorization": f"Bearer {tok}"}
+                    if data is not None:
+                        hdrs["Content-Type"] = "application/json"
+                    req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.loads(r.read().decode())
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode())
+
+                # 1. GET /api/queue/ls 省略 host 查机主项目 p-bob（仅在 bob-shared 上）：返回 403 不泄露明细
+                st_ls, r_ls = call("GET", "/api/queue/ls?project=p-bob")
+                self.assertEqual(st_ls, 403, r_ls)
+                # 若 p-bob 同时在公共机 pub-fix 与 bob-shared 有登记，省略 host 时仅返回 pub-fix 绝不查 bob-shared
+                snap_both = {
+                    **snap,
+                    "regs": snap["regs"] + [{"host": "pub-fix", "standalone": True, "state": "active", "queues": [
+                        {"project": "p-bob", "root": "/work/users/bob/projects/p-bob", "jobs": "q_pub.txt"},
+                    ]}],
+                }
+                boss_ident = self._ident("boss", "admin")
+                seen_hosts: list[str] = []
+                with mock.patch.object(QCTL, "_run_remote", side_effect=lambda h, *a, **kw: (seen_hosts.append(h), {"items": []})[1]):
+                    res_both = QCTL.ls_queues(boss_ident, "p-bob", snap=snap_both)
+                    self.assertEqual(seen_hosts, ["pub-fix"])
+                    self.assertEqual([q["host"] for q in res_both["queues"]], ["pub-fix"])
+
+                # 2. POST /reg/rm 伪造顶层 project="p-boss" 删除机主登记 q_bob.txt：403 且绝不调 W.run_out
+                with mock.patch.object(SV.W, "run_out", return_value=(0, "ok\n")) as ro:
+                    st_rm_bad, r_rm_bad = call("POST", "/reg/rm", {
+                        "host": "bob-shared",
+                        "project": "p-boss",
+                        "items": [{"root": "/work/projects/p-bob", "jobs": "q_bob.txt"}],
+                    })
+                    self.assertEqual(st_rm_bad, 403, r_rm_bad)
+                    self.assertEqual(ro.call_count, 0)
+                    # 移除本人真实登记 q_boss.txt：200 且强制传 expect_project="p-boss"
+                    st_rm_ok, r_rm_ok = call("POST", "/reg/rm", {
+                        "host": "bob-shared",
+                        "project": "p-boss",
+                        "items": [{"root": "/work/users/boss/projects/p-boss", "jobs": "q_boss.txt"}],
+                    })
+                    self.assertEqual(st_rm_ok, 200, r_rm_ok)
+                    self.assertEqual(ro.call_count, 1)
+                    self.assertEqual(ro.call_args.kwargs.get("expect_project"), "p-boss")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 3. 个人独立机转公共固定独立机：_to_worker 显式下发 allowed_projects=None，旧带 LABMON_RESTRICT_PROJECTS=1 的 worker 免重启解限
+        h_pub = CF.host_defaults({"id": "conv-1", "ssh": "u@203.0.113.5", "standalone": True, "users": ["bob"]})
+        _, for_host = OV._to_worker([], T0, {"weight": {}, "pause": {}, "focus": {}, "owner": {}})
+        sched_pub = for_host(h_pub)["sched.json"]
+        self.assertIn("allowed_projects", sched_pub)
+        self.assertIsNone(sched_pub["allowed_projects"])
+        # 真实 Worker 对象（restrict_projects=True 模拟尚未重启的旧进程）消费该 sched.json 后解除限制返回 None
+        w_stub = object.__new__(WCORE.Worker)
+        w_stub.restrict_projects = True
+        self.assertEqual(w_stub.allowed_projects({}), set(), "未收到 sched.json 前应 fail-closed")
+        self.assertIsNone(w_stub.allowed_projects(sched_pub), "收到 allowed_projects=None 后应立即解除限制")
+
+        # 4. 个人共享机上活跃无主项目 p-legacy：掉线通知给机主 bob 与被共享管理员 boss（不给未共享 boss2）；miss 告警定向给 boss 不泄露给 bob
+        h_map = {h["id"]: h for h in CF.active_hosts()}
+        sent_down: list[tuple[list[str], list[str] | None, str]] = []
+        with mock.patch.object(SV, "notify", side_effect=lambda msgs, to=None, cat="": sent_down.append((list(msgs), list(to) if to else None, cat))):
+            SV.push_host_users({"bob-shared": ["Bob共享 掉线"]}, snap=snap)
+        self.assertEqual(len(sent_down), 1)
+        self.assertEqual(sent_down[0][1], ["bob", "boss"])
+        self.assertNotIn("boss2", sent_down[0][1])
+
+        per_host2: dict[str, list[str]] = {}
+        per_user2: dict[str, list[str]] = {}
+        OV.health(
+            [{
+                "id": "bob-shared", "label": "Bob共享", "error": None,
+                "status": {
+                    "info": {"started": T0 - 3600},
+                    "waiting": [{"project": "p-legacy", "name": "leg_miss_job", "miss": True, "why": "缺少 cfg.yaml"}],
+                },
+            }],
+            h_map, T0, per_host=per_host2, per_user=per_user2,
+        )
+        self.assertEqual(per_host2, {})
+        self.assertIn("boss", per_user2)
+        self.assertNotIn("bob", per_user2)
+        self.assertNotIn("boss2", per_user2)
 
 
 if __name__ == "__main__":

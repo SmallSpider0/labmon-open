@@ -1293,6 +1293,25 @@ def can_manage_host(who: Ident | None, h: dict | None) -> bool:
     return who.role == "admin"
 
 
+def is_non_owner_personal(who: Ident | None, h: dict | None) -> bool:
+    """who 是否为某台个人主机的非机主使用者（含被共享普通成员与被共享管理员，唯一判定，#481）。"""
+    return bool(who is not None and h is not None and is_personal_host(h) and not can_manage_host(who, h))
+
+
+def need_host_project(who: Ident | None, hid: str, pid: str, *, host_cfg: dict | None = None,
+                      msg: str = "在他人共享的个人主机上只能操作你自己名下的项目") -> None:
+    """在他人共享的个人主机上，强制要求操作对象 pid 归属 who 本人项目（管理员按 admin_projects，普通用户按 access.projects，唯一实现，#481）。
+    非个人主机或机主本人不额外限制。"""
+    if who is None:
+        return
+    h = host_cfg if host_cfg is not None else next((x for x in user_hosts() if str(x.get("id")) == str(hid)), None)
+    if not is_non_owner_personal(who, h):
+        return
+    allowed = admin_projects(who) if who.role == "admin" else access(who).projects
+    if not pid or pid not in allowed:
+        raise Denied(403, msg)
+
+
 def need_host_manage(who: Ident, hid: str) -> None:
     """要求 who 对主机 hid 拥有管理权（worker start/stop/limit、整机 drain/undrain、host return/restore 共用，#481）：
     个人主机严格仅放行 owner 本人（含被共享管理员在内一律 403）；非个人主机仅放行管理员。"""

@@ -653,6 +653,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         if who.role == "admin":
             try:
                 U.need_host(who, hid)
+                U.need_host_project(who, hid, project)
             except U.Denied as e:
                 raise QueueError(e.code, e.msg) from e
         else:
@@ -707,6 +708,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
         if who.role == "admin":
             try:
                 U.need_host(who, chosen["host"])
+                U.need_host_project(who, chosen["host"], project)
             except U.Denied as e:
                 raise QueueError(e.code, e.msg) from e
         else:
@@ -1468,6 +1470,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
         if who.role == "admin":
             try:
                 U.need_host(who, host)
+                U.need_host_project(who, host, project)
             except U.Denied as e:
                 raise QueueError(e.code, e.msg) from e
         else:
@@ -1477,6 +1480,9 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
 
     norm_j = WP.norm_path(jobs.strip()) if jobs else None
     norm_r = WP.norm_path(root.strip()) if root else None
+    cfg_by_id = {str(h.get("id")): h for h in CF.user_hosts() if h.get("id")} if who is not None else {}
+    adm_projs = U.admin_projects(who) if (who is not None and who.role == "admin") else None
+    blocked_personal = False
     found: list[dict] = []
     for x in (snap or {}).get("regs") or []:
         xh = str(x.get("host") or "")
@@ -1493,6 +1499,9 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 qp = _reg_pool_id(q)
                 if who.role == "admin" or not (qp and PO.member(who, qp)):
                     continue
+            if adm_projs is not None and not WP.is_pool_id(xh) and U.is_non_owner_personal(who, cfg_by_id.get(xh)) and project not in adm_projs:
+                blocked_personal = True
+                continue
             if norm_r and norm_j:
                 if not WP.same_list(q, norm_r, norm_j):
                     continue
@@ -1507,6 +1516,8 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 "project": project, "pool": _reg_pool_id(q), "home": xhome,
                 "standalone": bool(x.get("standalone")),
             })
+    if blocked_personal and not found:
+        raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
     # 按共享域/主机分组批量读，减少 SSH 次数
     groups: dict[tuple[str, str], list[dict]] = {}
@@ -1989,6 +2000,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         if CF.is_other_private_host(hc, who):
             holder = hc.get("member_holder") or CF.host_owner(hc) or "他人"
             raise QueueError(403, f"主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用")
+        try:
+            U.need_host_project(who, hid, project, host_cfg=hc)
+        except U.Denied as e:
+            raise QueueError(e.code, e.msg) from e
         if CF.is_personal_host(hc):
             from . import overview as O
             allowed = O._host_allowed_projects(hc)
@@ -2192,6 +2207,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
                 U.need_host(who, pcfg["host_id"])
             else:
                 U.need_host(who, hid)
+                U.need_host_project(who, hid, project)
         except U.Denied as e:
             raise QueueError(e.code, e.msg) from e
 

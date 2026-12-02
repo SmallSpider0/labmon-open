@@ -530,12 +530,20 @@ def push_host_users(per_host: dict[str, list[str]], per_user: dict[str, list[str
             if shared_set:
                 if cur_snap is None:
                     cur_snap = snapshot()
+                shared_admins = [acc["name"] for u in host_shared_users(h)
+                                 if (acc := U.account(u)) and acc.get("role") == "admin"]
                 for pid in sorted(_active_host_projects(str(hid), cur_snap)):
                     po = U.owner_of(pid)
-                    acc = U.account(po) if po else None
-                    if acc and acc["name"].lower() in shared_set and acc["name"].lower() not in seen:
-                        seen.add(acc["name"].lower())
-                        who.append(acc["name"])
+                    if po is None:
+                        for an in shared_admins:
+                            if an.lower() not in seen:
+                                seen.add(an.lower())
+                                who.append(an)
+                    else:
+                        acc = U.account(po)
+                        if acc and acc["name"].lower() in shared_set and acc["name"].lower() not in seen:
+                            seen.add(acc["name"].lower())
+                            who.append(acc["name"])
         else:
             if cur_snap is None:
                 cur_snap = snapshot()
@@ -1097,10 +1105,11 @@ class Handler(BaseHTTPRequestHandler):
                                         raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上越权评估")
                             elif sub == "add":
                                 pid_a = s("project").strip()
-                                if pid_a:
-                                    _need_admin_own_proj(pid_a)
+                                if not pid_a:
+                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker add 必须通过 --project 指定自己的项目")
+                                _need_admin_own_proj(pid_a)
                                 if len(args) == 2:
-                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - ({pid_a} if pid_a else set())
+                                    other_p = U.reg_projects(snapshot(), args[0], args[1]) - {pid_a}
                                     if other_p:
                                         raise U.Denied(403, "该清单已登记在他人项目名下，不能在共享个人主机上覆盖登记")
                             elif sub == "rm":
@@ -1140,8 +1149,30 @@ class Handler(BaseHTTPRequestHandler):
                             U.need_host(who, s("host"))
                             hit_non_owner |= _is_non_owner_personal(s("host"))
                     if hit_non_owner:
-                        for it in items:
-                            _need_admin_own_proj(str(it.get("project") or s("project") or ""))
+                        snap_r = snapshot()
+                        if _adm_projs_cache[0] is None:
+                            _adm_projs_cache[0] = U.admin_projects(who)
+                        if path.endswith("/move"):
+                            for it in items:
+                                pid_r = str(it.get("project") or "")
+                                _need_admin_own_proj(pid_r)
+                                fh = it.get("host") or ""
+                                root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
+                                if fh and root_r and jobs_r:
+                                    ps = U.reg_projects(snap_r, root_r, jobs_r, fh)
+                                    if not ps or ps != {pid_r}:
+                                        raise U.Denied(403, f"在他人共享的个人主机上只能搬移你自己项目的真实登记（{jobs_r}）")
+                                if root_r and jobs_r and (U.reg_projects(snap_r, root_r, jobs_r) - {pid_r}):
+                                    raise U.Denied(403, f"清单 {jobs_r} 已登记在他人项目名下，不能覆盖")
+                        else:
+                            hid_r = s("host")
+                            pid_r = s("project").strip()
+                            _need_admin_own_proj(pid_r)
+                            for it in items:
+                                root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
+                                ps = U.reg_projects(snap_r, root_r, jobs_r, hid_r) if (root_r and jobs_r) else set()
+                                if not ps or len(ps) != 1 or ps != {pid_r} or not all(p in _adm_projs_cache[0] for p in ps):
+                                    raise U.Denied(403, f"在他人共享的个人主机 {hid_r} 上只能移除你自己项目的真实登记")
             return True
         if r.own == "self" or (r.own is None and r.method == "GET"):
             return True
@@ -2755,10 +2786,17 @@ def reg_move(to: str, items: list, own: bool = False, pool: str | None = None, p
                     raise ConfigError(f"不能跨独立主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
                 if frm_dom and to_dom and frm_dom != to_dom:
                     raise ConfigError(f"不能跨不同 worker 目录搬登记（{frm} 与 {to} 不在同一块共享盘）")
+            non_owner_mv = bool(
+                pool is None and who is not None
+                and (U.is_non_owner_personal(who, to_h) or (frm and U.is_non_owner_personal(who, known.get(frm))))
+            )
+            if non_owner_mv:
+                U.need_host_project(who, to, pid, host_cfg=to_h if U.is_non_owner_personal(who, to_h) else known.get(frm))
             with PJ._reg_locked():
                 if reason := A.unknown_project(pid, require=True):
                     raise ConfigError(reason)
-                rc, out = W.run_out("add", to, [root, jobs], project=pid, stop=it.get("stop") or None, **({"expect_project": pid} if own else {}),
+                rc, out = W.run_out("add", to, [root, jobs], project=pid, stop=it.get("stop") or None,
+                                    **({"expect_project": pid} if (own or non_owner_mv) else {}),
                                     **({"expect_from": frm} if pool is not None and frm and frm != to else {}),   # 算力池按上一轮快照搬：worker 在锁里核对原来那台还登记着（#25）
                                     **({"pool": pool} if pool is not None and not is_pool_id(to) else {}))        # 池放过去的登记带显式池 id（#212）
             text = " ".join(out.strip().splitlines()[-2:])
@@ -2789,10 +2827,19 @@ def reg_rm(hid: str, items: list, home: str | None = None, project: str | None =
     qs = [(str(it.get("root") or ""), str(it.get("jobs") or "")) for it in items or []]
     if not hid or not qs or not all(r and j for r, j in qs):
         raise ConfigError("没说是哪台主机的哪几条登记")
+    non_owner_rm = False
     if who is not None:
         th = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
         if is_other_private_host(th, who):
             raise ConfigError(f"{hid} 是他人的个人私有主机，不能操作其队列登记")
+        non_owner_rm = U.is_non_owner_personal(who, th)
+        if non_owner_rm:
+            U.need_host_project(who, hid, str(project or ""), host_cfg=th)
+            snap_cur = snapshot()
+            for root, jobs in qs:
+                ps = U.reg_projects(snap_cur, root, jobs, hid)
+                if not ps or ps != {project}:
+                    raise U.Denied(403, f"在他人共享的个人主机 {hid} 上只能移除你自己项目的真实登记")
     reg_row = next((x for x in (snapshot().get("regs") or []) if x.get("host") == hid), None)
     if reg_row and reg_row.get("standalone") and reg_row.get("state") != "active":
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
@@ -2802,7 +2849,7 @@ def reg_rm(hid: str, items: list, home: str | None = None, project: str | None =
     done = []
     try:
         for root, jobs in qs:
-            rc, out = W.run_out("rm", hid, [root, jobs], home=home, **({"expect_project": project} if own else {}))
+            rc, out = W.run_out("rm", hid, [root, jobs], home=home, **({"expect_project": project} if (own or non_owner_rm) else {}))
             text = " ".join(out.strip().splitlines()[-2:])
             if rc != 0 or "没登记过" in text:              # 已被别的页面、会话搬走或移除了：不记一条“移除了”
                 raise ConfigError(f"{_qname(root, jobs)} 没从 {hid} 上移除：{text}" + (f"（已移除 {len(done)} 条）" if done else ""))
