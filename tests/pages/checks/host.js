@@ -917,5 +917,26 @@ module.exports = function register(ctx) {
     await run(B, 'extAct("save-confirm")');
     const patchCall2 = reqLog.find(([m, u]) => m === "PATCH" && u === "api/hosts/external/bob-sh");
     ok(!!patchCall2 && !patchCall2[2]?.force_stop_revoked, "温和收尾确认不应传 force_stop_revoked");
+
+    // 4. Codex 审查回归（P2）：候选账号接口返回 503 时必须停止自动重发（不因 render(false) 死循环），仅点击「重试」时再发
+    let failCandHits = 0;
+    const failFetch = async url => {
+      if (url === "api/hosts/external/candidates") {
+        failCandHits++;
+        return {ok: false, status: 503, json: async () => ({error: "服务暂时不可用"})};
+      }
+      return {ok: true, status: 200, json: async () => ({hosts: []})};
+    };
+    const F = mkCtx(ctx.ovSrc, SAdm, {hash: "#/ext/new", filename: "overview.js", me: bossMe, fetch: failFetch});
+    F.RR = RR;
+    page(F, "#/ext/new");
+    await new Promise(r => setTimeout(r, 30));
+    ok(failCandHits === 1, "候选账号接口 503 失败后不应在渲染中循环重试，实际请求次数：" + failCandHits);
+    has(el(F, "drwp").innerHTML, "加载成员列表失败");
+    has(el(F, "drwp").innerHTML, 'data-upick-act="reload"');
+    // 手动点击重试按钮才再次请求
+    await run(F, 'userPickerAct("reload", "users")');
+    await new Promise(r => setTimeout(r, 15));
+    ok(failCandHits === 2, "用户点击重试按钮应触发第 2 次请求，实际：" + failCandHits);
   });
 };

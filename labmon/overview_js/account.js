@@ -977,8 +977,11 @@ function extCandsList() {
 }
 async function extCandsNeed(force = false) {
   if (!LIVE || !ME || EXT_CANDS.load) return;
-  if (!force && EXT_CANDS.at && Date.now() - EXT_CANDS.at < 30000 && Array.isArray(EXT_CANDS.list)) return;
+  const now = Date.now();
+  if (!force && EXT_CANDS.err) return;
+  if (!force && EXT_CANDS.at && now - EXT_CANDS.at < 30000 && Array.isArray(EXT_CANDS.list)) return;
   EXT_CANDS.load = true;
+  EXT_CANDS.at = now;
   EXT_CANDS.err = null;
   try {
     const r = await api("api/hosts/external/candidates", {cache: "no-store"}, {retry: true});
@@ -989,6 +992,7 @@ async function extCandsNeed(force = false) {
     EXT_CANDS.err = null;
   } catch (e) {
     EXT_CANDS.err = e.message || String(e);
+    EXT_CANDS.at = Date.now();
   }
   EXT_CANDS.load = false;
   if (EXT) render(false);

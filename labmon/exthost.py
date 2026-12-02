@@ -659,12 +659,15 @@ def host_user_activity(hid: str, snap: dict | None = None) -> dict[str, dict[str
 
 
 def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
-                          force_stop: bool = False, snap: dict | None = None, ssh_fn=None) -> dict:
+                          force_stop: bool = False, snap: dict | None = None, ssh_fn=None,
+                          sched_synced: bool = True, sched_err: str = "") -> dict:
     """撤回共享/授权后的收尾处理（唯一实现，#481）：
+    - 调用前须先经 overview.push_host_sched 将最新 sched.json（更新后的 allowed_projects）落盘到目标机；
     - 仅匹配当前快照中该主机上明确归属被撤回账号的项目（绝不误伤机主、其他成员或无主项目）；
-    - 若 force_stop=True，对这些项目的在跑任务走 queuectl.kill_job 受控终止；
+    - 若 force_stop=True 且 sched_synced=True，对这些项目的在跑任务走 queuectl.kill_job 受控终止；
+      若 sched_synced=False，跳过强停以防释放槽位后 worker 按旧白名单继续放行后续任务，并如实计为失败；
     - 逐受影响项目经 records.tell(pid, "host_share", ...) 发送脱敏通知；
-    - 返回结构化回执字典（含模式、受影响项目、已发终止与失败明细）。"""
+    - 返回结构化回执字典（含模式、白名单是否已同步落盘、受影响项目、已发终止与失败明细）。"""
     revoked_low = {u.lower() for u in revoked if u}
     s = snapshot() if snap is None else snap
     by_proj = _host_projects_snapshot(hid, snap=s)
@@ -679,6 +682,7 @@ def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
     graceful_running_count = 0
     by_user: dict[str, dict[str, int]] = {}
     from . import queuectl as QCTL
+    sync_note = "已立即停止在该机放行新任务" if sched_synced else f"配置已更新，主机暂不可达（{sched_err or '同步失败'}），将在重连同步后停止放行新任务"
 
     for pid, info in affected:
         po = U.owner_of(pid) or ""
@@ -687,23 +691,33 @@ def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
         proj_stopped: list[str] = []
         proj_failed: list[str] = []
         if force_stop and runs:
-            for j in runs:
-                jname = str(j.get("name") or "")
-                if not jname:
-                    continue
-                try:
-                    QCTL.kill_job(
-                        None, pid, hid, jname,
-                        root=j.get("root"), snap=s, ssh_fn=ssh_fn,
-                        actor_override=who.name,
-                    )
-                    stopped_count += 1
-                    u_stat["stopped"] += 1
-                    proj_stopped.append(jname)
-                except QCTL.QueueError as e:
+            if not sched_synced:
+                reason = f"放行白名单尚未同步落盘（{sched_err or '主机暂不可达'}），已跳过强停以防误放后续任务"
+                for j in runs:
+                    jname = str(j.get("name") or "")
+                    if not jname:
+                        continue
                     stop_failed_count += 1
                     u_stat["failed"] += 1
-                    proj_failed.append(f"{jname}（{e.msg}）")
+                    proj_failed.append(f"{jname}（{reason}）")
+            else:
+                for j in runs:
+                    jname = str(j.get("name") or "")
+                    if not jname:
+                        continue
+                    try:
+                        QCTL.kill_job(
+                            None, pid, hid, jname,
+                            root=j.get("root"), snap=s, ssh_fn=ssh_fn,
+                            actor_override=who.name,
+                        )
+                        stopped_count += 1
+                        u_stat["stopped"] += 1
+                        proj_stopped.append(jname)
+                    except QCTL.QueueError as e:
+                        stop_failed_count += 1
+                        u_stat["failed"] += 1
+                        proj_failed.append(f"{jname}（{e.msg}）")
         elif runs:
             for j in runs:
                 if j.get("name"):
@@ -715,33 +729,37 @@ def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
             extra_fail = f"；另有 {len(proj_failed)} 个未能发停（{'；'.join(proj_failed[:3])}）" if proj_failed else ""
             text = (
                 f"主机 {hid} 已撤回对你的共享授权，并已向本项目在该机运行中的 {len(proj_stopped)} 个任务（{names_s}）"
-                f"发送受控终止请求{extra_fail}；已停止在该机放行新任务，请将其余任务迁往其他可用主机"
+                f"发送受控终止请求{extra_fail}；{sync_note}，请将其余任务迁往其他可用主机"
             )
         elif proj_failed:
             text = (
-                f"主机 {hid} 已撤回对你的共享授权（已停止放行新任务）；尝试终止运行中任务时部分失败："
+                f"主机 {hid} 已撤回对你的共享授权（{sync_note}）；尝试终止运行中任务时失败："
                 f"{'；'.join(proj_failed[:3])}，请尽快手动处理或迁往其他可用主机"
             )
         elif runs:
             text = (
-                f"主机 {hid} 已撤回对你的共享授权：已立即停止在该机放行新任务，当前运行中的 {len(runs)} 个任务将自然跑完，"
+                f"主机 {hid} 已撤回对你的共享授权：{sync_note}，当前运行中的 {len(runs)} 个任务将自然跑完，"
                 f"请勿再向该机提交新队列，待跑任务请迁往其他可用主机"
             )
         else:
             text = (
-                f"主机 {hid} 已撤回对你的共享授权：已立即停止在该机放行新任务，请将已登记队列或待跑任务迁往其他可用主机"
+                f"主机 {hid} 已撤回对你的共享授权：{sync_note}，请将已登记队列或待跑任务迁往其他可用主机"
             )
         RC.tell(pid, "host_share", text, src=f"{who.name} 撤回主机共享")
 
-    return {
+    out = {
         "revoked": list(revoked),
         "mode": "force_stop" if force_stop else "graceful",
+        "sched_synced": bool(sched_synced),
         "affected_count": len(affected),
         "stopped_count": stopped_count,
         "stop_failed_count": stop_failed_count,
         "graceful_running_count": graceful_running_count,
         "by_user": by_user,
     }
+    if not sched_synced and sched_err:
+        out["sched_error"] = sched_err
+    return out
 
 
 def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None,
@@ -764,7 +782,12 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
         old_other = set(host_shared_users(old)) if is_personal_host(old) else set(host_users(old))
         new_other = set(host_shared_users(new)) if is_personal_host(new) else set(host_users(new))
         new_owner_low = host_owner(new)
-        revoked = sorted(u for u in (old_other - new_other) if u != new_owner_low)
+        new_is_pers = is_personal_host(new)
+        admin_lows = set() if new_is_pers else {a.lower() for a in U.admins()}
+        revoked = sorted(
+            u for u in (old_other - new_other)
+            if u and u != "*" and u.lower() != new_owner_low and u.lower() not in admin_lows
+        )
         users_changed = (set(host_users(old)) != set(host_users(new))) or owner_changed
         key_info = None
         if new_managed:
@@ -794,14 +817,22 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
             agent_tok, agent_tok_info = AG.issue_token(hid, who.name)
     revoked_summary = None
     if revoked:
+        from . import overview as OV
+        # 必须先将更新后的 sched.json（收紧 allowed_projects）同步落盘到目标机，再发送任何受控终止请求，
+        # 防止 worker 强停当前任务腾出槽位后按旧白名单立即放行被撤回者的后续排队任务（#481）
+        saved_host = next((h for h in user_hosts() if str(h.get("id")) == hid), new)
+        sched_ok, sched_err = OV.push_host_sched(saved_host, ssh_fn=ssh_fn)
         revoked_summary = _handle_revoked_users(
             hid, revoked, who, force_stop=force_stop, snap=snap, ssh_fn=ssh_fn,
+            sched_synced=sched_ok, sched_err=sched_err,
         )
     msg_parts = [f"已更新外部主机 {hid}"]
     if agent_tok:
         msg_parts.append("已自动颁发新 Agent 令牌，请复制保存")
     if revoked_summary:
         rev_names = "、".join(revoked_summary["revoked"])
+        synced = bool(revoked_summary.get("sched_synced", True))
+        sync_tail = "并停止放行新任务" if synced else f"（主机暂不可达：{revoked_summary.get('sched_error') or '同步失败'}，重连后将停止放行新任务）"
         if revoked_summary["stopped_count"]:
             msg_parts.append(
                 f"已撤回 {rev_names} 的共享并向 {revoked_summary['stopped_count']} 个在跑任务发送受控终止请求"
@@ -809,14 +840,19 @@ def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = 
             )
         elif revoked_summary["stop_failed_count"]:
             msg_parts.append(
-                f"已撤回 {rev_names} 的共享并停止放行新任务，但 {revoked_summary['stop_failed_count']} 个在跑任务终止失败"
+                f"已撤回 {rev_names} 的共享{sync_tail}，但 {revoked_summary['stop_failed_count']} 个在跑任务未能终止"
             )
         elif revoked_summary["graceful_running_count"]:
-            msg_parts.append(
-                f"已撤回 {rev_names} 的共享（温和收尾：已停放新任务，{revoked_summary['graceful_running_count']} 个在跑任务将自然跑完）"
-            )
+            if synced:
+                msg_parts.append(
+                    f"已撤回 {rev_names} 的共享（温和收尾：已停放新任务，{revoked_summary['graceful_running_count']} 个在跑任务将自然跑完）"
+                )
+            else:
+                msg_parts.append(
+                    f"已撤回 {rev_names} 的共享（配置已更新，{revoked_summary['graceful_running_count']} 个在跑任务将自然跑完；主机重连后停止放行新任务）"
+                )
         else:
-            msg_parts.append(f"已撤回 {rev_names} 的共享并停止放行新任务")
+            msg_parts.append(f"已撤回 {rev_names} 的共享{sync_tail}")
     out = {
         "host": _host_view(new, key_info),
         "pubkey": key_info["pubkey"] if key_info else None,
