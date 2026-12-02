@@ -46,7 +46,7 @@ from .collect import eta_by_progress, write_page
 from .config import POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_platform, host_pool, host_share, host_transport, is_agent, is_pool_id, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
-from .state import append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
+from .state import _lock as _state_lock, append_row, load_json, load_rows, parse_rows, save_json, snapshot, state_dir, usage_file, usage_hosts, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
 from .worker.pure import cycle_wake_key, is_hold, list_path, person_use
@@ -951,7 +951,11 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True) -> dict | 
             "archived": archived_rows(),     # 已归档的项目（projects.json，新的在前）：侧栏「已归档」与它的抽屉
             "hostcheck": HC.view(t),                  # 看板服务所在机的体检（#166）：总览的「看板服务」小卡；不是 WSL 时 None
             "server": LS.view(t)}                     # 服务租约（#163）：这台是主还是备用；备用时不写快照，看板服务发页面时现填
-    save_json(sd / "snapshot.json", snap)
+    snap_path = sd / "snapshot.json"
+    with _state_lock(snap_path):
+        from . import queuectl as QCTL
+        QCTL.merge_recent_regs(snap["regs"], t)
+        save_json(snap_path, snap)
     write_page("overview.html", snap, sd / "index.html")
     return snap
 
