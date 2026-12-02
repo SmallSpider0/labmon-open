@@ -850,32 +850,58 @@ raise SystemExit(main(["host", "list"]))
         resolved = dist.resolve_fixed(fake_cmd)
         self.assertEqual(resolved, fake_exe.resolve())
         self.assertEqual(resolved.parent.parent.name, self.commit)
-        # Windows 无软链权限回退复制：托管副本随版本自动更新，且漂移时 skill_status 准确报 stale_copy
+        # Windows 无软链权限回退复制：托管副本随版本自动更新、保留相对文档引用、不覆盖非托管固定入口，且漂移时 skill_status 报 stale_copy
         win_home = self.root / "win_home"
         (win_home / ".claude").mkdir(parents=True)
-        v1 = self.root / "skill_v1"
-        v2 = self.root / "skill_v2"
-        v1.mkdir()
-        v2.mkdir()
-        (v1 / "SKILL.md").write_text("# v1\n", encoding="utf-8")
-        (v2 / "SKILL.md").write_text("# v2\n", encoding="utf-8")
+        pkg1 = self.root / "pkg_v1"
+        pkg2 = self.root / "pkg_v2"
+        for pkg, tag in ((pkg1, "v1"), (pkg2, "v2")):
+            (pkg / "skills/lab-experiments").mkdir(parents=True)
+            (pkg / "docs").mkdir(parents=True)
+            (pkg / "README.md").write_text(f"# README {tag}\n", encoding="utf-8")
+            (pkg / "docs/api.md").write_text(f"# API {tag}\n", encoding="utf-8")
+            (pkg / "skills/lab-experiments/SKILL.md").write_text(
+                f"# {tag}\n参见 [接口](../../docs/api.md) 与 [总览](../../README.md)\n", encoding="utf-8"
+            )
+        v1 = pkg1 / "skills/lab-experiments"
+        v2 = pkg2 / "skills/lab-experiments"
         with (patch.object(dist, "_is_win", return_value=True),
               patch.object(Path, "home", return_value=win_home),
               patch.dict(os.environ, {"XDG_DATA_HOME": str(win_home / "data")}),
               patch.object(Path, "symlink_to", side_effect=OSError("no symlink privilege"))):
+            # 非托管固定入口在未传 force 时绝不被覆盖
+            fixed_dir = win_home / "data/labmon/skills/lab-experiments"
+            fixed_dir.mkdir(parents=True)
+            (fixed_dir / "custom.txt").write_text("user-owned", encoding="utf-8")
+            warn_notes = dist._link_skill(v1)
+            self.assertTrue(any("已被占用" in n for n in warn_notes))
+            self.assertTrue((fixed_dir / "custom.txt").is_file())
+            shutil.rmtree(fixed_dir)
+            # 正常安装与自动更新
             dist._link_skill(v1)
             client_skill = win_home / ".claude/skills/lab-experiments"
-            self.assertEqual((client_skill / "SKILL.md").read_text(encoding="utf-8"), "# v1\n")
+            self.assertIn("_refs/docs/api.md", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue((client_skill / "_refs/docs/api.md").is_file())
+            self.assertTrue((client_skill / "_refs/README.md").is_file())
             self.assertTrue(dist.skill_status()["ok"])
-            # 更新为 v2：无需 force 自动同步刷新客户端托管副本
+            # 更新为 v2：无需 force 自动同步刷新固定入口与客户端托管副本
             dist._link_skill(v2)
-            self.assertEqual((client_skill / "SKILL.md").read_text(encoding="utf-8"), "# v2\n")
+            self.assertIn("# v2", (client_skill / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("# API v2", (client_skill / "_refs/docs/api.md").read_text(encoding="utf-8"))
             self.assertTrue(dist.skill_status()["ok"])
             # 若客户端副本停留在旧版本，skill_status 报告 stale_copy
             (client_skill / dist.MANAGED_SKILL_MARK).write_text("outdated-sig\n", encoding="utf-8")
             st_drift = dist.skill_status()
             self.assertFalse(st_drift["ok"])
             self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
+        # 模拟 Windows 无 os.fchmod：write_atomic(..., mode=0o600) 与 upsert_client_toml 正常写入
+        import types
+        from labmon import state as ST
+        win_conf = self.root / "win_conf/client.toml"
+        fake_os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if k != "fchmod"})
+        with patch.object(ST, "os", fake_os):
+            dist.upsert_client_toml(url="https://board.example/pfx/", conf_path=win_conf, source="install.ps1")
+        self.assertIn('url = "https://board.example/pfx"', win_conf.read_text(encoding="utf-8"))
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
@@ -889,3 +915,12 @@ raise SystemExit(main(["host", "list"]))
             )
             pem = ca_crt.read_bytes()
             self.assertEqual(dist.ca_cert(pem), pem)
+            # 相对路径 --ca-file ./ca_only.crt 在切换目录前正确解析
+            rel_home = self.root / "rel_ca_home"
+            rel_env = {**env, "HOME": str(rel_home), "XDG_DATA_HOME": str(rel_home / ".local/share")}
+            subprocess.run(
+                ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/", "--ca-file", "./ca_only.crt"],
+                cwd=str(self.root), env=rel_env, capture_output=True, text=True, check=True,
+            )
+            rel_conf = tomllib.loads((rel_home / ".config/labmon/client.toml").read_text(encoding="utf-8"))
+            self.assertTrue(Path(rel_conf["servers"][0]["ca"]).is_file())

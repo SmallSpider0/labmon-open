@@ -65,12 +65,20 @@ try {
     if ($LASTEXITCODE -ne 0 -or -not $Commit) { throw "[labmon] 无法读取提交号" }
 
     Write-Host "[labmon] 通过 dist.bootstrap_install 安装到独立虚拟环境（提交 $($Commit.Substring(0, 7))）..."
+    # 在 Push-Location 切换目录前，先基于用户当前目录把相对 -CaFile 解析为绝对路径
+    $ResolvedCa = $CaFile
+    if ($ResolvedCa) {
+        if ($ResolvedCa.StartsWith("~")) {
+            $ResolvedCa = Join-Path $env:USERPROFILE $ResolvedCa.Substring(1).TrimStart("\", "/")
+        }
+        $ResolvedCa = [System.IO.Path]::GetFullPath($ResolvedCa)
+    }
     # 通过 JSON 文件传参，避免 PowerShell 5.1 丢弃空字符串参数或转义引号问题
     $Payload = @{
         commit     = $Commit
         url        = $Url
         public_url = $PublicUrl
-        ca_file    = $CaFile
+        ca_file    = $ResolvedCa
         fixed_out  = $FixedOut
         source     = "install.ps1"
     } | ConvertTo-Json -Compress

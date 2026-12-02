@@ -349,8 +349,40 @@ def _managed_sig(src: Path) -> str:
     return h.hexdigest()
 
 
+_DOC_LINK_RE = re.compile(r"\.\./\.\./(README\.md|docs/|examples/)")
+
+
+def _materialize_refs(dst: Path, src: Path) -> None:
+    """Windows 回退复制 skill 目录时，一并保留 SKILL.md 引用的 README/docs/examples 相对文档布局。"""
+    if (dst / "_refs").is_dir():
+        return
+    pkg = src.parent.parent
+    refs = dst / "_refs"
+    copied = False
+    for name in ("README.md", "docs", "examples"):
+        item = pkg / name
+        if not item.exists():
+            continue
+        refs.mkdir(parents=True, exist_ok=True)
+        out = refs / name
+        if item.is_dir():
+            shutil.copytree(item, out, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, out)
+        copied = True
+    if not copied:
+        return
+    for md in dst.rglob("*.md"):
+        if "_refs" in md.relative_to(dst).parts:
+            continue
+        text = md.read_text(encoding="utf-8")
+        rewritten = _DOC_LINK_RE.sub(r"_refs/\1", text)
+        if rewritten != text:
+            md.write_text(rewritten, encoding="utf-8")
+
+
 def _sync_dir(dst: Path, src: Path) -> None:
-    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为受托管目录复制（带 .labmon-managed 签名）。"""
+    """尽量原子软链 dst -> src；Windows 无目录软链权限时安全回退为受托管目录复制（带 .labmon-managed 签名与 _refs 文档）。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         _swap(dst, src)
@@ -361,6 +393,7 @@ def _sync_dir(dst: Path, src: Path) -> None:
         if os.path.lexists(dst):
             _remove_path(dst)
         shutil.copytree(src, dst)
+        _materialize_refs(dst, src)
         (dst / MANAGED_SKILL_MARK).write_text(sig + "\n", encoding="utf-8")
 
 
@@ -478,7 +511,8 @@ def _link_skill(src: Path, *, force: bool = False) -> list[str]:
         return []
     fixed = skill_entry()
     if os.path.lexists(fixed) and not fixed.is_symlink():
-        if not force and not _is_win():
+        managed_fixed = _is_win() and fixed.is_dir() and (fixed / MANAGED_SKILL_MARK).is_file()
+        if not force and not managed_fixed:
             return [f"告警：skill 固定入口 {fixed} 已被占用，没有更新；运行 labmon update --force-skill（或 labmon skill sync --force）一键覆盖，或移开后跑 labmon update"]
         try:
             _remove_path(fixed)

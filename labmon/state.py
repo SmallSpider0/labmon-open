@@ -66,11 +66,12 @@ def write_atomic(path: Path, text: str | bytes, mode: int | None = None) -> None
         if raw:
             tmp.write_bytes(text)
         else:
-            tmp.write_text(text)
+            tmp.write_text(text, encoding="utf-8")
     else:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-        os.fchmod(fd, mode)                       # umask 会削掉 os.open 给的权限，这里按 mode 定死
-        with os.fdopen(fd, "wb" if raw else "w") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)                   # umask 会削掉 os.open 给的权限，这里按 mode 定死（Windows 无 fchmod 时跳过）
+        with os.fdopen(fd, "wb" if raw else "w", encoding=None if raw else "utf-8") as f:
             f.write(text)
     os.replace(tmp, path)
 

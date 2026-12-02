@@ -111,8 +111,22 @@ git clone --depth 1 --branch main "$REPO" "$SRC_DIR"
 COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
 
 echo "[labmon] 通过 dist.bootstrap_install 安装到独立虚拟环境（提交 ${COMMIT:0:7}）..."
-"$PY" -c 'import json, sys; open(sys.argv[1], "w", encoding="utf-8").write(json.dumps({"commit": sys.argv[2], "url": sys.argv[3], "public_url": sys.argv[4], "ca_file": sys.argv[5], "fixed_out": sys.argv[6], "source": "install.sh"}))' \
-  "$ARGS_JSON" "$COMMIT" "$BOARD_URL" "$PUBLIC_URL" "$CA_FILE" "$FIXED_OUT"
+# 在切换目录到临时仓库前，先基于调用者原始工作目录把相对 --ca-file 解析为绝对路径
+"$PY" -c '
+import json, sys
+from pathlib import Path
+ca = sys.argv[5].strip()
+if ca:
+    ca = str(Path(ca).expanduser().resolve())
+Path(sys.argv[1]).write_text(json.dumps({
+    "commit": sys.argv[2],
+    "url": sys.argv[3],
+    "public_url": sys.argv[4],
+    "ca_file": ca,
+    "fixed_out": sys.argv[6],
+    "source": "install.sh",
+}), encoding="utf-8")
+' "$ARGS_JSON" "$COMMIT" "$BOARD_URL" "$PUBLIC_URL" "$CA_FILE" "$FIXED_OUT"
 
 (cd "$SRC_DIR" && "$PY" -m labmon.dist --bootstrap-json "$ARGS_JSON")
 
