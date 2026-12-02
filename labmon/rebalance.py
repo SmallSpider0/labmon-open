@@ -199,17 +199,20 @@ def _host_person_weights(hosts: list[dict], pm: dict[str, dict], sw: dict | None
             host_pool.setdefault(hid, pid)
     pool_pw: dict[str, dict[str, float]] = {}
     if pm:
-        from . import fleet as F
-        fcfg = F.conf()
         has_mw = any(pcfg.get("member_weights") for pcfg in pm.values())
-        users_map = names = None
         if has_mw:
-            from . import users as U
+            from . import fleet as F, users as U
+            try:
+                fcfg = F.conf()
+            except ConfigError:
+                fcfg = None
             users_map = U._read().get("users") or {}
             names = U.people_of(users_map)
-        for pid, pcfg in pm.items():
-            mw = pcfg.get("member_weights") or {}
-            pool_pw[pid] = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+            for pid, pcfg in pm.items():
+                mw = pcfg.get("member_weights") or {}
+                pool_pw[pid] = F.pool_person_weights(mw, fcfg, users_map=users_map, names=names) if mw else {}
+        else:
+            pool_pw = {pid: {} for pid in pm}
     out: dict[str, dict[str, float]] = {}
     for e in hosts:
         hid = e["id"]

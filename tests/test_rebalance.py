@@ -254,6 +254,10 @@ class GlobalRebalanceTest(unittest.TestCase):
             self.assertNotIn("pa2", out_c)
             self.assertEqual(out_c.get("ad", {}).get("target"), "h3")
             self.assertNotIn("zc", out_c)
+            # [fleet] 配置有错时降级 fcfg=None 照常完成建议，不抛 ConfigError
+            with mock.patch.object(F, "conf", side_effect=RB.ConfigError("bad fleet")):
+                out_bad = RB.suggest([h1, h2, h3], None, NOW, sw=sw_c, scope_hosts=[], pool_map=pm)
+            self.assertEqual(out_bad.get("za", {}).get("target"), "h1")
 
     def test_idle_and_room_cleared_after_high_priority_takes_host(self):
         """目标机原本 idle / room 被高优项目占掉后，低优项目不再按 idle 或 room 放宽门槛误报。"""
