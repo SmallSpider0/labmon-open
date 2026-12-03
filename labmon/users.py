@@ -2428,9 +2428,7 @@ def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = 
     for h in out.get("hosts") or []:
         if not isinstance(h, dict):
             continue
-        for r in h.get("done") or []:
-            if isinstance(r, dict) and r.get("project"):
-                pids.add(str(r["project"]))
+        pids |= _host_projects(h)
         b = h.get("borrow")
         if isinstance(b, dict):
             for p in b.get("for") or []:
@@ -2439,19 +2437,6 @@ def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = 
             for w in b.get("late") or []:
                 if isinstance(w, dict) and w.get("project"):
                     pids.add(str(w["project"]))
-        st = h.get("status")
-        if not isinstance(st, dict):
-            continue
-        for key in ("running", "external", "waiting", "queues", "todo", "voided"):
-            for item in st.get(key) or []:
-                if isinstance(item, dict) and item.get("project"):
-                    pids.add(str(item["project"]))
-        for ln in (st.get("plan") or {}).get("lanes") or []:
-            if isinstance(ln, dict) and ln.get("project"):
-                pids.add(str(ln["project"]))
-        for gp in st.get("gpu_procs") or []:
-            if isinstance(gp, dict) and gp.get("project"):
-                pids.add(str(gp["project"]))
     for occ_src in (out.get("occ"), raw_occ):
         if isinstance(occ_src, dict):
             for rows in occ_src.values():
