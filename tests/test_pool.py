@@ -1005,6 +1005,36 @@ members = ["alice"]
             P.tick([h1_full_vram, h2_full_vram], regs_h2, self.sw, self.t, move_fn=lambda *a: None, fit_fn=busy_fit)
         self.assertEqual(fit_calls, [])
 
+        # A2. 纯 CPU 清单（gpus=0 或等待「等独占整机的任务」）在全池满显存时不被显存短路，可正常探测并搬到有 CPU 空位的 h1（Codex P2）
+        h2_cpu_wait = make_host_entry(
+            "h2", gpus=2, busy_gpus=2, t=self.t,
+            waiting=[
+                {"name": "c0", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/cpu0.txt",
+                 "since": self.t - 700, "gpus": 0, "why": "等独占整机的任务"},
+                {"name": "c1", "project": "pc", "root": "/data/lab/pc", "queue": "jobs/cpu1.txt",
+                 "since": self.t - 700, "why": "等独占整机的任务"},
+            ],
+        )
+        for g in h2_cpu_wait["status"]["info"]["gpus"]:
+            g["total"], g["used"], g["free"] = 40000.0, 39500.0, 500.0
+        regs_cpu = [{"host": "h2", "state": "active", "queues": [
+            {"root": "/data/lab/pc", "jobs": "jobs/cpu0.txt", "project": "pc", "pool": "a100"},
+            {"root": "/data/lab/pc", "jobs": "jobs/cpu1.txt", "project": "pc", "pool": "a100"},
+        ]}]
+        cpu_calls = []
+
+        def cpu_fit(pcfg, it, cands):
+            cpu_calls.append(it["jobs"])
+            return {"head": it["head"], "need": {"ngpu": 0, "est_min": 30}, "hosts": {
+                h: {"ok": False, "nofit": False, "free_cards": 0, "free_vram": 500, "same_proj": False,
+                    "load": {"running": 2, "queued": 0, "until": self.t + 1800}}
+                for h in cands
+            }}
+
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_full_vram, h2_cpu_wait], regs_cpu, self.sw, self.t, move_fn=lambda *a: None, fit_fn=cpu_fit)
+        self.assertEqual(set(cpu_calls), {"jobs/cpu0.txt", "jobs/cpu1.txt"})
+
         # B. 全池无空卡但其他健康主机仍有显存余量（20000 MiB）：每轮最多探测 POOL_STEAL_PROBE_MAX 条，失败后进 180s 冷却
         h1_busy = make_host_entry("h1", gpus=2, busy_gpus=2, t=self.t)
         h2_busy = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t)

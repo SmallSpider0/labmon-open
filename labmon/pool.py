@@ -760,10 +760,13 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     other_idle = any(idle_by_host.get(h, 0) > 0 for h in other_healthy)
                     if not other_idle and waited < POOL_WAIT_S:
                         continue
-                    # 全池无空卡且其他健康主机均无明显显存余量时，显存/卡受限清单直接跳过无意义 SSH fit 探测（#554）
-                    if (not other_idle
-                            and not any(vram_room_by_host.get(h, True) for h in other_healthy)
-                            and any(tok in why_s for tok in ("显存", "独占", "卡"))):
+                    # 全池无空卡且其他健康主机均无明显显存余量时，仅对需 GPU 且因显存/GPU 卡受限的清单跳过无意义 SSH fit（#554）；
+                    # 纯 CPU 清单（gpus=0）或等待「独占整机」时不短路，避免错过其他健康机的 CPU/内存空位。
+                    vram_wait = (
+                        w0.get("gpus") != 0
+                        and (any(tok in why_s for tok in ("显存", "卡")) or ("独占" in why_s and "整机" not in why_s))
+                    )
+                    if not other_idle and not any(vram_room_by_host.get(h, True) for h in other_healthy) and vram_wait:
                         continue
                     last_pr = probe_at.get(lk)
                     if last_pr and t - float(last_pr.get("t") or 0) < POOL_PROBE_COOL_S:

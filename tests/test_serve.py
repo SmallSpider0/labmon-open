@@ -3509,12 +3509,14 @@ class CollectorTest(unittest.TestCase):
         绝不逼出第二轮完整采集；若变更发生在旧轮进行中，仍等待旧轮之后的新配置轮次完成。"""
         from labmon.serve import _Collector
         seq = []
+        entered = threading.Event()
 
         class Slow(_Collector):
             interval = 100
 
             def once(self):
                 seq.append(time.time())
+                entered.set()
                 time.sleep(0.25)
 
         c = Slow()
@@ -3525,22 +3527,27 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual((c.started, c.runs), (1, 1))
 
         # 场景 1：空闲时 wake_dirty() 唤醒第 2 轮，紧接着非 fresh collect_now() 复用该轮，仅跑到 runs==2，不跑第 3 轮
+        entered.clear()
         c.wake_dirty()
-        time.sleep(0.05)                                                        # 让第 2 轮已开始（started==2, runs==1）
+        self.assertTrue(entered.wait(5))                                        # 确认第 2 轮已开始且仍在运行中（started==2, runs==1）
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
         self.assertEqual(c.runs, 2)
+        time.sleep(0.15)                                                        # 确认不会残留 wake 标志在后台白跑第 3 轮（Codex P2）
+        self.assertEqual((c.started, c.runs), (2, 2))
         # 紧接着再发普通 collect_now(fresh=False)（无新 dirty）：仍在 MIN_GAP 内返回 cached
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "cached")
-        self.assertEqual(c.runs, 2)
+        self.assertEqual((c.started, c.runs), (2, 2))
 
         # 场景 2：旧轮（第 3 轮）进行中发生 wake_dirty()：collect_now(fresh=False) 等到第 4 轮（新配置）完成，不多跑第 5 轮
+        entered.clear()
         c.last_end = 0
         c.wake.set()
-        with c.cond:
-            self.assertTrue(c.cond.wait_for(lambda: c.started >= 3, 5))
+        self.assertTrue(entered.wait(5))                                        # 确认第 3 轮已开始且仍在运行中（started==3, runs==2）
         c.wake_dirty()                                                          # _dirty_after = 3
         self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
         self.assertEqual(c.runs, 4)
+        time.sleep(0.15)
+        self.assertEqual((c.started, c.runs), (4, 4))
 
 
 class ProjectReloadTest(unittest.TestCase):

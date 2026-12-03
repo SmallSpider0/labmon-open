@@ -449,7 +449,8 @@ class _Collector:
             if not fresh and not dirty_pending and time.time() - self.last_end < MIN_GAP:
                 return "cached"
             n = self.started if fresh else (max(self.runs, self._dirty_after) if dirty_pending else self.runs)
-            self.wake.set()
+            if self.started <= n:
+                self.wake.set()
             return "done" if self.cond.wait_for(lambda: self.runs > n, timeout if timeout is not None else self.TIMEOUT) else None
 
 
