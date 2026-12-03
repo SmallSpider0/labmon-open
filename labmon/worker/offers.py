@@ -95,12 +95,6 @@ class OffersMixin:
                         "par_dep_win": par_dep_win, "pool": lp_pool, "busy": busy})
         return out
 
-    def _cand_card_share(self, p, c):
-        """按唯一实现 Worker.cards -> card_share() 计算挪入候选行的单任务占卡份额（#545，供看板累加虚拟卡·时）。"""
-        e = _S.estimate(self.hist, dict(c["h"], name=c["name"], project=p, root=c["root"], queue=c["queue"]),
-                        live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
-        return round(self.cards(c["h"]["ngpu"], e["vram"], c["h"].get("excl")), 3)
-
     def offers(self, qs, base, now, pol, focus, use, info, held=(), card_cap=None, guest_whole=None, owner_extra=None):
         """这台能接别的主机上哪些任务、接来后几点跑完（写进状态的 offers，看板汇总成挪法建议；labmon 不改清单、不改放行）。
         每个项目（别的在用主机上有没跑完的清单的）一项。挪哪些：从别的主机上这个项目排得最晚的清单（跑不了的算最晚）取队尾还没开跑的一行，
@@ -197,8 +191,7 @@ class OffersMixin:
                     break
                 c = cands[k - 1]
                 item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
-                            dep=self.dep_waiting(p, c["h"]), ngpu=c["h"]["ngpu"],
-                            card_share=self._cand_card_share(p, c))
+                            dep=self.dep_waiting(p, c["h"]), ngpu=c["h"]["ngpu"], charge=got[3])
                 if c["h"].get("excl"):
                     item["excl"] = c["h"]["excl"]
                 o["jobs"].append(item)
@@ -316,7 +309,7 @@ class OffersMixin:
             c = cands[k - 1]
             item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
                         dep=self.dep_waiting(p, c["h"]), rest=got[2].get((c["root"], c["queue"]), round(now)),
-                        ngpu=c["h"]["ngpu"], card_share=self._cand_card_share(p, c))
+                        ngpu=c["h"]["ngpu"], charge=got[3])
             if c["h"].get("excl"):
                 item["excl"] = c["h"]["excl"]
             o["jobs"].append(item)
@@ -489,8 +482,10 @@ class OffersMixin:
         todo = [dict(ln, jobs=[n for n in ln["jobs"] if n not in gone.get((ln["root"], ln["queue"]), ())]) for ln in self.todo if ln["project"] == p]
         own = self.proj_lanes(self.host, todo, {"lanes": lanes}, cx["mine"], cx["held"], include_pool=True, external=cx.get("mine_ext"))
         ends = [ln["end"] for ln in own]
+        charge = round(sum(max(0.0, e["t1"] - e["t0"]) / 3600.0 * jobs[e["_i"] - n0]["cards"] for e in moved), 4)
         return (round(max(e["t1"] for e in moved)), None if None in ends else round(max([cx["now"]] + ends)),
-                {(ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in own if (ln["root"], ln["queue"]) in gone})
+                {(ln["root"], ln["queue"]): ln["end"] and round(ln["end"]) for ln in own if (ln["root"], ln["queue"]) in gone},
+                charge)
 
     def local_cards(self):
         """offers 的同机多开车道能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不出的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不出；

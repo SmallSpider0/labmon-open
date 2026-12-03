@@ -26,6 +26,7 @@ def _offer(
     ngpu: int | None = None,
     excl: str | None = None,
     card_share: float | None = None,
+    charge: float | None = None,
 ) -> dict:
     """构造一项 worker offer：原清单排到 NOW + src_end_h*H，每行耗时 step_h*H，挪前 k 行到目标机后在 free_h + k*step_h 完成。"""
     jobs = []
@@ -51,6 +52,8 @@ def _offer(
             item["excl"] = excl
         if card_share is not None:
             item["card_share"] = card_share
+        if charge is not None:
+            item["charge"] = charge * k
         jobs.append(item)
     return {
         "project": proj,
@@ -1464,6 +1467,33 @@ class RebalanceBoundary545Test(unittest.TestCase):
         self.assertIn("pa2", out)
         self.assertNotIn("pb1", out)
         self.assertEqual({out["pa1"]["target"], out["pa2"]["target"]}, {"t1", "t2"})
+
+    def test_virtual_usage_excludes_queue_wait_via_charge(self):
+        """#545 P2 回归：目标机需等待其他项目 10 小时后才跑 1 小时（end=NOW+11h），虚拟用量仅累加 1 卡·时而非 11 卡·时。"""
+        # alice（use=0）有 pa1/pa2；bob（use=5.0）有 pb1。
+        # t1 被其他项目占卡 10h，pa1 挪到 t1 后需等 10h、实际只跑 1h（end=NOW+11h, charge=1.0），原处 15h 完工（收益 4h）。
+        # t2 为空机，pa2 与 pb1 竞争 t2（各跑 3h，原处 6h 完工）。
+        sw = {"owner": {"pa1": "alice", "pa2": "alice", "pb1": "bob"}, "weight": {}, "focus": {}}
+        o_pa1_t1 = _offer("pa1", "o1", src_end_h=15, step_h=1, n=1, free_h=10, ngpu=1, charge=1.0)
+        # 模拟目标机没有本项目的排队（free=NOW），10h 等待来自其他项目占卡，因此 end=NOW+11h、free=NOW，挪走后原处 rest=NOW+11h（整批提前 4h >= 1.5h）
+        o_pa1_t1["free"] = NOW
+        o_pa1_t1["jobs"][0]["own"] = NOW
+        o_pa1_t1["jobs"][0]["rest"] = NOW + 11 * H
+        t1 = _host("t1", [o_pa1_t1], ngpus=1, share={"use": {"pa1": 0.0, "pa2": 0.0, "pb1": 5.0}, "weight": {}})
+        t2 = _host(
+            "t2",
+            [
+                _offer("pa2", "o2", src_end_h=6, step_h=3, n=1, idle=True, ngpu=1, charge=3.0),
+                _offer("pb1", "o3", src_end_h=6, step_h=3, n=1, idle=True, ngpu=1, charge=3.0),
+            ],
+            ngpus=1,
+            share={"use": {"pa1": 0.0, "pa2": 0.0, "pb1": 5.0}, "weight": {}},
+        )
+        out = RB.suggest([t1, t2], None, NOW, sw=sw)
+        # 第 1 轮 pa1 拿 t1 仅累加 1.0 卡·时（而非 end-t = 11.0），alice 合计 1.0 < bob 5.0，故第 2 轮 pa2 仍优先赢得 t2
+        self.assertEqual(out["pa1"]["target"], "t1")
+        self.assertEqual(out["pa2"]["target"], "t2")
+        self.assertNotIn("pb1", out)
 
     def test_dep_chain_wakes_checks_upstream_project_scope(self):
         """#545 P2 回归：跨项目依赖场景按待迁移上游项目 up['proj'] 校验解堵目标权限，外层告警仍按下游 proj 组织。"""

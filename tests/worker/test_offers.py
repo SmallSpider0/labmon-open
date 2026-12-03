@@ -1621,17 +1621,19 @@ class OffersTest(UnitBase):
             st = json.loads(Path(w.p.status).read_text())
         o = next(x for x in st["offers"] if x["project"] == "pa")
         by_name = {j["name"]: j for j in o["jobs"]}
-        # 非独占共享卡小显存任务（4 GiB / 40 GiB 卡）：card_share 为 0.1 而非整卡 1.0
+        # 非独占共享卡小显存任务（4 GiB / 40 GiB 卡，est_min=120 → 2h）：charge = 0.1 * 2 = 0.2 卡·时
         self.assertEqual(by_name["j4"]["ngpu"], 1)
-        self.assertAlmostEqual(by_name["j4"]["card_share"], 0.1, places=3)
+        self.assertAlmostEqual(by_name["j4"]["charge"], 0.2, places=3)
         if "j3" in by_name:
             self.assertEqual(by_name["j3"]["ngpu"], 1)
             self.assertEqual(by_name["j3"]["excl"], "host")
-            self.assertEqual(by_name["j3"]["card_share"], 2.0)
+            # 累计前 2 行：j4 (0.2) + j3 (2 卡 * 2h = 4.0) = 4.2 卡·时
+            self.assertAlmostEqual(by_name["j3"]["charge"], 4.2, places=3)
         if "j2" in by_name:
             self.assertEqual(by_name["j2"]["ngpu"], 2)
             self.assertEqual(by_name["j2"]["excl"], "gpu")
-            self.assertEqual(by_name["j2"]["card_share"], 2.0)
+            # 累计前 3 行：4.2 + j2 (2 卡 * 2h = 4.0) = 8.2 卡·时
+            self.assertAlmostEqual(by_name["j2"]["charge"], 8.2, places=3)
 
 
 class RoomSuggestTest(unittest.TestCase):

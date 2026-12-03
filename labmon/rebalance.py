@@ -396,11 +396,15 @@ def _host_cutoff(e: dict) -> float | None:
 
 def _plan_charge(best: dict, orig_o: dict, t: float, total_gpus: int) -> float:
     """计算本次定案挪法的新增预计 GPU 卡·时（#545）：同机挪到已有清单不新增算力记 0；
-    优先读取 worker 按唯一实现 card_share() 透传的 card_share（非独占共享卡按显存占比折算），
-    仅对未升级老版本 worker 缺该字段时回退按 excl="host" / ngpu 计算。"""
+    优先读取 worker 基于 simulate() 实际运行区间 (t1 - t0) 与唯一实现 card_share() 透传的累计 charge（排除排队等待时间）；
+    仅对未升级老版本 worker 缺 charge 字段时，回退按时间跨度 × card_share / (excl="host" | ngpu) 估算。"""
     if best.get("local") and best.get("lane"):
         return 0.0
     k = len(best["jobs"])
+    if k > 0:
+        ch = orig_o["jobs"][k - 1].get("charge")
+        if isinstance(ch, (int, float)) and not isinstance(ch, bool):
+            return max(0.0, float(ch))
     if not best.get("local") and best.get("lane") and not best.get("before"):
         base0 = max(t, orig_o["free"]) if orig_o.get("free") is not None else t
     else:
