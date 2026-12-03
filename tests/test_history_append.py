@@ -289,6 +289,267 @@ returned = "2026-11-01"
         self.assertFalse(hist_path.exists())
         self.assertEqual(snap["history"], [])
 
+    def test_build_history_debounce_preserves_memory_long_term_cpu_diff_and_ok_flip(self):
+        """Issue #542：高频 build() 按最小间隔防抖落盘，ok 翻转立即落盘，内存 hist / _long_term / cpu_ns 差分均不受损。"""
+        cfg_path = self.d / "monitor_debounce.toml"
+        cfg_path.write_text(
+            """
+id = "demo-debounce"
+title = "防抖测试"
+interval = 120
+history_hours = 24
+
+[[hosts]]
+id = "h1"
+label = "主机一"
+
+[[hosts]]
+id = "h2"
+label = "主机二"
+""",
+            encoding="utf-8",
+        )
+        cfg = CF.load(cfg_path)
+        out_dir = self.d / "out_debounce"
+        hist_path = out_dir / ".labmon" / "history.jsonl"
+        glob_snap = {"hosts": [], "rebalance": {}, "pool": {"lists": {}}, "wake": []}
+        t0 = 1700000000.0
+
+        # 第 1 轮 t0：首次采样，两台均落盘
+        with mock.patch.object(C.time, "time", return_value=t0):
+            C.build(
+                cfg,
+                {
+                    "h1": (_make_probe(40.0, cpu_ns=10_000_000_000, t=t0), None),
+                    "h2": (_make_probe(50.0, cpu_ns=20_000_000_000, t=t0), None),
+                },
+                out_dir,
+                glob_snap=glob_snap,
+            )
+        self.assertEqual(len(ST.load_rows(hist_path)), 2)
+        ino0 = hist_path.stat().st_ino
+
+        # 第 2 轮 t0+10（< 30s 且 ok 状态未变）：不追加写盘，但快照内存 hist、cpu 差分与 cpu_hourly 正常计算
+        t1 = t0 + 10.0
+        with mock.patch.object(C.time, "time", return_value=t1):
+            snap1 = C.build(
+                cfg,
+                {
+                    "h1": (_make_probe(45.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 20s CPU -> 2.0 核 / 4 核 = 50%
+                    "h2": (_make_probe(55.0, cpu_ns=30_000_000_000, t=t1), None),  # 10s 增量 10s CPU -> 1.0 核 / 4 核 = 25%
+                },
+                out_dir,
+                glob_snap=glob_snap,
+            )
+        self.assertEqual(len(ST.load_rows(hist_path)), 2)
+        self.assertEqual(hist_path.stat().st_ino, ino0)
+        h1_s1 = next(x for x in snap1["hosts"] if x["id"] == "h1")
+        self.assertAlmostEqual(h1_s1["cpu"]["used"], 2.0, places=2)
+        self.assertAlmostEqual(h1_s1["cpu"]["pct"], 50.0, places=1)
+        self.assertTrue(any(r["host"] == "h1" and r["t"] == t1 for r in snap1["history"]))
+        self.assertTrue(snap1["cpu_hourly"].get("h1"))
+
+        # 第 3 轮 t0+15（< 30s，但 h1 ok 翻转为 False）：h1 立即落盘，h2 仍防抖跳过
+        t2 = t0 + 15.0
+        with mock.patch.object(C.time, "time", return_value=t2):
+            C.build(
+                cfg,
+                {
+                    "h1": (None, "连接超时"),
+                    "h2": (_make_probe(56.0, cpu_ns=35_000_000_000, t=t2), None),
+                },
+                out_dir,
+                glob_snap=glob_snap,
+            )
+        rows2 = ST.load_rows(hist_path)
+        self.assertEqual(len(rows2), 3)
+        self.assertEqual((rows2[-1]["host"], rows2[-1]["ok"], rows2[-1]["t"]), ("h1", False, t2))
+
+        # 第 4 轮 t0+35（h2 距上次落盘 t0 已满 35s >= 30s；h1 ok 翻转回 True）：两台均落盘且 h2 cpu_ns 差分以 t0 为基准
+        t3 = t0 + 35.0
+        with mock.patch.object(C.time, "time", return_value=t3):
+            snap3 = C.build(
+                cfg,
+                {
+                    "h1": (_make_probe(42.0, cpu_ns=45_000_000_000, t=t3), None),
+                    "h2": (_make_probe(52.0, cpu_ns=55_000_000_000, t=t3), None),  # 35s 增量 35s CPU -> 1.0 核
+                },
+                out_dir,
+                glob_snap=glob_snap,
+            )
+        rows3 = ST.load_rows(hist_path)
+        self.assertEqual(len(rows3), 5)
+        h2_s3 = next(x for x in snap3["hosts"] if x["id"] == "h2")
+        self.assertAlmostEqual(h2_s3["cpu"]["used"], 1.0, places=2)
+
+    def test_build_compacts_overdense_history_preserving_fidelity_gpu_idle_and_cpu_diff(self):
+        """Issue #542：存量超密 history.jsonl（> 2 MiB）首轮采集自动保真压实，不破坏 24h 曲线、ok 翻转、gpu_idle 告警与 cpu_ns 差分，次轮零重写。"""
+        import json as _json
+
+        cfg_path = self.d / "monitor_compact.toml"
+        cfg_path.write_text(
+            """
+id = "demo-compact"
+title = "超密压实测试"
+interval = 120
+history_hours = 24
+
+[[hosts]]
+id = "h1"
+label = "主机一"
+
+[[hosts]]
+id = "h2"
+label = "主机二"
+
+[[queues]]
+id = "q2"
+host = "h2"
+root = "/tmp/demo"
+jobs = "q.txt"
+""",
+            encoding="utf-8",
+        )
+        cfg = CF.load(cfg_path)
+        out_dir = self.d / "out_compact"
+        sd = out_dir / ".labmon"
+        sd.mkdir(parents=True, exist_ok=True)
+        hist_path = sd / "history.jsonl"
+
+        t_now = 1700086400.0
+        # 写入 24h 内高密采样（每 10 秒 1 条，共 2 * 8640 = 17280 行，> 2 MiB），含 ok 翻转点与完整 cpu_ns
+        flip_t_down = t_now - 3600.0
+        flip_t_up = t_now - 3540.0
+        lines = []
+        for idx in range(8640):
+            ts = t_now - (8640 - idx) * 10.0
+            h1_ok = not (flip_t_down <= ts < flip_t_up)
+            r1 = {
+                "t": ts, "host": "h1", "ok": h1_ok,
+                "busy": [50.0], "util": [50.0], "mem": [4096],
+                "cpu_ns": (idx + 1) * 10_000_000_000, "cpu_quota": 4.0, "cpu_pct": 25.0,
+                "ram": 1024 * 1024 * 1024, "disk": {"/data": 120.5},
+            }
+            r2 = {
+                "t": ts, "host": "h2", "ok": True,
+                "busy": [1.0], "util": [1.0], "mem": [512],
+                "cpu_ns": (idx + 1) * 5_000_000_000, "cpu_quota": 4.0, "cpu_pct": 12.5,
+                "ram": 512 * 1024 * 1024, "disk": {"/data": 200.0},
+            }
+            lines.append(_json.dumps(r1, ensure_ascii=False) + "\n")
+            lines.append(_json.dumps(r2, ensure_ascii=False) + "\n")
+        hist_path.write_text("".join(lines), encoding="utf-8")
+        size_before = hist_path.stat().st_size
+        self.assertGreater(size_before, C.HISTORY_COMPACT_BYTES)
+
+        # 准备本轮探针：h2 有一条未完成要卡任务且持续低利用率，验证压实后 gpu_idle 告警照常触发
+        p_h1 = _make_probe(60.0, cpu_ns=8642 * 10_000_000_000, t=t_now)
+        p_h2 = _make_probe(1.0, cpu_ns=8642 * 5_000_000_000, t=t_now)
+        p_h2["queues"] = {
+            "q2": {
+                "jobs": [{"name": "j_idle", "est_min": 30.0, "cmd": "python train.py"}],
+                "marks": {}, "current": [{"name": "j_idle", "alive": True, "t0": t_now - 3600}],
+                "lock_alive": True, "paused": None, "activity": t_now,
+                "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+                "log_tail": [],
+            }
+        }
+        glob_snap = {
+            "hosts": [
+                {"id": "h1", "busy": [{"i": 0, "m10": 60.0, "now": 60.0}]},
+                {"id": "h2", "busy": [{"i": 0, "m10": 1.0, "now": 1.0}]},
+            ],
+            "rebalance": {}, "pool": {"lists": {}}, "wake": [],
+        }
+
+        with mock.patch.object(C.time, "time", return_value=t_now):
+            snap1 = C.build(cfg, {"h1": (p_h1, None), "h2": (p_h2, None)}, out_dir, glob_snap=glob_snap)
+
+        size_after = hist_path.stat().st_size
+        rows_after = ST.load_rows(hist_path)
+        self.assertLess(size_after, C.HISTORY_COMPACT_BYTES)
+        self.assertLess(size_after, size_before * 0.3)
+        h1_rows = [r for r in rows_after if r.get("host") == "h1"]
+        h2_rows = [r for r in rows_after if r.get("host") == "h2"]
+        # 24h / 60s ≈ 1440 桶，每台主机压实后在合理范围且保留 ok 翻转点与最新 2 条完整原始行
+        self.assertLess(len(h1_rows), 1600)
+        self.assertLess(len(h2_rows), 1600)
+        self.assertTrue(any(r["t"] == flip_t_down and r["ok"] is False for r in h1_rows))
+        self.assertTrue(any(r["t"] == flip_t_up and r["ok"] is True for r in h1_rows))
+        self.assertEqual(h1_rows[-1]["t"], t_now)
+        self.assertEqual(h1_rows[-2]["t"], t_now - 10.0)
+        self.assertIsNotNone(h1_rows[-1].get("cpu_ns"))
+        # _downsample_history 正常输出 24h 曲线与 history_step=240
+        self.assertEqual(snap1.get("history_step"), 240)
+        self.assertTrue(any(r["host"] == "h1" and r["t"] == t_now for r in snap1["history"]))
+        # gpu_idle 告警在压实后照常触发
+        self.assertTrue(any(a["key"].startswith("gpu_idle:h2:") for a in snap1["alerts"]), snap1["alerts"])
+
+        # 次轮（t_now + 120s）不再触发压实重写（inode 保持不变），且 cpu_ns 差分准确
+        ino_after = hist_path.stat().st_ino
+        t_next = t_now + 120.0
+        p_h1_n = _make_probe(65.0, cpu_ns=8642 * 10_000_000_000 + 240_000_000_000, t=t_next)  # 120s 增 240s -> 2.0 核
+        p_h2_n = _make_probe(1.0, cpu_ns=8642 * 5_000_000_000 + 60_000_000_000, t=t_next)     # 120s 增 60s -> 0.5 核
+        p_h2_n["queues"] = p_h2["queues"]
+        with mock.patch.object(C.time, "time", return_value=t_next):
+            snap2 = C.build(cfg, {"h1": (p_h1_n, None), "h2": (p_h2_n, None)}, out_dir, glob_snap=glob_snap)
+        self.assertEqual(hist_path.stat().st_ino, ino_after)
+        self.assertEqual(len(ST.load_rows(hist_path)), len(rows_after) + 2)
+        h1_s2 = next(x for x in snap2["hosts"] if x["id"] == "h1")
+        h2_s2 = next(x for x in snap2["hosts"] if x["id"] == "h2")
+        self.assertAlmostEqual(h1_s2["cpu"]["used"], 2.0, places=2)
+        self.assertAlmostEqual(h2_s2["cpu"]["used"], 0.5, places=2)
+
+    def test_gpu_mine_and_attempts_share_cached_rows_incremental_cache(self):
+        """Issue #542：gpu_mine() 与 _attempts() 复用 state.cached_rows()，同轮不重复扫盘，尾部追加走增量追读，且不污染缓存元组。"""
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+        t_now = 1700086400.0
+        uf = ST.usage_file("h1")
+        ST.append_rows(uf, [
+            {"s": t_now - 3600, "t": t_now - 3000, "n": "j1", "p": "proj-c", "root": "/r", "queue": "q.txt", "g": ["G0"], "st": "failed", "u": 40.0},
+            {"s": t_now - 2400, "t": t_now - 1800, "n": "j1", "p": "proj-c", "root": "/r", "queue": "q.txt", "g": ["G0"], "st": "done", "u": 80.0},
+        ])
+        snap = {
+            "lanes": [{"id": "l1", "host": "h1", "root": "/r", "queue": "q.txt"}],
+            "jobs": [{"id": "j1", "lane": "l1", "status": "done"}],
+        }
+
+        read_calls: list[int] = []
+        orig_read = ST._read_jsonl_from
+
+        def spy_read(path, offset=0, expect_ino=None):
+            if path == uf:
+                read_calls.append(offset)
+            return orig_read(path, offset=offset, expect_ino=expect_ino)
+
+        with mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read):
+            gm1 = C.gpu_mine("proj-c", ["h1"], {"hosts": []}, t_now)
+            att1 = C._attempts(snap, "proj-c", t_now)
+            # 同轮第二次调用与跨轮零改动调用均命中缓存，不产生额外读盘
+            gm2 = C.gpu_mine("proj-c", ["h1"], {"hosts": []}, t_now)
+            att2 = C._attempts(snap, "proj-c", t_now)
+
+            self.assertEqual(read_calls, [0])
+            self.assertEqual(gm1, gm2)
+            self.assertAlmostEqual(gm1["util"], 60.0, places=1)
+            self.assertEqual(gm1["n"], 2)
+            self.assertEqual(len(att1), 1)
+            self.assertEqual(att1[0]["name"], "j1")
+            self.assertEqual(att1, att2)
+
+            # 尾部追加 1 行：走 seek(offset > 0) 增量追读，而非从头全量扫盘
+            ST.append_row(uf, {
+                "s": t_now - 1200, "t": t_now - 600, "n": "j2", "p": "proj-c", "root": "/r", "queue": "q.txt", "g": ["G0"], "st": "failed", "u": 100.0,
+            })
+            gm3 = C.gpu_mine("proj-c", ["h1"], {"hosts": []}, t_now)
+            att3 = C._attempts(snap, "proj-c", t_now)
+
+        self.assertEqual(len(read_calls), 2)
+        self.assertGreater(read_calls[1], 0)
+        self.assertEqual(gm3["n"], 3)
+        self.assertEqual(len(att3), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
