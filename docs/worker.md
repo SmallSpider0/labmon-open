@@ -87,7 +87,21 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
   搬来以后原主机还在跑的那个任务，项目页照样显示在跑、有进度：看板探针认 `current` 里放行的主机，不是这台的不查 PID（那是别的容器的），按在跑算。
   两台都登记着（旧版留下的）时，较旧的那台在较新的那台在用（worker 在、没 stop 过）期间不碰这条清单，状态里也不列，事件记一次；要在这台跑就再 `worker add` 一次。
   开跑前再核一次登记文件还在，这一轮刚被搬走的不放。`--pool` 在登记里记 `pool: "<池id>"`（兼容旧 `1`→`"pool"`）：状态的 `queues[]`、`todo[]` 带上它，本机 `offers`/`try_move` 计算 `own` 时纳入它以真实反映本机负载（#516）；同共享盘的池外可用主机（`sched.json` 无 `pool`）在 `offers` 读取别的主机时纳入任意池清单（#498），同池主机（`sched.json` 带 `pool`）仅纳入已在原机开跑（`running`/`external` 非空）且有未跑队尾的同池长清单并强制新建独立清单入池（`lane=None`），透传 `src_pool`/`src_busy`/`end_pools`，未开跑池清单仍跳过交由 `pool.tick` 整条空闲窃取（#516）；会话自己再 `worker add` 同一条清单就没有它了。看板上的「换到其他主机」就是逐条在目标主机上 `worker add`（[workbench.md「搬、移除队列登记」](workbench.md#搬移除队列登记)）。
-- 任务在自己的会话里运行，退出码写进 `<名称>.rc`。完成留 `.done`；失败或被终止（退出码 130 / 137 / 143）留 `.failed` 并跳过，修好后经 `labmon queue retry` 受控重跑（在清单锁内校验无环、删除 `.failed`/`.rc` 并触碰清单唤醒休眠队列，#409）。
+- 任务在自己的会话里运行，退出码写进 `<名称>.rc`。完成留 `.done`；失败或被终止（退出码 130 / 137 / 143）留 `.failed` 并跳过，修好后经 `labmon queue retry` 受控重跑（在清单锁内校验无环、删除 `.failed`/`.verify`/`.rc` 并触碰清单唤醒休眠队列，#409）。
+- **算力池共享队列的逐行认领**（#581，分步上线中，池的 `shared` 开关还没开放）：见下面[「共享队列」](#共享队列)。
+### 共享队列
+
+池开了共享模式（[fleet.md](fleet.md) 的 `shared` 开关，#581）后，池里的清单登记在 `hosts/<池伪主机 id>/shared/`。池内每台 worker（`sched.json` 的 `pool` 是这个池，借来的、独立主机不算）都把它们读进自己的车道（`shared_regs`），逐行认领，不再整条落到一台：
+
+- **认领**：开跑前在清单短锁（清单旁的 `<清单>.lock`，与 `labmon queue` 各远端脚本同一把）里重读 `current` 与标记，核对这一行没被领走、没有 `.done` / `.failed` / `.verify`，且全池已认领行数小于 `par`（`par=N` 是这条清单全池合计同时跑几行，缺省 1 = 串行）。都满足就把状态目录 `attempts.json` 里这一行的次数加一，写下启动中的一行（PID 记 0、第 6 段 `a<N>`），放锁、起进程，再进锁把 PID 0 换成真 PID（启动握手；锁不上时下一轮补做）。行落哪台由各台现有准入决定；行序只是领取的先后，`par>1` 要严格先后写 `after=`。
+- **窗口**：别的主机认领着的行只排出本机窗口，不挡整条清单；全池已跑满 `par` 时等待原因写“共享清单的其余行在池内别的主机上跑”。推演与 `todo` 也不把它们算进本机待跑。
+- **收尾**：在锁内核对自己那一行（名称、主机、attempt；启动中的 PID 0 也认）还在，才写标记并删行；退出码写 `<名称>.a<N>.rc`，旧一次认领晚到的退出码不会被新的一次读到。锁不上时那一行留着，下一轮只补写标记（`unsettled`），不再记一遍事件和用量。
+- **失联与待核验**：放它的主机失联、看板没说归还时，这一行冻结，别的主机不动它。看板标了归还（`returned.json`）的，池内任一台在锁内代为收尾：有本次退出码的按它记 `.done` / `.failed`，没有的记 `<名称>.verify`（JSON：attempt、主机、时刻、原因）。本机 worker 重启接管时，进程已不在又没有退出码的（容器重启、续租、启动握手没做完）同样记 `.verify`。待核验的行不进窗口、不自动重跑，等项目方核对输出后 `labmon queue retry`。
+- **显式重试与隔离**：`labmon queue retry --job <名>` 清掉 `.verify`；所在主机失联满 10 分钟或已归还的认领行要加 `--force`，在锁内删掉它那一行收回（[api.md](api.md) 的 `/api/queue/retry`）。旧 owner 回来时核不到自己那一行（确实读到 `current`、里面没有它才算，共享盘一时读不了不算）：还在跑的按人工终止的办法停下（SIGTERM，宽限后 SIGKILL），结果作废，不写标记，用量行记 `rc: null`、`fenced: true`。
+- **整条与共享互换**：`labmon_worker.py pool-mode shared|whole --host pool:<id>`（看板对账时调，幂等，输出一行 JSON）在登记锁里搬登记文件。开：池待放目录与各台目录下池放过去的登记搬进 `shared/`，文件名不变，手上在跑的行原样跑完；`current` 里有主机的状态没报 `caps: ["shq1"]`（还是旧版 worker）的清单先不搬。关：`shared/` 下的登记搬回池待放目录，回到整条调度。
+- 状态里共享清单不进 `queues[]`（看板 `pool.tick` 不当整条清单撤离），另列在 `shared_lists[]`（`root`、`jobs`、`project`、`pool`、`par`、`empty`）；顶层 `caps` 写这版 worker 会的协议（`shq1`）。
+- 共享盘要支持文件锁：清单锁锁不上时不认领、不收尾，`labmon queue` 的远端脚本报 503、不改。
+
 - **受控人工终止（#340）**：看板经 `labmon queue kill <host|pool> <job> [--requeue]` 向目标主机的 `hosts/<主机>/kills.json`（加 `kills.json.lock` 互斥）写入终止请求。worker 在主循环与拍间检查中消费该文件（`load_kills`、`poll_kills`），核对运行中实例的 `project`、`name`、`pid`、`t0` 及进程身份（`alive_job`，防 PID 复用误杀、绝不碰保活或他人进程）后，向整棵进程组先发 `SIGTERM`（`os.killpg`），异步宽限 `KILL_GRACE_S`（10 秒）仍未退出再核对 `pstart` 后发 `SIGKILL`（组长先退但进程组仍有孤儿子进程时补清进程组）。默认记为「人工终止」写 `.failed`（含原因）且用量行记 `rc: null`、`oom: null` 防止卡死任务死循环重拉；带 `--requeue` 时按作废重排（不写 `.failed`，记 `voided` 的 `how="kill"` 与 `requeued: true`，腾出槽位后重新排队）。宽限期内 worker 重启由 `status.json` 的 `running[].killing` 跨重启接管。
 - **跑空登记自动休眠**（#164）：清单连续跑空满 `IDLE_REG_S`（2 天，无在跑与待办、未暂停）后，worker 将该登记转为休眠（不摘登记，状态 `queues[]` 标 `sleeping: true`、`empty_since`，顶层 `reg_idle` 记空置起点与休眠时的文件签名供重启恢复）。休眠期间每轮只用 `file_sig` 检查清单文件是否变动，不再读 `.env`、状态目录与标记；清单文件一变（如追加新行、`labmon queue retry` 触碰清单文件）或重新 `worker add` 自动醒来照常排。算力池待放目录（`hosts/pool/queues/`）里的空清单由 `pool_todo` 按同样 2 天规则休眠与唤醒。休眠队列作为 `after=` 被等方时，已跑完任务由全量 `usage.jsonl` 与休眠前缓存的标记快照（`sleep_marks`）覆盖，文件一变醒来即重新进入 `todo`。
 - 日志 `<名称>.log` 追加写，每次开跑先写一行 `===== 时刻 labmon 开始（GPU …）=====`。看板的最后一行与进度、状态里的日志末尾、OOM 判断（`oom_of`）都只看最后一行分隔之后的（这一次的；`START_RE`）。
