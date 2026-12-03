@@ -172,7 +172,7 @@
 ### 步骤 6：断连续跑、网页远程安全停机与强制 `colab stop` 收尾
 1. **断连 / 被回收后续跑**：超过 180s 无心跳看板自动标 `down`、把残留 `running` 结转 `failed` 并触发 `ephemeral_down:`（含 `artifact_dir`）唤醒 `labmon wait`。开新实例、挂载 Drive、核对 `<artifact_dir>/ckpt.pt` 完整性后，用相同 `--job` / `--artifact-dir` 和 `--resume` 续跑即可。
 2. **24h 截止屏障、临期预警与客户端剩余时间检查**：
-   - 在线临时实例在工作台与项目页时间线上会绘制琥珀色虚线 **24h 参考释放屏障**（`started_at + 24h`，与实验室服务器红色租期线区分）。当实例连续运行满 22h（距 24h 上限 ≤ 2h），或当前在跑任务按估算剩余时间明显将越过 24h 释放线时，看板会发出 `ephemeral_ttl_warn:<主机>:<实例>` 告警（同时推送实验会话与用户）：请立即确认 checkpoint 已原子同步至 Google Drive、勿在该实例继续新开任务，并准备新开实例续跑。
+   - 看板时间线上会为在线临时实例绘制 24h 参考释放屏障（`started_at + 24h`，与实验室服务器租期线区分）。当实例连续运行满 22h（距 24h 上限 ≤ 2h），或当前在跑任务按估算剩余时间明显将越过 24h 释放线时，看板会发出 `ephemeral_ttl_warn:<主机>:<实例>` 告警（同时推送实验会话与用户）：请立即确认 checkpoint 已原子同步至 Google Drive、勿在该实例继续新开任务，并准备新开实例续跑。
    - 多任务 / 多 seed 循环脚本在开下一个任务前，可直接调用 `labmon_ephemeral.remaining_seconds(max_hours=24.0)`（或 `tr.remaining_seconds(max_hours=24.0)`）检查剩余安全窗口，不足时提前退出并换新实例：
      ```python
      import labmon_ephemeral
