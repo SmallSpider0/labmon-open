@@ -228,6 +228,19 @@ class AdmissionUnitTest(UnitBase):
         self.w.info["mem"]["anon"] = 95.0
         self.assertIn("内存闸门", self.place(self.req())[0])
 
+    def test_snapshot_measured_vram_not_added_back_twice(self):
+        # #582：sample 量到任务在卡上占 10 GiB，停保活之后 query_gpus 之前它的训练进程退出了：查到的空闲里已含这 10 GiB，
+        # 快照再把实测加回一遍，空闲就多算一整份（现场账面超出约 10 GiB、多放了一行）。加回的不超过此刻卡上真有的
+        os.makedirs(self.m.SLOTS, exist_ok=True)
+        gone = self.cards(40000.0)                                             # 查空闲时进程已退出：整卡空着
+        self.w.info["mem"] = {"limit": 100.0, "used": 5.0, "anon": 5.0}
+        self.w.running["j"] = {"key": "j", "name": "j", "t0": time.time(), "gpus": ["GPU-a"], "est": {"ram": 1.0, "vram": 10.0},
+                               "use": {"vram": 10240.0, "vram_peak": 10240.0, "vram_by": {"GPU-a": 10240.0}}}
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, gone))["GPU-a"], 40000.0 - 10240.0)
+        on = [(0, "GPU-a", 40000.0 - 10240.0)]                                 # 进程还在卡上：空闲扣了它，加回再按记账扣，结果相同
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, on))["GPU-a"], 40000.0 - 10240.0)
+        self.assertIn("没有可用显存够 29 GiB", self.place(self.req(ngpu=1, vram=29.0), gone)[0])   # 29 + 1 GiB 放不下：不按多算的空闲超放
+
     def test_page_cache_not_others_memory(self):
         # 读数据留下的页缓存很多（工作集 100 / 122，收不回的只有 10）：不算 labmon 之外的内存，90 GiB 的任务照放；内存闸门也不关
         os.makedirs(self.m.SLOTS, exist_ok=True)

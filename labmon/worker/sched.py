@@ -1413,7 +1413,10 @@ class SchedMixin:
         vq_mb = float(vq_gb) * 1024.0 if (vq_gb is not None and vq_gb > 0) else None
         cards = []
         for i, u, f in gpus:
-            eff_free = f - self.keep_left(i, u) + seen.get(u, 0.0)
+            back, tot = seen.get(u, 0.0), (info.get(u) or {}).get("total") or 0.0
+            if tot:                           # 加回的不超过此刻卡上真有的（总显存 − 空闲 − labmon 之外的）：sample 之后、查空闲之前退出的进程，空闲里已含它的显存，不再加一遍（#582）
+                back = min(back, max(0.0, tot - f - self.other["vram"].get(u, 0.0)))
+            eff_free = f - self.keep_left(i, u) + back
             if vq_mb is not None:
                 eff_free = min(eff_free, vq_mb)
             cards.append({"i": i, "uuid": u, "total": (info.get(u) or {}).get("total") or 0.0, "keep": self.keep_left(i, u),
