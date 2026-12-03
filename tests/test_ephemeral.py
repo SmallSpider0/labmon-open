@@ -2867,116 +2867,326 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
         proc_keep.terminate()
         proc_keep.wait(timeout=2.0)
 
+    def test_attach_remote_stop_waits_for_pgroup_children_and_kills_on_grace(self):
+        """Codex P2-1 回归：独立进程组首进程提前退出时，必须继续等待组内子进程收尾，到期再 SIGKILL 清理后才 unassign。"""
+        # 1) Linux 假 /proc 下 _is_pgroup_alive 识别同组活跃子进程，并过滤僵尸态与早于组长的进程
+        def _stat_line(pid: int, comm: str, state: str, pgrp: int, starttime: int) -> str:
+            mid = [state, "1", str(pgrp), str(pgrp), "0", "-1", "4194304",
+                   "10", "0", "0", "0", "5", "2", "0", "0", "20", "0", "1", "0"]
+            return f"{pid} ({comm}) " + " ".join(mid) + f" {starttime} 1024 10 0\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "4322"
+            cdir.mkdir()
+            # 僵尸子进程不计活跃
+            (cdir / "stat").write_text(_stat_line(4322, "worker", "Z", 4321, 10050), encoding="utf-8")
+            self.assertFalse(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+            # 早于组长启动时刻的不计活跃（防 PGID 异常碰撞）
+            (cdir / "stat").write_text(_stat_line(4322, "old", "S", 4321, 9000), encoding="utf-8")
+            self.assertFalse(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+            # 同组活跃子进程计为存活
+            (cdir / "stat").write_text(_stat_line(4322, "worker", "S", 4321, 10050), encoding="utf-8")
+            self.assertTrue(LE._is_pgroup_alive(4321, expected_starttime=10000, proc_root=td))
+
+        # 2) 真实独立父进程启动忽略 SIGTERM 的子进程，父进程收到 SIGTERM 立刻退出：
+        #    attach 必须等满 grace_s 再发 SIGKILL 杀掉子进程，返回 137 且之后才调 unassign
+        with tempfile.TemporaryDirectory() as td:
+            child_pid_file = Path(td) / "child.pid"
+            parent_script = (
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([\n"
+                "    sys.executable, '-c',\n"
+                "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+                "    'print(\"child_ready\", flush=True); time.sleep(30)',\n"
+                "], stdout=subprocess.PIPE, text=True)\n"
+                "assert child.stdout.readline().strip() == 'child_ready'\n"
+                "child.stdout.close()\n"
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))\n"
+                "print('parent_ready', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            parent = subprocess.Popen(
+                [sys.executable, "-c", parent_script],
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            assert parent.stdout is not None
+            self.assertEqual(parent.stdout.readline().strip(), "parent_ready")
+            parent.stdout.close()
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            reaper = threading.Thread(target=parent.wait, daemon=True)
+            reaper.start()
+
+            def _cleanup_pg():
+                try:
+                    os.killpg(parent.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                reaper.join(timeout=2.0)
+
+            self.addCleanup(_cleanup_pg)
+
+            events: list[str] = []
+
+            def stop_post(url, token, body, timeout=15.0):
+                if not body.get("closing"):
+                    return 200, {"ok": True, "action": "stop", "warnings": []}
+                events.append("closing")
+                return 200, {"ok": True, "warnings": []}
+
+            def fake_unassign():
+                # 调用 unassign 时子进程必须已被彻底清理
+                events.append("unassign:" + ("alive" if LE._pid_alive_kill(child_pid) else "dead"))
+                return True
+
+            t0 = time.monotonic()
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=fake_unassign), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                tr = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-pgkill", job="pg_kill", interval=999, poster=stop_post,
+                )
+                rc = LE.attach_process(parent.pid, tr, grace_s=0.25, poll_interval=0.05)
+            elapsed = time.monotonic() - t0
+            reaper.join(timeout=2.0)
+            self.assertGreaterEqual(elapsed, 0.2, f"未等待独立进程组子进程满 grace 即提前退出：elapsed={elapsed:.3f}s")
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(rc, 137)
+            self.assertFalse(LE._pid_alive_kill(child_pid), "宽限期到期后独立进程组残留子进程仍存活")
+            self.assertEqual(events, ["closing", "unassign:dead"])
+
+        # 3) 真实独立父进程提前退出、子进程在 grace 内写完 checkpoint 优雅退出：等子进程写完才 unassign 并返回 143
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_file = Path(td) / "ckpt.done"
+            child_script = Path(td) / "child_ckpt.py"
+            child_script.write_text(
+                "import pathlib, signal, sys, time\n"
+                "def h(s, f):\n"
+                "    time.sleep(0.18)\n"
+                f"    pathlib.Path({str(ckpt_file)!r}).write_text('saved', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, h)\n"
+                "print('child_ready', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            parent_script2 = (
+                "import os, signal, subprocess, sys, time\n"
+                f"child = subprocess.Popen([sys.executable, {str(child_script)!r}], stdout=subprocess.PIPE, text=True)\n"
+                "assert child.stdout.readline().strip() == 'child_ready'\n"
+                "child.stdout.close()\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: os._exit(0))\n"
+                "print('parent_ready', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            parent2 = subprocess.Popen(
+                [sys.executable, "-c", parent_script2],
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            assert parent2.stdout is not None
+            self.assertEqual(parent2.stdout.readline().strip(), "parent_ready")
+            parent2.stdout.close()
+            reaper2 = threading.Thread(target=parent2.wait, daemon=True)
+            reaper2.start()
+
+            def _cleanup_pg2():
+                try:
+                    os.killpg(parent2.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                reaper2.join(timeout=2.0)
+
+            self.addCleanup(_cleanup_pg2)
+
+            ckpt_at_unassign: list[bool] = []
+
+            def fake_unassign2():
+                ckpt_at_unassign.append(ckpt_file.is_file())
+                return True
+
+            with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                    mock.patch.object(LE, "unassign_runtime", side_effect=fake_unassign2), \
+                    mock.patch("sys.stderr", io.StringIO()):
+                tr2 = LE.EphemeralTracker(
+                    url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                    host_id="colab-pgok", job="pg_ok", interval=999,
+                    poster=lambda u, t, b, timeout=15.0: (
+                        (200, {"ok": True, "action": "stop", "warnings": []})
+                        if not b.get("closing")
+                        else (200, {"ok": True, "warnings": []})
+                    ),
+                )
+                rc2 = LE.attach_process(parent2.pid, tr2, grace_s=1.5, poll_interval=0.05)
+            reaper2.join(timeout=2.0)
+            self.assertEqual(rc2, 143)
+            self.assertEqual(ckpt_at_unassign, [True], "子进程尚未写完 checkpoint 即提前触发 unassign")
+
+    def test_attach_detach_disables_inflight_stop_callback(self):
+        """Codex P2-2 回归：本地 SIGINT 脱离监控时，在途心跳随后返回 action='stop' 绝不可误杀目标进程。"""
+        proc_keep = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+        self.addCleanup(lambda: (proc_keep.kill() if proc_keep.poll() is None else None, proc_keep.wait()))
+
+        post_entered = threading.Event()
+        post_done = threading.Event()
+
+        def slow_stop_post(url, token, body, timeout=15.0):
+            post_entered.set()
+            time.sleep(0.18)
+            post_done.set()
+            return 200, {"ok": True, "action": "stop", "warnings": []}
+
+        def _send_int_while_inflight():
+            self.assertTrue(post_entered.wait(timeout=2.0))
+            time.sleep(0.03)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        th_int = threading.Thread(target=_send_int_while_inflight, daemon=True)
+        th_int.start()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True) as munassign, \
+                mock.patch("sys.stderr", io.StringIO()) as err_buf:
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_t", project="proj-a",
+                host_id="colab-det-race", job="det_race", interval=999,
+                start_wait=0.0, unassign=True, poster=slow_stop_post,
+            )
+            rc = LE.attach_process(proc_keep.pid, tr, poll_interval=0.05)
+        th_int.join(timeout=2.0)
+        # 等在途心跳彻底返回并尝试触发回调，确认目标进程仍完好存活
+        self.assertTrue(post_done.wait(timeout=2.0))
+        time.sleep(0.08)
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertIsNone(proc_keep.poll(), "本地脱离监控期间在途心跳返回 stop 误杀了目标进程")
+        munassign.assert_not_called()
+        self.assertIn("未终止目标进程", err_buf.getvalue())
+        proc_keep.terminate()
+        proc_keep.wait(timeout=2.0)
+
     def test_save_colab_online_count_and_sync_colab_usage_hint(self):
         """#533：save_colab / POST /api/ephemeral/colab 返回只读 online_count（不落盘），sync_colab_usage 按需提示 attach。"""
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            hosts_file = root / "hosts.toml"
-            hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
-            with mock.patch.dict(os.environ, {
-                "LABMON_STATE": str(root / "state"),
-                "LABMON_HOSTS": str(hosts_file),
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-                "LABMON_LAN": "off",
-            }), mock.patch.dict(DP.RUNNING, {"started": 0}):
-                srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
-                base = f"http://127.0.0.1:{srv.server_port}"
-                boss_tok = os.environ["LABMON_TOKEN"]
-                amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
-                bob_tok = FX.make_token("bob", role="user", scopes=("read", "project"))
-                _reg_project("proj-a", "amy", "Amy 项目")
-                _reg_project("proj-b", "bob", "Bob 项目")
-                srv.sync()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        hosts_file = root / "hosts.toml"
+        hosts_file.write_text('[[hosts]]\nid = "srv-a"\nssh = "root@192.0.2.1"\n')
+        env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(root / "state"),
+            "LABMON_HOSTS": str(hosts_file),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+            "LABMON_LAN": "off",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        p_started = mock.patch.dict(DP.RUNNING, {"started": 0})
+        p_started.start()
+        self.addCleanup(p_started.stop)
+        srv = FX.board(self, scopes=("read", "project"), name="boss", role="admin")
+        base = f"http://127.0.0.1:{srv.server_port}"
+        boss_tok = os.environ["LABMON_TOKEN"]
+        amy_tok = FX.make_token("amy", role="user", scopes=("read", "project"))
+        bob_tok = FX.make_token("bob", role="user", scopes=("read", "project"))
+        _reg_project("proj-a", "amy", "Amy 项目")
+        _reg_project("proj-b", "bob", "Bob 项目")
+        srv.sync()
 
-                def _post(path: str, body: dict, token: str):
-                    req = urlreq.Request(
-                        base + path,
-                        data=json.dumps(body).encode("utf-8"),
-                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urlreq.urlopen(req, timeout=5) as r:
-                        return r.status, json.loads(r.read().decode("utf-8"))
+        def _post(path: str, body: dict, token: str):
+            req = urlreq.Request(
+                base + path,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlreq.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
 
-                # 1) bob 有 1 台在线实例，amy 无在线实例：amy 同步时 online_count 为 0（严格按用户隔离且不落盘）
-                code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-bob-1", project="proj-b"), bob_tok)
-                self.assertEqual(code, 200)
-                saved_a = EP.save_colab("amy", {"balance": 80.0, "rate": 1.96, "active": 1})
-                self.assertEqual(saved_a["online_count"], 0)
-                # 零新增持久状态：落盘 JSON 与 get_colab() 均不含 online_count
-                self.assertNotIn("online_count", ST.load_json(EP._user_colab_file("amy"), {}))
-                self.assertNotIn("online_count", EP.get_colab("amy"))
+        # 1) bob 有 1 台在线实例，amy 无在线实例：amy 同步时 online_count 为 0（严格按用户隔离且不落盘）
+        code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-bob-1", project="proj-b"), bob_tok)
+        self.assertEqual(code, 200)
+        saved_a = EP.save_colab("amy", {"balance": 80.0, "rate": 1.96, "active": 1})
+        self.assertEqual(saved_a["online_count"], 0)
+        # 零新增持久状态：落盘 JSON 与 get_colab() 均不含 online_count
+        self.assertNotIn("online_count", ST.load_json(EP._user_colab_file("amy"), {}))
+        self.assertNotIn("online_count", EP.get_colab("amy"))
 
-                # HTTP 响应同样附带只读 online_count
-                code, res_http = _post("/api/ephemeral/colab", {"balance": 79.0, "rate": 1.96, "active": 1}, amy_tok)
-                self.assertEqual(code, 200)
-                self.assertEqual(res_http["online_count"], 0)
-                self.assertEqual(res_http["colab"]["online_count"], 0)
-                # 管理员同步不计入普通用户 bob 的实例
-                code, res_boss = _post("/api/ephemeral/colab", {"balance": 99.0, "rate": 0.0, "active": 0}, boss_tok)
-                self.assertEqual(code, 200)
-                self.assertEqual(res_boss["online_count"], 0)
+        # HTTP 响应同样附带只读 online_count
+        code, res_http = _post("/api/ephemeral/colab", {"balance": 79.0, "rate": 1.96, "active": 1}, amy_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(res_http["online_count"], 0)
+        self.assertEqual(res_http["colab"]["online_count"], 0)
+        # 管理员同步不计入普通用户 bob 的实例
+        code, res_boss = _post("/api/ephemeral/colab", {"balance": 99.0, "rate": 0.0, "active": 0}, boss_tok)
+        self.assertEqual(code, 200)
+        self.assertEqual(res_boss["online_count"], 0)
 
-                # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 attach 补挂提示
-                client_toml = root / "client.toml"
-                client_toml.write_text(f'[[servers]]\nurl = "{base}"\n')
+        # 2) CLI sync_colab_usage：active=1 > online_count=0 -> 追加一行 attach 补挂提示
+        client_toml = root / "client.toml"
+        client_toml.write_text(f'[[servers]]\nurl = "{base}"\n')
 
-                def _make_fake_colab(name: str, active: int, rate: float = 1.96) -> Path:
-                    p = root / name
-                    p.write_text(
-                        "#!/bin/sh\n"
-                        "echo 'Current balance: 75.50 compute units'\n"
-                        f"echo 'Usage rate: {rate} compute units/hr'\n"
-                        f"echo 'Active assignments: {active}'\n"
-                    )
-                    p.chmod(0o755)
-                    return p
+        def _make_fake_colab(name: str, active: int, rate: float = 1.96) -> Path:
+            p = root / name
+            p.write_text(
+                "#!/bin/sh\n"
+                "echo 'Current balance: 75.50 compute units'\n"
+                f"echo 'Usage rate: {rate} compute units/hr'\n"
+                f"echo 'Active assignments: {active}'\n"
+            )
+            p.chmod(0o755)
+            return p
 
-                fake_a1 = _make_fake_colab("colab_a1", active=1)
-                fake_a2 = _make_fake_colab("colab_a2", active=2)
-                fake_a0 = _make_fake_colab("colab_a0", active=0, rate=0.0)
+        fake_a1 = _make_fake_colab("colab_a1", active=1)
+        fake_a2 = _make_fake_colab("colab_a2", active=2)
+        fake_a0 = _make_fake_colab("colab_a0", active=0, rate=0.0)
 
-                with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(client_toml), "LABMON_TOKEN": amy_tok}):
-                    out1 = io.StringIO()
-                    with mock.patch("sys.stdout", out1):
-                        rc1 = EP.sync_colab_usage(colab_bin=str(fake_a1))
-                    self.assertEqual(rc1, 0)
-                    lines1 = [ln for ln in out1.getvalue().splitlines() if ln.strip()]
-                    self.assertEqual(len(lines1), 2)
-                    self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines1[1])
-                    self.assertIn("1 台活跃 Colab 实例", lines1[1])
-                    self.assertIn("仅在线 0 台", lines1[1])
+        with mock.patch.dict(os.environ, {"LABMON_CLIENT": str(client_toml), "LABMON_TOKEN": amy_tok}):
+            out1 = io.StringIO()
+            with mock.patch("sys.stdout", out1):
+                rc1 = EP.sync_colab_usage(colab_bin=str(fake_a1))
+            self.assertEqual(rc1, 0)
+            lines1 = [ln for ln in out1.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines1), 2)
+            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines1[1])
+            self.assertIn("1 台活跃 Colab 实例", lines1[1])
+            self.assertIn("仅在线 0 台", lines1[1])
 
-                    # 3) amy 上线 1 台临时主机后：active=1 <= online_count=1 -> 不打印 attach 提示
-                    code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-amy-1", project="proj-a"), amy_tok)
-                    self.assertEqual(code, 200)
-                    out2 = io.StringIO()
-                    with mock.patch("sys.stdout", out2):
-                        rc2 = EP.sync_colab_usage(colab_bin=str(fake_a1))
-                    self.assertEqual(rc2, 0)
-                    lines2 = [ln for ln in out2.getvalue().splitlines() if ln.strip()]
-                    self.assertEqual(len(lines2), 1)
-                    self.assertNotIn("attach", out2.getvalue())
+            # 3) amy 上线 1 台临时主机后：active=1 <= online_count=1 -> 不打印 attach 提示
+            code, _ = _post("/api/ephemeral/push", _sample_payload(host_id="colab-amy-1", project="proj-a"), amy_tok)
+            self.assertEqual(code, 200)
+            out2 = io.StringIO()
+            with mock.patch("sys.stdout", out2):
+                rc2 = EP.sync_colab_usage(colab_bin=str(fake_a1))
+            self.assertEqual(rc2, 0)
+            lines2 = [ln for ln in out2.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines2), 1)
+            self.assertNotIn("attach", out2.getvalue())
 
-                    # active=0 <= online_count=1 -> 同样不打印多余提示
-                    out3 = io.StringIO()
-                    with mock.patch("sys.stdout", out3):
-                        rc3 = EP.sync_colab_usage(colab_bin=str(fake_a0))
-                    self.assertEqual(rc3, 0)
-                    self.assertEqual(len([ln for ln in out3.getvalue().splitlines() if ln.strip()]), 1)
-                    self.assertNotIn("attach", out3.getvalue())
+            # active=0 <= online_count=1 -> 同样不打印多余提示
+            out3 = io.StringIO()
+            with mock.patch("sys.stdout", out3):
+                rc3 = EP.sync_colab_usage(colab_bin=str(fake_a0))
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len([ln for ln in out3.getvalue().splitlines() if ln.strip()]), 1)
+            self.assertNotIn("attach", out3.getvalue())
 
-                    # active=2 > online_count=1 -> 再次提示补挂
-                    out4 = io.StringIO()
-                    with mock.patch("sys.stdout", out4):
-                        rc4 = EP.sync_colab_usage(colab_bin=str(fake_a2))
-                    self.assertEqual(rc4, 0)
-                    lines4 = [ln for ln in out4.getvalue().splitlines() if ln.strip()]
-                    self.assertEqual(len(lines4), 2)
-                    self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines4[1])
-                    self.assertIn("2 台活跃 Colab 实例", lines4[1])
-                    self.assertIn("仅在线 1 台", lines4[1])
+            # active=2 > online_count=1 -> 再次提示补挂
+            out4 = io.StringIO()
+            with mock.patch("sys.stdout", out4):
+                rc4 = EP.sync_colab_usage(colab_bin=str(fake_a2))
+            self.assertEqual(rc4, 0)
+            lines4 = [ln for ln in out4.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(lines4), 2)
+            self.assertIn("labmon_ephemeral.py attach --pid <PID> [--log <PATH>]", lines4[1])
+            self.assertIn("2 台活跃 Colab 实例", lines4[1])
+            self.assertIn("仅在线 1 台", lines4[1])
 
 
 if __name__ == "__main__":

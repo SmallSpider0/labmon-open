@@ -1342,11 +1342,12 @@ def _proc_root(explicit: Optional[str] = None) -> str:
     return explicit if explicit is not None else os.environ.get("LABMON_PROC", "/proc")
 
 
-def _read_proc_stat(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple[str, int]]:
-    """读取 Linux /proc/<pid>/stat，返回 (state, starttime)；不可读或格式异常返回 None。
+def _read_proc_stat_fields(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple[str, int, int]]:
+    """读取 Linux /proc/<pid>/stat，返回 (state, pgrp, starttime)；不可读或格式异常返回 None。
 
-    用 rfind(')') 跳过可能含空格或括号的 comm 字段，其后第 0 项为进程状态（字段 3），
-    第 19 项为进程启动时钟 starttime（字段 22），与仓内 fleet_guard.sh / ka.sh 口径一致。
+    用 rfind(')') 跳过可能含空格或括号的 comm 字段，其后第 0 项为进程状态（字段 3）、
+    第 2 项为进程组 ID pgrp（字段 5）、第 19 项为进程启动时钟 starttime（字段 22），
+    与仓内 fleet_guard.sh / ka.sh 口径一致。
     """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
@@ -1365,10 +1366,19 @@ def _read_proc_stat(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple
         return None
     state = fields[0]
     try:
+        pgrp = int(fields[2])
         starttime = int(fields[19])
     except ValueError:
         return None
-    return state, starttime
+    return state, pgrp, starttime
+
+
+def _read_proc_stat(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple[str, int]]:
+    """读取 Linux /proc/<pid>/stat，返回 (state, starttime)；复用 _read_proc_stat_fields。"""
+    info = _read_proc_stat_fields(pid, proc_root=proc_root)
+    if info is None:
+        return None
+    return info[0], info[2]
 
 
 def _pid_alive_kill(pid: int) -> bool:
@@ -1399,6 +1409,82 @@ def _is_target_alive(pid: int, expected_starttime: Optional[int], proc_root: Opt
     return _pid_alive_kill(pid)
 
 
+def _is_isolated_pgroup_leader(pid: int) -> bool:
+    """判断目标进程是否为独立于当前监控进程之外的进程组首进程（pgid == pid != my_pgid）。"""
+    if os.name != "posix" or not hasattr(os, "getpgid") or not hasattr(os, "killpg"):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        my_pgid = os.getpgid(0)
+        return pgid == pid and pgid != my_pgid
+    except OSError:
+        return False
+
+
+def _is_pgroup_alive(
+    pgid: int,
+    expected_starttime: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> bool:
+    """校验独立进程组内是否仍有活跃成员（Linux 扫描 /proc 过滤僵尸态与早于组长的进程；非 Linux 回退 os.killpg(pgid, 0)）。"""
+    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
+        return False
+    proot = _proc_root(proc_root)
+    if os.path.isdir(proot):
+        try:
+            entries = os.listdir(proot)
+        except OSError:
+            entries = []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            info = _read_proc_stat_fields(int(name), proc_root=proot)
+            if info is None:
+                continue
+            state, pgrp, st = info
+            if pgrp != pgid or state in ("Z", "X", "x"):
+                continue
+            if expected_starttime is not None and st < expected_starttime:
+                continue
+            return True
+        return False
+    if os.name == "posix" and hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return _pid_alive_kill(pgid)
+
+
+def _signal_pgroup_remaining(
+    pgid: int,
+    sig: int,
+    expected_starttime: Optional[int] = None,
+    proc_root: Optional[str] = None,
+) -> bool:
+    """向已确认独立的进程组内残留成员发送信号（绝不向监控自身进程组发送）。"""
+    if os.name != "posix" or not hasattr(os, "killpg"):
+        return False
+    if hasattr(os, "getpgid"):
+        try:
+            if os.getpgid(0) == pgid:
+                return False
+        except OSError:
+            return False
+    if not _is_pgroup_alive(pgid, expected_starttime=expected_starttime, proc_root=proc_root):
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except OSError:
+        return False
+
+
 def _signal_attached(
     pid: int,
     sig: int,
@@ -1409,13 +1495,10 @@ def _signal_attached(
     （os.getpgid(pid) == pid 且与当前监控进程不在同一进程组）时才 killpg，绝不误杀宿主 Jupyter/shell 进程组。"""
     if not _is_target_alive(pid, expected_starttime, proc_root=proc_root):
         return False
-    if os.name == "posix" and hasattr(os, "getpgid") and hasattr(os, "killpg"):
+    if _is_isolated_pgroup_leader(pid):
         try:
-            pgid = os.getpgid(pid)
-            my_pgid = os.getpgid(0)
-            if pgid == pid and pgid != my_pgid:
-                os.killpg(pid, sig)
-                return True
+            os.killpg(pid, sig)
+            return True
         except OSError:
             pass
     try:
@@ -1565,24 +1648,35 @@ def attach_process(
         tailer.init_read(tracker)
 
     wake = threading.Event()
+    local_abort = threading.Event()
     local_sig = [0]
     in_finish = [False]
     stop_lock = threading.Lock()
+    detached_flag = [False]
     stop_sent_at: List[Optional[float]] = [None]
+    stop_pgid: List[Optional[int]] = [None]
     force_killed = [False]
 
     def _trigger_remote_stop() -> None:
         with stop_lock:
-            if stop_sent_at[0] is None:
-                stop_sent_at[0] = time.monotonic()
-                _signal_attached(pid, signal.SIGTERM, expected_starttime, proc_root=proot)
-                wake.set()
+            if detached_flag[0] or local_abort.is_set() or stop_sent_at[0] is not None:
+                return
+            is_pg = (
+                _is_target_alive(pid, expected_starttime, proc_root=proot)
+                and _is_isolated_pgroup_leader(pid)
+            )
+            stop_sent_at[0] = time.monotonic()
+            if is_pg:
+                stop_pgid[0] = pid
+            _signal_attached(pid, signal.SIGTERM, expected_starttime, proc_root=proot)
+            wake.set()
 
     def _on_local_sig(signum: int, _frame: Any) -> None:
         if in_finish[0]:
             tracker.cancel_unassign_delay()
             return
         local_sig[0] = signum
+        local_abort.set()
         wake.set()
 
     tracker._on_stop = _trigger_remote_stop
@@ -1614,19 +1708,40 @@ def attach_process(
         while True:
             if tailer is not None:
                 tailer.poll(tracker)
-            if not _is_target_alive(pid, expected_starttime, proc_root=proot):
-                break
-            if local_sig[0] and not tracker.stop_requested:
-                detached = True
-                break
             with stop_lock:
                 sent_at = stop_sent_at[0]
+                active_pgid = stop_pgid[0]
+            if active_pgid is not None:
+                still_alive = (
+                    _is_target_alive(pid, expected_starttime, proc_root=proot)
+                    or _is_pgroup_alive(active_pgid, expected_starttime=expected_starttime, proc_root=proot)
+                )
+            else:
+                still_alive = _is_target_alive(pid, expected_starttime, proc_root=proot)
+            if not still_alive:
+                with stop_lock:
+                    if stop_sent_at[0] is None:
+                        detached_flag[0] = True
+                        tracker._on_stop = None
+                break
+            if local_sig[0]:
+                with stop_lock:
+                    if stop_sent_at[0] is None:
+                        detached_flag[0] = True
+                        tracker._on_stop = None
+                        detached = True
+                        break
             if sent_at is not None:
                 now_m = time.monotonic()
                 if kill_sent_at is None:
                     rem = (sent_at + eff_grace) - now_m
                     if rem <= 0.0:
-                        _signal_attached(pid, signal.SIGKILL, expected_starttime, proc_root=proot)
+                        if active_pgid is not None:
+                            _signal_pgroup_remaining(
+                                active_pgid, signal.SIGKILL, expected_starttime=expected_starttime, proc_root=proot
+                            )
+                        else:
+                            _signal_attached(pid, signal.SIGKILL, expected_starttime, proc_root=proot)
                         force_killed[0] = True
                         kill_sent_at = now_m
                         wait_s = min(0.1, step)
@@ -1656,7 +1771,9 @@ def attach_process(
             tailer.poll(tracker, flush=True)
 
         in_finish[0] = True
-        if tracker.stop_requested:
+        with stop_lock:
+            remote_stopped = stop_sent_at[0] is not None
+        if remote_stopped:
             rc = 137 if force_killed[0] else 143
             tracker.finish(ok=False, rc=rc)
             return rc
