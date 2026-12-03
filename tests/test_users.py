@@ -1880,7 +1880,10 @@ class AdminIsolation479Test(UsersBase):
             "hosts": [
                 {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
                     "running": [{"project": "p-boss", "name": "boss_pub", "gpus": ["G0"]}],
-                    "share": {"use": {"p-boss": 2.0}, "weight": {"p-boss": 1}, "run": [["p-boss", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
+                    # 模拟与私有机共享 worker_home 时公共机 status.share 汇总进来的纯私有项目 p-priv
+                    "share": {"use": {"p-boss": 2.0, "p-priv": 5.0}, "weight": {"p-boss": 1, "p-priv": 2},
+                              "owner": {"p-boss": "pk-boss", "p-priv": "pk-alice"},
+                              "run": [["p-boss", 1.0], ["p-priv", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
                 }},
                 {"id": "ext-priv", "label": "爱丽丝私有机", "standalone": True, "share": "private", "owner": "alice", "status": {
                     "running": [{"project": "p-priv", "name": "priv_secret_job", "gpus": ["G0"]}],
@@ -1946,12 +1949,20 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual([x["n"] for x in vo7["occ"]["bob-shared"]], ["boss_on_shared", "他人占用"])
         self.assertEqual([q["project"] for q in va["regs"][0]["queues"]], ["p-boss"])
 
-        # 2. sched 排除纯私有/个人共享机项目 p-priv、p-sh-bob，且过滤 paused.hosts 中的 ext-priv
+        # 2. sched 排除纯私有/个人共享机项目 p-priv、p-sh-bob，且过滤 paused.hosts 中的 ext-priv；
+        #    同时共享 worker_home 的公共机 pub-1.status.share 也不得泄露纯私有项目 p-priv（且不原地改原 snap）
         self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p-boss"])
         self.assertEqual(va["sched"]["projects"][0]["paused"]["hosts"], ["pub-1"])
         self.assertEqual(va["sched"]["projects"][0]["paused"]["by"], {"pub-1": "boss"})
+        pub_share = by_id["pub-1"]["status"]["share"]
+        self.assertEqual(pub_share["use"], {"p-boss": 2.0})
+        self.assertEqual(pub_share["weight"], {"p-boss": 1})
+        self.assertEqual(pub_share["owner"], {"p-boss": "pk-boss"})
+        self.assertEqual(pub_share["run"], [["p-boss", 1.0]])
+        self.assertIn("p-priv", snap["hosts"][0]["status"]["share"]["use"], "原 snap 不得被原地修改")
         self.assertNotIn("p-priv", va["proj_meta"])
         self.assertNotIn("p-sh-bob", va["proj_meta"])
+        self.assertNotIn("p-priv", json.dumps(va, ensure_ascii=False))
         self.assertNotIn("ext-priv", json.dumps(va, ensure_ascii=False))
 
         # 3. lite=True 裁掉 5 天前 occ 条目后，p-old5d 仍保留在 colors 与 proj_meta 中，切到 7 天按需加载有色有标题

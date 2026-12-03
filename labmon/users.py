@@ -1727,12 +1727,14 @@ def _trim_done(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda r: r.get("t1") or 0)[-VIEW_DONE_MAX:]
 
 
-def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False, keep_others: bool | None = None) -> dict:
+def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
+                keep_others: bool | None = None, exclude_projs: set[str] | None = None) -> dict:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
     - 普通用户（admin=False）或被共享管理员查看他人个人独立机（admin=True, keep_others=False）：
       彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，保留匿名资源占位与他项聚合数（other_load）；
     - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
+      若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
     - 两者均在视图层剥离前端零消费的后端内部字段（status.offers / status.pool_heads / status.reg_idle / status.dep_miss）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
     - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""
@@ -1791,6 +1793,17 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False, keep_o
         nst.pop("pool_heads", None)
         if isinstance(st.get("disk"), dict):
             nst["disk"] = {**st["disk"], "now": None}
+        if exclude_projs and isinstance(st.get("share"), dict):
+            sh = st["share"]
+            nsh = dict(sh)
+            for dk in ("weight", "use", "owner"):
+                if isinstance(sh.get(dk), dict):
+                    nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
+            if isinstance(sh.get("run"), list):
+                nsh["run"] = [r for r in sh["run"] if not (isinstance(r, (list, tuple)) and r and str(r[0]) in exclude_projs)]
+            elif isinstance(sh.get("run"), dict):
+                nsh["run"] = {k: v for k, v in sh["run"].items() if str(k) not in exclude_projs}
+            nst["share"] = nsh
         if "watchdogs" in nst and not is_admin_borrow:
             nst["watchdogs"] = None
         if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
@@ -2122,7 +2135,7 @@ def _admin_detail_hosts(who: Ident, snap: dict | None, vis_hosts: set[str]) -> s
 
 
 def _host_projects(h: dict) -> set[str]:
-    """提取单台主机快照上出现的所有项目 ID（含运行/等待/推演/队列/完成/份额）。"""
+    """提取单台主机快照上本机实际出现的项目 ID（不含跨主机汇总的 status.share，防止共享 worker_home 串入纯私有项目，#550）。"""
     pids: set[str] = set()
     for r in h.get("done") or []:
         if isinstance(r, dict) and r.get("project"):
@@ -2140,21 +2153,43 @@ def _host_projects(h: dict) -> set[str]:
     for gp in st.get("gpu_procs") or []:
         if isinstance(gp, dict) and gp.get("project"):
             pids.add(str(gp["project"]))
-    sh = st.get("share")
-    if isinstance(sh, dict):
-        for k in (sh.get("use") or {}):
-            if k:
-                pids.add(str(k))
-        run = sh.get("run")
-        if isinstance(run, list):
-            for r in run:
-                if isinstance(r, (list, tuple)) and r and r[0]:
-                    pids.add(str(r[0]))
-        elif isinstance(run, dict):
-            for k in run:
-                if k:
-                    pids.add(str(k))
     return pids
+
+
+def _admin_private_projects(snap: dict | None, own_projects: set[str], detail_hosts: set[str]) -> set[str]:
+    """计算仅在非 detail_hosts（隐藏私有主机 + 他人个人共享机）上出现的纯私有项目集合（唯一实现，#550），
+    供 _clean_host（裁剪共享 worker_home 公共机的 status.share）与 _clean_sched 共用。"""
+    if not isinstance(snap, dict):
+        return set()
+    pub_projs: set[str] = set()
+    priv_projs: set[str] = set()
+    for h in snap.get("hosts") or []:
+        if not isinstance(h, dict) or not h.get("id"):
+            continue
+        if str(h["id"]) in detail_hosts:
+            pub_projs |= _host_projects(h)
+        else:
+            priv_projs |= _host_projects(h)
+    for hid, rows in (snap.get("occ") or {}).items():
+        if not isinstance(rows, list):
+            continue
+        target = pub_projs if str(hid) in detail_hosts else priv_projs
+        for r in rows:
+            if isinstance(r, dict) and r.get("p"):
+                target.add(str(r["p"]))
+    for x in snap.get("regs") or []:
+        if not isinstance(x, dict):
+            continue
+        target = pub_projs if str(x.get("host")) in detail_hosts else priv_projs
+        for q in x.get("queues") or []:
+            if isinstance(q, dict) and q.get("project"):
+                target.add(str(q["project"]))
+    plists = (snap.get("pool") or {}).get("lists")
+    if isinstance(plists, dict):
+        for v in plists.values():
+            if isinstance(v, dict) and v.get("project"):
+                pub_projs.add(str(v["project"]))
+    return priv_projs - pub_projs - own_projects
 
 
 def _clean_sched_flag(flag, allowed_hosts: set[str]):
@@ -2175,7 +2210,7 @@ def _clean_sched_flag(flag, allowed_hosts: set[str]):
 
 def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool = False,
                  detail_hosts: set[str] | None = None, vis_hosts: set[str] | None = None,
-                 snap: dict | None = None) -> dict | None:
+                 snap: dict | None = None, exclude_projs: set[str] | None = None) -> dict | None:
     """调度卡投影的唯一实现（#441/#455/#479/#550，管理员与普通用户共用）：
     - 普通用户（keep_others=False）：projects 仅保留 id in own_projects，并基于全站活跃人员附纯匿名 people_n 与（有自定义权重时）people_w 供准确计算应得份额；
     - 管理员（keep_others=True）：按可见公共/算力池主机范围（detail_hosts）保留各人各项目的权重、卡·时与排队明细，
@@ -2198,57 +2233,31 @@ def _clean_sched(sc: dict | None, own_projects: set[str], *, keep_others: bool =
     if detail_hosts is None or snap is None:
         return {**sc, "projects": [dict(p) for p in all_ps], "people_n": people_n, **extra_sc}
 
-    # 按 detail_hosts 与非 detail_hosts（隐藏私有主机 + 他人个人共享机）分流，防止纯私有项目或私有主机名/计数泄露
-    pub_projs: set[str] = set()
-    priv_projs: set[str] = set()
+    exclude = _admin_private_projects(snap, own_projects, detail_hosts) if exclude_projs is None else exclude_projs
     priv_cards: dict[str, float] = {}
     priv_queued: dict[str, int] = {}
     priv_waiting: dict[str, int] = {}
     for h in snap.get("hosts") or []:
-        if not isinstance(h, dict) or not h.get("id"):
+        if not isinstance(h, dict) or not h.get("id") or str(h["id"]) in detail_hosts or h.get("ephemeral"):
             continue
-        hid = str(h["id"])
-        if hid in detail_hosts:
-            pub_projs |= _host_projects(h)
-        else:
-            priv_projs |= _host_projects(h)
-            st = h.get("status")
-            if isinstance(st, dict) and not h.get("ephemeral"):
-                for r in (st.get("share") or {}).get("run") or []:
-                    if isinstance(r, (list, tuple)) and len(r) >= 2 and r[0]:
-                        pid = str(r[0])
-                        priv_cards[pid] = priv_cards.get(pid, 0.0) + float(r[1] or 0)
-                for ln in (st.get("plan") or {}).get("lanes") or []:
-                    if isinstance(ln, dict) and ln.get("project"):
-                        pid = str(ln["project"])
-                        n_q = sum(1 for j in (ln.get("jobs") or []) if isinstance(j, dict) and not j.get("run"))
-                        if n_q:
-                            priv_queued[pid] = priv_queued.get(pid, 0) + n_q
-                for w in st.get("waiting") or []:
-                    if isinstance(w, dict) and w.get("project") and w.get("pos"):
-                        pid = str(w["project"])
-                        priv_waiting[pid] = priv_waiting.get(pid, 0) + 1
-    for hid, rows in (snap.get("occ") or {}).items():
-        if not isinstance(rows, list):
+        st = h.get("status")
+        if not isinstance(st, dict):
             continue
-        target = pub_projs if str(hid) in detail_hosts else priv_projs
-        for r in rows:
-            if isinstance(r, dict) and r.get("p"):
-                target.add(str(r["p"]))
-    for x in snap.get("regs") or []:
-        if not isinstance(x, dict):
-            continue
-        target = pub_projs if str(x.get("host")) in detail_hosts else priv_projs
-        for q in x.get("queues") or []:
-            if isinstance(q, dict) and q.get("project"):
-                target.add(str(q["project"]))
-    plists = (snap.get("pool") or {}).get("lists")
-    if isinstance(plists, dict):
-        for v in plists.values():
-            if isinstance(v, dict) and v.get("project"):
-                pub_projs.add(str(v["project"]))
+        for r in (st.get("share") or {}).get("run") or []:
+            if isinstance(r, (list, tuple)) and len(r) >= 2 and r[0]:
+                pid = str(r[0])
+                priv_cards[pid] = priv_cards.get(pid, 0.0) + float(r[1] or 0)
+        for ln in (st.get("plan") or {}).get("lanes") or []:
+            if isinstance(ln, dict) and ln.get("project"):
+                pid = str(ln["project"])
+                n_q = sum(1 for j in (ln.get("jobs") or []) if isinstance(j, dict) and not j.get("run"))
+                if n_q:
+                    priv_queued[pid] = priv_queued.get(pid, 0) + n_q
+        for w in st.get("waiting") or []:
+            if isinstance(w, dict) and w.get("project") and w.get("pos"):
+                pid = str(w["project"])
+                priv_waiting[pid] = priv_waiting.get(pid, 0) + 1
 
-    exclude = priv_projs - pub_projs - own_projects
     own_hosts = vis_hosts if vis_hosts is not None else detail_hosts
     kept_ps = []
     for p in all_ps:
@@ -2529,6 +2538,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     if who.role == "admin":
         adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
         detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
+        exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
         pool_view = PO.summary(snap.get("pool"), who, own_projects=adm_projs)
 
         out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
@@ -2537,7 +2547,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         if my_colab is not None:
             out["my_colab"] = my_colab
         out["hosts"] = [
-            _clean_host(h, adm_projs, admin=True, lite=lite, keep_others=(str(h.get("id")) in detail_hosts))
+            _clean_host(h, adm_projs, admin=True, lite=lite,
+                        keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs)
             for h in snap.get("hosts") or []
             if isinstance(h, dict) and str(h.get("id")) not in hidden
         ]
@@ -2570,7 +2581,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
                 _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
         if "sched" in snap:
             out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
-                                        detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap)
+                                        detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
+                                        exclude_projs=exclude_projs)
         if "pool" in snap:
             out["pool"] = pool_view
         vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ)
