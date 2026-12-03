@@ -1855,6 +1855,111 @@ class AdminIsolation479Test(UsersBase):
             self.assertNotIn(leak, vo_u_dump, f"普通用户 view_occ 绝不能泄露 {leak}")
         self.assertEqual([x["n"] for x in vo_u["occ"]["pool-1"]], ["他人占用", "alice_run_secret"])
 
+    def test_admin_shared_personal_host_desensitized_and_sched_occ_scope_550(self):
+        """#550 复审回归：
+        1. 他人显式共享给管理员的个人独立主机（bob-shared）仍按仅本人项目脱敏（hosts / occ / view_occ / regs）；
+        2. 仅在他人私有主机运行的项目及 paused.hosts=['ext-priv'] 绝不漏进管理员 sched.projects 与 proj_meta，且扣减私有主机 cards/queued；
+        3. lite=True 裁剪 48h occ 后，3-7 天历史中出现在公共/池主机上的他人项目仍保留在 colors 与 proj_meta 中。"""
+        from labmon import config as CF, projects as PJ
+        self.admin()
+        fixtures.add_account("alice", "user", "boss", t=T0, person="ALICE")
+        fixtures.add_account("bob", "user", "boss", t=T0, person="BOB")
+        boss = U.Ident("boss", "admin", U.ROLE_SCOPES["admin"], "session", "k-boss")
+        PJ.put_config("p-boss", 'id = "p-boss"\ntitle = "老板项目"\n', owner="boss")
+        PJ.put_config("p-priv", 'id = "p-priv"\ntitle = "纯私有秘密"\n', owner="alice")
+        PJ.put_config("p-sh-bob", 'id = "p-sh-bob"\ntitle = "共享私有机秘密"\n', owner="bob")
+        PJ.put_config("p-old5d", 'id = "p-old5d"\ntitle = "五天前池项目"\n', owner="alice")
+        CF.hosts_file().write_text(
+            '[[hosts]]\nid = "pub-1"\nssh = "u@192.0.2.10"\nworker_home = "/data/labmon"\n\n'
+            '[[hosts]]\nid = "ext-priv"\nssh = "u@203.0.113.10"\nstandalone = true\nshare = "private"\nowner = "alice"\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "bob-shared"\nssh = "u@203.0.113.20"\nstandalone = true\nshare = "private"\nowner = "bob"\nusers = ["bob", "boss"]\n',
+            encoding="utf-8",
+        )
+        snap = {
+            "generated": T0, "lan": {"ok": True},
+            "hosts": [
+                {"id": "pub-1", "label": "公共机 1", "worker_up": True, "status": {
+                    "running": [{"project": "p-boss", "name": "boss_pub", "gpus": ["G0"]}],
+                    "share": {"use": {"p-boss": 2.0}, "weight": {"p-boss": 1}, "run": [["p-boss", 1.0]], "wait_cap_min": 30, "half_life_h": 24},
+                }},
+                {"id": "ext-priv", "label": "爱丽丝私有机", "standalone": True, "share": "private", "owner": "alice", "status": {
+                    "running": [{"project": "p-priv", "name": "priv_secret_job", "gpus": ["G0"]}],
+                    "plan": {"lanes": [{"project": "p-priv", "jobs": [{"name": "priv_q1"}]}]},
+                    "share": {"use": {"p-priv": 5.0}, "run": [["p-priv", 1.0]]},
+                }},
+                {"id": "bob-shared", "label": "鲍勃共享机", "standalone": True, "share": "private", "owner": "bob", "users": ["bob", "boss"], "status": {
+                    "running": [
+                        {"project": "p-boss", "name": "boss_on_shared", "gpus": ["G0"]},
+                        {"project": "p-sh-bob", "name": "bob_shared_secret", "gpus": ["G1"]},
+                    ],
+                    "share": {"use": {"p-sh-bob": 3.0}, "run": [["p-sh-bob", 1.0]]},
+                }},
+            ],
+            "projects": [
+                {"id": "p-boss", "title": "老板项目", "owner": "boss"},
+                {"id": "p-priv", "title": "纯私有秘密", "owner": "alice"},
+                {"id": "p-sh-bob", "title": "共享私有机秘密", "owner": "bob"},
+                {"id": "p-old5d", "title": "五天前池项目", "owner": "alice"},
+            ],
+            "colors": {"p-boss": "#111", "p-priv": "#222", "p-sh-bob": "#333", "p-old5d": "#444"},
+            "regs": [
+                {"host": "bob-shared", "queues": [
+                    {"project": "p-boss", "root": "/b", "jobs": "q.txt"},
+                    {"project": "p-sh-bob", "root": "/secret/bob", "jobs": "q.txt"},
+                ]},
+            ],
+            "occ": {
+                "pub-1": [
+                    {"p": "p-boss", "n": "boss_pub", "t0": T0 - 60, "t1": T0 + 60, "g": [0], "st": "run"},
+                    {"p": "p-old5d", "n": "old5d_job", "t0": T0 - 5 * 86400 - 600, "t1": T0 - 5 * 86400, "g": [0], "st": "done"},
+                ],
+                "bob-shared": [
+                    {"p": "p-boss", "n": "boss_on_shared", "t0": T0 - 60, "t1": T0 + 60, "g": [0], "st": "run"},
+                    {"p": "p-sh-bob", "n": "bob_shared_secret", "t0": T0 - 60, "t1": T0 + 60, "g": [1], "st": "run"},
+                ],
+                "ext-priv": [{"p": "p-priv", "n": "priv_secret_job", "t0": T0 - 60, "t1": T0 + 60, "g": [0], "st": "run"}],
+            },
+            "sched": {
+                "cap_min": 30, "hl_h": 24, "use_sum": 10.0,
+                "projects": [
+                    {"id": "p-boss", "person": "OWNER", "pk": "pk-boss", "pw": 1, "w": 1, "use": 2.0, "cards": 1, "queued": 0, "waiting": 0,
+                     "paused": {"until": T0 + 600, "hosts": ["pub-1", "ext-priv"], "by": {"pub-1": "boss", "ext-priv": "alice"}}},
+                    {"id": "p-priv", "person": "ALICE", "pk": "pk-alice", "pw": 1, "w": 1, "use": 5.0, "cards": 1, "queued": 1, "waiting": 0,
+                     "paused": {"until": T0 + 600, "hosts": ["ext-priv"]}},
+                    {"id": "p-sh-bob", "person": "BOB", "pk": "pk-bob", "pw": 1, "w": 1, "use": 3.0, "cards": 1, "queued": 0, "waiting": 0,
+                     "paused": {"until": T0 + 600, "hosts": ["bob-shared"]}},
+                ],
+            },
+        }
+
+        va = U.view(boss, snap, lite=True)
+        vo7 = U.view_occ(boss, snap, days=7)
+
+        # 1. bob-shared 对被共享管理员严格脱敏（hosts / occ / view_occ / regs）
+        by_id = {h["id"]: h for h in va["hosts"]}
+        self.assertEqual(set(by_id), {"pub-1", "bob-shared"})
+        sh_blob = json.dumps(by_id["bob-shared"], ensure_ascii=False)
+        self.assertIn("boss_on_shared", sh_blob)
+        self.assertNotIn("bob_shared_secret", sh_blob)
+        self.assertNotIn("p-sh-bob", sh_blob)
+        self.assertEqual([x["n"] for x in va["occ"]["bob-shared"]], ["boss_on_shared", "他人占用"])
+        self.assertEqual([x["n"] for x in vo7["occ"]["bob-shared"]], ["boss_on_shared", "他人占用"])
+        self.assertEqual([q["project"] for q in va["regs"][0]["queues"]], ["p-boss"])
+
+        # 2. sched 排除纯私有/个人共享机项目 p-priv、p-sh-bob，且过滤 paused.hosts 中的 ext-priv
+        self.assertEqual([p["id"] for p in va["sched"]["projects"]], ["p-boss"])
+        self.assertEqual(va["sched"]["projects"][0]["paused"]["hosts"], ["pub-1"])
+        self.assertEqual(va["sched"]["projects"][0]["paused"]["by"], {"pub-1": "boss"})
+        self.assertNotIn("p-priv", va["proj_meta"])
+        self.assertNotIn("p-sh-bob", va["proj_meta"])
+        self.assertNotIn("ext-priv", json.dumps(va, ensure_ascii=False))
+
+        # 3. lite=True 裁掉 5 天前 occ 条目后，p-old5d 仍保留在 colors 与 proj_meta 中，切到 7 天按需加载有色有标题
+        self.assertEqual([x["n"] for x in va["occ"]["pub-1"]], ["boss_pub"])
+        self.assertIn("old5d_job", [x["n"] for x in vo7["occ"]["pub-1"]])
+        self.assertEqual(va["colors"].get("p-old5d"), "#444")
+        self.assertEqual(va["proj_meta"].get("p-old5d"), {"title": "五天前池项目", "person": "ALICE"})
+
 
 if __name__ == "__main__":
     unittest.main()

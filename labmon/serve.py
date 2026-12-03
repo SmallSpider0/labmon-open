@@ -2081,13 +2081,16 @@ class Handler(BaseHTTPRequestHandler):
                 ev = proj_events(proj, days=days)
                 is_admin = who.role == "admin"
                 if is_admin:
-                    own_projs = U.admin_projects(who)
+                    snap_cur = snapshot()
+                    own_projs, vis_hosts, _, _, _ = U._view_scope(who, snap_cur)
+                    keep_occ: bool | set[str] = U._admin_detail_hosts(who, snap_cur, vis_hosts)
                     see = U.visible(who)
                 else:
                     acc = U.access(who)
                     own_projs = acc.projects
+                    keep_occ = False
                     see = U.visible(who, acc)
-                out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=is_admin)
+                out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
                 color_projs = set(own_projs)
                 if is_admin:
                     for rows in out_occ.values():
