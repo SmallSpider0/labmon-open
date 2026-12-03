@@ -149,8 +149,12 @@ def checks(entries):
 
 
 # ---------------- 队列适配器 ----------------
-def _tail(path, nbytes=32768):
-    """文件末尾 nbytes 字节的文字；从中间读起时丢掉开头那半行。"""
+TAIL_BYTES = 32768
+PROG_TAIL_MAX_BYTES = 262144   # 进度行被高频 \r 进度条刷出 32 KiB 窗口时的单次封顶回溯字节数（256 KiB）
+
+
+def _tail(path, nbytes=TAIL_BYTES):
+    """文件末尾 nbytes 字节的文字；从中间读起时丢掉开头那半行（按首个 \\r 或 \\n 切，兼容连续 \\r 进度条）。"""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -159,7 +163,7 @@ def _tail(path, nbytes=32768):
             text = f.read().decode("utf-8", "replace")
     except OSError:
         return ""
-    return text.split("\n", 1)[-1] if n > nbytes else text
+    return re.split(r"[\r\n]", text, maxsplit=1)[-1] if n > nbytes else text
 
 
 def _tree_stopped(pid):
@@ -335,13 +339,28 @@ def queue_gpu_queue(q):
         if who:
             c["host"] = who                      # 在哪台跑：清单搬走后原主机接着跑完手上那一格，项目页画到那台（#100）
         lf = os.path.join(logs, p[0] + ".log")
-        lines = [l.rstrip() for l in _tail(lf).replace("\r", "\n").splitlines() if l.strip()]
+        raw_tail = _tail(lf)
+        lines = [l.rstrip() for l in raw_tail.replace("\r", "\n").splitlines() if l.strip()]
         k = max((i for i, l in enumerate(lines) if START_RE.match(l)), default=-1)
         seen = set()                    # 只看这一次的：上一次的进度与输出不算，分隔行本身也不当最后一行（不出声的占位任务就没有）；
         lines = [l for l in lines[k + 1:] if not (l in seen or seen.add(l))]   # 逐字出现过的行是套话，只留第一次（worker 的 log_tail 同一口径）
         prog_re = re.compile(q.get("progress_re", r"PROGRESS (\d+)/(\d+)"))
         prog = [l for l in lines if prog_re.search(l)]
-        c["progress_line"] = prog[-1][-300:] if prog else None
+        prog_line = prog[-1][-300:] if prog else None
+        if prog_line is None and k < 0 and "\r" in raw_tail.replace("\r\n", "\n"):
+            try:
+                fsize = os.path.getsize(lf)
+            except OSError:
+                fsize = 0
+            if fsize > TAIL_BYTES:
+                wlines = [line.rstrip() for line in _tail(lf, PROG_TAIL_MAX_BYTES).replace("\r", "\n").splitlines() if line.strip()]
+                for line in reversed(wlines):
+                    if START_RE.match(line):
+                        break
+                    if prog_re.search(line):
+                        prog_line = line[-300:]
+                        break
+        c["progress_line"] = prog_line
         body = [l for l in lines if not l[:1].isspace() and "Warning" not in l and not l.startswith("warnings.warn")]
         last = (body or lines or [None])[-1]
         c["last_line"] = last[-300:] if last else None
