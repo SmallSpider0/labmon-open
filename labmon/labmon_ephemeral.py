@@ -583,16 +583,16 @@ def remaining_seconds(
     return max(0.0, round(start + mh * 3600.0 - cur, 3))
 
 
-def _validate_unassign_delay(value: Any) -> float:
-    """校验延迟释放宽限秒数（允许非负 int/float，拒绝 bool、负数、NaN 与 inf）。"""
+def _validate_nonneg_seconds(value: Any, name: str = "unassign_delay") -> float:
+    """校验非负有限秒数（用于 unassign_delay 与 fail_grace；拒绝 bool、负数、NaN 与 inf）。"""
     if isinstance(value, bool):
-        raise ValueError("unassign_delay 必须为非负数字")
+        raise ValueError("{} 必须为非负数字".format(name))
     try:
         delay = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("unassign_delay 必须为非负数字") from exc
+        raise ValueError("{} 必须为非负数字".format(name)) from exc
     if math.isnan(delay) or math.isinf(delay) or delay < 0.0:
-        raise ValueError("unassign_delay 不能为负数或非有限数")
+        raise ValueError("{} 不能为负数或非有限数".format(name))
     return delay
 
 
@@ -705,6 +705,7 @@ class EphemeralTracker:
         ca: Optional[str] = None,
         unassign: bool = False,
         unassign_delay: float = 0.0,
+        fail_grace: float = 0.0,
         started_at: Optional[float] = None,
         accel: Optional[str] = None,
         cu_rate: Optional[float] = None,
@@ -719,7 +720,8 @@ class EphemeralTracker:
         on_stop=None,
         poster=None,
     ) -> None:
-        delay = _validate_unassign_delay(unassign_delay)
+        delay = _validate_nonneg_seconds(unassign_delay, "unassign_delay")
+        fgrace = _validate_nonneg_seconds(fail_grace, "fail_grace")
         check_drive_mount(drive_root, allow_unmounted=allow_unmounted)
         urls = _parse_url_items(url)
         if not urls:
@@ -736,6 +738,7 @@ class EphemeralTracker:
         self.ca = resolve_ca(ca) if ca is not None else None
         self.unassign_delay = delay
         self.unassign = bool(unassign) or (delay > 0.0)
+        self.fail_grace = fgrace
         self.cu_rate = cu_rate
         self.push_timeout = max(0.1, float(push_timeout))
         self.start_wait = max(0.0, float(start_wait))
@@ -781,6 +784,7 @@ class EphemeralTracker:
         self._log_mtime: Optional[float] = None
         self._released = False
         self._release_reason: Optional[str] = None
+        self._grace_until: Optional[float] = None
         self._warned: set = set()
         # 10 秒高频轻采滑窗与运行期累计统计（均在 _lock 下维护；finish() 时冻结）
         self._bwin: Dict[str, List[Tuple[float, float]]] = {}
@@ -926,6 +930,7 @@ class EphemeralTracker:
                 "vram_peak": vram_peak,
                 "ram_peak": ram_peak,
             }
+            grace_until = self._grace_until if (not closing and self._status == "failed") else None
         payload: Dict[str, Any] = {
             "project": self.project,
             "host_id": self.host_id,
@@ -943,6 +948,8 @@ class EphemeralTracker:
             "storage": storage,
             "jobs": [job],
         }
+        if grace_until is not None:
+            payload["grace_until"] = round(grace_until, 3)
         if closing:
             payload["released"] = bool(self._released)
             if self._release_reason:
@@ -1000,7 +1007,13 @@ class EphemeralTracker:
         """运行期心跳已持续失联（连续失败达到门槛，或从未成功且已有失败）。"""
         return self._consec_fail >= DEGRADED_FAIL_STREAK or (not self._ever_ok and self._consec_fail >= 1)
 
-    def push_once(self, *, closing: bool = False, budget_s: Optional[float] = None) -> Tuple[int, Dict[str, Any]]:
+    def push_once(
+        self,
+        *,
+        closing: bool = False,
+        budget_s: Optional[float] = None,
+        allow_finished: bool = False,
+    ) -> Tuple[int, Dict[str, Any]]:
         trigger_stop = False
         code, body = 0, {}
         start_mono = time.monotonic()
@@ -1024,7 +1037,7 @@ class EphemeralTracker:
                 deadline = start_mono + max(0.1, float(budget_s))
 
         try:
-            if not closing and self._finished:
+            if not closing and self._finished and not allow_finished:
                 return 0, {}
             degraded = self._is_degraded()
             if closing and degraded and budget_s is None:
@@ -1155,6 +1168,88 @@ class EphemeralTracker:
                 self.push_once(closing=False)
                 self._last_push_mono = time.monotonic()
 
+    def _finish_fail_grace(self, *, rc: int, eff_note: Optional[str]) -> None:
+        """非零退出且启用 --fail-grace：先在线上报 failed+grace_until 唤醒看板，再保持心跳等待接管/远程停止/超时自动释放。"""
+        now = time.time()
+        grace_until = round(now + self.fail_grace, 3)
+        with self._lock:
+            self._finished = True
+            self._status = "failed"
+            self._rc = int(rc)
+            self._end_ts = now
+            self._grace_until = grace_until
+            self._released = False
+            self._release_reason = None
+            if eff_note:
+                self._last_line = str(eff_note)[:LAST_LINE_MAX]
+                self._log_mtime = now
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.2)
+        # 立即发送一次 closing=False 在线心跳，触发任务失败告警唤醒 labmon wait 并携带 grace_until
+        self.push_once(closing=False, allow_finished=True)
+        d_str = _fmt_delay_s(self.fail_grace)
+        print(
+            "[labmon-ephemeral] 任务非零退出（rc={}），进入 {} 秒失败热停保修期"
+            "（Ctrl+C/SIGTERM 可接管修 bug 保留实例；网页「停止实例」可提前止损；超时将自动释放运行时）…".format(
+                int(rc), d_str
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        cancelled = self._delay_cancel.is_set()
+        if not self.stop_requested and not cancelled:
+            deadline_mono = time.monotonic() + self.fail_grace
+            is_main = threading.current_thread() is threading.main_thread()
+            prev_term = signal.getsignal(signal.SIGTERM) if is_main else None
+            prev_int = signal.getsignal(signal.SIGINT) if is_main else None
+
+            def _on_grace_sig(_signum: int, _frame: Any) -> None:
+                self.cancel_unassign_delay()
+
+            if is_main:
+                signal.signal(signal.SIGTERM, _on_grace_sig)
+                signal.signal(signal.SIGINT, _on_grace_sig)
+            try:
+                while not self.stop_requested and not self._delay_cancel.is_set():
+                    rem = deadline_mono - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    step = min(self.interval, rem)
+                    if self._delay_cancel.wait(step):
+                        break
+                    if self.stop_requested or self._delay_cancel.is_set():
+                        break
+                    if deadline_mono - time.monotonic() <= 0.0:
+                        break
+                    self.push_once(closing=False, allow_finished=True)
+            except KeyboardInterrupt:
+                cancelled = True
+            finally:
+                if is_main:
+                    signal.signal(signal.SIGTERM, prev_term)
+                    signal.signal(signal.SIGINT, prev_int)
+        cancelled = cancelled or self._delay_cancel.is_set()
+
+        if self.stop_requested:
+            rel_reason = "看板远程停止并释放"
+            do_unassign = True
+        elif cancelled:
+            rel_reason = "失败保修期已接管，保留实例"
+            do_unassign = False
+        else:
+            rel_reason = "失败保修期满自动释放（--fail-grace）"
+            do_unassign = True
+
+        with self._lock:
+            self._grace_until = None
+            self._released = True
+            self._release_reason = rel_reason
+        self.push_once(closing=True)
+        if do_unassign:
+            unassign_runtime()
+        else:
+            print("[labmon-ephemeral] 失败保修期已接管，跳过自动释放，保留实例", file=sys.stderr, flush=True)
+
     def finish(
         self,
         *,
@@ -1165,6 +1260,9 @@ class EphemeralTracker:
     ) -> None:
         self._stop.set()
         eff_note = note if note is not None else self.stop_reason
+        if (not ok) and self.fail_grace > 0.0 and not self.stop_requested:
+            self._finish_fail_grace(rc=rc, eff_note=eff_note)
+            return
         if self.stop_requested:
             rel_reason = "看板远程停止并释放"
         elif release_reason:
@@ -1185,6 +1283,7 @@ class EphemeralTracker:
             self._status = "done" if ok else "failed"
             self._rc = int(rc)
             self._end_ts = time.time()
+            self._grace_until = None
             self._released = True
             self._release_reason = rel_reason
             if eff_note:
@@ -1236,6 +1335,7 @@ def track(
     ca: Optional[str] = None,
     unassign: bool = False,
     unassign_delay: float = 0.0,
+    fail_grace: float = 0.0,
     started_at: Optional[float] = None,
     accel: Optional[str] = None,
     cu_rate: Optional[float] = None,
@@ -1261,6 +1361,7 @@ def track(
         ca=resolve_ca(ca),
         unassign=unassign,
         unassign_delay=unassign_delay,
+        fail_grace=fail_grace,
         started_at=started_at,
         accel=accel,
         cu_rate=cu_rate,
@@ -1904,6 +2005,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser("run", help="包装执行一条实验命令并定期上报心跳与进度")
     _add_common_args(rp)
+    rp.add_argument(
+        "--fail-grace", type=float, default=0.0,
+        help="任务非零退出后的失败热停保修秒数（非负，>0 隐含超时自动释放；保修期内保持在线心跳支持原地接管或远程止损，正常退出忽略，默认 0）",
+    )
     rp.add_argument("--log-file", default=None, help="本地实时日志路径（推荐 /tmp/labmon_<job>.log）")
     rp.add_argument("cmd", nargs=argparse.REMAINDER, help="在 -- 之后写要执行的实验命令")
 
@@ -1919,9 +2024,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> EphemeralTracker:
     try:
-        unassign_delay = _validate_unassign_delay(args.unassign_delay)
+        unassign_delay = _validate_nonneg_seconds(args.unassign_delay, "unassign_delay")
     except ValueError as e:
         ap.error("--unassign-delay 参数无效：{}".format(e))
+    try:
+        fail_grace = _validate_nonneg_seconds(getattr(args, "fail_grace", 0.0), "fail_grace")
+    except ValueError as e:
+        ap.error("--fail-grace 参数无效：{}".format(e))
     try:
         gpus = _parse_gpus(args.gpus)
     except ValueError as e:
@@ -1944,6 +2053,7 @@ def _build_tracker_from_args(ap: argparse.ArgumentParser, args: argparse.Namespa
         ca=resolve_ca(args.ca),
         unassign=args.unassign,
         unassign_delay=unassign_delay,
+        fail_grace=fail_grace,
         started_at=args.started_at,
         accel=args.accel,
         cu_rate=args.cu_rate,
