@@ -1597,16 +1597,16 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 },
             }
 
-        def split_offer(src_h, dst_end_h=2, src_end_h=10):
+        def split_offer(src_h, dst_end_h=2, src_end_h=10, *, job_name="j2", ngpu=1):
             return {
                 "project": "pa", "lane": None, "free": NOW,
                 "ends": {f"{src_h}|/r|q_{src_h}.txt": NOW + src_end_h * H},
                 "end_pools": {f"{src_h}|/r|q_{src_h}.txt": "p1"},
                 "jobs": [{
-                    "host": src_h, "root": "/r", "queue": f"q_{src_h}.txt", "name": "j2",
+                    "host": src_h, "root": "/r", "queue": f"q_{src_h}.txt", "name": job_name,
                     "there": NOW + src_end_h * H, "rest": NOW + 5 * H,
                     "end": NOW + dst_end_h * H, "own": NOW + 2 * H,
-                    "src_pool": "p1", "src_busy": True, "ngpu": 1,
+                    "src_pool": "p1", "src_busy": True, "ngpu": ngpu,
                 }],
                 "why": None,
             }
@@ -1699,6 +1699,26 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 ]
                 r_c = RB.suggest(h_switch, r_b, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
                 self.assertNotIn("key", r_c.get("pa", {}))
+
+                # 6) 拆走 j2 后同路径 h1→h2 换了第一行 j1：move_key 不同，不能绕过冷却（Codex P2）
+                h_next_row = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2", offers=[split_offer("h1", job_name="j1")]),
+                    mk_pool_host("h3"),
+                    mk_pool_host("h4"),
+                ]
+                r_d = RB.suggest(h_next_row, r_b, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertNotIn("key", r_d.get("pa", {}))
+
+                # 7) 全池 GPU 满载且在冷却窗内，但候选全部为纯 CPU（ngpu=0）：不受 GPU 满载冷却误拦（Codex P2）
+                h_cpu = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[split_offer("h1", job_name="j1", ngpu=0)]),
+                    mk_pool_host("h4"),
+                ]
+                r_cpu = RB.suggest(h_cpu, r1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_cpu["pa"]["target"], "h3")
 
 
 if __name__ == "__main__":

@@ -573,15 +573,14 @@ def _pool_all_busy(hosts: list[dict], host_pool_id: dict[str, str]) -> dict[str,
     return out
 
 
-def _is_same_active(was: dict | None, opt: dict) -> bool:
-    """判断候选 opt 是否沿用上一轮正在展示的同一跨机建议（同目标与同源主机集合），避免等待执行期间闪烁（#569）。"""
-    if not isinstance(was, dict) or not was.get("key") or was.get("est") or was.get("local"):
+def _is_same_active(proj: str, was: dict | None, opt: dict) -> bool:
+    """判断候选 opt 是否沿用上一轮正在展示的同一条活跃跨机建议（按 move_key 唯一身份核对，含目标、源主机、清单与第一行），
+    避免等待执行期间闪烁，同时拆走队尾后同路径换了清单或第一行仍正常受冷却约束（#569）。"""
+    if not isinstance(was, dict) or not was.get("key") or was.get("est") or was.get("local") or opt.get("local"):
         return False
-    if str(was.get("target") or "") != str(opt.get("target") or ""):
+    if not opt.get("jobs"):
         return False
-    was_srcs = {str(j["host"]) for j in was.get("jobs") or () if isinstance(j, dict) and j.get("host")}
-    opt_srcs = {str(j["host"]) for j in opt.get("jobs") or () if isinstance(j, dict) and j.get("host")}
-    return bool(was_srcs) and was_srcs == opt_srcs
+    return str(was["key"]) == move_key(proj, opt)
 
 
 def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
@@ -786,10 +785,12 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
                     # 同轮 pool.tick() 刚为本项目做过池落机/搬移：旧快照与 offers 已过时，本轮抑制同池跨机拆清单（#569）
                     if (proj, sp) in moved_pool_projs:
                         continue
-                    # 冷却窗内全池无空卡且无吃不满主机：抑制顺向链式连续拆碎清单（沿用正在展示的同一活跃建议不闪烁，#569）
-                    if (sp in pcool and pool_all_busy.get(sp)
+                    # 冷却窗内全池无空卡且无吃不满主机：仅对需要 GPU 的候选抑制顺向链式连续拆碎清单
+                    # （纯 CPU 候选不受 GPU 满载冷却误拦，沿用正在展示的同一活跃建议不闪烁，#569）
+                    needs_gpu = any(_job_ngpu(j) > 0 for j in opt["jobs"])
+                    if (needs_gpu and sp in pcool and pool_all_busy.get(sp)
                             and not any(host_pool_id.get(str(uh)) == sp for uh in under)
-                            and not _is_same_active(was, opt)):
+                            and not _is_same_active(proj, was, opt)):
                         continue
                 there = _idle_gain(o["jobs"][:k], GAIN_MIN_S * half) if o.get("idle") and not o.get("local") else False
                 if there is not False:
@@ -880,9 +881,9 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
         elif pdirs:
             best["dirs"] = pdirs
         sp_best = _is_same_pool_split(best, host_pool_id)
-        if sp_best:
+        if sp_best and any(_job_ngpu(j) > 0 for j in best["jobs"]):
             pcool = dict(pcool)
-            if sp_best not in pcool or not _is_same_active(prev.get(proj), best):
+            if sp_best not in pcool or not _is_same_active(proj, prev.get(proj), best):
                 pcool[sp_best] = t
         if pcool:
             best["pool_cool"] = pcool
