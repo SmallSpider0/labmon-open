@@ -3500,6 +3500,44 @@ class CollectorTest(unittest.TestCase):
         c.last_end = 0
         self.assertEqual((c.collect_now(timeout=5), c.runs), ("done", 3))
 
+    def test_wake_dirty_reuses_single_round_without_double_collect(self):
+        """#554：后端写盘后调 wake_dirty()，前端紧接着发非 fresh collect_now() 应复用刚唤醒的新配置轮次，
+        绝不逼出第二轮完整采集；若变更发生在旧轮进行中，仍等待旧轮之后的新配置轮次完成。"""
+        from labmon.serve import _Collector
+        seq = []
+
+        class Slow(_Collector):
+            interval = 100
+
+            def once(self):
+                seq.append(time.time())
+                time.sleep(0.25)
+
+        c = Slow()
+        threading.Thread(target=c.loop, daemon=True).start()
+        # 等初始第 1 轮跑完进入空闲
+        with c.cond:
+            self.assertTrue(c.cond.wait_for(lambda: c.runs >= 1, 5))
+        self.assertEqual((c.started, c.runs), (1, 1))
+
+        # 场景 1：空闲时 wake_dirty() 唤醒第 2 轮，紧接着非 fresh collect_now() 复用该轮，仅跑到 runs==2，不跑第 3 轮
+        c.wake_dirty()
+        time.sleep(0.05)                                                        # 让第 2 轮已开始（started==2, runs==1）
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
+        self.assertEqual(c.runs, 2)
+        # 紧接着再发普通 collect_now(fresh=False)（无新 dirty）：仍在 MIN_GAP 内返回 cached
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "cached")
+        self.assertEqual(c.runs, 2)
+
+        # 场景 2：旧轮（第 3 轮）进行中发生 wake_dirty()：collect_now(fresh=False) 等到第 4 轮（新配置）完成，不多跑第 5 轮
+        c.last_end = 0
+        c.wake.set()
+        with c.cond:
+            self.assertTrue(c.cond.wait_for(lambda: c.started >= 3, 5))
+        c.wake_dirty()                                                          # _dirty_after = 3
+        self.assertEqual(c.collect_now(fresh=False, timeout=5), "done")
+        self.assertEqual(c.runs, 4)
+
 
 class ProjectReloadTest(unittest.TestCase):
     def test_bad_config_and_id_change(self):
