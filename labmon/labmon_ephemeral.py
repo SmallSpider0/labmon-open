@@ -846,16 +846,16 @@ class EphemeralTracker:
             return round(self._util_sum / self._util_cnt, 1)
         return None
 
-    def _sample_once(self, now: Optional[float] = None) -> None:
-        """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计运行期均值与峰值；finish() 后不再污染统计。"""
-        if self._finished:
+    def _sample_once(self, now: Optional[float] = None, *, allow_grace: bool = False) -> None:
+        """每 10 秒轻采 GPU/CPU/内存写入内存滑窗并累计运行期均值与峰值；finish() 后仅在失败保修期内刷新主机实时指标，任务统计始终冻结。"""
+        if self._finished and not (allow_grace and self._grace_until is not None):
             return
         ts = time.time() if now is None else float(now)
         gpus = collect_gpus()
         cpu_pct = self._cpu.sample()
         mem = collect_mem()
         with self._lock:
-            if self._finished:
+            if self._finished and not (allow_grace and self._grace_until is not None):
                 return
             self._last_gpus = [dict(g) for g in gpus]
             self._last_cpu_pct = cpu_pct
@@ -892,11 +892,13 @@ class EphemeralTracker:
         now = time.time()
         if not closing:
             need_sample = False
+            in_grace = False
             with self._lock:
-                if self._last_sample_t is None or (now - self._last_sample_t) >= min(2.0, self.sample_interval / 2.0):
+                in_grace = self._grace_until is not None and self._status == "failed"
+                if in_grace or self._last_sample_t is None or (now - self._last_sample_t) >= min(2.0, self.sample_interval / 2.0):
                     need_sample = True
             if need_sample:
-                self._sample_once(now=now)
+                self._sample_once(now=now, allow_grace=in_grace)
         storage = collect_storage(self.drive_root, self.local_paths)
         with self._lock:
             ref_t = self._last_sample_t if (closing and self._last_sample_t is not None) else now
@@ -1031,10 +1033,18 @@ class EphemeralTracker:
                     flush=True,
                 )
                 return 0, {"error": "degraded_lock_timeout"}
+        elif budget_s is not None:
+            deadline = start_mono + max(0.05, float(budget_s))
+            lock_wait = max(0.0, deadline - time.monotonic())
+            if not self._push_lock.acquire(timeout=lock_wait):
+                print(
+                    "[labmon-ephemeral] 保修期心跳已按预算跳过：在途心跳超时未返回",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0, {"error": "grace_lock_timeout"}
         else:
             self._push_lock.acquire()
-            if budget_s is not None:
-                deadline = start_mono + max(0.1, float(budget_s))
 
         try:
             if not closing and self._finished and not allow_finished:
@@ -1064,7 +1074,7 @@ class EphemeralTracker:
                     target_url = self.urls[idx]
                     req_payload = dict(payload)
                     req_payload["client_t"] = round(time.time(), 3)
-                    if closing:
+                    if closing or deadline is not None:
                         code, body = self._call_poster_bounded(target_url, req_payload, req_timeout)
                     else:
                         code, body = self._call_poster(target_url, req_payload, req_timeout)
@@ -1171,6 +1181,7 @@ class EphemeralTracker:
     def _finish_fail_grace(self, *, rc: int, eff_note: Optional[str]) -> None:
         """非零退出且启用 --fail-grace：先在线上报 failed+grace_until 唤醒看板，再保持心跳等待接管/远程停止/超时自动释放。"""
         now = time.time()
+        deadline_mono = time.monotonic() + self.fail_grace
         grace_until = round(now + self.fail_grace, 3)
         with self._lock:
             self._finished = True
@@ -1184,9 +1195,11 @@ class EphemeralTracker:
                 self._last_line = str(eff_note)[:LAST_LINE_MAX]
                 self._log_mtime = now
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=0.2)
-        # 立即发送一次 closing=False 在线心跳，触发任务失败告警唤醒 labmon wait 并携带 grace_until
-        self.push_once(closing=False, allow_finished=True)
+            self._thread.join(timeout=min(0.2, max(0.0, deadline_mono - time.monotonic())))
+        # 立即发送一次受保修预算约束的 closing=False 在线心跳，触发任务失败告警唤醒 labmon wait 并携带 grace_until
+        first_rem = deadline_mono - time.monotonic()
+        if first_rem > 0.05:
+            self.push_once(closing=False, budget_s=min(self.push_timeout, first_rem), allow_finished=True)
         d_str = _fmt_delay_s(self.fail_grace)
         print(
             "[labmon-ephemeral] 任务非零退出（rc={}），进入 {} 秒失败热停保修期"
@@ -1198,7 +1211,6 @@ class EphemeralTracker:
         )
         cancelled = self._delay_cancel.is_set()
         if not self.stop_requested and not cancelled:
-            deadline_mono = time.monotonic() + self.fail_grace
             is_main = threading.current_thread() is threading.main_thread()
             prev_term = signal.getsignal(signal.SIGTERM) if is_main else None
             prev_int = signal.getsignal(signal.SIGINT) if is_main else None
@@ -1219,9 +1231,10 @@ class EphemeralTracker:
                         break
                     if self.stop_requested or self._delay_cancel.is_set():
                         break
-                    if deadline_mono - time.monotonic() <= 0.0:
+                    rem_push = deadline_mono - time.monotonic()
+                    if rem_push <= 0.05:
                         break
-                    self.push_once(closing=False, allow_finished=True)
+                    self.push_once(closing=False, budget_s=min(self.push_timeout, rem_push), allow_finished=True)
             except KeyboardInterrupt:
                 cancelled = True
             finally:

@@ -3669,6 +3669,102 @@ class TestEphemeralFailGrace(unittest.TestCase):
         self.assertFalse(ov3["colab-fg-v"]["worker_up"])
         self.assertIsNone(ov3["colab-fg-v"]["grace_until"])
 
+    def test_fail_grace_heartbeat_bounded_by_deadline_and_lock_timeout(self):
+        """Codex P2-1 回归：保修期在线心跳严格受保修剩余预算与锁超时约束，慢响应或在途锁阻塞绝不拖延自动 unassign。"""
+        # 1) 慢响应 poster（忽略 timeout 挂起 10 秒）不会阻塞保修到期自动释放
+        unassigned: list[float] = []
+        hang_ev = threading.Event()
+
+        def hang_post(url, token, body, timeout=15.0, ca=None):
+            if body.get("jobs", [{}])[0].get("status") == "running":
+                return 200, {"ok": True, "warnings": []}
+            if not body.get("closing"):
+                hang_ev.wait(10.0)
+                return 0, {"error": "hung"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-hang", job="train_hang", interval=999,
+                fail_grace=0.2, finish_budget=0.5, degraded_budget=0.3,
+                finish_lock_wait=0.2, degraded_lock_wait=0.2,
+                poster=hang_post,
+            )
+            tr.start()
+            t0 = time.monotonic()
+            try:
+                tr.finish(ok=False, rc=1, note="boom")
+            finally:
+                hang_ev.set()
+            elapsed = time.monotonic() - t0
+        self.assertEqual(len(unassigned), 1, "保修期心跳挂起后到期仍必须触发 unassign_runtime")
+        self.assertLess(elapsed, 2.0, f"慢速保修心跳拖延了自动释放：elapsed={elapsed:.2f}s")
+
+        # 2) 在途心跳占着 _push_lock 不放时，保修期心跳按剩余预算跳过锁等待而非永久死等
+        unassigned.clear()
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", side_effect=lambda: unassigned.append(time.monotonic()) or True):
+            tr2 = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-lock", job="train_lock", interval=999,
+                fail_grace=0.18, finish_budget=0.3, degraded_budget=0.2,
+                finish_lock_wait=0.1, degraded_lock_wait=0.1,
+                poster=lambda *a, **k: (200, {"ok": True, "warnings": []}),
+            )
+            tr2._push_lock.acquire()
+            try:
+                t0 = time.monotonic()
+                tr2.finish(ok=False, rc=1, note="boom")
+                elapsed = time.monotonic() - t0
+            finally:
+                tr2._push_lock.release()
+        self.assertEqual(len(unassigned), 1)
+        self.assertLess(elapsed, 1.5, f"_push_lock 阻塞拖延了保修到期释放：elapsed={elapsed:.2f}s")
+
+    def test_fail_grace_refreshes_live_host_metrics_while_freezing_job_stats(self):
+        """Codex P2-2 回归：保修期继续刷新主机实时 GPU/内存指标，同时冻结已退出任务的 util_mean / vram_peak / ram_peak。"""
+        phase = ["running"]
+        sent: list[dict] = []
+
+        def fake_gpus():
+            if phase[0] == "running":
+                return [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 95.0, "mem_used": 12000.0, "mem_total": 15360.0}]
+            return [{"index": 0, "uuid": "GPU-0", "name": "Tesla T4", "util": 0.0, "mem_used": 0.0, "mem_total": 15360.0}]
+
+        def fake_mem():
+            return {"used_gb": 10.0, "limit_gb": 16.0} if phase[0] == "running" else {"used_gb": 2.0, "limit_gb": 16.0}
+
+        def fake_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "collect_gpus", side_effect=fake_gpus), \
+                mock.patch.object(LE, "collect_mem", side_effect=fake_mem), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            tr = LE.EphemeralTracker(
+                url="http://127.0.0.1:9", token="lm_test", project="proj-a",
+                host_id="colab-fg-metrics", job="train_metrics", interval=999,
+                fail_grace=0.12, poster=fake_post,
+            )
+            tr.start()
+            # 模拟任务退出后主机 GPU 显存与利用率归零、内存回落
+            phase[0] = "grace"
+            tr.finish(ok=False, rc=1, note="ValueError")
+
+        grace_pushes = [b for b in sent if not b["closing"] and b["jobs"][0]["status"] == "failed"]
+        self.assertGreaterEqual(len(grace_pushes), 1)
+        gp = grace_pushes[0]
+        # 主机实时硬件指标已刷新为退出后的真实空闲值
+        self.assertEqual(gp["gpus"][0]["util"], 0.0)
+        self.assertEqual(gp["gpus"][0]["mem_used"], 0.0)
+        self.assertEqual(gp["mem"]["used_gb"], 2.0)
+        # 已退出任务统计保持运行期冻结值，不被 0% 覆盖
+        self.assertEqual(gp["jobs"][0]["util_mean"], 95.0)
+        self.assertEqual(gp["jobs"][0]["vram_peak"], 12000.0)
+        self.assertEqual(gp["jobs"][0]["ram_peak"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
