@@ -143,34 +143,44 @@ const NET_WAIT = [1, 2, 3, 5, 8];          // 自动重试前等的秒数，合�
 const NET_SAY = {down: "", poll: "，几秒后自动重试", write: "：这一下不知道做成没有，过几秒看页面，没变再点一次",
                  gave: `：自动重试了 ${NET_WAIT.length} 次还没连上，过一会再试`};
 const netText = (how = "down") => "看板服务连不上，可能正在重启" + NET_SAY[how];
+let UI_WRITES = 0;                         // 在途非 GET/HEAD 写请求计数（防自动刷新打断写提交，#559）
 async function api(url, opt = {}, {retry = false, onWait, json = false, timeoutMs = 0} = {}) {
+  const isWrite = !!opt?.method && !/^(GET|HEAD)$/i.test(opt.method);
+  if (isWrite) UI_WRITES++;
   let r;
-  for (let i = 0; ; i++) {
-    let ac = null, tid = 0;
-    try {
-      let reqOpt = opt;
-      if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
-        ac = new AbortController();
-        tid = setTimeout(() => ac.abort(), timeoutMs);
-        reqOpt = {...opt, signal: ac.signal};
+  try {
+    for (let i = 0; ; i++) {
+      let ac = null, tid = 0;
+      try {
+        let reqOpt = opt;
+        if (timeoutMs > 0 && typeof AbortController === "function" && !opt.signal) {
+          ac = new AbortController();
+          tid = setTimeout(() => ac.abort(), timeoutMs);
+          reqOpt = {...opt, signal: ac.signal};
+        }
+        r = await fetch(url, reqOpt);
+        clearTimeout(tid);
+        break;
+      } catch (e) {
+        clearTimeout(tid);
+        if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
+        if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
+        if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
+        onWait?.(i);
+        await new Promise(r => setTimeout(r, NET_WAIT[i] * 1000));
       }
-      r = await fetch(url, reqOpt);
-      clearTimeout(tid);
-      break;
-    } catch (e) {
-      clearTimeout(tid);
-      if (e?.name === "AbortError" && ac) throw Object.assign(new Error("后台仍在采集，页面将自动刷新"), {timeout: true});
-      if (e?.name !== "TypeError") throw e;                   // HTTP 错误码照常返回
-      if (!retry || i >= NET_WAIT.length) throw Object.assign(new Error(netText(retry ? "gave" : opt.method === "POST" ? "write" : "down")), {down: true});
-      onWait?.(i);
-      await new Promise(r => setTimeout(r, NET_WAIT[i] * 1000));
     }
-  }
-  if (!json) return r;
-  try { return {ok: r.ok, status: r.status, body: await r.json()}; }
-  catch (e) {
-    if (e?.name === "TypeError") throw Object.assign(new Error(netText(opt.method === "POST" ? "write" : "down")), {down: true, responseLost: true});
-    throw e;
+    if (!json) return r;
+    try { return {ok: r.ok, status: r.status, body: await r.json()}; }
+    catch (e) {
+      if (e?.name === "TypeError") throw Object.assign(new Error(netText(opt.method === "POST" ? "write" : "down")), {down: true, responseLost: true});
+      throw e;
+    }
+  } finally {
+    if (isWrite) {
+      UI_WRITES = Math.max(0, UI_WRITES - 1);
+      if (!UI_WRITES && typeof uiReloadSchedule === "function" && UI_PENDING) uiReloadSchedule();
+    }
   }
 }
 // 定时取数的结果：取到了传 null（复位，返回 null）；出错返回顶栏的字，连不上时按 NET_WAIT 提早再调 again（不等下一个 15 秒）
@@ -287,7 +297,10 @@ function uiFocusBusy() {
   return /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || "");
 }
 function uiReloadBusy() {
-  if (uiFocusBusy() || !!SORT?.on || !!BUSY) return true;
+  if (uiFocusBusy() || !!SORT?.on || !!BUSY || UI_WRITES > 0) return true;
+  if (typeof SWB !== "undefined") {
+    for (const e of SWB.values()) if (e && (e.timer || e.post)) return true;
+  }
   if (typeof TL !== "undefined" && !!TL?.d) return true;
   if (typeof POP !== "undefined" && !!POP) return true;
   if (typeof DKEY !== "undefined" && !!DKEY) return true;
@@ -365,7 +378,16 @@ function uiVerSeen(ver) {
     if (uiReloadStored() === v) uiReloadStore(null);
     return false;
   }
-  if (v === UI_VER) return false;
+  if (v === UI_VER) {
+    if (UI_PENDING) {
+      UI_PENDING = null;
+      UI_LOOP_STOP = false;
+      if (UI_POLL_T) { clearInterval(UI_POLL_T); UI_POLL_T = 0; }
+      if (UI_CHK_T) { clearTimeout(UI_CHK_T); UI_CHK_T = 0; }
+      uiReloadBar();
+    }
+    return false;
+  }
   try {
     if (window.top !== window && typeof window.top?.uiVerSeen === "function") return window.top.uiVerSeen(v);
   } catch (e) {}

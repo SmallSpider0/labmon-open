@@ -849,7 +849,7 @@ class Server(ThreadingHTTPServer):
         self.interval = interval             # serve --interval（加上的项目同样按它）
         self.lock = threading.Lock()
         self.shutdown_ev = threading.Event() # 停机/重启信号：置位后立即唤醒在途长轮询并关闭 Keep-Alive（#526）
-        self.ui_version = C.ui_version()     # 前端版本指纹（启动时计算一次，仅前端模板/资源变更时变化，#559）
+        C.ui_version()                       # 预热前端资源与版本指纹缓存（与 HTML meta 共用 collect._asset_bundle，#559）
 
     def begin_shutdown(self) -> None:
         """标记服务开始停机，立即唤醒所有在途长轮询（/api/wait、/api/agent/poll，#526）。"""
@@ -1058,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")         # 工作台把项目页嵌在 iframe 里；别的网站不能嵌（点击劫持）
         if getattr(self, "_authed", False):
-            ui_ver = getattr(self.board, "ui_version", "") or C.ui_version()
+            ui_ver = C.ui_version()
             if ui_ver and UI_VERSION_HEADER.lower() not in existing:
                 extra_out[UI_VERSION_HEADER] = ui_ver
             if self.headers.get(CLIENT_HEADER):

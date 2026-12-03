@@ -683,5 +683,37 @@ module.exports = function register(ctx) {
     const OF = mkCtx(ovSrc, OV, {protocol: "file:", filename: "overview.js"});
     OF.location.reload = () => { offReloads++; };
     ok(run(OF, 'uiVerSeen("666666666666")') === false && offReloads === 0, "file:// 离线打开不应触发自动刷新");
+
+    // 7. 待提交防抖写入（SWB）与在途写请求（UI_WRITES）阻塞刷新；结束后自动触发刷新；收到同版本时清除待刷新与提示条
+    let reloads7 = 0, timers7 = [], resolvePost = null;
+    const O7 = mkCtx(ovSrc, OV, {
+      hash: "#/", filename: "overview.js",
+      fetch: (u, o) => {
+        if (o?.method === "POST") return new Promise(res => { resolvePost = () => res(mkResp(200, "777777777777", {ok: true})); });
+        return Promise.resolve(mkResp(304, "777777777777"));
+      },
+    });
+    O7.location.reload = () => { reloads7++; };
+    O7.setTimeout = (fn) => { timers7.push(fn); return timers7.length; };
+    run(O7, 'UI_VER = "111111111111"; SWB.set("proj-a", {w: 2, base: 1, timer: 99, seq: 1, post: false, t: Date.now()});');
+    await run(O7, 'etagFetch("overview.json")');
+    ok(reloads7 === 0 && run(O7, "uiReloadBusy()") === true && run(O7, "UI_PENDING") === "777777777777",
+      "SWB 有待提交防抖写入时不得刷新");
+    // 收到与当前 UI_VER 一致的版本时应清除待刷新状态并隐藏提示条
+    run(O7, 'uiVerSeen("111111111111")');
+    ok(run(O7, "UI_PENDING") === null && run(O7, "UI_BAR?.hidden") === true,
+      "收到与当前 UI_VER 一致的版本应清除待刷新状态与提示条");
+    // 在途 POST 写请求阻塞自动刷新，写请求结束后触发延后刷新检查
+    run(O7, "SWB.clear();");
+    const postP = run(O7, 'postJSON("sched/weight", {project: "proj-a", weight: 2})');
+    ok(run(O7, "UI_WRITES") === 1 && run(O7, "uiReloadBusy()") === true, "在途写请求期间 UI_WRITES 应判忙");
+    run(O7, 'uiVerSeen("777777777777")');
+    ok(reloads7 === 0 && run(O7, "UI_PENDING") === "777777777777", "在途写请求期间不得打断刷新");
+    timers7 = [];
+    resolvePost();
+    await postP;
+    ok(run(O7, "UI_WRITES") === 0 && timers7.length >= 1, "写请求完成后应归零并调度延后刷新检查");
+    for (const fn of timers7) fn();
+    ok(reloads7 === 1, "写请求完成后空闲应自动执行 location.reload()");
   });
 };

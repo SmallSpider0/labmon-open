@@ -6073,8 +6073,7 @@ class UiVersionHeader559Test(unittest.TestCase):
             save_json(proj.out / "snapshot.json", snap_pj)
 
             srv = Server(("127.0.0.1", 0), [proj])
-            expected = srv.ui_version
-            self.assertEqual(expected, C.ui_version())
+            expected = C.ui_version()
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
@@ -6110,12 +6109,12 @@ class UiVersionHeader559Test(unittest.TestCase):
                 self.assertEqual(b_h, b"")
                 self.assertEqual(hd_h.get(hdr_key), expected)
 
-                # 4. 模拟服务端版本变更：即使数据 ETag 未变返回 304，响应头也会反映新版本指纹
-                srv.ui_version = "abcdef123456"
-                _, hd_ov, _ = self._req(base, "/overview.json", tok=tok)
-                st304, hd304, _ = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_ov["etag"]})
-                self.assertEqual(st304, 304)
-                self.assertEqual(hd304.get(hdr_key), "abcdef123456")
+                # 4. 模拟部署 pull → restart 窗口内前端资源包刷新：响应头直接跟随 C.ui_version()（与 HTML meta 同源），即使 304 也带新指纹
+                with mock.patch.object(C, "ui_version", return_value="abcdef123456"):
+                    _, hd_ov, _ = self._req(base, "/overview.json", tok=tok)
+                    st304, hd304, _ = self._req(base, "/overview.json", tok=tok, headers={"If-None-Match": hd_ov["etag"]})
+                    self.assertEqual(st304, 304)
+                    self.assertEqual(hd304.get(hdr_key), "abcdef123456")
             finally:
                 srv.shutdown()
                 srv.server_close()
