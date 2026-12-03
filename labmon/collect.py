@@ -1794,6 +1794,11 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     last = seg.get("last")
     if (pr and pr[0] > 0) or any(x[1] > 0 for x in ss) or (last and last[0] > 0):
         seg["seen"] = True
+    elif seg.get("seen") and seg.get("k", 1) <= 1 and seg.get("i0", 0) <= 0 and (last is not None or pr is not None):
+        # 迁移升级前仅见过 0/1 或 0/N 就置 seen=True 的旧 state.json 记录（#534）：第一段步数单调不减，
+        # 未换段（k<=1 且 i0<=0）且当前/历史进度全为 0 说明从未出现有效步进，自动清除旧假真；
+        # 已换段（k>1）或无 last/ss 且本轮无进度行（升级前超 PROG_KEEP 的老状态）保留不变，不误伤真进度任务。
+        seg.pop("seen", None)
     if pr:
         pr_pair = [int(pr[0]), int(pr[1])]
         ts = j.get("log_mtime") or t

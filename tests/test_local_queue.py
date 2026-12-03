@@ -1110,21 +1110,72 @@ class NoProgressTest(unittest.TestCase):
         self.assertTrue(self.work["segs"]["q/x"].get("seen"))
 
     def test_legacy_state_seg_compatibility(self):
-        """#534：兼容历史 state.json 中已存在的旧 seg 字典（无 last 字段、已有 seen 或仅有 ss 采样），不破坏已有字段。"""
+        """#534：兼容历史 state.json 的旧 seg 字典，并将升级前仅见过 0/1 或 0/N 的假真 seen 一次性迁移清零，同时不误伤真进度与多段任务。"""
         start = self.T - 7200
-        # 1) 旧版 state.json：有 seen=True 但无 last 字段，ss 已修剪为空
-        self.work["segs"]["q/x"] = {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}
+        # 1) 升级前仅见过 0/1（含 last=[0, 1] 与 seen=True）：自动清零 seen，超估时触发 noprogress 且严重超估时+长静默触发阶梯升级
+        self.work = {"prog": {"q/x": [[start + 30, 0, 1]]},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [0, 1]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 1], log_mtime=self.T - 30), ["noprogress:x"])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 1])
+        # 升级前已有 last=[0, 1] 与 seen=True、本轮日志被 \\r 刷出 progress=None 且静默满 2h：同样清零 seen 并触发 :2h 阶梯告警
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [0, 1]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        j_silent = {"id": "x", "lane": "q", "status": "running", "start_ts": start, "est_min": 30.0,
+                    "dur": None, "plan": None, "hold": False, "group": None, "log_mtime": start}
+        alerts = []
+        C._job_times(j_silent, "q", "p", {"log_silent_min": 0}, self.work, alerts, self.T, "29 车道 1")
+        self.assertEqual(j_silent["progress"], [0, 1])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+        self.assertEqual([a["key"] for a in alerts], [f"noprogress:x:{int(start)}:2h"])
+
+        # 2) 升级前（#532 之前无 last）有 seen=True 且 ss=[[t, 0, 10]]：回填 last=[0, 10] 并清除旧假真 seen
+        self.work = {"prog": {"q/x": [[start + 300, 0, 10]]},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start), ["noprogress:x"])
+        self.assertEqual(self.work["segs"]["q/x"]["last"], [0, 10])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 3) 升级前无 last 且 ss 已修剪空、有 seen=True，但本轮仍读到 0/1：清除旧假真 seen 并触发 noprogress
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 1]), ["noprogress:x"])
+        self.assertFalse(self.work["segs"]["q/x"].get("seen"))
+
+        # 4) 升级前无 last 且 ss 已修剪空、本轮也无进度行：无法排除此前曾走过正步数，保守保留 seen=True 不误报
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True}},
+                     "multi": set(), "susp": {}, "ratios": {}}
         self.assertEqual(self.keys(0, t=self.T, start=start), [])
         self.assertTrue(self.work["segs"]["q/x"]["seen"])
 
-        # 2) 旧版 state.json：仅有历史 ss 采样（含 k>0）、无 seen/last 字段 -> 自动补 last 并置 seen=True
+        # 5) 多段任务（第一段曾走过正步数后换段进入第二段 k=2 打 0/50）：保留 seen=True 不误报
+        self.work = {"prog": {"q/x": [[self.T - 60, 0, 50]]},
+                     "segs": {"q/x": {"run": start, "t0": self.T - 60, "i0": 0, "k": 2, "seen": True, "last": [0, 50]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 50]), [])
+        self.assertTrue(self.work["segs"]["q/x"]["seen"])
+
+        # 6) 正常真进度任务（last=[3, 10]），无论本轮 progress=None 还是刚换段打 0/50：均保留 seen=True 不误报
+        self.work = {"prog": {},
+                     "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1, "seen": True, "last": [3, 10]}},
+                     "multi": set(), "susp": {}, "ratios": {}}
+        self.assertEqual(self.keys(0, t=self.T, start=start, progress=[0, 50]), [])
+        self.assertTrue(self.work["segs"]["q/x"]["seen"])
+        self.assertEqual(self.work["segs"]["q/x"]["k"], 2)
+
+        # 7) 旧版 state.json 仅有历史 ss 采样（含 k>0）、无 seen/last 字段 -> 自动补 last 并置 seen=True
         self.work = {"prog": {"q/x": [[start + 300, 2, 10]]}, "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1}},
                      "multi": set(), "susp": {}, "ratios": {}}
         self.assertEqual(self.keys(0, t=self.T, start=start), [])
         self.assertEqual(self.work["segs"]["q/x"]["last"], [2, 10])
         self.assertTrue(self.work["segs"]["q/x"].get("seen"))
 
-        # 3) 旧版 state.json：仅有 0/1 采样且无 seen 字段 -> 补 last=[0, 1] 但不置 seen，超估时正常报 noprogress
+        # 8) 旧版 state.json 仅有 0/1 采样且无 seen 字段 -> 补 last=[0, 1] 但不置 seen，超估时正常报 noprogress
         self.work = {"prog": {"q/x": [[start + 300, 0, 1]]}, "segs": {"q/x": {"run": start, "t0": start, "i0": 0, "k": 1}},
                      "multi": set(), "susp": {}, "ratios": {}}
         self.assertEqual(self.keys(0, t=self.T, start=start), ["noprogress:x"])
