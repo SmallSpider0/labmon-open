@@ -332,10 +332,14 @@ def _rank_ok(hid: str, info: dict, *, lease_end: float | None = None, t: float =
 def _eff_busy_load(st: dict | None, proj: str, since: float, focus_projs: set[str],
                    pol: dict, use: dict, tot: dict, *, need_ngpu: int = 1,
                    free_cards: int = 0) -> tuple[float | None, int | None]:
-    """全池忙时按公平份额（fair_key）估算待落机项在候选机 st 上的有效预计可接时刻与前方任务数（#544）：
-    - 在跑非占位任务（run=True）不可抢占，按 t1 升序取满足所需卡数（max(1, need_ngpu - free_cards)）的最早空出时刻；
+    """全池忙时按公平份额（fair_key）与实际 GPU 占用/释放估算待落机项在候选机 st 上的有效预计可接时刻与前方任务数（#544）：
+    - 缺 GPU 卡（need_ngpu > 0 且 need_ngpu > free_cards）时：按在跑非占位任务的实际 gpus 聚合每张卡的释放时刻
+      （纯 CPU 任务 gpus=[] 不占用/不释放 GPU；同卡并发多条任务取该卡所有在跑任务最晚 t1，若有任一未知 t1 则该卡释放时刻未知；
+      多卡任务同时释放其占用的多张卡），取第 (need_ngpu - free_cards) 早空出的 GPU 时刻；排队任务同样忽略明确标为纯 CPU（gpus=[]）的任务；
+    - 纯 CPU 待落机项（need_ngpu <= 0）或不缺 GPU 卡（free_cards >= need_ngpu，受 CPU/内存等非卡数资源阻塞）时：
+      所有在跑非占位任务（含纯 CPU 与 GPU）结束均可能释放资源，取最早结束时刻；
     - 未暂停的排队非占位任务（not run）仅计入 fair_key(lane) <= fair_key(当前项) 的高优/同优任务，低优排队让路不拉长本项预计可接时刻；
-    - 无推演 plan.lanes 或无法取得任何有效时刻时返回 (None, None)，由 _rank_busy 回退整机 load.until 与 running+queued。"""
+    - 无推演 plan.lanes 或无法取得有效时刻时返回 (None, None)，由 _rank_busy 回退整机 load.until 与 running+queued。"""
     if not isinstance(st, dict):
         return None, None
     lanes = (st.get("plan") or {}).get("lanes") or []
@@ -356,11 +360,23 @@ def _eff_busy_load(st: dict | None, proj: str, since: float, focus_projs: set[st
             prev_s = wait_since_map.get(lk)
             if prev_s is None or float(ws) < prev_s:
                 wait_since_map[lk] = float(ws)
+    # 若 plan 中在跑任务缺少 gpus 键，从 status.running 按 (project, root, queue, name) 回退查找
+    run_gpus_map: dict[tuple, list] = {}
+    for rj in st.get("running") or []:
+        if isinstance(rj, dict) and rj.get("name") and isinstance(rj.get("gpus"), list):
+            run_gpus_map[(rj.get("project"), rj.get("root"), rj.get("queue"), rj.get("name"))] = list(rj["gpus"])
+
+    need_g = max(0, int(need_ngpu or 0))
+    free_g = max(0, int(free_cards or 0))
+    need_gpu_wait = need_g - free_g if need_g > free_g else 0
+
     my_fk = fair_key({"project": proj, "since": float(since)}, focus_projs, pol, use, tot)
-    run_t1s: list[float] = []
+    gpu_free: dict[object, float | None] = {}
+    all_run_t1s: list[float] = []
     ahead_t1s: list[float] = []
     run_n = 0
     ahead_q = 0
+    untyped_idx = 0
     for ln in lanes:
         if not isinstance(ln, dict):
             continue
@@ -375,22 +391,50 @@ def _eff_busy_load(st: dict | None, proj: str, since: float, focus_projs: set[st
                 continue
             t1 = j.get("t1")
             valid_t1 = float(t1) if isinstance(t1, (int, float)) and not isinstance(t1, bool) and t1 > 0 else None
+            has_gpus_key = "gpus" in j and isinstance(j.get("gpus"), list)
+            j_gpus = j["gpus"] if has_gpus_key else run_gpus_map.get((lp, ln.get("root"), ln.get("queue"), j.get("name")))
             if j.get("run"):
-                run_n += 1
                 if valid_t1 is not None:
-                    run_t1s.append(valid_t1)
+                    all_run_t1s.append(valid_t1)
+                if need_gpu_wait > 0:
+                    if j_gpus is not None:
+                        if not j_gpus:
+                            continue  # 纯 CPU 在跑任务不占用/不释放 GPU
+                        run_n += 1
+                        for g in j_gpus:
+                            if g not in gpu_free:
+                                gpu_free[g] = valid_t1
+                            elif gpu_free[g] is None or valid_t1 is None:
+                                gpu_free[g] = None
+                            elif valid_t1 > gpu_free[g]:
+                                gpu_free[g] = valid_t1
+                    else:
+                        run_n += 1
+                        gpu_free[("_untyped", untyped_idx)] = valid_t1
+                        untyped_idx += 1
+                else:
+                    run_n += 1
             else:
                 if is_paused:
                     continue
+                if need_gpu_wait > 0 and j_gpus is not None and not j_gpus:
+                    continue  # 缺 GPU 卡时，纯 CPU 排队任务不阻塞 GPU 槽位
                 if lane_ahead:
                     ahead_q += 1
                     if valid_t1 is not None:
                         ahead_t1s.append(valid_t1)
+
     run_ready: float | None = None
-    if run_t1s:
-        run_t1s.sort()
-        need_wait = max(1, int(need_ngpu or 1) - max(0, int(free_cards or 0)))
-        run_ready = run_t1s[min(need_wait - 1, len(run_t1s) - 1)]
+    if need_gpu_wait > 0:
+        ready_gpus = sorted(v for v in gpu_free.values() if v is not None)
+        unknown_gpus = sum(1 for v in gpu_free.values() if v is None)
+        if len(ready_gpus) >= need_gpu_wait:
+            run_ready = ready_gpus[need_gpu_wait - 1]
+        elif ready_gpus and unknown_gpus == 0:
+            run_ready = ready_gpus[-1]
+    elif all_run_t1s:
+        run_ready = min(all_run_t1s)
+
     ahead_until = max(ahead_t1s) if ahead_t1s else None
     if run_ready is None and ahead_until is None:
         return None, None

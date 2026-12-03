@@ -2142,14 +2142,52 @@ class PoolMemberWeightsTest(Base):
             "plan": st_n4["plan"],
         }
         self.assertEqual(P._eff_busy_load(st_paused, "proj-a", t, set(), pol, use, tot), (t + 10800, 1))
-        # 4) 多卡任务（ngpu=2, free_cards=0）按第 2 早结束的在跑任务时刻计
+        # 4) 多卡任务（ngpu=2, free_cards=0）按实际 GPU 释放时刻计
         st_2gpu = {"plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "q.txt", "jobs": [
-            {"name": "r1", "t1": t + 600, "run": True},
-            {"name": "r2", "t1": t + 3600, "run": True},
+            {"name": "r1", "t1": t + 600, "run": True, "gpus": [0]},
+            {"name": "r2", "t1": t + 3600, "run": True, "gpus": [1]},
         ]}]}}
         self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0)[0], t + 600)
         self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0)[0], t + 3600)
-        # 5) 无 plan 时返回 (None, None)，_rank_busy 自动回退整机 load.until
+        # 5) 混跑纯 CPU 短任务（gpus=[]）+ GPU 长任务：缺 GPU 卡时纯 CPU 短任务不算释放 GPU；纯 CPU 待落机清单则按最早在跑结束算
+        st_mix = {"plan": {"lanes": [
+            {"project": "proj-b", "root": "/r", "queue": "qc.txt", "jobs": [
+                {"name": "cpu_short", "t1": t + 300, "run": True, "gpus": []},
+                {"name": "cpu_q", "t1": t + 50000, "gpus": []},
+            ]},
+            {"project": "proj-b", "root": "/r", "queue": "qg.txt", "jobs": [
+                {"name": "gpu_long", "t1": t + 10800, "run": True, "gpus": [0]},
+            ]},
+        ]}}
+        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0), (t + 10800, 1))
+        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=0, free_cards=0), (t + 300, 2))
+        # 6) 同卡并发多条任务：卡 0 上跑两项（t+600 与 t+7200），卡 1 上跑一项（t+3600）
+        #    要 1 张卡最早等卡 1（t+3600），绝不是卡 0 的短任务（t+600）；要 2 张卡需等卡 0 两条都完（t+7200）
+        st_coloc = {"plan": {"lanes": [
+            {"project": "proj-b", "root": "/r", "queue": "q1.txt", "jobs": [
+                {"name": "c0_short", "t1": t + 600, "run": True, "gpus": [0]},
+                {"name": "c0_long", "t1": t + 7200, "run": True, "gpus": [0]},
+            ]},
+            {"project": "proj-b", "root": "/r", "queue": "q2.txt", "jobs": [
+                {"name": "c1_mid", "t1": t + 3600, "run": True, "gpus": [1]},
+            ]},
+        ]}}
+        self.assertEqual(P._eff_busy_load(st_coloc, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0)[0], t + 3600)
+        self.assertEqual(P._eff_busy_load(st_coloc, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0)[0], t + 7200)
+        # 7) 单个多卡在跑任务（gpus=[0, 1]）结束时一次性释放 2 张卡
+        st_multi_job = {"plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "qm.txt", "jobs": [
+            {"name": "m2", "t1": t + 1800, "run": True, "gpus": [0, 1]},
+        ]}]}}
+        self.assertEqual(P._eff_busy_load(st_multi_job, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0)[0], t + 1800)
+        # 8) 卡 0 上有一项未知 t1 的在跑任务时，不得把卡 0 判成提前释放
+        st_unk = {"plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "qu.txt", "jobs": [
+            {"name": "u1", "t1": t + 600, "run": True, "gpus": [0]},
+            {"name": "u2", "t1": None, "run": True, "gpus": [0]},
+            {"name": "u3", "t1": t + 3600, "run": True, "gpus": [1]},
+        ]}]}}
+        self.assertEqual(P._eff_busy_load(st_unk, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0)[0], t + 3600)
+        self.assertEqual(P._eff_busy_load(st_unk, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0), (None, None))
+        # 9) 无 plan 时返回 (None, None)，_rank_busy 自动回退整机 load.until
         self.assertEqual(P._eff_busy_load({}, "proj-a", t, set(), pol, use, tot), (None, None))
 
 
