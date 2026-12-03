@@ -62,13 +62,15 @@ def vram_kinds(r):
 
 def vram_tail_ok(hist, r):
     """运行中任务 r 用卡的进程退出后能不能把显存让出（#582，Worker.vram_release 用）：同类历史证明 GPU 段结束后不会再回卡。
-    取 vram_kinds 第一档里带 v_back 的用量行（新字段之前的旧行与没用过卡的不算）最近 VRAM_REL_HIST 条：至少 VRAM_REL_N 条、且都没回过卡才让出；
-    第一档不够 VRAM_REL_N 条时不让出（不往粗的档借，宁可晚让）。"""
+    取 vram_kinds 第一档里带 v_back 的用量行（新字段之前的旧行与没用过卡的不算）最近 VRAM_REL_HIST 条：其中任何一条回过卡都不让出；
+    没回卡的证据只认完整跑完的（rc "0"、没有重排）：停下重排、人工终止、中途失败的没回卡可能只是后面的 GPU 段没跑到，不算数；够 VRAM_REL_N 条才让出。
+    第一档没有记录才看下一档；第一档有记录但不够时不让出（不往粗的档借，宁可晚让）。"""
     for kind in vram_kinds(r):
         key = _C.hist_key(r, kind)
         rows = [h for h in hist if h.get("v_back") is not None and _C.hist_key(h, kind) == key][-_C.VRAM_REL_HIST:]
         if rows:
-            return len(rows) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)
+            done = [h for h in rows if h.get("rc") == "0" and not h.get("requeued")]
+            return len(done) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)
     return False
 
 
@@ -1391,6 +1393,24 @@ class SchedMixin:
                     self._vrel_ok[1][ck] = vram_tail_ok(self.hist, j)
                 ok = self._vrel_ok[1][ck]
             j["vrel"] = (prev or u["v_off"]) if ok else None
+
+    def vram_defer(self, j):
+        """已退出的清单任务要不要晚一轮收尾（#582，settle 在 finish 之前问）：同卡有让出了显存的任务（vrel）、它又是 CUDA OOM 失败的，
+        可能是那条在两轮采样之间回卡把它挤掉的；先留在 running 里一轮，等这一轮 sample 与 vram_release 认出回卡、给它记上 vback，
+        下一轮 finish 才能按被挤掉重排、不抬同类估计。每个任务只晚一轮（_vwait）；已有 vback、停下的、人工终止的、单元不晚。"""
+        if j.get("_vwait") or j.get("kind") == "slot" or j.get("stopping") or j.get("killing") or (j.get("use") or {}).get("vback"):
+            return False
+        gs = set(j.get("gpus") or ())
+        if not gs or not any(k is not j and k.get("vrel") and gs & set(k.get("gpus") or ()) for k in self.running.values()):
+            return False
+        q = j.get("q") or {}
+        if j.get("state_gone") or not q.get("state") or not os.path.isdir(q["state"]):
+            return False
+        rc = _C.read(os.path.join(q["state"], j["name"] + ".rc"))
+        if rc == "0" or _M.oom_of(j, rc) != "vram":
+            return False
+        j["_vwait"] = True
+        return True
 
     def cpus_for(self, j):
         """开跑时导出的 LABMON_CPUS：给的核数（cpu_threads：一般就是估计核数，按实测收小了记账的仍按清单的 cpus=）封顶到该任务在这台的上限（cpu_give），

@@ -1610,6 +1610,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.poll_kills(now)
         for k, j in list(self.running.items()):
             if not self.alive_job(j) and not (j.get("killing") and self._pgrp_alive(j)):
+                if self.vram_defer(j):            # 同卡让出显存的任务可能刚回卡把它挤掉：晚一轮收尾，等 vram_release 认出来（#582）
+                    continue
                 self.finish(k)
         self.reload_hist()                        # 本机刚跑完的与别的主机新记的
         stops = {q["key"]: q["stop"] for q in queues}

@@ -599,6 +599,9 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
             row["est"] = r["est"]
         if r.get("cpus") is not None:
             row["cpus"] = r["cpus"]
+        for k in ("v_back", "v_tail"):         # GPU 段（#582）：独立主机的 vram_tail_ok 按 v_back 判同类能不能让出显存
+            if r.get(k) is not None:
+                row[k] = r[k]
         if r.get("root"):
             row["root"] = r["root"]
         if r.get("queue"):

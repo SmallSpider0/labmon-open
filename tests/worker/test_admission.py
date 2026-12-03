@@ -2044,10 +2044,10 @@ class VramReleaseTest(UnitBase):
         self.w.running[key] = j
         return j
 
-    def hist(self, host="t", backs=(0, 0), name="train_s", tag=None):
+    def hist(self, host="t", backs=(0, 0), name="train_s", tag=None, start=0, **kw):
         now = time.time()
         self.hosts.usage(host, [usage_row("%s%d" % (name, i), "p", now - 7200 + i * 600, now - 6900 + i * 600, tag=tag, gpus=["GPU-a"],
-                                          vram_peak=20480.0, ram_peak=1.0, v_back=b, v_tail=30.0) for i, b in enumerate(backs)])
+                                          vram_peak=20480.0, ram_peak=1.0, v_back=b, v_tail=30.0, **kw) for i, b in enumerate(backs, start)])
         self.w.reload_hist()
 
     def test_release_frees_card_for_next_row(self):
@@ -2090,6 +2090,9 @@ class VramReleaseTest(UnitBase):
         self.hist(name="one_s", backs=(0,))
         self.hist(name="bk_s", backs=(0, 1))
         self.hist(name="hold_s")                                                    # 占位任务同类历史允许，也不让出
+        self.hist(name="cut_s", rc="143", requeued=True)                            # 停下重排的两条：没回卡可能只是后面的 GPU 段没跑到
+        self.hist(name="mix_s")
+        self.hist(name="mix_s", backs=(1,), start=2, rc="1")                         # 两条完整跑完没回卡，但一条中途失败的回过卡：照样否决
         self.hist()
         now = time.time()
         old = dict(usage_row("old_s0", "p", now - 9000, now - 8000, gpus=["GPU-a"], vram_peak=1.0))
@@ -2097,6 +2100,8 @@ class VramReleaseTest(UnitBase):
         self.w.reload_hist()
         cases = [("同类只有 1 条", self.run_on(name="one_s9", key="1")),
                  ("同类近几次回过卡", self.run_on(name="bk_s9", key="2")),
+                 ("同类只有停下重排的记录", self.run_on(name="cut_s9", key="3")),
+                 ("失败的那条回过卡", self.run_on(name="mix_s9", key="4")),
                  ("旧行不算", self.run_on(name="old_s2", key="o")),
                  ("退出不满 3 分钟", self.run_on(key="r", off=60.0)),
                  ("独占", self.run_on(key="x", excl="card")),
@@ -2190,6 +2195,43 @@ class VramReleaseTest(UnitBase):
         rec = finish({"vram_peak": 9000.0})
         self.assertEqual((rec["oom"], rec["requeued"]), ("vram", False))
         self.assertTrue(Path(q["state"], "x1.failed").exists())
+
+    def test_oom_between_samples_waits_one_round(self):
+        # 让出的任务在两轮采样之间回卡、同卡任务因此 CUDA OOM 退出：settle 先于 sample，这一轮还认不出回卡。
+        # 退出的那条晚一轮收尾，等 vram_release 给它记上 vback，下一轮按被挤掉重排、不记 oom；同卡没有让出的照常当轮收尾
+        root = self.d / "p"
+        q = {"key": "k", "root": str(root), "jobs": "q.txt", "state": str(root / "st"), "logs": str(root / "logs"), "project": "p"}
+        os.makedirs(q["state"])
+        os.makedirs(q["logs"])
+        (root / "logs" / "x1.log").write_text("step 3\ntorch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n")
+        Path(q["state"], "x1.rc").write_text("1")
+        self.cards(40000.0)
+        self.hist()
+        r = self.run_on(pid=os.getpid())                                          # 让出了显存、还活着的那条
+        self.w.vram_release(time.time())
+        self.assertTrue(r["vrel"])
+        x = {"key": "k", "name": "x1", "kind": "queue", "pid": 999999, "gpus": ["GPU-a"], "t0": time.time() - 600, "q": q, "project": "p",
+             "use": {"vram_peak": 9000.0, "v_last": round(time.time())}, "oom0": None, "fc0": None, "est": {"vram": 7.0, "ram": 1.0}}
+        self.w.running["k"] = x
+        with mock.patch.object(self.w, "alive_job", side_effect=lambda j: j is r):
+            self.w.settle([])
+            self.assertIn("k", self.w.running)                                   # 晚一轮
+            r["use"].update(v_back=1, v_last=round(time.time()))                 # 这一轮 sample 量到它回卡
+            r["use"].pop("v_off")
+            self.w.vram_release(time.time())
+            self.assertEqual(x["use"]["vback"], "train_s2")
+            self.w.settle([])
+        self.assertNotIn("k", self.w.running)
+        rec = self.m.load_jsonl(self.w.p.usage)[-1]
+        self.assertEqual((rec["name"], rec["oom"], rec["requeued"]), ("x1", None, True))
+        self.assertFalse(Path(q["state"], "x1.failed").exists())
+        y = dict(x, use={"vram_peak": 9000.0})                                    # 同卡没有让出的任务：当轮收尾，照记 OOM 失败
+        self.w.running["k"] = y
+        r["vrel"] = None
+        with mock.patch.object(self.w, "alive_job", side_effect=lambda j: j is r):
+            self.w.settle([])
+        self.assertNotIn("k", self.w.running)
+        self.assertEqual(self.m.load_jsonl(self.w.p.usage)[-1]["oom"], "vram")
 
     def test_measure_tracks_gpu_segments(self):
         # measure 记 GPU 段：v_last 最近有显存的时刻；没了显存记 v_off；离卡满 VRAM_REL_S 又有显存算回卡一次；GPU 进程没查成的轮不算离卡
