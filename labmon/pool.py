@@ -793,10 +793,23 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
         left = list(cands)
         while can_act and left:
             tot = person_use(pol, use)
-            idx = min(range(len(left)), key=lambda i: (
-                not left[i]["back"],
-                fair_key({"project": left[i]["project"], "since": left[i]["since"]}, focus_projs, pol, use, tot),
-            ))
+
+            def _cand_key(i: int) -> tuple:
+                ci = left[i]
+                # 受无空卡探测限额约束的普通窃取候选按上次探测时刻轮转（未探过最先），防多条同项目清单循环占满名额饿死尾部（#554）
+                steal_throttled = (
+                    not ci["pending"] and not ci["back"] and not ci["orig_nofit"]
+                    and not any(idle_by_host.get(h, 0) > 0 for h in healthy if h != ci["src"] and h not in picked)
+                )
+                last_pt = float((probe_at.get(ci["lk"]) or {}).get("t") or -1.0) if steal_throttled else -1.0
+                return (
+                    not ci["back"],
+                    steal_throttled,
+                    last_pt,
+                    fair_key({"project": ci["project"], "since": ci["since"]}, focus_projs, pol, use, tot),
+                )
+
+            idx = min(range(len(left)), key=_cand_key)
             it = left.pop(idx)
             avail = [h for h in healthy if h not in picked and h != it["src"]]
             if not avail:

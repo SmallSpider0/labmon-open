@@ -1080,6 +1080,50 @@ members = ["alice"]
         self.assertIn("jobs/new.txt", fit_calls)
         self.assertIn("jobs/nf.txt", fit_calls)
 
+    def test_steal_probe_rotates_all_same_project_candidates_without_starvation(self):
+        """#554 Codex P2：8 条同项目已落机清单在 60s 采集间隔、每轮限探 2 条、冷却 180s 下，
+        按上次探测时刻轮转，第 4 轮（t+180，前 2 条冷却到期）仍优先探测尚未评估的第 7、8 条，绝不饿死尾部。"""
+        n_lists = 8
+        waiting_h2 = [
+            {"name": f"s{i}", "project": "pa", "root": "/data/lab/pa", "queue": f"jobs/s{i}.txt",
+             "since": self.t - 1000 + i * 10, "why": "显存不够"}
+            for i in range(n_lists)
+        ]
+        regs_h2 = [{"host": "h2", "state": "active", "queues": [
+            {"root": "/data/lab/pa", "jobs": f"jobs/s{i}.txt", "project": "pa", "pool": "a100"}
+            for i in range(n_lists)
+        ]}]
+        h1_busy = make_host_entry("h1", gpus=2, busy_gpus=2, t=self.t)
+        h2_busy = make_host_entry("h2", gpus=2, busy_gpus=2, waiting=waiting_h2, t=self.t)
+
+        probed_rounds: list[list[str]] = []
+
+        def busy_fit(pcfg, it, cands):
+            probed_rounds[-1].append(it["jobs"])
+            return {"head": it["head"] or "s", "need": {"ngpu": 1, "est_min": 60}, "hosts": {
+                h: {"ok": False, "nofit": False, "free_cards": 0, "free_vram": 20000, "same_proj": False,
+                    "load": {"running": 2, "queued": 1, "until": self.t + 3600}}
+                for h in cands
+            }}
+
+        # 按 60s 采集间隔连续跑 4 轮（t, t+60, t+120, t+180）：第 4 轮时 s0/s1 冷却已满 180s，但必须先轮到从未探测的 s6/s7
+        for step in range(4):
+            probed_rounds.append([])
+            now = self.t + step * 60
+            with mock.patch.object(LS, "primary", return_value=True):
+                P.tick([h1_busy, h2_busy], regs_h2, self.sw, now, move_fn=lambda *a: None, fit_fn=busy_fit)
+            self.assertEqual(len(probed_rounds[-1]), P.POOL_STEAL_PROBE_MAX, f"step={step} rounds={probed_rounds}")
+
+        self.assertEqual(probed_rounds[0], ["jobs/s0.txt", "jobs/s1.txt"])
+        self.assertEqual(probed_rounds[1], ["jobs/s2.txt", "jobs/s3.txt"])
+        self.assertEqual(probed_rounds[2], ["jobs/s4.txt", "jobs/s5.txt"])
+        self.assertEqual(probed_rounds[3], ["jobs/s6.txt", "jobs/s7.txt"])
+        # 第 5 轮（t+240）：全员都探过一遍，轮回最久未探的 s0/s1
+        probed_rounds.append([])
+        with mock.patch.object(LS, "primary", return_value=True):
+            P.tick([h1_busy, h2_busy], regs_h2, self.sw, self.t + 240, move_fn=lambda *a: None, fit_fn=busy_fit)
+        self.assertEqual(probed_rounds[4], ["jobs/s0.txt", "jobs/s1.txt"])
+
 
 class PoolInfraTest(Base):
     def test_locate_and_worker_rm(self):
