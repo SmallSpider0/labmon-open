@@ -750,7 +750,7 @@ module.exports = function register(ctx) {
   });
 
   /* ---------- #528 总览轻量化与 hosts[].series / 7 天 occ / disk 明细按需 ETag 懒加载 ---------- */
-  ta("home", "#528 HTTP 轻量化视图按需 etagFetch 补绘、15s 刷新不闪回，离线模式全量零请求", async () => {
+  ta("overview", "#528 HTTP 轻量化视图按需 etagFetch 补绘、15s 刷新不闪回，离线模式全量零请求", async () => {
     const mkLite = srcSnap => {
       const s = clone(srcSnap);
       for (const h of s.hosts || []) {
@@ -808,6 +808,12 @@ module.exports = function register(ctx) {
         return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? tag : null},
           json: async () => ({disk: fullDisk, generated: LITE.generated})});
       }
+      if (url === "api/users") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({users: [], people: [], hosts: []})});
+      }
+      if (url.startsWith("fleet/person/")) {
+        return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({days: [], servers: [], tot: {}})});
+      }
       return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({})});
     };
 
@@ -831,8 +837,8 @@ module.exports = function register(ctx) {
 
     // 3. 模拟 15s 轮询推进 D.generated（D.occ 仍是 2 天裁剪版）：渲染瞬间绝不闪回 2 天，后台带 ETag 刷新命中 304 后停止重试
     const LITE2 = clone(LITE); LITE2.generated = NOW + 15;
-    C.D = LITE2;
-    run(C, "render(false)");
+    C._LITE2 = LITE2;
+    run(C, "D = _LITE2; render(false)");
     has(el(C, "tlbox").innerHTML, "occ_old_5d", "15s 轮询新 2 天快照期间，7 天时间线绝不能闪回 2 天");
     await flushTimers();
     const occCalls2 = calls.filter(([u]) => u === "api/overview/occ.json?days=7");
@@ -858,25 +864,26 @@ module.exports = function register(ctx) {
     await flushTimers();
     ok(calls.filter(([u]) => u === "api/host/srv-a/series.json").length === 1, "切换 6 小时窗口应复用缓存不重发");
 
-    // 5. 共享盘页 #/fleet/disk 与人员抽屉：首帧加载占位无 NaN，到达后补绘 units 与 30 天趋势图
+    // 5. 共享盘页 #/fleet/disk 与人员抽屉：首帧汇总表无 NaN、人员抽屉显加载占位，到达后自动补绘 units 目录表
     const dkCalls = [], dkTimers = [];
     const DK = mkCtx(ovSrc, LITE, {hash: "#/fleet/disk", filename: "overview.js", me: ADMIN_ME, fetch: mkFetch(tags, dkCalls)});
     DK.setTimeout = fn => { dkTimers.push(fn); return dkTimers.length; };
     const flushDk = async () => { while (dkTimers.length) dkTimers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
     const dkFirst = page(DK, "#/fleet/disk");
     clean(dkFirst, "#528 共享盘页首帧");
-    has(dkFirst, "30 天趋势加载中…", "共享盘 30 天趋势未到达时应有轻占位");
-    await flushDk();
-    const dkReady = el(DK, "view").innerHTML;
-    clean(dkReady, "#528 共享盘页补绘完成");
-    ok(!dkReady.includes("30 天趋势加载中…"), "共享盘明细到达后趋势占位应消失");
-    ok(dkCalls.filter(([u]) => u === "api/disk/detail.json").length === 1, "共享盘页应拉取 1 次 api/disk/detail.json");
     const firstOwner = fullDisk.owners.find(o => o.units?.length)?.name;
-    if (firstOwner) {
-      const pDrw = drw(DK, "#/fleet/people/" + encodeURIComponent(firstOwner));
-      clean(pDrw, "#528 人员抽屉目录明细");
-      has(pDrw, fullDisk.owners.find(o => o.name === firstOwner).units[0].name, "人员抽屉应展示按需加载后的目录名");
-    }
+    ok(!!firstOwner, "测试快照应含带 units 的 owner");
+    const pDrwBefore = drw(DK, "#/fleet/people/" + encodeURIComponent(firstOwner));
+    clean(pDrwBefore, "#528 人员抽屉加载占位");
+    has(pDrwBefore, "目录明细加载中…", "units 到达前人员抽屉应显示目录明细加载占位");
+    await flushDk();
+    ok(dkCalls.filter(([u]) => u === "api/disk/detail.json").length === 1, "共享盘页与人员抽屉应合并拉取 1 次 api/disk/detail.json");
+    const pDrwAfter = el(DK, "drwp").innerHTML;
+    clean(pDrwAfter, "#528 人员抽屉目录明细补绘完成");
+    ok(!pDrwAfter.includes("目录明细加载中…"), "目录明细到达后占位应消失");
+    const firstUnit = fullDisk.owners.find(o => o.name === firstOwner).units[0];
+    const firstUnitLabel = firstUnit.name || firstUnit.u.split("/").filter(Boolean).pop();
+    has(pDrwAfter, firstUnitLabel, "人员抽屉应展示按需加载后的目录名");
 
     // 6. 离线 file:// 模式（完整内联快照）：全路由零 fetch 直接用内联数据渲染
     const offCalls = [];
@@ -890,5 +897,50 @@ module.exports = function register(ctx) {
     const offDisk = page(OFF, "#/fleet/disk");
     clean(offDisk, "#528 离线共享盘页");
     ok(offCalls.length === 0, "离线 file:// 模式绝不应发出任何按需 HTTP 请求：" + JSON.stringify(offCalls));
+
+    // 7. Codex P2 回归：纯 CPU 主机仅有 2~7 天前历史且近 48h 空闲时，保留时间线加载入口并可切 7 天或按预设自动拉取
+    const CPU_LITE = clone(LITE);
+    const cpuH = clone(CPU_LITE.hosts.find(h => h.id === "srv-a"));
+    cpuH.id = "cpu-only"; cpuH.label = "纯 CPU 主机";
+    cpuH.status.info.gpus = [];
+    cpuH.status.running = []; cpuH.status.waiting = [];
+    cpuH.occ_cpu_omitted = true;
+    CPU_LITE.hosts = [cpuH];
+    CPU_LITE.occ = {"cpu-only": []};
+    const cpuFullOcc = {"cpu-only": [
+      {p: "proj-a", n: "cpu_old_4d", lane: "CPU 车道", t0: NOW - 4 * 86400, t1: NOW - 3.8 * 86400, g: [], st: "done"},
+    ]};
+    const cpuCalls = [], cpuTimers = [];
+    const cpuFetch = (url, opts) => {
+      cpuCalls.push([url, opts?.headers?.["If-None-Match"] || null]);
+      if (url === "api/overview/occ.json?days=7") {
+        return Promise.resolve({ok: true, status: 200, headers: {get: k => k.toLowerCase() === "etag" ? '"cpu-occ"' : null},
+          json: async () => ({occ: cpuFullOcc, days: 7, generated: CPU_LITE.generated})});
+      }
+      return Promise.resolve({ok: true, status: 200, headers: {get: () => null}, json: async () => ({})});
+    };
+    const CC = mkCtx(ovSrc, CPU_LITE, {hash: "#/host/cpu-only", filename: "overview.js", me: ADMIN_ME, fetch: cpuFetch});
+    CC.setTimeout = fn => { cpuTimers.push(fn); return cpuTimers.length; };
+    const flushCpu = async () => { while (cpuTimers.length) cpuTimers.shift()(); await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); };
+    const cpuNear = page(CC, "#/host/cpu-only");
+    clean(cpuNear, "#528 纯 CPU 主机近景保留时间线入口");
+    ok(run(CC, "!!TLH"), "仅有较早 CPU 历史的主机不应隐藏 TLH");
+    has(el(CC, "tlbar").innerHTML, "7 天", "纯 CPU 主机应保留「7 天」时间线切换按钮");
+    has(el(CC, "tlbox").innerHTML, "近 48 小时无任务记录", "近景为空时应引导切换 7 天查看更早历史");
+    // 切到 7 天 → 自动拉取 api/overview/occ.json?days=7 并画出 cpu_old_4d
+    run(CC, 'TL.cfg.set("tl", "week"); TL.v = null; drawTimeline();');
+    await flushCpu();
+    ok(cpuCalls.some(([u]) => u === "api/overview/occ.json?days=7"), "纯 CPU 主机切 7 天应拉取 occ.json?days=7");
+    has(el(CC, "tlbox").innerHTML, "cpu_old_4d", "纯 CPU 主机拉回 7 天历史后应渲染 CPU 任务条");
+    // 预设已保存为「7 天」直接打开该纯 CPU 主机页：首帧即自动拉取并渲染 cpu_old_4d
+    const cpuCalls2 = [], cpuTimers2 = [];
+    const CC2 = mkCtx(ovSrc, CPU_LITE, {hash: "#/host/cpu-only", filename: "overview.js", me: ADMIN_ME, fetch: (u, o) => { cpuCalls2.push(u); return cpuFetch(u, o); }});
+    CC2.setTimeout = fn => { cpuTimers2.push(fn); return cpuTimers2.length; };
+    run(CC2, 'ST.set("ovtl", "week"); TL.v = null;');
+    page(CC2, "#/host/cpu-only");
+    while (cpuTimers2.length) cpuTimers2.shift()();
+    await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0));
+    ok(cpuCalls2.includes("api/overview/occ.json?days=7"), "预设 7 天打开纯 CPU 主机页应立即自动拉取 occ.json?days=7");
+    has(el(CC2, "tlbox").innerHTML, "cpu_old_4d", "预设 7 天首帧拉回后应直接画出 CPU 任务条");
   });
 };

@@ -65,7 +65,7 @@ async function loadDiskDetail() {
       changed = !prev || hadErr;
     } else {
       DISK_DET.d = res.body?.disk || null;
-      DISK_DET.gen = res.body?.generated ?? gen;
+      DISK_DET.gen = gen;
       DISK_DET.err = null; DISK_DET.errGen = null;
       changed = true;
     }

@@ -366,7 +366,7 @@ function tasksCard(hs, jobs, allw, showHost) {
   const head = [`运行 ${jobs.length}`, `等待 ${waits.length}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
-  TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc)) ? {hs, showHost} : null;
+  TLH = hs.some(h => h.status?.info?.gpus?.length || occOf(h.id).some(isCpuOcc) || (LIVE && !!h.occ_cpu_omitted)) ? {hs, showHost} : null;
   return `<div class="card"><div class="chd wrap"><b>任务</b><span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
       ${TLH ? `<span id="tlbar"></span>` : ""}</div>
@@ -420,7 +420,7 @@ function loadOverviewOcc(days = 7, {force = false} = {}) {
       }
       OCC_FULL.occ = res.body?.occ || {};
       OCC_FULL.days = res.body?.days || reqDays;
-      OCC_FULL.gen = res.body?.generated ?? gen;
+      OCC_FULL.gen = gen;
       OCC_FULL.err = null;
       OCC_FULL.errGen = null;
       return true;
@@ -509,8 +509,11 @@ function drawTimeline() {
     ctl.innerHTML = pflt + idleBtn + occHint;
   }
   const marks = [...new Map(D.projects.flatMap(p => p.markers || []).map(m => [m.label + m.ts, m])).values()];
+  const hasOmittedCpu = visHs.some(h => h.occ_cpu_omitted) && !OCC_FULL.occ && LIVE;
   const more = !rows.length && hiddenIdle
-    ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>` : "";
+    ? `<div class="empty">当前时间段共 ${hiddenIdle} 张空闲卡已隐藏，<button type="button" class="lnk" data-tlidle>点此展开</button></div>`
+    : !rows.length && hasOmittedCpu
+    ? `<div class="empty">${OCC_FULL.inflight > 0 ? "正在加载近 7 天历史…" : OCC_FULL.err ? "7 天历史取不到" : "近 48 小时无任务记录，切换「7 天」或「全部」可查看更早历史。"}</div>` : "";
   const firstProj = [...used].find(p => p !== "__other__");
   tlShow(box, rows, {markers: marks, sepGap: grp ? 6 : 5, grpBar: grp, lw: grp ? (box.clientWidth < 600 ? 90 : 124) : 0, more,
     items: () => [...occItems(firstProj ? color(firstProj) : "var(--faint)"),
@@ -823,7 +826,7 @@ async function loadHostSeries(id) {
       changed = prevRows == null || hadErr;
     } else {
       const rows = Array.isArray(res.body?.series) ? res.body.series : [];
-      HSER[id] = {rows, gen: res.body?.generated ?? gen, busy: false, err: null, errGen: null};
+      HSER[id] = {rows, gen, busy: false, err: null, errGen: null};
       changed = true;
     }
   } catch (e) {

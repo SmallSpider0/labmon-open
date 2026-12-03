@@ -5079,6 +5079,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
             "occ": {
                 "pub-1": occ_pub1,
                 "pub-2": [{"p": "p-boss", "n": "pub2_5d", "lane": "L2", "t0": now - 5 * 86400, "t1": now - 4.8 * 86400, "g": [0], "st": "done"}],
+                "pub-empty": [{"p": "p-boss", "n": "cpu_old_4d", "lane": "CPU", "t0": now - 4 * 86400, "t1": now - 3.8 * 86400, "g": [], "st": "done"}],
                 "ext-alice": [{"p": "p-alice", "n": "ext_job", "lane": "L3", "t0": now - 3600, "t1": now - 1800, "g": [0], "st": "done"}],
             },
             "disk": {
@@ -5159,6 +5160,8 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 self.assertNotIn("series", by_id["pub-1"])
                 self.assertTrue(by_id["pub-1"]["series_omitted"])
                 self.assertNotIn("series_omitted", by_id["pub-empty"], "原本无 series 的主机不应标 series_omitted")
+                self.assertTrue(by_id["pub-empty"].get("occ_cpu_omitted"), "仅有较早纯 CPU 历史的主机应标 occ_cpu_omitted 保留时间线入口")
+                self.assertNotIn("occ_cpu_omitted", by_id["pub-2"], "仅 GPU 历史被裁的主机不标 occ_cpu_omitted")
                 names_pub1 = [x["n"] for x in lite_adm["occ"]["pub-1"]]
                 self.assertIn("recent_24h", names_pub1)
                 self.assertIn("running_now", names_pub1)
@@ -5318,7 +5321,7 @@ class ServeLazyOverview528Test(unittest.TestCase):
                     et_o7 = hd_o7.get("etag")
                     do7 = json.loads(b_o7)
                     self.assertEqual(do7["days"], 7.0)
-                    self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2"})
+                    self.assertEqual(set(do7["occ"]), {"pub-1", "pub-2", "pub-empty"})
                     self.assertIn("old_6d", [x["n"] for x in do7["occ"]["pub-1"]])
                     self.assertNotIn("alice_secret_5d", [x["n"] for x in do7["occ"]["pub-1"]])
                     self.assertIn("他人占用", [x["n"] for x in do7["occ"]["pub-1"]])

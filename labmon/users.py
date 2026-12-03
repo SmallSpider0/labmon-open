@@ -2193,6 +2193,19 @@ def view_occ(who: Ident, snap: dict | None, days: float = 7, acc: Access | None 
     return {"occ": cleaned, "days": days_out, "generated": snap.get("generated")}
 
 
+def _mark_omitted_cpu_occ(hosts: list[dict], raw_occ: dict, lite_occ: dict) -> None:
+    """lite 裁剪 occ 为 48h 后，若某可见主机在 7 天原始 occ 中存在纯 CPU 历史且裁剪后无纯 CPU 条目，
+    标记 occ_cpu_omitted=True，防止纯 CPU 主机隐藏时间线入口导致无法触发 7 天按需加载（#528）。"""
+    for h in hosts:
+        hid = str(h.get("id") or "")
+        if not hid:
+            continue
+        if any(isinstance(x, dict) and not x.get("g") for x in (lite_occ.get(hid) or [])):
+            continue
+        if any(isinstance(x, dict) and not x.get("g") for x in (raw_occ.get(hid) or [])):
+            h["occ_cpu_omitted"] = True
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
@@ -2243,6 +2256,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs, since=occ_since)
             if lite:
                 out["occ_days"] = VIEW_LITE_OCC_DAYS
+                _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
         if "sched" in snap:
             out["sched"] = _clean_sched(snap.get("sched"), adm_projs)
         if "pool" in snap:
@@ -2295,6 +2309,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
         out["occ"] = clean_occ({k: v for k, v in occ.items() if str(k) in acc.hosts}, acc.projects, since=occ_since)
         if lite:
             out["occ_days"] = VIEW_LITE_OCC_DAYS
+            _mark_omitted_cpu_occ(out["hosts"], occ, out["occ"])
     else:
         out["occ"] = {}
     sv = snap.get("server")
