@@ -550,6 +550,153 @@ jobs = "q.txt"
         self.assertEqual(gm3["n"], 3)
         self.assertEqual(len(att3), 2)
 
+    def test_debounce_and_compact_preserve_gpu_active_samples_preventing_false_gpu_idle(self):
+        """PR #543 Codex P2-1 回归：防抖与压实均保留跨过 gpu_idle_util 阈值的活跃样本，不误报 gpu_idle。"""
+        cfg_path = self.d / "monitor_idle_pulse.toml"
+        cfg_path.write_text(
+            """
+id = "demo-idle-pulse"
+title = "空转脉冲防误报测试"
+interval = 120
+history_hours = 24
+
+[alerts]
+gpu_idle_min = 15
+gpu_idle_util = 10
+
+[[hosts]]
+id = "h1"
+label = "主机一"
+
+[[queues]]
+id = "q1"
+host = "h1"
+root = "/tmp/demo"
+jobs = "q.txt"
+""",
+            encoding="utf-8",
+        )
+        cfg = CF.load(cfg_path)
+        out_dir = self.d / "out_idle_pulse"
+        sd = out_dir / ".labmon"
+        sd.mkdir(parents=True, exist_ok=True)
+        hist_path = sd / "history.jsonl"
+
+        t0 = 1700086400.0
+        # 已有 15 分钟低利用率（0%）历史，最后落盘在 t0
+        ST.append_rows(hist_path, [
+            {"t": t0 - 15 * 60 + i * 60, "host": "h1", "ok": True, "util": [0.0], "mem": [512]}
+            for i in range(16)
+        ])
+        glob_snap = {"hosts": [], "rebalance": {}, "pool": {"lists": {}}, "wake": []}
+
+        def _probe_with_job(util: float, ts: float) -> dict:
+            p = _make_probe(util, t=ts)
+            p["queues"] = {
+                "q1": {
+                    "jobs": [{"name": "j1", "est_min": 30.0, "cmd": "python train.py"}],
+                    "marks": {}, "current": [{"name": "j1", "alive": True, "t0": t0 - 1800}],
+                    "lock_alive": True, "paused": None, "activity": ts,
+                    "worker": {"wait": None, "par": 1, "dur": {}, "plan": {}},
+                    "log_tail": [],
+                }
+            }
+            return p
+
+        # 第 1 轮（最后落盘后第 10s，不足 30s 防抖门槛）：采到 100% 利用率 -> 跨阈值必须落盘，且不报 gpu_idle
+        t1 = t0 + 10.0
+        with mock.patch.object(C.time, "time", return_value=t1):
+            snap1 = C.build(cfg, {"h1": (_probe_with_job(100.0, t1), None)}, out_dir, glob_snap=glob_snap)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:") for a in snap1["alerts"]), snap1["alerts"])
+        disk1 = ST.load_rows(hist_path)
+        self.assertTrue(any(r["t"] == t1 and r.get("util") == [100.0] for r in disk1), "跨阈值活跃样本必须落盘")
+
+        # 第 2 轮（第 20s）：采到 0% 利用率 -> 从盘重读 history.jsonl 仍可见 10s 前的 100% 活跃点，绝不误报 gpu_idle
+        t2 = t0 + 20.0
+        with mock.patch.object(C.time, "time", return_value=t2):
+            snap2 = C.build(cfg, {"h1": (_probe_with_job(0.0, t2), None)}, out_dir, glob_snap=glob_snap)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:") for a in snap2["alerts"]), snap2["alerts"])
+
+        # 同时验证 _compact_history_rows：同 60s 桶内先活跃（100%）后空转（0%），压实必须保留该桶的活跃样本
+        bucket_base = 1700086020.0  # 60 的整数倍
+        rows = [
+            {"t": bucket_base + 5.0, "host": "h1", "ok": True, "util": [0.0]},
+            {"t": bucket_base + 15.0, "host": "h1", "ok": True, "util": [100.0]},
+            {"t": bucket_base + 25.0, "host": "h1", "ok": True, "util": [0.0]},
+            {"t": bucket_base + 120.0, "host": "h1", "ok": True, "util": [0.0]},
+            {"t": bucket_base + 180.0, "host": "h1", "ok": True, "util": [0.0]},
+        ]
+        compacted = C._compact_history_rows(rows, bucket_base + 180.0, keep_s=3600.0, step=60, gpu_idle_util=10.0)
+        self.assertTrue(
+            any(r["t"] == bucket_base + 15.0 and r["util"] == [100.0] for r in compacted),
+            f"同桶活跃点不应被压没：{compacted}",
+        )
+
+    def test_iter_cached_rows_falls_back_to_streaming_over_budget_without_materializing(self):
+        """PR #543 Codex P2-2 回归：超 _ROWS_CACHE_MAX_BYTES 大文件直接走 iter_rows 流式读取，不物化也不入缓存；小文件复用缓存。"""
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+        t_now = 1700086400.0
+        uf_small = ST.usage_file("h_small")
+        uf_big = ST.usage_file("h_big")
+
+        ST.append_rows(uf_small, [
+            {"s": t_now - 600, "t": t_now - 300, "n": "s1", "p": "proj-s", "root": "/r", "queue": "q1.txt", "g": ["G0"], "st": "failed", "u": 75.0},
+        ])
+        # 造一个 > 4096 字节的大文件（包含大量其他项目行 + 2 条目标项目行）
+        big_rows = [
+            {"s": t_now - 5000 + i, "t": t_now - 4000 + i, "n": f"other_{i}", "p": "other-proj", "root": "/other", "queue": "o.txt", "g": ["G0"], "st": "done", "u": 50.0}
+            for i in range(60)
+        ]
+        big_rows.append({"s": t_now - 600, "t": t_now - 300, "n": "b1", "p": "proj-b", "root": "/rb", "queue": "q1.txt", "g": ["G0"], "st": "failed", "u": 88.0})
+        big_rows.append({"s": t_now - 500, "t": t_now - 200, "n": "b2", "p": "proj-b", "root": "/rb", "queue": "q2.txt", "g": ["G0"], "st": "failed", "u": 92.0})
+        ST.append_rows(uf_big, big_rows)
+        self.assertLess(uf_small.stat().st_size, 4096)
+        self.assertGreater(uf_big.stat().st_size, 4096)
+
+        snap_big = {
+            "lanes": [
+                {"id": "l1", "host": "h_big", "root": "/rb", "queue": "q1.txt"},
+                {"id": "l2", "host": "h_big", "root": "/rb", "queue": "q2.txt"},
+            ],
+            "jobs": [],
+        }
+
+        read_big_calls: list[int] = []
+        iter_big_calls: list[Path] = []
+        orig_read = ST._read_jsonl_from
+        orig_iter = ST.iter_rows
+
+        def spy_read(path, offset=0, expect_ino=None):
+            if path == uf_big:
+                read_big_calls.append(offset)
+            return orig_read(path, offset=offset, expect_ino=expect_ino)
+
+        def spy_iter(path):
+            if path == uf_big:
+                iter_big_calls.append(path)
+            return orig_iter(path)
+
+        with mock.patch.object(ST, "_ROWS_CACHE_MAX_BYTES", 4096), \
+             mock.patch.object(ST, "_read_jsonl_from", side_effect=spy_read), \
+             mock.patch.object(ST, "iter_rows", side_effect=spy_iter):
+            # 1. 小文件正常命中缓存复用
+            gm_s = C.gpu_mine("proj-s", ["h_small"], {"hosts": []}, t_now)
+            self.assertEqual(gm_s["n"], 1)
+            with ST._ROWS_CACHE_LOCK:
+                self.assertIn(str(uf_small), ST._ROWS_CACHE)
+
+            # 2. 超预算大文件直接流式回退：绝不调用 _read_jsonl_from 全量物化，不进入 _ROWS_CACHE，且多车道只流式扫 1 次
+            gm_b = C.gpu_mine("proj-b", ["h_big"], {"hosts": []}, t_now)
+            att_b = C._attempts(snap_big, "proj-b", t_now)
+            self.assertEqual(gm_b["n"], 2)
+            self.assertAlmostEqual(gm_b["util"], 90.0, places=1)
+            self.assertEqual(len(att_b), 2)
+            self.assertEqual(read_big_calls, [], f"超预算文件不应调用 _read_jsonl_from 全量物化：{read_big_calls}")
+            self.assertEqual(len(iter_big_calls), 2, "gpu_mine 与 _attempts（多车道复用本机过滤结果）应各流式扫描 1 次")
+            with ST._ROWS_CACHE_LOCK:
+                self.assertNotIn(str(uf_big), ST._ROWS_CACHE)
+
 
 if __name__ == "__main__":
     unittest.main()
