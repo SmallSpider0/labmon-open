@@ -1446,6 +1446,15 @@ class ProgressRetainAndProbeTailTest(unittest.TestCase):
             cur = P.queue_gpu_queue(spec)["current"][0]
             self.assertEqual(cur["progress_line"], "PROGRESS 15/100")
 
+            # 8) PR #537 Codex P1 回归：重复进度行 10/100 -> 20/100 -> 10/100 在常规 32 KiB 与 256 KiB 回溯窗口共用同一去重口径，均返回 20/100
+            dup_body = "===== j1 开始（2027-01-01 10:00:00） =====\nPROGRESS 10/100\nPROGRESS 20/100\nPROGRESS 10/100\n"
+            lf.write_text(dup_body, encoding="utf-8")
+            self.assertEqual(P.queue_gpu_queue(spec)["current"][0]["progress_line"], "PROGRESS 20/100")
+            lf.write_text(dup_body + cr_chunk + "tqdm dup_tail", encoding="utf-8")
+            cur = P.queue_gpu_queue(spec)["current"][0]
+            self.assertEqual(cur["progress_line"], "PROGRESS 20/100")
+            self.assertEqual(cur["last_line"], "tqdm dup_tail")
+
     def test_end_to_end_probe_to_collect_cr_flood(self):
         """真实上游集成测试：probe.queue_gpu_queue -> collect.parse_gpu_queue -> collect._lanes 全链路验证 \\r 刷屏与结束后清理。"""
         with tempfile.TemporaryDirectory() as d:
