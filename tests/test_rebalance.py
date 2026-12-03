@@ -1720,6 +1720,43 @@ class RebalanceBoundary545Test(unittest.TestCase):
                 r_cpu = RB.suggest(h_cpu, r1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
                 self.assertEqual(r_cpu["pa"]["target"], "h3")
 
+                # 8) 上一轮因吃不满产出 rebalance:<proj>:room:<host>，下一轮吃满度升至 95% 且全池无空卡：
+                #    整批剩余 4 小时、拆分提前 40 分钟（满足半价滞回 30 分钟门槛），同一条未执行建议按 move_key 身份仍应保留不闪烁（Codex P2）
+                def room_split_offer():
+                    return {
+                        "project": "pa", "lane": None, "free": NOW,
+                        "ends": {"h1|/r|q_h1.txt": NOW + 4 * H},
+                        "end_pools": {"h1|/r|q_h1.txt": "p1"},
+                        "jobs": [{
+                            "host": "h1", "root": "/r", "queue": "q_h1.txt", "name": "j2",
+                            "there": NOW + 4 * H, "rest": NOW + 4 * H - 40 * 60,
+                            "end": NOW + 4 * H - 40 * 60, "own": NOW + 2 * H,
+                            "src_pool": "p1", "src_busy": True, "ngpu": 1,
+                        }],
+                        "why": None,
+                    }
+
+                prev_cool = {"pa": {"pool_cool": {"p1": NOW - 60}}}
+                h_room1 = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 70.0, "lanes": 2}),
+                    mk_pool_host("h4"),
+                ]
+                r_room1 = RB.suggest(h_room1, prev_cool, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_room1["pa"]["key"], "rebalance:pa:room:h3")
+                self.assertEqual(r_room1["pa"]["target"], "h3")
+
+                h_room2 = [
+                    mk_pool_host("h1"),
+                    mk_pool_host("h2"),
+                    mk_pool_host("h3", offers=[room_split_offer()], room={"busy": 95.0, "lanes": 2}),
+                    mk_pool_host("h4"),
+                ]
+                r_room2 = RB.suggest(h_room2, r_room1, NOW + 60, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(r_room2["pa"]["target"], "h3")
+                self.assertEqual(r_room2["pa"]["key"], "rebalance:pa:h3:h1/q_h1.txt/j2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -574,13 +574,13 @@ def _pool_all_busy(hosts: list[dict], host_pool_id: dict[str, str]) -> dict[str,
 
 
 def _is_same_active(proj: str, was: dict | None, opt: dict) -> bool:
-    """判断候选 opt 是否沿用上一轮正在展示的同一条活跃跨机建议（按 move_key 唯一身份核对，含目标、源主机、清单与第一行），
-    避免等待执行期间闪烁，同时拆走队尾后同路径换了清单或第一行仍正常受冷却约束（#569）。"""
+    """判断候选 opt 是否沿用上一轮正在展示的同一条活跃跨机建议（双方均经 move_key 唯一身份核对，含目标、源主机、清单与第一行），
+    即使上一轮展示告警 key 因吃不满改写为 rebalance:<项目>:room:... 也不误判闪烁，同时拆走队尾后换了清单或第一行仍正常受冷却约束（#569）。"""
     if not isinstance(was, dict) or not was.get("key") or was.get("est") or was.get("local") or opt.get("local"):
         return False
-    if not opt.get("jobs"):
+    if not was.get("target") or not was.get("jobs") or not opt.get("target") or not opt.get("jobs"):
         return False
-    return str(was["key"]) == move_key(proj, opt)
+    return move_key(proj, was) == move_key(proj, opt)
 
 
 def _guest_stuck_lanes(hosts: list[dict]) -> set[str]:
