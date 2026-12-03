@@ -1309,11 +1309,26 @@ class LabmonAgent:
             regs = [] if minimal else (self._read_local_regs(hdir) if status is None else [])
             probe = None
             if minimal and isinstance(status, dict):
-                status = {
+                # 保留 overview._annotate/_host_entry/users.view 必需的骨架键，仅清空易膨胀的大明细
+                trimmed: Dict[str, Any] = {
                     k: status[k]
-                    for k in ("t", "host", "pid", "gpus", "info", "running", "idle", "ver", "worker_ver")
+                    for k in ("t", "host", "pid", "gpus", "info", "idle", "ver", "worker_ver", "gpu_busy", "ka", "standalone")
                     if k in status
                 }
+                raw_run = status.get("running")
+                trimmed["running"] = [
+                    {k: v for k, v in j.items() if k != "tail"} if isinstance(j, dict) else j
+                    for j in raw_run
+                ] if isinstance(raw_run, list) else []
+                raw_ext = status.get("external")
+                trimmed["external"] = list(raw_ext) if isinstance(raw_ext, list) else []
+                trimmed["waiting"] = []
+                trimmed["queues"] = []
+                trimmed["todo"] = []
+                trimmed["offers"] = {}
+                trimmed["plan"] = {}
+                trimmed["voided"] = []
+                status = trimmed
         else:
             full = self._first_sync
             budget = max(SYNC_MIN_BATCH_BYTES, min(self._batch_bytes, 512 * 1024))

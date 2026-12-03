@@ -2515,6 +2515,11 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
         code, resp = self._raw_post("/api/agent/sync", b"{}", headers={"Content-Encoding": "br"})
         self.assertEqual(code, 415, resp)
 
+        # 6. 过多串联 gzip 成员（防 O(N^2) 成员拆分 DoS）返回 400
+        many_members = b"".join(_gzip.compress(b" ") for _ in range(SV._GZIP_MAX_MEMBERS + 1))
+        code, resp = self._raw_post("/api/agent/sync", many_members, headers={"Content-Encoding": "gzip"})
+        self.assertEqual(code, 400, resp)
+
     def test_agent_client_auto_gzip_and_fallback_to_plain(self):
         import gzip as _gzip
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -2636,7 +2641,7 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             sent_bodies.append(body)
             if body.get("probe") is not None:
                 return 413, {"error": "probe too large"}
-            if isinstance(body.get("status"), dict) and "queues" in body["status"]:
+            if isinstance(body.get("status"), dict) and len(body["status"].get("queues") or []) > 0:
                 return 413, {"error": "status too large"}
             return 200, {"ok": True}
 
@@ -2654,11 +2659,25 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
 
             ok3, c3 = ag.sync_once()
             self.assertEqual((ok3, c3), (True, 200))
+            min_st = sent_bodies[-1]["status"]
             self.assertIsNone(sent_bodies[-1]["probe"])
-            self.assertEqual(sent_bodies[-1]["status"]["pid"], 12345)
-            self.assertNotIn("queues", sent_bodies[-1]["status"])
+            self.assertEqual(min_st["pid"], 12345)
+            self.assertEqual(min_st["queues"], [])
+            for req_key in ("running", "external", "waiting", "queues", "todo", "offers", "plan", "voided"):
+                self.assertIn(req_key, min_st)
             self.assertFalse(ag._skip_probe_once)
             self.assertFalse(ag._minimal_sync_once)
+
+            # 下游真实集成断言：把精简心跳落盘后喂给 overview._host_entry 与 overview._annotate，绝不抛 KeyError
+            now = time.time()
+            AG.sync("ag-big", sent_bodies[-1], t=now)
+            h = next(x for x in CF.active_hosts() if x["id"] == "ag-big")
+            raw, err = AG.fetch_overview(h, t=now)
+            self.assertIsNone(err)
+            sd = O.state_dir()
+            entry = O._host_entry(h, raw, err, False, None, sd, now)
+            O._annotate(entry, h, [], {}, {}, now)
+            self.assertTrue(entry["worker_up"])
 
 
 if __name__ == "__main__":

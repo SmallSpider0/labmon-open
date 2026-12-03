@@ -958,24 +958,32 @@ class Listener(ThreadingHTTPServer):
     handle_error = Server.handle_error
 
 
+_GZIP_MAX_MEMBERS = 4
+
+
 class _PayloadTooLarge(Exception):
     """请求体在流式解压过程中超过服务端字节上限（防 zip bomb）。"""
 
 
 def _gunzip_limited(raw: bytes, limit: int) -> bytes:
-    """流式安全解压 gzip 请求体：严格限制输出不超过 limit 字节（防 zip bomb），损坏或截断抛 ValueError。"""
+    """流式安全解压 gzip 请求体：严格限制输出不超过 limit 字节（防 zip bomb），
+    仅按块推进偏移（O(N) 零剩余切片拷贝，最多允许 4 个串联成员），损坏/截断/超成员数抛 ValueError。"""
     if not raw:
         raise ValueError("空的 gzip 请求体")
     out = bytearray()
-    cur = raw
+    mv = memoryview(raw)
+    total = len(mv)
+    pos = 0
     chunk_in = 64 * 1024
-    while cur:
+    members = 0
+    while pos < total:
+        members += 1
+        if members > _GZIP_MAX_MEMBERS:
+            raise ValueError("gzip 串联成员过多")
         dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        mv = memoryview(cur)
-        pos = 0
-        while pos < len(mv):
-            piece = mv[pos:pos + chunk_in]
-            pos += chunk_in
+        while pos < total:
+            end = min(total, pos + chunk_in)
+            piece = mv[pos:end]
             rem = limit + 1 - len(out)
             if rem <= 0:
                 raise _PayloadTooLarge()
@@ -984,7 +992,10 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
             if len(out) > limit or dec.unconsumed_tail:
                 raise _PayloadTooLarge()
             if dec.eof:
+                # 精确回退到本成员结束后的下一个字节，不拷贝剩余切片
+                pos = end - len(dec.unused_data)
                 break
+            pos = end
         if not dec.eof:
             tail = dec.flush()
             out.extend(tail)
@@ -992,10 +1003,6 @@ def _gunzip_limited(raw: bytes, limit: int) -> bytes:
                 raise _PayloadTooLarge()
             if not dec.eof:
                 raise ValueError("gzip 数据不完整")
-        leftover = dec.unused_data
-        if pos < len(mv):
-            leftover = leftover + bytes(mv[pos:])
-        cur = leftover
     return bytes(out)
 
 
