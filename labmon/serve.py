@@ -3014,6 +3014,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         except ConfigError as x:
             return self._json(409, {"error": str(x)})
+        self.board.overview.wake_dirty()
         log(f"调度：{msg}")
         return self._json(200, {"msg": msg})
 

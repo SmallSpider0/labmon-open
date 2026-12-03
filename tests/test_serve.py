@@ -578,7 +578,11 @@ class ServeTest(unittest.TestCase):
         os.environ["LABMON_HOSTS"] = str(hf)
         try:
             post = lambda b: urllib.request.urlopen(post_req(base + "/sched/weight", json.dumps(b).encode()))  # noqa: E731
-            self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
+            with mock.patch.object(self.srv.overview, "wake_dirty", wraps=self.srv.overview.wake_dirty) as spy_wd:
+                self.srv.overview.wake.clear()
+                self.assertIn("a1 的调度权重改成 2", json.loads(post({"project": "a1", "weight": 2}).read())["msg"])
+                spy_wd.assert_called_once()
+                self.assertTrue(self.srv.overview.wake.is_set())
             K.set_weight("demo-b", 1.5)
             self.assertEqual(K.sched(), {"weight": {"a1": 2, "demo-b": 1.5}})
             K.set_weight("a1", 1)

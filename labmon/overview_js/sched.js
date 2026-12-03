@@ -1726,7 +1726,7 @@ async function schedAct(act, pid) {
     try {
       await schedPost({fgo: "focus", ufgo: "unfocus", pgo: "pause", urgo: "resume"}[act], body);
       POP = null; whenBlur();
-      return collectNow(true);
+      return collectNow(false);                      // 后端 _sched 已 wake_dirty() 唤醒采集，复用本轮不逼出第二轮（#554）
     } catch (e) { if (POP) { POP.busy = false; POP.err = e.message || String(e); } }
   }
   render(false);
