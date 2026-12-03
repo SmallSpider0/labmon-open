@@ -875,7 +875,7 @@ members = ["bob"]
 
     def test_host_view_deadline_single_host_nofit_and_via_fallback(self):
         """Codex 第四轮 P2：① _host_view 投影 deadline 与 lease_end；② 单健康机池 orig_nofit 退回待放；③ workerctl.run_out 对池入口 SSH 255 自动切下一台可达同域代办主机。"""
-        # ① _host_view 传递 deadline 与 lease_end
+        # ① _host_view 传递 deadline、lease_end 与只读聚合显存 vram_used_mb / vram_total_mb
         h_dl = make_host_entry("h1", gpus=1, busy_gpus=0,
                                overrides=[{"kind": "deadline", "target": "renew", "until": self.t + 7200}], t=self.t)
         h_dl["lease_end"] = self.t + 86400
@@ -883,6 +883,11 @@ members = ["bob"]
         hv = next(h for h in out0["pools"][0]["hosts"] if h["id"] == "h1")
         self.assertTrue(hv["deadline"])
         self.assertEqual(hv["lease_end"], self.t + 86400)
+        self.assertEqual(hv["vram_total_mb"], 40000)
+        self.assertEqual(hv["vram_used_mb"], 200)
+        hv_off = next(h for h in out0["pools"][0]["hosts"] if h["id"] == "h2")
+        self.assertEqual(hv_off["vram_total_mb"], 0)
+        self.assertEqual(hv_off["vram_used_mb"], 0)
 
         # ② 单健康机池原机已 nofit：退回待放以便下一轮标 nofit=True 并告警
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
