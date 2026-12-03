@@ -1216,7 +1216,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                                     else f"任务失败：{j['id']}（{where}）{why}{tail}"))
             else:
                 q_host = lane.get("host") or q.get("host") or "<主机|pool>"
-                q_file = q.get("queue") or "<清单>"
+                q_file = lane.get("queue") or q.get("jobs") or "<清单>"
                 redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
                 alerts.append(alert(f"failed:{j['id']}", "agent",
                                     f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}" if j.get("killed")

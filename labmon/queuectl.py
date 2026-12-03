@@ -27,6 +27,7 @@ from .records import log_events
 from .state import snapshot
 from .worker import common as WC
 from .worker import deps as WD
+from .worker import osutil as WOS
 from .worker import pure as WP
 from .worker import queue as WQ
 
@@ -896,11 +897,10 @@ _REMOTE_COMMON = (
     "    txt = ''\n"
     "    if os.path.exists(envf):\n"
     "        try:\n"
-    "            txt = open(envf).read()\n"
+    "            txt = open(envf, encoding='utf-8', errors='replace').read()\n"
     "        except OSError:\n"
     "            txt = ''\n"
-    "    m = re.search(r'^QUEUE_STATE=(\"[^\"]*\"|\\'[^\\']*\\'|\\S+)', txt, re.M)\n"
-    "    rel = m.group(1).strip('\"\\'') if m else 'results/_queue'\n"
+    "    rel = (parse_dotenv(txt).get('QUEUE_STATE') or '').strip() or 'results/_queue'\n"
     "    return os.path.join(root, os.path.expanduser(rel))\n"
     "def _read_state(st_dir):\n"
     "    cur, done, failed = set(), set(), set()\n"
@@ -1033,7 +1033,19 @@ _REMOTE_COMMON = (
     "            path = find_cycle(w_adj) or ('%s → %s → %s' % (win[0], outside[0], win[0]))\n"
     "            return '%s（并行窗口 par=%d 被占满：窗口内任务 %s 均在等窗口外靠后的任务，请将上游行挪到前面）' % (path, par, '、'.join(win))\n"
     "    return None\n"
-) + inspect.getsource(WP.par_window_blocks) + "\n" + inspect.getsource(WP.list_dep_marks) + "\n" + inspect.getsource(WP.merge_dep_state) + "\n"
+) + (
+    f"_DOTENV_KEY_RE = re.compile({WOS._DOTENV_KEY_RE.pattern!r})\n"
+    f"_VAR_EXP_RE = re.compile({WOS._VAR_EXP_RE.pattern!r})\n"
+    + inspect.getsource(WOS.is_windows) + "\n"
+    + inspect.getsource(WOS._env_get) + "\n"
+    + inspect.getsource(WOS._env_set) + "\n"
+    + inspect.getsource(WOS.merge_env) + "\n"
+    + inspect.getsource(WOS._expand_dotenv_vars) + "\n"
+    + inspect.getsource(WOS.parse_dotenv) + "\n"
+    + inspect.getsource(WP.par_window_blocks) + "\n"
+    + inspect.getsource(WP.list_dep_marks) + "\n"
+    + inspect.getsource(WP.merge_dep_state) + "\n"
+)
 
 _REMOTE_LS = _REMOTE_COMMON + (
     "cfg = json.loads(sys.stdin.read())\n"
@@ -1203,7 +1215,7 @@ _REMOTE_RETRY = _REMOTE_COMMON + (
     "        print(json.dumps({'ok': False, 'code': 400, 'error': '恢复待跑后依赖成环，已拒绝重跑：%s' % cyc}, ensure_ascii=False))\n"
     "        sys.exit(2)\n"
     "    for n in targets:\n"
-    "        for ext in ('.failed', '.rc'):\n"
+    "        for ext in ('.rc', '.failed'):\n"
     "            fp = os.path.join(st_dir, n + ext)\n"
     "            if os.path.exists(fp):\n"
     "                try:\n"

@@ -1643,6 +1643,23 @@ class QueueRetryTest(unittest.TestCase):
 
     def test_retry_ssh_single_and_utime_wakeup(self):
         # 模拟休眠 3 天的清单文件，重跑后删 .failed/.rc 且 mtime 变化以唤醒 worker
+        # 同时验证 .env 使用 `export QUEUE_STATE=...` 时 SSH 路径复用唯一 parse_dotenv 解析
+        custom_st = self.pa_root / "results" / "custom_st"
+        custom_st.mkdir(parents=True, exist_ok=True)
+        (self.pa_root / "q_exp.txt").write_text("j_e1 | echo e1\n", encoding="utf-8")
+        (self.pa_root / "q_exp.env").write_text('export QUEUE_STATE="results/custom_st"\n', encoding="utf-8")
+        (custom_st / "j_e1.failed").write_text("rc=1\n", encoding="utf-8")
+        (custom_st / "j_e1.rc").write_text("1\n", encoding="utf-8")
+        exp_snap = {
+            "hosts": self.snap["hosts"],
+            "regs": [{"host": "h1", "queues": [{"root": str(self.pa_root), "jobs": "q_exp.txt", "project": "pa", "pool": False}]}],
+        }
+        res_exp = QCTL.retry_jobs(self.amy, "pa", "h1", "q_exp.txt", ["j_e1"], snap=exp_snap, ssh_fn=self._ssh)
+        self.assertTrue(res_exp["ok"])
+        self.assertEqual(res_exp["retried"], ["j_e1"])
+        self.assertFalse((custom_st / "j_e1.failed").exists())
+        self.assertFalse((custom_st / "j_e1.rc").exists())
+
         old_ts = time.time() - 3 * 86400
         os.utime(self.q_file, (old_ts, old_ts))
         sig_before = WP.file_sig(str(self.q_file))
@@ -1659,8 +1676,8 @@ class QueueRetryTest(unittest.TestCase):
         # 审计日志记 action="retry"
         ev_rows = ST.load_rows(ST.state_dir() / "events.jsonl")
         retry_evs = [r for r in ev_rows if r.get("kind") == "queue_edit" and r.get("action") == "retry"]
-        self.assertEqual(len(retry_evs), 1)
-        self.assertEqual(retry_evs[0]["jobs"], ["j_fail1"])
+        self.assertEqual(len(retry_evs), 2)
+        self.assertEqual(retry_evs[-1]["jobs"], ["j_fail1"])
 
     def test_retry_all_failed_pool_and_empty_noop(self):
         # 经 pool:gpu 路由执行 --all-failed，仅重跑两个失败任务，跳过 done/running/pending
@@ -1748,10 +1765,19 @@ class QueueRetryTest(unittest.TestCase):
             self.assertTrue(need_primary)
             return ag.execute_op(op, spec)
 
-        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch):
+        removed_order = []
+        real_remove = os.remove
+
+        def track_remove(path):
+            removed_order.append(os.path.basename(path))
+            return real_remove(path)
+
+        with mock.patch.object(AG, "dispatch", side_effect=fake_dispatch), \
+             mock.patch.object(LA.os, "remove", side_effect=track_remove):
             res = QCTL.retry_jobs(self.amy, "pa", "ag1", "q1.txt", ["j_fail1"], snap=self.snap)
             self.assertTrue(res["ok"])
             self.assertEqual(res["retried"], ["j_fail1"])
+            self.assertEqual(removed_order, ["j_fail1.rc", "j_fail1.failed"])
             self.assertFalse((self.st_dir / "j_fail1.failed").exists())
             self.assertFalse((self.st_dir / "j_fail1.rc").exists())
             self.assertNotEqual(WP.file_sig(str(self.q_file)), sig_before)
@@ -1824,9 +1850,17 @@ class QueueRetryTest(unittest.TestCase):
         self.assertIn("labmon queue retry", out)
         self.assertNotIn("删状态目录里的", out)
 
-        # 4. collect.py（常驻 failed: 告警走 queue retry，ephemeral 保留原文案）
+        # 4. collect.py（用真实上游 _lane_specs 构造含 jobs 字段的 q，验证不退化为 <清单> 且 ephemeral 保留原文案）
         now = time.time()
-        cfg = {"id": "pa", "name": "PA", "hosts": [], "queues": [], "groups": [], "auto_groups": [], "alerts": {}}
+        cfg = {
+            "id": "pa", "name": "PA",
+            "hosts": [{"id": "pool:gpu", "label": "共有池", "returned": False}],
+            "queues": [{"id": "l1", "name": "", "host": "pool:gpu", "root": "/r", "jobs": "sub/jobs.txt", "type": "gpu_queue", "discover": False}],
+            "groups": [], "auto_groups": [], "alerts": {},
+        }
+        q_norm = C._lane_specs(cfg, {"pool:gpu": {"queues": {"l1": {"jobs": [{"name": "j1", "cmd": "echo 1"}], "marks": {"j1.failed": now - 10}, "state_dir": "/r/s"}}}}, now)[0][0]
+        self.assertEqual(q_norm.get("jobs"), "sub/jobs.txt")
+        self.assertNotIn("queue", q_norm)
         snap_out = {"hosts": [{"id": "pool:gpu", "ok": True}, {"id": "colab1", "ok": True}], "jobs": [], "lanes": [], "alerts": []}
         work = {
             "hcfg": {
@@ -1835,7 +1869,6 @@ class QueueRetryTest(unittest.TestCase):
             },
             "running": set(), "prev_jobs": {}, "prev_lanes": {}, "attempts": {}, "segs": {},
         }
-        q_norm = {"id": "l1", "name": "车道 1", "host": "pool:gpu", "root": "/r", "queue": "jobs.txt", "type": "gpu_queue", "discover": False}
         raw_norm = {
             "pool:gpu": {
                 "queues": {
@@ -1850,7 +1883,7 @@ class QueueRetryTest(unittest.TestCase):
         C._lane(q_norm, cfg, snap_out, raw_norm, work, now)
         failed_alerts = [a for a in snap_out["alerts"] if a["key"] == "failed:j1"]
         self.assertEqual(len(failed_alerts), 1)
-        self.assertIn("labmon queue retry pool:gpu jobs.txt --project pa --job j1", failed_alerts[0]["msg"])
+        self.assertIn("labmon queue retry pool:gpu sub/jobs.txt --project pa --job j1", failed_alerts[0]["msg"])
 
         snap_out["alerts"].clear()
         q_eph = {"id": "l2", "name": "Colab", "host": "colab1", "root": "", "queue": "", "type": "ephemeral", "discover": False}

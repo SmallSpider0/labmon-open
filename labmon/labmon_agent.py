@@ -1870,7 +1870,8 @@ class LabmonAgent:
             if cyc:
                 return {"ok": False, "rc": 2, "data": {"ok": False, "code": 400, "error": "恢复待跑后依赖成环，已拒绝重跑：%s" % cyc}}
             for n in targets:
-                for ext in (".failed", ".rc"):
+                # 先删除旧 .rc，最后删除 .failed，防止队列未休眠时 worker 抢先启动新实例并被误删新 .rc
+                for ext in (".rc", ".failed"):
                     fp = os.path.join(st_dir, n + ext)
                     if os.path.exists(fp):
                         try:
