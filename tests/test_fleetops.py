@@ -2090,7 +2090,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(cli3.job_calls, 3)
 
     def test_submit_job_scm_role_status_and_waiting_count(self):
-        """真实 SCM 协议形状：列表行无失败字段时按需查 roles() 识别 status/remark；waitingCount>=1 跳过 roles()；AuthError 上抛、瞬时错误容错（#567）。"""
+        """真实 SCM 协议形状：列表行无失败字段时按需查 roles() 识别 status/remark；waitingCount>=1 跳过 roles()；roles() 出错即停不重试（#567）。"""
         class ScmStubCli:
             def __init__(self, job_resps, role_resps=None):
                 self._jobs = list(job_resps)
@@ -2179,33 +2179,20 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(got_w["id"], "new-w")
         self.assertEqual((cli_w.job_calls, cli_w.role_calls), (3, 0))
 
-        # 5) cli.roles 遇 AuthError 立即上抛，不吞掉也不继续轮询
-        cli_auth = ScmStubCli(
-            [
-                [],
-                [{"id": "new-au", "taskName": "jau", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
-            ],
-            [P.AuthError("令牌失效")],
-        )
-        with self.assertRaises(P.AuthError):
-            FO.submit_job(r, cli_auth, "a", {"taskName": "jau"}, "jau", "p1", wait_s=900, poll=0.01)
-        self.assertEqual((cli_auth.job_calls, cli_auth.role_calls), (2, 1))
+        # 5) cli.roles 遇 AuthError / Refused / PlatformError 均立即上抛、不自动重试（与 cli.jobs 行为一致）
+        for exc_cls, msg in ((P.AuthError, "令牌失效"), (P.Refused, "详情接口拒绝"), (P.PlatformError, "详情接口 502")):
+            cli_err = ScmStubCli(
+                [
+                    [],
+                    [{"id": "new-e", "taskName": "je", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
+                ],
+                [exc_cls(msg)],
+            )
+            with self.assertRaises(exc_cls):
+                FO.submit_job(r, cli_err, "a", {"taskName": "je"}, "je", "p1", wait_s=900, poll=0.01)
+            self.assertEqual((cli_err.job_calls, cli_err.role_calls), (2, 1))
 
-        # 6) cli.roles 遇普通瞬时错误（PlatformError / Refused）容错继续等下一轮，不中断轮询
-        cli_err = ScmStubCli(
-            [
-                [],
-                [{"id": "new-e", "taskName": "je", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
-                [{"id": "new-e", "taskName": "je", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 1}],
-                [{"id": "new-e", "taskName": "je", "poolName": "p1", "runningCount": 1, "waitingCount": 0, "totalCount": 1}],
-            ],
-            [P.PlatformError("临时 502"), P.Refused("作业详情尚未落库")],
-        )
-        got_e = FO.submit_job(r, cli_err, "a", {"taskName": "je"}, "je", "p1", wait_s=900, poll=0.01)
-        self.assertEqual(got_e["id"], "new-e")
-        self.assertEqual((cli_err.job_calls, cli_err.role_calls), (4, 2))
-
-        # 7) 多角色边界与超长 remark 截断：有活跃角色且无失败时不判错；任一明确失败立即判错并截断超长 remark
+        # 6) 多角色边界与超长 remark 截断：有活跃角色且无失败时不判错；任一明确失败立即判错并截断超长 remark
         base_row = {"id": "m1", "taskName": "jm", "poolName": "p1", "runningCount": 0, "waitingCount": 0, "totalCount": 2}
         self.assertIsNone(FO._job_failed(base_row, [{"status": "5", "remark": "已停"}, {"status": 0, "remark": "创建中"}]))
         long_why = FO._job_failed(base_row, [{"status": 0}, {"status": "3", "remark": "X" * 400}])

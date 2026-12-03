@@ -902,13 +902,7 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
                 raise P.PlatformError(why)
             jid = x.get("id")
             if jid and hasattr(cli, "roles"):
-                try:
-                    roles = cli.roles(jid)
-                except P.AuthError:
-                    raise
-                except (P.PlatformError, OSError):
-                    continue
-                why = _job_failed(x, roles)
+                why = _job_failed(x, cli.roles(jid))
                 if why:
                     raise P.PlatformError(why)
         return None
