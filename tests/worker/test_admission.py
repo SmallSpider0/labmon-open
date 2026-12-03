@@ -2032,5 +2032,191 @@ class AdmissionUnitTest(UnitBase):
         self.assertEqual((rec0["min"], rec0["sus"]), (70.0, 0))
 
 
+class VramReleaseTest(UnitBase):
+    """#582：用卡的进程都退出（GPU 段结束）、同类历史不回卡的在跑任务让出显存；回卡则同类不再让出，同卡因此 CUDA OOM 的按被挤掉重排。"""
+
+    def run_on(self, name="train_s2", key="j", off=400.0, tag=None, **kw):
+        """GPU-a 上一条在跑的清单任务：估计 20 GiB、峰值 20 GiB，GPU 段在 off 秒前结束（此刻显存为 0）。"""
+        now = time.time()
+        j = dict({"key": key, "name": name, "kind": "queue", "project": "p", "tag": tag, "pid": 5, "t0": now - 3600, "gpus": ["GPU-a"],
+                  "est": {"ram": 1.0, "vram": 20.0},
+                  "use": {"vram": 0.0, "vram_peak": 20480.0, "vram_by": {}, "v_last": round(now - off - 30), "v_off": round(now - off)}}, **kw)
+        self.w.running[key] = j
+        return j
+
+    def hist(self, host="t", backs=(0, 0), name="train_s", tag=None):
+        now = time.time()
+        self.hosts.usage(host, [usage_row("%s%d" % (name, i), "p", now - 7200 + i * 600, now - 6900 + i * 600, tag=tag, gpus=["GPU-a"],
+                                          vram_peak=20480.0, ram_peak=1.0, v_back=b, v_tail=30.0) for i, b in enumerate(backs)])
+        self.w.reload_hist()
+
+    def test_release_frees_card_for_next_row(self):
+        # 同类近两次 GPU 段结束后都没再回卡：这一行退出满 3 分钟后显存按实测（0）记，整卡空出来，下一行 30 GiB 当场放得下
+        os.makedirs(self.m.SLOTS, exist_ok=True)
+        free = self.cards(40000.0)
+        self.w.info["mem"] = {"limit": 100.0, "used": 5.0, "anon": 5.0}
+        self.hist()
+        j = self.run_on()
+        self.assertIn("没有可用显存够 30 GiB", self.place(self.req(ngpu=1, vram=30.0), free)[0])   # 还没判定：按估计 20 GiB 留着
+        self.w.vram_release(time.time())
+        self.assertEqual(j["vrel"], j["use"]["v_off"])
+        self.assertEqual(self.w.acct(j)["vram"], {"GPU-a": 0.0})
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, free))["GPU-a"], 40000.0)
+        self.assertIsNone(self.place(self.req(ngpu=1, vram=30.0), free))
+        self.assertEqual(self.w.job_view(j)["vrel"], j["use"]["v_off"])
+
+    def test_measure_then_release_chain(self):
+        # 真实上游：use 由 measure 量出来（不手写），经 vram_release、acct 到快照与状态行
+        free = self.cards(40000.0)
+        self.hist()
+        now = time.time()
+        j = {"key": "j", "name": "train_s2", "kind": "queue", "project": "p", "tag": None, "pid": 101, "t0": now - 3600, "gpus": ["GPU-a"],
+             "est": {"ram": 1.0, "vram": 20.0}, "use": {}}
+        self.w.running["j"] = j
+        pr = {101: {"comm": "py", "state": "R", "ppid": 1, "sid": 101, "ticks": 0, "hpid": None}}
+        self.w.measure(j, [101], pr, [{"_j": j, "mb": 18000.0, "uuid": "GPU-a", "pid": 101, "hpid": 101}], {}, {}, [j], now - 600)
+        self.w.measure(j, [101], pr, [], {}, {}, [j], now - 300)
+        self.w.vram_release(now - 200)                                             # 离卡 100 秒：还不让
+        self.assertIsNone(j["vrel"])
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, free))["GPU-a"], 40000.0 - 20480.0)
+        self.w.vram_release(now)
+        self.assertEqual(j["vrel"], round(now - 300))
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, free))["GPU-a"], 40000.0)
+        self.assertEqual(self.w.job_view(j)["acct"]["vram"], 0)
+
+    def test_release_gates(self):
+        # 让出要同时满足：同类第一档至少 2 条带 v_back 的记录且都没回卡、退出满 VRAM_REL_S、卡上没有未归因显存、不独占不占位、不在借来的主机上
+        self.cards(40000.0)
+        self.hist(name="one_s", backs=(0,))
+        self.hist(name="bk_s", backs=(0, 1))
+        self.hist(name="hold_s")                                                    # 占位任务同类历史允许，也不让出
+        self.hist()
+        now = time.time()
+        old = dict(usage_row("old_s0", "p", now - 9000, now - 8000, gpus=["GPU-a"], vram_peak=1.0))
+        self.hosts.usage("t", [old, dict(old, name="old_s1")])                     # 新字段之前的旧行（没有 v_back）不算历史
+        self.w.reload_hist()
+        cases = [("同类只有 1 条", self.run_on(name="one_s9", key="1")),
+                 ("同类近几次回过卡", self.run_on(name="bk_s9", key="2")),
+                 ("旧行不算", self.run_on(name="old_s2", key="o")),
+                 ("退出不满 3 分钟", self.run_on(key="r", off=60.0)),
+                 ("独占", self.run_on(key="x", excl="card")),
+                 ("占位任务", self.run_on(name="hold_s9", key="h"))]
+        ok = self.run_on(key="k")
+        self.w.vram_release(time.time())
+        for why, j in cases:
+            self.assertIsNone(j["vrel"], why)
+        self.assertTrue(ok["vrel"])
+        self.w.other["unacct"] = {"GPU-a": {"deduct": float(self.m.UNACCT_VRAM_MB), "busy": True}}   # PID 映射不上的显存：可能就是它还在卡上
+        self.w.vram_release(time.time())
+        self.assertIsNone(ok["vrel"])
+        self.w.other["unacct"] = {}
+        self.w.ovr = [{"kind": "guest", "target": "a1"}]                           # 借来的主机：回卡会挤到对方
+        self.w.vram_release(time.time())
+        self.assertIsNone(ok["vrel"])
+        self.w.ovr = []
+        self.w.vram_release(time.time())
+        self.assertTrue(ok["vrel"])
+
+    def test_tag_tier_first(self):
+        # 同类分档与估计同一套：有 tag 的先看同 tag 同名，没有再看同 tag；第一档有记录就只看它（不够 2 条不让出，不往粗的档借）
+        self.cards(40000.0)
+        self.hist(name="eval_s", tag="T")
+        j = self.run_on(name="other_s0", tag="T")                                 # 同 tag、名字没有记录：按同 tag 的两条
+        self.w.vram_release(time.time())
+        self.assertTrue(j["vrel"])
+        self.hist(name="mix_s", tag="T", backs=(0,))
+        k = self.run_on(name="mix_s5", key="m", tag="T")                          # 同 tag 同名只有 1 条：不让出
+        self.w.vram_release(time.time())
+        self.assertIsNone(k["vrel"])
+
+    def test_other_host_history_counts(self):
+        # 同类在别的主机上回过卡（用量记录在共享盘上各台共读）：这台也不让出
+        self.cards(40000.0)
+        self.hist(host="u", backs=(0, 1))
+        j = self.run_on()
+        self.w.vram_release(time.time())
+        self.assertIsNone(j["vrel"])
+
+    def test_back_on_card_stops_class_and_marks_neighbors(self):
+        # 让出的一行又回到卡上：当轮回到 max(估计, 实测) 记账；同类在本 worker 里不再让出；同卡任务记 vback，之后 CUDA OOM 按被挤掉重排
+        self.cards(40000.0)
+        self.hist()
+        j = self.run_on()
+        n = self.run_on(name="nb_x", key="n", off=0.0)
+        n["use"] = {"vram": 8000.0, "vram_by": {"GPU-a": 8000.0}, "v_last": round(time.time())}
+        o = self.run_on(name="theirs", key="o", off=0.0, project="q")
+        o["use"] = dict(n["use"])
+        b = self.run_on(name="nb_y", key="b", off=0.0, gpus=["GPU-b"])          # 别的卡上的不记
+        b["use"] = {}
+        self.w.vram_release(time.time())
+        self.assertTrue(j["vrel"])
+        off = j["use"]["v_off"]
+        j["use"].update(v_back=1, v_last=round(time.time()), vram=12000.0, vram_by={"GPU-a": 12000.0})   # measure：离卡满 3 分钟后又有显存
+        j["use"].pop("v_off")
+        self.w.vram_release(time.time())
+        self.assertIsNone(j["vrel"])
+        self.assertEqual(self.w.acct(j)["vram"], {"GPU-a": 20480.0})
+        self.assertEqual((n["use"]["vback"], j["use"]["vback"], o["use"]["vback"]), ("train_s2", "train_s2", True))   # 别的项目的任务名不记
+        ev = self.events("worker")[-1]["msg"]
+        self.assertIn("train_s2 让出显存后又回到卡上（GPU 段 %s 结束）" % self.m.now_str(off)[11:16], ev)
+        s = self.run_on(name="train_s3", key="s")                                   # 同类的下一行：历史仍是两条 0，但本 worker 见过回卡
+        self.w.vram_release(time.time())
+        self.assertIsNone(s["vrel"])
+        self.assertNotIn("vback", b["use"])
+        self.assertEqual(self.w.squeezed_by(n, "vram"), "同卡让出显存的任务 train_s2 回到卡上，显存不够（CUDA out of memory）")
+        self.assertEqual(self.w.squeezed_by(o, "vram"), "同卡让出显存的别的项目的任务回到卡上，显存不够（CUDA out of memory）")
+        self.assertIsNone(self.w.squeezed_by(n, "ram"))                              # 内存 OOM 与让出无关
+        self.assertIsNone(self.w.squeezed_by(dict(n, use={}), "vram"))                # 没有回卡的：是它自己要得多
+
+    def test_back_squeeze_requeues_without_raising_estimate(self):
+        # 同卡回卡后 CUDA OOM：不记失败、重新排队，用量行 oom 为 None（不抬同类估计）；没有回卡记号的照记 OOM 失败
+        root = self.d / "p"
+        q = {"key": "k", "root": str(root), "jobs": "q.txt", "state": str(root / "st"), "logs": str(root / "logs"), "project": "p"}
+        os.makedirs(q["state"])
+        os.makedirs(q["logs"])
+
+        def finish(use):
+            (root / "logs" / "x1.log").write_text("step 3\ntorch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2 GiB\n")
+            Path(q["state"], "x1.rc").write_text("1")
+            self.w.running["k"] = {"key": "k", "name": "x1", "kind": "queue", "pid": 5, "gpus": ["GPU-a"], "t0": time.time(), "q": q,
+                                   "project": "p", "use": use, "oom0": None, "fc0": None, "est": {"vram": 7.0, "ram": 1.0}}
+            self.w.finish("k")
+            return self.m.load_jsonl(self.w.p.usage)[-1]
+        rec = finish({"vback": "train_s2", "vram_peak": 9000.0, "v_last": round(time.time())})
+        self.assertEqual((rec["oom"], rec["requeued"], rec["v_back"]), (None, True, 0))
+        self.assertFalse(Path(q["state"], "x1.failed").exists())
+        self.assertEqual([v["how"] for v in self.w.voided], ["squeeze"])
+        self.assertIn("被挤掉：x1（同卡让出显存的任务 train_s2 回到卡上", self.events("squeeze")[-1]["msg"])
+        rec = finish({"vram_peak": 9000.0})
+        self.assertEqual((rec["oom"], rec["requeued"]), ("vram", False))
+        self.assertTrue(Path(q["state"], "x1.failed").exists())
+
+    def test_measure_tracks_gpu_segments(self):
+        # measure 记 GPU 段：v_last 最近有显存的时刻；没了显存记 v_off；离卡满 VRAM_REL_S 又有显存算回卡一次；GPU 进程没查成的轮不算离卡
+        t0 = 10000.0
+        j = {"key": "q1", "kind": "queue", "name": "a1", "project": "p", "pid": 101, "t0": t0, "gpus": ["GPU-a"], "use": {}}
+        self.w.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A", "total": 40000, "free": 40000}]}
+        pr = {101: {"comm": "py", "state": "R", "ppid": 1, "sid": 101, "ticks": 0, "hpid": None}}
+        on = [{"_j": j, "mb": 8000.0, "uuid": "GPU-a", "pid": 101, "hpid": 101}]
+
+        def at(dt, gp, ok=True):
+            self.w.measure(j, [101], pr, gp, {}, {}, [j], t0 + dt, gp_ok=ok)
+            return {k: j["use"].get(k) for k in ("v_last", "v_off", "v_back")}
+        self.assertEqual(at(0, []), {"v_last": None, "v_off": None, "v_back": None})        # 还没用过卡：不算离卡
+        self.assertEqual(at(60, on), {"v_last": t0 + 60, "v_off": None, "v_back": None})
+        self.assertEqual(at(120, [], ok=False), {"v_last": t0 + 60, "v_off": None, "v_back": None})   # nvidia-smi 没查成
+        self.assertEqual(at(180, []), {"v_last": t0 + 60, "v_off": t0 + 180, "v_back": None})
+        self.assertEqual(at(240, on), {"v_last": t0 + 240, "v_off": None, "v_back": None})   # 离卡 1 分钟就回来：同一段 GPU（如评测间隙）
+        at(300, [])
+        at(400, [])
+        self.assertEqual(at(600, on), {"v_last": t0 + 600, "v_off": None, "v_back": 1})       # 离卡 5 分钟后回来：回卡一次
+        at(700, [])
+        self.w.running["q1"] = j
+        rec = self.w.usage_rec(j, "0", None, False)
+        self.assertEqual(rec["v_back"], 1)
+        self.assertGreater(rec["v_tail"], 0)
+        self.assertEqual(self.w.usage_rec({"name": "c", "t0": t0, "gpus": [], "use": {}}, "0", None, False)["v_back"], None)   # 没用过卡
+
+
 if __name__ == "__main__":
     unittest.main()
