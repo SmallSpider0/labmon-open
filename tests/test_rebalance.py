@@ -25,6 +25,7 @@ def _offer(
     root: str = "/proj",
     ngpu: int | None = None,
     excl: str | None = None,
+    card_share: float | None = None,
 ) -> dict:
     """构造一项 worker offer：原清单排到 NOW + src_end_h*H，每行耗时 step_h*H，挪前 k 行到目标机后在 free_h + k*step_h 完成。"""
     jobs = []
@@ -48,6 +49,8 @@ def _offer(
             item["ngpu"] = ngpu
         if excl is not None:
             item["excl"] = excl
+        if card_share is not None:
+            item["card_share"] = card_share
         jobs.append(item)
     return {
         "project": proj,
@@ -1437,6 +1440,94 @@ class RebalanceBoundary545Test(unittest.TestCase):
         out_leg = RB.suggest([_host("A", [_offer("pa", "B", src_end_h=10, step_h=2, n=2, idle=True)])], legacy_prev, NOW + 600)
         self.assertNotIn("key", out_leg.get("pa", {}))
         self.assertEqual(out_leg["pa"]["dirs"], [{"src": ["A"], "dst": "B", "t": NOW}])
+
+    def test_shared_gpu_small_vram_charges_by_card_share(self):
+        """#545 P1 回归：非独占共享卡小显存任务按 worker card_share 口径累加虚拟用量，不按整卡 ngpu 过度降权同人其他项目。"""
+        # alice（use=0）有 pa1（共享卡小显存 card_share=0.1，耗时 3h → 仅 0.3 卡·时）和 pa2；bob（use=1.0）有 pb1
+        sw = {"owner": {"pa1": "alice", "pa2": "alice", "pb1": "bob"}, "weight": {}, "focus": {}}
+
+        def make_t(hid):
+            return _host(
+                hid,
+                [
+                    _offer("pa1", "o1", src_end_h=6, step_h=3, n=1, idle=True, ngpu=1, card_share=0.1),
+                    _offer("pa2", "o2", src_end_h=6, step_h=3, n=1, idle=True, ngpu=1, card_share=0.1),
+                    _offer("pb1", "o3", src_end_h=6, step_h=3, n=1, idle=True, ngpu=1, card_share=1.0),
+                ],
+                ngpus=1,
+                share={"use": {"pa1": 0.0, "pa2": 0.0, "pb1": 1.0}, "weight": {}},
+            )
+
+        # 第 1 轮 pa1 拿 t1 后仅累加 0.3 卡·时（< bob 的 1.0），第 2 轮 pa2 仍优先于 pb1 拿到 t2
+        out = RB.suggest([make_t("t1"), make_t("t2")], None, NOW, sw=sw)
+        self.assertIn("pa1", out)
+        self.assertIn("pa2", out)
+        self.assertNotIn("pb1", out)
+        self.assertEqual({out["pa1"]["target"], out["pa2"]["target"]}, {"t1", "t2"})
+
+    def test_dep_chain_wakes_checks_upstream_project_scope(self):
+        """#545 P2 回归：跨项目依赖场景按待迁移上游项目 up['proj'] 校验解堵目标权限，外层告警仍按下游 proj 组织。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import projects as PJ
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_toml = d / "hosts.toml"
+            wh = str(d / "home")
+            hosts_toml.write_text(
+                f'[pools.p1]\nhosts = ["srv-p1", "srv-p1b"]\nexclusive = true\n'
+                f'[pools.p2]\nhosts = ["srv-p2"]\nexclusive = true\n'
+                f'[[hosts]]\nid = "srv-p1"\nssh = "root@192.0.2.21"\nworker_home = "{wh}"\n'
+                f'[[hosts]]\nid = "srv-p1b"\nssh = "root@192.0.2.22"\nworker_home = "{wh}"\n'
+                f'[[hosts]]\nid = "srv-p2"\nssh = "root@192.0.2.23"\nworker_home = "{wh}"\n'
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(hosts_toml)}):
+                # 上游 proj-up 仅授权 pool:p1；下游 proj-dn 仅授权 pool:p2
+                PJ.put_config("proj-up", 'id = "proj-up"\ntitle = "UP"\n', ops=True)
+                PJ.set_compute("proj-up", ["pool:p1"], by="admin")
+                PJ.put_config("proj-dn", 'id = "proj-dn"\ntitle = "DN"\n', ops=True)
+                PJ.set_compute("proj-dn", ["pool:p2"], by="admin")
+
+                pm = {
+                    "p1": {"id": "p1", "host_id": "pool:p1", "label": "P1", "hosts": ["srv-p1", "srv-p1b"], "active_hosts": ["srv-p1", "srv-p1b"], "exclusive": True},
+                    "p2": {"id": "p2", "host_id": "pool:p2", "label": "P2", "hosts": ["srv-p2"], "active_hosts": ["srv-p2"], "exclusive": True},
+                }
+                scope_hosts = [{"id": "srv-p1"}, {"id": "srv-p1b"}, {"id": "srv-p2"}]
+                h_down = {
+                    "id": "srv-p1", "label": "srv-p1", "worker_up": False, "health": {"state": "down"},
+                    "status": {"todo": [{"project": "proj-up", "root": "/proj", "queue": "q1.txt", "jobs": ["up1"], "deps": {}}]},
+                }
+                h_wait = {
+                    "id": "srv-wait", "label": "srv-wait", "worker_up": True,
+                    "status": {
+                        "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                        "running": [{"name": "busy", "gpus": ["G0"]}],
+                        "todo": [{"project": "proj-dn", "root": "/proj", "queue": "q2.txt", "jobs": ["dn1"], "deps": {"dn1": [["proj-up", "up1"]]}}],
+                    },
+                }
+                h_p2 = {
+                    "id": "srv-p2", "label": "srv-p2", "worker_up": True, "pool_id": "p2", "pool_exclusive": True,
+                    "status": {"info": {"gpus": [{"i": 0, "uuid": "G2"}]}, "running": [], "todo": []},
+                }
+                # 仅 srv-p2 空闲：下游 proj-dn 有权，但待迁移的上游 proj-up 无权，必须不推荐 srv-p2
+                wakes_none = RB.dep_chain_wakes([h_down, h_wait, h_p2], {}, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(wakes_none, [])
+
+                # 当 pool:p1 的 srv-p1b 空闲（proj-up 有权，即使 proj-dn 无权），应按下游 proj-dn 发告警并推荐 srv-p1b 给 proj-up 解堵
+                h_p1b = {
+                    "id": "srv-p1b", "label": "srv-p1b", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                    "status": {"info": {"gpus": [{"i": 0, "uuid": "G3"}]}, "running": [], "todo": []},
+                }
+                wakes_ok = RB.dep_chain_wakes([h_down, h_wait, h_p2, h_p1b], {}, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(len(wakes_ok), 1)
+                self.assertEqual(wakes_ok[0]["projects"], ["proj-dn"])
+                self.assertEqual(wakes_ok[0]["key"], "dep_blocked:proj-dn:srv-p1:up1")
+                self.assertIn("srv-p1b", wakes_ok[0]["msg"])
+                self.assertIn("--project proj-up", wakes_ok[0]["msg"])
+                self.assertNotIn("srv-p2", wakes_ok[0]["msg"])
 
 
 if __name__ == "__main__":

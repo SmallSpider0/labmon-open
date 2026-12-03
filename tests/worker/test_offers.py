@@ -1598,32 +1598,40 @@ class OffersTest(UnitBase):
         self.assertIn("插在 /r/jobs/r.txt 里 b1 前面", s_ok["text"])
 
     def test_offers_carry_ngpu_and_excl(self):
-        # #545：worker offers 透传候选任务的 ngpu 与 excl，供看板按实际占卡数扣减槽位
+        # #545：worker offers 透传候选任务的 ngpu、excl 与 card_share（复用 card_share() 唯一口径）
         w = self.hosts.worker("t")
         now = self.hosts.now()
         q, = self.hosts.queues({"q": [
             "j1|sleep 60   # vram=10 est_min=180",
             "j2|sleep 60   # gpus=2 vram=10 est_min=120 exclusive=gpu",
             "j3|sleep 60   # gpus=1 vram=10 est_min=120 exclusive=host",
+            "j4|sleep 60   # gpus=1 vram=4 est_min=120",
         ]}, "pa")
         os.makedirs(q["state"])
-        todo = [{"project": "pa", "root": q["root"], "queue": "jobs/q.txt", "jobs": ["j1", "j2", "j3"], "deps": {}, "gang": {}, "held": None}]
+        todo = [{"project": "pa", "root": q["root"], "queue": "jobs/q.txt", "jobs": ["j1", "j2", "j3", "j4"], "deps": {}, "gang": {}, "held": None}]
         plan = {"t": now, "lanes": [{"kind": "queue", "project": "pa", "root": q["root"], "queue": "jobs/q.txt", "stuck": None, "stuck_dep": None,
                                      "jobs": [{"name": "j1", "t0": now, "t1": now + 10800, "run": True},
                                               {"name": "j2", "t0": now + 10800, "t1": now + 18000},
-                                              {"name": "j3", "t0": now + 18000, "t1": now + 25200}]}]}
+                                              {"name": "j3", "t0": now + 18000, "t1": now + 25200},
+                                              {"name": "j4", "t0": now + 25200, "t1": now + 32400}]}]}
         self.hosts.status("o", running=[{"root": q["root"], "queue": "jobs/q.txt", "name": "j1", "project": "pa"}], todo=todo, plan=plan)
-        with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-0:40000:40000,GPU-1:40000:40000", "LABMON_NO_NOTIFY": "1"}):
+        with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-0:40960:40960,GPU-1:40960:40960", "LABMON_NO_NOTIFY": "1"}):
             w.peer_t = 0
             w.tick([], True)
             st = json.loads(Path(w.p.status).read_text())
         o = next(x for x in st["offers"] if x["project"] == "pa")
         by_name = {j["name"]: j for j in o["jobs"]}
-        self.assertEqual(by_name["j3"]["ngpu"], 1)
-        self.assertEqual(by_name["j3"]["excl"], "host")
+        # 非独占共享卡小显存任务（4 GiB / 40 GiB 卡）：card_share 为 0.1 而非整卡 1.0
+        self.assertEqual(by_name["j4"]["ngpu"], 1)
+        self.assertAlmostEqual(by_name["j4"]["card_share"], 0.1, places=3)
+        if "j3" in by_name:
+            self.assertEqual(by_name["j3"]["ngpu"], 1)
+            self.assertEqual(by_name["j3"]["excl"], "host")
+            self.assertEqual(by_name["j3"]["card_share"], 2.0)
         if "j2" in by_name:
             self.assertEqual(by_name["j2"]["ngpu"], 2)
             self.assertEqual(by_name["j2"]["excl"], "gpu")
+            self.assertEqual(by_name["j2"]["card_share"], 2.0)
 
 
 class RoomSuggestTest(unittest.TestCase):

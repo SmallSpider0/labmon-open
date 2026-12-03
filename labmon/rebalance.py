@@ -395,7 +395,9 @@ def _host_cutoff(e: dict) -> float | None:
 
 
 def _plan_charge(best: dict, orig_o: dict, t: float, total_gpus: int) -> float:
-    """计算本次定案挪法的新增预计 GPU 卡·时（#545）：同机挪到已有清单不新增算力记 0；纯 CPU 任务（ngpu=0）记 0 卡·时。"""
+    """计算本次定案挪法的新增预计 GPU 卡·时（#545）：同机挪到已有清单不新增算力记 0；
+    优先读取 worker 按唯一实现 card_share() 透传的 card_share（非独占共享卡按显存占比折算），
+    仅对未升级老版本 worker 缺该字段时回退按 excl="host" / ngpu 计算。"""
     if best.get("local") and best.get("lane"):
         return 0.0
     k = len(best["jobs"])
@@ -409,7 +411,11 @@ def _plan_charge(best: dict, orig_o: dict, t: float, total_gpus: int) -> float:
         end_t = float(j["end"])
         dt = max(0.0, end_t - prev_t)
         prev_t = max(prev_t, end_t)
-        cards = max(1, total_gpus) if j.get("excl") == "host" else _job_ngpu(j)
+        cs = j.get("card_share")
+        if isinstance(cs, (int, float)) and not isinstance(cs, bool):
+            cards = max(0.0, float(cs))
+        else:
+            cards = max(1, total_gpus) if j.get("excl") == "host" else _job_ngpu(j)
         hours += (dt / 3600.0) * cards
     return hours
 
@@ -980,12 +986,13 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
         by_proj: dict[str, list[str]] = {}
         for dp, dn in sorted(affected):
             by_proj.setdefault(dp, []).append(dn)
+        up_proj = up["proj"]
+        rb_up = rebal.get(up_proj) or {}
+        rb_target = rb_up.get("target") if (rb_up.get("target") and not rb_up.get("local") and rb_up.get("target") != up["host"]) else None
+        avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, up_proj)]
+        if not rb_target and not avail:
+            continue
         for proj, ns in sorted(by_proj.items()):
-            rb = rebal.get(proj) or {}
-            rb_target = rb.get("target") if (rb.get("target") and not rb.get("local") and rb.get("target") != up["host"]) else None
-            avail = [(e, ic) for e, ic in free_cands if e["id"] != up["host"] and can_use(e, proj)]
-            if not rb_target and not avail:
-                continue
             if rb_target:
                 tgt_pool = pool_target.get(str(rb_target))
                 if tgt_pool:
