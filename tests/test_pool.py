@@ -2149,18 +2149,32 @@ class PoolMemberWeightsTest(Base):
         ]}]}}
         self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0)[0], t + 600)
         self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0)[0], t + 3600)
-        # 5) 混跑纯 CPU 短任务（gpus=[]）+ GPU 长任务：缺 GPU 卡时纯 CPU 短任务不算释放 GPU；纯 CPU 待落机清单则按最早在跑结束算
+        # 5) 混跑纯 CPU 短任务（gpus=[]）+ GPU 长任务：缺 GPU 卡时纯 CPU 短任务不算释放 GPU；
+        #    纯 CPU 待落机项（need_ngpu=0）或不缺 GPU 卡（free_cards >= need_ngpu，如被内存/CPU 阻塞）时，
+        #    保守返回 (None, None) 回退整机 load.until，避免被 1 分钟小任务误导落到大内存长任务所在机
         st_mix = {"plan": {"lanes": [
             {"project": "proj-b", "root": "/r", "queue": "qc.txt", "jobs": [
-                {"name": "cpu_short", "t1": t + 300, "run": True, "gpus": []},
+                {"name": "cpu_short", "t1": t + 60, "run": True, "gpus": []},
                 {"name": "cpu_q", "t1": t + 50000, "gpus": []},
             ]},
             {"project": "proj-b", "root": "/r", "queue": "qg.txt", "jobs": [
-                {"name": "gpu_long", "t1": t + 10800, "run": True, "gpus": [0]},
+                {"name": "gpu_long", "t1": t + 36000, "run": True, "gpus": [0]},
             ]},
         ]}}
-        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0), (t + 10800, 1))
-        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=0, free_cards=0), (t + 300, 2))
+        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0), (t + 36000, 1))
+        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=0, free_cards=0), (None, None))
+        self.assertEqual(P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=1), (None, None))
+        # 验证非缺卡大内存阻塞场景下 _rank_busy 比较：A（1m 小任务 + 10h 大内存任务）回退 until=10h，B（1h 任务）回退 until=1h → 选 B
+        eu_a, aq_a = P._eff_busy_load(st_mix, "proj-a", t, set(), pol, use, tot, need_ngpu=0, free_cards=1)
+        eu_b, aq_b = P._eff_busy_load({"plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "qb.txt",
+                                                           "jobs": [{"name": "big_1h", "t1": t + 3600, "run": True, "gpus": []}]}]}},
+                                      "proj-a", t, set(), pol, use, tot, need_ngpu=0, free_cards=1)
+        info_a = {"load": {"running": 2, "queued": 0, "until": t + 36000}, "free_cards": 1}
+        info_b = {"load": {"running": 1, "queued": 0, "until": t + 3600}, "free_cards": 1}
+        self.assertLess(
+            P._rank_busy("node-b", info_b, t=t, eff_until=eu_b, eff_ahead=aq_b),
+            P._rank_busy("node-a", info_a, t=t, eff_until=eu_a, eff_ahead=aq_a),
+        )
         # 6) 同卡并发多条任务：卡 0 上跑两项（t+600 与 t+7200），卡 1 上跑一项（t+3600）
         #    要 1 张卡最早等卡 1（t+3600），绝不是卡 0 的短任务（t+600）；要 2 张卡需等卡 0 两条都完（t+7200）
         st_coloc = {"plan": {"lanes": [
