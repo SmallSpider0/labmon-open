@@ -1078,14 +1078,14 @@ module.exports = function register(ctx) {
           ],
         },
         running: [
-          {project: "proj-a", name: "alpha_s0", gpus: ["GPU-SH-0"], hold: false, t0: NOW - 1200, est_min: 60, use: {cores: 8.0, vram: 16384}},
-          {project: "proj-b", name: "beta_s0", gpus: ["GPU-SH-0"], hold: false, t0: NOW - 900, est_min: 45, use: {cores: 3.0, vram: 24576}},
+          {project: "proj-a", name: "train", gpus: ["GPU-SH-0"], pid: 101, hold: false, t0: NOW - 1200, est_min: 60, use: {cores: 8.0, vram: 16384}},
+          {project: "proj-b", name: "train", gpus: ["GPU-SH-0"], pid: 102, hold: false, t0: NOW - 900, est_min: 45, use: {cores: 3.0, vram: 24576}},
           {other: true, project: null, name: null, gpus: ["GPU-SH-0"], hold: false, t0: NOW - 600, use: {cores: 3.0, vram: 20480}},
         ],
         external: [],
         gpu_procs: [
-          {uuid: "GPU-SH-0", owner: "job", project: "proj-a", job: "alpha_s0", mb: 16384, pid: 101},
-          {uuid: "GPU-SH-0", owner: "job", project: "proj-b", job: "beta_s0", mb: 24576, pid: 102},
+          {uuid: "GPU-SH-0", owner: "job", project: "proj-a", job: "train", mb: 16384, pid: 101},
+          {uuid: "GPU-SH-0", owner: "job", project: "proj-b", job: "train", mb: 24576, pid: 102},
           {uuid: "GPU-SH-0", owner: "other_job", mb: 20480},
           {uuid: "GPU-SH-0", owner: "other", mb: 4096},
           {uuid: "GPU-SH-1", owner: "keepalive", mb: 1024},
@@ -1162,7 +1162,21 @@ module.exports = function register(ctx) {
     has(hUser, 'class="prc-projs"', "普通成员机架卡应仅展示本人项目摘要");
     ok(!hUser.includes("proj-b") && !hUser.includes("beta_s0") && !hUser.includes("Bob"), "普通成员页面与悬停绝不得泄露他人项目名、任务名或归属人");
 
-    // 3. 缺少 D.hosts 主机详情（仅 p.hosts 摘要）的优雅降级：使用 h.util 与 h.vram_used_mb / h.vram_total_mb
+    // 3. 老版本 worker（gpu_procs 无 project 字段、仅含同名 job="train" 且子进程 pid 不等于任务根 pid）兼容回归：不得把两项目全算给第一个项目
+    const SL = JSON.parse(JSON.stringify(S));
+    SL.hosts[0].status.gpu_procs = SL.hosts[0].status.gpu_procs.map(p => {
+      const q = {...p};
+      delete q.project;
+      if (q.pid) q.pid += 9000;
+      return q;
+    });
+    const L = accCtx(SL, ADMIN_ME);
+    const hLegacy = page(L, "#/pool");
+    clean(hLegacy, "#548 老 worker 同名跨项目显存分摊兼容");
+    has(hLegacy, "16.0</b><span class=\"mut\"> GiB</span>", "老 worker 无 project 时同名任务应按 use.vram 准确分摊 proj-a 16.0 GiB");
+    has(hLegacy, "24.0</b><span class=\"mut\"> GiB</span>", "老 worker 无 project 时同名任务应按 use.vram 准确分摊 proj-b 24.0 GiB");
+
+    // 4. 缺少 D.hosts 主机详情（仅 p.hosts 摘要）的优雅降级：使用 h.util 与 h.vram_used_mb / h.vram_total_mb
     const SF = JSON.parse(JSON.stringify(SU));
     SF.hosts = [];
     const F = accCtx(SF, {...OWNER_ME, admin: false, own: ["proj-a"], pools: ["pool"], pool_member: true});

@@ -2209,6 +2209,48 @@ class PoolMemberWeightsTest(Base):
         # 9) 无 plan 时返回 (None, None)，_rank_busy 自动回退整机 load.until
         self.assertEqual(P._eff_busy_load({}, "proj-a", t, set(), pol, use, tot), (None, None))
 
+    def test_gpu_owners_project_and_clean_host_same_name_jobs(self):
+        """#548 Codex P1 回归：真实上游 gpu_owners() 透传 project 区分同卡多项目同名任务，且 _clean_host 对非本人任务严格脱敏。"""
+        from labmon.worker import keepalive as WK
+        from labmon import users as U
+
+        apps = [
+            (9001, 16384, "GPU-0"),
+            (9002, 24576, "GPU-0"),
+            (9003, 20480, "GPU-0"),
+        ]
+        procs = {
+            101: {"hpid": 9001, "comm": "python"},
+            102: {"hpid": 9002, "comm": "python"},
+            103: {"hpid": 9003, "comm": "python"},
+        }
+        j_a = {"project": "proj-a", "name": "train", "gpus": ["GPU-0"], "pid": 101}
+        j_b = {"project": "proj-b", "name": "train", "gpus": ["GPU-0"], "pid": 102}
+        j_s = {"project": "proj-secret", "name": "train", "gpus": ["GPU-0"], "pid": 103}
+        gp_raw = WK.gpu_owners(apps, procs, {101: j_a, 102: j_b, 103: j_s})
+        gp_pub = [{k: v for k, v in g.items() if k != "_j"} for g in gp_raw]
+
+        # 上游 gpu_owners() 必须准确携带每个进程的真实 project 归属
+        self.assertEqual([(g["pid"], g["project"], g["job"], g["mb"]) for g in gp_pub], [
+            (101, "proj-a", "train", 16384),
+            (102, "proj-b", "train", 24576),
+            (103, "proj-secret", "train", 20480),
+        ])
+
+        # 经 users._clean_host 投影后：普通成员仅见 proj-a 的 project/job，其余同名任务一律脱敏为 other_job（零泄露）
+        host = {
+            "id": "h1", "label": "h1", "worker_up": True,
+            "status": {"running": [j_a, j_b, j_s], "gpu_procs": gp_pub},
+        }
+        cleaned = U._clean_host(host, {"proj-a"})
+        cgp = cleaned["status"]["gpu_procs"]
+        self.assertEqual(len(cgp), 3)
+        self.assertEqual(cgp[0]["owner"], "job")
+        self.assertEqual(cgp[0]["project"], "proj-a")
+        self.assertEqual(cgp[0]["mb"], 16384)
+        for item, exp_mb in ((cgp[1], 24576), (cgp[2], 20480)):
+            self.assertEqual(item, {"uuid": "GPU-0", "mb": exp_mb, "owner": "other_job"})
+
 
 if __name__ == "__main__":
     unittest.main()

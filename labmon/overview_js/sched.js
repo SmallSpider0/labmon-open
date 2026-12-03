@@ -395,10 +395,43 @@ function poolVramState(h, eh) {
           cardOther += mb;
           continue;
         }
-        const pid = p.project || cardRuns.find(j => !isOtherJob(j) && j.name === p.job)?.project
-          || running.find(j => !isOtherJob(j) && j.name === p.job)?.project || null;
-        if (pid && visibleProject(pid)) cardProj.set(pid, (cardProj.get(pid) || 0) + mb);
-        else cardOther += mb;
+        if (p.project) {
+          if (visibleProject(p.project)) cardProj.set(p.project, (cardProj.get(p.project) || 0) + mb);
+          else cardOther += mb;
+          continue;
+        }
+        // 兼容老版本 worker 未下发 gpu_procs[].project：优先按 pid 精确匹配；同名跨项目歧义时按各同名任务 use.vram（缺省均分）分摊，避免全算给第一个项目
+        const pidHit = p.pid != null ? (cardRuns.find(j => !isOtherJob(j) && j.pid === p.pid) || running.find(j => !isOtherJob(j) && j.pid === p.pid)) : null;
+        if (pidHit) {
+          if (visibleProject(pidHit.project)) cardProj.set(pidHit.project, (cardProj.get(pidHit.project) || 0) + mb);
+          else cardOther += mb;
+          continue;
+        }
+        const byName = cardRuns.filter(j => !isOtherJob(j) && j.name === p.job);
+        const cands = byName.length ? byName : running.filter(j => !isOtherJob(j) && j.name === p.job);
+        const uniqPids = [...new Set(cands.map(j => j.project).filter(Boolean))];
+        if (uniqPids.length === 1) {
+          const pid = uniqPids[0];
+          if (visibleProject(pid)) cardProj.set(pid, (cardProj.get(pid) || 0) + mb);
+          else cardOther += mb;
+        } else if (uniqPids.length > 1) {
+          const weights = cands.map(j => {
+            const ng = Math.max(1, (j.gpus || []).length);
+            const raw = Number(j.use?.vram || 0) / ng;
+            return Number.isFinite(raw) && raw > 0 ? raw : 0;
+          });
+          const hasVram = weights.some(x => x > 0);
+          const ws = hasVram ? weights : cands.map(() => 1);
+          const wSum = ws.reduce((a, x) => a + x, 0);
+          cands.forEach((j, idx) => {
+            const share = wSum > 0 ? mb * ws[idx] / wSum : 0;
+            if (!(share > 0)) return;
+            if (visibleProject(j.project)) cardProj.set(j.project, (cardProj.get(j.project) || 0) + share);
+            else cardOther += share;
+          });
+        } else {
+          cardOther += mb;
+        }
       }
     } else if (cardRuns.length) {
       // gpu_procs 缺失或未采到任务进程时，按各任务实测 use.vram（多卡按卡数均分；缺省均分）分摊扣除外部/保活后的已用显存
