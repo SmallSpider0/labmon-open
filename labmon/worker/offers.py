@@ -190,8 +190,11 @@ class OffersMixin:
                     o.update(got)
                     break
                 c = cands[k - 1]
-                o["jobs"].append(dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
-                                      dep=self.dep_waiting(p, c["h"])))
+                item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
+                            dep=self.dep_waiting(p, c["h"]), ngpu=c["h"]["ngpu"])
+                if c["h"].get("excl"):
+                    item["excl"] = c["h"]["excl"]
+                o["jobs"].append(item)
                 src[(c["host"], c["root"], c["queue"])] = c["rest"]
                 if self.moved_past(got[0], list(src.values())):
                     break
@@ -304,8 +307,12 @@ class OffersMixin:
                 o.update(got)
                 return
             c = cands[k - 1]
-            o["jobs"].append(dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
-                                  dep=self.dep_waiting(p, c["h"]), rest=got[2].get((c["root"], c["queue"]), round(now))))
+            item = dict({x: v for x, v in c.items() if x not in ("h", "i", "lane")}, end=got[0], own=got[1],
+                        dep=self.dep_waiting(p, c["h"]), rest=got[2].get((c["root"], c["queue"]), round(now)),
+                        ngpu=c["h"]["ngpu"])
+            if c["h"].get("excl"):
+                item["excl"] = c["h"]["excl"]
+            o["jobs"].append(item)
             if self.moved_past(got[0], [got[1]]):
                 return
 

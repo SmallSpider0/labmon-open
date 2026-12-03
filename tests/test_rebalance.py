@@ -23,6 +23,8 @@ def _offer(
     local: bool = False,
     queue: str = "q.txt",
     root: str = "/proj",
+    ngpu: int | None = None,
+    excl: str | None = None,
 ) -> dict:
     """构造一项 worker offer：原清单排到 NOW + src_end_h*H，每行耗时 step_h*H，挪前 k 行到目标机后在 free_h + k*step_h 完成。"""
     jobs = []
@@ -31,7 +33,7 @@ def _offer(
         rest = NOW + (src_end_h - k * step_h) * H
         end = NOW + (free_h + k * step_h) * H
         own = NOW + free_h * H
-        jobs.append({
+        item = {
             "host": src_host,
             "root": root,
             "queue": queue,
@@ -41,7 +43,12 @@ def _offer(
             "end": end,
             "own": own,
             "dep": False,
-        })
+        }
+        if ngpu is not None:
+            item["ngpu"] = ngpu
+        if excl is not None:
+            item["excl"] = excl
+        jobs.append(item)
     return {
         "project": proj,
         "lane": lane,
@@ -377,31 +384,31 @@ class GlobalRebalanceTest(unittest.TestCase):
         self.assertEqual(out["pa"]["target"], "t1")
 
     def test_reverse_direction_suppressed_within_cooldown(self):
-        """#297：A→B 发出后 30 分钟内（含中间有一轮无建议）抑制反向 B→A，超过 REV_COOL_S 后恢复。"""
+        """#297/#545：A→B 发出后 30 分钟内（含中间有一轮无建议）抑制反向 B→A，超过 REV_COOL_S 后恢复。"""
         hb = _host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=3, idle=True)])
         out1 = RB.suggest([hb], None, NOW)
         self.assertEqual(out1["pa"]["target"], "B")
-        self.assertEqual(out1["pa"]["dir"], {"src": ["A"], "dst": "B", "t": NOW})
+        self.assertEqual(out1["pa"]["dirs"], [{"src": ["A"], "dst": "B", "t": NOW}])
 
-        # 中间一轮风平浪静无建议：dir 仍延续保留，且不含 key/text/why
+        # 中间一轮风平浪静无建议：dirs 仍延续保留，且不含 key/text/why
         out_quiet = RB.suggest([_host("A", []), _host("B", [])], out1, NOW + 300)
         self.assertNotIn("key", out_quiet.get("pa", {}))
-        self.assertEqual(out_quiet["pa"]["dir"]["dst"], "B")
+        self.assertEqual(out_quiet["pa"]["dirs"][0]["dst"], "B")
 
-        # 10 分钟后出现反向 B→A：被抑制（无 key/text），dir 仍保留
+        # 10 分钟后出现反向 B→A：被抑制（无 key/text），dirs 仍保留
         ha = _host("A", [_offer("pa", "B", src_end_h=10, step_h=2, n=3, idle=True)])
         out2 = RB.suggest([ha], out_quiet, NOW + 600)
         self.assertNotIn("key", out2.get("pa", {}))
         self.assertNotIn("text", out2.get("pa", {}))
-        self.assertEqual(out2["pa"]["dir"]["dst"], "B")
+        self.assertEqual(out2["pa"]["dirs"][0]["dst"], "B")
 
         # 超过 REV_COOL_S（30 分钟）后反向 B→A 正常放行
         out3 = RB.suggest([ha], out2, NOW + RB.REV_COOL_S)
         self.assertEqual(out3["pa"]["target"], "A")
-        self.assertEqual(out3["pa"]["dir"], {"src": ["B"], "dst": "A", "t": NOW + RB.REV_COOL_S})
+        self.assertEqual(out3["pa"]["dirs"], [{"src": ["B"], "dst": "A", "t": NOW + RB.REV_COOL_S}])
 
     def test_reverse_cooldown_allows_non_reverse_local_and_borrow_cut(self):
-        """#297：冷却期内非反向（A→C）、同机挪法（local=True）及 borrow_cut 紧急抢救均不受抑制。"""
+        """#297/#545：冷却期内非反向（A→C）、同机挪法（local=True）及 borrow_cut 紧急抢救均不受抑制。"""
         hb = _host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=3, idle=True)])
         out1 = RB.suggest([hb], None, NOW)
         self.assertEqual(out1["pa"]["target"], "B")
@@ -411,7 +418,7 @@ class GlobalRebalanceTest(unittest.TestCase):
         out_c = RB.suggest([hc], out1, NOW + 300)
         self.assertEqual(out_c["pa"]["target"], "C")
 
-        # 同机挪法：B 上同机多开不受跨主机反向冷却影响，且透传原 dir
+        # 同机挪法：B 上同机多开不受跨主机反向冷却影响，且透传原 dirs
         hb_local = _host(
             "B",
             [_offer("pa", "B", src_end_h=10, step_h=2, n=3, local=True)],
@@ -420,7 +427,7 @@ class GlobalRebalanceTest(unittest.TestCase):
         out_loc = RB.suggest([hb_local], out1, NOW + 300)
         self.assertEqual(out_loc["pa"]["target"], "B")
         self.assertTrue(out_loc["pa"]["local"])
-        self.assertEqual(out_loc["pa"]["dir"]["dst"], "B")
+        self.assertEqual(out_loc["pa"]["dirs"][0]["dst"], "B")
 
         # borrow_cut 紧急抢救：B 马上要还卡，允许立即反向 B→A
         hb_late = _host(
@@ -1168,6 +1175,268 @@ class PoolToExternalRebalanceTest(unittest.TestCase):
                 PL.tick(board_hosts, regs, sw, now, lan_ok=True, use_ssh=True, pool_map=pm, fcfg={},
                         move_fn=lambda to, it, pid, rsn: moves.append(to), fit_fn=fit_busy)
             self.assertEqual(moves, ["node-2"])
+
+
+class RebalanceBoundary545Test(unittest.TestCase):
+    """Issue #545：多用户算力池仲裁虚拟用量累加、多卡扣槽与 cutoff、机主优先位、compute_scope、:est 滞回、3 机环路冷却。"""
+
+    def test_virtual_usage_accumulation_and_cold_start_weight(self):
+        """#545-1：冷启动 use=0 时高权重用户先拿第 1 台空机，累加虚拟卡·时后第 2 台自动让给其他用户，第 3 台再按 2:1 权重回到高权重用户。"""
+        # alice（权重 2）有 pa1/pa2，bob（权重 1）有 pb1；初始 use 全为 0，三台单卡空机 t1/t2/t3
+        sw = {
+            "owner": {"pa1": "alice", "pa2": "alice", "pb1": "bob"},
+            "person_weight": {"alice": 2.0, "bob": 1.0},
+            "weight": {},
+            "focus": {},
+        }
+        # 每台空机均可承接 pa1/pa2/pb1，每个项目挪 1 行耗时 3h（3 卡·时），原处 6h 完工：
+        # 平移 3h 后 end=6h 无收益会退让，因此每台单卡空机只能被 1 个项目抢到
+        def make_t(hid):
+            return _host(
+                hid,
+                [
+                    _offer("pa1", "o1", src_end_h=6, step_h=3, n=1, idle=True),
+                    _offer("pa2", "o2", src_end_h=6, step_h=3, n=1, idle=True),
+                    _offer("pb1", "o3", src_end_h=6, step_h=3, n=1, idle=True),
+                ],
+                ngpus=1,
+                share={"use": {}, "weight": {}},
+            )
+
+        # 2 台空机：alice 拿 1 台、bob 拿 1 台，单人多项目不再垄断 2 台空机
+        out2 = RB.suggest([make_t("t1"), make_t("t2")], None, NOW, sw=sw)
+        alice_t = [out2[p]["target"] for p in ("pa1", "pa2") if p in out2 and out2[p].get("target")]
+        self.assertEqual(len(alice_t), 1)
+        self.assertIn("pb1", out2)
+        self.assertIsNotNone(out2["pb1"].get("target"))
+        self.assertNotEqual(out2["pb1"]["target"], alice_t[0])
+
+        # 3 台空机：第 1 台给 alice（冷启动高权重），第 2 台给 bob（use=0 < 3/2=1.5），第 3 台 bob 变 3/1=3 > alice 3/2=1.5 回到 alice
+        out3 = RB.suggest([make_t("t1"), make_t("t2"), make_t("t3")], None, NOW, sw=sw)
+        self.assertEqual(len({out3["pa1"]["target"], out3["pa2"]["target"], out3["pb1"]["target"]}), 3)
+
+    def test_reserve_target_by_ngpu_and_excl_host_with_cutoff_recheck(self):
+        """#545-2：按实际 ngpu / excl=host 扣减槽位，且平移后超过目标机 deadline cutoff 时截断不再输出。"""
+        # 场景 A：4 卡空机，高优 pb 挪入 4 卡任务（耗时 3h），扣满 4 槽；低优 pa（1 卡，耗时 2h）平移 3h 后仍满足 10h→5h 但超 4h cutoff 被截断
+        t_cut = _host(
+            "t_cut",
+            [
+                _offer("pb", "o1", src_end_h=10, step_h=3, n=1, ngpu=4),
+                _offer("pa", "o2", src_end_h=10, step_h=2, n=1, ngpu=1),
+            ],
+            ngpus=4,
+            overrides=[{"kind": "deadline", "target": "borrow", "at": NOW + 4 * H}],
+            share={"use": {"pb": 1.0, "pa": 10.0}, "weight": {}},
+        )
+        out_cut = RB.suggest([t_cut], None, NOW)
+        self.assertEqual(out_cut["pb"]["target"], "t_cut")
+        # 若只扣 1 槽，pa 会以 shift=0 拿到 t_cut；按 4 卡扣满后 pa 平移 3h 变 5h > 4h cutoff，必须被拦
+        self.assertNotIn("pa", out_cut)
+
+        # 场景 B：整机独占 excl="host"（即使 ngpu=1）同样扣满 4 槽
+        t_excl = _host(
+            "t_excl",
+            [
+                _offer("pb", "o1", src_end_h=10, step_h=3, n=1, ngpu=1, excl="host"),
+                _offer("pa", "o2", src_end_h=10, step_h=2, n=1, ngpu=1),
+            ],
+            ngpus=4,
+            overrides=[{"kind": "deadline", "target": "lease", "at": NOW + 4 * H}],
+            share={"use": {"pb": 1.0, "pa": 10.0}, "weight": {}},
+        )
+        out_excl = RB.suggest([t_excl], None, NOW)
+        self.assertEqual(out_excl["pb"]["target"], "t_excl")
+        self.assertNotIn("pa", out_excl)
+
+        # 场景 C：4 卡空机，高优 pb 占 2 卡（耗时 3h），剩余 2 卡：2 卡任务 pa2 无需平移仍 2h 完工，3 卡任务 pa3 须平移 3h 后超 4h cutoff 被截断
+        t_mix = _host(
+            "t_mix",
+            [
+                _offer("pb", "o1", src_end_h=10, step_h=3, n=1, ngpu=2),
+                _offer("pa2", "o2", src_end_h=10, step_h=2, n=1, ngpu=2),
+                _offer("pa3", "o3", src_end_h=10, step_h=2, n=1, ngpu=3),
+            ],
+            ngpus=4,
+            overrides=[{"kind": "deadline", "target": "borrow", "at": NOW + 4 * H}],
+            share={"use": {"pb": 1.0, "pa2": 5.0, "pa3": 10.0}, "weight": {}},
+        )
+        out_mix = RB.suggest([t_mix], None, NOW)
+        self.assertEqual(out_mix["pb"]["target"], "t_mix")
+        self.assertEqual(out_mix["pa2"]["target"], "t_mix")
+        self.assertEqual(out_mix["pa2"]["to"], NOW + 8 * H)  # 原 10h 挪走 2h，本机 2h 完工，整批 8h
+        self.assertNotIn("pa3", out_mix)
+
+    def test_owner_projects_priority_on_shared_personal_host(self):
+        """#545-3：共享个人独立机经真实 overview._host_owner_projects 补传 owner_projects，机主项目虽历史用量远高仍优先赢得该机。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import fleetboot as FB, projects as PJ, users as U
+
+        # 1) 真实上游集成：临时状态目录写入 users、hosts.toml 共享个人独立机与已登记项目 owner
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_toml = d / "hosts.toml"
+            hosts_toml.write_text(
+                '[[hosts]]\nid = "pc-alice"\nssh = "alice@192.0.2.31"\nowner = "alice"\nusers = ["alice", "bob"]\nstandalone = true\n'
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(hosts_toml)}), \
+                 mock.patch("labmon.lease.primary", return_value=True):
+                for p in ("ADMIN", "ALICE", "BOB"):
+                    FB.set_person(p, create=True, roster_only=True)
+                U.add("admin", "admin", "test", person="ADMIN")
+                U.add("alice", "user", "test", person="ALICE")
+                U.add("bob", "user", "test", person="BOB")
+                PJ.put_config("pa", 'id = "pa"\ntitle = "A"\n', owner="alice", ops=True)
+                PJ.put_config("pb", 'id = "pb"\ntitle = "B"\n', owner="bob", ops=True)
+                from labmon import config as CF
+                scope_hosts = CF.active_hosts()
+                pc = _host(
+                    "pc-alice",
+                    [
+                        _offer("pa", "o1", src_end_h=10, step_h=3, n=1, idle=True),
+                        _offer("pb", "o2", src_end_h=10, step_h=3, n=1, idle=True),
+                    ],
+                    ngpus=1,
+                    # 机主 pa 历史用量 50 卡·时远高于被共享成员 pb（0 卡·时）
+                    share={"use": {"pa": 50.0, "pb": 0.0}, "weight": {}},
+                )
+                sw = {"owner": {"pa": "alice", "pb": "bob"}, "weight": {}, "focus": {}}
+                out = RB.suggest([pc], None, NOW, sw=sw, scope_hosts=scope_hosts, pool_map={})
+            self.assertEqual(out["pa"]["target"], "pc-alice")
+            # 单卡机被机主 pa 占掉 3h 后，pa 拿到优先权（end=NOW+3h），pb 只能排在其后（end>=NOW+6h）
+            self.assertEqual(out["pa"]["jobs"][0]["end"], NOW + 3 * H)
+            if "pb" in out:
+                self.assertGreaterEqual(out["pb"]["jobs"][0]["end"], NOW + 6 * H)
+
+        # 2) 回退读取 status.share.owner_projects（离线夹具或旧调用方未传完整配置）
+        pc_fb = _host(
+            "pc-fb",
+            [
+                _offer("pa", "o1", src_end_h=10, step_h=3, n=1, idle=True),
+                _offer("pb", "o2", src_end_h=10, step_h=3, n=1, idle=True),
+            ],
+            ngpus=1,
+            share={"use": {"pa": 50.0, "pb": 0.0}, "weight": {}, "owner_projects": ["pa"]},
+        )
+        out_fb = RB.suggest([pc_fb], None, NOW, sw={"owner": {"pa": "alice", "pb": "bob"}}, scope_hosts=[], pool_map={})
+        self.assertEqual(out_fb["pa"]["target"], "pc-fb")
+        self.assertEqual(out_fb["pa"]["jobs"][0]["end"], NOW + 3 * H)
+
+    def test_dep_chain_wakes_respects_compute_scope(self):
+        """#545-4：dep_chain_wakes 经真实 projects.compute_scope 过滤 avail，绝不将项目无权使用的公共机或其它算力池推荐进 dep_blocked: 告警。"""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from labmon import projects as PJ
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            hosts_toml = d / "hosts.toml"
+            wh = str(d / "home")
+            hosts_toml.write_text(
+                f'[pools.p1]\nhosts = ["srv-p1", "srv-p1b"]\nexclusive = true\n'
+                f'[pools.p2]\nhosts = ["srv-p2"]\nexclusive = true\n'
+                f'[[hosts]]\nid = "srv-p1"\nssh = "root@192.0.2.21"\nworker_home = "{wh}"\n'
+                f'[[hosts]]\nid = "srv-p1b"\nssh = "root@192.0.2.22"\nworker_home = "{wh}"\n'
+                f'[[hosts]]\nid = "srv-p2"\nssh = "root@192.0.2.23"\nworker_home = "{wh}"\n'
+                f'[[hosts]]\nid = "srv-pub"\nssh = "root@192.0.2.24"\nworker_home = "{wh}"\n'
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(d), "LABMON_HOSTS": str(hosts_toml)}):
+                # 项目 proj-x 仅授权使用 pool:p1（含 srv-p1），无权使用 srv-pub 与 pool:p2 的 srv-p2
+                PJ.put_config("proj-x", 'id = "proj-x"\ntitle = "X"\n', ops=True)
+                PJ.set_compute("proj-x", ["pool:p1"], by="admin")
+                pm = {
+                    "p1": {"id": "p1", "host_id": "pool:p1", "label": "P1", "hosts": ["srv-p1"], "active_hosts": ["srv-p1"], "exclusive": True},
+                    "p2": {"id": "p2", "host_id": "pool:p2", "label": "P2", "hosts": ["srv-p2"], "active_hosts": ["srv-p2"], "exclusive": True},
+                }
+                scope_hosts = [{"id": "srv-p1"}, {"id": "srv-p2"}, {"id": "srv-pub"}]
+                # 上游任务 up1 滞留在掉线的 srv-p1，下游任务 dn1 依赖 up1；集群里仅 srv-pub 与 srv-p2 空闲（但 proj-x 均无权使用）
+                h_down = {
+                    "id": "srv-p1", "label": "srv-p1", "worker_up": False, "health": {"state": "down"},
+                    "status": {"todo": [{"project": "proj-x", "root": "/proj", "queue": "q1.txt", "jobs": ["up1"], "deps": {}}]},
+                }
+                h_wait = {
+                    "id": "srv-wait", "label": "srv-wait", "worker_up": True, "pool_id": "p1",
+                    "status": {
+                        "info": {"gpus": [{"i": 0, "uuid": "G0"}]},
+                        "running": [{"name": "busy", "gpus": ["G0"]}],
+                        "todo": [{"project": "proj-x", "root": "/proj", "queue": "q2.txt", "jobs": ["dn1"], "deps": {"dn1": [["proj-x", "up1"]]}}],
+                    },
+                }
+                h_pub = {
+                    "id": "srv-pub", "label": "srv-pub", "worker_up": True,
+                    "status": {"info": {"gpus": [{"i": 0, "uuid": "G1"}]}, "running": [], "todo": []},
+                }
+                h_p2 = {
+                    "id": "srv-p2", "label": "srv-p2", "worker_up": True, "pool_id": "p2", "pool_exclusive": True,
+                    "status": {"info": {"gpus": [{"i": 0, "uuid": "G2"}]}, "running": [], "todo": []},
+                }
+                wakes_denied = RB.dep_chain_wakes([h_down, h_wait, h_pub, h_p2], {}, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(wakes_denied, [])
+
+                # 若 pool:p1 内新增另一台有权空闲机 srv-p1b，则仅推荐 pool:p1（srv-p1b），不出现 srv-pub / srv-p2
+                pm["p1"]["hosts"].append("srv-p1b")
+                pm["p1"]["active_hosts"].append("srv-p1b")
+                scope_hosts.append({"id": "srv-p1b"})
+                h_p1b = {
+                    "id": "srv-p1b", "label": "srv-p1b", "worker_up": True, "pool_id": "p1", "pool_exclusive": True,
+                    "status": {"info": {"gpus": [{"i": 0, "uuid": "G3"}]}, "running": [], "todo": []},
+                }
+                wakes_ok = RB.dep_chain_wakes([h_down, h_wait, h_pub, h_p2, h_p1b], {}, NOW, scope_hosts=scope_hosts, pool_map=pm)
+                self.assertEqual(len(wakes_ok), 1)
+                self.assertIn("srv-p1b", wakes_ok[0]["msg"])
+                self.assertNotIn("srv-pub", wakes_ok[0]["msg"])
+                self.assertNotIn("srv-p2", wakes_ok[0]["msg"])
+
+    def test_est_alert_does_not_trigger_half_hysteresis(self):
+        """#545-5：上一轮为 :est 缺估时告警时，补齐估时首轮不启用 0.5 倍滞回门槛。"""
+        # 原完工 10h，need = 1h；挪 1 行提前 0.7h（在 0.5h 与 1.0h 之间）：正常不触发，仅真实建议滞回时才触发
+        h = _host("t1", [_offer("pa", "o1", src_end_h=10, step_h=0.7, n=1)])
+        prev_est = {"pa": {"key": "rebalance:pa:est", "est": True, "text": "没有估时", "why": [], "from": NOW + 10 * H}}
+        out_after_est = RB.suggest([h], prev_est, NOW)
+        self.assertNotIn("pa", out_after_est)
+
+        # 对照：上一轮是真实挪法建议（无 est）时，0.7h >= 0.5h 触发滞回保持
+        prev_real = {"pa": {"key": "rebalance:pa:t1:o1/q.txt/pa_j1", "target": "t1", "local": False}}
+        out_after_real = RB.suggest([h], prev_real, NOW)
+        self.assertEqual(out_after_real["pa"]["target"], "t1")
+
+    def test_three_host_cycle_cooldown_and_legacy_dir_compat(self):
+        """#545-6：A→B→C 保留多条冷却方向，抑制 30 分钟内 B→A 与 C→A 环路，放行不成环 C→D，并兼容读取旧 snapshot.json 单条 dir。"""
+        # t=0: A → B
+        out1 = RB.suggest([_host("B", [_offer("pa", "A", src_end_h=10, step_h=2, n=2, idle=True)])], None, NOW)
+        self.assertEqual(out1["pa"]["target"], "B")
+        # t=300: B → C（允许，且 dirs 同时保留 A→B 与 B→C）
+        out2 = RB.suggest([_host("C", [_offer("pa", "B", src_end_h=10, step_h=2, n=2, idle=True)])], out1, NOW + 300)
+        self.assertEqual(out2["pa"]["target"], "C")
+        self.assertEqual(len(out2["pa"]["dirs"]), 2)
+
+        # t=600: B → A 被抑制（旧 A→B 未被 B→C 覆盖）
+        out_ba = RB.suggest([_host("A", [_offer("pa", "B", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + 600)
+        self.assertNotIn("key", out_ba.get("pa", {}))
+
+        # t=600: C → A 构成 3 机环路 A→B→C→A，同样被抑制
+        out_ca = RB.suggest([_host("A", [_offer("pa", "C", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + 600)
+        self.assertNotIn("key", out_ca.get("pa", {}))
+
+        # t=600: C → D 不成环，正常放行
+        out_cd = RB.suggest([_host("D", [_offer("pa", "C", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + 600)
+        self.assertEqual(out_cd["pa"]["target"], "D")
+
+        # 超过 REV_COOL_S（A→B 在 NOW+1800 过期，B→C 仍在冷却）：C→A 不再成环放行，B→C 反向 C→B 仍被抑制
+        out_ca_exp = RB.suggest([_host("A", [_offer("pa", "C", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + RB.REV_COOL_S)
+        self.assertEqual(out_ca_exp["pa"]["target"], "A")
+        out_cb_still = RB.suggest([_host("B", [_offer("pa", "C", src_end_h=10, step_h=2, n=2, idle=True)])], out2, NOW + RB.REV_COOL_S)
+        self.assertNotIn("key", out_cb_still.get("pa", {}))
+
+        # 兼容旧 snapshot.json 的单条 dir 字段：抑制 B→A 并平滑迁出 dirs
+        legacy_prev = {"pa": {"dir": {"src": ["A"], "dst": "B", "t": NOW}}}
+        out_leg = RB.suggest([_host("A", [_offer("pa", "B", src_end_h=10, step_h=2, n=2, idle=True)])], legacy_prev, NOW + 600)
+        self.assertNotIn("key", out_leg.get("pa", {}))
+        self.assertEqual(out_leg["pa"]["dirs"], [{"src": ["A"], "dst": "B", "t": NOW}])
 
 
 if __name__ == "__main__":
