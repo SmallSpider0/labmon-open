@@ -24,7 +24,7 @@ from . import workerctl as W
 from .records import tell
 from .renew import MARGIN_S
 from .state import load_json, save_json, snapshot, state_dir
-from .worker.pure import POOL, is_pool_id, other_load, other_load_text, person_use, pool_host_id, same_list
+from .worker.pure import POOL, is_hold, is_pool_id, other_load, other_load_text, person_use, pool_host_id, same_list
 from .worker.sched import fair_key
 
 POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wait:（全池 nofit 立即报 pool_wait:...:nofit）
@@ -329,11 +329,88 @@ def _rank_ok(hid: str, info: dict, *, lease_end: float | None = None, t: float =
             hid)
 
 
-def _rank_busy(hid: str, info: dict, *, lease_end: float | None = None, t: float = 0.0, dur_s: float | None = None) -> tuple:
-    """档 2（全池忙时即时落机）：租期软偏好 → 预计最快空出 → 拥挤度轻 → 空卡多 → 主机 id。"""
+def _eff_busy_load(st: dict | None, proj: str, since: float, focus_projs: set[str],
+                   pol: dict, use: dict, tot: dict, *, need_ngpu: int = 1,
+                   free_cards: int = 0) -> tuple[float | None, int | None]:
+    """全池忙时按公平份额（fair_key）估算待落机项在候选机 st 上的有效预计可接时刻与前方任务数（#544）：
+    - 在跑非占位任务（run=True）不可抢占，按 t1 升序取满足所需卡数（max(1, need_ngpu - free_cards)）的最早空出时刻；
+    - 未暂停的排队非占位任务（not run）仅计入 fair_key(lane) <= fair_key(当前项) 的高优/同优任务，低优排队让路不拉长本项预计可接时刻；
+    - 无推演 plan.lanes 或无法取得任何有效时刻时返回 (None, None)，由 _rank_busy 回退整机 load.until 与 running+queued。"""
+    if not isinstance(st, dict):
+        return None, None
+    lanes = (st.get("plan") or {}).get("lanes") or []
+    if not lanes:
+        return None, None
+    paused_lanes = {
+        (item.get("project"), item.get("root"), item.get("queue"))
+        for item in st.get("todo") or []
+        if isinstance(item, dict) and item.get("held") in ("paused", "pause")
+    }
+    wait_since_map: dict[tuple, float] = {}
+    for w in st.get("waiting") or []:
+        if not isinstance(w, dict) or not w.get("name"):
+            continue
+        ws = w.get("since")
+        if isinstance(ws, (int, float)) and not isinstance(ws, bool):
+            lk = (w.get("project"), w.get("root"), w.get("queue"))
+            prev_s = wait_since_map.get(lk)
+            if prev_s is None or float(ws) < prev_s:
+                wait_since_map[lk] = float(ws)
+    my_fk = fair_key({"project": proj, "since": float(since)}, focus_projs, pol, use, tot)
+    run_t1s: list[float] = []
+    ahead_t1s: list[float] = []
+    run_n = 0
+    ahead_q = 0
+    for ln in lanes:
+        if not isinstance(ln, dict):
+            continue
+        lp = ln.get("project")
+        lk = (lp, ln.get("root"), ln.get("queue"))
+        is_paused = lk in paused_lanes
+        lane_since = wait_since_map.get(lk, 0.0)
+        lp_fk = fair_key({"project": lp or "", "since": lane_since}, focus_projs, pol, use, tot) if lp else None
+        lane_ahead = (lp_fk is None) or (lp_fk <= my_fk)
+        for j in ln.get("jobs") or []:
+            if not isinstance(j, dict) or is_hold(j.get("name")):
+                continue
+            t1 = j.get("t1")
+            valid_t1 = float(t1) if isinstance(t1, (int, float)) and not isinstance(t1, bool) and t1 > 0 else None
+            if j.get("run"):
+                run_n += 1
+                if valid_t1 is not None:
+                    run_t1s.append(valid_t1)
+            else:
+                if is_paused:
+                    continue
+                if lane_ahead:
+                    ahead_q += 1
+                    if valid_t1 is not None:
+                        ahead_t1s.append(valid_t1)
+    run_ready: float | None = None
+    if run_t1s:
+        run_t1s.sort()
+        need_wait = max(1, int(need_ngpu or 1) - max(0, int(free_cards or 0)))
+        run_ready = run_t1s[min(need_wait - 1, len(run_t1s) - 1)]
+    ahead_until = max(ahead_t1s) if ahead_t1s else None
+    if run_ready is None and ahead_until is None:
+        return None, None
+    if run_ready is not None and ahead_until is not None:
+        eff_until = max(run_ready, ahead_until)
+    else:
+        eff_until = run_ready if run_ready is not None else ahead_until
+    return eff_until, run_n + ahead_q
+
+
+def _rank_busy(hid: str, info: dict, *, lease_end: float | None = None, t: float = 0.0, dur_s: float | None = None,
+               eff_until: float | None = None, eff_ahead: int | None = None) -> tuple:
+    """档 2（全池忙时即时落机）：租期软偏好 → 本项目有效预计可接时刻（仅计在跑与不低于本项优先级的排队）→ 有效前方拥挤度 → 整机预计清空 → 整机拥挤度 → 空卡多 → 主机 id。"""
     ld = info.get("load") or {}
     u = ld.get("until")
+    eu = eff_until if eff_until is not None else u
+    aq = eff_ahead if eff_ahead is not None else (int(ld.get("running") or 0) + int(ld.get("queued") or 0))
     return (_lease_pen(lease_end, t, dur_s),
+            float(eu) if eu is not None else math.inf,
+            int(aq),
             float(u) if u is not None else math.inf,
             int(ld.get("running") or 0) + int(ld.get("queued") or 0),
             -int(info.get("free_cards") or 0),
@@ -696,7 +773,21 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                     continue                                  # 已在健康机排队且非 nofit：不搬防抖动
                 fit_hosts = {h: v for h, v in cand_evals.items() if not v.get("nofit")}
                 if fit_hosts:
-                    target = min(fit_hosts, key=lambda h: _rank_busy(h, fit_hosts[h], lease_end=(by_host.get(h) or {}).get("lease_end"), t=t, dur_s=dur_s))
+                    need_ngpu = int(((res.get("need") or {}).get("ngpu")) or 0)
+
+                    def _busy_key(h: str) -> tuple:
+                        info_h = fit_hosts[h]
+                        eu, aq = _eff_busy_load(
+                            (by_host.get(h) or {}).get("status"),
+                            it["project"], it["since"], focus_projs, pol, use, tot,
+                            need_ngpu=need_ngpu, free_cards=int(info_h.get("free_cards") or 0),
+                        )
+                        return _rank_busy(
+                            h, info_h, lease_end=(by_host.get(h) or {}).get("lease_end"),
+                            t=t, dur_s=dur_s, eff_until=eu, eff_ahead=aq,
+                        )
+
+                    target = min(fit_hosts, key=_busy_key)
                     tier = "busy"
             if target:
                 rsn = it["reason"] + ("（立刻可放行）" if tier == "ok" else "（全池忙，即时落到预计最快空出主机）")

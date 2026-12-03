@@ -2091,6 +2091,67 @@ class PoolMemberWeightsTest(Base):
         })
         self.assertEqual(c_bad, 400)
 
+    def test_busy_rank_respects_fair_key_multigpu_paused_and_fallback(self):
+        """#544：全池忙选台 _eff_busy_load + _rank_busy 复用 fair_key 忽略低优排队、尊重在跑与多卡需求、跳过暂停清单并兼容无 plan 回退。"""
+        t = 1_700_000_000.0
+        pol = {"own": {"proj-a": "alice", "proj-b": "bob"}, "w": {}, "pw": {"alice": 2.0, "bob": 1.0}}
+        use = {"proj-a": 4.0, "proj-b": 4.0}
+        tot = P.person_use(pol, use)
+        # node-2：1 个在跑任务 30 分钟结束，后面排 3 个低权 bob 任务直到 10h
+        st_n2 = {
+            "todo": [{"project": "proj-b", "root": "/r", "queue": "qb.txt", "jobs": ["b1", "b2", "b3"], "held": None}],
+            "waiting": [{"project": "proj-b", "root": "/r", "queue": "qb.txt", "name": "b2", "since": t - 600}],
+            "plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "qb.txt", "jobs": [
+                {"name": "b1", "t0": t - 60, "t1": t + 1800, "run": True},
+                {"name": "b2", "t0": t + 1800, "t1": t + 18000},
+                {"name": "b3", "t0": t + 18000, "t1": t + 36000},
+            ]}]},
+        }
+        # node-4：1 个在跑任务 3h 结束，后面排 1 个高权 alice 任务直到 5h
+        st_n4 = {
+            "todo": [{"project": "proj-a", "root": "/r", "queue": "qa.txt", "jobs": ["a1", "a2"], "held": None}],
+            "waiting": [{"project": "proj-a", "root": "/r", "queue": "qa.txt", "name": "a2", "since": t - 600}],
+            "plan": {"lanes": [{"project": "proj-a", "root": "/r", "queue": "qa.txt", "jobs": [
+                {"name": "a1", "t0": t - 60, "t1": t + 10800, "run": True},
+                {"name": "a2", "t0": t + 10800, "t1": t + 18000},
+            ]}]},
+        }
+        # 1) 高权 alice：node-2 有效可接 t+1800（仅计在跑 b1），node-4 有效可接 t+18000（计 a1+a2）
+        eu2_a, aq2_a = P._eff_busy_load(st_n2, "proj-a", t, set(), pol, use, tot)
+        eu4_a, aq4_a = P._eff_busy_load(st_n4, "proj-a", t, set(), pol, use, tot)
+        self.assertEqual((eu2_a, aq2_a), (t + 1800, 1))
+        self.assertEqual((eu4_a, aq4_a), (t + 18000, 2))
+        info2 = {"load": {"running": 1, "queued": 2, "until": t + 36000}, "free_cards": 0}
+        info4 = {"load": {"running": 1, "queued": 1, "until": t + 18000}, "free_cards": 0}
+        self.assertLess(
+            P._rank_busy("node-2", info2, t=t, eff_until=eu2_a, eff_ahead=aq2_a),
+            P._rank_busy("node-4", info4, t=t, eff_until=eu4_a, eff_ahead=aq4_a),
+        )
+        # 2) 低权 bob：在 node-2 要排在已有 bob（since 更早）后面，有效可接 t+36000 > node-4 的 t+18000
+        eu2_b, aq2_b = P._eff_busy_load(st_n2, "proj-b", t, set(), pol, use, tot)
+        eu4_b, aq4_b = P._eff_busy_load(st_n4, "proj-b", t, set(), pol, use, tot)
+        self.assertEqual((eu2_b, aq2_b), (t + 36000, 3))
+        self.assertEqual((eu4_b, aq4_b), (t + 18000, 2))
+        self.assertLess(
+            P._rank_busy("node-4", info4, t=t, eff_until=eu4_b, eff_ahead=aq4_b),
+            P._rank_busy("node-2", info2, t=t, eff_until=eu2_b, eff_ahead=aq2_b),
+        )
+        # 3) 暂停清单的未开跑任务不拉长 eff_until
+        st_paused = {
+            "todo": [{"project": "proj-a", "root": "/r", "queue": "qa.txt", "jobs": ["a1", "a2"], "held": "paused"}],
+            "plan": st_n4["plan"],
+        }
+        self.assertEqual(P._eff_busy_load(st_paused, "proj-a", t, set(), pol, use, tot), (t + 10800, 1))
+        # 4) 多卡任务（ngpu=2, free_cards=0）按第 2 早结束的在跑任务时刻计
+        st_2gpu = {"plan": {"lanes": [{"project": "proj-b", "root": "/r", "queue": "q.txt", "jobs": [
+            {"name": "r1", "t1": t + 600, "run": True},
+            {"name": "r2", "t1": t + 3600, "run": True},
+        ]}]}}
+        self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=1, free_cards=0)[0], t + 600)
+        self.assertEqual(P._eff_busy_load(st_2gpu, "proj-a", t, set(), pol, use, tot, need_ngpu=2, free_cards=0)[0], t + 3600)
+        # 5) 无 plan 时返回 (None, None)，_rank_busy 自动回退整机 load.until
+        self.assertEqual(P._eff_busy_load({}, "proj-a", t, set(), pol, use, tot), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()
