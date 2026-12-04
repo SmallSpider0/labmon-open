@@ -892,6 +892,29 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(len([l for l in Path(self.w.p.usage).read_text().splitlines() if json.loads(l)["name"] == "j1"]), 1)
         self.assertEqual(len([e for e in self.events("done") if e.get("name") == "j1"]), 1)
 
+    def test_unsettled_reclaimed_still_records_usage(self):
+        # 收尾时清单锁不上、结果留到下一轮；这期间那一行被 queue retry --force 收回给 o：每轮的补写不靠 current 里那一行还在，
+        # 核到身份已不在就按作废记——不写标记、不写主副本，用量行照记（真用了卡）、记 requeued 与 fenced，缓存清掉
+        q = self.shared(["j1|true   # gpus=0"])
+        self.tick(self.w)
+        (k, j), = self.w.running.items()
+        self.wait_gone(j["pid"])
+        real = self.m.queue.settle
+        with mock.patch.object(self.m.queue, "settle", side_effect=OSError(37, "No locks available")):
+            self.w.finish(k)
+        self.assertEqual(len(self.w.unsettled), 1)
+        Path(q["state"], "current").write_text("j1 0 %s o a2\n" % self.m.now_str())
+        with mock.patch.object(self.m.queue, "settle", side_effect=real), mock.patch.object(self.w, "publish") as pub:
+            self.tick(self.w)
+            self.tick(self.w)
+        pub.assert_not_called()
+        self.assertEqual(self.w.unsettled, {})
+        self.assertFalse(Path(q["state"], "j1.done").exists())
+        self.assertEqual(self.cur(q), ["j1 0 o a2"])
+        rows = [json.loads(l) for l in Path(self.w.p.usage).read_text().splitlines() if json.loads(l)["name"] == "j1"]
+        self.assertEqual([(r["rc"], r["requeued"], r["fenced"], r["attempt"]) for r in rows], [(None, True, True, 1)])
+        self.assertEqual([e for e in self.events("done") if e.get("name") == "j1"], [])
+
     def test_claim_lock_failure_does_not_start(self):
         q = self.shared(["j1|sleep 30   # gpus=0"])
         with mock.patch.object(self.m.osutil, "lock_file", side_effect=OSError(37, "No locks available")):
