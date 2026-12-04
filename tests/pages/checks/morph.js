@@ -36,6 +36,8 @@ module.exports = function register(ctx) {
       return n;
     }
     removeChild(n) { OPS.rm++; this.kids.splice(this.kids.indexOf(n), 1); n.parentNode = null; return n; }
+    get options() { return this.kids.filter(k => k.nodeName === "OPTION"); }
+    get multiple() { return false; }
   }
   const h = (tag, attrs, ...kids) => new FN(tag, attrs || {}, kids.map(k => typeof k === "string" ? new FN("#text", k) : k));
   const ser = n => n.nodeType === 3 ? n._v : `<${n.nodeName}${[...n._a].map(([k, v]) => ` ${k}="${v}"`).join("")}>${n.kids.map(ser).join("")}</${n.nodeName}>`;
@@ -91,6 +93,15 @@ module.exports = function register(ctx) {
     const before = inp.value;
     morph(from, h("div", {}, h("div", {id: "tlbox", "data-own": ""}), h("input", {id: "q", value: "同样"}), h("input", {type: "checkbox", id: "c"})));
     ok(inp.value === before && OPS.attr === 0, "值相同不该碰");
+  });
+
+  t("common", "局部更新：下拉框后来追加了带 selected 的选项，选中的是新选项不是第一项（#601 审查）", () => {
+    // 项目抽屉「更改项目归属」：账号异步取回后才追加当前主人的选项
+    const sel = h("select", {}, h("option", {value: ""}, "归管理员"));
+    sel.selectedIndex = 0;
+    const from = h("div", {}, sel);
+    morph(from, h("div", {}, h("select", {}, h("option", {value: ""}, "归管理员"), h("option", {value: "amy", selected: ""}, "amy"))));
+    ok(sel.options.length === 2 && sel.selectedIndex === 1, `应选中新追加的 amy：selectedIndex=${sel.selectedIndex}`);
   });
 
   t("common", "工作台：数据没变时 render(false) 不写正文与抽屉；换一轮数据后正文经 morphHtml 局部更新（#601）", () => {

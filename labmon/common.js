@@ -78,12 +78,13 @@ function morphNode(a, b) {
   for (let i = 0; i < ba.length; i++) { const {name, value} = ba[i]; if (a.getAttribute(name) !== value) a.setAttribute(name, value); }
   const tag = a.nodeName;
   if (tag === "TEXTAREA") { if (a.value !== b.value) a.value = b.value; return; }
+  const si = tag === "SELECT" ? Math.max(0, [...b.options].findIndex(o => o.hasAttribute("selected"))) : -1;     // 先记下：新加的 option 会被 morphKids 从 b 挪走
   morphKids(a, b);
   if (tag === "INPUT") {
     if (a.type === "checkbox" || a.type === "radio") { if (a.checked !== b.hasAttribute("checked")) a.checked = b.hasAttribute("checked"); }
     else if (a.type !== "file") { const v = b.getAttribute("value") ?? ""; if (a.value !== v) a.value = v; }
   } else if (tag === "OPTION") { if (a.selected !== b.hasAttribute("selected")) a.selected = b.hasAttribute("selected"); }
-  else if (tag === "SELECT") { const i = [...b.options].findIndex(o => o.hasAttribute("selected")); if (!a.multiple && a.selectedIndex !== Math.max(0, i)) a.selectedIndex = Math.max(0, i); }
+  else if (tag === "SELECT" && !a.multiple && a.selectedIndex !== si) a.selectedIndex = si;
 }
 
 /* ---------- 拖动排顺序（pointer 事件，鼠标与触屏同一套；页面单文件内联，不引外部库） ----------
