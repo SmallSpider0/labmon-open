@@ -112,10 +112,14 @@ class DepsMixin:
             seen.add(q["key"])
             run = self.lane(q["key"])             # 在跑的（并行清单有几行，#147）
             cur = [j["name"] for j in run]
-            ms, left = _Q.rows_left(q["state"], c[1], cur + _Q.claimed(q, cur))   # 共享清单别的主机认领着的行在那台的 todo 里（#581）
+            # 共享清单别的主机认领着的行在那台的 todo 里（#581）；所在主机失联（状态过期或 worker stop 过、看板没说归还）的冻结着，那台的 todo 可能已读不到，
+            # 这里照样列（frozen，依赖按还会跑认、不报找不到；offers 不挪）
+            cl = _Q.claims(q, cur)
+            frozen = [x[0] for x in cl if x[3] and x[3] != self.host and x[3] not in self.peer_st and x[3] not in self.gone]
+            ms, left = _Q.rows_left(q["state"], c[1], cur + [x[0] for x in cl if x[0] not in frozen])
             ms = ms or set()
             ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {}, **({"pool": q["pool"]} if q.get("pool") else {}),
-                  **({"shared": q["shared"]} if q.get("shared") else {}),
+                  **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))
                                                            or self.override_hit({"project": q["project"]}, ("drain",)) or [None])[0]}
@@ -244,6 +248,11 @@ class DepsMixin:
         for k, (host, _, _) in self.dep_where.items():
             if host is not None and k in self.peer_ends.get(host, ()):
                 ends[k] = self.peer_ends[host][k]
+        for s in (getattr(self, "shq", None) or {}).values():   # 算力池共享清单还没认领的行（#581）：本机列在 todo 里，但只有积压推演机推它，取那台 plan 里的
+            pe = self.peer_ends.get(s.get("fch")) if s.get("fch") != self.host else None
+            for n in s.get("rows") or () if pe else ():
+                if (s["project"], n) in pe:
+                    ends.setdefault((s["project"], n), pe[(s["project"], n)])
         return ends
 
     def dep_waiting(self, project, h):

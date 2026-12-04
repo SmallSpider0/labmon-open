@@ -620,7 +620,7 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
 - 池 id 仅允许小写字母、数字、`-`、`_`，不得与任何 `[[hosts]]` 或 `[[fleet.servers]]` 重名；`[[hosts]]` 与 `[[fleet.servers]]` 同样禁止以 `pool` 或 `pool:*` 命名。
 - 池内主机必须是已在 `[[hosts]]` 声明的常驻远端主机（非本机/回环、非 `standalone` 独立主机、非借用机），且同一池内全部主机必须共用同一个 `worker_home`（同一块共享盘）。
 - **单机单池互斥**：一台主机至多属于一个共有池。
-- **共享队列开关（`shared`，#581）**：池级开关，开了以后池里的清单由池内各台逐行认领，不再整条落到一台（认领、待核验与重试见 [worker.md「共享队列」](worker.md#共享队列)）。分步上线中，目前只认 `false`（缺省），写 `true` 报“尚未开放”。登记目录 `hosts/<池伪主机 id>/shared/` 与 `queues/` 分开，旧版 worker 与看板只扫 `queues/`，看不到它。
+- **共享队列开关（`shared`，#581）**：池级开关，开了以后池里的清单由池内各台逐行认领，不再整条落到一台（认领、待核验、推演与重试见 [worker.md「共享队列」](worker.md#共享队列)）。缺省 `false`，只认布尔值；池里有出站 Agent 主机的不能开（它们不在共享盘上逐行认领）。管理员在内网的池编辑抽屉「调度方式」里切，或手改 `hosts.toml`。登记目录 `hosts/<池伪主机 id>/shared/` 与 `queues/` 分开，旧版 worker 与看板只扫 `queues/`，看不到它。
 - **成员权重（`member_weights`，#455）**：可选映射 `{ 账号名 = 正数权重 }`，权重范围 `0 < w <= 1000`（省略或等于 `1` 表示均分；通过 GUI / `save_pool` 保存时自动移除非池成员与等于 `1` 的默认项，删除账号时同步清理）。看板按主机所属池将其转为 `share_key` 短哈希 `person_weight` 随 `sched.json` 下发给池内主机（池外主机维持按人均分），`pool.tick` 与池内 worker 的真放行/推演共用 `worker.sched.fair_key` 的 `person_use / person_weight` 公式。
 - **池入口解析（`config.resolve_pool`）**：`[pools.pool]` 的入口是 `pool`，命名池 `[pools.<id>]` 的入口是 `pool:<id>`；当全配置只有一个池时，`pool` 自动指向该池；多池且未配 `[pools.pool]` 时，使用 `pool` 会报错列出各 `pool:<id>`。
 
@@ -634,6 +634,7 @@ exclusive = true                     # 缺省 true：禁止直投单台，须经
   - 队首等依赖（#98）或尚在原机收尾（`elsewhere`）的清单暂留待放目录；其余待放清单按人公平份额（`fair_key` + `person_use`）排序，结合 `fit_head` 与 `other_load` 打分**即时落机**：有立刻能放行的空闲机优先落空卡多/同项目亲和/负载轻的主机，全池忙时直接落到预计最早空出的主机以立即获得 `plan` ETA，同时本轮每机至多落 1 条并在内存扣减估算卡·时防止单人连续霸占多台。
   - 池内出现空闲主机时，自动从未在跑且正在繁忙机排队的池清单中窃取到空闲机（受 `POOL_MOVE_COOL_S = 600` 秒冷却防抖保护，避免短时间来回乒乓）。
   - 池内主机出现 `drain`、预备续租 `deadline`、连续离线/worker 失联满 10 分钟（`POOL_DOWN_S`）、标记 `returned` 或移出池配置时，自动经 `reg_move` 撤离到同池其他健康主机（无健康机时退回池待放目录），记 `kind="pool"`（归入 `sched` 分类），不打扰实验会话；全池所有健康主机均放不下队首时立即报 `pool_wait:<项目>:<车道>:nofit`。
+- **共享队列模式对账（#581）**：`pool.tick` 每轮按池的 `shared` 开关核对登记实际在哪（`hosts/<池>/shared/` 还是池待放目录与各台带 `pool` 的登记），不一致时只在持主租约、在内网时经一条 ssh 在池内一台在用主机上跑 `labmon_worker.py pool-mode shared|whole`（幂等，在登记锁里搬登记文件）；调过还没对上的至少隔 5 分钟（`POOL_MODE_COOL_S`）再调，开关变了立即调，出错不重试。开共享要求这一轮读到状态的池内主机都报了 `caps: ["shq1"]` 且 `shared_pool` 是这个池，否则不切，池卡写原因（“某台的 worker 还没升级”等）。切动了经 `records.tell` 告诉这几条清单的项目会话：行序只作领取先后，`par=N` 是全池合计，严格先后写 `after=`。共享模式下这一轮不做整条的即时落机、窃取与撤离（drain、续租截止的那台本来就不再认领）。快照 `pool.pools[].mode` 写 `{want, now（whole / shared / mixed）, why, lists, claims（各台认领着几行）, backlog（还没认领的积压，各台 todo 列的同一份只算一次，冻结的不算）}`，池卡与 `labmon worker status pool:<id>` 的「调度方式」一行同一说法（`pool.mode_text` / 页面 `poolModeText`）。
 - **权限与视图**：管理员在侧栏「算力池」（`#/pool`）与总览卡片看到所有池、成员列表、成员调度份额条、主机与待放清单，并可在内网新建/编辑抽屉中经彩色分段条、步进器、滑块、快捷档与一键「恢复均分」直观调权；本池普通成员在 `#/pool` 可只读查看所属池聚合概况、池内主机只读摘要、本池成员调度份额分布（含 `member_weights`/`shares`，不可修改）与本人待放清单（剥离 `members` 与他人清单）；非池成员不可见池入口与池概况。
 
 ## 平台会话

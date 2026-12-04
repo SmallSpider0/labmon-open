@@ -225,6 +225,17 @@ def keep_offers(hosts: list[dict], old: dict | None, t: float) -> None:
             e["offers_kept"] = kept
 
 
+def shared_lists(hosts: list[dict]) -> dict[str, str]:
+    """这一轮各主机状态里正被消费的算力池共享清单（worker 状态 shared_lists，#581）{清单路径键（path_key）: 池 id}：
+    rebalance.suggest 丢掉同池的拆分建议、dep_chain_wakes 不把还没认领的行算成被某一台挡住，看板 collect 认共享车道都按它。"""
+    out: dict[str, str] = {}
+    for e in hosts:
+        for x in (e.get("status") or {}).get("shared_lists") or []:
+            if x.get("root") and x.get("jobs") and x.get("pool"):
+                out[path_key(list_path(x["root"], x["jobs"]))] = str(x["pool"])
+    return out
+
+
 def _live(hosts: list[dict]) -> dict:
     """这一轮读到了 worker 状态的主机：{主机: (在跑的 {(目录, 清单, 任务)}, 还会跑的 {(目录, 清单): {任务}})}，核对 offers 里的行还在不在原处。"""
     out = {}
@@ -696,6 +707,7 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
     scope_known = {str(h["id"]) for h in scope_h if isinstance(h, dict) and h.get("id")}
     pm, host_pool_id, excl_hosts, pool_target = _pool_maps(hosts, pool_map)
     pool_all_busy = _pool_all_busy(hosts, host_pool_id)
+    shared = shared_lists(hosts)
     moved_pool_projs: set[tuple[str, str]] = set()
     pool_move_dirs: dict[str, list[dict]] = {}
     pool_move_ts: dict[str, dict[str, float]] = {}
@@ -728,7 +740,12 @@ def suggest(hosts: list[dict], prev: dict | None, t: float, sw: dict | None = No
             proj = o["project"]
             fo = _fresh(o, live)
             jobs_fresh = fo.get("jobs") or []
-            job_pool_items = [j for j in jobs_fresh if j.get("src_pool")]
+            # 算力池共享清单（#581）：同池成员本来就逐行认领，不拆、不补车道；切换前缓存（offers_kept、按整条算的旧 offers）里同池的建议一并丢掉。
+            # 池外的主机（独立、借来的、别的池）可以接走还没认领的行（worker 只给这些行），按普通清单处理
+            if any((sh := shared.get(path_key(list_path(j.get("root") or "", j.get("queue") or "")))) and (fo.get("local") or tgt_pool == sh)
+                   for j in jobs_fresh):
+                continue
+            job_pool_items = [j for j in jobs_fresh if j.get("src_pool") and not shared.get(path_key(list_path(j.get("root") or "", j.get("queue") or "")))]
             end_pool_vals = {str(v) for v in (fo.get("end_pools") or {}).values() if v}
             if job_pool_items:
                 # 共有算力池来源双保险（#498/#516）：
@@ -932,14 +949,25 @@ def _under(xs: list, was: set) -> dict:
 
 
 def _queued(hosts: list[dict], proj: str) -> int:
-    """本项目各台还会跑、没在跑的行数（这一轮读到的各台状态 todo 减在跑的）：汇总句里的“还有约 M 行排队”（#145）。"""
-    n = 0
+    """本项目各台还会跑、没在跑的行数（这一轮读到的各台状态 todo 减在跑的）：汇总句里的“还有约 M 行排队”（#145）。
+    算力池共享清单（#581）各成员的 todo 都列着同一份积压：按 (目录, 清单, 任务) 只数一次，别处在跑的不算。"""
+    n, sh, run_all = 0, set(), set()
+    for e in hosts:
+        run_all |= {(j.get("root"), j.get("queue"), j.get("name")) for j in (e.get("status") or {}).get("running") or []}
     for e in hosts:
         st = e.get("status") or {}
         run = {(j.get("root"), j.get("queue"), j.get("name")) for j in st.get("running") or []}
-        n += sum(1 for ln in st.get("todo") or [] if ln.get("project") == proj
-                 for x in ln.get("jobs") or [] if (ln.get("root"), ln.get("queue"), x) not in run)
-    return n
+        for ln in st.get("todo") or []:
+            if ln.get("project") != proj:
+                continue
+            for x in ln.get("jobs") or []:
+                k = (ln.get("root"), ln.get("queue"), x)
+                if ln.get("shared"):
+                    if k not in run_all:
+                        sh.add(k)
+                elif k not in run:
+                    n += 1
+    return n + len(sh)
 
 
 def _room_text(p: dict, proj: str, label: dict, pool_target: dict | None = None,
@@ -1032,7 +1060,9 @@ def dep_chain_wakes(hosts: list[dict], rebal: dict | None, t: float, *,
             if not proj or not root or not queue or ln.get("held") in ("paused", "pause"):
                 continue
             lkey = (root, queue)
-            why = (host_why or ("车道 drain 中" if ln.get("held") == "drain" else
+            # 算力池共享清单（#581）不当成被这一台挡住的上游：还没认领的行池内别的成员照样认领；冻结的行（所在主机失联）要项目方确认后显式重试，
+            # 挪走解不了堵。下游照常按这里的 deps 与串行先后收
+            why = None if ln.get("shared") else (host_why or ("车道 drain 中" if ln.get("held") == "drain" else
                                 "借用约定截止挡住" if lkey in late_lanes else
                                 "借用机对方持续用回暂停放行" if guest_stuck_flag and lkey in plan_stuck else None))
             if why:

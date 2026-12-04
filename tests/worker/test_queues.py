@@ -1197,6 +1197,171 @@ class SharedClaimTest(UnitBase):
         self.assertEqual([(s["project"], s["why"]) for s in res["skipped"]], [("a", "主机 o worker 还没升级（状态里没有 shq1）")])
 
 
+class SharedBacklogTest(UnitBase):
+    """算力池共享清单的推演与负载（#581 PR3）：还没认领的行全池只由一台积压推演机推一次，别的成员只推自己认领的；
+    全池 par 按别处认领着的行的预计结束占着；所在主机失联的认领行冻结着照样算“还会跑”（依赖不报找不到）；按主机算的负载不算积压。"""
+
+    def setUp(self):
+        UnitBase.setUp(self)
+        self.o = self.hosts.worker("o")
+        for w in (self.w, self.o):
+            Path(w.p.sched).write_text(json.dumps({"pool": "a100"}))
+
+    shared = SharedClaimTest.shared
+    tick = SharedClaimTest.tick
+
+    def rows(self, n=5):
+        return ["j%d|sleep 30   # gpus=0 est_min=10" % i for i in range(1, n + 1)]
+
+    def plan_rows(self, st):
+        return {j["name"]: j for ln in st["plan"]["lanes"] for j in ln["jobs"]}
+
+    def events(self, kind=None):
+        f = Path(self.w.p.events)
+        rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+        return [e for e in rows if kind is None or e.get("kind") == kind]
+
+    def both(self):
+        """o 先认领 j1、j2（全池 par=2 已满），再互相读一轮对方上一轮报的“下一行最早何时能起”。"""
+        so = self.tick(self.o)
+        self.assertEqual(sorted(j["name"] for j in self.o.running.values()), ["j1", "j2"])
+        for _ in range(2):
+            self.w.peer_t = self.o.peer_t = 0
+            st = self.tick(self.w)
+            self.o.plan_key = None
+            so = self.tick(self.o)
+        return st, so
+
+    def test_backlog_forecast_once_with_pool_par(self):
+        self.shared(self.rows(), par=2)
+        st, so = self.both()
+        S = {"t": st, "o": so}
+        fc = [h for h, x in S.items() if x["shared_lists"][0]["fc"]]
+        self.assertEqual(len(fc), 1)                                                 # 只有一台推积压（同时刻按主机 id：o）
+        self.assertTrue(all(x["shared_lists"][0]["next"] for x in S.values()))
+        F, N = S[fc[0]], S["t" if fc == ["o"] else "o"]
+        self.assertEqual(sorted(n for n, j in self.plan_rows(F).items() if not j.get("run")), ["j3", "j4", "j5"])   # 积压只在推演机的推演里
+        self.assertFalse([n for n, j in self.plan_rows(N).items() if not j.get("run")])
+        self.assertEqual(sorted(self.plan_rows(so)), (["j1", "j2"] if fc == ["t"] else ["j1", "j2", "j3", "j4", "j5"]))
+        self.assertEqual({ln.get("shared") for x in S.values() for ln in x["plan"]["lanes"]}, {"a100"})
+        self.assertEqual([ln["jobs"] for ln in st["todo"]], [["j3", "j4", "j5"]])    # 两台的 todo 都列着同一份积压
+        self.assertEqual([ln["jobs"] for ln in so["todo"]], [["j1", "j2", "j3", "j4", "j5"]])
+        # t 推积压时（换成 t）：全池 par 按 o 那两行在 o 推演里的预计结束占着，它们跑完前 t 不排积压
+        po = self.plan_rows(so)
+        with mock.patch.object(self.m.pure, "backlog_host", return_value="t"):
+            self.w.plan_key = None
+            st = self.tick(self.w)
+        pt = self.plan_rows(st)
+        self.assertTrue(st["shared_lists"][0]["fc"])
+        self.assertEqual(sorted(n for n, j in pt.items() if not j.get("run")), ["j3", "j4", "j5"])
+        self.assertGreaterEqual(pt["j3"]["t0"], min(po["j1"]["t1"], po["j2"]["t1"]) - 61)
+        # 按主机算的负载不算积压：t 没有在跑的就是空闲，o 只算它在跑的两行
+        self.assertEqual(self.m.other_load(st, None), {"running": 0, "queued": 0, "until": None})
+        self.assertEqual(self.m.other_load(so, None)["queued"], 0)
+        from labmon import overview as OV, rebalance as RB
+        hosts = [{"id": "t", "status": st}, {"id": "o", "status": so}]
+        self.assertEqual(RB._queued(hosts, "pa"), 3)                                  # 汇总句的排队行数只数一次
+        root = st["shared_lists"][0]["root"]
+        self.assertEqual(RB.shared_lists(hosts), {self.m.path_key(self.m.list_path(root, "jobs/q.txt")): "a100"})
+        occ = OV.occupancy(hosts, [], time.time() - 60)
+        self.assertEqual(occ["t"], [])                                               # 主机页只画本机在跑的，积压不画在推演机上
+        self.assertEqual(sorted(r["n"] for r in occ["o"]), ["j1", "j2"])
+
+    def test_project_lane_merges_pool_plans(self):
+        # 真实上游：两台 worker 真 tick 写的状态（工作台快照 hosts）+ 真探针读的共享清单 → collect.lanes_cfg / build。
+        # 项目页一条逻辑车道：在跑的行带认领它的主机、取那台推演的时刻，积压取积压推演机的；待核验的行告警给实验会话，冻结的标出来
+        from labmon import collect as C
+        from labmon.config import load
+        q = self.shared(self.rows(4) + ["jv|true   # gpus=0 est_min=1"], par=2)
+        Path(q["state"], "jv.verify").write_text(json.dumps({"attempt": 1, "host": "o", "why": "进程已不在"}))
+        st, so = self.both()
+        out, now = self.d / "out", time.time()
+        (self.d / "hosts.toml").write_text(
+            "".join(f'[[hosts]]\nid = "{h}"\nssh = "fake-{h}"\nworker_home = "{self.hosts.home}"\nshare_host = true\n\n' for h in ("t", "o"))
+            + '[pools.a100]\nhosts = ["t", "o"]\nmembers = ["*"]\nshared = true\n')
+        mt = self.d / "monitor.toml"
+        mt.write_text(f'id = "pa"\nout_dir = "{out}"\n')
+        gs = {"hosts": [{"id": "t", "worker_up": True, "status": st}, {"id": "o", "worker_up": True, "status": so}],
+              "regs": [{"host": "pool:a100", "queues": [{"root": q["root"], "jobs": "jobs/q.txt", "project": "pa", "pool": "a100", "shared": "a100"}]}]}
+        env = {"LABMON_HOSTS": str(self.d / "hosts.toml"), "LABMON_STATE": str(self.d / "state")}
+        with mock.patch.dict(os.environ, env):
+            cfg = C.lanes_cfg(load(mt), gs, out / ".labmon", now)
+            lq, = [x for x in cfg["queues"] if x["host"] == "pool:a100"]
+            self.assertEqual(lq.get("reg_shared"), "a100")
+            rv = lq["read_via"]
+            raw = P.queue_gpu_queue({"root": q["root"], "jobs": "jobs/q.txt", "me": rv})
+            probes = {h["id"]: ({"t": now, "queues": {lq["id"]: raw} if h["id"] == rv else {}}, None) for h in cfg["hosts"] if not h.get("pool")}
+            probes.update({h["id"]: (None, C.POOL_LABEL) for h in cfg["hosts"] if h.get("pool")})   # 同 collect.collect
+            snap = C.build(cfg, probes, out, glob_snap=gs)
+        ln, = [x for x in snap["lanes"] if x["id"] == lq["id"]]
+        self.assertEqual((ln["shared"], ln["par"]), ("a100", 2))
+        js = {j["id"]: j for j in snap["jobs"] if j.get("lane") == lq["id"]}
+        self.assertEqual({n: (j["status"], j.get("host")) for n, j in js.items() if j["status"] == "running"}, {"j1": ("running", "o"), "j2": ("running", "o")})
+        self.assertTrue(js["jv"].get("verify"))
+        self.assertIsNone(js["jv"].get("plan_start_ts"))                              # 待核验的不排
+        fc = so if so["shared_lists"][0]["fc"] else st
+        pl = {j["name"]: j for l in fc["plan"]["lanes"] for j in l["jobs"]}
+        self.assertAlmostEqual(js["j3"]["plan_start_ts"], max(pl["j3"]["t0"], now), delta=2)   # 取积压推演机推的，不按单机串行再接
+        self.assertTrue(any(a["key"].startswith("verify:pa:") and "labmon queue retry" in a["msg"] for a in snap["alerts"]), snap["alerts"])
+        self.assertFalse(any(j.get("frozen") for j in js.values()))
+        # o 失联（工作台快照里 worker 不在）：它认领着的两行冻结
+        gs["hosts"][1]["worker_up"] = False
+        with mock.patch.dict(os.environ, env):
+            snap = C.build(cfg, probes, out, glob_snap=gs)
+        js = {j["id"]: j for j in snap["jobs"] if j.get("lane") == lq["id"]}
+        self.assertEqual(sorted(n for n, j in js.items() if j.get("frozen")), ["j1", "j2"])
+
+    def test_fit_list_recognizes_shared_list(self):
+        # labmon worker fit … --list 认得共享登记目录里的清单（#581）：池内各台逐行认领，不用拆清单开车道
+        q = self.shared(self.rows(3), par=2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.m.fit_list(self.w.p, q["root"], "jobs/q.txt", None, ["t", "o"])
+        self.assertEqual(rc, 0)
+        self.assertIn("算力池 a100 的共享清单", out.getvalue())
+        self.assertIn("par=2", out.getvalue())
+        self.assertEqual([(h, x.get("shared")) for h, x, _ in self.m.known_lists(self.w.p)], [("pool:a100", "a100")])
+
+    def test_backlog_host_choice_and_hysteresis(self):
+        bh = self.m.backlog_host
+        self.assertIsNone(bh({}, 600))
+        self.assertEqual(bh({"a": (100, False), "b": (50, False)}, 600), "b")       # 最早能起的
+        self.assertEqual(bh({"a": (100, False), "b": (100, False)}, 600), "a")      # 同时刻按主机 id
+        self.assertEqual(bh({"a": (100, True), "b": (50, False)}, 600), "a")        # 现任只晚不到 10 分钟：不换（滞回）
+        self.assertEqual(bh({"a": (1000, True), "b": (50, False)}, 600), "b")       # 晚过滞回：换
+        self.assertEqual(bh({"a": (100, True), "b": (100, True)}, 600), "a")        # 短暂两台都说自己推：收敛到一台
+        self.assertEqual(bh({"a": (None, True), "b": (50, False)}, 600), "b")       # 现任推不出何时能起：换
+        self.assertEqual(bh({"a": (None, False), "b": (None, False)}, 600), "a")    # 都说不出：按主机 id 定一台，免得没人推
+
+    def test_frozen_claim_still_counts_for_deps(self):
+        # o 认领着 j1 后失联（状态没有、看板没说归还）：那一行冻结，t 的 todo 照样列着它（frozen），j2 的 after=j1 按还会跑等，不报找不到
+        q = self.shared(["j1|sleep 30   # gpus=0 est_min=10", "j2|true   # gpus=0 est_min=1 after=j1"], par=2)
+        Path(q["state"], "current").write_text("j1 %d %s o a1\n" % (dead_pid(), self.m.now_str()))
+        st = self.tick(self.w)
+        self.assertEqual([(ln["jobs"], ln.get("frozen")) for ln in st["todo"]], [(["j1", "j2"], ["j1"])])
+        self.assertEqual(self.w.running, {})
+        why = " ".join(str(w.get("why")) for w in st["waiting"])
+        self.assertNotIn("找不到", why)
+        self.assertEqual([e for e in self.events() if "找不到" in (e.get("msg") or "")], [])
+        own = self.w.proj_lanes("t", st["todo"], st["plan"], {}, include_pool=True, shq={(q["root"], "jobs/q.txt")})
+        self.assertEqual([(ln["host"], [p[0] for p in ln["pend"]], ln["shared"]) for ln in own], [("pool:a100", ["j2"], "a100")])   # 冻结的不挪
+
+    def test_offers_skip_same_pool_and_offer_unclaimed_outside(self):
+        q = self.shared(self.rows(), par=2)
+        st, so = self.both()
+        run = {(q["root"], "jobs/q.txt"): {"j1", "j2"}}
+        self.assertTrue(so["shared_lists"][0]["fc"])                                  # 同时刻按主机 id：o 推积压
+        fcs = {(x["root"], x["jobs"]) for x in so["shared_lists"] if x["fc"]}
+        # 同池成员（消费 a100 的）：同池共享清单不拆、不挪
+        self.assertEqual(self.w.proj_lanes("o", so["todo"], so["plan"], run, include_pool=True, skip_shared="a100", shq=fcs), [])
+        # 池外的主机：只从积压推演机取一份（不推积压的那台不算，免得按成员数重复），只挪还没认领的行，主机写成池伪主机
+        x = self.hosts.worker("x")
+        self.assertEqual(x.proj_lanes("t", st["todo"], st["plan"], {}, include_pool=True, shq=set()), [])
+        lo = x.proj_lanes("o", so["todo"], so["plan"], run, include_pool=True, shq=fcs)
+        self.assertEqual([(ln["host"], [p[0] for p in ln["pend"]], ln["shared"]) for ln in lo], [("pool:a100", ["j3", "j4", "j5"], "a100")])
+        self.assertIsNotNone(lo[0]["end"])                                           # 积压整批何时跑完按全池推演的算
+
+
 class SelfPoolTest(UnitBase):
     """入池的自用主机（#79）：看板把池清单放到这台时 worker add --pool，登记里记 pool；它与主人自己的清单在同一台按人的份额排（不另设优先），
     状态的 queues、todo 带 pool，offers 不叫会话挪它（落点由看板定）。"""

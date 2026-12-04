@@ -150,6 +150,7 @@ description: 本机所有科研项目在已接入 labmon 的算力主机（含�
 - 独占共有池（缺省 `exclusive = true`）禁止直接对池内单台主机执行 `worker add`；可通过 `labmon worker status pool[:<id>]`、`labmon worker fit pool[:<id>] <目录> <清单> --list --project <id>` 与 `labmon host list` 查看池状态。
 - 交付后照常挂 `labmon wait`，池内未开跑清单的自动落机、窃取与撤离不打扰会话；若单条长清单已在某机开跑而同池仍有空闲机，看板会发出指向 `pool[:<id>]` 的 `rebalance:` 拆分建议，按建议执行 `labmon queue new pool[:<id>] <新清单.txt> --env-from <原清单> --project <id>` + `labmon queue move --from pool[:<id>]:<原清单> --to pool[:<id>]:<新清单.txt>` 将未跑队尾拆出即可由池自动落机；若全池放不下（`pool_wait:...:nofit`）或等待超 2 小时（`pool_wait:`），有自用主机可按需转回，无自用主机则按上文第 5 步核对并调整。池内清单的新建、调并行度与增删挪行一律走 `labmon queue ls / new / par / add / rm / move`（独占池目标一律写 `pool` / `pool:<id>`），不直接手改 `.txt` / `.env`。
 - 撤回用 `labmon worker rm pool[:<id>] <目录> <清单>`；转回自用主机直接在自用主机 `worker add`。
+- **池开了共享队列时**（看板会经 `pool` 类提示告诉你；`labmon worker status pool[:<id>]` 的「调度方式」一行也写）：清单照样经 `pool[:<id>]` 提交，但由池内各台逐行认领，不再整条落到一台。`par=N` 是这条清单全池合计同时跑几行（缺省 1 仍串行），要多跑几行就调 `labmon queue par`，不用拆清单、不用照 `fit --list` 开车道；行序只是领取先后，`par>1` 时要严格先后的写 `after=`。不会出拆分建议。看到“待核验”（`verify:` 提示：上次中断、结果未知）先核对那一行的输出，要重跑再 `labmon queue retry pool[:<id>] <清单> --project <id> --job <名>`；认领它的主机失联、行被冻结的，确认那台确实不在跑后才加 `--force` 收回（[docs/worker.md「共享队列」](../../docs/worker.md#共享队列)）。
 
 ## 临时算力（Colab 等无共享盘主机）
 

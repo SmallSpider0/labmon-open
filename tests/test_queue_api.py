@@ -2001,6 +2001,62 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertIn("待核验", cm.exception.msg)
         self.assertNotIn("j_v", (self.pa_root / "q2.txt").read_text())
 
+    def test_move_cuts_unclaimed_rows_in_lock(self):
+        # 往池外挪共享清单的行（#581 PR3）：核对与剪掉在同一把清单锁里（先剪源、再写目标），中间池内各台认领不到；认领着的行一律拒
+        calls = []
+        real = QCTL._run_remote
+
+        def spy(host, home, src, cfg, **kw):
+            calls.append(kw.get("op"))
+            return real(host, home, src, cfg, **kw)
+        with mock.patch.object(QCTL, "_run_remote", side_effect=spy):
+            QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(calls, ["queue_extract", "queue_add"])                  # 不再另删源（已在锁内剪掉）
+        self.assertNotIn("j_pend |", self.q_file.read_text())
+        self.assertIn("j_pend | echo pend", (self.pa_root / "q2.txt").read_text())
+        with self.assertRaises(QCTL.QueueError) as cm:                           # 认领着（在跑）的行不挪
+            QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend2"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertIn("j_pend2", self.q_file.read_text())
+        self.assertNotIn("j_pend2", (self.pa_root / "q2.txt").read_text())
+        self.assertGreaterEqual(cm.exception.code, 400)
+
+    def test_move_restores_cut_rows_when_target_fails(self):
+        # 剪下之后写目标失败：按原位置写回源清单（插在原来后面那一行之前），报 409 说明已写回
+        before = self.q_file.read_text().splitlines()
+        real = QCTL._run_remote
+
+        def fail_dst(host, home, src, cfg, **kw):
+            if kw.get("op") == "queue_add" and cfg.get("jobs") == "q2.txt":
+                raise QCTL.QueueError(502, "目标主机连不上")
+            return real(host, home, src, cfg, **kw)
+        with mock.patch.object(QCTL, "_run_remote", side_effect=fail_dst), self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIn("已把剪下的行写回源清单", cm.exception.msg)
+        self.assertEqual([l.split("|")[0].strip() for l in self.q_file.read_text().splitlines()], [l.split("|")[0].strip() for l in before])
+        self.assertNotIn("j_pend", (self.pa_root / "q2.txt").read_text())
+
+    def test_unreadable_state_refuses_in_lock_edits(self):
+        # 清单锁内改清单前读状态（#581）：只有不存在才算没有；current 读不了（这里换成目录）时挪、删、重试、重排、调并行数一律不改，
+        # 不把认领着的 j_pend2 当成没认领剪走或删掉
+        cur = self.st_dir / "current"
+        cur.rename(self.st_dir / "current.bak")
+        cur.mkdir()
+        before = self.q_file.read_text()
+        for fn in (lambda: QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend2"], snap=self.snap, ssh_fn=self._ssh),
+                   lambda: QCTL.rm_jobs(self.amy, "pa", "pool:gpu", "q1.txt", ["j_pend2"], snap=self.snap, ssh_fn=self._ssh),
+                   lambda: self.retry(["j_v"]),
+                   lambda: QCTL.set_par(self.amy, "pa", "pool:gpu", "q1.txt", 3, snap=self.snap, ssh_fn=self._ssh)):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                fn()
+            self.assertEqual(cm.exception.code, 503, cm.exception.msg)
+            self.assertIn("读不了清单的状态目录", cm.exception.msg)
+        self.assertEqual(self.q_file.read_text(), before)
+        self.assertNotIn("j_pend2", (self.pa_root / "q2.txt").read_text())
+        cur.rmdir()                                                              # 不存在才算没有：照常挪
+        QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=self._ssh)
+        self.assertIn("j_pend | echo pend", (self.pa_root / "q2.txt").read_text())
+
     def test_remote_list_lock_failure_refuses(self):
         # 清单短锁锁不上（共享盘没起 lockd 等）：远端脚本打出 503、退出，不往下改
         class NoLock:
