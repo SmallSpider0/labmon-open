@@ -1170,17 +1170,10 @@ module.exports = function register(ctx) {
     ok(!h.includes('style="color:var(--bad)">（显示 '), "操作中旧数据提示不应标红");
   });
   t("project", "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排", () => {
-    const sl = "pa/jobs/s.txt", lanes = [...PJ.lanes, {...PJ.lanes[0], id: sl, label: "车道 1", host: "pool:a100", root: "/data/me/proj-a/pa", queue: "jobs/s.txt",
-      pool: true, shared: "a100", managed: true, alive: false, par: 2, running_n: 2, total: 5, done: 1, failed: 0, unfinished: 4, waiting: null, stuck: null, fs_skew: null, eta_ts: NOW + 3 * H}];
-    const job = (id, status, kw) => ({id, est_min: 60.0, status, lane: sl, hold: false, group: null, dur_min: 60.0, dur_src: "清单估时", ...kw});
-    const jobs = [...PJ.jobs,
-      job("sh_1", "running", {host: "srv-a", start_ts: NOW - 20 * 60, elapsed_min: 20.0, remaining_min: 40.0, eta_ts: NOW + 40 * 60, speed: [], eta_source: "清单估时"}),
-      job("sh_2", "running", {host: "srv-b", frozen: true, start_ts: NOW - 50 * 60, elapsed_min: 50.0, remaining_min: 10.0, eta_ts: NOW + 10 * 60, speed: [], eta_source: "清单估时"}),
-      job("sh_3", "queued", {plan_start_ts: NOW + 40 * 60, eta_ts: NOW + 100 * 60}),
-      job("sh_v", "queued", {verify: true}),
-      job("sh_0", "done", {host: "srv-b", start_ts: NOW - 3 * H, end_ts: NOW - 2 * H, actual_min: 60.0})];
-    const hosts = [...PJ.hosts, {id: "pool:a100", label: "算力池 a100", pool: true, ok: true, error: null}];
-    const A = pjCtx({...PJ, lanes, jobs, hosts}, EVN), h = app(A); clean(h, "项目页");
+    const A = pjCtx(J("project_shared.json"), EVN), h = app(A); clean(h, "项目页");
+    has(h, "算力池里待放 1 条清单"); has(h, "算力池共享清单 1 条"); has(tips(h), "全池同时最多 2 行");   // 顶栏：共享清单不算“待放”，另写一项
+    const only = pjCtx({...J("project_shared.json"), lanes: J("project_shared.json").lanes.filter(l => !l.pool || l.shared)}, EVN), ho = app(only);
+    ok(!ho.includes("里待放 0 条") && ho.includes("算力池共享清单 1 条"), "只有共享清单时不写“里待放 0 条”：" + (ho.match(/.{60}里待放.{30}/) || [""])[0]);
     ok(run(A, "inPool(D.jobs.find(j => j.id === 'sh_3'))") === false, "共享车道的排队行不算“还在池里待放”");
     ok(run(A, "awayText(D.jobs.find(j => j.id === 'sh_1'))") === "由 srv-a 认领", "在跑的行写认领它的那台");
     has(run(A, "awayText(D.jobs.find(j => j.id === 'sh_2'))"), "所有权冻结", "失联主机认领的行标冻结");

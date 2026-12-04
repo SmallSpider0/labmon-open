@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O} = ctx;
+  const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
   // #72：换人登记了新的一台、旧的从列表去掉后，开着旧那台的抽屉跟到新的那台（地址原地换掉），不停在“已经没有这一台”
   t("overview", "换人后抽屉跟到新的那台", () => {
@@ -1347,8 +1347,7 @@ module.exports = function register(ctx) {
        "成员调度份额分段条内不应再强塞 <span> 截断文字");
     has(admPool, 'data-drw="#/pool/edit/shared">调权重</button>');
     // #581 池卡上的调度方式：开了共享队列的写认领中几行、积压几行；还没切过去的写原因（pool.mode_text 同一说法）
-    const SM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
-      mode: {want: "shared", now: "shared", why: null, lists: 1, claims: {"srv-a": 2}, backlog: 3}}))}}, ADMIN_ME);
+    const SM = accCtx(J("overview_shared.json"), ADMIN_ME);
     const smPool = page(SM, "#/pool"); clean(smPool, "#581 共享队列池卡");
     has(smPool, ">共享队列</span>"); has(smPool, "共享队列（池内各台逐行认领）；认领中 srv-a 2 行；积压 3 行");
     const SWM = accCtx({...OV, pool: {...OV.pool, pools: OV.pool.pools.map(p => ({...p, shared: true,
