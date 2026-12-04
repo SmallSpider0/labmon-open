@@ -940,16 +940,30 @@ def lane_key(j):
     return j["q"]["key"] if j.get("q") else j["key"]
 
 
-def hist_key(h, kind):
-    """同类记录的键（estimate、duration 用）。没记 project 的旧行按目录名猜，只供估时；份额（share）不认它们。"""
+HIST_KINDS = ("tag_name", "tag", "name", "queue")    # 同类记录的四种键（hist_keys）
+
+
+def hist_keys(h, kinds=HIST_KINDS):
+    """同类记录的键（estimate、duration、历史索引 HistIndex 与水印过滤用，唯一构造处）：按 kinds 的顺序给出元组，项目与同类名每行只算一次。
+    没记 project 的旧行按目录名猜，只供估时；份额（share）不认它们。"""
     proj = h.get("project") or (project_of(h["root"]) if h.get("root") else None)
-    if kind == "tag_name":
-        return ("tag_name", proj, h.get("tag"), base_name(h.get("name") or ""))
-    if kind == "tag":
-        return ("tag", proj, h.get("tag"))
-    if kind == "name":
-        return ("name", proj, base_name(h.get("name") or ""))
-    return ("queue", h.get("root"), h.get("queue"))
+    bn = base_name(h.get("name") or "") if "name" in kinds or "tag_name" in kinds else None
+    out = []
+    for kind in kinds:
+        if kind == "tag_name":
+            out.append(("tag_name", proj, h.get("tag"), bn))
+        elif kind == "tag":
+            out.append(("tag", proj, h.get("tag")))
+        elif kind == "name":
+            out.append(("name", proj, bn))
+        else:
+            out.append(("queue", h.get("root"), h.get("queue")))
+    return out
+
+
+def hist_key(h, kind):
+    """同类记录的一种键（hist_keys 取一个）。"""
+    return hist_keys(h, (kind,))[0]
 
 
 def ovr_fields(o, act):

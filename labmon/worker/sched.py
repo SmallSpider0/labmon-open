@@ -783,7 +783,7 @@ class HistIndex:
     """一份用量历史（load_hist 的结果，按结束时刻排好）的分组索引（#598）：estimate、cpu_hist_rows 与 duration 按同类的键取行，
     不再每次调用把整份历史扫一遍（全池几万行 × 每轮每个请求、推演里每个新的同卡并行数各扫一遍，共享模式下一轮要几分钟）。
     各组里的行保持原来的先后（同整份过滤），结果与逐行过滤一样。
-    - by：hist_key 的四种键（tag_name、tag、name、queue）→ 行；
+    - by：hist_keys 的四种键（tag_name、tag、name、queue）→ 行；
     - ok：项目 → duration 认的行（有用时、跑成功、没被停下重排）；ok_cls：(项目, 同类名) → 其中的同类；
     - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）；
     - est：estimate 的结果按它的全部输入记下（同一份历史与水印里同类、同提示值的估计一样）。"""
@@ -792,10 +792,10 @@ class HistIndex:
         self.by, self.ok, self.ok_cls, self._split, self._tiers = {}, {}, {}, {}, {}
         self.est = {}        # estimate 的结果：同一份历史里同类、同提示值的估计一样（每轮每个请求、推演与 offers 的每个候选都要）
         for h in rows:
-            proj = h.get("project") or (_C.project_of(h["root"]) if h.get("root") else None)
-            bn, tag = _C.base_name(h.get("name") or ""), h.get("tag")
-            for k in (("tag_name", proj, tag, bn), ("tag", proj, tag), ("name", proj, bn), ("queue", h.get("root"), h.get("queue"))):
+            ks = _C.hist_keys(h)
+            for k in ks:
                 self.by.setdefault(k, []).append(h)
+            _, proj, bn = ks[2]                    # name 键：(name, 项目, 同类名)
             if h.get("min") and ran_ok(h) and not h.get("requeued"):
                 self.ok.setdefault(proj, []).append(h)
                 self.ok_cls.setdefault((proj, bn), []).append(h)
@@ -863,10 +863,9 @@ def hist_after_reset(rows, resets):
         return rows
     out = []
     for h in rows:
-        proj = h.get("project") or (_C.project_of(h["root"]) if h.get("root") else None)
+        _, proj, hname = _C.hist_key(h, "name")
         t1 = h.get("t1") if h.get("t1") is not None else (h.get("e") or 0)
         htag = h.get("tag")
-        hname = _C.base_name(h.get("name") or "")
         drop = False
         for r in valid:
             if r["project"] != proj:

@@ -324,8 +324,10 @@ class HistIndexTest(unittest.TestCase):
         ix = M.hist_index(hist)
         self.assertIs(M.hist_index(hist), ix)                                          # 同一份只建一次
         for h in hist:
+            self.assertEqual({k for k, v in ix.by.items() if any(x is h for x in v)}, set(C.hist_keys(h)))   # 索引与查询同一个键构造（hist_keys）
             for kind in ("tag_name", "tag", "name", "queue"):
                 k = C.hist_key(h, kind)
+                self.assertEqual(k, C.hist_keys(h)[C.HIST_KINDS.index(kind)])
                 self.assertEqual(list(ix.rows(k)), [x for x in hist if C.hist_key(x, kind) == k])
         for proj in ("pa", "pb", None):
             ok = [h for h in hist if h.get("min") and M.ran_ok(h) and not h.get("requeued") and C.hist_key(h, "name")[1] == proj]
