@@ -1079,6 +1079,32 @@ class SharedClaimTest(UnitBase):
         self.assertTrue(Path(q["state"], "j1.failed").exists())
         self.assertEqual(self.cur(q), [])
 
+    def test_settle_keeps_rc_until_row_removed(self):
+        # 提交点是删行：写下 .done 之后删行写不下（共享盘 EIO），本次退出码要留着；worker 重启（延期缓存没了）接管时按它再提交一次，
+        # 不当成没留退出码记待核验，结果记录也不丢
+        q = self.shared(["j1|true   # gpus=0"])
+        self.tick(self.w)
+        (k, j), = self.w.running.items()
+        self.wait_gone(j["pid"])
+        real, n = self.m.queue._put_cur, []
+
+        def flaky(st, lines):
+            n.append(1)
+            if len(n) == 1:
+                raise OSError(5, "Input/output error")
+            return real(st, lines)
+        with mock.patch.object(self.m.queue, "_put_cur", side_effect=flaky):
+            self.w.finish(k)
+        self.assertEqual(len(self.w.unsettled), 1)
+        self.assertTrue(Path(q["state"], "j1.a1.rc").exists())
+        self.assertEqual([l.split()[0] for l in self.cur(q)], ["j1"])
+        w2 = self.hosts.worker("t")
+        self.tick(w2)
+        self.assertEqual(sorted(p.name for p in Path(q["state"]).glob("j1.*")), ["j1.done"])
+        self.assertEqual(self.cur(q), [])
+        rows = [json.loads(l) for l in Path(w2.p.usage).read_text().splitlines() if json.loads(l)["name"] == "j1"]
+        self.assertEqual([(r["rc"], r["requeued"], r["attempt"]) for r in rows], [("0", False, 1)])
+
     def test_claim_lock_failure_does_not_start(self):
         q = self.shared(["j1|sleep 30   # gpus=0"])
         with mock.patch.object(self.m.osutil, "lock_file", side_effect=OSError(37, "No locks available")):

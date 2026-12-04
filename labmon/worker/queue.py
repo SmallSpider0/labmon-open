@@ -501,8 +501,9 @@ def confirm_claim(q, name, host, attempt, pid):
 
 def settle(q, name, pid, host, attempt, marks=()):
     """共享清单收尾一格（清单锁内，锁不上抛 OSError）：核对 current 里还是这一格（名称、PID、主机、attempt），才写标记 marks [(扩展名, 内容)]、
-    删掉退出码文件与这一行，返回 True；行已不在（被显式重试隔离，旧 owner 回来晚了）什么都不写，返回 False：这次结果作废。
-    几台同时收尾同一格（owner 已归还、池内别的成员代收）也只做一次。"""
+    删掉这一行（提交点），再清掉退出码文件，返回 True；行已不在（被显式重试隔离，旧 owner 回来晚了）什么都不写，返回 False：这次结果作废。
+    几台同时收尾同一格（owner 已归还、池内别的成员代收）也只做一次。删行写不下时抛 OSError：标记可能已写、这一行与退出码都还在，
+    接着重试或接管、代收时按同一个退出码再提交一次（结果一样）；退出码在删行之后才清，清不掉不影响已提交的结果。"""
     st = q["state"]
     with list_lock(q, required=True):
         lines = _cur_lines(st)
@@ -511,10 +512,12 @@ def settle(q, name, pid, host, attempt, marks=()):
             return False
         for ext, text in marks:
             _C.write(os.path.join(st, name + ext), text)
-        for f in {rc_path(st, name, attempt), rc_path(st, name)}:
-            if os.path.exists(f):
-                os.remove(f)
         _put_cur(st, keep)
+        for f in {rc_path(st, name, attempt), rc_path(st, name)}:
+            try:
+                os.remove(f)
+            except OSError:                       # 已提交：没有或一时删不掉都不影响结果（按 attempt 分开，新的一次不会读到它）
+                pass
         return True
 
 

@@ -1023,11 +1023,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 except OSError as e:              # 锁不上：current 里的行留着，提交之后的事都交给 drain_unsettled 每轮重试（unsettled）
                     pending = (q["key"], name, att or j["pid"])
                     self.wlog("清单锁不上，%s 的收尾留到下一轮：%s" % (name, e))
-            elif state_ok and not shared:
-                if os.path.exists(rcf):
-                    os.remove(rcf)
+            elif state_ok and not shared:         # 先删行再清退出码：删行写不下时接管还能按退出码收尾（同 queue.settle）
                 with _Q.cur_lock(q):
                     _Q.drop_current(q["state"], name, j["pid"])
+                if os.path.exists(rcf):
+                    os.remove(rcf)
             gk = "stop" if requeue else "fail" if failed else "done"
             if not pending:                       # 提交了或确认作废：结果消息、成组结果、完成事件、主副本（after_commit）
                 self.after_commit(j, gk, done_ok and committed, mins, notes)
