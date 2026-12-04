@@ -780,12 +780,13 @@ class Fleet:
         groups: dict[str, list[str]] = {}
         per_user: dict[str, list[str]] = {}
         with self.lock:                              # 备用（#163）时 fleet.tick 什么都不做
-            if LS.primary():                         # 可删（#632 迁移，fleetops.migrate_off）：部署后主看板跑过一轮就删这几行，最晚 2026-12-18
+            if LS.primary():                         # 关了机、登记还没删成的再删（#632）
                 try:
-                    for m in FO.migrate_off():
+                    FO.migrate_off()                 # 可删（#632 迁移）：部署后主看板跑过一轮就删这一行，最晚 2026-12-18
+                    for m in FO.finish_drops():
                         log("组内服务器：" + m)
-                except Exception as e:  # noqa: BLE001 — 迁移出错只记下，探测照常，下一轮再迁
-                    log(f"组内服务器：已关机的这轮没删成登记（#632 迁移，下一轮再试）：{e!r}")
+                except Exception as e:  # noqa: BLE001 — 删不成只记下，探测照常，下一轮再删
+                    log(f"组内服务器：已关机的这轮没删成登记（下一轮再试）：{e!r}")
             msgs = F.tick(force=force, busy=FO.busy(), groups=groups, per_user=per_user)
         F.notify_tick(groups, per_user)              # 掉线/恢复/租期归 host_lease、保活守护归 fleet_ops，未入池机另推非管理员持有人
         for m in msgs:

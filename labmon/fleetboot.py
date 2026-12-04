@@ -401,11 +401,13 @@ def _octet(x: str) -> str:
 
 
 def ext_host(ip: str | None, cfg: dict) -> str | None:
-    """平台给的内网 IP（192.0.2.29）→ 本机连它用的 ssh 目标（root@198.51.100.29）：按已知的服务器与开机参数换算。"""
+    """平台给的内网 IP（192.0.2.29）→ 本机连它用的 ssh 目标（root@198.51.100.29）：按已知的服务器与开机参数换算。
+    关了机删掉登记的那几台（boot.json 的 dropped 记着 ssh，#632）也算：池里最后一台关了，开新的照样认得出节点。"""
     if not ip:
         return None
     b = load_json(F.state_file("boot.json"), {})
     pairs = [(b[s["id"]]["ip"], s["ssh"]) for s in slots(cfg) if (b.get(s["id"]) or {}).get("ip")]
+    pairs += [(e["ip"], d["ssh"]) for e in b.values() if e.get("ip") and (d := e.get("dropped")) and d.get("ssh")]
     for kip, ssh in pairs:
         if kip == ip:
             return ssh

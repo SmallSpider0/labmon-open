@@ -409,8 +409,8 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("下一轮采集会自动拉起 worker", note_lent)
         self.assertNotIn("「开保活」", note_lent)
         self.assertIn("29 的停止请求", FO._note("swap", m, "DD", {"stop_sent": True}))             # 自用主机按主机名称叫
-        self.assertIn("这台已从清单删掉登记；新作业还没登记上：要接着开就在这个池点「+ 开新的」", FO._note("swap", a, "DD", {"stopped": True}))
-        self.assertTrue(FO._note("off", a, "AA", {"stopped": True}).endswith("已从清单删掉登记。"))
+        self.assertIn("这台从清单删掉登记（这次没删成的，看板下一轮自动再删）；新作业还没登记上：要接着开就在这个池点「+ 开新的」", FO._note("swap", a, "DD", {"stopped": True}))
+        self.assertTrue(FO._note("off", a, "AA", {"stopped": True}).endswith("看板下一轮自动再删）。"))
         self.assertIn("已标成归还；DD 的新作业还没提交：要接着开就在这个池点「+ 开新的」", FO._note("swap", m, "DD", {"stopped": True}))
         self.assertIn("不要再开机，免得重复开", FO._note("open", None, "EE", {"submit_sent": True}))
         self.assertIn("「开保活」；不要再开机", FO._note("swap", a, "DD", {"up": True}))
@@ -902,25 +902,59 @@ class FleetOpsTest(unittest.TestCase):
         self.assertFalse(any("AA" in m for m in issues), issues)               # 关了机的不再报“平台上没有运行中的”
         self.assertTrue(any("CC" in m and "没有运行中" in m for m in issues), issues)
         self.assertNotIn("a", FO.platform_state()["stopped"])
+        # 池里最后一台关了（别的都没留内网 IP）：节点地址照样从 dropped 记的 ssh 换算出来，开新的认得出节点（#638 审查）
+        ip = FO.boot()["a"]["ip"]
+        F.edit_state("boot.json", lambda b: [e.pop("ip", None) for k, e in b.items() if k != "a"])
+        self.assertEqual(FO.boot()["a"]["dropped"]["ssh"], "root@198.51.100.29")
+        self.assertEqual(FB.ext_host(ip, F.conf()), "root@198.51.100.29")
+        self.assertEqual(FB.ext_host("192.0.2.31", F.conf()), "root@198.51.100.31")
+
+    def test_off_remove_fails_then_retry(self):
+        """#638 审查：关机时删登记那步写不进清单（权限等）：作业已停，boot.json 记着 dropped.pending，登记还在；
+        自动拉起不把它当异常停机，主看板下一轮 finish_drops 再删（还写不进就照旧抛出、pending 留着），删成了去掉 pending。"""
+        hf = self.write_fleet_hosts()
+        self.sync()
+        with unittest.mock.patch.object(FO.C, "remove_fleet_server", side_effect=PermissionError("只读")):
+            op = self.renew(["a"], code=None, kind="off", hosts=None)
+            self.assertIn("只读", op["error"])
+            self.assertIn('id = "a"', hf.read_text())
+            self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+            with self.assertRaises(PermissionError):
+                FO.finish_drops()
+            self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+        with unittest.mock.patch.object(FO, "op", return_value={"active": True, "kind": "renew"}):
+            self.assertEqual(FO.finish_drops(), [])                            # 平台操作在做：这轮不动
+        self.assertEqual(FO.finish_drops(), ["AA（a）已关机，从清单删掉登记"])
+        self.assertEqual([s["id"] for s in F.conf()["servers"]], ["b", "c"])
+        self.assertFalse(FO.drop_pending(FO.boot()["a"]))
+        self.assertEqual(FO.finish_drops(), [])
+        hf.write_text(hf.read_text() + f'\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n')
+        self.assertEqual(FO.finish_drops(), [])                                # 删成以后手工登记回来的不再删
+        self.assertIn("a", [s["id"] for s in F.conf()["servers"]])
 
     def test_migrate_off(self):
-        """#632 迁移（可删）：#632 之前关机只在 boot.json 记 off、登记留着。主看板跑一轮就删掉那一块、off 换成 dropped；只认旧键，迁完不再动，
-        手工重新登记回来的不会被再删；已不在清单里的只换键；有平台操作在做时这轮不动。"""
+        """#632 迁移（可删）：#632 之前关机只在 boot.json 记 off、登记留着。主看板一轮里先把 off 换成 dropped（还登记着的记 pending），
+        紧接着 finish_drops 删掉那一块；只认旧键，迁完不再动，手工重新登记回来的不会被再删；已不在清单里的只换键；有平台操作在做时这轮不动。"""
         hf = self.write_fleet_hosts()
         self.sync()
         F.edit_state("boot.json", lambda b: (b["a"].update(off={"t": 1000, "holder": "AA"}),
                                              b.setdefault("gone", {}).update(pool=PUB, ports={"22": "15009"}, off={"t": 900, "holder": "GG"})))
         with unittest.mock.patch.object(FO, "op", return_value={"active": True, "kind": "renew"}):
-            self.assertEqual(FO.migrate_off(), [])                             # 平台操作在做：这轮不动
+            FO.migrate_off()                                                   # 平台操作在做：这轮不动
         self.assertIn('id = "a"', hf.read_text())
-        self.assertEqual(FO.migrate_off(), ["#632 迁移：已关机的 AA（a）从清单删掉登记"])
+        self.assertIn("off", FO.boot()["a"])
+        FO.migrate_off()
+        self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+        self.assertFalse(FO.drop_pending(FO.boot()["gone"]))
+        self.assertEqual(FO.finish_drops(), ["AA（a）已关机，从清单删掉登记"])
         self.assertEqual([s["id"] for s in F.conf()["servers"]], ["b", "c"])
         b = FO.boot()
-        self.assertEqual((b["a"]["dropped"], "off" in b["a"]), ({"t": 1000, "holder": "AA", "port": 15001, "pool": PRIV}, False))
-        self.assertEqual((b["gone"]["dropped"], "off" in b["gone"]), ({"t": 900, "holder": "GG", "port": 15009, "pool": PUB}, False))
+        self.assertEqual((b["a"]["dropped"], "off" in b["a"]), ({"t": 1000, "holder": "AA", "port": 15001, "pool": PRIV, "ssh": "root@198.51.100.29"}, False))
+        self.assertEqual((b["gone"]["dropped"], "off" in b["gone"]), ({"t": 900, "holder": "GG", "port": 15009, "pool": PUB, "ssh": None}, False))
         self.assertEqual(FB.back_port(F.conf(), PRIV, "AA"), 15001)
         hf.write_text(hf.read_text() + f'\n[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n')
-        self.assertEqual(FO.migrate_off(), [])                                 # 迁完不再触发：手工登记回来的不删
+        FO.migrate_off()
+        self.assertEqual(FO.finish_drops(), [])                                # 迁完不再触发：手工登记回来的不删
         self.assertIn("a", [s["id"] for s in F.conf()["servers"]])
 
     def test_off_gone(self):
@@ -1033,7 +1067,7 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.fail["/submitWork/addWorkTask"] = "资源不足"
         op = self.renew(["a"], code=None, kind="swap", person="DD")
         self.assertIn("资源不足", op["error"])
-        self.assertIn("已从清单删掉登记", op["server"])
+        self.assertIn("这台从清单删掉登记", op["server"])
         self.assertIn("「+ 开新的」", op["server"])
         self.assertEqual(self.hosts, [("remove", "a")])
         self.assertEqual(FO.boot()["a"]["dropped"]["holder"], "AA")

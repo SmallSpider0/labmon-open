@@ -381,6 +381,11 @@ auto_recover_cool_min = 30
         FO.auto_recover_tick(cfg, hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
 
+        # b 关了机、登记还没删成（dropped.pending，finish_drops 下一轮再删；#638 审查）：还登记着也不当异常停机拉起
+        self._save_boot("b", "BB", 15002, pool=PUB, dropped={"t": round(now - 600), "holder": "BB", "port": 15002, "pool": PUB, "pending": True})
+        FO.auto_recover_tick(self._cfg(), hosts=[], t=now)
+        self.assertEqual(self.plat.calls, [])
+
         # 取消豁免但在备用节点：同样跳过
         FO.set_skip_recover("a", False, cfg=cfg, account="boss", t=now)
         with mock.patch.object(LS, "primary", return_value=False):

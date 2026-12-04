@@ -931,7 +931,7 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
         if old.get("mine"):
             return (f"你的自用主机 {old['id']} 的作业已停、已标成归还"
                     + (f"；{name} 的新作业还没提交：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
-        return (f"{old['holder']} 的作业已停，这台已从清单删掉登记"
+        return (f"{old['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
                 + ("；新作业还没登记上：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
     if x.get("stop_sent"):
         return f"{old['label'] if old.get('mine') else old['holder']} 的停止请求已发出，还没确认停下：到平台上看它的状态。"
@@ -1294,35 +1294,63 @@ def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool 
 
 def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
     """组内服务器关了机就删掉登记（#632，维护者 12-04 定：不收起、不留关机的卡）：boot.json 这一台记 dropped
-    （rec 的关机时刻 t 与当时的使用人 holder，加端口与池：开新的时 fleetboot.back_port 沿用端口），开机参数留着当池的模板作业与新的人默认；
-    再从主机清单删掉 [[fleet.servers]] 这一块（hosts["remove"]，即 config.remove_fleet_server）。先记后删：删块出错时这次报错，再删一次就行。"""
-    sid = s["id"]
-
-    def upd(b):
-        e = b.setdefault(sid, {})
-        e.pop("off", None)
-        e.update(dropped={**rec, "port": int(s["port"]), "pool": s["pool"]}, **({"job_id": oj.get("id"), "job": s["job"]} if oj else {}))
-    F.edit_state("boot.json", upd)
-    hosts["remove"](sid)
+    （rec 的关机时刻 t 与当时的使用人 holder，加端口、池与 ssh 目标：开新的时 fleetboot.back_port 沿用端口，fleetboot.ext_host 换算节点地址），
+    开机参数留着当池的模板作业与新的人默认；再从主机清单删掉 [[fleet.servers]] 这一块（hosts["remove"]，即 config.remove_fleet_server）。
+    先记 pending 再删、删成了才去掉：删块出错时这次报错，主看板下一轮 finish_drops 再删。"""
+    F.edit_state("boot.json", lambda b: _mark_dropped(b, s, rec, oj, pending=True))
+    hosts["remove"](s["id"])
+    F.edit_state("boot.json", lambda b: _unpend(b, s["id"]))
 
 
-def migrate_off(t: float | None = None) -> list[str]:
-    """可删（#632 迁移）：部署后主看板的组内探测线程跑过一轮就删，最晚 2026-12-18（连同 serve.Fleet.tick 里调它的那几行）。
-    #632 之前关机只在 boot.json 记 off、登记留着：逐台删掉 [[fleet.servers]] 里那一块（已不在清单里的跳过），再把 off 换成 dropped。
-    只认旧键 off，迁完不再触发；有平台操作在做时这轮不动（开机、换人可能正动着同一台）。返回给服务日志的话。"""
-    olds = {k: e["off"] for k, e in boot().items() if isinstance(e.get("off"), dict)}
-    if not olds or op().get("active"):
+def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
+    e = b.setdefault(s["id"], {})
+    e.pop("off", None)
+    e.update(dropped={**rec, "port": int(s.get("port") or 0), "pool": s.get("pool"), "ssh": s.get("ssh"), **({"pending": True} if pending else {})},
+             **({"job_id": oj.get("id"), "job": s["job"]} if oj else {}))
+
+
+def _unpend(b: dict, sid: str) -> None:
+    ((b.get(sid) or {}).get("dropped") or {}).pop("pending", None)
+
+
+def drop_pending(e: dict | None) -> bool:
+    """这一台在看板上关了机、登记还没删成（dropped.pending）：auto_recover 不拉起它，finish_drops 下一轮再删。"""
+    return bool(((e or {}).get("dropped") or {}).get("pending"))
+
+
+def finish_drops() -> list[str]:
+    """关了机、登记还没删成的（_drop 删块那步出错，或 #632 迁移刚换上的），主看板每轮再删一次；删成了去掉 pending（#632）。
+    只认 pending：之后手工重新登记同一个 id 的不动。有平台操作在做时这轮不动。返回给服务日志的话；删不成的照旧抛出，下一轮再试。"""
+    if op().get("active"):
+        return []
+    todo = [sid for sid, e in boot().items() if drop_pending(e)]
+    if not todo:
         return []
     reg = {x["id"]: x for x in (F.conf() or {"servers": []})["servers"]}
     out = []
-    for sid, o in olds.items():
-        e = boot().get(sid) or {}
-        s = reg.get(sid) or {"id": sid, "pool": e.get("pool"), "port": (e.get("ports") or {}).get("22") or 0}
-        rec = {"t": o.get("t") or round(time.time() if t is None else t), "holder": o.get("holder") or e.get("holder")}
-        _drop({"remove": C.remove_fleet_server if sid in reg else lambda _sid: None}, s, rec)
+    for sid in todo:
         if sid in reg:
-            out.append(f"#632 迁移：已关机的 {rec['holder']}（{sid}）从清单删掉登记")
+            C.remove_fleet_server(sid)
+            out.append(f"{reg[sid].get('holder')}（{sid}）已关机，从清单删掉登记")
+        F.edit_state("boot.json", lambda b, k=sid: _unpend(b, k))
     return out
+
+
+def migrate_off(t: float | None = None) -> None:
+    """可删（#632 迁移）：部署后主看板的组内探测线程跑过一轮就删，最晚 2026-12-18（连同 serve.Fleet.tick 里调它的那一行）。
+    #632 之前关机只在 boot.json 记 off、登记留着：把 off 换成 dropped（端口、池、ssh 取登记，已不在清单里的取开机参数；还登记着的记 pending），
+    删登记交给紧接着的 finish_drops（删不成下一轮再删）。只认旧键 off，换完不再触发；有平台操作在做时这轮不动。"""
+    if op().get("active") or not any(isinstance(e.get("off"), dict) for e in boot().values()):
+        return
+    reg = {x["id"]: x for x in (F.conf() or {"servers": []})["servers"]}
+    now = round(time.time() if t is None else t)
+
+    def upd(b):
+        for sid, e in b.items():
+            if isinstance(o := e.get("off"), dict):
+                s = reg.get(sid) or {"id": sid, "pool": e.get("pool"), "port": (e.get("ports") or {}).get("22") or 0}
+                _mark_dropped(b, s, {"t": o.get("t") or now, "holder": o.get("holder") or e.get("holder")}, pending=sid in reg)
+    F.edit_state("boot.json", upd)
 
 
 def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[dict], plan: dict, nj: dict, name: str, hosts: dict, t1: float, to_me: bool) -> tuple[dict, dict]:
@@ -2040,8 +2068,8 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         if _same_down(ar["tried"].get(sid), since):
             continue
         c = (boots.get(sid) or {}).get("clone")
-        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]):
-            continue
+        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]) or drop_pending(boots.get(sid)):
+            continue                                # 在看板上关了机、登记还没删成的（finish_drops 下一轮再删）不当异常停机拉起
         cands.append((since, s))
     cands.sort(key=lambda x: x[0])
 
