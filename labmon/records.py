@@ -134,6 +134,11 @@ EVENT_KINDS = {
 }
 
 
+# 无项目归属、对这台主机的普通用户可见，但 detail 是 worker 原始输出的记录（拉起时 worker ls 列着各项目的清单路径与任务名、worker.log 末尾）：
+# 普通用户只看正文、不给 detail（users.event_view，/records.json、项目页 events.json、labmon records 共用）；搜索也不搜它的 detail（免得按词试出内容），#599 审查
+RAW_DETAIL_KINDS = frozenset({"relaunch"})
+
+
 def log_events(evs: list[dict], t: float | None = None) -> None:
     """记一条或几条记录（自用主机、组内服务器、平台操作、配置改动都记在这一个文件里，保留一年）。
     每条 {"kind", "msg"}，可带 "host"（主机或服务器 id）、"hosts"（一次动了几台）、"who"（与哪个人有关）、"detail"（细节，页面上写在正文下面）；
@@ -525,7 +530,8 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
     def _hay(e: dict, stem: str | None) -> str:
         tr = _triage_of(e, stem)
         extra = f" {tr.get('note') or ''} #{tr['issue']}" if isinstance(tr, dict) and tr.get("issue") is not None else (f" {tr.get('note') or ''}" if isinstance(tr, dict) else "")
-        return f"{e.get('msg') or ''} {e.get('detail') or ''} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
+        det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
+        return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}".lower()
 
     def _push(et: float, order_neg: int, e: dict, stem: str | None) -> None:
         if use_heap:

@@ -1048,7 +1048,8 @@ def records(pid: str, host: str | None = None, cat: str | None = None, q: str | 
         elif host not in hosts:
             o.err(f"[labmon] 主机 {host} 不在项目 {pid} 用的主机里（{'、'.join(hosts) or '还没有'}）")
             return o.done(3, data=[])
-    rows = project_rows(pid, hosts, host_filter, cat, q, limit, see)
+    ev_v = U.event_view(who)
+    rows = [ev_v(e) for e in project_rows(pid, hosts, host_filter, cat, q, limit, see)]
     if not rows:
         o.p("[labmon] 没有符合的记录")
     for e in rows:

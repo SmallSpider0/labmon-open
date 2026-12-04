@@ -1411,6 +1411,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     return out
 
 
+TICK_SLOW_MARK = "这一轮用了"                          # worker 单轮慢时写进 worker.log 的那一行的开头（worker.core.Worker.tick，#599）
 HEALTH_KEYS = ("fails", "down", "since", "warned", "started", "miss", "lease_end", "active_projects")
 RELAUNCH_GAP = 600
 
@@ -1453,7 +1454,8 @@ def relaunch(snap: dict, start=None) -> list[str]:
             if rec.get("slow") != key:
                 last[h["id"]] = {**rec, "slow": key}
                 msg = f"{h['label']}：{rs['why']}"
-                log_events([{"kind": "worker_slow", "host": h["id"], "msg": msg, "detail": "\n".join((h.get("log") or [])[-3:])}])
+                tl = next((ln for ln in reversed(h.get("log") or []) if TICK_SLOW_MARK in ln), None)   # 只带 worker 自己写的各阶段耗时那一行：别的日志行可能有别人的清单路径、任务名（同机普通用户看得到这条记录）
+                log_events([{"kind": "worker_slow", "host": h["id"], "msg": msg, **({"detail": tl} if tl else {})}])
                 out.append(msg)
             continue
         if not rs["can_relaunch"]:

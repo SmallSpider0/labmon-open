@@ -829,6 +829,20 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(self.call(path, body, tok=amy)[0], 201)       # 过了 24 小时又能交
         self.assertEqual(len(json.loads(self.call(index, tok=watcher)[2])["reports"]), 4)
 
+    def test_records_relaunch_detail_admin_only(self):
+        # #599 审查：同机普通用户经 /records.json 看得到主机级的拉起记录，但看不到 worker 原始输出（detail）；管理员照看
+        admin = make_token(scopes=("admin",))
+        amy = make_token("amy", role="user", scopes=("read",))
+        K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nusers = ["amy"]\n')
+        log_events([{"kind": "relaunch", "host": "a", "msg": "a：worker 不在，已重新拉起", "detail": "清单 /data/bob/secret/jobs.txt"}])
+        def rows(tok, q=""):
+            return [r for r in json.loads(self.call(self.lan + "/records.json" + q, tok=tok)[2])["rows"] if r["kind"] == "relaunch"]
+        mine = rows(amy)
+        self.assertEqual(len(mine), 1)
+        self.assertNotIn("detail", mine[0])
+        self.assertEqual(rows(amy, "?q=secret"), [])
+        self.assertEqual(rows(admin)[0]["detail"], "清单 /data/bob/secret/jobs.txt")
+
     def test_report_kind_and_triage_isolation(self):
         admin = make_token("boss", role="admin", scopes=("admin",))
         watcher = make_token("boss", role="admin", scopes=("reports",))
@@ -2946,7 +2960,8 @@ class RelaunchTest(unittest.TestCase):
                 hd.mkdir(parents=True)
                 now = time.time()
                 (hd / "status.json").write_text(json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
-                (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n")
+                (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n"
+                                               "2026-12-04 10:00:01 清单 /data/other-user/secret/jobs.txt 文件有变动\n")
                 h = {"id": "h1", "label": "H1", "worker_home": str(wh), "ssh": None, "port": 22, "worker": "auto"}
                 sd = state_dir()
 
@@ -2970,7 +2985,7 @@ class RelaunchTest(unittest.TestCase):
                 self.assertIn("H1：worker 在但这一轮慢（状态停在", msgs[0])
                 evs = [r for r in records(host="h1") if r["kind"] == "worker_slow"]
                 self.assertEqual(len(evs), 1)
-                self.assertIn("推演 280 秒", evs[0]["detail"])
+                self.assertEqual(evs[0]["detail"], "2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒")   # 只带耗时那一行，别的日志行（别人的清单路径）不进记录
                 for pid in (gone.pid, os.getpid()):                            # 已退出的 PID、被别的进程占用的 PID（命令行不含 labmon_worker）
                     e = entry(pid)
                     self.assertEqual((e["worker_alive"], e["worker_slow"]), (False, False))
@@ -2989,6 +3004,26 @@ class RelaunchTest(unittest.TestCase):
                 wk.wait()
                 for k, v in old.items():
                     os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+
+    def test_relaunch_raw_detail_admin_only(self):
+        # #599 审查：拉起记录的 detail 是 worker 原始输出（worker ls 列着同机各项目的清单路径与任务名），主机级、无项目归属，
+        # 同机普通用户看得到这条记录：只给正文、不给 detail，按词搜也搜不到它的 detail；管理员原样；worker_slow 的耗时行照给
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("LABMON_STATE")
+            os.environ["LABMON_STATE"] = td
+            try:
+                log_events([{"kind": "relaunch", "host": "h", "msg": "H：worker 不在，已重新拉起", "detail": "队列 /data/bob/secret/jobs.txt"},
+                            {"kind": "worker_slow", "host": "h", "msg": "H：worker 在但这一轮慢", "detail": "这一轮用了 290 秒：推演 280 秒"}])
+                rows = records(host="h")
+                usr, adm = U.event_view(U.Ident("alice", "user", frozenset(), "session", "k")), U.event_view(U.Ident("root", "admin", frozenset(), "session", "k"))
+                by = {e["kind"]: e for e in rows}
+                self.assertNotIn("detail", usr(by["relaunch"]))
+                self.assertEqual(adm(by["relaunch"])["detail"], "队列 /data/bob/secret/jobs.txt")
+                self.assertEqual(usr(by["worker_slow"])["detail"], "这一轮用了 290 秒：推演 280 秒")
+                self.assertEqual(records(host="h", q="secret"), [])
+                self.assertEqual(len(records(host="h", q="推演")), 1)
+            finally:
+                os.environ.pop("LABMON_STATE") if old is None else os.environ.__setitem__("LABMON_STATE", old)
 
     def test_slow_worker_first_tick_and_member_manage(self):
         # 新容器里刚拉起的 worker 第一轮就慢、还没写出 status.json：进程在也算慢、不再拉；组员服务器卡片的说明跟着 relaunch_state 走（#599）
