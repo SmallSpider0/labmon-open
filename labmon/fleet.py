@@ -827,6 +827,28 @@ def _roll_hour(sid: str, st: dict, t: float) -> None:
         st.pop("acc")
 
 
+def _merge_acc(dst: dict, src: dict) -> None:
+    """同一台同一小时的两份累计合成一份：数值相加，按人拆的 bw 与各状态计数 c 逐层相加；h、holder 留 dst 的。"""
+    for k, v in src.items():
+        if isinstance(v, dict):
+            _merge_acc(dst.setdefault(k, {}), v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and k != "h":
+            dst[k] = dst.get(k, 0) + v
+
+
+def _take_acc(sid: str, st: dict, acc: dict, t: float) -> None:
+    """把这台在另一处记的累计接过来（组内服务器的 state.json 与自用主机的 mine.json 之间，换给自己、自用主机换给别人时同一个 id 换了地方，#632）：
+    同一小时的合成一份，不同小时的早的那份照常整点写出、晚的接着用。一台一小时只留一份、只写一行。"""
+    cur = st.get("acc")
+    if not cur:
+        st["acc"] = acc
+    elif cur["h"] == acc["h"]:
+        _merge_acc(cur, acc)
+    else:
+        old, st["acc"] = sorted((cur, acc), key=lambda x: x["h"])
+        _roll_hour(sid, {"acc": old}, t)
+
+
 def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
     """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl（_roll_hour）。a 为 None 是掉线。
     by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
@@ -843,23 +865,48 @@ def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) ->
 
 def record_mine(xs: list[dict], t: float, cfg: dict) -> None:
     """自用主机记进使用记录（每轮全局采集后调）：xs 是 fleetboot.mine 给了快照的各行。掉线记掉线；没有新鲜样本的（本机不在内网、
-    worker 状态过期或停了）不记，等同探针的“没探到”。当前小时的累计在 mine.json（_tick 会删掉 state.json 里不在 [[fleet.servers]] 的键）。
+    worker 状态过期或停了）不记，等同探针的“没探到”。当前小时的累计在 mine.json（_tick 会删掉 state.json 里不在 [[fleet.servers]] 的键）；
+    同一个 id 在两处换了地方（换给自己、自用主机换给别人）这里把累计接过来合成一份（_take_acc），归还了不再用的整点写出后去掉（#632）。
     逐次样本 series/<id>.jsonl 与探针同形（_series_row），每台每 interval 最多一行（与探针同样的密度；上次写的时刻记在 series_t），
     组内页抽屉的曲线读它；小时行照旧每轮记。"""
+    mine_ids = {x["id"] for x in xs}
     xs = [x for x in xs if x.get("sample") or x.get("state") == "down"]
-    if not xs:
+    sf, mf = state_file("state.json"), state_file("mine.json")
+    if not xs and not mf.exists():
         return
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(state_dir() / "lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        sts = load_json(state_file("mine.json"), {})
+        sts, fsts = load_json(mf, {}), _load_state()
+        fleet_ids = {s["id"] for s in cfg["servers"]}
+        moved = False
+        for k in list(sts):                          # 不再是自用主机的：同一个 id 成了组内服务器的，累计交给 state.json；都不是的（已归还），整点写出后去掉
+            if k in mine_ids:
+                continue
+            acc = sts[k].pop("acc", None)
+            if acc and k in fleet_ids:
+                _take_acc(k, fsts.setdefault(k, {}), acc, t)
+                moved = True
+            elif acc:
+                sts[k]["acc"] = acc
+                _roll_hour(k, sts[k], t)
+            if not sts[k].get("acc"):
+                sts.pop(k)
+        for k in mine_ids & set(fsts):               # 组内服务器换给自己、同一个 id 接成自用主机：_tick 留着的这一小时累计接过来
+            if acc := fsts[k].pop("acc", None):
+                _take_acc(k, sts.setdefault(k, {}), acc, t)
+                moved = True
+            if not fsts[k]:
+                fsts.pop(k)
         for x in xs:
             st, a = sts.setdefault(x["id"], {}), None if x.get("state") == "down" else x["sample"]
             _hour(st, x, a, t)
             if t - st.get("series_t", 0) >= cfg["interval"]:
                 append_row(state_dir() / "series" / f"{x['id']}.jsonl", _series_row(a, t), SERIES_KEEP, t)
                 st["series_t"] = round(t)
-        save_json(state_file("mine.json"), sts)
+        save_json(mf, sts)
+        if moved:
+            save_json(sf, fsts)
 
 
 def accs() -> dict:
