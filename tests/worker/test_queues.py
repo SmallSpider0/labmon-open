@@ -764,6 +764,18 @@ class SharedClaimTest(UnitBase):
         self.assertEqual((v["attempt"], v["host"]), (2, "o"))
         self.assertEqual([j["name"] for j in self.w.running.values()], ["j3"])
         self.assertEqual([l.split()[0] for l in self.cur(q)], ["j3"])
+        # o 没来得及记用量就归还了：代收的结果补一行结果记录，写在 o 的用量文件里（峰值、卡、时长都不知道），待核验的不补
+        rows = [json.loads(l) for l in (self.hosts.home / "hosts" / "o" / "usage.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["name"], r["rc"], r["attempt"], r["proxy"], r["min"], r["cards"], r["gpus"]) for r in rows], [("j1", "0", 1, "t", 0, 0, [])])
+        self.w.proxy_usage(q, ("j1", 0, rows[0]["t0"], "o", 1), "0")   # 已记过的不再补
+        self.assertEqual(len((self.hosts.home / "hosts" / "o" / "usage.jsonl").read_text().splitlines()), 1)
+        # 池外主机 x 不消费这条共享清单，跨项目依赖按用量记录认它跑完
+        x = self.hosts.worker("x")
+        qb, = self.hosts.queues({"b": ["B|true   # after=pa/j1"]}, "pb")
+        x.reload_hist()
+        x.queue_durs([qb])
+        x.dep_state([qb], time.time())
+        self.assertEqual(x.dep_idx[("pa", "j1")], "done")
 
     def test_lost_owner_row_frozen(self):
         q = self.shared(["j1|sleep 30   # gpus=0", "j2|sleep 30   # gpus=0"])
@@ -811,6 +823,51 @@ class SharedClaimTest(UnitBase):
         self.w.dep_state([qb], time.time())
         self.assertEqual(self.w.dep_idx[("pa", "j1")], "done")
 
+    def test_fenced_at_commit_does_not_publish(self):
+        # 收尾时锁外的身份预检通过、锁内提交前一刻被 queue retry --force 收回：结果作废，主副本（needs=）不写、本地临时不清，成组按停下算
+        q = self.shared(["j1|true   # gpus=0"])
+        self.tick(self.w)
+        (k, j), = self.w.running.items()
+        self.wait_gone(j["pid"])
+        Path(q["state"], "current").write_text("j1 0 %s o a2\n" % self.m.now_str())   # 收回后 o 认领了第 2 次
+        with mock.patch.object(self.m.queue, "holds", return_value=True), mock.patch.object(self.w, "publish") as pub:
+            self.w.finish(k)
+        pub.assert_not_called()
+        self.assertTrue(j["fenced"])
+        self.assertFalse(Path(q["state"], "j1.done").exists())
+        rec = [json.loads(l) for l in Path(self.w.p.usage).read_text().splitlines()][-1]
+        self.assertEqual((rec["rc"], rec["requeued"], rec["fenced"]), (None, True, True))
+
+    def test_unstarted_failure_after_reclaim_not_failed(self):
+        # 认领了、还没起来就失败（启动异常、成组的同伴先失败），这期间那一行已被收回给 o：结果没提交，不记 .failed，用量行按停下重排记
+        q = dict(self.shared(["j1|true"]), shared="a100", par=1)
+        att, _ = self.m.claim(q, "j1", "t", time.time())
+        Path(q["state"], "current").write_text("j1 0 %s o a2\n" % self.m.now_str())
+        self.w.fail_unstarted(q, {"name": "j1", "attempt": att, "cmd": "true"}, "起不来")
+        self.assertFalse(Path(q["state"], "j1.failed").exists())
+        rec = [json.loads(l) for l in Path(self.w.p.usage).read_text().splitlines()][-1]
+        self.assertEqual((rec["name"], rec["rc"], rec["requeued"], rec["attempt"]), ("j1", None, True, 1))
+
+    def test_restart_fences_reclaimed_old_process(self):
+        # t 的 worker 停着时，项目方 queue retry --force 收回了 t 的这一格、o 认领了第 2 次；t 的 worker 重启：
+        # current 里没有它，shared_round 从 current 接管不到它，要从上一份状态接管进来再按隔离停下，免得两次认领同时写输出
+        q = self.shared(["j1|sleep 30   # gpus=0"])
+        self.tick(self.w)
+        (k, j), = self.w.running.items()
+        self.assertEqual(json.loads(Path(self.w.p.status).read_text())["running"][0]["attempt"], 1)
+        Path(q["state"], "current").write_text("j1 0 %s o a2\n" % self.m.now_str())
+        w2 = self.hosts.worker("t")
+        with mock.patch.object(self.m.common, "alive", return_value=True), mock.patch.object(w2, "alive_job", return_value=True):
+            self.tick(w2)
+        (j2,) = w2.running.values()
+        self.assertEqual((j2["name"], j2["pid"], j2["attempt"], j2["fenced"]), ("j1", j["pid"], 1, True))
+        self.assertEqual(j2["killing"]["by"], "隔离")
+        self.wait_gone(j["pid"])                                                     # SIGTERM 后进程组退出
+        self.tick(w2)
+        self.assertEqual(w2.running, {})
+        self.assertEqual(self.cur(q), ["j1 0 o a2"])                                 # o 的那一格不动
+        self.assertEqual(sorted(p.name for p in Path(q["state"]).glob("j1.*")), [])
+
     def test_settle_lock_failure_rewritten_once(self):
         q = self.shared(["j1|true   # gpus=0"])
         self.tick(self.w)
@@ -826,6 +883,8 @@ class SharedClaimTest(UnitBase):
         with mock.patch.object(self.m.queue, "settle", side_effect=flaky):
             self.w.finish(k)
             self.assertFalse(Path(q["state"], "j1.done").exists())                   # 锁不上：current 里的行留着
+            usage = Path(self.w.p.usage)
+            self.assertEqual([l for l in (usage.read_text().splitlines() if usage.exists() else []) if json.loads(l)["name"] == "j1"], [])   # 用量行等提交后再记
             self.tick(self.w)                                                        # 下一轮只补写标记
         self.assertEqual(calls, ["j1", "j1"])
         self.assertTrue(Path(q["state"], "j1.done").exists())
