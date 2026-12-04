@@ -290,6 +290,8 @@ class JobWatch:
     - 其余的结束、找不到、不会再跑：要连着 JOB_CONFIRM 份开始等之后写出的快照都这样（看板那台不在内网的、有车道沿用上一次探针数据（stale）的那份不算：数据不是这一轮的）；
     - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被挤掉，已重新排队）：当场算，st 为 voided；
     - 别的项目不在看板上（含已归档）：当场算 missing。
+    快照里没有这一行、退到用量记录时，早于最后一次见到它在跑或排队的那份快照（live_g）结束的记录不是这一次的结果（#614：搬家那一轮车道
+    一度不在快照里，曾把前一日另一台同名任务的失败当成结果）。
     被等的别的项目采集停了（collector_stale）记进 self.stale {collector_stale:<项目>: 那句}，wait 并进 wait_check 当告警报（本项目的 wait_check 自己报）。
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""
 
@@ -297,10 +299,11 @@ class JobWatch:
         self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, time.time()
         self.keys = list(dict.fromkeys(job_key(n, self.pid) for n in names))
         self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
+        self.live_g: dict = {}          # 最后一次见到它在跑或排队的那份快照的 generated
 
     def state(self) -> dict:
         """要交给客户端带回的内部状态（JSON）。"""
-        return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
+        return {"t0": self.t0, "live": sorted(_k(k) for k in self.live), "live_g": {_k(k): g for k, g in sorted(self.live_g.items())}, "streak": {_k(k): [s, sorted(g)] for k, (s, g) in self.streak.items()},
                 "final": {_k(k): v for k, v in self.final.items()}, "voids0": None if self.voids0 is None else sorted(self.voids0),
                 "void_keys": sorted(self.void_keys)}
 
@@ -310,6 +313,7 @@ class JobWatch:
             key = lambda s: tuple(s.split("/", 1))     # noqa: E731
             self.t0 = float(st.get("t0") or self.t0)
             self.live = {key(s) for s in st.get("live") or []}
+            self.live_g = {key(s): float(g) for s, g in (st.get("live_g") or {}).items()}
             self.streak = {key(s): (v[0], set(v[1])) for s, v in (st.get("streak") or {}).items()}
             self.final = {key(s): v for s, v in (st.get("final") or {}).items()}
             self.voids0 = None if st.get("voids0") is None else set(st["voids0"])
@@ -362,15 +366,17 @@ class JobWatch:
                 continue
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
                 rows = [(h, r) for h in usage_hosts() for r in iter_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
-            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k])
+            seen_g = self.live_g.get(k, 0)
+            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g])
+            gen = (snap or {}).get("generated") or 0
             if st["st"] in ("running", "queued"):
                 self.live.add(k)
+                self.live_g[k] = max(seen_g, gen)
                 self.streak.pop(k, None)
                 continue
             if k in self.live and st["st"] in ("done", "failed"):
                 self.final[k] = st
                 continue
-            gen = (snap or {}).get("generated") or 0
             old = self.streak.get(k)
             seen = old[1] if old and old[0] == st["st"] else set()
             if gen > self.t0 and not (snap or {}).get("lan") and not any(ln.get("stale") for ln in (snap or {}).get("lanes", [])):

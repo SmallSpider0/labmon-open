@@ -164,6 +164,29 @@ class JobWatchTest(_Base):
         w = W.JobWatch(self.cfg, self.out, ["old"], self.ov)
         self.assertEqual(w.check()[("p1", "old")]["st"], "missing")
 
+    def test_seen_queued_ignores_older_usage_rows(self):
+        """#614：等的过程中见过它排队，之后车道一度不在快照里（登记搬家那一轮）：用量记录里早于那份快照结束的同名任务（前一日另一台的失败）
+        不是这一次的结果，不当场报失败；车道回来照样排队。真在那之后跑完的记录照算。见过它的时刻随 state() 带回。"""
+        now = time.time()
+        f = usage_file("27")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"t": now - 86400, "s": now - 90000, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}) + "\n")
+        self.put([job("x", "a", "queued")], gen=now + 1)
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "queued")
+        self.put([], gen=now + 2)                                           # 车道这一轮不在快照里
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("missing", False))
+        w2 = W.JobWatch(self.cfg, self.out, ["x"], self.ov).restore(json.loads(json.dumps(w.state())))
+        self.assertEqual(w2.check()[("p1", "x")]["st"], "missing")          # 带回的状态照样认
+        self.put([job("x", "a", "queued")], gen=now + 3)
+        self.assertEqual(w2.check()[("p1", "x")]["st"], "queued")
+        with f.open("a") as fh:                                             # 之后真跑完了（车道又收起）：照算
+            fh.write(json.dumps({"t": now + 4, "s": now + 3.5, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "failed"}) + "\n")
+        self.put([], gen=now + 5)
+        st = w2.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("failed", True))
+
     def test_other_project_collector_stale(self):
         # 等别的项目的任务：那个项目的采集停了（快照太旧、没有快照）要报 collector_stale:<项目>，不无限等（Codex 审 #138）
         self.put([])

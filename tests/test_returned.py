@@ -392,6 +392,15 @@ class RegLanesTest(Base):
         (self.d / "monitor.toml").write_text(f'id = "p1"\n{queues}')
         return load(self.d / "monitor.toml")
 
+    def gone_long(self, *keys):
+        """登记已不见满 REG_GONE_S（#614）：把 reg_lanes.json 里这几条上次见到的时刻往前拨，之后的采集按登记真没了算。"""
+        from labmon.state import load_json, save_json
+        f = PJ.out_dir("p1") / ".labmon" / "reg_lanes.json"
+        mem = load_json(f, {})
+        for k in keys:
+            mem[k]["seen"] -= C.REG_GONE_S + 1
+        save_json(f, mem)
+
     def test_no_queues_lane_from_registration(self):
         # monitor.toml 不写 [[queues]]、也不写 [[hosts]]：登记在 here 的清单出现在项目页，主机从用户级主机清单取；别的项目的、主机清单里没有的不算
         self.regs(("here", "active", [("p1", str(self.root) + "/", "jobs/q.txt"), ("p9", "/r/x", "jobs/x.txt")]),
@@ -892,9 +901,12 @@ class RegLanesTest(Base):
         self.assertIn("tmpq/jobs/tmpq.txt", [ln["id"] for ln in snap1["lanes"]])
         self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
 
-        # 模拟 worker rm + 删除整个临时目录
+        # 模拟 worker rm + 删除整个临时目录；登记不见不满 REG_GONE_S 时可能只是在搬（#614），车道照留
         save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": []}]})
         shutil.rmtree(tmp_root)
+        self.assertEqual([ln["id"] for ln in C.collect(cfg)["lanes"]], ["tmpq/jobs/tmpq.txt"])
+        self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+        self.gone_long(q_key)
 
         # 2a) 若本轮实时探针失败（仅回退旧缓存 last_probe），不得误淘汰 reg_lanes.json
         cfg_rm = C.lanes_cfg(cfg, load_json(state_dir() / "snapshot.json", {}), sd, now + 5)
@@ -951,8 +963,15 @@ class RegLanesTest(Base):
             self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
 
             # 3) 模拟 labmon worker rm（here 的 queues 为空），磁盘废弃清单文件仍留着 queued / failed 行：
-            #    立即收起并从 reg_lanes.json 淘汰，项目进入 no_work，不再报 lock_dead / gpu_idle / wait_gone
-            save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": []}]})
+            #    登记不见不满 REG_GONE_S（可能只是在搬，#614）：车道照留；here 的 worker 在，算它在管，不报 lock_dead
+            here_up = {"id": "here", "label": "here", "error": None, "worker_up": True, "worker_slow": False, "status": fake_status(host="here")}
+            save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": []}], "hosts": [here_up]})
+            snap_gap = C.collect(cfg)
+            self.assertEqual([(ln["id"], ln["managed"]) for ln in snap_gap["lanes"]], [("abandoned/jobs/abandoned.txt", True)])
+            self.assertFalse(any(a["key"].startswith("lock_dead:") for a in snap_gap["alerts"]))
+            self.assertIn(q_key, load_json(sd / "reg_lanes.json", {}))
+            #    满 REG_GONE_S 还不见：立即收起并从 reg_lanes.json 淘汰，项目进入 no_work，不再报 lock_dead / gpu_idle / wait_gone
+            self.gone_long(q_key)
             snap2 = C.collect(cfg)
             self.assertEqual(snap2["lanes"], [])
             self.assertIsNotNone(snap2["no_work_since"])
