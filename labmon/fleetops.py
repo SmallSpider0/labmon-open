@@ -1299,7 +1299,19 @@ def _drop(hosts: dict, s: dict, rec: dict, oj: dict | None = None) -> None:
     先记 pending 再删、删成了才去掉：删块出错时这次报错，主看板下一轮 finish_drops 再删。"""
     F.edit_state("boot.json", lambda b: _mark_dropped(b, s, rec, oj, pending=True))
     hosts["remove"](s["id"])
+    _forget_id(s["id"])
     F.edit_state("boot.json", lambda b: _unpend(b, s["id"]))
+
+
+def _forget_id(sid: str) -> None:
+    """这台从清单删掉了（关机删登记、换人换节点换了 id）：本机按它的 id 记的平台操作状态一并去掉——自动续租与自动拉起的豁免、熔断、提醒与冷却，
+    预备续租的进度（renew.json）。之后同一个 id 开回来（可能是别人、新作业）从头算，不沿用上一台的「本期不续」「不自动拉起」「预备续租」（#632）。
+    使用记录（hours、series）、事件与审计不动；共享盘上这台目录下的临时指令与队列在开回来时清（run_swap 按 conn["reused"]）。"""
+    for name in ("auto_renew.json", "auto_recover.json"):
+        if F.state_file(name).exists():
+            F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
+    if any(sid in v for v in R.state().values() if isinstance(v, dict)):
+        R._update(lambda st: [v.pop(sid, None) for v in st.values() if isinstance(v, dict)])
 
 
 def _mark_dropped(b: dict, s: dict, rec: dict, oj: dict | None = None, *, pending: bool) -> None:
@@ -1332,6 +1344,7 @@ def finish_drops() -> list[str]:
         if sid in reg:
             C.remove_fleet_server(sid)
             out.append(f"{reg[sid].get('holder')}（{sid}）已关机，从清单删掉登记")
+        _forget_id(sid)
         F.edit_state("boot.json", lambda b, k=sid: _unpend(b, k))
     return out
 
@@ -1371,6 +1384,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
     if to_me:                                      # 换给自己 / 自用主机换节点：组内服务器里这台去掉，主机清单加一台自用主机
         if prev and not prev.get("mine") and prev["id"] in fleet_ids:
             hosts["remove"](prev["id"])
+            _forget_id(prev["id"])
         if nsid in fleet_ids and (not prev or nsid != prev["id"]):
             hosts["remove"](nsid)
         nsid = hosts["add_mine"](nsid, job, node, nport, pl, f"{nsid}（自用）", name)
@@ -1384,13 +1398,17 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
             hosts["add"](nsid, name, node, nport, pl, job)
         if prev and not prev.get("mine"):
             hosts["remove"](prev["id"])
+            _forget_id(prev["id"])
     new = {"id": nsid, "holder": name, "job": job, "ssh": node, "port": nport, "pool": pl}
+
+    reused = []                                    # 开新的落回关机删掉的那台的 ssh 与端口：同一个 id 重新登记（上一任可能是别人）
 
     def upd(b):
         if prev and prev["id"] != nsid:
             b.pop(prev["id"], None)
         x = b.setdefault(nsid, {})
-        x.pop("dropped", None)                     # 开新的落回关机删掉的那台的 ssh 与端口：同一个 id 重新登记
+        if d0 := x.pop("dropped", None):
+            reused.append(d0.get("holder"))
         x.update(d, holder=name, job=job, job_id=nj.get("id"), created=nj.get("createTime"), clone=plan["c"], clone_job=nj.get("id"),
                  clone_t=round(t1), src={"swap": "换人", "move": "换节点", "open": "开机"}[kind], t=round(t1))
     F.edit_state("boot.json", upd)
@@ -1403,7 +1421,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
         msg = f"{name}（{nsid}）开机：新作业 {_created(nj)} 创建{was}"
     F._event("fleet_boot", nsid, msg + (f"，作业名 {job}" if job != name else "") + ("，接成自用主机" if to_me else ""), t1, name)
     conn = {"sid": nsid, "holder": name, "cmd": f"ssh -p {nport} {node}", "image": FB.summary(plan["c"])["image"],
-            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "mine": to_me}
+            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "mine": to_me, "reused": bool(reused)}
     F.edit_state("op.json", lambda st: st.update(conn=conn))
     return new, conn
 
@@ -1502,13 +1520,13 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
         ovr_cleared, ovr_msg, mine_h = False, "", None
         if conn["mine"]:
             mine_h = _mine_host_spec(new["id"], tgt)
-            ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, skip={new["id"]}, ssh_fn=ovr_run)
+            ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), skip={new["id"]}, ssh_fn=ovr_run)
         forget_fn(tgt)
         note = keepalive(tgt, cfg, ssh_fn, ssh_poll, ssh_wait_s)
         _srv(key, ka=True)
         if conn["mine"]:
             if not ovr_cleared:
-                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, target=mine_h, ssh_fn=ovr_run)
+                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
             if ovr_cleared and ovr_msg.startswith("已清"):
                 note += f"；{ovr_msg}"
                 log(f"接成自用主机 {new['id']}：{ovr_msg}")
@@ -1520,11 +1538,11 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             from . import overview as O
             from .config import _member_account
             from .users import people_of
-            if kind == "swap":
+            if kind == "swap" or conn.get("reused"):    # 换人、开回关机删掉的同一个 id：前任留在这台目录下的队列与临时指令清掉，只留新使用人的
                 acct = _member_account(new.get("holder"), people_of())
                 q_pol = {"keep_projects": O._host_allowed_projects({"member_auto": True, "users": [acct]}) if acct else set(), "rm_sched": True}
                 mine_h = _mine_host_spec(new["id"], new)
-                ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=True, target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
+                ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run, clear_queues=q_pol)
             O.clear_sent(new["id"])
             O.clear_relaunch(new["id"])
         r.done(note)

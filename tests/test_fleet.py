@@ -354,22 +354,41 @@ class TickTest(unittest.TestCase):
         rows = [json.loads(l) for l in (F.state_dir() / "series" / "a.jsonl").read_text().splitlines()]
         self.assertEqual([r["st"] for r in rows], ["keepalive", "down", "keepalive"])   # 第一次连不上不记
 
-    def test_removed_server_closes_hour(self):
-        """#638 审查：这台从清单删掉了（关机删登记、换了 id）：丢状态前把这一小时还没结转的累计写进 hours，人员统计不丢；只写一次。"""
+    def test_off_same_hour_reopen_one_row(self):
+        """#632：关机删了登记、同一小时又按原地址开回来（同一个 id）：这一小时的累计接着用，只出一行，人员统计这一小时算 1 小时。"""
         c = cfg()
-        F.tick(T0, self.fetch, c, force="a")
-        F.tick(T0 + 60, self.fetch, c, force="b")
-        f = F.state_dir() / "hours" / "a.jsonl"
-        n0 = len(load_rows(f)) if f.exists() else 0
-        acc = F.accs()["a"]
         c2 = {**c, "servers": [s for s in c["servers"] if s["id"] != "a"]}
+        f = F.state_dir() / "hours" / "a.jsonl"
+        F.tick(T0, self.fetch, c, force="a")
+        F.tick(T0 + 60, self.fetch, c2)                        # 关机：删了登记
         F.tick(T0 + 120, self.fetch, c2)
+        self.assertFalse(f.exists())                           # 没到整点不写
+        self.assertEqual(F.accs()["a"]["n"], 1)                # 这一小时的用量还在，人员统计照算
+        F.tick(T0 + 180, self.fetch, c, force="a")             # 同一小时开回来
+        self.assertEqual(F.accs()["a"]["n"], 2)
+        h = int(T0 // 3600 * 3600)
+        F.tick(h + 3600 + 60, self.fetch, c, force="a")        # 过了整点：上一小时只写一行
         rows = load_rows(f)
-        self.assertEqual((len(rows), rows[-1]["h"], rows[-1]["n"], rows[-1]["holder"]), (n0 + 1, acc["h"], acc["n"], "AA"))
+        self.assertEqual([(r["h"], r["n"]) for r in rows], [(h, 2)])
+        hrs = FV.person("AA", t=h + 3600 + 60)["total"]["hours"]
+        self.assertEqual(hrs, 2.0)                             # 关开前后那一小时算 1，整点后这一份算 1（同一小时两份各算 1 就会是 3）
+
+    def test_off_then_closes_at_hour(self):
+        """#632：关机删了登记、不再开：这一小时的用量留到整点，下一轮照常写进历史，只写一次，之后状态里不留它。"""
+        c = cfg()
+        c2 = {**c, "servers": [s for s in c["servers"] if s["id"] != "a"]}
+        f = F.state_dir() / "hours" / "a.jsonl"
+        F.tick(T0, self.fetch, c, force="a")
+        acc = F.accs()["a"]
+        F.tick(T0 + 60, self.fetch, c2)
+        self.assertFalse(f.exists())
+        h = int(T0 // 3600 * 3600)
+        F.tick(h + 3600 + 30, self.fetch, c2)
+        F.tick(h + 3600 + 90, self.fetch, c2)
+        self.assertEqual([(r["h"], r["n"], r["holder"]) for r in load_rows(f)], [(acc["h"], acc["n"], "AA")])
         self.assertNotIn("a", F.accs())
-        F.tick(T0 + 180, self.fetch, c2)
-        self.assertEqual(len(load_rows(f)), n0 + 1)
-        self.assertGreater(FV.person("AA", t=T0 + 180)["total"]["hours"], 0)
+        self.assertNotIn("a", F._load_state())
+        self.assertGreater(FV.person("AA", t=h + 3600 + 90)["total"]["hours"], 0)
 
     def test_hours_and_view(self):
         c = cfg()

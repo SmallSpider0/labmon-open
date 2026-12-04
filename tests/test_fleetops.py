@@ -34,7 +34,7 @@ from labmon import overview as O  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
 from labmon.records import records  # noqa: E402
-from labmon.state import load_rows, save_json, state_dir  # noqa: E402
+from labmon.state import load_json, load_rows, save_json, state_dir  # noqa: E402
 
 PRIV, PUB = "node07-专用", "GPUs-A6000"
 IP = {PRIV: "192.0.2.29", PUB: "192.0.2.27"}
@@ -843,8 +843,12 @@ class FleetOpsTest(unittest.TestCase):
         return [c[2] for c in self.plat.calls[n:] if c[0] == "/submitWork/addWorkTask"]
 
     def test_off(self):
-        """关机（#632）：停了作业就从主机清单删掉这一台的登记；boot.json 留着开机参数，记 dropped（关机时刻、当时的使用人、端口、池）。"""
+        """关机（#632）：停了作业就从主机清单删掉这一台的登记；boot.json 留着开机参数，记 dropped（关机时刻、当时的使用人、端口、池）。
+        按这台 id 记的自动续租、自动拉起与预备续租的状态一并去掉（同一个 id 开回来从头算），别的台的不动。"""
         self.sync()
+        for name in ("auto_renew.json", "auto_recover.json"):
+            save_json(F.state_file(name), {"skip": {"a": {"t": 1}, "b": {"t": 1}}, "tried": {"a": {"t": 1}}, "warned": {"a": 1}})
+        save_json(FO.R._file(), {"res": {"a": {"t": 1}, "b": {"t": 1}}, "kept": {"a": {"end": 1}}, "done": {"a": {"t": 1}}, "wakes": []})
         op = self.renew(["a"], code=None, kind="off")
         self.assertIsNone(op["error"], op)
         self.assertEqual([x["name"] for x in op["steps"]], ["登录", "核对", "AA：停止作业"])
@@ -857,6 +861,10 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(b.get("clone"))                                        # 开机参数留着：池的模板作业照样取得到
         self.assertEqual(FB.ref(PRIV)[2], "a")
         self.assertIn("已从清单删掉登记", next(e["msg"] for e in records() if e["kind"] == "fleet_off"))
+        for name in ("auto_renew.json", "auto_recover.json"):
+            self.assertEqual(load_json(F.state_file(name), {}), {"skip": {"b": {"t": 1}}, "tried": {}, "warned": {}})
+        rn = load_json(FO.R._file(), {})
+        self.assertEqual((rn["res"], rn["kept"], rn["done"]), ({"b": {"t": 1}}, {}, {}))
         c = cfg(self.plat.url)
         c["servers"] = [s for s in c["servers"] if s["id"] != "a"]             # 主机清单真删了以后的样子
         with self.assertRaises(P.PlatformError):
@@ -1072,6 +1080,32 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("写不进", op["error"])
         self.assertEqual(self.hosts, [("holder", "a", "DD", "DD")])               # 只改了 holder，没删 a
         self.assertNotIn("dropped", FO.boot().get("a", {}))
+
+    def test_open_reused_id_clears_leftovers(self):
+        """#632：关机删掉的那台（boot.json 记着 dropped）按原节点原端口开回来、同一个 id 重新登记：前任留在共享盘这台目录下的
+        临时指令整份删掉（不只借用的）、队列只留新使用人的；dropped 去掉。新 id 的开机不碰这些。"""
+        self.sync()
+        F.edit_state("boot.json", lambda b: b.setdefault("29-15001", {}).update(
+            pool=PRIV, dropped={"t": 1, "holder": "GG", "port": 15001, "pool": PRIV, "ssh": "root@198.51.100.29"}))
+        self.plat.jobs[0]["runningCount"] = 0                                  # 原来那台 AA 已停，15001 空着
+        c = cfg(self.plat.url)
+        c["servers"] = [s for s in c["servers"] if s["id"] != "a"]
+        calls = []
+        FO.SESS["captcha_at"] = 0
+        self.hosts = []
+        FO.start("open", c, None, ids=[], person="GG", pool=PRIV, probe=Remote().probe,
+                 ssh_fn=Remote().ssh, forget_fn=Remote().forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
+                 tcp=lambda nd, p: False, hosts=self.fake_hosts(),
+                 clear_ovr=lambda hid, **k: calls.append((hid, k.get("borrow_only"), k.get("clear_queues") is not None)) or (True, "已清"))
+        for t in threading.enumerate():
+            if t.name == "fleet-open":
+                t.join(10)
+        op = FO.op()
+        self.assertIsNone(op["error"], op)
+        self.assertEqual(self.hosts, [("add", "29-15001", "GG", "root@198.51.100.29", 15001, PRIV, "GG")])   # GG 上次关掉的端口沿用，同一个 id
+        self.assertTrue(op["conn"]["reused"])
+        self.assertEqual(calls, [("29-15001", False, True)])
+        self.assertNotIn("dropped", FO.boot()["29-15001"])
 
     def test_swap_submit_fails_then_open(self):
         """停了旧的、新的没提交成（#632）：旧的那台与关机一样删掉登记，在这个池「+ 开新的」接着开（这人上次关掉的端口优先，不再停什么）。"""

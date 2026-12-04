@@ -818,21 +818,22 @@ def _add(acc: dict, a: dict | None) -> None:
             acc["nr"] += 1
 
 
-def _close_hour(sid: str, acc: dict, t: float) -> None:
-    """把一小时的累计写进 hours/<id>.jsonl：进了新的一小时（_hour），或这台从清单删掉了（关机删登记、换了 id，_tick 丢状态前，#632）。"""
-    append_row(state_dir() / "hours" / f"{sid}.jsonl", acc, HOURS_KEEP, t)
+def _roll_hour(sid: str, st: dict, t: float) -> None:
+    """整点落历史：st 里的累计已不是 t 这一小时的，就写进 hours/<id>.jsonl 并从 st 去掉。一台一小时只有一行。
+    _hour 每次计样本前调；清单里删掉的服务器（关机删登记）没有样本，_tick 每轮替它调（#632）。"""
+    acc = st.get("acc")
+    if acc and acc["h"] != int(t // 3600 * 3600):
+        append_row(state_dir() / "hours" / f"{sid}.jsonl", acc, HOURS_KEEP, t)
+        st.pop("acc")
 
 
 def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
-    """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl。a 为 None 是掉线。
+    """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl（_roll_hour）。a 为 None 是掉线。
     by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
-    h = int(t // 3600 * 3600)
+    _roll_hour(s["id"], st, t)
     acc = st.get("acc")
-    if acc and acc["h"] != h:
-        _close_hour(s["id"], acc, t)
-        acc = None
     if not acc:
-        acc = {"h": h, "holder": s["holder"], "c": {}}
+        acc = {"h": int(t // 3600 * 3600), "holder": s["holder"], "c": {}}
     acc["holder"] = s["holder"]
     _add(acc, a)
     if by:
@@ -1413,12 +1414,12 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
 def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
           *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
     sts = _load_state()
-    gone = [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]
-    for k in gone:                                   # 清单里删掉的服务器：这一小时还没结转的用量先写进历史再丢状态（#632）
-        if acc := sts.pop(k).get("acc"):
-            _close_hour(k, acc, t)
-    if gone:
-        _save_state(sts)                             # 马上存：写过的这一小时下一轮不会再写一遍
+    for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
+        acc = sts.pop(k).get("acc")                  # 清单里删掉的服务器（关机删登记、换了 id）：探测状态丢掉，
+        st = {"acc": acc} if acc else {}             # 这一小时没满的用量留着：同一小时按原地址开回来接着累加，到整点照常写进历史（#632）
+        _roll_hour(k, st, t)
+        if st:
+            sts[k] = st
     out = []
 
     def _emit_link(srv: dict, msgs: list[str]) -> None:
