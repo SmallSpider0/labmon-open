@@ -259,27 +259,39 @@ def parse_jsonl(text):
     return out
 
 
-def scan_jsonl(path, offset=0, expect_ino=None):
-    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；看板 state 与 worker 共用）：从 offset 起读到最后一个完整行，
-    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)。sig 同 file_sig；stable 为真表示读前读后文件没变，可以缓存。
-    读不到返回 (None, offset, None, False)；expect_ino 指定而 inode 变了或文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
-    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效：调用方可以只存偏移，要用时经 jsonl_at 取回。"""
+def read_jsonl_from(path, offset=0, expect_ino=None):
+    """以二进制模式从 offset 起读取 JSONL 字节块（唯一实现；看板 state.cached_rows_state 与 scan_jsonl 共用），返回 (sig, chunk, stable)：
+    - 读不到返回 (None, None, False)；
+    - expect_ino 指定且打开后 inode 变化或文件小于 offset 时，返回 (sig, None, False) 指示回退全量重读；
+    - stable 为真表示读前读后 fstat 一致，可安全写入缓存。"""
     try:
-        with open(path, "rb") as fh:
-            st1 = os.fstat(fh.fileno())
-            sig = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+        with open(path, "rb") as f:
+            st1 = os.fstat(f.fileno())
+            sig1 = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
             if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
-                return sig, offset, None, False
-            fh.seek(offset)
-            chunk = fh.read()
-            st2 = os.fstat(fh.fileno())
+                return sig1, None, False
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read()
+            st2 = os.fstat(f.fileno())
+            sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+            return sig2, chunk, (sig1 == sig2)
     except OSError:
-        return None, offset, None, False
-    sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+        return None, None, False
+
+
+def scan_jsonl(path, offset=0, expect_ino=None):
+    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；看板 state.jsonl_index 用，worker 可复用）：从 offset 起读到最后一个完整行，
+    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)，前三项与 stable 的含义同 read_jsonl_from。
+    读不到或 expect_ino 指定而 inode 变了、文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
+    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效：调用方可以只存偏移，要用时经 jsonl_at 取回。"""
+    sig, chunk, stable = read_jsonl_from(path, offset, expect_ino)
+    if sig is None or chunk is None:
+        return sig, offset, None, False
     last = chunk.rfind(b"\n")
     out = []
     if last < 0:
-        return sig2, offset, out, sig == sig2
+        return sig, offset, out, stable
     pos = offset
     for line in chunk[:last].split(b"\n"):
         at = pos
@@ -292,7 +304,7 @@ def scan_jsonl(path, offset=0, expect_ino=None):
             continue
         if isinstance(r, dict):
             out.append((at, r))
-    return sig2, offset + last + 1, out, sig == sig2
+    return sig, offset + last + 1, out, stable
 
 
 def jsonl_at(path, offsets, expect_ino=None):

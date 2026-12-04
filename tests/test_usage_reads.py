@@ -104,7 +104,7 @@ class UsageReadsTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(self.td.cleanup)
-        for c in (O._HIST_IDX, O._USAGE_SEEN):
+        for c in (ST._JIDX, O._USAGE_SEEN):
             c.clear()
             self.addCleanup(c.clear)
         self.rnd = random.Random(7)
@@ -167,7 +167,7 @@ class UsageReadsTest(unittest.TestCase):
     def test_hist_index_follows_append_trim_and_rewrite(self):
         """转送索引：追加只读新行、整理重写（inode 变了）从头读、读回时文件刚被换掉就重建；挑出来的始终与逐行全扫一致，只给本机 target 的项目。"""
         def same(hid, target, t, count=None):
-            with O._HIST_IDX_LOCK, (count or mock.MagicMock()):
+            with ST.JSONL_INDEX_LOCK, (count or mock.MagicMock()):
                 got = O._hist_pick(hid, target, t)
             self.assertEqual([(s, r["t"], r["n"]) for s, r in got], [(s, r["t"], r["n"]) for s, r in ref_pick(hid, target, t)])
             self.assertTrue(all(r["p"] in target for _, r in got))
@@ -197,6 +197,30 @@ class UsageReadsTest(unittest.TestCase):
         with mock.patch.object(O, "jsonl_at", swap_then_read):
             same("s02", set(PIDS), late)
         self.assertTrue(swapped)
+
+    def test_window_complete_when_late_row_is_older(self):
+        """临时主机补报的行可以比文件里前面的早（不按 t 有序）：窗口照样读全，去重照样认得出。"""
+        h = "c06"
+        late = wrow(h, self.NR + 7, NOW - 10 * 86400, self.rnd)
+        O._keep_usage(ST.state_dir(), h, [late], NOW, self.idx(h))
+        for since in (NOW - 7 * 86400, NOW - 11 * 86400, NOW - 86400):
+            self.assertEqual(O.usage_since(h, since), full_since(h, since))
+        n = len(list(ST.iter_rows(ST.usage_file(h))))
+        O._USAGE_SEEN.clear()
+        O._keep_usage(ST.state_dir(), h, self.w[h][-60:] + [late], NOW + 60, self.idx(h))
+        self.assertEqual(len(list(ST.iter_rows(ST.usage_file(h)))), n)
+
+    def test_keep_usage_seen_cache_bounded_by_batch(self):
+        """去重缓存只记上一批，不随文件累积：连着收几百批后条目数仍不超过一批。"""
+        h = "c07"
+        t = NOW
+        for k in range(300):
+            t += 600
+            self.w[h].append(wrow(h, self.NR + 100 + k, t - 5, self.rnd))
+            O._keep_usage(ST.state_dir(), h, self.w[h][-60:], t, self.idx(h))
+        self.assertLessEqual(len(O._USAGE_SEEN[str(ST.usage_file(h))][1]), 60)
+        rows = list(ST.iter_rows(ST.usage_file(h)))
+        self.assertEqual(len(rows), len({(r["s"], r["n"]) for r in rows}))
 
     def test_keep_usage_dedup_cache_follows_rewrite(self):
         """去重集合按签名复用：别处改写了文件（临时主机误结转后删行）就重建，删掉的那行再来能补上，没删的不重复。"""
