@@ -1360,16 +1360,21 @@ class SchedMixin:
 
     def vram_release(self, t):
         """运行中任务的显存让出（#582）：每轮 sample 之后调一次，给每个在跑任务定 vrel（让出的为 GPU 段结束的时刻，否则 None），acct 据此记账。
-        让出要同时满足：本次运行用过卡、所有用卡的进程退出满 VRAM_REL_S（measure 的 v_off）；所在卡上没有未归因显存（other.unacct 的扣减不到 UNACCT_VRAM_MB，
+        让出要同时满足：这一轮 sample 的 GPU 进程查询成功（gp_ok；没查成时已让出的也收回，回到 max(估计, 实测)）；本次运行用过卡、所有用卡的进程退出满 VRAM_REL_S（measure 的 v_off）；所在卡上没有未归因显存（other.unacct 的扣减不到 UNACCT_VRAM_MB，
         防 PID 映射不上把还在卡上的当成离卡）；不是独占、占位任务；不在借来的主机上（回卡会挤到对方）、不是 Windows 或 MPS（量不到单进程显存）；
         同类历史允许（vram_tail_ok）。回卡（measure 记的 v_back 涨了）：这一类本 worker 里不再让出（vback_keys，用量行要等那一行收尾才写）；这一行之前让出过的，
         给同卡在跑的各任务（含它自己）的 use 记 vback（同项目记任务名，别的项目只记 True），这些任务之后 CUDA OOM 按被挤掉重排、不抬同类估计（squeezed_by），并记一条事件。"""
+        if not self.gp_ok:                    # 这一轮 GPU 进程没查成（或 sample 出错）：vram_by 是空的、未归因也是旧的，让出的先收回、回到保守记账；
+            for j in self.running.values():   # 记住让出过（_vrel0），查成的那一轮若认出回卡照样标同卡任务
+                if j.get("vrel"):
+                    j["_vrel0"], j["vrel"] = j["vrel"], None
+            return
         unacct = self.other.get("unacct") or {}
         mps = {g["uuid"] for g in self.info.get("gpus") or [] if g.get("backend") == "mps"}
         off = self.guest() or _OS.is_windows()
         for j in list(self.running.values()):
             u = j.get("use") or {}
-            prev, nb = j.get("vrel"), u.get("v_back") or 0
+            prev, nb = j.get("vrel") or j.pop("_vrel0", None), u.get("v_back") or 0
             if nb > j.get("_vb", 0):
                 self.vback_keys |= {_C.hist_key(j, k) for k in vram_kinds(j)}
                 if prev:
@@ -1401,7 +1406,7 @@ class SchedMixin:
         if j.get("_vwait") or j.get("kind") == "slot" or j.get("stopping") or j.get("killing") or (j.get("use") or {}).get("vback"):
             return False
         gs = set(j.get("gpus") or ())
-        if not gs or not any(k is not j and k.get("vrel") and gs & set(k.get("gpus") or ()) for k in self.running.values()):
+        if not gs or not any(k is not j and (k.get("vrel") or k.get("_vrel0")) and gs & set(k.get("gpus") or ()) for k in self.running.values()):
             return False
         q = j.get("q") or {}
         if j.get("state_gone") or not q.get("state") or not os.path.isdir(q["state"]):

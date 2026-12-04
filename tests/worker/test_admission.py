@@ -2035,6 +2035,10 @@ class AdmissionUnitTest(UnitBase):
 class VramReleaseTest(UnitBase):
     """#582：用卡的进程都退出（GPU 段结束）、同类历史不回卡的在跑任务让出显存；回卡则同类不再让出，同卡因此 CUDA OOM 的按被挤掉重排。"""
 
+    def setUp(self):
+        super().setUp()
+        self.w.gp_ok = True                       # 这一轮 sample 的 GPU 进程查询成功（让出只信这样的轮）
+
     def run_on(self, name="train_s2", key="j", off=400.0, tag=None, **kw):
         """GPU-a 上一条在跑的清单任务：估计 20 GiB、峰值 20 GiB，GPU 段在 off 秒前结束（此刻显存为 0）。"""
         now = time.time()
@@ -2083,6 +2087,25 @@ class VramReleaseTest(UnitBase):
         self.assertEqual(j["vrel"], round(now - 300))
         self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, free))["GPU-a"], 40000.0)
         self.assertEqual(self.w.job_view(j)["acct"]["vram"], 0)
+        # GPU 进程查询失败的一轮：measure 量不到（vram_by 空）、未归因是旧的，让出的收回、按估计记；查成了再让
+        self.w.measure(j, [101], pr, [], {}, {}, [j], now, gp_ok=False)
+        self.w.gp_ok = False
+        self.w.vram_release(now)
+        self.assertIsNone(j["vrel"])
+        self.assertAlmostEqual(self.m.card_free(self.w.snapshot({}, free))["GPU-a"], 40000.0 - 20480.0)
+        self.assertIn("没有可用显存够 24 GiB", self.place(self.req(ngpu=1, vram=24.0), free)[0])
+        self.w.gp_ok = True
+        self.w.vram_release(now)
+        self.assertEqual(j["vrel"], round(now - 300))
+        # 查询失败那轮之后认出回卡：之前让出过，照样标同卡任务
+        n = self.run_on(name="nb_x", key="n", off=0.0)
+        self.w.gp_ok = False
+        self.w.vram_release(now)
+        self.w.measure(j, [101], pr, [{"_j": j, "mb": 8000.0, "uuid": "GPU-a", "pid": 101, "hpid": 101}], {}, {}, [j], now + 10)
+        self.w.gp_ok = True
+        self.w.vram_release(now + 10)
+        self.assertIsNone(j["vrel"])
+        self.assertEqual(n["use"].get("vback"), "train_s2")
 
     def test_release_gates(self):
         # 让出要同时满足：同类第一档至少 2 条带 v_back 的记录且都没回卡、退出满 VRAM_REL_S、卡上没有未归因显存、不独占不占位、不在借来的主机上

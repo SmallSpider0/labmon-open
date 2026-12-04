@@ -76,6 +76,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.squeezed = {}                    # 任务名 → 被挤掉（借来的主机上被对方挤掉、同卡让出显存的任务回卡）、重新排队的次数
         self.vback_keys = set()               # 显存让出后又回卡的同类键（hist_key 各档，#582）：本 worker 里同类不再让出（用量行收尾才写）
         self._vrel_ok = (None, {})            # 同类历史能不能让出显存的缓存 (hist_v, {(项目, tag, 去种子名): bool})
+        self.gp_ok = False                    # 这一轮 sample 的 GPU 进程查询成功、各任务量完了（vram_release 只在这样的轮让出）
         self.hist_cache, self.hist, self.hist_v = {}, [], 0   # 各主机的用量记录（load_hist），hist_v 每次有变化加一
         self.hist_reset_cache, self.hist_resets = {}, []      # 历史峰值水印（load_hist_resets，#300）
         self.hinted, self.hint_v, self.hint_ix = set(), -1, None   # 已按跑完提前重扫过的用量行（disk_ends）、那时的 hist_v 与索引
@@ -1198,6 +1199,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         步骤：读主机（host_info、压力 press）→ 认旧 gpu_queue.sh 的任务（ext_jobs）→ 各任务的进程（job_procs）→ GPU 进程归属（gpu_owners）
         → 各卡利用率窗口（util_window）→ 逐任务量用量（measure）→ labmon 之外的用量、作废、借来主机的几项判定 → 内存闸门事件（mem_events）。"""
         t = _C.time.time()
+        self.gp_ok = False                        # 这一轮的 GPU 进程量全了没有（量完各任务才置）：显存让出只信量全了的轮（vram_release，#582）
         procs, gpus = _M.scan_procs(), _M.gpu_table(mps_vram_gb=self._mps_vram_gb)
         apps, apps_ok = _M.gpu_procs(with_ok=True)
         h = _M.host_info(gpus, _C.DATA_ROOT)
@@ -1277,6 +1279,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for j in jobs:
             if mine[id(j)]:
                 cards_on[id(j)] = self.measure(j, mine[id(j)], procs, gp, util, ovram, jobs, t, unacct=unacct if apps_ok else None, mps_cards=mps_cards, gp_ok=apps_ok)
+        self.gp_ok = apps_ok
         self.info = h
         for d in h.get("disk") or []:
             if isinstance(d, dict):
