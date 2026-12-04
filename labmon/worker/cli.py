@@ -378,7 +378,8 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
 def pool_mode(phid, mode):
     """算力池切换共享 / 整条调度（#581，看板 pool.tick 对账时经一条 ssh 调；幂等，输出一行 JSON 摘要）。整段在登记锁（reg_lock）里搬登记文件：
     - shared：池待放目录 hosts/<池>/queues 与各主机目录下池放过去的（登记里 pool 是本池）的登记搬进 hosts/<池>/shared。同一个文件名（qslug），
-      车道 key 不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行。这条清单 current 里出现的主机（看板已标归还的除外）有没在状态里报 caps shq1、
+      车道 key 不变：原主机手上在跑的行原样跑，下一轮按共享的规矩认作自己的认领行。登记着它的主机（搬之前这一轮还可能按整条放新的一行）
+      与这条清单 current 里出现的主机（看板已标归还的除外）有没在状态里报 caps shq1、
       或状态里的 shared_pool 不是这个池的（旧版 worker；借用、独立或已不在这个池的主机读不到共享登记，收尾时都按整条的办法不加锁改 current），就先不搬，
       记在 skipped，下一轮再试；
     - whole：hosts/<池>/shared 下的登记搬回池待放目录，回到整条调度；各台手上认领着的行由各自跑完收尾，待放清单按 elsewhere 规则等它们收尾后再落机。"""
@@ -422,7 +423,8 @@ def pool_mode(phid, mode):
                 skipped.append({"file": f, "why": "登记读不了：%r" % (e,)})
                 continue
             item = {"root": reg.get("root"), "jobs": reg.get("jobs"), "project": reg.get("project"), "from": os.path.basename(os.path.dirname(os.path.dirname(f)))}
-            hs = sorted({c[3] for c in _Q.read_current(q["state"]) if c[3] and c[3] not in gone}) if mode == "shared" else []
+            own = {item["from"]} if not _P.is_pool_id(item["from"]) else set()
+            hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"]) if c[3]} if h not in gone) if mode == "shared" else []
             old = [(h, why) for h in hs for why in [unready(h)] if why]
             dst = os.path.join(dst_dir, os.path.basename(f))
             if old:

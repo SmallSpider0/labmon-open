@@ -570,21 +570,29 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def fail_unstarted(self, q, job, why, *, now=None):
         """未开跑任务的失败收尾唯一实现（供 start 启动异常与 deps.gang_doomed / gang_commit 共用）：
         写 .failed、qlog、failed 事件、0 分钟用量行（rc 为 null），成组任务同步写 gang_end("fail")。
-        共享认领的（#581）在清单锁内核对启动中的那一行还在才记 .failed；已被收回（fenced）或锁不上（那一行留着，下一轮接管时记待核验）的，
-        结果没提交：用量行按停下重排记（requeued），成组按停下算，不让依赖与同伴当它失败了。"""
+        共享清单的一格（#581，shared_row）结果都在清单锁内提交：本机认领了的（启动失败）核对启动中的那一行还在才记 .failed 并删行（settle）；
+        没认领过的（成组的同伴失败了、这一行还在队首等着）核对此刻没有主机认领、也没标完才记（mark_free）。没提交的（已被收回、已被别的主机认领或标完、锁不上：
+        认领了的那一行留着，下一轮接管时记待核验）不记失败事件：用量行按停下重排记（requeued），成组按停下算，不让依赖与同伴当它失败了。"""
         st, name = q["state"], job["name"]
         state_ok = os.path.isdir(st)
         hit = True
         if state_ok:
+            mk = [(".failed", "%s\n" % why)]
             try:
-                if job.get("attempt"):            # 共享认领的（#581）：清单锁内核对启动中的那一行还在，记 .failed 并删掉它
-                    hit = _Q.settle(q, name, 0, self.host, job["attempt"], [(".failed", "%s\n" % why)])
+                if job.get("attempt"):
+                    hit = _Q.settle(q, name, 0, self.host, job["attempt"], mk)
+                elif _Q.shared_row(q):
+                    hit = _Q.mark_free(q, name, mk)
                 else:
                     open(os.path.join(st, name + ".failed"), "w").close()
             except OSError:
-                hit = not job.get("attempt")
-            self.qlog(q, "失败 %s（%s）" % (name, why) + ("" if hit else "；共享清单的这一格没能记下结果（已被收回或清单锁不上），按停下算"))
-        self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
+                hit = not _Q.shared_row(q, job.get("attempt"))
+            if hit:
+                self.qlog(q, "失败 %s（%s）" % (name, why))
+            else:
+                self.qlog(q, "%s 没记失败（%s）：共享清单的这一格已被收回、已被别的主机认领或已标完，或清单锁不上，按停下算" % (name, why))
+        if hit:
+            self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=q["project"])
         j = dict(job, kind="queue", q=q, project=q["project"],
                  t0=_C.time.time() if now is None else now,
                  gpus=[], use={}, est=None, excl=None, wait=job.get("wait"), void=None)
@@ -611,7 +619,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             lg_disp = lg
         log = "见 %s/%s.log" % (lg_disp.rstrip("/\\"), name)
         why = "启动失败：%s，%s" % (err, log)
-        self.wlog("启动 %s 失败（已记 .failed）：%s" % (name, err))
+        self.wlog("启动 %s 失败：%s" % (name, err))   # 记没记下 .failed 由 fail_unstarted 按提交结果写进清单日志
         self.fail_unstarted(q, job, why)
         return None
 
@@ -901,11 +909,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             q = j["q"]
             state_ok = not j.get("state_gone") and os.path.isdir(q["state"])
             att = j.get("attempt")
-            shared = bool(att or q.get("shared"))  # 共享清单的一格（#581；原地转来的旧行没有 attempt）：标记攒着，最后在清单锁内核对行身份再写
+            shared = _Q.shared_row(q, att)       # 共享清单的一格（#581）：标记攒着，最后在清单锁内核对行身份再写
             rcf = _Q.rc_path(q["state"], name, att)
             rc = _C.read(rcf) if state_ok else None
             ki = j.get("killing")
-            marks = []
+            marks, notes = [], []
 
             def put(ext, text=""):
                 if not state_ok:
@@ -915,6 +923,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     with open(os.path.join(q["state"], name + ext), "w", encoding="utf-8") as ff:
                         ff.write(text)
+
+            def say(qmsg, kind=None, emsg=None, **kw):
+                """这一格结果的清单日志 qmsg 与事件（kind、emsg）：攒着，结果提交之后由 after_commit 记；作废的不记（只记作废那条），锁不上的随 unsettled 等提交。"""
+                notes.append((qmsg if state_ok else None, kind, emsg, dict(kw, name=name, project=j["project"])))
             if shared and state_ok and not _Q.holds(q, name, j["pid"], self.host, att):
                 j["fenced"] = True                # 这一格已被显式重试隔离（queue retry --force）：结果作废，不写标记、不动 current
             oom = _M.oom_of(j, rc) if rc != "0" and not j.get("stopping") and not ki else None   # 停下的、作废的、人工终止的不认 OOM
@@ -927,45 +939,34 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if j.get("fenced"):                   # 退出码文件是这次认领自己的（a<N>），删掉；新的 attempt 写它自己的
                 if state_ok and os.path.exists(rcf):
                     os.remove(rcf)
-                self.qlog(q, "%s（第 %s 次认领）已被隔离，这次结果作废（退出码 %s）" % (name, att or 1, rc or "未知"))
-                self.event("interrupt", "%s 已被隔离，这次结果作废（退出码 %s）" % (name, rc or "未知"), name=name, project=j["project"])
+                self.void_note(j, rc)
             elif ki:                              # 受控人工终止（#340）：默认写 .failed 防死循环重拉，--requeue 按作废重排
                 actor = ki.get("by") or "user"
                 if ki.get("requeue"):
                     requeue = True
                     self.note_stop(j, "人工终止重排（%s）" % actor, "kill")
-                    if state_ok:
-                        self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s），已清理并重新排队" % (name, actor, rc or "未知"))
-                    self.event("kill", "人工终止 %s（操作人 %s，已清理并重新排队）" % (name, actor),
-                               name=name, project=j["project"], by=actor, requeue=True)
+                    say("人工终止 %s（操作人 %s，退出码 %s），已清理并重新排队" % (name, actor, rc or "未知"),
+                        "kill", "人工终止 %s（操作人 %s，已清理并重新排队）" % (name, actor), by=actor, requeue=True)
                 else:
                     failed = True
                     put(".failed", "人工终止（操作人 %s）\n" % actor)
-                    if state_ok:
-                        self.qlog(q, "人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"))
-                    self.event("kill", "人工终止 %s（操作人 %s，已记 .failed，不自动重拉）" % (name, actor),
-                               name=name, project=j["project"], by=actor, requeue=False)
+                    say("人工终止 %s（操作人 %s，退出码 %s，已记 .failed，不自动重拉）" % (name, actor, rc or "未知"),
+                        "kill", "人工终止 %s（操作人 %s，已记 .failed，不自动重拉）" % (name, actor), by=actor, requeue=False)
             elif j.get("void") and not j.get("gang"):   # 独占被打扰作废的：重新排队（事件在作废时已记）；成组的记失败（下面）
                 requeue = True
-                if state_ok:
-                    self.qlog(q, "作废 %s（%s），重新排队" % (name, j["void"]))
+                say("作废 %s（%s），重新排队" % (name, j["void"]))
             elif sq and self.squeezed[name] <= _C.SQUEEZE_MAX:   # 被挤掉的（借来的主机上被对方、或同卡让出显存的任务回卡，squeezed_by）：不记失败，重新排队
                 requeue, j["squeeze"] = True, sq
                 self.note_stop(j, sq, "squeeze")
-                if state_ok:
-                    self.qlog(q, "被挤掉 %s（%s，退出码 %s），重新排队（第 %d 次）" % (name, sq, rc or "未知", self.squeezed[name]))
-                self.event("squeeze", "被挤掉：%s（%s），重新排队（第 %d 次）" % (name, sq, self.squeezed[name]),
-                           name=name, project=j["project"], why=sq)
+                say("被挤掉 %s（%s，退出码 %s），重新排队（第 %d 次）" % (name, sq, rc or "未知", self.squeezed[name]),
+                    "squeeze", "被挤掉：%s（%s），重新排队（第 %d 次）" % (name, sq, self.squeezed[name]), why=sq)
             elif gs and gs["kind"] != "fail":     # 跟着同组的停下重排的（事件在 gang_stop 时已记）
                 requeue = True
                 self.note_stop(j, gs["why"], "gang")
-                if state_ok:
-                    self.qlog(q, "停下 %s（成组：%s，退出码 %s），重新排队" % (name, gs["why"], rc or "未知"))
+                say("停下 %s（成组：%s，退出码 %s），重新排队" % (name, gs["why"], rc or "未知"))
             elif j.get("stopping") and not gs and not j.get("void"):   # 暂停时停下的：重新排队，恢复后重跑（续跑由项目自己负责）
                 requeue = True
-                if state_ok:
-                    self.qlog(q, "停下 %s（暂停，退出码 %s），恢复后重跑" % (name, rc or "未知"))
-                self.event("stop", "已停下 %s，恢复后重跑" % name, name=name, project=j["project"])
+                say("停下 %s（暂停，退出码 %s），恢复后重跑" % (name, rc or "未知"), "stop", "已停下 %s，恢复后重跑" % name)
             elif rc == "0" and not gs and not j.get("void"):
                 put(".done")
                 done_ok = True                    # “完成”事件、写主副本、清单格临时（done_after）在结果提交之后：共享清单的锁内核对身份通过才做
@@ -990,9 +991,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 else:
                     why = "退出码 %s，%s" % (rc or "未知：进程被终止", log) \
                         + ("；%s，已重排 %d 次，不再重排" % (sq, _C.SQUEEZE_MAX) if sq else "；%s，同类下次估计抬高" % _C.OOM_SAY[oom] if oom else "")
-                if state_ok:
-                    self.qlog(q, "失败 %s（%s）" % (name, why))
-                self.event("failed", "失败 %s（%s）" % (name, why), name=name, project=j["project"])
+                say("失败 %s（%s）" % (name, why), "failed", "失败 %s（%s）" % (name, why))
             committed = state_ok and not shared   # 整条清单的标记上面已写下；共享清单在锁内核对身份才算提交
             if state_ok and shared and not j.get("fenced"):
                 try:
@@ -1000,7 +999,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         committed = True
                     else:                         # 写标记前一刻被隔离：作废
                         j["fenced"] = True
-                        self.qlog(q, "%s 收尾时发现已被隔离，这次结果作废" % name)
+                        self.void_note(j, rc, "收尾时发现")
                 except OSError as e:              # 锁不上：current 里的行留着，提交之后的事都交给 drain_unsettled 每轮重试（unsettled）
                     pending = (q["key"], name, att or j["pid"])
                     self.wlog("清单锁不上，%s 的收尾留到下一轮：%s" % (name, e))
@@ -1010,21 +1009,28 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 with _Q.cur_lock(q):
                     _Q.drop_current(q["state"], name, j["pid"])
             gk = "stop" if requeue else "fail" if failed else "done"
-            if not pending:                       # 提交了或确认作废：成组结果、完成事件、主副本（after_commit）
-                self.after_commit(j, gk, done_ok and committed, mins)
+            if not pending:                       # 提交了或确认作废：结果消息、成组结果、完成事件、主副本（after_commit）
+                self.after_commit(j, gk, done_ok and committed, mins, notes)
         # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废、人工终止）记 null：各处只认 "0" 为跑成功（#180、#340）；被对方挤掉或人工终止的不算 OOM
         # 被隔离的（fenced）照记用量（真用了卡），rc 记 null、requeued 记真（usage_rec）
         rec_rc = None if (j.get("killing") and not requeue) or (failed and rc == "0") or j.get("fenced") else rc
         rec = self.usage_rec(j, rec_rc, None if sq else oom, requeue)
-        if pending:                               # 结果还没提交：成组结果、完成事件、主副本与用量行都等 drain_unsettled 提交后按结果做
-            self.unsettled[pending] = {"j": j, "marks": marks, "gang": gk, "done": done_ok, "mins": mins, "rec": rec}
+        if pending:                               # 结果还没提交：结果消息、成组结果、完成事件、主副本与用量行都等 drain_unsettled 提交后按结果做
+            self.unsettled[pending] = {"j": j, "marks": marks, "notes": notes, "gang": gk, "done": done_ok, "mins": mins, "rec": rec}
         else:
             self.usage_add(rec)
 
-    def after_commit(self, j, gang_kind, done, mins):
+    def after_commit(self, j, gang_kind, done, mins, notes=()):
         """清单任务的结果提交（整条清单写下标记；共享清单在清单锁内核对行身份写下）或确认作废之后的事，finish 与 drain_unsettled 共用：
+        这一格结果的清单日志与事件（notes：失败、人工终止、被挤掉、停下重排；被隔离作废的不记，作废时已另记一条）；
         成组同伴看到的结果（被隔离的按停下算）；跑成功、提交了的记“完成”事件，再写主副本、清本地临时（done_after）。"""
         q, name = j["q"], j["name"]
+        if not j.get("fenced"):
+            for qmsg, kind, emsg, kw in notes:
+                if qmsg:
+                    self.qlog(q, qmsg)
+                if kind:
+                    self.event(kind, emsg, **kw)
         if j.get("gang"):
             self.gang_end(j, "stop" if j.get("fenced") else gang_kind)
         if done and not j.get("fenced"):
@@ -1033,9 +1039,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.event("done", "完成 %s（%d 分钟）" % (name, int(mins)), name=name, project=j["project"])
             self.done_after(j)
 
+    def void_note(self, j, rc, when=""):
+        """共享清单的一格结果作废（被 queue retry --force 收回，或主机被标归还后别的成员代收了，#581）：清单日志与事件各记一条，
+        finish（收尾前预检、锁内提交时）与 drain_unsettled（补写时）共用；这一格别的结果消息都不记（after_commit）。"""
+        q, name = j["q"], j["name"]
+        msg = "%s（第 %s 次认领）%s已被隔离，这次结果作废（退出码 %s）" % (name, j.get("attempt") or 1, when, rc or "未知")
+        if not j.get("state_gone") and os.path.isdir(q["state"]):
+            self.qlog(q, msg)
+        self.event("interrupt", msg, name=name, project=j["project"])
+
     def drain_unsettled(self):
         """共享清单收尾时清单锁不上、结果还没提交的几格（unsettled，#581）：每轮在收尾之后重试一次，不靠 current 里那一行还在。
-        锁内核对身份还在就写下标记，接着做提交之后的事（after_commit）并记用量行；身份已不在（被 queue retry --force 收回、被代收）的按作废记：
+        锁内核对身份还在就写下标记，接着做提交之后的事（after_commit：结果消息、成组结果、完成事件、主副本）并记用量行；身份已不在（被 queue retry --force 收回、被代收）的按作废记：
         不写标记，成组按停下算，用量行记 rc null、requeued、fenced（真用了卡，照记）。锁还是不上的留到下一轮。worker 重启时这份缓存没了：
         那一行还在 current 里的，接管时按退出码文件重新收尾一次。"""
         for uk, u in list(self.unsettled.items()):
@@ -1048,9 +1063,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rec = u["rec"]
             if not hit:
                 j["fenced"] = True
-                self.qlog(j["q"], "%s 补写标记时发现已被隔离，这次结果作废" % j["name"])
+                self.void_note(j, rec.get("rc"), "补写标记时发现")
                 rec = dict(rec, rc=None, requeued=True, fenced=True)
-            self.after_commit(j, u["gang"], u["done"] and hit, u["mins"])
+            self.after_commit(j, u["gang"], u["done"] and hit, u["mins"], u["notes"])
             self.usage_add(rec)
 
     def usage_add(self, rec):
@@ -1167,7 +1182,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         state_gone 为真或状态目录已不存在时，不写 lock、不重建已删状态目录，收尾时安全跳过状态目录写盘（#310）。"""
         name, pid, t0, who = cur[:4]
         att = cur[4] if len(cur) > 4 else None    # 共享认领的第几次（#581）；普通行为 None
-        shared = bool(att or q.get("shared"))
+        shared = _Q.shared_row(q, att)
         uk = (q["key"], name, att or pid)
         if uk in self.unsettled:                  # 这一格本 worker 已收过尾、只是结果还没提交：由 drain_unsettled 补写，不再接管、不再收尾一遍
             return
@@ -1232,6 +1247,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             except OSError as e:
                 self.wlog("清单锁不上，%s 的待核验留到下一轮：%s" % (name, e))
                 return
+            if job.get("gang"):                   # 同伴按它停下重排（同整条清单的中断；已被收回的同样按停下算）
+                self.gang_end(job, "stop")
             if hit:
                 self.qlog(q, "中断 %s（%s），记待核验，等项目方 labmon queue retry" % (name, why))
                 self.event("interrupt", "中断 %s（%s），记待核验，不自动重跑" % (name, why), name=name, project=q["project"])

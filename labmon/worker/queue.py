@@ -313,7 +313,7 @@ def next_jobs(q, busy=(), rows=None):
         if len(out) >= n:
             break
         # 待核验（.verify，#581）：共享行接管时退出结果未知，不进窗口、等 queue retry；清单切回整条调度后同样不跑
-        if name in seen or name + ".done" in ms or name + ".failed" in ms or name + _P.VERIFY_EXT in ms:
+        if name in seen or marked(ms, name):
             seen.add(name)
             continue
         seen.add(name)
@@ -329,6 +329,11 @@ def new_req(kind, key, project, name, **kw):
          "est_min": None, "cpus": None, "io": None, "needs": [], "deps": [], "deps_any": [], "gang": None, "gn": None, "cmd": "", "q": None, "root": None, "queue": None}
     r.update(kw)
     return r
+
+
+def marked(ms, name):
+    """这一行已经标完（状态目录的文件名集合 ms 里有 .done / .failed / 待核验 .verify）：next_jobs 的窗口、共享清单锁内的认领（claim）与直接记结果（mark_free）共用。"""
+    return any(name + ext in ms for ext in (".done", ".failed", _P.VERIFY_EXT))
 
 
 def queue_req(q, job):
@@ -425,6 +430,13 @@ def is_claim(c, name, pid, host, attempt):
             and c[4] == attempt)
 
 
+def shared_row(q, attempt=None):
+    """这一格按不按共享协议收尾（#581，唯一判定；finish、adopt、fail_unstarted 共用）：共享认领的（有 attempt），或所在清单此刻是共享的
+    （pool-mode 原地转来、转换前就在跑的旧行没有 attempt，按 PID 认）。是就只在清单锁内核对行身份才算提交结果（settle；没认领过的行用 mark_free），
+    结果消息与提交之后的事（成组结果、完成或失败事件、主副本）等提交了再做（Worker.after_commit）。"""
+    return bool(attempt or q.get("shared"))
+
+
 def holds(q, name, pid, host, attempt):
     """current 里还是不是这一格（不加锁先看一眼：每轮查本机认领的行有没有被隔离、收尾前定结果作不作废；真正写标记时 settle 在锁内再核一次）。
     读不了（共享盘一时出错、状态目录不在）按还在算：只有确实读到 current、里面没有这一格，才算被隔离，免得一次读错就停掉在跑的任务。"""
@@ -455,8 +467,7 @@ def claim(q, name, host, t0):
         who = next((l.split() for l in lines if l.split()[0] == name), None)
         if who:
             return None, "%s 刚被主机 %s 领走" % (name, who[4] if len(who) > 4 else "?")
-        ms = set(os.listdir(st))
-        if any(name + ext in ms for ext in (".done", ".failed", _P.VERIFY_EXT)):
+        if marked(set(os.listdir(st)), name):
             return None, "%s 刚标完" % name
         if len(lines) >= par:
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par)
@@ -506,6 +517,19 @@ def settle(q, name, pid, host, attempt, marks=()):
             if os.path.exists(f):
                 os.remove(f)
         _put_cur(st, keep)
+        return True
+
+
+def mark_free(q, name, marks):
+    """共享清单里没认领过的一行直接记结果（成组的同伴开跑后失败了、这一行还在队首等着，fail_unstarted；#581）：清单锁内核对这一行此刻
+    没有任何主机认领（current 里没有它）、也没标完，才写 marks [(扩展名, 内容)]，返回 True；已被认领或已标完的什么都不写，返回 False。
+    锁不上、current 读不了抛 OSError（不写）。"""
+    st = q["state"]
+    with list_lock(q, required=True):
+        if any(l.split()[0] == name for l in _cur_lines(st)) or marked(set(os.listdir(st)), name):
+            return False
+        for ext, text in marks:
+            _C.write(os.path.join(st, name + ext), text)
         return True
 
 
