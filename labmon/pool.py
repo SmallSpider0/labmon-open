@@ -23,9 +23,10 @@ from . import users as U
 from . import workerctl as W
 from .records import tell
 from .renew import MARGIN_S
+from .service import log
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import SHARED_CAP
-from .worker.pure import POOL, barrier_of, is_hold, is_pool_id, other_load, other_load_text, person_use, pool_backlog, pool_host_id, same_list
+from .worker.pure import POOL, barrier_of, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, person_use, pool_backlog, pool_host_id, same_list
 from .worker.sched import fair_key
 
 POOL_TELL_S = 2 * 3600         # 池待放满 2 小时给实验会话报 pool_wait:（全池 nofit 立即报 pool_wait:...:nofit）
@@ -52,8 +53,25 @@ def state_file() -> Path:
 def live_hosts() -> set[str]:
     """看板眼里还可能在跑任务的主机：主机清单里没归还的，去掉池主机里掉线或 worker 失联满 POOL_DOWN_S 的（tick 记的 down_state）。
     queue retry --force 收回共享清单的认领行只认不在这里面的主机（#581）：那台在线时行可能还在跑，要停先 queue kill。"""
+    return claim_view()["live"]
+
+
+def claim_view() -> dict[str, set[str]]:
+    """看板认共享清单认领行所在主机的一份口径（#581）：{live: live_hosts, returned: 主机清单里标了归还的}，一轮里多次判定（frozen_claim）共用。"""
+    hosts = CF.all_hosts()
     down = {h for h, st in ((load_json(state_file(), {}) or {}).get("down_state") or {}).items() if isinstance(st, dict) and st.get("down")}
-    return {str(h["id"]) for h in CF.all_hosts() if not h.get("returned")} - down
+    return {"live": {str(h["id"]) for h in hosts if not h.get("returned")} - down,
+            "returned": {str(h["id"]) for h in hosts if h.get("returned")}}
+
+
+def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bool:
+    """看板口径下这台认领着的共享清单行是不是冻结（#581）：不在 live_hosts（池主机掉线或 worker 失联满 POOL_DOWN_S、已从主机清单删掉）且没标归还
+    （归还的由池内各台代收，不冻结）。项目页的「冻结」与 queue retry --force 的门槛同一口径：页面标冻结的，--force 就收得回；
+    探针一轮出错、worker 刚停一会儿、主机刚出池都不算（worker 自己按读到的 peers 判，见 deps.list_state，只用于推演与挪法）。"""
+    if not hid:
+        return False
+    v = claim_view() if view is None else view
+    return hid not in v["live"] and hid not in v["returned"]
 
 
 # ---------- 成员、池主机与权限查询 ----------
@@ -337,7 +355,9 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
     持主租约、在内网（can_act）才经一条 ssh 调 pool-mode 搬登记（mode_fn，缺省 _default_mode）；调过还没对上的隔 POOL_MODE_COOL_S 再调。
     开共享要求这一轮读到了 worker 状态的池内主机都报了 SHARED_CAP 且 shared_pool 是这个池（读不到状态的主机不核：旧 worker 本来就看不到共享登记，
     它手上在跑的行 pool-mode 逐条清单再核）；没满足就不切，留在整条调度，原因写进 why。切动了（moved 非空）经 records.tell 告诉这几条清单的项目会话。
-    返回 (写进 snap.pool.pools[].mode 的 {want, now: whole|shared|mixed, why, lists 共享登记几条}, 这一轮是否跳过整条的落机、窃取与撤离)。"""
+    返回 (写进 snap.pool.pools[].mode 的 {want, now: whole|shared|mixed, why, lists 共享登记几条}, 这一轮刚搬过登记的清单 {清单路径键}）：
+    这一轮读到的登记里它们还是搬之前的样子，tick 这一轮不再按整条去落机、窃取、撤离它们；其余还没转成共享的整条清单照整条的规矩调度
+    （开着共享、但某台没升级、主机出池或失联、状态目录读不了等 pool-mode 先不搬的，不会因为切了模式就没人放、卡住）。"""
     phid = pcfg["host_id"]
     want = "shared" if pcfg.get("shared") else "whole"
     shared_q, whole_q = [], []
@@ -363,22 +383,25 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
     now = "mixed" if shared_q and whole_q else "shared" if shared_q else "whole"
     if want == "whole" and not shared_q:
         mode_at.pop(pid, None)
-        return {"want": want, "now": "whole", "why": None, "lists": 0}, False
+        return {"want": want, "now": "whole", "why": None, "lists": 0}, set()
     if want == "shared" and lacking:
-        return {"want": want, "now": now, "why": "还不能切到共享队列：" + "；".join(lacking), "lists": len(shared_q)}, False
+        return {"want": want, "now": now, "why": "还不能切到共享队列：" + "；".join(lacking), "lists": len(shared_q)}, set()
     todo = bool(whole_q) if want == "shared" else bool(shared_q)
     why = None
+    moved_now: set[str] = set()
     last = mode_at.get(pid) or {}
     if todo and can_act and (last.get("want") != want or t - float(last.get("t") or 0) >= POOL_MODE_COOL_S):
         mode_at[pid] = {"t": round(t), "want": want}
         try:
             res = (mode_fn or _default_mode)(pcfg, want)
-        except Exception:  # noqa: BLE001
-            res, why = None, "切换出错，稍后再试"         # 异常原文可能带别人的清单路径：池卡对池成员可见，只写类别
+        except Exception as e:  # noqa: BLE001
+            res, why = None, "切换出错，稍后再试"         # 异常原文可能带别人的清单路径：池卡对池成员可见，只写类别；原文只进服务日志（管理员看）
+            log(f"算力池 {pid} 切到{want}出错：{e!r}")
         if res is None:
             why = why or "这一轮切换没成，稍后再试"
         else:
             moved = res.get("moved") or []
+            moved_now = {path_key(list_path(m["root"], m["jobs"])) for m in moved if m.get("root") and m.get("jobs")}
             if moved:
                 left = (len(whole_q) if want == "shared" else len(shared_q)) - len(moved)
                 now = "mixed" if left > 0 else want
@@ -390,16 +413,18 @@ def _mode_step(pid: str, pcfg: dict, regs: list[dict], by_host: dict[str, dict],
                 for proj in sorted({str(m.get("project")) for m in moved if m.get("project")}):
                     tell(proj, "pool", msg)
             sk = res.get("skipped") or []
+            for x in sk:                          # 先不搬的原因原文（带清单路径）只进服务日志
+                log(f"算力池 {pid} 切到{want}：{x.get('file') or str(x.get('root')) + '/' + str(x.get('jobs'))} 这次先不搬（{x.get('kind')}）：{x.get('why')}")
             if sk:                                # 池卡对池成员可见：只写几条、归类后的原因（pool-mode 的 kind），不写原因原文（带别人的清单路径与系统报错）
                 why = f"{len(sk)} 条清单这次先不搬：" + "；".join(dict.fromkeys(MODE_SKIP_TEXT.get(str(x.get("kind")), "其它原因") for x in sk))
     elif todo:
         why = "等下一次对账" if can_act else "备用节点或不在内网，不做切换"
-    return {"want": want, "now": now, "why": why, "lists": len(shared_q)}, want == "shared"
+    return {"want": want, "now": now, "why": why, "lists": len(shared_q)}, moved_now
 
 
 def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict]) -> dict:
     """共享队列模式下池卡上的统计（#581）：各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
-    还没认领的积压共几行（backlog：各台 todo 里这个池的共享清单去掉在跑的，按 (项目, 任务) 去重，几台都列也只算一次）。"""
+    还没认领的积压共几行（backlog：各台 todo 里这个池的共享清单去掉在跑、冻结与待核验的，按 (项目, 任务) 去重，几台都列也只算一次）。"""
     claims: dict[str, int] = {}
     left: set[tuple[str, str]] = set()
     run: set[tuple[str, str]] = set()
@@ -417,7 +442,7 @@ def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict]) -> dict:
         for ln in st.get("todo") or []:
             if ln.get("shared") == pid:     # 冻结的行（所在主机失联）不算积压：它占着认领，等项目方确认后重试；哪台看到它冻结都算
                 left |= {(str(ln.get("project")), str(n)) for n in ln.get("jobs") or []}
-                frozen |= {(str(ln.get("project")), str(n)) for n in ln.get("frozen") or ()}
+                frozen |= {(str(ln.get("project")), str(n)) for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ())}   # 待核验的同样不算（重试前不会跑）
     return {"claims": claims, "backlog": len(left - run - frozen)}
 
 
@@ -773,16 +798,17 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
         retreats: list[tuple[dict, str]] = []
         pending_count = 0
         placed_count = 0
-        # 0. 整条 / 共享队列模式对账（#581）：共享模式下整条的落机、窃取都不做（池内各台逐行认领；drain、续租截止的那台本来就不再认领）；
-        # 还没转成共享登记的整条清单（那台没升级、已出池等，pool-mode 先不搬的）落在要撤离的主机上时，照原规则撤，退回池入口，下一次对账再转成共享
-        mode, shared_on = _mode_step(pid, pcfg, regs, by_host, t, can_act=can_act, mode_at=mode_at, mode_fn=mode_fn)
+        # 0. 整条 / 共享队列模式对账（#581）：共享登记（q["shared"]）由池内各台逐行认领，不整条落机、窃取、撤离；
+        # 这一轮刚搬过登记的（moved_now）读到的还是搬之前的样子，这一轮也不动；其余还没转成共享的整条清单（某台没升级、主机出池或失联等，
+        # pool-mode 先不搬的）照整条的规矩落机、窃取、撤离，下一次对账再转
+        mode, moved_now = _mode_step(pid, pcfg, regs, by_host, t, can_act=can_act, mode_at=mode_at, mode_fn=mode_fn)
 
         # A. 收集待放目录清单
-        for q in [] if shared_on else (regs_by.get(phid) or {}).get("queues") or []:
+        for q in (regs_by.get(phid) or {}).get("queues") or []:
             root, jobs, proj = q.get("root"), q.get("jobs"), q.get("project")
             if not (root and jobs and proj):
                 continue
-            if q.get("shared"):                   # 共享队列（#581）：池内各台逐行认领，不整条落机、不窃取、不撤离
+            if q.get("shared") or path_key(list_path(q["root"], q["jobs"])) in moved_now:   # 共享队列（#581）：池内各台逐行认领，不整条落机、不窃取、不撤离
                 continue
             rk = key(root, jobs)
             lk = key(root, jobs, pid)
@@ -848,11 +874,11 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                 if qp != pid or q.get("shared"):
                     continue
                 root, jobs, proj = q.get("root"), q.get("jobs"), q.get("project")
-                if not (root and jobs and proj):
+                if not (root and jobs and proj) or path_key(list_path(root, jobs)) in moved_now:
                     continue
                 if q.get("empty") or q.get("sleeping"):
                     continue
-                placed_count += 0 if shared_on else 1
+                placed_count += 1
                 if proj in paused_projs:
                     continue
                 lk = key(root, jobs, pid)
@@ -872,12 +898,6 @@ def tick(hosts: list[dict], regs: list[dict], sw: dict | None, t: float, *,
                             evac_why = evac_hosts[xh]
                     else:
                         evac_why = evac_hosts[xh]
-                if evac_why and shared_on:
-                    retreats.append(({"lk": lk, "src": xh, "root": root, "jobs": jobs, "project": proj, "stop": q.get("stop")},
-                                     f"{evac_why}，退回池入口转成共享清单"))
-                    continue
-                if shared_on:
-                    continue
                 if evac_why:
                     cands.append({
                         "lk": lk, "src": xh, "root": root, "jobs": jobs, "project": proj,

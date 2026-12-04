@@ -41,10 +41,11 @@ _PAR_ASSIGN_RE = re.compile(r"(?<![\w-])par=\d+")
 class QueueError(Exception):
     """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/502），msg 为中文说明。"""
 
-    def __init__(self, code: int, msg: str):
+    def __init__(self, code: int, msg: str, *, maybe: bool = False):
         super().__init__(msg)
         self.code = code
         self.msg = msg
+        self.maybe = maybe        # 前面有一台代办主机连接中途断了（ssh 255），那次可能已在远端做成：这个拒绝不算“明确没做”（move_jobs 的 _apply 按内容再核）
 
 
 # ---------- 路径围栏、跨项目互斥与用户目录围栏 ----------
@@ -860,6 +861,12 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
         raise QueueError(409, str(e)) from e
     payload = json.dumps(spec, ensure_ascii=False)
     last_err = ""
+    # 前一台连接断了（rc 255）再换下一台：断在远端已执行之后的话，下一台看到的是做过之后的清单（剪过的行“找不到”、写过的行“已存在”），
+    # 它给的拒绝不能当成“明确没做”，带上 maybe 交给调用方按内容核（move_jobs 的 _apply）；报错文字照常，交互操作再补一句提醒
+    def refused(code: int, msg: str) -> QueueError:
+        if not last_err:
+            return QueueError(code, msg)
+        return QueueError(code, f"{msg}（先前经 {last_err.split('：')[0]} 的那次连接中途断开，可能已经做成，请先核对清单）", maybe=True)
     for cand in cands:
         if ssh_fn is None and op and CF.is_agent(cand):
             return AG.queue_op(cand, op, spec)
@@ -883,8 +890,8 @@ def _run_remote(hid: str, home: str | None, script: str, spec: dict, *, ssh_fn=N
             if parsed.get("ok"):
                 return parsed
             code = int(parsed.get("code") or (400 if rc == 2 else 500))
-            raise QueueError(code, str(parsed.get("error") or out.strip() or f"远端执行失败（退出码 {rc}）"))
-        raise QueueError(502, f"远端执行失败（{cand['id']}，退出码 {rc}）：{(out or '').strip()[:300]}")
+            raise refused(code, str(parsed.get("error") or out.strip() or f"远端执行失败（退出码 {rc}）"))
+        raise refused(502, f"远端执行失败（{cand['id']}，退出码 {rc}）：{(out or '').strip()[:300]}")
     raise QueueError(502, f"无法连接目标主机或代办主机：{last_err or hid}")
 
 
@@ -2097,7 +2104,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         try:
             return "done", None, call()
         except QueueError as e:
-            if e.code != 502:
+            if e.code != 502 and not e.maybe:     # maybe：先前一台连接断了才换到这台拒的，那次可能已做成，同回包丢了一样再发、按内容核
                 return "refused", e, {}
         try:
             return "done", None, call()

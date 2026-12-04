@@ -365,7 +365,7 @@ class ForecastMixin:
                 ext = [None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) for c in cl if c[3] != self.host]
                 fch = _P.backlog_host(self.shared_peers(q), _C.SHQ_FC_HYST_S)
                 fc = fch == self.host
-                shq[k] = {"next": None, "fc": fc, "fch": fch, "project": q["project"], "rows": [n for n, _ in pend]}
+                shq[k] = {"next": None, "fc": fc, "fch": fch, "project": q["project"], "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
                 if not (cur or pend):
                     continue
             # 这一轮没出请求的车道（正在跑的队列下一行还没轮到；共享清单全池 par 被别处占满、本机可能一行都没在跑，#581）：

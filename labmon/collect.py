@@ -1211,8 +1211,8 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                     waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"], pool_since=None)
         for j in jobs:
             j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
-            if j["status"] == "running" and j.get("where") and j["where"] not in sv["live"]:
-                j["frozen"] = True                    # 认领它的主机失联、看板没说归还：所有权冻结，别的主机不动它（确认那台不在跑后 queue retry --force）
+            if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
+                j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
     elif hcfg[q["host"]].get("pool"):                # 算力池里待放的（#24）：没有 worker 管，等看板放到某台；不报队列进程不在
         pv = _pool_rec(snap.get("pool"), q, hcfg)     # 为什么还没放（全局快照 pool.lists）
         done = pv.get("done")                         # 池里跑完了的（pool.lists 的 done，#86）：不算在等、不写已等多久
@@ -1417,10 +1417,11 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
 def _shared_view(q: dict, wst: dict, t: float) -> dict:
     """算力池共享车道（#581）按池内各台的 worker 状态（工作台快照，没过期、shared_pool 是这个池的）合出来的：
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
-    waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）、live 这一轮 worker 在的池内主机、up 有没有一台在管。"""
+    waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）、up 有没有一台在管。
+    认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
     pid = q["reg_shared"]
     plans: dict = {}
-    out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "live": set(), "up": False}
+    out = {"plans": plans, "waiting": None, "stuck": None, "par": None, "up": False}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not e.get("worker_up") or e.get("error") or st.get("shared_pool") != pid:
@@ -1428,7 +1429,6 @@ def _shared_view(q: dict, wst: dict, t: float) -> dict:
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
         if sl is None:
             continue
-        out["live"].add(hid)
         out["up"] = True
         out["par"] = out["par"] or sl.get("par")
         for ln in (st.get("plan") or {}).get("lanes") or []:

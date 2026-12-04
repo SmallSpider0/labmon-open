@@ -107,7 +107,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
-        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581）{队列 key: {next 下一行最早何时能起, fc 是不是本机推积压, fch 推积压的那台, project, rows 还没认领的行}}
+        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581）{队列 key: {next 下一行最早何时能起, fc 是不是本机推积压, fch 推积压的那台, project, pk 清单路径键}}
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）

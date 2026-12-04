@@ -2116,6 +2116,36 @@ class SharedQueueCtlTest(unittest.TestCase):
             self.assertEqual(self._names(), before)
             self.assertNotIn("j_pend", q2.read_text())
 
+    def test_move_cut_dropped_then_peer_refuses_checks_by_content(self):
+        # 剪源经第一台代办时连接中途断了（ssh 255，远端其实已剪），换下一台代办再剪回 404“找不到”：不能当成明确没剪而丢下不管
+        # （旧代码：两边都没有这几行、也不记 move_unresolved）；带 maybe 交给 _apply 再发、按内容核，核出已剪就照常写目标
+        real_vc = QCTL.W.via_candidates
+
+        def vc(hid, home=None, **kw):
+            c = real_vc(hid, home, **kw)
+            return [c[0], dict(c[0], id=c[0]["id"] + "-peer")]
+        n = {"cut": 0}
+
+        def ssh(h, remote, stdin="", timeout=None):
+            rc, out = self._ssh(h, remote, stdin=stdin, timeout=timeout)
+            if '"cut": true' in stdin and n["cut"] == 0:
+                n["cut"] += 1
+                return 255, "Connection reset by peer"
+            return rc, out
+        q2 = self.pa_root / "q2.txt"
+        with mock.patch.object(QCTL.W, "via_candidates", side_effect=vc):
+            QCTL.move_jobs(self.amy, "pa", "pool:gpu", "q1.txt", "h1", "q2.txt", ["j_pend"], snap=self.snap, ssh_fn=ssh)
+        self.assertNotIn("j_pend |", self.q_file.read_text())
+        self.assertEqual(q2.read_text().count("j_pend | echo pend"), 1)
+        self.assertEqual(self._unresolved(), [])
+        # 交互操作（单步写）照旧报那台的拒绝，只补一句先前那次可能已做成
+        with mock.patch.object(QCTL.W, "via_candidates", side_effect=vc), self.assertRaises(QCTL.QueueError) as cm:
+            n["cut"] = 0
+            QCTL.rm_jobs(self.amy, "pa", "h1", "q2.txt", ["nope"], snap=self.snap,
+                         ssh_fn=lambda h, r, stdin="", timeout=None: (255, "reset") if h["id"] == "h1" else self._ssh(h, r, stdin=stdin, timeout=timeout))
+        self.assertTrue(cm.exception.maybe)
+        self.assertIn("可能已经做成", cm.exception.msg)
+
     def test_move_restore_keeps_each_row_in_place(self):
         # 挪不连续的几行、写目标失败：各回原位置（不并成一块）；原位置后面那一行这时被认领了（在跑）也照样插回它前面
         with open(self.q_file, "a", encoding="utf-8") as f:

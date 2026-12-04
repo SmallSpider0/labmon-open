@@ -59,7 +59,7 @@ class OffersMixin:
         held：等待项被临时指令挡住的 (目录, 清单)（那台状态的 waiting[].held；本机取 forecast 的等待请求）。
         算力池共享清单（todo 的 shared，#581）：同池的成员本来就逐行认领，不拆、不挪、不算进整批（本机消费哪个池的共享清单就跳过那个池的）；
         池外主机（独立机、借来的、别的池）只从那条清单的积压推演机（shq：那台状态 shared_lists 里 fc 为真的 (目录, 清单)）取一份，只挪还没认领的行
-        （别处认领着的本就不在那台的 todo 里，冻结的另列在 frozen），所以不按单机串行算、也不按消费它的主机数重复累加；host 写成池伪主机 id。
+        （别处认领着的本就不在那台的 todo 里，冻结的另列在 frozen；待核验的另列在 verify，推演不排它，不挪也不算进整批），所以不按单机串行算、也不按消费它的主机数重复累加；host 写成池伪主机 id。
         共享清单在跑的行分在各认领主机上，积压推演机的 plan 只有它自己在跑的：run、end 与挪走后的 rest 并上各认领主机在跑行的预计结束
         （sh_run：shared_run_ends，{清单路径键: {任务: 预计结束}}），整批何时跑完不只看推演机；冻结的行按结束时间不知道算（run、end 为 None）。
         skip_shared：本机消费的池 id（Worker.shared_pool）。"""
@@ -86,7 +86,8 @@ class OffersMixin:
             hs = _Q.first_rows(rows or [])
             times = {j["name"]: j for j in (pl.get(key) or {}).get("jobs") or []}
             frz = set(ln.get("frozen") or ())
-            pend = [(n, hs.get(n), (times.get(n) or {}).get("t0"), (times.get(n) or {}).get("t1")) for n in ln["jobs"] if n not in cur and n not in frz]
+            vfy = set(ln.get("verify") or ())    # 待核验（#581）：推演不排、项目方重试前不会跑，不挪也不算进整批
+            pend = [(n, hs.get(n), (times.get(n) or {}).get("t0"), (times.get(n) or {}).get("t1")) for n in ln["jobs"] if n not in cur and n not in frz and n not in vfy]
             if not pend and not cur:
                 continue
             ce = [(times.get(n) or {}).get("t1") for n in cur]   # 在跑的（并行清单有几行，#147）预计结束里最晚的；有一个不知道为 None

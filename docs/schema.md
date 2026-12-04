@@ -84,7 +84,7 @@
     "killed": null,                              // 失败且退出码为 130/137/143 时为退出码（被信号终止）
     "suspended": false,                          // 运行中且任务进程（或其子孙）被 SIGSTOP 挂起（探针读 /proc）
     "verify": false,                             // 共享清单里待核验的排队行（有 .verify，#581）：退出结果未知，不排、没有预计时刻，等 labmon queue retry
-    "frozen": false,                             // 共享清单里认领它的主机（host）此刻失联的运行行（#581）：所有权冻结，别的主机不动它
+    "frozen": false,                             // 共享清单里认领它的主机（host）失联满 10 分钟、没标归还的运行行（#581，pool.frozen_claim，与 queue retry --force 同一门槛）：所有权冻结，别的主机不动它
                                                  // elapsed_min、actual_min 都已扣除累计挂起的时长
     "est_min": 216, "dur_min": 170, "dur_src": "同类近 3 次 实际/估时 ×0.79",   // 清单估时、预计时长（worker 的 duration）与依据
     "start_ts": 1793775456, "end_ts": null,      // 完成或失败的任务有 end_ts，并尽量给出 start_ts 与 actual_min

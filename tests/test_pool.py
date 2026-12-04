@@ -1061,7 +1061,7 @@ members = ["alice"]
 
     def test_mode_step_gates_cools_and_tells(self):
         """#581 PR3：整条 / 共享对账。池内读到状态的主机都报了 shq1、shared_pool 是这个池才切；只在持主租约、内网（can_act）时调 pool-mode，
-        调过没对上的隔 POOL_MODE_COOL_S 再调；切动了告诉这几条清单的项目会话；共享模式下这一轮跳过整条的落机、窃取与撤离。"""
+        调过没对上的隔 POOL_MODE_COOL_S 再调；切动了告诉这几条清单的项目会话；返回这一轮刚搬过的清单（tick 这一轮不按整条动它们）。"""
         pcfg = {"host_id": "pool:a100", "label": "双机池", "shared": True, "active_hosts": ["h1", "h2"]}
         whole = [{"host": "pool:a100", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa"}]}]
         calls = []
@@ -1071,16 +1071,16 @@ members = ["alice"]
             return {"ok": True, "moved": [{"project": "pa", "root": "/data/lab/pa", "jobs": "jobs/s.txt"}], "skipped": []}
         mode_at = {}
         m, on = P._mode_step("a100", pcfg, whole, self._mode_hosts(caps=("shq1", None)), 1000.0, can_act=True, mode_at=mode_at, mode_fn=fn)
-        self.assertEqual((calls, on, m["now"]), ([], False, "whole"))                # h2 的 worker 还没升级：不切，留在整条调度
+        self.assertEqual((calls, on, m["now"]), ([], set(), "whole"))                # h2 的 worker 还没升级：不切，留在整条调度
         self.assertIn("h2 的 worker 还没升级", m["why"])
         m, on = P._mode_step("a100", pcfg, whole, self._mode_hosts(pools=("a100", None)), 1000.0, can_act=True, mode_at=mode_at, mode_fn=fn)
         self.assertIn("h2 不消费这个池的共享清单", m["why"])
         m, on = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 1000.0, can_act=False, mode_at=mode_at, mode_fn=fn)
-        self.assertEqual((calls, on), ([], True))                                    # 备用节点：不调，也不再整条搬
+        self.assertEqual((calls, on), ([], set()))                                   # 备用节点：不调
         self.assertIn("备用节点", m["why"])
         with mock.patch.object(P, "tell") as tl:
             m, on = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 1000.0, can_act=True, mode_at=mode_at, mode_fn=fn)
-        self.assertEqual((calls, on, m["now"], m["lists"]), (["shared"], True, "shared", 1))
+        self.assertEqual((calls, on, m["now"], m["lists"]), (["shared"], {P.path_key(P.list_path("/data/lab/pa", "jobs/s.txt"))}, "shared", 1))
         (proj, cat, msg), _ = tl.call_args
         self.assertEqual((proj, cat), ("pa", "pool"))
         self.assertIn("after=", msg)
@@ -1090,25 +1090,31 @@ members = ["alice"]
         shared = [{"host": "pool:a100", "queues": [dict(whole[0]["queues"][0], shared="a100")]}]
         with mock.patch.object(P, "tell"):
             m, on = P._mode_step("a100", dict(pcfg, shared=False), shared, self._mode_hosts(), 1001.0, can_act=True, mode_at=mode_at, mode_fn=fn)
-        self.assertEqual((calls[-1], on), ("whole", False))
+        self.assertEqual((calls[-1], on), ("whole", {P.path_key(P.list_path("/data/lab/pa", "jobs/s.txt"))}))
         # 跳过的清单只写归类后的原因，不写原因原文（带别人的清单路径与系统报错；池卡对池成员可见）；旧 worker 没给 kind 的写“其它原因”
         sk = [{"jobs": "jobs/s.txt", "kind": "state", "why": "状态目录的 current 读不了：[Errno 13] Permission denied: '/data/lab/bob/private/state/current'"},
               {"jobs": "jobs/t.txt", "kind": "host", "why": "主机 h3 worker 还没升级（状态里没有 shq1）"},
               {"jobs": "jobs/u.txt", "why": "登记读不了：/data/lab/bob/x.json"}]
-        m, _ = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 5000.0, can_act=True, mode_at={}, mode_fn=lambda pc, w: {"moved": [], "skipped": sk})
+        with mock.patch.object(P, "log") as lg:
+            m, _ = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 5000.0, can_act=True, mode_at={}, mode_fn=lambda pc, w: {"moved": [], "skipped": sk})
         self.assertEqual(m["why"], "3 条清单这次先不搬：清单的状态目录读不了；有主机还不能按共享规矩收尾（worker 没升级，或不消费这个池的共享清单）；其它原因")
         self.assertNotIn("/data/lab", m["why"])
+        logged = "\n".join(c.args[0] for c in lg.call_args_list)                    # 原因原文只进服务日志（管理员看），排查用
+        self.assertIn("Permission denied: '/data/lab/bob/private/state/current'", logged)
+        self.assertIn("登记读不了：/data/lab/bob/x.json", logged)
 
         def boom(pc, w):
             raise OSError("[Errno 5] Input/output error: '/data/lab/bob/private/q.txt'")
-        m, _ = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 9000.0, can_act=True, mode_at={}, mode_fn=boom)
+        with mock.patch.object(P, "log") as lg:
+            m, _ = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 9000.0, can_act=True, mode_at={}, mode_fn=boom)
         self.assertEqual(m["why"], "切换出错，稍后再试")
+        self.assertIn("Input/output error: '/data/lab/bob/private/q.txt'", lg.call_args.args[0])
         self.assertEqual(P.mode_text({"now": "shared", "claims": {"h1": 2}, "backlog": 3}, shared=True),
                          "共享队列（池内各台逐行认领）；认领中 h1 2 行；积压 3 行")
         self.assertEqual(P.mode_text({"now": "whole"}, shared=True), "整条调度，正切到共享队列")
 
     def test_collect_shared_mode_reconciles_and_skips_whole_tick(self):
-        """#581 PR3：走真实上游 overview.collect → pool.tick：开了 shared 的池对账调 pool-mode，同轮不整条落机；
+        """#581 PR3：走真实上游 overview.collect → pool.tick：开了 shared 的池对账调 pool-mode，刚转成共享的清单同轮不再按整条落机；
         snap.pool.pools[].mode 带认领数与积压（各台 todo 列的同一份积压只算一次，冻结的不算）。"""
         from labmon import overview as OV
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
@@ -1137,8 +1143,9 @@ shared = true
             return (raw, None)
         modes, moves = [], []
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_mode", side_effect=lambda pc, w: modes.append(w) or {"moved": [], "skipped": []}), \
-                mock.patch.object(P, "_default_fit", side_effect=AssertionError("共享模式下不整条落机")), \
+                mock.patch.object(P, "_default_mode", side_effect=lambda pc, w: modes.append(w) or {
+                    "moved": [{"root": "/data/lab/pa", "jobs": "jobs/w.txt", "project": "pa"}], "skipped": []}), \
+                mock.patch.object(P, "_default_fit", side_effect=AssertionError("这一轮刚转成共享的清单不再按整条落机")), \
                 mock.patch.object(P, "_default_move", side_effect=lambda *a: moves.append(a)), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
@@ -1147,12 +1154,13 @@ shared = true
         self.assertEqual((modes, moves), (["shared"], []))
         pm = snap["pool"]["pools"][0]
         self.assertTrue(pm["shared"])
-        self.assertEqual((pm["mode"]["want"], pm["mode"]["now"], pm["mode"]["claims"], pm["mode"]["backlog"]), ("shared", "whole", {"h1": 1}, 2))
+        self.assertEqual((pm["mode"]["want"], pm["mode"]["now"], pm["mode"]["claims"], pm["mode"]["backlog"]), ("shared", "shared", {"h1": 1}, 2))
         self.assertIn("调度方式：", P.status_text(CF.pools()["a100"], snap))
 
-    def test_shared_mode_still_evacuates_unconverted_whole_list(self):
-        """#581 PR3 审查：开了 shared 的池，pool-mode 这轮没能转换的整条登记落在已出池的主机上时，照原规则撤离——退回池入口，
-        下一次对账再转成共享；池内主机上没转换的整条清单不落机、不窃取、不动。旧代码共享模式下整段跳过，出池主机上的清单一直滞留。"""
+    def test_shared_mode_schedules_unconverted_whole_lists(self):
+        """#581 PR3 生命周期：开了 shared 的池，pool-mode 这轮没能转换的整条登记（某台没升级、主机出池或失联、状态目录读不了）照整条的规矩调度：
+        落在已出池主机上的照原规则撤离并落到池内健康主机，池入口里先不搬的照样落机，不会因为切了模式就没人放、卡住（以前共享模式下整段跳过，
+        持清单的主机 worker 停了又是旧版状态时清单一直滞留）；这一轮刚转成共享的那条（读到的登记还是搬之前的）这一轮不再按整条动。"""
         (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
 [pools.a100]
 label = "双机池"
@@ -1166,18 +1174,30 @@ shared = true
             e["status"].update(caps=[P.SHARED_CAP], shared_pool="a100")
         regs = [
             {"host": "h2", "state": "active", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa", "pool": "a100"}]},
-            {"host": "h1", "state": "active", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q1.txt", "project": "pa", "pool": "a100"}]},
+            {"host": "pool:a100", "state": "active", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q3.txt", "project": "pa"},
+                                                                {"root": "/data/lab/pa", "jobs": "jobs/q4.txt", "project": "pa"}]},
         ]
-        moved, modes = [], []
-        with mock.patch.object(LS, "primary", return_value=True):
-            P.tick(hosts, regs, {}, t, lan_ok=True,
-                   mode_fn=lambda pc, w: modes.append(w) or {"moved": [], "skipped": [{"kind": "host", "why": "h2 没升级"}]},
-                   move_fn=lambda to, it, pid, rsn: moved.append((to, it["src"], it["jobs"], rsn)),
-                   fit_fn=lambda *a: self.fail("共享模式下不整条落机"))
-        self.assertEqual(modes, ["shared"])
-        self.assertEqual([m[:3] for m in moved], [("pool:a100", "h2", "jobs/q2.txt")], moved)
-        self.assertIn("已移出算力池", moved[0][3])
-        self.assertIn("退回池入口转成共享清单", moved[0][3])
+        hm = {("pool:a100", P.key("/data/lab/pa", j)): {"head": "a1", "n": 2} for j in ("jobs/q3.txt", "jobs/q4.txt")}
+
+        def run(rg):
+            moved, modes = [], []
+            with mock.patch.object(LS, "primary", return_value=True), mock.patch.object(P, "_heads", return_value=hm):
+                P.tick(hosts, rg, {}, t, lan_ok=True,
+                       mode_fn=lambda pc, w: modes.append(w) or {"moved": [{"root": "/data/lab/pa", "jobs": "jobs/q4.txt", "project": "pa"}],
+                                                                 "skipped": [{"kind": "host", "why": "h2 没升级"}]},
+                       move_fn=lambda to, it, pid, rsn: moved.append((to, it["src"], it["jobs"], rsn)),
+                       fit_fn=lambda pcfg, item, hs, **kw: {"head": "a1", "hosts": {h: {"ok": True} for h in hs}})
+            self.assertEqual(modes, ["shared"])
+            return {m[2]: m for m in moved}
+        got = run(regs[:1])
+        self.assertEqual(list(got), ["jobs/q2.txt"])
+        self.assertEqual(got["jobs/q2.txt"][1], "h2")
+        self.assertIn(got["jobs/q2.txt"][0], ("h1", "h3"))                            # 出池主机上的照原规则撤到池内
+        self.assertIn("已移出算力池", got["jobs/q2.txt"][3])
+        P.state_file().unlink()
+        got = run(regs[1:])
+        self.assertEqual(list(got), ["jobs/q3.txt"])                                  # 池入口里先不搬的照样落机；q4 这一轮刚转成共享，不再按整条落机
+        self.assertEqual((got["jobs/q3.txt"][1], got["jobs/q3.txt"][0] in ("h1", "h3")), ("pool:a100", True))
 
     def test_reg_cmd_reads_shared_dir_in_shell(self):
         """#581：代读登记的那段 shell 真跑一遍：只有 shared/ 的池伪主机目录也读回，归到池下带 shared；有状态的在用主机照旧跳过。"""

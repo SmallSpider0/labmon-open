@@ -979,8 +979,11 @@ def _queued(hosts: list[dict], proj: str) -> int:
         for ln in st.get("todo") or []:
             if ln.get("project") != proj:
                 continue
+            skip = set(ln.get("verify") or ()) | set(ln.get("frozen") or ())   # 待核验、冻结的（#581）：重试之前不会跑，不算排队
             for x in ln.get("jobs") or []:
                 k = (ln.get("root"), ln.get("queue"), x)
+                if x in skip:
+                    continue
                 if ln.get("shared"):
                     if k not in run_all:
                         sh.add(k)
