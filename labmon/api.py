@@ -247,7 +247,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
         return f"worker：连不上（{e['error']}）\n"
-    return format_status(e.get("status") or {}, up=bool(e.get("worker_up")), projects=projects, now=now)
+    return format_status(e.get("status") or {}, up=bool(e.get("worker_up") or e.get("worker_slow")), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
 
 
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
