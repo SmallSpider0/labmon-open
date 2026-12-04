@@ -203,6 +203,20 @@ class JobWatchTest(_Base):
         st = w.check()[("p1", "x")]
         self.assertEqual((st["st"], st["final"]), ("done", True))
 
+    def test_seen_bound_allows_end_before_generated(self):
+        """#614（Codex 复审）：generated 是整轮采集结束时刻（等所有主机探完才 build），用量记录的 t 是那台容器的时钟：
+        探针读到在跑之后、这一轮 build 之前就跑完的（或容器时钟慢几分钟），结束时刻早于 generated，照算这次的结果。"""
+        now = time.time()
+        self.put([job("x", "a", "running")], gen=now + 100)
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        f = usage_file("29")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"t": now + 95, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")
+        self.put([], gen=now + 160)                                        # 下一轮车道已收起
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("done", True))
+
     def test_other_project_collector_stale(self):
         # 等别的项目的任务：那个项目的采集停了（快照太旧、没有快照）要报 collector_stale:<项目>，不无限等（Codex 审 #138）
         self.put([])

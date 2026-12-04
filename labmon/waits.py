@@ -23,6 +23,7 @@ from .state import file_sig, iter_rows, load_json, save_json, snapshot, state_di
 from .worker.pure import cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
+LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
 JOB_BAD_RC = 4        # wait --job 都有了结果、但不全是成功（失败、作废、找不到、不会再跑）的退出码；1 是新告警，2、3 已被参数错、配置错占着
 HOLD_MAX = 25         # 长轮询一次最多挂这么久（秒）：小于 TX 上 nginx 的 proxy_read_timeout（60 秒）
 POLL_S = 30           # 挂着时文件没变也至少这么久再判一次（collector_stale 按时间判，同以前每 30 秒读一次）
@@ -299,8 +300,8 @@ class JobWatch:
     - 其余的结束、找不到、不会再跑：要连着 JOB_CONFIRM 份开始等之后写出的快照都这样（看板那台不在内网的、有车道沿用上一次探针数据（stale）的那份不算：数据不是这一轮的）；
     - 开始等之后全局快照 wake 里新出现了它的 void:（作废、被挤掉，已重新排队）：当场算，st 为 voided；
     - 别的项目不在看板上（含已归档）：当场算 missing。
-    快照里没有这一行、退到用量记录时，早于最后一次见到它在跑或排队的那份快照（live_g）结束的记录不是这一次的结果（#614：搬家那一轮车道
-    一度不在快照里，曾把前一日另一台同名任务的失败当成结果）。
+    快照里没有这一行、退到用量记录时，比最后一次真采到它在跑或排队的那份快照（live_g；不在内网、车道 stale 的不算）早 LIVE_SLACK_S 以上结束的记录
+    不是这一次的结果（#614：搬家那一轮车道一度不在快照里，曾把前一日另一台同名任务的失败当成结果；留余量是因为 generated 是整轮采集结束时刻、记录的 t 是容器时钟）。
     被等的别的项目采集停了（collector_stale）记进 self.stale {collector_stale:<项目>: 那句}，wait 并进 wait_check 当告警报（本项目的 wait_check 自己报）。
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""
 
@@ -376,7 +377,7 @@ class JobWatch:
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
                 rows = [(h, r) for h in usage_hosts() for r in iter_rows(usage_file(h)) if (r.get("t") or 0) >= time.time() - USAGE_KEEP_S]   # 文件只在追加时修剪
             seen_g = self.live_g.get(k, 0)
-            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g])
+            st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g - LIVE_SLACK_S])
             gen = (snap or {}).get("generated") or 0
             if st["st"] in ("running", "queued"):
                 self.live.add(k)
