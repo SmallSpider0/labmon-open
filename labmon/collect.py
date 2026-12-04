@@ -82,7 +82,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     同一清单登记在两台（#88）取在用的、再取登记晚的；主机清单里没有的主机（unlisted）、这轮没读到的（queues 为 None）不算。
     登记没了的再按上次见到的主机留 REG_KEEP_S，之后 monitor.toml 写了的回到它写的主机，没写的收起。
     登记“暂时看不到”不算没了（reg_live 仍为真，#614）：清单在搬（池落机、撤离、worker add 换主机、pool-mode 整条↔共享），目的地 worker 的状态还没跟上时
-    regs 里哪儿都没有它：上次见到不满 REG_GONE_S，或同一 worker_home 里有 worker 慢的主机（slow：工作台快照 worker_slow，它的登记取自旧状态）。
+    regs 里哪儿都没有它：上次见到不满 REG_GONE_S，或同一共享域（config.home_key，独立主机各自一个）里有 worker 慢的主机（slow：工作台快照 worker_slow，它的登记取自旧状态）。
     通配符队列不动：登记过的清单进探针的 explicit_jobs，自动发现跳过它们。
     同一清单两台都登记时比的登记时刻各是那台容器的时钟（状态里的 added_t、登记文件的 added），差几分钟，只在两份登记相隔较久时分得准。
     只在登记里有的车道带 reg（跑完久了收起，_quiet）、reg_t（在用主机上的登记时刻）与 reg_live（这一轮登记还在，或暂时看不到）；monitor.toml 写的、登记改了主机的也带 reg_live；登记了的都带 reg_stop（登记的停法：
@@ -112,11 +112,12 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
     new.update({k: m for k, m in mem.items() if k not in new and t - m.get("seen", 0) <= REG_KEEP_S})
     unread = {x.get("host") for x in regs or [] if x.get("queues") is None}
-    home = {x["host"]: str(x["home"]).rstrip("/") for x in regs or [] if x.get("host") and x.get("home")}
-    lag = {home[h] for h in slow if h in home}           # 有 worker 慢的主机的 worker_home：那台的登记取自旧状态，这里看不全
+    home = {x["host"]: home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
+            for x in regs or [] if x.get("host") and x.get("home")}
+    lag = {home[h] for h in slow if h in home}           # 有 worker 慢的主机的共享域（home_key：独立主机各自一个）：那台的登记取自旧状态，这里看不全
 
     def live_of(k: str, m: dict) -> bool:
-        """这一轮登记还在，或暂时看不到（全局快照缺 regs、那台没读到、刚不见不满 REG_GONE_S、同 worker_home 有 worker 慢的主机）。"""
+        """这一轮登记还在，或暂时看不到（全局快照缺 regs、那台没读到、刚不见不满 REG_GONE_S、同一共享域有 worker 慢的主机）。"""
         return (k in found or regs is None or m["host"] in unread or t - (m.get("seen") or 0) < REG_GONE_S
                 or home.get(m["host"]) in lag)
     out, used = [], set()

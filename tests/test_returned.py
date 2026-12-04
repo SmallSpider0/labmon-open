@@ -866,6 +866,20 @@ class RegLanesTest(Base):
         self.assertEqual([h["id"] for h in e["hosts"]], ["here", "gone"])
         self.assertEqual(next(q for q in e["queues"] if q["id"] == "p2/jobs/z.txt")["read_via"], "here")
 
+    def test_reg_live_slow_peer_only_within_home_key(self):
+        """#614（Codex 审）：已摘登记不见满 REG_GONE_S 后，同一共享域（config.home_key）里有 worker 慢的主机才照算还在；
+        两台独立主机 worker_home 路径相同也不是同一个域，B 慢不能让 A 撤掉的登记一直挂着。"""
+        cfg = self.cfg()
+        t = 1_800_000_000
+        R = lambda h, qs, sa: {"host": h, "state": "active", "home": "/w/home", "standalone": sa,   # noqa: E731
+                               "queues": [dict(project="p1", root=r, jobs=j) for r, j in qs]}
+        for sa, want in ((True, False), (False, True)):
+            with self.subTest(standalone=sa):
+                _, mem = C.reg_queues(cfg, [R("a", [("/a/x", "jobs/a.txt")], sa), R("b", [], sa)], {}, t)
+                later = t + C.REG_GONE_S + 1                                   # a 撤了登记、过了宽限；b 的 worker 慢
+                qs, _ = C.reg_queues(cfg, [R("a", [], sa), R("b", [], sa)], mem, later, {"b"})
+                self.assertEqual(next(q for q in qs if q["id"] == "x/jobs/a.txt")["reg_live"], want)
+
     def test_removed_reg_with_deleted_dir_quiet_and_pruned(self):
         """#431：已移除登记并删除目录的空队列应立即收起并从 reg_lanes.json 提前淘汰，同时保护在管清单、在跑已摘登记与探针失败旧缓存。"""
         import shutil

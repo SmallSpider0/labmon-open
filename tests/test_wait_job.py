@@ -187,6 +187,22 @@ class JobWatchTest(_Base):
         st = w2.check()[("p1", "x")]
         self.assertEqual((st["st"], st["final"]), ("failed", True))
 
+    def test_stale_lane_does_not_raise_seen_bound(self):
+        """#614（Codex 审）：探针失败时车道沿用上一次的数据（stale），快照时刻却是新的：拿它推进“见过在跑”的时刻，
+        会把真在那之后结束的记录挡掉。stale 的那轮不推进；之后车道收起，结束记录照算。"""
+        now = time.time()
+        save_json(self.out / "snapshot.json", psnap([job("x", "a", "running")], [lane("a", "29")], now + 1))
+        w = W.JobWatch(self.cfg, self.out, ["x"], self.ov)
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        save_json(self.out / "snapshot.json", psnap([job("x", "a", "running")], [lane("a", "29", stale=True)], now + 10))   # 断连：旧数据
+        self.assertEqual(w.check()[("p1", "x")]["st"], "running")
+        f = usage_file("29")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"t": now + 5, "s": now, "n": "x", "p": "p1", "root": "/r", "queue": "q.txt", "st": "done"}) + "\n")   # 断连期间跑完了
+        self.put([], gen=now + 20)                                         # 恢复连接时车道已收起
+        st = w.check()[("p1", "x")]
+        self.assertEqual((st["st"], st["final"]), ("done", True))
+
     def test_other_project_collector_stale(self):
         # 等别的项目的任务：那个项目的采集停了（快照太旧、没有快照）要报 collector_stale:<项目>，不无限等（Codex 审 #138）
         self.put([])

@@ -209,6 +209,15 @@ def wait_check(cfg: dict, out: Path, sf: Path, overview: Path | None = None, ext
     return {k: current[k] for k in _new_alerts(sf, current)}
 
 
+def _fresh_live(snap: dict | None, name: str) -> bool:
+    """快照里 name 还在跑或排队，是这一轮真采到的（#614）：不是不在内网时的旧快照（lan），所在车道也不是探针失败沿用上一次的（stale）。"""
+    snap = snap or {}
+    if snap.get("lan"):
+        return False
+    stale = {ln["id"] for ln in snap.get("lanes", []) if ln.get("stale")}
+    return not any(j["lane"] in stale for j in snap.get("jobs", []) if j["id"] == name and j["status"] in ("running", "queued"))
+
+
 def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dict:
     """一个任务此刻的状态（labmon wait --job）：snap 是它所在项目的快照（None 为没有），rows 是工作台存的用量记录里
     这个项目这个任务的行 [(主机, 行)]（state.usage_file，30 天；车道收起后快照里没有它时才看）。返回 {st, text}：
@@ -371,7 +380,8 @@ class JobWatch:
             gen = (snap or {}).get("generated") or 0
             if st["st"] in ("running", "queued"):
                 self.live.add(k)
-                self.live_g[k] = max(seen_g, gen)
+                if _fresh_live(snap, k[1]):              # 沿用旧数据的（不在内网、探针失败的车道）不推进：快照时刻新、数据却是旧的，会挡掉真在那之后结束的记录
+                    self.live_g[k] = max(seen_g, gen)
                 self.streak.pop(k, None)
                 continue
             if k in self.live and st["st"] in ("done", "failed"):
