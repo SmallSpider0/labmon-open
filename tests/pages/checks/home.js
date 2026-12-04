@@ -266,6 +266,14 @@ module.exports = function register(ctx) {
     reset(); run(L, `D.hosts[0].label = "改名了"; render(false)`);
     ok(W.morph.length === box.kids.length, "服务器改名后各天都该更新：" + JSON.stringify(W));
   });
+  t("overview", "记录页：按天块的 content-visibility 包含不困住处置浮窗，开着浮窗的那天解除（#604 审查）", () => {
+    // content-visibility: auto 带布局与绘制包含：浮窗（.pop，窄屏 position: fixed）会被这天裁掉、定位参照变成这块
+    ok(/\.lgblk\s*\{[^}]*content-visibility:\s*auto/.test(ovHtml), "按天块应有 content-visibility: auto");
+    ok(/\.lgblk:has\(\.pop\)\s*\{\s*content-visibility:\s*visible;?\s*\}/.test(ovHtml), "开着浮窗的那天应解除包含（.lgblk:has(.pop)）");
+    const adm = ovCtx(OV, [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: NOW - 5, msg: "R-x · 现象"}], "#/log");
+    run(adm, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}; LOG = {key: "", rows: [{kind: "report", report_id: "R-x", reporter: "amy", host: "srv-a", t: ' + (NOW - 5) + ', msg: "R-x · 现象"}], gen: D.generated}; popToggle("rtriage", "R-x", {draft: {status: "accepted"}}); render(false)');
+    ok(/<section class="lgblk"[^>]*>(?:(?!<\/section>)[\s\S])*class="pop[ "]/.test(el(adm, "view").innerHTML), "处置浮窗应在它那天的块里（由上面的样式解除包含）");
+  });
   t("overview", "问题报告可在记录页逐条查看，现象和多行证据转义，分类徽标、处置回执与管理员弹窗隔离正确", () => {
     const evidence = "<img src=x>\n第二行";
     const rows = [
