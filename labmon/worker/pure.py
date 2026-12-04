@@ -259,6 +259,62 @@ def parse_jsonl(text):
     return out
 
 
+def scan_jsonl(path, offset=0, expect_ino=None):
+    """只追加的 JSONL 按字节偏移增量读（唯一实现，#609；看板 state 与 worker 共用）：从 offset 起读到最后一个完整行，
+    返回 (sig, 读完的完整行末尾偏移, [(行首偏移, 行)], stable)。sig 同 file_sig；stable 为真表示读前读后文件没变，可以缓存。
+    读不到返回 (None, offset, None, False)；expect_ino 指定而 inode 变了或文件比 offset 短（被整理重写过）时行为 None，调用方从头重读。
+    末尾没写完的半行不读、偏移不越过它；坏行与非字典行跳过。文件只追加时已读行的偏移一直有效：调用方可以只存偏移，要用时经 jsonl_at 取回。"""
+    try:
+        with open(path, "rb") as fh:
+            st1 = os.fstat(fh.fileno())
+            sig = (st1.st_ino, st1.st_mtime_ns, st1.st_size)
+            if expect_ino is not None and (st1.st_ino != expect_ino or st1.st_size < offset):
+                return sig, offset, None, False
+            fh.seek(offset)
+            chunk = fh.read()
+            st2 = os.fstat(fh.fileno())
+    except OSError:
+        return None, offset, None, False
+    sig2 = (st2.st_ino, st2.st_mtime_ns, st2.st_size)
+    last = chunk.rfind(b"\n")
+    out = []
+    if last < 0:
+        return sig2, offset, out, sig == sig2
+    pos = offset
+    for line in chunk[:last].split(b"\n"):
+        at = pos
+        pos += len(line) + 1
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append((at, r))
+    return sig2, offset + last + 1, out, sig == sig2
+
+
+def jsonl_at(path, offsets, expect_ino=None):
+    """按行首字节偏移（scan_jsonl 给的）取回这几行：{偏移: 行}，读不出的不在里面；inode 变了（偏移已失效）或读不到返回 None（#609）。"""
+    try:
+        with open(path, "rb") as fh:
+            if expect_ino is not None and os.fstat(fh.fileno()).st_ino != expect_ino:
+                return None
+            out = {}
+            for at in sorted(set(offsets)):
+                fh.seek(at)
+                try:
+                    r = json.loads(fh.readline().decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    out[at] = r
+            return out
+    except OSError:
+        return None
+
+
 # ---------- 清单与任务名 ----------
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
 

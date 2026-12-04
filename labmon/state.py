@@ -20,7 +20,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .worker.pure import file_sig, parse_jsonl as parse_rows  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import file_sig, jsonl_at, parse_jsonl as parse_rows, scan_jsonl  # noqa: F401 — 与 worker 共用唯一实现
 
 _SNAP_CACHE_LOCK = threading.Lock()
 _SNAP_CACHE_MAX = 16
@@ -49,6 +49,15 @@ def usage_file(hid: str) -> Path:
     """一台主机跑完的任务的记录（overview._keep_usage 从 worker 的 usage.jsonl 续写来的，存 30 天）：
     工作台的时间线（occupancy）、调度卡的平均等待（sched_view）与项目页的失败尝试（collect）都读它。"""
     return state_dir() / "usage" / f"{hid}.jsonl"
+
+
+USAGE_SLACK_S = 86400          # 用量文件按结束时刻 t 追加时允许的乱序（临时主机重连补报终态等）：窗口读多读这么多再停
+
+
+def usage_since(hid: str, since: float) -> list[dict]:
+    """这台存的用量记录里结束时刻 t >= since 的，文件顺序：只从尾部往前读到窗口（read_rows_since，#609）。
+    要按开始时刻 s 筛的（s <= t），用它取超集再筛 s。"""
+    return read_rows_since(usage_file(hid), since, slack=USAGE_SLACK_S)
 
 
 def usage_hosts() -> list[str]:
@@ -157,7 +166,8 @@ def read_rows_since(path: Path, since: float, *, ts_key: str = "t", slack: float
     - 大文件从末尾按 64 KiB 块字节级逆向扫描，按 b"\\n" 对齐拼接跨块残片（不切断多字节 UTF-8 与半行），
       遇到有效数值时间戳 < since - slack 后停止继续往前读块；
     - 最终仅返回 ts_key >= since 的字典行，并严格保持文件中的正序；坏行与非字典行安全跳过。
-    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，禁止使用本函数早停，应改用 iter_rows()。"""
+    注意：按开始时间筛选但按结束时间写入的文件（如 usage.jsonl 按 s 筛选）存在任务时长乱序，不能拿 s 当 ts_key 早停；
+    要按 s 筛时按写入顺序的 t 取超集（s <= t，t >= since 包含了全部 s >= since 的行）再筛 s（overview.sched_view，#609）。"""
     def _row_ts(r) -> float | None:
         if not isinstance(r, dict):
             return None
@@ -278,7 +288,7 @@ def _read_jsonl_from(path: Path, offset: int = 0, expect_ino: int | None = None)
         return None, None, False
 
 
-def cached_rows_state(path: Path) -> tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
+def cached_rows_state(path: Path) ->tuple[tuple[int, int, int] | None, tuple[dict, ...], tuple[dict, ...], bool]:
     """JSONL 增量追读缓存唯一实现（#509/#518）：按路径与 file_sig 缓存已解析行，同 inode 尾部追加时经 seek(offset) 增量追读。
     返回 (sig, base_rows, all_rows, stable)；仅当 stable 为真时读取窗口内文件未发生并发变动，可安全缓存。
     注意：返回元组中的字典为只读共享视图，调用方绝不可原地修改。"""
