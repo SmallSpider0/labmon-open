@@ -919,6 +919,9 @@ class FleetOpsTest(unittest.TestCase):
             self.assertIn("只读", op["error"])
             self.assertIn('id = "a"', hf.read_text())
             self.assertTrue(FO.drop_pending(FO.boot()["a"]))
+            ids = [x["id"] for x in FO._active_slots(F.conf(), hosts=[])[0]]
+            self.assertNotIn("a", ids)                                         # 自动续租、自动拉起的候选不算它（还登记着）
+            self.assertIn("b", ids)
             with self.assertRaises(PermissionError):
                 FO.finish_drops()
             self.assertTrue(FO.drop_pending(FO.boot()["a"]))
@@ -1060,6 +1063,15 @@ class FleetOpsTest(unittest.TestCase):
             FO.start("swap", cfg(self.plat.url), ids=["a"], person="D D")      # 作业名不合法
         with self.assertRaises(P.PlatformError):
             FO.start("open", cfg(self.plat.url), pool="不认得的池", person="EE")
+
+    def test_swap_fails_after_adopt_keeps_new(self):
+        """#638 审查：换人沿用同一个 id，_adopt 已把主机清单改成 DD（新作业在跑）之后出错：不能当成“新的没登记上”把这台删掉。"""
+        self.sync()
+        with unittest.mock.patch.object(FO, "_clear_stopped", side_effect=OSError("写不进")):
+            op = self.renew(["a"], code=None, kind="swap", person="DD")
+        self.assertIn("写不进", op["error"])
+        self.assertEqual(self.hosts, [("holder", "a", "DD", "DD")])               # 只改了 holder，没删 a
+        self.assertNotIn("dropped", FO.boot().get("a", {}))
 
     def test_swap_submit_fails_then_open(self):
         """停了旧的、新的没提交成（#632）：旧的那台与关机一样删掉登记，在这个池「+ 开新的」接着开（这人上次关掉的端口优先，不再停什么）。"""

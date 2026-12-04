@@ -354,6 +354,23 @@ class TickTest(unittest.TestCase):
         rows = [json.loads(l) for l in (F.state_dir() / "series" / "a.jsonl").read_text().splitlines()]
         self.assertEqual([r["st"] for r in rows], ["keepalive", "down", "keepalive"])   # 第一次连不上不记
 
+    def test_removed_server_closes_hour(self):
+        """#638 审查：这台从清单删掉了（关机删登记、换了 id）：丢状态前把这一小时还没结转的累计写进 hours，人员统计不丢；只写一次。"""
+        c = cfg()
+        F.tick(T0, self.fetch, c, force="a")
+        F.tick(T0 + 60, self.fetch, c, force="b")
+        f = F.state_dir() / "hours" / "a.jsonl"
+        n0 = len(load_rows(f)) if f.exists() else 0
+        acc = F.accs()["a"]
+        c2 = {**c, "servers": [s for s in c["servers"] if s["id"] != "a"]}
+        F.tick(T0 + 120, self.fetch, c2)
+        rows = load_rows(f)
+        self.assertEqual((len(rows), rows[-1]["h"], rows[-1]["n"], rows[-1]["holder"]), (n0 + 1, acc["h"], acc["n"], "AA"))
+        self.assertNotIn("a", F.accs())
+        F.tick(T0 + 180, self.fetch, c2)
+        self.assertEqual(len(load_rows(f)), n0 + 1)
+        self.assertGreater(FV.person("AA", t=T0 + 180)["total"]["hours"], 0)
+
     def test_hours_and_view(self):
         c = cfg()
         for k in range(8):                                     # 跨过两个整点

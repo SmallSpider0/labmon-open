@@ -818,13 +818,18 @@ def _add(acc: dict, a: dict | None) -> None:
             acc["nr"] += 1
 
 
+def _close_hour(sid: str, acc: dict, t: float) -> None:
+    """把一小时的累计写进 hours/<id>.jsonl：进了新的一小时（_hour），或这台从清单删掉了（关机删登记、换了 id，_tick 丢状态前，#632）。"""
+    append_row(state_dir() / "hours" / f"{sid}.jsonl", acc, HOURS_KEEP, t)
+
+
 def _hour(st: dict, s: dict, a: dict | None, t: float, by: str | None = None) -> None:
     """计入当前小时；进了新的一小时就把上一小时写进 hours/<id>.jsonl。a 为 None 是掉线。
     by：借用中，这次样本另计进 acc["bw"][by]（行的总数照旧是整台的；按人统计时这部分算给借的人，见 fleetview._parts）。"""
     h = int(t // 3600 * 3600)
     acc = st.get("acc")
     if acc and acc["h"] != h:
-        append_row(state_dir() / "hours" / f"{s['id']}.jsonl", acc, HOURS_KEEP, t)
+        _close_hour(s["id"], acc, t)
         acc = None
     if not acc:
         acc = {"h": h, "holder": s["holder"], "c": {}}
@@ -1408,8 +1413,12 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
 def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
           *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
     sts = _load_state()
-    for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
-        sts.pop(k)                                   # 清单里删掉的服务器
+    gone = [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]
+    for k in gone:                                   # 清单里删掉的服务器：这一小时还没结转的用量先写进历史再丢状态（#632）
+        if acc := sts.pop(k).get("acc"):
+            _close_hour(k, acc, t)
+    if gone:
+        _save_state(sts)                             # 马上存：写过的这一小时下一轮不会再写一遍
     out = []
 
     def _emit_link(srv: dict, msgs: list[str]) -> None:

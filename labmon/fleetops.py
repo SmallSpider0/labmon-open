@@ -1314,7 +1314,7 @@ def _unpend(b: dict, sid: str) -> None:
 
 
 def drop_pending(e: dict | None) -> bool:
-    """这一台在看板上关了机、登记还没删成（dropped.pending）：auto_recover 不拉起它，finish_drops 下一轮再删。"""
+    """这一台在看板上关了机、登记还没删成（dropped.pending）：自动续租与自动拉起的候选（_active_slots）不算它，finish_drops 下一轮再删。"""
     return bool(((e or {}).get("dropped") or {}).get("pending"))
 
 
@@ -1444,7 +1444,14 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
     key = sid0 or "new"                                                        # op.json 里这一台进度的键
     name = old["holder"] if kind == "move" and old else (person or (prev or {}).get("holder"))
     r = _Run(pace)
-    stopped = adopted = False                                                  # 旧作业停了、新服务器登记上了：出错时据此决定删不删旧登记
+    stopped, touched = False, []                                               # 旧作业停了；_adopt 已改过主机清单（改 holder、加新的、删旧的）：出错时据此决定删不删旧登记
+
+    def track(f):
+        def g(*a):
+            out = f(*a)
+            touched.append(f)
+            return out
+        return g
     try:
         _check_hosted_fleet(cfg, ids, kind)
         url, user = platform_conf(cfg)
@@ -1485,8 +1492,8 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
             r.human()
         nj = submit_job(r, cli, key, plan["c"], plan["job"], plan["pool"], wait_s, poll)
         r.human()
-        new, conn = _adopt(cli, cfg, kind, prev, roles, plan, nj, name, hosts, time.time() if t is None else t, to_me)
-        adopted = True
+        new, conn = _adopt(cli, cfg, kind, prev, roles, plan, nj, name, {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
+                           time.time() if t is None else t, to_me)
         r.step(f"{_created(nj)} 创建，{new['id']}" + ("（自用主机）" if conn["mine"] else ""))
         # 接成自用主机的用 fleetboot.mine 里那一项（与续租同口径）：它带着拉起 worker 用的那份 known_hosts。
         # forget 删掉里面这个 host:port 的旧条目（同一 ssh 与端口开回来时旧容器的密钥还在，accept-new 会拒连），
@@ -1523,8 +1530,8 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
         r.done(note)
         notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
-        if stopped and not adopted and kind in ("swap", "move") and not old.get("mine"):
-            try:                                     # 旧作业停了、新服务器没登记上：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
+        if stopped and not touched and kind in ("swap", "move") and not old.get("mine"):
+            try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
                 _drop(hosts, old, {"t": round(time.time() if t is None else t), "holder": old["holder"]}, oj)
             except Exception as y:  # noqa: BLE001 — 删登记没成只记下，原来的错照常报
                 log(f"{OP_NAMES[kind]} {sid0} 停下后没删成登记：{y!r}")
@@ -1620,11 +1627,13 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
 
 
 def _active_slots(cfg: dict, hosts: list[dict] | None = None) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
-    """全部受管 SCM 主机（自用 + 组内；关了机的已从清单删掉，#632）、按 id 索引的快照 hosts 与组内探测 state。"""
+    """全部受管 SCM 主机（自用 + 组内；关了机的已从清单删掉，#632；还没删成的 drop_pending 也不算，自动续租、自动拉起都不碰它）、
+    按 id 索引的快照 hosts 与组内探测 state。"""
     hosts_list = hosts if hosts is not None else (snapshot().get("hosts") or [])
     hosts_by_id = {e["id"]: e for e in hosts_list if e.get("id")}
     fleet_sts = F._load_state()
-    return FB.slots(cfg), hosts_by_id, fleet_sts
+    b = boot()
+    return [s for s in FB.slots(cfg) if not drop_pending(b.get(s["id"]))], hosts_by_id, fleet_sts
 
 
 def auto_renew_state() -> dict:
@@ -2068,8 +2077,8 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         if _same_down(ar["tried"].get(sid), since):
             continue
         c = (boots.get(sid) or {}).get("clone")
-        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]) or drop_pending(boots.get(sid)):
-            continue                                # 在看板上关了机、登记还没删成的（finish_drops 下一轮再删）不当异常停机拉起
+        if not c or c.get("taskName") != s["job"] or not P.clone_port_ok(c, s["port"]):
+            continue
         cands.append((since, s))
     cands.sort(key=lambda x: x[0])
 
