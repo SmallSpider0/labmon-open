@@ -916,7 +916,7 @@ const TL_MIN = 1800, TL_MAX = 60 * 86400;
 const TL = {cfg: null, v: null, g: null, d: null, sw: false, raf: 0, save: 0, key: false, fw: 0, lk: null, lkt: 0, last: null, cur: null, wh: 0, box: null, pv: null};
 function tlInit(cfg) {
   TL.cfg = cfg;
-  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.last = null; TL.cur = null;
+  clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.last = null; TL.cur = null;
   const v = cfg.get("tlv", null); TL.v = Number.isFinite(v?.a) && Number.isFinite(v?.b) ? v : null;
 }
 // 拖动/滚轮平移或缩放期间锁住行结构（#143）：行不消失、行高与左栏宽只升不缩，松手或停止滚动后再收紧。两页共用
@@ -1000,6 +1000,8 @@ function tlView(r, persist = true) {
 // 拖动、滚轮平移缩放期间（#602）：不每帧整张重画，只把已画好的那张按新窗口做横向变换（平移、缩放）预览，左栏与右边距由一份副本盖住不动；
 // 停下（松手、滚轮停了 250ms，见 tlUnlock）后照新窗口重画一次。期间别的重画（定时刷新、开关抽屉）由各页 drawTimeline 推迟到停下
 const tlBusy = () => !!(TL.d?.moved || TL.wh);
+// 屏幕横坐标 → 时刻（滚轮缩放锚点、双击放大、悬停读数共用）：拖着、滚着时图已按当前窗口做了变换预览，按 tlRange 换算；否则按上次画的 TL.g
+function tlAt(box, cx) { const g = TL.g, r = tlBusy() ? tlRange() : g, b = box.getBoundingClientRect(); return r.t0 + (cx - b.left - g.L) / g.PW * (r.t1 - r.t0); }
 function tlPreview() {
   const box = TL.box, svg = box?.querySelector?.(":scope > svg"), g = TL.g;
   if (!svg || !g) return;
@@ -1009,6 +1011,7 @@ function tlPreview() {
     cover.style.cssText = `position:absolute;left:0;top:0;pointer-events:none;background:var(--card);`
       + `clip-path:polygon(evenodd,0 0,${g.W}px 0,${g.W}px 100%,0 100%,0 0,${g.L}px 0,${g.L}px 100%,${r}px 100%,${r}px 0,${g.L}px 0)`;
     box.style.position = "relative"; box.style.overflow = "hidden"; svg.style.transformOrigin = "0 0";
+    svg.style.clipPath = `inset(0px ${g.W - r}px 0px ${g.L}px)`;          // 移动的那张只留绘图区：左栏的行名不跟着拖进图里
     box.append(cover);
     TL.pv = {svg, cover};
   }
@@ -1016,7 +1019,7 @@ function tlPreview() {
 }
 function tlPreviewEnd(box) {
   if (!TL.pv) return;
-  TL.pv.cover.remove(); TL.pv.svg.style.transform = ""; box.style.position = box.style.overflow = "";
+  TL.pv.cover.remove(); TL.pv.svg.style.transform = TL.pv.svg.style.clipPath = ""; box.style.position = box.style.overflow = "";
   TL.pv = null;
 }
 function tlZoom(f, ta) {
@@ -1024,7 +1027,7 @@ function tlZoom(f, ta) {
   ta = ta ?? (r.t0 + r.t1) / 2;
   tlView({t0: ta - (ta - r.t0) * f, t1: ta + (r.t1 - ta) * f});
 }
-function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
+function tlFollow() { clearTimeout(TL.lkt); TL.lkt = 0; TL.lk = null; TL.wh = 0; TL.v = null; TL.cfg.set("tlv", null); TL.cfg.draw(); }
 // 时间线右上的按钮；点击由各页的 click 交给 tlClick（data-tl 换预设，data-tz 缩放或回到现在，data-tlkey 窄屏开关图例）
 function tlBar() {
   const mode = TL.cfg.get("tl", "near"), r = tlRange();
@@ -1053,7 +1056,7 @@ function tlTicks(t0, t1, n) {
 function tlBind(box) {
   if (box._tl) return;
   box._tl = 1;
-  const tAt = cx => { const b = box.getBoundingClientRect(); return TL.g.t0 + (cx - b.left - TL.g.L) / TL.g.PW * (TL.g.t1 - TL.g.t0); };
+  const tAt = cx => tlAt(box, cx);
   box.addEventListener("pointerdown", e => {
     if (e.button || !TL.g || e.target.closest("[data-tlall],[data-tz]")) return;
     TL.d = {x: e.clientX, r: tlRange(), moved: false};
