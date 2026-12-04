@@ -101,6 +101,12 @@ worker 装在主机的 `worker_home`（缺省 `<data_root>/labmon`，`data_root`
 - **整条与共享互换**：`labmon_worker.py pool-mode shared|whole --host pool:<id>`（看板对账时调，幂等，输出一行 JSON）在登记锁里搬登记文件。开：池待放目录与各台目录下池放过去的登记搬进 `shared/`，文件名不变，手上在跑的行原样跑完；登记着它的主机或 `current` 里出现的主机（看板已标归还的除外）的状态没报 `caps: ["shq1"]`（还是旧版 worker），或状态里的 `shared_pool` 不是这个池（借用、独立或已不在这个池，读不到共享登记），这样的清单先不搬：那些主机放行、收尾时按整条的办法不加锁改 `current`。在跑行的主机下一轮开头（收尾之前）就把手上的行换成共享的这份，按共享的规矩收尾；池放过来的整条清单，worker 开跑写行、收尾与接管删行也在这把清单短锁里（锁不上照旧），转换那一轮还按整条放的行不会和别的主机的认领互相吞掉。关：`shared/` 下的登记搬回池待放目录，回到整条调度。
 - 状态里共享清单不进 `queues[]`（看板 `pool.tick` 不当整条清单撤离），另列在 `shared_lists[]`（`root`、`jobs`、`project`、`pool`、`par`、`empty`）；顶层 `caps` 写这版 worker 会的协议（`shq1`），`shared_pool` 写这台消费哪个池的共享清单（借用、独立的为 `null`）。
 - 共享盘要支持文件锁：清单锁锁不上时不认领、不收尾，`labmon queue` 的远端脚本报 503、不改。
+- 共享盘一时读不了（不是文件不存在）时不当成“没有”，这一轮不做、下一轮再来：
+  - 认领：`attempts.json` 读不了或写坏了，不认领，写等待原因，不从 1 重数；写坏的由项目方核对后修好或删掉那一项。
+  - 收尾、接管与代收：退出码读不了的，不记失败或待核验，这一格留到下一轮；代收时原主机的用量文件读不了的，这一轮不代收。
+  - 开跑：写 `current` 前读不了的，停掉刚起的进程，这次不放（不整份重写、吞掉别的行）。
+  - `pool-mode`：`current` 读不了的清单先不搬。
+  - 窗口：状态目录列不出（不是不存在）时这一轮窗口为空，不把已标完的行再放一遍（整条清单也一样）。
 
 - **受控人工终止（#340）**：看板经 `labmon queue kill <host|pool> <job> [--requeue]` 向目标主机的 `hosts/<主机>/kills.json`（加 `kills.json.lock` 互斥）写入终止请求。worker 在主循环与拍间检查中消费该文件（`load_kills`、`poll_kills`），核对运行中实例的 `project`、`name`、`pid`、`t0` 及进程身份（`alive_job`，防 PID 复用误杀、绝不碰保活或他人进程）后，向整棵进程组先发 `SIGTERM`（`os.killpg`），异步宽限 `KILL_GRACE_S`（10 秒）仍未退出再核对 `pstart` 后发 `SIGKILL`（组长先退但进程组仍有孤儿子进程时补清进程组）。默认记为「人工终止」写 `.failed`（含原因）且用量行记 `rc: null`、`oom: null` 防止卡死任务死循环重拉；带 `--requeue` 时按作废重排（不写 `.failed`，记 `voided` 的 `how="kill"` 与 `requeued: true`，腾出槽位后重新排队）。宽限期内 worker 重启由 `status.json` 的 `running[].killing` 跨重启接管。
 - **跑空登记自动休眠**（#164）：清单连续跑空满 `IDLE_REG_S`（2 天，无在跑与待办、未暂停）后，worker 将该登记转为休眠（不摘登记，状态 `queues[]` 标 `sleeping: true`、`empty_since`，顶层 `reg_idle` 记空置起点与休眠时的文件签名供重启恢复）。休眠期间每轮只用 `file_sig` 检查清单文件是否变动，不再读 `.env`、状态目录与标记；清单文件一变（如追加新行、`labmon queue retry` 触碰清单文件）或重新 `worker add` 自动醒来照常排。算力池待放目录（`hosts/pool/queues/`）里的空清单由 `pool_todo` 按同样 2 天规则休眠与唤醒。休眠队列作为 `after=` 被等方时，已跑完任务由全量 `usage.jsonl` 与休眠前缓存的标记快照（`sleep_marks`）覆盖，文件一变醒来即重新进入 `todo`。

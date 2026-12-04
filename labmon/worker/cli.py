@@ -424,7 +424,11 @@ def pool_mode(phid, mode):
                 continue
             item = {"root": reg.get("root"), "jobs": reg.get("jobs"), "project": reg.get("project"), "from": os.path.basename(os.path.dirname(os.path.dirname(f)))}
             own = {item["from"]} if not _P.is_pool_id(item["from"]) else set()
-            hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"]) if c[3]} if h not in gone) if mode == "shared" else []
+            try:                                  # current 读不了（不是没有）：在跑行在哪几台说不准，先不搬
+                hs = sorted(h for h in own | {c[3] for c in _Q.read_current(q["state"], strict=True) if c[3]} if h not in gone) if mode == "shared" else []
+            except OSError as e:
+                skipped.append(dict(item, why="状态目录的 current 读不了：%s" % e))
+                continue
             old = [(h, why) for h in hs for why in [unready(h)] if why]
             dst = os.path.join(dst_dir, os.path.basename(f))
             if old:

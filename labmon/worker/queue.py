@@ -305,8 +305,10 @@ def next_jobs(q, busy=(), rows=None):
     窗口里等依赖的行照样占一格（同以前队首等依赖就挡住整条清单）。rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
     try:
         ms = set(os.listdir(q["state"]))
-    except OSError:
+    except FileNotFoundError:
         ms = set()
+    except OSError:                              # 状态目录读不了（不是没有）：不知道哪些行已标完，这一轮窗口为空（不把跑完的行再放一遍）
+        return []
     rows = list_jobs(q) if rows is None else rows
     out, seen, n = [], set(busy), q["par"] - len(set(busy))
     for name, cmd in rows:
@@ -341,14 +343,15 @@ def queue_req(q, job):
     return new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
 
 
-def read_current(state):
+def read_current(state, strict=False):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
     放行的主机 11-10 起 worker 写（#88），旧 gpu_queue.sh 与之前的 worker 不写，为 None。PID 写坏了为 0；没写时刻的（很旧的文件）算现在。
     attempt 只有算力池共享队列的认领行写（第 6 段 a<N>，#581），别的为 None；按位置取的（c[:4]、c[3]）不受影响。
-    接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。"""
+    接管（adopt）、别的主机在不在管它（run_elsewhere）与旁观旧 gpu_queue.sh 的任务（ext_jobs）共用。
+    strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（pool-mode 核在跑行的主机）用它。"""
     out = []
-    for line in (_C.read(os.path.join(state, "current")) or "").splitlines():
+    for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
         p = line.split()
         if not p:
             continue
@@ -363,15 +366,7 @@ def read_current(state):
 
 def _cur_lines(state, strict=True):
     """current 的非空行。没有这个文件为 []；strict 时别的读错（共享盘一时出错）抛 OSError：认领、握手、收尾不能把读不到当成没有行。"""
-    try:
-        with open(os.path.join(state, "current"), encoding="utf-8", errors="replace") as f:
-            return [l for l in f.read().splitlines() if l.split()]
-    except FileNotFoundError:
-        return []
-    except OSError:
-        if strict:
-            raise
-        return []
+    return [l for l in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines() if l.split()]
 
 
 def _put_cur(state, lines):
@@ -472,13 +467,16 @@ def claim(q, name, host, t0):
         if len(lines) >= par:
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par)
         af = os.path.join(st, ATTEMPTS)
-        try:
-            seen = json.loads(_C.read(af, "{}") or "{}")
-            seen = seen if isinstance(seen, dict) else {}
+        try:                                      # 计数读不了或写坏了：这一轮不认领，不从 1 重数、不覆盖（attempt 隔离靠它单调）
+            seen = json.loads(_C.read(af, "{}", strict=True) or "{}")
+        except OSError as e:
+            return None, "认领次数 %s 读不了（%s），这轮不认领 %s" % (ATTEMPTS, e, name)
         except ValueError:
-            seen = {}
-        n = seen.get(name)
-        att = (n if isinstance(n, int) and n > 0 else 0) + 1
+            seen = None
+        n = seen.get(name) if isinstance(seen, dict) else None
+        if not isinstance(seen, dict) or not (n is None or (isinstance(n, int) and not isinstance(n, bool) and n > 0)):
+            return None, "认领次数 %s 写坏了，不认领 %s（不重数，免得和旧的一次认领撞号）：项目方核对后修好或删掉坏的那一项" % (ATTEMPTS, name)
+        att = (n or 0) + 1
         seen[name] = att
         _C.write(af, json.dumps(seen, ensure_ascii=False))
         _put_cur(st, lines + [cur_line(name, 0, t0, host, att)])
