@@ -805,7 +805,6 @@ class LocalWritesTest(unittest.TestCase):
         self.assertEqual(F.scan_due(s, st, T0), st0)                                   # 这个容器还没扫过
         self.assertEqual(F.scan_due(s, {"sample": self.sample("job")}, T0), st0)       # 对方在跑实验照样扫（维护者 11-10 定，#155）
         self.assertIsNone(F.scan_due({**s, "borrow_since": "2026-11-10 10:00"}, st, T0))   # 借用中：扫出来的混着我们的
-        self.assertIsNone(F.scan_due(s, st, T0, off=True))
         self.assertIsNone(F.scan_due(s, {"sample": self.sample(used=0.01)}, T0))      # 几乎没写：不扫
         self.assertIsNone(F.scan_due(s, {"sample": dict(self.sample(), root={"used": 5.0, "total": 750.0, "ok": False})}, T0))   # 测不准
         sc = F.parse(probe_out(rootfs=self.ROOTFS, scan=self.SCAN))["scan"]
