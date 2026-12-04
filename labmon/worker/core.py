@@ -751,7 +751,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             else:
                 # 一行一个在跑的任务（并行清单有几行，#147）；放行的主机：别的主机据此不动它（run_elsewhere）
                 cf = os.path.join(st, "current")
-                _C.write(cf, "".join(l + "\n" for l in (_C.read(cf) or "").splitlines() if l.split()) + _Q.cur_line(job["name"], pr.pid, t0, self.host) + "\n")
+                with _Q.cur_lock(q):
+                    _C.write(cf, "".join(l + "\n" for l in (_C.read(cf) or "").splitlines() if l.split()) + _Q.cur_line(job["name"], pr.pid, t0, self.host) + "\n")
             self.par_note(q["key"], t0, 1)            # 往上加行的：加行门槛的间隔从这次开跑算；补位的不算（par_gate，#176）
         gtxt = "，".join("GPU %d %s" % (c["i"], c["uuid"]) for c in gpus)
         notes = ([gtxt] if gtxt else []) + ([job["flex"]] if job.get("flex") else []) + (["降优先级 nice +%d" % nice_inc] if nice_inc else []) + (["绑核 %d 个" % len(aff_cores)] if aff_cores else [])
@@ -1008,9 +1009,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             elif state_ok and not shared:
                 if os.path.exists(rcf):
                     os.remove(rcf)
-                _Q.drop_current(q["state"], name, j["pid"])
+                with _Q.cur_lock(q):
+                    _Q.drop_current(q["state"], name, j["pid"])
         # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废、人工终止）记 null：各处只认 "0" 为跑成功（#180、#340）；被对方挤掉或人工终止的不算 OOM
-        # 被隔离的（fenced）照记用量（真用了卡），rc 记 null
+        # 被隔离的（fenced）照记用量（真用了卡），rc 记 null、requeued 记真（usage_rec）
         rec_rc = None if (j.get("killing") and not requeue) or (failed and rc == "0") or j.get("fenced") else rc
         with _C.flock(self.p.usage):
             _C.append_jsonl(self.p.usage, self.usage_rec(j, rec_rc, None if sq else oom, requeue))   # 下一轮 reload_hist 读回来（各主机的记录都在共享盘上）
@@ -1047,8 +1049,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                "cards": round(self.job_cards(j), 3),   # 公平份额按它记用量
                "wait": j.get("wait"),                 # 放行前等了多久（分钟，launch 记的；接管来的没有）
                "gang": j.get("gang"),                 # 成组的组名（#180；同组的另几条按 项目 + 组名 认）
-               "requeued": requeue,
-               **({"fenced": True} if j.get("fenced") else {})}   # 共享清单被显式重试隔离、结果作废的一格（#581）
+               # 共享清单被显式重试隔离、结果作废的一格（fenced，#581）也记 requeued：这一行已交给新的 attempt，依赖（dep_state）、估时与看板
+               # 都按停下重排的看，不拿它盖掉新 attempt 的结果
+               "requeued": bool(requeue or j.get("fenced")),
+               **({"fenced": True} if j.get("fenced") else {})}
 
     def load_prev(self):
         """读上一个 worker 的状态：接管任务时找回所用的卡、估计值与用量峰值（搬走的清单上手里的任务只靠它找，adopt_left），
@@ -1187,7 +1191,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.qlog(q, "中断 %s（%s），记待核验，等项目方 labmon queue retry" % (name, why))
                 self.event("interrupt", "中断 %s（%s），记待核验，不自动重跑" % (name, why), name=name, project=q["project"])
         elif not gone:
-            _Q.drop_current(q["state"], name, pid)
+            with _Q.cur_lock(q):
+                _Q.drop_current(q["state"], name, pid)
             if job.get("gang"):                   # 同伴按它停下重排
                 self.gang_end(job, "stop")
             self.qlog(q, "中断 %s（进程已不在，未留退出码：多半是服务器重启），重新排队" % name)
@@ -1511,9 +1516,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.sleep_marks = {k: v for k, v in self.sleep_marks.items() if k in live}
         return keep
 
-    def shared_pool(self):
-        """这台消费哪个池的共享队列（#581）：看板写的 sched.json 的 pool 是这台所在的共有池；借来的主机、独立主机不消费。没有为 None。"""
-        pid = self.policy().get("pool")
+    def shared_pool(self, pol=None):
+        """这台消费哪个池的共享队列（#581）：看板写的 sched.json 的 pool 是这台所在的共有池；借来的主机、独立主机不消费。没有为 None。
+        pol 是这一轮已读好的调度设置（write_status 传入；policy() 会重读 sched.json 并重设配额，不在写状态时再调）。"""
+        pid = (self.policy() if pol is None else pol).get("pool")
         if not pid or self.guest() or self.is_standalone():
             return None
         return pid if _P.POOL_ID_RE.fullmatch(pid) else None
@@ -1724,8 +1730,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.write_status(queues, waiting, limits, pol, use, now)
 
     def settle(self, queues):
-        """一轮开头：记下并行清单此刻跑着几行（par_note，收尾之前）、推进进行中的人工终止宽限、收尾不在了的任务（finish）、重读用量记录、停法以现在的登记为准、读临时指令与受控终止请求，返回 (limits, 调度设置)。"""
+        """一轮开头：原地转成共享的清单上在跑的行先换成共享的这份（shared_bind）、记下并行清单此刻跑着几行（par_note，收尾之前）、推进进行中的人工终止宽限、
+        收尾不在了的任务（finish）、重读用量记录、停法以现在的登记为准、读临时指令与受控终止请求，返回 (limits, 调度设置)。"""
         now = _C.time.time()
+        self.shared_bind(queues)
         for k in {_C.lane_key(j) for j in self.running.values() if j.get("kind") == "queue"}:
             self.par_note(k, now)
         self.poll_kills(now)
@@ -1745,6 +1753,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         except ValueError:
             limits = {}
         return limits, self.policy()
+
+    def shared_bind(self, queues):
+        """在跑的清单任务所在清单这一轮已是共享清单（pool-mode shared 原地转来的，#581）：收尾前就换成共享的这份，
+        finish 按共享的规矩在清单锁内核对行身份再写标记、删行，不再用整条清单不加锁的 drop_current 改 current（池内别的主机正在同一把锁里认领）。
+        按状态目录认（同 rekey）；只往共享换，转回整条时手上认领过的行仍按共享的规矩收尾。"""
+        sq = {os.path.normpath(q["state"]): q for q in queues if q.get("shared")}
+        if not sq:
+            return
+        for j in self.running.values():
+            q = j.get("q")
+            if j.get("kind") == "queue" and q and not q.get("shared"):
+                j["q"] = sq.get(os.path.normpath(q["state"]), q)
 
     def _idle_start(self, q, now, was_active=False):
         """首次见到空队列时推算空置起点（#164）：本轮刚跑完的从现在起算；重启或升级后首次见到的取登记时刻（added_t）与用量历史最晚结束（t1）
@@ -1878,7 +1898,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         窗口是前 par − 全池已认领行数 行没认领、没标完、没待核验的（next_jobs 的 busy 给全池在跑的行名）。返回 (等待项或 None, 请求)。"""
         cur = _Q.read_current(q["state"])
         lane = self.lane(q["key"])
-        for j in lane:                            # 原地转来的行（整条时放的）：车道里的清单换成共享的这份，收尾按共享的规矩核对行身份
+        for j in lane:                            # 车道里的清单换成这一轮的共享这份（原地转来的行 settle 开头的 shared_bind 已换过）
             j["q"] = q
             if not _Q.holds(q, j["name"], j["pid"], self.host, j.get("attempt")):
                 self.fence_stop(j)
@@ -2119,6 +2139,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
                               "empty": q.get("empty", False)} for q in queues if q.get("shared")],
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（pool-mode 切共享前核对在跑行所在的主机都有 SHARED_CAP，#581）
+            "shared_pool": self.shared_pool(pol),    # 这台消费哪个池的共享清单（借用、独立的为 null）：pool-mode 同样核对，读不到共享登记的主机收尾不加锁
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）

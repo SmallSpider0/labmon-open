@@ -1,4 +1,5 @@
 """worker 队列登记、清单解析、current 状态与本地依赖（needs= / stage）。"""
+import contextlib
 import glob
 import hashlib
 import json
@@ -269,7 +270,7 @@ def list_jobs(q):
 
 
 def list_par(text):
-    """清单声明的并行数（#147）：清单里一行 `# labmon: par=N`（位置不限，取第一处），这条清单在这台上最多同时跑 N 行；没写、写错为 1（串行，同以前）。
+    """清单声明的并行数（#147）：清单里一行 `# labmon: par=N`（位置不限，取第一处），这条清单在这台上最多同时跑 N 行（算力池共享清单是全池合计，#581）；没写、写错为 1（串行，同以前）。
     封顶 PAR_MAX。写在清单里，清单搬到哪台（worker add、页面换主机、算力池）都跟着走；旧 worker 当注释，照旧串行。"""
     m = _C.PAR_RE.search(text or "")
     return min(_C.PAR_MAX, max(1, int(m.group(1)))) if m else 1
@@ -390,9 +391,18 @@ ATTEMPTS = "attempts.json"       # 状态目录里每行最后一次认领的 at
 
 
 def list_lock(q, required=False):
-    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑都在它里面，
+    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，池放的整条清单改 current（cur_lock）都在它里面，
     required=True 锁不上就抛 OSError（不写）。锁顺序：reg_lock → 清单锁。"""
     return _C.flock(q["jobs_path"], required=required)
+
+
+def cur_lock(q):
+    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：池放过来的清单（登记里有 pool）可能正被 pool-mode 原地转成共享，
+    池内别的主机已经在清单短锁里认领，这边也在同一把锁里读改写，不互相吞掉对方刚写的行（#581）；锁不上照旧不加锁。
+    别的清单只有放它的那一台改 current，不加锁（同以前）。"""
+    if q.get("pool") and os.path.isdir(os.path.dirname(q["jobs_path"])):
+        return list_lock(q)
+    return contextlib.nullcontext()
 
 
 def rc_path(state, name, attempt=None):
@@ -428,11 +438,18 @@ def holds(q, name, pid, host, attempt):
 
 
 def claim(q, name, host, t0):
-    """共享清单认领一行（清单锁内，锁不上抛 OSError）：重读 current 与标记，核对这一行没被领走、没标完（.done / .failed / .verify），
-    全池已认领行数（current 的行数，含原地转来的旧行）小于 par；都满足就把 attempt 加一、写下启动中的一行（PID 0）。
-    返回 (attempt, None)；不能领时 (None, 原因)，下一轮按新的 current 重来。"""
+    """共享清单认领一行（清单锁内，锁不上抛 OSError）：锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：
+    `labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），
+    全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；都满足就把 attempt 加一、写下启动中的一行（PID 0）。
+    返回 (attempt, None)；不能领时 (None, 原因)，下一轮按新的清单与 current 重来。"""
     st = q["state"]
     with list_lock(q, required=True):
+        text = _C.read(q["jobs_path"], None)
+        if text is None:
+            return None, "清单读不到，这轮不认领 %s" % name
+        if name not in {n for n, _ in parse_jobs(text)}:
+            return None, "%s 已不在清单里" % name
+        par = list_par(text)
         os.makedirs(st, exist_ok=True)
         lines = _cur_lines(st)
         who = next((l.split() for l in lines if l.split()[0] == name), None)
@@ -441,7 +458,6 @@ def claim(q, name, host, t0):
         ms = set(os.listdir(st))
         if any(name + ext in ms for ext in (".done", ".failed", _P.VERIFY_EXT)):
             return None, "%s 刚标完" % name
-        par = q.get("par") or 1
         if len(lines) >= par:
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par)
         af = os.path.join(st, ATTEMPTS)
