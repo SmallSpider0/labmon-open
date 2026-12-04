@@ -894,7 +894,7 @@ function ocPack(hid, visOc) {
   return tlRowLayout(lk.n, OCC_OTHER_LAY);
 }
 function drawTimeline() {
-  const box = document.getElementById("tlbox"); if (!box?.clientWidth) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画
+  const box = document.getElementById("tlbox"); if (!box?.clientWidth || tlBusy()) return;     // 嵌在看板里又被隐藏了：再显示时看板会调它重画；拖着、滚着时停下再画（#602）
   TLH = {};
   if (!TL.lk) OC_LK.clear();
   tlBind(box); tlFrame();

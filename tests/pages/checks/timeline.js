@@ -361,4 +361,44 @@ module.exports = function register(ctx) {
     ok(JSON.stringify(topTicks) === JSON.stringify(botTicks), "顶底刻度应完全一致：" + JSON.stringify({topTicks, botTicks}));
     clean(high, "#257 高时间线双刻度");
   });
+
+  // #602：图没变不重写；拖动期间不整张重画、松手画一次。给 tlbox 的 innerHTML 加计数，定时器排进队列手动跑（桩里的 setTimeout 不触发）
+  function tlCount(C) {
+    const box = el(C, "tlbox"), L = {};
+    let n = 0, v = box.innerHTML;
+    Object.defineProperty(box, "innerHTML", {get: () => v, set: x => { n++; v = x; }});
+    box.addEventListener = (type, fn) => { (L[type] ||= []).push(fn); };
+    box.setPointerCapture = () => {};
+    box._tl = 0; box._tlh = null;                     // 页面装进来时已画过、绑过：重新绑到计数的监听上，下一次照画
+    run(C, "Q = []; setTimeout = f => { Q.push(f); return Q.length; }; clearTimeout = () => {}; flush = () => { while (Q.length) Q.shift()(); }");
+    return {n: () => n, L};
+  }
+  t("timeline", "时间线：数据与窗口没变时 render(false)、render(\"keep\") 不重写图，换一轮数据才重画（#602）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C);
+    run(C, "render(true); flush()");
+    const n0 = c.n();
+    ok(n0 >= 1, "首屏应画一次");
+    run(C, "render(false); render('keep'); render(false); flush()");
+    ok(c.n() === n0, `没变却重写了 ${c.n() - n0} 次`);
+    run(C, `D.generated = ${NOW} + 600; render(false); flush()`);
+    ok(c.n() === n0 + 1, `换一轮数据应重画一次：${c.n() - n0}`);
+    const P2 = pjCtx(clone(PJ), EVN), p = tlCount(P2);
+    run(P2, "drawTimeline()"); const m = p.n(); run(P2, "drawTimeline(); drawTimeline()");
+    ok(p.n() === m, `项目页图没变却重写了 ${p.n() - m} 次`);
+  });
+  t("timeline", "时间线：拖动 10 帧期间不重写图，松手后按新窗口画一次（#602）", () => {
+    const C = ovCtx(clone(OV), RR, "#/");
+    const c = tlCount(C);
+    run(C, "render(true); flush()");
+    const n0 = c.n(), r0 = run(C, "tlRange()"), tgt = {closest: () => null};
+    c.L.pointerdown[0]({button: 0, clientX: 600, target: tgt});
+    for (let i = 1; i <= 10; i++) { c.L.pointermove[0]({clientX: 600 - 20 * i, pointerId: 1, target: tgt}); run(C, "flush()"); }
+    ok(c.n() === n0, `拖动期间重写了 ${c.n() - n0} 次`);
+    run(C, `D.generated = ${NOW} + 60; render(false); flush()`);
+    ok(c.n() === n0, "拖动期间的定时刷新应推迟到松手");
+    c.L.pointerup[0]({}); run(C, "flush()");
+    const r1 = run(C, "tlRange()");
+    ok(c.n() === n0 + 1 && r1.t0 > r0.t0, `松手后应按新窗口画一次：写 ${c.n() - n0} 次，t0 ${r0.t0} → ${r1.t0}`);
+  });
 };
