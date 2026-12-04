@@ -785,10 +785,12 @@ class HistIndex:
     各组里的行保持原来的先后（同整份过滤），结果与逐行过滤一样。
     - by：hist_key 的四种键（tag_name、tag、name、queue）→ 行；
     - ok：项目 → duration 认的行（有用时、跑成功、没被停下重排）；ok_cls：(项目, 同类名) → 其中的同类；
-    - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）。"""
+    - split(项目, 型号)：duration 的同型号 / 别的型号两份（缓存，ratio_dur 的分档 tiers 也挂在它们上面）；
+    - est：estimate 的结果按它的全部输入记下（同一份历史与水印里同类、同提示值的估计一样）。"""
 
     def __init__(self, rows):
         self.by, self.ok, self.ok_cls, self._split, self._tiers = {}, {}, {}, {}, {}
+        self.est = {}        # estimate 的结果：同一份历史里同类、同提示值的估计一样（每轮每个请求、推演与 offers 的每个候选都要）
         for h in rows:
             proj = h.get("project") or (_C.project_of(h["root"]) if h.get("root") else None)
             bn, tag = _C.base_name(h.get("name") or ""), h.get("tag")
@@ -900,6 +902,10 @@ def estimate(hist, r, live=None, resets=None):
     这一项的估计 = max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。连续 OOM 连续翻倍（每条的 est 已含上一次的下限），封顶照 card_need、ram_need；
     这一档有一次新的跑成功（退出码 0；跑了 5 分钟后被停下、别的错误退出的不算）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。来源是下限时 util 为 None。"""
     ix = hist_index(hist, resets)
+    mk = (r["project"], r.get("tag"), _C.base_name(r["name"]), r.get("root"), r.get("queue"), r.get("cpus"), r.get("vram"), r.get("ram"),
+          tuple((x.get("project"), x.get("tag"), x["name"], x.get("cores_peak"), x.get("give")) for x in live or ()) if r.get("cpus") is not None else None)
+    if mk in ix.est:                              # 输入全在键里（在跑轨迹只在写了 cpus= 时用到）
+        return dict(ix.est[mk])
     keys = ([("tag_name", r["project"], r["tag"], _C.base_name(r["name"])),
              ("tag", r["project"], r["tag"])] if r.get("tag") else []) + [("name", r["project"], _C.base_name(r["name"]))]
     if r.get("queue"):
@@ -993,7 +999,8 @@ def estimate(hist, r, live=None, resets=None):
         if floor[f][0] > out[f]:
             out[f], out[s] = floor[f]
     out["util"] = v_util if vpeak and out["src"] == vsrc else None
-    return dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
+    ix.est[mk] = dict(out, cpus=cpu[0], cpu_src=cpu[1], **({"cpus_set": set_} if set_ else {}))
+    return dict(ix.est[mk])
 
 
 def cpu_shrink(n, rows):
