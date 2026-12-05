@@ -232,10 +232,7 @@ class FitHost:
             return None, "这次已把没有实测的 %s 分到这台（只在这台没有别的 labmon 任务时开） → 不再与它同开" % self.solo_host
         S, gpu = self.S, x["ngpu"] > 0
         hint = e["src" if gpu else "ram_src"] == "提示值"
-        # 有别的任务的卡：labmon 在跑的、旧 gpu_queue.sh 的、卡上 labmon 之外的进程与外部未归因占卡（保活不算：放任务前 worker 先停它）
-        busy = ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]} | {u for j in S["ext"] for u in j.get("gpus") or []}
-                | {g["uuid"] for g in self.st.get("gpu_procs") or [] if g.get("owner") != "keepalive"}
-                | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
+        busy = _S.busy_cards(S)                   # 有别的任务的卡（fit_snapshot 的 gp 就是状态的 gpu_procs 去掉保活）
         free = _S.card_free(S)
         scratch = lambda: dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]))   # place 会在留卡、成组留资源里记这一行：判断用副本，不改快照
         S0 = scratch()
