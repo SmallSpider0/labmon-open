@@ -155,6 +155,40 @@ class LaneUseTest(unittest.TestCase):
                 self.assertIsNone(picked[jid].get("ram_peak"))
                 self.assertIsNone(picked[jid].get("vram_peak"))
 
+    def test_rerun_same_id_keeps_overlap_that_already_happened(self):
+        """审查补的（#695）：a、b 在 0 号卡上同时跑过，a 跑完后同名改到 1 号卡重跑，b 还在 0 号卡上：
+        a 的旧区间被新一轮盖掉，b 已经和旧 a 同卡过的事不能丢，b 的整卡峰值照样不进按任务的历史。"""
+        gpus = [{"index": 0, "name": "L4", "mem_used": 2048.0, "mem_total": 23034.0, "util": 50.0},
+                {"index": 1, "name": "L4", "mem_used": 1024.0, "mem_total": 23034.0, "util": 20.0}]
+        self._push(T0, [
+            {"id": "a", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ], gpus=gpus)
+        self._push(T0 + 60, [
+            {"id": "a", "status": "done", "gpus": [0], "start_ts": T0 - 600, "end_ts": T0 + 50, "rc": 0, "vram_peak": 2100.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ], gpus=gpus)
+        self._push(T0 + 120, [
+            {"id": "a", "status": "running", "gpus": [1], "start_ts": T0 + 100, "vram_peak": 1024.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ], gpus=gpus)
+        ub = next(j for j in self._host(T0 + 121)["status"]["running"] if j["name"] == "b")["use"]
+        self.assertEqual((ub["with_host"], ub["with_gpu"]), (["a"], ["a"]), "旧一轮 a 和 b 同卡过，重跑后照样记着")
+        self.assertIsNone(ub["vram_peak"])
+        self.assertEqual(ub["vram"], 2048.0, "此刻 0 号卡上只有 b：此刻的显存归 b")
+        self.assertIsNone(ub["cores"], "此刻新一轮 a 还在同机跑")
+        self._push(T0 + 200, [
+            {"id": "a", "status": "done", "gpus": [1], "start_ts": T0 + 100, "end_ts": T0 + 190, "rc": 0, "vram_peak": 1024.0, "ram_peak": 4.0},
+            {"id": "b", "status": "done", "gpus": [0], "start_ts": T0 - 600, "end_ts": T0 + 195, "rc": 0, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ], gpus=gpus, closing=True)
+        rows = {(r["n"], r["s"]): r for _, r in DB.query_usage(hosts=[HID])}
+        rb = rows[("b", round(T0 - 600))]
+        self.assertNotIn("vram_peak", rb)
+        self.assertNotIn("ram_peak", rb)
+        ra2 = rows[("a", round(T0 + 100))]
+        self.assertEqual(ra2.get("vram_peak"), 1024.0, "新一轮 a 在 1 号卡上独占，显存峰值归它")
+        self.assertNotIn("ram_peak", ra2, "新一轮 a 和 b 同机跑过")
+
     def test_lanes_on_different_cards_keep_own_vram(self):
         gpus = [{"index": 0, "name": "L4", "mem_used": 2048.0, "mem_total": 23034.0, "util": 50.0},
                 {"index": 1, "name": "L4", "mem_used": 4096.0, "mem_total": 23034.0, "util": 70.0}]

@@ -469,31 +469,50 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
 
 def lane_overlap(jobs: list[dict], t: float) -> dict[str, tuple[list[str], list[str]]]:
     """同一实例上各路任务和谁同时跑过（唯一实现，#695）：返回 {任务 id: (同机的其他路, 其中共用卡的)}，只含开跑过的（running/done/failed 且有 start_ts）。
-    运行区间是 [start_ts, end_ts 或此刻 t]，重叠超过 LANE_OVERLAP_TOL_S 才算（顺序复用时上一条的结束与下一条的开始可能差几秒）。
+    运行区间是 [start_ts, end_ts 或此刻 t]，重叠超过 LANE_OVERLAP_TOL_S 才算（顺序复用时上一条的结束与下一条的开始可能差几秒）；
+    再并上记录里这一次运行已记下的 with_host / with_gpu（_carry_overlap：同名重跑会盖掉旧区间，已经发生的重叠不能跟着丢）。
     Colab 容器里 CPU、内存只读得到整台，显存只读得到整卡：同机过的那一路整台用量分不开，同卡过的整卡显存分不开，不进按任务的历史。"""
     spans = []
+    acc: dict[str, tuple[set, set]] = {}
     for j in jobs:
         if j.get("status") not in ("running", "done", "failed") or j.get("start_ts") is None:
             continue
         s0 = float(j["start_ts"])
         e1 = float(j["end_ts"]) if j.get("status") != "running" and j.get("end_ts") is not None else float(t)
         spans.append((s0, max(s0, e1), j["id"], set(j.get("gpus") or [])))
+        acc[j["id"]] = (set(j.get("with_host") or []), set(j.get("with_gpu") or []))
     spans.sort(key=lambda x: (x[0], x[2]))
-    out: dict[str, tuple[list[str], list[str]]] = {sp[2]: ([], []) for sp in spans}
     for i, (s0, e1, jid, g) in enumerate(spans):
         for s1, e2, oid, og in spans[i + 1:]:
             if s1 >= e1 - LANE_OVERLAP_TOL_S:          # 按开始排好：后面的开始得更晚，都叠不上了
                 break
             if min(e1, e2) - s1 <= LANE_OVERLAP_TOL_S:
                 continue
-            out[jid][0].append(oid)
-            out[oid][0].append(jid)
+            acc[jid][0].add(oid)
+            acc[oid][0].add(jid)
             if g & og:
-                out[jid][1].append(oid)
-                out[oid][1].append(jid)
-    for wh, wg in out.values():
-        wh.sort()
-        wg.sort()
+                acc[jid][1].add(oid)
+                acc[oid][1].add(jid)
+    return {jid: (sorted(wh), sorted(wg)) for jid, (wh, wg) in acc.items()}
+
+
+def _carry_overlap(old_jobs: list[dict], jobs: list[dict], t: float) -> list[dict]:
+    """把已经发生的重叠记到这一次运行上（#695 审查）：同名重跑会让 _norm_jobs / _merge_jobs 用新一轮盖掉旧区间，
+    只按当前区间重算会忘掉旧一轮和别的路同时跑过。按上一份记录算出的重叠并进同一次运行（同 id、同 start_ts）的 with_host / with_gpu；
+    新一轮运行从空开始。"""
+    ov_old = lane_overlap(old_jobs, t)
+    old_by = {o["id"]: o for o in old_jobs}
+    out = []
+    for j in jobs:
+        o = old_by.get(j["id"])
+        j = {k: v for k, v in j.items() if k not in ("with_host", "with_gpu")}
+        if o is not None and o.get("start_ts") is not None and j.get("start_ts") == o.get("start_ts"):
+            wh, wg = ov_old.get(j["id"], ([], []))
+            if wh:
+                j["with_host"] = wh
+            if wg:
+                j["with_gpu"] = wg
+        out.append(j)
     return out
 
 
@@ -967,6 +986,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         superseded_running: list[dict] = []
         if same_inst and merge_jobs and old.get("jobs"):
             jobs, superseded_running = _merge_jobs(old.get("jobs") or [], jobs, t, closing=closing)
+        if same_inst:
+            jobs = _carry_overlap(old.get("jobs") or [], jobs, t)
 
         # 预计算本轮多任务总数、保修截止、交棒截止与阶段，供节流放行与 wake 统一判定（#570、#576、#578）
         eff_task_total = raw_task_total if raw_task_total is not None else (old.get("task_total") if same_inst else None)
