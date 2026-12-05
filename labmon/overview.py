@@ -171,7 +171,8 @@ REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视�
 
 
 def _pool_mark(reg: dict) -> dict:
-    """共有池落机登记（worker add --pool <池id>，#212）在全局视图里带 pool: "<池id>"（兼容旧 True → "pool"），别的不带这个键。"""
+    """共有池落机登记（旧 worker add --pool <池id>，#212）在全局视图里带 pool: "<池id>"（兼容旧 True → "pool"），别的不带这个键：pool._whole_regs 据它认出还没迁的。
+    可删（#671 PR4a，2026-12-05 起不再产生）：2026-12-19 连同 pool._migrate_step 一起删。"""
     v = reg.get("pool")
     if isinstance(v, str) and v:
         return {"pool": v}
@@ -261,7 +262,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     except ConfigError:
         pm = {}
     p_by_hid = {p["host_id"]: p for p in pm.values()}
-    # 算力池（#24、#212）：保留 id pool 与 pool:<id> 下的登记是交给池、还没放到哪台的清单（state 为 pool）
+    # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的，迁移窗口里还可能有池待放目录没迁的整条登记
     def tag(hid):
         if is_pool_id(hid):
             p = p_by_hid.get(hid)
@@ -929,8 +930,8 @@ def _voided(hosts: list[dict], t: float) -> list[dict]:
             for e in hosts for v in (e.get("status") or {}).get("voided") or [] if t - v["t"] < 86400]
 
 
-def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]:
-    """各在线主机与算力池待放清单中出现 dep == "cycle" 的死锁项，按 (项目, 主机, 清单) 聚合为项目级 wake 消息（#334）。
+def _cycle_wakes(hosts: list[dict]) -> list[dict]:
+    """各在线主机中出现 dep == "cycle" 的死锁项，按 (项目, 主机, 清单) 聚合为项目级 wake 消息（#334）。
     不限 host 过滤条件，确保无论 labmon wait 是否只盯住下游车道或末尾任务，只要项目任意已登记车道出现死锁都能主动唤醒。"""
     grouped: dict[tuple[str, str, str], dict] = {}
     for e in hosts:
@@ -953,22 +954,6 @@ def _cycle_wakes(hosts: list[dict], pool_data: dict | None = None) -> list[dict]
                 g["names"].append(name)
             if not g["why"] and w.get("why"):
                 g["why"] = w["why"]
-    for rec in ((pool_data or {}).get("lists") or {}).values():
-        dep = rec.get("dep")
-        if not (isinstance(dep, (list, tuple)) and dep and dep[0] == "cycle"):
-            continue
-        proj = rec.get("project")
-        if not proj:
-            continue
-        phid = str(rec.get("pool_host") or POOL)
-        root, queue, head = rec.get("root"), rec.get("jobs"), rec.get("head")
-        loc = list_path(root, queue) if root and queue else (head or "")
-        gk = (proj, phid, loc)
-        if gk in grouped:
-            continue
-        why = dep[1] if len(dep) > 1 and dep[1] else (rec.get("why") or "依赖成环")
-        grouped[gk] = {"project": proj, "host": phid, "label": phid, "root": root, "queue": queue,
-                       "names": [head] if head else [], "why": why}
     out: list[dict] = []
     for g in grouped.values():
         names = g["names"]
@@ -1184,27 +1169,26 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         RB.keep_offers(hosts, old, t)                 # 这一轮读失败的主机沿用上一轮的 offers（挪法建议不消失一轮再出现）
     regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
     pm: dict = {}
-    pool_moves: list[dict] = []
     try:
         pm = pools()
         for e in hosts:
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-        pool_data = PO.tick(hosts, regs, sw, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm, fcfg=fleet_cfg or fcfg, moves_out=pool_moves)
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
-        pool_data = {"error": str(ex), "pools": [], "lists": {}}
+        pool_data = {"error": str(ex), "pools": []}
     except Exception as ex:  # noqa: BLE001
         msg = f"共有算力池调度出错：{ex}"
         notices.append(msg)
         notice_groups.setdefault("fleet_ops", []).append(msg)
-        pool_data = {"error": str(ex), "pools": [], "lists": {}}
-    wake = wake + _cycle_wakes(hosts, pool_data)
+        pool_data = {"error": str(ex), "pools": []}
+    wake = wake + _cycle_wakes(hosts)
     all_view_hosts = hosts + eph_hosts                # 临时主机（#213）：只进入快照主机表与时间线 occupancy，不碰 health/renew/borrow/disk/fleet/rebalance/sched_view/regs
-    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm, pool_moves=pool_moves) if lan["ok"] else old.get("rebalance") or {}
+    rebal = RB.suggest(hosts, old.get("rebalance"), t, sw=sw, scope_hosts=list(hcfg.values()), pool_map=pm) if lan["ok"] else old.get("rebalance") or {}
     if lan["ok"]:
         wake = wake + RB.dep_chain_wakes(hosts, rebal, t, scope_hosts=list(hcfg.values()), pool_map=pm)
     snap = {"generated": t, "hosts": all_view_hosts, "colors": colors, "notices": notices, "notice_groups": notice_groups, "lan": lan, "wake": wake,
