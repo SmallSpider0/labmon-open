@@ -187,13 +187,19 @@ def spec_of(accel, mem_gb=None) -> str:
     return a
 
 
-def rec_spec(rec: dict) -> str:
-    """一条临时主机记录的规格名（spec_of 的记录入口）：没报 accel 的旧客户端取首卡型号。"""
-    accel = rec.get("accel")
-    if not str(accel or "").strip():
+def rec_accel(rec: dict) -> str:
+    """一条临时主机记录的加速器型号（唯一入口）：上报的 accel，旧客户端没报时取首卡型号；都没有为空串。
+    规格（rec_spec）、实时用量与终态用量行（_record_usage）都经它取，实例结束后仍归同一规格。"""
+    accel = str(rec.get("accel") or "").strip()
+    if not accel:
         g0 = (rec.get("gpus") or [None])[0]
-        accel = g0.get("name") if isinstance(g0, dict) else None
-    return spec_of(accel, rec_mem_gb(rec))
+        accel = str(g0.get("name") or "").strip() if isinstance(g0, dict) else ""
+    return accel
+
+
+def rec_spec(rec: dict) -> str:
+    """一条临时主机记录的规格名（spec_of 的记录入口）。"""
+    return spec_of(rec_accel(rec), rec_mem_gb(rec))
 
 
 def _clean_text(raw, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
@@ -500,8 +506,8 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             row["vram_peak"] = j["vram_peak"]
         if j.get("ram_peak") is not None:
             row["ram_peak"] = j["ram_peak"]
-        if rec.get("accel"):
-            row["accel"] = rec["accel"]
+        if rec_accel(rec):
+            row["accel"] = rec_accel(rec)
         if rec.get("cu_rate") is not None:
             row["cu_rate"] = rec["cu_rate"]
         if mem_gb is not None:
@@ -2240,23 +2246,23 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
         if not pid or (allowed_projects is not None and pid not in allowed_projects):
             continue
         sp = rec_spec(rec)
-        live_by_spec[sp] = (live_by_spec.get(sp, (0, ""))[0] + 1, str(rec.get("accel") or "").strip())
+        live_by_spec[sp] = (live_by_spec.get(sp, (0, ""))[0] + 1, rec_accel(rec))
         for j in rec.get("jobs") or []:
             if j.get("status") != "running":
                 continue
             s_raw = j.get("start_ts")
             s0 = float(s_raw) if isinstance(s_raw, (int, float)) and not isinstance(s_raw, bool) else win_end
             spans.append((s0, win_end, len(j.get("gpus") or []), _valid_cu_rate(rec.get("cu_rate")), "running",
-                          str(rec.get("host_id") or ""), str(rec.get("accel") or "").strip(), rec_mem_gb(rec), pid))
+                          str(rec.get("host_id") or ""), rec_accel(rec), rec_mem_gb(rec), pid))
 
     # 2) 缺内存的行归到哪组：同一 accel 报了内存的全是高内存才并入高内存
     tiers: dict[str, set[bool]] = {}
     for x in spans:
         if x[7] is not None:
-            tiers.setdefault(x[6], set()).add(x[7] >= HIGH_RAM_GB)
+            tiers.setdefault(spec_of(x[6]), set()).add(x[7] >= HIGH_RAM_GB)
 
     def _spec(accel: str, mem_gb: float | None) -> str:
-        if mem_gb is None and tiers.get(accel) == {True}:
+        if mem_gb is None and tiers.get(spec_of(accel)) == {True}:
             return spec_of(accel, HIGH_RAM_GB)
         return spec_of(accel, mem_gb)
 

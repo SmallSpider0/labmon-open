@@ -2614,6 +2614,24 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertEqual({e["id"]: e["spec"] for e in ended}["colab-a100-lo"], "A100")
         self.assertTrue(all(e["released"] and e["error"] is None for e in ended))
 
+    def test_no_accel_client_groups_by_first_gpu_everywhere_677(self):
+        """Codex P2（#682）：旧客户端只报 gpus[].name、不报 accel 时，在线台数、实时任务与终态用量行都按首卡型号归同一规格，不拆出「未知规格」。"""
+        now = time.time()
+        live = _sample_payload(host_id="colab-noacc-live", instance_id="i-live", project="proj-a", client_t=now,
+                               jobs=[{"id": "na_run", "status": "running", "gpus": [0], "start_ts": now - 1800}])
+        done = _sample_payload(host_id="colab-noacc-done", instance_id="i-done", project="proj-a", client_t=now, closing=True,
+                               jobs=[{"id": "na_done", "status": "done", "gpus": [0], "start_ts": now - 3600, "end_ts": now, "rc": 0}])
+        for b in (live, done):
+            self.assertNotIn("accel", b)
+            EP.push(b, who="amy", t=now)
+        self.assertEqual(_usage_rows("colab-noacc-done")[0].get("accel"), "Tesla T4", "终态用量行保留首卡型号")
+        amy = U.Ident(name="amy", role="user", scopes=("read",), via="token", key="k")
+        res = EP.usage_summary(amy, days=7, now=now + 1)
+        self.assertEqual([x["spec"] for x in res["specs"]], ["T4"])
+        t4 = res["specs"][0]
+        self.assertEqual(t4["online"], 1)
+        self.assertAlmostEqual(t4["hours"], 1.5, delta=0.05, msg="在线实例的实时任务与已结束实例的用量都记在 T4 下")
+
     def test_view_filters_ended_records_by_project_677(self):
         """#677：快照 ephemeral_ended 按看的人可见项目投影——普通用户只见本人项目，管理员只见本人/无主项目。"""
         snap = {"generated": time.time(), "hosts": [], "projects": [],
