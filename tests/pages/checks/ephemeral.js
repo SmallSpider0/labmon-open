@@ -790,7 +790,7 @@ module.exports = function register(ctx) {
     const tl = el(C, "tlbox").innerHTML; clean(tl, "#674 timeline");
     const lane = 'D.lanes.find(l => l.id === "ephemeral:colab-t4-01")';
     ok(run(C, `parPack(${lane}, rowJobs(${lane}, "colab-t4-01")).n`) === 3, "同时跑 3 条应分 3 道");
-    const ks = run(C, `(() => { const pk = parPack(${lane}, rowJobs(${lane}, "colab-t4-01")); return ["colab_s1", "colab_s2", "colab_s3"].map(id => pk.k.get(id)); })()`);
+    const ks = run(C, `(() => { const pk = parPack(${lane}, rowJobs(${lane}, "colab-t4-01")); return ["colab_s1", "colab_s2", "colab_s3"].map(id => pk.k.get(parKey({lane: "ephemeral:colab-t4-01", id}))); })()`);
     ok(new Set(ks).size === 3, "同时跑的 3 条应各在一道：" + JSON.stringify(ks));
     has(tl, "同时 3 个");
     for (const id of ["colab_s1", "colab_s2", "colab_s3", "colab_s4", "colab_s0"]) has(tl, `data-id="${id}"`, "时间线应画出 " + id);
@@ -800,6 +800,16 @@ module.exports = function register(ctx) {
     has(tl, 'data-id="colab_lost_1"'); has(tl, 'data-id="colab_done_1"');
     has(tl, "实例：Colab L4 离线（已关闭）"); has(tl, "实例：Colab L4 已释放（已关闭）");
     ok(run(C, 'EPH_GRP.size') === 1 && run(C, '[...EPH_GRP.values()][0].host.members.length') === 2, "两台已关闭的 L4 归成一组");
+    // 同规格两台已关闭实例里有同名、时间重叠的任务：分道按「车道 + 任务」认，各占一道，不互相盖住
+    const dup = JSON.parse(JSON.stringify(PJEPH));
+    const rel = dup.jobs.find(j => j.id === "colab_done_1");
+    dup.jobs.push({...rel, lane: "ephemeral:colab-l4-down", status: "failed", start_ts: rel.start_ts + 600, end_ts: rel.end_ts - 600});
+    const D2 = pjCtx(dup, EVN); app(D2);
+    const dk = run(D2, '(() => { const l = [...EPH_GRP.values()][0].lane, pk = parPack(l, rowJobs(l, l.host)); return [pk.n, pk.k.get(parKey({lane: "ephemeral:colab-l4-rel", id: "colab_done_1"})), pk.k.get(parKey({lane: "ephemeral:colab-l4-down", id: "colab_done_1"}))]; })()');
+    ok(dk[0] === 2 && dk[1] !== dk[2], "同名重叠的两条应各占一道：" + JSON.stringify(dk));
+    run(D2, 'TL.cfg.set("tl", "all"); tlFollow();');
+    const ys = [...el(D2, "tlbox").innerHTML.matchAll(/<g class="jg[^"]*" data-j="colab_done_1">.*?<rect[^>]*?\by="([\d.]+)"/g)].map(m => m[1]);
+    ok(ys.length === 2 && ys[0] !== ys[1], "同名的两条应画在不同的道上：" + JSON.stringify(ys));
     // 运行中卡：同一车道同时跑的每一条都列
     const rc = run(C, "runningCard()"); clean(rc, "#674 runningCard");
     for (const id of ["colab_s1", "colab_s2", "colab_s3"]) has(rc, id, "运行中卡应列出 " + id);

@@ -1223,10 +1223,12 @@ const laneTail = (l, two) => (parTag(l) && !two ? `（${parTag(l)}）` : "") + (
 // 超 4 道压细到 8px/道且条上不写字，仍超上限时多出来的在最后一道经 tlOverflow 合成「+N 个」聚合条；串行车道一道。
 // 临时实例的车道（#674）没有声明并行数（同一实例上可能同时跑几条，已关闭的同规格几台也会重叠）：按实际重叠分道，上限同样 10 道
 const PAR_LAY = {base: 24, step: 14, hi: 4, softH: 66, maxH: 86, pad: 6, minStep: 8};
+// 分道按「原车道 + 任务名」认：已关闭实例按规格归成一行时，几台实例里可能有同名任务（#674）
+const parKey = j => j.lane + "\0" + j.id;
 function parPack(l, js) {
   const k = new Map(), cap = l.par > 1 ? l.par : l.ephemeral ? 10 : 1;
   if (!(cap > 1)) return {n: 1, total: 1, cap: 1, over: false, h: 24, k};
-  const xs = js.map(j => ({id: j.id, t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
+  const xs = js.map(j => ({id: parKey(j), t0: jobT0(j), t1: barT1(j)})).filter(x => x.t0 != null && x.t1 != null);
   const lay = tlRowLayout(tlPack(xs), {...PAR_LAY, cap: Math.min(cap, 10)});
   xs.forEach(x => k.set(x.id, x.k));
   return {...lay, k};
@@ -1304,7 +1306,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
     if (a0 == null || e0 == null) continue;
     if (e0 < c.t0 || a0 > c.t1) continue;
     if (e0 > c.vt0 && a0 < c.vt1) used.add(j.group);     // 计划项图例只算看得见的窗口（拖着平移时左右多画的不算）
-    const k = pk.k.get(j.id) || 0;
+    const k = pk.k.get(parKey(j)) || 0;
     if (pk.over && k >= pk.n - 1) over.push({j, t0: a0, t1: e0});
     else s += drawJob(j, a0, e0, k);
   }

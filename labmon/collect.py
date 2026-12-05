@@ -306,8 +306,9 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
 def ephemeral_plans(jobs: list[dict], t: float) -> dict:
     """临时实例车道排队任务的推演输入（#674）：临时实例没有 worker 推演，客户端 batch 按上报顺序一条接一条跑。
     排队的接在在跑任务最早的预计结束之后（没有在跑的从现在起），按估时 dur_min 依次排，返回 {任务: {"t0", "t1"}} 交给 _queued_times 对齐；
-    在跑的推演不出结束（准备阶段、无估时）或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
-    ends = [j.get("eta_ts") for j in jobs if j["status"] == "running"]
+    在跑的推演不出结束（准备阶段 eta_ts 为空；没估时也没进度时 _job_times 写 eta_source「无估时」、eta_ts 只是占位的现在）
+    或排到的这条没估时，从这条起都不排（不画、全部完成按未知算）。"""
+    ends = [None if j.get("eta_source") == "无估时" else j.get("eta_ts") for j in jobs if j["status"] == "running"]
     if None in ends:
         return {}
     s, out = min(ends) if ends else t, {}

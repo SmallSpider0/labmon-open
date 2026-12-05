@@ -422,6 +422,14 @@ class EphemeralUnitTest(unittest.TestCase):
         with mock.patch.object(C.time, "time", return_value=t0 + 60), mock.patch.object(EP.time, "time", return_value=t0 + 60):
             snap = C.collect(cfg)
         self.assertTrue(all(j.get("plan_start_ts") is None for j in snap["jobs"] if j["status"] == "queued"))
+        # 在跑的没估时也没进度（eta_source 为「无估时」，eta_ts 只是占位的现在）：排队的同样不排，全部完成按未知算
+        jobs3 = [{"id": "cj_noest", "status": "running", "gpus": [0], "start_ts": t0 - 600}, {"id": "cj_q", "status": "queued", "est_min": 30.0}]
+        EP.push(_sample_payload(host_id="colab-n", instance_id="in", client_t=t0 + 90, jobs=jobs3), who="boss", t=t0 + 90)
+        with mock.patch.object(C.time, "time", return_value=t0 + 90), mock.patch.object(EP.time, "time", return_value=t0 + 90):
+            snap = C.collect(cfg)
+        q = next(j for j in snap["jobs"] if j["id"] == "cj_q")
+        self.assertIsNone(q.get("plan_start_ts"), "前序在跑的结束未知时排队任务不该按现在开始排")
+        self.assertIsNone(q.get("eta_ts"))
 
     def test_codex_review_regressions(self):
         """覆盖 PR #220 审查发现的 5 项服务端/采集边界（大小写冲突、重连修正 usage、终态重试幂等、乱序非 closing 忽略、离网保留临时日志告警）。"""
