@@ -2,7 +2,7 @@
 "use strict";
 
 module.exports = function register(ctx) {
-  const {ok, t, text, clean, has, pgSrc, ovHtml, pgHtml, lgHtml, OV, OVE, OVS, PJ, PJE, RR, RRE, EVN, EVE, NOW, mkCtx, run, ovCtx, el, app, drw, page, O, P} = ctx;
+  const {ok, t, text, clean, has, clone, pgSrc, ovHtml, pgHtml, lgHtml, OV, OVE, OVS, PJ, PJE, RR, RRE, EVN, EVE, NOW, mkCtx, run, ovCtx, pjCtx, el, app, drw, page, O, P} = ctx;
 
   /* ---------- 移动端防溢出与首屏优先级布局回归（#354） ---------- */
   // 检查一段渲染出的 HTML 里所有 <table 均位于 .scroll 容器内，防止裸表格在窄屏下撑爆视口
@@ -261,8 +261,21 @@ module.exports = function register(ctx) {
   t("mobile", "#660 嵌着的项目页提示限在外层可见范围内", () => {
     const P = mkCtx(pgSrc, PJ, {filename: "page.js"});
     run(P, `window.frameElement = {getBoundingClientRect: () => ({top: -1000})}; window.parent = {innerHeight: 800}; innerHeight = 3000;`);
-    ok(JSON.stringify(run(P, `tipBand()`)) === "[1000,1800]", "iframe 视口里露出来的是 [1000, 1800]：" + JSON.stringify(run(P, `tipBand()`)));
+    ok(JSON.stringify(run(P, `viewBand()`)) === "[1000,1800]", "iframe 视口里露出来的是 [1000, 1800]：" + JSON.stringify(run(P, `viewBand()`)));
     const Q = mkCtx(pgSrc, PJ, {filename: "page.js"});
-    ok(JSON.stringify(run(Q, `tipBand()`)) === "[0,800]", "不在 iframe 里就是整个视口");
+    ok(JSON.stringify(run(Q, `viewBand()`)) === "[0,800]", "不在 iframe 里就是整个视口");
+  });
+
+  // 窄屏项目页 iframe 跟内容变高、手机工具栏收起只改高度：时间线不当成改宽去每帧重画；拖着时只画外层看得见的那段
+  t("mobile", "#660 只改高度不触发时间线改宽重画，拖着时按外层可见范围画", () => {
+    const P = pjCtx(clone(PJ), EVN);
+    run(P, `innerWidth = 375; tlResize(); TL.rz = 0`);
+    run(P, `innerHeight = 4000; tlResize()`);
+    ok(run(P, `TL.rz`) === 0, "宽度没变不应算改宽");
+    run(P, `innerWidth = 700; tlResize()`);
+    ok(run(P, `TL.rz`) === 1, "宽度变了照常每帧跟着画");
+    run(P, `window.frameElement = {getBoundingClientRect: () => ({top: -1000})}; window.parent = {innerHeight: 800}; innerHeight = 3000;`);
+    const band = run(P, `JSON.stringify(tlBand({getBoundingClientRect: () => ({top: 600})}))`);
+    ok(band === "[280,1320]", "拖着时画的是外层露出来的那段上下各多 120：" + band);
   });
 };
