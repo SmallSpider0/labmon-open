@@ -398,20 +398,21 @@ def pool_backlog(ln, run=False):
     return bool(ln.get("shared")) and not run
 
 
-def consumes(st, pid, project=None):
+def consumes(st, pid, project=None, whole=False):
     """一台 worker 的状态 st 里报的是不是在按共享协议领、收尾算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
     池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-mode 核对、看板池卡与共享车道都按它认。
     给了 project 时另问这台会不会读这个项目在这个池里的共享登记（Worker.shared_regs 的口径）：状态 shared_scope {池: 项目名单或 None 不限}
     是认领来源（shared_sources）与这台允许的项目（allowed_projects）的交集；来源已撤、只剩手上的认领行在收尾的池不在里面。
-    借来的主机只领借用项目的，领着同一个池的别的项目不算（pool-mode 切共享、共享车道有没有人管、孤儿认领代收都按清单的项目问）。"""
+    借来的主机只领借用项目的，领着同一个池的别的项目不算（pool-mode 切共享、共享车道有没有人管、孤儿认领代收都按清单的项目问）。
+    whole=True 时问这台是不是读这个池全部项目的共享登记（shared_scope 里这个池不限项目）：积压推演机要推池里每一条清单，按它选候选（forecast.pool_cands）。"""
     if pid not in (st.get("shared_pools") or ()):
         return st.get("shared_pool") == pid      # 兼容：2026-12-04 以前的 worker 只报一个 shared_pool（池内成员领整池）；全部 worker 按新代码重拉起后不再产生，2026-12-18 可删
     sc = st.get("shared_scope")
-    if project is None or sc is None:            # 没有 shared_scope 的只有同一版之前的 worker：池内成员领整池（同上，2026-12-18 可删）
+    if (project is None and not whole) or sc is None:   # 没有 shared_scope 的只有同一版之前的 worker：池内成员领整池（同上，2026-12-18 可删）
         return True
     if pid not in sc:
         return False
-    return sc[pid] is None or project in sc[pid]
+    return sc[pid] is None or (not whole and project in sc[pid])
 
 
 def event_sched(now, lists, step, ev=(), end=None):
@@ -444,8 +445,8 @@ def event_sched(now, lists, step, ev=(), end=None):
 
 
 def backlog_host(cands, hyst):
-    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次；它合上各消费者的容量摘要用 forecast.backlog_sched 推，#671）。
-    cands：{主机: (这台最早能接下一行的时刻或 None, 上一轮是不是它)}，各成员上一轮写在状态 shared_lists 里的 next（forecast.backlog_next）与 fc（本机取自己上一轮的；forecast.fc_cands 换）。取最早能起的那台，同时刻按主机 id；
+    """算力池（#581）由哪台把各条共享清单还没认领的行推演进自己的 plan（积压推演机，按池选一台、全池只推一次；它合上各消费者的容量摘要用 forecast.backlog_sched 一起推，#671）。
+    cands：{主机: (这台最早能接一行的时刻或 None, 上一轮是不是它)}，forecast.pool_cands 从各台上一轮写在状态 shared_lists 里本池各条的 next（forecast.backlog_next）与 fc 拼（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
     现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
     各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_view）。"""
     if not cands:

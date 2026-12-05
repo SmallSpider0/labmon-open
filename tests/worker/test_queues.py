@@ -1317,7 +1317,7 @@ class SharedBacklogTest(UnitBase):
 
     def test_lasting_holds_block_backlog_without_request(self):
         # o 占满全池 par=2，t 一行没在跑、也就没出放行请求：挡放的持久临时指令照样挡住 t 推积压（同出了请求的车道一个口径），
-        # 挡住的那台不报可接积压的 next，积压推演机换到没挡住的那台（Codex 复审 P2：以前要本机有在跑的行才查）
+        # 挡住的那台不领（take 为假）、不报 next，积压推演机换到没挡住的那台（Codex 复审 P2：以前要本机有在跑的行才查）
         q = self.shared(self.rows(), par=2)
         self.both()
         for w in (self.w, self.o):                                                   # 项目 pa 两台都暂停
@@ -1336,11 +1336,15 @@ class SharedBacklogTest(UnitBase):
         self.assertEqual((ln["root"], ln["queue"], ln.get("shared")), (q["root"], "jobs/q.txt", "a100"))
         self.assertFalse([n for n, j in self.plan_rows(st).items() if not j.get("run")], st["plan"])
         lf.write_text(lf.read_text().replace("par=3", "par=2"))
-        Path(self.o.p.overrides).write_text("[]")                                     # 只剩 t drain：积压换到 o 推
+        Path(self.o.p.overrides).write_text("[]")                                     # 只剩 t drain：t 不领（take 为假、不报 next），积压换到 o 推
         Path(self.w.p.overrides).write_text(json.dumps([{"kind": "drain"}]))
         st, so = self.rounds(fc="t")
-        self.assertFalse([n for n, j in self.plan_rows(st).items() if not j.get("run")], st["plan"])
-        self.assertIsNone(st["shared_lists"][0]["next"])
+        self.assertEqual([(x["take"], x["next"]) for x in st["shared_lists"]], [(False, None)])
+        self.assertTrue(so["shared_lists"][0]["take"])
+        # 钉成 t 推时（#671 PR2：推演机按池选，本机被挡住的清单照样推）：积压只派给领它的 o，o 的两行跑完才轮到
+        pt, po = self.plan_rows(st), self.plan_rows(so)
+        self.assertEqual(sorted(n for n, j in pt.items() if not j.get("run")), ["j3", "j4", "j5"])
+        self.assertGreaterEqual(pt["j3"]["t0"], min(po["j1"]["t1"], po["j2"]["t1"]) - 61)
         st, so = self.rounds()
         self.assertEqual((st["shared_lists"][0]["fc"], so["shared_lists"][0]["fc"]), (False, True))
         self.assertEqual(sorted(n for n, j in self.plan_rows(so).items() if not j.get("run")), ["j3", "j4", "j5"])

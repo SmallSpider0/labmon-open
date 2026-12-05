@@ -77,7 +77,7 @@ def card_cap_allowed(r, S, card_cap):
     return None, False
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None):
     """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
     只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
     缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
@@ -93,6 +93,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
       满足不了的（等的失败了、不知道何时跑完）那条队列停在它这里；占位任务排上后结束取 dep_end（依赖满足它就放行）；
     - gangs：成组的组（Worker.gsim）：成员放得下时先留资源（place），本机的成员都留好了、别的主机上的成员预计都到点（at）就一起开跑，
       还没到点的到点再看（同真放行的 gang_commit）；别的主机上有成员说不出何时能放行（at 为 None）的不留、排不上。first：成员最早何时放得下（{(请求 key, 任务): 时刻}，place 写）。
+    - book（list，给了才记）：排上的各行的记账行（快照 jobs 的形状，acct_job 的结果加上 key、lane、name、project、t0、t1：excl、tag、hold、cpu、vram 都在），
+      依次追加；共享清单积压推演的容量摘要（shared_room）从它取，不从展示用的结果拼字段。
     时长不明的任务（没估时也没有同类历史；占位任务等的条件不知道何时满足）排上后不知道何时结束（t1 为 None）：它那条队列停在它这里，
     要等它腾出资源的任务也排不上（不能当它 0 分钟就跑完，否则后面的全挤在同一刻）。
     - on_dep（forecast 给，dict）：排不上的队列里停在依赖上的记进去 {队列 key: 那一行的任务名}：写了依赖的行依赖满足不了或不知道何时满足，
@@ -139,7 +141,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         ends[(r["project"], r["name"])] = e["t1"]       # 同一遍里排在它后面、等它的任务就能看到
         S["jobs"].append(dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
                               **({"cap_new": True} if r.get("cap_new") else {})))
-        e["cpu"] = S["jobs"][-1]["cpu"]           # 记账的核数（共享清单积压推演的 CPU 时间线按它算何时腾出，shared_room）
+        if book is not None:
+            book.append(S["jobs"][-1])
         rows.append((r["project"], r["cards"], t, e["t1"]))
         out.append(e)
         ends_at.append(e["t1"])
@@ -364,7 +367,13 @@ class _RoomHost:
         return min((u for u in self.times() + [y["t1"] for y in self.jobs if y["t1"] is not None] if u > t), default=float("inf"))
 
 
-SHAPE = ("ngpu", "vram", "src", "excl", "cpus", "tag", "cut", "dur")   # place 判这一行看的字段（同一类的放不下，这台没变之前不再问）
+SPEC_ID = ("name", "deps", "deps_any", "durk")   # job_spec 里不进 spec_key 的：身份、依赖（积压推演另判）与开跑后才用的时长函数（dur_on）
+
+
+def spec_key(r):
+    """积压推演里“同一类行”的键（job_spec 的一行）：除 SPEC_ID 外 job_spec 的全部字段，job_spec 加了字段自动跟上，不手列 place 看哪些。
+    backlog_sched 的放不下缓存（同一类的在一台放不下，到那台下一次变之前不再问 place）与 backlog_next 的去重都按它。"""
+    return tuple((f, tuple(v) if isinstance(v, list) else v) for f, v in sorted(r.items()) if f not in SPEC_ID)
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None):
@@ -392,11 +401,10 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         ev += [x[2] for x in run]
         st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
                    "blocked": None, "gang": None, "never": None, "why": None,
-                   "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]]})
+                   "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
-    def fit(s, x, t):
-        """x 此刻在哪台、哪几张卡放得下：按台的先后（主机 id）问 place，放不下的同一类行到那台下一次变之前不再问。"""
-        k = tuple(x.get(f) for f in SHAPE)
+    def fit(s, x, t, k):
+        """x 此刻在哪台、哪几张卡放得下：按台的先后（主机 id）问 place，放不下的同一类行（spec_key 为 k）到那台下一次变之前不再问。"""
         for h in s["hosts"]:
             V = H[h]
             m = V.memo.get(k)
@@ -433,7 +441,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if r["hold"]:                     # 写了依赖的占位任务依赖满足就放行（同 simulate），不占资源
                 t1 = d if dk else (t + r["dur"] * 60 if r["dur"] is not None else None)
             else:
-                got = fit(s, x, t)
+                got = fit(s, x, t, s["sk"][i])
                 if got is None:
                     continue
                 V, S, cs = got
@@ -467,25 +475,45 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             else "%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"]) if g \
             else "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数" \
             if any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"]) \
-            else "领这条共享清单的主机都没报能接多少（还是旧版 worker，或被临时指令挡住）" if not s["hosts"] \
+            else "领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"] \
             else "推演到 %d 天后还没轮到%s" % (horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else "")
     return out, stuck
 
 
 def backlog_next(now, q, view):
-    """这台最早何时能接共享清单 q 的下一行（不算依赖与窗口；没有可接的为 None）：状态 shared_lists[].next，pure.backlog_host 据各台的挑积压推演机。
-    同 backlog_sched 一样经 place 判，只排 q 的第一条不是占位任务的行。"""
-    r = next((y for y in q["jobs"] if not y["hold"]), None)
-    if r is None or not view:
+    """这台最早何时能接共享清单 q 的一行（不算依赖与窗口；一行都放不下为 None）：状态 shared_lists[].next，只用来挑积压推演机（pool_cands、pure.backlog_host）；
+    这台领不领这条清单另看 take，推演机按 take 派、逐行由 place 判，不看它。同 backlog_sched 一样经 place 判：各类行（spec_key 去重，跳过占位任务与成组的）
+    各推一次取最早，第一行放不下不代表这台接不了后面的。"""
+    if not view:
         return None
-    o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "par": 1, "since": now, "run": [], "hosts": ["_"],
-                                "jobs": [dict(r, deps=[], deps_any=[])]}], {"_": view})
-    return round(o[0]["t0"]) if o else None
+    best, seen = None, set()
+    for r in q["jobs"]:
+        k = spec_key(r)
+        if r["hold"] or r.get("gang") or k in seen:
+            continue
+        seen.add(k)
+        o, _ = backlog_sched(now, [{"key": q["key"], "project": q["project"], "par": 1, "since": now, "run": [], "hosts": ["_"],
+                                    "jobs": [dict(r, deps=[], deps_any=[])]}], {"_": view})
+        if o and (best is None or o[0]["t0"] < best):
+            best = o[0]["t0"]
+            if best <= now:                       # 不会更早了
+                break
+    return None if best is None else round(best)
 
 
-def fc_cands(peers):
-    """Forecast.shared_peers 的结果 → pure.backlog_host 的 cands {主机: (这台最早的空位或 None, 上一轮是不是积压推演机)}。"""
-    return {h: (x.get("next"), bool(x.get("fc"))) for h, x in peers.items()}
+def pool_cands(sts, pid):
+    """池 pid 的积压推演机候选（pure.backlog_host 的 cands {主机: (这台在本池各条清单里最早的 next 或 None, 有没有一条报 fc)}，#671 PR2）。
+    积压推演机按池选一台：池里各条清单的积压在它的一次 backlog_sched 里一起记账，同一台的卡不被几台推演机重复预约。
+    sts {主机: 状态}（本机的拼上这一轮的 shared_pools、shared_scope 与上一轮的 shared_lists）：领着这个池（pure.consumes）、报了 SHARED_CAP 的；
+    其中读这个池全部项目的（consumes 的 whole：池内成员）才当候选，推演机要推池里每一条清单；都没有时（成员都不在）退回领着这个池的任一台，它推它读得到的那几条。
+    各台按同一份状态算，结果一致。来源已撤只在收尾（drain）的清单不算。"""
+    live = {h: st for h, st in sts.items() if _P.consumes(st, pid) and _C.SHARED_CAP in (st.get("caps") or ())}
+    out = {}
+    for h, st in ({h: st for h, st in live.items() if _P.consumes(st, pid, whole=True)} or live).items():
+        xs = [x for x in st.get("shared_lists") or () if x.get("pool") == pid and not x.get("drain")]
+        ns = [x["next"] for x in xs if x.get("next") is not None]
+        out[h] = (min(ns) if ns else None, any(x.get("fc") for x in xs))
+    return out
 
 
 class ForecastMixin:
@@ -526,10 +554,10 @@ class ForecastMixin:
         return out[0]["t0"] if out else None
 
     def shared_peers(self, q):
-        """算力池共享清单 q（#581）的各消费者上一轮报的这一条 {主机: 状态 shared_lists 里的那一项}（next 这台最早何时能接下一行、fc 是不是积压推演机）：
+        """算力池共享清单 q（#581）的各消费者上一轮报的这一条 {主机: 状态 shared_lists 里的那一项}（take 这台领不领这条、fc 是不是积压推演机）：
         peers 读到的没过期、没 worker stop 的状态里在领这个池（pure.consumes：池内成员与借来认领的主机，#671）、报了 SHARED_CAP、
         shared_lists 里有这条、且不是来源已撤只等收尾（drain）的；本机取自己上一轮算的（self.shq）。
-        pure.backlog_host 按它挑积压推演机（fc_cands）；积压推演机只派给 next 不为空的那几台，按它们状态里的容量摘要（shared_room）推积压（backlog_sched）。"""
+        积压推演机只派给 take 为真的那几台，按它们状态里的容量摘要（shared_room）推积压（backlog_sched），逐行能不能放由 place 判。"""
         out = {}
         for h, st in self.peer_st.items():
             if not _P.consumes(st, q["shared"]) or _C.SHARED_CAP not in (st.get("caps") or []):
@@ -540,11 +568,13 @@ class ForecastMixin:
         out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out
 
-    def shared_backlog(self, now, shl, shq, speers, base, out, owner_extra, ends, on_dep, waits):
-        """算力池共享清单（#671 PR2）：本机的容量摘要（shared_room，self.shv，状态 shared_room）与能接各条下一行的最早时刻（backlog_next，shq 的 next），
-        本机是积压推演机的那几条再合上别的消费者上一轮报的摘要（peers 状态的 shared_room），按列表调度推还没认领的行（backlog_sched）。
+    def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits):
+        """算力池共享清单（#671 PR2）：本机的容量摘要（shared_room，self.shv，状态 shared_room）与能接各条的最早时刻（backlog_next，shq 的 next，只用来挑推演机），
+        本机是积压推演机的（按池选，pool_cands）那几条再合上别的消费者上一轮报的摘要（peers 状态的 shared_room），一次按列表调度推还没认领的行（backlog_sched）：
+        池里各条清单的积压在同一次里记账，同一台的容量只记一份。各条只派给领它的台（状态 take：本机的取 shq，别的取 peers 的）。
         shl：forecast 拼好的共享清单 {队列 key: simulate 的队列项 + ext（别处认领着的 [(项目, 任务, 预计结束)]）}；
-        base、out：开始时的快照与这一遍推演排上的（本机 plan，不含积压）；ends：这一遍的依赖预计结束（含本机推演的）；waits：写了依赖的任务（forecast 的）。
+        base、book：开始时的快照与这一遍推演排上的各行的记账行（simulate 的 book，带 excl、tag、hold、cpu；本机 plan，不含积压）；
+        ends：这一遍的依赖预计结束（含本机推演的）；waits：写了依赖的任务（forecast 的）。
         本机推演里等着积压的行（直接或隔几层 after= 共享清单还没认领的行）不算占着资源：它们要等积压跑完才排，算进去积压就要等它们，
         依赖倒过来、几遍推演越推越晚（Codex 审查 P2）。
         返回 backlog_sched 的 (排上的, 排不上的)，本机不推积压时为空。"""
@@ -554,23 +584,34 @@ class ForecastMixin:
         grow = True
         while grow:                               # 等着积压的（隔几层也算）：按 after= 往下找，直到不再多
             grow = False
-            for e in out:
+            for e in book:
                 k = (e["project"], e["name"])
                 if k not in down and any((p, n) in down for p, n, _ in waits.get((e["key"], e["name"])) or ()):
                     down.add(k)
                     grow = True
-        self.shv = view = shared_room(S, base["jobs"] + [e for e in out if (e["project"], e["name"]) not in down], now, cut)
+        self.shv = view = shared_room(S, base["jobs"] + [e for e in book if (e["project"], e["name"]) not in down], now, cut)
         views = dict({h: self.peer_st[h].get("shared_room") for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         lists = []
         for k, x in shl.items():
             v = shq[k]
-            v["next"] = backlog_next(now, x, view)
+            v["next"] = backlog_next(now, x, view) if v["take"] else None
             if not (v["fc"] and x["jobs"]):
                 continue
-            hosts = [h for h, p in speers[k].items() if h != self.host and p.get("next") is not None] + ([self.host] if v["next"] is not None else [])
+            hosts = [h for h, p in speers[k].items() if h != self.host and p.get("take")] + ([self.host] if v["take"] else [])
             run = [(y["project"], y["name"], y["t1"]) for y in base["jobs"] if (y.get("lane") or y["key"]) == k] + list(x["ext"] or ())
             lists.append(dict(x, hosts=hosts, run=run))
         return backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep) if lists else ([], {})
+
+    def pool_fc(self, queues, pol):
+        """各池的积压推演机 {池 id: 主机}（pure.backlog_host 按 pool_cands 挑，#671 PR2）：别的台取 peers 读到的状态，
+        本机拼这一轮的 shared_pools、shared_scope 与上一轮的 shared_lists（self.shq）。"""
+        pids = sorted({q["shared"] for q in queues if q.get("shared") and not q.get("drain")})
+        if not pids:
+            return {}
+        me = {"shared_pools": self.shared_pools(pol), "shared_scope": self.shared_scope(pol), "caps": list(_C.CAPS),
+              "shared_lists": list((getattr(self, "shq", None) or {}).values())}
+        sts = dict(self.peer_st, **{self.host: me})
+        return {pid: _P.backlog_host(pool_cands(sts, pid), _C.SHQ_FC_HYST_S) for pid in pids}
 
     def forecast(self, queues, reqs, limits, now, pol):
         """推演（simulate）这台主机往后怎么排，写进状态的 plan：项目看板的预计开始与完成、工作台与项目页的时间线都用它。
@@ -602,19 +643,19 @@ class ForecastMixin:
                tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
                      for gk, g in sorted(self.gsim.items())))
         speers = {q["key"]: self.shared_peers(q) for q in queues if q.get("shared")}
-        fchs = {k: _P.backlog_host(fc_cands(v), _C.SHQ_FC_HYST_S) for k, v in speers.items()}
+        fchs = self.pool_fc(queues, pol)          # 各池的积压推演机（按池选一台，池里各条清单一起推）
         cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
         throttled = bool(self.throttle(now))
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
         key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
-                # 本机推积压时另看别的消费者报的空位与截止（按分取整，#671 PR2）：只让积压推演机重推，别的成员不随它变
-                tuple((q["key"], fchs[q["key"]],
+                # 本机推积压时另看别的消费者领不领（take）与报的容量摘要（按分取整，#671 PR2）：只让积压推演机重推，别的成员不随它变
+                tuple((q["key"], fchs.get(q["shared"]),
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
                                     for c in _Q.claims(q))),
-                       tuple(sorted((h, x.get("next") is not None, room_key(self.peer_st[h].get("shared_room")))
-                                    for h, x in speers[q["key"]].items() if h != self.host)) if fchs[q["key"]] == self.host else ())
+                       tuple(sorted((h, bool(x.get("take")), room_key(self.peer_st[h].get("shared_room")))
+                                    for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(q["shared"]) == self.host else ())
                       for q in queues if q.get("shared")))
         if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
             return
@@ -641,10 +682,12 @@ class ForecastMixin:
             heads[_C.lane_key(r)] = r
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
-        shq, shl = {}, {}                         # 共享清单（#581）：各条的 next、fc；还没认领的行（不进本机 simulate，backlog_sched 推）
+        shq, shl = {}, {}                         # 共享清单（#581）：各条的 take、next、fc；还没认领的行（不进本机 simulate，backlog_sched 推）
         for q in queues:
             k = q["key"]
-            if k in held or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists:
+            # 本机是这个池的积压推演机：本机被临时指令挡住的清单照样推（别的消费者照领），只是本机不领（take 为假）
+            fck = bool(q.get("shared")) and not q.get("drain") and fchs.get(q["shared"]) == self.host
+            if (k in held and not fck) or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists:
                 continue
             cur = lanes.get(k, [])
             cl = _Q.claims(q, cur)
@@ -657,20 +700,26 @@ class ForecastMixin:
             if q.get("shared") and not q.get("drain"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
                 ext = [(q["project"], c[0], None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])))
                        for c in cl if c[3] != self.host]
-                fch = fchs[k]
-                shq[k] = {"next": None, "fc": fch == self.host, "fch": fch, "project": q["project"], "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
+                fch = fchs.get(q["shared"])
+                shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
+                          "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
                 if not (cur or pend):
                     continue
             # 这一轮没出请求的车道（正在跑的队列下一行还没轮到；共享清单全池 par 被别处占满、本机可能一行都没在跑，#581）：
             # 下一个会不会被持久的临时指令挡住（暂停、drain、只给别的项目用、到期；截止前跑不完由推演按时刻判断），同出了请求的车道（held）一个口径。
-            # 挡住的不推，共享清单这台也就不报可接积压的 next，积压推演机换到没挡住的那台
+            # 挡住的不推；共享清单这台不领（take 为假），积压推演机不派给它，本机是推演机时照样推给别的消费者
+            take = k not in held
             hit = (cur or k not in heads) and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True)
             if hit and hit[0] != "deadline":
-                pend = []
+                take = False
+                if not fck:
+                    pend = []
             if g_whole and pend:                  # 整机持续 guest_block（#333）：未开跑任务标为受阻，不再按“原处很快跑完”推演
-                guest_stuck_lanes[k] = g_whole
-                info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
-                continue
+                take = False
+                if not fck:
+                    guest_stuck_lanes[k] = g_whole
+                    info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
+                    continue
             jobs = [self.job_spec(n, h, self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
                                   self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
@@ -688,6 +737,7 @@ class ForecastMixin:
                   "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue", **({"shared": q["shared"]} if q.get("shared") else {})}
             if k in shq:                          # 共享清单：在跑的认领行在快照里照常推，还没认领的行另由积压推演机推（backlog_sched）
+                shq[k]["take"] = take and bool(pend)
                 shl[k] = dict(qe, ext=ext)
             else:
                 qs.append(qe)
@@ -721,11 +771,12 @@ class ForecastMixin:
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
             on_dep = {}
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
+            book = []                             # 这一遍排上的各行的记账行（共享清单的容量摘要从它取）
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
-                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus)
+                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book)
             if shl:                               # 共享清单的积压：本机的容量摘要取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, out, g_gpus, ends_in, on_dep, waits)
+                bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}

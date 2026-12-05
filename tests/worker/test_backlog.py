@@ -154,6 +154,30 @@ class BacklogSchedTest(UnitBase):
         self.assertIn("成组 G", stuck["q"])
         self.assertEqual(od, {"q": "g1"})
 
+    def test_nofit_cache_key_follows_job_spec(self):
+        # 交接用例 4（Codex 复审 P2）：放不下的缓存键随 job_spec 的字段自动生成，不手列。两行只差 cpu_src：写了 cpus=8 的（提示值，超过配额 4 核）
+        # 永远放不下；按历史估的 8 核 place 封顶到全停时能给的 4 核，r1 跑完就放得下。改前缓存键没有 cpu_src，第三行命中第二行的失败，一直排不上
+        got, stuck = self.sched([{"key": "q", "par": 3, "jobs": [row("r1", 60), row("r2", 60, cpus=8.0), dict(row("r3", 60, cpus=8.0), cpu_src="历史")]}],
+                                {"a": view((0, 40), (0, 40), cpu=[(0, 4.0)], cap=4.0)})
+        self.assertEqual(got, {"r1": (0, 60), "r3": (60, 120)})
+        self.assertIn("还没轮到", stuck["q"])
+        k = self.m.spec_key
+        self.assertNotEqual(k(row("r2", 60, cpus=8.0)), k(dict(row("r3", 60, cpus=8.0), cpu_src="历史")))
+        self.assertEqual(k(row("x", 60, deps=["a"], durk=len)), k(row("y", 60)))        # 身份、依赖与开跑后的时长函数不进键
+
+    def test_pool_cands(self):
+        # 积压推演机按池选（#671 PR2）：候选是读这个池全部项目的（池内成员），取它在本池各条清单（不算收尾的）里最早的 next、有没有一条报 fc；
+        # 借来只领个别项目的不当候选（它读不到别的项目的清单，推不了整个池）；成员都不在时退回领着这个池的任一台
+        caps = ["shq1", "shq2"]
+        sl = lambda *xs: [dict(zip(("pool", "next", "fc", "drain"), x)) for x in xs]
+        sts = {"m1": {"shared_pools": ["p"], "shared_scope": {"p": None}, "caps": caps, "shared_lists": sl(("p", T + 60, False, False), ("p", T + 30, False, False), ("q", T, True, False))},
+               "m2": {"shared_pools": ["p"], "shared_scope": {"p": None}, "caps": caps, "shared_lists": sl(("p", None, True, False), ("p", T, False, True))},
+               "b": {"shared_pools": ["p"], "shared_scope": {"p": ["pa"]}, "caps": caps, "shared_lists": sl(("p", T, False, False))},
+               "old": {"shared_pools": ["p"], "shared_scope": {"p": None}, "caps": [], "shared_lists": sl(("p", T, False, False))}}
+        self.assertEqual(self.m.pool_cands(sts, "p"), {"m1": (T + 30, False), "m2": (None, True)})
+        self.assertEqual(self.m.pool_cands({h: sts[h] for h in ("b", "old")}, "p"), {"b": (T, False)})
+        self.assertTrue(self.m.consumes(sts["b"], "p", "pa") and not self.m.consumes(sts["b"], "p", whole=True))
+
     def test_no_views(self):
         got, stuck = self.sched([{"key": "q", "jobs": [row("j1", 30)]}], {})
         self.assertEqual(got, {})
@@ -181,6 +205,10 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(self.m.backlog_next(T, q, view((30, 40))), T + 1800)
         self.assertIsNone(self.m.backlog_next(T, q, view((30, 20))))
         self.assertIsNone(self.m.backlog_next(T, q, view((0, 40), cut=(60, True))))     # 截止前跑不完
+        # 交接用例 2：第一行放不下不代表这台接不了这条清单，next 取各类行里最早放得下的（改前只排第一行，为 None）
+        q = {"key": "q", "project": "pa", "jobs": [row("g2", 60, ngpu=2), row("long", 120), row("j1", 30)]}
+        self.assertEqual(self.m.backlog_next(T, q, view((20, 40))), T + 1200)
+        self.assertEqual(self.m.backlog_next(T, q, view((0, 40), cut=(100, True))), T)  # 120 分钟的行截止前跑不完，30 分钟的放得下
 
 
 class EventSchedTest(UnitBase):
@@ -376,3 +404,86 @@ class BacklogForecastTest(UnitBase):
                 st = self.tick(self.w)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["n1"])
         self.assertEqual(sorted(self.plan(st).values()), [(60, 90), (60, 120)], self.plan(st))
+
+    def test_room_from_sim_accounting_rows(self):
+        # 交接用例 1（Codex 复审 P2）：容量摘要里本机还没开跑的行从 simulate 的记账行取（带 excl、tag、hold），不从展示结果拼。
+        # 本机普通清单：n0 只用 CPU、60 分钟；n1 整机独占（60–120）；n2 带有上限的 tag（120–150）；n3 是占位任务（不占资源，不报）。
+        # 共享积压的 s1 after=n0：n1 整机独占跑着时这台不接别的，s1 120 分钟才开跑（改前摘要丢了 excl，s1 在 60 分钟排进另一张卡）
+        self.solo("GPU-aaa:40960:40960,GPU-bbb:40960:40960")
+        Path(self.w.p.limits).write_text(json.dumps({"tags": {"io": 1}}))
+        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=60" % gate(self.d, "gn0"), "n1|true   # exclusive=host est_min=60",
+                                 "n2|true   # vram=10 tag=io est_min=30", "n3_hold|true   # gpus=0 after=n2"]}, "pa")
+        self.hosts.register("t", "n", "pa")
+        self.shared(["s1|true   # vram=10 est_min=30 after=n0"], par=1)
+        for _ in range(3):
+            st = self.tick(self.w)
+        self.assertEqual([j["name"] for j in self.w.running.values()], ["n0"])
+        now = self.hosts.now()
+        m = lambda t: None if t is None else round((t - now) / 60)
+        self.assertEqual(sorted([m(t1), e, g] for t1, e, g in st["shared_room"]["jobs"]),
+                         sorted([[120, "host", None], [150, None, "io"], [60, None, None]]), st["shared_room"])
+        self.assertEqual(self.plan(st)["s1"][0], 120, self.plan(st))
+
+    def test_first_row_nofit_does_not_drop_host(self):
+        # 交接用例 2（Codex 复审 P2）：这台一张卡，共享清单第一行要 2 张卡（这台放不下）、第二行要 1 张。领不领（take）与何时放得下分开：
+        # 第二行照样在这台排出时刻，第一行写放不下的原因（改前 next 只排第一行，为空，整台被排除，第二行也没有时刻）
+        self.solo()
+        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=60" % gate(self.d, "gn0")]}, "pa")
+        self.hosts.register("t", "n", "pa")
+        self.shared(["g2|true   # gpus=2 vram=10 est_min=60 after=n0", "j1|true   # vram=10 est_min=30 after=n0"], par=2)
+        for _ in range(3):
+            st = self.tick(self.w)
+        sl, = st["shared_lists"]
+        self.assertTrue(sl.get("take") and sl["fc"], sl)
+        self.assertEqual(sl["next"], round(self.hosts.now()))
+        self.assertEqual(self.plan(st), {"j1": (60, 90)}, st["plan"])
+        why, = [ln["stuck"] for ln in st["plan"]["lanes"] if ln.get("shared")]
+        self.assertIn("还没轮到（最后一次：", why)
+
+
+class PoolForecastTest(UnitBase):
+    """交接用例 3（Codex 复审 P2）：积压推演机按池选一台，池内各条共享清单在同一次推演里一起记账。
+    a 一张 40G 卡、b 一张 80G 卡；清单 ss（par=2，两行各 30G）与 sb（一行 60G），都 after= a 上只用 CPU 的 n0（60 分钟）。
+    改前按清单各选推演机：ss 选 a（两台同时能接，按 id）、sb 选 b（a 放不下 60G），a 把 ss2 排到 b、b 又把 sb1 排到自己的卡，b 上同时要 90G。"""
+
+    GPUS = {"a": "GPU-aaa:40960:40960", "b": "GPU-bbb:81920:81920"}
+
+    def setUp(self):
+        super().setUp()
+        self.ws = [self.hosts.worker(h) for h in ("a", "b")]
+        for w in self.ws:
+            Path(w.p.sched).write_text(json.dumps(POOL))
+        env = mock.patch.dict(os.environ, LABMON_GPU_APPS="")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def shared(self, name, lines, par):
+        q, = self.hosts.queues({name: ["# labmon: par=%d" % par] + lines}, "pa")
+        d = self.hosts.home / "hosts" / "pool:a100" / "shared"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+        os.makedirs(q["state"], exist_ok=True)
+
+    def tick(self, w):
+        with mock.patch.dict(os.environ, LABMON_GPUS=self.GPUS[w.host]):
+            w.peer_t, w.plan_key = 0, None
+            w.tick(w.registry(), True)
+        return json.loads(Path(w.p.status).read_text())
+
+    def test_one_forecaster_per_pool_books_capacity_once(self):
+        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=60" % gate(self.d, "gn0")]}, "pa")
+        self.hosts.register("a", "n", "pa")
+        self.shared("ss", ["ss1|true   # vram=30 est_min=60 after=n0", "ss2|true   # vram=30 est_min=60 after=n0"], par=2)
+        self.shared("sb", ["sb1|true   # vram=60 est_min=60 after=n0"], par=1)
+        for _ in range(3):
+            st = {w.host: self.tick(w) for w in self.ws}
+        self.assertEqual([j["name"] for w in self.ws for j in w.running.values()], ["n0"])
+        fcs = {h for h, s in st.items() for x in s["shared_lists"] if x["fc"]}
+        self.assertEqual(fcs, {"a"}, st)                                                # 池里只有一台推积压（两台同时能接，按 id 取 a）
+        now, t0 = self.hosts.now(), {}
+        for s in st.values():                                                           # 各台 plan 合起来（同看板合并：同名取最早）
+            for ln in s["plan"]["lanes"]:
+                for j in ln["jobs"]:
+                    if not j.get("run") and j["name"] != "n0":
+                        t0[j["name"]] = min(t0.get(j["name"], j["t0"]), j["t0"])
+        self.assertEqual(sorted(round((v - now) / 60) for v in t0.values()), [60, 60, 120], t0)   # 两张卡同一时刻最多跑两行
