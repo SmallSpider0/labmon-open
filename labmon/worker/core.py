@@ -110,7 +110,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
-        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581、#671 PR2）{队列 key: {slots 本机能接一行的空位, next 其中最早的, cut 本机的截止, fc 是不是本机推积压, fch 推积压的那台, project, pk 清单路径键}}
+        self.shq = {}                         # 共享清单的积压推演（forecast 写，#581、#671 PR2）{队列 key: {next 本机最早何时能接下一行, fc 是不是本机推积压, fch 推积压的那台, project, pk 清单路径键}}
+        self.shv = None                       # 本机给积压推演机的容量摘要（forecast.shared_room，状态 shared_room）
         self.unsettled = {}                   # 共享清单收尾时清单锁不上、还没提交的结果 {(队列 key, 任务, attempt 或 PID): {j, marks, gang, done, mins, rec}}：drain_unsettled 每轮重试
         self.reg_idle = {}                    # 空置计时与休眠态 {队列 key: {since, sig, sleep}}（#164；重启经 load_prev 找回）
         self.sleep_marks = {}                 # 休眠队列的标记快照 {队列 key: {任务名: done|failed}}（转休眠时记，list_state 零 I/O 合入）
@@ -2366,14 +2367,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
                         "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
             # 这台在消费的本池共享清单（#581）：不是这台的登记（登记在池的 shared/），不进 queues，免得看板当成落到这台的池清单去搬
-            # slots：这台能接这条清单一行的空位 [[何时, 卡序号（不用卡的为 null）]]（forecast.list_slots，#671 PR2）；next：其中最早的时刻；cut：这台的截止 [时刻, 没估时的放不放]（约定归还、续租）；
-            # fc：还没认领的行由这台合上各消费者的 slots 推进自己的 plan（全池只推一次，pure.backlog_host 据各台的 next 选，forecast.backlog_sched 推）；
+            # next：这台最早何时能接这条清单的下一行（forecast.backlog_next，经 place 判；为 null 时积压推演机不派给它，#671 PR2）；
+            # fc：还没认领的行由这台合上各消费者的容量摘要（shared_room）推进自己的 plan（全池只推一次，pure.backlog_host 据各台的 next 选，forecast.backlog_sched 推）；
             # drain：认领来源已撤（借用进入归还阶段等，#671），只等手上在跑的行收尾，不再认领、不当积压推演机
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,
-                              "empty": q.get("empty", False), "next": sq.get("next"), "slots": sq.get("slots") or [],
-                              **({"cut": sq["cut"]} if sq.get("cut") else {}),
+                              "empty": q.get("empty", False), "next": sq.get("next"),
                               "fc": bool(sq.get("fc")), **({"drain": True} if q.get("drain") else {})}
                              for q in queues if q.get("shared") for sq in [self.shq.get(q["key"]) or {}]],
+            # 这台给积压推演机的容量摘要（forecast.shared_room，#671 PR2）：各卡何时空出与显存、CPU 时间线、整机独占与 tag 要看的在跑、截止；
+            # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null
+            "shared_room": self.shv,
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（pool-mode 切共享前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，pool-mode 同样核对
             "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问

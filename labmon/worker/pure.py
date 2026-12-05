@@ -4,6 +4,7 @@
 消除“worker 不 import 本包，各一份、口径相同”的重复实现。
 """
 import hashlib
+import heapq
 import json
 import os
 import posixpath
@@ -413,9 +414,38 @@ def consumes(st, pid, project=None):
     return sc[pid] is None or project in sc[pid]
 
 
+def event_sched(now, lists, step, ev=(), end=None):
+    """“最早空出的领下一行”按离散事件推进（Graham 列表调度）的唯一实现：算力池共享清单的积压推演（forecast.backlog_sched，#671）
+    与临时实例 batch --par 的排队时刻（collect.ephemeral_plans，#684）都调它；worker 本机的推演（simulate）另按准入（admit）逐轮推，不走这里。
+    时钟从 now 起只停在事件时刻（堆里，同一时刻只停一次）：每个时刻按 lists 的顺序轮流让各条领一行（step(L, t, push) 领到返回 True），
+    直到这一时刻谁都领不到，再跳到下一个事件；push(时刻) 登记以后要再看的时刻（领到的那行跑完、依赖满足、资源空出）。
+    ev：开始时已知的事件时刻（在跑的跑完、各台空出）。lists 各项的 left 为还没排的（空了不再让它领）；都排完、没有事件或下一个超过 end 为止。"""
+    heap = [e for e in set(ev) if e is not None and e > now]
+    heapq.heapify(heap)
+
+    def push(e):
+        if e is not None and e > t:
+            heapq.heappush(heap, e)
+    t = now
+    while True:
+        moved = True
+        while moved:
+            moved = False
+            for L in lists:
+                if L["left"] and step(L, t, push):
+                    moved = True
+        if not any(L["left"] for L in lists):
+            return
+        while heap and heap[0] <= t:
+            heapq.heappop(heap)
+        if not heap or (end is not None and heap[0] > end):
+            return
+        t = heapq.heappop(heap)
+
+
 def backlog_host(cands, hyst):
-    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次；它合上各消费者的空位用 forecast.backlog_sched 推，#671）。
-    cands：{主机: (这台最早能接一行的空位或 None, 上一轮是不是它)}，各成员上一轮写在状态 shared_lists 里的 next（slots 里最早的）与 fc（本机取自己上一轮的；forecast.fc_cands 换）。取最早能起的那台，同时刻按主机 id；
+    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次；它合上各消费者的容量摘要用 forecast.backlog_sched 推，#671）。
+    cands：{主机: (这台最早能接下一行的时刻或 None, 上一轮是不是它)}，各成员上一轮写在状态 shared_lists 里的 next（forecast.backlog_next）与 fc（本机取自己上一轮的；forecast.fc_cands 换）。取最早能起的那台，同时刻按主机 id；
     现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
     各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_view）。"""
     if not cands:

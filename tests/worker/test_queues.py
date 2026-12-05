@@ -1558,7 +1558,7 @@ class SharedScaleTest(UnitBase):
         res = self.bench() if os.environ.get("LABMON_BENCH") else self.measure()
         hist = len(self.ws[0].hist)
         self.assertGreaterEqual(hist, self.HIST)
-        for r, (w, st, took, sims, names, heap) in enumerate(res):
+        for r, (w, st, took, sims, names, heap, _) in enumerate(res):
             wt = st["waiting"]
             if not w.host.startswith("b"):
                 self.assertTrue(any((x.get("pos") or {}).get("barrier") for x in wt), w.host)   # 场景里真有屏障
@@ -1569,37 +1569,42 @@ class SharedScaleTest(UnitBase):
             self.assertLess(took, 5.0, (w.host, took))          # 本机约 0.1 秒；改前同规模要好几秒（生产上近 5 分钟）
             self.assertLess(sims, 1500, w.host)                # 推演次数（含屏障的预约）有上限
             if r >= len(self.ws):                       # 第二轮：索引已建好，同类名只为这一轮的请求与清单行算，不再按整份历史逐行算（改前每轮几十万次）
-                self.assertLess(names, hist // 2, (w.host, names, hist))
+                # 积压推演机另给每条积压行按开跑时的同卡任务数取一次时长（dur_on → dur_k，同 simulate，#671 PR2）：每行常数次，不随历史长
+                fc = any(x["fc"] for x in st["shared_lists"])
+                self.assertLess(names, hist // 2 + (25 * self.LISTS * self.ROWS if fc else 0), (w.host, names, hist, fc))
         # 积压不进各台的 simulate（#671 PR2）：改前积压推演机把百余行积压放进自己的推演（屏障在每一步预约），别的成员再另推一遍（probes），
         # 同机同输入每台每轮平均 simulate 一百多到三百多次；改后只推本机在跑的与自己的车道，积压由事件堆推，平均约 3 次
         self.assertLess(sum(x[3] for x in res) / len(res), 20)
 
     def measure(self, rounds=2):
-        """各台认领、等满防饿死门槛后，每台每轮都重推（plan_key、durs_key 清掉），逐台给出 (Worker, 状态, 秒数, simulate 次数, 同类名次数, 积压事件堆操作次数)。"""
+        """各台认领、等满防饿死门槛后，每台每轮都重推（plan_key、durs_key 清掉），逐台给出 (Worker, 状态, 秒数, simulate 次数, 同类名次数, 积压事件堆操作次数, place 次数)。
+        事件堆按它所在的模块数（#671 PR2 起在 pure.event_sched，之前在 forecast），同一份用例在改前的代码上也能跑出对比数字。"""
         for _ in range(2):                              # 各台认领、互相读到对方报的积压推演机与空位
             for w in self.ws:
                 self.tick(w)
         self.hosts.advance(5 * 3600)                    # 都等了 5 小时：等满防饿死门槛，推演里每一步都有屏障
-        cnt = {"sim": 0, "bn": 0, "heap": 0}
-        real_sim, real_bn, real_hq = self.m.forecast.simulate, self.m.common.base_name, getattr(self.m.forecast, "heapq", None)
+        cnt = {"sim": 0, "bn": 0, "heap": 0, "place": 0}
+        hm = next((m for m in (self.m.pure, self.m.forecast) if getattr(m, "heapq", None)), None)   # #671 PR2 之前没有事件堆
+        real_sim, real_bn, real_pl = self.m.forecast.simulate, self.m.common.base_name, self.m.sched.place
 
         def counted(f, k):
             def g(*a, **kw):
                 cnt[k] += 1
                 return f(*a, **kw)
             return g
-        hq = real_hq and mock.patch.object(self.m.forecast, "heapq", mock.Mock(
+        real_hq = hm and hm.heapq
+        hq = contextlib.nullcontext() if hm is None else mock.patch.object(hm, "heapq", mock.Mock(
             wraps=real_hq, heappush=counted(real_hq.heappush, "heap"), heappop=counted(real_hq.heappop, "heap"), heapify=counted(real_hq.heapify, "heap")))
         out = []
         with mock.patch.object(self.m.forecast, "simulate", counted(real_sim, "sim")), mock.patch.object(self.m.common, "base_name", counted(real_bn, "bn")), \
-                (hq or contextlib.nullcontext()):
+                mock.patch.object(self.m.sched, "place", counted(real_pl, "place")), hq:
             for _ in range(rounds):
                 for w in self.ws:
                     w.plan_key = w.durs_key = None      # 每台每轮都重推、重算估时（生产上在跑任务的实测核数一变就是这样）
-                    cnt.update(sim=0, bn=0, heap=0)
+                    cnt.update(sim=0, bn=0, heap=0, place=0)
                     t0 = time.monotonic()
                     st = self.tick(w)
-                    out.append((w, st, time.monotonic() - t0, cnt["sim"], cnt["bn"], cnt["heap"]))
+                    out.append((w, st, time.monotonic() - t0, cnt["sim"], cnt["bn"], cnt["heap"], cnt["place"]))
         return out
 
 
@@ -1607,9 +1612,10 @@ class SharedScaleTest(UnitBase):
         """LABMON_BENCH=1 时打出每台每轮的平均秒数、simulate 次数与事件堆操作次数（PR 正文的改前改后数字，同机同输入）。"""
         res = self.measure(rounds=3)[len(self.ws):]
         n = len(res)
-        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d）" % (
+        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d），place %.0f 次（最多 %d）" % (
             type(self).__name__, len(self.ws), self.BORROW, self.GPUS.count(",") + 1, self.LISTS, self.ROWS,
-            sum(x[2] for x in res) / n, sum(x[3] for x in res) / n, sum(x[5] for x in res) / n, max(x[5] for x in res))
+            sum(x[2] for x in res) / n, sum(x[3] for x in res) / n, sum(x[5] for x in res) / n, max(x[5] for x in res),
+            sum(x[6] for x in res) / n, max(x[6] for x in res))
         if os.environ.get("LABMON_BENCH"):
             print("\n" + line)
         return res
@@ -1647,7 +1653,7 @@ class SharedScaleBorrowTest(SharedScaleTest):
     def test_pool_tick_scales(self):
         res = self.bench()
         rows = self.LISTS * self.ROWS
-        for w, st, took, sims, names, heap in res:
+        for w, st, took, sims, names, heap, _ in res:
             self.assertLess(took, 5.0, (w.host, took))
             # 卡多、积压按 par 排：改前（同机同输入）每台每轮 simulate 平均约 3 次（非积压推演机另推一遍 probes），改后约 2 次
             self.assertLess(sims, 10, (w.host, sims))
@@ -1657,8 +1663,8 @@ class SharedScaleBorrowTest(SharedScaleTest):
         self.assertTrue(fc)                                                          # 有人推积压
         sb = next(st for w, st, *_ in res[-len(self.ws):] if w.host == "b0")
         self.assertEqual(sorted({x["project"] for x in sb["shared_lists"]}), ["p0", "p1"])
-        cut = sb["shared_lists"][0]["cut"]
-        self.assertTrue(cut and all(u < cut[0] for x in sb["shared_lists"] for u, _ in x["slots"]))   # 借来的主机：约定归还及以后的空位作废
+        cut = sb["shared_room"]["cut"]                                               # 借来的主机：容量摘要报约定归还的截止，约定前跑不完的 place 不放
+        self.assertTrue(cut and all(x["next"] is None or x["next"] < cut[0] for x in sb["shared_lists"]))
 
 
 class SelfPoolTest(UnitBase):
