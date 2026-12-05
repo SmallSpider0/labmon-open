@@ -586,7 +586,7 @@ class ViewTest(UsersBase):
         snap = {"generated": T0, "lan": {"ok": True}, "event_kinds": {"done": "跑完"}, "sched": {"rows": []}, "future_secret": {"x": 1},
                 "pool_observed": {"x": 1}, "host_notices": {"h": ["掉线"]}, "cached": True,
                 "hosts": [{"id": "h", "status": {"running": [{"project": "q", "cmd": "python train.py"}]}}, {"id": "z"}],
-                "projects": [{"id": "p"}, {"id": "q"}], "archived": [{"id": "p"}, {"id": "q"}], "rebalance": {"p": 1, "q": 2},
+                "projects": [{"id": "p"}, {"id": "q"}], "archived": [{"id": "p"}, {"id": "q"}],
                 "colors": {"p": "#111", "q": "#222", "某人": "#333"},
                 "server": {"role": "standby", "id": "srv-main", "holder": "srv-other", "renew": T0, "until": T0, "bad": None, "home": "/h", "say": "主是 srv-other"},
                 "disk": {"root": "/data", "df": {"free": 1}, "eta": 3, "hist": [[T0, 1]], "warn_gb": 9, "at": T0, "units": 4, "pending": 1, "yield": None,
@@ -596,7 +596,7 @@ class ViewTest(UsersBase):
                                   "projects": {"p": {"b": 1, "jobs": []}, "q": {"b": 2, "jobs": [{"name": "别人的任务"}]}}},
                          "alerts": [{"key": "low"}, {"key": "soon"}, {"key": "burst:zz"}, {"key": "x"}]}}
         v = U.view(amy, snap, U.Access({"p"}, {"h"}, {"h"}))
-        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "rebalance", "regs", "occ",
+        self.assertEqual(set(v), {"generated", "lan", "event_kinds", "event_cats", "sched", "hosts", "projects", "archived", "regs", "occ",
                                   "colors", "server", "disk", "fleet", "pool", "notices", "wake", "hostcheck", "access",
                                   "ephemeral_ended"})
         self.assertEqual(len(v["hosts"]), 1)
@@ -1460,7 +1460,6 @@ class AdminIsolation479Test(UsersBase):
                 {"id": "p-alice"},
             ],
             "archived": [{"id": "p-boss"}, {"id": "p-alice"}],
-            "rebalance": {"p-boss": {"text": "ok"}, "p-alice": {"text": "secret"}},
             "colors": {"p-boss": "#111", "p-alice": "#222"},
             "regs": [
                 {"host": "pub-1", "state": "active", "queues": [
@@ -1507,9 +1506,8 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual([p["id"] for p in va["projects"]], ["p-boss", "p-legacy"])
         self.assertEqual(va["projects"][0]["compute"]["hosts"], ["pub-1"])
         self.assertEqual([a["id"] for a in va["archived"]], ["p-boss"])
-        self.assertEqual(list(va["rebalance"]), ["p-boss"])
         # #550：公共机 pub-1 上的他人项目 p-alice 保留在 colors / proj_meta / hosts / occ / regs / sched 中，
-        #       而他人私有主机 ext-a / ma-a / colab-alice 与日常防打扰边界（projects/archived/rebalance/notices/wake/disk.ours）仍严格隔离
+        #       而他人私有主机 ext-a / ma-a / colab-alice 与日常防打扰边界（projects/archived/notices/wake/disk.ours）仍严格隔离
         self.assertEqual(set(va["colors"]), {"p-boss", "p-alice"})
         self.assertIn("p-alice", va["proj_meta"])
         self.assertEqual([x["host"] for x in va["regs"]], ["pub-1"])
@@ -1526,7 +1524,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(va["pool"]["pools"][0]["queue"]["backlog"], 4)
         self.assertEqual(va["notices"], ["公共机 1 掉线"])
         self.assertEqual([w["key"] for w in va["wake"]], ["k1", "k4"])
-        dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "rebalance", "colors", "regs", "occ", "sched", "notices", "wake", "proj_meta")}, ensure_ascii=False)
+        dumped_work = json.dumps({k: va[k] for k in ("hosts", "projects", "archived", "colors", "regs", "occ", "sched", "notices", "wake", "proj_meta")}, ensure_ascii=False)
         for secret in ("ext-a", "ma-a", "colab-alice"):
             self.assertNotIn(secret, dumped_work)
 
@@ -1774,7 +1772,6 @@ class AdminIsolation479Test(UsersBase):
                 {"id": "p-bob", "title": "鲍勃语音", "owner": "bob"},
             ],
             "archived": [{"id": "p-boss"}, {"id": "p-alice"}],
-            "rebalance": {"p-boss": {"text": "ok"}, "p-alice": {"text": "alice-rebal"}},
             "colors": {"p-boss": "#111", "p-alice": "#222", "p-bob": "#333"},
             "regs": [
                 {"host": "pool-1", "queues": [
@@ -1822,7 +1819,6 @@ class AdminIsolation479Test(UsersBase):
             self.assertEqual([h["id"] for h in v["hosts"]], ["pool-1"])
             self.assertEqual([p["id"] for p in v["projects"]], ["p-boss"])
             self.assertEqual([a["id"] for a in v["archived"]], ["p-boss"])
-            self.assertEqual(list(v["rebalance"]), ["p-boss"])
             self.assertEqual(set(v["colors"]), {"p-boss", "p-alice", "p-bob"})
             self.assertEqual(v["proj_meta"]["p-alice"], {"title": "爱丽丝视觉", "person": "ALICE"})
             self.assertEqual(v["proj_meta"]["p-bob"], {"title": "鲍勃语音", "person": "BOB"})
@@ -2002,7 +1998,7 @@ worker_home = "/data/w"
                 O.health(entries, hcfg, T0, fleet_ids=set())
             snap = {
                 "generated": T0, "hosts": entries, "projects": [], "archived": [],
-                "rebalance": {}, "colors": {}, "regs": [], "occ": {}, "sched": None,
+                "colors": {}, "regs": [], "occ": {}, "sched": None,
                 "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
                 "lan": {"ok": True}, "server": {"role": "primary"},
             }

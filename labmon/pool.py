@@ -23,8 +23,8 @@ from . import workerctl as W
 from .records import tell
 from .service import log
 from .state import load_json, save_json, snapshot, state_dir
-from .worker.common import CLAIM_CAP
-from .worker.pure import POOL, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, pool_host_id, same_list
+from .worker.common import CLAIM_CAP, DOMAIN_CAP
+from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, pool_host_id, same_list
 
 POOL_DOWN_S = 10 * 60          # 池主机或借来的主机连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 
@@ -56,7 +56,7 @@ def claim_view() -> dict[str, set[str]]:
 def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bool:
     """看板口径下这台认领着的共享清单行是不是冻结（#581）：不在 live_hosts（池主机掉线或 worker 失联满 POOL_DOWN_S、已从主机清单删掉）且没标归还
     （归还的由池内各台代收，不冻结）。项目页的「冻结」与 queue retry --force 的门槛同一口径：页面标冻结的，--force 就收得回；
-    探针一轮出错、worker 刚停一会儿、主机刚出池都不算（worker 自己按读到的 peers 判，见 deps.list_state，只用于推演与挪法）。"""
+    探针一轮出错、worker 刚停一会儿、主机刚出池都不算（worker 自己按读到的 peers 判，见 deps.list_state，只用于推演）。"""
     if not hid:
         return False
     v = claim_view() if view is None else view
@@ -65,25 +65,65 @@ def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bo
 
 def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = None, *, caps=(), returning: bool = False,
                   scope=None) -> list[dict]:
-    """一台主机从哪几个算力池的共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
-    [{pool: 池 id, projects: 只领这些项目的行（排好序）或 None 不限}]。
+    """一台主机从哪几处共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
+    [{pool: 来源 id（池 id 或域 DOMAIN）, projects: 只领这些项目的行（排好序）或 None 不限}]。
     - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的共享清单，项目主人已不是池成员的除外（_member_projects）；
     - 直接借来的组内服务器（borrow 不是 swap）：与池同一个 worker_home（config.home_key，共享盘上的清单锁、current 跨主机才认得）、
       worker 报了 CLAIM_CAP（caps：上一轮状态的；旧版 worker 不下发，免得它把借用来源当成整池来领）、还没进入归还阶段（returning：borrow.json 的要还、到了约定时间）时，
       领各池里这几个项目的共享清单：regs（全局快照的登记视图，池伪主机下带 shared 的）里有共享清单、借给了它（borrow.for，不写为全部）、
       项目可用算力范围（projects.compute_scope 的 borrowed_hosts，scope(项目) 缺省现算）允许这台的。没有这样的项目不列这个池。
+    - 域（DOMAIN，#671 B4）：不是出站 Agent 主机、报了 DOMAIN_CAP 时，同一 worker_home 的域登记（regs 里 host 为 DOMAIN、home 与它相同的）里有共享清单的项目，
+      这台在项目可用算力里的（compute_scope 的 static_hosts：自用主机；借来的按上面同样的条件，在 borrowed_hosts 里、borrow.for 允许、没进归还阶段）就领。
+      池内成员与借来的主机都可能同时领域里的项目。
     借用约束（给对方留的、对方回来用、约定前跑不完的不放）照旧由 worker 的真放行守住，这里不另判。"""
     hid = str(h.get("id"))
     if CF.is_standalone(h) or h.get("member_auto"):
         return []
+    scope = scope or (lambda p: PJ.compute_scope(p))
+    borrow = PJ._is_direct_borrow(h)
+    bfor = (set(h["borrow"].get("for") or ()) or None) if borrow else None
+    out = []
     hp = CF.host_pool(hid, pool_map)
     if hp:
-        return [{"pool": hp["id"], "projects": _member_projects(hp, regs)}]
-    if not PJ._is_direct_borrow(h) or returning or CLAIM_CAP not in (caps or ()):
-        return []
-    scope = scope or (lambda p: PJ.compute_scope(p))
-    bfor = set(h["borrow"].get("for") or ()) or None
-    hk = CF.home_key(h)
+        out.append({"pool": hp["id"], "projects": _member_projects(hp, regs)})
+    elif borrow and not returning and CLAIM_CAP in (caps or ()):
+        out += _borrow_sources(hid, bfor, CF.home_key(h), pool_map, regs, scope)
+    if DOMAIN_CAP in (caps or ()) and not CF.is_agent(h) and not (borrow and returning):
+        ps = sorted(p for p in domain_projects(regs, CF.home_key(h)) if hid in (scope(p).get("static_hosts") or ())
+                    or (borrow and (bfor is None or p in bfor) and hid in (scope(p).get("borrowed_hosts") or ())))
+        if ps:
+            out.append({"pool": DOMAIN, "projects": ps})
+    return out
+
+
+def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
+    """全局快照的登记视图里，worker_home 共享域 hk（config.home_key）的域登记（hosts/domain/shared，#671 B4）有共享清单的项目。"""
+    return {str(q["project"]) for x in regs or [] if x.get("host") == DOMAIN and x.get("home")
+            and CF.home_key({"id": DOMAIN, "worker_home": x["home"]}) == hk
+            for q in x.get("queues") or [] if q.get("shared") == DOMAIN and q.get("project")}
+
+
+def domain_hosts(project: str, *, scope: dict | None = None) -> list[dict]:
+    """项目 project 在域里能用、会领它的域共享清单的在用主机（#671 B4，与 claim_sources 的域那条同一口径）：可用算力里的自用主机（static_hosts）
+    与借给它的主机（borrowed_hosts），去掉独立主机、出站 Agent 主机、组员自动接入的。queue new domain 按它们定 worker_home、经它们连上去。"""
+    sc = scope or PJ.compute_scope(project)
+    ids = set(sc.get("static_hosts") or ()) | set(sc.get("borrowed_hosts") or ())
+    return [h for h in CF.active_hosts() if str(h["id"]) in ids and not CF.is_standalone(h) and not CF.is_agent(h) and not h.get("member_auto")]
+
+
+def domain_home(project: str, *, scope: dict | None = None) -> str:
+    """项目 project 的域在哪个 worker_home（#671 B4）：domain_hosts 都在同一个共享盘上时取它；一台都没有、或分在几个共享盘上时报 ConfigError（说清楚怎么办）。"""
+    hs = domain_hosts(project, scope=scope)
+    homes = {CF.home_key(h): h["worker_home"] for h in hs}
+    if not homes:
+        raise CF.ConfigError(f"项目 {project} 的可用算力里没有共享盘上的主机（自用主机或借给它的主机），用不了域入口 {DOMAIN}：先在项目「管理 → 主机与队列 → 可用算力」勾上主机")
+    if len(homes) > 1:
+        raise CF.ConfigError(f"项目 {project} 能用的主机分在几个共享盘上（{'、'.join(sorted(homes.values()))}），域入口 {DOMAIN} 定不了是哪一个：直接登记到某一台主机")
+    return next(iter(homes.values()))
+
+
+def _borrow_sources(hid: str, bfor: set | None, hk: tuple, pool_map: dict[str, dict], regs: list[dict] | None, scope) -> list[dict]:
+    """直接借来的主机领哪几个池里的哪些项目（claim_sources 的借用那条）。"""
     out = []
     for pid, pcfg in pool_map.items():
         if CF.home_key({"id": pcfg["host_id"], "worker_home": pcfg["worker_home"]}) != hk:

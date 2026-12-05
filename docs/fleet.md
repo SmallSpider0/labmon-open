@@ -220,10 +220,10 @@ GPU 长时间没在用（没跑实验也没开保活）的服务器会被平台�
   - 切为「仅监控」：先停该台 worker 并记 `auto:monitor` 标记（运行中任务继续跑完，不再放新任务）再写 `manage = false` 撤出受管列表，保留只读监控；
   - 切回「接入调度」或「恢复拉起」：删掉 `manage` 键、清 `relaunch` 冷却并经 `workerctl.clear_stopped` 清理远端/共享盘 `stopped` 停用标记，由主服务下一轮采集按共享盘已部署 worker 自动拉起。
 - **安全护栏与归属隔离（#224、#236）**：
-  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、项目抽屉「可用算力」勾选、`adoptCard`、`reg_move` / `projects.set_compute`、`labmon host list` / `fit --list` / `worker status` 及非归属人项目的 `rebalance` 挪法建议中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
+  - **严格归属本人，不混入管理员自用/项目**：经 `config.is_other_member_auto` 统一判定，他人名下 `member_auto` 服务器绝不出现在管理员工作台总览「主机」表/KPI/时间线、侧栏、项目抽屉「可用算力」勾选、`adoptCard`、`reg_move` / `projects.set_compute`、`labmon host list` / `fit --list` / `worker status` 中；管理员仅在「组内服务器」看其状态、worker 存活与切换开关（若管理员本人恰好持有某台 `member_auto` 则照常可见可用），组员本人登录、项目与 CLI 照常可见可用；
   - **未开账号严格只读**：未开通或未无误绑定账号的组员服务器绝不自动部署 worker，也拒绝手动开启接入；
   - **不动已有实验与自开保活**：拉起时 `workerctl.worker_env` 下发 `LABMON_NO_KA=1`（不传 `KA_BIN` 与 `--shared`），worker 禁用 `ka.sh` 启停与看门狗冻结，容器内所有非 labmon GPU 进程（含已有实验与用户自开 `keep_alive` 保活）统一按 `owner = "other"` 真实扣减显存/内存/CPU 并在独占检查中避让，绝不抢卡；
-  - **借用归还 / 换人队列隔离与项目白名单硬护栏**：借用归还与换人时先清理 `hosts/<id>/queues` 中不属于当前持有人的遗留登记与旧 `sched.json`；普通账号名下的 `member_auto` 主机另带 `LABMON_RESTRICT_PROJECTS=1` 并由看板经 `sched.json` 下发 `allowed_projects`，worker 在 `registry()`、`override_hit()` 与 `offers()` 强制按白名单拦截（收到 `allowed_projects` 前 fail-closed），绝不偷跑或推荐借用方/前任遗留任务；
+  - **借用归还 / 换人队列隔离与项目白名单硬护栏**：借用归还与换人时先清理 `hosts/<id>/queues` 中不属于当前持有人的遗留登记与旧 `sched.json`；普通账号名下的 `member_auto` 主机另带 `LABMON_RESTRICT_PROJECTS=1` 并由看板经 `sched.json` 下发 `allowed_projects`，worker 在 `registry()`与 `override_hit()` 强制按白名单拦截（收到 `allowed_projects` 前 fail-closed），绝不偷跑或推荐借用方/前任遗留任务；
   - **默认仅本人可用**：仅开放给持有人本人（`users = [本人]`），不自动向他人开放、不自动进入共有型算力池（`[pools.*]` 仍只认 `[[hosts]]`）。
 
 工作台左侧“组内”一组（管理员）：
@@ -577,7 +577,7 @@ auto_recover_cool_min = 30   # 平台核对作业仍在运行/排队中时的冷
   对方有了新的 GPU 进程（连着两轮；说好不用开始时已有的不算）、或我们没有任务进程在跑时内核杀了 labmon 之外的进程，就当对方回来了：worker 立刻按普通规则（借来时对方在轻用的重新预留），状态里写 `guest.away.end`；
   看板清掉 `borrow_away`、重下不带 `away` 的指令，按 `borrow_back` 提醒一次（wait 报 `borrow_back:<主机>:<借来的时刻>:away:<作废时刻>`；正在跑的照常跑完，借用照旧到约定时间再还；我们在这台既没有任务在跑也没在排时只进记录、不推给用户，wait 照报）；要再开得在改约定里重新勾。
   借用中的探测样本带 `bw`，说好不用的时段不进 `reserve_for` 的历史。命令行 `labmon borrow <id> --until … --away`。
-- **对方用得比预留多**：worker 的规则（见 [worker.md「借来的主机给对方留余量」](worker.md#借来的主机给对方留余量)）：那张卡（内存、CPU 超出时整台）不放新任务，回到预留以内 10 分钟后恢复；持续受阻满 `GUEST_STUCK_S`（10 分钟）后纳入推演受阻与跨主机挪法建议（豁免反向冷却），若滞留上游挡住其他主机上的下游 `after=` 依赖链且集群有空位，看板经全局 `wake`（`dep_blocked:<项目>:<上游主机>:<上游任务>`）主动唤醒受影响项目的 `labmon wait`（#333）；
+- **对方用得比预留多**：worker 的规则（见 [worker.md「借来的主机给对方留余量」](worker.md#借来的主机给对方留余量)）：那张卡（内存、CPU 超出时整台）不放新任务，回到预留以内 10 分钟后恢复；持续受阻满 `GUEST_STUCK_S`（10 分钟）后纳入推演受阻，若滞留上游挡住其他主机上的下游 `after=` 依赖链且集群有空位，看板经全局 `wake`（`dep_blocked:<项目>:<上游主机>:<上游任务>`）主动唤醒受影响项目的 `labmon wait`（#333）；
   正在跑的照常跑完（停了白跑），借用照旧到约定时间按 `borrow_due` 归还，不提示提前还（#646），快撞上限时再提醒一次，要不要停由用户线下和对方商量；我们的任务真撞上容器内存上限时先被杀、重新排队。看板推送按原因类别（`gpu` / `tight` / `cpu_ram`）+ 4 小时冷却窗口去重（新借用重置）并分级处理：仅对方新启 GPU 进程/卡超显存预留、触发 `tight` 或 `owner_oom` 时高优推送用户；纯 CPU/内存波动仅在看板状态与记录展示、不向用户刷屏推送（#331）；我们在这台既没有任务在跑也没在排时 `borrow_back` 同样只进记录、不推（#646）。独占任务等对方用完才放行（不留卡、不堵别的任务），被打扰就作废重排（所有主机一样）。
 - **归还**（`borrow.finish`，不重启容器）：一条 ssh 停 worker、停掉还挂着的占位任务、清掉 `/tmp/labmon` 与这台的临时指令；
   借用期间 `/tmp/labmon` 之外新写的（worker 从借来时算起，见「本地盘」）不动，留在对方那边、我们拿不到：“跑完就还”“现在停”的确认与归还的结果里列出来，要留的先挪到共享盘；对方原有的不在这里列（续租对方的服务器时才列）。块里写 `borrow_returned`。

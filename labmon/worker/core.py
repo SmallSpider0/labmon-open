@@ -21,9 +21,8 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import sched as _S
 from . import forecast as _FC
-from . import offers as _OF
 
-class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin, _OF.OffersMixin, _M.MeasureMixin):
+class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin, _M.MeasureMixin):
     def __init__(self, host, shared=None, standalone=None):
         self.host = host
         self.standalone = (os.environ.get("LABMON_STANDALONE") == "1") if standalone is None else bool(standalone)
@@ -102,10 +101,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.peer_ends = {}                   # 别的主机 plan 里各任务的预计结束 {主机: {(项目, 任务): 时刻}}（peers 一起读）
         self.peer_todo = []                   # 别的主机还会跑的任务 [(主机, 状态已多久没更新, 状态时刻, 清单项)]（各自状态里的 todo，peers 一起读）
         self.elsewhere = {}                   # 别的主机放行、这台不动的清单任务 {队列: (主机, 任务)}（run_elsewhere）：变了才记事件
-        self.gone = set()                     # 看板说已归还的主机（returned.json，peers 一起读）：worker 不在时 offers 不把它的清单当说不准
-        self.peer_st = {}                     # 别的在用主机的状态 {主机: status.json}（没过期、没 worker stop 过的；peers 一起读，offers 用）
-        self.olists = {}                      # 别的主机上清单与 .env 的 {路径: (fsig, [(任务, 资源提示)] 或 .env 内容)}（list_of、list_env 缓存）
-        self.offer, self.offer_t = [], 0.0    # 能接别处的任务（offers，写进状态给看板汇总挪法建议）与算出它的时刻
+        self.gone = set()                     # 看板说已归还的主机（returned.json，peers 一起读）：它放行、认领着的行由别的主机代收
+        self.peer_st = {}                     # 别的在用主机的状态 {主机: status.json}（没过期、没 worker stop 过的；peers 一起读）
         self.bad_reg = set()                  # 坏了的登记文件（registry 跳过，只记一次事件）
         self.reg_cache = {}                   # 本机登记文件 {路径: (fsig, st_mtime, reg 或 Exception)}：未变时不重读 JSON
         self.shared_cache = {}                # 本池共享登记目录的同样缓存（#581）
@@ -254,7 +251,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         kinds 只看这几种（list_state 标清单暂停只看 pause、drain）。截止（续租、约定归还）不挡占位任务：它不占资源，
         续租、归还打断它也只是重开后接着等（推演里同样不挡，place 先放占位任务再看截止）。
         lasting：只看持久的挡法（截止、drain、pause、借来的主机只给别的项目用），跳过对方此刻超出预留（guest_block）：
-        推演（forecast 排除哪些队列）与 offers（几小时后接不接得了）用它，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
+        推演（forecast 排除哪些队列）用它，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
         if not kinds:
             allowed = self.allowed_projects()
             if allowed is not None and r.get("project") not in allowed:
@@ -1617,9 +1614,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return keep
 
     def shared_sources(self, pol=None):
-        """这台从哪几个算力池的共享清单逐行认领（#581、#671）：[(池 id, 只领这些项目的行或 None 不限)]。看板按 pool.claim_sources 写进 sched.json 的 claim：
-        池内成员领自己池的；同一共享盘上借来的主机领出借时说好的项目（borrow.for 与项目可用算力范围的交集）在各池里的共享清单，归还阶段起看板把它去掉。
-        独立主机不领；借来的主机只认带项目名单的来源（不放行名单之外的项目）。pol 是这一轮已读好的调度设置（write_status 传入；policy() 会重读 sched.json 并重设配额）。"""
+        """这台从哪几处共享清单逐行认领（#581、#671）：[(来源 id：池 id 或域 DOMAIN, 只领这些项目的行或 None 不限)]。看板按 pool.claim_sources 写进 sched.json 的 claim：
+        池内成员领自己池的；同一共享盘上借来的主机领出借时说好的项目（borrow.for 与项目可用算力范围的交集）在各池里的共享清单，归还阶段起看板把它去掉；
+        域（#671 B4）按项目列：这台在哪些项目的可用算力里（自用主机，或借给这个项目的），就领这些项目在域里的共享清单。
+        独立主机不领；借来的主机与域只认带项目名单的来源（不放行名单之外的项目）。pol 是这一轮已读好的调度设置（write_status 传入；policy() 会重读 sched.json 并重设配额）。"""
         pol = self.policy() if pol is None else pol
         if self.is_standalone():
             return []
@@ -1629,15 +1627,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         out = []
         for c in pol.get("claim") or []:
             pid, ps = (c or {}).get("pool"), (c or {}).get("projects")
-            if not (isinstance(pid, str) and _P.POOL_ID_RE.fullmatch(pid)):
+            if not _P.is_source(pid):
                 continue
-            if (ps is not None and not isinstance(ps, list)) or (ps is None and self.guest()):
+            if (ps is not None and not isinstance(ps, list)) or (ps is None and (self.guest() or pid == _P.DOMAIN)):
                 continue
             out.append((pid, None if ps is None else {str(p) for p in ps}))
         return out
 
     def shared_scope(self, pol=None):
-        """状态 shared_scope：{池 id: 这台会读哪些项目在这个池里的共享登记（排好序）或 None 不限}，shared_sources 与 allowed_projects 的交集，
+        """状态 shared_scope：{来源 id: 这台会读哪些项目在这个池（或域）里的共享登记（排好序）或 None 不限}，shared_sources 与 allowed_projects 的交集，
         与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（pool-migrate 与 add 到池核对、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
         pol = self.policy() if pol is None else pol
         allowed = self.allowed_projects(pol)
@@ -1651,13 +1649,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return {pid: None if ps is None else sorted(ps) for pid, ps in sorted(out.items())}
 
     def shared_pools(self, pol=None):
-        """状态 shared_pools：这台此刻按共享规矩领、收尾哪几个池的清单（认领来源，加上来源已撤、手上还有认领行在跑的池），排好序。
+        """状态 shared_pools：这台此刻按共享规矩领、收尾哪几处的清单（认领来源：池 id 或域 DOMAIN，加上来源已撤、手上还有认领行在跑的），排好序。
         别的成员（积压推演机候选、pure.consumes）、pool-migrate 与看板按它认这台是不是在领这个池。"""
         return sorted({pid for pid, _ in self.shared_sources(pol)}
                       | {j["q"]["shared"] for j in self.running.values() if (j.get("q") or {}).get("shared")})
 
     def shared_regs(self, allowed, taken):
-        """各认领来源（shared_sources）的共享登记目录（hosts/<池伪主机 id>/shared，#581）里的清单：每条带 shared 与 pool（池 id），几台逐行认领，
+        """各认领来源（shared_sources）的共享登记目录（hosts/<池伪主机 id 或 domain>/shared，#581、#671 B4）里的清单：每条带 shared 与 pool（来源 id），几台逐行认领，
         不参与“同一条清单只归一台”的比较（peer_regs），也不转休眠（几台各认各的行，空着的每轮只读标记）。taken 是本机登记已用的 key。
         来源撤了（借用进入归还阶段、改了给哪些项目用，#671）而本机手上还有这条清单的认领行在跑的，照旧带上、标 drain：
         在跑的照常核对身份、收尾，不再认领新行（shared_round），也不当积压推演机（forecast）。重启后还没接管时按上一份状态（running[].shared）
@@ -1676,7 +1674,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         left = {}
         for j in (getattr(self, "prev", None) or {}).values():
             sh, root, jobs = j.get("shared"), j.get("root"), j.get("queue")
-            if (isinstance(sh, str) and _P.POOL_ID_RE.fullmatch(sh) and root and jobs and not any(_P.same_list(q, root, jobs) for q in out)
+            if (_P.is_source(sh) and root and jobs and not any(_P.same_list(q, root, jobs) for q in out)
                     and not any(r.get("name") == j.get("name") and r.get("pid") == j.get("pid") for r in self.running.values())
                     and j.get("pid") and _C.alive(j["pid"], ("labmon-job:" + str(j.get("name")),))):
                 left.setdefault(sh, []).append((root, jobs))
@@ -1688,8 +1686,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return out
 
     def shared_dir(self, pid, keep):
-        """池 pid 的共享登记目录（hosts/<池伪主机 id>/shared）里 keep(登记) 为真、读得出的清单，每条带 shared 与 pool（池 id）。"""
-        d = os.path.join(_C.HOME, "hosts", _P.pool_host_id(pid), _P.SHARED_SUB)
+        """来源 pid（池 id 或域 DOMAIN）的共享登记目录（hosts/<入口>/shared）里 keep(登记) 为真、读得出的清单，每条带 shared 与 pool（来源 id）。"""
+        d = os.path.join(_C.HOME, "hosts", _P.source_host(pid), _P.SHARED_SUB)
         if not os.path.isdir(d):
             return []
         out = []
@@ -2341,7 +2339,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                       "block": self.guest_block(),
                       "stuck": bool(gw or gg),
                       "stuck_gpus": sorted(gg),
-                      "stuck_since": round(gs) if gs is not None else None})(*self.guest_stuck(now)) if self.guest() else None,        # 整台不放新任务的原因（guest_block）：fit 照它挡整台；stuck 给推演/挪法与看板识别持续受阻（#333）
+                      "stuck_since": round(gs) if gs is not None else None})(*self.guest_stuck(now)) if self.guest() else None,        # 整台不放新任务的原因（guest_block）：fit 照它挡整台；stuck 给推演与依赖链唤醒与看板识别持续受阻（#333）
             "util10": u10,                        # 「在用时多高」（fit 用）
             "gpu_busy": self.busy_view(now),      # 「吃满程度」（只有保活时按 0；页面上的利用率，#51）
             "disk": self.disk.brief() if self.disk else None,
@@ -2384,7 +2382,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "plan": self.plan,                    # 推演（forecast）：各队列与单元每个任务的预计开始、结束、用哪几张卡
             "todo": self.todo,                    # 还会跑的任务（list_state）：别的主机的依赖按它认谁还会跑、排在谁后面
             "dep_miss": [[p, n, int(t)] for (p, n), t in sorted(self.dep_miss.items())],   # 依赖等的、哪里都找不到的任务与起算时刻（dep_block；接管时找回，取整往前不往后）
-            "offers": self.offer,                 # 能接别的主机上哪些任务、接来后几点跑完（offers）：看板汇总成挪法建议
             # 公平份额：生效的设置、这一轮开始时各项目衰减后的 GPU 用量（卡·时）、本机在跑的（别的主机读它算进用量）
             "share": {"wait_cap_min": pol["cap"] / 60, "half_life_h": pol["hl"] / 3600, "weight": pol["w"],
                       **({"person_weight": pol["pw"]} if pol.get("pw") else {}),

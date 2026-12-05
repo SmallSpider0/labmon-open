@@ -115,11 +115,11 @@ def reg_added(reg):
 
 def reg_dirs():
     """各主机的登记目录 {主机: Paths.queues}（共享盘上同一个 HOME，含已归还的、主机清单里已没有的）：worker add 搬登记、查共用状态目录用（#95）。
-    算力池共享模式的登记目录（hosts/<池伪主机 id>/shared，#581）也算一处，键是 shared_key（"pool:a100/shared"）：同一条清单只登记在一处、状态目录唯一，与各主机目录同一口径。"""
+    共享清单的登记目录（hosts/<池伪主机 id 或 domain>/shared，#581、#671 B4）也算一处，键是 shared_key（"pool:a100/shared"、"domain/shared"）：同一条清单只登记在一处、状态目录唯一，与各主机目录同一口径。"""
     out = {os.path.basename(os.path.dirname(d)): d for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", "queues")))}
     for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
         phid = os.path.basename(os.path.dirname(d))
-        if _P.is_pool_id(phid) and os.path.isdir(d):
+        if _P.is_shared_host(phid) and os.path.isdir(d):
             out[_P.shared_key(phid)] = d
     return out
 
@@ -155,7 +155,8 @@ def queue_state_conflict(queue, host, directories):
                     same = False
             if not same:
                 sh = _P.shared_host_of(h)
-                where = "" if h == host else ("算力池 %s 的共享队列里登记的" % sh) if sh else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h)
+                where = ("" if h == host else ("域 %s 的共享清单里登记的" % sh) if sh == _P.DOMAIN else ("算力池 %s 的共享队列里登记的" % sh) if sh
+                         else (("算力池 %s 上登记的" if _P.is_pool_id(h) else "主机 %s 上登记的") % h))
                 return "状态目录 %s 已被%s %s/%s 用着：请修改清单旁 .env 中的 QUEUE_STATE" % (
                     st_norm, where, other["root"], other["jobs"])
     return None
@@ -170,7 +171,7 @@ def reg_lock(*, required=False):
 
 
 def env_path(root, jobs):
-    """一条清单的 .env 路径（清单名 .txt 换成 .env；load_queue 与 offers 比两条清单的环境共用。看板探针 probe.py 不 import 本文件，另有一份）。"""
+    """一条清单的 .env 路径（清单名 .txt 换成 .env；load_queue 用。看板探针 probe.py 不 import 本文件，另有一份）。"""
     return os.path.join(root, re.sub(r"\.txt$", ".env", jobs))
 
 
@@ -201,7 +202,7 @@ def load_queue(reg, *, read_env=True):
             "env": ev, "_env_ok": env_ok, "gpus": reg.get("gpus"),
             # 项目 id 就是登记时写的 --project（add 必写）
             "project": project, "stop": reg.get("stop") or "boundary",
-            # 算力池放过来的整条登记（#212 存池 id 字符串；兼容旧 1/True）：看板据它认出还没迁的（pool._whole_regs），cur_lock 据它加锁，offers 不叫会话挪它。
+            # 算力池放过来的整条登记（#212 存池 id 字符串；兼容旧 1/True）：看板据它认出还没迁的（pool._whole_regs），cur_lock 据它加锁。
             # 可删（#671 PR4a，2026-12-05 起不再产生：worker add 到池只写共享目录，--pool 已删）：部署后看板一轮迁完，2026-12-19 连同 pool-migrate 一起删
             "pool": reg.get("pool") if isinstance(reg.get("pool"), str) and reg.get("pool") else (_P.POOL if reg.get("pool") else None),
             "added_t": reg_added(reg),            # 登记时刻（epoch 秒）：状态里带出去，看板在同一清单登记在两台在用主机上时取晚的（collect.reg_queues）
@@ -262,7 +263,7 @@ def claimed(q, mine=()):
 
 def first_rows(rows):
     """[(任务, X)] → {任务: X}：同名的取第一条（worker 跑的是第一条：next_job 取第一个没标完的，它跑完后同名的后一条因名字已标完永远不跑；
-    job_cmd 同理）。按名字取清单行的资源提示都经它（proj_lanes、queue_durs）。"""
+    job_cmd 同理）。按名字取清单行的资源提示都经它（queue_durs）。"""
     out = {}
     for n, x in rows:
         out.setdefault(n, x)
@@ -691,7 +692,7 @@ def local_deps(queues, data_root, envs):
 
 
 def job_cmd(q, name, rows=None):
-    """清单里叫 name 的那一行的命令（按名字找清单行只在这里：接管与旁观的任务、offers 查本地依赖、fit 找清单行）：取第一条、跳过注释行，
+    """清单里叫 name 的那一行的命令（按名字找清单行只在这里：接管与旁观的任务、fit 找清单行）：取第一条、跳过注释行，
     没有为 None。rows 是已经读好的 list_jobs(q)（fit 一次调用里只读一遍），不给就现读。"""
     return next((c.strip() for n, c in (list_jobs(q) if rows is None else rows) if n == name), None)
 

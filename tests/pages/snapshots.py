@@ -348,12 +348,6 @@ def _disk() -> dict:
             "alerts": [{"key": "burst:OWNER", "msg": "共享盘：OWNER 24 小时涨了 40 GiB", "notify": True}, {"key": "over:ME", "msg": "ME 超过提醒线 100 GiB", "notify": False}]}
 
 
-# 挪法建议（rebalance.suggest 给的一项；text 由看板写好，页面原样摆）
-REBAL = {"key": "rebalance:proj-a:srv-b:srv-a/jobs/q1.txt/alpha_train_s3", "target": "srv-b", "jobs": [{"host": "srv-a", "queue": "jobs/q1.txt", "name": "alpha_train_s3"}],
-         "from": NOW + 7 * H, "to": NOW + 4 * H, "cut": [],
-         "text": "把 srv-a 上 jobs/q1.txt 的 alpha_train_s3 挪到 srv-b（这台还没有本项目同一种环境的清单：新建一条（与原清单同目录，.env 照抄原清单的，但 QUEUE_STATE 与 QUEUE_LOGS 写这条自己的；原清单没有 .env 时也新建一个，只写这两行）并 labmon worker add srv-b /data/proj-a 新清单 --project proj-a）：整批预计从 11-11 02:59 提前到 11-10 23:59（早 3.0 小时）；按 20:59 的推演"}
-
-
 # 登记的全局视图（overview._regs）：在用的取状态里的 queues，已归还的（代读的那台这轮没连上：stale）、主机清单里没有的取登记文件
 def _regs(a: dict, b: dict) -> list[dict]:
     st = lambda h: [{k: q[k] for k in ("root", "jobs", "project", "stop", "gpus", "empty", "sleeping") if k in q} for q in h["status"]["queues"]]   # noqa: E731
@@ -413,7 +407,6 @@ def overview() -> dict:
     d = {"generated": NOW, "hosts": [a, b], "colors": {"proj-a": "#7F77DD", "proj-b": "#D85A30"}, "notices": [],
             "lan": {"ok": True, "since": None, "checked": NOW}, "wake": [], "event_kinds": EVENT_KINDS, "event_cats": EVENT_CATS,
             "fleet": _fleet(a), "disk": _disk(), "occ": {"srv-a": occ_a, "srv-b": occ_b}, "regs": _regs(a, b),
-            "rebalance": {"proj-a": dict(REBAL), "proj-b": {"why": ["srv-a 上本项目 11-10 22:59 后没活，接不了：srv-b 上 jobs/b3.txt 的队尾 hold_b 是占位任务，不挪"], "from": NOW + 9 * H}},
             "sched": {"cap_min": 30.0, "hl_h": 24.0, "use_sum": 22.1, "pool_only": False, "projects": [
                 {"id": "proj-a", "person": "amy", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 1, "use": 18.9, "cards": 1.0, "queued": 2, "waiting": 2, "wait_avg": 12.5, "wait_n": 3, "focus": {"until": NOW + 6 * H, "hosts": None}, "paused": None},
                 {"id": "proj-b", "person": "amy", "pk": "5a1c0e7d9b2f", "puse": 22.1, "w": 2, "use": 3.2, "cards": 1.0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": None, "paused": {"until": None, "hosts": ["srv-a"], "by": {"srv-a": "amy"}}}]},
@@ -550,8 +543,6 @@ def overview_evil() -> dict:
                       "queues": [{"root": "/r/" + BAD, "jobs": "jobs/" + BAD, "project": "evil", "stop": "file:" + BAD, "gpus": [BAD], "added": "加" + BAD, "key": BAD}]})
     d["regs"][0]["queues"].append({"root": "/data/" + BAD, "jobs": "q/" + BAD, "project": "evil", "stop": BAD, "gpus": None, "empty": False})
     d["colors"]["evil"] = "#123456"
-    d["rebalance"]["proj-a"]["text"] = "挪" + BAD
-    d["rebalance"]["proj-b"]["why"] = ["因" + BAD]
     d["sched"]["use_sum"] += 1.0
     d["sched"]["projects"].append({"id": "evil", "person": "人" + BAD, "pk": "e" + BAD, "puse": 1.0, "pw": 2, "w": 2, "use": 1.0, "cards": 0, "queued": 1, "waiting": 1, "wait_avg": None, "wait_n": 0, "focus": {"until": None, "hosts": None}, "paused": {"until": None, "hosts": None, "by": "人" + BAD}})
     if isinstance(d.get("pool"), dict) and d["pool"].get("pools"):
@@ -705,14 +696,13 @@ def project() -> dict:
               {"id": "old_", "label": "old_*", "color": "#888780", "status": "完成", "auto": True, "done_when": None, "total": 3, "done": 3, "failed": 0, "running": 0, "queued": 0, "ratios": [], "eta_ts": None}]
     return {"schema": 2, "id": "proj-a", "title": "Alpha 实验", "generated": NOW, "refresh": 60, "interval": 120,
             "hosts": hosts, "lanes": lanes, "jobs": jobs, "groups": groups,
-            # 告警给谁看（collect.alert 的 to，#142）：失败、空转、挪法建议只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
+            # 告警给谁看（collect.alert 的 to，#142）：失败、空转、调 par 提示只给实验会话（页面上折叠）；借用约定挡住两边都要（page 给用户）
             "alerts": [{"key": "failed:alpha_probe_s9", "to": "agent", "msg": "任务被终止（退出码 137）：alpha_probe_s9（srv-a 车道 1）；要重跑请执行 labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9"},
                        {"key": "gpu_idle:srv-b:1793770000", "to": "agent", "msg": "srv-b：还有 1 个任务未完成，GPU 利用率已 15 分钟低于 5%（车道 1 等待中：等 beta_eval_s7 跑完）"},
                        {"key": "borrow_cut:b3:srv-b:1793700000", "to": "both", "msg": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "换到别的在用主机（labmon worker add）；截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它",
                         "page": "srv-b（借 OWNER） 车道 2 还有 2 个任务不会在这台放行：约定归还 11-14 09:00 前跑不完（估 330 分钟）；"
                         "截止取的是 OWNER 的租期到期，提前 1 小时，延长约定推不迟它，由实验会话换到别的在用主机"},
-                       {"key": REBAL["key"], "to": "agent", "msg": REBAL["text"]},          # collect._rebalance 出的：整句只给实验会话（#40）
                        # collect._par_hint 出的调 par 提示（#671 PR3）：只给实验会话，页面上收在折叠里
                        {"key": "par:proj-a:q1:2", "to": "agent", "msg": "srv-a 车道 1 并行窗口已占满（par=2，还有 6 行没开跑），此刻还能再放：srv-a 2 行。"
                         "要多跑就执行 labmon queue par srv-a jobs.txt 4 --project proj-a --root /data/a；按推演这 6 行约 11-11 03:00 跑完，调到 4 后约 11-11 00:30。"
@@ -722,7 +712,7 @@ def project() -> dict:
             "cpu_hourly": {"srv-a": [[NOW - k * 3600, 52.0 + k % 17] for k in range(30 * 24, 0, -1)], "srv-b": [[NOW - 3600, 14.0]]},
             "history": hist, "all_done_ts": NOW + 7 * H, "gpu_mine": {"util": 63.2, "card_s": 52200, "n": 4},
             "attempts": [{"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.1 * H, "t1": NOW - 6 * H}, {"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.3 * H, "t1": NOW - 6.2 * H}],
-            "no_work_since": None, "thresholds": {"stale_s": stale_limit(120, 5)}, "rebalance": dict(REBAL),
+            "no_work_since": None, "thresholds": {"stale_s": stale_limit(120, 5)},
             # 本项目的存储（disk.project_storage，#53）：项目根下的一级目录（「.」是根下的文件）、删掉的、近来写得多的任务
             "storage": {"roots": ["/data/share/me/proj-a"], "b": 5.7e10, "d24": 3.5e10, "d7": 4.1e10, "pending": 1, "burst": True,
                         "dirs": [{"path": "/data/share/me/proj-a/cache", "name": "cache", "b": 4.2e10, "d24": 3.3e10, "d7": 3.9e10, "n": 120, "m": NOW - 600, "t": NOW - 3000,
@@ -784,7 +774,6 @@ def project_evil() -> dict:
     d["alerts"][0]["msg"] = "告警" + BAD
     d["markers"][0]["label"] = "碑" + BAD
     d["attempts"][0]["name"] = "试" + BAD
-    d["rebalance"]["text"] = d["alerts"][3]["msg"] = "挪" + BAD
     d["storage"]["dirs"][0]["name"] = "目录" + BAD
     d["storage"]["roots"] = ["/data/share/" + BAD]
     d["storage"]["jobs"][0].update(name="写" + BAD, top=[["顶" + BAD, 6.9e9]])
@@ -883,8 +872,7 @@ def project_sparse() -> dict:
             "groups": [], "alerts": [{"key": "returned_unfinished:auto:r1/r1:srv-r:1793600000", "to": "both", "msg": "srv-r 已归还，车道 1 还有 1 个任务没跑完：把这条清单 labmon worker add 到别的在用主机（车道跟着登记走，monitor.toml 不用改）",
                                   "page": "srv-r 已归还，车道 1 还有 1 个任务没跑完：可在项目的「管理」里换到别的主机，或由实验会话登记到别的主机"}], "markers": [],
             "spans": [], "util_hourly": {}, "history": [], "all_done_ts": None, "attempts": [], "no_work_since": NOW - 86400,
-            "thresholds": {"stale_s": stale_limit(120, 5)},
-            "rebalance": {"why": ["srv-c 接不了 gamma_big：一直排不上，放不下（要的比卡的显存还大）"], "from": None}}   # 只有挪不了的原因：灰「⇄」
+            "thresholds": {"stale_s": stale_limit(120, 5)}}
 
 
 # 高并行、任务短（Issue #49，构造高并发样例）：两台主机 24 条车道，每条近 1 小时跑完几个 5–15 分钟的任务，在跑一个，
@@ -975,7 +963,7 @@ def project_deps() -> dict:
         lanes.append({**copy.deepcopy(lane0), "id": lid(i), "label": f"车道 {i % 4 + 1}", "host": host(i), "root": f"/data/me/proj-a/dp{i}", "queue": f"jobs/dp{i}.txt",
                       "total": len(mine), "done": sum(j["status"] == "done" for j in mine), "failed": 0, "unfinished": sum(j["status"] != "done" for j in mine),
                       "eta_ts": max(span[j["id"]][1] for j in mine), "fs_skew": None})
-    d.update(lanes=lanes, jobs=jobs, attempts=[], all_done_ts=span["dp_report"][1], alerts=d["alerts"][:1], rebalance=None)
+    d.update(lanes=lanes, jobs=jobs, attempts=[], all_done_ts=span["dp_report"][1], alerts=d["alerts"][:1])
     return d
 
 
@@ -1031,7 +1019,7 @@ def project_many() -> dict:
         groups.append({"id": gid(k), "label": f"{gid(k)}*", "color": MANY_COLORS[k % len(MANY_COLORS)], "status": st, "auto": True, "done_when": None,
                        "total": len(mine), "done": n("done"), "failed": n("failed"), "running": n("running"), "queued": n("queued"), "ratios": [],
                        "eta_ts": max([j.get("eta_ts") or 0 for j in mine], default=0) or None if k >= 26 else None})
-    d.update(lanes=lanes, jobs=jobs, groups=groups, attempts=[], all_done_ts=max(j.get("eta_ts") or 0 for j in jobs), alerts=d["alerts"][:1], rebalance=None)
+    d.update(lanes=lanes, jobs=jobs, groups=groups, attempts=[], all_done_ts=max(j.get("eta_ts") or 0 for j in jobs), alerts=d["alerts"][:1])
     return d
 
 

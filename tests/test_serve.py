@@ -3852,26 +3852,6 @@ class ProjectReloadTest(unittest.TestCase):
             self.assertIn("登记目录里的配置 id 改成了 renamed", buf.getvalue())
 
 
-class AlertLogTest(unittest.TestCase):
-    def test_rebalance_time_tail_not_logged(self):
-        # #25 审查非阻塞 3：挪法建议句尾的“按 HH:MM 的推演”每轮都变；服务日志判告警变没变时不看它（页面与 wait 照样显示），
-        # 免得建议一直在时每个项目每轮往 labmon.log 记一整行
-        import contextlib
-        import io
-        from unittest import mock
-        from labmon import serve as SV
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td + "/state"}):
-            d = Path(td)
-            proj = Project(register(write_config(d, d / "proj", d / "out")), interval=3600)
-            text = "把 o 上 /r/q.txt 的 a5 挪到 t（接在 /r/r.txt 后面）：整批预计从 11-10 02:00 提前到 11-09 20:00（早 6.0 小时）；按 %s 的推演"
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), mock.patch.object(proj, "_reload"):
-                for hm in ("14:02", "14:04", "14:06"):
-                    with mock.patch.object(SV.C, "collect", return_value={"alerts": [{"key": "rebalance:pa", "msg": text % hm, "page": ""}]}):
-                        proj.once()
-            self.assertEqual(buf.getvalue().count("告警 1 条"), 1, buf.getvalue())
-
-
 class ParseUntilTest(unittest.TestCase):
     def test_past_month_day(self):
         import datetime as dt

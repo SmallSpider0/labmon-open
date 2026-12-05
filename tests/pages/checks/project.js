@@ -10,22 +10,20 @@ module.exports = function register(ctx) {
     P = ctx.P = pjCtx(PJ, EVN); const h = app(P); clean(h, "项目页");
     for (const s of ["全部完成", "车道 1", "车道 2", "借 OWNER", "任务明细（12）", "alpha_*", "评估", "投稿截止", "<svg"]) has(h, s);
     has(h, "车道 2 还有 2 个任务不会在这台放行");                          // collect 的 borrow_cut 告警照常列在告警栏
-    // 告警给谁看（#142）：红框与条数只算给用户的（borrow_cut 两边都要，列给用户的那句）；失败、空转、挪法建议只给实验会话，
+    // 告警给谁看（#142）：红框与条数只算给用户的（borrow_cut 两边都要，列给用户的那句）；失败、空转、调 par 提示只给实验会话，
     // 收在红框下面默认折叠的「给实验会话的提示」里，不算告警数
     const box = h.slice(h.indexOf('<div class="alerts">'), h.indexOf("</div></div>", h.indexOf('<div class="alerts">')));
     has(box, "由实验会话换到别的在用主机", "红框里是给用户的那句（late_say）"); ok(!box.includes("labmon worker add"), "红框里不该有给会话的命令：" + box);
-    for (const s of ["alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)"), "并行窗口已占满"]) ok(!box.includes(s), "只给实验会话的进了红框：" + s);
+    for (const s of ["alpha_probe_s9", "GPU 利用率已 15 分钟", "并行窗口已占满"]) ok(!box.includes(s), "只给实验会话的进了红框：" + s);
     has(h, "⚠ 1 条告警", "告警数不算只给实验会话的");
     const ag = h.slice(h.indexOf('<details class="agal'), h.indexOf("</details>", h.indexOf('<details class="agal')));
-    has(ag, "给实验会话的提示 4 条"); ok(!/<details class="agal[^>]*\bopen\b/.test(ag), "给实验会话的提示该默认折叠");
-    for (const s of ["labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9", "GPU 利用率已 15 分钟", run(P, "esc(D.rebalance.text)"),
+    has(ag, "给实验会话的提示 3 条"); ok(!/<details class="agal[^>]*\bopen\b/.test(ag), "给实验会话的提示该默认折叠");
+    for (const s of ["labmon queue retry srv-a jobs.txt --project proj-a --job alpha_probe_s9", "GPU 利用率已 15 分钟",
                      "labmon queue par srv-a jobs.txt 4 --project proj-a --root /data/a"]) has(ag, s, "折叠里该有：" + s);   // 调 par 提示（#671 PR3）
     ok(!ag.includes("不会在这台放行"), "两边都要的不该再进折叠");
     run(P, 'SS.set("agal", true); render()'); ok(/<details class="agal[^>]*\bopen\b/.test(app(P)), "展开过的重画后照旧展开");
     run(P, 'SS.set("agal", false); render()');
-    has(h, run(P, "rebalMark(D.rebalance)"), "全部完成旁的图标");
-    ok((h.match(/⇄/g) || []).length === 1, "图标只一个");
-    has(tips(h), run(P, "esc(\"可以挪：\" + D.rebalance.text)"), "悬停写那句");
+    ok(!h.includes("⇄"), "挪法图标已删（#671 PR4b）");
   });
   t("project", "会话的 wait 断了（#141）：wait_gone 只给用户，进红框、算告警数", () => {
     const msg = "实验会话 11-10 09:00 起没在挂 labmon wait：本项目还有任务没跑完，给会话的告警（失败、依赖卡住、借到卡等）送不到它。回到负责这个项目的会话，让它重挂 labmon wait";
@@ -93,7 +91,7 @@ module.exports = function register(ctx) {
   });
   t("project", "KPI「全部完成」取快照的 all_done_ts，距里程碑的余量", () => {
     const h = app(P), end = run(P, `ts(${NOW + 7 * H})`);
-    has(h, `<div class="v">${end}${run(P, "rebalMark(D.rebalance)")}</div>`); has(h, `距投稿截止余 ${run(P, `dur(${3 * 86400 - 7 * H})`)}`);
+    has(h, `<div class="v">${end}</div>`); has(h, `距投稿截止余 ${run(P, `dur(${3 * 86400 - 7 * H})`)}`);
     has(h, "1 条车道暂停，未计入");
   });
   t("project", "任务明细（全部）：预计时长、已用 / 实际、开始与结束按 tsNear", () => {
@@ -592,7 +590,7 @@ module.exports = function register(ctx) {
   t("escape", "恶意项目快照与事件：转义", () => {
     const E = pjCtx(PJE, EVE); run(E, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()');
     const h = app(E); ok(!raw(h), "项目页没转义"); has(h, BADESC);
-    for (const s of ["题", "任务", "行", "组", "主机", "检", "盘", "道", "告警", "碑", "挪"]) has(h, s + BADESC, s);
+    for (const s of ["题", "任务", "行", "组", "主机", "检", "盘", "道", "告警", "碑"]) has(h, s + BADESC, s);
     for (const s of ["目录", "写", "顶"]) has(tips(h), s + BADESC, "本项目占用的悬停：" + s);
     const hb = run(E, 'hostBands("srv-a")'); ok(hb.iv.some(x => x.text.includes("事" + BAD)), "hostBands 的提示是纯文字，经 tip() 再转义");
     run(E, 'LS.set("tl", "all"); TL.v = null; render()'); ok(!raw(app(E)), "全部视图");
@@ -613,10 +611,7 @@ module.exports = function register(ctx) {
   t("sparse", "项目缺省快照：探针失败、已归还、缺清单、没有任务、暂时没实验", () => {
     const Q = pjCtx(PJS, {colors: {}, events: {}, occ: {}}); const h = app(Q); clean(h, "项目页");
     has(h, "已归还"); has(h, run(Q, "NO_WORK")); has(h, "探针超时"); has(h, "没跑完");
-    // 只有挪不了的原因：与「⇄ 可提前」同一个小徽章（不跟着时刻用大字），只换灰色；悬停写原因
-    has(h, `<div class="v">—${run(Q, "rebalMark(D.rebalance)")}</div>`, "全部完成旁的灰图标");
-    has(h, `<span class="badge b-mute" data-tip=`, "灰图标是徽章"); ok((h.match(/⇄/g) || []).length === 1, "图标只一个");
-    has(tips(h), run(Q, "esc(rebalTip(D.rebalance))"), "悬停写原因");
+    has(h, `<div class="v">—</div>`, "全部完成没有预计");
     const Q2 = pjCtx(PJS, {}); clean(app(Q2), "events 为空对象");
   });
   t("sparse", "车道都收起了（#117：清单都跑完一天以上，快照里一条车道、一个任务也没有，主机还在）：照常画、标暂时没实验", () => {

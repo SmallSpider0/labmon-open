@@ -97,9 +97,9 @@ function regHostBtns(x, qs, p) {
     `<div class="rn-note">把 <b>${who}</b> 在 <b>${from}</b> 上的 ${n} 条清单改到${to.length > 1 ? "哪台跑：" : ` ${tn} 跑`}</div>${pick}
     <div class="sm mut">${[run ? `${from} 上正在跑的 ${run} 个跑完再走，没跑的到 ${tn} 接着跑` : `没跑的到 ${tn} 接着跑`, gp ? `${gp} 条原来限定了 ${from} 的卡号，换过去不限` : "",
       "暂停时怎么停跟着走；实验会话会收到一条消息"].filter(Boolean).join("。")}。</div>${err()}`, go("mvgo", "换过去"), true);
-  const pool = x.state === "pool", rmText = pool ? "从算力池撤回" : "不用这台";
+  const pool = x.state === "pool", dom = x.host === DOMAIN_ID, rmText = dom ? "撤回共享清单" : pool ? "从算力池撤回" : "不用这台";
   const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, run ? `有 ${run} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!run), popIs("rrm", id), !popIs("rrm", id) ? "" :
-    `<div class="rn-note">${pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
+    `<div class="rn-note">${dom ? `把 <b>${who}</b> 的 ${n} 条同盘共享清单撤回：这块共享盘上各台不再认领其中的任务` : pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
     <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }

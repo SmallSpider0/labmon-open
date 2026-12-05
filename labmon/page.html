@@ -537,7 +537,7 @@ function kpis() {
   if (paused.length) sub += ` · <span style="color:var(--warn)">${paused.length} 条车道暂停，未计入</span>`;
   else if (holding) sub += " · 含暂停";
   out.push(`<div class="kpi" ${lt ? tip("各车道预计完成：\n" + lt + (paused.length ? "\n已暂停（不计入）：" + paused.map(l => laneName(l, D.hosts)).join("、") : "") + (holding ? "\n含暂停任务，" + (holdGuess(D.jobs) ? "没写 after= 的时长按估时猜" : "按它等的任务预计结束算") : "")) : ""}><div class="k">全部完成${busy.length > 1 ? ` · 最晚 ${esc(laneName(busy[0], D.hosts))}` : ""}</div>
-    <div class="v">${end ? ts(end) : "—"}${rebalMark(D.rebalance)}</div>${meter}<div class="s">${sub}</div></div>`);
+    <div class="v">${end ? ts(end) : "—"}</div>${meter}<div class="s">${sub}</div></div>`);
   // GPU 与显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
   const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map(g => ({...g, host: h})) : []);
   const hostColorIdx = new Map();

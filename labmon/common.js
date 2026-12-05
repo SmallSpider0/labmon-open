@@ -300,15 +300,16 @@ const canOps = () => LIVE && !!ME?.ops;
 const canWrite = pid => LIVE && !!ME?.write && (!!ME.admin || !!ME.own?.includes(pid));
 const canWeight = () => canWrite();
 const isPoolId = id => id === "pool" || String(id || "").startsWith("pool:");
+const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一台主机，谁能交、能撤按项目（canWrite）判
 const canUsePool = id => ME?.pools ? ME.pools.includes(id) || (id === "pool" && ME.pools.length === 1) : !!ME?.pool_member;
 const hostInMyPool = id => {
-  if (!id || isPoolId(id) || typeof D === "undefined") return false;
+  if (!id || isPoolId(id) || id === DOMAIN_ID || typeof D === "undefined") return false;
   const h = (D?.hosts || []).find(x => x.id === id);
   if (!h?.pool_id) return false;
   const pid = String(h.pool_id);
   return canUsePool(`pool:${pid}`) || (pid === "pool" && canUsePool("pool"));
 };
-const canUseHost = id => LIVE && (!!ME?.admin || !!ME?.hosts?.includes(id)
+const canUseHost = id => LIVE && (!!ME?.admin || id === DOMAIN_ID || !!ME?.hosts?.includes(id)
   || (isPoolId(id) && canUsePool(id)) || hostInMyPool(id));   // 共有型算力池（#212、#501）：池成员能交、能撤，也能对池内物理机撤登记/撤销单机暂停
 const OPS_NOTE = "请从内网入口操作，或为此管理员开启公网平台操作";
 const opsNote = (cls = "sm mut") => LIVE && ME?.admin && !ME.ops ? `<span class="${cls} opsn">${OPS_NOTE}</span>` : "";
@@ -629,12 +630,6 @@ function poolBadge(h, svg) {
 // 项目暂时没实验（快照的 no_work_since，collect 算）：两个页面同一个标记、同一句说明
 const NO_WORK = "暂时没实验";
 const noWorkTip = since => `${ts(since)} 起清单里没有待办，worker 上也没有本项目的任务：不占卡，往清单里加任务就接着跑。这时本项目不报主机的事（连不上、磁盘余量、空闲关机风险）`;
-// 多主机负载均衡的提示（快照的 rebalance，看板的 rebalance.suggest 算的）：建议的那句话由看板写好（与 rebalance: 告警同一句），
-// 整句是给实验会话的（rebalance: 告警），页面上只摆一个图标 rebalMark：有建议「⇄ 可提前」，只有挪不了的原因（why，不叫醒）同样的徽章换灰色「⇄」，
-// 悬停（触屏点一下）看 rebalTip。项目页放在「全部完成」的时刻旁，工作台放在项目表「预计全部跑完」旁；窄屏只留「⇄」（#40）
-const rebalTip = r => r?.text ? "可以挪：" + r.text : r?.why?.length ? "别的主机接不了本项目的任务：\n" + r.why.join("\n") : "";
-const rebalMark = r => r?.text ? ` <span class="badge b-warn" ${tip(rebalTip(r))}>⇄<span class="hide-sm"> 可提前</span></span>`
-  : r?.why?.length ? ` <span class="badge b-mute" ${tip(rebalTip(r))}>⇄</span>` : "";
 const noWorkBadge = since => since ? `<span class="badge b-mute" ${tip(noWorkTip(since))}>${NO_WORK}</span>` : "";
 // GPU 利用率（#51）：页面上的利用率文字只从 utilText 出（项目页、工作台、组内页共用）。b 是一张卡的「吃满程度」，或 utilAvg 合起来的几张卡：
 // worker 每 10 秒一个样本，只有保活时按 0 算（保活只是占着卡），{now 此刻, m10 近 10 分钟, h1 近 1 小时, cov 1 小时窗口实际覆盖的秒数（worker 刚起时不满）,

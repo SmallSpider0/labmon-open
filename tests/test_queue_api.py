@@ -680,6 +680,31 @@ class QueueOpsAndServerTest(unittest.TestCase):
         self.assertEqual(len(evs), 2)
         self.assertEqual((evs[0]["old_par"], evs[0]["par"]), (3, 2))
 
+    def test_new_queue_and_par_on_domain(self):
+        """#671 B4：queue new domain 把新清单登记到项目所在共享盘的域（worker add domain，带 --env-from 复用 .env），
+        之后 queue par domain 按 (domain, 这块盘) 找到同一条登记；项目可用算力里没有共享盘主机的拒绝（409）。"""
+        amy = self._ident("amy", "user")
+        reg_calls = []
+
+        def ok_worker(sub, hid, rest, **kw):
+            reg_calls.append((sub, hid, rest))
+            return {"rc": 0, "out": "added\n", "err": ""}
+        r = QCTL.new_queue(amy, "pa", "domain", "dom.txt", env_from="q1.txt", par=2, snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual((r["host"], r["jobs"], r["par"]), ("domain", "dom.txt", 2))
+        self.assertEqual(reg_calls, [("add", "domain", [str(self.pa_root), "dom.txt"])])
+        self.assertEqual((self.pa_root / "dom.txt").read_text(), "# labmon: par=2\n")
+        dom = next(x for x in self.snap["regs"] if x["host"] == "domain")
+        self.assertEqual((dom["home"].rstrip("/"), dom["queues"][0]["project"], dom["queues"][0].get("shared")),
+                         (str(self.work_home), "pa", "domain"))
+        r2 = QCTL.set_par(amy, "pa", "domain", "dom.txt", 3, snap=self.snap)
+        self.assertEqual((r2["host"], r2["par"]), ("domain", 3))
+        self.assertEqual((self.pa_root / "dom.txt").read_text(), "# labmon: par=3\n")
+        with mock.patch.object(PJ, "compute_scope", return_value={"static_hosts": [], "borrowed_hosts": [], "hosts": set(), "pools": [],
+                                                                   "pool_host_ids": set(), "pool_hosts": [], "restricted": True}):
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.new_queue(amy, "pa", "domain", "dom2.txt", snap=self.snap, worker_fn=ok_worker)
+        self.assertEqual(cm.exception.code, 409)
+
     def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):
         """#336：new_queue 新建空清单、--env-from 独立 QUEUE_STATE/QUEUE_LOGS、防覆盖 409 与登记失败回滚。"""
         amy = self._ident("amy", "user")

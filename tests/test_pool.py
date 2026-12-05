@@ -787,6 +787,108 @@ members = ["alice", "bob"]
         self.assertEqual(sorted(regs), ["pool:a100"])                  # h1 在用、有状态：跳过；h9 不是池，只有 shared 子目录的不认
         self.assertEqual(sorted((q["jobs"], q.get("shared")) for q in regs["pool:a100"]), [("jobs/s.txt", "a100"), ("jobs/w.txt", None)])
 
+class DomainSharedTest(Base):
+    """同盘域 domain（#671 B4）：项目可用算力里同一共享盘上的几台一起逐行领的共享清单。走真实上游：overview.collect 代读 hosts/domain/shared →
+    _regs（每块盘一项）→ _to_worker → pool.claim_sources；worker add domain 经 api.worker 定盘、带 home 代办；check_compute_target 与 domain_home 判能不能用。"""
+
+    def setUp(self):
+        super().setUp()
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+"""))
+        PJ.put_config("pa", 'id = "pa"\n', owner="boss")
+        PJ.put_config("pb", 'id = "pb"\n', owner="boss")
+
+    def collect(self, st, reg_part, now):
+        from labmon import overview as OV
+
+        def fake_fetch(h):
+            raw = ("\n" + OV.SEP + "\n").join([json.dumps(st[h["id"]]), "", "", str(int(now)), "", "", "",
+                                                  reg_part if h.get("regs") is not None else "", ""])
+            return (raw, None)
+        with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
+                mock.patch.object(LS, "decide", return_value="primary"), \
+                mock.patch.object(LS, "primary", return_value=True), \
+                mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+            return OV.collect(use_ssh=True)
+
+    def test_real_collect_domain_claims(self):
+        from labmon import overview as OV
+        import time
+        now = time.time()
+        sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
+        st = {h: make_host_entry(h, gpus=2, busy_gpus=0, share=sh, t=now)["status"] for h in ("h1", "h2", "h3", "solo")}
+        for h in ("h1", "h2", "h3"):
+            st[h]["caps"] = ["shq1", "shq2", "dom1"]
+        st["solo"]["caps"] = ["shq1", "shq2"]                                        # 旧版 worker：没报 dom1，不领域
+        reg_part = f"{OV.REG} domain/shared pa.json {int(now)}\n" + json.dumps({"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa"}) + "\n"
+        snap = self.collect(st, reg_part, now)
+        dom = [r for r in snap["regs"] if r["host"] == "domain"]
+        self.assertEqual([(r["state"], r["home"], [(q["jobs"], q.get("shared")) for q in r["queues"]]) for r in dom],
+                         [("pool", "/data/lab/labmon", [("jobs/s.txt", "domain")])])
+        self.assertEqual(dom[0]["label"], CF.DOMAIN_LABEL)
+        sc = PJ.compute_scope("pa")
+        self.assertTrue({"h3"} <= set(sc["static_hosts"]), sc)
+        hosts = {str(h["id"]): h for h in CF.user_hosts()}
+        _, for_host = OV._to_worker([], now, {}, snap, pool_map=CF.pools())
+        claims = {hid: for_host(h)["sched.json"].get("claim") for hid, h in hosts.items()}
+        want_dom = {hid: ({"pool": "domain", "projects": ["pa"]} if hid in sc["static_hosts"] else None) for hid in ("h1", "h2", "h3")}
+        self.assertEqual(claims["h3"], [want_dom["h3"]])                           # 池外自用机：只领域
+        for hid in ("h1", "h2"):                                                     # 池内成员：领自己的池，可用算力含它时另领域
+            self.assertEqual(claims[hid], [{"pool": "a100", "projects": None}] + ([want_dom[hid]] if want_dom[hid] else []))
+        self.assertIsNone(claims["solo"])
+        self.assertEqual(P.domain_home("pa"), "/data/lab/labmon")
+        self.assertIsNone(PJ.check_compute_target("pa", "domain"))
+
+    def test_reg_cmd_reads_domain_dir_in_shell(self):
+        import subprocess
+        from labmon import overview as OV
+        home = self.d / "wh"
+        (home / "hosts" / "domain" / "shared").mkdir(parents=True)
+        (home / "hosts" / "domain" / "shared" / "d.json").write_text(json.dumps({"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa"}))
+        cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
+        regs = OV._parse_regs(subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(q["jobs"], q.get("shared")) for q in regs["domain"]], [("jobs/d.txt", "domain")])
+
+    def test_domain_home_needs_one_shared_disk(self):
+        txt = (self.d / "hosts.toml").read_text().replace('id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/lab"\nworker_home = "/data/lab/labmon"',
+                                                         'id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/other"\nworker_home = "/data/other/labmon"')
+        (self.d / "hosts.toml").write_text(txt)
+        with self.assertRaises(CF.ConfigError) as cm:
+            P.domain_home("pa")
+        self.assertIn("几个共享盘", str(cm.exception))
+        self.assertIn("几个共享盘", PJ.check_compute_target("pa", "domain") or "")
+        with mock.patch.object(LS, "need", return_value=None):
+            PJ.set_compute("pa", ["h3"], "boss")
+            self.assertEqual(P.domain_home("pa"), "/data/other/labmon")
+            PJ.set_compute("pa", ["pool:a100"], "boss")                                # 只勾了池：池内各台按池领，域里没有它能用的自用主机
+        self.assertIn("没有共享盘上的主机", PJ.check_compute_target("pa", "domain") or "")
+
+    def test_worker_add_domain_goes_to_project_disk(self):
+        calls = []
+
+        def fake_run_out(sub, hid, args, gpus=None, home=None, **kw):
+            calls.append((sub, hid, args, home))
+            return 0, "已登记"
+        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None):
+            res = A.worker("add", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            res = A.worker("status", "domain", [])
+        self.assertEqual(calls, [("add", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon"),
+                                 ("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
+        self.assertNotEqual(res["rc"], 0)
+        cands = W.via_candidates("domain", "/data/lab/labmon")
+        self.assertTrue({c["id"] for c in cands} <= {"h1", "h2", "h3", "solo"} and cands, cands)
+        with self.assertRaises(CF.ConfigError):
+            W.via_candidates("domain", None)
+
+
 class PoolInfraTest(Base):
     def test_locate_and_worker_rm(self):
         """池里的清单只登记在池入口（共享队列，#671 PR4a）：pool.locate 只在池入口的登记里找（含命名池），找不到落回池入口；普通主机登记不被误认。"""

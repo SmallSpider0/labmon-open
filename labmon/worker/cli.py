@@ -387,8 +387,9 @@ def _gone_hosts():
 
 
 def unready(h, pid, project):
-    """主机 h 手上这个项目的行收尾时会不会按整条的办法不加锁改 current（#581、#671；pool-migrate 与 add 到池共用）：返回原因，不会的为 None。
-    状态里没报 caps shq1（旧版 worker），或没报会读这个项目在池 pid 里的共享登记（pure.consumes：独立、不领这个池、已不在这个池，或借来只领别的项目）都算不会。"""
+    """主机 h 手上这个项目的行收尾时会不会按整条的办法不加锁改 current（#581、#671；pool-migrate 与 add 到共享清单入口共用）：返回原因，不会的为 None。
+    状态里没报 caps shq1（旧版 worker），或没报会读这个项目在来源 pid（池或域）里的共享登记（pure.consumes：独立、不领这个池、已不在这个池、
+    这个项目的可用算力里没有它，或借来只领别的项目）都算不会。"""
     try:
         st = json.loads(_C.read(os.path.join(_C.HOME, "hosts", h, "status.json"), "{}") or "{}")
     except ValueError:
@@ -397,7 +398,7 @@ def unready(h, pid, project):
     if _C.SHARED_CAP not in (st.get("caps") or []):
         return "worker 还没升级（状态里没有 %s）" % _C.SHARED_CAP
     if not _P.consumes(st, pid, project):
-        return "不会读这条共享清单（独立、不领这个池、已不在这个池，或只领这个池里别的项目）"
+        return "不会读这条共享清单（独立、不领这个池或域、已不在这个池、这个项目的可用算力里没有它，或只领别的项目）"
     return None
 
 
@@ -542,11 +543,12 @@ def main(argv=None):
                 print(str(e), file=sys.stderr)
                 return 2
         # 核对项目、查状态目录、登记与搬走，整段经同一把登记锁。
-        with _Q.reg_lock(required=bool(a.expect_project) or _P.is_pool_id(a.host)):
+        shared = _P.is_shared_host(a.host)       # 登记到共享清单入口（算力池或域 domain，#671 B4）：写进 hosts/<入口>/shared，几台逐行认领
+        with _Q.reg_lock(required=bool(a.expect_project) or shared):
             dirs = _Q.reg_dirs()
             # 登记到池的：池的共享登记目录（#581）与池待放目录（p.queues）都算这个池自己的，rm、重登记就地改。
             # 可删（#671 PR4a）：池待放目录只剩迁移前留下的整条登记，2026-12-19 迁移代码删掉时这里只留共享目录
-            own = [p.queues] + ([dirs[_P.shared_key(a.host)]] if _P.is_pool_id(a.host) and _P.shared_key(a.host) in dirs else [])
+            own = [p.queues] + ([dirs[_P.shared_key(a.host)]] if shared and _P.shared_key(a.host) in dirs else [])
             old_regs = [x for d in own for x in _Q.matching_regs(d, root, a.args[1], by_file=a.cmd == "rm")]
             if a.expect_project:
                 matches = list(old_regs)
@@ -584,7 +586,7 @@ def main(argv=None):
             if not os.path.exists(os.path.join(root, a.args[1])):
                 print("清单不存在：%s/%s" % (root, a.args[1]), file=sys.stderr)
                 return 2
-            if _P.is_pool_id(a.host):
+            if shared:
                 bad = _Q.pool_refuse(os.path.join(root, a.args[1]), a.stop, a.gpus)
                 if bad:
                     print(bad, file=sys.stderr)
@@ -594,7 +596,7 @@ def main(argv=None):
                 print("主机 %s 是借来的，只给 %s 用（这条队列的项目是 %s）" % (a.host, "、".join(guest["target"].split(",")), a.project), file=sys.stderr)
                 return 2
             # 池只用共享队列（#671 PR4a）：登记写进 hosts/<池>/shared，池内各台逐行认领；池待放目录里旧的整条登记一并删掉（old 里非共享目录的）
-            qd = os.path.join(_C.HOME, "hosts", a.host, _P.SHARED_SUB) if _P.is_pool_id(a.host) else p.queues
+            qd = os.path.join(_C.HOME, "hosts", a.host, _P.SHARED_SUB) if shared else p.queues
             os.makedirs(qd, exist_ok=True)
             f = next((x for x in old if os.path.dirname(x) == qd), os.path.join(qd, _Q.qslug(root, a.args[1]) + ".json"))
             if a.expect_project and not old and os.path.lexists(f):
@@ -615,17 +617,17 @@ def main(argv=None):
             if conflict:
                 print(conflict, file=sys.stderr)
                 return 2
-            if _P.is_pool_id(a.host):
-                # 在跑的行要由池内（或借来领这个池的）能按共享规矩收尾的主机跑：别的主机收尾时不加锁改 current，会和认领的行打架（#671 PR4a）
+            if shared:
+                # 在跑的行要由领这个池（或域）这个项目、能按共享规矩收尾的主机跑：别的主机收尾时不加锁改 current，会和认领的行打架（#671 PR4a）
                 gone = _gone_hosts()
                 try:
                     hs = sorted({c[3] for c in _Q.read_current(st, strict=True) if c[3]} - gone)
                 except OSError as e:
                     print("清单的状态目录读不了（%s）：在跑的行在哪几台说不准，先不登记到池" % e, file=sys.stderr)
                     return 2
-                bad = [(h, why) for h in hs for why in [unready(h, _P.pool_id_of(a.host), a.project)] if why]
+                bad = [(h, why) for h in hs for why in [unready(h, _P.source_of(a.host), a.project)] if why]
                 if bad:
-                    print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记到池"
+                    print("这条清单还有行在跑，跑它的主机不能按共享规矩收尾（%s）：等这几行跑完，或先 labmon queue kill，再登记成共享清单"
                           % "；".join("主机 %s %s" % hw for hw in bad), file=sys.stderr)
                     return 2
             for x in old:

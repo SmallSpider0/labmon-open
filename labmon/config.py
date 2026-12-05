@@ -27,12 +27,13 @@ from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, norm_path, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
 PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
 PORT = 8765                    # 看板服务的缺省端口（labmon serve / service install --port）
 POOL_LABEL = "算力池"
+DOMAIN_LABEL = "同盘共享清单"   # 域 domain（#671 B4）在登记视图、项目页上的名字：同一共享盘上这个项目能用的几台一起逐行领
 PLATFORM_KINDS = ("scm", "other", "none")          # 主机平台分类：SCM 集群平台 / 外部平台租用 / 自有机器
 SHARE_MODES = ("pool", "borrow", "private")        # 主机共享分类：可入算力池 / 仅手动借用 / 仅自用
 SSH_KEY_MODES = ("managed", "system")              # 主机 SSH 密钥模式：看板托管专用密钥 / 宿主机默认密钥
@@ -539,7 +540,7 @@ def is_other_private_host(h: dict | None, who=None) -> bool:
 
 def is_admin_private_host(h: dict) -> bool:
     """判断主机 h 是否属于管理员可使用的个人主机（机主为管理员，或已显式共享给某管理员账号的个人独立主机），
-    供历史无主项目（owner=None）前后台采集、compute_scope 与 rebalance 权限对齐（#479/#481）。"""
+    供历史无主项目（owner=None）前后台采集、compute_scope 与下游依赖链提醒（depchain）权限对齐（#479/#481）。"""
     if not h or not is_personal_host(h):
         return False
     accts = [x for x in [host_owner(h), *host_shared_users(h)] if x]
@@ -744,9 +745,9 @@ def user_hosts() -> list[dict]:
         return []
     d = _read_toml(hf)
     hosts = [dict(h) for h in d.get("hosts", [])]
-    if any(is_pool_id(str(h.get("id"))) for h in hosts):
-        bad = next(str(h.get("id")) for h in hosts if is_pool_id(str(h.get("id"))))
-        raise ConfigError(f"{hf} 的 [[hosts]] 不能叫 {bad}：它是算力池的保留 id")
+    if any(is_shared_host(str(h.get("id"))) for h in hosts):
+        bad = next(str(h.get("id")) for h in hosts if is_shared_host(str(h.get("id"))))
+        raise ConfigError(f"{hf} 的 [[hosts]] 不能叫 {bad}：它是共享清单入口（算力池或域）的保留 id")
     for h in hosts:
         check_legacy_pool(hf, h)
         if h.get("borrow_until"):
@@ -1254,7 +1255,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
 # 页面保存这个池时去掉这一行（save_pool）。到期后从 POOL_KEYS 删掉，还写着的按“不认识”报错。
 POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "shared")
 POOL_AGENT_WHY = "出站 Agent 主机不在共享盘上逐行认领，不能入池（按独立主机使用）"   # 池只用共享队列（#671 PR4a）：config.pools 报错与池编辑页候选主机共用
-POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove"})
+POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
 
@@ -1504,6 +1505,8 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 池 id 不合法：须字母开头，仅含字母、数字、_ 或 -，最多 32 位")
         if pid in taken_ids:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 与已有主机或组内服务器 {pid} 重名")
+        if pid == DOMAIN:
+            raise ConfigError(f"{hf} 的 [pools.{pid}] 不能叫 {DOMAIN}：它是域共享清单的保留名")
         if not isinstance(sec, dict):
             raise ConfigError(f"{hf} 的 [pools.{pid}] 要是一节表")
         bad = sorted(set(sec) - set(POOL_KEYS))
@@ -1578,6 +1581,12 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     return out
 
 
+def is_entry(hid) -> bool:
+    """命令行与接口里写的 host 是不是共享清单入口而不是某一台主机（唯一实现，#671 B4）：算力池 pool、pool:<id>（写错的 pool:… 也算，由 resolve_pool 报错）
+    或域 domain。路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按主机鉴权，池按成员（resolve_pool），域按项目可用算力（pool.domain_home）。"""
+    return isinstance(hid, str) and (is_shared_host(hid) or hid.startswith(POOL_PREFIX))
+
+
 def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who=None) -> dict | None:
     """将命令行/接口中的池入口（pool 或 pool:<id>）解析为共有池配置 dict；非池入口返回 None。
     全配置仅 1 个池时，默认入口 pool 自动指向该池；多池且未配 [pools.pool] 时报错提示显式写 pool:<id>。
@@ -1618,7 +1627,7 @@ def expand_pool_hosts(host_ids: list[str], *, who=None) -> list[str]:
     seen: set[str] = set()
     for raw in host_ids:
         hid = str(raw)
-        if is_pool_id(hid) or hid.startswith(POOL_PREFIX):
+        if is_entry(hid):
             pcfg = resolve_pool(hid, who=who)
             if pcfg is None:
                 if hid not in seen:
@@ -1729,7 +1738,7 @@ def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
         if "id" not in h:
             raise ConfigError("[[hosts]] 缺 id")
         hid = str(h["id"])
-        if is_pool_id(hid) or hid.startswith(POOL_PREFIX):
+        if is_entry(hid):
             raise ConfigError(
                 f"monitor.toml 的 [[hosts]] 不能写算力池入口 {hid}："
                 "共有算力池由看板统一管理，无需写进 [[hosts]]（删除该段后重推即可，队列直接用 labmon queue new / worker add 提交到算力池）"
@@ -2428,7 +2437,8 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
     """项目配置换一组队列（collect.reg_queues 按 worker 登记拼的），返回新配置、不改原来的：队列用到、项目里还没有的主机
     从用户级主机清单取（同 _resolve_hosts，他人 member_auto 按项目主人降级为已归还态，#244），已在的主机不动；队列在已归还的主机上、项目里又没有能代读它的在用主机时，
     也从清单里补一台（_reader 的规则）；队列补全同 load（主机换了，代读的主机跟着重算）。用户级主机清单里也没有的主机，它的队列丢掉。
-    算力池里的登记（host 为 POOL，#24）：补一台合成主机 {id: pool, pool: true}（不探测），代读它的在用主机项目里没有时补进来、标 reader_only。
+    算力池里的登记（host 为 POOL，#24）：补一台合成主机 {id: pool, pool: true}（不探测），代读它的在用主机项目里没有时补进来、标 reader_only；
+    域 domain 的共享清单（#671 B4）同样补一台 {id: domain, pool: true}，worker_home 取登记所在的盘（collect.reg_queues 带的 reg_home）。
     scope_hosts 非 None 时（#417）：按项目级可用算力范围（projects.compute_scope）唯一收口——范围内主机按 scope_hosts 顺序补全并前置，
     不在范围内但仍有队列或仍在跑跨机任务（extra_hosts）的主机保留并标 out_of_scope=True（仅代读的标 reader_only=True），无队列的历史僵尸主机直接丢弃。"""
     eff_owner = _project_owner(cfg.get("id"), owner)
@@ -2463,13 +2473,19 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
             pm = pools()
         except ConfigError:
             pm = {}
-    for phid in list(dict.fromkeys(q["host"] for q in queues if is_pool_id(q.get("host")) and q["host"] not in ids)):
-        p = next((x for x in pm.values() if x["host_id"] == phid), None)
-        home = p["worker_home"] if p else pool_home(phid)
-        if not home:
-            continue
-        lbl = p["label"] if p else (POOL_LABEL if phid == POOL else phid)
-        hosts.append(_norm_host({"id": phid, "label": lbl, "pool": True, "pool_id": p["id"] if p else pool_id_of(phid), "worker_home": home}))
+    for phid in list(dict.fromkeys(q["host"] for q in queues if is_shared_host(q.get("host")) and q["host"] not in ids)):
+        if phid == DOMAIN:
+            home = next((q["reg_home"] for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), None)
+            if not home:
+                continue
+            hosts.append(_norm_host({"id": DOMAIN, "label": DOMAIN_LABEL, "pool": True, "pool_id": DOMAIN, "worker_home": home}))
+        else:
+            p = next((x for x in pm.values() if x["host_id"] == phid), None)
+            home = p["worker_home"] if p else pool_home(phid)
+            if not home:
+                continue
+            lbl = p["label"] if p else (POOL_LABEL if phid == POOL else phid)
+            hosts.append(_norm_host({"id": phid, "label": lbl, "pool": True, "pool_id": p["id"] if p else pool_id_of(phid), "worker_home": home}))
         ids.add(phid)
         if _reader({"host": phid}, hosts) is None and (r := home_host(home, [h for h in more() if not h["returned"]])):
             hosts.append(dict(r, reader_only=True))   # 不是本项目的主机，只替池代读：不进项目快照（collect._hosts）

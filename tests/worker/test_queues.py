@@ -697,7 +697,7 @@ class SharedClaimTest(UnitBase):
         st = self.tick(self.w)
         self.assertEqual(sorted((j["name"], j["attempt"]) for j in self.w.running.values()), [("j1", 1), ("j2", 1)])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j1 t a1", "j2 t a1"])
-        self.assertEqual(st["caps"], ["shq1", "shq2"])
+        self.assertEqual(st["caps"], ["shq1", "shq2", "dom1"])
         self.assertEqual(st["queues"], [])                                           # 不进 queues：共享清单另列在 shared_lists
         self.assertEqual([(x["jobs"], x["pool"], x["par"]) for x in st["shared_lists"]], [("jobs/q.txt", "a100", 2)])
         so = self.tick(self.o)
@@ -710,6 +710,36 @@ class SharedClaimTest(UnitBase):
         self.assertTrue(Path(q["state"], "j1.done").exists())
         self.tick(self.o)                                                            # 腾出一格：o 认领下一行
         self.assertEqual([(j["name"], j["attempt"]) for j in self.o.running.values()], [("j3", 1)])
+        self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j2 t a1", "j3 o a1"])
+
+    def test_domain_list_claimed_across_hosts(self):
+        # 同盘域（#671 B4）：登记在 hosts/domain/shared 的共享清单，sched.json 的 claim 写了 domain 且列着这个项目的各台逐行认领，par 是几台合计；
+        # 不是池成员也领（sched.json 没有 pool），claim 里没有 domain、或 domain 只列别的项目的不领
+        q, = self.hosts.queues({"s": ["# labmon: par=2", "j1|true   # gpus=0", "j2|sleep 30   # gpus=0", "j3|sleep 30   # gpus=0"]}, "pa")
+        d = self.hosts.home / "hosts" / "domain" / "shared"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+        os.makedirs(q["state"], exist_ok=True)
+        x = self.hosts.worker("x")
+        for w, claim in ((self.w, [{"pool": "domain", "projects": ["pa"]}]), (self.o, [{"pool": "domain", "projects": ["pa"]}]),
+                         (x, [{"pool": "domain", "projects": ["pb"]}])):
+            Path(w.p.sched).write_text(json.dumps({"claim": claim}))
+        st = self.tick(self.w)
+        self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["j1", "j2"])
+        self.assertEqual(st["shared_pools"], ["domain"])
+        self.assertEqual([(x_["jobs"], x_["pool"], x_["par"]) for x_ in st["shared_lists"]], [("jobs/q.txt", "domain", 2)])
+        self.assertEqual(st["queues"], [])
+        self.assertTrue(self.m.consumes(st, "domain", "pa"))
+        self.assertFalse(self.m.consumes(st, "a100"))
+        sx = self.tick(x)                                                             # 只领域里 pb 的：不碰 pa 的清单
+        self.assertEqual((x.running, sx["shared_lists"]), ({}, []))
+        self.tick(self.o)
+        self.assertEqual(self.o.running, {})                                         # 几台合计 par=2 已满
+        k1 = next(k for k, j in self.w.running.items() if j["name"] == "j1")
+        self.wait_gone(self.w.running[k1]["pid"])
+        self.w.finish(k1)
+        self.tick(self.o)
+        self.assertEqual([j["name"] for j in self.o.running.values()], ["j3"])
         self.assertEqual(sorted(l.split()[0] + " " + " ".join(l.split()[2:]) for l in self.cur(q)), ["j2 t a1", "j3 o a1"])
 
     def test_rest_claimed_elsewhere_not_blocked(self):
@@ -1305,23 +1335,9 @@ class SharedBacklogTest(UnitBase):
         self.assertEqual((st["shared_lists"][0]["fc"], so["shared_lists"][0]["fc"]), (False, True))
         self.assertEqual(sorted(n for n, j in self.plan_rows(so).items() if not j.get("run")), ["j3", "j4", "j5"])
 
-    def test_outside_host_gets_no_shared_offers(self):
-        # 共享清单的行不再出挪法（#671）：池外主机 x 不从积压推演机或认领着长任务的主机那里拿共享清单的候选行；
-        # 借来的主机要领，由看板写进 claim 逐行认领（tests/worker/test_borrow_claim.py）
-        q = self.shared(["j1|sleep 30   # gpus=0 est_min=200", "j2|sleep 30   # gpus=0 est_min=40", "j3|sleep 30   # gpus=0 est_min=40"], par=2)
-        self.both()
-        st, so = self.rounds(fc="t")
-        self.assertTrue(st["shared_lists"][0]["fc"])
-        x = self.hosts.worker("x")
-        x.peer_t = 0
-        sx = self.tick(x)
-        self.assertFalse([j for o in sx.get("offers") or [] for j in o.get("jobs") or [] if j.get("root") == q["root"]])
-        for h, s in (("t", st), ("o", so)):
-            self.assertEqual(x.proj_lanes(h, s["todo"], s["plan"], {}), [])
-
     def test_verify_rows_not_offered_nor_block_batch_end(self):
-        # 待核验的行（.verify）：依赖照样按还会跑认（todo 列着），但推演不排它（项目方重试前不会跑）。独立审计 N3：以前 proj_lanes 在推演里找不到它，
-        # 整条车道判成“不知何时跑完”，池外主机对整个项目都出不了挪法建议；它还会进候选，挪时剪源被拒（409）
+        # 待核验的行（.verify）：依赖照样按还会跑认（todo 列着），但推演不排它（项目方重试前不会跑）。独立审计 N3：以前推演里找不到它，
+        # 整条车道判成“不知何时跑完”
         q = self.shared(["j1|sleep 30   # gpus=0 est_min=200", "j2|sleep 30   # gpus=0 est_min=40", "jv|sleep 30   # gpus=0 est_min=40",
                          "j3|sleep 30   # gpus=0 est_min=40", "j4|sleep 30   # gpus=0 est_min=40"], par=2)
         Path(q["state"], "jv.verify").write_text(json.dumps({"attempt": 1, "host": "o", "why": "进程已不在"}))
@@ -1450,18 +1466,6 @@ class SharedBacklogTest(UnitBase):
         why = " ".join(str(w.get("why")) for w in st["waiting"])
         self.assertNotIn("找不到", why)
         self.assertEqual([e for e in self.events() if "找不到" in (e.get("msg") or "")], [])
-        self.assertEqual(self.w.proj_lanes("t", st["todo"], st["plan"], {}), [])   # 共享清单不出挪法（#671）
-
-    def test_shared_lists_never_offered(self):
-        # 共享清单（#581）的行由各消费者逐行认领，去处在开跑时由真放行定：同池成员、池外主机都不拿它出挪法（#671 起池外也不出，
-        # 以前池外主机接没认领的行，借来的主机领了又被建议挪回池里，来回挪）
-        q = self.shared(self.rows(), par=2)
-        st, so = self.both()
-        run = {(q["root"], "jobs/q.txt"): {"j1", "j2"}}
-        x = self.hosts.worker("x")
-        for w in (self.w, x):
-            self.assertEqual(w.proj_lanes("o", so["todo"], so["plan"], run), [])
-            self.assertEqual(w.proj_lanes("t", st["todo"], st["plan"], {}), [])
 
 
 class SharedScaleTest(UnitBase):
@@ -1603,12 +1607,11 @@ class SharedScaleTest(UnitBase):
         return res
 
     def test_forecast_budget_cuts_refinements(self):
-        # 兜底：一轮推演超了时间预算（FORECAST_BUDGET_S），主推演做完一遍就停，不再做依赖收敛的后几遍与 offers（沿用上一次的），状态照写
+        # 兜底：一轮推演超了时间预算（FORECAST_BUDGET_S），主推演做完一遍就停，不再做依赖收敛的后几遍与调 par 提示，状态照写
         for w in self.ws:
             self.tick(w)
         w = self.ws[1]
         w.plan_key = None
-        w.offer, w.offer_t = [{"keep": 1}], time.time()
         who = []
         real = self.m.forecast.simulate
 
@@ -1618,8 +1621,6 @@ class SharedScaleTest(UnitBase):
         with mock.patch.object(self.m.common, "FORECAST_BUDGET_S", -1), mock.patch.object(self.m.forecast, "simulate", sim):
             st = self.tick(w)
         self.assertEqual(who.count("forecast"), 1)                                   # 有依赖时本要推好几遍；共享清单的积压不另跑 simulate（#671）
-        self.assertNotIn("try_move", who)
-        self.assertEqual(w.offer, [{"keep": 1}])
         self.assertTrue(st["plan"]["lanes"])
         self.assertIn("over", st["plan"])                                            # 看得出这份没算完
         self.assertIn("超过预算", Path(w.p.dir, "worker.log").read_text())
@@ -2376,16 +2377,6 @@ class ParallelListTest(UnitBase):
             self.assertNotIn(("k|b", "b"), self.w.stagers)
         finally:
             gate.set()
-
-    def test_move_rest_keeps_running_end(self):
-        # Codex 审 #159 第二轮：并行清单里先开跑的长任务比后面的行晚跑完：挪走队尾后原处剩下的仍要等它（rest 取在跑与剩下的行里最晚的）
-        now, H = time.time(), 3600
-        h = {"ngpu": 1, "gang": None, "needs": []}
-        ln = {"host": "o", "root": "/r", "queue": "q.txt", "project": "pa", "run": now + 10 * H, "end": now + 10 * H, "state": "ok", "unread": False,
-              "pend": [("B", h, now + H, now + 2 * H), ("C", h, now + 2 * H, now + 3 * H)]}
-        out, _ = self.w.move_cands([ln], now, {})
-        self.assertEqual(out[0]["name"], "C")
-        self.assertEqual(out[0]["rest"], round(now + 10 * H))
 
     def test_gate_for_gpu_rows(self):
         # 要卡的行：已有行在跑时，刚加过一行就等 PAR_STEP_S；过了间隔看卡吃满没有（local_cards），吃满了不加

@@ -83,7 +83,7 @@ class BorrowClaimTest(UnitBase):
         sb = self.tick(self.b)
         self.assertEqual(self.names(self.b), ["a4"])                                    # 提了 par：借来的主机领下一行
         self.assertEqual(self.cur(qa), ["a1 t a1", "a2 t a1", "a3 t a1", "a4 b a1"])
-        self.assertFalse(any(j["host"].startswith("pool:") for o in sb.get("offers") or [] for j in o.get("jobs") or []))   # 不再出“池 → 借来主机”的挪法
+        self.assertNotIn("offers", sb)                                                  # 挪法已删（#671 PR4b）
         release(self.d)
 
     def test_deadline_borrow_blocks_rows_that_cannot_finish(self):
@@ -189,7 +189,7 @@ class BorrowClaimTest(UnitBase):
         self.tick(self.b)                         # b 真 worker 的状态：shared_pools 有 a100，shared_scope 只有 pa
         res = self.migrate()
         self.assertEqual(res["moved"], [])
-        self.assertIn("只领这个池里别的项目", res["skipped"][0]["why"])
+        self.assertIn("只领别的项目", res["skipped"][0]["why"])
         self.assertTrue(f.exists())
         self.lend(["pa", "pb"])
         self.tick(self.b)
@@ -252,26 +252,6 @@ class BorrowClaimTest(UnitBase):
         (j2,) = b2.running.values()
         self.assertEqual((j2["name"], j2["pid"], j2["attempt"], j2.get("fenced")), ("j1", j["pid"], 1, True))
         self.assertEqual(j2["killing"]["by"], "隔离")
-        release(self.d)
-
-    def test_whole_list_verify_rows_not_offered(self):
-        # 审查 P2：共享清单切回整条后 .verify 标记还在，list_state 照样列在 todo 的 verify 里、推演不排；proj_lanes 不把它们算进 pend，
-        # 否则有正常在跑任务的整条清单被判成说不出何时跑完（unknown），同项目的挪法都出不来
-        g = gate(self.d)
-        q, = self.hosts.queues({"w": ["j1|%s   # gpus=0" % g, "jv|true   # gpus=0", "j2|true   # gpus=0"]}, "pa")
-        d = self.hosts.home / "hosts" / "t" / "queues"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
-        os.makedirs(q["state"], exist_ok=True)
-        Path(q["state"], "jv.verify").write_text(json.dumps({"attempt": 1, "host": "o", "why": "进程已不在"}))
-        st = self.tick(self.w)
-        self.assertEqual(self.names(self.w), ["j1"])
-        ln, = [ln for ln in st["todo"] if ln["queue"] == "jobs/q.txt"]
-        self.assertIn("jv", ln["jobs"])
-        self.assertEqual(ln.get("verify"), ["jv"])
-        lane, = self.w.proj_lanes("t", st["todo"], st["plan"], {(q["root"], "jobs/q.txt"): {"j1"}})
-        self.assertEqual([p[0] for p in lane["pend"]], ["j2"])
-        self.assertNotEqual(lane["state"], "unknown")
         release(self.d)
 
 
