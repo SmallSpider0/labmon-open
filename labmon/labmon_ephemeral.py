@@ -3239,10 +3239,22 @@ def launch_check(args: Dict[str, Any]) -> Dict[str, Any]:
     log = args.get("log")
     if log:
         log = os.path.abspath(os.path.expanduser(str(log)))
-        res = _read_log_chunk(log, args.get("inode"), int(args.get("offset") or 0), max_bytes=ATTACH_LOG_PENDING_MAX * 16)
-        if res is not None:
-            out["inode"], out["offset"] = list(res[0]), res[1]
-            out["online"] = ONLINE_MARK.encode("ascii") in res[2]
+        mark = ONLINE_MARK.encode("ascii")
+        # 新内容按块流式扫一遍找标记（不截头：标记之后写了再多也认得出），块与块、两次核对之间各留标记长度减一的重叠
+        start = int(args.get("offset") or 0)
+        opened = _log_open(log, args.get("inode"), max(0, start - len(mark) + 1) if args.get("inode") else start)
+        if opened is not None:
+            fh, cur, pos, _reset, _skip = opened
+            out["inode"], out["offset"] = list(cur), pos
+            if fh is not None:
+                with fh:
+                    carry = b""
+                    for blk in _log_blocks(fh):
+                        if mark in carry + blk:
+                            out["online"] = True
+                            break
+                        carry = (carry + blk)[1 - len(mark):]
+                    out["offset"] = fh.tell()
         if args.get("tail"):
             res = _read_log_chunk(log, tail_bytes=LAUNCH_TAIL_BYTES)
             out["tail"] = res[2].decode("utf-8", "replace") if res is not None else ""

@@ -36,7 +36,6 @@ DEFAULT_KEEPALIVE_S = 300.0     # Colab 约 20 分钟判空闲，5 分钟一次�
 MIN_KEEPALIVE_S = 60.0          # 下限：不许高频刷 exec
 KEEPALIVE_MAX_FAILS = 3
 STOP_TIMEOUT_S = 60.0
-_OWN_VALUED = ("--colab-bin", "--colab-config", "-s", "--session", "--client", "--log", "--wait", "--cwd")
 
 Sleep = Callable[[float], None]
 
@@ -62,8 +61,25 @@ def add_colab_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("-s", "--session", "--server", dest="server", default=None, help="透传给 `colab exec/stop -s <SESSION>`（多实例会话隔离）")
 
 
+def launch_parser() -> argparse.ArgumentParser:
+    """launch 自己的参数（子命令之前的那段）的唯一定义。"""
+    ap = argparse.ArgumentParser(
+        prog="labmon colab launch",
+        usage="labmon colab launch [选项] {run,batch,attach} <labmon_ephemeral 参数> | labmon colab launch [选项] -- <命令>",
+        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；子命令之后的参数原样交给远端 labmon_ephemeral.py",
+    )
+    add_colab_args(ap)
+    ap.add_argument("--client", default=None, help="用远端已有的 labmon_ephemeral.py（缺省把本机这份写到远端 {}/）".format(LE.LAUNCH_DIR))
+    ap.add_argument("--log", default=None, help="远端启动日志路径（缺省 {}/<host-id>-<时刻>.log，容器本地盘）".format(LE.LAUNCH_DIR))
+    ap.add_argument("--cwd", default=None, help="远端工作目录（缺省 kernel 的当前目录）")
+    ap.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, help="最多等多少秒确认上线（默认 180）")
+    return ap
+
+
 def split_launch_argv(argv: List[str]) -> Tuple[List[str], Optional[str], List[str]]:
-    """launch 自己的参数 | 远端子命令（run/batch/attach，裸启动为 None）| 交给远端的其余参数。"""
+    """launch 自己的参数 | 远端子命令（run/batch/attach，裸启动为 None）| 交给远端的其余参数。
+    哪些选项要吃掉下一个值直接从 launch_parser() 读（含 --session、--server 等别名），不另列一份。"""
+    valued = {o for act in launch_parser()._actions if act.nargs != 0 for o in act.option_strings}
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -71,7 +87,7 @@ def split_launch_argv(argv: List[str]) -> Tuple[List[str], Optional[str], List[s
             return argv[:i], None, argv[i + 1:]
         if tok in LAUNCH_SUBS:
             return argv[:i], tok, argv[i + 1:]
-        i += 2 if tok in _OWN_VALUED else 1
+        i += 2 if tok in valued else 1
     return argv, None, []
 
 
@@ -115,16 +131,7 @@ def _remote_env(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, str]], Optio
 def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sleep = time.sleep) -> int:
     """`labmon colab launch`。退出码：0 已上线（裸启动：已拉起）；2 参数不对；3 远端起不来、没上线或连不上远端。"""
     own, sub, rest = split_launch_argv(list(argv))
-    ap = argparse.ArgumentParser(
-        prog="labmon colab launch",
-        usage="labmon colab launch [选项] {run,batch,attach} <labmon_ephemeral 参数> | labmon colab launch [选项] -- <命令>",
-        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；子命令之后的参数原样交给远端 labmon_ephemeral.py",
-    )
-    add_colab_args(ap)
-    ap.add_argument("--client", default=None, help="用远端已有的 labmon_ephemeral.py（缺省把本机这份写到远端 {}/）".format(LE.LAUNCH_DIR))
-    ap.add_argument("--log", default=None, help="远端启动日志路径（缺省 {}/<host-id>-<时刻>.log，容器本地盘）".format(LE.LAUNCH_DIR))
-    ap.add_argument("--cwd", default=None, help="远端工作目录（缺省 kernel 的当前目录）")
-    ap.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, help="最多等多少秒确认上线（默认 180）")
+    ap = launch_parser()
     a = ap.parse_args(own)
     run = CR._default_runner if runner is None else runner
     bare = sub is None

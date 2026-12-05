@@ -102,6 +102,31 @@ class TestRemoteEntries(unittest.TestCase):
             self.assertIn("远端没有 labmon 客户端", bad["error"])
 
 
+    def test_online_mark_survives_big_log_and_split_between_checks(self):
+        """审查 P2：标记之后又写了超过 1 MiB 也认得出（不截头丢标记）；标记恰好被两次核对切开也认得出。"""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "l.log"
+            mark = LE.ONLINE_MARK.encode("ascii")
+            log.write_bytes(b"start\n" + b"[labmon-ephemeral] " + mark + b" ok\n" + b"x" * (3 * 1024 * 1024) + b"\n")
+            run = _kernel([])
+            c = CR.exec_remote(run, "colab", "launch_check", {"pid": os.getpid(), "log": str(log), "tail": True})
+            self.assertTrue(c["online"])
+            self.assertLessEqual(len(c["tail"]), LE.LAUNCH_TAIL_BYTES + 200)
+            log.write_bytes(b"a" * 70000 + mark[:5])
+            c1 = CR.exec_remote(run, "colab", "launch_check", {"pid": os.getpid(), "log": str(log)})
+            self.assertFalse(c1["online"])
+            with open(log, "ab") as fh:
+                fh.write(mark[5:] + b" ok\n")
+            c2 = CR.exec_remote(run, "colab", "launch_check", {"pid": os.getpid(), "log": str(log), "inode": c1["inode"], "offset": c1["offset"]})
+            self.assertTrue(c2["online"])
+
+    def test_split_matches_parser_for_every_valued_option(self):
+        """审查 P2：launch 自己的每个带值选项（含 --server、--session 别名）后面的值都不会被当成远端子命令。"""
+        for opt in ("-s", "--session", "--server", "--colab-config", "--colab-bin", "--client", "--log", "--cwd", "--wait"):
+            self.assertEqual(CL.split_launch_argv([opt, "run", "run", "--project", "p"]), ([opt, "run"], "run", ["--project", "p"]), opt)
+        self.assertEqual(CL.split_launch_argv(["--server=run", "batch", "x"]), (["--server=run"], "batch", ["x"]))
+
+
 class LaunchBoardBase(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
