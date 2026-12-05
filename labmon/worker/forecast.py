@@ -265,18 +265,20 @@ def dur_on(r, S, cs):
     return d
 
 
-ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle")   # shared_room 的 jobs 每行的各项（顺序即下标）
+ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
 
 
-def shared_room(S, done, now, cut=None):
+def shared_room(S, done, now, cut=None, wait=None):
     """这台给算力池共享清单积压推演的容量快照（#671 PR2；写进状态 shared_room）：准入核心 place 要读的快照字段原样报，
     本机 plan 的记账行逐行报、不合并，积压推演机拼回快照（_RoomHost）后交给 place 判，和本机 simulate 在同一时刻看到的是同一份。
     只从本机这一轮的推演里取，不另推。S 是 sim_snapshot 换过的快照（推演口径：卡的上限已扣 labmon 之外的与给对方留的），
-    done 是本机 plan 的记账行（快照 jobs 的形状：开始时在跑的加 simulate 的 book；不含积压与等着积压的）：
+    done 是本机 plan 的记账行（快照 jobs 的形状：开始时在跑的加 simulate 的 book；不含积压），一行不少；
+    wait {(项目, 任务): [[项目, 任务]…]}：本机 plan 里直接或隔几层 after= 积压的行在等哪几条积压（ForecastMixin.shared_backlog 算）：
     - cards [[卡序号, 显存上限 MB, 空闲 MB, 标记]]：标记 m 是 MPS 卡，o 不放（owner：停不了的保活或对方持续超出预留，k 另标是停不了的保活），
       u 外部占卡暂停放行（unacct），x 有外部活跃占卡（unacct_info：允许共用卡时不暂停放行，整机独占照样当对方在用）；
     - ng、cap、cpu：卡数、CPU 记账上限、labmon 全停时还能给的核（cpu_room；读不到配额为 null）；mem [room, margin, limit]（读不到为 null）；tags、os、cut（截止 [时刻, 没估时的放不放]）；
-    - jobs：还没跑完的各行，每行按 ROOM_JOB 的顺序（卡按序号，显存与卡一一对应，MB；idle 是 common.idle_job 认的不占资源的监督进程）。
+    - jobs：还没跑完的各行，每行按 ROOM_JOB 的顺序（卡按序号，显存与卡一一对应，MB；idle 是 common.idle_job 认的不占资源的监督进程；
+      wait 是这一行在等的积压 [[项目, 任务]…]，积压推演只在放这几条时不算它占着，见 _RoomHost.at）。
       占位任务不占显存、内存、核的不报（place 只看占位任务的这几项）。数值原样报、不取整：place 按它们比大小，取整会在边界上改判。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
     owner, unacct, busy = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ())
@@ -289,7 +291,8 @@ def shared_room(S, done, now, cut=None):
         if (y.get("t1") is not None and y["t1"] <= now) or (y.get("hold") and not any(vr) and not y.get("ram") and not y.get("cpu")):
             continue
         jobs.append([y.get("t0"), y.get("t1"), y["name"], [idx[u] for u in g], vr, y.get("ram") or 0.0, y.get("cpu") or 0.0,
-                     _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0])
+                     _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0,
+                     (wait or {}).get((y.get("project"), y["name"])) or []])
     return {"cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
@@ -319,23 +322,31 @@ class _RoomHost:
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
                   "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方", "kept": False,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
-        self.own = []
+        self.own, self.waiters = [], {}      # waiters {(项目, 积压任务): (在等它的本机行下标…)}
         for n, r in enumerate(v.get("jobs") or ()):
             y = dict(zip(ROOM_JOB, r))
             gs = ["c%d" % i for i in y["gpus"]]
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=None, gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use={"cores": 0.0} if y["idle"] else {}, cards=0.0))
+            for p, w in y.get("wait") or ():
+                self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
         self.jobs, self.ver, self.memo, self.why, self.firm = [], 0, {}, None, True
 
     def times(self):
         """本机 plan 的各行何时跑完：积压推演的事件（这台此后只在这些时刻腾出资源）。"""
         return [y["t1"] for y in self.own if y["t1"] is not None]
 
-    def at(self, t, end=None):
-        """t 起跑、end 前跑完（None 为不知道何时跑完）的一行眼里的快照：与这段时间有重叠的行都当在跑的（本机 plan 的与积压已排上的）。
-        本机 plan 里还没开跑、在 end 之前开跑的行同样占着（同 Slurm 回填：插空的不能挡住已排的行开跑）。"""
-        S = self.S
-        S["jobs"] = [y for y in self.own + self.jobs if (y["t1"] is None or y["t1"] > t) and (end is None or y["t0"] is None or y["t0"] < end)]
+    def skip(self, x):
+        """放积压行 x 时不算占用的本机 plan 行（下标）：它们（直接或隔几层 after=）在等 x，本来就要 x 跑完才开跑；
+        算进去就成了依赖反馈，几遍推演越推越晚（Codex 审查 P2）。对别的积压行它们照常占着（第四次复盘）。"""
+        return self.waiters.get((x.get("project"), x.get("name")), ())
+
+    def at(self, t, end=None, x=None):
+        """t 起跑、end 前跑完（None 为不知道何时跑完）的一行（积压行 x）眼里的快照：与这段时间有重叠的行都当在跑的（本机 plan 的与积压已排上的），
+        在等 x 的本机行除外（skip）。本机 plan 里还没开跑、在 end 之前开跑的行同样占着（同 Slurm 回填：插空的不能挡住已排的行开跑）。"""
+        S, sk = self.S, set(self.skip(x)) if x is not None else ()
+        S["jobs"] = [y for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
+                     if (y["t1"] is None or y["t1"] > t) and (end is None or y["t0"] is None or y["t0"] < end)]
         S["holds"], S["gholds"] = {}, {}     # 留卡与屏障回填不推（docs/worker.md「积压推演不建模的约束」）
         return S
 
@@ -346,7 +357,7 @@ class _RoomHost:
         e = end if end is not None else None if x["dur"] is None else t + x["dur"] * 60
         self.firm = True
         while True:
-            S = self.at(t, e)
+            S = self.at(t, e, x)
             cs, why, _ = _S.place(x, S, t)
             if cs is None:
                 self.why = why
@@ -404,17 +415,19 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
 
     def fit(s, x, t, k, end=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按台的先后（主机 id）问，只问领这条清单的台（hosts）；
-        放不下的同一类行（spec_key 为 k）到那台下一次腾出资源之前不再问。占位任务同样走这里：没有台领就不排出时刻。返回 (台, 快照, 卡, 预计结束) 或 None。"""
+        放不下的同一类行（spec_key 为 k，且那台不算占用的本机行 skip 相同）到那台下一次腾出资源之前不再问。占位任务同样走这里：没有台领就不排出时刻。
+        返回 (台, 快照, 卡, 预计结束) 或 None。"""
         for h in s["hosts"]:
             V = H[h]
-            m = V.memo.get(k)
+            mk = (k, V.skip(x))
+            m = V.memo.get(mk)
             if m and m[0] == V.ver and t < m[1]:
                 continue
             got = V.place(x, t, end)
             if got is not None:
                 return (V,) + got
             if V.firm:
-                V.memo[k] = (V.ver, V.until(t))
+                V.memo[mk] = (V.ver, V.until(t))
             s["why"] = V.why
         return None
 
@@ -570,21 +583,26 @@ class ForecastMixin:
         shl：forecast 拼好的共享清单 {队列 key: simulate 的队列项 + ext（别处认领着的 [(项目, 任务, 预计结束)]）}；
         base、book：开始时的快照与这一遍推演排上的各行的记账行（simulate 的 book，带 excl、tag、hold、cpu；本机 plan，不含积压）；
         ends：这一遍的依赖预计结束（含本机推演的）；waits：写了依赖的任务（forecast 的）。
-        本机推演里等着积压的行（直接或隔几层 after= 共享清单还没认领的行）不算占着资源：它们要等积压跑完才排，算进去积压就要等它们，
-        依赖倒过来、几遍推演越推越晚（Codex 审查 P2）。
+        本机推演里等着积压的行（直接或隔几层 after= 共享清单还没认领的行，中间隔着别的积压也算）照常报进快照，另标它在等哪几条积压（shared_room 的 wait）：
+        积压推演只在放这几条时不算它占着（_RoomHost.at），不然它要等积压跑完才排、积压又要等它，依赖倒过来、几遍推演越推越晚（Codex 审查 P2）；
+        对别的积压它照常占着资源，不让后面的积压把它的卡再用一遍（第四次复盘）。
         返回 backlog_sched 的 (排上的, 排不上的)，本机不推积压时为空。"""
         cut = self.cutoff()
         S = sim_snapshot(base, cut, owner_extra=owner_extra)
-        down = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
+        blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
+        up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(dict(x, project=q["project"]))} for q in shl.values() for x in q["jobs"]}
+        up.update({(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book})
+        wait = {k: ds & blog for k, ds in up.items()}
         grow = True
-        while grow:                               # 等着积压的（隔几层也算）：按 after= 往下找，直到不再多
+        while grow:                               # 在等哪几条积压（隔几层也算）：按 after= 往上找，直到不再多
             grow = False
-            for e in book:
-                k = (e["project"], e["name"])
-                if k not in down and any((p, n) in down for p, n, _ in waits.get((e["key"], e["name"])) or ()):
-                    down.add(k)
+            for k, ds in up.items():
+                more = set().union(*(wait.get(d, ()) for d in ds)) - wait[k]
+                if more:
+                    wait[k] |= more
                     grow = True
-        self.shv = view = shared_room(S, base["jobs"] + [e for e in book if (e["project"], e["name"]) not in down], now, cut)
+        wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
+        self.shv = view = shared_room(S, base["jobs"] + list(book), now, cut, wait)
         views = dict({h: self.peer_st[h].get("shared_room") for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         lists = []
         for k, x in shl.items():
