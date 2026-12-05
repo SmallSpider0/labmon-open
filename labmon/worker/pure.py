@@ -414,10 +414,10 @@ def consumes(st, pid, project=None):
 
 
 def backlog_host(cands, hyst):
-    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次）。cands：{主机: (这条清单下一行最早何时能起或 None, 上一轮是不是它)}，
-    各成员上一轮写在状态 shared_lists 里的 next 与 fc（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
+    """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次；它合上各消费者的空位用 forecast.backlog_sched 推，#671）。
+    cands：{主机: (这台最早能接一行的空位或 None, 上一轮是不是它)}，各成员上一轮写在状态 shared_lists 里的 next（slots 里最早的）与 fc（本机取自己上一轮的；forecast.fc_cands 换）。取最早能起的那台，同时刻按主机 id；
     现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
-    各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_plans）。"""
+    各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_view）。"""
     if not cands:
         return None
     have = {h: n for h, (n, _) in cands.items() if n is not None}
