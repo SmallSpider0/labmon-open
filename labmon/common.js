@@ -488,19 +488,27 @@ if (LIVE && ME) {
 /* ---------- 悬停提示（两个页面同一套外壳）：#tip 元素、显示与收起、鼠标与触屏的绑定；页面只在 tipBind 里给自己的悬停（曲线十字线、嵌着的另一页） ---------- */
 const TIP = document.getElementById("tip") || document.body.appendChild(Object.assign(document.createElement("div"), {id: "tip"}));
 const TIPS = {el: null, t: 0, hover: null, hide: null, avoid: null, txt: null, w: 0, h: 0, raf: 0, ev: null};     // el：正显示提示的元素（重画后它不在页面上了就收起）；t：flashTip 的定时器；avoid：避让矩形回调；txt/w/h：同文本宽高缓存防 60Hz 布局抖动（#519）
+// 提示能放的竖向范围（本页视口坐标）：窄屏项目页的 iframe 跟内容一样高（#660），它的视口就是整页内容，按外层窗口里露出来的那段算
+function tipBand() {
+  try {
+    const f = window.frameElement;
+    if (f && parent !== window) { const r = f.getBoundingClientRect(); return [Math.max(0, -r.top), Math.max(0, Math.min(innerHeight, parent.innerHeight - r.top))]; }
+  } catch (e) {}
+  return [0, innerHeight];
+}
 function placeTip(e, text) {
   const same = TIP.style.display === "block" && TIPS.txt === text && TIPS.w > 0 && TIPS.h > 0;
   if (!same) {
     TIP.textContent = text; TIP.style.display = "block";
     TIPS.txt = text; TIPS.w = TIP.offsetWidth; TIPS.h = TIP.offsetHeight;
   }
-  const w = TIPS.w, hgt = TIPS.h, vw = innerWidth, vh = innerHeight, pad = 4, dx = 12, dy = 14;
+  const [vt, vh] = tipBand(), w = TIPS.w, hgt = TIPS.h, vw = innerWidth, pad = 4, dx = 12, dy = 14;
   const cx = x => Math.max(pad, Math.min(Math.max(pad, vw - w - pad), x));
-  const cy = y => Math.max(pad, Math.min(Math.max(pad, vh - hgt - pad), y));
+  const cy = y => Math.max(vt + pad, Math.min(Math.max(vt + pad, vh - hgt - pad), y));
   const av = TIPS.avoid?.(e, TIPS.el);
   if (!av?.length) {
     TIP.style.left = cx(e.clientX + dx) + "px";
-    TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
+    TIP.style.top = cy(e.clientY + dy + hgt > vh - pad && e.clientY - hgt - 10 >= vt + pad ? e.clientY - hgt - 10 : e.clientY + dy) + "px";
     return;
   }
   const cands = [
@@ -512,7 +520,7 @@ function placeTip(e, text) {
   let best = null, bestS = Infinity;
   for (let i = 0; i < cands.length; i++) {
     const [rx, ry] = cands[i], x = cx(rx), y = cy(ry);
-    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, pad - ry) + Math.max(0, ry + hgt - (vh - pad));
+    const ov = Math.max(0, pad - rx) + Math.max(0, rx + w - (vw - pad)) + Math.max(0, vt + pad - ry) + Math.max(0, ry + hgt - (vh - pad));
     let hit = 0;
     for (const b of av) {
       const ox = Math.max(0, Math.min(x + w, b.x1) - Math.max(x, b.x0));
