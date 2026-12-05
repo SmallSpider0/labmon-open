@@ -397,6 +397,14 @@ def pool_backlog(ln, run=False):
     return bool(ln.get("shared")) and not run
 
 
+def consumes(st, pid):
+    """一台 worker 的状态 st 里报的是不是在逐行认领算力池 pid 的共享清单（#581、#671，唯一判定）：状态 shared_pools 列着它。
+    池内成员与借来认领这个池的主机都算；worker 的积压推演机候选、pool-mode 核对、看板池卡与共享车道都按它认。"""
+    if pid in (st.get("shared_pools") or ()):
+        return True
+    return st.get("shared_pool") == pid          # 兼容：2026-12-04 以前的 worker 只报一个 shared_pool；全部 worker 按新代码重拉起后不再产生，2026-12-18 可删
+
+
 def backlog_host(cands, hyst):
     """算力池共享清单（#581）由哪台把还没认领的行推演进自己的 plan（积压推演机，全池只推一次）。cands：{主机: (这条清单下一行最早何时能起或 None, 上一轮是不是它)}，
     各成员上一轮写在状态 shared_lists 里的 next 与 fc（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
