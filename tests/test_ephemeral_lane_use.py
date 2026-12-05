@@ -189,6 +189,33 @@ class LaneUseTest(unittest.TestCase):
         self.assertEqual(ra2.get("vram_peak"), 1024.0, "新一轮 a 在 1 号卡上独占，显存峰值归它")
         self.assertNotIn("ram_peak", ra2, "新一轮 a 和 b 同机跑过")
 
+    def test_overlap_only_counts_what_was_observed(self):
+        """审查补的（#695）：重叠只认看到过的那段，不把在跑的区间延到下一跳或超时结转的时刻。
+        T 时 a、b 都在跑、b 从 T−2 开始；T+30 报 a 已在 T+3 结束：实际只重叠 5 秒，两路都不算同时跑过。"""
+        self._push(T0, [
+            {"id": "a", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 2, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ])
+        self._push(T0 + 30, [
+            {"id": "a", "status": "done", "gpus": [0], "start_ts": T0 - 600, "end_ts": T0 + 3, "rc": 0, "vram_peak": 2100.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 2, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ])
+        ub = self._host(T0 + 31)["status"]["running"][0]["use"]
+        self.assertEqual((ub["with_host"], ub["with_gpu"], ub["ram_peak"], ub["vram_peak"]), ([], [], 4.0, 2100.0))
+        self.assertEqual(_rows()["a"].get("ram_peak"), 4.0)
+        self.assertEqual(_rows()["a"].get("vram_peak"), 2100.0)
+
+    def test_timeout_settle_does_not_stretch_overlap(self):
+        """超时结转把两路的 end_ts 都写成结转时刻：重叠只算到最后一跳，b 最后一跳前 2 秒才开跑的不算同时跑过。"""
+        self._push(T0, [
+            {"id": "a", "status": "running", "gpus": [0], "start_ts": T0 - 600, "vram_peak": 2100.0, "ram_peak": 4.0},
+            {"id": "b", "status": "running", "gpus": [0], "start_ts": T0 - 2, "vram_peak": 2100.0, "ram_peak": 4.0},
+        ])
+        EP.tick(T0 + 1000)
+        rows = _rows()
+        self.assertEqual((rows["a"].get("ram_peak"), rows["a"].get("vram_peak")), (4.0, 2100.0))
+        self.assertEqual((rows["b"].get("ram_peak"), rows["b"].get("vram_peak")), (4.0, 2100.0))
+
     def test_lanes_on_different_cards_keep_own_vram(self):
         gpus = [{"index": 0, "name": "L4", "mem_used": 2048.0, "mem_total": 23034.0, "util": 50.0},
                 {"index": 1, "name": "L4", "mem_used": 4096.0, "mem_total": 23034.0, "util": 70.0}]
