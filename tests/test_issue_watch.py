@@ -84,8 +84,9 @@ class WaitTest(unittest.TestCase):
                 IW.wait(300, self.path, token)
         self.assertEqual(out.getvalue().count(report["report_id"]), 1)
 
-    def test_closed_issues_go_to_board_only_when_changed(self):
-        """#657：有令牌时，以 completed 关闭的单号集合刚启动或变了才交给看板一次（not planned 不算）；这一路失败不挡新报告，下轮重交。"""
+    def test_closed_issues_go_to_board_every_round(self):
+        """#657：有令牌时，以 completed 关闭的单号每轮都交给看板（not planned 不算）；集合没变也交：
+        管理员事后把报告归并到早已关闭的单，下一轮就推进。这一路失败不挡新报告，下轮重交。"""
         token = self.path.with_name("reports.token")
         IW.save_seen(self.path, {1, 2, 3})
         done = dict(issue(1), state="CLOSED", stateReason="COMPLETED")
@@ -111,12 +112,12 @@ class WaitTest(unittest.TestCase):
                 mock.patch.object(IW, "_sleep", lambda s: None), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(IW.wait(300, self.path, token), 0)       # 第二轮报了新报告就退出
         self.assertIn(report["report_id"], out.getvalue())
-        self.assertEqual(sent, [[1], [1]])                            # 第一轮失败、第二轮重交；集合没变不再交
+        self.assertEqual(sent, [[1], [1]])                            # 第一轮失败、第二轮重交
         with mock.patch.object(IW, "gh_issues", gh), mock.patch.object(IW, "board_fixed", fixed), \
                 mock.patch.object(IW, "board_reports", lambda tok: [report]), \
                 mock.patch.object(IW, "_sleep", lambda s: None), self.assertRaises(Stop):
             IW.wait(300, self.path, token)
-        self.assertEqual(sent, [[1], [1], [1, 3]])                    # 重挂后先交一次（#3 这时已关）；之后集合没变不再交
+        self.assertEqual(sent, [[1], [1], [1, 3], [1, 3]])            # 重挂后每轮照交（#3 这时已关），集合没变也交
 
     def test_first_run_reports_nothing(self):
         rc, out, err, n = self.run_wait([[issue(1), issue(2)], [issue(1), issue(2)]])

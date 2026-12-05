@@ -22,8 +22,9 @@
 - 报告经 labmon CLI 只读获取（`labmon report --list`），另一份已见列表记报告编号。无令牌时只查 Issue。脚本自身支持 Python 3.8+。
 - 看板不认报告令牌（labmon 退出码 4：无效、过期、吊销、作用域不够、令牌文件读不了）不重试：打完本轮新条目，
   往 stderr 说原因与重建办法，退出码 3（AUTH_RC）。总控按 AGENTS.md 非 0 不重挂，先换令牌（#658）。
-- 有令牌时，gh 看到的“以 completed 关闭”的单号集合变了（或刚启动），经 `labmon report fixed` 交给看板一次：
-  看板把关联这些单号的已采纳报告推进为已修复（#657）。这一路任何失败（含令牌被拒）都只按 FAIL_SAY 提示、下轮重交，
+- 有令牌时，每轮把 gh 看到的“以 completed 关闭”的单号经 `labmon report fixed` 交给看板：
+  看板把关联这些单号的已采纳、重复报告推进为已修复（#657）。推进是幂等的、没推进时不写记录；集合没变也照交，
+  因为管理员可能事后才把报告归并到早已关闭的单，只看 GitHub 一侧的变化会漏掉它。这一路任何失败（含令牌被拒）都只按 FAIL_SAY 提示、下轮重交，
   不挡新 Issue 与新报告；令牌被拒由读报告那一路发现并退出。
 """
 from __future__ import annotations
@@ -191,7 +192,7 @@ def new_reports(path: Path, token: Path) -> list:
 
 def wait(every: float, path: Path, report_token: Path | None = None) -> int:
     seen = None
-    closed, told = None, None          # 这轮 gh 看到的已关闭单号；上次成功交给看板的（集合变了或刚启动才交，#657）
+    closed = None          # 这轮 gh 看到的已关闭（completed）单号，每轮都交给看板（#657）
 
     def check_issues():
         nonlocal seen, closed
@@ -199,10 +200,8 @@ def wait(every: float, path: Path, report_token: Path | None = None) -> int:
         return rows
 
     def check_fixed():             # 单列一路：失败照常按 FAIL_SAY 提示、下轮重交，不挡新报告
-        nonlocal told
-        if closed and closed != told:          # 还没有关掉的单就没什么可交
+        if closed:                 # 还没有关掉的单就没什么可交
             board_fixed(report_token, closed)
-            told = closed
         return []
 
     checks = [("gh", check_issues)]
