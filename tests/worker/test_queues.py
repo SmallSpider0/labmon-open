@@ -1171,7 +1171,7 @@ class SharedClaimTest(UnitBase):
         why = {s["project"]: s["why"] for s in res["skipped"]}
         self.assertEqual(sorted(why), ["c", "e"])
         self.assertIn("主机 o worker 还没升级", why["c"])
-        self.assertIn("主机 g 不消费这个池的共享清单", why["e"])                      # 读不到共享登记：收尾时会不加锁改 current
+        self.assertIn("主机 g 不会读这条共享清单", why["e"])                      # 读不到共享登记：收尾时会不加锁改 current
         self.assertEqual(Path(qb["state"], "current").read_text(), cur_b)            # 在跑的行不停、不迁
         self.assertEqual(len(list((hd / "pool:a100" / "shared").glob("*.json"))), 2)
         self.assertEqual(len(list((hd / "t" / "queues").glob("*.json"))), 1)         # 只剩 t 自己的 d

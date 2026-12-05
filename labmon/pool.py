@@ -391,7 +391,7 @@ def _default_mode(pcfg: dict, mode: str) -> dict | None:
 MODE_SKIP_TEXT = {                       # pool-mode 先不搬的几类（skipped[].kind，#581）→ 池卡上的说法
     "reg": "登记读不了",
     "state": "清单的状态目录读不了",
-    "host": "有主机还不能按共享规矩收尾（worker 没升级，或不消费这个池的共享清单）",
+    "host": "有主机还不能按共享规矩收尾（worker 没升级，或读不到这条共享清单）",
     "dup": "目标目录已有同名登记",
 }
 

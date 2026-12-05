@@ -3,6 +3,7 @@ b 只领借用项目（sched.json 的 claim）的行，par=N 是全部消费者�
 在跑的照常跑完、在锁里收尾，剩下的由池接着领；不再出池与借来主机之间的挪法。"""
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -149,8 +150,7 @@ class BorrowClaimTest(UnitBase):
         q = self.shared("sa", "pa", ["j1|true   # gpus=0", "j2|true   # gpus=0"], par=2)
         t0 = self.hosts.now() - 600
         Path(q["state"], "current").write_text("j1 %d %s b a1\n" % (dead_pid(), self.m.now_str(t0)))
-        mine = [{"root": q["root"], "jobs": "jobs/q.txt", "project": "pa", "pool": "a100"}]
-        self.hosts.status("b", caps=["shq1", "shq2"], shared_pools=["a100"], shared_lists=mine, t=t0 + 300)   # 还在领这条：不动（等它收尾）
+        self.hosts.status("b", caps=["shq1", "shq2"], shared_pools=["a100"], shared_scope={"a100": ["pa"]}, t=t0 + 300)   # 还在领这条：不动（等它收尾）
         self.tick(self.w)
         self.assertIn("j1 b a1", self.cur(q))
         self.hosts.status("b", caps=["shq1", "shq2"], shared_pools=[], t=t0 - 30)         # 状态比认领早：可能还没写到这一行，不动
@@ -169,12 +169,37 @@ class BorrowClaimTest(UnitBase):
         q = self.shared("sa", "pa", ["j1|true   # gpus=0"], par=2)
         t0 = self.hosts.now() - 600
         Path(q["state"], "current").write_text("j1 %d %s b a1\n" % (dead_pid(), self.m.now_str(t0)))
-        other = [{"root": q["root"], "jobs": "jobs/other.txt", "project": "pb", "pool": "a100"}]
-        self.hosts.status("b", caps=["shq1", "shq2"], shared_pools=["a100"], shared_lists=other)
+        self.lend(["pb"])                         # 看板改成只借给 pb：用 b 真 worker 写出的状态（shared_scope 是 pool.claim_sources 下发的交集）
+        st = self.tick(self.b)
+        self.assertEqual((st["shared_pools"], st["shared_scope"]), (["a100"], {"a100": ["pb"]}))
         self.tick(self.w)
         self.assertNotIn("j1 b a1", self.cur(q))
         v = json.loads(Path(q["state"], "j1.verify").read_text())
         self.assertIn("已不再领这条共享清单", v["why"])
+
+    def test_pool_mode_waits_for_borrowed_host_claiming_other_project(self):
+        # 池切共享时，pb 的整条清单 current 里有借来的 b，b 却只领这个池里 pa 的共享清单：它读不到搬过去的 pb 登记，收尾会按整条不加锁改 current，先不搬
+        q, = self.hosts.queues({"wb": ["j1|true   # gpus=0"]}, "pb")
+        d = self.hosts.home / "hosts" / "pool:a100" / "queues"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")
+        f.write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pb"}))
+        os.makedirs(q["state"], exist_ok=True)
+        Path(q["state"], "current").write_text("j1 %d %s b\n" % (os.getpid(), self.m.now_str(self.hosts.now())))
+        self.tick(self.b)                         # b 真 worker 的状态：shared_pools 有 a100，shared_scope 只有 pa
+        res = self.pool_mode("shared")
+        self.assertEqual(res["moved"], [])
+        self.assertIn("只领这个池里别的项目", res["skipped"][0]["why"])
+        self.assertTrue(f.exists())
+        self.lend(["pa", "pb"])
+        self.tick(self.b)
+        self.assertEqual([m["project"] for m in self.pool_mode("shared")["moved"]], ["pb"])
+
+    def pool_mode(self, mode):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
+            self.m.main(["pool-mode", mode, "--host", "pool:a100"])
+        return json.loads(out.getvalue().strip().splitlines()[-1])
 
     def test_old_board_sched_without_claim(self):
         # 看板还没按新代码写 sched.json（只有 pool）：池内成员照旧领自己池的；借来的主机不领（兼容到 2026-12-18）
@@ -257,16 +282,17 @@ class SharedViewManagedTest(UnitBase):
     def test_borrowed_host_counts_only_for_its_lists(self):
         from labmon import collect as C
         t = time.time()
-        q = {"reg_shared": "a100", "root": "/data/pa", "jobs": "jobs/s.txt"}
+        q = {"reg_shared": "a100", "root": "/data/pa", "jobs": "jobs/s.txt", "project": "pa"}
 
         def sl(root, **kw):
             return {"root": root, "jobs": "jobs/s.txt", "pool": "a100", "par": 1, **kw}
 
-        def host(hid, lists, borrow=True, up=True):
+        def host(hid, lists, scope, borrow=True, up=True):
             return {"id": hid, "worker_up": up, **({"borrow": {"for": ["pb"]}} if borrow else {}),
-                    "status": {"t": t, "caps": ["shq1", "shq2"], "shared_pools": ["a100"], "shared_lists": lists}}
-        member_down = host("h1", [sl("/data/pa")], borrow=False, up=False)
-        self.assertFalse(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pb")])}, t)["up"])
-        self.assertFalse(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pa", drain=True)])}, t)["up"])   # 只收尾
-        self.assertTrue(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pa")])}, t)["up"])
-        self.assertTrue(C._shared_view(q, {"h1": host("h1", [], borrow=False)}, t)["up"])   # 池内成员：还没列进 shared_lists 也算（#614）
+                    "status": {"t": t, "caps": ["shq1", "shq2"], "shared_pools": ["a100"], "shared_scope": scope, "shared_lists": lists}}
+        member_down = host("h1", [sl("/data/pa")], {"a100": None}, borrow=False, up=False)
+        self.assertFalse(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pb")], {"a100": ["pb"]})}, t)["up"])
+        self.assertFalse(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pa", drain=True)], {})}, t)["up"])   # 只收尾
+        self.assertTrue(C._shared_view(q, {"h1": member_down, "b": host("b", [sl("/data/pa")], {"a100": ["pa"]})}, t)["up"])
+        self.assertTrue(C._shared_view(q, {"h1": host("h1", [], {"a100": None}, borrow=False)}, t)["up"])   # 池内成员：还没列进 shared_lists 也算（#614）
+        self.assertFalse(C._shared_view(q, {"h1": host("h1", [], {"a100": ["pb"]}, borrow=False)}, t)["up"])  # 只允许别的项目的池内成员同样不算

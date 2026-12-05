@@ -1639,6 +1639,20 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             out.append((pid, None if ps is None else {str(p) for p in ps}))
         return out
 
+    def shared_scope(self, pol=None):
+        """状态 shared_scope：{池 id: 这台会读哪些项目在这个池里的共享登记（排好序）或 None 不限}，shared_sources 与 allowed_projects 的交集，
+        与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（pool-mode 切共享、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
+        pol = self.policy() if pol is None else pol
+        allowed = self.allowed_projects(pol)
+        out = {}
+        for pid, ps in self.shared_sources(pol):
+            ps = ps if allowed is None else (set(allowed) if ps is None else ps & allowed)
+            if pid in out and (out[pid] is None or ps is None):
+                out[pid] = None
+            else:
+                out[pid] = None if ps is None else (out.get(pid) or set()) | ps
+        return {pid: None if ps is None else sorted(ps) for pid, ps in sorted(out.items())}
+
     def shared_pools(self, pol=None):
         """状态 shared_pools：这台此刻按共享规矩领、收尾哪几个池的清单（认领来源，加上来源已撤、手上还有认领行在跑的池），排好序。
         别的成员（积压推演机候选、pure.consumes）、pool-mode 与看板按它认这台是不是在领这个池。"""
@@ -2110,14 +2124,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def orphan_claim(self, q, c):
         """共享清单 current 里别的主机认领着的一格 c 是不是已没人管（#671）：那台此刻有新鲜状态（peers 读到的，没过期、没 worker stop），
-        状态写在认领之后一分钟以上，却已不领、不收尾这条清单（不在领这个池（pure.consumes），或领着这个池却只领别的项目、shared_lists 里没有这条，
+        状态写在认领之后一分钟以上，却已不领这条清单（pure.consumes 按池与这条的项目问：不领这个池，或领着这个池却只领别的项目，
         借来的主机改了借给哪些项目时会这样）、在跑的任务里也没有这一行。借来的主机容器换了、归还后同一 id 换成持有人自己的 worker
         （看板不把它算归还）时也会这样：那一格的进程随旧容器没了，再没有 worker 会收它。同 settle_gone 由领这个池的任一台代收。"""
         name, _pid, t0, who = c[:4]
         st = self.peer_st.get(who) if who and who != self.host else None
-        if not st or (st.get("t") or 0) < (t0 or 0) + 60:
-            return False
-        if _P.consumes(st, q["shared"]) and any(_P.same_list(q, x.get("root"), x.get("jobs")) for x in st.get("shared_lists") or []):
+        if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q["shared"], q["project"]):
             return False
         return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
 
@@ -2362,6 +2374,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              for q in queues if q.get("shared")],
             "caps": list(_C.CAPS),                # 这版 worker 认得的协议（pool-mode 切共享前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，pool-mode 同样核对
+            "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,
                              "rsig": list(v["rsig"]) if v.get("rsig") else None, "sleep": bool(v.get("sleep"))}
                          for k, v in sorted(self.reg_idle.items())},   # 跑空登记的空置起点与休眠签名（#164；重启接管时找回）

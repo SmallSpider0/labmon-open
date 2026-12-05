@@ -1104,7 +1104,7 @@ members = ["alice"]
               {"jobs": "jobs/u.txt", "why": "登记读不了：/data/lab/bob/x.json"}]
         with mock.patch.object(P, "log") as lg:
             m, _ = P._mode_step("a100", pcfg, whole, self._mode_hosts(), 5000.0, can_act=True, mode_at={}, mode_fn=lambda pc, w: {"moved": [], "skipped": sk})
-        self.assertEqual(m["why"], "3 条清单这次先不搬：清单的状态目录读不了；有主机还不能按共享规矩收尾（worker 没升级，或不消费这个池的共享清单）；其它原因")
+        self.assertEqual(m["why"], "3 条清单这次先不搬：清单的状态目录读不了；有主机还不能按共享规矩收尾（worker 没升级，或读不到这条共享清单）；其它原因")
         self.assertNotIn("/data/lab", m["why"])
         logged = "\n".join(c.args[0] for c in lg.call_args_list)                    # 原因原文只进服务日志（管理员看），排查用
         self.assertIn("Permission denied: '/data/lab/bob/private/state/current'", logged)

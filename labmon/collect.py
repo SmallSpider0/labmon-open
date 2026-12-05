@@ -1477,7 +1477,7 @@ def _shared_view(q: dict, wst: dict, t: float) -> dict:
     plans {任务: 推演里的那一条}：在跑的取认领它的那台（run 条），没认领的取积压推演机推的那一条（状态晚一轮时两台都推了的取开始最早的）；
     waiting 等待原因（各台 waiting 里这条清单的第一条）、stuck 推演里排不上的原因、par（shared_lists 的）；
     up 有没有一台在管：池内成员在领这个池（consumes）、worker 进程在的（config.worker_on：新鲜或慢）就算，共享登记是全池的，
-    刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；借来的主机只领借用项目的，要它的 shared_lists 列着这条、不是只收尾（drain）才算；推演与等待原因只取状态新鲜的。
+    刚切到共享还没列进 shared_lists、或 worker 慢状态没跟上时照样有人接（#614）；按这条的项目问 consumes（状态 shared_scope）：借来只领别的项目的、来源已撤只收尾的不算；推演与等待原因只取状态新鲜的。
     认领行冻结不按这一轮哪台读到了状态判（探针一轮出错、刚出池都会读不到），按 pool.frozen_claim（与 queue retry --force 同一门槛）。"""
     pid = q["reg_shared"]
     plans: dict = {}
@@ -1487,7 +1487,7 @@ def _shared_view(q: dict, wst: dict, t: float) -> dict:
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
-        if not PJ._is_direct_borrow(e) or (sl is not None and not sl.get("drain")):   # 借来的主机只领借用项目的清单（#671）：列着这条、不是只收尾才算在管
+        if consumes(st, pid, q.get("project")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
             out["up"] = True
         if sl is None or not e.get("worker_up"):
             continue
