@@ -432,7 +432,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
       "grace_until": 1793777160.0,     // 可选，失败热停保修截止 Unix 时间戳（#570）；仅当 closing=false 且任务已 failed（无 running）时生效，经 client_t 偏移校准，终态/重跑/超时自动清空
       "handover_until": 1793776860.0,  // 可选，同实例多任务交棒待命截止 Unix 时间戳（#578）；仅当 closing=false、无 running 且无生效 grace_until 时生效，钳制至 ≤ t+3600；交棒期保持 online 不触发 ephemeral_down，超时自动标 released=true（注意：跨进程 --keep-vm 交棒期无进程存活，服务端超时收尾不会替 VM 调 unassign，存在空烧风险，末条务必带 --unassign 或运行 release --unassign 并复核 colab stop）
       "task_total": 3,                 // 可选，顺序复用计划任务总数 N（1–128，#578），供看板派生 task_progress 连续展示 k/N
-      "par": 2,                        // 可选，batch --par 同一实例最多同时跑几路（1–16，#684），不带即顺序；同 instance_id 不带时沿用上次的值，看板车道与 task_progress 据此写「并行 r/N」、排队任务按 N 个槽位推演
+      "par": 2,                        // 可选，batch --par 同一实例最多同时跑几路（1–16，#684），顺序报 1（每跳都带，同实例前一批的路数不沿用），旧客户端不带即顺序；看板车道与 task_progress 据此写「并行 r/N」、排队任务按 N 个槽位推演
       "released": true,                // 可选，closing=true 时标记已正常释放（与心跳超时「已离线」区分，#366）
       "release_reason": "任务完成并释放（--unassign）", // 可选，释放说明（最长 120 字符）
       "gpus": [{"index": 0, "name": "Tesla T4", "mem_used": 8192, "mem_total": 15360, "util": 88, "m10": 86.0, "h1": 84.0, "cov": 1800}], // m10/h1/cov 为客户端 10s 滑窗可选字段，旧客户端缺省时服务端置 None/0

@@ -877,7 +877,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     if raw_task_total is not None:
         if isinstance(raw_task_total, bool) or not isinstance(raw_task_total, int) or raw_task_total < 1 or raw_task_total > JOBS_MAX:
             raise EphemeralError(400, f"task_total 须为 1–{JOBS_MAX} 的正整数")
-    raw_par = body.get("par")                      # batch --par 并行路数（#684），不带即顺序
+    raw_par = body.get("par")                      # batch --par 并行路数（#684），顺序报 1，不带（旧客户端）即顺序
     if raw_par is not None:
         if isinstance(raw_par, bool) or not isinstance(raw_par, int) or raw_par < 1 or raw_par > PAR_MAX:
             raise EphemeralError(400, f"par 须为 1–{PAR_MAX} 的正整数")
@@ -936,7 +936,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
 
         # 预计算本轮多任务总数、保修截止、交棒截止与阶段，供节流放行与 wake 统一判定（#570、#576、#578）
         eff_task_total = raw_task_total if raw_task_total is not None else (old.get("task_total") if same_inst else None)
-        eff_par = raw_par if raw_par is not None else (old.get("par") if same_inst else None)
+        eff_par = raw_par            # 新客户端每跳都报（顺序报 1），不沿用上一批；旧客户端不报即顺序
         has_running = any(j["status"] == "running" for j in jobs)
         grace_until: float | None = None
         if not closing and raw_grace_until is not None and any(j["status"] == "failed" for j in jobs) and not has_running:

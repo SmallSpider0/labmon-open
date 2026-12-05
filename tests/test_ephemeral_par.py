@@ -241,10 +241,10 @@ class TestEphemeralPar684(unittest.TestCase):
             {"id": "b", "status": "running", "start_ts": now - 60, "phase": "running", "est_min": 20, "progress": [5, 10]},
             {"id": "c", "status": "queued", "est_min": 30},
             {"id": "d", "status": "queued", "est_min": 10},
-        ], task_total=4, phase="running")
+        ], par=2, task_total=4, phase="running")
         self.assertTrue(wake)
         rec = EP._load_all_unlocked()[0]
-        self.assertEqual(rec["par"], 2, "同实例不带 par 时沿用")
+        self.assertEqual(rec["par"], 2)
         tp = EP.task_progress(rec["jobs"], task_total=4, par=2)
         self.assertEqual((tp["running_ids"], tp["par"], tp["current"]), (["a", "b"], 2, "a"))
         self.assertEqual(EP.job_phase({"phase": "staging"}, "running"), "staging")
@@ -270,6 +270,102 @@ class TestEphemeralPar684(unittest.TestCase):
         st = API.status("proj-a", glob={}, now=now + 2)["out"]
         self.assertIn("并行 2/2：a、b", st)
         self.assertIn("并行 2/2 在跑", st)
+
+    # ---------------- 审查补的用例 ----------------
+
+    def test_serial_batch_after_par_batch_reports_par_1(self):
+        """先 --par 2 --keep-vm 再在同一实例接顺序批次：客户端每跳都报 par（顺序报 1），看板按这次的路数算，不沿用上一批的 2。"""
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="t", project="proj-a", host_id="colab-ser", job="j1",
+                                     interval=999, poster=lambda *a, **k: (200, {"ok": True}))
+        self.assertEqual(tr.build_payload()["par"], 1)
+        now = 1795500000.0
+        self._push(now, [{"id": "a", "status": "running", "start_ts": now - 60}], par=2)
+        self.assertEqual(EP._load_all_unlocked()[0]["par"], 2)
+        self._push(now + 10, [{"id": "a", "status": "done", "start_ts": now - 60, "end_ts": now + 5},
+                              {"id": "b", "status": "running", "start_ts": now + 6}], par=1)
+        rec = EP._load_all_unlocked()[0]
+        self.assertEqual(rec["par"], 1)
+        self.assertEqual(EP.task_progress(rec["jobs"], par=rec["par"])["par"], 1)
+        self._push(now + 20, [{"id": "b", "status": "running", "start_ts": now + 6}])      # 旧客户端不报：按顺序，不沿用
+        self.assertIsNone(EP._load_all_unlocked()[0]["par"])
+
+    def _interleave(self, registry_owner, attr, slow_op, fast_op):
+        """在 slow_op 读旧元组的中途让另一线程跑 fast_op，复现并行各路交错登记/注销；返回最后的元组。"""
+        started, fast_done = threading.Event(), threading.Event()
+
+        class SlowTuple(tuple):
+            def __iter__(self):
+                started.set()
+                fast_done.wait(0.3)            # 修好后 fast_op 会被锁挡住，等满 0.3 秒再往下走
+                return super().__iter__()
+
+        setattr(registry_owner, attr, SlowTuple(getattr(registry_owner, attr)))
+        th = threading.Thread(target=slow_op)
+        th.start()
+        self.assertTrue(started.wait(2))
+
+        def fast():
+            fast_op()
+            fast_done.set()
+        th2 = threading.Thread(target=fast)
+        th2.start()
+        th.join(5)
+        th2.join(5)
+        return getattr(registry_owner, attr)
+
+    def test_relay_attach_during_detach_is_not_lost(self):
+        """一路注销终止函数的同时另一路登记：后登记的不能被前者写回的旧元组覆盖（否则 Ctrl+C 漏停这一路）。"""
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="t", project="proj-a", host_id="colab-rl", job="j1",
+                                     interval=999, poster=lambda *a, **k: (200, {"ok": True}))
+        relay = LE._SignalRelay(tr)
+        old_t, new_t = (lambda s: None), (lambda s: None)
+        relay.attach(old_t)
+        final = self._interleave(relay, "_targets", lambda: relay.detach(old_t), lambda: relay.attach(new_t))
+        self.assertEqual(tuple(final), (new_t,))
+
+    def test_stop_hook_add_during_remove_is_not_lost(self):
+        """远程 stop 回调同理：一路注销时另一路登记，登记的那路收到网页「停止实例」。"""
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            tr = LE.EphemeralTracker(url="http://127.0.0.1:9", token="t", project="proj-a", host_id="colab-hk", job="j1",
+                                     interval=999, poster=lambda *a, **k: (200, {"ok": True}))
+        old_h, new_h = (lambda: None), (lambda: None)
+        tr.add_stop_hook(old_h)
+        final = self._interleave(tr, "_stop_hooks", lambda: tr.remove_stop_hook(old_h), lambda: tr.add_stop_hook(new_h))
+        self.assertEqual(tuple(final), (new_h,))
+
+    def _tracker1(self, host_id):
+        with mock.patch.object(LE, "collect_gpus", return_value=[]):
+            return LE.EphemeralTracker(url="http://127.0.0.1:9", token="t", project="proj-a", host_id=host_id, job="j1",
+                                       interval=999, poster=lambda *a, **k: (200, {"ok": True}))
+
+    def test_exec_reaps_child_when_monitoring_raises(self):
+        """监控本身出错（这里让记输出抛错）时异常照常抛出，但子进程已停下并回收：调用方再补位或释放时它不再占卡。"""
+        tr = self._tracker1("colab-reap")
+        pid_file = self.d / "child.pid"
+        code = "import os,time,pathlib;pathlib.Path({!r}).write_text(str(os.getpid()));print('hi',flush=True);time.sleep(30)".format(str(pid_file))
+        with mock.patch.object(tr, "feed_line", side_effect=RuntimeError("记输出失败")):
+            with self.assertRaises(RuntimeError):
+                LE._exec_one_subproc([PY, "-c", code], tr, grace_s=0.5)
+        pid = int(pid_file.read_text())
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+        if alive:
+            os.kill(pid, 9)
+        self.assertFalse(alive, "异常路径没有停下并回收子进程")
+
+    def test_exec_tolerates_invalid_utf8_output(self):
+        """实验输出夹着非法字节时照常透传、按子进程退出码收尾，不让监控出错。"""
+        tr = self._tracker1("colab-utf8")
+        code = "import sys;sys.stdout.buffer.write(b'bad \\xff\\xfe line\\nPROGRESS 1/2\\n');sys.stdout.flush()"
+        with mock.patch.object(sys, "stdout", new=mock.MagicMock()):
+            rc = LE._exec_one_subproc([PY, "-c", code], tr, grace_s=0.5)
+        self.assertEqual(rc, 0)
+        self.assertEqual(tr.active_jobs()[0].progress, [1, 2])
 
     def test_ephemeral_plans_slots(self):
         t = 1000.0

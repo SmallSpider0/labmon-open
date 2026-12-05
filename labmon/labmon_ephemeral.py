@@ -1115,6 +1115,7 @@ class EphemeralTracker:
         self._poster_has_timeout, self._poster_has_ca = self._inspect_poster(self._poster)
         # 远程 stop 回调（#684 起可登记多个：batch --par 每路一个），只经 add_stop_hook / remove_stop_hook 增删
         self._stop_hooks: Tuple[Callable[[], None], ...] = (on_stop,) if on_stop is not None else ()
+        self._hook_lock = threading.Lock()   # 增删在锁里换整个元组（并行各路线程同时登记/注销不互相覆盖）；调用时读快照不拿锁
         self._releaser = releaser   # 释放实例：缺省 unassign_runtime，colab relay 注入本机 colab stop（#577）
         self.ca = resolve_ca(ca) if ca is not None else None
         self.unassign_delay = delay
@@ -1223,10 +1224,12 @@ class EphemeralTracker:
 
     def add_stop_hook(self, fn: Callable[[], None]) -> None:
         """登记一个远程 stop 回调（每路在跑子进程一个，#684）；收到看板 stop 时逐个调用。"""
-        self._stop_hooks = self._stop_hooks + (fn,)
+        with self._hook_lock:
+            self._stop_hooks = self._stop_hooks + (fn,)
 
     def remove_stop_hook(self, fn: Callable[[], None]) -> None:
-        self._stop_hooks = tuple(h for h in self._stop_hooks if h is not fn)
+        with self._hook_lock:
+            self._stop_hooks = tuple(h for h in self._stop_hooks if h is not fn)
 
     def _job_unlocked(self, job: Optional[_Job]) -> Optional[_Job]:
         """调用方没指明哪一路时取最早开跑、还在跑的那一路（单路时就是唯一那条）；指明的已结束则返回 None。"""
@@ -1562,8 +1565,7 @@ class EphemeralTracker:
             payload["merge_jobs"] = True
         if task_total is not None:
             payload["task_total"] = task_total
-        if self.par > 1:
-            payload["par"] = self.par
+        payload["par"] = self.par          # 顺序也报 1：同实例先 --par 2 --keep-vm 再接顺序批次时，看板按这次的路数算（#684 审查）
         if grace_until is not None:
             payload["grace_until"] = round(grace_until, 3)
         if handover_until is not None:
@@ -2259,6 +2261,7 @@ class _SignalRelay:
         self.sig = 0
         self.in_finish = False
         self._targets: Tuple[Callable[[int], None], ...] = ()
+        self._reg_lock = threading.Lock()   # attach/detach 在锁里换整个元组（并行各路线程交错登记不丢）；处理器只读快照、不拿锁
         self._prev: Optional[Tuple[Any, Any]] = None
 
     def install(self) -> "_SignalRelay":
@@ -2284,13 +2287,15 @@ class _SignalRelay:
 
     def attach(self, target: Callable[[int], None]) -> None:
         """登记一个在跑子进程的终止函数；登记前已经到的信号立刻补转。"""
-        self._targets = self._targets + (target,)
+        with self._reg_lock:
+            self._targets = self._targets + (target,)
         if self.sig:
             target(self.sig)
 
     def detach(self, target: Optional[Callable[[int], None]] = None) -> None:
         """注销这个子进程的终止函数；不指明时全部注销。"""
-        self._targets = () if target is None else tuple(t for t in self._targets if t is not target)
+        with self._reg_lock:
+            self._targets = () if target is None else tuple(t for t in self._targets if t is not target)
 
     def finish(self, **kw: Any) -> None:
         """进统一收尾：之后的本地信号只取消宽限期里的自动释放。"""
@@ -2329,6 +2334,7 @@ def _exec_one_subproc(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",          # 实验输出夹着非法字节时照常透传，不让监控本身出错（#684 审查）
                 bufsize=1,
                 start_new_session=(os.name == "posix"),
             )
@@ -2413,6 +2419,15 @@ def _exec_one_subproc(
                 _kill_proc()
                 rc = proc.wait()
         finally:
+            if proc.poll() is None:
+                # 监控本身出错（日志写不进去等）时异常照常往上抛，但先停下并回收子进程：
+                # 否则调用方按这路已结束收尾或补位，原进程还占着卡（#684 审查）
+                _trigger_stop(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=grace_s)
+                except subprocess.TimeoutExpired:
+                    _kill_proc()
+                    proc.wait()
             rl.detach(_trigger_stop)
             tracker.remove_stop_hook(_remote_stop)
             if grace_timer[0] is not None:
