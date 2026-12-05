@@ -651,7 +651,7 @@ class ForecastMixin:
         之后什么都不再放，免得按清单写的提示值把几行叠到一张卡上、真跑起来爆显存。独占留卡（holds）与成组成员留着的资源（gholds）照真放行扣：
         place 会在里面记这一行，判断用副本，不改快照里的。
         快照只会越放越满，同一类行（spec_key，加上项目与能用的卡）放不下一次就不再问 place（同 backlog_sched 的放不下缓存）。"""
-        S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds=dict(S0.get("gholds") or {}), cut=self.cutoff())
+        S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds=dict(S0.get("gholds") or {}), cut=self.cutoff())   # S0 是 snapshot 加这一轮的 gp
         solo = {}
         rows = {k: self.par_rows(q) for k, q in full.items()}
         out = {k: 0 for k in full}
@@ -870,8 +870,10 @@ class ForecastMixin:
                             {"root": jq["root"], "queue": jq["jobs"], "project": j.get("project"), "kind": "queue", "shared": jq["shared"]})
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
-        # 调 par 提示（#671 PR3）：窗口占满的清单这台此刻还能各再放几行（本机领的才问）；共享清单的报进 shared_lists 的 more 给积压推演机合
-        more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, base, now, spare, bool(shut and throttled)) if full else {}
+        # 调 par 提示（#671 PR3）：窗口占满的清单这台此刻还能各再放几行（本机领的才问）；共享清单的报进 shared_lists 的 more 给积压推演机合。
+        # 快照带上这一轮 sample 认过归属的 GPU 进程（gp）：只有提示值的行只放空卡，卡上有 labmon 之外的进程不算空，同 fit（fit_snapshot 读状态的 gpu_procs）
+        more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, dict(base, gp=list(self.gp)), now, spare,
+                             bool(shut and throttled)) if full else {}
         for k, n in more.items():
             if k in shq and n:
                 shq[k]["more"] = n

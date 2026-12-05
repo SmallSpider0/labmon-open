@@ -113,6 +113,16 @@ class LocalParHintTest(UnitBase):
         h, = self.more(st)
         self.assertEqual((h["n"], h["hosts"]), (2, {"t": 1}))
 
+    def test_hint_rows_skip_foreign_gpu_procs(self):
+        # 只有提示值的行只放空卡：卡上有 labmon 之外的 GPU 进程（sample 认过归属的 gp）也不算空，同 fit（它读状态的 gpu_procs）
+        os.environ["LABMON_GPUS"] = "GPU-a:40000:40000,GPU-b:40000:30000"
+        os.environ["LABMON_GPU_APPS"] = "9999:10000:GPU-b"
+        self.lst(1, n=4)
+        st = self.tick()
+        self.assertEqual(len(st["running"]), 1)
+        self.assertIn("GPU-b", {g["uuid"] for g in st["gpu_procs"] if g.get("owner") != "keepalive"})
+        self.assertEqual(self.more(st), [])
+
     def test_gang_holds_kept(self):
         # 成组成员留着的资源照真放行扣（place 的 gholds）：另一张卡被别的组留了 35 GB，有实测的行放不上，不算余量
         os.environ["LABMON_GPUS"] = gpus(2)
