@@ -83,6 +83,56 @@ class LocalParHintTest(UnitBase):
         CL._par_hint({"id": "q1", "host": "t", "jobs": "jobs/q.txt"}, {"root": q["root"], "queue": "jobs/q.txt"}, {"id": "pa"}, work, alerts, "x")
         self.assertEqual(alerts, [])
 
+    def test_source_is_own_host_and_project(self):
+        # 看板只读这条清单所在那台、本项目的车道：别的主机上同路径的清单（独立主机目录相同）、别的项目的提示不套到这条上
+        os.environ["LABMON_GPUS"] = gpus(4)
+        q = self.lst(2)
+        st = self.tick(until=2)
+        self.assertTrue(self.more(st))
+        ql, ln = {"id": "q1", "host": "t", "jobs": "jobs/q.txt"}, {"root": q["root"], "queue": "jobs/q.txt"}
+        alerts = []
+        work = {"wst": {"o": {"worker_up": True, "status": st}, "t": {"worker_up": True, "status": {"plan": {"lanes": []}}}}, "hcfg": {}}
+        CL._par_hint(ql, ln, {"id": "pa"}, work, alerts, "x")                       # 只有 o 有提示：不给 t 的清单出
+        work = {"wst": {"t": {"worker_up": True, "status": st}}, "hcfg": {}}
+        CL._par_hint(ql, ln, {"id": "pb"}, work, alerts, "x")                       # 车道是 pa 的：不给 pb 出
+        self.assertEqual(alerts, [])
+
+    def test_hint_rows_isolated_both_ways(self):
+        # 只有提示值的行同 fit 开车道双向隔离：它只放空卡，之后有实测的行也不与它同卡（不然两行按提示值叠在一张卡上，真跑起来可能爆显存）。
+        # 两张卡、par=1：r0 刚在一张卡上开跑（爬坡中，不算余量），剩下没实测的 a1 与有实测的 b1：只能再放 a1 一行
+        os.environ["LABMON_GPUS"] = gpus(2)
+        now = self.hosts.now()
+        self.hosts.usage("t", [usage_row("b_old", "pa", now - 9000, now - 1800, tag="bt", ram_peak=1.0, vram_peak=9000.0, gpus=["GPU-a"])])
+        self.w.reload_hist()
+        q, = self.hosts.queues({"pa": ["# labmon: par=1", "r0|sleep 30000   # vram=10 est_min=60 tag=bt",
+                                       "a1|sleep 30000   # vram=10 est_min=60", "b1|sleep 30000   # vram=10 est_min=60 tag=bt"]})
+        os.makedirs(q["state"], exist_ok=True)
+        self.hosts.register("t", "pa")
+        st = self.tick()
+        self.assertEqual([j["name"] for j in st["running"]], ["r0"])
+        h, = self.more(st)
+        self.assertEqual((h["n"], h["hosts"]), (2, {"t": 1}))
+
+    def test_gang_holds_kept(self):
+        # 成组成员留着的资源照真放行扣（place 的 gholds）：另一张卡被别的组留了 35 GB，有实测的行放不上，不算余量
+        os.environ["LABMON_GPUS"] = gpus(2)
+        now = self.hosts.now()
+        self.hosts.usage("t", [usage_row("b_old", "pa", now - 9000, now - 1800, tag="bt", ram_peak=1.0, vram_peak=9000.0, gpus=["GPU-a"])])
+        self.w.reload_hist()
+        self.lst(1, n=4, extra=" tag=bt")
+        calls, orig = [], self.w.par_more
+        self.w.par_more = lambda *a: (calls.append(a), orig(*a))[1]
+        st = self.tick()
+        self.assertEqual(len(st["running"]), 1)
+        full, S0, t, spare, hot = calls[-1]
+        k, = full
+        self.assertGreater(orig(full, S0, t, spare, hot)[k], 0)
+        ub = next(g["uuid"] for g in self.w.info["gpus"] if g["uuid"] not in S0["jobs"][0]["gpus"])
+        job = dict(S0["jobs"][0], key="gx", name="g1", project="pz", gpus=[ub], vram={ub: 35000})
+        S1 = dict(S0, gholds={"gx": {"key": "gx", "gang": ("pz", "g"), "name": "g1", "until": t + 60, "seen": t, "t": t, "job": job}})
+        self.assertEqual(orig(full, S1, t, spare, hot)[k], 0)
+        self.assertIn("gx", S1["gholds"])                                          # 判断用副本，不改快照里留着的
+
     def test_no_spare_no_hint(self):
         # 卡都占着（par 与卡数一样、行只有提示值）：没有空卡，不出
         os.environ["LABMON_GPUS"] = gpus(2)
@@ -163,3 +213,15 @@ class SharedParHintTest(UnitBase):
         self.assertEqual(a["key"], "par:pa:q1:1")
         self.assertIn("labmon queue par pool:a100 jobs/q.txt 2 --project pa", a["msg"])
         self.assertIn("积压推演不建模", a["msg"])
+        # 只认这个池、本项目的积压推演机：别的台（不是推演机）读到的同一条车道不算
+        alerts = []
+        z = json.loads(json.dumps(sts[fc]))
+        for x in z["shared_lists"]:
+            x["fc"] = False
+        work = {"wst": {"z": {"worker_up": True, "status": z}}, "hcfg": {}}
+        CL._par_hint({"id": "q1", "host": "pool:a100", "jobs": "jobs/q.txt", "reg_shared": "a100"}, {"root": q["root"], "queue": "jobs/q.txt"},
+                     {"id": "pa"}, work, alerts, "池 q")
+        work = {"wst": {fc: {"worker_up": True, "status": sts[fc]}}, "hcfg": {}}
+        CL._par_hint({"id": "q1", "host": "pool:b", "jobs": "jobs/q.txt", "reg_shared": "b"}, {"root": q["root"], "queue": "jobs/q.txt"},
+                     {"id": "pa"}, work, alerts, "池 q")
+        self.assertEqual(alerts, [])

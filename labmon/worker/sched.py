@@ -165,6 +165,27 @@ def busy_cards(S):
             | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
 
 
+def solo_cards(S, x, hint, allowed, solo):
+    """估计只有提示值（没有实测，hint）的行与别的任务双向隔离（fit 开车道与调 par 提示（forecast.par_more）共用，#671 PR3）：
+    要卡的：hint 行只放空卡（busy_cards 之外）；谁都不放到这一次已分给 hint 行的卡上（solo {UUID: 任务名}，solo_note 记）；
+    不用卡的 hint 行只在这台没有 labmon 任务时放；这一次已有不用卡的 hint 行占了整台（solo 的 "" 键）就什么都不再放。
+    提示值可能远小于真用量，按它把几行叠到一张卡（或一台）上，真跑起来会爆显存、内存。返回这一行能用的卡号（None 不限、[] 放不了）。"""
+    if "" in solo:
+        return []
+    if x["ngpu"] > 0:
+        busy = busy_cards(S) if hint else ()
+        return [c["i"] for c in S["cards"] if (allowed is None or c["i"] in allowed) and c["uuid"] not in solo and c["uuid"] not in busy]
+    return [] if hint and any(not j["hold"] for j in S["jobs"]) else allowed
+
+
+def solo_note(solo, x, cs, name):
+    """solo_cards 的另一半：把这一次分给只有提示值的行 x 的卡（不用卡的记整台，"" 键）记进 solo。"""
+    if x["ngpu"] > 0:
+        solo.update({c["uuid"]: name for c in cs})
+    else:
+        solo[""] = name
+
+
 def card_free(S):
     """快照里各卡此刻还能给新任务的显存 {UUID: MB}：卡的 free 减去在跑任务的记账。"""
     out = {c["uuid"]: c["free"] for c in S["cards"]}

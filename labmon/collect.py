@@ -1487,19 +1487,19 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
 
 def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: str) -> None:
     """调 par 提示（#671 PR3）：清单的并行窗口占满、还有行没开跑，领它的台此刻还能再放行时出 par:<项目>:<车道>:<现在的 par> 只给实验会话。
-    数据是 worker 推演写在 plan 车道上的 more（forecast.par_hints：本机清单由所在那台出，共享清单由这个池的积压推演机合各台的出），这里只找出来写成一句；
+    数据是 worker 推演写在 plan 车道上的 more（forecast.par_hints：本机清单由所在那台出，共享清单由这个池的积压推演机合各台的出），这里只从出它的那台找出来写成一句；
     key 带现在的 par：同一个 par 一直可调只叫醒一次，调过以后还能再加是新的一件。早多少按推演比，只是估计，真放行照样过加行门槛。"""
-    root, jobs = lane.get("root"), lane.get("queue")
+    root, jobs, pid = lane.get("root"), lane.get("queue"), q.get("reg_shared")
     if not root or not jobs:
         return
-    h = None
-    for hid, e in sorted(work["wst"].items()):
-        if not e.get("worker_up") or e.get("error"):
-            continue
-        h = next((ln["more"] for ln in ((e.get("status") or {}).get("plan") or {}).get("lanes") or []
-                  if ln.get("more") and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)), None)
-        if h:
-            break
+    # 只读出这条提示的那台：本机清单是登记它的主机；共享清单是这个池、本项目这条的积压推演机（shared_lists 的 fc）。
+    # 别的主机上同路径的清单（独立主机目录可以相同）、别的项目、别的池的提示不套到这条上
+    st = lambda e: (e.get("status") or {}) if e.get("worker_up") and not e.get("error") else {}       # worker 不在、读失败的不算
+    srcs = [st(work["wst"].get(q["host"]) or {})] if not pid else [
+        st(e) for _, e in sorted(work["wst"].items())
+        if any(x.get("fc") and x.get("pool") == pid and x.get("project") == cfg["id"] and same_list(x, root, jobs) for x in st(e).get("shared_lists") or ())]
+    h = next((ln["more"] for s in srcs for ln in (s.get("plan") or {}).get("lanes") or []
+              if ln.get("more") and ln.get("project") == cfg["id"] and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)), None)
     if not h:
         return
     hcfg = work["hcfg"]

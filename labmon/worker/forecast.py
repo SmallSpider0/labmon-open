@@ -647,10 +647,12 @@ class ForecastMixin:
         这台此刻各还能再放几行 {队列 key: 行数}。逐行问准入核心 place（同真放行：此刻的快照 S0，含独占留卡；截止按 cutoff），放上的按 acct_job
         记进快照再问下一行；几条清单在同一份快照里轮流各放一行（按 since，同 backlog_sched 的轮流），一张空卡不算给两条。
         要卡的行只放在 spare（spare_cards）里且是这条清单能用的卡，不用卡的只要容器没在限流（hot）：都同并行清单加行门槛（par_gate）；
-        估计只有提示值（没有实测）的行同 fit 开车道：要卡的只放空卡（sched.busy_cards 之外）、不与别的任务同卡，不用卡的只在这台没有 labmon 任务时放，
-        免得按清单写的提示值把几行叠到一张卡上、真跑起来爆显存。
+        估计只有提示值（没有实测）的行同 fit 开车道双向隔离（sched.solo_cards）：它只放空卡、之后哪一行都不与它同卡，不用卡的只在这台没有 labmon 任务时放、
+        之后什么都不再放，免得按清单写的提示值把几行叠到一张卡上、真跑起来爆显存。独占留卡（holds）与成组成员留着的资源（gholds）照真放行扣：
+        place 会在里面记这一行，判断用副本，不改快照里的。
         快照只会越放越满，同一类行（spec_key，加上项目与能用的卡）放不下一次就不再问 place（同 backlog_sched 的放不下缓存）。"""
-        S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds={}, cut=self.cutoff())
+        S = dict(S0, jobs=list(S0["jobs"]), holds=dict(S0.get("holds") or {}), gholds=dict(S0.get("gholds") or {}), cut=self.cutoff())
+        solo = {}
         rows = {k: self.par_rows(q) for k, q in full.items()}
         out = {k: 0 for k in full}
         bad = set()
@@ -661,11 +663,8 @@ class ForecastMixin:
                 q = full[k]
                 while rows[k]:
                     x = rows[k].pop(0)
-                    al = q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]]
-                    if x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值":      # 没有实测：同 fit 只放空卡、只在没有 labmon 任务的台上放不用卡的
-                        busy = _S.busy_cards(S)
-                        al = ([c["i"] for c in S["cards"] if c["i"] in al and c["uuid"] not in busy] if x["ngpu"] > 0
-                              else [] if any(not j["hold"] for j in S["jobs"]) else al)
+                    hint = x["src" if x["ngpu"] > 0 else "ram_src"] == "提示值"
+                    al = _S.solo_cards(S, x, hint, q["allowed"] if x["ngpu"] <= 0 else [i for i in spare if q["allowed"] is None or i in q["allowed"]], solo)
                     if (x["ngpu"] <= 0 and hot) or al == []:
                         continue
                     sk = (spec_key(x), q["project"], None if al is None else tuple(al))
@@ -677,6 +676,8 @@ class ForecastMixin:
                         bad.add(sk)
                         continue
                     S["jobs"].append(_S.acct_job(y, cs, now, None, S["cpu_cap"], _S.snap_ngpus(S)))
+                    if hint:
+                        _S.solo_note(solo, x, cs, x["name"])
                     out[k] += 1
                     go = True
                     break
