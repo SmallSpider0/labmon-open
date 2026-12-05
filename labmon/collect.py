@@ -1226,6 +1226,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     if sv is not None:                               # 算力池共享队列（#581）：池内各台逐行认领，一条逻辑车道；预计时刻按各台 plan 合（在跑的取所在那台，积压只有推演机推）
         lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
                     waiting=None if lane.get("paused") else sv["waiting"], stuck=sv["stuck"])
+        nm = None if sv["up"] else PO.member_block(q["reg_shared"], cfg["id"])
+        if nm:                                       # 项目主人已不是池成员：池内各台不领它（pool.claim_sources），写明原因，不报队列进程不在
+            lane.update(managed=True, waiting=None if lane.get("paused") else nm)
         for j in jobs:
             j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
             if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):

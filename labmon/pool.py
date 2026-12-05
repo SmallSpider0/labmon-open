@@ -67,7 +67,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
                   scope=None) -> list[dict]:
     """一台主机从哪几个算力池的共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
     [{pool: 池 id, projects: 只领这些项目的行（排好序）或 None 不限}]。
-    - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的全部共享清单；
+    - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的共享清单，项目主人已不是池成员的除外（_member_projects）；
     - 直接借来的组内服务器（borrow 不是 swap）：与池同一个 worker_home（config.home_key，共享盘上的清单锁、current 跨主机才认得）、
       worker 报了 CLAIM_CAP（caps：上一轮状态的；旧版 worker 不下发，免得它把借用来源当成整池来领）、还没进入归还阶段（returning：borrow.json 的要还、到了约定时间）时，
       领各池里这几个项目的共享清单：regs（全局快照的登记视图，池伪主机下带 shared 的）里有共享清单、借给了它（borrow.for，不写为全部）、
@@ -78,7 +78,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
         return []
     hp = CF.host_pool(hid, pool_map)
     if hp:
-        return [{"pool": hp["id"], "projects": None}]
+        return [{"pool": hp["id"], "projects": _member_projects(hp, regs)}]
     if not PJ._is_direct_borrow(h) or returning or CLAIM_CAP not in (caps or ()):
         return []
     scope = scope or (lambda p: PJ.compute_scope(p))
@@ -94,6 +94,28 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
         if ps:
             out.append({"pool": pid, "projects": ps})
     return out
+
+
+POOL_NOT_MEMBER = "项目主人已不是这个算力池的成员，池内各台不再认领；在跑的行照常跑完，要接着跑请换到自己能用的主机"
+
+
+def _member_projects(pcfg: dict, regs: list[dict] | None) -> list[str] | None:
+    """池内成员领这个池的哪些项目（claim_sources 用，#671 PR4a）：池里的共享清单都是成员（_proj_member）的项目时不限（None，新交的不等下一轮）；
+    有项目主人已被移出成员的（迁移前就移出、或交了以后才移出），只列成员的项目：worker add 时核过成员，这里把“之后被移出”也挡住，
+    与以前整条调度时 pool.tick 不给非成员落机同一口径。"""
+    projs = {str(q["project"]) for x in regs or [] if x.get("host") == pcfg["host_id"] for q in x.get("queues") or []
+             if q.get("shared") == pcfg["id"] and q.get("project")}
+    ok = {p for p in projs if _proj_member(p, pcfg)}
+    return None if ok == projs else sorted(ok)
+
+
+def member_block(pid: str, project: str, pool_map: dict[str, dict] | None = None) -> str | None:
+    """项目页共享车道的等待原因（collect 用）：项目主人已不是池 pid 的成员时池内各台不领它，返回 POOL_NOT_MEMBER；是成员或池已不在为 None。"""
+    try:
+        pcfg = (CF.pools() if pool_map is None else pool_map).get(pid)
+    except CF.ConfigError:
+        return None
+    return POOL_NOT_MEMBER if pcfg and not _proj_member(str(project), pcfg) else None
 
 
 # ---------- 成员、池主机与权限查询 ----------

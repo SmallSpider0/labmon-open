@@ -721,6 +721,54 @@ borrow_for = ["pa", "pc"]
         collect()
         self.assertTrue(load_json(P.state_file(), {})["down_state"]["fb"].get("fails"))   # 借来的主机也跟踪失联（满门槛时它认领的行冻结）
 
+    def test_real_collect_shared_empty_and_member_gate(self):
+        """#671 PR4a（Codex 审查）真实上游：overview.collect 代读的共享登记 → _regs → pool 卡与 pool_activity；_to_worker → claim_sources。
+        - 登记文件本身没有 empty：领这个池的各台状态 shared_lists 都报空的清单算跑完（池卡 lists、删池与换共享域不再被它挡住），有一台报没空就照算；
+        - 项目主人已不是池成员（迁移前就被移出、或之后被移出）：池内各台不领它（claim 只列成员的项目），车道写明原因、不报队列进程不在；
+          全是成员的项目时照旧不限（projects 为 None，新交的清单不等下一轮）。"""
+        from labmon import overview as OV
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+"""))
+        PJ.put_config("pc", 'id = "pc"\n', owner="carol")                          # carol 是普通账号、不是池成员
+        import time
+        now = time.time()
+        sh = {"wait_cap_min": 180, "half_life_h": 24, "use": {}, "weight": {}}
+        st = {h: make_host_entry(h, gpus=2, busy_gpus=0, share=sh, t=now)["status"] for h in ("h1", "h2", "h3", "solo")}
+        lists = {p: {"root": f"/data/lab/{p}", "jobs": "jobs/s.txt", "project": p, "pool": "a100", "par": 1} for p in ("pa", "pb")}
+        for h in ("h1", "h2"):
+            st[h].update(caps=["shq1", "shq2"], shared_pools=["a100"],
+                         shared_lists=[dict(lists["pa"], empty=True), dict(lists["pb"], empty=h == "h1")])
+        reg_part = "".join(f"{OV.REG} pool:a100/shared {p}.json {int(now)}\n" + json.dumps({"root": f"/data/lab/{p}", "jobs": "jobs/s.txt", "project": p}) + "\n"
+                           for p in ("pa", "pb", "pc"))
+
+        def fake_fetch(h):
+            raw = ("\n" + OV.SEP + "\n").join([json.dumps(st[h["id"]]), "", "", str(int(now)), "", "", "",
+                                                  reg_part if h.get("regs") is not None else "", ""])
+            return (raw, None)
+        with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
+                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
+                mock.patch.object(LS, "decide", return_value="primary"), \
+                mock.patch.object(LS, "primary", return_value=True), \
+                mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
+            snap = OV.collect(use_ssh=True)
+        pool_reg = next(r for r in snap["regs"] if r["host"] == "pool:a100")
+        self.assertEqual({q["project"]: bool(q.get("empty")) for q in pool_reg["queues"]}, {"pa": True, "pb": False, "pc": False})
+        self.assertEqual(snap["pool"]["pools"][0]["queue"]["lists"], 2)             # pa 各台都报空：不算；pb 有一台没空、pc 没人报：照算
+        self.assertEqual(P.pool_activity("a100", snap=snap), {"lists": 2})
+        hosts = {str(h["id"]): h for h in CF.user_hosts()}
+        _, for_host = OV._to_worker([], now, {}, snap, pool_map=CF.pools())
+        self.assertEqual(for_host(hosts["h1"])["sched.json"].get("claim"), [{"pool": "a100", "projects": ["pa", "pb"]}])
+        self.assertEqual(P.member_block("a100", "pc"), P.POOL_NOT_MEMBER)
+        self.assertIsNone(P.member_block("a100", "pa"))
+        self.assertIsNone(P.member_block("gone", "pc"))                            # 池已删：不在这里另说
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools='[pools.a100]\nlabel = "双机池"\nhosts = ["h1", "h2"]\nmembers = ["*"]\n'))
+        _, for_host = OV._to_worker([], now, {}, snap, pool_map=CF.pools())
+        self.assertEqual(for_host(hosts["h1"])["sched.json"].get("claim"), [{"pool": "a100", "projects": None}])
+
     def test_reg_cmd_reads_shared_dir_in_shell(self):
         """#581：代读登记的那段 shell 真跑一遍：只有 shared/ 的池伪主机目录也读回，归到池下带 shared；有状态的在用主机照旧跳过。"""
         import subprocess

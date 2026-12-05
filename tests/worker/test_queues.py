@@ -392,6 +392,19 @@ class PoolListTest(UnitBase):
     def regs(self, sub="shared"):
         return [json.loads(f.read_text()) for f in (self.hosts.home / "hosts" / "pool" / sub).glob("*.json")]
 
+    def test_cur_lock_takes_list_lock_for_every_list(self):
+        # #671 PR4a（Codex 审查）：清单随时可能被 worker add 交给池，放它的那台这一轮还拿着改登记前的队列对象（没有 pool、shared）收尾，
+        # 池内别的主机已在清单短锁里认领：整条清单改 current 也一律在这把锁里（不再只锁池放过来的），目录写不了时照旧不加锁
+        from labmon.worker import queue as WQ
+        with mock.patch.object(WQ._C, "flock", side_effect=lambda *a, **k: contextlib.nullcontext()) as fl:
+            with WQ.cur_lock(self.q):
+                pass
+        fl.assert_called_once_with(self.q["jobs_path"], required=False)
+        with mock.patch.object(WQ._C, "flock") as fl, mock.patch.object(WQ.os, "access", return_value=False):
+            with WQ.cur_lock(self.q):
+                pass
+        fl.assert_not_called()
+
     def test_add_pool_keeps_stop_and_allows_boundary_hold(self):
         # #87、#212：共有型算力池不再强改 --stop term，允许默认 boundary 与占位任务 hold_*
         rc, out = self.add()

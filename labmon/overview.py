@@ -51,7 +51,7 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .service import log
 from .worker import RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, person_use, pick_share, pool_backlog, shared_host_of
+from .worker.pure import SHARED_SUB, cycle_wake_key, is_hold, list_path, path_key, person_use, pick_share, pool_backlog, shared_host_of
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -280,8 +280,29 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     rest += [{**x, **tag(hid), "stale": True} for hid, x in prev.items()
              if hid not in act | seen and _prev_key(hid, x) not in read and x.get("queues") is not None]
     rest.sort(key=lambda x: (x["state"] != "pool", x["state"] != "returned", -(x.get("returned") or 0), x["host"]))
+    rest = _shared_empty(rest, hosts)
     from . import queuectl as QCTL
     return QCTL.merge_recent_regs(out + rest, t)
+
+
+def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
+    """池共享登记（读回的是登记文件，没有 empty）合上领这个池的各台状态 shared_lists 报的 empty（worker 按清单算的，#581、#671 PR4a）：
+    报了这条的都说空才算空，没有一台报的照旧当没跑完。池卡的共享清单数、pool_activity（删池、换共享域）、命令行与管理抽屉都读它。"""
+    seen: dict = {}
+    for e in hosts:
+        for x in (e.get("status") or {}).get("shared_lists") or []:
+            if isinstance(x, dict) and x.get("root") and x.get("jobs") and x.get("pool"):
+                seen.setdefault((x["pool"], path_key(list_path(x["root"], x["jobs"]))), []).append(bool(x.get("empty")))
+    if not seen:
+        return rest
+    out = []
+    for r in rest:
+        if r.get("state") == "pool" and r.get("queues"):
+            r = {**r, "queues": [{**q, "empty": all(fl)} if q.get("shared") and q.get("root") and q.get("jobs")
+                                 and (fl := seen.get((q["shared"], path_key(list_path(q["root"], q["jobs"]))))) else q
+                                 for q in r["queues"]]}
+        out.append(r)
+    return out
 
 
 def _project_worker_state(host: dict) -> tuple[str | None, str | None]:

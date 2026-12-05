@@ -400,17 +400,18 @@ ATTEMPTS = "attempts.json"       # 状态目录里每行最后一次认领的 at
 
 
 def list_lock(q, required=False):
-    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，池放的整条清单改 current（cur_lock）都在它里面，
+    """清单短锁：清单旁的 <清单>.lock（queuectl 远端脚本锁的同一个文件）。共享清单的认领、握手、收尾与受控编辑，整条清单改 current（cur_lock）都在它里面，
     required=True 锁不上就抛 OSError（不写）。锁顺序：reg_lock → 清单锁。"""
     return _C.flock(q["jobs_path"], required=required)
 
 
 def cur_lock(q):
-    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：池放过来的清单（登记里有 pool）可能正被 pool-migrate 原地转成共享，
-    池内别的主机已经在清单短锁里认领，这边也在同一把锁里读改写，不互相吞掉对方刚写的行（#581）；锁不上照旧不加锁。
-    别的清单只有放它的那一台改 current，不加锁（同以前）。
-    可删（#671 PR4a）：池放过来的整条登记 2026-12-05 起不再产生，迁移窗口过后（2026-12-19）删掉，整条清单一律不加锁。"""
-    if q.get("pool") and os.path.isdir(os.path.dirname(q["jobs_path"])):
+    """整条清单的 worker 改 current（开跑写行、收尾与接管删行）用的锁：一律在清单短锁里读改写（#581、#671 PR4a）。
+    清单随时可能被 worker add 交给算力池（或部署那次被 pool-migrate 原地转成共享）：放它的那台这一轮还拿着改登记前的队列对象收尾，
+    池内别的主机已经在这把锁里认领，两边不在同一把锁里就会互相吞掉对方刚写的 current 行。开跑、收尾都是逐个任务一次，开销可忽略。
+    清单目录不在或写不了（建不了 .lock）时照旧不加锁，不因此不开跑；锁不上（共享盘没起 lockd）同样照旧。"""
+    d = os.path.dirname(q.get("jobs_path") or "")
+    if d and os.path.isdir(d) and os.access(d, os.W_OK):
         return list_lock(q)
     return contextlib.nullcontext()
 
