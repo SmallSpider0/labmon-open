@@ -1658,7 +1658,7 @@ class SharedScaleBorrowTest(SharedScaleTest):
         sb = next(st for w, st, *_ in res[-len(self.ws):] if w.host == "b0")
         self.assertEqual(sorted({x["project"] for x in sb["shared_lists"]}), ["p0", "p1"])
         cut = sb["shared_lists"][0]["cut"]
-        self.assertTrue(cut and all(u < cut[0] for x in sb["shared_lists"] for u in x["slots"]))   # 借来的主机：约定归还及以后的空位作废
+        self.assertTrue(cut and all(u < cut[0] for x in sb["shared_lists"] for u, _ in x["slots"]))   # 借来的主机：约定归还及以后的空位作废
 
 
 class SelfPoolTest(UnitBase):

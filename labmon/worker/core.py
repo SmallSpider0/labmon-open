@@ -2366,7 +2366,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
                         "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
             # 这台在消费的本池共享清单（#581）：不是这台的登记（登记在池的 shared/），不进 queues，免得看板当成落到这台的池清单去搬
-            # slots：这台能接这条清单一行的空位（何时，forecast.list_slots，#671 PR2）；next：其中最早的；cut：这台的截止 [时刻, 没估时的放不放]（约定归还、续租）；
+            # slots：这台能接这条清单一行的空位 [[何时, 卡序号（不用卡的为 null）]]（forecast.list_slots，#671 PR2）；next：其中最早的时刻；cut：这台的截止 [时刻, 没估时的放不放]（约定归还、续租）；
             # fc：还没认领的行由这台合上各消费者的 slots 推进自己的 plan（全池只推一次，pure.backlog_host 据各台的 next 选，forecast.backlog_sched 推）；
             # drain：认领来源已撤（借用进入归还阶段等，#671），只等手上在跑的行收尾，不再认领、不当积压推演机
             "shared_lists": [{"root": q["root"], "jobs": q["jobs"], "project": q["project"], "pool": q["shared"], "par": q.get("par") or 1,

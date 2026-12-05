@@ -32,6 +32,9 @@ class BacklogSchedTest(UnitBase):
     """backlog_sched 本身：窗口（全池 par）、空位、截止、依赖、几条清单共用一台的空位、排不上的原因。"""
 
     def sched(self, lists, **kw):
+        """units 可只写时刻（各是一张卡）；也可写 [时刻, 卡序号]。"""
+        for L in lists:
+            L["units"] = {h: [u if isinstance(u, list) else [u, i] for i, u in enumerate(us)] for h, us in (L.get("units") or {}).items()}
         out, stuck = self.m.backlog_sched(T, [dict({"project": "pa", "par": 1, "since": T, "run": [], "cuts": {}}, **L) for L in lists], **kw)
         return {e["name"]: (round((e["t0"] - T) / 60), e["t1"] and round((e["t1"] - T) / 60)) for e in out}, stuck
 
@@ -91,6 +94,27 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(got, {"u": (0, None)})
         self.assertIn("前面的 u 不知道要跑多久", stuck["q"])
 
+    def test_multi_gpu_row_needs_distinct_cards(self):
+        # Codex 审查 P2：一张卡按显存放得下两行时有两个空位，但要 2 张卡的行不能拿同一张卡的两个空位
+        got, stuck = self.sched([{"key": "q", "jobs": [row("g2", 60, ngpu=2)], "units": {"a": [[T, 0], [T, 0]]}}])
+        self.assertEqual(got, {})
+        got, _ = self.sched([{"key": "q", "jobs": [row("g2", 60, ngpu=2)], "units": {"a": [[T, 0], [T, 0], [T + 600, 1]]}}])
+        self.assertEqual(got, {"g2": (10, 70)})
+
+    def test_excl_row_takes_whole_card(self):
+        # 独占的行占着整张卡：别的清单放得下两行的那张卡上，它跑着时第二个空位也不给别人
+        got, _ = self.sched([{"key": "q1", "jobs": [row("x", 60, excl=True)], "units": {"a": [[T, 0]]}},
+                             {"key": "q2", "project": "pb", "since": T + 1, "jobs": [row("y", 30)], "units": {"a": [[T, 0], [T, 0]]}}])
+        self.assertEqual(got, {"x": (0, 60), "y": (60, 90)})
+
+    def test_gang_rows_not_scheduled(self):
+        # Codex 审查 P2：成组的行（交给算力池的清单本来不收 gang=）不当普通行排出时刻，占着窗口、写原因、记 on_dep
+        od = {}
+        got, stuck = self.sched([{"key": "q", "jobs": [dict(row("g1", 60), gang="G"), row("j2", 60)], "units": {"a": [T, T]}}], on_dep=od)
+        self.assertEqual(got, {})
+        self.assertIn("成组 G", stuck["q"])
+        self.assertEqual(od, {"q": "g1"})
+
     def test_no_units(self):
         got, stuck = self.sched([{"key": "q", "jobs": [row("j1", 30)], "units": {}}])
         self.assertEqual(got, {})
@@ -102,12 +126,26 @@ class BacklogSchedTest(UnitBase):
         S = {"cards": cards, "owner": {"G2"}, "unacct": set(), "cpu_cap": 16.0}
         done = [{"gpus": ["G0"], "t1": T + 600}, {"gpus": ["G0"], "t1": T + 1200}, {"gpus": ["G1"], "t1": None}]
         sl = self.m.list_slots([row("a", 60, vram=30.0)], S, done, T)
-        self.assertEqual(sl, [T + 1200, T + 1200])                                    # G1 不知道何时空出、G2 有保活、G3 放不下
-        self.assertEqual(self.m.list_slots([row("a", 60, vram=10.0)], S, [], T), [T] * 5)   # 两张 80G 各两行、20G 的一行
-        self.assertEqual(self.m.list_slots([row("a", 60, vram=10.0, excl=True)], S, [], T, allowed=[0, 1]), [T, T])
+        self.assertEqual(sl, [[T + 1200, 0], [T + 1200, 0]])                          # G1 不知道何时空出、G2 有保活、G3 放不下；空位带卡号
+        self.assertEqual(self.m.list_slots([row("a", 60, vram=10.0)], S, [], T), [[T, 0], [T, 0], [T, 1], [T, 1], [T, 3]])   # 两张 80G 各两行、20G 的一行
+        self.assertEqual(self.m.list_slots([row("a", 60, vram=10.0, excl=True)], S, [], T, allowed=[0, 1]), [[T, 0], [T, 1]])
         self.assertEqual(self.m.list_slots([row("a", 60, vram=30.0)], S, done, T, cut=(T + 900, True)), [])
-        self.assertEqual(self.m.list_slots([row("c", 60, ngpu=0, cpus=4.0)], S, done, T), [T] * 4)   # 不用卡的：按核数，此刻就能接
+        self.assertEqual(self.m.list_slots([row("c", 60, ngpu=0, cpus=4.0)], S, done, T), [[T, None]] * 8)   # 读不到配额（不记 CPU）：此刻就能接
         self.assertEqual(self.m.list_slots([row("h", None, hold=True)], S, done, T), [])   # 没有要占空位的行
+
+    def test_cpu_slots_follow_cpu_accounting(self):
+        # Codex 审查 P2：纯 CPU 的空位按 CPU 记账（同真放行的 cpu_room_for）算何时腾出：8 核里 4 核被一个还要跑 60 分钟的任务占着，
+        # 每行 4 核：第一个空位此刻就有，第二个要等它跑完；推演排上的任务同样占核
+        S = {"cards": [], "owner": set(), "unacct": set(), "cpu_cap": 8.0, "cpu_room": 8.0, "jobs": [], "ngpus": 0}
+        done = [{"gpus": [], "t0": T - 600, "t1": T + 3600, "cpu": 4.0}]
+        cpu = self.m.cpu_after(S, done, T)
+        self.assertEqual(self.m.list_slots([row("c", 10, ngpu=0, cpus=4.0)], S, done, T, cpu=cpu), [[T, None], [T + 3600, None]])
+        done.append({"gpus": [], "t0": T + 600, "t1": T + 1800, "cpu": 4.0})           # 推演里 10 分钟后另有一个 4 核的任务开跑
+        cpu = self.m.cpu_after(S, done, T)
+        self.assertEqual(self.m.list_slots([row("c", 10, ngpu=0, cpus=4.0)], S, done, T, cpu=cpu), [[T + 1800, None], [T + 3600, None]])
+        done.append({"gpus": [], "t0": T, "t1": None, "cpu": 4.0})                      # 不知道何时跑完的一直占着
+        cpu = self.m.cpu_after(S, done, T)
+        self.assertEqual(self.m.list_slots([row("c", 10, ngpu=0, cpus=4.0)], S, done, T, cpu=cpu), [[T + 3600, None]])
 
 
 class BacklogForecastTest(UnitBase):
@@ -196,7 +234,21 @@ class BacklogForecastTest(UnitBase):
             st = {w.host: self.tick(w) for w in (self.w, self.o, self.b)}
         sb = st["b"]["shared_lists"][0]
         self.assertEqual(sb["cut"], [round(at), True])
-        self.assertTrue(sb["slots"] and all(u < at for u in sb["slots"]))           # 手上那一行 60 分钟后跑完时空出（早于约定）
+        self.assertTrue(sb["slots"] and all(u < at for u, _ in sb["slots"]))           # 手上那一行 60 分钟后跑完时空出（早于约定）
         fc = self.backlog(st)
         # 三台各跑一行；b 60 分钟后的空位再接一行约定前跑不完（截止前的准入按 60 × 余量 1.5 = 90 分钟），积压只派给池内两台
         self.assertEqual(sorted(fc.values()), [60, 60, 120], fc)
+
+    def test_own_row_after_backlog_does_not_hold_its_slot(self):
+        # Codex 审查 P2：本机普通清单的 b1 after= 共享积压的 a2，两者都要同一张卡。b1 等 a2 跑完才排，算 a2 的空位时不能把 b1 算进去，
+        # 不然 a2 要等 b1、b1 又等 a2，几遍推演越推越晚（改前 6 遍后 b1 在 540 分钟、a2 在 600 分钟）
+        Path(self.o.p.sched).write_text(json.dumps({}))                               # 只有 t 一台领这条共享清单
+        self.shared(["a1|%s   # vram=30 est_min=60" % gate(self.d, "ga1"), "a2|true   # vram=30 est_min=60"], par=1)
+        self.hosts.queues({"b": ["b1|true   # vram=30 est_min=60 after=a2"]}, "pa")
+        self.hosts.register("t", "b", "pa")
+        for _ in range(3):
+            st = self.tick(self.w)
+        self.assertEqual([j["name"] for j in self.w.running.values()], ["a1"])
+        pl = {j["name"]: round((j["t0"] - self.hosts.now()) / 60) for ln in st["plan"]["lanes"] for j in ln["jobs"] if not j.get("run")}
+        self.assertEqual(pl, {"a2": 60, "b1": 120}, st["plan"])
+        self.assertEqual([u[0] for u in st["shared_lists"][0]["slots"]], [st["shared_lists"][0]["next"]])

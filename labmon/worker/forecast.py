@@ -143,6 +143,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         ends[(r["project"], r["name"])] = e["t1"]       # 同一遍里排在它后面、等它的任务就能看到
         S["jobs"].append(dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
                               **({"cap_new": True} if r.get("cap_new") else {})))
+        e["cpu"] = S["jobs"][-1]["cpu"]           # 记账的核数（共享清单的纯 CPU 空位按它算何时腾出，list_slots）
         rows.append((r["project"], r["cards"], t, e["t1"]))
         out.append(e)
         ends_at.append(e["t1"])
@@ -255,13 +256,39 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     return out, stuck
 
 
-def list_slots(jobs, S, done, now, cut=None, allowed=None):
-    """这台能接算力池共享清单（#581、#671 PR2）一行的空位：何时能接（epoch 秒，升序，最多 本机卡数 × 2 个），写进状态 shared_lists[].slots，
-    积压推演机（backlog_sched）把各消费者的合起来推还没认领的行。只从本机这一轮的推演里取，不另推：
+def cpu_after(S, done, now):
+    """这台此后各时刻起一直至少空着几核 [(时刻, 核数)]（升序；读不到配额为 None）：纯 CPU 的行能接几行、何时能接（list_slots）用。
+    同真放行与推演的 CPU 记账（cpu_room_for：labmon 全停时能给纯 CPU 任务的核数，已扣 labmon 之外的、给对方留的与 GPU 保底核数；
+    各任务按记账的 cpu 占到它预计跑完，不知道何时跑完的一直占着）。done：开始时在跑的加推演排上的（simulate 的排上的带 cpu）。"""
+    room = _S.cpu_room_for({"ngpu": 0}, S)
+    if room is None:
+        return None
+    d = {now: 0.0}
+    for y in done:
+        c, t1 = float(y.get("cpu") or 0.0), y.get("t1")
+        if c <= 0 or (t1 is not None and t1 <= now):
+            continue
+        t0 = max(now, y.get("t0") or now)
+        d[t0] = d.get(t0, 0.0) + c
+        if t1 is not None and t1 > t0:
+            d[t1] = d.get(t1, 0.0) - c
+    out, used = [], 0.0
+    for t in sorted(d):
+        used += d[t]
+        out.append([t, room - used])
+    for k in range(len(out) - 2, -1, -1):     # 此后一直：往后取最小
+        out[k][1] = min(out[k][1], out[k + 1][1])
+    return out
+
+
+def list_slots(jobs, S, done, now, cut=None, allowed=None, cpu=None):
+    """这台能接算力池共享清单（#581、#671 PR2）一行的空位 [[何时能接（epoch 秒）, 卡序号（不用卡的为 None）]]（按时刻升序，最多 本机卡数 × 2 个），
+    写进状态 shared_lists[].slots，积压推演机（backlog_sched）把各消费者的合起来推还没认领的行。只从本机这一轮的推演里取，不另推：
     - 要卡的清单：各张显存总量够这条清单最大一类的卡（S 是 sim_snapshot 换过的快照，total 已扣掉 labmon 之外的与给对方留的；
-      停不了的保活、外部占卡暂停放行的不算），在本机 plan（done：开始时在跑的加推演排上的，不含积压）里最后一行何时跑完；
-      一张卡按显存放得下几行算几个空位（最多 2；独占的 1）；卡上有不知道何时跑完的不算；
-    - 不用卡的清单：此刻起就能接，按核数（cpu_cap ÷ 每行核数）算几个，同样最多 本机卡数 × 2（没卡按 1 张算）；
+      停不了的保活、外部占卡暂停放行的不算），在本机 plan（done：开始时在跑的加推演排上的，不含积压与等着积压的）里最后一行何时跑完；
+      一张卡按显存放得下几行算几个空位（最多 2；独占的 1），空位带卡号，要几张卡的行只能从不同的卡各取一个；卡上有不知道何时跑完的不算；
+    - 不用卡的清单：按 CPU 记账（cpu：cpu_after 的结果，同真放行的 cpu_room_for）第 k 个空位在此后一直空着 k 行核数的最早时刻；
+      读不到配额（不记 CPU）的此刻起就能接；同样最多 本机卡数 × 2（没卡按 1 张算）；
     - cut（cutoff 的 (时刻, 没估时的放不放)）：截止（约定归还、续租）及以后的空位作废，同真放行到点不放；
     - allowed：清单登记的能用的卡序号（None 不限）。
     jobs：这条清单还没认领的行（job_spec），为空时没有空位（没什么可接）。"""
@@ -284,14 +311,20 @@ def list_slots(jobs, S, done, now, cut=None, allowed=None):
             f = free.get(c["uuid"])
             if f is None or c["total"] < need:
                 continue
-            ts += [f] * (1 if excl else 2 if need <= 0 else min(2, int(c["total"] // need)))
+            ts += [(f, c["i"])] * (1 if excl else 2 if need <= 0 else min(2, int(c["total"] // need)))
     else:
-        cpus = max(float(x["cpus"] or 0) for x in rows)
-        cc = S.get("cpu_cap")
-        ts = [now] * (cap if not cpus or not cc else min(cap, max(1, int(cc // cpus))))
+        need = max(float(_S.cpu_give(x["cpus"] or 0, S.get("cpu_cap"), 0, _S.snap_ngpus(S))) for x in rows)
+        if cpu is None or need <= 0:
+            ts = [(now, None)] * cap
+        else:
+            for k in range(1, cap + 1):
+                t = next((t for t, c in cpu if c >= k * need - 1e-6), None)
+                if t is None:
+                    break
+                ts.append((t, None))
     if cut:
-        ts = [x for x in ts if x < cut[0]]
-    return sorted(round(x) for x in ts)[:cap]
+        ts = [x for x in ts if x[0] < cut[0]]
+    return [[round(t), i] for t, i in sorted(ts, key=lambda x: (x[0], -1 if x[1] is None else x[1]))[:cap]]
 
 
 def backlog_sched(now, lists, ends=None, dead=(), horizon=None, on_dep=None):
@@ -301,48 +334,69 @@ def backlog_sched(now, lists, ends=None, dead=(), horizon=None, on_dep=None):
     同 Slurm 的分区队列与回填：行不预先绑到哪台，谁先空出谁领，回填只用来估时刻，不搬已排的行。
     - lists：[{key（队列 key）, project, par（全池合计）, since（队首开始等的时刻）, jobs [job_spec…，清单顺序，只含还没认领的],
       run [(项目, 任务, 预计结束或 None)…：全池已认领在跑的，本机的与别处认领着的；None 不知道何时跑完，一直占着 par],
-      units {主机: [何时能接一行…]}（各消费者状态 shared_lists[].slots，本机取这一轮的 list_slots）,
+      units {主机: [[何时能接一行, 卡序号或 None]…]}（各消费者状态 shared_lists[].slots，本机取这一轮的 list_slots）,
       cuts {主机: (截止时刻, 没估时的放不放)}（那台的 cutoff：约定归还、续租前跑不完的不派给它，同真放行的 override_hit）}]；
     - 窗口同 simulate 与认领：清单顺序里还没排上的前 par − 在跑数 行；写了依赖的等依赖满足（ends、dead 同 simulate，排上的随时记进 ends），
       依赖还没满足的占着窗口的那一格；占位任务不占空位，结束取依赖满足的时刻；
-    - 同一台的空位按序号（第 j 个最早空出的）在几条清单之间共用：一条清单的行占了它，别的清单在那台的第 j 个空位也要等它跑完；
+    - 同一台的空位按 (卡, 这张卡的第几个) 在几条清单之间共用（不用卡的按第几个）：一条清单的行占了它，别的清单在那台的这个空位也要等它跑完；
       几条清单在同一时刻轮流各领一行（按 since），不让一条先领光；
-    - 要几张卡的行在同一台上取几个空位；时长按推演机自己的估计（job_spec 的 dur；截止前的准入用 cut）。
+    - 要几张卡的行在同一台上从不同的卡各取一个空位；时长按推演机自己的估计（job_spec 的 dur；截止前的准入用 cut）；
+    - 成组的行（gang=，交给算力池的清单本来不收，pool_refuse）不排：同组凑不齐时真放行也不放，占着窗口、写原因。
     on_dep（同 simulate）：排不上的停在依赖上的记 {队列 key: 那一行}。
     返回 (排上的 [{key, lane, name, project, t0, t1, gpus [], after}], 排不上的 {队列 key: 原因})。"""
     horizon = _C.FORECAST_S if horizon is None else horizon
     ends, end_t, ev, busy, out = dict(ends or {}), now + horizon, set(), {}, []
     st = []
     for L in sorted(lists, key=lambda L: (L["since"], L["key"])):
-        units = {h: sorted(ts) for h, ts in (L.get("units") or {}).items() if ts}
+        units = {}
+        for h, ts in (L.get("units") or {}).items():
+            n, us = {}, []
+            for u, c in sorted(ts, key=lambda x: (x[0], -1 if x[1] is None else x[1])):
+                n[c] = n.get(c, 0) + 1
+                us.append((u, c, (h, c, n[c])))       # 共用的身份：(主机, 卡, 这张卡的第几个)
+            if us:
+                units[h] = us
         run = [list(x) for x in L.get("run") or ()]
-        for ts in units.values():
-            ev.update(u for u in ts if u > now)
+        for us in units.values():
+            ev.update(u for u, _, _ in us if u > now)
         ev.update(x[2] for x in run if x[2] is not None and x[2] > now)
         st.append({"L": L, "units": sorted(units.items()), "cuts": L.get("cuts") or {}, "run": run, "left": list(range(len(L["jobs"]))),
-                   "blocked": None, "never": None, "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]]})
+                   "blocked": None, "gang": None, "never": None, "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]]})
     ev = list(ev)                             # 事件时刻：各空位空出、在跑的跑完（同一时刻只放一次），之后排上的跑完与依赖满足时再放
     heapq.heapify(ev)
 
     def free_units(s, r, t):
-        """这一行此刻能用的空位：同一台上要几个取几个（不用卡的、占位以外的都至少一个），取最早空出的那台，同时刻按主机 id。"""
+        """这一行此刻能用的空位：同一台上要几张卡从不同的卡各取一个（不用卡的取一个），取最早空出的那台，同时刻按主机 id。"""
         n, best = max(1, r["ngpu"]), None
-        for h, ts in s["units"]:
+        for h, us in s["units"]:
             cut = s["cuts"].get(h)
             if cut:
                 cm = _S.cut_min(r)
                 if t >= cut[0] or (cm is None and not cut[1]) or (cm is not None and not _S.fits_before(t, cm, cut[0], 1)):
                     continue
-            ok = []
-            for j, u in enumerate(ts):
-                b = busy.get((h, j), u)
+            ok, cards = [], set()
+            for u, c, key in us:
+                b = busy.get(key, u)
                 f = None if b is None else max(u, b)
                 if f is not None and f <= t:
-                    ok.append((f, j))
-            if len(ok) >= n:
-                ok.sort()
-                if best is None or ok[0][0] < best[0]:
-                    best = (ok[0][0], [(h, j) for _, j in ok[:n]])
+                    ok.append((f, c, key))
+            ok.sort(key=lambda x: x[0])
+            got = []
+            for f, c, key in ok:
+                if n > 1 and (c is None or c in cards):   # 多卡的行：每张卡只取一个空位
+                    continue
+                if r["excl"] and c is not None:   # 独占的行：这张卡的两个空位都空着才放，两个一起占（别的清单也不再放上来）
+                    other = (h, c, 3 - key[2])
+                    b = busy.get(other)
+                    if key[2] > 2 or (other in busy and (b is None or b > t)):
+                        continue
+                    key = (key, other)
+                cards.add(c)
+                got.append((f, key))
+                if len(got) >= n:
+                    break
+            if len(got) >= n and (best is None or got[0][0] < best[0]):
+                best = (got[0][0], [k for _, key in got for k in (key if isinstance(key[0], tuple) else (key,))])
         return best and best[1]
 
     def step(s, t):
@@ -351,12 +405,15 @@ def backlog_sched(now, lists, ends=None, dead=(), horizon=None, on_dep=None):
         nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
         win = s["left"][:max(0, (L.get("par") or 1) - nrun)]
         if win:
-            s["blocked"] = None
+            s["blocked"] = s["gang"] = None
         for i in win:
             r, dk = L["jobs"][i], s["dk"][i]
             d = _DP.dep_end(dk, t, ends, dead) if dk else None
             if dk and d is None:              # 依赖满足不了或不知道何时满足：占着窗口的这一格
                 s["blocked"] = i if s["blocked"] is None else s["blocked"]
+                continue
+            if r.get("gang"):                 # 成组的行不排（同组凑不齐真放行也不放）：占着窗口的这一格
+                s["gang"] = i if s["gang"] is None else s["gang"]
                 continue
             if d and d > t:
                 heapq.heappush(ev, d)
@@ -401,10 +458,12 @@ def backlog_sched(now, lists, ends=None, dead=(), horizon=None, on_dep=None):
             continue
         L, never, k = s["L"], s["never"], s["L"]["key"]
         b = None if s["blocked"] is None else L["jobs"][s["blocked"]]
-        if on_dep is not None and (never["hold"] if never else b):
-            on_dep[k] = (never or b)["name"]
+        g = None if s["gang"] is None else L["jobs"][s["gang"]]
+        if on_dep is not None and (never["hold"] if never else b or g):
+            on_dep[k] = (never or b or g)["name"]
         stuck[k] = ("前面的占位任务不知道何时放行" if never["hold"] else "前面的 %s 不知道要跑多久（没估时也没有同类历史）" % never["name"]) if never \
             else "%s 等的 %s 跑不成或不知道何时跑完" % (b["name"], _DP.dep_names(s["dk"][s["blocked"]], L["project"])) if b \
+            else "%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"]) if g \
             else "共享清单在池内别的主机上认领着的行不知道何时跑完（所在主机失联或推演不出），占满了全池并行数" \
             if any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"]) \
             else "领这条共享清单的主机此刻都接不了它的行（被临时指令挡住、卡放不下这一类，或约定归还前跑不完）" if not s["units"] \
@@ -469,20 +528,32 @@ class ForecastMixin:
         out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out
 
-    def shared_backlog(self, now, shl, shq, speers, base, out, owner_extra, ends, on_dep):
+    def shared_backlog(self, now, shl, shq, speers, base, out, owner_extra, ends, on_dep, waits):
         """算力池共享清单（#671 PR2）：本机能接各条一行的空位（list_slots，写进 shq 的 slots、next，状态 shared_lists 带上），
         本机是积压推演机的那几条再把别的消费者上一轮报的空位与截止（shared_peers）合上，按列表调度推还没认领的行（backlog_sched）。
         shl：forecast 拼好的共享清单 {队列 key: simulate 的队列项 + ext（别处认领着的 [(项目, 任务, 预计结束)]）+ allowed_gpus}；
-        base、out：开始时的快照与这一遍推演排上的（本机 plan，不含积压）；ends：这一遍的依赖预计结束（含本机推演的）。
+        base、out：开始时的快照与这一遍推演排上的（本机 plan，不含积压）；ends：这一遍的依赖预计结束（含本机推演的）；waits：写了依赖的任务（forecast 的）。
+        本机推演里等着积压的行（直接或隔几层 after= 共享清单还没认领的行）不算占着空位：它们要等积压跑完才排，算进去积压就要等它们，
+        依赖倒过来、几遍推演越推越晚（Codex 审查 P2）。
         返回 backlog_sched 的 (排上的, 排不上的)，本机不推积压时为空。"""
         cut = self.cutoff()
         S = sim_snapshot(base, cut, owner_extra=owner_extra)
-        done = base["jobs"] + out
+        down = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
+        grow = True
+        while grow:                               # 等着积压的（隔几层也算）：按 after= 往下找，直到不再多
+            grow = False
+            for e in out:
+                k = (e["project"], e["name"])
+                if k not in down and any((p, n) in down for p, n, _ in waits.get((e["key"], e["name"])) or ()):
+                    down.add(k)
+                    grow = True
+        done = base["jobs"] + [e for e in out if (e["project"], e["name"]) not in down]
+        cpu = cpu_after(S, done, now)
         lists = []
         for k, x in shl.items():
             v = shq[k]
-            v["slots"] = list_slots(x["jobs"], S, done, now, cut, x["allowed_gpus"])
-            v["next"] = v["slots"][0] if v["slots"] else None
+            v["slots"] = list_slots(x["jobs"], S, done, now, cut, x["allowed_gpus"], cpu)
+            v["next"] = v["slots"][0][0] if v["slots"] else None
             if cut:
                 v["cut"] = [round(cut[0]), bool(cut[1])]
             if not (v["fc"] and x["jobs"]):
@@ -535,7 +606,7 @@ class ForecastMixin:
                 tuple((q["key"], fchs[q["key"]],
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
                                     for c in _Q.claims(q))),
-                       tuple(sorted((h, tuple(round(u / 60) for u in x.get("slots") or ()), tuple(x.get("cut") or ()))
+                       tuple(sorted((h, tuple((round(u / 60), c) for u, c in x.get("slots") or ()), tuple(x.get("cut") or ()))
                                     for h, x in speers[q["key"]].items() if h != self.host)) if fchs[q["key"]] == self.host else ())
                       for q in queues if q.get("shared")))
         if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
@@ -646,7 +717,7 @@ class ForecastMixin:
                                   gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus)
             if shl:                               # 共享清单的积压：本机的空位取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, out, g_gpus, ends_in, on_dep)
+                bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, out, g_gpus, ends_in, on_dep, waits)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
