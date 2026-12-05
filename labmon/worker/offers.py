@@ -80,7 +80,8 @@ class OffersMixin:
             rows = self.list_of(os.path.join(ln["root"], ln["queue"]))
             hs = _Q.first_rows(rows or [])
             times = {j["name"]: j for j in (pl.get(key) or {}).get("jobs") or []}
-            pend = [(n, hs.get(n), (times.get(n) or {}).get("t0"), (times.get(n) or {}).get("t1")) for n in ln["jobs"] if n not in cur]
+            skip = set(ln.get("frozen") or ()) | set(ln.get("verify") or ())   # 冻结、待核验（#581；切回整条后标记还在）：推演不排、项目方重试前不会跑，不挪也不算进整批
+            pend = [(n, hs.get(n), (times.get(n) or {}).get("t0"), (times.get(n) or {}).get("t1")) for n in ln["jobs"] if n not in cur and n not in skip]
             if not pend and not cur:
                 continue
             ce = [(times.get(n) or {}).get("t1") for n in cur]   # 在跑的（并行清单有几行，#147）预计结束里最晚的；有一个不知道为 None

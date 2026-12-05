@@ -1649,27 +1649,46 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         """各认领来源（shared_sources）的共享登记目录（hosts/<池伪主机 id>/shared，#581）里的清单：每条带 shared 与 pool（池 id），几台逐行认领，
         不参与“同一条清单只归一台”的比较（peer_regs），也不转休眠（几台各认各的行，空着的每轮只读标记）。taken 是本机登记已用的 key。
         来源撤了（借用进入归还阶段、改了给哪些项目用，#671）而本机手上还有这条清单的认领行在跑的，照旧带上、标 drain：
-        在跑的照常核对身份、收尾，不再认领新行（shared_round），也不当积压推演机（forecast）。"""
+        在跑的照常核对身份、收尾，不再认领新行（shared_round），也不当积压推演机（forecast）。重启后还没接管时按上一份状态（running[].shared）
+        认这样的行（进程还在的），adopt_left 才能按共享身份与 attempt 接管、被收回的按隔离停下，不当成普通清单记 .failed。"""
         out = []
         for pid, ps in self.shared_sources():
-            d = os.path.join(_C.HOME, "hosts", _P.pool_host_id(pid), _P.SHARED_SUB)
-            if not os.path.isdir(d):
-                continue
-            for f, reg, rsig, mtime, _changed in _Q.regs(d, cache=self.shared_cache, with_meta=True):
-                if isinstance(reg, Exception) or not isinstance(reg, dict) or not (reg.get("root") and reg.get("jobs") and reg.get("project")):
-                    continue
-                if (allowed is not None and reg["project"] not in allowed) or (ps is not None and reg["project"] not in ps) or reg.get("_slug") in taken:
-                    continue
-                try:
-                    out.append(dict(_Q.load_queue(reg), file=f, _mtime=mtime, _rsig=rsig, _reg=reg, shared=pid, pool=pid))
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    continue
+            out += self.shared_dir(pid, lambda reg, ps=ps: (allowed is None or reg["project"] in allowed) and (ps is None or reg["project"] in ps)
+                                   and reg.get("_slug") not in taken)
         have = {q["key"] for q in out}
         for j in self.running.values():
             q = j.get("q") or {}
             if q.get("shared") and q["key"] not in have and q["key"] not in taken:
                 have.add(q["key"])
                 out.append(dict(q, drain=True))
+        # 重启时（还没接管）上一份状态里共享清单的认领行进程还在、来源已撤的：照样带成收尾车道，adopt_left 按共享身份接管、核对 current
+        left = {}
+        for j in (getattr(self, "prev", None) or {}).values():
+            sh, root, jobs = j.get("shared"), j.get("root"), j.get("queue")
+            if (isinstance(sh, str) and _P.POOL_ID_RE.fullmatch(sh) and root and jobs and not any(_P.same_list(q, root, jobs) for q in out)
+                    and not any(r.get("name") == j.get("name") and r.get("pid") == j.get("pid") for r in self.running.values())
+                    and j.get("pid") and _C.alive(j["pid"], ("labmon-job:" + str(j.get("name")),))):
+                left.setdefault(sh, []).append((root, jobs))
+        for pid, ls in sorted(left.items()):
+            for q in self.shared_dir(pid, lambda reg, ls=ls: reg.get("_slug") not in taken and any(_P.same_list(reg, r, jb) for r, jb in ls)):
+                if q["key"] not in have:
+                    have.add(q["key"])
+                    out.append(dict(q, drain=True))
+        return out
+
+    def shared_dir(self, pid, keep):
+        """池 pid 的共享登记目录（hosts/<池伪主机 id>/shared）里 keep(登记) 为真、读得出的清单，每条带 shared 与 pool（池 id）。"""
+        d = os.path.join(_C.HOME, "hosts", _P.pool_host_id(pid), _P.SHARED_SUB)
+        if not os.path.isdir(d):
+            return []
+        out = []
+        for f, reg, rsig, mtime, _changed in _Q.regs(d, cache=self.shared_cache, with_meta=True):
+            if isinstance(reg, Exception) or not isinstance(reg, dict) or not (reg.get("root") and reg.get("jobs") and reg.get("project")) or not keep(reg):
+                continue
+            try:
+                out.append(dict(_Q.load_queue(reg), file=f, _mtime=mtime, _rsig=rsig, _reg=reg, shared=pid, pool=pid))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
         return out
 
     def publish(self, j):
@@ -2059,7 +2078,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if c[3] and c[3] != self.host and c[3] in self.gone:
                 self.settle_gone(q, c)
             elif self.orphan_claim(q, c):
-                self.settle_gone(q, c, "认领它的主机 %s 已不再领这个池的共享清单" % c[3])
+                self.settle_gone(q, c, "认领它的主机 %s 已不再领这条共享清单" % c[3])
             elif _Q.run_elsewhere(self.host, q, c, self.gone):
                 others.append(c)
             else:
@@ -2091,11 +2110,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def orphan_claim(self, q, c):
         """共享清单 current 里别的主机认领着的一格 c 是不是已没人管（#671）：那台此刻有新鲜状态（peers 读到的，没过期、没 worker stop），
-        状态写在认领之后一分钟以上，却已不在领这个池（pure.consumes）、在跑的任务里也没有这一行。借来的主机容器换了、归还后同一 id 换成持有人自己的 worker
-        （看板不把它算归还）时会这样：那一格的进程随旧容器没了，再没有 worker 会收它。同 settle_gone 由领这个池的任一台代收。"""
+        状态写在认领之后一分钟以上，却已不领、不收尾这条清单（不在领这个池（pure.consumes），或领着这个池却只领别的项目、shared_lists 里没有这条，
+        借来的主机改了借给哪些项目时会这样）、在跑的任务里也没有这一行。借来的主机容器换了、归还后同一 id 换成持有人自己的 worker
+        （看板不把它算归还）时也会这样：那一格的进程随旧容器没了，再没有 worker 会收它。同 settle_gone 由领这个池的任一台代收。"""
         name, _pid, t0, who = c[:4]
         st = self.peer_st.get(who) if who and who != self.host else None
-        if not st or _P.consumes(st, q["shared"]) or (st.get("t") or 0) < (t0 or 0) + 60:
+        if not st or (st.get("t") or 0) < (t0 or 0) + 60:
+            return False
+        if _P.consumes(st, q["shared"]) and any(_P.same_list(q, x.get("root"), x.get("jobs")) for x in st.get("shared_lists") or []):
             return False
         return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
 
@@ -2363,7 +2385,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"),
                              # 受控人工终止进行中状态（#340，仅含 epoch 秒，接管时找回）
                              killing=j.get("killing"),
-                             attempt=j.get("attempt"))   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）
+                             attempt=j.get("attempt"),   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）
+                             # 共享清单的池 id（#671）：来源已撤（借用进入归还阶段）时重启，shared_regs 按它把那条清单带成收尾车道，接管不丢共享身份
+                             shared=(j.get("q") or {}).get("shared"))
                         for j in self.running.values()],
             "external": [dict(self.job_view(e), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
             "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
