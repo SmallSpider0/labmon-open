@@ -1616,10 +1616,11 @@ class SharedScaleTest(UnitBase):
         """LABMON_BENCH=1 时打出每台每轮的平均秒数、simulate 次数与事件堆操作次数（PR 正文的改前改后数字，同机同输入）。"""
         res = self.measure(rounds=3)[len(self.ws):]
         n = len(res)
-        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d），place %.0f 次（最多 %d）" % (
+        room = [len(json.dumps(x[1].get("shared_room"), separators=(",", ":"))) for x in res]    # 状态里容量快照的体积（字节）
+        line = "%s：%d 台（借来 %d）× %d 卡，%d 条 × %d 行；每台每轮 %.3f 秒，simulate %.1f 次，事件堆 %.1f 次（最多 %d），place %.0f 次（最多 %d），shared_room %d–%d 字节" % (
             type(self).__name__, len(self.ws), self.BORROW, self.GPUS.count(",") + 1, self.LISTS, self.ROWS,
             sum(x[2] for x in res) / n, sum(x[3] for x in res) / n, sum(x[5] for x in res) / n, max(x[5] for x in res),
-            sum(x[6] for x in res) / n, max(x[6] for x in res))
+            sum(x[6] for x in res) / n, max(x[6] for x in res), min(room), max(room))
         if os.environ.get("LABMON_BENCH"):
             print("\n" + line)
         return res
@@ -1650,7 +1651,7 @@ class SharedScaleTest(UnitBase):
 
 class SharedScaleBorrowTest(SharedScaleTest):
     """#671 PR2 的规模（设计第八节最坏规模）：一个共享盘 6 台（4 台池成员 + 2 台借来的主机，只领 p0、p1，约定 2 天后归还），每台 8 卡，
-    20 条共享清单 × 10 行积压、5 个项目。积压只由积压推演机按各台报的空位用事件堆推一次（backlog_sched），别的成员不再另推一遍 simulate（probes）。"""
+    20 条共享清单 × 10 行积压、5 个项目。积压只由积压推演机按各台报的容量快照用事件堆推一次（backlog_sched），别的成员不再另推一遍 simulate（probes）。"""
 
     ROWS, BORROW, GPUS = 10, 2, ",".join("GPU-%02d:81920:81920" % i for i in range(8))
 
@@ -1661,13 +1662,13 @@ class SharedScaleBorrowTest(SharedScaleTest):
             self.assertLess(took, 5.0, (w.host, took))
             # 卡多、积压按 par 排：改前（同机同输入）每台每轮 simulate 平均约 3 次（非积压推演机另推一遍 probes），改后约 2 次
             self.assertLess(sims, 10, (w.host, sims))
-            # 事件堆：每行进出堆常数次，加上各台空位的时刻（R + 空位数）× 常数，远小于每行一遍 simulate
+            # 事件堆：每行进出堆常数次，加上各台本机行跑完的时刻（R + 行数）× 常数，远小于每行一遍 simulate
             self.assertLessEqual(heap, 10 * (rows + len(self.ws) * 16), (w.host, heap))
         fc = [w.host for w, st, *_ in res[-len(self.ws):] if any(x["fc"] for x in st["shared_lists"])]
         self.assertTrue(fc)                                                          # 有人推积压
         sb = next(st for w, st, *_ in res[-len(self.ws):] if w.host == "b0")
         self.assertEqual(sorted({x["project"] for x in sb["shared_lists"]}), ["p0", "p1"])
-        cut = sb["shared_room"]["cut"]                                               # 借来的主机：容量摘要报约定归还的截止，约定前跑不完的 place 不放
+        cut = sb["shared_room"]["cut"]                                               # 借来的主机：容量快照报约定归还的截止，约定前跑不完的 place 不放
         self.assertTrue(cut and all(x["next"] is None or x["next"] < cut[0] for x in sb["shared_lists"]))
 
 

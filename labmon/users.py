@@ -1729,7 +1729,7 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
-# 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量摘要，带本机各行的 tag 与结束时刻，#671 PR2）：管理员与成员视图共用
+# 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量快照，带本机 plan 各行的名称、记账、tag 与时刻，#671 PR2）：管理员与成员视图共用
 VIEW_INTERNAL = ("dep_miss", "offers", "reg_idle", "pool_heads", "shared_room")
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 

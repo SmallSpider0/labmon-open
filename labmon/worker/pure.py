@@ -445,7 +445,7 @@ def event_sched(now, lists, step, ev=(), end=None):
 
 
 def backlog_host(cands, hyst):
-    """算力池（#581）由哪台把各条共享清单还没认领的行推演进自己的 plan（积压推演机，按池选一台、全池只推一次；它合上各消费者的容量摘要用 forecast.backlog_sched 一起推，#671）。
+    """算力池（#581）由哪台把各条共享清单还没认领的行推演进自己的 plan（积压推演机，按池选一台、全池只推一次；它合上各消费者的容量快照用 forecast.backlog_sched 一起推，#671）。
     cands：{主机: (这台最早能接一行的时刻或 None, 上一轮是不是它)}，forecast.pool_cands 从各台上一轮写在状态 shared_lists 里本池各条的 next（forecast.backlog_next）与 fc 拼（本机取自己上一轮的）。取最早能起的那台，同时刻按主机 id；
     现任（fc 为真的，几台都说是取最早的）比最早的晚不过 hyst 秒就不换（滞回防抖）；都说不出何时能起时留现任，没有现任取 id 最小的。cands 为空返回 None。
     各成员按同一份状态算，结果一致；状态晚一轮时可能有一轮两台都推或都不推，看板合并时同名的取最早的一条（collect._shared_view）。"""

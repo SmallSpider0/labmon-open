@@ -94,7 +94,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     - gangs：成组的组（Worker.gsim）：成员放得下时先留资源（place），本机的成员都留好了、别的主机上的成员预计都到点（at）就一起开跑，
       还没到点的到点再看（同真放行的 gang_commit）；别的主机上有成员说不出何时能放行（at 为 None）的不留、排不上。first：成员最早何时放得下（{(请求 key, 任务): 时刻}，place 写）。
     - book（list，给了才记）：排上的各行的记账行（快照 jobs 的形状，acct_job 的结果加上 key、lane、name、project、t0、t1：excl、tag、hold、cpu、vram 都在），
-      依次追加；共享清单积压推演的容量摘要（shared_room）从它取，不从展示用的结果拼字段。
+      依次追加；共享清单积压推演的容量快照（shared_room）原样报这些行，不从展示用的结果拼字段。
     时长不明的任务（没估时也没有同类历史；占位任务等的条件不知道何时满足）排上后不知道何时结束（t1 为 None）：它那条队列停在它这里，
     要等它腾出资源的任务也排不上（不能当它 0 分钟就跑完，否则后面的全挤在同一刻）。
     - on_dep（forecast 给，dict）：排不上的队列里停在依赖上的记进去 {队列 key: 那一行的任务名}：写了依赖的行依赖满足不了或不知道何时满足，
@@ -265,105 +265,103 @@ def dur_on(r, S, cs):
     return d
 
 
-def cpu_after(S, done, now):
-    """这台此后各时刻起一直至少空着几核 [(时刻, 核数)]（升序；读不到配额为 None）：shared_room 报给积压推演机，它按时刻换进快照的 cpu_room。
-    同真放行与推演的 CPU 记账（cpu_room：labmon 全停时还能给的，已扣 labmon 之外的与给对方留的；GPU 保底核由 place 照常另扣；
-    各任务按记账的 cpu 占到它预计跑完，不知道何时跑完的一直占着）。done：开始时在跑的加推演排上的（simulate 的排上的带 cpu）。"""
-    room = S["cpu_room"]
-    if room is None:
-        return None
-    d = {now: 0.0}
-    for y in done:
-        c, t1 = float(y.get("cpu") or 0.0), y.get("t1")
-        if c <= 0 or (t1 is not None and t1 <= now):
-            continue
-        t0 = max(now, y.get("t0") or now)
-        d[t0] = d.get(t0, 0.0) + c
-        if t1 is not None and t1 > t0:
-            d[t1] = d.get(t1, 0.0) - c
-    out, used = [], 0.0
-    for t in sorted(d):
-        used += d[t]
-        out.append([t, room - used])
-    for k in range(len(out) - 2, -1, -1):     # 此后一直：往后取最小
-        out[k][1] = min(out[k][1], out[k + 1][1])
-    return out
-
-
-ROOM_OTHERS = "这台推演里排着的任务"
+ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle")   # shared_room 的 jobs 每行的各项（顺序即下标）
 
 
 def shared_room(S, done, now, cut=None):
-    """这台给算力池共享清单积压推演的容量摘要（#671 PR2；写进状态 shared_room，积压推演机拼回快照，交给准入核心 place 判，_RoomHost）。
-    只从本机这一轮的推演里取，不另推。S 是 sim_snapshot 换过的快照，done 是本机 plan（开始时在跑的加推演排上的，不含积压与等着积压的）：
-    - cards [[卡序号, 何时空出, 显存 MB, 是不是 MPS]]：本机 plan 里这张卡最后一行何时跑完、之后能给的显存（sim_snapshot 的上限：
-      已扣 labmon 之外的与给对方留的，配了 vram_quota_gb 的按配额）；不放的卡（owner：停不了的保活、对方超出预留；外部占卡 unacct）与上面有不知道何时跑完的不报；
-    - cpu [[时刻, 核]]：此后一直至少空着几核（cpu_after）；读不到配额为 None；cap、ng：CPU 记账上限与卡数（place 的 GPU 保底核按它们算）；
-    - jobs [[何时跑完或 None, 独占, tag]]：本机 plan 里还没跑完的行，按 place 的整机独占（xhost_run、xhost_wait）与 tag 上限要看的报：
-      整机独占的、带有上限的 tag 的各报一条，其余合成一条（最晚跑完的；有不知道何时跑完的为 None）；tags：tag 上限；
-    - cut：截止 [时刻, 没估时的放不放]（约定归还、续租；同真放行的 override_hit，place 的 cut 照它挡）。
-    内存不报（place 里 room 为 None 不判）：要本机此刻的实况，见 docs/worker.md「积压推演不建模的约束」。"""
-    bad = set(S.get("owner") or ()) | set(S.get("unacct") or ())
-    free = {c["uuid"]: now for c in S["cards"] if c["uuid"] not in bad}
+    """这台给算力池共享清单积压推演的容量快照（#671 PR2；写进状态 shared_room）：准入核心 place 要读的快照字段原样报，
+    本机 plan 的记账行逐行报、不合并，积压推演机拼回快照（_RoomHost）后交给 place 判，和本机 simulate 在同一时刻看到的是同一份。
+    只从本机这一轮的推演里取，不另推。S 是 sim_snapshot 换过的快照（推演口径：卡的上限已扣 labmon 之外的与给对方留的），
+    done 是本机 plan 的记账行（快照 jobs 的形状：开始时在跑的加 simulate 的 book；不含积压与等着积压的）：
+    - cards [[卡序号, 显存上限 MB, 空闲 MB, 标记]]：标记 m 是 MPS 卡，o 不放（owner：停不了的保活或对方持续超出预留，k 另标是停不了的保活），
+      u 外部占卡暂停放行（unacct），x 有外部活跃占卡（unacct_info：允许共用卡时不暂停放行，整机独占照样当对方在用）；
+    - ng、cap、cpu：卡数、CPU 记账上限、labmon 全停时还能给的核（cpu_room；读不到配额为 null）；mem [room, margin, limit]（读不到为 null）；tags、os、cut（截止 [时刻, 没估时的放不放]）；
+    - jobs：还没跑完的各行，每行按 ROOM_JOB 的顺序（卡按序号，显存与卡一一对应，MB；idle 是 common.idle_job 认的不占资源的监督进程）。
+      占位任务不占显存、内存、核的不报（place 只看占位任务的这几项）。数值原样报、不取整：place 按它们比大小，取整会在边界上改判。"""
+    idx = {c["uuid"]: c["i"] for c in S["cards"]}
+    owner, unacct, busy = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ())
+    flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
+                      + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else ""))
+    jobs = []
     for y in done:
-        for u in y.get("gpus") or ():
-            if free.get(u) is not None:
-                free[u] = None if y.get("t1") is None else max(free[u], y["t1"])
-    tags = dict(S.get("tags") or {})
-    live = [y for y in done if not y.get("hold") and (y.get("t1") is None or y["t1"] > now)]
-    own = lambda y: y.get("excl") == "host" or (y.get("tag") or "") in tags
-    rest = [y.get("t1") for y in live if not own(y)]
-    cpu = cpu_after(S, done, now)
-    return {"cards": [[c["i"], round(free[c["uuid"]]), round(c["free"]), 1 if c.get("backend") == "mps" else 0]
-                      for c in S["cards"] if free.get(c["uuid"]) is not None],
-            "cpu": None if cpu is None else [[round(t), round(c, 1)] for t, c in cpu], "cap": S.get("cpu_cap"), "ng": _S.snap_ngpus(S),
-            "jobs": [[y["t1"] and round(y["t1"]), y.get("excl"), y.get("tag")] for y in live if own(y)]
-            + ([[None if None in rest else round(max(rest)), None, None]] if rest else []),
-            "tags": tags, **({"cut": [round(cut[0]), bool(cut[1])]} if cut else {})}
+        g = [u for u in y.get("gpus") or () if u in idx]
+        vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
+        if (y.get("t1") is not None and y["t1"] <= now) or (y.get("hold") and not any(vr) and not y.get("ram") and not y.get("cpu")):
+            continue
+        jobs.append([y.get("t0"), y.get("t1"), y["name"], [idx[u] for u in g], vr, y.get("ram") or 0.0, y.get("cpu") or 0.0,
+                     _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0])
+    return {"cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
+            "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
+            "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
 
 def room_key(v):
-    """shared_room 的摘要按分取整（积压推演机的 plan_key 用：别的消费者报的变了才重推）。"""
+    """shared_room 的快照取粗（积压推演机的 plan_key 用：别的消费者报的变了才重推）：时刻按分、内存与核按整数、显存按 256 MB，
+    在跑的行记账随实测小幅抖动不让推演机每轮重推。"""
     if not v:
         return None
     m = lambda t: None if t is None else round(t / 60)
-    return (tuple((i, m(f), mb, x) for i, f, mb, x in v.get("cards") or ()), tuple((m(t), round(c)) for t, c in v.get("cpu") or ()),
-            tuple((m(t1), e, g) for t1, e, g in v.get("jobs") or ()), tuple(v.get("cut") or ()),
-            tuple(sorted((v.get("tags") or {}).items())), v.get("cap"), v.get("ng"))
+    rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
+    return json.dumps(dict(v, jobs=rows, cut=v.get("cut") and [m(v["cut"][0]), v["cut"][1]]), sort_keys=True)
 
 
 class _RoomHost:
-    """积压推演里的一台消费者：shared_room 的摘要拼回的快照（形状同 Worker.snapshot 与 fit.fit_snapshot，字段见 sched._place），
-    at(t) 按时刻换上那一刻不放的卡（本机 plan 还占着的）、cpu_room 与在跑的（本机的按摘要、积压排上的按 acct_job 记账）。"""
+    """积压推演里的一台消费者：shared_room 拼回的快照（形状同 Worker.snapshot，字段见 sched._place）。本机 plan 的各行原样当在跑的，
+    积压排上的按 acct_job 记账加进来；放不放得下全由 place 判（place 方法），这里不写放行规则。"""
 
-    def __init__(self, v, now):
-        self.free = {"c%d" % i: f for i, f, _, _ in v.get("cards") or ()}
-        self.cpu = v.get("cpu")
-        self.S = {"cards": [{"i": i, "uuid": "c%d" % i, "total": float(mb), "free": float(mb), "keep": 0.0, "other": 0.0, "ka": False,
-                             "backend": "mps" if x else None} for i, _, mb, x in v.get("cards") or ()],
-                  "ngpus": v.get("ng"), "os": None, "limit": None, "room": None, "margin": 0.0, "cpu_cap": v.get("cap"), "cpu_room": None,
-                  "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": dict(v.get("tags") or {}), "holds": {}, "owner": set(), "unacct": set(),
-                  "unacct_info": {}, "who": "对方", "kept": False, "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True,
-                  "gangs": {}, "gfirst": {}, "gholds": {}}
-        self.own = [{"key": "_view%d" % n, "lane": None, "project": None, "name": ROOM_OTHERS, "t0": now, "t1": t1, "gpus": [], "vram": {},
-                     "ram": 0.0, "cpu": 0.0, "excl": e, "tag": g, "hold": False, "ngpu": 0, "use": {}, "cards": 0.0}
-                    for n, (t1, e, g) in enumerate(v.get("jobs") or ())]
-        self.jobs, self.ver, self.memo = [], 0, {}
+    def __init__(self, v):
+        cards = v.get("cards") or ()
+        mem = v.get("mem")
+        self.S = {"cards": [{"i": i, "uuid": "c%d" % i, "total": float(tot), "free": float(fr), "keep": 0.0, "other": 0.0, "ka": "k" in f,
+                             "backend": "mps" if "m" in f else None} for i, tot, fr, f in cards],
+                  "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
+                  "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": dict(v.get("tags") or {}),
+                  "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
+                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方", "kept": False,
+                  "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+        self.own = []
+        for n, r in enumerate(v.get("jobs") or ()):
+            y = dict(zip(ROOM_JOB, r))
+            gs = ["c%d" % i for i in y["gpus"]]
+            self.own.append(dict(y, key="_room%d" % n, lane=None, project=None, gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
+                                 use={"cores": 0.0} if y["idle"] else {}, cards=0.0))
+        self.jobs, self.ver, self.memo, self.why, self.firm = [], 0, {}, None, True
 
     def times(self):
-        """这台以后会变的时刻（卡空出、核腾出、本机的行跑完）：积压推演的事件。"""
-        return list(self.free.values()) + [t for t, _ in self.cpu or ()] + [y["t1"] for y in self.own if y["t1"] is not None]
+        """本机 plan 的各行何时跑完：积压推演的事件（这台此后只在这些时刻腾出资源）。"""
+        return [y["t1"] for y in self.own if y["t1"] is not None]
 
-    def at(self, t):
+    def at(self, t, end=None):
+        """t 起跑、end 前跑完（None 为不知道何时跑完）的一行眼里的快照：与这段时间有重叠的行都当在跑的（本机 plan 的与积压已排上的）。
+        本机 plan 里还没开跑、在 end 之前开跑的行同样占着（同 Slurm 回填：插空的不能挡住已排的行开跑）。"""
         S = self.S
-        S["owner"] = {u for u, f in self.free.items() if f > t}
-        S["cpu_room"] = None if self.cpu is None else next((c for u, c in reversed(self.cpu) if u <= t), self.cpu[0][1])
-        S["jobs"] = [y for y in self.own + self.jobs if y["t1"] is None or y["t1"] > t]
-        S["holds"], S["gholds"] = {}, {}     # 留卡与回填不推（docs/worker.md「积压推演不建模的约束」）
+        S["jobs"] = [y for y in self.own + self.jobs if (y["t1"] is None or y["t1"] > t) and (end is None or y["t0"] is None or y["t0"] < end)]
+        S["holds"], S["gholds"] = {}, {}     # 留卡与屏障回填不推（docs/worker.md「积压推演不建模的约束」）
         return S
 
+    def place(self, x, t, end=None):
+        """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。end 是已定的结束（写了依赖的占位任务）；
+        否则按 dur_on 取时长，跑的这段与本机 plan 的哪几行重叠就看哪几行：先按估计时长看，开跑时同卡任务多、时长变长的再按新的结束看一次（只会变宽，有限步收住）。
+        firm：放不下是不是按估计时长那一次判的（往后到这台腾出资源之前只会更挤，backlog_sched 才缓存它；按变长后的结束才放不下的，晚一点开跑可能换一种放法）。"""
+        e = end if end is not None else None if x["dur"] is None else t + x["dur"] * 60
+        self.firm = True
+        while True:
+            S = self.at(t, e)
+            cs, why, _ = _S.place(x, S, t)
+            if cs is None:
+                self.why = why
+                return None
+            self.firm = False
+            if end is not None:
+                return S, cs, end
+            d = dur_on(x, S, cs)
+            t1 = None if d is None else t + d * 60
+            if e is None or (t1 is not None and t1 <= e):
+                return S, cs, t1
+            e = t1
+
     def until(self, t):
-        """t 之后这台第一次变的时刻（没有为无穷）：放不下的行到那时再试。"""
+        """t 之后这台第一次腾出资源的时刻（没有为无穷）：放不下的行到那时再试。"""
         return min((u for u in self.times() + [y["t1"] for y in self.jobs if y["t1"] is not None] if u > t), default=float("inf"))
 
 
@@ -380,20 +378,21 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     """算力池共享清单还没认领的行（积压，#671 PR2）在各消费者上何时开跑、何时跑完：积压推演机（pure.backlog_host 挑的那台）调，
     结果进它的 plan（项目页排队行的预计时刻、别的主机 after= 它们的依赖），只是展示与依赖用的估计，不驱动任何挪动。
     多消费者的列表调度（Graham list scheduling），按离散事件推进（pure.event_sched）：在哪台、哪几张卡放得下由准入核心 place 判
-    （各台 shared_room 的摘要拼回的快照，_RoomHost），不另写放行规则；最早能放下的那台领下一行，到这一行预计跑完再空出来；
+    （各台 shared_room 报的快照与本机 plan 的记账行原样拼回，_RoomHost），不另写放行规则；最早能放下的那台领下一行，到这一行预计跑完再空出来；
     同 Slurm 的分区队列与回填：行不预先绑到哪台，谁先空出谁领，回填只用来估时刻，不搬已排的行。
     - lists：[{key（队列 key）, project, par（全池合计）, since（队首开始等的时刻）, jobs [job_spec…，清单顺序，只含还没认领的],
       run [(项目, 任务, 预计结束或 None)…：全池已认领在跑的，本机的与别处认领着的；None 不知道何时跑完，一直占着 par], hosts [领这条清单的主机]}]；
-      views {主机: shared_room 的摘要}（各消费者状态 shared_room，本机取这一轮的）：几条清单在同一台上的行记进同一份快照，显存、整机独占、tag、CPU 一起扣；
+      views {主机: shared_room}（各消费者状态 shared_room，本机取这一轮的）：几条清单在同一台上的行与那台本机 plan 的行记进同一份快照，
+      显存、内存、CPU（含 GPU 保底核）、GPU 与整机独占、MPS、tag 都照 place 按行记账；一行跑的这段与本机 plan 的哪几行重叠就看哪几行（_RoomHost.at）；
     - 窗口同 simulate 与认领：清单顺序里还没排上的前 par − 在跑数 行；写了依赖的等依赖满足（ends、dead 同 simulate，排上的随时记进 ends），
-      依赖还没满足的占着窗口的那一格；占位任务不占资源，结束取依赖满足的时刻；几条清单在同一时刻轮流各领一行（按 since），不让一条先领光；
+      依赖还没满足的占着窗口的那一格；占位任务同样要有领它的台（经 place，不占卡），结束取依赖满足的时刻；几条清单在同一时刻轮流各领一行（按 since），不让一条先领光；
     - 时长按推演机自己的估计，开跑时按同卡的任务数取（dur_on，同 simulate）；
     - 成组的行（gang=，交给算力池的清单本来不收，pool_refuse）不排：同组凑不齐时真放行也不放，占着窗口、写原因。
     on_dep（同 simulate）：排不上的停在依赖上的记 {队列 key: 那一行}。
     返回 (排上的 [{key, lane, name, project, t0, t1, gpus [], after}], 排不上的 {队列 key: 原因})。"""
     horizon = _C.FORECAST_S if horizon is None else horizon
     ends, out = dict(ends or {}), []
-    H = {h: _RoomHost(v, now) for h, v in views.items() if v}
+    H = {h: _RoomHost(v) for h, v in views.items() if v}
     ev = [u for x in H.values() for u in x.times()]
     st = []
     for L in sorted(lists, key=lambda L: (L["since"], L["key"])):
@@ -403,19 +402,20 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                    "blocked": None, "gang": None, "never": None, "why": None,
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
-    def fit(s, x, t, k):
-        """x 此刻在哪台、哪几张卡放得下：按台的先后（主机 id）问 place，放不下的同一类行（spec_key 为 k）到那台下一次变之前不再问。"""
+    def fit(s, x, t, k, end=None):
+        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按台的先后（主机 id）问，只问领这条清单的台（hosts）；
+        放不下的同一类行（spec_key 为 k）到那台下一次腾出资源之前不再问。占位任务同样走这里：没有台领就不排出时刻。返回 (台, 快照, 卡, 预计结束) 或 None。"""
         for h in s["hosts"]:
             V = H[h]
             m = V.memo.get(k)
             if m and m[0] == V.ver and t < m[1]:
                 continue
-            S = V.at(t)
-            cs, why, _ = _S.place(x, S, t)
-            if cs is not None:
-                return V, S, cs
-            V.memo[k] = (V.ver, V.until(t))
-            s["why"] = why
+            got = V.place(x, t, end)
+            if got is not None:
+                return (V,) + got
+            if V.firm:
+                V.memo[k] = (V.ver, V.until(t))
+            s["why"] = V.why
         return None
 
     def step(s, t, push):
@@ -438,17 +438,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 push(d)
                 continue
             x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None)
-            if r["hold"]:                     # 写了依赖的占位任务依赖满足就放行（同 simulate），不占资源
-                t1 = d if dk else (t + r["dur"] * 60 if r["dur"] is not None else None)
-            else:
-                got = fit(s, x, t, s["sk"][i])
-                if got is None:
-                    continue
-                V, S, cs = got
-                d = dur_on(x, S, cs)
-                t1 = t + d * 60 if d is not None else None
-                V.jobs.append(_S.acct_job(x, cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
-                V.ver += 1
+            got = fit(s, x, t, s["sk"][i], d if r["hold"] and dk else None)   # 写了依赖的占位任务依赖满足就放行（同 simulate 的 launch）
+            if got is None:
+                continue
+            V, S, cs, t1 = got
+            V.jobs.append(_S.acct_job(x, cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
+            V.ver += 1
             push(t1)
             gone = [[p, n] for p, n, e in s["run"] if e == t] if t > L["since"] else []
             out.append({"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1, "gpus": [], "after": gone[:3]})
@@ -557,7 +552,7 @@ class ForecastMixin:
         """算力池共享清单 q（#581）的各消费者上一轮报的这一条 {主机: 状态 shared_lists 里的那一项}（take 这台领不领这条、fc 是不是积压推演机）：
         peers 读到的没过期、没 worker stop 的状态里在领这个池（pure.consumes：池内成员与借来认领的主机，#671）、报了 SHARED_CAP、
         shared_lists 里有这条、且不是来源已撤只等收尾（drain）的；本机取自己上一轮算的（self.shq）。
-        积压推演机只派给 take 为真的那几台，按它们状态里的容量摘要（shared_room）推积压（backlog_sched），逐行能不能放由 place 判。"""
+        积压推演机只派给 take 为真的那几台，按它们状态里的容量快照（shared_room）推积压（backlog_sched），逐行能不能放由 place 判。"""
         out = {}
         for h, st in self.peer_st.items():
             if not _P.consumes(st, q["shared"]) or _C.SHARED_CAP not in (st.get("caps") or []):
@@ -569,8 +564,8 @@ class ForecastMixin:
         return out
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits):
-        """算力池共享清单（#671 PR2）：本机的容量摘要（shared_room，self.shv，状态 shared_room）与能接各条的最早时刻（backlog_next，shq 的 next，只用来挑推演机），
-        本机是积压推演机的（按池选，pool_cands）那几条再合上别的消费者上一轮报的摘要（peers 状态的 shared_room），一次按列表调度推还没认领的行（backlog_sched）：
+        """算力池共享清单（#671 PR2）：本机的容量快照（shared_room，self.shv，状态 shared_room）与能接各条的最早时刻（backlog_next，shq 的 next，只用来挑推演机），
+        本机是积压推演机的（按池选，pool_cands）那几条再合上别的消费者上一轮报的（peers 状态的 shared_room），一次按列表调度推还没认领的行（backlog_sched）：
         池里各条清单的积压在同一次里记账，同一台的容量只记一份。各条只派给领它的台（状态 take：本机的取 shq，别的取 peers 的）。
         shl：forecast 拼好的共享清单 {队列 key: simulate 的队列项 + ext（别处认领着的 [(项目, 任务, 预计结束)]）}；
         base、book：开始时的快照与这一遍推演排上的各行的记账行（simulate 的 book，带 excl、tag、hold、cpu；本机 plan，不含积压）；
@@ -621,8 +616,8 @@ class ForecastMixin:
         依赖查的各任务预计结束（dep_end 的 ends，存进 self.ends 给 req_dur 与等待原因）在这里汇：已跑完的（dep_state 认的）为 0，
         再依次盖上别的主机 plan 里的（peers）、本机在跑的与推演出的。被等的任务可能排在等它的任务后面才推演到，有写了依赖的任务时推两遍，
         第二遍代入第一遍的结果（在跑的占位任务也按它重算预计结束）。
-        算力池共享清单（#581、#671 PR2）还没认领的行不进本机的 simulate：各消费者从本机推演里取容量摘要（shared_room，写进状态 shared_room），
-        积压推演机（pure.backlog_host 挑的）把各台的摘要拼回快照、经准入核心 place 推（backlog_sched），结果进它的 plan；本机在跑的认领行照常在 simulate 里。"""
+        算力池共享清单（#581、#671 PR2）还没认领的行不进本机的 simulate：各消费者把推演口径的快照与本机 plan 的记账行报进状态 shared_room，
+        积压推演机（pure.backlog_host 挑的）把各台的拼回快照、经准入核心 place 推（backlog_sched），结果进它的 plan；本机在跑的认领行照常在 simulate 里。"""
         self.load_eta()
         wait = [r for r in reqs if r["key"] not in self.running]
         base_ends = self.dep_base_ends()
@@ -650,7 +645,7 @@ class ForecastMixin:
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
         key += (bool(shut), throttled, tuple(cards or ()), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
-                # 本机推积压时另看别的消费者领不领（take）与报的容量摘要（按分取整，#671 PR2）：只让积压推演机重推，别的成员不随它变
+                # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
                 tuple((q["key"], fchs.get(q["shared"]),
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
                                     for c in _Q.claims(q))),
@@ -764,17 +759,17 @@ class ForecastMixin:
         max_pass = 6 if (waits or any(e is None for g in gangs.values() for e in g["local"].values())) else 1
         t_go = _time.monotonic()
         over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与 offers 先不做
-        self.shv = None                          # 本机的容量摘要（shared_room）：这一轮没有要领的共享清单时不报
+        self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
         for i in range(max_pass):
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
             on_dep = {}
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
-            book = []                             # 这一遍排上的各行的记账行（共享清单的容量摘要从它取）
+            book = []                             # 这一遍排上的各行的记账行（共享清单的容量快照原样报它们）
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
                                   gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book)
-            if shl:                               # 共享清单的积压：本机的容量摘要取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
+            if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits)
                 out = out + bo

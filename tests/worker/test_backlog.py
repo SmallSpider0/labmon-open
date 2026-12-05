@@ -1,5 +1,5 @@
 """算力池共享清单的积压推演（#671 PR2）：还没认领的行不再只放在积压推演机一台的卡上推，各消费者（池内成员与同共享盘借来的主机）
-从本机推演里报容量摘要（shared_room，状态 shared_room），积压推演机把各台的摘要拼回快照，经准入核心 place 判放不放得下，
+从本机推演里报容量快照（shared_room：推演口径的快照字段与本机 plan 的记账行，逐行原样），积压推演机拼回快照，经准入核心 place 判放不放得下，
 按“最早能放下的领下一行”用事件堆推（backlog_sched 调 pure.event_sched，Graham list scheduling）；只出展示与依赖用的时刻，不驱动挪动。
 借来的主机约定归还前跑不完的行不派给它。"""
 from __future__ import annotations
@@ -30,16 +30,20 @@ def row(name, dur, ngpu=1, vram=10.0, hold=False, deps=(), cut=None, excl=None, 
             "cut": dur and dur * 1.2 if cut is None else cut, "deps": list(deps), "deps_any": [], "gang": None, "cards": float(ngpu)}
 
 
-def view(*cards, cpu=None, cap=None, jobs=(), cut=None, tags=None, mps=()):
-    """shared_room 的摘要：cards 各是 (几分钟后空出, 显存 GiB)；cpu 为 [(几分钟后, 核)]；jobs 为 [(几分钟后跑完或 None, 独占, tag)]。"""
+def view(*cards, cpu=None, cap=None, jobs=(), cut=None, tags=None, mps=(), mem=None):
+    """shared_room（容量快照）：cards 各是 (几分钟后空出, 显存 GiB)：空出之前本机 plan 有一行占满这张卡（None 为不知道何时跑完，0 为空着）；
+    cpu 是 labmon 全停时能给的核（cpu_room）、cap 记账上限；jobs 为本机 plan 的另几行 [(几分钟后跑完或 None, 独占, tag)]（不占卡、不记核，开始于现在）；
+    mem 为 [room, margin, limit]。"""
     m = lambda x: None if x is None else T + x * 60
-    return {"cards": [[i, m(f), g * 1024, 1 if i in mps else 0] for i, (f, g) in enumerate(cards)],
-            "cpu": None if cpu is None else [[m(t), c] for t, c in cpu], "cap": cap, "ng": len(cards),
-            "jobs": [[m(t), e, g] for t, e, g in jobs], "tags": tags or {}, **({"cut": [m(cut[0]), cut[1]]} if cut else {})}
+    rows = [[T - 60, m(f), "n%d" % i, [i], [g * 1024], 0.0, 0.0, 1, None, None, 0, 0] for i, (f, g) in enumerate(cards) if f != 0]
+    rows += [[T - 60, m(t), "o%d" % n, [], [], 0.0, 0.0, 0, e, g, 0, 0] for n, (t, e, g) in enumerate(jobs)]
+    return {"cards": [[i, g * 1024, g * 1024, "m" if i in mps else ""] for i, (_, g) in enumerate(cards)], "ng": len(cards),
+            "cap": cap, "cpu": cpu, "mem": mem, "tags": tags or {}, "os": None, "jobs": rows,
+            **({"cut": [m(cut[0]), cut[1]]} if cut else {})}
 
 
 class BacklogSchedTest(UnitBase):
-    """backlog_sched 本身：窗口（全池 par）、各台的容量摘要经准入核心 place 判、截止、依赖、几条清单共用一台、排不上的原因。"""
+    """backlog_sched 本身：窗口（全池 par）、各台的容量快照经准入核心 place 判、截止、依赖、几条清单共用一台、排不上的原因。"""
 
     def sched(self, lists, views, **kw):
         out, stuck = self.m.backlog_sched(T, [dict({"project": "pa", "par": 1, "since": T, "run": [], "hosts": sorted(views)}, **L) for L in lists], views, **kw)
@@ -103,7 +107,7 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(got, {"a1": (0, 60), "b1": (0, 60)})
 
     def test_excl_host_row_holds_whole_host(self):
-        # Codex 复审 P2：整机独占的行等这台的 labmon 任务都跑完才开跑（xhost_wait；摘要里本机 plan 的按最晚跑完的那条），
+        # Codex 复审 P2：整机独占的行等这台的 labmon 任务都跑完才开跑（xhost_wait；本机 plan 的行逐行在快照里），
         # 跑着时这台不接别的（xhost_run），别的行去别的台
         got, _ = self.sched([{"key": "q1", "jobs": [row("x", 60, excl="host")]}, {"key": "q2", "since": T + 1, "par": 2, "jobs": [row("y1", 30), row("y2", 30)]}],
                             {"a": view((0, 40), (0, 40), jobs=[(20, None, None)])})
@@ -119,7 +123,7 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(got, {"s1": (0, 30), "s2": (0, 60)})
 
     def test_mps_card_and_tag_limit(self):
-        # MPS 卡上有任务时不再放（place 的 mps_busy）；tag 上限把这台本机 plan 里还没跑完的同 tag 行一起算（摘要的 jobs）
+        # MPS 卡上有任务时不再放（place 的 mps_busy）；tag 上限把这台本机 plan 里还没跑完的同 tag 行一起算（快照的 jobs）
         got, _ = self.sched([{"key": "q", "par": 2, "jobs": [row("m1", 30), row("m2", 30)]}], {"a": view((0, 40), mps=(0,))})
         self.assertEqual(got, {"m1": (0, 30), "m2": (30, 60)})
         got, _ = self.sched([{"key": "q", "par": 2, "jobs": [row("t1", 30, tag="io"), row("t2", 30, tag="io")]}],
@@ -140,11 +144,27 @@ class BacklogSchedTest(UnitBase):
                             {"a": view((0, 40))})
         self.assertEqual(got, {"x": (0, 60), "y": (60, 90)})
 
-    def test_cpu_rows_follow_cpu_timeline(self):
-        # 纯 CPU 的行按 CPU 记账（摘要的 cpu 时间线换进 cpu_room，place 的 cpu_free_for 扣积压排上的）：此刻空 4 核、60 分钟后空 8 核，每行 4 核
-        got, _ = self.sched([{"key": "q", "par": 3, "jobs": [row("c%d" % i, 90, ngpu=0, cpus=4.0) for i in range(1, 4)]}],
-                            {"a": view(cpu=[(0, 4.0), (60, 8.0)], cap=8.0)})
+    def test_cpu_rows_follow_cpu_accounting(self):
+        # 纯 CPU 的行按 CPU 记账（place 的 cpu_free_for 扣本机 plan 的行与积压排上的）：8 核、本机一行记 4 核跑到 60 分钟，每行 4 核
+        v = view(cpu=8.0, cap=8.0)
+        v["jobs"].append([T - 60, T + 3600, "n", [], [], 0.0, 4.0, 0, None, None, 0, 0])
+        got, _ = self.sched([{"key": "q", "par": 3, "jobs": [row("c%d" % i, 90, ngpu=0, cpus=4.0) for i in range(1, 4)]}], {"a": v})
         self.assertEqual(got, {"c1": (0, 90), "c2": (60, 150), "c3": (90, 180)})
+
+    def test_backfill_before_local_row_starts(self):
+        # 本机 plan 里还没开跑的行同样占着：积压的一行跑的那段与它重叠就看它（同 Slurm 回填，插空的不挡已排的行开跑）。
+        # 本机一行 60 分钟后开跑、要整张 40G 卡跑 60 分钟：30 分钟的积压此刻放得下（30 分钟前跑完），90 分钟的要等它跑完（120）
+        v = view((0, 40))
+        v["jobs"].append([T + 3600, T + 7200, "n", [0], [40960], 0.0, 0.0, 1, None, None, 0, 0])
+        got, _ = self.sched([{"key": "q", "jobs": [row("short", 30, vram=30.0)]}], {"a": v})
+        self.assertEqual(got, {"short": (0, 30)})
+        got, _ = self.sched([{"key": "q", "jobs": [row("long", 90, vram=30.0)]}], {"a": v})
+        self.assertEqual(got, {"long": (120, 210)})
+        dk = lambda k: {"min": 50 * k}       # 本机一行 40 分钟后在同卡开跑（10G）：估计 50 分钟的与它重叠，同卡两条时 100 分钟，按变长后的结束再看一次
+        v = view((0, 40))
+        v["jobs"].append([T + 2400, T + 7200, "n", [0], [10240], 0.0, 0.0, 1, None, None, 0, 0])
+        got, _ = self.sched([{"key": "q", "jobs": [row("k", 50, vram=10.0, durk=dk)]}], {"a": v})
+        self.assertEqual(got, {"k": (0, 100)})
 
     def test_gang_rows_not_scheduled(self):
         # Codex 审查 P2：成组的行（交给算力池的清单本来不收 gang=）不当普通行排出时刻，占着窗口、写原因、记 on_dep
@@ -158,7 +178,7 @@ class BacklogSchedTest(UnitBase):
         # 交接用例 4（Codex 复审 P2）：放不下的缓存键随 job_spec 的字段自动生成，不手列。两行只差 cpu_src：写了 cpus=8 的（提示值，超过配额 4 核）
         # 永远放不下；按历史估的 8 核 place 封顶到全停时能给的 4 核，r1 跑完就放得下。改前缓存键没有 cpu_src，第三行命中第二行的失败，一直排不上
         got, stuck = self.sched([{"key": "q", "par": 3, "jobs": [row("r1", 60), row("r2", 60, cpus=8.0), dict(row("r3", 60, cpus=8.0), cpu_src="历史")]}],
-                                {"a": view((0, 40), (0, 40), cpu=[(0, 4.0)], cap=4.0)})
+                                {"a": view((0, 40), (0, 40), cpu=4.0, cap=4.0)})
         self.assertEqual(got, {"r1": (0, 60), "r3": (60, 120)})
         self.assertIn("还没轮到", stuck["q"])
         k = self.m.spec_key
@@ -186,18 +206,26 @@ class BacklogSchedTest(UnitBase):
         self.assertIn("还没轮到（最后一次：", stuck["q"])
 
     def test_shared_room(self):
-        # 摘要：卡按本机 plan 里那张卡最后一行何时跑完与 sim_snapshot 的显存；停不了的保活的、外部占卡的、上面有不知道何时跑完的不报；
-        # CPU 时间线按记账；整机独占与有上限的 tag 的行单报，其余合成一条最晚跑完的；截止照报
-        cards = [{"i": i, "uuid": "G%d" % i, "total": 81920.0, "free": 81920.0, "backend": "mps" if i == 3 else None} for i in range(5)]
-        S = {"cards": cards, "owner": {"G2"}, "unacct": {"G4"}, "cpu_cap": 16.0, "cpu_room": 16.0, "ngpus": 5, "tags": {"io": 2}}
-        done = [{"gpus": ["G0"], "t0": T, "t1": T + 600, "cpu": 2.0}, {"gpus": ["G0"], "t0": T, "t1": T + 1200, "cpu": 2.0, "tag": "io"},
-                {"gpus": ["G1"], "t0": T, "t1": None, "cpu": 4.0}, {"gpus": [], "t0": T, "t1": T + 1800, "cpu": 1.0, "excl": "host"}]
+        # 容量快照：卡按 sim_snapshot 的上限与空闲原样报，不放的卡带标记（停不了的保活 ok、外部占卡暂停放行 u、外部活跃占卡 x、MPS m）；本机 plan 的记账行逐行报（不合并），
+        # 已跑完的与不占资源的占位任务不报；CPU、内存、tag、截止原样
+        cards = [{"i": i, "uuid": "G%d" % i, "total": 81920.0, "free": 81920.0 - i, "ka": i == 2, "backend": "mps" if i == 3 else None} for i in range(5)]
+        S = {"cards": cards, "owner": {"G2"}, "unacct": {"G4"}, "unacct_info": {"G4": {"busy": True}, "G1": {"busy": True}}, "cpu_cap": 16.0, "cpu_room": 15.5, "ngpus": 5, "tags": {"io": 2},
+             "room": 100.0, "margin": 8.0, "limit": 120.0, "os": "linux"}
+        done = [{"name": "a", "gpus": ["G0"], "vram": {"G0": 10240.0}, "t0": T, "t1": T + 600, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": "io", "hold": False, "use": {}},
+                {"name": "b", "gpus": [], "vram": {}, "t0": T + 600, "t1": None, "ram": 1.0, "cpu": 1.0, "ngpu": 0, "excl": "host", "tag": None, "hold": False, "use": {"cores": 0.0}},
+                {"name": "c", "gpus": [], "vram": {}, "t0": T - 600, "t1": T, "ram": 1.0, "cpu": 1.0, "ngpu": 0, "excl": None, "tag": None, "hold": False, "use": {}},
+                {"name": "h_hold", "gpus": [], "vram": {}, "t0": T, "t1": None, "ram": 0.0, "cpu": 0.0, "ngpu": 0, "excl": None, "tag": None, "hold": True, "use": {}}]
         v = self.m.shared_room(S, done, T, cut=(T + 7200, False))
-        self.assertEqual(v["cards"], [[0, T + 1200, 81920, 0], [3, T, 81920, 1]])
-        self.assertEqual(v["cpu"], [[T, 7.0], [T + 600, 9.0], [T + 1200, 11.0], [T + 1800, 12.0]])   # 各行跑完腾出；不知道何时跑完的 4 核一直占着
-        self.assertEqual(v["jobs"], [[T + 1200, None, "io"], [T + 1800, "host", None], [None, None, None]])
-        self.assertEqual((v["cap"], v["ng"], v["tags"], v["cut"]), (16.0, 5, {"io": 2}, [T + 7200, False]))
-        self.assertIsNone(self.m.shared_room(dict(S, cpu_room=None), [], T)["cpu"])      # 读不到配额：不记 CPU
+        self.assertEqual(v["cards"], [[0, 81920, 81920, ""], [1, 81920, 81919, "x"], [2, 81920, 81918, "ok"], [3, 81920, 81917, "m"], [4, 81920, 81916, "ux"]])
+        self.assertEqual(v["jobs"], [[T, T + 600, "a", [0], [10240], 4.0, 2.0, 1, None, "io", 0, 0], [T + 600, None, "b", [], [], 1.0, 1.0, 0, "host", None, 0, 1]])
+        self.assertEqual((v["ng"], v["cap"], v["cpu"], v["mem"], v["tags"], v["cut"]), (5, 16.0, 15.5, [100.0, 8.0, 120.0], {"io": 2}, [T + 7200, False]))
+        self.assertIsNone(self.m.shared_room(dict(S, room=None), [], T)["mem"])      # 读不到内存上限：不判内存（同 place）
+        # 拼回的快照与原快照对 place 是同一份：同一行在两边判定一致（GPU 保底核、显存、整机独占、tag 都按行记账）
+        H = self.m._RoomHost(v)
+        self.assertEqual(sorted(y["name"] for y in H.at(T + 300)["jobs"]), ["a", "b"])
+        self.assertEqual([y["name"] for y in H.at(T + 300, T + 500)["jobs"]], ["a"])       # 在它之前跑完的不看 b（b 600 起跑）
+        self.assertEqual((H.at(T)["owner"], H.S["unacct"], set(H.S["unacct_info"])), ({"c2"}, {"c4"}, {"c1", "c4"}))   # 允许共用卡时外部占卡只在 unacct_info
+        self.assertEqual(self.m.room_key(v), self.m.room_key(json.loads(json.dumps(v))))   # 经状态文件来回一趟不变
 
     def test_backlog_next(self):
         # 这台最早何时能接这条清单的下一行（状态 next）：同样经 place 判，跳过占位任务、不算依赖；放不下为 None
@@ -294,7 +322,7 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual(len(left), 4)
         self.assertEqual(sorted(fc.values()), [60, 60, 120, 120], fc)
         now = self.hosts.now()
-        self.assertEqual({h: [round((c[1] - now) / 60) for c in x["shared_room"]["cards"]] for h, x in st.items()}, {"t": [60], "o": [60]})   # 各台一张卡，手上那行 60 分钟后跑完时空出
+        self.assertEqual({h: [round((r[1] - now) / 60) for r in x["shared_room"]["jobs"]] for h, x in st.items()}, {"t": [60], "o": [60]})   # 各台手上那行 60 分钟后跑完
         self.assertEqual({h: round((x["shared_lists"][0]["next"] - now) / 60) for h, x in st.items()}, {"t": 60, "o": 60})
         # 按推演推进时钟、放行跑完的，逐轮看真实认领：每一行真实开跑与推演的差不到一行估时
         base, real, seen = self.hosts.now(), {}, {n for _, n in run}
@@ -315,7 +343,7 @@ class BacklogForecastTest(UnitBase):
             self.assertLessEqual(abs(real[n] - fc[n]), 60, (n, real, fc))
 
     def test_borrowed_cut_and_status_view(self):
-        # 借来的主机 b（只领 pa，约定 100 分钟后归还）：容量摘要报 cut；积压推演机经 place 的截止判断，不把约定前跑不完的行派给它
+        # 借来的主机 b（只领 pa，约定 100 分钟后归还）：容量快照报 cut；积压推演机经 place 的截止判断，不把约定前跑不完的行派给它
         self.b = self.hosts.worker("b")
         Path(self.b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": ["pa"]}]}))
         at = self.hosts.now() + 100 * 60
@@ -324,8 +352,8 @@ class BacklogForecastTest(UnitBase):
         for _ in range(3):
             st = {w.host: self.tick(w) for w in (self.w, self.o, self.b)}
         vb = st["b"]["shared_room"]
-        self.assertEqual(vb["cut"], [round(at), True])
-        self.assertEqual([round((c[1] - self.hosts.now()) / 60) for c in vb["cards"]], [60])   # 手上那一行 60 分钟后跑完时空出
+        self.assertEqual(vb["cut"], [at, True])
+        self.assertEqual([round((r[1] - self.hosts.now()) / 60) for r in vb["jobs"]], [60])   # 手上那一行 60 分钟后跑完
         self.assertIsNone(st["b"]["shared_lists"][0]["next"])   # 那时再接一行约定前跑不完（60 × 余量 1.5 = 90 分钟，place 的截止判断）：不报能接
         fc = self.backlog(st)
         # 三台各跑一行；b 60 分钟后的空位再接一行约定前跑不完（截止前的准入按 60 × 余量 1.5 = 90 分钟），积压只派给池内两台
@@ -343,7 +371,7 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual([j["name"] for j in self.w.running.values()], ["a1"])
         pl = {j["name"]: round((j["t0"] - self.hosts.now()) / 60) for ln in st["plan"]["lanes"] for j in ln["jobs"] if not j.get("run")}
         self.assertEqual(pl, {"a2": 60, "b1": 120}, st["plan"])
-        self.assertEqual([c[1] for c in st["shared_room"]["cards"]], [st["shared_lists"][0]["next"]])   # 卡在 a1 跑完时空出，不等 b1
+        self.assertEqual([r[2] for r in st["shared_room"]["jobs"]], ["a1"])          # 等着积压的 b1 不算占着资源：快照里只有 a1
 
     def solo(self, gpus=None):
         """只有 t 一台领共享清单（o 不在池里）；gpus 改这台的卡。"""
@@ -406,7 +434,7 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual(sorted(self.plan(st).values()), [(60, 90), (60, 120)], self.plan(st))
 
     def test_room_from_sim_accounting_rows(self):
-        # 交接用例 1（Codex 复审 P2）：容量摘要里本机还没开跑的行从 simulate 的记账行取（带 excl、tag、hold），不从展示结果拼。
+        # 交接用例 1（Codex 复审 P2）：容量快照里本机还没开跑的行从 simulate 的记账行取（带 excl、tag、hold），不从展示结果拼。
         # 本机普通清单：n0 只用 CPU、60 分钟；n1 整机独占（60–120）；n2 带有上限的 tag（120–150）；n3 是占位任务（不占资源，不报）。
         # 共享积压的 s1 after=n0：n1 整机独占跑着时这台不接别的，s1 120 分钟才开跑（改前摘要丢了 excl，s1 在 60 分钟排进另一张卡）
         self.solo("GPU-aaa:40960:40960,GPU-bbb:40960:40960")
@@ -420,8 +448,8 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual([j["name"] for j in self.w.running.values()], ["n0"])
         now = self.hosts.now()
         m = lambda t: None if t is None else round((t - now) / 60)
-        self.assertEqual(sorted([m(t1), e, g] for t1, e, g in st["shared_room"]["jobs"]),
-                         sorted([[120, "host", None], [150, None, "io"], [60, None, None]]), st["shared_room"])
+        self.assertEqual(sorted([r[2], m(r[0]), m(r[1]), r[8], r[9]] for r in st["shared_room"]["jobs"]),
+                         [["n0", 0, 60, None, None], ["n1", 60, 120, "host", None], ["n2", 120, 150, None, "io"]], st["shared_room"])   # 占位任务 n3 不占资源，不报
         self.assertEqual(self.plan(st)["s1"][0], 120, self.plan(st))
 
     def test_first_row_nofit_does_not_drop_host(self):
@@ -439,6 +467,31 @@ class BacklogForecastTest(UnitBase):
         self.assertEqual(self.plan(st), {"j1": (60, 90)}, st["plan"])
         why, = [ln["stuck"] for ln in st["plan"]["lanes"] if ln.get("shared")]
         self.assertIn("还没轮到（最后一次：", why)
+
+    def test_paused_hold_row_has_no_time(self):
+        # Codex 复审 db5d12e P2（真实 Worker.tick 复现）：唯一的消费者把项目暂停了，清单第一行是占位任务：实际不会开跑，plan 不该写它的预计时刻
+        self.solo()
+        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "pa"}]))
+        self.shared(["a_hold|true   # gpus=0 est_min=10", "j1|true   # vram=10 est_min=30"], par=1)
+        for _ in range(3):
+            st = self.tick(self.w)
+        self.assertEqual(self.w.running, {})
+        self.assertEqual(self.plan(st), {}, st["plan"])
+
+    def test_backlog_shares_card_with_local_row(self):
+        # 本机普通清单的 n1（10G，60 分钟）在跑；共享积压的 s1（10G）after= 只用 CPU 的 n0（30 分钟）。n0 跑完时 n1 还占着卡，
+        # 但同一张 40G 卡放得下两行（place 的 card_free 按行记账，真放行同样放）：s1 在 30 分钟开跑。
+        # db5d12e 的摘要只报卡上本机的行全跑完的时刻，s1 排在 60 分钟后
+        self.solo()
+        self.hosts.queues({"n": ["n1|%s   # vram=10 est_min=60" % gate(self.d, "gn1")],
+                           "m": ["n0|%s   # gpus=0 cpus=1 est_min=30" % gate(self.d, "gn0")]}, "pa")
+        self.hosts.register("t", "n", "pa")
+        self.hosts.register("t", "m", "pa")
+        self.shared(["s1|true   # vram=10 est_min=30 after=n0"], par=1)
+        for _ in range(3):
+            st = self.tick(self.w)
+        self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["n0", "n1"])
+        self.assertEqual(self.plan(st), {"s1": (30, 60)}, st["plan"])
 
 
 class PoolForecastTest(UnitBase):
@@ -487,3 +540,95 @@ class PoolForecastTest(UnitBase):
                     if not j.get("run") and j["name"] != "n0":
                         t0[j["name"]] = min(t0.get(j["name"], j["t0"]), j["t0"])
         self.assertEqual(sorted(round((v - now) / 60) for v in t0.values()), [60, 60, 120], t0)   # 两张卡同一时刻最多跑两行
+
+
+class RoomRowsTest(UnitBase):
+    """A 路线（#671 PR2 第三次复盘，总控 2026-12-05 定）：容量快照直接报本机 plan 的记账行，推演机按时刻取出还没跑完的、原样交给 place，
+    不再把本机 plan 压成聚合量（各卡何时全空、CPU 时间线、合成一条最晚行）再拼回快照。用例从真实的 Worker.snapshot 起（真实上游），
+    同一份快照直接交给 place 与经 shared_room → backlog_sched 两条路，判定要一致。"""
+
+    def snap(self, cpu=8.0, mem=None, gpus=("GPU-a",)):
+        """真实的 Worker.snapshot（sim_snapshot 换成推演口径）：一张或几张 40G 卡、cpu 核配额、mem GiB 内存上限（None 不读）。"""
+        w = self.w
+        w.info = {"gpus": [{"i": i, "uuid": u, "name": "A100", "total": 40960.0, "free": 40960.0} for i, u in enumerate(gpus)],
+                  "mem": {"limit": mem, "anon": 0.0} if mem else {}, "cpu_quota": cpu}
+        w.cpu_n = 2
+        return w
+
+    def run_job(self, w, name, end_min, gpus=("GPU-a",), cpus=2, ram=0.0, vram=10.0):
+        now = self.hosts.now()
+        w.running[name] = {"key": name, "name": name, "project": "pa", "t0": now - 60, "gpus": list(gpus), "ngpu": len(gpus),
+                           "est": {"ram": ram, "vram": vram if gpus else 0.0, "cpus": cpus}, "use": {}}
+        return None if end_min is None else now + end_min * 60
+
+    def both(self, w, ends, x):
+        """同一份真实快照：直接 place 放不放、经容量快照的积压推演何时开跑（距现在几分钟，排不上为 None）。"""
+        now = self.hosts.now()
+        S = self.m.sim_snapshot(w.snapshot({}), None)
+        for y in S["jobs"]:
+            y["t1"] = ends[y["name"]]
+        cs, _, _ = self.m.place(dict(x, key="q|" + x["name"], project="pa", allowed=None), dict(S, jobs=list(S["jobs"])), now)
+        v = self.m.shared_room(S, S["jobs"], now)
+        out, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["a"], "jobs": [x]}], {"a": v})
+        return cs is not None, (round((out[0]["t0"] - now) / 60) if out else None)
+
+    def test_gpu_job_cpu_reserve_not_double_counted(self):
+        # Codex 复审 db5d12e P2：单卡 8 核，本机 GPU 任务记 2 核、还要跑 60 分钟；纯 CPU 积压 cpus=6 原快照 place 立即放（GPU 保底 2 核已被 GPU 任务用着），
+        # 积压推演也要立即排。db5d12e 上 cpu_after 已扣 2 核、重建的本机行又成了 cpu=0、ngpu=0，place 再留一份保底，推到 60 分钟后
+        w = self.snap()
+        ends = {"g": self.run_job(w, "g", 60)}
+        self.assertEqual(self.both(w, ends, row("c", 30, ngpu=0, cpus=6.0)), (True, 0))
+
+    def test_local_row_shares_card_by_vram(self):
+        # 本机在跑的 10G 行还要 60 分钟，积压 10G 的行同一张 40G 卡放得下（place 的 card_free 按行记账）：立即排。
+        # db5d12e 的摘要只报“卡上本机的行全跑完的时刻”，积压要等 60 分钟（偏晚，已删的近似）
+        w = self.snap()
+        ends = {"g": self.run_job(w, "g", 60)}
+        self.assertEqual(self.both(w, ends, row("s", 30, vram=10.0)), (True, 0))
+        self.assertEqual(self.both(w, ends, row("s", 30, vram=35.0)), (False, 60))   # 放不下的仍等它跑完
+
+    def test_memory_counted(self):
+        # 内存照 place 判（快照报 room、margin、limit 与各行记的 ram）：64G 上限（余量 8）、本机在跑的纯 CPU 行记 40G，积压要 30G 的放不下，等它跑完。
+        # db5d12e 不报内存（room 为空不判），立即排
+        w = self.snap(mem=64.0)
+        ends = {"g": self.run_job(w, "g", 60, gpus=(), cpus=1, ram=40.0)}
+        self.assertEqual(self.both(w, ends, dict(row("m", 30, vram=5.0), ram=30.0)), (False, 60))
+        self.assertEqual(self.both(w, ends, dict(row("m", 30, vram=5.0), ram=10.0)), (True, 0))
+
+    def test_room_snapshot_equivalent_for_place(self):
+        # 等价性：真实 Worker.snapshot（推演口径）直接交给 place，与经 shared_room 报出、经状态文件来回一趟、_RoomHost 拼回的快照交给 place，
+        # 对各种行判定一致（放不放、原因代码、给几张卡）。快照与本机行的字段只要 place 读、shared_room 没报或取整改了值（监督进程记 0.01 核，
+        # 取整成 0 核就让 6 核的纯 CPU 行在边界上改判），这里就会不一致
+        w = self.snap(cpu=16.0, mem=128.0, gpus=("GPU-a", "GPU-b", "GPU-c", "GPU-d"))
+        w.info["gpus"][3]["backend"] = "mps"
+        w.other["unacct"] = {"GPU-c": {"busy": True, "deduct": 0.0, "why": "外部"}}
+        ends = {"g": self.run_job(w, "g", 60, gpus=("GPU-a",), cpus=3, ram=20.0, vram=30.0),
+                "x": self.run_job(w, "x", 90, gpus=("GPU-b",), cpus=1, ram=4.0, vram=8.0),
+                "c": self.run_job(w, "c", None, gpus=(), cpus=6, ram=50.0),
+                "i": self.run_job(w, "i", 30, gpus=(), cpus=0, ram=0.0)}
+        w.running["x"]["excl"], w.running["c"]["tag"] = "gpu", "io"
+        w.running["i"]["use"] = {"cores": 0.01}
+        now = self.hosts.now()
+        S = self.m.sim_snapshot(w.snapshot({"tags": {"io": 1}}), (now + 7200, False))
+        for y in S["jobs"]:
+            y["t1"] = ends[y["name"]]
+        H = self.m._RoomHost(json.loads(json.dumps(self.m.shared_room(S, S["jobs"], now, (now + 7200, False)))))
+        xs = [row("a", 30, vram=5.0), row("b", 30, vram=12.0), row("c2", 30, ngpu=2, vram=5.0), row("d", 30, excl="gpu"), row("e", 30, excl="host"),
+              row("f", 30, ngpu=0, cpus=6.0), row("f2", 30, ngpu=0, cpus=9.0), row("t", 30, ngpu=0, tag="io"), dict(row("m", 30, ngpu=0, cpus=1.0), ram=60.0),
+              row("u", None), row("long", 200), row("big", 30, vram=50.0), row("h_hold", 10, hold=True)]
+        for x in xs:
+            x = dict(x, key="q|" + x["name"], project="pa", allowed=None)
+            S1 = dict(S, jobs=list(S["jobs"]), holds={}, gholds={})
+            got = []
+            for SS in (S1, H.at(now)):
+                cs, _, _ = self.m.place(x, SS, now)
+                got.append((None if cs is None else len(cs), SS["code"]))
+            self.assertEqual(got[0], got[1], x["name"])
+
+    def test_hold_row_needs_a_taker(self):
+        # Codex 复审 db5d12e P2：清单的消费者都被挡住（hosts 为空）时，占位行和普通行一样过“有台领”这道门，不排出时刻
+        out, stuck = self.m.backlog_sched(T, [{"key": "q", "project": "pa", "par": 1, "since": T, "run": [], "hosts": [],
+                                               "jobs": [row("a_hold", 10, hold=True), row("j1", 30)]}], {})
+        self.assertEqual(out, [])
+        self.assertIn("都没报能接多少", stuck["q"])
+
