@@ -53,7 +53,22 @@ h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.25; margin: 6px 0 12px; f
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 0 24px; margin: 8px 0 0; padding: 0; list-style: none; }
 .facts li { margin: 0; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
 .facts b { display: block; color: var(--ink); font-family: var(--mono); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
-nav.toc { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 14px; }
+.quick-card { margin: 18px 0 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+.quick-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; }
+.quick-hd h2 { font-size: 18px; margin: 0; }
+.layer-tag { display: inline-block; font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--soft); color: var(--muted); vertical-align: middle; margin-right: 8px; font-weight: 500; }
+.quick-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.quick-grid li { margin: 0; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 13.5px; color: var(--muted); }
+.quick-grid b { display: block; color: var(--ink); font-size: 14px; margin-bottom: 4px; }
+.jump-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.jump-btn { display: inline-flex; align-items: center; gap: 4px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 13px; font-weight: 500; text-decoration: none; }
+.jump-btn:hover { border-color: var(--link); color: var(--link); }
+.jump-btn.pri { background: var(--lab); border-color: var(--lab); color: #fff; }
+.jump-btn.pri:hover { opacity: .9; color: #fff; }
+.anchor-pt { display: block; scroll-margin-top: 16px; }
+nav.toc { margin-top: 20px; display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
+nav.toc .toc-grp { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+nav.toc .toc-lbl { font-size: 12.5px; font-weight: 600; color: var(--ink); }
 nav.toc a { color: var(--muted); text-decoration: none; }
 nav.toc a:hover { color: var(--link); text-decoration: underline; }
 nav.toc .sub { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; padding-left: 0; }
@@ -177,30 +192,310 @@ html { scroll-behavior: smooth; }
 
 <div class="wrap">
 <header>
-  <div class="kicker">labmon · 项目介绍 · 内容随当前源码版本维护</div>
+  <div class="kicker">labmon · 使用指南、整体架构与算法原理（图文版）</div>
   <h1>labmon 介绍</h1>
-  <p class="lede">labmon 让多项目、多角色共用实验室 GPU 服务器、共有型算力池、外租或自有独立机（Linux / WSL2 / 原生 Windows / macOS MPS）与 Colab 临时实例：每台常驻机一个 worker 统一决定谁什么时候用哪张卡，一个看板把项目、主机、算力池与组内资源收在一处看，实验会话只管写清单和处理告警。</p>
-  <p class="rule"><b>以规则文档为准。</b>本页给人看，概括功能与算法；和 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a> 与 <a href="https://github.com/SmallSpider0/labmon-open/tree/main/docs">docs/</a> 不一致时照它们。文中的数字（阈值、倍数、时长）都从代码里核对过，改了代码以代码为准。</p>
-  <ul class="facts" aria-label="几个数">
-    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件，只用 Python 3.8 标准库；支持 Linux / WSL2 / 原生 Windows / macOS</li>
-    <li><b>共有算力池 · 共享队列</b>多池隔离，<code>pool</code> / <code>pool:&lt;id&gt;</code> 入口，池内各台逐行认领，失联的行冻结等确认</li>
-    <li><b>推演往后排 7 天</b>真放行与推演共用同一份准入与公平份额</li>
-    <li><b>组内机 10 分钟一探 · 账号隔离</b>未开账号只读；已开账号组员机默认自动接入本人调度</li>
+  <p class="lede">labmon 帮课题组把实验室 GPU 服务器、共有算力池、个人电脑、外租机器和 Colab 统一管起来：大家照常写代码和实验清单，labmon 负责自动排队、分卡、盯进度和发提醒。</p>
+  <div class="quick-card" id="quick">
+    <div class="quick-hd">
+      <h2><span class="layer-tag">面向使用者</span>3 分钟看懂怎么用</h2>
+      <span class="sm" style="color:var(--muted);font-size:13px">只想马上跑实验看这里；想看系统设计和算法图解直接点下方跳转</span>
+    </div>
+    <ul class="quick-grid">
+      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的账号 → 命令行」复制上手指令交给 AI 助手，按提示在终端运行 <code>labmon login</code>，AI 会帮你配好项目和任务清单。</li>
+      <li><b>2. 在总览与项目页盯进度</b>总览页看所有可用主机、排队顺序和告警；点进项目页看时间线、每个任务的等待原因和预计跑完时间。</li>
+      <li><b>3. 随时加自己的算力</b>点侧栏「接入主机」可把个人电脑或外租服务器加进来一起排队；Google Colab 在实验会话里按需自动调用，余额与用量仅本人可见。</li>
+    </ul>
+    <div class="jump-bar">
+      <a class="jump-btn pri" href="#arch">查看整体架构与协作图 ↓</a>
+      <a class="jump-btn pri" href="#algo">查看调度与算法原理（图文版）↓</a>
+      <a class="jump-btn" href="#push-guide">手机推送配置图解</a>
+      <a class="jump-btn" href="#colab-guide">Colab 图文教程</a>
+      <a class="jump-btn" href="#alerts">常见告警处理</a>
+    </div>
+  </div>
+  <ul class="facts" aria-label="核心速览">
+    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件、零第三方依赖；支持 Linux / WSL2 / 原生 Windows / macOS</li>
+    <li><b>共有算力池 · 共享队列</b>多池隔离，池内各台逐行认领，失联的行冻结等确认</li>
+    <li><b>推演往后排 7 天</b>页面上的预计开始/结束时间与真实放行共用同一套规则</li>
+    <li><b>账号隔离 · 按需查看</b>普通成员只看自己的项目与有权主机；完整架构与算法按需打开</li>
   </ul>
   <nav class="toc" aria-label="目录">
-    <a href="#what">它是什么</a>
-    <a href="#parts">各部分怎么配合</a>
-    <a href="#daily">日常怎么用</a>
-    <a href="#board">看板上看到什么</a>
-    <a href="#alerts">告警与该怎么办</a>
-    <a href="#algos">关键算法</a>
-    <a href="#bounds">不做的事</a>
-    <a href="#docs">文档</a>
-    <div class="sub"><span>算法与机制：</span>
+    <div class="toc-grp"><span class="toc-lbl">使用者速览：</span>
+      <a href="#quick">3 分钟上手</a>
+      <a href="#push-guide">手机推送怎么配</a>
+      <a href="#colab-guide">Colab 怎么配合用</a>
+      <a href="#what">它是什么</a>
+      <a href="#daily">日常怎么用</a>
+      <a href="#board">看板上看到什么</a>
+      <a href="#alerts">告警与该怎么办</a>
+    </div>
+    <div class="toc-grp"><span class="toc-lbl">架构与算法原理（图文详解）：</span>
+      <a href="#arch">整体架构与各部分协作</a>
+      <a href="#algo">调度与算法原理</a>
+      <a href="#bounds">不做的事</a>
+      <a href="#docs">规则文档</a>
+    </div>
+    <div class="sub"><span>算法与机制图解：</span>
       <a href="#a-place">准入</a><a href="#a-cpu">保底核与 CPU 视图</a><a href="#a-order">放行顺序</a><a href="#a-sim">推演</a><a href="#a-dep">依赖与占位</a><a href="#a-gang">成组起跑</a><a href="#a-par">并行清单</a><a href="#a-est">估计与时长</a><a href="#a-eta">按进度估结束</a><a href="#a-io">CPU 与读写</a><a href="#a-borrow">借用</a><a href="#a-pull">拉取与外援</a><a href="#a-pool">共有算力池</a><a href="#a-member">普通用户与组员机</a><a href="#a-ext">外部机与本地盘</a><a href="#a-ephemeral">Colab 临时主机</a><a href="#a-ka">保活</a><a href="#a-renew">续租</a><a href="#a-down">掉线判定</a>
     </div>
   </nav>
 </header>
+
+<section id="quick-visuals">
+  <h2><span class="layer-tag">一看就懂</span>AI 3 步上手与时间线色块图例</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：第 1 步登录看板拿上手指令，第 2 步交给 AI 安装并本人在终端 labmon login，第 3 步 AI 写清单排队、看板自动盯进度与发告警">
+        <defs>
+          <marker id="aq1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node-k" x="14" y="18" width="244" height="102" rx="8"/>
+        <circle cx="40" cy="44" r="13" class="f-lab"/>
+        <text class="t-on" x="36" y="49">1</text>
+        <text class="t" x="62" y="49">登录看板拿指令</text>
+        <text class="s" x="30" y="76">用设置码设口令登录看板</text>
+        <text class="s" x="30" y="98">进「我的账号 → 命令行」复制指令</text>
+
+        <path class="edge" d="M258,69 H294" marker-end="url(#aq1)"/>
+
+        <rect class="node-k" x="298" y="18" width="244" height="102" rx="8"/>
+        <circle cx="324" cy="44" r="13" class="f-lab"/>
+        <text class="t-on" x="320" y="49">2</text>
+        <text class="t" x="346" y="49">交给 AI 装好并登录</text>
+        <text class="s" x="314" y="76">AI 自动装 labmon 与 skill</text>
+        <text class="s" x="314" y="98">停下时本人在终端跑 labmon login</text>
+
+        <path class="edge" d="M542,69 H578" marker-end="url(#aq1)"/>
+
+        <rect class="node-r" x="582" y="18" width="244" height="102" rx="8"/>
+        <circle cx="608" cy="44" r="13" class="f-run"/>
+        <text class="t-on" x="604" y="49">3</text>
+        <text class="t" x="630" y="49">写清单排队、看板盯盘</text>
+        <text class="s" x="598" y="76">AI 按 skill 提交清单与挂 wait</text>
+        <text class="s" x="598" y="98">在总览与项目页看进度、收提醒</text>
+      </svg>
+    </div>
+    <figcaption>日常只需把上手指令粘贴给 AI，口令、设置码、令牌和 SSH 私钥永远只留在自己手里。</figcaption>
+  </figure>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 840 124" role="img" aria-label="时间线常见色块图例：实心蓝块为已完成，青色块为运行中，红竖线为现在时刻，淡蓝块为推演排队，琥珀斜纹为外部或占位，红虚线为租期到期线，琥珀虚线为 Colab 24h 线">
+        <defs>
+          <pattern id="qhat" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" class="f-oth2"/><line x1="0" y1="0" x2="0" y2="6" class="s-oth"/>
+          </pattern>
+        </defs>
+        <line class="axis" x1="20" y1="74" x2="820" y2="74"/>
+        <rect class="f-lab" x="28" y="38" width="128" height="28" rx="4"/>
+        <text class="t-on" x="64" y="56">已完成</text>
+
+        <rect class="f-run" x="164" y="38" width="152" height="28" rx="4"/>
+        <text class="t-on" x="212" y="56">运行中</text>
+
+        <line class="now" x1="252" y1="22" x2="252" y2="82"/>
+        <text class="lbl-b" x="240" y="16">现在</text>
+
+        <rect class="f-lab2" x="324" y="38" width="154" height="28" rx="4"/>
+        <text x="366" y="56">推演排队</text>
+
+        <rect fill="url(#qhat)" stroke="var(--oth)" stroke-width="1" x="488" y="38" width="122" height="28" rx="4"/>
+        <text x="514" y="56">占位/外部</text>
+
+        <line class="gate" x1="654" y1="22" x2="654" y2="82"/>
+        <text class="lbl-b" x="624" y="16">租期到期线</text>
+        <text class="s" x="620" y="102">到期前停放新任务</text>
+
+        <line x1="766" y1="22" x2="766" y2="82" stroke="var(--oth)" stroke-width="1.6" stroke-dasharray="5 3"/>
+        <text x="726" y="16" fill="var(--oth)" font-size="12">Colab 24h 线</text>
+        <text class="s" x="724" y="102">22h 提醒存盘换机</text>
+
+        <text class="s" x="28" y="102">实心 = 已跑完</text>
+        <text class="s" x="164" y="102">青色 = 正在跑</text>
+        <text class="s" x="324" y="102">淡色 = 预计何时排到</text>
+        <text class="s" x="488" y="102">斜纹 = 占位或他人/外部</text>
+      </svg>
+    </div>
+    <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、排队中以及到期红线。</figcaption>
+  </figure>
+</section>
+
+<section id="push-guide">
+  <h2><span class="layer-tag">手把手图解</span>手机推送怎么配（Bark / ntfy）</h2>
+  <p class="prose">配好手机推送后，实验跑完、主机掉线或租期快到都会直接推到手机上。iPhone 推荐装免费开源的 <b>Bark</b>（App Store 搜索 Bark），Android 或多端可用 <b>ntfy</b>。</p>
+
+  <h3>方式一：iPhone 使用 Bark（最容易踩坑：只复制前缀，别带测试文字）</h3>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 326" role="img" aria-label="Bark 配置 3 步示意图：第 1 步打开 Bark 主页，红框圈出只复制 https://api.day.app/你的设备Key/ 前缀，不要带后面的测试文字；第 2 步粘贴到看板我的账号推送页；第 3 步保存并点测试推送确认手机收到">
+        <defs>
+          <marker id="apb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="apr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <!-- 左侧：模拟 iPhone Bark 主页 -->
+        <rect x="20" y="14" width="320" height="296" rx="22" class="node" stroke-width="2"/>
+        <rect x="132" y="24" width="96" height="12" rx="6" class="band"/>
+        <text class="t" x="40" y="62">Bark（iPhone 主页）</text>
+        <text class="m" x="266" y="61">已连接</text>
+
+        <!-- 模拟 Bark 卡片 -->
+        <rect x="34" y="78" width="292" height="106" rx="8" fill="var(--bg)" stroke="var(--line)"/>
+        <text class="s" x="46" y="98">推送地址示例（点击右侧复制按钮）</text>
+        <!-- 完整 URL 拆成正确前缀 + 错误后缀 -->
+        <rect x="44" y="108" width="194" height="32" rx="5" fill="var(--bad-soft)" stroke="var(--bad)" stroke-width="1.8" stroke-dasharray="4 2"/>
+        <text class="m" x="50" y="128" fill="var(--ink)">https://api.day.app/你的Key/</text>
+        <rect x="242" y="108" width="76" height="32" rx="5" fill="var(--soft)" stroke="var(--line)"/>
+        <text class="m" x="248" y="128" text-decoration="line-through">测试内容</text>
+
+        <!-- 红标 ① -->
+        <circle cx="54" cy="166" r="11" fill="var(--bad)"/>
+        <text class="t-on" x="50" y="170">1</text>
+        <text class="lbl-b" x="72" y="170">只复制红框里的前缀（以 / 结尾）</text>
+
+        <!-- 底部提示 -->
+        <rect x="34" y="198" width="292" height="94" rx="8" fill="var(--soft)" stroke="var(--line)"/>
+        <text class="t" x="48" y="222" font-size="13">常见踩坑提醒</text>
+        <text class="s" x="48" y="244">✓ 正确：https://api.day.app/AbCd1234/</text>
+        <text class="lbl-b" x="48" y="266">✗ 不要带后面的「/这里改成推送内容」</text>
+        <text class="s" x="48" y="284">（若要端到端加密，点 Bark 右上角加密设置）</text>
+
+        <!-- 箭头 ① → ② -->
+        <path class="edge" d="M342,124 H396" marker-end="url(#apb)"/>
+
+        <!-- 右侧：模拟看板「我的账号 → 推送」卡片 -->
+        <rect x="402" y="14" width="438" height="296" rx="10" class="node-k"/>
+        <text class="t" x="422" y="46">看板：我的账号 → 推送</text>
+        <text class="s" x="422" y="68">路径：点击左下角头像 → 推送</text>
+
+        <!-- 输入框 ② -->
+        <circle cx="434" cy="100" r="11" class="f-lab"/>
+        <text class="t-on" x="430" y="104">2</text>
+        <text x="452" y="104" font-weight="600">粘贴到「推送地址」输入框</text>
+        <rect x="422" y="114" width="398" height="36" rx="6" fill="var(--bg)" stroke="var(--lab)" stroke-width="1.6"/>
+        <text class="m" x="434" y="136">https://api.day.app/AbCd1234/</text>
+
+        <!-- 选项 -->
+        <rect x="422" y="162" width="188" height="28" rx="5" class="band"/>
+        <text class="s" x="434" y="180">☑ 按事件类别静音不需要的</text>
+        <rect x="620" y="162" width="200" height="28" rx="5" class="band"/>
+        <text class="s" x="632" y="180">☐ 可选：Bark 加密密钥</text>
+
+        <!-- 按钮 ③ -->
+        <circle cx="434" cy="218" r="11" class="f-run"/>
+        <text class="t-on" x="430" y="222">3</text>
+        <text x="452" y="222" font-weight="600">保存后点「测试推送」验证连通</text>
+        <rect x="422" y="234" width="84" height="32" rx="6" class="f-lab"/>
+        <text class="t-on" x="448" y="254">保存</text>
+        <rect x="518" y="234" width="108" height="32" rx="6" class="f-run"/>
+        <text class="t-on" x="542" y="254">测试推送</text>
+
+        <!-- 结果气泡 -->
+        <path class="edge-r" d="M626,250 H662" marker-end="url(#apr)"/>
+        <rect x="668" y="228" width="152" height="58" rx="8" class="node-r"/>
+        <text class="lbl-r" x="680" y="250" font-weight="700">手机立刻响铃</text>
+        <text class="s" x="680" y="270">看到测试消息即成功</text>
+      </svg>
+    </div>
+    <figcaption>Bark 只需复制 <code>https://api.day.app/你的设备Key/</code> 这一段前缀；如果开了加密但手机没解开，点进看板就能看原文。</figcaption>
+  </figure>
+
+  <h3>方式二：Android / 多端使用 ntfy（3 步订阅随机频道）</h3>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 144" role="img" aria-label="ntfy 配置 3 步示意图：第 1 步在 ntfy App 订阅一个不易撞名的随机频道名；第 2 步拼出完整 URL https://ntfy.sh/频道名；第 3 步填进看板我的账号推送页并点测试推送">
+        <defs>
+          <marker id="an1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node" x="14" y="18" width="250" height="106" rx="8"/>
+        <circle cx="40" cy="44" r="12" class="f-lab"/>
+        <text class="t-on" x="36" y="48">1</text>
+        <text class="t" x="60" y="48">App 内订阅随机主题</text>
+        <text class="s" x="30" y="74">打开 ntfy 点「+」输入随机词</text>
+        <text class="m" x="30" y="98">例如：labmon-k9x2m7q4</text>
+
+        <path class="edge" d="M264,71 H300" marker-end="url(#an1)"/>
+
+        <rect class="node" x="304" y="18" width="250" height="106" rx="8"/>
+        <circle cx="330" cy="44" r="12" class="f-lab"/>
+        <text class="t-on" x="326" y="48">2</text>
+        <text class="t" x="350" y="48">拼出完整推送 URL</text>
+        <text class="s" x="320" y="74">前缀 https://ntfy.sh/ + 主题名</text>
+        <text class="m" x="320" y="98">https://ntfy.sh/labmon-k9x2m7q4</text>
+
+        <path class="edge" d="M554,71 H590" marker-end="url(#an1)"/>
+
+        <rect class="node-r" x="594" y="18" width="250" height="106" rx="8"/>
+        <circle cx="620" cy="44" r="12" class="f-run"/>
+        <text class="t-on" x="616" y="48">3</text>
+        <text class="t" x="640" y="48">填进看板并点测试</text>
+        <text class="s" x="610" y="74">进「我的账号 → 推送」选 ntfy</text>
+        <text class="s" x="610" y="98">粘贴 URL → 保存 → 测试推送</text>
+      </svg>
+    </div>
+    <figcaption>ntfy 主题名是公开可订阅的，务必起一串带随机字符的名字（如 <code>labmon-k9x2m7q4</code>），避免和别人撞名。</figcaption>
+  </figure>
+</section>
+
+<section id="colab-guide">
+  <h2><span class="layer-tag">手把手图解</span>Google Colab 是什么、怎么配合用</h2>
+  <div class="prose">
+    <p><b>Google Colab</b> 是 Google 提供的个人云端 GPU 运行环境，按你自己账号的 <b>CU（Compute Units）</b> 计费。实验室卡紧张或你想临时跑一批短实验时，可以直接让 AI 在实验会话里调用 Colab 跑。</p>
+    <ul>
+      <li><b>不用在网页「接入主机」里添加</b>：Colab 实例每次都是临时分配的，直接在实验会话里告诉 AI 用 Colab 跑即可，看板会在实例启动后自动显示。</li>
+      <li><b>不占组内份额、仅本人可见</b>：Colab 属于你的个人付费算力，不计入课题组公平份额；CU 余额、Google Drive 空间与在线实例只有你自己看得到，看板绝不保存你的 Google 登录凭据，也不会替你抢卡。</li>
+      <li><b>同步余额与防空烧</b>：在终端运行 <code>labmon colab sync</code> 即可同步 CU 余额与 Drive 空间；空转太久或快满 24 小时前看板会自动提醒，也可在「我的 Colab」一键停止实例止损。</li>
+    </ul>
+  </div>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 860 182" role="img" aria-label="Google Colab 协作流程图：第 1 步实验会话按需让 AI 拉起个人云端 GPU；第 2 步训练脱离 notebook 运行并上报心跳与进度；第 3 步看板总览与我的 Colab 实时监控、24h 预警与一键停止；第 4 步任务跑完自动释放实例防空烧 CU，产物保留在 Google Drive">
+        <defs>
+          <marker id="ac1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="acr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <rect class="node-k" x="14" y="20" width="186" height="122" rx="8"/>
+        <circle cx="38" cy="44" r="11" class="f-lab"/>
+        <text class="t-on" x="34" y="48">1</text>
+        <text class="t" x="56" y="48">会话按需拉起</text>
+        <text class="s" x="28" y="74">直接让 AI 用 Colab 跑</text>
+        <text class="s" x="28" y="96">无需去「接入主机」</text>
+        <text class="m" x="28" y="122">labmon colab launch</text>
+
+        <path class="edge" d="M200,81 H228" marker-end="url(#ac1)"/>
+
+        <rect class="node-o" x="232" y="20" width="188" height="122" rx="8"/>
+        <circle cx="256" cy="44" r="11" fill="var(--oth)"/>
+        <text class="t-on" x="252" y="48">2</text>
+        <text class="t" x="274" y="48">云端 GPU 跑实验</text>
+        <text class="s" x="246" y="74">按个人 CU 计费</text>
+        <text class="s" x="246" y="96">自动保活并上报进度</text>
+        <text class="s" x="246" y="118">产物存 Google Drive</text>
+
+        <path class="edge-r" d="M420,81 H448" marker-end="url(#acr)"/>
+
+        <rect class="node-r" x="452" y="20" width="194" height="122" rx="8"/>
+        <circle cx="476" cy="44" r="11" class="f-run"/>
+        <text class="t-on" x="472" y="48">3</text>
+        <text class="t" x="494" y="48">看板实时监控</text>
+        <text class="s" x="466" y="74">总览与「我的 Colab」可见</text>
+        <text class="s" x="466" y="96">22h / 空转 / 余额预警</text>
+        <text class="s" x="466" y="118">支持网页一键停止实例</text>
+
+        <path class="edge" d="M646,81 H674" marker-end="url(#ac1)"/>
+
+        <rect class="node" x="678" y="20" width="168" height="122" rx="8"/>
+        <circle cx="702" cy="44" r="11" class="f-lab"/>
+        <text class="t-on" x="698" y="48">4</text>
+        <text class="t" x="720" y="48">跑完自动释放</text>
+        <text class="s" x="692" y="74">正常结束自动关机</text>
+        <text class="s" x="692" y="96">避免实例空转烧 CU</text>
+        <text class="s" x="692" y="118">不占组内公平份额</text>
+
+        <text class="s" x="14" y="168">隐私与边界：看板不托管 Google 凭据；只有你本人能看到自己的 Colab 实例、CU 余额与 Google Drive 占用。</text>
+      </svg>
+    </div>
+    <figcaption>Colab 与实验室集群、个人电脑共用同一套实验清单语法，且支持把 Colab 任务作为其他主机的前置依赖（<code>after=</code>）。</figcaption>
+  </figure>
+</section>
 
 <section id="what">
   <h2>它是什么</h2>
@@ -210,8 +505,9 @@ html { scroll-behavior: smooth; }
   </div>
 </section>
 
+<span id="arch" class="anchor-pt"></span>
 <section id="parts">
-  <h2>各部分怎么配合</h2>
+  <h2><span class="layer-tag">整体架构</span>各部分怎么配合</h2>
   <figure>
     <div class="frame">
       <svg viewBox="0 0 920 540" role="img" aria-label="左侧为使用端与看板服务（实验会话、labmon serve 与管理员/普通用户浏览器）；右侧为实验室共享盘集群（自用与共有池主机、借来与已开账号组员机、未开账号组员机）、外部独立主机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时实例（HTTPS Push）以及 SCM 平台">
@@ -402,9 +698,10 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
   <p class="src">全表：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#告警">workbench.md「告警」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#跑和盯">SKILL「跑和盯」</a></p>
 </section>
 
+<span id="algo" class="anchor-pt"></span>
 <section id="algos">
-  <h2>关键算法</h2>
-  <p class="prose">每节先一两句话和一张示意图，细节收在折叠里。真放行与推演用的是同一份准入（<code>place</code>）与放行顺序（<code>admit</code>），所以页面上的预计时间和真实放行对得上。</p>
+  <h2><span class="layer-tag">进阶 · 图文详解</span>调度与算法原理</h2>
+  <p class="prose">本部分面向维护者和想深入了解调度机制的同学。每节先用一两句话和示意图讲清思路，边界与参数细节收在折叠区里；真放行与推演共用同一份准入（<code>place</code>）与放行顺序（<code>admit</code>），页面上的预计时间和真实放行口径一致。</p>
 
   <!-- 准入 -->
   <div class="algo" id="a-place">
