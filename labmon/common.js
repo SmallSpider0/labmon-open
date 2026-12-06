@@ -1833,32 +1833,34 @@ function helpTipPlace() {
   if (!HTIP) return;
   const el = document.getElementById("htip"), btn = HTIP.btn;
   if (!el || el.hidden || !btn || btn.isConnected === false) return helpTipClose();
-  const vw = window.innerWidth || 1280, vh = window.innerHeight || 900;
+  const vw = window.innerWidth || 1280;
+  const [bTop, bBot] = viewBand();
+  const vt = bBot > bTop ? bTop : 0, vb = bBot > bTop ? bBot : (window.innerHeight || 900);
   const pad = 10;
+  const bandH = Math.max(120, Math.round(vb - vt - pad * 2));
+  el.style.maxHeight = `${bandH}px`;
+  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 120, top: vt + 80, bottom: vt + 100};
+  const h = Math.min(el.offsetHeight || 180, bandH);
+  const placeTop = () => {
+    if (r.bottom + 8 + h <= vb - pad) return Math.max(vt + pad, r.bottom + 8);
+    if (r.top - h - 8 >= vt + pad) return r.top - h - 8;
+    return Math.max(vt + pad, Math.min(vb - h - pad, r.top - h - 8));
+  };
   if (vw <= 600) {
     el.style.left = `${pad}px`;
     el.style.right = `${pad}px`;
-    el.style.top = "";
     el.style.bottom = "";
-    const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {bottom: 120, top: 96};
-    const h = el.offsetHeight || 180;
-    const below = r.bottom + 8 + h <= vh - pad;
-    const top = below ? Math.max(pad, r.bottom + 8) : Math.max(pad, Math.min(vh - h - pad, r.top - h - 8));
-    el.style.top = `${Math.round(top)}px`;
+    el.style.top = `${Math.round(placeTop())}px`;
     return;
   }
   el.style.right = "";
   el.style.bottom = "";
-  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 120, top: 80, bottom: 100};
-  const w = el.offsetWidth || 320, h = el.offsetHeight || 160;
+  const w = el.offsetWidth || 320;
   let left = r.left - 8;
   if (left + w > vw - pad) left = vw - w - pad;
   if (left < pad) left = pad;
-  let top = r.bottom + 8;
-  if (top + h > vh - pad && r.top - h - 8 >= pad) top = r.top - h - 8;
-  else if (top + h > vh - pad) top = Math.max(pad, vh - h - pad);
   el.style.left = `${Math.round(left)}px`;
-  el.style.top = `${Math.round(top)}px`;
+  el.style.top = `${Math.round(placeTop())}px`;
 }
 function helpTipToggle(btn) {
   const key = btn?.dataset?.help;

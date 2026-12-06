@@ -331,4 +331,40 @@ module.exports = function register(ctx) {
     ok(run(C, 'dBackLabel("#/ext/new")') === "接入主机", "dBackLabel 应覆盖接入主机");
     ok(run(C, 'dBackLabel(DH.extShare("h1"))') === "共享设置", "dBackLabel 应覆盖共享设置");
   });
+
+  t("help", "#769 Codex P2 回归：iframe 可见视口 viewBand() 定位与 HELP_SHADOWS 卸载释放", () => {
+    // 1. 窄屏 iframe 被 frameFit() 撑到 3000px 高、外层可见区为 1000..1600px，按钮在 1546..1570px 时，180px 气泡必须落在上方可见区内
+    const P = pjCtx(PJ, EVN);
+    const placed = run(P, `(() => {
+      window.innerWidth = 375;
+      window.innerHeight = 3000;
+      window.frameElement = {getBoundingClientRect: () => ({top: -1000})};
+      globalThis.parent = {innerHeight: 600};
+      const pop = document.getElementById("htip");
+      pop.offsetHeight = 180;
+      const btn = {
+        dataset: {help: "p_tl"}, isConnected: true, attrs: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k]; },
+        getBoundingClientRect: () => ({left: 100, right: 118, top: 1546, bottom: 1570}),
+      };
+      helpTipToggle(btn);
+      return {top: parseInt(pop.style.top, 10), maxH: parseInt(pop.style.maxHeight, 10)};
+    })()`);
+    ok(placed.top >= 1010 && placed.top + 180 <= 1590, `iframe 可见区 1000..1600 内气泡应放在按钮上方，实际 top=${placed.top}`);
+    ok(placed.maxH === 580, `气泡 maxHeight 应按 viewBand 可见高度限制为 580px，实际 ${placed.maxH}`);
+
+    // 2. HELP_SHADOWS 在卸载/切章节/重挂载时立即清理已断开节点，不依赖主题切换
+    const C = makeOv({hash: "#/help/overview", live: true});
+    const sz = run(C, `(() => {
+      HELP_SHADOWS.clear();
+      const stale1 = {isConnected: false, setAttribute() {}};
+      const stale2 = {isConnected: false, setAttribute() {}};
+      const live1 = {isConnected: true, setAttribute() {}};
+      HELP_SHADOWS.add(stale1); HELP_SHADOWS.add(stale2); HELP_SHADOWS.add(live1);
+      helpDrawer("faq");
+      return {afterSwitch: HELP_SHADOWS.size, hasLive: HELP_SHADOWS.has(live1)};
+    })()`);
+    ok(sz.afterSwitch === 1 && sz.hasLive, `切换章节后应仅保留已连接节点，实际 size=${sz.afterSwitch}`);
+  });
 };

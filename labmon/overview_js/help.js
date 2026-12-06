@@ -553,12 +553,16 @@ function helpCurrentTheme() {
   try { return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light"; } catch (e) { return "light"; }
 }
 
-function helpSyncDeepThemes() {
-  const th = helpCurrentTheme();
+function helpPruneShadows() {
   for (const el of HELP_SHADOWS) {
-    if (!el.isConnected) { HELP_SHADOWS.delete(el); continue; }
-    el.setAttribute("data-theme", th);
+    if (!el.isConnected) HELP_SHADOWS.delete(el);
   }
+}
+
+function helpSyncDeepThemes() {
+  helpPruneShadows();
+  const th = helpCurrentTheme();
+  for (const el of HELP_SHADOWS) el.setAttribute("data-theme", th);
 }
 
 try {
@@ -622,8 +626,11 @@ function helpMountIntro(bodyEl, specKey, parsed) {
   if (!spec || !bodyEl) return;
   bodyEl.dataset.loaded = "1";
   // 真实浏览器使用 open Shadow DOM 彻底隔离样式与 SVG id；DOM 桩环境优雅降级
+  helpPruneShadows();
   if (typeof bodyEl.attachShadow === "function" && typeof document.createElement === "function" && parsed.wrap?.cloneNode) {
     const sr = bodyEl.shadowRoot || bodyEl.attachShadow({mode: "open"});
+    const oldRoot = sr.querySelector?.(".intro-embed");
+    if (oldRoot) HELP_SHADOWS.delete(oldRoot);
     sr.innerHTML = "";
     const styleEl = document.createElement("style");
     styleEl.textContent = parsed.css || "";
@@ -719,6 +726,7 @@ function helpDeepBlock(specKey, {foot = false} = {}) {
 }
 
 function helpDrawer(secId) {
+  helpPruneShadows();
   const vis = helpVisibleSections();
   const target = HELP_SEC_ALIAS[secId] || secId;
   const cur = vis.find(s => s.id === target) || vis.find(s => s.id === helpDefaultSection(BG || route())) || vis[0];
