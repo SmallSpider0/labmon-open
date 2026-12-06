@@ -301,6 +301,9 @@ const canWrite = pid => LIVE && !!ME?.write && (!!ME.admin || !!ME.own?.includes
 const canWeight = () => canWrite();
 const isPoolId = id => id === "pool" || String(id || "").startsWith("pool:");
 const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一台主机，谁能交、能撤按项目（canWrite）判
+// 共享清单（lane.shared 是认领来源：池 id 或 domain，#581、#671）在页面上的说法，顶栏、车道与任务条悬停、登记卡共用一份
+const sharedWhat = src => src === DOMAIN_ID ? {name: "同盘共享清单", who: "同一共享盘上这个项目能用的几台", all: "各台合计"}
+  : {name: "算力池共享清单", who: "池内各台", all: "全池"};
 const canUsePool = id => ME?.pools ? ME.pools.includes(id) || (id === "pool" && ME.pools.length === 1) : !!ME?.pool_member;
 const hostInMyPool = id => {
   if (!id || isPoolId(id) || id === DOMAIN_ID || typeof D === "undefined") return false;

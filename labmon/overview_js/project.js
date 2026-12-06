@@ -358,7 +358,8 @@ function projRegSec(p) {
     const name = h ? `<a href="#/host/${encodeURIComponent(x.host)}" ${tip(h.label)}>${esc(hostShort(h))}</a>`
       : pool ? `<a href="#/pool" ${tip(x.host)}>${esc(x.label || x.host)}</a>`
       : `<span ${tip(x.host)}>${esc(x.label || x.host)}</span>`;
-    const tags = [pool ? `<span class="badge b-acc" ${tip("交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
+    const tags = [pool ? `<span class="badge b-acc" ${tip(x.host === DOMAIN_ID ? `交给${sharedWhat(DOMAIN_ID).name}的清单：${sharedWhat(DOMAIN_ID).who}逐行认领，在跑的行跑在认领它的那台`
+      : "交给共有算力池的清单，登记在池的共享队列里：池内各台逐行认领，在跑的行跑在认领它的那台")}>共享队列</span>` : x.state === "unlisted" ? `<span class="badge b-mute" ${tip("主机清单里已经没有这一台，它的清单记录还留在共享盘上")}>主机清单里没有</span>`
       : off ? `<span class="badge b-mute">已归还${x.returned ? " " + esc(ts(x.returned)) : ""}</span>` : "",
       x.stale ? `<span class="badge b-warn" ${tip(off ? "代读它的那台在用主机这一轮没连上，或本机不在内网" : "这台这一轮没读到状态")}>这轮没读到，用的是 ${x.t ? esc(ts(x.t)) : "上一轮"} 的</span>` : ""].filter(Boolean);
     const shown = qs.filter(q => !regQuiet(p, x, q)), hid = qs.length - shown.length;
