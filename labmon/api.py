@@ -1000,7 +1000,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
         if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
             o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
-        if caps_of_entry(h).source == "ephemeral":                     # 推模式临时主机（#213、#366、#570、#576、#578）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
+        if caps_of_entry(h).source == "ephemeral":                     # 临时主机（#213、#366、#570、#576、#739、#740）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             gu = h.get("grace_until")
             hu = h.get("handover_until")
             now_t = snap.get("generated") or time.time()
@@ -1013,17 +1013,6 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
                 st = f"在线（{EP.phase_label(ph)}）"
             else:
                 st = "在线"
-            tp = h.get("task_progress")
-            if isinstance(tp, dict) and (tp.get("total") or 0) >= 2:
-                tp_s = f"多任务 {tp.get('done', 0)}/{tp['total']} 完成"
-                if tp.get("failed"):
-                    tp_s += f"（失败 {tp['failed']}）"
-                run_ids = tp.get("running_ids") or ([tp["current"]] if tp.get("current") else [])
-                if (tp.get("par") or 1) > 1:                       # batch --par（#684）：这一台同时跑几路、各是哪条
-                    tp_s += f"，并行 {len(run_ids)}/{tp['par']}" + (f"：{'、'.join(run_ids)}" if run_ids else "")
-                elif run_ids:
-                    tp_s += f"，当前 {run_ids[0]}"
-                st = f"{st}；{tp_s}"
             cards = "，".join(_card(g) for g in h.get("gpus") or [])
             mounts = "，".join(
                 f"{m.get('label') or m['path']} 剩 {m['avail_gb']:.1f}"
