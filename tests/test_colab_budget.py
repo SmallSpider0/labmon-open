@@ -149,6 +149,19 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertIn("来不及用就到期", out)
         self.assertIn(f"最近一批约 500 CU {today} 到期（手填）", out)
 
+    def test_runway_counts_lot_that_expired_after_sync(self):
+        """同步后才到期的那批在到期前照样撑着：续航按同步那一刻的各批推，不能先按此刻滤掉（Codex 意见）。
+        同步时记账前 10 CU 5 分钟后到期、新发 100 CU，速率 60 CU/hr：同步后 5 分钟用掉 5 CU、作废 5 CU，再撑 100 分钟。"""
+        today = time.strftime("%Y-%m-%d", time.localtime(T0))
+        sync = EP._day_end(today) - 300
+        EP.push(_payload("colab-a1", sync, jobs=_jobs(sync)), who="alice", t=sync)
+        EP.save_colab("alice", {"balance": 10.0, "rate": 0.0, "expire_at": today}, t=sync - 60)
+        EP.save_colab("alice", {"balance": 110.0, "rate": 60.0}, t=sync)
+        for now in (sync + 60, sync + 600):                          # 记账前那批到期前后各看一次，结果一样
+            b = EP.colab_budget("proj-a", self._snap("proj-a", now), now)
+            self.assertAlmostEqual(b["until"], sync + 300 + 6000, delta=1, msg=now - sync)
+            self.assertAlmostEqual(b["waste"], 5.0, delta=0.1, msg=now - sync)
+        self.assertFalse(b["next_lot"]["pre"], "展示的最近一批按此刻滤：记账前那批已到期不再列")
 
     def test_no_alert_when_stale_rate_zero_or_offline(self):
         EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)

@@ -1853,10 +1853,10 @@ def colab_sync_stale(d: dict, live_n: int, t: float) -> dict | None:
     return {"reason": reason, "age_s": round(age)}
 
 
-def _colab_with_context(user: str, t: float | None = None) -> tuple[dict, bool]:
+def _colab_with_context(user: str, t: float | None = None, *, keep_ledger: bool = False) -> tuple[dict, bool]:
     """get_colab() 与 colab_view() 共用的无锁只读内部实现（#520）：
     合并落盘与现存已结束 Colab 实例的最大结束时间戳，派生只读 last_ended_at（绝不覆写 rate/active），
-    并按此刻派生只读 sync_stale（colab_sync_stale，#676）。"""
+    并按此刻派生只读 sync_stale（colab_sync_stale，#676）。keep_ledger：留着原始批次账（colab_budget 要按同步时刻推续航），对外的视图不带。"""
     if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
         return dict(_blank_colab(), sync_stale=None), False
     d = _read_colab_file(user)
@@ -1870,7 +1870,8 @@ def _colab_with_context(user: str, t: float | None = None) -> tuple[dict, bool]:
     d["lots"] = lots
     d["next_lot"] = next((x for x in lots if x["exp"] is not None), None)
     d["pre_open"] = any(x["pre"] for x in lots) or not lots
-    d.pop("ledger", None)
+    if not keep_ledger:
+        d.pop("ledger", None)
     return d, has_host
 
 
@@ -1925,7 +1926,8 @@ def _day_end(date_s) -> float | None:
 
 
 def _burn_until(lots: list[dict], rate: float | None, upd: float | None) -> tuple[float | None, float]:
-    """按当前速率从同步时刻起逐批用（先用最早的一批），到期还没用完的那部分作废（#700）：返回 (用完的时刻, 作废的 CU)；没在计费为 (None, 0)。"""
+    """按当前速率从同步时刻起逐批用（先用最早的一批），到期还没用完的那部分作废（#700）：返回 (用完的时刻, 作废的 CU)；没在计费为 (None, 0)。
+    lots 要是同步那一刻的各批（colab_lots(d, upd)）：同步后才到期的那批在到期前照样撑着，不能先按此刻滤掉再从同步时刻算。"""
     if not rate or not upd:
         return None, 0.0
     cur, waste = upd, 0.0
@@ -1958,9 +1960,10 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     hosts = {h["id"]: h for h in snap.get("hosts") or [] if h.get("ephemeral") and _is_colab_rec(h)}
     if not hosts and pid not in DB.colab_usage_projects(EPHEMERAL_QUEUE):
         return None
-    d, _ = _colab_with_context(acc["name"], t)
+    d, _ = _colab_with_context(acc["name"], t, keep_ledger=True)
     bal, rate, upd = d.get("balance"), d.get("rate"), d.get("updated")
-    until, waste = _burn_until(d["lots"], rate, upd)
+    until, waste = _burn_until(colab_lots(d, upd) if upd else [], rate, upd)   # 按同步时刻的各批推，展示的 lots 才按此刻滤
+    d.pop("ledger", None)
     lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
     run_end, queued_cu, queued_n, unknown, by_spec = None, 0.0, 0, [], None
     per_host: dict[str, dict] = {}                # 每台：在跑的最晚结束、排队排得出的最晚结束、排不出的
