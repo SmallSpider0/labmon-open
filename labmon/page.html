@@ -120,15 +120,15 @@ svg rect.j { cursor: pointer; }
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
 #tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 25; }
 /* 顶部 KPI 卡片完整可滚动详情抽屉（#733）：宽屏右侧抽屉、窄屏底部抽屉，按 viewBand() 落在可见视口内 */
-.kpop-bg { position: fixed; left: 0; right: 0; top: 0; height: 100vh; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: flex-end; align-items: stretch; padding: 0; }
+.kpop-bg { position: fixed; left: 0; right: 0; top: 0; height: 100vh; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: flex-end; align-items: stretch; padding: 0; touch-action: none; }
 .kpop-bg[hidden] { display: none; }
 .kpop { width: min(460px, calc(100vw - 24px)); height: 100%; max-height: 100%; display: flex; flex-direction: column;
         background: var(--card); color: var(--fg); border-left: 1px solid var(--line); border-radius: 12px 0 0 12px;
         box-shadow: -8px 0 32px rgba(15, 23, 42, .22); overflow: hidden; }
-.kpop-hd { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); flex: none; }
+.kpop-hd { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); flex: none; touch-action: none; }
 .kpop-t { flex: 1; min-width: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
 .kpop-x { flex: none; min-width: 28px; min-height: 26px; padding: 1px 8px; font-size: 13px; line-height: 1.2; }
-.kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; padding: 11px 14px 16px; user-select: text; -webkit-user-select: text; min-width: 0; outline: none; }
+.kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; padding: 11px 14px 16px; user-select: text; -webkit-user-select: text; min-width: 0; outline: none; }
 .kpop-bd:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
 .kpop-note { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .kpop-sec { margin-top: 10px; }
@@ -598,7 +598,7 @@ function topline() {
 }
 
 /* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
-let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null;
+let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null, KPI_VP = null;
 const kpiTipText = (...parts) => [...parts.filter(Boolean), "点击查看完整明细"].join("\n");
 const kpiCardHtml = (id, titleHtml, valHtml, midHtml, subHtml, hoverText, valStyle = "") =>
   `<div class="kpi${KPI_OPEN === id ? " on" : ""}" data-kpi="${id}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="${KPI_OPEN === id ? "true" : "false"}" ${tip(hoverText)}>`
@@ -979,6 +979,41 @@ function setAppInert(on) {
   if (on) app.setAttribute("aria-hidden", "true");
   else app.removeAttribute("aria-hidden");
 }
+function bindKpiViewport(on) {
+  if (on) {
+    if (KPI_VP) return;
+    const saved = {body: document.body?.style?.overflow ?? "", pWin: null, pHtml: "", pBody: "", onVp: null};
+    if (document.body?.style) document.body.style.overflow = "hidden";
+    try {
+      if (parent && parent !== window) {
+        const pd = parent.document;
+        if (pd?.documentElement?.style) { saved.pHtml = pd.documentElement.style.overflow ?? ""; pd.documentElement.style.overflow = "hidden"; }
+        if (pd?.body?.style) { saved.pBody = pd.body.style.overflow ?? ""; pd.body.style.overflow = "hidden"; }
+        saved.onVp = () => { if (KPI_OPEN) placeKpiModal(); };
+        parent.addEventListener?.("scroll", saved.onVp, {passive: true});
+        parent.addEventListener?.("resize", saved.onVp, {passive: true});
+        saved.pWin = parent;
+      }
+    } catch (e) {}
+    KPI_VP = saved;
+    return;
+  }
+  const s = KPI_VP;
+  if (!s) return;
+  KPI_VP = null;
+  if (document.body?.style) document.body.style.overflow = s.body;
+  try {
+    if (s.pWin) {
+      if (s.onVp) {
+        s.pWin.removeEventListener?.("scroll", s.onVp);
+        s.pWin.removeEventListener?.("resize", s.onVp);
+      }
+      const pd = s.pWin.document;
+      if (pd?.documentElement?.style) pd.documentElement.style.overflow = s.pHtml;
+      if (pd?.body?.style) pd.body.style.overflow = s.pBody;
+    }
+  } catch (e) {}
+}
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"), bd = document.getElementById("kpi-modal-bd");
   if (!bg || !t || !bd) return;
@@ -989,6 +1024,7 @@ function renderKpiModal(keepScroll = false) {
   bd.innerHTML = item.body;
   bg.hidden = false;
   setAppInert(true);
+  bindKpiViewport(true);
   placeKpiModal();
   bd.scrollTop = keepScroll ? prevTop : 0;
   syncKpiCardState();
@@ -1007,6 +1043,7 @@ function closeKpi() {
   KPI_OPEN = null;
   KPI_TRIGGER = null;
   setAppInert(false);
+  bindKpiViewport(false);
   const bg = document.getElementById("kpi-modal");
   if (bg) { bg.hidden = true; bg.style.top = ""; bg.style.height = ""; }
   syncKpiCardState();
@@ -2215,7 +2252,8 @@ document.addEventListener("keydown", e => {
   }
   if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
 });
-window.addEventListener("beforeunload", saveView);
+window.addEventListener("beforeunload", () => { bindKpiViewport(false); saveView(); });
+window.addEventListener("pagehide", () => bindKpiViewport(false));
 window.addEventListener("resize", () => { tlResize(); placeKpiModal(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层位置
 function setData(d) { D = d; NOW = d.generated; GROUPS = Object.fromEntries((d.groups || []).map(g => [g.id, g])); indexJobs(d); rebuildHist(d); }
 let lastDraw = Date.now(), lastPollOk = Date.now();

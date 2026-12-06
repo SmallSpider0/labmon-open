@@ -1350,7 +1350,7 @@ module.exports = function register(ctx) {
       has(h, `data-kpi="${id}"`, `缺少 ${id} KPI 卡片`);
     }
 
-    // 嵌入模式视口定位：模拟窄屏 iframe 滚到中间（frame top=-420，父窗口高 760 -> viewBand=[420, 1180]）
+    // 嵌入模式视口定位与父窗口滚动锁/同步：模拟窄屏 iframe 滚到中间（frame top=-420，父窗口高 760 -> viewBand=[420, 1180]）
     const kpopEl = {style: {}};
     const closeBtnEl = {focus() { C.document.activeElement = this; }};
     const trigEl = {dataset: {kpi: "done"}, isConnected: true, focus() { C.document.activeElement = this; }};
@@ -1358,8 +1358,16 @@ module.exports = function register(ctx) {
       const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
       bd.focus = () => { document.activeElement = bd; };
       bg.querySelector = s => s === ".kpop" ? globalThis.__kpop : s === "[data-kpi-close]" ? globalThis.__closeBtn : null;
-      window.frameElement = {getBoundingClientRect: () => ({top: -420})};
-      parent = {innerHeight: 760, frameChanged() {}};
+      globalThis.__frameTop = -420;
+      globalThis.__pListeners = {scroll: [], resize: []};
+      window.frameElement = {getBoundingClientRect: () => ({top: globalThis.__frameTop})};
+      parent = {
+        innerHeight: 760,
+        document: {documentElement: {style: {overflow: ""}}, body: {style: {overflow: ""}}},
+        addEventListener(type, fn) { (globalThis.__pListeners[type] ||= []).push(fn); },
+        removeEventListener(type, fn) { globalThis.__pListeners[type] = (globalThis.__pListeners[type] || []).filter(x => x !== fn); },
+        frameChanged() {},
+      };
       window.innerHeight = 2400;
     })()`);
     C.__kpop = kpopEl;
@@ -1375,6 +1383,10 @@ module.exports = function register(ctx) {
     clickKpi("done");
     ok(run(C, 'KPI_OPEN === "done" && !document.getElementById("kpi-modal").hidden'), "点击全部完成卡应打开抽屉");
     ok(run(C, 'document.getElementById("kpi-modal").style.top === "420px" && document.getElementById("kpi-modal").style.height === "760px"'), "嵌入模式抽屉遮罩应按 viewBand 定位到可见区");
+    ok(run(C, 'document.body.style.overflow === "hidden" && parent.document.documentElement.style.overflow === "hidden" && parent.document.body.style.overflow === "hidden"'), "嵌入模式打开抽屉应锁住本页与父窗口滚动");
+    run(C, 'globalThis.__frameTop = -680; globalThis.__pListeners.scroll.forEach(fn => fn());');
+    ok(run(C, 'document.getElementById("kpi-modal").style.top === "680px"'), "父窗口滚动时抽屉应实时同步校正位置：" + run(C, 'document.getElementById("kpi-modal").style.top'));
+    run(C, 'globalThis.__frameTop = -420; globalThis.__pListeners.resize.forEach(fn => fn());');
     ok(kpopEl.style.maxHeight === "100%", "宽屏右侧抽屉 maxHeight 应为 100%：" + kpopEl.style.maxHeight);
     ok(run(C, 'document.getElementById("app").inert === true && document.getElementById("app").getAttribute("aria-hidden") === "true"'), "打开抽屉时背景 #app 应设为 inert");
     ok(run(C, 'document.activeElement === document.getElementById("kpi-modal-bd")'), "打开抽屉时焦点应移入可滚动内容区");
@@ -1392,9 +1404,11 @@ module.exports = function register(ctx) {
     ok(kpopEl.style.maxHeight === "623px", "窄屏底部抽屉 maxHeight 应按 82% 可见视口限制：" + kpopEl.style.maxHeight);
     run(C, "innerWidth = 1200; placeKpiModal();");
 
-    // 关闭后解除背景 inert 并恢复焦点到原触发卡片
+    // 关闭后解除背景 inert、恢复本页与父窗口滚动并移除父窗口监听、恢复焦点到原触发卡片
     fire(C, "keydown", {}, {key: "Escape"});
     ok(run(C, 'KPI_OPEN === null && document.getElementById("app").inert === false && document.getElementById("app").getAttribute("aria-hidden") === null'), "关闭抽屉应解除 #app inert");
+    ok(run(C, 'document.body.style.overflow === "" && parent.document.documentElement.style.overflow === "" && parent.document.body.style.overflow === ""'), "关闭抽屉应恢复本页与父窗口滚动");
+    ok(run(C, 'globalThis.__pListeners.scroll.length === 0 && globalThis.__pListeners.resize.length === 0'), "关闭抽屉应移除父窗口滚动与尺寸监听");
     ok(C.document.activeElement === trigEl, "关闭抽屉应将焦点恢复到原触发 KPI 卡片");
 
     clickKpi("done");
