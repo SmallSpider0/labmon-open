@@ -162,6 +162,7 @@ const HELP_SECTIONS = [
           "同一实例要连续跑多个共享权重的实验时，可用 labmon_ephemeral.py batch（或 run --keep-vm 与 release）在同一 host_id 上复用：卡片连续显示已完成 k/N 与当前任务；batch --par N 让同一实例最多 N 路同时跑，写「并行 r/N」与各路任务名，全部跑完才统一释放，不要拆假 host_id 各自 --unassign；Colab 里只读得到整台 CPU、内存与整卡显存，几路同时跑时任务表写「整台」「整卡」、主机页水位条画成一段「N 路合计」，这几项峰值不记进按任务的历史；交棒待命期保持在线不误报掉线；跨进程 --keep-vm 交棒期无进程存活，超时收尾不会自动关机，末条务必加 --unassign 或运行 release --unassign 并确认已 colab stop 防空烧。",
           "在线实例在工作台与项目页时间线上会绘制琥珀色虚线 24h 参考释放屏障（与实验室服务器红色租期线区分）；连续运行满 22h 或在跑任务预计越过 24h 释放线时，会同时推送用户与实验会话预警（ephemeral_ttl_warn），提醒及时同步 checkpoint 并准备换新实例。",
           "Colab 上的活跃实例连续两次 labmon colab sync 都多于看板在线的临时主机时，会报 ephemeral_unmonitored：多出的实例在计费却没接上看板，请补挂监控或用 labmon colab stop 停掉止损（同步快照已过时不报）。",
+          "实例在跑时 labmon colab keepalive 每 15 分钟顺带同步余额；按当前速率撑不到在跑任务的预计结束，或余额低于 20 CU 时报 colab_budget，提醒充值或停掉不急的实例（快照过时不报）。实验会话的 labmon status 另有「Colab 额度」段：续航、排队任务约要多少 CU 与 Drive 额度。",
         ],
       },
       {

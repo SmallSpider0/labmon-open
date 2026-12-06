@@ -32,7 +32,7 @@ from . import deploy as DP
 from . import lease as LS
 from . import projects as PJ
 from . import store as DB
-from .config import GIB, POOL, all_hosts, pick_color
+from .config import GIB, POOL, all_hosts, fmt_dur, fmt_time, pick_color
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir
 from .worker.pure import overrun_left
@@ -74,6 +74,10 @@ OVERVIEW_HIDE_S = 3600
 OVERVIEW_LOST_HIDE_S = 24 * 3600
 PURGE_S = 7 * 86400
 COLAB_SYNC_STALE_S = 1800        # 个人 Colab 同步快照满 30 分钟算过时（colab_sync_stale，#520）
+COLAB_LOW_CU = 20.0              # colab_budget：余额低于这么多 CU 算偏低（约 A100 1.5 小时、L4 4 小时，#700）
+SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近这么多天的用量行（spec_cu_rates，#700）
+DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
+RCLONE_TIMEOUT_S = 30
 UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再隔满 10 分钟的一次同步仍偏高才报（避开开卡空档与 --unassign-delay 300 宽限，#676）
 
 JOB_STATUSES = frozenset({"running", "done", "failed", "queued"})
@@ -1546,6 +1550,7 @@ def _blank_colab() -> dict:
         "active_at": None,
         "over_since": None,
         "over_project": None,
+        "drive": None,
     }
 
 
@@ -1562,9 +1567,29 @@ def _has_colab_data(d: dict) -> bool:
 
 def _is_colab_rec(rec: dict) -> bool:
     """判断临时主机记录是否为 Colab 实例（与前端 common.js isColabHost 口径一致）。"""
-    hid = str(rec.get("host_id") or "")
+    hid = str(rec.get("host_id") or rec.get("id") or "")     # 项目快照的主机条目用 id
     label = str(rec.get("label") or "")
     return hid.lower().startswith("colab") or "colab" in label.lower() or bool(rec.get("accel"))
+
+
+DRIVE_KEYS = ("total_gb", "used_gb", "trash_gb", "free_gb")
+
+
+def _norm_drive(raw, *, at) -> dict | None:
+    """个人 Drive 额度（labmon colab sync 经本机 rclone about 推来，#700）：{remote, total_gb, used_gb, trash_gb, free_gb, at}，GiB；null 清掉。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise EphemeralError(400, "drive 须为对象或 null")
+    out: dict = {"remote": _clean_text(raw.get("remote"), "drive.remote", 64)}
+    for k in DRIVE_KEYS:
+        v = _num(raw.get(k), f"drive.{k}", lo=0.0, hi=1e9)
+        out[k] = round(v, 2) if v is not None else None
+    if all(out[k] is None for k in DRIVE_KEYS):
+        return None
+    a = _num(at, "drive.at", lo=0.0) if at is not None else None
+    out["at"] = round(a, 3) if a is not None else None
+    return out
 
 
 def _norm_expire_at(raw) -> str | None:
@@ -1625,6 +1650,11 @@ def _read_colab_file(user: str) -> dict:
     op = raw.get("over_project")
     if isinstance(op, str) and PJ.ID_RE.fullmatch(op):
         base["over_project"] = op
+    dr = raw.get("drive")
+    try:
+        base["drive"] = _norm_drive(dr, at=dr.get("at")) if isinstance(dr, dict) else None
+    except EphemeralError:
+        base["drive"] = None
     if file_sig(p) == sig:
         with _READ_CACHE_LOCK:
             _COLAB_FILE_CACHE[key] = (sig, base)
@@ -1780,6 +1810,117 @@ def colab_view(user: str) -> dict | None:
     return None
 
 
+def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
+    """各规格最近观测到的 CU/hr（colab_budget 估排队任务用，#700）：最近 days 天 usage 里带 cu_rate 的 Colab 行，同规格取结束最晚的那条。
+    只是 Google 的计价，不带项目与人，所以不按看的人筛。"""
+    best: dict[str, tuple[float, float]] = {}
+    for _hid, r in DB.query_usage(queue=EPHEMERAL_QUEUE, since_t=t - days * 86400):
+        rate, e = _valid_cu_rate(r.get("cu_rate")), r.get("t")
+        if not rate or isinstance(e, bool) or not isinstance(e, (int, float)):
+            continue
+        mem = r.get("mem_gb")
+        sp = spec_of(r.get("accel"), mem if isinstance(mem, (int, float)) and not isinstance(mem, bool) else None)
+        if sp not in best or e >= best[sp][0]:
+            best[sp] = (float(e), rate)
+    return {sp: v[1] for sp, v in best.items()}
+
+
+def _day_end(date_s) -> float | None:
+    """YYYY-MM-DD 当天本地 23:59:59 的时刻（到期日当天还能用，与页面 colabExpireInfo 同口径）。"""
+    try:
+        d = datetime.datetime.strptime(str(date_s), "%Y-%m-%d")
+    except ValueError:
+        return None
+    return d.replace(hour=23, minute=59, second=59).timestamp()
+
+
+def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict | None:
+    """项目主人的 Colab 额度对本项目意味着什么（唯一实现，#700；labmon status 的「Colab 额度」段与 colab_budget 告警共用）。
+    只在项目有主人、本项目用过 Colab（快照里有 Colab 临时主机，或 usage 里有本项目的 Colab 行）时返回，否则 None。数据全来自个人摘要
+    （_colab_with_context，本机 labmon colab sync 推来）与项目快照，不另存：
+    - until / until_by：按当前速率用完的时刻（updated + balance / rate）与 expire_at 当天结束取早的，"rate" | "expire"；都算不出为 None；
+    - run_end：本项目在线 Colab 实例上在跑任务的最晚预计结束（没估时的不算）；
+    - queued_cu / queued_n / queued_unknown：排队的 Colab 任务按估时 × CU/hr 相加，CU/hr 先取所在实例的 cu_rate，没有取同规格最近观测
+      （spec_cu_rates，rates=False 时不查）；估时或速率缺一个的列进 queued_unknown，不猜；
+    - short / low：此刻本项目有在线 Colab 实例、速率 > 0、摘要没过时（colab_sync_stale）时，续航早于 run_end / 余额低于 COLAB_LOW_CU。"""
+    from . import users as U
+
+    owner = U.owner_of(pid)
+    acc = U.account(owner) if owner else None
+    if acc is None:
+        return None
+    hosts = {h["id"]: h for h in snap.get("hosts") or [] if h.get("ephemeral") and _is_colab_rec(h)}
+    if not hosts and pid not in DB.colab_usage_projects(EPHEMERAL_QUEUE):
+        return None
+    d, _ = _colab_with_context(acc["name"], t)
+    bal, rate, upd = d.get("balance"), d.get("rate"), d.get("updated")
+    ends = []
+    if bal is not None and rate and upd:
+        ends.append((upd + bal / rate * 3600, "rate"))
+    exp = _day_end(d["expire_at"]) if d.get("expire_at") else None
+    if exp is not None:
+        ends.append((exp, "expire"))
+    until, until_by = min(ends) if ends else (None, None)
+    lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
+    run_end, queued_cu, queued_n, unknown, by_spec = None, 0.0, 0, [], None
+    for j in snap.get("jobs") or []:
+        h = hosts.get(j.get("host") or lane_host.get(j.get("lane")))
+        if h is None or not h.get("ok"):
+            continue
+        if j.get("status") == "running":
+            if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
+                run_end = max(run_end or 0.0, float(j["eta_ts"]))
+        elif j.get("status") == "queued":
+            queued_n += 1
+            r = _valid_cu_rate(h.get("cu_rate"))
+            if not r and rates:
+                by_spec = spec_cu_rates(t) if by_spec is None else by_spec
+                r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
+            if r and j.get("dur_min"):
+                queued_cu += j["dur_min"] / 60 * r
+            else:
+                unknown.append(j["id"])
+    watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in hosts.values())
+    return {
+        "user": acc["name"], "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
+        "expire_at": d.get("expire_at"), "until": until, "until_by": until_by, "run_end": run_end,
+        "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
+        "short": watch and run_end is not None and until is not None and until < run_end,
+        "low": watch and bal is not None and bal < COLAB_LOW_CU,
+        "drive": d.get("drive"),
+    }
+
+
+def colab_budget_text(b: dict, t: float) -> str:
+    """colab_budget 的一句话：余额与同步时刻、速率、按速率约还能撑多久（status 与告警共用，#700）。"""
+    if b.get("balance") is None:
+        return "还没同步过余额（本机跑 labmon colab sync）"
+    upd = b.get("updated")
+    s = f"剩 {b['balance']:g} CU" + (f"（{fmt_time(upd)} 同步，{fmt_dur(max(0.0, t - upd))}前）" if upd else "")
+    s += f"，速率 {b['rate']:g} CU/hr" if b.get("rate") else "，此刻没在计费"
+    if b.get("until") is not None:
+        left = b["until"] - t
+        why = "按速率用完" if b["until_by"] == "rate" else f"CU {b['expire_at']} 到期"
+        s += f"，{why}：约还能撑 {fmt_dur(left)}（到 {fmt_time(b['until'])}）" if left > 0 else f"，{why}：已经撑不住了"
+    if b.get("expire_at") and b.get("until_by") != "expire":
+        s += f"；CU {b['expire_at']} 到期"
+    return s
+
+
+def drive_text(dr: dict | None) -> str | None:
+    """Drive 额度的一行（labmon status，#700）：总、已用、回收站、剩余与读数时刻；用量到 DRIVE_FULL_PCT 提示回收站占多少。"""
+    if not dr or dr.get("total_gb") is None:
+        return None
+    tot, used, trash, free = dr["total_gb"], dr.get("used_gb"), dr.get("trash_gb"), dr.get("free_gb")
+    s = f"Drive（{dr.get('remote') or '?'}）：共 {tot:.1f} GiB" + (f"，已用 {used:.1f}" if used is not None else "") \
+        + (f"（其中回收站 {trash:.1f}）" if trash else "") + (f"，剩 {free:.1f} GiB" if free is not None else "") \
+        + (f"；{fmt_time(dr['at'])} 读数" if dr.get("at") else "")
+    pct = (tot - free) / tot * 100 if tot and free is not None else None
+    if pct is not None and pct >= DRIVE_FULL_PCT:
+        s += f"；已用 {pct:.0f}%，快满了" + (f"，回收站占 {trash:.1f} GiB（清空可腾出）" if trash else "")
+    return s
+
+
 def _user_online(acc: dict, recs) -> list[dict]:
     """当前账号在线的临时主机记录（唯一实现：save_colab 回的 online_count 与 ephemeral_unmonitored 告警共用，#676）。"""
     return [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
@@ -1899,6 +2040,8 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
                 usage_touched = True
         if "expire_at" in body:
             cur["expire_at"] = _norm_expire_at(body["expire_at"])
+        if "drive" in body:                       # Drive 额度（rclone about，#700）：自带时刻，不动 updated
+            cur["drive"] = _norm_drive(body["drive"], at=t)
         if "updated" in body:
             v = _num(body["updated"], "updated", lo=0.0)
             cur["updated"] = round(min(v, t + 60.0), 3) if v is not None else None
@@ -2155,8 +2298,56 @@ def parse_colab_usage(text: str) -> dict:
     return out
 
 
-def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False) -> int:
+def _drive_remotes(exe: str) -> list[str]:
+    """本机 rclone 配置里 drive 类型的远端名（`rclone listremotes --long`，只读本机配置、不连网）。"""
+    try:
+        proc = subprocess.run([exe, "listremotes", "--long"], capture_output=True, text=True, timeout=RCLONE_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (proc.stdout or "").splitlines() if proc.returncode == 0 else []:
+        name, sep, kind = line.partition(":")
+        if sep and name.strip() and kind.split()[:1] == ["drive"]:
+            out.append(name.strip())
+    return out
+
+
+def read_drive_quota(remote: str | None = None, *, quiet: bool = False) -> dict | None:
+    """本机 rclone 读 Google Drive 账号额度（#700）：`rclone about <远端>: --json` 一次 API 调用，换成 GiB 的 {remote, total_gb, used_gb, trash_gb, free_gb}。
+    remote 不给时找本机唯一的 drive 类远端；没装 rclone、没配 Drive 远端时返回 None 不提示；多个远端不猜，提示用 --drive-remote 指定。
+    不做按目录统计（那要遍历 Drive）。quiet：不打提示（保活顺带同步时用）。"""
+    exe = shutil.which("rclone")
+    if exe is None:
+        if remote and not quiet:
+            print("[labmon] 本机没有 rclone，跳过 Drive 额度", file=sys.stderr)
+        return None
+    if remote:
+        remote = remote.rstrip(":")
+    else:
+        names = _drive_remotes(exe)
+        if len(names) > 1 and not quiet:
+            print(f"[labmon] 本机配了多个 Drive 远端（{'、'.join(names)}），用 --drive-remote <名> 指定要看哪个；这次跳过 Drive 额度", file=sys.stderr)
+        if len(names) != 1:
+            return None
+        remote = names[0]
+    try:
+        proc = subprocess.run([exe, "about", f"{remote}:", "--json"], capture_output=True, text=True, timeout=RCLONE_TIMEOUT_S)
+        raw = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raw = None
+    if not isinstance(raw, dict) or not isinstance(raw.get("total"), (int, float)):
+        if not quiet:
+            print(f"[labmon] rclone about {remote}: 没读到 Drive 额度，跳过", file=sys.stderr)
+        return None
+    gb = {k: round(raw[k] / GIB, 2) if isinstance(raw.get(k), (int, float)) and not isinstance(raw.get(k), bool) and raw[k] >= 0 else None
+          for k in ("total", "used", "trash", "free")}
+    return {"remote": remote, **{f"{k}_gb": v for k, v in gb.items()}}
+
+
+def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, after_stop: bool = False,
+                     drive_remote: str | None = None, quiet_drive: bool = False) -> int:
     """本机 CLI `labmon colab sync`：调用 `colab usage` 并推送个人 CU 摘要到看板（绝不上传 Google 凭据）。
+    本机 rclone 配了 Drive 远端时顺带推 Drive 额度（read_drive_quota，#700；drive_remote 指定远端，quiet_drive 不打 Drive 的提示）。
     活跃数多于看板在线数时提示：平时提示用 `labmon colab launch … attach` 补挂监控；after_stop（`labmon colab stop` 收尾，#675）提示逐个停掉多出来的。"""
     from . import client
 
@@ -2206,6 +2397,9 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
             file=sys.stderr,
         )
     payload = dict(parsed)
+    drive = read_drive_quota(drive_remote, quiet=quiet_drive)
+    if drive:
+        payload["drive"] = drive
     if dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -2224,6 +2418,8 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
         parts.append(f"当前速率 {parsed['rate']} CU/hr")
     if "active" in parsed:
         parts.append(f"活跃 {parsed['active']} 台")
+    if drive and drive.get("free_gb") is not None:
+        parts.append(f"Drive 剩 {drive['free_gb']:g} GiB")
     summary = "，".join(parts)
     print(f"[labmon] 已同步个人 Colab 摘要（{summary}）。")
     active = parsed.get("active")

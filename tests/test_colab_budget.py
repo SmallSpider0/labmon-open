@@ -1,0 +1,233 @@
+"""#700：Colab 额度交给实验会话规划——labmon status 的「Colab 额度」段、colab_budget 告警、保活顺带同步与 Drive 额度。"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import fixtures as FX  # noqa: E402
+
+from labmon import api as API  # noqa: E402
+from labmon import client  # noqa: E402
+from labmon import colab_launch as CL  # noqa: E402
+from labmon import colab_relay as CR  # noqa: E402
+from labmon import collect as C  # noqa: E402
+from labmon import ephemeral as EP  # noqa: E402
+from labmon import lease as LS  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
+from labmon import store as DB  # noqa: E402
+from labmon.config import GIB  # noqa: E402
+from labmon.state import save_json  # noqa: E402
+
+T0 = 1_793_900_000.0
+
+
+def _payload(hid: str, now: float, *, jobs: list[dict], cu_rate: float | None = 4.8, accel: str = "L4", project: str = "proj-a") -> dict:
+    body = {
+        "host_id": hid, "label": f"Colab {hid}", "instance_id": f"i-{hid}", "project": project, "ttl_s": 600, "client_t": now,
+        "accel": accel, "gpus": [{"index": 0, "name": "NVIDIA L4", "mem_used": 6144.0, "mem_total": 23034.0, "util": 85.0}],
+        "cpu_pct": 40.0, "cpu_count": 8, "mem": {"used_gb": 4.0, "limit_gb": 50.0}, "storage": [], "jobs": jobs,
+    }
+    if cu_rate is not None:
+        body["cu_rate"] = cu_rate
+    return body
+
+
+def _jobs(now: float) -> list[dict]:
+    """在跑一条（估时 2 小时、已跑 30 分钟，约 90 分钟后结束），排队两条：一条估时 1 小时，一条没估时。"""
+    return [
+        {"id": "run1", "status": "running", "gpus": [0], "start_ts": now - 1800, "est_min": 120.0},
+        {"id": "q1", "status": "queued", "est_min": 60.0},
+        {"id": "q2", "status": "queued"},
+    ]
+
+
+class ColabBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "hosts.toml").write_text("", encoding="utf-8")
+        env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.root / "state"), "LABMON_HOSTS": str(self.root / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        LS.set_marker(True, "test")
+        FX.make_token("alice", role="user", scopes=("read", "project"))
+        FX.make_token("boss", role="admin", scopes=("read", "project", "admin"))
+        for pid in ("proj-a", "proj-b"):
+            PJ.put_config(pid, f'id = "{pid}"\ntitle = "{pid}"\ninterval = 60\nrefresh = 60\n', {}, None, owner="alice")
+            (self.root / pid).mkdir()
+
+    def _snap(self, pid: str, now: float) -> dict:
+        """真实上游：project_hosts / as_probe → collect.build，与 ephemeral_unmonitored 的测试同一接法；快照写到项目目录给 api.status 读。"""
+        cfg = PJ.load_cfg(pid)
+        for rec in EP.project_hosts(pid, now):
+            hid = rec["host_id"]
+            cfg["hosts"].append({"id": hid, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None})
+            cfg["queues"].append({
+                "id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral",
+                "discover": False, "reg": True, "reg_live": True, "name": f"临时 · {hid}", "state_dir": None, "logs_dir": None,
+                "hide_done_hours": 24,
+            })
+        probes = {h["id"]: EP.as_probe(h["id"], now) for h in cfg["hosts"] if h.get("ephemeral")}
+        with mock.patch("labmon.collect.time.time", return_value=now):
+            snap = C.build(cfg, probes, self.root / pid / "out", glob_snap={"hosts": [], "projects": []})
+        PJ.out_dir(pid).mkdir(parents=True, exist_ok=True)
+        save_json(PJ.out_dir(pid) / "snapshot.json", snap)
+        return snap
+
+    def _budget_alerts(self, snap: dict) -> dict:
+        return {a["key"]: a for a in snap["alerts"] if a["key"].startswith("colab_budget:")}
+
+    def _status(self, pid: str, now: float, viewer: str | None) -> str:
+        return API.status(pid, None, now, viewer=viewer)["out"]
+
+    def test_runway_queue_estimate_low_alert_and_owner_only_status(self):
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        EP.save_colab("alice", {"balance": 10.0, "rate": 5.0}, t=T0)
+        snap = self._snap("proj-a", T0 + 10)
+        b = EP.colab_budget("proj-a", snap, T0 + 10)
+        self.assertEqual((b["until"], b["until_by"]), (T0 + 2 * 3600, "rate"))
+        self.assertAlmostEqual(b["run_end"], T0 + 5400, delta=120)
+        self.assertEqual((b["queued_n"], b["queued_cu"], b["queued_unknown"]), (2, 4.8, ["q2"]))
+        self.assertFalse(b["short"], "续航 2 小时，在跑的约 1.5 小时后结束，撑得到")
+        self.assertTrue(b["low"])
+        al = self._budget_alerts(snap)
+        self.assertEqual(list(al), ["colab_budget:alice:low"])
+        self.assertEqual(al["colab_budget:alice:low"]["to"], "both")
+        self.assertIn("余额低于 20 CU", al["colab_budget:alice:low"]["msg"])
+        out = self._status("proj-a", T0 + 10, "alice")
+        self.assertIn("Colab 额度：剩 10 CU", out)
+        self.assertIn("速率 5 CU/hr", out)
+        self.assertIn("按速率用完：约还能撑", out)
+        self.assertIn("本项目排队的 Colab 任务 2 条，1 条约要 4.8 CU；1 条估不出", out)
+        self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, "boss"), "管理员看别人的项目不显示个人额度段")
+        self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, None))
+        # 没用过 Colab 的项目（同一主人）不出这段
+        self._snap("proj-b", T0 + 10)
+        self.assertNotIn("Colab 额度：", self._status("proj-b", T0 + 10, "alice"))
+
+    def test_short_when_runway_or_expiry_ends_before_running_job(self):
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        EP.save_colab("alice", {"balance": 50.0, "rate": 50.0}, t=T0)          # 1 小时用完，在跑的还要约 1.5 小时
+        snap = self._snap("proj-a", T0 + 10)
+        self.assertEqual(list(self._budget_alerts(snap)), ["colab_budget:alice:short"])
+        self.assertIn("撑不到本项目在跑 Colab 任务的预计结束", self._status("proj-a", T0 + 10, "alice"))
+        # 余额充足但 CU 今天到期：续航按到期日算
+        today = time.strftime("%Y-%m-%d", time.localtime(T0))
+        EP.save_colab("alice", {"balance": 500.0, "rate": 5.0, "expire_at": today}, t=T0 + 20)
+        b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 30), T0 + 30)
+        self.assertEqual(b["until_by"], "expire")
+        self.assertEqual(b["short"], b["until"] < b["run_end"])
+
+    def test_no_alert_when_stale_rate_zero_or_offline(self):
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        EP.save_colab("alice", {"balance": 5.0, "rate": 0.0}, t=T0)             # 同步早于开机：速率 0 不报
+        self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
+        EP.save_colab("alice", {"balance": 5.0, "rate": 5.0}, t=T0 - EP.COLAB_SYNC_STALE_S - 60)   # 满 30 分钟没同步：过时不报
+        self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
+        self.assertIn("这份数字过时了", self._status("proj-a", T0 + 10, "alice"))
+
+    def test_spec_rate_fallback_from_usage_history(self):
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0), cu_rate=None), who="alice", t=T0)
+        DB.keep_usage("colab-old", [
+            {"p": "proj-a", "queue": EP.EPHEMERAL_QUEUE, "n": "o1", "accel": "L4", "mem_gb": 50.0, "cu_rate": 4.0, "s": T0 - 9000, "t": T0 - 8000},
+            {"p": "proj-a", "queue": EP.EPHEMERAL_QUEUE, "n": "o2", "accel": "L4", "mem_gb": 50.0, "cu_rate": 6.0, "s": T0 - 7000, "t": T0 - 6000},
+        ], keep_s=None, t=T0)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 6.0}, t=T0)
+        b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 10), T0 + 10)
+        self.assertEqual((b["queued_cu"], b["queued_unknown"]), (6.0, ["q2"]), "实例没报 cu_rate 时取同规格最近一条")
+        b2 = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 10), T0 + 10, rates=False)
+        self.assertEqual(b2["queued_unknown"], ["q1", "q2"], "rates=False（采集热路径）不查用量历史")
+
+    def test_drive_saved_and_shown(self):
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 5.0}, t=T0)
+        res = EP.save_colab("alice", {"drive": {"remote": "gdrive", "total_gb": 100.0, "used_gb": 92.0, "trash_gb": 12.5, "free_gb": 8.0}}, t=T0 + 5)
+        self.assertEqual(res["drive"]["at"], T0 + 5)
+        self.assertEqual(res["updated"], T0, "只推 Drive 不动 CU 同步时刻")
+        self._snap("proj-a", T0 + 10)
+        out = self._status("proj-a", T0 + 10, "alice")
+        self.assertIn("Drive（gdrive）：共 100.0 GiB，已用 92.0（其中回收站 12.5），剩 8.0 GiB", out)
+        self.assertIn("快满了，回收站占 12.5 GiB（清空可腾出）", out)
+        with self.assertRaises(EP.EphemeralError):
+            EP.save_colab("alice", {"drive": {"total_gb": -1}}, t=T0 + 6)
+        self.assertIsNone(EP.save_colab("alice", {"drive": None}, t=T0 + 7)["drive"])
+
+
+class DriveQuotaTest(unittest.TestCase):
+    """本机 rclone 只打桩：listremotes 找唯一 drive 远端，about --json 一次读额度。"""
+
+    def _run(self, remotes: str, about: dict | None):
+        calls: list = []
+
+        def fake(argv, **kw):
+            calls.append(argv[1:])
+            if argv[1] == "listremotes":
+                return subprocess.CompletedProcess(argv, 0, remotes, "")
+            return subprocess.CompletedProcess(argv, 0 if about else 1, json.dumps(about or {}), "")
+        return calls, fake
+
+    def test_single_remote_about(self):
+        calls, fake = self._run("gdrive: drive\nstore: s3\n", {"total": 100 * GIB, "used": 60 * GIB, "trash": 5 * GIB, "free": 40 * GIB})
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), mock.patch.object(EP.subprocess, "run", side_effect=fake):
+            d = EP.read_drive_quota()
+        self.assertEqual(d, {"remote": "gdrive", "total_gb": 100.0, "used_gb": 60.0, "trash_gb": 5.0, "free_gb": 40.0})
+        self.assertEqual(calls, [["listremotes", "--long"], ["about", "gdrive:", "--json"]])
+
+    def test_skip_without_rclone_and_with_ambiguous_remotes(self):
+        with mock.patch.object(EP.shutil, "which", return_value=None), redirect_stderr(io.StringIO()) as e:
+            self.assertIsNone(EP.read_drive_quota())
+        self.assertEqual(e.getvalue(), "", "没装 rclone 不报错")
+        calls, fake = self._run("a: drive\nb: drive\n", {"total": 1})
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), mock.patch.object(EP.subprocess, "run", side_effect=fake), \
+                redirect_stderr(io.StringIO()) as e:
+            self.assertIsNone(EP.read_drive_quota())
+        self.assertIn("--drive-remote", e.getvalue())
+        self.assertEqual(calls, [["listremotes", "--long"]], "多个远端不猜、不调 about")
+        calls, fake = self._run("", {"total": 2 * GIB, "free": GIB})
+        with mock.patch.object(EP.shutil, "which", return_value="/usr/bin/rclone"), mock.patch.object(EP.subprocess, "run", side_effect=fake):
+            self.assertEqual(EP.read_drive_quota("b:")["remote"], "b")
+        self.assertEqual(calls, [["about", "b:", "--json"]])
+
+    def test_sync_pushes_drive(self):
+        usage = subprocess.CompletedProcess(["colab", "usage"], 0, "Current balance: 42.5\nUsage rate: 4.8 CU/hr\nActive assignments: 1\n", "")
+        drive = {"remote": "gdrive", "total_gb": 15.0, "used_gb": 3.0, "trash_gb": 0.0, "free_gb": 12.0}
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), mock.patch.object(EP.subprocess, "run", return_value=usage), \
+                mock.patch.object(EP, "read_drive_quota", return_value=drive) as rq, \
+                mock.patch.object(client, "call", return_value={"online_count": 1}) as call, redirect_stdout(io.StringIO()) as o:
+            rc = EP.sync_colab_usage(drive_remote="gdrive")
+        self.assertEqual(rc, 0)
+        rq.assert_called_once_with("gdrive", quiet=False)
+        self.assertEqual(call.call_args.args[2]["drive"], drive)
+        self.assertIn("Drive 剩 12 GiB", o.getvalue())
+
+
+class KeepaliveSyncTest(unittest.TestCase):
+    def test_syncs_every_15_minutes(self):
+        it = iter([{"alive": True, "starttime": 7}] * 7 + [{"alive": False}])
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+                mock.patch.object(CR, "exec_remote", side_effect=lambda *a, **k: next(it)), \
+                mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync, redirect_stdout(io.StringIO()):
+            rc = CL.keepalive_cli(pid=42, every=300, sleep=lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sync.call_count, 2, "7 次核对到进程在：第 3、6 次顺带同步")
+        sync.assert_called_with(colab_bin="colab", quiet_drive=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
