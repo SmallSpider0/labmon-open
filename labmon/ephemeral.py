@@ -1104,6 +1104,9 @@ def register_agent(
     raw_tok, tok_sum = AG.issue_ephemeral_token(
         hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
     )
+    ch = AG._chan(hid)
+    with ch.cond:
+        ch.stop_requested = False
     end_ts = ttl_end(eff_started_at)
     init_sched: dict = {
         "t": round(t),
@@ -1143,15 +1146,19 @@ def sync_agent_state(
     status: dict | None = None,
     meta: dict | None = None,
     client_clock: int | None = None,
+    instance_id: str | None = None,
     t: float | None = None,
 ) -> dict | None:
-    """将 /api/agent/sync 收到的统一 worker 状态与临时实例生命周期元数据同步至 ephemeral/<hid>.json（#690 C4 / #739）。"""
+    """将 /api/agent/sync 收到的统一 worker 状态与临时实例生命周期元数据同步至 ephemeral/<hid>.json（#690 C4 / #739）。
+    传入 instance_id 时在锁内原子核对：若同名主机已被新实例接替，不覆写任何状态并返回 stale_instance=True。"""
     t = time.time() if t is None else float(t)
     meta = meta if isinstance(meta, dict) else {}
     with _locked():
         rec = load_json(_file(hid), None)
         if not isinstance(rec, dict) or not _is_agent_rec(rec):
             return None
+        if instance_id and str(rec.get("instance_id") or "") != str(instance_id):
+            return {"stale_instance": True, "project": str(rec.get("project") or ""), "want_stop": False, "closing": False, "wake": False}
         pid = str(rec["project"])
         offset = (t - float(client_clock)) if isinstance(client_clock, (int, float)) else float(rec.get("client_offset") or 0.0)
         closing = bool(meta.get("closing"))

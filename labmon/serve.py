@@ -2652,7 +2652,12 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
             if act == "agent/sync":
-                res, wake_ov, wake_ps = AG.sync(who.host_id, body)
+                res, wake_ov, wake_ps = AG.sync(
+                    who.host_id,
+                    body,
+                    instance_id=who.instance_id,
+                    token_hash=who.token_hash,
+                )
                 if wake_ov:
                     self.board.overview.wake.set()
                 for pid in wake_ps:

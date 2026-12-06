@@ -427,7 +427,7 @@ def board_deps_snapshot(
         caps_e = CP.caps_of_entry(e)
         if hid not in homes:
             homes[hid] = caps_e.home
-        if caps_e.source == "ephemeral":
+        if caps_e.source == "ephemeral" and caps_e.runner != "worker":
             skews[hid] = 0.0
         elif isinstance(e.get("clock_skew"), (int, float)) and not isinstance(e.get("clock_skew"), bool):
             skews[hid] = float(e["clock_skew"])
@@ -441,9 +441,10 @@ def board_deps_snapshot(
     eph_ids: set[str] = set()
     for rec in eph_recs:
         ehid = str(rec["host_id"])
-        eph_ids.add(ehid)
         homes.setdefault(ehid, ("ephemeral", ehid))
-        skews[ehid] = 0.0
+        if not EP._is_agent_rec(rec):
+            eph_ids.add(ehid)
+            skews[ehid] = 0.0
 
     def _home_of(hid: str | None) -> tuple[str, str]:
         if not hid:
@@ -453,16 +454,16 @@ def board_deps_snapshot(
     def _to_board_ts(ts: float | None, hid: str | None) -> float | None:
         if not isinstance(ts, (int, float)) or isinstance(ts, bool):
             return None
-        if not hid or hid in eph_ids or _home_of(hid)[0] == "ephemeral":
+        if not hid or hid in eph_ids:
             return float(ts)
         return float(ts) - skews.get(hid, 0.0)
 
-    # 2. 解析各 worker 主机的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）
+    # 2. 解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）
     live_worker: dict[str, dict] = {}
     fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]] = {}
     for e in snap_hosts:
         caps = CP.caps_of_entry(e)
-        if caps.source == "ephemeral":
+        if caps.runner != "worker":
             continue
         hid = str(e["id"])
         if hid in ret_ids or e.get("stopped"):
@@ -605,12 +606,14 @@ def board_deps_snapshot(
                     "eta": None, "held": None, "st_t": None, "from_snap": core["job"] is not None,
                 }
 
-    # 4. 叠加实时临时实例（Colab）：直接来自 ephemeral 状态文件，快于项目快照采集周期
+    # 4. 叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准
     for rec in eph_recs:
         pid = str(rec.get("project") or "")
         if not pid or (proj_filter is not None and pid not in proj_filter):
             continue
         hid = str(rec["host_id"])
+        if EP._is_agent_rec(rec) and hid in live_worker:
+            continue
         is_online = rec.get("state") == "online"
         last_seen = float(rec.get("last_seen") or 0.0)
         for j in rec.get("jobs") or []:

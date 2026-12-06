@@ -2131,18 +2131,45 @@ class EphemeralAgent(LabmonAgent):
             else:
                 new_txt = "# labmon: par=%d\n%s" % (int(self.par), txt)
             _write_atomic(jp, new_txt)
-        # 若清单旁无 .env，统一复用 worker.pure.external_run_dirs 生成外置容器本地盘状态与日志目录，
-        # 既避免在云盘 FUSE 挂载上加锁，也保证与 queuectl.read_job_log 的日志目录围栏 100% 一致（#739）
+        # 若清单旁无 .env，或 .env 中的 QUEUE_STATE/QUEUE_LOGS 是旧实例自动生成的外置运行目录，
+        # 统一复用 worker.pure.external_run_dirs + rewrite_queue_env 指向当前实例的容器本地盘目录，
+        # 同时完整保留 .env 中用户自定义的其余环境变量（#739）
         env_rel = re.sub(r"\.txt$", ".env", rel)
         ep = os.path.join(root, env_rel)
+        wp = _load_worker_pure(self.worker_home, require="external_run_dirs")
+        if wp is None:
+            raise RuntimeError("缺少 worker/pure.py（external_run_dirs），无法生成容器本地盘队列运行目录")
+        st_dir, log_dir, _slug = wp.external_run_dirs(self.data_root, self.project, root, rel)
+        auto_mark = "# labmon-auto-ext-runs"
         if not os.path.isfile(ep):
-            wp = _load_worker_pure(self.worker_home, require="external_run_dirs")
-            if wp is None:
-                raise RuntimeError("缺少 worker/pure.py（external_run_dirs），无法生成容器本地盘队列运行目录")
-            st_dir, log_dir, _slug = wp.external_run_dirs(self.data_root, self.project, root, rel)
             os.makedirs(st_dir, exist_ok=True)
             os.makedirs(log_dir, exist_ok=True)
-            _write_atomic(ep, "QUEUE_STATE=%s\nQUEUE_LOGS=%s\n" % (st_dir, log_dir))
+            env_body, _, _ = wp.rewrite_queue_env(auto_mark + "\n", st_dir, log_dir)
+            _write_atomic(ep, env_body)
+        else:
+            try:
+                with open(ep, "r", encoding="utf-8", errors="replace") as fh:
+                    old_env = fh.read()
+            except OSError:
+                old_env = ""
+            need_rewrite = auto_mark in old_env
+            if not need_rewrite and old_env:
+                # 兼容先前未带标记自动生成的外置运行目录：绝对路径、在 root 之外、含 /runs/<project>/ 且不在当前 data_root 下
+                runs_seg = "/runs/%s/" % self.project
+                for key in ("QUEUE_STATE", "QUEUE_LOGS"):
+                    m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, old_env, re.M)
+                    if not m:
+                        continue
+                    val = m.group(1).strip().strip("\"'")
+                    if wp.is_abs_path(val) and runs_seg in wp.norm_path(val) and not wp.path_under(val, root) and not wp.path_under(val, self.data_root):
+                        need_rewrite = True
+                        break
+            if need_rewrite:
+                os.makedirs(st_dir, exist_ok=True)
+                os.makedirs(log_dir, exist_ok=True)
+                base_txt = old_env if auto_mark in old_env else (auto_mark + "\n" + old_env)
+                env_body, _, _ = wp.rewrite_queue_env(base_txt, st_dir, log_dir)
+                _write_atomic(ep, env_body)
         return root, rel
 
     def start_local_worker(self) -> None:
@@ -2331,9 +2358,21 @@ class EphemeralAgent(LabmonAgent):
                 self._op_override({"action": "add", "kind": "drain", "worker_home": self.worker_home})
             except Exception:  # noqa: BLE001
                 pass
+            killed_any = False
             for rj in st.get("running") or []:
                 if isinstance(rj, dict) and isinstance(rj.get("pid"), int) and rj["pid"] > 1:
                     _kill_pgrp(int(rj["pid"]), grace_s=self.grace_s)
+                    killed_any = True
+            # 1b. 等本地 worker 在下一轮 tick 执行 finish() 结转被杀任务并落盘 usage.jsonl，
+            # 避免提前停 worker 导致已跑时长与 CU 永久漏计（#739）
+            if killed_any:
+                tick_est = float(self.worker_tick_s) if (self.worker_tick_s and self.worker_tick_s > 0) else 10.0
+                settle_deadline = time.monotonic() + min(15.0, max(3.0, tick_est * 1.5))
+                while time.monotonic() < settle_deadline:
+                    cur_st = self._read_status_local()
+                    if isinstance(cur_st, dict) and not (cur_st.get("running") or []):
+                        break
+                    time.sleep(0.2)
         # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘
         try:
             self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})

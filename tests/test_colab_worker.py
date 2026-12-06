@@ -1114,6 +1114,181 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
                 ag.stop()
                 t_ag.join(timeout=10)
 
+    def test_remote_stop_waits_for_worker_usage_settle_before_stopping_worker(self):
+        """第 3 轮复审回归 P2：运行中任务被远程停止时，须等待 worker 结转刷盘 usage.jsonl 再停 worker，确保时长与 CU 完整入库。"""
+        from labmon import store as ST
+
+        wdir = self.tmp / "w-rstop-settle"
+        jobs_f = self.tmp / "rstop_settle_jobs.txt"
+        jobs_f.write_text(
+            f"long_run | {sys.executable} -c \"import time; time.sleep(60)\"  # gpus=0\n",
+            encoding="utf-8",
+        )
+        unassigned: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-rsettle-1",
+            token=self.alice_tok, worker_dir=str(wdir),
+            accel="L4", cu_rate=4.82,
+            jobs_file=str(jobs_f), interval=1, poll_timeout=1,
+            worker_tick_s=1.5, grace_s=1.0,
+            unassign=True, unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        try:
+            # 等 long_run 真实进入 worker status.running
+            self.assertTrue(_wait_until(
+                lambda: any(r.get("name") == "long_run" for r in ((ag._read_status_local() or {}).get("running") or [])),
+                timeout=15,
+            ))
+            EP.request_stop("colab-rsettle-1", who="alice")
+            t_ag.join(timeout=20)
+            self.assertFalse(t_ag.is_alive())
+            self.assertEqual(len(unassigned), 1)
+            # worker 必须已结转并经非 closing 排空同步写入 SQLite usage，绝不漏计
+            rows = ST.query_usage(host="colab-rsettle-1")
+            self.assertEqual(len(rows), 1, f"远程停止后 usage 应已完整结转入库，实际：{rows}")
+            self.assertEqual(rows[0][1].get("n"), "long_run")
+            self.assertEqual(rows[0][1].get("eph"), 1)
+        finally:
+            if t_ag.is_alive():
+                ag.stop()
+                t_ag.join(timeout=10)
+
+    def test_restarting_instance_with_new_worker_dir_updates_external_run_dirs_preserving_user_env(self):
+        """第 3 轮复审回归 P2：同一份 Drive 清单换 host-id / --worker-dir 重启时自动更新外置运行目录、保留用户变量且 queue log 200。"""
+        from labmon.worker import pure as WP
+
+        drive_proj = self.tmp / "fake-drive-2" / "proj-a"
+        drive_proj.mkdir(parents=True)
+        jobs_f = drive_proj / "exp.txt"
+        jobs_f.write_text(f"j_re | {sys.executable} -c \"print('REUSED_DRIVE_LOG_OK')\"  # gpus=0\n", encoding="utf-8")
+
+        # 第一次以实例 A 的 worker_dir_a 初始化生成 .env
+        wdir_a = self.tmp / "wdir-inst-a"
+        ag_a = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-re-a",
+            token=self.alice_tok, worker_dir=str(wdir_a), jobs_file=str(jobs_f),
+        )
+        ag_a._prepare_initial_queue()
+        env_p = drive_proj / "exp.env"
+        # 用户在 .env 中添加了自定义环境变量
+        env_p.write_text(env_p.read_text("utf-8") + "CUSTOM_SEED=42\n", encoding="utf-8")
+
+        # 第二次换用实例 B 的 worker_dir_b 启动真实临时 Agent 并经 QCTL.read_job_log 查日志
+        wdir_b = self.tmp / "wdir-inst-b"
+        ag_b = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-re-b",
+            token=self.alice_tok, worker_dir=str(wdir_b), jobs_file=str(jobs_f),
+            interval=1, poll_timeout=1, worker_tick_s=0.3,
+            keep_vm=True, handover_grace=60, unassign_fn=lambda: True,
+        )
+        t_b = threading.Thread(target=ag_b.run_ephemeral, daemon=True)
+        t_b.start()
+        try:
+            self.assertTrue(_wait_until(lambda: ag_b._online_printed, timeout=15))
+            exp_st_b, exp_lg_b, _ = WP.external_run_dirs(str(wdir_b), "proj-a", str(drive_proj), "exp.txt")
+            env_b = env_p.read_text("utf-8")
+            self.assertIn("CUSTOM_SEED=42", env_b, "更新外置目录时必须保留用户自定义环境变量")
+            self.assertIn(f"QUEUE_STATE={exp_st_b}", env_b)
+            self.assertIn(f"QUEUE_LOGS={exp_lg_b}", env_b)
+            self.assertTrue(_wait_until(
+                lambda: (Path(exp_lg_b) / "j_re.log").is_file() and "REUSED_DRIVE_LOG_OK" in (Path(exp_lg_b) / "j_re.log").read_text("utf-8"),
+                timeout=15,
+            ))
+            snap = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+            log_res = QCTL.read_job_log(
+                self.alice, "proj-a", "colab-re-b", "exp.txt", "j_re",
+                root=str(drive_proj), lines=50, snap=snap,
+            )
+            self.assertIn("REUSED_DRIVE_LOG_OK", log_res.get("text") or "")
+        finally:
+            EP.request_stop("colab-re-b", who="alice")
+            t_b.join(timeout=15)
+
+    def test_ephemeral_worker_requeued_todo_overrides_old_done_in_board_deps_snapshot(self):
+        """第 3 轮复审回归 P1：临时 Agent 上重排的 todo 任务必须使 board_deps_snapshot 判为 pending，绝不误报旧 done 提前放行下游。"""
+        from labmon import store as ST
+        from labmon import waits as WA
+
+        now = time.time()
+        # 1. SQLite 中存在同名任务 pre_step 的旧成功用量记录
+        ST.keep_usage("colab-dep-1", [{
+            "s": now - 7200, "t": now - 3600, "p": "proj-a", "n": "pre_step",
+            "st": "done", "root": "/content/proj-a", "queue": "jobs.txt", "g": [0], "eph": 1,
+        }], t=now)
+        # 2. 注册临时 Agent 并同步最新 status.todo（pre_step 重新排队待跑）
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-dep-1", "instance_id": "inst-dep-1",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        st_s, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now),
+            "status": {
+                "t": now, "host": "colab-dep-1", "pid": 555,
+                "info": {"os": "linux", "nproc": 8, "gpus": []},
+                "running": [], "waiting": [], "queues": [{"project": "proj-a", "root": "/content/proj-a", "jobs": "jobs.txt"}],
+                "todo": [{"project": "proj-a", "root": "/content/proj-a", "queue": "jobs.txt", "jobs": ["pre_step"], "deps": {}, "par": 1}],
+                "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            },
+            "ephemeral_meta": {"closing": False, "phase": "running"},
+        }, token=reg["agent_token"])
+        self.assertEqual(st_s, 200)
+
+        # 3. 经真实 overview.collect() 生成快照再调 board_deps_snapshot：pre_step 必须为 pending，而非旧 done
+        snap = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        bd = WA.board_deps_snapshot(snap, t=now, since_t=now - 86400)
+        self.assertIn(("proj-a", "pre_step"), bd["jobs"])
+        self.assertEqual(
+            bd["jobs"][("proj-a", "pre_step")]["st"],
+            "pending",
+            f"临时 Agent 重排 todo 任务不应被旧 done 覆盖：{bd['jobs'][('proj-a', 'pre_step')]}",
+        )
+
+    def test_stale_closing_sync_cannot_overwrite_new_instance_or_revoke_new_token(self):
+        """第 3 轮复审回归 P1：旧实例在途 closing 同步并发到达时，绝不能覆盖同名新实例状态或吊销新令牌。"""
+        # 1. 旧实例注册拿 tok_old
+        st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-old",
+        }, token=self.alice_tok)
+        self.assertEqual(st1, 200, reg1)
+        tok_old = reg1["agent_token"]
+        old_hash = AG._h(tok_old)
+
+        # 2. 同名新实例完成注册拿 tok_new
+        st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-race-1", "instance_id": "inst-new",
+        }, token=self.alice_tok)
+        self.assertEqual(st2, 200, reg2)
+        tok_new = reg2["agent_token"]
+
+        # 3. 模拟旧实例已过入口 auth() 的在途 closing=True 同步到达 AG.sync()
+        now = time.time()
+        with self.assertRaises(U.Denied) as cm:
+            AG.sync(
+                "colab-race-1",
+                {
+                    "clock": int(now),
+                    "ephemeral_meta": {"closing": True, "released": True, "release_reason": "旧实例退出"},
+                },
+                instance_id="inst-old",
+                token_hash=old_hash,
+                t=now,
+            )
+        self.assertEqual(cm.exception.code, 401)
+
+        # 4. 新实例记录必须仍为 inst-new / online / released=False，且 tok_new 完好可用
+        rec = json.loads(EP._file("colab-race-1").read_text("utf-8"))
+        self.assertEqual(rec["instance_id"], "inst-new")
+        self.assertEqual(rec["state"], "online")
+        self.assertFalse(rec.get("released"))
+        st_new, body_new = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now),
+            "ephemeral_meta": {"closing": False, "phase": "running"},
+        }, token=tok_new)
+        self.assertEqual(st_new, 200, body_new)
+
+
 
 
 

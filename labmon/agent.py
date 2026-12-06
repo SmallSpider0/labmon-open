@@ -252,13 +252,20 @@ def token_info(hid: str) -> dict | None:
     return None
 
 
-def revoke_token(hid: str, by: str = "") -> bool:
-    """吊销主机 hid 的 Agent 令牌，下一次 sync/poll/ack 立即 401 拒绝。"""
+def revoke_token(hid: str, by: str = "", *, token_hash: str | None = None, instance_id: str | None = None) -> bool:
+    """吊销主机 hid 的 Agent 令牌，下一次 sync/poll/ack 立即 401 拒绝。
+    指定 token_hash 或 instance_id 时仅精准吊销对应令牌，防止并发关闭旧实例误删同名新实例刚颁发的令牌（#739）。"""
     removed = False
     with _edit_tokens() as d:
         keep = {}
         for k, v in d["tokens"].items():
             if isinstance(v, dict) and v.get("host_id") == str(hid):
+                if token_hash is not None and k != token_hash:
+                    keep[k] = v
+                    continue
+                if instance_id is not None and str(v.get("instance_id") or "") != str(instance_id):
+                    keep[k] = v
+                    continue
                 removed = True
             else:
                 keep[k] = v
@@ -927,12 +934,19 @@ def _clean_lines(raw, limit: int) -> list[str]:
     return [str(x)[:1000] for x in raw[-limit:] if isinstance(x, str) and x.strip()]
 
 
-def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, set[str]]:
+def sync(
+    hid: str,
+    body: dict,
+    *,
+    t: float | None = None,
+    instance_id: str | None = None,
+    token_hash: str | None = None,
+) -> tuple[dict, bool, set[str]]:
     """处理 POST /api/agent/sync：支持两级内容哈希跳过与清单级增量合并（#572），保存 Agent 上报状态并返回待下发配置、put 文件、探针规格与指令。
     返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
     LS.need("Agent 状态同步")
     t = time.time() if t is None else t
-    h = _active_agent_host(hid, allow_offline_ephemeral=True)
+    h = _active_agent_host(hid, allow_offline_ephemeral=True, instance_id=instance_id)
     if h is None:
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道或已归还")
     if not isinstance(body, dict):
@@ -1049,6 +1063,21 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
         is_eph = CP.host_caps(h).source == "ephemeral"
         ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
+        eph_res: dict | None = None
+        if is_eph:
+            # 先在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
+            # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
+            from . import ephemeral as EP
+            eph_res = EP.sync_agent_state(
+                hid,
+                status=status,
+                meta=ephemeral_meta,
+                client_clock=clock,
+                instance_id=instance_id,
+                t=t,
+            )
+            if not eph_res or eph_res.get("stale_instance"):
+                raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
         if events or usage:
             from . import overview as OV
             sd = OV.state_dir()
@@ -1175,24 +1204,17 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         )
 
     eph_action: str | None = None
-    if is_eph:
+    if is_eph and eph_res:
         from . import ephemeral as EP
-        eph_res = EP.sync_agent_state(
-            hid,
-            status=status,
-            meta=ephemeral_meta,
-            client_clock=clock,
-            t=t,
-        )
-        if eph_res:
-            if eph_res.get("wake"):
-                wake_overview = True
-                if eph_res.get("project"):
-                    wake_projects.add(str(eph_res["project"]))
-            if eph_res.get("want_stop") and not eph_res.get("closing"):
-                eph_action = "stop"
-            if eph_res.get("closing"):
-                revoke_token(hid)
+        if eph_res.get("wake"):
+            wake_overview = True
+            if eph_res.get("project"):
+                wake_projects.add(str(eph_res["project"]))
+        if eph_res.get("want_stop") and not eph_res.get("closing"):
+            eph_action = "stop"
+        if eph_res.get("closing"):
+            revoke_token(hid, token_hash=token_hash, instance_id=instance_id)
+            if EP.auth_agent_host(hid) is None:
                 clear_host(hid)
 
     resp = {
