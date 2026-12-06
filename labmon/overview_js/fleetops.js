@@ -5,6 +5,7 @@ let FFOCUS = null;         // 重画完把光标放进这个输入框（验证�
 let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
 let FPED = null;           // 添加组内人员的独立抽屉草稿
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
+const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 已登录就直接开始，否则先取验证码（pop：验证码出在发起处，true 是按钮旁的弹窗，"renew" 是批量续租抽屉的底部）
   const here = () => pop === "renew" ? RPICK : POP, anchor = POP, from = here(), wiz = FWIZ;   // from：发起的那个弹窗或批量续租抽屉的勾选，回来时已不是它就丢掉验证码
   if (act === "ka" || fops().session?.logged_in) {
@@ -17,7 +18,7 @@ async function startOp(act, body, pop = false) {          // 已登录就直接�
     const j = await fleetPost("captcha");
     if (pop && here() !== from) return;
     FCAP = {code: j.code, tok: j.tok, input: "", t: Date.now(), next: {act, body}, pop}; FFOCUS = "fcapin";   // tok：这张验证码的标识，提交时带回去（别的页面换过就作废）
-    if (route().kind === "fleet" && !pop) FSCROLL = "fpanel";
+    if (onFleetPage() && !pop) FSCROLL = "fpanel";
   }
 }
 async function dismissDone() { if (fops().op?.steps && !fops().op.active) OPS = await fleetPost("dismiss"); }   // 上一次已结束的操作结果先收起
@@ -66,7 +67,7 @@ function toPanel() {
 // 平台操作：已登录就直接做；否则先取验证码，人输完再做（next 是输完后要做的）
 async function fopAct(act, body) {
   FERR = null;
-  const onFleet = route().kind === "fleet", panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
+  const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
     await dismissDone(); FWIZ = null; popClose(); if (onFleet) FSCROLL = "fpanel";
   };
   try {

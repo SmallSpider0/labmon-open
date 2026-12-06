@@ -176,7 +176,7 @@ function projCell(j, {title = false} = {}) {
 // 借来的约定挡住两边都要：这里写给用户的那句（borrow.late_say），会话的那份在项目告警 host_cut 里
 // 独立主机本地工作盘告警状态唯一判定（#114、#775）：alertsOf、hostsCustomTab 摘要条与 hostCard 共用
 function workDiskAlertState(h) {
-  const dg = h?.status?.disk_gate || h?.work_disk?.disk_gate, wd = h?.work_disk;
+  const dg = h?.status?.disk_gate?.on ? h.status.disk_gate : h?.work_disk?.disk_gate, wd = h?.work_disk;
   if (dg?.on) return {kind: "gate", level: "bad", dg, msg: `${h.label}：${dg.why || "本地工作盘空间不足，已暂停放行新任务"}`};
   if (wd?.low) return {kind: "low", level: "bad", wd, msg: `${h.label}：本地工作盘 ${wd.root} 剩 ${GB(wd.free)} GiB（低于预警线 ${wd.warn_gb} GiB）`};
   if (wd?.quota_warn) return {kind: "quota", level: "warn", wd, msg: `${h.label}：本地工作盘 ${wd.root} 已用 ${GB(wd.work_b)} GiB，接近软配额 ${wd.quota_gb} GiB`};

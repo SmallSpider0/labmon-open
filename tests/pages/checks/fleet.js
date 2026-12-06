@@ -802,12 +802,17 @@ module.exports = function register(ctx) {
     has(hCustomQ, "1 台接近软配额", "quota_warn 独立机在 #/hosts/custom 摘要条应显示接近软配额");
     has(hCustomQ, 'class="fs warn"', "quota_warn 摘要项应标 warn 色");
     has(hCustomQ, "接近软配额 100 GiB", "#/hosts/custom 应渲染独立主机软配额告警正文");
-    // work_disk.disk_gate.on（status 无 disk_gate 时）应标 bad 且 hostCard(mode=page) 同步显示磁盘闸门提示
-    run(OWD, 'D.hosts.find(x => x.id === "ext-quota-1").work_disk.disk_gate = {on: true, why: "可用空间不足 10 GiB"}; render(true)');
+    // work_disk.disk_gate.on 且 status.disk_gate = {on: false} 时不得被真值对象短路漏判（#775 预审回归）
+    run(OWD, 'const h = D.hosts.find(x => x.id === "ext-quota-1"); h.status.disk_gate = {on: false, free_gb: 500}; h.work_disk.disk_gate = {on: true, why: "可用空间不足 10 GiB"}; render(true)');
     const hCustomG = el(OWD, "view").innerHTML;
-    has(hCustomG, "1 台空间告警", "work_disk.disk_gate.on 应标为空间告警");
+    has(hCustomG, "1 台空间告警", "status.disk_gate.on=false 而 work_disk.disk_gate.on=true 时应标为空间告警");
     has(hCustomG, 'class="fs bad"', "disk_gate 摘要项应标 bad 色");
     has(page(OWD, "#/host/ext-quota-1"), "磁盘闸门已触发", "单机页应共用 workDiskAlertState 显示 work_disk.disk_gate");
+    // fleetops onFleetPage()：#/hosts/scm 与 #/people 上触发 #fpanel 自动滚动，其余页不误触发（#775 预审回归）
+    for (const [hsh, want] of [["#/hosts/scm", true], ["#/people", true], ["#/hosts", false], ["#/", false]]) {
+      const OFP = ovCtx(OV_OK, RR, hsh);
+      ok(run(OFP, "onFleetPage()") === want, `onFleetPage() 在 ${hsh} 预期=${want}`);
+    }
 
     // 5. 移动端 .pop 锁定防位移：CSS 规则 + pointerdown/mousedown 锁住 fitPops 与 body.pop-tap-lock，解锁后恢复
     has(ovHtml, "body.pop-tap-lock #tabbar", "CSS 应在 pop-tap-lock 期间保持隐藏底栏");

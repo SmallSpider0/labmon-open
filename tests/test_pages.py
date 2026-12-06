@@ -497,11 +497,11 @@ const {mkCtx, run, leak} = require("./tests/pages/dom.js");
 const src = fs.readFileSync(process.argv[1], "utf8");
 const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-const C = mkCtx(src, snap, {hash: "#/fleet/colab", filename: "overview.js", me});
+const C = mkCtx(src, snap, {hash: "#/hosts/colab", filename: "overview.js", me});
 run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
 const html = C.document.getElementById("view").innerHTML;
 if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
-if (!html.includes("按月度订阅推算：每月 <b>15</b> 日发放 <b>100</b> CU")) {
+if (!html.includes("额度到期") || !html.includes("按月度订阅推算：每月 <b>15</b> 日发放 <b>100</b> CU")) {
   throw new Error("页面未渲染月度订阅摘要");
 }
 if (!html.includes("按 FIFO 消耗顺序：") || !html.includes("45 CU") || !html.includes("100 CU")) {
