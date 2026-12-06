@@ -19,6 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from labmon import agent as AG
 from labmon import caps as CP
 from labmon import ephemeral as EP
 from labmon import labmon_agent as LA
@@ -471,6 +472,82 @@ class SingleImplementationGuardTest(unittest.TestCase):
             if k.startswith("_op_queue_") or k == "_op_job_log"
         ]
         self.assertEqual(ag_dup, [], f"LabmonAgent 残留手抄队列操作：{ag_dup}")
+        self.assertFalse(hasattr(AG, "queue_op"), "agent.queue_op 旧兼容入口应随迁移彻底删除")
+
+    def test_symlink_queue_shares_exact_lock_inode_with_worker_list_lock(self):
+        """当清单文件是指向 ROOT 内另一文件的符号链接时，worker.ops 与 worker.queue.list_lock 必须锁住同一把锁并保持符号链接。"""
+        tmp = Path(tempfile.mkdtemp(prefix="labmon-symlink-lock-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        root = tmp / "root"
+        outside = tmp / "outside"
+        root.mkdir()
+        outside.mkdir()
+        actual = root / "actual.txt"
+        actual.write_text("# labmon: par=1\nj1|echo 1\nj2|echo 2\n", encoding="utf-8")
+        link_q = root / "q.txt"
+        link_q.symlink_to(actual)
+        outside_q = outside / "secret.txt"
+        outside_q.write_text("x|echo x\n", encoding="utf-8")
+        evil_q = root / "evil.txt"
+        evil_q.symlink_to(outside_q)
+
+        # 指向 ROOT 外部的符号链接必须被围栏拦截
+        self.assertIsNone(WOPS._safe_list_paths(str(root), "evil.txt"))
+        r_evil = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "evil.txt", "names": ["x"]})
+        self.assertFalse(r_evil["ok"])
+        self.assertEqual(r_evil["code"], 404)
+
+        # 指向 ROOT 内部的符号链接：锁路径与 worker.queue.list_lock 指向同一文件，持锁期间跨进程互斥
+        jp, lock_path, _logical = WOPS._safe_list_paths(str(root), "q.txt")
+        self.assertEqual(os.path.realpath(jp), os.path.realpath(str(actual)))
+        self.assertEqual(
+            os.path.realpath(os.path.dirname(lock_path)),
+            os.path.realpath(str(root)),
+        )
+        self.assertEqual(os.path.basename(lock_path), "q.txt.lock")
+
+        # 启动独立子进程经 worker.queue.list_lock 持锁，在持锁期间以非阻塞校验锁冲突，且释放后 queue_rm 正常落盘并保留符号链接
+        worker_dir = str(_WORKER_DIR.parent)
+        with subprocess.Popen(
+            [
+                sys.executable, "-c",
+                (
+                    f"import sys, time; sys.path.insert(0, {worker_dir!r}); "
+                    "from worker import queue as WQ; "
+                    f"q = {{'jobs_path': {str(link_q)!r}}}; "
+                    "ctx = WQ.list_lock(q, required=True); ctx.__enter__(); "
+                    "print('LOCKED', flush=True); sys.stdin.readline(); ctx.__exit__(None, None, None)"
+                ),
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                # 确认 worker.queue.list_lock 建出的正是 q.txt.lock（而非 actual.txt.lock），且当前不可再拿非阻塞排他锁
+                self.assertTrue(os.path.exists(lock_path))
+                self.assertTrue(os.path.samefile(lock_path, str(link_q) + ".lock"))
+                self.assertFalse(os.path.exists(str(actual) + ".lock"))
+                if os.name != "nt":
+                    import fcntl
+                    with open(lock_path, "a+") as fh:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # 释放 worker 锁后，queue_rm 正常删除 j2，且 q.txt 仍为符号链接指向更新后的 actual.txt
+                holder.stdin.write("go\n")
+                holder.stdin.flush()
+                holder.wait(timeout=10)
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5)
+
+        r_ok = WOPS.run_op("queue_rm", {"root": str(root), "jobs": "q.txt", "names": ["j2"]})
+        self.assertTrue(r_ok["ok"], r_ok)
+        self.assertTrue(link_q.is_symlink(), "原子写回不得破坏符号链接本身")
+        self.assertNotIn("j2", actual.read_text("utf-8"))
+        self.assertIn("j1", actual.read_text("utf-8"))
+        self.assertTrue(os.path.samefile(lock_path, str(link_q) + ".lock"))
+        self.assertFalse(os.path.exists(str(actual) + ".lock"))
 
     def test_queuectl_delegates_cycle_and_par_to_worker_ops(self):
         text = "a|echo a # after=b\nb|echo b # after=a\n"

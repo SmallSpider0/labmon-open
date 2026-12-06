@@ -89,8 +89,14 @@ class _ListLock:
                 self._tok = None
 
 
-def _safe_join(root, rel):
-    """在真实路径边界内安全拼接 (root, rel)，防止 .. 穿越、绝对路径、控制字符与符号链接逃逸。"""
+def _safe_list_paths(root, rel):
+    """安全解析清单的 (真实目标路径, 锁文件路径, 逻辑路径)。
+
+    - 真实目标路径与锁文件路径及其父目录均经 realpath + commonpath 校验位于 root 边界内，防止符号链接逃逸；
+    - 当登记清单本身是指向 root 内另一文件的符号链接（如 q.txt -> actual.txt）时：
+      锁路径保持 <realpath(root)>/<rel>.lock，与 worker.queue.list_lock() 锁住同一个 inode；
+      读写目标返回真实路径，确保原子替换不破坏符号链接本身。
+    """
     if not isinstance(root, str) or not isinstance(rel, str):
         return None
     if any(c in root or c in rel for c in ("\x00", "\r", "\n")):
@@ -98,13 +104,27 @@ def _safe_join(root, rel):
     if _P.is_abs_path(rel) or ".." in _P.path_parts(rel):
         return None
     rr = os.path.realpath(os.path.expanduser(root))
-    target = os.path.realpath(os.path.join(rr, rel))
+    logical = os.path.normpath(os.path.join(rr, rel))
+    target = os.path.realpath(logical)
+    lock_path = logical + ".lock"
+    lock_parent = os.path.realpath(os.path.dirname(logical))
+    lock_real = os.path.realpath(lock_path)
     try:
         if os.path.commonpath((rr, target)) != rr:
             return None
+        if os.path.commonpath((rr, lock_parent)) != rr:
+            return None
+        if os.path.commonpath((rr, lock_real)) != rr:
+            return None
     except ValueError:
         return None
-    return target
+    return target, lock_path, logical
+
+
+def _safe_join(root, rel):
+    """在真实路径边界内安全拼接 (root, rel)，防止 .. 穿越、绝对路径、控制字符与符号链接逃逸。"""
+    res = _safe_list_paths(root, rel)
+    return res[0] if res else None
 
 
 def _env_var(root, jobs, key, default):
@@ -358,10 +378,11 @@ def op_queue_add(cfg, *, allow_shared=True, **_ctx):
     before = cfg.get("before")
     if cfg.get("restore") and not allow_shared:
         return _err(400, "Agent 主机上没有算力池共享清单，不支持 restore 写回")
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -426,10 +447,11 @@ def op_queue_rm(cfg, **_ctx):
     root, jobs = cfg["root"], cfg["jobs"]
     names = list(cfg.get("names") or ())
     want = set(names)
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -473,10 +495,11 @@ def op_queue_retry(cfg, **_ctx):
     force = bool(cfg.get("force"))
     shared = bool(cfg.get("shared"))
     alive = set(cfg.get("alive") or ())
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -573,10 +596,11 @@ def op_queue_extract(cfg, *, allow_shared=True, **_ctx):
     names = list(cfg.get("names") or ())
     if cfg.get("cut") and not allow_shared:
         return _err(400, "Agent 主机上没有算力池共享清单，不支持剪行")
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "源清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -629,10 +653,11 @@ def op_queue_reorder(cfg, **_ctx):
     names = list(cfg.get("names") or ())
     before = cfg.get("before")
     want = set(names)
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         st_dir = _env_var(root, jobs, "QUEUE_STATE", "results/_queue")
@@ -706,10 +731,11 @@ def op_queue_reorder(cfg, **_ctx):
 
 def op_queue_par(cfg, **_ctx):
     root, jobs, project, par = cfg["root"], cfg["jobs"], cfg["project"], int(cfg["par"])
-    jp = _safe_join(root, jobs)
+    paths = _safe_list_paths(root, jobs)
+    jp = paths[0] if paths else None
     if not jp or not os.path.isfile(jp):
         return _err(404, "清单文件不存在：%s" % (jp or jobs))
-    with _ListLock(jp + ".lock"):
+    with _ListLock(paths[1]):
         with open(jp, "r", encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         old_par = _P.list_par(txt)
@@ -778,17 +804,19 @@ def op_queue_new(cfg, **_ctx):
                 os.path.join(run_base, "state"),
                 os.path.join(run_base, "logs"),
             )
-    jp = _safe_join(root, jobs)
-    ep = _safe_join(root, re.sub(r"\.txt$", ".env", jobs))
-    if not jp or not ep:
+    jpaths = _safe_list_paths(root, jobs)
+    epaths = _safe_list_paths(root, re.sub(r"\.txt$", ".env", jobs))
+    if not jpaths or not epaths:
         return _err(400, "清单路径非法")
-    parent = os.path.dirname(jp)
+    jp, jlock, jlogical = jpaths
+    ep, _, elogical = epaths
+    parent = os.path.dirname(jlogical)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
-    with _ListLock(jp + ".lock"):
-        if os.path.exists(jp):
+    with _ListLock(jlock):
+        if os.path.exists(jp) or os.path.lexists(jlogical):
             return _err(409, "清单文件已存在，禁止覆盖：%s" % jp)
-        if os.path.exists(ep):
+        if os.path.exists(ep) or os.path.lexists(elogical):
             return _err(409, "配套 .env 文件已存在，禁止覆盖：%s" % ep)
         _write_atomic(ep, env_text)
         _write_atomic(jp, jobs_text)

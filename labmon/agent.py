@@ -1472,16 +1472,6 @@ def stop_managed_worker(h: dict, reason: str) -> tuple[int, str]:
     return int(res.get("rc", 0 if res.get("ok") else 1)), (res.get("out") or res.get("error") or "")
 
 
-def queue_op(h: dict, op: str, spec: dict) -> dict:
-    """经统一传输适配层 AgentLink 执行白名单队列操作（薄兼容委托，统一收口于 link.py，#725）。"""
-    from . import link as LK
-    from .queuectl import QueueError
-    try:
-        return LK.AgentLink(h, CP.host_caps(h)).op(op, spec)
-    except LK.LinkError as e:
-        raise QueueError(e.code, e.msg, maybe=e.maybe) from e
-
-
 def project_worker_state(h: dict) -> tuple[dict | None, str | None]:
     """供 overview.check_project_idle 核验 Agent 主机的真实登记、status.json 与 overrides.json。"""
     hid = str(h["id"])
