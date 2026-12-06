@@ -1333,6 +1333,7 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertEqual(EP.get_colab("alice"), {
             "balance": None, "rate": None, "active": None, "updated": None, "expire_at": None, "last_ended_at": None,
             "active_at": None, "over_since": None, "over_project": None, "drive": None, "sync_stale": None,
+            "lots": [], "next_lot": None, "pre_open": True,
         })
         self.assertIsNone(EP.colab_view("alice"))
 

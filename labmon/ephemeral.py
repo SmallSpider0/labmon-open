@@ -76,6 +76,9 @@ PURGE_S = 7 * 86400
 COLAB_SYNC_STALE_S = 1800        # 个人 Colab 同步快照满 30 分钟算过时（colab_sync_stale，#520）
 COLAB_LOW_CU = 20.0              # colab_budget：余额低于这么多 CU 算偏低（约 A100 1.5 小时、L4 4 小时，#700）
 SPEC_RATE_DAYS = 30              # colab_budget：规格的 CU/hr 回看最近这么多天的用量行（spec_cu_rates，#700）
+CU_LOT_TTL_S = 90 * 86400        # 一批 CU 发放后多久到期：Colab 公开说明是 90 天（以 Colab 页面为准），批次账按它推算（#700）
+CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多 CU 才记一批发放（读数两位小数，期间消耗按速率估有误差）
+CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
 RCLONE_TIMEOUT_S = 30
 UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再隔满 10 分钟的一次同步仍偏高才报（避开开卡空档与 --unassign-delay 300 宽限，#676）
@@ -1551,6 +1554,7 @@ def _blank_colab() -> dict:
         "over_since": None,
         "over_project": None,
         "drive": None,
+        "ledger": None,
     }
 
 
@@ -1589,6 +1593,84 @@ def _norm_drive(raw, *, at) -> dict | None:
         return None
     a = _num(at, "drive.at", lo=0.0) if at is not None else None
     out["at"] = round(a, 3) if a is not None else None
+    return out
+
+
+def _fnum(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
+
+
+def _norm_ledger(raw) -> dict | None:
+    """落盘的 CU 批次账（_ledger_apply 写的）读回来时校验：{since, bal, at, lots: [{t, cu, pre}]}，坏了当没开始记账。"""
+    if not isinstance(raw, dict) or _fnum(raw.get("since")) is None or _fnum(raw.get("bal")) is None or _fnum(raw.get("at")) is None:
+        return None
+    lots = []
+    for x in raw.get("lots") or []:
+        if not isinstance(x, dict) or _fnum(x.get("cu")) is None or x["cu"] <= 0:
+            continue
+        pre = x.get("pre") is True
+        lt = None if pre else _fnum(x.get("t"))
+        if not pre and lt is None:
+            continue
+        lots.append({"t": lt, "cu": float(x["cu"]), "pre": pre})
+    return {"since": float(raw["since"]), "bal": float(raw["bal"]), "at": float(raw["at"]), "lots": lots[:CU_LOTS_MAX]}
+
+
+def _take_cu(lots: list[dict], amount: float) -> None:
+    """从最早的一批起扣 amount CU（先用最早的一批；记账前那批最早）。原地改。"""
+    for x in lots:
+        if amount <= 0:
+            break
+        d = min(x["cu"], amount)
+        x["cu"] -= d
+        amount -= d
+
+
+def _ledger_apply(led: dict | None, bal: float, rate: float | None, prev_rate: float | None, t: float) -> dict:
+    """按这次同步的余额记 CU 批次账（唯一实现，#700；Colab 没有查批次与到期日的接口，只能从余额变化推）：
+    - 还没开始记账：现有余额来源不明，记成一批“记账前余额”（pre，到期日用手填的 expire_at），从此刻起记；
+    - 两次同步之间余额上升超过 CU_GRANT_TOL：记一批发放，时刻取两次同步的中点，数额 = 升幅 + 这段时间的消耗
+      （两端速率取小的乘时长，消耗先从旧批里扣）；同步间隔很长时发放日与数额都是约数；
+    - 其余变化（消耗、到期作废、读数误差）按先用最早的一批扣减，最后把各批之和对齐到这次的余额。"""
+    if not led:
+        return {"since": t, "bal": bal, "at": t, "lots": [{"t": None, "cu": bal, "pre": True}] if bal > 0 else []}
+    lots = [dict(x) for x in led["lots"]]
+    burn = min(rate or 0.0, prev_rate or 0.0) * max(0.0, t - led["at"]) / 3600
+    rise = bal - led["bal"]
+    if rise > CU_GRANT_TOL:
+        _take_cu(lots, burn)
+        lots.append({"t": round((led["at"] + t) / 2), "cu": rise + burn, "pre": False})
+    total = sum(x["cu"] for x in lots)
+    if total > bal:
+        _take_cu(lots, total - bal)
+    elif total < bal:
+        if lots:
+            lots[-1]["cu"] += bal - total
+        else:
+            lots.append({"t": round(t), "cu": bal, "pre": False})
+    lots = [dict(x, cu=round(x["cu"], 2)) for x in lots if x["cu"] >= 0.005]
+    while len(lots) > CU_LOTS_MAX:
+        a, b = lots[0], lots[1]
+        lots[:2] = [dict(a, cu=round(a["cu"] + b["cu"], 2))]
+    return {"since": led["since"], "bal": bal, "at": t, "lots": lots}
+
+
+def colab_lots(d: dict, t: float) -> list[dict]:
+    """个人摘要里的 CU 各批（页面、labmon status 与续航共用，#700）：按先用的顺序 [{cu, exp, exp_date, pre}]，
+    exp 是到期时刻（发放 + CU_LOT_TTL_S；记账前那批用手填的 expire_at 当天结束，没填为 None），已过期的不列。
+    还没开始记账时整份余额算一批记账前余额。"""
+    led = d.get("ledger")
+    if led:
+        raw = led["lots"]
+    else:
+        raw = [{"t": None, "cu": d["balance"], "pre": True}] if d.get("balance") else []
+    out = []
+    for x in raw:
+        exp = (_day_end(d["expire_at"]) if d.get("expire_at") else None) if x["pre"] else x["t"] + CU_LOT_TTL_S
+        if exp is not None and exp <= t:
+            continue
+        out.append({"cu": x["cu"], "exp": exp, "exp_date": time.strftime("%Y-%m-%d", time.localtime(exp)) if exp is not None else None,
+                    "pre": x["pre"]})
     return out
 
 
@@ -1650,6 +1732,7 @@ def _read_colab_file(user: str) -> dict:
     op = raw.get("over_project")
     if isinstance(op, str) and PJ.ID_RE.fullmatch(op):
         base["over_project"] = op
+    base["ledger"] = _norm_ledger(raw.get("ledger"))
     dr = raw.get("drive")
     try:
         base["drive"] = _norm_drive(dr, at=dr.get("at")) if isinstance(dr, dict) else None
@@ -1780,7 +1863,13 @@ def _colab_with_context(user: str, t: float | None = None) -> tuple[dict, bool]:
     stored_end = d.get("last_ended_at")
     if rec_ended is not None:
         d["last_ended_at"] = round(max(stored_end, rec_ended), 3) if stored_end is not None else round(rec_ended, 3)
-    d["sync_stale"] = colab_sync_stale(d, live_n, time.time() if t is None else t)
+    t = time.time() if t is None else t
+    d["sync_stale"] = colab_sync_stale(d, live_n, t)
+    lots = colab_lots(d, t)                       # 批次账只给派生视图（#700）：各批、最近到期的一批、记账前余额还剩没剩
+    d["lots"] = lots
+    d["next_lot"] = next((x for x in lots if x["exp"] is not None), None)
+    d["pre_open"] = any(x["pre"] for x in lots) or not lots
+    d.pop("ledger", None)
     return d, has_host
 
 
@@ -1834,11 +1923,26 @@ def _day_end(date_s) -> float | None:
     return d.replace(hour=23, minute=59, second=59).timestamp()
 
 
+def _burn_until(lots: list[dict], rate: float | None, upd: float | None) -> tuple[float | None, float]:
+    """按当前速率从同步时刻起逐批用（先用最早的一批），到期还没用完的那部分作废（#700）：返回 (用完的时刻, 作废的 CU)；没在计费为 (None, 0)。"""
+    if not rate or not upd:
+        return None, 0.0
+    cur, waste = upd, 0.0
+    for x in lots:
+        end = cur + x["cu"] / rate * 3600
+        if x["exp"] is not None and end > x["exp"]:
+            waste += (end - max(cur, x["exp"])) / 3600 * rate if cur < x["exp"] else x["cu"]
+            end = max(cur, x["exp"])
+        cur = end
+    return cur, round(waste, 1)
+
+
 def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict | None:
     """项目主人的 Colab 额度对本项目意味着什么（唯一实现，#700；labmon status 的「Colab 额度」段与 colab_budget 告警共用）。
     只在项目有主人、本项目用过 Colab（快照里有 Colab 临时主机，或 usage 里有本项目的 Colab 行）时返回，否则 None。数据全来自个人摘要
     （_colab_with_context，本机 labmon colab sync 推来）与项目快照，不另存：
-    - until / until_by：按当前速率用完的时刻（updated + balance / rate）与 expire_at 当天结束取早的，"rate" | "expire"；都算不出为 None；
+    - until / waste：按当前速率从同步时刻起逐批用完的时刻与到期作废的 CU（_burn_until，批次账 colab_lots）；没在计费为 None；
+    - next_lot：最近到期的一批 {cu, exp, exp_date, pre}；pre_open：账里还有来源不明的记账前余额；
     - run_end：本项目在线 Colab 实例上在跑任务的最晚预计结束（没估时的不算）；
     - queued_cu / queued_n / queued_unknown：排队的 Colab 任务按估时 × CU/hr 相加，CU/hr 先取所在实例的 cu_rate，没有取同规格最近观测
       （spec_cu_rates，rates=False 时不查）；估时或速率缺一个的列进 queued_unknown，不猜；
@@ -1854,13 +1958,7 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
         return None
     d, _ = _colab_with_context(acc["name"], t)
     bal, rate, upd = d.get("balance"), d.get("rate"), d.get("updated")
-    ends = []
-    if bal is not None and rate and upd:
-        ends.append((upd + bal / rate * 3600, "rate"))
-    exp = _day_end(d["expire_at"]) if d.get("expire_at") else None
-    if exp is not None:
-        ends.append((exp, "expire"))
-    until, until_by = min(ends) if ends else (None, None)
+    until, waste = _burn_until(d["lots"], rate, upd)
     lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
     run_end, queued_cu, queued_n, unknown, by_spec = None, 0.0, 0, [], None
     for j in snap.get("jobs") or []:
@@ -1883,7 +1981,8 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in hosts.values())
     return {
         "user": acc["name"], "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
-        "expire_at": d.get("expire_at"), "until": until, "until_by": until_by, "run_end": run_end,
+        "expire_at": d.get("expire_at"), "until": until, "waste": waste, "next_lot": d["next_lot"], "pre_open": d["pre_open"],
+        "run_end": run_end,
         "queued_n": queued_n, "queued_cu": round(queued_cu, 1), "queued_unknown": unknown,
         "short": watch and run_end is not None and until is not None and until < run_end,
         "low": watch and bal is not None and bal < COLAB_LOW_CU,
@@ -1900,10 +1999,12 @@ def colab_budget_text(b: dict, t: float) -> str:
     s += f"，速率 {b['rate']:g} CU/hr" if b.get("rate") else "，此刻没在计费"
     if b.get("until") is not None:
         left = b["until"] - t
-        why = "按速率用完" if b["until_by"] == "rate" else f"CU {b['expire_at']} 到期"
-        s += f"，{why}：约还能撑 {fmt_dur(left)}（到 {fmt_time(b['until'])}）" if left > 0 else f"，{why}：已经撑不住了"
-    if b.get("expire_at") and b.get("until_by") != "expire":
-        s += f"；CU {b['expire_at']} 到期"
+        s += f"，约还能撑 {fmt_dur(left)}（到 {fmt_time(b['until'])}）" if left > 0 else "，已经撑不住了"
+        if b.get("waste"):
+            s += f"，其间约 {b['waste']:g} CU 来不及用就到期"
+    nl = b.get("next_lot")
+    if nl:
+        s += f"；最近一批约 {nl['cu']:g} CU {nl['exp_date']} 到期" + ("（手填）" if nl["pre"] else "")
     return s
 
 
@@ -2018,6 +2119,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
 
     with _locked():
         cur = _read_colab_file(user)
+        prev_rate = cur.get("rate")
         usage_touched = False
         if "balance" in body:
             v = _num(body["balance"], "balance", lo=0.0, hi=1_000_000.0)
@@ -2047,6 +2149,8 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
             cur["updated"] = round(min(v, t + 60.0), 3) if v is not None else None
         elif usage_touched:
             cur["updated"] = round(t, 3)
+        if "balance" in body and cur["balance"] is not None:    # CU 批次账（#700）：每次带余额的同步记一笔
+            cur["ledger"] = _ledger_apply(cur.get("ledger"), cur["balance"], cur["rate"], prev_rate, cur["updated"] or round(t, 3))
 
         from . import users as U
         acc = U.account(user)

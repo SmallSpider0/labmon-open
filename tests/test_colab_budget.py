@@ -101,7 +101,7 @@ class ColabBudgetTest(unittest.TestCase):
         EP.save_colab("alice", {"balance": 10.0, "rate": 5.0}, t=T0)
         snap = self._snap("proj-a", T0 + 10)
         b = EP.colab_budget("proj-a", snap, T0 + 10)
-        self.assertEqual((b["until"], b["until_by"]), (T0 + 2 * 3600, "rate"))
+        self.assertEqual((b["until"], b["waste"]), (T0 + 2 * 3600, 0.0))
         self.assertAlmostEqual(b["run_end"], T0 + 5400, delta=120)
         self.assertEqual((b["queued_n"], b["queued_cu"], b["queued_unknown"]), (2, 4.8, ["q2"]))
         self.assertFalse(b["short"], "续航 2 小时，在跑的约 1.5 小时后结束，撑得到")
@@ -113,7 +113,7 @@ class ColabBudgetTest(unittest.TestCase):
         out = self._status("proj-a", T0 + 10, "alice")
         self.assertIn("Colab 额度：剩 10 CU", out)
         self.assertIn("速率 5 CU/hr", out)
-        self.assertIn("按速率用完：约还能撑", out)
+        self.assertIn("约还能撑 2.0 小时", out)
         self.assertIn("本项目排队的 Colab 任务 2 条，1 条约要 4.8 CU；1 条估不出", out)
         self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, "boss"), "管理员看别人的项目不显示个人额度段")
         self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, None))
@@ -127,12 +127,21 @@ class ColabBudgetTest(unittest.TestCase):
         snap = self._snap("proj-a", T0 + 10)
         self.assertEqual(list(self._budget_alerts(snap)), ["colab_budget:alice:short"])
         self.assertIn("撑不到本项目在跑 Colab 任务的预计结束", self._status("proj-a", T0 + 10, "alice"))
-        # 余额充足但 CU 今天到期：续航按到期日算
+
+    def test_pre_ledger_balance_expires_before_used(self):
+        """开始记账时的余额是一批“记账前余额”，到期日用手填的；按速率到期前用不完的部分作废，续航截在到期那一刻。"""
+        EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
         today = time.strftime("%Y-%m-%d", time.localtime(T0))
-        EP.save_colab("alice", {"balance": 500.0, "rate": 5.0, "expire_at": today}, t=T0 + 20)
+        EP.save_colab("alice", {"balance": 500.0, "rate": 5.0, "expire_at": today}, t=T0)
         b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 30), T0 + 30)
-        self.assertEqual(b["until_by"], "expire")
-        self.assertEqual(b["short"], b["until"] < b["run_end"])
+        day_end = EP._day_end(today)
+        self.assertEqual(b["until"], day_end)
+        self.assertAlmostEqual(b["waste"], 500 - (day_end - T0) / 3600 * 5, delta=0.1)
+        self.assertEqual(b["next_lot"], {"cu": 500.0, "exp": day_end, "exp_date": today, "pre": True})
+        out = self._status("proj-a", T0 + 30, "alice")
+        self.assertIn("来不及用就到期", out)
+        self.assertIn(f"最近一批约 500 CU {today} 到期（手填）", out)
+
 
     def test_no_alert_when_stale_rate_zero_or_offline(self):
         EP.push(_payload("colab-a1", T0, jobs=_jobs(T0)), who="alice", t=T0)
@@ -167,6 +176,50 @@ class ColabBudgetTest(unittest.TestCase):
         with self.assertRaises(EP.EphemeralError):
             EP.save_colab("alice", {"drive": {"total_gb": -1}}, t=T0 + 6)
         self.assertIsNone(EP.save_colab("alice", {"drive": None}, t=T0 + 7)["drive"])
+
+
+class CuLedgerTest(unittest.TestCase):
+    """CU 批次账（_ledger_apply / colab_lots）：余额上升记一批发放（发放 + 90 天到期），消耗先扣最早的一批。"""
+
+    def test_grant_fifo_and_pre_ledger(self):
+        led = EP._ledger_apply(None, 30.0, 0.0, None, T0)
+        self.assertEqual(led["lots"], [{"t": None, "cu": 30.0, "pre": True}])
+        # 跑了 2 小时、速率 5：余额 30 → 20，从记账前那批扣
+        led = EP._ledger_apply(led, 20.0, 5.0, 5.0, T0 + 7200)
+        self.assertEqual(led["lots"], [{"t": None, "cu": 20.0, "pre": True}])
+        # 又过 2 小时余额到 115：升幅 95 + 期间消耗 10 = 发放 105，时刻取两次同步的中点；消耗先扣记账前那批
+        led = EP._ledger_apply(led, 115.0, 5.0, 5.0, T0 + 14400)
+        self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False}])
+        # 读数误差内的小涨不算发放
+        self.assertEqual(len(EP._ledger_apply(led, 115.5, 0.0, 5.0, T0 + 14500)["lots"]), 2)
+        # 记账前那批用完后，手填到期日不再适用，最近到期的是推算的那批
+        led = EP._ledger_apply(led, 100.0, 5.0, 5.0, T0 + 18000)
+        d = {"ledger": led, "balance": 100.0, "expire_at": "2026-11-06"}
+        lots = EP.colab_lots(d, T0 + 18000)
+        self.assertEqual([(x["cu"], x["pre"]) for x in lots], [(100.0, False)])
+        self.assertEqual(lots[0]["exp"], round(T0 + 10800) + EP.CU_LOT_TTL_S)
+        # 过了 90 天这批不再列出
+        self.assertEqual(EP.colab_lots(d, round(T0 + 10800) + EP.CU_LOT_TTL_S + 1), [])
+
+    def test_save_colab_records_ledger_and_view(self):
+        t0 = round(time.time()) - 7200                 # 视图按此刻判过期，这条用真实时钟
+        later = time.strftime("%Y-%m-%d", time.localtime(t0 + 10 * 86400))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {
+                "LABMON_STATE": tmp, "LABMON_NO_NOTIFY": "1", "LABMON_NO_KEYCHAIN": "1", "LABMON_LAN": "off"}):
+            LS.set_marker(True, "test")
+            FX.make_token("alice", role="user", scopes=("read", "project"))
+            v = EP.save_colab("alice", {"balance": 40.0, "rate": 0.0}, t=t0)
+            self.assertTrue(v["pre_open"])
+            self.assertIsNone(v["next_lot"], "记账前余额没填到期日")
+            self.assertNotIn("ledger", v, "批次账原样不进视图")
+            EP.save_colab("alice", {"expire_at": later}, t=t0 + 5)          # 只改到期日不记账
+            v = EP.save_colab("alice", {"balance": 140.0, "rate": 0.0}, t=t0 + 3600)
+            self.assertEqual([x["cu"] for x in v["lots"]], [40.0, 100.0])
+            self.assertEqual(v["next_lot"]["exp_date"], later)
+            v = EP.save_colab("alice", {"balance": 90.0, "rate": 0.0}, t=t0 + 7200)    # 用掉 50：记账前那批用完
+            self.assertFalse(v["pre_open"])
+            self.assertEqual(v["lots"][0]["cu"], 90.0)
+            self.assertEqual(v["next_lot"]["exp"], t0 + 1800 + EP.CU_LOT_TTL_S)
 
 
 class DriveQuotaTest(unittest.TestCase):
