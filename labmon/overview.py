@@ -28,6 +28,7 @@ from pathlib import Path
 
 from . import agent as AG
 from . import borrow as B
+from . import caps as CP
 from . import disk as DK
 from . import ephemeral as EP
 from . import fleet as F
@@ -840,7 +841,29 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     return prog, for_host
 
 
-def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float) -> dict:
+def _attach_caps(e: dict, h: dict | None = None, *, pool_map: dict[str, dict] | None = None) -> None:
+    """将唯一静态能力 caps 与服务端展示标签 tags 挂入快照主机条目（#690 U2，零时间戳抖动）。"""
+    src = h if h is not None else e
+    c = CP.host_caps(src, pool_map=pool_map)
+    pl = e.get("pool_label")
+    if not pl and c.pool:
+        if pool_map is not None and c.pool in pool_map:
+            pl = (pool_map[c.pool] or {}).get("label")
+        else:
+            try:
+                hp = host_pool(e.get("id") or "", pool_map)
+            except ConfigError:
+                hp = None
+            if hp:
+                pl = hp.get("label")
+    borrow = e.get("borrow") if isinstance(e.get("borrow"), dict) else None
+    holder = borrow.get("holder") if borrow else None
+    e["caps"] = CP.caps_to_dict(c)
+    e["tags"] = CP.host_tags(c, runtime=CP.host_runtime(e), pool_label=pl, holder=holder)
+
+
+def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float,
+                *, pool_map: dict[str, dict] | None = None) -> dict:
     """一台主机这轮采到的：拆 fetch 读回的几段（或 Agent 同步的结构化字典），事件与用量存进本机记录。
     error 是连不上（进掉线判定）；status_error 是连上了但 status.json 读不出（半行、坏文件），页面另标，不算掉线；
     lan_off 是这轮没连（远程主机、本机不在内网），error 里是给页面看的那句话，状态沿用上一次采到的 prev。"""
@@ -863,6 +886,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "stopped", "series")})
     if raw is None:
         e["stopped_blocks"] = stopped_blocks_relaunch(e.get("stopped"), member_auto=is_ma)
+        _attach_caps(e, h, pool_map=pool_map)
         return e
     if isinstance(raw, dict):
         e["status"] = raw.get("status") if isinstance(raw.get("status"), dict) else None
@@ -879,6 +903,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
         _keep_log(sd, h["id"], [r for r in (raw.get("events") or []) if isinstance(r, dict)], t)
         _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
         e["done"] = e["done"][-60:]
+        _attach_caps(e, h, pool_map=pool_map)
         return e
     parts = raw.split(SEP + "\n")
     try:
@@ -897,6 +922,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     _keep_log(sd, h["id"], parse_rows(parts[4] if len(parts) > 4 else ""), t)    # worker 的事件进记录（页面经 records 读）
     _keep_usage(sd, h["id"], e["done"], t, {g["uuid"]: g["i"] for g in ((e["status"] or {}).get("info") or {}).get("gpus") or []})
     e["done"] = e["done"][-60:]
+    _attach_caps(e, h, pool_map=pool_map)
     return e
 
 
@@ -1193,6 +1219,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
+                _attach_caps(e, by.get(e["id"]), pool_map=pm)
         pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"

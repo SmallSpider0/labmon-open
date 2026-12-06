@@ -262,11 +262,15 @@ _CAPS_DICT_KEYS = frozenset({
 
 def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None) -> HostCaps:
     """从快照主机条目（overview._host_entry / ephemeral.overview_hosts）推出等价静态能力结构（唯一实现）。
-    若条目已携带结构化 caps 且未显式指定 pool_map，直接还原；否则按统一规则推导，保证与 host_caps(cfg) 严格等价。"""
+    若条目已携带结构化 caps 且未显式指定 pool_map（且未出现后补写的 pool_id 与 caps.pool 不一致），直接还原；
+    否则按统一规则推导，保证与 host_caps(cfg) 严格等价。"""
     entry = entry or {}
     raw_caps = entry.get("caps")
     if isinstance(raw_caps, dict) and pool_map is None and _CAPS_DICT_KEYS.issubset(raw_caps):
-        return caps_from_dict(raw_caps)
+        raw_pid = entry.get("pool_id")
+        pid = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+        if pid is None or raw_caps.get("pool") == pid:
+            return caps_from_dict(raw_caps)
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
 
 
