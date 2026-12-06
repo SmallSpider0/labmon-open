@@ -81,6 +81,7 @@ CU_GRANT_TOL = 1.0               # 两次同步之间余额上升超过这么多
 CU_LOTS_MAX = 24                 # 批次账最多留几批（按月发放约两年），多了把最早的两批并成一批
 DRIVE_FULL_PCT = 90.0            # labmon status：Drive 用量到这个百分比提示回收站占多少（#700）
 RCLONE_TIMEOUT_S = 30
+COLAB_SYNC_EVERY_S = 900.0       # 本机长跑命令（keepalive、relay）顺带同步 CU 余额的间隔（PeriodicSync，#700）：小于判过时的 30 分钟
 UNMONITORED_GAP_S = 600          # ephemeral_unmonitored：首次偏高后要再隔满 10 分钟的一次同步仍偏高才报（避开开卡空档与 --unassign-delay 300 宽限，#676）
 
 JOB_STATUSES = frozenset({"running", "done", "failed", "queued"})
@@ -1944,8 +1945,9 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     - until / waste：按当前速率从同步时刻起逐批用完的时刻与到期作废的 CU（_burn_until，批次账 colab_lots）；没在计费为 None；
     - next_lot：最近到期的一批 {cu, exp, exp_date, pre}；pre_open：账里还有来源不明的记账前余额；
     - run_end：本项目在线 Colab 实例上在跑任务的最晚预计结束（没估时的不算）；
-    - queued_cu / queued_n / queued_unknown：排队的 Colab 任务按估时 × CU/hr 相加，CU/hr 先取所在实例的 cu_rate，没有取同规格最近观测
-      （spec_cu_rates，rates=False 时不查）；估时或速率缺一个的列进 queued_unknown，不猜；
+    - queued_cu / queued_n / queued_unknown：排队的 Colab 任务要多花的 CU：按整台计费，每台取推演里（collect.ephemeral_plans，已按 par 路排）
+      排队的最晚结束减去在跑的最晚结束（不早于此刻），乘 CU/hr；CU/hr 先取所在实例的 cu_rate，没有取同规格最近观测
+      （spec_cu_rates，rates=False 时不查）；推演不出或没速率的列进 queued_unknown，不猜；
     - short / low：此刻本项目有在线 Colab 实例、速率 > 0、摘要没过时（colab_sync_stale）时，续航早于 run_end / 余额低于 COLAB_LOW_CU。"""
     from . import users as U
 
@@ -1961,23 +1963,40 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
     until, waste = _burn_until(d["lots"], rate, upd)
     lane_host = {ln["id"]: ln.get("host") for ln in snap.get("lanes") or []}
     run_end, queued_cu, queued_n, unknown, by_spec = None, 0.0, 0, [], None
+    per_host: dict[str, dict] = {}                # 每台：在跑的最晚结束、排队排得出的最晚结束、排不出的
     for j in snap.get("jobs") or []:
-        h = hosts.get(j.get("host") or lane_host.get(j.get("lane")))
+        hid = j.get("host") or lane_host.get(j.get("lane"))
+        h = hosts.get(hid)
         if h is None or not h.get("ok"):
             continue
+        ph = per_host.setdefault(hid, {"run": t, "end": None, "unk": []})
         if j.get("status") == "running":
             if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
                 run_end = max(run_end or 0.0, float(j["eta_ts"]))
+                ph["run"] = max(ph["run"], float(j["eta_ts"]))
         elif j.get("status") == "queued":
             queued_n += 1
-            r = _valid_cu_rate(h.get("cu_rate"))
-            if not r and rates:
-                by_spec = spec_cu_rates(t) if by_spec is None else by_spec
-                r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
-            if r and j.get("dur_min"):
-                queued_cu += j["dur_min"] / 60 * r
+            if j.get("plan_start_ts") is not None and j.get("eta_ts") is not None:
+                ph["end"] = max(ph["end"] or 0.0, float(j["eta_ts"]))
             else:
-                unknown.append(j["id"])
+                ph["unk"].append(j["id"])
+    # 按整台计费（cu_rate 是整台每小时）：排队的要多花的是这台在跑的结束之后、到排队的推演最晚结束这段（collect.ephemeral_plans 已按 par 路排好，
+    # 几路同时跑不重复计）；推演不出的列进 queued_unknown，不猜
+    for hid, ph in per_host.items():
+        if ph["end"] is None:
+            unknown += ph["unk"]
+            continue
+        h = hosts[hid]
+        r = _valid_cu_rate(h.get("cu_rate"))
+        if not r and rates:
+            by_spec = spec_cu_rates(t) if by_spec is None else by_spec
+            r = by_spec.get(h.get("spec") or spec_of(h.get("accel")))
+        if r:
+            queued_cu += max(0.0, ph["end"] - ph["run"]) / 3600 * r
+            unknown += ph["unk"]
+        else:
+            unknown += [j["id"] for j in snap.get("jobs") or [] if j.get("status") == "queued"
+                        and (j.get("host") or lane_host.get(j.get("lane"))) == hid]
     watch = bool(rate) and d.get("sync_stale") is None and any(h.get("ok") for h in hosts.values())
     return {
         "user": acc["name"], "balance": bal, "rate": rate, "updated": upd, "sync_stale": d.get("sync_stale"),
@@ -2547,6 +2566,23 @@ def sync_colab_usage(*, colab_bin: str | None = None, dry_run: bool = False, aft
                 "labmon colab launch [-s <会话>] attach --pid <PID> [--log <PATH>] --project <项目ID> --host-id <主机> --job <任务ID>"
             )
     return 0
+
+
+class PeriodicSync:
+    """本机长跑的 Colab 命令顺带同步 CU 余额（唯一实现，#700）：`labmon colab keepalive` 与 `labmon colab relay` 每轮核对到远端还在时调 tick，
+    距上次满 COLAB_SYNC_EVERY_S 就跑一次 sync_colab_usage（不打 Drive 的提示），实例在烧 CU 时看板上的余额与速率不过时；失败只打提示。
+    首次在启动后一个间隔（launch 上线时已同步过一次）。"""
+
+    def __init__(self, colab_bin: str | None, *, every: float = COLAB_SYNC_EVERY_S, clock=time.monotonic):
+        self.colab_bin, self.every, self.clock = colab_bin, float(every), clock
+        self.next = clock() + self.every
+
+    def tick(self) -> bool:
+        if self.clock() < self.next:
+            return False
+        self.next = self.clock() + self.every
+        sync_colab_usage(colab_bin=self.colab_bin, quiet_drive=True)
+        return True
 
 
 def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_ended: bool = False) -> int:

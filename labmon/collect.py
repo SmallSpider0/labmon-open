@@ -1869,12 +1869,13 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
     cb = EP.colab_budget(cfg["id"], snap, t, rates=False) if any(h.get("ephemeral") and h.get("ok") for h in snap["hosts"]) else None
     if cb and (cb["short"] or cb["low"]):
         kinds = [k for k in ("short", "low") if cb[k]]
-        why = ([f"撑不到本项目在跑 Colab 任务的预计结束 {fmt_time(cb['run_end'])}"] if cb["short"] else []) \
+        # 项目告警进项目快照，看得到这个项目的管理员也看得到：只写结论，不写余额、速率这些个人数字（只本人可见，见 labmon status 的「Colab 额度」段）
+        why = ([f"按当前速率撑不到本项目在跑 Colab 任务的预计结束 {fmt_time(cb['run_end'])}"] if cb["short"] else []) \
             + ([f"余额低于 {EP.COLAB_LOW_CU:g} CU"] if cb["low"] else [])
-        head = f"Colab 额度告急（{'；'.join(why)}）：{EP.colab_budget_text(cb, t)}"
+        head = f"Colab 额度告急：{'；'.join(why)}"
         page_msg = f"{head}。请充值或停掉不急的实例"
-        agent_msg = (f"{head}。先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；告诉用户充值，"
-                     f"或停掉不急的实例（labmon colab stop -s <会话>）。用户充值后 labmon colab sync 一次，数字够了告警即消失")
+        agent_msg = (f"{head}。数字看 labmon status 的「Colab 额度」段；先让在跑任务把 checkpoint 存到 Drive，别再往 Colab 加新任务；"
+                     f"告诉用户充值，或停掉不急的实例（labmon colab stop -s <会话>）。用户充值后 labmon colab sync 一次，数字够了告警即消失")
         alerts.append(alert(f"colab_budget:{cb['user']}:{'+'.join(kinds)}", "both", agent_msg, page_msg))
 
 

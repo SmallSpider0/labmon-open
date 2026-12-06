@@ -30,8 +30,8 @@
    labmon colab sync --dry-run # 只打印解析结果，不推送（多个 Drive 远端时加 --drive-remote <名>）
    ```
    本机没装或没登录 `google-colab-cli` 时返回非零并打印安装、登录指引（`colab login`）；没装 rclone 只是不推 Drive。同步后发现本机活跃实例多于看板在线临时主机，会多打一行提示，用步骤 5 的 `attach` 补挂监控。
-   - 「Colab 额度」段（只在项目主人本人、用过 Colab 的项目里出现）：余额与同步时刻、速率、按速率约还能撑多久（逐批先用最早的，到期前用不完的会写出来）、最近一批 CU 何时到期（看板按余额上升推算，发放后 90 天，以 Colab 页面为准）、本项目排队的 Colab 任务约要多少 CU（估时 × 该规格最近观测到的 CU/hr，估不出的列名字不硬算）、Drive 总额度/已用/回收站/剩余。数字过时会写明，先 `labmon colab sync`。排队估计超出余额就少排几条或换便宜规格，Drive 快满先清回收站和旧 `runs/`。
-   - 实例在跑时 `keepalive` 每 15 分钟顺带同步，不用另配；用户想在没开实例时也看到新数字，才经同意配[附录 A](#附录-a本机定时自动刷新-cu-摘要)的定时任务。
+   - 「Colab 额度」段（只在项目主人本人、用过 Colab 的项目里出现）：余额与同步时刻、速率、按速率约还能撑多久（逐批先用最早的，到期前用不完的会写出来）、最近一批 CU 何时到期（看板按余额上升推算，发放后 90 天，以 Colab 页面为准）、本项目排队的 Colab 任务约要多花多少 CU（按整台计费、并行几路不重复计，CU/hr 取实例实测或同规格最近观测；推演不出的列名字不硬算）、Drive 总额度/已用/回收站/剩余。数字过时会写明，先 `labmon colab sync`。排队估计超出余额就少排几条或换便宜规格，Drive 快满先清回收站和旧 `runs/`。
+   - 实例在跑时 `keepalive`（纯内网看板用的 `relay` 同样）每 15 分钟顺带同步，不用另配；用户想在没开实例时也看到新数字，才经同意配[附录 A](#附录-a本机定时自动刷新-cu-摘要)的定时任务。
 
 ### 步骤 2：选规格与本机后台抢卡
 1. 按任务显存选目标规格（如 `A100` / `L4` / `G4` / `T4`，或 TPU `v6e-1`）；降级与否先问用户（「红线」）。
@@ -289,7 +289,7 @@ def save_ckpt_atomic(state, path: pathlib.Path):
 ---
 
 ## 附录 A：本机定时自动刷新 CU 摘要
-- **何时配**：实例在跑时 `keepalive` 已每 15 分钟同步，不用配。只有用户想在没开实例时也看到新的余额与 Drive（看板查不了个人余额，满 30 分钟算过时），才经同意配一个每 15 分钟跑一次 `labmon colab sync` 的系统定时任务（单次几百毫秒，断网或未登录时静默退出）。先用 `command -v labmon` 与 `command -v colab` 确认实际路径。
+- **何时配**：实例在跑时 `keepalive` / `relay` 已每 15 分钟同步，不用配。只有用户想在没开实例时也看到新的余额与 Drive（看板查不了个人余额，满 30 分钟算过时），才经同意配一个每 15 分钟跑一次 `labmon colab sync` 的系统定时任务（单次几百毫秒，断网或未登录时静默退出）。先用 `command -v labmon` 与 `command -v colab` 确认实际路径。
 - **macOS（`launchd`）**：写 `~/Library/LaunchAgents/com.labmon.colab-sync.plist`，把 `/path/to/labmon`、`/path/to/colab` 与 `PATH` 里的目录换成本机实际路径。`PATH` **必须含 `/usr/sbin:/sbin`**：Python `urllib` / `requests` 感知 macOS 系统代理依赖 `/usr/sbin/scutil`，缺了会无代理直连 Google 报 TLS EOF；可同时传 `--colab-bin` 双保险：
   ```xml
   <?xml version="1.0" encoding="UTF-8"?>

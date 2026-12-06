@@ -110,11 +110,18 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertEqual(list(al), ["colab_budget:alice:low"])
         self.assertEqual(al["colab_budget:alice:low"]["to"], "both")
         self.assertIn("余额低于 20 CU", al["colab_budget:alice:low"]["msg"])
+        # 项目告警管理员也看得到：不带余额、速率这些个人数字
+        for text in (al["colab_budget:alice:low"]["msg"], al["colab_budget:alice:low"].get("page") or ""):
+            self.assertNotIn("剩 10 CU", text)
+            self.assertNotIn("CU/hr", text)
+        boss_out = self._status("proj-a", T0 + 10, "boss")
+        self.assertNotIn("剩 10 CU", boss_out)
+        self.assertNotIn("5 CU/hr", boss_out)
         out = self._status("proj-a", T0 + 10, "alice")
         self.assertIn("Colab 额度：剩 10 CU", out)
         self.assertIn("速率 5 CU/hr", out)
         self.assertIn("约还能撑 2.0 小时", out)
-        self.assertIn("本项目排队的 Colab 任务 2 条，1 条约要 4.8 CU；1 条估不出", out)
+        self.assertIn("本项目排队的 Colab 任务 2 条，排得出的 1 条约要多花 4.8 CU（整台计费，并行不重复计）；1 条估不出", out)
         self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, "boss"), "管理员看别人的项目不显示个人额度段")
         self.assertNotIn("Colab 额度：", self._status("proj-a", T0 + 10, None))
         # 没用过 Colab 的项目（同一主人）不出这段
@@ -150,6 +157,17 @@ class ColabBudgetTest(unittest.TestCase):
         EP.save_colab("alice", {"balance": 5.0, "rate": 5.0}, t=T0 - EP.COLAB_SYNC_STALE_S - 60)   # 满 30 分钟没同步：过时不报
         self.assertEqual(self._budget_alerts(self._snap("proj-a", T0 + 10)), {})
         self.assertIn("这份数字过时了", self._status("proj-a", T0 + 10, "alice"))
+
+    def test_parallel_queue_charged_once_per_instance(self):
+        """batch --par 2：两条各 60 分钟的排队任务被推演排成同时跑，整台计费只多花 1 小时，不按条累加。"""
+        body = _payload("colab-a1", T0, jobs=[{"id": "q1", "status": "queued", "est_min": 60.0},
+                                              {"id": "q2", "status": "queued", "est_min": 60.0}])
+        body["par"] = 2
+        EP.push(body, who="alice", t=T0)
+        EP.save_colab("alice", {"balance": 80.0, "rate": 4.8}, t=T0)
+        b = EP.colab_budget("proj-a", self._snap("proj-a", T0 + 10), T0 + 10)
+        self.assertEqual((b["queued_n"], b["queued_unknown"]), (2, []))
+        self.assertAlmostEqual(b["queued_cu"], 4.8, delta=0.1)
 
     def test_spec_rate_fallback_from_usage_history(self):
         EP.push(_payload("colab-a1", T0, jobs=_jobs(T0), cu_rate=None), who="alice", t=T0)
@@ -270,16 +288,43 @@ class DriveQuotaTest(unittest.TestCase):
         self.assertIn("Drive 剩 12 GiB", o.getvalue())
 
 
-class KeepaliveSyncTest(unittest.TestCase):
-    def test_syncs_every_15_minutes(self):
+class PeriodicSyncTest(unittest.TestCase):
+    """keepalive 与 relay 共用 EP.PeriodicSync：核对到远端还在时每 15 分钟顺带同步一次 CU 余额（relay 不跑 keepalive，同样要同步）。"""
+
+    def test_keepalive_syncs_every_15_minutes(self):
         it = iter([{"alive": True, "starttime": 7}] * 7 + [{"alive": False}])
+        now = [0.0]
         with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
                 mock.patch.object(CR, "exec_remote", side_effect=lambda *a, **k: next(it)), \
                 mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync, redirect_stdout(io.StringIO()):
-            rc = CL.keepalive_cli(pid=42, every=300, sleep=lambda s: None)
+            rc = CL.keepalive_cli(pid=42, every=300, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
         self.assertEqual(rc, 0)
-        self.assertEqual(sync.call_count, 2, "7 次核对到进程在：第 3、6 次顺带同步")
+        self.assertEqual(sync.call_count, 2, "7 次核对（0、5、…、30 分钟）：第 15、30 分钟各同步一次")
         sync.assert_called_with(colab_bin="colab", quiet_drive=True)
+
+    def test_relay_loop_ticks_after_each_probe(self):
+        relay = CR.ColabRelay(colab_bin="colab", pid=42, interval=5.0)
+        relay.sync = mock.Mock()
+        tracker = mock.Mock(stop_requested=False, project="proj-a", job_id="j1", host_id="colab-r")
+        tracker.heartbeat.return_value = (200, {})
+        tracker._is_non_retryable_4xx.return_value = False
+        with mock.patch.object(CR, "start", return_value=(tracker, mock.Mock(), {})), \
+                mock.patch.object(relay, "_ingest", side_effect=[True, True, True, False]), \
+                mock.patch.object(relay, "_wait"), mock.patch.object(relay, "probe", return_value={}), \
+                mock.patch.object(CR.LE, "_finish_attached_exit", return_value=0), redirect_stderr(io.StringIO()):
+            self.assertEqual(relay.run(), 0)
+        self.assertEqual(relay.sync.tick.call_count, 3, "每轮探测成功后都问一次要不要同步")
+
+    def test_periodic_sync_interval(self):
+        now = [100.0]
+        with mock.patch.object(EP, "sync_colab_usage", return_value=0) as sync:
+            ps = EP.PeriodicSync("colab", clock=lambda: now[0])
+            self.assertFalse(ps.tick(), "启动时不同步（launch 上线时已同步过）")
+            now[0] += EP.COLAB_SYNC_EVERY_S
+            self.assertTrue(ps.tick())
+            now[0] += 60
+            self.assertFalse(ps.tick())
+        self.assertEqual(sync.call_count, 1)
 
 
 if __name__ == "__main__":

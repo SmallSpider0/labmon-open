@@ -768,8 +768,8 @@ def _colab_budget_lines(o: Out, b: dict, now: float) -> None:
     unk = b["queued_unknown"]
     if b["queued_n"]:
         known = b["queued_n"] - len(unk)
-        o.p(f"  本项目排队的 Colab 任务 {b['queued_n']} 条" + (f"，{known} 条约要 {b['queued_cu']:g} CU" if known else "")
-            + (f"；{len(unk)} 条估不出（没估时或没观测到该规格的 CU/hr）：{'、'.join(unk[:5])}" + ("等" if len(unk) > 5 else "") if unk else ""))
+        o.p(f"  本项目排队的 Colab 任务 {b['queued_n']} 条" + (f"，排得出的 {known} 条约要多花 {b['queued_cu']:g} CU（整台计费，并行不重复计）" if known else "")
+            + (f"；{len(unk)} 条估不出（推演不出何时跑，或没观测到该规格的 CU/hr）：{'、'.join(unk[:5])}" + ("等" if len(unk) > 5 else "") if unk else ""))
     if b["sync_stale"]:
         why = "实例结束后还没同步" if b["sync_stale"].get("reason") == "ended" else f"已 {fmt_dur(b['sync_stale'].get('age_s') or 0)}没同步"
         o.p(f"  这份数字过时了（{why}）：本机跑 labmon colab sync 刷新")
