@@ -1028,6 +1028,7 @@ def register_agent(
                     raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名注册")
             raise EphemeralError(409, f"临时主机标识 {hid} 与已有主机 {old['host_id']} 仅大小写不同，请保持一致或换一个标识")
 
+        raw_old = old
         if old and old.get("project") != pid:
             if who_role != "admin":
                 from . import users as U
@@ -1048,6 +1049,11 @@ def register_agent(
                 finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
                                   fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
+        # 只要不是同项目同实例重连（含跨项目接替已离线同名 host_id），一律无条件清理旧通道与旧状态文件，
+        # 防止旧项目的状态、日志、pending 指令、probe_specs 或在途 poll 跨实例/跨项目残留（#739）
+        if not same_inst:
+            if raw_old is not None or AG.token_info(hid) is not None:
+                AG.revoke_token(hid)
             AG.clear_host(hid)
 
         first_seen = old.get("first_seen", round(t, 3)) if same_inst else round(t, 3)
@@ -1107,6 +1113,8 @@ def register_agent(
         )
         ch = AG._chan(hid)
         with ch.cond:
+            ch.instance_id = iid
+            ch.closed = False
             ch.stop_requested = False
         end_ts = ttl_end(eff_started_at)
         init_sched: dict = {
@@ -1281,12 +1289,13 @@ def sync_agent_state(
         old_phase = rec.get("phase")
         old_grace = rec.get("grace_until") is not None
         old_ho = rec.get("handover_until") is not None
-        recovered_from_down = (not closing) and (old_state != "online" or old_down_at is not None)
+        was_down = old_state != "online" or old_down_at is not None
+        recovered_from_down = (not closing) and was_down
         wake = closing or recovered_from_down or (eff_phase != old_phase) or ((grace_until is not None) != old_grace) or ((handover_until is not None) != old_ho)
 
-        # 超时转 down 后同实例恢复同步：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
-        # 防止之后真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
-        if recovered_from_down:
+        # 超时转 down 后同实例恢复同步（或直接发 closing=True 正常收尾）：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
+        # 防止真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
+        if was_down and (not closing or released_raw is not False):
             iid = str(rec.get("instance_id") or "")
             root = _root_for(hid)
             settled_to_drop: set[tuple[int, str, str, str]] = set()
@@ -1373,6 +1382,29 @@ def sync_agent_state(
             "closing": closing,
             "wake": wake,
         }
+
+
+def finalize_closed_agent(
+    hid: str,
+    *,
+    instance_id: str | None = None,
+    token_hash: str | None = None,
+) -> None:
+    """在 ephemeral 锁内原子吊销已关闭临时 Agent 实例的令牌并清理通道（#739）：
+    仅当磁盘当前记录仍属于本次关闭的 instance_id 且 closing=True 时执行清理，
+    彻底杜绝旧实例关闭收尾误清并发新注册同名主机通道与令牌的竞态。"""
+    from . import agent as AG
+
+    with _locked():
+        rec = load_json(_file(hid), None)
+        if not isinstance(rec, dict) or not _is_agent_rec(rec):
+            return
+        if instance_id and str(rec.get("instance_id") or "") != str(instance_id):
+            return
+        if not rec.get("closing"):
+            return
+        AG.revoke_token(hid, token_hash=token_hash, instance_id=instance_id)
+        AG.clear_host(hid)
 
 
 def task_progress(jobs: list[dict] | None, *, task_total: int | None = None, par: int | None = None) -> dict | None:
@@ -1645,7 +1677,8 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                     raise EphemeralError(409, f"临时主机 {hid} 与项目 {old['project']} 在线主机 {old['host_id']} 标识冲突（大小写不同），不能重名上报")
             raise EphemeralError(409, f"临时主机标识 {hid} 与已有主机 {old['host_id']} 仅大小写不同，请保持一致或换一个标识")
 
-        # 防止跨项目抢占 host_id
+        # 防止跨项目抢占 host_id（记录 raw_old 以便后续接替已离线旧 agent 时清理旧令牌与通道）
+        raw_old = old
         if old and old.get("project") != pid:
             if who_role != "admin":
                 from . import users as U
@@ -1725,7 +1758,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
 
-        # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed
+        # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed；若原为临时 Agent 记录则同时吊销旧令牌并清通道（#739）
         wake = old is None or not same_inst or closing or state_changed
         if old and not same_inst:
             old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
@@ -1733,6 +1766,10 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
                 finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
                                   fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
+        if not same_inst and _is_agent_rec(raw_old):
+            from . import agent as AG
+            AG.revoke_token(hid)
+            AG.clear_host(hid)
         if superseded_running and old is not None:
             _record_usage(old, superseded_running, t, replace=True)
 

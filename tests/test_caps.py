@@ -1138,8 +1138,8 @@ class BackendCapsMigrationIntegrationTest(unittest.TestCase):
                 for pname, e in entries.items():
                     c = CP.caps_of_entry(e)
                     with self.subTest(step="disk", profile=pname):
-                        # _shared_hosts 仅排除本机工作盘（home[0] == "local"）
-                        self.assertEqual(e["id"] in shared_ids, c.home[0] != "local")
+                        # _shared_hosts 仅纳入共享集群盘主机（home[0] == "shared"，排除独立本机盘与临时盘，#739）
+                        self.assertEqual(e["id"] in shared_ids, c.home[0] == "shared")
                         wd = DK.host_work_disk(e, hc_map.get(e["id"]), t=1700001000.0)
                         if c.home[0] == "local":
                             self.assertIsNotNone(wd)

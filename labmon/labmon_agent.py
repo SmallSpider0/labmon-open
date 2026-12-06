@@ -688,7 +688,7 @@ class LabmonAgent:
         if not isinstance(src, dict):
             return
         for k, v in src.items():
-            if k in ("LABMON_AGENT_TOKEN", "LABMON_HOME"):
+            if k in ("LABMON_AGENT_TOKEN", "LABMON_TOKEN", "LABMON_HOME"):
                 continue
             if isinstance(k, str) and isinstance(v, str) and (k.startswith("LABMON_") or k == "KA_BIN"):
                 env[k] = _expand(v) if k in self._ENV_PATH_KEYS else v
@@ -2162,13 +2162,16 @@ class EphemeralAgent(LabmonAgent):
             except OSError:
                 old_env = ""
             need_rewrite = auto_mark in old_env
-            if not need_rewrite and old_env:
-                # 兼容先前未带标记自动生成的外置运行目录：绝对路径、在 root 之外、含 /runs/<project>/ 且不在当前 data_root 下
+            if not need_rewrite:
+                # 已有自定义 .env 但缺少 QUEUE_STATE / QUEUE_LOGS 时同样补齐指向容器本地盘，
+                # 防止默认落回 Drive FUSE 引发文件锁失败，同时完整保留用户自定义变量（#739）；
+                # 以及兼容先前未带标记自动生成的外置运行目录
                 runs_seg = "/runs/%s/" % self.project
                 for key in ("QUEUE_STATE", "QUEUE_LOGS"):
                     m = re.search(r'^(?:export\s+)?%s=("[^"]*"|\'[^\']*\'|\S+)' % key, old_env, re.M)
                     if not m:
-                        continue
+                        need_rewrite = True
+                        break
                     val = m.group(1).strip().strip("\"'")
                     if wp.is_abs_path(val) and runs_seg in wp.norm_path(val) and not wp.path_under(val, root) and not wp.path_under(val, self.data_root):
                         need_rewrite = True
@@ -2313,6 +2316,7 @@ class EphemeralAgent(LabmonAgent):
                 self._wake_sync.set()
             if now >= self._grace_until:
                 self._finish_reason = "任务失败，保修期满自动释放"
+                self._want_unassign = True
                 return True
             return False
 
@@ -2333,9 +2337,12 @@ class EphemeralAgent(LabmonAgent):
                 _log("全部任务已结束，将在 %.0f 秒后自动释放实例" % self.unassign_delay)
             if now >= self._unassign_at:
                 self._finish_reason = "队列任务已全部完成，延迟宽限结束自动释放"
+                self._want_unassign = True
                 return True
             return False
 
+        if self.unassign:
+            self._want_unassign = True
         self._finish_reason = "队列任务已全部完成，自动释放" if self.unassign else "队列任务已全部完成"
         return True
 
@@ -2426,8 +2433,9 @@ class EphemeralAgent(LabmonAgent):
         self._grace_until = None
         self._handover_until = None
         self._flush_pending_tails(budget_s=15.0)
-        # 3b. 发送终态 closing=True sync（released 严格与是否真正释放计费实例一致，绝不出现“标记已释放却继续计费”的分裂）
-        will_unassign = bool(remote_stop or self.unassign or self._want_unassign)
+        # 3b. 发送终态 closing=True sync（仅在明确远程停止或生命周期状态机确认到达释放条件时才释放，
+        # 运行中遇 SIGTERM/SIGINT/异常退出绝不误炸仍在跑实验的 Colab VM 且绝不谎报 released=True 吞掉 lost_jobs，#739）
+        will_unassign = bool(remote_stop or self._want_unassign)
         self._closing = True
         self._released = will_unassign
         if remote_stop:

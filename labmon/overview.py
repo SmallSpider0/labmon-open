@@ -1149,7 +1149,7 @@ def _annotate(e: dict, h: dict, projects: list[dict], prog: dict, colors: dict, 
         e["worker_slow"] = worker_slow(e)
         return
     sg = st.get("storage") or {}
-    e["lw"] = None if e.get("standalone") else F.local_writes((st.get("info") or {}).get("rootfs"), sg.get("wrote"), sg.get("own"))   # 借来的主机上 scan 只数借来以后的（归还确认列它）
+    e["lw"] = None if host_caps(h).home[0] != "shared" else F.local_writes((st.get("info") or {}).get("rootfs"), sg.get("wrote"), sg.get("own"))   # 借来的主机上 scan 只数借来以后的（归还确认列它）
     e["work_disk"] = DK.host_work_disk(e, h, t) if e.get("standalone") else None
     now = e.get("clock") or t
     e["age"] = now - st.get("t", 0)

@@ -637,8 +637,13 @@ def _cleanup_candidates(hid: str, *, home: str | None = None, skip=(), target: d
     skip_ids = {str(x) for x in skip}
     act = [h for h in active_hosts() if str(h["id"]) not in skip_ids]
     known_h = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
-    if known_h and CP.host_caps(known_h).home[0] == "local":
+    if known_h is None:
+        from . import ephemeral as EP
+        known_h = EP.active_agent_host(str(hid))
+    if known_h and CP.host_caps(known_h).home[0] != "shared":
         me = next((h for h in act if str(h["id"]) == str(hid)), None)
+        if me is None and CP.host_caps(known_h).source == "ephemeral" and str(hid) not in skip_ids:
+            me = known_h
         wh = home or known_h["worker_home"]
         cands = [me] if me is not None else []
         return cands, wh, (None if cands else f"没有与 {hid} 共用 worker 目录（{wh}）的在用主机")
@@ -861,7 +866,7 @@ def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
     - 未开 allow_outside_root 时（以及个人共享独立机上的非机主，含被共享管理员，绝不受机主 allow_outside_root 豁免），
       若 data_root 与 root 均为明确路径（或本机无 ssh 可展开）则校验位于合法项目边界内；远端含 ~ 的另由远端 worker 经 realpath 校验。"""
     hcaps = CP.host_caps(h)
-    if hcaps.home[0] != "local":
+    if hcaps.home[0] == "shared":
         return None
     from .worker import pure as _WP
     is_local_stub = hcaps.link == "ssh" and not h.get("ssh")
@@ -1040,7 +1045,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
-    elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] != "local":
+    elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] == "shared":
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
     return rc, out

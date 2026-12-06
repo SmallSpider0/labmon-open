@@ -811,7 +811,9 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         ]
         (hdir / "usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # 触发 _shutdown：必须先非 closing 排空 135 条，再发 closing=True 吊销令牌并 unassign
+        # 模拟生命周期状态机已确认队列完成并允许释放，触发 _shutdown：
+        # 必须先非 closing 排空 135 条，再发 closing=True 吊销令牌并 unassign
+        ag._want_unassign = True
         ag._shutdown(remote_stop=False)
         self.assertTrue(unassigned)
         rows = ST.query_usage(host="colab-flush-1")
@@ -1594,6 +1596,294 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertIsNotNone(d)
         self.assertGreaterEqual(d["min"], 240.0, f"应依据跨机历史修正时长而非退回 10 分钟：{d}")
         self.assertGreaterEqual(d["cut"], 288.0, f"截止准入时长应按历史 240*1.2=288 分钟计算：{d}")
+
+    def test_stale_instance_poll_ack_and_finalize_isolated_on_takeover(self):
+        """清盘回归（切面 A1/A2）：同名新实例接替时，旧实例在途 poll/ack 立即 401，且旧 finalize_closed_agent 绝不误清现役通道。"""
+        st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-old",
+        }, token=self.alice_tok)
+        self.assertEqual(st1, 200, reg1)
+        old_hash = AG._h(reg1["agent_token"])
+
+        poll_err: list[BaseException] = []
+        poll_started = threading.Event()
+
+        def run_old_poll():
+            poll_started.set()
+            try:
+                AG.poll("colab-poll-race", timeout=5.0, instance_id="inst-old")
+            except BaseException as exc:  # noqa: BLE001
+                poll_err.append(exc)
+
+        tp = threading.Thread(target=run_old_poll, daemon=True)
+        tp.start()
+        self.assertTrue(poll_started.wait(timeout=3.0))
+        time.sleep(0.05)
+
+        # 新实例接替同一 host_id：必须立刻唤醒并终止旧实例的 poll，且旧实例对新通道的 poll/ack 均 401
+        st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-poll-race", "instance_id": "inst-new",
+        }, token=self.alice_tok)
+        self.assertEqual(st2, 200, reg2)
+        tp.join(timeout=3.0)
+        self.assertFalse(tp.is_alive(), "新实例接替后旧实例 poll 应立即唤醒退出")
+        self.assertTrue(poll_err and isinstance(poll_err[0], U.Denied) and poll_err[0].code == 401, poll_err)
+
+        with self.assertRaises(U.Denied) as cm_p:
+            AG.poll("colab-poll-race", timeout=0.1, instance_id="inst-old")
+        self.assertEqual(cm_p.exception.code, 401)
+        with self.assertRaises(U.Denied) as cm_a:
+            AG.ack("colab-poll-race", {"cmd_id": "c1", "ok": True}, instance_id="inst-old")
+        self.assertEqual(cm_a.exception.code, 401)
+
+        # 旧实例延迟触发 finalize_closed_agent 绝不吊销新实例令牌或清空新通道
+        EP.finalize_closed_agent("colab-poll-race", instance_id="inst-old", token_hash=old_hash)
+        st_ok, body_ok = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(time.time()),
+        }, token=reg2["agent_token"])
+        self.assertEqual(st_ok, 200, body_ok)
+
+    def test_colab_agent_s8_artifact_dir_and_safety_boundaries(self):
+        """清盘回归（切面 D2/D4/D6）：临时 Agent 敏感目录围栏、home_text 与 waits.job_state S8 产物落盘提示。"""
+        from labmon import waits as WA
+
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a",
+            "host_id": "colab-s8-1",
+            "instance_id": "inst-s8-1",
+            "artifact_dir": "/content/drive/MyDrive/runs/exp1",
+            "storage": [{"kind": "cloud", "label": "Google Drive", "path": "/content/drive/MyDrive", "total_gb": 100, "avail_gb": 50}],
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        h_cfg = EP.active_agent_host("colab-s8-1")
+        self.assertIsNotNone(h_cfg)
+
+        # D4：敏感系统目录被拒，Colab 常见 /content 工作目录放行
+        self.assertIsNotNone(W._check_standalone_root(h_cfg, "/etc"))
+        self.assertIsNone(W._check_standalone_root(h_cfg, "/content/work"))
+
+        # D6：home_text 正常识别临时 Agent 主机且不抛异常
+        ht = A.home_text("colab-s8-1")
+        self.assertIn("临时 Agent 主机", ht)
+
+        # D2：waits.job_state 在 colab_agent 模式下透传 S8 产物落盘位置并保留 queue retry 提示
+        snap = {
+            "id": "proj-a",
+            "hosts": [{
+                "id": "colab-s8-1",
+                "label": "Colab-S8",
+                "ephemeral": True,
+                "transport": "agent",
+                "mode": "agent",
+                "mounts": [{"kind": "cloud", "label": "Google Drive", "path": "/content/drive/MyDrive", "total_gb": 100, "avail_gb": 50}],
+                "caps": CP.caps_to_dict(CP.host_caps(h_cfg)),
+            }],
+            "lanes": [{"id": "l1", "host": "colab-s8-1", "label": "q.txt", "queue": "q.txt", "type": "queue"}],
+            "jobs": [
+                {"id": "j_ok", "lane": "l1", "status": "done", "end_ts": 1000, "actual_min": 5.0,
+                 "artifact_dir": "/content/drive/MyDrive/runs/exp1"},
+                {"id": "j_bad", "lane": "l1", "status": "failed", "end_ts": 1020, "actual_min": 2.0,
+                 "artifact_dir": "/content/drive/MyDrive/runs/exp1"},
+            ],
+        }
+        r_ok = WA.job_state(snap, "j_ok", [])
+        self.assertIn("/content/drive/MyDrive/runs/exp1", r_ok["text"])
+        r_bad = WA.job_state(snap, "j_bad", [])
+        self.assertIn("labmon queue retry colab-s8-1 q.txt", r_bad["text"])
+        self.assertIn("/content/drive/MyDrive/runs/exp1", r_bad["text"])
+
+    def test_cross_project_takeover_and_state_io_lock_isolate_stale_sync(self):
+        """预审回归（#1/#2）：跨项目接替已离线同名 host_id 必清旧通道/状态；旧在途 sync 遇 ch.closed 必 401 不复活旧盘。"""
+        PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="alice")
+        now = time.time()
+        # 1. proj-a 注册并同步落盘 + 塞一条待发指令，然后标为 down
+        st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-xproj-1", "instance_id": "inst-a",
+        }, token=self.alice_tok)
+        self.assertEqual(st1, 200, reg1)
+        st_s1, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now), "log_lines": ["secret-proj-a-line"],
+        }, token=reg1["agent_token"])
+        self.assertEqual(st_s1, 200)
+        ch_old = AG._chan("colab-xproj-1")
+        with ch_old.cond:
+            ch_old.pending.append({"cmd_id": "old-cmd", "op": "queue_ls", "payload": {}})
+        # 让 proj-a 实例超时离线
+        rec_f = EP._file("colab-xproj-1")
+        rec_d = json.loads(rec_f.read_text("utf-8"))
+        rec_d["state"] = "down"
+        rec_d["down_at"] = now - 600
+        rec_f.write_text(json.dumps(rec_d), encoding="utf-8")
+
+        # 2. 同用户为 proj-b 接替同名 host_id：必须清理旧 state 文件、旧 pending 与旧令牌
+        st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-b", "host_id": "colab-xproj-1", "instance_id": "inst-b",
+        }, token=self.alice_tok)
+        self.assertEqual(st2, 200, reg2)
+        self.assertFalse(AG._state_file("colab-xproj-1").exists(), "跨项目接替已离线同名主机必须删掉旧项目状态文件")
+        self.assertTrue(ch_old.closed)
+        ch_new = AG._chan("colab-xproj-1")
+        self.assertEqual(ch_new.pending, [])
+        st_old, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(now)}, token=reg1["agent_token"])
+        self.assertEqual(st_old, 401)
+
+        # 3. 模拟旧实例在 sync 写盘前 ch 被 clear_host 关闭：_STATE_IO_LOCK 拦截抛 401，绝不覆写/复活状态文件
+        orig_sync_state = EP.sync_agent_state
+
+        def _takeover_mid_sync(*args, **kwargs):
+            res = orig_sync_state(*args, **kwargs)
+            # 在 EP.sync_agent_state 返回后模拟新实例完成接替并清空旧通道
+            EP.register_agent(
+                {"project": "proj-b", "host_id": "colab-xproj-1", "instance_id": "inst-c"},
+                who="alice", who_role="user",
+            )
+            return res
+
+        with mock.patch.object(EP, "sync_agent_state", side_effect=_takeover_mid_sync):
+            with self.assertRaises(U.Denied) as cm:
+                AG.sync(
+                    "colab-xproj-1",
+                    {"clock": int(now), "log_lines": ["stale-inst-b-revive"]},
+                    instance_id="inst-b",
+                    token_hash=AG._h(reg2["agent_token"]),
+                    t=now,
+                )
+            self.assertEqual(cm.exception.code, 401)
+        self.assertFalse(AG._state_file("colab-xproj-1").exists(), "旧实例在途 sync 绝不可在 clear_host 后复活状态文件")
+
+    def test_sigterm_while_running_with_unassign_does_not_destroy_vm_or_drop_lost_jobs(self):
+        """预审回归（#3）：开启 --unassign 运行中收到 SIGTERM/异常进 _shutdown 时，绝不误调 unassign() 炸毁 VM 且保留 lost_jobs。"""
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-sigterm-1", "instance_id": "inst-sig-1",
+            "artifact_dir": "/content/local_out",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok = reg["agent_token"]
+        now = time.time()
+        # 先上报一条正在运行的任务
+        st_s, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now),
+            "status": {
+                "t": int(now),
+                "running": [{"project": "proj-a", "name": "train_live", "t0": int(now) - 30, "gpus": ["GPU-0"]}],
+                "waiting": [], "queues": [],
+            },
+        }, token=tok)
+        self.assertEqual(st_s, 200)
+
+        wdir = self.tmp / "sigterm-wdir"
+        unassigned: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-sigterm-1",
+            token="",
+            agent_token=tok,
+            instance_id="inst-sig-1",
+            worker_dir=str(wdir),
+            unassign=True,
+            unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        # 模拟运行中因 SIGTERM/异常直接进入 _shutdown（未经过 _check_lifecycle 正常完成释放）
+        ag._shutdown(remote_stop=False, auth_failed=False)
+        self.assertEqual(unassigned, [], "运行中遇 SIGTERM 绝不可误调 runtime.unassign() 炸毁 VM")
+        rec = json.loads(EP._file("colab-sigterm-1").read_text("utf-8"))
+        self.assertFalse(rec.get("released"), "非正常释放退出的实例绝不可谎报 released=True")
+        self.assertEqual([x["id"] for x in rec.get("lost_jobs") or []], ["train_live"])
+
+    def test_prereview_p2_hardening_all_five_items(self):
+        """预审回归（#4–#8）：runner 剔除 LABMON_AGENT_TOKEN、events.p/override target 403、closing 撤销 timeout_inst、disk 排除与 .env 补全。"""
+        from labmon import colab_relay as CR
+        from labmon import disk as DK
+
+        # #4: colab_relay._default_runner 必须同时剔除 LABMON_TOKEN 与 LABMON_AGENT_TOKEN
+        with mock.patch.dict(os.environ, {"LABMON_TOKEN": "lmt_leak", "LABMON_AGENT_TOKEN": "lma_leak"}):
+            rc, out, _ = CR._default_runner(
+                [sys.executable, "-c", "import os; print(os.environ.get('LABMON_TOKEN',''), '|', os.environ.get('LABMON_AGENT_TOKEN',''))"],
+                timeout=10.0,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "|")
+
+        # #5: _validate_ephemeral_payload 拒绝 events[].p、events override target 与 status.overrides target 越权
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-p2-1", "instance_id": "inst-p2-1",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok = reg["agent_token"]
+        now = int(time.time())
+        for bad_body in (
+            {"clock": now, "events": [{"t": now, "kind": "done", "p": "proj-b", "name": "x"}]},
+            {"clock": now, "events": [{"t": now, "kind": "override", "okind": "pause", "target": "proj-b"}]},
+            {"clock": now, "status": {"t": now, "overrides": [{"kind": "focus", "target": "proj-b"}]}},
+        ):
+            st_bad, resp_bad = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body=bad_body, token=tok)
+            self.assertEqual(st_bad, 403, (bad_body, resp_bad))
+
+        # #6: 超时转 down 写 timeout_inst 合成失败行后，同实例直接发 closing=True, released=True 也必须撤销该合成行
+        st_run, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": now,
+            "status": {
+                "t": now,
+                "running": [{"project": "proj-a", "name": "j_timeout", "t0": now - 60, "gpus": ["GPU-0"]}],
+                "waiting": [], "queues": [],
+            },
+        }, token=tok)
+        self.assertEqual(st_run, 200)
+        rec_f = EP._file("colab-p2-1")
+        rd = json.loads(rec_f.read_text("utf-8"))
+        rd["last_seen"] = now - 600
+        rd["last_push_t"] = now - 600
+        rec_f.write_text(json.dumps(rd), encoding="utf-8")
+        EP.tick(now + 10)
+        self.assertTrue(list(DB.query_usage(host="colab-p2-1", project="proj-a", queue=EP.EPHEMERAL_QUEUE, timeout_inst="inst-p2-1")))
+        st_cls, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": now + 20,
+            "ephemeral_meta": {"closing": True, "released": True, "release_reason": "正常完成"},
+        }, token=tok)
+        self.assertEqual(st_cls, 200)
+        self.assertEqual(list(DB.query_usage(host="colab-p2-1", project="proj-a", queue=EP.EPHEMERAL_QUEUE, timeout_inst="inst-p2-1")), [])
+
+        # #7: disk._shared_hosts 排除 colab_agent（不混入集群共享盘列表），且 host_work_disk 返回 None
+        st_d, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-disk-1", "instance_id": "inst-disk-1",
+        }, token=self.alice_tok)
+        self.assertEqual(st_d, 200)
+        h_disk = EP.active_agent_host("colab-disk-1")
+        e_disk = {"id": "colab-disk-1", "ephemeral": True, "transport": "agent", "mode": "agent",
+                  "caps": CP.caps_to_dict(CP.host_caps(h_disk))}
+        self.assertFalse(DK._is_shared_host(e_disk, h_disk))
+        self.assertEqual(DK._shared_hosts([e_disk], {"colab-disk-1": h_disk}), [])
+        self.assertIsNone(DK.host_work_disk(e_disk, h_disk))
+
+        # #8: 已有自定义 .env（仅含 LR=1e-4，缺 QUEUE_STATE/QUEUE_LOGS）时自动补齐指向容器本地盘并保留 LR=1e-4
+        drive_proj = self.tmp / "drive-custom-env"
+        drive_proj.mkdir(parents=True, exist_ok=True)
+        jfile = drive_proj / "jobs.txt"
+        jfile.write_text("j1 | echo hi  # gpus=0\n", encoding="utf-8")
+        efile = drive_proj / "jobs.env"
+        efile.write_text("LR=1e-4\nBATCH_SIZE=32\n", encoding="utf-8")
+        wdir_e = self.tmp / "local-env-wdir"
+        wh_e = wdir_e / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh_e)
+        ag_e = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-env-1",
+            token="",
+            agent_token="lma_dummy",
+            worker_dir=str(wdir_e),
+            worker_home=str(wh_e),
+            jobs_file=str(jfile),
+            root_dir=str(drive_proj),
+        )
+        ag_e._prepare_initial_queue()
+        new_env_txt = efile.read_text("utf-8")
+        self.assertIn("LR=1e-4", new_env_txt)
+        self.assertIn("BATCH_SIZE=32", new_env_txt)
+        self.assertIn("QUEUE_STATE=", new_env_txt)
+        self.assertIn("QUEUE_LOGS=", new_env_txt)
+        self.assertIn(str(wdir_e), new_env_txt)
 
 
 if __name__ == "__main__":

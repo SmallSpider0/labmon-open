@@ -856,6 +856,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 "grace_until": h.get("grace_until"),
                 "phase": h.get("phase"),
                 "handover_until": h.get("handover_until"),
+                "artifact_dir": h.get("artifact_dir"),
                 "want_stop": bool(h.get("want_stop")),
             })
         if bop:
@@ -1376,8 +1377,13 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
     plans = {j["id"]: j.get("plan") for j in jobs}      # worker 推演里的这一条（_job_times 取走，_queued_times 还要按车道排）
     ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，不进快照）
+    host_art = (work["hcfg"].get(q["host"]) or {}).get("artifact_dir")
+    host_is_eph = bool(work["hcfg"].get(q["host"]) and host_caps(work["hcfg"][q["host"]]).source == "ephemeral")
+    host_storage = (work["hcfg"].get(q["host"]) or {}).get("storage") or (hp or {}).get("storage")
     for j in jobs:
         j["lane"] = q["id"]
+        if host_art and not j.get("artifact_dir"):
+            j["artifact_dir"] = host_art
         away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
         if j["status"] == "running" and away and away != q["host"]:
             j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
@@ -1408,9 +1414,10 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 q_host = lane.get("host") or q.get("host") or "<主机|pool>"
                 q_file = lane.get("queue") or q.get("jobs") or "<清单>"
                 redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
+                art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
                 alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）；{redo}"))
+                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
+                                    else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
     for j in jobs if sv is not None else ():
         if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
@@ -2052,6 +2059,8 @@ def _ephemeral_alerts(cfg: dict, snap: dict, raw_by_host: dict, t: float) -> Non
             reasons.append(f"在跑任务 {names} 预计 {fmt_time(max_eta)} 结束，将越过 {max_h_s} 参考释放线（{fmt_time(end_f)}）约 {fmt_dur(max_eta - end_f)}")
         art_src = over_jobs or running_on_host
         arts = list(dict.fromkeys(j["artifact_dir"] for j in art_src if j.get("artifact_dir")))
+        if not arts and hd.get("artifact_dir"):
+            arts = [hd["artifact_dir"]]
         storage = p.get("storage") or hd.get("mounts") or []
         art_vols = [(a, EP.artifact_vol(a, storage)) for a in arts]
         art_s = f"；产物目录：{'、'.join(EP.artifact_vol_text(a, storage) for a in arts)}" if arts else ""
@@ -2754,6 +2763,16 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                         "want_stop": bool(rec.get("want_stop")),
                     })
                     ehs = [({**x, **eph_cfg} if x["id"] == hid else x) for x in ehs]
+                else:
+                    # 临时实例已结束但 lanes_cfg 曾从旧快照补了骨架项与旧 queue 队列：
+                    # 统一降级为已结束临时主机并替换其旧非 ephemeral 队列，防止误走 SSH 或丢失结束/失联摘要（#739）
+                    ehs = [({**x, "label": rec.get("label") or hid, "ephemeral": True, "ssh": None, "returned": None,
+                             "transport": None, "mode": None, "worker_home": ""} if x["id"] == hid else x) for x in ehs]
+                    eqs = [q for q in eqs if not (q.get("host") == hid and q.get("type") != "ephemeral")]
+                    if not any(q.get("id") == f"ephemeral:{hid}" for q in eqs):
+                        eqs.append({"id": f"ephemeral:{hid}", "host": hid, "root": f"ephemeral/{hid}", "jobs": EP.EPHEMERAL_QUEUE,
+                                    "type": "ephemeral", "discover": False, "reg": True, "reg_live": True,
+                                    "hide_done_hours": cfg["hide_done_hours"], "read_via": None, "label": ""})
                 continue
             seen_h.add(hid)
             if is_ag_online:

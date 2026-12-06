@@ -344,10 +344,12 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
         took = f"，用时 {fmt_dur(j['actual_min'] * 60)}" if j.get("actual_min") else ""
         at = f"，{fmt_time(j['end_ts'])} 跑完" if j.get("end_ts") else ""
         log = f"；日志 {ln.get('host')}:{ln['logs_dir']}/{name}.log" if ln.get("logs_dir") else ""
-        host_mounts = next((h.get("mounts") for h in snap.get("hosts") or [] if h.get("id") == ln.get("host")), None)
+        host_entry = next((h for h in snap.get("hosts") or [] if h.get("id") == ln.get("host")), None)
+        host_mounts = host_entry.get("mounts") if isinstance(host_entry, dict) else None
+        is_eph_lane = ln.get("type") == "ephemeral" or (isinstance(host_entry, dict) and CP.caps_of_entry(host_entry).source == "ephemeral")
         if st == "done":
             art = (f"；产物目录 {EP.artifact_vol_text(j['artifact_dir'], host_mounts)}"
-                   if ln.get("type") == "ephemeral" and j.get("artifact_dir") else "")
+                   if is_eph_lane and j.get("artifact_dir") else "")
             return {"st": "done", "text": f"成功{at}{took}（{where(ln)}）{log}{art}"}
         how = f"被信号终止（退出码 {j['killed']}）" if j.get("killed") else "失败"
         if ln.get("type") == "ephemeral":
@@ -363,7 +365,8 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
         q_file = ln.get("queue") or "<清单>"
         pid_arg = f" --project {snap['id']}" if snap.get("id") else ""
         redo = f"；要重跑请执行 labmon queue retry {q_host} {q_file}{pid_arg} --job {name}"
-        return {"st": "failed", "text": f"{how}{at}{took}（{where(ln)}）{log}{redo}"}
+        art_s = f"；产物目录 {EP.artifact_vol_text(j['artifact_dir'], host_mounts)}" if (is_eph_lane and j.get("artifact_dir")) else ""
+        return {"st": "failed", "text": f"{how}{at}{took}（{where(ln)}）{log}{redo}{art_s}"}
     if st in ("done", "failed") and core["row"] is not None:
         h, r = core["row"]
         ok = st == "done"

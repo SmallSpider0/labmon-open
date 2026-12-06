@@ -784,9 +784,13 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
 
 
 def home_text(hid: str, may=None, *, who: U.Ident | None = None) -> str:
-    """worker status 末尾那一行：独立主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
+    """worker status 末尾那一行：独立/临时主机注明独立；共享盘主机列出与它共用 worker 目录的在用主机（管理员默认排除他人 member_auto）；只有它自己时为空。may 同 worker。"""
     act = active_hosts()
     me = next((h for h in act if str(h["id"]) == hid), None)
+    if me is None:
+        me = EP.active_agent_host(hid)
+    if me and host_caps(me).home[0] == "ephemeral":
+        return f"  临时 Agent 主机（不共享集群盘；容器本地盘目录 {me['data_root']}）\n"
     if me and host_caps(me).home[0] == "local":
         return f"  独立主机（不共享集群盘；工作根目录 {me['data_root']}）\n"
     peer_pool = [h for h in act if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else act

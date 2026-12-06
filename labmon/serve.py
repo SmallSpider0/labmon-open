@@ -2002,8 +2002,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 timeout = float(AG.POLL_MAX_S)
             try:
-                out = AG.poll(who.host_id, timeout=timeout, since_put_sig=(qs.get("put_sig") or "").strip(),
-                              stop_ev=self.board.shutdown_ev)
+                out = AG.poll(
+                    who.host_id,
+                    timeout=timeout,
+                    since_put_sig=(qs.get("put_sig") or "").strip(),
+                    stop_ev=self.board.shutdown_ev,
+                    instance_id=who.instance_id,
+                )
+            except U.Denied as x:
+                return self._json(x.code, {"error": x.msg})
             except ConfigError as x:
                 return self._json(409, {"error": str(x), "standby": True})
             if out.get("shutting_down") or self.board.shutdown_ev.is_set():
@@ -2665,7 +2672,7 @@ class Handler(BaseHTTPRequestHandler):
                         p.wake.set()
                 return self._json(200, res)
             if act == "agent/ack":
-                res = AG.ack(who.host_id, body)
+                res = AG.ack(who.host_id, body, instance_id=who.instance_id)
                 return self._json(200, res)
             if act == "hosts/external":
                 out = EH.add_external(body, who, base_url=self._req_base_url())
@@ -3534,8 +3541,8 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
             if frm and frm != to:
                 frm_h = known.get(frm)
                 frm_dom = _domain(frm, it)
-                if (to_h and CP.host_caps(to_h).home[0] == "local") or (frm_h and CP.host_caps(frm_h).home[0] == "local"):
-                    raise ConfigError(f"不能跨独立主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
+                if (to_h and CP.host_caps(to_h).home[0] != "shared") or (frm_h and CP.host_caps(frm_h).home[0] != "shared"):
+                    raise ConfigError(f"不能跨独立或临时主机搬登记（{frm} 与 {to} 不共享 worker 目录）")
                 if frm_dom and to_dom and frm_dom != to_dom:
                     raise ConfigError(f"不能跨不同 worker 目录搬登记（{frm} 与 {to} 不在同一块共享盘）")
             non_owner_mv = bool(

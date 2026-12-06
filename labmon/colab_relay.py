@@ -178,8 +178,8 @@ def parse_marked_json(text: str) -> Dict[str, Any]:
 
 
 def _default_runner(argv: Sequence[str], timeout: float, stdin_text: Optional[str] = None) -> Tuple[int, str, str]:
-    """在本机跑 colab CLI：去掉 LABMON_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
-    env = {k: v for k, v in os.environ.items() if k != "LABMON_TOKEN"}
+    """在本机跑 colab CLI：去掉 LABMON_TOKEN / LABMON_AGENT_TOKEN 环境变量，代码走 stdin，UTF-8 读写。"""
+    env = {k: v for k, v in os.environ.items() if k not in ("LABMON_TOKEN", "LABMON_AGENT_TOKEN")}
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     proc = subprocess.run(
