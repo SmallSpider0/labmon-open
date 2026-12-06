@@ -1117,18 +1117,12 @@ def register_agent(
             ch.closed = False
             ch.stop_requested = False
         end_ts = ttl_end(eff_started_at)
-        init_sched: dict = {
-            "t": round(t),
-            "standalone": True,
-            "allowed_projects": [pid],
-        }
-        if end_ts is not None:
-            init_sched["lease_deadline"] = round(end_ts)
-        init_put: dict = {"sched.json": init_sched}
         from . import overview as OV
-        init_hist = OV._hist_payload(_agent_host_cfg(rec), [], t)
-        if init_hist is not None:
-            init_put["hist_shared.json"] = init_hist
+        # 复用唯一 _build_sched_ctx + _to_worker 生成完整初始调度/历史载荷（含项目 pause/focus/weight/allowed_projects/lease_deadline/hist_shared），
+        # 确保新临时实例在 worker 启动首轮 tick 前即遵守全局暂停与跨机历史修正（#739）
+        sw, pm_init, fcfg_init, _ = OV._build_sched_ctx([], t)
+        _, for_host = OV._to_worker([], t, sw, {}, pool_map=pm_init, fcfg=fcfg_init)
+        init_put = for_host(_agent_host_cfg(rec))
         AG.set_put(hid, init_put)
 
     log_events([{
@@ -1151,9 +1145,10 @@ def register_agent(
         "sync_interval": AG.SYNC_INTERVAL_S,
         "agent_token": raw_tok,
         "token_prefix": tok_sum.get("prefix"),
+        "init_put": init_put,
     }
-    if init_hist is not None:
-        resp["hist_shared"] = init_hist
+    if "hist_shared.json" in init_put:
+        resp["hist_shared"] = init_put["hist_shared.json"]
     return resp, True
 
 
@@ -1162,6 +1157,7 @@ def sync_agent_state(
     *,
     status: dict | None = None,
     meta: dict | None = None,
+    usage: list[dict] | None = None,
     client_clock: int | None = None,
     instance_id: str | None = None,
     t: float | None = None,
@@ -1245,6 +1241,55 @@ def sync_agent_state(
             # 保留既有非 running 记录，已不在 running 列表里的旧 running 标记移除（终态已由 worker usage.jsonl 上报）
             kept_old = [j for j in jobs if j.get("status") != "running" and j.get("id") not in run_map]
             jobs = (kept_old + list(run_map.values()))[-JOBS_MAX:]
+
+        # 将本轮 worker 上报的终态 usage 摘要合入 rec["jobs"]，确保关闭后 ephemeral_ended[].done 仍完整保留最近跑完记录（#739）
+        if usage:
+            uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
+            art_def = meta.get("artifact_dir") or rec.get("artifact_dir")
+            done_map: dict[tuple[str, int], dict] = {}
+            other_jobs: list[dict] = []
+            for j in jobs:
+                if j.get("status") in ("done", "failed") and j.get("id"):
+                    done_map[(str(j["id"]), round(float(j.get("start_ts") or j.get("end_ts") or 0)))] = j
+                else:
+                    other_jobs.append(j)
+            for row in usage:
+                if not isinstance(row, dict) or row.get("proxy") or row.get("requeued") or row.get("void"):
+                    continue
+                if row.get("project") and str(row.get("project")) != pid:
+                    continue
+                rname = str(row.get("name") or "").strip()
+                t0_raw, t1_raw = row.get("t0"), row.get("t1")
+                if not rname or t0_raw is None or t1_raw is None:
+                    continue
+                try:
+                    s0 = round(float(t0_raw) + offset, 3)
+                    e1 = round(float(t1_raw) + offset, 3)
+                except (TypeError, ValueError):
+                    continue
+                rc_raw = row.get("rc")
+                is_ok = (str(rc_raw) == "0") or (rc_raw is None and row.get("kind") == "slot")
+                try:
+                    rc_int = int(rc_raw) if rc_raw is not None else (0 if is_ok else 1)
+                except (TypeError, ValueError):
+                    rc_int = 0 if is_ok else 1
+                r_gpus = [uuid_to_idx[u] for u in (row.get("gpus") or []) if u in uuid_to_idx]
+                done_map[(rname, round(s0))] = {
+                    "id": rname,
+                    "status": "done" if is_ok else "failed",
+                    "gpus": r_gpus,
+                    "start_ts": s0,
+                    "end_ts": e1,
+                    "rc": rc_int,
+                    "root": row.get("root"),
+                    "queue": row.get("queue"),
+                    "artifact_dir": row.get("artifact_dir") or art_def,
+                    "util_mean": row.get("gpu_util"),
+                    "vram_peak": row.get("vram_peak"),
+                    "ram_peak": row.get("ram_peak"),
+                }
+            done_sorted = sorted(done_map.values(), key=lambda x: (float(x.get("end_ts") or 0), str(x.get("id") or "")))
+            jobs = (done_sorted + other_jobs)[-JOBS_MAX:]
 
         storage = rec.get("storage") or []
         if "storage" in meta and isinstance(meta["storage"], list):
@@ -1951,7 +1996,7 @@ def _done_rows(rec: dict, proj_ids: set[str]) -> list[dict]:
         e1 = j.get("end_ts") or rec["last_seen"]
         out.append({
             "min": round(max(0.0, e1 - s0) / 60.0, 1), "kind": "ephemeral",
-            "root": root, "queue": EPHEMERAL_QUEUE, "project": pid, "name": j["id"],
+            "root": j.get("root") or root, "queue": j.get("queue") or EPHEMERAL_QUEUE, "project": pid, "name": j["id"],
             "rc": "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1),
             "gpus": [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []],
             "link": pid if pid in proj_ids else None,

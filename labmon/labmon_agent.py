@@ -1986,7 +1986,7 @@ class EphemeralAgent(LabmonAgent):
         self._finish_reason: Optional[str] = None
         self._want_unassign: bool = False
         self._unassigned: bool = False
-        self._init_hist_shared: Optional[dict] = None
+        self._init_put: Dict[str, Any] = {}
         self._auto_exit: bool = bool(
             self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
         )
@@ -2092,16 +2092,29 @@ class EphemeralAgent(LabmonAgent):
         self.http.set_token(str(resp["agent_token"]))
         self._reg_token = None
         self._registered = True
-        if isinstance(resp.get("hist_shared"), dict):
-            self._init_hist_shared = resp["hist_shared"]
+        if isinstance(resp.get("init_put"), dict):
+            self._init_put = dict(resp["init_put"])
+        elif isinstance(resp.get("hist_shared"), dict):
+            self._init_put = {"hist_shared.json": resp["hist_shared"]}
         os.environ.pop("LABMON_TOKEN", None)
         return resp
 
     def _ensure_local_sched(self) -> None:
+        """启动 worker 前原子落盘服务端初始化 put 载荷（完整 sched.json 含项目 pause/focus/weight、hist_shared.json、deps_board.json 等），
+        绝不在暂停配置生效前抢跑任务（#739）。"""
         hdir = self._host_dir()
         os.makedirs(hdir, exist_ok=True)
+        wrote_sched = False
+        for fname, content in (self._init_put or {}).items():
+            if not isinstance(fname, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", fname):
+                continue
+            if not isinstance(content, dict):
+                continue
+            _write_atomic(os.path.join(hdir, fname), json.dumps(content, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if fname == "sched.json":
+                wrote_sched = True
         sf = os.path.join(hdir, "sched.json")
-        if not os.path.isfile(sf):
+        if not wrote_sched and not os.path.isfile(sf):
             sched = {
                 "t": int(self._clock()),
                 "standalone": True,
@@ -2109,10 +2122,6 @@ class EphemeralAgent(LabmonAgent):
                 "lease_deadline": int(self.started_at + MAX_RUN_S),
             }
             _write_atomic(sf, json.dumps(sched, ensure_ascii=False, separators=(",", ":")) + "\n")
-        if isinstance(self._init_hist_shared, dict):
-            hf = os.path.join(hdir, "hist_shared.json")
-            if not os.path.isfile(hf):
-                _write_atomic(hf, json.dumps(self._init_hist_shared, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def _prepare_initial_queue(self) -> Tuple[str, str]:
         """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
@@ -2469,8 +2478,15 @@ class EphemeralAgent(LabmonAgent):
                 _log("已调用 Colab runtime.unassign() 释放计费实例")
 
     def run_ephemeral(self) -> int:
-        """完整临时 Agent 运行闭环：注册 → 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
+        """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
+        pre_registered = self._registered
         self.register()
+        if pre_registered and not self._init_put:
+            # 预颁发 --agent-token 跳过 register() 时，在拉起 worker 前先同步一次以落盘服务端最新 sched.json（含项目 pause 等设置，#739）
+            try:
+                self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("预颁发令牌启动前同步调度配置异常（将继续启动并在后台重试）：%s" % e)
         self.start_local_worker()
         auth_failed = False
         try:

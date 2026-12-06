@@ -105,7 +105,7 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
         if home is None:
             raise ConfigError("主机清单里没有可用主机：算力池的登记没有地方放")
     old_h = next((h for h in all_hosts() if str(h["id"]) == str(hid)), None)
-    if old_h and CP.host_caps(old_h).home[0] == "local":
+    if old_h and CP.host_caps(old_h).home[0] != "shared":
         raise ConfigError(f"{hid} 是独立主机且已不在用，没有共享盘代办主机：它的登记现在动不了")
     key = home_key(old_h) if old_h else (("shared", home.rstrip("/")) if isinstance(home, str) else home)
     cands, rest = [], [x for x in act if not is_other_private_host(x, who)]
@@ -336,6 +336,9 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
 
 def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> tuple[int, str]:
     """在主机上跑一条命令（stdin 是喂给它的文字），返回 (退出码, 输出)；输出里 stderr 接在 stdout 后面（ssh 连不上的原因也在里面）。"""
+    hc = CP.host_caps(h)
+    if hc.link != "ssh":
+        return 255, f"主机 {h.get('id') or ''} 走 {hc.link} 通道，禁止在看板本机经 ssh() 执行"
     if h.get("ssh"):
         try:
             cmd = L.host_ssh_argv(h) + [remote]
@@ -390,7 +393,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
 
     h0 = cands[0]
     h0_caps = CP.host_caps(h0)
-    if not want_pool and h0_caps.home[0] == "local":
+    if not want_pool and h0_caps.home[0] != "shared":
         root = h0["data_root"].rstrip("/")
         proj_rel: str | None = None
         proj_base: str | None = None

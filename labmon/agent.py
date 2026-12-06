@@ -1155,6 +1155,7 @@ def sync(
                 hid,
                 status=status,
                 meta=ephemeral_meta,
+                usage=usage,
                 client_clock=clock,
                 instance_id=instance_id,
                 t=t,

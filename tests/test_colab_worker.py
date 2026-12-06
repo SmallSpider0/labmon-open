@@ -1885,6 +1885,220 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertIn("QUEUE_LOGS=", new_env_txt)
         self.assertIn(str(wdir_e), new_env_txt)
 
+    def test_project_init_dispatches_to_ephemeral_agent_never_local_board(self):
+        """审查回归（P1）：临时 Agent 的 project_init 必须经 AG.project_init 派发，绝不落入 workerctl.ssh 在看板本机建目录/覆写文件。"""
+        board_dir = self.tmp / "board-host-secret"
+        board_dir.mkdir(parents=True, exist_ok=True)
+        orig_readme = "BOARD_HOST_ORIGINAL_README\n"
+        (board_dir / "README.md").write_text(orig_readme, encoding="utf-8")
+
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a",
+            "host_id": "colab-pinit-1",
+            "instance_id": "inst-pinit-1",
+            "data_root": str(board_dir),
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        h_cfg = EP.active_agent_host("colab-pinit-1")
+        self.assertIsNotNone(h_cfg)
+
+        # 1. 纵深防线：直接对非 SSH 主机调用 workerctl.ssh 必须 fail-closed 拒绝，绝不在看板本机 bash 执行
+        rc_ssh, out_ssh = W.ssh(h_cfg, f"touch {board_dir}/SHOULD_NOT_EXIST")
+        self.assertEqual(rc_ssh, 255)
+        self.assertIn("禁止", out_ssh)
+        self.assertFalse((board_dir / "SHOULD_NOT_EXIST").exists())
+
+        # 2. 经 HTTP /api/project/init 触发时，离线状态下绝不可回退看板本机建目录或覆写 README.md
+        dispatched: list[tuple] = []
+        orig_ag_init = AG.project_init
+
+        def _spy_ag_init(h, name, **kw):
+            dispatched.append((h.get("id"), name, kw))
+            return orig_ag_init(h, name, **kw)
+
+        with mock.patch.object(AG, "project_init", side_effect=_spy_ag_init), \
+             mock.patch.object(AG, "CMD_TIMEOUT_S", 0.5):
+            st_p, resp_p = _http_json(
+                f"{self.base_url}/api/project/init",
+                method="POST",
+                body={"host": "colab-pinit-1", "name": "proj-a"},
+                token=self.alice_tok,
+            )
+        self.assertEqual(st_p, 200, resp_p)
+        self.assertEqual(len(dispatched), 1, f"project_init 必须走 AG.project_init 派发，实际={dispatched} resp={resp_p}")
+        self.assertEqual(dispatched[0][0], "colab-pinit-1")
+        self.assertNotEqual(resp_p.get("rc"), 0, "Agent 离线时应返回派发失败，绝不可本机成功")
+        self.assertEqual((board_dir / "README.md").read_text("utf-8"), orig_readme, "看板本机 README.md 绝不可被覆写")
+        self.assertFalse((board_dir / "projects").exists(), "看板本机目录绝不可被建立")
+
+    def test_paused_project_does_not_start_jobs_on_new_ephemeral_worker(self):
+        """审查回归（P2）：全局暂停项目后新起临时 worker（含注册路径与预颁发 token 路径）启动前即落盘完整 sched.json，绝不抢跑任务。"""
+        from labmon import config as CF
+
+        CF.set_sched_ovr("pause", "proj-a", True, by="admin")
+        marker = self.tmp / "paused-should-not-run.txt"
+        proj_dir = self.tmp / "paused-proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        jfile = proj_dir / "jobs.txt"
+        jfile.write_text(f"j_paused | echo boom > {marker}  # gpus=0\n", encoding="utf-8")
+
+        # 1. 注册路径：register() 应返回含项目暂停的 init_put，EphemeralAgent 在拉起 worker 前写入 sched.json 并阻止抢跑
+        wdir = self.tmp / "paused-wdir"
+        wh = wdir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-paused-1",
+            token=self.alice_tok,
+            instance_id="inst-paused-1",
+            worker_dir=str(wdir),
+            worker_home=str(wh),
+            jobs_file=str(jfile),
+            root_dir=str(proj_dir),
+            python_bin=sys.executable,
+            worker_tick_s=0.3,
+            interval=1,
+            poll_timeout=1,
+        )
+        try:
+            reg = ag.register()
+            init_put = reg.get("init_put") or {}
+            self.assertIn("sched.json", init_put)
+            self.assertIn("proj-a", (init_put["sched.json"].get("pause") or {}))
+            ag.start_local_worker()
+            sf = wh / "hosts" / "colab-paused-1" / "sched.json"
+            self.assertTrue(sf.is_file())
+            sched_disk = json.loads(sf.read_text("utf-8"))
+            self.assertIn("proj-a", sched_disk.get("pause") or {})
+            # 等 worker 跑过数轮 tick，确认被暂停项目的任务绝不启动
+            time.sleep(1.5)
+            self.assertFalse(marker.exists(), "已暂停项目的任务绝不可在新临时 worker 上抢跑启动")
+        finally:
+            ag._shutdown(remote_stop=True, auth_failed=False)
+
+        # 2. 预颁发 --agent-token 路径（跳过 register）：run_ephemeral 在启动 worker 前先同步一次以拿到服务端最新 sched.json
+        st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-paused-2", "instance_id": "inst-paused-2",
+        }, token=self.alice_tok)
+        self.assertEqual(st2, 200, reg2)
+        wdir2 = self.tmp / "paused-wdir-2"
+        wh2 = wdir2 / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh2)
+        ag2 = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-paused-2",
+            token="",
+            agent_token=reg2["agent_token"],
+            instance_id="inst-paused-2",
+            worker_dir=str(wdir2),
+            worker_home=str(wh2),
+            jobs_file=str(jfile),
+            root_dir=str(proj_dir),
+            python_bin=sys.executable,
+            worker_tick_s=0.3,
+            interval=1,
+            poll_timeout=1,
+        )
+        # 触发远程停止以便 run_ephemeral 在首轮同步后快速退出，验证启动 worker 前已落盘含 pause 的 sched.json
+        saw_pause_before_start: list[bool] = []
+        orig_start = ag2.start_local_worker
+
+        def _spy_start():
+            sf2 = wh2 / "hosts" / "colab-paused-2" / "sched.json"
+            if sf2.is_file():
+                d2 = json.loads(sf2.read_text("utf-8"))
+                saw_pause_before_start.append("proj-a" in (d2.get("pause") or {}))
+            else:
+                saw_pause_before_start.append(False)
+            EP.request_stop("colab-paused-2", who="alice")
+            return orig_start()
+
+        with mock.patch.object(ag2, "start_local_worker", side_effect=_spy_start):
+            ag2.run_ephemeral()
+        self.assertEqual(saw_pause_before_start, [True], "预颁发令牌路径也必须在启动 worker 前落盘含全局暂停的 sched.json")
+        self.assertFalse(marker.exists(), "预颁发令牌路径下已暂停项目的任务绝不可抢跑启动")
+
+    def test_ended_ephemeral_worker_retains_done_summary_after_closing(self):
+        """审查回归（P2）：临时 Agent 上报终态 usage 并正常关闭后，ephemeral_ended[].done 仍完整保留最近跑完任务摘要。"""
+        now = time.time()
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a",
+            "host_id": "colab-done-1",
+            "instance_id": "inst-done-1",
+            "artifact_dir": "/content/drive/MyDrive/out-done",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok = reg["agent_token"]
+
+        # 1. 上报一条终态 usage 记录（含 GPU UUID、显存峰值、root/queue）以及一条 requeued 临时行（应忽略）
+        st_u, resp_u = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now),
+            "status": {
+                "t": int(now),
+                "info": {"gpus": [{"i": 0, "uuid": "GPU-DONE-0", "name": "L4", "used": 1.0, "total": 24.0}]},
+                "running": [], "waiting": [], "queues": [],
+            },
+            "usage": [
+                {
+                    "t0": int(now) - 180,
+                    "t1": int(now) - 60,
+                    "min": 2.0,
+                    "kind": "queue",
+                    "root": "/content/work",
+                    "queue": "jobs.txt",
+                    "project": "proj-a",
+                    "name": "train_final",
+                    "rc": "0",
+                    "gpus": ["GPU-DONE-0"],
+                    "vram_peak": 12.4,
+                    "ram_peak": 8.1,
+                    "gpu_util": 91.5,
+                    "requeued": False,
+                },
+                {
+                    "t0": int(now) - 240,
+                    "t1": int(now) - 200,
+                    "min": 0.7,
+                    "kind": "queue",
+                    "root": "/content/work",
+                    "queue": "jobs.txt",
+                    "project": "proj-a",
+                    "name": "train_requeued",
+                    "rc": None,
+                    "gpus": ["GPU-DONE-0"],
+                    "requeued": True,
+                },
+            ],
+        }, token=tok)
+        self.assertEqual(st_u, 200, resp_u)
+
+        # 2. 正常关闭释放（会清空 AG.clear_host 并进入 ephemeral_ended）
+        st_c, resp_c = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now) + 5,
+            "ephemeral_meta": {"closing": True, "released": True, "release_reason": "队列任务已全部完成，自动释放"},
+        }, token=tok)
+        self.assertEqual(st_c, 200, resp_c)
+
+        # 3. 核对 overview_hosts 输出的 ephemeral_ended[].done 仍完整保留 train_final 且不含 requeued 行
+        live, ended = EP.overview_hosts([{"id": "proj-a", "title": "A"}], {}, {}, now + 10)
+        self.assertFalse(any(h.get("id") == "colab-done-1" for h in live))
+        me_ended = next((e for e in ended if e.get("id") == "colab-done-1"), None)
+        self.assertIsNotNone(me_ended, f"应进入 ephemeral_ended，实际 ended={ended}")
+        done_rows = me_ended.get("done") or []
+        self.assertEqual([d["name"] for d in done_rows], ["train_final"])
+        d0 = done_rows[0]
+        self.assertEqual(d0["project"], "proj-a")
+        self.assertEqual(d0["rc"], "0")
+        self.assertEqual(d0["root"], "/content/work")
+        self.assertEqual(d0["queue"], "jobs.txt")
+        self.assertEqual(d0["artifact_dir"], "/content/drive/MyDrive/out-done")
+        self.assertAlmostEqual(float(d0["min"]), 2.0, places=1)
+        self.assertEqual(d0["gpus"], ["GPU-DONE-0"])
+        saved_rec = json.loads(EP._file("colab-done-1").read_text("utf-8"))
+        self.assertEqual(saved_rec["jobs"][0]["vram_peak"], 12.4)
+
 
 if __name__ == "__main__":
     unittest.main()
