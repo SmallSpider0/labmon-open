@@ -165,12 +165,12 @@ def cmd_host(argv: list[str]) -> int:
         r = _call("GET", path)
         if isinstance(r, int):
             return r
-        if r.get("missing"):
-            print(f"[labmon] 没有用户级主机清单 {r['missing']}")
-            return 1
         pools_list = r.get("pools") or []
         hosts_list = r.get("hosts") or []
         eph_list = r.get("ephemeral_hosts") or []
+        if r.get("missing") and not eph_list:
+            print(f"[labmon] 没有用户级主机清单 {r['missing']}")
+            return 1
         cs = r.get("compute_scope") if a.project else None
         if isinstance(cs, dict):
             mode_s = "指定范围" if cs.get("restricted") else "不限"

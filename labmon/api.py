@@ -115,10 +115,17 @@ def _host_state_text(raw: dict, se: dict | None) -> str:
         return f"已归还 {raw['returned']}"
     if not isinstance(se, dict):
         return "在用"
+    op_label = str(se.get("op_label") or "").strip()
+    op_kind = str(se.get("op_kind") or "").strip()
+    h_state = (se.get("health") or {}).get("state") if isinstance(se.get("health"), dict) else None
+    if op_label:
+        return op_label if op_label.endswith("中") else f"{op_label}中"
+    if op_kind:
+        return f"{op_kind}中"
+    if h_state == "renew":
+        return "续租中"
     if se.get("error"):
         return "离线"
-    if se.get("op"):
-        return "操作中"
     if not worker_on(se):
         return "worker 未运行"
     st = se.get("status") if isinstance(se.get("status"), dict) else {}
@@ -140,16 +147,43 @@ def _ephemeral_state_text(e: dict) -> str:
     return "在线"
 
 
+def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | None = None) -> list[dict]:
+    """将当前用户可见的在线临时实例快照转为 GET /api/hosts 的 ephemeral_hosts 列表（不依赖 hosts.toml）。"""
+    eph_out: list[dict] = []
+    for e in U.visible_ephemeral(who, snap_raw, project=project):
+        ec = caps_of_entry(e)
+        ert = host_runtime(e)
+        e_info = (e.get("status") or {}).get("info") if isinstance(e.get("status"), dict) else None
+        e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
+        eph_out.append({
+            "id": str(e["id"]),
+            "label": e.get("label") or str(e["id"]),
+            "project": e.get("project"),
+            "spec": e.get("spec") or "",
+            "accel": e.get("accel") or "",
+            "phase": e.get("phase"),
+            "ttl_end": e.get("ttl_end"),
+            "cu_rate": e.get("cu_rate"),
+            "caps": e["caps"] if isinstance(e.get("caps"), dict) else caps_to_dict(ec),
+            "tags": list(e["tags"]) if isinstance(e.get("tags"), list) else host_tags(ec, runtime=ert),
+            "state_text": _ephemeral_state_text(e),
+            "gpus_text": _gpus_summary(e_gpus, info=e_info, spec=e.get("spec"), accel=e.get("accel")),
+        })
+    return eph_out
+
+
 def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
     传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
     管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
     worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
-    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral 列出当前用户可见的在线临时实例（#690 U9 / S4）。
+    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）。
     同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
+    snap_raw = snapshot() or {}
+    eph_out = _ephemeral_host_rows(who, snap_raw, project=project)
     hf = hosts_file()
     if not hf.exists():
-        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": []}
+        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out}
         if project:
             res["project"] = project
             res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
@@ -167,7 +201,6 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
     scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
     if scope is not None:
         act = [h for h in act if str(h.get("id")) in scope["hosts"]]
-    snap_raw = snapshot() or {}
     snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     from . import exthost as EH
     out = []
@@ -284,27 +317,6 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         }
 
     p_out = [_pool_row(p) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
-
-    eph_out = []
-    for e in U.visible_ephemeral(who, snap_raw, project=project):
-        ec = caps_of_entry(e)
-        ert = host_runtime(e)
-        e_info = (e.get("status") or {}).get("info") if isinstance(e.get("status"), dict) else None
-        e_gpus = e_info.get("gpus") if isinstance(e_info, dict) else None
-        eph_out.append({
-            "id": str(e["id"]),
-            "label": e.get("label") or str(e["id"]),
-            "project": e.get("project"),
-            "spec": e.get("spec") or "",
-            "accel": e.get("accel") or "",
-            "phase": e.get("phase"),
-            "ttl_end": e.get("ttl_end"),
-            "cu_rate": e.get("cu_rate"),
-            "caps": e["caps"] if isinstance(e.get("caps"), dict) else caps_to_dict(ec),
-            "tags": list(e["tags"]) if isinstance(e.get("tags"), list) else host_tags(ec, runtime=ert),
-            "state_text": _ephemeral_state_text(e),
-            "gpus_text": _gpus_summary(e_gpus, info=e_info, spec=e.get("spec"), accel=e.get("accel")),
-        })
 
     res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out}
     if scope is not None:

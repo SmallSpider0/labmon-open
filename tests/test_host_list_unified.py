@@ -381,6 +381,59 @@ worker_home = "/data/labmon/labmon"
         self.assertIsNone(U.check_host_feature("colab-l4-boss", "queue", who=self.bob))
         self.assertIsNone(U.check_host_feature("colab-t4-bob", "queue", who=self.boss))
 
+    def test_missing_hosts_toml_still_lists_online_ephemeral_hosts(self):
+        """回归测试：尚未创建 hosts.toml（纯 Colab 部署）时，api.hosts 与 labmon host list 仍返回并渲染在线临时实例。"""
+        self.hf.unlink()
+        r_admin = A.hosts(who=self.boss)
+        self.assertIsNotNone(r_admin["missing"])
+        self.assertEqual(r_admin["hosts"], [])
+        self.assertEqual([e["id"] for e in r_admin["ephemeral_hosts"]], ["colab-l4-boss"])
+
+        buf = io.StringIO()
+        with mock.patch.object(CLI, "_call", return_value=r_admin), contextlib.redirect_stdout(buf):
+            rc = CLI.cmd_host(["list"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("colab-l4-boss", out)
+        self.assertIn("1×L4", out)
+        self.assertNotIn("没有用户级主机清单", out)
+
+        # 若既无 hosts.toml 也无可见在线临时实例，仍按原约定返回 1
+        r_empty = A.hosts(who=self.boss, project="proj-b")
+        self.assertEqual(r_empty["ephemeral_hosts"], [])
+        buf2 = io.StringIO()
+        with mock.patch.object(CLI, "_call", return_value=r_empty), contextlib.redirect_stdout(buf2):
+            rc2 = CLI.cmd_host(["list"])
+        self.assertEqual(rc2, 1)
+        self.assertIn("没有用户级主机清单", buf2.getvalue())
+
+    def test_platform_op_state_precedes_expected_ssh_error(self):
+        """回归测试：主机经真实 overview.health() 标为续租中（含预期 SSH error）时，host list 优先展示「续租中」而非「离线」。"""
+        sd = ST.state_dir()
+        snap = ST.load_json(sd / "snapshot.json", {})
+        # 找到 srv-self 模拟正在续租且出现预期 SSH 中断，经过真实 overview.health() 写入 op_kind / op_label / health.state
+        target = next(e for e in snap["hosts"] if e["id"] == "srv-self")
+        target["error"] = "ssh 连接被重置"
+        cfg_map = {str(h["id"]): h for h in CF.all_hosts()}
+        with mock.patch("labmon.fleetops.busy_ops", return_value={"srv-self": {"kind": "renew", "label": "续租"}}):
+            O.health(snap["hosts"], cfg_map, self.now, sd, fleet_ids=set())
+        self.assertEqual(target.get("op_kind"), "renew")
+        self.assertEqual(target.get("op_label"), "续租")
+        self.assertEqual((target.get("health") or {}).get("state"), "renew")
+        ST.save_json(sd / "snapshot.json", snap)
+
+        r_admin = A.hosts(who=self.boss)
+        srv_row = next(h for h in r_admin["hosts"] if h["id"] == "srv-self")
+        self.assertEqual(srv_row["state_text"], "续租中")
+
+        buf = io.StringIO()
+        with mock.patch.object(CLI, "_call", return_value=r_admin), contextlib.redirect_stdout(buf):
+            rc = CLI.cmd_host(["list"])
+        self.assertEqual(rc, 0)
+        srv_line = next(ln for ln in buf.getvalue().splitlines() if ln.strip().startswith("srv-self"))
+        self.assertIn("续租中", srv_line)
+        self.assertNotIn("离线", srv_line)
+
 
 class SkillRewriteConsistencyTest(unittest.TestCase):
     """校验 skills/lab-experiments/ 通盘换血后的一致性与 S6 称呼统一。"""
