@@ -1221,5 +1221,22 @@ module.exports = function register(ctx) {
     fire(C, "click", fakeInput);
     jumped = run(C, "globalThis.__j789 > 0");
     ok(!jumped, "在项目融合卡权重输入框点击不得误触 .prow[data-go] 跳页");
+
+    // 8. 唯一实现 hostGpuBlock 紧凑/卡片口径一致：MPS 与外部未归因显存/外部占卡共用同一悬停文案与标签
+    const gUnacct = clone(S.hosts[0]);
+    gUnacct.status.info.gpus = [{i: 0, uuid: "GPU-789", name: "RTX 4090", used: 12288, total: 24576, util: 35, unacct_mb: 2048, unacct_why: "桌面占用"}];
+    gUnacct.status.room = {unacct: ["GPU-789"]};
+    C.__g789 = gUnacct;
+    const [cardG, compG] = run(C, "[hostGpuBlock(__g789, __g789.status.info.gpus), hostGpuBlock(__g789, __g789.status.info.gpus, {compact: true})]");
+    const tipOf = html => (html.match(/data-tip="([^"]*)"/) || [])[1] || "";
+    ok(tipOf(cardG) && tipOf(cardG) === tipOf(compG), "hostGpuBlock 卡片态与紧凑态逐卡悬停文案必须完全一致");
+    has(compG, '<span class="badge b-warn">外部占卡</span>', "紧凑态须复用唯一外部占卡徽标");
+    const gMps = clone(S.hosts[0]);
+    gMps.status.info.gpus = [{i: 0, name: "Apple M3 Max", backend: "mps", used: 4096, total: 36864, util: 0}];
+    C.__g789m = gMps;
+    const [cardM, compM] = run(C, "[hostGpuBlock(__g789m, __g789m.status.info.gpus), hostGpuBlock(__g789m, __g789m.status.info.gpus, {compact: true})]");
+    ok(tipOf(cardM) && tipOf(cardM) === tipOf(compM), "MPS 主机在卡片态与紧凑态悬停文案必须完全一致");
+    has(compM, "MPS 1卡", "MPS 紧凑态须显示 MPS 卡数");
+    has(compM, "统一内存", "MPS 紧凑态须显示统一内存文案");
   });
 };

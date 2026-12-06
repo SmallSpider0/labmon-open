@@ -536,5 +536,22 @@ module.exports = function register(ctx) {
     has(el(M, "view").innerHTML, "收起为精简 4 台");
     clickOn(M, "[data-hact]", {hact: "hosts-more"});
     ok([...el(M, "view").innerHTML.matchAll(/class="hrow[^"]*" data-hid="([^"]+)"/g)].length === 4, "再次点击应收回精简 4 台");
+
+    // 4. 回归：同时临期且有其他异常告警（如不可回收内存 ≥ 90%）的主机须保留 3 分，不被前面 4 台仅临期主机（2 分）挤出前 4
+    const hDueOnly = idx => mk(`h-due-${idx}`, `仅临期${idx}`, h => { h.lease_end = NOW + 3 * 3600; });
+    const hDueAndOom = mk("h-due-oom", "临期且内存爆", h => {
+      h.lease_end = NOW + 3 * 3600;
+      h.status.info.mem = {used: 120, anon: 118, limit: 128};
+    });
+    const hIdleExtra = mk("h-idle-extra", "空闲补充");
+    M.__hMix = [hDueOnly(1), hDueOnly(2), hDueOnly(3), hDueOnly(4), hDueAndOom, hIdleExtra];
+    const mixRes = run(M, `({
+      scOom: hostPriorityScore(__hMix[4], D.generated),
+      scDue: hostPriorityScore(__hMix[0], D.generated),
+      picked: pickMobileHosts(__hMix, D.generated, 4).map(h => h.id),
+    })`);
+    ok(mixRes.scOom === 3 && mixRes.scDue === 2, `临期+内存异常应为 3 分、仅临期应为 2 分，实际 ${JSON.stringify(mixRes)}`);
+    ok(mixRes.picked[0] === "h-due-oom" && mixRes.picked.length === 4,
+      "同时临期且有其他异常的主机须排在仅临期主机之前，不得被挤出前 4：" + JSON.stringify(mixRes.picked));
   });
 };

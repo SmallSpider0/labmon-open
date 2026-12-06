@@ -140,9 +140,15 @@ const projName = (id, {always = false, plain = false} = {}) => {
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
-// 统一主机卡的紧凑 GPU 核心行（#415、#690 U3a）：卡数 + 显存已用/总量 + 利用率 + 4px 极细水平显存微条（悬停保留每卡明细与近 10 分钟利用率）
-function hostGpuBlock(h, gs) {
-  if (!gs.length) return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
+// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、外部占卡判定与逐卡悬停文案
+function hostGpuBlock(h, gs, {compact = false, isEph = false} = {}) {
+  if (!gs.length) {
+    if (compact) {
+      const specTxt = isEph && (h.spec || h.accel) ? `<b>${esc(ephemeralSpec(h))}</b>` : "无 GPU（仅 CPU）";
+      return `<span class="hrow-gpu sm mut">${specTxt}</span>`;
+    }
+    return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
+  }
   const allMps = gs.every(g => g.backend === "mps");
   const cardTips = gs.map(g => {
     const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
@@ -156,15 +162,38 @@ function hostGpuBlock(h, gs) {
   const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
   const gpuTip = [allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
-  const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs"});
+  const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
   const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
+  const vrHtml = vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—";
+  if (compact) {
+    const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : `${gs.length}卡`;
+    const utilHtml = allMps ? `<span class="mut">统一内存</span>` : `<span class="num">${hU.big}</span>`;
+    return `<span class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span>${vbar}${utilHtml}${extTag}</span>`;
+  }
   const left = allMps
-    ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span></span>`
-    : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span>${extTag}</span>`;
+    ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span></span>`
+    : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span>${extTag}</span>`;
   const right = allMps
     ? `<span class="hc-gr mut">统一内存</span>`
     : `<span class="hc-gr num"><span class="mut">利用</span> <b>${hU.big}</b></span>`;
   return `<div class="hc-gpu" ${tip(gpuTip)}><div class="hc-gt">${left}${right}</div>${vbar}</div>`;
+}
+// 主机卡与总览紧凑行共用的状态备注、运行/等待汇总、租期尾签与离线提示（唯一生成，避免双份漂移）
+function hostRowCommon(h, now, st, isEph, noteCls) {
+  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
+  const ephHo = isEph ? ephemeralHandover(h, now) : null;
+  const jobSum = runN || waitN
+    ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
+    : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
+  const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
+  const metaTail = [exHtml, rtHtml, rnChip].filter(Boolean).join(" ");
+  const stNote = st.detail && st.detail !== st.label && (st.code === "prep" || st.code === "draining" || st.code === "down")
+    ? `<span class="sm mut ${noteCls}">${esc(st.detail)}</span>` : "";
+  const opL = hostOpLabel(h);
+  const offInner = h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>`
+    : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>`
+    : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`;
+  return {jobSum, metaTail, stNote, offInner};
 }
 // 唯一主机卡组件（#690 U3a、#775）：总览主机墙（mode="wall"）、统一主机页（mode="hosts"）、独立主机页（mode="custom"）、主机页顶部（mode="page"）与「我的 Colab」（mode="colab"）共用；
 // 点击区（.hc-main）与独立操作区（.hc-acts）物理分离为兄弟节点，停止实例/关机/还卡/停止 worker 绝不放入 data-drw/data-go 点击区内
@@ -180,16 +209,7 @@ function hostCard(h, opts = {}) {
   const cpuSpan = info ? `<span class="hc-rv num"><b>CPU</b> ${info.cpu_used != null ? g1(info.cpu_used) : "—"}/${cpuTot ? g1(cpuTot) : "—"}${cpuThr ? ` ${cpuThr}` : ""}</span>` : "";
   const memSpan = info ? `<span class="hc-rv num"><b>内存</b> ${m ? `<span style="${m.limit && m.used / m.limit >= 0.9 ? "color:var(--bad)" : ""}">${g1(m.used)}/${g1(m.limit)}G</span>` : "—"}</span>` : "";
   const diskSpan = dl ? `<span class="hc-rv hc-disk"><b>盘</b> ${dl.html}</span>` : "";
-  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const ephHo = isEph ? ephemeralHandover(h, now) : null;
-  const jobSum = runN || waitN
-    ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
-    : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
-  const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
-  const metaTail = [exHtml, rtHtml, rnChip].filter(Boolean).join(" ");
-  const stNote = st.detail && st.detail !== st.label && (st.code === "prep" || st.code === "draining" || st.code === "down")
-    ? `<span class="sm mut hc-stnote">${esc(st.detail)}</span>` : "";
-  const opL = hostOpLabel(h);
+  const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hc-stnote");
   let customExtra = "";
   if (isCustom && isLoc) {
     const meta = opts.meta || null;
@@ -236,7 +256,7 @@ function hostCard(h, opts = {}) {
       ? `<div class="hc-proj sm mut">项目：${visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)}${h.spec || h.accel ? ` · ${esc(ephemeralSpec(h))}` : ""}</div>` : "";
     body = `${projLine}${hostGpuBlock(h, gs)}<div class="hc-res">${cpuSpan}${memSpan}${diskSpan}</div>${customExtra}`;
   } else {
-    body = `<div class="hc-off-msg sm">${h.error && opL ? `<span class="mut" ${tip(hostOpTip(h))}>${esc(opL)}，完成后自动恢复</span>` : h.error ? `<span style="color:var(--bad)">${esc(h.error)}</span>` : `<span class="mut">${h.lan_off ? "不在内网，暂停采集" : "等待首次采集"}</span>`}</div>${customExtra}`;
+    body = `<div class="hc-off-msg sm">${offInner}</div>${customExtra}`;
   }
   // 独立操作区（严格在 .hc-main 点击区之外，防误触）
   const safeActs = [], dangerActs = [];
@@ -334,9 +354,11 @@ function homeTlOpen() {
 function hostPriorityScore(h, now) {
   const st = hostState(h, now);
   if (!h.worker_up || h.worker_slow || h.error || h.status_error || st.code === "down") return 4;
-  const ex = expiryOf(h, now), due = !!(leaseSoon(h.lease_end) || h.renew?.state === "ready" || ex?.soon);
-  if (forUser(alertsOf(h)).length > 0 && !due) return 3;
-  if (due) return 2;
+  const rawAl = alertsOf(h);
+  // 区分到期类告警（kind === "lease"）与其他异常告警，避免同时临期+异常的主机被降级到仅临期档
+  if (forUser(rawAl.filter(a => a.kind !== "lease")).length > 0) return 3;
+  const ex = expiryOf(h, now);
+  if (leaseSoon(h.lease_end) || h.renew?.state === "ready" || ex?.soon || forUser(rawAl).length > 0) return 2;
   if (jobsOf(h).length > 0 || (h.status?.waiting || []).length > 0) return 1;
   return 0;
 }
@@ -347,55 +369,18 @@ function pickMobileHosts(hosts, now, limit = HOME_MOBILE_HOST_LIMIT) {
     .slice(0, limit)
     .map(x => x.h);
 }
-// 总览默认高密度紧凑主机条（#789）：复用唯一状态原语 hostState/hostTags/expiryHtml/renewChip/diskLine/thrTag/segBar，点击主区就地打开统一主机抽屉
+// 总览默认高密度紧凑主机条（#789）：复用唯一 hostGpuBlock({compact:true}) 与 hostRowCommon/hostState/hostTags/diskLine/thrTag，点击主区就地打开统一主机抽屉
 function hostCompactRow(h, opts = {}) {
   const now = D.generated || Date.now() / 1000;
   const c = hostCaps(h), isEph = c.source === "ephemeral";
   const info = h.status?.info, gs = info?.gpus || [];
   const st = hostState(h, now), tagsHtml = hostTags(h, {now});
-  const stNote = st.detail && st.detail !== st.label && (st.code === "prep" || st.code === "draining" || st.code === "down")
-    ? `<span class="sm mut hrow-stnote">${esc(st.detail)}</span>` : "";
-  const opL = hostOpLabel(h);
-  let gpuHtml = "";
-  if (info) {
-    if (!gs.length) {
-      const specTxt = isEph && (h.spec || h.accel) ? `<b>${esc(ephemeralSpec(h))}</b>` : "无 GPU（仅 CPU）";
-      gpuHtml = `<span class="hrow-gpu sm mut">${specTxt}</span>`;
-    } else {
-      const allMps = gs.every(g => g.backend === "mps");
-      const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0), vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
-      const vPct = vTot ? 100 * vUsed / vTot : 0;
-      const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
-      const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
-      const cardTips = gs.map(g => {
-        const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
-        const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
-          : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
-          : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
-        return `GPU ${g.i}${g.name ? " " + g.name : ""}：显存 ${mb2g(g.used)}/${mb2g(g.total)} GiB（${pct(g.used, g.total)}%），${isMps ? "MPS 逻辑卡" : U.tip}${utip}`;
-      });
-      const gpuTip = [allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
-      const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: "bar xs hrow-bar"});
-      const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
-      const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : `${gs.length}卡`;
-      const utilHtml = allMps ? `<span class="mut">统一内存</span>` : `<span class="num">${hU.big}</span>`;
-      gpuHtml = `<span class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—"}</span>${vbar}${utilHtml}${extTag}</span>`;
-    }
-  } else {
-    const offMsg = h.error && opL ? `${opL}，完成后自动恢复` : h.error ? h.error : h.lan_off ? "不在内网，暂停采集" : "等待首次采集";
-    gpuHtml = `<span class="hrow-gpu sm ${h.error && !opL ? "hrow-err" : "mut"}">${esc(offMsg)}</span>`;
-  }
+  const {jobSum, metaTail, stNote, offInner} = hostRowCommon(h, now, st, isEph, "hrow-stnote");
+  const gpuHtml = info ? hostGpuBlock(h, gs, {compact: true, isEph}) : `<span class="hrow-gpu sm">${offInner}</span>`;
   const thrHtml = !isEph ? thrTag(h) : "";
   const ephDl = isEph ? diskLine(h, {shared: null, compact: true}) : null;
   const ephDiskHtml = ephDl ? `<span class="sm hrow-disk" ${tip(ephDl.tip)}>${ephDl.html}</span>` : "";
   const extraMid = [thrHtml, ephDiskHtml].filter(Boolean).join(" ");
-  const runN = jobsOf(h).length, waitN = (h.status?.waiting || []).length;
-  const ephHo = isEph ? ephemeralHandover(h, now) : null;
-  const jobSum = runN || waitN
-    ? `<span class="hc-jobs">${runN ? `<b class="hc-run">${runN}运</b>` : ""}${runN && waitN ? `<span class="mut">·</span>` : ""}${waitN ? `<span class="hc-wait">${waitN}等</span>` : ""}</span>`
-    : ephHo ? `<span class="hc-jobs mut" ${tip(ephHo.text)}>待交棒</span>` : "";
-  const exHtml = expiryHtml(h, now), rtHtml = isEph ? ephemeralRateHtml(h) : "", rnChip = !isEph ? renewChip(h) : "";
-  const metaTail = [exHtml, rtHtml, rnChip].filter(Boolean).join(" ");
   const sel = opts.curDrw?.k === "host" && opts.curDrw.id === h.id ? " sel" : "";
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
