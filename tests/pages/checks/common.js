@@ -847,5 +847,17 @@ module.exports = function register(ctx) {
     has(bSelf, "b-warn"); has(bSelf, "借给 boss · 跑完就还");
     const fcMatch = ovSrc.match(/function fleetCard\(x\) \{[\s\S]*?\n\}/);
     ok(!!fcMatch && fcMatch[0].includes("hostTags(") && !fcMatch[0].includes("过了约定时间"), "fleetCard 必须调用唯一 hostTags() 生成借用徽标，严禁内联第二套借用判定逻辑");
+
+    // 9. 租期与到期唯一格式化（#723 Codex P1）：leaseLeft/leaseSoon/leaseRem/leaseText/leaseHtml 收口在 common.js，expiryOf/expiryHtml 复用它们且无第二套配色逻辑
+    const expMatch = ovSrc.match(/function expiryOf\(h, now\) \{[\s\S]*?\n\}/);
+    const expHMatch = ovSrc.match(/function expiryHtml\(h, now,[\s\S]*?\n\}/);
+    ok(!!expMatch && expMatch[0].includes("leaseHtml(") && expMatch[0].includes("leaseRem(") && !expMatch[0].includes("color:var(--bad)"),
+      "expiryOf 必须复用唯一 leaseHtml/leaseRem，不得保留第二套租期配色实现");
+    ok(!!expHMatch && expHMatch[0].includes("leaseHtml(") && !expHMatch[0].includes("color:var(--bad)"),
+      "expiryHtml 必须复用唯一 leaseHtml，不得保留第二套租期配色实现");
+    ok(run(C, `expiryOf({id: "x", lease_end: ${nowT + 3600}}, ${nowT}).html === leaseHtml(${nowT + 3600}, "租期", {now: ${nowT}})`),
+      "普通租期 expiryOf().html 必须与 leaseHtml() 字节一致");
+    ok(run(C, `expiryOf({id: "x", lease_end: ${nowT - 60}}, ${nowT}).html === leaseHtml(${nowT - 60}, "租期", {now: ${nowT}})`),
+      "已过租期 expiryOf().html 必须与 leaseHtml() 字节一致");
   });
 };

@@ -1020,16 +1020,25 @@ function ephemeralUptime(h, now) {
     rem,
   };
 }
-// 统一到期原语（#690 U3a）：租期、外平台、借用约定与临时实例 24h 上限一处计算与渲染，时间线只画一种到期线
+// 租期与到期剩余时间格式化唯一实现（#690 U3a / #723，原 core.js 上移至 common.js 供工作台、平台页、项目页与 expiryOf 共用）：
+// leaseLeft 剩余秒数；leaseSoon 默认一天内到期或已过（支持自定义 soonS）；leaseRem 纯文字「剩 X」/「已过」；
+// leaseText 主机的「租期剩 X」（没登记租期给空）；leaseHtml 带配色的唯一出口：数字加粗，leaseSoon 标红（可配 warnS 分黄红），pre 为前缀
+const _leaseNow = now => now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
+const leaseLeft = (end, now) => end - _leaseNow(now);
+const leaseSoon = (end, now, soonS) => !!end && (soonS != null ? leaseLeft(end, now) < soonS : leaseLeft(end, now) < 86400);
+const leaseRem = (end, now) => leaseLeft(end, now) > 0 ? `剩 ${dur(leaseLeft(end, now))}` : "已过";
+const leaseText = (h, now) => !h?.lease_end ? "" : "租期" + leaseRem(h.lease_end, now);
+const leaseHtml = (end, pre = "", {now, soonS, warnS = 0} = {}) => { const rem = leaseLeft(end, now); return rem > 0 ? `${esc(pre)}剩 <b style="${leaseSoon(end, now, soonS) ? (warnS && rem > warnS ? "color:var(--warn)" : "color:var(--bad)") : ""}">${esc(dur(rem))}</b>` : `<b style="color:var(--bad)">${esc(pre)}已过</b>`; };
+// 统一到期原语（#690 U3a）：租期、外平台、借用约定与临时实例 24h 上限一处计算并复用唯一 leaseLeft/leaseSoon/leaseRem/leaseHtml，时间线只画一种到期线
 function expiryOf(h, now) {
   if (!h || typeof h !== "object") return null;
   const c = hostCaps(h);
-  const ref = now != null ? Number(now) : (typeof D !== "undefined" && D?.generated != null ? Number(D.generated) : Date.now() / 1000);
-  let t = null, kind = "", kindLabel = "", pre = "", act = "", soonS = 86400, extraTip = "";
+  const ref = _leaseNow(now);
+  let t = null, kind = "", kindLabel = "", pre = "", act = "", soonS, warnS = 0, extraTip = "";
   if (c.lifetime === "ttl" || c.source === "ephemeral") {
     const ttl = ephemeralTtlEnd(h);
     if (ttl != null) {
-      t = ttl; kind = "ttl"; kindLabel = `${EPHEMERAL_MAX_H}h 上限`; pre = `${EPHEMERAL_MAX_H}h `; act = "保存产物"; soonS = 4 * 3600;
+      t = ttl; kind = "ttl"; kindLabel = `${EPHEMERAL_MAX_H}h 上限`; pre = `${EPHEMERAL_MAX_H}h `; act = "保存产物"; soonS = 4 * 3600; warnS = 3600;
       extraTip = `\n临时实例最长连续运行参考 ${EPHEMERAL_MAX_H}h，请提前确认重要产物已同步云盘，临近上限勿再开长任务`;
     }
   } else {
@@ -1050,19 +1059,17 @@ function expiryOf(h, now) {
     }
   }
   if (t == null || !Number.isFinite(t)) return null;
-  const rem = t - ref, overdue = rem <= 0, soon = rem < soonS;
-  const text = overdue ? `${pre}已过` : `${pre}剩 ${dur(rem)}`;
-  const html = overdue
-    ? `<b style="color:var(--bad)">${esc(pre)}已过</b>`
-    : `${esc(pre)}剩 <b style="${soon ? (kind === "ttl" && rem > 3600 ? "color:var(--warn)" : "color:var(--bad)") : ""}">${esc(dur(rem))}</b>`;
-  const remStr = overdue ? "（已过）" : `（剩 ${dur(rem)}）`;
-  const tipStr = `${hostShort(h)} ${kindLabel}：${ts(t)}${remStr}${extraTip}`;
-  return {t, kind, kindLabel, pre, rem, soon, overdue, act, text, html, tip: tipStr};
+  const rem = leaseLeft(t, ref), overdue = rem <= 0, soon = leaseSoon(t, ref, soonS);
+  const remTxt = leaseRem(t, ref);
+  const text = pre + remTxt;
+  const html = leaseHtml(t, pre, {now: ref, soonS, warnS});
+  const tipStr = `${hostShort(h)} ${kindLabel}：${ts(t)}（${remTxt}）${extraTip}`;
+  return {t, kind, kindLabel, pre, rem, soon, soonS, warnS, overdue, act, text, html, tip: tipStr};
 }
 function expiryHtml(h, now, {pre = true} = {}) {
   const ex = expiryOf(h, now);
   if (!ex) return "";
-  const inner = pre ? ex.html : (ex.overdue ? `<b style="color:var(--bad)">已过</b>` : `剩 <b style="${ex.soon ? (ex.kind === "ttl" && ex.rem > 3600 ? "color:var(--warn)" : "color:var(--bad)") : ""}">${esc(dur(ex.rem))}</b>`);
+  const inner = pre ? ex.html : leaseHtml(ex.t, "", {now: _leaseNow(now), soonS: ex.soonS, warnS: ex.warnS});
   return `<span class="nw" data-expiry-kind="${esc(ex.kind)}" ${tip(ex.tip)}>${inner}</span>`;
 }
 function expiryLine(h, y, hh, c, now) {

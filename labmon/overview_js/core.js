@@ -201,13 +201,7 @@ function thrTag(h, cls = "sm") {
 
 // worker 没在写状态时的短词（#599）：进程在、只是这一轮慢（overview.worker_slow）写「worker 慢」，其余「worker 不在」
 const wkDownWord = h => h?.worker_slow ? "worker 慢" : "worker 不在";
-// 租期（都按页面上的“现在” D.generated 算，页面上别处不再自己算剩余）：leaseLeft 剩余秒数；leaseSoon 一天内到期或已过（告警、标红、组内提醒条都按它）；
-// leaseRem 纯文字「剩 X」/「已过」；leaseText 主机的「租期剩 X」（没登记租期给空）；leaseHtml 带配色的唯一出口：数字加粗，leaseSoon 标红，pre 为前缀（如“租期”）
-const leaseLeft = end => end - D.generated;
-const leaseSoon = end => !!end && leaseLeft(end) < 86400;
-const leaseRem = end => leaseLeft(end) > 0 ? `剩 ${dur(leaseLeft(end))}` : "已过";
-const leaseText = h => !h.lease_end ? "" : "租期" + leaseRem(h.lease_end);
-const leaseHtml = (end, pre = "") => leaseLeft(end) > 0 ? `${pre}剩 <b style="${leaseSoon(end) ? "color:var(--bad)" : ""}">${dur(leaseLeft(end))}</b>` : `<b style="color:var(--bad)">${pre}已过</b>`;
+// 租期格式化唯一实现已上移至 common.js（leaseLeft / leaseSoon / leaseRem / leaseText / leaseHtml），与 expiryOf / expiryHtml 共用（#690 U3a / #723）
 function hostDot(h) {
   const st = hostState(h, D?.generated);
   if (isEphemeralHost(h)) return st.dot;

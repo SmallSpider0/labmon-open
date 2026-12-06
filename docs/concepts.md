@@ -175,7 +175,7 @@
 | 166 | 进程跑的是哪个脚本、相对路径按工作目录还原；ka.sh 管的保活；借用前逐个核对 | `worker.pure.script_arg`（worker 的 `script_of`、`ka_owned` 与看板 `fleet._abs_script` 共用）；worker 的 `ka_owned`；`labmon/ka.sh` 的 `ka_procs`（`ka_owned`、`tests/test_ka.py`）；探针 `fleet_probe.sh` 的 `script_abs`；借用核对 `fleet_guard.sh` 的 `kacheck`（`ka.sh running`、`running_groups strict`），结果的话 `borrow._ka_miss` |
 | 167 | 固定配色 | `config.pick_color` |
 | 168 | 页面渲染；往页面里填一块数据；HTTP 外链带哈希静态资源表 | `collect.render_page`（默认 `_inline_js` 单文件内联；传 `asset_prefix` 时拆外链静态 JS/CSS）、`collect.static_assets`（按 `file_sig` 缓存内存白名单与预压缩 gzip）、`collect.write_page`；`collect.fill` |
-| 169 | 页面上的租期文字 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（overview_js/core.js） |
+| 169 | 页面上的租期文字与剩余时间格式化 | `leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，与第 214 条 `expiryOf`/`expiryHtml` 共用唯一格式化与配色实现） |
 | 170 | 悬停提示 | common.js 的 `TIP`、`placeTip`（竖向范围 `viewBand`）、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind` |
 | 171 | 工作台的导航与手机端可编辑底栏 | `navModel`、`tabbarCatalog`、`tabbarSlots`、`tabbarEditAct`、`projPop`（overview_js/core.js），`side`、`tabbar`、`morePanel` 只管画（侧栏分组为「接入与管理」：接入主机 / 平台服务器 / Colab 额度，管理员含人员与账号）；独立主机并入统一主机列表，不再设独立主机专页；Colab 子页、页内选项卡与统一就地详情抽屉 `standaloneHosts`、`standaloneMetaNeed`、`standaloneFeedback`、`colabTab`、`fleetTabs`、`hostDrawer`（overview_js/fleet.js） |
 | 172 | 换地址、浏览器历史与抽屉底页叠加 | `nav`、`route`、`parsePage`、`parseDrw`、`pageHref`、`baseRoute`、`BG`、`closeDrw`（overview_js/core.js），`canOpenDrawer`、`drawer`（overview_js/app.js），链接、抽屉与行的点击都经 `nav`（抽屉就地叠加当前底页、直达无底页回退默认底页、`history.state.bg` 还原前进/后退）；例外是换人后抽屉跟到新的那台 `srvMoved`（overview_js/fleet.js，`history.replaceState`） |
@@ -584,7 +584,7 @@
 168. **页面渲染；往页面里填一块数据**：页面渲染（模板 + `/*__JS:<相对路径>__*/` 统一内联 `common.js` 与 `overview_js/*.js` + 数据；写盘的原子写入）；往页面里填一块数据（`/*__DATA__*/null`、`/*__ME__*/null`，`<` 写成 `\u003c`）
    实现：`collect.render_page`（`_inline_js`）、`collect.write_page`；`collect.fill`
 169. **页面上的租期文字**：页面上的租期文字（都按页面上的“现在”算：剩余秒数、一天内到期或已过、纯文字「剩 X」/「已过」、主机的「租期剩 X」、带配色的唯一出口）
-   实现：`leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（overview_js/core.js）
+   实现：`leaseLeft`、`leaseSoon`、`leaseRem`、`leaseText`、`leaseHtml`（common.js，供平台页、总览、项目页与 `expiryOf`/`expiryHtml` 唯一共用）
 170. **悬停提示**：悬停提示（显示、3 秒后收起、收起；重画后悬停的元素没了就收起；每页绑一次：移出窗口、失焦、滚动时收起，触屏点一下显示 3 秒）
    实现：common.js 的 `TIP`、`placeTip`、`showTip`、`flashTip`、`hideTip`、`tipCheck`、`tipBind`
 171. **工作台的导航**：工作台的导航（宽屏侧栏、窄屏底栏与「更多」面板）
