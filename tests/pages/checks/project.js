@@ -38,8 +38,11 @@ module.exports = function register(ctx) {
     has(kpi, "GPU 利用率 · 4 卡 · 整机"); has(kpi, '65<small>% 近 10 分钟 平均');               // (88.4 + 0 + 90 + 80) / 4：srv-b 没有 busy，按探针此刻值逐卡补进平均（#54 审查）
     has(kpi, 'class="ch-band"', "≥ 4 卡应画包络带");
     has(kpi, "高 借 OWNER 90% · 低 srv-a·1 0%"); has(kpi, "本项目近 24 小时 63%");
-    const tt = tips(kpi); has(tt, "近 10 分钟平均 65%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "只有保活（顶到 99%）"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%");
-    has(tt, "GPU0"); has(tt, "利用率 88%（近 10 分钟）"); has(tt, "利用率 0%（近 10 分钟）"); has(tt, "利用率 90%"); has(tt, "利用率 80%");
+    const tt = tips(kpi); has(tt, "近 10 分钟平均 65%"); has(tt, "其中 1 张卡没有 worker 数据"); has(tt, "保活按 0 算"); has(tt, "14.5 卡·时，平均把所用的卡用到 63%"); has(tt, "点击查看完整明细");
+    run(P, 'openKpi("gpu")');
+    const gMod = el(P, "kpi-modal-bd").innerHTML;
+    has(gMod, "只有保活（顶到 99%）"); has(gMod, "GPU0"); has(gMod, "88%"); has(gMod, "近 10 分钟"); has(gMod, "90%"); has(gMod, "80%");
+    run(P, "closeKpi()");
     // ≤ 3 卡保持逐卡展示
     const P3 = pjCtx({...PJ, hosts: PJ.hosts.filter(x => x.id !== "srv-h")}, EVN), h3 = app(P3);
     const k3 = h3.slice(h3.lastIndexOf('<div class="kpi"', h3.indexOf("GPU 利用率 · ")), h3.indexOf('<div class="kpi"', h3.lastIndexOf('<div class="kpi"', h3.indexOf("GPU 利用率 · ")) + 1));
@@ -290,7 +293,8 @@ module.exports = function register(ctx) {
     has(tp, "（共 8 次）", "同原因重复等待事件应去重合并并标次数");
     has(tp, "其余 3 条已略", "超过 5 条的空档等待列表应折叠并注明剩余条数");
     for (const [html, what] of [[pgHtml, "项目页"], [ovHtml, "工作台"]]) {
-      ok(/#tip\s*\{[^}]*max-height:\s*min\(60vh,\s*360px\)/.test(html) && /#tip\s*\{[^}]*overflow:\s*hidden/.test(html), what + " #tip 缺少高度与溢出防护");
+      ok(/#tip\s*\{[^}]*max-height:\s*min\(72vh,\s*520px\)/.test(html) && /#tip\s*\{[^}]*overflow-y:\s*auto/.test(html), what + " #tip 缺少放宽高度与纵向滚动样式");
+      ok(/#tip\.pin\s*\{[^}]*pointer-events:\s*auto/.test(html), what + " 缺少 #tip.pin 交互可滚动样式");
     }
   });
   t("project", "占位任务写了 after=：卡片写预计放行、提示写等谁，时间线与 KPI 不再说按估时猜；没写的照旧", () => {
@@ -777,11 +781,12 @@ module.exports = function register(ctx) {
     const cpuCard = cards.find(c => c.includes("CPU 占用 · 9 台"));
     ok(gpuCard && memCard && cpuCard, "三张多机资源卡都应存在");
 
-    // GPU 卡：包络带 + 极值摘要 + 24h 本项目利用率保底
+    // GPU 卡：包络带 + 极值摘要 + 24h 本项目利用率保底；悬停为精简摘要，点击弹层完整展示全部 16 卡无截断（#733）
     has(gpuCard, 'class="ch-band"', "GPU 卡 16 卡应画包络带");
     has(gpuCard, "高 node-8·0 74% · 低 node-1·0 18%", "GPU 卡应给精简极值摘要");
     has(gpuCard, "本项目近 24 小时 71%", "GPU 卡必须保底保留本项目近 24 小时利用率");
-    has(tips(gpuCard), "… 另 4 卡，其余见下方资源区", "GPU 卡悬停超 12 卡应截断");
+    has(tips(gpuCard), "点击查看完整明细", "GPU 卡悬停应提示点击查看完整明细");
+    ok(!tips(gpuCard).includes("… 另 4 卡"), "GPU 卡悬停不再堆砌并截断逐卡列表");
 
     // GPU 卡无本项目任务在跑时：保底保留「本项目没有任务在跑」提示
     const S8Idle = {...S8, jobs: S8.jobs.map(j => ({...j, status: "done", end_ts: NOW - 600}))};
@@ -790,14 +795,14 @@ module.exports = function register(ctx) {
     has(hIdle, "本项目没有任务在跑：是别的项目或进程在用", "多机摘要模式下必须保底保留非本项目在跑提示");
     has(hIdle, "本项目近 24 小时 71%", "多机摘要模式下非本项目在跑与 24h 利用率共存于 2 行内");
 
-    // 显存卡：16 卡（> 4 卡）用总进度条 .meter 而非 .segs，且展示紧凑分桶摘要与紧/宽余量
+    // 显存卡：16 卡（> 4 卡）用总进度条 .meter 而非 .segs，且展示紧凑分桶摘要与紧/宽余量；悬停为精简摘要，点击弹层展示全部 16 卡与 16 进程无截断（#733）
     ok(!memCard.includes('class="segs"') && memCard.includes('class="meter"'), "> 4 卡显存卡应切换总进度条而非逐卡分段条");
     has(memCard, "满 3", "显存卡应统计满载(>90%)卡数");
     has(memCard, "用 6 · 闲 7", "显存卡应统计在用与空闲卡数");
     has(memCard, "紧 ", "显存卡应显示余量最紧");
     has(tips(memCard), "满载(&gt;90%) 3 · 在用 6 · 空闲 7", "显存卡悬停应写明分桶完整口径");
-    has(tips(memCard), "… 另 4 卡，其余见下方资源区", "显存卡悬停超 12 卡应截断");
-    has(tips(memCard), "… 另 4 个进程，其余见下方资源区", "显存卡进程列表超 12 个应截断");
+    has(tips(memCard), "点击查看完整明细", "显存卡悬停应提示点击查看完整明细");
+    ok(!tips(memCard).includes("… 另 4 卡") && !tips(memCard).includes("… 另 4 个进程"), "显存卡悬停不再堆砌并截断列表");
 
     // CPU 卡：限流/高占用主机强制前置，绝不被前 6 台正常主机挤出 2 行，且叠画异常折线
     has(cpuCard, 'class="ch-band"', "CPU 卡 ≥ 4 台应画包络带");
@@ -1306,5 +1311,122 @@ module.exports = function register(ctx) {
     // 2d. 多个池外主机认领时，按车道表头紧凑显示 +2外部
     run(A, `D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
     has(el(A, "tlbox").innerHTML, "算力池 +2外部", "多台池外主机认领时表头紧凑显示 +N外部");
+  });
+  t("project", "顶部 KPI 卡片点击打开完整可滚动详情弹层：6 类卡片超 12 项零截断、关闭重开、嵌入视口定位与刷新选区保护（#733）", () => {
+    const longCmd = "python -m train.runner --config configs/very_long_experiment_name_for_copy_verification_0123456789.yaml --seed 42";
+    const mkHost = i => ({
+      id: `n-${i}`, label: `主机 ${i}`, ok: true, stale: false,
+      gpus: [0, 1].map(g => ({index: g, name: "H100", util: 10 + i * 5 + g, temp: 50 + i, power: 180 + i * 5, power_limit: 350,
+        mem_used: (i === 1 && g === 0 ? 76 : 20 + i * 2) * 1024, mem_total: 80 * 1024})),
+      busy: [0, 1].map(g => ({now: 10 + i * 5 + g, m10: 10 + i * 5 + g, h1: 15 + i * 4, cov: 3600})),
+      gpu_procs: [0, 1].map(g => ({pid: 10000 + i * 10 + g, mem: (10 + i) * 1024, cmd: `${longCmd} --host n-${i} --gpu ${g}`})),
+      cpu: {used: 8 + i, quota: 16, nproc: 16, pct: Math.min(99, 45 + i * 6), thr: i === 7 ? 32.5 : 0, throttled: i === 7, throttle_alert: i === 7, throttle_for: i === 7 ? 900 : 0},
+      loadavg: [4.2, 3.8, 3.5],
+      mounts: [
+        {label: "/workspace", avail_gb: i === 1 ? 8 : 50 + i * 10, total_gb: 200, used_pct: i === 1 ? 96 : 60, min_gb: 20},
+        {label: "/tmp", avail_gb: 40 + i * 5, total_gb: 100, used_pct: 55, min_gb: 10},
+      ],
+    });
+    const hosts = Array.from({length: 8}, (_, idx) => mkHost(idx + 1));
+    const lanes = [
+      ...Array.from({length: 13}, (_, idx) => ({
+        id: `L${idx + 1}`, label: `车道 ${idx + 1}`, host: `n-${(idx % 8) + 1}`, root: `/w/l${idx + 1}`, queue: "jobs.txt",
+        alive: true, pid: 2000 + idx, unfinished: 2, done: 3, total: 5, eta_ts: NOW + (idx + 1) * 1800, overrun: idx === 0,
+      })),
+      {id: "Lp", label: "暂停车道 P", host: "n-1", root: "/w/lp", queue: "p.txt", paused: "手动暂停", unfinished: 1, done: 0, total: 1},
+      {id: "Ld", label: "已跑完车道 D", host: "n-2", root: "/w/ld", queue: "d.txt", done_lane: true, unfinished: 0, done: 4, total: 4},
+    ];
+    const jobs = [
+      {id: "j_run", lane: "L1", status: "running", start_ts: NOW - 600, eta_ts: NOW + 1200, elapsed_min: 10, remaining_min: 20, eta_source: "估时"},
+      {id: "j_q", lane: "L2", status: "queued", eta_ts: NOW + 3600},
+      {id: "j_done", lane: "Ld", status: "done", start_ts: NOW - 3600, end_ts: NOW - 1800},
+    ];
+    const S = {...PJ, hosts, lanes, jobs, all_done_ts: NOW + 13 * 1800, history: [], storage: {total: 1000 * 2 ** 30, free: 180 * 2 ** 30, warn_gb: 200}};
+    const C = pjCtx(S, {events: {}, occ: {}, colors: {}});
+    const h = app(C); clean(h, "#733 KPI 卡片");
+
+    // 6 张卡片均具备 data-kpi 与轻提示
+    for (const id of ["done", "gpu", "mem", "cpu", "jobs", "disk"]) {
+      has(h, `data-kpi="${id}"`, `缺少 ${id} KPI 卡片`);
+    }
+
+    // 嵌入模式视口定位：模拟窄屏 iframe 滚到中间（frame top=-420，父窗口高 760 -> viewBand=[420, 1180]）
+    const kpopEl = {style: {}};
+    run(C, `(() => {
+      const bg = document.getElementById("kpi-modal");
+      bg.querySelector = s => s === ".kpop" ? globalThis.__kpop : null;
+      window.frameElement = {getBoundingClientRect: () => ({top: -420})};
+      parent = {innerHeight: 760, frameChanged() {}};
+      window.innerHeight = 2400;
+    })()`);
+    C.__kpop = kpopEl;
+
+    // 逐个打开 6 类弹层，断言全部项完整呈现、零截断
+    const clickKpi = id => fire(C, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: id}} : null});
+
+    clickKpi("done");
+    ok(run(C, 'KPI_OPEN === "done" && !document.getElementById("kpi-modal").hidden'), "点击全部完成卡应打开弹层");
+    ok(run(C, 'document.getElementById("kpi-modal").style.paddingTop === "436px"'), "嵌入模式弹层 paddingTop 应按 viewBand 定位到可见区：" + run(C, 'document.getElementById("kpi-modal").style.paddingTop'));
+    ok(kpopEl.style.maxHeight === "728px", "嵌入模式弹层 maxHeight 应限制在可见视口内：" + kpopEl.style.maxHeight);
+    let bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 done 弹层");
+    for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`, `全部完成弹层漏了车道 ${i}`);
+    has(bd, "暂停车道 P", "全部完成弹层应列出暂停车道");
+    ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "全部完成弹层不应截断");
+
+    clickKpi("gpu");
+    bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 gpu 弹层");
+    for (let i = 1; i <= 8; i++) { has(bd, `主机 ${i} · GPU0`); has(bd, `主机 ${i} · GPU1`); }
+    ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "GPU 弹层 16 卡不应截断");
+
+    clickKpi("mem");
+    bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 mem 弹层");
+    for (let i = 1; i <= 8; i++) {
+      has(bd, `主机 ${i} · GPU0`); has(bd, `主机 ${i} · GPU1`);
+      has(bd, `PID ${10000 + i * 10}`); has(bd, `--host n-${i} --gpu 1`);
+    }
+    has(bd, "very_long_experiment_name_for_copy_verification_0123456789.yaml", "GPU 进程完整命令不应按 60 字符截断");
+    ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "显存弹层 16 卡与 16 进程不应截断");
+
+    clickKpi("cpu");
+    bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 cpu 弹层");
+    for (let i = 1; i <= 8; i++) has(bd, `主机 ${i}`);
+    has(bd, "近 1 分钟被配额限流 32.5%", "CPU 弹层应展示限流明细");
+    has(bd, 'class="kpop-item bad"', "CPU 限流告警主机应标红");
+
+    clickKpi("jobs");
+    bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 jobs 弹层");
+    for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`);
+    has(bd, "已跑完车道 D", "任务弹层应列出已跑完车道");
+
+    clickKpi("disk");
+    bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 disk 弹层");
+    for (let i = 1; i <= 8; i++) { has(bd, `主机 ${i} /workspace`); has(bd, `主机 ${i} /tmp`); }
+    has(bd, "共享盘", "磁盘弹层应包含共享盘");
+    has(bd, "低于告警线", "磁盘弹层应高亮低于告警线的挂载点");
+
+    // 定时刷新保留打开态与滚动位置；选字时暂停重画
+    run(C, 'document.getElementById("kpi-modal-bd").scrollTop = 180; render();');
+    ok(run(C, 'KPI_OPEN === "disk" && !document.getElementById("kpi-modal").hidden && document.getElementById("kpi-modal-bd").scrollTop === 180'), "刷新后应保持弹层打开与滚动位置");
+    run(C, `(() => {
+      const m = document.getElementById("kpi-modal");
+      m.contains = x => x === globalThis.__selNode;
+      globalThis.__selNode = {};
+      getSelection = () => ({isCollapsed: false, anchorNode: globalThis.__selNode});
+      SEL_T = Date.now();
+    })()`);
+    ok(run(C, 'editing("app", "kpi-modal") === true'), "在 KPI 弹层选字时 editing 应为真，暂缓定时刷新");
+
+    // 关闭方式：再点原卡、点关闭按钮、点遮罩、按 Esc
+    clickKpi("disk");
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "再点原卡片应关闭弹层");
+    clickKpi("gpu");
+    fire(C, "click", {closest: s => s.includes("data-kpi-close") ? {} : null});
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "点关闭按钮应关闭弹层");
+    clickKpi("mem");
+    fire(C, "click", {id: "kpi-modal", closest: () => null});
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "点遮罩空白应关闭弹层");
+    clickKpi("cpu");
+    fire(C, "keydown", {}, {key: "Escape"});
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "按 Esc 应关闭弹层");
   });
 };
