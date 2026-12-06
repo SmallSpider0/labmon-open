@@ -1434,6 +1434,173 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertNotIn(secret_ag, " ".join(cleaned))
         self.assertNotIn(secret_proj, " ".join(cleaned))
 
+    def test_drive_root_exposed_as_labmon_shared_in_worker_task_env(self):
+        """回归（#739 第 5 轮 P2）：显式 --drive-root 传入统一 worker 后，任务环境 $LABMON_SHARED 指向 Drive 根目录，同时本地状态仍隔离在容器本地盘。"""
+        proj_dir = self.tmp / "proj-drive-env"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        drive_dir = self.tmp / "fake-gdrive"
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        out_file = self.tmp / "drive_env_out.txt"
+        jobs_file = proj_dir / "jobs.txt"
+        jobs_file.write_text(
+            f"env_check | {sys.executable} -c \"import os, pathlib; "
+            f"pathlib.Path({str(out_file)!r}).write_text(os.environ.get('LABMON_PROJ','') + '|' + os.environ.get('LABMON_SHARED',''))\"\n",
+            encoding="utf-8",
+        )
+        wdir = self.tmp / "local-drive-worker"
+        # 模拟真实 labmon colab launch worker 经 zipapp 解包当前分支的统一 worker（避免拉取 main 旧 bundle）
+        zpath = self.tmp / "labmon_colab_drive.pyz"
+        zpath.write_bytes(W.worker_zipapp_bytes())
+        wh_dir = wdir / "labmon"
+        with zipfile.ZipFile(zpath, "r") as zf:
+            for member in zf.namelist():
+                if member == "__main__.py" or member.endswith("/"):
+                    continue
+                dst = wh_dir / member
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(zf.read(member))
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-drive-env",
+            token=self.alice_tok,
+            worker_dir=str(wdir),
+            drive_root=str(drive_dir),
+            jobs_file=str(jobs_file),
+            root_dir=str(proj_dir),
+            unassign=True,
+            worker_tick_s=1.0,
+            interval=1,
+            unassign_fn=lambda: True,
+        )
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        self.addCleanup(lambda: (ag.stop(), t_ag.join(timeout=10)))
+
+        t_ag.join(timeout=25)
+        self.assertFalse(t_ag.is_alive(), "任务完成后临时 Agent 应自动收尾退出")
+        self.assertTrue(out_file.is_file(), "任务应成功写出环境变量探测结果")
+        got_proj, got_shared = out_file.read_text("utf-8").split("|", 1)
+        self.assertEqual(os.path.realpath(got_proj), os.path.realpath(str(proj_dir)))
+        self.assertEqual(os.path.realpath(got_shared), os.path.realpath(str(drive_dir)))
+        # Drive 目录内未写入任何 worker 状态或锁文件
+        self.assertEqual(list(drive_dir.iterdir()), [])
+
+    def test_fail_grace_queue_retry_does_not_unassign_before_worker_tick(self):
+        """回归（#739 第 5 轮 P1）：--fail-grace 保修期内执行真实 worker.ops.queue_retry 后，即使 status.json 仍是旧 empty=True，绝不误释放实例。"""
+        from labmon.worker import ops as WOPS
+
+        proj_dir = self.tmp / "proj-retry-grace"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        jobs_file = proj_dir / "jobs.txt"
+        jobs_file.write_text("j_fail | echo retry-me\n", encoding="utf-8")
+        st_dir = proj_dir / "results" / "_queue"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "j_fail.failed").write_text("1\n", encoding="utf-8")
+
+        wdir = self.tmp / "local-retry-grace"
+        hdir = wdir / "labmon" / "hosts" / "colab-retry-1"
+        hdir.mkdir(parents=True, exist_ok=True)
+        # 模拟 worker 已跑完并标记队列 empty=True、任务在 .failed 的状态快照
+        (hdir / "status.json").write_text(json.dumps({
+            "t": int(time.time()),
+            "running": [],
+            "waiting": [],
+            "queues": [{"project": "proj-a", "root": str(proj_dir), "jobs": "jobs.txt", "empty": True}],
+        }), encoding="utf-8")
+
+        now_box = [1_700_000_000.0]
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-retry-1",
+            token="",
+            agent_token="lma_dummy_retry_tok",
+            worker_dir=str(wdir),
+            jobs_file=str(jobs_file),
+            root_dir=str(proj_dir),
+            fail_grace=600.0,
+            clock=lambda: now_box[0],
+            unassign_fn=lambda: True,
+        )
+        # 1. 进入保修期（不退出，phase=grace，还剩 600 秒）
+        self.assertFalse(ag._check_lifecycle())
+        self.assertEqual(ag._phase, "grace")
+        self.assertIsNotNone(ag._grace_until)
+
+        # 2. 调用真实 worker.ops.queue_retry 清除 .failed，但不刷新 status.json（制造旧 empty 快照空窗）
+        res_retry = WOPS.run_op("queue_retry", {
+            "project": "proj-a", "root": str(proj_dir), "jobs": "jobs.txt", "names": ["j_fail"],
+        }, allow_shared=False)
+        self.assertTrue(res_retry.get("ok"), res_retry)
+        self.assertFalse((st_dir / "j_fail.failed").exists())
+
+        # 3. 立即再次触发 _check_lifecycle：实时磁盘已有 pending 任务，绝不返回退出，且应退出 grace 回到 running
+        now_box[0] += 5.0
+        self.assertFalse(ag._check_lifecycle(), "queue_retry 后在 worker 刷新 status.json 前绝不可误释放实例")
+        self.assertEqual(ag._phase, "running")
+        self.assertIsNone(ag._grace_until)
+
+    def test_ephemeral_agent_receives_cross_host_hist_shared_for_deadline_admission(self):
+        """回归（#739 第 5 轮 P2）：临时统一 worker 收到绑定项目的跨机同类历史 hist_shared.json，并正确驱动截止准入时长修正。"""
+        from labmon.worker import common as WC
+        from labmon.worker import core as WCore
+        from labmon.worker import sched as WS
+
+        now = time.time()
+        # 在看板 SQLite usage 表写入 proj-a（同类实际 240 分钟、清单估时 10 分钟）与 proj-b（应被隔离）的历史
+        O._keep_usage(O.state_dir(), "gpu-other", [
+            {
+                "t0": now - 20000, "t1": now - 5600, "project": "proj-a", "name": "train_s1",
+                "min": 240.0, "est_min": 10.0, "tag": "train", "gpu": "T4", "conc": 1,
+                "rc": "0", "gpus": ["GPU-OTHER"], "ram_peak": 4.0, "vram_peak": 2.0,
+            },
+            {
+                "t0": now - 18000, "t1": now - 12000, "project": "proj-b", "name": "secret_b",
+                "min": 100.0, "est_min": 10.0, "tag": "secret", "gpu": "T4", "conc": 1,
+                "rc": "0", "gpus": ["GPU-OTHER"], "ram_peak": 4.0, "vram_peak": 2.0,
+            },
+        ], now, {"GPU-OTHER": 0})
+
+        # 1. 注册 proj-a 临时 Agent：注册响应、AG put 缓存与 overview._to_worker 均应包含仅属 proj-a 的 hist_shared.json
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-hist-1", "instance_id": "inst-hist-1",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        self.assertIn("hist_shared", reg)
+        reg_rows = reg["hist_shared"]["rows"]
+        self.assertEqual(len(reg_rows), 1)
+        self.assertEqual(reg_rows[0]["project"], "proj-a")
+        self.assertAlmostEqual(reg_rows[0]["min"], 240.0)
+
+        h_cfg = EP.active_agent_host("colab-hist-1", t=now)
+        self.assertIsNotNone(h_cfg)
+        _, for_host = O._to_worker([], now, {}, {})
+        put_map = for_host(h_cfg)
+        self.assertIn("hist_shared.json", put_map)
+        put_rows = put_map["hist_shared.json"]["rows"]
+        self.assertEqual([r["project"] for r in put_rows], ["proj-a"])
+        self.assertAlmostEqual(put_rows[0]["min"], 240.0)
+
+        # 2. 在隔离 standalone worker 中加载该 hist_shared.json，验证清单估时 10 分钟的任务被历史修正为 ≥240 分钟
+        wh = self.tmp / "hist-worker-home"
+        hd = wh / "hosts" / "colab-hist-1"
+        hd.mkdir(parents=True, exist_ok=True)
+        (hd / "hist_shared.json").write_text(json.dumps(put_map["hist_shared.json"]), encoding="utf-8")
+        (hd / "sched.json").write_text(json.dumps({
+            "t": round(now), "standalone": True, "allowed_projects": ["proj-a"],
+            "lease_deadline": round(now + 3600),
+        }), encoding="utf-8")
+        with mock.patch.object(WC, "HOME", str(wh)), \
+             mock.patch.dict(os.environ, {"LABMON_NO_KA": "1"}):
+            w = WCore.Worker("colab-hist-1", standalone=True)
+            w.info = {"gpus": [{"i": 0, "uuid": "GPU-T4-0", "name": "T4", "total": 15360, "used": 0, "util": 0}]}
+            w.reload_hist()
+            d = WS.duration(w.hist, {"project": "proj-a", "name": "train_s2", "est_min": 10.0, "tag": "train"}, model="T4")
+        self.assertIsNotNone(d)
+        self.assertGreaterEqual(d["min"], 240.0, f"应依据跨机历史修正时长而非退回 10 分钟：{d}")
+        self.assertGreaterEqual(d["cut"], 288.0, f"截止准入时长应按历史 240*1.2=288 分钟计算：{d}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1116,7 +1116,12 @@ def register_agent(
         }
         if end_ts is not None:
             init_sched["lease_deadline"] = round(end_ts)
-        AG.set_put(hid, {"sched.json": init_sched})
+        init_put: dict = {"sched.json": init_sched}
+        from . import overview as OV
+        init_hist = OV._hist_payload(_agent_host_cfg(rec), [], t)
+        if init_hist is not None:
+            init_put["hist_shared.json"] = init_hist
+        AG.set_put(hid, init_put)
 
     log_events([{
         "kind": "host_up",
@@ -1139,6 +1144,8 @@ def register_agent(
         "agent_token": raw_tok,
         "token_prefix": tok_sum.get("prefix"),
     }
+    if init_hist is not None:
+        resp["hist_shared"] = init_hist
     return resp, True
 
 

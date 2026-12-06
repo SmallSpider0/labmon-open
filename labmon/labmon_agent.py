@@ -1986,6 +1986,7 @@ class EphemeralAgent(LabmonAgent):
         self._finish_reason: Optional[str] = None
         self._want_unassign: bool = False
         self._unassigned: bool = False
+        self._init_hist_shared: Optional[dict] = None
         self._auto_exit: bool = bool(
             self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
         )
@@ -2009,6 +2010,8 @@ class EphemeralAgent(LabmonAgent):
         env["LABMON_NO_KA"] = "1"
         env["LABMON_RESTRICT_PROJECTS"] = "1"
         env["LABMON_ALLOW_OUTSIDE_ROOT"] = "1"
+        if self.drive_root:
+            env["LABMON_SHARED_ROOT"] = self.drive_root
         if self.worker_tick_s is not None and self.worker_tick_s > 0:
             env["LABMON_TICK"] = str(self.worker_tick_s)
         return env
@@ -2089,6 +2092,8 @@ class EphemeralAgent(LabmonAgent):
         self.http.set_token(str(resp["agent_token"]))
         self._reg_token = None
         self._registered = True
+        if isinstance(resp.get("hist_shared"), dict):
+            self._init_hist_shared = resp["hist_shared"]
         os.environ.pop("LABMON_TOKEN", None)
         return resp
 
@@ -2104,6 +2109,10 @@ class EphemeralAgent(LabmonAgent):
                 "lease_deadline": int(self.started_at + MAX_RUN_S),
             }
             _write_atomic(sf, json.dumps(sched, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if isinstance(self._init_hist_shared, dict):
+            hf = os.path.join(hdir, "hist_shared.json")
+            if not os.path.isfile(hf):
+                _write_atomic(hf, json.dumps(self._init_hist_shared, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def _prepare_initial_queue(self) -> Tuple[str, str]:
         """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
@@ -2213,18 +2222,41 @@ class EphemeralAgent(LabmonAgent):
         except (OSError, ValueError):
             return None
 
-    def _has_failed_jobs(self, st: dict) -> bool:
-        """判断本实例已登记队列中是否存在未清除的 .failed 失败任务。"""
+    def _inspect_live_queues(self, st: dict) -> Tuple[bool, bool]:
+        """实时核对磁盘上全部已登记队列（合并 status.queues 与本地 queues/*.json），返回 (has_active, has_failed)：
+        - has_active：存在任意 pending / running / verify 任务（消除 queue retry / queue add / worker add 后，
+          磁盘标记已变但 worker 尚未刷新 status.json 的空窗期误释放，#739）；
+        - has_failed：存在任意未清除的 .failed 失败任务。"""
         ops_mod = _load_worker_ops(self.worker_home)
-        for q in st.get("queues") or []:
+        if ops_mod is None:
+            return False, False
+        seen = set()
+        items: List[Dict[str, str]] = []
+        for q in list(st.get("queues") or []) + list(self._read_local_regs(self._host_dir()) or []):
             if not isinstance(q, dict) or not q.get("root") or not q.get("jobs"):
                 continue
-            if ops_mod is not None:
-                res = ops_mod.run_op("queue_ls", {"items": [{"root": q["root"], "jobs": q["jobs"]}]}, allow_shared=False)
-                for it in res.get("items") or []:
-                    if it.get("failed"):
-                        return True
-        return False
+            key = (str(q["root"]), str(q["jobs"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"root": key[0], "jobs": key[1]})
+        if not items:
+            return False, False
+        res = ops_mod.run_op("queue_ls", {"items": items}, allow_shared=False)
+        has_active = False
+        has_failed = False
+        for it in res.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("running"):
+                has_active = True
+            for row in it.get("rows") or []:
+                if isinstance(row, dict) and row.get("status") in ("pending", "running", "verify"):
+                    has_active = True
+                    break
+            if it.get("failed"):
+                has_failed = True
+        return has_active, has_failed
 
     def _check_lifecycle(self) -> bool:
         """检查临时实例生命周期状态机；返回 True 表示应退出主循环进入收尾释放。"""
@@ -2261,7 +2293,18 @@ class EphemeralAgent(LabmonAgent):
             return False
 
         now = self._clock()
-        has_failed = self._has_failed_jobs(st)
+        has_live_active, has_failed = self._inspect_live_queues(st)
+        if has_live_active:
+            # 实时磁盘队列已有 pending/running/verify 任务（如刚执行完 queue retry / queue add / worker add，
+            # worker 尚未跑下一轮 tick 刷新 status.json）：取消保修/交棒/释放判定，等待 worker 接续执行（#739）
+            changed = (self._grace_until is not None) or (self._handover_until is not None) or (self._unassign_at is not None)
+            self._grace_until = None
+            self._handover_until = None
+            self._unassign_at = None
+            self._phase = "running"
+            if changed:
+                self._wake_sync.set()
+            return False
         if has_failed and self.fail_grace > 0.0:
             if self._grace_until is None:
                 self._grace_until = now + self.fail_grace

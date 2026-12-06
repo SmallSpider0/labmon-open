@@ -700,7 +700,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     挑哪几行走增量索引（_hist_pick、store.usage_index 的 "hist"，#609）：用量表只插入时只读新行，项目过滤每次按本机 target_pids 现做。
     同步透传仅属 target_pids 的历史峰值水印 resets（#300），确保离线独立主机上线后同样尊重最新水印。"""
     c = host_caps(h)
-    if c.home[0] != "local":
+    if c.runner != "worker" or c.home[0] == "shared":
         return None
     hid = str(h["id"])
     snap = snap or {}
@@ -709,6 +709,8 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
     reg_pids.update(q.get("project") for e in snap.get("hosts") or [] if e.get("id") == hid
                     for q in (e.get("status") or {}).get("queues") or [] if q.get("project"))
     reg_pids.update(p["id"] for p in projects if any(ln.get("host") == hid for ln in p.get("lanes") or []))
+    if c.source == "ephemeral" and h.get("project"):
+        reg_pids.add(str(h["project"]))
     target_pids = reg_pids or {p["id"] for p in projects}
     if allowed is not None:
         target_pids = target_pids & allowed
