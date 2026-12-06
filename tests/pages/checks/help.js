@@ -26,12 +26,19 @@ module.exports = function register(ctx) {
     const secIds = new Set(secs.map(s => s.id));
     ok(secIds.size === secs.length, "HELP_SECTIONS 中存在重复章节 id");
 
-    // 校验所有微提示定义完整且目标章节/展开规格存在
+    // 校验所有微提示定义完整且目标章节/展开规格存在（同时覆盖管理员与普通用户双角色落点）
+    const secById = Object.fromEntries(secs.map(s => [s.id, s]));
     for (const [k, v] of Object.entries(tips)) {
       ok(v.title && v.def && Array.isArray(v.pts) && v.pts.length >= 1, `HELP_TIPS.${k} 缺少 title/def/pts`);
       ok(secIds.has(v.sec), `HELP_TIPS.${k}.sec 指向不存在的章节：${v.sec}`);
       if (v.userSec) ok(secIds.has(v.userSec), `HELP_TIPS.${k}.userSec 指向不存在的章节：${v.userSec}`);
-      if (v.deep) ok(!!deeps[v.deep], `HELP_TIPS.${k}.deep 指向不存在的展开规格：${v.deep}`);
+      if (v.deep) {
+        ok(!!deeps[v.deep], `HELP_TIPS.${k}.deep 指向不存在的展开规格：${v.deep}`);
+        for (const sid of [v.sec, v.userSec].filter(Boolean)) {
+          ok(v.deep === "full" || (secById[sid]?.deeps || []).includes(v.deep),
+            `HELP_TIPS.${k} 的目标章节 ${sid} 缺少展开块 ${v.deep}`);
+        }
+      }
     }
 
     // 校验所有章节链接路由均有效、展开规格有效
@@ -87,6 +94,16 @@ module.exports = function register(ctx) {
     const ovH = drwHtml(C);
     has(ovH, 'data-help-deep="arch"', "看懂排队与状态应含整体架构图文展开块");
     has(ovH, 'data-help-deep="algo"', "看懂排队与状态应含调度与算法原理展开块");
+    run(C, 'nav("#/help/pool")');
+    has(drwHtml(C), 'data-help-deep="algo"', "管理员算力池章节应含算法原理展开块以匹配 pool_mode 微提示");
+    run(C, `(() => {
+      const btn = {dataset: {help: "pool_mode"}, isConnected: true, attrs: {}, setAttribute(a, v) { this.attrs[a] = String(v); }, getAttribute(a) { return this.attrs[a]; }};
+      helpTipToggle(btn);
+    })()`);
+    const admPoolPop = run(C, 'document.getElementById("htip").innerHTML');
+    has(admPoolPop, 'href="#/help/pool"', "管理员打开 pool_mode 微提示应指向 #/help/pool");
+    has(admPoolPop, 'data-help-deep="algo"', "管理员打开 pool_mode 微提示应联动展开 algo");
+    run(C, "helpTipClose()");
 
     // 关闭抽屉应回到 Colab 底页
     run(C, "closeDrw()");

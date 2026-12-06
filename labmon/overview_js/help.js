@@ -194,6 +194,7 @@ const HELP_SECTIONS = [
         ],
       },
     ],
+    deeps: ["algo"],
     links: [["算力池页", "#/pool"], ["新建算力池", "#/pool/new"]],
   },
   {
@@ -527,6 +528,13 @@ function helpDefaultSection(r) {
   return hit ? hit.id : (vis[0]?.id || "quickstart");
 }
 
+function helpSecHasDeep(secId, deepKey) {
+  if (!deepKey || !HELP_DEEP_SPECS[deepKey]) return false;
+  if (deepKey === "full") return true;
+  const s = HELP_SECTIONS.find(x => x.id === secId);
+  return !!(s && (s.deeps || []).includes(deepKey));
+}
+
 // 注册到 common.js 唯一微提示引擎（#456、#769）
 helpTipConfig({
   tips: HELP_TIPS,
@@ -534,7 +542,7 @@ helpTipConfig({
   moreHtml: (key, t) => {
     const sec = helpSecFor(key);
     if (!sec) return "";
-    const hasDeep = !!(t.deep && HELP_DEEP_SPECS[t.deep]);
+    const hasDeep = helpSecHasDeep(sec, t.deep);
     const deep = hasDeep ? ` data-help-deep="${esc(t.deep)}"` : "";
     const lbl = hasDeep ? "查看图文步骤 →" : "查看详细说明 →";
     return `<div class="htip-ft"><a class="htip-more" href="${esc(DH.help(sec))}" data-help-go="${esc(sec)}"${deep}>${lbl}</a></div>`;
