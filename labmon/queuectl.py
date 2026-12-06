@@ -478,10 +478,8 @@ def _merge_reg_into_regs(regs: list, entry: dict) -> None:
     hid = str(entry["host"])
     q = dict(entry["queue"])
     nr, nj = q["root"], q["jobs"]
-    eh = str(entry.get("home") or "").rstrip("/")
-    # 域 domain 每个 worker_home 一份（overview._rkey），按 home 认是哪一项
-    row = next((x for x in regs if isinstance(x, dict) and str(x.get("host") or "") == hid
-                and (hid != WP.DOMAIN or str(x.get("home") or "").rstrip("/") == eh)), None)
+    rk = CF.reg_key(hid, entry.get("home"))            # 域 domain 每个 worker_home 一项（config.reg_key）
+    row = next((x for x in regs if isinstance(x, dict) and CF.reg_key(str(x.get("host") or ""), x.get("home")) == rk), None)
     if row is not None:
         qs = row.get("queues")
         if not isinstance(qs, list):
@@ -544,7 +542,7 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
         "platform_pool": platform_pool,
         "queue": q_entry,
     }
-    k = (sd_key, str(host), WP.path_key(WP.list_path(nr, nj)))
+    k = (sd_key, CF.reg_key(str(host), home), WP.path_key(WP.list_path(nr, nj)))
     with _RECENT_REGS_LOCK:
         _RECENT_REGS[k] = entry
 
@@ -588,7 +586,7 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
                 eh_norm = eh.rstrip("/") if isinstance(eh, str) and eh else None
                 if eh_norm == h_norm and k[1] != str(host):
                     _RECENT_REGS.pop(k, None)
-            elif k[1] == str(host):
+            elif k[1] == CF.reg_key(str(host), home):
                 _RECENT_REGS.pop(k, None)
 
 
@@ -605,6 +603,7 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
             if k[0] != sd_key:
                 continue
             hid = str(entry["host"])
+            rk = CF.reg_key(hid, entry.get("home"))
             q = entry["queue"]
             nr, nj = q["root"], q["jobs"]
             e_sa = bool(entry.get("standalone"))
@@ -618,7 +617,7 @@ def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool
                     continue
                 xh = str(x.get("host") or "")
                 x_stale = bool(x.get("stale"))
-                if xh == hid:
+                if CF.reg_key(xh, x.get("home")) == rk:
                     for cur in x.get("queues") or []:
                         if isinstance(cur, dict) and WP.same_list(cur, nr, nj):
                             already = True
@@ -2697,11 +2696,16 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     want_pool = CF.is_entry(hid)
     pcfg: dict | None = None
     if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
+        # 再加上快照里在跑本项目域行、在这块盘上的主机：已从可用算力里去掉、还在收尾的主机上的行照样终止得了
         snap = snapshot() if snap is None else snap
         _, dom_home = _entry_target(who, project, hid, snap=snap)
-        target_hosts = [str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)]
+        dk = CF.home_key({"id": WP.DOMAIN, "worker_home": dom_home})
+        target_hosts = list(dict.fromkeys([str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)] + [
+            str(e["id"]) for e in (snap or {}).get("hosts") or [] if e.get("id") and e.get("home")
+            and CF.home_key({"id": WP.DOMAIN, "worker_home": e["home"]}) == dk
+            and any(isinstance(j, dict) and j.get("project") == project and j.get("shared") == WP.DOMAIN for j in (e.get("status") or {}).get("running") or [])]))
         if not target_hosts:
-            raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，域 {WP.DOMAIN} 下没有能跑它的主机")
+            raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，也没有在跑它的域任务的主机")
         target_label = CF.DOMAIN_LABEL
     elif want_pool:
         try:
@@ -2743,7 +2747,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
             continue
         st = e.get("status") or {}
         for j in st.get("running") or []:
-            if not isinstance(j, dict) or j.get("name") != job_name:
+            if not isinstance(j, dict) or j.get("name") != job_name or (hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN):   # 域只认域清单的行
                 continue
             jr = WP.norm_path(str(j["root"])) if j.get("root") else None
             if norm_r and jr and WP.path_key(jr) != WP.path_key(norm_r):

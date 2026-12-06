@@ -34,7 +34,7 @@ from . import pool as PO
 from . import projects as PJ
 from . import store as DB
 from . import users as U
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_shared_host, is_standalone, parse_time, pick_color, pools, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_agent, is_shared_host, is_standalone, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import link_step
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
@@ -112,21 +112,30 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
                   "sleeping": bool(q.get("sleeping")),
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
     new.update({k: m for k, m in mem.items() if k not in new and t - m.get("seen", 0) <= REG_KEEP_S})
-    unread = {x.get("host") for x in regs or [] if x.get("queues") is None}
-    home = {x["host"]: home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
+    # 登记视图里一项按 config.reg_key 认（域每块盘一项）：同一个 host 的几项不互相顶
+    unread = {reg_key(x.get("host"), x.get("home")) for x in regs or [] if x.get("queues") is None}
+    home = {reg_key(x["host"], x["home"]): home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
             for x in regs or [] if x.get("host") and x.get("home")}
     lag = {home[h] for h in slow if h in home}           # 有 worker 慢的主机的共享域（home_key：独立主机各自一个）：那台的登记取自旧状态，这里看不全
+    # 项目的域盘按本轮看到的登记定（pool.domain_reg_homes，一个项目的域只在一块盘上，#699）：换盘后留在 REG_KEEP_S 里的旧车道不决定合成域主机在哪块盘
+    dom_now = PO.domain_reg_homes(cfg["id"], {"regs": regs}) if regs is not None else {}
+    dom_home = next(iter(dom_now.values())) if len(dom_now) == 1 else None
 
     def live_of(k: str, m: dict) -> bool:
         """这一轮登记还在，或暂时看不到（全局快照缺 regs、那台没读到、刚不见不满 REG_GONE_S、同一共享域有 worker 慢的主机）。"""
-        return (k in found or regs is None or m["host"] in unread or t - (m.get("seen") or 0) < REG_GONE_S
-                or home.get(m["host"]) in lag)
+        rk = reg_key(m["host"], m.get("reg_home"))
+        return (k in found or regs is None or rk in unread or t - (m.get("seen") or 0) < REG_GONE_S
+                or home.get(rk) in lag)
+
+    def rh(m: dict) -> dict:
+        """车道带的 reg_home（只有域的车道带）：项目这一轮的域盘，没看到时沿用车道自己记的。"""
+        h = (dom_home or m.get("reg_home")) if m["host"] == DOMAIN else None
+        return {"reg_home": h} if h else {}
     out, used = [], set()
     for q in cfg["queues"]:
         k = None if q["discover"] else list_path(q.get("root"), q.get("jobs"))
         used.add(k)
-        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_shared=new[k].get("reg_shared"),
-                        **({"reg_home": new[k]["reg_home"]} if new[k].get("reg_home") else {}),
+        out.append(dict(q, host=new[k]["host"], reg_stop=new[k].get("reg_stop"), reg_shared=new[k].get("reg_shared"), **rh(new[k]),
                         reg_live=live_of(k, new[k])) if k in new else q)
     extra = sorted((k for k in new if k not in used), key=lambda k: (new[k]["first"], k))
     # 车道 id 定下来就记在 mem 里一直沿用（撞名的那条先没了，后一条也不改名：进度采样、挂起累计按 车道/任务 记）
@@ -143,8 +152,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
         # 暂时看不到的不误标为已摘，live_of）；reg_sleeping：worker 已将该登记转休眠
         live = live_of(k, m)
         out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
-                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_shared": m.get("reg_shared"),
-                    **({"reg_home": m["reg_home"]} if m.get("reg_home") else {}),
+                    "reg_sleeping": bool(m.get("sleeping")) if k in found else False, "reg_stop": m.get("reg_stop"), "reg_shared": m.get("reg_shared"), **rh(m),
                     **({"done_sig": m["done_sig"], "done_act": m.get("done_act")} if m.get("done_sig") else {})})
     return out, new
 

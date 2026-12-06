@@ -52,7 +52,7 @@ let RMSG = null;                                          // 上一次换、不�
 const regId = (x, q) => `${x.host}\n${nrm(q.root)}\n${q.jobs}`;
 const regHost = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : (D.regs || []).find(x => x.host === id)?.label || id; };
 const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q.project, stop: q.stop || null});
-const regMine = (hid, pid) => { const x = (D.regs || []).find(y => y.host === hid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
+const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
 // 一台主机此刻空着几张卡（没有任务占着的 GPU，含旧 gpu_queue.sh 的任务）：「换到」里给人挑主机用，不进准入
 const freeCards = h => { const gs = h?.status?.info?.gpus || [], busy = new Set(jobsOf(h).flatMap(j => j.gpus || [])); return gs.length ? `空 ${gs.filter(g => !busy.has(g.uuid)).length}/${gs.length} 张卡` : ""; };
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
@@ -139,7 +139,7 @@ const regMsg = () => RMSG ? `<div class="rn-state">${esc(RMSG)}</div>` : "";
 let ADOPT = null;                                         // {host, sel: {登记 id: 勾没勾}, busy, err}
 function adoptSrc(h) {
   if (h.ephemeral || h.pool_exclusive || isOtherMemberAuto(h)) return null;
-  const me = (D.regs || []).find(x => x.host === h.id);
+  const me = regOf(h.id);
   if (!canWrite() || !me || me.standalone || h.standalone || me.state !== "active" || me.stale || !Array.isArray(me.queues) || me.queues.length || !h.status) return null;
   const src = D.regs.filter(x => !x.standalone && (x.state === "returned" || x.state === "unlisted") && nrm(x.home) === nrm(me.home) && (x.queues || []).some(q => q.project));
   return src.length ? {me, src: [...src.filter(x => x.host === me.prev), ...src.filter(x => x.host !== me.prev)]} : null;
@@ -176,7 +176,7 @@ function adoptCard(h) {
 }
 // 平台操作“换给自己”“开机”做完的那句结果后面：这台还没有登记、上一台（regs 的 prev）留着登记时，提示到主机页接上
 function adoptHint(hid) {
-  const me = (D.regs || []).find(x => x.host === hid), pv = me?.prev && D.regs.find(x => x.host === me.prev);
+  const me = regOf(hid), pv = me?.prev && regOf(me.prev);
   const n = (pv?.queues || []).filter(q => q.project).length;
   return me && Array.isArray(me.queues) && !me.queues.length && n ? `。上一台 ${esc(pv.label || pv.host)} 上登记着 ${n} 条队列：<a href="#/host/${encodeURIComponent(hid)}">到主机页接上</a>` : "";
 }

@@ -45,7 +45,7 @@ from . import projects as PJ
 from . import users as U
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_agent, is_personal_host, is_pool_id, is_public_standalone, is_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -207,9 +207,9 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     在用而 worker 从没写过状态的也取文件。这一轮没读到的沿用上一轮快照的那一项、标 stale（上一轮也没有的 queues 为 None）：代读的那台连不上、
     本机不在内网；在用主机这轮连不上（它有 status.json，代读时跳过了它，不能当成没有登记）；刚归还、代读的又连不上（上一轮还是在用，状态按主机清单改）。
     在用的在前（照主机清单顺序，带 pool（平台资源池名）与上一台 prev），再是共享清单入口（算力池 pool、pool:<id> 与域 domain，state 都是 pool，#24、#671 B4）、
-    已归还的（归还晚的在前）、主机清单里没有的。域每个 worker_home 一份（各共享盘上各有 hosts/domain/shared），按 (domain, home) 分开（_rkey）。
+    已归还的（归还晚的在前）、主机清单里没有的。域每个 worker_home 一份（各共享盘上各有 hosts/domain/shared），按 (domain, home) 分开（config.reg_key）。
     只读，不改登记。"""
-    files, read = {}, set()                          # _rkey(主机, home) → (worker_home, 登记)；这一轮读到了的 home_key
+    files, read = {}, set()                          # reg_key(主机, home) → (worker_home, 登记)；这一轮读到了的 home_key
     for hid, h in by.items():
         raw = got[hid][0] if h.get("regs") is not None else None
         if isinstance(raw, dict):
@@ -223,9 +223,9 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
             continue
         parts = raw.split(SEP + "\n") if raw else []
         if len(parts) > 7:
-            files.update({_rkey(k, h["worker_home"]): (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
+            files.update({reg_key(k, h["worker_home"]): (h["worker_home"], v) for k, v in _parse_regs(parts[7]).items()})
             read.add(home_key(h))
-    prev = {_rkey(x["host"], x.get("home")): x for x in old.get("regs") or []}
+    prev = {reg_key(x["host"], x.get("home")): x for x in old.get("regs") or []}
     out = []
     for e in hosts:
         h, st = by[e["id"]], e.get("status") or {}
@@ -267,7 +267,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
                 "returned": parse_time(str(known[hid]["returned"])) if hid in known and known[hid].get("returned") else None}
     rest = [{"host": hid, **tag(hid), "home": home, "stale": False, "t": t, "queues": qs}
             for k, (home, qs) in files.items() for hid in [k.partition("\t")[0]] if hid not in act]
-    seen = {_rkey(x["host"], x["home"]) for x in rest}
+    seen = {reg_key(x["host"], x["home"]) for x in rest}
     def _prev_key(hid: str, x: dict) -> tuple:
         wh = str(x.get("home") or "").rstrip("/")
         st_flag = x.get("standalone") if "standalone" in x else (is_standalone(known[hid]) if hid in known else False)
@@ -278,11 +278,6 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     rest = _shared_empty(rest, hosts)
     from . import queuectl as QCTL
     return QCTL.merge_recent_regs(out + rest, t)
-
-
-def _rkey(hid: str, home: str | None) -> str:
-    """登记视图里一项的键（_regs 用）：主机与池入口按 id；域 domain 每个 worker_home 一份，键带上 home（制表符隔开，主机 id 里不会有）。"""
-    return f"{hid}\t{str(home or '').rstrip('/')}" if hid == DOMAIN else hid
 
 
 def _shared_empty(rest: list[dict], hosts: list[dict]) -> list[dict]:
@@ -359,6 +354,8 @@ def check_project_idle(pid: str, entry: dict, cfg: dict, local: dict, glob: dict
     active_ids = {h["id"] for h in active}
     for hid in associated - {None, ""}:
         if hid in eph_ids or EP.is_ephemeral(hid):
+            continue
+        if hid == DOMAIN:   # 域每块盘一项（config.reg_key）：本项目的域盘上面已按有本项目清单的那项加过，reg_by 按 host 只留得下一项
             continue
         h = known.get(hid) or configured.get(hid)
         if h and h.get("returned") and is_standalone(h):

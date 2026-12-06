@@ -759,6 +759,41 @@ class QueueOpsAndServerTest(unittest.TestCase):
             r = QCTL.set_par(amy, "pa", "domain", "dom3.txt", 2, snap=self.snap)        # 只在一块盘上的那条照样能调（好把多出来的撤掉）
             self.assertEqual(r["par"], 2)
 
+    def test_recent_domain_regs_keyed_by_disk(self):
+        """#699 扫查：刚登记的短期保护（record_reg → merge_recent_regs）按 config.reg_key 认项：两块盘上同路径的域登记各是一条，
+        A 盘那项已读到不会把 B 盘刚登记的那条当成“已读到”消掉。"""
+        a, b, r = str(self.work_home), str(self.base / "disk2" / "labmon"), str(self.pa_root)
+        for home in (a, b):
+            QCTL.record_reg(None, host="domain", root=r, jobs="d.txt", project="pa", home=home, is_pool=True, pool_id="domain")
+        regs = QCTL.merge_recent_regs([{"host": "domain", "home": a, "stale": False, "queues": [{"root": r, "jobs": "d.txt", "project": "pa", "shared": "domain"}]}])
+        self.assertEqual([x["home"].rstrip("/") for x in regs if x["host"] == "domain"], [a, b])
+        QCTL.forget_reg("domain", r, "d.txt", home=b)
+        self.assertEqual([x["home"] for x in QCTL.merge_recent_regs([]) if x["host"] == "domain"], [])
+
+    def test_kill_domain_reaches_draining_host(self):
+        """#699（Codex 审查）：kill domain 不只在眼下能领新行的主机里找：已从可用算力里去掉、还在收尾的主机上的域行同样找得到（快照里在跑本项目域行的、在域盘上的主机）；
+        可用算力一台都不剩也一样。只认域清单的行（shared 为 domain），同名的单机清单行不算。"""
+        amy = self._ident("amy", "user")
+
+        def scope(*hs):
+            return {"static_hosts": list(hs), "borrowed_hosts": [], "hosts": set(hs), "pools": [], "pool_host_ids": set(), "pool_hosts": [], "restricted": True}
+
+        def row(name, pid, queue, shared=None):
+            return {"project": "pa", "name": name, "pid": pid, "t0": 1730000000.0, "root": str(self.pa_root), "queue": queue, **({"shared": shared} if shared else {})}
+        snap = {"hosts": [{"id": "h1", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d1", 4001, "dom.txt", "domain")], "waiting": []}},
+                          {"id": "h2", "worker_up": True, "home": str(self.work_home), "status": {"running": [row("d2", 4002, "q2.txt")], "waiting": []}}],
+                "regs": [{"host": "domain", "home": str(self.work_home), "queues": [
+                    {"root": str(self.pa_root), "jobs": "dom.txt", "project": "pa", "shared": "domain"}]}]}
+        with mock.patch.object(PJ, "compute_scope", return_value=scope("h2")):          # h1 已不在可用算力里、还在收尾
+            r = QCTL.kill_job(amy, "pa", "domain", "d1", snap=snap)
+            self.assertEqual((r["host"], r["pid"]), ("h1", 4001))
+            with self.assertRaises(QCTL.QueueError) as cm:                              # h2 上同名的是单机清单的行，不是域任务
+                QCTL.kill_job(amy, "pa", "domain", "d2", snap=snap)
+            self.assertEqual(cm.exception.code, 404)
+        with mock.patch.object(PJ, "compute_scope", return_value=scope()):
+            r = QCTL.kill_job(amy, "pa", "domain", "d1", snap=snap)
+            self.assertEqual(r["host"], "h1")
+
     def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):
         """#336：new_queue 新建空清单、--env-from 独立 QUEUE_STATE/QUEUE_LOGS、防覆盖 409 与登记失败回滚。"""
         amy = self._ident("amy", "user")

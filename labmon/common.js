@@ -304,6 +304,12 @@ const DOMAIN_ID = "domain";   // 域共享清单入口（#671 B4）：不是一�
 // 共享清单（lane.shared 是认领来源：池 id 或 domain，#581、#671）在页面上的说法，顶栏、车道与任务条悬停、登记卡共用一份
 const sharedWhat = src => src === DOMAIN_ID ? {name: "同盘共享清单", who: "同一共享盘上这个项目能用的几台", all: "各台合计"}
   : {name: "算力池共享清单", who: "池内各台", all: "全池"};
+// 登记视图（D.regs，overview._regs）里主机 hid 上项目 pid 的那一项（唯一实现，#699）：主机与池入口每个 id 一项；域 domain 每块共享盘一项（两个项目各在一块盘上时有两项），
+// 取有这个项目清单的那一项（一个项目的域只在一块盘上，pool.domain_home）。页面上按主机找登记项的都走它，不各自按 host 取第一项
+const regOf = (hid, pid) => {
+  const xs = (typeof D !== "undefined" && D?.regs) || [];
+  return hid === DOMAIN_ID ? xs.find(x => x.host === hid && (x.queues || []).some(q => q.project === pid)) : xs.find(x => x.host === hid);
+};
 const canUsePool = id => ME?.pools ? ME.pools.includes(id) || (id === "pool" && ME.pools.length === 1) : !!ME?.pool_member;
 const hostInMyPool = id => {
   if (!id || isPoolId(id) || id === DOMAIN_ID || typeof D === "undefined") return false;

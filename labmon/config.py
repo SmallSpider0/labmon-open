@@ -210,6 +210,12 @@ def home_key(h: dict) -> tuple:
     return ("host", str(h["id"]), wh) if is_standalone(h) else ("shared", wh)
 
 
+def reg_key(hid: str, home: str | None) -> str:
+    """登记视图（overview._regs）里一项的身份（唯一实现，#671 B4、#699）：主机与池入口按 id；域 domain 每个 worker_home 一份，键带上 home（制表符隔开，主机 id 里不会有）。
+    按主机找登记项、按登记项建索引的（overview._regs、collect.reg_queues、queuectl 的短期新登记）都用它，不各自按 host 认；页面同一口径是 common.js 的 regOf。"""
+    return f"{hid}\t{str(home or '').rstrip('/')}" if hid == DOMAIN else hid
+
+
 def _check_num(hid: str, key: str, v, *, positive: bool = False) -> None:
     if v is None:
         return
@@ -2472,8 +2478,8 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
             pm = {}
     for phid in list(dict.fromkeys(q["host"] for q in queues if is_shared_host(q.get("host")) and q["host"] not in ids)):
         if phid == DOMAIN:
-            # 一个项目的域登记只在一块盘上（pool.domain_home 在 queue new、worker add、搬进域时守住，#699）：登记所在的那块盘就是域盘。
-            # 分在几块盘上只会是快照没跟上时两次新建撞在一起，那时对它的各项操作都报 409 让先撤掉一块；这里取排在前面的那块，不随车道顺序变
+            # 一个项目的域登记只在一块盘上（pool.domain_home 在 queue new、worker add、搬进域时守住，#699）：collect.reg_queues 按本轮看到的登记
+            # 把项目的域车道都标成这块盘（换盘后留着的旧车道不决定）。分在几块盘上只会是快照没跟上时两次新建撞在一起，各项操作都报 409；这里取排在前面的那块，不随车道顺序变
             home = min((q["reg_home"] for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), default=None)
             if not home:
                 continue

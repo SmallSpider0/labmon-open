@@ -787,10 +787,16 @@ def project_longq() -> dict:
 
 
 def overview_shared() -> dict:
-    """#581、#671：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行（pool.queue_text 同一说法）。"""
+    """#581、#671：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行（pool.queue_text 同一说法）。
+    同盘域 domain（#671 B4、#699）：两个项目各在一块盘上有域登记，登记视图里有两项 host 都是 domain（config.reg_key 按盘分开），proj-a 那项排在前面。"""
     d = copy.deepcopy(overview())
     for p in d["pool"]["pools"]:
         p["queue"]["aid"] = {"n": 1, "rows": 1}
+    dom = lambda home, pid, root, jobs: {"host": "domain", "label": "同盘共享清单", "state": "pool", "pool_id": "domain", "returned": None, "home": home,  # noqa: E731
+                                         "standalone": False, "stale": False, "t": NOW, "queues": [{"root": root, "jobs": jobs, "project": pid, "stop": None, "gpus": None,
+                                                                                                    "added": "2026-12-01 10:00", "added_t": NOW - H, "shared": "domain"}]}
+    i = next(k for k, x in enumerate(d["regs"]) if x["state"] == "returned")
+    d["regs"][i:i] = [dom("/data/me/labmon", "proj-a", "/data/me/proj-a/pd", "jobs/d.txt"), dom("/data/other/labmon", "proj-b", "/data/other/proj-b/pd", "jobs/e.txt")]
     return d
 
 

@@ -942,6 +942,48 @@ user_root_prefix = "/data/lab/{user}"
         save_json(state_dir() / "snapshot.json", {"regs": []})
         self.assertIn("几个共享盘", PJ.check_compute_target("pa", "domain") or "")              # 还没有登记：可用算力要在一块盘上
 
+    def test_domain_lane_reads_current_disk(self):
+        # #699（Codex 审查）：读侧按本轮看到的登记定域盘，不让缓存的旧车道决定。先撤掉 A 盘上的、再在 B 盘新建以后，
+        # 经真实的 reg_queues → with_queues：合成的域主机在 B 盘、新清单由 B 盘上的主机代读；旧车道过了 REG_GONE_S 不因别的盘上有慢主机而算“暂时看不到”
+        from labmon import collect as C
+        self._two_disks("h3")
+        cfg = PJ.load_cfg("pa")
+        sd = self.d / "out" / ".labmon"
+        sd.mkdir(parents=True)
+        t = 1_700_000_000.0
+        reg = lambda home, root, jobs: {"host": "domain", "state": "pool", "home": home, "stale": False,  # noqa: E731
+                                        "queues": [{"root": root, "jobs": jobs, "project": "pa", "shared": "domain"}]}
+        C.lanes_cfg(cfg, {"regs": [reg("/data/lab/labmon", "/data/lab/pa", "jobs/old.txt")]}, sd, t)
+        cur = {"regs": [reg("/data/other/labmon", "/data/other/pa", "jobs/new.txt")]}
+        e = C.lanes_cfg(cfg, cur, sd, t + 30)
+        dom = next(h for h in e["hosts"] if h["id"] == "domain")
+        self.assertEqual(dom["worker_home"].rstrip("/"), "/data/other/labmon")
+        lanes = {q["jobs"]: q for q in e["queues"] if q["host"] == "domain"}
+        self.assertEqual(set(lanes), {"jobs/old.txt", "jobs/new.txt"})                    # 旧车道还在 REG_KEEP_S 里
+        self.assertEqual(lanes["jobs/new.txt"]["read_via"], "h3")
+        h3 = {"host": "h3", "state": "active", "home": "/data/other/labmon", "stale": False, "queues": []}
+        qs, _ = C.reg_queues(cfg, cur["regs"] + [h3], load_json(sd / "reg_lanes.json", {}), t + C.REG_GONE_S + 60, {"h3"})   # B 盘上的 h3 慢：只影响 B 盘上的域车道
+        live = {q["jobs"]: q["reg_live"] for q in qs if q.get("host") == "domain"}
+        self.assertEqual(live, {"jobs/old.txt": False, "jobs/new.txt": True})
+
+    def test_project_idle_checks_only_own_domain_disk(self):
+        # #699 扫查：删项目前核收尾，域按本项目那一项（有本项目清单的）定盘；登记视图里别的项目在另一块盘上的域项不顶掉它，
+        # 那块盘上没有在用主机也不该挡住本项目
+        from labmon import overview as OV
+        dom = lambda home, pid: {"host": "domain", "state": "pool", "home": home, "queues": [{"root": "/x/" + pid, "jobs": "j.txt", "project": pid, "shared": "domain"}]}  # noqa: E731
+        glob = {"hosts": [], "regs": [dom("/data/lab/labmon", "pa"), dom("/data/nowhere/labmon", "pb")]}
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def fake_gather(targets, fn, *a):
+            seen.append(sorted(targets))
+            raise Stop
+        with mock.patch.object(OV.L, "gather", side_effect=fake_gather), self.assertRaises(Stop):
+            OV.check_project_idle("pa", {"regs": []}, {"hosts": []}, {"hosts": [], "lanes": []}, glob)
+        self.assertEqual(seen, [[("shared", "/data/lab/labmon")]])
+
     def test_domain_regs_on_two_disks_not_merged(self):
         # #699：登记分在两块盘上（快照没跟上时两次新建撞了）不猜：同一路径两块盘都有的拒绝，只在一块盘上的清单可以单独撤，新建一律拒
         A_HOME, B_HOME = "/data/lab/labmon", "/data/other/labmon"

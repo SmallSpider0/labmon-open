@@ -768,7 +768,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         rc, out = AG.worker_run_out(h, sub, args, gpus=gpus, user_fence=user_fence, user_fence_child=user_fence_child, **opts)
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
-            QCTL.forget_reg(hid, args[0], args[1])
+            QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
         elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
@@ -886,7 +886,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
-        QCTL.forget_reg(hid, args[0], args[1])
+        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
     elif sub == "add" and rc == 0 and len(args) == 2 and not is_standalone(h):
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
