@@ -1268,6 +1268,23 @@ def sync_agent_state(
         recovered_from_down = (not closing) and (old_state != "online" or old_down_at is not None)
         wake = closing or recovered_from_down or (eff_phase != old_phase) or ((grace_until is not None) != old_grace) or ((handover_until is not None) != old_ho)
 
+        # 超时转 down 后同实例恢复同步：撤销 _expire_unlocked 写入的 timeout_inst 合成失败用量行，
+        # 防止之后真实 worker 上报的真实 root/queue 终态行与旧合成行并存造成双份统计（#739）
+        if recovered_from_down:
+            iid = str(rec.get("instance_id") or "")
+            root = _root_for(hid)
+            settled_to_drop: set[tuple[int, str, str, str]] = set()
+            for j in rec.get("jobs") or []:
+                if isinstance(j, dict) and j.get("timeout_settled") and j.get("id") and j.get("start_ts") is not None:
+                    settled_to_drop.add((round(float(j["start_ts"])), str(j["id"]), root, EPHEMERAL_QUEUE))
+            if iid:
+                for _, r in DB.query_usage(host=hid, project=pid, queue=EPHEMERAL_QUEUE, timeout_inst=iid):
+                    if r.get("s") is not None and r.get("n"):
+                        settled_to_drop.add((round(float(r["s"])), str(r["n"]), str(r.get("root") or root), EPHEMERAL_QUEUE))
+            if settled_to_drop:
+                DB.drop_usage_rows(hid, settled_to_drop)
+            jobs = [j for j in jobs if not (isinstance(j, dict) and j.get("timeout_settled"))]
+
         state = "online"
         down_at = None
         down_reason = None
@@ -1289,6 +1306,8 @@ def sync_agent_state(
             else:
                 released = released_raw is not False
                 release_reason = release_reason_raw or ("已正常释放" if released else None)
+                if not released:
+                    down_reason = release_reason_raw or "守护进程已退出（未释放计费实例）"
                 jobs = [j for j in jobs if j.get("status") != "running"]
 
         want_stop = bool(rec.get("want_stop")) and not closing

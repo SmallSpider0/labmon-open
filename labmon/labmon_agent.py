@@ -274,8 +274,15 @@ _PURE_MOD_CACHE: Dict[str, Any] = {}
 
 
 def _load_worker_pure(worker_home: Optional[str] = None, *, require: Optional[str] = None):
-    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home 或与本文件同目录）；若旧包缺 require 属性则顺延下一候选。"""
+    """优先复用唯一共享模块 worker/pure.py（已部署到 worker_home、包内导入或与本文件同目录）；若旧包缺 require 属性则顺延下一候选。"""
     import importlib.util
+    if __package__:
+        try:
+            from .worker import pure as _pkg_pure  # type: ignore[import-not-found]
+            if not require or hasattr(_pkg_pure, require):
+                return _pkg_pure
+        except Exception:  # noqa: BLE001
+            pass
     cands = []
     if worker_home:
         cands.append(os.path.join(worker_home, "worker", "pure.py"))
@@ -1942,7 +1949,11 @@ class EphemeralAgent(LabmonAgent):
         self.label = (label or host_id).strip()
         self.local_dir = ld
         self.ttl_s = int(ttl_s)
-        self.started_at = float(started_at) if started_at is not None else float(clock())
+        if started_at is not None:
+            self.started_at = float(started_at)
+        else:
+            wp_st = _load_worker_pure(wh, require="detect_started_at")
+            self.started_at = float(wp_st.detect_started_at(now=float(clock()))) if wp_st is not None else float(clock())
         self.accel = accel
         self.cu_rate = cu_rate
         self.drive_root = _expand(drive_root) if drive_root else None
@@ -1973,9 +1984,10 @@ class EphemeralAgent(LabmonAgent):
         self._released: Optional[bool] = None
         self._release_reason: Optional[str] = None
         self._finish_reason: Optional[str] = None
+        self._want_unassign: bool = False
         self._unassigned: bool = False
         self._auto_exit: bool = bool(
-            self.jobs_file or self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
+            self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
         )
 
     def _apply_host_cfg(self, hc: dict) -> bool:
@@ -2241,6 +2253,7 @@ class EphemeralAgent(LabmonAgent):
                 self._wake_sync.set()
             if now >= self._handover_until:
                 self._finish_reason = "交棒待命超时自动释放"
+                self._want_unassign = True
                 return True
             return False
 
@@ -2331,14 +2344,16 @@ class EphemeralAgent(LabmonAgent):
         self._grace_until = None
         self._handover_until = None
         self._flush_pending_tails(budget_s=15.0)
-        # 3b. 发送终态 closing=True sync（失败最多重试 3 次，确认 200 后才结束）
+        # 3b. 发送终态 closing=True sync（released 严格与是否真正释放计费实例一致，绝不出现“标记已释放却继续计费”的分裂）
+        will_unassign = bool(remote_stop or self.unassign or self._want_unassign)
         self._closing = True
-        self._released = True
-        self._release_reason = (
-            "看板远程停止实例"
-            if remote_stop
-            else (self._finish_reason or "临时实例已正常退出")
-        )
+        self._released = will_unassign
+        if remote_stop:
+            self._release_reason = "看板远程停止实例"
+        elif will_unassign:
+            self._release_reason = self._finish_reason or "临时实例已正常释放"
+        else:
+            self._release_reason = self._finish_reason or "守护进程已退出（未释放计费实例）"
         closed_ok = False
         last_code = 0
         for attempt in range(3):
@@ -2357,56 +2372,69 @@ class EphemeralAgent(LabmonAgent):
                 time.sleep(0.3 * (attempt + 1))
         if not closed_ok:
             _log("终态释放 sync 未获服务端确认（HTTP %s）" % last_code)
-        # 4. 按需释放 Colab 计费运行时
-        if remote_stop or self.unassign:
+        # 4. 按需释放 Colab 计费运行时（与上方 will_unassign 严格同源）
+        if will_unassign:
             self._unassigned = bool(self._unassign_fn())
             if self._unassigned:
                 _log("已调用 Colab runtime.unassign() 释放计费实例")
 
     def run_ephemeral(self) -> int:
-        """完整临时 Agent 运行闭环：注册 → 启统一 worker → 首跳 sync 打 LABMON_ONLINE → 双线程守护与生命周期收尾。"""
+        """完整临时 Agent 运行闭环：注册 → 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
         self.register()
         self.start_local_worker()
-        ok, code = self.sync_once()
-        if ok:
-            print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
-            self._online_printed = True
-        t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
-        t_poll.start()
-        backoff = 2.0
         auth_failed = False
-        while not self._stop.is_set() and not self._remote_stop.is_set():
-            if self._check_lifecycle():
-                break
-            wait_s = min(float(self.interval), 1.0 if self._auto_exit else float(self.interval))
-            self._wake_sync.wait(wait_s)
-            woke = self._wake_sync.is_set()
-            self._wake_sync.clear()
-            if self._stop.is_set() or self._remote_stop.is_set():
-                break
-            if self._check_lifecycle():
-                break
-            if woke or not self._online_printed or (time.monotonic() >= getattr(self, "_next_sync_mono", 0.0)):
-                try:
-                    ok, code = self.sync_once()
-                except Exception as e:  # noqa: BLE001
-                    _log("临时 Agent 同步异常：%s" % e)
-                    ok, code = False, 0
-                if ok:
-                    backoff = 2.0
-                    self._next_sync_mono = time.monotonic() + float(self.interval)
-                    if not self._online_printed:
-                        print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
-                        self._online_printed = True
-                elif code == 401:
-                    _log("临时 Agent 令牌已失效（401），结束运行")
-                    auth_failed = True
+        try:
+            t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
+            t_poll.start()
+            backoff = 2.0
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("首次状态同步网络异常（将在后台重试）：%s" % e)
+                ok, code = False, 0
+            if ok:
+                print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
+                self._online_printed = True
+                self._next_sync_mono = time.monotonic() + float(self.interval)
+            elif code == 401:
+                _log("首次状态同步鉴权失效（401），结束运行")
+                auth_failed = True
+            else:
+                self._next_sync_mono = time.monotonic() + backoff
+                backoff = min(30.0, backoff * 2.0)
+            while not auth_failed and not self._stop.is_set() and not self._remote_stop.is_set():
+                if self._check_lifecycle():
                     break
-                else:
-                    self._next_sync_mono = time.monotonic() + backoff
-                    backoff = min(30.0, backoff * 2.0)
-        remote_stop = self._remote_stop.is_set()
-        self._shutdown(remote_stop=remote_stop, auth_failed=auth_failed)
+                wait_s = min(float(self.interval), 1.0 if self._auto_exit else float(self.interval))
+                self._wake_sync.wait(wait_s)
+                woke = self._wake_sync.is_set()
+                self._wake_sync.clear()
+                if self._stop.is_set() or self._remote_stop.is_set():
+                    break
+                if self._check_lifecycle():
+                    break
+                if woke or not self._online_printed or (time.monotonic() >= getattr(self, "_next_sync_mono", 0.0)):
+                    try:
+                        ok, code = self.sync_once()
+                    except Exception as e:  # noqa: BLE001
+                        _log("临时 Agent 同步异常：%s" % e)
+                        ok, code = False, 0
+                    if ok:
+                        backoff = 2.0
+                        self._next_sync_mono = time.monotonic() + float(self.interval)
+                        if not self._online_printed:
+                            print("%s host_id=%s instance_id=%s" % (ONLINE_MARK, self.host_id, self.instance_id), flush=True)
+                            self._online_printed = True
+                    elif code == 401:
+                        _log("临时 Agent 令牌已失效（401），结束运行")
+                        auth_failed = True
+                        break
+                    else:
+                        self._next_sync_mono = time.monotonic() + backoff
+                        backoff = min(30.0, backoff * 2.0)
+        finally:
+            remote_stop = self._remote_stop.is_set()
+            self._shutdown(remote_stop=remote_stop, auth_failed=auth_failed)
         return 0
 
 

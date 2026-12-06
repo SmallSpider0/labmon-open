@@ -929,6 +929,192 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             timeout=20,
         ))
 
+    def test_started_at_reuses_worker_pure_detect_started_at(self):
+        """复审回归 P1：未传 --started-at 时复用 worker.pure.detect_started_at() 探测容器真实开机时刻，不把 Agent 启动当 24h 起点。"""
+        from labmon import labmon_ephemeral as LE
+        from labmon.worker import pure as WP
+
+        now = time.time()
+        boot_20h_ago = round(now - 20 * 3600, 3)
+
+        class _FakeStat:
+            st_ctime = boot_20h_ago
+
+        orig_stat = os.stat
+
+        def _fake_stat(path, *a, **kw):
+            if str(path) == "/proc/1":
+                return _FakeStat()
+            return orig_stat(path, *a, **kw)
+
+        with mock.patch("os.stat", side_effect=_fake_stat):
+            self.assertAlmostEqual(WP.detect_started_at(now=now), boot_20h_ago, delta=0.5)
+            self.assertAlmostEqual(LE.detect_started_at(now=now), boot_20h_ago, delta=0.5)
+            ag = LA.EphemeralAgent(
+                urls=[self.base_url], project="proj-a", host_id="colab-boot20h-1",
+                token=self.alice_tok, worker_dir=str(self.tmp / "w-boot20h"),
+                clock=lambda: now,
+            )
+            self.assertAlmostEqual(ag.started_at, boot_20h_ago, delta=0.5)
+            reg = ag.register()
+            # 距 24h 截止线应只剩 ~4 小时，而非 24 小时
+            rem_h = (float(reg["ttl_end"]) - now) / 3600.0
+            self.assertGreater(rem_h, 3.5)
+            self.assertLess(rem_h, 4.5)
+            put_files, _ = AG._load_put("colab-boot20h-1")
+            dl_rem_h = (float(put_files["sched.json"]["lease_deadline"]) - now) / 3600.0
+            self.assertGreater(dl_rem_h, 3.5)
+            self.assertLess(dl_rem_h, 4.5)
+
+    def test_keep_vm_handover_timeout_actually_unassigns_vm(self):
+        """复审回归 P1：仅传 --keep-vm（未另加 --unassign）交棒超时必须实际调用 runtime.unassign()；本地手动中断则不谎报 released=True。"""
+        fake_now = [1_750_000_000.0]
+        unassigned: list[bool] = []
+        wdir = self.tmp / "w-keep-timeout"
+        jobs_f = self.tmp / "keep_timeout_jobs.txt"
+        jobs_f.write_text(f"kt1 | {sys.executable} -c \"print('kt1')\"  # gpus=0\n", encoding="utf-8")
+
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-keepto-1",
+            token=self.alice_tok, worker_dir=str(wdir),
+            jobs_file=str(jobs_f), keep_vm=True, handover_grace=10.0,
+            unassign=False, interval=1, poll_timeout=1, worker_tick_s=0.3,
+            clock=lambda: fake_now[0],
+            unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        try:
+            self.assertTrue(_wait_until(lambda: ag._handover_until is not None, timeout=15))
+            # 推进时钟超过交棒期限 10 秒
+            fake_now[0] += 15.0
+            t_ag.join(timeout=15)
+            self.assertFalse(t_ag.is_alive())
+            self.assertEqual(len(unassigned), 1, "仅设 --keep-vm 交棒超时必须实际调用 runtime.unassign()")
+            rec = json.loads(EP._file("colab-keepto-1").read_text("utf-8"))
+            self.assertTrue(rec.get("released"))
+        finally:
+            if t_ag.is_alive():
+                ag.stop()
+                t_ag.join(timeout=10)
+
+        # 对照：本地手动中断（未开 unassign、非远程停止、非交棒超时）不调 unassign 且不上报 released=True
+        unassigned2: list[bool] = []
+        ag2 = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-manual-exit",
+            token=self.alice_tok, worker_dir=str(self.tmp / "w-manual"),
+            unassign=False, keep_vm=False,
+            unassign_fn=lambda: (unassigned2.append(True) or True),
+        )
+        ag2.register()
+        ag2._shutdown(remote_stop=False)
+        self.assertEqual(unassigned2, [])
+        rec2 = json.loads(EP._file("colab-manual-exit").read_text("utf-8"))
+        self.assertFalse(rec2.get("released"), "未调用 unassign 的退出绝不应谎报 released=True")
+
+    def test_recovered_agent_drops_timeout_settled_usage_rows(self):
+        """复审回归 P2：临时 Agent 断连超 TTL 被 tick 误结转后恢复同步并上报真实终态，必须撤销旧 timeout_inst 合成失败行防止双计。"""
+        from labmon import store as ST
+
+        now = time.time()
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-rec-dedup", "instance_id": "inst-dedup-1",
+            "accel": "A100", "cu_rate": 10.0, "ttl_s": 90,
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        ag_tok = reg["agent_token"]
+
+        # 1. 上报正在运行的 job_mid
+        t_start = now - 3600
+        st1, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now - 600),
+            "status": {
+                "t": now - 600, "host": "colab-rec-dedup", "pid": 777,
+                "info": {"os": "linux", "nproc": 12, "mem": {"limit": 80.0, "used": 10.0},
+                         "gpus": [{"i": 0, "uuid": "GPU-DD0", "name": "NVIDIA A100", "total": 40960, "used": 12000, "free": 28960, "util": 80}]},
+                "running": [{"name": "job_mid", "project": "proj-a", "gpus": ["GPU-DD0"], "t0": t_start}],
+                "waiting": [], "queues": [], "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now - 600, "lanes": []},
+            },
+            "ephemeral_meta": {"closing": False, "phase": "running", "accel": "A100", "cu_rate": 10.0},
+        }, token=ag_tok)
+        self.assertEqual(st1, 200)
+
+        # 2. 模拟断连超 TTL，tick() 将 job_mid 误结转为带 timeout_inst 的 failed 合成行
+        rp = EP._file("colab-rec-dedup")
+        rec = json.loads(rp.read_text("utf-8"))
+        rec["last_seen"] = now - 500
+        rec["last_push_t"] = now - 500
+        rp.write_text(json.dumps(rec), encoding="utf-8")
+        EP.tick(t=now - 10)
+        rows_after_tick = ST.query_usage(host="colab-rec-dedup")
+        self.assertEqual(len(rows_after_tick), 1)
+        self.assertEqual(rows_after_tick[0][1].get("timeout_inst"), "inst-dedup-1")
+        self.assertEqual(rows_after_tick[0][1].get("st"), "failed")
+
+        # 3. 同一实例恢复同步并上报 job_mid 在断连期间已跑完的真实 queue="jobs.txt" 终态行
+        st2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now),
+            "status": {
+                "t": now, "host": "colab-rec-dedup", "pid": 777,
+                "info": {"os": "linux", "nproc": 12, "mem": {"limit": 80.0, "used": 4.0},
+                         "gpus": [{"i": 0, "uuid": "GPU-DD0", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+                "running": [], "waiting": [], "queues": [], "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            },
+            "usage": [{
+                "t0": t_start, "t1": now, "project": "proj-a", "name": "job_mid",
+                "rc": "0", "root": "/content/proj-a", "queue": "jobs.txt", "gpus": ["GPU-DD0"],
+            }],
+            "ephemeral_meta": {"closing": False, "phase": "running", "accel": "A100", "cu_rate": 10.0},
+        }, token=ag_tok)
+        self.assertEqual(st2, 200)
+
+        # 4. 旧 timeout_inst 合成失败行必须已彻底撤销，仅保留 1 条真实 done 记录且无双计
+        rows_final = ST.query_usage(host="colab-rec-dedup")
+        self.assertEqual(len(rows_final), 1, f"不应留下双份用量行：{rows_final}")
+        self.assertEqual(rows_final[0][1].get("st"), "done")
+        self.assertEqual(rows_final[0][1].get("queue"), "jobs.txt")
+        summ = EP.usage_summary(self.alice, days=7, now=now)
+        self.assertEqual(summ["jobs_done"], 1)
+        self.assertEqual(summ["jobs_failed"], 0)
+        self.assertAlmostEqual(summ["total_gpu_hours"], 1.0, delta=0.05)
+
+    def test_first_sync_network_error_retries_instead_of_orphaning_worker(self):
+        """复审回归 P1：首次 sync_once() 遇到 URLError 必须进入重试循环，绝不裸崩留下孤儿 worker。"""
+        unassigned: list[bool] = []
+        wdir = self.tmp / "w-first-sync-err"
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-firsterr-1",
+            token=self.alice_tok, worker_dir=str(wdir),
+            interval=1, poll_timeout=1, worker_tick_s=0.3,
+            unassign=True, unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        real_sync = ag.sync_once
+        calls = {"n": 0}
+
+        def _flaky_first_sync():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.URLError("simulated connection reset")
+            return real_sync()
+
+        ag.sync_once = _flaky_first_sync  # type: ignore[method-assign]
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        try:
+            # 首次异常后应自动重试成功并打印 LABMON_ONLINE
+            self.assertTrue(_wait_until(lambda: ag._online_printed, timeout=15), f"首次同步异常后未成功重试上线（calls={calls['n']}）")
+            self.assertGreaterEqual(calls["n"], 2)
+            # 远程停止仍能正常唤醒并执行 _shutdown + unassign
+            EP.request_stop("colab-firsterr-1", who="alice")
+            t_ag.join(timeout=15)
+            self.assertFalse(t_ag.is_alive())
+            self.assertEqual(len(unassigned), 1)
+        finally:
+            if t_ag.is_alive():
+                ag.stop()
+                t_ag.join(timeout=10)
+
+
 
 
 if __name__ == "__main__":

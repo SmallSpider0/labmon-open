@@ -277,6 +277,27 @@ def external_run_dirs(data_root, project, root, jobs):
     return list_path(base, "state"), list_path(base, "logs"), slug
 
 
+def detect_started_at(now=None):
+    """估算容器/临时实例真实启动时刻（唯一实现，供 labmon_ephemeral 与 labmon_agent 共用，#739）：
+    优先读 Linux 容器 /proc/1 ctime，其次 /proc/uptime，失败回退当前时刻。"""
+    cur = time.time() if now is None else float(now)
+    try:
+        st = os.stat("/proc/1")
+        ct = float(st.st_ctime)
+        if 0 < cur - ct < 30 * 86400:
+            return round(ct, 3)
+    except OSError:
+        pass
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            up = float(fh.readline().split()[0])
+        if 0 <= up < 30 * 86400:
+            return round(cur - up, 3)
+    except (OSError, ValueError, IndexError):
+        pass
+    return round(cur, 3)
+
+
 # ---------- 文件签名与 JSONL ----------
 def file_sig(path, *, strict=False):
     """文件变没变的签名 (inode, 修改时刻纳秒, 大小)。按文件缓存读出内容的都拿它比：
