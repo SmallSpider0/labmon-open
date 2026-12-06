@@ -47,6 +47,7 @@ from labmon import link as LK  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import queuectl as QCTL  # noqa: E402
+from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
 
@@ -1288,8 +1289,150 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         }, token=tok_new)
         self.assertEqual(st_new, 200, body_new)
 
+    def test_ephemeral_sync_rejects_cross_project_usage_and_status(self):
+        """回归（#739 第 4 轮 P1）：普通用户为 proj-a 注册的临时 Agent 令牌严禁上报其他项目的 usage/events/regs/status。"""
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-iso-1", "instance_id": "inst-iso",
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok_a = reg["agent_token"]
+        now = int(time.time())
 
+        # 1. 伪造 proj-b 的 usage 记录：必须返回 403 且绝不落库
+        st_u, body_u = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": now,
+            "usage": [{
+                "project": "proj-b", "name": "forged-job", "rc": "0",
+                "t0": now - 60, "t1": now - 10, "min": 0.8, "gpus": ["GPU-X"],
+            }],
+        }, token=tok_a)
+        self.assertEqual(st_u, 403, body_u)
+        self.assertEqual(list(DB.query_usage(project="proj-b")), [])
 
+        # 2. 缺省 project 的 usage 记录同样拒绝
+        st_u2, body_u2 = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": now,
+            "usage": [{"name": "anon-job", "rc": "0", "t0": now - 60, "t1": now - 10}],
+        }, token=tok_a)
+        self.assertEqual(st_u2, 403, body_u2)
+
+        # 3. 伪造 status.todo / status.running / events / regs 指向 proj-b：均返回 403
+        for payload in (
+            {"clock": now, "status": {"t": now, "todo": [{"project": "proj-b", "jobs": ["steal"]}]}},
+            {"clock": now, "status": {"t": now, "running": [{"project": "proj-b", "name": "steal"}]}},
+            {"clock": now, "events": [{"t": now, "kind": "done", "project": "proj-b", "name": "steal"}]},
+            {"clock": now, "regs": [{"project": "proj-b", "root": "/tmp", "jobs": "j.txt"}]},
+        ):
+            st_x, body_x = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body=payload, token=tok_a)
+            self.assertEqual(st_x, 403, (payload, body_x))
+
+        # 4. 合法 proj-a 的 usage 与 status.todo 正常返回 200 并落库
+        st_ok, body_ok = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": now,
+            "status": {"t": now, "todo": [{"project": "proj-a", "jobs": ["real-job"]}]},
+            "usage": [{
+                "project": "proj-a", "name": "real-job", "rc": "0",
+                "t0": now - 60, "t1": now - 10, "min": 0.8, "gpus": ["GPU-A"],
+            }],
+        }, token=tok_a)
+        self.assertEqual(st_ok, 200, body_ok)
+        rows_a = [r for _, r in DB.query_usage(project="proj-a")]
+        self.assertEqual(len(rows_a), 1)
+        self.assertEqual(rows_a[0]["n"], "real-job")
+        self.assertEqual(list(DB.query_usage(project="proj-b")), [])
+
+    def test_concurrent_register_keeps_record_and_token_atomic(self):
+        """回归（#739 第 4 轮 P2）：两不同实例并发注册同一 host_id 时，落盘记录与有效令牌的 instance_id 严格一致。"""
+        entered = threading.Event()
+        release = threading.Event()
+        orig_issue = AG.issue_ephemeral_token
+
+        def slow_issue(hid, *args, **kwargs):
+            if kwargs.get("instance_id") == "inst-first":
+                entered.set()
+                release.wait(timeout=5.0)
+            return orig_issue(hid, *args, **kwargs)
+
+        results: dict[str, dict] = {}
+        errors: list[BaseException] = []
+
+        def worker_reg(iid: str) -> None:
+            try:
+                resp, _ = EP.register_agent(
+                    {"project": "proj-a", "host_id": "colab-conc-1", "instance_id": iid},
+                    who="alice", who_role="user",
+                )
+                results[iid] = resp
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(AG, "issue_ephemeral_token", side_effect=slow_issue):
+            t1 = threading.Thread(target=worker_reg, args=("inst-first",), daemon=True)
+            t2 = threading.Thread(target=worker_reg, args=("inst-second",), daemon=True)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=5.0), "inst-first 应已进入令牌颁发临界区")
+            t2.start()
+            time.sleep(0.08)   # 让 t2 尝试并发进入 register_agent，验证被同一把锁串行化
+            release.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(set(results.keys()), {"inst-first", "inst-second"})
+        rec = json.loads(EP._file("colab-conc-1").read_text("utf-8"))
+        winner = rec["instance_id"]
+        loser = "inst-second" if winner == "inst-first" else "inst-first"
+        self.assertEqual(winner, "inst-second")
+
+        # 胜出方凭其返回的令牌可正常 sync（200），落败方旧令牌返回 401，绝不出现双双鉴权失败
+        now = int(time.time())
+        st_win, body_win = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": now}, token=results[winner]["agent_token"])
+        self.assertEqual(st_win, 200, body_win)
+        st_lose, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": now}, token=results[loser]["agent_token"])
+        self.assertEqual(st_lose, 401)
+
+    def test_colab_launch_rejects_and_strips_abbreviated_token_options(self):
+        """回归（#739 第 4 轮 P2）：禁用 ephemeral 解析器选项缩写，并确保 _strip_secret_opts 彻底剥离可接受的缩写令牌选项。"""
+        import argparse
+
+        secret_ag = "lma_secret_abbrev_token_xyz"
+        secret_proj = "lmt_secret_proj_token_abc"
+
+        # 1. worker 解析器关闭 allow_abbrev，传入 --agent-tok 缩写直接本地报错退出（code 2），绝不透传远端
+        with self.assertRaises(SystemExit) as cm:
+            CL.launch_cli([
+                "worker",
+                "--project", "proj-a",
+                "--host-id", "colab-abbr-1",
+                "--url", self.base_url,
+                "--agent-tok", secret_ag,
+            ])
+        self.assertEqual(cm.exception.code, 2)
+
+        with self.assertRaises(SystemExit) as cm2:
+            LA.main([
+                "ephemeral",
+                "--project", "proj-a",
+                "--host-id", "colab-abbr-1",
+                "--url", self.base_url,
+                "--agent-tok", secret_ag,
+            ])
+        self.assertEqual(cm2.exception.code, 2)
+
+        # 2. 对允许缩写的解析器（如旧 run 路径或自定义 parser），_strip_secret_opts 同样完整剥离缩写选项与值
+        ap_abbrev = argparse.ArgumentParser(allow_abbrev=True)
+        ap_abbrev.add_argument("--project")
+        ap_abbrev.add_argument("--token")
+        ap_abbrev.add_argument("--agent-token")
+        ap_abbrev.add_argument("--ttl", type=int)
+        cleaned = CL._strip_secret_opts(
+            ["--project", "proj-a", "--agent-tok", secret_ag, "--tok=" + secret_proj, "--ttl", "180"],
+            ("--agent-token", "--token"),
+            parser=ap_abbrev,
+        )
+        self.assertEqual(cleaned, ["--project", "proj-a", "--ttl", "180"])
+        self.assertNotIn(secret_ag, " ".join(cleaned))
+        self.assertNotIn(secret_proj, " ".join(cleaned))
 
 
 if __name__ == "__main__":

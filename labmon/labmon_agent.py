@@ -2482,6 +2482,7 @@ def build_ephemeral_parser(ap: Optional[argparse.ArgumentParser] = None) -> argp
     p = ap if ap is not None else argparse.ArgumentParser(
         prog="labmon_agent ephemeral",
         description="在 Colab 等临时实例内以临时出站 Agent 模式运行统一 labmon/worker/",
+        allow_abbrev=False,
     )
     p.add_argument("--url", "--server", dest="url", default=None, help="看板公网/边缘入口地址（多个地址逗号分隔；缺省读 LABMON_URL）")
     p.add_argument("--project", required=True, help="项目 id（与 monitor.toml 一致）")
@@ -2650,7 +2651,11 @@ def _uninstall_service(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="labmon_agent", description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）")
+    ap = argparse.ArgumentParser(
+        prog="labmon_agent",
+        description="labmon 出站 HTTPS Agent 客户端（免入站 SSH）",
+        allow_abbrev=False,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     for name, desc in (("run", "前台或守护模式运行 Agent"), ("install", "安装为本机常驻服务（macOS launchd / Linux systemd）")):
@@ -2675,7 +2680,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_un = sub.add_parser("uninstall", help="卸载本机常驻 Agent 服务并清理令牌文件")
     p_un.add_argument("--host", required=True, help="host_id")
 
-    p_eph = sub.add_parser("ephemeral", help="在 Colab 等临时实例以临时出站 Agent 模式运行统一 labmon/worker/")
+    p_eph = sub.add_parser(
+        "ephemeral",
+        help="在 Colab 等临时实例以临时出站 Agent 模式运行统一 labmon/worker/",
+        allow_abbrev=False,
+    )
     build_ephemeral_parser(p_eph)
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)

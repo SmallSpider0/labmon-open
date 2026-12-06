@@ -849,7 +849,11 @@ def _merged_probe_spec(hid: str, h: dict) -> dict:
     with ch.cond:
         for pid in [k for k in ch.probe_specs if k in gone]:
             ch.probe_specs.pop(pid, None)
-        specs = list(ch.probe_specs.values())
+        if CP.host_caps(h).source == "ephemeral":
+            bound_pid = str(h.get("project") or "")
+            specs = [sp for pid, sp in ch.probe_specs.items() if pid == bound_pid]
+        else:
+            specs = list(ch.probe_specs.values())
     mounts: list[str] = []
     checks_by_id: dict[str, dict] = {}
     queues_by_key: dict[tuple, dict] = {}
@@ -932,6 +936,62 @@ def _clean_lines(raw, limit: int) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(x)[:1000] for x in raw[-limit:] if isinstance(x, str) and x.strip()]
+
+
+def _validate_ephemeral_payload(
+    hid: str,
+    bound_pid: str,
+    *,
+    status: dict | None,
+    events: list[dict],
+    usage: list[dict],
+    regs: list[dict],
+) -> None:
+    """校验临时 Agent 上报的所有项目归属字段严格限定在令牌绑定的单项目 bound_pid 内（#739）：
+    防止仅持有 proj-a 临时令牌的普通用户通过伪造 usage/events/regs/status 污染其他项目的统计、状态或跨主机依赖。"""
+    if not bound_pid:
+        raise U.Denied(403, f"临时主机 {hid} 未绑定有效项目，拒绝同步")
+    for row in usage:
+        p_main = row.get("project")
+        p_short = row.get("p")
+        if p_main is None and p_short is None:
+            raise U.Denied(403, f"临时主机 {hid} 的用量记录缺少所属项目 {bound_pid}")
+        if p_main is not None and str(p_main).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
+        if p_short is not None and str(p_short).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的用量记录")
+    for row in events:
+        p_val = row.get("project")
+        if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的事件记录")
+    for row in regs:
+        p_val = row.get("project")
+        if p_val is None or str(p_val).strip() != bound_pid:
+            raise U.Denied(403, f"临时主机 {hid} 仅限上报所属项目 {bound_pid} 的队列登记")
+    if isinstance(status, dict):
+        for key in ("running", "waiting", "external", "queues", "todo", "voided", "missing_needs", "cpu_over"):
+            items = status.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                p_val = item.get("project")
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的状态仅限包含所属项目 {bound_pid} 的条目")
+        plan = status.get("plan")
+        if isinstance(plan, dict) and isinstance(plan.get("lanes"), list):
+            for ln in plan["lanes"]:
+                if not isinstance(ln, dict):
+                    continue
+                p_val = ln.get("project")
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的推演计划仅限包含所属项目 {bound_pid} 的条目")
+        storage = status.get("storage")
+        if isinstance(storage, dict) and isinstance(storage.get("projects"), dict):
+            for p_val in storage["projects"].values():
+                if p_val is not None and str(p_val).strip() not in ("", bound_pid):
+                    raise U.Denied(403, f"临时主机 {hid} 的存储映射仅限包含所属项目 {bound_pid}")
 
 
 def sync(
@@ -1064,8 +1124,13 @@ def sync(
         is_eph = CP.host_caps(h).source == "ephemeral"
         ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
         eph_res: dict | None = None
+        bound_pid = str(h.get("project") or "").strip() if is_eph else ""
         if is_eph:
-            # 先在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
+            # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
+            _validate_ephemeral_payload(
+                hid, bound_pid, status=status, events=events, usage=usage, regs=regs,
+            )
+            # 再在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
             # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
             from . import ephemeral as EP
             eph_res = EP.sync_agent_state(
@@ -1103,6 +1168,7 @@ def sync(
                     enriched_usage = []
                     for row in usage:
                         r2 = dict(row)
+                        r2["project"] = bound_pid
                         r2["eph"] = 1
                         if accel_v and not r2.get("accel"):
                             r2["accel"] = accel_v

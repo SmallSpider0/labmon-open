@@ -1100,22 +1100,24 @@ def register_agent(
             "pushed_by": who,
         }
         save_json(_file(hid), rec)
+        # 令牌颁发、通道停止标志重置与初始 sched.json 置于同一 ephemeral 锁临界区内，
+        # 防止并发注册同一 host_id 时旧请求在锁外覆盖新实例的令牌与通道配置（#739）
+        raw_tok, tok_sum = AG.issue_ephemeral_token(
+            hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
+        )
+        ch = AG._chan(hid)
+        with ch.cond:
+            ch.stop_requested = False
+        end_ts = ttl_end(eff_started_at)
+        init_sched: dict = {
+            "t": round(t),
+            "standalone": True,
+            "allowed_projects": [pid],
+        }
+        if end_ts is not None:
+            init_sched["lease_deadline"] = round(end_ts)
+        AG.set_put(hid, {"sched.json": init_sched})
 
-    raw_tok, tok_sum = AG.issue_ephemeral_token(
-        hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
-    )
-    ch = AG._chan(hid)
-    with ch.cond:
-        ch.stop_requested = False
-    end_ts = ttl_end(eff_started_at)
-    init_sched: dict = {
-        "t": round(t),
-        "standalone": True,
-        "allowed_projects": [pid],
-    }
-    if end_ts is not None:
-        init_sched["lease_deadline"] = round(end_ts)
-    AG.set_put(hid, {"sched.json": init_sched})
     log_events([{
         "kind": "host_up",
         "host": hid,
@@ -3158,9 +3160,9 @@ def request_stop(hid: str, *, who: str, t: float | None = None) -> dict:
                 "msg": f"{who} 下发临时主机 {rec.get('label') or hid} 远程停止指令（{'即时唤醒 Agent 通道' if _is_agent_rec(rec) else '等待下次心跳生效'}）",
             }], t)
         is_ag = _is_agent_rec(rec)
-    if is_ag:
-        from . import agent as AG
-        AG.signal_ephemeral_stop(hid)
+        if is_ag:
+            from . import agent as AG
+            AG.signal_ephemeral_stop(hid)
     return {
         "ok": True,
         "host_id": hid,
