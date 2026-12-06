@@ -433,10 +433,11 @@ function colabDriveSec(dr, opts = {}) {
   }
   legend.push(["var(--bad)", "85% 预警线", ""]);
 
-  const remoteName = String(dr.remote || "").trim();
-  const cleanupCmd = `rclone cleanup ${remoteName || "<远端名>"}: && labmon colab sync`;
+  const remoteRaw = String(dr.remote || "").trim();
+  const remoteName = /^[A-Za-z0-9._-]+$/.test(remoteRaw) ? remoteRaw : "";
+  const cleanupCmd = `(f="\${LABMON_RCLONE_ENV:-\$HOME/.config/labmon/rclone-gdrive.env}"; [ -f "$f" ] && set -a && . "$f" && set +a; rclone cleanup ${remoteName || "<远端名>"}:) && labmon colab sync`;
   const trashCopyTip = remoteName
-    ? `复制本机终端清空命令（远端 ${remoteName}:）`
+    ? `复制本机终端清空命令（自动兼容 rclone-gdrive.env，远端 ${remoteName}:）`
     : "未上报 rclone 远端名，复制后请将 <远端名> 替换为本机 rclone 远端名";
   const trashActsHtml = hasTrash && trash > 0.01
     ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${esc(cleanupCmd)}" ${tip(trashCopyTip)}>复制清空命令</button></div><div class="sm mut drive-trash-note">看板不存 Google 凭据，请打开官方回收站或在本机终端执行命令清理${remoteName ? "" : "（请先将 <code>&lt;远端名&gt;</code> 替换为本机 rclone 远端名）"}。</div>`

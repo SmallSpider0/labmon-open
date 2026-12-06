@@ -416,7 +416,7 @@ module.exports = function register(ctx) {
     has(dAlert, 'href="https://drive.google.com/drive/trash"', "应提供直达 Drive 回收站官方链接");
     has(dAlert, 'target="_blank" rel="noopener"');
     has(dAlert, "打开 Drive 回收站 ↗");
-    has(dAlert, 'data-copy="rclone cleanup gdrive: &amp;&amp; labmon colab sync"', "有 remote 时应带入真实远端名");
+    has(dAlert, 'data-copy="(f=&quot;${LABMON_RCLONE_ENV:-$HOME/.config/labmon/rclone-gdrive.env}&quot;; [ -f &quot;$f&quot; ] &amp;&amp; set -a &amp;&amp; . &quot;$f&quot; &amp;&amp; set +a; rclone cleanup gdrive:) &amp;&amp; labmon colab sync"', "有 remote 时应带入真实远端名并兼容 rclone-gdrive.env");
     has(dAlert, "复制清空命令");
     has(dAlert, "看板不存 Google 凭据", "应附说明为何不由服务端代删");
     assertAllTablesInScroll(dAlert, "#768 colabDriveSec");
@@ -424,7 +424,7 @@ module.exports = function register(ctx) {
     const dNoRemote = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0.2, at: ${NOW - 60}}, {card: true})`);
     clean(dNoRemote, "#768 Drive 未达告警线但有回收站且无 remote");
     has(dNoRemote, 'class="drive-trash-acts"', "未达告警线但回收站 > 0.01 GiB 时也应显示快捷按钮");
-    has(dNoRemote, 'data-copy="rclone cleanup &lt;远端名&gt;: &amp;&amp; labmon colab sync"', "无 remote 时应用 <远端名> 占位");
+    has(dNoRemote, 'data-copy="(f=&quot;${LABMON_RCLONE_ENV:-$HOME/.config/labmon/rclone-gdrive.env}&quot;; [ -f &quot;$f&quot; ] &amp;&amp; set -a &amp;&amp; . &quot;$f&quot; &amp;&amp; set +a; rclone cleanup &lt;远端名&gt;:) &amp;&amp; labmon colab sync"', "无 remote 时应用 <远端名> 占位并兼容 rclone-gdrive.env");
     has(dNoRemote, "替换为本机 rclone 远端名");
 
     const dZero = run(O, `colabDriveSec({total_gb: 100, used_gb: 30, free_gb: 70, trash_gb: 0, remote: "gdrive", at: ${NOW - 60}}, {card: true})`);
