@@ -663,7 +663,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
       auto: "先识别目标机器类型（本机个人电脑/WSL2、NAT 后主机、公网/内网固定独立机、外租短租机、实验室集群机/共有算力池，或 Google Colab 临时实例），按最匹配的方式引导接入。",
       personal: "目标机器是我的个人电脑或 WSL2（macOS / Windows / Linux）：优先选用出站 HTTPS Agent（免开入站 SSH），提示我设置 CPU/内存/显存防卡顿上限；WSL2 工作目录放在 Linux ext4 盘（不要放在 /mnt/c 等 Windows 9p 盘）。",
       agent: "目标机器处于 NAT 后或不便开放入站 SSH：采用出站 HTTPS Agent 通道（`labmon host add --transport agent` 颁发绑定此主机的受限令牌并安装常驻 `labmon_agent.py`），绝不要求开放入站 sshd。",
-      standalone: "目标机器是实验室公共固定独立机或外租短租独立机：有入站 SSH 时采用看板专属 Ed25519 公钥（零私钥上传，只让我执行一行 authorized_keys 授权命令）；若为外租机同步登记到期时刻（`--lease-until`）开启临期保护。",
+      standalone: "目标机器是实验室公共固定独立机或外租短租独立机：有入站 SSH 时采用看板专属 Ed25519 公钥（零私钥上传，只让我执行一行 authorized_keys 授权命令）；若为外租机同步登记到期时刻（`--until`）开启临期保护。",
       pool: "目标机器属于实验室共享盘固定机或需要加入共有算力池：共享盘集群机与算力池由管理员在看板配置并校验共享域（出站 Agent 主机不可入池）；请协助核对 SSH/共享盘路径与权限，并在需要管理员操作时明确提示我转交管理员。",
       colab: "目标算力是我的个人 Google Colab 临时实例（不写入 hosts.toml，也不计入组内份额）：请按 skill 指导我用 `labmon colab launch` / `batch` / `relay` 以推模式接入心跳监控，并运行 `labmon colab sync` 同步 CU 余额与 Google Drive 额度（需要分布明细时加 `--scan-drive`）。绝不要向我索要 Google 账号密码或 OAuth 凭据。",
     }[scene];
@@ -738,7 +738,7 @@ function clientSec(M) {
     M.commit ? `<span class="sm mut" ${tip(`看板版本 ${M.commit.slice(0, 7)}`)}>客户端工具</span>` : "");
 }
 // 「我的 Colab」摘要徽标、近期用量与唯一主体渲染（#281、#288、#386、#395、#448、#468、#736）：总览右侧抽屉（#/colab）与「Colab」独立子页（#/fleet/colab）共用同一份实现与交互
-const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || (c.drive && c.drive.total_gb != null)));
+const colabHasData = c => !!(c && (c.balance != null || c.rate != null || (c.active != null && c.active > 0) || c.updated != null || c.expire_at || (c.drive && (c.drive.total_gb != null || c.drive.used_gb != null || c.drive.trash_gb != null || c.drive.free_gb != null))));
 function colabSummaryParts(M) {
   const C = M?.colab || {};
   const liveColabs = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up);
@@ -1684,7 +1684,7 @@ function newProjectDrawer() {
     <li>登记完成后项目会自动出现在总览与侧边栏，无需在网页手动填写表单。</li>
   </ol>`;
   const manual = `<details class="dfold" style="margin-top:8px"><summary class="sm mut">不用 AI，手动在项目目录命令行登记</summary>
-    <div class="sm mut" style="margin-top:6px;line-height:1.6">在项目根目录依次运行：<code>labmon host list</code> → <code>labmon project init --id &lt;项目ID&gt; --title "&lt;名称&gt;"</code> → <code>labmon check</code>。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
+    <div class="sm mut" style="margin-top:6px;line-height:1.6">按顺序执行：<code>labmon host list</code> 查看可用算力 → <code>labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;</code> 初始化远端项目目录 → 在本地项目根目录编写 <code>monitor.toml</code> → <code>labmon check -c monitor.toml</code> 校验 → <code>labmon project push -c monitor.toml</code> 正式登记到看板。详细流程见 <a href="${esc(DH.help("quickstart"))}">快速上手</a>。</div></details>`;
   return dHead(`<span class="fav">${icon("plus")}</span>`, "+ 新项目", "由 AI 助手在项目目录按 skill 登记，不从网页直接创建项目")
     + `<div class="db">${dSec("让 AI 帮你登记新项目（推荐）", aiPromptBox({
         prompt,

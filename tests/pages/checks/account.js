@@ -1269,6 +1269,8 @@ module.exports = function register(ctx) {
       for (const bad of ["Bearer ", "BEGIN PRIVATE KEY", "password=", "token="]) ok(!p.includes(bad), `场景 ${sc} 不得含敏感词 ${bad}`);
     }
     has(run(A, 'aiOnboardPrompt("https://192.0.2.10:8443/", "lan", {kind: "host", scene: "agent"})'), "本地 CA 公钥证书");
+    const stdP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "standalone"})');
+    has(stdP, "--until"); ok(!stdP.includes("--lease-until"), "外租到期参数应为 --until，不得写 --lease-until");
     has(run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "host", scene: "colab"})'), "labmon colab sync");
     const projP = run(A, 'aiOnboardPrompt("https://board.example/", "public", {kind: "project"})');
     has(projP, "labmon host list"); has(projP, "lab-experiments"); has(projP, "不在网页手动建项目");
@@ -1331,6 +1333,9 @@ module.exports = function register(ctx) {
     has(npDrw, "让 AI 帮你登记新项目（推荐）");
     has(npDrw, "复制给 AI 的登记项目提示词");
     has(npDrw, "不在网页手动建项目");
+    has(npDrw, "labmon project init &lt;主机|pool|pool:&lt;id&gt;&gt; &lt;项目名&gt;");
+    has(npDrw, "labmon project push -c monitor.toml");
+    ok(!npDrw.includes("--id ") && !npDrw.includes("--title "), "手动登记命令不应包含不受支持的 --id / --title 参数");
     ok(!npDrw.includes("<form"), "新建项目引导抽屉绝不应包含直接建项目的提交表单");
 
     // 5. 只读普通用户（write: false）：不显示「+ 新项目」与「接入主机」写引导

@@ -339,6 +339,8 @@ function colabDriveSec(dr, opts = {}) {
     </tr>`);
   };
 
+  let scanDriftNote = "";
+  const scanTimeTxt = sc?.at ? tsNear(sc.at) : "";
   if (sc) {
     const projs = Object.entries(sc.projects || {})
       .map(([k, v]) => [k, Math.max(0, Number(v) || 0)])
@@ -355,31 +357,52 @@ function colabDriveSec(dr, opts = {}) {
       ? Math.max(0, Number(sc.other_drive_gb) || 0)
       : Math.max(0, live - labmonSum);
 
+    // 始终以最新额度（live + trash = used）决定总占用条宽度（#736 Codex P2）：
+    // 扫描后若新增写入则补「未统计变动」斜纹段；若删除导致缓存分布大于最新活跃占用则等比缩放进 live 宽度并提示重扫
+    const scanLiveSum = labmonSum + otherVal;
+    const liveGap = live - scanLiveSum;
+    const shrinkScale = scanLiveSum > live + 0.05 && scanLiveSum > 0 ? live / scanLiveSum : 1;
+    const barP = gb => P(gb * shrinkScale);
+    const unscanned = liveGap > 0.05 ? liveGap : 0;
+    const driftSuffix = shrinkScale < 1
+      ? `（按最新活跃占比缩放；缓存扫于 ${scanTimeTxt || "早前"}）`
+      : "";
+
     const topProjs = projs.slice(0, 6), restProjs = projs.slice(6);
     for (const [p, gb] of topProjs) {
-      segs.push(seg(P(gb), color(p), `项目 ${p}：${fmtGb(gb)} GiB`, p));
+      segs.push(seg(barP(gb), color(p), `项目 ${p}：${fmtGb(gb)} GiB${driftSuffix}`, p));
       legend.push([color(p), `${p} ${fmtGb(gb)}`, ""]);
     }
     if (restProjs.length) {
       const rb = restProjs.reduce((a, [, v]) => a + v, 0);
-      segs.push(seg(P(rb), "var(--faint)", `其余 ${restProjs.length} 个项目：${fmtGb(rb)} GiB`, "其他项目"));
+      segs.push(seg(barP(rb), "var(--faint)", `其余 ${restProjs.length} 个项目：${fmtGb(rb)} GiB${driftSuffix}`, "其他项目"));
       legend.push(["var(--faint)", `其余项目 ${fmtGb(rb)}`, ""]);
     }
     if (sharedSum > 0) {
       const shTip = sharedEntries.map(([k, v]) => `${DRIVE_SHARED_LABELS[k] || k}：${fmtGb(v)} GiB`).join("\n");
-      segs.push(seg(P(sharedSum), "var(--faint)", `labmon 共享目录：${fmtGb(sharedSum)} GiB\n${shTip}`, "共享"));
+      segs.push(seg(barP(sharedSum), "var(--faint)", `labmon 共享目录：${fmtGb(sharedSum)} GiB${driftSuffix}\n${shTip}`, "共享"));
       legend.push(["var(--faint)", `共享目录 ${fmtGb(sharedSum)}`, ""]);
     }
     if (otherVal > 0.01) {
       const othTip = scope === "labmon_only"
-        ? `Drive 其他文件：约 ${fmtGb(otherVal)} GiB（仅扫 labmon/，按活跃占用反推，不含私有路径）`
-        : `Drive 其他非 labmon 文件：${fmtGb(otherVal)} GiB（脱敏汇总，不列私有路径）`;
-      segs.push(seg(P(otherVal), "var(--muted)", othTip, "Drive 其他", "hatch"));
+        ? `Drive 其他文件：约 ${fmtGb(otherVal)} GiB（仅扫 labmon/，按活跃占用反推，不含私有路径）${driftSuffix}`
+        : `Drive 其他非 labmon 文件：${fmtGb(otherVal)} GiB（脱敏汇总，不列私有路径）${driftSuffix}`;
+      segs.push(seg(barP(otherVal), "var(--muted)", othTip, "Drive 其他", "hatch"));
       legend.push(["var(--muted)", `Drive 其他 ${fmtGb(otherVal)}`, "hatch"]);
+    }
+    if (unscanned > 0.05) {
+      const gapTip = `扫描后新增或未统计占用：${fmtGb(unscanned)} GiB（最新活跃 ${fmtGb(live)} GiB − 缓存分布 ${fmtGb(scanLiveSum)} GiB；运行 labmon colab sync --scan-drive 刷新）`;
+      segs.push(seg(P(unscanned), "color-mix(in srgb, var(--accent) 45%, var(--muted))", gapTip, "未统计变动", "hatch"));
+      legend.push(["color-mix(in srgb, var(--accent) 45%, var(--muted))", `未统计变动 ${fmtGb(unscanned)}`, "hatch"]);
     }
     if (trash > 0.01) {
       segs.push(seg(P(trash), "var(--warn)", `回收站：${fmtGb(trash)} GiB（清空 Drive 回收站可释放）`, "回收站", "hatch"));
       legend.push(["var(--warn)", `回收站 ${fmtGb(trash)}`, "hatch"]);
+    }
+    if (Math.abs(liveGap) >= 0.5) {
+      scanDriftNote = liveGap > 0
+        ? `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布多 ${fmtGb(liveGap)} GiB（已以斜纹标出「未统计变动」），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`
+        : `进度条已按最新额度（已用 ${fmtGb(used)} GiB）绘制；当前活跃占用较${scanTimeTxt ? ` ${scanTimeTxt}` : "上次"}缓存分布少 ${fmtGb(-liveGap)} GiB（进度条按最新占比缩放），可运行 <code>labmon colab sync --scan-drive</code> 刷新分布。`;
     }
 
     for (const [p, gb] of projs) {
@@ -391,6 +414,9 @@ function colabDriveSec(dr, opts = {}) {
     }
     if (otherVal > 0.01 || scope === "labmon_only") {
       addBkRow("var(--muted)", "hatch", "Drive 其他文件", scope === "labmon_only" ? "未扫全盘 · 总额反推" : "非 labmon · 脱敏汇总", otherVal);
+    }
+    if (unscanned > 0.05) {
+      addBkRow("color-mix(in srgb, var(--accent) 45%, var(--muted))", "hatch", "未统计变动", "扫描后新增，待 --scan-drive 更新", unscanned);
     }
     if (trash > 0.01) {
       addBkRow("var(--warn)", "hatch", "回收站（可清理）", "清空 Drive 回收站释放", trash);
@@ -414,6 +440,9 @@ function colabDriveSec(dr, opts = {}) {
       kind: high ? "bad" : "warn",
       html: `回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：在 Google Drive 清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。`,
     });
+  }
+  if (scanDriftNote) {
+    banners.push({kind: "info", html: scanDriftNote});
   }
   if (scope === "labmon_only") {
     banners.push({
@@ -459,7 +488,7 @@ function colabDriveSec(dr, opts = {}) {
     barHtml: storageBar(segs, {warnPct: 85, warnTip: "使用率超过 85% 提醒清理 Google Drive 或清空回收站", legend}),
     banners,
     trendHtml,
-    breakdownTitle: bkRows.length ? "按项脱敏占用分布（仅汇总白名单项目与共享目录，不展示私有路径）" : "",
+    breakdownTitle: bkRows.length ? `按项脱敏占用分布${scanTimeTxt ? `（分布扫于 ${esc(scanTimeTxt)}）` : ""}（仅汇总白名单项目与共享目录，不展示私有路径）` : "",
     breakdownCols: [["分类 / 项目", false], ["占用", false], ["占总盘", true]],
     breakdownRows: bkRows,
     footHtml: `仅本人可见 · 手动刷新分布可在本机运行 <code>labmon colab sync --scan-drive</code>。`,

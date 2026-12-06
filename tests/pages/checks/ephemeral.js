@@ -1027,7 +1027,30 @@ module.exports = function register(ctx) {
     has(h3, "labmon colab sync --scan-drive");
     has(h3, "攒数据中", "历史不足 2 点应展示攒数据中");
 
-    // 5. 恶意字符串转义（remote、projects key）
+    // 5. 回归（#736 Codex P2）：缓存分布与最新额度存在正向/负向漂移时，总占用条宽度必须严格对齐最新 used/total
+    // 5a. 新增写入（total=100, used=90, trash=0，缓存分布仅 10 GiB）：总条宽度 = 90%（越过 85% 预警线）且标出「未统计变动」
+    const driveGrow = {
+      remote: "gdrive", total_gb: 100.0, used_gb: 90.0, trash_gb: 0.0, free_gb: 10.0, at: now - 30,
+      scan: {at: now - 1800, scope: "full", projects: {"proj-a": 10.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 0.0, trashed_gb: 0.0},
+    };
+    const hGrow = page(mkCtxColab(driveGrow), "#/fleet/colab");
+    clean(hGrow, "#736 drive 正向漂移");
+    const growBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hGrow);
+    ok(growBarM && Math.abs(Number(growBarM[1]) - 90) < 0.2, "正向漂移时总占用条宽应为 90%，实际：" + (growBarM && growBarM[1]));
+    has(hGrow, "未统计变动");
+    has(hGrow, "80.0 GiB");
+    // 5b. 删除文件（total=100, used=30, trash=0，缓存分布 60 GiB）：总条宽度必须缩放到 30%，不超最新额度
+    const driveShrink = {
+      remote: "gdrive", total_gb: 100.0, used_gb: 30.0, trash_gb: 0.0, free_gb: 70.0, at: now - 30,
+      scan: {at: now - 1800, scope: "full", projects: {"proj-a": 40.0}, shared: {datasets: 0, weights: 0, envs: 0, cache: 0, "tmp-transfer": 0}, other_drive_gb: 20.0, trashed_gb: 0.0},
+    };
+    const hShrink = page(mkCtxColab(driveShrink), "#/fleet/colab");
+    clean(hShrink, "#736 drive 负向漂移");
+    const shrinkBarM = /class="bar big"[^>]*><span class="bar-fill" style="width:([\d.]+)%"/.exec(hShrink);
+    ok(shrinkBarM && Math.abs(Number(shrinkBarM[1]) - 30) < 0.2, "负向漂移时总占用条宽应缩放为 30%，实际：" + (shrinkBarM && shrinkBarM[1]));
+    has(hShrink, "进度条按最新占比缩放");
+
+    // 6. 恶意字符串转义（remote、projects key）
     const driveEvil = JSON.parse(JSON.stringify(driveFull));
     driveEvil.remote = "gd" + BAD;
     driveEvil.scan.projects["p" + BAD] = 3.2;

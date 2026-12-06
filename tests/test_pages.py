@@ -323,6 +323,74 @@ class PagesTest(unittest.TestCase):
         for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
+    def test_drive_only_colab_upstream_to_frontend_e2e(self):
+        """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
+        from labmon import ephemeral as EP
+        from labmon import users as U
+
+        now = float(S.NOW)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d}):
+            EP.save_colab(
+                "alice",
+                {
+                    "drive": {
+                        "remote": "gdrive",
+                        "total_gb": 100.0,
+                        "used_gb": 45.5,
+                        "trash_gb": 3.5,
+                        "free_gb": 54.5,
+                        "scan": {
+                            "at": now - 120,
+                            "scope": "full",
+                            "projects": {"proj-a": 20.0},
+                            "shared": {"datasets": 5.0},
+                            "other_drive_gb": 17.0,
+                            "trashed_gb": 3.5,
+                        },
+                    }
+                },
+                t=now,
+            )
+            cv = EP.colab_view("alice")
+            self.assertIsNotNone(cv, "仅保存 Drive 额度时服务端 colab_view 不得返回 None")
+            self.assertEqual(cv["drive"]["used_gb"], 45.5)
+            self.assertEqual(EP.colab_sig("alice")[0], "file")
+
+            ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
+            base_snap = S.overview()
+            base_snap["my_colab"] = None
+            with mock.patch.object(U, "user_hosts", return_value=[]):
+                acc = U.access(ident, base_snap)
+                viewed = U.view(ident, base_snap, acc)
+                me_obj = U.me(ident, "lan")
+            self.assertIsNotNone(viewed.get("my_colab"), "users.view 必须为仅含 Drive 额度的本人注入 my_colab")
+            self.assertEqual(viewed["my_colab"]["drive"]["total_gb"], 100.0)
+            self.assertEqual(EP.get_colab("alice")["drive"]["used_gb"], 45.5)
+
+            # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 存储块（初始 ME 不带 colab，由 viewed.my_colab 注入）
+            ov_js = Path(self.tmp.name, "overview.js")
+            snap_f = Path(d, "viewed.json")
+            me_f = Path(d, "me.json")
+            snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
+            me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
+            js_check = r"""
+const fs = require("fs");
+const {mkCtx, run, leak} = require("./tests/pages/dom.js");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const C = mkCtx(src, snap, {hash: "#/fleet/colab", filename: "overview.js", me});
+run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
+const html = C.document.getElementById("view").innerHTML;
+if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
+if (!run(C, "ME.colab && ME.colab.drive && ME.colab.drive.used_gb === 45.5")) throw new Error("syncColabFromSnap 清空了 ME.colab.drive");
+if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫描") || !html.includes("回收站占用 <b>3.5 GiB</b>")) {
+  throw new Error("页面未渲染真实上游注入的 Drive 存储块");
+}
+"""
+            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP
