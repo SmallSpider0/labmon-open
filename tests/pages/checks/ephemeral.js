@@ -307,6 +307,16 @@ module.exports = function register(ctx) {
     ok(!run(C, 'colabStatItems({balance: 5, pre_open: false, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("过期"), "记账前余额用完后手填日期不再提醒");
     ok(run(C, 'colabStatItems({balance: 5, expire_at: "2000-01-01"}, D.generated).join(" ")').includes("已过期"), "还没开始记账时仍按手填日期提醒");
     ok(!run(C, 'myColabBody({colab: {balance: 5, pre_open: false}}, "me")').includes("accolabexp"), "记账前余额用完后不显示补录到期日");
+    // #775 复审回归：「主机 → Colab」顶部 summaryStrip 必须经 colabExpireFor 与 colabStatItems 保持同口径（next_lot 优先、pre_open 门控、bad/warn 着色）
+    const ctLot = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 120, next_lot: {cu: 100, exp_date: "2000-01-01", pre: false}, pre_open: false, expire_at: "2099-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    has(ctLot, "额度到期", "#/hosts/colab 摘要条存在 next_lot 时必须展示额度到期");
+    has(ctLot, "最近一批约 100 CU 已过期", "#/hosts/colab 摘要条应按 next_lot 口径渲染");
+    has(ctLot, 'class="fs bad"', "已过期批次在摘要条应标 bad 告警色");
+    const ctPreClosed = run(C, '(() => { const prev = ACC.me; ACC.me = {colab: {balance: 5, pre_open: false, expire_at: "2000-01-01"}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    ok(!ctPreClosed.includes("额度到期"), "pre_open=false 且无 next_lot 时摘要条不应展示手填过期日");
+    const ctWarn = run(C, '(() => { const prev = ACC.me; const d2 = new Date((D.generated + 2 * 86400) * 1000); const iso = d2.getFullYear() + "-" + String(d2.getMonth() + 1).padStart(2, "0") + "-" + String(d2.getDate()).padStart(2, "0"); ACC.me = {colab: {balance: 40, expire_at: iso, drive: {total_gb: 100, free_gb: 10}}, admin: false, own: []}; const h = colabTab(); ACC.me = prev; return h; })()');
+    has(ctWarn, 'class="fs warn"', "3 天内到期与高占比 Drive 在摘要条应标 warn");
+    has(ctWarn, "已用 90%", "仅给 free_gb 时 Drive 摘要条应按 colabDriveMetrics 反推已用百分比");
     // 打开总览：管理按钮指向右侧抽屉 #/colab
     const homeHtml = page(C, "#/");
     has(homeHtml, 'data-drw="#/colab"');

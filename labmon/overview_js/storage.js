@@ -291,19 +291,10 @@ const DRIVE_SHARED_LABELS = {
   cache: "共享缓存（cache）",
   "tmp-transfer": "临时中转（tmp-transfer）",
 };
-function colabDriveSec(dr, opts = {}) {
-  const card = !!opts.card;
+// Google Drive 额度指标计算（唯一实现，#736、#775）：colabDriveSec 与「主机 → Colab」顶部 summaryStrip 共用
+function colabDriveMetrics(dr) {
   const fmtGb = v => v == null || !Number.isFinite(Number(v)) ? "—" : (Number(v) >= 100 ? String(Math.round(Number(v))) : g1(Number(v)));
-  if (!dr || dr.total_gb == null || Number(dr.total_gb) <= 0) {
-    return storageOverviewCard({
-      title: "Google Drive",
-      sub: "仅本人可见 · 额度、回收站与脱敏分布",
-      help: helpTip("colab_drive"),
-      card,
-      cls: "colab-drive-card",
-      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机配置 rclone 后运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
-    });
-  }
+  if (!dr || dr.total_gb == null || Number(dr.total_gb) <= 0) return null;
   const total = Math.max(0, Number(dr.total_gb) || 0);
   const freeRaw = dr.free_gb != null ? Math.max(0, Number(dr.free_gb) || 0) : null;
   const used = dr.used_gb != null ? Math.max(0, Number(dr.used_gb) || 0) : (freeRaw != null ? Math.max(0, total - freeRaw) : 0);
@@ -315,6 +306,22 @@ function colabDriveSec(dr, opts = {}) {
   const usedPct = total > 0 ? Math.min(100, Math.round(100 * used / total)) : 0;
   const high = usedPct >= 85;
   const trashAlert = trash >= 0.5 || (high && trash >= 0.1);
+  return {total, freeRaw, used, trashRaw, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb};
+}
+function colabDriveSec(dr, opts = {}) {
+  const card = !!opts.card;
+  const dm = colabDriveMetrics(dr);
+  if (!dm) {
+    return storageOverviewCard({
+      title: "Google Drive",
+      sub: "仅本人可见 · 额度、回收站与脱敏分布",
+      help: helpTip("colab_drive"),
+      card,
+      cls: "colab-drive-card",
+      emptyHtml: `<div class="sm mut">尚未同步 Google Drive 额度。在本机配置 rclone 后运行 <code>labmon colab sync</code> 即可同步额度与走势；需要按项目/共享目录分布时加 <code>--scan-drive</code>。</div>`,
+    });
+  }
+  const {total, used, hasTrash, trash, free, live, usedPct, high, trashAlert, fmtGb} = dm;
   const sc = dr.scan && typeof dr.scan === "object" ? dr.scan : null;
   const scope = sc?.scope === "labmon_only" ? "labmon_only" : sc?.scope === "full" ? "full" : null;
   const P = gb => total > 0 ? Math.max(0, Math.min(100, 100 * gb / total)) : 0;
@@ -518,8 +525,9 @@ function diskTab() {
   if (!K) return `<div class="card empty">还没有共享盘数据：${LIVE && ME && !ME.admin ? "等待管理员在自用主机启用统计。" : "在自用主机拉起新版 worker 后自动开始统计。"}</div>`;
   if (!K.df) return `<div class="card rn-err">${esc(K.error || "共享盘数据读不了")}</div>`;
   const df = K.df, eta = K.eta ?? K.eta7;
+  const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
   if (LIVE && ME && !ME.admin) {
-    const me = (K.owners || [])[0] || null, al = K.alerts || [];
+    const me = (K.owners || [])[0] || null;
     const s = storageOverviewCard({
       title: "共享盘",
       help: helpTip("disk_overview"),
@@ -538,7 +546,6 @@ function diskTab() {
     return s + (me ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">按归属汇总的本人共享盘目录（只读）；悬停目录名看里面最大的几项</span></div>${diskOwner(me.name, false)}</div>`
       : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`);
   }
-  const al = (K.alerts || []).filter(a => !a.notify);
   const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
   let s = storageOverviewCard({
     title: "共享盘",

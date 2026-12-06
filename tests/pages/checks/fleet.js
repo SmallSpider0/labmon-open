@@ -67,6 +67,14 @@ module.exports = function register(ctx) {
     const ph = page(O, "#/people"); ok(!ph.includes('<div class="fsum'), "#/people 还有指标条");
     ok(/<details class="alerts fold fleet-al" data-fold="fleetal" ><summary>[\s\S]*?⚠ 组内 \d+ 条提醒/.test(ph), "#/people 的提醒没收成一行");
     const dh = page(O, "#/disk"); ok(!dh.includes('<div class="fsum'), "#/disk 还有指标条"); has(dh, "data-storage-card");
+    // 独立共享盘页（#/disk）必须完整保留 notify: true 与 notify: false 两类告警，与侧栏告警角标一致（#775 复审回归）
+    has(dh, "共享盘：OWNER 24 小时涨了 40 GiB", "管理员共享盘页必须显示 notify:true 的暴涨告警");
+    has(dh, "ME 超过提醒线 100 GiB", "管理员共享盘页必须同时保留 notify:false 的提醒线告警");
+    const dkBadge = run(O, 'navModel(route()).top.find(x => x.k === "disk").bad');
+    ok(dkBadge === 1, "共享盘侧栏角标应计入 notify:true 告警：" + dkBadge);
+    // 统一主机页（#/hosts）顶部提醒条与侧栏「主机」角标口径一致：无重复自用机，但展示平台服务器非重复告警并链向 #/hosts/scm
+    const ha = page(O, "#/hosts");
+    has(ha, '<a href="#/hosts/scm">平台服务器</a>', "#/hosts 应展示平台服务器告警并链向平台选项卡");
     run(O, 'const G0 = ST.get; ST.get = (k, d) => k === "cardOpen" ? {fleetal: true} : G0(k, d)');
     has(page(O, "#/people"), 'data-fold="fleetal" open>', "展开后重画又收起");
     has(ovHtml, ".pop:has(> .pform) { width: min(560px", "人员设置浮窗的宽度");

@@ -413,15 +413,16 @@ function colabTab() {
   }
   const C = M.colab || {}, now = D.generated || Date.now() / 1000;
   const liveN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-  const exp = colabExpireInfo(C, now);
-  const drv = C.drive;
-  const drvFree = drv && drv.total_gb > 0 ? Number(drv.free_gb ?? Math.max(0, drv.total_gb - (drv.used_gb || 0))) : null;
-  const drvPct = drv && drv.total_gb > 0 ? Math.round(100 * (Number(drv.used_gb) || 0) / drv.total_gb) : null;
+  const exp = colabExpireFor(C, now);
+  const st = colabSyncStale(C);
+  const dm = colabDriveMetrics(C.drive);
   const sum = summaryStrip([
-    {k: "CU 余额", v: C.balance != null ? `${C.balance} CU` : "未同步", tip: C.updated ? `最近同步 ${ts(C.updated)}` : "运行 labmon colab sync 同步余额", warn: C.balance != null && C.balance < 15},
+    {k: "CU 余额", v: C.balance != null ? `${C.balance} CU` : "未同步",
+      tip: st ? st.tip : (C.updated ? `最近同步 ${ts(C.updated)}` : "运行 labmon colab sync 同步余额"),
+      warn: !!st || (C.balance != null && C.balance < 15)},
     {k: "在线实例", v: `${liveN} 台`, tip: "当前连入看板的本人 Colab 临时实例"},
-    exp ? {k: "额度到期", v: esc(exp.short || exp.text || "—"), tip: exp.tip || "", bad: exp.days != null && exp.days <= 3, warn: exp.days != null && exp.days > 3 && exp.days <= 14} : null,
-    drvFree != null ? {k: "Google Drive 剩", v: `${drvFree >= 10 ? drvFree.toFixed(1).replace(/\.0$/, "") : drvFree.toFixed(2).replace(/\.?0+$/, "")} GiB`, tip: `已用 ${drvPct}%`, bad: drvPct >= 95, warn: drvPct >= 85 && drvPct < 95} : null,
+    exp ? {k: "额度到期", v: esc(exp.text), tip: exp.tip || "", bad: exp.level === "bad", warn: exp.level === "warn"} : null,
+    dm ? {k: "Google Drive 剩", v: `${dm.fmtGb(dm.free)} GiB`, tip: `已用 ${dm.usedPct}%`, bad: dm.usedPct >= 95, warn: dm.high && dm.usedPct < 95} : null,
   ]);
   return `${sum}<div class="colab-page">${ACC.loadError.me ? `<div class="rn-err">${esc(ACC.loadError.me)}</div>` : ""}${myColabBody(M, "colab-page", {page: true})}</div>`;
 }
@@ -722,12 +723,12 @@ function hostsTabs(tab) {
   const F = D.fleet;
   const customN = standaloneHosts().length;
   const colabN = (D.hosts || []).filter(h => isEphemeralHost(h) && h.worker_up).length;
-  const flWarn = hasScmTab() && F && !F.error && fleetAlerts(true, false).length > 0;
+  const flWarn = hasScmTab() && F && (!!F.error || fleetAlerts(true, false).length > 0);
   const tabs = [
     ["all", "全部", `<span class="ct">${allN}</span>`],
   ];
   if (hasScmTab()) {
-    const scmN = F && !F.error ? F.servers.length + F.mine.length : "";
+    const scmN = F && !F.error ? F.servers.length + F.mine.length : (F?.error ? "!" : "");
     tabs.push(["scm", "平台服务器", scmN !== "" ? `<span class="ct${flWarn ? " bad" : ""}">${scmN}</span>` : ""]);
   }
   tabs.push(["custom", "独立主机", `<span class="ct">${customN}</span>`]);
@@ -751,7 +752,7 @@ function hostsAllTab() {
   const sharedN = mainHosts.length - customN - colabN;
   const lease = mainHosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
   const typeParts = [sharedN ? `共享盘机 ${sharedN}` : "", customN ? `独立 ${customN}` : "", colabN ? `Colab ${colabN}` : ""].filter(Boolean).join(" · ") || "—";
-  const al = allAlerts();
+  const al = allAlerts(), fal = fleetAlerts(false, false);
   let s = summaryStrip([
     {k: "在用主机", v: `${upN} / ${mainHosts.length} 台在线`, tip: `按形态：${typeParts}`, warn: mainHosts.length > 0 && upN < mainHosts.length},
     {k: "GPU 显存", v: gTot ? `${mb2g(gUsed)} / ${mb2g(gTot)} GiB` : "—", tip: gu.length ? `共 ${gu.length} 张卡` : "暂无 GPU 采样"},
@@ -759,7 +760,11 @@ function hostsAllTab() {
     {k: "主机形态", v: esc(typeParts), tip: "可切上方选项卡按平台服务器、独立主机、Colab 分类管理"},
     lease ? {k: "最早到期", v: `${leaseHtml(lease.lease_end)} · ${esc(hostShort(lease))}`, tip: `${lease.label || lease.id} ${ts(lease.lease_end)} 到期`, bad: leaseSoon(lease.lease_end)} : null,
   ]);
-  if (al.length) s += `<div class="alerts">${al.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
+  if (al.length || fal.length) {
+    const flLbl = hasScmTab() ? `<a href="#/hosts/scm">平台服务器</a>` : "平台服务器";
+    const flRows = fal.map(a => `<div>⚠ ${flLbl}：${esc(a)}</div>`);
+    s += `<div class="alerts">${al.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}${flRows.join("")}</div>`;
+  }
   const sharedDk = sharedParts(), curDrw = route().drw;
   const hGroups = groupHostsByPool(mainHosts), hasPoolGrp = hGroups.some(g => g.pool), tblFold = ST.get("tblPoolFold", {});
   const hostWallHtml = !mainHosts.length ? "" : !hasPoolGrp
@@ -1231,7 +1236,7 @@ function srvDrawer(id) {
   const now = D.generated, a = x.sample || {}, F = D.fleet, selfView = LIVE && ME && !ME.admin, P = selfView ? {} : fPanel(x), nh = holdCount(x.holder), cmd = `ssh -p ${x.port} ${x.ssh}`, ph = DH.person(x.holder);
   const head = dHead(`${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}`, esc(x.holder),
     `${esc(fNode(x.ssh))}:${esc(x.port)} · ${fKind(x)}`, `<span class="fc-st">${fBusy(x) || fBadge(x)}</span>${dNav(srvOrder(), id)}`, gdIcon(x));
-  let s = fleetAlertBox(fleetAlerts().filter(m => m.startsWith(fName(x))), false) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
+  let s = fleetAlertBox(fleetAlerts(true, false).filter(m => m.startsWith(fName(x))), false) + (P.h ? `<div class="card" id="fpanel">${P.h}</div>` : "") + fErr();
   const holderVal = selfView ? esc(x.holder) : `<a href="${esc(ph)}" data-drw="${esc(ph)}">${esc(x.holder)}</a>`;
   const kv = [["使用人", `${holderVal}${nh > 1 ? ` <span class="mut">共占 ${nh} 台</span>` : ""}${x.job && x.job !== x.holder ? ` <span class="mut">· 作业 ${esc(x.job)}</span>` : ""}`],
     ["连接", `<code>${esc(cmd)}</code> <button class="lnk" data-copy="${esc(cmd)}">复制</button>`], ["资源池", esc(x.pool || "—")]];

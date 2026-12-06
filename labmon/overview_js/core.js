@@ -351,7 +351,7 @@ function addHostItem(r) {
 function navModel(r) {
   const alN = allAlerts().length;
   const pAlN = projAlerts().length;
-  const flOnlyN = D.fleet && !D.fleet.error ? fleetAlerts(false, false).length : 0;
+  const flOnlyN = D.fleet ? fleetAlerts(false, false).length : 0;
   const dkN = diskNotifyAlerts().length;
   const n = alN + flOnlyN + dkN + pAlN;
   const hal = h => forUser(alertsOf(h)).length;
@@ -371,8 +371,8 @@ function navModel(r) {
       full: D.pool?.error ? "算力池：配置有误" : ps.length ? `共有算力池 ${ps.length} 个：空 ${pFree}/${pGpus} 张卡，积压 ${pPend} 行` : "算力池：尚未配置共有型算力池",
       sub: D.pool?.error ? "配置有误" : ps.length ? `${ps.length} 个池 · 空 ${pFree}/${pGpus} 卡 · 积压 ${pPend} 行` : "尚未配置 · 点击管理"});
   }
-  if (D.disk?.df) {
-    const diskSubTxt = `剩 ${GB(D.disk.df.free)} GiB`;
+  if (D.disk?.df || D.disk?.error) {
+    const diskSubTxt = D.disk?.df ? `剩 ${GB(D.disk.df.free)} GiB` : "读取失败";
     top.push({k: "disk", href: "#/disk", ico: icon("db"), label: "共享盘", ab: "共享盘", on: r.kind === "disk", bad: dkN,
       full: dkN ? `共享盘（${diskSubTxt}，${dkN} 条提醒）` : `共享盘（${diskSubTxt}）`, sub: diskSubTxt});
   }
