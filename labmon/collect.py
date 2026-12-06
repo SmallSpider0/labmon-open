@@ -1277,9 +1277,9 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 vol = EP.artifact_vol(art, hp_storage) if art else None
                 art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
                 if art_text and not grace_s and vol and vol["persistent"]:
-                    tail = f"；产物目录：{art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
+                    tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
                 elif art_text:
-                    tail = f"；产物目录：{art_text}"
+                    tail = f"；产物目录 {art_text}"
                 else:
                     tail = ""
                 alerts.append(alert(f"failed:{j['id']}", "agent",

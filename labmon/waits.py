@@ -288,7 +288,7 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
         log = f"；日志 {ln.get('host')}:{ln['logs_dir']}/{name}.log" if ln.get("logs_dir") else ""
         host_mounts = next((h.get("mounts") for h in snap.get("hosts") or [] if h.get("id") == ln.get("host")), None)
         if j["status"] == "done":
-            art = (f"；产物：{EP.artifact_vol_text(j['artifact_dir'], host_mounts)}"
+            art = (f"；产物目录 {EP.artifact_vol_text(j['artifact_dir'], host_mounts)}"
                    if ln.get("type") == "ephemeral" and j.get("artifact_dir") else "")
             return {"st": "done", "text": f"成功{at}{took}（{where(ln)}）{log}{art}"}
         how = f"被信号终止（退出码 {j['killed']}）" if j.get("killed") else "失败"
@@ -296,8 +296,8 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
             if j.get("artifact_dir"):
                 vol = EP.artifact_vol(j["artifact_dir"], host_mounts)
                 art_t = EP.artifact_vol_text(j["artifact_dir"], host_mounts)
-                art = (f"；产物：{art_t}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
-                       if (vol and vol["persistent"]) else f"；产物：{art_t}")
+                art = (f"；产物目录 {art_t}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
+                       if (vol and vol["persistent"]) else f"；产物目录 {art_t}")
             else:
                 art = ""
             return {"st": "failed", "text": f"{how}{at}{took}（{where(ln)}）{art}"}
