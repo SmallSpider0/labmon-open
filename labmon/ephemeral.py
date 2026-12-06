@@ -1313,6 +1313,32 @@ def sync_agent_state(
         artifact_dir = rec.get("artifact_dir")
         if isinstance(meta.get("artifact_dir"), str) and meta["artifact_dir"].strip():
             artifact_dir = meta["artifact_dir"].strip()[:ARTIFACT_DIR_MAX]
+        # 预颁发 --agent-token 场景下，客户端启动时可能指定自定义 --worker-dir/--worker-home：
+        # 同步回服务端实例记录，确保后续 worker_run_out / override_one / queue_kill / stop 始终指向实际目录（#739）
+        data_root = str(rec.get("data_root") or f"/tmp/labmon/{hid}")
+        worker_home = str(rec.get("worker_home") or f"{data_root}/labmon")
+        local_dir = str(rec.get("local_dir") or f"{data_root}/local")
+        py_bin = str(rec.get("python") or "python3")
+        for key, cur_val in (("data_root", data_root), ("worker_home", worker_home), ("local_dir", local_dir)):
+            raw_dir = meta.get(key)
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                try:
+                    clean_dir = _clean_abs_dir(raw_dir, key, cur_val)
+                except EphemeralError:
+                    clean_dir = cur_val
+                if key == "data_root":
+                    data_root = clean_dir
+                elif key == "worker_home":
+                    worker_home = clean_dir
+                else:
+                    local_dir = clean_dir
+        if isinstance(meta.get("python"), str) and meta["python"].strip():
+            try:
+                clean_py = _clean_text(meta["python"], "python", 256)
+                if clean_py:
+                    py_bin = clean_py
+            except EphemeralError:
+                pass
 
         raw_grace = meta.get("grace_until")
         grace_until: float | None = None
@@ -1407,6 +1433,10 @@ def sync_agent_state(
             "mem": mem,
             "storage": storage,
             "artifact_dir": artifact_dir,
+            "data_root": data_root,
+            "worker_home": worker_home,
+            "local_dir": local_dir,
+            "python": py_bin,
             "jobs": jobs,
         })
         save_json(_file(hid), rec)

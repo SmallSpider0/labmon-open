@@ -2099,6 +2099,73 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         saved_rec = json.loads(EP._file("colab-done-1").read_text("utf-8"))
         self.assertEqual(saved_rec["jobs"][0]["vram_peak"], 12.4)
 
+    def test_preissued_token_with_custom_worker_dir_syncs_and_controls_actual_dir(self):
+        """审查回归（P2 · 6211289912）：预颁发 --agent-token 搭配不同 --worker-dir/--worker-home 时，
+        服务端实例记录与远端控制（override / worker_stop / queue_kill）双端统一指向实际目录，旧预注册目录零误写。"""
+        old_dir = self.tmp / "prereg-old-dir"
+        old_wh = old_dir / "labmon"
+        custom_dir = self.tmp / "actual-custom-dir"
+        custom_wh = custom_dir / "custom-wh"
+
+        # 1. 预注册时填写 old_dir / old_wh，换取预颁发 agent_token
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a",
+            "host_id": "colab-dir-1",
+            "instance_id": "inst-dir-1",
+            "data_root": str(old_dir),
+            "worker_home": str(old_wh),
+            "local_dir": str(old_dir / "local"),
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok = reg["agent_token"]
+
+        # 2. 客户端用 --agent-token + 不同的 custom_dir / custom_wh 启动真实 worker 与轮询线程
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), custom_wh)
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-dir-1",
+            token="",
+            agent_token=tok,
+            instance_id="inst-dir-1",
+            worker_dir=str(custom_dir),
+            worker_home=str(custom_wh),
+            python_bin=sys.executable,
+            worker_tick_s=0.3,
+            interval=1,
+            poll_timeout=1,
+        )
+        poll_thr = threading.Thread(target=ag._poll_loop, daemon=True)
+        try:
+            # 启动前首跳 sync：把实际目录同步回服务端，并核对服务端 host_cfg 立即对齐
+            ag.sync_once()
+            h_srv = EP.active_agent_host("colab-dir-1")
+            self.assertIsNotNone(h_srv)
+            self.assertEqual(h_srv["worker_home"], str(custom_wh))
+            self.assertEqual(h_srv["data_root"], str(custom_dir))
+            self.assertEqual(h_srv["local_dir"], str(custom_dir / "local"))
+
+            ag.start_local_worker()
+            poll_thr.start()
+
+            # 3. 经看板 override_each 下发 drain，必须作用于实际目录 custom_wh，old_wh 零创建
+            rs = W.override_each("add", "drain", None, ["colab-dir-1"])
+            self.assertEqual(len(rs), 1)
+            self.assertEqual(rs[0]["rc"], 0, rs)
+            self.assertTrue((custom_wh / "hosts" / "colab-dir-1" / "overrides.json").is_file())
+            self.assertFalse(old_dir.exists(), "旧预注册目录绝不可被远程控制误建")
+
+            # 4. 纵深防线：即便直接向 execute_op 传入旧 worker_home 触发 worker_stop，也必须命中实际目录并停掉真实 worker
+            res_stop = ag.execute_op("worker_stop", {"worker_home": str(old_wh), "reason": "test_stop"})
+            self.assertTrue(res_stop.get("ok"), res_stop)
+            self.assertNotIn("未安装", res_stop.get("out") or "")
+            self.assertTrue((custom_wh / "hosts" / "colab-dir-1" / "stopped").is_file())
+            self.assertFalse((old_wh / "hosts" / "colab-dir-1" / "stopped").exists(), "绝不可在旧目录误建 stopped 文件")
+        finally:
+            ag._stop.set()
+            ag._shutdown(remote_stop=True, auth_failed=False)
+            poll_thr.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

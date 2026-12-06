@@ -1162,6 +1162,8 @@ def sync(
             )
             if not eph_res or eph_res.get("stale_instance"):
                 raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
+            if not eph_res.get("closing"):
+                h = EP.active_agent_host(hid) or h
         saved_usage = usage
         if events or usage:
             from . import overview as OV

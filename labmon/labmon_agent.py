@@ -2024,6 +2024,10 @@ class EphemeralAgent(LabmonAgent):
             "handover_until": self._handover_until,
             "started_at": self.started_at,
             "closing": self._closing,
+            "worker_home": self.worker_home,
+            "data_root": self.data_root,
+            "local_dir": self.local_dir,
+            "python": self.python_bin,
         }
         if self.accel:
             meta["accel"] = self.accel
@@ -2036,6 +2040,21 @@ class EphemeralAgent(LabmonAgent):
         if self._release_reason:
             meta["release_reason"] = self._release_reason
         return meta
+
+    def execute_op(self, op: str, payload: dict) -> dict:
+        """临时 Agent 仅托管本实例唯一的 worker_home / data_root：将远端控制指令的目录与解释器字段对齐本实例实际目录，
+        杜绝预颁发令牌场景两端路径漂移导致停止/暂停/队列终止落到旧目录（#739）。"""
+        p = dict(payload) if isinstance(payload, dict) else {}
+        if "worker_home" in p or op in (
+            "worker_start", "worker_stop", "worker_cmd", "override",
+            "clear_stopped", "clear_overrides", "reset_hist", "project_worker_state", "queue_kill",
+        ):
+            p["worker_home"] = self.worker_home
+        if ("data_root" in p and p.get("data_root")) or op in ("ping", "project_init"):
+            p["data_root"] = self.data_root
+        if "python" in p:
+            p["python"] = self.python_bin
+        return super().execute_op(op, p)
 
     def _extra_sync_fields(self) -> Dict[str, Any]:
         return {"ephemeral_meta": self._build_ephemeral_meta()}
