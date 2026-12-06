@@ -1027,11 +1027,20 @@ def _should_persist_hist(
         return True
 
 
-def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: int, gpu_idle_util: float | None = None) -> list[dict]:
+def _compact_history_rows(
+    rows: list[dict],
+    t: float,
+    *,
+    keep_s: float,
+    step: int,
+    gpu_idle_util: float | None = None,
+    raw_util_hosts: set[str] | frozenset[str] = frozenset(),
+) -> list[dict]:
     """按主机最小步长 step 保真压实历史采样行（#542/#511）：
     - 仅保留 t >= t - keep_s 的有效行；
     - 每台主机按 step 分桶保留同桶最新 1 条原始完整行（完整保留 cpu_ns/cpu_quota/ram/disk/busy/util/mem 等字段）；
-    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本；
+    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本
+      （raw_util_hosts 中的按时计费临时实例按 raw_util=True 与 _host_alerts 同口径判定，#726）；
     - 强制保留每台主机的 ok 状态翻转前后点与最新 2 条完整原始行。"""
     cutoff = t - keep_s
     by_host: dict = {}
@@ -1045,19 +1054,20 @@ def _compact_history_rows(rows: list[dict], t: float, *, keep_s: float, step: in
 
     out: list[dict] = []
     step_eff = max(1, int(step))
-    for pts in by_host.values():
+    for hid, pts in by_host.items():
         pts.sort(key=lambda x: x["t"])
         n = len(pts)
         if n <= 2:
             out.extend(pts)
             continue
+        use_raw = hid in raw_util_hosts
         keep_idx: set[int] = {n - 1, n - 2}
         bucket_last: dict[int, int] = {}
         bucket_active_last: dict[int, int] = {}
         for i, p in enumerate(pts):
             b = int(p["t"] // step_eff)
             bucket_last[b] = i
-            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util):
+            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util, raw_util=use_raw):
                 bucket_active_last[b] = i
             if i > 0 and bool(p.get("ok")) != bool(pts[i - 1].get("ok")):
                 keep_idx.add(i - 1)
@@ -1097,7 +1107,8 @@ def _maybe_compact_history(cfg: dict, hist: list[dict], project_key: str, t: flo
         if isinstance(r, dict) and (r.get("host"), r.get("t")) not in seen_tail:
             merged.append(r)
             seen_tail.add((r.get("host"), r.get("t")))
-    slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util)
+    raw_util_hosts = frozenset(h["id"] for h in cfg.get("hosts") or () if supports(host_caps(h), "gpu_idle_tight")[0])
+    slim = _compact_history_rows(merged, t, keep_s=keep_s, step=step, gpu_idle_util=gpu_idle_util, raw_util_hosts=raw_util_hosts)
     if len(slim) >= len(merged) * 0.9:
         return False
     DB.replace_history(project_key, slim)
@@ -1644,21 +1655,21 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
         # 按时/按 CU 计费临时实例（#690 S7 / #726）：
         # 实例级非 running 阶段（provisioning/staging/grace）豁免；
-        # 否则仅当本机全部未完成要卡任务都在非 running 准备阶段时才豁免（batch --par 2 一路 staging、一路 running 时不豁免）
+        # 否则仅看当前正在执行的要卡任务：若存在在跑要卡任务且全部处于非 running 准备阶段则豁免
+        # （既避免 batch --par 2 混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
         if tight_idle:
             if not EP.is_running_phase(hd.get("phase")):
                 in_prep_phase = True
             else:
-                active_gpu_jobs = [
+                running_gpu_jobs = [
                     j for j in snap["jobs"]
                     if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
-                    and j.get("status") in ("running", "queued")
+                    and j.get("status") == "running"
                     and not j.get("hold")
                     and not j.get("no_gpu")
                 ]
-                in_prep_phase = bool(active_gpu_jobs) and all(
-                    j.get("status") == "running" and not EP.is_running_phase(j.get("phase"))
-                    for j in active_gpu_jobs
+                in_prep_phase = bool(running_gpu_jobs) and all(
+                    not EP.is_running_phase(j.get("phase")) for j in running_gpu_jobs
                 )
         else:
             in_prep_phase = False
@@ -1679,8 +1690,20 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 hs["inst_since"] = round(t)
             hs["instance_id"] = inst_id
         inst_since = (hs.get("inst_since") or 0) if inst_id else 0
-        recent_pad = 0 if tight_idle else 60
-        recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + recent_pad and x["t"] >= inst_since and x.get("ok")]
+        if tight_idle:
+            # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
+            # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发
+            host_pts = [x for x in hist if x.get("host") == hd["id"] and x["t"] >= inst_since]
+            low_tail: list[dict] = []
+            for x in reversed(host_pts):
+                if not x.get("ok") or _hist_gpu_active(x, al_cfg["gpu_idle_util"], raw_util=True):
+                    break
+                low_tail.append(x)
+            low_tail.reverse()
+            recent = [x for x in host_pts if t - x["t"] <= win and x.get("ok")]
+        else:
+            low_tail = []
+            recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x["t"] >= inst_since and x.get("ok")]
         # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
         # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
         if not unfinished or in_prep_phase:
@@ -1698,11 +1721,15 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 外部活跃占卡默认整卡暂停放新任务，或全为 MPS 逻辑卡（不采集实时利用率，util 为 None，#114）：不报 gpu_idle 异常，免得反复叫醒 labmon wait
         all_unacct = bool(hd.get("gpus")) and all(g.get("unacct_paused") for g in hd["gpus"])
         all_mps = bool(hd.get("gpus")) and all(g.get("backend") == "mps" for g in hd["gpus"])
-        win_slack = min(150.0, win * 0.25) if tight_idle else 150.0
-        enough_span = bool(recent) and (not tight_idle or len(recent) >= 2) and (t - recent[0]["t"] >= win - win_slack)
-        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and
-                        enough_span and
-                        all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"], raw_util=tight_idle) for x in recent))
+        if tight_idle:
+            win_slack = min(150.0, win * 0.25)
+            idle_hist_ok = bool(len(low_tail) >= 2 and t - low_tail[0]["t"] >= win - win_slack)
+        else:
+            idle_hist_ok = bool(
+                recent and t - recent[0]["t"] >= win - 150
+                and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
+            )
+        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
         used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
         since = _idle_stretch(hs, idle_gpu, used, win, t)
         if idle_gpu:

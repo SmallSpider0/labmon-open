@@ -539,6 +539,70 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertIn("核实旧实例及任务确已停止", down_a["msg"])
         self.assertIn("确认旧实例已离线或无法恢复后再在新实例重跑", down_a["msg"])
 
+    def test_p2_queued_gpu_job_does_not_cancel_staging_exemption(self):
+        """复审 P2-1：batch --par 2 并行运行 CPU 任务 + staging GPU 任务 + queued GPU 任务时，
+        排队任务不得取消正在准备的 GPU 任务的准备期豁免。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        for dt in (0, 300):
+            EP.push({
+                "project": "proj-colab",
+                "host_id": "colab-q-stage",
+                "instance_id": "inst-q-stage",
+                "label": "Colab A100 QStage",
+                "accel": "A100",
+                "cu_rate": 11.8,
+                "par": 2,
+                "started_at": T0 - 600,
+                "phase": "running",
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 0, "mem_total": 40960}],
+                "jobs": [
+                    {"id": "cpu_lane", "status": "running", "gpus": [], "phase": "running", "start_ts": T0 - 600, "est_min": 60},
+                    {"id": "gpu_staging", "status": "running", "gpus": [0], "phase": "staging", "start_ts": T0 - 600, "est_min": 60},
+                    {"id": "gpu_queued", "status": "queued", "gpus": [0], "est_min": 60},
+                ],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-q-stage", t=T0 + dt)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:colab-q-stage:") for a in snap["alerts"]))
+
+    def test_p2_compact_history_preserves_raw_util_active_pulses_for_ephemeral(self):
+        """复审 P2-2：历史压实须对临时实例按 raw_util=True 保留原始 util 活跃脉冲，避免被残留 m10 盖掉导致误报 gpu_idle。"""
+        rows = [
+            # 同一个 60s 桶内先有 util=90 活跃脉冲、后有 util=0，但 m10 仍高达 50
+            {"t": T0 + 10, "host": "colab-cmp", "ok": True, "util": [90.0], "busy": [55.0]},
+            {"t": T0 + 50, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [50.0]},
+            {"t": T0 + 70, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [45.0]},
+            {"t": T0 + 130, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [40.0]},
+        ]
+        slim = C._compact_history_rows(
+            rows, T0 + 130, keep_s=3600, step=60, gpu_idle_util=5.0,
+            raw_util_hosts=frozenset({"colab-cmp"}),
+        )
+        kept_ts = {r["t"] for r in slim}
+        self.assertIn(T0 + 10, kept_ts, "压实后必须保留临时实例同桶内原始 util=90 的活跃脉冲")
+
+    def test_p2_large_interval_still_triggers_tight_gpu_idle(self):
+        """复审 P2-3：当项目 interval=180s 时，A100（收紧窗口 300s）连续空转满门槛后仍须正常触发 gpu_idle。"""
+        pdir = self.root / "projects" / "proj-colab"
+        out_dir = pdir / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = pdir / "monitor.toml"
+        cfg_path.write_text(
+            'id = "proj-colab"\ntitle = "Colab"\ninterval = 180\nhide_done_hours = 24\n\n'
+            '[alerts]\ngpu_idle_util = 5.0\ngpu_idle_min = 15\n',
+            encoding="utf-8",
+        )
+        cfg = CF.load(cfg_path)
+        for dt in (0, 180, 360):
+            _push_colab(
+                hid="colab-iv180", label="Colab A100 180s", accel="A100", cu_rate=11.8,
+                gpu_util=0.0, job_id="j_iv180", t=T0 + dt,
+            )
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-iv180", t=T0 + dt)
+        self.assertTrue(
+            any(a["key"].startswith("gpu_idle:colab-iv180:") for a in snap["alerts"]),
+            f"interval=180s 连续空转 6 分钟应触发 gpu_idle，实际：{snap['alerts']}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
