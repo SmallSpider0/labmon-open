@@ -1402,7 +1402,7 @@ def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
     """已结束（已释放或心跳超时离线）的临时实例在工作台上的记录（#677）：关掉的实例开不回来，不再作为主机条目，
     只留规格、项目、结束原因、中断的任务与跑完的任务；进快照 ephemeral_ended，不进 hosts / occ / 可见主机集合。"""
     released = bool(rec.get("released"))
-    # 字段名与项目快照的临时主机条目（collect 的 ephemeral 分支）一致，页面的 ephemeralState / ephemeralUptime / ephemeralSpec 直接复用
+    # 字段名与项目快照的临时主机条目（collect 的 ephemeral 分支）一致，页面的 hostState / ephemeralUptime / ephemeralSpec 直接复用
     return {
         "id": rec["host_id"], "label": rec.get("label") or rec["host_id"], "project": rec["project"], "ephemeral": True,
         "spec": rec_spec(rec), "accel": rec.get("accel"), "instance_id": rec.get("instance_id"),
@@ -1731,7 +1731,7 @@ def _has_colab_data(d: dict) -> bool:
 
 
 def _is_colab_rec(rec: dict) -> bool:
-    """判断临时主机记录是否为 Colab 实例（与前端 common.js isColabHost 口径一致）。"""
+    """判断临时主机记录是否为 Colab 实例（供服务端个人 Colab 视图归集）。"""
     hid = str(rec.get("host_id") or rec.get("id") or "")     # 项目快照的主机条目用 id
     label = str(rec.get("label") or "")
     return hid.lower().startswith("colab") or "colab" in label.lower() or bool(rec.get("accel"))

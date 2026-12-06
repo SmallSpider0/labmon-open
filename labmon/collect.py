@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from . import agent as AG
+from . import caps as CP
 from . import disk as DK
 from . import ephemeral as EP
 from . import fleetops as FO
@@ -798,6 +799,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                 ):
                     new_rows.append(rec)
                 hist.append(rec)
+            CP.attach_caps(hd, h)
             snap["hosts"].append(hd)
             continue
         if h["returned"]:
@@ -807,6 +809,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
             rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
             if h.get("out_of_scope"):
                 rhd["out_of_scope"] = True
+            CP.attach_caps(rhd, h, pool_map={})
             snap["hosts"].append(rhd)
             continue
         bop = busy_ops.get(h["id"])
@@ -913,6 +916,14 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if new_rows is not None and _should_persist_hist(hist, rec, cfg["interval"], gpu_idle_util=(cfg.get("alerts") or {}).get("gpu_idle_util")):
             new_rows.append(rec)
         hist.append(rec)
+        _src_h = {**h, **({"borrow": hd["borrow"]} if hd.get("borrow") else {}), **({"lease_end": hd["lease_end"]} if "lease_end" in hd else {})}
+        CP.attach_caps(
+            hd,
+            _src_h,
+            pool_map=pm if hd.get("pool_id") else {},
+            pool_label=hd.get("pool_label"),
+            holder=(hd.get("borrow") or {}).get("holder"),
+        )
         snap["hosts"].append(hd)
     return raw_by_host
 

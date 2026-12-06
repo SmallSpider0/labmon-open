@@ -83,7 +83,7 @@ ephemeral_urls = ["https://edge.example.com"]               # 可选：海外推
 
 - **实际权限 = 令牌的作用域 ∩ 角色能做的**：管理员全部，普通用户可建 `read`、`project` 令牌。角色变更后下一次请求重新计算交集，项目操作仍要核对对象。
 - 浏览器会话另有一个 `account`：改自己的口令、建与吊销自己的令牌。令牌没有它：令牌不能再造令牌、不能改口令。
-- 令牌不过期（`admin` 的除外），在「我的账号」或「组内服务器 → 人员」里吊销。
+- 令牌不过期（`admin` 的除外），在「我的账号」或「接入与管理 → 人员与账号」里吊销。
 
 ```bash
 curl -s -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" http://127.0.0.1:8765/overview.json
@@ -264,7 +264,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 
 ## 命令行 `labmon user`
 
-在跑看板服务的这台机器上直接改 `users.json`，只认看板服务的账号本人（文件属主不是自己就拒绝）。用来建第一个管理员、忘了口令时找回、给脚本建令牌；别的在页面「组内服务器 → 人员」里做。
+在跑看板服务的这台机器上直接改 `users.json`，只认看板服务的账号本人（文件属主不是自己就拒绝）。用来建第一个管理员、忘了口令时找回、给脚本建令牌；别的在页面「接入与管理 → 人员与账号」里做。
 
 ```bash
 labmon user person <人员名>            # 先登记人员，服务器设置可稍后补
@@ -396,7 +396,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 1. 在看板服务主机运行 `labmon user person <人员名>`，再运行 `labmon user add <账号> --person <人员名> --admin`，记下设置码。
 2. 打开 `http://127.0.0.1:8765/` → 登录页「用设置码设口令」→ 名字、设置码、新口令 → 进工作台（这个浏览器 30 天不用再登录）。
 3. 部署脚本（`tools/deploy.py`）经 HTTP 核对看板，要一个 `deploy` 令牌（管理员的）：`labmon user token <你的名字> --scope deploy --name 部署 --out ~/.config/labmon/deploy.token`；环境变量 `LABMON_TOKEN` 优先。没有令牌、看板不认它时脚本不动手（退出码 2）。
-4. 在「组内服务器 → 人员」先登记组内人员，再打开此人详情开通账号，把设置码交给这人。
+4. 在「接入与管理 → 人员与账号」先登记组内人员，再打开此人详情开通账号，把设置码交给这人。
 
 ## 问题报告
 

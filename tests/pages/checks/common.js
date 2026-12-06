@@ -743,4 +743,96 @@ module.exports = function register(ctx) {
       ok(el(C, "view").innerHTML.includes(h.id), `全档案主机详情 ${h.id} 渲染缺失`);
     }
   });
+
+  t("common", "U3a 核心契约（#690 / #723）：唯一展示原语、删旧实现、三处统一主机卡物理防误触、统一抽屉、侧栏接入与管理、账户算力表及 S1/S2/S9/Q13", () => {
+    // 1. 唯一展示原语只在 common.js 有一份
+    for (const fn of ["isEphemeralHost", "isLocalDiskHost", "isAgentHost", "isMemberHost", "hostTagList", "hostTags", "HOST_STATE_WORDS", "hostState", "hostStateBadge", "expiryOf", "expiryHtml", "expiryLine", "expiryLegend", "diskLine", "poolBadgeSvg"]) {
+      once(fn);
+    }
+    // 2. 旧平行实现已彻底删除，不留兼容层
+    for (const dead of ["borrowBadge", "poolBadge", "isColabHost", "ephemeralState", "ephemeralBadge", "ephemeralTtlLine", "ephemeralTtlLegend", "standaloneKindInfo", "standaloneBadge", "workerBadge", "standaloneTab", "standaloneKv", "hostStrip", "myServersSec"]) {
+      ok(run(O, `typeof ${dead} === "undefined"`), `工作台不应再残留已删旧实现 ${dead}`);
+    }
+    for (const dead of ["borrowBadge", "poolBadge", "isColabHost", "ephemeralState", "ephemeralBadge", "ephemeralTtlLine", "ephemeralTtlLegend"]) {
+      ok(run(P, `typeof ${dead} === "undefined"`), `项目页不应再残留已删旧实现 ${dead}`);
+    }
+
+    // 3. 10 类全档案：5 个唯一状态词、至多 4 个标签、默认共享盘常驻机 0 标签、统一主机抽屉与全部路由零报错
+    const OVP = J("overview_profiles.json");
+    const C = accCtx(OVP, ADMIN_ME, "#/");
+    const WORDS = new Set(run(C, "HOST_STATE_WORDS"));
+    ok(JSON.stringify([...WORDS]) === JSON.stringify(["在跑", "空闲", "准备中", "暂停接新", "掉线"]), "全站状态词必须严格为 5 个：" + JSON.stringify([...WORDS]));
+    for (const h of OVP.hosts) {
+      const st = run(C, `hostState(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}), D.generated)`);
+      ok(WORDS.has(st.label), `${h.id} 状态词「${st.label}」不在 5 词表内`);
+      const tgs = run(C, `hostTagList(D.hosts.find(x => x.id === ${JSON.stringify(h.id)}))`);
+      ok(tgs.length <= 4, `${h.id} 标签超过 4 个：${tgs.length}`);
+      const dHtml = drw(C, `#/host-drw/${encodeURIComponent(h.id)}`);
+      has(dHtml, "<span>状态</span>", `${h.id} 抽屉应含概况「状态」`);
+      has(dHtml, "<span>标签</span>", `${h.id} 抽屉应含概况「标签」`);
+      has(dHtml, "<span>到期</span>", `${h.id} 抽屉应含概况「到期」`);
+      has(dHtml, "<span>盘</span>", `${h.id} 抽屉应含概况「盘」`);
+      has(dHtml, "<span>归属与共享</span>", `${h.id} 抽屉应含概况「归属与共享」`);
+      has(dHtml, 'class="dfold host-details"', `${h.id} 抽屉应把底层细节折进「细节」`);
+    }
+    ok(run(C, 'hostTagList(D.hosts.find(x => x.id === "srv-self")).length === 0'), "常见默认共享盘常驻自用机应 0 个冗余标签");
+
+    // 4. 三处统一主机卡（总览、主机页、我的 Colab）与物理防误触断言：危险按钮严禁落入 data-go / data-drw 点击区内
+    const assertNoDangerInClickArea = (html, where) => {
+      const mains = [...html.matchAll(/<div class="hc-main"[\s\S]*?(?=<div class="hc-acts"|<div class="hc-fb"|<\/article>)/g)].map(m => m[0]);
+      ok(mains.length >= 1, `${where} 应渲染 .hc-main 点击区`);
+      for (const m of mains) {
+        for (const bad of ['data-ephstop="open"', 'data-swk="open-stop"', 'data-fop="bret"', 'data-fop="bstop"', "停止实例", "现在停", "停止 worker"]) {
+          ok(!m.includes(bad), `${where} 危险操作「${bad}」不得落入 .hc-main 点击区`);
+        }
+      }
+    };
+    const homeH = page(C, "#/");
+    has(homeH, 'data-hcard="wall"', "总览应使用唯一主机卡 hostCard(wall)");
+    assertNoDangerInClickArea(homeH, "总览主机墙");
+    const colabHostH = page(C, "#/host/colab-l4-1");
+    has(colabHostH, 'data-hcard="page"', "主机页顶部应复用唯一主机卡 hostCard(page)");
+    assertNoDangerInClickArea(colabHostH, "主机页 colab-l4-1");
+    const colabPageH = page(C, "#/fleet/colab");
+    has(colabPageH, 'data-hcard="colab"', "我的 Colab 应复用唯一主机卡 hostCard(colab)");
+    has(colabPageH, "个人付费算力，不计入组内份额", "我的 Colab 应写明 Q13 个人付费算力不计入组内份额");
+    ok(!colabPageH.includes('class="urow"'), "我的 Colab 在线实例不应再手写旧 .urow 行");
+    assertNoDangerInClickArea(colabPageH, "我的 Colab");
+
+    // 5. S1（总览卡 + 侧栏借用徽标）、S2（加主机按钮统一叫「接入主机」）、侧栏「接入与管理」
+    const sideAdm = el(C, "side").innerHTML;
+    has(sideAdm, 'data-sec="manage"', "侧栏分组应改为「接入与管理」");
+    has(sideAdm, "接入与管理");
+    has(sideAdm, 'href="#/ext/new"', "侧栏应提供「接入主机」入口");
+    has(sideAdm, ">接入主机<");
+    has(sideAdm, ">平台服务器<");
+    has(sideAdm, ">Colab 额度<");
+    has(sideAdm, 'class="nav-tag"', "S1：侧栏借用机应显示借用徽标");
+    has(homeH, "借自 ", "S1：总览借用主机卡应显示借用徽标");
+    has(homeH, 'data-drw="#/ext/new">接入主机</button>', "S2：总览加主机按钮应统一叫「接入主机」");
+    ok(!homeH.includes("添加外部主机") && !sideAdm.includes("#/fleet/standalone"), "旧文案与旧独立主机专页路由应彻底清除");
+
+    // 6. S9 + Q13：项目「可用算力」列本项目在线临时实例只读行且注明不计入组内份额
+    const S9 = JSON.parse(JSON.stringify(OVP));
+    const colabH = S9.hosts.find(h => h.id === "colab-l4-1");
+    if (colabH) colabH.project = "proj-a";
+    const CS9 = accCtx(S9, ADMIN_ME, "#/p/proj-a/manage");
+    const mg9 = drw(CS9, "#/p/proj-a/manage");
+    has(mg9, "本项目的临时实例", "S9：项目可用算力应列本项目在线临时实例只读行");
+    has(mg9, "个人付费算力，不计入组内份额", "Q13：项目可用算力应注明 Colab 个人付费不计入组内份额");
+    has(mg9, "colab-l4-1", "S9：应列出本项目在线临时实例");
+
+    // 7. 账户页统一「我的算力」表在管理员、普通用户、公网管理员三种身份下均正常渲染
+    for (const [label, snap, me] of [
+      ["管理员", OVP, ADMIN_ME],
+      ["普通用户", OVU, USER_ME],
+      ["公网管理员", OVP, {...ADMIN_ME, entry: "public", entry_name: "公网", ops: false}],
+    ]) {
+      const X = accCtx(snap, me, "#/me");
+      run(X, "ACC.at.me = 1");
+      const mh = page(X, "#/me");
+      has(mh, "<b>我的算力</b>", `${label} 账户页应渲染统一「我的算力」表`);
+      has(mh, 'class="mycomp-tbl"', `${label} 账户页应使用统一 .mycomp-tbl 四列表`);
+    }
+  });
 };

@@ -756,6 +756,57 @@ class HostCapsTest(unittest.TestCase):
                 else:
                     self.assertNotIn("--standalone", cmd)
 
+    def test_collect_project_hosts_attach_caps_and_pool_visibility(self):
+        """真实上游 collect._hosts() 为项目快照常规机、已归还机与临时机下发 caps/tags，并对不可见池严格隔离 pool_label。"""
+        from labmon import collect as CL
+
+        sd = Path(self.tmp.name) / "proj_sd"
+        sd.mkdir(parents=True, exist_ok=True)
+        pool_cfg = CF.host_defaults({
+            "id": "srv-pool-a", "ssh": "u@198.51.100.10", "label": "池机 A",
+            "worker_home": "/data/labmon/labmon", "platform": "job-pool-a", "platform_kind": "scm",
+            "returned": None, "mounts": [], "checks": [],
+        })
+        ret_cfg = CF.host_defaults({
+            "id": "srv-ret", "ssh": "u@198.51.100.11", "label": "已还机",
+            "returned": T0 - 3600, "mounts": [], "checks": [],
+        })
+        eph_cfg = {"id": "colab-1", "label": "Colab T4", "ephemeral": True, "accel": "T4", "returned": None, "mounts": [], "checks": []}
+        pool_map = {"a6000": {"id": "a6000", "label": "A6000 共有池", "hosts": ["srv-pool-a"], "members": ["alice"]}}
+
+        def _run_hosts(owner_admin: bool, pool_member: bool):
+            cfg = {"id": "proj-x", "hosts": [pool_cfg, ret_cfg, eph_cfg], "queues": []}
+            probes = {
+                "srv-pool-a": ({"gpus": [{"index": 0, "name": "NVIDIA RTX A6000", "util": 20, "mem_used": 1000, "mem_total": 46000}], "mounts": [], "checks": []}, None),
+                "srv-ret": (None, "已归还"),
+                "colab-1": ({"gpus": [{"index": 0, "name": "Tesla T4", "util": 50, "mem_used": 4000, "mem_total": 15000}], "mounts": [], "checks": [], "ephemeral": True, "ok": True, "instance_id": "inst-c1", "started_at": T0 - 600, "accel": "T4"}, None),
+            }
+            snap = {"hosts": [], "alerts": []}
+            state = {}
+            with mock.patch.object(CL, "pools", return_value=pool_map), \
+                    mock.patch.object(CL, "_owner_is_admin", return_value=owner_admin), \
+                    mock.patch.object(CL, "_owner_can_see_pool", return_value=owner_admin or pool_member), \
+                    mock.patch.object(CL.FO, "busy_ops", return_value={}):
+                CL._hosts(cfg, probes, False, {"hosts": []}, snap, state, [], sd, T0)
+            return {e["id"]: e for e in snap["hosts"]}
+
+        # 管理员或池成员可见池标签，且全部主机均带合法 caps / tags
+        vis = _run_hosts(owner_admin=True, pool_member=False)
+        for hid in ("srv-pool-a", "srv-ret", "colab-1"):
+            self.assertIn("caps", vis[hid], f"{hid} 缺少 caps")
+            self.assertIn("tags", vis[hid], f"{hid} 缺少 tags")
+        self.assertEqual(vis["srv-pool-a"]["pool_id"], "a6000")
+        self.assertTrue(any(tg["text"] == "池·A6000 共有池" for tg in vis["srv-pool-a"]["tags"]))
+        self.assertEqual(vis["colab-1"]["caps"]["source"], "ephemeral")
+        self.assertTrue(any(tg["text"] == "临时实例" for tg in vis["colab-1"]["tags"]))
+
+        # 非池成员普通用户：绝不泄露 pool_id / pool_label 到 caps 或 tags
+        hid_map = _run_hosts(owner_admin=False, pool_member=False)
+        self.assertNotIn("pool_id", hid_map["srv-pool-a"])
+        self.assertNotIn("pool_label", hid_map["srv-pool-a"])
+        self.assertIsNone(hid_map["srv-pool-a"]["caps"]["pool"])
+        self.assertFalse(any("A6000" in tg["text"] for tg in hid_map["srv-pool-a"]["tags"]))
+
 
 class BackendCapsMigrationIntegrationTest(unittest.TestCase):
     """U5b（#730）真实上游构造器集成断言：验证 10 类 CAP_PROFILES 经真实上游
