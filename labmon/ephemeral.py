@@ -2754,9 +2754,11 @@ def aggregate_drive_entries(
                 other_b += sz
                 continue
             sub = parts[1:]
-        if len(sub) >= 2 and sub[0] == "projects" and HOST_ID_RE.fullmatch(sub[1]):
+        # 只统计文件（IsDir 已过滤）：labmon/projects/<proj>/<file...> 须至少 3 段，避免 projects/ 下的直接文件名被当成项目名；
+        # 共享目录 labmon/<shared>/<file...> 同理须至少 2 段，避免 labmon/ 下同名文件被归入共享目录。
+        if len(sub) >= 3 and sub[0] == "projects" and HOST_ID_RE.fullmatch(sub[1]):
             proj_b[sub[1]] = proj_b.get(sub[1], 0) + sz
-        elif sub and sub[0] in DRIVE_SHARED_SET:
+        elif len(sub) >= 2 and sub[0] in DRIVE_SHARED_SET:
             shared_b[sub[0]] += sz
         elif scope == "full":
             other_b += sz
@@ -2785,23 +2787,78 @@ def _run_rclone_lsjson(
     *,
     env: dict[str, str] | None = None,
     timeout: float = DRIVE_SCAN_TIMEOUT_S,
+    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
 ) -> tuple[list[dict] | None, str | None]:
-    """执行单次 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <target>`，返回 (条目列表, 失败原因)。"""
+    """执行单次 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <target>`，流式读取 stdout 并在超出
+    max_out_bytes 或 timeout 时立即 kill 子进程，防止超大盘打爆客户端内存；返回 (条目列表, 失败原因)。"""
     argv = [exe, "lsjson", "-R", "--fast-list", "--no-modtime", "--no-mimetype", target]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return None, "timeout"
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     except (OSError, subprocess.SubprocessError):
         return None, "exec_error"
+    timed_out = False
+    too_large = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_out_bytes:
+                too_large = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            chunks.append(chunk)
+    except OSError:
+        if not timed_out and not too_large:
+            return None, "exec_error"
+    finally:
+        timer.cancel()
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.SubprocessError:
+                pass
+        except subprocess.SubprocessError:
+            pass
+    if timed_out:
+        return None, "timeout"
+    if too_large:
+        return None, "too_large"
     if proc.returncode != 0:
         return None, "rc"
-    out_s = proc.stdout or ""
-    if len(out_s.encode("utf-8", errors="ignore")) > DRIVE_SCAN_MAX_OUT_BYTES:
-        return None, "too_large"
     try:
-        data = json.loads(out_s)
-    except ValueError:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None, "json_error"
     if not isinstance(data, list):
         return None, "not_list"
@@ -2818,17 +2875,18 @@ def scan_drive_breakdown(
     live_bytes: int | None = None,
     timeout: float = DRIVE_SCAN_TIMEOUT_S,
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
+    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
     quiet: bool = False,
 ) -> dict | None:
     """方案 D 门控扫描执行器（唯一实现，#712）：
-    全盘 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <remote>:`（独立短超时）；
+    全盘 `rclone lsjson -R --fast-list --no-modtime --no-mimetype <remote>:`（独立短超时与流式字节上限）；
     超时、输出超限或条目 > max_entries 时自动降级仅扫 `<remote>:labmon` 并标 scope='labmon_only'；
     失败返回 None，由调用方静默沿用上次缓存。"""
-    entries, err = _run_rclone_lsjson(exe, f"{remote}:", env=env, timeout=timeout)
+    entries, err = _run_rclone_lsjson(exe, f"{remote}:", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
     if err is None and entries is not None and len(entries) <= max_entries:
         return aggregate_drive_entries(entries, scope="full", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes)
     if err in ("timeout", "too_large") or (err is None and entries is not None and len(entries) > max_entries):
-        sub_entries, sub_err = _run_rclone_lsjson(exe, f"{remote}:labmon", env=env, timeout=timeout)
+        sub_entries, sub_err = _run_rclone_lsjson(exe, f"{remote}:labmon", env=env, timeout=timeout, max_out_bytes=max_out_bytes)
         if sub_err is None and sub_entries is not None and len(sub_entries) <= max_entries:
             return aggregate_drive_entries(sub_entries, scope="labmon_only", at=at, trashed_bytes=trashed_bytes, live_bytes=live_bytes)
         if not quiet:
@@ -2849,6 +2907,7 @@ def read_drive_quota(
     env_path: Path | None = None,
     scan_timeout: float = DRIVE_SCAN_TIMEOUT_S,
     max_entries: int = DRIVE_SCAN_MAX_ENTRIES,
+    max_out_bytes: int = DRIVE_SCAN_MAX_OUT_BYTES,
 ) -> dict | None:
     """本机 rclone 读 Google Drive 账号额度与门控占用分布（唯一实现，#700、#712）：
     1. 兼容 ~/.config/labmon/rclone-gdrive.env（仅传子进程 env，绝不打印/落盘凭据）；
@@ -2911,7 +2970,7 @@ def read_drive_quota(
     if _should_scan_drive(cached_entry, live_b, now=t, force=scan, cool_s=eff_cool):
         scan_res = scan_drive_breakdown(
             exe, remote, env=proc_env, at=t, trashed_bytes=trashed_b, live_bytes=live_b,
-            timeout=scan_timeout, max_entries=max_entries, quiet=quiet,
+            timeout=scan_timeout, max_entries=max_entries, max_out_bytes=max_out_bytes, quiet=quiet,
         )
         if scan_res is not None:
             cache_all[remote] = {
