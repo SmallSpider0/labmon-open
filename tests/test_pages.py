@@ -292,6 +292,37 @@ class PagesTest(unittest.TestCase):
         agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
 
+    def test_u3b_source_contract(self):
+        """#690 U3b / #736 静态源码契约：唯一 aiOnboardPrompt/aiPromptBox、共享盘与 Drive 共用唯一存储组件、无网页直建项目后端写接口。"""
+        pkg = Path(ROOT, "labmon")
+        js_sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((pkg / "overview_js").glob("*.js"))}
+        js_sources["common.js"] = (pkg / "common.js").read_text(encoding="utf-8")
+
+        # 1. aiOnboardPrompt 与 aiPromptBox 全仓唯一定义（不出现第二份实现）
+        for fn in ("aiOnboardPrompt", "aiPromptBox"):
+            defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
+            self.assertEqual(defs, ["account.js"], f"{fn} 应仅在 overview_js/account.js 定义一次，实际：{defs}")
+
+        # 2. 统一存储展示组件（storageBar / storageTrendSvg / storageOverviewCard）在 storage.js 唯一定义，共享盘与 Colab Drive 共用
+        sto = js_sources["storage.js"]
+        for fn in ("storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+            defs = [name for name, src in js_sources.items() if re.search(rf"\bfunction\s+{fn}\s*\(", src)]
+            self.assertEqual(defs, ["storage.js"], f"{fn} 应仅在 overview_js/storage.js 定义一次，实际：{defs}")
+        self.assertIn("storageOverviewCard(", sto.split("function diskTab()", 1)[1].split("function personDiskLine", 1)[0])
+        self.assertIn("storageOverviewCard(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageBar(", sto.split("function diskBar(", 1)[1].split("function diskBarSelf", 1)[0])
+        self.assertIn("storageBar(", sto.split("function colabDriveSec", 1)[1].split("function diskTab()", 1)[0])
+        self.assertIn("storageTrendSvg(", sto.split("const mini =", 1)[1].splitlines()[0])
+
+        # 3. 严禁新增网页直接建项目的后端写接口
+        serve_src = (pkg / "serve.py").read_text(encoding="utf-8")
+        self.assertNotRegex(serve_src, r"/project/new|/api/project/create|/api/projects/new")
+
+        # 4. docs/concepts.md 同步登记唯一实现
+        concepts = Path(ROOT, "docs", "concepts.md").read_text(encoding="utf-8")
+        for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
+            self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
+
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
         from labmon import caps as CP
