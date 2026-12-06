@@ -67,7 +67,8 @@ module.exports = function register(ctx) {
     has(hpDown, "/content/drive/MyDrive/labmon/proj-a/runs/colab_lost_1"); has(hpDown, "我的 Colab → 近期使用情况");
     ok(!hpDown.includes("<svg class=\"spark\"") && !hpDown.includes("Colab 运行时"), "已结束实例不再渲染主机页");
     const hpRel = page(C, "#/host/colab-l4-rel"); clean(hpRel, "ephemeral #/host/colab-l4-rel");
-    has(hpRel, "这台临时实例已结束"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    has(hpRel, "这台临时实例已结束"); has(hpRel, ">已释放</span>"); has(hpRel, "任务完成并释放（--unassign）"); has(hpRel, "共跑 0.8h");
+    ok(!hpRel.includes("worker 不在") && !hpRel.includes("b-bad"), "已释放临时实例必须渲染中性「已释放」徽标，不得退化为红色「worker 不在」");
     has(page(C, "#/host/no-such"), "没有这台主机");
     // 任务详情展示产物目录与临时实例来源
     const det = run(C, '(() => { const h = D.hosts.find(x => x.id === "colab-t4-01"); return jobDetail({...h.status.running[0], h}); })()');

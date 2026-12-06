@@ -1195,8 +1195,8 @@ def overview_ephemeral() -> dict:
         "series": _series(6, 12.7, 1),
         "busy": [{"i": 0, "now": 5.0, "m10": 5.0, "h1": 5.0, "cov": 600, "d1": 5.0, "d1cov": 600}],
     }
-    # 已结束的实例不是主机（#677）：只在快照 ephemeral_ended 留一条记录（字段与项目快照的临时主机条目同名）
-    d["ephemeral_ended"] = [
+    # 已结束的实例不是主机（#677）：只在快照 ephemeral_ended 留一条记录（字段与项目快照的临时主机条目同名，含 caps/tags）
+    d["ephemeral_ended"] = [_with_caps(e) for e in [
         {"id": "colab-l4-down", "label": "Colab L4 离线", "project": "proj-a", "ephemeral": True, "spec": "L4 高内存", "accel": "L4",
          "instance_id": "inst-l4-down", "started_at": NOW - 3 * 3600, "down_at": NOW - 780,
          "released": False, "release_reason": None, "error": "心跳超时（临时主机可能已失联或被回收）",
@@ -1210,7 +1210,7 @@ def overview_ephemeral() -> dict:
          "done": [{"min": 45.0, "kind": "ephemeral", "root": "ephemeral/colab-l4-rel", "queue": "ephemeral", "project": "proj-a", "name": "colab_done_1",
                    "rc": "0", "gpus": ["ephemeral-colab-l4-rel-gpu-0"], "link": "proj-a", "t0": int(NOW - 5400), "t1": int(NOW - 2700),
                    "artifact_dir": art0, "with_host": [], "with_gpu": []}]},
-    ]
+    ]]
     d["hosts"].extend([_with_caps(h1), _with_caps(h2)])
     d["occ"]["colab-t4-01"] = [
         {"p": "proj-a", "n": "colab_s0", "lane": "临时 · Colab T4 #1", "t0": int(NOW - 4800), "t1": int(NOW - 2400), "g": [0], "st": "done"},

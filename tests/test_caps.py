@@ -807,6 +807,94 @@ class HostCapsTest(unittest.TestCase):
         self.assertIsNone(hid_map["srv-pool-a"]["caps"]["pool"])
         self.assertFalse(any("A6000" in tg["text"] for tg in hid_map["srv-pool-a"]["tags"]))
 
+    def test_ephemeral_ended_entry_caps_and_frontend_render(self):
+        """回归（#723 Codex P1）：真实 ephemeral._ended_entry() 必须附带 caps/tags，经前端 hostState/ephEndedRows 正确渲染「已释放」而非「worker 不在」。"""
+        import subprocess
+        from labmon import users as U
+
+        PJ.put_config("proj-end", 'id = "proj-end"\ntitle = "Ended"\n')
+        # 1) 正常释放的临时实例
+        EP.push({
+            "host_id": "colab-end-rel", "label": "Colab L4 释放", "project": "proj-end",
+            "instance_id": "inst-rel-1", "started_at": T0 - 3600, "accel": "L4", "cu_rate": 4.82,
+            "closing": True, "release_reason": "任务完成并释放（--unassign）",
+            "gpus": [{"index": 0, "uuid": "GPU-REL", "name": "NVIDIA L4", "mem_total": 23034, "mem_used": 0, "util": 0}],
+            "jobs": [],
+        }, t=T0 - 60)
+        # 2) 心跳超时意外掉线的临时实例（带运行中任务）
+        EP.push({
+            "host_id": "colab-end-down", "label": "Colab T4 掉线", "project": "proj-end",
+            "instance_id": "inst-down-1", "started_at": T0 - 3600, "accel": "T4", "cu_rate": 1.96,
+            "ttl_s": 90,
+            "gpus": [{"index": 0, "uuid": "GPU-DN", "name": "Tesla T4", "mem_total": 15360, "mem_used": 8000, "util": 80}],
+            "jobs": [{"id": "job_lost_1", "status": "running", "t0": T0 - 2000, "artifact_dir": "/content/drive/MyDrive/labmon/proj-end/runs/job_lost_1"}],
+        }, t=T0 - 600)
+        EP.tick(T0)
+        live, ended = EP.overview_hosts([{"id": "proj-end", "title": "Ended"}], {}, {}, T0)
+        self.assertEqual(live, [])
+        by_id = {e["id"]: e for e in ended}
+        self.assertEqual(set(by_id), {"colab-end-rel", "colab-end-down"})
+        for eid, entry in by_id.items():
+            self.assertIn("caps", entry, f"_ended_entry({eid}) 缺少 caps")
+            self.assertIn("tags", entry, f"_ended_entry({eid}) 缺少 tags")
+            self.assertEqual(entry["caps"]["source"], "ephemeral")
+            self.assertEqual(CP.caps_of_entry(entry), CP.host_caps(entry))
+
+        # 经 users._ended_view 透传不丢 caps / tags
+        vis_ended = U._ended_view({"ephemeral_ended": ended}, {"proj-end"})
+        self.assertEqual(len(vis_ended), 2)
+        self.assertTrue(all(e.get("caps", {}).get("source") == "ephemeral" for e in vis_ended))
+
+        # 真实上游输出直接喂给完整渲染的工作台页面（tests/pages/dom.js 真实脚本环境）端到端验证
+        import re
+        from labmon import collect as CL
+        repo = Path(__file__).resolve().parents[1]
+        snap = {
+            "generated": T0, "lan": {"ok": True}, "hosts": [], "projects": [{"id": "proj-end", "title": "Ended"}],
+            "archived": [], "ephemeral_ended": vis_ended, "colors": {"proj-end": "#3b82f6"}, "regs": [],
+            "occ": {}, "notices": [], "wake": [], "event_cats": [], "event_kinds": {},
+        }
+        html = CL.render_page("overview.html", snap, "test")
+        m = re.search(r"<script>([\s\S]*?)</script>", html)
+        self.assertIsNotNone(m)
+        script_file = Path(self.tmp.name) / "ov_ended_script.js"
+        script_file.write_text(m.group(1), encoding="utf-8")
+        js = (
+            "const fs = require('fs'), path = require('path');"
+            "const {mkCtx, run, freezeClock} = require(path.join(process.argv[1], 'tests/pages/dom.js'));"
+            "const snap = JSON.parse(process.argv[2]);"
+            "const script = fs.readFileSync(process.argv[3], 'utf8');"
+            "freezeClock(snap.generated * 1000);"
+            "const C = mkCtx(script, snap, {hash: '#/'});"
+            "const out = run(C, '(() => {"
+            "  const rel = D.ephemeral_ended.find(e => e.id === \"colab-end-rel\");"
+            "  const down = D.ephemeral_ended.find(e => e.id === \"colab-end-down\");"
+            "  return {"
+            "    relState: hostState(rel, D.generated),"
+            "    downState: hostState(down, D.generated),"
+            "    relHtml: ephEndedRows([rel], \"home\"),"
+            "    downHtml: ephEndedRows([down], \"home\"),"
+            "    homeHtml: home(),"
+            "  };"
+            "})()');"
+            "process.stdout.write(JSON.stringify(out));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", js, str(repo), json.dumps(snap, ensure_ascii=False), str(script_file)],
+            capture_output=True, text=True, check=True,
+        )
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["relState"]["detail"], "已释放")
+        self.assertEqual(res["relState"]["cls"], "b-mute")
+        self.assertIn("任务完成并释放（--unassign）", res["relState"]["tip"])
+        self.assertIn(">已释放</span>", res["relHtml"])
+        self.assertNotIn("worker 不在", res["relHtml"])
+        self.assertNotIn("b-bad", res["relHtml"])
+        self.assertIn(">已释放</span>", res["homeHtml"])
+        self.assertNotIn("worker 不在", res["homeHtml"])
+        self.assertEqual(res["downState"]["detail"], "已离线")
+        self.assertIn("意外掉线", res["downHtml"])
+
 
 class BackendCapsMigrationIntegrationTest(unittest.TestCase):
     """U5b（#730）真实上游构造器集成断言：验证 10 类 CAP_PROFILES 经真实上游
