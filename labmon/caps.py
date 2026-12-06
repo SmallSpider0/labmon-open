@@ -447,6 +447,33 @@ def host_tags(caps: HostCaps, *, runtime: HostRuntime | None = None,
     return tags[:MAX_HOST_TAGS]
 
 
+def attach_caps(entry: dict, src: dict | None = None, *,
+                pool_map: dict[str, dict] | None = None,
+                pool_label: str | None = None,
+                holder: str | None = None) -> HostCaps:
+    """将唯一静态能力 caps 与服务端展示标签 tags 写入/刷新到快照主机条目（唯一实现，#690 U2）。
+    - 传入 src（原始配置字典）时按 host_caps(src, pool_map=...) 推导；
+    - src 为 None（如 borrow.check 变更 borrow 或 collect 补写 pool_id 后就地刷新）时按 entry 当前字段重新推导，
+      不复用 entry 上可能已陈旧的 caps。"""
+    c = host_caps(src, pool_map=pool_map) if src is not None else _derive_caps(entry, from_entry=True, pool_map=pool_map)
+    pl = pool_label or entry.get("pool_label")
+    if not pl and c.pool:
+        if pool_map is not None and c.pool in pool_map:
+            pl = (pool_map[c.pool] or {}).get("label")
+        else:
+            try:
+                hp = CF.host_pool(str(entry.get("id") or ""), pool_map)
+            except CF.ConfigError:
+                hp = None
+            if hp:
+                pl = hp.get("label")
+    borrow = entry.get("borrow") if isinstance(entry.get("borrow"), dict) else None
+    who = holder if holder is not None else (borrow.get("holder") if borrow else None)
+    entry["caps"] = caps_to_dict(c)
+    entry["tags"] = host_tags(c, runtime=host_runtime(entry), pool_label=pl, holder=who)
+    return c
+
+
 # ---------------- 功能需求表 FEATURE_NEEDS 与 supports ----------------
 
 @dataclass(frozen=True)

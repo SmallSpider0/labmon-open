@@ -1411,9 +1411,7 @@ def overview_hosts(projects: list[dict], prog: dict, colors: dict, t: float) -> 
             "storage": rec.get("storage") or [],
             "health": {"state": "ok", "fails": 0, "since": None, "why": None},
         }
-        c = CP.host_caps(entry)
-        entry["caps"] = CP.caps_to_dict(c)
-        entry["tags"] = CP.host_tags(c, runtime=CP.host_runtime(entry))
+        CP.attach_caps(entry)
         rows = O._series({"id": hid}, st, t)
         entry["series"] = O._thin(rows)
         if gpus:

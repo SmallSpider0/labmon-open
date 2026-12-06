@@ -473,10 +473,29 @@ class HostCapsTest(unittest.TestCase):
         e = OV._host_entry(h, {"status": {"t": T0, "running": [], "todo": [], "info": {"gpus": []}}}, None, False, None, sd, T0)
         e["worker_up"] = True
         self.assertIsInstance(e["borrow"], dict)
+        self.assertEqual((e["caps"]["source"], e["caps"]["tenancy"]), ("guest", "borrowed"))
+        self.assertIn("借自 Carol", [tg["text"] for tg in e["tags"]])
         BR._update(lambda st: st.__setitem__("brw-1", {"returning": T0 - 60}))
         with mock.patch.object(BR, "finish", return_value="已归还"):
             BR.check([e], T0, cfg={"servers": [{"id": "brw-1", "holder": "Carol"}]}, finish_fn=lambda *a, **kw: "已归还")
         self.assertIsNone(e["borrow"])
+        re_derived = CP.caps_of_entry({k: v for k, v in e.items() if k != "caps"})
+        self.assertEqual(CP.caps_of_entry(e), re_derived)
+        self.assertEqual((e["caps"]["source"], e["caps"]["tenancy"]), ("hosts", "public"))
+        self.assertNotIn("借自 Carol", [tg["text"] for tg in e["tags"]])
+        self.assertNotIn("限时归还", [tg["text"] for tg in e["tags"]])
+
+        # 另一条自动归还路径（borrow.py:663：掉线 + 平台确认作业已停）：同样清空 borrow 并同步刷新 caps/tags
+        from labmon import fleetops as FO
+        e2 = OV._host_entry(h, None, "ssh timeout", False, None, sd, T0)
+        e2["health"] = {"state": "down", "since": T0 - 300}
+        self.assertEqual((e2["caps"]["source"], e2["caps"]["tenancy"]), ("guest", "borrowed"))
+        with mock.patch.object(FO, "job_stopped", return_value=(True, "stopped")):
+            BR.check([e2], T0, cfg={"servers": [{"id": "brw-1", "holder": "Carol"}]}, finish_fn=lambda *a, **kw: "已归还")
+        self.assertIsNone(e2["borrow"])
+        self.assertEqual(CP.caps_of_entry(e2), CP.caps_of_entry({k: v for k, v in e2.items() if k != "caps"}))
+        self.assertEqual((e2["caps"]["source"], e2["caps"]["tenancy"]), ("hosts", "public"))
+        self.assertNotIn("借自 Carol", [tg["text"] for tg in e2["tags"]])
 
     def test_perf_50_hosts_caps_and_matrix(self):
         """第 17 维性能回归：50 台主机 × 全量 FEATURE_NEEDS × host_tags 计算耗时远低于阈值且零外部 I/O。"""

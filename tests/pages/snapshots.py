@@ -32,12 +32,7 @@ UNTIL = time.mktime(time.localtime(NOW + 7 * 86400)[:3] + (18, 37, 0, 0, 0, -1))
 
 def _with_caps(h: dict, *, pool_map: dict | None = None, pool_label: str | None = None, holder: str | None = None) -> dict:
     """为离线测试快照的主机条目统一补齐真实 caps 与 tags（与 overview._host_entry / ephemeral.overview_hosts 同口径，#690 U2）。"""
-    c = CP.caps_of_entry(h, pool_map=pool_map)
-    borrow = h.get("borrow") if isinstance(h.get("borrow"), dict) else None
-    who = holder if holder is not None else (borrow.get("holder") if borrow else None)
-    pl = pool_label or h.get("pool_label")
-    h["caps"] = CP.caps_to_dict(c)
-    h["tags"] = CP.host_tags(c, runtime=CP.host_runtime(h), pool_label=pl, holder=who)
+    CP.attach_caps(h, pool_map=pool_map, pool_label=pool_label, holder=holder)
     return h
 
 
