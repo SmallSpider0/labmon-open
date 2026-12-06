@@ -1352,23 +1352,53 @@ module.exports = function register(ctx) {
 
     // 嵌入模式视口定位：模拟窄屏 iframe 滚到中间（frame top=-420，父窗口高 760 -> viewBand=[420, 1180]）
     const kpopEl = {style: {}};
+    const closeBtnEl = {focus() { C.document.activeElement = this; }};
+    const trigEl = {dataset: {kpi: "done"}, isConnected: true, focus() { C.document.activeElement = this; }};
     run(C, `(() => {
-      const bg = document.getElementById("kpi-modal");
-      bg.querySelector = s => s === ".kpop" ? globalThis.__kpop : null;
+      const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      bd.focus = () => { document.activeElement = bd; };
+      bg.querySelector = s => s === ".kpop" ? globalThis.__kpop : s === "[data-kpi-close]" ? globalThis.__closeBtn : null;
       window.frameElement = {getBoundingClientRect: () => ({top: -420})};
       parent = {innerHeight: 760, frameChanged() {}};
       window.innerHeight = 2400;
     })()`);
     C.__kpop = kpopEl;
+    C.__closeBtn = closeBtnEl;
 
-    // 逐个打开 6 类弹层，断言全部项完整呈现、零截断
-    const clickKpi = id => fire(C, "click", {closest: s => s === "[data-kpi]" ? {dataset: {kpi: id}} : null});
+    // 抽屉样式契约：宽屏右侧抽屉、窄屏底部抽屉
+    ok(/\.kpop-bg\s*\{[^}]*justify-content:\s*flex-end/.test(pgHtml), "宽屏 KPI 详情应采用右侧抽屉布局");
+    ok(/@media\s*\(max-width:\s*760px\)[\s\S]*\.kpop-bg\s*\{[^}]*align-items:\s*flex-end/.test(pgHtml), "窄屏 KPI 详情应采用底部抽屉布局");
+
+    // 逐个打开 6 类抽屉，断言全部项完整呈现、零截断
+    const clickKpi = id => fire(C, "click", {closest: s => s === "[data-kpi]" ? (id === "done" ? trigEl : {dataset: {kpi: id}, isConnected: true, focus() {}}) : null});
 
     clickKpi("done");
-    ok(run(C, 'KPI_OPEN === "done" && !document.getElementById("kpi-modal").hidden'), "点击全部完成卡应打开弹层");
-    ok(run(C, 'document.getElementById("kpi-modal").style.paddingTop === "436px"'), "嵌入模式弹层 paddingTop 应按 viewBand 定位到可见区：" + run(C, 'document.getElementById("kpi-modal").style.paddingTop'));
-    ok(kpopEl.style.maxHeight === "728px", "嵌入模式弹层 maxHeight 应限制在可见视口内：" + kpopEl.style.maxHeight);
-    let bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 done 弹层");
+    ok(run(C, 'KPI_OPEN === "done" && !document.getElementById("kpi-modal").hidden'), "点击全部完成卡应打开抽屉");
+    ok(run(C, 'document.getElementById("kpi-modal").style.top === "420px" && document.getElementById("kpi-modal").style.height === "760px"'), "嵌入模式抽屉遮罩应按 viewBand 定位到可见区");
+    ok(kpopEl.style.maxHeight === "100%", "宽屏右侧抽屉 maxHeight 应为 100%：" + kpopEl.style.maxHeight);
+    ok(run(C, 'document.getElementById("app").inert === true && document.getElementById("app").getAttribute("aria-hidden") === "true"'), "打开抽屉时背景 #app 应设为 inert");
+    ok(run(C, 'document.activeElement === document.getElementById("kpi-modal-bd")'), "打开抽屉时焦点应移入可滚动内容区");
+
+    // 键盘焦点陷阱：Tab 与 Shift+Tab 在关闭按钮和内容区之间循环
+    fire(C, "keydown", {}, {key: "Tab"});
+    ok(C.document.activeElement === closeBtnEl, "Tab 应从内容区切到关闭按钮");
+    fire(C, "keydown", {}, {key: "Tab"});
+    ok(run(C, 'document.activeElement === document.getElementById("kpi-modal-bd")'), "再按 Tab 应循环回内容区，不逃逸到背景");
+    fire(C, "keydown", {}, {key: "Tab", shiftKey: true});
+    ok(C.document.activeElement === closeBtnEl, "Shift+Tab 应反向切回关闭按钮");
+
+    // 窄屏底部抽屉高度限制（82% 可见视口）
+    run(C, "innerWidth = 375; placeKpiModal();");
+    ok(kpopEl.style.maxHeight === "623px", "窄屏底部抽屉 maxHeight 应按 82% 可见视口限制：" + kpopEl.style.maxHeight);
+    run(C, "innerWidth = 1200; placeKpiModal();");
+
+    // 关闭后解除背景 inert 并恢复焦点到原触发卡片
+    fire(C, "keydown", {}, {key: "Escape"});
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("app").inert === false && document.getElementById("app").getAttribute("aria-hidden") === null'), "关闭抽屉应解除 #app inert");
+    ok(C.document.activeElement === trigEl, "关闭抽屉应将焦点恢复到原触发 KPI 卡片");
+
+    clickKpi("done");
+    let bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 done 抽屉");
     for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`, `全部完成弹层漏了车道 ${i}`);
     has(bd, "暂停车道 P", "全部完成弹层应列出暂停车道");
     ok(!bd.includes("其余见下方资源区") && !bd.includes("… 另"), "全部完成弹层不应截断");

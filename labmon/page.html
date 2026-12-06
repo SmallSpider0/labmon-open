@@ -119,16 +119,17 @@ svg rect.j { cursor: pointer; }
 #tip { position: fixed; z-index: 9; pointer-events: none; background: var(--fg); color: var(--bg); border-radius: 6px; padding: 5px 8px;
        font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-width: min(460px, calc(100vw - 24px)); max-height: min(72vh, 520px); overflow-y: auto; overscroll-behavior: contain; display: none; }
 #tip.pin { pointer-events: auto; user-select: text; -webkit-user-select: text; box-shadow: 0 8px 24px rgba(15, 23, 42, .28); z-index: 25; }
-/* 顶部 KPI 卡片完整可滚动详情弹层（#733）：桌面/手机/嵌入 iframe 统一，按 viewBand() 落在可见视口内 */
-.kpop-bg { position: fixed; inset: 0; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: center; align-items: flex-start; padding: 16px; }
+/* 顶部 KPI 卡片完整可滚动详情抽屉（#733）：宽屏右侧抽屉、窄屏底部抽屉，按 viewBand() 落在可见视口内 */
+.kpop-bg { position: fixed; left: 0; right: 0; top: 0; height: 100vh; z-index: 40; background: rgba(15, 23, 42, .42); display: flex; justify-content: flex-end; align-items: stretch; padding: 0; }
 .kpop-bg[hidden] { display: none; }
-.kpop { width: min(680px, calc(100vw - 24px)); max-height: calc(100vh - 32px); display: flex; flex-direction: column;
-        background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 12px;
-        box-shadow: 0 16px 40px rgba(15, 23, 42, .24); overflow: hidden; }
-.kpop-hd { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); flex: none; }
+.kpop { width: min(460px, calc(100vw - 24px)); height: 100%; max-height: 100%; display: flex; flex-direction: column;
+        background: var(--card); color: var(--fg); border-left: 1px solid var(--line); border-radius: 12px 0 0 12px;
+        box-shadow: -8px 0 32px rgba(15, 23, 42, .22); overflow: hidden; }
+.kpop-hd { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-bottom: 1px solid var(--line); flex: none; }
 .kpop-t { flex: 1; min-width: 0; font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
 .kpop-x { flex: none; min-width: 28px; min-height: 26px; padding: 1px 8px; font-size: 13px; line-height: 1.2; }
-.kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; padding: 11px 14px 14px; user-select: text; -webkit-user-select: text; min-width: 0; }
+.kpop-bd { flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; padding: 11px 14px 16px; user-select: text; -webkit-user-select: text; min-width: 0; outline: none; }
+.kpop-bd:focus-visible { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
 .kpop-note { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .kpop-sec { margin-top: 10px; }
 .kpop-sec:first-child { margin-top: 0; }
@@ -197,10 +198,10 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
   .kpi { padding: 7px 9px 8px; }
   .kpi .v { font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
   .kpi .s { font-size: 11px; -webkit-line-clamp: 3; }
-  .kpop-bg { padding: 10px; }
-  .kpop { width: calc(100vw - 20px); }
-  .kpop-hd { padding: 9px 11px; }
-  .kpop-bd { padding: 9px 11px 12px; }
+  .kpop-bg { justify-content: stretch; align-items: flex-end; }
+  .kpop { width: 100%; height: auto; max-height: 82%; border-left: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; box-shadow: 0 -8px 28px rgba(15, 23, 42, .24); }
+  .kpop-hd { padding: 10px 12px; }
+  .kpop-bd { padding: 10px 12px 16px; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .hide-sm { display: none; }
   .grow { grid-template-columns: minmax(68px, 8.5em) minmax(0, 1fr) auto auto; gap: 6px; }
@@ -240,7 +241,7 @@ tr.run td { background: color-mix(in srgb, var(--warn) 7%, transparent); }
       <div class="kpop-t" id="kpi-modal-t"></div>
       <button type="button" class="btn kpop-x" data-kpi-close aria-label="关闭">✕</button>
     </div>
-    <div class="kpop-bd" id="kpi-modal-bd"></div>
+    <div class="kpop-bd" id="kpi-modal-bd" tabindex="0"></div>
   </div>
 </div>
 <div id="tip"></div>
@@ -596,8 +597,8 @@ function topline() {
   return s + alertBox(D.alerts, SS.get("agal", false));
 }
 
-/* ---------- 指标块与点击详情弹层（唯一数据构造 kpiData，#733） ---------- */
-let KPI_MAP = {}, KPI_OPEN = null;
+/* ---------- 指标块与点击详情抽屉（唯一数据构造 KPI_MAP，#733） ---------- */
+let KPI_MAP = {}, KPI_OPEN = null, KPI_TRIGGER = null;
 const kpiTipText = (...parts) => [...parts.filter(Boolean), "点击查看完整明细"].join("\n");
 const kpiCardHtml = (id, titleHtml, valHtml, midHtml, subHtml, hoverText, valStyle = "") =>
   `<div class="kpi${KPI_OPEN === id ? " on" : ""}" data-kpi="${id}" role="button" tabindex="0" aria-haspopup="dialog" aria-expanded="${KPI_OPEN === id ? "true" : "false"}" ${tip(hoverText)}>`
@@ -955,12 +956,14 @@ function placeKpiModal() {
   const bg = document.getElementById("kpi-modal");
   if (!bg || bg.hidden) return;
   const [vt, vh] = viewBand();
-  const pad = innerWidth <= 760 ? 10 : 16;
-  const avail = vh > vt ? Math.max(220, Math.round(vh - vt - pad * 2)) : 0;
-  bg.style.paddingTop = Math.round(vt + pad) + "px";
-  bg.style.paddingBottom = pad + "px";
+  const bandH = vh > vt ? Math.round(vh - vt) : (window.innerHeight || 0);
+  bg.style.top = Math.round(vt) + "px";
+  bg.style.height = bandH > 0 ? bandH + "px" : "";
   const box = bg.querySelector?.(".kpop");
-  if (box) box.style.maxHeight = avail > 0 ? avail + "px" : "";
+  if (box) {
+    if (innerWidth <= 760) box.style.maxHeight = bandH > 0 ? Math.max(240, Math.round(bandH * 0.82)) + "px" : "82%";
+    else box.style.maxHeight = "100%";
+  }
 }
 function syncKpiCardState() {
   for (const el of document.querySelectorAll?.(".kpi[data-kpi]") || []) {
@@ -968,6 +971,13 @@ function syncKpiCardState() {
     el.classList.toggle("on", on);
     el.setAttribute("aria-expanded", on ? "true" : "false");
   }
+}
+function setAppInert(on) {
+  const app = document.getElementById("app");
+  if (!app) return;
+  app.inert = !!on;
+  if (on) app.setAttribute("aria-hidden", "true");
+  else app.removeAttribute("aria-hidden");
 }
 function renderKpiModal(keepScroll = false) {
   const bg = document.getElementById("kpi-modal"), t = document.getElementById("kpi-modal-t"), bd = document.getElementById("kpi-modal-bd");
@@ -978,22 +988,30 @@ function renderKpiModal(keepScroll = false) {
   t.textContent = item.title;
   bd.innerHTML = item.body;
   bg.hidden = false;
+  setAppInert(true);
   placeKpiModal();
   bd.scrollTop = keepScroll ? prevTop : 0;
   syncKpiCardState();
 }
-function openKpi(id) {
+function openKpi(id, triggerEl = null) {
   if (!KPI_MAP[id]) return;
   hideTip();
   if (KPI_OPEN === id) { closeKpi(); return; }
   KPI_OPEN = id;
+  KPI_TRIGGER = triggerEl || document.querySelector?.(`.kpi[data-kpi="${id}"]`) || document.activeElement;
   renderKpiModal(false);
+  document.getElementById("kpi-modal-bd")?.focus?.({preventScroll: true});
 }
 function closeKpi() {
+  const prev = KPI_OPEN, trig = KPI_TRIGGER;
   KPI_OPEN = null;
+  KPI_TRIGGER = null;
+  setAppInert(false);
   const bg = document.getElementById("kpi-modal");
-  if (bg) { bg.hidden = true; bg.style.paddingTop = ""; bg.style.paddingBottom = ""; }
+  if (bg) { bg.hidden = true; bg.style.top = ""; bg.style.height = ""; }
   syncKpiCardState();
+  const ret = (trig && trig.isConnected ? trig : null) || (prev ? document.querySelector?.(`.kpi[data-kpi="${prev}"]`) : null);
+  ret?.focus?.({preventScroll: true});
 }
 
 /* ---------- 时间线（GPU 利用率、主机事件带、车道；可拖动、缩放） ---------- */
@@ -2108,7 +2126,7 @@ document.addEventListener("input", e => {
 document.addEventListener("click", e => {
   if (e.target.id === "kpi-modal" || e.target.closest?.("[data-kpi-close]")) { closeKpi(); return; }
   const kpiEl = e.target.closest?.("[data-kpi]");
-  if (kpiEl) { openKpi(kpiEl.dataset.kpi); return; }
+  if (kpiEl) { openKpi(kpiEl.dataset.kpi, kpiEl); return; }
   const t = e.target.closest("[data-tl],[data-tz],[data-tlall],[data-tldep],[data-tlhf],[data-tlmode],[data-rw],[data-rv],[data-f],[data-g],[data-more],[data-less],[data-jq-clear],[data-pool-jump],[data-now],[data-tlkey],[data-gsq],rect.j");
   if (!t) { if (e.target.closest?.("#tlbox")) depHover(null); return; }      // 点时间线空白处：取消依赖高亮（触屏）
   if (t.matches("[data-gsq]")) { e.preventDefault(); gsqClick(t.dataset.gsq); }      // 不让外面的 <details> 自己开合
@@ -2180,8 +2198,22 @@ document.addEventListener("pointerover", e => {
   depHover(g ? g.dataset.j : null);
 });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && KPI_OPEN) { closeKpi(); return; }
-  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi); }
+  if (KPI_OPEN) {
+    if (e.key === "Escape") { closeKpi(); return; }
+    if (e.key === "Tab") {
+      const bg = document.getElementById("kpi-modal"), bd = document.getElementById("kpi-modal-bd");
+      const closeBtn = bg?.querySelector?.("[data-kpi-close]");
+      const focusables = [closeBtn, bd].filter(Boolean);
+      if (focusables.length) {
+        e.preventDefault();
+        const idx = focusables.indexOf(document.activeElement);
+        const next = idx < 0 ? 0 : (idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+        focusables[next].focus?.();
+      }
+      return;
+    }
+  }
+  if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("[data-kpi]")) { e.preventDefault(); openKpi(e.target.dataset.kpi, e.target); }
 });
 window.addEventListener("beforeunload", saveView);
 window.addEventListener("resize", () => { tlResize(); placeKpiModal(); });     // 窗口宽度变着时时间线每帧跟着画（#650），同步校正 KPI 弹层位置
