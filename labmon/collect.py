@@ -728,9 +728,6 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
                   "grace_until": grace_until,
                   "phase": EP.effective_phase(p.get("phase"), online=online, grace_until=grace_until) if p else None,
                   "handover_until": p.get("handover_until") if (p and online) else None,
-                  "task_total": None,
-                  "par": 1,
-                  "task_progress": None,
                   "want_stop": bool(p.get("want_stop")) if (p and online) else False,
                   "error": None if (online or released) else (p.get("down_reason") or err or "已离线" if p else err),
                   "instance_id": p.get("instance_id") if p else None,
@@ -1727,7 +1724,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 按时/按 CU 计费临时实例（#690 S7 / #726）：
         # 实例级非 running 阶段（provisioning/staging/grace）豁免；
         # 否则仅看当前正在执行的要卡任务：若存在在跑要卡任务且全部处于非 running 准备阶段则豁免
-        # （既避免 batch --par 2 混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
+        # （既避免多路并行混排 running 路被误豁免，也不让尚未占槽的 queued 排队任务否定正在准备的 GPU 任务的豁免）
         if tight_idle:
             if not EP.is_running_phase(hd.get("phase")):
                 in_prep_phase = True

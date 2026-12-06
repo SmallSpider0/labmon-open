@@ -4693,6 +4693,14 @@ class TestC5ThinEphemeralGuards(unittest.TestCase):
         ok_ag, _ = CP.supports(CP.caps_of_entry(CP.CAP_PROFILES["colab_agent"].cfg), "task_env")
         self.assertFalse(ok_push)
         self.assertTrue(ok_ag)
+        # 前端同步删净已退役的多任务/多路推模式分支
+        root = Path(__file__).resolve().parents[1] / "labmon"
+        common_js = (root / "common.js").read_text(encoding="utf-8")
+        home_js = (root / "overview_js" / "home.js").read_text(encoding="utf-8")
+        for dead in ("ephemeralTasksInfo", "ephemeralTasksBadge", "task_progress"):
+            self.assertNotIn(dead, common_js, f"common.js 不得残留已退役符号 {dead}")
+        for dead in ("ephWhole", "use.whole", "WHOLE_GPU", "ephemeralTasksInfo"):
+            self.assertNotIn(dead, home_js, f"home.js 不得残留已退役符号 {dead}")
 
     def test_c5_ephemeral_detect_started_at_fail_closed_without_worker_pure(self):
         """单文件脱离 labmon 包且缺少同级 worker/pure.py 时，detect_started_at fail-closed 报错；放回后零依赖正常执行。"""
@@ -4762,8 +4770,9 @@ class TestC5ThinEphemeralGuards(unittest.TestCase):
         self.assertEqual([j["id"] for j in probe["queues"]["ephemeral:colab-old"]["jobs"]], ["old_done", "old_run"])
         ov_live, _ = EP.overview_hosts([{"id": "proj-a"}], {}, {}, now)
         h_ov = next(h for h in ov_live if h["id"] == "colab-old")
-        self.assertIsNone(h_ov.get("task_total"))
-        self.assertIsNone(h_ov.get("task_progress"))
+        self.assertNotIn("task_total", h_ov)
+        self.assertNotIn("task_progress", h_ov)
+        self.assertNotIn("par", h_ov)
         cfg = PJ.load_cfg("proj-a")
         with mock.patch.object(C.time, "time", return_value=now), mock.patch.object(EP.time, "time", return_value=now):
             snap = C.collect(cfg, use_ssh=False, write_html=False)

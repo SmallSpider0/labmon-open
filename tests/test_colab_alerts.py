@@ -379,7 +379,7 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertEqual(v_loc["vol"], "local")
 
     def test_p2_par_mixed_staging_and_running_still_triggers_gpu_idle(self):
-        """P2-3：batch --par 2 一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
+        """P2-3：同一实例多路并行一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
         cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
         for dt in (0, 300):
             EP.push({
