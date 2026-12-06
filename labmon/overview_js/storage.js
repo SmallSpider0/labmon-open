@@ -433,12 +433,26 @@ function colabDriveSec(dr, opts = {}) {
   }
   legend.push(["var(--bad)", "85% 预警线", ""]);
 
+  const remoteName = String(dr.remote || "").trim();
+  const cleanupCmd = `rclone cleanup ${remoteName || "<远端名>"}: && labmon colab sync`;
+  const trashCopyTip = remoteName
+    ? `复制本机终端清空命令（远端 ${remoteName}:）`
+    : "未上报 rclone 远端名，复制后请将 <远端名> 替换为本机 rclone 远端名";
+  const trashActsHtml = hasTrash && trash > 0.01
+    ? `<div class="drive-trash-acts"><a class="btn mini-btn" href="https://drive.google.com/drive/trash" target="_blank" rel="noopener">打开 Drive 回收站 ↗</a><button type="button" class="btn mini-btn" data-copy="${esc(cleanupCmd)}" ${tip(trashCopyTip)}>复制清空命令</button></div><div class="sm mut drive-trash-note">看板不存 Google 凭据，请打开官方回收站或在本机终端执行命令清理${remoteName ? "" : "（请先将 <code>&lt;远端名&gt;</code> 替换为本机 rclone 远端名）"}。</div>`
+    : "";
+
   const banners = [];
   if (trashAlert) {
     const tPct = total > 0 ? Math.round(100 * trash / total) : 0;
     banners.push({
       kind: high ? "bad" : "warn",
-      html: `回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：在 Google Drive 清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。`,
+      html: `回收站占用 <b>${fmtGb(trash)} GiB</b>${tPct > 0 ? `（占总盘 ${tPct}%）` : ""}：在 Google Drive 清空回收站可立即释放约 ${fmtGb(trash)} GiB 空间。${trashActsHtml}`,
+    });
+  } else if (trashActsHtml) {
+    banners.push({
+      kind: "info",
+      html: `回收站当前有 <b>${fmtGb(trash)} GiB</b> 内容，清空可释放空间。${trashActsHtml}`,
     });
   }
   if (scanDriftNote) {
