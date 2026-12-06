@@ -43,6 +43,7 @@ from labmon import projects as PJ  # noqa: E402
 from labmon import queuectl as QC  # noqa: E402
 from labmon import state as ST  # noqa: E402
 from labmon import store as DB  # noqa: E402
+from labmon import users as U  # noqa: E402
 from labmon import waits as WA  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
 
@@ -103,9 +104,15 @@ def _put_usage(hid: str, rows: list[dict], now: float) -> None:
 
 def _host_entry_from_status(h: dict, st: dict | None, sd: Path, now: float, *,
                             err: str | None = None, prev: dict | None = None,
-                            usage: list[dict] | None = None) -> dict:
+                            usage: list[dict] | None = None,
+                            clock: int | None = None) -> dict:
     """用真实 overview._host_entry 从 worker 状态字典构造主机快照项（Agent/结构化字典格式）。"""
-    raw = {"status": st, "events": [], "usage": list(usage or []), "host_time": now} if st is not None else None
+    if st is not None:
+        raw: dict | None = {"status": st, "events": [], "usage": list(usage or []), "host_time": now}
+        if clock is not None:
+            raw["clock"] = int(clock)
+    else:
+        raw = None
     return OV._host_entry(h, raw, err, False, prev, sd, now)
 
 
@@ -474,6 +481,92 @@ class BoardDepsSnapshotAndPayloadTest(unittest.TestCase):
             put3 = for_host3(h_ext)
         self.assertNotEqual(OV._sig(put3["deps_board.json"]), sig1)
 
+    def test_to_worker_preserves_pending_across_multi_round_ssh_timeout_and_hides_dep_last(self):
+        """回归 P1 #1：上游重跑期间连续 SSH 超时，实际 _to_worker 下发路径不退回历史 done，且 dep_last 不泄露至 HTTP 视图。"""
+        now = 1_760_000_000.0
+        sd = ST.state_dir()
+        h_srv = {"id": "srv-a", "ssh": "a@10.0.0.1", "worker_home": "/shared/labmon"}
+        h_ext = {"id": "ext-1", "ssh": "e@10.0.0.2", "standalone": True, "data_root": "/w"}
+        _reg_project("pa", owner="alice")
+        _put_usage("srv-a", [{"host": "srv-a", "project": "pa", "name": "step1", "rc": "0",
+                              "t0": now - 7200, "t1": now - 3600, "kind": "queue", "min": 60.0}], now)
+        # 正常轮：srv-a 正在重跑 step1
+        st_ok = {"t": now - 5, "todo": [{"project": "pa", "root": "/r", "queue": "q.txt", "jobs": ["step1"], "deps": {}}], "plan": {}}
+        e_ok = _host_entry_from_status(h_srv, st_ok, sd, now, clock=int(now))
+        e_ext = _host_entry_from_status(h_ext, {
+            "t": now - 5,
+            "todo": [{"project": "pa", "jobs": ["downstream"], "deps": {"downstream": [["pa", "step1"]]}}],
+            "queues": [{"project": "pa", "root": "/w/projects/pa", "jobs": "q.txt"}],
+        }, sd, now)
+
+        # 第 1 轮与第 2 轮连续 SSH 超时（status=None，通过 prev 链继承 dep_last）
+        e_to1 = _host_entry_from_status(h_srv, None, sd, now + 30, err="ssh timeout", prev=e_ok)
+        e_to2 = _host_entry_from_status(h_srv, None, sd, now + 60, err="ssh timeout", prev=e_to1)
+        self.assertIsNone(e_to1["status"])
+        self.assertIsNone(e_to2["status"])
+
+        projects = [{"id": "pa", "owner": "alice", "lanes": []}]
+        for idx_r, ent_srv in enumerate((e_to1, e_to2), start=1):
+            snap_r = {"generated": now + 30 * idx_r, "hosts": [ent_srv, e_ext]}
+            with mock.patch.object(OV, "user_hosts", return_value=[h_srv, h_ext]):
+                _, for_host = OV._to_worker(projects, now + 30 * idx_r, {}, snap_r)
+                put = for_host(h_ext)
+            self.assertEqual(put["deps_board.json"]["jobs"]["pa"]["step1"]["s"], "p", f"第 {idx_r} 轮超时误退回 done")
+
+        # HTTP 视图投影（管理员与普通用户）均必须剥离内部字段 dep_last 与 clock_skew
+        for adm in (False, True):
+            cleaned = U._clean_host(e_to1, own=set(), admin=adm)
+            self.assertNotIn("dep_last", cleaned)
+            self.assertNotIn("clock_skew", cleaned)
+
+    def test_clock_skew_ahead_normalizes_usage_vs_todo_and_converts_once(self):
+        """回归 P1 #2：上游主机时钟快于看板 120s 时，旧 usage 不盖过当前重跑 todo，且下发给目标机只换算一次时钟。"""
+        now = 1_760_000_000.0
+        sd = ST.state_dir()
+        h_srv = {"id": "srv-a", "ssh": "a@10.0.0.1", "worker_home": "/shared/labmon"}
+        h_ext = {"id": "ext-1", "ssh": "e@10.0.0.2", "standalone": True, "data_root": "/w"}
+        _reg_project("pa", owner="alice")
+
+        # 上游比看板快 +120s：上次实际完成于 60s 前（来源机时钟 t1 = now + 60），当前状态 5s 前（来源机时钟 t = now + 115）且仍在重跑 step1
+        st_srv = {
+            "t": now + 115,
+            "todo": [{"project": "pa", "root": "/r", "queue": "q.txt", "jobs": ["step1"], "deps": {}}],
+            "plan": {},
+        }
+        e_srv = _host_entry_from_status(
+            h_srv, st_srv, sd, now, clock=int(now + 120),
+            usage=[{"host": "srv-a", "project": "pa", "name": "step1", "rc": "0",
+                    "t0": now + 30, "t1": now + 60, "kind": "queue", "min": 0.5}],
+        )
+        e_ext = _host_entry_from_status(h_ext, {
+            "t": now + 175,
+            "todo": [{"project": "pa", "jobs": ["downstream"], "deps": {"downstream": [["pa", "step1"]]}}],
+            "queues": [{"project": "pa", "root": "/w/projects/pa", "jobs": "q.txt"}],
+        }, sd, now, clock=int(now + 180))  # 目标机比看板快 +180s
+
+        snap = {"generated": now, "hosts": [e_srv, e_ext]}
+        projects = [{"id": "pa", "owner": "alice", "lanes": []}]
+        with mock.patch.object(OV, "user_hosts", return_value=[h_srv, h_ext]):
+            _, for_host = OV._to_worker(projects, now, {}, snap)
+            put = for_host(h_ext)
+        # 绝不能因来源机时钟快 120s 把 60s 前的旧 done 误判成比 5s 前的 todo 更新！
+        self.assertEqual(put["deps_board.json"]["jobs"]["pa"]["step1"]["s"], "p")
+
+        # 随后 step1 在真实 10s 前完成（来源机 t1 = now + 110 -> 看板时钟 now - 10），todo 已无 step1
+        e_srv2 = _host_entry_from_status(
+            h_srv, {"t": now + 118, "todo": [], "plan": {}}, sd, now, clock=int(now + 120),
+            usage=[{"host": "srv-a", "project": "pa", "name": "step1", "rc": "0",
+                    "t0": now + 90, "t1": now + 110, "kind": "queue", "min": 0.3}],
+        )
+        snap2 = {"generated": now, "hosts": [e_srv2, e_ext]}
+        with mock.patch.object(OV, "user_hosts", return_value=[h_srv, h_ext]):
+            _, for_host2 = OV._to_worker(projects, now, {}, snap2)
+            put2 = for_host2(h_ext)
+        item = put2["deps_board.json"]["jobs"]["pa"]["step1"]
+        self.assertEqual(item["s"], "d")
+        # 看板时钟 (now - 10) + 目标机整分钟偏移 (+180) = now + 170（绝无 +120 与 +180 双重偏移！）
+        self.assertAlmostEqual(item["t1"], round((now - 10) + 180), delta=1.5)
+
 
 class CrossHostDepsEndToEndTest(unittest.TestCase):
     """多形态端到端跨主机 after=/afterany=、Colab 上游、成环检测、陈旧 fail-closed 与 fit_deps。"""
@@ -802,6 +895,70 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
         w_e.dep_miss.clear()
         blocks_miss, _ = self._run_dep_check(m_e, w_e, [q_done], now)
         self.assertEqual(blocks_miss["w_done"][0], "wait")
+
+    def test_stale_external_failed_overriding_local_done_blocks_afterany_and_forecast(self):
+        """回归 P1 #3：本地历史保留旧 done，陈旧外部快照记录更新的 failed 覆盖后，afterany= 与 forecast 同样拒放行。"""
+        now = 1_760_000_000.0
+        m_e, w_e, dr_e, _ = _make_worker(self.td, "ext-1", standalone=True)
+        # 本地 usage.jsonl 记录 pa/up 在 1 小时前曾跑成功
+        Path(w_e.p.usage).parent.mkdir(parents=True, exist_ok=True)
+        m_e.append_jsonl(w_e.p.usage, {
+            "host": "ext-1", "project": "pa", "name": "up", "rc": "0", "kind": "queue",
+            "t0": now - 4000, "t1": now - 3600, "min": 6.0, "gpus": [],
+            "root": str(dr_e / "projects/pa/old"), "queue": "q.txt",
+        })
+        q_ok = _make_queue(dr_e, "q_ok", ["w_ok|echo ok   # gpus=0 after=up"])
+        q_any = _make_queue(dr_e, "q_any", ["w_any|echo ok   # gpus=0 afterany=up"])
+
+        # 陈旧外部快照（1200s 前 > 900s）记录 srv-a 上更新的失败（t1 = now - 1500 > now - 3600）
+        stale_board = {
+            "v": 1, "t": now - 1200, "r": int((now - 1200) // 300),
+            "jobs": {"pa": {"up": {"s": "f", "h": "srv-a", "t1": now - 1500}}},
+            "lanes": [],
+        }
+        Path(w_e.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
+        Path(w_e.p.deps_board).write_text(json.dumps(stale_board), encoding="utf-8")
+
+        blocks, plan_map = self._run_dep_check(m_e, w_e, [q_ok, q_any], now)
+        self.assertEqual(w_e.dep_idx.get(("pa", "up")), "failed")
+        self.assertIn(("pa", "up"), w_e.dep_board_stale)
+        self.assertEqual(blocks["w_ok"][0], "failed")        # after= 仍按失败阻断
+        self.assertEqual(blocks["w_any"][0], "wait")         # afterany= 绝不能依据陈旧外部失败放行
+        self.assertIn("未更新", blocks["w_any"][1])
+        self.assertIsNone((plan_map.get(("pa", "w_any")) or {}).get("t0"))  # forecast 同步不排
+
+    def test_upstream_only_host_populates_dep_board_lanes_and_dep_waiters_cross_project(self):
+        """回归 P2 #4：本机仅含无依赖上游任务时，dep_state 不提前清空 dep_board_lanes，dep_waiters 识别同项目与跨项目远程等待者。"""
+        now = 1_760_000_000.0
+        shared_home = self.td / "shared_home"
+        m_a, w_a, dr_a, _ = _make_worker(self.td, "srv-a", standalone=False, home=shared_home)
+        m_e, w_e, dr_e, _ = _make_worker(self.td, "ext-1", standalone=True)
+        hosts_cfg = [
+            {"id": "srv-a", "ssh": "a@10.0.0.1", "worker_home": str(shared_home)},
+            {"id": "ext-1", "ssh": "e@10.0.0.2", "standalone": True, "data_root": str(dr_e)},
+        ]
+        projects = [{"id": "pa", "owner": "alice"}, {"id": "pb", "owner": "alice"}]
+
+        # ext-1 只有无依赖的上游任务 up
+        qe = _make_queue(dr_e, "qe", ["up|echo ok   # gpus=0 est_min=10"], project="pa")
+        # srv-a 有同项目 down_same 与跨项目 pb/down_other 依赖 pa/up
+        qa1 = _make_queue(dr_a, "qa1", ["down_same|echo ok   # gpus=0 after=up"], project="pa")
+        qa2 = _make_queue(dr_a, "qa2", ["down_other|echo ok   # gpus=0 after=pa/up"], project="pb")
+        self._write_worker_status(m_e, w_e, [qe], now)
+        self._write_worker_status(m_a, w_a, [qa1, qa2], now)
+
+        _, sent = self._relay_board(hosts_cfg, {"srv-a": w_a, "ext-1": w_e}, projects, now)
+        # 看板给 ext-1 的 deps_board.json 应双向包含同项目与跨项目等待车道
+        lane_projs = {ln["p"] for ln in sent["ext-1"]["lanes"]}
+        self.assertEqual(lane_projs, {"pa", "pb"})
+
+        self._sync_qlists(m_e, w_e, [qe])
+        w_e.dep_state([qe], now)
+        self.assertTrue(w_e.dep_board_lanes)
+        waiters = w_e.dep_waiters()
+        self.assertIn(("pa", "up"), waiters)
+        self.assertIn(("pa", "down_same"), waiters[("pa", "up")])
+        self.assertIn(("pb", "down_other"), waiters[("pa", "up")])
 
     def test_fit_deps_consumes_deps_board(self):
         """fit_deps 能通过 w.p.deps_board 正确识别跨主机前置满足与等待。"""

@@ -383,6 +383,7 @@ def board_deps_snapshot(
     since_t: float | None = None,
     returned_ids: set[str] | None = None,
     host_homes: dict[str, tuple[str, str]] | None = None,
+    host_skews: dict[str, float] | None = None,
 ) -> dict:
     """看板侧跨主机依赖状态聚合的唯一实现（#690 X1 / #731）：
     复用 _job_state_core（项目快照 + SQLite usage）并叠加实时临时实例与在线/宽限期内 worker todo/plan，
@@ -408,33 +409,55 @@ def board_deps_snapshot(
         if not proj_filter:
             return {"t": t, "jobs": {}, "lanes": []}
 
-    # 1. 建立主机 -> home（共享域标识）映射，统一消费 caps.caps_of_entry
+    # 1. 建立主机 -> home（共享域标识）与时钟偏差 skew（host_clk - board_t）映射，统一消费 caps.caps_of_entry
     homes: dict[str, tuple[str, str]] = dict(host_homes or {})
+    skews: dict[str, float] = {
+        str(k): float(v) for k, v in (host_skews or {}).items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
     snap_hosts = [e for e in (snap.get("hosts") or []) if isinstance(e, dict) and e.get("id")]
     prev_hosts_map = {
         str(e["id"]): e for e in (prev_snap.get("hosts") or [])
         if isinstance(e, dict) and e.get("id")
     }
+    snap_gen = float(snap.get("generated") or t)
     prev_gen = float(prev_snap.get("generated") or 0.0)
-    for e in (*prev_hosts_map.values(), *snap_hosts):
+    for e, ref_t in (*((pe, prev_gen or t) for pe in prev_hosts_map.values()), *((ce, snap_gen) for ce in snap_hosts)):
         hid = str(e["id"])
+        caps_e = CP.caps_of_entry(e)
         if hid not in homes:
-            homes[hid] = CP.caps_of_entry(e).home
+            homes[hid] = caps_e.home
+        if caps_e.source == "ephemeral":
+            skews[hid] = 0.0
+        elif isinstance(e.get("clock_skew"), (int, float)) and not isinstance(e.get("clock_skew"), bool):
+            skews[hid] = float(e["clock_skew"])
+        elif hid not in skews and isinstance(e.get("clock"), (int, float)) and not isinstance(e.get("clock"), bool):
+            skews[hid] = float(e["clock"]) - ref_t
 
     if ephemeral_recs is None:
         eph_recs = list(EP._load_all_cached())
     else:
         eph_recs = [r for r in ephemeral_recs if isinstance(r, dict) and r.get("host_id")]
+    eph_ids: set[str] = set()
     for rec in eph_recs:
         ehid = str(rec["host_id"])
+        eph_ids.add(ehid)
         homes.setdefault(ehid, ("ephemeral", ehid))
+        skews[ehid] = 0.0
 
     def _home_of(hid: str | None) -> tuple[str, str]:
         if not hid:
             return ("unknown", "")
         return homes.get(hid, ("unknown", hid))
 
-    # 2. 解析各 worker 主机的实时 todo / plan / 新鲜度（单轮瞬断沿用 prev_snap 中 DEP_STALE_S 内的 todo）
+    def _to_board_ts(ts: float | None, hid: str | None) -> float | None:
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return None
+        if not hid or hid in eph_ids or _home_of(hid)[0] == "ephemeral":
+            return float(ts)
+        return float(ts) - skews.get(hid, 0.0)
+
+    # 2. 解析各 worker 主机的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）
     live_worker: dict[str, dict] = {}
     fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]] = {}
     for e in snap_hosts:
@@ -447,29 +470,41 @@ def board_deps_snapshot(
         st = e.get("status") if isinstance(e.get("status"), dict) else None
         host_age: float | None = None
         host_st_t: float | None = None
-        host_skew = 0.0
-        if st is not None and st.get("t"):
-            clk = float(e.get("clock") or t)
-            host_skew = clk - t
-            host_age = max(0.0, clk - float(st["t"]))
-            host_st_t = float(st["t"]) - host_skew
-        elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
-            pe = prev_hosts_map[hid]
-            pst = pe.get("status") if isinstance(pe.get("status"), dict) else None
-            if pst is not None and pst.get("t"):
-                if pe.get("age") is not None:
-                    base_age = float(pe["age"])
-                else:
-                    base_clk = float(pe.get("clock") or prev_gen or t)
-                    base_age = max(0.0, base_clk - float(pst["t"]))
-                delta = max(0.0, t - prev_gen) if prev_gen > 0 else 0.0
-                host_age = max(0.0, base_age + delta)
-                host_st_t = t - host_age
-                st = pst
-        if st is None or host_age is None or host_age > DEP_STALE_S:
-            continue
+        host_skew = skews.get(hid, 0.0)
+        todo_list: list[dict] = []
         plan_ends: dict[tuple[str, str], float | None] = {}
-        if host_age <= STALE_S:
+        if st is not None and st.get("t"):
+            host_st_t = float(st["t"]) - host_skew
+            host_age = max(0.0, t - host_st_t)
+            todo_list = [ln for ln in (st.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+        else:
+            dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
+            if dl and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
+                host_st_t = float(dl["st_t"])
+                host_age = max(0.0, t - host_st_t)
+                todo_list = [ln for ln in dl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+            elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
+                pe = prev_hosts_map[hid]
+                pst = pe.get("status") if isinstance(pe.get("status"), dict) else None
+                pdl = pe.get("dep_last") if isinstance(pe.get("dep_last"), dict) else None
+                if pst is not None and pst.get("t"):
+                    if pe.get("age") is not None:
+                        base_age = float(pe["age"])
+                    else:
+                        base_clk = float(pe.get("clock") or prev_gen or t)
+                        base_age = max(0.0, base_clk - float(pst["t"]))
+                    delta = max(0.0, t - prev_gen) if prev_gen > 0 else 0.0
+                    host_age = max(0.0, base_age + delta)
+                    host_st_t = t - host_age
+                    st = pst
+                    todo_list = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                elif pdl and pdl.get("todo") and isinstance(pdl.get("st_t"), (int, float)):
+                    host_st_t = float(pdl["st_t"])
+                    host_age = max(0.0, t - host_st_t)
+                    todo_list = [ln for ln in pdl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+        if host_age is None or host_age > DEP_STALE_S or (st is None and not todo_list):
+            continue
+        if st is not None and host_age <= STALE_S:
             for pln in (st.get("plan") or {}).get("lanes") or []:
                 if not isinstance(pln, dict):
                     continue
@@ -478,7 +513,6 @@ def board_deps_snapshot(
                     if isinstance(pj, dict) and pp and pj.get("name"):
                         t1_v = pj.get("t1")
                         plan_ends[(str(pp), str(pj["name"]))] = (float(t1_v) - host_skew) if isinstance(t1_v, (int, float)) else None
-        todo_list = [ln for ln in (st.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
         live_worker[hid] = {
             "age": host_age,
             "st_t": host_st_t,
@@ -491,7 +525,7 @@ def board_deps_snapshot(
             tkeys = {(str(ln["project"]), str(n)) for ln in todo_list for n in ln.get("jobs") or [] if n}
             fresh_worker_todos[hid] = (host_st_t, tkeys)
 
-    # 3. 查询 SQLite usage（单次按项目索引查询）并按 _job_state_core 汇总项目快照 + usage 基线
+    # 3. 查询 SQLite usage（单次按项目索引查询，并将结束时刻 t 统一归一化到看板时钟），按 _job_state_core 汇总项目快照 + usage 基线
     usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
     usage_rows = (
         DB.query_usage(projects=sorted(proj_filter), since_t=since_t)
@@ -502,7 +536,10 @@ def board_deps_snapshot(
         p = row.get("p") or row.get("project")
         nm = row.get("n") or row.get("name")
         if p and nm:
-            usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((str(h), row))
+            hs = str(h)
+            norm_t = _to_board_ts(row.get("t"), hs)
+            nrow = dict(row, t=norm_t) if norm_t is not None and norm_t != row.get("t") else row
+            usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((hs, nrow))
 
     reg_pids = set(PJ.registered())
     if proj_filter is not None:
@@ -557,9 +594,14 @@ def board_deps_snapshot(
                 }
             elif st in ("done", "failed"):
                 t1_v = core.get("t1")
+                # 来自项目快照非 ephemeral 主机的 end_ts 为来源机时钟，需归一化到看板时钟；来自 usage row 的已在上方归一化
+                if core["job"] is not None:
+                    t1_norm = _to_board_ts(t1_v, hid)
+                else:
+                    t1_norm = float(t1_v) if isinstance(t1_v, (int, float)) and not isinstance(t1_v, bool) else None
                 jobs_out[(pid, nm)] = {
                     "st": st, "host": hid, "home": _home_of(hid),
-                    "t1": float(t1_v) if isinstance(t1_v, (int, float)) else None,
+                    "t1": t1_norm,
                     "eta": None, "held": None, "st_t": None, "from_snap": core["job"] is not None,
                 }
 

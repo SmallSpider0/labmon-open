@@ -12,7 +12,6 @@ from contextlib import nullcontext
 
 from . import agent as AG
 from . import borrow as B
-from .caps import host_caps
 from . import collect as C
 from . import disk as DK
 from . import ephemeral as EP

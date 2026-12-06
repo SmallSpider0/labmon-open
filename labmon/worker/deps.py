@@ -203,7 +203,8 @@ class DepsMixin:
         self.peers(now)
         bd = self.load_deps_board(now)
         if (not any(ln["deps"] or ln["gang"] for ln in self.todo) and not any(dep_keys(j) for j in self.running.values())
-                and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)):
+                and not any(ln.get("deps") or ln.get("gang") for _, _, _, ln in self.peer_todo)
+                and not any(ln.get("deps") for ln in (bd["lanes"] if bd["valid"] and not bd["expired"] else ()))):
             self.dep_idx, self.dead, self.dep_where, self.dep_lanes, self.dep_miss = {}, set(), {}, [], {}
             self.dep_board_ends, self.dep_board_stale, self.dep_board_lanes = {}, {}, []
             return
@@ -245,6 +246,7 @@ class DepsMixin:
         disk_pending = list(where)
         local_ts = {k: t1 for k, (_, t1) in last.items()}
         peer_hosts = set(self.peer_st)
+        board_used = set()
         idx = _P.merge_dep_state(
             None, None, None,
             disk_done, disk_failed, disk_pending,
@@ -255,6 +257,7 @@ class DepsMixin:
             local_marks=set(self.marks),
             self_host=self.host,
             peer_hosts=peer_hosts,
+            board_used=board_used,
         )
 
         board_ends = {}
@@ -265,6 +268,8 @@ class DepsMixin:
             if self.host:
                 skip_hosts.add(self.host)
             for k, bj in bd["jobs"].items():
+                if k not in board_used:
+                    continue
                 bh = bj.get("host") or ""
                 if bh and bh in skip_hosts:
                     continue
@@ -278,7 +283,7 @@ class DepsMixin:
                         board_stale_map[k] = bd["age"]
                 elif cur_st == "stale":
                     board_stale_map[k] = bd["age"]
-                elif bd["stale"] and cur_st == "failed" and bj.get("st") == "failed" and k not in loc_idx:
+                elif bd["stale"] and cur_st == "failed" and bj.get("st") == "failed":
                     board_stale_map[k] = bd["age"]
             if not bd["expired"]:
                 for bln in bd["lanes"]:

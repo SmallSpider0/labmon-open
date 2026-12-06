@@ -873,6 +873,7 @@ def merge_dep_state(
     local_marks=None,
     self_host=None,
     peer_hosts=None,
+    board_used=None,
 ):
     """合并看板快照（含 deps_board 中转状态）与本地/同盘实盘的依赖状态表 {(project, name): 'done'|'failed'|'pending'|'stale'}（Python 3.8 纯函数）。
 
@@ -883,7 +884,8 @@ def merge_dep_state(
       3. 外部 pending 盖过本机旧终态，除非本机用量记录结束时刻 local_ts[k] 严格晚于 board_t；
       4. 双侧均为终态时按时间戳 t1 较新者胜出（非陈旧且存在明确更新 t1 时允许外部覆盖本机）；
       5. 陈旧边界（board_stale=True，fail-closed）：看板中转的 done 降级为 'stale'（不放行），
-         failed 仍保留 'failed' 阻断 after=（afterany= 由调用方结合 board_stale 拒绝放行）。"""
+         failed 仍保留 'failed' 阻断 after=（afterany= 由调用方结合 board_stale 拒绝放行）；
+      6. 若传入集合 board_used，凡最终状态由 board_jobs 决定或覆盖的键均写入 board_used，供调用方精确区分陈旧外部来源与本地来源。"""
     if board_jobs is None:
         idx = {}
         for x in (board_done or ()):
@@ -916,6 +918,11 @@ def merge_dep_state(
     lmarks = set(local_marks or ())
     bt = float(board_t or 0.0)
 
+    def _set_from_board(key, val):
+        idx[key] = val
+        if board_used is not None:
+            board_used.add(key)
+
     for k, bj in (board_jobs or {}).items():
         if not isinstance(bj, dict):
             continue
@@ -932,24 +939,24 @@ def merge_dep_state(
             lt = lts.get(k)
             if cur in ("done", "failed") and lt is not None and bt > 0.0 and lt > bt:
                 continue
-            idx[k] = "pending"
+            _set_from_board(k, "pending")
             continue
         if cur is None:
             if board_stale:
-                idx[k] = "failed" if bst == "failed" else "stale"
+                _set_from_board(k, "failed" if bst == "failed" else "stale")
             else:
-                idx[k] = bst
+                _set_from_board(k, bst)
             continue
         bt1 = bj.get("t1")
         lt1 = lts.get(k)
         if board_stale:
             if bst == "failed" and bt1 is not None and (lt1 is None or bt1 > lt1) and k not in lmarks:
-                idx[k] = "failed"
+                _set_from_board(k, "failed")
             continue
         if bt1 is not None and lt1 is not None and bt1 > lt1:
-            idx[k] = bst
+            _set_from_board(k, bst)
         elif bt1 is not None and lt1 is None and k not in lmarks:
-            idx[k] = bst
+            _set_from_board(k, bst)
     return idx
 
 
