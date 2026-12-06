@@ -807,13 +807,15 @@ def _clear_session_state(path: Optional[str]) -> None:
 
 
 _PURE_MOD_CACHE: Dict[str, Any] = {}
+_EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（zlib+base64，源码零重复）
 
 
 def _load_worker_pure() -> Any:
     """加载唯一清单解析模块 worker/pure.py（#706，与常规 worker 100% 同源，绝不写第二份解析代码）：
     1. 包内导入时直接复用 labmon.worker.pure；
     2. 远端单文件运行时加载同级 worker/pure.py（由 labmon colab launch 自动下发）或 pure.py；
-    3. 找不到时 fail-closed 报错，不回退手写解析。"""
+    3. 经 GET /api/client/ephemeral.py 下载的单文件版自带 _EMBEDDED_PURE_Z（动态注入自同一份 worker/pure.py）；
+    4. 均不可得时 fail-closed 报错，不回退手写解析。"""
     if __package__:
         try:
             from .worker import pure as _pure  # type: ignore[import-not-found]
@@ -837,9 +839,22 @@ def _load_worker_pure() -> Any:
             _PURE_MOD_CACHE.clear()
             _PURE_MOD_CACHE[key] = mod
             return mod
+    if _EMBEDDED_PURE_Z:
+        cached = _PURE_MOD_CACHE.get("_embedded")
+        if cached is not None:
+            return cached
+        import base64
+        import types
+        import zlib
+        src = zlib.decompress(base64.b64decode(_EMBEDDED_PURE_Z)).decode("utf-8")
+        mod = types.ModuleType("_labmon_ephemeral_worker_pure")
+        mod.__file__ = "<embedded worker/pure.py>"
+        exec(compile(src, mod.__file__, "exec"), mod.__dict__)
+        _PURE_MOD_CACHE["_embedded"] = mod
+        return mod
     raise RuntimeError(
-        "未找到共用清单解析模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发），"
-        "或将 labmon/worker/pure.py 放到与 labmon_ephemeral.py 同级的 worker/pure.py"
+        "未找到共用清单解析模块 worker/pure.py：请用 `labmon colab launch` 启动（会自动随客户端下发）、"
+        "经看板 GET /api/client/ephemeral.py 下载，或将 labmon/worker/pure.py 放到与 labmon_ephemeral.py 同级的 worker/pure.py"
     )
 
 
@@ -2370,38 +2385,52 @@ def _exec_one_subproc(
         stop_lock = threading.RLock()      # 主线程的信号处理器可能在主线程持锁时重入
 
         def _kill_proc() -> None:
+            if os.name == "posix":
+                # shell 包装（bash -c）先被 SIGTERM 退出时，子进程仍可能存活在同一进程组并持有 stdout 管道，
+                # 不能因 proc.poll() 非空就跳过 SIGKILL（#706 审查 P1）
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                return
             if proc.poll() is not None:
                 return
             try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
+                proc.kill()
             except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                pass
 
         def _trigger_stop(signum: int) -> None:
             with stop_lock:
                 sig_caught[0] = signum
-                if proc.poll() is None:
+                alive = proc.poll() is None
+                signaled = False
+                if os.name == "posix":
                     try:
-                        if os.name == "posix":
-                            os.killpg(proc.pid, signal.SIGTERM)
-                        else:
-                            proc.terminate()
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        signaled = True
                     except OSError:
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
-                    if grace_timer[0] is None:
-                        tm = threading.Timer(max(0.05, float(grace_s)), _kill_proc)
-                        tm.daemon = True
-                        tm.start()
-                        grace_timer[0] = tm
+                        if alive:
+                            try:
+                                proc.terminate()
+                                signaled = True
+                            except OSError:
+                                pass
+                elif alive:
+                    try:
+                        proc.terminate()
+                        signaled = True
+                    except OSError:
+                        pass
+                if signaled and grace_timer[0] is None:
+                    tm = threading.Timer(max(0.05, float(grace_s)), _kill_proc)
+                    tm.daemon = True
+                    tm.start()
+                    grace_timer[0] = tm
 
         def _remote_stop() -> None:
             _trigger_stop(signal.SIGTERM)
@@ -2445,6 +2474,8 @@ def _exec_one_subproc(
                 except subprocess.TimeoutExpired:
                     _kill_proc()
                     proc.wait()
+            elif sig_caught[0] and os.name == "posix":
+                _kill_proc()
             rl.detach(_trigger_stop)
             tracker.remove_stop_hook(_remote_stop)
             if grace_timer[0] is not None:

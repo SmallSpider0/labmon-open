@@ -558,12 +558,26 @@ class EphemeralServerApiTest(unittest.TestCase):
             code, raw = self._req("/api/ephemeral/push", _sample_payload(host_id="colab-sb", project="proj-a"), token=self.amy_tok)
             self.assertEqual(code, 409)
             self.assertTrue(json.loads(raw).get("standby"))
-        # GET /api/client/ephemeral.py：无令牌 401，read 令牌 200 返回客户端源码
+        # GET /api/client/ephemeral.py：无令牌 401，read 令牌 200 返回客户端源码（自动内嵌同源 worker/pure.py，单文件可直接跑 batch --jobs）
         code, _ = self._req("/api/client/ephemeral.py", method="GET", token=None)
         self.assertEqual(code, 401)
         code, raw = self._req("/api/client/ephemeral.py", method="GET", token=self.read_tok)
         self.assertEqual(code, 200)
         self.assertIn(b"def track(", raw)
+        with tempfile.TemporaryDirectory() as dl_dir:
+            dl_py = Path(dl_dir) / "labmon_ephemeral.py"
+            dl_py.write_bytes(raw)
+            jf = Path(dl_dir) / "jobs.txt"
+            jf.write_text("# labmon: par=2\ns0 | echo ok  # est_min=10\n", encoding="utf-8")
+            check_code = (
+                f"import sys; sys.path.insert(0, {dl_dir!r}); "
+                "import labmon_ephemeral as LE; "
+                f"tasks, par = LE.parse_batch_jobs({str(jf)!r}); "
+                "assert 'labmon' not in sys.modules; "
+                "assert par == 2 and len(tasks) == 1 and tasks[0]['id'] == 's0' and tasks[0]['est_min'] == 10.0"
+            )
+            r_dl = subprocess.run([sys.executable, "-I", "-c", check_code], capture_output=True, text=True)
+            self.assertEqual(r_dl.returncode, 0, r_dl.stderr)
 
     def test_colab_http_api_auth_isolation_and_standby(self):
         """#281：GET/POST /api/ephemeral/colab 与 /api/me 用户隔离、只读拒写、8 KiB 上限与备用拒写。"""
@@ -6182,6 +6196,54 @@ class TestEphemeralMultiTask578(unittest.TestCase):
         self.assertIn("--jobs", batch_opts)
         forbidden_opts = {"--task", "--tasks-file", "--after", "--afterany", "--gang", "--needs", "--pause", "--drain"}
         self.assertEqual(batch_opts & forbidden_opts, set(), "batch 不得保留旧参数或新增冻结的调度参数")
+
+    @unittest.skipUnless(os.name == "posix", "需要 POSIX 进程组信号语义")
+    def test_c1_shell_wrapped_batch_kills_pgroup_when_shell_exits_first(self):
+        """#706 Codex P1 回归：bash -c 复合命令收到 SIGTERM 后 shell 先退、子进程忽略 SIGTERM 仍持管道时，宽限期满必须 SIGKILL 整个进程组。"""
+        child_pid_file = Path(self._tmp.name) / "child.pid"
+        jf = Path(self._tmp.name) / "jobs_ign.txt"
+        py = sys.executable.replace("\\", "/")
+        child_code = (
+            "import os, pathlib, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "print('READY', flush=True); "
+            "time.sleep(60)"
+        )
+        jf.write_text(f"ign | {py} -c \"{child_code}\" && echo done\n", encoding="utf-8")
+        sent: list[dict] = []
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            sent.append(json.loads(json.dumps(body)))
+            if not body.get("closing"):
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=stop_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            t0 = time.monotonic()
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-ign", "--grace", "0.4",
+                "--jobs", str(jf),
+            ])
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(child_pid_file.exists(), "应已启动忽略 SIGTERM 的子进程")
+        self.assertLess(elapsed, 8.0, "子进程忽略 SIGTERM 时应在 grace 后被 SIGKILL，不得卡死管道")
+        self.assertTrue(sent[-1]["closing"])
+        cpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        time.sleep(0.1)
+        alive = True
+        try:
+            os.kill(cpid, 0)
+        except OSError:
+            alive = False
+        self.assertFalse(alive, "忽略 SIGTERM 的子进程应随进程组被 SIGKILL 清理")
 
 
 if __name__ == "__main__":
