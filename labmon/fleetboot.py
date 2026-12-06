@@ -104,18 +104,30 @@ def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
 
 
 def _active_gpu_people(st: dict, cfg: dict | None) -> list[str]:
-    """从 worker 状态中提取此刻正在占用 GPU 的 labmon 任务所属组内人员名（去重排序）。"""
+    """从 worker 状态中提取此刻正在占用 GPU 的 labmon 任务所属组内人员名（去重排序）。
+    优先直接读取 worker gpu_owners() 写在每条 gpu_procs 上的 project 字段（避免跨项目同名任务冲突，
+    同时覆盖 external 任务）；仅在缺少 project 字段时回退按 running/external 与任务名前缀反查。"""
     gp = st.get("gpu_procs") or []
-    runs = {j.get("name"): j for j in st.get("running") or [] if isinstance(j, dict) and j.get("name")}
+    runs_by_name: dict[str, set[str]] = {}
+    for bucket in ("running", "external"):
+        for j in st.get(bucket) or []:
+            if isinstance(j, dict) and j.get("name") and j.get("project"):
+                runs_by_name.setdefault(str(j["name"]), set()).add(str(j["project"]))
     pids: set[str] = set()
     for p in gp:
         if not isinstance(p, dict) or p.get("owner") != "job":
             continue
-        jname = p.get("job")
-        j = runs.get(jname)
-        pid = (j.get("project") if j else None) or (jname.split("/", 1)[0] if isinstance(jname, str) and "/" in jname else None)
+        pid = p.get("project")
         if pid:
             pids.add(str(pid))
+            continue
+        jname = p.get("job")
+        if isinstance(jname, str) and jname:
+            matched = runs_by_name.get(jname)
+            if matched:
+                pids.update(matched)
+            elif "/" in jname:
+                pids.add(jname.split("/", 1)[0])
     if not pids:
         return []
     people_map = F.project_people(sorted(pids), cfg)

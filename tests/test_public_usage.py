@@ -36,25 +36,31 @@ T0 = 1764000000.0  # 整点附近（对齐小时桶）
 H0 = int(T0 // 3600 * 3600)
 
 
-def _worker_status(t: float, *, jobs: list[tuple[str, str]] = (), util: float = 80.0) -> dict:
-    """构造真实 worker status.json 片段：jobs 为 [(project_id, job_short_name), ...]。"""
+def _worker_status(t: float, *, jobs: list[tuple[str, str]] = (), external_jobs: list[tuple[str, str]] = (), util: float = 80.0) -> dict:
+    """构造真实 worker status.json 片段（对齐 Worker.job_view + gpu_owners：name 与 project 分开输出，
+    gpu_procs 直接携带 project 字段）：jobs / external_jobs 为 [(project_id, job_short_name), ...]。"""
     running = []
+    external = []
     gpu_procs = []
     for idx, (pid, jname) in enumerate(jobs):
-        full = f"{pid}/{jname}"
-        running.append({"name": full, "project": pid, "root": f"/srv/work/{pid}", "t0": t - 120})
-        gpu_procs.append({"owner": "job", "job": full, "pid": 1000 + idx, "mb": 8192})
+        running.append({"name": jname, "project": pid, "root": f"/srv/work/{pid}", "t0": t - 120})
+        gpu_procs.append({"owner": "job", "job": jname, "project": pid, "pid": 1000 + idx, "mb": 8192})
+    for idx, (pid, jname) in enumerate(external_jobs):
+        external.append({"name": jname, "project": pid, "root": f"/srv/work/{pid}", "t0": t - 60})
+        gpu_procs.append({"owner": "job", "job": jname, "project": pid, "pid": 2000 + idx, "mb": 4096})
+    has_work = bool(jobs or external_jobs)
     return {
         "t": t,
         "info": {
             "started": t - 3600,
             "nproc": 16,
-            "cpu_used": 4.0 if jobs else 0.2,
+            "cpu_used": 4.0 if has_work else 0.2,
             "cpu_quota": 16,
-            "mem": {"used": 16.0 if jobs else 2.0, "anon": 12.0 if jobs else 1.5, "limit": 64.0},
-            "gpus": [{"i": 0, "uuid": "GPU-PUB-0", "name": "RTX 4090", "used": 8192 if jobs else 0, "total": 24576, "util": util if jobs else 0.0}],
+            "mem": {"used": 16.0 if has_work else 2.0, "anon": 12.0 if has_work else 1.5, "limit": 64.0},
+            "gpus": [{"i": 0, "uuid": "GPU-PUB-0", "name": "RTX 4090", "used": 8192 if has_work else 0, "total": 24576, "util": util if has_work else 0.0}],
         },
         "running": running,
+        "external": external,
         "gpu_procs": gpu_procs,
     }
 
@@ -210,14 +216,15 @@ data_root = "D:/labmon"
         self.assertFalse(CP.supports(CP.host_caps(by_id["priv-bob"]), "fleet_usage")[0])
         self.assertFalse(CP.supports(CP.host_caps(by_id["shared-bob"]), "fleet_usage")[0])
 
-        # 2. 第 1 轮（H0 + 60）：pub-ssh 上 ALICE 与 BOB 并行跑；pub-agent 上仅 BOB 跑；priv-bob / shared-bob 上 BOB 跑
+        # 2. 第 1 轮（H0 + 60）：pub-ssh 上 ALICE 与 BOB 同时跑同名短任务 "train"（真实 worker 格式，防同名覆盖）；
+        #    pub-agent 上 BOB 仅通过 external 任务占卡；priv-bob / shared-bob 上 BOB 跑
         t1 = H0 + 60
         entries1 = self._make_upstream_entries({
-            "scm-self": _worker_status(t1, jobs=[("p-admin", "a1")]),
-            "pub-ssh": _worker_status(t1, jobs=[("p-alice", "j1"), ("p-bob", "j2")]),
-            "pub-agent": _worker_status(t1, jobs=[("p-bob", "j3")]),
-            "priv-bob": _worker_status(t1, jobs=[("p-bob", "p1")]),
-            "shared-bob": _worker_status(t1, jobs=[("p-bob", "s1")]),
+            "scm-self": _worker_status(t1, jobs=[("p-admin", "train")]),
+            "pub-ssh": _worker_status(t1, jobs=[("p-alice", "train"), ("p-bob", "train")]),
+            "pub-agent": _worker_status(t1, external_jobs=[("p-bob", "eval")]),
+            "priv-bob": _worker_status(t1, jobs=[("p-bob", "train")]),
+            "shared-bob": _worker_status(t1, jobs=[("p-bob", "train")]),
         }, t1)
 
         # FB.mine 绝不混入无 platform_job 的公共固定机或个人机
