@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -50,17 +51,21 @@ class _FakeSampler:
         return []
 
 
-def _make_worker(tmp: Path, *, host: str = "h1", standalone: bool = False, data_root: str | None = None):
+@contextlib.contextmanager
+def _worker_ctx(tmp: Path, *, host: str = "h1", standalone: bool = False, data_root: str | None = None):
+    """全程隔离 WC.HOME / WC.DATA_ROOT / WC.LOCAL，避免 reg_lock() 等写入夹具之外。"""
     home = tmp / "labmon_home"
     local = tmp / "local"
     home.mkdir(parents=True, exist_ok=True)
     local.mkdir(parents=True, exist_ok=True)
     dr = data_root if data_root is not None else str(tmp / "shared_root")
-    with mock.patch.object(WC, "HOME", str(home)), mock.patch.object(WC, "DATA_ROOT", dr):
+    with mock.patch.object(WC, "HOME", str(home)), \
+         mock.patch.object(WC, "DATA_ROOT", dr), \
+         mock.patch.object(WC, "LOCAL", str(local)):
         w = WCore.Worker(host, standalone=standalone)
-    os.makedirs(w.p.dir, exist_ok=True)
-    w.info = {"nproc": 4, "gpus": [], "mem": {"limit": 16 * WC.GIB}}
-    return w, dr, str(local)
+        os.makedirs(w.p.dir, exist_ok=True)
+        w.info = {"nproc": 4, "gpus": [], "mem": {"limit": 16 * WC.GIB}}
+        yield w, dr, str(local)
 
 
 def _make_queue(tmp: Path, root: Path, *, project: str = "demo", env_text: str = "") -> dict:
@@ -139,10 +144,11 @@ class WorkerTaskEnvTest(unittest.TestCase):
     def test_shared_worker_start_injects_proj_and_shared_for_job_and_dotenv(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            outer_home = tmp / "outer_home"
+            outer_home.mkdir()
             shared_root = tmp / "data1"
             proj_root = shared_root / "projects" / "demo"
             out_json = tmp / "out.json"
-            w, dr, local = _make_worker(tmp, standalone=False, data_root=str(shared_root))
             q = _make_queue(
                 tmp,
                 proj_root,
@@ -156,9 +162,11 @@ class WorkerTaskEnvTest(unittest.TestCase):
                 f'\'FROM_DOTENV_PROJ\', \'FROM_DOTENV_SHARED\')}}))"'
             )
             job = {"name": "j_shared", "cmd": cmd, "ngpu": 0, "est": {"ram": 0, "vram": 0, "cpus": 1}}
-            with mock.patch.object(WC, "DATA_ROOT", dr), mock.patch.object(WC, "LOCAL", local):
-                self.assertIsNone(w.start(q, job, []))
-                data = json.loads(_wait_for_file(out_json))
+            with mock.patch.object(WC, "HOME", str(outer_home)):
+                with _worker_ctx(tmp, standalone=False, data_root=str(shared_root)) as (w, _dr, _local):
+                    self.assertIsNone(w.start(q, job, []))
+                    data = json.loads(_wait_for_file(out_json))
+            self.assertEqual(list(outer_home.iterdir()), [], "HOME 隔离补丁须覆盖整个启动与收尾流程")
             self.assertEqual(data["LABMON_PROJ"], os.path.abspath(str(proj_root)))
             self.assertEqual(data["LABMON_SHARED"], os.path.abspath(str(shared_root)))
             self.assertEqual(data["FROM_DOTENV_PROJ"], os.path.abspath(str(proj_root)))
@@ -171,7 +179,6 @@ class WorkerTaskEnvTest(unittest.TestCase):
             work_root = tmp / "local_work"
             proj_root = work_root / "projects" / "demo"
             out_json = tmp / "out_sa.json"
-            w, dr, local = _make_worker(tmp, standalone=True, data_root=str(work_root))
             q = _make_queue(tmp, proj_root)
             py = sys.executable
             cmd = (
@@ -183,19 +190,55 @@ class WorkerTaskEnvTest(unittest.TestCase):
             )
             job = {"name": "j_sa", "cmd": cmd, "ngpu": 0, "est": {"ram": 0, "vram": 0, "cpus": 1}}
             with mock.patch.dict(os.environ, {"LABMON_SHARED": "/stale/should_clear"}), \
-                 mock.patch.object(WC, "DATA_ROOT", dr), \
-                 mock.patch.object(WC, "LOCAL", local):
+                 _worker_ctx(tmp, standalone=True, data_root=str(work_root)) as (w, _dr, _local):
                 self.assertIsNone(w.start(q, job, []))
                 data = json.loads(_wait_for_file(out_json))
             self.assertEqual(data["LABMON_PROJ"], os.path.abspath(str(proj_root)))
             self.assertEqual(data["LABMON_SHARED"], "")
             self.assertEqual(data["HAS_SHARED"], "0")
 
+    def test_qenv_and_missing_expand_proj_and_shared(self):
+        """#721 Codex P1 回归：qenv()/env_of() 与 check_needs()/missing() 同步注入 $LABMON_PROJ 与 $LABMON_SHARED。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shared_root = tmp / "shared_disk"
+            proj_root = shared_root / "projects" / "demo"
+            proj_root.mkdir(parents=True)
+            (proj_root / "weights.pt").write_bytes(b"w")
+            (shared_root / "common.pt").write_bytes(b"c")
+            q = _make_queue(
+                tmp,
+                proj_root,
+                env_text='MY_W="$LABMON_PROJ/weights.pt"\nMY_SH="$LABMON_SHARED/common.pt"\n',
+            )
+            req = {
+                "kind": "queue",
+                "q": q,
+                "project": "demo",
+                "name": "j_need",
+                "cmd": "python train.py",
+                "needs": ["$LABMON_PROJ/weights.pt", "$LABMON_SHARED/common.pt", "$MY_W", "$MY_SH"],
+            }
+            with _worker_ctx(tmp / "ws", standalone=False, data_root=str(shared_root)) as (w_sh, _dr, _local):
+                env_sh = w_sh.qenv(q)
+                self.assertEqual(env_sh["LABMON_PROJ"], os.path.abspath(str(proj_root)))
+                self.assertEqual(env_sh["LABMON_SHARED"], os.path.abspath(str(shared_root)))
+                self.assertEqual(env_sh["MY_W"], os.path.join(os.path.abspath(str(proj_root)), "weights.pt"))
+                self.assertEqual(env_sh["MY_SH"], os.path.join(os.path.abspath(str(shared_root)), "common.pt"))
+                self.assertIsNone(w_sh.missing(req))
+
+            req_sa = dict(req, needs=["$LABMON_PROJ/weights.pt", "$MY_W"])
+            with mock.patch.dict(os.environ, {"LABMON_SHARED": "/stale/qenv"}), \
+                 _worker_ctx(tmp / "wl", standalone=True, data_root=str(shared_root)) as (w_sa, _dr, _local):
+                env_sa = w_sa.qenv(q)
+                self.assertEqual(env_sa["LABMON_PROJ"], os.path.abspath(str(proj_root)))
+                self.assertEqual(env_sa["LABMON_SHARED"], "")
+                self.assertIsNone(w_sa.missing(req_sa))
+
     def test_windows_worker_start_injects_case_normalized_task_env(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             proj_root = tmp / "win_proj"
-            w, dr, local = _make_worker(tmp, standalone=True, data_root=r"D:\labmon")
             q = _make_queue(tmp, proj_root)
             q["root"] = r"D:\labmon\projects\demo"
             job = {"name": "j_win", "cmd": "python train.py", "ngpu": 0, "est": {"ram": 0, "vram": 0, "cpus": 1}}
@@ -210,8 +253,7 @@ class WorkerTaskEnvTest(unittest.TestCase):
                 return _FakeProc()
 
             with mock.patch.dict(os.environ, {"labmon_shared": r"Z:\stale", "LABMON_OS": "windows"}), \
-                 mock.patch.object(WC, "DATA_ROOT", dr), \
-                 mock.patch.object(WC, "LOCAL", local), \
+                 _worker_ctx(tmp, standalone=True, data_root=r"D:\labmon") as (w, _dr, _local), \
                  mock.patch.object(WOS, "is_windows", return_value=True), \
                  mock.patch.object(WOS, "WinJob", side_effect=OSError("no winjob on posix")), \
                  mock.patch.object(WOS, "job_popen_kwargs", return_value={}), \
@@ -231,21 +273,17 @@ class WorkerTaskEnvTest(unittest.TestCase):
             slots = tmp / "slots"
             slots.mkdir(parents=True, exist_ok=True)
             shared_root = tmp / "shared"
-            w_shared, dr_s, local_s = _make_worker(tmp / "ws", standalone=False, data_root=str(shared_root))
-            w_local, dr_l, local_l = _make_worker(tmp / "wl", standalone=True, data_root=str(tmp / "local_data"))
 
             req = {"id": "100-1", "key": "slot:100-1", "project": "demo", "name": "s1", "pid": os.getpid(), "ngpu": 0, "est": {"cpus": 1}}
             with mock.patch.object(WC, "SLOTS", str(slots)), \
-                 mock.patch.object(WC, "DATA_ROOT", dr_s), \
-                 mock.patch.object(WC, "LOCAL", local_s):
+                 _worker_ctx(tmp / "ws", standalone=False, data_root=str(shared_root)) as (w_shared, dr_s, _local_s):
                 w_shared.grant(req, [])
             ok_shared = json.loads((slots / "100-1.ok").read_text(encoding="utf-8"))
             self.assertEqual(ok_shared["shared"], dr_s)
 
             req2 = dict(req, id="100-2", key="slot:100-2")
             with mock.patch.object(WC, "SLOTS", str(slots)), \
-                 mock.patch.object(WC, "DATA_ROOT", dr_l), \
-                 mock.patch.object(WC, "LOCAL", local_l):
+                 _worker_ctx(tmp / "wl", standalone=True, data_root=str(tmp / "local_data")) as (w_local, _dr_l, local_l):
                 w_local.grant(req2, [])
             ok_local = json.loads((slots / "100-2.ok").read_text(encoding="utf-8"))
             self.assertEqual(ok_local["shared"], "")

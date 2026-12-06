@@ -2426,14 +2426,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         for w in waiting]}, ensure_ascii=False, indent=1))
 
     def qenv(self, q):
-        """队列的变量（读 .env 要起 bash，按修改时间缓存）。"""
+        """队列的变量（读 .env 要起 bash，按修改时间与共享盘口径缓存）。"""
         try:
             mt = _C.fsig(q["env"]) if q["env"] else None
         except OSError:
             mt = None
+        sr = self.shared_root()
+        ck = (mt, sr)
         c = self.envc.get(q["key"])
-        if not c or c[0] != mt:
-            c = self.envc[q["key"]] = (mt, _Q.env_of(q))
+        if not c or c[0] != ck:
+            c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr))
         return c[1]
 
     def job_view(self, j):

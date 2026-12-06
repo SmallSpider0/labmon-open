@@ -63,7 +63,7 @@
 1. 把本次运行所需的最小代码包传到 `/content/work/src`（git 仓库不放 Drive），只读数据从 Drive 拉到热盘 `/content/work/data` 解开（打包与拉取按 §2，labmon 不管传输）。
 2. **本机前台跑 `labmon colab launch`**，子命令（`run` / `batch` / `attach`）之后的参数原样交给远端 `labmon_ephemeral.py`：
    ```bash
-   labmon colab launch -s session-1 [--colab-config <会话状态文件.json>] run \
+   labmon colab launch -s session-1 [--colab-config <会话状态文件.json>] --cwd /content/work run \
      --project proj-a \
      --host-id colab-l4-01 \
      --job exp1_s0 \
