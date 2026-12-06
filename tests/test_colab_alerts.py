@@ -471,6 +471,74 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertEqual(EP.gpu_idle_threshold({"accel": "2xL4"}, 15)[0], 8.0)
         self.assertEqual(EP.gpu_idle_threshold({"accel": "2xT4"}, 15)[0], 10.0)
 
+    def test_p2_real_overview_busy_m10_does_not_delay_tight_gpu_idle(self):
+        """复审 P2-A：走真实 ephemeral.overview_hosts() 注入 m10（10 分钟均值）到全局快照，
+        A100 从 90% 跌至 0% 满 5 分钟即应准时触发 gpu_idle，不得被残留 m10 拖延到第 16 分钟。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+
+        def _build_with_real_glob(t: float) -> dict:
+            ov_hosts, _ = EP.overview_hosts([{"id": "proj-colab", "title": "Colab"}], {}, {}, t)
+            ephs = EP.project_hosts(cfg["id"], t, hide_s=cfg["hide_done_hours"] * 3600)
+            ehs = list(cfg["hosts"])
+            eqs = list(cfg["queues"])
+            seen = {h["id"] for h in ehs}
+            for rec in ephs:
+                rh = rec["host_id"]
+                if rh in seen:
+                    continue
+                seen.add(rh)
+                ehs.append({
+                    "id": rh, "label": rec.get("label") or rh, "ephemeral": True,
+                    "ssh": None, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": "",
+                })
+                eqs.append({
+                    "id": f"ephemeral:{rh}", "host": rh, "root": f"ephemeral/{rh}",
+                    "jobs": EP.EPHEMERAL_QUEUE, "type": "ephemeral", "discover": False,
+                    "reg": True, "reg_live": True, "hide_done_hours": cfg["hide_done_hours"],
+                    "read_via": None, "label": "",
+                })
+            ecfg = dict(cfg, hosts=ehs, queues=eqs)
+            probes = {h["id"]: EP.as_probe(h["id"], t) for h in ehs if CP.host_caps(h).link == "push"}
+            with mock.patch("labmon.collect.time.time", return_value=t):
+                return C.build(ecfg, probes, out_dir, {"ok": True, "since": None}, {"hosts": ov_hosts})
+
+        # t=-60：正常训练 90% 利用率（m10=90）
+        EP.push({
+            "project": "proj-colab", "host_id": "colab-m10", "instance_id": "inst-m10",
+            "label": "Colab A100 M10", "accel": "A100", "cu_rate": 11.8, "started_at": T0 - 600, "phase": "running",
+            "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 90.0, "m10": 90.0, "mem_used": 20000, "mem_total": 40960}],
+            "jobs": [{"id": "train_m10", "status": "running", "gpus": [0], "start_ts": T0 - 600, "est_min": 60}],
+        }, who="alice", who_role="admin", t=T0 - 60)
+        _build_with_real_glob(T0 - 60)
+
+        # t=0 到 t=300（满 5 分钟）：瞬时 util 已跌为 0%，但 10 分钟滑窗 m10 仍残留 45%
+        for dt, m10_val in ((0, 80.0), (150, 60.0), (300, 45.0)):
+            EP.push({
+                "project": "proj-colab", "host_id": "colab-m10", "instance_id": "inst-m10",
+                "label": "Colab A100 M10", "accel": "A100", "cu_rate": 11.8, "started_at": T0 - 600, "phase": "running",
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "m10": m10_val, "mem_used": 20000, "mem_total": 40960}],
+                "jobs": [{"id": "train_m10", "status": "running", "gpus": [0], "start_ts": T0 - 600, "est_min": 60}],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap = _build_with_real_glob(T0 + dt)
+        self.assertTrue(
+            any(a["key"].startswith("gpu_idle:colab-m10:") for a in snap["alerts"]),
+            f"A100 空转满 5 分钟即使 m10 仍残留也须触发 gpu_idle，实际：{snap['alerts']}",
+        )
+
+    def test_p2_host_down_local_requires_verify_old_instance_stopped(self):
+        """复审 P2-B：本地盘实例心跳超时 host_down 须先要求核实旧实例停止并尝试拷回，不得直接建议盲目重跑。"""
+        cfg, out_dir = _make_project(self.root)
+        _push_colab(
+            hid="colab-down-loc", label="Colab DownLocal", accel="L4", cu_rate=4.8,
+            job_id="j_down_loc", job_status="running",
+            artifact_dir="/content/work/runs/j_down_loc", t=T0,
+        )
+        _build_with_ephemeral(cfg, out_dir, "colab-down-loc", t=T0)
+        snap_down = _build_with_ephemeral(cfg, out_dir, "colab-down-loc", t=T0 + 400)
+        down_a = next(a for a in snap_down["alerts"] if a["key"].startswith("host_down:colab-down-loc:"))
+        self.assertIn("核实旧实例及任务确已停止", down_a["msg"])
+        self.assertIn("确认旧实例已离线或无法恢复后再在新实例重跑", down_a["msg"])
+
 
 if __name__ == "__main__":
     unittest.main()
