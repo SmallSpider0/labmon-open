@@ -31,7 +31,7 @@ from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
-from labmon.state import load_json  # noqa: E402
+from labmon.state import load_json, save_json  # noqa: E402
 
 HOSTS = """[[hosts]]
 id = "here"
@@ -783,6 +783,19 @@ members = ["alice", "bob"]
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
             return OV.collect(use_ssh=True)
 
+    def test_domain_consumer_down_freezes_claims(self):
+        # Codex 审查：领域清单的自用主机（不在池里、不是借来的）失联满 POOL_DOWN_S，它认领着的行也要冻结、retry --force 收得回；没配池时同样要记
+        for pm in ({}, CF.pools()):
+            save_json(P.state_file(), {})
+            t0 = 1_700_000_000.0
+            with mock.patch.object(LS, "primary", return_value=True):
+                for dt in (0, 300, P.POOL_DOWN_S + 100):
+                    down = dict(make_host_entry("h3", gpus=2, busy_gpus=0, t=t0 + dt), error="连不上")
+                    P.tick([make_host_entry("h1", gpus=2, busy_gpus=0, t=t0 + dt), down], [], t0 + dt, pool_map=pm)
+            self.assertNotIn("h3", P.live_hosts(), pm)
+            self.assertTrue(P.frozen_claim("h3"), pm)
+            self.assertFalse(P.frozen_claim("h1"), pm)
+
     def test_real_collect_domain_claims(self):
         from labmon import overview as OV
         import time
@@ -834,6 +847,40 @@ members = ["alice", "bob"]
             self.assertEqual(P.domain_home("pa"), "/data/other/labmon")
             PJ.set_compute("pa", ["pool:a100"], "boss")                                # 只勾了池：池内各台按池领，域里没有它能用的自用主机
         self.assertIn("没有共享盘上的主机", PJ.check_compute_target("pa", "domain") or "")
+
+    def test_domain_keeps_pool_user_root_fence(self):
+        # Codex 审查：项目能用的主机在配了 user_root_prefix 的池里时，换成 domain 入口也要守那个池的目录围栏（新建、worker add、搬登记同一口径）；
+        # 只有不在这种池里的主机时不设围栏，管理员照旧豁免
+        (self.d / "hosts.toml").write_text(SHARED_HOSTS.format(pools="""
+[pools.a100]
+label = "双机池"
+hosts = ["h1", "h2"]
+members = ["alice", "bob"]
+user_root_prefix = "/data/lab/{user}"
+"""))
+        from labmon import queuectl as QC
+        alice = who("alice")
+        sc = {"static_hosts": ["h1", "h3"], "borrowed_hosts": []}
+        with mock.patch.object(P.PJ, "compute_scope", return_value=sc):
+            self.assertEqual([p["id"] for p in QC.domain_fence_pools("pa")], ["a100"])
+            with self.assertRaises(QC.QueueError) as e:
+                QC.check_user_root_fence(alice, "/data/lab/pa", hid="domain", project="pa")
+            self.assertEqual(e.exception.code, 403)
+            QC.check_user_root_fence(alice, "/data/lab/alice/pa", hid="domain", project="pa")
+            QC.check_user_root_fence(who("boss", "admin"), "/data/lab/pa", hid="domain", project="pa")
+            self.assertEqual(QC.user_root_prefix_for(alice, hid="domain", project="pa")[0], "/data/lab/alice")
+            calls = []
+            with mock.patch.object(W, "run_out", side_effect=lambda sub, hid, args, **kw: calls.append((sub, hid, kw.get("home"))) or (0, "已登记")), \
+                    mock.patch.object(LS, "need", return_value=None):
+                with self.assertRaises(QC.QueueError):
+                    A.worker("add", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa", who=alice)
+                self.assertEqual(calls, [])
+                with self.assertRaisesRegex(CF.ConfigError, "清单目录位于 /data/lab/alice/ 下"):
+                    S.reg_move("domain", [{"host": "h1", "project": "pa", "root": "/data/lab/pa", "jobs": "jobs/q.txt"}], who=alice)
+                self.assertEqual(calls, [])
+        with mock.patch.object(P.PJ, "compute_scope", return_value={"static_hosts": ["h3"], "borrowed_hosts": []}):
+            self.assertEqual(QC.domain_fence_pools("pa"), [])
+            QC.check_user_root_fence(alice, "/data/lab/pa", hid="domain", project="pa")
 
     def test_worker_add_domain_goes_to_project_disk(self):
         calls = []

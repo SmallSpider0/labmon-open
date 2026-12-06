@@ -193,15 +193,32 @@ def _standalone_user_fence(hc: dict, who: U.Ident, desc: str) -> tuple[str, str,
     return pref, desc, True
 
 
+def domain_fence_pools(project: str | None) -> list[dict]:
+    """同盘域 domain（#671 B4）的目录围栏来源：域里会领这个项目的主机（pool.domain_hosts）所在、配了 user_root_prefix 的共有池（按池 id 排序）。
+    清单交给域就会在这些主机上跑，它们所在池的围栏照样要守，不能因为换成逻辑入口就绕开（独立主机不进域，它们的围栏用不上）。"""
+    if not project:
+        return []
+    try:
+        pm = CF.pools()
+        hs = PO.domain_hosts(project)
+    except CF.ConfigError:
+        return []
+    fps = {p["id"]: p for p in (CF.host_pool(str(h["id"]), pm) for h in hs) if p and p.get("user_root_prefix")}
+    return [fps[k] for k in sorted(fps)]
+
+
 def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
-                         host_cfg: dict | None = None, hid: str | None = None) -> tuple[str | None, str, bool]:
+                         host_cfg: dict | None = None, hid: str | None = None, project: str | None = None) -> tuple[str | None, str, bool]:
     """解析用户在共有算力池、公共固定独立主机或他人共享个人独立主机上的受控目录前缀（唯一实现，#423/#481）。
     返回 (prefix_path, target_desc, require_child)：
     - 个人独立主机（is_personal_host 且 is_standalone）：按 who.name.lower() != host_owner(hc) 判定，不再豁免 admin；
       非机主（含被共享管理员）一律强制围栏至 <data_root>/users/<账号>/projects/<项目>/（或机主 user_root_prefix）；机主本人不受限。
-    - 共有算力池与公共固定独立主机（is_public_standalone）：普通用户受围栏约束，管理员豁免。"""
+    - 共有算力池与公共固定独立主机（is_public_standalone）：普通用户受围栏约束，管理员豁免。
+    - 同盘域 domain（hid 为 DOMAIN，带 project）：按 domain_fence_pools 的第一个池（几个池都配了的由 check_user_root_fence 逐个核）。"""
     if who is None:
         return None, "", False
+    if pool_cfg is None and hid == WP.DOMAIN:
+        pool_cfg = next(iter(domain_fence_pools(project)), None)
     hc = host_cfg if host_cfg is not None else _host_cfg_for(hid)
     if hc and CF.is_personal_host(hc) and CF.is_standalone(hc):
         if U.is_non_owner_personal(who, hc):
@@ -220,9 +237,13 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
 
 
 def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None = None, *,
-                          host_cfg: dict | None = None, hid: str | None = None) -> None:
-    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）。
-    越界抛 403。"""
+                          host_cfg: dict | None = None, hid: str | None = None, project: str | None = None) -> None:
+    """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）；
+    同盘域 domain 按域里会领这个项目的主机所在池的围栏逐个核（domain_fence_pools，#671 B4）。越界抛 403。"""
+    if pool_cfg is None and hid == WP.DOMAIN:
+        for fp in domain_fence_pools(project):
+            check_user_root_fence(who, root, fp)
+        return
     pref, desc, req_child = user_root_prefix_for(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid)
     if not pref:
         return
@@ -751,7 +772,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
     eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else None)
-    check_user_root_fence(who, nr, eff_pool, hid=chosen["host"])
+    check_user_root_fence(who, nr, eff_pool, hid=chosen["host"], project=project)
     return chosen
 
 
@@ -2397,7 +2418,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
         raise QueueError(400, f"匹配到多条源清单 {raw}（目录：{dirs}），请用 --root 或 <主机>:<清单> 明确指定")
     chosen = next(iter(uniq.values()))
     eff_pool = pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else pool_for_target(chosen["host"], who=who)
-    check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"])
+    check_user_root_fence(who, chosen["root"], eff_pool, hid=chosen["host"], project=project)
     return chosen
 
 
@@ -2514,7 +2535,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             if cand_roots:
                 hint = f"（当前有多个目录：{'、'.join(sorted(cand_roots))}）"
             else:
-                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+                u_pref, _, _ = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
                 if u_pref:
                     base = u_pref.rstrip("/")
                     pbase = base if base.endswith("/projects") else f"{base}/projects"
@@ -2537,7 +2558,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             raise QueueError(400, f"请用 --root 明确指定新清单所在目录{hint}")
 
     nr, nj = check_queue_path(eff_root, nj_raw)
-    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
     host_urp = (None if want_pool else (hc.get("user_root_prefix") if hc else None))
     if data_root and WP.is_abs_path(data_root):
         urp_chk = host_urp if (isinstance(host_urp, str) and not host_urp.strip().startswith("~")) else None
@@ -2577,7 +2598,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
     env_rel = re.sub(r"\.txt$", ".env", nj)
 
-    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid)
+    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
     new_spec: dict = {
         "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
         "data_root": data_root, "user_root_prefix": host_urp,
@@ -2760,7 +2781,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
     if chosen["root"]:
         eff_pool = pcfg or pool_for_target(th, who=who)
-        check_user_root_fence(who, chosen["root"], eff_pool, hid=th)
+        check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None)
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)

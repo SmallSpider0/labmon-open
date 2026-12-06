@@ -1732,6 +1732,8 @@ class Handler(BaseHTTPRequestHandler):
                 for it in items:
                     U.need_reg(who, s("host"), it["root"], it["jobs"], s("project"), snap)
                 body["home"] = None   # 代办目录由这台主机的现行清单决定
+                if s("host") == DOMAIN:   # 域没有主机配置可依（#671 B4）：按上面核过的那几条登记所在的共享盘代办
+                    body["home"] = _domain_reg_home(items, snap)
         return True
 
     def _guard(self, fn, hosts=()) -> None:
@@ -3390,6 +3392,16 @@ def _reg_items(body: dict, move: bool) -> list[dict]:
     return items
 
 
+def _domain_reg_home(items: list, snap: dict | None = None) -> str | None:
+    """域 domain 的几条登记在哪个共享盘（#671 B4，pool.reg_home 精确匹配）：都在同一块盘上时取它；看板上没核到的为 None（交给 workerctl 照常报要指明哪个盘），
+    分在几块盘上的拒绝（一次只撤、只搬一块盘上的）。不信请求里带的 home：普通用户的 _own 把它清掉了。"""
+    snap = snapshot() if snap is None else snap
+    hs = {PO.reg_home(DOMAIN, str(it.get("root") or ""), str(it.get("jobs") or ""), snap, exact=True) for it in items} - {None}
+    if len(hs) > 1:
+        raise U.Denied(409, f"这几条同盘共享清单分在几块共享盘上（{'、'.join(sorted(hs))}）：一次只动一块盘上的")
+    return next(iter(hs), None)
+
+
 def _qname(root: str, jobs: str) -> str:
     return f"{root.rstrip('/')}/{jobs}"
 
@@ -3429,7 +3441,7 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
     known = {str(h["id"]): h for h in all_hosts()}
     def _domain(hid: str, it: dict) -> tuple | None:
         if hid == DOMAIN:
-            dh = PO.domain_home(str(it.get("project") or "")) if hid == to else it.get("home")
+            dh = PO.domain_home(str(it.get("project") or "")) if hid == to else (_domain_reg_home([it]) or it.get("home"))   # 来源按看板核到的那条定
             return ("shared", dh.rstrip("/")) if dh else None
         if is_pool_id(hid):
             ph = pool_home(hid)
@@ -3456,6 +3468,11 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
                 raise ConfigError(f"{to} 仅限机主及已授权成员名下的项目使用，不能把项目 {pid} 搬过去")
             if err := PJ.check_compute_target(pid, to, who=who):
                 raise ConfigError(err)
+            try:                                       # 目录围栏（池的 user_root_prefix、公共与他人共享的独立主机；域按会领它的主机所在池，#671 B4）：搬过去同样要守
+                QCTL.check_user_root_fence(who, root, QCTL.pool_for_target(to, who=who) if to != DOMAIN else None,
+                                           host_cfg=to_h, hid=to, project=pid)
+            except QCTL.QueueError as e:
+                raise ConfigError(str(e)) from e
             to_dom = _domain(to, it)
             if frm and frm != to:
                 frm_h = known.get(frm)

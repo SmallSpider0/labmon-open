@@ -23,7 +23,7 @@ from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
 from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, pool_host_id, same_list
 
-POOL_DOWN_S = 10 * 60          # 池主机或借来的主机连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
+POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 
 
 def key(root: str, jobs: str, pid: str | None = None) -> str:
@@ -37,7 +37,7 @@ def state_file() -> Path:
 
 
 def live_hosts() -> set[str]:
-    """看板眼里还可能在跑任务的主机：主机清单里没归还的，去掉池主机里掉线或 worker 失联满 POOL_DOWN_S 的（tick 记的 down_state）。
+    """看板眼里还可能在跑任务的主机：主机清单里没归还的，去掉可能认领共享清单的主机里掉线或 worker 失联满 POOL_DOWN_S 的（tick 记的 down_state）。
     queue retry --force 收回共享清单的认领行只认不在这里面的主机（#581）：那台在线时行可能还在跑，要停先 queue kill。"""
     return claim_view()["live"]
 
@@ -51,7 +51,7 @@ def claim_view() -> dict[str, set[str]]:
 
 
 def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bool:
-    """看板口径下这台认领着的共享清单行是不是冻结（#581）：不在 live_hosts（池主机掉线或 worker 失联满 POOL_DOWN_S、已从主机清单删掉）且没标归还
+    """看板口径下这台认领着的共享清单行是不是冻结（#581）：不在 live_hosts（认领它的主机掉线或 worker 失联满 POOL_DOWN_S、已从主机清单删掉）且没标归还
     （归还的由池内各台代收，不冻结）。项目页的「冻结」与 queue retry --force 的门槛同一口径：页面标冻结的，--force 就收得回；
     探针一轮出错、worker 刚停一会儿、主机刚出池都不算（worker 自己按读到的 peers 判，见 deps.list_state，只用于推演）。"""
     if not hid:
@@ -74,7 +74,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
       池内成员与借来的主机都可能同时领域里的项目。
     借用约束（给对方留的、对方回来用、约定前跑不完的不放）照旧由 worker 的真放行守住，这里不另判。"""
     hid = str(h.get("id"))
-    if CF.is_standalone(h) or h.get("member_auto"):
+    if not may_claim(h):
         return []
     scope = scope or (lambda p: PJ.compute_scope(p))
     borrow = PJ._is_direct_borrow(h)
@@ -91,6 +91,11 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
         if ps:
             out.append({"pool": DOMAIN, "projects": ps})
     return out
+
+
+def may_claim(h: dict) -> bool:
+    """这台可能从共享清单认领行吗（claim_sources 的前置条件，tick 的失联跟踪同一口径，#671）：独立主机、组员自动接入的不领，别的（池内、自用、借来）都可能领。"""
+    return not (CF.is_standalone(h) or h.get("member_auto"))
 
 
 def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
@@ -204,9 +209,10 @@ def locate(root: str, jobs: str, snap: dict | None = None, pid: str | None = Non
     return want_phid or POOL
 
 
-def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: dict | None = None) -> str | None:
+def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: dict | None = None, *, exact: bool = False) -> str | None:
     """从快照 regs 里查目标主机/池入口 hid（优先精确匹配 root+jobs）对应的共享域 worker_home；找不到返回 None。
-    用于强制删除命名池后，按残留登记的共享域精准代办 worker rm，避免跨共享域误连。"""
+    用于强制删除命名池后，按残留登记的共享域精准代办 worker rm，避免跨共享域误连；同盘域 domain 的移除与搬走（#671 B4）按它定盘，
+    exact=True 只认精确匹配到的那条（不退回这一项下随便一块盘）。"""
     snap = snapshot() if snap is None else snap
     fallback = None
     for x in (snap or {}).get("regs") or []:
@@ -217,7 +223,7 @@ def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: d
             return h
         if fallback is None and h:
             fallback = h
-    return fallback
+    return None if exact else fallback
 
 
 def _has_override(st: dict, kind: str, t: float, *, skip_target: str | tuple[str, ...] | None = None) -> bool:
@@ -409,27 +415,25 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
 def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
          pool_map: dict[str, dict] | None = None) -> dict | None:
     """共有型算力池每轮的看板一侧（overview.collect 调）：池里的清单只登记在共享队列（hosts/<池>/shared），由池内各台逐行认领，看板不落机、不搬（#671 PR4a）。
-    这里只做两件事：记池内与借来主机的连续失联（claim_view 冻结认领行用）、出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池返回 None。"""
+    这里只做两件事：记可能认领共享清单的主机的连续失联（claim_view 冻结认领行用；池与同盘域 domain 都要，没配池也记）、
+    出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池时快照返回 None。"""
+    all_h = {str(h["id"]): h for h in CF.all_hosts()}
+    by_host = {e["id"]: e for e in hosts if not e.get("ephemeral")}
+    pm_err = None
     if pool_map is None:
         try:
             pool_map = CF.pools()
         except CF.ConfigError as e:
-            return {"error": str(e), "pools": []}
-    if not pool_map:
-        return None
-    users_map = U._read().get("users") or {}
-    links = U.people_of(users_map)
-
-    all_h = {str(h["id"]): h for h in CF.all_hosts()}
-    by_host = {e["id"]: e for e in hosts if not e.get("ephemeral")}
+            pool_map, pm_err = {}, str(e)
 
     pst = load_json(state_file(), {}) or {}
     down_state: dict[str, dict] = {k: dict(v) for k, v in (pst.get("down_state") or {}).items() if isinstance(v, dict)}
 
-    # 池内主机与借来的主机（可能认领共享清单的行，#671）连续失联状态（复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：
-    # 失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结、queue retry --force 收得回
+    # 可能认领共享清单行的主机（池内、借来的，以及同盘域 domain 的自用主机，#671：口径同 claim_sources 的 may_claim）连续失联状态
+    # （复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结、queue retry --force 收得回。
+    # 多记几台不认领的无妨：冻结只作用于它认领着的行
     all_pool_hids = {hid for p in pool_map.values() for hid in p["hosts"]} | {
-        hid for hid, h in all_h.items() if not h.get("returned") and PJ._is_direct_borrow(h)}
+        hid for hid, h in all_h.items() if not h.get("returned") and (may_claim(h) or PJ._is_direct_borrow(h))}
     for hid in all_pool_hids:
         e = by_host.get(hid)
         if not e:
@@ -441,6 +445,14 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             hs["down"] = f"主机离线/worker 失联满 {POOL_DOWN_S // 60} 分钟"
     down_state = {hid: st for hid, st in down_state.items()
                   if hid in all_pool_hids and (st.get("fails") or st.get("down"))}
+    if LS.primary():
+        save_json(state_file(), {"t": round(t), "down_state": down_state})
+    if pm_err:
+        return {"error": pm_err, "pools": []}
+    if not pool_map:
+        return None
+    users_map = U._read().get("users") or {}
+    links = U.people_of(users_map)
 
     out_pools: list[dict] = []
     for pid, pcfg in pool_map.items():
@@ -462,9 +474,6 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "queued": sum(h["queued"] for h in hviews if h["online"]),
             "queue": _shared_stats(pid, pcfg, by_host, regs),
         })
-
-    if LS.primary():
-        save_json(state_file(), {"t": round(t), "down_state": down_state})
     return {"pools": out_pools}
 
 
