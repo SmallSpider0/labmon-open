@@ -27,7 +27,9 @@ import re
 import shlex
 import subprocess
 import tarfile
+import threading
 import time
+import zipfile
 from pathlib import Path
 
 from . import agent as AG
@@ -46,6 +48,10 @@ HERE = Path(__file__).resolve().parent
 def host_conf(hid: str) -> dict:
     hosts = {str(h.get("id")): h for h in user_hosts()}
     if hid not in hosts:
+        from . import ephemeral as EP
+        eph = EP.active_agent_host(hid)
+        if eph is not None:
+            return eph
         raise ConfigError(f"{hosts_file()} 里没有主机 {hid}")
     h = host_defaults(hosts[hid])
     if h.get("returned"):
@@ -73,13 +79,13 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
     non_admin = who is not None and getattr(who, "role", None) != "admin"
     if any(str(h["id"]) == hid for h in act):
         h0 = host_conf(hid)
-        if not fallback_peers or CP.host_caps(h0).home[0] == "local":
+        if not fallback_peers or CP.host_caps(h0).home[0] != "shared":
             return [h0]
         key = home_key(h0)
         rest = [
             x for x in act
             if str(x["id"]) != hid
-            and CP.host_caps(x).home[0] != "local"
+            and CP.host_caps(x).home[0] == "shared"
             and not is_other_private_host(x, who)
             and (not non_admin or U.may_host(who, str(x["id"])))
         ]
@@ -88,6 +94,10 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
             peers.append(host_conf(str(o["id"])))
             rest.remove(o)
         return [h0, *_rank_online(peers)]
+    from . import ephemeral as EP
+    eph = EP.active_agent_host(hid)
+    if eph is not None:
+        return [eph]
     if hid == DOMAIN and home is None:
         raise ConfigError(f"域 {DOMAIN} 的登记要指明在哪个共享盘（worker_home）：带上 --project <项目>")
     if is_pool_id(hid) and home is None:                 # 共有型算力池（#24、#212）：登记在对应池的 worker_home 下，经共用该目录的在用主机代办
@@ -150,6 +160,178 @@ def worker_bundle() -> tuple[str, list[str]]:
             ti.mtime = now
             tf.addfile(ti, io.BytesIO(data))
     return base64.b64encode(buf.getvalue()).decode("ascii"), [p.split("/", 1)[1] for p in pkg]
+
+
+# 轻量零依赖临时 worker/agent zipapp 引导入口（Python 3.8+ 纯标准库，#690 C4 / #739）：
+# 启动时将包内 labmon_worker.py、worker/*.py、probe.py、labmon_agent.py 原子解包到容器本地盘（绝不落 Drive FUSE），
+# 再按首个子命令分发给 labmon_worker.py 或 labmon_agent.py（缺省直接进 labmon_agent.py）。
+_ZIPAPP_MAIN = """#!/usr/bin/env python3
+import hashlib
+import os
+import sys
+import tempfile
+import zipfile
+
+
+def _find_flag(argv, names):
+    for i, tok in enumerate(argv):
+        if tok in names and i + 1 < len(argv):
+            return argv[i + 1]
+        for nm in names:
+            if tok.startswith(nm + "="):
+                return tok.split("=", 1)[1]
+    return None
+
+
+def _default_worker_home(argv):
+    wh = _find_flag(argv, ("--worker-home",))
+    if wh:
+        return os.path.abspath(os.path.expanduser(wh))
+    dr = _find_flag(argv, ("--worker-dir", "--data-root"))
+    if dr:
+        return os.path.join(os.path.abspath(os.path.expanduser(dr)), "labmon")
+    hid = _find_flag(argv, ("--host-id", "--host"))
+    if hid:
+        return os.path.join("/tmp/labmon", hid, "labmon")
+    env_wh = os.environ.get("LABMON_HOME")
+    if env_wh:
+        return os.path.abspath(os.path.expanduser(env_wh))
+    return "/tmp/labmon/work/labmon"
+
+
+def extract_bundle(zip_path, target_home):
+    os.makedirs(target_home, exist_ok=True)
+    with open(zip_path, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()[:24]
+    stamp = os.path.join(target_home, ".zipapp_sha")
+    wpath = os.path.join(target_home, "labmon_worker.py")
+    apath = os.path.join(target_home, "labmon_agent.py")
+    ppath = os.path.join(target_home, "probe.py")
+    try:
+        if os.path.isfile(stamp) and os.path.isfile(wpath) and os.path.isfile(apath) and os.path.isfile(ppath):
+            with open(stamp, "r", encoding="utf-8") as sf:
+                if sf.read().strip() == sha:
+                    return target_home
+    except OSError:
+        pass
+    tmp_dir = tempfile.mkdtemp(prefix=".unpack.", dir=target_home)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                nm = info.filename
+                if nm == "__main__.py" or nm.endswith("/"):
+                    continue
+                if nm.startswith("/") or ".." in nm.replace("\\\\", "/").split("/"):
+                    continue
+                dst = os.path.join(target_home, nm)
+                parent = os.path.dirname(dst)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp_f = os.path.join(tmp_dir, os.path.basename(nm) + ".tmp")
+                with zf.open(info, "r") as src, open(tmp_f, "wb") as out:
+                    out.write(src.read())
+                if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh"):
+                    try:
+                        os.chmod(tmp_f, 0o755)
+                    except OSError:
+                        pass
+                os.replace(tmp_f, dst)
+        tmp_s = os.path.join(tmp_dir, ".zipapp_sha.tmp")
+        with open(tmp_s, "w", encoding="utf-8") as sf:
+            sf.write(sha + "\\n")
+        os.replace(tmp_s, stamp)
+    finally:
+        for root_d, dirs, files in os.walk(tmp_dir, topdown=False):
+            for fn in files:
+                try:
+                    os.unlink(os.path.join(root_d, fn))
+                except OSError:
+                    pass
+            for dn in dirs:
+                try:
+                    os.rmdir(os.path.join(root_d, dn))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
+    return target_home
+
+
+def main():
+    argv = list(sys.argv[1:])
+    zip_path = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isfile(zip_path):
+        zip_path = os.path.abspath(sys.argv[0])
+    target_home = _default_worker_home(argv)
+    extract_bundle(zip_path, target_home)
+    if target_home not in sys.path:
+        sys.path.insert(0, target_home)
+    if argv[:1] == ["worker"]:
+        import labmon_worker as lw
+        sys.argv = [os.path.join(target_home, "labmon_worker.py")] + argv[1:]
+        return lw.main()
+    import labmon_agent as la
+    return la.main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+_ZIPAPP_LOCK = threading.Lock()
+_ZIPAPP_CACHE: dict[bool, tuple[tuple, bytes]] = {}
+
+
+def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
+    """将统一 worker 包（labmon_worker.py、worker/*.py、probe.py、labmon_agent.py、ka.sh）
+    打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739）。
+
+    - 缺省读取本包当前安装版本（与 labmon colab launch 一致，无需目标机或本机有 git）；
+    - from_committed=True 时走 committed() / committed_tree() 仅取 DEPLOY_REF 上已提交版本；
+    - 产物可直接 `python3 <bundle.pyz> ephemeral ...` 或 `python3 <bundle.pyz> worker ...` 运行，
+      启动时自动原子解包到容器本地盘 <worker_home>（绝不依赖 Drive FUSE 锁）。"""
+    from .worker import pure as _WP
+
+    if from_committed:
+        pkg = committed_tree("worker")
+        names = ["labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"] + pkg
+        entries = [(nm, committed(nm).encode("utf-8")) for nm in names]
+    else:
+        wdir = HERE / "worker"
+        pkg = sorted(f"worker/{p.name}" for p in wdir.glob("*.py") if p.is_file())
+        names = ["labmon_worker.py", "probe.py", "labmon_agent.py", "ka.sh"] + pkg
+        sig = tuple((nm, _WP.file_sig(str(HERE / nm))) for nm in names)
+        with _ZIPAPP_LOCK:
+            cached = _ZIPAPP_CACHE.get(False)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        entries = []
+        for nm in names:
+            fp = HERE / nm
+            if fp.is_file():
+                entries.append((nm, fp.read_bytes()))
+            elif nm != "ka.sh":
+                raise FileNotFoundError(f"缺少打包所需模块：{fp}")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        def _add(arcname: str, data: bytes, mode: int = 0o644) -> None:
+            zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = (mode & 0xFFFF) << 16
+            zf.writestr(zi, data)
+
+        _add("__main__.py", _ZIPAPP_MAIN.encode("utf-8"), 0o755)
+        for nm, data in entries:
+            mode = 0o755 if nm in ("labmon_worker.py", "labmon_agent.py", "ka.sh") else 0o644
+            _add(nm, data, mode)
+    out = buf.getvalue()
+    if not from_committed:
+        with _ZIPAPP_LOCK:
+            _ZIPAPP_CACHE[False] = (sig, out)
+    return out
 
 
 def ssh(h: dict, remote: str, stdin: str = "", timeout: float | None = None) -> tuple[int, str]:
@@ -744,7 +926,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         if sub == "rm" and rc == 0 and len(args) == 2:
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
-        elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] != "local":
+        elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] == "shared":
             from . import queuectl as QCTL
             QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)
         return rc, out

@@ -26,9 +26,11 @@ from . import caps as CP
 from . import client
 from . import colab_relay as CR
 from . import ephemeral as EP
+from . import labmon_agent as LA
 from . import labmon_ephemeral as LE
+from . import workerctl as W
 
-LAUNCH_SUBS = ("run", "batch", "attach")
+LAUNCH_SUBS = ("run", "batch", "attach", "worker")
 DEFAULT_WAIT_S = 180.0          # 等上线的上限
 FIRST_CHECK_S = 5.0             # 启动后第一次核对（首跳心跳在起来后约 1.5 秒内发出）
 CHECK_EVERY_S = 15.0            # 之后每次核对的间隔：3 分钟约 12 次短 exec
@@ -67,8 +69,8 @@ def launch_parser() -> argparse.ArgumentParser:
     """launch 自己的参数（子命令之前的那段）的唯一定义。"""
     ap = argparse.ArgumentParser(
         prog="labmon colab launch",
-        usage="labmon colab launch [选项] {run,batch,attach} <labmon_ephemeral 参数> | labmon colab launch [选项] -- <命令>",
-        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；子命令之后的参数原样交给远端 labmon_ephemeral.py",
+        usage="labmon colab launch [选项] {worker,run,batch,attach} <子命令参数> | labmon colab launch [选项] -- <命令>",
+        description="经短 colab exec 在远端脱离 kernel 启动并核对心跳上线；worker 走统一 labmon/worker/ 临时 Agent 模式，其余交给远端 labmon_ephemeral.py",
     )
     add_colab_args(ap)
     ap.add_argument("--client", default=None, help="用远端已有的 labmon_ephemeral.py（缺省把本机这份写到远端 {}/）".format(LE.LAUNCH_DIR))
@@ -102,6 +104,11 @@ def _pure_blob() -> str:
     """本机安装的共用纯模块 labmon/worker/pure.py（batch --jobs 清单解析唯一实现，#706），压缩后 base64。"""
     pure_file = Path(LE.__file__).resolve().parent / "worker" / "pure.py"
     return base64.b64encode(zlib.compress(pure_file.read_bytes(), 9)).decode("ascii")
+
+
+def _worker_zipapp_blob() -> str:
+    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739），压缩后 base64。"""
+    return base64.b64encode(zlib.compress(W.worker_zipapp_bytes(), 9)).decode("ascii")
 
 
 def _print_tail(tail: str, log: str) -> None:
@@ -147,14 +154,19 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         ap.error("要写远端子命令 run / batch / attach 及其参数，或用 -- 接要裸启动的命令")
     ns: Optional[argparse.Namespace] = None
     if not bare:
-        ns = LE.build_parser().parse_args([sub, *rest])           # 与远端同一个解析器：写错在本机就报，不白占卡
-        if sub == "run" and not [x for x in ns.cmd if x != "--"]:
-            ap.error("run 要在 -- 之后写要执行的命令")
-        if sub == "batch":
-            if not (ns.jobs or "").strip():
-                ap.error("batch 要写 --jobs <清单文件>")
+        if sub == "worker":
+            ns = LA.build_ephemeral_parser().parse_args(rest)      # 与远端临时 Agent 同一解析器：写错在本机就报，不白占卡
             if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
                 ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
+        else:
+            ns = LE.build_parser().parse_args([sub, *rest])        # 与远端同一个解析器：写错在本机就报，不白占卡
+            if sub == "run" and not [x for x in ns.cmd if x != "--"]:
+                ap.error("run 要在 -- 之后写要执行的命令")
+            if sub == "batch":
+                if not (ns.jobs or "").strip():
+                    ap.error("batch 要写 --jobs <清单文件>")
+                if ns.par is not None and (ns.par < 1 or ns.par > LE.PAR_MAX):
+                    ap.error("--par 必须为 1–{} 的正整数".format(LE.PAR_MAX))
         if not ns.host_id:
             ap.error("launch 要写 --host-id（核对上线、保活与止损都按它认这台）")
     try:
@@ -170,11 +182,20 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         if err:
             print("[labmon] {}".format(err), file=sys.stderr)
             return 2
-        remote.update(argv=[sub, *rest], env=env,
-                      log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
-                      client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
-                      client_z=None if a.client else _client_blob(),
-                      pure_z=None if a.client else _pure_blob())
+        if sub == "worker":
+            remote.update(
+                argv=["ephemeral", *rest],
+                env=env,
+                log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
+                zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
+                zipapp_z=None if a.client else _worker_zipapp_blob(),
+            )
+        else:
+            remote.update(argv=[sub, *rest], env=env,
+                          log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
+                          client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
+                          client_z=None if a.client else _client_blob(),
+                          pure_z=None if a.client else _pure_blob())
     hint = stop_hint(a.colab_config, a.server)
     kw = dict(colab_config=a.colab_config, server=a.server)
     try:
@@ -232,6 +253,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     jobs = getattr(ns, "job", None) or "<各任务 id>"
     print("[labmon] 接着放后台：")
     print("  保活：labmon colab keepalive{} --pid {} --project {} --host-id {}".format(flags, pid, ns.project, ns.host_id))
+    if sub == "worker":
+        print("  队列与日志：labmon queue ls --project {} --host {} / labmon queue add {} ...".format(ns.project, ns.host_id, ns.host_id))
     print("  等任务：labmon wait --project {} --job {}".format(ns.project, jobs))
     return 0
 

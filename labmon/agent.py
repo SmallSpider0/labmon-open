@@ -92,6 +92,9 @@ class AgentIdent:
     host_id: str
     token_hash: str
     created_by: str
+    ephemeral: bool = False
+    project: str | None = None
+    instance_id: str | None = None
 
 
 # ---------------- 令牌存储（0600 权限，只存 SHA-256 哈希） ----------------
@@ -196,6 +199,50 @@ def issue_token(hid: str, by: str, *, rotate: bool = False, t: float | None = No
     return raw, _tok_summary(hkey, rec)
 
 
+EPHEMERAL_TOKEN_TTL_S = 25 * 3600  # 临时 Agent 令牌硬过期上限（24h 运行上限 + 1h 收尾缓冲，释放即提前吊销）
+
+
+def issue_ephemeral_token(
+    hid: str,
+    *,
+    project: str,
+    instance_id: str,
+    by: str,
+    ttl_s: float = EPHEMERAL_TOKEN_TTL_S,
+    t: float | None = None,
+) -> tuple[str, dict]:
+    """为临时 Colab Agent 实例颁发绑定 (host_id, instance_id, project) 的受限临时 Agent 令牌（仅存 SHA-256 哈希）。"""
+    t = time.time() if t is None else float(t)
+    hid = str(hid).strip()
+    if not HOST_ID_RE.fullmatch(hid):
+        raise U.Denied(400, f"主机 id 格式不合法：{hid!r}")
+    raw = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    hkey = _h(raw)
+    exp = round(t + max(300.0, min(float(ttl_s), float(EPHEMERAL_TOKEN_TTL_S))))
+    rec = {
+        "host_id": hid,
+        "prefix": raw[:12],
+        "created_by": by,
+        "t": round(t),
+        "seen": round(t),
+        "agent_ver": None,
+        "os": None,
+        "arch": None,
+        "kind": "ephemeral",
+        "project": str(project),
+        "instance_id": str(instance_id),
+        "expires_at": exp,
+    }
+    with _edit_tokens() as d:
+        keep = {
+            k: v for k, v in d["tokens"].items()
+            if not (isinstance(v, dict) and v.get("host_id") == hid)
+        }
+        keep[hkey] = rec
+        d["tokens"] = keep
+    return raw, _tok_summary(hkey, rec)
+
+
 def token_info(hid: str) -> dict | None:
     """读取主机当前有效 Agent 令牌的脱敏摘要（绝不含明文）。"""
     d = _read_tokens()
@@ -223,15 +270,16 @@ def revoke_token(hid: str, by: str = "") -> bool:
 
 
 def _active_agent_host(hid: str) -> dict | None:
-    """查找在用且连通方式为 agent 的主机配置；已归还、已删除或切回 ssh 返回 None。"""
+    """查找在用且连通方式为 agent 的主机配置（含常驻 Agent 主机与活跃临时 Agent 主机）；已归还、已释放或切回 ssh 返回 None。"""
     for h in active_hosts():
         if str(h.get("id")) == str(hid) and CP.host_caps(h).link == "agent":
             return h
-    return None
+    from . import ephemeral as EP
+    return EP.active_agent_host(hid)
 
 
 def auth(headers, *, t: float | None = None) -> AgentIdent:
-    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机。"""
+    """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
     t = time.time() if t is None else t
     raw_auth = (headers.get("Authorization") or "").strip()
     kind, _, raw = raw_auth.partition(" ")
@@ -245,14 +293,34 @@ def auth(headers, *, t: float | None = None) -> AgentIdent:
     if not isinstance(rec, dict) or not rec.get("host_id"):
         raise U.Denied(401, "Agent 令牌无效或已吊销")
     hid = str(rec["host_id"])
-    if _active_agent_host(hid) is None:
-        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已删除")
+    is_eph_tok = rec.get("kind") == "ephemeral"
+    if is_eph_tok:
+        exp = rec.get("expires_at")
+        if isinstance(exp, (int, float)) and t > float(exp):
+            raise U.Denied(401, f"临时主机 {hid} 的 Agent 令牌已过期")
+    h = _active_agent_host(hid)
+    if h is None:
+        raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
+    if is_eph_tok:
+        if CP.host_caps(h).source != "ephemeral":
+            raise U.Denied(401, f"临时 Agent 令牌不能用于常驻主机 {hid}")
+        if rec.get("instance_id") and h.get("instance_id") != rec.get("instance_id"):
+            raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，旧令牌已失效")
+    elif CP.host_caps(h).source == "ephemeral":
+        raise U.Denied(401, f"常驻 Agent 令牌不能用于临时主机 {hid}")
     if t - (rec.get("seen") or 0) >= TOUCH_S:
         with _edit_tokens() as d:
             cur = d["tokens"].get(hkey)
             if cur is not None and t - (cur.get("seen") or 0) >= TOUCH_S:
                 cur["seen"] = round(t)
-    return AgentIdent(host_id=hid, token_hash=hkey, created_by=str(rec.get("created_by") or ""))
+    return AgentIdent(
+        host_id=hid,
+        token_hash=hkey,
+        created_by=str(rec.get("created_by") or ""),
+        ephemeral=is_eph_tok,
+        project=str(rec["project"]) if is_eph_tok and rec.get("project") else None,
+        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
+    )
 
 
 def bootstrap_cmd(hid: str, *, token: str | None = None, base_url: str | None = None) -> str:
@@ -324,6 +392,7 @@ class _HostChan:
         self.hb_last_sync: float = 0.0
         self.hb_clock: int = 0
         self.hb_probe_t: float | None = None
+        self.stop_requested: bool = False  # 临时 Agent 远程停止标志（由 EP.request_stop 秒级唤醒长轮询，#739）
 
 
 _HUB_LOCK = threading.Lock()
@@ -338,6 +407,14 @@ def _chan(hid: str) -> _HostChan:
             ch = _HostChan()
             _HUBS[key] = ch
         return ch
+
+
+def signal_ephemeral_stop(hid: str) -> None:
+    """设置临时 Agent 主机远程停止标志并立即唤醒在途 /api/agent/poll 长轮询（秒级响应，#739）。"""
+    ch = _chan(hid)
+    with ch.cond:
+        ch.stop_requested = True
+        ch.cond.notify_all()
 
 
 def clear_host(hid: str) -> None:
@@ -810,7 +887,7 @@ def _host_cfg_payload(h: dict) -> dict:
         "worker_home": h["worker_home"],
         "local_dir": h.get("local_dir"),
         "python": h.get("python") or "python3",
-        "standalone": caps.home[0] == "local",
+        "standalone": caps.home[0] != "shared",
         "auto_worker": h.get("worker") == "auto",
         "allow_outside_root": bool(h.get("allow_outside_root")),
         "user_root_prefix": h.get("user_root_prefix"),
@@ -963,6 +1040,8 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
 
         # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
         # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+        is_eph = CP.host_caps(h).source == "ephemeral"
+        ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
         if events or usage:
             from . import overview as OV
             sd = OV.state_dir()
@@ -975,7 +1054,29 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                     for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
                     if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
                 }
-                OV._keep_usage(sd, hid, usage, t, gpu_idx)
+                if is_eph:
+                    # 临时 Agent 主机补全规格与 CU 速率元数据，使 /api/ephemeral/usage 与 spec_cu_rates 透明兼容（#739）
+                    accel_v = (ephemeral_meta or {}).get("accel") or h.get("accel")
+                    if not accel_v:
+                        gs_i = ((st_idx or {}).get("info") or {}).get("gpus") or []
+                        if gs_i and isinstance(gs_i[0], dict):
+                            accel_v = gs_i[0].get("name")
+                    cu_v = (ephemeral_meta or {}).get("cu_rate") if (ephemeral_meta and ephemeral_meta.get("cu_rate") is not None) else h.get("cu_rate")
+                    mem_info = ((st_idx or {}).get("info") or {}).get("mem")
+                    mem_gb = mem_info.get("limit") if isinstance(mem_info, dict) else None
+                    enriched_usage = []
+                    for row in usage:
+                        r2 = dict(row)
+                        if accel_v and not r2.get("accel"):
+                            r2["accel"] = accel_v
+                        if cu_v is not None and r2.get("cu_rate") is None:
+                            r2["cu_rate"] = cu_v
+                        if isinstance(mem_gb, (int, float)) and mem_gb > 0 and r2.get("mem_gb") is None:
+                            r2["mem_gb"] = round(float(mem_gb), 2)
+                        enriched_usage.append(r2)
+                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
+                else:
+                    OV._keep_usage(sd, hid, usage, t, gpu_idx)
 
         # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
         prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
@@ -1065,6 +1166,27 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
             prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
         )
 
+    eph_action: str | None = None
+    if is_eph:
+        from . import ephemeral as EP
+        eph_res = EP.sync_agent_state(
+            hid,
+            status=status,
+            meta=ephemeral_meta,
+            client_clock=clock,
+            t=t,
+        )
+        if eph_res:
+            if eph_res.get("wake"):
+                wake_overview = True
+                if eph_res.get("project"):
+                    wake_projects.add(str(eph_res["project"]))
+            if eph_res.get("want_stop") and not eph_res.get("closing"):
+                eph_action = "stop"
+            if eph_res.get("closing"):
+                revoke_token(hid)
+                clear_host(hid)
+
     resp = {
         "ok": True,
         "server_time": round(t, 3),
@@ -1081,6 +1203,8 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
         "need_full_status": need_full_status,
         "need_full_probe": need_full_probe,
     }
+    if eph_action:
+        resp["action"] = eph_action
     return resp, wake_overview, wake_projects
 
 
@@ -1127,6 +1251,11 @@ def poll(hid: str, timeout: float = POLL_MAX_S, *, since_put_sig: str = "",
                 if stop_ev is not None and stop_ev.is_set():
                     return {"ok": True, "commands": [], "has_put": False, "put_sig": ch.put_sig,
                             "server_time": round(time.time(), 3), "shutting_down": True}
+                if ch.stop_requested:
+                    cmds = list(ch.pending)
+                    ch.pending.clear()
+                    return {"ok": True, "commands": cmds, "has_put": bool(ch.put_sig and ch.put_sig != since_put_sig),
+                            "put_sig": ch.put_sig, "server_time": round(time.time(), 3), "action": "stop"}
                 if ch.pending:
                     cmds = list(ch.pending)
                     ch.pending.clear()
@@ -1341,7 +1470,7 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
         payload = {
             "host": hid,
             "deploy": deploy,
-            "standalone": caps.home[0] == "local",
+            "standalone": caps.home[0] != "shared",
             "worker_home": h["worker_home"],
             "python": h.get("python") or "python3",
             "env": env,
@@ -1416,7 +1545,7 @@ def project_init(h: dict, name: str | None, *, proj_rel: str | None = None, proj
     hid = str(h["id"])
     if name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
         return 2, f"项目目录名含非法字符：{name!r}"
-    is_local = CP.host_caps(h).home[0] == "local"
+    is_local = CP.host_caps(h).home[0] != "shared"
     readme_name = "data_root_standalone_readme.md" if is_local else "data_root_readme.md"
     try:
         readme = W.committed(readme_name)

@@ -3510,7 +3510,18 @@ def launch_detached(args: Dict[str, Any]) -> Dict[str, Any]:
     cwd = args.get("cwd") or None
     try:
         os.makedirs(os.path.dirname(log), exist_ok=True)
-        if client:
+        if args.get("zipapp_path"):
+            zpath = os.path.abspath(os.path.expanduser(str(args["zipapp_path"])))
+            if args.get("zipapp_z"):
+                os.makedirs(os.path.dirname(zpath), exist_ok=True)
+                tmp_z = zpath + ".tmp"
+                with open(tmp_z, "wb") as fh:
+                    fh.write(zlib.decompress(base64.b64decode(args["zipapp_z"])))
+                os.replace(tmp_z, zpath)
+            if not os.path.isfile(zpath):
+                return {"error": "远端没有 labmon worker zipapp {}（去掉 --client 让 launch 自带一份）".format(zpath)}
+            argv = [sys.executable, "-u", zpath] + argv
+        elif client:
             client = os.path.abspath(os.path.expanduser(str(client)))
             if args.get("client_z"):
                 os.makedirs(os.path.dirname(client), exist_ok=True)

@@ -548,6 +548,9 @@ def _host_allowed_projects(h: dict) -> set[str] | None:
       - 否则取全部管理员账号与 host_users(h) 授权账号名下项目并集，确保撤权后 worker 立即停放被撤回成员的待跑队列。
     - 其他非独立公共主机（集群机、借用机）：返回 None（不限）。"""
     c = host_caps(h)
+    if c.source == "ephemeral":
+        pid = h.get("project")
+        return {str(pid)} if pid else set()
     if is_personal_host(h):
         owner = host_owner(h)
         if c.source == "member":
@@ -959,8 +962,9 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
         sh.pop("pool", None)
         sh.pop("owner_projects", None)
         hc = host_caps(h, pool_map=pool_map)
-        standalone = hc.home[0] == "local"
+        standalone = hc.home[0] != "shared"
         is_member = hc.source == "member"
+        is_eph = hc.source == "ephemeral"
         if not standalone and not is_member:
             hp = host_pool(h["id"], pool_map)
             if hp:
@@ -1007,9 +1011,16 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             sh["allow_shared_gpu"] = bool(h.get("allow_shared_gpu"))
         if standalone or h.get("mps_vram_gb") is not None:
             sh["mps_vram_gb"] = h.get("mps_vram_gb")
-        # 外租短租主机（配置了 lease_until 的非 SCM 主机）自动下发到期前安全缓冲截止（#421），复用唯一 deadline 准入机制；
+        # 外租短租主机（配置了 lease_until 的非 SCM 主机）与临时 Agent 主机（24h TTL）自动下发到期前安全缓冲截止（#421/#739），复用唯一 deadline 准入机制；
         # 目标主机与看板存在分钟级时钟偏差（_CLOCK）时按整分钟换算到目标主机时钟，避免提前停放或放行跑不完的任务，同时防秒级抖动重写
-        if host_platform(h) != "scm" and h.get("lease_until"):
+        if is_eph:
+            raw_te = h.get("ttl_end")
+            if raw_te is None and h.get("started_at") is not None:
+                raw_te = EP.ttl_end(h.get("started_at"))
+            if isinstance(raw_te, (int, float)) and not isinstance(raw_te, bool):
+                skew = _CLOCK.get(h["id"], 0)
+                sh["lease_deadline"] = round(float(raw_te)) + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
+        elif host_platform(h) != "scm" and h.get("lease_until"):
             dl = lease_deadline(h.get("lease_until"))
             if dl is not None:
                 skew = _CLOCK.get(h["id"], 0)
@@ -1397,7 +1408,8 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         hosts.append(e)
     for p in projects:                                # 看板上的项目都有配色，还没跑过任务的也有（以前灰色，与“labmon 之外”分不开）
         pick_color(colors, p["id"])
-    eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t)     # 在线的是主机；刚结束的只留记录（#677）
+    eph_regs: list[dict] = []
+    eph_hosts, eph_ended = EP.overview_hosts(projects, prog, colors, t, put_fn=put, out_regs=eph_regs)     # 在线的是主机；刚结束的只留记录（#677/#739）
     save_json(sd / "colors.json", colors)
     per_host: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
@@ -1406,7 +1418,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     notice_groups: dict[str, list[str]] = {}
     notices, wake, disk, fleet, fleet_cfg = _notices(hosts, hcfg, t, per_host, groups=notice_groups, per_user=per_user,
                                                      user_groups=user_notice_groups, host_active=host_active)
-    regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg)
+    regs = _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg) + eph_regs
     pm: dict = {}
     try:
         pm = pools()
@@ -1452,19 +1464,24 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         save_json(snap_path, snap)
     if write_html:
         write_page("overview.html", snap, sd / "index.html")
-    # 本轮采完新状态与用量落盘后，若跨主机依赖快照有变化，立即经 link.AgentLink.put 唤醒在线 Agent 拉取（零额外 SSH 连接，#731）
-    if by_other_agent and LS.primary():
+    # 本轮采完新状态与用量落盘后，若跨主机依赖快照有变化，立即经 link.AgentLink.put 唤醒在线 Agent（含临时 Agent）拉取（零额外 SSH 连接，#731/#739）
+    eph_agent_map = {str(h["id"]): h for h in EP.active_agent_hosts(t)}
+    all_agent_post = {**by_other_agent, **eph_agent_map}
+    if all_agent_post and LS.primary():
         all_h_post = user_hosts()
         ret_ids_post = {str(h["id"]) for h in all_h_post if h.get("returned")}
         homes_post = {str(h["id"]): host_caps(h, pool_map=pm).home for h in all_h_post if h.get("id")}
+        for ehid, eh in eph_agent_map.items():
+            homes_post[ehid] = host_caps(eh).home
         board_deps_post = WA.board_deps_snapshot(
             snap, prev_snap=old, prog=prog, t=t, since_t=t - USAGE_KEEP_S,
             returned_ids=ret_ids_post, host_homes=homes_post, host_skews=dict(_CLOCK),
         )
-        for hid, h in by_other_agent.items():
+        for hid, h in all_agent_post.items():
             dp = _deps_board_payload(h, board_deps_post, projects, t, snap)
             if dp is not None and _sig(dp) != _SENT.get((hid, "deps_board.json")):
-                merged_put = dict(h.get("put") or {}, **{"deps_board.json": dp})
+                base_put = h.get("put") if hid in by_other_agent else put(h)
+                merged_put = dict(base_put or {}, **{"deps_board.json": dp})
                 LK.link_for(h).put(merged_put, now=False)
                 _SENT[(hid, "deps_board.json")] = _sig(dp)
     return snap

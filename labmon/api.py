@@ -137,6 +137,13 @@ def _host_state_text(raw: dict, se: dict | None) -> str:
 def _ephemeral_state_text(e: dict) -> str:
     if e.get("want_stop"):
         return "停止中"
+    ec = caps_of_entry(e)
+    if ec.runner == "worker":
+        if not worker_on(e):
+            return "在线 · worker 未运行"
+        st = e.get("status") if isinstance(e.get("status"), dict) else {}
+        if any(isinstance(o, dict) and o.get("kind") == "drain" for o in (st.get("overrides") or ())):
+            return "在线 · 排空中"
     ph = str(e.get("phase") or "").strip().lower()
     if ph == "staging":
         return "在线 · 准备中"
@@ -387,7 +394,7 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
     """普通用户查看具体单机 `labmon worker status <主机>` 的脱敏视图（#444）：
     从全局快照取状态并复用唯一实现 `worker.cli.format_status(..., projects=projects)`。"""
     snap = snap or {}
-    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).source != "ephemeral"), None)
+    e = next((x for x in snap.get("hosts") or [] if str(x.get("id")) == str(hid) and caps_of_entry(x).runner == "worker"), None)
     if e is None:
         return f"worker：暂无快照状态（主机 {hid} 等待看板采集）\n"
     if e.get("error"):
@@ -648,9 +655,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     add_pool = target_pool
                     t_home, t_sa = target_pool.get("worker_home"), False
                 else:
-                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None)
+                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None) or EP.active_agent_host(str(hid))
                     t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
-                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local")
+                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
             QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project)
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
@@ -679,7 +686,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     jobs=rest[1],
                     project=project,
                     home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
-                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] == "local"),
+                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared"),
                     label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
                     is_pool=want_pool,
                     pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),

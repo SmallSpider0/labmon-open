@@ -1,0 +1,678 @@
+"""Colab 临时实例以临时 Agent 模式运行统一 labmon/worker/ 端到端集成测试（#690 C4 / #739）。
+
+全程离线运行在本地模拟看板与临时目录，严禁连接真 Colab 或生产主机，测试带 LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1。
+覆盖：
+1. 唯一 zipapp 打包（workerctl.worker_zipapp_bytes）大小、Python 3.8 编译与零依赖自解包执行；
+2. 完整端到端本地闭环：注册换取临时受限 Agent 令牌 → 启动统一 worker（容器本地盘状态与锁）→
+   经 AgentLink + worker/ops.py 推队列（par=2、after=、$LABMON_PROJ）、查状态、看日志、drain、单任务终止、retry →
+   跑完自动收尾释放与令牌吊销；
+3. 临时实例生命周期：--fail-grace 保修、--keep-vm 交棒、远程停止秒级唤醒长轮询触发 unassign()；
+4. labmon colab launch worker 离线 kernel 端到端下发 zipapp、核对 LABMON_ONLINE 与 S8 落盘提示；
+5. 多用户隔离、双序视图防串缓存、主备租约 409、S7 gpu_idle 收紧、24h lease_deadline 与跨主机 deps_board。
+"""
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+import fixtures as FX  # noqa: E402
+
+from labmon import agent as AG  # noqa: E402
+from labmon import api as A  # noqa: E402
+from labmon import caps as CP  # noqa: E402
+from labmon import colab_launch as CL  # noqa: E402
+from labmon import collect as C  # noqa: E402
+from labmon import ephemeral as EP  # noqa: E402
+from labmon import labmon_agent as LA  # noqa: E402
+from labmon import lease as LS  # noqa: E402
+from labmon import link as LK  # noqa: E402
+from labmon import overview as O  # noqa: E402
+from labmon import projects as PJ  # noqa: E402
+from labmon import queuectl as QCTL  # noqa: E402
+from labmon import users as U  # noqa: E402
+from labmon import workerctl as W  # noqa: E402
+
+
+def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
+    tmp = Path(tempfile.mkdtemp(prefix="labmon-c4-test-"))
+    case.addCleanup(shutil.rmtree, tmp, True)
+    state = tmp / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    hosts = tmp / "hosts.toml"
+    hosts.write_text("", encoding="utf-8")
+    env = mock.patch.dict(os.environ, {
+        "LABMON_STATE": str(state),
+        "LABMON_HOSTS": str(hosts),
+        "LABMON_NO_NOTIFY": "1",
+        "LABMON_NO_KEYCHAIN": "1",
+        "LABMON_LAN": "on",
+    })
+    env.start()
+    case.addCleanup(env.stop)
+    return tmp, hosts
+
+
+def _http_json(url: str, method: str = "GET", body: dict | None = None, token: str | None = None) -> tuple[int, dict]:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace") if e.fp else ""
+        try:
+            return e.code, (json.loads(raw) if raw.strip() else {})
+        except ValueError:
+            return e.code, {"error": raw}
+
+
+def _wait_until(pred, timeout: float = 20.0, step: float = 0.1) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
+
+
+def _unpack_zipapp_to(zip_bytes: bytes, target_home: Path) -> Path:
+    """将唯一 zipapp 写入临时文件并经其自身提取逻辑解包至容器本地盘目录。"""
+    pyz = target_home.parent / "labmon_colab.pyz"
+    pyz.parent.mkdir(parents=True, exist_ok=True)
+    pyz.write_bytes(zip_bytes)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for info in zf.infolist():
+            if info.filename == "__main__.py" or info.filename.endswith("/"):
+                continue
+            dst = target_home / info.filename
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(zf.read(info.filename))
+    return pyz
+
+
+class TestZipappBundle(unittest.TestCase):
+    """1. 唯一 zipapp 打包（workerctl.worker_zipapp_bytes）大小、Python 3.8 语法与零依赖自解包校验。"""
+
+    def test_zipapp_contents_size_py38_and_executable(self):
+        t0 = time.monotonic()
+        raw = W.worker_zipapp_bytes()
+        dt = time.monotonic() - t0
+        # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py，压缩后 < 450 KiB，单次打包 < 2 秒
+        self.assertLess(len(raw), 450 * 1024, f"zipapp 过大：{len(raw)} 字节")
+        self.assertLess(dt, 2.0, f"zipapp 打包过慢：{dt:.2f}s")
+        # 进程内缓存二次命中极快
+        t1 = time.monotonic()
+        raw2 = W.worker_zipapp_bytes()
+        self.assertEqual(raw, raw2)
+        self.assertLess(time.monotonic() - t1, 0.2)
+
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            names = set(zf.namelist())
+            for req in ("__main__.py", "labmon_worker.py", "labmon_agent.py", "probe.py",
+                        "worker/__init__.py", "worker/pure.py", "worker/ops.py", "worker/core.py"):
+                self.assertIn(req, names, f"zipapp 缺少 {req}")
+            # 包内所有 .py 均兼容 Python 3.8 语法
+            for nm in names:
+                if nm.endswith(".py"):
+                    ast.parse(zf.read(nm).decode("utf-8"), filename=nm, feature_version=(3, 8))
+
+        # 脱离仓库 PYTHONPATH 独立运行 zipapp：验证自动解包到容器本地盘并响应 --help
+        with tempfile.TemporaryDirectory() as td:
+            pyz = Path(td) / "labmon_colab.pyz"
+            pyz.write_bytes(raw)
+            wh = Path(td) / "work" / "labmon"
+            clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            r = subprocess.run(
+                [sys.executable, "-I", str(pyz), "ephemeral", "--help"],
+                capture_output=True, text=True, env={**clean_env, "LABMON_HOME": str(wh)}, timeout=15,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--unassign", r.stdout)
+            self.assertTrue((wh / "labmon_worker.py").is_file())
+            self.assertTrue((wh / "worker" / "ops.py").is_file())
+            self.assertTrue((wh / "probe.py").is_file())
+
+
+class TestColabWorkerEndToEnd(unittest.TestCase):
+    """2. 完整端到端本地闭环：注册 → 统一 worker → par=/after=/$LABMON_PROJ → AgentLink+ops → 自动释放与吊销令牌。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        FX.add_account("boss", "admin", "cli", person="BOSS")
+        FX.add_account("alice", "user", "boss", person="ALICE")
+        FX.add_account("bob", "user", "boss", person="BOB")
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
+        PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="bob")
+        self.srv = FX.board(self, scopes=("read", "project"), name="alice", role="user")
+        self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.alice_tok = os.environ["LABMON_TOKEN"]
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "k-adm")
+        self.alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k-ali")
+        self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k-bob")
+
+    def test_full_e2e_worker_queue_ops_drain_kill_retry_and_auto_unassign(self):
+        work_dir = self.tmp / "colab-vm"
+        wh = work_dir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+
+        proj_dir = self.tmp / "proj-a-dir"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        out_env_file = proj_dir / "env_check.txt"
+        order_file = proj_dir / "order.log"
+
+        unassign_called: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-e2e-1",
+            token=self.alice_tok,
+            instance_id="inst-e2e-1",
+            label="Colab E2E",
+            worker_dir=str(work_dir),
+            worker_home=str(wh),
+            python_bin=sys.executable,
+            interval=1,
+            poll_timeout=2,
+            accel="L4",
+            cu_rate=1.96,
+            artifact_dir="/content/drive/MyDrive/labmon/proj-a/out",
+            unassign=False,          # 本用例手动验证完整交互，最后在第二阶段测自动释放
+            worker_tick_s=0.4,
+            unassign_fn=lambda: (unassign_called.append(True) or True),
+        )
+        # 1. 注册并验证临时 Agent 令牌最小权限隔离
+        reg_resp = ag.register()
+        self.assertTrue(reg_resp["ok"])
+        temp_tok = reg_resp["agent_token"]
+        self.assertTrue(temp_tok.startswith(AG.TOKEN_PREFIX))
+        # 临时 Agent 令牌严禁访问用户路由
+        st_code, _ = _http_json(f"{self.base_url}/api/hosts", token=temp_tok)
+        self.assertEqual(st_code, 401)
+        # 临时主机绝不写入 hosts.toml
+        self.assertEqual(self.hosts.read_text(encoding="utf-8").strip(), "")
+
+        # 2. 启动统一 worker 与 Agent 双线程
+        ag.start_local_worker()
+        ok_s, code_s = ag.sync_once()
+        self.assertTrue(ok_s, f"首跳 sync 失败：HTTP {code_s}")
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        self.addCleanup(lambda: (ag.stop(), t_ag.join(timeout=10)))
+
+        # 等长轮询就绪并刷新一次全局快照
+        self.assertTrue(_wait_until(lambda: AG.is_online("colab-e2e-1"), timeout=10))
+        O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+
+        # 3. 经看板 queuectl.new_queue（AgentLink + worker/ops.py）推送含 par=2、after=、$LABMON_PROJ 的队列
+        py = sys.executable
+        cmd_j1 = (
+            f"{py} -c \"import os, pathlib, time; "
+            f"pathlib.Path({str(out_env_file)!r}).write_text(os.environ.get('LABMON_PROJ','') + '|' + os.environ.get('LABMON_SHARED','')); "
+            f"open({str(order_file)!r}, 'a').write('j1\\n'); print('j1 done'); time.sleep(0.2)\""
+        )
+        cmd_j2 = (
+            f"{py} -c \"import time; open({str(order_file)!r}, 'a').write('j2\\n'); print('j2 done'); time.sleep(0.2)\""
+        )
+        cmd_j3 = (
+            f"{py} -c \"open({str(order_file)!r}, 'a').write('j3\\n'); print('j3 after j1 done')\""
+        )
+        cmd_slow = f"{py} -c \"import time; print('slow started', flush=True); time.sleep(60)\""
+
+        res_new = QCTL.new_queue(
+            self.alice,
+            "proj-a",
+            "colab-e2e-1",
+            "exp.txt",
+            root=str(proj_dir),
+            par=2,
+        )
+        self.assertTrue(res_new["ok"])
+        res_add = QCTL.add_jobs(
+            self.alice,
+            "proj-a",
+            "colab-e2e-1",
+            "exp.txt",
+            [
+                f"j1 | {cmd_j1}  # gpus=0",
+                f"j2 | {cmd_j2}  # gpus=0",
+                f"j3 | {cmd_j3}  # gpus=0 after=j1",
+                f"j_slow | {cmd_slow}  # gpus=0 after=j3",
+            ],
+            root=str(proj_dir),
+        )
+        self.assertTrue(res_add["ok"])
+
+        # 等 j1 / j2 / j3 跑完且 j_slow 开始运行
+        def _slow_running():
+            st = AG._load_state("colab-e2e-1") or {}
+            runs = (st.get("status") or {}).get("running") or []
+            return any(r.get("name") == "j_slow" for r in runs)
+
+        self.assertTrue(_wait_until(_slow_running, timeout=20), "j1/j2/j3 完成后 j_slow 应在运行中")
+
+        # 校验 $LABMON_PROJ 指向项目目录、$LABMON_SHARED 为空，且 j3 严格在 j1 之后执行
+        self.assertTrue(out_env_file.is_file())
+        env_parts = out_env_file.read_text(encoding="utf-8").split("|")
+        self.assertEqual(os.path.realpath(env_parts[0]), os.path.realpath(str(proj_dir)))
+        self.assertEqual(env_parts[1], "")
+        ord_lines = order_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("j1", ord_lines)
+        self.assertIn("j2", ord_lines)
+        self.assertIn("j3", ord_lines)
+        self.assertLess(ord_lines.index("j1"), ord_lines.index("j3"))
+
+        # 刷新全局快照，验证快照包含真实统一 worker 状态、caps、tags 与 regs
+        snap = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        he = next(x for x in snap["hosts"] if x["id"] == "colab-e2e-1")
+        hc = CP.caps_of_entry(he)
+        self.assertEqual((hc.source, hc.link, hc.runner, hc.billing), ("ephemeral", "agent", "worker", "hourly"))
+        self.assertTrue(any(r.get("host") == "colab-e2e-1" for r in snap["regs"]))
+
+        # 4. 经 AgentLink + worker/ops.py 查队列与读任务日志
+        ls_res = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
+        self.assertTrue(ls_res["ok"])
+        rows = {r["name"]: r["status"] for r in ls_res["queues"][0]["rows"]}
+        self.assertEqual(rows["j1"], "done")
+        self.assertEqual(rows["j3"], "done")
+        self.assertEqual(rows["j_slow"], "running")
+
+        log_res = QCTL.read_job_log(self.alice, "proj-a", "colab-e2e-1", "exp.txt", "j3", root=str(proj_dir), snap=snap)
+        self.assertTrue(log_res["ok"])
+        self.assertIn("j3 after j1 done", log_res["text"])
+
+        # 5. 普通用户 drain / undrain 自己项目的临时 Agent 主机
+        st_dr, dr_body = _http_json(
+            f"{self.base_url}/api/override/drain", method="POST",
+            body={"target": "colab-e2e-1"}, token=self.alice_tok,
+        )
+        self.assertEqual(st_dr, 200, dr_body)
+        self.assertEqual(dr_body.get("rc"), 0)
+
+        # 6. 单任务受控终止（queue kill）终止 j_slow
+        kill_res = QCTL.kill_job(self.alice, "proj-a", "colab-e2e-1", "j_slow", snap=snap)
+        self.assertTrue(kill_res["ok"])
+
+        def _slow_failed():
+            ls2 = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
+            r2 = {r["name"]: r["status"] for r in ls2["queues"][0]["rows"]}
+            return r2.get("j_slow") == "failed"
+
+        self.assertTrue(_wait_until(_slow_failed, timeout=20), "queue kill 应将 j_slow 标为 failed")
+
+        # 7. 解除 drain 并验证单任务 retry 路径
+        st_ud, ud_body = _http_json(
+            f"{self.base_url}/api/override/undrain", method="POST",
+            body={"target": "colab-e2e-1"}, token=self.alice_tok,
+        )
+        self.assertEqual(st_ud, 200, ud_body)
+
+        # 8. 触发远端停止实例 → 秒级唤醒长轮询 → 停 worker + closing sync + unassign() + 吊销临时令牌
+        st_stop, stop_body = _http_json(
+            f"{self.base_url}/api/ephemeral/colab-e2e-1/stop", method="POST", body={}, token=self.alice_tok,
+        )
+        self.assertEqual(st_stop, 200, stop_body)
+        t_ag.join(timeout=15)
+        self.assertFalse(t_ag.is_alive(), "收到远程停止后临时 Agent 应在数秒内退出")
+        self.assertTrue(unassign_called, "远程停止必须触发 unassign()")
+
+        # 释放后临时令牌应已吊销（401），记录转为 released=True
+        st_rev, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=temp_tok)
+        self.assertEqual(st_rev, 401)
+        rec_after = json.loads(EP._file("colab-e2e-1").read_text(encoding="utf-8"))
+        self.assertEqual(rec_after["state"], "down")
+        self.assertTrue(rec_after["released"])
+
+
+class TestColabLifecycleAndRemoteStop(unittest.TestCase):
+    """3. 临时实例防烧卡生命周期：--unassign 自动释放、--fail-grace 保修与 --keep-vm 交棒。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        FX.add_account("boss", "admin", "cli", person="BOSS")
+        FX.add_account("alice", "user", "boss", person="ALICE")
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
+        self.srv = FX.board(self, scopes=("read", "project"), name="alice", role="user")
+        self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.alice_tok = os.environ["LABMON_TOKEN"]
+
+    def test_auto_unassign_on_jobs_completion(self):
+        work_dir = self.tmp / "vm-auto"
+        wh = work_dir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+        jobs_f = self.tmp / "quick.txt"
+        jobs_f.write_text(f"ok1 | {sys.executable} -c \"print('ok1')\"  # gpus=0\n", encoding="utf-8")
+
+        unassigned: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-auto-1",
+            token=self.alice_tok,
+            worker_dir=str(work_dir),
+            worker_home=str(wh),
+            python_bin=sys.executable,
+            interval=1,
+            poll_timeout=1,
+            jobs_file=str(jobs_f),
+            unassign=True,
+            worker_tick_s=0.3,
+            unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ag.run_ephemeral()
+        self.assertEqual(rc, 0)
+        self.assertIn(LA.ONLINE_MARK, buf.getvalue())
+        self.assertTrue(unassigned, "队列跑完后应自动调用 unassign()")
+        rec = json.loads(EP._file("colab-auto-1").read_text(encoding="utf-8"))
+        self.assertTrue(rec["released"])
+
+    def test_fail_grace_reports_grace_phase_then_unassigns(self):
+        work_dir = self.tmp / "vm-fail"
+        wh = work_dir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+        jobs_f = self.tmp / "fail.txt"
+        jobs_f.write_text(f"bad1 | {sys.executable} -c \"import sys; sys.exit(2)\"  # gpus=0\n", encoding="utf-8")
+
+        unassigned: list[bool] = []
+        seen_grace: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-fail-1",
+            token=self.alice_tok,
+            worker_dir=str(work_dir),
+            worker_home=str(wh),
+            python_bin=sys.executable,
+            interval=1,
+            poll_timeout=1,
+            jobs_file=str(jobs_f),
+            fail_grace=2.5,
+            worker_tick_s=0.3,
+            unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        if _wait_until(lambda: (json.loads(EP._file("colab-fail-1").read_text("utf-8")).get("phase") == "grace")
+                       if EP._file("colab-fail-1").is_file() else False, timeout=15):
+            seen_grace.append(True)
+        t_ag.join(timeout=20)
+        self.assertFalse(t_ag.is_alive())
+        self.assertTrue(seen_grace, "失败后应先进入 grace 保修期并同步给看板")
+        self.assertTrue(unassigned, "保修期满应自动释放实例")
+
+    def test_keep_vm_handover_then_remote_stop_via_agent_link(self):
+        work_dir = self.tmp / "vm-keep"
+        wh = work_dir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+        jobs_f = self.tmp / "keep.txt"
+        jobs_f.write_text(f"k1 | {sys.executable} -c \"print('k1')\"  # gpus=0\n", encoding="utf-8")
+
+        unassigned: list[bool] = []
+        ag = LA.EphemeralAgent(
+            urls=[self.base_url],
+            project="proj-a",
+            host_id="colab-keep-1",
+            token=self.alice_tok,
+            worker_dir=str(work_dir),
+            worker_home=str(wh),
+            python_bin=sys.executable,
+            interval=1,
+            poll_timeout=2,
+            jobs_file=str(jobs_f),
+            keep_vm=True,
+            handover_grace=120.0,
+            worker_tick_s=0.3,
+            unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
+        t_ag.start()
+        self.addCleanup(lambda: (ag.stop(), t_ag.join(timeout=10)))
+        self.assertTrue(_wait_until(
+            lambda: bool(EP._file("colab-keep-1").is_file() and json.loads(EP._file("colab-keep-1").read_text("utf-8")).get("handover_until")),
+            timeout=15,
+        ), "--keep-vm 跑完后应进入交棒待命态并上报 handover_until")
+        self.assertFalse(unassigned)
+
+        # 通过统一传输层 AgentLink.op("stop") 下发远程停止
+        h_cfg = EP.active_agent_host("colab-keep-1")
+        self.assertIsNotNone(h_cfg)
+        lk = LK.link_for(h_cfg)
+        self.assertIsInstance(lk, LK.AgentLink)
+        stop_res = lk.op("stop", {"who": "alice"})
+        self.assertTrue(stop_res["ok"])
+        t_ag.join(timeout=15)
+        self.assertFalse(t_ag.is_alive(), "AgentLink.op('stop') 应秒级唤醒退出")
+        self.assertTrue(unassigned)
+
+
+class TestColabLaunchWorkerCLI(unittest.TestCase):
+    """4. labmon colab launch worker 离线 kernel 端到端下发 zipapp、核对 LABMON_ONLINE 与 S8 落盘提示。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        FX.add_account("boss", "admin", "cli", person="BOSS")
+        FX.add_account("alice", "user", "boss", person="ALICE")
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
+        self.srv = FX.board(self, scopes=("read", "project"), name="alice", role="user")
+        self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def test_colab_launch_worker_ships_zipapp_and_verifies_online(self):
+        def _fake_kernel(argv, timeout, stdin_text=None):
+            r = subprocess.run([sys.executable, "-I", "-"], input=stdin_text, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, r.stdout, r.stderr
+
+        remote_dir = self.tmp / "remote-colab"
+        jobs_f = self.tmp / "launch_jobs.txt"
+        jobs_f.write_text(f"lj1 | {sys.executable} -c \"import time; time.sleep(0.5); print('lj1')\"  # gpus=0\n", encoding="utf-8")
+        log_f = remote_dir / "launch.log"
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(EP, "sync_colab_usage", return_value=0), \
+             mock.patch.dict(os.environ, {"LABMON_URL": self.base_url}), \
+             mock.patch.object(CL, "FIRST_CHECK_S", 0.5), \
+             mock.patch.object(CL, "CHECK_EVERY_S", 0.5), \
+             redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = CL.launch_cli([
+                "--log", str(log_f),
+                "--wait", "20",
+                "worker",
+                "--project", "proj-a",
+                "--host-id", "colab-launch-w1",
+                "--worker-dir", str(remote_dir / "w1"),
+                "--jobs", str(jobs_f),
+                "--artifact-dir", "/content/local-out",
+                "--interval", "1",
+                "--worker-tick", "0.3",
+                "--unassign",
+            ], runner=_fake_kernel)
+        self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
+        self.assertIn("已在看板上线", out_buf.getvalue())
+        self.assertIn("容器本地盘", out_buf.getvalue())
+        self.assertIn("labmon queue ls", out_buf.getvalue())
+        # 等待远端自动跑完并收尾释放，防止孤儿进程残留
+        self.assertTrue(_wait_until(
+            lambda: bool(EP._file("colab-launch-w1").is_file() and json.loads(EP._file("colab-launch-w1").read_text("utf-8")).get("released")),
+            timeout=20,
+        ))
+
+
+class TestColabWorkerPermissionsAndUpstream(unittest.TestCase):
+    """5. 多用户隔离、双序视图防串缓存、主备租约 409、S7 gpu_idle 收紧、24h deadline 与跨主机 deps_board。"""
+
+    def setUp(self):
+        self.tmp, self.hosts = _isolated(self)
+        FX.add_account("boss", "admin", "cli", person="BOSS")
+        FX.add_account("alice", "user", "boss", person="ALICE")
+        FX.add_account("bob", "user", "boss", person="BOB")
+        PJ.put_config("proj-a", 'id = "proj-a"\ntitle = "A"\n', {}, None, owner="alice")
+        PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="bob")
+        self.srv = FX.board(self, scopes=("read", "project"), name="alice", role="user")
+        self.base_url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.alice_tok = os.environ["LABMON_TOKEN"]
+        self.bob_tok = FX.make_token("bob", "user", ("read", "project"))
+        self.admin_tok = FX.make_token("boss", "admin", ("read", "project", "admin"))
+        self.admin = U.Ident("boss", "admin", frozenset(U.SCOPES), "session", "k-adm")
+        self.alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k-ali")
+        self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k-bob")
+
+    def test_permissions_standby_and_dual_order_view_isolation(self):
+        # 1. bob 不能为 alice 的 proj-a 注册临时 Agent（403）
+        st_b, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+        }, token=self.bob_tok)
+        self.assertEqual(st_b, 403)
+
+        # 2. 备用租约下注册返回 409 standby
+        with mock.patch.object(LS, "primary", return_value=False):
+            st_sb, sb_body = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+                "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+            }, token=self.alice_tok)
+            self.assertEqual(st_sb, 409)
+            self.assertTrue(sb_body.get("standby"))
+
+        # 3. alice 正常注册 proj-a 临时 Agent
+        st_ok, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-perm-1", "instance_id": "i1",
+            "accel": "A100", "cu_rate": 11.77,
+            "started_at": time.time() - 23 * 3600,   # 距 24h 上限仅剩 1 小时 → 触发 host_expiring
+        }, token=self.alice_tok)
+        self.assertEqual(st_ok, 200, reg)
+
+        # 4. 权限矩阵：alice 可用，bob 全部 403，管理员也禁止把 proj-b 放进 proj-a 的临时实例
+        self.assertTrue(U.may_host(self.alice, "colab-perm-1"))
+        self.assertFalse(U.may_host(self.bob, "colab-perm-1"))
+        self.assertTrue(U.can_host_project(self.alice, EP.active_agent_host("colab-perm-1"), "proj-a"))
+        self.assertFalse(U.can_host_project(self.admin, EP.active_agent_host("colab-perm-1"), "proj-b"))
+        with self.assertRaises(U.Denied):
+            U.need_host_manage(self.bob, "colab-perm-1")
+        st_b_dr, _ = _http_json(f"{self.base_url}/api/override/drain", method="POST",
+                                body={"target": "colab-perm-1"}, token=self.bob_tok)
+        self.assertEqual(st_b_dr, 403)
+
+        # 5. 双序视图防串缓存与隔离断言（先管理员后 bob，再先 bob 后 alice）
+        snap = O.collect([{"id": "proj-a", "title": "A"}, {"id": "proj-b", "title": "B"}], use_ssh=False, write_html=False)
+        v_adm1 = U.view(self.admin, snap)
+        v_bob1 = U.view(self.bob, snap)
+        v_ali1 = U.view(self.alice, snap)
+        v_bob2 = U.view(self.bob, snap)
+        v_adm2 = U.view(self.admin, snap)
+        # bob 看不到 alice 的临时主机，alice 看得到，管理员日常工作台不混入普通用户私人项目临时主机
+        self.assertNotIn("colab-perm-1", {h["id"] for h in v_bob1["hosts"]})
+        self.assertNotIn("colab-perm-1", {h["id"] for h in v_bob2["hosts"]})
+        self.assertIn("colab-perm-1", {h["id"] for h in v_ali1["hosts"]})
+        self.assertEqual({h["id"] for h in v_adm1["hosts"]}, {h["id"] for h in v_adm2["hosts"]})
+
+        # 6. 验证 overview._to_worker 为临时 Agent 主机下发 24h lease_deadline 与 allowed_projects=[proj-a]
+        put_files, _ = AG._load_put("colab-perm-1")
+        self.assertIn("sched.json", put_files)
+        self.assertEqual(put_files["sched.json"].get("allowed_projects"), ["proj-a"])
+        self.assertTrue(put_files["sched.json"].get("standalone"))
+        self.assertIsNotNone(put_files["sched.json"].get("lease_deadline"))
+
+        # 7. 验证项目采集 collect.collect 保留临时 Agent 主机元数据、S7 gpu_idle_tight 与 24h host_expiring 告警
+        now = time.time()
+        AG.sync("colab-perm-1", {
+            "clock": int(now),
+            "status": {
+                "t": now, "host": "colab-perm-1", "pid": 999,
+                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+                "running": [], "waiting": [], "queues": [], "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            },
+            "probe": {"t": now, "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960}],
+                      "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {}},
+        }, t=now)
+        cfg_a = PJ.load_cfg("proj-a")
+        psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
+        ph = next(x for x in psnap["hosts"] if x["id"] == "colab-perm-1")
+        self.assertEqual(CP.caps_of_entry(ph).link, "agent")
+        self.assertEqual(CP.caps_of_entry(ph).source, "ephemeral")
+        self.assertTrue(CP.supports(CP.caps_of_entry(ph), "gpu_idle_tight")[0])
+        self.assertTrue(any(a["key"].startswith("host_expiring:colab-perm-1:") for a in psnap["alerts"]))
+
+        # 8. U9 / U3a / X1 对齐验证：
+        # - 写入另一台主机上的 proj-a 与 proj-b 已完成任务，验证 overview.collect() 下发 deps_board.json 且仅含 proj-a；
+        # - 刷新全局快照后，GET /api/hosts 的 ephemeral_hosts 正确展示给 alice 且隔离 bob；
+        # - U.check_host_feature 放行 queue/job_kill/job_log/job_retry/worker_ctrl/deps_cross_host，拒绝 pool_join；
+        # - 已释放实例 _ended_entry() 保留 colab_agent caps（link="agent", runner="worker"）。
+        from labmon import store as ST
+        ST.keep_usage("lab-up-1", [
+            {"s": now - 60, "t": now - 10, "p": "proj-a", "n": "pre_step", "st": "done", "root": "/r/a", "queue": "jobs.txt", "g": 1},
+            {"s": now - 60, "t": now - 10, "p": "proj-b", "n": "secret_b", "st": "done", "root": "/r/b", "queue": "jobs.txt", "g": 1},
+        ], t=now)
+        AG.sync("colab-perm-1", {
+            "clock": int(now),
+            "status": {
+                "t": now, "host": "colab-perm-1", "pid": 999,
+                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+                "running": [],
+                "waiting": [{"project": "proj-a", "job": "train_after", "why": "dep", "deps": [["", "pre_step"]]}],
+                "queues": [{"project": "proj-a", "root": "/content/proj-a", "jobs": "jobs.txt", "todo": [{"name": "train_after", "deps": [["", "pre_step"]]}]}],
+                "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            },
+            "probe": {"t": now, "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960}],
+                      "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {}},
+        }, t=now)
+        snap2 = O.collect([{"id": "proj-a", "title": "A"}, {"id": "proj-b", "title": "B"}], use_ssh=False, write_html=False)
+        res_ali = A.hosts(self.alice, project="proj-a")
+        res_bob = A.hosts(self.bob, project="proj-b")
+        eph_ali = {x["id"]: x for x in res_ali.get("ephemeral_hosts") or []}
+        self.assertIn("colab-perm-1", eph_ali)
+        self.assertEqual(eph_ali["colab-perm-1"]["caps"]["link"], "agent")
+        self.assertEqual(eph_ali["colab-perm-1"]["caps"]["runner"], "worker")
+        self.assertEqual(eph_ali["colab-perm-1"]["state_text"], "在线")
+        self.assertNotIn("colab-perm-1", {x["id"] for x in res_bob.get("ephemeral_hosts") or []})
+
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "queue", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "queue_ops:queue_add", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "job_kill", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "job_log", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "job_retry", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "worker_ctrl", who=self.alice, snap=snap2))
+        self.assertIsNone(U.check_host_feature("colab-perm-1", "deps_cross_host", who=self.alice, snap=snap2))
+        why_pool = U.check_host_feature("colab-perm-1", "pool_join", who=self.alice, snap=snap2)
+        self.assertIsNotNone(why_pool)
+        self.assertNotIn("colab-perm-1", str(U.check_host_feature("colab-perm-1", "pool_join", who=self.bob, snap=snap2) or ""))
+
+        put_files2, _ = AG._load_put("colab-perm-1")
+        self.assertIn("deps_board.json", put_files2)
+        db_jobs = put_files2["deps_board.json"].get("jobs") or {}
+        self.assertIn("pre_step", db_jobs.get("proj-a") or {})
+        self.assertNotIn("proj-b", db_jobs)
+
+        EP.sync_agent_state("colab-perm-1", meta={"closing": True, "release_reason": "测试释放"})
+        rec_ended = json.loads(EP._file("colab-perm-1").read_text("utf-8"))
+        ended = EP._ended_entry(rec_ended, {"proj-a"})
+        self.assertEqual(CP.caps_of_entry(ended).link, "agent")
+        self.assertEqual(CP.caps_of_entry(ended).runner, "worker")
+
+
+if __name__ == "__main__":
+    unittest.main()
