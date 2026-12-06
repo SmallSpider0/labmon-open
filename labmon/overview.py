@@ -167,16 +167,7 @@ def _reg_cmd(h: dict) -> str:
             f"echo \"{REG} $id/{SHARED_SUB} ${{f##*/}} $(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\" 2>/dev/null)\"; cat \"$f\"; echo; done; done; ")
 
 
-REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）；池放的另带 pool（_pool_mark，#79）
-
-
-def _pool_mark(reg: dict) -> dict:
-    """共有池落机登记（旧 worker add --pool <池id>，#212）在全局视图里带 pool: "<池id>"（兼容旧 True → "pool"），别的不带这个键：pool._whole_regs 据它认出还没迁的。
-    可删（#671 PR4a，2026-12-05 起不再产生）：2026-12-19 连同 pool._migrate_step 一起删。"""
-    v = reg.get("pool")
-    if isinstance(v, str) and v:
-        return {"pool": v}
-    return {"pool": POOL} if v else {}
+REG_KEYS = ("root", "jobs", "project", "stop", "gpus")     # 登记的全局视图里一条登记带的字段（状态里的 queues 与登记文件共有的）
 
 
 def _parse_regs(text: str, *, strict: bool = False) -> dict:
@@ -204,7 +195,7 @@ def _parse_regs(text: str, *, strict: bool = False) -> dict:
         if strict and not (isinstance(reg, dict) and isinstance(reg.get("project"), str)):
             raise ValueError("登记归属未核实")
         if isinstance(reg, dict):
-            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **_pool_mark(reg), **({"shared": source_of(sh)} if sh else {}),
+            regs.append({**{k: reg.get(k) for k in REG_KEYS}, **({"shared": source_of(sh)} if sh else {}),
                          "added": reg.get("added"), "added_t": int(mt) if mt.isdigit() else None,
                          "key": f[:-5] if f.endswith(".json") else f})
     return out
@@ -224,7 +215,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         if isinstance(raw, dict):
             if isinstance(raw.get("regs"), list):
                 files[hid] = (h["worker_home"], [
-                    {**{k: r.get(k) for k in REG_KEYS}, **_pool_mark(r), "added": r.get("added"),
+                    {**{k: r.get(k) for k in REG_KEYS}, "added": r.get("added"),
                      "added_t": r.get("added_t"), "key": r.get("key")}
                     for r in raw["regs"] if isinstance(r, dict)
                 ])
@@ -245,7 +236,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
         x = {"host": e["id"], "label": e["label"], "state": "active", "returned": None, "home": h["worker_home"], "standalone": standalone,
              "stale": False, "pool": h.get("platform_pool"), "prev": (prev_host or {}).get("id")}
         if "queues" in st:                            # 不在内网时 status 是沿用上一次采到的
-            x.update(t=st.get("t"), queues=[{**{k: q.get(k) for k in REG_KEYS}, **_pool_mark(q), "empty": bool(q.get("empty")),
+            x.update(t=st.get("t"), queues=[{**{k: q.get(k) for k in REG_KEYS}, "empty": bool(q.get("empty")),
                                              "sleeping": bool(q.get("sleeping")), "added_t": q.get("added_t")} for q in st["queues"]],
                      stale=bool(e.get("lan_off")))
         elif e["id"] in files or (home_key(h) in read and got[e["id"]][0] is not None and not st and not e.get("status_error")):
@@ -262,7 +253,7 @@ def _regs(hosts: list[dict], by: dict, got: dict, old: dict, t: float, fleet_cfg
     except ConfigError:
         pm = {}
     p_by_hid = {p["host_id"]: p for p in pm.values()}
-    # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的，迁移窗口里还可能有池待放目录没迁的整条登记；
+    # 算力池（#24、#212、#671）：保留 id pool 与 pool:<id> 下的登记是交给池的清单（state 为 pool）：共享队列里的；
     # 域 domain 下的是同一共享盘上几台一起领的共享清单（#671 B4），同样标 pool，pool_id 是 DOMAIN
     def tag(hid):
         if hid == DOMAIN:
@@ -1203,7 +1194,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
             hp = host_pool(e["id"], pm)
             if hp:
                 e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], use_ssh=use_ssh, pool_map=pm)
+        pool_data = PO.tick(hosts, regs, t, lan_ok=lan["ok"], pool_map=pm)
     except ConfigError as ex:
         msg = f"共有算力池配置错误：{ex}"
         notices.append(msg)

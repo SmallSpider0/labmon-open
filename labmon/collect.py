@@ -53,7 +53,6 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 # 告警给谁看（#142，维护者 11-10 定：很多告警是给实验会话的，不都在看板上显眼列）：
 # user 要用户处理（只有用户能做，或机器出了要人看的事）；agent 只给实验会话（会话自己能处理）；both 两边都要（page 给用户写人话，msg 给会话写操作）
 AUDIENCE = ("user", "agent", "both")
-POOL_MIGRATE_WAIT = "等看板迁进算力池的共享队列"   # 池待放目录里还没迁的整条登记的等待原因（#671 PR4a；可删 2026-12-19，见 _lane）
 REG_GONE_S = 2 * STALE_S      # 登记“暂时看不到”不算没了（#614）：在用主机的登记取自它的 worker 状态，比共享盘上的登记文件最多晚 STALE_S，全局快照再晚至多一轮
 REG_KEEP_S = 24 * 3600        # 登记没了（worker rm、快照里这轮没有）的车道再按上次见到的主机留这么久（有活跃队列进程或在跑任务的防闪丢，monitor.toml 写的到期回原主机；无活跃进程与在跑任务的已摘登记（不见满 REG_GONE_S）收起并淘汰，#164、#431、#463）
 
@@ -82,7 +81,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     id 是「目录末级名/清单」（撞了接目录的短哈希），排在 monitor.toml 的后面，按看板第一次见到的先后（同时见到的按清单路径）编号。
     同一清单登记在两台（#88）取在用的、再取登记晚的；主机清单里没有的主机（unlisted）、这轮没读到的（queues 为 None）不算。
     登记没了的再按上次见到的主机留 REG_KEEP_S，之后 monitor.toml 写了的回到它写的主机，没写的收起。
-    登记“暂时看不到”不算没了（reg_live 仍为真，#614）：清单在搬（worker add 换主机、pool-migrate 整条迁共享），目的地 worker 的状态还没跟上时
+    登记“暂时看不到”不算没了（reg_live 仍为真，#614）：清单在搬（worker add 换主机或交给共享清单入口），目的地 worker 的状态还没跟上时
     regs 里哪儿都没有它：上次见到不满 REG_GONE_S，或同一共享域（config.home_key，独立主机各自一个）里有 worker 慢的主机（slow：工作台快照 worker_slow，它的登记取自旧状态）。
     通配符队列不动：登记过的清单进探针的 explicit_jobs，自动发现跳过它们。
     同一清单两台都登记时比的登记时刻各是那台容器的时钟（状态里的 added_t、登记文件的 added），差几分钟，只在两份登记相隔较久时分得准。
@@ -1234,9 +1233,6 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             j["plan"] = sv["plans"].get(j["id"]) if j["status"] in ("running", "queued") and not j.get("verify") else None
             if j["status"] == "running" and PO.frozen_claim(j.get("where"), work.setdefault("claims", PO.claim_view())):
                 j["frozen"] = True                    # 认领它的主机失联满 10 分钟、看板没说归还：所有权冻结，别的主机不动它（与 queue retry --force 同一门槛）
-    elif hcfg[q["host"]].get("pool"):                # 池待放目录里还没迁成共享的整条登记（#671 PR4a）：没有 worker 放它，等看板 pool._migrate_step 迁；不报队列进程不在
-        # 可删（2026-12-05 起不再产生，部署后看板一轮迁完）：2026-12-19 连同 pool._migrate_step 一起删
-        lane.update(pool=True, managed=True, alive=False, waiting=None if lane.get("paused") else POOL_MIGRATE_WAIT)
     if lane.get("held") and not lane.get("paused") and not any(j["status"] == "running" for j in jobs):
         lane["paused"] = lane["waiting"]          # 被临时指令挡住（drain、本项目暂停、续租截止、约定归还）：按暂停算，不报空转（约定归还挡住的另报 borrow_cut）
     if not lane.get("paused") and not returned:

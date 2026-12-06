@@ -1010,10 +1010,6 @@ class ViewTest(UsersBase):
                         {"kind": "focus", "target": "secret-proj", "by": "boss"},
                         {"kind": "guest", "target": "my-proj,secret-proj", "by": "boss"},
                     ],
-                    "pool_heads": {
-                        "pool|/data/amy/my-proj|jobs/a.txt": {"project": "my-proj"},
-                        "pool|/data/bob/secret-proj|jobs/b.txt": {"project": "secret-proj"},
-                    },
                     "local": {"t": T0, "jobs": [
                         {"project": "my-proj", "job": "my_wait", "files": ["/tmp/my.bin"], "bytes": 100, "heal": True},
                         {"project": "secret-proj", "job": "secret_wait_job", "files": ["/tmp/secret_weights.pt"], "bytes": 999, "heal": False},
@@ -1115,7 +1111,7 @@ class ViewTest(UsersBase):
         self.assertEqual(st["plan"]["lanes"][0]["jobs"][0]["after"], [[None, "他人任务"], ["my-proj", "my_run"]])
         self.assertEqual([x["project"] for x in st["voided"]], ["my-proj"])
         self.assertEqual([x["jobs"] for x in st["shared_lists"]], ["jobs/s.txt"])
-        for internal_key in ("dep_miss", "offers", "reg_idle", "pool_heads"):
+        for internal_key in ("dep_miss", "offers", "reg_idle"):
             self.assertNotIn(internal_key, st, internal_key)
         self.assertEqual([o["project"] for o in st["throttle"]["over"]], ["my-proj"])
         self.assertEqual([(o["kind"], o.get("target")) for o in st["overrides"]],
@@ -1688,7 +1684,6 @@ class AdminIsolation479Test(UsersBase):
                     "running": [{"project": "my-proj", "name": "run_now", "gpus": ["G0"]}],
                     "queues": [{"project": "my-proj", "root": "/r", "jobs": "j.txt", "dur": dict(raw_dur)}],
                     "offers": [{"project": "my-proj"}],
-                    "pool_heads": {"pool|/r|j.txt": {"project": "my-proj"}},
                     "shared_room": {"cards": [[0, int(T0), 40960, 0]], "jobs": [[int(T0) + 60, None, "secret-tag"]], "tags": {"secret-tag": 1}},
                     "reg_idle": {"k": {"since": int(T0)}},
                     "dep_miss": [["my-proj", "d1", int(T0)]],
@@ -1701,7 +1696,7 @@ class AdminIsolation479Test(UsersBase):
         self.assertEqual(len(h["done"]), 20)
         self.assertEqual([r["name"] for r in h["done"]], [f"j{i}" for i in range(5, 25)])
         self.assertEqual(h["status"]["queues"][0]["dur"], {"run_now": 12.5})
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
+        for k in ("offers", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, h["status"])
         # 原始快照未被原地修改
         self.assertEqual(len(snap["hosts"][0]["done"]), 35)
@@ -1710,7 +1705,7 @@ class AdminIsolation479Test(UsersBase):
         # 管理员视图同样剔除 notice_groups 与后端内部字段
         v_adm = U.view(boss, snap)
         self.assertNotIn("notice_groups", v_adm)
-        for k in ("offers", "pool_heads", "reg_idle", "dep_miss", "shared_room"):
+        for k in ("offers", "reg_idle", "dep_miss", "shared_room"):
             self.assertNotIn(k, v_adm["hosts"][0]["status"])
 
     def test_admin_pool_vis_550_no_cross_contamination_and_immutable_snap(self):

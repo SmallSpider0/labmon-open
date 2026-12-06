@@ -2,7 +2,7 @@
 - 旧借用推广型算力池字段（lend / lend_hours / borrow_pool）与旧路由彻底移除；
 - `[pools.<id>]` 多池配置强校验（非法 id、重名、非 share_host、独立机、借用机、跨 worker_home、单机双池互斥、默认池解析、exclusive 缺省 true）；
 - 权限与隐私隔离（池成员 / 通配 * / 非成员 / 管理员、pool.summary 脱敏、kind=pool 归 sched 分类且按本人项目过滤、exclusive=true 拦截直投单台）；
-- 池只用共享队列（#671 PR4a）：pool.tick 不落机不搬，只把还没迁的整条登记一次迁成共享（主租约与内网、冷却、只写类别）、出池卡共享队列统计；
+- 池只用共享队列（#671 PR4a）：pool.tick 不落机不搬，只记失联、出池卡共享队列统计；
 - 多池共存、worker status/fit --list/add/rm 路由、借来主机认领与失联跟踪。
 不连服务器：ssh 打桩，主机清单与状态目录都在临时目录。
 
@@ -31,6 +31,7 @@ from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
+from labmon.state import load_json  # noqa: E402
 
 HOSTS = """[[hosts]]
 id = "here"
@@ -279,24 +280,23 @@ members = ["bob"]
         self.assertEqual(CF.resolve_pool("pool")["id"], "pool")
         self.assertEqual(CF.resolve_pool("pool")["host_id"], "pool")
 
-    def test_shared_key_ignored_and_agent_host_rejected(self):
-        # #671 PR4a：池只用共享队列。旧的 [pools.<id>] shared 读到忽略（可删，2026-12-31），结果里不再有这个键；
+    def test_shared_key_rejected_and_agent_host_rejected(self):
+        # #671 PR4a：池只用共享队列。旧的 [pools.<id>] shared 开关 #671 PR4b 起按“不认识”报错；
         # 池里有出站 Agent 主机一律报错（不再只在开共享时拒），原因与池编辑页候选主机的说法同一句
         base = '[pools.a100]\nhosts = ["h1", "h2"]\nmembers = ["alice"]\n'
-        for extra in ("", "shared = false\n", "shared = true\n", "shared = 1\n"):
+        self.write_shared(base)
+        self.assertNotIn("shared", CF.pools()["a100"])
+        for extra in ("shared = false\n", "shared = true\n"):
             self.write_shared(base + extra)
-            self.assertNotIn("shared", CF.pools()["a100"])
+            with self.assertRaises(CF.ConfigError) as e:
+                CF.pools()
+            self.assertIn("不认识 shared", str(e.exception))
         ag = '[[hosts]]\nid = "ag1"\ntransport = "agent"\nstandalone = false\nworker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nshare_host = true\n\n'
         self.write_shared(ag + '[pools.a100]\nhosts = ["h1", "ag1"]\nmembers = ["alice"]\n')
         with self.assertRaises(CF.ConfigError) as e:
             CF.pools()
         self.assertIn("ag1", str(e.exception))
         self.assertIn(CF.POOL_AGENT_WHY, str(e.exception))
-        # 保存池时去掉旧的 shared 行
-        self.write_shared(base + "shared = true\n")
-        with mock.patch.object(LS, "need", lambda *a, **k: None):
-            CF.save_pool("a100", hosts=["h1", "h2"], members=["alice"], by="boss")
-        self.assertNotIn("shared", (self.d / "hosts.toml").read_text())
 
     def test_validation_rejects_bad_configs(self):
         cases = [
@@ -445,18 +445,17 @@ members = ["alice"]
             "pools": [{"id": "a100", "host_id": "pool:a100", "label": "A100 共有池", "exclusive": True,
                        "members": ["alice"], "hosts": [{"id": "h1", "online": True}], "online": 1, "total": 2,
                        "gpus": 2, "free_gpus": 1, "running": 1, "queued": 0,
-                       "queue": {"lists": 2, "claims": {"h1": 1}, "backlog": 3}, "migrate": {"left": 1, "why": None}}],
+                       "queue": {"lists": 2, "claims": {"h1": 1}, "backlog": 3}}],
         }
         # #550：管理员保留完整池管理（含 members）；#671 PR4a：池卡只有共享队列统计（不带清单路径与项目），成员与管理员看到一样的数
         adm = P.summary(snap_pool, who("boss", "admin"))
         self.assertEqual(adm["pools"][0]["members"], ["alice"])
         self.assertEqual(adm["pools"][0]["queue"]["backlog"], 3)
         self.assertNotIn("lists", adm)
-        # 池成员 alice：看不到 members，共享队列统计与待迁条数照看
+        # 池成员 alice：看不到 members，共享队列统计照看
         mem = P.summary(snap_pool, who("alice"))
         self.assertNotIn("members", mem["pools"][0])
         self.assertEqual(mem["pools"][0]["queue"], {"lists": 2, "claims": {"h1": 1}, "backlog": 3})
-        self.assertEqual(mem["pools"][0]["migrate"]["left"], 1)
         self.assertNotIn("/data/lab", json.dumps(mem, ensure_ascii=False))
         # 非池成员 bob：返回 None
         self.assertIsNone(P.summary(snap_pool, who("bob")))
@@ -512,42 +511,17 @@ members = ["alice", "bob"]
         self.t = 1_700_000_000.0
         self.sw = {"owner": {"pa": "k-alice", "pb": "k-bob"}, "weight": {}, "focus": {}, "pause": {}}
 
-    def test_tick_migrates_whole_regs_only(self):
-        # #671 PR4a：池只用共享队列。tick 不落机、不搬；还没迁的整条登记（池待放目录里的、各台目录下带 pool 的）经 migrate_fn 一次迁成共享，
-        # 只有共享登记时不调；备用节点或不在内网不调、池卡写原因；冷却内不重调；迁动了告诉清单的项目会话；先不迁的只写类别不写原文
+    def test_tick_only_counts_shared_regs(self):
+        # #671：池只用共享队列。tick 不落机、不搬、不迁；池卡只统计共享登记，旧的整条登记不算，也不出 migrate；状态只存失联
         hosts = [make_host_entry(h, gpus=2, busy_gpus=0, t=self.t) for h in ("h1", "h2", "h3")]
-        shared = {"host": "pool:a100", "state": "pool", "queues": [
-            {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"}]}
-        calls, tells = [], []
-
-        def mig(res):
-            return lambda pcfg: calls.append(pcfg["id"]) or res
-
-        def run(regs, t, fn, primary=True, lan_ok=True):
-            with mock.patch.object(LS, "primary", return_value=primary), mock.patch.object(P, "tell", side_effect=lambda *a: tells.append(a)):
-                return P.tick(hosts, regs, t, lan_ok=lan_ok, migrate_fn=fn)["pools"][0]
-        pc = run([shared], self.t, mig(None))
-        self.assertEqual(calls, [])
-        self.assertNotIn("migrate", pc)
+        regs = [{"host": "pool:a100", "state": "pool", "queues": [
+                    {"root": "/data/lab/pa", "jobs": "jobs/s.txt", "project": "pa", "shared": "a100"},
+                    {"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb"}]}]
+        with mock.patch.object(LS, "primary", return_value=True):
+            pc = P.tick(hosts, regs, self.t)["pools"][0]
         self.assertEqual(pc["queue"]["lists"], 1)
-        whole = [shared, {"host": "pool:a100", "state": "pool", "queues": [{"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb"}]},
-                 {"host": "h1", "state": "active", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/p.txt", "project": "pa", "pool": "a100"},
-                                                               {"root": "/data/lab/pa", "jobs": "jobs/own.txt", "project": "pa"}]}]
-        pc = run(whole, self.t, mig(None), primary=False)
-        self.assertEqual(calls, [])
-        self.assertEqual(pc["migrate"], {"left": 2, "why": "备用节点或不在内网，不做迁移"})
-        res = {"ok": True, "moved": [{"root": "/data/lab/pa", "jobs": "jobs/p.txt", "project": "pa"}],
-               "skipped": [{"root": "/data/lab/pb", "jobs": "jobs/w.txt", "project": "pb", "kind": "host", "why": "主机 h9 /secret/path 还没升级"}]}
-        pc = run(whole, self.t, mig(res))
-        self.assertEqual(calls, ["a100"])
-        self.assertEqual(pc["migrate"]["left"], 1)
-        self.assertIn(P.MIGRATE_SKIP_TEXT["host"], pc["migrate"]["why"])
-        self.assertNotIn("/secret/path", json.dumps(pc, ensure_ascii=False))
-        self.assertEqual([(x[0], x[1]) for x in tells], [("pa", "pool")])
-        run(whole, self.t + P.MIGRATE_COOL_S - 1, mig(res))                       # 冷却内不重调
-        self.assertEqual(calls, ["a100"])
-        run(whole, self.t + P.MIGRATE_COOL_S, mig(res))
-        self.assertEqual(calls, ["a100", "a100"])
+        self.assertNotIn("migrate", pc)
+        self.assertEqual(set(load_json(P.state_file(), {})), {"t", "down_state"})
 
     def test_api_fit_fallback_and_reg_move_pool_alias(self):
         """Codex P2：① worker fit pool:<id> --list 首台不可达时自动回退下一台可用池主机；② reg_move('pool', ...) 规范化为实际池入口 pool:a100。"""
@@ -594,7 +568,6 @@ members = ["alice"]
             return (raw, None)
 
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", return_value={"moved": [], "skipped": []}), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -603,7 +576,6 @@ members = ["alice"]
             pool_reg = next((r for r in snap1["regs"] if r["host"] == "pool:a100"), None)
             self.assertIsNotNone(pool_reg, snap1["regs"])
             self.assertEqual(len(pool_reg["queues"]), 1)
-            self.assertEqual(snap1["pool"]["pools"][0]["migrate"]["left"], 1)     # 池待放目录里的旧整条登记：等迁成共享
             # 第二轮：old_hosts 已知 h1 失败，直接选 h2 读 regs，不再补采
             calls.clear()
             snap2 = OV.collect(use_ssh=True)
@@ -633,7 +605,6 @@ members = ["alice"]
             return (raw, None)
 
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -657,7 +628,6 @@ members = ["alice"]
 label = "双机池"
 hosts = ["h1", "h2"]
 members = ["alice"]
-shared = true
 """) + """
 [fleet]
 interval = 600
@@ -695,8 +665,7 @@ borrow_for = ["pa", "pc"]
 
         def collect():
             with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                    mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
-                    mock.patch.object(LS, "decide", return_value="primary"), \
+                        mock.patch.object(LS, "decide", return_value="primary"), \
                     mock.patch.object(LS, "primary", return_value=True), \
                     mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
                 return OV.collect(use_ssh=True)
@@ -750,7 +719,6 @@ members = ["alice", "bob"]
                                                   reg_part if h.get("regs") is not None else "", ""])
             return (raw, None)
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -810,7 +778,6 @@ members = ["alice", "bob"]
                                                   reg_part if h.get("regs") is not None else "", ""])
             return (raw, None)
         with mock.patch.object(OV, "fetch", side_effect=fake_fetch), \
-                mock.patch.object(P, "_default_migrate", side_effect=AssertionError("共享登记不迁")), \
                 mock.patch.object(LS, "decide", return_value="primary"), \
                 mock.patch.object(LS, "primary", return_value=True), \
                 mock.patch.object(OV.L, "gather", side_effect=lambda items, fn, *a: ({"ok": True, "since": None}, {k: fn(v) for k, v in items.items()})):
@@ -1052,16 +1019,15 @@ pool = "P"
         self.assertEqual((self.d / "hosts.toml").read_text(), before)
 
     def test_remove_pool_guards_active_lists(self):
-        """共享队列里还有清单（含还没迁的整条登记）时默认阻止删除并提示条数，force=True 可强制删除。"""
+        """共享队列里还有清单时默认阻止删除并提示条数（旧的整条登记不算），force=True 可强制删除。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1", "h2"], members=["alice"], create=True, by="boss")
         snap = {
             "regs": [
                 {"host": "pool:a100", "state": "pool", "queues": [
                     {"root": "/data/lab/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"},
                     {"root": "/data/lab/pa", "jobs": "jobs/q0.txt", "project": "pa", "shared": "a100", "empty": True},
-                ]},
-                {"host": "h2", "state": "active", "queues": [
-                    {"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa", "pool": "a100"},
+                    {"root": "/data/lab/pa", "jobs": "jobs/q3.txt", "project": "pa", "shared": "a100"},
+                    {"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa"},
                 ]},
             ],
         }
@@ -1533,16 +1499,13 @@ pool = "P"
                 self.assertIn("平台操作", str(cm_pbusy.exception))
 
     def test_save_pool_blocks_domain_switch_with_active_lists(self):
-        """Codex P2-1：池的共享队列里还有清单（或还没迁的整条登记）时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
+        """Codex P2-1：池的共享队列里还有清单时，拒绝编辑切换到另一 worker_home 共享域；清单清空后才允许切换。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
         before = (self.d / "hosts.toml").read_text()
         snap_shared = {
             "regs": [{"host": "pool:a100", "state": "pool", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"}]}],
         }
-        snap_whole = {
-            "regs": [{"host": "h1", "state": "active", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/q2.txt", "project": "pa", "pool": "a100"}]}],
-        }
-        for label, sn in (("共享", snap_shared), ("没迁的整条", snap_whole)):
+        for label, sn in (("共享", snap_shared),):
             with self.assertRaises(CF.ConfigError, msg=label) as e:
                 CF.save_pool("a100", label="A100 池", hosts=["h3"], members=["alice"], create=False, by="boss", snap=sn)
             self.assertIn("共享域", str(e.exception))
@@ -1553,8 +1516,8 @@ pool = "P"
         self.assertTrue(res["changed"])
         self.assertEqual(res["pool"]["worker_home"], "/data/other/labmon")
 
-    def test_pool_activity_counts_shared_and_unmigrated(self):
-        """池还没跑完的清单（#671 PR4a）：共享队列里没空、没休眠的，加上还没迁的整条登记；空的、休眠的、别的池的不算，不阻断删池或切域。"""
+    def test_pool_activity_counts_shared_only(self):
+        """池还没跑完的清单（#671 PR4a）：共享队列里没空、没休眠的；空的、休眠的、别的池的、旧的整条登记不算，不阻断删池或切域。"""
         CF.save_pool("a100", label="A100 池", hosts=["h1"], members=["alice"], create=True, by="boss")
         snap_done = {"regs": [
             {"host": "pool:a100", "state": "pool", "home": "/data/lab/labmon", "queues": [
@@ -1569,7 +1532,7 @@ pool = "P"
         snap_live = {"regs": snap_done["regs"] + [
             {"host": "pool:a100", "state": "pool", "queues": [{"root": "/data/other/pa", "jobs": "jobs/new.txt", "project": "pa", "shared": "a100"},
                                                               {"root": "/data/other/pa", "jobs": "jobs/old.txt", "project": "pa"}]}]}
-        self.assertEqual(P.pool_activity("a100", snap=snap_live), {"lists": 2})
+        self.assertEqual(P.pool_activity("a100", snap=snap_live), {"lists": 1})
         msg = CF.remove_pool("a100", force=False, by="boss", snap=snap_done)
         self.assertIn("已删除", msg)
 
@@ -1589,7 +1552,7 @@ pool = "P"
             "pool": {"lists": {"a100|/data/other/pa|jobs/q1.txt": {"pool": "a100", "root": "/data/other/pa", "jobs": "jobs/q1.txt", "done": False}}},
             "regs": [
                 {"host": "pool:a100", "state": "pool", "home": "/data/other/labmon", "queues": [
-                    {"root": "/data/other/pa", "jobs": "jobs/q1.txt", "project": "pa"},
+                    {"root": "/data/other/pa", "jobs": "jobs/q1.txt", "project": "pa", "shared": "a100"},
                 ]},
             ],
         }
@@ -1768,7 +1731,7 @@ class PoolMemberWeightsTest(Base):
                              "running": [], "external": [], "gpu_procs": [], "waiting": [], "overrides": []}}]
         regs = [{"host": "pool:a100", "queues": [{"root": "/data/pa", "jobs": "q.txt", "project": "pa", "shared": "a100"}]}]
         with mock.patch.object(P.LS, "primary", return_value=True):
-            res = P.tick(hosts, regs, t, lan_ok=True, use_ssh=True, migrate_fn=lambda pcfg: self.fail("共享登记不迁"))
+            res = P.tick(hosts, regs, t, lan_ok=True)
         self.assertEqual(res["pools"][0]["member_weights"], {"alice": 2})
         self.assertEqual([(r["user"], r["weight"]) for r in res["pools"][0]["shares"]], [("alice", 2), ("bob", 1)])
         # 3. 恢复均分后，_to_worker 不再下发 person_weight

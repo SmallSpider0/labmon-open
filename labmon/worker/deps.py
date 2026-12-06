@@ -119,7 +119,7 @@ class DepsMixin:
             ms = ms or set()
             # 待核验的行（#581）：依赖照样按还会跑认，但项目方重试之前不会开跑，推演不排它（rows_left 的 skip_verify）；另列出来
             verify = [n for n, _ in left if n + _P.VERIFY_EXT in ms]
-            ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {}, **({"pool": q["pool"]} if q.get("pool") else {}),
+            ln = {"project": q["project"], "root": q["root"], "queue": q["jobs"], "jobs": list(cur), "deps": {}, "gang": {},
                   **({"shared": q["shared"]} if q.get("shared") else {}), **({"frozen": frozen} if frozen else {}), **({"verify": verify} if verify else {}),
                   **({"par": q["par"]} if (q.get("par") or 1) > 1 else {}),
                   "held": "paused" if "paused" in ms else (self.override_hit({"project": q["project"]}, ("pause",))

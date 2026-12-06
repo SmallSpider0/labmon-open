@@ -1251,9 +1251,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-# 可删（#671 PR4a，2026-12-31 后可删）：shared 是池只用共享队列以前的整条/共享开关，已不起作用；这一版照旧认得、不报“不认识”，
-# 页面保存这个池时去掉这一行（save_pool）。到期后从 POOL_KEYS 删掉，还写着的按“不认识”报错。
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "shared")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
 POOL_AGENT_WHY = "出站 Agent 主机不在共享盘上逐行认领，不能入池（按独立主机使用）"   # 池只用共享队列（#671 PR4a）：config.pools 报错与池编辑页候选主机共用
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
@@ -1361,7 +1359,6 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         kv["user_root_prefix"] = norm_urp
     if norm_mw is not _UNSET:
         kv["member_weights"] = norm_mw
-    kv["shared"] = None                          # 可删（#671 PR4a，同 POOL_KEYS 的 shared）：已不起作用的旧开关，保存时去掉这一行
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
@@ -1414,7 +1411,7 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
 @_hosts_edit
 def remove_pool(pid: str, *, force: bool = False, by: str = "看板", snap: dict | None = None) -> str:
     """管理员删除共有型算力池 [pools.<id>]（#240，唯一落盘入口）：
-    默认拦截共享队列里还有清单（含还没迁的整条清单）的算力池；force=True 时移除段落（不中断已在主机上运行的任务）。"""
+    默认拦截共享队列里还有清单的算力池；force=True 时移除段落（不中断已在主机上运行的任务）。"""
     from .pool import pool_activity
     pid = str(pid or "").strip()
     if not pid:

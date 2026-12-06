@@ -447,11 +447,8 @@ function topline() {
   const al = forUser(D.alerts);
   const age = Date.now() / 1000 - NOW, stale = age > (D.thresholds?.stale_s ?? 420);   // 与 labmon wait 的 collector_stale 同一门槛（config.stale_limit，缺省配置是 7 分钟）
   const shl = D.lanes.filter(l => l.shared && l.unfinished);
-  // 池里还没迁成共享的整条清单（collect 的 POOL_MIGRATE_WAIT，#671 PR4a）：顶栏写一句等迁移，不画进时间线。
-  // 可删（2026-12-05 起不再产生，部署后看板一轮迁完）：2026-12-19 连同 pool._migrate_step 一起删
-  const mgl = D.lanes.filter(l => l.pool && !l.shared && l.unfinished);
   // 已关闭的临时实例不列（#674）：开不回来，历史任务在时间线上按规格归组；意外离线的另有告警
-  const visibleHosts = D.hosts.filter(h => !ephemeralClosed(h) && (!h.returned || retShown(h)) && (!h.pool || shl.some(l => l.host === h.id) || mgl.some(l => l.host === h.id) || !h.ok));
+  const visibleHosts = D.hosts.filter(h => !ephemeralClosed(h) && (!h.returned || retShown(h)) && (!h.pool || shl.some(l => l.host === h.id) || !h.ok));
   // 同池且正常在线、无借用、无严重 CPU 限流告警、在可用算力范围内的主机 >= 2 台时聚合为紧凑药丸，异常/离线/借用/范围外/已归还主机单独前置（#259、#417、#473）
   const isPoolNorm = h => !h.pool && !h.returned && !h.ephemeral && !h.out_of_scope && h.ok && !h.stale && !h.borrow && !!h.pool_label && !cpuView(h).alert;
   const poolNorm = new Map();
@@ -463,11 +460,10 @@ function topline() {
   const aggPools = new Set([...poolNorm.entries()].filter(([, a]) => a.length >= 2).map(([k]) => k));
   const renderHost = h => {
     if (h.pool) {
-      const sh = shl.filter(l => l.host === h.id), mg = mgl.filter(l => l.host === h.id);
-      const bad = h.ok ? "" : "\n" + (h.error || "这一轮没读到池里的清单"), name = esc(h.label || "算力池"), sty = h.ok ? "" : ` style="color:var(--bad)"`;
-      const shTxt = `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip("算力池共享清单：池内各台逐行认领，par 是全池合计同时跑几行\n" + sh.map(l => `${laneName(l, D.hosts)}：全池同时最多 ${l.par || 1} 行`).join("\n") + bad)}>${name}共享清单 ${sh.length} 条</span>`;
-      const mgTxt = mg.length ? `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip("算力池只用共享队列了：这几条整条交给池的清单等看板迁进共享队列，迁完由池内各台逐行认领\n" + mg.map(l => `${laneName(l, D.hosts)}：${laneState(l)}`).join("\n") + bad)}>${name}还有 ${mg.length} 条清单等迁进共享队列</span>` : "";
-      return [sh.length || !mg.length ? shTxt : "", mgTxt].filter(Boolean).join(" ");
+      const sh = shl.filter(l => l.host === h.id), dom = h.id === DOMAIN_ID;   // 域（#671 B4）：同一共享盘上项目可用的几台一起领
+      const bad = h.ok ? "" : "\n" + (h.error || "这一轮没读到池里的清单"), sty = h.ok ? "" : ` style="color:var(--bad)"`;
+      const what = dom ? "同盘共享清单：项目可用算力里同一共享盘上的几台逐行认领，par 是各台合计同时跑几行" : "算力池共享清单：池内各台逐行认领，par 是全池合计同时跑几行";
+      return `<span class="nw ${h.ok ? "mut" : ""}"${sty} ${tip(what + "\n" + sh.map(l => `${laneName(l, D.hosts)}：合计同时最多 ${l.par || 1} 行`).join("\n") + bad)}>${dom ? "同盘" : esc(h.label || "算力池")}共享清单 ${sh.length} 条</span>`;
     }
     const shortName = hostShort(h, {top: true}), fullLine = h.label && h.label !== shortName ? h.label + "\n" : "";
     if (h.returned) return `<span class="nw mut" ${tip(`${fullLine}已归还（${ts(h.returned)}），不再连接；还有任务没跑完`)}><span class="cdot" style="background:var(--faint)"></span> ${esc(shortName)} · 已归还</span>`;

@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import json
 import posixpath
 import time
 from pathlib import Path
@@ -19,9 +18,7 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import users as U
-from . import workerctl as W
 from .records import tell
-from .service import log
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
 from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, pool_host_id, same_list
@@ -302,83 +299,6 @@ def _free_gpu_count(st: dict) -> int:
     return sum(1 for g in gs if g.get("uuid") not in busy)
 
 
-# ---------- 整条清单一次迁成共享队列（#671 PR4a） ----------
-# 可删（#671 PR4a 一次性迁移，2026-12-05 引入）：池只用共享队列以后不会再有整条登记（worker add 池直接写进 shared/，--pool 已删），
-# 部署后看板第一轮就把旧的整条登记迁完；确认各池卡上不再写“还有整条清单没迁”、迁移前开跑的行都收尾后（2026-12-19）连同 worker 的 pool-migrate 一起删。
-MIGRATE_COOL_S = 5 * 60          # 调过 pool-migrate 还有没迁的，至少隔这么久再调一次（不连刷 ssh）
-
-MIGRATE_SKIP_TEXT = {            # pool-migrate 先不搬的几类（skipped[].kind）→ 池卡上的说法（池卡对池成员可见，不写原因原文）
-    "reg": "登记读不了",
-    "state": "清单的状态目录读不了",
-    "host": "有在跑行的主机还不能按共享规矩收尾（worker 没升级，或不领这个池的这个项目）",
-    "dup": "共享目录已有同名登记",
-}
-
-
-def _whole_regs(pid: str, phid: str, regs: list[dict]) -> list[dict]:
-    """还没迁的整条登记：池待放目录（hosts/<池>/queues）里的，与各台目录下登记里 pool 是本池（旧版写 true 的算默认池）的。"""
-    out = []
-    for x in regs or []:
-        xh = x.get("host")
-        for q in x.get("queues") or []:
-            if not (q.get("root") and q.get("jobs") and q.get("project")) or q.get("shared"):
-                continue
-            qp = q.get("pool")
-            qp = qp if isinstance(qp, str) and qp else POOL if qp else None
-            if xh == phid or (xh and not is_pool_id(xh) and qp == pid):
-                out.append(q)
-    return out
-
-
-def _default_migrate(pcfg: dict) -> dict | None:
-    """经一条 ssh 在池里一台在用主机上跑 labmon_worker.py pool-migrate --host <池伪主机>（workerctl.run_out 对池入口经 via 代办）：
-    返回它打的那行 JSON 摘要 {ok, moved [...], skipped [{..., kind, why}]}；跑不了、没有摘要为 None（冷却过了再试，不重试）。"""
-    rc, out = W.run_out("pool-migrate", pcfg["host_id"], [])
-    for ln in reversed([l.strip() for l in (out or "").splitlines() if l.strip()]):
-        try:
-            data = json.loads(ln)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and "moved" in data:
-            return data
-    return None
-
-
-def _migrate_step(pid: str, pcfg: dict, regs: list[dict], t: float, *, can_act: bool,
-                  migrate_at: dict[str, float], migrate_fn=None) -> dict | None:
-    """把这个池还没迁的整条登记迁进共享目录（#671 PR4a）：有整条登记、持主租约且在内网（can_act）、离上次调用满 MIGRATE_COOL_S 才经一条 ssh 调 pool-migrate。
-    搬动了的经 records.tell 告诉这几条清单的项目会话。返回池卡上的 {left 还没迁几条, why}；没有要迁的返回 None。"""
-    whole = _whole_regs(pid, pcfg["host_id"], regs)
-    if not whole:
-        migrate_at.pop(pid, None)
-        return None
-    left, why = len(whole), None
-    if can_act and t - float(migrate_at.get(pid) or 0) >= MIGRATE_COOL_S:
-        migrate_at[pid] = round(t)
-        try:
-            res = (migrate_fn or _default_migrate)(pcfg)
-        except Exception as e:  # noqa: BLE001
-            res, why = None, "迁移出错，稍后再试"           # 异常原文可能带别人的清单路径：池卡对池成员可见，只写类别；原文只进服务日志
-            log(f"算力池 {pid} 迁共享队列出错：{e!r}")
-        if res is None:
-            why = why or "这一轮没迁成，稍后再试"
-        else:
-            moved = res.get("moved") or []
-            left = max(0, left - len(moved))
-            msg = (f"算力池「{pcfg['label']}」只用共享队列了：池里的清单由池内各台逐行认领，par=N 是全池合计同时跑几行（缺省 1 仍串行）；"
-                   "行序只作领取先后，par>1 要严格先后请写 after=；在跑的行原样跑完。遇到“待核验”的行先核对输出再 labmon queue retry")
-            for proj in sorted({str(m.get("project")) for m in moved if m.get("project")}):
-                tell(proj, "pool", msg)
-            sk = res.get("skipped") or []
-            for x in sk:                          # 先不搬的原因原文（带清单路径）只进服务日志
-                log(f"算力池 {pid} 迁共享队列：{x.get('file') or str(x.get('root')) + '/' + str(x.get('jobs'))} 这次先不搬（{x.get('kind')}）：{x.get('why')}")
-            if sk:
-                why = "这次先不搬：" + "；".join(dict.fromkeys(MIGRATE_SKIP_TEXT.get(str(x.get("kind")), "其它原因") for x in sk))
-    elif not can_act:
-        why = "备用节点或不在内网，不做迁移"
-    return {"left": left, "why": why} if left else None
-
-
 def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict]) -> dict:
     """池卡上共享队列的统计（#581）：还没跑完的共享清单几条（lists：池共享目录下没空、没休眠的登记）、
     池内各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
@@ -486,11 +406,10 @@ def pool_shares(pcfg: dict, *, users_map: dict | None = None, links: dict | None
 
 
 # ---------- 每轮主循环 ----------
-def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True, use_ssh: bool = True, migrate_fn=None,
+def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
          pool_map: dict[str, dict] | None = None) -> dict | None:
     """共有型算力池每轮的看板一侧（overview.collect 调）：池里的清单只登记在共享队列（hosts/<池>/shared），由池内各台逐行认领，看板不落机、不搬（#671 PR4a）。
-    这里只做三件事：记池内与借来主机的连续失联（claim_view 冻结认领行用）、把还没迁的整条登记迁成共享（_migrate_step，仅持主租约时）、
-    出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池返回 None。"""
+    这里只做两件事：记池内与借来主机的连续失联（claim_view 冻结认领行用）、出全局快照 snap["pool"] = {pools: [...]}（主机水位、份额、共享队列统计）。未配置任何池返回 None。"""
     if pool_map is None:
         try:
             pool_map = CF.pools()
@@ -506,7 +425,6 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True, 
 
     pst = load_json(state_file(), {}) or {}
     down_state: dict[str, dict] = {k: dict(v) for k, v in (pst.get("down_state") or {}).items() if isinstance(v, dict)}
-    migrate_at: dict[str, float] = {k: v for k, v in (pst.get("migrate_at") or {}).items() if isinstance(v, (int, float))}
 
     # 池内主机与借来的主机（可能认领共享清单的行，#671）连续失联状态（复用 health.link_step 唯一实现，离网 ok=None 清零未判掉线的计数）：
     # 失联满 POOL_DOWN_S 的，它认领着的行在 claim_view 里冻结、queue retry --force 收得回
@@ -524,10 +442,8 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True, 
     down_state = {hid: st for hid, st in down_state.items()
                   if hid in all_pool_hids and (st.get("fails") or st.get("down"))}
 
-    can_act = lan_ok and LS.primary() and use_ssh
     out_pools: list[dict] = []
     for pid, pcfg in pool_map.items():
-        migrate = _migrate_step(pid, pcfg, regs, t, can_act=can_act, migrate_at=migrate_at, migrate_fn=migrate_fn)
         hviews = [_host_view(hid, all_h, by_host, t) for hid in pcfg["hosts"]]
         out_pools.append({
             "id": pid,
@@ -545,19 +461,16 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True, 
             "running": sum(h["running"] for h in hviews if h["online"]),
             "queued": sum(h["queued"] for h in hviews if h["online"]),
             "queue": _shared_stats(pid, pcfg, by_host, regs),
-            **({"migrate": migrate} if migrate else {}),
         })
 
     if LS.primary():
-        save_json(state_file(), {"t": round(t), "down_state": down_state,
-                                 "migrate_at": {k: v for k, v in migrate_at.items() if k in pool_map}})
+        save_json(state_file(), {"t": round(t), "down_state": down_state})
     return {"pools": out_pools}
 
 
 def _scan_pool_activity(pid: str, *, snap: dict | None = None,
                         pool_map: dict[str, dict] | None = None) -> tuple[int, set[str]]:
-    """共有算力池 pid 还没跑完的清单的唯一扫描实现：返回 (条数, 涉及项目集合)。按全局快照的登记：池共享队列里没空、没休眠的，
-    加上还没迁的整条登记（_whole_regs，迁移窗口内才有）。"""
+    """共有算力池 pid 还没跑完的清单的唯一扫描实现：返回 (条数, 涉及项目集合)。按全局快照的登记：池共享队列里没空、没休眠的。"""
     snap = snapshot() if snap is None else snap
     if not isinstance(snap, dict):
         return 0, set()
@@ -571,7 +484,7 @@ def _scan_pool_activity(pid: str, *, snap: dict | None = None,
     regs = snap.get("regs") or []
     keys: set[str] = set()
     projs: set[str] = set()
-    for q in [q for x in regs if x.get("host") == phid for q in x.get("queues") or [] if q.get("shared")] + _whole_regs(pid, phid, regs):
+    for q in [q for x in regs if x.get("host") == phid for q in x.get("queues") or [] if q.get("shared")]:
         if q.get("root") and q.get("jobs") and not q.get("empty") and not q.get("sleeping"):
             keys.add(key(q["root"], q["jobs"]))
             if q.get("project"):
@@ -985,9 +898,6 @@ def queue_text(p: dict) -> str:
         bits.append(f"借来的卡 {q['aid']['n']} 台认领 {q['aid']['rows']} 行")
     if q.get("backlog"):
         bits.append(f"积压 {q['backlog']} 行")
-    mg = (p or {}).get("migrate")
-    if mg:
-        bits.append(f"还有 {mg.get('left')} 条整条清单没迁成共享" + (f"（{mg['why']}）" if mg.get("why") else ""))
     return "；".join(bits)
 
 

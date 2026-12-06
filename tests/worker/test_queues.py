@@ -431,16 +431,12 @@ class PoolListTest(UnitBase):
         self.assertEqual(self.regs(), [])
 
     def test_add_pool_writes_shared_and_drops_old_copies(self):
-        # #671 PR4a：登记到池只写共享目录；同一条清单在池待放目录或某台上的旧登记一并搬走（同一个文件名，状态目录不变）
-        old = self.hosts.register("pool", "p", "pa")
-        self.assertEqual(old.parent.name, "queues")
+        # #671 PR4a：登记到池只写共享目录；同一条清单在某台上的旧登记一并搬走（同一个文件名，状态目录不变）
         on_t = self.hosts.register("t", "p", "pa")
-        for f in (old, on_t):                     # 都是这次之前登记的（同一秒里登记，按修改时间认先后）
-            os.utime(f, (time.time() - 60, time.time() - 60))
+        os.utime(on_t, (time.time() - 60, time.time() - 60))   # 这次之前登记的（同一秒里登记，按修改时间认先后）
         rc, out = self.add()
         self.assertEqual(rc, 0, out)
         self.assertEqual([r["project"] for r in self.regs()], ["pa"])
-        self.assertFalse(old.exists())
         self.assertFalse(on_t.exists())
         self.assertEqual([f.name for f in (self.hosts.home / "hosts" / "pool" / "shared").glob("*.json")],
                          [self.m.qslug(self.q["root"], "jobs/q.txt") + ".json"])
@@ -662,12 +658,12 @@ class SharedClaimTest(UnitBase):
         self.assertEqual(q["par"], 2)                                                  # 不改这一轮的 q（车道 key 照这一轮的 par）
 
     def test_inplace_converted_row_finishes_under_lock(self):
-        # 整条时 t 放的行（旧行，没有 attempt），pool-migrate 转成共享后跑完：这一轮开头收尾时就按共享的规矩在清单锁内收尾，
+        # 整条时 t 放的行（旧行，没有 attempt），worker add pool:a100 原地转成共享后跑完：这一轮开头收尾时就按共享的规矩在清单锁内收尾，
         # 不用整条清单不加锁的 drop_current（池内别的主机正在同一把锁里认领，不加锁的读改写会吞掉对方刚写的认领行）
         q, = self.hosts.queues({"s": ["j1|true   # gpus=0", "j2|true   # gpus=0"]}, "pa")
         d = self.hosts.home / "hosts" / "t" / "queues"
         d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa", "pool": "a100"}))
+        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         locked, real_lock = [], self.m.queue.list_lock
 
         def lock_spy(qq, *a, **kw):
@@ -675,11 +671,12 @@ class SharedClaimTest(UnitBase):
             return real_lock(qq, *a, **kw)
         with mock.patch.object(self.m.queue, "list_lock", side_effect=lock_spy):
             self.tick(self.w)
-        self.assertEqual(locked, ["q.txt"])                                          # 池放的整条清单开跑写 current 也在清单短锁里：转换那一轮不和别的主机的认领互相吞行
+        self.assertEqual(locked, ["q.txt"])                                          # 整条清单开跑写 current 也在清单短锁里：转换那一轮不和别的主机的认领互相吞行
         (k, j), = self.w.running.items()
         self.assertEqual((j["name"], j.get("attempt"), bool(j["q"].get("shared"))), ("j1", None, False))
         self.wait_gone(j["pid"])
-        self.assertEqual([m["project"] for m in self.migrate()[1]["moved"]], ["pa"])
+        with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.m.main(["add", q["root"], "jobs/q.txt", "--host", "pool:a100", "--project", "pa"]), 0)   # 在跑的 j1 原地转成共享
         calls, real_settle, real_drop = [], self.m.queue.settle, self.m.queue.drop_current
 
         def spy(tag, real):
@@ -1125,90 +1122,6 @@ class SharedClaimTest(UnitBase):
             Path(self.w.p.sched).write_text(json.dumps(sched))
             self.assertEqual(self.w.registry(), [], sched)
 
-    def migrate(self):
-        """pool-migrate（#671 PR4a，看板部署后一次迁移）：返回 (退出码, 那行 JSON 摘要)。"""
-        out = io.StringIO()
-        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", out):
-            rc = self.m.main(["pool-migrate", "--host", "pool:a100"])
-        return rc, json.loads(out.getvalue().strip().splitlines()[-1])
-
-    def test_pool_migrate_keeps_running_rows(self):
-        qa, qb, qc, qd, qe = self.hosts.queues({n: [n + "1|true"] for n in "abcde"})
-        hd = self.hosts.home / "hosts"
-
-        def reg(host, q, **kw):
-            d = hd / host / "queues"
-            d.mkdir(parents=True, exist_ok=True)
-            (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps(dict({"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"]}, **kw)))
-        reg("pool:a100", qa)                                                         # 池待放
-        reg("t", qb, pool="a100")                                                    # 已落到 t，t 正跑着 b1（升级过的 worker）
-        reg("o", qc, pool="a100")                                                    # 已落到 o，o 的 worker 还是旧版
-        reg("t", qd)                                                                 # t 自己的清单不归池
-        reg("g", qe, pool="a100")                                                    # 已落到 g，g 升级过、但现在借用中（不消费本池共享清单）
-        for q in (qb, qc, qe):
-            os.makedirs(q["state"])
-        cur_b = "b1 %d %s t\n" % (dead_pid(), self.m.now_str())
-        Path(qb["state"], "current").write_text(cur_b)
-        Path(qc["state"], "current").write_text("c1 %d %s o\n" % (dead_pid(), self.m.now_str()))
-        Path(qe["state"], "current").write_text("e1 %d %s g\n" % (dead_pid(), self.m.now_str()))
-        self.hosts.status("t", caps=["shq1"], shared_pools=["a100"])
-        self.hosts.status("o")
-        self.hosts.status("g", caps=["shq1"], shared_pools=[])
-        rc, res = self.migrate()
-        self.assertEqual(rc, 0)
-        self.assertEqual(sorted(m["project"] for m in res["moved"]), ["a", "b"])
-        why = {s["project"]: s["why"] for s in res["skipped"]}
-        self.assertEqual(sorted(why), ["c", "e"])
-        self.assertIn("主机 o worker 还没升级", why["c"])
-        self.assertIn("主机 g 不会读这条共享清单", why["e"])                      # 读不到共享登记：收尾时会不加锁改 current
-        self.assertEqual(Path(qb["state"], "current").read_text(), cur_b)            # 在跑的行不停、不迁
-        self.assertEqual(len(list((hd / "pool:a100" / "shared").glob("*.json"))), 2)
-        self.assertEqual(len(list((hd / "t" / "queues").glob("*.json"))), 1)         # 只剩 t 自己的 d
-        self.assertEqual(len(list((hd / "g" / "queues").glob("*.json"))), 1)         # g 那条先不搬
-        self.assertEqual(self.migrate()[1]["moved"], [])                             # 幂等
-        self.assertEqual(list((hd / "pool:a100" / "queues").glob("*.json")), [])     # 池待放目录搬空了
-        with self.assertRaises(SystemExit):                                        # 旧子命令 pool-mode 已删
-            with mock.patch("sys.stderr", io.StringIO()):
-                self.m.main(["pool-mode", "shared", "--host", "pool:a100"])
-
-    def test_pool_migrate_skips_when_current_unreadable(self):
-        # current 读不了（不是没有）：在跑行在哪几台说不准，这条先不搬
-        q, = self.hosts.queues({"a": ["a1|true"]})
-        d = self.hosts.home / "hosts" / "o" / "queues"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"], "pool": "a100"}))
-        os.makedirs(q["state"])
-        Path(q["state"], "current").write_text("a1 %d %s o\n" % (dead_pid(), self.m.now_str()))
-        self.hosts.status("o", caps=["shq1"], shared_pools=["a100"])
-        with read_eio(os.sep + "current"):
-            rc, res = self.migrate()
-        self.assertEqual(res["moved"], [])
-        self.assertIn("current 读不了", res["skipped"][0]["why"])
-        self.assertEqual(res["skipped"][0]["kind"], "state")
-        # 真实上游：这份摘要经看板写进池卡（池成员都看得到）：只写归类后的原因，不带原文里的清单路径与系统报错
-        from labmon import pool as PL
-        pcfg = {"host_id": "pool:a100", "label": "池", "active_hosts": ["o"]}
-        whole = [{"host": "o", "queues": [{"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"], "pool": "a100"}]}]
-        with mock.patch.object(PL, "log"):
-            m = PL._migrate_step("a100", pcfg, whole, 1000.0, can_act=True, migrate_at={}, migrate_fn=lambda pc: res)
-        self.assertEqual(m, {"left": 1, "why": "这次先不搬：清单的状态目录读不了"})
-        self.assertEqual(self.migrate()[1]["moved"][0]["project"], q["project"])
-
-    def test_pool_migrate_checks_owner_host(self):
-        # 落到 o 的池清单此刻没有在跑的行（current 空），但 o 的 worker 还是旧版：转换那一刻 o 可能正按整条的办法放新的一行，先不搬；
-        # 落到已归还主机 r 上的不等它
-        qa, qb = self.hosts.queues({n: [n + "1|true"] for n in "ab"})
-        hd = self.hosts.home / "hosts"
-        for host, q in (("o", qa), ("r", qb)):
-            d = hd / host / "queues"
-            d.mkdir(parents=True, exist_ok=True)
-            (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": q["project"], "pool": "a100"}))
-        self.hosts.status("o")
-        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["r"]}))
-        rc, res = self.migrate()
-        self.assertEqual([m["project"] for m in res["moved"]], ["b"])
-        self.assertEqual([(s["project"], s["why"]) for s in res["skipped"]], [("a", "主机 o worker 还没升级（状态里没有 shq1）")])
-
 
 class SharedBacklogTest(UnitBase):
     """算力池共享清单的推演与负载（#581 PR3）：还没认领的行全池只由一台积压推演机推一次，别的成员只推自己认领的；
@@ -1388,7 +1301,7 @@ class SharedBacklogTest(UnitBase):
         out, now = self.d / "out", time.time()
         (self.d / "hosts.toml").write_text(
             "".join(f'[[hosts]]\nid = "{h}"\nssh = "fake-{h}"\nworker_home = "{self.hosts.home}"\nshare_host = true\n\n' for h in ("t", "o"))
-            + '[pools.a100]\nhosts = ["t", "o"]\nmembers = ["*"]\nshared = true\n')
+            + '[pools.a100]\nhosts = ["t", "o"]\nmembers = ["*"]\n')
         mt = self.d / "monitor.toml"
         mt.write_text(f'id = "pa"\nout_dir = "{out}"\n')
         gs = {"hosts": [{"id": "t", "worker_up": True, "status": st}, {"id": "o", "worker_up": True, "status": so}],

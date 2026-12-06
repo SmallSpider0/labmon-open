@@ -1733,9 +1733,8 @@ def _clean_host_borrow(b: dict, own: set, *, admin: bool = False) -> dict:
 
 VIEW_DONE_MAX = 20          # 视图层每台主机最多下发最近 20 条已完成记录（覆盖首页 10 条与主机页 15 条，不改落盘快照，#518）
 # 视图层剥离的 worker 状态内部字段（前端零消费，#518；shared_room 是给积压推演机的容量快照，带本机 plan 各行的名称、记账、tag 与时刻，#671 PR2）：管理员与成员视图共用
-# pool_heads：#671 PR4a 起 worker 不再写（池只用共享队列）；部署前那版 worker 的状态里还带着（含别人池清单的队首），各台按新代码拉起、写过一轮状态后可删，最晚 2026-12-19
 # offers：#671 PR4b 起 worker 不再写（挪法删了）；部署前那版 worker 的状态里还带着（含别的项目队尾的行名），各台按新代码拉起、写过一轮状态后可删，最晚 2026-12-19
-VIEW_INTERNAL = ("dep_miss", "reg_idle", "pool_heads", "offers", "shared_room")
+VIEW_INTERNAL = ("dep_miss", "reg_idle", "offers", "shared_room")
 VIEW_LITE_OCC_DAYS = 2      # HTTP 轻量化总览视图默认内联近 48 小时占用（完整 7 天经 /api/overview/occ.json 按需拉取，#528）
 
 
@@ -1775,7 +1774,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     - 管理员查看可见的公共/算力池/本人主机（admin=True 且 keep_others 不为 False）：
       保留各人各项目的真实在跑/排队/等待/推演/已完成/gpu_procs/share/overrides/work_disk/borrow 明细，不脱敏为他人占用；
       若传入 exclude_projs（仅在隐藏私有主机/他人个人共享机上运行的项目），从跨主机汇总的 status.share 中裁剪这些私有项目记账；
-    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.reg_idle / dep_miss / shared_room，旧版 worker 的 pool_heads 与 offers）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
+    - 两者均在视图层剥离前端零消费的后端内部字段（VIEW_INTERNAL：status.reg_idle / dep_miss / shared_room，旧版 worker 的 offers）、置空 log、截留最近 VIEW_DONE_MAX 条 done；
     - lite=True（HTTP 视图）剥离单机 24h 曲线 series（原非空时标 series_omitted=True，由 /api/host/<id>/series.json 按需拉取），
       status.plan / status.todo 换成汇总（_lite_plan_todo，#603）；
     - 绝不原地修改共享 snap 及其嵌套结构。"""

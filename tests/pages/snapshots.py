@@ -582,7 +582,6 @@ def overview_evil() -> dict:
                    "bad": None, "home": "/data/" + BAD, "say": "主是 " + BAD}          # 备用（服务租约，#163）：各页顶上的横幅
     d["pool"]["pools"][0].update(label="池" + BAD, members=["员" + BAD])
     d["pool"]["pools"][0]["hosts"][0]["label"] = "机" + BAD
-    d["pool"]["pools"][0]["migrate"] = {"left": 1, "why": "因" + BAD}
     return d
 
 
@@ -660,9 +659,6 @@ def project() -> dict:
     lanes = [lane(la, "车道 1", "srv-a", "/data/me/proj-a/q1", "jobs/q1.txt", total=5, done=1, failed=1, unfinished=3, eta_ts=NOW + 7 * H),
              lane(lb, "车道 2", "srv-a", "/data/me/proj-a/q2", "jobs/q2.txt", paused="临时指令 pause", held="pause", holding=True, has_hold=True, total=2, unfinished=2),
              lane(lc, "车道 1", "srv-b", "/data/me/proj-a/b2", "jobs/b2.txt", waiting="等 beta_eval_s7 跑完", stuck="推演到 7 天后还没轮到", total=2, done=1, unfinished=1),
-             # 池待放目录里还没迁成共享的整条清单（collect._lane 的 POOL_MIGRATE_WAIT，#671 PR4a 迁移窗口；可删 2026-12-19）：等看板迁进共享队列
-             lane("pq/jobs/p.txt", "车道 1", "pool", "/data/me/proj-a/pq", "jobs/p.txt", pool=True, waiting="等看板迁进算力池的共享队列",
-                  fs_skew=None, total=1, unfinished=1),
              lane("ph/jobs/h.txt", "车道 1", "srv-h", "/data/me/proj-a/ph", "jobs/h.txt", alive=True, total=2, done=1, unfinished=1, eta_ts=NOW + 25 * 60)]
     gpu = lambda i, used, util: {"index": i, "name": "NVIDIA RTX A6000", "util": util, "mem_used": used, "mem_total": 46068.0, "temp": 51.0, "power": 87.5, "power_limit": 300.0}  # noqa: E731
     hosts = [{"id": "srv-a", "label": "srv-a（A6000）", "ok": True, "error": None, "borrow": None, "gpus": [gpu(0, 21000.0, 95.0), gpu(1, 900.0, 3.0)],
@@ -791,11 +787,10 @@ def project_longq() -> dict:
 
 
 def overview_shared() -> dict:
-    """#581、#671：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行，还有 1 条整条清单这次没迁成（pool.queue_text 同一说法）。"""
+    """#581、#671：共有算力池的共享队列：池卡写共享清单几条、认领中几行、借来的卡认领几行、积压几行（pool.queue_text 同一说法）。"""
     d = copy.deepcopy(overview())
     for p in d["pool"]["pools"]:
         p["queue"]["aid"] = {"n": 1, "rows": 1}
-        p["migrate"] = {"left": 1, "why": "这次先不搬：有在跑行的主机还不能按共享规矩收尾（worker 没升级，或不领这个池的这个项目）"}
     return d
 
 
@@ -804,7 +799,7 @@ def project_shared() -> dict:
     在跑的行带认领它的主机（srv-b 那台失联，冻结），排队的取积压推演机推的时刻，待核验的不排、不画。"""
     d = copy.deepcopy(project())
     sl = "ps/jobs/s.txt"
-    d["lanes"].append(dict(d["lanes"][3], id=sl, root="/data/me/proj-a/ps", queue="jobs/s.txt", state_dir="/data/me/proj-a/ps/results/_queue", shared="shared", par=2,
+    d["lanes"].append(dict(d["lanes"][0], id=sl, host="pool", pool=True, fs_skew=None, root="/data/me/proj-a/ps", queue="jobs/s.txt", state_dir="/data/me/proj-a/ps/results/_queue", shared="shared", par=2,
                            running_n=2, waiting=None, pool_since=None, total=5, done=1, failed=0, unfinished=4, eta_ts=NOW + 100 * 60))
     job = lambda id_, status, **kw: {"id": id_, "est_min": 60.0, "status": status, "lane": sl, "hold": False, "group": None, "dur_min": 60.0, "dur_src": "清单估时", **kw}  # noqa: E731
     d["jobs"] += [job("sh_1", "running", host="srv-a", start_ts=NOW - 20 * 60, elapsed_min=20.0, remaining_min=40.0, eta_ts=NOW + 40 * 60, speed=[], eta_source="清单估时"),

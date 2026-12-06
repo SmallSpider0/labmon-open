@@ -1636,7 +1636,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def shared_scope(self, pol=None):
         """状态 shared_scope：{来源 id: 这台会读哪些项目在这个池（或域）里的共享登记（排好序）或 None 不限}，shared_sources 与 allowed_projects 的交集，
-        与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（pool-migrate 与 add 到池核对、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
+        与 shared_regs 读登记的口径一致；pure.consumes(st, 池, 项目) 按它认（add 到共享清单入口核对、看板共享车道、孤儿认领代收）。来源已撤、只在收尾的池不列。"""
         pol = self.policy() if pol is None else pol
         allowed = self.allowed_projects(pol)
         out = {}
@@ -1650,7 +1650,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def shared_pools(self, pol=None):
         """状态 shared_pools：这台此刻按共享规矩领、收尾哪几处的清单（认领来源：池 id 或域 DOMAIN，加上来源已撤、手上还有认领行在跑的），排好序。
-        别的成员（积压推演机候选、pure.consumes）、pool-migrate 与看板按它认这台是不是在领这个池。"""
+        别的成员（积压推演机候选、pure.consumes）与看板按它认这台是不是在领这个池。"""
         return sorted({pid for pid, _ in self.shared_sources(pol)}
                       | {j["q"]["shared"] for j in self.running.values() if (j.get("q") or {}).get("shared")})
 
@@ -1926,7 +1926,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return limits, self.policy()
 
     def shared_bind(self, queues):
-        """在跑的清单任务所在清单这一轮已是共享清单（pool-migrate 原地转来的，#581、#671）：收尾前就换成共享的这份，
+        """在跑的清单任务所在清单这一轮已是共享清单（worker add 到共享清单入口原地转来的，#581、#671）：收尾前就换成共享的这份，
         finish 按共享的规矩在清单锁内核对行身份再写标记、删行，不再用整条清单不加锁的 drop_current 改 current（池内别的主机正在同一把锁里认领）。
         按状态目录认（同 rekey）；只往共享换。也管 worker add 把在跑的整条清单登记到池（池内成员原地接着跑）。"""
         sq = {os.path.normpath(q["state"]): q for q in queues if q.get("shared")}
@@ -2356,7 +2356,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                         if self.excl_hold else {}),
                      **({"gholds": {k: {"gang": list(h["gang"]), "name": h["name"], "until": h["until"] and round(h["until"]), "job": h["job"]}
                                     for k, h in self.gang_hold.items()}} if self.gang_hold else {})},
-            "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"], **({"pool": q["pool"]} if q.get("pool") else {}),
+            "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"],
                         "empty": q.get("empty", False), "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since"),
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
                         "par": q.get("par") or 1} for q in queues if not q.get("shared")],   # 清单声明的并行数（list_par，#147）：看板车道写“并行 k/N”
@@ -2373,7 +2373,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             # 这台给积压推演机的容量快照（forecast.shared_room，#671 PR2）：place 要读的快照字段与本机 plan 还没跑完的各行记账，逐行原样报；
             # 积压推演机拼回快照交给准入核心 place 判（forecast.backlog_sched）。这一轮没有要领的共享清单为 null
             "shared_room": self.shv,
-            "caps": list(_C.CAPS),                # 这版 worker 认得的协议（登记进池、迁移前核对在跑行所在的主机都有 SHARED_CAP，#581）
+            "caps": list(_C.CAPS),                # 这版 worker 认得的协议（登记进共享清单入口前核对在跑行所在的主机都有 SHARED_CAP，#581）
             "shared_pools": self.shared_pools(pol),  # 这台逐行认领哪几个池的共享清单（池内成员、同共享盘借来的主机，#671）：pure.consumes 认它，登记进池与迁移同样核对
             "shared_scope": self.shared_scope(pol),  # 各池会读哪些项目的共享登记（None 不限）：pure.consumes 按清单的项目问
             "reg_idle": {k: {"since": round(v["since"]), "sig": list(v["sig"]) if v.get("sig") else None,
