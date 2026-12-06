@@ -595,7 +595,7 @@ document.addEventListener("submit", e => {                // 账号表单与验�
   if (!ACC.busy) accAct(f.dataset.accf);
 });
 
-const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, last_ended_at: null, drive: null};
+const BLANK_COLAB = {balance: null, rate: null, active: null, updated: null, expire_at: null, subscription: null, last_ended_at: null, drive: null};
 // 将快照里的 D.my_colab 同步回 ME.colab / ACC.me.colab（#364、#468）：my_colab 消失时同步清空缓存防残留旧日期
 function syncColabFromSnap() {
   if (!ME) return;
