@@ -566,6 +566,53 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
                     self.assertLessEqual(len(h["tags"]), CP.MAX_HOST_TAGS)
                     self.assertEqual(CP.caps_from_dict(h["caps"]), CP.caps_of_entry(h))
 
+    def test_custom_hosts_work_disk_quota_warn_upstream(self):
+        """#775 真实上游集成断言：由 disk.host_work_disk() 构造 95/100 GiB 软配额预警（磁盘剩 500 GiB），验证 #/hosts/custom 摘要与告警正文一致。"""
+        from labmon import caps as CP, collect, disk as DK
+        from tests.pages import snapshots as SN
+        gib = 1024 ** 3
+        hcfg = {
+            "id": "ext-up-1", "label": "EXT-UP1", "standalone": True, "transport": "agent",
+            "owner": "alice", "data_root": "/data/work", "disk_warn_gb": 20, "disk_stop_gb": 10, "disk_quota_gb": 100,
+        }
+        entry = {
+            "id": "ext-up-1", "label": "EXT-UP1", "worker_up": True, "standalone": True, "transport": "agent",
+            "owner": "alice", "data_root": "/data/work", "log": [],
+            "status": {
+                "t": SN.NOW, "running": [], "waiting": [], "queues": [],
+                "info": {"nproc": 8, "gpus": [], "disk": [{"path": "/data/work", "total": 600.0, "free": 500.0}]},
+                "storage": {"work": {"root": "/data/work", "b": 95 * gib, "projects": {"proj-a": {"b": 95 * gib}}, "dirs": []}},
+            },
+        }
+        wd = DK.host_work_disk(entry, hcfg, t=SN.NOW)
+        self.assertIsNotNone(wd)
+        self.assertFalse(wd["low"])
+        self.assertTrue(wd["quota_warn"])
+        entry["work_disk"] = wd
+        c = CP.caps_of_entry(entry)
+        entry["caps"] = CP.caps_to_dict(c)
+        entry["tags"] = CP.host_tags(c, runtime=CP.host_runtime(entry))
+        ov = SN.overview()
+        ov["hosts"] = [entry]
+        src = collect.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w=mkCtx(m[1], payload.ov, {hash: '#/hosts/custom', filename: 'overview.js'});\n"
+            "const out=w.document.getElementById('view').innerHTML;\n"
+            "const st=run(w, 'workDiskAlertState(D.hosts[0])');\n"
+            "console.log(JSON.stringify({st, hasWarn: out.includes('1 台接近软配额'), hasCls: out.includes('class=\"fs warn\"'), hasAlert: out.includes('接近软配额 100 GiB')}));\n"
+        )
+        p = subprocess.run(["node", "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertEqual(res["st"]["kind"], "quota")
+        self.assertEqual(res["st"]["level"], "warn")
+        self.assertTrue(res["hasWarn"], res)
+        self.assertTrue(res["hasCls"], res)
+        self.assertTrue(res["hasAlert"], res)
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")

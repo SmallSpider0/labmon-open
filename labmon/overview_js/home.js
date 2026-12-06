@@ -212,7 +212,8 @@ function hostCard(h, opts = {}) {
       else if (st.kind === "handover") notes.push(it("hourglass", `<span style="color:var(--accent);font-weight:600">${esc(st.handover.text)}</span>`, st.tip));
       else if (st.kind === "phase") notes.push(it("hourglass", `<span style="color:var(--warn);font-weight:600">当前阶段：${esc(st.detail)}（暂停 noprogress 与 ETA 推演）</span>`, st.tip));
     } else {
-      if (h.status?.disk_gate?.on) notes.push(it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(h.status.disk_gate.why || "已暂停放新任务")}</span>`));
+      const wda = workDiskAlertState(h);
+      if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(wda.dg.why || "已暂停放新任务")}</span>`));
       if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
         h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台"));
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`

@@ -765,6 +765,50 @@ module.exports = function register(ctx) {
     run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     ok(!el(OO, "view").innerHTML.includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
 
+    // 4b. #775 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台登录提示条与唯一 #home-plogin 契约
+    const OV_LOST2 = structuredClone(OV_OK);
+    OV_LOST2.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", probe_t: OV.generated - 300, probe_err: "401", lost_at: OV.generated - 300, lost_why: "会话已失效"};
+    for (const [label, snap, barExpected] of [["ok", OV_OK, false], ["expiring", OV_EX, true], ["expired", OV_LOST2, true]]) {
+      for (const tabHash of ["#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab"]) {
+        const OH = ovCtx(snap, RR, tabHash);
+        run(OH, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+        const hh = el(OH, "view").innerHTML;
+        ok(hh.includes('id="sessbar"') === barExpected, `${tabHash} (${label}) #sessbar 预期=${barExpected}`);
+        const wantBtn = barExpected || tabHash === "#/hosts" ? 1 : 0;
+        ok(count(hh, 'id="home-plogin"') === wantBtn, `${tabHash} (${label}) #home-plogin 数量应为 ${wantBtn}，实际 ${count(hh, 'id="home-plogin"')}`);
+      }
+    }
+    // 普通用户与未配 SCM 环境在 #/hosts 各 Tab 绝不误显 #sessbar 或 #home-plogin
+    const OHU = ovCtx(OV_EX, RR, "#/hosts");
+    run(OHU, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+    ok(!el(OHU, "view").innerHTML.includes('id="sessbar"') && !el(OHU, "view").innerHTML.includes('id="home-plogin"'), "普通用户在 #/hosts 不得误显平台补登入口");
+    const OV_NOSCM = structuredClone(OV_EX);
+    OV_NOSCM.fleet = null;
+    const OHN = ovCtx(OV_NOSCM, RR, "#/hosts");
+    run(OHN, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OHN, "view").innerHTML.includes('id="sessbar"') && !el(OHN, "view").innerHTML.includes('id="home-plogin"'), "未配置 SCM 时 #/hosts 不得误显平台补登入口");
+
+    // 4c. #775 独立主机工作盘告警唯一实现 workDiskAlertState：软配额预警（quota_warn）与 work_disk.disk_gate 均同步反映到 #/hosts/custom 摘要与告警条
+    const OV_WD = structuredClone(OV_OK);
+    OV_WD.hosts.push({
+      id: "ext-quota-1", label: "EXT-Q1", worker_up: true, standalone: true, transport: "agent", log: [],
+      caps: {source: "hosts", link: "agent", ops: ["status", "queue", "log"], runner: "worker", home: ["local", "ext-quota-1"], disk_scan: "work", claim: false, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "personal", keepalive: "none", pool: null},
+      tags: [{k: "tenancy", text: "个人", cls: "b-mute"}],
+      status: {t: OV.generated, running: [], waiting: [], info: {nproc: 8, gpus: []}},
+      work_disk: {root: "/data/work", total: 600 * 1073741824, free: 500 * 1073741824, used: 100 * 1073741824, work_b: 95 * 1073741824, warn_gb: 20, stop_gb: 10, quota_gb: 100, low: false, quota_warn: true, projects: {}, dirs: [], reclaimable: []},
+    });
+    const OWD = ovCtx(OV_WD, RR, "#/hosts/custom");
+    const hCustomQ = el(OWD, "view").innerHTML;
+    has(hCustomQ, "1 台接近软配额", "quota_warn 独立机在 #/hosts/custom 摘要条应显示接近软配额");
+    has(hCustomQ, 'class="fs warn"', "quota_warn 摘要项应标 warn 色");
+    has(hCustomQ, "接近软配额 100 GiB", "#/hosts/custom 应渲染独立主机软配额告警正文");
+    // work_disk.disk_gate.on（status 无 disk_gate 时）应标 bad 且 hostCard(mode=page) 同步显示磁盘闸门提示
+    run(OWD, 'D.hosts.find(x => x.id === "ext-quota-1").work_disk.disk_gate = {on: true, why: "可用空间不足 10 GiB"}; render(true)');
+    const hCustomG = el(OWD, "view").innerHTML;
+    has(hCustomG, "1 台空间告警", "work_disk.disk_gate.on 应标为空间告警");
+    has(hCustomG, 'class="fs bad"', "disk_gate 摘要项应标 bad 色");
+    has(page(OWD, "#/host/ext-quota-1"), "磁盘闸门已触发", "单机页应共用 workDiskAlertState 显示 work_disk.disk_gate");
+
     // 5. 移动端 .pop 锁定防位移：CSS 规则 + pointerdown/mousedown 锁住 fitPops 与 body.pop-tap-lock，解锁后恢复
     has(ovHtml, "body.pop-tap-lock #tabbar", "CSS 应在 pop-tap-lock 期间保持隐藏底栏");
     has(ovHtml, "body.pop-tap-lock .pop", "移动端 CSS 应在 pop-tap-lock 期间保持 .pop 贴底");

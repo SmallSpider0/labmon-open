@@ -158,7 +158,7 @@ function render(how) {
   }
   syncFrameActive(null);
   FRAME = null; frameFit(); view.hidden = false; frames.hidden = true; TLH = null;
-  const html = standbyBar() + lanBar() + (r.kind === "home" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
+  const html = standbyBar() + lanBar() + (r.kind === "home" || r.kind === "hosts" ? sessionBar() : "") + (r.kind === "hosts" ? hostsPage() : r.kind === "host" ? hostPage(r.id) : r.kind === "pool" ? poolPage() : r.kind === "disk" ? diskPage() : r.kind === "people" ? peoplePage() : r.kind === "log" ? logPage(r.f)
     : r.kind === "me" ? `<div class="account-content">${mePage(r.tab, r)}</div>` : home());
   if (how === true || !LAST) {                          // 换了页：整块换、滚回顶上
     view.innerHTML = LAST = html;

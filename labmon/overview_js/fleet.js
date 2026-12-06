@@ -808,14 +808,23 @@ function hostsCustomTab() {
   const publicN = list.length - personalN;
   const runN = list.reduce((a, h) => a + jobsOf(h).length, 0);
   const waitN = list.reduce((a, h) => a + (h.status?.waiting || []).length, 0);
-  const diskBadN = list.filter(h => h.status?.disk_gate?.on || h.work_disk?.low).length;
+  const wdStates = list.map(h => workDiskAlertState(h)).filter(Boolean);
+  const diskBadN = wdStates.filter(x => x.level === "bad").length;
+  const diskWarnN = wdStates.filter(x => x.level === "warn").length;
+  const diskItem = diskBadN
+    ? {k: "本地工作盘", v: diskWarnN ? `${diskBadN} 台告警 · ${diskWarnN} 台预警` : `${diskBadN} 台空间告警`, bad: true}
+    : diskWarnN
+    ? {k: "本地工作盘", v: `${diskWarnN} 台接近软配额`, warn: true}
+    : {k: "本地工作盘", v: "正常"};
+  const customAl = list.flatMap(h => forUser(alertsOf(h)));
   let s = list.length ? summaryStrip([
     {k: "独立主机", v: `${upN} / ${list.length} 台在线`, warn: upN < list.length},
     {k: "接入方式", v: `主动连 ${agentN} · SSH ${sshN}`, tip: "个人电脑与内网机推荐使用出站 Agent（免开 SSH）"},
     {k: "归属类型", v: `个人机 ${personalN} · 公共机 ${publicN}`},
     {k: "运行 / 等待", v: `${runN} / ${waitN}`},
-    diskBadN ? {k: "本地工作盘", v: `${diskBadN} 台空间告警`, bad: true} : {k: "本地工作盘", v: "正常"},
+    diskItem,
   ]) : "";
+  if (customAl.length) s += `<div class="alerts">${customAl.map(a => `<div>⚠ ${esc(a)}</div>`).join("")}</div>`;
   if (STANDALONE_META.err) s += `<div class="rn-err" style="margin-bottom:10px">读取独立主机配置失败：${esc(STANDALONE_META.err)}</div>`;
   const wall = list.length
     ? `<div class="hwall custom-wall">${list.map(h => hostCard(h, {mode: "custom", where: "custom", curDrw, meta: STANDALONE_META.byId[h.id] || null})).join("")}</div>`
