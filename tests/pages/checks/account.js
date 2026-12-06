@@ -1300,6 +1300,7 @@ module.exports = function register(ctx) {
     has(extNew, "Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入");
     has(extNew, 'data-drw="#/colab">查看 Colab 额度</button>');
     has(extNew, "ext4");
+    ok(run(A, 'EXT.form.transport === "agent" && EXT.form.platform_kind === "none"'), "首次打开默认个人电脑场景时手动表单应同步初始化为 agent + none");
     has(extNew, '<details class="dfold ext-manual-fold" data-extmanual>');
     ok(!extNew.includes('<details class="dfold ext-manual-fold" data-extmanual open>'), "新增接入主机时手动配置表单应默认收起");
     // 切换主选项到「外部服务器」：出现 2 个子选项且默认选中「临时租借（默认）」，提示词同步切为 server_temp 并联动手动表单

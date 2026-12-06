@@ -1545,6 +1545,7 @@ function extHostDrawer(id, mode = "") {
       key: null, agentTok: null, agentInfo: null, agentGuide: null, agentRT: null,
       test: null, msg: null, err: null, forceDel: false, advOpen: false,
       aiGroup: "personal", aiServerType: "server_temp", manualOpen: false, formTouched: false};
+    if (isNew) extSyncManualDefaults(EXT);
     if (!isNew && LIVE) extLoad(id);
   } else if (EXT.mode !== (mode || "")) {
     EXT.mode = mode || "";
