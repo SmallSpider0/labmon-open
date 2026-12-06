@@ -42,6 +42,7 @@
     "pool_id": "a6000", "pool_label": "A6000 共有池",   // 可选（#251）：仅当常驻主机归属共有算力池且项目主人为管理员或该池成员时写入，否则缺省
     "caps": {"source": "hosts", "link": "ssh", "ops": ["..."], "runner": "worker", "home": ["shared", "/data/labmon/labmon"], "disk_scan": "shared", "claim": true, "lifetime": "leased", "deadline": false, "billing": "none", "platform_ops": "scm", "tenancy": "public", "keepalive": "own", "pool": "a6000"},
     "tags": [{"k": "tenancy", "text": "池·A6000 共有池", "tip": "..."}],   // 服务端 caps.attach_caps 统一生成的静态能力与展示标签（至多 4 个，#690 U3a / #723）；不可见池不透传 pool_label
+    "worker_up": true, "worker_slow": false, "worker_none": false, "running_n": 2, "draining": false, "mem_gate": false, "disk_gate": false, "want_stop": false, "age": 12.0,   // 可选脱敏运行态摘要（纯布尔/数字，绝不含他人任务名或路径，#690 U3a / #723）：供项目页与工作台共用唯一 hostState() 保持 5 状态词 100% 等价
     "checks": [{"id": "keepalive", "label": "GPU 保活在跑", "state": "ok|fail|na", "out": "…", "detail": ["…"]}]
   }],                                           // 有交给算力池的清单时另有一项 {"id": "pool", "label": "算力池", "pool": true, "ok", "error"}（#24；命名池的 id 是 pool:<id>）：ok 是代读它的在用主机这轮读到了，其余字段都没有
 

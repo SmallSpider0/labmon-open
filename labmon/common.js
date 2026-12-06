@@ -899,7 +899,10 @@ function hostState(h, now) {
   const up = isEph ? !!(h?.worker_up ?? h?.ok) : (h?.worker_up != null ? !!h.worker_up : !!h?.ok);
   const opL = !isEph ? hostOpLabel(h) : "";
   const st = h?.status;
-  const runN = st ? ((st.running || []).length + (st.external || []).length) : Number(h?.task_progress?.running || 0);
+  const hasRunN = h != null && h.running_n != null;
+  const runN = st ? ((st.running || []).length + (st.external || []).length)
+    : hasRunN ? Number(h.running_n)
+    : Number(h?.task_progress?.running || 0);
   if (h?.lan_off) {
     return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--faint)", detail: "本机不在内网", tip: "本机不在内网，下面是离开前的数据"};
   }
@@ -922,10 +925,10 @@ function hostState(h, now) {
     return {code: "down", label: "掉线", cls: "b-bad", dot: "var(--bad)", detail: "连不上", tip: String(h.error)};
   }
   if (!isEph && h?.worker_slow) {
-    const ageTxt = st && h.age != null ? `（${dur(h.age)}未更新）` : "";
+    const ageTxt = h.age != null ? `（${dur(h.age)}未更新）` : "";
     return {code: "prep", label: "准备中", cls: "b-warn", dot: "var(--warn)", detail: `worker 慢${ageTxt}`, tip: `worker 慢${ageTxt}：worker 进程${st?.pid ? ` PID ${st.pid}` : ""}在，这一轮还没写完状态；看板不替换它`};
   }
-  if (!isEph && h && "status" in h && !st) {
+  if (!isEph && ((h && "status" in h && !st) || h?.worker_none)) {
     return {code: "down", label: "掉线", cls: "b-mute", dot: "var(--bad)", detail: "无 worker", tip: "尚未部署或未拉起 worker"};
   }
   if (!isEph && !up) {
@@ -947,9 +950,9 @@ function hostState(h, now) {
   const drainWhys = [];
   if (h?.want_stop) drainWhys.push("已下发停止，等待下次心跳释放");
   if (h?.borrow?.returning) drainWhys.push("借用归还中，不再放新任务");
-  if ((st?.overrides || []).some(o => o.kind === "drain")) drainWhys.push("drain 中，不再放新任务");
-  if (st?.gate?.on) drainWhys.push("内存闸门已触发，暂停放行新任务");
-  if (st?.disk_gate?.on || h?.work_disk?.disk_gate?.on) drainWhys.push(st?.disk_gate?.why || h?.work_disk?.disk_gate?.why || "本地工作盘空间不足，已暂停放行新任务");
+  if ((st?.overrides || []).some(o => o.kind === "drain") || h?.draining) drainWhys.push("drain 中，不再放新任务");
+  if (st?.gate?.on || h?.mem_gate) drainWhys.push("内存闸门已触发，暂停放行新任务");
+  if (st?.disk_gate?.on || h?.work_disk?.disk_gate?.on || h?.disk_gate) drainWhys.push(st?.disk_gate?.why || h?.work_disk?.disk_gate?.why || "本地工作盘空间不足，已暂停放行新任务");
   if (drainWhys.length) {
     return {code: "draining", label: "暂停接新", cls: "b-warn", dot: "var(--warn)", detail: drainWhys[0], tip: drainWhys.join("\n")};
   }
@@ -959,14 +962,14 @@ function hostState(h, now) {
       return {code: "idle", label: "空闲", cls: "b-info", dot: "var(--ok)", detail: ho.short, kind: "handover", handover: ho, tip: `${ho.text}\n交棒截止：${ts(ho.until)}`};
     }
     const agePart = h?.age != null ? `，${Math.round(h.age)} 秒前上报` : "";
-    if (runN > 0 || (h?.ok && !(h && "status" in h))) {
+    if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN && !h?.task_progress)) {
       return {code: "running", label: "在跑", cls: "b-ok", dot: "var(--ok)", detail: runN ? `运行 ${runN}` : "在线", kind: "online", tip: `临时实例在线${agePart}`};
     }
     return {code: "idle", label: "空闲", cls: "b-ok", dot: "var(--ok)", detail: "空闲", kind: "online", tip: `临时实例在线且当前空闲${agePart}`};
   }
   const pidPart = st?.pid ? `PID ${st.pid}，` : "";
   const agePart = h?.age != null ? `${Math.round(h.age)} 秒前更新` : "在线";
-  if (runN > 0 || (h?.ok && !(h && "status" in h) && (h.gpu_procs || []).length > 0)) {
+  if (runN > 0 || (h?.ok && !(h && "status" in h) && !hasRunN && (h.gpu_procs || []).length > 0)) {
     return {code: "running", label: "在跑", cls: "b-ok", dot: "var(--ok)", detail: runN ? `运行 ${runN}` : "在跑", tip: `${pidPart}${agePart}${runN ? `，运行 ${runN} 个任务` : ""}`};
   }
   return {code: "idle", label: "空闲", cls: "b-ok", dot: "var(--ok)", detail: "空闲", tip: `${pidPart}${agePart}，当前空闲`};
