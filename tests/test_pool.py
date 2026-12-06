@@ -2088,7 +2088,7 @@ borrow_for = ["pc"]
         """#800：直接借用机外援共有算力池共享清单时同步下发外援池 person_weight（单池直取、多池按 GPU 数加权），
         绝不下发 pool 与 pool_hosts（保留 #683 借用机用量不计入池内份额的既有设计），归还阶段自动移除。"""
         import time
-        from labmon import fleet as F, overview as OV, projects as PJ, state as ST
+        from labmon import caps as CP, fleet as F, overview as OV, projects as PJ, state as ST
         from labmon.worker.common import CLAIM_CAP
 
         now = time.time()
@@ -2103,12 +2103,17 @@ borrow_for = ["pc"]
         pm = CF.pools()
         pk_alice = F.share_key(F.account_person("alice", {}))
         h_map = {h["id"]: h for h in CF.user_hosts()}
+        gpus = lambda hid, n: [{"i": i, "uuid": f"GPU-{hid}-{i}"} for i in range(n)]  # noqa: E731
+        sd = ST.state_dir()
+        snap_hosts = [
+            OV._host_entry(h_map["h1"], {"status": {"t": now, "info": {"gpus": gpus("h1", 4)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+            OV._host_entry(h_map["h2"], {"status": {"t": now, "info": {"gpus": gpus("h2", 2)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+            OV._host_entry(h_map["fb"], {"status": {"t": now, "info": {"gpus": gpus("fb", 1)}, "caps": [CLAIM_CAP]}}, None, False, None, sd, now, pool_map=pm),
+        ]
+        for e in snap_hosts:
+            self.assertEqual(CP.host_caps(h_map[e["id"]], pool_map=pm), CP.caps_of_entry(e))
         snap_base = {
-            "hosts": [
-                {"id": "h1", "status": {"t": now, "info": {"gpus": [{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}]}, "caps": [CLAIM_CAP]}},
-                {"id": "h2", "status": {"t": now, "info": {"gpus": [{"i": 0}, {"i": 1}]}, "caps": [CLAIM_CAP]}},
-                {"id": "fb", "status": {"t": now, "info": {"gpus": [{"i": 0}]}, "caps": [CLAIM_CAP]}},
-            ],
+            "hosts": snap_hosts,
             "regs": [
                 {"host": "pool:a100", "queues": [{"project": "pa", "root": "/data/lab/pa", "jobs": "q.txt", "shared": "a100"}]},
             ],
