@@ -31,7 +31,7 @@ from labmon import records as RC  # noqa: E402
 from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
-from labmon.state import load_json, save_json  # noqa: E402
+from labmon.state import load_json, save_json, state_dir  # noqa: E402
 
 HOSTS = """[[hosts]]
 id = "here"
@@ -896,20 +896,71 @@ user_root_prefix = "/data/lab/{user}"
             res = A.worker("status", "domain", [])
         self.assertEqual(calls, [("add", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon"),
                                  ("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
-        # Codex 审查：可用算力定不出一块盘时，撤已有的按看板核到的那条登记所在的盘（不再因 domain_home 报错）
-        calls.clear()
-        snap = {"regs": [{"host": "domain", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}]}]}
-        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None), \
-                mock.patch.object(P, "snapshot", return_value=snap), \
-                mock.patch.object(P, "domain_home", side_effect=CF.ConfigError("分在几个共享盘上")):
-            res_rm = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
-        self.assertEqual(res_rm["rc"], 0, res_rm)
-        self.assertEqual(calls, [("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
         self.assertNotEqual(res["rc"], 0)
         cands = W.via_candidates("domain", "/data/lab/labmon")
         self.assertTrue({c["id"] for c in cands} <= {"h1", "h2", "h3", "solo"} and cands, cands)
         with self.assertRaises(CF.ConfigError):
             W.via_candidates("domain", None)
+
+
+    def _two_disks(self, *static):
+        """h3 挪到另一块盘 /data/other，项目 pa 的可用算力换成 static 这几台。"""
+        txt = (self.d / "hosts.toml").read_text().replace('id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/lab"\nworker_home = "/data/lab/labmon"',
+                                                         'id = "h3"\nssh = "root@10.0.0.3"\ndata_root = "/data/other"\nworker_home = "/data/other/labmon"')
+        (self.d / "hosts.toml").write_text(txt)
+        with mock.patch.object(LS, "need", return_value=None):
+            PJ.set_compute("pa", list(static), "boss")
+
+    def test_domain_stays_on_registered_disk(self):
+        # #699 方向 A：一个项目的域登记只在一块盘上。已有登记时一律用它所在的盘：可用算力换到别的盘后新建被拒（409，先撤掉或搬走），
+        # 已有清单照样只在它那块盘上撤；可用算力跨两块盘、其中一块是登记所在的盘时，新建落在登记那块
+        A_HOME = "/data/lab/labmon"
+        reg = {"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "domain", "home": A_HOME, "queues": [reg]}]})
+        self._two_disks("h3")
+        calls = []
+
+        def fake_run_out(sub, hid, args, gpus=None, home=None, **kw):
+            calls.append((sub, hid, home))
+            return 0, "已登记"
+        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None):
+            self.assertEqual(P.domain_home("pa"), A_HOME)                                     # 看、调已有清单：登记所在的盘
+            with self.assertRaisesRegex(CF.ConfigError, "已登记在 /data/lab/labmon"):
+                P.domain_home("pa", new=True)
+            self.assertIn("已登记在", PJ.check_compute_target("pa", "domain") or "")
+            res = A.worker("add", "domain", ["/data/other/pa", "jobs/n.txt"], project="pa")
+            self.assertNotEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [])                                                       # 换盘后新建被拒，没连上去
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"])                     # 没带 --project：按这条登记的项目定盘
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("rm", "domain", A_HOME)])
+            calls.clear()
+            self._two_disks("solo", "h3")                                                       # 可用算力跨两块盘：新建落在登记所在的那块
+            res = A.worker("add", "domain", ["/data/lab/pa", "jobs/n.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("add", "domain", A_HOME)])
+        save_json(state_dir() / "snapshot.json", {"regs": []})
+        self.assertIn("几个共享盘", PJ.check_compute_target("pa", "domain") or "")              # 还没有登记：可用算力要在一块盘上
+
+    def test_domain_regs_on_two_disks_not_merged(self):
+        # #699：登记分在两块盘上（快照没跟上时两次新建撞了）不猜：同一路径两块盘都有的拒绝，只在一块盘上的清单可以单独撤，新建一律拒
+        A_HOME, B_HOME = "/data/lab/labmon", "/data/other/labmon"
+        same = {"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}
+        only_b = {"root": "/data/lab/pa", "jobs": "jobs/b.txt", "project": "pa", "shared": "domain"}
+        save_json(state_dir() / "snapshot.json", {"regs": [{"host": "domain", "home": B_HOME, "queues": [same, only_b]},
+                                                                {"host": "domain", "home": A_HOME, "queues": [same]}]})
+        self._two_disks("solo", "h3")
+        calls = []
+        with mock.patch.object(W, "run_out", side_effect=lambda sub, hid, args, gpus=None, home=None, **kw: calls.append((sub, home)) or (0, "ok")), \
+                mock.patch.object(LS, "need", return_value=None):
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+            self.assertNotEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [])
+            res = A.worker("rm", "domain", ["/data/lab/pa", "jobs/b.txt"], project="pa")
+            self.assertEqual(res["rc"], 0, res)
+            self.assertEqual(calls, [("rm", B_HOME)])
+            with self.assertRaisesRegex(CF.ConfigError, "分在几块共享盘上"):
+                P.domain_home("pa", new=True, root="/data/lab/pa", jobs="jobs/b.txt")
 
 
 class PoolInfraTest(Base):

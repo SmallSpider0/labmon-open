@@ -321,8 +321,8 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
     """labmon worker start|stop|status|add|rm|limit|fit|clean：经 workerctl.run_out 一次 ssh；输出是 worker 打印的原文。
     status 成功时末尾补一行与这台共用 worker 目录的在用主机（home_text，#35 A）；may：普通用户能用哪台（None 不限），只列他能用的。
     hid 是共有池入口（pool 或 pool:<id>，#212）时支持 add、rm、status、fit --list、clean（单池时 pool 自动指向该池）；
-    rm 在清单此刻登记的地方撤（pool.locate）；hid 是域 domain（#671 B4）时只支持 add、rm：add 登记在项目所在共享盘（pool.domain_home），
-    rm 带 --project 按项目定盘，不带按登记查（pool.reg_home）；独占共有池（exclusive=true）内的单台常驻主机禁止直接 worker add。
+    rm 在清单此刻登记的地方撤（pool.locate）；hid 是域 domain（#671 B4）时只支持 add、rm，都在项目的域盘上做（pool.domain_home：已有登记就是那块盘），
+    rm 不带 --project 时按看板上这条登记的项目定；独占共有池（exclusive=true）内的单台常驻主机禁止直接 worker add。
     fit --list（lst）：看与这台共用 worker 目录的在用主机（config.home_peers；池入口展开池内在用主机），在这台上读它们的状态（#35 B）。
     clean（#114、#535）：仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束单格临时，默认 --dry-run，显式 --yes 才删，绝不触碰 projects/ 产物；
     共有池入口按在线在用主机逐台执行并汇总输出，普通用户必须指定本人名下 --project。"""
@@ -337,11 +337,15 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and not project:
                 return usage(f"登记到域 {DOMAIN} 要带 --project <项目>：清单登记在这个项目所在的共享盘上，由它可用算力里那几台逐行认领")
             if len(rest) == 2:
-                # 撤已有的先按看板核到的那条登记定盘（可用算力后来多了别的盘上的主机也撤得掉）；新登记与没核到的按项目定盘
-                rm_home = (P.reg_home(DOMAIN, rest[0], rest[1], exact=True) if sub == "rm" else None) or (
-                    P.domain_home(project) if project else P.reg_home(DOMAIN, rest[0], rest[1]))
-                if not rm_home:
-                    raise ConfigError(f"域 {DOMAIN} 下没有清单 {rest[0]}/{rest[1]} 的登记；带上 --project <项目> 指明在哪个共享盘")
+                # 一个项目的域只在一块盘上（pool.domain_home）：add 新登记只落在那块盘，rm 撤那块盘上的；rm 没带 --project 按看板上这条域登记的项目定
+                pj, sn = project, snapshot()
+                if not pj:
+                    ps = U.reg_projects(sn, rest[0], rest[1], DOMAIN) - {None, ""}
+                    if len(ps) != 1:
+                        raise ConfigError(f"域 {DOMAIN} 下" + (f"清单 {rest[0]}/{rest[1]} 登记在几个项目名下（{'、'.join(sorted(ps))}）" if ps
+                                                               else f"看板上没有清单 {rest[0]}/{rest[1]} 的登记") + "：带上 --project <项目>")
+                    pj = next(iter(ps))
+                rm_home = P.domain_home(pj, new=sub == "add", root=rest[0], jobs=rest[1], snap=sn)
         elif is_entry(hid):
             if sub not in ("add", "rm", "status", "fit", "clean"):
                 return usage(f"算力池入口只支持 worker add / rm / status / fit --list / clean（不支持 worker {sub}）")

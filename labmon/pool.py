@@ -21,7 +21,7 @@ from . import users as U
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
-from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, other_load, other_load_text, path_key, pool_host_id, same_list
+from .worker.pure import DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 
@@ -101,22 +101,67 @@ def may_claim(h: dict) -> bool:
 def domain_projects(regs: list[dict] | None, hk: tuple) -> set[str]:
     """全局快照的登记视图里，worker_home 共享域 hk（config.home_key）的域登记（hosts/domain/shared，#671 B4）有共享清单的项目。"""
     return {str(q["project"]) for x in regs or [] if x.get("host") == DOMAIN and x.get("home")
-            and CF.home_key({"id": DOMAIN, "worker_home": x["home"]}) == hk
+            and _dom_key(x["home"]) == hk
             for q in x.get("queues") or [] if q.get("shared") == DOMAIN and q.get("project")}
 
 
-def domain_hosts(project: str, *, scope: dict | None = None) -> list[dict]:
+def domain_hosts(project: str, *, scope: dict | None = None, home: str | None = None) -> list[dict]:
     """项目 project 在域里能用、会领它的域共享清单的在用主机（#671 B4，与 claim_sources 的域那条同一口径）：可用算力里的自用主机（static_hosts）
-    与借给它的主机（borrowed_hosts），去掉独立主机、出站 Agent 主机、组员自动接入的。queue new domain 按它们定 worker_home、经它们连上去。"""
+    与借给它的主机（borrowed_hosts），去掉独立主机、出站 Agent 主机、组员自动接入的。home 给了只留这块盘上的（会领这块盘上域登记的那几台）。"""
     sc = scope or PJ.compute_scope(project)
     ids = set(sc.get("static_hosts") or ()) | set(sc.get("borrowed_hosts") or ())
-    return [h for h in CF.active_hosts() if str(h["id"]) in ids and not CF.is_standalone(h) and not CF.is_agent(h) and not h.get("member_auto")]
+    hk = _dom_key(home) if home else None
+    return [h for h in CF.active_hosts() if str(h["id"]) in ids and not CF.is_standalone(h) and not CF.is_agent(h) and not h.get("member_auto")
+            and (hk is None or CF.home_key(h) == hk)]
 
 
-def domain_home(project: str, *, scope: dict | None = None) -> str:
-    """项目 project 的域在哪个 worker_home（#671 B4）：domain_hosts 都在同一个共享盘上时取它；一台都没有、或分在几个共享盘上时报 ConfigError（说清楚怎么办）。"""
-    hs = domain_hosts(project, scope=scope)
-    homes = {CF.home_key(h): h["worker_home"] for h in hs}
+def _dom_key(home: str) -> tuple:
+    return CF.home_key({"id": DOMAIN, "worker_home": home})
+
+
+def domain_reg_homes(project: str, snap: dict | None = None, root: str | None = None, jobs: str | None = None) -> dict[tuple, str]:
+    """全局快照的登记视图里，项目 project 的域登记（hosts/domain/shared）在哪几块盘上：{home_key: worker_home}。
+    给了 jobs 只看这条清单（root 给了按 same_list 比，没给按清单相对路径比）。"""
+    snap = snapshot() if snap is None else snap
+    nj = norm_path(jobs.strip()) if jobs and not root else None
+
+    def hit(q: dict) -> bool:
+        if q.get("project") != project:
+            return False
+        if root and jobs:
+            return same_list(q, root, jobs)
+        return nj is None or norm_path(str(q.get("jobs") or "")) == nj
+    return {_dom_key(x["home"]): x["home"] for x in (snap or {}).get("regs") or []
+            if x.get("host") == DOMAIN and x.get("home") and any(hit(q) for q in x.get("queues") or [])}
+
+
+def domain_home(project: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
+                snap: dict | None = None, scope: dict | None = None) -> str:
+    """项目 project 的域在哪块共享盘（唯一实现，#671 B4）。一个项目的域登记只在一块盘上（总控 2026-12-05 定，#699 方向 A）：
+    - 看板上已有它的域登记：就是登记所在的那块盘。看、调已有清单（queue ls/par/retry/rm/move/kill、worker rm、页面撤回与搬走）都走它，不看眼下的可用算力；
+      新建（new：queue new、worker add、搬进域）也只落在这块盘上，可用算力里已没有这块盘上的主机时报错，先撤掉或搬走旧的；
+    - 还没有：按可用算力（domain_hosts），要都在同一块盘上。
+    登记分在几块盘上（只会是快照没跟上时两次新建撞在一起）不猜：报错说清楚；看已有清单时给了 jobs、这条清单只在其中一块盘上的取那块，好把多出来的撤掉或搬走。
+    定不了时报 ConfigError（调用方按 409 报）。"""
+    snap = snapshot() if snap is None else snap
+    have = domain_reg_homes(project, snap)
+    fix = f"先撤掉（labmon worker rm {DOMAIN} <目录> <清单> --project {project}）或搬到别的主机，刚撤的等下一轮采集（约 1 分钟）"
+    if len(have) > 1:
+        one = domain_reg_homes(project, snap, root, jobs) if jobs and not new else {}
+        if len(one) == 1:
+            return next(iter(one.values()))
+        raise CF.ConfigError(f"项目 {project} 的{CF.DOMAIN_LABEL}登记分在几块共享盘上（{'、'.join(sorted(have.values()))}）：一个项目的域只能在一块盘上，"
+                             f"{fix}" + (f"；清单 {jobs} 几块盘上都有，动不了" if jobs and not new else ""))
+    if have and not new:
+        return next(iter(have.values()))
+    homes = {CF.home_key(h): h["worker_home"] for h in domain_hosts(project, scope=scope)}
+    if have:
+        hk, home = next(iter(have.items()))
+        if hk in homes:
+            return home
+        raise CF.ConfigError(f"项目 {project} 的{CF.DOMAIN_LABEL}已登记在 {home}，可用算力里已没有这块盘上的主机"
+                             + (f"（眼下在 {'、'.join(sorted(homes.values()))}）" if homes else "")
+                             + f"：一个项目的域只能在一块盘上，要在别的盘上新建，{fix}")
     if not homes:
         raise CF.ConfigError(f"项目 {project} 的可用算力里没有共享盘上的主机（自用主机或借给它的主机），用不了域入口 {DOMAIN}：先在项目「管理 → 主机与队列 → 可用算力」勾上主机")
     if len(homes) > 1:
@@ -209,10 +254,9 @@ def locate(root: str, jobs: str, snap: dict | None = None, pid: str | None = Non
     return want_phid or POOL
 
 
-def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: dict | None = None, *, exact: bool = False) -> str | None:
+def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: dict | None = None) -> str | None:
     """从快照 regs 里查目标主机/池入口 hid（优先精确匹配 root+jobs）对应的共享域 worker_home；找不到返回 None。
-    用于强制删除命名池后，按残留登记的共享域精准代办 worker rm，避免跨共享域误连；同盘域 domain 的移除与搬走（#671 B4）按它定盘，
-    exact=True 只认精确匹配到的那条（不退回这一项下随便一块盘）。"""
+    用于强制删除命名池后，按残留登记的共享域精准代办 worker rm，避免跨共享域误连。"""
     snap = snapshot() if snap is None else snap
     fallback = None
     for x in (snap or {}).get("regs") or []:
@@ -223,7 +267,7 @@ def reg_home(hid: str, root: str | None = None, jobs: str | None = None, snap: d
             return h
         if fallback is None and h:
             fallback = h
-    return None if exact else fallback
+    return fallback
 
 
 def _has_override(st: dict, kind: str, t: float, *, skip_target: str | tuple[str, ...] | None = None) -> bool:

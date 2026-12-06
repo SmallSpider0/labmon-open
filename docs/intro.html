@@ -1058,7 +1058,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj</code>
           <text class="s" x="16" y="218">箭头是“来拉”：清单不落到某一台，哪台此刻放得下哪台领下一行</text>
         </svg>
       </div>
-      <figcaption>池和域走同一套共享协议（认领、冻结、待核验、<code>queue retry</code>），区别只在谁来领：池按成员领整池，域按项目领。项目能用的主机分在几块共享盘上时定不了盘，<code>queue new domain</code> 会报错，改为登记到某一台。</figcaption>
+      <figcaption>池和域走同一套共享协议（认领、冻结、待核验、<code>queue retry</code>），区别只在谁来领：池按成员领整池，域按项目领。一个项目的域只在一块盘上：已有域清单就一直用那块盘，可用算力换到别的盘时要先撤掉或搬走旧的才能新建；还没有时项目能用的主机分在几块共享盘上就定不了盘，<code>queue new domain</code> 会报错，改为登记到某一台。</figcaption>
     </figure>
     <details><summary>细节：外援的边界、积压推演、要提醒会话的两件事</summary><div class="in">
       <ul>

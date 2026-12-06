@@ -1580,7 +1580,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
 
 def is_entry(hid) -> bool:
     """命令行与接口里写的 host 是不是共享清单入口而不是某一台主机（唯一实现，#671 B4）：算力池 pool、pool:<id>（写错的 pool:… 也算，由 resolve_pool 报错）
-    或域 domain。路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按主机鉴权，池按成员（resolve_pool），域按项目可用算力（pool.domain_home）。"""
+    或域 domain。路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按主机鉴权，池按成员（resolve_pool），域按项目（pool.domain_home 定在哪块盘）。"""
     return isinstance(hid, str) and (is_shared_host(hid) or hid.startswith(POOL_PREFIX))
 
 
@@ -2435,7 +2435,7 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
     从用户级主机清单取（同 _resolve_hosts，他人 member_auto 按项目主人降级为已归还态，#244），已在的主机不动；队列在已归还的主机上、项目里又没有能代读它的在用主机时，
     也从清单里补一台（_reader 的规则）；队列补全同 load（主机换了，代读的主机跟着重算）。用户级主机清单里也没有的主机，它的队列丢掉。
     算力池里的登记（host 为 POOL，#24）：补一台合成主机 {id: pool, pool: true}（不探测），代读它的在用主机项目里没有时补进来、标 reader_only；
-    域 domain 的共享清单（#671 B4）同样补一台 {id: domain, pool: true}，worker_home 取登记所在的盘（collect.reg_queues 带的 reg_home）。
+    域 domain 的共享清单（#671 B4）同样补一台 {id: domain, pool: true}，worker_home 取项目的域登记所在的那块盘（collect.reg_queues 带的 reg_home，一个项目只在一块盘上）。
     scope_hosts 非 None 时（#417）：按项目级可用算力范围（projects.compute_scope）唯一收口——范围内主机按 scope_hosts 顺序补全并前置，
     不在范围内但仍有队列或仍在跑跨机任务（extra_hosts）的主机保留并标 out_of_scope=True（仅代读的标 reader_only=True），无队列的历史僵尸主机直接丢弃。"""
     eff_owner = _project_owner(cfg.get("id"), owner)
@@ -2472,7 +2472,9 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
             pm = {}
     for phid in list(dict.fromkeys(q["host"] for q in queues if is_shared_host(q.get("host")) and q["host"] not in ids)):
         if phid == DOMAIN:
-            home = next((q["reg_home"] for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), None)
+            # 一个项目的域登记只在一块盘上（pool.domain_home 在 queue new、worker add、搬进域时守住，#699）：登记所在的那块盘就是域盘。
+            # 分在几块盘上只会是快照没跟上时两次新建撞在一起，那时对它的各项操作都报 409 让先撤掉一块；这里取排在前面的那块，不随车道顺序变
+            home = min((q["reg_home"] for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), default=None)
             if not home:
                 continue
             hosts.append(_norm_host({"id": DOMAIN, "label": DOMAIN_LABEL, "pool": True, "pool_id": DOMAIN, "worker_home": home}))

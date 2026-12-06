@@ -1717,8 +1717,8 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs, {"home": None, "expect_project": "exp"})
 
     def test_reg_rm_and_move_domain_home_from_snapshot(self):
-        """#671 B4（Codex 审查）：普通用户在页面上撤回、搬走同盘域 domain 的登记：请求里的 home 不算数（_own 清掉），
-        按看板上核过的那条域登记所在的共享盘代办（pool.reg_home exact），不再一律报“要指明在哪个共享盘”。"""
+        """#671 B4（Codex 审查）：在页面上撤回、搬走同盘域 domain 的登记：请求里的 home 不算数，按 pool.domain_home 定的盘代办
+        （一个项目的域只在一块盘上；分在两块盘上时只在一块上的那条可以单独撤，一次撤两块盘上的 409）。"""
         amy = make_token("amy", role="user", scopes=("project",))
         PJ.put_config("exp", 'id = "exp"\n', owner="amy")
         K.hosts_file().write_text('[[hosts]]\nid = "a"\nssh = "remote-a"\nworker_home = "/disk1/labmon"\nusers = ["amy"]\n')
@@ -1737,10 +1737,17 @@ class AuthTest(unittest.TestCase):
                 {"root": "/disk1/exp", "jobs": "d.txt"}, {"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=amy)
             self.assertEqual(st, 409, r)                                                   # 分在两块盘上：一次只动一块盘上的
             run.assert_not_called()
-        # 搬走：来源盘按看板核到的那条定，请求里伪造的 home 绕不过“不在同一块共享盘”
-        with mock.patch.object(S.PO, "domain_home", return_value="/disk1/labmon"):
-            self.assertIsNone(S._domain_reg_home([{"root": "/disk1/exp", "jobs": "nope.txt"}]))
-            self.assertEqual(S._domain_reg_home([{"root": "/disk2/exp", "jobs": "other.txt", "home": "/disk1/labmon"}]), "/disk2/labmon")
+            # 管理员也不信请求里的 home：按 pool.domain_home 定的盘代办（#699）
+            boss = make_token("boss", role="admin", scopes=("admin", "project"))
+            st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "home": "/fake", "project": "exp",
+                                                     "items": [{"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=boss)
+            self.assertEqual(st, 200, r)
+            self.assertEqual(run.call_args.kwargs.get("home"), "/disk2/labmon")
+        # 搬走：从域搬出的来源盘按 pool.domain_home 定，请求里伪造的 home 绕不过“不在同一块共享盘”
+        with mock.patch.object(S.W, "run_out", return_value=(0, "完成")) as run:
+            with self.assertRaisesRegex(K.ConfigError, "不在同一块共享盘"):
+                S.reg_move("a", [{"host": "domain", "project": "exp", "root": "/disk2/exp", "jobs": "other.txt", "home": "/disk1/labmon"}])
+            run.assert_not_called()
 
     def test_focus_owner_and_isolation(self):
         """#535：优先、撤销优先向项目主人开放（页面与命令行两个入口，仅本人名下项目，绝不越权动他人项目或无权主机）；权重仍仅限管理员。"""

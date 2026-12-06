@@ -649,19 +649,16 @@ def _reg_pool_id(reg_host: str, q: dict) -> str | None:
     return q.get("shared") or (WP.pool_id_of(reg_host) if WP.is_pool_id(reg_host) else None)
 
 
-def _entry_target(who: U.Ident | None, project: str, hid: str, *, existing: bool = False) -> tuple[dict | None, str | None]:
+def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
+                  snap: dict | None = None) -> tuple[dict | None, str | None]:
     """命令里的 host 是共享清单入口时它指向哪（#671 B4）：(池配置, 域的 worker_home)。池走 resolve_pool（普通用户只解析到自己是成员的池，
-    没有就 403，管理员 404）；域走 pool.domain_home（项目可用算力里共享盘上的主机定 worker_home，没有或分在几个盘上 409）。
-    existing=True（操作已有清单：_resolve_reg、ls_queues）时域不按眼下的可用算力定盘，返回 None：按看板核到的那条登记所在的盘（_host_matches 认哪块盘都行），
-    可用算力后来多了别的盘上的主机也照样能看、能调已有清单；只有新建（new_queue）要求可用算力只落在一块盘上。
-    不是入口的为 (pool_for_target 所属的池, None)。"""
+    没有就 403，管理员 404）；域走 pool.domain_home（一个项目的域只在一块盘上：已有登记就是那块盘，new 新建也只能落在那里；定不了 409），
+    root、jobs 只在域登记分在几块盘上时用来认这条清单在哪块。不是入口的为 (pool_for_target 所属的池, None)。"""
     if not CF.is_entry(hid):
         return pool_for_target(hid, who=who), None
-    if hid == WP.DOMAIN and existing:
-        return None, None
     if hid == WP.DOMAIN:
         try:
-            return None, PO.domain_home(project)
+            return None, PO.domain_home(project, new=new, root=root, jobs=jobs, snap=snap)
         except CF.ConfigError as e:
             raise QueueError(409, str(e)) from e
     try:
@@ -676,8 +673,8 @@ def _entry_target(who: U.Ident | None, project: str, hid: str, *, existing: bool
 
 
 def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None, dom_home: str | None = None, reg_home: str | None = None) -> bool:
-    if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份：给了 dom_home 只认那块盘上的，操作已有清单时（None）哪块盘上的都认，按登记的 home 走
-        return reg_host == want_host and (dom_home is None or str(reg_home or "").rstrip("/") == str(dom_home).rstrip("/"))
+    if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份，一个项目只在一块盘上（_entry_target 定的 dom_home）：只认那块盘上的
+        return reg_host == want_host and bool(dom_home) and str(reg_home or "").rstrip("/") == str(dom_home).rstrip("/")
     if reg_host == want_host:
         return True
     if pcfg is not None:
@@ -704,7 +701,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
 
     snap = snapshot() if snap is None else snap
     want_pool_entry = CF.is_entry(hid)
-    pcfg, dom_home = _entry_target(who, project, hid, existing=True)
+    pcfg, dom_home = _entry_target(who, project, hid, root=root, jobs=jobs, snap=snap)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
             try:
@@ -1748,7 +1745,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
 
     snap = snapshot() if snap is None else snap
     want_pool = bool(host and (CF.is_entry(host)))
-    pcfg, dom_home = _entry_target(who, project, host, existing=True) if host else (None, None)
+    pcfg, dom_home = _entry_target(who, project, host, root=root, jobs=jobs, snap=snap) if host else (None, None)
     if who is not None and host and not want_pool:
         if who.role == "admin":
             try:
@@ -2455,8 +2452,8 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     allow_outside = False
     non_owner_personal = False
     eff_pool: dict | None = None
-    if hid == WP.DOMAIN:                     # 域（#671 B4）：项目可用算力里共享盘上的那几台一起逐行领，登记在它们的 worker_home 下的 hosts/domain/shared
-        _, target_home = _entry_target(who, project, hid)
+    if hid == WP.DOMAIN:                     # 域（#671 B4）：登记在项目的域盘（pool.domain_home new：已有登记的那块盘，没有时按可用算力）下的 hosts/domain/shared
+        _, target_home = _entry_target(who, project, hid, new=True, snap=snap)
         target_hid, standalone = WP.DOMAIN, False
     elif want_pool:
         try:
@@ -2507,7 +2504,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             if not allow_outside:
                 data_root = host_data_root
 
-    if err := PJ.check_compute_target(project, target_hid, who=who):
+    if err := PJ.check_compute_target(project, target_hid, who=who, snap=snap):
         raise QueueError(403, err)
 
     src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap) if env_from else None
@@ -2699,10 +2696,12 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
     want_pool = CF.is_entry(hid)
     pcfg: dict | None = None
-    if hid == WP.DOMAIN:                       # 域（#671 B4）：在这个项目会领域共享清单的那几台上找（pool.domain_hosts）
-        target_hosts = [str(h["id"]) for h in PO.domain_hosts(project)]
+    if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
+        snap = snapshot() if snap is None else snap
+        _, dom_home = _entry_target(who, project, hid, snap=snap)
+        target_hosts = [str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)]
         if not target_hosts:
-            raise QueueError(409, f"项目 {project} 的可用算力里没有共享盘上的主机，域 {WP.DOMAIN} 下没有能跑它的主机")
+            raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，域 {WP.DOMAIN} 下没有能跑它的主机")
         target_label = CF.DOMAIN_LABEL
     elif want_pool:
         try:
