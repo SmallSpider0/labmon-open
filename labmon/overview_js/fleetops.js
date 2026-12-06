@@ -405,7 +405,7 @@ function renewWarn(x, {local = true, risk = true} = {}) {
   if (x.lease_end && leaseLeft(x.lease_end) > 2 * 86400) w.push(`租期还${leaseRem(x.lease_end)}，不急`);
   return w;
 }
-// 批量续租的抽屉（#14；#/fleet/renew，从提醒条点的 #/fleet/renew/<id> 只勾那一台）：一台一行，勾选、状态、租期，下一行要注意的；
+// 批量续租的抽屉（#14；#/hosts/scm/renew，从提醒条点的 #/hosts/scm/renew/<id> 只勾那一台）：一台一行，勾选、状态、租期，下一行要注意的；
 // 勾上了又有风险的（FRISKY）在本行勾「已说好」。勾选记在 RPICK（按抽屉地址建、关抽屉清掉）；没登录时验证码出在底部（FCAP.pop = "renew"），开始后进度在顶上；
 // 输验证码、提交中勾选锁住（lock）：要提交的已记进 FCAP.next，改了也不会跟着变
 let RPICK = null;          // {key: 抽屉地址, sel: 勾了要续的, ack: 勾了「已说好」的, busy}

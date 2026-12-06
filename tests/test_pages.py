@@ -449,7 +449,7 @@ const {mkCtx, run, leak} = require("./tests/pages/dom.js");
 const src = fs.readFileSync(process.argv[1], "utf8");
 const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-const C = mkCtx(src, snap, {hash: "#/fleet/colab", filename: "overview.js", me});
+const C = mkCtx(src, snap, {hash: "#/hosts/colab", filename: "overview.js", me});
 run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
 const html = C.document.getElementById("view").innerHTML;
 if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));

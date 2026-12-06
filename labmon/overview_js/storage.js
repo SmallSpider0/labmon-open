@@ -20,7 +20,7 @@ function sharedBar(x, thin) {
   if (x.rest.length) segs.push(seg(P(x.sum(x.rest)), "var(--muted)", `我们的其他目录 ${g1(x.sum(x.rest))} GiB（没登记队列的项目、旧目录）\n${dirList(x.rest)}`, thin ? "" : "其他目录"));
   const oc = "color-mix(in srgb, var(--muted) 45%, var(--soft))";          // 别人的用量淡一些，突出我们自己的
   segs.push(x.others == null ? seg(P(Math.max(0, x.used - x.ours)), oc, `其余已用 ${g1(Math.max(0, x.used - x.ours))} GiB（还有 ${x.pending} 个目录没统计完，暂不区分我们的与别人的）`, "", "hatch")
-    : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在组内服务器的「共享盘」`, thin ? "" : "其他人", "hatch"));
+    : seg(P(x.others), oc, `其他人的 ${g1(x.others)} GiB（总已用 − 我们目录下的）；按人看在「共享盘」页`, thin ? "" : "其他人", "hatch"));
   const marks = x.dk.warn_gb ? `<b style="left:${100 - P(x.dk.warn_gb)}%" ${tip(`剩余低于 ${x.dk.warn_gb} GiB 告警`)}></b>` : "";
   return segBar(segs, {cls: `bar ${thin ? "thin" : "big"}`, style: "flex:1", marks});
 }
@@ -31,7 +31,7 @@ const G = b => b == null ? "—" : b >= GIB ? g1(b / GIB) + " GiB" : Math.round(
 let DISK_DET = {d: null, gen: null, busy: false, err: null, errGen: null, req: 0};
 function diskDetailVisible() {
   const r = route();
-  return (r.kind === "fleet" && r.tab === "disk") || r.kind === "host" || r.drw?.k === "person";
+  return r.kind === "disk" || r.kind === "host" || r.drw?.k === "person";
 }
 function diskDetailData() {
   const K = D.disk;
