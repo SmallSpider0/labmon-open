@@ -1339,7 +1339,7 @@ class BackendCapsMigrationIntegrationTest(unittest.TestCase):
                 )
                 r = subprocess.run(["node"], input=probe_js, capture_output=True, text=True, timeout=20)
                 self.assertEqual(r.returncode, 0, f"前端 10 档案单源校验失败：\n{r.stderr}\n{r.stdout}")
-                self.assertIn("OK:10", r.stdout)
+                self.assertIn(f"OK:{len(CP.CAP_PROFILES)}", r.stdout)
             finally:
                 if old_state is None:
                     os.environ.pop("LABMON_STATE", None)

@@ -269,12 +269,15 @@ def revoke_token(hid: str, by: str = "") -> bool:
     return removed
 
 
-def _active_agent_host(hid: str) -> dict | None:
-    """查找在用且连通方式为 agent 的主机配置（含常驻 Agent 主机与活跃临时 Agent 主机）；已归还、已释放或切回 ssh 返回 None。"""
+def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, instance_id: str | None = None) -> dict | None:
+    """查找在用且连通方式为 agent 的主机配置（含常驻 Agent 主机与活跃临时 Agent 主机）；已归还、已释放或切回 ssh 返回 None。
+    allow_offline_ephemeral=True 仅供 Agent 鉴权与同步协议端点复用：允许心跳超 TTL 但未释放、未被新实例替代且令牌未过期的临时实例重新同步。"""
     for h in active_hosts():
         if str(h.get("id")) == str(hid) and CP.host_caps(h).link == "agent":
             return h
     from . import ephemeral as EP
+    if allow_offline_ephemeral:
+        return EP.auth_agent_host(hid, instance_id=instance_id)
     return EP.active_agent_host(hid)
 
 
@@ -298,7 +301,11 @@ def auth(headers, *, t: float | None = None) -> AgentIdent:
         exp = rec.get("expires_at")
         if isinstance(exp, (int, float)) and t > float(exp):
             raise U.Denied(401, f"临时主机 {hid} 的 Agent 令牌已过期")
-    h = _active_agent_host(hid)
+    h = _active_agent_host(
+        hid,
+        allow_offline_ephemeral=is_eph_tok,
+        instance_id=str(rec["instance_id"]) if is_eph_tok and rec.get("instance_id") else None,
+    )
     if h is None:
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道、已归还或已释放")
     if is_eph_tok:
@@ -925,7 +932,7 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
     返回 (响应 JSON, 是否应唤醒 overview 采集, 应唤醒的项目 id 集合)。"""
     LS.need("Agent 状态同步")
     t = time.time() if t is None else t
-    h = _active_agent_host(hid)
+    h = _active_agent_host(hid, allow_offline_ephemeral=True)
     if h is None:
         raise U.Denied(401, f"主机 {hid} 未启用 Agent 通道或已归还")
     if not isinstance(body, dict):
@@ -1067,6 +1074,7 @@ def sync(hid: str, body: dict, *, t: float | None = None) -> tuple[dict, bool, s
                     enriched_usage = []
                     for row in usage:
                         r2 = dict(row)
+                        r2["eph"] = 1
                         if accel_v and not r2.get("accel"):
                             r2["accel"] = accel_v
                         if cu_v is not None and r2.get("cu_rate") is None:

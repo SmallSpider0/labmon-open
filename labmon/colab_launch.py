@@ -121,13 +121,40 @@ def _print_tail(tail: str, log: str) -> None:
         print("    " + ln, file=sys.stderr)
 
 
-def _remote_env(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
-    """远端子进程要的 LABMON_TOKEN / LABMON_URL：参数里写了的不带；令牌取本机环境，地址取本机环境或 labmon url 现成拼的推模式入口。"""
+def _strip_secret_opts(argv: List[str], opts: Tuple[str, ...]) -> List[str]:
+    """从透传给远端的命令行参数中剥离显式令牌选项，避免令牌出现在远端进程命令行中。"""
+    out: List[str] = []
+    opt_set = set(opts)
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            out.extend(argv[i:])
+            break
+        if tok in opt_set:
+            i += 2
+            continue
+        if any(tok.startswith(o + "=") for o in opt_set):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """远端子进程要的 LABMON_TOKEN / LABMON_AGENT_TOKEN / LABMON_URL：
+    - worker 子命令若提供 --agent-token 或本机 LABMON_AGENT_TOKEN，仅下发 LABMON_AGENT_TOKEN，不要求额外提供用户 project 令牌（#739）；
+    - 令牌一律放进远端子进程环境变量，地址取参数、本机环境或 labmon url 现成拼的推模式入口。"""
     env: Dict[str, str] = {}
-    if not ns.token:
-        tok = (os.environ.get("LABMON_TOKEN") or "").strip()
+    ag_tok = ((getattr(ns, "agent_token", None) or os.environ.get("LABMON_AGENT_TOKEN") or "").strip()) if sub == "worker" else ""
+    if ag_tok:
+        env["LABMON_AGENT_TOKEN"] = ag_tok
+    else:
+        tok = ((getattr(ns, "token", None) or os.environ.get("LABMON_TOKEN") or "").strip())
         if not tok:
-            return None, "本机没有 LABMON_TOKEN（project 令牌），远端没法上报；先在本机 export LABMON_TOKEN 再 launch"
+            hint = "（或为 worker 提供 --agent-token / LABMON_AGENT_TOKEN）" if sub == "worker" else ""
+            return None, "本机没有 LABMON_TOKEN（project 令牌）{}，远端没法上报；先在本机 export LABMON_TOKEN 再 launch".format(hint)
         env["LABMON_TOKEN"] = tok
     if not ns.url:
         url = (os.environ.get("LABMON_URL") or "").strip()
@@ -178,20 +205,22 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
     else:
-        env, err = _remote_env(ns)
+        env, err = _remote_env(ns, sub=sub)
         if err:
             print("[labmon] {}".format(err), file=sys.stderr)
             return 2
         if sub == "worker":
+            clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"))
             remote.update(
-                argv=["ephemeral", *rest],
+                argv=["ephemeral", *clean_rest],
                 env=env,
                 log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                 zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
                 zipapp_z=None if a.client else _worker_zipapp_blob(),
             )
         else:
-            remote.update(argv=[sub, *rest], env=env,
+            clean_rest = _strip_secret_opts(rest, ("--token",))
+            remote.update(argv=[sub, *clean_rest], env=env,
                           log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                           client_path=a.client or "{}/labmon_ephemeral.py".format(LE.LAUNCH_DIR),
                           client_z=None if a.client else _client_blob(),

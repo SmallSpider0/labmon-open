@@ -937,6 +937,7 @@ CAP_PROFILE_SHORT: dict[str, str] = {
     "leased_other": "外租独立机",
     "pool_member": "算力池成员",
     "colab_ephemeral": "Colab 临时机",
+    "colab_agent": "Colab(Agent)",
 }
 
 

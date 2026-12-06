@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import re
 import threading
 import time
@@ -342,14 +341,8 @@ def validate_new_queue_name(jobs: str) -> str:
 
 
 def external_run_dirs(data_root: str, project: str, root: str, jobs: str) -> tuple[str, str, str]:
-    """独立主机原地直跑外置运行目录（唯一实现，#422）：
-    返回 (<data_root>/runs/<project>/<slug>/state, <data_root>/runs/<project>/<slug>/logs, <slug>)，
-    其中 slug = <stem>_<hash6>（按规整后的清单全路径取 6 位摘要，避免同项目不同原地目录的同名清单撞目录）。"""
-    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", jobs[:-4]).strip("_") or "queue"
-    digest = hashlib.sha1(WP.path_key(WP.list_path(root, jobs)).encode("utf-8")).hexdigest()[:6]
-    slug = f"{stem}_{digest}"
-    base = WP.list_path(data_root, f"runs/{project}/{slug}")
-    return WP.list_path(base, "state"), WP.list_path(base, "logs"), slug
+    """独立主机与临时 Agent 主机原地直跑外置运行目录（复用唯一实现 worker.pure.external_run_dirs，#422/#739）。"""
+    return WP.external_run_dirs(data_root, project, root, jobs)
 
 
 def build_env_text(jobs: str, base_env: str | None = None, *,

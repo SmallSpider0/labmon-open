@@ -585,6 +585,7 @@ class LabmonAgent:
         self._bundle_sha: Optional[str] = self._read_bundle_sha()
         self._ev_offset: int = 0
         self._usage_offset: int = 0
+        self._last_sync_has_more: bool = False
         self._log_offset: int = 0
         self._first_sync: bool = True
         self._batch_bytes: int = 512 * 1024  # 单类 JSONL 批次默认字节预算（512 KiB），遇 413 自动减半缩批
@@ -1145,6 +1146,7 @@ class LabmonAgent:
         self._minimal_sync_once = False
         self._ev_offset = next_ev_off
         self._usage_offset = next_usage_off
+        self._last_sync_has_more = bool(more_ev or more_usage)
         if not skip_probe and not minimal:
             self._first_sync = False
             if self._batch_bytes < 512 * 1024:
@@ -1976,6 +1978,17 @@ class EphemeralAgent(LabmonAgent):
             self.jobs_file or self.unassign or self.unassign_delay > 0.0 or self.fail_grace > 0.0 or self.keep_vm
         )
 
+    def _apply_host_cfg(self, hc: dict) -> bool:
+        """临时 Agent 锁定容器本地盘目录（防止预颁发令牌场景被服务端缺省路径覆写），仅同步其余配置项。"""
+        if not isinstance(hc, dict):
+            return False
+        patched = dict(hc)
+        patched["data_root"] = self.data_root
+        patched["worker_home"] = self.worker_home
+        patched["local_dir"] = self.local_dir
+        patched["python"] = self.python_bin
+        return super()._apply_host_cfg(patched)
+
     def _build_worker_env(self, extra_env: Optional[Dict[str, str]] = None, *, worker_home: Optional[str] = None) -> Dict[str, str]:
         env = super()._build_worker_env(extra_env=extra_env, worker_home=worker_home)
         env["LABMON_DATA_ROOT"] = self.data_root
@@ -2106,14 +2119,15 @@ class EphemeralAgent(LabmonAgent):
             else:
                 new_txt = "# labmon: par=%d\n%s" % (int(self.par), txt)
             _write_atomic(jp, new_txt)
-        # 若清单旁无 .env，自动指向容器本地盘状态与日志目录，避免在云盘 FUSE 挂载上加锁
+        # 若清单旁无 .env，统一复用 worker.pure.external_run_dirs 生成外置容器本地盘状态与日志目录，
+        # 既避免在云盘 FUSE 挂载上加锁，也保证与 queuectl.read_job_log 的日志目录围栏 100% 一致（#739）
         env_rel = re.sub(r"\.txt$", ".env", rel)
         ep = os.path.join(root, env_rel)
         if not os.path.isfile(ep):
-            slug = re.sub(r"[^A-Za-z0-9_.-]", "_", rel)[:48] or "jobs"
-            run_base = os.path.join(self.data_root, "runs", self.project, slug)
-            st_dir = os.path.join(run_base, "state")
-            log_dir = os.path.join(run_base, "logs")
+            wp = _load_worker_pure(self.worker_home, require="external_run_dirs")
+            if wp is None:
+                raise RuntimeError("缺少 worker/pure.py（external_run_dirs），无法生成容器本地盘队列运行目录")
+            st_dir, log_dir, _slug = wp.external_run_dirs(self.data_root, self.project, root, rel)
             os.makedirs(st_dir, exist_ok=True)
             os.makedirs(log_dir, exist_ok=True)
             _write_atomic(ep, "QUEUE_STATE=%s\nQUEUE_LOGS=%s\n" % (st_dir, log_dir))
@@ -2242,9 +2256,61 @@ class EphemeralAgent(LabmonAgent):
         self._finish_reason = "队列任务已全部完成，自动释放" if self.unassign else "队列任务已全部完成"
         return True
 
-    def _shutdown(self, *, remote_stop: bool = False) -> None:
-        """收尾流程：远程停止时先 drain + 优雅停在跑任务，再停 worker，发终态 closing sync，按需调用 unassign()。"""
+    def _has_pending_tail(self) -> bool:
+        """检查 events.jsonl / usage.jsonl 是否还有尚未确认送达服务端的尾部增量数据。"""
+        hdir = self._host_dir()
+        for fname, off in (("events.jsonl", self._ev_offset), ("usage.jsonl", self._usage_offset)):
+            fp = os.path.join(hdir, fname)
+            try:
+                sz = os.path.getsize(fp)
+            except OSError:
+                continue
+            if sz > 0 and (sz > off or sz < off):
+                return True
+        return False
+
+    def _flush_pending_tails(self, *, budget_s: float = 15.0, max_rounds: int = 64) -> bool:
+        """在发送 closing=True 吊销令牌前，先在非 closing 状态下排空全部增量 usage/events 尾部数据（#739）。"""
+        deadline = time.monotonic() + max(1.0, float(budget_s))
+        fails = 0
+        for _ in range(max_rounds):
+            if not self._has_pending_tail() and not self._last_sync_has_more:
+                return True
+            if time.monotonic() >= deadline:
+                break
+            prev_ev, prev_us = self._ev_offset, self._usage_offset
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("收尾排空增量历史异常：%s" % e)
+                ok, code = False, 0
+            if ok:
+                fails = 0
+                if not self._has_pending_tail() and not self._last_sync_has_more:
+                    return True
+                if self._ev_offset == prev_ev and self._usage_offset == prev_us and not self._last_sync_has_more:
+                    return True
+                continue
+            if code == 401:
+                _log("收尾排空增量历史时令牌失效（401），停止续传")
+                return False
+            if code == 413:
+                # sync_once 已缩批或切降级，不计入失败上限立即重试
+                continue
+            fails += 1
+            if fails >= 3:
+                _log("收尾排空增量历史连续失败 %d 次（最后 HTTP %s）" % (fails, code))
+                return False
+            time.sleep(min(1.0, 0.2 * fails))
+        return (not self._has_pending_tail()) and (not self._last_sync_has_more)
+
+    def _shutdown(self, *, remote_stop: bool = False, auth_failed: bool = False) -> None:
+        """收尾流程：远程停止时先 drain + 优雅停在跑任务，再停 worker，先排空增量历史再发 closing sync，按需调用 unassign()。
+        若因意外 401 退出（auth_failed=True），绝不强杀在跑实验或调用 runtime.unassign() 误释放计费实例。"""
         self._stop.set()
+        if auth_failed and not remote_stop:
+            _log("因鉴权失效（401）退出守护：保留容器内运行状态，不自动调用 runtime.unassign() 避免误释放仍在跑的实验")
+            return
         st = self._read_status_local()
         if remote_stop and isinstance(st, dict):
             # 1. 先 drain 防止 worker 拉新任务，再按进程组优雅终止在跑任务
@@ -2255,25 +2321,42 @@ class EphemeralAgent(LabmonAgent):
             for rj in st.get("running") or []:
                 if isinstance(rj, dict) and isinstance(rj.get("pid"), int) and rj["pid"] > 1:
                     _kill_pgrp(int(rj["pid"]), grace_s=self.grace_s)
-        # 2. 停本地 worker
+        # 2. 停本地 worker，确保终态 usage.jsonl / events.jsonl 全部刷盘
         try:
             self._op_worker_stop({"worker_home": self.worker_home, "reason": "ephemeral_end"})
         except Exception:  # noqa: BLE001
             pass
-        # 3. 发送终态 closing sync（刷完所有尾部 events / usage 并触发看板释放与吊销临时令牌）
-        self._closing = True
+        # 3a. 先在非 closing 状态下排空全部增量 events / usage，确认送达服务端后再触发吊销令牌
+        self._closing = False
         self._grace_until = None
         self._handover_until = None
+        self._flush_pending_tails(budget_s=15.0)
+        # 3b. 发送终态 closing=True sync（失败最多重试 3 次，确认 200 后才结束）
+        self._closing = True
         self._released = True
         self._release_reason = (
             "看板远程停止实例"
             if remote_stop
             else (self._finish_reason or "临时实例已正常退出")
         )
-        try:
-            self.sync_once()
-        except Exception as e:  # noqa: BLE001
-            _log("发送终态释放 sync 失败：%s" % e)
+        closed_ok = False
+        last_code = 0
+        for attempt in range(3):
+            try:
+                ok, code = self.sync_once()
+            except Exception as e:  # noqa: BLE001
+                _log("发送终态释放 sync 异常（第 %d 次）：%s" % (attempt + 1, e))
+                ok, code = False, 0
+            last_code = code
+            if ok:
+                closed_ok = True
+                break
+            if code == 401:
+                break
+            if attempt < 2:
+                time.sleep(0.3 * (attempt + 1))
+        if not closed_ok:
+            _log("终态释放 sync 未获服务端确认（HTTP %s）" % last_code)
         # 4. 按需释放 Colab 计费运行时
         if remote_stop or self.unassign:
             self._unassigned = bool(self._unassign_fn())
@@ -2291,6 +2374,7 @@ class EphemeralAgent(LabmonAgent):
         t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
         t_poll.start()
         backoff = 2.0
+        auth_failed = False
         while not self._stop.is_set() and not self._remote_stop.is_set():
             if self._check_lifecycle():
                 break
@@ -2316,12 +2400,13 @@ class EphemeralAgent(LabmonAgent):
                         self._online_printed = True
                 elif code == 401:
                     _log("临时 Agent 令牌已失效（401），结束运行")
+                    auth_failed = True
                     break
                 else:
                     self._next_sync_mono = time.monotonic() + backoff
                     backoff = min(30.0, backoff * 2.0)
         remote_stop = self._remote_stop.is_set()
-        self._shutdown(remote_stop=remote_stop)
+        self._shutdown(remote_stop=remote_stop, auth_failed=auth_failed)
         return 0
 
 

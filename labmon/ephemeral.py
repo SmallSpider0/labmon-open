@@ -912,7 +912,7 @@ def active_agent_hosts(t: float | None = None) -> list[dict]:
 
 
 def active_agent_host(hid: str, t: float | None = None) -> dict | None:
-    """按 host_id 查找在线临时 Agent 主机配置字典；不存在、非 Agent 模式或已释放返回 None。"""
+    """按 host_id 查找在线且未超时的临时 Agent 主机配置字典；不存在、非 Agent 模式、已超时或已释放返回 None。"""
     if not isinstance(hid, str) or not HOST_ID_RE.fullmatch(hid):
         return None
     rec = load_json(_file(hid), None)
@@ -921,6 +921,22 @@ def active_agent_host(hid: str, t: float | None = None) -> dict | None:
     t = time.time() if t is None else float(t)
     started = float(DP.RUNNING.get("started") or 0)
     if t > _online_deadline(rec, started):
+        return None
+    return _agent_host_cfg(rec)
+
+
+def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
+    """按 host_id 查找可鉴权并允许重新同步的临时 Agent 主机配置字典（#739）：
+    与心跳在线判定解耦——只要未释放、未主动关闭、且（若指定）instance_id 匹配，
+    即使因网络或看板中断超过心跳 TTL（180s）也允许凭有效未过期令牌重新同步恢复在线。"""
+    if not isinstance(hid, str) or not HOST_ID_RE.fullmatch(hid):
+        return None
+    rec = load_json(_file(hid), None)
+    if not isinstance(rec, dict) or not _is_agent_rec(rec):
+        return None
+    if rec.get("released") or rec.get("closing"):
+        return None
+    if instance_id and rec.get("instance_id") != instance_id:
         return None
     return _agent_host_cfg(rec)
 
@@ -1245,10 +1261,12 @@ def sync_agent_state(
         eff_phase = effective_phase(raw_phase, online=(not closing), grace_until=grace_until)
 
         old_state = rec.get("state")
+        old_down_at = rec.get("down_at")
         old_phase = rec.get("phase")
         old_grace = rec.get("grace_until") is not None
         old_ho = rec.get("handover_until") is not None
-        wake = closing or (old_state != "online") or (eff_phase != old_phase) or ((grace_until is not None) != old_grace) or ((handover_until is not None) != old_ho)
+        recovered_from_down = (not closing) and (old_state != "online" or old_down_at is not None)
+        wake = closing or recovered_from_down or (eff_phase != old_phase) or ((grace_until is not None) != old_grace) or ((handover_until is not None) != old_ho)
 
         state = "online"
         down_at = None
@@ -1305,6 +1323,15 @@ def sync_agent_state(
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
+        if recovered_from_down:
+            label = str(rec.get("label") or hid)
+            iid = str(rec.get("instance_id") or "")
+            log_events([{
+                "kind": "host_up",
+                "host": hid,
+                "project": pid,
+                "msg": f"临时 Agent 主机 {label}（{iid}）已恢复同步上线",
+            }], t)
         return {
             "project": pid,
             "want_stop": want_stop,
@@ -2744,7 +2771,7 @@ def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
     """各规格最近观测到的 CU/hr（colab_budget 估排队任务用，#700）：最近 days 天 usage 里带 cu_rate 的 Colab 行，同规格取结束最晚的那条。
     只是 Google 的计价，不带项目与人，所以不按看的人筛。"""
     best: dict[str, tuple[float, float]] = {}
-    for _hid, r in DB.query_usage(queue=EPHEMERAL_QUEUE, since_t=t - days * 86400):
+    for _hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, since_t=t - days * 86400):
         rate, e = _valid_cu_rate(r.get("cu_rate")), r.get("t")
         if not rate or isinstance(e, bool) or not isinstance(e, (int, float)):
             continue
@@ -3909,7 +3936,7 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
 
     # 1) 收齐窗口内的任务区间：(s0, e1, 卡数, cu_rate, 状态, 实例名, accel, 内存上限, 项目)
     spans: list[tuple[float, float, int, float | None, str, str, str, float | None, str]] = []
-    for hid, r in DB.query_usage(queue=EPHEMERAL_QUEUE, projects=allowed_projects, since_t=win_start):
+    for hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, projects=allowed_projects, since_t=win_start):
         pid = str(r.get("p") or "").strip()
         if not pid or (allowed_projects is not None and pid not in allowed_projects):
             continue
