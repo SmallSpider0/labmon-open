@@ -19,8 +19,8 @@ labmon worker status pool[:<池id>]                              # 查看共有�
 labmon worker fit pool[:<池id>] <目录> <清单> --list --project <id>   # 评估该清单在共有池各机可开车道
 labmon queue log <主机|pool[:<池id>]> <清单> <任务名> --project <id>   # 查看任务日志尾部（纯算力池或免 SSH 主机同样支持）
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
-labmon queue new <主机|pool> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成 worker add 登记
-labmon queue par <主机|pool> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
+labmon queue new <主机|pool|domain> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成 worker add 登记
+labmon queue par <主机|pool|domain> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
 labmon queue add <主机|pool> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
 labmon queue rm <主机|pool> <清单> --project <id> --job <任务名>      # 受控原子移除未跑任务行（禁止删除运行中任务）
 labmon queue move --project <id> --from <主机|pool|domain>:<清单> --to <主机|pool|domain>:<清单> --job <任务名> [--before <任务名>]  # 同项目跨清单安全挪行，或同清单内原子重排（省 --before 置尾）
