@@ -2166,6 +2166,58 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             ag._shutdown(remote_stop=True, auth_failed=False)
             poll_thr.join(timeout=3.0)
 
+    def test_project_level_pause_now_and_reset_hist_all_include_ephemeral_agent(self):
+        """审查回归（P2 · 6211387196）：不带 --host 的项目级 pause --now（含 HTTP/CLI 普通用户与管理员）
+        以及 worker reset-hist all 均必须纳入该项目在线临时 Agent，且严格不波及其他项目的临时 Agent。"""
+        PJ.put_config("proj-b", 'id = "proj-b"\ntitle = "B"\n', {}, None, owner="alice")
+        st_a, reg_a = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-pnow-a", "instance_id": "inst-pnow-a",
+        }, token=self.alice_tok)
+        self.assertEqual(st_a, 200, reg_a)
+        st_b, reg_b = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-b", "host_id": "colab-pnow-b", "instance_id": "inst-pnow-b",
+        }, token=self.alice_tok)
+        self.assertEqual(st_b, 200, reg_b)
+
+        # 1. 普通用户经 HTTP POST /api/override/pause（不带 hosts、now=True）：serve.py 的 immediate_hosts 必须含 colab-pnow-a 且不含 colab-pnow-b
+        seen_hosts: list[list[str]] = []
+
+        def _fake_override_each(action, kind, target, hosts, *args, **kwargs):
+            seen_hosts.append(list(hosts))
+            return [{"host": hid, "rc": 0, "out": f"生效中：暂停 {target}"} for hid in hosts]
+
+        with mock.patch.object(W, "override_each", side_effect=_fake_override_each):
+            st_p, resp_p = _http_json(
+                f"{self.base_url}/api/override/pause",
+                method="POST",
+                body={"target": "proj-a", "now": True},
+                token=self.alice_tok,
+            )
+        self.assertEqual(st_p, 200, resp_p)
+        self.assertEqual(resp_p.get("rc"), 0, resp_p)
+        self.assertEqual(seen_hosts, [["colab-pnow-a"]], f"HTTP pause --now 应精准下发至 proj-a 的临时 Agent，实际={seen_hosts}")
+
+        # 2. 直接调用 api.override（管理员/无 immediate_hosts）：同样精准包含 colab-pnow-a 且不含 colab-pnow-b
+        seen_hosts.clear()
+        with mock.patch.object(W, "override_each", side_effect=_fake_override_each):
+            r_adm = A.override("pause", "proj-a", None, None, True, by="admin")
+        self.assertEqual(r_adm["rc"], 0, r_adm)
+        self.assertEqual(seen_hosts, [["colab-pnow-a"]])
+
+        # 3. 同模式校验：worker reset-hist all 同样只命中 proj-a 的活跃临时 Agent
+        reset_targets: list[list[str]] = []
+
+        def _fake_reset_hist(targets, project, **kw):
+            reset_targets.append([str(h["id"]) for h in targets])
+            return [{"hosts": [str(h["id"]) for h in targets], "via": str(targets[0]["id"]),
+                     "home": targets[0]["worker_home"], "rc": 0, "t": time.time(), "name": kw.get("name"), "out": ""}]
+
+        alice_ident = U.Ident(name="alice", role="user", scopes=None, via="token", key="tok-alice")
+        with mock.patch.object(W, "reset_hist", side_effect=_fake_reset_hist):
+            r_rh = A.reset_hist("all", "proj-a", name="exp1", who=alice_ident, may=lambda hid: U.may_host(alice_ident, hid))
+        self.assertEqual(r_rh["rc"], 0, r_rh)
+        self.assertEqual(reset_targets, [["colab-pnow-a"]])
+
 
 if __name__ == "__main__":
     unittest.main()

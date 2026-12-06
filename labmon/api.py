@@ -402,6 +402,28 @@ def _worker_status_text(hid: str, snap: dict | None, projects: set[str], now: fl
     return format_status(e.get("status") or {}, up=worker_on(e), projects=projects, now=now)   # 慢的（#599）进程在：写运行中，状态时刻看得出旧
 
 
+def controllable_hosts_for_project(who: U.Ident | None, project: str, *, may=None) -> list[dict]:
+    """返回 who 可对项目 project 下发即时控制或历史水印的全部活跃主机（常驻 own_hosts + 该项目在线临时 Agent，唯一实现，#739）。"""
+    from . import ephemeral as EP
+    own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
+    seen: set[str] = set()
+    out: list[dict] = []
+    for h in list(own_hosts(who)) + EP.active_agent_hosts():
+        hid = str(h.get("id") or "")
+        if not hid or hid in seen:
+            continue
+        seen.add(hid)
+        if may is not None:
+            if not may(hid):
+                continue
+        elif who is not None and who.role != "admin" and not U.may_host(who, hid):
+            continue
+        if not U.can_host_project(who, h, project, own_projs=own_p):
+            continue
+        out.append(h)
+    return out
+
+
 def override(verb: str, target: str, host_ids: list[str] | None, until: float | None, now: bool, immediate_hosts: list[str] | None = None,
              by: str | None = None, check=None, own: bool = False, who: U.Ident | None = None) -> dict:
     """labmon pause|resume|focus|unfocus|drain|undrain：项目的不带 --host 记在主机清单（所有主机，含之后加入的，#96），带 --host 的、drain 与 --now
@@ -436,12 +458,7 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                 if exp_ids:
                     hs = exp_ids
                 else:
-                    own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
-                    hs = [
-                        str(h["id"]) for h in own_hosts(who)
-                        if (who is None or who.role == "admin" or U.may_host(who, str(h["id"])))
-                        and U.can_host_project(who, h, target, own_projs=own_p)
-                    ]
+                    hs = [str(h["id"]) for h in controllable_hosts_for_project(who, target)]
                 tgt = target
                 if action == "add" and (bad := unknown_project(tgt, require=True)):
                     o.err(f"[labmon] {bad}")
@@ -719,10 +736,8 @@ def reset_hist(hid: str, project: str | None, tag: str | None = None, name: str 
         return o.done(3)
     try:
         if hid == "all":
-            pool_hosts = own_hosts(who)
-            own_p = (U.admin_projects(who) if who.role == "admin" else U.access(who).projects) if who is not None else None
-            cands = [h for h in pool_hosts if may is None or may(str(h["id"]))]
-            targets = [h for h in cands if U.can_host_project(who, h, proj, own_projs=own_p)]
+            cands = [h for h in own_hosts(who) if may is None or may(str(h["id"]))]
+            targets = controllable_hosts_for_project(who, proj, may=may)
             if not targets:
                 if cands:
                     raise U.Denied(403, "在他人共享的个人主机上只能操作你自己名下的项目")
