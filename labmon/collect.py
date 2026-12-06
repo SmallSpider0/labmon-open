@@ -293,6 +293,11 @@ def parse_ephemeral_queue(raw: dict, t: float) -> tuple[dict, list[dict]]:
             "start_ts": j.get("start_ts"), "end_ts": j.get("end_ts"),
             "last_line": j.get("last_line"), "log_mtime": j.get("log_mtime"),
         }
+        if j.get("no_gpu"):
+            row["ngpu"] = 0
+            row["no_gpu"] = True
+        elif j.get("gpus"):
+            row["ngpu"] = len(j["gpus"])
         if j["status"] == "running" and phase:
             row["phase"] = EP.job_phase(j, phase)     # 每路各自的阶段（#684），没报的随实例
         if j.get("progress"):
@@ -1614,6 +1619,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
     fits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
     spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
+    lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
         if not hd["ok"]:
             continue
@@ -1623,11 +1629,26 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
         gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
         unfinished = sum(gpu_left[ln["id"]] for ln in lanes if not ln.get("holding") and not ln.get("paused") and not ln.get("dep"))
-        # 按时/按 CU 计费临时实例（#690 S7 / #726）：非 running 阶段（抢卡/准备/失败保修）不报 gpu_idle，其余按 CU/hr 收紧门槛
-        in_prep_phase = tight_idle and (
-            not EP.is_running_phase(hd.get("phase"))
-            or (bool(lanes) and all(ln.get("prep") for ln in lanes if gpu_left[ln["id"]] > 0))
-        )
+        # 按时/按 CU 计费临时实例（#690 S7 / #726）：
+        # 实例级非 running 阶段（provisioning/staging/grace）豁免；
+        # 否则仅当本机全部未完成要卡任务都在非 running 准备阶段时才豁免（batch --par 2 一路 staging、一路 running 时不豁免）
+        if tight_idle:
+            if not EP.is_running_phase(hd.get("phase")):
+                in_prep_phase = True
+            else:
+                active_gpu_jobs = [
+                    j for j in snap["jobs"]
+                    if (j.get("host") or lane_host_map.get(j.get("lane"))) == hd["id"]
+                    and j.get("status") in ("running", "queued")
+                    and not j.get("hold")
+                    and not j.get("no_gpu")
+                ]
+                in_prep_phase = bool(active_gpu_jobs) and all(
+                    j.get("status") == "running" and not EP.is_running_phase(j.get("phase"))
+                    for j in active_gpu_jobs
+                )
+        else:
+            in_prep_phase = False
         if tight_idle:
             if EP._valid_cu_rate(hd.get("cu_rate")) is None and spec_rates is None:
                 spec_rates = EP.spec_cu_rates(t)
@@ -1635,10 +1656,17 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         else:
             eff_min, rate_desc = float(al_cfg["gpu_idle_min"]), ""
         win = eff_min * 60
-        recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x.get("ok")]
-        # 每次采样看各卡近 10 分钟的吃满程度（busy：只有保活时按 0，#51），不看瞬时值：数据加载的空档不会误报，保活也挡不住；
-        # 没有 worker 的主机（采样里没有 busy）只有探针的瞬时值
         hs = hstate.setdefault(hd["id"], {})
+        # 同 host_id 更换 instance_id 时重置空转段、切入时刻与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726）
+        inst_id = hd.get("instance_id") if tight_idle else None
+        if inst_id:
+            if hs.get("instance_id") and hs["instance_id"] != inst_id:
+                hs["gpu_idle"] = None
+                hs["work_since"] = 0
+                hs["inst_since"] = round(t)
+            hs["instance_id"] = inst_id
+        inst_since = (hs.get("inst_since") or 0) if inst_id else 0
+        recent = [x for x in hist if x.get("host") == hd["id"] and t - x["t"] <= win + 60 and x["t"] >= inst_since and x.get("ok")]
         # 记录主机从空闲（无待办要卡任务）切入有要卡任务的时刻（#491）：刚切入未满 win 秒时不拿提交前空闲保活历史顶锅；
         # 旧状态缺键时 hs.get("work_since") 为 None（非 0），ws==0 → work_long==True，不压制已持续空转的老项目首轮告警
         if not unfinished or in_prep_phase:

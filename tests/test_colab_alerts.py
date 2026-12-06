@@ -346,6 +346,131 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("产物落盘：/content/work/runs/j1（容器本地盘", buf.getvalue())
 
+    # ---------------- Codex P2 回归用例（5 条全覆盖） ----------------
+
+    def test_p2_explicit_no_gpu_job_on_gpu_instance_no_false_idle(self):
+        """P2-1：有 GPU 的 A100 实例上只跑显式 gpus=[] 的 CPU 任务，空转 5 分钟不得误报 gpu_idle。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        for dt in (0, 300):
+            EP.push({
+                "project": "proj-colab",
+                "host_id": "colab-nogpu-job",
+                "instance_id": "inst-nogpu",
+                "label": "Colab A100 CPUJob",
+                "accel": "A100",
+                "cu_rate": 11.8,
+                "started_at": T0 - 600,
+                "phase": "running",
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 0, "mem_total": 40960}],
+                "jobs": [{"id": "cpu_only_task", "status": "running", "gpus": [], "start_ts": T0 - 600, "est_min": 60}],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-nogpu-job", t=T0 + dt)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:colab-nogpu-job:") for a in snap["alerts"]))
+
+    def test_p2_local_parent_does_not_shadow_known_drive_subpath(self):
+        """P2-2：客户端未传 --drive-root 仅上报 /content 本地盘时，/content/drive/MyDrive/... 仍须判为 Google Drive。"""
+        only_local = [{"kind": "local", "label": "容器本地盘", "path": "/content", "total_gb": 100.0, "avail_gb": 80.0}]
+        v = EP.artifact_vol("/content/drive/MyDrive/labmon/projects/proj-colab/runs/exp1", only_local)
+        self.assertEqual(v["vol"], "drive")
+        self.assertTrue(v["persistent"])
+        self.assertIn("实例释放后保留", EP.artifact_vol_text("/content/drive/MyDrive/labmon/runs/exp1", only_local))
+        # 本地目录仍判 local
+        v_loc = EP.artifact_vol("/content/work/runs/exp1", only_local)
+        self.assertEqual(v_loc["vol"], "local")
+
+    def test_p2_par_mixed_staging_and_running_still_triggers_gpu_idle(self):
+        """P2-3：batch --par 2 一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        for dt in (0, 300):
+            EP.push({
+                "project": "proj-colab",
+                "host_id": "colab-par-mix",
+                "instance_id": "inst-par-mix",
+                "label": "Colab A100 Par",
+                "accel": "A100",
+                "cu_rate": 11.8,
+                "par": 2,
+                "started_at": T0 - 600,
+                "phase": "running",
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 1024, "mem_total": 40960}],
+                "jobs": [
+                    {"id": "lane_stage", "status": "running", "gpus": [0], "phase": "staging", "start_ts": T0 - 600, "est_min": 60},
+                    {"id": "lane_run", "status": "running", "gpus": [0], "phase": "running", "start_ts": T0 - 600, "est_min": 60},
+                ],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap = _build_with_ephemeral(cfg, out_dir, "colab-par-mix", t=T0 + dt)
+        self.assertTrue(any(a["key"].startswith("gpu_idle:colab-par-mix:") for a in snap["alerts"]), f"混排 running 路应触发 gpu_idle，实际：{snap['alerts']}")
+
+    def test_p2_instance_replacement_resets_idle_stretch_and_key(self):
+        """P2-4：同 host_id 释放旧实例后换新 instance_id 再次空转，须生成独立新告警键且不被旧历史提前触发。"""
+        cfg, out_dir = _make_project(self.root, gpu_idle_min=15, gpu_idle_util=5.0)
+        # 旧实例空转 5 分钟触发第一次告警
+        for dt in (0, 300):
+            EP.push({
+                "project": "proj-colab",
+                "host_id": "colab-reuse",
+                "instance_id": "inst-old-1",
+                "label": "Colab A100",
+                "accel": "A100",
+                "cu_rate": 11.8,
+                "started_at": T0 - 600,
+                "phase": "running",
+                "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 512, "mem_total": 40960}],
+                "jobs": [{"id": "j_old", "status": "running", "gpus": [0], "start_ts": T0 - 600, "est_min": 60}],
+            }, who="alice", who_role="admin", t=T0 + dt)
+            snap_old = _build_with_ephemeral(cfg, out_dir, "colab-reuse", t=T0 + dt)
+        old_keys = [a["key"] for a in snap_old["alerts"] if a["key"].startswith("gpu_idle:colab-reuse:")]
+        self.assertEqual(len(old_keys), 1)
+
+        # 释放旧实例
+        EP.push({
+            "project": "proj-colab", "host_id": "colab-reuse", "instance_id": "inst-old-1",
+            "label": "Colab A100", "accel": "A100", "cu_rate": 11.8,
+            "closing": True, "released": True, "jobs": [{"id": "j_old", "status": "done", "gpus": [0]}],
+        }, who="alice", who_role="admin", t=T0 + 360)
+        _build_with_ephemeral(cfg, out_dir, "colab-reuse", t=T0 + 360)
+
+        # 接入新实例 t=T0+400：单点不得被旧实例历史提前触发
+        EP.push({
+            "project": "proj-colab",
+            "host_id": "colab-reuse",
+            "instance_id": "inst-new-2",
+            "label": "Colab A100",
+            "accel": "A100",
+            "cu_rate": 11.8,
+            "started_at": T0 + 400,
+            "phase": "running",
+            "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 512, "mem_total": 40960}],
+            "jobs": [{"id": "j_new", "status": "running", "gpus": [0], "start_ts": T0 + 400, "est_min": 60}],
+        }, who="alice", who_role="admin", t=T0 + 400)
+        snap_new0 = _build_with_ephemeral(cfg, out_dir, "colab-reuse", t=T0 + 400)
+        self.assertFalse(any(a["key"].startswith("gpu_idle:colab-reuse:") for a in snap_new0["alerts"]))
+
+        # 新实例空转满 5 分钟（t=T0+700）：应生成与旧实例不同的新告警键
+        EP.push({
+            "project": "proj-colab",
+            "host_id": "colab-reuse",
+            "instance_id": "inst-new-2",
+            "label": "Colab A100",
+            "accel": "A100",
+            "cu_rate": 11.8,
+            "started_at": T0 + 400,
+            "phase": "running",
+            "gpus": [{"index": 0, "name": "NVIDIA A100", "util": 0.0, "mem_used": 512, "mem_total": 40960}],
+            "jobs": [{"id": "j_new", "status": "running", "gpus": [0], "start_ts": T0 + 400, "est_min": 60}],
+        }, who="alice", who_role="admin", t=T0 + 700)
+        snap_new5 = _build_with_ephemeral(cfg, out_dir, "colab-reuse", t=T0 + 700)
+        new_keys = [a["key"] for a in snap_new5["alerts"] if a["key"].startswith("gpu_idle:colab-reuse:")]
+        self.assertEqual(len(new_keys), 1)
+        self.assertNotEqual(new_keys[0], old_keys[0], "新实例空转应生成独立告警键，避免被旧实例去重吞掉")
+
+    def test_p2_multi_gpu_spec_prefix_fallback(self):
+        """P2-5：无 cu_rate 时，2xA100 / 2xL4 等多卡前缀规格须命中对应高耗/中耗收紧档。"""
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xA100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "4xH100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xL4"}, 15)[0], 8.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xT4"}, 15)[0], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

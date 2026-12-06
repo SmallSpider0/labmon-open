@@ -207,8 +207,8 @@ GPU_IDLE_TIERS: tuple[tuple[float, float], ...] = (
     (3.0, 8.0),     # 中耗档（L4 / V100 等 3–10 CU/hr）
     (0.0, 10.0),    # 常规档（T4 等 <3 CU/hr）
 )
-_HIGH_CU_ACCEL_RE = re.compile(r"\b(H100|H200|B200|A100)\b", re.I)
-_MID_CU_ACCEL_RE = re.compile(r"\b(L4|V100|A10G|A10|L40S?|RTX\s*4090|RTX\s*5090)\b", re.I)
+_HIGH_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(H100|H200|B200|A100)\b", re.I)
+_MID_CU_ACCEL_RE = re.compile(r"(?:^|[^A-Za-z0-9]|\d+x)(L4|V100|A10G|A10|L40S?|RTX\s*4090|RTX\s*5090)\b", re.I)
 _RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}:")
 _DRIVE_MOUNT_PREFIXES = ("/content/drive", "/gdrive")
 
@@ -255,7 +255,8 @@ def gpu_idle_threshold(
                 tight = mins
                 break
     else:
-        accel = " ".join(filter(None, (str(hd.get("accel") or ""), str(hd.get("spec") or ""), rec_accel(hd))))
+        gpu_names = [str(g.get("name") or "") for g in hd.get("gpus") or () if isinstance(g, dict)]
+        accel = " ".join(filter(None, (str(hd.get("accel") or ""), str(hd.get("spec") or ""), rec_accel(hd), *gpu_names)))
         if _HIGH_CU_ACCEL_RE.search(accel):
             tight = GPU_IDLE_TIERS[0][1]
         elif _MID_CU_ACCEL_RE.search(accel):
@@ -305,11 +306,15 @@ def artifact_vol(artifact_dir: str | None, storage: list[dict] | None = None) ->
             if _path_under(norm, snp) and len(snp) > best_len:
                 best_len = len(snp)
                 vol = "drive" if sk == "cloud" else "local"
-        if vol is None:
-            if any(_path_under(norm, pfx, case_insensitive=True) for pfx in _DRIVE_MOUNT_PREFIXES):
+        # 已知 Google Drive 子挂载路径（如 /content/drive/...）参与同一最长前缀比对，
+        # 避免客户端未传 --drive-root 时默认上报的 /content 本地父目录覆盖真实 Drive 子路径（#726）
+        for pfx in _DRIVE_MOUNT_PREFIXES:
+            snp = _norm_vol_path(pfx)
+            if _path_under(norm, snp, case_insensitive=True) and len(snp) >= best_len:
+                best_len = len(snp)
                 vol = "drive"
-            else:
-                vol = "local"
+        if vol is None:
+            vol = "local"
     if vol == "drive":
         return {
             "vol": "drive",
@@ -618,8 +623,11 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             "vram_peak": round(vram_peak, 1) if vram_peak is not None else None,
             "ram_peak": round(ram_peak, 2) if ram_peak is not None else None,
         }
+        no_gpu_explicit = (len(gpus) == 0) if gpus_raw is not None else bool(same_run and prev.get("no_gpu"))
         if j_phase is not None:
             row["phase"] = j_phase
+        if no_gpu_explicit:
+            row["no_gpu"] = True
         out.append(row)
     return out
 
