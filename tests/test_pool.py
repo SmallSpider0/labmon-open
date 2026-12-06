@@ -896,6 +896,15 @@ user_root_prefix = "/data/lab/{user}"
             res = A.worker("status", "domain", [])
         self.assertEqual(calls, [("add", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon"),
                                  ("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
+        # Codex 审查：可用算力定不出一块盘时，撤已有的按看板核到的那条登记所在的盘（不再因 domain_home 报错）
+        calls.clear()
+        snap = {"regs": [{"host": "domain", "home": "/data/lab/labmon", "queues": [{"root": "/data/lab/pa", "jobs": "jobs/d.txt", "project": "pa", "shared": "domain"}]}]}
+        with mock.patch.object(W, "run_out", side_effect=fake_run_out), mock.patch.object(LS, "need", return_value=None), \
+                mock.patch.object(P, "snapshot", return_value=snap), \
+                mock.patch.object(P, "domain_home", side_effect=CF.ConfigError("分在几个共享盘上")):
+            res_rm = A.worker("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], project="pa")
+        self.assertEqual(res_rm["rc"], 0, res_rm)
+        self.assertEqual(calls, [("rm", "domain", ["/data/lab/pa", "jobs/d.txt"], "/data/lab/labmon")])
         self.assertNotEqual(res["rc"], 0)
         cands = W.via_candidates("domain", "/data/lab/labmon")
         self.assertTrue({c["id"] for c in cands} <= {"h1", "h2", "h3", "solo"} and cands, cands)

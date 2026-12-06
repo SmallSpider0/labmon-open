@@ -703,6 +703,11 @@ class QueueOpsAndServerTest(unittest.TestCase):
                                                                    "pool_host_ids": set(), "pool_hosts": [], "restricted": True}):
             with self.assertRaises(QCTL.QueueError) as cm:
                 QCTL.new_queue(amy, "pa", "domain", "dom2.txt", snap=self.snap, worker_fn=ok_worker)
+            # Codex 审查：可用算力变了、定不出一块盘（没有或分在几块盘上）时，已有的域清单照样能看、能调：按看板核到的那条登记所在的盘
+            r3 = QCTL.set_par(amy, "pa", "domain", "dom.txt", 4, snap=self.snap)
+            self.assertEqual((r3["host"], r3["par"]), ("domain", 4))
+            ls = QCTL.ls_queues(amy, "pa", host="domain", jobs="dom.txt", snap=self.snap)
+            self.assertEqual([(q["host"], q["jobs"]) for q in ls["queues"]], [("domain", "dom.txt")])
         self.assertEqual(cm.exception.code, 409)
 
     def test_new_queue_empty_env_from_no_overwrite_and_rollback(self):

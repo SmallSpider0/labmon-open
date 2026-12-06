@@ -649,12 +649,16 @@ def _reg_pool_id(reg_host: str, q: dict) -> str | None:
     return q.get("shared") or (WP.pool_id_of(reg_host) if WP.is_pool_id(reg_host) else None)
 
 
-def _entry_target(who: U.Ident | None, project: str, hid: str) -> tuple[dict | None, str | None]:
+def _entry_target(who: U.Ident | None, project: str, hid: str, *, existing: bool = False) -> tuple[dict | None, str | None]:
     """命令里的 host 是共享清单入口时它指向哪（#671 B4）：(池配置, 域的 worker_home)。池走 resolve_pool（普通用户只解析到自己是成员的池，
     没有就 403，管理员 404）；域走 pool.domain_home（项目可用算力里共享盘上的主机定 worker_home，没有或分在几个盘上 409）。
-    不是入口的为 (pool_for_target 所属的池, None)。_resolve_reg、ls_queues、new_queue 共用。"""
+    existing=True（操作已有清单：_resolve_reg、ls_queues）时域不按眼下的可用算力定盘，返回 None：按看板核到的那条登记所在的盘（_host_matches 认哪块盘都行），
+    可用算力后来多了别的盘上的主机也照样能看、能调已有清单；只有新建（new_queue）要求可用算力只落在一块盘上。
+    不是入口的为 (pool_for_target 所属的池, None)。"""
     if not CF.is_entry(hid):
         return pool_for_target(hid, who=who), None
+    if hid == WP.DOMAIN and existing:
+        return None, None
     if hid == WP.DOMAIN:
         try:
             return None, PO.domain_home(project)
@@ -672,8 +676,8 @@ def _entry_target(who: U.Ident | None, project: str, hid: str) -> tuple[dict | N
 
 
 def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None, dom_home: str | None = None, reg_home: str | None = None) -> bool:
-    if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份：只认项目所在共享盘上的那一份
-        return reg_host == want_host and str(reg_home or "").rstrip("/") == str(dom_home or "").rstrip("/")
+    if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份：给了 dom_home 只认那块盘上的，操作已有清单时（None）哪块盘上的都认，按登记的 home 走
+        return reg_host == want_host and (dom_home is None or str(reg_home or "").rstrip("/") == str(dom_home).rstrip("/"))
     if reg_host == want_host:
         return True
     if pcfg is not None:
@@ -700,7 +704,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
 
     snap = snapshot() if snap is None else snap
     want_pool_entry = CF.is_entry(hid)
-    pcfg, dom_home = _entry_target(who, project, hid)
+    pcfg, dom_home = _entry_target(who, project, hid, existing=True)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
             try:
@@ -1744,7 +1748,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
 
     snap = snapshot() if snap is None else snap
     want_pool = bool(host and (CF.is_entry(host)))
-    pcfg, dom_home = _entry_target(who, project, host) if host else (None, None)
+    pcfg, dom_home = _entry_target(who, project, host, existing=True) if host else (None, None)
     if who is not None and host and not want_pool:
         if who.role == "admin":
             try:

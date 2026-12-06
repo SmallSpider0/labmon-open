@@ -337,7 +337,9 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and not project:
                 return usage(f"登记到域 {DOMAIN} 要带 --project <项目>：清单登记在这个项目所在的共享盘上，由它可用算力里那几台逐行认领")
             if len(rest) == 2:
-                rm_home = P.domain_home(project) if project else P.reg_home(DOMAIN, rest[0], rest[1])
+                # 撤已有的先按看板核到的那条登记定盘（可用算力后来多了别的盘上的主机也撤得掉）；新登记与没核到的按项目定盘
+                rm_home = (P.reg_home(DOMAIN, rest[0], rest[1], exact=True) if sub == "rm" else None) or (
+                    P.domain_home(project) if project else P.reg_home(DOMAIN, rest[0], rest[1]))
                 if not rm_home:
                     raise ConfigError(f"域 {DOMAIN} 下没有清单 {rest[0]}/{rest[1]} 的登记；带上 --project <项目> 指明在哪个共享盘")
         elif is_entry(hid):
