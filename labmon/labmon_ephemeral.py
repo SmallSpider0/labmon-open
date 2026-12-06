@@ -2381,8 +2381,18 @@ def _exec_one_subproc(
             return 126 if isinstance(e, PermissionError) else 127
 
         sig_caught = [0]
+        stop_deadline: List[Optional[float]] = [None]
         grace_timer: List[Optional[threading.Timer]] = [None]
         stop_lock = threading.RLock()      # 主线程的信号处理器可能在主线程持锁时重入
+
+        def _pgroup_alive() -> bool:
+            try:
+                os.killpg(proc.pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return False
 
         def _kill_proc() -> None:
             if os.name == "posix":
@@ -2403,6 +2413,21 @@ def _exec_one_subproc(
                 proc.kill()
             except OSError:
                 pass
+
+        def _wait_pgroup_and_kill() -> None:
+            """POSIX 下 shell 已先退出但进程组仍有子进程（如输出重定向后正在写 checkpoint）时，
+            等满剩余宽限期或直到进程组自然退出后再发 SIGKILL（#706 复审 P1）。"""
+            if os.name != "posix" or not _pgroup_alive():
+                return
+            dl = stop_deadline[0]
+            if dl is None:
+                dl = time.monotonic() + max(0.05, float(grace_s))
+            while _pgroup_alive():
+                rem = dl - time.monotonic()
+                if rem <= 0.0:
+                    _kill_proc()
+                    break
+                time.sleep(min(0.05, rem))
 
         def _trigger_stop(signum: int) -> None:
             with stop_lock:
@@ -2427,7 +2452,9 @@ def _exec_one_subproc(
                     except OSError:
                         pass
                 if signaled and grace_timer[0] is None:
-                    tm = threading.Timer(max(0.05, float(grace_s)), _kill_proc)
+                    eff_g = max(0.05, float(grace_s))
+                    stop_deadline[0] = time.monotonic() + eff_g
+                    tm = threading.Timer(eff_g, _kill_proc)
                     tm.daemon = True
                     tm.start()
                     grace_timer[0] = tm
@@ -2475,7 +2502,7 @@ def _exec_one_subproc(
                     _kill_proc()
                     proc.wait()
             elif sig_caught[0] and os.name == "posix":
-                _kill_proc()
+                _wait_pgroup_and_kill()
             rl.detach(_trigger_stop)
             tracker.remove_stop_hook(_remote_stop)
             if grace_timer[0] is not None:

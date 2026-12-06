@@ -6245,6 +6245,53 @@ class TestEphemeralMultiTask578(unittest.TestCase):
             alive = False
         self.assertFalse(alive, "忽略 SIGTERM 的子进程应随进程组被 SIGKILL 清理")
 
+    @unittest.skipUnless(os.name == "posix", "需要 POSIX 进程组信号语义")
+    def test_c1_shell_wrapped_redirected_child_gets_full_grace_for_checkpoint(self):
+        """#706 Codex 复审 P1 回归：输出重定向到文件的复合命令收到 SIGTERM 后 shell 先退，必须等子进程在 --grace 内保存完 checkpoint 退出，不得提前 SIGKILL。"""
+        child_pid_file = Path(self._tmp.name) / "ckpt_child.pid"
+        ckpt_file = Path(self._tmp.name) / "checkpoint.ok"
+        red_log = Path(self._tmp.name) / "train.log"
+        jf = Path(self._tmp.name) / "jobs_ckpt.txt"
+        py = sys.executable.replace("\\", "/")
+        child_code = (
+            "import os, pathlib, signal, sys, time; "
+            "got = [False]; "
+            "signal.signal(signal.SIGTERM, lambda *a: got.__setitem__(0, True)); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "t0 = time.monotonic(); "
+            "\nwhile not got[0] and time.monotonic() - t0 < 30: time.sleep(0.02)\n"
+            "time.sleep(0.35); "
+            f"pathlib.Path({str(ckpt_file)!r}).write_text('saved'); "
+            "sys.exit(0)"
+        )
+        # 写成单行 python -c（无换行）并用 >train.log 2>&1 重定向，使子进程不持有监控管道
+        child_script = Path(self._tmp.name) / "train_ckpt.py"
+        child_script.write_text(child_code, encoding="utf-8")
+        jf.write_text(f"ckpt | {py} {str(child_script)} >{str(red_log)} 2>&1 && echo done\n", encoding="utf-8")
+
+        def stop_post(url, token, body, timeout=15.0, ca=None):
+            if not body.get("closing"):
+                deadline = time.monotonic() + 5.0
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return 200, {"ok": True, "warnings": [], "action": "stop"}
+            return 200, {"ok": True, "warnings": []}
+
+        with mock.patch.object(LE, "post_push", side_effect=stop_post), \
+                mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "unassign_runtime", return_value=True):
+            t0 = time.monotonic()
+            rc = LE.main([
+                "batch", "--url", "http://127.0.0.1:9", "--token", "lm_tok",
+                "--project", "proj-a", "--host-id", "colab-ckpt", "--grace", "2.0",
+                "--jobs", str(jf),
+            ])
+            elapsed = time.monotonic() - t0
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(ckpt_file.exists(), "子进程应在 --grace 宽限期内写完 checkpoint，不得在 shell 退出后立刻 SIGKILL")
+        self.assertEqual(ckpt_file.read_text(encoding="utf-8"), "saved")
+        self.assertLess(elapsed, 1.8, "子进程写完退出后应立即结束等待，无需死等完整 --grace")
+
 
 if __name__ == "__main__":
     unittest.main()
