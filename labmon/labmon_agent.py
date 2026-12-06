@@ -38,7 +38,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -1937,7 +1936,7 @@ class EphemeralAgent(LabmonAgent):
         )
         self._auto_update_bundle = False
         self.project = str(project).strip()
-        self.instance_id = (instance_id or ("inst-" + uuid.uuid4().hex[:10])).strip()
+        self.instance_id = (instance_id or ("inst-" + os.urandom(5).hex())).strip()
         self.label = (label or host_id).strip()
         self.local_dir = ld
         self.ttl_s = int(ttl_s)
