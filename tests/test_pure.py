@@ -457,8 +457,41 @@ class SingleSourceIdentityTest(unittest.TestCase):
 
             # 截断重写：自动回退全扫并更新结果
             lf.write_text("PHASE staging\n", encoding="utf-8")
-            ph5, _ = P.read_log_phase_cached(str(lf), ent4)
+            ph5, ent5 = P.read_log_phase_cached(str(lf), ent4)
             self.assertEqual(ph5, "staging")
+
+            # #786 审查回归（P2）：首次建立缓存时恰好停在半行 `PHASE run`，随后追加 `ning\ntraining\n` 必须正确切到 running
+            lf2 = Path(td) / "split_init.log"
+            lf2.write_text("PHASE staging\nPHASE run", encoding="utf-8")
+            ph_s1, ent_s1 = P.read_log_phase_cached(str(lf2), None)
+            self.assertEqual(ph_s1, "staging")
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("ning\ntraining output\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph_s2, ent_s2 = P.read_log_phase_cached(str(lf2), ent_s1)
+            self.assertEqual(ph_s2, "running")
+
+            # 增量追加遇半行 `PHASE post` -> 再追加 `process\n` 正确切换
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("PHASE post")
+            ph_s3, ent_s3 = P.read_log_phase_cached(str(lf2), ent_s2)
+            self.assertEqual(ph_s3, "running")
+            with lf2.open("a", encoding="utf-8") as fh:
+                fh.write("process\n")
+            ph_s4, ent_s4 = P.read_log_phase_cached(str(lf2), ent_s3)
+            self.assertEqual(ph_s4, "postprocess")
+
+            # 末尾超长无换行行（> 4 KiB）：推进 offset 至文件尾，不每轮重读整段
+            lf3 = Path(td) / "long_line.log"
+            lf3.write_text("PHASE staging\n" + ("a" * 4096), encoding="utf-8")
+            ph_l1, ent_l1 = P.read_log_phase_cached(str(lf3), None)
+            self.assertEqual(ph_l1, "staging")
+            self.assertEqual(ent_l1["offset"], lf3.stat().st_size)
+            with lf3.open("a", encoding="utf-8") as fh:
+                fh.write("b" * 2048)
+            ph_l2, ent_l2 = P.read_log_phase_cached(str(lf3), ent_l1)
+            self.assertEqual(ph_l2, "staging")
+            self.assertEqual(ent_l2["offset"], lf3.stat().st_size)
 
 
 if __name__ == "__main__":
