@@ -265,16 +265,9 @@ function fleetCard(x) {
   const gs = a.gpus || [], vr = [a.vram_real, a.vram_total];
   const selfView = D.fleet?.scope === "self";
   if (x.mine) { tags.push(`<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`); }
-  else if (borrowOf(x)) { const b = hostBorrow(x);
-    if (selfView) {
-      const by = b.by ? `借给 ${b.by}` : "已借出", til = b.until ? ` · 到 ${tsNear(b.until)}` : "";
-      const tt = `${by}（${ts(b.since)} 起）${b.until ? `，约定 ${tsNear(b.until)} 还` : ""}${b.returning ? "，跑完就还" : ""}`;
-      tags.push(`<span class="badge b-warn" ${tip(tt)}>${esc(b.returning ? `${by} · 跑完就还` : by + til)}</span>`);
-    } else {
-      const due = b.returning || (b.cutoff && now >= b.cutoff), bad = b.back?.length || b.overdue;
-      const bt = b.back?.length ? `${b.holder} 在用` : b.overdue ? "过了约定时间" : due ? (b.swap ? "到了约定时间" : "跑完就还") : b.cutoff ? `到 ${tsNear(b.cutoff)}` : "没约定时间";
-      tags.push(`<span class="badge ${bad ? "b-bad" : "b-warn"}" ${tip(borrowText(b, now))}>${esc("借用中 · " + bt + (b.for ? " · " + b.for.join("、") : ""))}</span>`);
-    } }
+  else if (borrowOf(x)) {
+    tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, borrowDetail: !selfView, borrowSelf: selfView}));
+  }
   else {
     const mb = manageBadge(x);
     if (mb) tags.push(mb);

@@ -834,5 +834,18 @@ module.exports = function register(ctx) {
       has(mh, "<b>我的算力</b>", `${label} 账户页应渲染统一「我的算力」表`);
       has(mh, 'class="mycomp-tbl"', `${label} 账户页应使用统一 .mycomp-tbl 四列表`);
     }
+
+    // 8. 平台卡借用徽标收口到 hostTags 唯一实现（#723 Codex P1）：详版、警示标红、机主借出态与 fleet.js 源码静态防回退
+    const nowT = OVP.generated;
+    const bNormal = run(C, `hostTags({id: "f1", caps: {tenancy: "borrowed"}, borrow: {holder: "EVA", since: ${nowT - 3600}, cutoff: ${nowT + 7200}, for: ["proj-a"]}}, {only: ["tenancy"], now: ${nowT}, borrowDetail: true})`);
+    has(bNormal, "b-warn", "常规借用详版徽标应为警告色"); has(bNormal, "借用中 · 到 ", "常规借用详版应含截止时刻"); has(bNormal, "proj-a", "常规借用详版应含借用项目");
+    const bBack = run(C, `hostTags({id: "f2", caps: {tenancy: "borrowed"}, borrow: {holder: "EVA", since: ${nowT - 3600}, back: ["python train.py"]}}, {only: ["tenancy"], now: ${nowT}, borrowDetail: true})`);
+    has(bBack, "b-bad", "对方在用时详版借用徽标应标红"); has(bBack, "借用中 · EVA 在用");
+    const bOver = run(C, `hostTags({id: "f3", caps: {tenancy: "borrowed"}, borrow: {holder: "EVA", since: ${nowT - 7200}, overdue: true}}, {only: ["tenancy"], now: ${nowT}, borrowDetail: true})`);
+    has(bOver, "b-bad", "超期时详版借用徽标应标红"); has(bOver, "过了约定时间");
+    const bSelf = run(C, `hostTags({id: "f4", caps: {tenancy: "borrowed"}, borrow: {holder: "EVA", by: "boss", since: ${nowT - 3600}, until: ${nowT + 3600}, returning: true}}, {only: ["tenancy"], now: ${nowT}, borrowSelf: true})`);
+    has(bSelf, "b-warn"); has(bSelf, "借给 boss · 跑完就还");
+    const fcMatch = ovSrc.match(/function fleetCard\(x\) \{[\s\S]*?\n\}/);
+    ok(!!fcMatch && fcMatch[0].includes("hostTags(") && !fcMatch[0].includes("过了约定时间"), "fleetCard 必须调用唯一 hostTags() 生成借用徽标，严禁内联第二套借用判定逻辑");
   });
 };

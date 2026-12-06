@@ -681,21 +681,47 @@ function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
   if (exclude) { const set = new Set(exclude); xs = xs.filter(t => !set.has(t.k)); }
   return xs.slice(0, max);
 }
+// 借用标签文案、配色与悬停的唯一计算（#690 U3a / #723）：供 hostTags 常规态、平台卡详版（borrowDetail）与机主借出态（borrowSelf）共用
+function _borrowTagSpec(b, now, {borrowDetail = false, borrowSelf = false, borrowPrefix = "借用中"} = {}) {
+  if (!b) return null;
+  if (borrowSelf) {
+    const by = b.by ? `借给 ${b.by}` : "已借出", til = b.until ? ` · 到 ${tsNear(b.until)}` : "";
+    return {
+      text: b.returning ? `${by} · 跑完就还` : by + til,
+      cls: "b-warn",
+      tip: `${by}（${ts(b.since)} 起）${b.until ? `，约定 ${tsNear(b.until)} 还` : ""}${b.returning ? "，跑完就还" : ""}`,
+    };
+  }
+  const due = b.returning || (b.cutoff && now >= b.cutoff), bad = !!(b.back?.length || b.overdue);
+  if (borrowDetail) {
+    const bt = b.back?.length ? `${b.holder} 在用`
+      : b.overdue ? "过了约定时间"
+      : due ? (b.swap ? "到了约定时间" : "跑完就还")
+      : b.cutoff ? `到 ${tsNear(b.cutoff)}` : "没约定时间";
+    return {
+      text: `${borrowPrefix} · ${bt}${b.for ? " · " + b.for.join("、") : ""}`,
+      cls: bad ? "b-bad" : "b-warn",
+      tip: borrowText(b, now),
+    };
+  }
+  return {cls: bad ? "b-bad" : "b-warn", tip: borrowText(b, now)};
+}
 function hostTags(h, opts = {}) {
   const xs = hostTagList(h, opts);
   if (!xs.length) return "";
   const c = hostCaps(h), now = opts.now ?? (typeof D !== "undefined" && D?.generated != null ? D.generated : Date.now() / 1000);
   const compact = opts.compact ? " tag-sm" : "";
   return xs.map(t => {
-    let cls = "b-mute", tp = t.tip || "";
+    let cls = "b-mute", txt = t.text, tp = t.tip || "";
     if (t.k === "tenancy") {
       if (c.pool || h?.pool_label) {
         cls = "b-pool";
         if (h?.pool_label) tp = poolBadgeTip(h);
       } else if (c.tenancy === "borrowed" || h?.borrow) {
-        const b = h?.borrow;
-        cls = b && (b.back?.length || b.overdue) ? "b-bad" : "b-warn";
-        if (b) tp = borrowText(b, now);
+        const bs = _borrowTagSpec(h?.borrow, now, opts);
+        cls = bs ? bs.cls : "b-warn";
+        if (bs?.text) txt = bs.text;
+        if (bs?.tip) tp = bs.tip;
       } else if (c.tenancy === "ephemeral") {
         cls = "b-acc";
       } else if (c.tenancy === "personal" || c.source === "member") {
@@ -706,7 +732,7 @@ function hostTags(h, opts = {}) {
     } else if (t.k === "lifetime") {
       cls = (c.deadline || c.lifetime === "ttl" || c.billing === "hourly") ? "b-warn" : "b-mute";
     }
-    return `<span class="badge ${cls}${compact}" data-tag-k="${esc(t.k || "")}"${tp ? " " + tip(tp) : ""}>${esc(t.text)}</span>`;
+    return `<span class="badge ${cls}${compact}" data-tag-k="${esc(t.k || "")}"${tp ? " " + tip(tp) : ""}>${esc(txt)}</span>`;
   }).join(" ");
 }
 // 项目暂时没实验（快照的 no_work_since，collect 算）：两个页面同一个标记、同一句说明
