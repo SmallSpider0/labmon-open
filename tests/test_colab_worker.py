@@ -1444,33 +1444,27 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         jobs_file = proj_dir / "jobs.txt"
         jobs_file.write_text(
             f"env_check | {sys.executable} -c \"import os, pathlib; "
-            f"pathlib.Path({str(out_file)!r}).write_text(os.environ.get('LABMON_PROJ','') + '|' + os.environ.get('LABMON_SHARED',''))\"\n",
+            f"pathlib.Path({str(out_file)!r}).write_text(os.environ.get('LABMON_PROJ','') + '|' + os.environ.get('LABMON_SHARED',''))\"  # gpus=0\n",
             encoding="utf-8",
         )
         wdir = self.tmp / "local-drive-worker"
-        # 模拟真实 labmon colab launch worker 经 zipapp 解包当前分支的统一 worker（避免拉取 main 旧 bundle）
-        zpath = self.tmp / "labmon_colab_drive.pyz"
-        zpath.write_bytes(W.worker_zipapp_bytes())
         wh_dir = wdir / "labmon"
-        with zipfile.ZipFile(zpath, "r") as zf:
-            for member in zf.namelist():
-                if member == "__main__.py" or member.endswith("/"):
-                    continue
-                dst = wh_dir / member
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(zf.read(member))
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh_dir)
         ag = LA.EphemeralAgent(
             urls=[self.base_url],
             project="proj-a",
             host_id="colab-drive-env",
             token=self.alice_tok,
             worker_dir=str(wdir),
+            worker_home=str(wh_dir),
+            python_bin=sys.executable,
             drive_root=str(drive_dir),
             jobs_file=str(jobs_file),
             root_dir=str(proj_dir),
             unassign=True,
-            worker_tick_s=1.0,
+            worker_tick_s=0.3,
             interval=1,
+            poll_timeout=1,
             unassign_fn=lambda: True,
         )
         t_ag = threading.Thread(target=ag.run_ephemeral, daemon=True)
