@@ -4770,6 +4770,91 @@ class TestC5ThinEphemeralGuards(unittest.TestCase):
         jobs = [j for j in snap["jobs"] if j["lane"] == "ephemeral:colab-old"]
         self.assertEqual([(j["id"], j["status"]) for j in jobs], [("old_done", "done"), ("old_run", "running")])
 
+    def test_c5_legacy_parallel_shared_peaks_filtered_on_timeout_replace_push_and_overview(self):
+        """Codex P2 回归（2026-12-20 可删）：部署前落盘的旧 batch --par 并行记录在超时结转、同 host 替换、
+        终态补报与在线概览中均不得把共享整机内存/同卡显存峰值误写进 SQLite usage 污染 worker 资源估计。"""
+        t0 = 1794060000.0
+        # 1) 同卡两条并行运行超 5 分钟，心跳超时结转：两条 usage 行均不得写入共享 ram_peak / vram_peak / gpu_util；
+        #    超时前在线概览的 use 也屏蔽共享主机/同卡峰值。
+        same_gpu_rec = {
+            "host_id": "colab-leg-samegpu", "label": "旧并行同卡", "instance_id": "i-sg",
+            "project": "proj-a", "owner": "alice", "state": "online",
+            "first_seen": t0 - 600, "last_seen": t0, "client_t": t0, "ttl_s": 120,
+            "par": 2,
+            "gpus": [{"index": 0, "uuid": "GPU-SG-0", "name": "NVIDIA L4", "mem_used": 18000.0, "mem_total": 23034.0, "util": 90.0}],
+            "mem": {"used_gb": 36.0, "limit_gb": 50.0},
+            "cpu_pct": 400.0, "nproc": 8, "storage": [],
+            "jobs": [
+                {"id": "par_a", "status": "running", "gpus": [0], "start_ts": t0 - 500, "vram_peak": 18000.0, "ram_peak": 36.0, "util_mean": 88.0},
+                {"id": "par_b", "status": "running", "gpus": [0], "start_ts": t0 - 400, "vram_peak": 18000.0, "ram_peak": 36.0, "util_mean": 88.0},
+            ],
+        }
+        EP._file("colab-leg-samegpu").parent.mkdir(parents=True, exist_ok=True)
+        ST.save_json(EP._file("colab-leg-samegpu"), same_gpu_rec)
+        ov_live, _ = EP.overview_hosts([{"id": "proj-a"}], {}, {}, t0 + 10)
+        h_sg = next(h for h in ov_live if h["id"] == "colab-leg-samegpu")
+        for rrow in h_sg["status"]["running"]:
+            self.assertIsNone(rrow["use"]["ram_peak"])
+            self.assertIsNone(rrow["use"]["vram_peak"])
+            self.assertIsNone(rrow["use"]["cores"])
+        EP.tick(t0 + 200)
+        sg_rows = {r["n"]: r for r in _usage_rows("colab-leg-samegpu")}
+        self.assertEqual(set(sg_rows.keys()), {"par_a", "par_b"})
+        for name in ("par_a", "par_b"):
+            self.assertNotIn("ram_peak", sg_rows[name], f"{name} 不得写入共享主机 ram_peak")
+            self.assertNotIn("vram_peak", sg_rows[name], f"{name} 不得写入共享同卡 vram_peak")
+            self.assertIsNone(sg_rows[name].get("util"))
+
+        # 2) 异卡两条并行（各自独占 GPU 0 与 GPU 1）：同 host 替换结转时只过滤共享主机 ram_peak，保留各自独占卡 vram_peak
+        diff_gpu_rec = {
+            "host_id": "colab-leg-diffgpu", "label": "旧并行异卡", "instance_id": "i-dg",
+            "project": "proj-a", "owner": "alice", "state": "online",
+            "first_seen": t0 - 600, "last_seen": t0, "client_t": t0, "ttl_s": 600,
+            "par": 2,
+            "gpus": [
+                {"index": 0, "uuid": "GPU-DG-0", "name": "NVIDIA L4", "mem_used": 9000.0, "mem_total": 23034.0, "util": 70.0},
+                {"index": 1, "uuid": "GPU-DG-1", "name": "NVIDIA L4", "mem_used": 11000.0, "mem_total": 23034.0, "util": 80.0},
+            ],
+            "mem": {"used_gb": 30.0, "limit_gb": 50.0}, "storage": [],
+            "jobs": [
+                {"id": "dg_0", "status": "running", "gpus": [0], "start_ts": t0 - 500, "vram_peak": 9000.0, "ram_peak": 30.0, "util_mean": 70.0},
+                {"id": "dg_1", "status": "running", "gpus": [1], "start_ts": t0 - 450, "vram_peak": 11000.0, "ram_peak": 30.0, "util_mean": 80.0},
+            ],
+        }
+        ST.save_json(EP._file("colab-leg-diffgpu"), diff_gpu_rec)
+        # 新实例同 host_id 顶替触发 _record_usage(old, finalized)
+        EP.push(_sample_payload(host_id="colab-leg-diffgpu", instance_id="i-dg-new", client_t=t0 + 30), who="alice", t=t0 + 30)
+        dg_rows = {r["n"]: r for r in _usage_rows("colab-leg-diffgpu")}
+        self.assertNotIn("ram_peak", dg_rows["dg_0"])
+        self.assertNotIn("ram_peak", dg_rows["dg_1"])
+        self.assertEqual(dg_rows["dg_0"].get("vram_peak"), 9000.0)
+        self.assertEqual(dg_rows["dg_1"].get("vram_peak"), 11000.0)
+
+        # 3) 已有 with_host / with_gpu 标记的历史单条收尾心跳：经 _norm_jobs 透传标记并在 _record_usage 过滤共享峰值
+        flag_rec = {
+            "host_id": "colab-leg-flag", "label": "旧标记收尾", "instance_id": "i-fl",
+            "project": "proj-a", "owner": "alice", "state": "online",
+            "first_seen": t0 - 600, "last_seen": t0, "client_t": t0, "ttl_s": 600,
+            "gpus": [{"index": 0, "uuid": "GPU-FL-0", "name": "NVIDIA L4", "mem_used": 12000.0, "mem_total": 23034.0, "util": 75.0}],
+            "storage": [],
+            "jobs": [
+                {"id": "fl_last", "status": "running", "gpus": [0], "start_ts": t0 - 500,
+                 "vram_peak": 15000.0, "ram_peak": 28.0, "with_host": True, "with_gpu": True},
+            ],
+        }
+        ST.save_json(EP._file("colab-leg-flag"), flag_rec)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-leg-flag", "instance_id": "i-fl",
+            "client_t": t0 + 60, "closing": True, "released": True,
+            "jobs": [{"id": "fl_last", "status": "done", "gpus": [0], "start_ts": t0 - 500, "end_ts": t0 + 60, "rc": 0,
+                      "vram_peak": 15000.0, "ram_peak": 28.0}],
+        }, who="alice", t=t0 + 60)
+        fl_rows = _usage_rows("colab-leg-flag")
+        self.assertEqual(len(fl_rows), 1)
+        self.assertNotIn("ram_peak", fl_rows[0])
+        self.assertNotIn("vram_peak", fl_rows[0])
+        self.assertIsNone(fl_rows[0].get("util"))
+
     @unittest.skipUnless(os.name == "posix", "需要 POSIX 进程组信号语义")
     def test_c5_attach_remote_stop_kills_ignoring_pgroup_and_unassigns(self):
         """端到端：attach 补挂忽略 SIGTERM 的进程组，收到远程 action='stop' 后在宽限期满 SIGKILL 整个进程组并自动 unassign。"""

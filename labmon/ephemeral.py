@@ -629,6 +629,11 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             row["phase"] = j_phase
         if no_gpu_explicit:
             row["no_gpu"] = True
+        # 可删（2026-12-20）：保留部署前旧 batch --par 落盘的共享主机/同卡标志，防终态心跳误记独占峰值
+        if same_run and prev.get("with_host"):
+            row["with_host"] = True
+        if same_run and prev.get("with_gpu"):
+            row["with_gpu"] = True
         out.append(row)
     return out
 
@@ -654,6 +659,42 @@ def _drop_usage_rows(hid: str, keys: set[tuple[int, str, str, str]]) -> None:
     DB.drop_usage_rows(hid, keys)
 
 
+def _legacy_shared_flags(j: dict, peers: list[dict], t: float) -> tuple[bool, bool]:
+    """可删（2026-12-20）：识别部署前 7 天内落盘的旧 batch --par 并行记录的共享主机/同卡标志，
+    避免超时结转、同 host 替换、终态上报或在线展示把整机内存/整卡显存峰值误归单任务并污染 worker 资源估计。"""
+    with_host = bool(j.get("with_host"))
+    with_gpu = bool(j.get("with_gpu"))
+    if with_host and with_gpu:
+        return True, True
+    s0 = j.get("start_ts")
+    if s0 is None:
+        return with_host, with_gpu
+    e0 = j.get("end_ts") if j.get("status") != "running" else None
+    a0, b0 = float(s0), float(e0 if e0 is not None else t)
+    if b0 < a0:
+        b0 = a0
+    jg = set(j.get("gpus") or [])
+    jid = j.get("id")
+    for o in peers:
+        if not isinstance(o, dict) or o is j or o.get("status") == "queued":
+            continue
+        if o.get("id") == jid and o.get("start_ts") == s0:
+            continue
+        os0 = o.get("start_ts")
+        if os0 is None:
+            continue
+        oe0 = o.get("end_ts") if o.get("status") != "running" else None
+        a1, b1 = float(os0), float(oe0 if oe0 is not None else t)
+        if b1 < a1:
+            b1 = a1
+        if min(b0, b1) - max(a0, a1) > 2.0:
+            with_host = True
+            if jg and (jg & set(o.get("gpus") or [])):
+                with_gpu = True
+                break
+    return with_host, with_gpu
+
+
 def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = False) -> None:
     """将终态任务写入工作台 SQLite usage 表，完全复用 overview._keep_usage；replace=True 时在同一事务内原子替换同 key 旧行。"""
     from . import overview as O
@@ -662,11 +703,13 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
     u2i, i2u, i2util = _gpu_idx_map(rec)
     root = _root_for(hid)
     mem_gb = rec_mem_gb(rec)
+    peers = [x for x in (rec.get("jobs") or []) if isinstance(x, dict)] + [x for x in jobs if isinstance(x, dict)]
     rows: list[dict] = []
     rep_keys: set[tuple[int, str, str, str]] = set()
     for j in jobs:
         if j["status"] not in ("done", "failed"):
             continue
+        with_host, with_gpu = _legacy_shared_flags(j, peers, t)
         s0 = j.get("start_ts") or j.get("end_ts") or t
         e1 = j.get("end_ts") or t
         if e1 < s0:
@@ -677,7 +720,9 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             u2i.setdefault(u, gi)
             g_uuids.append(u)
         utils = [i2util[gi] for gi in j.get("gpus") or [] if gi in i2util]
-        gpu_util = j["util_mean"] if j.get("util_mean") is not None else (round(sum(utils) / len(utils), 1) if utils else None)
+        gpu_util = None if with_gpu else (
+            j["util_mean"] if j.get("util_mean") is not None else (round(sum(utils) / len(utils), 1) if utils else None)
+        )
         rc_str = "0" if j["status"] == "done" else str(j["rc"] if j.get("rc") is not None else 1)
         t0_i = round(s0)
         rep_keys.add((t0_i, j["id"], root, EPHEMERAL_QUEUE))
@@ -686,9 +731,9 @@ def _record_usage(rec: dict, jobs: list[dict], t: float, *, replace: bool = Fals
             "root": root, "queue": EPHEMERAL_QUEUE, "gpus": g_uuids, "rc": rc_str,
             "wait": 0.0, "gpu_util": gpu_util,
         }
-        if j.get("vram_peak") is not None:
+        if not with_gpu and j.get("vram_peak") is not None:
             row["vram_peak"] = j["vram_peak"]
-        if j.get("ram_peak") is not None:
+        if not with_host and j.get("ram_peak") is not None:
             row["ram_peak"] = j["ram_peak"]
         if rec_accel(rec):
             row["accel"] = rec_accel(rec)
@@ -1909,8 +1954,17 @@ def _ended_entry(rec: dict, proj_ids: set[str]) -> dict:
     return entry
 
 
-def _single_job_use(j: dict, *, gpus: list[dict], cpu_used, mem, t: float) -> dict:
-    """推模式单任务在跑时的资源用量（#740：收薄后推模式仅单任务直报，无需多路重叠拆分）。"""
+def _single_job_use(
+    j: dict,
+    *,
+    gpus: list[dict],
+    cpu_used,
+    mem,
+    t: float,
+    shared_host: bool = False,
+    shared_gpu: bool = False,
+) -> dict:
+    """推模式单任务在跑时的资源用量（#740：收薄后推模式仅单任务直报；shared_* 为 2026-12-20 可删的旧并行记录只读保护）。"""
     jg = set(j.get("gpus") or [])
     vram_now = sum(g["mem_used"] for g in gpus if g["index"] in jg) if jg else 0.0
     vram_pk = max(float(j["vram_peak"]), vram_now) if j.get("vram_peak") is not None else vram_now
@@ -1918,11 +1972,13 @@ def _single_job_use(j: dict, *, gpus: list[dict], cpu_used, mem, t: float) -> di
     ram_pk = (max(float(j["ram_peak"]), ram_now) if (j.get("ram_peak") is not None and ram_now is not None)
               else (float(j["ram_peak"]) if j.get("ram_peak") is not None else ram_now))
     return {
-        "t": t, "nproc": None, "util_mean": j.get("util_mean"),
-        "cores": cpu_used, "ram": ram_now,
-        "ram_peak": round(ram_pk, 2) if ram_pk is not None else None,
-        "vram": vram_now if jg else 0.0,
-        "vram_peak": round(vram_pk, 1) if jg else 0.0,
+        "t": t, "nproc": None,
+        "util_mean": None if shared_gpu else j.get("util_mean"),
+        "cores": None if shared_host else cpu_used,
+        "ram": None if shared_host else ram_now,
+        "ram_peak": None if shared_host else (round(ram_pk, 2) if ram_pk is not None else None),
+        "vram": None if shared_gpu else (vram_now if jg else 0.0),
+        "vram_peak": None if shared_gpu else (round(vram_pk, 1) if jg else 0.0),
     }
 
 
@@ -2051,14 +2107,19 @@ def overview_hosts(
         running_rows = []
         plan_jobs = []
         prep = False
-        for j in _strip_legacy_queued(rec.get("jobs")):
+        clean_jobs = _strip_legacy_queued(rec.get("jobs"))
+        for j in clean_jobs:
             if j["status"] == "running":
                 jph = job_phase(j, eff_phase)
                 prep = prep or not is_running_phase(jph)
                 eta_ts = _job_eta(j, prog, pid, t, phase=jph)
                 pj = prog.get((pid, j["id"]))
                 g_uuids = [i2u.get(gi) or f"ephemeral-{hid}-gpu-{gi}" for gi in j.get("gpus") or []]
-                use = _single_job_use(j, gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"])
+                sh_host, sh_gpu = _legacy_shared_flags(j, clean_jobs, rec["last_seen"])
+                use = _single_job_use(
+                    j, gpus=gpus, cpu_used=cpu_used, mem=mem, t=rec["last_seen"],
+                    shared_host=sh_host, shared_gpu=sh_gpu,
+                )
                 running_rows.append({
                     "kind": "ephemeral", "root": root, "queue": EPHEMERAL_QUEUE, "project": pid,
                     "name": j["id"], "pid": 0, "gpus": g_uuids, "tag": None, "hold": False,
