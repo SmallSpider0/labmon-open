@@ -306,7 +306,7 @@ class CuLedgerTest(unittest.TestCase):
         self.assertEqual(led["lots"], [{"t": None, "cu": 20.0, "pre": True}])
         # 又过 2 小时余额到 115：升幅 95 + 期间消耗 10 = 发放 105，时刻取两次同步的中点；消耗先扣记账前那批
         led = EP._ledger_apply(led, 115.0, 5.0, 5.0, T0 + 14400)
-        self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False}])
+        self.assertEqual(led["lots"], [{"t": None, "cu": 10.0, "pre": True}, {"t": round(T0 + 10800), "cu": 105.0, "pre": False, "gap": 7200}])
         # 读数误差内的小涨不算发放
         self.assertEqual(len(EP._ledger_apply(led, 115.5, 0.0, 5.0, T0 + 14500)["lots"]), 2)
         # 记账前那批用完后，手填到期日不再适用，最近到期的是推算的那批
@@ -1020,6 +1020,57 @@ class ColabSubscriptionExpiryTest(unittest.TestCase):
             self.assertIsNone(v2["subscription"])
             self.assertTrue(v2["pre_open"])
             self.assertTrue(all(not x.get("sub") for x in v2["lots"]))
+
+    def test_snapshot_updated_time_prevents_stale_reallocation_across_grant_day(self):
+        # 回归（PR #779 P2-1）：3/14 同步余额 80 CU，3/15 查询不把旧余额错误延后到 3/15 新一期；
+        # 5/17 查询时 2/15 批次（5/16 到期）按查询时刻过滤过期。
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}
+        upd = self._ts("2026-03-14", 12, 0, 0)
+        d = {"subscription": sub, "balance": 80.0, "updated": upd}
+        lots_on_grant = EP.colab_lots(d, self._ts("2026-03-15", 12, 0, 0))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"]) for x in lots_on_grant],
+            [("2026-02-15", 80.0, "2026-05-16")],
+        )
+        # 与 colab_budget 按 updated 计算的批次完全一致
+        self.assertEqual(lots_on_grant, EP.colab_lots(d, upd))
+        # 超过 5/16 后按查询时刻自动过期不列
+        self.assertEqual(EP.colab_lots(d, self._ts("2026-05-17", 0, 0, 0)), [])
+
+    def test_short_gap_topup_preserved_even_below_subscription_capacity(self):
+        # 回归（PR #779 P2-2）：5/15 订阅 100 CU 用完后，5/20 额外买包 50 CU（短间隔同步 <= 2 天），
+        # 即使总余额 50 <= 100 仍保留 5/20 买包批次（8/18 到期，不标 sub），不误归入 5/15 订阅期。
+        sub = {"grant_day": 15, "monthly_cu": 100.0, "start_date": "2026-05-15"}
+        t_zero = self._ts("2026-05-19", 18, 0, 0)
+        t_topup = self._ts("2026-05-20", 12, 0, 0)
+        led = EP._ledger_apply(None, 0.0, 0.0, None, t_zero)
+        led = EP._ledger_apply(led, 50.0, 0.0, 0.0, t_topup)
+        d = {"subscription": sub, "balance": 50.0, "updated": t_topup, "ledger": led}
+        lots = EP.colab_lots(d, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(len(lots), 1)
+        self.assertEqual(lots[0]["cu"], 50.0)
+        self.assertFalse(lots[0].get("sub", False))
+        self.assertFalse(lots[0]["pre"])
+        self.assertEqual(lots[0]["exp_date"], "2026-08-18")
+
+        # 若 5/15 订阅还剩 70 + 5/20 买包 50 = 120 CU：先用 5/15（8/13 到期，订阅），后用 5/20（8/18 到期，买包）
+        d_mix = {"subscription": sub, "balance": 120.0, "updated": t_topup, "ledger": led}
+        lots_mix = EP.colab_lots(d_mix, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(
+            [(x["cu"], x["exp_date"], bool(x.get("sub"))) for x in lots_mix],
+            [(70.0, "2026-08-13", True), (50.0, "2026-08-18", False)],
+        )
+
+        # 对照：长间隔未同步（如隔 40 天同步导致中点落在月中）不误判为额外买包，仍按月度订阅精确反推
+        t_old = self._ts("2026-04-10", 12, 0, 0)
+        led_long = EP._ledger_apply(None, 20.0, 0.0, None, t_old)
+        led_long = EP._ledger_apply(led_long, 80.0, 0.0, 0.0, t_topup)
+        d_long = {"subscription": sub, "balance": 80.0, "updated": t_topup, "ledger": led_long}
+        lots_long = EP.colab_lots(d_long, self._ts("2026-05-21", 12, 0, 0))
+        self.assertEqual(
+            [(x["grant_date"], x["cu"], x["exp_date"], bool(x.get("sub"))) for x in lots_long],
+            [("2026-05-15", 80.0, "2026-08-13", True)],
+        )
 
     def test_cli_subscription_commands(self):
         calls: list[tuple] = []

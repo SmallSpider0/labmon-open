@@ -274,6 +274,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("pushcat" in d && POP?.k === "acc-push") { POP.mute ||= new Set(); t.checked ? POP.mute.delete(d.pushcat) : POP.mute.add(d.pushcat); return; }
   if ("sessproj" in d || "sesshol" in d || "sessall" in d || "sesstime" in d) return sessInput(t);
   if ("popField" in d && POP?.draft && (t.type === "radio" || t.tagName === "SELECT")) { POP.draft[d.popField] = t.value; return; }
+  if ("colabSub" in d && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[d.colabSub] = t.value; return; }
   if ("regto" in d && POP) { POP.to = d.regto; POP.err = null; return render(false); }   // 换到哪台
   if ("csmode" in d) return csAct("mode:" + t.value, d.p);                             // 项目可用算力：不限 / 指定范围
   if ("csel" in d) return csInput(t);                                                  // 项目可用算力：勾选主机或算力池
@@ -305,6 +306,7 @@ document.addEventListener("input", e => {               // 输入框的值先记
   if (e.target.dataset?.plf && e.target.type !== "checkbox") poolInput(e.target, "input");
   if (e.target.dataset?.sesstime) sessInput(e.target);
   if (e.target.dataset?.popField && POP?.draft) POP.draft[e.target.dataset.popField] = e.target.value;
+  if (e.target.dataset?.colabSub && ACC.colabSubEdit) { ACC.colabSubDraft ||= {}; ACC.colabSubDraft[e.target.dataset.colabSub] = e.target.value; }
   if (e.target.dataset?.win && WED?.pid === e.target.dataset.win) WED.val = e.target.value;
   if (e.target.dataset?.plwin && PM?.form?.editW?.user === e.target.dataset.plwin) PM.form.editW.val = e.target.value;
 });

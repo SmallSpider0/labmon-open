@@ -1,7 +1,7 @@
 /* ---------- 账号（#160）：「我的账号」#/me（登录了都有）、组内服务器的人员抽屉（管理员）。
    数据现取 /api/me、/api/users（不进快照，进页时取一次，动了以后重取）；口令只在表单里，令牌原文与设置码只显示这一次（关掉、离开这页就没了） ---------- */
 const ACC = {me: null, users: null, at: {}, load: {}, loadError: {}, busy: false, msg: null, err: null, show: null, view: null, visit: 0, sess: null, av: null, cliOs: null, tokOpen: false,
-             colabSubEdit: false, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
+             colabSubEdit: false, colabSubDraft: null, colabUsage: null, colabUsageDays: 7, colabUsageLoad: false, colabUsageErr: null, colabUsageAt: null, colabUsageReq: 0};
 // show：刚拿到、只显示这一次的 {page, k: "tok" | "code", where, name, v, until}；msg、err：{k: 显示在哪, m}
 const accAv = (n, cls = "", verHint = null) => { const av = avatarInner(n, "", "user", verHint); return `<span class="uav${cls}${av.has ? " has-av" : ""}" aria-hidden="true">${av.html}</span>`; };
 function uaName(ua) {                                  // 会话的浏览器写成「Safari · macOS」，全文在悬停里
@@ -23,6 +23,7 @@ function accLeave(r) {
     delete ACC.at.me;
     ACC.tokOpen = false;
     ACC.colabSubEdit = false;
+    ACC.colabSubDraft = null;
     ACC.colabUsageAt = null;
     ACC.colabUsageErr = null;
   }
@@ -227,16 +228,33 @@ async function accAct(act, d = {}) {
   }
   if (act === "colab-sub-toggle") {
     ACC.colabSubEdit = !ACC.colabSubEdit;
+    if (ACC.colabSubEdit) {
+      const sub = (ACC.me || ME)?.colab?.subscription || D.my_colab?.subscription || null;
+      ACC.colabSubDraft = {
+        grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
+        monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
+        start_date: sub?.start_date || "",
+      };
+    } else {
+      ACC.colabSubDraft = null;
+    }
     if (ACC.err?.k === "colab") ACC.err = null;
     return render(false);
   }
   if (act === "colab-sub-preset") {
-    const el = document.getElementById("accolabsubcu");
-    if (el && d.cu) { el.value = String(d.cu); el.focus(); }
+    if (d.cu) {
+      ACC.colabSubDraft ||= {grant_day: v("accolabsubday"), monthly_cu: "", start_date: v("accolabsubstart")};
+      ACC.colabSubDraft.monthly_cu = String(d.cu);
+      const el = document.getElementById("accolabsubcu");
+      if (el) { el.value = String(d.cu); el.focus(); }
+    }
     return;
   }
   if (act === "colab-sub-save") {
-    const dayStr = v("accolabsubday").trim(), cuStr = v("accolabsubcu").trim(), startStr = v("accolabsubstart").trim();
+    const dayStr = (ACC.colabSubDraft?.grant_day ?? v("accolabsubday")).trim();
+    const cuStr = (ACC.colabSubDraft?.monthly_cu ?? v("accolabsubcu")).trim();
+    const startStr = (ACC.colabSubDraft?.start_date ?? v("accolabsubstart")).trim();
+    ACC.colabSubDraft = {grant_day: dayStr, monthly_cu: cuStr, start_date: startStr};
     const gd = Number(dayStr), mcu = Number(cuStr);
     if (!/^\d+$/.test(dayStr) || !Number.isInteger(gd) || gd < 1 || gd > 31) {
       ACC.err = {k: "colab", m: "每月发放日须为 1–31 的整数"};
@@ -252,12 +270,14 @@ async function accAct(act, d = {}) {
     }
     return accPost("ephemeral/colab", {subscription: {grant_day: gd, monthly_cu: mcu, start_date: startStr || null}}, "colab", "me", j => {
       ACC.colabSubEdit = false;
+      ACC.colabSubDraft = null;
       syncColab(j);
     });
   }
   if (act === "colab-sub-clear") {
     return accPost("ephemeral/colab", {subscription: null}, "colab", "me", j => {
       ACC.colabSubEdit = false;
+      ACC.colabSubDraft = null;
       syncColab(j);
     });
   }
@@ -996,9 +1016,14 @@ function colabSubSec(C) {
       </div>
     </div>`;
   }
-  const dayVal = sub?.grant_day != null ? String(sub.grant_day) : "";
-  const cuVal = sub?.monthly_cu != null ? String(sub.monthly_cu) : "";
-  const startVal = sub?.start_date || "";
+  const draft = ACC.colabSubDraft || {
+    grant_day: sub?.grant_day != null ? String(sub.grant_day) : "",
+    monthly_cu: sub?.monthly_cu != null ? String(sub.monthly_cu) : "",
+    start_date: sub?.start_date || "",
+  };
+  const dayVal = draft.grant_day ?? "";
+  const cuVal = draft.monthly_cu ?? "";
+  const startVal = draft.start_date ?? "";
   return `<div class="colab-sub-box editing sm">
     <div class="colab-sub-hd">
       <b>月度订阅参数</b>
@@ -1009,9 +1034,9 @@ function colabSubSec(C) {
       </span>
     </div>
     <div class="colab-sub-fields">
-      <label class="colab-sub-field"><span class="mut">每月发放日 (1–31)</span><input id="accolabsubday" class="ain colab-sub-num" type="number" min="1" max="31" step="1" placeholder="如 15" value="${esc(dayVal)}" ${ACC.busy ? "disabled" : ""}></label>
-      <label class="colab-sub-field"><span class="mut">每期月赠额 (CU)</span><input id="accolabsubcu" class="ain colab-sub-num" type="number" min="0.01" max="100000" step="any" placeholder="如 100" value="${esc(cuVal)}" ${ACC.busy ? "disabled" : ""}></label>
-      <label class="colab-sub-field"><span class="mut">首期订阅日 (可选)</span><input id="accolabsubstart" class="ain colab-sub-date" type="date" value="${esc(startVal)}" ${ACC.busy ? "disabled" : ""}></label>
+      <label class="colab-sub-field"><span class="mut">每月发放日 (1–31)</span><input id="accolabsubday" data-colab-sub="grant_day" class="ain colab-sub-num" type="number" min="1" max="31" step="1" placeholder="如 15" value="${esc(dayVal)}" ${ACC.busy ? "disabled" : ""}></label>
+      <label class="colab-sub-field"><span class="mut">每期月赠额 (CU)</span><input id="accolabsubcu" data-colab-sub="monthly_cu" class="ain colab-sub-num" type="number" min="0.01" max="100000" step="any" placeholder="如 100" value="${esc(cuVal)}" ${ACC.busy ? "disabled" : ""}></label>
+      <label class="colab-sub-field"><span class="mut">首期订阅日 (可选)</span><input id="accolabsubstart" data-colab-sub="start_date" class="ain colab-sub-date" type="date" value="${esc(startVal)}" ${ACC.busy ? "disabled" : ""}></label>
     </div>
     <div class="colab-sub-foot">
       <span class="mut">遇短月/2 月自动对齐月末；超出近 90 天订阅额的额外买包自动退回批次账/手动日期兜底。</span>

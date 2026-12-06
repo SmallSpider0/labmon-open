@@ -2506,7 +2506,11 @@ def _norm_ledger(raw) -> dict | None:
         lt = None if pre else _fnum(x.get("t"))
         if not pre and lt is None:
             continue
-        lots.append({"t": lt, "cu": float(x["cu"]), "pre": pre})
+        item = {"t": lt, "cu": float(x["cu"]), "pre": pre}
+        gap = _fnum(x.get("gap"))
+        if not pre and gap is not None and gap >= 0:
+            item["gap"] = round(gap)
+        lots.append(item)
     return {"since": float(raw["since"]), "bal": float(raw["bal"]), "at": float(raw["at"]), "lots": lots[:CU_LOTS_MAX]}
 
 
@@ -2533,7 +2537,7 @@ def _ledger_apply(led: dict | None, bal: float, rate: float | None, prev_rate: f
     rise = bal - led["bal"]
     if rise > CU_GRANT_TOL:
         _take_cu(lots, burn)
-        lots.append({"t": round((led["at"] + t) / 2), "cu": rise + burn, "pre": False})
+        lots.append({"t": round((led["at"] + t) / 2), "cu": rise + burn, "pre": False, "gap": round(max(0.0, t - led["at"]))})
     total = sum(x["cu"] for x in lots)
     if total > bal:
         _take_cu(lots, total - bal)
@@ -2571,12 +2575,24 @@ def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
     return divmod(total, 12)[0], divmod(total, 12)[1] + 1
 
 
+def _sub_grant_dates_near(ref_today: datetime.date, grant_day: int) -> list[datetime.date]:
+    """返回围绕 ref_today（前 5 个月到后 1 个月）的所有月度订阅发放日，供判定额外买包距离使用。"""
+    out: list[datetime.date] = []
+    for delta in range(-5, 2):
+        y, m = _shift_month(ref_today.year, ref_today.month, delta)
+        out.append(datetime.date(y, m, min(grant_day, calendar.monthrange(y, m)[1])))
+    return out
+
+
 def colab_lots(d: dict, t: float) -> list[dict]:
     """个人摘要里的 CU 各批（唯一实现，页面、labmon status、告警与续航共用，#700、#742）：
     按 FIFO 先用顺序返回 [{cu, exp, exp_date, pre, (sub?, grant_date?)}]，已过期的不列。
-    - 已配置月度订阅（subscription）且 balance > 0：按每月发放日（短月/闰年自动对齐月末）、不早于 start_date、
-      发放日 + 90 天未过期的全部有效月度批次，从最新一期往回 FIFO 逆序分配 min(rem, monthly_cu)，再按从旧到新返回；
-      若实时余额超出近 90 天内有效订阅总额（额外买包或早于首期），多出部分退回既有 ledger / expire_at 兜底不丢数额。
+    - 已配置月度订阅（subscription）且 balance > 0：
+      1) 以余额同步时刻 ref_t = min(updated, t)（无 updated 时取 t）为基准还原当时有效订阅期（避免跨发放日未同步时把旧余额错误延后到新一期），
+         按每月发放日（短月/闰年自动对齐月末）、不早于 start_date、发放日 + 90 天 > ref_t 枚举；
+      2) 若 ledger 中存在短间隔（<= 2 天）明确观测到且距所有订阅发放日均 > 2 天的非 pre 额外买包批次，一并纳入候选发放流保留其真实到期日；
+      3) 按时间从新到旧 FIFO 逆序分配 min(rem, cap)，超出总量部分退回既有 ledger / expire_at 兜底不丢数额；
+      4) 最后按查询时刻 t 过滤已过期批次，保证与 colab_budget() 口径一致。
     - 未配置订阅：沿用既有 ledger / expire_at 批次账逻辑。"""
     sub = d.get("subscription")
     if not isinstance(sub, dict) or not sub.get("grant_day") or not sub.get("monthly_cu"):
@@ -2593,61 +2609,92 @@ def colab_lots(d: dict, t: float) -> list[dict]:
             start_d = datetime.date.fromisoformat(start_s)
         except ValueError:
             start_d = None
-    today = datetime.datetime.fromtimestamp(t).date()
+    upd = _fnum(d.get("updated"))
+    ref_t = min(upd, t) if (upd is not None and upd > 0) else t
+    ref_today = datetime.datetime.fromtimestamp(ref_t).date()
+    # 候选发放流元素：(sort_ts, cap_cu, lot_template)
+    sources: list[tuple[float, float, dict]] = []
     # 往前枚举 5 个月：覆盖 2 月短月边界下 90 天窗口内最多 4 期同时有效的边界（如 1/31 + 90 天 = 5/1）
-    periods: list[tuple[datetime.date, datetime.date, float]] = []
     for back in range(5):
-        y, m = _shift_month(today.year, today.month, -back)
+        y, m = _shift_month(ref_today.year, ref_today.month, -back)
         gdate = datetime.date(y, m, min(grant_day, calendar.monthrange(y, m)[1]))
-        if gdate > today:
+        if gdate > ref_today:
             continue
         if start_d is not None and gdate < start_d:
             continue
         exp_date = gdate + datetime.timedelta(days=CU_LOT_TTL_DAYS)
         exp = _day_end(exp_date.isoformat())
-        if exp is None or exp <= t:
+        if exp is None or exp <= ref_t:
             continue
-        periods.append((gdate, exp_date, exp))
-    rem = round(bal, 2)
-    sub_lots: list[dict] = []
-    for gdate, exp_date, exp in periods:
-        if rem < 0.005:
-            break
-        take = round(min(rem, monthly_cu), 2)
-        if take < 0.005:
-            break
-        sub_lots.append({
-            "cu": take,
+        g_ts = datetime.datetime(gdate.year, gdate.month, gdate.day).timestamp()
+        sources.append((g_ts, monthly_cu, {
             "exp": exp,
             "exp_date": exp_date.isoformat(),
             "grant_date": gdate.isoformat(),
             "pre": False,
             "sub": True,
-        })
-        rem = round(rem - take, 2)
-    sub_lots.reverse()
-    if rem < 0.005:
-        return sub_lots
-    # 余额超出有效订阅总额（中途额外买包或早于首期 start_date）：多出部分退回 ledger / expire_at 兜底，不丢数额
-    extra: list[dict] = []
-    need = rem
-    for x in _legacy_colab_lots(d, t):
-        if need < 0.005:
+        }))
+    # 合并 ledger 中短间隔观测到且远离订阅发放日（> 2 天）的明确额外买包批次
+    used_topup_ts: set[float] = set()
+    led = d.get("ledger")
+    if isinstance(led, dict) and isinstance(led.get("lots"), list):
+        near_gdates = _sub_grant_dates_near(ref_today, grant_day)
+        for x in led["lots"]:
+            if not isinstance(x, dict) or x.get("pre"):
+                continue
+            lt = _fnum(x.get("t"))
+            cu = _fnum(x.get("cu"))
+            gap = _fnum(x.get("gap"))
+            if lt is None or cu is None or cu < 0.005 or gap is None or gap > 2 * 86400:
+                continue
+            exp = lt + CU_LOT_TTL_S
+            if exp <= ref_t or lt > ref_t + 60:
+                continue
+            lot_d = datetime.datetime.fromtimestamp(lt).date()
+            if all(abs((lot_d - gd).days) > 2 for gd in near_gdates):
+                used_topup_ts.add(lt)
+                sources.append((lt, cu, {
+                    "exp": exp,
+                    "exp_date": time.strftime("%Y-%m-%d", time.localtime(exp)),
+                    "pre": False,
+                }))
+    sources.sort(key=lambda item: item[0], reverse=True)
+    rem = round(bal, 2)
+    alloc_lots: list[dict] = []
+    for _sort_ts, cap, tpl in sources:
+        if rem < 0.005:
             break
-        take = round(min(need, float(x["cu"])), 2)
+        take = round(min(rem, cap), 2)
         if take < 0.005:
             continue
-        extra.append(dict(x, cu=take))
-        need = round(need - take, 2)
-    if need >= 0.005:
-        exp_s = d.get("expire_at")
-        exp = _day_end(exp_s) if exp_s else None
-        if exp is not None and exp <= t:
-            exp, exp_s = None, None
-        extra.append({"cu": need, "exp": exp, "exp_date": exp_s if exp is not None else None, "pre": True})
-    merged = extra + sub_lots
-    # 无到期日的兜底批置前（与原 pre 口径一致，next_lot 会跳过它取最近有到期日批次），其余按到期时刻升序（FIFO）
-    return sorted(merged, key=lambda x: (0, 0.0) if x["exp"] is None else (1, x["exp"]))
+        alloc_lots.append(dict(tpl, cu=take))
+        rem = round(rem - take, 2)
+    alloc_lots.reverse()
+    merged = alloc_lots
+    if rem >= 0.005:
+        # 余额超出有效订阅与已识别买包总额（如早于首期 start_date 或长间隔未同步期间另买加量包）：退回 ledger / expire_at 兜底不丢数额
+        extra: list[dict] = []
+        need = rem
+        for x in _legacy_colab_lots(d, ref_t):
+            if need < 0.005:
+                break
+            if not x["pre"] and x["exp"] is not None and (x["exp"] - CU_LOT_TTL_S) in used_topup_ts:
+                continue
+            take = round(min(need, float(x["cu"])), 2)
+            if take < 0.005:
+                continue
+            extra.append(dict(x, cu=take))
+            need = round(need - take, 2)
+        if need >= 0.005:
+            exp_s = d.get("expire_at")
+            exp = _day_end(exp_s) if exp_s else None
+            if exp is not None and exp <= ref_t:
+                exp, exp_s = None, None
+            extra.append({"cu": need, "exp": exp, "exp_date": exp_s if exp is not None else None, "pre": True})
+        merged = extra + alloc_lots
+    # 按查询时刻 t 滤掉 ref_t 到 t 之间已到期的批次；无到期日的兜底批置前，其余按到期时刻升序（FIFO）
+    live = [x for x in merged if x["exp"] is None or x["exp"] > t]
+    return sorted(live, key=lambda x: (0, 0.0) if x["exp"] is None else (1, x["exp"]))
 
 
 def _norm_date_str(raw, field: str) -> str | None:
