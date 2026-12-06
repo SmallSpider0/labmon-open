@@ -357,6 +357,71 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertEqual((h["ngpu"], h["est_min"], h["vram"], h["deps"]), (1, 30.0, 8.0, ["p0"]))
         self.assertIs(LE._load_worker_pure(), P)
 
+    def test_phase_unique_parse_read_and_aggregate(self):
+        """#786：唯一 PHASE 解析、逆向日志读取与多路汇总由 worker/pure.py 统一实现。"""
+        import tempfile
+        from pathlib import Path
+        from labmon import colab_relay as CR
+        from labmon import ephemeral as EP
+        from labmon import labmon_ephemeral as LE
+
+        self.assertIn("postprocess", P.PHASES)
+        self.assertIs(EP.PHASES, P.PHASES)
+        self.assertIs(EP.PHASE_SET, P.PHASE_SET)
+        self.assertEqual(P.parse_phase("PHASE postprocess packing tar"), "postprocess")
+        self.assertEqual(LE.parse_phase("PHASE postprocess"), "postprocess")
+        self.assertEqual(EP.normalize_phase("POSTPROCESS"), "postprocess")
+        self.assertEqual(LE.normalize_phase(" postprocess "), "postprocess")
+        self.assertIsNone(P.parse_phase("[info] PHASE postprocess"))
+        self.assertIsNone(P.parse_phase("PHASE POSTPROCESS"))
+        self.assertIsNone(P.parse_phase("PHASE unknown"))
+        with self.assertRaises(ValueError):
+            P.normalize_phase("unknown")
+        with self.assertRaises(EP.EphemeralError):
+            EP.normalize_phase("unknown")
+
+        # colab_relay.remote_source 必须直接打包 worker/pure.py 的 parse_phase 与含 postprocess 的 PHASE_RE
+        src = CR.remote_source()
+        self.assertIn("def parse_phase(", src)
+        self.assertIn("postprocess", src)
+
+        # read_log_phase：支持长日志逆向回溯、\\r 进度条、忽略 grace、不串上一次重试分隔行前的旧 PHASE
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "exp1.log"
+            lf.write_text(
+                "===== 2026-12-07 01:00:00 开始（a1）=====\n"
+                "PHASE postprocess old attempt\n"
+                "===== 2026-12-07 02:00:00 开始（a2）=====\n"
+                "step 1\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(P.read_log_phase(str(lf)))
+
+            # 本次开跑打了 PHASE postprocess，随后跟超长输出与 \r 进度条（远超小块 block_bytes=256）
+            big_tail = ("tick " + "x" * 120 + "\r") * 30 + "PHASE grace ignored\n"
+            lf.write_text(
+                "===== 2026-12-07 02:00:00 开始（a2）=====\n"
+                "PHASE staging\n"
+                "PHASE running\n"
+                "PHASE postprocess verify and tar\n"
+                + big_tail,
+                encoding="utf-8",
+            )
+            self.assertEqual(P.read_log_phase(str(lf), block_bytes=256), "postprocess")
+
+            # 后续切回 PHASE running 后应反映最新阶段
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("\nPHASE running resume gpu\n")
+            self.assertEqual(P.read_log_phase(str(lf), block_bytes=256), "running")
+
+        # aggregate_phases：多路混排含 running 必返回 running；全非 running 且含 postprocess 返回 postprocess
+        self.assertEqual(P.aggregate_phases([]), "running")
+        self.assertEqual(P.aggregate_phases(["postprocess"]), "postprocess")
+        self.assertEqual(P.aggregate_phases(["postprocess", "running"]), "running")
+        self.assertEqual(P.aggregate_phases(["postprocess", None]), "running")
+        self.assertEqual(P.aggregate_phases(["staging", "postprocess"]), "postprocess")
+        self.assertEqual(P.aggregate_phases(["staging", "staging"]), "staging")
+
 
 if __name__ == "__main__":
     unittest.main()

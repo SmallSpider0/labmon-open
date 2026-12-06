@@ -1375,3 +1375,127 @@ def apply_task_env(env, proj_root, shared_root=None, *, case_insensitive=False):
     env.update(vals)
     return env
 
+
+# ---------- 统一任务运行阶段（PHASE）解析与汇总（#576、#786，唯一实现，Python 3.8 纯函数） ----------
+PHASES = ("provisioning", "staging", "running", "postprocess", "grace")
+PHASE_SET = frozenset(PHASES)
+PHASE_RE = re.compile(r"^PHASE\s+(provisioning|staging|running|postprocess|grace)(?:\s|$)")
+LOG_START_RE = re.compile(r"===== .* 开始（")   # 任务日志里每次开跑的分隔行（与 worker / probe.py 同一口径）
+
+
+def normalize_phase(raw, *, allow_none=True):
+    """校验并规范化任务/实例运行阶段（唯一实现，Python 3.8 兼容）：
+    允许 provisioning / staging / running / postprocess / grace（大小写不敏感）；非法抛出 ValueError。"""
+    if raw is None:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if not isinstance(raw, str):
+        raise ValueError("phase 须为字符串")
+    s = raw.strip().lower()
+    if not s:
+        if allow_none:
+            return None
+        raise ValueError("phase 不能为空")
+    if s not in PHASE_SET:
+        raise ValueError("phase 无效（仅支持 %s）：%r" % ("/".join(PHASES), raw))
+    return s
+
+
+def parse_phase(line):
+    """从单行日志解析行首 `PHASE <provisioning|staging|running|postprocess|grace>` 阶段切换标记（唯一实现）。"""
+    if not isinstance(line, str):
+        return None
+    m = PHASE_RE.search(line)
+    if not m:
+        return None
+    return m.group(1).lower()
+
+
+def read_log_phase(path, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024):
+    """从任务日志文件逆向分块读取最新一次开跑分隔行（LOG_START_RE）之后的最后一条合法 PHASE 行（唯一实现，#786）。
+
+    - 逆向按 block_bytes 读盘，命中最后一条 PHASE 行或遇到最新一次开跑分隔行即立刻停止，内存恒定 O(block_bytes)；
+    - 兼容 \\r 覆盖进度条与 \\n 换行；忽略 `grace`（grace 仅由实例失败保修 grace_until 派生）；
+    - 文件不存在、不可读或本次开跑尚未打印 PHASE 行时返回 None。"""
+    if not path:
+        return None
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    if size <= 0:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            pos = size
+            scanned = 0
+            carry = b""
+            while pos > 0 and scanned < max_scan_bytes:
+                step = min(block_bytes, pos, max_scan_bytes - scanned)
+                pos -= step
+                scanned += step
+                fh.seek(pos)
+                chunk = fh.read(step)
+                if not chunk:
+                    break
+                buf = chunk + carry
+                if pos > 0:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        nl = buf.find(b"\r")
+                    if nl >= 0:
+                        carry = buf[:nl + 1]
+                        body = buf[nl + 1:]
+                    else:
+                        carry = buf
+                        continue
+                else:
+                    carry = b""
+                    body = buf
+                text = body.decode("utf-8", errors="replace").replace("\r", "\n")
+                for raw_line in reversed(text.splitlines()):
+                    clean = raw_line.strip()
+                    if not clean:
+                        continue
+                    if LOG_START_RE.match(clean):
+                        return None
+                    ph = parse_phase(clean)
+                    if ph is not None and ph != "grace":
+                        return ph
+            if carry:
+                text = carry.decode("utf-8", errors="replace").replace("\r", "\n")
+                for raw_line in reversed(text.splitlines()):
+                    clean = raw_line.strip()
+                    if not clean:
+                        continue
+                    if LOG_START_RE.match(clean):
+                        return None
+                    ph = parse_phase(clean)
+                    if ph is not None and ph != "grace":
+                        return ph
+    except OSError:
+        return None
+    return None
+
+
+def aggregate_phases(phases):
+    """把同一实例上多路在跑任务的阶段汇总为实例级阶段（唯一实现，#786）：
+    - 无在跑任务或存在任意 running（含 None/空）时返回 "running"（绝不因一路收尾/准备误豁免另一路 running）；
+    - 全部在跑任务均为非 running 阶段时：全部一致返回该阶段；混合且含 postprocess 时返回 "postprocess"（受硬时长上限约束）；
+      否则返回首个合法阶段。"""
+    items = []
+    for p in (phases or ()):
+        if p is None or p == "" or p == "running":
+            return "running"
+        if p in PHASE_SET and p != "grace":
+            items.append(p)
+        else:
+            return "running"
+    if not items:
+        return "running"
+    if "postprocess" in items:
+        return "postprocess"
+    return items[0]
+
+
