@@ -71,11 +71,12 @@
      --drive-root /content/drive/MyDrive/labmon \
      --artifact-dir /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
      --unassign \
-     -- python3 /content/work/src/train.py \
-          --data /content/work/data \
-          --out /content/drive/MyDrive/labmon/projects/proj-a/runs/exp1_s0 \
-          --resume
+     -- bash -c 'python3 "$LABMON_PROJ/src/train.py" \
+          --data "$LABMON_PROJ/data" \
+          --out "${LABMON_SHARED:-$LABMON_PROJ}/projects/proj-a/runs/exp1_s0" \
+          --resume'
    ```
+   - `labmon_ephemeral.py` 的 `run` 与 `batch --jobs` 启动任务子进程前，按与 worker 相同的唯一口径注入只读环境变量 `$LABMON_PROJ`（优先已有 `LABMON_PROJ` 否则当前工作目录绝对路径）与 `$LABMON_SHARED`（传了 `--drive-root` 时为挂载 Drive 根绝对路径，未传时为空字符串 `""`），同一套脚本与清单可直接跨集群/独立机/Colab 复用。
    - 它先在本机用同一个解析器校验参数（写错直接报，不白占卡），把本机这份客户端与共用清单解析模块 `worker/pure.py` 写到远端 `/tmp/labmon/labmon_ephemeral.py` 与 `/tmp/labmon/worker/pure.py`（`--client <路径>` 改用远端已有的一份），再在远端脱离 kernel（新会话）拉起，输出写 `/tmp/labmon/<host-id>-<时刻>.log`。令牌只进远端子进程的环境变量，不进命令行。`--host-id` 必填。
    - 之后每 15 秒一次短 exec 核对：远端日志出现 `LABMON_ONLINE`（看板已收到心跳）算上线，顺手 `labmon colab sync`，打出下一步命令后退出 0。
    - **没上线退出 3**（远端进程先退出：令牌、地址、参数或云盘挂载不对；或等满 `--wait`，缺省 180 秒），打远端日志末尾与止损命令。能修就改好参数在同一实例重新 `launch`；不用了立刻 `labmon colab stop -s <会话>`。启动那条 exec 就失败（多半是代理拦了 `wss://`）同样先止损，见「故障排查」。
