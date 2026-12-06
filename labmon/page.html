@@ -2264,7 +2264,12 @@ window.setActive = function setActive(on) {
   const next = !!on;
   if (FRAME_ACTIVE === next) return;
   FRAME_ACTIVE = next;
-  if (!next) { POLL_CTL?.stop(); return; }
+  if (!next) {
+    POLL_CTL?.stop();
+    hideTip();
+    if (KPI_OPEN) closeKpi(); else bindKpiViewport(false);
+    return;
+  }
   if (Date.now() - lastPollOk >= 15000) poll();
   POLL_CTL?.start();
 };

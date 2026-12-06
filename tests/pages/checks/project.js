@@ -1411,6 +1411,14 @@ module.exports = function register(ctx) {
     ok(run(C, 'globalThis.__pListeners.scroll.length === 0 && globalThis.__pListeners.resize.length === 0'), "关闭抽屉应移除父窗口滚动与尺寸监听");
     ok(C.document.activeElement === trigEl, "关闭抽屉应将焦点恢复到原触发 KPI 卡片");
 
+    // 切走工作台项目页（setActive(false) 缓存隐藏 iframe）时应关闭抽屉并释放父窗口滚动锁
+    clickKpi("gpu");
+    ok(run(C, 'KPI_OPEN === "gpu" && parent.document.body.style.overflow === "hidden"'), "重开抽屉应再次锁住父窗口滚动");
+    run(C, "window.setActive(false)");
+    ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden && document.getElementById("app").inert === false'), "setActive(false) 应关闭抽屉并解除 inert");
+    ok(run(C, 'document.body.style.overflow === "" && parent.document.documentElement.style.overflow === "" && parent.document.body.style.overflow === "" && globalThis.__pListeners.scroll.length === 0'), "setActive(false) 应释放本页与父窗口滚动锁及监听");
+    run(C, "window.setActive(true)");
+
     clickKpi("done");
     let bd = el(C, "kpi-modal-bd").innerHTML; clean(bd, "#733 done 抽屉");
     for (let i = 1; i <= 13; i++) has(bd, `车道 ${i}`, `全部完成弹层漏了车道 ${i}`);
