@@ -1479,6 +1479,96 @@ def read_log_phase(path, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024):
     return None
 
 
+def read_log_phase_cached(path, entry=None, *, block_bytes=65536, max_scan_bytes=64 * 1024 * 1024):
+    """带文件签名缓存与追加增量解析的日志 PHASE 读取（唯一实现，#786）：
+    - 未变化的文件（含未命中 PHASE 的 None 结果）仅做一次 os.stat 即命中缓存，零磁盘读取；
+    - 同文件纯追加（size > offset）时仅从上次 offset 增量读取新增字节并按 \\r/\\n 切行更新阶段，
+      遇到 LOG_START_RE（重试开跑分隔行）自动重置为 None；
+    - 首次读取、换 inode 或文件截断时回退 read_log_phase 逆向扫描一次。
+    返回 (phase, new_entry)，文件不存在/不可读时返回 (None, None)。"""
+    if not path:
+        return None, None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    dev = getattr(st, "st_dev", 0)
+    ino = getattr(st, "st_ino", 0)
+    size = int(st.st_size)
+    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+    if size <= 0:
+        return None, {"dev": dev, "ino": ino, "size": 0, "mtime_ns": mtime_ns, "offset": 0, "phase": None, "pending": b""}
+    if (
+        isinstance(entry, dict)
+        and entry.get("dev") == dev
+        and entry.get("ino") == ino
+        and entry.get("size") == size
+        and entry.get("mtime_ns") == mtime_ns
+    ):
+        return entry.get("phase"), entry
+    if (
+        isinstance(entry, dict)
+        and entry.get("dev") == dev
+        and entry.get("ino") == ino
+        and isinstance(entry.get("offset"), int)
+        and 0 <= entry["offset"] <= size
+    ):
+        off = entry["offset"]
+        phase = entry.get("phase")
+        pending = entry.get("pending") if isinstance(entry.get("pending"), bytes) else b""
+        if size == off:
+            return phase, {"dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns, "offset": off, "phase": phase, "pending": pending}
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(off)
+                while True:
+                    chunk = fh.read(block_bytes)
+                    if not chunk:
+                        break
+                    buf = pending + chunk
+                    last_sep = max(buf.rfind(b"\n"), buf.rfind(b"\r"))
+                    if last_sep >= 0:
+                        complete = buf[:last_sep + 1]
+                        pending = buf[last_sep + 1:]
+                    elif len(buf) > block_bytes:
+                        complete = buf
+                        pending = b""
+                    else:
+                        pending = buf
+                        continue
+                    text = complete.decode("utf-8", errors="replace").replace("\r", "\n")
+                    for raw_line in text.splitlines():
+                        clean = raw_line.strip()
+                        if not clean:
+                            continue
+                        if LOG_START_RE.match(clean):
+                            phase = None
+                            continue
+                        ph = parse_phase(clean)
+                        if ph is not None and ph != "grace":
+                            phase = ph
+                new_off = fh.tell()
+            # 尾部尚未换行的半行也尝试判定（如最后一行无换行符）；不清空 pending，后续补齐仍可重判
+            eff_phase = phase
+            if pending:
+                tail_clean = pending.decode("utf-8", errors="replace").strip()
+                if tail_clean:
+                    if LOG_START_RE.match(tail_clean):
+                        eff_phase = None
+                    else:
+                        tph = parse_phase(tail_clean)
+                        if tph is not None and tph != "grace":
+                            eff_phase = tph
+            return eff_phase, {
+                "dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns,
+                "offset": new_off, "phase": eff_phase, "pending": pending[-block_bytes:],
+            }
+        except OSError:
+            return None, None
+    ph = read_log_phase(path, block_bytes=block_bytes, max_scan_bytes=max_scan_bytes)
+    return ph, {"dev": dev, "ino": ino, "size": size, "mtime_ns": mtime_ns, "offset": size, "phase": ph, "pending": b""}
+
+
 def aggregate_phases(phases):
     """把同一实例上多路在跑任务的阶段汇总为实例级阶段（唯一实现，#786）：
     - 无在跑任务或存在任意 running（含 None/空）时返回 "running"（绝不因一路收尾/准备误豁免另一路 running）；

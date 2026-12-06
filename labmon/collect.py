@@ -1761,36 +1761,49 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 hs["gpu_idle"] = None
                 hs["work_since"] = 0
                 hs["inst_since"] = round(t)
-                hs["postprocess_since"] = None
-                hs["postprocess_key"] = None
+                hs["postprocess_jobs"] = None
+                hs["postprocess_exempt"] = False
             hs["instance_id"] = inst_id
         inst_since = (hs.get("inst_since") or 0) if inst_id else 0
-        # 显式 postprocess 收尾阶段硬时长上限计时（#786）：按活跃任务集合键稳定计时，换任务/退出收尾/无待办时清零；
-        # 有效豁免期内免报 gpu_idle；超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
-        prev_pp_since = hs.get("postprocess_since")
+        # 显式 postprocess 收尾阶段硬时长上限计时（#786）：按单个任务的运行身份保留收尾起点，
+        # 绝不因同机其他并行任务结束或切换而重置仍在收尾任务的计时；
+        # 有效豁免期内免报 gpu_idle；任一收尾任务超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
+        hs.pop("postprocess_since", None)
+        hs.pop("postprocess_key", None)
+        old_pp = hs.get("postprocess_jobs") if isinstance(hs.get("postprocess_jobs"), dict) else {}
+        was_pp_exempt = bool(hs.get("postprocess_exempt"))
         postprocess_expired = False
         postprocess_elapsed_s = 0.0
-        if tight_idle and unfinished and phase_mode == "postprocess":
-            pp_key = sorted(
-                [j["id"], round(float(j["start_ts"]))] if j.get("start_ts") is not None else [j["id"], None]
-                for j in running_gpu_jobs
-            )
-            if not prev_pp_since or hs.get("postprocess_key") != pp_key:
-                hs["postprocess_since"] = round(t)
-                hs["postprocess_key"] = pp_key
-            postprocess_elapsed_s = max(0.0, t - float(hs["postprocess_since"]))
-            if postprocess_elapsed_s >= EP.POSTPROCESS_MAX_S:
-                postprocess_expired = True
-                in_prep_phase = False
+        if tight_idle and unfinished:
+            new_pp: dict[str, int] = {}
+            for j in running_gpu_jobs:
+                if j.get("phase") == "postprocess":
+                    st_s = str(round(float(j["start_ts"]))) if j.get("start_ts") is not None else ""
+                    rk = f"{j.get('lane') or ''}/{j['id']}:{st_s}"
+                    new_pp[rk] = int(old_pp.get(rk) or round(t))
+            if not running_gpu_jobs and hd.get("phase") == "postprocess":
+                new_pp["__host__"] = int(old_pp.get("__host__") or round(t))
+            hs["postprocess_jobs"] = new_pp or None
+            if phase_mode == "postprocess" and new_pp:
+                oldest_pp = min(new_pp.values())
+                postprocess_elapsed_s = max(0.0, t - float(oldest_pp))
+                if postprocess_elapsed_s >= EP.POSTPROCESS_MAX_S:
+                    postprocess_expired = True
+                    in_prep_phase = False
+                    hs["postprocess_exempt"] = False
+                else:
+                    in_prep_phase = True
+                    hs["postprocess_exempt"] = True
             else:
-                in_prep_phase = True
+                hs["postprocess_exempt"] = False
+                in_prep_phase = (phase_mode == "prep")
+                if was_pp_exempt and not in_prep_phase:
+                    # 从 postprocess 正常退出切回 running：给新 running 阶段重置 work_since，避免收尾期低利用率历史立刻误顶锅
+                    hs["work_since"] = round(t)
         else:
-            hs["postprocess_since"] = None
-            hs["postprocess_key"] = None
+            hs["postprocess_jobs"] = None
+            hs["postprocess_exempt"] = False
             in_prep_phase = (phase_mode == "prep")
-            if prev_pp_since and unfinished and not in_prep_phase:
-                # 从 postprocess 正常退出切回 running：给新 running 阶段重置 work_since，避免收尾期低利用率历史立刻误顶锅
-                hs["work_since"] = round(t)
         if tight_idle:
             # 按时计费临时实例按“最后一次活跃/非 ok 之后的连续低利用率尾段”判断空转时长（#726）：
             # 既不受较大采集间隔（如 interval=180s > win/2）截断边界点的困扰，也不被单点采样误触发

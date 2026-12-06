@@ -604,6 +604,7 @@ class LabmonAgent:
         self._ack_status_sha: Optional[str] = None
         self._ack_probe_sha: Optional[str] = None
         self._ack_probe_q_shas: Dict[str, str] = {}
+        self._log_phase_cache: Dict[str, Dict[str, Any]] = {}
         self._auto_update_bundle: bool = True
 
     def _extra_sync_fields(self, *, status: Optional[dict] = None, probe: Optional[dict] = None) -> Dict[str, Any]:
@@ -939,8 +940,21 @@ class LabmonAgent:
             self._enrich_probe_phases(out)
         return out if isinstance(out, dict) else None
 
+    def _read_cached_log_phase(self, wp: Any, path: str) -> Optional[str]:
+        """按文件签名缓存并增量解析任务日志 PHASE（避免每 15s 重复回扫未变日志，#786）。"""
+        if hasattr(wp, "read_log_phase_cached"):
+            ph, entry = wp.read_log_phase_cached(path, self._log_phase_cache.get(path))
+            if entry is None:
+                self._log_phase_cache.pop(path, None)
+            else:
+                if len(self._log_phase_cache) >= 128 and path not in self._log_phase_cache:
+                    self._log_phase_cache.clear()
+                self._log_phase_cache[path] = entry
+            return ph
+        return wp.read_log_phase(path) if hasattr(wp, "read_log_phase") else None
+
     def _enrich_probe_phases(self, probe: dict) -> None:
-        """复用 worker/pure.py 的唯一 PHASE 日志解析函数，为 probe 里各在跑任务补齐 phase 字段（#786）。"""
+        """复用 worker/pure.py 的唯一 PHASE 日志解析函数（带文件签名缓存与增量追读），为 probe 里各在跑任务补齐 phase 字段（#786）。"""
         qs = probe.get("queues")
         if not isinstance(qs, dict):
             return
@@ -959,7 +973,7 @@ class LabmonAgent:
                 name = cur.get("name")
                 if not isinstance(name, str) or not name:
                     continue
-                ph = wp.read_log_phase(os.path.join(logs_dir, name + ".log"))
+                ph = self._read_cached_log_phase(wp, os.path.join(logs_dir, name + ".log"))
                 if ph:
                     cur["phase"] = ph
 
@@ -2131,7 +2145,7 @@ class EphemeralAgent(LabmonAgent):
                     phases.append("running")
                     continue
                 ldir = self._resolve_job_logs_dir(root, qrel)
-                ph = wp.read_log_phase(os.path.join(ldir, name + ".log")) if hasattr(wp, "read_log_phase") else None
+                ph = self._read_cached_log_phase(wp, os.path.join(ldir, name + ".log"))
                 phases.append(ph or "running")
         self._phase = wp.aggregate_phases(phases)
 

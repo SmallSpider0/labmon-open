@@ -422,6 +422,44 @@ class SingleSourceIdentityTest(unittest.TestCase):
         self.assertEqual(P.aggregate_phases(["staging", "postprocess"]), "postprocess")
         self.assertEqual(P.aggregate_phases(["staging", "staging"]), "staging")
 
+    def test_read_log_phase_cached_avoids_rescan_and_handles_append_reset_truncate(self):
+        """#786 审查回归（P1）：未变化日志命中缓存零读盘（含 None 负缓存），追加增量解析，重试与截断正确重置。"""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            lf = Path(td) / "train.log"
+            lf.write_text("===== 2026-12-07 01:00:00 开始（a1）=====\nstep 1\n", encoding="utf-8")
+            ph1, ent = P.read_log_phase_cached(str(lf), None)
+            self.assertIsNone(ph1)
+            self.assertIsNotNone(ent)
+
+            # 文件未变：命中负缓存，绝不调用 open 或 read_log_phase
+            with mock.patch("builtins.open", side_effect=AssertionError("未变化文件不应重读磁盘")):
+                ph2, ent2 = P.read_log_phase_cached(str(lf), ent)
+            self.assertIsNone(ph2)
+            self.assertIs(ent2, ent)
+
+            # 追加 PHASE postprocess：只增量读新增字节，不触发整文件 read_log_phase 回扫
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("PHASE postprocess packing\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph3, ent3 = P.read_log_phase_cached(str(lf), ent2)
+            self.assertEqual(ph3, "postprocess")
+
+            # 追加新开跑分隔行：增量重置为 None
+            with lf.open("a", encoding="utf-8") as fh:
+                fh.write("===== 2026-12-07 02:00:00 开始（a2）=====\ninit\n")
+            with mock.patch.object(P, "read_log_phase", side_effect=AssertionError("纯追加不应整文件回扫")):
+                ph4, ent4 = P.read_log_phase_cached(str(lf), ent3)
+            self.assertIsNone(ph4)
+
+            # 截断重写：自动回退全扫并更新结果
+            lf.write_text("PHASE staging\n", encoding="utf-8")
+            ph5, _ = P.read_log_phase_cached(str(lf), ent4)
+            self.assertEqual(ph5, "staging")
+
 
 if __name__ == "__main__":
     unittest.main()
