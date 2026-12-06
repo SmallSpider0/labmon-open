@@ -199,10 +199,14 @@ class FitHost:
         w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json（policy 会顺手记几个开关），不动 self.w
         w.p = _C.Paths(self.host)
         pol = w.policy()
-        use = {k: float(v) for k, v in ((self.st.get("share") or {}).get("use") or {}).items() if isinstance(v, (int, float))}
+        sh = self.st.get("share") or {}
+        use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
+        cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
+        contended = sh.get("contended") if "contended" in sh else None
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
         out = _S.admit(reqs + [me], focus, pol, use, t,
-                       lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"))
+                       lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
+                       cuse=cuse, contended=contended)
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None
