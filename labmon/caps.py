@@ -7,7 +7,7 @@
 - `FEATURE_NEEDS` 与 `supports(caps, feature)` 集中登记每个主机功能所需能力及不支持时的自然中文原因；
 - `host_tags(caps)` 服务端一处生成展示标签（至多 4 个，固定顺序：归属 → 期限 → 盘 → 连通 → 系统，
   常见默认“共享盘常驻自用机”返回空列表）；
-- `CAP_PROFILES` 覆盖全部 9 类正交主机档案，供矩阵元测试与真实上游集成断言复用。
+- `CAP_PROFILES` 覆盖全部 10 类正交主机档案（含换人借用），供矩阵元测试与真实上游集成断言复用。
 """
 from __future__ import annotations
 
@@ -199,11 +199,17 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
     pk = CF.host_platform(h)
 
     home = ("local", hid) if standalone else ("shared", _norm_shared_home(h))
-    disk_scan = "work" if standalone else "shared"
+    # 直接借来（guest）与组员自动接入机（member）不扫全组共享盘（workerctl.py:789）；独立机扫本机工作盘
+    disk_scan = "work" if standalone else ("none" if (direct_borrow or is_ma) else "shared")
     claim = not (standalone or is_ma or tr == "agent")
 
-    has_lease_until = bool(h.get("lease_until")) or (from_entry and pk != "scm" and bool(h.get("lease_end")))
     has_lease_days = bool(h.get("lease_days"))
+    if "lease_until" in h:
+        # 配置态或新快照显式携带 lease_until（含 None）时直接按它判，不把 health() 由 lease_days 算出的 lease_end 误当绝对截止
+        has_lease_until = bool(h.get("lease_until"))
+    else:
+        # 仅兼容旧快照（缺 lease_until 键且无相对租期 lease_days）的非 SCM 租期截止回退
+        has_lease_until = bool(from_entry and pk != "scm" and not has_lease_days and h.get("lease_end"))
     has_borrow_until = bool(borrow and (borrow.get("until") or borrow.get("cutoff")))
 
     lifetime = (
@@ -222,7 +228,8 @@ def _derive_caps(h: dict | None, *, from_entry: bool, pool_map: dict[str, dict] 
         tenancy = CF.host_kind(h)
 
     keepalive = "own" if (not standalone and not is_ma and pk == "scm") else "none"
-    pool = None if (standalone or is_ma or direct_borrow) else _resolve_pool_id(hid, h, pool_map)
+    # config.pools() 拒绝一切带 borrow 的主机（含直接借来与换人借用）入池
+    pool = None if (standalone or is_ma or bool(borrow)) else _resolve_pool_id(hid, h, pool_map)
 
     return HostCaps(
         source=source,
@@ -489,8 +496,10 @@ def _check_pool_join(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str
         return False, "本机盘主机不共享集群目录，不可加入共有算力池"
     if caps.source == "member":
         return False, "组员本人自动接入主机不可直接加入共有算力池，需先由管理员登记为常驻主机"
-    if caps.source == "guest":
-        return False, "借来的主机不可加入共有算力池（同共享盘下会自动代领借用项目的池清单）"
+    if caps.tenancy == "borrowed":
+        if caps.source == "guest":
+            return False, "借来的主机不可加入共有算力池（同共享盘下会自动代领借用项目的池清单）"
+        return False, "换人借用的主机不可加入共有算力池"
     return True, ""
 
 
@@ -569,6 +578,10 @@ def _check_keepalive(caps: HostCaps, rt: HostRuntime | None) -> tuple[bool, str]
 def _check_disk_scan_shared(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.disk_scan == "shared":
         return True, ""
+    if caps.source == "guest":
+        return False, "借来的主机不扫描集群共享盘"
+    if caps.source == "member":
+        return False, "组员本人自动接入主机不扫描全组共享盘"
     if caps.disk_scan == "work":
         return False, "本机盘主机仅扫描本机工作盘，不扫描集群共享盘"
     return False, "临时实例不扫描集群共享盘"
@@ -577,6 +590,8 @@ def _check_disk_scan_shared(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bo
 def _check_disk_scan_work(caps: HostCaps, _rt: HostRuntime | None) -> tuple[bool, str]:
     if caps.disk_scan == "work":
         return True, ""
+    if caps.source in ("guest", "member"):
+        return False, "共享盘主机不启用独立工作盘扫描与闸门"
     if caps.disk_scan == "shared":
         return False, "共享盘主机走集群共享盘与根盘新写入监控，不启用独立工作盘闸门"
     return False, "临时实例不启用独立工作盘扫描"
@@ -801,6 +816,24 @@ CAP_PROFILES: dict[str, CapProfile] = {
         },
         runtime_status={"info": {"nproc": 16, "gpus": [{"i": 0, "uuid": "GPU-3", "name": "A6000"}]}},
         holder="Carol",
+    ),
+    "swap_borrow": CapProfile(
+        name="swap_borrow",
+        label="换人方式借用的共享盘主机",
+        cfg={
+            "id": "srv-swap",
+            "label": "srv-swap（换自 Dave）",
+            "ssh": "u@10.0.0.5",
+            "platform_kind": "scm",
+            "platform": "http://192.0.2.10/",
+            "platform_job": "job-swap",
+            "lease_days": 7,
+            "data_root": "/data/labmon",
+            "worker_home": "/data/labmon/labmon",
+            "borrow": {"holder": "Dave", "since": None, "until": 1700028800.0, "for": None, "swap": True},
+        },
+        runtime_status={"info": {"nproc": 16, "gpus": [{"i": 0, "uuid": "GPU-S", "name": "A6000"}]}},
+        holder="Dave",
     ),
     "pub_standalone_ssh": CapProfile(
         name="pub_standalone_ssh",
