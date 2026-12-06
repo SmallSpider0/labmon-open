@@ -1814,3 +1814,82 @@ function gpuTiles(cards) {
   }).join("")}</div>`;
 }
 
+/* ---------- 全站唯一 ? 问号微提示引擎（#456、#769，工作台与项目页共用） ---------- */
+let HTIP = null;                 // 当前打开的问号微提示：{key, btn}
+let HTIP_CFG = {tips: {}, moreHtml: null, closeIcon: () => "✕"};
+function helpTipConfig(cfg) { HTIP_CFG = {...HTIP_CFG, ...cfg}; }
+function helpTip(key) {
+  const t = HTIP_CFG.tips?.[key];
+  if (!t) return "";
+  return `<button type="button" class="htip-btn" data-help="${esc(key)}" aria-label="${esc(t.title)} 说明" aria-expanded="false" aria-haspopup="dialog">?</button>`;
+}
+function helpTipClose() {
+  const el = document.getElementById("htip");
+  if (el) { el.hidden = true; el.innerHTML = ""; }
+  if (HTIP?.btn) HTIP.btn.setAttribute("aria-expanded", "false");
+  HTIP = null;
+}
+function helpTipPlace() {
+  if (!HTIP) return;
+  const el = document.getElementById("htip"), btn = HTIP.btn;
+  if (!el || el.hidden || !btn || btn.isConnected === false) return helpTipClose();
+  const vw = window.innerWidth || 1280, vh = window.innerHeight || 900;
+  const pad = 10;
+  if (vw <= 600) {
+    el.style.left = `${pad}px`;
+    el.style.right = `${pad}px`;
+    el.style.top = "";
+    el.style.bottom = "";
+    const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {bottom: 120, top: 96};
+    const h = el.offsetHeight || 180;
+    const below = r.bottom + 8 + h <= vh - pad;
+    const top = below ? Math.max(pad, r.bottom + 8) : Math.max(pad, Math.min(vh - h - pad, r.top - h - 8));
+    el.style.top = `${Math.round(top)}px`;
+    return;
+  }
+  el.style.right = "";
+  el.style.bottom = "";
+  const r = btn.getBoundingClientRect ? btn.getBoundingClientRect() : {left: 100, right: 120, top: 80, bottom: 100};
+  const w = el.offsetWidth || 320, h = el.offsetHeight || 160;
+  let left = r.left - 8;
+  if (left + w > vw - pad) left = vw - w - pad;
+  if (left < pad) left = pad;
+  let top = r.bottom + 8;
+  if (top + h > vh - pad && r.top - h - 8 >= pad) top = r.top - h - 8;
+  else if (top + h > vh - pad) top = Math.max(pad, vh - h - pad);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+function helpTipToggle(btn) {
+  const key = btn?.dataset?.help;
+  const t = key ? HTIP_CFG.tips?.[key] : null;
+  if (!t) return;
+  if (HTIP && HTIP.btn === btn) return helpTipClose();
+  helpTipClose();
+  const el = document.getElementById("htip");
+  if (!el) return;
+  const pts = (t.pts || []).map(x => `<li>${esc(x)}</li>`).join("");
+  const more = typeof HTIP_CFG.moreHtml === "function" ? (HTIP_CFG.moreHtml(key, t) || "") : "";
+  const xIco = typeof HTIP_CFG.closeIcon === "function" ? HTIP_CFG.closeIcon() : "✕";
+  el.innerHTML = `<div class="htip-hd"><b>${esc(t.title)}</b><button type="button" class="ib htip-x" data-help-close aria-label="关闭说明">${xIco}</button></div>`
+    + `<p class="htip-def">${esc(t.def)}</p>`
+    + (pts ? `<ul class="htip-pts">${pts}</ul>` : "")
+    + more;
+  el.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  HTIP = {key, btn};
+  helpTipPlace();
+}
+function helpTipBind() {
+  document.addEventListener("click", e => {
+    const hb = e.target?.closest?.("[data-help]");
+    if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
+    if (e.target?.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
+    if (HTIP && !e.target?.closest?.("#htip")) helpTipClose();
+  });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && HTIP) { e.preventDefault(); helpTipClose(); } });
+  window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); });
+  document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
+}
+
+

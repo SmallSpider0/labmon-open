@@ -286,6 +286,24 @@ class PagesTest(unittest.TestCase):
         self.assertEqual(dead, [], f"页面引用了未在 help.js 定义的微提示 key：{dead}")
         self.assertEqual(orphan, [], f"help.js 中存在未被页面引用的孤儿微提示 key：{orphan}")
 
+        # 校验 HELP_TIPS 中的 deep 字段均指向有效的 HELP_DEEP_SPECS，且 help.js 不再跳新标签打开 intro.html（#769）
+        dm = re.search(r"const HELP_DEEP_SPECS\s*=\s*\{(.*?)\n\};", help_src, re.S)
+        self.assertIsNotNone(dm, "help.js 缺少 HELP_DEEP_SPECS 定义")
+        deep_ids = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", dm.group(1), re.M))
+        used_deeps = set(re.findall(r'\bdeep:\s*"([a-zA-Z0-9_]+)"', m.group(1)))
+        self.assertEqual(sorted(used_deeps - deep_ids), [], f"HELP_TIPS.deep 引用了不存在的展开规格：{sorted(used_deeps - deep_ids)}")
+        self.assertNotIn("helpIntroLink", help_src, "help.js 不得再保留跳出独立页面的 helpIntroLink")
+        self.assertNotRegex(help_src, r'href="[^"]*intro\.html', "help.js 不得再生成跳去 intro.html 的外链")
+
+        # 校验项目页 page.html 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
+        page_html = (pkg / "page.html").read_text(encoding="utf-8")
+        pm = re.search(r"const PAGE_HELP_TIPS\s*=\s*\{(.*?)\n\};", page_html, re.S)
+        self.assertIsNotNone(pm, "page.html 缺少 PAGE_HELP_TIPS 定义")
+        p_defined = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", pm.group(1), re.M))
+        p_used = set(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", page_html))
+        self.assertEqual(sorted(p_used - p_defined), [], f"page.html 引用了未定义的微提示 key：{sorted(p_used - p_defined)}")
+        self.assertEqual(sorted(p_defined - p_used), [], f"page.html 存在未引用的孤儿微提示 key：{sorted(p_defined - p_used)}")
+
         # 校验全仓所有 DH.help("...") 均命中 HELP_SECTIONS 有效章节（#757）
         sec_ids = set(re.findall(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', help_src, re.M))
         dh_refs = set()
