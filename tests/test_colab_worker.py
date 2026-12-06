@@ -2223,7 +2223,7 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         collect.collect 端到端在 20 分钟硬上限内豁免 gpu_idle、超过 20 分钟恢复告警，且多路混排含 running 路绝不误豁免。"""
         from labmon import labmon_agent as LA
 
-        reg_t0 = time.time() - 60
+        reg_t0 = float(int(time.time())) - 60
         st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-c4-pp", "instance_id": "inst-c4-pp",
             "label": "Colab A100 C4", "accel": "A100", "cu_rate": 11.8,
