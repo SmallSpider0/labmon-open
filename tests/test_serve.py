@@ -142,6 +142,29 @@ class PersonShareTest(unittest.TestCase):
             self.assertIn("pb", ah_sh["cuse"])
             self.assertIn("pb", ah_sh["wait"])
 
+    def test_multi_pool_merge_aggregates_cuse_and_contended(self):
+        """#797 × #800：多算力池共存时 merge_pool_shares 与 sched_view 同步累加各池 cuse 与 contended，不丢另一池竞争期用量。"""
+        people = {"pa": "amy", "pb": "bob"}
+        now = time.time()
+        h1 = fake_host("p1-h1", pool_id="p1", status=dict(
+            t=now - 5,
+            share={"pool": "p1", "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                   "use": {"pa": 10.0, "pb": 2.0}, "cuse": {"pa": 1.5, "pb": 2.0}, "contended": True, "run": []},
+        ))
+        h2 = fake_host("p2-h1", pool_id="p2", status=dict(
+            t=now,
+            share={"pool": "p2", "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                   "use": {"pa": 4.0}, "cuse": {"pa": 0.5}, "contended": False, "run": []},
+        ))
+        v = O.sched_view([h1, h2], [{"id": "pa"}, {"id": "pb"}], now, {}, people)
+        sp = {p["id"]: p for p in v["projects"]}
+        self.assertAlmostEqual(sp["pa"]["use"], 14.0, places=3)
+        self.assertAlmostEqual(sp["pa"]["puse"], 2.0, places=3)   # 1.5 + 0.5（两池 cuse 合并，不丢 p1）
+        self.assertAlmostEqual(sp["pb"]["puse"], 2.0, places=3)
+        self.assertAlmostEqual(v["use_sum"], 16.0, places=3)
+        self.assertAlmostEqual(v["cuse_sum"], 4.0, places=3)
+        self.assertTrue(v["contended"])                           # 任一池处于竞争态即为 True
+
     def test_sched_view_person_weights_single_and_multi_pool(self):
         """#455：sched_view 同步算力池 member_weights 到项目 pw（单池直取、池外为 1、跨多池按池在线 GPU 加权）。"""
         from labmon import fleet as F

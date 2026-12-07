@@ -26,6 +26,48 @@ def card_share(ngpu, vram, excl, card, ncards):
     return float(ngpu) if excl == "gpu" or not card else ngpu * min(1.0, vram / card)
 
 
+def wait_gpu_projs(reqs):
+    """提取待调度请求/等待项中参与 GPU 竞争的项目集合（非占位、未被 held/dep 挡住且 ngpu > 0 或 excl == "host"，#797）。
+    Worker.is_contended、Worker.peer_wait_projs、Worker.write_status、forecast.simulate、FitHost.queue_block 与 admit 共用。"""
+    out = set()
+    for r in reqs or ():
+        if not isinstance(r, dict):
+            continue
+        p = r.get("project") or (r["q"]["project"] if isinstance(r.get("q"), dict) else None)
+        n = r.get("name")
+        if not p or not n or r.get("held") or r.get("dep") or r.get("hold") or _C.is_hold(n):
+            continue
+        if r.get("ngpu", 1) > 0 or r.get("excl") == "host":
+            out.add(p)
+    return out
+
+
+def contended_from(pol, runs=(), wait_projs=(), now=None):
+    """竞争态唯一判定（#797；真放行 Worker.is_contended、推演 forecast.simulate、FitHost.queue_block 与 admit 共用）：
+    口径内存在 >= 2 个不同人员键（pol["own"]，未写归 None）在跑非占位 GPU 任务或排队要非占位 GPU 卡时返回 True；
+    真正 1 人独用（含单人多项目或未配置 owner）时为 False。
+    - runs：在跑非占位 GPU 任务列表，元素为 (proj, cards[, t0, end, ...])（cards > 0 生效；传入 now 时跳过 end <= now 的已结束同行）；
+    - wait_projs：排队要非占位 GPU 卡的项目集合（经 wait_gpu_projs 或 share.wait 提取）。"""
+    own = pol.get("own") or {}
+    if not own:
+        return False
+    projs = set()
+    for row in runs or ():
+        if isinstance(row, str):
+            if row:
+                projs.add(row)
+        elif isinstance(row, (list, tuple)) and len(row) >= 2 and row[0] and row[1] > 0:
+            if now is not None and len(row) >= 4 and row[3] is not None and row[3] <= now:
+                continue
+            projs.add(row[0])
+    for p in wait_projs or ():
+        if p:
+            projs.add(p)
+    if len(projs) < 2:
+        return False
+    return len({own.get(p) for p in projs}) >= 2
+
+
 def charge_hours(cards, dur_min):
     """请求放行时先记的预计卡·时（Worker.prep 与 forecast.simulate 共用唯一实现，#797）：
     dur_min 为 None（无估时且无同类历史）时按保守默认时长 DEFAULT_CHARGE_MIN（30 分钟）充电，杜绝无估时单轮扫空全池；
@@ -850,8 +892,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     else:
         cuse_map = dict(cuse)
         if contended is None:
-            own = pol.get("own") or {}
-            charge_c = len({own.get(r["project"]) for r in reqs if not hold(r)}) >= 2
+            charge_c = contended_from(pol, (), wait_gpu_projs(reqs))
         else:
             charge_c = bool(contended)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
@@ -2160,49 +2201,25 @@ class SchedMixin:
                     if p:
                         out.add(p)
             else:
-                for w in st.get("waiting") or ():
-                    if not isinstance(w, dict) or not w.get("project") or not w.get("name"):
-                        continue
-                    if w.get("held") or w.get("dep") or _C.is_hold(w["name"]):
-                        continue
-                    if w.get("ngpu", 1) > 0 or w.get("excl") == "host":
-                        out.add(w["project"])
+                out |= wait_gpu_projs(st.get("waiting"))
         return out
 
     def is_contended(self, now, pol, reqs=()):
         """全池（份额考察范围：池成员按 pol["pool_hosts"]，池外共享盘按同 worker_home 在用主机，独立机按本机）此刻是否处于竞争态（#797）：
-        存在 >= 2 个不同人员键（pol["own"]，未写归 None）在跑卡（非占位且 cards > 0）或排队要卡（非占位、未被 held/dep 挡住且 ngpu > 0 或 excl == "host"）时为 True；
-        真正 1 人独用（含单人多项目或未配置 owner）时为 False。"""
-        own = pol.get("own") or {}
-        if not own:
-            return False
+        组装本机/同口径在跑非占位 GPU 任务与排队要卡项目后委托唯一纯函数 contended_from 判定。"""
         sc = pol.get("pool_hosts")
         sc_set = None if sc is None else set(sc)
-        projs = set()
-        for j in self.running.values():
-            p = j.get("project")
-            if p and not _C.is_hold(j["name"]) and self.job_cards(j) > 0:
-                projs.add(p)
-        for r in reqs or ():
-            p = r.get("project")
-            if (p and not r.get("held") and not r.get("dep") and not _C.is_hold(r["name"])
-                    and (r.get("ngpu", 1) > 0 or r.get("excl") == "host")):
-                projs.add(p)
+        runs = [(j["project"], self.job_cards(j)) for j in self.running.values()
+                if j.get("project") and not _C.is_hold(j["name"])]
         for h, rows in (self.peer_by or {}).items():
             if sc_set is not None and h not in sc_set:
                 continue
-            for row in rows:
-                if len(row) >= 2 and row[0] and row[1] > 0:
-                    projs.add(row[0])
-        projs |= self.peer_wait_projs(pol)
-        if len(projs) < 2:
-            return False
-        return len({own.get(p) for p in projs}) >= 2
+            runs.extend(rows)
+        return contended_from(pol, runs, wait_gpu_projs(reqs) | self.peer_wait_projs(pol))
 
     def update_cspans(self, now, contended):
         """按本轮竞争态推进本机所有在跑非占位 GPU 任务的动态竞争切片 use["c_spans"]（#797）：
         连续竞争轮次经 pure.merge_spans 自动合并，非竞争轮次暂停追加；重启停机超过 STATUS_STALE_S 的空白期不补记。"""
-        now_r = round(now)
         for j in self.running.values():
             if _C.is_hold(j["name"]) or self.job_cards(j) <= 0:
                 continue
@@ -2212,7 +2229,7 @@ class SchedMixin:
                 t_prev = j["t0"]
             if contended and now > t_prev and now - t_prev <= _C.STATUS_STALE_S:
                 u["c_spans"] = _P.merge_spans(u.get("c_spans"), t_prev, now)
-            u["c_t"] = now_r
+            u["c_t"] = now
             u["c_on"] = bool(contended)
 
     def share_pair(self, now, pol, contended=False):

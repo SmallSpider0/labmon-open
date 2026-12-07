@@ -135,26 +135,15 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     prev_t = [now]
     prev_contended = [False]
 
-    def sim_contended(cur_t, cur_reqs):
-        own = pol.get("own") or {}
-        if not own:
-            return False
-        projs = set()
-        for y in S["jobs"]:
-            if not y["hold"] and y["project"] and y["cards"] > 0:
-                projs.add(y["project"])
-        for r in cur_reqs:
-            if not r["hold"] and r["project"] and (r["ngpu"] > 0 or r.get("excl") == "host"):
-                projs.add(r["project"])
-        for row in pruns:
-            p, n, _a, b = row[:4]
-            if p and n > 0 and (b is None or b > cur_t):
-                projs.add(p)
+    def cur_active_runs():
+        return [(y["project"], y["cards"]) for y in S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0] + pruns
+
+    def is_contended_at(cur_t, cur_reqs):
+        # 复用 sched.contended_from + wait_gpu_projs 唯一实现，避免与真放行出现第二套竞争判定（#797）
+        wp = _S.wait_gpu_projs(cur_reqs)
         if cur_t <= now + 1e-6 and pwait:
-            projs |= pwait
-        if len(projs) < 2:
-            return False
-        return len({own.get(p) for p in projs}) >= 2
+            wp |= pwait
+        return _S.contended_from(pol, cur_active_runs(), wp, now=cur_t)
 
     def used():
         d = 0.5 ** ((t - now) / pol["hl"])
@@ -169,21 +158,13 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         for p, v in sim_cacc.value(t).items():
             cu[p] = cu.get(p, 0.0) + v
         if cur_contended:
-            for y in S["jobs"]:
-                if y["hold"] or not y["project"] or y["cards"] <= 0:
-                    continue
-                b_eff = t + _C.DEFAULT_CHARGE_MIN * 60.0 if y["t1"] is None else y["t1"]
-                s_fut = max(y["t0"], t)
-                if b_eff > s_fut:
-                    cu[y["project"]] = cu.get(y["project"], 0.0) + y["cards"] * (b_eff - s_fut) / 3600.0
-            for row in pruns:
-                p, n, a, b = row[:4]
-                if not p or n <= 0:
-                    continue
-                b_eff = t + _C.DEFAULT_CHARGE_MIN * 60.0 if b is None else b
-                s_fut = max(a, t)
-                if b_eff > s_fut:
-                    cu[p] = cu.get(p, 0.0) + n * (b_eff - s_fut) / 3600.0
+            # 复用唯一 usage_cuse 计算未来段预记（含无估时默认 DEFAULT_CHARGE_MIN 充电）
+            fut = [(y["project"], y["cards"], max(y["t0"], t), y["t1"], [])
+                   for y in S["jobs"] if not y["hold"] and y["project"] and y["cards"] > 0 and (y["t1"] is None or y["t1"] > t)]
+            fut += [(row[0], row[1], max(row[2], t), row[3], [])
+                    for row in pruns if len(row) >= 4 and row[0] and row[1] > 0 and (row[3] is None or row[3] > t)]
+            if fut:
+                cu = _S.usage_cuse(fut, t, pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
         return cu
 
     ends_at = []            # 推演里排上的各个的预计结束（launch 依次记）：屏障的预约（smemo）按它判还作不作数
@@ -325,7 +306,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                             since[k] = r["since"] = max(r["since"], d)
                         reqs.append(r)
             if cuse0 is not None:
-                cur_contended = sim_contended(t, reqs)
+                cur_contended = is_contended_at(t, reqs)
                 rej = _S.admit(reqs, focus, pol, used(), t, place_, shadow,
                                before=lambda r, rest: rest_box.__setitem__(0, rest),
                                cuse=cused(cur_contended), contended=cur_contended)
@@ -351,7 +332,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             # 开始时已超时的在跑任务（t1 <= now）或刚放行的 0 时长/已就绪占位任务（t1 <= t）：在当前时刻立刻释放并重排
             if not any(y["t1"] is not None and y["t1"] <= t for y in S["jobs"]):
                 if cuse0 is not None:
-                    prev_contended[0] = sim_contended(t, [r for r, _, _ in rej])
+                    prev_contended[0] = is_contended_at(t, [r for r, _, _ in rej])
                 return True
             release_done(t)
 

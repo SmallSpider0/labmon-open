@@ -146,6 +146,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ka_wait = None                   # 保活被拉起、看门狗正持着平时不持的锁：{t0: 开始等的时刻, said: 满 LOCK_WAIT_S 记过事件}（#38）
         self.procs, self.mine = {}, set()     # 这一轮的进程表（scan_procs）与 labmon 任务的进程：找看门狗用
         self.watch_t, self.watch_seen = 0.0, set()   # 借来的主机上次找看门狗的时刻、记过事件的可能的看门狗
+        self._contended = False               # 当前轮全池竞争态缓存，供 start/grant 放行新任务即刻初始化 c_spans 起点（#797）
         # 保活由 worker 管的前提：未禁用保活（LABMON_NO_KA!=1 且非原生 Windows，#224、#403）、有 ka.env（这台的保活配置）与随 worker 发来的 ka.sh（#105）；缺一样就当这台没配保活（keepalive.ctl 为假）
         self.no_ka = os.environ.get("LABMON_NO_KA") == "1" or _OS.is_windows()
         self.restrict_projects = os.environ.get("LABMON_RESTRICT_PROJECTS") == "1"
@@ -797,6 +798,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.running[k] = dict(job, kind="queue", key=k, pid=pr.pid, t0=t0, q=q, gpus=[c["uuid"] for c in gpus], use={},
                                       project=q["project"], stop=q["stop"], oom0=_M.oom_kills(), fc0=_M.num(_M.cg("memory/memory.failcnt")),
                                       tmp_scripts=list(tmp_scripts))
+        self._init_cspan(self.running[k])
         if aff_cores:
             self.cpu_aff[k] = aff_cores
             self._aff_cursor = aff_next
@@ -833,6 +835,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if wj is not None:
                 wj.detach()
 
+    def _init_cspan(self, j):
+        """放行新任务（start / grant）时同步初始化竞争记账起点，确保两轮 tick 之间跑完的竞争期短任务也能经 usage_rec 补齐 c_spans（#797）。"""
+        if _C.is_hold(j["name"]) or self.job_cards(j) <= 0:
+            return
+        j.setdefault("use", {}).update({"c_spans": [], "c_t": j["t0"], "c_on": bool(getattr(self, "_contended", False))})
+
     def grant(self, r, gpus):
         """放行一次单元申请：写 .ok（含选中的卡），申请方据此设 CUDA_VISIBLE_DEVICES 后 exec 原命令。"""
         base = os.path.join(_C.SLOTS, r["id"])
@@ -846,6 +854,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
         self.running[r["key"]] = dict(r, t0=_C.time.time(), gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]))
+        self._init_cspan(self.running[r["key"]])
         extra = ("；" + r["flex"] if r.get("flex") else "") + ("，降优先级 nice +%d" % nice_inc if nice_inc else "")
         self.event("grant", "放行 %s 的单元 %s（%s）%s" % (r["project"], r["name"], "，".join("GPU %d" % c["i"] for c in gpus) or "不用 GPU", extra),
                    name=r["name"], project=r["project"])
@@ -1889,6 +1898,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lap("依赖与预处理")
         admit_reqs = [r for r in reqs if not r["held"] and not r["dep"]]
         contended = self.is_contended(now, pol, admit_reqs)
+        self._contended = contended
         self.update_cspans(now, contended)        # 按本轮全池竞争态推进在跑 GPU 任务的动态切片 c_spans（#797）
         gpus, apps = self.gpu_state(reqs, now)
         focus = {o.get("target") for o in self.ovr if o["kind"] == "focus"}
@@ -2348,9 +2358,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与并行清单加行门槛（local_cards）用
         self.cpu_hints(S, u10)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
-        wait_gpu = sorted({p for w in waiting for p in [w.get("project") or (w["q"]["project"] if w.get("q") else None)]
-                           if p and w.get("name") and not _C.is_hold(w["name"]) and not w.get("held") and not w.get("dep")
-                           and (w.get("ngpu", 1) > 0 or w.get("excl") == "host")})
+        wait_gpu = sorted(_S.wait_gpu_projs(waiting))
         _C.write(self.p.status, json.dumps({
             "t": _C.time.time(), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": self.info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
