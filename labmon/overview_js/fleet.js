@@ -1044,7 +1044,7 @@ async function probeNow(id) {
    （#/hosts/scm/srv/<id>、#/people/<名字>、#/hosts/scm/new/<池>、#/hosts/scm/auto、#/hosts/scm/renew，不记历史），Esc、点空白处、右上角 × 都能关 ---------- */
 const DH = {srv: id => "#/hosts/scm/srv/" + encodeURIComponent(id), person: n => "#/people/" + encodeURIComponent(n), new: p => "#/hosts/scm/new/" + encodeURIComponent(p), auto: () => "#/hosts/scm/auto",
   renew: (id = "") => "#/hosts/scm/renew" + (id ? "/" + encodeURIComponent(id) : ""),
-            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", colab: () => "#/colab",
+            proj: id => `#/p/${encodeURIComponent(id)}/manage`, arch: () => "#/archived", newproj: () => "#/project/new", homeCustom: () => "#/home/custom", colab: () => "#/colab",
             host: id => "#/host-drw/" + encodeURIComponent(id),
             ext: (id = "") => id ? "#/ext/" + encodeURIComponent(id) : "#/ext/new",
             extShare: id => "#/ext/share/" + encodeURIComponent(id),
@@ -1070,6 +1070,7 @@ function dBackLabel(hash) {
   if (d.k === "new") return "开新的";
   if (d.k === "colab") return "我的 Colab";
   if (d.k === "arch") return "已归档";
+  if (d.k === "homecust") return "自定义总览";
   if (d.k === "help") return "使用说明";
   return d.id === "+" ? "新的人" : (d.id || "");
 }
