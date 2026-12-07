@@ -559,14 +559,8 @@ document.addEventListener("click", e => {
       const modId = jumpId.slice(5);
       if (HOME_MOD_IDS.includes(modId)) {
         const curP = homePrefs();
-        const needShow = curP.hidden.includes(modId);
-        const needTaskSub = modId === "tasks" && !curP.tlOpen && !curP.taskListOpen;
-        if (needShow || needTaskSub) {
-          const nextHidden = curP.hidden.filter(x => x !== modId);
-          saveHomePrefs(needTaskSub
-            ? {...curP, hidden: nextHidden, tlOpen: true, taskListOpen: true}
-            : {...curP, hidden: nextHidden});
-          render("keep");
+        if (curP.hidden.includes(modId) || (modId === "tasks" && !curP.tlOpen && !curP.taskListOpen)) {
+          homeCustomAct("vis", {id: modId, on: true});
         }
       }
     }

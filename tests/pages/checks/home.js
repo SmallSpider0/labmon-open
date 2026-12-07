@@ -1646,11 +1646,15 @@ module.exports = function register(ctx) {
     has(vListOnly, 'data-hact="tasklist-toggle" aria-expanded="true"', "仅列表态应展示收起列表按钮");
     has(el(C, "drwp").innerHTML, 'data-hcm="task-list" checked', "抽屉任务列表开关应同步为勾选");
 
-    // 5. KPI 点击恢复：两子项全关时点运行/等待 KPI 应自动恢复两项并重新渲染 #hmod-tasks
+    // 5. KPI 点击恢复：两子项全关时点运行/等待 KPI 应经唯一 homeCustomAct("vis") 自动恢复两项并重新渲染 #hmod-tasks
     run(C, 'homeCustomAct("task-list", {on: false})');
     ok(!el(C, "view").innerHTML.includes('id="hmod-tasks"'), "再次两关后应隐藏任务卡");
+    run(C, 'globalThis.__hcmVis836 = []; const _hcmOrig = homeCustomAct; homeCustomAct = (a, d) => { globalThis.__hcmVis836.push([a, d]); return _hcmOrig(a, d); };');
     const fakeKpi = {dataset: {hjump: "hmod-tasks"}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
     fire(C, "click", fakeKpi);
+    const visCalls = run(C, 'const r = globalThis.__hcmVis836; homeCustomAct = _hcmOrig; r');
+    ok(visCalls.length === 1 && visCalls[0][0] === "vis" && visCalls[0][1]?.id === "tasks" && visCalls[0][1]?.on === true,
+      "KPI 恢复任务卡必须复用唯一 homeCustomAct(\"vis\", {id: \"tasks\", on: true})：" + JSON.stringify(visCalls));
     ok(run(C, "homeTlOpen() === true && homeTaskListOpen() === true") && el(C, "view").innerHTML.includes('id="hmod-tasks"'),
       "两子项全关时点击运行/等待 KPI 应自动恢复显示任务卡");
 
