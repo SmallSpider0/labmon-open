@@ -1317,6 +1317,9 @@ class ForecastMixin:
         over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与调 par 提示先不做
         self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
         self.blin = ([], {}, {}, {})                 # 积压推演的输入（shared_backlog 记，调 par 提示再推一次用）
+        local_wait = [r for r in wait if not r.get("held") and not r.get("dep")]
+        sim_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) in shl])
+        bl_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) not in shl])
         bl_runs = list(peer_runs) + own_past
         for i in range(max_pass):
             ends_in = dict(base_ends)
@@ -1327,13 +1330,13 @@ class ForecastMixin:
             book = []                             # 这一遍排上的各行的记账行（共享清单的容量快照原样报它们）
             out, stuck = simulate(now, base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
                                   gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book,
-                                  cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait)
+                                  cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait)
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 book_runs = [(y["project"], y["cards"], y["t0"], y["t1"], [])
                              for y in book if not y["hold"] and y.get("project") and y.get("cards", 0.0) > 0]
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs + book_runs, peer_wait=peer_wait)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs + book_runs, peer_wait=bl_peer_wait)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
@@ -1352,6 +1355,9 @@ class ForecastMixin:
             local_ends, run_ends = new_local, new_run
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits)
+            own_past = [(y["project"], y["cards"], y["t0"], y["t1"], y.get("c_spans") or [])
+                        for y in base["jobs"] if not y["hold"] and y["cards"] > 0]
+            bl_runs = list(peer_runs) + own_past
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
@@ -1362,7 +1368,7 @@ class ForecastMixin:
             q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
             if any(k in pars for k in (q["key"] for q in qs)):
                 o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus,
-                                 cuse=cuse, peer_runs=peer_runs, peer_wait=peer_wait)
+                                 cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait)
             lists, views, ends, bl_kw = self.blin
             if any(L["key"] in pars for L in lists):
                 o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]

@@ -971,6 +971,38 @@ class PoolForecastFairIntegrationTest(UnitBase):
         self.assertGreaterEqual(bob_n, 2, (at60, t0))
         self.assertGreaterEqual(bob_n, alice_n, (at60, t0))
 
+    def test_local_private_wait_triggers_contended_in_backlog_plan(self):
+        # 独立预审 P2 回归（真实双机 Worker.tick）：a（2 卡 fc 机）跑 Alice 2 张卡 60m + 本机私有队列 Bob b_local 等卡，
+        # b（1 卡）跑 Alice 1 张卡 70m；共享清单 Alice a_bl 就绪、Bob b_bl after=pa1/a_run1（60m 后满足）。
+        # 本机私有队列 Bob 等卡应合入 backlog_sched 的 peer_wait，使 t=0..60m 处于竞争态、Alice 累计 ~3 卡·时，
+        # 从而在 t=60m 空卡优先分给 Bob 的 b_bl（而非反过来先给 Alice a_bl）
+        self.GPUS = {"a": "GPU-a0:40960:40960,GPU-a1:40960:40960", "b": "GPU-b0:40960:40960"}
+        sched_cfg = dict(POOL, pool_hosts=["a", "b"], owner={"pa1": "alice", "pb": "bob"}, person_weight={"alice": 1.0, "bob": 1.0})
+        for w in self.ws:
+            Path(w.p.sched).write_text(json.dumps(sched_cfg))
+        self.hosts.queues({"ar1": ["a_run1|%s   # vram=30 est_min=60" % gate(self.d, "gar1")],
+                           "ar2": ["a_run2|%s   # vram=30 est_min=60" % gate(self.d, "gar2")],
+                           "br": ["a_runb|%s   # vram=30 est_min=70" % gate(self.d, "garb")]}, "pa1")
+        self.hosts.queues({"bl": ["b_local|%s   # vram=30 est_min=60" % gate(self.d, "gbl")]}, "pb")
+        self.hosts.register("a", "ar1", "pa1")
+        self.hosts.register("a", "ar2", "pa1")
+        self.hosts.register("a", "bl", "pb")
+        self.hosts.register("b", "br", "pa1")
+        self.shared("sa_bl", "pa1", ["a_bl|true   # vram=30 est_min=60"], par=1)
+        self.shared("sb_bl", "pb", ["b_bl|true   # vram=30 est_min=60 after=pa1/a_run1"], par=1)
+        for _ in range(3):
+            st = {w.host: self.tick(w) for w in self.ws}
+        now, t0 = self.hosts.now(), {}
+        for s in st.values():
+            for ln in s["plan"]["lanes"]:
+                for j in ln["jobs"]:
+                    if not j.get("run") and j["name"] in ("a_bl", "b_bl"):
+                        t0[j["name"]] = min(t0.get(j["name"], j["t0"]), j["t0"])
+        self.assertIn("a_bl", t0)
+        self.assertIn("b_bl", t0)
+        self.assertEqual(round((t0["b_bl"] - now) / 60), 60, t0)
+        self.assertEqual(round((t0["a_bl"] - now) / 60), 70, t0)
+
 
 class BacklogFairPerfTest(UnitBase):
     """#799 最坏规模性能回归测试：6 台 × 8 卡（48 卡）、20 条共享清单 × 20 行（400 行积压）、5 人不同权重竞争，
