@@ -1946,6 +1946,8 @@ def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None
         out["est_host"] = est_host
     if w.get("pool_rank") is not None:
         out["pool_rank"] = w["pool_rank"]
+    if w.get("stale"):
+        out["stale"] = True
     return out
 
 

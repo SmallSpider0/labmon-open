@@ -2473,6 +2473,34 @@ worker_home = "/data/lab/labmon"
         self.assertIn("same_name", by_dom)
         self.assertEqual(by_dom["same_name"]["queue"], "jobs/other_pool.txt")
 
+        # 终审回归（P2）：状态过期的开放池成员机（worker_up=False）仍保留其最后已知非共享直投等待任务并标 stale=True，
+        # 不将其过时共享等待掺入活跃共享队列，且同机曾领过的 domain 共享等待也不误归直投。
+        st_h1_stale = {
+            "t": now - 3600, "info": {"gpus": [{"i": 0, "uuid": "G1"}]},
+            "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_dom],
+            "todo": [{"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job"], "held": None}],
+            "running": [], "external": [], "gpu_procs": [],
+            "waiting": [
+                {"kind": "queue", "project": "pb", "name": "stale_direct_job", "root": "/data/bob/pb", "queue": "jobs/direct.txt",
+                 "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 4000, "pos": {"n": 1, "barrier": False}},
+                {"kind": "queue", "project": "pa", "name": "stale_pool_shared", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 4000, "pos": {"n": 2, "barrier": False}},
+                w_dom_explicit,
+            ],
+            "overrides": [], "plan": {"t": now - 3600, "lanes": []},
+        }
+        e_h1_stale = mk_entry("h1", st_h1_stale)
+        self.assertFalse(e_h1_stale["worker_up"])
+        e_h2_empty = mk_entry("h2", {**st_h2_live, "shared_lists": [], "todo": [], "waiting": []})
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_stale = P.tick([e_h1_stale, e_h2_empty], regs_dom, now, lan_ok=True, pool_map=pm)
+        q_stale = res_stale["pools"][0]["queue"]
+        by_st = {x["name"]: x for x in q_stale["items"]}
+        self.assertEqual(list(by_st), ["stale_direct_job"])
+        self.assertEqual((by_st["stale_direct_job"]["host"], by_st["stale_direct_job"]["stale"], by_st["stale_direct_job"]["pool_rank"]),
+                         ("h1", True, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

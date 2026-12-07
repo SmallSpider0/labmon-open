@@ -2349,6 +2349,19 @@ worker_home = "/data/lab/labmon"
         for tok in secret_tokens:
             self.assertNotIn(tok, blob_p)
 
+        # 7. _anon_waiting 保留 stale=True 标记且零泄露；collect._normalize_overview_waiting 对旧快照非原地补齐 state/gpu_n
+        from labmon import collect as C
+        anon_stale = U._anon_waiting({**raw_waiting[0], "stale": True}, vis_hosts={"h1"}, vis_pools={"a100"})
+        self.assertIs(anon_stale.get("stale"), True)
+        self.assertNotIn("bob_secret_job", json.dumps(anon_stale, ensure_ascii=False))
+        legacy_snap = {"hosts": [{"id": "h1", "status": {"waiting": [
+            {"kind": "queue", "project": "alice-proj", "name": "old_w", "why": "要 2 张 GPU，显存不够", "pos": {"n": 1}},
+        ]}}]}
+        norm_snap = C._normalize_overview_waiting(legacy_snap)
+        self.assertNotIn("state", legacy_snap["hosts"][0]["status"]["waiting"][0])
+        nw0 = norm_snap["hosts"][0]["status"]["waiting"][0]
+        self.assertEqual((nw0["state"], nw0["gpu_n"]), ("vram", 2))
+
 
 if __name__ == "__main__":
     unittest.main()

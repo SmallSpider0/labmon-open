@@ -453,8 +453,6 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     pool_host_set = set(pool_hosts)
     for hid in sorted(by_host):
         e = by_host.get(hid) or {}
-        if e.get("error") or not e.get("worker_up"):
-            continue
         st = e.get("status")
         if not isinstance(st, dict):
             continue
@@ -469,6 +467,8 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     pk = _list_pk(ln.get("root"), ln.get("queue"))
                     if pk:
                         other_shared_pks.add(pk)
+        if e.get("error") or not e.get("worker_up"):
+            continue
         if not consumes(st, pid):
             continue
         consumers.append((hid, st))
@@ -568,19 +568,22 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                 }
 
     # 3. 扫描池内成员主机与池外共享消费者（aid 借来代领机）的 waiting：
-    #    - 正式成员机：拆分 A 类（池共享清单，跨机去重）与 B 类（直投单机）；
-    #    - 池外共享消费者：仅收集属于本池的 A 类共享等待项进 shared_cands，不收其非共享直投等待项。
+    #    - 正式成员机：在线时拆分 A 类（池共享清单，跨机去重）与 B 类（直投单机）；
+    #      状态过期/异常（worker_up=False）但仍保留最后已知 status 时，不参与在线共享队列竞争，
+    #      但保留其最后已知直投单机等待项并标记 stale=True，避免在总览与池页同时消失；
+    #    - 池外共享消费者：仅在线时收集属于本池的 A 类共享等待项进 shared_cands，不收其非共享直投等待项。
     shared_cands: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
     direct_items: list[dict] = []
     scan_wait_hosts = list(pool_hosts) + [hid for hid, _ in ordered_consumers if hid not in pool_host_set]
     for hid in scan_wait_hosts:
         e = by_host.get(hid) or {}
-        if e.get("error") or not e.get("worker_up"):
-            continue
         st = e.get("status")
         if not isinstance(st, dict):
             continue
         is_member = hid in pool_host_set
+        online_ok = not e.get("error") and bool(e.get("worker_up"))
+        if not is_member and not online_ok:
+            continue
         for w in st.get("waiting") or []:
             if not isinstance(w, dict) or not w.get("name"):
                 continue
@@ -589,7 +592,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             pk = _list_pk(w.get("root"), w.get("queue"))
             is_shared = (w.get("shared") == pid) or (bool(pk) and pk in shared_pks)
             if is_shared:
-                if _is_skipped(p, pk, n):
+                if not online_ok or _is_skipped(p, pk, n):
                     continue
                 shared_cands.setdefault((p, pk, n), []).append((hid, w))
             elif is_member and not w.get("shared") and not (pk and pk in other_shared_pks):
@@ -619,6 +622,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     "why": str(w.get("why") or ""),
                     "since": _num_or_none(w.get("since")),
                     "start": _num_or_none(w.get("start")),
+                    **({"stale": True} if not online_ok else {}),
                 }
                 direct_items.append(item)
 

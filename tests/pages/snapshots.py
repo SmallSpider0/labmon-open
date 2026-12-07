@@ -454,7 +454,8 @@ def overview() -> dict:
                                 "hosts": [{"id": "srv-a", "label": a["label"], "online": True, "returned": False,
                                            "drain": False, "deadline": False, "gpus": 2, "free_gpus": 1,
                                            "running": 3, "queued": 5, "lease_end": a["lease_end"]}]}]}}
-    return d
+    from labmon.collect import _normalize_overview_waiting
+    return _normalize_overview_waiting(d)
 
 
 def hostcheck() -> dict:

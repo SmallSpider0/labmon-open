@@ -1636,8 +1636,11 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       : `<span class="mut">—</span>`;
     const rTip = rankTip(x, jobs);
     const stuck = !anon && !x.start ? (x.stuck || stuckWhy(x)) : null;
-    const stWhy = anon ? sm.why : [x.why || sm.why, stuck ? `推演：${stuck}` : ""].filter(Boolean).join("\n");
-    const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span></td>`;
+    const staleNote = x.stale ? "主机 worker 状态已过期（显示最后已知等待状态）" : "";
+    const stWhy = anon
+      ? [sm.why, staleNote].filter(Boolean).join("\n")
+      : [x.why || sm.why, stuck ? `推演：${stuck}` : "", staleNote].filter(Boolean).join("\n");
+    const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span>${x.stale ? ` <span class="badge b-mute">状态过期</span>` : ""}</td>`;
     const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${stuck ? "：" + stuck : ""}` : "被临时指令挡住的不推演");
     const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`

@@ -1861,7 +1861,24 @@ module.exports = function register(ctx) {
     clean(homeDom, "#859 开放池成员认领 domain 共享清单总览去重");
     ok((homeDom.match(/class="w-nm">dom_shared_job</g) || []).length === 1, "开放池成员与池外机同领 domain 共享任务时总览应保留且去重只出 1 行");
 
-    // 5. 无排队态：保持单行轻量提示不占高度
+    // 5. 状态过期成员机（worker_up=false）直投等待标 stale=true：在算力池页与总览页均保留并标出「状态过期」
+    const SS = clone(SA);
+    SS.hosts[0].worker_up = false;
+    SS.pool.pools[0].queue = {
+      lists: 0, claims: {}, backlog: 0,
+      items: [{kind: "queue", project: "proj-a", name: "stale_direct_only", root: "/data/me/proj-a/q", queue: "jobs/d.txt",
+               link: "proj-a", host: "srv-a", est_host: null, shared: null, backlog: false, gpu_n: 1, excl: null,
+               state: "vram", why: "显存不够", since: NOW - 3600, start: null, pos: {n: 1, barrier: false}, pool_rank: 1, stale: true}],
+    };
+    SS.hosts[2].status.waiting = [];
+    const poolStale = page(accCtx(SS, ADMIN_ME, "#/pool"), "#/pool");
+    const homeStale = page(accCtx(SS, ADMIN_ME, "#/"), "#/");
+    has(poolStale, "stale_direct_only", "算力池页应保留状态过期成员机的最后已知直投等待");
+    has(poolStale, "状态过期", "算力池页应标明过期等待项状态不新鲜");
+    has(homeStale, "stale_direct_only", "总览页应保留状态过期成员机的最后已知直投等待");
+    has(homeStale, "状态过期", "总览页应标明过期等待项状态不新鲜");
+
+    // 6. 无排队态：保持单行轻量提示不占高度
     const SE = clone(SA);
     SE.pool.pools[0].queue = {lists: 1, claims: {"srv-a": 1}, backlog: 0, items: []};
     const poolEmpty = page(accCtx(SE, ADMIN_ME, "#/pool"), "#/pool");

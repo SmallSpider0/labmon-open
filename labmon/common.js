@@ -1767,46 +1767,16 @@ const WAIT_STATES_DEF = /*__PY:wait_states__*/null;
 const WAIT_STATE_MAP = Object.fromEntries((WAIT_STATES_DEF || []).map(([code, label, tone, why]) => [code, {code, label, tone, why}]));
 const isWaitTask = w => !!(w && (w.name || w.other));
 const isBlockedQueue = w => !!(w && !w.name && !w.other);
-function waitStateCode(w) {
-  if (!w || typeof w !== "object") return "other";
-  if (w.state && WAIT_STATE_MAP[w.state]) return w.state;
-  const dep = w.dep;
-  if (dep === "failed" || dep === "missing" || dep === "cycle") return "dep_fail";
-  if (w.miss) return "miss";
-  const held = w.held, code = w.code || "", why = String(w.why || "");
-  if (held === "deadline" || code === "cut" || why.includes("截止前跑不完") || why.includes("前跑不完")) return "lease";
-  if (held === "pause" || held === "paused" || held === "drain" || held === "guest" || why.includes("已暂停") || why.includes("不放新任务") || why.includes("停止放行")) return "paused";
-  if (dep === "wait" || w.wait || why.includes("等依赖") || (why.startsWith("等 ") && (why.includes("跑完") || why.includes("跑成功") || (why.includes("/") && !why.startsWith("等 /"))))) return "dep";
-  if (w.backlog) return "backlog";
-  if (code.startsWith("nofit_") || code === "xgpu_nofit" || code === "no_gpu" || code === "no_gpu_darwin" || why.startsWith("放不下") || why.includes("没有放得下的卡") || why.includes("看不到 GPU") || why.includes("本机无可用 GPU")) return "nofit";
-  if (code.startsWith("xhost_") || code.startsWith("xgpu_") || code === "pool_hold_other" || why.includes("独占") || why.includes("预约排空")) return "excl";
-  if (code === "gang_hold" || code === "gang_unk" || why.includes("成组")) return "gang";
-  if (code === "tag" || why.startsWith("tag ")) return "tag";
-  if (code === "vram" || code === "mps_busy" || code === "ext_gpu" || why.includes("显存") || why.includes("MPS") || why.includes("外部（如宿主机）占卡")) return "vram";
-  if (code === "cpu" || code === "cpu_est" || code === "cpu_other" || w.cpu_wait || why.includes("CPU")) return "cpu";
-  if (code === "ram" || why.includes("内存")) return "ram";
-  if ((w.pos && ((w.pos.n || 1) > 1 || w.pos.behind)) || why.includes("屏障") || why.includes("让它先")) return "fair";
-  return "other";
-}
+// 等待/排队状态短码与所需卡数统一由后端唯一实现 worker.pure.wait_state / waiting_gpu_n 写入快照（#859），
+// 前端仅读取已规范化字段并查表渲染短标签/色调/安全短文案，绝不保留第二套平行分类或正则推断。
+const waitStateCode = w => (w && typeof w === "object" && w.state && WAIT_STATE_MAP[w.state]) ? w.state : "other";
 function waitStateMeta(w) {
   const code = waitStateCode(w);
   const base = WAIT_STATE_MAP[code] || WAIT_STATE_MAP.other || {code: "other", label: "资源等待", tone: "info", why: "等待可用资源"};
   if (code === "cpu" && w && w.cpu_wait) return {...base, tone: "warn"};
   return base;
 }
-function waitGpuN(w) {
-  if (!w || typeof w !== "object") return null;
-  if (typeof w.gpu_n === "number" && Number.isInteger(w.gpu_n) && w.gpu_n >= 0) return w.gpu_n;
-  if (typeof w.ngpu === "number" && Number.isInteger(w.ngpu) && w.ngpu >= 0) return w.ngpu;
-  const why = String(w.why || ""), m = /要\s*(\d+)\s*张\s*GPU|×\s*(\d+)\s*张/.exec(why);
-  if (m) return parseInt(m[1] || m[2], 10);
-  if (w.est && typeof w.est === "object" && typeof w.est.vram === "number") {
-    if (w.est.vram > 0) return 1;
-    if (w.est.vram === 0 && !w.excl) return 0;
-  }
-  if (w.excl === "gpu") return 1;
-  return null;
-}
+const waitGpuN = w => (w && typeof w === "object" && typeof w.gpu_n === "number" && Number.isInteger(w.gpu_n) && w.gpu_n >= 0) ? w.gpu_n : null;
 function waitCapsules(w, {anon = false} = {}) {
   const out = [];
   if (!anon && w.kind === "slot") out.push(`<span class="badge b-mute w-cap">单元</span>`);
