@@ -910,6 +910,8 @@ class EphemeralUrlsTest(unittest.TestCase):
             "https://a.example.com,https://b.example.com",
             "https://board.example.com/a b",
             "https://board.example.com\n",
+            "https://board.example.com/../etc",
+            "https://board.example.com/./pfx",
             "https://board.example.com:70000",
             "https://",
         ]
@@ -917,15 +919,16 @@ class EphemeralUrlsTest(unittest.TestCase):
             with mock.patch.object(client, "call", return_value={"ephemeral_urls": [], "board_urls": {"public": bad}}):
                 self.assertEqual(client.url_info("proj-a")["labmon_url"], "", f"应拒收非法/私网公网地址：{bad!r}")
 
-        # 4. 真实上游集成断言：仅配置内网入口 client.toml + 真实 serve.Server 下发 /api/me board_urls.public
+        # 4. 真实上游集成断言：仅配置内网入口 client.toml + 真实 serve.Server 下发 /api/me board_urls.public（含 #852 带路径前缀 public_url）
         self._write_hosts(
             '[server]\n'
             'lan_hosts = ["127.0.0.1"]\n'
             'public_hosts = ["board.example.com"]\n'
+            'public_url = "https://board.example.com/prefix/"\n'
         )
         board(self, scopes=("read", "project"), name="alice", role="user")
         real_info = client.url_info("proj-a")
-        self.assertEqual(real_info["labmon_url"], "https://board.example.com")
+        self.assertEqual(real_info["labmon_url"], "https://board.example.com/prefix")
 
     def test_update_no_false_warning_when_path_entry_equals_fixed(self):
         """#824：Windows 下 path_entry == fixed（非符号链接）时 labmon update 不应误报「仍指向原来的安装」。"""

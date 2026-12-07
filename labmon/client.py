@@ -593,6 +593,8 @@ def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:
     sp = urlsplit(u)
     if sp.scheme != "https" or sp.username is not None or sp.password is not None or sp.query or sp.fragment:
         return None
+    if {"..", "."} & set(sp.path.split("/")):
+        return None
     if config.host_pair(sp.netloc, 443) is None:
         return None
     try:

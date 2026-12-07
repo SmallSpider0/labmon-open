@@ -2764,9 +2764,11 @@ class EphemeralAgent(LabmonAgent):
                     _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
                     self._shutdown(remote_stop=self._remote_stop.is_set(), auth_failed=False)
                     return 0
-        self.start_local_worker()
         auth_failed = False
         try:
+            # 将 start_local_worker() 纳入 try/finally：即使 --jobs 缺失、worker add/start 抛错，
+            # 也必然经 _shutdown(remote_stop=False) 发 closing=True 主动下线并吊销令牌，不留幽灵在线主机（#851）
+            self.start_local_worker()
             t_poll = threading.Thread(target=self._poll_loop, name="ephemeral-agent-poll", daemon=True)
             t_poll.start()
             backoff = 2.0

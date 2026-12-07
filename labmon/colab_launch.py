@@ -274,29 +274,31 @@ def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]
     }, None
 
 
-def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str) -> bool:
+def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str, cancel_if_unsynced: bool = True) -> bool:
     """远端拉起失败或未上线超时时，用本次绑定的临时 agent_token 原子下线并吊销令牌，随后清理幽灵记录（#851）。
-    携带 cancel_if_unsynced=True 由服务端在 ephemeral 互斥锁内原子校验：
-    - 仅当远端从未完成过首次同步（绝未拉起本地 worker）时才下线、吊销令牌并清理；
-    - 若远端已完成首次同步并可能已启动 worker（服务端返回 409），绝不吊销令牌或清理记录，保留远端重试与看板控制能力；
-    - 若并发已被新实例接替（服务端返回 401），同样跳过清理绝不误伤新实例。"""
+    - cancel_if_unsynced=True（默认）：由服务端在 ephemeral 互斥锁内原子校验，仅当远端从未完成首次同步（绝未拉起本地 worker）时才下线吊销；
+      若远端已完成首次同步并可能已启动 worker（服务端返回 409），绝不吊销令牌或清理记录，保留远端重试与看板控制能力；
+    - cancel_if_unsynced=False：仅用于已确证远端进程退出（not alive）的硬崩兜底场景，强制吊销已无人持有的旧令牌并清理幽灵记录；
+    - 两种模式下均依赖绑定 (host_id, instance_id) 的令牌鉴权，并发已被新实例接替时服务端必回 401，跳过清理绝不误伤新实例。"""
     if not pre_reg:
         return False
     hid = str(pre_reg["host_id"])
     pid = str(pre_reg["project"])
     ag_tok = str(pre_reg["agent_token"])
+    meta: Dict[str, Any] = {
+        "closing": True,
+        "released": False,
+        "release_reason": reason,
+    }
+    if cancel_if_unsynced:
+        meta["cancel_if_unsynced"] = True
     try:
         client.call(
             "POST",
             "/api/agent/sync",
             {
                 "clock": int(time.time()),
-                "ephemeral_meta": {
-                    "closing": True,
-                    "released": False,
-                    "cancel_if_unsynced": True,
-                    "release_reason": reason,
-                },
+                "ephemeral_meta": meta,
             },
             auth_token=ag_tok,
             timeout=10,
@@ -411,12 +413,16 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
     try:
         started = CR.exec_remote(run, exe, "launch_detached", remote, timeout=SPAWN_TIMEOUT_S, **kw)
     except CR.ProbeError as e:
-        _rollback_pre_reg(pre_reg, reason="远端 colab exec 启动失败，已撤销预注册")
+        if pre_reg:
+            if pre_reg.get("cancel_unsynced"):
+                _rollback_pre_reg(pre_reg, reason="远端 colab exec 启动失败，已撤销预注册", cancel_if_unsynced=True)
+            else:
+                print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能已拉起，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project if ns else ""), file=sys.stderr)
         print("[labmon] 远端启动没成：{}".format(e), file=sys.stderr)
         print("[labmon] 实例已分配却没人连上会一直计费：查好连接（代理要放行 wss://）再重试；不用了就止损：{}".format(hint), file=sys.stderr)
         return 3
     if started.get("error"):
-        _rollback_pre_reg(pre_reg, reason="远端启动返回错误，已撤销预注册")
+        _rollback_pre_reg(pre_reg, reason="远端启动返回错误，已撤销预注册", cancel_if_unsynced=False)
         print("[labmon] {}".format(started["error"]), file=sys.stderr)
         print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
         return 3
@@ -443,7 +449,8 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         if last_err is None and res.get("online"):
             break
         if last_err is None and not res.get("alive"):
-            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册")
+            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
+            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
             print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
             _print_tail(res.get("tail") or "", log)
             print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
@@ -452,18 +459,23 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(a.wait)), file=sys.stderr)
             if last_err:
                 print("[labmon] 最后一次核对连不上远端：{}".format(last_err), file=sys.stderr)
+            rolled = False
             if pre_reg:
                 if pre_reg.get("cancel_unsynced"):
                     # 服务端支持原子 cancel_if_unsynced：仅当远端从未完成首次同步（绝未启 worker）时吊销清理，
                     # 若远端已同步过并可能已启动 worker 则服务端回 409 保留令牌供继续重试上报（#851）
                     reason = "等待上线超时且核对连不上远端，已撤销预注册" if last_err else "等待上线超时未收到远端同步，已撤销预注册"
-                    _rollback_pre_reg(pre_reg, reason=reason)
+                    rolled = _rollback_pre_reg(pre_reg, reason=reason, cancel_if_unsynced=True)
                 else:
                     # 兼容旧版看板（不支持 cancel_if_unsynced）：进程可能仍在运行时绝不盲目吊销令牌
                     print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能仍在运行，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project), file=sys.stderr)
             if not last_err and res.get("alive"):
-                print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
-                      "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
+                if rolled:
+                    print("[labmon] 远端进程虽仍在运行但始终未连上看板，已吊销本次临时令牌（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）".format(ns.project), file=sys.stderr)
+                else:
+                    print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
             _print_tail(res.get("tail") or "", log)
             print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
             return 3

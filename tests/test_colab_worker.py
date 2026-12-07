@@ -1213,6 +1213,7 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             rc_c = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-to"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
         self.assertEqual(rc_c, 3)
         self.assertIn("已撤销 colab-rb-to 的本次预注册", err_c.getvalue())
+        self.assertNotIn("会继续重试上报", err_c.getvalue())
         self.assertFalse(EP._file("colab-rb-to").exists())
         revoked_tok = captured_toks[-1]
         late_ag = LA.EphemeralAgent(
@@ -1418,6 +1419,79 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         self.assertIn("不支持未同步原子撤销", err2.getvalue())
         st_old_ok, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r_old["agent_token"])
         self.assertEqual(st_old_ok, 200)
+
+        # 场景 3（#395 P2）：旧版看板（cancel_unsynced=False）下 launch_detached 抛 ProbeError 同样保守保留令牌不盲吊销
+        err3 = io.StringIO()
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(CL, "_preregister_worker", return_value=(old_pre, None)), \
+             mock.patch.object(CL.CR, "exec_remote", side_effect=CL.CR.ProbeError("wss drop after spawn")), \
+             mock.patch.dict(os.environ, clean_env), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err3):
+            rc3 = CL.launch_cli(["worker", "--project", "proj-a", "--host-id", "colab-rb-oldboard"], runner=lambda *a: (0, "", ""))
+        self.assertEqual(rc3, 3)
+        self.assertIn("不支持未同步原子撤销", err3.getvalue())
+        st_old_ok2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r_old["agent_token"])
+        self.assertEqual(st_old_ok2, 200)
+
+    def test_start_local_worker_failure_and_hard_crash_revoke_token_cleanly(self):
+        """#851 预审回归（P1）：
+        1) 首同步 200 后 start_local_worker() 失败（如 --jobs 缺失）时，run_ephemeral() 经 finally 主动下线并吊销令牌、绝不误 unassign；
+        2) 远端首同步 200 后硬崩退出（未发 closing，launch_check 确证 alive=False）时，launch_cli 传 cancel_if_unsynced=False 兜底彻底吊销并清理。"""
+        from labmon import client
+
+        tok_file = client.token_file()
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
+        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
+
+        # 1) 远端首同步 200 后 start_local_worker() 因找不到 --jobs 抛 RuntimeError -> finally 主动发 closing=True 下线吊销令牌
+        st1, r1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-start-fail", "instance_id": "inst-sf1",
+        }, token=self.alice_tok)
+        self.assertEqual(st1, 200, r1)
+        wdir1 = self.tmp / "w-start-fail"
+        wh1 = wdir1 / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh1)
+        unassigned: list[bool] = []
+        ag1 = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-start-fail",
+            token="", agent_token=r1["agent_token"], instance_id="inst-sf1",
+            worker_dir=str(wdir1), worker_home=str(wh1),
+            jobs_file=str(self.tmp / "no-such-jobs.txt"),
+            unassign=True, unassign_fn=lambda: (unassigned.append(True) or True),
+        )
+        with self.assertRaises(RuntimeError):
+            ag1.run_ephemeral()
+        self.assertEqual(unassigned, [], "启动失败异常退出绝不可误调用 runtime.unassign()")
+        rec1 = json.loads(EP._file("colab-start-fail").read_text("utf-8"))
+        self.assertEqual((rec1["state"], rec1["closing"], rec1["released"]), ("down", True, False))
+        st_rev1, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r1["agent_token"])
+        self.assertEqual(st_rev1, 401, "start_local_worker 失败后临时令牌必须已吊销")
+
+        # 2) 远端首同步 200（synced_once=True）后硬崩 SIGKILL 未发 closing，本机确证 not alive 后强制吊销并清理幽灵记录
+        tok_crash: list[str] = []
+
+        def _synced_then_dead(run, exe, fn_name, payload, **kw):
+            if fn_name == "launch_detached":
+                tok = payload["env"]["LABMON_AGENT_TOKEN"]
+                tok_crash.append(tok)
+                st_s, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok)
+                self.assertEqual(st_s, 200)
+                return {"pid": 55555, "starttime": 9, "log": "/tmp/crash.log"}
+            return {"alive": False, "online": False, "tail": "Killed"}
+
+        err_c = io.StringIO()
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(CL.CR, "exec_remote", side_effect=_synced_then_dead), \
+             mock.patch.dict(os.environ, clean_env), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err_c):
+            rc_c = CL.launch_cli(["--wait", "5", "worker", "--project", "proj-a", "--host-id", "colab-hard-crash"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
+        self.assertEqual(rc_c, 3)
+        self.assertIn("已撤销 colab-hard-crash 的本次预注册", err_c.getvalue())
+        self.assertNotIn("已保留本次注册", err_c.getvalue())
+        self.assertFalse(EP._file("colab-hard-crash").exists(), "远端进程硬崩退出后应彻底清理幽灵记录")
+        st_rev2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok_crash[0])
+        self.assertEqual(st_rev2, 401, "远端进程硬崩退出后临时令牌必须已彻底吊销")
 
     def test_launch_worker_token_precedence_and_attach_no_silent_client_token(self):
         """#851：验证显式 --agent-token/--token 优先、未登录清晰报错、无公网入口不误注册，以及 attach 绝不静默外传 client.token。"""
