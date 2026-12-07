@@ -190,6 +190,29 @@ module.exports = function register(ctx) {
     // 复用 lanU 沙盒测内网 has_ca === false（不新建 vm 上下文，控时）
     run(lanU, 'ME = {...ME, has_ca: false}; ACC.me = ME; ACC.cliOs = "unix"');
     ok(!page(lanU, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
+    // #852：复用 lanU 沙盒验证全站 6 处 AI 提示词与安装命令双入口（含带路径前缀 public_url，不新建 vm 上下文控时）
+    {
+      const lan852 = "https://192.0.2.10:8443", pub852 = "https://board.example.com/prefix";
+      const dualStr = `看板内网：${lan852}；公网：${pub852}`;
+      run(lanU, `ME = {...ME, own: [], hosts: [], pools: [], tokens: [], entry: "lan", has_ca: true, board_urls: {lan: "${lan852}", public: "${pub852}", public_exact: true}}; ACC.me = ME; ACC.cliOs = "unix";`);
+      const me852 = page(lanU, "#/me");
+      has(me852, dualStr, "「我的 → 账号与安装」AI 提示词应包含完整内网 + 公网双入口");
+      has(me852, `--url &quot;${lan852}&quot; --public-url &quot;${pub852}&quot;`, "macOS/Linux 手动命令应完整带出含路径前缀的 --public-url");
+      run(lanU, 'accAct("cli-os", {os: "win"})');
+      has(page(lanU, "#/me"), `-Url &quot;${lan852}&quot; -PublicUrl &quot;${pub852}&quot;`, "Windows 手动命令应完整带出含路径前缀的 -PublicUrl");
+      has(page(lanU, "#/ext/new"), dualStr, "接入主机抽屉 AI 提示词应包含完整内网 + 公网双入口");
+      has(page(lanU, "#/project/new"), dualStr, "新建项目抽屉 AI 提示词应包含完整内网 + 公网双入口");
+      const home852 = page(lanU, "#/");
+      const m852 = home852.match(new RegExp(dualStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || [];
+      ok(m852.length >= 2, `首页新手 4 步卡的上手与登记项目两处提示词都应带双入口（命中 ${m852.length} 次）`);
+      const exactGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "${pub852}", public_exact: true, has_ca: true}})`);
+      has(exactGuide, `${lan852}/login?setup&name=amy`);
+      has(exactGuide, `${pub852}/login?setup&name=amy`);
+      has(exactGuide, dualStr);
+      ok(!exactGuide.includes("如管理员另告知公网路径前缀"), "配置了精确 public_url 时不应再提示口头补充公网路径前缀");
+      const fallbackGuide = run(lanU, `setupGuideText("amy", undefined, {board: {lan: "${lan852}", public: "https://board.example.com", public_exact: false, has_ca: true}})`);
+      has(fallbackGuide, "如管理员另告知公网路径前缀，请补在域名后", "未配置 public_url 仅回退 public_hosts 时应保留路径前缀提示");
+    }
     // 复用 U 沙盒（公网 /pfx/）测双入口 board_urls：HTTP 内网不展示 CA，HTTPS 内网 + has_ca 前置展示 CA 与 --ca-file / -CaFile
     run(U, 'ME = {...ME, entry: "public", has_ca: false, board_urls: {lan: "http://192.0.2.10:8765", public: "http://127.0.0.1:8765/pfx"}}; ACC.me = ME; ACC.cliOs = "unix"');
     const mPubDual = page(U, "#/me");
@@ -1800,57 +1823,5 @@ module.exports = function register(ctx) {
     await new Promise(r => setImmediate(r));
     ok(run(L, "MODE") === "login", "setup_expired 应留在登录态");
     ok(el(L, "pw").value === "" && el(L, "msg").textContent.includes("已过期"), "setup_expired 应清口令并显示过期提示");
-  });
-
-  t("auth", "852 全站 6 处 AI 接入提示词与安装命令双入口（含带路径前缀 public_url）", () => {
-    const lan = "https://192.0.2.10:8443";
-    const pub = "https://board.example.com/prefix";
-    const dualStr = `看板内网：${lan}；公网：${pub}`;
-    const snap = JSON.parse(JSON.stringify(OVU));
-    snap.hosts = [];
-    snap.projects = [];
-    const meDual = {
-      ...OWNER_ME,
-      own: [],
-      hosts: [],
-      pools: [],
-      tokens: [],
-      entry: "lan",
-      has_ca: true,
-      board_urls: {lan, public: pub, public_exact: true},
-    };
-    const C = accCtx(snap, meDual);
-    run(C, "ACC.at.me = 1");
-
-    // 1) 我的 → 账号与安装（AI 提示词 + macOS/Linux --public-url + Windows -PublicUrl）
-    const meHtml = page(C, "#/me"); clean(meHtml, "#852 我的→账号与安装");
-    has(meHtml, dualStr, "「我的 → 账号与安装」AI 提示词应包含完整内网 + 公网双入口");
-    has(meHtml, `--url &quot;${lan}&quot; --public-url &quot;${pub}&quot;`, "macOS/Linux 手动命令应完整带出含路径前缀的 --public-url");
-    run(C, 'accAct("cli-os", {os: "win"})');
-    const meWinHtml = page(C, "#/me"); clean(meWinHtml, "#852 我的→账号与安装 Windows");
-    has(meWinHtml, `-Url &quot;${lan}&quot; -PublicUrl &quot;${pub}&quot;`, "Windows 手动命令应完整带出含路径前缀的 -PublicUrl");
-
-    // 2) 接入主机抽屉（#/ext/new）
-    const extHtml = page(C, "#/ext/new"); clean(extHtml, "#852 接入主机抽屉");
-    has(extHtml, dualStr, "接入主机抽屉 AI 提示词应包含完整内网 + 公网双入口");
-
-    // 3) 新建项目抽屉（#/project/new）
-    const projDrwHtml = page(C, "#/project/new"); clean(projDrwHtml, "#852 新建项目抽屉");
-    has(projDrwHtml, dualStr, "新建项目抽屉 AI 提示词应包含完整内网 + 公网双入口");
-
-    // 4) & 5) 首页新手上手 4 步卡（上手安装提示词 + 登记项目提示词）
-    const homeHtml = page(C, "#/"); clean(homeHtml, "#852 首页新手 4 步卡");
-    const matches = homeHtml.match(new RegExp(dualStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || [];
-    ok(matches.length >= 2, `首页新手 4 步卡的上手与登记项目两处提示词都应带双入口（命中 ${matches.length} 次）`);
-
-    // 6) 管理员接入指引（setupGuideText）：public_exact=true 省略旧路径前缀提醒，public_exact=false 保留旧提醒
-    const exactGuide = run(C, `setupGuideText("amy", undefined, {board: {lan: "${lan}", public: "${pub}", public_exact: true, has_ca: true}})`);
-    has(exactGuide, `${lan}/login?setup&name=amy`);
-    has(exactGuide, `${pub}/login?setup&name=amy`);
-    has(exactGuide, dualStr);
-    ok(!exactGuide.includes("如管理员另告知公网路径前缀"), "配置了精确 public_url 时不应再提示口头补充公网路径前缀");
-
-    const fallbackGuide = run(C, `setupGuideText("amy", undefined, {board: {lan: "${lan}", public: "https://board.example.com", public_exact: false, has_ca: true}})`);
-    has(fallbackGuide, "如管理员另告知公网路径前缀，请补在域名后", "未配置 public_url 仅回退 public_hosts 时应保留路径前缀提示");
   });
 };
