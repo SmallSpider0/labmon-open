@@ -4134,7 +4134,11 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             st_dir = win_home / ".local" / "state" / "labmon"
             st_dir.mkdir(parents=True)
             pid_file = st_dir / "agent-win-rm.pid"
-            pid_file.write_text(json.dumps({"pid": 43210, "host": "win-rm", "t": time.time()}), encoding="utf-8")
+            rec_start = 1700000100
+            pid_file.write_text(
+                json.dumps({"pid": 43210, "host": "win-rm", "t": float(rec_start + 1), "proc_start": rec_start}),
+                encoding="utf-8",
+            )
             tok_file = win_home / ".config" / "labmon" / "agent-win-rm.token"
             tok_file.parent.mkdir(parents=True)
             tok_file.write_text("lma_old\n", encoding="utf-8")
@@ -4148,17 +4152,17 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
                 calls.append(list(argv))
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
-            # 模拟进程未在宽限期内自停，验证顺序：schtasks /End -> taskkill /PID (无 /T) -> schtasks /Delete
+            # 模拟已核验属于该 Agent 的进程未在宽限期内自停，验证顺序：schtasks /End -> taskkill /PID (无 /T) -> schtasks /Delete
+            orig_stop = LA._stop_win_agent
             with mock.patch.object(LA.sys, "platform", "win32"), \
                     mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
                     mock.patch.object(LA, "_pid_alive", return_value=True), \
-                    mock.patch.object(LA, "_stop_win_agent", wraps=LA._stop_win_agent), \
+                    mock.patch.object(LA, "_win_proc_start", return_value=rec_start), \
+                    mock.patch.object(LA, "_win_proc_cmdline", return_value='C:\\Python311\\pythonw.exe C:\\Users\\u\\AppData\\Local\\labmon\\agent-launcher-win-rm.py run --host win-rm'), \
                     mock.patch.object(LA.time, "sleep", return_value=None), \
-                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run):
-                # 用 0 秒等待避免单测耗时
-                orig_stop = LA._stop_win_agent
-                with mock.patch.object(LA, "_stop_win_agent", lambda hid, tn: orig_stop(hid, tn, wait_s=0.0)):
-                    rc = LA._uninstall_service(argparse.Namespace(host="win-rm"))
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
+                rc = LA._uninstall_service(argparse.Namespace(host="win-rm"))
             self.assertEqual(rc, 0)
             self.assertEqual(
                 calls,
@@ -4192,6 +4196,111 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertFalse(os.path.exists(LA._pid_file_path("win-grace")))
                 self.assertFalse(os.path.exists(LA._stop_file_path("win-grace")))
+
+    def test_win_stop_refuses_to_kill_reused_or_stale_pid(self):
+        """P1 回归：强杀前必须核实进程创建时间与命令行身份；PID 复用、其他程序或陈旧无元数据记录绝不 taskkill，仅清理残留文件。"""
+        import argparse
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home = d / "home"
+            win_local = d / "local"
+            st_dir = win_home / ".local" / "state" / "labmon"
+            st_dir.mkdir(parents=True)
+            win_local.mkdir()
+            pid_file = st_dir / "agent-win-safe.pid"
+            rec_start = 1700000100
+
+            cases = [
+                # (名称, pid_file 内容, cur_start, cmdline)
+                ("创建时间不匹配（PID 已复用给新训练进程）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start + 3600,
+                 'C:\\Python311\\pythonw.exe agent-launcher-win-safe.py run --host win-safe'),
+                ("命令行属于训练脚本而非 Agent（即使末尾带 python.exe）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start,
+                 '"C:\\Python311\\python.exe" train.py --bin C:\\tools\\python.exe'),
+                ("命令行属于另一台主机 Agent",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 rec_start,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host other-box'),
+                ("旧版纯数字 PID 文件缺少创建时刻（fail-closed）",
+                 "54321\n",
+                 rec_start,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host win-safe'),
+                ("无法读取进程创建时刻（fail-closed）",
+                 json.dumps({"pid": 54321, "host": "win-safe", "t": float(rec_start), "proc_start": rec_start}),
+                 None,
+                 'C:\\Python311\\pythonw.exe labmon_agent.py run --host win-safe'),
+            ]
+            orig_stop = LA._stop_win_agent
+            for label, content, cur_start, cmdline in cases:
+                with self.subTest(case=label):
+                    pid_file.write_text(content, encoding="utf-8")
+                    calls = []
+
+                    def fake_run(argv, **kw):
+                        calls.append(list(argv))
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+
+                    with mock.patch.object(LA.sys, "platform", "win32"), \
+                            mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                            mock.patch.object(LA, "_pid_alive", return_value=True), \
+                            mock.patch.object(LA, "_win_proc_start", return_value=cur_start), \
+                            mock.patch.object(LA, "_win_proc_cmdline", return_value=cmdline), \
+                            mock.patch.object(LA.subprocess, "run", side_effect=fake_run), \
+                            mock.patch.object(LA, "_stop_win_agent", lambda hid, tn, **kw: orig_stop(hid, tn, wait_s=0.0, **kw)):
+                        rc = LA._uninstall_service(argparse.Namespace(host="win-safe"))
+                    self.assertEqual(rc, 0)
+                    self.assertFalse(any(c and c[0] == "taskkill" for c in calls), f"{label} 不应触发 taskkill，实际：{calls}")
+                    self.assertFalse(pid_file.exists(), f"{label} 应清理陈旧 pid 文件")
+
+    def test_pid_helpers_reuse_worker_osutil_is_pid_alive(self):
+        """P1 回归（真实上游集成断言）：存在 worker/osutil.py 时必须调用其导出的 is_pid_alive / win_proc_start / win_cmdline。"""
+        osutil = LA._load_worker_osutil()
+        self.assertIsNotNone(osutil, "仓库同目录应加载真实 worker/osutil.py")
+        self.assertTrue(hasattr(osutil, "is_pid_alive"))
+        self.assertTrue(hasattr(osutil, "win_proc_start"))
+        self.assertTrue(hasattr(osutil, "win_cmdline"))
+        with mock.patch.object(osutil, "is_pid_alive", return_value=True) as m_alive, \
+                mock.patch.object(osutil, "win_proc_start", return_value=1700000123) as m_start, \
+                mock.patch.object(osutil, "win_cmdline", return_value="pythonw.exe labmon_agent.py run --host h1") as m_cmd:
+            self.assertTrue(LA._pid_alive(12345))
+            self.assertEqual(LA._win_proc_start(12345), 1700000123)
+            self.assertEqual(LA._win_proc_cmdline(12345), "pythonw.exe labmon_agent.py run --host h1")
+            m_alive.assert_called_once_with(12345)
+            m_start.assert_called_once_with(12345)
+            m_cmd.assert_called_once_with(12345)
+
+    def test_macos_install_creates_custom_log_file_parent_dir(self):
+        """P2 回归：macOS 传入尚不存在目录的自定义 --log-file 时，install 必须先创建其父目录避免 launchd 启动失败。"""
+        import argparse
+        import plistlib
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            mac_home = d / "mac_home"
+            mac_home.mkdir()
+            custom_log = mac_home / "new-logs" / "nested" / "agent.log"
+            self.assertFalse(custom_log.parent.exists())
+            args = argparse.Namespace(
+                url="https://board.example.com", host="mac-log", token="lma_mac_log",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=str(custom_log), at_startup=False,
+            )
+            with mock.patch.object(LA.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, {"HOME": str(mac_home)}), \
+                    mock.patch.object(LA.os, "getuid", return_value=501, create=True), \
+                    mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertEqual(LA._install_service(args), 0)
+            self.assertTrue(custom_log.parent.is_dir(), "install 必须提前创建自定义 --log-file 的父目录")
+            plist = plistlib.loads((mac_home / "Library" / "LaunchAgents" / "com.labmon.agent.mac-log.plist").read_bytes())
+            self.assertEqual(plist["StandardOutPath"], str(custom_log))
+            self.assertEqual(plist["StandardErrorPath"], str(custom_log))
 
     def test_start_guide_includes_windows_powershell_commands_and_quotes(self):
         """agent.start_guide 返回 POSIX 与原生 Windows PowerShell 双套命令，正确转义单引号且令牌不进命令行参数。"""

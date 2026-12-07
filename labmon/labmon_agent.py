@@ -1877,8 +1877,12 @@ class LabmonAgent:
         started_at = time.time()
         pid_file = _pid_file_path(self.host_id)
         stop_file = _stop_file_path(self.host_id)
+        proc_start = _win_proc_start(my_pid, self.worker_home) if (os.name == "nt" or sys.platform == "win32") else None
+        pid_meta: Dict[str, Any] = {"pid": my_pid, "host": self.host_id, "t": started_at}
+        if proc_start is not None:
+            pid_meta["proc_start"] = proc_start
         try:
-            _write_atomic(pid_file, json.dumps({"pid": my_pid, "host": self.host_id, "t": started_at}))
+            _write_atomic(pid_file, json.dumps(pid_meta))
         except OSError:
             pass
         # 清理早于本次启动或其他旧 PID 残留的停止信号文件
@@ -2845,7 +2849,8 @@ def _default_log_file_path(host_id: str) -> str:
     return os.path.join(_agent_state_dir(), "agent-%s.log" % host_id)
 
 
-def _read_pid_file(path: str) -> Optional[int]:
+def _read_pid_info(path: str) -> Optional[Dict[str, Any]]:
+    """读取 agent-<hid>.pid 元数据（兼容纯数字与 JSON，保留 host / t / proc_start 供防 PID 复用核验）。"""
     if not os.path.isfile(path):
         return None
     try:
@@ -2857,14 +2862,26 @@ def _read_pid_file(path: str) -> Optional[int]:
         return None
     if raw.isdigit():
         val = int(raw)
-        return val if val > 0 else None
+        return {"pid": val, "host": None, "t": None, "proc_start": None} if val > 0 else None
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and obj["pid"] > 0:
-            return int(obj["pid"])
+            ps = obj.get("proc_start")
+            ts = obj.get("t")
+            return {
+                "pid": int(obj["pid"]),
+                "host": str(obj["host"]) if obj.get("host") else None,
+                "t": float(ts) if isinstance(ts, (int, float)) else None,
+                "proc_start": int(ps) if isinstance(ps, (int, float)) else None,
+            }
     except ValueError:
         pass
     return None
+
+
+def _read_pid_file(path: str) -> Optional[int]:
+    info = _read_pid_info(path)
+    return int(info["pid"]) if info else None
 
 
 def _stop_file_matches(path: str, my_pid: int, started_at: float) -> bool:
@@ -2893,13 +2910,14 @@ def _stop_file_matches(path: str, my_pid: int, started_at: float) -> bool:
         return False
 
 
-def _pid_alive(pid: int) -> bool:
+def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:
+    """检查单个 PID 是否存活：优先复用唯一实现 worker.osutil.is_pid_alive，仅独立单文件无共享模块时薄兜底。"""
     if not isinstance(pid, int) or pid <= 0:
         return False
-    osutil = _load_worker_osutil()
-    if osutil is not None and hasattr(osutil, "pid_alive"):
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "is_pid_alive"):
         try:
-            return bool(osutil.pid_alive(pid))
+            return bool(osutil.is_pid_alive(pid))
         except Exception:  # noqa: BLE001
             pass
     if os.name == "nt":
@@ -2913,7 +2931,7 @@ def _pid_alive(pid: int) -> bool:
                 code = ctypes.c_ulong(0)
                 if k32.GetExitCodeProcess(h, ctypes.byref(code)):
                     return code.value == 259  # STILL_ACTIVE
-                return True
+                return False
             finally:
                 k32.CloseHandle(h)
         except Exception:  # noqa: BLE001
@@ -2927,6 +2945,125 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _win_proc_start(pid: int, worker_home: Optional[str] = None) -> Optional[int]:
+    """获取 Windows 进程创建时刻（整型 epoch 秒）：优先复用唯一实现 worker.osutil.win_proc_start，无共享模块时薄兜底。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "win_proc_start"):
+        try:
+            return osutil.win_proc_start(pid)
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class _FT(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return None
+        try:
+            ct, et, kt, ut = _FT(), _FT(), _FT(), _FT()
+            if not k32.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            v = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            diff = 116444736000000000
+            if v <= diff:
+                return None
+            return int((v - diff) // 10000000)
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _win_proc_cmdline(pid: int, worker_home: Optional[str] = None) -> str:
+    """获取 Windows 进程命令行或可执行路径：优先复用唯一实现 worker.osutil.win_cmdline，无共享模块时回退 QueryFullProcessImageNameW。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return ""
+    osutil = _load_worker_osutil(worker_home)
+    if osutil is not None and hasattr(osutil, "win_cmdline"):
+        try:
+            return str(osutil.win_cmdline(pid) or "")
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = ctypes.c_uint32(len(buf))
+            if k32.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(sz)):
+                return str(buf.value or "")
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _verify_win_agent_pid(info: Optional[Dict[str, Any]], host_id: str, worker_home: Optional[str] = None) -> bool:
+    """强杀/停止前核实 PID 仍属于目标 host_id 的 Agent 实例（防崩溃/重启后 PID 复用误杀训练任务或其他程序，fail-closed）：
+    1. host 字段（若存在）必须匹配；
+    2. 进程必须存活；
+    3. 进程创建时间（GetProcessTimes）必须与记录的 proc_start（误差 <=5s）或写入时刻 t 吻合；
+    4. 进程命令行/映像名必须属于该 Agent 实例（完整命令行匹配 labmon_agent/agent-launcher-<hid> 与 host_id；
+       回退为仅可执行路径时至少须为 python.exe / pythonw.exe）。"""
+    if not isinstance(info, dict):
+        return False
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if info.get("host") and str(info["host"]) != str(host_id):
+        return False
+    if not _pid_alive(pid, worker_home):
+        return False
+    cur_start = _win_proc_start(pid, worker_home)
+    if cur_start is None:
+        return False
+    rec_start = info.get("proc_start")
+    rec_t = info.get("t")
+    if isinstance(rec_start, (int, float)):
+        if abs(int(cur_start) - int(rec_start)) > 5:
+            return False
+    elif isinstance(rec_t, (int, float)):
+        if cur_start > float(rec_t) + 15.0 or (float(rec_t) - cur_start) > 300.0:
+            return False
+    else:
+        return False
+    cmd = _win_proc_cmdline(pid, worker_home).strip()
+    if not cmd:
+        return False
+    cmd_low = cmd.lower()
+    hid_low = str(host_id).lower()
+    launcher_tag = ("agent-launcher-%s" % hid_low)
+    # 若因跨位宽仅回退拿到纯可执行文件路径（无任何命令行参数），须为单个 python.exe / pythonw.exe 映像路径
+    stripped_path = cmd.strip('"')
+    norm_low = stripped_path.replace("\\", "/").lower()
+    is_plain_py_image = (
+        '"' not in stripped_path
+        and " -" not in stripped_path
+        and " /" not in stripped_path
+        and norm_low.count(".exe") == 1
+        and os.path.basename(norm_low) in ("python.exe", "pythonw.exe")
+    )
+    if is_plain_py_image:
+        return True
+    has_agent_entry = ("labmon_agent" in cmd_low) or (launcher_tag in cmd_low)
+    has_host = bool(re.search(r"(?:^|[\s=\"'\\/-])%s(?:$|[\s\"'.])" % re.escape(hid_low), cmd_low))
+    return has_agent_entry and has_host
 
 
 def _norm_python_arg(py_arg: str) -> str:
@@ -3249,19 +3386,20 @@ def _build_win_task_xml(
     )
 
 
-def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0) -> None:
-    """优雅停止 Windows 上正在运行的 labmon-agent-<host_id> 进程（绝不连带强杀在跑 worker/实验任务）。"""
+def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0, worker_home: Optional[str] = None) -> None:
+    """优雅停止 Windows 上正在运行的 labmon-agent-<host_id> 进程（强杀前严格核验进程创建时间与身份，绝不误杀 PID 复用的无关进程或在跑任务）。"""
     pid_file = _pid_file_path(host_id)
     stop_file = _stop_file_path(host_id)
-    pid = _read_pid_file(pid_file)
-    if pid is not None and _pid_alive(pid):
+    info = _read_pid_info(pid_file)
+    pid = int(info["pid"]) if info else None
+    if info is not None and _verify_win_agent_pid(info, host_id, worker_home):
         try:
             _write_atomic(stop_file, json.dumps({"pid": pid, "t": time.time()}))
         except OSError:
             pass
         deadline = time.monotonic() + max(0.0, float(wait_s))
         while time.monotonic() < deadline:
-            if not _pid_alive(pid):
+            if not _verify_win_agent_pid(info, host_id, worker_home):
                 break
             time.sleep(0.2)
     try:
@@ -3272,9 +3410,10 @@ def _stop_win_agent(host_id: str, task_name: str, *, wait_s: float = 5.0) -> Non
         )
     except (OSError, subprocess.SubprocessError):
         pass
-    if pid is not None and _pid_alive(pid):
+    # 强杀前二次复核 PID 身份与创建时间，防止等待/schtasks /End 间隙 PID 复用或陈旧记录误杀其他进程
+    if info is not None and _verify_win_agent_pid(info, host_id, worker_home):
         try:
-            # 仅结束 Agent 自身 PID，严禁加 /T 避免误杀已独立进程组运行的 worker 与训练子进程
+            # 仅结束已核验的 Agent 自身 PID，严禁加 /T 避免误杀已独立进程组运行的 worker 与训练子进程
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/F"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -3351,6 +3490,9 @@ def _install_service(args: argparse.Namespace) -> int:
     log_dir = _agent_state_dir()
     os.makedirs(log_dir, exist_ok=True)
     log_file = _expand(explicit_log) if (explicit_log and str(explicit_log).strip()) else _default_log_file_path(hid)
+    log_parent = os.path.dirname(log_file)
+    if log_parent:
+        os.makedirs(log_parent, exist_ok=True)
     argv = [py, script] + list(run_args)
 
     if sys.platform == "darwin":
@@ -3432,7 +3574,8 @@ def _install_service(args: argparse.Namespace) -> int:
             user_id=acct, at_startup=at_startup,
         )
         # 重装前先停掉旧实例，防止 IgnoreNew 挡住新令牌与新配置生效
-        _stop_win_agent(hid, task_name)
+        eff_wh = _expand(worker_home) if (worker_home and str(worker_home).strip()) else os.path.join(data_root, "labmon")
+        _stop_win_agent(hid, task_name, worker_home=eff_wh)
         tmp_xml = os.path.join(log_dir, ".task-%s.%d.xml" % (hid, os.getpid()))
         try:
             with open(tmp_xml, "w", encoding="utf-16") as xfh:
