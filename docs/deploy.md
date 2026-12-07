@@ -305,7 +305,7 @@ python -m labmon.labmon_agent install --url 'https://<看板地址>' --host '<�
 ```
 
 - **默认免提权登录自启**：自动注册 Task Scheduler 计划任务 `labmon-agent-<主机id>`（`AtLogOn` / `InteractiveToken` / `LeastPrivilege`，普通用户无需管理员权限即可安装）；若需无人登录开机自启，以管理员身份运行并加 `--at-startup`（当前用户 `BootTrigger` + `S4U` + `HighestAvailable`）。
-- **零黑框与跨 `labmon update` 复用**：直接由 `pythonw.exe`（缺省回退 `python.exe`）承载运行，避免弹窗；客户端 `versions/<commit>/` 安装场景下自动选基础 Python（`sys.base_prefix`）并落位极薄稳定启动器 `%LOCALAPPDATA%\labmon\agent-launcher-<主机id>.py`，启动时动态解析 `%LOCALAPPDATA%\labmon\bin\labmon.cmd` 指向的最新版本（不锁旧版本目录、`labmon update` 清理旧版后照常生效）；独立单文件场景落位稳定路径 `~/.local/share/labmon/labmon_agent.py`。
+- **零黑框与跨 `labmon update` 复用**：直接由 `pythonw.exe`（缺省回退 `python.exe`）承载运行，避免弹窗；客户端 `versions/<commit>/` 安装场景下自动选基础 Python（`sys.base_prefix`）并落位极薄稳定启动器 `%LOCALAPPDATA%\labmon\agent-launcher-<主机id>.py`，启动时动态解析 `%LOCALAPPDATA%\labmon\bin\` 固定命令入口（`labmon.exe` / `.labmon-target`，兼容历史 `labmon.cmd`）指向的最新版本（不锁旧版本目录、`labmon update` 清理旧版后照常生效）；独立单文件场景落位稳定路径 `~/.local/share/labmon/labmon_agent.py`。
 - **稳定性、日志与安全边界**：Task Scheduler XML 强制配置 `ExecutionTimeLimit = PT0S`、异常退出每 1 分钟重试最多 999 次、电池供电不中断、`MultipleInstances = IgnoreNew`；自动附带 `--log-file ~/.local/state/labmon/agent-<主机id>.log`（单份 5 MiB 自动 `.1` 轮转，解决 `pythonw.exe` `sys.stderr is None` 丢日志问题）；`--python` 与 `--worker-home` 全平台完整透传；令牌写入 `~/.config/labmon/agent-<主机id>.token` 并调用 `icacls` 移除继承仅保留当前用户访问，绝不进命令行或 XML。
 - **卸载**：运行 `python "$HOME\.local\share\labmon\labmon_agent.py" uninstall --host '<主机id>'`（或 `python -m labmon.labmon_agent uninstall --host '<主机id>'`），先优雅停止对应 Agent 进程（不误杀在跑 worker 与训练任务），再注销计划任务并清理启动器与令牌文件，完整保留实验数据与历史状态。
 

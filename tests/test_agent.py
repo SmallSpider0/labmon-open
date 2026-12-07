@@ -4048,23 +4048,26 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             v1_agent.write_text('import sys; print("VER=v1 ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
             v2_agent.write_text('import sys; print("VER=v2 ARGS=" + " ".join(sys.argv[1:]))\n', encoding="utf-8")
 
-            # 按 dist.install_wheel 真实格式生成 bin/labmon.cmd
-            fixed_cmd = dist_root / "bin" / "labmon.cmd"
-            fixed_cmd.parent.mkdir(parents=True, exist_ok=True)
-            fixed_cmd.write_text(f'@echo off\r\n"{v1_cmd}" %*\r\n', encoding="utf-8")
+            # 1. 按 #837 dist._install_win_entry 真实原生 .exe + .labmon-target 布局验证（兼容历史 .cmd）
+            bin_dir = dist_root / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            fixed_exe = bin_dir / "labmon.exe"
+            fixed_exe.write_text("", encoding="utf-8")
+            target_mark = bin_dir / DS.WIN_TARGET_MARK
+            target_mark.write_text(f"{v1_cmd}\n", encoding="utf-8")
 
-            # 真实上游集成断言：dist.resolve_fixed 与 LA._resolve_agent_from_cmd 解析出同一版本目录
-            self.assertEqual(DS.resolve_fixed(fixed_cmd), v1_cmd.resolve())
-            self.assertEqual(Path(LA._resolve_agent_from_cmd(str(fixed_cmd))).resolve(), v1_agent.resolve())
+            # 真实上游集成断言：dist.resolve_fixed 与 LA._resolve_agent_from_dist_bin 解析出同一版本目录
+            self.assertEqual(DS.resolve_fixed(fixed_exe), v1_cmd.resolve())
+            self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v1_agent.resolve())
 
             captured_xml = []
 
             def fake_run(argv, **kw):
                 if argv[:2] == ["whoami", "/user"]:
-                    return subprocess.CompletedProcess(argv, 0, '"DESK\\alice","S-1-5-21-555"\n', "")
+                    return subprocess.CompletedProcess(argv, 0, b'"DESK\\alice","S-1-5-21-555"\r\n', b"")
                 if argv[:2] == ["schtasks", "/Create"]:
                     captured_xml.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
 
             args = argparse.Namespace(
                 url="https://board.example.com", host="win-upd", token="lma_upd_tok",
@@ -4084,19 +4087,20 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
             root = ET.fromstring(captured_xml[0])
-            # Command 指向稳定 base_prefix 的 pythonw.exe，绝不指向 versions/1111111
+            # Command 指向稳定 base_prefix 的 pythonw.exe，绝不指向 versions/1111111；UserId 优先写纯 ASCII SID
             cmd_txt = root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns) or ""
             arg_txt = root.findtext(".//t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
             self.assertEqual(cmd_txt, str(base_pyw))
             self.assertNotIn("1111111", cmd_txt + arg_txt)
             self.assertIn(str(launcher), arg_txt)
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-555")
 
-            # 模拟 labmon update：切换 labmon.cmd 到 v2 并彻底删除 v1 目录
-            fixed_cmd.write_text(f'@echo off\r\n"{v2_cmd}" %*\r\n', encoding="utf-8")
+            # 模拟 labmon update（原生 .exe + .labmon-target）：切换到 v2 并彻底删除 v1 目录
+            target_mark.write_text(f"{v2_cmd}\n", encoding="utf-8")
             shutil.rmtree(v1_dir)
-            self.assertEqual(DS.resolve_fixed(fixed_cmd), v2_cmd.resolve())
+            self.assertEqual(DS.resolve_fixed(fixed_exe), v2_cmd.resolve())
 
-            # 直接执行极薄稳定启动器：自动动态解析并运行 v2，且透传参数
+            # 直接执行极薄稳定启动器：自动动态解析 .labmon-target 并运行 v2，且透传参数
             r_exec = subprocess.run(
                 [sys.executable, str(launcher), "run", "--host", "win-upd"],
                 capture_output=True, text=True, timeout=15,
@@ -4104,7 +4108,21 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             self.assertEqual(r_exec.returncode, 0, r_exec.stderr)
             self.assertIn("VER=v2 ARGS=run --host win-upd", r_exec.stdout)
 
-            # labmon.cmd 丢失时回退到稳定副本 ~/.local/share/labmon/labmon_agent.py
+            # 2. 兼容历史/回退 bin/labmon.cmd：移除 .exe/.labmon-target 改为 labmon.cmd 仍能解析运行 v2
+            fixed_exe.unlink()
+            target_mark.unlink()
+            fixed_cmd = bin_dir / "labmon.cmd"
+            fixed_cmd.write_text(DS._win_cmd_content(v2_cmd), encoding="utf-8")
+            self.assertEqual(DS.resolve_fixed(fixed_cmd), v2_cmd.resolve())
+            self.assertEqual(Path(LA._resolve_agent_from_dist_bin(str(bin_dir))).resolve(), v2_agent.resolve())
+            r_cmd = subprocess.run(
+                [sys.executable, str(launcher), "run", "--host", "win-upd"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
+            self.assertIn("VER=v2 ARGS=run --host win-upd", r_cmd.stdout)
+
+            # 3. 固定入口全部丢失时回退到稳定副本 ~/.local/share/labmon/labmon_agent.py
             fixed_cmd.unlink()
             fb = win_home / ".local" / "share" / "labmon" / "labmon_agent.py"
             fb.parent.mkdir(parents=True, exist_ok=True)
@@ -4115,6 +4133,59 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             )
             self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
             self.assertIn("VER=fallback ARGS=run --host win-upd", r_fb.stdout)
+
+    def test_win_current_user_cp936_chinese_name_uses_ascii_sid_without_corruption(self):
+        """P2 回归：非 UTF-8 代码页（CP936）含中文用户名时，_win_current_user 完整解码或安全丢弃损坏名，Task XML UserId 优先写纯 ASCII SID。"""
+        import argparse
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        # 合成 CP936 编码的中文用户名 + ASCII SID（在 UTF-8 环境下固定 UTF-8 解码会产出 \ufffd）
+        cp936_out = '"DESK\\张三","S-1-5-21-8888-1001"\r\n'.encode("gbk")
+        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, cp936_out, b"")):
+            acct, sid = LA._win_current_user()
+        self.assertEqual(sid, "S-1-5-21-8888-1001")
+        self.assertEqual(acct, "DESK\\张三")
+
+        # 若出现不可识别代码页导致解码出 \ufffd，绝不把含 \ufffd 的损坏用户名当作有效身份，改从 Unicode 环境变量回退且 SID 仍优先
+        bad_bytes = b'"DESK\\\x80\x81","S-1-5-21-8888-1002"\r\n'
+        with mock.patch.object(LA.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, bad_bytes, b"")), \
+                mock.patch.dict(os.environ, {"USERDOMAIN": "DESK", "USERNAME": "张三"}, clear=False):
+            acct2, sid2 = LA._win_current_user()
+        self.assertEqual(sid2, "S-1-5-21-8888-1002")
+        self.assertNotIn("\ufffd", acct2 or "")
+        self.assertEqual(acct2, "DESK\\张三")
+
+        # 端到端验证 Windows install 在 CP936 中文用户名下将纯 ASCII SID 写入 Task XML 的 LogonTrigger/Principal UserId
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            win_home, win_local = d / "home", d / "local"
+            win_home.mkdir()
+            win_local.mkdir()
+            xmls = []
+
+            def fake_win_run(argv, **kw):
+                if argv[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(argv, 0, cp936_out, b"")
+                if argv[:2] == ["schtasks", "/Create"]:
+                    xmls.append(Path(argv[argv.index("/XML") + 1]).read_text(encoding="utf-16"))
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            args = argparse.Namespace(
+                url="https://board.example.com", host="win-cn", token="lma_cn_tok",
+                token_file=None, ca=None, tls_server_name=None,
+                data_root=str(d / "work"), worker_home=None, python=None, interval=15,
+                log_file=None, at_startup=False,
+            )
+            with mock.patch.object(LA.sys, "platform", "win32"), \
+                    mock.patch.dict(os.environ, {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(win_local)}), \
+                    mock.patch.object(LA.subprocess, "run", side_effect=fake_win_run):
+                self.assertEqual(LA._install_service(args), 0)
+            ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+            root = ET.fromstring(xmls[0])
+            self.assertEqual(root.findtext(".//t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns), "S-1-5-21-8888-1001")
+            self.assertEqual(root.findtext(".//t:Principals/t:Principal/t:UserId", namespaces=ns), "S-1-5-21-8888-1001")
+            self.assertNotIn("\ufffd", xmls[0])
 
     def test_win_uninstall_stops_process_before_delete_and_cleans_files(self):
         """Windows uninstall 先优雅停进程（.stop → schtasks /End → 仅按 PID 兜底 taskkill 无 /T），再注销任务并清理启动器/token，保留数据目录。"""
