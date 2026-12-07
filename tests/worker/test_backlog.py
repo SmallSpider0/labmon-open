@@ -722,3 +722,172 @@ class RoomRowsTest(UnitBase):
         self.assertEqual(out, [])
         self.assertIn("都没报能接多少", stuck["q"])
 
+
+class BacklogFairShareTest(UnitBase):
+    """#799：backlog_sched 接入与 admit/simulate 同源的两层公平份额、按人合并（share_key）、人员权重、竞争期 cuse 与防饿死。"""
+
+    def pol(self, own=None, pw=None, w=None, hl=86400.0, cap=1800.0):
+        return {"hl": hl, "cap": cap, "w": dict(w or {}), "own": dict(own or {}), "pw": dict(pw or {})}
+
+    def sched(self, lists, views, **kw):
+        out, stuck = self.m.backlog_sched(
+            T, [dict({"project": "pa", "par": 1, "since": T, "run": [], "hosts": sorted(views)}, **L) for L in lists], views, **kw)
+        return {e["name"]: (round((e["t0"] - T) / 60), e["t1"] and round((e["t1"] - T) / 60)) for e in out}, stuck
+
+    def test_same_person_multi_lists_merged_by_share_key(self):
+        # Alice 提交 5 条清单（分属 pa1..pa5，own 同归 alice），Bob 提交 1 条清单（pb，par=4）；
+        # 全池 4 张 40G 卡、每行要 30G 跑 60 分钟：t=0 必须 1:1（Alice 2 张、Bob 2 张），防止 1 人交 5 条清单拿 5 倍槽位
+        pol = self.pol(own={**{"pa%d" % i: "alice" for i in range(1, 6)}, "pb": "bob"})
+        lists = [{"key": "qa%d" % i, "project": "pa%d" % i, "par": 2, "since": T + i,
+                  "jobs": [row("a%d_1" % i, 60, vram=30.0)]} for i in range(1, 6)]
+        lists.append({"key": "qb", "project": "pb", "par": 4, "since": T + 10,
+                      "jobs": [row("b%d" % i, 60, vram=30.0) for i in range(1, 5)]})
+        got, stuck = self.sched(lists, {"h1": view((0, 40), (0, 40)), "h2": view((0, 40), (0, 40))}, pol=pol, use={}, cuse={})
+        self.assertEqual(stuck, {})
+        at0 = [n for n, (t0, _) in got.items() if t0 == 0]
+        self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 2, got)
+        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 2, got)
+
+    def test_person_weights_drive_slot_ratio(self):
+        # 人员权重 Alice=2.0、Bob=1.0；全池 6 张卡，t=0 应严格按 2:1 分配（Alice 4 张、Bob 2 张）
+        pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 2.0, "bob": 1.0})
+        lists = [{"key": "qa", "project": "pa", "par": 6, "since": T,
+                  "jobs": [row("a%d" % i, 60, vram=30.0) for i in range(1, 7)]},
+                 {"key": "qb", "project": "pb", "par": 6, "since": T + 1,
+                  "jobs": [row("b%d" % i, 60, vram=30.0) for i in range(1, 7)]}]
+        got, stuck = self.sched(lists, {"h1": view(*([(0, 40)] * 6))}, pol=pol, use={}, cuse={})
+        self.assertEqual(stuck, {})
+        at0 = [n for n, (t0, _) in got.items() if t0 == 0]
+        self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 4, got)
+        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 2, got)
+
+    def test_cuse_decouples_solo_debt_from_person_fair_share(self):
+        # Alice 夜间独用跑了 10 卡·时（项目层 use=10.0，人层竞争期 cuse=0.0），Bob 竞争期用过 2.0 卡·时；
+        # 单卡竞争时按人层 cuse 排，Alice（0.0）优先于 Bob（2.0），不被独用历史债惩罚
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T + 5, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 10.0, "pb": 2.0}, cuse={"pa": 0.0, "pb": 2.0})
+        self.assertEqual(got, {"a1": (0, 60), "b1": (60, 120)})
+
+    def test_dynamic_contended_transition_and_future_charge(self):
+        # t=0 起 Alice 有一条在跑 120 分钟的任务（peer_runs），t=0..60 独用不记人层债；
+        # t=60 时 Bob 的任务依赖满足进入竞争态，Alice 剩余 60 分钟（1 卡·时）立刻预记进 cuse，使 Bob 优先拿 t=60 空出的卡
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
+        got, _ = self.sched(lists, {"h1": view((60, 40))}, pol=pol, use={"pa": 2.0}, cuse={},
+                            peer_runs=[("pa", 1.0, T, T + 7200, [])], ends={("pb", "pre"): T + 3600})
+        self.assertEqual(got, {"b1": (60, 120), "a1": (120, 180)})
+
+    def test_unknown_duration_charges_default_30min(self):
+        # 无估时行（dur=None）放行后按 DEFAULT_CHARGE_MIN（30 分钟）充电，同刻不会把 4 张空卡全扫空给同一人
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists = [{"key": "qa", "project": "pa", "par": 4, "since": T,
+                  "jobs": [row("a%d" % i, None, vram=30.0) for i in range(1, 5)]},
+                 {"key": "qb", "project": "pb", "par": 4, "since": T + 1,
+                  "jobs": [row("b%d" % i, None, vram=30.0) for i in range(1, 5)]}]
+        got, _ = self.sched(lists, {"h1": view(*([(0, 40)] * 4))}, pol=pol, use={}, cuse={})
+        at0 = [n for n, (t0, _) in got.items() if t0 == 0]
+        self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 2, got)
+        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 2, got)
+
+    def test_focus_and_project_weight_within_same_person_only(self):
+        # 同人（alice）的两个项目 pa1/pa2：focus 令 pa2 先于 pa1，但绝不越过另一人 bob
+        pol = self.pol(own={"pa1": "alice", "pa2": "alice", "pb": "bob"})
+        lists = [{"key": "qa1", "project": "pa1", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qa2", "project": "pa2", "since": T + 1, "jobs": [row("a2", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T + 2, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, focus={"pa2"},
+                            use={"pa1": 2.0, "pa2": 2.0, "pb": 0.0}, cuse={"pa1": 2.0, "pa2": 2.0, "pb": 0.0})
+        self.assertEqual(got, {"b1": (0, 60), "a2": (60, 120), "a1": (120, 180)})
+
+    def test_starve_threshold_promotes_long_waiting_row(self):
+        # Bob 历史用量高且权重低，但已等满 starve_s(pol)（4 小时）：防饿死排到 Alice 前面
+        pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 4.0, "bob": 1.0})
+        sv = self.m.starve_s(pol)
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
+        self.assertEqual(got, {"b1": (0, 60), "a1": (60, 120)})
+
+
+class PoolForecastFairIntegrationTest(UnitBase):
+    """#799 真实上游多主机集成测试：两台池成员主机经真实 sched.json（owner + person_weight + pool_hosts）与 Worker.tick 产出 plan，
+    验证共享清单积压推演按人合并同人多清单与人员权重生效。"""
+
+    GPUS = {"a": "GPU-a0:40960:40960,GPU-a1:40960:40960", "b": "GPU-b0:40960:40960,GPU-b1:40960:40960"}
+
+    def setUp(self):
+        super().setUp()
+        self.ws = [self.hosts.worker(h) for h in ("a", "b")]
+        sched_cfg = dict(POOL, pool_hosts=["a", "b"],
+                         owner={"pa1": "alice", "pa2": "alice", "pa3": "alice", "pb": "bob"},
+                         person_weight={"alice": 1.0, "bob": 2.0})
+        for w in self.ws:
+            Path(w.p.sched).write_text(json.dumps(sched_cfg))
+        env = mock.patch.dict(os.environ, LABMON_GPU_APPS="")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def shared(self, name, proj, lines, par):
+        q, = self.hosts.queues({name: ["# labmon: par=%d" % par] + lines}, proj)
+        d = self.hosts.home / "hosts" / "pool:a100" / "shared"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": proj}))
+        os.makedirs(q["state"], exist_ok=True)
+
+    def tick(self, w):
+        with mock.patch.dict(os.environ, LABMON_GPUS=self.GPUS[w.host]):
+            w.peer_t, w.plan_key = 0, None
+            w.tick(w.registry(), True)
+        return json.loads(Path(w.p.status).read_text())
+
+    def test_real_worker_plan_merges_person_and_applies_weights(self):
+        # a 上有一条纯 CPU 前置任务 n0（跑 60 分钟），所有共享积压行 after=pa1/n0，使所有积压行在 t=60 同一刻竞争 4 张 40G 卡：
+        # Alice 提交 3 条清单（pa1/pa2/pa3，权重 1），Bob 提交 1 条清单（pb，权重 2，par=4）；
+        # 若未按人合并且忽略权重，Alice 会拿 3 张、Bob 仅拿 1 张；接入公平份额后，t=60 时 Bob 应拿到 >= 2 张卡（实际 3 或 2 张，不小于 Alice）
+        self.hosts.queues({"n": ["n0|%s   # gpus=0 cpus=1 est_min=60" % gate(self.d, "gn0")]}, "pa1")
+        self.hosts.register("a", "n", "pa1")
+        for i in range(1, 4):
+            self.shared("sa%d" % i, "pa%d" % i, ["a%d_1|true   # vram=30 est_min=60 after=pa1/n0" % i,
+                                                 "a%d_2|true   # vram=30 est_min=60 after=pa1/n0" % i], par=2)
+        self.shared("sb", "pb", ["b%d|true   # vram=30 est_min=60 after=pa1/n0" % i for i in range(1, 5)], par=4)
+        for _ in range(3):
+            st = {w.host: self.tick(w) for w in self.ws}
+        now, t0 = self.hosts.now(), {}
+        for s in st.values():
+            for ln in s["plan"]["lanes"]:
+                for j in ln["jobs"]:
+                    if not j.get("run") and j["name"] != "n0":
+                        t0[j["name"]] = min(t0.get(j["name"], j["t0"]), j["t0"])
+        at60 = [n for n, v in t0.items() if round((v - now) / 60) == 60]
+        bob_n = sum(1 for n in at60 if n.startswith("b"))
+        alice_n = sum(1 for n in at60 if n.startswith("a"))
+        self.assertEqual(len(at60), 4, t0)
+        self.assertGreaterEqual(bob_n, 2, (at60, t0))
+        self.assertGreaterEqual(bob_n, alice_n, (at60, t0))
+
+
+class BacklogFairPerfTest(UnitBase):
+    """#799 最坏规模性能回归测试：6 台 × 8 卡（48 卡）、20 条共享清单 × 20 行（400 行积压）、5 人不同权重竞争，
+    验证接入两层公平份额与动态竞争态后单轮 backlog_sched 仍在亚秒级完成。"""
+
+    def test_worst_case_scale_under_budget(self):
+        people = ["u%d" % i for i in range(5)]
+        own = {"p%d" % i: people[i % len(people)] for i in range(20)}
+        pw = {"u0": 2.0, "u1": 1.5, "u2": 1.0, "u3": 1.0, "u4": 0.5}
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": own, "pw": pw}
+        views = {"h%d" % h: view(*([(h * 5, 80)] * 8), cpu=64.0, cap=64.0) for h in range(6)}
+        lists = [{"key": "q%02d" % i, "project": "p%d" % i, "par": 4, "since": T + i, "run": [], "hosts": sorted(views),
+                  "jobs": [row("j%02d_%02d" % (i, j), 30 + (j % 3) * 15, vram=30.0) for j in range(20)]}
+                 for i in range(20)]
+        peer_runs = [("p%d" % i, 1.0, T - 600, T + 1800 + i * 60, [[T - 600, T]]) for i in range(10)]
+        t0 = time.monotonic()
+        out, stuck = self.m.backlog_sched(T, lists, views, pol=pol, use={"p0": 4.0, "p1": 2.0}, cuse={"p0": 2.0, "p1": 1.0}, peer_runs=peer_runs)
+        took = time.monotonic() - t0
+        self.assertEqual(len(out), 400)
+        self.assertEqual(stuck, {})
+        self.assertLess(took, 1.0, "400 行最坏规模单轮耗时 %.3fs 超过 1.0s 预算" % took)
+
+
