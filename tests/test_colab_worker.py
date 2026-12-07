@@ -432,6 +432,7 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         # 4. 经 AgentLink + worker/ops.py 查队列与读任务日志
         ls_res = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
         self.assertTrue(ls_res["ok"])
+        self.assertEqual(len(ls_res["queues"]), 1)
         rows = {r["name"]: r["status"] for r in ls_res["queues"][0]["rows"]}
         self.assertEqual(rows["j1"], "done")
         self.assertEqual(rows["j3"], "done")
@@ -454,7 +455,10 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         self.assertTrue(kill_res["ok"])
 
         def _slow_failed():
-            ls2 = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
+            s_now = O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+            ls2 = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=s_now)
+            if len(ls2.get("queues") or []) != 1:
+                return False
             r2 = {r["name"]: r["status"] for r in ls2["queues"][0]["rows"]}
             return r2.get("j_slow") == "failed"
 
