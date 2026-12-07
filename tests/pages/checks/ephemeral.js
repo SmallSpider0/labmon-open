@@ -12,7 +12,7 @@ module.exports = function register(ctx) {
     const home = page(C, "#/"); clean(home, "ephemeral #/");
     has(home, ">临时实例</span>");
     ok(!home.includes(">限时计费</span>"), "总览紧凑行对 Colab 仅保留最多 1 个主类标识，不平铺冗余能力胶囊（#833）");
-    has(page(C, "#/hosts/colab"), ">限时计费</span>", "卡片模式下仍保留完整「限时计费」能力胶囊");
+    has(run(C, 'hostCard(D.hosts.find(isEphemeralHost), {mode: "colab"})'), ">限时计费</span>", "卡片模式下仍保留完整「限时计费」能力胶囊");
     has(home, "T4");
     has(home, "TPU v6e-1");
     has(home, "剩 20.5 小时");

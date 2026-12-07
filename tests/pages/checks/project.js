@@ -742,10 +742,9 @@ module.exports = function register(ctx) {
     ovSnap.hosts[0].pool_id = "shared"; ovSnap.hosts[0].pool_label = "A6000 共有池"; ovSnap.hosts[0].pool_exclusive = true;
     delete ovSnap.hosts[0].tags;
     const ovC = accCtx(ovSnap, ADMIN_ME);
-    const ovHome = page(ovC, "#/");
+    const ovHome = run(ovC, 'homeHostsCard({hostMode: "compact"})');
     ok(!ovHome.includes('class="badge b-pool'), "工作台首页紧凑模式在共有池分组下不应重复贴池胶囊");
-    run(ovC, 'setHomeHostMode("card"); render(false);');
-    const ovCard = el(ovC, "view").innerHTML;
+    const ovCard = run(ovC, 'homeHostsCard({hostMode: "card"})');
     has(ovCard, 'class="badge b-pool" data-tag-k="tenancy" data-tip="所属共有算力池：A6000 共有池（独占，请经池入口提交）">池·A6000 共有池</span>', "工作台首页主机卡片模式应复用 hostTags 并在悬停说明独占/开放");
     ok((ovCard.match(/class="badge b-pool\b/g) || []).length === 1, "工作台首页主机卡片模式只有入池主机出池标签");
   });
