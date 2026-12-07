@@ -1117,7 +1117,10 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   const urlPart = hasDual
     ? `（看板内网：${lanUrl}；公网：${pubUrl}）`
     : (b ? `（看板地址：${b}）` : "");
-  const hasCa = opts?.hasCa != null ? !!opts.hasCa : (entry !== "public");
+  const peerLan = lanUrl || String(opts?.peerBase || "").trim().replace(/\/+$/, "");
+  const hasCa = opts?.hasCa != null
+    ? (!!opts.hasCa && (entry !== "public" || /^https:\/\//i.test(peerLan)))
+    : (entry !== "public");
   const caPart = hasCa ? "；内网自签 HTTPS 时请先让我在已登录浏览器下载本地 CA 公钥证书（labmon-ca.crt），再通过 --ca-file / -CaFile 传入（勿在未登录终端直接 curl 看板下载）" : "";
   const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
     ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
@@ -1197,15 +1200,16 @@ function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLa
 function clientSec(M) {
   const norm = u => String(u || "").trim().replace(/\/+$/, "");
   const base = new URL(".", location.href).href;
-  const peerBase = norm(M.peer_base);
+  const peerBase = norm(M.entry === "public" ? M.board_urls?.lan : M.board_urls?.public);
   const primaryUrl = (M.entry === "public" && peerBase) ? peerBase : base;
   const publicUrl = peerBase ? (M.entry === "public" ? base : peerBase) : "";
   const os = ACC.cliOs || (typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent || "") ? "win" : "unix");
-  const showCa = M.entry !== "public" && M.has_ca !== false;
+  const showCa = (M.entry !== "public" && M.has_ca !== false) ||
+    (M.entry === "public" && /^https:\/\//i.test(peerBase) && M.has_ca === true);
   const defaultCa = showCa ? (os === "win" ? "~\\Downloads\\labmon-ca.crt" : "~/Downloads/labmon-ca.crt") : "";
   const cmd = clientInstallCmd(primaryUrl, os, {publicUrl, caFile: defaultCa});
   const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
-  const prompt = aiOnboardPrompt(base, M.entry);
+  const prompt = aiOnboardPrompt(base, M.entry, {hasCa: M.has_ca === true, peerBase});
   const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="客户端操作系统">
     <button type="button" role="radio" aria-checked="${os === "unix"}" class="${os === "unix" ? "on" : ""}" data-acc="cli-os" data-os="unix">macOS / Linux</button>
     <button type="button" role="radio" aria-checked="${os === "win"}" class="${os === "win" ? "on" : ""}" data-acc="cli-os" data-os="win">Windows</button>
@@ -2172,7 +2176,7 @@ function extHostDrawer(id, mode = "") {
     const isServer = st.aiGroup === "server";
     const sceneId = isServer ? (st.aiServerType === "server_fixed" ? "server_fixed" : "server_temp") : "personal";
     const curScene = AI_HOST_SCENES[sceneId] || AI_HOST_SCENES.personal;
-    const prompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry, {kind: "host", scene: curScene.id});
+    const prompt = aiOnboardPrompt(_boardBaseUrl(), ME?.entry, {kind: "host", scene: curScene.id, hasCa: ME?.has_ca === true, lanUrl: ME?.board_urls?.lan, publicUrl: ME?.board_urls?.public});
     const colabBtn = LIVE && ME ? `<button type="button" class="btn mini-btn" data-drw="${esc(DH.colab())}">查看 Colab 额度</button>` : "";
     const colabNote = `<div class="ai-colab-note"><span>Google Colab 临时算力会在实验会话里按需自动调用，无需在此接入。</span>${colabBtn}</div>`;
     return dSec("让 AI 帮你接入主机（推荐）", aiPromptBox({

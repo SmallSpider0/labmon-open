@@ -900,6 +900,20 @@ raise SystemExit(main(["host", "list"]))
         self.assertEqual(fb_fixed, fb_dir / "labmon.cmd")
         self.assertIn("setlocal DisableDelayedExpansion", fb_fixed.read_text(encoding="utf-8"))
         self.assertEqual(dist.resolve_fixed(fb_fixed), fake_exe.resolve())
+        # 已有旧 labmon.exe 且替换与改名均报 PermissionError 时，明确抛 Unavailable 而不静默写 labmon.cmd 假报成功
+        locked_dir = self.root / "bin_locked"
+        locked_dir.mkdir(parents=True, exist_ok=True)
+        old_exe = self.root / "versions" / ("0" * 40) / "Scripts" / "labmon.exe"
+        old_exe.parent.mkdir(parents=True, exist_ok=True)
+        old_exe.write_text("old-exe", encoding="utf-8")
+        with patch.object(Path, "symlink_to", side_effect=OSError("no symlink")):
+            dist._install_win_entry(locked_dir, old_exe)
+        with (patch.object(Path, "symlink_to", side_effect=OSError("no symlink")),
+              patch.object(Path, "replace", side_effect=PermissionError("locked by running process"))):
+            with self.assertRaises(dist.Unavailable):
+                dist._install_win_entry(locked_dir, fake_exe)
+        self.assertFalse((locked_dir / "labmon.cmd").exists(), "旧 exe 仍在时不应写入被遮蔽的 labmon.cmd")
+        self.assertEqual(dist.resolve_fixed(locked_dir / "labmon.exe"), old_exe.resolve())
         # 未检测到任何 AI 客户端时，skill_status_lines 列出 ~/.cursor 并提醒 labmon skill sync
         empty_home = self.root / "empty_ai_home"
         empty_home.mkdir()

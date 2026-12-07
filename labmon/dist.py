@@ -346,7 +346,8 @@ def _win_cmd_content(cmd: Path) -> str:
 
 
 def _install_win_entry(bin_dir: Path, cmd: Path) -> Path:
-    """在 Windows bin 目录原子放置固定命令入口：优先原生 labmon.exe（彻底绕开 cmd.exe 对 |/&/% 的二次转义），失败才回退 labmon.cmd。"""
+    """在 Windows bin 目录原子放置固定命令入口：优先原生 labmon.exe（彻底绕开 cmd.exe 对 |/&/% 的二次转义）。
+    若目录内尚无 labmon.exe 且无法创建 .exe，安全回退 labmon.cmd；若已有旧 labmon.exe 但无法替换或改名，明确抛 Unavailable 避免新 .cmd 被旧 .exe 遮蔽。"""
     exe = bin_dir / f"{NAME}.exe"
     old_cmd = bin_dir / f"{NAME}.cmd"
     mark = bin_dir / WIN_TARGET_MARK
@@ -359,6 +360,7 @@ def _install_win_entry(bin_dir: Path, cmd: Path) -> Path:
         _swap(exe, cmd)
     except OSError:
         pending = bin_dir / f".{NAME}.exe.next"
+        moved_old = False
         try:
             pending.unlink(missing_ok=True)
             try:
@@ -372,12 +374,30 @@ def _install_win_entry(bin_dir: Path, cmd: Path) -> Path:
                     backup.unlink(missing_ok=True)
                 except OSError:
                     pass
-                if exe.exists() or exe.is_symlink():
+                if os.path.lexists(exe):
                     exe.replace(backup)
+                    moved_old = True
                 pending.replace(exe)
-        except OSError:
-            pending.unlink(missing_ok=True)
+                moved_old = False
+        except OSError as err:
+            if moved_old and not os.path.lexists(exe) and os.path.lexists(backup):
+                try:
+                    backup.replace(exe)
+                except OSError:
+                    pass
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if os.path.lexists(exe):
+                raise Unavailable(
+                    f"无法更新固定命令入口 {exe}（可能正被占用或权限不足）：{_os_err(err)}；请关闭其他正在运行的 labmon 终端后重试"
+                ) from err
             write_atomic(old_cmd, _win_cmd_content(cmd))
+            try:
+                mark.unlink(missing_ok=True)
+            except OSError:
+                pass
             return old_cmd
     write_atomic(mark, str(cmd) + "\n")
     try:
