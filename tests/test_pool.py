@@ -2382,6 +2382,38 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_name["paused_1"]["state"], by_name["paused_1"]["held"], by_name["paused_1"]["backlog"], by_name["paused_1"]["pool_rank"]),
                          ("paused", "paused", False, None))
 
+        # 回归：正式成员机 h1 处于单机 drain（held='drain', pos=None），池外代领机 b_aid 正常参与认领（pos={n:1}, start=now+300）
+        # 必须选中可认领的 b_aid 记录，绝不因成员机优先把单机 drain 误升为全池 paused；
+        # 且若只有 drain 成员机上报了 waiting（另一个活跃成员机 h2 在 todo 里 held=None），也不误判为全池 paused。
+        st_h1_drain = {
+            **st_h1,
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "aid_shared_head", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "drain", "why": "已暂停：本机正在排空（drain）", "since": now - 10, "pos": None},
+                {"kind": "queue", "project": "pa", "name": "act_1", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "drain", "why": "已暂停：本机正在排空（drain）", "since": now - 10, "pos": None},
+            ],
+        }
+        st_aid_live = {
+            **st_aid,
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "aid_shared_head", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 500, "start": now + 300,
+                 "pos": {"n": 1, "barrier": False}},
+            ],
+        }
+        entries_drain = [mk_entry("h1", st_h1_drain), mk_entry("h2", st_h2), mk_entry("b_aid", st_aid_live)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_drain = P.tick(entries_drain, regs, now, lan_ok=True, pool_map=pm)
+        by_d = {x["name"]: x for x in res_drain["pools"][0]["queue"]["items"]}
+        self.assertEqual((by_d["aid_shared_head"]["state"], by_d["aid_shared_head"]["held"], by_d["aid_shared_head"]["pool_rank"],
+                          by_d["aid_shared_head"]["since"], by_d["aid_shared_head"]["start"]),
+                         ("vram", None, 1, now - 500, now + 300))
+        self.assertEqual((by_d["act_1"]["state"], by_d["act_1"]["held"], by_d["act_1"]["backlog"], by_d["act_1"]["pool_rank"]),
+                         ("backlog", None, True, 2))
+        self.assertEqual((by_d["paused_1"]["state"], by_d["paused_1"]["held"], by_d["paused_1"]["pool_rank"]),
+                         ("paused", "paused", None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1100,14 +1100,16 @@ function poolPage() {
     const qItems = Array.isArray(q.items) ? q.items : [];
     const qTotal = q.items_total ?? qItems.length;
     const qOther = qItems.filter(isOtherJob).length, qOwn = qItems.length - qOther;
+    const qTrunc = !!(q.items_truncated || qTotal > qItems.length);
     const qCntText = qOther > 0
-      ? `共 ${qTotal} · 本人 ${qOwn} / 他人 ${qOther}` + (q.items_truncated ? `（仅显示前 ${qItems.length}）` : "")
-      : `共 ${qTotal}` + (q.items_truncated ? `（仅显示前 ${qItems.length}）` : "");
+      ? (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}：本人 ${qOwn} / 他人 ${qOther}）` : `共 ${qTotal} · 本人 ${qOwn} / 他人 ${qOther}`)
+      : (qTrunc ? `共 ${qTotal}（仅显示前 ${qItems.length}）` : `共 ${qTotal}`);
     let queueHtml = "";
     if (qItems.length) {
       const qRows = qItems.map(item => ({...item, h: item.host ? (hostsById.get(item.host) || {id: item.host, label: item.host}) : null, pool_id: p.id, pool_label: p.label}));
+      const qMeta = qTrunc ? {truncatedPools: [{id: p.id, label: p.label || p.id, shown: qItems.length, total: qTotal}]} : null;
       queueHtml = `<div class="pq-sec"><div class="pq-hd"><span class="sub" style="margin:0">排队中</span><span class="badge b-mute pq-cnt num">${esc(qCntText)}</span><span class="sp"></span><span class="sm mut">${esc(poolQueueText({queue: q}))}</span></div>`
-        + waitingTable(qRows, true, {fold: true, limit: 8, keyPrefix: "pq:" + p.id, flat: true, poolRank: true}) + `</div>`;
+        + waitingTable(qRows, true, {fold: true, limit: 8, keyPrefix: "pq:" + p.id, flat: true, poolRank: true, waitMeta: qMeta}) + `</div>`;
     } else if (q.lists || q.backlog) {
       queueHtml = `<div class="pq-empty sm mut">当前无排队任务 · ${esc(poolQueueText({queue: q}))}</div>`;
     } else {

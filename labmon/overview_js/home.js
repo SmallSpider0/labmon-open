@@ -823,8 +823,10 @@ function home(opts = {}) {
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
   const poolErr = D.pool?.error || "";
   const jobs = D.hosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
-  const allw = homeWaitingList(D.hosts);
+  const waitMeta = homeWaitingData(D.hosts);
+  const allw = waitMeta.items;
   const waits = allw.filter(isWaitTask), blocked = allw.filter(isBlockedQueue);
+  const waitTotal = waitMeta.waitTotal;
   const gu = hs.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h}))), gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
   const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util))), now = D.generated;
   const lease = D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
@@ -845,7 +847,7 @@ function home(opts = {}) {
   const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
   const tasksOff = hidden.has("tasks") || (!effTlOpen && !effTaskListOpen);
   const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(tasksOff ? "点击显示并定位到任务列表" : effTaskListOpen ? "点击定位到任务列表" : "点击定位到任务时间线")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waitTotal} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waitMeta.omitted ? `明细仅显示前 ${waits.length} 条` : "", waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
     ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
     <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip(hidden.has("projects") ? "点击显示并定位到项目与调度" : "点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
@@ -884,7 +886,7 @@ function home(opts = {}) {
   const renderMod = {
     kpi: () => kpiHtml,
     projects: () => projectsSchedCard(),
-    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen}),
+    tasks: () => tasksCard(D.hosts, jobs, allw, true, {tlOpen: effTlOpen, taskListOpen: effTaskListOpen, waitMeta}),
     hosts: () => homeHostsCard({hostMode: effHostMode}),
     colab: () => homeColabCard(),
     svc: () => svcCard(),
@@ -1123,10 +1125,13 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
   const waits = allw.filter(isWaitTask);
+  const waitMeta = opts.waitMeta || null;
+  const waitTotal = waitMeta ? waitMeta.waitTotal : waits.length;
+  const waitOmitted = waitMeta ? (waitMeta.omitted || 0) : 0;
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const stuck = hs.flatMap(h => planLanes(h).filter(l => l.stuck).map(l => `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}：${l.stuck}`));
-  const head = [`运行 ${jobs.length}`, `等待 ${waits.length}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
+  const head = [`运行 ${jobs.length}`, `等待 ${waitTotal}${waitOmitted ? `（仅显示前 ${waits.length}）` : ""}`, `<span ${qe ? tip(`另有 ${qe} 条登记着但清单里没有待办（空着，不占卡）`) : ""}>队列 ${qn} 条${qe ? `（另 ${qe} 条空着）` : ""}</span>`,
     prep ? `<span style="${late.length ? "color:var(--bad)" : ""}">全部跑完：${PREP_END}${late.length ? `（${esc(late.map(hostShort).join("、"))} 排到租期之后）` : ""}</span>`
       : end > D.generated ? `<span style="${late.length ? "color:var(--bad)" : ""}" ${late.length ? tip(`${late.map(hostShort).join("、")} 的排队按推演排到租期之后：续租前跑不完`) : ""}>预计 ${ts(end)} 全部跑完${late.length ? "（晚于租期）" : ""}</span>` : "",
     stuck.length ? `<span style="color:var(--warn)" ${tip(stuck.join("\n"))}>${stuck.length} 条车道推演里排不上</span>` : ""].filter(Boolean).join(" · ");
@@ -1138,7 +1143,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
     ? `<button type="button" class="btn mini-btn tl-tgl" data-hact="tasklist-toggle" aria-expanded="${listOpen}">${listOpen ? "收起列表 ▴" : "展开列表 ▾"}</button>` : "";
   const tlHtml = TLH ? `<div class="tl-ctl" id="tlctl" data-own></div><div class="sm" id="tllegend" data-own></div><div id="tlbox" data-own></div><div id="tlkey" class="tlkey${TL.key ? " open" : ""}" data-own></div>` : "";
   const listHtml = listOpen
-    ? `${jobsTable(jobs, showHost, hs.length > 1)}${allw.length ? `<div class="sub">等待</div>${waitingTable(allw, showHost, hs.length > 1)}` : ""}`
+    ? `${jobsTable(jobs, showHost, hs.length > 1)}${(allw.length || waitTotal > 0) ? `<div class="sub">等待</div>${waitingTable(allw, showHost, {fold: hs.length > 1, waitMeta})}` : ""}`
     : (!TLH ? `<div class="empty">当前没有可展示的占用时间线。</div>` : "");
   return `<div class="card"><div class="chd wrap"><b>任务</b>${helpTip("home_tl")}<span class="sm mut">${head}</span>
       <span class="ii" ${tip("点一行展开命令与日志。显存、内存为“当前 / 峰值”；内存按会话内全部进程的 PSS 计，fork 出来的子进程不会重复计。\n时间线：每张卡一行，有纯 CPU 任务的主机在卡行下方加一行 CPU，按项目配色；往后的是 worker 按同一套放行规则推演的，同机各项目一起排。")}>ⓘ</span>
@@ -1458,13 +1463,15 @@ function jobDetail(j) {
 
 // 总览页排队汇总与池级去重（唯一实现，#859）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items，
 // 其余非池主机保留单机 waiting；旧快照无 pool.queue.items 时按 (project, root, queue, name) 对池共享项兜底去重。
-function homeWaitingList(hs) {
+function homeWaitingData(hs) {
   const hostMap = new Map((hs || []).map(h => [h.id, h]));
   const pools = D.pool?.pools || [];
   const poolHostIds = new Set();
   const managedHostIds = new Set();
   const poolHasItems = new Set();
   const managedSharedLists = new Set();
+  const truncatedPools = [];
+  let omitted = 0;
   const normListKey = (root, q) => {
     if (!root || !q) return "";
     const r = String(root).replace(/\/+$/, "");
@@ -1485,13 +1492,21 @@ function homeWaitingList(hs) {
           if (lk) managedSharedLists.add(lk);
         }
       }
+      let shownTasks = 0;
       for (const item of p.queue.items) {
+        if (isWaitTask(item)) shownTasks++;
         if (item.shared) {
           const lk = normListKey(item.root, item.queue);
           if (lk) managedSharedLists.add(lk);
         }
         const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
         out.push({...item, h, pool_id: p.id, pool_label: p.label});
+      }
+      const rawTotal = Number(p.queue.items_total);
+      const total = Number.isFinite(rawTotal) && rawTotal > shownTasks ? rawTotal : shownTasks;
+      if (total > shownTasks || p.queue.items_truncated) {
+        omitted += Math.max(0, total - shownTasks);
+        truncatedPools.push({id: p.id, label: p.label || p.id, shown: shownTasks, total});
       }
     }
   }
@@ -1523,8 +1538,10 @@ function homeWaitingList(hs) {
       }
     }
   }
-  return out;
+  const shownWait = out.filter(isWaitTask).length;
+  return {items: out, waitTotal: shownWait + omitted, omitted, truncatedPools};
 }
+const homeWaitingList = hs => homeWaitingData(hs).items;
 
 function waitHostById(hid) {
   if (!hid) return null;
@@ -1591,14 +1608,16 @@ function waitingTable(w, showHost, foldOrOpts = false) {
   const qs = (w || []).filter(isBlockedQueue);
   if (!(w || []).length) return `<div class="empty">没有在等的任务。</div>`;
   const groups = [];
+  const truncList = opts.waitMeta?.truncatedPools || [];
+  const truncByPool = new Map(truncList.map(tr => [tr.id, tr]));
   if (flat) {
-    if (jobs.length) groups.push({key: keyPrefix, label: "", h: null, rows: jobs});
+    if (jobs.length) groups.push({key: keyPrefix, label: "", h: null, poolId: jobs[0]?.pool_id || null, rows: jobs});
   } else {
     for (const x of jobs) {
       const gk = x.pool_id ? `p:${x.pool_id}` : (x.h?.id || x.host || "");
       const g = groups.at(-1);
       if (g && g.gk === gk) g.rows.push(x);
-      else groups.push({gk, key: `${keyPrefix}:${gk}`, label: x.pool_id ? (x.pool_label || x.pool_id) : (x.h ? hostShort(x.h) : ""), h: x.pool_id ? null : x.h, rows: [x]});
+      else groups.push({gk, key: `${keyPrefix}:${gk}`, label: x.pool_id ? (x.pool_label || x.pool_id) : (x.h ? hostShort(x.h) : ""), h: x.pool_id ? null : x.h, poolId: x.pool_id || null, rows: [x]});
     }
   }
   const cols = showHost ? 6 : 5;
@@ -1629,7 +1648,12 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     const f = fold ? tkFold(g.rows, limit, tkPinW, g.key) : {rows: g.rows, hid: 0, open: false};
     const what = g.label ? `${esc(g.label)} ` : "";
     const lnk = g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : "";
-    return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk);
+    const tr = g.poolId ? truncByPool.get(g.poolId) : null;
+    const moreN = tr ? Math.max(0, tr.total - tr.shown) : 0;
+    const truncRow = tr && moreN > 0
+      ? `<tr class="m-empty tkmore" data-mk="ttr:${esc(tr.id)}"><td colspan="${cols}" class="sm mut">${esc(tr.label)} 共 ${tr.total} 条排队，快照仅保留前 ${tr.shown} 条明细（另有 ${moreN} 条未载入）${flat ? "" : ` · <a href="#/pool">查看算力池</a>`}</td></tr>`
+      : "";
+    return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk) + truncRow;
   };
   let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("排位顺序（悬停查看公平份额排位解释）")}>排位</th><th>任务</th>${showHost ? "<th>落机</th>" : ""}<th>状态</th><th class="r">已等</th><th ${tip("worker 推演（按同一套放行规则）预计开跑时刻")}>预计开跑</th></tr>`
     + groups.map(grp).join("") + `</table></div>`

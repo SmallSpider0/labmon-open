@@ -602,16 +602,30 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         p, pk, n = dk
         seen_shared.add(dk)
 
+        def _cand_tier(cw: dict) -> int:
+            """多消费者合并优先级分档：仍可参与认领的节点严格优先于单机 drain/paused/miss/dep 阻塞节点。"""
+            if cw.get("held") or cw.get("miss"):
+                return 3
+            dep = cw.get("dep")
+            if dep in ("failed", "missing", "cycle"):
+                return 3
+            if dep == "wait":
+                return 2
+            pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
+            if pos is not None and wait_state(cw) != "nofit":
+                return 0
+            return 1
+
         def _cand_key(pair: tuple[str, dict]):
             ch, cw = pair
             pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
             st_t = _num_or_none(cw.get("start"))
             return (
+                _cand_tier(cw),
                 0 if cw.get("code") != "pool_hold_other" else 1,
                 0 if pos and pos.get("barrier") else 1,
                 0 if ch in pool_host_set else 1,
                 0 if ch in fc_hosts else 1,
-                0 if pos else 1,
                 pos.get("n", 10**9) if pos else 10**9,
                 st_t if st_t is not None else 1e18,
                 ch,
@@ -620,20 +634,40 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         cands.sort(key=_cand_key)
         rep_h, rep = cands[0]
         pinfo = plan_shared.get(dk) or {}
-        sinces = [v for _, cw in cands if (v := _num_or_none(cw.get("since"))) is not None]
+        active_cands = [pair for pair in cands if _cand_tier(pair[1]) <= 1] or cands
+        sinces = [v for _, cw in active_cands if (v := _num_or_none(cw.get("since"))) is not None]
         since_v = min(sinces) if sinces else None
-        starts = [v for _, cw in cands if (v := _num_or_none(cw.get("start"))) is not None]
+        starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]
         start_v = pinfo.get("t0") if pinfo.get("t0") is not None else (min(starts) if starts else None)
-        pos_v = dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None
+        # 单机指令（drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
+        rep_held = rep.get("held")
+        local_only_held = (
+            rep_held in ("drain", "guest", "deadline")
+            and (p, pk) in todo_held_seen
+            and _pool_lane_held(p, pk) is None
+        )
+        pos_v = None if local_only_held else (dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None)
         est_host = pinfo.get("est_host")
-        if not est_host and rep.get("code") != "pool_hold_other":
+        if not est_host and not local_only_held and rep.get("code") != "pool_hold_other":
             if (pos_v and pos_v.get("barrier")) or rep.get("code") in ("xhost_wait", "xgpu_wait"):
                 est_host = rep_h
         gpu_n = waiting_gpu_n(rep)
         if gpu_n is None:
             gpu_n = pinfo.get("gpu_n")
         excl = rep.get("excl") or pinfo.get("excl")
-        st_code = wait_state(rep)
+        if local_only_held:
+            has_wait = bool(pinfo.get("wait"))
+            st_code = "dep" if has_wait else "backlog"
+            why_txt = "等待前置依赖完成" if has_wait else "共享队列待认领，按公平份额与空卡顺序自动认领"
+            item_held = None
+            item_dep = "wait" if has_wait else None
+            is_bl = True
+        else:
+            st_code = wait_state(rep)
+            why_txt = str(rep.get("why") or "")
+            item_held = rep_held
+            item_dep = rep.get("dep")
+            is_bl = False
         item = {
             "kind": rep.get("kind") or "queue",
             "project": rep.get("project"),
@@ -644,20 +678,20 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "host": None,
             "est_host": est_host,
             "shared": pid,
-            "backlog": False,
+            "backlog": is_bl,
             "gpu_n": gpu_n,
             "excl": excl,
             "est": rep.get("est"),
             "cpus": rep.get("cpus"),
             "io": rep.get("io"),
             "cpu_wait": rep.get("cpu_wait"),
-            "miss": bool(rep.get("miss")),
-            "held": rep.get("held"),
-            "dep": rep.get("dep"),
+            "miss": False if local_only_held else bool(rep.get("miss")),
+            "held": item_held,
+            "dep": item_dep,
             "pos": pos_v,
             "state": st_code,
-            "why": str(rep.get("why") or ""),
-            "since": since_v,
+            "why": why_txt,
+            "since": None if local_only_held else since_v,
             "start": start_v,
             **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
             "_ord": pinfo.get("order", 10**9),
@@ -1374,7 +1408,7 @@ def summary(snap_pool: dict | None, who: U.Ident, acc: U.Access | None = None,
                     if w.get("project") in own_projs:
                         clean_items.append(U._clean_waiting_row(w, own_projs, vis_hosts=vis_hosts))
                     else:
-                        clean_items.append(U._anon_waiting(w, vis_hosts=vis_hosts))
+                        clean_items.append(U._anon_waiting(w, vis_hosts=vis_hosts, vis_pools=allowed_ids))
                 nq["items"] = clean_items
             np["queue"] = nq
         pools_out.append(np)

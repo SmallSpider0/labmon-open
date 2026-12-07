@@ -2334,6 +2334,21 @@ worker_home = "/data/lab/labmon"
         self.assertIs(w_u[1]["shared"], True)
         self.assertNotIn("secret-pool-id", json.dumps(cleaned_u, ensure_ascii=False))
 
+        # 6. 池排队截断（items_total=3000, items_truncated=True）对普通池成员原样透传纯数字总数，同时继续保持零泄露与不可见池裁剪
+        from labmon import pool as PO
+        snap_trunc_pool = copy.deepcopy(snap["pool"])
+        snap_trunc_pool["pools"][0]["queue"]["items_total"] = 3000
+        snap_trunc_pool["pools"][0]["queue"]["items_truncated"] = True
+        with mock.patch("labmon.users._read", return_value={"users": {"alice": {"role": "user"}, "bob": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-proj" else "bob"), \
+             mock.patch("labmon.projects.registered", return_value={"alice-proj": {}, "bob-secret-proj": {}}):
+            ps_u = PO.summary(snap_trunc_pool, alice)
+        pq_u = ps_u["pools"][0]["queue"]
+        self.assertEqual((pq_u["items_total"], pq_u["items_truncated"], len(pq_u["items"])), (3000, True, 3))
+        blob_p = json.dumps(ps_u, ensure_ascii=False)
+        for tok in secret_tokens:
+            self.assertNotIn(tok, blob_p)
+
 
 if __name__ == "__main__":
     unittest.main()

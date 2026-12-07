@@ -1833,7 +1833,24 @@ module.exports = function register(ctx) {
     const userAlerts = run(CU, "alertsOf(D.hosts[0])");
     ok(!userAlerts.some(a => /null|undefined|他人排队/.test(a.msg)), "匿名等待项不得误触发主机告警");
 
-    // 3. 无排队态：保持单行轻量提示不占高度
+    // 3. 截断回归：单池排队超 POOL_QUEUE_ITEMS_MAX（items_total=3000, items_truncated=true）时，总览 KPI、tasksCard 标题与等待表均保留真实总数并展示截断提示；算力池页普通用户角标语义一致
+    const ST = clone(SA);
+    ST.pool.pools[0].queue = {lists: 2, claims: {"srv-a": 2}, backlog: 2998, items: mkPoolItems(8), items_total: 3000, items_truncated: true};
+    const CT = accCtx(ST, ADMIN_ME, "#/");
+    const homeTrunc = page(CT, "#/");
+    clean(homeTrunc, "#859 管理员总览截断总数");
+    has(homeTrunc, "/ 3001 个任务", "总览 KPI 应显示截断前池排队总数 3000 + 池外本地任务 1 = 3001（不得误显 13）");
+    has(homeTrunc, "明细仅显示前 13 条", "总览 KPI 副行应提示明细截断");
+    has(homeTrunc, "等待 3001（仅显示前 13）", "总览 tasksCard 标题应显示截断前总数与明细条数");
+    has(homeTrunc, "共 3000 条排队，快照仅保留前 12 条明细（另有 2988 条未载入）", "总览等待表底部应展示池截断提示行");
+    const STU = clone(SU);
+    STU.pool.pools[0].queue.items_total = 3000;
+    STU.pool.pools[0].queue.items_truncated = true;
+    const poolUserTrunc = page(accCtx(STU, USER_ME, "#/pool"), "#/pool");
+    clean(poolUserTrunc, "#859 普通用户池页截断总数");
+    has(poolUserTrunc, "共 3000（仅显示前 3：本人 1 / 他人 2）", "普通用户截断态标题角标应明确前 N 条中的本人/他人构成");
+
+    // 4. 无排队态：保持单行轻量提示不占高度
     const SE = clone(SA);
     SE.pool.pools[0].queue = {lists: 1, claims: {"srv-a": 1}, backlog: 0, items: []};
     const poolEmpty = page(accCtx(SE, ADMIN_ME, "#/pool"), "#/pool");
