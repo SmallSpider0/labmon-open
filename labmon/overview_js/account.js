@@ -446,7 +446,7 @@ function manualSshSetupText(sshHost, os = "unix") {
   const userLine = info.user ? [`  User ${info.user}`] : [];
   if (os === "win") {
     return [
-      "# 1. 创建 .ssh 目录并设置私钥权限（原生 Windows PowerShell；私钥由管理员私下另发，先保存至下述路径）",
+      "# 1. 创建 .ssh 目录并设置私钥权限（原生 Windows PowerShell；管理员另发私钥可存至下述路径，若复用 ~/.ssh/ 下已有私钥请保留原路径并修改下方 IdentityFile，勿移动原密钥）",
       'New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null',
       `icacls "$env:USERPROFILE\\.ssh\\${info.keyFile}" /inheritance:r /grant:r "$($env:USERNAME):(R)"`,
       "",
@@ -465,7 +465,7 @@ function manualSshSetupText(sshHost, os = "unix") {
     ].join("\n");
   }
   return [
-    `# 1. 创建 ~/.ssh 目录并设置私钥权限（macOS / Linux；私钥由管理员私下另发，先保存为 ~/.ssh/${info.keyFile}）`,
+    `# 1. 创建 ~/.ssh 目录并设置私钥权限（macOS / Linux；管理员另发私钥可存为 ~/.ssh/${info.keyFile}，若复用 ~/.ssh/ 下已有私钥请保留原路径并修改下方 IdentityFile，勿移动原密钥）`,
     "mkdir -p ~/.ssh && chmod 700 ~/.ssh",
     `chmod 600 ~/.ssh/${info.keyFile}`,
     "",
@@ -1073,7 +1073,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   const sshHost = opts?.sshHost || null;
   const sshInfo = sshHost ? parseSshTarget(sshHost.ssh, sshHost.port, sshHost.id) : null;
   const sshNote = sshInfo
-    ? `上传代码可用本机已配好的 SSH 别名 \`${sshInfo.alias}\`（私钥留在本机，绝不读取或粘贴私钥内容）。`
+    ? `上传代码优先使用上面已验通的 SSH 入口/别名（如 \`${sshInfo.alias}\` 或我本机已有可用别名；私钥留在本机，绝不读取或粘贴私钥内容）。`
     : "需要上传代码用的 SSH 地址时问我（私钥留在本机，绝不读取或粘贴私钥内容）。";
   const scopeNote = extraBits.length ? `（${extraBits.join("；")}）` : "";
   const steps = [
@@ -1083,11 +1083,12 @@ function aiOnboardPrompt(base, entry, opts = {}) {
   if (sshInfo) {
     const userClause = sshInfo.user ? `、User \`${sshInfo.user}\`` : "";
     steps.push(
-      `配置本机 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，别名 \`${sshInfo.alias}\`）：`
-      + "先查本机是否已能免密连通该主机，已通则跳过；"
+      `配置本机 SSH（目标：${sshHost.label || sshHost.id}，\`${sshInfo.raw}\`，端口 ${sshInfo.port}，推荐别名 \`${sshInfo.alias}\`）：`
+      + `先检查别名 \`${sshInfo.alias}\` 或本机现有 SSH 配置是否已能免密连通该主机，若已可用则直接沿用该已验通的别名/连接方式并跳过私钥配置（不要假设 \`${sshInfo.alias}\` 必然存在）；`
       + "未配置时只向我询问本机私钥文件的保存路径（红线：绝不要要求我粘贴私钥内容，也绝不要用工具读取或打印私钥文件内容）；"
-      + `确认路径后按当前操作系统把私钥移入 \`~/.ssh/${sshInfo.keyFile}\` 并设权（macOS / Linux：\`mkdir -p ~/.ssh && chmod 700 ~/.ssh && chmod 600 ~/.ssh/${sshInfo.keyFile}\`；原生 Windows PowerShell：\`New-Item -ItemType Directory -Force "$env:USERPROFILE\\.ssh" | Out-Null\` 后 \`icacls "$env:USERPROFILE\\.ssh\\${sshInfo.keyFile}" /inheritance:r /grant:r "$($env:USERNAME):(R)"\`），`
-      + `写入 \`~/.ssh/config\`（Host \`${sshInfo.alias}\`、HostName \`${sshInfo.host}\`、Port ${sshInfo.port}${userClause}、IdentityFile \`~/.ssh/${sshInfo.keyFile}\`、IdentitiesOnly yes、ServerAliveInterval 60；macOS / Linux 加 \`ControlMaster auto\` / \`ControlPath ~/.ssh/cm-%r@%h:%p\` / \`ControlPersist 15m\`，原生 Windows 严禁写 \`ControlMaster\` 类选项），`
+      + `确认路径后保留已有私钥原路径（若私钥已在 \`~/.ssh/\` 下如 \`~/.ssh/id_ed25519\` 切勿移动或重命名以免破坏其他连接；仅当其位于下载/临时目录且为本主机专用私钥时才可移入 \`~/.ssh/${sshInfo.keyFile}\`），`
+      + "按当前操作系统确保目录与该私钥文件仅本人可读（macOS / Linux：`mkdir -p ~/.ssh && chmod 700 ~/.ssh && chmod 600 <私钥路径>`；原生 Windows PowerShell：`New-Item -ItemType Directory -Force \"$env:USERPROFILE\\.ssh\" | Out-Null` 后 `icacls \"<私钥路径>\" /inheritance:r /grant:r \"$($env:USERNAME):(R)\"`），"
+      + `写入 \`~/.ssh/config\`（Host \`${sshInfo.alias}\`、HostName \`${sshInfo.host}\`、Port ${sshInfo.port}${userClause}、IdentityFile 指向上述确认的私钥路径、IdentitiesOnly yes、ServerAliveInterval 60；macOS / Linux 加 \`ControlMaster auto\` / \`ControlPath ~/.ssh/cm-%r@%h:%p\` / \`ControlPersist 15m\`，原生 Windows 严禁写 \`ControlMaster\` 类选项），`
       + `最后执行 \`ssh ${sshInfo.alias} "echo ok"\` 验通（若遇 \`REMOTE HOST IDENTIFICATION HAS CHANGED\` 先跑 \`ssh-keygen -R "${sshInfo.hostKeySpec}"\` 清旧指纹再试）。`,
     );
   }

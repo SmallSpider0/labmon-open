@@ -1704,9 +1704,15 @@ module.exports = function register(ctx) {
     has(obSecHtml, "配置本机 SSH");
     has(obSecHtml, "root@192.0.2.11");
     has(obSecHtml, "15155");
+    has(obSecHtml, "沿用该已验通的别名/连接方式");
+    has(obSecHtml, "不要假设");
+    has(obSecHtml, "优先使用上面已验通的 SSH 入口/别名");
     has(obSecHtml, "只向我询问本机私钥文件的保存路径");
     has(obSecHtml, "绝不要要求我粘贴私钥内容");
     has(obSecHtml, "绝不要用工具读取或打印私钥文件内容");
+    has(obSecHtml, "保留已有私钥原路径");
+    has(obSecHtml, "切勿移动或重命名以免破坏其他连接");
+    has(obSecHtml, "IdentityFile 指向上述确认的私钥路径");
     has(obSecHtml, "ControlMaster auto");
     has(obSecHtml, "原生 Windows 严禁写");
     has(obSecHtml, "icacls");
@@ -1720,6 +1726,7 @@ module.exports = function register(ctx) {
     has(meHtml, "已有 SSH / 无需配置");
     has(meHtml, "手动配置 SSH 命令（不用 AI 时展开）");
     ok(!meHtml.includes('<details class="dfold account-ai-preview" open>\n        <summary class="sm mut">手动配置 SSH 命令'), "手动配置 SSH 命令应默认折叠");
+    has(meHtml, "保留原路径并修改下方 IdentityFile，勿移动原密钥");
     has(meHtml, "chmod 600 ~/.ssh/lab_srv-p1");
     has(meHtml, "ControlMaster auto");
     has(meHtml, 'ssh-keygen -R &quot;[192.0.2.11]:15155&quot;');
