@@ -45,7 +45,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
    title = "项目名称"
    [[markers]]
    label = "阶段截止"
-   at = "2026-12-20 20:00"   # 北京时间
+   date = "2026-12-20 20:00"   # 北京时间
    ```
 3. `labmon check -c monitor.toml` 校验，`labmon project push -c monitor.toml` 登记。配置以看板登记版为准，`labmon wait` 每轮自动双向同步（遇 `sync_conflict:` 先 `labmon project pull` 合并）。
 4. 建首条队列并跑 10 秒 `gpus=0` 冒烟验证（`project init` 规范目录已存在且无歧义时可省略 `--root`）：

@@ -703,6 +703,17 @@ function homeStatusStrip() {
   const pill = homeSessionPill();
   return pill ? `<div class="home-sbar">${pill}</div>` : "";
 }
+// 首页是否需要展示普通用户「开始使用」4 步进度清单（唯一判定：home() 与 poll 定时刷新 /api/me 共用，#825）
+function homeOnboardState() {
+  const myPoolList = D.pool?.pools || [];
+  const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
+  const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
+  const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
+  const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
+  const show = !!(LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned)));
+  return {show, noHost, poolAllReturned};
+}
+const showHomeOnboard = () => homeOnboardState().show;
 // 首页新用户实时 4 步上手进度清单（#825）：复用 /api/me（ME）与当前快照（D），不加额外后端请求
 function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
   const M = (typeof ACC !== "undefined" && ACC.me) || ME;
@@ -793,15 +804,10 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
     `<span class="badge ${doneN === 4 ? "b-ok" : "b-mute"}">进度 ${doneN} / 4</span>`);
 }
 function home(opts = {}) {
-  const myPoolList = D.pool?.pools || [];
-  const inAnyPool = !!(ME?.pools?.length || myPoolList.length);
-  const poolActiveN = myPoolList.reduce((a, p) => a + (p.total ?? p.hosts?.length ?? 0), 0);
-  const poolAllReturned = inAnyPool && myPoolList.length > 0 && poolActiveN === 0;
-  const noHost = !myHosts().length && !hasPoolCompute();      // 确实没有可用主机且不在任何有主机的共有池才提（#15、#212、#224）
+  const {show: showOb, noHost, poolAllReturned} = homeOnboardState();
   const fleetSrvs = D.fleet?.servers || [], fleetN = fleetSrvs.length;
   const optOutN = fleetSrvs.filter(s => s.manage?.opt_out).length;
-  const intro = LIVE && ME && !ME.admin && (!D.projects.length || noHost || (!myHosts().length && poolAllReturned))
-    ? homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) : "";
+  const intro = showOb ? homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) : "";
   if (intro && !D.hosts.length && !D.projects.length && !(D.pool?.pools?.length)) return intro;
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
   const poolErr = D.pool?.error || "";

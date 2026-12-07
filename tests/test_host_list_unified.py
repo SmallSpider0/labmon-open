@@ -492,6 +492,13 @@ class SkillRewriteConsistencyTest(unittest.TestCase):
         # 不再保留旧的四类主机大段分叉标题与旧菜单名
         self.assertNotIn("## 四类主机与独立主机规范", skill)
         self.assertNotIn("我的账号 → 命令行", skill)
+        # #825 Codex P1 回归：SKILL.md 内嵌的普通用户最小 monitor.toml 模板必须能通过真实 config.load() 校验
+        m_toml = re.search(r"```toml\s*\n(.*?)\n\s*```", skill, flags=re.S)
+        self.assertIsNotNone(m_toml, "SKILL.md 缺少最小 monitor.toml 模板代码块")
+        tmpl = "\n".join(ln.lstrip() for ln in m_toml.group(1).splitlines()) + "\n"
+        cfg = CF.load(Path("/tmp/skill_min_monitor.toml"), text=tmpl)
+        self.assertEqual(cfg["id"], "my-proj")
+        self.assertEqual(len(cfg["markers"]), 1)
 
     def test_lists_three_column_storage_table(self):
         lists = (ROOT / "skills" / "lab-experiments" / "lists.md").read_text(encoding="utf-8")

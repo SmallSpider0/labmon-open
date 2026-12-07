@@ -743,12 +743,19 @@ const SESS_PRESETS = {
   },
 };
 const SESS_MAX_WIN = 8;
-const ME_PUSH_POLL_MS = 60000;
+const ME_PUSH_POLL_MS = 60000, ME_ONBOARD_POLL_MS = 30000;
 function mePushRefreshIfDue(nowMs = Date.now()) {
   if (!LIVE || !ME?.account || ACC.busy || ACC.load.me || POP) return false;
   const r = route();
-  if (r.kind !== "me" || r.tab !== "push") return false;
+  const onPush = r.kind === "me" && r.tab === "push";
+  const onOnboard = r.kind === "home" && typeof showHomeOnboard === "function" && showHomeOnboard();
+  if (!onPush && !onOnboard) return false;
   const last = ACC.at.me || 0;
+  if (onOnboard) {
+    if (last && nowMs - last < ME_ONBOARD_POLL_MS) return false;
+    accLoad("me");
+    return true;
+  }
   const nw = (ACC.me || ME)?.push?.session_status?.next_window;
   const crossed = typeof nw === "number" && Number.isFinite(nw) && nowMs / 1000 >= nw && last / 1000 < nw;
   if (!crossed && nowMs - last < ME_PUSH_POLL_MS) return false;

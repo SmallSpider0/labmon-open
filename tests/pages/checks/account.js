@@ -1056,6 +1056,12 @@ module.exports = function register(ctx) {
     has(ph, "A100 公共池", "应展示已分配共有池名称");
     has(ph, "/data/alice", "应展示目录围栏路径摘要");
     has(ph, "实验会话主动推送」仍为关闭", "推送已通但会话推送关闭时应提示开启");
+    // #825 Codex P2 回归：停留在首页引导页时，mePushRefreshIfDue 定期刷新 /api/me，实时更新命令行登录状态
+    const nowMs = 1796000000000;
+    const pMeLoggedIn = {...pMe, tokens: [{id: "tok1", name: "命令行", scopes: ["project"], t: 1796000000}]};
+    run(PU, `ACC.load.me = false; ACC.at.me = ${nowMs - 10000}; OB_CALLS = 0; fetch = u => { OB_CALLS++; return Promise.resolve({ok: true, status: 200, json: async () => (${JSON.stringify(pMeLoggedIn)})}); };`);
+    ok(run(PU, `mePushRefreshIfDue(${nowMs})`) === false && run(PU, "OB_CALLS") === 0, "未满 30 秒不应重复拉 /api/me");
+    ok(run(PU, `mePushRefreshIfDue(${nowMs + 31000})`) === true && run(PU, "OB_CALLS") === 1, "停在首页引导页满 30 秒应自动刷新 /api/me");
   });
 
   ta("auth", "#825 推送配通后若实验会话主动推送为 off，提供一键开启全部本人项目引导", async () => {
