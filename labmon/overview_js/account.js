@@ -72,6 +72,11 @@ async function accPost(path, body, k, reload, after) {
   if (ok) { accLoad(reload); if (reload !== "me" && body?.name === ME?.name) accLoad("me"); }
 }
 const AV_SIZE = 160, AV_MAX_FILE = 10 * 1024 * 1024, AV_MAX_OUT = 120 * 1024;
+function syncMyPush(p) {
+  if (!p || typeof p !== "object") return;
+  if (ME) ME = {...ME, push: p};
+  if (ACC.me) ACC.me = {...ACC.me, push: p};
+}
 function syncMyAvatar(v) {
   const val = v || null;
   if (ME) ME = {...ME, avatar_v: val};
@@ -185,7 +190,7 @@ async function accAct(act, d = {}) {
   if (act === "pushrm") {
     popToggle("acc-pushrm", ME.name); ACC.err = null; return render(false);
   }
-  if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me");
+  if (act === "pushrmgo") return accPost("push", {push: null}, "push", "me", j => syncMyPush(j.push));
   if (act === "pushtest") return accPost("push/test", {}, "push", "me");
   if (act === "av-pick") { document.getElementById("acavfile")?.click(); return; }
   if (act === "av-cancel") { ACC.av = null; ACC.err = null; return render(false); }
@@ -319,13 +324,13 @@ async function accAct(act, d = {}) {
       if (secret) conf[k === "bark" ? "encrypt_key" : "token"] = secret;
       const body = {push: k, keep_credentials: true, [k]: conf};
       if (clearSecret) body.clear_secret = true;
-      return accPost("push", body, "push", "me");
+      return accPost("push", body, "push", "me", j => syncMyPush(j.push));
     }
     if (!target) {
       ACC.err = {k: "pop", m: k === "bark" ? "要填 Bark 推送密钥" : "要填 ntfy 主题"}; return render(false);
     }
     const conf = k === "bark" ? {key: target, encrypt_key: secret} : {topic: target, token: secret};
-    return accPost("push", {push: k, [k]: conf}, "push", "me");
+    return accPost("push", {push: k, [k]: conf}, "push", "me", j => syncMyPush(j.push));
   }
   if (act === "showx") { ACC.show = null; return render(false); }
   if (act === "out") { await postJSON("api/logout", {}).catch(() => null); return toLogin(); }
@@ -565,7 +570,7 @@ function sessAct(act, ds = {}) {
     if (!(M.push || {}).set) { ACC.err = {k: "sess", m: "请先在上方配置个人推送通道"}; return render(false); }
     const err = sessValidate(d);
     if (err) { ACC.err = {k: "sess", m: err}; return render(false); }
-    return accPost("push", {session: sessPayload(d)}, "sess", "me", () => { ACC.sess = null; });
+    return accPost("push", {session: sessPayload(d)}, "sess", "me", j => { syncMyPush(j.push); ACC.sess = null; });
   }
 }
 function sessWinNote(w) {
@@ -702,7 +707,8 @@ function pushCatToggle(catId, checked) {
   if (!P.set || ACC.busy) return;
   const cur = new Set(P.mute || []);
   if (checked) cur.delete(catId); else cur.add(catId);
-  return accPost("push", {mute: [...cur]}, "push", "me");
+  const nextMute = [...cur];
+  return accPost("push", {mute: nextMute}, "push", "me", j => syncMyPush(j.push || {...P, mute: nextMute}));
 }
 function pushSec(M) {
   const P = M.push || {}, name = M.name, open = popIs("acc-push", name), kind = POP?.kind === "ntfy" ? "ntfy" : "bark", bark = kind === "bark";

@@ -957,12 +957,14 @@ module.exports = function register(ctx) {
     const ntfyH = el(U, "view").innerHTML;
     has(ntfyH, "ntfy App", "ntfy 弹窗应展示 ntfy 填写指引");
     has(ntfyH, "ntfy.sh", "ntfy 弹窗应说明公开服免令牌");
-    // 卡片内直接切换类别开关，立即调用 api/push 仅传 mute 保留原密钥
-    run(U, 'popClose(); SF = []; fetch = (u, o) => { SF.push([u, JSON.parse(o.body)]); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好"})}); };');
+    // 卡片内直接切换类别开关，立即调用 api/push 仅传 mute 保留原密钥；连续切换两个类别即使 /api/me 尚未返回也不互相覆盖
+    run(U, 'popClose(); SF = []; fetch = (u, o) => { if (u === "api/me") return new Promise(() => {}); SF.push([u, JSON.parse(o.body)]); const b = JSON.parse(o.body); return Promise.resolve({ok: true, status: 200, json: async () => ({msg: "已更新推送类别偏好", push: {...ACC.me.push, mute: b.mute}})}); };');
     await run(U, 'pushCatToggle("project_alert", false)');
+    await run(U, 'pushCatToggle("host_lease", true)');
     const sent = run(U, "SF");
-    ok(sent.length === 1 && sent[0][0] === "api/push", "仅改开关应调用 api/push");
-    ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["host_lease", "project_alert"]}), "仅改开关时应只传 mute 保留原密钥");
+    ok(sent.length === 2 && sent[0][0] === "api/push" && sent[1][0] === "api/push", "连续改开关应分别调用 api/push");
+    ok(JSON.stringify(sent[0][1]) === JSON.stringify({mute: ["host_lease", "project_alert"]}), "第一次改开关应保留原静音并追加 project_alert");
+    ok(JSON.stringify(sent[1][1]) === JSON.stringify({mute: ["project_alert"]}), "第二次改开关在 /api/me 未返回前应基于首次结果同步更新，不覆盖已保存静音");
 
     // 2. 管理员推送卡片应看到管理员类别，且恶意类别文字被转义
     const A = accCtx(OV, aMe, "#/me/push");
