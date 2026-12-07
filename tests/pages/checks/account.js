@@ -1056,6 +1056,12 @@ module.exports = function register(ctx) {
     has(ph, "A100 公共池", "应展示已分配共有池名称");
     has(ph, "/data/alice", "应展示目录围栏路径摘要");
     has(ph, "实验会话主动推送」仍为关闭", "推送已通但会话推送关闭时应提示开启");
+    // #825 Codex P2 回归：pool_info.label 必须经 esc() 转义，防止 XSS 注入
+    const xssMe = {...pMe, pool_info: [{host_id: "pool:xss", label: '<img src=x onerror=alert(1)>', user_root: "/data/alice"}]};
+    const xssH = page(accCtx(emptySnap, xssMe, "#/"), "#/");
+    clean(xssH, "#825 pool label xss");
+    ok(!xssH.includes("<img src=x"), "首页算力池名称不应原样注入未转义 HTML 标签");
+    has(xssH, "&lt;img src=x onerror=alert(1)&gt;", "首页算力池名称应以纯文本转义显示");
     // #825 Codex P2 回归：停留在首页引导页时，mePushRefreshIfDue 定期刷新 /api/me，实时更新命令行登录状态
     const nowMs = 1796000000000;
     const pMeLoggedIn = {...pMe, tokens: [{id: "tok1", name: "命令行", scopes: ["project"], t: 1796000000}]};

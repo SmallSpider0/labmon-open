@@ -740,7 +740,7 @@ function homeOnboardCard({noHost, poolAllReturned, fleetN, optOutN}) {
     if (mh.length) bits.push(`可用主机 ${mh.length} 台`);
     if (poolInfos.length) {
       bits.push("已分配共有池：" + poolInfos.map(p => {
-        const nm = p.label && p.label !== p.host_id ? `${p.label}（<code>${esc(p.host_id)}</code>）` : `<code>${esc(p.host_id)}</code>`;
+        const nm = p.label && p.label !== p.host_id ? `${esc(p.label)}（<code>${esc(p.host_id)}</code>）` : `<code>${esc(p.host_id)}</code>`;
         return p.user_root ? `${nm}，目录围栏 <code>${esc(p.user_root)}</code>` : nm;
       }).join("；"));
     }
