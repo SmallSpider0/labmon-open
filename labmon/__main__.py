@@ -780,6 +780,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
                     b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
                     limit = stale_limit(b["interval"], b["stale_min"])
                 extra = {r["key"]: r["msg"]} if r.get("key") else {}
+                client._LAST_PRIMARY_SERVER = None
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
                                                         "extra": extra, "rid": rid, "session": sess, "wid": wid, "take": take}, timeout=HOLD_MAX + 20, patience=0, idem=True)
         except client.Failed as e:
@@ -816,7 +817,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
                     print(f"[labmon] {note}", flush=True)
         elif not pub_fallback_tried:
             pub_fallback_tried = True
-            if pub_res := client.sync_public_server_from_board():
+            if pub_res := client.sync_public_server_from_board(only=client._LAST_PRIMARY_SERVER):
                 pub_synced = (pub_res[1], True)
                 if note := client.public_sync_note(pub_res):
                     print(f"[labmon] {note}", flush=True)

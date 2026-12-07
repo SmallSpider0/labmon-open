@@ -23,7 +23,6 @@ import http.cookiejar
 import ipaddress
 import json
 import os
-import re
 import socket
 import ssl
 import subprocess
@@ -51,7 +50,8 @@ SKILL_CHANGED_HEADER = config.SKILL_CHANGED_HEADER
 
 _STALE_HINTED = False          # 同一进程内经响应头自动提示客户端/skill 落后最多打印一次（#432）
 _SUPPRESS_STALE = 0            # wait / check / update 等显式处理更新提示的入口嵌套抑制计数
-_LAST_WHEEL_SERVER: str | None = None   # 最近一次 _download_wheel 命中的主看板地址（已跳过 409 standby，供 update 精确查 /api/me，#867）
+_LAST_PRIMARY_SERVER: str | None = None   # 最近一次跳过 409 standby 命中主看板的入口 URL（供 update 与旧看板 wait 精确绑定 /api/me，#867）
+_STANDBY_OK_PREFIXES = ("/api/login", "/api/setup", "/api/logout", "/api/password", "/api/tokens/add", "/api/revoke", "/api/users/", "/api/admin/deploy")
 
 CLIENT_OUTDATED = 426
 CLIENT_OUTDATED_RC = 5
@@ -341,6 +341,9 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 why[s["url"]] = f"HTTP {code}" + (f"：{js.get('error')}" if isinstance(js, dict) and js.get("error") else "")
                 continue
             if 200 <= code < 300:
+                if (method in ("POST", "PUT", "PATCH", "DELETE") and not path.startswith(_STANDBY_OK_PREFIXES)) or path == "/api/me?primary=1":
+                    global _LAST_PRIMARY_SERVER
+                    _LAST_PRIMARY_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
             msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
@@ -486,8 +489,8 @@ def _download_wheel() -> tuple[str, bytes, str]:
                 commit = r.headers.get(COMMIT_HEADER) or ""
                 if not dist.wheel_name_ok(name, commit):
                     raise Failed(0, "看板给的更新包文件名或版本不对")
-                global _LAST_WHEEL_SERVER
-                _LAST_WHEEL_SERVER = srv["url"]
+                global _LAST_PRIMARY_SERVER
+                _LAST_PRIMARY_SERVER = srv["url"]
                 return name, r.read(), commit
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -503,8 +506,8 @@ def _download_wheel() -> tuple[str, bytes, str]:
 def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False) -> tuple[str, dist.Installed | None]:
     """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait 共用）。
     auto（wait 的自动更新）：这一版最近装不上、还没到再试的时候（dist.failed_wait），不下载、抛 Unavailable（#18）。装不上记下、装成清掉。"""
-    global _LAST_WHEEL_SERVER
-    _LAST_WHEEL_SERVER = None
+    global _LAST_PRIMARY_SERVER
+    _LAST_PRIMARY_SERVER = None
     if auto and (why := dist.failed_wait(expected)):
         raise dist.Unavailable(why)
     name, data, commit = _download_wheel()
@@ -529,8 +532,8 @@ def update(*, force_skill: bool = False) -> int:
     if not dist.installed():
         print("[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
-    global _LAST_WHEEL_SERVER
-    _LAST_WHEEL_SERVER = None
+    global _LAST_PRIMARY_SERVER
+    _LAST_PRIMARY_SERVER = None
     with suppress_stale_hint():
         try:
             commit, got = install_update(force_skill=force_skill)
@@ -558,7 +561,7 @@ def update(*, force_skill: bool = False) -> int:
             print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")
-    if note := public_sync_note(sync_public_server_from_board(only=_LAST_WHEEL_SERVER)):
+    if note := public_sync_note(sync_public_server_from_board(only=_LAST_PRIMARY_SERVER)):
         print(f"[labmon] {note}")
     return 0
 
@@ -617,148 +620,38 @@ def _clean_push_url(raw: object, *, require_public: bool = False) -> str | None:
 
 
 def _has_same_host_prefixed(pub: str, local_urls: list[str]) -> bool:
-    """判断 local_urls 中是否已有与 pub 同 scheme + 同 (host, port) 且带非空路径前缀的入口（#863）。"""
-    sp_pub = urlsplit(pub)
-    if sp_pub.path:
-        return False
-    pub_hp = config.host_pair(sp_pub.netloc, 443)
-    if pub_hp is None:
+    """判断 local_urls 中是否已有与 pub 同 scheme + 同 (host, port) 且带非空路径前缀的入口（复用 dist.server_url_key，#863、#867）。"""
+    pub_k = dist.server_url_key(pub)
+    if pub_k is None or pub_k[2]:
         return False
     for u in local_urls:
-        sp = urlsplit(u)
-        if sp.scheme == sp_pub.scheme and sp.path and config.host_pair(sp.netloc, 443) == pub_hp:
+        k = dist.server_url_key(u)
+        if k is not None and k[0] == pub_k[0] and k[1] == pub_k[1] and k[2]:
             return True
     return False
 
 
-def _server_url_key(raw: object) -> tuple[str, tuple[str, int], str] | None:
-    """将入口根地址规范为 (scheme, (host, port), path)，供 client.toml 公网入口等价与同主机无前缀判定（复用 config.host_pair，#867）。"""
-    if not isinstance(raw, str) or not raw:
-        return None
-    u = raw.rstrip("/")
-    sp = urlsplit(u)
-    scheme = sp.scheme.lower()
-    if scheme not in ("http", "https") or sp.username is not None or sp.password is not None or sp.query or sp.fragment:
-        return None
-    hp = config.host_pair(sp.netloc, 443 if scheme == "https" else 80)
-    if hp is None:
-        return None
-    return scheme, hp, sp.path
-
-
-def _upgrade_server_url(old_text: str, old_servers: list, pub: str, target_idx: int, path: Path) -> str | None:
-    """在保留目标块其他字段、行尾注释、原换行风格与其他 [[servers]] 条目的前提下，将 target_idx 对应块的 url 原地升级为 pub。"""
-    lines = old_text.splitlines(keepends=True)
-    blocks = config._blocks(lines, "[[servers]]")
-    if len(blocks) != len(old_servers):
-        return None
-    s, end, _ = blocks[target_idx]
-    try:
-        blk_parsed = tomllib.loads("".join(lines[s:end]))
-    except tomllib.TOMLDecodeError:
-        return None
-    blk_srvs = blk_parsed.get("servers")
-    if not isinstance(blk_srvs, list) or len(blk_srvs) != 1 or blk_srvs[0] != old_servers[target_idx]:
-        return None
-    body = lines[s + 1:end]
-    top = next((i for i, ln in enumerate(body) if ln.lstrip().startswith("[")), len(body))
-    url_line = next((ln for ln in body[:top] if re.match(r"\s*url\s*=", ln)), None)
-    if url_line is None:
-        return None
-    if url_line.split("=", 1)[1].lstrip().startswith(('"""', "'''")):
-        return None
-    eol = "\r\n" if "\r\n" in old_text else "\n"
-    norm_body = [ln.replace("\r\n", "\n") for ln in body]
-    try:
-        updated_body = config._set_keys(norm_body, {"url": pub}, path)
-    except (config.ConfigError, AttributeError):
-        return None
-    if eol == "\r\n":
-        updated_body = [ln[:-1] + "\r\n" if ln.endswith("\n") and not ln.endswith("\r\n") else ln for ln in updated_body]
-    return "".join(lines[:s + 1] + updated_body + lines[end:])
-
-
-def _client_toml_intact(old_parsed: dict, new_text: str, *, mode: str, pub: str, target_idx: int | None = None) -> bool:
-    """写盘前双重校验：确保新文本经 tomllib.loads 合法解析，且未破坏其他顶层键、其他 [[servers]] 条目或目标条目的其他字段。"""
-    try:
-        new_parsed = tomllib.loads(new_text)
-    except tomllib.TOMLDecodeError:
-        return False
-    old_srvs = old_parsed.get("servers")
-    new_srvs = new_parsed.get("servers")
-    if not isinstance(old_srvs, list) or not isinstance(new_srvs, list):
-        return False
-    if {k: v for k, v in new_parsed.items() if k != "servers"} != {k: v for k, v in old_parsed.items() if k != "servers"}:
-        return False
-    if mode == "upgraded":
-        if target_idx is None or len(new_srvs) != len(old_srvs):
-            return False
-        for i, (o, n) in enumerate(zip(old_srvs, new_srvs)):
-            if i == target_idx:
-                if not isinstance(o, dict) or not isinstance(n, dict) or n != {**o, "url": pub}:
-                    return False
-            elif n != o:
-                return False
-        return True
-    if mode == "added":
-        return len(new_srvs) == len(old_srvs) + 1 and new_srvs[:-1] == old_srvs and new_srvs[-1] == {"url": pub}
-    return False
-
-
 def sync_public_server(board_urls: object, *, path: Path | None = None) -> tuple[str, str] | None:
-    """将已认证主看板返回的精确公网入口无损同步到本地 client.toml（唯一实现，#867）。
+    """将已认证主看板返回的精确公网入口无损同步到本地 client.toml（安全门槛层；读写、URL 归一、残缺升级与双重校验统一复用 dist.merge_client_servers，#867）。
     安全边界：仅信任 board_urls.public_exact is True 且通过 _clean_push_url(..., require_public=True) 的合法公网 https:// 地址；
-    仅当目标 client.toml 已存在时更新（绝不为宿主机新建文件）；幂等跳过已有等价地址，原地升级同主机无路径前缀的残缺公网条目
-    （保留该条目其他字段与注释），否则末尾追加新 [[servers]]（内网入口保持在前）。写盘前双重校验并以 0o600 原子写入，
-    读/写/校验异常一律静默返回 None，不中断 update / wait 主流程。"""
+    仅当目标 client.toml 已存在且含 [[servers]] 时更新（绝不为宿主机新建文件）；异常一律静默降级返回 None。"""
     if not isinstance(board_urls, dict) or board_urls.get("public_exact") is not True:
         return None
     pub = _clean_push_url(board_urls.get("public"), require_public=True)
     if pub is None:
         return None
-    pub_key = _server_url_key(pub)
-    if pub_key is None:
-        return None
     f = conf_file() if path is None else Path(path)
     try:
-        if not f.is_file():
-            return None
-        old_text = f.read_bytes().decode("utf-8")
-        parsed = tomllib.loads(old_text)
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        actions = dist.merge_client_servers(
+            f, [(pub, None)],
+            create=False, upgrade_bare=True, backup=False, require_existing_servers=True,
+        )
+    except (dist.Unavailable, OSError, UnicodeError):
         return None
-    old_servers = parsed.get("servers")
-    if not isinstance(old_servers, list) or not old_servers:
-        return None
-    if any(isinstance(s, dict) and _server_url_key(s.get("url")) == pub_key for s in old_servers):
-        return None
-    bare_key = (pub_key[0], pub_key[1], "")
-    bare_idx = next(
-        (i for i, s in enumerate(old_servers) if isinstance(s, dict) and _server_url_key(s.get("url")) == bare_key),
-        None,
-    )
-    if bare_idx is not None:
-        upgraded = _upgrade_server_url(old_text, old_servers, pub, bare_idx, f)
-        if upgraded is None or not _client_toml_intact(parsed, upgraded, mode="upgraded", pub=pub, target_idx=bare_idx):
-            return None
-        act, new_text = "upgraded", upgraded
-    else:
-        eol = "\r\n" if "\r\n" in old_text else "\n"
-        if old_text.endswith(eol + eol) or old_text.endswith("\n\n"):
-            prefix = ""
-        elif old_text.endswith("\n"):
-            prefix = eol
-        else:
-            prefix = eol + eol
-        new_text = old_text + f"{prefix}[[servers]]{eol}url = {config._toml_val(pub)}{eol}"
-        if not _client_toml_intact(parsed, new_text, mode="added", pub=pub):
-            return None
-        act = "added"
-    try:
-        write_atomic(f, new_text.encode("utf-8"), mode=0o600)
-    except OSError:
-        return None
-    return act, pub
+    for act, url, _ in actions:
+        if act in ("added", "upgraded"):
+            return act, url
+    return None
 
 
 def public_sync_note(res: tuple[str, str] | None, *, path: Path | None = None) -> str | None:
@@ -771,8 +664,10 @@ def public_sync_note(res: tuple[str, str] | None, *, path: Path | None = None) -
 
 
 def sync_public_server_from_board(*, timeout: float = 3, path: Path | None = None, only: str | None = None) -> tuple[str, str] | None:
-    """短超时（patience=0）拉取一次主看板 GET /api/me 并同步精确公网入口到本地 client.toml（update 与旧看板 wait 共用，#867）。
-    本机无 client.toml 或无令牌时直接短路不发请求；网络/鉴权/写盘失败静默降级返回 None。"""
+    """短超时（patience=0）拉取一次主看板 GET /api/me?primary=1 并同步精确公网入口到本地 client.toml（update 与旧看板 wait 共用，#867）。
+    - 新版看板对 GET /api/me?primary=1 在备用节点回 409 standby，自动轮转至主节点；
+    - 配合调用方传入 only=_LAST_PRIMARY_SERVER，即使面对忽略查询串的旧版看板也能精准绑定至刚响应 wait/wheel 的主节点；
+    - 本机无 client.toml 或无令牌直接短路不发请求；网络/鉴权/写盘失败静默降级返回 None。"""
     f = conf_file() if path is None else Path(path)
     try:
         if not f.is_file() or not token():
@@ -788,7 +683,7 @@ def sync_public_server_from_board(*, timeout: float = 3, path: Path | None = Non
             return None
     with suppress_stale_hint():
         try:
-            me = call("GET", "/api/me", timeout=timeout, patience=0, only=target)
+            me = call("GET", "/api/me?primary=1", timeout=timeout, patience=0, only=target)
         except (Unreachable, Failed):
             return None
     return sync_public_server(me.get("board_urls") if isinstance(me, dict) else None, path=f)

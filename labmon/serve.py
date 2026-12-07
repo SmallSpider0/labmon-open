@@ -1312,7 +1312,8 @@ class Handler(BaseHTTPRequestHandler):
         if who.cookie:                                   # 会话续了期：重发 Cookie，浏览器里的过期时刻跟着往后挪
             self.cookies.append(self._cookie(who.cookie))
         # 备用的项目与主机权限可能落后于主看板，先让客户端切换入口。
-        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)))
+        me_primary = (m == "GET" and path == "/api/me" and parse_qs(urlsplit(self.path).query).get("primary") == ["1"])
+        needs_primary = (m in ("POST", "PUT", "PATCH", "DELETE") or (m == "GET" and CLI_READS.fullmatch(path)) or me_primary)
         if needs_primary and self._standby(path):
             return False
         minimum = self.board.min_client_commit
