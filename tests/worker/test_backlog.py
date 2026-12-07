@@ -867,11 +867,36 @@ class BacklogFairShareTest(UnitBase):
         self.m.simulate(T, raw_snap, local_qs, set(), pol=pol, use={}, cuse={"pb": 0.5}, book=book)
         self.assertEqual(len(book), 2)
         sr = self.m.shared_room(self.m.sim_snapshot(raw_snap, None), book, T, nrun=0)
-        book_runs = [(y["project"], y["cards"], y["t0"], y["t1"], []) for y in book if not y["hold"] and y.get("project") and y.get("cards", 0.0) > 0]
+        self.assertEqual(len(sr.get("plan_runs") or ()), 2)
         lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a_excl", 60, vram=10.0, excl="host")]},
                  {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b_excl", 60, vram=10.0, excl="host")]}]
-        got, _ = self.sched(lists, {"h2": sr}, pol=pol, use={}, cuse={"pb": 0.5}, peer_runs=book_runs)
+        # 本机与别机统一经 shared_room["plan_runs"] 聚合，不再由调用方另传 book_runs（防重复计账）
+        got, _ = self.sched(lists, {"h2": sr}, pol=pol, use={}, cuse={"pb": 0.5})
         self.assertEqual(got, {"b_excl": (60, 120), "a_excl": (120, 180)})
+
+    def test_paused_empty_hosts_list_does_not_trigger_contended(self):
+        # Codex P2 回归：所有消费者均被暂停/挡住（hosts=[]）的共享清单保留 stuck 归因，但不触发竞争态；
+        # Alice 单卡跑 120m、Alice 积压就绪、Bob pc 积压 120m 后满足且初始 cuse=0.5，另加 Bob 一条 hosts=[] 的暂停清单 pb：
+        # 0..120m 实为 Alice 独用（不计人层债），t=120m 应先排 Alice（0.0 < Bob 0.5）
+        pol = self.pol(own={"pa": "alice", "pb": "bob", "pc": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qc", "project": "pc", "since": T + 1, "jobs": [row("c1", 60, vram=30.0, deps=["pre"])]},
+                 {"key": "qb_paused", "project": "pb", "since": T, "hosts": [], "jobs": [row("b_paused", 60, vram=30.0)]}]
+        got, stuck = self.sched(lists, {"h1": view((120, 40))}, pol=pol, use={}, cuse={"pc": 0.5},
+                                peer_runs=[("pa", 1.0, T, T + 7200, [])], ends={("pc", "pre"): T + 7200})
+        self.assertEqual(got, {"a1": (120, 180), "c1": (180, 240)})
+        self.assertIn("qb_paused", stuck)
+
+    def test_satisfied_dep_preserves_since_for_starve_promotion(self):
+        # Codex P2 回归：带已满足依赖（ends=0）的积压行保留原排队起点 s["since"]，不被 dep_end 截断到当前时刻 t；
+        # Bob 已等满 starve_s(pol) 且 cuse=20，加了已满足的 after=pre 后仍应触发防饿死排在 Alice 前面
+        pol = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 4.0, "bob": 1.0})
+        sv = self.m.starve_s(pol)
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
+        got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0},
+                            ends={("pb", "pre"): 0})
+        self.assertEqual(got, {"b1": (0, 60), "a1": (60, 120)})
 
     def test_future_book_row_activates_at_start_and_charges_contended_span(self):
         # 未来开跑的 book 任务（a=60m, b=120m，1 卡）在 t=0 不提前计账、不触发虚假竞争态；
