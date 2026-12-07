@@ -1074,12 +1074,22 @@ function recentPushSec(M) {
   }), note);
 }
 const CLI_REPO_RAW = "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main";
-function clientInstallCmd(base, os = "unix") {
-  const b = String(base || "").trim().replace(/\/+$/, "");
+function clientInstallCmd(base, os = "unix", opts = {}) {
+  const norm = u => String(u || "").trim().replace(/\/+$/, "");
+  const b = norm(base);
+  const pub = norm(opts?.publicUrl);
+  const ca = String(opts?.caFile || "").trim();
+  const addPub = pub && (!b || pub.toLowerCase() !== b.toLowerCase());
   if (os === "win") {
-    return `& ([scriptblock]::Create((irm ${CLI_REPO_RAW}/install.ps1).TrimStart([char]0xFEFF))) -Url "${b}"`;
+    let cmd = `& ([scriptblock]::Create((irm ${CLI_REPO_RAW}/install.ps1).TrimStart([char]0xFEFF))) -Url "${b}"`;
+    if (addPub) cmd += ` -PublicUrl "${pub}"`;
+    if (ca) cmd += ` -CaFile "${ca}"`;
+    return cmd;
   }
-  return `curl -fsSL ${CLI_REPO_RAW}/install.sh | bash -s -- --url "${b}"`;
+  let cmd = `curl -fsSL ${CLI_REPO_RAW}/install.sh | bash -s -- --url "${b}"`;
+  if (addPub) cmd += ` --public-url "${pub}"`;
+  if (ca) cmd += ` --ca-file "${ca}"`;
+  return cmd;
 }
 // 接入主机 AI 提示词选项定义（#690 U3b、#754）：精简为「个人电脑 / 外部服务器（临时租借 | 固定服务器）」，全站唯一真相源
 const AI_HOST_GROUPS = [
@@ -1108,7 +1118,7 @@ function aiOnboardPrompt(base, entry, opts = {}) {
     ? `（看板内网：${lanUrl}；公网：${pubUrl}）`
     : (b ? `（看板地址：${b}）` : "");
   const hasCa = opts?.hasCa != null ? !!opts.hasCa : (entry !== "public");
-  const caPart = hasCa ? "；内网自签 HTTPS 时按需配置本地 CA 公钥证书" : "";
+  const caPart = hasCa ? "；内网自签 HTTPS 时请先让我在已登录浏览器下载本地 CA 公钥证书（labmon-ca.crt），再通过 --ca-file / -CaFile 传入（勿在未登录终端直接 curl 看板下载）" : "";
   const caBrowserExtra = (opts?.lanUrl || opts?.publicUrl || opts?.hasCa != null) && hasCa
     ? "（首次在浏览器打开内网看板若遇自签 HTTPS 安全警告，点「高级 → 继续访问」即可）" : "";
   const kind = opts?.kind || "setup";
@@ -1185,11 +1195,16 @@ function aiPromptBox({prompt, copyLabel = "复制给 AI 的提示词", previewLa
   return `<div class="ai-box">${sceneHtml}${subSceneHtml}${desc ? `<p class="sm mut ai-desc">${esc(desc)}</p>` : ""}${preHtml}${actsHtml}${showNever ? `<p class="sm mut ai-never">${esc(ONBOARD.never)}</p>` : ""}${footHtml}</div>`;
 }
 function clientSec(M) {
+  const norm = u => String(u || "").trim().replace(/\/+$/, "");
   const base = new URL(".", location.href).href;
+  const peerBase = norm(M.peer_base);
+  const primaryUrl = (M.entry === "public" && peerBase) ? peerBase : base;
+  const publicUrl = peerBase ? (M.entry === "public" ? base : peerBase) : "";
   const os = ACC.cliOs || (typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent || "") ? "win" : "unix");
-  const cmd = clientInstallCmd(base, os);
-  const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
   const showCa = M.entry !== "public" && M.has_ca !== false;
+  const defaultCa = showCa ? (os === "win" ? "~\\Downloads\\labmon-ca.crt" : "~/Downloads/labmon-ca.crt") : "";
+  const cmd = clientInstallCmd(primaryUrl, os, {publicUrl, caFile: defaultCa});
+  const offlineUrl = `api/client/install.sh?base=${encodeURIComponent(base)}`;
   const prompt = aiOnboardPrompt(base, M.entry);
   const osSeg = `<div class="seg form-seg" role="radiogroup" aria-label="客户端操作系统">
     <button type="button" role="radio" aria-checked="${os === "unix"}" class="${os === "unix" ? "on" : ""}" data-acc="cli-os" data-os="unix">macOS / Linux</button>
@@ -1197,26 +1212,31 @@ function clientSec(M) {
   </div>`;
   const caBlock = showCa ? `<div class="row wrap" style="gap:8px;align-items:center">
       <a class="btn mini-btn" href="api/client/ca.crt" download="labmon-ca.crt">下载内网 CA 证书（ca.crt）</a>
-      <span class="sm mut">内网自签 HTTPS 可先下载 <code>ca.crt</code>，再在命令后加 <code>${os === "win" ? "-CaFile &lt;路径&gt;" : "--ca-file &lt;路径&gt;"}</code>。</span>
+      <span class="sm mut">内网自签 HTTPS 请先在当前已登录浏览器下载 <code>labmon-ca.crt</code>（默认保存至 <code>${esc(defaultCa)}</code>），再运行下方命令；若保存路径不同，请替换 <code>${os === "win" ? "-CaFile" : "--ca-file"}</code> 后的路径。</span>
     </div>` : "";
-  const extraLabel = showCa ? "内网 CA 证书与离线安装备用" : "无 GitHub / 离线环境备用";
+  const pNorm = norm(primaryUrl), pubNorm = norm(publicUrl);
+  const addPub = pubNorm && (!pNorm || pubNorm.toLowerCase() !== pNorm.toLowerCase());
+  const winLocalCmd = `powershell -ExecutionPolicy Bypass -File .\\install.ps1 -Url "${pNorm}"${addPub ? ` -PublicUrl "${pubNorm}"` : ""}${defaultCa ? ` -CaFile "${defaultCa}"` : ""}`;
+  const offlineBlock = os === "win"
+    ? `<div class="sm mut">无 GitHub 或受限网络时，可下载仓库中的 <code>install.ps1</code> 到本机后在 PowerShell 运行：<code>${esc(winLocalCmd)}</code>（也可加 <code>-Repo &lt;本地仓库目录&gt;</code> 离线安装）。</div>`
+    : `<div class="row wrap" style="gap:8px;align-items:center">
+        <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">下载离线安装脚本</a>
+        <span class="sm mut">内嵌完整 wheel 与配置，下载后执行 <code>sh ~/Downloads/labmon-install.sh</code>。</span>
+      </div>`;
   const body = `<div class="account-install">
     <div class="cli-block">
-      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex 等 AI 助手自动完成安装与上手</span></div>
+      <div class="cli-hd"><b>发给 AI 自动装</b><span class="badge b-ok">推荐</span><span class="sm mut">复制到 Claude Code / Codex / Cursor 等 AI 助手自动完成安装与上手</span></div>
       ${aiPromptBox({prompt, copyLabel: "复制给 AI 的上手指令", previewLabel: "预览发给 AI 的上手指令（不含口令或令牌）", previewOpen: false, showNever: false})}
     </div>
     <div class="cli-block">
       <div class="cli-hd"><b>手动安装</b>${osSeg}</div>
+      ${caBlock}
       <div class="account-command"><code tabindex="0" aria-label="安装命令">${esc(cmd)}</code><button type="button" class="btn mini-btn" data-copy="${esc(cmd)}">复制命令</button></div>
-      <p class="sm mut">安装完成后在终端运行 <code>labmon login</code>；以后用 <code>labmon update</code> 更新。</p>
+      <p class="sm mut">安装完成后在终端运行 <code>labmon login</code>；后续新装 AI 客户端可运行 <code>labmon skill sync</code>，升级用 <code>labmon update</code>。</p>
       <details class="dfold account-ai-preview">
-        <summary class="sm mut">${extraLabel}</summary>
+        <summary class="sm mut">无 GitHub / 离线环境备用</summary>
         <div class="cli-extra">
-          ${caBlock}
-          <div class="row wrap" style="gap:8px;align-items:center">
-            <a class="btn mini-btn" href="${esc(offlineUrl)}" download="labmon-install.sh">下载离线安装脚本</a>
-            <span class="sm mut">内嵌完整 wheel 与配置，下载后执行 <code>sh ~/Downloads/labmon-install.sh</code>。</span>
-          </div>
+          ${offlineBlock}
         </div>
       </details>
     </div>

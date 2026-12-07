@@ -159,18 +159,32 @@ module.exports = function register(ctx) {
     has(m, 'data-acc="cli-os" data-os="win"');
     ok(!m.includes("公网连接需向管理员申请客户端证书"), "公网入口不应再出现过时的申请客户端证书提示");
     ok(!m.includes("api/client/ca.crt"), "公网入口不应展示内网自签 CA 下载链接");
-    // 切换为 Windows PowerShell 命令（#818：剥离 UTF-8 BOM 以兼容 PS 5.1）
+    // 切换为 Windows PowerShell 命令（#818：剥离 UTF-8 BOM 以兼容 PS 5.1；#824：Windows 备用区不显示无法运行的 labmon-install.sh）
     run(U, 'accAct("cli-os", {os: "win"})');
     const mw = page(U, "#/me");
     has(mw, "https://raw.githubusercontent.com/SmallSpider0/labmon-open/main/install.ps1).TrimStart([char]0xFEFF)");
     has(mw, '-Url &quot;http://127.0.0.1:8765/pfx&quot;');
-    // 内网入口且 has_ca 时在折叠区展示轻量 ca.crt 下载链接
-    const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true});
+    ok(!mw.includes("labmon-install.sh"), "Windows 模式折叠备用区不应展示无法运行的 labmon-install.sh");
+    has(mw, "-ExecutionPolicy Bypass");
+    // 内网入口且 has_ca + 双入口 peer_base：ca.crt 下载按钮前置到手动安装主区，主命令自动带 --public-url 与 --ca-file
+    const lanU = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: true, peer_base: "https://pub.example"});
     run(lanU, "ACC.at.me = 1");
     const mLan = page(lanU, "#/me");
-    has(mLan, "内网 CA 证书与离线安装备用");
     has(mLan, 'href="api/client/ca.crt"');
     has(mLan, "下载内网 CA 证书（ca.crt）");
+    ok(mLan.indexOf('href="api/client/ca.crt"') < mLan.indexOf("无 GitHub / 离线环境备用"), "内网 CA 下载按钮应前置到折叠区之外的主区域");
+    has(mLan, '--public-url &quot;https://pub.example&quot;');
+    has(mLan, '--ca-file &quot;~/Downloads/labmon-ca.crt&quot;');
+    run(lanU, 'accAct("cli-os", {os: "win"})');
+    const mLanWin = page(lanU, "#/me");
+    has(mLanWin, '-PublicUrl &quot;https://pub.example&quot;');
+    has(mLanWin, '-CaFile &quot;~\\Downloads\\labmon-ca.crt&quot;');
+    ok(!mLanWin.includes("labmon-install.sh"), "内网 Windows 模式同样不应展示 labmon-install.sh");
+    // 公网入口带 peer_base（内网地址）时内网排 --url 在前、公网排 --public-url 在后
+    const pubDual = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public", has_ca: false, peer_base: "http://192.0.2.10:8765"}, "#/", {path: "/pfx/"});
+    run(pubDual, "ACC.at.me = 1");
+    const mPubDual = page(pubDual, "#/me");
+    has(mPubDual, '--url &quot;http://192.0.2.10:8765&quot; --public-url &quot;http://127.0.0.1:8765/pfx&quot;');
     // 内网入口但 has_ca === false 时不展示 ca.crt 下载链接
     const lanNoCa = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: false});
     run(lanNoCa, "ACC.at.me = 1");

@@ -2542,6 +2542,16 @@ class AuthTest(unittest.TestCase):
             self.assertNotIn("PRIVATE KEY", body.decode("ascii", errors="replace") if isinstance(body, bytes) else body)
             me1 = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
             self.assertTrue(me1["has_ca"])
+            self.assertNotIn("peer_base", me1)
+            # #824：双入口配置时 /api/me 返回另一入口 peer_base（内网返公网，公网返内网）
+            write_atomic(
+                K.hosts_file(),
+                f'[server]\nca_cert = "{ca_crt}"\nlan_hosts = ["127.0.0.1:8765"]\npublic_hosts = ["pub.example"]\n',
+            )
+            me_lan = json.loads(self.call(self.lan + "/api/me", tok=tok)[2])
+            self.assertEqual(me_lan.get("peer_base"), "https://pub.example")
+            me_pub = json.loads(self.call(self.wan + "/api/me", tok=tok)[2])
+            self.assertEqual(me_pub.get("peer_base"), "http://127.0.0.1:8765")
             # 误配私钥文件时服务端拒绝分发（503）
             write_atomic(K.hosts_file(), f'[server]\nca_cert = "{ca_key}"\n')
             self.assertEqual(self.call(self.lan + "/api/client/ca.crt", tok=tok)[0], 503)

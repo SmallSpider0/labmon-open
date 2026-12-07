@@ -1904,6 +1904,8 @@ class Handler(BaseHTTPRequestHandler):
             b_urls = {"lan": None, "public": None, "has_ca": False}
         out["has_ca"] = b_urls["has_ca"]                          # 是否配置了内网自签 CA 公钥（#477，不含路径）
         out["board_urls"] = {"lan": b_urls["lan"], "public": b_urls["public"]}   # 内网/公网双入口根地址（#822，不含凭据）
+        if peer := (b_urls["public"] if self.entry == "lan" else b_urls["lan"]):
+            out["peer_base"] = peer                               # 另一入口根地址（双入口安装命令自动补齐，#824）
         return out
 
     def _me_packed(self, who: U.Ident) -> tuple[str, tuple]:
