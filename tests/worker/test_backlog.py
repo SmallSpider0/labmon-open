@@ -833,6 +833,56 @@ class BacklogFairShareTest(UnitBase):
                             peer_runs=[("pa", 1.0, T, None, [])])
         self.assertEqual(got, {"b1": (120, 180), "a1": (180, 240)})
 
+    def test_hw_vram_from_sim_snapshot_ignores_external_deduction(self):
+        # 真实 Worker.snapshot → sim_snapshot → shared_room → backlog_sched 链路：80 GiB 卡有 40 GiB 外部占用，
+        # sim_snapshot 将准入容量降为 40 GiB，但保留物理总显存 hw_total=80 GiB → shared_room["hw_vram"]=80.0；
+        # Alice 两行、Bob 一行均需 15 GiB、60 分钟，Bob 初始 cuse=0.3：真实每行计 15/80=0.1875 卡，故 Alice 两行均在 t=0 开跑，Bob 等 60m
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        w = self.w
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 81920.0, "free": 40960.0}], "mem": {}, "cpu_quota": None}
+        w.other["vram"] = {"GPU-0": 40960.0}
+        S = self.m.sim_snapshot(w.snapshot({}), None)
+        sr = self.m.shared_room(S, [], T)
+        self.assertAlmostEqual(sr["hw_vram"], 80.0)
+        lists = [{"key": "qa", "project": "pa", "par": 2, "since": T,
+                  "jobs": [row("a1", 60, vram=15.0), row("a2", 60, vram=15.0)]},
+                 {"key": "qb", "project": "pb", "par": 1, "since": T + 1,
+                  "jobs": [row("b1", 60, vram=15.0)]}]
+        got, _ = self.sched(lists, {"h80": sr}, pol=pol, use={}, cuse={"pb": 0.3})
+        self.assertEqual(got, {"a1": (0, 60), "a2": (0, 60), "b1": (60, 120)})
+
+    def test_local_book_rows_counted_in_backlog_fair_share(self):
+        # 真实 Worker.snapshot → simulate → shared_room → backlog_sched 链路：双卡 40G 机上 Alice 两项本机普通队列任务由 simulate 排进 book（t=0..60m），
+        # Alice、Bob 各有一项整机独占积压，Bob 初始 cuse=0.5；book 并入 peer_runs 后，竞争期 Alice 累计约 1.97 卡·时，第 60m 先开 Bob
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        w = self.w
+        w.info = {"gpus": [{"i": i, "uuid": "GPU-%d" % i, "name": "A100", "total": 40960.0, "free": 40960.0} for i in range(2)],
+                  "mem": {}, "cpu_quota": None}
+        raw_snap = w.snapshot({})
+        local_qs = [{"key": "lq1", "kind": "queue", "project": "pa", "allowed": None, "since": T,
+                     "jobs": [row("l1", 60, vram=30.0)]},
+                    {"key": "lq2", "kind": "queue", "project": "pa", "allowed": None, "since": T,
+                     "jobs": [row("l2", 60, vram=30.0)]}]
+        book = []
+        self.m.simulate(T, raw_snap, local_qs, set(), pol=pol, use={}, cuse={"pb": 0.5}, book=book)
+        self.assertEqual(len(book), 2)
+        sr = self.m.shared_room(self.m.sim_snapshot(raw_snap, None), book, T, nrun=0)
+        book_runs = [(y["project"], y["cards"], y["t0"], y["t1"], []) for y in book if not y["hold"] and y.get("project") and y.get("cards", 0.0) > 0]
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a_excl", 60, vram=10.0, excl="host")]},
+                 {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b_excl", 60, vram=10.0, excl="host")]}]
+        got, _ = self.sched(lists, {"h2": sr}, pol=pol, use={}, cuse={"pb": 0.5}, peer_runs=book_runs)
+        self.assertEqual(got, {"b_excl": (60, 120), "a_excl": (120, 180)})
+
+    def test_future_book_row_activates_at_start_and_charges_contended_span(self):
+        # 未来开跑的 book 任务（a=60m, b=120m，1 卡）在 t=0 不提前计账、不触发虚假竞争态；
+        # t=60m 开跑时唤醒时钟并进入竞争态，[60m, 120m] 累计约 0.986 卡·时进 cuse，t=120m 卡空出时先排 Bob（初始 cuse=0.5）
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((120, 40))}, pol=pol, use={}, cuse={"pb": 0.5},
+                            peer_runs=[("pa", 1.0, T + 3600, T + 7200, [])])
+        self.assertEqual(got, {"b1": (120, 180), "a1": (180, 240)})
+
     def test_unknown_duration_charges_default_30min(self):
         # 无估时行（dur=None）放行后按 DEFAULT_CHARGE_MIN（30 分钟）充电，同刻不会把 4 张空卡全扫空给同一人
         pol = self.pol(own={"pa": "alice", "pb": "bob"})
