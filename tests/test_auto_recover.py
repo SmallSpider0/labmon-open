@@ -295,7 +295,7 @@ auto_recover_cool_min = 30
         def boom(*a, **kw):
             raise P.PlatformError("卡位已满")
         msgs = FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=boom)
-        self.assertTrue(any("已熔断" in m for m in msgs))
+        self.assertTrue(any("不再重试" in m for m in msgs))
         self.assertIs(FO.auto_recover_state()["tried"]["a"]["ok"], False)
 
         # 同一次掉线（since 不变）再次 tick：绝不再查平台、绝不重试
@@ -327,7 +327,7 @@ auto_recover_cool_min = 30
         msgs1 = FO.auto_recover_tick(cfg, hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
         self.assertEqual(len(msgs1), 1)
-        self.assertIn("立即登录", msgs1[0])
+        self.assertIn("补登", msgs1[0])
 
         # 同次掉线再次 tick：去重不再刷屏
         msgs2 = FO.auto_recover_tick(cfg, hosts=[], t=now + 120)
@@ -469,9 +469,21 @@ pool = "{PRIV}"
             msgs = FO.auto_recover_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
             self.assertEqual(len(msgs), 3)
             self.assertEqual([to for _, to in sent_to], [["bb_user"]])
-            self.assertIn("请联系管理员补登并处理", sent_to[0][0][0])
-            self.assertNotIn("立即登录", sent_to[0][0][0])
-            self.assertTrue(any("立即登录" in m for m in msgs))
+            self.assertIn("联系管理员处理", sent_to[0][0][0])
+            self.assertNotIn("去首页补登", sent_to[0][0][0])
+            self.assertTrue(any("去首页补登" in m for m in msgs))
+
+    def test_probe_push_false_suppresses_host_lease_but_keeps_fleet_ops(self):
+        """#808：run_recover/run_renew 善后 _probe(push=False) 不重复推 host_lease 恢复连接，但保留 fleet_ops 故障推送。"""
+        pushed = []
+        with mock.patch.object(FO.F, "tick", side_effect=lambda **kw: (
+            kw["groups"].setdefault("host_lease", []).append("AA（a） 恢复连接：离线 5 分钟"),
+            kw["groups"].setdefault("fleet_ops", []).append("AA（a） 开保活失败：err"),
+            kw["per_user"].setdefault("aa_user", []).append("AA（a） 恢复连接：离线 5 分钟"),
+            [],
+        )[-1]), mock.patch.object(FO.F, "notify_tick", side_effect=lambda g, u: pushed.append((g, u))):
+            FO._probe("a", push=False)
+        self.assertEqual(pushed, [({"fleet_ops": ["AA（a） 开保活失败：err"]}, {})])
 
 
 if __name__ == "__main__":
