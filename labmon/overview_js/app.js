@@ -288,6 +288,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("plf" in d) return poolInput(t, "change");
   if (d.hcm === "vis" && d.id) return homeCustomAct("vis", {id: d.id, on: t.checked});
   if (d.hcm === "tl") return homeCustomAct("tl", {on: t.checked});
+  if (d.hcm === "task-list") return homeCustomAct("task-list", {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
@@ -536,6 +537,10 @@ document.addEventListener("click", e => {
       setHomeTlOpen(!homeTlOpen());
       return render(false);
     }
+    if (act === "tasklist-toggle") {
+      setHomeTaskListOpen(!homeTaskListOpen());
+      return render(false);
+    }
     if (act === "host-mode") {
       const v = ha.dataset.v === "card" ? "card" : "compact";
       if (homeHostMode() === v) return;
@@ -552,8 +557,17 @@ document.addEventListener("click", e => {
     const jumpId = hj.dataset.hjump || "";
     if (jumpId.startsWith("hmod-")) {
       const modId = jumpId.slice(5);
-      if (HOME_MOD_IDS.includes(modId) && homePrefs().hidden.includes(modId)) {
-        homeCustomAct("vis", {id: modId, on: true});
+      if (HOME_MOD_IDS.includes(modId)) {
+        const curP = homePrefs();
+        const needShow = curP.hidden.includes(modId);
+        const needTaskSub = modId === "tasks" && !curP.tlOpen && !curP.taskListOpen;
+        if (needShow || needTaskSub) {
+          const nextHidden = curP.hidden.filter(x => x !== modId);
+          saveHomePrefs(needTaskSub
+            ? {...curP, hidden: nextHidden, tlOpen: true, taskListOpen: true}
+            : {...curP, hidden: nextHidden});
+          render("keep");
+        }
       }
     }
     const target = document.getElementById(jumpId);
