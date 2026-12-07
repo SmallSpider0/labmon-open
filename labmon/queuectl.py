@@ -906,7 +906,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 if WP.norm_path(str(qj)) != norm_j:
                     continue
             nr_q, nj_q = WP.norm_path(str(qr)), WP.norm_path(str(qj))
-            fk = (xh, WP.path_key(nr_q), WP.path_key(nj_q))
+            fk = (CF.reg_key(xh, xhome), WP.path_key(nr_q), WP.path_key(nj_q))
             prev_it = found_by_key.get(fk)
             if prev_it is None or (prev_it[0] and not x_stale):
                 found_by_key[fk] = (x_stale, {

@@ -2537,6 +2537,32 @@ class SharedQueueCtlTest(unittest.TestCase):
                     {"j_run"},
                 )
 
+        # Codex P2 回归：两块不同共享盘上同路径的 host="domain" 登记必须经 CF.reg_key(xh, xhome) 保留为 2 条；
+        # 同一共享盘上同路径的 domain 重复项（含 stale）则仍合并为 1 条。
+        home_a, home_b = str(self.work_home), str(self.work_home.parent / "disk_b_home")
+        dom_snap = {
+            "hosts": list(self.snap["hosts"]),
+            "regs": [
+                {"host": "domain", "home": home_a, "stale": True,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+                {"host": "domain", "home": home_a, "stale": False,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+                {"host": "domain", "home": home_b, "stale": False,
+                 "queues": [{"root": str(self.pa_root), "jobs": "q2.txt", "project": "pa", "shared": "domain"}]},
+            ],
+        }
+        dom_calls: list[str | None] = []
+
+        def fake_dom_run(host, home, op, cfg, **kw):
+            dom_calls.append(home)
+            return {"ok": True, "items": [{"root": it["root"], "jobs": it["jobs"], "par": 1, "rows": []} for it in cfg["items"]]}
+
+        with mock.patch.object(QCTL, "_run_remote", side_effect=fake_dom_run):
+            dom_res = QCTL.ls_queues(self.amy, "pa", host=None, snap=dom_snap)
+        self.assertTrue(dom_res["ok"])
+        self.assertEqual(len(dom_res["queues"]), 2, f"跨盘 domain 不应被误合并：{dom_res['queues']}")
+        self.assertEqual(sorted(dom_calls), sorted([home_a, home_b]))
+
 
 if __name__ == "__main__":
     unittest.main()
