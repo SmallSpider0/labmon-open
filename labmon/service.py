@@ -118,7 +118,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
             for m in msgs:
                 title, content = P.split_notice(m)
                 _audit_notify(canon, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content)
-    seen, uniq = set(), []
+    by_key: dict[tuple, tuple[list[str], dict]] = {}
     for n, c in confs:
         if not c:
             continue
@@ -129,9 +129,11 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
                 _audit_notify(n, cat, result="suppressed", channel=c["push"], code="muted", reason=why, title=title, text=content)
             continue
         k = P.identity(c)
-        if k not in seen:
-            seen.add(k)
-            uniq.append((n, c))
+        if k not in by_key:
+            by_key[k] = ([n], c)
+        else:
+            by_key[k][0].append(n)
+    uniq = [(ns[0] if len(ns) == 1 else tuple(ns), c) for ns, c in by_key.values()]
     if not uniq:
         return None
     th = threading.Thread(target=_push_all, args=(uniq, msgs, cat), name="labmon-push")   # 不设 daemon：命令行进程等它推完再退出
@@ -180,29 +182,36 @@ def _audit_notify(to_user: str, category: str, *, result: str, channel: str | No
         log(f"推送审计入库失败（{category}，{to_user}）：{e}")
 
 
-def _push_all(targets: list[tuple[str, dict]], msgs: list[str], cat: str) -> None:
-    """推送线程：逐个目标（账号, 配置）逐条推，不重试；成功、静音跳过与失败均写服务日志与轻量推送审计（不带密钥，#702/#812）。"""
+def _push_all(targets: list[tuple[str | tuple[str, ...], dict]], msgs: list[str], cat: str) -> None:
+    """推送线程：逐个唯一端点（单账号或共用端点的账号元组, 配置）逐条推，不重试；
+    同一端点只发一次网络请求，但为该端点对应的每个接收账号分别写入轻量推送审计（成功、静音跳过与失败均留痕，不带密钥，#702/#812）。"""
     cat = P.require_cat(cat)
-    for name, conf in targets:
+    for names_raw, conf in targets:
+        names = (names_raw,) if isinstance(names_raw, str) else tuple(names_raw)
+        who_say = "/".join(names)
         ch = conf.get("push")
         for m in msgs:
             title, content = P.split_notice(m)
-            what = f"{P.KINDS[ch]}，{cat}，{name}"
+            what = f"{P.KINDS[ch]}，{cat}，{who_say}"
             if not P.enabled(conf, cat):
                 why = f"已关闭「{P.CAT_LABELS[cat]}」推送类别"
                 log(f"推送静音跳过（{what}）：{m[:40]}")
-                _audit_notify(name, cat, result="suppressed", channel=ch, code="muted", reason=why, title=title, text=content)
+                for nm in names:
+                    _audit_notify(nm, cat, result="suppressed", channel=ch, code="muted", reason=why, title=title, text=content)
                 continue
             try:
                 P.one(conf, content, title=title)
             except P.ERRORS as e:
                 error = P.personal_error(e) if conf.get("personal") else P.err(e)
                 log(f"推送失败（{what}）：{error}；消息：{m[:80]}")
-                _audit_notify(name, cat, result="failed", channel=ch, code="send_failed",
-                              error=P.personal_error(e), title=title, text=content)
+                perr = P.personal_error(e)
+                for nm in names:
+                    _audit_notify(nm, cat, result="failed", channel=ch, code="send_failed",
+                                  error=perr, title=title, text=content)
             else:
                 log(f"推送了（{what}）：{m[:40]}")
-                _audit_notify(name, cat, result="sent", channel=ch, code="ok", title=title, text=content)
+                for nm in names:
+                    _audit_notify(nm, cat, result="sent", channel=ch, code="ok", title=title, text=content)
 
 
 # 每人自己的推送（#167、#405）：「我的账号」里填，存在 ~/.config/labmon/notify.d/<账号>.toml（600，不进仓库与备份）

@@ -325,6 +325,7 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
     suffix = f"：{head}" if head else (f"：{clean_reason or clean_error}" if (clean_reason or clean_error) else "")
     log_events([{
         "kind": "notify",
+        "nid": uuid.uuid4().hex[:12],
         "category": cat,
         "channel": ch,
         "result": result,
@@ -425,6 +426,7 @@ def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: boo
         suffix = f"：{clean_reason or clean_error}" if not sent and (clean_reason or clean_error) else (f"：{clean_title}" if clean_title else "")
         log_events([{
             "kind": "session_notify",
+            "nid": uuid.uuid4().hex[:12],
             "category": "session_action",
             "channel": ch,
             "result": res,

@@ -460,6 +460,24 @@ module.exports = function register(ctx) {
     has(uout, 'data-lg="ncat"', "普通用户保留推送类别筛选");
     has(uout, 'data-lg="nres"', "普通用户保留状态筛选");
     has(uout, "实验会话请求操作", "普通用户见类别徽标");
+    // 回归（#812 Codex P2）：同秒、同标题、不同正文的两条推送（无论带 nid 还是历史无 nid）rowKey 必须互异且不因 logLoad 去重丢失
+    const sameSec = [
+      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 A 失败"},
+      {t: NOW - 15, kind: "notify", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "任务 B 磁盘不足"},
+      {t: NOW - 15, kind: "notify", nid: "n1", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
+      {t: NOW - 15, kind: "notify", nid: "n2", category: "project_alert", channel: "ntfy", result: "sent", sent: true, code: "ok",
+       to: "amy", title: "实验项目", msg: "项目异常与告警推送已发送（amy）：实验项目", detail: "完全同文第 1 条"},
+    ];
+    const dedupCtx = ovCtx(clone(OV), sameSec);
+    run(dedupCtx, 'ME = {name: "amy", admin: false, write: true, ops: false, own: ["proj-a"], hosts: ["srv-a"], entry: "lan"}');
+    const keys = sameSec.map((_, i) => run(dedupCtx, `rowKey(${JSON.stringify(sameSec[i])})`));
+    ok(new Set(keys).size === 4, "同秒同标题不同正文或不同 nid 的 4 条推送必须生成 4 个唯一 rowKey：" + JSON.stringify(keys));
+    const dout = page(dedupCtx, "#/log?cat=notify");
+    has(dout, "任务 A 失败", "同秒同标题第 1 条保留");
+    has(dout, "任务 B 磁盘不足", "同秒同标题第 2 条保留");
   });
   t("overview", "刷新不冲掉输入：焦点在输入框或正文里选着字时定时刷新只记 PENDING", () => {
     O.location.hash = "#/"; run(O, "render(true)");

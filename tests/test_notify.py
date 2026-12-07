@@ -1649,6 +1649,41 @@ class NotifyAuditAndTagGuardTest(NotifyBase):
         self.assertNotIn("accounts", v_amy)
         self.assertIn(("notify", "推送"), v_amy["event_cats"])
 
+    def test_shared_endpoint_dedup_audits_all_recipients_and_distinct_nid(self):
+        """回归（#812 Codex P2）：多账号共用推送端点时网络只发 1 次但每个账号均留审计；同秒同标题不同正文生成独立 nid。"""
+        import urllib.error
+        S.set_user_push("amy", {"push": "ntfy", "ntfy": {"topic": "shared-team-topic"}})
+        S.set_user_push("bob", {"push": "ntfy", "ntfy": {"topic": "shared-team-topic"}})
+        # 1. 成功发送：网络只发 1 次，amy 与 bob 均留 sent 审计
+        S.notify(["项目告警：任务 A 失败", "项目告警：任务 B 磁盘不足"], to=["amy", "bob"], cat="project_alert").join(5)
+        self.assertEqual(len(self.reqs), 2)  # 2 条消息 × 1 次共用端点
+        amy_sent = self.RC.records(cat="notify", to="amy", nres="sent")
+        bob_sent = self.RC.records(cat="notify", to="bob", nres="sent")
+        self.assertEqual(len(amy_sent), 2)
+        self.assertEqual(len(bob_sent), 2)
+        self.assertEqual({r["detail"] for r in amy_sent}, {"任务 A 失败", "任务 B 磁盘不足"})
+        self.assertEqual({r["detail"] for r in bob_sent}, {"任务 A 失败", "任务 B 磁盘不足"})
+        # 同秒同标题不同正文必须有互异的 nid
+        self.assertEqual(len({r["nid"] for r in amy_sent}), 2)
+        self.assertEqual(len({r["nid"] for r in bob_sent}), 2)
+        # 2. 失败发送：网络只发 1 次，amy 与 bob 均留 failed 审计
+        self.reqs.clear()
+        def fail_http(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 503, "err", {}, None)
+        self.resp = fail_http
+        S.notify(["节点异常：连接断开"], to=["amy", "bob"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="amy", nres="failed")), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="failed")), 1)
+        # 3. amy 静音 host_lease、bob 未静音：amy 记 suppressed/muted，bob 照发并记 sent
+        self.reqs.clear()
+        self.resp = lambda req, timeout: _Resp()
+        S.set_user_push("amy", {"mute": ["host_lease"]})
+        S.notify(["节点恢复：已重新上线"], to=["amy", "bob"], cat="host_lease").join(5)
+        self.assertEqual(len(self.reqs), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="amy", nres="suppressed")), 1)
+        self.assertEqual(len(self.RC.records(cat="notify", to="bob", nres="sent")), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
