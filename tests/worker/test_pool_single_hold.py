@@ -540,6 +540,130 @@ class PoolSingleHoldTest(unittest.TestCase):
         self.assertFalse((st2.get("room") or {}).get("holds"))
         self.assertEqual(ka_calls, [False])
 
+    def test_missing_local_needs_and_row_blockers_excluded_from_hold_candidates(self):
+        # Codex P2 回归：空闲主机 h1 缺失某行 needs= 且无法补齐的本地文件（真实 tick 状态 shared_lists[].take=true 但 waiting[].miss=true），
+        # 在跑任务的主机 h2 具备该文件时，必须将 h1 排除出该行预约候选，由 h2 自己预约排空而不把 no_hold 挂给 h1；同清单另一行无缺失时仍可选 h1
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        w1, _ = self._setup_pool_worker("h1", pool_hosts, ngpus=1)
+        w2, _ = self._setup_pool_worker("h2", pool_hosts, ngpus=1)
+        need_path = str(self.d / "only_on_h2.bin")
+        q = self._add_shared_queue("q_needs", "pa", [
+            "# labmon: par=2",
+            f"need_ex|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20 needs={need_path}",
+            "plain_ex|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20",
+        ])
+        self._add_shared_queue("q_bg", "pb", ["long_other|sleep 10   # gpus=1 vram=10 est_min=40"])
+
+        # h1 空闲但缺 need_path；h2 正在跑 20 分钟任务，且具备 need_path
+        self._put_running(w2, "bg2", "pb", ["GPU-h2-0"], t0=now - 600, est_min=30.0)
+        for w in (w1, w2):
+            w.sample = lambda qs: None
+            w.alive_job = lambda j: True
+            w.gpu_now = lambda: []
+            w.keepalive = lambda need: None
+
+        # 先让 h1 跑真实 tick（need_path 不存在），核验真实状态：shared_lists[].take=True 且 waiting[].miss=True
+        # 只让 need_ex 留在清单（用独立单行清单测完整 tick 排空行为）
+        q1 = self._add_shared_queue("q_need1", "pa", [f"need_only|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20 needs={need_path}"])
+        with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h1-0", 81920.0)]):
+            w1.peer_t = 0
+            w1.tick([q1], False)
+        st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        sl1 = next(s for s in st1.get("shared_lists") or () if s["root"] == q1["root"])
+        self.assertTrue(sl1["take"])
+        w_need1 = next(w for w in st1.get("waiting") or () if w.get("name") == "need_only")
+        self.assertTrue(w_need1["miss"])
+        list_pk1 = self.m.path_key(self.m.list_path(q1["root"], q1["jobs"]))
+        self.assertFalse(self.m.host_can_hold(st1, "p1", "pa", list_pk1, "need_only"))
+        # 同清单另一行未报 miss 时，host_can_hold 不误伤它
+        self.assertTrue(self.m.host_can_hold(st1, "p1", "pa", list_pk1, "other_row"))
+
+        # 切到 h2 视角：模拟 h2 本地有 need_path，跑真实 tick 读 h1 的真实 status.json
+        Path(need_path).write_bytes(b"ok")
+        launched_h2 = []
+        orig_launch = w2.launch
+        w2.launch = lambda r, cs: launched_h2.append(r["name"]) and None
+        try:
+            with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h2-0", 70000.0)]):
+                w2.peer_t = 0
+                w2.tick([q1, self._add_shared_queue("q_long2", "pb", ["long_other2|sleep 10   # gpus=1 vram=10 est_min=40"])], False)
+        finally:
+            w2.launch = orig_launch
+        st2 = json.loads(Path(w2.p.status).read_text(encoding="utf-8"))
+        # h2 必须排除缺文件的 h1，自己为 need_only 建立整机排空预约（excl_hold + pool_holds），并拦截长任务抢卡
+        self.assertIn([list_pk1, "need_only"], st2.get("pool_holds") or [])
+        self.assertTrue(any(v.get("cards") == ["*"] for v in ((st2.get("room") or {}).get("holds") or {}).values()))
+        self.assertNotIn("long_other2", launched_h2)
+
+        # 同类行级阻塞核验（held / dep / 清单级 name=None 阻塞均排除；普通资源等待不排除）
+        pk_q = self.m.path_key(self.m.list_path(q["root"], q["jobs"]))
+        base_st = dict(st1, shared_lists=[{"root": q["root"], "jobs": q["jobs"], "project": "pa", "pool": "p1", "take": True, "empty": False}], waiting=[])
+        self.assertTrue(self.m.host_can_hold(base_st, "p1", "pa", pk_q, "plain_ex"))
+        for bad_w in (
+            {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "miss": True},
+            {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "held": "deadline"},
+            {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "dep": "wait"},
+            {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "elsewhere": ["h9", "plain_ex"]},
+            {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": None, "why": "已暂停"},
+        ):
+            self.assertFalse(self.m.host_can_hold(dict(base_st, waiting=[bad_w]), "p1", "pa", pk_q, "plain_ex"), bad_w)
+        ok_w = {"kind": "queue", "root": q["root"], "queue": q["jobs"], "name": "plain_ex", "miss": False, "held": None, "dep": None}
+        self.assertTrue(self.m.host_can_hold(dict(base_st, waiting=[ok_w]), "p1", "pa", pk_q, "plain_ex"))
+
+    def test_host_ready_wait_unknown_preserves_known_cutoff_for_host_and_gpu(self):
+        # Codex P2 回归：未知时长分支必须保留已知在跑任务的最早腾空时间与截止约束（cut），
+        # 防止加入未知任务反而让已赶不上截止的主机从 None 变成 (1, 1) 抢走预约权（覆盖 exclusive=host 与多卡通用分支）
+        now = self.hosts.now()
+
+        def make_snap(jobs, *, ngpus=2, cut=None):
+            room = self._make_peer_room(now, ngpus=ngpus, jobs=jobs, cut=cut)
+            st = fake_status(
+                t=now, shared_room=room,
+                info={"os": "linux", "gpus": [{"i": i, "uuid": f"GPU-x-{i}", "total": 81920.0, "free": 81920.0, "name": "A100"} for i in range(ngpus)]},
+                room={"other_cpu": None}, gpu_procs=[], external=[],
+            )
+            return self.m.room_run_snap(st, now)
+
+        def make_req(*, ngpu=1, vram=10.0, excl=None, dur=10.0, cut_m=10.0):
+            return {
+                "key": "req1", "project": "pa", "name": "req1", "ngpu": ngpu, "vram": vram, "ram": 4.0, "cpus": 2,
+                "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值",
+                "excl": excl, "tag": None, "hold": False, "dur": dur, "cut": cut_m, "allowed": None, "cards": float(ngpu),
+            }
+
+        # 1. exclusive=host：请求跑 10m、主机 30m 后截止；在跑 1 个 60m 已知任务 → None；再加 1 个未知任务仍必须是 None
+        x_host = make_req(ngpu=1, excl="host", dur=10.0, cut_m=10.0)
+        j_60m = [now - 600, now + 3600, "known_60m", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        j_15m = [now - 600, now + 900, "known_15m", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        j_unk = [now - 600, None, "unk_job", [1], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        j_unk2 = [now - 600, None, "unk_job2", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        cut_30m = (now + 1800, False)
+
+        self.assertIsNone(self.m.host_ready_wait(make_snap([j_60m], cut=cut_30m), x_host, now))
+        self.assertIsNone(self.m.host_ready_wait(make_snap([j_60m, j_unk], cut=cut_30m), x_host, now))
+        # 已知任务 15m + 请求 10m <= 30m 截止 → 可进未知档 (1, 1)
+        self.assertEqual(self.m.host_ready_wait(make_snap([j_15m, j_unk], cut=cut_30m), x_host, now), (1, 1))
+        # 配合 pool_hold_pick：h1（30m 截止 + 60m 已知 + 1 未知）淘汰，选出无截止但有 2 个未知任务的 h2
+        w_h1 = self.m.host_ready_wait(make_snap([j_60m, j_unk], cut=cut_30m), x_host, now)
+        w_h2 = self.m.host_ready_wait(make_snap([j_unk, j_unk2], cut=None), x_host, now)
+        cands = {h: w for h, w in (("h1", w_h1), ("h2", w_h2)) if w is not None}
+        self.assertEqual(self.m.pool_hold_pick(cands), "h2")
+
+        # 2. 同模式通用多卡分支（exclusive=gpu 与非独占 2 卡大任务）：
+        #    2 卡机 30m 截止，卡 0 跑 60m 已知，卡 1 跑未知：
+        #    - 要 2 张卡（必须等卡 0 的 60m 任务，已过截止）→ None
+        #    - 要 1 张卡（只要卡 1 的未知任务先结束即可放卡 1，赶得上截止）→ (1, 1)
+        S_mix = make_snap([j_60m, j_unk], ngpus=2, cut=cut_30m)
+        self.assertIsNone(self.m.host_ready_wait(S_mix, make_req(ngpu=2, excl="gpu", dur=10.0, cut_m=10.0), now))
+        self.assertIsNone(self.m.host_ready_wait(S_mix, make_req(ngpu=2, vram=75.0, excl=None, dur=10.0, cut_m=10.0), now))
+        self.assertEqual(self.m.host_ready_wait(S_mix, make_req(ngpu=1, excl="gpu", dur=10.0, cut_m=10.0), now), (1, 1))
+        self.assertEqual(self.m.host_ready_wait(S_mix, make_req(ngpu=1, vram=75.0, excl=None, dur=10.0, cut_m=10.0), now), (1, 1))
+
+        # 3. 已知任务超过 24h 推演视界 + 未知任务 → None
+        j_25h = [now - 600, now + self.m.FORECAST_S + 3600, "known_25h", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
+        self.assertIsNone(self.m.host_ready_wait(make_snap([j_25h, j_unk], cut=None), x_host, now))
+
 
 if __name__ == "__main__":
     unittest.main()

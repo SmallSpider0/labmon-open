@@ -1907,7 +1907,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             pid, proj = q["shared"], q["project"]
             pk_pair = _P.pool_hold_key(q, r["name"])
             list_pk = pk_pair[0] if pk_pair else None
-            peers_ok = [h for h, st in sorted((self.peer_st or {}).items()) if _FC.host_can_hold(st, pid, proj, list_pk)]
+            peers_ok = [h for h, st in sorted((self.peer_st or {}).items()) if _FC.host_can_hold(st, pid, proj, list_pk, r["name"])]
             if not peers_ok:
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)
