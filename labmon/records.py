@@ -13,7 +13,6 @@ import threading
 import time
 import uuid
 
-from . import push as P
 from . import store as DB
 from .state import (
     append_row,
@@ -310,6 +309,7 @@ def log_notify(to_user: str, category: str, *, result: str, channel: str | None 
                now: float | None = None) -> None:
     """系统推送与测试推送统一轻量审计入库（唯一实现，#812，30 天保留）：
     强校验 category 合法性，绝不接受或落盘任何推送密钥、加密密码或访问令牌。"""
+    from . import push as P  # 延迟导入：tools/issue_watch.py 在 Python 3.8 下顶层导入 records，push 依赖 3.11+ tomllib
     cat = P.require_cat(category, allow_extra=True)
     if result not in NOTIFY_RESULTS:
         raise ValueError(f"推送结果只能是 {'、'.join(sorted(NOTIFY_RESULTS))}：{result!r}")
@@ -411,6 +411,7 @@ def commit_session_notify(project: str, by_user: str, to_user: str, *, sent: boo
                           token: str | None = None, now: float | None = None) -> None:
     """原子释放预占位并写入 session_notify 审计记录（30 天保留；强绑定 session_action，不含任何推送密钥）。"""
     with _NOTIFY_LOCK:
+        from . import push as P  # 延迟导入：保持 records.py 顶层兼容 Python 3.8（tools/issue_watch.py）
         if token:
             _NOTIFY_INFLIGHT.pop(token, None)
         t = time.time() if now is None else now
@@ -714,6 +715,7 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         det = "" if e.get("kind") in RAW_DETAIL_KINDS else (e.get("detail") or "")
         n_extra = ""
         if e.get("kind") in NOTIFY_KINDS:
+            from . import push as P  # 延迟导入：保持 records.py 顶层兼容 Python 3.8
             nc = notify_category(e)
             n_extra = f" {e.get('to') or ''} {nc} {P.CAT_LABELS.get(nc, '')} {e.get('channel') or ''} {e.get('reason') or ''} {e.get('error') or ''}"
         return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}{n_extra}".lower()
