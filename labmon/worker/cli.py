@@ -560,7 +560,8 @@ def main(argv=None):
             if a.expect_project and not old and os.path.lexists(f):
                 print("登记文件名已被占用：请找管理员", file=sys.stderr)
                 return 2
-            reg = {"root": root, "jobs": a.args[1], "added": _C.now_str(), "project": a.project}
+            now_t = _C.time.time()
+            reg = {"root": root, "jobs": a.args[1], "added": _P.fmt_tz_time(now_t), "added_t": int(now_t), "project": a.project}
             if a.gpus:
                 reg["gpus"] = [int(x) for x in a.gpus.split(",")]
             if a.stop:

@@ -3,6 +3,7 @@
 随 labmon/worker/ 一起单连接打包发到服务器，看板侧直接 `from .worker.pure import ...` 复用，
 消除“worker 不 import 本包，各一份、口径相同”的重复实现。
 """
+import datetime
 import hashlib
 import heapq
 import json
@@ -1734,5 +1735,82 @@ def aggregate_phases(phases):
     if "postprocess" in items:
         return "postprocess"
     return items[0]
+
+
+# ---------- 跨时区时间戳解析与格式化（#843，唯一实现，Python 3.8 纯标准库） ----------
+TZ_SUFFIX_RE = re.compile(r"^(?:([Zz])|([+-])(\d\d):?(\d\d))$")
+ISO_TIME_RE = re.compile(
+    r"^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::(\d\d))?(?:\.(\d+))?([Zz]|[+-]\d\d:?\d\d)?$"
+)
+
+
+def parse_tz_offset(tz_str):
+    """解析 ISO 8601 时区偏移后缀（Z / z / ±HH:MM / ±HHMM）为带符号秒数；不合法返回 None。"""
+    if not isinstance(tz_str, str):
+        return None
+    m = TZ_SUFFIX_RE.match(tz_str.strip())
+    if not m:
+        return None
+    if m.group(1):
+        return 0
+    hh, mm = int(m.group(3)), int(m.group(4))
+    if hh > 23 or mm > 59:
+        return None
+    sec = hh * 3600 + mm * 60
+    return -sec if m.group(2) == "-" else sec
+
+
+def local_tz_offset(t=None):
+    """本机在时刻 t（缺省当前）的 UTC 偏移秒数（带符号，如 UTC+8 为 28800、UTC-5 为 -18000；正确处理夏令时）。"""
+    ts = time.time() if t is None else float(t)
+    dt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).astimezone()
+    off = dt.utcoffset()
+    return int(round(off.total_seconds())) if off is not None else 0
+
+
+def fmt_tz_time(t=None):
+    """时刻（epoch 秒，缺省当前）→ 带明确时区偏移的文字 `YYYY-MM-DD HH:MM:SS±HH:MM`（UTC 写 +00:00，兼容 Python 3.8）。
+    日期与时刻用空格分隔以保持 current 文件既有空白分列位置（p[0..5]）不变。"""
+    ts = time.time() if t is None else float(t)
+    dt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).astimezone()
+    off = dt.utcoffset()
+    sec = int(round(off.total_seconds())) if off is not None else 0
+    sign = "+" if sec >= 0 else "-"
+    sec = abs(sec)
+    hh, rem = divmod(sec, 3600)
+    mm = rem // 60
+    return "%s%s%02d:%02d" % (dt.strftime("%Y-%m-%d %H:%M:%S"), sign, hh, mm)
+
+
+def parse_iso_time(s, tz_offset=None):
+    """解析完整日期时刻 `YYYY-MM-DD[ T]HH:MM[:SS][.ffffff][Z|±HH:MM|±HHMM]` 为 epoch 秒；认不出或偏移非法返回 None。
+    显式带时区偏移时严格按该偏移换算（忽略本机与 tz_offset）；无偏移时优先按 tz_offset（秒）换算，否则回退本机时区。"""
+    if not s:
+        return None
+    m = ISO_TIME_RE.match(str(s).strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss, frac, tz_raw = m.groups()
+    us = int(frac[:6].ljust(6, "0")) if frac else 0
+    tz = None
+    if tz_raw is not None:
+        off_s = parse_tz_offset(tz_raw)
+        if off_s is None:
+            return None
+        tz = datetime.timezone(datetime.timedelta(seconds=off_s))
+    elif tz_offset is not None:
+        if isinstance(tz_offset, bool):
+            return None
+        try:
+            off_s = int(round(float(tz_offset)))
+        except (TypeError, ValueError):
+            return None
+        if abs(off_s) >= 86400:
+            return None
+        tz = datetime.timezone(datetime.timedelta(seconds=off_s))
+    try:
+        return datetime.datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0), us, tzinfo=tz).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 

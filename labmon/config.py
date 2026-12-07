@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import datetime
 import difflib
 try:
     import fcntl
@@ -27,7 +28,7 @@ from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import file_sig, state_root, write_atomic
-from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_tz_offset, path_parts, pool_host_id, pool_id_of  # noqa: F401 — 与 worker 共用唯一实现
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
 PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
@@ -63,15 +64,32 @@ def fmt_dur(s: float) -> str:
     return f"{round(s)} 秒" if s < 60 else f"{round(s / 60)} 分钟" if s < 5400 else f"{s / 3600:.1f} 小时" if s < 48 * 3600 else f"{s / 86400:.1f} 天"
 
 
-_TIME_RE = re.compile(r"(?:(\d{4})-)?(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d))?)?")
+_TIME_RE = re.compile(r"(?:(\d{4})-)?(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d)(?::(\d\d))?(?:\.(\d+))?([Zz]|[+-]\d\d:?\d\d)?)?")
 _DAY_RE = re.compile(r"(今天|明天|后天)?\s*(\d{1,2}):(\d\d)")
 _DAYS = {None: 0, "今天": 0, "明天": 1, "后天": 2}
 NEXT_YEAR_S = 182 * 86400        # 不带年份的到期早于现在超过这么久才算明年（12 月底写 01-05）；近半年内的当作写错，由调用方报“已经过去”
 
 
-def parse_time(s, t: float | None = None, future: bool = False, rel: bool = False) -> float | None:
-    """文字 → 时刻（epoch 秒，本机时区），认不出返回 None。认 YYYY-MM-DD[ HH:MM[:SS]] 与不带年份的 MM-DD[ HH:MM]
-    （日期与时刻之间写 T 也行；TOML 原生日期时间 str() 出来的也认，后面多出的时区不看）；只写日期的取当天结束（23:59:59）。
+def _tz_from_offset(tz_offset: int | float | None) -> tuple[bool, datetime.timezone | None]:
+    """将可选秒级 UTC 偏移转为 timezone 对象；无效偏移返回 (False, None)。"""
+    if tz_offset is None:
+        return True, None
+    if isinstance(tz_offset, bool):
+        return False, None
+    try:
+        off_s = int(round(float(tz_offset)))
+    except (TypeError, ValueError):
+        return False, None
+    if abs(off_s) >= 86400:
+        return False, None
+    return True, datetime.timezone(datetime.timedelta(seconds=off_s))
+
+
+def parse_time(s, t: float | None = None, future: bool = False, rel: bool = False, tz_offset: int | float | None = None) -> float | None:
+    """文字 → 时刻（epoch 秒），认不出返回 None。认 YYYY-MM-DD[ HH:MM[:SS][.ffffff][Z|±HH:MM|±HHMM]] 与不带年份的 MM-DD[ HH:MM[:SS][Z|±HH:MM|±HHMM]]
+    （日期与时刻之间写 T 也行；TOML 原生日期时间 str() 出来的也认）；只写日期的取当天结束（23:59:59）。
+    时区语义（#843）：字符串显式带时区偏移（Z / z / ±HH:MM / ±HHMM）时严格按该偏移换算并忽略本机与 tz_offset；
+    无偏移时若给了 tz_offset（秒）按它换算，否则回退本机时区。非法偏移或日期返回 None。
     rel：也认按 t 那天算的「今天 / 明天 / 后天 HH:MM」与只写「HH:MM」（今天）。只有命令行（__main__.parse_until、host return --at）传，
     读主机清单、记录等落盘文字时不认：那样的原文每天读出来都不一样（约定永远到不了），照旧报“认不出”。
     不带年份的按 t（缺省现在）定年份：记录（缺省）不晚于 t 一天，再晚就算去年；future（命令行写的到期）早于 t 半年以上（NEXT_YEAR_S）才算明年，
@@ -83,16 +101,40 @@ def parse_time(s, t: float | None = None, future: bool = False, rel: bool = Fals
         hh, mm = int(m[2]), int(m[3])
         if hh > 23 or mm > 59:
             return None
+        ok_tz, tz = _tz_from_offset(tz_offset)
+        if not ok_tz:
+            return None
+        if tz is not None:
+            day = datetime.datetime.fromtimestamp(t, tz).date() + datetime.timedelta(days=_DAYS[m[1]])
+            return datetime.datetime(day.year, day.month, day.day, hh, mm, 0, tzinfo=tz).timestamp()
         lt = time.localtime(t)
         return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + _DAYS[m[1]], hh, mm, 0, 0, 0, -1))
-    m = _TIME_RE.match(s)
+    m = _TIME_RE.fullmatch(s)
     if not m:
         return None
-    y, mo, d, hh, mm, ss = m.groups()
+    y, mo, d, hh, mm, ss, frac, tz_raw = m.groups()
+    us = int(frac[:6].ljust(6, "0")) if frac else 0
+    if tz_raw is not None:
+        off_s = parse_tz_offset(tz_raw)
+        if off_s is None:
+            return None
+        tz: datetime.timezone | None = datetime.timezone(datetime.timedelta(seconds=off_s))
+    else:
+        ok_tz, tz = _tz_from_offset(tz_offset)
+        if not ok_tz:
+            return None
     clock = (int(hh), int(mm), int(ss or 0)) if hh else (23, 59, 59)
-    at = lambda yr: time.mktime((yr, int(mo), int(d)) + clock + (0, 0, -1))   # noqa: E731
-    year = int(y) if y else time.localtime(t).tm_year
+
+    def at(yr: int) -> float | None:
+        try:
+            return datetime.datetime(yr, int(mo), int(d), clock[0], clock[1], clock[2], us, tzinfo=tz).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    year = int(y) if y else (datetime.datetime.fromtimestamp(t, tz).year if tz is not None else time.localtime(t).tm_year)
     v = at(year)
+    if v is None:
+        return None
     if not y and future and v < t - NEXT_YEAR_S:
         v = at(year + 1)
     elif not y and not future and v > t + 86400:
