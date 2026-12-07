@@ -180,27 +180,23 @@ module.exports = function register(ctx) {
     has(mLanWin, '-PublicUrl &quot;https://pub.example&quot;');
     has(mLanWin, '-CaFile &quot;~\\Downloads\\labmon-ca.crt&quot;');
     ok(!mLanWin.includes("labmon-install.sh"), "内网 Windows 模式同样不应展示 labmon-install.sh");
-    // 公网入口带 board_urls（HTTP 内网地址）时内网排 --url 在前、公网排 --public-url 在后，且不展示 CA
-    const pubDual = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public", has_ca: false, board_urls: {lan: "http://192.0.2.10:8765", public: "http://127.0.0.1:8765/pfx"}}, "#/", {path: "/pfx/"});
-    run(pubDual, "ACC.at.me = 1");
-    const mPubDual = page(pubDual, "#/me");
+    // 复用 lanU 沙盒测内网 has_ca === false（不新建 vm 上下文，控时）
+    run(lanU, 'ME = {...ME, has_ca: false}; ACC.me = ME; ACC.cliOs = "unix"');
+    ok(!page(lanU, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
+    // 复用 U 沙盒（公网 /pfx/）测双入口 board_urls：HTTP 内网不展示 CA，HTTPS 内网 + has_ca 前置展示 CA 与 --ca-file / -CaFile
+    run(U, 'ME = {...ME, entry: "public", has_ca: false, board_urls: {lan: "http://192.0.2.10:8765", public: "http://127.0.0.1:8765/pfx"}}; ACC.me = ME; ACC.cliOs = "unix"');
+    const mPubDual = page(U, "#/me");
     has(mPubDual, '--url &quot;http://192.0.2.10:8765&quot; --public-url &quot;http://127.0.0.1:8765/pfx&quot;');
     ok(!mPubDual.includes("api/client/ca.crt"), "内网为 HTTP 且未配 CA 时不应展示 ca.crt 下载");
-    // 公网入口带 board_urls（内网自签 HTTPS）且 has_ca: true 时，同样前置展示 ca.crt 并自动带 --ca-file / -CaFile
-    const pubDualHttpsCa = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "public", has_ca: true, board_urls: {lan: "https://192.0.2.10:8443", public: "http://127.0.0.1:8765/pfx"}}, "#/", {path: "/pfx/"});
-    run(pubDualHttpsCa, "ACC.at.me = 1");
-    const mPubHttps = page(pubDualHttpsCa, "#/me");
+    run(U, 'ME = {...ME, entry: "public", has_ca: true, board_urls: {lan: "https://192.0.2.10:8443", public: "http://127.0.0.1:8765/pfx"}}; ACC.me = ME; ACC.cliOs = "unix"');
+    const mPubHttps = page(U, "#/me");
     has(mPubHttps, 'href="api/client/ca.crt"');
     ok(mPubHttps.indexOf('href="api/client/ca.crt"') < mPubHttps.indexOf("无 GitHub / 离线环境备用"), "公网双入口含内网自签 HTTPS 时同样应前置 CA 下载按钮");
     has(mPubHttps, '--url &quot;https://192.0.2.10:8443&quot; --public-url &quot;http://127.0.0.1:8765/pfx&quot; --ca-file &quot;~/Downloads/labmon-ca.crt&quot;');
-    run(pubDualHttpsCa, 'accAct("cli-os", {os: "win"})');
-    const mPubHttpsWin = page(pubDualHttpsCa, "#/me");
+    run(U, 'accAct("cli-os", {os: "win"})');
+    const mPubHttpsWin = page(U, "#/me");
     has(mPubHttpsWin, '-Url &quot;https://192.0.2.10:8443&quot; -PublicUrl &quot;http://127.0.0.1:8765/pfx&quot; -CaFile &quot;~\\Downloads\\labmon-ca.crt&quot;');
-    has(run(pubDualHttpsCa, 'aiOnboardPrompt("https://board.example/pfx/", "public", {hasCa: true, peerBase: "https://192.0.2.10:8443"})'), "本地 CA 公钥证书");
-    // 内网入口但 has_ca === false 时不展示 ca.crt 下载链接
-    const lanNoCa = accCtx({...OVU, hosts: [], projects: []}, {...OWNER_ME, own: [], hosts: [], tokens: [], entry: "lan", has_ca: false});
-    run(lanNoCa, "ACC.at.me = 1");
-    ok(!page(lanNoCa, "#/me").includes("api/client/ca.crt"), "服务端未配置 CA 时不应展示 ca.crt 下载链接");
+    has(run(U, 'aiOnboardPrompt("https://board.example/pfx/", "public", {hasCa: true, peerBase: "https://192.0.2.10:8443"})'), "本地 CA 公钥证书");
     has(m, "复制给 AI 的上手指令");
     has(m, "account-ai-preview");
     const prompt = run(U, 'aiOnboardPrompt("https://board.example/pfx/", "public")');
