@@ -776,9 +776,52 @@ class BacklogFairShareTest(UnitBase):
         pol = self.pol(own={"pa": "alice", "pb": "bob"})
         lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
                  {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
-        got, _ = self.sched(lists, {"h1": view((60, 40))}, pol=pol, use={"pa": 2.0}, cuse={},
+        got, _ = self.sched(lists, {"h1": view((60, 40))}, pol=pol, use={}, cuse={},
                             peer_runs=[("pa", 1.0, T, T + 7200, [])], ends={("pb", "pre"): T + 3600})
         self.assertEqual(got, {"b1": (60, 120), "a1": (120, 180)})
+
+    def test_peer_runs_recomputed_along_clock_not_pre_decayed(self):
+        # Codex P2 回归：同人 pa、pb 两项目，hl=24h，pa 在 t=0..240m 有在跑 1 卡任务（peer_runs），pb 历史用量 4.1；
+        # 卡在 240 分钟后空出：此时 pa 经 usage 精确积分约为 3.778、pb 历史衰减后约为 3.653，应先排 pb 而非把 pa 未来段提前衰减
+        pol = self.pol(own={"pa": "alice", "pb": "alice"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((240, 40))}, pol=pol, use={"pb": 4.1}, cuse={},
+                            peer_runs=[("pa", 1.0, T, T + 14400, [])])
+        self.assertEqual(got, {"b1": (240, 300), "a1": (300, 360)})
+
+    def test_peer_wait_preserved_in_prev_contended(self):
+        # Codex P2 回归：t=0 时初始竞争仅由 peer_wait 中的 Bob 项目 pc 触发、且 pa 积压已就绪；
+        # t=0..60m 竞争期 Alice 在跑的 pa 1 卡任务应累计约 0.986 卡·时进 cuse，t=60m 时 Bob（初始 cuse=0.5）应先跑
+        pol = self.pol(own={"pa": "alice", "pb": "bob", "pc": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b1", 60, vram=30.0, deps=["pre"])]}]
+        got, _ = self.sched(lists, {"h1": view((60, 40))}, pol=pol, use={}, cuse={"pb": 0.5},
+                            peer_runs=[("pa", 1.0, T, T + 3600, [])], peer_wait={"pc"}, ends={("pb", "pre"): T + 3600})
+        self.assertEqual(got, {"b1": (60, 120), "a1": (120, 180)})
+
+    def test_card_share_computed_by_selected_consumer_hardware(self):
+        # Codex P2 回归：推演机按自身 40 GiB 卡算 r["cards"]=0.75，但实际选中消费者为 80 GiB 卡（2 张槽位可同卡并行）：
+        # 消费者真放行按 30/80 = 0.375 卡计费；Alice 两行（每行 30G、60m）与 Bob 一行（初始 cuse=0.5）竞争时，
+        # 第 1 行后 Alice 为 0.375 < Bob 0.5，故 Alice 两行均在 t=0 开跑，Bob 等到 60 分钟后
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        a1 = dict(row("a1", 60, vram=30.0), cards=0.75)
+        a2 = dict(row("a2", 60, vram=30.0), cards=0.75)
+        b1 = dict(row("b1", 60, vram=30.0), cards=0.75)
+        lists = [{"key": "qa", "project": "pa", "par": 2, "since": T, "jobs": [a1, a2]},
+                 {"key": "qb", "project": "pb", "par": 1, "since": T + 1, "jobs": [b1]}]
+        got, _ = self.sched(lists, {"h80": view((0, 80))}, pol=pol, use={}, cuse={"pb": 0.5})
+        self.assertEqual(got, {"a1": (0, 60), "a2": (0, 60), "b1": (60, 120)})
+        # 整机独占按消费者 GPU 总数计费：推演机 1 卡（r["cards"]=1.0），实际消费者 4 卡，放行后记 4.0 卡·时
+        x1 = dict(row("x1", 60, ngpu=1, vram=10.0, excl="host"), cards=1.0)
+        a_next = dict(row("a_next", 60, ngpu=1, vram=30.0), cards=1.0)
+        b_next = dict(row("b_next", 60, ngpu=1, vram=30.0), cards=1.0)
+        lists2 = [{"key": "qa", "project": "pa", "par": 2, "since": T, "jobs": [x1, a_next]},
+                  {"key": "qb", "project": "pb", "par": 1, "since": T + 1, "jobs": [b_next]}]
+        got2, _ = self.sched(lists2, {"h4": view((0, 40), (0, 40), (0, 40), (0, 40)), "h1": view((60, 40))},
+                             pol=pol, use={}, cuse={"pb": 2.0})
+        # t=0 时 Alice 在 4 卡机跑整机独占 x1 计 4.0 卡·时 > Bob 2.0，故 t=60 时 h1 空出先给 Bob
+        self.assertEqual(got2["b_next"][0], 60, got2)
 
     def test_unknown_duration_charges_default_30min(self):
         # 无估时行（dur=None）放行后按 DEFAULT_CHARGE_MIN（30 分钟）充电，同刻不会把 4 张空卡全扫空给同一人

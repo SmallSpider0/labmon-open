@@ -653,8 +653,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
       views {主机: shared_room}（各消费者状态 shared_room，本机取这一轮的）：几条清单在同一台上的行与那台本机 plan 的行记进同一份快照，
       显存、内存、CPU（含 GPU 保底核）、GPU 与整机独占、MPS、tag 都照 place 按行记账；一行跑的这段与本机 plan 的哪几行重叠就看哪几行（_RoomHost.at）；
     - pol / focus / use / cuse / peer_runs / peer_wait（#799，可选，口径与 simulate 完全一致）：
-      pol 为调度设置（缺省 POLICY）；use 为 now 时刻全池已有项目层全量 GPU 用量；cuse 为 now 时刻人层竞争期过去段用量（不含未来段）；
-      peer_runs 为 now 时刻全池已知在跑非占位 GPU 任务列表；peer_wait 为此刻别机排队要卡项目集合；
+      pol 为调度设置（缺省 POLICY）；use 为 now 时刻历史已结束的项目层全量 GPU 用量（不含 peer_runs，peer_runs 随推演时钟精确积分并在结束时归档）；
+      cuse 为 now 时刻人层竞争期过去段用量（不含未来段）；peer_runs 为 now 时刻全池已知在跑非占位 GPU 任务列表；peer_wait 为此刻别机排队要卡项目集合；
     - 窗口同 simulate 与认领：清单顺序里还没排上的前 par − 在跑数 行；写了依赖的等依赖满足（ends、dead 同 simulate，排上的随时记进 ends），
       依赖还没满足的占着窗口的那一格；占位任务同样要有领它的台（经 place，不占卡），结束取依赖满足的时刻；
     - 时长按推演机自己的估计，开跑时按同卡的任务数取（dur_on，同 simulate）；
@@ -666,14 +666,22 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     focus = set(focus or ())
     use0 = dict(use or {})
     cuse0 = None if cuse is None else dict(cuse)
-    active_peer = [row for row in (peer_runs or ()) if isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] > 0 and (row[3] is None or row[3] > now)]
+    sim_uacc = _S.DecayAcc(pol["hl"], now)
+    sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
+    active_peer = []
+    for row in (peer_runs or ()):
+        if not (isinstance(row, (list, tuple)) and len(row) >= 4 and row[0] and row[1] > 0):
+            continue
+        if row[3] is not None and row[3] <= now:
+            sim_uacc.add(row[0], row[1], row[2], row[3], now)
+        else:
+            active_peer.append(row)
     pwait = set(peer_wait or ())
     sv = _S.starve_s(pol)
     ends, out = dict(ends or {}), []
     H = {h: _RoomHost(v) for h, v in views.items() if v}
     ev = [u for x in H.values() for u in x.times()]
-    if cuse0 is not None:
-        ev += [row[3] for row in active_peer if row[3] is not None and now < row[3] < now + horizon]
+    ev += [row[3] for row in active_peer if row[3] is not None and now < row[3] < now + horizon]
     st = []
     for L in sorted(lists, key=lambda L: (L["since"], L["key"])):
         run = [list(x) for x in L.get("run") or ()]
@@ -682,8 +690,6 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                    "since": L["since"], "blocked": None, "gang": None, "never": None, "why": None,
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
-    sim_uacc = _S.DecayAcc(pol["hl"], now)
-    sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     active_sim = []
     first_tick = [True]
     prev_t = [now]
@@ -691,6 +697,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
 
     def cur_active_runs():
         return [(p, n) for p, n, _a, _b in active_sim] + active_peer
+
+    def is_contended_at(cur_t, cur_cands):
+        # 复用 sched.contended_from + wait_gpu_projs 唯一实现，并在 t == now 时统一合入 peer_wait
+        wp = _S.wait_gpu_projs(cur_cands)
+        if cur_t <= now + 1e-6 and pwait:
+            wp |= pwait
+        return _S.contended_from(pol, cur_active_runs(), wp, now=cur_t)
 
     def fit(s, x, t, k, end=None):
         """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按台的先后（主机 id）问，只问领这条清单的台（hosts）；
@@ -762,7 +775,14 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 else:
                     keep_sim.append(row)
             active_sim[:] = keep_sim
-            active_peer[:] = [row for row in active_peer if row[3] is None or row[3] > t]
+            keep_peer = []
+            for row in active_peer:
+                p, n, a, b = row[:4]
+                if b is not None and b <= t:
+                    sim_uacc.add(p, n, a, b, t)
+                else:
+                    keep_peer.append(row)
+            active_peer[:] = keep_peer
             for s in st:
                 if any(x[2] is not None and pt < x[2] <= t for x in s["run"]):
                     s["since"] = max(s["since"], t)
@@ -771,21 +791,18 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         cands = collect_cands(t, push)
         if not cands:
             if cuse0 is not None:
-                prev_contended[0] = _S.contended_from(pol, cur_active_runs(), pwait if t <= now + 1e-6 else (), now=t)
+                prev_contended[0] = is_contended_at(t, ())
             return any(s["left"] for s in st)
 
         d_fac = 0.5 ** ((t - now) / pol["hl"])
         u = {p: v * d_fac for p, v in use0.items()}
         for p, v in sim_uacc.value(t).items():
             u[p] = u.get(p, 0.0) + v
-        if active_sim:
-            u = _S.usage(active_sim, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
+        if active_sim or active_peer:
+            u = _S.usage(active_sim + active_peer, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
 
         if cuse0 is not None:
-            wp = _S.wait_gpu_projs(cands)
-            if t <= now + 1e-6 and pwait:
-                wp |= pwait
-            cur_contended = _S.contended_from(pol, cur_active_runs(), wp, now=t)
+            cur_contended = is_contended_at(t, cands)
             cu = {p: v * d_fac for p, v in cuse0.items()}
             for p, v in sim_cacc.value(t).items():
                 cu[p] = cu.get(p, 0.0) + v
@@ -815,7 +832,11 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 tried.add((best["lkey"], i))
                 continue
             V, S, cs, t1 = got
-            V.jobs.append(_S.acct_job(x, cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
+            cards_on = 0.0 if r["hold"] else _S.card_share(
+                r["ngpu"], r["vram"], r["excl"],
+                min((c.get("total") or 0.0) for c in S["cards"]) / 1024.0 if S["cards"] else None,
+                _S.snap_ngpus(S))
+            V.jobs.append(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
             V.ver += 1
             push(t1)
             gone = [[p, n] for p, n, e in s["run"] if e == t] if t > L["since"] else []
@@ -825,11 +846,11 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 s["never"] = r
             s["run"].append([L["project"], r["name"], t1])
             s["left"].remove(i)
-            if not r["hold"] and L["project"] and r.get("cards", 0.0) > 0:
+            if not r["hold"] and L["project"] and cards_on > 0:
                 d_min = None if t1 is None else max(0.0, (t1 - t) / 60.0)
-                ch = _S.charge_hours(r["cards"], d_min)
+                ch = _S.charge_hours(cards_on, d_min)
                 if t1 is None or t1 > t:
-                    active_sim.append((L["project"], r["cards"], t, t1))
+                    active_sim.append((L["project"], cards_on, t, t1))
                 if ch > 0:
                     u[L["project"]] = u.get(L["project"], 0.0) + ch
                     if cu is not None and cur_contended:
@@ -839,10 +860,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 tried.clear()
             cands = collect_cands(t, push)
             if cu is not None and not cur_contended and cands:
-                wp2 = _S.wait_gpu_projs(cands)
-                if t <= now + 1e-6 and pwait:
-                    wp2 |= pwait
-                if _S.contended_from(pol, cur_active_runs(), wp2, now=t):
+                if is_contended_at(t, cands):
                     cur_contended = True
                     fut = [(p, n, max(a, t), b, []) for p, n, a, b in active_sim if b is None or b > t]
                     fut += [(row[0], row[1], max(row[2], t), row[3], []) for row in active_peer if row[3] is None or row[3] > t]
@@ -851,7 +869,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     tot = None
 
         if cuse0 is not None:
-            prev_contended[0] = _S.contended_from(pol, cur_active_runs(), _S.wait_gpu_projs(cands), now=t)
+            prev_contended[0] = is_contended_at(t, cands)
         return any(s["left"] for s in st)
 
     _P.event_clock(now, tick, ev, now + horizon)
@@ -1294,7 +1312,6 @@ class ForecastMixin:
         self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
         self.blin = ([], {}, {}, {})                 # 积压推演的输入（shared_backlog 记，调 par 提示再推一次用）
         bl_runs = list(peer_runs) + own_past
-        bl_use = _S.usage(own_past, now, pol["hl"], use, default_min=_C.DEFAULT_CHARGE_MIN)
         for i in range(max_pass):
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
@@ -1308,7 +1325,7 @@ class ForecastMixin:
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, base, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=bl_use, cuse=cuse, peer_runs=bl_runs, peer_wait=peer_wait)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs, peer_wait=peer_wait)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
