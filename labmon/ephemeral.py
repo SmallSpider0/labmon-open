@@ -1640,8 +1640,9 @@ def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> boo
     """判断对已 closing=True 关闭的同一实例发来的非 closing 心跳是否属于同 VM 新一轮任务（而非乱序迟到心跳，#817）。"""
     if not isinstance(raw_jobs, list) or not raw_jobs:
         return False
-    old_jobs = {j.get("id"): j for j in (old.get("jobs") or []) if isinstance(j, dict) and j.get("id")}
     down_at = old.get("down_at")
+    if down_at is None:
+        return False
     old_offset = old.get("client_offset")
     for j in raw_jobs:
         if not isinstance(j, dict) or j.get("status") != "running":
@@ -1649,15 +1650,12 @@ def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> boo
         jid = j.get("id")
         if not isinstance(jid, str) or not jid.strip():
             continue
-        jid = jid.strip()
-        if jid not in old_jobs:
-            return True
         raw_start = j.get("start_ts")
         if raw_start is not None and not isinstance(raw_start, bool) and isinstance(raw_start, (int, float)):
             cal_cur = min(float(raw_start) + offset, t + 5.0)
             cal_old = (float(raw_start) + float(old_offset)) if old_offset is not None else cal_cur
             cal_start = min(cal_cur, cal_old)
-            if down_at is not None and cal_start > float(down_at):
+            if cal_start > float(down_at):
                 return True
     return False
 

@@ -1140,6 +1140,39 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertFalse(rec_fast["closing"])
         self.assertAlmostEqual(rec_fast["jobs"][0]["start_ts"], t_close + 0.5, places=2)
 
+        # 8) 同 VM 依次完成 A -> closing -> B -> closing 后，A 的迟到 running 心跳（即便 A 已不在当前记录 jobs 中）也绝不翻活
+        t_a = time.time() - 120.0
+        EP.push({
+            "project": "proj-a", "host_id": "colab-seq-ab", "instance_id": same_iid,
+            "client_t": t_a, "closing": False,
+            "jobs": [{"id": "job-a", "status": "running", "gpus": [], "start_ts": t_a}],
+        }, who="boss", t=t_a)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-seq-ab", "instance_id": same_iid,
+            "client_t": t_a + 10.0, "closing": True, "released": True,
+            "jobs": [{"id": "job-a", "status": "done", "gpus": [], "start_ts": t_a, "end_ts": t_a + 10.0, "rc": 0}],
+        }, who="boss", t=t_a + 10.0)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-seq-ab", "instance_id": same_iid,
+            "client_t": t_a + 20.0, "closing": False,
+            "jobs": [{"id": "job-b", "status": "running", "gpus": [], "start_ts": t_a + 15.0}],
+        }, who="boss", t=t_a + 20.0)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-seq-ab", "instance_id": same_iid,
+            "client_t": t_a + 30.0, "closing": True, "released": True,
+            "jobs": [{"id": "job-b", "status": "done", "gpus": [], "start_ts": t_a + 15.0, "end_ts": t_a + 30.0, "rc": 0}],
+        }, who="boss", t=t_a + 30.0)
+        # job-a 的迟到 running 心跳在 B 关闭后到达：因 start_ts <= down_at 必须被忽略，保持 down/closing=True
+        EP.push({
+            "project": "proj-a", "host_id": "colab-seq-ab", "instance_id": same_iid,
+            "client_t": t_a + 5.0, "closing": False,
+            "jobs": [{"id": "job-a", "status": "running", "gpus": [], "start_ts": t_a}],
+        }, who="boss", t=t_a + 45.0)
+        rec_ab = EP.load_json(EP._file("colab-seq-ab"), None)
+        self.assertEqual(rec_ab["state"], "down")
+        self.assertTrue(rec_ab["closing"])
+        self.assertEqual([j["id"] for j in rec_ab["jobs"]], ["job-b"])
+
 
 if __name__ == "__main__":
     unittest.main()
