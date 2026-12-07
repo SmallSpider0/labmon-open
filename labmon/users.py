@@ -46,7 +46,7 @@ from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, is_hold, other_load, same_list  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, WAIT_STATE_MAP, is_hold, other_load, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
 
@@ -1864,14 +1864,72 @@ def _clean_plan_lane(ln: dict, own: set) -> dict:
     return {**ln, "jobs": clean_jobs}
 
 
-def _clean_waiting_row(w: dict, own: set) -> dict:
-    """本人项目等待条目清洗 pos.behind：若屏障属于他人项目，脱敏为 [None, '他人任务']。"""
-    pos = w.get("pos")
-    if not isinstance(pos, dict) or not isinstance(pos.get("behind"), (list, tuple)) or not pos["behind"]:
-        return w
-    if pos["behind"][0] in own:
-        return w
-    return {**w, "pos": {**pos, "behind": [None, "他人任务"]}}
+def _enrich_waiting_row(w: dict) -> dict:
+    """管理员可见等待/排队条目浅拷贝并补齐唯一短状态 state 与所需卡数 gpu_n（不原地修改共享快照）。"""
+    out = dict(w)
+    if out.get("state") not in WAIT_STATE_MAP:
+        out["state"] = wait_state(out)
+    if out.get("gpu_n") is None:
+        gn = waiting_gpu_n(out)
+        if gn is not None:
+            out["gpu_n"] = gn
+    if isinstance(out.get("pos"), dict):
+        out["pos"] = dict(out["pos"])
+    return out
+
+
+def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None) -> dict:
+    """将非本人项目的等待/排队条目脱敏为匿名占位（唯一实现，与 _anon_job 同口径，#859）：
+    严格白名单仅保留排位/屏障、所需卡数、独占标记、安全通用短状态码与短文案、已等起始与预计开跑；
+    彻底剥离 project/name/root/queue/cmd/link/est/behind/after/miss/dep/cpu_wait/held/elsewhere/stuck 与原始 why。"""
+    st_code = wait_state(w)
+    st_meta = WAIT_STATE_MAP.get(st_code) or WAIT_STATE_MAP["other"]
+    raw_pos = w.get("pos")
+    pos_out = None
+    if isinstance(raw_pos, dict) and raw_pos.get("n") is not None:
+        pos_out = {"n": raw_pos["n"], "barrier": bool(raw_pos.get("barrier"))}
+    est_host = w.get("est_host")
+    if est_host and vis_hosts is not None and str(est_host) not in vis_hosts:
+        est_host = None
+    host = w.get("host")
+    if host and vis_hosts is not None and str(host) not in vis_hosts:
+        host = None
+    out: dict = {
+        "other": True,
+        "kind": w.get("kind") or "queue",
+        "project": None,
+        "name": None,
+        "gpu_n": waiting_gpu_n(w),
+        "excl": w.get("excl"),
+        "state": st_code,
+        "why": st_meta["why"],
+        "since": w.get("since"),
+        "start": w.get("start"),
+        "pos": pos_out,
+    }
+    if w.get("shared"):
+        out["shared"] = w["shared"] if isinstance(w["shared"], (str, bool)) else True
+    if w.get("backlog"):
+        out["backlog"] = True
+    if host:
+        out["host"] = host
+    if est_host:
+        out["est_host"] = est_host
+    if w.get("pool_rank") is not None:
+        out["pool_rank"] = w["pool_rank"]
+    return out
+
+
+def _clean_waiting_row(w: dict, own: set, *, vis_hosts: set[str] | frozenset[str] | None = None) -> dict:
+    """本人项目等待/排队条目清洗：补齐 state 与 gpu_n，脱敏他人屏障 pos.behind，裁剪不可见 est_host（不原地改原对象）。"""
+    out = _enrich_waiting_row(w)
+    pos = out.get("pos")
+    if isinstance(pos, dict) and isinstance(pos.get("behind"), (list, tuple)) and pos["behind"]:
+        if pos["behind"][0] not in own:
+            out["pos"] = {**pos, "behind": [None, "他人任务"]}
+    if vis_hosts is not None and out.get("est_host") and str(out["est_host"]) not in vis_hosts:
+        out["est_host"] = None
+    return out
 
 
 def _clean_overrides(ovrs: list, own: set) -> list:
@@ -1964,7 +2022,8 @@ def _lite_plan_todo(nst: dict) -> None:
 
 
 def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
-                keep_others: bool | None = None, exclude_projs: set[str] | None = None) -> dict:
+                keep_others: bool | None = None, exclude_projs: set[str] | None = None,
+                vis_hosts: set[str] | frozenset[str] | None = None) -> dict:
     """共享/算力池/公共主机快照的唯一投影函数（#442/#479/#518/#528/#550，管理员与普通用户共用）：
     - 普通用户（admin=False）或被共享管理员查看他人个人独立机（admin=True, keep_others=False）：
       彻底裁剪快照中的他人项目名、任务名、命令、路径、日志与目录明细，保留匿名资源占位与他项聚合数（other_load）；
@@ -2009,7 +2068,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         if isinstance(st.get("external"), list):
             nst["external"] = list(raw_ext)
         if isinstance(st.get("waiting"), list):
-            nst["waiting"] = [w for w in st["waiting"] if isinstance(w, dict)]
+            nst["waiting"] = [_enrich_waiting_row(w) for w in st["waiting"] if isinstance(w, dict)]
         if isinstance(st.get("queues"), list):
             all_qs = []
             for q in st["queues"]:
@@ -2095,7 +2154,15 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     if isinstance(st.get("external"), list):
         nst["external"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_ext]
     if isinstance(st.get("waiting"), list):
-        nst["waiting"] = [_clean_waiting_row(w, own_set) for w in st["waiting"] if isinstance(w, dict) and w.get("project") in own_set]
+        clean_wait: list[dict] = []
+        for w in st["waiting"]:
+            if not isinstance(w, dict):
+                continue
+            if w.get("project") in own_set:
+                clean_wait.append(_clean_waiting_row(w, own_set, vis_hosts=vis_hosts))
+            elif w.get("name") or w.get("other"):
+                clean_wait.append(_anon_waiting(w, vis_hosts=vis_hosts))
+        nst["waiting"] = clean_wait
     if isinstance(st.get("queues"), list):
         own_qs = []
         for q in st["queues"]:
@@ -2719,6 +2786,11 @@ def _collect_view_projects(out: dict, base: set[str], *, raw_occ: dict | None = 
             for q in x.get("queues") or []:
                 if isinstance(q, dict) and q.get("project"):
                     pids.add(str(q["project"]))
+    for p in (out.get("pool") or {}).get("pools") or []:
+        if isinstance(p, dict):
+            for w in (p.get("queue") or {}).get("items") or []:
+                if isinstance(w, dict) and w.get("project"):
+                    pids.add(str(w["project"]))
     return pids
 
 
@@ -2800,7 +2872,8 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
             out["my_colab"] = my_colab
         out["hosts"] = [
             _clean_host(h, adm_projs, admin=True, lite=lite,
-                        keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs)
+                        keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
+                        vis_hosts=vis_hosts)
             for h in snap.get("hosts") or []
             if isinstance(h, dict) and str(h.get("id")) not in hidden
         ]
@@ -2884,7 +2957,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     out.update(notices=[], wake=[], hostcheck=None,
                event_cats=[c for c in snap.get("event_cats") or EVENT_CATS if c[0] not in FLEET_CATS],
                access={"own": sorted(acc.projects), "hosts": sorted(acc.allowed), "pools": my_pools})
-    out["hosts"] = [_clean_host(h, acc.projects, lite=lite) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
+    out["hosts"] = [_clean_host(h, acc.projects, lite=lite, vis_hosts=acc.hosts) for h in snap.get("hosts") or [] if h.get("id") in acc.hosts]
     out["projects"] = [_clean_proj_compute(p, acc=acc, my_pools=my_pool_ids) for p in snap.get("projects") or [] if p.get("id") in acc.projects]
     out["archived"] = [a for a in snap.get("archived") or [] if a.get("id") in acc.projects]
     out["ephemeral_ended"] = _ended_view(snap, acc.projects)

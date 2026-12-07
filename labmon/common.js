@@ -1761,6 +1761,65 @@ const reportKindBadge = k => { const m = reportKindMeta(k); return m ? `<span cl
 // 设置页开关、记录页「推送」分类与 #/me/push 最近 5 条推送共用同一份中文映射与色标口径
 const PUSH_CATS_DEF = /*__PY:push_cats__*/null;
 const PUSH_CAT_MAP = Object.fromEntries((PUSH_CATS_DEF || []).map(c => [c.id, c]));
+// 等待状态唯一规范表（#859）：只在 worker.pure.WAIT_STATES 定义，出页面时由 collect._py_consts 注入；
+// 总览页、算力池页与主机页排队表共用同一短标签、色调与安全短文案口径
+const WAIT_STATES_DEF = /*__PY:wait_states__*/null;
+const WAIT_STATE_MAP = Object.fromEntries((WAIT_STATES_DEF || []).map(([code, label, tone, why]) => [code, {code, label, tone, why}]));
+const isWaitTask = w => !!(w && (w.name || w.other));
+const isBlockedQueue = w => !!(w && !w.name && !w.other);
+function waitStateCode(w) {
+  if (!w || typeof w !== "object") return "other";
+  if (w.state && WAIT_STATE_MAP[w.state]) return w.state;
+  const dep = w.dep;
+  if (dep === "failed" || dep === "missing" || dep === "cycle") return "dep_fail";
+  if (w.miss) return "miss";
+  const held = w.held, code = w.code || "", why = String(w.why || "");
+  if (held === "deadline" || code === "cut" || why.includes("截止前跑不完") || why.includes("前跑不完")) return "lease";
+  if (held === "pause" || held === "paused" || held === "drain" || held === "guest" || why.includes("已暂停") || why.includes("不放新任务") || why.includes("停止放行")) return "paused";
+  if (dep === "wait" || w.wait || why.includes("等依赖") || (why.startsWith("等 ") && (why.includes("跑完") || why.includes("跑成功") || (why.includes("/") && !why.startsWith("等 /"))))) return "dep";
+  if (w.backlog) return "backlog";
+  if (code.startsWith("nofit_") || code === "xgpu_nofit" || code === "no_gpu" || code === "no_gpu_darwin" || why.startsWith("放不下") || why.includes("没有放得下的卡") || why.includes("看不到 GPU") || why.includes("本机无可用 GPU")) return "nofit";
+  if (code.startsWith("xhost_") || code.startsWith("xgpu_") || code === "pool_hold_other" || why.includes("独占") || why.includes("预约排空")) return "excl";
+  if (code === "gang_hold" || code === "gang_unk" || why.includes("成组")) return "gang";
+  if (code === "tag" || why.startsWith("tag ")) return "tag";
+  if (code === "vram" || code === "mps_busy" || code === "ext_gpu" || why.includes("显存") || why.includes("MPS") || why.includes("外部（如宿主机）占卡")) return "vram";
+  if (code === "cpu" || code === "cpu_est" || code === "cpu_other" || w.cpu_wait || why.includes("CPU")) return "cpu";
+  if (code === "ram" || why.includes("内存")) return "ram";
+  if ((w.pos && ((w.pos.n || 1) > 1 || w.pos.behind)) || why.includes("屏障") || why.includes("让它先")) return "fair";
+  if (w.backlog) return "backlog";
+  return "other";
+}
+function waitStateMeta(w) {
+  const code = waitStateCode(w);
+  const base = WAIT_STATE_MAP[code] || WAIT_STATE_MAP.other || {code: "other", label: "资源等待", tone: "info", why: "等待可用资源"};
+  if (code === "cpu" && w && w.cpu_wait) return {...base, tone: "warn"};
+  return base;
+}
+function waitGpuN(w) {
+  if (!w || typeof w !== "object") return null;
+  if (typeof w.gpu_n === "number" && Number.isInteger(w.gpu_n) && w.gpu_n >= 0) return w.gpu_n;
+  if (typeof w.ngpu === "number" && Number.isInteger(w.ngpu) && w.ngpu >= 0) return w.ngpu;
+  const why = String(w.why || ""), m = /要\s*(\d+)\s*张\s*GPU|×\s*(\d+)\s*张/.exec(why);
+  if (m) return parseInt(m[1] || m[2], 10);
+  if (w.est && typeof w.est === "object" && typeof w.est.vram === "number") {
+    if (w.est.vram > 0) return 1;
+    if (w.est.vram === 0 && !w.excl) return 0;
+  }
+  if (w.excl === "gpu") return 1;
+  return null;
+}
+function waitCapsules(w, {anon = false} = {}) {
+  const out = [];
+  if (!anon && w.kind === "slot") out.push(`<span class="badge b-mute w-cap">单元</span>`);
+  const gn = waitGpuN(w);
+  if (w.excl === "host") out.push(`<span class="badge b-warn w-cap">独占整机</span>`);
+  else {
+    if (gn != null && gn > 0) out.push(`<span class="badge b-mute w-cap num">${gn}卡</span>`);
+    else if (gn === 0) out.push(`<span class="badge b-mute w-cap">纯CPU</span>`);
+    if (w.excl) out.push(`<span class="badge b-warn w-cap">独占</span>`);
+  }
+  return out.join("");
+}
 const pushCatLabel = id => PUSH_CAT_MAP[id]?.label || id || "未分类";
 const pushCatsFor = (isAdmin, {includeExtra = false} = {}) =>
   (PUSH_CATS_DEF || []).filter(c => (isAdmin || !c.admin) && (includeExtra || c.configurable));

@@ -823,8 +823,8 @@ function home(opts = {}) {
   const al = allAlerts(), fal = fleetAlerts(false, false), dal = diskNotifyAlerts(), pal = projAlerts(), hs = D.hosts.filter(h => h.status?.info);
   const poolErr = D.pool?.error || "";
   const jobs = D.hosts.flatMap(h => jobsOf(h).map(j => ({...j, h})));
-  const allw = D.hosts.flatMap(h => (h.status?.waiting || []).map(w => ({...w, h})));
-  const waits = allw.filter(w => w.name), blocked = allw.filter(w => !w.name);
+  const allw = homeWaitingList(D.hosts);
+  const waits = allw.filter(isWaitTask), blocked = allw.filter(isBlockedQueue);
   const gu = hs.flatMap(h => (h.status.info.gpus || []).map(g => ({...g, h}))), gUsed = gu.reduce((a, g) => a + g.used, 0), gTot = gu.reduce((a, g) => a + g.total, 0);
   const U = utilText(utilAvg(gu.map(g => gpuBusy(g.h, g.i)), gu.map(g => g.util))), now = D.generated;
   const lease = D.hosts.filter(h => h.lease_end).sort((a, b) => a.lease_end - b.lease_end)[0];
@@ -1122,7 +1122,7 @@ function tasksCard(hs, jobs, allw, showHost, opts = {}) {
   }
   // 队列只数有待办的；清单跑空了的（项目暂时没实验）不算，免得别人以为有人在抢卡
   const qs = hs.flatMap(h => h.status?.queues || []), qn = qs.filter(q => !q.empty).length, qe = qs.length - qn;
-  const waits = allw.filter(w => w.name);
+  const waits = allw.filter(isWaitTask);
   // 全部跑完：推演里最晚的结束；排到租期之后的主机标红，推演里排不上的车道单独写
   const end = Math.max(0, ...hs.map(h => planEnd(h))), late = hs.filter(h => h.lease_end && planEnd(h, true) > h.lease_end), prep = hs.some(h => planPrep(h));
   const stuck = hs.flatMap(h => planLanes(h).filter(l => l.stuck).map(l => `${projName(l.project, {always: true, plain: true})}${laneName(laneOf(h, l), hs)}：${l.stuck}`));
@@ -1456,27 +1456,158 @@ function jobDetail(j) {
     + (visibleProject(j.link) ? `<div class="sm" style="margin-top:6px"><a href="#/p/${encodeURIComponent(j.link)}">在项目页看 →</a></div>` : "");
 }
 
-function waitingTable(w, showHost, fold = false) {
-  // 两种：任务在等资源（有任务名），整条队列受阻（被旧 gpu_queue 占着、暂停、目录不在）
-  // 同一台主机按 worker 的排位（admit）排，被临时指令挡住的（没有排位）放后面；fold（总览）时每台只列前 TK_WAIT 条，其余折起（#605）
-  const hi = x => D.hosts.findIndex(h => h.id === x.h?.id), jobs = w.filter(x => x.name).sort((a, b) => hi(a) - hi(b) || (a.pos?.n ?? 1e9) - (b.pos?.n ?? 1e9));
-  const qs = w.filter(x => !x.name);
-  if (!w.length) return `<div class="empty">没有在等的任务。</div>`;
+// 总览页排队汇总与池级去重（唯一实现，#859）：共有池成员机优先消费后端去重且融合积压的 pool.queue.items，
+// 其余非池主机保留单机 waiting；旧快照无 pool.queue.items 时按 (project, root, queue, name) 对池共享项兜底去重。
+function homeWaitingList(hs) {
+  const hostMap = new Map((hs || []).map(h => [h.id, h]));
+  const pools = D.pool?.pools || [];
+  const poolHostIds = new Set();
+  const poolHasItems = new Set();
+  const out = [];
+  for (const p of pools) {
+    const pHids = (p.hosts || []).map(x => x.id).filter(Boolean);
+    for (const hid of pHids) poolHostIds.add(hid);
+    if (Array.isArray(p.queue?.items)) {
+      poolHasItems.add(p.id);
+      for (const item of p.queue.items) {
+        const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
+        out.push({...item, h, pool_id: p.id, pool_label: p.label});
+      }
+    }
+  }
+  const seenBlocked = new Set();
+  const seenFallback = new Set();
+  for (const h of hs || []) {
+    const ws = h.status?.waiting || [];
+    const inPool = poolHostIds.has(h.id);
+    const managedByPool = inPool && h.pool_id && poolHasItems.has(h.pool_id);
+    for (const w of ws) {
+      if (isBlockedQueue(w)) {
+        const bk = inPool ? [h.pool_id || "", w.project || "", w.root || "", w.queue || "", w.why || ""].join("|") : null;
+        if (bk && seenBlocked.has(bk)) continue;
+        if (bk) seenBlocked.add(bk);
+        out.push({...w, h});
+      } else if (isWaitTask(w)) {
+        if (managedByPool) continue;
+        if (inPool && !isOtherJob(w) && w.root && w.queue && w.name) {
+          const fk = [h.pool_id || "", w.project || "", w.root, w.queue, w.name].join("|");
+          if (seenFallback.has(fk)) continue;
+          seenFallback.add(fk);
+        }
+        out.push({...w, h});
+      }
+    }
+  }
+  return out;
+}
+
+function waitHostById(hid) {
+  if (!hid) return null;
+  const h = (D.hosts || []).find(x => x.id === hid);
+  if (h) return h;
+  for (const p of D.pool?.pools || []) {
+    const ph = (p.hosts || []).find(x => x.id === hid);
+    if (ph) return ph;
+  }
+  return {id: hid, label: hid};
+}
+
+function waitWhereCell(x) {
+  if (x.shared) {
+    if (x.est_host) return `<td class="nw sm"><span class="mut">预计</span> ${esc(hostShort(waitHostById(x.est_host)))}</td>`;
+    return `<td class="nw sm mut">池内自动</td>`;
+  }
+  const h = x.h || waitHostById(x.host);
+  return `<td class="nw">${h ? esc(hostShort(h)) : `<span class="mut">—</span>`}</td>`;
+}
+
+function waitTaskCell(x) {
+  const anon = isOtherJob(x);
+  const caps = waitCapsules(x, {anon});
+  if (anon) {
+    return `<td><div class="w-task"><span class="dot" style="background:var(--faint)"></span><span class="mut">他人排队</span>${caps}</div></td>`;
+  }
+  const tp = x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : "";
+  const pLbl = x.project ? pname(x.project) : "";
+  const pLink = x.project && visibleProject(x.link || x.project) ? (x.link || x.project) : null;
+  const pHtml = pLbl
+    ? (pLink ? `<a class="w-proj sm" href="#/p/${encodeURIComponent(pLink)}">${esc(pLbl)}</a>` : `<span class="w-proj sm mut">${esc(pLbl)}</span>`)
+    : "";
+  return `<td ${tp}><div class="w-task"><span class="dot" style="background:${color(x.project)}"></span>${pHtml}<span class="w-nm">${esc(x.name)}</span>${caps}</div></td>`;
+}
+
+function waitingTable(w, showHost, foldOrOpts = false) {
+  // 新版统一简洁 6 列排队表（总览页与算力池页共用，主机页 showHost=false 为 5 列，#859）：
+  // 排位 | 任务（含卡数/独占胶囊，他人为匿名「他人排队」）| 落机（showHost）| 状态（分级短标签，tooltip 放原始 why）| 已等 | 预计开跑
+  // 同时兼容队列级受阻行（!name && !other），单独列在「队列受阻」。
+  const opts = typeof foldOrOpts === "object" && foldOrOpts !== null ? foldOrOpts : {fold: !!foldOrOpts};
+  const fold = !!opts.fold, flat = !!opts.flat, usePoolRank = !!opts.poolRank;
+  const limit = opts.limit ?? TK_WAIT, keyPrefix = opts.keyPrefix || "w";
+  const hi = x => {
+    if (x.shared) return -1;
+    const id = x.h?.id || x.host;
+    const i = D.hosts.findIndex(h => h.id === id);
+    return i < 0 ? 1e6 : i;
+  };
+  const rawJobs = (w || []).filter(isWaitTask);
+  const jobs = flat ? rawJobs : [...rawJobs].sort((a, b) => {
+    const ga = a.pool_id ? `p:${a.pool_id}` : `h:${hi(a)}`;
+    const gb = b.pool_id ? `p:${b.pool_id}` : `h:${hi(b)}`;
+    if (ga !== gb) {
+      if (a.pool_id && !b.pool_id) return -1;
+      if (!a.pool_id && b.pool_id) return 1;
+      if (a.pool_id && b.pool_id) return a.pool_id < b.pool_id ? -1 : 1;
+      return hi(a) - hi(b);
+    }
+    const ra = a.pool_rank ?? a.pos?.n ?? 1e9, rb = b.pool_rank ?? b.pos?.n ?? 1e9;
+    return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
+  });
+  const qs = (w || []).filter(isBlockedQueue);
+  if (!(w || []).length) return `<div class="empty">没有在等的任务。</div>`;
   const groups = [];
-  for (const x of jobs) { const g = groups.at(-1); if (g && g.h === x.h) g.rows.push(x); else groups.push({h: x.h, rows: [x]}); }
-  const cols = showHost ? 7 : 6;
-  const row = x => `<tr data-mk="w:${esc([x.h?.id, x.root, x.queue, x.name].map(v => v ?? "").join("|"))}">
-    <td class="sm nw" ${tip(rankTip(x, jobs))}>${x.pos ? `第 ${x.pos.n}${x.pos.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}` : `<span class="mut">—</span>`}</td><td>${projCell(x)}</td>
-    <td ${x.est ? tip(`估计：${estText(x.est)}${hintText(x) ? `\n提示：${hintText(x)}（${HINT_NOTE}）` : ""}`) : ""}>${esc(x.name)}${x.kind === "slot" ? ` <span class="badge b-mute">单元</span>` : ""}${x.excl ? ` <span class="badge b-warn">独占</span>` : ""}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}
-    <td class="sm mut">${esc(x.why)}</td><td class="r sm">${x.since ? dur(D.generated - x.since) : "—"}</td>
-    <td class="sm nw" ${x.start ? "" : tip(x.pos || x.dep ? `推演里排不上${stuckWhy(x) ? "：" + stuckWhy(x) : ""}` : "被临时指令挡住的不推演")}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td></tr>`;
-  const grp = g => { const k = "w:" + (g.h?.id ?? ""), f = fold ? tkFold(g.rows, TK_WAIT, tkPinW, k) : {rows: g.rows, hid: 0};
-    return f.rows.map(row).join("") + tkMore(k, f, cols, `${esc(hostShort(g.h))} `, g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : ""); };
-  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("worker 这一轮放行时排的顺序（同一台主机上），悬停看为什么")}>排位</th><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>在等什么</th><th class="r">已等</th><th ${tip("worker 推演（同机各项目按同一套规则一起排）里预计何时开始")}>预计开始</th></tr>`
+  if (flat) {
+    if (jobs.length) groups.push({key: keyPrefix, label: "", h: null, rows: jobs});
+  } else {
+    for (const x of jobs) {
+      const gk = x.pool_id ? `p:${x.pool_id}` : (x.h?.id || x.host || "");
+      const g = groups.at(-1);
+      if (g && g.gk === gk) g.rows.push(x);
+      else groups.push({gk, key: `${keyPrefix}:${gk}`, label: x.pool_id ? (x.pool_label || x.pool_id) : (x.h ? hostShort(x.h) : ""), h: x.pool_id ? null : x.h, rows: [x]});
+    }
+  }
+  const cols = showHost ? 6 : 5;
+  const row = (x, idx) => {
+    const anon = isOtherJob(x);
+    const sm = waitStateMeta(x);
+    const rankNum = usePoolRank ? (x.pool_rank ?? x.pos?.n ?? null) : (x.pos?.n ?? x.pool_rank ?? null);
+    const rankHtml = rankNum != null
+      ? `#${rankNum}${x.pos?.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}`
+      : `<span class="mut">—</span>`;
+    const rTip = rankTip(x, jobs);
+    const stWhy = anon ? sm.why : [x.why || sm.why, !x.start && (x.stuck || stuckWhy(x)) ? `推演：${x.stuck || stuckWhy(x)}` : ""].filter(Boolean).join("\n");
+    const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span></td>`;
+    const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${(x.stuck || stuckWhy(x)) ? "：" + (x.stuck || stuckWhy(x)) : ""}` : "被临时指令挡住的不推演");
+    const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
+    return `<tr data-mk="${esc(mk)}">`
+      + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
+      + waitTaskCell(x)
+      + (showHost ? waitWhereCell(x) : "")
+      + stCell
+      + `<td class="r sm nw num">${x.since ? dur(D.generated - x.since) : `<span class="mut">—</span>`}</td>`
+      + `<td class="sm nw num" ${etaTip}>${x.start ? (x.start <= D.generated + 60 ? "马上" : ts(x.start)) : `<span class="mut">—</span>`}</td>`
+      + `</tr>`;
+  };
+  const grp = g => {
+    const f = fold ? tkFold(g.rows, limit, tkPinW, g.key) : {rows: g.rows, hid: 0, open: false};
+    const what = g.label ? `${esc(g.label)} ` : "";
+    const lnk = g.h ? ` · <a href="${esc(DH.host(g.h.id))}" data-drw="${esc(DH.host(g.h.id))}">看主机详情</a>` : "";
+    return f.rows.map((x, i) => row(x, i)).join("") + tkMore(g.key, f, cols, what, lnk);
+  };
+  let s = jobs.length ? `<div class="scroll"><table class="waittbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th ${tip("排位顺序（悬停查看公平份额排位解释）")}>排位</th><th>任务</th>${showHost ? "<th>落机</th>" : ""}<th>状态</th><th class="r">已等</th><th ${tip("worker 推演（按同一套放行规则）预计开跑时刻")}>预计开跑</th></tr>`
     + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
   if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
-    <td class="sm">${esc(x.queue.replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
+    <td class="sm">${esc((x.queue || "").replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
   return s;
 }
 

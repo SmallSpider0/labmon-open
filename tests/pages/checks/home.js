@@ -65,7 +65,7 @@ module.exports = function register(ctx) {
     has(h, `<td class="sm nw">${run(O, `ts(${NOW - 1.2 * H})`)}</td>`, "doneTable 结束列");
     has(h, `<td class="r">${run(O, `dur(${2 * H})`)}</td>`, "jobsTable 已运行");
     has(h, "4<small> / 7 个任务</small>", "运行 / 等待");   // srv-b 上多一条约定归还挡住的
-    has(h, "1 条队列受阻"); has(h, "1 个独占在等"); has(h, `<span class="badge b-warn">独占</span>`, "等待表的独占");
+    has(h, "1 条队列受阻"); has(h, "1 个独占在等"); has(h, `<span class="badge b-warn w-cap">独占</span>`, "等待表的独占");
   });
   t("overview", "总览的「看板服务」小卡（#166）：八格、成立的提醒那格染色并逐条列出原文，悬停写门槛与待装更新的标题；不是 WSL（快照没有 hostcheck）时整张卡不出现", () => {
     const h = page(O, "#/"), V = OV.hostcheck, tp = tips(h);
@@ -125,8 +125,8 @@ module.exports = function register(ctx) {
   });
   t("overview", "等待表：排位、屏障、预计开始；排不上的写原因、被指令挡住的不推演", () => {
     const h = page(O, "#/");
-    has(h, `第 1 <span class="badge b-warn">屏障</span>`, "alpha_train_s2");
-    has(h, `<td class="sm nw" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开始");
+    has(h, `#1 <span class="badge b-warn">屏障</span>`, "alpha_train_s2");
+    has(h, `<td class="sm nw num" >${run(O, `ts(${NOW + 3 * H})`)}</td>`, "预计开跑");
     has(h, 'data-tip="推演里排不上：推演到 7 天后还没轮到"', "beta_eval_s1");
     has(h, 'data-tip="被临时指令挡住的不推演"', "beta_eval_s2");
     has(h, "被旧 gpu_queue 占着", "队列受阻");
@@ -658,7 +658,7 @@ module.exports = function register(ctx) {
     has(homeP, "空 <b>1</b>/2 卡", "总览算力池水位条应展示空闲/总卡数");
     has(homeP, "积压 <b>2</b> 行", "总览算力池水位条应展示积压行数");
     has(homeP, 'href="#/pool">算力池详情 →</a>', "总览算力池水位条应附详情入口");
-    ok(!homeP.includes("落机") && !homeP.includes("窃取"), "总览算力池不该再写落机、窃取");
+    ok(!homeP.includes("未落机") && !homeP.includes("窃取") && !/class="hpool-strip"[\s\S]*?(?:落机|窃取)/.test(homeP), "总览算力池不该再写落机、窃取");
     const poolP = page(CP, "#/pool");
     has(poolP, "共享清单 1 条；积压 2 行", "池页写共享队列统计");
     // P1-8（已由 #357 项目抽屉「可用算力」取代）：项目抽屉上半区「可用算力」包含模式切换与借用机只读区
@@ -1706,5 +1706,109 @@ module.exports = function register(ctx) {
     has(hostHtml, 'id="tlbox"', "主机详情页不受总览 tlOpen=false 影响，应始终展示时间线");
     has(hostHtml, 'data-job="', "主机详情页不受总览 taskListOpen=false 影响，应始终展示任务列表");
     ok(!hostHtml.includes('data-hact="tasklist-toggle"'), "主机详情页不应渲染总览专属收起列表按钮");
+  });
+
+  t("overview", "#859 算力池页与总览页统一 6 列排队表：池级去重、管理员/普通用户双视角、匿名他人排队零泄露、默认前 8 条折叠展开", () => {
+    const mkPoolItems = (nExtra = 0) => [
+      {kind: "queue", project: "proj-a", name: "pool_head_excl", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",
+       host: null, est_host: "srv-a", shared: "shared", backlog: false, gpu_n: 2, excl: "gpu",
+       state: "excl", why: "独占：等卡 0 腾空", since: NOW - 40 * 60, start: NOW + 25 * 60,
+       pos: {n: 1, ratio: 0.4, barrier: true}, pool_rank: 1},
+      {kind: "queue", project: "proj-b", name: "pool_other_secret", root: "/data/bob/proj-b/ps", queue: "jobs/secret.txt", link: "proj-b",
+       host: null, est_host: null, shared: "shared", backlog: false, gpu_n: 4, excl: "host",
+       state: "vram", why: "显存不够：/data/bob/secret_ckpt", since: NOW - 20 * 60, start: NOW + H,
+       pos: {n: 2, ratio: 0.8, barrier: false}, pool_rank: 2},
+      ...Array.from({length: nExtra}, (_, i) => ({
+        kind: "queue", project: "proj-a", name: `pool_extra_${i}`, root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",
+        host: null, est_host: null, shared: "shared", backlog: true, gpu_n: 1, excl: null,
+        state: "backlog", why: "共享队列待认领", since: null, start: NOW + (2 + i) * H, pos: null, pool_rank: 3 + i,
+      })),
+      {kind: "queue", project: "proj-a", name: "pool_dep_broken", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",
+       host: "srv-a", est_host: null, shared: null, backlog: false, gpu_n: 0, excl: null,
+       dep: "failed", state: "dep_fail", why: "等 prep_x 跑成功，但它失败了", since: NOW - 10 * 60, start: null, pos: null, pool_rank: null},
+    ];
+
+    // 1. 管理员视角：算力池页展示「排队中（共 12）」+ 6 列排队表，默认折叠前 8 条（异常阻塞行 pool_dep_broken 自动钉住可见），支持展开/收起；总览页按池去重只出 1 份
+    const SA = clone(OV);
+    const p0 = SA.pool.pools[0];
+    p0.hosts = [
+      {id: "srv-a", label: "主卡 1", online: true, returned: false, gpus: 2, free_gpus: 0, running: 2, queued: 3},
+      {id: "srv-b", label: "借 OWNER", online: true, returned: false, gpus: 1, free_gpus: 0, running: 1, queued: 2},
+    ];
+    SA.hosts.forEach(h => { if (h.id === "srv-a" || h.id === "srv-b") { h.pool_id = p0.id; h.pool_label = p0.label; } });
+    // 两台成员机上都带着重复的共享等待项，总览页经 homeWaitingList 消费 pool.queue.items 去重只出 1 次
+    const dupW = {kind: "queue", project: "proj-a", name: "pool_head_excl", root: "/data/me/proj-a/ps", queue: "jobs/s.txt",
+      gpu_n: 2, excl: "gpu", state: "excl", why: "独占：等卡 0 腾空", since: NOW - 40 * 60, start: NOW + 25 * 60, pos: {n: 1, barrier: true}};
+    SA.hosts[0].status.waiting = [dupW];
+    SA.hosts[1].status.waiting = [dupW];
+    p0.queue = {lists: 2, claims: {"srv-a": 2}, backlog: 10, items: mkPoolItems(9)};
+
+    const CA = accCtx(SA, ADMIN_ME, "#/pool");
+    run(CA, 'CO = {}; const g0 = ST.get, s0 = ST.set; ST.get = (k, d) => k === "cardOpen" ? CO : g0(k, d); ST.set = (k, v) => k === "cardOpen" ? (CO = v) : s0(k, v)');
+    const poolAdm = page(CA, "#/pool");
+    clean(poolAdm, "#859 管理员算力池页");
+    has(poolAdm, '<div class="pq-sec">', "池卡应渲染排队面板");
+    has(poolAdm, "排队中", "池卡排队标题");
+    has(poolAdm, "共 12", "管理员池卡排队总数");
+    has(poolAdm, "#1 <span class=\"badge b-warn\">屏障</span>", "排位与屏障");
+    has(poolAdm, "pool_head_excl", "管理员可见任务名");
+    has(poolAdm, "pool_other_secret", "管理员可见他人任务名");
+    has(poolAdm, '<span class="badge b-mute w-cap num">2卡</span>', "卡数胶囊");
+    has(poolAdm, '<span class="badge b-warn w-cap">独占整机</span>', "独占整机胶囊");
+    has(poolAdm, '<span class="badge b-mute w-cap">纯CPU</span>', "纯 CPU 胶囊");
+    has(poolAdm, `<span class="mut">预计</span> ${run(CA, 'esc(hostShort(D.hosts.find(h => h.id === "srv-a")))')}`, "预计落机主机");
+    has(poolAdm, '<td class="nw sm mut">池内自动</td>', "池内自动落机");
+    has(poolAdm, '<span class="badge b-warn">等独占排空</span>', "状态短标签");
+    has(poolAdm, '<span class="badge b-bad">依赖失败</span>', "异常阻塞红标");
+    has(poolAdm, "pool_dep_broken", "超过 8 条折叠时异常阻塞行应自动钉住可见");
+    ok(!poolAdm.includes("pool_extra_8"), "超过 8 条时后排积压默认折叠");
+    has(poolAdm, `data-tkopen="pq:${p0.id}"`, "一键展开按钮");
+    clickOn(CA, "[data-tkopen]", {tkopen: `pq:${p0.id}`});
+    has(el(CA, "view").innerHTML, "pool_extra_8", "展开后所有 12 条应全部可见");
+    // 总览页按池去重：pool_head_excl 绝不按 2 台成员机重复渲染 2 遍
+    const homeAdm = page(CA, "#/");
+    clean(homeAdm, "#859 管理员总览页");
+    ok((homeAdm.match(/class="w-nm">pool_head_excl</g) || []).length === 1, "总览页共有池共享排队任务应去重只出现 1 行");
+
+    // 2. 普通用户视角：他人排队匿名显示「他人排队」+ 卡数/独占 + 安全短状态，绝不泄露他人明细且不误归为队列受阻、不误告警
+    const SU = clone(SA);
+    SU.pool.pools[0].queue.items = [
+      {other: true, kind: "queue", project: null, name: null, gpu_n: 2, excl: "gpu", state: "excl",
+       why: "等待独占资源排空", since: NOW - 40 * 60, start: NOW + 25 * 60, pos: {n: 1, barrier: true}, shared: p0.id, est_host: "srv-a", pool_rank: 1},
+      {kind: "queue", project: "proj-a", name: "my_pool_task", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",
+       host: null, est_host: null, shared: p0.id, backlog: false, gpu_n: 1, excl: null, state: "vram",
+       why: "显存不够：要 24 GiB", since: NOW - 15 * 60, start: NOW + 50 * 60, pos: {n: 2, barrier: false, behind: [null, "他人任务"]}, pool_rank: 2},
+      {other: true, kind: "queue", project: null, name: null, gpu_n: 4, excl: "host", state: "backlog",
+       why: "共享队列待认领排队", since: null, start: NOW + 2 * H, pos: null, shared: p0.id, backlog: true, pool_rank: 3},
+    ];
+    SU.hosts[0].status.waiting = [
+      {other: true, kind: "queue", project: null, name: null, gpu_n: 2, excl: "gpu", state: "excl",
+       why: "等待独占资源排空", since: NOW - 40 * 60, start: NOW + 25 * 60, pos: {n: 1, barrier: true}},
+      {kind: "queue", project: "proj-a", name: "my_pool_task", root: "/data/me/proj-a/ps", queue: "jobs/s.txt", link: "proj-a",
+       gpu_n: 1, excl: null, state: "vram", why: "显存不够：要 24 GiB", since: NOW - 15 * 60, start: NOW + 50 * 60, pos: {n: 2, barrier: false, behind: [null, "他人任务"]}},
+    ];
+    SU.hosts[1].status.waiting = [];
+    const USER_ME = {name: "alice", role: "user", admin: false, ops: false, write: true, own: ["proj-a"], hosts: ["srv-a", "srv-b"], pools: [p0.host_id], pool_member: true};
+    const CU = accCtx(SU, USER_ME, "#/pool");
+    const poolUser = page(CU, "#/pool");
+    clean(poolUser, "#859 普通用户算力池页");
+    has(poolUser, "共 3 · 本人 1 / 他人 2", "普通用户池卡排队标题应分本人与他人计数");
+    has(poolUser, "他人排队", "普通用户应看到匿名他人排队占位");
+    has(poolUser, "my_pool_task", "普通用户本人任务应完整展示");
+    has(poolUser, "等待独占资源排空", "匿名行悬停仅含安全通用短文案");
+    ok(!poolUser.includes("pool_other_secret") && !poolUser.includes("secret_ckpt"), "普通用户视图严禁泄露他人任务明细");
+    const homeUser = page(CU, "#/");
+    clean(homeUser, "#859 普通用户总览页");
+    has(homeUser, "他人排队", "总览页应展示普通用户前方匿名占位行");
+    ok(!homeUser.includes("队列受阻"), "匿名等待项（other:true, name:null）不得误归为队列受阻");
+    const userAlerts = run(CU, "alertsOf(D.hosts[0])");
+    ok(!userAlerts.some(a => /null|undefined|他人排队/.test(a.msg)), "匿名等待项不得误触发主机告警");
+
+    // 3. 无排队态：保持单行轻量提示不占高度
+    const SE = clone(SA);
+    SE.pool.pools[0].queue = {lists: 1, claims: {"srv-a": 1}, backlog: 0, items: []};
+    const poolEmpty = page(accCtx(SE, ADMIN_ME, "#/pool"), "#/pool");
+    has(poolEmpty, "当前无排队任务 · 共享清单 1 条；认领中 srv-a 1 行", "有活跃共享清单但无排队时应展示单行轻量提示");
+    ok(!poolEmpty.includes('<table class="waittbl'), "无排队时不应渲染空排队表");
   });
 };
