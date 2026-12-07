@@ -1370,5 +1370,67 @@ module.exports = function register(ctx) {
     ok(run(U, 'homePrefsKey("d")') !== run(C, 'homePrefsKey("d")'), "不同角色/账号偏好键必须隔离");
     const E = ovCtx(OVE, RRE, "#/");
     clean(drw(E, "#/home/custom"), "#790 恶意快照自定义抽屉");
+
+    // 10. Codex 复审回归：
+    // (a) P1：默认场景预设「实验聚焦」必须复用 defaultHomePrefs，不得维护双份默认定义
+    ok(run(C, '(() => { let hits = 0; const orig = defaultHomePrefs; defaultHomePrefs = vp => { hits++; return orig(vp); }; const r = HOME_PRESETS.find(p => p.id === "focus").build("d"); defaultHomePrefs = orig; return hits === 1 && sameHomePrefs(r, defaultHomePrefs("d")); })()'),
+      "实验聚焦预设 build 必须调用 defaultHomePrefs 唯一生成入口");
+
+    // (b) P2：隐藏 tasks / projects 时，点击指向隐藏模块的 KPI 应先自动恢复模块再定位，悬停提示同步说明
+    run(C, 'saveHomePrefs({...defaultHomePrefs("d"), hidden: ["tasks", "projects"]}); render("keep")');
+    const vHidKpi = el(C, "view").innerHTML;
+    ok(!vHidKpi.includes('id="hmod-tasks"') && !vHidKpi.includes('id="hmod-projects"'), "隐藏后不应渲染 tasks 与 projects");
+    has(vHidKpi, "点击显示并定位到任务列表", "tasks 隐藏时 KPI 悬停应提示点击显示并定位");
+    has(vHidKpi, "点击显示并定位到项目与调度", "projects 隐藏时 KPI 悬停应提示点击显示并定位");
+    for (const mod of ["tasks", "projects"]) {
+      const fakeKpi = {dataset: {hjump: `hmod-${mod}`}, closest: sel => sel === "[data-hjump]" ? fakeKpi : null};
+      fire(C, "click", fakeKpi);
+      ok(!run(C, "homePrefs().hidden").includes(mod) && el(C, "view").innerHTML.includes(`id="hmod-${mod}"`),
+        `点击指向隐藏模块 ${mod} 的 KPI 应自动恢复显示该模块`);
+    }
+
+    // (c) P2：可置顶重排列表项（.prow / .hrow / .hc / .hpool / .hcust-chip）均须带基于实体 ID 的稳定 data-mk，morphKids 重排保持节点与焦点实体一致
+    run(C, 'homeCustomAct("reset"); toggleHomePin("project", "proj-b"); toggleHomePin("host", "srv-b");');
+    const vMk = el(C, "view").innerHTML;
+    has(vMk, 'data-pid="proj-b" data-mk="p:proj-b"', "项目行须带稳定 data-mk");
+    has(vMk, 'data-hid="srv-b" data-mk="hr:srv-b"', "紧凑主机行须带稳定 data-mk");
+    run(C, 'setHomeHostMode("card"); render("keep")');
+    has(el(C, "view").innerHTML, 'data-hcard="wall" data-mk="hc:srv-b"', "卡片主机须带稳定 data-mk");
+    const dMk = drw(C, "#/home/custom");
+    has(dMk, 'class="hcust-chip" data-mk="pin:p:proj-b"', "置顶项目芯片须带稳定 data-mk");
+    has(dMk, 'class="hcust-chip" data-mk="pin:h:srv-b"', "置顶主机芯片须带稳定 data-mk");
+    // 用最小 DOM 树直接喂 morphKids 验证：置顶 proj-b 后，原聚焦在 proj-b 按钮上的节点随行挪到首位，data-pin-id 不被改写成 proj-a
+    const movedOk = run(C, `(() => {
+      class N {
+        constructor(tag, a = {}, k = []) {
+          this.nodeType = 1; this.nodeName = tag.toUpperCase(); this._a = new Map(Object.entries(a));
+          this.parentNode = null; this.kids = [];
+          for (const c of k) { c.parentNode = this; this.kids.push(c); }
+        }
+        get id() { return this._a.get("id") || ""; }
+        get attributes() { return [...this._a].map(([name, value]) => ({name, value})); }
+        hasAttribute(n) { return this._a.has(n); }
+        getAttribute(n) { return this._a.has(n) ? this._a.get(n) : null; }
+        setAttribute(n, v) { this._a.set(n, String(v)); }
+        removeAttribute(n) { this._a.delete(n); }
+        get firstChild() { return this.kids[0] || null; }
+        get nextSibling() { const p = this.parentNode; return p ? p.kids[p.kids.indexOf(this) + 1] || null : null; }
+        insertBefore(n, ref) {
+          if (n.parentNode) n.parentNode.kids.splice(n.parentNode.kids.indexOf(n), 1);
+          n.parentNode = this;
+          this.kids.splice(ref ? this.kids.indexOf(ref) : this.kids.length, 0, n);
+          return n;
+        }
+        removeChild(n) { this.kids.splice(this.kids.indexOf(n), 1); n.parentNode = null; return n; }
+      }
+      const mkRow = (id, on) => new N("div", {class: on ? "prow pinned" : "prow", "data-pid": id, "data-mk": "p:" + id},
+        [new N("button", {class: on ? "pin-btn on" : "pin-btn", "data-hpin": "project", "data-pin-id": id})]);
+      const from = new N("div", {class: "prows"}, [mkRow("proj-a", false), mkRow("proj-b", false)]);
+      const focusedBtn = from.kids[1].kids[0];
+      const to = new N("div", {class: "prows"}, [mkRow("proj-b", true), mkRow("proj-a", false)]);
+      morphKids(from, to);
+      return from.kids[0].kids[0] === focusedBtn && focusedBtn.getAttribute("data-pin-id") === "proj-b";
+    })()`);
+    ok(movedOk, "morphKids 置顶重排后，原焦点按钮节点必须随 proj-b 移动到首位且保持 data-pin-id=proj-b");
   });
 };

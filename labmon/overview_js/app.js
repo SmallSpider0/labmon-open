@@ -544,7 +544,14 @@ document.addEventListener("click", e => {
   }
   const hj = e.target.closest?.("[data-hjump]");
   if (hj && !e.target.closest("a, button, input, .popw") && !selecting()) {
-    const target = document.getElementById(hj.dataset.hjump);
+    const jumpId = hj.dataset.hjump || "";
+    if (jumpId.startsWith("hmod-")) {
+      const modId = jumpId.slice(5);
+      if (HOME_MOD_IDS.includes(modId) && homePrefs().hidden.includes(modId)) {
+        homeCustomAct("vis", {id: modId, on: true});
+      }
+    }
+    const target = document.getElementById(jumpId);
     if (target) {
       target.scrollIntoView?.({behavior: "smooth", block: "start"});
       target.classList?.remove("jump-hi");

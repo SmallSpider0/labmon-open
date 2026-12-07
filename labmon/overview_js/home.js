@@ -329,7 +329,7 @@ function hostCard(h, opts = {}) {
   const clickTarget = DH.host(h.id);
   const mainAttr = isPage ? "" : ` tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情"`;
   const pinHtml = opts.pinnable ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
-  return `<article class="hc${offCls}${isPage ? " hc-page" : ""}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-hcard="${esc(mode)}">`
+  return `<article class="hc${offCls}${isPage ? " hc-page" : ""}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-hcard="${esc(mode)}" data-mk="hc:${esc(h.id)}">`
     + `<div class="hc-main"${mainAttr}>`
     + `<div class="hc-hd"><div class="hc-t">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hc-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${stNote}${tagsHtml ? `<span class="hc-tags">${tagsHtml}</span>` : ""}</div>`
     + `<div class="hc-meta">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}</div></div>`
@@ -359,11 +359,11 @@ function defaultHomePrefs(vp = homeViewportKind()) {
 }
 const HOME_PRESETS = [
   {id: "focus", name: "实验聚焦", desc: "项目与任务优先，日常跑实验默认",
-    build: () => ({v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: [], hostMode: "compact", tlOpen: true})},
+    build: vp => defaultHomePrefs(vp)},
   {id: "ops", name: "全局运维", desc: "主机概况前置、卡片展示，适合盯机运维",
-    build: () => ({v: HOME_PREFS_VER, order: ["kpi", "hosts", "tasks", "projects", "svc", "rec", "colab"], hidden: [], hostMode: "card", tlOpen: true})},
+    build: vp => ({...defaultHomePrefs(vp), order: ["kpi", "hosts", "tasks", "projects", "svc", "rec", "colab"], hostMode: "card", tlOpen: true})},
   {id: "minimal", name: "极简盯屏", desc: "仅留指标、项目与任务，折叠时间线与低频区",
-    build: () => ({v: HOME_PREFS_VER, order: [...HOME_MOD_IDS], hidden: ["hosts", "colab", "svc", "rec"], hostMode: "compact", tlOpen: false})},
+    build: vp => ({...defaultHomePrefs(vp), hidden: ["hosts", "colab", "svc", "rec"], tlOpen: false})},
 ];
 function normHomePrefs(raw, vp = homeViewportKind()) {
   const def = defaultHomePrefs(vp);
@@ -494,7 +494,7 @@ function hostCompactRow(h, opts = {}) {
   const offCls = !info || (!h.worker_up && !h.worker_slow) ? " off" : "";
   const clickTarget = DH.host(h.id);
   const pinHtml = opts.pinnable !== false ? pinBtn("host", h.id, h.label || h.id, !!opts.pinned) : "";
-  return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情">`
+  return `<div class="hrow${offCls}${sel}${opts.pinned ? " pinned" : ""}" data-hid="${esc(h.id)}" data-mk="hr:${esc(h.id)}"><div class="hrow-main" tabindex="0" role="button" data-go="${esc(clickTarget)}" aria-label="${esc(h.label || h.id)} 的详情">`
     + `<div class="hrow-l">${pinHtml}<span class="cdot" style="background:${hostDot(h)}"></span><b class="hrow-name">${esc(h.label || h.id)}</b>${hostStateBadge(h, now)}${stNote}${tagsHtml ? `<span class="hrow-tags">${tagsHtml}</span>` : ""}</div>`
     + `<div class="hrow-m">${gpuHtml}${extraMid ? `<span class="hrow-ex">${extraMid}</span>` : ""}</div>`
     + `<div class="hrow-r">${jobSum}${metaTail ? `<span class="hc-lease nw">${metaTail}</span>` : ""}${icon("chevr")}</div>`
@@ -572,7 +572,7 @@ function projectsSchedCard() {
       const needShare = showShare(sp);
       const ctlHtml = sp ? `<div class="prow-ctl">${schedW(sp)}${canWrite(p.id) ? schedBtns(sp) : ""}</div>` : "";
       const shareHtml = needShare ? `<div class="prow-share"><span class="sm mut nw">已用 / 应得</span>${shareBar(sp)}</div>` : "";
-      return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
+      return `<div class="prow${pinned ? " pinned" : ""}" data-pid="${esc(p.id)}" data-mk="p:${esc(p.id)}" data-go="${esc(href)}" tabindex="0">`
         + `<div class="prow-main"><div class="prow-hd">${pinBtn("project", p.id, p.title || p.id, pinned)}<span class="dot" style="background:${color(p.id)}"></span><a class="prow-title" href="${esc(href)}">${esc(p.title || p.id)}</a>${badges}</div>`
         + `<div class="prow-meta">${actHtml}${etaHtml}${mkHtml}${wtHtml}</div></div>`
         + (ctlHtml ? `<div class="prow-side">${ctlHtml}</div>` : "")
@@ -623,7 +623,7 @@ function homeHostsCard(opts = {}) {
           const up = pg.hosts.filter(h => h.worker_up).length;
           const gpus = pg.hosts.reduce((a, h) => a + (h.status?.info?.gpus?.length || 0), 0);
           const runs = pg.hosts.reduce((a, h) => a + jobsOf(h).length, 0);
-          return `<div class="hpool"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
+          return `<div class="hpool" data-mk="hp:${esc(fk)}"><div class="hpool-gh${folded ? " fold" : ""}" data-pfold="tbl:${esc(fk)}" role="button" tabindex="0" aria-expanded="${!folded}">`
             + `<span class="pgh-in">${icon("chev")}<b>${esc(pg.label)}</b>`
             + `<span class="sm mut">在线 ${up}/${pg.hosts.length} 台 · ${gpus} 卡${runs ? ` · 运行 ${runs}` : ""}</span>`
             + `${folded ? `<span class="sm mut">（已折叠）</span>` : ""}</span></div>`
@@ -723,11 +723,17 @@ function home(opts = {}) {
   const na = al.length + fal.length + dal.length + pal.length + (poolErr ? 1 : 0);
   const selfView = LIVE && ME && !ME.admin, fLbl = selfView ? "我的服务器" : "平台服务器", fHref = "#/hosts/scm";
   const hasLease = !!lease;
+  const prefs = homePrefs();
+  const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
+  const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
+  const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
+  const order = [...new Set([...srcOrder.filter(id => HOME_MOD_IDS.includes(id)), ...HOME_MOD_IDS])];
+  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
   const kpiHtml = `<div class="kpis ${hasLease ? "k5" : "k4"}">
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip("点击定位到任务列表")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-tasks" ${tip(hidden.has("tasks") ? "点击显示并定位到任务列表" : "点击定位到任务列表")}><div class="k">运行 / 等待</div><div class="v">${jobs.length}<small> / ${waits.length} 个任务</small></div><div class="s">${[esc([...new Set(jobs.map(j => isOtherJob(j) ? "他人占用" : j.project))].join("、")), waits.filter(w => w.excl).length ? waits.filter(w => w.excl).length + " 个独占在等" : "", blocked.length ? blocked.length + " 条队列受阻" : ""].filter(Boolean).join("，") || "—"}</div></div>
     <div class="kpi kpi-go" tabindex="0" role="button" data-go="#/hosts" ${tip("点击查看全部主机与每卡显存")}><div class="k">显存</div><div class="v">${pct(gUsed, gTot) ?? "—"}<small>%</small></div><div class="s">${mb2g(gUsed)} / ${mb2g(gTot)} GiB，${gu.length} 张卡${U.v != null ? `，<span ${tip(U.tip)}>${U.span}利用率 ${U.big}</span>` : ""}</div></div>
     ${hasLease ? `<div class="kpi kpi-go" tabindex="0" role="button" data-drw="${esc(DH.host(lease.id))}" ${tip(`点击打开 ${lease.label || lease.id} 详情抽屉`)}><div class="k">最早到期的租期</div><div class="v">${leaseHtml(lease.lease_end)}</div><div class="s">${esc(hostShort(lease))} · ${ts(lease.lease_end)} 到期</div></div>` : ""}
-    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip("点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
+    <div class="kpi kpi-go" tabindex="0" role="button" data-hjump="hmod-projects" ${tip(hidden.has("projects") ? "点击显示并定位到项目与调度" : "点击定位到项目与调度")}><div class="k">预计全部跑完</div><div class="v" style="font-size:19px">${last ? ts(last.t1) : "—"}</div><div class="s" ${mk ? tip(`下一个里程碑：${projName(mk.p.id, {plain: true})}${mk.label} ${ts(mk.ts)}`) : ""}>${last ? `${projName(last.p)}剩 ${dur(last.t1 - now)}` : prepAll ? PREP_END : "没有排队的任务"}${mk ? `，离 ${mk.p.id === last?.p ? "" : projName(mk.p.id)}${esc(mk.label)} ${dur(mk.ts - now)}` : ""}</div></div>
     <div class="kpi kpi-go" tabindex="0" role="button" ${na ? 'data-hjump="home-alerts"' : 'data-go="#/hosts"'} ${tip(na ? "点击定位到告警详情" : "点击查看全部主机状态")}><div class="k">告警</div><div class="v" style="color:${na ? "var(--bad)" : "var(--ok)"}">${na}<small> 条</small></div><div class="s">${na ? (fal.length || dal.length || pal.length || poolErr ? "含" + [fal.length ? `${fLbl} ${fal.length} 条` : "", dal.length ? `共享盘 ${dal.length} 条` : "", pal.length ? `项目 ${pal.length} 条` : "", poolErr ? "算力池配置错误" : ""].filter(Boolean).join("、") + "，" : "") + "见下方" : `${D.hosts.filter(h => h.worker_up).length} / ${D.hosts.length} 台 worker 在跑`}</div></div></div>`;
   let alertsHtml = "";
   if (na) {
@@ -760,9 +766,6 @@ function home(opts = {}) {
       {id: "events", name: "事件", note: recNote({}, 20), body: () => recSlice({}, 20)},
       {id: "ovr", name: "临时指令", note: ovr.length ? `${ovr.length} 条` : "无", body: () => ovrTable(ovr, true)}]);
   };
-  const prefs = homePrefs();
-  const effHostMode = opts.hostMode === "card" || opts.hostMode === "compact" ? opts.hostMode : prefs.hostMode;
-  const effTlOpen = opts.tlOpen != null ? !!opts.tlOpen : prefs.tlOpen;
   const renderMod = {
     kpi: () => kpiHtml,
     projects: () => projectsSchedCard(),
@@ -772,9 +775,6 @@ function home(opts = {}) {
     svc: () => svcCard(),
     rec: () => renderRec(),
   };
-  const srcOrder = Array.isArray(opts.order) && opts.order.length ? opts.order : prefs.order;
-  const order = [...new Set([...srcOrder.filter(id => HOME_MOD_IDS.includes(id)), ...HOME_MOD_IDS])];
-  const hidden = new Set(Array.isArray(opts.hidden) ? opts.hidden.filter(id => HOME_MOD_IDS.includes(id)) : prefs.hidden);
   const activeOrder = order.filter(id => !hidden.has(id));
   const svcAlertHtml = hidden.has("svc") ? svcHiddenAlertBar() : "";
   const safetyHtml = alertsHtml + svcAlertHtml;
@@ -847,11 +847,11 @@ function homeCustomDrawer() {
   const pinChips = [
     ...pins.projects.filter(id => visProjById.has(id)).map(id => {
       const p = visProjById.get(id);
-      return `<span class="hcust-chip">${icon("starf")}<span>项目：${esc(p.title || id)}</span><button type="button" class="hcust-x" data-hcm="unpin" data-kind="project" data-id="${esc(id)}" aria-label="取消置顶项目 ${esc(p.title || id)}">${icon("x")}</button></span>`;
+      return `<span class="hcust-chip" data-mk="pin:p:${esc(id)}">${icon("starf")}<span>项目：${esc(p.title || id)}</span><button type="button" class="hcust-x" data-hcm="unpin" data-kind="project" data-id="${esc(id)}" aria-label="取消置顶项目 ${esc(p.title || id)}">${icon("x")}</button></span>`;
     }),
     ...pins.hosts.filter(id => visHostById.has(id)).map(id => {
       const h = visHostById.get(id);
-      return `<span class="hcust-chip">${icon("starf")}<span>主机：${esc(h.label || id)}</span><button type="button" class="hcust-x" data-hcm="unpin" data-kind="host" data-id="${esc(id)}" aria-label="取消置顶主机 ${esc(h.label || id)}">${icon("x")}</button></span>`;
+      return `<span class="hcust-chip" data-mk="pin:h:${esc(id)}">${icon("starf")}<span>主机：${esc(h.label || id)}</span><button type="button" class="hcust-x" data-hcm="unpin" data-kind="host" data-id="${esc(id)}" aria-label="取消置顶主机 ${esc(h.label || id)}">${icon("x")}</button></span>`;
     }),
   ];
   const pinsBody = pinChips.length
