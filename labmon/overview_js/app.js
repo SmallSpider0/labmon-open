@@ -287,8 +287,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("extf" in d) return extInput(t, "change");
   if ("plf" in d) return poolInput(t, "change");
   if (d.hcm === "vis" && d.id) return homeCustomAct("vis", {id: d.id, on: t.checked});
-  if (d.hcm === "tl") return homeCustomAct("tl", {on: t.checked});
-  if (d.hcm === "task-list") return homeCustomAct("task-list", {on: t.checked});
+  if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
   if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
@@ -533,12 +532,9 @@ document.addEventListener("click", e => {
   const ha = e.target.closest?.("[data-hact]");
   if (ha) {
     const act = ha.dataset.hact;
-    if (act === "tl-toggle") {
-      setHomeTlOpen(!homeTlOpen());
-      return render(false);
-    }
-    if (act === "tasklist-toggle") {
-      setHomeTaskListOpen(!homeTaskListOpen());
+    if (act === "tl-toggle" || act === "tasklist-toggle") {
+      const isTl = act === "tl-toggle";
+      (isTl ? setHomeTlOpen : setHomeTaskListOpen)(!(isTl ? homeTlOpen() : homeTaskListOpen()));
       return render(false);
     }
     if (act === "host-mode") {

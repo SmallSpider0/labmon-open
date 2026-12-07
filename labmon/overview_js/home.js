@@ -1006,16 +1006,11 @@ function homeCustomAct(act, d = {}) {
     saveHomePrefs({...p, hostMode: v}, vp);
     return render("keep");
   }
-  if (act === "tl") {
+  if (act === "tl" || act === "task-list") {
+    const field = act === "tl" ? "tlOpen" : "taskListOpen";
     const on = !!d.on;
     const hidden = on ? p.hidden.filter(x => x !== "tasks") : p.hidden;
-    saveHomePrefs({...p, tlOpen: on, hidden}, vp);
-    return render("keep");
-  }
-  if (act === "task-list") {
-    const on = !!d.on;
-    const hidden = on ? p.hidden.filter(x => x !== "tasks") : p.hidden;
-    saveHomePrefs({...p, taskListOpen: on, hidden}, vp);
+    saveHomePrefs({...p, [field]: on, hidden}, vp);
     return render("keep");
   }
   if (act === "vis" && HOME_MOD_IDS.includes(d.id)) {
