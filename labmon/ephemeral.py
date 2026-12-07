@@ -1452,7 +1452,7 @@ def sync_agent_state(
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
-            if old_state == "online" and not lost_jobs:
+            if old_state == "online" and released and not lost_jobs:
                 label = str(rec.get("label") or hid)
                 iid = str(rec.get("instance_id") or "")
                 close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
@@ -1579,24 +1579,10 @@ def _expire_unlocked(t: float) -> list[dict]:
                     rec["release_reason"] = "交棒等待超时：未收到后续任务，实例可能仍在计费，请确认已 colab stop"
                     rec["down_reason"] = None
                     rec["lost_jobs"] = []
-                    iid = str(rec.get("instance_id") or "")
-                    iid_s = f"（{iid}）" if iid else ""
-                    log_events([{
-                        "kind": "ephemeral_closed", "host": hid, "project": rec["project"],
-                        "ephemeral": True, "instance_id": iid or None,
-                        "msg": f"临时主机 {rec.get('label') or hid}{iid_s} 交棒等待超时已结束",
-                    }], t)
                 else:
                     rec["jobs"] = _strip_legacy_queued(rec.get("jobs"))
                     rec["down_reason"] = None
                     rec["lost_jobs"] = []
-                    iid = str(rec.get("instance_id") or "")
-                    iid_s = f"（{iid}）" if iid else ""
-                    log_events([{
-                        "kind": "ephemeral_closed", "host": hid, "project": rec["project"],
-                        "ephemeral": True, "instance_id": iid or None,
-                        "msg": f"临时主机 {rec.get('label') or hid}{iid_s} 无任务离线已结束",
-                    }], t)
                 save_json(_file(hid), rec)
                 _record_colab_ended_unlocked(rec, rec["down_at"])
         if rec.get("state") == "down":
@@ -1912,7 +1898,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
         save_json(_file(hid), rec)
         if closing and down_at is not None:
             _record_colab_ended_unlocked(rec, float(down_at))
-            if old is not None and old.get("state") == "online" and same_inst and not lost_jobs:
+            if old is not None and old.get("state") == "online" and same_inst and released and not lost_jobs:
                 close_tail = f"：{release_reason}" if release_reason and release_reason != "已正常释放" else ""
                 log_events([{
                     "kind": "ephemeral_closed", "host": hid, "project": pid,

@@ -374,6 +374,73 @@ class EphemeralUnitTest(unittest.TestCase):
         self.assertIn("ag_curr", ag_ids)
         self.assertTrue(any(a["name"] == "ag_prev_fail" and a["lane"] == "colab-ag-fill:new.txt" for a in ag_snap["attempts"]))
 
+    def test_ephemeral_review_fixes_p1_p2_regressions(self):
+        """#816 Codex 审查回归：
+        1) P1：实例 1 成功、实例 2 重跑失败、实例 3 上线后，job_state 与 board_deps_snapshot 仍取最新 failed，不被回填的旧 done 覆盖；
+        2) P2：closing=True 但 released=False（推模式与临时 Agent）以及无任务超时均不写 ephemeral_closed；
+        3) P2：临时 Agent 不同 (root, queue) 同名同起点任务回填互不去重吞并。"""
+        from labmon import overview as OV, waits as W
+        now = time.time()
+        PJ.set_compute("proj-a", [], "boss")
+        cfg = PJ.load_cfg("proj-a")
+
+        # 1) P1：实例 1 done → 实例 2 failed → 实例 3 运行别的任务
+        j1 = [{"id": "job_rerun", "status": "done", "gpus": [0], "start_ts": now - 4000, "end_ts": now - 3600, "rc": 0}]
+        EP.push(_sample_payload(host_id="colab-p1", instance_id="p1-i1", client_t=now - 3600, jobs=j1), who="boss", t=now - 3600)
+        EP.push({**_sample_payload(host_id="colab-p1", instance_id="p1-i1", client_t=now - 3590, closing=True, jobs=j1), "released": True}, who="boss", t=now - 3590)
+        j2 = [{"id": "job_rerun", "status": "failed", "gpus": [0], "start_ts": now - 2000, "end_ts": now - 1800, "rc": 1}]
+        EP.push(_sample_payload(host_id="colab-p1", instance_id="p1-i2", client_t=now - 1800, jobs=j2), who="boss", t=now - 1800)
+        EP.push({**_sample_payload(host_id="colab-p1", instance_id="p1-i2", client_t=now - 1790, closing=True, jobs=j2), "released": True}, who="boss", t=now - 1790)
+        j3 = [{"id": "job_other", "status": "running", "gpus": [0], "start_ts": now - 300}]
+        EP.push(_sample_payload(host_id="colab-p1", instance_id="p1-i3", client_t=now - 30, jobs=j3), who="boss", t=now - 30)
+        with mock.patch.object(C.time, "time", return_value=now), mock.patch.object(EP.time, "time", return_value=now):
+            snap = C.collect(cfg)
+        self.assertTrue(any(j["id"] == "job_rerun" and j.get("from_usage") for j in snap["jobs"]))
+        st = W.job_state(snap, "job_rerun", DB.query_usage(project="proj-a", name="job_rerun"))
+        self.assertEqual(st["st"], "failed")
+        deps_snap = W.board_deps_snapshot(t=now)
+        self.assertEqual(deps_snap["jobs"].get(("proj-a", "job_rerun"), {}).get("st"), "failed")
+
+        # 2) P2：closing=True, released=False（推模式 & Agent）以及空机超时均不写 ephemeral_closed
+        EP.push(_sample_payload(host_id="colab-unrel", instance_id="u1", client_t=now - 500, jobs=[]), who="boss", t=now - 500)
+        EP.push({**_sample_payload(host_id="colab-unrel", instance_id="u1", client_t=now - 490, closing=True, jobs=[]), "released": False}, who="boss", t=now - 490)
+        self.assertFalse(any(e.get("kind") == "ephemeral_closed" for e in RC.records(host="colab-unrel")))
+        EP.register_agent({"project": "proj-a", "host_id": "colab-ag-unrel", "instance_id": "au1"}, who="boss", t=now - 500)
+        EP.sync_agent_state("colab-ag-unrel", meta={"closing": True, "released": False}, instance_id="au1", t=now - 490)
+        self.assertFalse(any(e.get("kind") == "ephemeral_closed" for e in RC.records(host="colab-ag-unrel")))
+        EP.push(_sample_payload(host_id="colab-idle-tmo", instance_id="it1", ttl_s=180, client_t=now - 500, jobs=[]), who="boss", t=now - 500)
+        EP.tick(t=now)
+        self.assertFalse(any(e.get("kind") == "ephemeral_closed" for e in RC.records(host="colab-idle-tmo")))
+
+        # 3) P2：同一临时 Agent 不同 (root, queue) 同名同起点 done 记录回填互不吞并
+        EP.register_agent({"project": "proj-a", "host_id": "colab-mq", "instance_id": "mq1"}, who="boss", t=now - 600)
+        OV._keep_usage(ST.state_dir(), "colab-mq", [
+            {"t0": round(now - 500), "t1": round(now - 400), "name": "same_name", "project": "proj-a",
+             "root": "/tmp/labmon/colab-mq", "queue": "q1.txt", "gpus": ["g0"], "rc": "0"},
+            {"t0": round(now - 500), "t1": round(now - 390), "name": "same_name", "project": "proj-a",
+             "root": "/tmp/labmon/colab-mq", "queue": "q2.txt", "gpus": ["g0"], "rc": "0"},
+        ], now, {"g0": 0})
+        mq_rec = EP.load_json(EP._file("colab-mq"), {})
+        mq_host = EP._agent_host_cfg(mq_rec)
+        q1 = {"id": "colab-mq:q1.txt", "name": "q1.txt", "host": "colab-mq", "root": "/tmp/labmon/colab-mq", "jobs": "q1.txt",
+              "type": "gpu_queue", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}
+        q2 = {"id": "colab-mq:q2.txt", "name": "q2.txt", "host": "colab-mq", "root": "/tmp/labmon/colab-mq", "jobs": "q2.txt",
+              "type": "gpu_queue", "discover": False, "reg": True, "reg_live": True, "hide_done_hours": 24, "read_via": None, "label": ""}
+        mq_probe = {
+            "t": now, "gpu": [{"i": 0, "uuid": "g0", "name": "L4", "util": 10, "used": 1000, "total": 24000}],
+            "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [],
+            "queues": {
+                "colab-mq:q1.txt": {"jobs": [], "done": {}, "failed": {}, "current": [], "activity": now, "lock_alive": True},
+                "colab-mq:q2.txt": {"jobs": [], "done": {}, "failed": {}, "current": [], "activity": now, "lock_alive": True},
+            },
+        }
+        with mock.patch.object(C.time, "time", return_value=now):
+            mq_snap = C.build(dict(cfg, hosts=[mq_host], queues=[q1, q2]), {"colab-mq": (mq_probe, None)}, PJ.out_dir("proj-a"), {"ok": True, "since": None}, {})
+        by_lane = {ln["id"]: ln for ln in mq_snap["lanes"]}
+        self.assertEqual(by_lane["colab-mq:q1.txt"]["done"], 1)
+        self.assertEqual(by_lane["colab-mq:q2.txt"]["done"], 1)
+        self.assertEqual(len([j for j in mq_snap["jobs"] if j["id"] == "same_name"]), 2)
+
     def test_duplicate_job_drive_low_disk_isolation_and_collect_wait_status(self):
         t0 = time.time() - 200.0
         # 两台在线实例同时跑同一个 colab_s1，且第二台云盘剩 0.5 GiB（< 1 GiB）

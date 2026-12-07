@@ -2375,15 +2375,16 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
     rows = DB.query_usage(hosts=list(lanes_by_host), project=cfg["id"], since_t=t - hide_s, st_in=("done",))
     if not rows:
         return
-    lane_to_host = {ln["id"]: hid for hid, lns in lanes_by_host.items() for ln in lns}
-    exist_starts: dict[tuple[str, str], list[float]] = {}
+    lane_meta = {ln["id"]: (hid, str(ln.get("root") or ""), str(ln.get("queue") or "")) for hid, lns in lanes_by_host.items() for ln in lns}
+    exist_starts: dict[tuple[str, str, str, str], list[float]] = {}
     for j in snap["jobs"]:
-        hid = lane_to_host.get(j.get("lane"))
-        if not hid or not j.get("id"):
+        meta = lane_meta.get(j.get("lane"))
+        if not meta or not j.get("id"):
             continue
         s_val = j.get("start_ts")
         if s_val is not None:
-            exist_starts.setdefault((hid, str(j["id"])), []).append(float(s_val))
+            hid, l_root, l_queue = meta
+            exist_starts.setdefault((hid, l_root, l_queue, str(j["id"])), []).append(float(s_val))
     for hid, r in rows:
         h_lanes = lanes_by_host.get(hid)
         if not h_lanes:
@@ -2395,7 +2396,8 @@ def _backfill_ephemeral_done(cfg: dict, snap: dict, work: dict, t: float) -> Non
         s0, e1 = float(s_raw), float(t_raw)
         if e1 < s0:
             s0 = e1
-        prev_starts = exist_starts.setdefault((hid, jid), [])
+        r_root, r_queue = str(r.get("root") or ""), str(r.get("queue") or "")
+        prev_starts = exist_starts.setdefault((hid, r_root, r_queue, jid), [])
         if any(abs(ps - s0) <= 5.0 for ps in prev_starts):
             continue
         prev_starts.append(s0)
