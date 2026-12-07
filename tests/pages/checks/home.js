@@ -208,6 +208,8 @@ module.exports = function register(ctx) {
   });
   t("overview", "#645/#789 管理员总览「项目与调度」融合卡只列本人项目（与普通用户 #441 同口径），应得照旧按全站人数；算力池页的调度卡仍列全部、能改他人权重", () => {
     const snap = clone(OV);
+    snap.sched.projects[0].person = "ME";
+    snap.sched.projects[1].person = "ME";
     snap.sched.projects.push({id: "proj-x", person: "bob", pk: "kb", puse: 9.0, pw: 1, w: 3, use: 9.0, cards: 2, queued: 1, waiting: 1, wait_avg: null, wait_n: 0, focus: null, paused: null});
     snap.sched.use_sum += 9.0;
     const A = accCtx(snap, ADMIN_ME);
@@ -224,6 +226,31 @@ module.exports = function register(ctx) {
     const pool = page(A, "#/pool"); clean(pool, "管理员算力池页");
     has(pool, 'data-sch="wu" data-p="proj-x"', "算力池页的调度卡仍能改他人项目的权重"); has(pool, "<b>bob</b>");
     ok(!run(accCtx(OV, ADMIN_ME), "projectsSchedCard()").includes("全部项目 →</a>"), "没藏项目时不写入口");
+    // #832：真实 /api/me 字段为 fleet_person（无 person）：管理员总览含排在前面的历史无主项目（归属另一默认管理员人员）时，
+    // mySchedGroup 必须严格按 ME.fleet_person 匹配本人组，绝不冒用首组；无匹配本人项目时不渲染错误的「我的竞争期份额」
+    const snapMix = clone(OV);
+    snapMix.projects = [
+      {...OV.projects[0], id: "proj-legacy", title: "历史无主", owner: null},
+      {...OV.projects[1], id: "proj-mine", title: "管理员本人", owner: "boss"},
+    ];
+    snapMix.sched = {
+      ...OV.sched, use_sum: 20.0, cuse_sum: 20.0, contended: true, people_n: 2, cpeople_n: 2, cpeople_w: 3.0,
+      projects: [
+        {...OV.sched.projects[0], id: "proj-legacy", person: "LEGACY_ADMIN", pk: "k-leg", puse: 16.0, pw: 1, w: 1, use: 16.0, cards: 1},
+        {...OV.sched.projects[1], id: "proj-mine", person: "ME", pk: "k-me", puse: 4.0, pw: 2, w: 1, use: 4.0, cards: 1},
+      ],
+    };
+    const A2 = accCtx(snapMix, ADMIN_ME);
+    const cardMix = run(A2, "projectsSchedCard()");
+    has(cardMix, "我的竞争期份额", "匹配到 ME.fleet_person 组时应展示本人竞争期份额");
+    has(cardMix, "20% ", "应取 ME(4/20=20%) 而非首组 LEGACY_ADMIN(16/20=80%)");
+    has(cardMix, "/ 67%", "应取 ME 权重 2/(1+2)=67% 而非首组 33%");
+    ok(!cardMix.includes("80% "), "绝不能冒用排在前面的历史无主项目组份额");
+    const snapNoMe = clone(snapMix);
+    snapNoMe.projects = [snapMix.projects[0]];
+    snapNoMe.sched.projects = [snapMix.sched.projects[0]];
+    const A3 = accCtx(snapNoMe, ADMIN_ME);
+    ok(!run(A3, "projectsSchedCard()").includes("我的竞争期份额"), "管理员名下无匹配 fleet_person 的项目时，不应冒用历史无主项目组展示我的竞争期份额");
   });
   t("overview", "#23 人的用量合计取看板按完整用量算的 puse（含已归档、卡上不列的项目），不只加卡上列着的几行", () => {
     const r = run(O, `(() => { const S = D.sched, old = JSON.stringify(S), save = JSON.stringify(S.projects);

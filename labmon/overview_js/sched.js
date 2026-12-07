@@ -243,14 +243,22 @@ function personBar(ps) {
 }
 function mySchedGroup(ps) {
   if (!ps?.length) return [];
-  const mePerson = String(ME?.person || "").trim().toLowerCase();
-  let g = mePerson ? ps.filter(p => String(p.person || "").trim().toLowerCase() === mePerson) : [];
-  if (!g.length) {
+  const mePerson = String(ME?.fleet_person || "").trim().toLowerCase();
+  if (mePerson) {
+    const hit = ps.filter(p => String(p.person || "").trim().toLowerCase() === mePerson);
+    if (hit.length) return hit;
+    // 已绑定 fleet_person 的管理员若名下无匹配项目（仅有其他默认管理员/历史无主项目），绝不冒用首组
+    if (ME?.admin) return [];
+  }
+  // 普通用户（后端 _clean_sched 已裁剪仅含本人项目）或未绑定人员/离线预览：仅当列表只含单一人员键时返回该组
+  const pks = new Set(ps.map(pkOf));
+  if (pks.size === 1) return ps;
+  if (ME && !ME.admin) {
     const first = ps.find(p => p.pk != null) || ps[0];
     const pk = pkOf(first);
-    g = ps.filter(p => pkOf(p) === pk);
+    return ps.filter(p => pkOf(p) === pk);
   }
-  return g;
+  return [];
 }
 // 总览「项目与调度」卡与普通用户算力池页调度卡共用（#832）：多人活跃或存在竞争时顶部紧凑露出「我的竞争期份额」（复用唯一 personBar）
 function myPersonShareStrip(ps) {
