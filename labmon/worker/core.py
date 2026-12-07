@@ -2539,6 +2539,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "external": [dict(self.job_view(e), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
             "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
+                         "shared": (w["q"].get("shared") if w.get("q") else None),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "code": w.get("code"),
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),

@@ -1102,13 +1102,13 @@ function svcCard() {
 // worker 推演（status.plan）：各车道的任务何时开始结束。planEnd 是这台最晚的结束；stuckWhy 是等待中的任务排不上的原因（它那条车道的 stuck：队列按目录与清单认，单元按项目）
 // 共享清单（l.shared，#581）的积压只记在池里那台推演机的推演里、由哪台认领还不定：全局与项目的“全部跑完”照算一次，按主机算（租期）时只算本机在跑的
 // laneEnd 是一条车道最晚的结束（own：共享清单只算在跑的）：/overview.json 的车道带汇总 end、jobs 只留在跑的行（users._lite_plan_todo，#603）；离线导出是全量、按行算
-const planLanes = h => h.status?.plan?.lanes || [], jobsEnd = js => Math.max(0, ...js.map(j => j.t1 || 0));
+const planLanes = h => h?.status?.plan?.lanes || [], jobsEnd = js => Math.max(0, ...js.map(j => j.t1 || 0));
 const laneEnd = (l, own) => own && l.shared ? jobsEnd(l.jobs.filter(j => j.run)) : l.end ?? jobsEnd(l.jobs);
 const planEnd = (h, own) => Math.max(0, ...planLanes(h).map(l => laneEnd(l, own)));
 // 临时主机还在准备（车道 prep，#576）：它的 t1 只给占用条画，各处“全部跑完”按未知算；pid 给了只看这个项目的车道
 const planPrep = (h, pid) => planLanes(h).some(l => l.prep && (!pid || l.project === pid));
 const PREP_END = "临时主机准备中，暂不推演";
-const stuckWhy = x => planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "slot" && l.project === x.project : l.root === x.root && l.queue === x.queue)?.stuck;
+const stuckWhy = x => x?.h ? planLanes(x.h).find(l => l.kind === "slot" ? x.kind === "slot" && l.project === x.project : l.root === x.root && l.queue === x.queue)?.stuck : null;
 // worker 状态里的一条队列（推演的车道、等待项、borrow.late：有 root、queue）对应快照里 projects[].lanes 的那一条（有 label，交给 laneName）；
 // 对不上的（没接入看板的项目）用队列名
 const laneOf = (h, l) => D.projects.flatMap(p => p.lanes || []).find(x => x.host === h.id && x.root === l.root && x.queue === l.queue) || {host: h.id, label: l.queue};
@@ -1462,14 +1462,34 @@ function homeWaitingList(hs) {
   const hostMap = new Map((hs || []).map(h => [h.id, h]));
   const pools = D.pool?.pools || [];
   const poolHostIds = new Set();
+  const managedHostIds = new Set();
   const poolHasItems = new Set();
+  const managedSharedLists = new Set();
+  const normListKey = (root, q) => {
+    if (!root || !q) return "";
+    const r = String(root).replace(/\/+$/, "");
+    const f = String(q).replace(/^\/+/, "");
+    return f.startsWith(r + "/") ? f : `${r}/${f}`;
+  };
   const out = [];
   for (const p of pools) {
     const pHids = (p.hosts || []).map(x => x.id).filter(Boolean);
     for (const hid of pHids) poolHostIds.add(hid);
     if (Array.isArray(p.queue?.items)) {
       poolHasItems.add(p.id);
+      for (const hid of pHids) managedHostIds.add(hid);
+      for (const rg of D.regs || []) {
+        if (rg.host !== p.host_id) continue;
+        for (const q of rg.queues || []) {
+          const lk = normListKey(q.root, q.jobs || q.queue);
+          if (lk) managedSharedLists.add(lk);
+        }
+      }
       for (const item of p.queue.items) {
+        if (item.shared) {
+          const lk = normListKey(item.root, item.queue);
+          if (lk) managedSharedLists.add(lk);
+        }
         const h = item.host ? hostMap.get(item.host) || {id: item.host, label: item.host} : null;
         out.push({...item, h, pool_id: p.id, pool_label: p.label});
       }
@@ -1480,17 +1500,22 @@ function homeWaitingList(hs) {
   for (const h of hs || []) {
     const ws = h.status?.waiting || [];
     const inPool = poolHostIds.has(h.id);
-    const managedByPool = inPool && h.pool_id && poolHasItems.has(h.pool_id);
+    const managedByPool = managedHostIds.has(h.id);
     for (const w of ws) {
+      const shPid = typeof w.shared === "string" ? w.shared : "";
+      const lk = (!isOtherJob(w) && w.root && w.queue) ? normListKey(w.root, w.queue) : "";
+      const managedShared = (shPid && poolHasItems.has(shPid)) || (lk && managedSharedLists.has(lk));
       if (isBlockedQueue(w)) {
-        const bk = inPool ? [h.pool_id || "", w.project || "", w.root || "", w.queue || "", w.why || ""].join("|") : null;
+        const bk = (inPool || shPid || managedShared)
+          ? [shPid || h.pool_id || "", w.project || "", lk || `${w.root || ""}|${w.queue || ""}`, w.why || ""].join("|")
+          : null;
         if (bk && seenBlocked.has(bk)) continue;
         if (bk) seenBlocked.add(bk);
         out.push({...w, h});
       } else if (isWaitTask(w)) {
-        if (managedByPool) continue;
-        if (inPool && !isOtherJob(w) && w.root && w.queue && w.name) {
-          const fk = [h.pool_id || "", w.project || "", w.root, w.queue, w.name].join("|");
+        if (managedByPool || managedShared) continue;
+        if ((inPool || shPid) && !isOtherJob(w) && w.root && w.queue && w.name) {
+          const fk = [shPid || h.pool_id || "", w.project || "", lk, w.name].join("|");
           if (seenFallback.has(fk)) continue;
           seenFallback.add(fk);
         }
@@ -1559,7 +1584,8 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       if (a.pool_id && b.pool_id) return a.pool_id < b.pool_id ? -1 : 1;
       return hi(a) - hi(b);
     }
-    const ra = a.pool_rank ?? a.pos?.n ?? 1e9, rb = b.pool_rank ?? b.pos?.n ?? 1e9;
+    const ra = (usePoolRank || a.pool_id != null) ? (a.pool_rank ?? 1e9) : (a.pos?.n ?? 1e9);
+    const rb = (usePoolRank || b.pool_id != null) ? (b.pool_rank ?? 1e9) : (b.pos?.n ?? 1e9);
     return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
   });
   const qs = (w || []).filter(isBlockedQueue);
@@ -1579,14 +1605,16 @@ function waitingTable(w, showHost, foldOrOpts = false) {
   const row = (x, idx) => {
     const anon = isOtherJob(x);
     const sm = waitStateMeta(x);
-    const rankNum = usePoolRank ? (x.pool_rank ?? x.pos?.n ?? null) : (x.pos?.n ?? x.pool_rank ?? null);
+    const isPoolRow = usePoolRank || x.pool_id != null;
+    const rankNum = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
     const rankHtml = rankNum != null
       ? `#${rankNum}${x.pos?.barrier ? ` <span class="badge b-warn">屏障</span>` : ""}`
       : `<span class="mut">—</span>`;
     const rTip = rankTip(x, jobs);
-    const stWhy = anon ? sm.why : [x.why || sm.why, !x.start && (x.stuck || stuckWhy(x)) ? `推演：${x.stuck || stuckWhy(x)}` : ""].filter(Boolean).join("\n");
+    const stuck = !anon && !x.start ? (x.stuck || stuckWhy(x)) : null;
+    const stWhy = anon ? sm.why : [x.why || sm.why, stuck ? `推演：${stuck}` : ""].filter(Boolean).join("\n");
     const stCell = `<td class="nw" ${stWhy ? tip(stWhy) : ""}><span class="badge b-${sm.tone}">${esc(sm.label)}</span></td>`;
-    const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${(x.stuck || stuckWhy(x)) ? "：" + (x.stuck || stuckWhy(x)) : ""}` : "被临时指令挡住的不推演");
+    const etaTip = x.start ? "" : anon ? tip("暂未排出预计开跑时刻") : tip(x.pos || x.dep || x.backlog ? `推演里排不上${stuck ? "：" + stuck : ""}` : "被临时指令挡住的不推演");
     const mk = anon ? `wa:${idx}:${x.pool_id || x.h?.id || x.host || ""}:${rankNum ?? ""}` : `w:${[x.pool_id || x.h?.id || x.host, x.root, x.queue, x.name].map(v => v ?? "").join("|")}`;
     return `<tr data-mk="${esc(mk)}">`
       + `<td class="sm nw num" ${rTip ? tip(rTip) : ""}>${rankHtml}</td>`
@@ -1607,7 +1635,7 @@ function waitingTable(w, showHost, foldOrOpts = false) {
     + groups.map(grp).join("") + `</table></div>`
     : `<div class="empty">没有任务在等资源。</div>`;
   if (qs.length) s += `<div class="sub">队列受阻</div><div class="scroll"><table class="waittbl wqtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>队列</th>${showHost ? "<th>主机</th>" : ""}<th>原因</th></tr>` + qs.map(x => `<tr><td>${projCell(x)}</td>
-    <td class="sm">${esc((x.queue || "").replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${esc(hostShort(x.h))}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
+    <td class="sm">${esc((x.queue || "").replace(/^jobs\//, ""))}</td>${showHost ? `<td class="nw">${x.h ? esc(hostShort(x.h)) : `<span class="mut">—</span>`}</td>` : ""}<td class="sm mut">${esc(x.why)}</td></tr>`).join("") + `</table></div>`;
   return s;
 }
 

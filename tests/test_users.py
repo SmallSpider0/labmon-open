@@ -2313,6 +2313,27 @@ worker_home = "/data/lab/labmon"
             self.assertNotIn("None", txt)
             self.assertNotIn("bob_secret_job", txt)
 
+        # 5. 旧版 worker（waiting 未写 shared）自动按 shared_lists 推断 shared；不可见池 id 在匿名行中收紧为 True 不泄露
+        st_infer = {
+            "t": T0, "info": {"gpus": []}, "running": [], "external": [], "gpu_procs": [],
+            "shared_lists": [
+                {"root": "/data/bob/ultra-secret", "jobs": "jobs/vis.txt", "project": "bob-secret-proj", "pool": "a100"},
+                {"root": "/data/bob/ultra-secret", "jobs": "jobs/hid.txt", "project": "bob-secret-proj", "pool": "secret-pool-id"},
+            ],
+            "waiting": [
+                {"kind": "queue", "project": "bob-secret-proj", "name": "j_vis", "root": "/data/bob/ultra-secret", "queue": "jobs/vis.txt",
+                 "gpu_n": 1, "why": "显存不够", "since": T0 - 60, "pos": {"n": 1, "barrier": False}},
+                {"kind": "queue", "project": "bob-secret-proj", "name": "j_hid", "root": "/data/bob/ultra-secret", "queue": "jobs/hid.txt",
+                 "gpu_n": 1, "why": "显存不够", "since": T0 - 30, "pos": {"n": 2, "barrier": False}},
+            ],
+            "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+        }
+        cleaned_u = U._clean_host({"id": "b_aid", "status": st_infer}, {"alice-proj"}, admin=False, vis_hosts={"h1", "b_aid"}, vis_pools={"a100"})
+        w_u = cleaned_u["status"]["waiting"]
+        self.assertEqual(w_u[0]["shared"], "a100")
+        self.assertIs(w_u[1]["shared"], True)
+        self.assertNotIn("secret-pool-id", json.dumps(cleaned_u, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()

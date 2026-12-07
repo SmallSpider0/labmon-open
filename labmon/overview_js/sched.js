@@ -1861,9 +1861,10 @@ async function schedAct(act, pid) {
 // 普通用户视角下 D.sched.projects 不含他人项目（#441）：元数据不可见时省略权重与归属，不误写默认「权重 1」或「看板上没有的项目」
 function rankTip(x, ws) {
   const cap = D.sched?.cap_min ?? 30;
+  const isPoolRow = x.pool_id != null;
   if (isOtherJob(x)) {
     const sm = waitStateMeta(x);
-    const rN = x.pool_rank ?? x.pos?.n;
+    const rN = isPoolRow ? (x.pool_rank ?? null) : (x.pos?.n ?? null);
     const lines = [rN != null ? `他人排队 · 排第 ${rN}` : "他人排队"];
     if (x.pos?.barrier) lines.push(`等满 ${cap} 分钟已成屏障：后面的仅放其放行前跑得完的任务`);
     if (x.since) lines.push(`已等 ${dur(D.generated - x.since)}`);
@@ -1871,28 +1872,39 @@ function rankTip(x, ws) {
     return lines.join("\n");
   }
   if (!x.pos) {
-    if (x.held) return "被临时指令挡住，不参与排队";
+    if (x.held) return x.held === "paused" ? "清单已暂停，不参与排队" : "被临时指令挡住，不参与排队";
     if (x.dep) return "依赖还没满足，不参与排队（满足后从那时起排）";
     if (x.backlog) return x.pool_rank != null ? `池内待认领积压 · 顺位 #${x.pool_rank}，按公平份额与空卡顺序自动认领` : "池内待认领积压，按公平份额与空卡顺序自动认领";
     return "";
   }
   const P = x.pos;
-  const same = ws.filter(y => (x.shared ? y.pool_id === x.pool_id : y.h === x.h) && y.pos);
-  const prev = same.find(y => y.pos.n === P.n - 1);
+  const rankN = isPoolRow ? (x.pool_rank ?? P.n) : P.n;
+  const same = isPoolRow
+    ? ws.filter(y => y.pool_id === x.pool_id && (y.pool_rank != null || y.pos))
+    : ws.filter(y => !y.pool_id && y.h && y.h === x.h && y.pos);
+  const prev = isPoolRow && x.pool_rank != null
+    ? same.find(y => y.pool_rank === x.pool_rank - 1)
+    : same.find(y => y.pos?.n === P.n - 1);
   const sp = y => !isOtherJob(y) && D.sched?.projects?.find(p => p.id === y.project), sx = sp(x), sprev = prev && sp(prev), many = schedPeople();
   const mate = !!prev && !isOtherJob(prev) && (prev.project === x.project || (!!sx && !!sprev && pkOf(sprev) === pkOf(sx)));
   const prevName = !prev ? "" : isOtherJob(prev) ? "他人排队" : (prev.project === x.project ? prev.name : pname(prev.project));
+  const pp = prev?.pos;
   const ahead = !prev ? "没有排在它前面的"
-    : isOtherJob(prev) ? `前面是他人排队${prev.pos.barrier ? "（已成屏障）" : ""}`
-    : prev.pos.starve && !P.starve ? `前面的 ${prevName} 已等满 ${dur(prev.pos.starve * 60)}，排到最前（防饿死）`
-    : prev.pos.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
-    : !mate && (prev.pos.puse ?? 0) < (P.puse ?? 0) - 1e-9
-      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${prev.pos.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`
-               : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(prev.pos.puse)} < ${g1(P.puse)} 卡·时）`)
-    : prev.pos.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
-    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : prev.pos.ratio < P.ratio ? `前面的 ${pname(prev.project)} 是 ${prev.pos.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${prev.pos.ratio}，它先来`;
-  const where = x.shared ? (x.pool_label || "算力池") : hostShort(x.h || waitHostById(x.host));
-  return [`${where} 上在等的 ${same.length} 个里排第 ${P.n}`,
+    : isOtherJob(prev) ? `前面是他人排队${pp?.barrier ? "（已成屏障）" : ""}`
+    : !pp ? `前面是 ${prevName}`
+    : pp.starve && !P.starve ? `前面的 ${prevName} 已等满 ${dur(pp.starve * 60)}，排到最前（防饿死）`
+    : pp.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
+    : !mate && (pp.puse ?? 0) < (P.puse ?? 0) - 1e-9
+      ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${pp.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`
+               : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`)
+    : pp.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
+    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : (pp.ratio != null && P.ratio != null && pp.ratio < P.ratio) ? `前面的 ${pname(prev.project)} 是 ${pp.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${pp.ratio ?? P.ratio}，它先来`;
+  const hostObj = x.h || waitHostById(x.host);
+  const where = isPoolRow ? (x.pool_label || "算力池") : (hostObj ? hostShort(hostObj) : "主机");
+  const headLine = isPoolRow
+    ? `${where} 池内排队第 ${rankN} 位（共 ${same.length} 个${x.pool_rank != null && P.n != null && x.pool_rank !== P.n ? `；单机排位 #${P.n}` : ""}）`
+    : `${where} 上在等的 ${same.length} 个里排第 ${P.n}`;
+  return [headLine,
     ...(P.owner_prio ? ["机主优先：个人共享机上有空资源时机主本人项目非抢占优先放行"] : []),
     ...(many && P.puse != null ? [P.pw && Math.abs(P.pw - 1) > 1e-9
       ? `先比人：${sx ? who(sx) : "所属人员"}名下竞争期用量 ÷ 人员权重（×${wtxt(P.pw)}）= ${g1(P.puse)} 卡·时，比别人小的先`
