@@ -1092,6 +1092,54 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         )
         self.assertEqual(EP.load_json(EP._file("colab-override"), None)["instance_id"], "manual-id-99")
 
+        # 6) 同 VM（同 boot_id）脱离后在 TTL 内切换至另一个新任务：先结转被替换的旧 running 为 rc=-1 failed 写进 usage，防漏记
+        proc_sw1 = _spawn("import time; time.sleep(60)")
+        self.addCleanup(_reap, proc_sw1)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a, detach_on_probe=2), pid=proc_sw1.pid, host_id="colab-switch", job="exp-sw-old"),
+            128 + signal.SIGINT,
+        )
+        proc_sw2 = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc_sw2)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a), pid=proc_sw2.pid, host_id="colab-switch", job="exp-sw-new"),
+            0,
+        )
+        sw_rows = [r for _, r in DB.query_usage(host="colab-switch", project="proj-a")]
+        self.assertEqual({r["n"]: (r["st"], r.get("rc")) for r in sw_rows},
+                         {"exp-sw-old": ("failed", "-1"), "exp-sw-new": ("done", "0")})
+
+        # 7) 同 VM 上同名任务在 closing 后 1 秒内（如 +0.5s）重新启动：正常恢复上线，且旧运行延迟迟到心跳仍被忽略不翻活
+        t_close = time.time() - 60.0
+        same_iid = f"boot-{boot_a}"
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fast-rerun", "instance_id": same_iid,
+            "client_t": t_close - 20.0, "closing": False,
+            "jobs": [{"id": "exp-fast", "status": "running", "gpus": [], "start_ts": t_close - 20.0}],
+        }, who="boss", t=t_close - 20.0)
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fast-rerun", "instance_id": same_iid,
+            "client_t": t_close, "closing": True, "released": True,
+            "jobs": [{"id": "exp-fast", "status": "done", "gpus": [], "start_ts": t_close - 20.0, "end_ts": t_close, "rc": 0}],
+        }, who="boss", t=t_close)
+        # 延迟 30s 到达的旧运行迟到心跳：仍被忽略，绝不翻活
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fast-rerun", "instance_id": same_iid,
+            "client_t": t_close - 1.0, "closing": False,
+            "jobs": [{"id": "exp-fast", "status": "running", "gpus": [], "start_ts": t_close - 20.0}],
+        }, who="boss", t=t_close + 30.0)
+        self.assertEqual(EP.load_json(EP._file("colab-fast-rerun"), None)["state"], "down")
+        # 关闭后 0.5s 启动的新一轮同名任务（哪怕晚到 T+30 才报第一跳）：必须恢复 online
+        EP.push({
+            "project": "proj-a", "host_id": "colab-fast-rerun", "instance_id": same_iid,
+            "client_t": t_close + 30.5, "closing": False,
+            "jobs": [{"id": "exp-fast", "status": "running", "gpus": [], "start_ts": t_close + 0.5}],
+        }, who="boss", t=t_close + 30.5)
+        rec_fast = EP.load_json(EP._file("colab-fast-rerun"), None)
+        self.assertEqual(rec_fast["state"], "online")
+        self.assertFalse(rec_fast["closing"])
+        self.assertAlmostEqual(rec_fast["jobs"][0]["start_ts"], t_close + 0.5, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

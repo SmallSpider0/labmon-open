@@ -1642,6 +1642,7 @@ def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> boo
         return False
     old_jobs = {j.get("id"): j for j in (old.get("jobs") or []) if isinstance(j, dict) and j.get("id")}
     down_at = old.get("down_at")
+    old_offset = old.get("client_offset")
     for j in raw_jobs:
         if not isinstance(j, dict) or j.get("status") != "running":
             continue
@@ -1653,8 +1654,10 @@ def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> boo
             return True
         raw_start = j.get("start_ts")
         if raw_start is not None and not isinstance(raw_start, bool) and isinstance(raw_start, (int, float)):
-            cal_start = min(float(raw_start) + offset, t + 5.0)
-            if down_at is not None and cal_start > float(down_at) + 1.0:
+            cal_cur = min(float(raw_start) + offset, t + 5.0)
+            cal_old = (float(raw_start) + float(old_offset)) if old_offset is not None else cal_cur
+            cal_start = min(cal_cur, cal_old)
+            if down_at is not None and cal_start > float(down_at):
                 return True
     return False
 
@@ -1795,13 +1798,23 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
 
-        # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed；若原为临时 Agent 记录则同时吊销旧令牌并清通道（#739）
+        # 同名 host_id 换新 instance_id，或同 instance_id 脱离后切换至新任务（#817）：
+        # 先将被替换的旧 running 任务结转为 failed 写入 SQLite usage，防历史与用量漏记；
+        # 若原为临时 Agent 记录且换了新 instance_id，同时吊销旧令牌并清通道（#739）
         wake = old is None or not same_inst or closing or state_changed
-        if old and not same_inst:
-            old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
-            if old_running:
+        if old:
+            if not same_inst:
+                replaced_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
+                replace_reason = "同名临时主机已被新实例接替"
+            else:
+                replaced_running = [
+                    j for j in old.get("jobs") or []
+                    if j.get("status") == "running" and j.get("id") not in incoming_ids
+                ]
+                replace_reason = "同名临时主机已切换至新任务"
+            if replaced_running:
                 finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
-                                  fail_reason="同名临时主机已被新实例接替") for j in old_running]
+                                  fail_reason=replace_reason) for j in replaced_running]
                 _record_usage(old, finalized, t, replace=True)
         if not same_inst and _is_agent_rec(raw_old):
             from . import agent as AG
