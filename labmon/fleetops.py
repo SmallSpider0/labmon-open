@@ -747,17 +747,14 @@ def _srv(sid: str, **flags) -> None:
     F.edit_state("op.json", lambda st: st.setdefault("servers", {}).setdefault(sid, {}).update(flags))
 
 
-def _probe(sid: str, *, push: bool = True) -> tuple[str | None, str]:
+def _probe(sid: str, *, suppress_up: bool = False) -> tuple[str | None, str]:
     """现在探一次这一台（与看板共用状态与锁），返回 (状态, 在跑什么)；连不上算 down。
-    push=False 供续租/自动拉起善后探测使用：照常写事件并清 down 状态，但不另发 host_lease 恢复连接推送（避免与完成通知连发两条，#808）；
-    保活守护异常（fleet_ops）仍照推，绝不漏报。"""
+    suppress_up=True 供续租/自动拉起/重开善后探测使用：仅抑制当前主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），
+    其余主机的租期提醒与保活守护异常均照常经 notify_tick 分发（#808）。"""
     groups: dict[str, list[str]] = {}
     per_user: dict[str, list[str]] = {}
-    F.tick(force=sid, busy=busy(), groups=groups, per_user=per_user)
-    if push:
-        F.notify_tick(groups, per_user)
-    elif groups.get("fleet_ops"):
-        F.notify_tick({"fleet_ops": groups["fleet_ops"]}, {})
+    F.tick(force=sid, busy=busy(), groups=groups, per_user=per_user, suppress_up=suppress_up)
+    F.notify_tick(groups, per_user)
     st = F._load_state().get(sid) or {}
     if st.get("fails"):
         return "down", st.get("error") or "连不上"
@@ -1051,7 +1048,7 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
                 O.clear_relaunch(sid)
             else:
                 note = keepalive(s, cfg, ssh_fn, ssh_poll, ssh_wait_s)
-                _probe(sid, push=False) if probe is _probe else probe(sid)
+                _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
                 O.clear_relaunch(sid)
             _srv(sid, ka=True)
             done.append(s["label"] if s.get("mine") else s["holder"])
@@ -1131,7 +1128,7 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
             O.clear_relaunch(sid)
         else:
             note = keepalive(s, cfg, ssh_fn, ssh_poll, ssh_wait_s)
-            _probe(sid, push=False) if probe is _probe else probe(sid)
+            _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
             O.clear_relaunch(sid)
         _srv(sid, ka=True)
         _finish_recover_try(sid, down_since, ok=True, err=None, t=t1)
@@ -1551,7 +1548,7 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
                 log(f"接成自用主机 {new['id']}：未能清理遗留借用指令：{ovr_msg}")
             note += "；看板下一轮采集时拉起 worker"
         else:
-            probe(new["id"])
+            _probe(new["id"], suppress_up=True) if probe is _probe else probe(new["id"])
             from . import overview as O
             from .config import _member_account
             from .users import people_of

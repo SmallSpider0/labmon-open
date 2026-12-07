@@ -473,17 +473,44 @@ pool = "{PRIV}"
             self.assertNotIn("去首页补登", sent_to[0][0][0])
             self.assertTrue(any("去首页补登" in m for m in msgs))
 
-    def test_probe_push_false_suppresses_host_lease_but_keeps_fleet_ops(self):
-        """#808：run_recover/run_renew 善后 _probe(push=False) 不重复推 host_lease 恢复连接，但保留 fleet_ops 故障推送。"""
+    def test_probe_suppress_up_keeps_other_host_lease_and_fleet_ops(self):
+        """#808：_probe(suppress_up=True) 仅抑制当前主机的恢复连接推送，仍记 fleet_up 并清 down，且不吞掉其他主机的租期提醒与保活异常。"""
+        from labmon import records as RC
+        from test_fleet import probe_out
+        now = 1_800_000_000.0
+        cfg = self._cfg()
+        # a 此前已掉线；b 正常在线但刚进入 6h 租期提醒窗
+        F._save_state({
+            "a": {"fails": 3, "since": now - 600, "down": "连不上", "started": now - 86400, "warned": []},
+            "b": {"fails": 0, "down": None, "started": now - 7 * 86400 + 3 * 3600, "warned": []},
+        })
+        save_json(F.state_file("people.json"), {"AA": {}, "BB": {}})
+        with mock.patch.object(F, "conf", return_value=cfg):
+            U.add("boss", "admin", "init", person="AA")
+            U.add("bb_user", "user", by="boss", person="BB")
+        raw_a = probe_out(clock=now, started=now - 60)
+        groups, per_user = {}, {}
+        ret = F.tick(now, fetch_fn=lambda s: (raw_a, None), cfg=cfg, force="a",
+                     groups=groups, per_user=per_user, suppress_up=True)
+        # a 的恢复连接被抑制，但 b 的租期提醒完整保留在管理员与持有人通道
+        self.assertFalse(any("恢复连接" in m for m in ret), ret)
+        self.assertTrue(any("BB" in m and "租期将到" in m for m in groups.get("host_lease") or []), groups)
+        self.assertIn("bb_user", per_user)
+        self.assertTrue(any("租期将到" in m for m in per_user["bb_user"]), per_user)
+        # a 的 down 状态已清除，且 fleet_up 事件仍落库
+        self.assertIsNone(F._load_state()["a"].get("down"))
+        evs = [e for e in RC.records(since=now - 60) if e.get("kind") == "fleet_up" and e.get("host") == "a"]
+        self.assertEqual(len(evs), 1)
+        # _probe(suppress_up=True) 会把 suppress_up 透传给 F.tick 并照常调 notify_tick
         pushed = []
         with mock.patch.object(FO.F, "tick", side_effect=lambda **kw: (
-            kw["groups"].setdefault("host_lease", []).append("AA（a） 恢复连接：离线 5 分钟"),
-            kw["groups"].setdefault("fleet_ops", []).append("AA（a） 开保活失败：err"),
-            kw["per_user"].setdefault("aa_user", []).append("AA（a） 恢复连接：离线 5 分钟"),
+            self.assertTrue(kw.get("suppress_up")),
+            kw["groups"].setdefault("host_lease", []).append("租期将到：BB 剩 3 小时"),
+            kw["per_user"].setdefault("bb_user", []).append("BB（b）租期将到：剩 3 小时"),
             [],
         )[-1]), mock.patch.object(FO.F, "notify_tick", side_effect=lambda g, u: pushed.append((g, u))):
-            FO._probe("a", push=False)
-        self.assertEqual(pushed, [({"fleet_ops": ["AA（a） 开保活失败：err"]}, {})])
+            FO._probe("a", suppress_up=True)
+        self.assertEqual(pushed, [({"host_lease": ["租期将到：BB 剩 3 小时"]}, {"bb_user": ["BB（b）租期将到：剩 3 小时"]})])
 
 
 if __name__ == "__main__":

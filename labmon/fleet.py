@@ -923,8 +923,8 @@ def _brief_work(a: dict, but_ours: bool = False) -> str:
     return "、".join(f"{x['label']}" for x in w[:2]) + (f" 等 {len(w)} 组" if len(w) > 2 else "")
 
 
-def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float) -> list[str]:
-    """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复）。"""
+def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float, *, suppress_up: bool = False) -> list[str]:
+    """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复；suppress_up 时仅记 fleet_up 事件、不返恢复推送）。"""
     out, prev = [], st.get("last")
     st["last"] = t
     a = None
@@ -951,7 +951,8 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         if link_step(st, True, t) == "up":
             msg = f"{label} 恢复连接：离线 {round((t - st['since']) / 60)} 分钟"
             _event("fleet_up", s["id"], msg, t, s["holder"])
-            out.append(msg)
+            if not suppress_up:
+                out.append(msg)
         if a["started"] and st.get("started") != a["started"]:
             st.pop("guard_repair_at", None)
         ev = container_step(st, a["started"], label)
@@ -1442,11 +1443,13 @@ def _save_state(sts: dict) -> None:
 
 
 def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: str | None = None, ssh_fn=None, busy=(),
-         *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
+         *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
+         suppress_up: bool = False) -> list[str]:
     """看板每分钟调一次：最多探一台（到期最久的；刚连不上的隔一分钟再试，确认掉线后回到正常间隔），探完按保活守护开保活或让出，
     再看租期提醒。返回要弹的通知（保持 list[str] 兼容）；groups / per_user 给了时同步按类别（host_lease / fleet_ops）与持有人定向拆分（#489）。
     force：立即探这一台（页面上点的）。busy：正在做平台操作的服务器（fleetops.busy()，调用方给）：不探（停机那几分钟不算掉线），
     守护也不动它。fetch_fn、ssh_fn：测试替换用（只换了 fetch_fn 时不动手）。
+    suppress_up：仅抑制当前被探主机的「恢复连接」推送（仍记 fleet_up 事件并清 down 状态），绝不影响其他主机的租期提醒或保活守护异常推送（#808）。
     这台看板服务是备用（服务租约，#163）时什么都不做：看板线程、命令行 labmon fleet probe、平台操作后的探测都经这里。"""
     if not LS.primary():
         return []
@@ -1458,11 +1461,13 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
     with open(state_dir() / "lock", "w") as lk:      # 看板线程与命令行 labmon fleet probe 不同时改状态
         fcntl.flock(lk, fcntl.LOCK_EX)
         return _tick(time.time() if t is None else t, fetch_fn or fetch, cfg, force, probe, fetch_fn is None,
-                     ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user)
+                     ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user,
+                     suppress_up=suppress_up)
 
 
 def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
-          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None) -> list[str]:
+          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
+          suppress_up: bool = False) -> list[str]:
     sts = _load_state()
     for k in [k for k in sts if k not in {s["id"] for s in cfg["servers"]}]:
         acc = sts.pop(k).get("acc")                  # 清单里删掉的服务器（关机删登记、换了 id）：探测状态丢掉，
@@ -1493,7 +1498,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
         raw, err = fetch_fn(pick, scan) if scan else fetch_fn(pick)
         if raw is not None or not lan or L.check(t)["ok"]:        # 连不上时先看是不是刚离开内网：是就不记
             st = sts.setdefault(pick["id"], {})
-            _emit_link(pick, record(pick, raw, err, cfg, st, t))
+            _emit_link(pick, record(pick, raw, err, cfg, st, t, suppress_up=suppress_up))
             if ssh_fn and raw is not None:
                 act, more = guard_act(pick, st, cfg, t, pick["id"] in busy, ssh_fn)
                 if more:
@@ -1502,7 +1507,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
                         groups.setdefault("fleet_ops", []).extend(more)
                 if act in ("start", "already", "adopt"):   # 已确认保活占 GPU、登记了：再探一次，页面马上看到
                     raw, err = fetch_fn(pick)
-                    _emit_link(pick, record(pick, raw, err, cfg, st, t + 1))
+                    _emit_link(pick, record(pick, raw, err, cfg, st, t + 1, suppress_up=suppress_up))
     lmsgs = lease_notices(cfg, sts, t, per_user=per_user)
     if lmsgs:
         out.extend(lmsgs)
