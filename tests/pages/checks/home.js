@@ -1850,7 +1850,18 @@ module.exports = function register(ctx) {
     clean(poolUserTrunc, "#859 普通用户池页截断总数");
     has(poolUserTrunc, "共 3000（仅显示前 3：本人 1 / 他人 2）", "普通用户截断态标题角标应明确前 N 条中的本人/他人构成");
 
-    // 4. 无排队态：保持单行轻量提示不占高度
+    // 4. 开放池成员机 + 同盘池外机同时认领 domain 共享清单：总览保留且去重只出现 1 行（不被 managedByPool 静默吞掉，也不按 3 台重复刷）
+    const SD = clone(SA);
+    const domW = {kind: "queue", project: "proj-a", name: "dom_shared_job", root: "/data/me/proj-a/dom", queue: "jobs/dom.txt", shared: "domain",
+      gpu_n: 1, state: "vram", why: "显存不够", since: NOW - 120, start: NOW + 600, pos: {n: 1, barrier: false}};
+    SD.hosts[0].status.waiting.push(domW);
+    SD.hosts[1].status.waiting.push(domW);
+    SD.hosts[2].status.waiting.push(domW);
+    const homeDom = page(accCtx(SD, ADMIN_ME, "#/"), "#/");
+    clean(homeDom, "#859 开放池成员认领 domain 共享清单总览去重");
+    ok((homeDom.match(/class="w-nm">dom_shared_job</g) || []).length === 1, "开放池成员与池外机同领 domain 共享任务时总览应保留且去重只出 1 行");
+
+    // 5. 无排队态：保持单行轻量提示不占高度
     const SE = clone(SA);
     SE.pool.pools[0].queue = {lists: 1, claims: {"srv-a": 1}, backlog: 0, items: []};
     const poolEmpty = page(accCtx(SE, ADMIN_ME, "#/pool"), "#/pool");

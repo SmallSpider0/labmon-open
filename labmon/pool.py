@@ -428,25 +428,48 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
 
     # 1. 识别本池活跃消费者、积压推演机 fc、共享清单路径集、正在跑/冻结/待核验集合
     shared_pks: set[str] = set()
+    other_shared_pks: set[str] = set()
     for x in regs or []:
-        if x.get("host") == pcfg["host_id"]:
-            for q in x.get("queues") or []:
-                if isinstance(q, dict) and q.get("shared") and q.get("root") and q.get("jobs"):
-                    shared_pks.add(_list_pk(q["root"], q["jobs"]))
+        is_this_pool = x.get("host") == pcfg["host_id"]
+        for q in x.get("queues") or []:
+            if isinstance(q, dict) and q.get("shared") and q.get("root") and q.get("jobs"):
+                pk = _list_pk(q["root"], q["jobs"])
+                if not pk:
+                    continue
+                if is_this_pool or q.get("shared") == pid:
+                    shared_pks.add(pk)
+                else:
+                    other_shared_pks.add(pk)
 
     consumers: list[tuple[str, dict]] = []
     fc_hosts: set[str] = set()
-    run_pn: set[tuple[str, str]] = set()
+    run_pn_all: set[tuple[str, str]] = set()
+    run_pn_nopk: set[tuple[str, str]] = set()
     run_pkn: set[tuple[str, str, str]] = set()
-    skip_pn: set[tuple[str, str]] = set()
+    skip_pn_all: set[tuple[str, str]] = set()
+    skip_pn_nopk: set[tuple[str, str]] = set()
     skip_pkn: set[tuple[str, str, str]] = set()
     todo_held_seen: dict[tuple[str, str], list[str | None]] = {}
+    pool_host_set = set(pool_hosts)
     for hid in sorted(by_host):
         e = by_host.get(hid) or {}
         if e.get("error") or not e.get("worker_up"):
             continue
         st = e.get("status")
-        if not isinstance(st, dict) or not consumes(st, pid):
+        if not isinstance(st, dict):
+            continue
+        if hid in pool_host_set:
+            for sl in st.get("shared_lists") or []:
+                if isinstance(sl, dict) and sl.get("pool") and sl.get("pool") != pid:
+                    pk = _list_pk(sl.get("root"), sl.get("jobs"))
+                    if pk:
+                        other_shared_pks.add(pk)
+            for ln in st.get("todo") or []:
+                if isinstance(ln, dict) and ln.get("shared") and ln.get("shared") != pid:
+                    pk = _list_pk(ln.get("root"), ln.get("queue"))
+                    if pk:
+                        other_shared_pks.add(pk)
+        if not consumes(st, pid):
             continue
         consumers.append((hid, st))
         for sl in st.get("shared_lists") or []:
@@ -460,10 +483,12 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             if not isinstance(j, dict) or not j.get("name"):
                 continue
             p, n = str(j.get("project") or ""), str(j["name"])
-            run_pn.add((p, n))
+            run_pn_all.add((p, n))
             pk = _list_pk(j.get("root"), j.get("queue"))
             if pk:
                 run_pkn.add((p, pk, n))
+            else:
+                run_pn_nopk.add((p, n))
         for ln in st.get("todo") or []:
             if not isinstance(ln, dict) or ln.get("shared") != pid:
                 continue
@@ -475,21 +500,24 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             todo_held_seen.setdefault((p, pk), []).append(str(h_raw) if h_raw else None)
             for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ()):
                 sn = str(n)
-                skip_pn.add((p, sn))
+                skip_pn_all.add((p, sn))
                 if pk:
                     skip_pkn.add((p, pk, sn))
+                else:
+                    skip_pn_nopk.add((p, sn))
 
     def _pool_lane_held(p: str, pk: str, fallback: str | None = None) -> str | None:
-        """汇总多消费者对同一共享清单的 held 状态：清单级 paused / 项目级 pause 全池生效；
-        单机 drain 仅当所有活跃消费者均被挡住时才算全池暂停（有一台正常即仍可认领）。"""
+        """汇总多消费者对同一共享清单的 held 状态：仅清单级 paused（共享状态目录哨兵文件）单点即全池生效；
+        单机/局部指令（pause / drain / deadline）仅当所有活跃消费者均被挡住时才算全池暂停。"""
         vals = todo_held_seen.get((p, pk))
         if not vals:
             return str(fallback) if fallback else None
         if "paused" in vals:
             return "paused"
-        if "pause" in vals:
-            return "pause"
         if all(vals):
+            for pref in ("pause", "drain", "deadline"):
+                if pref in vals:
+                    return pref
             return vals[0]
         return None
 
@@ -504,8 +532,8 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
 
     def _is_skipped(p: str, pk: str, n: str) -> bool:
         if pk:
-            return (p, pk, n) in run_pkn or (p, pk, n) in skip_pkn or (p, n) in run_pn or (p, n) in skip_pn
-        return (p, n) in run_pn or (p, n) in skip_pn
+            return (p, pk, n) in run_pkn or (p, pk, n) in skip_pkn or (p, n) in run_pn_nopk or (p, n) in skip_pn_nopk
+        return (p, n) in run_pn_all or (p, n) in skip_pn_all
 
     # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次其余消费者）
     plan_shared: dict[tuple[str, str, str], dict] = {}
@@ -544,7 +572,6 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     #    - 池外共享消费者：仅收集属于本池的 A 类共享等待项进 shared_cands，不收其非共享直投等待项。
     shared_cands: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
     direct_items: list[dict] = []
-    pool_host_set = set(pool_hosts)
     scan_wait_hosts = list(pool_hosts) + [hid for hid, _ in ordered_consumers if hid not in pool_host_set]
     for hid in scan_wait_hosts:
         e = by_host.get(hid) or {}
@@ -565,7 +592,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                 if _is_skipped(p, pk, n):
                     continue
                 shared_cands.setdefault((p, pk, n), []).append((hid, w))
-            elif is_member:
+            elif is_member and not w.get("shared") and not (pk and pk in other_shared_pks):
                 st_code = wait_state(w)
                 item = {
                     "kind": w.get("kind") or "queue",
@@ -639,10 +666,10 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         since_v = min(sinces) if sinces else None
         starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]
         start_v = pinfo.get("t0") if pinfo.get("t0") is not None else (min(starts) if starts else None)
-        # 单机指令（drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
+        # 单机/局部指令（pause / drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
         rep_held = rep.get("held")
         local_only_held = (
-            rep_held in ("drain", "guest", "deadline")
+            rep_held in ("pause", "drain", "guest", "deadline")
             and (p, pk) in todo_held_seen
             and _pool_lane_held(p, pk) is None
         )
@@ -802,9 +829,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             return (0, 0 if pos.get("barrier") else 1, pos.get("n", 10**9), st_t, sn_t, tie)
         if x.get("backlog") and st_t < 1e18:
             return (1, st_t, ord_v, tie)
-        if stc in _WAIT_BLOCKED_STATES:
-            return (3, _WAIT_BLOCKED_PRIO.get(stc, 9), sn_t, ord_v, tie)
-        return (2, st_t, ord_v, sn_t, tie)
+        return (2, st_t, ord_v, tie)
 
     items.sort(key=_sort_key)
     total_n = len(items)

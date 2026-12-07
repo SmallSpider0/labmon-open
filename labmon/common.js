@@ -1786,7 +1786,6 @@ function waitStateCode(w) {
   if (code === "cpu" || code === "cpu_est" || code === "cpu_other" || w.cpu_wait || why.includes("CPU")) return "cpu";
   if (code === "ram" || why.includes("内存")) return "ram";
   if ((w.pos && ((w.pos.n || 1) > 1 || w.pos.behind)) || why.includes("屏障") || why.includes("让它先")) return "fair";
-  if (w.backlog) return "backlog";
   return "other";
 }
 function waitStateMeta(w) {

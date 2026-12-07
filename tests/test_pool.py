@@ -2414,6 +2414,65 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((by_d["paused_1"]["state"], by_d["paused_1"]["held"], by_d["paused_1"]["pool_rank"]),
                          ("paused", "paused", None))
 
+        # 预审回归 1（P2）：开放池成员机同时认领同盘域共享清单（shared='domain'），绝不误归为本池 direct_items 重复计入；
+        # 预审回归 2（P2）：单机 pause 覆盖（仅 h1 held='pause'，h2 活跃 held=None）不得将同清单队头/队身误升为全池暂停；
+        # 预审回归 3（P3）：同项目多清单含同名任务时，仅按 pk 隔离跳过 running，不误杀另一清单同名任务。
+        sh_dom = {"root": "/data/alice/pa", "jobs": "jobs/dom.txt", "project": "pa", "pool": "domain", "par": 1, "empty": False, "take": True}
+        sh_b = {"root": "/data/alice/pa", "jobs": "jobs/other_pool.txt", "project": "pa", "pool": "a100", "par": 1, "empty": False, "take": True}
+        w_dom_explicit = {"kind": "queue", "project": "pa", "name": "dom_job", "root": "/data/alice/pa", "queue": "jobs/dom.txt",
+                          "shared": "domain", "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 90, "pos": {"n": 1, "barrier": False}}
+        w_dom_legacy = {"kind": "queue", "project": "pa", "name": "dom_job_old", "root": "/data/alice/pa", "queue": "jobs/dom.txt",
+                        "gpu_n": 1, "code": "vram", "why": "显存不够", "since": now - 80, "pos": {"n": 2, "barrier": False}}
+        st_h1_pause = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G1"}]}, "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_b, sh_dom],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["same_name", "tail_1"], "held": "pause"},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/other_pool.txt", "shared": "a100", "jobs": ["same_name"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job", "dom_job_old"], "held": None},
+            ],
+            "running": [
+                {"project": "pa", "name": "same_name", "root": "/data/alice/pa", "queue": "jobs/active.txt", "gpus": ["G1"], "t0": now - 60},
+            ],
+            "external": [], "gpu_procs": [],
+            "waiting": [
+                {"kind": "queue", "project": "pa", "name": "tail_1", "root": "/data/alice/pa", "queue": "jobs/active.txt",
+                 "shared": "a100", "gpu_n": 1, "held": "pause", "why": "已暂停：项目在本机暂停", "since": now - 20, "pos": None},
+                w_dom_explicit, w_dom_legacy,
+            ],
+            "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        st_h2_live = {
+            "t": now, "info": {"gpus": [{"i": 0, "uuid": "G2"}]}, "shared_pools": ["a100", "domain"], "shared_scope": {"a100": None, "domain": ["pa"]},
+            "shared_lists": [sh_active, sh_b, sh_dom],
+            "todo": [
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/active.txt", "shared": "a100", "jobs": ["same_name", "tail_1", "tail_2"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/other_pool.txt", "shared": "a100", "jobs": ["same_name"], "held": None},
+                {"project": "pa", "root": "/data/alice/pa", "queue": "jobs/dom.txt", "shared": "domain", "jobs": ["dom_job", "dom_job_old"], "held": None},
+            ],
+            "running": [], "external": [], "gpu_procs": [],
+            "waiting": [w_dom_explicit, w_dom_legacy],
+            "overrides": [], "plan": {"t": now, "lanes": []},
+        }
+        regs_dom = regs + [
+            {"host": "pool:a100", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/other_pool.txt", "project": "pa", "shared": "a100"}]},
+            {"host": "domain", "queues": [{"root": "/data/alice/pa", "jobs": "jobs/dom.txt", "project": "pa", "shared": "domain"}]},
+        ]
+        entries_dom = [mk_entry("h1", st_h1_pause), mk_entry("h2", st_h2_live)]
+        with mock.patch.object(P.LS, "primary", return_value=True), mock.patch.object(U, "_read", return_value={"users": {}}):
+            res_dom = P.tick(entries_dom, regs_dom, now, lan_ok=True, pool_map=pm)
+        by_dom = {x["name"]: x for x in res_dom["pools"][0]["queue"]["items"]}
+        self.assertNotIn("dom_job", by_dom)
+        self.assertNotIn("dom_job_old", by_dom)
+        # 单机 pause 下，同清单队头 tail_1 与队身 tail_2 均保持正常待认领且获正常顺位
+        self.assertEqual((by_dom["tail_1"]["state"], by_dom["tail_1"]["held"], by_dom["tail_1"]["backlog"]), ("backlog", None, True))
+        self.assertIsNotNone(by_dom["tail_1"]["pool_rank"])
+        self.assertEqual((by_dom["tail_2"]["state"], by_dom["tail_2"]["held"], by_dom["tail_2"]["backlog"]), ("backlog", None, True))
+        self.assertIsNotNone(by_dom["tail_2"]["pool_rank"])
+        # 同项目另一条清单 other_pool.txt 的同名任务 same_name 不因 active.txt 的 running 被误跳过
+        self.assertIn("same_name", by_dom)
+        self.assertEqual(by_dom["same_name"]["queue"], "jobs/other_pool.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1911,8 +1911,6 @@ def wait_state(w):
     pos = w.get("pos") if isinstance(w.get("pos"), dict) else None
     if pos and ((pos.get("n") or 1) > 1 or pos.get("behind")) or "屏障" in why or "让它先" in why:
         return "fair"
-    if w.get("backlog"):
-        return "backlog"
     if w.get("state") in WAIT_STATE_MAP:
         return w["state"]
     return "other"

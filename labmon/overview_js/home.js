@@ -1528,7 +1528,8 @@ function homeWaitingData(hs) {
         if (bk) seenBlocked.add(bk);
         out.push({...w, h});
       } else if (isWaitTask(w)) {
-        if (managedByPool || managedShared) continue;
+        const foreignShared = !!(shPid && !poolHasItems.has(shPid));
+        if (managedShared || (managedByPool && !foreignShared)) continue;
         if ((inPool || shPid) && !isOtherJob(w) && w.root && w.queue && w.name) {
           const fk = [shPid || h.pool_id || "", w.project || "", lk, w.name].join("|");
           if (seenFallback.has(fk)) continue;
@@ -1601,8 +1602,12 @@ function waitingTable(w, showHost, foldOrOpts = false) {
       if (a.pool_id && b.pool_id) return a.pool_id < b.pool_id ? -1 : 1;
       return hi(a) - hi(b);
     }
-    const ra = (usePoolRank || a.pool_id != null) ? (a.pool_rank ?? 1e9) : (a.pos?.n ?? 1e9);
-    const rb = (usePoolRank || b.pool_id != null) ? (b.pool_rank ?? 1e9) : (b.pos?.n ?? 1e9);
+    if (usePoolRank || a.pool_id != null || b.pool_id != null) {
+      if (a.pool_rank == null && b.pool_rank == null) return 0;
+      const ra = a.pool_rank ?? 1e9, rb = b.pool_rank ?? 1e9;
+      return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
+    }
+    const ra = a.pos?.n ?? 1e9, rb = b.pos?.n ?? 1e9;
     return ra - rb || (a.start ?? 1e18) - (b.start ?? 1e18);
   });
   const qs = (w || []).filter(isBlockedQueue);
