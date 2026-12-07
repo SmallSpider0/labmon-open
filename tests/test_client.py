@@ -1449,6 +1449,33 @@ class SyncPublicServerTest(unittest.TestCase):
         self.assertIn("https://primary-board.example.com/pfx", urls_now)
         self.assertNotIn("https://stale-standby.example.com/old", urls_now)
 
+        # 1b. 同理验证 labmon update（_download_wheel 跳过备节点 409、命中主节点 200 后，只向主节点查 /api/me?primary=1）
+        from labmon import dist
+        standby_hits.clear()
+        primary_hits.clear()
+        self.client_path.write_text(
+            f'[[servers]]\nurl = "{standby_url}"\n\n[[servers]]\nurl = "{primary_url}"\n',
+            encoding="utf-8",
+        )
+        wheel_commit = "e" * 40
+
+        def fake_wheel_download():
+            client._LAST_SERVER = primary_url
+            return f"labmon-0.1.0+g{wheel_commit[:7]}-py3-none-any.whl", b"", wheel_commit
+
+        with (mock.patch.object(dist, "installed", return_value=True),
+              mock.patch.object(dist, "version", return_value=wheel_commit),
+              mock.patch.object(dist, "ensure_skill", return_value=[]),
+              mock.patch.object(dist, "skill_status_lines", return_value=[]),
+              mock.patch.object(client, "_download_wheel", side_effect=fake_wheel_download),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(client.update(), 0)
+        self.assertFalse(any(p.startswith("/api/me") for _, p in standby_hits), standby_hits)
+        self.assertIn(("GET", "/api/me?primary=1"), primary_hits)
+        urls_u = [s["url"] for s in client.servers()]
+        self.assertIn("https://primary-board.example.com/pfx", urls_u)
+        self.assertNotIn("https://stale-standby.example.com/old", urls_u)
+
         # 2. 真实新版 serve.Server 备用态集成断言：GET /api/me 仍返回 200（页面正常），GET /api/me?primary=1 返回 409 standby
         self.hosts_path.write_text(
             '[server]\n'

@@ -50,8 +50,7 @@ SKILL_CHANGED_HEADER = config.SKILL_CHANGED_HEADER
 
 _STALE_HINTED = False          # 同一进程内经响应头自动提示客户端/skill 落后最多打印一次（#432）
 _SUPPRESS_STALE = 0            # wait / check / update 等显式处理更新提示的入口嵌套抑制计数
-_LAST_PRIMARY_SERVER: str | None = None   # 最近一次跳过 409 standby 命中主看板的入口 URL（供 update 与旧看板 wait 精确绑定 /api/me，#867）
-_STANDBY_OK_PREFIXES = ("/api/login", "/api/setup", "/api/logout", "/api/password", "/api/tokens/add", "/api/revoke", "/api/users/", "/api/admin/deploy")
+_LAST_SERVER: str | None = None   # 最近一次 call() / _download_wheel() 成功响应 2xx 的入口 URL（由主节点调用方读取以绑定 /api/me，零路由硬编码，#867）
 
 CLIENT_OUTDATED = 426
 CLIENT_OUTDATED_RC = 5
@@ -301,6 +300,8 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
     only：只发到 client.toml 里这一个地址（调用方自己轮换入口时用，如 colab relay 的心跳交给 EphemeralTracker 轮换，#577）。
     auth_token：显式覆盖本次请求的 Bearer 令牌（如临时 Agent 预注册失败回滚时使用绑定单实例的 agent_token），绝不打印、不落盘。"""
     idem = method == "GET" if idem is None else idem
+    global _LAST_SERVER
+    _LAST_SERVER = None
     hd = dict(headers or {})
     if auth_token is None and admin and token_path is None and not os.environ.get("LABMON_TOKEN"):
         if expired := admin_expired_hint():
@@ -341,9 +342,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 why[s["url"]] = f"HTTP {code}" + (f"：{js.get('error')}" if isinstance(js, dict) and js.get("error") else "")
                 continue
             if 200 <= code < 300:
-                if (method in ("POST", "PUT", "PATCH", "DELETE") and not path.startswith(_STANDBY_OK_PREFIXES)) or path == "/api/me?primary=1":
-                    global _LAST_PRIMARY_SERVER
-                    _LAST_PRIMARY_SERVER = s["url"]
+                _LAST_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
             msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
@@ -473,6 +472,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _download_wheel() -> tuple[str, bytes, str]:
     """从首个能用的入口读取更新包。备用入口回 409 standby 时接着试。"""
+    global _LAST_SERVER
+    _LAST_SERVER = None
     try:
         srvs = servers()
     except (config.ConfigError, OSError) as e:
@@ -489,8 +490,7 @@ def _download_wheel() -> tuple[str, bytes, str]:
                 commit = r.headers.get(COMMIT_HEADER) or ""
                 if not dist.wheel_name_ok(name, commit):
                     raise Failed(0, "看板给的更新包文件名或版本不对")
-                global _LAST_PRIMARY_SERVER
-                _LAST_PRIMARY_SERVER = srv["url"]
+                _LAST_SERVER = srv["url"]
                 return name, r.read(), commit
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -506,8 +506,8 @@ def _download_wheel() -> tuple[str, bytes, str]:
 def install_update(expected: str | None = None, auto: bool = False, *, force_skill: bool = False) -> tuple[str, dist.Installed | None]:
     """从看板安装更新包。自动更新时下载必须与刚收到的主看板响应同一版本。已是这一版时回 None（labmon update、wait 共用）。
     auto（wait 的自动更新）：这一版最近装不上、还没到再试的时候（dist.failed_wait），不下载、抛 Unavailable（#18）。装不上记下、装成清掉。"""
-    global _LAST_PRIMARY_SERVER
-    _LAST_PRIMARY_SERVER = None
+    global _LAST_SERVER
+    _LAST_SERVER = None
     if auto and (why := dist.failed_wait(expected)):
         raise dist.Unavailable(why)
     name, data, commit = _download_wheel()
@@ -532,8 +532,8 @@ def update(*, force_skill: bool = False) -> int:
     if not dist.installed():
         print("[labmon] 请先在看板的「我的 → 账号与安装」下载安装脚本。仓库里的版本用 git 更新。", file=sys.stderr)
         return 3
-    global _LAST_PRIMARY_SERVER
-    _LAST_PRIMARY_SERVER = None
+    global _LAST_SERVER
+    _LAST_SERVER = None
     with suppress_stale_hint():
         try:
             commit, got = install_update(force_skill=force_skill)
@@ -546,6 +546,7 @@ def update(*, force_skill: bool = False) -> int:
         except (OSError, subprocess.SubprocessError, dist.Unavailable) as e:
             print(f"[labmon] 安装更新失败：{e}", file=sys.stderr)
             return 3
+    wheel_srv = _LAST_SERVER
     if got is None:
         print(f"[labmon] 已是看板的版本（{dist.short(commit)}）")
         for note in dist.ensure_skill(force=force_skill):       # 补齐缺失/修断链；--force-skill 一键覆盖旧副本
@@ -561,7 +562,7 @@ def update(*, force_skill: bool = False) -> int:
             print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")
-    if note := public_sync_note(sync_public_server_from_board(only=_LAST_PRIMARY_SERVER)):
+    if note := public_sync_note(sync_public_server_from_board(only=wheel_srv)):
         print(f"[labmon] {note}")
     return 0
 
@@ -666,7 +667,7 @@ def public_sync_note(res: tuple[str, str] | None, *, path: Path | None = None) -
 def sync_public_server_from_board(*, timeout: float = 3, path: Path | None = None, only: str | None = None) -> tuple[str, str] | None:
     """短超时（patience=0）拉取一次主看板 GET /api/me?primary=1 并同步精确公网入口到本地 client.toml（update 与旧看板 wait 共用，#867）。
     - 新版看板对 GET /api/me?primary=1 在备用节点回 409 standby，自动轮转至主节点；
-    - 配合调用方传入 only=_LAST_PRIMARY_SERVER，即使面对忽略查询串的旧版看板也能精准绑定至刚响应 wait/wheel 的主节点；
+    - 配合调用方传入 only（来自刚响应 /api/wait 或 /api/client/wheel 的主节点 URL），即使面对忽略查询串的旧版看板也能精准绑定主节点；
     - 本机无 client.toml 或无令牌直接短路不发请求；网络/鉴权/写盘失败静默降级返回 None。"""
     f = conf_file() if path is None else Path(path)
     try:

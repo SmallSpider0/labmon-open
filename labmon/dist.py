@@ -229,7 +229,7 @@ def server_url_key(raw: object) -> tuple[str, tuple[str, int], str] | None:
     if scheme not in ("http", "https") or sp.username is not None or sp.password is not None or sp.query or sp.fragment:
         return None
     hp = host_pair(sp.netloc, 443 if scheme == "https" else 80)
-    if hp is None:
+    if hp is None or not (1 <= hp[1] <= 65535):
         return None
     return scheme, hp, sp.path
 
