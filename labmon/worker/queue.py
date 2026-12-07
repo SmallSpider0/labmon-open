@@ -336,7 +336,14 @@ def read_current(state, strict=False):
         p = line.split()
         if not p:
             continue
-        t0 = _P.parse_iso_time(" ".join(p[2:4])) if len(p) >= 4 else None
+        t0 = None
+        for tok in p[5:]:
+            ep = _P.parse_epoch_tok(tok)
+            if ep is not None:
+                t0 = ep
+                break
+        if t0 is None and len(p) >= 4:
+            t0 = _P.parse_iso_time(" ".join(p[2:4]))
         if t0 is None:
             t0 = _C.time.time()
         out.append((p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0, t0, p[4] if len(p) > 4 else None,
@@ -393,8 +400,13 @@ def rc_path(state, name, attempt=None):
 
 
 def cur_line(name, pid, t0, host, attempt=None):
-    """current 的一行：`名称 PID 开始日期 开始时刻(带时区偏移) 放行的主机 [a<attempt>]`（PID 0 是共享认领的启动中，握手后换成真 PID）。"""
-    return "%s %d %s %s" % (name, pid, _P.fmt_tz_time(t0), host) + (" " + _P.attempt_tok(attempt) if attempt else "")
+    """current 的一行：`名称 PID 开始日期 开始时刻 放行的主机 [a<attempt>] t<epoch>`（PID 0 是共享认领的启动中，握手后换成真 PID）。
+    p[2:4] 保持 YYYY-MM-DD HH:MM:SS 以兼容滚动升级期间旧 worker 与旧探针的固定 strptime（不误伤 orphan_claim）；
+    尾部 t<epoch> 为无歧义 UTC epoch，供新 worker 与新探针跨时区精确还原 t0（#843）。"""
+    ts = _C.time.time() if t0 is None else t0
+    return ("%s %d %s %s" % (name, pid, _C.now_str(ts), host)
+            + (" " + _P.attempt_tok(attempt) if attempt else "")
+            + " " + _P.epoch_tok(ts))
 
 
 def is_claim(c, name, pid, host, attempt):

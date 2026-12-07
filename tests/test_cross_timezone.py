@@ -191,9 +191,9 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         t_done0, t_done1, t_run0 = now - 90, now - 30, now - 8
 
         with _tz("EST5"):
-            # 用真实 worker cur_line 与 fmt_tz_time 写出带 -05:00 的状态文件
+            # 用真实 worker cur_line（带尾部 t<epoch>）与 fmt_tz_time 写出状态文件
             cur_txt = W.cur_line("a_run", self.cur.pid, t_run0, "here") + "\n"
-            self.assertIn("-05:00", cur_txt)
+            self.assertIn(f"t{t_run0}", cur_txt)
             (root / "state" / "current").write_text(cur_txt, encoding="utf-8")
             qlog = root / "state" / "queue.log"
             qlog.write_text(
@@ -263,9 +263,13 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         self.assertAlmostEqual(j1["a_done"]["end_ts"], t_done1, delta=1)
         self.assertFalse(any(a["key"].startswith("noprogress:") for a in snap1["alerts"]), snap1["alerts"])
 
-        # 2) 旧探针（去掉 tz_offset）+ 旧 naive 日志 → 运行中任务仍被 cur["t0"] 保护，绝不误报 noprogress
+        # 2) 旧探针（去掉 tz_offset 且保留未补偏移的原始 naive log_tail）+ 旧 naive 日志 → 运行中任务仍被 cur["t0"] 保护，绝不误报 noprogress
         probe_old = dict(probe_new)
         probe_old.pop("tz_offset", None)
+        probe_old["queues"] = {
+            qid: dict(qv, log_tail=(root / "state" / "queue.log").read_text(encoding="utf-8").splitlines())
+            for qid, qv in probe_new["queues"].items()
+        }
         out2 = PJ.out_dir("proj_old_probe")
         cfg2 = K.load(write_config(self.d, root, out2))
         with _tz("Asia/Shanghai"):
@@ -274,6 +278,43 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         self.assertAlmostEqual(j2["a_run"]["start_ts"], t_run0, delta=1)
         self.assertLess(j2["a_run"]["elapsed_min"], 2.0)
         self.assertFalse(any(a["key"].startswith("noprogress:") for a in snap2["alerts"]), snap2["alerts"])
+
+    def test_e2e_legacy_naive_log_across_dst_fallback_transition(self):
+        """Codex P2 回归：America/New_York 在 12 月（UTC-5）采集跨越 2026-11-01 夏令时回拨的旧版无偏移日志，
+        探针按各历史行发生日期的本地夏令时规则补偏移（-04:00 vs -05:00），无论看板在同/跨时区均还原正确耗时 4.0 小时而非 3.0 小时。"""
+        root, out_ny = self.d / "proj_dst", PJ.out_dir("proj_dst_ny")
+        self._make_project(root)
+        # 2026-10-31 23:30:00 EDT (-04:00) → 2026-11-01 02:30:00 EST (-05:00)，实际相隔 4 小时（14400s）
+        t_start = dt.datetime(2026, 11, 1, 3, 30, 0, tzinfo=dt.timezone.utc).timestamp()
+        t_end = dt.datetime(2026, 11, 1, 7, 30, 0, tzinfo=dt.timezone.utc).timestamp()
+        qlog = root / "state" / "queue.log"
+        qlog.write_text(
+            "2026-10-31 23:30:00 开始 a_done\n"
+            "2026-11-01 02:30:00 完成 a_done（耗时 240 分）\n",
+            encoding="utf-8",
+        )
+        os.utime(qlog, (t_end, t_end))
+        done_mark = root / "state" / "a_done.done"
+        done_mark.write_text("0\n", encoding="utf-8")
+        os.utime(done_mark, (t_end, t_end))
+        (root / "state" / "current").write_text("", encoding="utf-8")
+
+        cfg_ny = K.load(write_config(self.d, root, out_ny))
+        spec = C.probe_spec(cfg_ny, cfg_ny["hosts"][0])
+        probe_out = _run_probe_subprocess(spec, "America/New_York")
+        lt = probe_out["queues"]["q"]["log_tail"]
+        self.assertEqual(lt[0], "2026-10-31 23:30:00-04:00 开始 a_done")
+        self.assertEqual(lt[1], "2026-11-01 02:30:00-05:00 完成 a_done（耗时 240 分）")
+
+        for board_tz, proj_id in (("America/New_York", "proj_dst_ny"), ("Asia/Shanghai", "proj_dst_sh")):
+            out = PJ.out_dir(proj_id)
+            cfg = K.load(write_config(self.d, root, out))
+            with _tz(board_tz):
+                snap = C.build(cfg, {"here": (probe_out, None)}, out)
+            j_done = next(j for j in snap["jobs"] if j["id"] == "a_done")
+            self.assertEqual(j_done["start_ts"], t_start, board_tz)
+            self.assertEqual(j_done["end_ts"], t_end, board_tz)
+            self.assertAlmostEqual(j_done["actual_min"], 240.0, delta=0.1, msg=board_tz)
 
     def test_shared_disk_cross_tz_fs_skew_and_current_columns(self):
         """根因 C：共享盘上 UTC-5 容器写 queue.log 与 current（带 attempt），UTC+8 容器读：
@@ -286,12 +327,21 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         t0 = now - 25
 
         with _tz("EST5"):
-            line = W.cur_line("a_run", self.cur.pid, t0, "h_west", attempt=2)
-            # 确认空格分列仍为精确 6 段：name pid date time+tz host attempt
-            parts = line.split()
-            self.assertEqual(len(parts), 6)
-            self.assertEqual((parts[0], parts[1], parts[4], parts[5]), ("a_run", str(self.cur.pid), "h_west", "a2"))
-            (root / "state" / "current").write_text(line + "\n", encoding="utf-8")
+            line_shared = W.cur_line("a_run", self.cur.pid, t0, "h_west", attempt=2)
+            line_plain = W.cur_line("a_plain", self.cur.pid, t0, "h_west")
+            # 确认空格分列：前 4 列保持旧版 YYYY-MM-DD HH:MM:SS，host 在 p[4]，共享 attempt 在 p[5]，尾部附 t<epoch>
+            parts = line_shared.split()
+            self.assertEqual(len(parts), 7)
+            self.assertEqual((parts[0], parts[1], parts[4], parts[5], parts[6]), ("a_run", str(self.cur.pid), "h_west", "a2", f"t{t0}"))
+            # 滚动升级兼容（Codex P1 回归）：父版本固定 strptime / probe / parse_attempt 对新行全部零报错且 t0 不退化为 time.time()
+            for ln, want_att in ((line_shared, 2), (line_plain, None)):
+                pp = ln.split()
+                legacy_t0 = time.mktime(time.strptime(" ".join(pp[2:4]), "%Y-%m-%d %H:%M:%S"))
+                self.assertEqual(legacy_t0, float(t0))
+                self.assertEqual(pp[4], "h_west")
+                self.assertEqual(WP.parse_attempt(pp[5]) if len(pp) > 5 else None, want_att)
+
+            (root / "state" / "current").write_text(line_shared + "\n", encoding="utf-8")
             qlog = root / "state" / "queue.log"
             qlog.write_text(f"{WP.fmt_tz_time(t0)} 开始 a_run（GPU 0）\n", encoding="utf-8")
             # 模拟 NFS 盘时钟比主机快 180 秒
@@ -303,21 +353,25 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
             # 1) _fs_skew 在 UTC+8 读 UTC-5 写的 queue.log：只算出真 NFS 偏差 +180s
             sk = PR._fs_skew(str(root / "state" / "queue.log"))
             self.assertAlmostEqual(sk, 180.0, delta=1.0)
-            # 2) probe.queue_gpu_queue 正确还原 t0、host、attempt 与经 180s 校正的 log_mtime
+            # 2) probe.queue_gpu_queue 正确还原 t0（经尾部 t<epoch>）、host、attempt 与经 180s 校正的 log_mtime
             qout = PR.queue_gpu_queue({"id": "q", "root": str(root), "jobs": "jobs/q.txt", "me": "h_east"})
             self.assertAlmostEqual(qout["fs_skew"], 180.0, delta=1.0)
             c0 = qout["current"][0]
             self.assertEqual((c0["name"], c0["pid"], c0["host"], c0["attempt"]), ("a_run", self.cur.pid, "h_west", 2))
             self.assertAlmostEqual(c0["t0"], t0, delta=1.0)
             self.assertAlmostEqual(c0["log_mtime"], now, delta=3.0)
-            # 3) worker read_current / is_claim / ops._read_claims 全链路兼容
+            # 3) worker read_current / is_claim / ops._read_claims 全链路兼容（含普通队列尾部 t<epoch> 不被误当 attempt）
             rc = W.read_current(str(root / "state"))
             self.assertEqual(len(rc), 1)
             self.assertEqual((rc[0][0], rc[0][1], rc[0][3], rc[0][4]), ("a_run", self.cur.pid, "h_west", 2))
             self.assertAlmostEqual(rc[0][2], t0, delta=1.0)
-            self.assertTrue(W.is_claim(line.split(), "a_run", self.cur.pid, "h_west", 2))
+            self.assertTrue(W.is_claim(line_shared.split(), "a_run", self.cur.pid, "h_west", 2))
             claims, _ = W.ops._read_claims(str(root / "state"))
             self.assertEqual(claims["a_run"], ("h_west", "a2"))
+            (root / "state" / "current").write_text(line_plain + "\n", encoding="utf-8")
+            claims_plain, _ = W.ops._read_claims(str(root / "state"))
+            self.assertEqual(claims_plain["a_plain"], ("h_west", ""))
+            self.assertAlmostEqual(W.read_current(str(root / "state"))[0][2], t0, delta=1.0)
             # 4) 坏时间戳行不崩 probe.py
             (root / "state" / "current").write_text(f"a_run {self.cur.pid} bad-date bad-time h_west\n", encoding="utf-8")
             qbad = PR.queue_gpu_queue({"id": "q", "root": str(root), "jobs": "jobs/q.txt", "me": "h_west"})
@@ -349,13 +403,16 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
         reg_files = list((wh / "hosts" / "h_west" / "queues").glob("*.json"))
         self.assertEqual(len(reg_files), 1)
         reg = json.loads(reg_files[0].read_text(encoding="utf-8"))
-        self.assertEqual(reg["added"], "2026-12-07 07:00:00-05:00")
+        # added 保留旧版 YYYY-MM-DD HH:MM:SS（旧 worker 滚动升级 strptime 不报错），added_t 携带无歧义 UTC epoch
+        self.assertEqual(reg["added"], "2026-12-07 07:00:00")
         self.assertEqual(reg["added_t"], t_add)
+        with _tz("EST5"):
+            self.assertEqual(int(time.mktime(time.strptime(reg["added"], "%Y-%m-%d %H:%M:%S"))), t_add)
 
-        # 2) 在 UTC+8 读取：reg_added / overview._parse_regs / labmon_agent._read_regs 均还原精确 epoch
+        # 2) 在 UTC+8 读取：reg_added / overview._parse_regs / labmon_agent._read_local_regs 均还原精确 epoch
         with _tz("Asia/Shanghai"):
             self.assertEqual(W.reg_added(reg), t_add)
-            self.assertEqual(W.reg_added({"added": reg["added"]}), t_add)
+            self.assertEqual(W.reg_added({"added": "2026-12-07 07:00:00-05:00"}), t_add)
             self.assertEqual(
                 W.reg_added({"added": "2026-12-07 15:00:00"}),
                 int(dt.datetime(2026, 12, 7, 7, 0, 0, tzinfo=dt.timezone.utc).timestamp()),
