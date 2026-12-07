@@ -1582,14 +1582,47 @@ module.exports = function register(ctx) {
     has(noSshGuide, run(A, "ONBOARD.ssh"));
     ok(!noSshGuide.includes("chmod 600") && !noSshGuide.includes("icacls"), "选「不附 SSH 入口」时不应输出 SSH 私钥配置步骤");
 
-    // 4. 无任何活跃实验室 SSH 主机时默认不附 SSH 入口且不渲染空下拉
-    const noHostSnap = {...snap, hosts: [], fleet: {mine: [], servers: []}};
-    const A0 = accCtx(noHostSnap, ADMIN_ME, "#/people/OWNER/account");
-    run(A0, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: []})};`);
-    const h0 = page(A0, "#/people/OWNER/account"); clean(h0, "#822 无实验室主机默认不附");
-    ok(!h0.includes('data-guide-ssh="amy"'), "无实验室 SSH 主机时不应渲染 SSH 下拉");
+    // 4. 无任何活跃实验室 SSH 主机时默认不附 SSH 入口且不渲染空下拉；
+    //    即使 D.fleet 中存在借用中（含 borrow.returned）、已归还（L.hosts/D.hosts returned）或他人持有的组内服务器，也不得回填为候选（#822 Codex P2）
+    const fleetEdgeSnap = {
+      ...snap,
+      hosts: [
+        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-ret-mine", returned: 1700000000},
+        {...JSON.parse(JSON.stringify(OV.hosts[0])), id: "srv-borrow", borrow: {holder: "OWNER", by: "ME"}},
+      ],
+      fleet: {
+        mine: [
+          {id: "srv-ret-mine", label: "已归还自用机", ssh: "root@192.0.2.50", port: 15150, holder: "ME", state: "job"},
+        ],
+        servers: [
+          {id: "srv-borrow", label: "借用中机", ssh: "root@192.0.2.51", port: 15151, holder: "OWNER", state: "job", borrow: {by: "ME", returned: null}},
+          {id: "srv-borrow-ret", label: "借后归还机", ssh: "root@192.0.2.52", port: 15152, holder: "OWNER", state: "job", borrow: {by: "ME", returned: 1700000000}},
+          {id: "srv-other-person", label: "他人组内机", ssh: "root@192.0.2.53", port: 15153, holder: "PERSON3", state: "idle"},
+        ],
+      },
+    };
+    const A0 = accCtx(fleetEdgeSnap, ADMIN_ME, "#/people/OWNER/account");
+    run(A0, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: [], hosts: [{id: "srv-ret-mine", label: "已归还自用机", returned: true}]})};`);
+    const h0 = page(A0, "#/people/OWNER/account"); clean(h0, "#822 排除借用/归还/他人组内机后默认不附");
+    ok(!h0.includes('data-guide-ssh="amy"'), "借用中、已归还与他人组内服务器绝不可回填进 SSH 下拉");
     has(h0, "当前无活跃实验室 SSH 主机，默认不附 SSH 入口。");
     has(h0, "复制接入指引");
+    // 目标成员本人持有且未借用/未归还的活跃组内服务器可正常作为候选回填
+    const ownFleetSnap = {
+      ...fleetEdgeSnap,
+      fleet: {
+        ...fleetEdgeSnap.fleet,
+        servers: [
+          ...fleetEdgeSnap.fleet.servers,
+          {id: "srv-amy-own", label: "OWNER 自有机", ssh: "root@192.0.2.54", port: 15154, holder: "OWNER", state: "idle", borrow: null},
+        ],
+      },
+    };
+    const AOwn = accCtx(ownFleetSnap, ADMIN_ME, "#/people/OWNER/account");
+    run(AOwn, `ACC.at.users = 1; ACC.users = ${JSON.stringify({...L822, ssh_hosts: []})};`);
+    const pickedOwn = run(AOwn, `guideSelectedSsh("amy", ${JSON.stringify(amyU)}, ACC.users)`);
+    ok(pickedOwn.list.map(x => x.id).join(",") === "srv-amy-own" && pickedOwn.selectedId === "srv-amy-own",
+      "仅本人未借用/未归还的组内机可回填，实际：" + JSON.stringify(pickedOwn.list.map(x => x.id)));
 
     // 5. 离开人员页后 ACC.guideHost 被清空
     page(A, "#/");

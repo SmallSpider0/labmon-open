@@ -400,12 +400,35 @@ function parseSshTarget(ssh, port = 22, id = "") {
   return {user, host, port: p, alias, keyFile, hostKeySpec, raw};
 }
 // 汇总管理员可见的活跃 SSH 入口候选主机，并按「所属共有池 → 已分配/本人主机 → 其他实验室主机 → 其他 SSH 主机」自动预选（#822）
+// 所有数据来源（L.ssh_hosts / D.fleet.mine / D.fleet.servers / D.hosts）统一经 isEligible 门禁过滤，绝不回填借用中、已归还、关机、个人私有机、出站 Agent 或他人未开放组内服务器
 function guideSshCandidates(u, L) {
   const byId = new Map();
-  const snapById = new Map((D.hosts || []).map(h => [h.id, h]));
+  const snapById = new Map((D.hosts || []).map(h => [String(h.id), h]));
+  const returnedIds = new Set([
+    ...(L?.hosts || []).filter(h => h?.id && h.returned).map(h => String(h.id)),
+    ...(D.hosts || []).filter(h => h?.id && h.returned).map(h => String(h.id)),
+  ]);
+  const uPerson = u?.fleet_person ? String(u.fleet_person) : "";
+  const isEligible = (id, item, snap) => {
+    if (!id || !item?.ssh) return false;
+    if (returnedIds.has(id) || item.returned || snap?.returned) return false;
+    if (item.borrow || snap?.borrow) return false;
+    if (item.state === "off") return false;
+    const kind = item.host_kind || snap?.host_kind;
+    if (kind === "personal" || kind === "owner_shared") return false;
+    if (item.transport === "agent" || snap?.transport === "agent") return false;
+    if (snap && typeof isEphemeralHost === "function" && isEphemeralHost(snap)) return false;
+    if (snap?.caps) {
+      if (snap.caps.link && snap.caps.link !== "ssh") return false;
+      if (["personal", "owner_shared", "borrowed", "ephemeral"].includes(snap.caps.tenancy)) return false;
+    }
+    return true;
+  };
   const addCand = item => {
-    if (!item?.id || !item.ssh) return;
+    if (!item?.id) return;
     const id = String(item.id);
+    const snap = snapById.get(id);
+    if (!isEligible(id, item, snap)) return;
     const parsed = parseSshTarget(item.ssh, item.port, id);
     if (!parsed) return;
     if (byId.has(id)) {
@@ -414,8 +437,9 @@ function guideSshCandidates(u, L) {
       if (!prev.pool && item.pool) prev.pool = item.pool;
       return;
     }
-    const snap = snapById.get(id);
     const online = item.online != null ? !!item.online : !!(snap && snap.worker_up && !snap.error);
+    const isShared = item.shared != null ? !!item.shared
+      : (snap ? (snap.caps ? snap.caps.home?.[0] === "shared" : !snap.standalone) : false);
     byId.set(id, {
       id,
       label: String(item.label || snap?.label || id),
@@ -424,26 +448,36 @@ function guideSshCandidates(u, L) {
       pool: item.pool || snap?.pool_id || null,
       member_owner: item.member_owner || snap?.member_account || null,
       holder: item.holder || null,
-      shared: item.shared != null ? !!item.shared : !!(snap && !snap.standalone),
+      shared: isShared,
       online,
     });
   };
   for (const h of L?.ssh_hosts || []) addCand(h);
-  for (const x of [...(D.fleet?.mine || []), ...(D.fleet?.servers || [])]) {
-    if (!x?.id || !x.ssh || !x.port || x.state === "off") continue;
+  for (const x of D.fleet?.mine || []) {
+    if (!x?.id || !x.ssh || !x.port) continue;
     addCand({
-      id: x.id, label: x.label || x.id, ssh: x.ssh, port: x.port,
-      holder: x.holder || null, shared: true,
-      online: x.state ? (x.state !== "down" && x.state !== "off") : false,
+      ...x,
+      label: x.label || x.id,
+      online: x.state ? (x.state !== "down" && x.state !== "off") : undefined,
+    });
+  }
+  // 组内他人服务器只读，仅在属于当前目标成员本人持有（且非借用/非归还）时才补充回填
+  for (const x of D.fleet?.servers || []) {
+    if (!x?.id || !x.ssh || !x.port || !uPerson || x.holder !== uPerson) continue;
+    addCand({
+      ...x,
+      label: x.label || x.id,
+      online: x.state ? (x.state !== "down" && x.state !== "off") : undefined,
     });
   }
   for (const h of D.hosts || []) {
-    if (!h?.id || !h.ssh || !h.port || h.returned || h.borrow) continue;
-    if (h.host_kind === "personal" || h.host_kind === "owner_shared" || h.transport === "agent") continue;
+    if (!h?.id || !h.ssh || !h.port) continue;
     addCand({
-      id: h.id, label: h.label || h.id, ssh: h.ssh, port: h.port,
-      pool: h.pool_id || null, member_owner: h.member_account || null,
-      shared: !h.standalone, online: !!(h.worker_up && !h.error),
+      ...h,
+      label: h.label || h.id,
+      pool: h.pool_id || null,
+      member_owner: h.member_account || null,
+      online: !!(h.worker_up && !h.error),
     });
   }
   const uPools = new Set((u?.pools || []).map(p => String(p).replace(/^pool:/, "")));
@@ -456,7 +490,6 @@ function guideSshCandidates(u, L) {
   const uHosts = new Set((u?.hosts || []).map(String));
   const uMemHosts = new Set((u?.member_hosts || []).map(String));
   const uNameLow = String(u?.name || "").toLowerCase();
-  const uPerson = u?.fleet_person ? String(u.fleet_person) : "";
   const list = [...byId.values()].map(c => {
     const inPool = poolHostIds.has(c.id) || (c.pool && uPools.has(String(c.pool).replace(/^pool:/, "")));
     const isMine = uHosts.has(c.id) || uMemHosts.has(c.id)

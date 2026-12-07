@@ -1208,7 +1208,7 @@ def listing(t: float | None = None, *, directory=False) -> dict:
         if not hid or not ssh_str or h.get("returned") or h.get("borrow") or is_personal_host(h):
             continue
         hcaps = CP.host_caps(h, pool_map=pm)
-        if hcaps.link != "ssh":
+        if hcaps.link != "ssh" or hcaps.tenancy in ("personal", "owner_shared", "borrowed", "ephemeral"):
             continue
         try:
             port = int(h.get("port") or 22)

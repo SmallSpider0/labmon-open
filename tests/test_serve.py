@@ -6800,6 +6800,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                 '[[hosts]]\nid = "srv-priv"\nlabel = "他人私有机"\nssh = "alice@192.0.2.30"\nport = 22\nstandalone = true\nowner = "amy"\n\n'
                 '[[hosts]]\nid = "srv-agent"\nlabel = "出站机"\ntransport = "agent"\nstandalone = true\n\n'
                 '[[hosts]]\nid = "srv-ret"\nlabel = "已归还"\nssh = "root@192.0.2.40"\nport = 22\nworker_home = "/data/share/labmon"\nreturned = 1700000000\n\n'
+                '[[hosts]]\nid = "srv-borrow"\nlabel = "借用机"\nssh = "root@192.0.2.41"\nport = 15159\nworker_home = "/data/share/labmon"\n[hosts.borrow]\nholder = "OWNER"\nsince = 1700000000\nuntil = 1700086400\n\n'
                 '[[hosts]]\nid = "srv-local"\nlabel = "看板本机"\nssh = ""\n\n'
                 '[pools.gpu]\nlabel = "GPU 池"\nhosts = ["srv-p1", "srv-ret"]\nmembers = ["amy"]\nexclusive = true\nuser_root_prefix = "/data/share/{user_lower}"\n',
                 encoding="utf-8",
@@ -6851,6 +6852,7 @@ class UiVersionHeader559Test(unittest.TestCase):
                 self.assertNotIn("srv-priv", ssh_ids, "他人个人私有机绝不可出现在公共 ssh_hosts 候选里")
                 self.assertNotIn("srv-agent", ssh_ids, "出站 Agent 主机不可出现在 ssh_hosts")
                 self.assertNotIn("srv-ret", ssh_ids, "已归还主机不可出现在 ssh_hosts")
+                self.assertNotIn("srv-borrow", ssh_ids, "借用中主机不可出现在 ssh_hosts")
                 self.assertNotIn("srv-local", ssh_ids, "无 ssh 地址的本机不可出现在 ssh_hosts")
                 p1_row = next(h for h in data["ssh_hosts"] if h["id"] == "srv-p1")
                 self.assertEqual((p1_row["ssh"], p1_row["port"], p1_row["pool"], p1_row["shared"]), ("root@192.0.2.11", 15155, "gpu", True))
