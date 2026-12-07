@@ -1084,6 +1084,7 @@ def register_agent(
             "python": py_bin,
             "ttl_s": ttl_s,
             "state": "online",
+            "synced_once": bool(old.get("synced_once")) if same_inst else False,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
@@ -1155,6 +1156,7 @@ def register_agent(
         "sync_interval": AG.SYNC_INTERVAL_S,
         "agent_token": raw_tok,
         "token_prefix": tok_sum.get("prefix"),
+        "cancel_unsynced": True,
         "init_put": init_put,
     }
     if "hist_shared.json" in init_put:
@@ -1185,6 +1187,8 @@ def sync_agent_state(
         pid = str(rec["project"])
         offset = (t - float(client_clock)) if isinstance(client_clock, (int, float)) else float(rec.get("client_offset") or 0.0)
         closing = bool(meta.get("closing"))
+        if closing and meta.get("cancel_if_unsynced") and rec.get("synced_once"):
+            raise EphemeralError(409, f"临时主机 {hid} 已收到远端同步并可能已启动 worker，保留本次注册与令牌")
         released_raw = meta.get("released")
         release_reason_raw = _clean_text(meta.get("release_reason"), "release_reason", RELEASE_REASON_MAX, truncate=True) if meta.get("release_reason") else None
 
@@ -1437,6 +1441,7 @@ def sync_agent_state(
         rec = dict(rec)
         rec.update({
             "state": state,
+            "synced_once": bool(rec.get("synced_once")) or (not closing),
             "phase": eff_phase,
             "closing": closing,
             "released": released,

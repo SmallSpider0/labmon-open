@@ -228,9 +228,9 @@ def _remote_env(ns: argparse.Namespace, *, sub: Optional[str] = None) -> Tuple[O
     return env, None
 
 
-def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """本机经 client.token() 调用 POST /api/ephemeral/register 预换绑定 (host_id, instance_id, project) 的临时受限 agent_token（#851）。
-    长期 client.token 全程不离开本机；返回 ({host_id, project, instance_id, agent_token}, err)。"""
+    长期 client.token 全程不离开本机；返回 ({host_id, project, instance_id, agent_token, cancel_unsynced}, err)。"""
     iid = (getattr(ns, "instance_id", None) or f"inst-{secrets.token_hex(5)}").strip()
     body: Dict[str, Any] = {
         "project": ns.project,
@@ -270,17 +270,21 @@ def _preregister_worker(ns: argparse.Namespace) -> Tuple[Optional[Dict[str, str]
         "project": ns.project,
         "instance_id": reg_iid,
         "agent_token": ag_tok,
+        "cancel_unsynced": bool(resp.get("cancel_unsynced")),
     }, None
 
 
-def _rollback_pre_reg(pre_reg: Optional[Dict[str, str]], *, reason: str) -> bool:
+def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str) -> bool:
     """远端拉起失败或未上线超时时，用本次绑定的临时 agent_token 原子下线并吊销令牌，随后清理幽灵记录（#851）。
-    依赖绑定 (host_id, instance_id) 的 agent_token 鉴权与 cleanup 的在线拦截，绝不误伤并发新实例。"""
+    携带 cancel_if_unsynced=True 由服务端在 ephemeral 互斥锁内原子校验：
+    - 仅当远端从未完成过首次同步（绝未拉起本地 worker）时才下线、吊销令牌并清理；
+    - 若远端已完成首次同步并可能已启动 worker（服务端返回 409），绝不吊销令牌或清理记录，保留远端重试与看板控制能力；
+    - 若并发已被新实例接替（服务端返回 401），同样跳过清理绝不误伤新实例。"""
     if not pre_reg:
         return False
-    hid = pre_reg["host_id"]
-    pid = pre_reg["project"]
-    ag_tok = pre_reg["agent_token"]
+    hid = str(pre_reg["host_id"])
+    pid = str(pre_reg["project"])
+    ag_tok = str(pre_reg["agent_token"])
     try:
         client.call(
             "POST",
@@ -290,6 +294,7 @@ def _rollback_pre_reg(pre_reg: Optional[Dict[str, str]], *, reason: str) -> bool
                 "ephemeral_meta": {
                     "closing": True,
                     "released": False,
+                    "cancel_if_unsynced": True,
                     "release_reason": reason,
                 },
             },
@@ -300,6 +305,13 @@ def _rollback_pre_reg(pre_reg: Optional[Dict[str, str]], *, reason: str) -> bool
         )
     except client.Failed as e:
         if e.code == 401:
+            return False
+        if e.code == 409 and not e.data.get("standby"):
+            print(
+                f"[labmon] 远端 {hid} 已连上看板完成过首次同步（可能已启动 worker），已保留本次注册与临时令牌供其继续重试上报；"
+                f"请用 `labmon status --project {pid}` 核对",
+                file=sys.stderr,
+            )
             return False
         print(f"[labmon] 撤销 {hid} 预注册失败（{e}）；请核对看板或稍后运行 `labmon colab cleanup {hid}`", file=sys.stderr)
         return False
@@ -350,7 +362,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         print("[labmon] {}".format(e), file=sys.stderr)
         return 3
     remote: Dict[str, Any] = {"cwd": a.cwd}
-    pre_reg: Optional[Dict[str, str]] = None
+    pre_reg: Optional[Dict[str, Any]] = None
     if ns is None:
         remote.update(argv=rest, log=a.log or "{}/launch-{}.log".format(LE.LAUNCH_DIR, time.strftime("%Y%m%d-%H%M%S")))
     else:
@@ -440,15 +452,18 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(a.wait)), file=sys.stderr)
             if last_err:
                 print("[labmon] 最后一次核对连不上远端：{}".format(last_err), file=sys.stderr)
-                if pre_reg and board_host_state(ns.project, ns.host_id) == "online":
-                    print("[labmon] 看板已收到 {} 的状态同步，未撤销本次预注册；请用 `labmon status --project {}` 核对".format(ns.host_id, ns.project), file=sys.stderr)
+            if pre_reg:
+                if pre_reg.get("cancel_unsynced"):
+                    # 服务端支持原子 cancel_if_unsynced：仅当远端从未完成首次同步（绝未启 worker）时吊销清理，
+                    # 若远端已同步过并可能已启动 worker 则服务端回 409 保留令牌供继续重试上报（#851）
+                    reason = "等待上线超时且核对连不上远端，已撤销预注册" if last_err else "等待上线超时未收到远端同步，已撤销预注册"
+                    _rollback_pre_reg(pre_reg, reason=reason)
                 else:
-                    _rollback_pre_reg(pre_reg, reason="等待上线超时且核对连不上远端，已撤销预注册")
-            else:
-                _rollback_pre_reg(pre_reg, reason="等待上线超时未收到远端同步，已撤销预注册")
-                if res.get("alive"):
-                    print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
-                          "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
+                    # 兼容旧版看板（不支持 cancel_if_unsynced）：进程可能仍在运行时绝不盲目吊销令牌
+                    print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能仍在运行，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project), file=sys.stderr)
+            if not last_err and res.get("alive"):
+                print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
+                      "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
             _print_tail(res.get("tail") or "", log)
             print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
             return 3

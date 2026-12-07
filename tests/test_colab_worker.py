@@ -1358,6 +1358,67 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
              mock.patch.object(ag2._stop, "wait", return_value=False):
             self.assertEqual(ag2.run_ephemeral(), 2)
 
+    def test_timeout_rollback_preserves_token_after_remote_first_sync(self):
+        """#851 复审回归（P1）：远端完成首次同步并可能已启动 worker 后，即使尚未打出 ONLINE_MARK 导致 launch 超时，
+        也绝不可吊销临时令牌或清理主机记录；旧版看板（无 cancel_unsynced）超时存活时同样保守保留令牌。"""
+        from labmon import client
+
+        tok_file = client.token_file()
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(self.alice_tok + "\n", encoding="utf-8")
+        clean_env = {"LABMON_URL": self.base_url, "LABMON_TOKEN": "", "LABMON_AGENT_TOKEN": ""}
+
+        # 场景 1：远端启动前首次同步成功（synced_once=True，worker 已启动），但尚未打印 ONLINE_MARK 导致 launch 超时
+        # -> 服务端锁内原子回 409 拒绝吊销，令牌继续有效、主机记录保留 online
+        tok_holder: list[str] = []
+
+        def _synced_then_no_mark(run, exe, fn_name, payload, **kw):
+            if fn_name == "launch_detached":
+                tok = payload["env"]["LABMON_AGENT_TOKEN"]
+                tok_holder.append(tok)
+                # 模拟远端启动前首次同步 200（拿到 sched.json 并随即启动 worker）
+                st_sync, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok)
+                self.assertEqual(st_sync, 200)
+                return {"pid": 77777, "starttime": 3, "log": "/tmp/synced.log"}
+            # 后续 launch_check 显示进程存活但因二次 sync 超时/5xx 尚未打印 ONLINE_MARK
+            return {"alive": True, "online": False, "tail": "worker started, retrying sync..."}
+
+        err1 = io.StringIO()
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(CL.CR, "exec_remote", side_effect=_synced_then_no_mark), \
+             mock.patch.dict(os.environ, clean_env), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err1):
+            rc1 = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-synced"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
+        self.assertEqual(rc1, 3)
+        self.assertIn("已保留本次注册与临时令牌", err1.getvalue())
+        self.assertTrue(EP._file("colab-rb-synced").exists(), "远端已同步过的主机记录绝不可被超时回滚清理")
+        rec1 = json.loads(EP._file("colab-rb-synced").read_text("utf-8"))
+        self.assertEqual(rec1["state"], "online")
+        self.assertTrue(rec1["synced_once"])
+        # 远端恢复网络后继续上报必须依然返回 200（令牌绝未被吊销）
+        st_retry, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok_holder[0])
+        self.assertEqual(st_retry, 200)
+
+        # 场景 2：旧版看板（register 响应无 cancel_unsynced）超时且远端仍存活 -> 绝不发 closing 盲吊销
+        st_old, r_old = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-rb-oldboard", "instance_id": "inst-oldb",
+        }, token=self.alice_tok)
+        self.assertEqual(st_old, 200, r_old)
+        old_pre = {"host_id": "colab-rb-oldboard", "project": "proj-a", "instance_id": "inst-oldb", "agent_token": r_old["agent_token"], "cancel_unsynced": False}
+        err2 = io.StringIO()
+        with mock.patch.object(EP, "find_colab_bin", return_value="colab"), \
+             mock.patch.object(CL, "_preregister_worker", return_value=(old_pre, None)), \
+             mock.patch.object(CL.CR, "exec_remote", side_effect=lambda run, exe, fn, payload, **kw: (
+                 {"pid": 66666, "starttime": 4, "log": "/tmp/o.log"} if fn == "launch_detached" else {"alive": True, "online": False, "tail": ""}
+             )), \
+             mock.patch.dict(os.environ, clean_env), \
+             redirect_stdout(io.StringIO()), redirect_stderr(err2):
+            rc2 = CL.launch_cli(["--wait", "0", "worker", "--project", "proj-a", "--host-id", "colab-rb-oldboard"], runner=lambda *a: (0, "", ""), sleep=lambda _s: None)
+        self.assertEqual(rc2, 3)
+        self.assertIn("不支持未同步原子撤销", err2.getvalue())
+        st_old_ok, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=r_old["agent_token"])
+        self.assertEqual(st_old_ok, 200)
+
     def test_launch_worker_token_precedence_and_attach_no_silent_client_token(self):
         """#851：验证显式 --agent-token/--token 优先、未登录清晰报错、无公网入口不误注册，以及 attach 绝不静默外传 client.token。"""
         from labmon import client
