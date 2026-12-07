@@ -2348,14 +2348,28 @@ class EphemeralAgent(LabmonAgent):
             if fname == "sched.json":
                 wrote_sched = True
         sf = os.path.join(hdir, "sched.json")
+        local_dl = int(self.started_at + MAX_RUN_S)
         if not wrote_sched and not os.path.isfile(sf):
             sched = {
                 "t": int(self._clock()),
                 "standalone": True,
                 "allowed_projects": [self.project],
-                "lease_deadline": int(self.started_at + MAX_RUN_S),
+                "lease_deadline": local_dl,
             }
             _write_atomic(sf, json.dumps(sched, ensure_ascii=False, separators=(",", ":")) + "\n")
+        elif os.path.isfile(sf):
+            # 预颁发令牌由本机预注册时，服务端初始 lease_deadline 可能按预注册时刻暂算；
+            # 保留服务端下发的完整 pause/focus/weight/allowed_projects，仅在本地实测开机时刻更早时收紧 lease_deadline（#851）
+            try:
+                with open(sf, "r", encoding="utf-8") as fh:
+                    cur = json.loads(fh.read())
+                if isinstance(cur, dict):
+                    cur_dl = cur.get("lease_deadline")
+                    if not isinstance(cur_dl, (int, float)) or isinstance(cur_dl, bool) or cur_dl > local_dl:
+                        cur["lease_deadline"] = local_dl
+                        _write_atomic(sf, json.dumps(cur, ensure_ascii=False, separators=(",", ":")) + "\n")
+            except (OSError, ValueError):
+                pass
 
     def _prepare_initial_queue(self) -> Tuple[str, str]:
         """解析初始 --jobs 清单，保证 QUEUE_STATE 与队列锁落容器本地盘，绝不依赖 Drive FUSE 锁。"""
@@ -2717,12 +2731,25 @@ class EphemeralAgent(LabmonAgent):
         """完整临时 Agent 运行闭环：注册 →（预颁发令牌先同步一次拉取完整 sched.json）→ 启统一 worker → 首跳 sync（含网络异常重试与 try/finally 收尾保护）→ 双线程守护与生命周期收尾。"""
         pre_registered = self._registered
         self.register()
-        if pre_registered and not self._init_put:
-            # 预颁发 --agent-token 跳过 register() 时，在拉起 worker 前先同步一次以落盘服务端最新 sched.json（含项目 pause 等设置，#739）
-            try:
-                self.sync_once()
-            except Exception as e:  # noqa: BLE001
-                _log("预颁发令牌启动前同步调度配置异常（将继续启动并在后台重试）：%s" % e)
+        if pre_registered:
+            if not self.accel:
+                _, auto_accel = _detect_local_gpus()
+                if auto_accel:
+                    self.accel = auto_accel
+            if not self._init_put:
+                # 预颁发 --agent-token 跳过 register() 时，在拉起 worker 前先同步一次以落盘服务端最新 sched.json（含项目 pause 等设置，#739、#851）
+                code_pre = 0
+                try:
+                    _, code_pre = self.sync_once()
+                except Exception as e:  # noqa: BLE001
+                    _log("预颁发令牌启动前同步调度配置异常（将继续启动并在后台重试）：%s" % e)
+                if code_pre == 401:
+                    _log("预颁发临时 Agent 令牌已失效或已撤销（401），拒绝启动本地 worker")
+                    return 2
+                if self._remote_stop.is_set() or self._stop.is_set():
+                    _log("启动前已收到停止信号，跳过启动本地 worker 并收尾")
+                    self._shutdown(remote_stop=self._remote_stop.is_set(), auth_failed=False)
+                    return 0
         self.start_local_worker()
         auth_failed = False
         try:
