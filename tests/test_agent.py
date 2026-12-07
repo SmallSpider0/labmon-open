@@ -4004,7 +4004,9 @@ class TestWindowsAgentInstallAndLog(unittest.TestCase):
             # 场景 3：LabmonAgent 在 pythonw.exe 下未传 --python 时自动用同目录 python.exe 跑子进程
             pyw_exe.write_text("", encoding="utf-8")
             with mock.patch.object(LA.sys, "platform", "win32"), \
-                    mock.patch.object(LA.sys, "executable", str(pyw_exe)):
+                    mock.patch.object(LA.sys, "executable", str(pyw_exe)), \
+                    mock.patch.object(LA, "_HttpClient", return_value=mock.MagicMock()):
+                self.assertEqual(LA._prefer_console_python(str(pyw_exe)), str(py_exe))
                 ag_auto = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"))
                 self.assertEqual(ag_auto.python_bin, str(py_exe))
                 ag_explicit = LA.LabmonAgent(["https://board.example.com"], "win-pc", "lma_t", data_root=str(d / "work"), python_bin=str(pyw_exe))
