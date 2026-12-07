@@ -1636,6 +1636,29 @@ def duplicate_jobs(pid: str, t: float | None = None) -> dict[str, list[dict]]:
     return {jid: xs for jid, xs in by_job.items() if len({x["instance_id"] for x in xs}) > 1}
 
 
+def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> bool:
+    """判断对已 closing=True 关闭的同一实例发来的非 closing 心跳是否属于同 VM 新一轮任务（而非乱序迟到心跳，#817）。"""
+    if not isinstance(raw_jobs, list) or not raw_jobs:
+        return False
+    old_jobs = {j.get("id"): j for j in (old.get("jobs") or []) if isinstance(j, dict) and j.get("id")}
+    down_at = old.get("down_at")
+    for j in raw_jobs:
+        if not isinstance(j, dict) or j.get("status") != "running":
+            continue
+        jid = j.get("id")
+        if not isinstance(jid, str) or not jid.strip():
+            continue
+        jid = jid.strip()
+        if jid not in old_jobs:
+            return True
+        raw_start = j.get("start_ts")
+        if raw_start is not None and not isinstance(raw_start, bool) and isinstance(raw_start, (int, float)):
+            cal_start = min(float(raw_start) + offset, t + 5.0)
+            if down_at is not None and cal_start > float(down_at) + 1.0:
+                return True
+    return False
+
+
 def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: float | None = None) -> tuple[dict, bool]:
     """处理 POST /api/ephemeral/push 心跳上报。返回 (响应体含 project 键, 是否触发立即刷新)。"""
     LS.need("上报临时主机状态")
@@ -1722,16 +1745,18 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             raise EphemeralError(429, f"项目 {pid} 活跃临时主机已达上限 {MAX_ACTIVE_PER_PROJECT} 台，请等待旧实例退出或离线后再接入")
 
         same_inst = bool(old and old.get("instance_id") == iid)
-        # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活
+        # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活；
+        # 但若同台未重启 VM（复用稳定 boot_id）在关闭后启动了新任务或晚于 down_at 重跑，则放行上线（#817）。
         if same_inst and old.get("closing") and not closing:
-            return {
-                "ok": True,
-                "server_t": round(t, 3),
-                "host_id": hid,
-                "next_s": NEXT_HEARTBEAT_S,
-                "warnings": [],
-                "project": pid,
-            }, False
+            if not _is_new_run_after_close(body.get("jobs"), old, offset, t):
+                return {
+                    "ok": True,
+                    "server_t": round(t, 3),
+                    "host_id": hid,
+                    "next_s": NEXT_HEARTBEAT_S,
+                    "warnings": [],
+                    "project": pid,
+                }, False
 
         # 若为同一已关闭实例的 closing 重试，复用原 client_offset 保持时间戳完全幂等
         eff_offset = float(old["client_offset"]) if (same_inst and old.get("closing") and closing and old.get("client_offset") is not None) else offset

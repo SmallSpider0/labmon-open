@@ -85,7 +85,7 @@ class TestRemoteSourceReuse(unittest.TestCase):
         """远端只送 labmon_ephemeral 现成函数（按引用自动收齐）；colab_relay 里不再有采样、/proc、信号的平行实现。"""
         src = CR.remote_source()
         for fn in ("relay_probe", "relay_signal", "collect_gpus", "collect_mem", "collect_storage", "read_cpu_raw",
-                   "detect_started_at", "check_drive_mount", "_anchor_target", "_is_target_alive", "_signal_attached",
+                   "detect_started_at", "detect_boot_id", "check_drive_mount", "_anchor_target", "_is_target_alive", "_signal_attached",
                    "_signal_pgroup_remaining", "_read_log_chunk", "_log_open", "_log_blocks", "_state_lines",
                    "parse_phase", "parse_progress"):
             self.assertIn(f"def {fn}(", src)
@@ -941,6 +941,156 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual(rc2, 0)
         rec2 = EP.load_json(EP._file("colab-explicit-ttl"), None)
         self.assertEqual(rec2["ttl_s"], 150)
+
+    def test_boot_id_derivation_and_first_probe_only(self):
+        """#817：detect_boot_id / boot_instance_id 规范化校验；仅首轮探测带回 boot_id，显式 --instance-id 优先，缺失回退随机。"""
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "boot_id"
+            bp.write_text("550E8400-E29B-41D4-A716-446655440000\n", encoding="utf-8")
+            raw = LE.detect_boot_id(str(bp))
+            self.assertEqual(raw, "550E8400-E29B-41D4-A716-446655440000")
+            iid = LE.boot_instance_id(raw)
+            self.assertEqual(iid, "boot-550e8400-e29b-41d4-a716-446655440000")
+            self.assertRegex(iid, EP.INSTANCE_ID_RE)
+            self.assertIsNone(LE.detect_boot_id(str(Path(td) / "missing")))
+            self.assertIsNone(LE.boot_instance_id("   "))
+            self.assertIsNone(LE.boot_instance_id(None))
+            long_iid = LE.boot_instance_id("___" + "a" * 80)
+            self.assertEqual(len(long_iid), 64)
+            self.assertRegex(long_iid, EP.INSTANCE_ID_RE)
+
+        with mock.patch.object(LE, "collect_gpus", return_value=[]), \
+                mock.patch.object(LE, "detect_boot_id", return_value="11111111-2222-3333-4444-555555555555") as mb:
+            d1 = LE.relay_probe({"first": True})
+            d2 = LE.relay_probe({"first": False})
+        self.assertEqual(d1.get("boot_id"), "11111111-2222-3333-4444-555555555555")
+        self.assertNotIn("boot_id", d2)
+        self.assertEqual(mb.call_count, 1)
+
+        def _fake_runner(boot_val):
+            def run(argv, timeout, stdin_text=None):
+                payload = {"now": time.time(), "mono": time.monotonic(), "started_at": time.time() - 60,
+                           "accel": "L4", "gpus": [], "cpu": {}, "cpu_count": 2.0, "mem": None, "storage": []}
+                if boot_val is not None:
+                    payload["boot_id"] = boot_val
+                return 0, _wrap_json(payload), ""
+            return run
+
+        tr1, _, _ = CR.start(CR.ColabRelay(runner=_fake_runner("aa-bb-cc")),
+                             url="http://127.0.0.1:9", token="", project="proj-a", job="j1", host_id="colab-b1")
+        self.assertEqual(tr1.instance_id, "boot-aa-bb-cc")
+        tr2, _, _ = CR.start(CR.ColabRelay(runner=_fake_runner("aa-bb-cc")),
+                             url="http://127.0.0.1:9", token="", project="proj-a", job="j1", host_id="colab-b1",
+                             instance_id="custom-inst-1")
+        self.assertEqual(tr2.instance_id, "custom-inst-1")
+        tr3, _, _ = CR.start(CR.ColabRelay(runner=_fake_runner(None)),
+                             url="http://127.0.0.1:9", token="", project="proj-a", job="j1", host_id="colab-b1")
+        self.assertTrue(tr3.instance_id.startswith("run-"))
+
+    def test_same_vm_reconnect_reuses_boot_id_without_false_failure(self):
+        """#817 端到端回归：同台未重启 VM（同 boot_id）脱离后重连不把在跑任务误结转为 rc=-1 failed；
+        超时后重连撤销误结转行；换 boot_id（重启/新 VM）自然换新 instance_id；同 VM 关闭后可接续跑新任务。"""
+        from labmon import store as DB
+
+        def _runner_with_boot(boot_val: str, *, detach_on_probe: int = 0):
+            real = _local_kernel([])
+            n = [0]
+
+            def run(argv, timeout, stdin_text=None):
+                if stdin_text and "'relay_probe'" in stdin_text:
+                    n[0] += 1
+                    if detach_on_probe and n[0] == detach_on_probe:
+                        os.kill(os.getpid(), signal.SIGINT)
+                rc, out, err = real(argv, timeout, stdin_text)
+                if rc == 0 and stdin_text and "'relay_probe'" in stdin_text and CR._BEGIN_MARK in out:
+                    obj = CR.parse_marked_json(out)
+                    if "started_at" in obj:
+                        obj["boot_id"] = boot_val
+                        out = _wrap_json(obj)
+                return rc, out, err
+
+            return run
+
+        # 1) 同 VM 脱离后重连（仍在 online 状态）：复用同一 boot_id，不写 rc=-1 failed，最终仅一条 done
+        boot_a = "550e8400-e29b-41d4-a716-446655440000"
+        proc = _spawn("import time; time.sleep(60)")
+        self.addCleanup(_reap, proc)
+        rc1 = self._relay(_runner_with_boot(boot_a, detach_on_probe=2), pid=proc.pid, host_id="colab-reconn", job="exp-keep")
+        self.assertEqual(rc1, 128 + signal.SIGINT)
+        rec1 = EP.load_json(EP._file("colab-reconn"), None)
+        self.assertEqual(rec1["instance_id"], f"boot-{boot_a}")
+        self.assertEqual(rec1["state"], "online")
+        start_ts_1 = rec1["jobs"][0]["start_ts"]
+
+        # 调整参数重启 relay（不传 --instance-id），让目标自然退出
+        proc_short = _spawn("import time; time.sleep(0.6)")
+        self.addCleanup(_reap, proc_short)
+        # 避开 5s 节流并模拟真实重连（先推进服务端 last_push_t）
+        rec1["last_push_t"] = time.time() - 10.0
+        EP.save_json(EP._file("colab-reconn"), rec1)
+        rc2 = self._relay(_runner_with_boot(boot_a), pid=proc_short.pid, host_id="colab-reconn", job="exp-keep")
+        self.assertEqual(rc2, 0)
+        usage_rows = [r for _, r in DB.query_usage(host="colab-reconn", project="proj-a")]
+        self.assertEqual(len(usage_rows), 1, f"同 VM 重连不应产生 rc=-1 失败行：{usage_rows!r}")
+        self.assertEqual(usage_rows[0]["st"], "done")
+        self.assertEqual(usage_rows[0]["s"], round(start_ts_1))
+
+        # 2) 同 VM 在上一个任务正常 closing=True（未 --stop-vm）后接续启动新任务 job2：正常上线并完成，不被 old.closing 静默忽略
+        proc_next = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc_next)
+        rc_next = self._relay(_runner_with_boot(boot_a), pid=proc_next.pid, host_id="colab-reconn", job="exp-next")
+        self.assertEqual(rc_next, 0)
+        usage_after_next = [r for _, r in DB.query_usage(host="colab-reconn", project="proj-a")]
+        self.assertEqual({r["n"]: r["st"] for r in usage_after_next}, {"exp-keep": "done", "exp-next": "done"})
+
+        # 3) 同 VM 脱离后超过 ttl_s 被误结转为 failed，再用同 boot_id 重连并完成：撤销超时失败行，仅留唯一 done
+        proc_to = _spawn("import time; time.sleep(60)")
+        self.addCleanup(_reap, proc_to)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a, detach_on_probe=2), pid=proc_to.pid, host_id="colab-reconn-to", job="exp-to"),
+            128 + signal.SIGINT,
+        )
+        EP.tick(t=time.time() + 400.0)
+        to_rows = [r for _, r in DB.query_usage(host="colab-reconn-to", project="proj-a")]
+        self.assertEqual([(r["n"], r["st"]) for r in to_rows], [("exp-to", "failed")])
+        proc_to2 = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc_to2)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a), pid=proc_to2.pid, host_id="colab-reconn-to", job="exp-to"),
+            0,
+        )
+        final_to_rows = [r for _, r in DB.query_usage(host="colab-reconn-to", project="proj-a")]
+        self.assertEqual([(r["n"], r["st"]) for r in final_to_rows], [("exp-to", "done")])
+
+        # 4) 真正重启/新开 VM（boot_id 变更）：自然派生新 instance_id，旧实例残留 running 按 rc=-1 结转为 failed
+        boot_b = "660e8400-e29b-41d4-a716-446655440001"
+        proc_old = _spawn("import time; time.sleep(60)")
+        self.addCleanup(_reap, proc_old)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a, detach_on_probe=2), pid=proc_old.pid, host_id="colab-reboot", job="exp-old"),
+            128 + signal.SIGINT,
+        )
+        proc_new = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc_new)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_b), pid=proc_new.pid, host_id="colab-reboot", job="exp-new"),
+            0,
+        )
+        rec_new = EP.load_json(EP._file("colab-reboot"), None)
+        self.assertEqual(rec_new["instance_id"], f"boot-{boot_b}")
+        reboot_rows = [r for _, r in DB.query_usage(host="colab-reboot", project="proj-a")]
+        self.assertEqual({r["n"]: (r["st"], r.get("rc")) for r in reboot_rows},
+                         {"exp-old": ("failed", "-1"), "exp-new": ("done", "0")})
+
+        # 5) 显式 --instance-id 覆盖远端 boot_id
+        proc_exp = _spawn("import time; time.sleep(0.5)")
+        self.addCleanup(_reap, proc_exp)
+        self.assertEqual(
+            self._relay(_runner_with_boot(boot_a), pid=proc_exp.pid, host_id="colab-override", job="exp-ovr",
+                        instance_id="manual-id-99"),
+            0,
+        )
+        self.assertEqual(EP.load_json(EP._file("colab-override"), None)["instance_id"], "manual-id-99")
 
 
 if __name__ == "__main__":

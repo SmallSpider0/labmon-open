@@ -81,6 +81,8 @@ DEGRADED_LOCK_WAIT_S = 1.5
 ONLINE_MARK = "LABMON_ONLINE"
 LAUNCH_DIR = "/tmp/labmon"            # labmon colab launch 在远端放客户端与启动日志的目录（容器本地盘）
 LAUNCH_TAIL_BYTES = 2048
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+_INSTANCE_ID_BAD_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 
 
 def _colab_secret(name: str) -> Optional[str]:
@@ -576,6 +578,26 @@ def detect_accel(gpus: List[Dict[str, Any]], env: Optional[Dict[str, str]] = Non
 def detect_started_at(now: Optional[float] = None) -> float:
     """估算容器/实例启动时刻（委托唯一实现 worker.pure.detect_started_at，#739）。"""
     return float(_load_worker_pure().detect_started_at(now=now))
+
+
+def detect_boot_id(path: str = BOOT_ID_PATH) -> Optional[str]:
+    """读取 Linux 内核每次启动生成的唯一 boot_id（只读单文件，读不到返回 None，#817）。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            val = fh.read().strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def boot_instance_id(boot_id: Optional[str]) -> Optional[str]:
+    """从远端内核 boot_id 派生稳定的临时主机 instance_id（同台未重启 VM 重连复用，重启/换机自然变更，#817）。"""
+    if not isinstance(boot_id, str):
+        return None
+    clean = _INSTANCE_ID_BAD_RE.sub("", boot_id.strip().lower()).lstrip("_.:-")
+    if not clean:
+        return None
+    return "boot-" + clean[:59]
 
 
 def remaining_seconds(
@@ -2281,6 +2303,9 @@ def relay_probe(args: Dict[str, Any]) -> Dict[str, Any]:
     if first:
         out["started_at"] = detect_started_at(now)
         out["accel"] = detect_accel(gpus)
+        boot_id = detect_boot_id()
+        if boot_id:
+            out["boot_id"] = boot_id
     out["gpus"] = gpus
     out["mono"] = round(time.monotonic(), 3)            # 紧挨着读 CPU 累计值，差分的时间段与累计值同一段（nvidia-smi 慢也不偏）
     out["cpu"] = read_cpu_raw()
@@ -2446,7 +2471,7 @@ def _add_track_args(
         "--host-id", required=need_host_id, default=None,
         help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名）",
     )
-    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（缺省自动生成）")
+    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（relay 缺省按远端 boot_id 派生，其余自动生成）")
     parser.add_argument("--label", default=None, help="页面显示名")
     parser.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
     parser.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")
