@@ -823,6 +823,16 @@ class BacklogFairShareTest(UnitBase):
         # t=0 时 Alice 在 4 卡机跑整机独占 x1 计 4.0 卡·时 > Bob 2.0，故 t=60 时 h1 空出先给 Bob
         self.assertEqual(got2["b_next"][0], 60, got2)
 
+    def test_unknown_duration_peer_run_accumulates_full_contended_interval(self):
+        # Codex P2 回归：peer_runs 中存在结束时刻为 None 的无估时在跑单卡任务，相邻推演事件相隔 120 分钟（> DEFAULT_CHARGE_MIN）；
+        # 过去竞争区间 [0, 120m] 应完整积分进 sim_cacc（不能被 30m 截断），加上未来 30m 预记 Alice 约 2.443 > Bob 约 1.133，应先排 Bob
+        pol = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists = [{"key": "qa", "project": "pa", "since": T, "jobs": [row("a1", 60, vram=30.0)]},
+                 {"key": "qb", "project": "pb", "since": T + 1, "jobs": [row("b1", 60, vram=30.0)]}]
+        got, _ = self.sched(lists, {"h1": view((120, 40))}, pol=pol, use={}, cuse={"pb": 1.2},
+                            peer_runs=[("pa", 1.0, T, None, [])])
+        self.assertEqual(got, {"b1": (120, 180), "a1": (180, 240)})
+
     def test_unknown_duration_charges_default_30min(self):
         # 无估时行（dur=None）放行后按 DEFAULT_CHARGE_MIN（30 分钟）充电，同刻不会把 4 张空卡全扫空给同一人
         pol = self.pol(own={"pa": "alice", "pb": "bob"})

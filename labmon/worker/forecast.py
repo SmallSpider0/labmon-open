@@ -262,13 +262,13 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     if e > pt:
                         sim_cacc.add(y["project"], y["cards"], pt, e, t)
                 for row in pruns:
-                    p, n, _a, b = row[:4]
+                    p, n, a, b = row[:4]
                     if not p or n <= 0:
                         continue
-                    b_eff = pt + _C.DEFAULT_CHARGE_MIN * 60.0 if b is None else b
-                    e = min(t, b_eff)
-                    if e > pt:
-                        sim_cacc.add(p, n, pt, e, t)
+                    s0 = max(pt, a)
+                    e = t if b is None else min(t, b)
+                    if e > s0:
+                        sim_cacc.add(p, n, s0, e, t)
             release_done(t)
             prev_t[0] = t
         while True:
@@ -757,16 +757,17 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         else:
             pt = prev_t[0]
             if cuse0 is not None and prev_contended[0] and t > pt:
-                for p, n, _a, b in active_sim:
+                for p, n, a, b in active_sim:
+                    s0 = max(pt, a)
                     e = t if b is None else min(t, b)
-                    if e > pt:
-                        sim_cacc.add(p, n, pt, e, t)
+                    if e > s0:
+                        sim_cacc.add(p, n, s0, e, t)
                 for row in active_peer:
-                    p, n, _a, b = row[:4]
-                    b_eff = pt + _C.DEFAULT_CHARGE_MIN * 60.0 if b is None else b
-                    e = min(t, b_eff)
-                    if e > pt:
-                        sim_cacc.add(p, n, pt, e, t)
+                    p, n, a, b = row[:4]
+                    s0 = max(pt, a)
+                    e = t if b is None else min(t, b)
+                    if e > s0:
+                        sim_cacc.add(p, n, s0, e, t)
             keep_sim = []
             for row in active_sim:
                 p, n, a, b = row
