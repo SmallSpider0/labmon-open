@@ -590,14 +590,42 @@ def detect_boot_id(path: str = BOOT_ID_PATH) -> Optional[str]:
         return None
 
 
-def boot_instance_id(boot_id: Optional[str]) -> Optional[str]:
-    """从远端内核 boot_id 派生稳定的临时主机 instance_id（同台未重启 VM 重连复用，重启/换机自然变更，#817）。"""
+def boot_instance_id(
+    boot_id: Optional[str],
+    *,
+    pid: Optional[int] = None,
+    starttime: Optional[int] = None,
+) -> Optional[str]:
+    """由远端内核 boot_id 与目标进程 (pid, starttime) 派生稳定 instance_id（#817）。
+
+    仅当同时具备合法 boot_id、正整数 pid 与非负整数 starttime 时返回稳定标识：
+    - 同台未重启 VM 上重连同一在跑进程保持相同 instance_id，不把在跑任务误结转为 failed；
+    - 切换新进程/重跑同名任务、重启或新开 VM 均自然获得新 instance_id；
+    - 未传 --pid 或拿不到 boot_id/starttime 时返回 None，回退随机 run-...。
+    """
     if not isinstance(boot_id, str):
+        return None
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if isinstance(starttime, bool) or not isinstance(starttime, int) or starttime < 0:
         return None
     clean = _INSTANCE_ID_BAD_RE.sub("", boot_id.strip().lower()).lstrip("_.:-")
     if not clean:
         return None
-    return "boot-" + clean[:59]
+    suffix = "-p{}-{}".format(pid, starttime)
+    head_max = 64 - 5 - len(suffix)
+    if head_max < 8:
+        import hashlib
+        digest = hashlib.sha256("{}|{}|{}".format(clean, pid, starttime).encode("utf-8")).hexdigest()[:24]
+        return "boot-" + digest
+    if len(clean) > head_max:
+        compact = clean.replace("-", "")
+        if len(compact) <= head_max:
+            clean = compact
+        else:
+            import hashlib
+            clean = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:min(24, head_max)]
+    return "boot-" + clean + suffix
 
 
 def remaining_seconds(
@@ -2471,7 +2499,7 @@ def _add_track_args(
         "--host-id", required=need_host_id, default=None,
         help="临时主机标识（缺省自动生成，不能与 hosts.toml 重名）",
     )
-    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（relay 缺省按远端 boot_id 派生，其余自动生成）")
+    parser.add_argument("--instance-id", default=None, help="本次实例唯一标识（relay 带 --pid 时缺省按远端 boot_id 与目标进程派生，其余自动生成）")
     parser.add_argument("--label", default=None, help="页面显示名")
     parser.add_argument("--est", type=float, default=None, help="预计时长（分钟）")
     parser.add_argument("--gpus", default=None, help="所用 GPU 序号，逗号分隔；纯 CPU 写 none")

@@ -523,7 +523,9 @@ def start(relay: ColabRelay, **tracker_kw: Any) -> Tuple[LE.EphemeralTracker, _R
     if isinstance(explicit_iid, str) and explicit_iid.strip():
         tracker_kw["instance_id"] = explicit_iid.strip()
     else:
-        tracker_kw["instance_id"] = LE.boot_instance_id(first.get("boot_id"))
+        tracker_kw["instance_id"] = LE.boot_instance_id(
+            first.get("boot_id"), pid=relay.pid, starttime=relay.starttime,
+        )
     tracker_kw["ttl_s"] = resolve_ttl_s(relay.interval, relay.probe_timeout, tracker_kw.get("ttl_s"))
     tracker = LE.EphemeralTracker(
         sampler=sampler,

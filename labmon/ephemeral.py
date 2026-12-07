@@ -1636,30 +1636,6 @@ def duplicate_jobs(pid: str, t: float | None = None) -> dict[str, list[dict]]:
     return {jid: xs for jid, xs in by_job.items() if len({x["instance_id"] for x in xs}) > 1}
 
 
-def _is_new_run_after_close(raw_jobs, old: dict, offset: float, t: float) -> bool:
-    """判断对已 closing=True 关闭的同一实例发来的非 closing 心跳是否属于同 VM 新一轮任务（而非乱序迟到心跳，#817）。"""
-    if not isinstance(raw_jobs, list) or not raw_jobs:
-        return False
-    down_at = old.get("down_at")
-    if down_at is None:
-        return False
-    old_offset = old.get("client_offset")
-    for j in raw_jobs:
-        if not isinstance(j, dict) or j.get("status") != "running":
-            continue
-        jid = j.get("id")
-        if not isinstance(jid, str) or not jid.strip():
-            continue
-        raw_start = j.get("start_ts")
-        if raw_start is not None and not isinstance(raw_start, bool) and isinstance(raw_start, (int, float)):
-            cal_cur = min(float(raw_start) + offset, t + 5.0)
-            cal_old = (float(raw_start) + float(old_offset)) if old_offset is not None else cal_cur
-            cal_start = min(cal_cur, cal_old)
-            if cal_start > float(down_at):
-                return True
-    return False
-
-
 def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: float | None = None) -> tuple[dict, bool]:
     """处理 POST /api/ephemeral/push 心跳上报。返回 (响应体含 project 键, 是否触发立即刷新)。"""
     LS.need("上报临时主机状态")
@@ -1746,18 +1722,16 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             raise EphemeralError(429, f"项目 {pid} 活跃临时主机已达上限 {MAX_ACTIVE_PER_PROJECT} 台，请等待旧实例退出或离线后再接入")
 
         same_inst = bool(old and old.get("instance_id") == iid)
-        # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活；
-        # 但若同台未重启 VM（复用稳定 boot_id）在关闭后启动了新任务或晚于 down_at 重跑，则放行上线（#817）。
+        # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活
         if same_inst and old.get("closing") and not closing:
-            if not _is_new_run_after_close(body.get("jobs"), old, offset, t):
-                return {
-                    "ok": True,
-                    "server_t": round(t, 3),
-                    "host_id": hid,
-                    "next_s": NEXT_HEARTBEAT_S,
-                    "warnings": [],
-                    "project": pid,
-                }, False
+            return {
+                "ok": True,
+                "server_t": round(t, 3),
+                "host_id": hid,
+                "next_s": NEXT_HEARTBEAT_S,
+                "warnings": [],
+                "project": pid,
+            }, False
 
         # 若为同一已关闭实例的 closing 重试，复用原 client_offset 保持时间戳完全幂等
         eff_offset = float(old["client_offset"]) if (same_inst and old.get("closing") and closing and old.get("client_offset") is not None) else offset
@@ -1796,23 +1770,13 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
             if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
 
-        # 同名 host_id 换新 instance_id，或同 instance_id 脱离后切换至新任务（#817）：
-        # 先将被替换的旧 running 任务结转为 failed 写入 SQLite usage，防历史与用量漏记；
-        # 若原为临时 Agent 记录且换了新 instance_id，同时吊销旧令牌并清通道（#739）
+        # 同名 host_id 换新 instance_id：先结转旧实例残留 running 任务为 failed；若原为临时 Agent 记录则同时吊销旧令牌并清通道（#739）
         wake = old is None or not same_inst or closing or state_changed
-        if old:
-            if not same_inst:
-                replaced_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
-                replace_reason = "同名临时主机已被新实例接替"
-            else:
-                replaced_running = [
-                    j for j in old.get("jobs") or []
-                    if j.get("status") == "running" and j.get("id") not in incoming_ids
-                ]
-                replace_reason = "同名临时主机已切换至新任务"
-            if replaced_running:
+        if old and not same_inst:
+            old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
+            if old_running:
                 finalized = [dict(j, status="failed", end_ts=round(t, 3), rc=-1,
-                                  fail_reason=replace_reason) for j in replaced_running]
+                                  fail_reason="同名临时主机已被新实例接替") for j in old_running]
                 _record_usage(old, finalized, t, replace=True)
         if not same_inst and _is_agent_rec(raw_old):
             from . import agent as AG
