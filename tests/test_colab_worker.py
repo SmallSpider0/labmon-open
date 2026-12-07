@@ -1286,6 +1286,78 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         after_rec = json.loads(EP._file("colab-pre-pause").read_text("utf-8"))
         self.assertAlmostEqual(after_rec["started_at"], boot_4h_ago, delta=2.0)
 
+    def test_preissued_agent_waits_for_sched_sync_before_starting_worker_on_5xx_or_timeout(self):
+        """#851 复审回归（P1）：预颁发令牌启动前同步遇超时/网络异常/5xx 时，必须退避等待直至取得完整 sched.json，
+        期间绝不拉起本地 worker 绕过项目 pause 约束；若期间令牌被回滚吊销（401）则直接退出不启动 worker。"""
+        from labmon import config as CF
+
+        CF.set_sched_ovr("pause", "proj-a", True, by="admin")
+        self.addCleanup(lambda: CF.set_sched_ovr("pause", "proj-a", False, by="admin"))
+
+        marker = self.tmp / "pre-5xx-paused-should-not-run.txt"
+        proj_dir = self.tmp / "pre-5xx-proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        jfile = proj_dir / "jobs.txt"
+        jfile.write_text(f"j_p5 | echo boom > {marker}  # gpus=0\n", encoding="utf-8")
+
+        # 场景 1：前 2 次同步分别遇 URLError 与 HTTP 503，第 3 次恢复 200 后才允许拉起 worker，且此时已落盘含 pause 的 sched.json
+        st1, reg1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-pre-5xx", "instance_id": "inst-pre-5xx",
+        }, token=self.alice_tok)
+        self.assertEqual(st1, 200, reg1)
+        wdir1 = self.tmp / "w-pre-5xx"
+        wh1 = wdir1 / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh1)
+        ag1 = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-pre-5xx",
+            token="", agent_token=reg1["agent_token"], instance_id="inst-pre-5xx",
+            worker_dir=str(wdir1), worker_home=str(wh1),
+            jobs_file=str(jfile), root_dir=str(proj_dir),
+            python_bin=sys.executable, worker_tick_s=0.3, interval=1, poll_timeout=1,
+        )
+        real_sync1 = ag1.sync_once
+        orig_start1 = ag1.start_local_worker
+        calls1 = {"sync": 0, "start_at_sync": []}
+
+        def _flaky_sync1():
+            calls1["sync"] += 1
+            if calls1["sync"] == 1:
+                raise urllib.error.URLError("simulated timeout")
+            if calls1["sync"] == 2:
+                return False, 503
+            return real_sync1()
+
+        def _spy_start1():
+            calls1["start_at_sync"].append(calls1["sync"])
+            sf = wh1 / "hosts" / "colab-pre-5xx" / "sched.json"
+            self.assertTrue(sf.is_file(), "启动 worker 前必须已落盘服务端 sched.json")
+            self.assertIn("proj-a", (json.loads(sf.read_text("utf-8")).get("pause") or {}))
+            EP.request_stop("colab-pre-5xx", who="alice")
+            return orig_start1()
+
+        with mock.patch.object(ag1, "sync_once", side_effect=_flaky_sync1), \
+             mock.patch.object(ag1, "start_local_worker", side_effect=_spy_start1), \
+             mock.patch.object(ag1._stop, "wait", return_value=False):
+            self.assertEqual(ag1.run_ephemeral(), 0)
+        self.assertEqual(calls1["start_at_sync"], [3], f"必须等第 3 次同步成功后才启动 worker：{calls1}")
+        self.assertFalse(marker.exists(), "同步恢复并落盘 pause 后任务绝不可抢跑")
+
+        # 场景 2：启动前同步先遇 503，随后本机回滚吊销令牌变成 401 -> 立即退出码 2，绝不拉起 worker
+        st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-pre-5xx-401", "instance_id": "inst-pre-5xx-401",
+        }, token=self.alice_tok)
+        self.assertEqual(st2, 200, reg2)
+        ag2 = LA.EphemeralAgent(
+            urls=[self.base_url], project="proj-a", host_id="colab-pre-5xx-401",
+            token="", agent_token=reg2["agent_token"], instance_id="inst-pre-5xx-401",
+            worker_dir=str(self.tmp / "w-pre-5xx-401"),
+        )
+        seq2 = iter([(False, 503), (False, 401)])
+        with mock.patch.object(ag2, "sync_once", side_effect=lambda: next(seq2)), \
+             mock.patch.object(ag2, "start_local_worker", side_effect=AssertionError("未取得配置且遇到 401 绝不可拉起 worker")), \
+             mock.patch.object(ag2._stop, "wait", return_value=False):
+            self.assertEqual(ag2.run_ephemeral(), 2)
+
     def test_launch_worker_token_precedence_and_attach_no_silent_client_token(self):
         """#851：验证显式 --agent-token/--token 优先、未登录清晰报错、无公网入口不误注册，以及 attach 绝不静默外传 client.token。"""
         from labmon import client
