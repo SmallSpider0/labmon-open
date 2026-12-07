@@ -198,12 +198,14 @@ body.mini .sfoot .nav { width: 40px; }
 .hrow-sub { display: flex; align-items: center; gap: 4px 6px; min-width: 0; overflow: hidden; font-size: 11.5px; white-space: nowrap; }
 .hrow-sub > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .hrow-sub > .badge, .hrow-sub > .hc-ext { flex: none; }
-.hrow-r { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 11.5px; white-space: nowrap; min-width: 0; }
+.hrow-r { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 11.5px; white-space: nowrap; min-width: 0; overflow: hidden; }
+.hrow-r .hc-lease { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .hrow-r > .ico { width: 15px; height: 15px; color: var(--faint); flex: none; }
 @media (max-width: 1120px) and (min-width: 861px) {
-  .hrow-main { grid-template-columns: minmax(140px, 1.2fr) 232px minmax(72px, 0.45fr) 148px; gap: 4px 8px; }
-  .hrow-gpu { grid-template-columns: 118px 46px 52px; gap: 0 8px; }
-  .hrow-bar-col { width: 46px; }
+  .hrow-main { grid-template-columns: minmax(120px, 1.2fr) 206px minmax(54px, 0.45fr) 138px; gap: 4px 6px; }
+  .hrow-gpu { grid-template-columns: 110px 42px 44px; gap: 0 5px; }
+  .hrow-bar-col { width: 42px; }
+  .hrow-util { font-size: 11px; }
 }
 .hmore-bar { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 7px 4px 2px; margin-top: 4px; border-top: 1px dashed var(--line); }
 /* 总览轻量关注置顶星标与安全提醒条（#790） */
