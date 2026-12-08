@@ -1372,6 +1372,33 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(err_u.getvalue(), "")
 
+        # 7) #888：仅删除与删+改混合经真实 HTTP 响应头透传，client.call() 保留删除态且绝不要求重读已删文件
+        entry = Path(self.tmp.name) / "skills/lab-experiments"
+        for diff_items, want_hdr, must_read, must_not_read in (
+            (["删了 retired.md"], "-retired.md", str(entry / "SKILL.md"), str(entry / "retired.md")),
+            (["SKILL.md「红线」", "删了 retired.md"], "SKILL.md,-retired.md", str(entry / "SKILL.md"), str(entry / "retired.md")),
+        ):
+            with mock.patch.dict(S.DP.RUNNING, {"commit": srv_commit}), \
+                    mock.patch("labmon.serve.DI.client_status", return_value="outdated"), \
+                    mock.patch("labmon.serve.DI.skill_diff_commits", return_value=diff_items):
+                st, h, _ = self.call(self.lan + "/api/hosts", tok=raw, headers=cli_hdr)
+                self.assertEqual(st, 200)
+                self.assertEqual(h.get("X-Labmon-Skill-Changed"), want_hdr)
+                out_d, err_d = io.StringIO(), io.StringIO()
+                with mock.patch.object(CL, "servers", return_value=[{"url": self.lan, "ctx": None}]), \
+                        mock.patch.object(CL, "token", return_value=raw), \
+                        mock.patch.object(DI, "version", return_value=old_commit), \
+                        mock.patch.object(DI, "installed", return_value=True), \
+                        mock.patch.object(DI, "skill_entry", return_value=entry), \
+                        mock.patch.object(CL, "_STALE_HINTED", False), \
+                        mock.patch.object(CL, "_SUPPRESS_STALE", 0), \
+                        mock.patch("sys.stdout", out_d), mock.patch("sys.stderr", err_d):
+                    CL.call("GET", "/api/hosts")
+                msg = err_d.getvalue().strip()
+                self.assertIn("删了 retired.md", msg)
+                self.assertIn(must_read, msg)
+                self.assertNotIn(must_not_read, msg)
+
     def test_login_required_even_from_localhost(self):
         # 以前本机来的请求一律放行（trust_local）：现在两个入口都要登录
         for base in (self.lan, self.wan):

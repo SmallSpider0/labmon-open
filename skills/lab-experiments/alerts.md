@@ -80,7 +80,7 @@
 ## 看板自身
 
 - `collector_stale`：看板采集停止，通知维护者检查服务。
-- `skill_updated`：客户端与随包 skill 已更新。先重挂 wait，再重读提示变更的章节。
+- `skill_updated`：客户端与随包 skill 已更新，告警会展开具体待重读文件完整路径并附精简变更摘要。闭环处置：① 先按原命令重挂 `labmon wait`；② **在继续任何实验、队列或配置操作前，立即按完整路径重读全部变更文件（尤其 `SKILL.md`「红线」节），重读完毕前切勿沿旧记忆继续操作**；③ 对照新规核对当前在跑与待提交清单是否需要调整。
 - `server_unreachable`：连看板持续失败 1 小时。通知用户并立即重挂 wait（自动退避重试，恢复后报 `server_back`）。
 - `server_back`：连接恢复。重挂 wait 后用 `labmon status` 与 `labmon check` 补看断网期间状态。
 - `wait_dup:…`：已有其他会话持有 wait；确需接管加 `--take`。

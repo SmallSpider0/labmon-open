@@ -61,7 +61,7 @@
 - **用安装脚本装的**：skill 随命令行一起装，一起更新。包里带着 skill，以及它链接到的 `README.md`、`docs/*.md` 和 `examples/`。固定入口 `~/.local/share/labmon/skills/lab-experiments`（设了 `XDG_DATA_HOME` 时在它下面）指向当前版本里的那份，随命令一起切换。
   有 `~/.claude` 的，安装时建 `~/.claude/skills/lab-experiments`；有 `~/.agents` 或 `~/.codex` 的，建 `~/.agents/skills/lab-experiments`。已有 `~/.codex/skills/lab-experiments` 的，只认那一个。这些入口都指向固定入口，只建一次。
   已有同名目录、或软链指向别处（比如仓库）的，不覆盖，只提示一句；要改用随命令行更新的那份，先把它移开，再跑 `labmon update`。
-  `labmon wait` 换版本时，如果两版之间 skill 有改动，会叫醒会话一次（`skill_updated`），说改了哪几节。
+  `labmon wait` 换版本时，如果两版之间 skill 有改动，会叫醒会话一次（`skill_updated`），展开具体待重读文件路径、附精简变更摘要并提醒继续操作前先重读核对（`labmon update` 同口径）。
 - **从仓库直接跑的**：用软链安装，仓库更新即生效：
 
 ```bash

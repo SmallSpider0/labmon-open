@@ -708,8 +708,12 @@ def _skill_woke(saved: dict) -> str | None:
     old = saved.get("skill")
     if not (isinstance(old, list) and len(old) == 2 and all(isinstance(x, str) for x in old)):
         return None
-    changes = dist.skill_changes(Path(old[0]), dist.skill_of(dist.HERE))
-    return dist.skill_note(changes, old[1], dist.version(), "先重挂 labmon wait") if changes else None
+    old_dir, new_dir = Path(old[0]), dist.skill_of(dist.HERE)
+    changes = dist.skill_changes(old_dir, new_dir)
+    return dist.skill_note(
+        changes, old[1], dist.version(), "先重挂 labmon wait",
+        old_dir=old_dir, new_dir=new_dir,
+    ) if changes else None
 
 
 def _wait_outdated(msg: str, commit: str | None, cfg_path: str, jobs: list[str], watch: dict | None, take: bool = False, wid: str | None = None) -> int:
