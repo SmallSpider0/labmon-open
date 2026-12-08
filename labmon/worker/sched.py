@@ -134,7 +134,7 @@ class DecayAcc:
 
     def __init__(self, hl, t0, window=None):
         self.hl, self.k, self.t0, self.s, self.late = hl, math.log(2) / hl, t0, {}, []
-        self.window, self.q, self.cnt = window, [], {}
+        self.window, self.q, self.cnt, self.max_b = window, [], {}, 0.0
 
     def _w(self, n, a, b):
         return n * (math.exp(self.k * (b - self.t0)) - math.exp(self.k * (a - self.t0))) if b > a else 0.0
@@ -142,6 +142,8 @@ class DecayAcc:
     def add(self, p, n, a, b, now):
         if self.window is not None and b <= now - self.window:
             return
+        if b > self.max_b:
+            self.max_b = float(b)
         if b > now:
             self.late.append((p, n, a, b))
             return
@@ -149,6 +151,10 @@ class DecayAcc:
         self.cnt[p] = self.cnt.get(p, 0) + 1
         if self.window is not None:
             heapq.heappush(self.q, (b, p, n, a))
+
+    def sig(self):
+        """份额历史变更的结构化离散签名（供 plan_key 防漏刷新且不因衰减打穿缓存，#877）。"""
+        return (tuple(sorted(self.cnt.items())), round(self.max_b), len(self.late))
 
     def value(self, t):
         if self.window is not None:
@@ -1279,6 +1285,22 @@ def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, 
         out.append({"project": proj, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end,
                     **({"_overrun": True} if is_overrun else {})})
     return out
+
+
+def peer_runs_plan_key(peer_runs):
+    """同伴在跑非占位 GPU 任务的离散身份多重集签名（供 plan_key 竞争结束即时刷新且零打穿，#877）：
+    仅取 (project, round(cards, 2), round(t0 / 60))，排除滚动预计结束与增长中的 c_spans。"""
+    items = []
+    for row in peer_runs or ():
+        if not (isinstance(row, (list, tuple)) and len(row) >= 3):
+            continue
+        p, cards, t0 = row[0], row[1], row[2]
+        if not p or not isinstance(cards, (int, float)) or isinstance(cards, bool) or cards <= 0:
+            continue
+        t0_m = round(float(t0) / 60) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
+        items.append((str(p), round(float(cards), 2), t0_m))
+    items.sort()
+    return tuple(items)
 
 
 def starve_plan_key(pol, runs=(), now=None):
