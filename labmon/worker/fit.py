@@ -210,7 +210,7 @@ class FitHost:
         w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json 与同盘同行状态，不动 self.w
         w.host, w.p, w.info = self.host, _C.Paths(self.host), self.w.info
         w.standalone = bool(self.st.get("standalone"))
-        w.peer, w.peer_by, w.peer_st, w.peer_t = [], {}, {}, -1e18
+        w.peer, w.peer_by, w.peer_st, w.peer_ends, w.peer_t = [], {}, {}, {}, -1e18
         w.peer_fcache, w.peer_ret_cache, w.peer_reg_cache = {}, {}, {}
         pol = w.policy()
         sh = self.st.get("share") or {}
@@ -222,11 +222,9 @@ class FitHost:
         sc_set = None if sc is None else set(sc)
         peer_runs = w.peer if sc_set is None else [row for h, rows in w.peer_by.items() if h in sc_set for row in rows]
         all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
-        active_runs = list(all_runs) + list(self.st.get("running") or ())
-        for h, pst in (w.peer_st or {}).items():
-            if sc_set is not None and h not in sc_set:
-                continue
-            active_runs.extend(pst.get("running") or ())
+        active_runs = (list(self.st.get("running") or ())
+                       + [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4]
+                       + _S.peer_starve_runs(pol, peer_by=w.peer_by, peer_st=w.peer_st, peer_ends=w.peer_ends, now=t, peer_all=w.peer))
         if cuse is not None:
             # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段（#797）
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)

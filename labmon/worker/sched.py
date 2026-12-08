@@ -919,6 +919,161 @@ def _is_gpu_req(r):
     return job_ngpu(r) > 0
 
 
+def _peer_run_end(j, host_ends=None, now=None):
+    """解析同伴 status.running 中一条在跑任务的预计结束时刻（#876）：
+    返回 (end, has_end_info, is_overrun)：
+    1. 优先读同机 plan 汇总的 peer_ends[(project, name)]（含显式 None = 未知时长）；
+    2. 其次兼容显式 t1 字段（供单测直接构造）；
+    3. 其次用 t0 + est_min * 60；
+    4. 已超过预计结束但仍在 running 中的任务按 overrun_left 估剩余（同 run_end 口径，并标 is_overrun=True 防打穿 plan_key）。"""
+    proj, name = j.get("project"), j.get("name")
+    t0 = j.get("t0")
+    t0_num = float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
+    from_explicit_t1 = False
+    if isinstance(host_ends, dict) and (proj, name) in host_ends:
+        end, has_info = host_ends[(proj, name)], True
+    elif "t1" in j:
+        end, has_info, from_explicit_t1 = j.get("t1"), True, True
+    else:
+        em = j.get("est_min")
+        if t0_num is not None and isinstance(em, (int, float)) and not isinstance(em, bool) and em >= 0:
+            end, has_info = t0_num + float(em) * 60.0, True
+        else:
+            end, has_info = None, False
+    if end is not None and now is not None and end <= now:
+        if from_explicit_t1:
+            return end, has_info, False
+        elapsed = max(0.0, now - t0_num) if t0_num is not None else 0.0
+        return now + _C.overrun_left(elapsed), has_info, True
+    return end, has_info, False
+
+
+def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, shared_claims=None, self_host=None, peer_all=None):
+    """防饿死零在跑判定与推演共用的同伴活跃非占位 GPU 任务唯一提取器（#876）：
+    真放行 Worker.tick（经 active_gpu_runs）、单机推演 simulate、积压推演 backlog_sched、plan_key 与 FitHost.queue_block 共用。
+    统一汇总同份额考察口径（pol["pool_hosts"] 或全共享盘）下的三类来源，并补齐每条任务的预计结束时刻 t1：
+    1. 同口径 peer_by（share.run 中 cards > 0 且未结束的行；未分主机时回退 peer_all）；
+    2. 同口径新鲜 peer_st[h]["running"] 中所有非占位 GPU 任务（含 ngpu > 0、vram = 0 与 excl = "host"），
+       经 _peer_run_end 从 peer_ends / est_min 补齐精确预计结束时刻 t1（推演时间轴到点自动释放）；
+    3. shared_claims（本轮 shared_round 从共享清单 current 实时读到的未过期别机非占位 GPU 认领），消除 15s peer_st 同步窗内的并发连抢。"""
+    sc = (pol or {}).get("pool_hosts")
+    sc_set = None if sc is None else set(sc)
+    out = []
+    by_proj_with_end = {}
+    if peer_by:
+        for h, rows in peer_by.items():
+            if sc_set is not None and h not in sc_set:
+                continue
+            ps = by_proj_with_end.setdefault(h, set())
+            for row in rows or ():
+                if not (isinstance(row, (list, tuple)) and len(row) >= 2):
+                    continue
+                p, cards = row[0], row[1]
+                if not p or not cards or cards <= 0:
+                    continue
+                t0 = row[2] if len(row) >= 3 else None
+                end = row[3] if len(row) >= 4 else None
+                if now is not None and end is not None and end <= now:
+                    continue
+                if end is not None:
+                    ps.add(p)
+                t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
+                out.append({"project": p, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end})
+    elif sc_set is None and peer_all:
+        for row in peer_all:
+            if not (isinstance(row, (list, tuple)) and len(row) >= 2):
+                continue
+            p, cards = row[0], row[1]
+            if not p or not cards or cards <= 0:
+                continue
+            t0 = row[2] if len(row) >= 3 else None
+            end = row[3] if len(row) >= 4 else None
+            if now is not None and end is not None and end <= now:
+                continue
+            t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
+            out.append({"project": p, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end})
+    seen_running = set()
+    for h, st in (peer_st or {}).items():
+        if sc_set is not None and h not in sc_set:
+            continue
+        hends = (peer_ends or {}).get(h)
+        covered = by_proj_with_end.get(h, ())
+        for j in (st or {}).get("running") or ():
+            if not isinstance(j, dict) or not _is_gpu_req(j):
+                continue
+            proj = j.get("project")
+            if not proj:
+                continue
+            name = j.get("name")
+            if name:
+                seen_running.add((h, proj, name))
+            end, has_info, is_overrun = _peer_run_end(j, hends, now)
+            if not has_info and proj in covered and j.get("vram") not in (0, 0.0):
+                # 无 plan/est_min 的简化状态且同机 share.run 已有带明确 end 的项目行时，沿用 share.run 避免把已知结束任务误升格为 t1=None
+                continue
+            if now is not None and end is not None and end <= now:
+                continue
+            t0 = j.get("t0")
+            t0_c = min(float(t0), now) if (now is not None and isinstance(t0, (int, float)) and not isinstance(t0, bool)) else t0
+            out.append({"project": proj, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end,
+                        **({"_overrun": True} if is_overrun else {})})
+    for item in shared_claims or ():
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        proj, who, ct0 = item[0], item[1], item[2]
+        cname = item[3] if len(item) >= 4 else None
+        if not proj or not who or (self_host and who == self_host):
+            continue
+        if sc_set is not None and who not in sc_set:
+            continue
+        if who not in (peer_st or {}) and not (ct0 and now is not None and now - ct0 <= _C.STATUS_STALE_S):
+            continue
+        if cname and (who, proj, cname) in seen_running:
+            continue
+        hends = (peer_ends or {}).get(who)
+        end = hends.get((proj, cname)) if (cname and isinstance(hends, dict)) else None
+        is_overrun = False
+        if end is not None and now is not None and end <= now:
+            elapsed = max(0.0, now - float(ct0)) if isinstance(ct0, (int, float)) and not isinstance(ct0, bool) else 0.0
+            end, is_overrun = now + _C.overrun_left(elapsed), True
+        t0_c = min(float(ct0), now) if (now is not None and isinstance(ct0, (int, float)) and not isinstance(ct0, bool)) else ct0
+        out.append({"project": proj, "ngpu": 1, "hold": False, "t0": t0_c, "t1": end,
+                    **({"_overrun": True} if is_overrun else {})})
+    return out
+
+
+def starve_plan_key(pol, runs=(), now=None):
+    """供 Worker.forecast 缓存键 plan_key 使用的防饿死活跃签名（#876）：
+    记录各活跃主体的键及稳定预计结束分钟（按分取整；未知时长或超时滚动 _overrun 记 None 防每分钟打穿缓存），
+    确保同伴 ngpu > 0、vram = 0 任务的新增、消失或预计结束变化当轮立刻重推。"""
+    items = set()
+    for row in runs or ():
+        proj, end = None, None
+        if isinstance(row, str):
+            proj = row
+        elif isinstance(row, dict):
+            if _is_hold_req(row) or not _is_gpu_req(row):
+                continue
+            t1 = row.get("t1")
+            if now is not None and t1 is not None and t1 <= now:
+                continue
+            proj = row.get("project")
+            end = None if (t1 is None or row.get("_overrun")) else round(t1 / 60)
+        elif isinstance(row, (list, tuple)) and len(row) >= 2:
+            p, cards = row[0], row[1]
+            if not p or not cards or cards <= 0:
+                continue
+            t1 = row[3] if len(row) >= 4 else None
+            if now is not None and t1 is not None and t1 <= now:
+                continue
+            proj = p
+            end = None if t1 is None else round(t1 / 60)
+        ok = starve_owner(pol, proj)
+        if ok is not None:
+            items.add((ok, end))
+    return tuple(sorted(items, key=lambda x: (x[0], -1 if x[1] is None else x[1])))
+
+
 def starve_active_owners(pol, runs=(), now=None):
     """从当前活跃在跑任务中提取已占卡（非占位 GPU）的主体键集合（#876，唯一实现）：
     真放行 Worker.tick、推演 forecast.simulate / forecast.backlog_sched 与 FitHost.queue_block 共用。
@@ -2363,29 +2518,18 @@ class SchedMixin:
                 out |= wait_gpu_projs(st.get("waiting"))
         return out
 
+    def peer_gpu_runs(self, now, pol):
+        """同份额考察口径下同伴活跃非占位 GPU 任务列表（含 ngpu > 0、vram = 0 与实时共享认领，带预计结束 t1；#876）：
+        委托唯一纯函数 peer_starve_runs，真放行 active_gpu_runs 与推演 simulate / backlog_sched / plan_key 同源共用。"""
+        return peer_starve_runs(
+            pol, peer_by=self.peer_by, peer_st=self.peer_st, peer_ends=getattr(self, "peer_ends", None),
+            now=now, shared_claims=getattr(self, "shared_claims_active", None), self_host=self.host, peer_all=self.peer,
+        )
+
     def active_gpu_runs(self, now, pol):
         """防饿死零在跑判定用的全池（同份额考察口径）活跃非占位 GPU 任务列表（#876）：
-        汇总本机 running、同口径 peer_by（share.run）与新鲜 peer_st.running，以及本轮 requests()/shared_round()
-        实时从共享清单 current 读到的未过期别处认领 GPU 行（消除 PEER_EVERY_POOL 同步窗内的 M 台并发连抢）。"""
-        sc = pol.get("pool_hosts")
-        sc_set = None if sc is None else set(sc)
-        runs = list(self.running.values())
-        for h, rows in (self.peer_by or {}).items():
-            if sc_set is not None and h not in sc_set:
-                continue
-            runs.extend(rows)
-        for h, st in (self.peer_st or {}).items():
-            if sc_set is not None and h not in sc_set:
-                continue
-            runs.extend(st.get("running") or ())
-        for proj, who, t0 in getattr(self, "shared_claims_active", None) or ():
-            if not proj or not who or who == self.host:
-                continue
-            if sc_set is not None and who not in sc_set:
-                continue
-            if who in (self.peer_st or {}) or (t0 and now - t0 <= _C.STATUS_STALE_S):
-                runs.append(proj)
-        return runs
+        汇总本机 running 与同源 peer_gpu_runs（peer_by + 新鲜 peer_st.running + 共享清单 current 实时认领）。"""
+        return list(self.running.values()) + self.peer_gpu_runs(now, pol)
 
     def is_contended(self, now, pol, reqs=()):
         """全池（份额考察范围：池成员按 pol["pool_hosts"]，池外共享盘按同 worker_home 在用主机，独立机按本机）此刻是否处于竞争态（#797）：

@@ -1100,4 +1100,50 @@ class BacklogFairPerfTest(UnitBase):
         self.assertEqual(len(at0_u4), 1, at0_u4)
         self.assertLess(took, 1.0, "含防饿死 400 行最坏规模单轮耗时 %.3fs 超过 1.0s 预算" % took)
 
+    def test_backlog_starve_runs_zero_vram_and_plan_runs_release(self):
+        # #876 复审 P2 回归（旧代码必失败）：
+        # 1) backlog_sched 通过 starve_runs 接收同伴 ngpu>0、vram=0 在跑任务（cards=0 不进用量积分）：
+        #    - t=0 < t1（剩 15m）：取消 u_lo 防饿死，高权重 u_hi 先排；
+        #    - 若消费机被占到 t=20m 而同伴 vram=0 任务在 t=15m 结束：t=20m 自动释放活跃态，u_lo 恢复防饿死先排；
+        # 2) shared_room 对未来 ngpu>0、vram=0 GPU 计划行上报 cards=0.0 的 plan_runs，backlog_sched 在其 [t0, t1) 区间取消防饿死且不污染用量。
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"lo": "u_lo", "lo_peer": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        lists = [
+            {"key": "q_lo", "project": "lo", "par": 1, "since": T - 5 * 3600, "run": [], "hosts": ["h1"], "jobs": [row("lo1", 30, vram=30.0)]},
+            {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"], "jobs": [row("hi1", 30, vram=30.0)]},
+        ]
+        zero_peer_share = [("lo_peer", 0.0, T - 600, T + 900, [])]
+        zero_peer_starve = [{"project": "lo_peer", "ngpu": 1, "hold": False, "t0": T - 600, "t1": T + 900}]
+        # 1a) 空机 t=0：取消 u_lo 防饿死 → 先排 hi1 (0m)，再排 lo1 (30m)
+        out1, _ = self.m.backlog_sched(
+            T, lists, {"h1": view((0, 40))}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        m1 = {e["name"]: (e["t0"] - T) / 60 for e in out1}
+        self.assertEqual((m1["hi1"], m1["lo1"]), (0.0, 30.0))
+
+        # 1b) 消费机卡被占到 t=20m，同伴 vram=0 任务在 t=15m 结束 → t=20m 释放后 u_lo 恢复防饿死先排
+        out2, _ = self.m.backlog_sched(
+            T, lists, {"h1": view((20, 40))}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        m2 = {e["name"]: (e["t0"] - T) / 60 for e in out2}
+        self.assertEqual((m2["lo1"], m2["hi1"]), (20.0, 50.0))
+
+        # 2) shared_room 上报未来 vram=0、ngpu=1 GPU 计划行（cards=0.0）→ plan_runs 在 [t=10m, t=40m) 内取消 u_lo 防饿死
+        w = self.w
+        w.info = {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 40960.0, "free": 40960.0}], "mem": {}, "cpu_quota": None}
+        raw_snap = w.snapshot({})
+        book_zero = [{"key": "z1", "lane": "z1", "name": "z1", "project": "lo_peer", "t0": T + 600, "t1": T + 2400,
+                      "gpus": ["GPU-0"], "vram": {"GPU-0": 0.0}, "ram": 1.0, "cpu": 1.0, "ngpu": 1, "excl": None,
+                      "tag": None, "hold": False, "cards": 0.0, "use": {}}]
+        sr_peer = self.m.shared_room(self.m.sim_snapshot(raw_snap, None), book_zero, T, nrun=0)
+        self.assertEqual(sr_peer.get("plan_runs"), [["lo_peer", 0.0, T + 600, T + 2400]])
+        out3, _ = self.m.backlog_sched(
+            T, lists, {"h1": view((20, 40)), "h_peer": sr_peer}, pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        m3 = {e["name"]: (e["t0"] - T) / 60 for e in out3}
+        # t=20m 时 h_peer 上 z1（[10m, 40m)）正在跑 → 取消 u_lo 防饿死，先排 hi1 (20m) 再排 lo1 (50m)
+        self.assertEqual((m3["hi1"], m3["lo1"]), (20.0, 50.0))
+
+
 

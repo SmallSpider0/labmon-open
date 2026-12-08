@@ -980,6 +980,32 @@ class AdmissionUnitTest(UnitBase):
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
+    def test_fit_queue_block_suppresses_starve_when_peer_zero_vram_gpu_running(self):
+        # #876 复审 P2 回归（旧代码必失败）：同伴机 o 上 u_low 仅跑着 ngpu=1、vram=0 的非占位 GPU 任务（share.run 折算 cards=0.0），
+        # FitHost.queue_block 与真放行 tick 经唯一 peer_starve_runs 同样正确取消 u_low 防饿死，高权重零占用 s1 照常排在 big1 前面可放行
+        try:
+            now = self.hosts.now()
+            Path(self.w.p.sched).write_text(json.dumps({
+                "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
+                "person_weight": {"u_high": 4.0, "u_low": 1.0},
+            }))
+            self.hosts.status(
+                "o", age=1.0,
+                share={"run": [["a_run", 0.0, now - 600, now + 3600, []]]},
+                running=[{"project": "a_run", "name": "zero_vram", "gpus": ["GPU-o-0"], "vram": 0.0, "t0": now - 600, "est_min": 70.0, "hold": False}],
+            )
+            self.w.peer_t = 0
+            qs0, ql0 = self.barrier_on_t(300, a_use=50.0)
+            st0 = json.loads(Path(self.w.p.status).read_text())
+            big0 = next(w for w in st0["waiting"] if w["name"] == "big1")
+            self.assertTrue(big0["pos"].get("barrier"))
+            self.assertNotIn("starve", big0["pos"])
+            self.assertIn("s1 ← 卡", self.ask_fit())
+            self.w.tick(qs0 + [ql0], False)
+            self.assertIn("s1", [j["name"] for j in self.w.running.values()])
+        finally:
+            os.environ.pop("LABMON_GPUS", None)
+
     def test_fit_short_row_backfills_before_barrier(self):
         # 回填：预计 10 分钟的行在屏障预计放行（30 分钟后）之前跑得完，fit 与真放行都放（fit --list 文字版同一判断）
         try:

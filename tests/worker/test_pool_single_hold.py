@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fixtures import Hosts, fake_status  # noqa: E402
+from fixtures import Hosts, fake_status, usage_row  # noqa: E402
 
 
 class PoolSingleHoldTest(unittest.TestCase):
@@ -965,6 +965,165 @@ class PoolSingleHoldTest(unittest.TestCase):
         self.assertEqual(out_ex[0][2].get("starve"), 240)
         self.assertEqual(out_ex[0][2].get("hold_host"), "h1")
         self.assertEqual(out_ex[0][1], "已等满 240 分钟排最前，本机此刻放不下且已由主机 h1 预约排空（预计约 10 分钟后腾空），本机不陪等")
+
+    def test_peer_zero_vram_gpu_run_consistent_across_admit_forecast_backlog_fit(self):
+        # #876 复审 P2 多机端到端回归（旧代码必失败）：
+        # 同伴机 h1 上 u_low 正跑着 ngpu=1、vram=0（share.run 折算 cards=0.0）且剩 15 分钟的非占位 GPU 任务，
+        # h2 上 u_low 有等满 5 小时的排队任务、高权重零占用 u_high 有新排队任务：
+        # 1) 真放行 admit 与 Worker.forecast()（simulate）完全同序：t=0 均先排 hi_new、不触发 u_low 防饿死；
+        # 2) h2 若被他人 20 分钟背景任务挡住，h1 的零显存 GPU 任务在 t=15m 结束 → t=20m 推演自动释放活跃态，u_low 恢复防饿死先排；
+        # 3) Worker.forecast plan_key 在同伴零显存任务预计结束变动或消失时当轮立即重推，超时回退 _overrun 不打穿缓存；
+        # 4) 积压推演 backlog_sched 通过同一 peer_gpu_runs 入口在 t=0 与 t=20m 亦 100% 一致。
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_low": "u_low", "p_low_zero": "u_low", "p_hi": "u_high"}
+        w1, pol1 = self._setup_pool_worker("h1", pool_hosts, ngpus=1, own=own)
+        w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
+        for w, pol in ((w1, pol1), (w2, pol2)):
+            pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
+            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+
+        # 记入历史欠账使 u_low 近期高欠账（use/cuse=20）、u_high 零占用
+        self.hosts.usage("h1", [usage_row("past_lo", "p_low", now - 7200, now - 3600, cards=20.0, c_spans=[[now - 7200, now - 3600]])])
+        w2.reload_hist()
+
+        # h2 本地两条待排队列（方便端到端走 Worker.forecast -> simulate，同时校验 admit）
+        def add_local_queue(name, project, line):
+            rdir = self.d / name
+            (rdir / "jobs").mkdir(parents=True, exist_ok=True)
+            (rdir / "jobs" / "q.txt").write_text(line + "\n", encoding="utf-8")
+            (rdir / "state").mkdir(exist_ok=True)
+            reg_dir = Path(w2.p.queues)
+            reg_dir.mkdir(parents=True, exist_ok=True)
+            (reg_dir / f"{name}.json").write_text(
+                json.dumps({"root": str(rdir), "jobs": "jobs/q.txt", "project": project, "gpus": None}),
+                encoding="utf-8",
+            )
+            return rdir
+
+        r_lo = add_local_queue("loc_lo", "p_low", "low_wait|sleep 10   # gpus=1 vram=50 est_min=30")
+        add_local_queue("loc_hi", "p_hi", "hi_new|sleep 10   # gpus=1 vram=50 est_min=30")
+
+        def put_h1_zero_vram(t1_val, est_min=25.0, running_on=True):
+            running = ([{"project": "p_low_zero", "name": "z_gpu", "gpus": ["GPU-h1-0"], "vram": 0.0,
+                         "t0": now - 600, "est_min": est_min, "hold": False}] if running_on else [])
+            plan = ({"t": now, "lanes": [{"project": "p_low_zero", "kind": "queue",
+                                          "jobs": [{"name": "z_gpu", "run": True, "t0": round(now - 600),
+                                                    "t1": None if t1_val is None else round(t1_val), "gpus": [0]}]}]}
+                    if running_on else {"t": now, "lanes": []})
+            sh_run = ([["p_low_zero", 0.0, now - 600, round(t1_val) if t1_val is not None else now + 1800, []]]
+                      if running_on else [])
+            self.hosts.status(
+                "h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None},
+                shared_room=self._make_peer_room(now, ngpus=1, jobs=[]), info=w1.info, room={"other_cpu": None},
+                gpu_procs=[], external=[], overrides=[], share={"run": sh_run}, running=running, plan=plan,
+            )
+
+        put_h1_zero_vram(now + 900, est_min=25.0, running_on=True)
+        w2.peer_t = 0
+        w2.peers(now, every=0)
+        qs2 = w2.registry()
+        w2.queue_durs(qs2)
+        _, reqs2 = w2.requests(qs2, False, pol=pol2)
+        limits = {"tags": {}}
+        k_lo = next(q["key"] for q in qs2 if q["root"] == str(r_lo))
+        w2.wsince = {k_lo: ("low_wait", now - 5 * 3600, False)}
+        for r in reqs2:
+            w2.prep(r, now, limits)
+            if r["name"] == "low_wait":
+                r["since"] = now - 5 * 3600
+            else:
+                r["since"] = now - 60
+
+        # 1) 真放行 admit：u_low 在 h1 有 vram=0 GPU 任务 → 取消防饿死，先放 hi_new
+        launched = []
+        gpus2 = [(0, "GPU-h2-0", 81920.0)]
+        S_box = [w2.snapshot(limits, gpus2, [])]
+        out_admit = self.m.admit(
+            reqs2, set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now,
+            lambda r: w2.place(r, S_box[0], launch=lambda rr, cs: (
+                launched.append(rr["name"]),
+                S_box[0]["jobs"].append(self.m.acct_job(w2.as_job(rr), cs, now, None, S_box[0]["cpu_cap"], 1)),
+            ) and None),
+            lambda r: None, cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True,
+            active_runs=w2.active_gpu_runs(now, pol2),
+        )
+        self.assertEqual(launched, ["hi_new"])
+        self.assertNotIn("starve", next(pos for r, _, pos in out_admit if r["name"] == "low_wait"))
+
+        # 2) Worker.forecast()（走 simulate）：与真放行完全同序，t=0 先排 hi_new、t=30m 再排 low_wait
+        w2.forecast(qs2, reqs2, limits, now, pol2)
+        plan_t0 = {j["name"]: round((j["t0"] - now) / 60) for ln in w2.plan["lanes"] for j in ln["jobs"] if not j.get("run")}
+        self.assertEqual((plan_t0["hi_new"], plan_t0["low_wait"]), (0, 30))
+
+        # 3) plan_key 灵敏度：h1 上 vram=0 任务预计结束从 +15m 变更为 +45m → 不满 FORECAST_EVERY 也当轮立即重推
+        t_prev = w2.plan["t"]
+        put_h1_zero_vram(now + 2700, est_min=55.0, running_on=True)
+        w2.peer_t = 0
+        w2.peers(now + 5, every=0)
+        w2.forecast(qs2, reqs2, limits, now + 5, pol2)
+        self.assertEqual(w2.plan["t"], now + 5)
+        self.assertNotEqual(w2.plan["t"], t_prev)
+
+        # 3b) 同伴零显存任务消失 → 当轮立即重推并立刻翻转为 low_wait 在 t=0 抢先！
+        put_h1_zero_vram(None, running_on=False)
+        w2.peer_t = 0
+        w2.peers(now + 10, every=0)
+        w2.forecast(qs2, reqs2, limits, now + 10, pol2)
+        self.assertEqual(w2.plan["t"], now + 10)
+        plan_free = {j["name"]: round((j["t0"] - (now + 10)) / 60) for ln in w2.plan["lanes"] for j in ln["jobs"] if not j.get("run")}
+        self.assertEqual((plan_free["low_wait"], plan_free["hi_new"]), (0, 30))
+
+        # 3c) 同伴零显存任务处于超时回退态（est_min 已过但仍在 running）：t=now+15 仍算活跃（先排 hi_new），且 65s 后不打穿 plan_key 缓存
+        put_h1_zero_vram(now - 60, est_min=5.0, running_on=True)
+        w2.peer_t = 0
+        w2.peers(now + 15, every=0)
+        w2.forecast(qs2, reqs2, limits, now + 15, pol2)
+        t_over = w2.plan["t"]
+        plan_over = {j["name"]: round((j["t0"] - (now + 15)) / 60) for ln in w2.plan["lanes"] for j in ln["jobs"] if not j.get("run")}
+        self.assertEqual((plan_over["hi_new"], plan_over["low_wait"]), (0, 30))
+        w2.peer_t = 0
+        w2.peers(now + 80, every=0)
+        w2.forecast(qs2, reqs2, limits, now + 80, pol2)
+        self.assertEqual(w2.plan["t"], t_over)
+
+        # 4) 推演时间轴释放：h2 卡上跑着他人 20 分钟任务（挡到 +20m），h1 上 vram=0 任务在 +15m 结束 →
+        #    到 +20m 腾卡时 u_low 自动恢复 0 卡真饿死资格，forecast 先排 low_wait (+20m) 再排 hi_new (+50m)
+        put_h1_zero_vram(now + 900, est_min=25.0, running_on=True)
+        self._put_running(w2, "bg_h2", "p_other", ["GPU-h2-0"], t0=now, est_min=20.0, vram=50.0)
+        w2.peer_t = 0
+        w2.peers(now, every=0)
+        w2.plan_key = None
+        w2.forecast(qs2, reqs2, limits, now, pol2)
+        plan_rel = {j["name"]: round((j["t0"] - now) / 60) for ln in w2.plan["lanes"] for j in ln["jobs"] if not j.get("run")}
+        self.assertEqual((plan_rel["low_wait"], plan_rel["hi_new"]), (20, 50))
+
+        # 5) 积压推演 backlog_sched 通过同一 peer_gpu_runs 入口在 t=0（取消防饿死）与 t=20m（自动释放）亦 100% 一致
+        bl_starve = w2.peer_gpu_runs(now, pol2)
+        bl_lists = [
+            {"key": "bl_lo", "project": "p_low", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["h2"],
+             "jobs": [w2.job_spec("low_bl", {"ngpu": 1, "vram": 50.0, "ram": 4.0, "cpus": 2, "excl": None, "tag": None, "deps": [], "deps_any": [], "gang": None, "gn": None, "needs": []},
+                                  {"vram": 50.0, "ram": 4.0, "cpus": 2, "src": "hint", "ram_src": "hint", "cpu_src": "hint"}, 30.0, None, 36.0)]},
+            {"key": "bl_hi", "project": "p_hi", "par": 1, "since": now - 60, "run": [], "hosts": ["h2"],
+             "jobs": [w2.job_spec("hi_bl", {"ngpu": 1, "vram": 50.0, "ram": 4.0, "cpus": 2, "excl": None, "tag": None, "deps": [], "deps_any": [], "gang": None, "gn": None, "needs": []},
+                                  {"vram": 50.0, "ram": 4.0, "cpus": 2, "src": "hint", "ram_src": "hint", "cpu_src": "hint"}, 30.0, None, 36.0)]},
+        ]
+        bl_out0, _ = self.m.backlog_sched(
+            now, bl_lists, {"h2": self._make_peer_room(now, ngpus=1, jobs=[])},
+            pol=pol2, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0},
+            peer_runs=w2.share_parts(now, pol2)[0], starve_runs=bl_starve,
+        )
+        m_bl0 = {e["name"]: round((e["t0"] - now) / 60) for e in bl_out0}
+        self.assertEqual((m_bl0["hi_bl"], m_bl0["low_bl"]), (0, 30))
+
+        bl_out20, _ = self.m.backlog_sched(
+            now, bl_lists,
+            {"h2": self._make_peer_room(now, ngpus=1, jobs=[[now, now + 1200, "bg_h2", [0], [51200.0], 4.0, 2.0, 1, None, None, 0, 0, []]])},
+            pol=pol2, use={"p_low": 20.0, "p_hi": 0.0}, cuse={"p_low": 20.0, "p_hi": 0.0},
+            peer_runs=w2.share_parts(now, pol2)[0], starve_runs=bl_starve,
+        )
+        m_bl20 = {e["name"]: round((e["t0"] - now) / 60) for e in bl_out20}
+        self.assertEqual((m_bl20["low_bl"], m_bl20["hi_bl"]), (20, 50))
 
 
 if __name__ == "__main__":

@@ -279,6 +279,32 @@ class SimulateTest(unittest.TestCase):
         # t=30m 第一批结束后，lo 的 since 已在 t=0 重置，u_hi 第 4 行（hi4）仍先于 lo2..lo4 占卡，不会再触发虚假 starve
         self.assertEqual(out_b["hi4"][0], 30.0)
 
+    def test_simulate_starve_runs_zero_vram_and_release_at_t1(self):
+        # #876 复审 P2 回归（旧代码必失败）：同伴在跑 ngpu > 0、vram = 0 任务（share.run 折算 cards=0）经 starve_runs 传入 simulate：
+        # 1) t=0 < t1（剩 15 分钟）：取消 u_lo 防饿死，高权重零占用 u_hi 先跑（0m），lo1 排 30m；
+        # 2) 若本机单卡被背景任务占到 t=20m，而同伴 vram=0 任务在 t=15m 先结束：事件堆于 t=15m 推进并释放活跃态，
+        #    到 t=20m 腾卡时 u_lo 恢复 0 卡真饿死资格，抢先于 u_hi 排在 20m（hi1 排 50m）。
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "lo_peer": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        zero_peer_share = [("lo_peer", 0.0, self.now - 600, self.now + 900, [])]
+        zero_peer_starve = [{"project": "lo_peer", "ngpu": 1, "hold": False, "t0": self.now - 600, "t1": self.now + 900}]
+        # 1) 空卡 t=0：u_lo 别机跑着 vram=0 GPU 任务 → 取消防饿死，先排 hi1
+        out1, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        self.assertEqual((out1["hi1"][0], out1["lo1"][0]), (0.0, 30.0))
+
+        # 2) 单卡被他人背景任务占到 t=20m，同伴 vram=0 任务在 t=15m 结束 → t=20m 释放后 u_lo 恢复真饿死，先排 lo1
+        out2, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("other", "bg", 20, 30000.0)],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        self.assertEqual((out2["lo1"][0], out2["hi1"][0]), (20.0, 50.0))
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排
