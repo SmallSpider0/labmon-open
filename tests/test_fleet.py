@@ -1998,5 +1998,240 @@ class FleetViewCacheAndPersonBucketTest(unittest.TestCase):
         self.assertEqual(round(sum(sum(d["h"].values()) for d in p_alice["days"]), 2), 2.0)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "fleet_guard.sh 多卡实测依赖 Linux bash/flock/proc")
+class MultiGpuGuardTest(unittest.TestCase):
+    """#889 P0：多卡组内服务器 fleet_guard.sh 与 fleet.analyze/record/guard_state/guard_act 逐卡保活守护测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_state = os.environ.get("LABMON_STATE")
+        os.environ["LABMON_STATE"] = self.tmp.name
+
+    def tearDown(self):
+        if self._old_state is None:
+            os.environ.pop("LABMON_STATE", None)
+        else:
+            os.environ["LABMON_STATE"] = self._old_state
+        self.tmp.cleanup()
+
+    def _mk_multi_stub(self, d: Path):
+        (d / "bin").mkdir(exist_ok=True)
+        (d / "proc").mkdir(exist_ok=True)
+        # 假 nvidia-smi：区分 --query-gpu=index,uuid 与 --query-compute-apps=pid,gpu_uuid / pid
+        nv_sh = (
+            "#!/bin/bash\n"
+            'case "$*" in\n'
+            '  *"--query-gpu=index,uuid"*) cat "$NV_CARDS" ;;\n'
+            '  *"--query-compute-apps=pid,gpu_uuid"*) cat "$NV_APPS" ;;\n'
+            '  *"--query-compute-apps=pid"*) awk -F, "NF {print \\$1}" "$NV_APPS" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        for name, body in {"nvidia-smi": nv_sh, "setsid": "#!/bin/bash\nexec \"$@\"\n", "timeout": "#!/bin/bash\nshift 3; exec \"$@\"\n"}.items():
+            p = d / "bin" / name
+            p.write_text(body)
+            p.chmod(0o755)
+        # 支持逐卡 status / running / start <gpus...> / stop [gpus...] 的假 ka.sh
+        ka_sh = (
+            "#!/bin/bash\n"
+            'MAP="$KA_MAP"; CALLS="$KA_CALLS"; act=$1; shift || true\n'
+            'printf "%s%s\\n" "$act" "${*:+ $*}" >> "$CALLS"\n'
+            'case "$act" in\n'
+            '  status)\n'
+            '    [ -s "$MAP" ] || exit 1\n'
+            '    cat "$MAP"; exit 0 ;;\n'
+            '  running)\n'
+            '    [ -s "$MAP" ] || exit 1\n'
+            '    awk "{print \\$2}" "$MAP"; exit 0 ;;\n'
+            '  start)\n'
+            '    gpus=("$@"); [ "${#gpus[@]}" -eq 0 ] && gpus=(0)\n'
+            '    touch "$MAP"\n'
+            '    for g in "${gpus[@]}"; do\n'
+            '      grep -Eq "^${g} " "$MAP" && continue\n'
+            '      sleep 60 & pg=$!\n'
+            '      printf "%s %s\\n" "$g" "$pg" >> "$MAP"\n'
+            '      mkdir -p "$GUARD_PROC/$pg"\n'
+            '      hpid=$((5100 + g))\n'
+            '      printf "python (x) (%s, #threads: 1)\\n" "$hpid" > "$GUARD_PROC/$pg/sched"\n'
+            '      printf "%s (python) S 1 %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s 0 0\\n" "$pg" "$pg" "$pg" "$((1000 + g))" > "$GUARD_PROC/$pg/stat"\n'
+            '      printf "%s, GPU-m%s\\n" "$hpid" "$g" >> "$NV_APPS"\n'
+            '    done\n'
+            '    exit 0 ;;\n'
+            '  stop)\n'
+            '    gpus=("$@")\n'
+            '    [ -s "$MAP" ] || exit 0\n'
+            '    if [ "${#gpus[@]}" -eq 0 ]; then\n'
+            '      while read -r gi pg; do kill "$pg" 2>/dev/null || true; done < "$MAP"\n'
+            '      : > "$MAP"\n'
+            '    else\n'
+            '      tmp="$MAP.tmp"; : > "$tmp"\n'
+            '      while read -r gi pg; do\n'
+            '        drop=0\n'
+            '        for g in "${gpus[@]}"; do [ "$gi" = "$g" ] && drop=1; done\n'
+            '        if [ "$drop" -eq 1 ]; then\n'
+            '          kill "$pg" 2>/dev/null || true\n'
+            '          grep -v -E "^$((5100 + gi))," "$NV_APPS" > "$NV_APPS.tmp" 2>/dev/null || true\n'
+            '          mv -f "$NV_APPS.tmp" "$NV_APPS"\n'
+            '        else\n'
+            '          printf "%s %s\\n" "$gi" "$pg" >> "$tmp"\n'
+            '        fi\n'
+            '      done < "$MAP"\n'
+            '      mv -f "$tmp" "$MAP"\n'
+            '    fi\n'
+            '    exit 0 ;;\n'
+            'esac\n'
+        )
+        (d / "ka.sh").write_text(ka_sh)
+        (d / "ka.sh").chmod(0o755)
+        (d / "nv_cards").write_text("0, GPU-m0\n1, GPU-m1\n2, GPU-m2\n3, GPU-m3\n")
+        (d / "nv_apps").write_text("")
+        env = {
+            **os.environ,
+            "PATH": f"{d / 'bin'}:{os.environ.get('PATH', '')}",
+            "GUARD_STATE": str(d / "guard.state"),
+            "GUARD_PROC": str(d / "proc"),
+            "GUARD_POLL": "0.2",
+            "GUARD_READY_S": "3",
+            "NV_CARDS": str(d / "nv_cards"),
+            "NV_APPS": str(d / "nv_apps"),
+            "KA_MAP": str(d / "ka.map"),
+            "KA_CALLS": str(d / "ka.calls"),
+        }
+        return env, f"bash {d / 'ka.sh'}"
+
+    def test_script_multi_gpu_start_partial_yield_and_stop(self):
+        """4 卡 1 忙 3 闲：start 仅保 3 张闲卡；watch 中某闲卡上来实验仅停该卡让路、保留其余 2 张闲卡；stop 指定卡不动其余卡。"""
+        d = Path(self.tmp.name)
+        env, ka = self._mk_multi_stub(d)
+
+        def run(*args):
+            r = subprocess.run(["bash", "-s", "--", *args], input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            return r.stdout.strip().splitlines()[-1]
+
+        def add_ext(pid, hpid, gpu_idx):
+            (d / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
+            (d / "proc" / str(pid) / "sched").write_text(f"python (x) ({hpid}, #threads: 1)\n")
+            (d / "proc" / str(pid) / "stat").write_text(f"{pid} (python) S 1 {pid} {pid} 0\n")
+            with open(d / "nv_apps", "a") as f:
+                f.write(f"{hpid}, GPU-m{gpu_idx}\n")
+
+        try:
+            # 卡 0 有实验进程，卡 1/2/3 空闲
+            add_ext(70, 9000, 0)
+            out = run("start", ka, "3", "守护")
+            self.assertTrue(out.startswith("ok start "), out)
+            ka_map = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(ka_map), {"1", "2", "3"})
+            state_line = (d / "guard.state").read_text().splitlines()[0]
+            self.assertIn("1:" + ka_map["1"], state_line)
+            self.assertIn("2:" + ka_map["2"], state_line)
+            self.assertIn("3:" + ka_map["3"], state_line)
+            # 卡 1 上新出现实验进程：后台 watch_multi 仅停卡 1，卡 2/3 保持保活
+            add_ext(71, 9001, 1)
+            for _ in range(40):
+                if "yield_card " in (d / "guard.state").read_text():
+                    break
+                time.sleep(0.1)
+            self.assertIn("yield_card ", (d / "guard.state").read_text())
+            ka_map2 = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(ka_map2), {"2", "3"})
+            # 显式仅停卡 2：卡 3 保持保活
+            self.assertEqual(run("stop", ka, "train.py", "2"), "ok stopped")
+            ka_map3 = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            self.assertEqual(set(ka_map3), {"3"})
+            # 全停：卡 3 也停止并追加 stop 行
+            self.assertEqual(run("stop", ka, "all"), "ok stopped")
+            self.assertEqual((d / "ka.map").read_text().strip(), "")
+            self.assertIn("\nstop ", (d / "guard.state").read_text())
+        finally:
+            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+    def test_script_multi_gpu_adopt(self):
+        """多卡借用归还：adopt multi 核对每张卡进程组与出生时钟后一次性登记，不动原进程，重调回 ok registered。"""
+        d = Path(self.tmp.name)
+        env, ka = self._mk_multi_stub(d)
+        tck = int(subprocess.run(["getconf", "CLK_TCK"], capture_output=True, text=True).stdout)
+        btime = T0 - 86400
+        (d / "proc" / "stat").write_text(f"cpu 0\nbtime {btime}\n")
+        (d / "ka.env").write_text(f'AGRI_ROOT="{d / "root"}"\n')
+        t0 = btime + 1001 // tck
+        try:
+            # 模拟 worker 在卡 1、2 拉起了两个保活
+            subprocess.run(["bash", str(d / "ka.sh"), "start", "1", "2"], env=env, check=True)
+            km = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
+            expect = f"1:{km['1']}:1001,2:{km['2']}:1002"
+            r = subprocess.run(["bash", "-s", "--", "adopt", ka, "0", "借用归还", str(d / "ka.env"), "labmon-worker:b",
+                                str(t0 - 3600), str(t0 + 3600), "multi", expect],
+                               input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip().splitlines()[-1], f"ok adopt {km['1']},{km['2']}")
+            r2 = subprocess.run(["bash", "-s", "--", "adopt", ka, "0", "借用归还", str(d / "ka.env"), "labmon-worker:b",
+                                 str(t0 - 3600), str(t0 + 3600), "multi", expect],
+                                input=F.GUARD.read_text(), env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r2.stdout.strip().splitlines()[-1], f"ok registered {km['1']},{km['2']}")
+        finally:
+            subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
+
+    def test_fleet_analyze_record_and_guard_act_multi_gpu(self):
+        """fleet.parse/analyze/record/guard_state/guard_act 多卡端到端：1 忙 3 闲满时仅保 3 闲卡，单卡来实验仅停该卡让路。"""
+        cfg = {"interval": 600, "lease_days": 7, "private_pools": [], "keepalive": ["keep_alive"],
+               "keepalive_cmd": "bash /x/ka.sh", "guard_idle_min": 60, "guard_watch_min": 5,
+               "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3}, "rules": [], "servers": []}
+        s = {"id": "s4", "holder": "AA", "ssh": "root@x", "port": 22, "pool": "pub", "guard": True}
+
+        def raw_probe(apps_lines, ps_lines, guard_lines=""):
+            return (
+                "@@ info\nclock 1700000000\nbtime 1699900000\ntck 100\np1 1000\nnproc 32\n"
+                "memlim 137438953472\nmemuse 8589934592\ninact 1073741824\nactf 1073741824\n"
+                "@@ gpu\n"
+                "0, GPU-m0, A100, 12000, 40960, 80\n"
+                "1, GPU-m1, A100, 0, 40960, 0\n"
+                "2, GPU-m2, A100, 0, 40960, 0\n"
+                "3, GPU-m3, A100, 0, 40960, 0\n"
+                "@@ util\n0, 80\n0, 80\n1, 0\n1, 0\n2, 0\n2, 0\n3, 0\n3, 0\n"
+                "@@ cpu\n0 0 100 1000\n"
+                f"@@ apps\n{apps_lines}\n"
+                "@@ map\n"
+                f"@@ ps\n{ps_lines}\n"
+                "@@ pss\n@@ ka_groups\n"
+                f"@@ guard\n{guard_lines}\n"
+            )
+
+        st = {}
+        # 1) 卡 0 跑 train.py，卡 1/2/3 空闲；第一次探测开始逐卡计时
+        r1 = raw_probe("10, 12000, GPU-m0", "10 1 100 00:01:00 100 1024 python train.py")
+        F.record(s, r1, None, cfg, st, T0)
+        self.assertEqual(st["sample"]["card_idle"], [1, 2, 3])
+        self.assertEqual(set(st["idle_cards"].keys()), {"1", "2", "3"})
+        self.assertNotEqual(F.guard_state(s, st, cfg, T0).get("act"), "start")
+        # 2) 连续空闲满 60 分钟（每 10 分钟探一次保持连贯）：触发仅对卡 1,2,3 开保活
+        for step in range(1, 7):
+            F.record(s, r1, None, cfg, st, T0 + step * 600)
+        gs = F.guard_state(s, st, cfg, T0 + 3600)
+        self.assertEqual((gs.get("act"), gs.get("gpus")), ("start", [1, 2, 3]))
+        cmds = []
+        act, _ = F.guard_act(s, st, cfg, T0 + 3600, False, lambda _s, cmd, **kw: (cmds.append(cmd), (0, "ok start 21,22,23\n", ""))[1])
+        self.assertEqual(act, "start")
+        self.assertIn("1,2,3", cmds[0])
+        # 3) 卡 1/2/3 已跑看板保活（盯的时间已过），现在卡 1 上出现新实验：仅让出卡 1，不动卡 2/3
+        r2 = raw_probe(
+            "10, 12000, GPU-m0\n21, 4096, GPU-m1\n11, 8000, GPU-m1\n22, 4096, GPU-m2\n23, 4096, GPU-m3",
+            "10 1 100 00:01:00 100 1024 python train.py\n"
+            "11 1 50 00:00:30 80 1024 python eval.py\n"
+            "21 1 60 00:00:10 10 512 python train_keep_alive.py\n"
+            "22 1 60 00:00:10 10 512 python train_keep_alive.py\n"
+            "23 1 60 00:00:10 10 512 python train_keep_alive.py",
+            f"start {T0 + 3600} 21,22,23 {T0 + 3900} 守护 1001,1002,1003 1:21:1001,2:22:1002,3:23:1003",
+        )
+        F.record(s, r2, None, cfg, st, T0 + 4200)
+        self.assertEqual(st["sample"]["card_yield"], [1])
+        gs2 = F.guard_state(s, st, cfg, T0 + 4200)
+        self.assertEqual((gs2.get("act"), gs2.get("gpus")), ("yield", [1]))
+        cmds.clear()
+        act2, _ = F.guard_act(s, st, cfg, T0 + 4200, False, lambda _s, cmd, **kw: (cmds.append(cmd), (0, "ok stopped\n", ""))[1])
+        self.assertEqual(act2, "yield")
+        self.assertIn(" stop ", cmds[0])
+        self.assertTrue(cmds[0].endswith(" 1") or "'1'" in cmds[0])
+
+
 if __name__ == "__main__":
     unittest.main()

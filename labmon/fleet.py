@@ -437,22 +437,46 @@ def parse(raw: str) -> dict:
     smp["ka_groups"] = {int(p[0]): [int(p[1]), int(p[2])] for p in (l.split() for l in sec.get("ka_groups", []))
                         if len(p) == 3 and all(x.isdigit() for x in p)}
     smp["p1"] = int(p1) if smp["started"] is not None else None
-    smp["guard"] = None              # labmon 开的保活（fleet_guard.sh 登记的：start 登记时刻 进程组 盯到几点 谁开的 进程出生时钟）
-    born = None
+    smp["guard"] = None              # labmon 开的保活（fleet_guard.sh 登记的：单卡单组，多卡逗号分隔 + 可选第 7 列卡号映射，#889）
+    borns = {}
     for l in sec.get("guard", []):
         p = l.split()
-        if p[0] == "start" and len(p) >= 4 and all(x.isdigit() for x in p[1:4]):
-            smp["guard"] = {"t": int(p[1]), "pgid": int(p[2]), "until": int(p[3]), "by": p[4] if len(p) > 4 else None}
-            born = int(p[5]) if len(p) > 5 and p[5].isdigit() else None
+        if p[0] == "start" and len(p) >= 4 and p[1].isdigit() and p[3].isdigit():
+            pgids = [int(x) for x in p[2].split(",") if x.isdigit()]
+            if not pgids:
+                continue
+            raw_borns = p[5].split(",") if len(p) > 5 else []
+            for idx_i, pg in enumerate(pgids):
+                if idx_i < len(raw_borns) and raw_borns[idx_i].isdigit():
+                    borns[pg] = int(raw_borns[idx_i])
+            gpu_map = {}
+            if len(p) > 6:
+                for item in p[6].split(","):
+                    parts = item.split(":")
+                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                        gpu_map[int(parts[0])] = {"pgid": int(parts[1]), "born": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None}
+            gobj = {"t": int(p[1]), "pgid": pgids[0], "until": int(p[3]), "by": p[4] if len(p) > 4 else None}
+            if len(pgids) > 1 or gpu_map:
+                gobj["pgids"] = pgids
+            if gpu_map:
+                gobj["gpus"] = gpu_map
+            smp["guard"] = gobj
         elif smp["guard"] and p[0] in ("yield", "stop") and len(p) >= 2 and p[1].isdigit():
             smp["guard"]["end"] = {"t": int(p[1]), "how": p[0], "why": " ".join(p[2:]) or None}
+        elif smp["guard"] and p[0] == "yield_card" and len(p) >= 3 and p[1].isdigit():
+            smp["guard"]["last_yield"] = {"t": int(p[1]), "gpus": p[2]}
         elif smp["guard"] and p[0] == "proc" and len(p) == 3 and all(x.isdigit() for x in p[1:]):
             g = smp["guard"]
             pid, birth = map(int, p[1:])
             # 身份只比出生时钟（开机以来的时钟数）：与登记时记下的对得上才是那个进程，PID 复用、时钟跳变都不影响。
             # 登记里没有出生时钟的（11-17 以前的脚本写的）认不出身份：照样让路、停，只是不自动重开
-            if pid == g["pgid"] and born is not None and birth == born and p1 is not None:
-                g["identity"] = [int(p1), g["t"], pid, birth]
+            if pid in borns and birth == borns[pid] and p1 is not None:
+                if pid == g["pgid"] and "pgids" not in g:
+                    g["identity"] = [int(p1), g["t"], pid, birth]
+                else:
+                    g.setdefault("identities", {})[pid] = birth
+                    if len(g.get("pgids") or []) == 1 and pid == g["pgid"]:
+                        g["identity"] = [int(p1), g["t"], pid, birth]
     return smp
 
 
@@ -646,16 +670,24 @@ def mark_keepalive(sid: str, pid: int) -> str:
 def analyze(smp: dict, cfg: dict) -> dict:
     """把 GPU 进程按“最上层的非 shell 父进程”归成一组组负载并归类，算出这台的状态与除保活外的实际用量。"""
     ps, groups, ka_gpu = smp["ps"], {}, set()
+    group_uuids = {}
+    missing_uuid = False
     for a in smp["apps"]:
+        uu = a.get("uuid")
+        if not uu:
+            missing_uuid = True
         pid, cwd = smp["map"].get(a["hpid"], (None, None))
         if pid is None and a["hpid"] in ps:              # 新内核在容器里直接给容器 PID
             pid = a["hpid"]
         ch = _chain(ps, pid)
         if not ch:
-            g = groups.setdefault(("h", a["hpid"]), {"kind": "unknown", "label": f"宿主机 PID {a['hpid']}（容器里找不到）",
-                                                     "rule": None, "top": None, "mb": 0, "n": 0, "names": [], "cwd": None, "chain": [], "gpids": []})
+            k_grp = ("h", a["hpid"])
+            g = groups.setdefault(k_grp, {"kind": "unknown", "label": f"宿主机 PID {a['hpid']}（容器里找不到）",
+                                          "rule": None, "top": None, "mb": 0, "n": 0, "names": [], "cwd": None, "chain": [], "gpids": []})
             g["mb"] += a["mb"]
             g["n"] += 1
+            if uu:
+                group_uuids.setdefault(k_grp, set()).add(uu)
             continue
         top = next((p for p in reversed(ch) if not _shell(ps[p]["args"])), ch[0])
         name = next((p for p in ch if not _spawn(ps[p]["args"])), ch[0])
@@ -667,28 +699,47 @@ def analyze(smp: dict, cfg: dict) -> dict:
         g["kind"] = min(g["kind"], kind, key=STATES.index)       # 一组里有实验就算实验
         g["mb"] += a["mb"]
         g["n"] += 1
+        if uu:
+            group_uuids.setdefault(top, set()).add(uu)
         if pid not in g["gpids"]:                                # 这组的 GPU 进程（容器 PID）：借用前逐个核对保活是不是 ka.sh 管的（borrow.begin）
             g["gpids"].append(pid)
         nm = brief(ps[name]["args"])
         if nm not in g["names"]:
             g["names"].append(nm)
     work = []
-    for g in groups.values():
+    work_uuids = []
+    for k_grp, g in groups.items():
         t = ps.get(g["top"]) if g["top"] else None
-        work.append({**g, "label": g["label"] or (brief(t["args"]) if t else g["label"]), "args": t["args"] if t else None,
-                     "etime": t["etime"] if t else None, "cpu_s": t["cpu_s"] if t else None, "pid": g["top"] if t else None,
-                     "mb": round(g["mb"])})
+        w = {**g, "label": g["label"] or (brief(t["args"]) if t else g["label"]), "args": t["args"] if t else None,
+             "etime": t["etime"] if t else None, "cpu_s": t["cpu_s"] if t else None, "pid": g["top"] if t else None,
+             "mb": round(g["mb"])}
+        work.append(w)
+        work_uuids.append((w, group_uuids.get(k_grp) or set()))
     work.sort(key=lambda w: (STATES.index(w["kind"]), -w["mb"]))
+    w_uu_map = {id(w): us for w, us in work_uuids}
     # 平均值可能四舍五入到零。每张卡都要有至少两条明确的零样本。
     gs = smp["gpus"]
     zero_cards = len(gs) if all(card.get("zero") for card in gs) else 0
     g = smp.get("guard")
-    if g:                                                # labmon 开的那个保活还在不在（进程组长就是保活进程）
-        g = {**g, "running": not g.get("end") and any(k in (ps.get(g["pgid"]) or {}).get("args", "") for k in cfg["keepalive"])}
+    if g:                                                # labmon 开的保活还在不在（支持单卡单组与多卡多组，#889）
+        pgids = g.get("pgids") or ([g["pgid"]] if g.get("pgid") else [])
+        live_pgs = {pg for pg in pgids if any(k in (ps.get(pg) or {}).get("args", "") for k in cfg["keepalive"])}
+        g = {**g, "running": not g.get("end") and bool(live_pgs)}
         for w in work:
-            w["ours"] = g["running"] and w["kind"] == "keepalive" and w["pid"] == g["pgid"]
+            w["ours"] = g["running"] and w["kind"] == "keepalive" and w["pid"] in live_pgs
         if g["running"] and g.get("identity") and all(w.get("ours") for w in work) and zero_cards:
             g["zero_cards"] = zero_cards
+    # 多卡逐卡空闲与局部冲突判定（仅当 >= 2 张卡且所有 GPU/进程均带 UUID 时启用，单卡及缺失 UUID 维持整机口径，#889）
+    card_idle, card_yield = None, None
+    if len(gs) > 1 and not missing_uuid and all(card.get("uuid") for card in gs):
+        card_idle, card_yield = [], []
+        for card in gs:
+            uu, ci = card["uuid"], card["i"]
+            on_card = [w for w in work if uu in w_uu_map.get(id(w), ())]
+            if not on_card:
+                card_idle.append(ci)
+            elif any(w.get("ours") for w in on_card) and any(not w.get("ours") for w in on_card):
+                card_yield.append(ci)
     manual_guard = None
     if not (g or {}).get("running") and zero_cards and work and all(w["kind"] == "keepalive" for w in work):
         p1 = smp.get("p1")
@@ -699,13 +750,16 @@ def analyze(smp: dict, cfg: dict) -> dict:
             target = [p1, "manual", *groups[0], zero_cards]
         signature = target or ["manual", p1, zero_cards, [[pid, by_pid.get(pid)] for pid in sorted(ka_gpu)]]
         manual_guard = {"identity": signature, "target": target}
-    # GPU 上只有保活、都在同一个进程组、不是看板登记的：那个组与组长启动时刻（还掉以后补登记 labmon 借用期间开的保活，guard_state 的 adopt，#102）
+    # GPU 上只有保活、不是看板登记的：单组记 ka_group，多卡多组（都在同一借用时段起来）记 ka_group.multi 供归还后补登记（#102/#889）
     ka_group = None
     if work and all(w["kind"] == "keepalive" and not w.get("ours") for w in work) and smp.get("btime") and smp.get("tck"):
-        grp = {tuple(smp.get("ka_groups", {}).get(pid) or ()) for pid in ka_gpu}
-        one = next(iter(grp)) if len(grp) == 1 else ()
-        if len(one) == 2:
+        grp = sorted({tuple(smp.get("ka_groups", {}).get(pid) or ()) for pid in ka_gpu if len(smp.get("ka_groups", {}).get(pid) or ()) == 2})
+        if len(grp) == 1:
+            one = grp[0]
             ka_group = {"pgid": one[0], "birth": one[1], "t": round(smp["btime"] + one[1] / smp["tck"])}
+        elif len(grp) > 1 and len(gs) > 1:
+            ts = [round(smp["btime"] + b / smp["tck"]) for _, b in grp]
+            ka_group = {"pgid": grp[0][0], "birth": grp[0][1], "t": min(ts), "t_max": max(ts), "multi": [[pg, b] for pg, b in grp]}
     kinds = {w["kind"] for w in work}
     st = next((k for k in STATES if k in kinds), "idle")
     # 保活：GPU 上认作保活的进程整棵进程树（同 worker 的 proc_tree）。内存扣各进程 PSS（探针的 pss 段；按规则认作保活、探针没读的按 RSS），
@@ -730,6 +784,8 @@ def analyze(smp: dict, cfg: dict) -> dict:
             "cpu_quota": smp["cpu_quota"], "nproc": smp["nproc"], "mem": m, "mem_real": mr, "mem_anon": ma, "share": bool(share),
             "gpus": [{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")} for g in smp["gpus"]],
             "started": smp["started"], "root": smp["root"], "vscode": vscode, "terms": terms, "guard": g, "manual_guard": manual_guard, "ka_group": ka_group, "mem_ka": ka_mem if m else None,
+            **({"card_idle": card_idle} if card_idle is not None else {}),
+            **({"card_yield": card_yield} if card_yield else {}),
             "scan": smp.get("scan")}
 
 
@@ -940,6 +996,7 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
     if a is None:
         st["error"] = err
         st["idle_since"] = None
+        st.pop("idle_cards", None)
         if link_step(st, False, t) == "down":
             end = lease_end(st, cfg)
             why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
@@ -968,12 +1025,25 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         if a["state"] == "job" and not borrowed(s):    # 借着期间 GPU 上的是我们的任务：last_job 只记主人的（算力池按它判主人空闲了多久，#25）
             st["last_job"] = t
         # 连着空闲从哪次探测起（保活守护按它计时）；两次探测隔得太久（看板停过、离开内网）就从这次重新算
-        keep = a["state"] == "idle" and prev and t - prev <= 2.5 * cfg["interval"]
+        fresh_gap = bool(prev and t - prev <= 2.5 * cfg["interval"])
+        keep = a["state"] == "idle" and fresh_gap
         st["idle_since"] = (st.get("idle_since") if keep else None) or round(t) if a["state"] == "idle" else None
+        if a.get("card_idle") is not None:
+            old_ic = (st.get("idle_cards") or {}) if fresh_gap else {}
+            ic = {str(ci): old_ic.get(str(ci)) or round(t) for ci in a["card_idle"]}
+            if ic:
+                st["idle_cards"] = ic
+            else:
+                st.pop("idle_cards", None)
+        else:
+            st.pop("idle_cards", None)
         g = a.get("guard") or {}
         if (g.get("end") or {}).get("how") == "yield" and st.get("guard_logged") != g["end"]["t"]:     # 服务器上盯着的那段时间里让出的
             st["guard_logged"] = g["end"]["t"]
             _event("guard_yield", s["id"], f"{label} 上有了 {_brief_work(a, True) or '别的 GPU 进程'}，{g.get('by') or '看板'}开的保活已让出", t, s["holder"])
+        elif g.get("last_yield") and st.get("guard_logged") != g["last_yield"]["t"]:
+            st["guard_logged"] = g["last_yield"]["t"]
+            _event("guard_yield", s["id"], f"{label} 卡 {g['last_yield']['gpus']} 上有了 {_brief_work(a, True) or '别的 GPU 进程'}，{g.get('by') or '看板'}在对应卡开的保活已让出", t, s["holder"])
         st["sample"] = {**a, "t": round(t)}
     _guard_track(s, st, cfg, t, a, prev)
     if a is not None or st.get("down"):              # 连不上但还没判掉线的那次不计，免得网络抖一下就记成掉线
@@ -1064,8 +1134,12 @@ def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> d
     g, work = a.get("guard") or {}, a.get("work") or []
     reg = {"on": on, "status": "ours", "t": g["t"], "by": g.get("by"), "until": g["until"]} if g.get("running") else None
     ours = reg if any(w.get("ours") for w in work) else None          # 看板开的保活占着 GPU
-    if reg and t >= g["until"] and not busy and any(not w.get("ours") for w in work):
-        return {**(ours or {"on": on, "status": "busy"}), "act": "yield", "what": _brief_work(a, True)}
+    card_yield = a.get("card_yield") or []
+    if reg and t >= g["until"] and not busy:
+        if card_yield:                                                # 多卡仅让出冲突卡的看板保活，不撤其余闲卡（#889）
+            return {**(ours or {"on": on, "status": "busy"}), "act": "yield", "what": _brief_work(a, True), "gpus": list(card_yield)}
+        if a.get("card_idle") is None and any(not w.get("ours") for w in work):
+            return {**(ours or {"on": on, "status": "busy"}), "act": "yield", "what": _brief_work(a, True)}
     ad = None if busy else _adopt_due(s, st, a)
     if ad:                                            # 关了守护也认：保活是 labmon 借用期间开的，登记了才有人替对方让路（#102）
         return {"on": on, "status": "busy", **ad}
@@ -1077,14 +1151,22 @@ def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> d
     rep = _guard_repair(st, stall, t, stall is not a.get("manual_guard") or bool(ka_cmd(s, cfg))) if stall else None
     if rep:
         return {**(reg or {"on": on, "status": "busy"}), **rep}
+    gap = st.get("guard_gap")
+    if gap and not reg and a.get("state") == "idle":
+        return {"on": on, "status": "fail", "fail": st.get("guard_fail") or gap, "since": gap["t"], "at": gap["t"], "act": "start"}
+    # 多卡部分闲卡补开保活（闲哪张保哪张，#889）：不因他卡有实验或已有部分卡在保活而漏管其余长期空闲卡
+    fail = st.get("guard_fail")
+    ic = st.get("idle_cards") if a.get("card_idle") is not None else None
+    if ic and a.get("state") != "idle":
+        due_gpus = sorted(int(k) for k, ts in ic.items() if str(k).isdigit() and t >= ts + cfg["guard_idle_min"] * 60)
+        if due_gpus and not (fail and t - fail["t"] < GUARD_RETRY_S):
+            c_since = min(ic[str(ci)] for ci in due_gpus)
+            return {**(ours or {"on": on, "status": "busy"}), "since": c_since, "at": c_since + cfg["guard_idle_min"] * 60, "act": "start", "gpus": due_gpus}
     if ours:
         return ours
     if reg and not work and st.get("guard_zero"):     # 自己登记的进程还在、没占 GPU：等齐样本后重开，免得普通 start 反复收到“已经在跑”
         return {"on": on, "status": "busy", "why": "保活进程尚未占用 GPU"}
-    gap = st.get("guard_gap")
-    if gap and not reg and a.get("state") == "idle":
-        return {"on": on, "status": "fail", "fail": st.get("guard_fail") or gap, "since": gap["t"], "at": gap["t"], "act": "start"}
-    since, fail = st.get("idle_since"), st.get("guard_fail")
+    since = st.get("idle_since")
     if a.get("state") != "idle" or not since:
         return {"on": on, "status": "busy"}
     out = {"on": on, "since": since, "at": since + cfg["guard_idle_min"] * 60}
@@ -1094,14 +1176,15 @@ def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> d
 
 
 def _adopt_due(s: dict, st: dict, a: dict) -> dict | None:
-    """还掉以后补登记（#102）：这台借过又还了（borrow_returned），GPU 上只有一个保活进程组、看板没登记、它的组长在上次借用期间
-    （前后各留 60 秒）起来，这个身份（进程组、出生时钟）还没试过（st 的 guard_adopt）。是就给 adopt 动作：fleet_guard.sh 在现场按 ka.sh 的
+    """还掉以后补登记（#102/#889）：这台借过又还了（borrow_returned），GPU 上只有保活进程组、看板没登记、组长在上次借用期间
+    （前后各留 60 秒）起来，这个身份还没试过（st 的 guard_adopt）。是就给 adopt 动作：fleet_guard.sh 在现场按 ka.sh 的
     事件日志核对是不是这台的 worker 拉起的，认得出才登记成看板的保活。不是借用期间起来的（对方自己的）不动。"""
     kg = a.get("ka_group")
     since, back = parse_time(s.get("borrow_since")), parse_time(s.get("borrow_returned"))
-    if not (kg and since and back) or not since - 60 <= kg["t"] <= back + 60:
+    t_hi = kg.get("t_max", kg["t"]) if kg else None
+    if not (kg and since and back) or not (since - 60 <= kg["t"] and t_hi <= back + 60):
         return None
-    key = [kg["pgid"], kg["birth"]]
+    key = kg["multi"] if kg.get("multi") else [kg["pgid"], kg["birth"]]
     if (st.get("guard_adopt") or {}).get("key") == key:
         return None
     return {"act": "adopt", "identity": key, "span": [round(since), round(back)]}
@@ -1115,9 +1198,16 @@ def ka_env(s: dict) -> str:
 
 
 def ka_adopt(s: dict, cfg: dict, since: float, until: float, mine: dict | None = None, ssh_fn=None) -> tuple[str, str]:
-    """把卡上借用期间这台 worker 开的保活登记成看板的保活（fleet_guard.sh 的 adopt：不动进程，现场核对身份；borrow.finish 与补登记共用，#102）。
-    mine：worker 状态的 keepalive.mine（{g, born}），有就按它认，没有就按 ka.sh 的事件日志认。返回 (ok | no | unsure | busy | fail | ssh, 说明)。"""
-    ident = [mine["g"], mine["born"]] if mine and mine.get("g") and mine.get("born") is not None else []
+    """把卡上借用期间这台 worker 开的保活登记成看板的保活（fleet_guard.sh 的 adopt：不动进程，现场核对身份；borrow.finish 与补登记共用，#102/#889）。
+    mine：worker 状态的 keepalive.mine（单卡 {g, born}，多卡另带 by_gpu），有就按它认，没有就按 ka.sh 的事件日志认。返回 (ok | no | unsure | busy | fail | ssh, 说明)。"""
+    ident = []
+    if mine and isinstance(mine.get("by_gpu"), dict) and mine["by_gpu"]:
+        items = [f"{k}:{v['g']}:{v['born']}" for k, v in sorted(mine["by_gpu"].items(), key=lambda kv: int(kv[0]))
+                 if str(k).isdigit() and isinstance(v, dict) and v.get("g") and v.get("born") is not None]
+        if items:
+            ident = ["multi", ",".join(items)]
+    elif mine and mine.get("g") and mine.get("born") is not None:
+        ident = [mine["g"], mine["born"]]
     return _guard_run(s, cfg, ["adopt", int(cfg["guard_watch_min"] * 60), "借用归还", ka_env(s), "labmon-worker:" + str(s["id"]),
                                round(since), round(until), *ident], ssh_fn)
 
@@ -1141,15 +1231,17 @@ def _guard_run(s: dict, cfg: dict, args: list, ssh_fn=None) -> tuple[str, str]:
     return ("ssh" if rc == 255 else "fail"), tail[-1] if tail else f"退出码 {rc}"
 
 
-def ka_start(s: dict, cfg: dict, by: str, ssh_fn=None) -> tuple[str, str]:
-    """在这一台上开保活（守护、手动、续租后都走这里）：已在跑不重开（ok already）、GPU 上还有进程不开（busy N）、
+def ka_start(s: dict, cfg: dict, by: str, ssh_fn=None, gpus: list[int] | None = None) -> tuple[str, str]:
+    """在这一台上开保活（守护、手动、续租后都走这里；gpus 可选指定多卡空闲卡号列表，#889）：已在跑不重开（ok already）、GPU 上还有进程不开（busy N）、
     开了（ok start 进程组）以后在服务器上盯 guard_watch_min 分钟，有实验上来就让出。by：谁开的，记在服务器上。"""
-    return _guard_run(s, cfg, ["start", int(cfg["guard_watch_min"] * 60), by], ssh_fn)
+    extra = [",".join(str(int(i)) for i in gpus)] if gpus else []
+    return _guard_run(s, cfg, ["start", int(cfg["guard_watch_min"] * 60), by, *extra], ssh_fn)
 
 
-def ka_stop(s: dict, cfg: dict, why: str, ssh_fn=None) -> tuple[str, str]:
-    """停掉 labmon 在这一台上开的那个保活（进程组对得上才停）：ok stopped / ok gone（已经不在）/ ok notours（不是我们开的）。"""
-    return _guard_run(s, cfg, ["stop", why], ssh_fn)
+def ka_stop(s: dict, cfg: dict, why: str, ssh_fn=None, gpus: list[int] | None = None) -> tuple[str, str]:
+    """停掉 labmon 在这一台上开的（或指定卡上的，#889）保活（进程组对得上才停）：ok stopped / ok gone（已经不在）/ ok notours（不是我们开的）。"""
+    extra = [",".join(str(int(i)) for i in gpus)] if gpus else []
+    return _guard_run(s, cfg, ["stop", why, *extra], ssh_fn)
 
 
 def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -> tuple[str | None, list[str]]:
@@ -1203,7 +1295,7 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
             if res != "busy":
                 st["guard_repair_at"] = round(t)
         else:
-            res, note = ka_start(s, cfg, "守护", ssh_fn)
+            res, note = ka_start(s, cfg, "守护", ssh_fn, gpus=g.get("gpus"))
         if res == "busy":
             return delay(note if repair and not note.isdecimal() else "启动前复查时 GPU 上又有了进程")
         gap = st.pop("guard_gap", None)            # 有它的这次是“停了没开成”之后的那一次快速再试：真试了就只给这一次
@@ -1220,6 +1312,9 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
                     msg = f"{label} 连着 {minutes} 分钟没测到 GPU 活动，守护已停掉自行开启的空转保活并开启看板保活"
                 elif repair:
                     msg = f"{label} 连着 {minutes} 分钟没测到 GPU 活动，守护重开了空转的保活"
+                elif g.get("gpus"):
+                    gs_s = ",".join(str(i) for i in g["gpus"])
+                    msg = f"{label} 卡 {gs_s} 连着空了 {minutes} 分钟，守护开了保活"
                 else:
                     msg = f"{label} 的 GPU 连着空了 {minutes} 分钟，守护开了保活"
                 _event("guard_restart" if repair or gap else "guard_start", s["id"],
@@ -1239,12 +1334,13 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
         _event("guard_fail", s["id"], msg + f"（{GUARD_RETRY_S // 60} 分钟后再试）", t, s["holder"])
         return "fail", [msg] if first else []
     if g.get("act") == "yield":
-        res, note = ka_stop(s, cfg, g["what"], ssh_fn)
+        res, note = ka_stop(s, cfg, g["what"], ssh_fn, gpus=g.get("gpus"))
+        gs_tag = f"卡 {','.join(str(i) for i in g['gpus'])} " if g.get("gpus") else ""
         if res == "ok" and note == "stopped":
-            _event("guard_yield", s["id"], f"{label} 上有了 {g['what']}，停掉了{g.get('by') or '看板'}开的保活", t, s["holder"])
+            _event("guard_yield", s["id"], f"{label} {gs_tag}上有了 {g['what']}，停掉了{g.get('by') or '看板'}开的保活", t, s["holder"])
             return "yield", []
         if res != "ok":
-            _event("guard_fail", s["id"], f"{label} 上有了 {g['what']}，没能停掉{g.get('by') or '看板'}开的保活：{note}", t, s["holder"])
+            _event("guard_fail", s["id"], f"{label} {gs_tag}上有了 {g['what']}，没能停掉{g.get('by') or '看板'}开的保活：{note}", t, s["holder"])
     return None, []
 
 

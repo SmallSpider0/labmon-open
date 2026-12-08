@@ -3,6 +3,7 @@ import json
 import time as _time
 
 from . import common as _C
+from . import keepalive as _K
 from . import pure as _P
 from . import queue as _Q
 from . import deps as _DP
@@ -597,16 +598,18 @@ def room_run_snap(st, t_ref):
         raw_jobs = [y for y in H.own if y["t0"] is None or y["t0"] <= t_ref + 1.0]
     jobs = [y for y in raw_jobs if y["t1"] is None or y["t1"] > t_ref]
     uid_to_c = {}
+    uid_to_i = {}
     for g in (st.get("info") or {}).get("gpus") or ():
         if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
             uid_to_c[g["uuid"]] = "c%d" % g["i"]
-    ka_stuck = bool((st.get("keepalive") or {}).get("stuck"))
+            uid_to_i[g["uuid"]] = g["i"]
+    ka_stuck = (st.get("keepalive") or {}).get("stuck")
     gp = []
     for g in st.get("gpu_procs") or ():
         if not isinstance(g, dict):
             continue
         ow = g.get("owner")
-        if ow == "other" or (ka_stuck and ow == "keepalive"):
+        if ow == "other" or (ow == "keepalive" and _K.ka_card_stuck(ka_stuck, uid_to_i.get(g.get("uuid")))):
             gp.append(dict(g, uuid=uid_to_c.get(g.get("uuid"), g.get("uuid")), _j=None))
     ext = []
     for e in st.get("external") or ():

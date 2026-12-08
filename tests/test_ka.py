@@ -59,8 +59,8 @@ class KaTest(unittest.TestCase):
                 pass
         self.td.cleanup()
 
-    def ka(self, action, **env):
-        return subprocess.run(["bash", str(KA), action], capture_output=True, text=True, timeout=90,
+    def ka(self, action, *args, **env):
+        return subprocess.run(["bash", str(KA), action, *map(str, args)], capture_output=True, text=True, timeout=90,
                               env=dict(os.environ, KA_ENV=str(self.d / "ka.env"), KA_CALLER="test", **env))
 
     def launch(self, args, cwd, child=False):
@@ -173,6 +173,77 @@ class KaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("RESTORE_FAILED 启动后 2 s 内未见进程", r.stderr)
         self.assertEqual(self.ka("nope").returncode, 2)
+        self.assertEqual(self.ka("start", "bad").returncode, 2)
+        self.assertEqual(self.ka("stop", "-1").returncode, 2)
+
+    def test_per_gpu_start_status_stop_isolation(self):
+        """#889 P0：ka.sh 支持逐卡启停、status 映射、按卡隔离 PID 文件与局部停卡不影响其余闲卡。"""
+        # 一次性批量拉起 4 张卡（支持空格与逗号混合参数）
+        r = self.ka("start", "0", "1,2", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.ka("status")
+        self.assertEqual(st.returncode, 0)
+        by_gpu = {}
+        for ln in st.stdout.splitlines():
+            gi, pg = ln.split()
+            by_gpu[int(gi)] = int(pg)
+        self.assertEqual(set(by_gpu), {0, 1, 2, 3})
+        self.assertEqual(len(set(by_gpu.values())), 4)
+        # 每张卡的保活进程都带各自 CUDA_VISIBLE_DEVICES 与 LABMON_KA_GPU 环境变量
+        for gi, pg in by_gpu.items():
+            env_raw = Path(f"/proc/{pg}/environ").read_bytes().decode(errors="replace").split("\0")
+            self.assertIn(f"CUDA_VISIBLE_DEVICES={gi}", env_raw)
+            self.assertIn(f"LABMON_KA_GPU={gi}", env_raw)
+        # 按卡查询 running 精确返回对应进程组
+        self.assertEqual(self.ka("running", "1", "3").stdout.split(), sorted([str(by_gpu[1]), str(by_gpu[3])], key=int))
+        # 按卡隔离 PID 文件已写入
+        root = str(self.d / "root")
+        ck = subprocess.run(["bash", "-c", 'echo -n "$1" | cksum | cut -d" " -f1', "_", root],
+                            capture_output=True, text=True).stdout.strip()
+        pid_dir = Path(f"/tmp/agri-ka-{ck}")
+        for gi, pg in by_gpu.items():
+            self.assertEqual((pid_dir / f"gpu-{gi}.pid").read_text().strip().split()[0], str(pg))
+        # 幂等：重复 start 0 1 不重起原进程
+        self.assertEqual(self.ka("start", "0", "1").returncode, 0)
+        st2 = dict(ln.split() for ln in self.ka("status").stdout.splitlines())
+        self.assertEqual({int(k): int(v) for k, v in st2.items()}, by_gpu)
+        # 局部停卡 0 1：卡 0/1 退出，卡 2/3 进程纹丝不动
+        self.assertEqual(self.ka("stop", "0", "1").returncode, 0)
+        self.assertTrue(self.gone(by_gpu[0]))
+        self.assertTrue(self.gone(by_gpu[1]))
+        self.assertFalse(self.gone(by_gpu[2], 0.3))
+        self.assertFalse(self.gone(by_gpu[3], 0.3))
+        st3 = dict(ln.split() for ln in self.ka("status").stdout.splitlines())
+        self.assertEqual({int(k): int(v) for k, v in st3.items()}, {2: by_gpu[2], 3: by_gpu[3]})
+        self.assertEqual(self.ka("running", "0").returncode, 1)
+        self.assertEqual(self.ka("running", "2").stdout.split(), [str(by_gpu[2])])
+        ev = (self.d / "root" / "keepalive" / "events.log").read_text()
+        self.assertIn(f"RESTORED 进程组 {by_gpu[2]}", ev)
+        self.assertIn("；卡 2；调用者 test", ev)
+        pg01 = " ".join(str(x) for x in sorted([by_gpu[0], by_gpu[1]]))
+        self.assertIn(f"STOPPED 进程组 {pg01}；卡 0,1；调用者 test", ev)
+        # 补启卡 1：仅拉起卡 1，卡 2/3 保持原 PID
+        self.assertEqual(self.ka("start", "1").returncode, 0)
+        st4 = {int(k): int(v) for k, v in (ln.split() for ln in self.ka("status").stdout.splitlines())}
+        self.assertEqual(set(st4), {1, 2, 3})
+        self.assertEqual(st4[2], by_gpu[2])
+        self.assertEqual(st4[3], by_gpu[3])
+        # 无参 stop 全部停止
+        self.assertEqual(self.ka("stop").returncode, 0)
+        self.assertEqual(self.ka("status").returncode, 1)
+        self.assertEqual(self.ka("running").returncode, 1)
+
+    def test_unscoped_legacy_keepalive_reported_and_stopped(self):
+        """未设 CUDA_VISIBLE_DEVICES 的旧保活进程在 status 记为 '*'，可被 stop 0 或无参 stop 安全停掉。"""
+        p = self.launch([sys.executable, str(self.d / "kad" / "train_keep_alive.py")], self.d / "kad")
+        st = self.ka("status")
+        self.assertEqual(st.returncode, 0)
+        self.assertEqual(st.stdout.strip(), f"* {p.pid}")
+        self.assertEqual(self.ka("stop", "1").returncode, 0)       # 停卡 1 不误杀归属未限/卡 0 的旧进程
+        self.assertFalse(self.gone(p.pid, 0.3))
+        self.assertEqual(self.ka("stop", "0").returncode, 0)       # 停卡 0 可停掉未限卡旧保活
+        self.assertTrue(self.gone(p.pid))
+        self.assertEqual(self.ka("status").returncode, 1)
 
 
 if __name__ == "__main__":

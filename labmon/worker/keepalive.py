@@ -129,9 +129,25 @@ def wd_text(ws):
     return "、".join("PID %d（%s：%s）" % (w["pid"], w["cmd"] if len(w["cmd"]) <= 80 else w["cmd"][:77] + "…", w["why"]) for w in ws)
 
 
+def ka_card_stuck(stuck, card_idx=None):
+    """某张物理卡上的保活是否处于“worker 停不了（keepalive.stuck）”态（唯一实现，#889）：
+    Worker.snapshot、fit.fit_snapshot、forecast.room_run_snap、Worker.assign_pool_holds 与 ka_lines 共用。
+    - stuck 为空返回 False；
+    - stuck 带非空 gpus 列表（多卡逐卡口径）时，仅当 card_idx 命中或 card_idx 未知（None）返回 True；
+    - stuck 不带 gpus（单卡或旧版 status.json）时保守返回 True。"""
+    if not isinstance(stuck, dict) or not stuck:
+        return False
+    if card_idx is None:
+        return True
+    gs = stuck.get("gpus")
+    if isinstance(gs, (list, tuple, set)) and gs:
+        return card_idx in gs
+    return True
+
+
 def ka_lines(st):
-    """status.json 里这台的 GPU 保活说成几句（#61；`labmon worker status` 与看板的 `labmon status` 共用）：在跑的（几点起、
-    nvidia-smi 里的 PID 与卡、占多少显存；要卡时 worker 停不了它的照实写，keepalive.stuck）、停着的（worker 为要卡的任务停的）、没在跑又不拉起的原因、借来的主机上 ka.sh 停不了的、
+    """status.json 里这台的 GPU 保活说成几句（#61、#889；`labmon worker status` 与看板的 `labmon status` 共用）：在跑的（几点起、
+    nvidia-smi 里的 PID 与卡、占多少显存；要卡时 worker 停不了它的照实写，keepalive.stuck，多卡标明具体卡号）、停着的（worker 为要卡的任务停的；多卡部分卡已停在在跑行末注明）、没在跑又不拉起的原因、借来的主机上 ka.sh 停不了的、
     近 1 小时被拉起几次。归属取状态里 gpu_procs 的 owner 与 ka（sample 经 gpu_owners、ka_owned 认的），这里不另判；PID 写宿主机的（nvidia-smi 列的那个）。"""
     idx = {g["uuid"]: g["i"] for g in (st.get("info") or {}).get("gpus") or [] if "uuid" in g}
     ka = st.get("keepalive") or {}
@@ -148,9 +164,24 @@ def ka_lines(st):
     if mine:
         t0 = min((g["t0"] for g in mine if g.get("t0")), default=None)
         stuck = ka.get("stuck")              # worker 要卡时停不了它（Worker.ka_note，#102）：不说“自动停”
-        out.append("GPU 保活：在跑%s：%s%s" % ("（%s 起）" % _C.now_str(t0)[5:16] if t0 else "", procs(mine),
-                                         "；worker 要卡时停它没停成（%s，%s 起 %d 次），和任务同卡分算力、占着显存" % (stuck["why"], _C.now_str(stuck["t0"])[5:16], stuck["n"])
-                                         if stuck else "；有任务要卡时 worker 自动停" if ka.get("ctl") else "；这台没配 ka.sh，worker 不停它" if ka.get("ctl") is False else ""))
+        stuck_gs = stuck.get("gpus") if isinstance(stuck, dict) and stuck.get("gpus") else None
+        if stuck:
+            prefix = "；卡 %s 上 worker 要卡时停它没停成" % ",".join(str(i) for i in stuck_gs) if stuck_gs else "；worker 要卡时停它没停成"
+            tail = "%s（%s，%s 起 %d 次），和任务同卡分算力、占着显存" % (prefix, stuck["why"], _C.now_str(stuck["t0"])[5:16], stuck["n"])
+        elif ka.get("ctl"):
+            tail = "；有任务要卡时 worker 自动停"
+        elif ka.get("ctl") is False:
+            tail = "；这台没配 ka.sh，worker 不停它"
+        else:
+            tail = ""
+        # 多卡部分卡在保活、其余卡因有任务已停保活时注明已停卡号（单卡或不带 ka_stop_gpus 时原文不变）
+        stop_map = st.get("ka_stop_gpus")
+        if isinstance(stop_map, dict) and stop_map:
+            mine_cards = {idx.get(g.get("uuid")) for g in mine if g.get("uuid") in idx}
+            stopped_only = sorted(int(k) for k in stop_map if str(k).isdigit() and int(k) not in mine_cards)
+            if stopped_only:
+                tail += "；卡 %s 有任务已停保活" % ",".join(str(i) for i in stopped_only)
+        out.append("GPU 保活：在跑%s：%s%s" % ("（%s 起）" % _C.now_str(t0)[5:16] if t0 else "", procs(mine), tail))
     elif st.get("ka_stop") is not None:
         out.append("GPU 保活：停着（%s有任务要卡；卡空下来后 worker 再拉起）" % ("worker %s 停的，" % _C.now_str(st["ka_stop"])[5:16] if st["ka_stop"] else ""))
     elif ka.get("why"):
@@ -361,132 +392,582 @@ def guest_cpu_hi(cpu_keep):
 
 class KeepaliveMixin:
 
-    # ---- 保活 ----
-    def ka(self, action):
-        """跑 ka.sh 的一个动作，返回 CompletedProcess（stdout 是文字：running 打印保活的进程组）。stop 另收下标准错误（停不下来时
-        写进原因，ka_note，#102）；别的动作不收：start 起的保活进程会继承管道，run 就等不到头。"""
+    # ---- 保活（逐卡统一口径：1 卡与 N 卡走同一套卡集合逻辑，闲哪张保哪张，#889）----
+    def ka_cards(self):
+        """当前主机可见的物理 GPU 序号有序列表；尚未采样到卡时回退重启前卡列表（_ka_prev_cards）或 [0]。"""
+        gs = sorted({int(g["i"]) for g in (self.info.get("gpus") or []) if isinstance(g, dict) and g.get("i") is not None})
+        if gs:
+            return gs
+        prev = getattr(self, "_ka_prev_cards", None)
+        return list(prev) if prev else [0]
+
+    def _ka_uuid_map(self):
+        return {g["uuid"]: int(g["i"]) for g in (self.info.get("gpus") or []) if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+
+    def _ka_idx_to_uuid(self):
+        return {int(g["i"]): g["uuid"] for g in (self.info.get("gpus") or []) if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+
+    @property
+    def ka_off(self):
+        return bool(self.ka_stop_by)
+
+    @ka_off.setter
+    def ka_off(self, val):
+        if val:
+            if not self.ka_stop_by:
+                t = self._ka_stop_t
+                self.ka_stop_by = {i: t for i in self.ka_cards()}
+        else:
+            self.ka_stop_by = {}
+
+    @property
+    def ka_stop_t(self):
+        return max(self.ka_stop_by.values()) if self.ka_stop_by else self._ka_stop_t
+
+    @ka_stop_t.setter
+    def ka_stop_t(self, val):
+        t = float(val or 0.0)
+        self._ka_stop_t = t
+        if self.ka_stop_by:
+            for k in list(self.ka_stop_by):
+                self.ka_stop_by[k] = t
+
+    @property
+    def ka_idle(self):
+        return max(self.ka_idle_by.values(), default=0)
+
+    @ka_idle.setter
+    def ka_idle(self, val):
+        v = int(val or 0)
+        if v <= 0:
+            self.ka_idle_by = {}
+        else:
+            self.ka_idle_by = {i: v for i in self.ka_cards()}
+
+    @property
+    def ka_fail(self):
+        if not self.ka_fails:
+            return None
+        if len(self.ka_fails) == 1:
+            return next(iter(self.ka_fails.values()))
+        vals = list(self.ka_fails.values())
+        return {"t0": min(f["t0"] for f in vals), "n": max(f["n"] for f in vals),
+                "why": vals[0]["why"], "said": any(f.get("said") for f in vals)}
+
+    @ka_fail.setter
+    def ka_fail(self, val):
+        if val is None:
+            self.ka_fails = {}
+        elif isinstance(val, dict):
+            gs = val.get("gpus")
+            if isinstance(gs, (list, tuple)) and gs:
+                base = {k: v for k, v in val.items() if k != "gpus"}
+                self.ka_fails = {int(i): dict(base) for i in gs if isinstance(i, int) or str(i).isdigit()}
+            else:
+                self.ka_fails = {self.ka_cards()[0]: val}
+
+    @property
+    def ka_mine(self):
+        if not self.ka_mine_by:
+            return None
+        first_k = min(self.ka_mine_by)
+        m = self.ka_mine_by[first_k]
+        base = {"g": m["g"], "born": m["born"], "t": m["t"]}
+        if len(self.ka_cards()) <= 1 and len(self.ka_mine_by) == 1:
+            return base
+        return dict(base, by_gpu={str(k): {"g": v["g"], "born": v["born"], "t": v["t"]} for k, v in sorted(self.ka_mine_by.items())})
+
+    @ka_mine.setter
+    def ka_mine(self, val):
+        if not val or not isinstance(val, dict):
+            self.ka_mine_by = {}
+            return
+        bg = val.get("by_gpu")
+        if isinstance(bg, dict) and bg:
+            out = {}
+            for k, v in bg.items():
+                if str(k).isdigit() and isinstance(v, dict) and {"g", "born"} <= set(v):
+                    out[int(k)] = {"g": int(v["g"]), "born": v["born"], "t": v.get("t")}
+            self.ka_mine_by = out
+        elif {"g", "born"} <= set(val):
+            self.ka_mine_by = {self.ka_cards()[0]: {"g": int(val["g"]), "born": val["born"], "t": val.get("t")}}
+        else:
+            self.ka_mine_by = {}
+
+    def ka_mine_pgids(self):
+        """全部由 worker 自己拉起、此刻仍记在册的保活进程组 ID 集合（send_signal / _pgrp_alive 保护全卡保活）。"""
+        return {int(v["g"]) for v in self.ka_mine_by.values() if isinstance(v, dict) and v.get("g")}
+
+    def ka(self, action, gpus=None):
+        """跑 ka.sh 的一个动作（可选传物理卡索引列表 gpus），返回 CompletedProcess（stdout 是文字：status 打印 `<gpu> <pgid>`，
+        running 打印保活的进程组）。stop 另收下标准错误（停不下来时写进原因，ka_note，#102）；别的动作不收：start 起的保活进程会继承管道，run 就等不到头。"""
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}   # 保活用 py38，不能继承项目的补装包
         env["KA_CALLER"] = "labmon-worker:" + self.host
         env["KA_ENV"] = _C.KA_ENV
-        return subprocess.run(["bash", _C.KA_SH, action], env=env,
+        cmd = ["bash", _C.KA_SH, action]
+        if gpus is not None:
+            cmd += [str(int(i)) for i in sorted({int(x) for x in gpus})]
+        return subprocess.run(cmd, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE if action == "stop" else subprocess.DEVNULL, text=True)
 
-    def ka_stop(self):
-        """ka.sh stop：停了返回 None，没停成返回原因（退出码与它的报错末行）。"""
-        r = self.ka("stop")
+    def ka_stop(self, gpus=None):
+        """ka.sh stop [gpu...]：停了返回 None，没停成返回原因（退出码与它的报错末行）。"""
+        r = self.ka("stop", gpus=gpus)
         tail = ((r.stderr or "").strip().splitlines() or [""])[-1][:200]
         return None if r.returncode == 0 else "ka.sh stop 退出码 %d%s" % (r.returncode, "：" + tail if tail else "")
 
-    def ka_note(self, why):
-        """停保活的结果（keepalive 调，#102）：why 为 None 是停下了或保活已不在，否则是没停成的原因。连着没停成满 KA_STUCK_S、
-        至少两次算停不了：记一条 ka_stuck 事件（哪个保活、占多少、要谁处理），状态的 keepalive.stuck 给 ka_lines、看板告警、fit 与推演
-        照实说、照它一直占着算。worker 照旧每轮再停；任务之间的空档不清（同一段只记一次），停下了、保活没了才清，只写 worker.log。"""
-        f, now = self.ka_fail, _C.time.time()
-        if why is None:
-            if f:
-                self.wlog("GPU 保活停下了（之前从 %s 起 %d 次没停成）" % (_C.now_str(f["t0"])[5:16], f["n"]))
-            self.ka_fail = None
+    def ka_note(self, why, gpus=None):
+        """逐卡记录停保活结果（keepalive / ka_stop_for_launch 调，#102、#889）：why 为 None 是指定卡已停下或保活不在，否则是没停成的原因。
+        单卡或某张卡连着没停成满 KA_STUCK_S、至少两次算停不了：记一条 ka_stuck 事件（哪个保活、占多少、要谁处理），状态的 keepalive.stuck
+        给 ka_lines、看板告警、fit 与推演照实说、仅对卡住的卡照它一直占着算。worker 照旧每轮再停；任务之间的空档不清（同一段只记一次），停下了、保活没了才清。"""
+        target = sorted(self.ka_cards()) if gpus is None else sorted({int(i) for i in gpus})
+        if not target:
             return
-        if not f or f["why"] != why:
-            self.wlog("停 GPU 保活没停成：%s" % why)
-        f = self.ka_fail = dict(f or {"t0": now, "n": 0, "said": False}, why=why)
-        f["n"] += 1
-        if not f["said"] and f["n"] >= 2 and now - f["t0"] >= KA_STUCK_S:
-            f["said"] = True
-            ka = [g for g in self.gp if g["owner"] == "keepalive"]
-            idx = {g["uuid"]: g["i"] for g in self.info.get("gpus") or [] if "uuid" in g}
-            which = "、".join("PID %d，卡 %s 占 %.1f GiB" % (g["hpid"], idx.get(g["uuid"], "?"), g["mb"] / 1024) for g in ka) or "保活"
+        now = _C.time.time()
+        single_host = len(self.ka_cards()) <= 1
+        if why is None:
+            cleared = [(i, self.ka_fails.pop(i)) for i in target if i in self.ka_fails]
+            if cleared:
+                t0 = min(f["t0"] for _, f in cleared)
+                n = max(f["n"] for _, f in cleared)
+                cs = [i for i, _ in cleared]
+                tag = "" if single_host or len(cs) == len(self.ka_cards()) else "（卡 %s）" % ",".join(str(i) for i in cs)
+                self.wlog("GPU 保活%s停下了（之前从 %s 起 %d 次没停成）" % (tag, _C.now_str(t0)[5:16], n))
+            return
+        if any(i not in self.ka_fails or self.ka_fails[i]["why"] != why for i in target):
+            tag = "" if single_host or len(target) == len(self.ka_cards()) else "（卡 %s）" % ",".join(str(i) for i in target)
+            self.wlog("停 GPU 保活%s没停成：%s" % (tag, why))
+        newly = []
+        for i in target:
+            f = self.ka_fails.get(i)
+            if f is None:
+                f = self.ka_fails[i] = {"t0": now, "n": 0, "why": why, "said": False}
+            else:
+                f["why"] = why
+            f["n"] += 1
+            if not f["said"] and f["n"] >= 2 and now - f["t0"] >= KA_STUCK_S:
+                f["said"] = True
+                newly.append(i)
+        if newly:
+            t0 = min(self.ka_fails[i]["t0"] for i in newly)
+            n = max(self.ka_fails[i]["n"] for i in newly)
+            idx = self._ka_uuid_map()
+            ka_all = [g for g in self.gp if g["owner"] == "keepalive"]
+            ka_hit = [g for g in ka_all if idx.get(g.get("uuid")) in newly] or ka_all
+            which = "、".join("PID %d，卡 %s 占 %.1f GiB" % (g["hpid"], idx.get(g.get("uuid"), "?"), g["mb"] / 1024) for g in ka_hit) or "保活"
             self.event("ka_stuck", "要卡时停 GPU 保活没停成（%s，从 %s 起 %d 次）：保活（%s）和任务同卡分算力、占着显存，放卡与推演都照它一直占着算，"
-                       "worker 每轮再停；%s" % (why, _C.now_str(f["t0"])[5:16], f["n"], which,
+                       "worker 每轮再停；%s" % (why, _C.now_str(t0)[5:16], n, which,
                                              "请对方停掉它或查 ka.sh" if self.guest() else "请查 ka.sh"))
 
     def ka_stuck(self):
-        """worker 要卡时停不了的保活（ka_note 判的，记过事件的那段）：{t0, n, why}，没有为 None。状态的 keepalive.stuck。"""
-        f = self.ka_fail
-        return {k: f[k] for k in ("t0", "n", "why")} if f and f["said"] else None
+        """worker 要卡时停不了的保活（ka_note 判的，记过事件的那段）：单卡为 {t0, n, why}，多卡另带 gpus（卡号有序列表）；没有为 None。状态的 keepalive.stuck。"""
+        stuck = {i: f for i, f in sorted(self.ka_fails.items()) if f.get("said")}
+        if not stuck:
+            return None
+        vals = list(stuck.values())
+        whys = []
+        for f in vals:
+            if f["why"] not in whys:
+                whys.append(f["why"])
+        out = {"t0": min(f["t0"] for f in vals), "n": max(f["n"] for f in vals), "why": "；".join(whys)}
+        if len(self.ka_cards()) > 1:
+            out["gpus"] = sorted(stuck)
+        return out
+
+    def _ka_prune_mine(self, by):
+        """对照当前实测保活表 by 清理已消失或出生时钟对不上的 self.ka_mine_by 记录。"""
+        if not self.ka_mine_by:
+            return
+        if not by:
+            self.ka_mine_by = {}
+            return
+        live_all = {pg for d in by.values() for pg in d}
+        for idx, m in list(self.ka_mine_by.items()):
+            pg = m.get("g")
+            ok_card = (idx in by and pg in by[idx]) or ("*" in by and pg in by["*"]) or (pg in live_all and not any(isinstance(k, int) for k in by))
+            if not (ok_card and _C.pstart(pg) == m.get("born")):
+                self.ka_mine_by.pop(idx, None)
+
+    def ka_groups_by_gpu(self):
+        """按物理卡查询当前在跑的保活进程组：{gpu_idx | '*': {pgid: 组长启动时刻}}，无保活为 None。
+        优先调新版 ka.sh status；旧版 ka.sh / 测试桩不支持 status 时透明回退 ka.sh running（归入 '*'）。
+        测试打桩覆盖 ka_groups 时亦兼容透传。"""
+        if "ka_groups" in self.__dict__ or type(self).ka_groups is not KeepaliveMixin.ka_groups:
+            g = self.ka_groups()
+            if g is None:
+                return None
+            if isinstance(g, dict):
+                return {"*": g}
+            return {"*": {int(x): None for x in g}}
+        r = self.ka("status")
+        by = None
+        parsed = False
+        if r.returncode == 1 and not (r.stdout or "").strip():
+            by, parsed = None, True
+        elif r.returncode == 0 and (r.stdout or "").strip():
+            tmp = {}
+            for ln in r.stdout.splitlines():
+                ps = ln.split()
+                if len(ps) >= 2 and (ps[0].isdigit() or ps[0] == "*") and ps[1].isdigit():
+                    key = int(ps[0]) if ps[0].isdigit() else "*"
+                    pg = int(ps[1])
+                    tmp.setdefault(key, {})[pg] = _C.started_at(pg)
+            if tmp:
+                by, parsed = tmp, True
+        if not parsed:
+            r2 = self.ka("running")
+            if r2.returncode == 0:
+                gs = {int(g): _C.started_at(int(g)) for g in r2.stdout.split() if g.isdigit()}
+                by = {"*": gs}
+            else:
+                by = None
+        self._ka_prune_mine(by)
+        return by
+
+    @staticmethod
+    def _ka_on_cards(by, cards):
+        """从 ka_groups_by_gpu 结果中取出落在 cards 上的卡与进程组：(命中的卡集合, {pgid: t0}, 是否含未分卡 '*')。"""
+        if by is None:
+            return set(), {}, False
+        cset = set(cards)
+        hit = set()
+        groups = {}
+        has_unscoped = "*" in by
+        if has_unscoped:
+            hit |= cset
+            groups.update(by["*"])
+        for c in cset:
+            if c in by:
+                hit.add(c)
+                groups.update(by[c])
+        return hit, groups, has_unscoped
+
+    def _ka_drop_gp(self, cards):
+        """成功停掉 cards 上保活后，从本轮内存态 gp / gprocs 移除对应卡的 keepalive 项，防止同轮后续放行重复回收显存。"""
+        if not cards:
+            return
+        all_set = set(self.ka_cards())
+        if len(all_set) <= 1 or set(cards) >= all_set:
+            drop_u = None
+        else:
+            i2u = self._ka_idx_to_uuid()
+            drop_u = {i2u[c] for c in cards if c in i2u}
+            if not drop_u:
+                return
+        self.gp = [g for g in self.gp if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
+        self.gprocs = [g for g in self.gprocs if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
 
     def ka_groups(self):
-        """保活在跑时为 {进程组: 组长的启动时刻（epoch 秒，读不到为 None）}（ka.sh running 一行一个进程组；ka.sh 用 setsid 起保活，
-        组长就是保活进程），没在跑为 None。ka_caller 按它认 events.log 里哪条 RESTORED 是这台的。"""
-        r = self.ka("running")
-        groups = {int(g): _C.started_at(int(g)) for g in r.stdout.split() if g.isdigit()} if r.returncode == 0 else None
-        m = self.ka_mine
-        if m and not (groups and m["g"] in groups and _C.pstart(m["g"]) == m["born"]):
-            self.ka_mine = None               # 自己开的那个没了（停了、被别人 pkill 了、换了容器）：不再记着
-        return groups
+        """保活在跑时为 {进程组: 组长的启动时刻（epoch 秒，读不到为 None）}（兼容全部既有调用方），没在跑为 None。"""
+        by = self.ka_groups_by_gpu()
+        if by is None:
+            return None
+        out = {}
+        for d in by.values():
+            out.update(d)
+        return out
 
-    def ka_mark(self):
-        """ka.sh start 退出 0 之后：此刻只有一个保活进程组、events.log 里它的 RESTORED 是这台 worker 记的（ka_caller，调用者 labmon-worker:<主机>），
-        才记成自己开的（ka_mine：进程组与组长出生时钟）。退出 0 也可能是别人刚开了一个（start 见已在跑就不起），所以不凭退出码认。"""
-        groups = self.ka_groups()
-        if groups and len(groups) == 1 and self.ka_caller(groups) == "labmon-worker:" + self.host:
-            g = next(iter(groups))
-            born = _C.pstart(g)
-            if born is not None:
-                self.ka_mine = {"g": g, "born": born, "t": round(groups[g] or _C.time.time())}
+    def ka_mark(self, target_gpus=None):
+        """ka.sh start 退出 0 之后：按卡核对每张卡上此刻只有一个保活进程组、且 events.log 里它的 RESTORED 是这台 worker 记的
+        （ka_caller，调用者 labmon-worker:<主机>），才记成自己开的（ka_mine_by[gpu]：进程组与组长出生时钟）。
+        退出 0 也可能是别人刚开了一个（start 见已在跑就不起），所以不凭退出码认。"""
+        by = self.ka_groups_by_gpu()
+        if not by:
+            return
+        me = "labmon-worker:" + self.host
+        if list(by.keys()) == ["*"]:
+            gs = by["*"]
+            if len(gs) == 1 and self.ka_caller(gs) == me:
+                g = next(iter(gs))
+                born = _C.pstart(g)
+                if born is not None:
+                    idx = sorted(target_gpus)[0] if target_gpus else self.ka_cards()[0]
+                    self.ka_mine_by[idx] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time())}
+            return
+        check = sorted(target_gpus) if target_gpus is not None else sorted(k for k in by if isinstance(k, int))
+        for idx in check:
+            gs = by.get(idx)
+            if gs and len(gs) == 1 and self.ka_caller(gs, gpu=idx, since=self.ka_stop_by.get(idx, 0.0)) == me:
+                g = next(iter(gs))
+                born = _C.pstart(g)
+                if born is not None:
+                    self.ka_mine_by[idx] = {"g": g, "born": born, "t": round(gs[g] or _C.time.time())}
+
+    def ka_stop_for_launch(self, sel_cards, excl=None, gpus_buf=None, apps_buf=None):
+        """任务放行前精准停掉即将占用卡的 GPU 保活（#889）：
+        - 仅停本次选中的卡（excl == 'host' 时停全卡），绝不干扰其余闲卡正在运行的保活；
+        - 单卡或已在 gpu_state 中停净的卡直接短路、零额外 ka.sh 调用；
+        - 成功停下后同步清理内存态 self.gp / apps_buf 并刷新 gpus_buf 实测空闲；
+        - 若停保活失败且目标卡尚未进入 ka_stuck（快照里刚加回过保活显存），返回 (原因, False) 阻止本次放行防 OOM。"""
+        if not self.ka_reg:
+            return None
+        all_cards = self.ka_cards()
+        all_set = set(all_cards)
+        if excl == "host":
+            target = set(all_set)
+        else:
+            target = {int(c["i"]) for c in (sel_cards or ()) if isinstance(c, dict) and c.get("i") is not None} & all_set
+        if not target:
+            return None
+        u2i = self._ka_uuid_map()
+        has_live_gp = any(g.get("owner") == "keepalive" and (len(all_set) <= 1 or u2i.get(g.get("uuid")) in target) for g in self.gp)
+        if target <= set(self.ka_stop_by) and not has_live_gp:
+            return None
+        pidf = os.path.join(self.ka_reg, "pid")
+        if _C.read(pidf) != str(os.getpid()):
+            os.makedirs(self.ka_reg, exist_ok=True)
+            _C.write(pidf, str(os.getpid()))
+        by = self.ka_groups_by_gpu()
+        hit_cards, _, has_unscoped = self._ka_on_cards(by, target)
+        now = _C.time.time()
+        single_host = len(all_set) <= 1
+        if hit_cards:
+            stop_arg = None if (single_host or has_unscoped or hit_cards == all_set) else sorted(hit_cards)
+            why = self.ka_stop(stop_arg)
+            self._ka_stop_t = now
+            if why is None:
+                if single_host or hit_cards == all_set:
+                    self.wlog("停 GPU 保活")
+                else:
+                    self.wlog("放行前停 GPU 保活（卡 %s）" % ",".join(str(i) for i in sorted(hit_cards)))
+                for c in target:
+                    self.ka_stop_by[c] = now
+                    self.ka_idle_by[c] = 0
+                    self.ka_why_by.pop(c, None)
+                self.ka_note(None, gpus=sorted(hit_cards))
+                self._ka_drop_gp(hit_cards)
+                if apps_buf is not None:
+                    i2u = self._ka_idx_to_uuid()
+                    drop_u = None if (single_host or hit_cards == all_set) else {i2u[c] for c in hit_cards if c in i2u}
+                    apps_buf[:] = [g for g in apps_buf if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
+                if gpus_buf is not None:
+                    fresh_g = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
+                    if fresh_g:
+                        gpus_buf[:] = fresh_g
+            else:
+                for c in hit_cards:
+                    self.ka_stop_by.pop(c, None)
+                self.ka_note(why, gpus=sorted(hit_cards))
+                ks = self.ka_stuck()
+                if any(not ka_card_stuck(ks, c) for c in hit_cards):
+                    return ("放行前停卡 %s 保活失败（%s），下一轮重试" % (",".join(str(i) for i in sorted(hit_cards)), why), False)
+        else:
+            for c in target:
+                self.ka_stop_by.setdefault(c, self._ka_stop_t)
+                self.ka_idle_by[c] = 0
+                self.ka_why_by.pop(c, None)
+        return None
 
     def keepalive(self, need_gpu):
+        """逐卡保活状态机（#889）：1 卡与 N 卡统一走卡集合路径，闲哪张保哪张。
+        need_gpu 可为 bool（兼容单卡与旧调用）或需要停保活的物理卡号集合 set/list/tuple。"""
         if not self.ka_reg:
             return
+        all_cards = self.ka_cards()
+        all_set = set(all_cards)
+        if isinstance(need_gpu, (set, list, tuple)):
+            need_set = {int(i) for i in need_gpu} & all_set
+        elif need_gpu:
+            need_set = set(all_set)
+        else:
+            need_set = set()
+        idle_set = all_set - need_set
+        single_host = len(all_cards) <= 1
+        u2i = self._ka_uuid_map()
+        i2u = self._ka_idx_to_uuid()
+        now = _C.time.time()
+
         pidf = os.path.join(self.ka_reg, "pid")
-        if need_gpu:
+        if need_set:
             if _C.read(pidf) != str(os.getpid()):
                 os.makedirs(self.ka_reg, exist_ok=True)
                 _C.write(pidf, str(os.getpid()))
-            groups = self.ka_groups()
-            if groups is not None:           # 别的队列退出时会无条件 ka.sh start，看门狗也会拉起它：这里每轮都看
-                if self.ka_off and self.ka_restarted(groups):
-                    self.ka_idle, self.ka_why = 0, None
-                    return                   # 看门狗正持着平时不持的锁：这一轮不停保活（停了它会再拉一次、又持锁），下一轮再看
-                why = self.ka_stop()
+        else:
+            if os.path.exists(pidf):
+                os.remove(pidf)
+
+        # 不再需要停保活的卡退出 ka_stop_by；需要停保活的卡清零空闲计数
+        for c in idle_set:
+            self.ka_stop_by.pop(c, None)
+        if not self.ka_stop_by:
+            self.ka_wait = None
+        for c in need_set:
+            self.ka_idle_by[c] = 0
+            self.ka_why_by.pop(c, None)
+
+        by = None
+        by_loaded = False
+
+        # 1. 有任务/已锁卡需求（need_set）：每轮必查，被外部拉起立刻停并按需触发看门狗冻结
+        if need_set:
+            by = self.ka_groups_by_gpu()
+            by_loaded = True
+            hit_cards, hit_groups, has_unscoped = self._ka_on_cards(by, need_set)
+            if hit_cards:
+                restarted = sorted(c for c in hit_cards if c in self.ka_stop_by)
+                if restarted:
+                    if has_unscoped:
+                        r_groups = hit_groups
+                    else:
+                        r_groups = {}
+                        for c in restarted:
+                            r_groups.update(by.get(c) or {})
+                    if self.ka_restarted(r_groups, cards=restarted):
+                        self.ka_why = None
+                        return               # 看门狗正持着平时不持的锁：这一轮不停保活，下一轮再看
+                stop_arg = None if (single_host or has_unscoped or hit_cards == all_set) else sorted(hit_cards)
+                why = self.ka_stop(stop_arg)
+                self._ka_stop_t = now
                 if why is None:
-                    self.wlog("停 GPU 保活")
-                self.ka_off, self.ka_stop_t = why is None, _C.time.time()
-                self.ka_note(why)
-            else:
-                if self.ka_off and self.ka_wait:
+                    if single_host or hit_cards == all_set:
+                        self.wlog("停 GPU 保活")
+                    else:
+                        self.wlog("停 GPU 保活（卡 %s）" % ",".join(str(i) for i in sorted(hit_cards)))
+                    for c in hit_cards:
+                        self.ka_stop_by[c] = now
+                    self._ka_drop_gp(hit_cards)
+                    if stop_arg is None:
+                        by = None
+                    elif by is not None:
+                        for c in hit_cards:
+                            by.pop(c, None)
+                        if not by:
+                            by = None
+                else:
+                    for c in hit_cards:
+                        self.ka_stop_by.pop(c, None)
+                self.ka_note(why, gpus=sorted(hit_cards))
+            quiet_need = sorted(need_set - hit_cards)
+            if quiet_need:
+                if not hit_cards and self.ka_wait and any(c in self.ka_stop_by for c in quiet_need):
                     self.ka_gone()
-                self.ka_off = True
-                # ka.sh 说没在跑、GPU 上却有它管的保活（ka_owned）：同样停不了。刚停下的那一分钟里 nvidia-smi 可能还列着正在退出的，不算
-                mine = ["PID %d" % g["hpid"] for g in self.gp if g["owner"] == "keepalive"] if _C.time.time() - self.ka_stop_t > 60 else []
-                self.ka_note("ka.sh running 说没在跑，GPU 上却有它管的保活（%s）" % "、".join(mine) if mine else None)
-            self.ka_idle, self.ka_why = 0, None
+                for c in quiet_need:
+                    self.ka_stop_by.setdefault(c, self._ka_stop_t)
+                    stop_t_c = self.ka_stop_by.get(c, 0.0)
+                    uu = i2u.get(c)
+                    # ka.sh 说没在跑、GPU 上却有它管的保活（ka_owned）：同样停不了。刚停下的那一分钟里 nvidia-smi 可能还列着正在退出的，不算
+                    if now - stop_t_c > 60:
+                        mine_c = ["PID %d" % g["hpid"] for g in self.gp
+                                  if g["owner"] == "keepalive" and (single_host or not uu or g.get("uuid") == uu)]
+                    else:
+                        mine_c = []
+                    self.ka_note("ka.sh running 说没在跑，GPU 上却有它管的保活（%s）" % "、".join(mine_c) if mine_c else None, gpus=[c])
+
+        if not idle_set:
+            self.ka_why = None
             return
-        self.ka_off, self.ka_wait = False, None
-        if os.path.exists(pidf):
-            os.remove(pidf)
-        if _C.time.time() - self.ka_checked < _C.KA_CHECK_S:
+
+        # 2. 空闲卡（idle_set）：按 KA_CHECK_S 节流检查让路与逐卡拉起（闲哪张保哪张）
+        if now - self.ka_checked < _C.KA_CHECK_S:
             return
-        self.ka_checked = _C.time.time()
-        if self.ka_groups() is not None:
-            busy = [_C.gp_label(g) for g in self.gp if g["owner"] != "keepalive"]
-            busy += [v["why"] for v in (self.other.get("unacct") or {}).values() if v.get("busy")]
-            if busy:                          # 有了别的 GPU 进程（借来的主机上多半是对方回来用，或 WSL2 宿主机占卡）：保活让路，同保活守护；空下来再按下面的规则开
-                why = self.ka_stop()
-                self.wlog("GPU 上有了 %s，停保活让路" % "、".join(busy) + ("" if why is None else "，没停成（%s）" % why))
-                self.ka_note(why)
-            self.ka_idle, self.ka_why = 0, None
-            return
-        if self.ka_fail and not any(g["owner"] == "keepalive" for g in self.gp):
-            self.ka_note(None)                # 停不了的保活空闲时没了（有人停了）：清掉，免得一直误报、下一段失败沿用旧的起点（#102）
-        others = self.ka_others()
-        apps = _M.gpu_apps()
-        ext_busy = [v["why"] for v in (self.other.get("unacct") or {}).values() if v.get("busy")]
-        why = ("别的队列登记在跑（%s）" % ", ".join(others) if others else
-               "还有进程在用 GPU（PID %s）" % ", ".join(apps) if apps else
-               "、".join(ext_busy) if ext_busy else None)
-        if why:
-            if why != self.ka_why:
-                self.wlog("没有任务要卡，但%s，不拉起保活" % why)
-            self.ka_idle, self.ka_why = 0, why
-            return
-        self.ka_idle += 1                     # 连续两次都空才拉起，避开别的队列两个任务之间的空档
-        if self.ka_idle >= 2:
-            rc = self.ka("start").returncode
-            self.wlog("拉起 GPU 保活" + ("" if rc == 0 else "失败（退出码 %d）" % rc))
-            if rc == 0:
-                self.ka_mark()
-            self.ka_idle, self.ka_why = 0, None
+        self.ka_checked = now
+        if not by_loaded:
+            by = self.ka_groups_by_gpu()
+
+        idle_running, _, idle_unscoped = self._ka_on_cards(by, idle_set)
+        unacct = self.other.get("unacct") or {}
+        yield_cards = {}
+        for c in sorted(idle_running):
+            uu = i2u.get(c)
+            busy_c = [_C.gp_label(g) for g in self.gp
+                      if g["owner"] != "keepalive" and (single_host or not uu or not g.get("uuid") or g.get("uuid") == uu)]
+            if uu and (unacct.get(uu) or {}).get("busy"):
+                busy_c.append(unacct[uu]["why"])
+            elif single_host and not uu:
+                busy_c += [v["why"] for v in unacct.values() if v.get("busy")]
+            if busy_c:
+                yield_cards[c] = busy_c
+        if yield_cards:
+            yc = sorted(yield_cards)
+            stop_arg = None if (single_host or idle_unscoped or set(yc) == all_set) else yc
+            why = self.ka_stop(stop_arg)
+            if single_host:
+                who_s = "、".join(yield_cards[yc[0]])
+                self.wlog("GPU 上有了 %s，停保活让路" % who_s + ("" if why is None else "，没停成（%s）" % why))
+            else:
+                who_s = "；".join("卡 %d：%s" % (c, "、".join(yield_cards[c])) for c in yc)
+                self.wlog("GPU 上有了 %s，停对应卡保活让路" % who_s + ("" if why is None else "，没停成（%s）" % why))
+            self.ka_note(why, gpus=yc)
+            if why is None:
+                self._ka_stop_t = now
+                self._ka_drop_gp(yc)
+                idle_running -= set(yc)
+            for c in yc:
+                self.ka_idle_by[c] = 0
+                self.ka_why_by.pop(c, None)
+
+        # 仍在正常保活中的闲卡：清零空闲待启计数与阻塞原因
+        for c in idle_running - set(yield_cards):
+            self.ka_idle_by[c] = 0
+            self.ka_why_by.pop(c, None)
+
+        # 停不了的保活在空闲卡上消失了（有人停了）：清掉，免得一直误报、下一段失败沿用旧起点（#102）
+        for c in sorted(idle_set):
+            if c in self.ka_fails:
+                uu = i2u.get(c)
+                if not any(g["owner"] == "keepalive" and (single_host or not uu or g.get("uuid") == uu) for g in self.gp):
+                    self.ka_note(None, gpus=[c])
+
+        # 还没在跑保活的闲卡：逐卡检查是否有别的队列/进程/外部占卡，连续两轮空则一次性批量拉起
+        need_start = sorted(idle_set - idle_running - set(yield_cards))
+        if need_start:
+            others = self.ka_others()
+            patched_apps = _M.gpu_apps() if _M.gpu_apps is not _M._ORIG_GPU_APPS else None
+            live_procs, procs_ok = ([], True) if patched_apps is not None else _M.gpu_procs(with_ok=True)
+            pids_by_card = {}
+            for hp, _, uu in live_procs:
+                ci = u2i.get(uu) if uu else None
+                pids_by_card.setdefault(ci, []).append(str(hp))
+            ready = []
+            for c in need_start:
+                uu = i2u.get(c)
+                if patched_apps is not None:
+                    apps_c = list(patched_apps)
+                else:
+                    apps_c = sorted(set(pids_by_card.get(c, []) + pids_by_card.get(None, [])))
+                ext_c = []
+                if uu and (unacct.get(uu) or {}).get("busy"):
+                    ext_c.append(unacct[uu]["why"])
+                elif single_host and not uu:
+                    ext_c = [v["why"] for v in unacct.values() if v.get("busy")]
+                why_c = ("别的队列登记在跑（%s）" % ", ".join(others) if others else
+                         "还有进程在用 GPU（PID %s）" % ", ".join(apps_c) if apps_c else
+                         "、".join(ext_c) if ext_c else
+                         "查不到 GPU 进程状态" if not procs_ok else None)
+                if why_c:
+                    if self.ka_why_by.get(c) != why_c:
+                        if single_host:
+                            self.wlog("没有任务要卡，但%s，不拉起保活" % why_c)
+                        else:
+                            self.wlog("卡 %d 没有任务要卡，但%s，不拉起保活" % (c, why_c))
+                    self.ka_idle_by[c] = 0
+                    self.ka_why_by[c] = why_c
+                else:
+                    self.ka_why_by.pop(c, None)
+                    self.ka_idle_by[c] = self.ka_idle_by.get(c, 0) + 1
+                    if self.ka_idle_by[c] >= 2:
+                        ready.append(c)
+            if ready:
+                start_arg = None if (single_host and ready == [0]) else ready
+                rc = self.ka("start", start_arg).returncode
+                if single_host:
+                    self.wlog("拉起 GPU 保活" + ("" if rc == 0 else "失败（退出码 %d）" % rc))
+                else:
+                    self.wlog("拉起 GPU 保活（卡 %s）" % ",".join(str(i) for i in ready) + ("" if rc == 0 else "失败（退出码 %d）" % rc))
+                if rc == 0:
+                    self.ka_mark(ready)
+                for c in ready:
+                    self.ka_idle_by[c] = 0
+                    self.ka_why_by.pop(c, None)
+
+        if self.ka_why_by:
+            uniq = list(dict.fromkeys(self.ka_why_by.values()))
+            if single_host or (len(uniq) == 1 and set(self.ka_why_by) >= idle_set):
+                self.ka_why = uniq[0]
+            else:
+                self.ka_why = "；".join("卡 %d：%s" % (c, w) for c, w in sorted(self.ka_why_by.items()))
+        else:
+            self.ka_why = None
 
     def ka_others(self):
         """别的登记着在跑的队列（旧 gpu_queue.sh 等，退出时会无条件 ka.sh start）。"""
@@ -498,11 +979,11 @@ class KeepaliveMixin:
         skip = self.mine | {os.getpid()} | {g["pid"] for g in self.gp if g["pid"] and g["owner"] != "keepalive"}
         return watchdogs(self.procs or _M.scan_procs(), skip)
 
-    def ka_caller(self, groups):
+    def ka_caller(self, groups, gpu=None, since=None):
         """这台此刻在跑的保活（groups：ka_groups 给的 {进程组: 组长的启动时刻}）是谁经 ka.sh 拉起的：events.log 里 ka.sh 记的 RESTORED 的调用者
         （没写 KA_CALLER 的是 ?）；不是经 ka.sh 拉起的为 None。events.log 在共享盘上、各容器的 ka.sh 都写这一份、行里不带主机（#123），
         所以只认这三条都对得上的：进程组是 groups 里的；时刻（带时区）不早于上次停保活；组长的启动时刻读得到时，时刻落在它之后
-        KA_LOG_LAG 以内（ka.sh 起来后最多等 20 秒才记，不同容器的 PID 很小、常撞号）。有几条取最近的。"""
+        KA_LOG_LAG 以内（ka.sh 起来后最多等 20 秒才记，不同容器的 PID 很小、常撞号）。带卡号时亦核对卡号一致。有几条取最近的。"""
         try:
             with open(self.ka_ev, "rb") as f:
                 f.seek(0, 2)
@@ -510,20 +991,25 @@ class KeepaliveMixin:
                 lines = f.read().decode(errors="replace").splitlines()
         except (OSError, TypeError):
             return None
+        min_t = (self.ka_stop_by.get(gpu, self._ka_stop_t) if gpu is not None else self.ka_stop_t) if since is None else since
         for ln in reversed(lines):
             ts, _, rest = ln.partition(" ")
             m = re.match(r"RESTORED 进程组 (\d+)", rest)
             t = ka_log_time(ts) if m else None
-            if t is None or t < self.ka_stop_t - 1 or int(m.group(1)) not in groups:
+            if t is None or t < min_t - 1 or int(m.group(1)) not in groups:
                 continue
+            if gpu is not None:
+                mc = re.search(r"；卡 (\d+)；", rest)
+                if mc and int(mc.group(1)) != gpu:
+                    continue
             t0 = groups[int(m.group(1))]
             if t0 is None or t0 + KA_LOG_LAG[0] <= t <= t0 + KA_LOG_LAG[1]:
                 return rest.rpartition("调用者 ")[2].strip() or "?"
         return None
 
-    def ka_restarted(self, groups):
-        """要卡的这段里保活停过又被拉起来了（groups：此刻在跑的保活，ka_groups 给的）：找是谁（ka.sh 记的调用者、看门狗），记事件；借来的主机上这时才暂停确定的看门狗
-        （平时只列出来，见 watch）；在跑的独占任务的队列日志里记一笔（同卡上保活的那段也记在它用量记录的 with_gpu 里）。
+    def ka_restarted(self, groups, cards=None):
+        """要卡的这段里保活停过又被拉起来了（groups：此刻在跑的保活，ka_groups 给的；cards：受影响卡号列表，可选）：找是谁（ka.sh 记的调用者、看门狗），记事件；借来的主机上这时才暂停确定的看门狗
+        （平时只列出来，见 watch）；在跑的受影响卡独占任务的队列日志里记一笔（同卡上保活的那段也记在它用量记录的 with_gpu 里）。
         借来的主机上确定的看门狗正持着平时不持的文件锁（lock_busy）时这一轮不暂停、返回 True，keepalive 也不停保活：
         它多半正在拉起保活、持着对方 run/start 共用的锁，暂停了锁就一直占到还卡（#38）。等它放了再暂停，事件只记一次。"""
         if self.ka_others():
@@ -538,7 +1024,7 @@ class KeepaliveMixin:
                 text = "；".join("PID %d %s" % (w["pid"], "还没记过它平时持的锁" if x is None else "正持着 " + lock_text(x) if x else
                                                 "平时持的锁是保活刚被拉起时第一次记的，等它放下一把或满 %d 秒" % LOCK_WAIT_S) for w, x in busy)
                 if not self.ka_wait:
-                    self.ka_wait = {"t0": now, "said": False, "groups": groups}   # 推迟中保活自己没了（ka_gone）时按这份认调用者
+                    self.ka_wait = {"t0": now, "said": False, "groups": groups, "cards": list(cards) if cards else None}   # 推迟中保活自己没了（ka_gone）时按这份认调用者
                     self.wlog("GPU 保活被拉起，看门狗 %s：这一轮先不暂停、不停保活，下一轮再看" % text)
                 elif not self.ka_wait["said"] and now - self.ka_wait["t0"] >= LOCK_WAIT_S:
                     self.ka_wait["said"] = True
@@ -549,29 +1035,35 @@ class KeepaliveMixin:
                 waited = now - self.ka_wait["t0"]
         self.ka_wait = None
         frozen = freeze(self.p, sure, maybe) if self.guest() else []
-        caller = self.ka_caller(groups)
+        cgpu = cards[0] if cards and len(cards) == 1 else None
+        caller = self.ka_caller(groups, gpu=cgpu)
         self.ka_fought(now, "；".join(x for x in [
             "ka.sh 记的调用者 %s" % caller if caller else "不是经 ka.sh 拉起的",
             "暂停了看门狗 %s，还卡时恢复" % wd_text(frozen) if frozen else "看门狗多半是 %s" % wd_text(sure) if sure else "",
             "" if not frozen or waited is None else
             "推迟 %d 秒：%s 平时持的锁是保活刚被拉起时第一次记的，满 1 分钟没少，到点暂停" % (waited, "、".join("PID %d" % w["pid"] for w in due)) if due else
             "等它放了平时不持的锁才暂停（推迟 %d 秒）" % waited,
-            "可能有关：%s" % wd_text(maybe) if maybe else "", "没找到拉起它的进程" if not (sure or maybe) else ""] if x))
+            "可能有关：%s" % wd_text(maybe) if maybe else "", "没找到拉起它的进程" if not (sure or maybe) else ""] if x), cards=cards)
         return False
 
     def ka_gone(self):
         """推迟暂停看门狗（ka_wait）时保活自己没了（例如同卡显存不够、CUDA OOM）：推迟到此为止，这次被拉起照样记一次；看门狗没暂停。"""
-        now, caller = _C.time.time(), self.ka_caller(self.ka_wait["groups"])
+        cards = self.ka_wait.get("cards")
+        cgpu = cards[0] if cards and len(cards) == 1 else None
+        now, caller = _C.time.time(), self.ka_caller(self.ka_wait["groups"], gpu=cgpu)
         waited, self.ka_wait = now - self.ka_wait["t0"], None
         self.ka_fought(now, "；".join(x for x in ["ka.sh 记的调用者 %s" % caller if caller else "不是经 ka.sh 拉起的",
-                                                   "等看门狗放了平时不持的锁时（推迟 %d 秒）保活自己退了，看门狗没暂停" % waited] if x), "它自己退了")
+                                                   "等看门狗放了平时不持的锁时（推迟 %d 秒）保活自己退了，看门狗没暂停" % waited] if x), "它自己退了", cards=cards)
 
-    def ka_fought(self, now, who, how="已停"):
-        """保活被拉起这一次记下来：近 FIGHT_S 秒的次数、状态的 kafight、在跑的独占任务的队列日志、“保活被拉起”事件。how：保活后来怎样了。"""
+    def ka_fought(self, now, who, how="已停", cards=None):
+        """保活被拉起这一次记下来：近 FIGHT_S 秒的次数、状态的 kafight、受影响卡上在跑的独占任务的队列日志、“保活被拉起”事件。how：保活后来怎样了。"""
         self.ka_hits = [t for t in self.ka_hits if t > now - FIGHT_S] + [now]
         self.fight = {"t": round(now), "who": who}
+        hit_u = ({self._ka_idx_to_uuid().get(c) for c in cards} - {None}) if cards else None
         for j in self.running.values():
             if j.get("excl") and j.get("q"):
+                if hit_u and j.get("excl") != "host" and j.get("gpus") and not (set(j["gpus"]) & hit_u):
+                    continue
                 self.qlog(j["q"], "%s 运行中 GPU 保活被拉起过一次（%s），%s；这段的计时可能受了影响" % (j["name"], who, how))
         self.event("ka_fight", "GPU 保活在任务运行中被拉起（%d 小时内第 %d 次），%s；%s" % (FIGHT_S // 3600, len(self.ka_hits), how, who))
 
