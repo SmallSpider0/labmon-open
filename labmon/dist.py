@@ -1107,20 +1107,67 @@ def _is_binary_bytes(raw: bytes) -> bool:
     return b"\x00" in raw[:4096]
 
 
-def _clean_summary_line(line: str, limit: int) -> str | None:
+def _norm_summary_line(line: str) -> str | None:
+    """将单行规整为用于内容比对的完整规范化文本（不截断）；忽略空行、围栏、分隔线与表格对齐行。"""
     s = " ".join(line.split())
     if not s or s.startswith("```") or s in ("---", "***", "___") or _MD_TABLE_SEP_RE.fullmatch(s):
         return None
     s = _MD_LIST_BULLET_RE.sub("", s).strip()
-    if not s:
-        return None
-    if len(s) > limit:
-        return s[: max(1, limit - 1)].rstrip() + "…"
-    return s
+    return s or None
+
+
+def _first_diff_pos(a: str, b: str) -> int:
+    n = min(len(a), len(b))
+    for idx in range(n):
+        if a[idx] != b[idx]:
+            return idx
+    return n
+
+
+def _clip_summary_line(text: str, limit: int, *, focus_pos: int | None = None) -> str:
+    """仅在展示阶段按 limit 截断摘要行；若变化点 focus_pos 落在中后段/尾部，则保留前缀与围绕变化点的可读片段。"""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return text[:1]
+    if focus_pos is None:
+        return text[: limit - 1].rstrip() + "…"
+    pos = min(max(focus_pos, 0), len(text))
+    near_edge = min(20, max(4, limit // 4))
+    if pos < limit - near_edge:
+        return text[: limit - 1].rstrip() + "…"
+    if limit >= 30:
+        head = text[: min(24, limit // 5)].rstrip()
+        rem = limit - len(head) - 1
+        if rem >= 12:
+            if len(text) - pos <= rem:
+                start = max(len(head), len(text) - rem)
+                if start > len(head):
+                    tail = text[start:].lstrip()
+                    if len(head) + 1 + len(tail) <= limit:
+                        return f"{head}…{tail}"
+            else:
+                win = rem - 1
+                start = max(len(head), pos - min(16, win // 4))
+                mid = text[start : start + win].strip()
+                if mid and len(head) + 2 + len(mid) <= limit:
+                    return f"{head}…{mid}…"
+    body_max = limit - 1
+    if len(text) - pos <= body_max:
+        tail = text[len(text) - body_max :].lstrip()
+        return "…" + tail
+    if body_max < 2:
+        return text[: limit - 1].rstrip() + "…"
+    win = body_max - 1
+    start = max(1, pos - min(8, win // 3))
+    mid = text[start : start + win].strip()
+    return f"…{mid}…" if mid else text[: limit - 1].rstrip() + "…"
 
 
 def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tuple[str, str]]:
-    """提取单节/单文件的精简变动行：优先新增/修改后的新行 (+)，其后纯删除行 (-)。"""
+    """提取单节/单文件的精简变动行：先用未截断规范化内容比对，展示时再截断；优先新增/修改后的新行 (+)，其后纯删除行 (-)。"""
     old_raw = old_text.splitlines()
     new_raw = new_text.splitlines()
     adds: list[str] = []
@@ -1131,24 +1178,32 @@ def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tupl
             continue
         if tag == "insert":
             for ln in new_raw[j1:j2]:
-                if c := _clean_summary_line(ln, line_chars):
-                    adds.append(c)
+                if c := _norm_summary_line(ln):
+                    adds.append(_clip_summary_line(c, line_chars))
         elif tag == "replace":
-            old_clean = [c for ln in old_raw[i1:i2] if (c := _clean_summary_line(ln, line_chars))]
-            new_clean = [c for ln in new_raw[j1:j2] if (c := _clean_summary_line(ln, line_chars))]
-            if old_clean == new_clean:
+            old_norm = [c for ln in old_raw[i1:i2] if (c := _norm_summary_line(ln))]
+            new_norm = [c for ln in new_raw[j1:j2] if (c := _norm_summary_line(ln))]
+            if old_norm == new_norm:
                 continue
-            old_set, new_set = set(old_clean), set(new_clean)
-            added = [c for c in new_clean if c not in old_set]
-            removed = [c for c in old_clean if c not in new_set]
+            old_set, new_set = set(old_norm), set(new_norm)
+            added = [c for c in new_norm if c not in old_set]
+            removed = [c for c in old_norm if c not in new_set]
             if added:
-                adds.extend(added)
+                for idx, c in enumerate(added):
+                    focus = None
+                    if removed:
+                        ref = removed[idx] if len(added) == len(removed) else max(removed, key=lambda o: _first_diff_pos(o, c))
+                        pos = _first_diff_pos(ref, c)
+                        if pos > 0:
+                            focus = pos
+                    adds.append(_clip_summary_line(c, line_chars, focus_pos=focus))
             elif removed:
-                dels.extend(removed)
+                for c in removed:
+                    dels.append(_clip_summary_line(c, line_chars))
         elif tag == "delete":
             for ln in old_raw[i1:i2]:
-                if c := _clean_summary_line(ln, line_chars):
-                    dels.append(c)
+                if c := _norm_summary_line(ln):
+                    dels.append(_clip_summary_line(c, line_chars))
     return [("+", x) for x in adds] + [("-", x) for x in dels]
 
 
@@ -1160,7 +1215,7 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
     - 优先展示 SKILL.md，文件内优先展示标题含「红线」的变更节；
     - 受 max_lines 与 max_chars 双重上限约束防刷屏，超出时末尾附截断提示引导重读全文；
     - 任一目录不存在、无差异或读盘失败时优雅降级返回空列表，不抛错。"""
-    if old is None or new is None or max_lines <= 0 or max_chars <= 0:
+    if old is None or new is None or max_lines <= 0 or max_chars <= 0 or line_chars <= 0:
         return []
     try:
         if not (old.is_dir() and new.is_dir()):
@@ -1193,15 +1248,15 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
                 for k in sec_keys:
                     lbl = f"新增 {name}" if (k == "开头" and len(sy) == 1) else f"新增 {name}「{k}」"
                     for ln in sy[k].splitlines():
-                        if c := _clean_summary_line(ln, line_chars):
-                            added_items.append(f"[{lbl}] + {c}")
+                        if c := _norm_summary_line(ln):
+                            added_items.append(f"[{lbl}] + {_clip_summary_line(c, line_chars)}")
             else:
                 for ln in text.splitlines():
-                    if c := _clean_summary_line(ln, line_chars):
-                        added_items.append(f"[新增 {name}] + {c}")
+                    if c := _norm_summary_line(ln):
+                        added_items.append(f"[新增 {name}] + {_clip_summary_line(c, line_chars)}")
             if not added_items:
-                first = next((c for ln in text.splitlines() if (c := _clean_summary_line(ln, line_chars))), None)
-                added_items.append(f"[新增 {name}] + {first}" if first else f"[新增 {name}] + 新文件")
+                first = next((c for ln in text.splitlines() if (c := _norm_summary_line(ln))), None)
+                added_items.append(f"[新增 {name}] + {_clip_summary_line(first, line_chars)}" if first else f"[新增 {name}] + 新文件")
             candidates.extend(added_items)
             continue
 
@@ -1234,7 +1289,7 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
         for k in changed_keys:
             lbl = f"{name}「{k}」"
             if k not in sx:
-                sec_lines = [c for ln in sy[k].splitlines() if (c := _clean_summary_line(ln, line_chars))]
+                sec_lines = [_clip_summary_line(c, line_chars) for ln in sy[k].splitlines() if (c := _norm_summary_line(ln))]
                 if sec_lines:
                     file_items.extend(f"[{lbl}] + {c}" for c in sec_lines)
                 else:

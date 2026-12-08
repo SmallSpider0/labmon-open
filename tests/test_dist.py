@@ -431,6 +431,65 @@ class ClientDistTest(unittest.TestCase):
         self.assertEqual([], dist.skill_diff_summary(old, None))
         self.assertEqual([], dist.skill_diff_summary(self.root / "missing-a", new))
         self.assertEqual([], dist.skill_diff_summary(old, self.root / "missing-b"))
+        self.assertEqual([], dist.skill_diff_summary(old, new, line_chars=0))
+
+    def test_skill_diff_summary_long_line_tail_and_mid_edit(self):
+        # #888 复审回归：超过 line_chars（140 字）的长规则在尾部或中后段改动，须先基于未截断规范化文本比对，
+        # 绝不误报“格式或空白调整”，并在展示截断时保留围绕变化点的片段。
+        old, new = self.root / "long-old", self.root / "long-new"
+        for d in (old, new):
+            d.mkdir()
+        prefix = "**正式实验一律经 labmon 排队**：" + "耗时训练评测批处理务必遵守统一规范与配额检查" * 7  # > 150 字
+        self.assertGreater(len(prefix), dist.SKILL_SUMMARY_LINE_CHARS)
+        mid_tail = "后续仍有大量补充说明用于验证超长行中段改动时不会溢出展示长度上限" * 5
+        (old / "SKILL.md").write_text(
+            "## 红线\n"
+            f"- {prefix}，旧规允许直接提交。\n"
+            f"- {prefix}，第二条规则保持不变。\n"
+            f"- {prefix}，中段旧词放行，{mid_tail}\n",
+            encoding="utf-8",
+        )
+        (new / "SKILL.md").write_text(
+            "## 红线\n"
+            f"- {prefix}，新规禁止直接提交。\n"
+            f"- {prefix}，第二条规则保持不变。\n"
+            f"- {prefix}，中段新词拦截，{mid_tail}\n",
+            encoding="utf-8",
+        )
+
+        summary = dist.skill_diff_summary(old, new)
+        self.assertEqual(len(summary), 2, summary)
+        joined = "\n".join(summary)
+        self.assertNotIn("格式或空白调整", joined)
+        self.assertIn("新规禁止直接提交。", summary[0])
+        self.assertIn("中段新词拦截", summary[1])
+        # 每条展示内容部分长度不超过 SKILL_SUMMARY_LINE_CHARS，且不把未改的第二条规则混入
+        self.assertNotIn("第二条规则保持不变", joined)
+        for line in summary:
+            body = line.split("] + ", 1)[1]
+            self.assertLessEqual(len(body), dist.SKILL_SUMMARY_LINE_CHARS, body)
+
+        # 紧邻多行 replace hunk 中两条同前缀超长规则同时尾部修改（防集合截断碰撞吞并）
+        adj_old, adj_new = self.root / "long-adj-old", self.root / "long-adj-new"
+        for d in (adj_old, adj_new):
+            d.mkdir()
+        (adj_old / "SKILL.md").write_text(
+            f"## 红线\n- {prefix}，规则甲旧尾。\n- {prefix}，规则乙旧尾。\n", encoding="utf-8"
+        )
+        (adj_new / "SKILL.md").write_text(
+            f"## 红线\n- {prefix}，规则甲新尾。\n- {prefix}，规则乙新尾。\n", encoding="utf-8"
+        )
+        adj_sum = dist.skill_diff_summary(adj_old, adj_new)
+        self.assertEqual(len(adj_sum), 2, adj_sum)
+        self.assertIn("规则甲新尾。", adj_sum[0])
+        self.assertIn("规则乙新尾。", adj_sum[1])
+        # 极小 line_chars 同样严守长度上限不越界
+        for lim in (2, 10, 24):
+            tiny = dist.skill_diff_summary(adj_old, adj_new, line_chars=lim)
+            self.assertEqual(len(tiny), 2, tiny)
+            for line in tiny:
+                body = line.split("] + ", 1)[1]
+                self.assertLessEqual(len(body), lim, (lim, body))
 
     def test_update_and_stale_hint_with_skill_summary(self):
         # #888：labmon update 输出完整待重读路径、强前置指令与精简摘要；stale_hint 同口径展开多文件
