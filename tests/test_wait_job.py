@@ -373,6 +373,54 @@ class CmdWaitJobTest(_Base):
             else:
                 self.assertNotIn("skill_updated", out.getvalue())
 
+    def test_skill_updated_lists_paths_and_diff_summary(self):
+        # #888：wait 换版本触发 skill_updated 时，展开待重读完整路径、给出强前置指令与红线优先精简摘要
+        commit, config = "b" * 40, str(self.d / "m.toml")
+        old, new = self.d / "old888", self.d / "new888"
+        (old / "skills/lab-experiments").mkdir(parents=True)
+        (new / "skills/lab-experiments").mkdir(parents=True)
+        (old / "skills/lab-experiments/SKILL.md").write_text(
+            "# 实验\n## 跑和盯\n旧流程。\n## 红线\n- 旧红线\n", encoding="utf-8"
+        )
+        (new / "skills/lab-experiments/SKILL.md").write_text(
+            "# 实验\n## 跑和盯\n新流程。\n## 红线\n- 新红线：先重读再操作\n", encoding="utf-8"
+        )
+        (old / "skills/lab-experiments/old.md").write_text("# 旧文档\n", encoding="utf-8")
+        (new / "skills/lab-experiments/alerts.md").write_text("# 告警\n- skill_updated 新规\n", encoding="utf-8")
+        entry = self.d / "entry/skills/lab-experiments"
+        resume = json.dumps({"config": config, "jobs": [], "watch": None, "skill": [str(old / "skills/lab-experiments"), "a" * 40]})
+        with mock.patch.dict(os.environ, {M.WAIT_RESUME: resume}), \
+                mock.patch.object(M.dist, "HERE", new), \
+                mock.patch.object(M.dist, "version", return_value=commit), \
+                mock.patch.object(M.dist, "skill_entry", return_value=entry), \
+                mock.patch.object(M.dist, "ensure_skill", return_value=[]), \
+                mock.patch.object(M.client, "call") as http, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(M.cmd_wait(config), 1)
+        http.assert_not_called()
+        text = out.getvalue()
+        self.assertIn("[skill_updated] skill 已更新（aaaaaaa → bbbbbbb）：", text)
+        self.assertIn("先重挂 labmon wait，在继续任何实验或队列操作前立即重读以下文件，并核对当前在跑/待提交清单是否需按新规调整", text)
+        self.assertIn(str(entry / "SKILL.md"), text)
+        self.assertIn(str(entry / "alerts.md"), text)
+        self.assertNotIn(str(entry / "old.md"), text)
+        self.assertIn("精简变更摘要", text)
+        self.assertLess(text.index("[SKILL.md「红线」]"), text.index("[SKILL.md「跑和盯」]"))
+
+        # 旧目录已不存在时仍不抛错，优雅省略精简摘要段
+        resume_missing = json.dumps({"config": config, "jobs": [], "watch": None, "skill": [str(self.d / "deleted-old"), "a" * 40]})
+        with mock.patch.dict(os.environ, {M.WAIT_RESUME: resume_missing}), \
+                mock.patch.object(M.dist, "HERE", new), \
+                mock.patch.object(M.dist, "version", return_value=commit), \
+                mock.patch.object(M.dist, "skill_entry", return_value=entry), \
+                mock.patch.object(M.dist, "ensure_skill", return_value=[]), \
+                mock.patch.object(M.client, "call") as http2, \
+                contextlib.redirect_stdout(io.StringIO()) as out2:
+            self.assertEqual(M.cmd_wait(config), 1)
+        http2.assert_not_called()
+        self.assertIn(str(entry / "SKILL.md"), out2.getvalue())
+        self.assertNotIn("精简变更摘要", out2.getvalue())
+
     def test_does_not_update_before_reporting_alert(self):
         poll = {"new": {"gpu_idle": "GPU 空着"}, "client_status": "outdated", "commit": "b" * 40}
         with mock.patch.object(M, "_sync", return_value={"act": "same"}), mock.patch.object(M.client, "call", return_value=poll), \

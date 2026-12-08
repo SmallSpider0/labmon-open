@@ -448,7 +448,7 @@ def login(name: str | None = None, admin: bool = False) -> int:
 
 def stale_hint(server_commit: str | None, skill_changes: list[str] | None = None) -> str | None:
     """看板在跑的提交与这份命令行不同时的那句（labmon login、labmon check、labmon wait 共用）：
-    看板发的 wheel 装的叫它 labmon update；含 skill 变更时点出变更节并提醒重读 SKILL.md（仓库直跑模式仅在有 skill 变更时提示）。"""
+    看板发的 wheel 装的叫它 labmon update；含 skill 变更时点出变更节并展开待重读文件（仓库直跑模式仅在有 skill 变更时提示）。"""
     mine = dist.version()
     if not server_commit or server_commit == mine:
         return None
@@ -456,10 +456,14 @@ def stale_hint(server_commit: str | None, skill_changes: list[str] | None = None
     if changes:
         shown = dist.skill_changes_text(changes)
         if dist.installed():
+            paths = dist.skill_read_paths(changes)
+            target = ("、".join(paths[:4]) + (f" 等 {len(paths)} 个文件" if len(paths) > 4 else "")) if paths else str(dist.skill_entry() / "SKILL.md")
             return (f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}"
-                    f"（含 skill 变更：{shown}）：跑 labmon update 更新并重读 {dist.skill_entry()}/SKILL.md")
+                    f"（含 skill 变更：{shown}）：跑 labmon update 更新，并在继续操作前重读 {target}")
+        rels = dist.skill_read_paths(changes, include_base=False)
+        target = ("、".join(rels[:4]) + (f" 等 {len(rels)} 个文件" if len(rels) > 4 else "")) if rels else "SKILL.md"
         return (f"看板已更新到 {dist.short(server_commit)}，本地版本是 {dist.short(mine)}"
-                f"（含 skill 变更：{shown}）：请更新代码并重读 SKILL.md")
+                f"（含 skill 变更：{shown}）：请更新代码，并在继续操作前重读 {target}")
     if not dist.installed():
         return None
     return f"看板已更新到 {dist.short(server_commit)}，这份命令行是 {dist.short(mine)}：跑 labmon update 换成同一版本"
@@ -557,7 +561,7 @@ def update(*, force_skill: bool = False) -> int:
             print(f"[labmon] {note}")
         mine = dist.skill_of(dist.HERE)
         if got.skill and mine.is_dir() and (changes := dist.skill_changes(mine, got.skill)):
-            print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait')}")
+            print(f"[labmon] {dist.skill_note(changes, dist.version(), commit, '在跑的会话请先重挂 labmon wait', old_dir=mine, new_dir=got.skill)}")
         if not dist.path_entry_points_to_fixed(got.path_entry, got.fixed):
             print(f"[labmon] 请使用 {got.fixed}，{got.path_entry} 仍指向原来的安装")
     for line in dist.skill_status_lines():

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import difflib
 try:
     import fcntl
 except ImportError:
@@ -939,6 +940,32 @@ def failed_wait(commit: str | None, t: float | None = None) -> str | None:
 
 
 HEAD_RE = re.compile(r"#{1,6}\s+(.+?)\s*")
+_MD_TABLE_SEP_RE = re.compile(r"\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?")
+_MD_LIST_BULLET_RE = re.compile(r"^[-*+]\s+")
+SKILL_SUMMARY_MAX_LINES = 12
+SKILL_SUMMARY_MAX_CHARS = 1200
+SKILL_SUMMARY_LINE_CHARS = 140
+SKILL_SUMMARY_MAX_BYTES = 512_000
+SKILL_PATHS_MAX = 12
+
+
+def _skill_sort_key(name: str) -> tuple[bool, str]:
+    return (name != "SKILL.md", name)
+
+
+def _skill_dir_files(d: Path | None) -> dict[str, Path]:
+    """枚举 skill 目录下的相对文件，跳过 Windows 托管标记与回退文档镜像（_refs/）。"""
+    if d is None or not d.is_dir():
+        return {}
+    out: dict[str, Path] = {}
+    for p in d.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(d)
+        if p.name == MANAGED_SKILL_MARK or "_refs" in rel.parts:
+            continue
+        out[rel.as_posix()] = p
+    return out
 
 
 def _sections(text: str) -> dict[str, str]:
@@ -959,11 +986,9 @@ def _sections(text: str) -> dict[str, str]:
 
 def skill_changes(old: Path, new: Path) -> list[str]:
     """两版 skill 哪里不同：每个文件一项，.md 列出改了、新增、删了的节（「节名」），SKILL.md 排第一。"""
-    def files(d: Path) -> dict[str, Path]:
-        return {p.relative_to(d).as_posix(): p for p in d.rglob("*") if p.is_file()} if d.is_dir() else {}
-    a, b = files(old), files(new)
+    a, b = _skill_dir_files(old), _skill_dir_files(new)
     out = []
-    for name in sorted(a.keys() | b.keys(), key=lambda n: (n != "SKILL.md", n)):
+    for name in sorted(a.keys() | b.keys(), key=_skill_sort_key):
         if name not in a or name not in b:
             out.append(f"{'新增' if name in b else '删了'} {name}")
             continue
@@ -984,11 +1009,60 @@ def skill_files(files: list[str]) -> list[str]:
     """从仓库相对路径列表里提取 skill 目录下的相对文件，去重且 SKILL.md 排第一。"""
     prefix = f"{SKILL_REL}/"
     seen = {f[len(prefix):] for f in files if isinstance(f, str) and f.startswith(prefix) and f[len(prefix):]}
-    return sorted(seen, key=lambda n: (n != "SKILL.md", n))
+    return sorted(seen, key=_skill_sort_key)
 
 
 def skill_changes_text(changes: list[str]) -> str:
     return "、".join(changes[:12]) + (f" 等 {len(changes)} 处" if len(changes) > 12 else "")
+
+
+def _parse_skill_change(item: str) -> tuple[str, str]:
+    """解析 skill_changes 单项，返回 (kind, rel_path)；kind 为 added / removed / modified。"""
+    name = item.strip()
+    kind = "modified"
+    if name.startswith("新增 "):
+        kind, name = "added", name[len("新增 "):]
+    elif name.startswith("删了 "):
+        kind, name = "removed", name[len("删了 "):]
+    for sep in ("「", "（"):
+        idx = name.find(sep)
+        if idx != -1:
+            name = name[:idx]
+    return kind, name.strip()
+
+
+def skill_read_paths(changes: list[str] | None, *, base: Path | None = None,
+                     include_base: bool = True) -> list[str]:
+    """从 skill_changes 项提取待重读文件路径（去重保序、SKILL.md 优先、跳过已删除文件与非法路径）。
+    include_base=True 时拼出 base（默认 skill_entry()）下的完整路径；False 时返回相对路径。
+    若变更项全部为已删除文件且非空，回退返回 SKILL.md 供核对最新规范。"""
+    if not changes:
+        return []
+    rels: list[str] = []
+    seen: set[str] = set()
+    has_any = False
+    for item in changes:
+        if not isinstance(item, str):
+            continue
+        kind, rel = _parse_skill_change(item)
+        rel = rel.replace("\\", "/").lstrip("/")
+        p = Path(rel)
+        if not rel or p.is_absolute() or p.drive or re.match(r"^[A-Za-z]:", rel) or any(part in ("", ".", "..") for part in rel.split("/")):
+            continue
+        has_any = True
+        if kind == "removed" or rel in seen:
+            continue
+        seen.add(rel)
+        rels.append(rel)
+    if not rels and has_any:
+        rels = ["SKILL.md"]
+    if "SKILL.md" in rels and rels[0] != "SKILL.md":
+        rels.remove("SKILL.md")
+        rels.insert(0, "SKILL.md")
+    if not include_base:
+        return rels
+    root = skill_entry() if base is None else base
+    return [str(root / Path(r)) for r in rels]
 
 
 SKILL_HEADER_MAX = 512
@@ -1004,16 +1078,7 @@ def encode_skill_header(changes: list[str] | None, *, limit: int = SKILL_HEADER_
     for item in changes:
         if not isinstance(item, str):
             continue
-        name = item.strip()
-        for prefix in ("新增 ", "删了 "):
-            if name.startswith(prefix):
-                name = name[len(prefix):]
-                break
-        for sep in ("「", "（"):
-            idx = name.find(sep)
-            if idx != -1:
-                name = name[:idx]
-        name = name.strip()
+        _, name = _parse_skill_change(item)
         if not name or name in seen:
             continue
         seen.add(name)
@@ -1038,9 +1103,196 @@ def decode_skill_header(raw: str | None) -> list[str]:
     return out
 
 
-def skill_note(changes: list[str], old: str, new: str, then: str) -> str:
-    """skill 改了的那一句（wait 叫醒会话、labmon update 都打它）。"""
-    return f"skill 已更新（{short(old)} → {short(new)}）：改了 {skill_changes_text(changes)}；{then}，重读 {skill_entry()}/ 里的这几处"
+def _is_binary_bytes(raw: bytes) -> bool:
+    return b"\x00" in raw[:4096]
+
+
+def _clean_summary_line(line: str, limit: int) -> str | None:
+    s = " ".join(line.split())
+    if not s or s.startswith("```") or s in ("---", "***", "___") or _MD_TABLE_SEP_RE.fullmatch(s):
+        return None
+    s = _MD_LIST_BULLET_RE.sub("", s).strip()
+    if not s:
+        return None
+    if len(s) > limit:
+        return s[: max(1, limit - 1)].rstrip() + "…"
+    return s
+
+
+def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tuple[str, str]]:
+    """提取单节/单文件的精简变动行：优先新增/修改后的新行 (+)，其后纯删除行 (-)。"""
+    old_raw = old_text.splitlines()
+    new_raw = new_text.splitlines()
+    adds: list[str] = []
+    dels: list[str] = []
+    sm = difflib.SequenceMatcher(None, old_raw, new_raw, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "insert":
+            for ln in new_raw[j1:j2]:
+                if c := _clean_summary_line(ln, line_chars):
+                    adds.append(c)
+        elif tag == "replace":
+            old_clean = [c for ln in old_raw[i1:i2] if (c := _clean_summary_line(ln, line_chars))]
+            new_clean = [c for ln in new_raw[j1:j2] if (c := _clean_summary_line(ln, line_chars))]
+            if old_clean == new_clean:
+                continue
+            old_set, new_set = set(old_clean), set(new_clean)
+            added = [c for c in new_clean if c not in old_set]
+            removed = [c for c in old_clean if c not in new_set]
+            if added:
+                adds.extend(added)
+            elif removed:
+                dels.extend(removed)
+        elif tag == "delete":
+            for ln in old_raw[i1:i2]:
+                if c := _clean_summary_line(ln, line_chars):
+                    dels.append(c)
+    return [("+", x) for x in adds] + [("-", x) for x in dels]
+
+
+def skill_diff_summary(old: Path | None, new: Path | None, *,
+                       max_lines: int = SKILL_SUMMARY_MAX_LINES,
+                       max_chars: int = SKILL_SUMMARY_MAX_CHARS,
+                       line_chars: int = SKILL_SUMMARY_LINE_CHARS) -> list[str]:
+    """基于本地新旧 skill 目录生成受控篇幅的精简变更摘要（与 skill_changes 同源复用 _sections）：
+    - 优先展示 SKILL.md，文件内优先展示标题含「红线」的变更节；
+    - 受 max_lines 与 max_chars 双重上限约束防刷屏，超出时末尾附截断提示引导重读全文；
+    - 任一目录不存在、无差异或读盘失败时优雅降级返回空列表，不抛错。"""
+    if old is None or new is None or max_lines <= 0 or max_chars <= 0:
+        return []
+    try:
+        if not (old.is_dir() and new.is_dir()):
+            return []
+        a, b = _skill_dir_files(old), _skill_dir_files(new)
+    except OSError:
+        return []
+
+    candidates: list[str] = []
+    for name in sorted(a.keys() | b.keys(), key=_skill_sort_key):
+        if name not in b:
+            candidates.append(f"[删了 {name}] - 文件已移除")
+            continue
+        try:
+            y = b[name].read_bytes()
+        except OSError:
+            continue
+        if name not in a:
+            if _is_binary_bytes(y):
+                candidates.append(f"[新增 {name}] + 新增二进制文件")
+                continue
+            if len(y) > SKILL_SUMMARY_MAX_BYTES:
+                candidates.append(f"[新增 {name}] + 文件较大，请直接查阅原文")
+                continue
+            text = y.decode(errors="replace")
+            added_items: list[str] = []
+            if name.endswith(".md"):
+                sy = _sections(text)
+                sec_keys = sorted(sy.keys(), key=lambda k: ("红线" not in k,))
+                for k in sec_keys:
+                    lbl = f"新增 {name}" if (k == "开头" and len(sy) == 1) else f"新增 {name}「{k}」"
+                    for ln in sy[k].splitlines():
+                        if c := _clean_summary_line(ln, line_chars):
+                            added_items.append(f"[{lbl}] + {c}")
+            else:
+                for ln in text.splitlines():
+                    if c := _clean_summary_line(ln, line_chars):
+                        added_items.append(f"[新增 {name}] + {c}")
+            if not added_items:
+                first = next((c for ln in text.splitlines() if (c := _clean_summary_line(ln, line_chars))), None)
+                added_items.append(f"[新增 {name}] + {first}" if first else f"[新增 {name}] + 新文件")
+            candidates.extend(added_items)
+            continue
+
+        try:
+            x = a[name].read_bytes()
+        except OSError:
+            continue
+        if x == y:
+            continue
+        if _is_binary_bytes(x) or _is_binary_bytes(y):
+            candidates.append(f"[{name}] ~ 二进制文件已变更")
+            continue
+        if len(x) > SKILL_SUMMARY_MAX_BYTES or len(y) > SKILL_SUMMARY_MAX_BYTES:
+            candidates.append(f"[{name}] ~ 文件较大，请直接查阅原文")
+            continue
+        xt, yt = x.decode(errors="replace"), y.decode(errors="replace")
+        if not name.endswith(".md"):
+            diffs = _diff_text_lines(xt, yt, line_chars)
+            if diffs:
+                candidates.extend(f"[{name}] {op} {ln}" for op, ln in diffs)
+            else:
+                candidates.append(f"[{name}] ~ 格式或空白调整")
+            continue
+
+        sx, sy = _sections(xt), _sections(yt)
+        changed_keys = [k for k in sy if sx.get(k) != sy[k]]
+        changed_keys.sort(key=lambda k: ("红线" not in k,))
+        gone_keys = [k for k in sx if k not in sy]
+        file_items: list[str] = []
+        for k in changed_keys:
+            lbl = f"{name}「{k}」"
+            if k not in sx:
+                sec_lines = [c for ln in sy[k].splitlines() if (c := _clean_summary_line(ln, line_chars))]
+                if sec_lines:
+                    file_items.extend(f"[{lbl}] + {c}" for c in sec_lines)
+                else:
+                    file_items.append(f"[{lbl}] + 新增章节")
+            else:
+                diffs = _diff_text_lines(sx[k], sy[k], line_chars)
+                if diffs:
+                    file_items.extend(f"[{lbl}] {op} {ln}" for op, ln in diffs)
+                else:
+                    file_items.append(f"[{lbl}] ~ 格式或空白调整")
+        for k in gone_keys:
+            file_items.append(f"[{name}「{k}」] - 整节已删除")
+        if not file_items:
+            file_items.append(f"[{name}] ~ 格式或空白调整")
+        candidates.extend(file_items)
+
+    if not candidates:
+        return []
+
+    kept: list[str] = []
+    used = 0
+    for item in candidates:
+        if len(kept) >= max_lines:
+            break
+        add_len = len(item) + (1 if kept else 0)
+        if used + add_len > max_chars:
+            if not kept:
+                kept.append(item[: max(1, max_chars - 1)].rstrip() + "…" if len(item) > max_chars else item)
+            break
+        kept.append(item)
+        used += add_len
+    omitted = len(candidates) - len(kept)
+    if omitted > 0:
+        kept.append(f"...（其余 {omitted} 条变更已省略，请重读上述文件全文）")
+    return kept
+
+
+def skill_note(changes: list[str], old: str, new: str, then: str, *,
+               old_dir: Path | None = None, new_dir: Path | None = None) -> str:
+    """skill 改了的那一句（wait 叫醒会话、labmon update 共用）：
+    展开待重读文件完整路径、明确重读前置闭环指令，并在可拿到新旧目录时附受控篇幅的精简变更摘要。"""
+    head = (
+        f"skill 已更新（{short(old)} → {short(new)}）：改了 {skill_changes_text(changes)}；"
+        f"{then}，在继续任何实验或队列操作前立即重读以下文件，并核对当前在跑/待提交清单是否需按新规调整"
+    )
+    lines = [head]
+    paths = skill_read_paths(changes) or [str(skill_entry() / "SKILL.md")]
+    lines.append("    待重读文件：")
+    for p in paths[:SKILL_PATHS_MAX]:
+        lines.append(f"      - {p}")
+    if len(paths) > SKILL_PATHS_MAX:
+        lines.append(f"      ...（其余 {len(paths) - SKILL_PATHS_MAX} 个变更文件请查阅 {skill_entry()}/ 目录）")
+    summary = skill_diff_summary(old_dir, new_dir)
+    if summary:
+        lines.append("    精简变更摘要（完整细则请重读全文）：")
+        for item in summary:
+            lines.append(f"      {item}")
+    return "\n".join(lines)
 
 
 @functools.lru_cache(maxsize=32)

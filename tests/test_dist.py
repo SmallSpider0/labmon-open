@@ -229,6 +229,10 @@ class ClientDistTest(unittest.TestCase):
                 self.assertEqual(0, succeeded.returncode, succeeded.stderr)
                 self.assertIn("skill 已更新", succeeded.stdout)
                 self.assertIn("改了 SKILL.md「跑和盯」、新增 alerts.md", succeeded.stdout)
+                self.assertIn(str(entry / "SKILL.md"), succeeded.stdout)
+                self.assertIn(str(entry / "alerts.md"), succeeded.stdout)
+                self.assertIn("精简变更摘要", succeeded.stdout)
+                self.assertIn("[SKILL.md「跑和盯」] + 挂 wait，换版本后重读。", succeeded.stdout)
                 self.assertNotIn("「红线」", succeeded.stdout)
                 self.assertIn("换版本后重读", (claude / "SKILL.md").read_text())
             finally:
@@ -331,7 +335,147 @@ class ClientDistTest(unittest.TestCase):
         self.assertEqual(["SKILL.md「跑和盯」「新节」（删了「结束」）", "新增 alerts.md", "删了 gone.md"], dist.skill_changes(old, new))
         self.assertEqual([], dist.skill_changes(old, old))
         note = dist.skill_note(["SKILL.md「跑和盯」"], "a" * 40, "b" * 40, "先重挂 labmon wait")
-        self.assertIn("skill 已更新（aaaaaaa → bbbbbbb）：改了 SKILL.md「跑和盯」；先重挂 labmon wait，重读", note)
+        self.assertIn("skill 已更新（aaaaaaa → bbbbbbb）：改了 SKILL.md「跑和盯」；先重挂 labmon wait，在继续任何实验或队列操作前立即重读以下文件", note)
+
+    def test_skill_read_paths_and_note_format(self):
+        # #888：展开待重读完整路径（SKILL.md 优先、去重、跳过已删除文件）、强前置闭环指令与无目录优雅降级
+        entry = self.root / "data/labmon/skills/lab-experiments"
+        with patch.object(dist, "skill_entry", return_value=entry):
+            paths = dist.skill_read_paths([
+                "alerts.md「看板自身」", "SKILL.md「红线」", "SKILL.md「跑和盯」",
+                "新增 colab.md", "删了 gone.md", "../escape.md", r"..\win.md", "C:/evil.md",
+            ])
+            self.assertEqual([str(entry / "SKILL.md"), str(entry / "alerts.md"), str(entry / "colab.md")], paths)
+            # 仅删除文件时回退到 SKILL.md，不指向已不存在的文件
+            self.assertEqual([str(entry / "SKILL.md")], dist.skill_read_paths(["删了 gone.md"]))
+            self.assertEqual(["SKILL.md", "alerts.md"], dist.skill_read_paths(["alerts.md「任务」", "SKILL.md「红线」"], include_base=False))
+            self.assertEqual([], dist.skill_read_paths([]))
+
+            note = dist.skill_note(["SKILL.md「红线」", "新增 alerts.md", "删了 gone.md"], "a" * 40, "b" * 40, "先重挂 labmon wait")
+            self.assertIn("在继续任何实验或队列操作前立即重读以下文件，并核对当前在跑/待提交清单是否需按新规调整", note)
+            self.assertIn(str(entry / "SKILL.md"), note)
+            self.assertIn(str(entry / "alerts.md"), note)
+            self.assertNotIn(str(entry / "gone.md"), note)
+            self.assertNotIn("精简变更摘要", note)
+
+            # 传入不存在的旧目录时优雅降级不抛错
+            note_missing = dist.skill_note(
+                ["SKILL.md「红线」"], "a" * 40, "b" * 40, "先重挂 labmon wait",
+                old_dir=self.root / "no-such-old", new_dir=self.root / "no-such-new",
+            )
+            self.assertIn(str(entry / "SKILL.md"), note_missing)
+            self.assertNotIn("精简变更摘要", note_missing)
+
+            # 超过 SKILL_PATHS_MAX 时截断并提示查阅目录
+            many = [f"新增 f{i:02d}.md" for i in range(dist.SKILL_PATHS_MAX + 3)]
+            note_many = dist.skill_note(many, "a" * 40, "b" * 40, "先重挂 labmon wait")
+            self.assertIn("其余 3 个变更文件请查阅", note_many)
+
+    def test_skill_diff_summary_priority_truncation_and_edges(self):
+        # #888：本地新旧目录精简变更摘要——SKILL.md 及「红线」优先、行/字符上限截断、增删改与优雅降级
+        old, new = self.root / "sum-old", self.root / "sum-new"
+        for d in (old, new):
+            d.mkdir()
+        (old / "SKILL.md").write_text(
+            "# 规范\n旧简介行。\n\n## 未改节\n保持不变。\n\n## 红线\n- 旧红线一\n- 保留红线\n\n## 结束\n旧收尾。\n",
+            encoding="utf-8",
+        )
+        (new / "SKILL.md").write_text(
+            "# 规范\n新简介行。\n\n## 未改节\n保持不变。\n\n## 红线\n- 新红线一：严禁绕过重读闭环直接沿用旧上下文记忆继续提交清单\n- 保留红线\n- 新红线二：核对在跑与待提交清单\n\n## 新节\n新增节内容。\n",
+            encoding="utf-8",
+        )
+        (old / "alerts.md").write_text("# 告警\n## 看板自身\n- 旧告警说明\n", encoding="utf-8")
+        (new / "alerts.md").write_text("# 告警\n## 看板自身\n- 新告警说明：重读完毕前勿操作\n", encoding="utf-8")
+        (old / "gone.md").write_text("# 旧文档\n将被删除\n", encoding="utf-8")
+        (new / "colab.md").write_text("# Colab\n## 使用红线\n- Colab 红线要点\n## 常规\n- 常规步骤\n", encoding="utf-8")
+        (old / "blob.bin").write_bytes(b"\x00\x01old")
+        (new / "blob.bin").write_bytes(b"\x00\x02new")
+
+        summary = dist.skill_diff_summary(old, new)
+        self.assertTrue(summary)
+        # SKILL.md「红线」排在所有改动最前面（甚至优先于 SKILL.md 里位置更靠前的「规范」）
+        self.assertTrue(summary[0].startswith("[SKILL.md「红线」] + 新红线一"), summary)
+        self.assertTrue(summary[1].startswith("[SKILL.md「红线」] + 新红线二"), summary)
+        joined = "\n".join(summary)
+        self.assertNotIn("未改节", joined)
+        self.assertIn("[SKILL.md「规范」] + 新简介行。", joined)
+        self.assertIn("[SKILL.md「新节」] + 新增节内容。", joined)
+        self.assertIn("[SKILL.md「结束」] - 整节已删除", joined)
+        self.assertIn("[alerts.md「看板自身」] + 新告警说明", joined)
+        self.assertIn("[新增 colab.md「使用红线」] + Colab 红线要点", joined)
+        self.assertIn("[删了 gone.md] - 文件已移除", joined)
+        self.assertIn("[blob.bin] ~ 二进制文件已变更", joined)
+
+        # 行数上限截断并提示重读全文
+        cut_lines = dist.skill_diff_summary(old, new, max_lines=3)
+        self.assertEqual(len(cut_lines), 4)
+        self.assertTrue(cut_lines[0].startswith("[SKILL.md「红线」]"))
+        self.assertIn("已省略，请重读上述文件全文", cut_lines[-1])
+
+        # 字符上限截断与单行长度截断
+        cut_chars = dist.skill_diff_summary(old, new, max_lines=20, max_chars=80, line_chars=24)
+        self.assertTrue(cut_chars[0].endswith("…"), cut_chars)
+        self.assertIn("已省略，请重读上述文件全文", cut_chars[-1])
+
+        # 仅改缩进并伴随删行时，精准报删除行、不误报未改行
+        ind_old, ind_new = self.root / "ind-old", self.root / "ind-new"
+        for d in (ind_old, ind_new):
+            d.mkdir()
+        (ind_old / "SKILL.md").write_text("## 红线\n- 保留条目\n- 待删条目\n", encoding="utf-8")
+        (ind_new / "SKILL.md").write_text("## 红线\n  -   保留条目\n", encoding="utf-8")
+        self.assertEqual(["[SKILL.md「红线」] - 待删条目"], dist.skill_diff_summary(ind_old, ind_new))
+
+        # 无差异与缺失目录均优雅降级为空列表
+        self.assertEqual([], dist.skill_diff_summary(old, old))
+        self.assertEqual([], dist.skill_diff_summary(None, new))
+        self.assertEqual([], dist.skill_diff_summary(old, None))
+        self.assertEqual([], dist.skill_diff_summary(self.root / "missing-a", new))
+        self.assertEqual([], dist.skill_diff_summary(old, self.root / "missing-b"))
+
+    def test_update_and_stale_hint_with_skill_summary(self):
+        # #888：labmon update 输出完整待重读路径、强前置指令与精简摘要；stale_hint 同口径展开多文件
+        from labmon import __main__ as M, client
+
+        old_pkg, new_pkg = self.root / "upd-old-pkg", self.root / "upd-new-pkg"
+        (old_pkg / "skills/lab-experiments").mkdir(parents=True)
+        (new_pkg / "skills/lab-experiments").mkdir(parents=True)
+        (old_pkg / "skills/lab-experiments/SKILL.md").write_text("# 实验\n## 红线\n- 旧规则\n", encoding="utf-8")
+        (new_pkg / "skills/lab-experiments/SKILL.md").write_text("# 实验\n## 红线\n- 新规则：先重读再建清单\n", encoding="utf-8")
+        (new_pkg / "skills/lab-experiments/alerts.md").write_text("# 告警\n- skill_updated 闭环\n", encoding="utf-8")
+        entry = self.root / "upd-data/labmon/skills/lab-experiments"
+        fixed = self.root / "upd-data/labmon/bin/labmon"
+        got = dist.Installed(fixed, fixed, new_pkg / "skills/lab-experiments", [])
+
+        buf = io.StringIO()
+        with patch.object(dist, "HERE", old_pkg), \
+                patch.object(dist, "installed", return_value=True), \
+                patch.object(dist, "version", return_value="a" * 40), \
+                patch.object(dist, "skill_entry", return_value=entry), \
+                patch.object(dist, "skill_status_lines", return_value=[]), \
+                patch.object(client, "install_update", return_value=("b" * 40, got)), \
+                patch.object(client, "sync_public_server_from_board", return_value=None), \
+                patch("sys.stdout", buf):
+            rc = M.main(["update"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("在继续任何实验或队列操作前立即重读以下文件，并核对当前在跑/待提交清单是否需按新规调整", out)
+        self.assertIn(str(entry / "SKILL.md"), out)
+        self.assertIn(str(entry / "alerts.md"), out)
+        self.assertIn("精简变更摘要", out)
+        self.assertIn("[SKILL.md「红线」] + 新规则：先重读再建清单", out)
+
+        # stale_hint 复用 skill_read_paths，单行展开完整路径/相对路径
+        with patch.object(dist, "version", return_value="a" * 40), \
+                patch.object(dist, "skill_entry", return_value=entry):
+            with patch.object(dist, "installed", return_value=True):
+                h1 = client.stale_hint("b" * 40, ["SKILL.md「红线」", "新增 alerts.md"])
+            self.assertIn(str(entry / "SKILL.md"), h1)
+            self.assertIn(str(entry / "alerts.md"), h1)
+            self.assertNotIn("\n", h1)
+            with patch.object(dist, "installed", return_value=False):
+                h2 = client.stale_hint("b" * 40, ["SKILL.md「红线」", "新增 alerts.md"])
+            self.assertIn("SKILL.md、alerts.md", h2)
+            self.assertNotIn("\n", h2)
 
     def test_ensure_skill_only_for_current_version(self):
         # 旧版本的代码换上这一版时没建 skill 入口：这一版的命令补上；固定命令已指着别的版本时不动（skill 与命令不分家）
