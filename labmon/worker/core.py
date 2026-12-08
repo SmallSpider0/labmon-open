@@ -134,9 +134,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.cpu_block = {}                   # 请求 key → (任务, 开始一直因 CPU 被挡的时刻)：满 CPU_ALERT_S 才在等待项写 cpu_wait
         self.peer_box = []                    # 同一物理机（共享盘 clientaddr 相同）的别的主机在跑的任务 [(主机, 项目, 任务)]（peers 一起读）
         self.prows = [r for r in _C.load_jsonl(self.p.press) if (r.get("t") or 0) >= _C.time.time() - _C.PRESS_KEEP_S]   # 本机近 14 天的压力历史（io_base）
-        self.ka_off, self.ka_stop_t, self.ka_hits, self.fight = False, 0.0, [], None   # 要卡的这段里保活已停着、上次停的时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124）
-        self.ka_mine = None                   # worker 自己用 ka.sh start 拉起、此刻还在的保活：{g 进程组, born 组长出生时钟, t 启动时刻}（ka_mark；状态的 keepalive.mine，归还时据此登记成看板保活，#102）
-        self.ka_fail = None                   # 停保活没停成：{t0 起始, n 次数, why 原因, said 记过事件}，停下了或保活没了清掉（ka_note；load_prev 找回，#102）
+        self.ka_stop_by, self._ka_stop_t, self.ka_hits, self.fight = {}, 0.0, [], None   # 要卡的这段里逐卡停着的保活 {gpu_idx: 停时刻}、上次停时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124/#889）
+        self.ka_mine_by = {}                  # worker 自己用 ka.sh start 拉起、此刻还在的逐卡保活：{gpu_idx: {g 进程组, born 组长出生时钟, t 启动时刻}}（ka_mark；状态的 keepalive.mine，#102/#889）
+        self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0, n, why, said}}（#102/#889）
+        self._ka_tried_fail = set()           # 本轮已试停失败的卡（#889）
+        self._tick_ka_buf = None              # 本轮放行期 (gpus, apps) 缓冲，保持 launch(r, gpus) 两参兼容
+        self.ka_idle_by, self.ka_why_by = {}, {}
         # 成组（gang=，#180）：
         self.gang_local = {}                  # 本机清单里还会跑的成员 {(项目, 任务): {key, gang, n, root, queue}}（list_state，含在跑的）
         self.gctx, self.gsim = {}, {}         # 本机有成员的组此刻怎样（gang_sync 每轮建）与给 place、推演的那份 {(项目, 组名): {at, local}}
@@ -265,7 +268,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for k in sorted(self.gang_hold):
             h = self.gang_hold.get(k)              # 两组互让时可能已被前一个放掉
             if h:
-                _S.place(h["x"], self.snapshot(limits, gpus, apps), _C.time.time())
+                _S.place(h["x"], self.snapshot(limits, gpus, apps, reclaim_ka=True), _C.time.time())
 
     def override_hit(self, r, kinds=None, lasting=False):
         """挡住这个请求的临时指令：(指令种类, 原因)，没有为 None。看板据种类把车道标成暂停（drain 另报给同机各项目）。
@@ -327,8 +330,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         pid = j.get("pid")
         if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
             raise ValueError("非法的目标 PID：%r" % (pid,))
-        ka_g = (self.ka_mine or {}).get("g")
-        if ka_g and pid == ka_g:
+        if pid in self.ka_mine_pgids():
             raise ValueError("拒绝向 GPU 保活进程组（PGID %d）发信号" % pid)
         force = sig == getattr(signal, "SIGKILL", 9)
         _OS.stop_process_tree(
@@ -449,8 +451,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if j.get("kind") == "slot":
             return False
         pid = j.get("pid")
-        ka_g = (self.ka_mine or {}).get("g")
-        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or (ka_g and pid == ka_g):
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid() or pid in self.ka_mine_pgids():
             return False
         if not _OS.is_windows() and hasattr(os, "getpgrp") and pid == os.getpgrp():
             return False
@@ -516,9 +517,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                    name=j["name"], project=j.get("project"), why=why)
 
     # ---- 任务 ----
-    def launch(self, r, gpus):
-        """放行：gpus 是快照里选中的卡（place 给的）。从排到队首（单元：申请）到放行等了多久（分钟）记进运行中任务与用量记录，
-        看板的调度卡算各项目平均等多久；占位任务不算。"""
+    def launch(self, r, gpus, gpus_buf=None, apps_buf=None):
+        """放行：gpus 是快照里选中的卡（place 给的）。多卡放行前先精准停目标卡保活（ka_stop_for_launch，#889）；
+        保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
+        if r.get("ngpu", 1) > 0 or r.get("excl"):
+            if gpus_buf is None and apps_buf is None and getattr(self, "_tick_ka_buf", None):
+                gpus_buf, apps_buf = self._tick_ka_buf
+            ka_err = self.ka_stop_for_launch(gpus, excl=r.get("excl"), gpus_buf=gpus_buf, apps_buf=apps_buf)
+            if ka_err is not None:
+                return ka_err
         r["wait"] = None if _C.is_hold(r["name"]) or not r.get("since") else round((_C.time.time() - r["since"]) / 60, 1)
         return self.start(r["q"], r, gpus) if r["kind"] == "queue" else self.grant(r, gpus)
 
@@ -1220,12 +1227,27 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 ph_old = old.get("pool_holds")
                 if isinstance(ph_old, list):
                     self.pool_holds = [[str(x[0]), str(x[1])] for x in ph_old if isinstance(x, list) and len(x) == 2 and x[0] and x[1]]
-            # 要卡时停着的保活：重启那段里被拉起，接管后第一轮照样记“保活被拉起”（#124）；停久了那段里怎样说不准，不沿用
-            self.ka_off, self.ka_stop_t = (True, old["ka_stop"]) if fresh and old.get("ka_stop") else (False, 0.0)
-            ks = (old.get("keepalive") or {}).get("stuck") if fresh else None   # 停不了的保活：接着算，不重复记事件（#102）
-            self.ka_fail = dict(ks, said=True) if ks else None
+            # 要卡时停着的保活：重启那段里被拉起，接管后第一轮照样记“保活被拉起”（#124/#889）；停久了那段里怎样说不准，不沿用
+            old_cards = sorted({int(g["i"]) for g in ((old.get("info") or {}).get("gpus") or [])
+                                if isinstance(g, dict) and g.get("i") is not None}) or [0]
+            self._ka_prev_cards = old_cards
+            if fresh and isinstance(old.get("ka_stop_gpus"), dict) and old["ka_stop_gpus"]:
+                self.ka_stop_by = {int(k): float(v) for k, v in old["ka_stop_gpus"].items()
+                                   if str(k).isdigit() and isinstance(v, (int, float))}
+                self._ka_stop_t = max(self.ka_stop_by.values()) if self.ka_stop_by else float(old.get("ka_stop") or 0.0)
+            elif fresh and old.get("ka_stop"):
+                self._ka_stop_t = float(old["ka_stop"])
+                self.ka_stop_by = {i: self._ka_stop_t for i in old_cards}
+            else:
+                self.ka_stop_by, self._ka_stop_t = {}, 0.0
+            ks = (old.get("keepalive") or {}).get("stuck") if fresh else None   # 停不了的保活：接着算，不重复记事件（#102/#889）
+            if isinstance(ks, dict) and {"t0", "n", "why"} <= set(ks):
+                ks_gs = [int(i) for i in (ks.get("gpus") or ()) if isinstance(i, int) or str(i).isdigit()] or old_cards
+                self.ka_fails = {i: {"t0": ks["t0"], "n": ks["n"], "why": ks["why"], "said": True} for i in ks_gs}
+            else:
+                self.ka_fails = {}
             km = (old.get("keepalive") or {}).get("mine")   # 自己开的保活：停多久都沿用，按出生时钟认（ka_groups 对不上就清掉，换了容器不会认错）
-            self.ka_mine = km if isinstance(km, dict) and {"g", "born"} <= set(km) else None
+            self.ka_mine = km if isinstance(km, dict) and (isinstance(km.get("by_gpu"), dict) or {"g", "born"} <= set(km)) else None
             self.thr_since = (old.get("throttle") or {}).get("since") if fresh else None   # 限流的起算时刻：升级、重启不从头计时
             g_old = old.get("guest") if fresh and isinstance(old.get("guest"), dict) else {}
             bs_old = g_old.get("back_since") if isinstance(g_old.get("back_since"), dict) else {}
@@ -1921,9 +1943,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if me_ok:
             base = self.snapshot(limits)
             S_me = _FC.sim_snapshot(base, self.cutoff())
-            ka_stuck = bool(self.ka_stuck())
+            ks = self.ka_stuck()
+            u2i_me = self._ka_uuid_map()
             S_me["ext"] = list(self.ext.values())
-            S_me["gp"] = [g for g in self.gp if g.get("owner") == "other" or (ka_stuck and g.get("owner") == "keepalive")]
+            S_me["gp"] = [g for g in self.gp if g.get("owner") == "other"
+                          or (g.get("owner") == "keepalive" and _K.ka_card_stuck(ks, u2i_me.get(g.get("uuid"))))]
             S_me["cpu"] = self.other["cpu"] if self.cpu_n >= 2 else None
         peer_snaps = {}
         peer_holds_map = {}
@@ -2015,30 +2039,34 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         rest_box = [()]
 
         def place_tick(r):
-            S = self.snapshot(limits, gpus, apps)
+            S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
             return self.place(r, S)
 
-        admit_out = _S.admit(admit_reqs, focus, pol, use, now,
-                             place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
-                             before=lambda r, rest: rest_box.__setitem__(0, rest),
-                             cuse=cuse, contended=contended)
-        pool_holds = []
-        seen_ph = set()
-        for r, why, pos in admit_out:
-            waiting.append(dict(r, why=why, pos=pos))
-            if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
-                u = self.shadow(r, now, pol, focus, limits)
-                pos["until"] = u and round(u)
-            if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
-                pk_pair = _P.pool_hold_key(r["q"], r["name"])
-                if pk_pair and (pk_pair[0], pk_pair[1]) not in seen_ph:
-                    seen_ph.add((pk_pair[0], pk_pair[1]))
-                    pool_holds.append(pk_pair)
-        self.pool_holds = sorted(pool_holds)
-        self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
-        self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+        self._tick_ka_buf = (gpus, apps)
+        try:
+            admit_out = _S.admit(admit_reqs, focus, pol, use, now,
+                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
+                                 before=lambda r, rest: rest_box.__setitem__(0, rest),
+                                 cuse=cuse, contended=contended)
+            pool_holds = []
+            seen_ph = set()
+            for r, why, pos in admit_out:
+                waiting.append(dict(r, why=why, pos=pos))
+                if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
+                    u = self.shadow(r, now, pol, focus, limits)
+                    pos["until"] = u and round(u)
+                if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
+                    pk_pair = _P.pool_hold_key(r["q"], r["name"])
+                    if pk_pair and (pk_pair[0], pk_pair[1]) not in seen_ph:
+                        seen_ph.add((pk_pair[0], pk_pair[1]))
+                        pool_holds.append(pk_pair)
+            self.pool_holds = sorted(pool_holds)
+            self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
+            self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+        finally:
+            self._tick_ka_buf = None
         lap("准入")
         self.forecast(queues, reqs, limits, now, pol)
         lap("推演")
@@ -2370,16 +2398,43 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return f, dict(self.usage_rec(j, rc, None, False), t0=round(t0), t1=round(t1), min=0, sus=0, cards=0, proxy=self.host)
 
     def gpu_state(self, reqs, now=None):
-        """放行前的 GPU 现状：先按需要停保活，再查各卡空闲（有要卡的请求时）与此刻的 GPU 进程（有独占请求时）；清掉不再等的独占留卡与成组留的资源。
-        被临时指令挡住的（暂停的项目、drain、续租截止、只给别人用）、依赖没满足的与等不来的（stall：放不下、缺文件、tag 到上限）不会放行，
-        不为它们停保活，否则卡空着、保活也不开；成组的成员组里 GANG_SOON_S 内不能一起开跑的（gang_soon）同样不停；要看显存的请求照旧先停保活再看。
-        独占任务的留卡与成组留的资源只给这一轮真去排队的：不再等了、被临时指令或依赖挡住的清掉（否则它的项目暂停期间那几张卡别人也用不上，
-        留卡记的腾空时刻一过连回填都放不进）。返回 (各卡空闲, GPU 进程)。"""
+        """放行前按物理卡集合停保活（#889），再查各卡空闲与 GPU 进程，并清理过期独占/成组留卡。
+        在跑占卡、已锁卡、整机独占、单卡机活跃请求与多卡机已锁必用卡范围及历史 ka_fails 卡预先停保活；
+        多卡未限卡请求延至 launch 前由 ka_stop_for_launch 精准停选中卡。返回 (各卡空闲, GPU 进程)。"""
         now = _C.time.time() if now is None else now
-        need_gpu = (any(j.get("ngpu", 1) > 0 or j.get("excl") for j in self.running.values())
-                    or any((r["ngpu"] > 0 or r["excl"]) and not r["held"] and not r.get("dep") and not r["stall"]
-                           and not r.get("no_hold") and self.gang_soon(r, now) for r in reqs))
-        self.keepalive(need_gpu)                  # 先停保活再看显存，否则保活占的显存会让任务以为没卡
+        self._ka_tried_fail = set()
+        all_cards = self.ka_cards()
+        all_set = set(all_cards)
+        u2i = self._ka_uuid_map()
+        need_cards = set()
+        for j in self.running.values():
+            if j.get("excl") == "host":
+                need_cards |= all_set
+            elif j.get("ngpu", 1) > 0 or j.get("excl"):
+                js = {u2i[u] for u in (j.get("gpus") or ()) if u in u2i}
+                need_cards |= (js if js else all_set)
+        for h in self.excl_hold.values():
+            need_cards |= {u2i[u] for u in (h.get("cards") or ()) if u in u2i}
+        for h in self.gang_hold.values():
+            need_cards |= {int(c["i"]) for c in (h.get("cards") or ()) if isinstance(c, dict) and c.get("i") is not None}
+        for r in reqs:
+            if not ((r["ngpu"] > 0 or r["excl"]) and not r["held"] and not r.get("dep") and not r["stall"]
+                    and not r.get("no_hold") and self.gang_soon(r, now)):
+                continue
+            if r["excl"] == "host" or len(all_cards) <= 1:
+                need_cards |= all_set
+            else:
+                al = r.get("allowed")
+                if al is not None:
+                    al_set = {int(i) for i in al} & all_set
+                    if al_set and len(al_set) <= max(1, int(r["ngpu"] or 1)):
+                        need_cards |= al_set
+                    if self.ka_fails:
+                        need_cards |= (set(self.ka_fails) & al_set)
+                elif self.ka_fails:
+                    # 上轮放行前试停失败的卡，存在未限卡活跃要卡请求时每轮继续重试停保活直至停净或触发 ka_stuck（#889）
+                    need_cards |= (set(self.ka_fails) & all_set)
+        self.keepalive(bool(need_cards) if len(all_cards) <= 1 else need_cards)
         gpus = _M.query_gpus(mps_vram_gb=self._mps_vram_gb) if any(r["ngpu"] > 0 for r in reqs) else []
         apps = self.gpu_now() if any(r["excl"] for r in reqs) else []
         live = [r for r in reqs if not r["held"] and not r.get("dep")]
@@ -2521,9 +2576,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             "kafight": dict(self.fight, n=len(hits), hits=hits) if hits else None,
             "throttle": self.throttle(now),       # 这一段 CPU 限流与超核的任务（Worker.throttle）；没在限流为 None
             "ka_stop": self.ka_stop_t if self.ka_off else None,   # 要卡的这段里 worker 停着保活：停它的时刻（接管时找回，load_prev）
+            **({"ka_stop_gpus": {str(k): v for k, v in sorted(self.ka_stop_by.items())}}
+               if len(self.ka_cards()) > 1 and self.ka_stop_by else {}),
             "keepalive": {"ctl": bool(self.ka_reg), "why": self.ka_why,   # worker 管不管这台的保活（有 ka.sh）、没任务要卡却不拉起的原因（ka_lines 用，#61）
-                          "stuck": self.ka_stuck(),                           # 要卡时停不了它（#102）：ka_lines、看板告警、fit 照它说、照它占着算
-                          "mine": self.ka_mine},                              # worker 自己开的、此刻还在的保活（#102）：归还时 borrow.finish 据此登记成看板保活
+                          "stuck": self.ka_stuck(),                           # 要卡时停不了它（#102/#889）：ka_lines、看板告警、fit 照它说、照它占着算
+                          "mine": self.ka_mine},                              # worker 自己开的、此刻还在的保活（#102/#889）：归还时 borrow.finish 据此登记成看板保活
             "watchdogs": _K.load_frozen(self.p),
             "guest": (lambda gw, gg, gs: {"keep": self.keep(), "other": {"vram": self.other["vram"], "ram": self.other["ram"] and round(self.other["ram"], 2),
                                                      "cpu": self.other["cpu"] and round(self.other["cpu"], 2)},

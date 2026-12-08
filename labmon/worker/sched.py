@@ -11,6 +11,7 @@ import statistics
 from . import common as _C
 from . import queue as _Q
 from . import measure as _M
+from . import keepalive as _K
 from . import deps as _DP
 from . import osutil as _OS
 from . import pure as _P
@@ -1866,10 +1867,13 @@ class SchedMixin:
         ext = sum((j.get("use") or {}).get("cores") or 0.0 for j in self.ext.values())   # 旧 gpu_queue.sh 的任务不记账，此刻用的核算 labmon 之外（同 mem_room）
         return cap - (max(o, k["cpu"]) if k.get("cpu") and self.held() else o) - self.other.get("ka_cpu", 0.0) - ext
 
-    def snapshot(self, limits, gpus=None, gp=()):
+    def snapshot(self, limits, gpus=None, gp=(), reclaim_ka=False):
         """资源快照：准入核心 place 的输入（字段见 place 的说明），真放行每放一个就重拼一份（前面放行的已进 running），
         推演（forecast、shadow）拿它当起点。gpus 是 query_gpus 给的各卡空闲（停保活之后查的），不给时用 sample 读到的；
-        gp 是 gpu_now 给的此刻 GPU 进程（有独占请求时才查）。holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
+        gp 是 gpu_now 给的此刻 GPU 进程（有独占请求时才查）。reclaim_ka=True 仅在真放行（place_tick / gang_recheck）传入：
+        将 worker 可控且未 ka_stuck 的保活显存加回对应卡空闲（受物理总显存封顶）并从 gp 中排除，使多卡任务在选卡后再精准停目标卡保活，
+        不预先撤掉其余闲卡保活（#889）；write_status 传 False 以保持 room.gpus 与 fit_snapshot 契约不变。
+        holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
         now = _C.time.time()
         m = self.info.get("mem") or {}
         info = {g["uuid"]: g for g in self.info.get("gpus") or []}
@@ -1884,10 +1888,18 @@ class SchedMixin:
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": j.get("use") or {}, "cards": self.job_cards(j), "gang": j.get("gang"),
                          "c_spans": [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]})
-        stuck = {}                            # worker 停不了的保活（ka_stuck，#102）：推演当它一直占着（卡的 other 只有推演用；真放行的空闲是 nvidia-smi 实测、已扣）
-        for g in self.gp if self.ka_stuck() else ():
-            if g["owner"] == "keepalive":
+        ks = self.ka_stuck()
+        u2i = {u: g["i"] for u, g in info.items() if g.get("i") is not None}
+        can_reclaim = bool(reclaim_ka and self.ka_reg)
+        stuck, ka_rec = {}, {}                # worker 停不了的保活（ka_stuck，#102）：推演当它一直占着；真放行时非 stuck 可控保活显存可回收（#889）
+        for g in self.gp:
+            if g.get("owner") != "keepalive":
+                continue
+            ci = u2i.get(g.get("uuid"))
+            if _K.ka_card_stuck(ks, ci):
                 stuck[g["uuid"]] = stuck.get(g["uuid"], 0.0) + g["mb"]
+            elif can_reclaim and self.ka_card_reclaimable(ci, ks):
+                ka_rec[g["uuid"]] = ka_rec.get(g["uuid"], 0.0) + g["mb"]
         unacct = self.other.get("unacct") or {}
         unacct_busy = {u for u, v in unacct.items() if v.get("busy")}
         block_unacct = set() if self.allow_shared_gpu() else unacct_busy
@@ -1895,7 +1907,7 @@ class SchedMixin:
         vq_mb = float(vq_gb) * 1024.0 if (vq_gb is not None and vq_gb > 0) else None
         cards = []
         for i, u, f in gpus:
-            back, tot = seen.get(u, 0.0), (info.get(u) or {}).get("total") or 0.0
+            back, tot = seen.get(u, 0.0) + ka_rec.get(u, 0.0), (info.get(u) or {}).get("total") or 0.0
             if tot:                           # 加回的不超过此刻卡上真有的（总显存 − 空闲 − labmon 之外的）：sample 之后、查空闲之前退出的进程，空闲里已含它的显存，不再加一遍（#582）
                 back = min(back, max(0.0, tot - f - self.other["vram"].get(u, 0.0)))
             eff_free = f - self.keep_left(i, u) + back
@@ -1910,9 +1922,10 @@ class SchedMixin:
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})
         mem_room, mem_margin = self._mem_bounds()
+        snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
         return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
-                "jobs": jobs, "ext": list(self.ext.values()), "gp": list(gp), "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
+                "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
                 "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "cut": None, "brief": False,

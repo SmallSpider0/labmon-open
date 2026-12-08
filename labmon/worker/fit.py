@@ -6,6 +6,7 @@ import os
 import types
 
 from . import common as _C
+from . import keepalive as _K
 from . import pure as _P
 from . import queue as _Q
 from . import sched as _S
@@ -40,9 +41,13 @@ def fit_snapshot(st):
     照 room.owner 不放（旧 worker 没写为空）。独占任务留着的卡、成组成员留着的资源照 room.holds、room.gholds 还原（place 按它们挡、按留到的时刻许回填，
     同真放行；旧 worker 没写为空，#592）。"""
     room, info = st.get("room") or {}, st.get("info") or {}
-    ka = {}                                   # worker 放任务前先停的保活占的（加回卡的空闲）；停不了的（keepalive.stuck，#102）不加回
-    for g in st.get("gpu_procs") or [] if not (st.get("keepalive") or {}).get("stuck") else ():
-        if g.get("owner") == "keepalive":
+    ka_st = st.get("keepalive") or {}
+    ka_stuck = ka_st.get("stuck")
+    ka_ctl = ka_st.get("ctl", True)
+    u2i = {g["uuid"]: g["i"] for g in info.get("gpus") or [] if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+    ka = {}                                   # worker 放任务前先停的保活占的（加回卡的空闲）；停不了的（keepalive.stuck，#102/#889 逐卡判）不加回
+    for g in st.get("gpu_procs") or []:
+        if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
             ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
@@ -50,7 +55,7 @@ def fit_snapshot(st):
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
     by = {j["name"]: j for j in jobs}
     gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None) for g in st.get("gpu_procs") or []   # 独占的判断（intruders）要看卡上有谁；
-          if g.get("owner") != "keepalive"]                     # worker 停得了的保活放任务前先停（卡的空闲已加回），停不了的是 other、照算
+          if g.get("owner") != "keepalive" or ka_ctl is False or _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid")))]  # worker 停得了的保活放任务前先停，停不了的照算
     unacct_set = set(room.get("unacct") or ())
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True,
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}

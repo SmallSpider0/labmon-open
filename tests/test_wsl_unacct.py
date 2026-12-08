@@ -317,7 +317,9 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                     vj.assert_called_once()
                 w.running.pop("ex1", None)
 
-                # 保活让路：全卡无任务但存在外部活跃占卡时，保活在跑则停保活，未在跑则不拉起并记 ka_why
+                # 逐卡保活让路（#889）：GPU 0 有外部占卡、GPU 1 空闲时，未分卡保活在跑则停保活让路；
+                # 未在跑时仅替空闲卡 1 拉起保活（绝不拉起被外占的卡 0）并在 ka_why 写明卡 0 外部占卡；
+                # 若全卡都被外部占卡，则整机均不拉起保活。
                 w.ka_reg = str(d / "ka_reg")
                 w.ka_checked = 0
                 with mock.patch.object(w, "ka_groups", return_value=[123]), mock.patch.object(w, "ka_stop", return_value=None) as ks:
@@ -326,10 +328,19 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 w.ka_checked = 0
                 w.ka_idle = 5
                 with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
-                        mock.patch.object(w, "ka") as ka_start:
+                        mock.patch.object(w, "ka", return_value=mock.Mock(returncode=0)) as ka_start, mock.patch.object(w, "ka_mark"):
                     w.keepalive(False)
-                    ka_start.assert_not_called()
+                    ka_start.assert_called_once_with("start", [1])
                     self.assertIn("外部", w.ka_why or "")
+                w.ka_checked = 0
+                w.ka_idle = 5
+                w.other["unacct"]["GPU-wsl-1"] = {"mb": 6144.0, "deduct": 6144.0, "util": 30.0, "busy": True, "why": "外部（如宿主机）占卡"}
+                with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
+                        mock.patch.object(w, "ka") as ka_start2:
+                    w.keepalive(False)
+                    ka_start2.assert_not_called()
+                    self.assertIn("外部", w.ka_why or "")
+                w.other["unacct"].pop("GPU-wsl-1", None)
 
                 # 重启接管 load_prev 保留 unacct_busy 滞回状态
                 w.write_status([], {}, {}, m.POLICY, {}, now)

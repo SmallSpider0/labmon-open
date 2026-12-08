@@ -308,6 +308,9 @@ def gpu_apps():
     return [str(p) for p, _, _ in gpu_procs()]
 
 
+_ORIG_GPU_APPS = gpu_apps
+
+
 def is_wsl():
     """当前环境是否是 WSL（读 PROC/sys/kernel/osrelease 或 PROC/version；测试可经 LABMON_PROC 注入，#114）。"""
     for rel in ("sys/kernel/osrelease", "version"):

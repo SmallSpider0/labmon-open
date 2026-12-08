@@ -124,12 +124,17 @@ for p in $KA; do
   gg=${fields[2]:-}
   [[ "$gg" =~ ^[1-9][0-9]*$ ]] && b=$(birth "$gg" leader) && echo "$p $gg $b"
 done
-echo "@@ guard"                  # labmon 开的保活（fleet_guard.sh 记的）：开的时刻、进程组、盯到几点、谁开的、出生时钟，之后的让出与停止
+echo "@@ guard"                  # labmon 开的保活（fleet_guard.sh 记的）：开的时刻、进程组（多卡逗号分隔）、盯到几点、谁开的、出生时钟，之后的让出与停止
 GUARD=$(cat /tmp/labmon-guard.state 2>/dev/null)
 echo "$GUARD"
 read -r gk gt gg rest <<< "$GUARD"
-if [ "$gk" = start ] && [[ "$gg" =~ ^[1-9][0-9]*$ ]] && b=$(birth "$gg" leader); then
-  echo "proc $gg $b"             # 登记的进程组此刻的出生时钟：与登记里的对得上才是同一个进程
+if [ "$gk" = start ] && [ -n "$gg" ]; then
+  IFS=, read -ra _ggs <<< "$gg"
+  for _g in "${_ggs[@]}"; do
+    if [[ "$_g" =~ ^[1-9][0-9]*$ ]] && b=$(birth "$_g" leader); then
+      echo "proc $_g $b"         # 登记的进程组此刻的出生时钟：与登记里的对得上才是同一个进程
+    fi
+  done
 fi
 if [ -n "$LABMON_SCAN" ]; then
   # 根盘开机以来新写的文件（同 worker 的 LocalDisk：两份，探针在未必有 Python 的镜像里跑）：ctime 不晚于开机的目录整棵不进
