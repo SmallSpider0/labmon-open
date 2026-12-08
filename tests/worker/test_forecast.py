@@ -359,6 +359,46 @@ class SimulateTest(unittest.TestCase):
         )
         self.assertEqual((out_wpar["lo_wait"][0], out_wpar["hi_new"][0]), (1.0, 31.0))
 
+    def test_simulate_starve_gang_hold_launches_whole_gang_and_caps_second_gang(self):
+        # #876 第 3 轮 P2-2 推演回归（旧代码必失败）：
+        # 1) 两张空卡，零在跑高欠账 u_lo 的成组 g1 有 2 名本机成员 m1、m2（各需 1 卡）均等满 5 小时，
+        #    低欠账 u_hi 有 2 个普通 60 分钟任务 b1、b2：旧代码因 m1 gang_hold 误耗 act_owners 导致 b1/b2 依次抢跑、整组推迟到 120m；
+        #    修复后 m1、m2 均保底留卡并在 t=0.0 整组一起启动，b1、b2 排在 t=60.0。
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        cards2 = [(0, "G0", 40000.0), (1, "G1", 40000.0)]
+        gangs1 = {("lo", "g1"): {"at": self.now, "local": {("q1", "m1"): self.now, ("q2", "m2"): self.now}}}
+        out1, _ = self.run_(
+            cards2, [],
+            [self.q("q1", [self.job("m1", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600),
+             self.q("q2", [self.job("m2", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600),
+             self.q("qb1", [self.job("b1", 30.0, 60)], project="hi", since=60),
+             self.q("qb2", [self.job("b2", 30.0, 60)], project="hi", since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0}, gangs=gangs1,
+        )
+        self.assertEqual((out1["m1"][0], out1["m2"][0]), (0.0, 0.0))
+        self.assertEqual((out1["b1"][0], out1["b2"][0]), (60.0, 60.0))
+
+        # 2) 4 张空卡，u_lo 有两个成组 g1(2) + g2(2) 均等满 5 小时，高权重 u_hi 有 b1、b2：
+        #    仅 g1（m1、m2）保底在 t=0.0 启动，g2（n1、n2）退回 fair_key，b1、b2 同刻 t=0.0 拿到剩余 2 卡（g2 排 t=60.0）
+        cards4 = [(i, "G%d" % i, 40000.0) for i in range(4)]
+        gangs2 = {
+            ("lo", "g1"): {"at": self.now, "local": {("q1", "m1"): self.now, ("q2", "m2"): self.now}},
+            ("lo", "g2"): {"at": self.now, "local": {("q3", "n1"): self.now, ("q4", "n2"): self.now}},
+        }
+        out2, _ = self.run_(
+            cards4, [],
+            [self.q("q1", [self.job("m1", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600 + 20),
+             self.q("q2", [self.job("m2", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600 + 10),
+             self.q("q3", [self.job("n1", 30.0, 60, gang="g2", gn=2)], project="lo", since=5 * 3600),
+             self.q("q4", [self.job("n2", 30.0, 60, gang="g2", gn=2)], project="lo", since=5 * 3600),
+             self.q("qb1", [self.job("b1", 30.0, 60)], project="hi", since=60),
+             self.q("qb2", [self.job("b2", 30.0, 60)], project="hi", since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0}, gangs=gangs2,
+        )
+        self.assertEqual((out2["m1"][0], out2["m2"][0]), (0.0, 0.0))
+        self.assertEqual((out2["b1"][0], out2["b2"][0]), (0.0, 0.0))
+        self.assertEqual((out2["n1"][0], out2["n2"][0]), (60.0, 60.0))
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排

@@ -400,9 +400,7 @@ def _parse_cur_line(line):
 
 
 def claim_is_gpu(name, rmap=None):
-    """共享清单 current 中的一条认领行是否属于非占位 GPU 任务（claim_try 与 shared_round 共用，#876）：
-    占位任务一律返回 False；清单中能查到命令时按 hints 判断 ngpu > 0 或 exclusive=host；
-    清单中临时查不到命令（如行刚被改名）时保守按 GPU 任务处理，防漏判活跃 GPU 认领。"""
+    """共享清单 current 认领行是否属于非占位 GPU 任务（claim_try 与 active_shared_claims 共用，#876）。"""
     if not name or _C.is_hold(name):
         return False
     cmd = rmap.get(name) if isinstance(rmap, dict) else None
@@ -411,6 +409,63 @@ def claim_is_gpu(name, rmap=None):
         if ch["ngpu"] <= 0 and ch["excl"] != "host":
             return False
     return True
+
+
+def is_orphan_claim(host, q, cur, peer_st):
+    """共享清单 current 别机认领是否已成孤儿（Worker.orphan_claim/start/active_shared_claims 共用，#671/#876）。"""
+    name, _pid, t0, who = cur[:4]
+    st = (peer_st or {}).get(who) if who and who != host else None
+    if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q.get("shared"), q.get("project")):
+        return False
+    return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
+
+
+def active_shared_claims(q, rows, cur, host, gone=(), peer_st=None):
+    """提取单条共享清单 current 中的别机活跃非占位 GPU 认领 [(project, host, t0, name)]（shared_round 与 scan_shared_claims 共用，#876）。"""
+    proj = q.get("project") if isinstance(q, dict) else None
+    if not proj or not cur:
+        return []
+    rmap = first_rows(rows)
+    gone_set = gone or ()
+    out = []
+    for c in cur:
+        cname, _cpid, ct0, cwho = c[:4]
+        if not cwho or cwho == host or cwho in gone_set:
+            continue
+        if peer_st is not None and q.get("shared") and is_orphan_claim(host, q, c, peer_st):
+            continue
+        if not claim_is_gpu(cname, rmap):
+            continue
+        out.append((proj, cwho, ct0, cname))
+    return out
+
+
+def scan_shared_claims(host, gone=(), peer_st=None, lists=None):
+    """扫描共享登记目录（hosts/*/shared）实时别机活跃非占位 GPU 认领（FitHost.queue_block 用，#876；可复用 lists）。"""
+    if lists is None:
+        shared_items = []
+        for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
+            ph = os.path.basename(os.path.dirname(d))
+            if not _P.is_shared_host(ph):
+                continue
+            src = _P.source_of(ph)
+            for q in registry(d)[0]:
+                q = dict(q, shared=src)
+                shared_items.append((q, list_jobs(q)))
+    else:
+        shared_items = [(q, rows) for _h, q, rows in lists if isinstance(q, dict) and q.get("shared")]
+    out, seen = [], set()
+    for q, rows in shared_items:
+        st_dir = q.get("state")
+        if not st_dir or not os.path.isdir(st_dir):
+            continue
+        cur = read_current(st_dir)
+        for item in active_shared_claims(q, rows, cur, host, gone=gone, peer_st=peer_st):
+            ck = (item[0], item[1], item[3])
+            if ck not in seen:
+                seen.add(ck)
+                out.append(item)
+    return out
 
 
 def read_current(state, strict=False):

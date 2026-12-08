@@ -921,12 +921,8 @@ def _is_gpu_req(r):
 
 
 def _peer_run_end(j, host_ends=None, now=None):
-    """解析同伴 status.running 中一条在跑任务的预计结束时刻（#876）：
-    返回 (end, has_end_info, is_overrun)：
-    1. 优先读同机 plan 汇总的 peer_ends[(project, name)]（含显式 None = 未知时长）；
-    2. 其次兼容显式 t1 字段（供单测直接构造）；
-    3. 其次用 t0 + est_min * 60；
-    4. 已超过预计结束但仍在 running 中的任务按 overrun_left 估剩余（同 run_end 口径，并标 is_overrun=True 防打穿 plan_key）。"""
+    """解析同伴 running 条目预计结束时刻，返回 (end, has_info, is_overrun)（#876）：
+    优先 peer_ends[(project, name)] → 显式 t1 → t0 + est_min*60；超时在跑按 overrun_left 估剩余并标 is_overrun。"""
     proj, name = j.get("project"), j.get("name")
     t0 = j.get("t0")
     t0_num = float(t0) if isinstance(t0, (int, float)) and not isinstance(t0, bool) else None
@@ -950,10 +946,7 @@ def _peer_run_end(j, host_ends=None, now=None):
 
 
 def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_host=None, allow_self=False):
-    """共享清单实时 current 认领行是否在当前份额口径内且未过期（peer_starve_runs 与 Worker.start 撞车共用，#876）：
-    - 过滤已归还主机（gone）与份额口径外主机（sc_set）；
-    - who 为本机时仅 allow_self=True 放行（start 满 par 撞车认本机刚放行行；peer_starve_runs 只看他机）；
-    - 他机认领须在新鲜 peer_st 中在线，或认领起算未超过 STATUS_STALE_S（过滤失联冻结认领，防永久锁死防饿死）。"""
+    """共享清单 current 认领行是否在当前份额口径内且未过期（peer_starve_runs 与 Worker.start 共用，#876）。"""
     if who and who in (gone or ()):
         return False
     if self_host and who == self_host:
@@ -966,14 +959,9 @@ def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_h
     return True
 
 
-def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, shared_claims=None, self_host=None, peer_all=None):
-    """防饿死零在跑判定与推演共用的同伴活跃非占位 GPU 任务唯一提取器（#876）：
-    真放行 Worker.tick（经 active_gpu_runs）、单机推演 simulate、积压推演 backlog_sched、plan_key 与 FitHost.queue_block 共用。
-    统一汇总同份额考察口径（pol["pool_hosts"] 或全共享盘）下的三类来源，并补齐每条任务的预计结束时刻 t1：
-    1. 同口径 peer_by（share.run 中 cards > 0 且未结束的行；未分主机时回退 peer_all）；
-    2. 同口径新鲜 peer_st[h]["running"] 中所有非占位 GPU 任务（含 ngpu > 0、vram = 0 与 excl = "host"），
-       经 _peer_run_end 从 peer_ends / est_min 补齐精确预计结束时刻 t1（推演时间轴到点自动释放）；
-    3. shared_claims（本轮 shared_round 从共享清单 current 实时读到的未过期别机非占位 GPU 认领），消除 15s peer_st 同步窗内的并发连抢。"""
+def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, shared_claims=None, self_host=None, peer_all=None, gone=None):
+    """同伴活跃非占位 GPU 任务唯一提取器（tick/simulate/backlog_sched/plan_key/fit 共用，#876）：
+    按份额口径汇总 peer_by、新鲜 peer_st.running（含 vram=0 与 excl=host，补齐 t1）及未过期 shared_claims。"""
     sc = (pol or {}).get("pool_hosts")
     sc_set = None if sc is None else set(sc)
     out = []
@@ -1042,7 +1030,7 @@ def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, 
         cname = item[3] if len(item) >= 4 else None
         if not proj or not who:
             continue
-        if not shared_claim_fresh(who, ct0, now, peer_st=peer_st, sc_set=sc_set, self_host=self_host, allow_self=False):
+        if not shared_claim_fresh(who, ct0, now, peer_st=peer_st, sc_set=sc_set, gone=gone, self_host=self_host, allow_self=False):
             continue
         if cname and (who, proj, cname) in seen_running:
             continue
@@ -1098,12 +1086,7 @@ def starve_plan_key(pol, runs=(), now=None):
 
 
 def starve_active_owners(pol, runs=(), now=None):
-    """从当前活跃在跑任务中提取已占卡（非占位 GPU）的主体键集合（#876，唯一实现）：
-    真放行 Worker.tick、推演 forecast.simulate / forecast.backlog_sched 与 FitHost.queue_block 共用。
-    - runs 元素支持：
-      - 元组/列表 (project, cards[, t0, end, ...])（来自 own_runs / peer_runs / share.run）：cards > 0 且未结束（传 now 时 end is None or end > now）生效；
-      - dict（来自 self.running / S["jobs"] / status.running）：非占位、未结束（传 now 时 t1 is None or t1 > now）且占卡（cards > 0 或 job_ngpu > 0 或 excl == "host"）生效；
-      - str（项目 id，如共享清单实时 current 中确认在跑的非占位 GPU 项目）：直接按主体键记入。"""
+    """提取活跃非占位 GPU 主体键集合（支持 tuple/list、dict 及项目名 str；tick/simulate/backlog_sched/fit 共用，#876）。"""
     out = set()
     for row in runs or ():
         proj = None
@@ -1130,16 +1113,10 @@ def starve_active_owners(pol, runs=(), now=None):
     return out
 
 
-def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None):
-    """防饿死提权资格唯一判定（#586、#876）：
-    admit、forecast.simulate、forecast.backlog_sched、FitHost.queue_block 共用，全仓禁止另写平行 starving 表达式。
-    全部满足才返回 True：
-    1. 非占位任务；
-    2. 排队已等满防饿死门槛：now - r["since"] >= starve_s(pol)；
-    3. 真饿死前提：所属主体 starve_owner(pol, r["project"]) 当前全池无在跑非占位 GPU 任务（不在 active_owners 中）；
-       放行第 1 条非占位 GPU 任务或确认同口径活跃 GPU 认领（SKIP_ACTIVE）后该主体立即并入 active_owners，同主体其余已满 4 小时请求立即退回 fair_key；
-       本轮仅靠防饿死放行了纯 CPU 任务的主体仅记入 active_cpu_owners（抑制同轮后续纯 CPU 连环插队，绝不误剥夺同轮该人 0 卡 GPU 任务的防饿死保底）；
-    4. 解耦 no_hold：不因 r.get("no_hold") 屏蔽排序提权——非 holder 机此刻直接放得下照常抢跑，放不下仍不建屏障不留卡。"""
+def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None):
+    """防饿死提权唯一判定（admit/simulate/backlog_sched/fit 共用，#586/#876）：
+    非占位且等满 starve_s(pol)、所属主体全池 0 在跑非占位 GPU（不因 no_hold 屏蔽）；
+    gang_hold 预约登记进 active_gangs 仅放行同组剩余成员、阻断同人他组或普通行；纯 CPU 保底仅抑制同轮纯 CPU 连环插队。"""
     if _is_hold_req(r):
         return False
     since = r.get("since")
@@ -1148,24 +1125,26 @@ def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None
     thr = starve_s(pol) if sv is None else sv
     if now - since < thr:
         return False
-    ok = starve_owner(pol, r.get("project")) if (active_owners or active_cpu_owners) else None
+    ok = starve_owner(pol, r.get("project")) if (active_owners or active_cpu_owners or active_gangs or active_cpu_gangs) else None
     if ok is not None:
         if active_owners and ok in active_owners:
             return False
-        if active_cpu_owners and (not _is_gpu_req(r)) and ok in active_cpu_owners:
+        rk_gang = (r.get("project"), r.get("gang")) if r.get("gang") else None
+        if active_gangs and ok in active_gangs and rk_gang != active_gangs[ok]:
             return False
+        if not _is_gpu_req(r):
+            if active_cpu_owners and ok in active_cpu_owners:
+                return False
+            if active_cpu_gangs and ok in active_cpu_gangs and rk_gang != active_cpu_gangs[ok]:
+                return False
     return True
 
 
-def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None):
-    """准入排序键唯一实现（admit、forecast.simulate、forecast.backlog_sched 共用，#876）：
-    返回 (sort_key, fair_k, starved)：
-    - sort_key = (not_owner, not starved, fair_k[1:])：
-      1. 个人共享独立机机主非抢占优先位（not_owner，共有池/公共机恒为 0）最先，防访客借防饿死反超机主；
-      2. 真饿死零在跑单条保底位（not starved）；
-      3. 按人竞争期公平份额 → 同人内 focus → 项目全量用量 ÷ 权重 → 先来先跑（fair_k[1:]）。"""
+def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None):
+    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876）：(not_owner, not starved, fair_k[1:])。"""
     fk = fair_key(r, focus, pol, use, tot)
-    st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners)
+    st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners,
+                     active_gangs=active_gangs, active_cpu_gangs=active_cpu_gangs)
     return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
 
 
@@ -1199,6 +1178,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     sv = starve_s(pol)
     act_owners = starve_active_owners(pol, active_runs, now=now)
     act_cpu_owners = set()
+    act_gang_owners = {}
+    act_cpu_gang_owners = {}
     k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下、SKIP_ACTIVE）时重算（#598/#876），不每挑一个全算一遍
     kmeta = None
     while left:
@@ -1206,7 +1187,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             tot = person_use(pol, cuse_map)
             k0s, kmeta = [], []
             for x in left:
-                sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv, act_cpu_owners)
+                sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv,
+                                       act_cpu_owners, act_gang_owners, act_cpu_gang_owners)
                 k0s.append(sk)
                 kmeta.append((fk, st))
         i = min(range(len(left)), key=k0s.__getitem__)
@@ -1252,10 +1234,19 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                 cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
             ok = starve_owner(pol, r.get("project"))
             if ok is not None:
-                if _is_gpu_req(r):
-                    act_owners.add(ok)
-                elif r_starve:
-                    act_cpu_owners.add(ok)
+                if res is None:
+                    if _is_gpu_req(r):
+                        act_owners.add(ok)
+                    elif r_starve:
+                        act_cpu_owners.add(ok)
+                elif r.get("gang"):
+                    # 成组成员仅留好资源（gang_hold）尚未真正开跑：只允许同组其余成员保留防饿死提权凑齐启动，
+                    # 同时阻断同人其他成组或非成组普通请求连环反超（#876）
+                    gk = (r.get("project"), r["gang"])
+                    if _is_gpu_req(r):
+                        act_gang_owners.setdefault(ok, gk)
+                    elif r_starve:
+                        act_cpu_gang_owners.setdefault(ok, gk)
             k0s = None
         if res is None:
             continue
@@ -2552,7 +2543,8 @@ class SchedMixin:
         委托唯一纯函数 peer_starve_runs，真放行 active_gpu_runs 与推演 simulate / backlog_sched / plan_key 同源共用。"""
         return peer_starve_runs(
             pol, peer_by=self.peer_by, peer_st=self.peer_st, peer_ends=getattr(self, "peer_ends", None),
-            now=now, shared_claims=getattr(self, "shared_claims_active", None), self_host=self.host, peer_all=self.peer,
+            now=now, shared_claims=getattr(self, "shared_claims_active", None), self_host=self.host,
+            peer_all=self.peer, gone=getattr(self, "gone", None),
         )
 
     def active_gpu_runs(self, now, pol):

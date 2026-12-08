@@ -678,6 +678,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     for cname, cwho, ct0 in raced_gpu:
                         if not _S.shared_claim_fresh(cwho, ct0, now_t, peer_st=self.peer_st, sc_set=sc_set, gone=gone, self_host=self.host, allow_self=True):
                             continue
+                        if cwho and cwho != self.host and _Q.is_orphan_claim(self.host, q, (cname, 0, ct0, cwho, None), self.peer_st):
+                            continue
                         has_active_gpu = True
                         if cwho and cwho != self.host and q.get("project"):
                             ck = (q["project"], cwho, cname)
@@ -2327,13 +2329,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 others.append(c)
             else:
                 self.adopt(q, c)
-        if others and q.get("project"):
-            rmap = _Q.first_rows(rows)
-            for c in others:
-                cname, _cpid, ct0, cwho = c[:4]
-                if not _Q.claim_is_gpu(cname, rmap):
-                    continue
-                self.shared_claims_active.append((q["project"], cwho, ct0, cname))
+        if others:
+            self.shared_claims_active.extend(_Q.active_shared_claims(q, rows, others, self.host, gone=self.gone))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
             return None, []
@@ -2365,15 +2362,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.event("interrupt", "%s 已被隔离，停下本机这一份（结果作废）" % j["name"], name=j["name"], project=j.get("project"))
 
     def orphan_claim(self, q, c):
-        """共享清单 current 里别的主机认领着的一格 c 是不是已没人管（#671）：那台此刻有新鲜状态（peers 读到的，没过期、没 worker stop），
-        状态写在认领之后一分钟以上，却已不领这条清单（pure.consumes 按池与这条的项目问：不领这个池，或领着这个池却只领别的项目，
-        借来的主机改了借给哪些项目时会这样）、在跑的任务里也没有这一行。借来的主机容器换了、归还后同一 id 换成持有人自己的 worker
-        （看板不把它算归还）时也会这样：那一格的进程随旧容器没了，再没有 worker 会收它。同 settle_gone 由领这个池的任一台代收。"""
-        name, _pid, t0, who = c[:4]
-        st = self.peer_st.get(who) if who and who != self.host else None
-        if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q["shared"], q["project"]):
-            return False
-        return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
+        """共享清单 current 里别的主机认领着的一格 c 是不是已没人管（#671）：委托 queue.is_orphan_claim 唯一判定。"""
+        return _Q.is_orphan_claim(self.host, q, c, self.peer_st)
 
     def settle_gone(self, q, c, why=None):
         """共享清单里放它的主机已归还（容器没了）的一格（#581），或那台已不再领这个池、没人管的一格（orphan_claim，why 写原因，#671）：

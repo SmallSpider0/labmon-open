@@ -83,8 +83,8 @@ class FitHost:
     """fit 眼里的一台主机：它的状态（status.json）拼成的快照（fit_snapshot），这次 fit 假设开的车道按 acct_job 记进快照再判下一行（与推演同一做法）。
     请求拼法与临时指令借 Worker 的 job_spec、override_hit（只填它们要的 info、ovr、host），不另写。"""
 
-    def __init__(self, host, st, hist, eta, resets=None):
-        self.host, self.st, self.hist, self.eta, self.resets = host, st, hist, eta, resets
+    def __init__(self, host, st, hist, eta, resets=None, lists=None):
+        self.host, self.st, self.hist, self.eta, self.resets, self.lists = host, st, hist, eta, resets, lists
         self.w = object.__new__(_W.Worker)
         self.w.host, self.w.info, self.w.ovr = host, st.get("info") or {}, st.get("overrides") or []
         self.w.req_dur = lambda r, src=False, cut=False: ((r.get("cut"), r.get("cut_src")) if src else r.get("cut")) if cut else r.get("dur")   # override_hit 判截止前跑不跑得完要的时长与依据：fit 拼的请求里已有
@@ -222,9 +222,13 @@ class FitHost:
         sc_set = None if sc is None else set(sc)
         peer_runs = w.peer if sc_set is None else [row for h, rows in w.peer_by.items() if h in sc_set for row in rows]
         all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
-        active_runs = (list(self.st.get("running") or ())
+        sc_claims = () if w.local_home() else _Q.scan_shared_claims(self.host, gone=w.gone, peer_st=w.peer_st, lists=self.lists)
+        base_run = list(self.st.get("running") or ())
+        added_run = list(self.S["jobs"][len(base_run):])
+        active_runs = (base_run + added_run
                        + [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4]
-                       + _S.peer_starve_runs(pol, peer_by=w.peer_by, peer_st=w.peer_st, peer_ends=w.peer_ends, now=t, peer_all=w.peer))
+                       + _S.peer_starve_runs(pol, peer_by=w.peer_by, peer_st=w.peer_st, peer_ends=w.peer_ends, now=t,
+                                             shared_claims=sc_claims, self_host=self.host, peer_all=w.peer, gone=w.gone))
         if cuse is not None:
             # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段（#797）
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)
@@ -395,6 +399,7 @@ def fit(p, names, project=None):
     for x in fh.card_lines(project):
         print(x)
     lists = known_lists(p)
+    fh.lists = lists
     for n in names:
         row = list_row(lists, n, project)
         if row:
@@ -457,7 +462,7 @@ def fit_list(p, root, jobs, project, hosts):
             skip[h] = why
             continue
         running |= {j["name"] for j in st.get("running") or [] if os.path.normpath(os.path.join(j.get("root") or "", j.get("queue") or "")) == path}
-        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets)
+        fh = FitHost(h, st, hist, fit_eta(hp), resets=resets, lists=lists)
         hit = fh.w.override_hit({"project": q["project"], "name": ""}, ("drain", "guest", "pause"), lasting=True)
         if hit or not fh.cards:
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")

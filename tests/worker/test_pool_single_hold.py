@@ -1265,6 +1265,147 @@ class PoolSingleHoldTest(unittest.TestCase):
         m_bl20 = {e["name"]: round((e["t0"] - now) / 60) for e in bl_out20}
         self.assertEqual((m_bl20["low_bl"], m_bl20["hi_bl"]), (20, 50))
 
+    def test_fit_queue_block_reads_live_shared_claims_consistent_with_tick(self):
+        # #876 第 3 轮 P2-1 回归（旧代码必失败）：
+        # 共有算力池两机 h1、h2：alice（高欠账）在 h1 上有等满 5h 的 big1 作为上一轮防饿死屏障；
+        # 15s 同步窗内 h2 已在真实共享清单 current 中认领同人另一项目的 GPU 任务 a_run，但 h2/status.json 尚未刷出该任务：
+        # 1) FitHost.queue_block（无论直接构造 lists=None 还是经 fit_list 传 lists）与真实 Worker.tick() 均读取共享清单实时认领，
+        #    立即取消 big1 的防饿死资格，一致放行高权重零占用 bob 的 s1；
+        # 2) 纯 CPU 认领、失联超 STATUS_STALE_S 冻结认领、已归还主机（gone）、孤儿认领（is_orphan_claim）及池外主机认领均不误取消防饿死屏障。
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_a1": "u_alice", "p_a2": "u_alice", "p_b": "u_bob"}
+        w1, _ = self._setup_pool_worker("h1", pool_hosts, ngpus=1, own=own)
+        w2, _ = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
+        sched_cfg = {
+            "wait_cap_min": 30, "half_life_h": 24, "weight": {},
+            "owner": own, "person_weight": {"u_bob": 4.0, "u_alice": 1.0},
+            "pool": "p1", "pool_hosts": pool_hosts,
+            "claim": [{"pool": "p1", "projects": None}],
+        }
+        for w in (w1, w2):
+            (Path(w.p.dir) / "sched.json").write_text(json.dumps(sched_cfg), encoding="utf-8")
+        pol1 = w1.policy()
+
+        # 真实共享清单（p_a2，属于同一人 u_alice）含 GPU 行 a_run 与纯 CPU 行 a_cpu
+        q_sh = self._add_shared_queue("sh_a2", "p_a2", [
+            "a_run|sleep 10   # gpus=1 vram=20 est_min=30",
+            "a_cpu|sleep 10   # gpus=0 ram=1 cpus=1 est_min=30",
+        ])
+        # h1 上登记 p_a1 的直投清单（big1 等满 5h，显存大到此刻被背景或仅作屏障状态）
+        r_a1 = self.d / "loc_a1"
+        (r_a1 / "jobs").mkdir(parents=True, exist_ok=True)
+        (r_a1 / "jobs" / "q.txt").write_text("big1|sleep 10   # gpus=1 vram=60 est_min=60\n", encoding="utf-8")
+        (r_a1 / "state").mkdir(exist_ok=True)
+        Path(w1.p.queues).mkdir(parents=True, exist_ok=True)
+        (Path(w1.p.queues) / "loc_a1.json").write_text(
+            json.dumps({"root": str(r_a1), "jobs": "jobs/q.txt", "project": "p_a1", "gpus": None}),
+            encoding="utf-8",
+        )
+        # 待 fit 评估的 p_b 新清单（s1，小显存可放得下）
+        r_b = self.d / "loc_b"
+        (r_b / "jobs").mkdir(parents=True, exist_ok=True)
+        (r_b / "jobs" / "q.txt").write_text("s1|sleep 10   # gpus=1 vram=10 est_min=30\n", encoding="utf-8")
+        (r_b / "state").mkdir(exist_ok=True)
+
+        # 写入 h1 与 h2 状态：h2 尚未刷出 a_run（同步窗），h1 上一轮有 big1 防饿死屏障（until 远于 s1 时长）
+        st1_payload = {
+            "t": now, "host": "h1", "info": w1.info, "running": [], "overrides": [], "external": [], "gpu_procs": [],
+            "room": {"gpus": {"GPU-h1-0": 81920.0}, "ram": 120.0, "margin": 8.0, "cpu_cap": 16, "cpu": 16.0, "other_cpu": 0.0, "owner": []},
+            "share": {"use": {"p_a1": 20.0, "p_b": 0.0}, "cuse": {"p_a1": 20.0, "p_b": 0.0}, "contended": True, "run": [], "wait": ["p_a1"]},
+            "waiting": [{
+                "kind": "queue", "project": "p_a1", "name": "big1", "root": str(r_a1), "queue": "jobs/q.txt",
+                "since": now - 5 * 3600, "gpu_n": 1, "why": "显存不够",
+                "pos": {"n": 1, "barrier": True, "starve": 240, "until": round(now + 1800)},
+            }],
+        }
+        self.hosts.status("h1", age=0.0, **{k: v for k, v in st1_payload.items() if k not in ("host", "t")})
+        self.hosts.status(
+            "h2", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None},
+            info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[],
+        )
+
+        # 写入真实共享清单 current：h2 刚刚在 5 秒前认领 GPU 任务 a_run
+        cur_path = Path(q_sh["state"]) / "current"
+        cur_path.write_text(self.m.cur_line("a_run", 12345, now - 5, "h2", 1) + "\n", encoding="utf-8")
+
+        q_b = self.m.load_queue({"_slug": self.m.qslug(str(r_b), "jobs/q.txt"), "root": str(r_b), "jobs": "jobs/q.txt", "project": "p_b"})
+        # 1a) 直接 FitHost(lists=None) 调用 open / queue_block：应自动扫描共享清单 current，取消 big1 防饿死并放行 s1
+        fh_direct = self.m.FitHost("h1", st1_payload, [], {})
+        r_s1, e_s1, x_s1 = fh_direct.req(q_b, "s1", "sleep 10   # gpus=1 vram=10 est_min=30", None)
+        self.assertIsNone(fh_direct.queue_block(r_s1, x_s1, now))
+        say_s1, why_s1 = fh_direct.open(r_s1, e_s1, x_s1, now)
+        self.assertIsNotNone(say_s1)
+        self.assertIsNone(why_s1)
+
+        # 1b) 经 fit_list（传 known_lists）亦允许 s1 立刻在 h1 开车道
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch.object(self.m.time, "time", return_value=now), redirect_stdout(buf):
+            rc = self.m.fit_list(w1.p, str(r_b), "jobs/q.txt", "p_b", ["h1"])
+        self.assertEqual(rc, 0)
+        self.assertIn("合计可再开 1 条车道", buf.getvalue())
+
+        # 1c) 紧接着真实 Worker.requests + admit：同样取消 big1 防饿死，先放 s1 与 fit 100% 一致
+        w1.peer_t = 0
+        qs1 = w1.registry()
+        w1.queue_durs(qs1)
+        _, reqs1 = w1.requests(qs1, False, pol=pol1)
+        req_big = next(r for r in reqs1 if r["name"] == "big1")
+        req_s1 = self.m.queue_req(q_b, self.m.job_of("s1", "sleep 10   # gpus=1 vram=10 est_min=30"))
+        for r in (req_big, req_s1):
+            w1.prep(r, now, {"tags": {}})
+        req_big["since"] = now - 5 * 3600
+        req_s1["since"] = now - 30
+        launched = []
+        out_tick = self.m.admit(
+            [req_big, req_s1], set(), pol1, {"p_a1": 20.0, "p_b": 0.0}, now,
+            lambda r: (launched.append(r["name"]) and None) if r["name"] == "s1" else ("显存不够", True),
+            lambda r: now + 1800, cuse={"p_a1": 20.0, "p_b": 0.0}, contended=True,
+            active_runs=w1.active_gpu_runs(now, pol1),
+        )
+        self.assertEqual(launched, ["s1"])
+        self.assertNotIn("starve", next(pos for r, _, pos in out_tick if r["name"] == "big1"))
+
+        # 2) 负向隔离校验：纯 CPU / 失联超期冻结 / 已归还 gone / 孤儿认领 / 池外主机均不得误取消 big1 防饿死屏障
+        def check_still_blocked(label):
+            fh = self.m.FitHost("h1", st1_payload, [], {})
+            r_, _, x_ = fh.req(q_b, "s1", "sleep 10   # gpus=1 vram=10 est_min=30", None)
+            blk = fh.queue_block(r_, x_, now)
+            self.assertIsNotNone(blk, f"{label} 不应取消 big1 的防饿死屏障")
+            self.assertIn("排到最前", blk, f"{label} 应保留防饿死屏障文案")
+
+        # 2a) 纯 CPU 认领
+        cur_path.write_text(self.m.cur_line("a_cpu", 12346, now - 5, "h2", 2) + "\n", encoding="utf-8")
+        check_still_blocked("纯 CPU 认领")
+
+        # 2b) 失联超 STATUS_STALE_S 冻结认领（h_dead 无 status.json 且 t0 距今 1 小时）
+        cur_path.write_text(self.m.cur_line("a_run", 12347, now - 3600, "h_dead", 3) + "\n", encoding="utf-8")
+        check_still_blocked("失联超时冻结认领")
+
+        # 2c) 已归还主机（returned.json 含 h2）
+        Path(w1.p.returned).write_text(json.dumps({"hosts": ["h2"]}), encoding="utf-8")
+        cur_path.write_text(self.m.cur_line("a_run", 12348, now - 5, "h2", 4) + "\n", encoding="utf-8")
+        check_still_blocked("已归还主机认领")
+        Path(w1.p.returned).write_text(json.dumps({"hosts": []}), encoding="utf-8")
+
+        # 2d) 孤儿认领（h2 状态在认领 120s 后、不再消费 p1 且 running 为空）
+        self.hosts.status(
+            "h2", age=0.0, caps=list(self.m.CAPS), shared_pools=[], shared_scope={},
+            info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[],
+        )
+        cur_path.write_text(self.m.cur_line("a_run", 12349, now - 120, "h2", 5) + "\n", encoding="utf-8")
+        check_still_blocked("孤儿认领")
+
+        # 2e) 池外主机（h_out 不在 pool_hosts=["h1","h2"]）
+        self.hosts.status(
+            "h_out", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None},
+            info=w2.info, running=[], share={"run": []}, overrides=[], external=[], gpu_procs=[],
+        )
+        cur_path.write_text(self.m.cur_line("a_run", 12350, now - 5, "h_out", 6) + "\n", encoding="utf-8")
+        check_still_blocked("池外主机认领")
+
 
 if __name__ == "__main__":
     unittest.main()
