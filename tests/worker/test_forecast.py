@@ -266,7 +266,7 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(out_a["lo1"][0], 30.0)
 
         # 场景 B：u_lo 0 卡在跑、par=4 共享/并行清单 4 行同时等满 5h，4 张卡上与高权重 u_hi 竞争 →
-        # 最多只保底放行 u_lo 1 条（lo1），同刻其余 3 张卡全部优先给 u_hi（hi1..hi3），且 launch 重置 since 不连环推入 starve
+        # 最多只保底放行 u_lo 1 条（lo1），同刻其余 3 张卡全部优先给 u_hi（hi1..hi3），且 t=30m 腾卡时 u_hi 第 4 行（hi4）同样立即可跑
         cards4 = [(i, "G%d" % i, 40000.0) for i in range(4)]
         out_b, _ = self.run_(
             cards4, [],
@@ -276,7 +276,7 @@ class SimulateTest(unittest.TestCase):
         )
         at0 = sorted(n for n, v in out_b.items() if v[0] == 0.0)
         self.assertEqual(at0, ["hi1", "hi2", "hi3", "lo1"])
-        # t=30m 第一批结束后，lo 的 since 已在 t=0 重置，u_hi 第 4 行（hi4）仍先于 lo2..lo4 占卡，不会再触发虚假 starve
+        # t=30m 4 张卡空出：u_lo 至多再获 1 条保底（lo2），随即进入 act_owners，u_hi 第 4 行（hi4）同刻立即放行不被连环压后
         self.assertEqual(out_b["hi4"][0], 30.0)
 
     def test_simulate_starve_runs_zero_vram_and_release_at_t1(self):
@@ -337,6 +337,27 @@ class SimulateTest(unittest.TestCase):
             pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
         )
         self.assertEqual((out_rs["old_r"][0], out_rs["hi1"][0], out_rs["new_r"][0]), (0.0, 30.0, 60.0))
+
+        # 预审 P1 回归：上游 job_a 初始 ends 估晚（+60m），本遍实际在 t=0 开跑并于 +10m 提前完工时，
+        # 下游 job_b 在 d > t 时绝不提前锁死 row_since，必须在 +10m 立即开跑而非被推迟到 +60m！
+        out_early, _ = self.run_(
+            [(0, "A", 40000.0), (1, "B", 40000.0)], [],
+            [self.q("p1", [self.job("job_a", 20.0, 10)], since=0),
+             self.q("p2", [self.job("job_b", 20.0, 10, deps=["p1/job_a"])], since=0)],
+            pol=pol, ends={("p1", "job_a"): self.now + 3600},
+        )
+        self.assertEqual((out_early["job_a"][0], out_early["job_b"][0]), (0.0, 10.0))
+
+        # 预审 P2 回归：par=2 队列在 t=0 因瞬态 CFS 限流（wpar=1, gpar_until=now+60）且 1 条在跑（1m 后结束）导致 t=0 时 win=[]，
+        # 60s 后限流解除、lo_wait 进入窗口时必须仍读出显式 row_since 中的 5h 原始等待起点，抢先于高权重 hi_new 开跑！
+        out_wpar, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("lo", "lo_run", 1, 30000.0)],
+            [dict(self.q("lo", [self.job("lo_wait", 30.0, 30)], since=0),
+                  par=2, wpar=1, gpar_until=self.now + 60, row_since={"lo_wait": self.now - 5 * 3600}),
+             self.q("hi", [self.job("hi_new", 30.0, 30)], since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual((out_wpar["lo_wait"][0], out_wpar["hi_new"][0]), (1.0, 31.0))
 
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；

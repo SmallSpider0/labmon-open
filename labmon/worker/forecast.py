@@ -169,6 +169,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     stuck_res = {}          # 队列 key → 最后一次是不是卡在资源上（等时长不明的任务腾资源时据此解释）
     put = {q["key"]: set() for q in queues}                 # 各队列已排上的行（下标）
     row_since = {q["key"]: {} for q in queues}              # 各队列已进入等待窗口各行独立的等待起点（下标 → 时刻，同真放行 run_key 逐行保留，#876）
+    base_rs_map = {q["key"]: dict(q["row_since"]) if isinstance(q.get("row_since"), dict) else None for q in queues}
     init_done = [False]
     dead_idx = {q["key"]: {i for i, x in enumerate(q["jobs"]) if (q.get("par") or 1) > 1 and (q["project"], x["name"]) in dset} for q in queues}
     rows = [(y["project"], y["cards"], y["t0"], y["t1"]) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的）：算项目层全量用量
@@ -334,15 +335,15 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
                 if win:
                     blocked.pop(k, None)
-                base_rs = q.get("row_since")
+                base_rs = base_rs_map[k]
                 for i in win:
                     r_job = q["jobs"][i]
                     rs = row_since[k].get(i)
                     if rs is None:
-                        if not init_done[0]:
-                            rs = base_rs.get(r_job["name"], t) if isinstance(base_rs, dict) else q["since"]
+                        if base_rs is not None:
+                            rs = base_rs.pop(r_job["name"], t)
                         else:
-                            rs = t
+                            rs = q["since"] if not init_done[0] else t
                         row_since[k][i] = rs
                     r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=q["allowed"],
                              par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
@@ -351,11 +352,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     d = _DP.dep_end(_DP.dep_keys(r), rs, ends, dead) if _DP.dep_keys(r) else None
                     if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）
                         blocked.setdefault(k, r)
-                    elif d is not None and d > t:     # 依赖还没满足：不参加这一轮，到时再看
-                        row_since[k][i] = max(rs, d)
+                    elif d is not None and d > t:     # 依赖还没满足：不参加这一轮，到时再看（不提前覆写 row_since，防多遍收敛上游提前完工锁死下界）
                         push(d)
                     else:
-                        if d is not None:             # 等依赖的时间不算排队（同真放行：仅更新本行起点，不覆盖同窗口其他行）
+                        if d is not None:             # 等依赖的时间不算排队（同真放行：仅依赖真正满足时更新本行起点，不覆盖同窗口其他行）
                             row_since[k][i] = r["since"] = max(rs, d)
                         reqs.append(r)
             init_done[0] = True
@@ -817,7 +817,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         dead_i = {i for i, x in enumerate(L["jobs"]) if par_l > 1 and (L["project"], x["name"]) in dset}
         st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
                    "dead_i": dead_i, "dead_blocked": None,
-                   "since": L["since"], "row_since": {}, "blocked": None, "gang": None, "never": None, "why": None,
+                   "since": L["since"], "row_since": {},
+                   "base_rs": dict(L["row_since"]) if isinstance(L.get("row_since"), dict) else None,
+                   "blocked": None, "gang": None, "never": None, "why": None,
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
     active_sim = []
@@ -880,15 +882,15 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 s["dead_blocked"] = first_dead
             if win:
                 s["blocked"] = s["gang"] = None
-            base_rs = L.get("row_since")
+            base_rs = s["base_rs"]
             for i in win:
                 r, dk = L["jobs"][i], s["dk"][i]
                 rs = s["row_since"].get(i)
                 if rs is None:
-                    if not init_done[0]:
-                        rs = base_rs.get(r["name"], t) if isinstance(base_rs, dict) else s["since"]
+                    if base_rs is not None:
+                        rs = base_rs.pop(r["name"], t)
                     else:
-                        rs = t
+                        rs = s["since"] if not init_done[0] else t
                     s["row_since"][i] = rs
                 d = _DP.dep_end(dk, rs, ends, dead) if dk else None
                 if dk and d is None:              # 依赖满足不了或不知道何时满足：占着窗口的这一格
@@ -897,8 +899,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if r.get("gang"):                 # 成组的行不排（同组凑不齐真放行也不放）：占着窗口的这一格
                     s["gang"] = i if s["gang"] is None else s["gang"]
                     continue
-                if d is not None and d > t:
-                    s["row_since"][i] = max(rs, d)
+                if d is not None and d > t:       # 依赖未满足不提前覆写 row_since，防上游提前完工锁死 dep_end 下界
                     push(d)
                     continue
                 eff_since = max(rs, d) if d is not None else rs

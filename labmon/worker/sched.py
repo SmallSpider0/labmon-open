@@ -949,6 +949,23 @@ def _peer_run_end(j, host_ends=None, now=None):
     return end, has_info, False
 
 
+def shared_claim_fresh(who, ct0, now, peer_st=None, sc_set=None, gone=(), self_host=None, allow_self=False):
+    """共享清单实时 current 认领行是否在当前份额口径内且未过期（peer_starve_runs 与 Worker.start 撞车共用，#876）：
+    - 过滤已归还主机（gone）与份额口径外主机（sc_set）；
+    - who 为本机时仅 allow_self=True 放行（start 满 par 撞车认本机刚放行行；peer_starve_runs 只看他机）；
+    - 他机认领须在新鲜 peer_st 中在线，或认领起算未超过 STATUS_STALE_S（过滤失联冻结认领，防永久锁死防饿死）。"""
+    if who and who in (gone or ()):
+        return False
+    if self_host and who == self_host:
+        return bool(allow_self)
+    if sc_set is not None and who and who not in sc_set:
+        return False
+    if who and who not in (peer_st or {}):
+        if not (ct0 and now is not None and now - ct0 <= _C.STATUS_STALE_S):
+            return False
+    return True
+
+
 def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, shared_claims=None, self_host=None, peer_all=None):
     """防饿死零在跑判定与推演共用的同伴活跃非占位 GPU 任务唯一提取器（#876）：
     真放行 Worker.tick（经 active_gpu_runs）、单机推演 simulate、积压推演 backlog_sched、plan_key 与 FitHost.queue_block 共用。
@@ -1023,11 +1040,9 @@ def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, 
             continue
         proj, who, ct0 = item[0], item[1], item[2]
         cname = item[3] if len(item) >= 4 else None
-        if not proj or not who or (self_host and who == self_host):
+        if not proj or not who:
             continue
-        if sc_set is not None and who not in sc_set:
-            continue
-        if who not in (peer_st or {}) and not (ct0 and now is not None and now - ct0 <= _C.STATUS_STALE_S):
+        if not shared_claim_fresh(who, ct0, now, peer_st=peer_st, sc_set=sc_set, self_host=self_host, allow_self=False):
             continue
         if cname and (who, proj, cname) in seen_running:
             continue
@@ -1045,9 +1060,10 @@ def peer_starve_runs(pol, peer_by=None, peer_st=None, peer_ends=None, now=None, 
 
 def starve_plan_key(pol, runs=(), now=None):
     """供 Worker.forecast 缓存键 plan_key 使用的防饿死活跃签名（#876）：
-    记录各活跃主体的键及稳定预计结束分钟（按分取整；未知时长或超时滚动 _overrun 记 None 防每分钟打穿缓存），
+    按主体归并：若某主体存在任一未知时长（t1=None，含本机运行项）或超时滚动（_overrun）活跃任务，则该主体记 None
+    （吞掉同主体在 peer_by 中每分钟滚动的合成 now+1800，防打穿缓存）；仅当该主体全部活跃行均有稳定有限预计结束时才保留按分取整集合，
     确保同伴 ngpu > 0、vram = 0 任务的新增、消失或预计结束变化当轮立刻重推。"""
-    items = set()
+    by_owner = {}
     for row in runs or ():
         proj, end = None, None
         if isinstance(row, str):
@@ -1070,9 +1086,15 @@ def starve_plan_key(pol, runs=(), now=None):
             proj = p
             end = None if t1 is None else round(t1 / 60)
         ok = starve_owner(pol, proj)
-        if ok is not None:
-            items.add((ok, end))
-    return tuple(sorted(items, key=lambda x: (x[0], -1 if x[1] is None else x[1])))
+        if ok is None:
+            continue
+        if end is None:
+            by_owner[ok] = None
+        elif ok not in by_owner:
+            by_owner[ok] = {end}
+        elif by_owner[ok] is not None:
+            by_owner[ok].add(end)
+    return tuple((ok, None if ends is None else tuple(sorted(ends))) for ok, ends in sorted(by_owner.items()))
 
 
 def starve_active_owners(pol, runs=(), now=None):

@@ -941,6 +941,36 @@ class PoolSingleHoldTest(unittest.TestCase):
         )
         self.assertTrue(any(x[0] == "p_low1" and x[1] == "h1" and x[3] == "gpu_row" for x in w2.shared_claims_active))
 
+        # 5) 预审 P2 回归（与 peer_starve_runs 同源过期口径）：par=2 共享清单含失联超 STATUS_STALE_S（1h 前）且未标 gone 的 h_dead 冻结 GPU 认领
+        #    + 在线 h3 刚领走的纯 CPU 行导致满 par 撞车（同时覆盖分支 4 满 par 与分支 2 被占行）：
+        #    真实 peers() + start() 经 shared_claim_fresh 过滤过期认领，返回 SKIP（非 SKIP_ACTIVE），
+        #    不写入 shared_claims_active、不误扣 u_low 防饿死名额，keep_stale 优先于 hi_stale，与 peer_starve_runs 100% 一致！
+        pol2["pool_hosts"] = ["h1", "h2", "h3", "h_dead"]
+        w2._tick_pol = pol2
+        self.hosts.status("h1", age=1.0, share={"run": []}, running=[])
+        self.hosts.status("h3", age=1.0, share={"run": []}, running=[])
+        self.hosts.status("h_dead", age=3600.0, share={"run": []}, running=[])   # 失联超 STATUS_STALE_S 且未标 gone
+        w2.peer_t = 0
+        w2.peers(now, every=0)
+        self.assertIn("h3", w2.peer_st)
+        self.assertNotIn("h_dead", w2.peer_st)
+
+        def _inject_stale_par2(q_a):
+            self.m.claim_try(q_a, "frozen_gpu", "h_dead", now - 3600)
+            self.m.claim_try(q_a, "live_cpu", "h3", now)
+
+        run_case(
+            "stale",
+            ["# labmon: par=2",
+             "wait_gpu|sleep 10   # gpus=1 vram=50 est_min=30",
+             "frozen_gpu|sleep 10   # gpus=1 vram=50 est_min=30",
+             "live_cpu|sleep 10   # gpus=0 cpus=2 est_min=30"],
+            _inject_stale_par2,
+            "keep_stale",
+        )
+        self.assertEqual(w2.shared_claims_active, [])
+        self.assertEqual(w2.peer_gpu_runs(now, pol2), [])
+
     def test_starve_scenario_c_non_holder_preempts_when_fits_and_releases_holder(self):
         # #876 场景 C（多机共有池，旧代码必失败）：
         # 真正 0 卡运行且等满 4h 的共享任务，在非 holder 机（带 no_hold="h1"）刚好有空位时压过未满 4h 的高权重任务立刻抢跑，
@@ -1176,6 +1206,26 @@ class PoolSingleHoldTest(unittest.TestCase):
         w2.peers(now + 80, every=0)
         w2.forecast(qs2, reqs2, limits, now + 80, pol2)
         self.assertEqual(w2.plan["t"], t_over)
+
+        # 3d) 预审 Nit-3 回归：同伴有未知时长（plan t1=None）且 cards>0 的 GPU 任务，share.run 会按 now+1800 每分钟滚动，
+        #     starve_plan_key 按主体归并（任一 None 则整主体记 None），80s 后不打穿 plan_key 缓存！
+        for dt_s in (20, 100):
+            self.hosts.status(
+                "h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None},
+                shared_room=self._make_peer_room(now + dt_s, ngpus=1, jobs=[]), info=w1.info, room={"other_cpu": None},
+                gpu_procs=[], external=[], overrides=[],
+                share={"run": [["p_low_zero", 0.5, now - 600, now + dt_s + 1800, []]]},
+                running=[{"project": "p_low_zero", "name": "unk_gpu", "gpus": ["GPU-h1-0"], "vram": 10.0, "t0": now - 600, "est_min": None, "hold": False}],
+                plan={"t": now + dt_s, "lanes": [{"project": "p_low_zero", "kind": "queue",
+                                                  "jobs": [{"name": "unk_gpu", "run": True, "t0": round(now - 600), "t1": None, "gpus": [0]}]}]},
+            )
+            w2.peer_t = 0
+            w2.peers(now + dt_s, every=0)
+            w2.forecast(qs2, reqs2, limits, now + dt_s, pol2)
+            if dt_s == 20:
+                t_unk = w2.plan["t"]
+            else:
+                self.assertEqual(w2.plan["t"], t_unk)
 
         # 4) 推演时间轴释放：h2 卡上跑着他人 20 分钟任务（挡到 +20m），h1 上 vram=0 任务在 +15m 结束 →
         #    到 +20m 腾卡时 u_low 自动恢复 0 卡真饿死资格，forecast 先排 low_wait (+20m) 再排 hi_new (+50m)

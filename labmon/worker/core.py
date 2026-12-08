@@ -663,8 +663,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             att = None
             if q.get("shared"):                      # 共享清单（#581）：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
                 raced_gpu = []
+                now_t = _C.time.time()
                 try:
-                    att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), raced_gpu=raced_gpu)
+                    att, why, raced = _Q.claim_try(q, job["name"], self.host, now_t, raced_gpu=raced_gpu)
                 except OSError as e:
                     return "清单锁不上或状态读不了（%s），这次不放" % e, False
                 if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件（#798/#876）
@@ -672,15 +673,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     sc = (getattr(self, "_tick_pol", None) or {}).get("pool_hosts")
                     sc_set = None if sc is None else set(sc)
                     gone = getattr(self, "gone", None) or ()
+                    seen_sc = {(x[0], x[1], x[3] if len(x) >= 4 else None) for x in self.shared_claims_active}
                     has_active_gpu = False
                     for cname, cwho, ct0 in raced_gpu:
-                        if cwho and cwho in gone:
-                            continue
-                        if sc_set is not None and cwho and cwho not in sc_set:
+                        if not _S.shared_claim_fresh(cwho, ct0, now_t, peer_st=self.peer_st, sc_set=sc_set, gone=gone, self_host=self.host, allow_self=True):
                             continue
                         has_active_gpu = True
                         if cwho and cwho != self.host and q.get("project"):
-                            self.shared_claims_active.append((q["project"], cwho, ct0, cname))
+                            ck = (q["project"], cwho, cname)
+                            if ck not in seen_sc:
+                                seen_sc.add(ck)
+                                self.shared_claims_active.append((q["project"], cwho, ct0, cname))
                     return _S.SKIP_ACTIVE if has_active_gpu else _S.SKIP
                 if why:
                     return why, False

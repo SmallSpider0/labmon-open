@@ -964,7 +964,7 @@ class BacklogFairShareTest(UnitBase):
         at0 = sorted(n for n, (t0, _) in got_b.items() if t0 == 0)
         self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 1, (at0, got_b))
         self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 3, (at0, got_b))
-        # t=60m 时 Bob 第 1 行结束、清单 since 已在 t=0 重置，Alice 第 4 行 a4 仍按 fair_key 优先放行
+        # t=60m 4 张卡空出：Bob 至多再获 1 条保底，随即进入 act_owners，Alice 第 4 行 a4 同刻立即放行不被连环压后
         self.assertEqual(got_b["a4"][0], 60, got_b)
 
 
@@ -1182,6 +1182,31 @@ class BacklogFairPerfTest(UnitBase):
         md = {e["name"]: (e["t0"] - T) / 60 for e in out_d}
         self.assertEqual((md["cpu_a"], md["gpu_b"], md["hi_gpu"]), (0.0, 10.0, 40.0))
 
+        # 预审 P1 回归：backlog_sched 中上游 job_a 初始 ends 估晚（+60m），实际 +10m 提前完工 →
+        # 下游 job_b 绝不因 d > t 提前锁死 row_since，必须在 +10m 立即开跑！
+        lists_early = [
+            {"key": "q1", "project": "lo", "par": 1, "since": T, "run": [], "hosts": ["h1"], "jobs": [row("job_a", 10, vram=20.0)]},
+            {"key": "q2", "project": "hi", "par": 1, "since": T, "run": [], "hosts": ["h1"], "jobs": [row("job_b", 10, vram=20.0, deps=["lo/job_a"])]},
+        ]
+        out_e, _ = self.m.backlog_sched(
+            T, lists_early, {"h1": view((0, 40), (0, 40))},
+            ends={("lo", "job_a"): T + 3600}, pol=pol,
+        )
+        me = {e["name"]: (e["t0"] - T) / 60 for e in out_e}
+        self.assertEqual((me["job_a"], me["job_b"]), (0.0, 10.0))
 
-
+        # 预审 P2 回归：backlog_sched 中清单初始 run 占满 par（t=0 时 win=[]），1m 后结束腾出窗口，
+        # 显式 row_since 中已等 5h 的 lo_wait 仍准确读出 5h 等待起点（不被 init_done 门控抹平），抢先于 hi_new 开跑！
+        lists_rs = [
+            {"key": "q_lo", "project": "lo", "par": 1, "since": T, "run": [["lo", "prev_run", T + 60]], "hosts": ["h1"],
+             "row_since": {"lo_wait": T - 5 * 3600}, "jobs": [row("lo_wait", 30, vram=30.0)]},
+            {"key": "q_hi", "project": "hi", "par": 1, "since": T - 30, "run": [], "hosts": ["h1"],
+             "jobs": [row("hi_new", 30, vram=30.0)]},
+        ]
+        out_r, _ = self.m.backlog_sched(
+            T, lists_rs, {"h1": view((1, 40))},
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        mr = {e["name"]: (e["t0"] - T) / 60 for e in out_r}
+        self.assertEqual((mr["lo_wait"], mr["hi_new"]), (1.0, 31.0))
 
