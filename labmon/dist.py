@@ -942,6 +942,7 @@ def failed_wait(commit: str | None, t: float | None = None) -> str | None:
 HEAD_RE = re.compile(r"#{1,6}\s+(.+?)\s*")
 _MD_TABLE_SEP_RE = re.compile(r"\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?")
 _MD_LIST_BULLET_RE = re.compile(r"^[-*+]\s+")
+_SKILL_SECTION_SUFFIX_RE = re.compile(r"(?:「[^」]*」)*(?:（删了(?:「[^」]*」)+）)?$")
 SKILL_SUMMARY_MAX_LINES = 12
 SKILL_SUMMARY_MAX_CHARS = 1200
 SKILL_SUMMARY_LINE_CHARS = 140
@@ -1017,18 +1018,16 @@ def skill_changes_text(changes: list[str]) -> str:
 
 
 def _parse_skill_change(item: str) -> tuple[str, str]:
-    """解析 skill_changes 单项，返回 (kind, rel_path)；kind 为 added / removed / modified。"""
-    name = item.strip()
-    kind = "modified"
-    if name.startswith("新增 "):
-        kind, name = "added", name[len("新增 "):]
-    elif name.startswith("删了 "):
-        kind, name = "removed", name[len("删了 "):]
-    for sep in ("「", "（"):
-        idx = name.find(sep)
-        if idx != -1:
-            name = name[:idx]
-    return kind, name.strip()
+    """解析 skill_changes 单项，返回 (kind, rel_path)；kind 为 added / removed / modified。
+    先保留尾部空白识别 '新增 '/'删了 ' 前缀（防孤立前缀误判为文件名）；仅 modified 项从末尾剥离节名标注，保护含全角括号的文件名。"""
+    raw = item.lstrip()
+    if raw.startswith("新增 "):
+        return "added", raw[len("新增 "):].strip()
+    if raw.startswith("删了 "):
+        return "removed", raw[len("删了 "):].strip()
+    name = raw.strip()
+    name = _SKILL_SECTION_SUFFIX_RE.sub("", name).strip()
+    return "modified", name
 
 
 def skill_read_paths(changes: list[str] | None, *, base: Path | None = None,
@@ -1045,9 +1044,12 @@ def skill_read_paths(changes: list[str] | None, *, base: Path | None = None,
         if not isinstance(item, str):
             continue
         kind, rel = _parse_skill_change(item)
-        rel = rel.replace("\\", "/").lstrip("/")
+        rel = rel.replace("\\", "/")
         p = Path(rel)
-        if not rel or p.is_absolute() or p.drive or re.match(r"^[A-Za-z]:", rel) or any(part in ("", ".", "..") for part in rel.split("/")):
+        if (
+            not rel or rel.startswith("/") or p.is_absolute() or p.drive
+            or re.match(r"^[A-Za-z]:", rel) or any(part in ("", ".", "..") for part in rel.split("/"))
+        ):
             continue
         has_any = True
         if kind == "removed" or rel in seen:
@@ -1202,10 +1204,10 @@ def _diff_text_lines(old_text: str, new_text: str, line_chars: int) -> list[tupl
             added = [c for c in new_norm if c not in old_set]
             removed = [c for c in old_norm if c not in new_set]
             if added:
-                for idx, c in enumerate(added):
+                for c in added:
                     focus = None
                     if removed:
-                        ref = removed[idx] if len(added) == len(removed) else max(removed, key=lambda o: _first_diff_pos(o, c))
+                        ref = max(removed, key=lambda o: _first_diff_pos(o, c))
                         pos = _first_diff_pos(ref, c)
                         if pos > 0:
                             focus = pos

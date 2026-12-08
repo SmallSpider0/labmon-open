@@ -344,8 +344,21 @@ class ClientDistTest(unittest.TestCase):
             paths = dist.skill_read_paths([
                 "alerts.md「看板自身」", "SKILL.md「红线」", "SKILL.md「跑和盯」",
                 "新增 colab.md", "删了 gone.md", "../escape.md", r"..\win.md", "C:/evil.md",
+                "/etc/passwd", r"\win\abs.md", r"\\unc\share\a.md", "//unc/share/b.md",
+                "删了 ", "新增 ", "  删了  ",
             ])
             self.assertEqual([str(entry / "SKILL.md"), str(entry / "alerts.md"), str(entry / "colab.md")], paths)
+            # 非法绝对路径（含带删了前缀）不洗白、也不把 has_any 误置为 True
+            self.assertEqual([], dist.skill_read_paths(["/etc/passwd", r"\\unc\share\a.md", "删了 /etc/passwd", "删了 ", "新增 "]))
+            # 含全角括号/引号的文件名在新增、修改（带节名/无节名）、删除与响应头编解码下均保持完整不误截
+            self.assertEqual(
+                [str(entry / "指南（旧）.md"), str(entry / "notes（v1）.txt"), str(entry / "「笔记」.md")],
+                dist.skill_read_paths(["新增 指南（旧）.md", "notes（v1）.txt", "「笔记」.md「红线」（删了「旧节」）"]),
+            )
+            self.assertEqual(
+                ["指南（旧）.md", "删了 指南（旧）.md"],
+                dist.decode_skill_header(dist.encode_skill_header(["指南（旧）.md「红线」"]) + "," + dist.encode_skill_header(["删了 指南（旧）.md"])),
+            )
             # 仅删除文件时回退到 SKILL.md，不指向已不存在的文件
             self.assertEqual([str(entry / "SKILL.md")], dist.skill_read_paths(["删了 gone.md"]))
             self.assertEqual(["SKILL.md", "alerts.md"], dist.skill_read_paths(["alerts.md「任务」", "SKILL.md「红线」"], include_base=False))
@@ -483,6 +496,24 @@ class ClientDistTest(unittest.TestCase):
         self.assertEqual(len(adj_sum), 2, adj_sum)
         self.assertIn("规则甲新尾。", adj_sum[0])
         self.assertIn("规则乙新尾。", adj_sum[1])
+        # 同 hunk 内两条不同前缀超长规则换序并同时改尾，均按最长公共前缀对齐 focus_pos 保留尾部改动
+        swap_old, swap_new = self.root / "long-swap-old", self.root / "long-swap-new"
+        for d in (swap_old, swap_new):
+            d.mkdir()
+        pref_a = "**规则甲前缀**：" + "长期执行实验任务与队列调度须遵守统一隔离约定与核查步骤" * 6
+        pref_b = "**规则乙前缀**：" + "共享盘读写缓存与远端临时实例回收须遵循标准化落盘与校验流程" * 6
+        self.assertGreater(len(pref_a), dist.SKILL_SUMMARY_LINE_CHARS)
+        self.assertGreater(len(pref_b), dist.SKILL_SUMMARY_LINE_CHARS)
+        (swap_old / "SKILL.md").write_text(f"## 红线\n- {pref_a}，甲旧尾。\n- {pref_b}，乙旧尾。\n", encoding="utf-8")
+        (swap_new / "SKILL.md").write_text(f"## 红线\n- {pref_b}，乙新尾。\n- {pref_a}，甲新尾。\n", encoding="utf-8")
+        swap_sum = dist.skill_diff_summary(swap_old, swap_new)
+        self.assertEqual(len(swap_sum), 2, swap_sum)
+        self.assertIn("乙新尾。", swap_sum[0])
+        self.assertIn("甲新尾。", swap_sum[1])
+        for line in swap_sum:
+            body = line.split("] + ", 1)[1]
+            self.assertLessEqual(len(body), dist.SKILL_SUMMARY_LINE_CHARS, body)
+
         # 极小 line_chars 同样严守长度上限不越界
         for lim in (2, 10, 24):
             tiny = dist.skill_diff_summary(adj_old, adj_new, line_chars=lim)
