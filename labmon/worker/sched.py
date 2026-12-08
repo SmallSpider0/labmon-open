@@ -1898,7 +1898,7 @@ class SchedMixin:
             ci = u2i.get(g.get("uuid"))
             if _K.ka_card_stuck(ks, ci):
                 stuck[g["uuid"]] = stuck.get(g["uuid"], 0.0) + g["mb"]
-            elif can_reclaim:
+            elif can_reclaim and self.ka_card_reclaimable(ci, ks):
                 ka_rec[g["uuid"]] = ka_rec.get(g["uuid"], 0.0) + g["mb"]
         unacct = self.other.get("unacct") or {}
         unacct_busy = {u for u, v in unacct.items() if v.get("busy")}
@@ -1922,7 +1922,7 @@ class SchedMixin:
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})
         mem_room, mem_margin = self._mem_bounds()
-        snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and not _K.ka_card_stuck(ks, u2i.get(g.get("uuid"))))]
+        snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
         return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,

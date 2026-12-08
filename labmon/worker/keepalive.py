@@ -574,6 +574,18 @@ class KeepaliveMixin:
             out["gpus"] = sorted(stuck)
         return out
 
+    def ka_card_reclaimable(self, card_idx, stuck=None):
+        """某张卡上的可控保活此刻在真放行快照中是否允许预先加回显存/从独占 gp 中忽略（唯一实现，snapshot 与 ka_stop_for_launch 共用，#889）：
+        未配置保活目录、已进入 ka_stuck 或近期停保活失败尚未清零（ka_fails）的卡一律不可乐观回收。"""
+        if not self.ka_reg:
+            return False
+        ks = self.ka_stuck() if stuck is None else stuck
+        if ka_card_stuck(ks, card_idx):
+            return False
+        if card_idx is None:
+            return not self.ka_fails
+        return card_idx not in self.ka_fails
+
     def _ka_prune_mine(self, by):
         """对照当前实测保活表 by 清理已消失或出生时钟对不上的 self.ka_mine_by 记录。"""
         if not self.ka_mine_by:
@@ -698,7 +710,8 @@ class KeepaliveMixin:
         - 仅停本次选中的卡（excl == 'host' 时停全卡），绝不干扰其余闲卡正在运行的保活；
         - 单卡或已在 gpu_state 中停净的卡直接短路、零额外 ka.sh 调用；
         - 成功停下后同步清理内存态 self.gp / apps_buf 并刷新 gpus_buf 实测空闲；
-        - 若停保活失败且目标卡尚未进入 ka_stuck（快照里刚加回过保活显存），返回 (原因, False) 阻止本次放行防 OOM。"""
+        - 凡停前尚未处于 ka_stuck（且非本轮 gpu_state 已试停失败而未在快照回收）的目标卡，只要停保活失败（无论是否刚达到 ka_stuck 门槛），
+          一律返回 (原因, False) 拒绝沿用停止前可能虚增显存/过滤 gp 的快照放行，下轮按更新后的实测显存与 stuck 状态重评防 OOM。"""
         if not self.ka_reg:
             return None
         all_cards = self.ka_cards()
@@ -717,42 +730,48 @@ class KeepaliveMixin:
         if _C.read(pidf) != str(os.getpid()):
             os.makedirs(self.ka_reg, exist_ok=True)
             _C.write(pidf, str(os.getpid()))
+        ks_before = self.ka_stuck()
+        tried = getattr(self, "_ka_tried_fail", None)
+        if tried is None:
+            tried = self._ka_tried_fail = set()
         by = self.ka_groups_by_gpu()
         hit_cards, _, has_unscoped = self._ka_on_cards(by, target)
+        # 停前已进入 ka_stuck 或本轮 gpu_state 已试停失败的卡，snapshot 未回收其显存且未从独占 gp 剔除，无需在此重复阻塞停保活
+        stop_cards = {c for c in hit_cards if not ka_card_stuck(ks_before, c) and c not in tried}
+        still_stuck = hit_cards - stop_cards
         now = _C.time.time()
         single_host = len(all_set) <= 1
-        if hit_cards:
-            stop_arg = None if (single_host or has_unscoped or hit_cards == all_set) else sorted(hit_cards)
+        if stop_cards:
+            stop_arg = None if (single_host or has_unscoped or stop_cards == all_set) else sorted(stop_cards)
             why = self.ka_stop(stop_arg)
             self._ka_stop_t = now
             if why is None:
-                if single_host or hit_cards == all_set:
+                if single_host or stop_cards == all_set:
                     self.wlog("停 GPU 保活")
                 else:
-                    self.wlog("放行前停 GPU 保活（卡 %s）" % ",".join(str(i) for i in sorted(hit_cards)))
-                for c in target:
+                    self.wlog("放行前停 GPU 保活（卡 %s）" % ",".join(str(i) for i in sorted(stop_cards)))
+                for c in target - still_stuck:
                     self.ka_stop_by[c] = now
                     self.ka_idle_by[c] = 0
                     self.ka_why_by.pop(c, None)
-                self.ka_note(None, gpus=sorted(hit_cards))
-                self._ka_drop_gp(hit_cards)
+                self.ka_note(None, gpus=sorted(stop_cards))
+                self._ka_drop_gp(stop_cards)
                 if apps_buf is not None:
                     i2u = self._ka_idx_to_uuid()
-                    drop_u = None if (single_host or hit_cards == all_set) else {i2u[c] for c in hit_cards if c in i2u}
+                    drop_u = None if (single_host or stop_cards == all_set) else {i2u[c] for c in stop_cards if c in i2u}
                     apps_buf[:] = [g for g in apps_buf if not (g.get("owner") == "keepalive" and (drop_u is None or g.get("uuid") in drop_u))]
                 if gpus_buf is not None:
                     fresh_g = _M.query_gpus(mps_vram_gb=self._mps_vram_gb)
                     if fresh_g:
                         gpus_buf[:] = fresh_g
             else:
-                for c in hit_cards:
+                for c in stop_cards:
                     self.ka_stop_by.pop(c, None)
-                self.ka_note(why, gpus=sorted(hit_cards))
-                ks = self.ka_stuck()
-                if any(not ka_card_stuck(ks, c) for c in hit_cards):
-                    return ("放行前停卡 %s 保活失败（%s），下一轮重试" % (",".join(str(i) for i in sorted(hit_cards)), why), False)
+                tried.update(stop_cards)
+                self.ka_note(why, gpus=sorted(stop_cards))
+                return ("放行前停卡 %s 保活失败（%s），下一轮按实测显存重评" % (",".join(str(i) for i in sorted(stop_cards)), why), False)
         else:
-            for c in target:
+            for c in target - still_stuck:
                 self.ka_stop_by.setdefault(c, self._ka_stop_t)
                 self.ka_idle_by[c] = 0
                 self.ka_why_by.pop(c, None)
@@ -836,6 +855,10 @@ class KeepaliveMixin:
                 else:
                     for c in hit_cards:
                         self.ka_stop_by.pop(c, None)
+                    tried = getattr(self, "_ka_tried_fail", None)
+                    if tried is None:
+                        tried = self._ka_tried_fail = set()
+                    tried.update(hit_cards)
                 self.ka_note(why, gpus=sorted(hit_cards))
             quiet_need = sorted(need_set - hit_cards)
             if quiet_need:
@@ -958,8 +981,8 @@ class KeepaliveMixin:
                     self.wlog("拉起 GPU 保活" + ("" if rc == 0 else "失败（退出码 %d）" % rc))
                 else:
                     self.wlog("拉起 GPU 保活（卡 %s）" % ",".join(str(i) for i in ready) + ("" if rc == 0 else "失败（退出码 %d）" % rc))
-                if rc == 0:
-                    self.ka_mark(ready)
+                # 多卡批量启动即使部分卡失败返回非零，仍经 ka_mark 核对并登记本次已成功拉起的卡（ka_mark 按实测进程与日志核对，不凭退出码）
+                self.ka_mark(ready)
                 for c in ready:
                     self.ka_idle_by[c] = 0
                     self.ka_why_by.pop(c, None)

@@ -365,6 +365,26 @@ def _num(s, default=None):
         return default
 
 
+def _guard_identity(p1: int | None, reg_t: int, pgids: list[int], idents: dict) -> list | None:
+    """构造看板登记保活的空转身份（唯一实现，parse 与 analyze 共用，#889）：
+    - 单组沿用 [p1, reg_t, pgid, birth]；
+    - 多组按登记顺序写成 [p1, reg_t, "pg1,pg2", "b1,b2"]，与 _guard_stall / _guard_track / _guard_repair 及 fleet_guard.sh repair 端到端对齐。
+    缺少容器出生时钟或任一目标进程组未通过出生时钟核对返回 None。"""
+    if p1 is None or not pgids:
+        return None
+    pairs = []
+    for pg in pgids:
+        br = idents.get(str(pg))
+        if br is None:
+            br = idents.get(pg)
+        if br is None:
+            return None
+        pairs.append((pg, br))
+    if len(pairs) == 1:
+        return [int(p1), reg_t, pairs[0][0], pairs[0][1]]
+    return [int(p1), reg_t, ",".join(str(pg) for pg, _ in pairs), ",".join(str(br) for _, br in pairs)]
+
+
 def parse(raw: str) -> dict:
     """探针输出 → 样本：info、各卡、利用率采样、CPU、GPU 进程、PID 对照、进程表。"""
     sec, cur = {}, None
@@ -438,13 +458,14 @@ def parse(raw: str) -> dict:
                         if len(p) == 3 and all(x.isdigit() for x in p)}
     smp["p1"] = int(p1) if smp["started"] is not None else None
     smp["guard"] = None              # labmon 开的保活（fleet_guard.sh 登记的：单卡单组，多卡逗号分隔 + 可选第 7 列卡号映射，#889）
-    borns = {}
+    borns, idents, mismatch = {}, {}, False
     for l in sec.get("guard", []):
         p = l.split()
         if p[0] == "start" and len(p) >= 4 and p[1].isdigit() and p[3].isdigit():
             pgids = [int(x) for x in p[2].split(",") if x.isdigit()]
             if not pgids:
                 continue
+            borns, idents, mismatch = {}, {}, False
             raw_borns = p[5].split(",") if len(p) > 5 else []
             for idx_i, pg in enumerate(pgids):
                 if idx_i < len(raw_borns) and raw_borns[idx_i].isdigit():
@@ -466,17 +487,26 @@ def parse(raw: str) -> dict:
         elif smp["guard"] and p[0] == "yield_card" and len(p) >= 3 and p[1].isdigit():
             smp["guard"]["last_yield"] = {"t": int(p[1]), "gpus": p[2]}
         elif smp["guard"] and p[0] == "proc" and len(p) == 3 and all(x.isdigit() for x in p[1:]):
-            g = smp["guard"]
             pid, birth = map(int, p[1:])
             # 身份只比出生时钟（开机以来的时钟数）：与登记时记下的对得上才是那个进程，PID 复用、时钟跳变都不影响。
             # 登记里没有出生时钟的（11-17 以前的脚本写的）认不出身份：照样让路、停，只是不自动重开
-            if pid in borns and birth == borns[pid] and p1 is not None:
-                if pid == g["pgid"] and "pgids" not in g:
-                    g["identity"] = [int(p1), g["t"], pid, birth]
+            if pid in borns and p1 is not None:
+                if birth == borns[pid]:
+                    idents[str(pid)] = birth
                 else:
-                    g.setdefault("identities", {})[pid] = birth
-                    if len(g.get("pgids") or []) == 1 and pid == g["pgid"]:
-                        g["identity"] = [int(p1), g["t"], pid, birth]
+                    mismatch = True
+    if smp["guard"] and not mismatch and p1 is not None:
+        g = smp["guard"]
+        if "pgids" in g:
+            if idents:
+                g["identities"] = dict(idents)
+            ident = _guard_identity(int(p1), g["t"], g["pgids"], idents)
+            if ident is not None:
+                g["identity"] = ident
+        else:
+            ident = _guard_identity(int(p1), g["t"], [g["pgid"]], idents)
+            if ident is not None:
+                g["identity"] = ident
     return smp
 
 
@@ -725,6 +755,13 @@ def analyze(smp: dict, cfg: dict) -> dict:
         pgids = g.get("pgids") or ([g["pgid"]] if g.get("pgid") else [])
         live_pgs = {pg for pg in pgids if any(k in (ps.get(pg) or {}).get("args", "") for k in cfg["keepalive"])}
         g = {**g, "running": not g.get("end") and bool(live_pgs)}
+        if "pgids" in g and live_pgs:
+            live_ord = [pg for pg in pgids if pg in live_pgs]
+            ident = _guard_identity(smp.get("p1"), g["t"], live_ord, g.get("identities") or {})
+            if ident is not None:
+                g["identity"] = ident
+            else:
+                g.pop("identity", None)
         for w in work:
             w["ours"] = g["running"] and w["kind"] == "keepalive" and w["pid"] in live_pgs
         if g["running"] and g.get("identity") and all(w.get("ours") for w in work) and zero_cards:

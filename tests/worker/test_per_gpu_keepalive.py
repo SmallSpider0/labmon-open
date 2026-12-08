@@ -56,6 +56,10 @@ case "$act" in
     [ "${#gpus[@]}" -eq 0 ] && gpus=(0)
     touch "$MAP"
     for g in "${gpus[@]}"; do
+      if [ -s "$AGRI_ROOT/ka_fail_start" ] && [[ " $(cat "$AGRI_ROOT/ka_fail_start") " == *" $g "* ]]; then
+        fail_any=1
+        continue
+      fi
       if grep -Eq "^${g} " "$MAP"; then continue; fi
       pg=$((4100 + g))
       printf '%s %s\n' "$g" "$pg" >> "$MAP"
@@ -63,7 +67,7 @@ case "$act" in
       born=$(awk '{print $22}' "$LABMON_PROC/$pg/stat" 2>/dev/null || echo "$((10000 + g))")
       printf '%s RESTORED 进程组 %s 出生 %s；卡 %s；调用者 %s\n' "$ts" "$pg" "$born" "$g" "${KA_CALLER:-?}" >> "$EV"
     done
-    exit 0
+    exit "${fail_any:-0}"
     ;;
   stop)
     gpus=("$@")
@@ -416,6 +420,93 @@ class PerGpuKeepaliveTest(unittest.TestCase):
                 w4.keepalive(set())
         self.assertEqual(self._calls(), [])
         self.assertIn("查不到 GPU 进程状态", w4.ka_why or "")
+
+    def test_launch_stop_fail_entering_stuck_refuses_stale_reclaim_no_oom(self):
+        """回归（P1-2）：24 GiB 卡保活占 8 GiB（实余 16 GiB）、未限卡任务申 20 GiB；
+        首次停保活失败拒绝放行；达到 ka_stuck 门槛的那一次失败同样绝不可沿用停前虚增快照放行防 OOM；
+        进入 stuck 后下轮按实测 16 GiB 重评：20 GiB 拒放（或改选健康卡），10 GiB 非独占小任务安全放行。"""
+        with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-0:24576:16384:0,GPU-1:24576:16384:0"}):
+            w = self._mk_worker("h2", ncards=2, free_mb=16384.0, total_mb=24576.0)
+            for _ in range(2):
+                w.ka_checked = 0.0
+                w.keepalive(set())
+            (self.ka_dir / "ka_stuck_gpus").write_text("0\n")
+            w.gp = [
+                {"hpid": 4100, "pid": 4100, "mb": 8192.0, "uuid": "GPU-0", "owner": "keepalive", "ka": False, "job": None, "_j": None},
+                {"hpid": 4101, "pid": 4101, "mb": 8192.0, "uuid": "GPU-1", "owner": "keepalive", "ka": False, "job": None, "_j": None},
+            ]
+            w.gprocs = [{k: v for k, v in g.items() if k != "_j"} for g in w.gp]
+            gpus = [(0, "GPU-0", 16384.0), (1, "GPU-1", 16384.0)]
+            req20 = {"key": "k20", "kind": "queue", "project": "p1", "name": "big20", "ngpu": 1, "allowed": None,
+                     "excl": None, "vram": 20.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值",
+                     "cpus": 2, "cpu_src": "提示值", "tag": None, "hold": False, "dur": 10.0, "q": {"key": "q"}}
+            launched = []
+            w.start = lambda q, r, cs: launched.append((r["name"], [c["i"] for c in cs])) and None
+            # 1) 首次放行：快照回收卡 0 保活 8 GiB -> 24 GiB 选中卡 0，停保活失败拒绝放行
+            S1 = w.snapshot({}, gpus, w.gp, reclaim_ka=True)
+            cards1, why1, _ = self.m.place(req20, S1, time.time())
+            self.assertIsNone(why1)
+            self.assertEqual([c["i"] for c in cards1], [0])
+            res1 = w.launch(req20, cards1, gpus_buf=gpus, apps_buf=list(w.gp))
+            self.assertIsNotNone(res1)
+            self.assertFalse(res1[1])
+            self.assertEqual(launched, [])
+            self.assertIsNone(w.ka_stuck())
+            # 2) 拨过 KA_STUCK_S，直接再试沿用停前虚增选卡放行：本次失败恰好让卡 0 跃迁入 ka_stuck，仍必须拒绝放行防 OOM！
+            w.ka_fails[0]["t0"] -= self.m.KA_STUCK_S + 10
+            w._ka_tried_fail.clear()
+            res2 = w.launch(req20, cards1, gpus_buf=gpus, apps_buf=list(w.gp))
+            self.assertIsNotNone(res2)
+            self.assertFalse(res2[1])
+            self.assertEqual(launched, [])
+            self.assertEqual(w.ka_stuck()["gpus"], [0])
+            # 3) 进入 stuck 后快照按真实 16 GiB 算卡 0（ka_card_reclaimable(0) 为 False），卡 1 仍可回收 24 GiB：
+            self.assertFalse(w.ka_card_reclaimable(0))
+            self.assertTrue(w.ka_card_reclaimable(1))
+            S2 = w.snapshot({}, gpus, w.gp, reclaim_ka=True)
+            self.assertEqual([c["free"] for c in S2["cards"]], [16384.0, 24576.0])
+            # 仅限卡 0 的 20 GiB 任务直接因显存不足被 place 拒绝（绝不 OOM）
+            cards_only0, why_only0, _ = self.m.place(dict(req20, allowed=[0]), S2, time.time())
+            self.assertIsNone(cards_only0)
+            self.assertIsNotNone(why_only0)
+            # 未限卡的 20 GiB 任务自动绕开 stuck 的卡 0，选健康卡 1 精准停卡 1 安全放行
+            cards_alt, why_alt, _ = self.m.place(req20, S2, time.time())
+            self.assertIsNone(why_alt)
+            self.assertEqual([c["i"] for c in cards_alt], [1])
+            self.assertIsNone(w.launch(req20, cards_alt, gpus_buf=gpus, apps_buf=list(w.gp)))
+            self.assertEqual(launched, [("big20", [1])])
+            # 4) 仅限卡 0 的 10 GiB 非独占小任务按实测 16 GiB 可与 stuck 保活安全共跑
+            req10 = dict(req20, key="k10", name="small10", vram=10.0, allowed=[0])
+            cards10, why10, _ = self.m.place(req10, S2, time.time())
+            self.assertIsNone(why10)
+            self.assertEqual([c["i"] for c in cards10], [0])
+            self.assertIsNone(w.launch(req10, cards10, gpus_buf=gpus, apps_buf=list(w.gp)))
+            self.assertEqual(launched[-1], ("small10", [0]))
+            # 5) 核验 gpu_state 对 ka_fails 持续每轮重试停故障卡（推进 ka_stuck），绝不误停其余健康卡
+            w2 = self._mk_worker("h2b", ncards=2, free_mb=16384.0, total_mb=24576.0)
+            (self.ka_dir / "ka_map").write_text("0 4100\n1 4101\n")
+            (self.ka_dir / "ka.calls").write_text("")
+            w2.gp = list(w.gp)
+            w2.ka_fails = {0: {"t0": time.time() - self.m.KA_STUCK_S - 5, "n": 1, "why": "err", "said": False}}
+            active_req = {"key": "r0", "ngpu": 1, "excl": None, "allowed": None, "held": None, "dep": None, "stall": False, "no_hold": False}
+            w2.gpu_state([active_req], now=time.time())
+            self.assertEqual(w2.ka_stuck()["gpus"], [0])
+            self.assertEqual(self._calls(), ["stop 0"])
+            self.assertEqual(self._ka_map(), {0: 4100, 1: 4101})
+
+    def test_partial_start_failure_still_marks_started_cards(self):
+        """回归（P2-3 同模式）：worker 多卡批启部分卡成功、另一卡失败返回非零时，ka_mark 仍登记已启动卡并受信号保护。"""
+        with mock.patch.dict(os.environ, {"LABMON_GPUS": "GPU-0:24576:24576:0,GPU-1:24576:24576:0"}):
+            w = self._mk_worker("h2", ncards=2)
+            (self.ka_dir / "ka_fail_start").write_text("1\n")
+            for _ in range(2):
+                w.ka_checked = 0.0
+                w.keepalive(set())
+            self.assertEqual(self._ka_map(), {0: 4100})
+            self.assertIn("0", (w.ka_mine or {}).get("by_gpu", {}))
+            self.assertEqual(w.ka_mine_pgids(), {4100})
+            with self.assertRaises(ValueError):
+                w.send_signal({"pid": 4100, "kind": "queue"}, 15)
 
 
 if __name__ == "__main__":

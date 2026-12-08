@@ -549,7 +549,7 @@ worker 把各清单每个任务的预计时长写进 `status.json`（队列的 `
 **停不下来**（#102、#889）：要卡时 `ka.sh stop` 没停成（退出码非 0，原因取它标准错误的末行），或 `ka.sh status`/`running` 说没在跑、对应卡上却有它管的保活（`ka_owned`），都算一次没停成。
 单卡或某张卡连着没停成满 2 分钟（`KA_STUCK_S`）且至少两次，算 worker 停不了它：记一条“保活停不下”事件（`ka_stuck`：哪个保活、占多少、原因，借来的主机写“请对方停掉它或查 ka.sh”），
 状态的 `keepalive.stuck`（多卡另带 `gpus` 列表标明具体卡号）让 `labmon worker status` 改写“卡 … 上 worker 要卡时停它没停成（原因，几点起几次）”，工作台这台主机出给用户的告警。
-这时照放这张卡：真放行、推演、`fit` 与跨机快照经唯一纯函数 `keepalive.ka_card_stuck` 仅对卡住的卡按保活一直占着算，多卡机其余正常卡的可控保活仍照常回收、互不干扰；若某张卡首次在 `launch` 前停保活失败且尚未进入 `stuck`，会先暂缓该次放行并在下轮重试防 OOM。
+这时照放这张卡：真放行、推演、`fit` 与跨机快照经唯一纯函数 `keepalive.ka_card_stuck` 仅对卡住的卡按保活一直占着算，多卡机其余正常卡的可控保活仍照常回收、互不干扰；只要 `launch` 前对目标卡停保活失败（无论是否恰好在本次达到 `ka_stuck` 门槛），本轮一律拒绝沿用停止前可能已回收保活显存的快照放行，下轮按更新后的实测显存与 `ka_stuck` 状态重评防 OOM（`Worker.ka_card_reclaimable` 同步禁止对近期停失败未清零的卡乐观回收，且 `gpu_state` 持续重试直至停净或触发 `ka_stuck`）。
 worker 照旧每轮再停，停下了（或保活自己没了）当轮清掉、只写 worker.log；任务之间的空档不清，同一段只记一次事件，worker 重启接管时从上一份状态找回（含多卡 `ka_stop_gpus` 与 `stuck.gpus`）。
 借来的主机上对方另起、`ka.sh` 认不出的保活（下文「借来的主机上」）是另一回事：那张卡不放。
 worker 重启（部署的 `--replace`、`labmon worker start`、续租后拉起）不清零：新 worker 从上一份状态找回各次的时刻（`kafight.hits`），告警照样撑满 1 小时；

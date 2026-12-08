@@ -146,6 +146,26 @@ guard_multi_rewrite() {  # $1 登记时刻 $2 until $3 by $4 新 gmap $5 附加�
   } > "$ST"
 }
 
+guard_card_owned() {  # $1 status_map 输出 $2 卡号 $3 登记 PGID $4 登记出生时钟（可为 -）：核实该卡全部匹配脚本的保活进程都属于此唯一登记组（对齐单组 guard_owner，#889）
+  local sm=$1 gi=$2 pg=$3 br=${4:-} has_star=0 match_n=0 other_n=0 idx p
+  kill -0 "$pg" 2>/dev/null || return 1
+  if [[ "$br" =~ ^[0-9]+$ ]]; then
+    [ "$(proc_birth "$pg" 2>/dev/null)" = "$br" ] || return 1
+  fi
+  while read -r idx p; do
+    [ -n "$idx" ] && [ -n "$p" ] || continue
+    if [ "$idx" = "*" ]; then
+      has_star=1
+    elif [ "$idx" = "$gi" ]; then
+      if [ "$p" = "$pg" ]; then match_n=$((match_n + 1)); else other_n=$((other_n + 1)); fi
+    fi
+  done <<< "$sm"
+  [ "$match_n" -gt 0 ] && [ "$other_n" -eq 0 ] || return 1
+  # ka.sh stop 0 会同时停止未限卡的 * 进程，因此卡 0 存在任意 * 进程组时一律保持只读不误杀
+  if [ "$gi" = "0" ] && [ "$has_star" -ne 0 ]; then return 1; fi
+  return 0
+}
+
 watch_yield() {  # $1 进程组 $2 ka 命令 $3 登记时刻
   local gpu
   flock -w 15 9 || return
@@ -173,11 +193,14 @@ watch() {   # $1 盯到几点（epoch）$2 保活进程组 $3 ka 命令 $4 登�
 watch_yield_multi() {  # $1 ka 命令 $2 登记时刻 $3 卡映射(idx=uuid 空格分隔)
   local ka=$1 reg_t=$2 cards_kv=$3
   local -A cu=()
-  local pair item gi pg br gpu all_pgs=""
+  local pair item gi pg br gpu all_pgs="" sm rc
   local hit=() keep=()
   flock -w 15 9 || return 1
   guard_multi_read || return 1
   [ "$_GM_T" = "$reg_t" ] || return 1
+  # 让路前核实该卡全部匹配脚本的保活进程都属于已登记进程组：无法确认或混有用户自启保活时保持只读不误杀（#889）
+  sm=$(status_map "$ka"); rc=$?
+  [ "$rc" = 0 ] || return 0
   for pair in $cards_kv; do cu[${pair%%=*}]=${pair#*=}; done
   all_pgs=$_GM_PG
   IFS=, read -ra _items <<< "$_GM_MAP"
@@ -187,7 +210,7 @@ watch_yield_multi() {  # $1 ka 命令 $2 登记时刻 $3 卡映射(idx=uuid 空�
     kill -0 "$pg" 2>/dev/null || continue
     [ -n "${cu[$gi]:-}" ] || { keep+=("$item"); continue; }
     gpu=$(gpu_procs_card "$all_pgs" "${cu[$gi]}") || { keep+=("$item"); continue; }
-    if [ "${gpu#* }" -gt 0 ]; then
+    if [ "${gpu#* }" -gt 0 ] && guard_card_owned "$sm" "$gi" "$pg" "$br"; then
       hit+=("$gi")
     else
       keep+=("$item")
@@ -278,14 +301,14 @@ register_multi() {   # ka 命令、盯几秒、谁开的、pgids_csv、borns_csv
   by=${3//[[:space:]]/_}
   echo "start $now $4 $(( now + $2 )) $by $5 $6" > "$ST"
   if [ "$2" -gt 0 ]; then
-    ST="$ST" PROC="$PROC" setsid bash -c "$(declare -f gpu_procs_card guard_multi_read guard_multi_rewrite watch_yield_multi watch_multi); watch_multi \"\$@\"" _ \
+    ST="$ST" PROC="$PROC" setsid bash -c "$(declare -f gpu_procs_card status_map proc_birth guard_card_owned guard_multi_read guard_multi_rewrite watch_yield_multi watch_multi); watch_multi \"\$@\"" _ \
       "$(( now + $2 ))" "$1" "$now" "$7" </dev/null >/dev/null 2>&1 9>&- &
   fi
 }
 
 start_multi() {   # $1 ka 命令 $2 watch_s $3 by $4 可选 gpus_csv $5 cards 输出
   local ka=$1 watch_s=$2 by=$3 req_csv=${4:-} cards_txt=$5
-  local -A cu=() cur_pg=() reg_item=()
+  local -A cu=() cur_pgs=() reg_item=()
   local all_idx=() targets=() already=() busy_n=0 to_start=()
   local idx uu pg br sm rc all_pgs="" gpu cards_kv=""
   while read -r idx uu; do
@@ -309,7 +332,7 @@ start_multi() {   # $1 ka 命令 $2 watch_s $3 by $4 可选 gpus_csv $5 cards �
     while read -r idx pg; do
       [ -n "$idx" ] && [ -n "$pg" ] || continue
       if [ "$idx" = "*" ]; then return 2; fi
-      cur_pg[$idx]=$pg
+      cur_pgs[$idx]="${cur_pgs[$idx]:+${cur_pgs[$idx]},}$pg"
       all_pgs="${all_pgs:+$all_pgs,}$pg"
     done <<< "$sm"
   fi
@@ -317,9 +340,9 @@ start_multi() {   # $1 ka 命令 $2 watch_s $3 by $4 可选 gpus_csv $5 cards �
     gpu=$(gpu_procs_card "$all_pgs" "${cu[$idx]}") || { echo "fail 查不到 GPU 进程"; return; }
     if [ "${gpu#* }" -gt 0 ]; then
       busy_n=$((busy_n + 1))
-    elif [ -n "${cur_pg[$idx]:-}" ]; then
+    elif [ -n "${cur_pgs[$idx]:-}" ]; then
       if [ "${gpu% *}" -gt 0 ]; then
-        already+=("${cur_pg[$idx]}")
+        already+=("${cur_pgs[$idx]}")
       else
         echo "fail 保活进程已存在，尚未看到它占用 GPU"
         return
@@ -337,42 +360,84 @@ start_multi() {   # $1 ka 命令 $2 watch_s $3 by $4 可选 gpus_csv $5 cards �
     echo "busy $busy_n"
     return
   fi
-  bash -c "$ka start ${to_start[*]}" 9>&- >/dev/null 2>&1 || { echo "fail 保活没起来"; return; }
+  local start_rc=0
+  bash -c "$ka start ${to_start[*]}" 9>&- >/dev/null 2>&1 || start_rc=$?
+  # 即使部分卡启动失败返回非零，仍查询并登记本次已成功启动的卡并拉起让路看门狗，绝不留未登记孤儿保活（#889）
   sm=$(status_map "$ka"); rc=$?
   [ "$rc" = 0 ] || { echo "fail 保活没起来"; return; }
-  local -A after_pg=()
+  local -A after_pgs=() after_cnt=()
   all_pgs=""
   while read -r idx pg; do
     [ -n "$idx" ] && [ -n "$pg" ] || continue
-    after_pg[$idx]=$pg
+    if [ "$idx" = "*" ]; then continue; fi
+    if [[ ",${after_pgs[$idx]:-}," != *",$pg,"* ]]; then
+      after_pgs[$idx]="${after_pgs[$idx]:+${after_pgs[$idx]},}$pg"
+      after_cnt[$idx]=$(( ${after_cnt[$idx]:-0} + 1 ))
+    fi
     all_pgs="${all_pgs:+$all_pgs,}$pg"
   done <<< "$sm"
-  # 合并原已登记仍在跑的其他卡（不丢已登记卡），加上本次新启动的卡
+  # 合并原已登记仍在跑的其他卡（不丢已登记卡），加上本次新启动的卡；单卡旧登记平滑升级同样保留
   if guard_multi_read; then
     local item gi
     IFS=, read -ra _old <<< "$_GM_MAP"
     for item in "${_old[@]}"; do
       IFS=: read -r gi pg br <<< "$item"
-      [ -n "$gi" ] && [ -n "$pg" ] && [ "${after_pg[$gi]:-}" = "$pg" ] && kill -0 "$pg" 2>/dev/null && reg_item[$gi]="$gi:$pg:$br"
+      [ -n "$gi" ] && [ -n "$pg" ] && [[ ",${after_pgs[$gi]:-}," == *",$pg,"* ]] && kill -0 "$pg" 2>/dev/null && reg_item[$gi]="$gi:$pg:$br"
     done
+  elif [ -r "$ST" ] && ! grep -Eq '^(stop|yield) ' "$ST"; then
+    local sk st_t spg suntil sby sbr sextra
+    IFS= read -r sk st_t spg suntil sby sbr sextra < "$ST" 2>/dev/null || true
+    if [ "$sk" = start ] && [[ "$spg" =~ ^[1-9][0-9]*$ ]] && [ -z "${sextra:-}" ] && kill -0 "$spg" 2>/dev/null; then
+      for idx in "${all_idx[@]}"; do
+        if [ "${after_pgs[$idx]:-}" = "$spg" ]; then
+          reg_item[$idx]="$idx:$spg:${sbr:--}"
+          break
+        fi
+      done
+    fi
   fi
-  local started_pgs=()
+  local started_ok=() started_pgs=() failed_cards=() ambig_cards=()
   for idx in "${to_start[@]}"; do
-    pg=${after_pg[$idx]:-}
-    [ -n "$pg" ] || { echo "fail 保活没起来"; return; }
-    br=$(proc_birth "$pg") || br=-
-    reg_item[$idx]="$idx:$pg:$br"
-    started_pgs+=("$pg")
+    local cnt=${after_cnt[$idx]:-0}
+    if [ "$cnt" -eq 1 ]; then
+      pg=${after_pgs[$idx]}
+      br=$(proc_birth "$pg") || br=-
+      reg_item[$idx]="$idx:$pg:$br"
+      started_ok+=("$idx")
+      started_pgs+=("$pg")
+    elif [ "$cnt" -gt 1 ]; then
+      ambig_cards+=("$idx")
+    else
+      failed_cards+=("$idx")
+    fi
   done
-  local pgs="" brs="" gmap=""
-  for idx in "${all_idx[@]}"; do
-    [ -n "${reg_item[$idx]:-}" ] || continue
-    IFS=: read -r _ pg br <<< "${reg_item[$idx]}"
-    pgs="${pgs:+$pgs,}$pg"
-    brs="${brs:+$brs,}$br"
-    gmap="${gmap:+$gmap,}${reg_item[$idx]}"
-  done
-  register_multi "$ka" "$watch_s" "$by" "$pgs" "$brs" "$gmap" "$cards_kv"
+  if [ "${#started_ok[@]}" -gt 0 ]; then
+    local pgs="" brs="" gmap=""
+    for idx in "${all_idx[@]}"; do
+      [ -n "${reg_item[$idx]:-}" ] || continue
+      IFS=: read -r _ pg br <<< "${reg_item[$idx]}"
+      pgs="${pgs:+$pgs,}$pg"
+      brs="${brs:+$brs,}$br"
+      gmap="${gmap:+$gmap,}${reg_item[$idx]}"
+    done
+    register_multi "$ka" "$watch_s" "$by" "$pgs" "$brs" "$gmap" "$cards_kv"
+  fi
+  if [ "${#ambig_cards[@]}" -gt 0 ]; then
+    local m_csv; m_csv=$(IFS=,; printf '%s' "${ambig_cards[*]}")
+    echo "fail 卡 $m_csv 开保活后找到多个进程组，无法确认归属"
+    return
+  fi
+  if [ "$start_rc" -ne 0 ] || [ "${#failed_cards[@]}" -gt 0 ]; then
+    if [ "${#started_ok[@]}" -gt 0 ] && [ "${#failed_cards[@]}" -gt 0 ]; then
+      local f_csv; f_csv=$(IFS=,; printf '%s' "${failed_cards[*]}")
+      echo "fail 卡 $f_csv 保活没起来（其余已启动卡已登记守护）"
+    elif [ "${#started_ok[@]}" -gt 0 ]; then
+      echo "fail 部分卡保活没起来（已启动卡已登记守护）"
+    else
+      echo "fail 保活没起来"
+    fi
+    return
+  fi
   local now until ok_all
   now=$(date +%s)
   until=$(( now + ${GUARD_READY_S:-10} ))
@@ -399,7 +464,7 @@ start() {
     start_multi "$1" "$2" "$3" "${4:-}" "$cards_txt"; rc=$?
     [ "$rc" != 2 ] && return
   fi
-  local groups gpu g now until born
+  local groups gpu g now until born start_rc=0
   groups=$(running_groups "$1"); rc=$?
   if [ "$rc" = 201 ]; then echo "fail 保活在跑，但 ka.sh 没列出进程组，无法确认归属"; return; fi
   if [ "$rc" = 0 ]; then
@@ -412,14 +477,20 @@ start() {
   fi
   gpu=$(gpu_procs "") || { echo "fail 查不到 GPU 进程"; return; }
   if [ "${gpu#* }" -gt 0 ]; then echo "busy ${gpu#* }"; return; fi
-  bash -c "$1 start" 9>&- >/dev/null 2>&1 || { echo "fail 保活没起来"; return; }
+  bash -c "$1 start" 9>&- >/dev/null 2>&1 || start_rc=$?
   groups=$(running_groups "$1"); rc=$?
   if [ "$rc" = 201 ]; then echo "fail 开了保活，但 ka.sh 没列出进程组，无法确认归属"; return; fi
-  [ "$rc" = 0 ] || { echo "fail 保活没起来"; return; }
-  if [[ "$groups" == *$'\n'* ]]; then echo "fail 开保活后找到多个进程组，无法确认归属"; return; fi
-  g=$groups
-  born=$(proc_birth "$g") || born=-          # 读不到出生时钟的登记认不出身份：照样让路、停，只是不自动重开
-  register "$1" "$2" "$3" "$g" "$born"
+  if [ "$rc" = 0 ] && [[ "$groups" != *$'\n'* ]]; then
+    g=$groups
+    born=$(proc_birth "$g") || born=-          # 读不到出生时钟的登记认不出身份：照样让路、停，只是不自动重开
+    register "$1" "$2" "$3" "$g" "$born"
+    if [ "$start_rc" -ne 0 ]; then echo "fail 保活没起来（已启动进程已登记守护）"; return; fi
+  else
+    [ "$start_rc" -eq 0 ] || { echo "fail 保活没起来"; return; }
+    [ "$rc" = 0 ] || { echo "fail 保活没起来"; return; }
+    echo "fail 开保活后找到多个进程组，无法确认归属"
+    return
+  fi
   now=$(date +%s)
   until=$(( now + ${GUARD_READY_S:-10} ))
   while :; do
@@ -435,11 +506,14 @@ stop() {
   local req_csv=${3:-}
   if guard_multi_read; then
     local sm rc idx pg item gi br
-    local -A cur_pg=()
+    local -A cur_pgs=()
     local hit=() keep=() alive_any=0
     sm=$(status_map "$1"); rc=$?
     if [ "$rc" = 0 ]; then
-      while read -r idx pg; do [ -n "$idx" ] && [ -n "$pg" ] && cur_pg[$idx]=$pg; done <<< "$sm"
+      while read -r idx pg; do
+        [ -n "$idx" ] && [ -n "$pg" ] || continue
+        cur_pgs[$idx]="${cur_pgs[$idx]:+${cur_pgs[$idx]},}$pg"
+      done <<< "$sm"
     fi
     IFS=, read -ra _items <<< "$_GM_MAP"
     for item in "${_items[@]}"; do
@@ -447,11 +521,13 @@ stop() {
       [ -n "$gi" ] && [ -n "$pg" ] || continue
       if kill -0 "$pg" 2>/dev/null; then alive_any=1; fi
       if [ -z "$req_csv" ] || [[ ",$req_csv," == *",$gi,"* ]]; then
-        if kill -0 "$pg" 2>/dev/null && [ "${cur_pg[$gi]:-}" = "$pg" ]; then
+        if [ "$rc" = 0 ] && guard_card_owned "$sm" "$gi" "$pg" "$br"; then
           hit+=("$gi")
+        elif kill -0 "$pg" 2>/dev/null && [[ ",${cur_pgs[$gi]:-}," == *",$pg,"* ]]; then
+          keep+=("$item")
         fi
       else
-        if kill -0 "$pg" 2>/dev/null && [ "${cur_pg[$gi]:-}" = "$pg" ]; then
+        if kill -0 "$pg" 2>/dev/null && [[ ",${cur_pgs[$gi]:-}," == *",$pg,"* ]]; then
           keep+=("$item")
         fi
       fi
@@ -505,10 +581,19 @@ gpu_zero() {
     }'
 }
 
-repair() {  # ka 命令、盯几秒、谁开的、容器出生时钟、登记时刻或 manual、进程组、进程出生时钟、卡数
+repair() {  # ka 命令、盯几秒、谁开的、容器出生时钟、登记时刻或 manual、进程组(多卡逗号分隔)、进程出生时钟(多卡逗号分隔)、卡数
   local gpu groups result k t g rest
-  [[ "$4" =~ ^[0-9]+$ && "$6" =~ ^[1-9][0-9]*$ && "$7" =~ ^[0-9]+$ && "$8" =~ ^[1-9][0-9]*$ ]] &&
+  [[ "$4" =~ ^[0-9]+$ && "$8" =~ ^[1-9][0-9]*$ ]] &&
     [[ "$5" = manual || "$5" =~ ^[0-9]+$ ]] || { echo "fail 保活身份无效"; return; }
+  if [ "$5" = manual ]; then
+    [[ "$6" =~ ^[1-9][0-9]*$ && "$7" =~ ^[0-9]+$ ]] || { echo "fail 保活身份无效"; return; }
+  else
+    [[ "$6" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ && "$7" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "fail 保活身份无效"; return; }
+  fi
+  local _rpgs _rbrs
+  IFS=, read -ra _rpgs <<< "$6"
+  IFS=, read -ra _rbrs <<< "$7"
+  [ "${#_rpgs[@]}" -eq "${#_rbrs[@]}" ] && [ "${#_rpgs[@]}" -gt 0 ] || { echo "fail 保活身份无效"; return; }
   gpu_zero "$8" || { echo "busy 无法确认全部 GPU 仍无活动"; return; }
   gpu=$(gpu_procs "$6") || { echo "busy 查不到 GPU 进程"; return; }
   [ "${gpu#* }" = 0 ] || { echo "busy 复查时 GPU 上有了别的进程"; return; }
@@ -525,13 +610,49 @@ repair() {  # ka 命令、盯几秒、谁开的、容器出生时钟、登记时
         return
       fi
     fi
-  elif ! guard_owner "$1" "$6" "$5"; then
-    echo "busy 保活归属或容器已变"
-    return
-  fi
-  if [ "$(proc_birth 1)" != "$4" ] || [ "$(proc_birth "$6")" != "$7" ]; then
-    echo "busy 保活归属或容器已变"
-    return
+    if [ "$(proc_birth 1)" != "$4" ] || [ "$(proc_birth "$6")" != "$7" ]; then
+      echo "busy 保活归属或容器已变"
+      return
+    fi
+  elif guard_multi_read; then
+    [ "$_GM_T" = "$5" ] && [ "$(proc_birth 1)" = "$4" ] || { echo "busy 保活归属或容器已变"; return; }
+    local -A reg_br=() exp_set=() seen_set=()
+    local item gi pg br i sm rc idx p
+    IFS=, read -ra _items <<< "$_GM_MAP"
+    for item in "${_items[@]}"; do
+      IFS=: read -r gi pg br <<< "$item"
+      [ -n "$gi" ] && [ -n "$pg" ] && reg_br[$pg]=$br
+    done
+    for i in "${!_rpgs[@]}"; do
+      pg=${_rpgs[$i]}; br=${_rbrs[$i]}
+      [ -n "${reg_br[$pg]+x}" ] || { echo "busy 保活归属或容器已变"; return; }
+      [ "${reg_br[$pg]}" = "-" ] || [ "${reg_br[$pg]}" = "$br" ] || { echo "busy 保活归属或容器已变"; return; }
+      kill -0 "$pg" 2>/dev/null && [ "$(proc_birth "$pg" 2>/dev/null)" = "$br" ] || { echo "busy 保活归属或容器已变"; return; }
+      exp_set[$pg]=1
+    done
+    sm=$(status_map "$1"); rc=$?
+    [ "$rc" = 0 ] || { echo "busy 保活归属或容器已变"; return; }
+    while read -r idx p; do
+      [ -n "$idx" ] && [ -n "$p" ] || continue
+      if [ "$idx" = "*" ] || [ -z "${exp_set[$p]+x}" ]; then
+        echo "busy 保活归属或容器已变"
+        return
+      fi
+      seen_set[$p]=1
+    done <<< "$sm"
+    for pg in "${!exp_set[@]}"; do
+      [ -n "${seen_set[$pg]+x}" ] || { echo "busy 保活归属或容器已变"; return; }
+    done
+  else
+    [[ "$6" =~ ^[1-9][0-9]*$ ]] || { echo "busy 保活归属或容器已变"; return; }
+    if ! guard_owner "$1" "$6" "$5"; then
+      echo "busy 保活归属或容器已变"
+      return
+    fi
+    if [ "$(proc_birth 1)" != "$4" ] || [ "$(proc_birth "$6")" != "$7" ]; then
+      echo "busy 保活归属或容器已变"
+      return
+    fi
   fi
   bash -c "$1 stop" 9>&- >/dev/null 2>&1 || { echo "fail 空转的保活停不下来"; return; }
   [ "$5" = manual ] || echo "stop $(date +%s) 保活空转" >> "$ST"
@@ -581,16 +702,27 @@ adopt_multi() {  # ka 命令、盯几秒、谁开的、ka.env、调用者、借�
   [[ "$bt" =~ ^[0-9]+$ && "$tck" =~ ^[1-9][0-9]*$ ]] || { echo "no 读不到开机时刻"; return 0; }
   ev=$( . "$ka_env" >/dev/null 2>&1; printf '%s' "${AGRI_ROOT:-}")
   local entries=()
+  local -A seen_card=()
   while read -r idx pg; do
     [ -n "$idx" ] && [ -n "$pg" ] || continue
     if [ "$idx" = "*" ]; then return 2; fi
+    if [ -n "${seen_card[$idx]:-}" ]; then
+      echo "no 同卡有多个保活进程组，认不准"
+      return 0
+    fi
+    seen_card[$idx]=$pg
     entries+=("$idx:$pg")
     pgs="${pgs:+$pgs,}$pg"
   done <<< "$sm"
   [ "${#entries[@]}" -gt 0 ] || { echo "no 没有保活在跑"; return 0; }
-  if guard_multi_read && [ "$_GM_PG" = "$pgs" ]; then
-    echo "ok registered $pgs"
-    return 0
+  if guard_multi_read; then
+    local g_sorted p_sorted
+    g_sorted=$(printf '%s\n' "${_GM_PG//,/$'\n'}" | sort -un | paste -sd, -)
+    p_sorted=$(printf '%s\n' "${pgs//,/$'\n'}" | sort -un | paste -sd, -)
+    if [ "$g_sorted" = "$p_sorted" ]; then
+      echo "ok registered $pgs"
+      return 0
+    fi
   fi
   local e
   for e in "${entries[@]}"; do

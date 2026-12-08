@@ -137,6 +137,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ka_stop_by, self._ka_stop_t, self.ka_hits, self.fight = {}, 0.0, [], None   # 要卡的这段里逐卡停着的保活 {gpu_idx: 停时刻}、上次停时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124/#889）
         self.ka_mine_by = {}                  # worker 自己用 ka.sh start 拉起、此刻还在的逐卡保活：{gpu_idx: {g 进程组, born 组长出生时钟, t 启动时刻}}（ka_mark；状态的 keepalive.mine，#102/#889）
         self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0 起始, n 次数, why 原因, said 记过事件}}，停下了或保活没了清掉（ka_note；load_prev 找回，#102/#889）
+        self._ka_tried_fail = set()           # 本轮 gpu_state / launch 已试停且失败的卡，避免同轮重复阻塞停保活（#889）
         self.ka_idle_by, self.ka_why_by = {}, {}   # 逐卡空闲轮数与不拉起原因（#889）
         # 成组（gang=，#180）：
         self.gang_local = {}                  # 本机清单里还会跑的成员 {(项目, 任务): {key, gang, n, root, queue}}（list_state，含在跑的）
@@ -2397,6 +2398,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         - 被临时指令挡住的、依赖没满足的、stall 与 no_hold 请求以及未临近的成组成员不触发停保活。
         返回 (各卡空闲, GPU 进程)。"""
         now = _C.time.time() if now is None else now
+        self._ka_tried_fail = set()
         all_cards = self.ka_cards()
         all_set = set(all_cards)
         u2i = self._ka_uuid_map()
@@ -2423,6 +2425,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     al_set = {int(i) for i in al} & all_set
                     if al_set and len(al_set) <= max(1, int(r["ngpu"] or 1)):
                         need_cards |= al_set
+                    if self.ka_fails:
+                        need_cards |= (set(self.ka_fails) & al_set)
+                elif self.ka_fails:
+                    # 上轮放行前试停失败的卡，存在未限卡活跃要卡请求时每轮继续重试停保活直至停净或触发 ka_stuck（#889）
+                    need_cards |= (set(self.ka_fails) & all_set)
         self.keepalive(bool(need_cards) if len(all_cards) <= 1 else need_cards)
         gpus = _M.query_gpus(mps_vram_gb=self._mps_vram_gb) if any(r["ngpu"] > 0 for r in reqs) else []
         apps = self.gpu_now() if any(r["excl"] for r in reqs) else []
