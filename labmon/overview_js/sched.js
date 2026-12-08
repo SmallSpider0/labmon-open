@@ -1894,8 +1894,8 @@ function rankTip(x, ws) {
   const ahead = !prev ? "没有排在它前面的"
     : isOtherJob(prev) ? `前面是他人排队${pp?.barrier ? "（已成屏障）" : ""}`
     : !pp ? `前面是 ${prevName}`
-    : pp.starve && !P.starve ? `前面的 ${prevName} 已等满 ${dur(pp.starve * 60)}，排到最前（防饿死）`
     : pp.owner_prio && !P.owner_prio ? `前面的 ${pname(prev.project)} 属于本机机主，个人共享机有空资源时机主优先放行`
+    : pp.starve && !P.starve ? `前面的 ${prevName} 已等满 ${dur(pp.starve * 60)}，排到最前（防饿死）`
     : !mate && (pp.puse ?? 0) < (P.puse ?? 0) - 1e-9
       ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${pp.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`
                : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`)
@@ -1913,9 +1913,14 @@ function rankTip(x, ws) {
       : `先比人：${sx ? who(sx) : "所属人员"}名下几个项目的竞争期用量合计 ${g1(P.puse)} 卡·时，比别人小的先`] : []),
     P.focus ? `${pname(x.project)} 优先（focus），排在${many ? "同一人" : ""}不优先的项目前面` : "没有优先（focus）",
     ...(P.ratio != null ? [`轮到它时 ${pname(x.project)} 的用量 ÷ 权重 = ${P.ratio}${sx ? `（权重 ${wtxt(swVal(sx))}）` : ""}；${ahead}`] : [ahead]),
-    `已等 ${x.since ? dur(D.generated - x.since) : "—"}` + (P.starve ? `，等满 ${dur(P.starve * 60)}，排到所有没等这么久的前面（防饿死）` : "")
+    `已等 ${x.since ? dur(D.generated - x.since) : "—"}`
+      + (P.starve ? (P.hold_host && !P.barrier
+        ? `，等满 ${dur(P.starve * 60)}排到最前（防饿死），本机此刻放不下且已由主机 ${P.hold_host} 预约排空，本机不陪等（不设屏障）`
+        : `，等满 ${dur(P.starve * 60)}，排到所有没等这么久的前面（防饿死）`) : "")
       + (P.barrier ? `，等满 ${cap} 分钟又卡在资源上，成了屏障：${P.starve ? "前后的" : "后面的"}都只放它放行前跑得完的`
-      : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先` : (x.since && D.generated - x.since < cap * 60) ? `，还没等满 ${cap} 分钟` : ""),
+      : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先`
+      : (!P.starve && P.hold_host) ? `，已由主机 ${P.hold_host} 预约排空，本机不陪等`
+      : (x.since && D.generated - x.since < cap * 60) ? `，还没等满 ${cap} 分钟` : ""),
     `在等：${x.why}`].join("\n");
 }
 

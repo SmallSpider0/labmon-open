@@ -252,6 +252,153 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(out["g1"][:2], (20.0, 50.0))
         self.assertEqual(out["lo1"][0], 50.0)
 
+    def test_simulate_starve_zero_running_and_single_quota(self):
+        # #876 场景 A + 场景 B（simulate 推演与真放行同口径，旧代码必失败）：
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        # 场景 A：u_lo 已有 peer_runs 在跑 GPU 任务（剩 60 分钟）且等满 5h，高权重零占用 u_hi 刚排队 → t=0 先放 hi1 而不是 lo1
+        out_a, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=[("lo", 1.0, self.now - 600, self.now + 3600, [])],
+        )
+        self.assertEqual(out_a["hi1"][0], 0.0)
+        self.assertEqual(out_a["lo1"][0], 30.0)
+
+        # 场景 B：u_lo 0 卡在跑、par=4 共享/并行清单 4 行同时等满 5h，4 张卡上与高权重 u_hi 竞争 →
+        # 最多只保底放行 u_lo 1 条（lo1），同刻其余 3 张卡全部优先给 u_hi（hi1..hi3），且 t=30m 腾卡时 u_hi 第 4 行（hi4）同样立即可跑
+        cards4 = [(i, "G%d" % i, 40000.0) for i in range(4)]
+        out_b, _ = self.run_(
+            cards4, [],
+            [dict(self.q("lo", [self.job("lo%d" % i, 30.0, 30) for i in range(1, 5)], since=5 * 3600), par=4),
+             dict(self.q("hi", [self.job("hi%d" % i, 30.0, 30) for i in range(1, 5)], since=60), par=4)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        at0 = sorted(n for n, v in out_b.items() if v[0] == 0.0)
+        self.assertEqual(at0, ["hi1", "hi2", "hi3", "lo1"])
+        # t=30m 4 张卡空出：u_lo 至多再获 1 条保底（lo2），随即进入 act_owners，u_hi 第 4 行（hi4）同刻立即放行不被连环压后
+        self.assertEqual(out_b["hi4"][0], 30.0)
+
+    def test_simulate_starve_runs_zero_vram_and_release_at_t1(self):
+        # #876 复审 P2 回归（旧代码必失败）：同伴在跑 ngpu > 0、vram = 0 任务（share.run 折算 cards=0）经 starve_runs 传入 simulate：
+        # 1) t=0 < t1（剩 15 分钟）：取消 u_lo 防饿死，高权重零占用 u_hi 先跑（0m），lo1 排 30m；
+        # 2) 若本机单卡被背景任务占到 t=20m，而同伴 vram=0 任务在 t=15m 先结束：事件堆于 t=15m 推进并释放活跃态，
+        #    到 t=20m 腾卡时 u_lo 恢复 0 卡真饿死资格，抢先于 u_hi 排在 20m（hi1 排 50m）。
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "lo_peer": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        zero_peer_share = [("lo_peer", 0.0, self.now - 600, self.now + 900, [])]
+        zero_peer_starve = [{"project": "lo_peer", "ngpu": 1, "hold": False, "t0": self.now - 600, "t1": self.now + 900}]
+        # 1) 空卡 t=0：u_lo 别机跑着 vram=0 GPU 任务 → 取消防饿死，先排 hi1
+        out1, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        self.assertEqual((out1["hi1"][0], out1["lo1"][0]), (0.0, 30.0))
+
+        # 2) 单卡被他人背景任务占到 t=20m，同伴 vram=0 任务在 t=15m 结束 → t=20m 释放后 u_lo 恢复真饿死，先排 lo1
+        out2, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("other", "bg", 20, 30000.0)],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=zero_peer_share, starve_runs=zero_peer_starve,
+        )
+        self.assertEqual((out2["lo1"][0], out2["hi1"][0]), (20.0, 50.0))
+
+    def test_parallel_window_preserves_unlaunched_row_since_across_cpu_launch(self):
+        # #876 熔断清盘 P2-2 回归（旧代码必失败）：
+        # par=2 的 CPU+GPU 混合清单，两行 cpu_a（ngpu=0, 120m）与 gpu_b（ngpu=1, 30m）初始均等满 5h，另有一行窗口外 gpu_c（ngpu=1, 30m）；
+        # 单卡被他人背景任务占到 t=10m，高权重零占用 hi_gpu（60m）刚等 1 分钟：
+        # - t=0：cpu_a 开跑，gpu_b 留在窗口必须保留原始 5h since（绝不能因 cpu_a 开跑被重置）；
+        # - t=10m：背景任务腾卡时 u_lo 仍 0 卡在跑且 gpu_b 等满 5h10m → 必须先排 gpu_b（10m），再排 hi_gpu（40m）；
+        # - t=40m：gpu_b 结束、gpu_c 首次滑入窗口应从 t=40m 建新起点，绝不误享 5h 防饿死，hi_gpu（40m）与后续 hi_gpu2（100m）均先于 gpu_c！
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        cpu_a = dict(self.job("cpu_a", 0.0, 120), ngpu=0, cards=0.0)
+        gpu_b = self.job("gpu_b", 30.0, 30)
+        gpu_c = self.job("gpu_c", 30.0, 30)
+        out, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("other", "bg", 10, 30000.0)],
+            [dict(self.q("lo", [cpu_a, gpu_b, gpu_c], since=5 * 3600), par=2),
+             self.q("hi", [self.job("hi_gpu", 30.0, 60), self.job("hi_gpu2", 30.0, 60)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual(out["cpu_a"][0], 0.0)
+        self.assertEqual(out["gpu_b"][0], 10.0)
+        self.assertEqual(out["hi_gpu"][0], 40.0)
+        self.assertEqual(out["hi_gpu2"][0], 100.0)
+        self.assertEqual(out["gpu_c"][0], 160.0)
+
+        # 行级 row_since 透传验证：par=2 初始窗口中第 0 行等满 5h、第 1 行仅等 1m，互不串扰
+        out_rs, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [dict(self.q("lo", [self.job("old_r", 30.0, 30), self.job("new_r", 30.0, 30)], since=5 * 3600),
+                  par=2, row_since={"old_r": self.now - 5 * 3600, "new_r": self.now - 60}),
+             self.q("hi", [self.job("hi1", 30.0, 30)], since=120)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual((out_rs["old_r"][0], out_rs["hi1"][0], out_rs["new_r"][0]), (0.0, 30.0, 60.0))
+
+        # 预审 P1 回归：上游 job_a 初始 ends 估晚（+60m），本遍实际在 t=0 开跑并于 +10m 提前完工时，
+        # 下游 job_b 在 d > t 时绝不提前锁死 row_since，必须在 +10m 立即开跑而非被推迟到 +60m！
+        out_early, _ = self.run_(
+            [(0, "A", 40000.0), (1, "B", 40000.0)], [],
+            [self.q("p1", [self.job("job_a", 20.0, 10)], since=0),
+             self.q("p2", [self.job("job_b", 20.0, 10, deps=["p1/job_a"])], since=0)],
+            pol=pol, ends={("p1", "job_a"): self.now + 3600},
+        )
+        self.assertEqual((out_early["job_a"][0], out_early["job_b"][0]), (0.0, 10.0))
+
+        # 预审 P2 回归：par=2 队列在 t=0 因瞬态 CFS 限流（wpar=1, gpar_until=now+60）且 1 条在跑（1m 后结束）导致 t=0 时 win=[]，
+        # 60s 后限流解除、lo_wait 进入窗口时必须仍读出显式 row_since 中的 5h 原始等待起点，抢先于高权重 hi_new 开跑！
+        out_wpar, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("lo", "lo_run", 1, 30000.0)],
+            [dict(self.q("lo", [self.job("lo_wait", 30.0, 30)], since=0),
+                  par=2, wpar=1, gpar_until=self.now + 60, row_since={"lo_wait": self.now - 5 * 3600}),
+             self.q("hi", [self.job("hi_new", 30.0, 30)], since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual((out_wpar["lo_wait"][0], out_wpar["hi_new"][0]), (1.0, 31.0))
+
+    def test_simulate_starve_gang_hold_launches_whole_gang_and_caps_second_gang(self):
+        # #876 第 3 轮 P2-2 推演回归（旧代码必失败）：
+        # 1) 两张空卡，零在跑高欠账 u_lo 的成组 g1 有 2 名本机成员 m1、m2（各需 1 卡）均等满 5 小时，
+        #    低欠账 u_hi 有 2 个普通 60 分钟任务 b1、b2：旧代码因 m1 gang_hold 误耗 act_owners 导致 b1/b2 依次抢跑、整组推迟到 120m；
+        #    修复后 m1、m2 均保底留卡并在 t=0.0 整组一起启动，b1、b2 排在 t=60.0。
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        cards2 = [(0, "G0", 40000.0), (1, "G1", 40000.0)]
+        gangs1 = {("lo", "g1"): {"at": self.now, "local": {("q1", "m1"): self.now, ("q2", "m2"): self.now}}}
+        out1, _ = self.run_(
+            cards2, [],
+            [self.q("q1", [self.job("m1", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600),
+             self.q("q2", [self.job("m2", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600),
+             self.q("qb1", [self.job("b1", 30.0, 60)], project="hi", since=60),
+             self.q("qb2", [self.job("b2", 30.0, 60)], project="hi", since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0}, gangs=gangs1,
+        )
+        self.assertEqual((out1["m1"][0], out1["m2"][0]), (0.0, 0.0))
+        self.assertEqual((out1["b1"][0], out1["b2"][0]), (60.0, 60.0))
+
+        # 2) 4 张空卡，u_lo 有两个成组 g1(2) + g2(2) 均等满 5 小时，高权重 u_hi 有 b1、b2：
+        #    仅 g1（m1、m2）保底在 t=0.0 启动，g2（n1、n2）退回 fair_key，b1、b2 同刻 t=0.0 拿到剩余 2 卡（g2 排 t=60.0）
+        cards4 = [(i, "G%d" % i, 40000.0) for i in range(4)]
+        gangs2 = {
+            ("lo", "g1"): {"at": self.now, "local": {("q1", "m1"): self.now, ("q2", "m2"): self.now}},
+            ("lo", "g2"): {"at": self.now, "local": {("q3", "n1"): self.now, ("q4", "n2"): self.now}},
+        }
+        out2, _ = self.run_(
+            cards4, [],
+            [self.q("q1", [self.job("m1", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600 + 20),
+             self.q("q2", [self.job("m2", 30.0, 60, gang="g1", gn=2)], project="lo", since=5 * 3600 + 10),
+             self.q("q3", [self.job("n1", 30.0, 60, gang="g2", gn=2)], project="lo", since=5 * 3600),
+             self.q("q4", [self.job("n2", 30.0, 60, gang="g2", gn=2)], project="lo", since=5 * 3600),
+             self.q("qb1", [self.job("b1", 30.0, 60)], project="hi", since=60),
+             self.q("qb2", [self.job("b2", 30.0, 60)], project="hi", since=30)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0}, gangs=gangs2,
+        )
+        self.assertEqual((out2["m1"][0], out2["m2"][0]), (0.0, 0.0))
+        self.assertEqual((out2["b1"][0], out2["b2"][0]), (0.0, 0.0))
+        self.assertEqual((out2["n1"][0], out2["n2"][0]), (60.0, 60.0))
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排

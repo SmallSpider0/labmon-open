@@ -2408,6 +2408,15 @@ worker_home = "/data/lab/labmon"
         self.assertIs(w_u[1]["shared"], True)
         self.assertNotIn("secret-pool-id", json.dumps(cleaned_u, ensure_ascii=False))
 
+        # 6. #876：_clean_waiting_row 裁剪不可见 pos.hold_host，保留可见 hold_host，且绝不原地污染原快照（双序零污染）
+        raw_w = {"kind": "queue", "project": "alice-proj", "name": "a_starve", "why": "显存不够", "since": T0 - 5 * 3600,
+                 "pos": {"n": 1, "starve": 240, "barrier": False, "hold_host": "secret-hold-host"}}
+        c_user = U._clean_waiting_row(raw_w, {"alice-proj"}, vis_hosts={"h1", "h2"})
+        self.assertNotIn("hold_host", c_user["pos"])
+        self.assertEqual(raw_w["pos"]["hold_host"], "secret-hold-host")
+        c_admin = U._clean_waiting_row(raw_w, {"alice-proj"}, vis_hosts=None)
+        self.assertEqual(c_admin["pos"]["hold_host"], "secret-hold-host")
+
         # 6. 池排队截断（items_total=3000, items_truncated=True）对普通池成员原样透传纯数字总数，同时继续保持零泄露与不可见池裁剪
         from labmon import pool as PO
         snap_trunc_pool = copy.deepcopy(snap["pool"])

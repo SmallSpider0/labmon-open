@@ -379,6 +379,95 @@ def queue_req(q, job):
     return new_req("queue", run_key(q, job["name"]), q["project"], q=q, root=q["root"], queue=q["jobs"], **job)
 
 
+def _parse_cur_line(line):
+    """解析 current 文件的一行为 (名称, PID, 开始 epoch 秒, 放行的主机, attempt)；空行返回 None。
+    read_current 与 claim_try 共用，保证 t<epoch>、ISO 时间与字段下标口径唯一。"""
+    p = line.split()
+    if not p:
+        return None
+    t0 = None
+    for tok in p[5:]:
+        ep = _P.parse_epoch_tok(tok)
+        if ep is not None:
+            t0 = ep
+            break
+    if t0 is None and len(p) >= 4:
+        t0 = _P.parse_iso_time(" ".join(p[2:4]))
+    if t0 is None:
+        t0 = _C.time.time()
+    return (p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0, t0, p[4] if len(p) > 4 else None,
+            _P.parse_attempt(p[5]) if len(p) > 5 else None)
+
+
+def claim_is_gpu(name, rmap=None):
+    """共享清单 current 认领行是否属于非占位 GPU 任务（claim_try 与 active_shared_claims 共用，#876）。"""
+    if not name or _C.is_hold(name):
+        return False
+    cmd = rmap.get(name) if isinstance(rmap, dict) else None
+    if cmd is not None:
+        ch = hints(cmd)
+        if ch["ngpu"] <= 0 and ch["excl"] != "host":
+            return False
+    return True
+
+
+def is_orphan_claim(host, q, cur, peer_st):
+    """共享清单 current 别机认领是否已成孤儿（Worker.orphan_claim/start/active_shared_claims 共用，#671/#876）。"""
+    name, _pid, t0, who = cur[:4]
+    st = (peer_st or {}).get(who) if who and who != host else None
+    if not st or (st.get("t") or 0) < (t0 or 0) + 60 or _P.consumes(st, q.get("shared"), q.get("project")):
+        return False
+    return not any(j.get("name") == name and _P.same_list(q, j.get("root"), j.get("queue")) for j in st.get("running") or [])
+
+
+def active_shared_claims(q, rows, cur, host, gone=(), peer_st=None):
+    """提取单条共享清单 current 中的别机活跃非占位 GPU 认领 [(project, host, t0, name)]（shared_round 与 scan_shared_claims 共用，#876）。"""
+    proj = q.get("project") if isinstance(q, dict) else None
+    if not proj or not cur:
+        return []
+    rmap = first_rows(rows)
+    gone_set = gone or ()
+    out = []
+    for c in cur:
+        cname, _cpid, ct0, cwho = c[:4]
+        if not cwho or cwho == host or cwho in gone_set:
+            continue
+        if peer_st is not None and q.get("shared") and is_orphan_claim(host, q, c, peer_st):
+            continue
+        if not claim_is_gpu(cname, rmap):
+            continue
+        out.append((proj, cwho, ct0, cname))
+    return out
+
+
+def scan_shared_claims(host, gone=(), peer_st=None, lists=None):
+    """扫描共享登记目录（hosts/*/shared）实时别机活跃非占位 GPU 认领（FitHost.queue_block 用，#876；可复用 lists）。"""
+    if lists is None:
+        shared_items = []
+        for d in sorted(glob.glob(os.path.join(_C.HOME, "hosts", "*", _P.SHARED_SUB))):
+            ph = os.path.basename(os.path.dirname(d))
+            if not _P.is_shared_host(ph):
+                continue
+            src = _P.source_of(ph)
+            for q in registry(d)[0]:
+                q = dict(q, shared=src)
+                shared_items.append((q, list_jobs(q)))
+    else:
+        shared_items = [(q, rows) for _h, q, rows in lists if isinstance(q, dict) and q.get("shared")]
+    out, seen = [], set()
+    for q, rows in shared_items:
+        st_dir = q.get("state")
+        if not st_dir or not os.path.isdir(st_dir):
+            continue
+        cur = read_current(st_dir)
+        for item in active_shared_claims(q, rows, cur, host, gone=gone, peer_st=peer_st):
+            ck = (item[0], item[1], item[3])
+            if ck not in seen:
+                seen.add(ck)
+                out.append(item)
+    return out
+
+
 def read_current(state, strict=False):
     """状态目录的 current：一行一个在跑的任务（`名称 PID 开始日期 开始时刻 [放行的主机 [a<attempt>]]`；并行清单有几行，#147；看板探针 probe.py 另读，放行的主机它也认，#95），
     返回 [(名称, PID, 开始的 epoch 秒, 放行的主机, attempt)]，没有为 []。旧读法（整个文件 split）读到的正是第一行。
@@ -388,21 +477,9 @@ def read_current(state, strict=False):
     strict 同 common.read：读不了（不是没有）抛 OSError，要据此做决定的（add 到共享清单入口核在跑行的主机）用它。"""
     out = []
     for line in (_C.read(os.path.join(state, "current"), "", strict) or "").splitlines():
-        p = line.split()
-        if not p:
-            continue
-        t0 = None
-        for tok in p[5:]:
-            ep = _P.parse_epoch_tok(tok)
-            if ep is not None:
-                t0 = ep
-                break
-        if t0 is None and len(p) >= 4:
-            t0 = _P.parse_iso_time(" ".join(p[2:4]))
-        if t0 is None:
-            t0 = _C.time.time()
-        out.append((p[0], int(p[1]) if len(p) > 1 and p[1].isdigit() else 0, t0, p[4] if len(p) > 4 else None,
-                    _P.parse_attempt(p[5]) if len(p) > 5 else None))
+        row = _parse_cur_line(line)
+        if row is not None:
+            out.append(row)
     return out
 
 
@@ -493,11 +570,13 @@ def holds(q, name, pid, host, attempt):
     return any(is_claim(l.split(), name, pid, host, attempt) for l in lines)
 
 
-def claim_try(q, name, host, t0):
+def claim_try(q, name, host, t0, raced_gpu=None):
     """共享清单认领一行（清单锁内，锁不上抛 OSError，唯一实现；claim 委托它）：
     锁内重读清单正文、current 与标记（这一轮开头读的都可能已过时：`labmon queue` 改清单、改 par 与别的主机认领都在同一把锁里），
     核对这一行还在清单里、没被领走、没标完（.done / .failed / .verify），全池已认领行数（current 的行数，含原地转来的旧行）小于清单此刻声明的 par；
     都满足就把 attempt 加一、写下启动中的一行（PID 0）。
+    raced_gpu（可选 list，#876）：发生 raced 时，仅在锁内确认 current 存在活跃非占位 GPU 认领（行被他机领走，或全池满 par 且活跃行含非占位 GPU）
+    时追加 (cname, cwho, ct0)；行已被删除或刚标完时保持为空，绝不误判为有 GPU 任务在跑。
     返回 (attempt, 原因, raced)：
     - 成功：(att, None, False)；
     - 正常多机并发撞车（刚被他机领走、刚标完、全池刚跑满 par、行已移出清单）：(None, 原因, True)，真放行静默跳过继续看下一行、不写 waiting 或发瞬态事件（#798）；
@@ -507,17 +586,25 @@ def claim_try(q, name, host, t0):
         text = _C.read(q["jobs_path"], None)
         if text is None:
             return None, "清单读不到，这轮不认领 %s" % name, False
-        if name not in {n for n, _ in parse_jobs(text)}:
+        rmap = first_rows(parse_jobs(text))
+        if name not in rmap:
             return None, "%s 已不在清单里" % name, True
         par = list_par(text)
         os.makedirs(st, exist_ok=True)
         lines = _cur_lines(st)
-        who = next((l.split() for l in lines if l.split()[0] == name), None)
-        if who:
-            return None, "%s 刚被主机 %s 领走" % (name, who[4] if len(who) > 4 else "?"), True
+        parsed = [c for c in (_parse_cur_line(l) for l in lines) if c is not None]
+        hit = next((c for c in parsed if c[0] == name), None)
+        if hit is not None:
+            if raced_gpu is not None and claim_is_gpu(hit[0], rmap):
+                raced_gpu.append((hit[0], hit[3], hit[2]))
+            return None, "%s 刚被主机 %s 领走" % (name, hit[3] or "?"), True
         if marked(set(os.listdir(st)), name):
             return None, "%s 刚标完" % name, True
         if len(lines) >= par:
+            if raced_gpu is not None:
+                for c in parsed:
+                    if claim_is_gpu(c[0], rmap):
+                        raced_gpu.append((c[0], c[3], c[2]))
             return None, "全池已有 %d 行在跑（par=%d），等有行收尾" % (len(lines), par), True
         af = os.path.join(st, ATTEMPTS)
         try:                                      # 计数读不了或写坏了：这一轮不认领，不从 1 重数、不覆盖（attempt 隔离靠它单调）
