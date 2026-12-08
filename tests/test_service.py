@@ -63,6 +63,16 @@ class RestartTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_with([5] * 10)
 
+    def test_launchd_plist_has_no_malloc_arena_max(self):
+        """macOS launchd 不写 Linux glibc 专用的 MALLOC_ARENA_MAX。"""
+        import plistlib
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(S, "PLIST", Path(d) / "x.plist"), mock.patch.object(S, "LOG", Path(d) / "x.log"), \
+                mock.patch.object(S, "_launchctl", lambda *a, check=False: subprocess.CompletedProcess(a, 0, "", "")):
+            S._write_and_restart({"port": 8765})
+            env = plistlib.loads((Path(d) / "x.plist").read_bytes()).get("EnvironmentVariables") or {}
+            self.assertNotIn("MALLOC_ARENA_MAX", env)
+
 
 class SystemdTest(unittest.TestCase):
     """Linux 上用 systemd 用户单元托管（#164）：写单元、daemon-reload、enable、restart；参数原样读回；停掉删单元。"""
@@ -129,6 +139,59 @@ class SystemdTest(unittest.TestCase):
         S.stop()
         self.assertEqual(self.calls, [["disable", "--now", S.UNIT], ["daemon-reload"]])
         self.assertFalse(S.installed())
+
+    def test_unit_sets_malloc_arena_max(self):
+        """#884：Linux systemd 单元默认写入 Environment=MALLOC_ARENA_MAX=2，不破坏 ExecStart 解析。"""
+        self.assertEqual(S.DEFAULT_MALLOC_ARENA_MAX, 2)
+        S._write_and_restart({"port": 8443})
+        text = S.UNIT_FILE.read_text(encoding="utf-8")
+        self.assertIn("Environment=MALLOC_ARENA_MAX=2\n", text)
+        self.assertTrue(S._unit_has_arena_limit())
+        self.assertEqual(S._read()["port"], 8443)
+
+    def test_status_warns_legacy_unit_missing_arena_limit(self):
+        """#884：旧 Linux 单元缺少 MALLOC_ARENA_MAX 时 status 提示重跑 install；注释行不算；drop-in 覆盖后不提示。"""
+        import io
+        legacy_unit = (
+            "[Unit]\nDescription=labmon\n\n[Service]\n"
+            "ExecStart=/usr/bin/python3.11 -u -m labmon serve --port 8443\n"
+            "# Environment=MALLOC_ARENA_MAX=2\n"
+            "Environment=PYTHONUNBUFFERED=1\n\n[Install]\nWantedBy=default.target\n"
+        )
+        S.UNIT_FILE.write_text(legacy_unit, encoding="utf-8")
+        self.assertFalse(S._unit_has_arena_limit())
+
+        def _run_status() -> str:
+            buf = io.StringIO()
+            with mock.patch.object(S, "_state", return_value=("active（running）", "123", "0", True)), \
+                    mock.patch("labmon.projects.archived", return_value=set()), \
+                    mock.patch("labmon.projects.registered", return_value=[]), \
+                    mock.patch("sys.stdout", buf):
+                rc = S.status()
+            self.assertEqual(rc, 0)
+            return buf.getvalue()
+
+        out_old = _run_status()
+        self.assertIn("MALLOC_ARENA_MAX", out_old)
+        self.assertIn("labmon service install", out_old)
+
+        # 通过 systemd drop-in 显式配置覆盖时识别已配置，不再误提示
+        drop_dir = S.UNIT_FILE.parent / f"{S.UNIT}.d"
+        drop_dir.mkdir(parents=True, exist_ok=True)
+        (drop_dir / "10-override.conf").write_text("[Service]\nEnvironment = MALLOC_ARENA_MAX=4\n", encoding="utf-8")
+        self.assertTrue(S._unit_has_arena_limit())
+        self.assertNotIn("MALLOC_ARENA_MAX", _run_status())
+
+        # 后加载的 drop-in 中若用 UnsetEnvironment 撤掉则重新提示（按 systemd 字典序生效）
+        (drop_dir / "99-unset.conf").write_text("[Service]\nUnsetEnvironment=MALLOC_ARENA_MAX\n", encoding="utf-8")
+        self.assertFalse(S._unit_has_arena_limit())
+        (drop_dir / "99-unset.conf").unlink()
+
+        # 删除 drop-in 并用新模板重写单元后不再提示
+        (drop_dir / "10-override.conf").unlink()
+        S._write_and_restart({"port": 8443})
+        self.assertTrue(S._unit_has_arena_limit())
+        self.assertNotIn("MALLOC_ARENA_MAX", _run_status())
 
 
 class RestartLaterLaunchdTest(unittest.TestCase):

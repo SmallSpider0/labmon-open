@@ -994,6 +994,14 @@ class RemoteTest(unittest.TestCase):
         diag = body["diag"]
         self.assertIn("rss_mb", diag)
         self.assertTrue(diag["rss_mb"] is None or isinstance(diag["rss_mb"], float))
+        for k in ("rss_anon_mb", "rss_file_mb", "heap_mb", "arena_mb", "arena_dirty_mb"):
+            self.assertIn(k, diag)
+            self.assertTrue(diag[k] is None or isinstance(diag[k], float))
+        self.assertIn("arena_count", diag)
+        self.assertTrue(diag["arena_count"] is None or isinstance(diag["arena_count"], int))
+        self.assertIn("malloc_arena_max", diag)
+        self.assertIsInstance(diag["malloc_trim"], dict)
+        self.assertTrue({"supported", "calls", "trimmed", "gc_runs", "last_at", "last_released"} <= set(diag["malloc_trim"]))
         self.assertIsInstance(diag["gc_counts"], list)
         self.assertEqual(len(diag["gc_counts"]), 3)
         self.assertIsInstance(diag["threads"], list)
@@ -1883,6 +1891,267 @@ class DiagTest(unittest.TestCase):
                     self.assertEqual(c["serve"]["total_bytes"], expected_ov + expected_ps)
                 finally:
                     _clear_all()
+
+    def test_proc_status_and_smaps_arenas_parsing(self):
+        """#884：合成 /proc/self/status 与 /proc/self/smaps 解析匿名内存、主堆与 64 MiB arena，绝不泄露路径/地址。"""
+        from labmon import deploy as LD
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st = d / "status"
+            st.write_text(
+                "Name:\tpython3\nVmRSS:\t262144 kB\nRssAnon:\t204800 kB\nRssFile:\t57344 kB\n",
+                encoding="utf-8",
+            )
+            mem = LD._proc_status_mem(st)
+            self.assertEqual(mem, {"rss_mb": 256.0, "rss_anon_mb": 200.0, "rss_file_mb": 56.0})
+            self.assertEqual(LD._rss_mb(st), 256.0)
+
+            # 缺字段或坏数字安全降级为 None
+            st.write_text("Name:\tpython3\nVmRSS:\t10240 kB\nRssAnon:\tbad kB\n", encoding="utf-8")
+            self.assertEqual(LD._proc_status_mem(st), {"rss_mb": 10.0, "rss_anon_mb": None, "rss_file_mb": None})
+            self.assertEqual(LD._proc_status_mem(d / "missing"), {"rss_mb": None, "rss_anon_mb": None, "rss_file_mb": None})
+
+            # 合成 smaps：主堆 + 2 个标准 64 MiB (rw-p + ---p) arena + 1 个 128 MiB 双满合并 arena + 干扰项
+            smaps = d / "smaps"
+            smaps.write_text(
+                "\n".join([
+                    # 主堆 [heap]：40 MiB
+                    "55a000000000-55a002800000 rw-p 00000000 00:00 0                          [heap]",
+                    "Size:              40960 kB",
+                    "Rss:               40960 kB",
+                    "Private_Dirty:     40960 kB",
+                    # Arena 1：标准 64 MiB 对齐槽（32 MiB rw-p + 32 MiB ---p），无 pathname
+                    "7f0004000000-7f0006000000 rw-p 00000000 00:00 0 ",
+                    "Rss:               32768 kB",
+                    "Private_Dirty:     30720 kB",
+                    "7f0006000000-7f0008000000 ---p 00000000 00:00 0 ",
+                    "Rss:                   0 kB",
+                    "Private_Dirty:         0 kB",
+                    # Arena 2：标准 64 MiB 对齐槽（带 [anon:glibc] 标注 + 畸形行容错）
+                    "7f0008000000-7f0009000000 rw-p 00000000 00:00 0                          [anon:glibc]",
+                    "Rss:               16384 kB",
+                    "Private_Dirty:     15360 kB",
+                    "Rss:               not-an-int kB",
+                    "7f0009000000-7f000c000000 ---p 00000000 00:00 0                          [anon:glibc]",
+                    "Rss:                   0 kB",
+                    # Arena 3 & 4：内核合并的 128 MiB 双满匿名 rw-p 段（精确 64 MiB 对齐）
+                    "7f0010000000-7f0018000000 rw-p 00000000 00:00 0 ",
+                    "Rss:              102400 kB",
+                    "Private_Dirty:     98304 kB",
+                    # Arena 5 & 6：相邻满 64 MiB arena + 半满 16 MiB arena 被内核合并为 80 MiB rw-p + 48 MiB ---p
+                    "7f0060000000-7f0065000000 rw-p 00000000 00:00 0 ",
+                    "Rss:               61440 kB",
+                    "Private_Dirty:     51200 kB",
+                    "7f0065000000-7f0068000000 ---p 00000000 00:00 0 ",
+                    "Rss:                   0 kB",
+                    # 干扰项 1：8 MiB 线程栈 + 4 KiB 保护页（不占满 64 MiB 槽，不得误计）
+                    "7f0020000000-7f0020001000 ---p 00000000 00:00 0 ",
+                    "Rss:                   0 kB",
+                    "7f0020001000-7f0020801000 rw-p 00000000 00:00 0 ",
+                    "Rss:                 512 kB",
+                    "Private_Dirty:       512 kB",
+                    # 干扰项 2：64 MiB 文件映射（非匿名，不得误计且不得泄露路径）
+                    "7f0030000000-7f0034000000 rw-p 00000000 fd:01 12345                      /secret/private/libfoo.so",
+                    "Rss:               65536 kB",
+                    "Private_Dirty:     65536 kB",
+                    # 干扰项 3：纯 ---p 64 MiB 保留槽（无 rw-p，不得误计）
+                    "7f0040000000-7f0044000000 ---p 00000000 00:00 0 ",
+                    "Rss:                   0 kB",
+                    # 干扰项 4：跨 64 MiB 边界但未对齐的 64 MiB 匿名映射（非 glibc 对齐 arena，不得误计）
+                    "7f0052000000-7f0056000000 rw-p 00000000 00:00 0 ",
+                    "Rss:               10240 kB",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            info = LD._proc_smaps_arenas(smaps)
+            self.assertEqual(info["heap_mb"], 40.0)
+            self.assertEqual(info["arena_count"], 6)
+            self.assertEqual(info["arena_mb"], 208.0)          # 32 + 16 + 100 + 60
+            self.assertEqual(info["arena_dirty_mb"], 191.0)    # 30 + 15 + 96 + 50
+            dumped = json.dumps(info, ensure_ascii=False)
+            self.assertNotIn("/secret/private/libfoo.so", dumped)
+            self.assertNotIn("7f00", dumped)
+
+            # 文件缺失安全降级为 None
+            self.assertEqual(
+                LD._proc_smaps_arenas(d / "missing"),
+                {"heap_mb": None, "arena_count": None, "arena_mb": None, "arena_dirty_mb": None},
+            )
+
+            # 性能回归：500 个 VMA（32 个 64 MiB arena + 436 个文件映射）扫描须快速完成
+            lines = []
+            base = 0x700000000000
+            for i in range(32):
+                a = base + i * LD.DIAG_ARENA_BYTES
+                mid = a + (20 * 1024 * 1024)
+                end = a + LD.DIAG_ARENA_BYTES
+                lines.append(f"{a:x}-{mid:x} rw-p 00000000 00:00 0 ")
+                lines.append("Size:              20480 kB")
+                lines.append("Rss:               10240 kB")
+                lines.append("Private_Dirty:     10240 kB")
+                lines.append(f"{mid:x}-{end:x} ---p 00000000 00:00 0 ")
+                lines.append("Size:              45056 kB")
+                lines.append("Rss:                   0 kB")
+            fbase = 0x760000000000
+            for i in range(436):
+                a = fbase + i * 0x100000
+                lines.append(f"{a:x}-{a + 0x10000:x} r-xp 00000000 fd:01 {i} /usr/lib/lib{i}.so")
+                lines.append("Size:                 64 kB")
+                lines.append("Rss:                  32 kB")
+                lines.append("Private_Dirty:         0 kB")
+            big_smaps = d / "big_smaps"
+            big_smaps.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            t0 = time.perf_counter()
+            big = LD._proc_smaps_arenas(big_smaps)
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(big["arena_count"], 32)
+            self.assertEqual(big["arena_mb"], 320.0)
+            self.assertLess(elapsed, 0.5, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
+
+    def test_malloc_trim_degrades_safely_and_throttles(self):
+        """#884：malloc_trim 封装在非 Linux / musl / 缺符号 / 异常下安全降级，并按单调时钟节流与高水位 GC。"""
+        from labmon import deploy as LD
+
+        def _fresh_state():
+            return {"last_at": None, "last_wall": None, "calls": 0, "trimmed": 0, "gc_runs": 0, "last_released": None}
+
+        # 1. 非 Linux（macOS / Windows）：静默返回 False，不加载 libc，不跑 gc.collect
+        for plat in ("darwin", "win32"):
+            with mock.patch.object(LD.sys, "platform", plat), \
+                    mock.patch.object(LD, "_TRIM_FN", LD._TRIM_UNSET), \
+                    mock.patch.dict(LD._TRIM_STATE, _fresh_state(), clear=True), \
+                    mock.patch.object(LD.ctypes, "CDLL", side_effect=AssertionError("非 Linux 不应调 CDLL")), \
+                    mock.patch.object(LD.gc, "collect", side_effect=AssertionError("非 Linux 不应触发 GC")):
+                self.assertFalse(LD.malloc_trim())
+                self.assertFalse(LD.maybe_trim_memory(now=1000.0, gc_rss_mb=0.0))
+                self.assertFalse(LD._trim_diag()["supported"])
+
+        # 2. Linux 无 libc.so.6（如 musl）：缓存降级，后续不再重复 dlopen
+        with mock.patch.object(LD.sys, "platform", "linux"), \
+                mock.patch.object(LD, "_TRIM_FN", LD._TRIM_UNSET), \
+                mock.patch.dict(LD._TRIM_STATE, _fresh_state(), clear=True), \
+                mock.patch.object(LD.ctypes, "CDLL", side_effect=OSError("libc.so.6 not found")) as cdll:
+            self.assertFalse(LD.malloc_trim())
+            self.assertFalse(LD.malloc_trim())
+            self.assertFalse(LD.maybe_trim_memory(now=1000.0))
+            self.assertEqual(cdll.call_count, 1)
+            self.assertFalse(LD._trim_diag()["supported"])
+
+        # 3. Linux libc 存在但缺少 malloc_trim 符号：静默返回 False
+        with mock.patch.object(LD.sys, "platform", "linux"), \
+                mock.patch.object(LD, "_TRIM_FN", LD._TRIM_UNSET), \
+                mock.patch.dict(LD._TRIM_STATE, _fresh_state(), clear=True), \
+                mock.patch.object(LD.ctypes, "CDLL", return_value=object()):
+            self.assertFalse(LD.malloc_trim())
+            self.assertFalse(LD.maybe_trim_memory(now=1000.0))
+
+        # 4. Linux 正常加载、返回 1 / 0、节流与高水位 GC 顺序
+        events: list[str] = []
+        ret_vals = iter([1, 0, 1])
+
+        class _FakeTrim:
+            argtypes = None
+            restype = None
+
+            def __call__(self, pad):
+                events.append(f"trim:{pad}")
+                return next(ret_vals)
+
+        class _FakeLibc:
+            def __init__(self):
+                self.malloc_trim = _FakeTrim()
+
+        fake_libc = _FakeLibc()
+        rss_val = [120.0]
+
+        def _fake_gc():
+            events.append("gc")
+            return 0
+
+        with mock.patch.object(LD.sys, "platform", "linux"), \
+                mock.patch.object(LD, "_TRIM_FN", LD._TRIM_UNSET), \
+                mock.patch.dict(LD._TRIM_STATE, _fresh_state(), clear=True), \
+                mock.patch.object(LD.ctypes, "CDLL", return_value=fake_libc), \
+                mock.patch.object(LD, "_rss_mb", side_effect=lambda: rss_val[0]), \
+                mock.patch.object(LD.gc, "collect", side_effect=_fake_gc):
+            # 首次低水位（120 < 256）：只调 malloc_trim(0)，不跑 gc.collect，返回 True
+            self.assertTrue(LD.maybe_trim_memory(now=1000.0))
+            self.assertEqual(events, ["trim:0"])
+            # 节流期内 1000 次连续调用：0 次额外底层调用（性能与节流回归）
+            for i in range(1000):
+                self.assertFalse(LD.maybe_trim_memory(now=1000.1 + i * 0.2))
+            self.assertEqual(events, ["trim:0"])
+            # 满 300s 后高水位（300 >= 256）：先 gc 再 trim，本次 glibc 返回 0 → False
+            rss_val[0] = 300.0
+            self.assertFalse(LD.maybe_trim_memory(now=1300.0))
+            self.assertEqual(events, ["trim:0", "gc", "trim:0"])
+            # 时钟回拨（now < last_at）自动放行不卡死
+            rss_val[0] = 64.0
+            self.assertTrue(LD.maybe_trim_memory(now=10.0))
+            self.assertEqual(events, ["trim:0", "gc", "trim:0", "trim:0"])
+            td = LD._trim_diag()
+            self.assertTrue(td["supported"])
+            self.assertEqual((td["calls"], td["trimmed"], td["gc_runs"], td["last_released"]), (3, 2, 1, True))
+
+        # 5. 底层 malloc_trim 调用抛异常：静默返回 False，且节流防止高频重试
+        boom_calls = [0]
+
+        class _BoomTrim:
+            argtypes = None
+            restype = None
+
+            def __call__(self, pad):
+                boom_calls[0] += 1
+                raise RuntimeError("boom")
+
+        class _BoomLibc:
+            def __init__(self):
+                self.malloc_trim = _BoomTrim()
+
+        with mock.patch.object(LD.sys, "platform", "linux"), \
+                mock.patch.object(LD, "_TRIM_FN", LD._TRIM_UNSET), \
+                mock.patch.dict(LD._TRIM_STATE, _fresh_state(), clear=True), \
+                mock.patch.object(LD.ctypes, "CDLL", return_value=_BoomLibc()), \
+                mock.patch.object(LD, "_rss_mb", return_value=50.0):
+            self.assertFalse(LD.maybe_trim_memory(now=500.0))
+            self.assertFalse(LD.maybe_trim_memory(now=510.0))
+            self.assertEqual(boom_calls[0], 1)
+
+    def test_overview_after_round_calls_trim_after_notify_and_skips_on_stop(self):
+        """#884：Overview 采集循环在释放 round 锁并 notify_all 后才调 maybe_trim_memory，异常不退线程且停机时跳过。"""
+        from labmon import deploy as LD, serve as SV
+
+        ov = SV.Overview([], interval=3600)
+        seen: list[tuple[int, bool]] = []
+        done = threading.Event()
+        calls = [0]
+
+        def fake_once():
+            calls[0] += 1
+            if calls[0] == 2:
+                # 第 2 轮把 stop 置位模拟停机，after_round 不应执行
+                ov.stop = True
+
+        def fake_trim():
+            # 此时 round 锁必须已释放且 runs 已递增（说明 /collect 等待方已被唤醒）
+            seen.append((ov.runs, ov.round.locked()))
+            if len(seen) == 1:
+                ov.wake.set()
+                raise RuntimeError("模拟 trim 异常不应拖垮 overview 线程")
+            return True
+
+        with mock.patch.object(ov, "once", side_effect=fake_once), \
+                mock.patch.object(LD, "maybe_trim_memory", side_effect=fake_trim):
+            ov.alive = True
+            th = threading.Thread(target=lambda: (ov.loop(), done.set()), daemon=True)
+            th.start()
+            self.assertTrue(done.wait(3), "Overview.loop 应在 stop=True 后正常退出")
+            th.join(timeout=2)
+
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(seen, [(1, False)])
+        self.assertFalse(ov.alive)
 
 
 if __name__ == "__main__":

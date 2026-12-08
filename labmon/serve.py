@@ -431,6 +431,9 @@ class _Collector:
     def once(self) -> None:
         raise NotImplementedError
 
+    def after_round(self) -> None:
+        """一轮采集完成、释放 round 锁并唤醒等待方之后的空闲钩子（子类按需覆盖，不阻塞 /collect）。"""
+
     def halt(self, timeout: float) -> bool:
         """不再开始新的一轮，等正在做的这一轮做完（最多 timeout 秒）：停服务时先这样，再释放服务租约，免得刚释放又被这一轮续上（#163）。"""
         with self.cond:
@@ -460,7 +463,12 @@ class _Collector:
             with self.cond:
                 self.runs += 1
                 self.last_end = time.time()
+                stopping = self.stop
                 self.cond.notify_all()
+                if stopping:
+                    self.alive = False
+                    return
+            self.after_round()
             self.wake.wait(self.interval)
             self.wake.clear()
 
@@ -699,6 +707,13 @@ class Overview(_Collector):
         except Exception:  # noqa: BLE001 — 服务不因一次采集出错退出
             trouble("工作台", traceback.format_exc())
             log(f"全局页：采集出错\n{traceback.format_exc()}")
+
+    def after_round(self) -> None:
+        """全局采集收尾后的空闲间隔低频归还 glibc 空闲堆页（Linux 下按 300s 节流，零热路径延迟，#884）。"""
+        try:
+            DP.maybe_trim_memory()
+        except Exception:  # noqa: BLE001 — 内存整理异常绝不影响采集线程存活
+            pass
 
 
     def wake_moved(self, snap: dict) -> list[str]:
