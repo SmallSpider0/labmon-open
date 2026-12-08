@@ -597,6 +597,56 @@ def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
     return [p for p in members if p > 1 and p != wpid and p not in skip_pids and (pmap.get(p) or {}).get("pgid") not in skip_pg]
 
 
+def _posix_pgid_has_live(pgid, skip_pg=()):
+    """核验真实操作系统进程组 pgid 中是否仍存在非僵尸存活成员（仅看 pgid == 目标，绝不把纯僵尸进程组判活或误涉无关宿主进程，#889）。"""
+    wpid = os.getpid()
+    if os.path.isdir("/proc"):
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return not is_pid_zombie(pgid)
+        for name in names:
+            if not name.isdigit():
+                continue
+            p = int(name)
+            if p <= 1 or p == wpid:
+                continue
+            try:
+                with open("/proc/%s/stat" % name, encoding="utf-8", errors="replace") as f:
+                    s = f.read()
+            except OSError:
+                continue
+            r = s.rfind(")")
+            if r < 0:
+                continue
+            flds = s[r + 2:].split()
+            if len(flds) < 4 or is_dead_proc_stat(flds[0]):
+                continue
+            try:
+                p_pgid = int(flds[2])
+            except ValueError:
+                continue
+            if p_pgid == pgid and p_pgid not in skip_pg:
+                return True
+        return False
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "pid=,stat=", "-g", str(pgid)],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit():
+                    p = int(parts[0])
+                    if p > 1 and p != wpid and not is_dead_proc_stat(parts[1]):
+                        return True
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return not is_pid_zombie(pgid)
+
+
 def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
     """检查任务进程组/同 sid/PPID 进程树/Job 进程树是否仍有存活（非僵尸）成员（跨平台唯一实现，#889）。"""
     if not isinstance(pid, int) or pid <= 1:
@@ -618,17 +668,10 @@ def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
             try:
                 os.killpg(pid, 0)
             except PermissionError:
-                return True
+                return _posix_pgid_has_live(pid, skip_pg)
             except OSError:
                 return False
-            proc_root = os.environ.get("LABMON_PROC", "/proc")
-            if os.path.exists(os.path.join(proc_root, str(pid), "stat")) and is_pid_zombie(pid):
-                real_map = _posix_scan_lite(proc_root)
-                if real_map:
-                    members = _posix_job_members(pid, is_slot=False, procs=real_map, skip_pgids=skip_pg)
-                    return any(is_pid_alive(p, treat_zombie_dead=True) for p in members)
-                return False
-            return True
+            return _posix_pgid_has_live(pid, skip_pg)
         return False
     if job is not None and getattr(job, "handle", None):
         ps = job.pids()

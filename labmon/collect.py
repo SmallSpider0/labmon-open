@@ -2194,10 +2194,15 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                     u2idx.setdefault(g["uuid"], gi)
                     if gi in idx2pos:
                         u2pos.setdefault(g["uuid"], idx2pos[gi])
-            # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess）
+            # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess），
+            # 严格按清单路径隔离同名任务，杜绝同机不同清单同名任务状态/挂起/收尾与告警键互串（#889）
             lane_by_id = {ln["id"]: ln for ln in snap["lanes"]}
+            lane_id_by_lp: dict[str, str] = {}
+            for ln in snap["lanes"]:
+                if ln.get("root") and ln.get("queue"):
+                    lane_id_by_lp.setdefault(list_path(ln["root"], ln["queue"]), str(ln["id"]))
             snap_run_by: dict[tuple, dict] = {}
-            snap_run_name: dict[str, dict] = {}
+            snap_run_by_name_list: dict[str, list[dict]] = {}
             for sj in snap["jobs"]:
                 if sj.get("status") != "running":
                     continue
@@ -2212,7 +2217,11 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 ln_s = lane_by_id.get(sj.get("lane")) or {}
                 if ln_s.get("root") and ln_s.get("queue"):
                     snap_run_by[(list_path(ln_s["root"], ln_s["queue"]), sid)] = sj
-                snap_run_name.setdefault(sid, sj)
+                snap_run_by_name_list.setdefault(sid, []).append(sj)
+            run_name_cnt: dict[str, int] = {}
+            for j in proj_run_gpu:
+                jn = str(j.get("name") or "")
+                run_name_cnt[jn] = run_name_cnt.get(jn, 0) + 1
             st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
             job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
             live_jkeys: set[str] = set()
@@ -2220,11 +2229,26 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
             for j in proj_run_gpu:
                 jname = str(j.get("name") or "")
                 jt0 = float(j["t0"]) if isinstance(j.get("t0"), (int, float)) and not isinstance(j.get("t0"), bool) else 0.0
-                jkey = f"{jname}:{round(jt0)}"
+                jgpus = list(j.get("gpus") or ())
+                card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
+                if not card_pos:
+                    card_pos = list(range(len(hd_gpus)))
+                lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
+                if lp_j:
+                    scope_tag = lane_id_by_lp.get(lp_j) or f"q-{hashlib.sha1(lp_j.encode()).hexdigest()[:8]}"
+                    sj = snap_run_by.get((lp_j, jname))
+                else:
+                    if j.get("key"):
+                        scope_tag = f"k-{hashlib.sha1(str(j['key']).encode()).hexdigest()[:8]}"
+                    elif run_name_cnt.get(jname, 0) > 1:
+                        scope_tag = f"g{'_'.join(str(p) for p in card_pos)}"
+                    else:
+                        scope_tag = None
+                    cands_sj = snap_run_by_name_list.get(jname) or ()
+                    sj = cands_sj[0] if (run_name_cnt.get(jname, 0) == 1 and len(cands_sj) == 1) else None
+                jkey = f"{scope_tag}:{jname}:{round(jt0)}" if scope_tag else f"{jname}:{round(jt0)}"
                 live_jkeys.add(jkey)
                 jst = job_states.setdefault(jkey, {})
-                lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
-                sj = (snap_run_by.get((lp_j, jname)) if lp_j else None) or snap_run_name.get(jname)
                 # 挂起任务（worker use.sus_on 或 snap["jobs"] suspended）不误报 gpu_idle
                 if j.get("suspended") or bool((j.get("use") or {}).get("sus_on")) or bool((sj or {}).get("suspended")):
                     continue
@@ -2242,10 +2266,6 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 else:
                     if jst.pop("pp_since", None) is not None:
                         jst["pp_end"] = round(t)
-                jgpus = list(j.get("gpus") or ())
-                card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
-                if not card_pos:
-                    card_pos = list(range(len(hd_gpus)))
                 bound_gpus = [hd_gpus[p] for p in card_pos if p < len(hd_gpus)]
                 if bound_gpus and (all(g.get("unacct_paused") for g in bound_gpus) or all(g.get("backend") == "mps" for g in bound_gpus)):
                     continue
@@ -2270,9 +2290,12 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 if job_idle:
                     c_idxs = sorted({u2idx[u] for u in jgpus if u in u2idx} or {hd_gpus[p].get("index", p) for p in card_pos if p < len(hd_gpus)})
                     c_label = "GPU " + ",".join(str(i) for i in c_idxs)
+                    ln_lbl = (lane_by_id.get(scope_tag) or {}).get("label") if scope_tag else None
+                    host_tag = f"{hd['label']}（{ln_lbl}）" if ln_lbl else hd["label"]
+                    akey = f"gpu_idle:{hd['id']}:{scope_tag}:{jname}:{jsince}" if scope_tag else f"gpu_idle:{hd['id']}:{jname}:{jsince}"
                     alerts.append(alert(
-                        f"gpu_idle:{hd['id']}:{jname}:{jsince}", "agent",
-                        f"{hd['label']} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
+                        akey, "agent",
+                        f"{host_tag} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
                         f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
                     ))
             hs["gpu_idle_jobs"] = {k: v for k, v in job_states.items() if k in live_jkeys}

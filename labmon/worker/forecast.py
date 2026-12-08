@@ -1631,7 +1631,22 @@ class ForecastMixin:
         speers = {q["key"]: self.shared_peers(q) for q in queues if q.get("shared")}
         fchs = self.pool_fc(queues, pol)          # 各池的积压推演机（按池选一台，池里各条清单一起推；域按项目，backlog_group）
         cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
-        throttled = bool(self.throttle(now))
+        th_info = self.throttle(now)
+        throttled = bool(th_info)
+        # 瞬态 CFS 限流空卡豁免车道集与当前纯空卡集（#889）：预先算出并纳入 plan_key，
+        # 确保超核归因切换或外部进程/ext 占走空卡当轮立即重推，下游直接复用零重复计算，非限流期为空集稳态零打穿
+        all_g_fc = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
+        gpar_empty_lanes = frozenset()
+        if shut and throttled and len(all_g_fc) >= 2:
+            run_by_lane = {}
+            for j in self.running.values():
+                run_by_lane.setdefault(_C.lane_key(j), set()).add(j["name"])
+            gpar_empty_lanes = frozenset(
+                q["key"] for q in queues
+                if (q.get("par") or 1) > 1 and run_by_lane.get(q["key"])
+                and _P.cfs_exempt_lane(th_info, q["project"], run_by_lane[q["key"]])
+            )
+        gpar_empty_cards = frozenset(self.idle_gpu_cards()) if gpar_empty_lanes else frozenset()
         spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
@@ -1666,7 +1681,7 @@ class ForecastMixin:
                                    [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
                                    now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
-        key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+        key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, stale_cap_cards,
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
@@ -1778,10 +1793,7 @@ class ForecastMixin:
                 if cur and shut and throttled:
                     wpar = max(1, len(cur))
                     gpar_until = now + _C.GPAR_TRANSIENT_S
-                    all_g = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
-                    th_info = self.throttle(now) if len(all_g) >= 2 else None
-                    cur_names = {j["name"] if isinstance(j, dict) else j for j in cur}
-                    gpar_empty = bool(len(all_g) >= 2 and _P.cfs_exempt_lane(th_info, q["project"], cur_names))
+                    gpar_empty = k in gpar_empty_lanes
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
             qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,

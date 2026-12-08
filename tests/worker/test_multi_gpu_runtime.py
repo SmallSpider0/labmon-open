@@ -1156,6 +1156,155 @@ class PreReviewSweepRegressionTest(UnitBase):
             self.assertLessEqual(jobs4["g4"]["t0"], now + 62, f"g1 60s 结束腾出纯空卡后 g4 必须立续，绝不可拖到 +600s：{jobs4['g4']}")
             self.assertEqual(jobs4["g4"]["gpus"], jobs4["g1"]["gpus"])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 隔离 /proc 僵尸进程组回归依赖 Linux")
+    def test_osutil_is_pgrp_alive_isolated_proc_excludes_zombie_group(self):
+        """PR #900 R2 P2-1（切面 A）：LABMON_PROC 指向不存在的隔离目录（如 no_host）时，纯僵尸进程组绝不可误判存活；真实活孤儿仍判活。"""
+        # 构造未 wait 回收的纯僵尸进程组（start_new_session=True，子进程立刻退出成为本进程未回收僵尸）
+        z = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        try:
+            for _ in range(50):
+                if self.m.osutil.is_pid_zombie(z.pid):
+                    break
+                time.sleep(0.02)
+            self.assertTrue(self.m.osutil.is_pid_zombie(z.pid), "子进程应进入僵尸态")
+            os.killpg(z.pid, 0)  # 内核进程组仍因僵尸未回收而存在
+            # 1) 正常 /proc：纯僵尸组判死
+            with mock.patch.dict(os.environ, {"LABMON_PROC": "/proc"}):
+                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid))
+            # 2) 隔离目录（不存在，同 fixtures.no_host()）：纯僵尸组同样必须判死，不得卡死 settle/adopt
+            missing_proc = str(self.hosts.d / "noproc_missing")
+            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
+                self.assertFalse(self.m.osutil.is_pgrp_alive(z.pid), "隔离 LABMON_PROC 下纯僵尸进程组绝不可误判存活")
+        finally:
+            z.wait(timeout=5)
+
+        # 3) 对照：组长退出变僵尸但同 pgid 仍有活着的孤儿成员 → 即使在隔离 LABMON_PROC 下也必须判活！
+        lead = subprocess.Popen(
+            [sys.executable, "-c",
+             "import subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); print(c.pid, flush=True)"],
+            start_new_session=True, stdout=subprocess.PIPE, text=True,
+        )
+        child_pid = int(lead.stdout.readline().strip())
+        lead.stdout.close()
+        try:
+            for _ in range(50):
+                if self.m.osutil.is_pid_zombie(lead.pid):
+                    break
+                time.sleep(0.02)
+            missing_proc = str(self.hosts.d / "noproc_missing")
+            with mock.patch.dict(os.environ, {"LABMON_PROC": missing_proc}):
+                self.assertTrue(self.m.osutil.is_pgrp_alive(lead.pid), "同 pgid 仍有活孤儿时必须判活")
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            lead.wait(timeout=5)
+
+    def test_collect_same_name_jobs_across_lists_isolated_state_and_alerts(self):
+        """PR #900 R2 P2-2（切面 B）：同机两条清单运行同名任务同秒启动（一者 postprocess/挂起、另一者 running 低载）绝不串台覆盖。"""
+        now = float(T0)
+        cfg = {"id": "pa", "hosts": [{"id": "h4", "label": "h4", "checks": []}],
+               "alerts": {"gpu_idle_min": 15, "gpu_idle_util": 5.0, "log_silent_min": 60, "disk_warn_gb": 10}}
+        hd4 = {
+            "id": "h4", "label": "h4", "ok": True,
+            "caps": CAPS.caps_to_dict(CAPS.host_caps(CF.host_defaults({"id": "h4", "ssh": "root@h4", "worker_home": "/data/labmon"}))),
+            "gpus": [{"index": i, "uuid": "G%d" % i, "util": 0} for i in range(4)],
+            "busy": [{"i": i, "now": 0.0, "m10": 0.0} for i in range(4)],
+        }
+        info4 = {"gpus": [{"i": i, "uuid": "G%d" % i} for i in range(4)]}
+        lanes = [
+            {"id": "ln_a", "host": "h4", "label": "车道A", "root": "/work/a", "queue": "jobs/q.txt", "unfinished": 1, "no_gpu": 0},
+            {"id": "ln_b", "host": "h4", "label": "车道B", "root": "/work/b", "queue": "jobs/q.txt", "unfinished": 1, "no_gpu": 0},
+        ]
+        # 两条不同清单运行同名 train、同一秒启动（t0 相同）：ln_a 处于 postprocess，ln_b 处于正常 running 且全卡低载
+        st0 = {"t": now, "info": info4, "running": [
+            {"project": "pa", "name": "train", "root": "/work/a", "queue": "jobs/q.txt", "t0": now - 3000, "gpus": ["G0", "G1"], "use": {}},
+            {"project": "pa", "name": "train", "root": "/work/b", "queue": "jobs/q.txt", "t0": now - 3000, "gpus": ["G2", "G3"], "use": {}},
+        ]}
+        jobs_snap = [
+            {"id": "train", "lane": "ln_a", "host": "h4", "status": "running", "phase": "postprocess"},
+            {"id": "train", "lane": "ln_b", "host": "h4", "status": "running", "phase": "running"},
+        ]
+        hst = {}
+        # 连续采集 50 分钟（每 10 分钟一拍，含 t=now 与 t=now+1500/3000）：
+        # 第 1 拍（t=now）：ln_a 在 postprocess 宽限内不报，ln_b 持续低载超 15m 立刻报警！
+        hist_now = [{"t": now - 1500 + k * 120, "host": "h4", "ok": True, "busy": [0.0] * 4, "util": [0.0] * 4} for k in range(13)]
+        snap1 = {"hosts": [hd4], "lanes": lanes, "jobs": jobs_snap, "alerts": []}
+        CL._host_alerts(cfg, snap1, hst, hist_now, {"hosts": [{"id": "h4", "status": st0}]}, now)
+        idle1 = [a["key"] for a in snap1["alerts"] if a["key"].startswith("gpu_idle:")]
+        self.assertEqual(len(idle1), 1, f"ln_b 应独立报警、ln_a 在 postprocess 宽限内豁免：{idle1}")
+        self.assertIn("ln_b", idle1[0])
+
+        # 25 分钟后（超 postprocess 20 分钟硬上限）：ln_a 与 ln_b 均报警且拥有各自独立的告警键（绝不覆盖！）
+        t2 = now + 1500
+        hist2 = [{"t": t2 - 1500 + k * 120, "host": "h4", "ok": True, "busy": [0.0] * 4, "util": [0.0] * 4} for k in range(13)]
+        snap2 = {"hosts": [hd4], "lanes": lanes, "jobs": jobs_snap, "alerts": []}
+        CL._host_alerts(cfg, snap2, hst, hist2, {"hosts": [{"id": "h4", "status": dict(st0, t=t2)}]}, t2)
+        idle2 = [a["key"] for a in snap2["alerts"] if a["key"].startswith("gpu_idle:")]
+        self.assertEqual(len(idle2), 2, f"超 20m 上限后两条同名清单须各自独立报警：{idle2}")
+        self.assertEqual(len(set(idle2)), 2)
+        self.assertTrue(any("ln_a" in k for k in idle2) and any("ln_b" in k for k in idle2), idle2)
+
+        # 同模式衍生：ln_a 挂起（suspended=True）而 ln_b 在 snap["jobs"] 中缺席时，ln_b 绝不可误借 ln_a 的 suspended=True 逃避报警！
+        hst_sus = {}
+        snap_sus = {"hosts": [hd4], "lanes": lanes,
+                    "jobs": [{"id": "train", "lane": "ln_a", "host": "h4", "status": "running", "suspended": True}],
+                    "alerts": []}
+        CL._host_alerts(cfg, snap_sus, hst_sus, hist_now, {"hosts": [{"id": "h4", "status": st0}]}, now)
+        idle_sus = [a["key"] for a in snap_sus["alerts"] if a["key"].startswith("gpu_idle:")]
+        self.assertEqual(len(idle_sus), 1, f"ln_a 挂起绝不可经裸名回退误盖 ln_b：{idle_sus}")
+        self.assertIn("ln_b", idle_sus[0])
+
+    def test_forecast_plan_key_invalidates_on_throttle_attribution_and_ext_card_change(self):
+        """PR #900 R2 P2-3（切面 C）：持续 CFS 限流期间归因切换（别项→本车道）或外部进程占空卡时，plan_key 必须当轮失效重推。"""
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        now = self.hosts.now()
+        q = dict(self.hosts.queues({"pk": ["# labmon: par=2", "j0|x   # vram=10 est_min=30", "j1|x   # vram=10 est_min=30"]}, "pa")[0], par=2)
+        os.makedirs(q["state"], exist_ok=True)
+        self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q)])
+        k_j0 = self.m.run_key(q, "j0")
+        self.w.running = {
+            k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 41},
+        }
+        self.w.plan_key = None
+        th_box = [{"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
+                   "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}]
+        with mock.patch.object(self.w, "throttle", lambda t: th_box[0]), \
+                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+            # 第 1 轮（别项超核）：允许借纯空卡 GPU 1，j1 在 t=now 开跑
+            self.w.forecast([q], [], {}, now, self.m.POLICY)
+            j1_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertLessEqual(j1_a["t0"], now + 1)
+            k1 = self.w.plan_key
+
+            # 10 秒后（远未到 FORECAST_EVERY=120s），超核归因切换为本清单 j0 → plan_key 必须失效当轮重推并推迟 j1 至 +600s！
+            now10 = self.hosts.advance(10.0)
+            th_box[0] = {"since": now - 120, "for": 130, "thr": 45.0, "alert": False,
+                         "over": [{"project": "pa", "name": "j0", "cores": 12.0, "give": 4}], "other": 0.0}
+            self.w.forecast([q], [], {}, now10, self.m.POLICY)
+            self.assertNotEqual(self.w.plan_key, k1, "CFS 归因变化必须使 plan_key 失效当轮重推")
+            j1_b = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertGreaterEqual(j1_b["t0"], now10 + self.m.GPAR_TRANSIENT_S - 1)
+
+            # 归因切回别项超核，但同机外部进程 gp(owner='other') 突然占走空卡 GPU 1 → 同样当轮重推拦截！
+            now20 = self.hosts.advance(10.0)
+            th_box[0] = {"since": now - 120, "for": 140, "thr": 40.0, "alert": False,
+                         "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
+            self.w.forecast([q], [], {}, now20, self.m.POLICY)
+            j1_c = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertLessEqual(j1_c["t0"], now20 + 1)
+            k3 = self.w.plan_key
+
+            now30 = self.hosts.advance(10.0)
+            self.w.gp = [{"hpid": 7777, "uuid": "GPU-r1", "mb": 8192.0, "owner": "other"}]
+            self.w.other["vram"] = {"GPU-r1": 8192.0}
+            self.w.forecast([q], [], {}, now30, self.m.POLICY)
+            self.assertNotEqual(self.w.plan_key, k3, "空卡被外部进程占用时 plan_key 必须当轮失效重推")
+            j1_d = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertGreaterEqual(j1_d["t0"], now30 + self.m.GPAR_TRANSIENT_S - 1)
+
 
 if __name__ == "__main__":
     unittest.main()
