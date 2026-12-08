@@ -23,6 +23,7 @@ except ImportError:
 import json
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import sqlite3
@@ -43,6 +44,8 @@ UNIT = "labmon.service"
 UNIT_FILE = Path(f"~/.config/systemd/user/{UNIT}").expanduser()
 LOG = Path("~/Library/Logs/labmon.log").expanduser() if MANAGER == "launchd" else state_root() / "labmon.log"
 LOG_MAX = 1 << 20
+DEFAULT_MALLOC_ARENA_MAX = 2    # Linux systemd 默认限制 glibc ptmalloc2 arena 数量，防长跑多线程碎片膨胀（#884）
+_ARENA_ENV_RE = re.compile(r'(?:^|[\s"\'])MALLOC_ARENA_MAX=[^\s"\']+')
 _ROT = [0.0]
 
 
@@ -536,14 +539,61 @@ def _sd_arg(a: str) -> str:
 
 
 def unit_text(args: list[str]) -> str:
-    """systemd 用户单元（#164）：挂了 30 秒后拉起（同 launchd 的 ThrottleInterval），输出追加到 LOG（append: 要 systemd ≥ 240）；
+    """systemd 用户单元（#164、#884）：挂了 30 秒后拉起（同 launchd 的 ThrottleInterval），输出追加到 LOG（append: 要 systemd ≥ 240）；
+    默认设置 MALLOC_ARENA_MAX=2 抑制 glibc 多线程 arena 碎片膨胀（如需覆写可用 systemctl --user edit 写 drop-in）；
     开机自启靠 linger。停服务时 systemd 发 SIGTERM，serve 等这一轮采集做完、释放服务租约（#163，lease.release 最多 RELEASE_S 秒，
     远小于缺省 90 秒的 TimeoutStopSec）；不用 ExecStop：那时服务还在采集，释放后这一轮又续上。"""
     return ("[Unit]\nDescription=labmon 看板服务\nAfter=network-online.target\n\n[Service]\n"
             f"ExecStart={' '.join(map(_sd_arg, args))}\nWorkingDirectory={Path.home()}\n"
-            "Environment=PYTHONUNBUFFERED=1\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n"
+            f"Environment=PYTHONUNBUFFERED=1\nEnvironment=MALLOC_ARENA_MAX={DEFAULT_MALLOC_ARENA_MAX}\n"
+            "Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n"
             f"Restart=always\nRestartSec=30\nStandardOutput=append:{LOG}\nStandardError=append:{LOG}\n\n"
             "[Install]\nWantedBy=default.target\n")
+
+
+def _unit_has_arena_limit() -> bool:
+    """检查 Linux systemd 单元及同目录 drop-in（labmon.service.d/*.conf）的 [Service] 段是否已配置 MALLOC_ARENA_MAX（#884）。"""
+    if MANAGER != "systemd" or not UNIT_FILE.exists():
+        return True
+    files = [UNIT_FILE]
+    drop_dir = UNIT_FILE.parent / f"{UNIT}.d"
+    try:
+        if drop_dir.is_dir():
+            files.extend(sorted(p for p in drop_dir.iterdir() if p.is_file() and p.name.endswith(".conf")))
+    except OSError:
+        pass
+    found = False
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            if path == UNIT_FILE:
+                return True
+            continue
+        section = ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                continue
+            if section != "Service":
+                continue
+            k, eq, val = line.partition("=")
+            if not eq:
+                continue
+            key = k.strip()
+            val = val.strip()
+            if key == "Environment":
+                if not val:
+                    found = False
+                elif _ARENA_ENV_RE.search(val):
+                    found = True
+            elif key == "UnsetEnvironment":
+                if val and any(tok.strip("\"'").split("=", 1)[0] == "MALLOC_ARENA_MAX" for tok in val.split()):
+                    found = False
+    return found
 
 
 def linger_hint() -> str | None:
@@ -694,5 +744,7 @@ def status() -> int:
         print(f"  项目 {pid}：{cfg_file(pid)}" + ("（已归档：看板不采集，labmon project restore 加回）" if pid in gone else ""))
     if st["legacy"]:                                  # 可删（#161 迁移）
         print("  托管配置里还带着以前的 -c：跑一次 labmon service install 去掉（那几个项目看板服务启动时已登记进来）")
+    if MANAGER == "systemd" and not _unit_has_arena_limit():
+        print("  托管单元未设置 MALLOC_ARENA_MAX：跑一次 labmon service install 更新配置，防止长跑后 glibc 内存碎片膨胀")
     print(f"  本机打开 http://127.0.0.1:{st['port']}/（要登录；还没有账号先 labmon user person <人员名>，再 labmon user add <账号> --person <人员名> --admin）")
     return 0 if up else 1

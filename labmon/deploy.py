@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ctypes
 import gc
 import heapq
 import os
@@ -198,27 +199,271 @@ def status() -> dict:
     return {**RUNNING, "head": head(), "busy": busy(), "tracebacks": tracebacks(log_text(None))}
 
 
-# ---------- 按需进程自诊（#536，只读、零副作用） ----------
+# ---------- 按需进程自诊（#536，只读、零副作用）与 Linux glibc 低频内存回收（#884） ----------
 DIAG_STACK_DEPTH = 4
 DIAG_ROWS_TOP = 5
 DIAG_TOP_FILES = 15
+DIAG_ARENA_BYTES = 64 * 1024 * 1024  # 64 位 Linux glibc ptmalloc2 非主 arena 虚拟地址槽跨度（64 MiB）
+TRIM_INTERVAL_S = 300.0              # Linux glibc malloc_trim(0) 周期节流间隔（秒）
+TRIM_GC_RSS_MB = 256.0               # 进程 VmRSS 达到此软阈值（MiB）时，trim 前先执行一轮 gc.collect()
+_TRIM_UNSET = object()
+_TRIM_LOCK = threading.Lock()
+_TRIM_FN: object = _TRIM_UNSET
+_TRIM_STATE: dict = {
+    "last_at": None,
+    "last_wall": None,
+    "calls": 0,
+    "trimmed": 0,
+    "gc_runs": 0,
+    "last_released": None,
+}
+
+
+def _get_malloc_trim():
+    """懒加载并缓存 Linux glibc libc.so.6 的 malloc_trim(size_t) -> int；非 Linux、musl 或缺符号返回 None。"""
+    global _TRIM_FN
+    if not sys.platform.startswith("linux"):
+        return None
+    with _TRIM_LOCK:
+        if _TRIM_FN is not _TRIM_UNSET:
+            return _TRIM_FN
+        fn = None
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            cand = getattr(libc, "malloc_trim", None)
+            if cand is not None:
+                cand.argtypes = [ctypes.c_size_t]
+                cand.restype = ctypes.c_int
+                fn = cand
+        except (OSError, AttributeError, ValueError, TypeError):
+            fn = None
+        _TRIM_FN = fn
+        return fn
+
+
+def malloc_trim(pad: int = 0) -> bool:
+    """Linux glibc malloc_trim(pad) 安全封装（唯一实现，#884）：归还空闲堆页返回 True，未归还或平台不支持/异常静默返回 False。"""
+    fn = _get_malloc_trim()
+    if fn is None:
+        return False
+    try:
+        return bool(fn(max(0, int(pad))))
+    except Exception:  # noqa: BLE001 — 跨平台与异常场景绝对零报错降级
+        return False
+
+
+def maybe_trim_memory(
+    *,
+    now: float | None = None,
+    interval: float = TRIM_INTERVAL_S,
+    gc_rss_mb: float | None = TRIM_GC_RSS_MB,
+    force: bool = False,
+) -> bool:
+    """Linux glibc 低频安全内存回收（唯一实现，#884）：按单调时钟以 interval 节流，高水位时先 gc.collect() 再 malloc_trim(0)。"""
+    if _get_malloc_trim() is None:
+        return False
+    t = time.monotonic() if now is None else float(now)
+    with _TRIM_LOCK:
+        last = _TRIM_STATE["last_at"]
+        if not force and last is not None and 0.0 <= t - last < interval:
+            return False
+        _TRIM_STATE["last_at"] = t
+    did_gc = False
+    if gc_rss_mb is not None:
+        rss = _rss_mb()
+        if rss is not None and rss >= gc_rss_mb:
+            gc.collect()
+            did_gc = True
+    released = malloc_trim(0)
+    with _TRIM_LOCK:
+        _TRIM_STATE["calls"] += 1
+        if did_gc:
+            _TRIM_STATE["gc_runs"] += 1
+        if released:
+            _TRIM_STATE["trimmed"] += 1
+        _TRIM_STATE["last_released"] = released
+        _TRIM_STATE["last_wall"] = round(time.time(), 2)
+    return released
+
+
+def _trim_diag() -> dict:
+    """返回只读脱敏的 malloc_trim 运行态摘要（供 diag() 使用）。"""
+    supported = _get_malloc_trim() is not None
+    with _TRIM_LOCK:
+        return {
+            "supported": supported,
+            "calls": _TRIM_STATE["calls"],
+            "trimmed": _TRIM_STATE["trimmed"],
+            "gc_runs": _TRIM_STATE["gc_runs"],
+            "last_at": _TRIM_STATE["last_wall"],
+            "last_released": _TRIM_STATE["last_released"],
+        }
+
+
+def _proc_status_mem(proc_status: Path = Path("/proc/self/status")) -> dict[str, float | None]:
+    """Linux 读 /proc/self/status 的 VmRSS / RssAnon / RssFile（MiB，保留 2 位小数）；非 Linux 或读取失败返回 None。"""
+    out: dict[str, float | None] = {"rss_mb": None, "rss_anon_mb": None, "rss_file_mb": None}
+    key_map = {"VmRSS:": "rss_mb", "RssAnon:": "rss_anon_mb", "RssFile:": "rss_file_mb"}
+    try:
+        with proc_status.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                head = line.split(None, 2)
+                if len(head) >= 2 and head[0] in key_map:
+                    try:
+                        out[key_map[head[0]]] = round(int(head[1]) / 1024.0, 2)
+                    except ValueError:
+                        out[key_map[head[0]]] = None
+    except OSError:
+        pass
+    return out
 
 
 def _rss_mb(proc_status: Path = Path("/proc/self/status")) -> float | None:
     """Linux 读 /proc/self/status 的 VmRSS（MiB，保留 2 位小数）；非 Linux 或读取失败返回 None。"""
+    return _proc_status_mem(proc_status)["rss_mb"]
+
+
+def _proc_smaps_arenas(proc_smaps: Path = Path("/proc/self/smaps")) -> dict[str, int | float | None]:
+    """Linux 按需流式解析 /proc/self/smaps 的主堆 [heap] 与 64 MiB 对齐匿名 arena 摘要（全脱敏、零路径/地址）。"""
+    empty: dict[str, int | float | None] = {
+        "heap_mb": None,
+        "arena_count": None,
+        "arena_mb": None,
+        "arena_dirty_mb": None,
+    }
+    arena_bytes = DIAG_ARENA_BYTES
+    heap_kb = 0
+    merged_count = 0
+    merged_rss_kb = 0
+    merged_dirty_kb = 0
+    # slot_idx -> [vsize_bytes, has_rw, rss_kb, dirty_kb]
+    slots: dict[int, list] = {}
+    # 相邻满 64 MiB arena 与尾槽半段被内核合并为单条 rw-p VMA 时的延迟结算项：[tail_slot, full_slots, vlen, rss_kb, dirty_kb]
+    spans: list[list] = []
+    # 当前 VMA 分类：None（忽略）| "heap" | ("slot", slot_idx) | ("merged", n_slots) | ("span", span_idx)
+    cur_kind: object = None
     try:
-        text = proc_status.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("VmRSS:"):
-            parts = line.split()
-            if len(parts) >= 2:
+        with proc_smaps.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line:
+                    continue
+                if line.startswith("Rss:"):
+                    if cur_kind is None:
+                        continue
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        kb = int(parts[1])
+                    except ValueError:
+                        continue
+                    if cur_kind == "heap":
+                        heap_kb += kb
+                    elif cur_kind[0] == "slot":
+                        slots[cur_kind[1]][2] += kb
+                    elif cur_kind[0] == "span":
+                        spans[cur_kind[1]][3] += kb
+                    else:
+                        merged_rss_kb += kb
+                    continue
+                if line.startswith("Private_Dirty:"):
+                    if cur_kind is None or cur_kind == "heap":
+                        continue
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        kb = int(parts[1])
+                    except ValueError:
+                        continue
+                    if cur_kind[0] == "slot":
+                        slots[cur_kind[1]][3] += kb
+                    elif cur_kind[0] == "span":
+                        spans[cur_kind[1]][4] += kb
+                    else:
+                        merged_dirty_kb += kb
+                    continue
+                # 属性行前 20 字符含 ':' 且无 '-'，直接快速跳过；VMA 头行首字段形如 <hex>-<hex>
+                head20 = line[:20]
+                if ":" in head20 and "-" not in head20:
+                    continue
+                parts = line.split(None, 5)
+                if len(parts) < 5 or ":" in parts[0] or "-" not in parts[0]:
+                    continue
+                a_s, _, b_s = parts[0].partition("-")
                 try:
-                    return round(int(parts[1]) / 1024.0, 2)
+                    start = int(a_s, 16)
+                    end = int(b_s, 16)
                 except ValueError:
-                    return None
-    return None
+                    continue
+                perms = parts[1]
+                pathname = parts[5].strip() if len(parts) > 5 else ""
+                if pathname == "[heap]":
+                    cur_kind = "heap"
+                    continue
+                is_anon = (pathname == "" or pathname.startswith("[anon:")) and perms in ("rw-p", "---p")
+                if not is_anon or end <= start:
+                    cur_kind = None
+                    continue
+                vlen = end - start
+                slot0 = start // arena_bytes
+                slot1 = (end - 1) // arena_bytes
+                if perms == "rw-p" and start % arena_bytes == 0 and end % arena_bytes == 0:
+                    # 完整独占 1 个或多个 64 MiB 对齐槽（含内核合并的相邻满 arena）
+                    n_slots = vlen // arena_bytes
+                    merged_count += n_slots
+                    cur_kind = ("merged", n_slots)
+                elif slot0 == slot1:
+                    entry = slots.get(slot0)
+                    if entry is None:
+                        entry = [0, False, 0, 0]
+                        slots[slot0] = entry
+                    entry[0] += vlen
+                    if perms == "rw-p":
+                        entry[1] = True
+                    cur_kind = ("slot", slot0)
+                elif perms == "rw-p" and start % arena_bytes == 0:
+                    # 起点 64 MiB 对齐且跨入后续槽：前 slot1-slot0 个完整满槽 + 尾槽前半段（等待紧随的 ---p 补齐 64 MiB）
+                    full_slots = slot1 - slot0
+                    tail_len = end - slot1 * arena_bytes
+                    merged_count += full_slots
+                    entry = slots.get(slot1)
+                    if entry is None:
+                        entry = [0, False, 0, 0]
+                        slots[slot1] = entry
+                    entry[0] += tail_len
+                    entry[1] = True
+                    spans.append([slot1, full_slots, vlen, 0, 0])
+                    cur_kind = ("span", len(spans) - 1)
+                else:
+                    cur_kind = None
+    except OSError:
+        return empty
+
+    arena_count = merged_count
+    arena_rss_kb = float(merged_rss_kb)
+    arena_dirty_kb = float(merged_dirty_kb)
+    full_tail_slots: set[int] = set()
+    for sidx, (vsize, has_rw, rss_kb, dirty_kb) in slots.items():
+        if vsize == arena_bytes and has_rw:
+            arena_count += 1
+            arena_rss_kb += rss_kb
+            arena_dirty_kb += dirty_kb
+            full_tail_slots.add(sidx)
+    for tail_slot, full_slots, vlen, rss_kb, dirty_kb in spans:
+        if tail_slot in full_tail_slots:
+            arena_rss_kb += rss_kb
+            arena_dirty_kb += dirty_kb
+        else:
+            frac = (full_slots * arena_bytes) / vlen
+            arena_rss_kb += rss_kb * frac
+            arena_dirty_kb += dirty_kb * frac
+    return {
+        "heap_mb": round(heap_kb / 1024.0, 2),
+        "arena_count": arena_count,
+        "arena_mb": round(arena_rss_kb / 1024.0, 2),
+        "arena_dirty_mb": round(arena_dirty_kb / 1024.0, 2),
+    }
 
 
 def _thread_cpu_s(native_id: int | None, task_dir: Path = Path("/proc/self/task"), clk_tck: float | None = None) -> float | None:
@@ -425,12 +670,24 @@ def _top_files(root: Path, limit: int = DIAG_TOP_FILES) -> list[dict]:
 
 
 def diag() -> dict:
-    """GET /api/admin/deploy?diag=1：按需返回轻量只读进程自诊（内存、线程栈与 CPU、进程内缓存、状态目录大文件）。"""
+    """GET /api/admin/deploy?diag=1：按需返回轻量只读进程自诊（内存与 64 MiB arena 构成、线程栈与 CPU、进程内缓存、状态目录大文件）。"""
     from . import state as ST
 
     root = ST.state_root()
+    mem = _proc_status_mem()
+    arenas = _proc_smaps_arenas()
+    raw_arena_max = os.environ.get("MALLOC_ARENA_MAX")
+    arena_max = raw_arena_max.strip()[:32] if isinstance(raw_arena_max, str) and raw_arena_max.strip() else None
     return {
-        "rss_mb": _rss_mb(),
+        "rss_mb": mem["rss_mb"],
+        "rss_anon_mb": mem["rss_anon_mb"],
+        "rss_file_mb": mem["rss_file_mb"],
+        "heap_mb": arenas["heap_mb"],
+        "arena_count": arenas["arena_count"],
+        "arena_mb": arenas["arena_mb"],
+        "arena_dirty_mb": arenas["arena_dirty_mb"],
+        "malloc_arena_max": arena_max,
+        "malloc_trim": _trim_diag(),
         "gc_counts": list(gc.get_count()),
         "threads": _diag_threads(),
         "caches": _diag_caches(root),

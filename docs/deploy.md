@@ -6,7 +6,7 @@
 
 `labmon service` 在 Linux 上写 systemd 用户单元 `~/.config/systemd/user/labmon.service`（#164；macOS 上照旧是 launchd），命令与参数和 macOS 一样：
 
-- 单元：`Restart=always`、`RestartSec=30`（挂了 30 秒后拉起），标准输出与错误追加到服务日志 `<状态根>/labmon.log`（缺省 `~/.local/state/labmon/labmon.log`，要 systemd ≥ 240），`WantedBy=default.target`。
+- 单元：`Restart=always`、`RestartSec=30`（挂了 30 秒后拉起），标准输出与错误追加到服务日志 `<状态根>/labmon.log`（缺省 `~/.local/state/labmon/labmon.log`，要 systemd ≥ 240），`WantedBy=default.target`。默认写入 `Environment=MALLOC_ARENA_MAX=2`（#884），限制 Linux glibc `ptmalloc2` 多线程 arena 上限，防止看板长跑后匿名内存碎片膨胀；已有 Linux 部署升级后跑一次 `labmon service install`（不带参数即保留原端口与采集间隔重写单元并重启；旧单元缺失时 `labmon service status` 会提示），如需自定义值建议用 `systemctl --user edit labmon.service` 写 drop-in 覆盖。此外，看板进程在 Linux glibc 环境下会在工作台采集空闲间隔自动按 300 秒节流调用 `malloc_trim(0)` 归还空页（`VmRSS ≥ 256 MiB` 时先做一次 `gc.collect()`；非 Linux / musl 静默跳过）。
 - 装时 `daemon-reload`、`enable`、`restart`；`labmon service stop` 是 `disable --now` 再删单元。服务参数（端口、公网端口、采集间隔）就存在单元的 `ExecStart=` 里，`labmon service status` 读回来；项目不在参数里，看板服务按登记加载（#161，[workbench.md「项目登记与配置」](workbench.md#项目登记与配置)）。
 - 开机自启要这个账号开了 linger（没人登录时用户的 systemd 也起）：`service install` 先看、没开就试 `loginctl enable-linger`，没权限时打一句让维护者跑 `sudo loginctl enable-linger <账号>`。
 
