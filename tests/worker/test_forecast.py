@@ -1327,5 +1327,260 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(self.m.live_ram_peaks([], peer_st=peer_st, pol=pol, now=now), {})
 
 
+class PoolContentionForecastTest(UnitBase):
+    """#877 回归：card_cap 作用域与生命周期、uwin 滑窗残影定时解除、plan_key 同伴竞争结束即时刷新且零打穿。"""
+
+    def _job(self, name, dur=60.0, vram=2.0, ngpu=1, ram=1.0, cpus=1.0):
+        return {"name": name, "ngpu": ngpu, "vram": vram, "src": "提示值", "ram": ram, "ram_src": "提示值",
+                "excl": None, "cpus": cpus, "cpu_src": "提示值", "tag": None, "dur": dur, "durk": None,
+                "cut": None if dur is None else dur * 1.2, "hold": False, "deps": [], "deps_any": [],
+                "gang": None, "cards": (vram / 40.0) if ngpu else 0.0}
+
+    def _snap(self, now, init_jobs, total_mb=40960.0, ncards=1):
+        cards = [{"i": i, "uuid": "GPU-%s" % chr(ord("a") + i), "total": total_mb, "free": total_mb,
+                  "keep": 0.0, "other": 0.0, "ka": False, "backend": None} for i in range(ncards)]
+        return {"cards": cards, "ngpus": ncards, "os": "linux", "limit": 64.0, "room": 60.0, "margin": 2.0,
+                "cpu_cap": 16.0, "cpu_room": 16.0, "jobs": init_jobs, "ext": [], "gp": [], "cpu": None,
+                "holds": {}, "tags": {}, "owner": set(), "unacct": set(), "unacct_info": {},
+                "who": "对方", "kept": False, "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {}}
+
+    def _run_job(self, key, lane, name, t0, t1, gpu="GPU-a", vram_mb=2048.0, project="pb"):
+        return {"key": key, "lane": lane, "project": project, "name": name, "t0": t0, "t1": t1,
+                "gpus": [gpu], "vram": {gpu: vram_mb}, "ram": 1.0, "cpu": 1.0, "excl": None, "tag": None,
+                "hold": False, "ngpu": 1, "use": {}, "cards": vram_mb / 40960.0}
+
+    def test_card_cap_releases_after_heavy_other_lane_exits(self):
+        # 修复 1（旧代码必失败）：异车道重任务 b0（+10m 结束）令 GPU-a 记 card_cap=1，
+        # 另一条并行车道 qa(par=4, par_lvl=0, 4 行×60m, 2G) 在 b0 在场期间不得加行，
+        # 一旦 b0 在 +10m 退出，qa 后续行立即并行上卡（总完工 70m），绝不外推 7 天永久串行（240m）。
+        now = 1_700_000_000.0
+        snap1 = self._snap(now, [self._run_job("qb|b0", "qb", "b0", now - 600, now + 600)])
+        qa = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "par": 4, "par_lvl": 0,
+              "since": now, "jobs": [self._job("a%d" % i, 60.0, 2.0) for i in range(1, 5)]}
+        out1, stuck1 = self.m.simulate(now, snap1, [qa], set(), card_cap={"GPU-a": 1})
+        self.assertEqual(stuck1, {})
+        got1 = [(e["name"], round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out1]
+        self.assertEqual(got1, [("a1", 0, 60), ("a2", 10, 70), ("a3", 10, 70), ("a4", 10, 70)])
+
+        # 显存也被重任务占满（35G）：b0 +10m 退出后 a1..a4 全部在 +10m 同刻并发上卡
+        snap2 = self._snap(now, [self._run_job("qb|b0", "qb", "b0", now - 600, now + 600, vram_mb=35840.0)])
+        qa2 = dict(qa, jobs=[self._job("a%d" % i, 60.0, 8.0) for i in range(1, 5)])
+        out2, stuck2 = self.m.simulate(now, snap2, [qa2], set(), card_cap={"GPU-a": 1})
+        self.assertEqual(stuck2, {})
+        got2 = [(e["name"], round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out2]
+        self.assertEqual(got2, [("a1", 10, 70), ("a2", 10, 70), ("a3", 10, 70), ("a4", 10, 70)])
+
+    def test_card_cap_multi_initial_jobs_and_same_lane_retention(self):
+        # 多初始任务先后退出边界（b0 +10m、b1 +30m，card_cap=2）：
+        # t=0 卡上已有 b0+b1，qa 第一行 a1 可上（共 3 行），a2 被 card_cap=2 拦截；
+        # t=10m b0 退完但初始任务 b1 仍在场（卡上 b1+a1=2），绝不提前放空，a2 仍被拦截；
+        # t=30m b1 退完、所有初始吃满任务清空（多车道混跑），解除 card_cap，a2..a4 立即同刻并发上卡。
+        now = 1_700_000_000.0
+        snap_m = self._snap(now, [
+            self._run_job("qb|b0", "qb", "b0", now - 600, now + 600),
+            self._run_job("qc|b1", "qc", "b1", now - 600, now + 1800),
+        ])
+        qa = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "par": 4, "par_lvl": 0,
+              "since": now, "jobs": [self._job("a%d" % i, 60.0, 2.0) for i in range(1, 5)]}
+        out_m, _ = self.m.simulate(now, snap_m, [qa], set(), card_cap={"GPU-a": 2})
+        got_m = {e["name"]: round((e["t0"] - now) / 60) for e in out_m}
+        self.assertEqual(got_m, {"a1": 0, "a2": 30, "a3": 30, "a4": 30})
+
+        # 单车道自吃满保底（#308/#579）：GPU-a 上仅 qa 自己跑 2 行吃满（card_cap=2），+10m 全退后：
+        # qa 自己后续行仍按 card_cap=2 分批并行（10..70m 与 70..130m），不回归；
+        # 另一无关车道 qd(par=4) 与新建独立车道 cap_new=True 均自动解除封顶、在 +10m 并发上卡。
+        snap_s = self._snap(now, [
+            self._run_job("qa|a0", "qa", "a0", now - 600, now + 600, project="pa"),
+            self._run_job("qa|a0b", "qa", "a0b", now - 600, now + 600, project="pa"),
+        ])
+        out_s, _ = self.m.simulate(now, snap_s, [qa], set(), card_cap={"GPU-a": 2})
+        got_s = sorted(round((e["t0"] - now) / 60) for e in out_s)
+        self.assertEqual(got_s, [10, 10, 70, 70])
+
+        qd = {"key": "qd", "kind": "queue", "project": "pd", "allowed": None, "par": 4, "par_lvl": 0,
+              "since": now, "jobs": [self._job("d%d" % i, 60.0, 2.0) for i in range(1, 5)]}
+        qnew = {"key": "qn", "kind": "queue", "project": "pn", "allowed": None, "par": 1, "cap_new": True,
+                "since": now + 1, "jobs": [self._job("n1", 60.0, 2.0)]}
+        out_o, _ = self.m.simulate(now, snap_s, [qd, qnew], set(), card_cap={"GPU-a": 2})
+        t0_o = {e["name"]: round((e["t0"] - now) / 60) for e in out_o}
+        # t=0 时 qa 初始 2 行仍在场：d1（首行）可上，d2..d4 与 n1（cap_new）均被 card_cap=2 拦截；t=10m 清空后全部同刻并发上卡
+        self.assertEqual(t0_o["d1"], 0)
+        self.assertEqual((t0_o["d2"], t0_o["d3"], t0_o["d4"], t0_o["n1"]), (10, 10, 10, 10))
+
+    def test_uwin_stale_card_cap_transient_window_and_rerun(self):
+        # 唯一函数 uwin_stale_card_cap 单元测试 + Worker.forecast 端到端验证（含 rerun 调 par 提示）
+        now = 1_700_000_000.0
+        self.assertTrue(self.m.uwin_stale_card_cap([(now - 60, 99.0)], [], now))
+        cur_old = [{"t0": now - 400}]
+        self.assertFalse(self.m.uwin_stale_card_cap([(now - 120, 98.0), (now - 60, 99.0), (now - 10, 97.0)], cur_old, now))
+        cur_new = [{"t0": now - 30}]
+        # 前任 99% 样本存在 + 新轻任务样本 < 3 → 判为滑窗残影
+        self.assertTrue(self.m.uwin_stale_card_cap([(now - 120, 99.0), (now - 60, 99.0), (now - 10, 15.0)], cur_new, now))
+        # 前任 99% 样本存在 + 新轻任务 >= 3 样本且均值 < UTIL_FULL_CLEAR → 仍为滑窗残影
+        self.assertTrue(self.m.uwin_stale_card_cap(
+            [(now - 120, 99.0), (now - 25, 18.0), (now - 15, 22.0), (now - 5, 20.0)], cur_new, now))
+        # 前任 99% 样本存在 + 新重任务 >= 3 样本且均值 >= UTIL_FULL_CLEAR → 正式切换为真实吃满
+        self.assertFalse(self.m.uwin_stale_card_cap(
+            [(now - 120, 99.0), (now - 25, 95.0), (now - 15, 96.0), (now - 5, 94.0)], cur_new, now))
+
+        # 端到端 Worker.forecast()：前任重任务刚退、uwin 仍有近 10m 高利用样本使 GPU-a 处于 ufull，
+        # 新轻任务 a0（par=4 清单 qa）刚开跑 20s（预计跑 60m）；验证推演与 rerun 在 +10m（GPAR_TRANSIENT_S）唤醒放行后续行，
+        # 而非按 card_cap=1 永久串行 240m；一旦新任务采满 3 个 95% 样本，stale_cap_cards 翻转并立即触发重推。
+        now = self.hosts.now()
+        self.cards(40960)
+        q, = self.hosts.queues({"qa": ["# labmon: par=4",
+                                       "a0|true   # vram=2 est_min=60",
+                                       "a1|true   # vram=2 est_min=60",
+                                       "a2|true   # vram=2 est_min=60",
+                                       "a3|true   # vram=2 est_min=60"]}, "pa")
+        rows = self.m.list_jobs(q)
+        os.makedirs(q["state"], exist_ok=True)
+        self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in rows])
+        self.w.running[self.m.run_key(q, "a0")] = {
+            "key": self.m.run_key(q, "a0"), "kind": "queue", "q": q, "name": "a0", "project": "pa",
+            "t0": now - 20, "est_min": 60.0, "gpus": ["GPU-a"], "ngpu": 1,
+            "est": {"ram": 1.0, "vram": 2.0, "cpus": 1}, "use": {}, "tag": None, "excl": None,
+        }
+        self.w.ufull = {"GPU-a"}
+        self.w.uwin = {"GPU-a": [(now - 300 + i * 20, 99.0) for i in range(8)] + [(now - 10, 15.0)]}
+        reqs = [self.m.queue_req(q, self.m.job_of(n, cmd)) for n, cmd in rows[1:]]
+        for r in reqs:
+            self.w.prep(r, now, {})
+        self.w.forecast([q], reqs, {}, now, self.m.POLICY)
+        starts_stale = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a1", "a2", "a3")}
+        self.assertEqual(starts_stale, {"a1": 10, "a2": 10, "a3": 10})
+        k_stale = self.w.plan_key
+        # 新轻任务继续采低利用样本（均值 18% < 85%，整体 uwin 均值仍维持 >=85% 处于 ufull 滞回带内）→ 维持残影态，plan_key 零打穿
+        now15 = self.hosts.advance(15.0)
+        self.w.uwin["GPU-a"] = [(now - 300, 99.0)] * 15 + [(now - 5, 18.0), (now + 5, 20.0), (now + 10, 19.0)]
+        self.w.forecast([q], reqs, {}, now15, self.m.POLICY)
+        self.assertEqual(self.w.plan_key, k_stale)
+        # 一旦新任务采满 >= 3 个 >= 85% 样本（真重任务）→ stale_cap_cards 翻转，当轮立刻重推并恢复 card_cap=1 保护
+        now20 = self.hosts.advance(5.0)
+        self.w.uwin["GPU-a"] = [(now - 300, 98.0), (now - 10, 95.0), (now + 5, 96.0), (now + 15, 94.0)]
+        self.w.forecast([q], reqs, {}, now20, self.m.POLICY)
+        self.assertNotEqual(self.w.plan_key, k_stale)
+        starts_real = sorted(round((self.w.starts[(self.m.run_key(q, n), n)] - (now - 20)) / 60) for n in ("a1", "a2", "a3"))
+        self.assertEqual(starts_real, [60, 120, 180])
+
+        # 双卡机 par_hints（rerun 透传 card_cap_until）：GPU-a 处于 uwin 残影、GPU-b 空闲可扩 par，
+        # 清单 qp(par=1, 4 行×60m, 2G) 窗口占满触发 par_hints -> rerun，验证调 par 后预估完工显著提前（GPU-a +10m 释放而非永久锁死）
+        self.cards(40960, 40960)
+        qp, = self.hosts.queues({"qp": ["# labmon: par=1",
+                                        "p0|true   # vram=2 est_min=60",
+                                        "p1|true   # vram=2 est_min=60",
+                                        "p2|true   # vram=2 est_min=60",
+                                        "p3|true   # vram=2 est_min=60"]}, "pp")
+        rows_p = self.m.list_jobs(qp)
+        os.makedirs(qp["state"], exist_ok=True)
+        self.w.qlists[qp["key"]] = (None, [(n, self.m.hints(c)) for n, c in rows_p])
+        self.w.running = {
+            self.m.run_key(qp, "p0"): {
+                "key": self.m.run_key(qp, "p0"), "kind": "queue", "q": qp, "name": "p0", "project": "pp",
+                "t0": now20 - 20, "est_min": 60.0, "gpus": ["GPU-a"], "ngpu": 1,
+                "est": {"ram": 1.0, "vram": 2.0, "cpus": 1}, "use": {}, "tag": None, "excl": None,
+            }
+        }
+        self.w.ufull = {"GPU-a"}
+        self.w.uwin = {"GPU-a": [(now20 - 300 + i * 20, 99.0) for i in range(8)] + [(now20 - 10, 15.0)]}
+        self.w.plan_key = None
+        self.w.forecast([qp], [], {}, now20, self.m.POLICY)
+        ln_p = next(ln for ln in self.w.plan["lanes"] if ln["project"] == "pp")
+        self.assertIsNotNone(ln_p.get("more"), ln_p)
+        self.assertLess(ln_p["more"]["to"], ln_p["more"]["from"] - 60 * 60)
+
+    def test_plan_key_peer_contention_refresh_and_no_thrashing(self):
+        # 修复 3（正负双向断言，旧代码必失败）：
+        # 正向：同伴机竞争方跑完（即使第三人仍在跑使 contended_now 不变，且同伴另有无估时任务使 starve_act_key 仍为 None）、
+        #       同伴写 usage.jsonl 改变份额（不改本机 durs_key）、或跨机时钟偏差 t1 > now 写入 DecayAcc.late，均在当轮立即刷新 plan_key；
+        # 负向：稳态下同伴无估时滚动 end、超时滚动 overrun_left、c_spans 增长、时间推进半衰期衰减、池外主机写 usage.jsonl、
+        #       重建普通 list self.hist，plan_key 100% 恒等，绝不打穿缓存。
+        now = 1_700_000_000.0
+        self.cards(40960)
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob", "pc": "carol"},
+               "pw": {"alice": 1.0, "bob": 1.0, "carol": 1.0}, "pool": "a100", "pool_hosts": ["t", "p2"]}
+        reqs = [self.req(key="slot:a", project="pa", name="a1", ngpu=1, vram=20.0, est_min=30)]
+        # 初始：同伴 p2 上 Bob 跑着 1 条确定估时任务 + 1 条无估时任务（使 starve_act_key["bob"] 固定为 None），Carol 跑着 1 条任务（保持 contended_now=True）
+        self.w.peer_by = {"p2": [
+            ("pb", 1.0, now - 600, now + 1800, [[now - 600, now]]),
+            ("pb", 0.5, now - 300, now + 1800, [[now - 300, now]]),
+            ("pc", 1.0, now - 600, now + 3600, [[now - 600, now]]),
+        ]}
+        self.w.peer_st = {"p2": {
+            "t": now,
+            "running": [
+                {"project": "pb", "name": "b_fixed", "t0": now - 600, "gpus": ["GPU-p0"], "hold": False, "est_min": 40.0},
+                {"project": "pb", "name": "b_unk", "t0": now - 300, "gpus": ["GPU-p1"], "hold": False, "est_min": None},
+                {"project": "pc", "name": "c_run", "t0": now - 600, "gpus": ["GPU-p2"], "hold": False, "est_min": 70.0},
+            ],
+            "share": {"wait": [], "run": self.w.peer_by["p2"]},
+        }}
+        self.w.peer_ends = {"p2": {("pb", "b_fixed"): now + 1800, ("pb", "b_unk"): None, ("pc", "c_run"): now + 3600}}
+        self.w.forecast([], reqs, {}, now, pol)
+        k0 = self.w.plan_key
+        t0_plan = self.w.plan["t"]
+
+        # 负向 1：稳态推进 +15s，同伴无估时 b_unk 的 end 滚动（now+1815）、c_spans 增长、半衰期衰减、池外主机 x1 写 usage.jsonl、重建普通 list hist → plan_key 恒等
+        self.w.peer_by["p2"] = [
+            ("pb", 1.0, now - 600, now + 1800, [[now - 600, now + 15]]),
+            ("pb", 0.5, now - 300, now + 1815, [[now - 300, now + 15]]),
+            ("pc", 1.0, now - 600, now + 3600, [[now - 600, now + 15]]),
+        ]
+        self.w.peer_st["p2"]["t"] = now + 15
+        self.w.peer_st["p2"]["share"]["run"] = self.w.peer_by["p2"]
+        self.w.hist = list(self.w.hist) + [usage_row("out1", "pb", now - 1200, now - 10, host="x1", cards=1.0)]
+        self.w.forecast([], reqs, {}, now + 15, pol)
+        self.assertEqual(self.w.plan_key, k0)
+        self.assertEqual(self.w.plan["t"], t0_plan)
+
+        # 正向 1：Bob 的 b_fixed 在 p2 跑完（contended_now 仍 True、starve_act_key["bob"] 仍 None）→ peer_runs_plan_key 立刻变化并重推
+        self.w.peer_by["p2"] = [
+            ("pb", 0.5, now - 300, now + 1830, [[now - 300, now + 30]]),
+            ("pc", 1.0, now - 600, now + 3600, [[now - 600, now + 30]]),
+        ]
+        self.w.peer_st["p2"]["running"] = [j for j in self.w.peer_st["p2"]["running"] if j["name"] != "b_fixed"]
+        self.w.peer_st["p2"]["share"]["run"] = self.w.peer_by["p2"]
+        self.w.forecast([], reqs, {}, now + 30, pol)
+        k1 = self.w.plan_key
+        self.assertNotEqual(k1, k0)
+        self.assertEqual(self.w.plan["t"], now + 30)
+
+        # 正向 2：仅新增池内同伴 p2 的已完成 usage.jsonl 记录（不改本机 durs_key 与 peer_by）→ DecayAcc.sig() 立即刷新 plan_key
+        self.w.hist = list(self.w.hist) + [usage_row("b_done", "pb", now - 600, now + 25, host="p2", cards=1.0, c_spans=[[now - 600, now + 25]])]
+        self.w.forecast([], reqs, {}, now + 40, pol)
+        k2 = self.w.plan_key
+        self.assertNotEqual(k2, k1)
+        self.assertEqual(self.w.plan["t"], now + 40)
+
+        # 正向 3：跨机时钟偏差（同伴记录 t1 > now 写入 DecayAcc.late）→ DecayAcc.sig() 同样立即刷新
+        self.w.hist = list(self.w.hist) + [usage_row("b_skew", "pb", now - 100, now + 600, host="p2", cards=1.0, c_spans=[[now - 100, now + 600]])]
+        self.w.forecast([], reqs, {}, now + 45, pol)
+        k3 = self.w.plan_key
+        self.assertNotEqual(k3, k2)
+        self.assertEqual(self.w.plan["t"], now + 45)
+
+        # 负向 2：再次稳态推进 +15s（含 late 存在、半衰期继续衰减）→ 命中缓存零打穿
+        self.w.forecast([], reqs, {}, now + 60, pol)
+        self.assertEqual(self.w.plan_key, k3)
+        self.assertEqual(self.w.plan["t"], now + 45)
+
+    def test_simulate_card_cap_worst_case_perf(self):
+        # 8 卡机 × 10 条并行清单 × 20 行（200 行），8 卡全带 card_cap=1（前 10 分钟内依次清空）：验证全部排上且远低于预算
+        now = 1_700_000_000.0
+        init_jobs = [self._run_job("bg%d|r%d" % (i, i), "bg%d" % i, "r%d" % i, now - 300, now + 600 + i * 60,
+                                   gpu="GPU-%s" % chr(ord("a") + i)) for i in range(8)]
+        snap = self._snap(now, init_jobs, ncards=8)
+        card_cap = {"GPU-%s" % chr(ord("a") + i): 1 for i in range(8)}
+        qs = [{"key": "q%d" % i, "kind": "queue", "project": "p%d" % (i % 4), "allowed": None, "par": 4, "par_lvl": 0,
+               "since": now + i, "jobs": [self._job("j%d_%d" % (i, j), 30.0, 8.0) for j in range(20)]}
+              for i in range(10)]
+        t0 = time.monotonic()
+        out, stuck = self.m.simulate(now, snap, qs, set(), card_cap=card_cap)
+        took = time.monotonic() - t0
+        self.assertEqual(len(out), 200)
+        self.assertEqual(stuck, {})
+        self.assertLess(took, 0.5, "200 行含 card_cap 推演耗时 %.3fs 超过 0.5s 预算" % took)
+
+
 if __name__ == "__main__":
     unittest.main()
