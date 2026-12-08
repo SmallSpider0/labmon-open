@@ -6,8 +6,8 @@
 
 设计要点（读写分离）：
 - `decide` 子命令只使用默认 `GITHUB_TOKEN` 执行全部只读查询（PR 查找、状态复核、reviews、
-  comments、timeline、head commit），不接触 `CODEX_REVIEW_PAT` 原文；若未配置 PAT（例如
-  外部 fork 仓库）则直接静默跳过（退出码 0）。
+  comments、timeline、同一来源分支的 checks workflow_runs），不接触 `CODEX_REVIEW_PAT` 原文；
+  若未配置 PAT（例如外部 fork 仓库）则直接静默跳过（退出码 0）。
 - `comment` 子命令仅在 `decide` 输出 `should_comment=true` 后运行，使用 `CODEX_REVIEW_PAT`
   调用 `POST /repos/{owner}/{repo}/issues/{pr}/comments`，正文固定为单行 `@codex review`。
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -28,7 +28,7 @@ from urllib import request as urlrequest
 ALLOWED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 CODEX_BOT_LOGIN = "chatgpt-codex-connector[bot]"
 REVIEW_COMMENT_BODY = "@codex review"
-CODE_CHANGE_EVENTS = frozenset({"committed", "head_ref_force_pushed", "ready_for_review"})
+SERVER_STATE_EVENTS = frozenset({"head_ref_force_pushed", "ready_for_review"})
 CODEX_STATE_RE = re.compile(
     r"<!--\s*codex-review-state(?::v\d+)?\s+(\{.*?\})\s*-->",
     re.DOTALL,
@@ -40,6 +40,8 @@ API_VERSION = "2022-11-28"
 USER_AGENT = "labmon-codex-auto-review"
 HTTP_TIMEOUT = 30
 MAX_PAGES = 20
+MAX_WORKFLOW_RUN_PAGES = 5
+PR_RUN_CLOCK_SKEW = timedelta(seconds=60)
 
 
 @dataclass(frozen=True)
@@ -86,48 +88,140 @@ def codex_state_matches_sha(body: Any, head_sha: str) -> bool:
     return False
 
 
-def latest_code_change_time(
-    timeline: list[dict[str, Any]],
-    head_commit: dict[str, Any] | None = None,
+def _same_repo_full_name(left: Any, right: Any) -> bool:
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    a = left.strip().lower()
+    b = right.strip().lower()
+    return bool(a and b and a == b)
+
+
+def _extract_head_repo(obj: dict[str, Any] | None) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    head_repo = obj.get("head_repository")
+    if isinstance(head_repo, dict):
+        return (head_repo.get("full_name") or "").strip()
+    head = obj.get("head")
+    if isinstance(head, dict):
+        repo = head.get("repo")
+        if isinstance(repo, dict):
+            return (repo.get("full_name") or "").strip()
+    return ""
+
+
+def head_active_since(
+    head_sha: str,
+    *,
+    current_run: dict[str, Any] | None = None,
+    workflow_runs: list[dict[str, Any]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+    pr: dict[str, Any] | None = None,
 ) -> datetime | None:
-    """计算 PR 最近一次代码或待审状态变更时间（UTC）。
+    """计算当前 head_sha 在 GitHub 服务端成为本 PR 有效 head 的起点时刻（UTC）。
 
-    综合 timeline 中的 committed / head_ref_force_pushed / ready_for_review 事件，
-    以及 head_sha 对应 commit 的提交时间，取最晚时刻。
+    完全基于 GitHub 服务端时间戳，绝不依赖本地 git commit 的 author/committer 时间：
+    1. 将同一 PR 来源（event=pull_request、同 head_branch 与 head_repository、且不早于 PR 创建）
+       的 checks workflow_runs 按 created_at 升序排列，从最新一条等于 head_sha 的 run 往前追溯
+       连续同 head_sha 段的最早 created_at，作为该 head_sha 本轮到达 GitHub 的服务端时刻。
+       - 快进推送早已在本地创建的提交 B 时，B 对应的 checks run 创建于推送瞬间，新于旧评论；
+       - 重跑同一 head_sha 的 checks（原地 re-run 或同 head_sha 新 run）时，连续段起点保持不变；
+       - 先推 B → 回退到 A → 再推回 B 时，中间夹杂 A 断开连续段，起点更新为最新推回 B 的时刻。
+    2. 综合 PR 创建时间（pr.created_at）与 timeline 中服务端状态事件（head_ref_force_pushed、
+       ready_for_review）的 created_at，取最晚时刻。
     """
+    pr_created_at = parse_iso8601(pr.get("created_at")) if isinstance(pr, dict) else None
+    pr_floor = (pr_created_at - PR_RUN_CLOCK_SKEW) if pr_created_at is not None else None
+
+    current_run_at = parse_iso8601(current_run.get("created_at")) if isinstance(current_run, dict) else None
+    head_branch = ""
+    if isinstance(current_run, dict):
+        head_branch = (current_run.get("head_branch") or "").strip()
+    if not head_branch and isinstance(pr, dict):
+        head_branch = ((pr.get("head") or {}).get("ref") or "").strip()
+    head_repo = _extract_head_repo(current_run) or _extract_head_repo(pr)
+
+    # 合并历史 runs 与当前触发 run（按 id 去重，避免最终一致性遗漏当前 run）
+    merged_runs: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for item in list(workflow_runs or []) + ([current_run] if isinstance(current_run, dict) else []):
+        if not isinstance(item, dict):
+            continue
+        run_id = item.get("id")
+        if isinstance(run_id, int):
+            if run_id in seen_ids:
+                continue
+            seen_ids.add(run_id)
+        merged_runs.append(item)
+
+    matched_runs: list[tuple[datetime, int, str]] = []
+    for run in merged_runs:
+        if run.get("event") not in (None, "pull_request"):
+            continue
+        run_sha = (run.get("head_sha") or "").strip()
+        run_at = parse_iso8601(run.get("created_at"))
+        if not run_sha or run_at is None:
+            continue
+        run_branch = (run.get("head_branch") or "").strip()
+        if head_branch and run_branch != head_branch:
+            continue
+        run_repo = _extract_head_repo(run)
+        if head_repo and not _same_repo_full_name(run_repo, head_repo):
+            continue
+        if pr_floor is not None and run_at < pr_floor:
+            continue
+        if current_run_at is not None and run_at > current_run_at:
+            continue
+        run_id = run.get("id") if isinstance(run.get("id"), int) else 0
+        matched_runs.append((run_at, run_id, run_sha))
+
+    matched_runs.sort(key=lambda item: (item[0], item[1]))
+
+    continuous_head_since: datetime | None = None
+    # 从最新匹配的 head_sha 往前找连续同 head_sha 段的最早 created_at
+    idx = len(matched_runs) - 1
+    while idx >= 0 and matched_runs[idx][2] != head_sha:
+        idx -= 1
+    while idx >= 0 and matched_runs[idx][2] == head_sha:
+        continuous_head_since = matched_runs[idx][0]
+        idx -= 1
+
     candidates: list[datetime] = []
+    if continuous_head_since is not None:
+        candidates.append(continuous_head_since)
+    elif current_run_at is not None:
+        candidates.append(current_run_at)
 
-    def _add(raw: Any) -> None:
-        parsed = parse_iso8601(raw)
-        if parsed is not None:
-            candidates.append(parsed)
+    if pr_created_at is not None:
+        candidates.append(pr_created_at)
 
-    for ev in timeline:
+    for ev in timeline or []:
         if not isinstance(ev, dict):
             continue
-        ev_type = ev.get("event")
-        if ev_type not in CODE_CHANGE_EVENTS:
+        if ev.get("event") not in SERVER_STATE_EVENTS:
             continue
-        _add(ev.get("created_at"))
-        if ev_type == "committed":
-            committer = ev.get("committer")
-            if isinstance(committer, dict):
-                _add(committer.get("date"))
-            author = ev.get("author")
-            if isinstance(author, dict):
-                _add(author.get("date"))
-
-    if isinstance(head_commit, dict):
-        commit_obj = head_commit.get("commit")
-        if isinstance(commit_obj, dict):
-            committer = commit_obj.get("committer")
-            if isinstance(committer, dict):
-                _add(committer.get("date"))
-            author = commit_obj.get("author")
-            if isinstance(author, dict):
-                _add(author.get("date"))
+        ev_at = parse_iso8601(ev.get("created_at"))
+        if ev_at is not None:
+            candidates.append(ev_at)
 
     return max(candidates) if candidates else None
+
+
+def latest_other_sha_review_time(reviews: list[dict[str, Any]], head_sha: str) -> datetime | None:
+    """找出 Codex 针对非当前 head_sha 提交的最新 review 时间，用于排除已被旧提交消费的请审评论。"""
+    times: list[datetime] = []
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        user = rev.get("user") or {}
+        login = (user.get("login") or "").lower()
+        commit_id = (rev.get("commit_id") or "").strip()
+        if login != CODEX_BOT_LOGIN or not commit_id or commit_id == head_sha:
+            continue
+        submitted_at = parse_iso8601(rev.get("submitted_at"))
+        if submitted_at is not None:
+            times.append(submitted_at)
+    return max(times) if times else None
 
 
 def check_dedup(
@@ -135,7 +229,10 @@ def check_dedup(
     reviews: list[dict[str, Any]],
     comments: list[dict[str, Any]],
     timeline: list[dict[str, Any]],
-    head_commit: dict[str, Any] | None = None,
+    *,
+    current_run: dict[str, Any] | None = None,
+    workflow_runs: list[dict[str, Any]] | None = None,
+    pr: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """判定当前 head_sha 是否已触发或完成审查。
 
@@ -159,29 +256,33 @@ def check_dedup(
         if login == CODEX_BOT_LOGIN and codex_state_matches_sha(comment.get("body"), head_sha):
             return True, "codex_state_matches_head_sha"
 
-    # ③ PR 评论中已存在严格单行 `@codex review` 且晚于最近一次代码变更时间
-    latest_change = latest_code_change_time(timeline, head_commit)
+    # ③ PR 评论中已存在严格单行 `@codex review`，且晚于当前 head_sha 在 GitHub 服务端生效起点
+    #    （并排除早于旧 commit review 的已被消费请审评论）
+    active_since = head_active_since(
+        head_sha,
+        current_run=current_run,
+        workflow_runs=workflow_runs,
+        timeline=timeline,
+        pr=pr,
+    )
+    other_review_at = latest_other_sha_review_time(reviews, head_sha)
+    lower_bound = active_since
+    if other_review_at is not None and (lower_bound is None or other_review_at > lower_bound):
+        lower_bound = other_review_at
+
     for comment in comments:
         if not isinstance(comment, dict):
             continue
         body = comment.get("body")
         if not isinstance(body, str) or body.strip() != REVIEW_COMMENT_BODY:
             continue
-        if latest_change is None:
-            return True, "already_requested_after_code_change"
+        if lower_bound is None:
+            return True, "already_requested_for_head_sha"
         comment_at = parse_iso8601(comment.get("created_at"))
-        if comment_at is not None and comment_at > latest_change:
-            return True, "already_requested_after_code_change"
+        if comment_at is not None and comment_at > lower_bound:
+            return True, "already_requested_for_head_sha"
 
     return False, "eligible"
-
-
-def _same_repo_full_name(left: Any, right: Any) -> bool:
-    if not isinstance(left, str) or not isinstance(right, str):
-        return False
-    a = left.strip().lower()
-    b = right.strip().lower()
-    return bool(a and b and a == b)
 
 
 def _pr_matches_workflow_run(
@@ -214,8 +315,7 @@ def resolve_pr(client: Any, workflow_run: dict[str, Any]) -> tuple[dict[str, Any
     """根据 workflow_run 查找并复核对应的开放 PR（兼容同仓 PR 与外部 fork PR）。"""
     head_sha = (workflow_run.get("head_sha") or "").strip()
     head_branch = (workflow_run.get("head_branch") or "").strip()
-    head_repo = workflow_run.get("head_repository")
-    head_repo_full_name = (head_repo.get("full_name") or "").strip() if isinstance(head_repo, dict) else ""
+    head_repo_full_name = _extract_head_repo(workflow_run)
 
     raw_prs = workflow_run.get("pull_requests")
     candidates: list[int] = []
@@ -316,14 +416,24 @@ def evaluate_auto_review(
     reviews = client.list_pr_reviews(pr_number)
     comments = client.list_issue_comments(pr_number)
     timeline = client.list_issue_timeline(pr_number)
-    head_commit = client.get_commit(head_sha)
+
+    workflow_id = workflow_run.get("workflow_id")
+    head_branch = (workflow_run.get("head_branch") or (pr.get("head") or {}).get("ref") or "").strip()
+    pr_created_at = parse_iso8601(pr.get("created_at"))
+    workflow_runs = client.list_workflow_runs(
+        workflow_id=workflow_id if isinstance(workflow_id, int) else None,
+        head_branch=head_branch,
+        since=pr_created_at - PR_RUN_CLOCK_SKEW if pr_created_at is not None else None,
+    )
 
     should_skip, dedup_reason = check_dedup(
         head_sha=head_sha,
         reviews=reviews,
         comments=comments,
         timeline=timeline,
-        head_commit=head_commit,
+        current_run=workflow_run,
+        workflow_runs=workflow_runs,
+        pr=pr,
     )
     if should_skip:
         return Decision(False, dedup_reason, pr_number)
@@ -380,7 +490,11 @@ class GitHubClient:
         path_or_url: str,
         payload: dict[str, Any] | None = None,
     ) -> tuple[Any, str | None]:
-        url = path_or_url if path_or_url.startswith("http://") or path_or_url.startswith("https://") else f"{self.api_base}{path_or_url}"
+        url = (
+            path_or_url
+            if path_or_url.startswith("http://") or path_or_url.startswith("https://")
+            else f"{self.api_base}{path_or_url}"
+        )
         data = None
         headers = self._headers()
         if payload is not None:
@@ -427,14 +541,50 @@ class GitHubClient:
     def list_issue_timeline(self, pr_number: int) -> list[dict[str, Any]]:
         return self._get_paginated(f"/repos/{self.repo}/issues/{pr_number}/timeline?per_page=100")
 
-    def get_commit(self, sha: str) -> dict[str, Any] | None:
-        try:
-            data, _ = self._request_json("GET", f"/repos/{self.repo}/commits/{sha}")
-            return data if isinstance(data, dict) else None
-        except urlerror.HTTPError as exc:
-            if exc.code in (404, 422):
-                return None
-            raise
+    def list_workflow_runs(
+        self,
+        *,
+        workflow_id: int | None,
+        head_branch: str,
+        since: datetime | None = None,
+        max_pages: int = MAX_WORKFLOW_RUN_PAGES,
+    ) -> list[dict[str, Any]]:
+        """查询同一工作流在指定分支上的 pull_request runs（用于服务端 head_sha 活跃起点）。"""
+        query = "event=pull_request&per_page=100"
+        if head_branch:
+            query += f"&branch={urlparse.quote(head_branch, safe='')}"
+        if workflow_id is not None:
+            path = f"/repos/{self.repo}/actions/workflows/{workflow_id}/runs?{query}"
+        else:
+            path = f"/repos/{self.repo}/actions/runs?{query}"
+
+        results: list[dict[str, Any]] = []
+        next_url: str | None = path
+        for _ in range(max_pages):
+            if not next_url:
+                break
+            try:
+                data, link = self._request_json("GET", next_url)
+            except urlerror.HTTPError as exc:
+                if exc.code in (403, 404):
+                    break
+                raise
+            runs = data.get("workflow_runs") if isinstance(data, dict) else None
+            if not isinstance(runs, list) or not runs:
+                break
+            reached_floor = False
+            for item in runs:
+                if not isinstance(item, dict):
+                    continue
+                results.append(item)
+                if since is not None:
+                    created_at = parse_iso8601(item.get("created_at"))
+                    if created_at is not None and created_at < since:
+                        reached_floor = True
+            if reached_floor:
+                break
+            next_url = parse_next_link(link, self._origin)
+        return results
 
     def post_review_comment(self, pr_number: int) -> dict[str, Any]:
         """发送严格单行 `@codex review` 评论（不附带任何多余字符或注释）。"""

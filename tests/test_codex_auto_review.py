@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -30,14 +31,14 @@ class FakeGitHubClient:
         reviews: dict[int, list[dict]] | None = None,
         comments: dict[int, list[dict]] | None = None,
         timeline: dict[int, list[dict]] | None = None,
-        commits: dict[str, dict] | None = None,
+        workflow_runs: list[dict] | None = None,
     ) -> None:
         self.prs = prs or {}
         self.open_prs = open_prs if open_prs is not None else list(self.prs.values())
         self.reviews = reviews or {}
         self.comments = comments or {}
         self.timeline = timeline or {}
-        self.commits = commits or {}
+        self.workflow_runs = workflow_runs or []
         self.calls: list[tuple[str, object]] = []
 
     def get_pr(self, pr_number: int) -> dict | None:
@@ -60,29 +61,60 @@ class FakeGitHubClient:
         self.calls.append(("list_issue_timeline", pr_number))
         return list(self.timeline.get(pr_number, []))
 
-    def get_commit(self, sha: str) -> dict | None:
-        self.calls.append(("get_commit", sha))
-        return self.commits.get(sha)
+    def list_workflow_runs(
+        self,
+        *,
+        workflow_id: int | None,
+        head_branch: str,
+        since: datetime | None = None,
+    ) -> list[dict]:
+        self.calls.append(("list_workflow_runs", (workflow_id, head_branch)))
+        return list(self.workflow_runs)
 
 
 def _make_event(
     *,
+    run_id: int = 1001,
+    workflow_id: int = 500,
     event: str = "pull_request",
     conclusion: str = "success",
     head_sha: str = "aaa1111",
     head_branch: str = "feat/demo",
     head_repo: str = "example-org/demo-repo",
+    created_at: str | None = "2026-12-08T01:00:00Z",
     pull_requests: list[dict] | None = None,
 ) -> dict:
+    wr: dict = {
+        "id": run_id,
+        "workflow_id": workflow_id,
+        "event": event,
+        "conclusion": conclusion,
+        "head_sha": head_sha,
+        "head_branch": head_branch,
+        "head_repository": {"full_name": head_repo} if head_repo else None,
+        "pull_requests": pull_requests if pull_requests is not None else [],
+    }
+    if created_at is not None:
+        wr["created_at"] = created_at
+    return {"workflow_run": wr}
+
+
+def _make_run(
+    run_id: int,
+    head_sha: str,
+    created_at: str,
+    *,
+    head_branch: str = "feat/demo",
+    head_repo: str = "example-org/demo-repo",
+    event: str = "pull_request",
+) -> dict:
     return {
-        "workflow_run": {
-            "event": event,
-            "conclusion": conclusion,
-            "head_sha": head_sha,
-            "head_branch": head_branch,
-            "head_repository": {"full_name": head_repo} if head_repo else None,
-            "pull_requests": pull_requests if pull_requests is not None else [],
-        }
+        "id": run_id,
+        "event": event,
+        "head_sha": head_sha,
+        "head_branch": head_branch,
+        "head_repository": {"full_name": head_repo} if head_repo else None,
+        "created_at": created_at,
     }
 
 
@@ -95,11 +127,13 @@ def _make_pr(
     head_ref: str = "feat/demo",
     head_repo: str = "example-org/demo-repo",
     author_association: str = "COLLABORATOR",
+    created_at: str = "2026-12-08T00:55:00Z",
 ) -> dict:
     return {
         "number": number,
         "state": state,
         "draft": draft,
+        "created_at": created_at,
         "author_association": author_association,
         "head": {
             "sha": head_sha,
@@ -257,7 +291,9 @@ class TestAutoReviewLogic(unittest.TestCase):
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
-    def test_dedup_rule3_existing_single_line_request_after_code_change_skips(self) -> None:
+    def test_dedup_rule3_rerun_same_head_sha_skips_even_with_new_run_and_clock_skew(self) -> None:
+        # 即使重跑产生新 workflow_run，或开发者本地提交时间超前（clock skew），
+        # 只要同一 head_sha 连续段最早 run 创建于 01:00、请审评论发于 01:10，就必须跳过。
         pr = _make_pr(42, head_sha="aaa1111")
         client = FakeGitHubClient(
             prs={42: pr},
@@ -268,15 +304,24 @@ class TestAutoReviewLogic(unittest.TestCase):
             },
             timeline={
                 42: [
-                    {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T01:00:00Z"}},
+                    # 模拟开发者本机时钟超前 1 小时，证明完全不依赖 git committer.date
+                    {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T02:00:00Z"}},
                 ]
             },
-            commits={"aaa1111": {"commit": {"committer": {"date": "2026-12-08T01:00:00Z"}}}},
+            workflow_runs=[
+                _make_run(1002, "aaa1111", "2026-12-08T01:15:00Z"),
+                _make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+            ],
         )
-        ev = _make_event(head_sha="aaa1111", pull_requests=[{"number": 42}])
+        ev = _make_event(
+            run_id=1002,
+            head_sha="aaa1111",
+            created_at="2026-12-08T01:15:00Z",
+            pull_requests=[{"number": 42}],
+        )
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertFalse(dec.should_comment)
-        self.assertEqual(dec.reason, "already_requested_after_code_change")
+        self.assertEqual(dec.reason, "already_requested_for_head_sha")
 
     def test_non_single_line_mention_does_not_count_as_dedup(self) -> None:
         pr = _make_pr(42, head_sha="aaa1111")
@@ -287,43 +332,115 @@ class TestAutoReviewLogic(unittest.TestCase):
                     {"user": {"login": "maintainer-a"}, "body": "please @codex review later", "created_at": "2026-12-08T01:10:00Z"},
                 ]
             },
-            timeline={
-                42: [{"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T01:00:00Z"}}]
-            },
+            workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z")],
         )
-        ev = _make_event(head_sha="aaa1111", pull_requests=[{"number": 42}])
+        ev = _make_event(run_id=1001, head_sha="aaa1111", created_at="2026-12-08T01:00:00Z", pull_requests=[{"number": 42}])
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
-    def test_new_commit_triggers_rereview(self) -> None:
+    def test_fast_forward_push_of_predated_local_commit_triggers_rereview(self) -> None:
+        """回归 P1：本地早已建好 A、B（时间均为 00:50），先推 A 并请审（01:10），再快进推送 B（01:20）必触发复审。"""
+        for with_old_review in (True, False):
+            with self.subTest(with_old_review=with_old_review):
+                pr = _make_pr(42, head_sha="bbb2222")
+                reviews = (
+                    {
+                        42: [
+                            {
+                                "user": {"login": "chatgpt-codex-connector[bot]"},
+                                "commit_id": "aaa1111",
+                                "state": "COMMENTED",
+                                "submitted_at": "2026-12-08T01:12:00Z",
+                            }
+                        ]
+                    }
+                    if with_old_review
+                    else {}
+                )
+                client = FakeGitHubClient(
+                    prs={42: pr},
+                    reviews=reviews,
+                    comments={
+                        42: [
+                            {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"},
+                            {
+                                "user": {"login": "chatgpt-codex-connector[bot]"},
+                                "body": '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"aaa1111"}} -->',
+                                "created_at": "2026-12-08T01:12:00Z",
+                            },
+                        ]
+                    },
+                    timeline={
+                        42: [
+                            # A 与 B 在本地 00:50 就已创建，均早于 01:10 的请审评论
+                            {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T00:50:00Z"}},
+                            {"event": "committed", "sha": "bbb2222", "committer": {"date": "2026-12-08T00:50:30Z"}},
+                        ]
+                    },
+                    workflow_runs=[
+                        _make_run(1002, "bbb2222", "2026-12-08T01:20:00Z"),
+                        _make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+                    ],
+                )
+                ev = _make_event(
+                    run_id=1002,
+                    head_sha="bbb2222",
+                    created_at="2026-12-08T01:20:00Z",
+                    pull_requests=[{"number": 42}],
+                )
+                dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
+                self.assertTrue(dec.should_comment)
+                self.assertEqual(dec.pr_number, 42)
+
+    def test_revert_to_old_sha_and_push_back_breaks_continuity_and_triggers_review(self) -> None:
+        # 01:00 推 B（未审）→ 01:10 回退 A → 01:15 对 A 评 @codex review → 01:20 再推回 B
         pr = _make_pr(42, head_sha="bbb2222")
         client = FakeGitHubClient(
             prs={42: pr},
-            reviews={
-                42: [{"user": {"login": "chatgpt-codex-connector[bot]"}, "commit_id": "aaa1111", "state": "COMMENTED"}]
-            },
             comments={
-                42: [
-                    {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"},
-                    {
-                        "user": {"login": "chatgpt-codex-connector[bot]"},
-                        "body": '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"aaa1111"}} -->',
-                        "created_at": "2026-12-08T01:12:00Z",
-                    },
-                ]
+                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:15:00Z"}]
             },
-            timeline={
-                42: [
-                    {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T01:00:00Z"}},
-                    {"event": "committed", "sha": "bbb2222", "committer": {"date": "2026-12-08T01:20:00Z"}},
-                ]
-            },
-            commits={"bbb2222": {"commit": {"committer": {"date": "2026-12-08T01:20:00Z"}}}},
+            workflow_runs=[
+                _make_run(1003, "bbb2222", "2026-12-08T01:20:00Z"),
+                # 同名分支但来自不同 fork 或已删 fork（head_repository=None）的 run 不应干扰连续段
+                _make_run(10025, "bbb2222", "2026-12-08T01:12:00Z", head_repo="other-fork/demo-repo"),
+                _make_run(10026, "bbb2222", "2026-12-08T01:13:00Z", head_repo=""),
+                _make_run(1002, "aaa1111", "2026-12-08T01:10:00Z"),
+                _make_run(1001, "bbb2222", "2026-12-08T01:00:00Z"),
+            ],
         )
-        ev = _make_event(head_sha="bbb2222", pull_requests=[{"number": 42}])
+        ev = _make_event(
+            run_id=1003,
+            head_sha="bbb2222",
+            created_at="2026-12-08T01:20:00Z",
+            pull_requests=[{"number": 42}],
+        )
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
-        self.assertEqual(dec.pr_number, 42)
+
+    def test_old_review_for_different_sha_invalidates_earlier_request_without_runs(self) -> None:
+        # 即使 workflow_runs 为空且 current_run 缺少 created_at，已被旧 commit review 消费的请审评论也不抑制新 head
+        pr = _make_pr(42, head_sha="bbb2222", created_at="2026-12-08T00:55:00Z")
+        client = FakeGitHubClient(
+            prs={42: pr},
+            reviews={
+                42: [
+                    {
+                        "user": {"login": "chatgpt-codex-connector[bot]"},
+                        "commit_id": "aaa1111",
+                        "state": "COMMENTED",
+                        "submitted_at": "2026-12-08T01:12:00Z",
+                    }
+                ]
+            },
+            comments={
+                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"}]
+            },
+            workflow_runs=[],
+        )
+        ev = _make_event(head_sha="bbb2222", created_at=None, pull_requests=[{"number": 42}])
+        dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
+        self.assertTrue(dec.should_comment)
 
     def test_force_push_with_older_commit_date_triggers_rereview(self) -> None:
         pr = _make_pr(42, head_sha="ccc3333")
@@ -334,14 +451,20 @@ class TestAutoReviewLogic(unittest.TestCase):
             },
             timeline={
                 42: [
-                    # rebase 保留旧提交时间早于旧评论，但 force-push 服务端时间晚于旧评论
-                    {"event": "committed", "sha": "ccc3333", "committer": {"date": "2026-12-08T00:50:00Z"}},
                     {"event": "head_ref_force_pushed", "created_at": "2026-12-08T01:25:00Z"},
                 ]
             },
-            commits={"ccc3333": {"commit": {"committer": {"date": "2026-12-08T00:50:00Z"}}}},
+            workflow_runs=[
+                _make_run(1002, "ccc3333", "2026-12-08T01:25:01Z"),
+                _make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+            ],
         )
-        ev = _make_event(head_sha="ccc3333", pull_requests=[{"number": 42}])
+        ev = _make_event(
+            run_id=1002,
+            head_sha="ccc3333",
+            created_at="2026-12-08T01:25:01Z",
+            pull_requests=[{"number": 42}],
+        )
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
@@ -354,18 +477,26 @@ class TestAutoReviewLogic(unittest.TestCase):
             },
             timeline={
                 42: [
-                    {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T01:00:00Z"}},
                     {"event": "ready_for_review", "created_at": "2026-12-08T01:30:00Z"},
                 ]
             },
+            workflow_runs=[
+                _make_run(1002, "aaa1111", "2026-12-08T01:31:00Z"),
+                _make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+            ],
         )
-        ev = _make_event(head_sha="aaa1111", pull_requests=[{"number": 42}])
+        ev = _make_event(
+            run_id=1002,
+            head_sha="aaa1111",
+            created_at="2026-12-08T01:31:00Z",
+            pull_requests=[{"number": 42}],
+        )
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
 
 class TestClientAndCli(unittest.TestCase):
-    """覆盖评论正文严格单行、分页同源校验、无 PAT 退出码 0 与错误脱敏。"""
+    """覆盖评论正文严格单行、分页同源校验、无 PAT 退出码 0、runs 分页与错误脱敏。"""
 
     def test_parse_next_link_enforces_same_origin(self) -> None:
         same = '<https://api.github.com/repos/org/repo/pulls?page=2>; rel="next", <https://api.github.com/repos/org/repo/pulls?page=5>; rel="last"'
@@ -375,6 +506,44 @@ class TestClientAndCli(unittest.TestCase):
         )
         cross = '<https://evil.example/repos/org/repo/pulls?page=2>; rel="next"'
         self.assertIsNone(CAR.parse_next_link(cross, "https://api.github.com"))
+
+    def test_list_workflow_runs_paginates_url_encodes_and_stops_at_since(self) -> None:
+        requested_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: dict, link: str | None = None) -> None:
+                self._body = body
+                self.headers = {"Link": link} if link else {}
+
+            def read(self) -> bytes:
+                return json.dumps(self._body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            requested_urls.append(req.full_url)
+            if len(requested_urls) == 1:
+                return _FakeResp(
+                    {"workflow_runs": [_make_run(202, "bbb2222", "2026-12-08T01:20:00Z")]},
+                    link='<https://api.github.com/repos/example-org/demo-repo/actions/workflows/500/runs?page=2>; rel="next"',
+                )
+            return _FakeResp(
+                {"workflow_runs": [_make_run(201, "aaa1111", "2026-12-08T00:10:00Z")]},
+                link='<https://api.github.com/repos/example-org/demo-repo/actions/workflows/500/runs?page=3>; rel="next"',
+            )
+
+        client = CAR.GitHubClient(repo="example-org/demo-repo", token="dummy-token-value")
+        since = datetime(2026, 12, 8, 0, 50, 0, tzinfo=timezone.utc)
+        with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=_fake_urlopen):
+            runs = client.list_workflow_runs(workflow_id=500, head_branch="feat/demo/sub", since=since)
+
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(len(requested_urls), 2)
+        self.assertIn("branch=feat%2Fdemo%2Fsub", requested_urls[0])
 
     def test_post_review_comment_sends_exact_single_line_body(self) -> None:
         captured: list[tuple[str, bytes, dict]] = []
@@ -478,13 +647,17 @@ class TestWorkflowAndDocsContract(unittest.TestCase):
             self.assertEqual(wr["workflows"], ["checks"])
             self.assertEqual(wr["types"], ["completed"])
             perms = parsed["permissions"]
-            self.assertEqual(perms, {"contents": "read", "issues": "read", "pull-requests": "read"})
+            self.assertEqual(
+                perms,
+                {"actions": "read", "contents": "read", "issues": "read", "pull-requests": "read"},
+            )
             self.assertFalse(parsed["concurrency"]["cancel-in-progress"])
             self.assertIn("github.event.workflow_run.head_sha", parsed["concurrency"]["group"])
 
         # 核心文本结构与安全红线断言（零依赖，任何环境均执行）
         self.assertIn('workflows: ["checks"]', text)
         self.assertIn("types: [completed]", text)
+        self.assertIn("actions: read", text)
         self.assertIn("contents: read", text)
         self.assertIn("issues: read", text)
         self.assertIn("pull-requests: read", text)
