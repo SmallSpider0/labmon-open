@@ -1132,6 +1132,21 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.w.forecast([q], [req], {}, now + 10, pol)
         self.assertEqual(self.w.plan_key, k0)
 
+        # P1-2：无已收缩任务时（acct.ram 未变），物理水位跨过 0.75 或 OOM 冷却激活，当轮立刻刷新 plan_key
+        self.w.info["mem"] = {"limit": 48.0, "anon": 37.0, "oom_kill": 0, "failcnt": 0}
+        self.w.forecast([q], [req], {}, now + 12, pol)
+        k_hi = self.w.plan_key
+        self.assertNotEqual(k_hi, k0)
+        self.w.info["mem"] = {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0}
+        self.w.forecast([q], [req], {}, now + 14, pol)
+        self.assertEqual(self.w.plan_key, k0)
+        self.w.ram_oom_until = now + 3600
+        self.w.forecast([q], [req], {}, now + 15, pol)
+        self.assertNotEqual(self.w.plan_key, k0)
+        self.w.ram_oom_until = 0.0
+        self.w.forecast([q], [req], {}, now + 16, pol)
+        self.assertEqual(self.w.plan_key, k0)
+
         # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
         j_run["use"]["ram_pk0"] = now - 2000
         j_run["use"]["ram_peak_t"] = now - 700
@@ -1199,6 +1214,46 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         by_name = {e["name"]: e["t0"] for e in out_bl}
         self.assertEqual(by_name["a1"], now)
         self.assertGreater(by_name["b1"], now)
+
+        # P1-2：room_key 在低水位 mem_anon 连续波动时保持恒等（不打穿全池积压缓存），跨过 0.75 时立刻变化
+        sr_lo1 = dict(sr, mem_anon=6.2)
+        sr_lo2 = dict(sr, mem_anon=28.9)
+        sr_hi = dict(sr, mem_anon=36.0)   # 36 / 48 == 0.75
+        self.assertEqual(self.m.room_key(sr_lo1), self.m.room_key(sr_lo2))
+        self.assertNotEqual(self.m.room_key(sr_lo2), self.m.room_key(sr_hi))
+
+        # P1-3a：cuse=None 时 backlog_sched 仍经唯一 is_contended_at 识别多人竞争态，与 cuse 非空保持一致暂缓虚高 ram_est 反超
+        out_bl_nocuse, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b]}],
+            {"t": sr}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse=None,
+        )
+        by_nc = {e["name"]: e["t0"] for e in out_bl_nocuse}
+        self.assertEqual(by_nc["a1"], now)
+        self.assertGreater(by_nc["b1"], now)
+
+        # P1-3b：本机私有 plan 里排在未来 t0=now+7200 的大内存行，绝不误计入此刻（dur=30m）窗口、不得误剥夺 Bob 此刻可放行的 4 小时提权
+        S_fut = self.m.sim_snapshot(self.w.snapshot({}), None)
+        S_fut["jobs"] = [{
+            "key": "priv_fut", "lane": "l_priv", "project": "pc", "name": "priv_big",
+            "t0": now + 7200, "t1": now + 10800, "gpus": ["GPU-a"], "vram": {"GPU-a": 4096.0},
+            "ram": 36.0, "cpu": 2.0, "excl": None, "tag": None, "hold": False, "ngpu": 1,
+            "ram_src": "提示值", "ram_shrunk": None, "use": {"ram": 2.0, "ram_peak": 2.0}, "cards": 0.1,
+        }]
+        sr_fut = self.m.shared_room(S_fut, S_fut["jobs"], now, nrun=0)
+        # 单卡只够放 1 条（vram=30 GiB / total=40 GiB），Bob 5h 申请 16 GiB 且带 HINT_GUARD，但此刻空闲内存充足放得下，必优先于 Alice 在 t=now 开跑
+        row_a_bigv = dict(row_a, vram=30.0)
+        row_b_fit = dict(row_b, vram=30.0, ram=16.0, ram_src="提示值（高于旧历史 4.0 GiB）", dur=30.0)
+        out_fut, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a_bigv]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b_fit]}],
+            {"t": sr_fut}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0},
+        )
+        by_fut = {e["name"]: e["t0"] for e in out_fut}
+        self.assertEqual(by_fut["b1"], now)
+        self.assertGreater(by_fut["a1"], now)
 
 
 if __name__ == "__main__":

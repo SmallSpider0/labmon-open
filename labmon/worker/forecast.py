@@ -496,20 +496,24 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None):
 
 def room_key(v):
     """shared_room 的快照取粗（积压推演机的 plan_key 用：别的消费者报的变了才重推）：时刻按分、内存与核按整数、显存按 256 MB，
-    在跑的行记账随实测小幅抖动不让推演机每轮重推。"""
+    在跑的行记账随实测小幅抖动不让推演机每轮重推；mem_anon 只保留是否越过停缩红线（布尔 mem_hi），避免常驻内存抖动打穿缓存（#873）。"""
     if not v:
         return None
     m = lambda t: None if t is None else round(t / 60)
     rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
+    base = {k: val for k, val in v.items() if k != "mem_anon"}
     extra = {}
     if "plan_runs" in v:
         extra["plan_runs"] = pr
-    if "mem_anon" in v and v["mem_anon"] is not None:
-        extra["mem_anon"] = round(v["mem_anon"])
+    mem = v.get("mem")
+    anon = v.get("mem_anon")
+    lim = mem[2] if isinstance(mem, (list, tuple)) and len(mem) >= 3 else None
+    if isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0 and isinstance(anon, (int, float)) and not isinstance(anon, bool):
+        extra["mem_hi"] = float(anon) / float(lim) >= _C.RAM_SHRINK_STOP - 1e-9
     if "ram_hint" in v and isinstance(v["ram_hint"], dict):
         extra["ram_hint"] = {k: [x[0], round(x[1] * 2)] for k, x in v["ram_hint"].items()}
-    return json.dumps(dict(v, jobs=rows, cut=v.get("cut") and [m(v["cut"][0]), v["cut"][1]], **extra), sort_keys=True)
+    return json.dumps(dict(base, jobs=rows, cut=v.get("cut") and [m(v["cut"][0]), v["cut"][1]], **extra), sort_keys=True)
 
 
 class _RoomHost:
@@ -984,8 +988,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         if started:
             u = _S.usage(started, t, pol["hl"], base=u, default_min=_C.DEFAULT_CHARGE_MIN)
 
+        cur_contended = is_contended_at(t, cands)
         if cuse0 is not None:
-            cur_contended = is_contended_at(t, cands)
             cu = {p: v * d_fac for p, v in cuse0.items()}
             for p, v in sim_cacc.value(t).items():
                 cu[p] = cu.get(p, 0.0) + v
@@ -995,7 +999,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if fut:
                     cu = _S.usage_cuse(fut, t, pol["hl"], base=cu, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
         else:
-            cur_contended, cu = False, None
+            cu = None
 
         tried = set()
         tot = None
@@ -1015,7 +1019,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     sh_why = None
                     if st_raw and cur_contended:
                         x_chk = dict(c["r"], project=c["project"])
-                        h_snaps = [H[h].at(t, None, x_chk) for h in c["s"]["hosts"]]
+                        end_chk = (max(t, c["d"]) if (x_chk.get("hold") and c["dk"])
+                                   else (None if x_chk.get("dur") is None else t + x_chk["dur"] * 60))
+                        h_snaps = [H[h].at(t, end_chk, x_chk) for h in c["s"]["hosts"]]
                         sh_why = _S.ram_starve_hold_why(x_chk, h_snaps, contended=True, live_peaks=live_ram)
                     ckeys[(c["lkey"], c["i"])] = _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv, act_cpu_owners, starve_hold=bool(sh_why))
             best = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
@@ -1063,9 +1069,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if t1 is not None and t1 <= t:
                 tried.clear()
             cands = collect_cands(t, push)
-            if cu is not None and not cur_contended and cands:
-                if is_contended_at(t, cands):
-                    cur_contended = True
+            if not cur_contended and cands and is_contended_at(t, cands):
+                cur_contended = True
+                if cu is not None:
                     fut = [(p, n, t, b, []) for p, n, a, b in active_sim if a <= t and (b is None or b > t)]
                     fut += [(row[0], row[1], t, row[3], []) for row in active_peer if row[2] <= t and (row[3] is None or row[3] > t)]
                     if fut:
@@ -1366,10 +1372,12 @@ class ForecastMixin:
         peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))   # 跨主机依赖预计结束（按分取整）：变了当轮重推（#166）
         # 等着的请求连同按历史估的时长、显存、内存、核数（#612）：清单行的随 durs_key 变，单元申请不在清单里，同类有新行时靠这几项当轮重推
         live_ram = self.live_ram_peaks(pol, now=now)
+        ram_off = bool(self.ram_shrink_off_reason(now))
         key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
                              tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
                tuple(sorted((k, j["name"], round(self.acct(j, now=now)["ram"])) for k, j in self.running.items())),
                tuple(sorted((k, round(v * 2)) for k, v in live_ram.items())),
+               ram_off,
                tuple(q["key"] for q in queues),
                self.durs_key, json.dumps(self.ovr, sort_keys=True), self.eta_m, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
                frozenset((k, v[0]) for k, v in dd.items()),   # 固有不可自愈死依赖闭包（#870）：missing 满时限或跨机传递跃迁当轮重推
@@ -1412,7 +1420,7 @@ class ForecastMixin:
         # 并行清单（#147）窗口里只是某一行截止前跑不完的不排除整条：截止由推演逐行判（simulate 的 cutoff），别的行照排
         held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
                 if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
-        base = self.snapshot(limits)
+        base = self.snapshot(limits, now=now)
         card_cap = None
         if not (shut and throttled):              # 非 CFS 限流时，此刻不可加行的卡记为卡级满载并发容量基线（#308）
             full_cards = base["cards"] if shut else [c for c in base["cards"] if c["i"] not in cards] if cards is not None else []
@@ -1566,7 +1574,7 @@ class ForecastMixin:
                 break
             local_ends, run_ends = new_local, new_run
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
-            base = self.snapshot(limits)
+            base = self.snapshot(limits, now=now)
             own_past = [(y["project"], y["cards"], y["t0"], y["t1"], y.get("c_spans") or [])
                         for y in base["jobs"] if not y["hold"] and y["cards"] > 0]
             bl_runs = list(peer_runs) + own_past

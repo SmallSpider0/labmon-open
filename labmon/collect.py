@@ -1995,6 +1995,33 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     ram_fits = {}                                 # (类按什么认, 类) → [(运行中任务, ram_fit, 在哪, 哪台)]：ram_high: 跨主机合并（_ram_fit_alerts，#873）
     spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
     lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
+    shared_lanes = [ln for ln in snap["lanes"] if (ln.get("shared") or ln.get("pool")) and not ln.get("stale") and ln.get("root") and ln.get("queue")]
+    shared_by_sq = {(ln.get("shared"), list_path(ln["root"], ln["queue"])): ln for ln in shared_lanes if ln.get("shared")}
+    shared_by_q = {list_path(ln["root"], ln["queue"]): ln for ln in shared_lanes}
+    snap_host_ids = {hd["id"] for hd in snap["hosts"]}
+
+    def _collect_fits(st_dict: dict | None, h_label: str, local_by_q: dict) -> None:
+        for r in (st_dict or {}).get("running") or []:
+            if r.get("kind") != "queue" or r.get("project") != cfg["id"]:
+                continue
+            lp = list_path(r.get("root"), r.get("queue"))
+            lane = local_by_q.get(lp)
+            if lane is None and (shared_by_sq or shared_by_q):
+                sh = r.get("shared")
+                lane = (shared_by_sq.get((sh, lp)) if sh else None) or shared_by_q.get(lp)
+            if lane is None:
+                continue
+            where = f"{h_label} {lane['label']}"
+            f = r.get("cpu_fit")
+            if f and f.get("sug"):
+                # 类连同来源（by：tag 还是去种子号的名字）认：tag 恰好等于另一类的名字时不合并（#99）。
+                # 还没升级的 worker 不给 cls：按任务名各报一条（by 记 job；部署拉起新 worker 后就没有了）
+                by, cls = (f.get("by") or "name", f["cls"]) if f.get("cls") else ("job", r["name"])
+                fits.setdefault((f["how"], by, cls), []).append((r, f, where, h_label))
+            rf = r.get("ram_fit")
+            if rf and rf.get("sug"):
+                by, cls = (rf.get("by") or "name", rf["cls"]) if rf.get("cls") else ("job", r["name"])
+                ram_fits.setdefault((by, cls), []).append((r, rf, where, h_label))
     for hd in snap["hosts"]:
         if not hd["ok"]:
             continue
@@ -2175,25 +2202,11 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                                 f"{say}。没设的 OMP/MKL/OPENBLAS 线程数 worker 已缺省成 $LABMON_CPUS，仍超核的是别处写死了：查代码、.env 与清单行前缀里的线程数与进程数"
                                 "（OMP_NUM_THREADS 等、torch.set_num_threads、DataLoader num_workers、进程池；按 nproc 取的是宿主机的核数），改成按 $LABMON_CPUS；"
                                 "确实要更多核就在清单那一行写 cpus=，下次放行按它记账", say))
-        # 开跑给的核数给少了、给多了（#46）：worker 判的（运行中任务的 cpu_fit，门槛只在 worker 的 cpu_fit），本项目的清单任务才报、只给会话；
-        # 车道按清单认（目录 + 清单，list_path）：同一台上两条清单可以有同名任务。给少的加不了核（sug 为 None：已给到配额，或配额被同机别的任务与同类分完了，#112）不报。
-        # 按类（cpu_fit 的 cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
+        # 开跑给的核数给少了、给多了（#46）与手写 ram= 虚高（#873）：worker 判的（cpu_fit / ram_fit），本项目的清单任务才报、只给会话；
+        # 车道按清单认（目录 + 清单，list_path），同时支持共有池/同盘域共享清单车道（lane.host 为 pool/pool:<id>/domain）。
+        # 按类（cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
         by_q = {list_path(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
-        for r in (st or {}).get("running") or []:
-            lane = by_q.get(list_path(r.get("root"), r.get("queue")))
-            if r.get("kind") != "queue" or r.get("project") != cfg["id"] or lane is None:
-                continue
-            where = f"{hd['label']} {lane['label']}"
-            f = r.get("cpu_fit")
-            if f and f.get("sug"):
-                # 类连同来源（by：tag 还是去种子号的名字）认：tag 恰好等于另一类的名字时不合并（#99）。
-                # 还没升级的 worker 不给 cls：按任务名各报一条（by 记 job；部署拉起新 worker 后就没有了）
-                by, cls = (f.get("by") or "name", f["cls"]) if f.get("cls") else ("job", r["name"])
-                fits.setdefault((f["how"], by, cls), []).append((r, f, where, hd["label"]))
-            rf = r.get("ram_fit")
-            if rf and rf.get("sug"):
-                by, cls = (rf.get("by") or "name", rf["cls"]) if rf.get("cls") else ("job", r["name"])
-                ram_fits.setdefault((by, cls), []).append((r, rf, where, hd["label"]))
+        _collect_fits(st, hd["label"], by_q)
         # drain 是整台主机的（续租预备、跑完就还、别的会话手动下的）：挡住本项目的任务时报一次，免得会话一直睡着不知道
         dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]
         if dr:
@@ -2216,6 +2229,16 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
             alerts.append(alert(f"idle:{hd['id']}:{c['id']}", "both",
                                 f"{idle_say}：先看本项目没跑的任务为什么没放（项目页车道状态、labmon worker status {hd['id']}），"
                                 f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
+
+    if shared_by_sq or shared_by_q:
+        # 项目仅配共享算力池（物理成员机不在 snap["hosts"] 中，如 reader_only）时，从全局在线 worker 状态补采共享清单的 cpu_fit / ram_fit
+        for e in glob_snap.get("hosts", []):
+            ehid = e.get("id")
+            if not ehid or ehid in snap_host_ids or e.get("error") or e.get("ok") is False or not e.get("status"):
+                continue
+            if ("worker_up" in e or "worker_slow" in e) and not worker_on(e):
+                continue
+            _collect_fits(e.get("status"), e.get("label") or str(ehid), {})
 
     alerts.extend(_cpu_fit_alerts(fits))
     alerts.extend(_ram_fit_alerts(ram_fits))

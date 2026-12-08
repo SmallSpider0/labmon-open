@@ -213,6 +213,11 @@ module.exports = function register(ctx) {
     ok(!d.includes("已按实测峰值"), "未收缩任务不应显示已按实测峰值收缩");
     const drsBad = run(O, `jobDetail(${JSON.stringify({...r0, acct: {...r0.acct, ram: 6.0}, ram_shrunk: {from: BAD, to: 6.0, peak: BAD}, h: OV.hosts[0]})})`);
     clean(drsBad, "ram_shrunk XSS 转义");
+    // 次要建议 2 回归：peak / from 为 null 或空串不得经一元 + 强转成 0.0 GiB 误渲染
+    for (const badSh of [{from: null, to: 6.0, peak: null}, {from: "", to: 6.0, peak: ""}, {from: 24.0, to: 6.0, peak: null}]) {
+      const drsNull = run(O, `jobDetail(${JSON.stringify({...r0, acct: {...r0.acct, ram: 6.0}, ram_shrunk: badSh, h: OV.hosts[0]})})`);
+      ok(!drsNull.includes("已按实测峰值"), "非数字 ram_shrunk 不应渲染收缩说明：" + JSON.stringify(badSh));
+    }
     const w = run(O, "waitingTable(D.hosts[0].status.waiting.map(x => ({...x, h: D.hosts[0]})), false)");
     has(tips(w), "CPU 8 核（同名 近 3 次峰值 ×1.1）"); has(w, "CPU 不够：要 8 核");
     // #61：内存与显存的估计来源不同时分开写，相同时只写一次；没有 ram_src 的（#61 之前放行、被接管的）按同一来源

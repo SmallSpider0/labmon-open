@@ -381,6 +381,80 @@ class AlertKeysUnificationTest(unittest.TestCase):
         # 严格不进工作台用户告警（user_alerts）
         self.assertFalse(any(x["key"].startswith("ram_high:") for x in C.user_alerts(snap["alerts"])))
 
+    def test_ram_and_cpu_high_alerts_on_shared_pool_lanes(self):
+        """#873 P1-1 回归：共有算力池共享清单车道（lane.host=pool:<id>, shared=<id>）在成员机进/不进 snap['hosts'] 两种场景均正常跨机产出 ram_high: 与 cpu_high:，且离线 worker 不误报。"""
+        t0 = 1_795_095_000.0
+        raw_q = {
+            "jobs": [{"name": "exp_s1", "cmd": "true"}, {"name": "exp_s2", "cmd": "true"}],
+            "marks": {}, "log_tail": [], "lock_alive": False, "current": [], "activity": t0 - 10,
+        }
+        q_pool = {
+            "id": "l_pool", "name": "共享车道", "label": "共享车道", "type": "gpu_queue",
+            "host": "pool:p1", "read_via": "h1", "reg_shared": "p1",
+            "root": "/data/p1", "jobs": "jobs/pool.txt", "discover": False,
+        }
+        h_pool = {"id": "pool:p1", "label": "算力池 P1", "pool": True, "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": ""}
+        h1 = {"id": "h1", "label": "成员机 1", "ssh": "u@192.0.2.31", "transport": "ssh", "returned": None,
+              "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
+        h2 = {"id": "h2", "label": "成员机 2", "ssh": "u@192.0.2.32", "transport": "ssh", "returned": None,
+              "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}
+        glob = {"hosts": [
+            {"id": "h1", "label": "成员机 1", "worker_up": True, "status": {
+                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_s1", "cpus": 8,
+                    "ram_fit": {"peak": 2.0, "ram": 24.0, "sug": 4, "by": "tag", "cls": "pool_big"},
+                    "cpu_fit": {"how": "high", "avg": 1.0, "peak": 1.2, "give": 8, "sug": 2, "by": "tag", "cls": "pool_big"},
+                }],
+            }},
+            {"id": "h2", "label": "成员机 2", "worker_up": True, "status": {
+                "t": t0, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_s2", "cpus": 8,
+                    "ram_fit": {"peak": 2.6, "ram": 24.0, "sug": 5, "by": "tag", "cls": "pool_big"},
+                }],
+            }},
+            {"id": "h3", "label": "离线成员机 3", "worker_up": False, "status": {
+                "t": t0 - 3600, "shared_pools": ["p1"], "shared_scope": {"p1": None}, "caps": ["shared"],
+                "running": [{
+                    "kind": "queue", "project": "p-pool", "shared": "p1", "root": "/data/p1", "queue": "jobs/pool.txt",
+                    "name": "exp_stale", "cpus": 8,
+                    "ram_fit": {"peak": 1.0, "ram": 32.0, "sug": 3, "by": "tag", "cls": "stale_only"},
+                }],
+            }},
+        ]}
+        probe_h1 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {"l_pool": raw_q}}
+        probe_h2 = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {}}
+
+        # 场景 1：物理成员机 h1/h2 也在 snap["hosts"] 中，但共享车道 lane.host="pool:p1"
+        cfg1 = self._proj_cfg([h_pool, h1, h2], queues=[q_pool], pid="p-pool")
+        with mock.patch.object(C.time, "time", return_value=t0):
+            snap1 = C.build(cfg1, {"pool:p1": (None, None), "h1": (probe_h1, None), "h2": (probe_h2, None)},
+                            self.d / "out_pool_1", {"ok": True, "since": None}, glob)
+        by1 = {a["key"]: a for a in snap1["alerts"]}
+        self.assertIn("ram_high:tag:pool_big", by1)
+        self.assertEqual(by1["ram_high:tag:pool_big"]["to"], "agent")
+        self.assertIn("exp_s1", by1["ram_high:tag:pool_big"]["msg"])
+        self.assertIn("exp_s2", by1["ram_high:tag:pool_big"]["msg"])
+        self.assertIn("ram=5", by1["ram_high:tag:pool_big"]["msg"])
+        self.assertIn("cpu_high:tag:pool_big", by1)
+        self.assertNotIn("ram_high:tag:stale_only", by1)
+
+        # 场景 2：项目仅配池（h1 标 reader_only 不进 snap["hosts"]，h2 仅在 glob["hosts"]），仍跨机合并且跳过离线 h3
+        cfg2 = self._proj_cfg([h_pool, dict(h1, reader_only=True)], queues=[q_pool], pid="p-pool")
+        with mock.patch.object(C.time, "time", return_value=t0):
+            snap2 = C.build(cfg2, {"pool:p1": (None, None), "h1": (probe_h1, None)},
+                            self.d / "out_pool_2", {"ok": True, "since": None}, glob)
+        self.assertEqual([h["id"] for h in snap2["hosts"]], ["pool:p1"])
+        by2 = {a["key"]: a for a in snap2["alerts"]}
+        self.assertIn("ram_high:tag:pool_big", by2)
+        self.assertIn("exp_s1", by2["ram_high:tag:pool_big"]["msg"])
+        self.assertIn("exp_s2", by2["ram_high:tag:pool_big"]["msg"])
+        self.assertIn("cpu_high:tag:pool_big", by2)
+        self.assertNotIn("ram_high:tag:stale_only", by2)
+
 
 if __name__ == "__main__":
     unittest.main()

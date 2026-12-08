@@ -2046,7 +2046,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             reqs = self._refresh_par_reqs(reqs, cur_dead)
         self.gang_sync(now)                       # 成组：认组、读同伴的 gang.json，在跑的成员该停的跟着停（gang_watch）
         reqs = self.gang_doomed(reqs, now)        # 同一次开跑的同伴在这边跟上之前就失败了：没开跑的也记失败
-        prep_snap = self.snapshot(limits) if reqs else None
+        prep_snap = self.snapshot(limits, now=now) if reqs else None
         for r in reqs:
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
@@ -2074,7 +2074,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
             res = self.place(r, S)
-            if res is None:
+            if res is None or r.get("code") == "gang_hold":
                 snap_box[0] = None
             return res
 
@@ -2596,7 +2596,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def write_status(self, queues, waiting, limits, pol, use, now, cuse=None, contended=False):
         """写 status.json（看板探针读；字段是看板 ↔ worker 的契约，tests/test_contract.py 守着）。"""
-        S = self.snapshot(limits)
+        S = self.snapshot(limits, now=now)
         u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与并行清单加行门槛（local_cards）用
         self.cpu_hints(S, u10)
         self.ram_hints(now)
@@ -2685,7 +2685,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                       "wait": wait_gpu,
                       "run": self.own_runs(now),
                       **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
-            "running": [dict(self.job_view(j), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
+            "running": [dict(self.job_view(j, now=now), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),
                              io_sus=j.get("io_sus"),   # 记过读写拥塞嫌疑的时刻（io_suspect；接管时找回，同一任务不重复记）
                              # 这一次运行判过的开跑核数给少、给多（cpu_hints，#46）：看板据此出只给实验会话的 cpu_low:、cpu_high:，按 cls 合并同类（#91）
@@ -2699,7 +2699,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              # 共享清单的池 id（#671）：来源已撤（借用进入归还阶段）时重启，shared_regs 按它把那条清单带成收尾车道，接管不丢共享身份
                              shared=(j.get("q") or {}).get("shared"))
                         for j in self.running.values()],
-            "external": [dict(self.job_view(e), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
+            "external": [dict(self.job_view(e, now=now), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
             "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
@@ -2730,11 +2730,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr))
         return c[1]
 
-    def job_view(self, j):
+    def job_view(self, j, now=None):
         """运行中任务写进 status.json 的公共部分：命令与日志末尾供页面展开看，估计值与记账供核对准入。"""
         q = j.get("q")
         lg = os.path.join(q["logs"], j["name"] + ".log") if q else j.get("log")
-        a = self.acct(j, detail=True) if not j.get("ext") else None
+        a = self.acct(j, detail=True, now=now) if not j.get("ext") else None
         return {"kind": j.get("kind", "queue"), "queue": q["jobs"] if q else None, "root": q["root"] if q else None,
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),

@@ -2664,11 +2664,18 @@ class LiveRamShrinkTest(UnitBase):
         self.assertTrue(self.w.ram_shrink_hi)
         self.assertEqual(self.w.ram_shrink_off_reason(now), "物理内存水位偏高")
         self.assertEqual(self.w.acct(j, detail=True, now=now)["ram"], 24.0)
-        # 回落至 0.70（33.6/48）：仍在滞回带内，继续保持熔断不抖动
+        # 回落至 0.70（33.6/48）：仍在滞回带内，继续保持熔断不抖动；中间穿插一次 mem 瞬态空采样绝不抹除滞回记忆（P1-5）
         self.w.mem_events({"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}, t=now + 10)
+        self.assertTrue(self.w.ram_shrink_hi)
+        self.assertTrue(self.m.ram_shrink_gate_step(True, {}))
+        self.assertTrue(self.m.ram_shrink_gate_step(True, None))
+        self.assertTrue(self.m.ram_shrink_gate_step(True, {"limit": None, "anon": 5.0}))
+        self.w.mem_events({}, t=now + 12)
+        self.assertTrue(self.w.ram_shrink_hi)
+        self.w.mem_events({"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}, t=now + 15)
         self.w.info["mem"] = {"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}
         self.assertTrue(self.w.ram_shrink_hi)
-        self.assertEqual(self.w.acct(j, detail=True, now=now + 10)["ram"], 24.0)
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 15)["ram"], 24.0)
         # 降至 0.64（30.7/48 < 0.65）：恢复收缩
         self.w.mem_events({"limit": 48.0, "anon": 30.7, "oom_kill": 0, "failcnt": 0}, t=now + 20)
         self.w.info["mem"] = {"limit": 48.0, "anon": 30.7, "oom_kill": 0, "failcnt": 0}
@@ -2799,6 +2806,17 @@ class LiveRamShrinkTest(UnitBase):
         w3 = self.m.Worker("t")
         self.assertFalse(w3.ram_shrink_hi)
         self.assertEqual(w3.ram_oom_until, 0.0)
+
+        # 次要建议 1 回归：write_status / snapshot / job_view 全链统一透传 now，跨 30 分钟边界零墙钟漂移
+        j_edge = self._job(now, ram=24.0, pk=2.0, warm_dt=100.0, stab_dt=100.0)
+        self.w.running = {j_edge["key"]: j_edge}
+        t_future = now + 2000.0
+        self.w.write_status([], [], {}, self.m.POLICY, {}, t_future)
+        st_f = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(st_f["running"][0]["acct"]["ram"], 6.0)
+        self.assertEqual(st_f["running"][0]["ram_shrunk"], {"from": 24.0, "to": 6.0, "peak": 2.0})
+        self.assertIsNotNone(st_f["running"][0].get("ram_fit"))
+        self.assertAlmostEqual(st_f["room"]["ram"], 48.0 - 4.0 + 2.0 - 6.0, places=1)
 
 
 if __name__ == "__main__":

@@ -859,13 +859,13 @@ def card_conc(j, on, jobs):
 
 def ram_shrink_gate_step(was, mem):
     """整机物理内存水位滞回熔断唯一实现（#873，measure.mem_events 与 sched.ram_shrink_off_reason 共用）：
-    anon/limit >= RAM_SHRINK_STOP 停缩，< RAM_SHRINK_RESUME 恢复；无有效 limit/anon 返回 False。"""
+    anon/limit >= RAM_SHRINK_STOP 停缩，< RAM_SHRINK_RESUME 恢复；中间带或单轮 mem 瞬态缺失保留原状态 was（对齐 thr_step）。"""
     if not isinstance(mem, dict):
-        return False
+        return bool(was)
     lim, anon = mem.get("limit"), mem.get("anon")
     if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
             and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
-        return False
+        return bool(was)
     ratio = float(anon) / float(lim)
     if ratio >= _C.RAM_SHRINK_STOP - 1e-9:
         return True
@@ -1036,7 +1036,7 @@ class MeasureMixin:
                 dt_sus = t - u["t"]
                 u["sus_s"] = round(u.get("sus_s", 0.0) + dt_sus, 1)
                 if u.get("ram_peak_t") is not None:
-                    u["ram_peak_t"] = round(u["ram_peak_t"] + dt_sus)
+                    u["ram_peak_t"] = round(u["ram_peak_t"] + dt_sus, 1)
             prev_pticks = j.get("_pticks")
             if cur_pticks is not None and prev_pticks is not None:
                 # Windows GetProcessTimes 不向父进程累加已退出子进程 CPU：按 (pid, start) 逐成员差分再汇总，

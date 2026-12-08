@@ -366,8 +366,11 @@ def ram_starve_hold_why(r, snap=None, *, contended=False, live_peaks=None, code=
             rg = ram_free(S)
             if rg is None:
                 continue
-            checked += 1
             need = ram_val + float(S.get("margin") or 0.0)
+            room = S.get("room")
+            if room is not None and need > float(room):
+                continue
+            checked += 1
             if need > rg + 1e-6:
                 blocked_n += 1
                 if not is_est and ram_held(S, rg, need)[0] == "ram_est":
@@ -2371,14 +2374,14 @@ class SchedMixin:
         ext = sum((j.get("use") or {}).get("cores") or 0.0 for j in self.ext.values())   # 旧 gpu_queue.sh 的任务不记账，此刻用的核算 labmon 之外（同 mem_room）
         return cap - (max(o, k["cpu"]) if k.get("cpu") and self.held() else o) - self.other.get("ka_cpu", 0.0) - ext
 
-    def snapshot(self, limits, gpus=None, gp=(), reclaim_ka=False):
+    def snapshot(self, limits, gpus=None, gp=(), reclaim_ka=False, now=None):
         """资源快照：准入核心 place 的输入（字段见 place 的说明），真放行每放一个就重拼一份（前面放行的已进 running），
         推演（forecast、shadow）拿它当起点。gpus 是 query_gpus 给的各卡空闲（停保活之后查的），不给时用 sample 读到的；
         gp 是 gpu_now 给的此刻 GPU 进程（有独占请求时才查）。reclaim_ka=True 仅在真放行（place_tick / gang_recheck）传入：
         将 worker 可控且未 ka_stuck 的保活显存加回对应卡空闲（受物理总显存封顶）并从 gp 中排除，使多卡任务在选卡后再精准停目标卡保活，
         不预先撤掉其余闲卡保活（#889）；write_status 传 False 以保持 room.gpus 与 fit_snapshot 契约不变。
         holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
-        now = _C.time.time()
+        now = _C.time.time() if now is None else now
         m = self.info.get("mem") or {}
         info = {g["uuid"]: g for g in self.info.get("gpus") or []}
         if gpus is None:

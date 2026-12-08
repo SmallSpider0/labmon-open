@@ -1666,6 +1666,15 @@ class RamPeakStabilityTest(UnitBase):
         u_ok = step2(3200, 2.0, stopped=False)   # 净观察 3200 - 1300 = 1900 >= 1800 且距顺延后 peak_t >= 600
         self.assertTrue(self.m.ram_warm(u_ok, t0 + 3200, t0=t0))
 
+        # 次要建议 3 回归：挂起期短步长 dt_sus=0.4s 连续采样时 ram_peak_t 按 0.1s 精度累加，与 sus_s 一致零整秒截断漂移
+        j3 = {"key": "q3", "kind": "queue", "name": "train_s3", "project": "pa", "pid": 101, "t0": t0, "gpus": ["GPU-a"], "use": {}}
+        with mock.patch.dict(self.w.measure.__globals__, {"mem_of": lambda p, pr: int(2.0 * self.m.GIB)}):
+            self.w.measure(j3, [101], pr_stop, [], {}, {}, [j3], t0, gp_ok=True)
+            for k in range(1, 11):
+                self.w.measure(j3, [101], pr_stop, [], {}, {}, [j3], t0 + 0.4 * k, gp_ok=True)
+        self.assertAlmostEqual(j3["use"]["sus_s"], 4.0, places=1)
+        self.assertAlmostEqual(j3["use"]["ram_peak_t"], t0 + 4.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

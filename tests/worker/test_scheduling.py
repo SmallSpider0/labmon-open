@@ -2410,8 +2410,10 @@ class ContendedRamStarveHoldTest(UnitBase):
         self.assertNotIn("starve", pos_b1)
         self.assertIn("假性等内存", pos_b1.get("starve_hold", ""))
 
-        # 证据 2：触发 HINT_GUARD（ram_src="提示值（高于旧历史 4.0 GiB）"）
-        S_plain = self._snap(room=18.0, margin=8.0, limit=48.0, anon=20.0, jobs=[])
+        # 证据 2：触发 HINT_GUARD（ram_src="提示值（高于旧历史 4.0 GiB）"）；room=48 装得下 24+8，当前被历史估在跑任务占掉 30 GiB 剩 18 GiB（真 ram 阻塞，非 nofit_ram）
+        j_hist_bg = {"key": "r_h", "name": "bg_h", "project": "pc", "ram": 30.0, "ram_src": "同名 近 3 次峰值 ×1.1",
+                     "ram_shrunk": None, "hold": False, "use": {"ram": 28.0, "ram_peak": 28.0}}
+        S_plain = self._snap(room=48.0, margin=8.0, limit=48.0, anon=30.0, jobs=[j_hist_bg])
         r_b2 = self._req("qb2", "pb", "b_guard", 5 * 3600, ram=24.0, ram_src="提示值（高于旧历史 4.0 GiB）")
         order.clear()
         out2 = self.m.admit([r_b2, r_a], set(), pol, use, self.NOW,
@@ -2510,6 +2512,17 @@ class ContendedRamStarveHoldTest(UnitBase):
         st2["waiting"][0]["name"] = "b_legit"
         fh2 = self.m.FitHost("t", st2, [], {})
         self.assertIsNotNone(fh2.queue_block(r_a, x_a, now))
+
+        # P1-4：nofit_ram（ram + margin > room）不属于 RAM_CODES，admit（无 code 查 snap）与 FitHost（带 _code="nofit_ram"）双路径均返回 None
+        S_nofit = self._snap(room=30.0, margin=8.0, limit=32.0, anon=2.0, jobs=[])
+        r_nf = self._req("qnf", "pb", "b_nf", 5 * 3600, ram=32.0, ram_src="提示值（高于旧历史 4.0 GiB）")
+        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, S_nofit, contended=True))
+        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, S_nofit, contended=True, code="nofit_ram"))
+        # 多机快照：跳过 nofit_ram 机后，剩余可装下主机全部受 RAM_CODES 挡住仍准确识别
+        S_ram_blk = self._snap(room=64.0, margin=8.0, limit=64.0, anon=20.0, jobs=[{"ram": 40.0, "hold": False}])
+        self.assertIsNotNone(self.m.ram_starve_hold_why(r_nf, [S_nofit, S_ram_blk], contended=True))
+        S_ram_ok = self._snap(room=64.0, margin=8.0, limit=64.0, anon=10.0, jobs=[])
+        self.assertIsNone(self.m.ram_starve_hold_why(r_nf, [S_nofit, S_ram_blk, S_ram_ok], contended=True))
 
     def test_worst_scale_admit_perf_and_lazy_ram_snap(self):
         """J=32 在跑、R=64 排队、M=10 用户最坏规模回归：常规轮次零多余 ram_snap 调用且单轮耗时充裕。"""
