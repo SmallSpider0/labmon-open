@@ -1145,5 +1145,43 @@ class BacklogFairPerfTest(UnitBase):
         # t=20m 时 h_peer 上 z1（[10m, 40m)）正在跑 → 取消 u_lo 防饿死，先排 hi1 (20m) 再排 lo1 (50m)
         self.assertEqual((m3["hi1"], m3["lo1"]), (20.0, 50.0))
 
+    def test_backlog_parallel_window_preserves_unlaunched_row_since(self):
+        # #876 熔断清盘 P2-2 回归（backlog_sched 与 simulate / admit 100% 同口径，旧代码必失败）：
+        # par=2 混合共享清单：cpu_a（ngpu=0, 120m）与 gpu_b（ngpu=1, 30m）均在初始窗口等满 5h，窗口外还有 gpu_c（ngpu=1, 30m）；
+        # h1 单卡被背景任务占到 t=10m，高权重零占用 hi_gpu/hi_gpu2（各 60m）刚等 1m：
+        # - t=0：cpu_a 开跑，不重置 gpu_b 的等待起点；
+        # - t=10m：腾卡时 gpu_b 保留 5h since 且 u_lo 0 卡在跑 → gpu_b 先于 hi_gpu 在 t=10m 开跑（旧代码推到 70m 必败）；
+        # - t=40m：gpu_c 首次滑入窗口建新起点 40m，不误享 5h 防饿死，hi_gpu（40m）与 hi_gpu2（100m）均先于 gpu_c（160m）。
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        lists = [
+            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 5 * 3600, "run": [], "hosts": ["h1"],
+             "jobs": [row("cpu_a", 120, ngpu=0, vram=0.0), row("gpu_b", 30, vram=30.0), row("gpu_c", 30, vram=30.0)]},
+            {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"],
+             "jobs": [row("hi_gpu", 60, vram=30.0), row("hi_gpu2", 60, vram=30.0)]},
+        ]
+        out, _ = self.m.backlog_sched(
+            T, lists, {"h1": view((10, 40), cpu=8.0, cap=8.0)},
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        m = {e["name"]: (e["t0"] - T) / 60 for e in out}
+        self.assertEqual((m["cpu_a"], m["gpu_b"], m["hi_gpu"], m["hi_gpu2"], m["gpu_c"]), (0.0, 10.0, 40.0, 100.0, 160.0))
+
+        # 同时验证 #870 固有死依赖跳格与行级 row_since 兼容：首行 dead_row 跳过占格，cpu_a 与 gpu_b 正常建立行级起点且保留
+        lists_dead = [
+            {"key": "q_lo", "project": "lo", "par": 2, "since": T - 5 * 3600, "run": [], "hosts": ["h1"],
+             "jobs": [row("dead_row", 30, vram=30.0, deps=["failed_pre"]),
+                      row("cpu_a", 120, ngpu=0, vram=0.0), row("gpu_b", 30, vram=30.0)]},
+            {"key": "q_hi", "project": "hi", "par": 1, "since": T - 60, "run": [], "hosts": ["h1"],
+             "jobs": [row("hi_gpu", 60, vram=30.0)]},
+        ]
+        out_d, _ = self.m.backlog_sched(
+            T, lists_dead, {"h1": view((10, 40), cpu=8.0, cap=8.0)},
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            dead={("lo", "failed_pre")},
+        )
+        md = {e["name"]: (e["t0"] - T) / 60 for e in out_d}
+        self.assertEqual((md["cpu_a"], md["gpu_b"], md["hi_gpu"]), (0.0, 10.0, 40.0))
+
+
 
 

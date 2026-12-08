@@ -318,6 +318,20 @@ class AdmitTest(UnitBase):
                      active_runs=[("other_proj", 1.0, self.NOW - 600, self.NOW + 1200)])
         self.assertEqual(order, ["g1", "l1", "g2"])
 
+        # 同轮放行纯 CPU 防饿死行后：抑制同轮第 2 条纯 CPU 行连环插队（让高权重 hi_cpu 先跑），但绝不误剥夺同轮该人 0 卡 GPU 行的防饿死保底
+        order.clear()
+        reqs_mix = [
+            dict(self.rq("lo_cpu1", "lo1", 5 * 3600 + 30, dur=30, charge=0.0), ngpu=0),
+            dict(self.rq("lo_cpu2", "lo1", 5 * 3600 + 20, dur=30, charge=0.0), ngpu=0),
+            dict(self.rq("lo_gpu1", "lo1", 5 * 3600 + 10, dur=30, charge=0.5), ngpu=1),
+            dict(self.rq("lo_gpu2", "lo1", 5 * 3600, dur=30, charge=0.5), ngpu=1),
+            dict(self.rq("hi_cpu", "hi", 90, dur=30, charge=0.0), ngpu=0),
+            dict(self.rq("hi_gpu", "hi", 60, dur=30, charge=0.5), ngpu=1),
+        ]
+        self.m.admit(reqs_mix, set(), pol, use, self.NOW, lambda r: order.append(r["key"]) and None,
+                     cuse=use, contended=True, active_runs=[])
+        self.assertEqual(order[:4], ["lo_cpu1", "lo_gpu1", "hi_cpu", "hi_gpu"])
+
     def test_owner_priority_beats_guest_starving(self):
         # #876 + #481：个人共享独立机上，机主非抢占优先位（not_owner）严格先于访客防饿死，防访客借 STARVE_S 反超机主或用屏障挡机主；
         # 机主无排队时，访客之间的真饿死保底照常生效。

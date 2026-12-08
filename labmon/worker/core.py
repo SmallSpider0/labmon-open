@@ -662,13 +662,26 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 return "这条清单的登记刚搬到别的主机或被移除，这次不放", False
             att = None
             if q.get("shared"):                      # 共享清单（#581）：清单锁内认领这一行（全池 par 核对、attempt 加一、写启动中的一行）
+                raced_gpu = []
                 try:
-                    att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time())
+                    att, why, raced = _Q.claim_try(q, job["name"], self.host, _C.time.time(), raced_gpu=raced_gpu)
                 except OSError as e:
                     return "清单锁不上或状态读不了（%s），这次不放" % e, False
-                if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件（#798）
+                if raced:                            # 多机并发认领撞车：静默跳过继续看下一行，不写 waiting 或发瞬态事件（#798/#876）
                     self.excl_hold.pop(job["key"], None)
-                    return _S.SKIP
+                    sc = (getattr(self, "_tick_pol", None) or {}).get("pool_hosts")
+                    sc_set = None if sc is None else set(sc)
+                    gone = getattr(self, "gone", None) or ()
+                    has_active_gpu = False
+                    for cname, cwho, ct0 in raced_gpu:
+                        if cwho and cwho in gone:
+                            continue
+                        if sc_set is not None and cwho and cwho not in sc_set:
+                            continue
+                        has_active_gpu = True
+                        if cwho and cwho != self.host and q.get("project"):
+                            self.shared_claims_active.append((q["project"], cwho, ct0, cname))
+                    return _S.SKIP_ACTIVE if has_active_gpu else _S.SKIP
                 if why:
                     return why, False
             else:
@@ -2045,6 +2058,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
             return self.place(r, S)
 
+        self._tick_pol = pol
         self._tick_ka_buf = (gpus, apps)
         try:
             admit_out = _S.admit(admit_reqs, focus, pol, use, now,
@@ -2314,13 +2328,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rmap = _Q.first_rows(rows)
             for c in others:
                 cname, _cpid, ct0, cwho = c[:4]
-                if _C.is_hold(cname):
+                if not _Q.claim_is_gpu(cname, rmap):
                     continue
-                cmd = rmap.get(cname)
-                if cmd is not None:
-                    ch = _Q.hints(cmd)
-                    if ch["ngpu"] <= 0 and ch["excl"] != "host":
-                        continue
                 self.shared_claims_active.append((q["project"], cwho, ct0, cname))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行

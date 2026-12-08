@@ -167,7 +167,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     out, freed, last, blocked, dead_blocked = [], [], {}, {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
     stuck_res = {}          # 队列 key → 最后一次是不是卡在资源上（等时长不明的任务腾资源时据此解释）
-    put, since = {q["key"]: set() for q in queues}, {q["key"]: q["since"] for q in queues}   # 各队列已排上的行（下标）、开始等的时刻
+    put = {q["key"]: set() for q in queues}                 # 各队列已排上的行（下标）
+    row_since = {q["key"]: {} for q in queues}              # 各队列已进入等待窗口各行独立的等待起点（下标 → 时刻，同真放行 run_key 逐行保留，#876）
+    init_done = [False]
     dead_idx = {q["key"]: {i for i, x in enumerate(q["jobs"]) if (q.get("par") or 1) > 1 and (q["project"], x["name"]) in dset} for q in queues}
     rows = [(y["project"], y["cards"], y["t0"], y["t1"]) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的）：算项目层全量用量
     sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
@@ -239,8 +241,6 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         out.append(e)
         ends_at.append(e["t1"])
         put[r["lane"]].add(r["_i"])
-        if not r["hold"] and r["lane"] in since:
-            since[r["lane"]] = max(since[r["lane"]], t)
         if push_box[0] is not None and e["t1"] is not None:
             push_box[0](e["t1"])
 
@@ -281,10 +281,6 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         done = [y for y in S["jobs"] if y["t1"] is not None and y["t1"] <= cur_t]
         S["jobs"] = [y for y in S["jobs"] if not (y["t1"] is not None and y["t1"] <= cur_t)]
         freed = [[y["project"], y["name"]] for y in done if not y["hold"]]
-        for y in done:
-            lk = y.get("lane") or y["key"]
-            if lk in since:
-                since[lk] = cur_t
 
     first_tick = [True]
 
@@ -338,20 +334,31 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
                 if win:
                     blocked.pop(k, None)
+                base_rs = q.get("row_since")
                 for i in win:
-                    r = dict(q["jobs"][i], key=_Q.run_key(q, q["jobs"][i]["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=since[k], allowed=q["allowed"],
+                    r_job = q["jobs"][i]
+                    rs = row_since[k].get(i)
+                    if rs is None:
+                        if not init_done[0]:
+                            rs = base_rs.get(r_job["name"], t) if isinstance(base_rs, dict) else q["since"]
+                        else:
+                            rs = t
+                        row_since[k][i] = rs
+                    r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=q["allowed"],
                              par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
                              **({"cap_new": True} if q.get("cap_new") else {}))
                     r["charge"] = _S.charge_hours(r["cards"], r["dur"])
-                    d = _DP.dep_end(_DP.dep_keys(r), since[k], ends, dead) if _DP.dep_keys(r) else None
+                    d = _DP.dep_end(_DP.dep_keys(r), rs, ends, dead) if _DP.dep_keys(r) else None
                     if _DP.dep_keys(r) and d is None:     # 依赖满足不了或不知道何时满足：它占着窗口的这一格（串行清单就是停在它这里）
                         blocked.setdefault(k, r)
                     elif d is not None and d > t:     # 依赖还没满足：不参加这一轮，到时再看
+                        row_since[k][i] = max(rs, d)
                         push(d)
                     else:
-                        if d is not None:             # 等依赖的时间不算排队（同真放行：依赖满足后才开始等，不覆盖已满足依赖的原起点）
-                            since[k] = r["since"] = max(r["since"], d)
+                        if d is not None:             # 等依赖的时间不算排队（同真放行：仅更新本行起点，不覆盖同窗口其他行）
+                            row_since[k][i] = r["since"] = max(rs, d)
                         reqs.append(r)
+            init_done[0] = True
             sim_active = list(S["jobs"]) + pruns
             if sruns:
                 for x in sruns:
@@ -810,12 +817,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         dead_i = {i for i, x in enumerate(L["jobs"]) if par_l > 1 and (L["project"], x["name"]) in dset}
         st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
                    "dead_i": dead_i, "dead_blocked": None,
-                   "since": L["since"], "blocked": None, "gang": None, "never": None, "why": None,
+                   "since": L["since"], "row_since": {}, "blocked": None, "gang": None, "never": None, "why": None,
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
     active_sim = []
     active_sim_gpu = []     # 额外记录 vram=0 但占卡的非占位 GPU 行 (project, t0, t1)，供防饿死零在跑判定零遗漏（#876）
     first_tick = [True]
+    init_done = [False]
     prev_t = [now]
     prev_contended = [False]
 
@@ -872,9 +880,17 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 s["dead_blocked"] = first_dead
             if win:
                 s["blocked"] = s["gang"] = None
+            base_rs = L.get("row_since")
             for i in win:
                 r, dk = L["jobs"][i], s["dk"][i]
-                d = _DP.dep_end(dk, s["since"], ends, dead) if dk else None
+                rs = s["row_since"].get(i)
+                if rs is None:
+                    if not init_done[0]:
+                        rs = base_rs.get(r["name"], t) if isinstance(base_rs, dict) else s["since"]
+                    else:
+                        rs = t
+                    s["row_since"][i] = rs
+                d = _DP.dep_end(dk, rs, ends, dead) if dk else None
                 if dk and d is None:              # 依赖满足不了或不知道何时满足：占着窗口的这一格
                     s["blocked"] = i if s["blocked"] is None else s["blocked"]
                     continue
@@ -882,11 +898,14 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     s["gang"] = i if s["gang"] is None else s["gang"]
                     continue
                 if d is not None and d > t:
+                    s["row_since"][i] = max(rs, d)
                     push(d)
                     continue
-                eff_since = max(s["since"], d) if d is not None else s["since"]
+                eff_since = max(rs, d) if d is not None else rs
+                s["row_since"][i] = eff_since
                 cands.append({"s": s, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
                               "hold": r["hold"], "ngpu": r["ngpu"], "excl": r["excl"], "since": eff_since, "lkey": L["key"]})
+        init_done[0] = True
         return cands
 
     def tick(t, push):
@@ -924,9 +943,6 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 else:
                     keep_peer.append(row)
             active_peer[:] = keep_peer
-            for s in st:
-                if any(x[2] is not None and pt < x[2] <= t for x in s["run"]):
-                    s["since"] = max(s["since"], t)
             prev_t[0] = t
 
         cands = collect_cands(t, push)
@@ -959,6 +975,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         tried = set()
         tot = None
         act_owners = _S.starve_active_owners(pol, cur_starve_runs(t), now=t)
+        act_cpu_owners = set()
         ckeys = None
         while True:
             avail = [c for c in cands if (c["lkey"], c["i"]) not in tried]
@@ -967,7 +984,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if tot is None or ckeys is None:
                 if tot is None:
                     tot = _P.person_use(pol, cu if cu is not None else u)
-                ckeys = {(c["lkey"], c["i"]): _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv) for c in avail}
+                ckeys = {(c["lkey"], c["i"]): _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv, act_cpu_owners) for c in avail}
             best = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
@@ -990,13 +1007,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 s["never"] = r
             s["run"].append([L["project"], r["name"], t1])
             s["left"].remove(i)
-            if not r["hold"]:
-                s["since"] = max(s["since"], t)
             is_gpu_row = (not r["hold"]) and (cards_on > 0 or r.get("ngpu", 0) > 0 or r.get("excl") == "host")
-            if is_gpu_row or best_starve:
-                ok = _S.starve_owner(pol, L["project"])
-                if ok is not None:
+            ok = _S.starve_owner(pol, L["project"])
+            if ok is not None:
+                if is_gpu_row:
                     act_owners.add(ok)
+                elif best_starve:
+                    act_cpu_owners.add(ok)
             if is_gpu_row and L["project"] and cards_on <= 0 and (t1 is None or t1 > t):
                 active_sim_gpu.append((L["project"], t, t1))
             if not r["hold"] and L["project"] and cards_on > 0:
@@ -1372,9 +1389,12 @@ class ForecastMixin:
                             card_n[u] = card_n.get(u, 0) + 1
                 card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
         qs, info, guest_stuck_lanes = [], {}, {}
-        heads, lanes = {}, {}                     # 各车道等着的行里开始等得最早的（并行清单窗口里有几行，#147）、在跑的行
+        heads, row_since_by, lanes = {}, {}, {}   # 各车道最早等待、行级等待起点（par>1 逐行保留，同 run_key，#876）、在跑的行
         for r in sorted(wait, key=lambda r: -r["since"]):
-            heads[_C.lane_key(r)] = r
+            lk = _C.lane_key(r)
+            heads[lk] = r
+            if not r.get("held") and not r.get("dep"):
+                row_since_by.setdefault(lk, {})[r["name"]] = r["since"]
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
         shq, shl = {}, {}                         # 共享清单（#581）：各条的 take、next、fc、more；还没认领的行（不进本机 simulate，backlog_sched 推）
@@ -1430,6 +1450,7 @@ class ForecastMixin:
                   **({"wpar": wpar} if wpar is not None else {}),
                   **({"gpar_until": gpar_until} if gpar_until is not None else {}),
                   **({"par_lvl": par_lvl} if par_lvl else {}),
+                  **({"row_since": row_since_by[k]} if k in row_since_by else {}),
                   "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue", **({"shared": q["shared"]} if q.get("shared") else {})}
             if k in shq:                          # 共享清单：在跑的认领行在快照里照常推，还没认领的行另由积压推演机推（backlog_sched）

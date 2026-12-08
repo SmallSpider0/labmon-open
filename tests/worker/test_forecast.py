@@ -305,6 +305,39 @@ class SimulateTest(unittest.TestCase):
         )
         self.assertEqual((out2["lo1"][0], out2["hi1"][0]), (20.0, 50.0))
 
+    def test_parallel_window_preserves_unlaunched_row_since_across_cpu_launch(self):
+        # #876 熔断清盘 P2-2 回归（旧代码必失败）：
+        # par=2 的 CPU+GPU 混合清单，两行 cpu_a（ngpu=0, 120m）与 gpu_b（ngpu=1, 30m）初始均等满 5h，另有一行窗口外 gpu_c（ngpu=1, 30m）；
+        # 单卡被他人背景任务占到 t=10m，高权重零占用 hi_gpu（60m）刚等 1 分钟：
+        # - t=0：cpu_a 开跑，gpu_b 留在窗口必须保留原始 5h since（绝不能因 cpu_a 开跑被重置）；
+        # - t=10m：背景任务腾卡时 u_lo 仍 0 卡在跑且 gpu_b 等满 5h10m → 必须先排 gpu_b（10m），再排 hi_gpu（40m）；
+        # - t=40m：gpu_b 结束、gpu_c 首次滑入窗口应从 t=40m 建新起点，绝不误享 5h 防饿死，hi_gpu（40m）与后续 hi_gpu2（100m）均先于 gpu_c！
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        cpu_a = dict(self.job("cpu_a", 0.0, 120), ngpu=0, cards=0.0)
+        gpu_b = self.job("gpu_b", 30.0, 30)
+        gpu_c = self.job("gpu_c", 30.0, 30)
+        out, _ = self.run_(
+            [(0, "A", 40000.0)], [self.ran("other", "bg", 10, 30000.0)],
+            [dict(self.q("lo", [cpu_a, gpu_b, gpu_c], since=5 * 3600), par=2),
+             self.q("hi", [self.job("hi_gpu", 30.0, 60), self.job("hi_gpu2", 30.0, 60)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual(out["cpu_a"][0], 0.0)
+        self.assertEqual(out["gpu_b"][0], 10.0)
+        self.assertEqual(out["hi_gpu"][0], 40.0)
+        self.assertEqual(out["hi_gpu2"][0], 100.0)
+        self.assertEqual(out["gpu_c"][0], 160.0)
+
+        # 行级 row_since 透传验证：par=2 初始窗口中第 0 行等满 5h、第 1 行仅等 1m，互不串扰
+        out_rs, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [dict(self.q("lo", [self.job("old_r", 30.0, 30), self.job("new_r", 30.0, 30)], since=5 * 3600),
+                  par=2, row_since={"old_r": self.now - 5 * 3600, "new_r": self.now - 60}),
+             self.q("hi", [self.job("hi1", 30.0, 30)], since=120)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        self.assertEqual((out_rs["old_r"][0], out_rs["hi1"][0], out_rs["new_r"][0]), (0.0, 30.0, 60.0))
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排

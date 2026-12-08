@@ -833,23 +833,113 @@ class PoolSingleHoldTest(unittest.TestCase):
             if r["project"] == "p_low":
                 self.assertNotIn("starve", pos)
 
-        # 3. 毫秒级同刻并发撞车（SKIP）：h1 刚抢先领走 low_1，h2 在进入 admit 前还未看到 current，导致 h2 认领 low_1 撞车返回 SKIP
-        #    admit 必须立刻将 u_low 记入活跃主体，使 h2 随后放行高权重 hi_new 而不是继续按防饿死连抢 low_2！
+        # 3. 毫秒级同刻并发撞车区分 SKIP_ACTIVE vs SKIP（#876 复审 P2-1）：
+        #    - SKIP_ACTIVE（锁内确认别机领走且活跃运行非占位 GPU 任务）必须立即将 u_low 记入活跃主体，让高权重 hi_1 优先放行；
+        #    - SKIP（如行已删除/已标完/纯 CPU 跳过，无活跃 GPU 认领）绝不误扣防饿死名额，u_low 的 low_2 照常优先于 hi_1。
         r_low1 = {"key": "k1", "kind": "queue", "project": "p_low", "name": "low_1", "since": now - 5 * 3600, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
         r_low2 = {"key": "k2", "kind": "queue", "project": "p_low", "name": "low_2", "since": now - 5 * 3600, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
         r_hi = {"key": "kh", "kind": "queue", "project": "p_hi", "name": "hi_1", "since": now - 60, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
-        picked = []
+        picked_active = []
+        self.m.admit(
+            [r_low1, r_low2, r_hi], set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now,
+            lambda r: self.m.SKIP_ACTIVE if r["name"] == "low_1" else (picked_active.append(r["name"]) and None),
+            cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=[],
+        )
+        self.assertEqual(picked_active, ["hi_1", "low_2"])
 
-        def _place_race(r):
-            if r["name"] == "low_1":
-                return self.m.SKIP
-            picked.append(r["name"])
-            return None
-
-        self.m.admit([r_low1, r_low2, r_hi], set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now, _place_race,
-                     cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=[])
-        self.assertEqual(picked, ["hi_1", "low_2"])
+        picked_skip = []
+        self.m.admit(
+            [r_low1, r_low2, r_hi], set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now,
+            lambda r: self.m.SKIP if r["name"] == "low_1" else (picked_skip.append(r["name"]) and None),
+            cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=[],
+        )
+        self.assertEqual(picked_skip, ["low_2", "hi_1"])
         self.assertTrue(os.path.exists(os.path.join(q_low["state"], "current")))
+
+    def test_skip_deleted_and_done_rows_never_consume_starve_quota(self):
+        # #876 熔断清盘 P2-1 端到端回归（真实 queue.claim_try + Worker.start，旧代码必失败）：
+        # 全池 0 卡在跑，低权重高欠账用户 u_low 有两条等满 5h 的共享清单 q_a、q_b，高权重零占用 u_high 新排队 q_hi：
+        # 1) q_a 的行在收集请求后被从清单删除 → 真实 start() 返回 SKIP（非 SKIP_ACTIVE），不误扣 u_low 防饿死名额，q_b 压过 q_hi 优先放行；
+        # 2) q_a 的行在收集请求后刚标 .done → 真实 start() 返回 SKIP，同样不误扣名额，q_b 压过 q_hi 优先放行；
+        # 3) q_a 的纯 CPU 行刚被同池 h1 领走 → 真实 start() 返回 SKIP（无活跃 GPU 认领），不误扣 GPU 防饿死名额，q_b 照常压过 q_hi；
+        # 4) q_a 的非占位 GPU 行刚被同池 h1 领走仍在 current 中 → 真实 start() 返回 SKIP_ACTIVE 并写入 shared_claims_active，
+        #    立即扣掉 u_low 防饿死名额，高权重 q_hi 优先放行！
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_low1": "u_low", "p_low2": "u_low", "p_hi": "u_high"}
+        w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
+        pol2["pw"] = {"u_high": 4.0, "u_low": 1.0}
+        (Path(w2.p.dir) / "sched.json").write_text(json.dumps(pol2), encoding="utf-8")
+        w2._tick_pol = pol2
+
+        def run_case(tag, q_a_lines, mutate_after_collect, expect_first):
+            q_a = self._add_shared_queue(f"qa_{tag}", "p_low1", q_a_lines)
+            q_b = self._add_shared_queue(f"qb_{tag}", "p_low2", [f"keep_{tag}|sleep 10   # gpus=1 vram=50 est_min=30"])
+            q_h = self._add_shared_queue(f"qh_{tag}", "p_hi", [f"hi_{tag}|sleep 10   # gpus=1 vram=50 est_min=30"])
+            qs = [q_a, q_b, q_h]
+            w2.running.clear()
+            w2.shared_claims_active = []
+            w2.queue_durs(qs)
+            _, reqs = w2.requests(qs, False, pol=pol2)
+            limits = {"tags": {}}
+            for r in reqs:
+                w2.prep(r, now, limits)
+                if r["project"] == "p_low1":
+                    r["since"] = now - 5 * 3600 - 120   # 让 q_a 先于 q_b 被 admit 评估
+                elif r["project"] == "p_low2":
+                    r["since"] = now - 5 * 3600
+                else:
+                    r["since"] = now - 60
+            # 在收集请求后、进入 admit 前注入共享目录并发变更
+            mutate_after_collect(q_a)
+
+            launched = []
+            gpus = [(0, "GPU-h2-0", 81920.0)]
+            S_box = [w2.snapshot(limits, gpus, [])]
+
+            def _place_real_start(r):
+                S = S_box[0]
+                if r["q"] is q_a:
+                    # 走真实 Worker.start() → 真实 queue.claim_try() 分支，不真起子进程（raced 必在 popen 前返回）
+                    res = w2.start(r["q"], r, [])
+                    return res
+                return w2.place(r, S, launch=lambda rr, cs: (
+                    launched.append(rr["name"]),
+                    S["jobs"].append(self.m.acct_job(w2.as_job(rr), cs, now, None, S["cpu_cap"], 1)),
+                ) and None)
+
+            self.m.admit(
+                reqs, set(), pol2, {"p_low1": 20.0, "p_low2": 20.0, "p_hi": 0.0}, now,
+                _place_real_start, lambda r: None,
+                cuse={"p_low1": 20.0, "p_low2": 20.0, "p_hi": 0.0}, contended=True, active_runs=[],
+            )
+            self.assertEqual(launched, [expect_first], tag)
+
+        # 1) 行已从清单删除 → SKIP 不消耗防饿死名额，keep_del 优先于 hi_del
+        run_case(
+            "del", ["gone_del|sleep 10   # gpus=1 vram=50 est_min=30"],
+            lambda q_a: Path(q_a["jobs_path"]).write_text("# empty\n", encoding="utf-8"),
+            "keep_del",
+        )
+        # 2) 行刚标完 .done → SKIP 不消耗防饿死名额，keep_done 优先于 hi_done
+        run_case(
+            "done", ["done_row|sleep 10   # gpus=1 vram=50 est_min=30"],
+            lambda q_a: (Path(q_a["state"]) / "done_row.done").write_text("", encoding="utf-8"),
+            "keep_done",
+        )
+        # 3) 同池 h1 刚领走的是纯 CPU 行 → SKIP 不消耗 GPU 防饿死名额，keep_cpu 优先于 hi_cpu
+        run_case(
+            "cpu", ["cpu_row|sleep 10   # gpus=0 cpus=2 est_min=30"],
+            lambda q_a: self.m.claim_try(q_a, "cpu_row", "h1", now),
+            "keep_cpu",
+        )
+        # 4) 同池 h1 刚领走的是非占位 GPU 行 → SKIP_ACTIVE 消耗防饿死名额并写入 shared_claims_active，hi_gpu 优先！
+        run_case(
+            "gpu", ["gpu_row|sleep 10   # gpus=1 vram=50 est_min=30"],
+            lambda q_a: self.m.claim_try(q_a, "gpu_row", "h1", now),
+            "hi_gpu",
+        )
+        self.assertTrue(any(x[0] == "p_low1" and x[1] == "h1" and x[3] == "gpu_row" for x in w2.shared_claims_active))
 
     def test_starve_scenario_c_non_holder_preempts_when_fits_and_releases_holder(self):
         # #876 场景 C（多机共有池，旧代码必失败）：

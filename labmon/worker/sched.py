@@ -596,7 +596,8 @@ WHY = {
     "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(held)s%(ka)s%(owner)s%(note)s"),
 }
 
-SKIP = object()    # 共享清单多机并发认领撞车时的静默跳过哨兵（admit 不充电、不写入 waiting、不设屏障，直接继续看下一行，#798）
+SKIP = object()         # 共享清单多机并发跳过哨兵（行已删/刚标完/无同口径活跃 GPU 认领）：静默跳过，不充电、不写入 waiting、不消耗防饿死名额（#798/#876）
+SKIP_ACTIVE = object()  # 共享清单多机并发撞车且锁内确认存在同口径活跃非占位 GPU 认领时的静默跳过哨兵：同步将该主体加入活跃集合，防同轮连抢（#876）
 
 
 def why_text(code, brief, **kw):
@@ -1107,14 +1108,15 @@ def starve_active_owners(pol, runs=(), now=None):
     return out
 
 
-def is_starving(r, now, pol, active_owners=None, sv=None):
+def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None):
     """防饿死提权资格唯一判定（#586、#876）：
     admit、forecast.simulate、forecast.backlog_sched、FitHost.queue_block 共用，全仓禁止另写平行 starving 表达式。
     全部满足才返回 True：
     1. 非占位任务；
     2. 排队已等满防饿死门槛：now - r["since"] >= starve_s(pol)；
     3. 真饿死前提：所属主体 starve_owner(pol, r["project"]) 当前全池无在跑非占位 GPU 任务（不在 active_owners 中）；
-       放行第 1 条后该主体立即并入 active_owners，同主体其余已满 4 小时的并行/多清单请求立即失去提权、退回 fair_key；
+       放行第 1 条非占位 GPU 任务或确认同口径活跃 GPU 认领（SKIP_ACTIVE）后该主体立即并入 active_owners，同主体其余已满 4 小时请求立即退回 fair_key；
+       本轮仅靠防饿死放行了纯 CPU 任务的主体仅记入 active_cpu_owners（抑制同轮后续纯 CPU 连环插队，绝不误剥夺同轮该人 0 卡 GPU 任务的防饿死保底）；
     4. 解耦 no_hold：不因 r.get("no_hold") 屏蔽排序提权——非 holder 机此刻直接放得下照常抢跑，放不下仍不建屏障不留卡。"""
     if _is_hold_req(r):
         return False
@@ -1124,14 +1126,16 @@ def is_starving(r, now, pol, active_owners=None, sv=None):
     thr = starve_s(pol) if sv is None else sv
     if now - since < thr:
         return False
-    if active_owners:
-        ok = starve_owner(pol, r.get("project"))
-        if ok is not None and ok in active_owners:
+    ok = starve_owner(pol, r.get("project")) if (active_owners or active_cpu_owners) else None
+    if ok is not None:
+        if active_owners and ok in active_owners:
+            return False
+        if active_cpu_owners and (not _is_gpu_req(r)) and ok in active_cpu_owners:
             return False
     return True
 
 
-def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None):
+def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None):
     """准入排序键唯一实现（admit、forecast.simulate、forecast.backlog_sched 共用，#876）：
     返回 (sort_key, fair_k, starved)：
     - sort_key = (not_owner, not starved, fair_k[1:])：
@@ -1139,7 +1143,7 @@ def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None):
       2. 真饿死零在跑单条保底位（not starved）；
       3. 按人竞争期公平份额 → 同人内 focus → 项目全量用量 ÷ 权重 → 先来先跑（fair_k[1:]）。"""
     fk = fair_key(r, focus, pol, use, tot)
-    st = is_starving(r, now, pol, active_owners=active_owners, sv=sv)
+    st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners)
     return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
 
 
@@ -1172,14 +1176,15 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     has_owner_prio = bool(pol.get("owner_projects"))
     sv = starve_s(pol)
     act_owners = starve_active_owners(pol, active_runs, now=now)
-    k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下）时重算（#598/#876），不每挑一个全算一遍
+    act_cpu_owners = set()
+    k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下、SKIP_ACTIVE）时重算（#598/#876），不每挑一个全算一遍
     kmeta = None
     while left:
         if k0s is None:
             tot = person_use(pol, cuse_map)
             k0s, kmeta = [], []
             for x in left:
-                sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv)
+                sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv, act_cpu_owners)
                 k0s.append(sk)
                 kmeta.append((fk, st))
         i = min(range(len(left)), key=k0s.__getitem__)
@@ -1210,9 +1215,9 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
         if before is not None:
             before(r, left)
         res = place(r)
-        if res is SKIP:
-            # 共享清单多机并发撞车：确认别的主机刚把该行领走开跑，若为非占位 GPU 任务同步更新活跃主体，防同轮继续按防饿死连抢（#876）
-            if _is_gpu_req(r):
+        if res is SKIP or res is SKIP_ACTIVE:
+            # 仅在锁内确认存在同口径活跃非占位 GPU 认领（SKIP_ACTIVE）时更新活跃主体；行已删/刚标完/无 GPU 认领（SKIP）绝不误扣防饿死名额（#876）
+            if res is SKIP_ACTIVE:
                 ok = starve_owner(pol, r.get("project"))
                 if ok is not None and ok not in act_owners:
                     act_owners.add(ok)
@@ -1223,10 +1228,12 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             use[r["project"]] = use.get(r["project"], 0.0) + ch
             if charge_c:
                 cuse_map[r["project"]] = cuse_map.get(r["project"], 0.0) + ch
-            if _is_gpu_req(r) or r_starve:
-                ok = starve_owner(pol, r.get("project"))
-                if ok is not None:
+            ok = starve_owner(pol, r.get("project"))
+            if ok is not None:
+                if _is_gpu_req(r):
                     act_owners.add(ok)
+                elif r_starve:
+                    act_cpu_owners.add(ok)
             k0s = None
         if res is None:
             continue
