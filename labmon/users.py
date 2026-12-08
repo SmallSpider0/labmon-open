@@ -1975,12 +1975,19 @@ def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None
 
 
 def _clean_waiting_row(w: dict, own: set, *, vis_hosts: set[str] | frozenset[str] | None = None) -> dict:
-    """本人项目等待/排队条目清洗：补齐 state 与 gpu_n，脱敏他人屏障 pos.behind，裁剪不可见 est_host（不原地改原对象）。"""
+    """本人项目等待/排队条目清洗：补齐 state 与 gpu_n，脱敏他人屏障 pos.behind，裁剪不可见 est_host 与 pos.hold_host（不原地改原对象）。"""
     out = _enrich_waiting_row(w)
     pos = out.get("pos")
-    if isinstance(pos, dict) and isinstance(pos.get("behind"), (list, tuple)) and pos["behind"]:
-        if pos["behind"][0] not in own:
-            out["pos"] = {**pos, "behind": [None, "他人任务"]}
+    if isinstance(pos, dict):
+        new_pos = None
+        if isinstance(pos.get("behind"), (list, tuple)) and pos["behind"]:
+            if pos["behind"][0] not in own:
+                new_pos = {**pos, "behind": [None, "他人任务"]}
+        if vis_hosts is not None and pos.get("hold_host") and str(pos["hold_host"]) not in vis_hosts:
+            new_pos = {**(new_pos or pos)}
+            new_pos.pop("hold_host", None)
+        if new_pos is not None:
+            out["pos"] = new_pos
     if vis_hosts is not None and out.get("est_host") and str(out["est_host"]) not in vis_hosts:
         out["est_host"] = None
     return out

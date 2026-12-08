@@ -614,7 +614,9 @@ class Hosts:
         d = self.home / "hosts" / host
         d.mkdir(parents=True, exist_ok=True)
         f = d / "status.json"
-        f.write_text(json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
+        tmp = d / f"status.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
+        os.replace(tmp, f)
         if stopped:
             (d / "stopped").write_text("")
         else:
@@ -622,6 +624,8 @@ class Hosts:
         if reread:
             for w in self.ws.values():
                 w.peer_t = 0
+                if isinstance(getattr(w, "peer_fcache", None), dict):
+                    w.peer_fcache.clear()
         return f
 
     def usage(self, host: str, rows: list) -> None:

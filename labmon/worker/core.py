@@ -50,6 +50,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ext = {}         # 旧 gpu_queue.sh 正在跑的任务（只统计用量，不管）
         self.excl_hold = {}   # 请求 key → {cards: 为等腾空的独占任务留着的卡（UUID 列表；整机独占为 ["*"]），until: 预计腾空的时刻（hold_until）}
         self.pool_holds = []  # 本机当前承接预约排空（excl_hold 或 barrier）的共享任务规范键 [[list_pk, name], ...]（#798）
+        self.shared_claims_active = []  # 本轮从共享清单 current 实时读到的别处认领在跑非占位 GPU 行 [(project, host, t0)]（#876）
         self.wsince = {}      # 请求 key → (在等的任务, 开始等的时刻, 上一轮是不是被临时指令挡着)
         self.prev_since = {}  # 重启接管时上一个 worker 状态里清单行开始等的时刻 {(root, 清单, 任务): 时刻}（load_prev；prep 第一次见时沿用，#586）
         self.info, self.gprocs, self.gp, self.cpu_prev = {}, [], [], None   # gp：这一轮 sample 认过归属的 GPU 进程（带任务引用）
@@ -2049,7 +2050,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             admit_out = _S.admit(admit_reqs, focus, pol, use, now,
                                  place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
-                                 cuse=cuse, contended=contended)
+                                 cuse=cuse, contended=contended,
+                                 active_runs=self.active_gpu_runs(now, pol))
             pool_holds = []
             seen_ph = set()
             for r, why, pos in admit_out:
@@ -2159,6 +2161,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         别的主机放行的（run_elsewhere）不动、进等待表，其余接管（adopt：第一轮是上一个 worker 留下的；之后是那台被看板标成已归还以后留下的）。返回 (等待表, 请求)。"""
         waiting, reqs = [], []
         self._par_ctx = {}
+        self.shared_claims_active = []
         now = _C.time.time()
         self.peers(now, every=self.peer_every(pol))  # 第一轮也要知道看板说哪些主机已归还（gone）；池内按 15s 刷新
         elsewhere = {}
@@ -2307,6 +2310,18 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 others.append(c)
             else:
                 self.adopt(q, c)
+        if others and q.get("project"):
+            rmap = _Q.first_rows(rows)
+            for c in others:
+                cname, _cpid, ct0, cwho = c[:4]
+                if _C.is_hold(cname):
+                    continue
+                cmd = rmap.get(cname)
+                if cmd is not None:
+                    ch = _Q.hints(cmd)
+                    if ch["ngpu"] <= 0 and ch["excl"] != "host":
+                        continue
+                self.shared_claims_active.append((q["project"], cwho, ct0))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
             return None, []

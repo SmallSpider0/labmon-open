@@ -201,7 +201,11 @@ class FitHost:
                 continue
             u = pos.get("until")
             reqs.append({"kind": wt.get("kind") or "queue", "key": ("wait", i), "project": wt.get("project"), "name": wt["name"],
-                         "since": float(since), "dur": None, "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
+                         "since": float(since), "dur": None,
+                         "ngpu": wt["gpu_n"] if wt.get("gpu_n") is not None else (0 if _C.is_hold(wt["name"]) else 1),
+                         "excl": wt.get("excl"),
+                         **({"no_hold": pos["hold_host"]} if pos.get("hold_host") else {}),
+                         "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
         w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json 与同盘同行状态，不动 self.w
         w.host, w.p, w.info = self.host, _C.Paths(self.host), self.w.info
@@ -213,12 +217,18 @@ class FitHost:
         use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
         cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
         contended = sh.get("contended") if "contended" in sh else None
+        w.peers(t, every=0)
+        sc = pol.get("pool_hosts")
+        sc_set = None if sc is None else set(sc)
+        peer_runs = w.peer if sc_set is None else [row for h, rows in w.peer_by.items() if h in sc_set for row in rows]
+        all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
+        active_runs = list(all_runs) + list(self.st.get("running") or ())
+        for h, pst in (w.peer_st or {}).items():
+            if sc_set is not None and h not in sc_set:
+                continue
+            active_runs.extend(pst.get("running") or ())
         if cuse is not None:
             # 加入新请求 me 后用唯一 contended_from 重算竞争态：若因此从独用跃迁为竞争，经唯一 usage_cuse 补记同口径在跑任务的未来段（#797）
-            w.peers(t, every=0)
-            sc = pol.get("pool_hosts")
-            peer_runs = w.peer if sc is None else [row for h, rows in w.peer_by.items() if h in sc for row in rows]
-            all_runs = [row for row in (sh.get("run") or ()) if isinstance(row, (list, tuple)) and len(row) >= 4] + peer_runs
             wait_projs = (set(sh["wait"]) if isinstance(sh.get("wait"), list)
                           else _S.wait_gpu_projs(wt for wt in (self.st.get("waiting") or ()) if isinstance(wt, dict) and isinstance(wt.get("pos"), dict)))
             wait_projs |= w.peer_wait_projs(pol) | _S.wait_gpu_projs([me])
@@ -232,19 +242,20 @@ class FitHost:
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
-                       cuse=cuse, contended=contended)
+                       cuse=cuse, contended=contended, active_runs=active_runs)
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None
         bp, bn = (hit[1].get("behind") or [None, None])[:2]
-        b = next((q for q in reqs if q["_bar"] and q["project"] == bp and q["name"] == bn), None)
-        if b is None:
+        b_item = next(((q, pos) for q, _, pos in out if q is not me and q["_bar"] and q["project"] == bp and q["name"] == bn), None)
+        if b_item is None:
             return hit[0]
+        b, b_pos = b_item
         sv = _S.starve_s(pol)
         return "这台%s已等 %d 分钟（%s），%s → 排在它后面，此刻不放" % (
             " %s 的 %s " % (bp, bn) if bp == x["project"] else "他项任务",
             (t - b["since"]) / 60,
-            "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if t - b["since"] >= sv else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
+            "等了 %d 分钟以上的排到最前、谁都不再越过它" % (sv / 60) if b_pos.get("starve") else "等了 %d 分钟以上的不再被越过" % (pol["cap"] / 60),
             "它预计 %s 能放行，这一行%s跑不完" % (_C.now_str(b["_until"])[5:16], "预计 %d 分钟、那之前" % x["dur"] if x["dur"] is not None else "不知道要跑多久、算作那之前")
             if b["_until"] else "它何时能放行推不出，后面的一律让位")
 

@@ -252,6 +252,33 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(out["g1"][:2], (20.0, 50.0))
         self.assertEqual(out["lo1"][0], 50.0)
 
+    def test_simulate_starve_zero_running_and_single_quota(self):
+        # #876 场景 A + 场景 B（simulate 推演与真放行同口径，旧代码必失败）：
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"lo": "u_lo", "hi": "u_hi"}, "pw": {"u_hi": 4.0, "u_lo": 1.0}}
+        # 场景 A：u_lo 已有 peer_runs 在跑 GPU 任务（剩 60 分钟）且等满 5h，高权重零占用 u_hi 刚排队 → t=0 先放 hi1 而不是 lo1
+        out_a, _ = self.run_(
+            [(0, "A", 40000.0)], [],
+            [self.q("lo", [self.job("lo1", 30.0, 30)], since=5 * 3600), self.q("hi", [self.job("hi1", 30.0, 30)], since=60)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+            peer_runs=[("lo", 1.0, self.now - 600, self.now + 3600, [])],
+        )
+        self.assertEqual(out_a["hi1"][0], 0.0)
+        self.assertEqual(out_a["lo1"][0], 30.0)
+
+        # 场景 B：u_lo 0 卡在跑、par=4 共享/并行清单 4 行同时等满 5h，4 张卡上与高权重 u_hi 竞争 →
+        # 最多只保底放行 u_lo 1 条（lo1），同刻其余 3 张卡全部优先给 u_hi（hi1..hi3），且 launch 重置 since 不连环推入 starve
+        cards4 = [(i, "G%d" % i, 40000.0) for i in range(4)]
+        out_b, _ = self.run_(
+            cards4, [],
+            [dict(self.q("lo", [self.job("lo%d" % i, 30.0, 30) for i in range(1, 5)], since=5 * 3600), par=4),
+             dict(self.q("hi", [self.job("hi%d" % i, 30.0, 30) for i in range(1, 5)], since=60), par=4)],
+            pol=pol, use={"lo": 20.0, "hi": 0.0}, cuse={"lo": 20.0, "hi": 0.0},
+        )
+        at0 = sorted(n for n, v in out_b.items() if v[0] == 0.0)
+        self.assertEqual(at0, ["hi1", "hi2", "hi3", "lo1"])
+        # t=30m 第一批结束后，lo 的 since 已在 t=0 重置，u_hi 第 4 行（hi4）仍先于 lo2..lo4 占卡，不会再触发虚假 starve
+        self.assertEqual(out_b["hi4"][0], 30.0)
+
     def test_unknown_duration_not_zero(self):
         # 时长不明的 a1 排上后不知道何时结束：同队列的 a2 与要等它腾显存的 b1 都排不上、写明原因（以前按 0 分钟算，几个都挤在同一刻）；
         # 放得下的 c1 照排

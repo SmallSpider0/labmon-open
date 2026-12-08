@@ -939,6 +939,34 @@ class BacklogFairShareTest(UnitBase):
         got, _ = self.sched(lists, {"h1": view((0, 40))}, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
         self.assertEqual(got, {"b1": (0, 60), "a1": (60, 120)})
 
+    def test_backlog_starve_scenario_a_and_b(self):
+        # #876 场景 A + 场景 B（backlog_sched 与真放行 100% 同口径，旧代码必失败）：
+        pol = self.pol(own={"pa": "alice", "pb": "bob", "pb2": "bob"}, pw={"alice": 4.0, "bob": 1.0})
+        sv = self.m.starve_s(pol)
+
+        # 场景 A：Bob 已有在跑 GPU 任务（peer_runs，剩 60 分钟），另有一条等满 4h；Alice 零占用高权重排队 → t=0 先排 Alice
+        lists_a = [{"key": "qa", "project": "pa", "since": T - 60, "jobs": [row("a1", 60, vram=30.0)]},
+                   {"key": "qb", "project": "pb", "since": T - sv - 60, "jobs": [row("b1", 60, vram=30.0)]}]
+        got_a, _ = self.sched(lists_a, {"h1": view((0, 40))}, pol=pol,
+                              use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0},
+                              peer_runs=[("pb2", 1.0, T - 600, T + 3600, [])])
+        self.assertEqual(got_a, {"a1": (0, 60), "b1": (60, 120)})
+
+        # 场景 B：Bob 0 卡在跑，par=4 共享清单 4 行（另加同人另一清单 pb2 也等满 4h）在 2 台 × 2 卡（共 4 卡）池竞争，Alice 有 par=4 排队 →
+        # 全池最多只保底放行 Bob 1 条，其余 3 张空卡全部给高权重 Alice，绝不允许 4 行连环压死 Alice！
+        views_2x2 = {"h1": view((0, 40), (0, 40)), "h2": view((0, 40), (0, 40))}
+        lists_b = [
+            {"key": "qa", "project": "pa", "par": 4, "since": T - 60, "jobs": [row("a%d" % i, 60, vram=30.0) for i in range(1, 5)]},
+            {"key": "qb", "project": "pb", "par": 4, "since": T - sv - 120, "jobs": [row("b%d" % i, 60, vram=30.0) for i in range(1, 5)]},
+            {"key": "qb2", "project": "pb2", "par": 2, "since": T - sv - 60, "jobs": [row("b2_%d" % i, 60, vram=30.0) for i in range(1, 3)]},
+        ]
+        got_b, _ = self.sched(lists_b, views_2x2, pol=pol, use={"pa": 0.0, "pb": 20.0}, cuse={"pa": 0.0, "pb": 20.0})
+        at0 = sorted(n for n, (t0, _) in got_b.items() if t0 == 0)
+        self.assertEqual(sum(1 for n in at0 if n.startswith("b")), 1, (at0, got_b))
+        self.assertEqual(sum(1 for n in at0 if n.startswith("a")), 3, (at0, got_b))
+        # t=60m 时 Bob 第 1 行结束、清单 since 已在 t=0 重置，Alice 第 4 行 a4 仍按 fair_key 优先放行
+        self.assertEqual(got_b["a4"][0], 60, got_b)
+
 
 class PoolForecastFairIntegrationTest(UnitBase):
     """#799 真实上游多主机集成测试：两台池成员主机经真实 sched.json（owner + person_weight + pool_hosts）与 Worker.tick 产出 plan，
@@ -1049,5 +1077,27 @@ class BacklogFairPerfTest(UnitBase):
         self.assertEqual(len(out), 400)
         self.assertEqual(stuck, {})
         self.assertLess(took, 1.0, "400 行最坏规模单轮耗时 %.3fs 超过 1.0s 预算" % took)
+
+    def test_starve_worst_case_perf_and_quota(self):
+        # #876 性能回归：6 台 × 8 卡、20 条清单 × 20 行（400 行），其中低权重用户 u4 有 4 条 par=4 清单全部等满 5h：
+        # 既保证首刻 u4 至多仅获 1 条防饿死保底，又保证全量推演耗时远低于预算（调用次数与耗时双约束）
+        people = ["u%d" % i for i in range(5)]
+        own = {"p%d" % i: people[i % len(people)] for i in range(20)}
+        pw = {"u0": 4.0, "u1": 2.0, "u2": 1.0, "u3": 1.0, "u4": 0.5}
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": own, "pw": pw}
+        views = {"h%d" % h: view(*([(h * 5, 80)] * 8), cpu=64.0, cap=64.0) for h in range(6)}
+        lists = [{"key": "q%02d" % i, "project": "p%d" % i, "par": 4,
+                  "since": T - 5 * 3600 if i % 5 == 4 else T - 60 + i, "run": [], "hosts": sorted(views),
+                  "jobs": [row("j%02d_%02d" % (i, j), 30 + (j % 3) * 15, vram=30.0) for j in range(20)]}
+                 for i in range(20)]
+        t0 = time.monotonic()
+        out, stuck = self.m.backlog_sched(T, lists, views, pol=pol, use={"p4": 50.0, "p9": 50.0}, cuse={"p4": 50.0, "p9": 50.0})
+        took = time.monotonic() - t0
+        self.assertEqual(len(out), 400)
+        self.assertEqual(stuck, {})
+        at0_u4 = [e for e in out if e["t0"] == T and own[e["project"]] == "u4"]
+        # h0 在 t=0 有 8 张空卡，u4 虽有 16 行窗口内任务全部满 5h，但在 t=0 最多仅获 1 条保底（其余 7 卡归高权重）
+        self.assertEqual(len(at0_u4), 1, at0_u4)
+        self.assertLess(took, 1.0, "含防饿死 400 行最坏规模单轮耗时 %.3fs 超过 1.0s 预算" % took)
 
 

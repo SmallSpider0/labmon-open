@@ -238,6 +238,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         out.append(e)
         ends_at.append(e["t1"])
         put[r["lane"]].add(r["_i"])
+        if not r["hold"] and r["lane"] in since:
+            since[r["lane"]] = max(since[r["lane"]], t)
         if push_box[0] is not None and e["t1"] is not None:
             push_box[0](e["t1"])
 
@@ -349,14 +351,16 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         if d is not None:             # 等依赖的时间不算排队（同真放行：依赖满足后才开始等，不覆盖已满足依赖的原起点）
                             since[k] = r["since"] = max(r["since"], d)
                         reqs.append(r)
+            sim_active = list(S["jobs"]) + pruns
             if cuse0 is not None:
                 cur_contended = is_contended_at(t, reqs)
                 rej = _S.admit(reqs, focus, pol, used(), t, place_, shadow,
                                before=lambda r, rest: rest_box.__setitem__(0, rest),
-                               cuse=cused(cur_contended), contended=cur_contended)
+                               cuse=cused(cur_contended), contended=cur_contended, active_runs=sim_active)
             else:
                 rej = _S.admit(reqs, focus, pol, used(), t, place_, shadow,
-                               before=lambda r, rest: rest_box.__setitem__(0, rest))
+                               before=lambda r, rest: rest_box.__setitem__(0, rest),
+                               active_runs=sim_active)
             last.update({r["lane"]: why for r, why, _ in rej})
             # 成组：这一轮没重新留的（让位给屏障）放掉；本机的成员都留好了、别的主机上的预计都到点（at）了就一起开跑，没到点的到点再看（同 Worker.gang_commit）
             S["gholds"] = {k: h for k, h in S["gholds"].items() if h["seen"] >= t}
@@ -381,7 +385,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             release_done(t)
 
     ev0 = [y["t1"] for y in S["jobs"] if y["t1"] is not None]
-    if cuse0 is not None:
+    if pruns:
         ev0 += [row[3] for row in pruns if len(row) >= 4 and row[3] is not None and now < row[3] < now + horizon]
     hit_end = _P.event_clock(now, tick, ev0, now + horizon)
     never = {y.get("lane") or y["key"]: y for y in S["jobs"] if y["t1"] is None}       # 排上了但不知道何时结束的：它那条队列的后面排不上
@@ -704,9 +708,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     多消费者的列表调度（Graham list scheduling），按离散事件推进（pure.event_clock，同 simulate）：在哪台、哪几张卡放得下由准入核心 place 判
     （各台 shared_room 报的快照与本机 plan 的记账行原样拼回，_RoomHost），不另写放行规则；最早能放下的那台领下一行，到这一行预计跑完再空出来；
     同 Slurm 的分区队列与回填：行不预先绑到哪台，谁先空出谁领，回填只用来估时刻，不搬已排的行。
-    同一时刻多条清单竞争时严格复用 sched.fair_key / pure.person_use / sched.contended_from / sched.usage_cuse / sched.charge_hours / sched.starve_s：
+    同一时刻多条清单竞争时严格复用 sched.admit_key / sched.is_starving / sched.starve_active_owners / sched.fair_key / pure.person_use / sched.contended_from / sched.usage_cuse / sched.charge_hours / sched.starve_s：
     按人合并（pol["own"]）并按人员权重（pol["pw"]）与竞争期人层用量（cuse，传入时启用，未传退化为单层 use）排序，防止同人提交多条清单在推演里拿多倍槽位；
-    同人项目间按 focus 与项目层全量用量 ÷ 项目权重排，等满 starve_s(pol) 的非占位行防饿死排前。
+    同人项目间按 focus 与项目层全量用量 ÷ 项目权重排，全池零在跑且等满 starve_s(pol) 的非占位行至多获 1 条防饿死保底排前（#876）。
     - lists：[{key（队列 key）, project, par（全池合计）, since（队首开始等的时刻）, jobs [job_spec…，清单顺序，只含还没认领的],
       run [(项目, 任务, 预计结束或 None)…：全池已认领在跑的，本机的与别处认领着的；None 不知道何时跑完，一直占着 par], hosts [领这条清单的主机]}]；
       views {主机: shared_room}（各消费者状态 shared_room，本机取这一轮的）：几条清单在同一台上的行与那台本机 plan 的行记进同一份快照，
@@ -764,6 +768,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                    "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
     active_sim = []
+    active_sim_gpu = []     # 额外记录 vram=0 但占卡的非占位 GPU 行 (project, t0, t1)，供防饿死零在跑判定零遗漏（#876）
     first_tick = [True]
     prev_t = [now]
     prev_contended = [False]
@@ -771,6 +776,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     def cur_active_runs(cur_t):
         return ([(p, n) for p, n, a, b in active_sim if a <= cur_t and (b is None or b > cur_t)]
                 + [(row[0], row[1]) for row in active_peer if row[2] <= cur_t and (row[3] is None or row[3] > cur_t)])
+
+    def cur_starve_runs(cur_t):
+        runs = cur_active_runs(cur_t)
+        for p, a, b in active_sim_gpu:
+            if a <= cur_t and (b is None or b > cur_t):
+                runs.append(p)
+        return runs
 
     def is_contended_at(cur_t, cur_cands):
         # 复用 sched.contended_from + wait_gpu_projs 唯一实现，并在 t == now 时统一合入 peer_wait
@@ -853,6 +865,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 else:
                     keep_sim.append(row)
             active_sim[:] = keep_sim
+            active_sim_gpu[:] = [row for row in active_sim_gpu if row[2] is None or row[2] > t]
             keep_peer = []
             for row in active_peer:
                 p, n, a, b = row[:4]
@@ -895,14 +908,18 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
 
         tried = set()
         tot = None
+        act_owners = _S.starve_active_owners(pol, cur_starve_runs(t), now=t)
+        ckeys = None
         while True:
             avail = [c for c in cands if (c["lkey"], c["i"]) not in tried]
             if not avail:
                 break
-            if tot is None:
-                tot = _P.person_use(pol, cu if cu is not None else u)
-            best = min(avail, key=lambda c: (not ((not c["hold"]) and (t - c["since"] >= sv)),
-                                             _S.fair_key(c, focus, pol, u, tot), c["lkey"], c["i"]))
+            if tot is None or ckeys is None:
+                if tot is None:
+                    tot = _P.person_use(pol, cu if cu is not None else u)
+                ckeys = {(c["lkey"], c["i"]): _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv) for c in avail}
+            best = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
+            best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
             x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None)
@@ -923,6 +940,15 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 s["never"] = r
             s["run"].append([L["project"], r["name"], t1])
             s["left"].remove(i)
+            if not r["hold"]:
+                s["since"] = max(s["since"], t)
+            is_gpu_row = (not r["hold"]) and (cards_on > 0 or r.get("ngpu", 0) > 0 or r.get("excl") == "host")
+            if is_gpu_row or best_starve:
+                ok = _S.starve_owner(pol, L["project"])
+                if ok is not None:
+                    act_owners.add(ok)
+            if is_gpu_row and L["project"] and cards_on <= 0 and (t1 is None or t1 > t):
+                active_sim_gpu.append((L["project"], t, t1))
             if not r["hold"] and L["project"] and cards_on > 0:
                 d_min = None if t1 is None else max(0.0, (t1 - t) / 60.0)
                 ch = _S.charge_hours(cards_on, d_min)
@@ -933,6 +959,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     if cu is not None and cur_contended:
                         cu[L["project"]] = cu.get(L["project"], 0.0) + ch
                     tot = None
+            ckeys = None
             if t1 is not None and t1 <= t:
                 tried.clear()
             cands = collect_cands(t, push)
@@ -1263,8 +1290,9 @@ class ForecastMixin:
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
         peer_wait = self.peer_wait_projs(pol)
         contended_now = self.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
+        starve_act_key = tuple(sorted(_S.starve_active_owners(pol, self.active_gpu_runs(now, pol), now=now)))
         key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
-                bool(contended_now), tuple(sorted(peer_wait)),
+                bool(contended_now), tuple(sorted(peer_wait)), starve_act_key,
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
                 tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),

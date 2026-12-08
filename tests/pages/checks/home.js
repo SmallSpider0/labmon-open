@@ -141,6 +141,19 @@ module.exports = function register(ctx) {
     has(sv[0], "等满 4.0 小时，排到所有没等这么久的前面（防饿死）"); has(sv[0], "成了屏障：前后的都只放它放行前跑得完的");
     has(sv[1], "前面的 alpha_train_s2 已等满 4.0 小时，排到最前（防饿死）");
     ok(!leak(sv.join("\n")), "防饿死 rankTip 漏 NaN/undefined");
+    // #876 非 holder 机真饿死不陪等，以及个人共享机机主优先排在访客防饿死之前
+    const sv876 = run(O, `(() => { const h = D.hosts[0];
+      const w_nh = {project: "proj-a", name: "big_sh", h, since: D.generated - 5 * 3600, why: "显存不够；已等满 240 分钟排最前，本机此刻放不下且已由主机 srv-01 预约排空，本机不陪等",
+        pos: {n: 1, puse: 12.0, focus: false, ratio: 12.0, barrier: false, starve: 240, hold_host: "srv-01"}};
+      const w_own = {project: "proj-a", name: "own_j", h, since: D.generated - 60, why: "显存不够",
+        pos: {n: 1, puse: 20.0, owner_prio: true, focus: false, ratio: 20.0, barrier: false}};
+      const w_gst = {project: "proj-b", name: "gst_starve", h, since: D.generated - 5 * 3600, why: "显存不够",
+        pos: {n: 2, puse: 1.0, focus: false, ratio: 1.0, barrier: false, starve: 240}};
+      return [rankTip(w_nh, [w_nh]), rankTip(w_gst, [w_own, w_gst])]; })()`);
+    has(sv876[0], "等满 4.0 小时排到最前（防饿死），本机此刻放不下且已由主机 srv-01 预约排空，本机不陪等（不设屏障）");
+    ok(!sv876[0].includes("成了屏障"), "非 holder 机真饿死不得误显示成了屏障");
+    has(sv876[1], "属于本机机主，个人共享机有空资源时机主优先放行");
+    ok(!leak(sv876.join("\n")), "#876 rankTip 漏 NaN/undefined");
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const h = run(O, "schedCard()"); clean(h, "调度卡");

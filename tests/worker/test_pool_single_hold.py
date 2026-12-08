@@ -241,8 +241,9 @@ class PoolSingleHoldTest(unittest.TestCase):
             self.assertEqual(bool(w.excl_hold), expect_hold, w.host)
 
     def test_barrier_single_hold_prevents_pool_lockout(self):
-        # 普通大显存共享任务（vram=60，非独占）等满 wait_cap（甚至满 STARVE_S）：
-        # 仅最快主机 h1 设 barrier 拦住长任务，h2 不设 barrier、不触发本机 starve、照常放行其他项目普通任务
+        # 普通大显存共享任务（vram=60，非独占）等满 wait_cap（甚至满 STARVE_S）且所属主体 0 卡在跑（#798/#876）：
+        # 仅最快主机 h1 设 barrier 拦住长任务，h2 虽排最前评估（starve=240）但放不下时不设 barrier、不留卡、照常放行其他项目普通任务，
+        # 且等待原因与 format_status 明确说明“已由主机 h1 预约排空，本机不陪等”
         now = self.hosts.now()
         pool_hosts = ["h1", "h2"]
         w1, pol1 = self._setup_pool_worker("h1", pool_hosts, ngpus=1)
@@ -263,6 +264,7 @@ class PoolSingleHoldTest(unittest.TestCase):
                 shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room,
                 info={"os": "linux", "gpus": [{"i": 0, "uuid": f"GPU-{hid}-0", "total": 81920.0, "free": 51200.0, "name": "A100"}]},
                 room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[],
+                share={"run": [["pb", 0.375, now - 600, now + rem_s, []]]},
             )
 
         def run_host(w, pol):
@@ -283,7 +285,7 @@ class PoolSingleHoldTest(unittest.TestCase):
                 reqs, set(), pol, {}, now,
                 lambda r: w.place(r, w.snapshot(limits, gpus, []), launch=lambda rr, cs: launched.append(rr["name"]) and None),
                 lambda r: now + 600,
-                cuse={}, contended=True,
+                cuse={}, contended=True, active_runs=w.active_gpu_runs(now, pol),
             )
             return launched, out
 
@@ -291,15 +293,23 @@ class PoolSingleHoldTest(unittest.TestCase):
         self.assertNotIn("norm_job", l1)
         big1 = next(pos for r, _, pos in out1 if r["name"] == "big_vram")
         self.assertTrue(big1.get("barrier"))
-        self.assertTrue(big1.get("starve"))
+        self.assertEqual(big1.get("starve"), 240)
 
         l2, out2 = run_host(w2, pol2)
         self.assertIn("norm_job", l2)
         big2 = next((why, pos) for r, why, pos in out2 if r["name"] == "big_vram")
         self.assertFalse(big2[1].get("barrier"))
-        self.assertFalse(big2[1].get("starve"))
+        self.assertEqual(big2[1].get("starve"), 240)
         self.assertEqual(big2[1].get("hold_host"), "h1")
-        self.assertIn("已由主机 h1 预约排空", big2[0])
+        self.assertIn("已等满 240 分钟排最前，本机此刻放不下且已由主机 h1 预约排空", big2[0])
+        self.assertIn("本机不陪等", big2[0])
+        # format_status 文案：非 holder 机标明不陪等且不标屏障
+        cli_txt = self.m.format_status(
+            {"t": now, "waiting": [{"queue": "q.txt", "project": "pa", "name": "big_vram", "why": big2[0], "pos": big2[1], "start": None}]},
+            up=True, now=now,
+        )
+        self.assertIn("等满 240 分钟排到最前（已由主机 h1 预约排空，本机不陪等）", cli_txt)
+        self.assertNotIn("，屏障", cli_txt)
 
     def test_failover_on_offline_disk_gate_drain_and_theirs(self):
         # 3 台主机：h1 最快（10 分钟）、h2 次快（30 分钟）、h3 最慢（60 分钟）
@@ -663,6 +673,298 @@ class PoolSingleHoldTest(unittest.TestCase):
         # 3. 已知任务超过 24h 推演视界 + 未知任务 → None
         j_25h = [now - 600, now + self.m.FORECAST_S + 3600, "known_25h", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]
         self.assertIsNone(self.m.host_ready_wait(make_snap([j_25h, j_unk], cut=None), x_host, now))
+
+    def test_starve_scenario_a_already_running_user_never_beats_high_weight(self):
+        # #876 场景 A（多机共有算力池，旧代码必失败）：
+        # 低权重高欠账用户 u_low（pw=1.0, cuse=20.0）已有在跑非占位 GPU 任务，另有一条等满 5 小时的共享任务；
+        # 高权重零占用用户 u_high（pw=4.0, cuse=0.0）新排队 → 无论 holder 还是非 holder 机，高权重用户优先放行，低权重不标 starve
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_low": "u_low", "p_low2": "u_low", "p_hi": "u_high"}
+        w1, pol1 = self._setup_pool_worker("h1", pool_hosts, ngpus=1, own=own)
+        w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
+        for w, pol in ((w1, pol1), (w2, pol2)):
+            pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
+            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+
+        self._add_shared_queue("q_low", "p_low", ["low_wait|sleep 10   # gpus=1 vram=50 est_min=30"])
+        self._add_shared_queue("q_hi", "p_hi", ["hi_new|sleep 10   # gpus=1 vram=50 est_min=30"])
+        # u_low 名下另一项目 p_low2 已在 h1 上占着 1 张卡在跑（模拟非零在跑，跨项目按人合并）
+        self._put_running(w1, "low_bg", "p_low2", ["GPU-h1-0"], t0=now - 600, est_min=30.0, vram=10.0)
+        # h1 写 status 给 h2 读到 u_low 在跑
+        room1 = self._make_peer_room(
+            now, ngpus=1,
+            jobs=[[now - 600, now + 1200, "low_bg", [0], [10240.0], 4.0, 2.0, 1, None, None, 0, 0, []]],
+        )
+        room2 = self._make_peer_room(now, ngpus=1, jobs=[])
+        self.hosts.status(
+            "h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room1,
+            info=w1.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[],
+            share={"run": [["p_low2", 0.125, now - 600, now + 1200, []]]},
+            running=[{"project": "p_low2", "name": "low_bg", "gpus": ["GPU-h1-0"], "hold": False}],
+        )
+        self.hosts.status(
+            "h2", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room2,
+            info=w2.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[],
+            share={"run": []}, running=[],
+        )
+
+        # 1. 在非 holder 机（人为标 no_hold="h1"）与 holder 机（no_hold=None）各验证：都只放得下 1 条 50G 任务 → 高权重 hi_new 必须先放，low_wait 不标 starve
+        for label, w, pol, mark_no_hold in (("holder_h1", w1, pol1, False), ("non_holder_h2", w2, pol2, True)):
+            w.peer_t = 0
+            w.peers(now, every=0)
+            qs = w.registry()
+            w.queue_durs(qs)
+            _, reqs = w.requests(qs, False, pol=pol)
+            limits = {"tags": {}}
+            for r in reqs:
+                w.prep(r, now, limits)
+                if r["name"] == "low_wait":
+                    r["since"] = now - 5 * 3600
+                    if mark_no_hold:
+                        r["no_hold"] = "h1"
+                else:
+                    r["since"] = now - 60
+            launched = []
+            # 模拟本机有效可用显存为 55 GiB（只放得下 1 条 50G 任务；h1 上 low_bg 有 10G 记账显存未入实测，故原始 free 传 65 GiB）
+            raw_free = 66560.0 if w is w1 else 56320.0
+            gpus = [(0, f"GPU-{w.host}-0", raw_free)]
+            S_box = [w.snapshot(limits, gpus, [])]
+
+            def _pl(r):
+                S = S_box[0]
+                res = w.place(r, S, launch=lambda rr, cs: (
+                    launched.append(rr["name"]),
+                    S["jobs"].append(self.m.acct_job(w.as_job(rr), cs, now, None, S["cpu_cap"], 1)),
+                ) and None)
+                return res
+
+            out = self.m.admit(
+                reqs, set(), pol, {"p_low": 20.0, "p_hi": 0.0}, now, _pl, lambda r: None,
+                cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=w.active_gpu_runs(now, pol),
+            )
+            self.assertEqual(launched, ["hi_new"], label)
+            low_pos = next(pos for r, _, pos in out if r["name"] == "low_wait")
+            self.assertNotIn("starve", low_pos, label)
+
+        # 2. 反向边界：若 u_low 在跑的只是纯 CPU 任务与占位任务（无非占位 GPU 任务），不剥夺 GPU 防饿死资格
+        w2.running.clear()
+        self._put_running(w2, "low_cpu", "p_low2", [], t0=now - 600, est_min=30.0, vram=0.0, cpus=2)
+        self._put_running(w2, "hold_low", "p_low2", [], t0=now - 600, est_min=30.0, vram=0.0, cpus=0)
+        self.hosts.status(
+            "h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room2,
+            info=w1.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[],
+            share={"run": []}, running=[],
+        )
+        w2.peer_t = 0
+        w2.peers(now, every=0)
+        self.assertEqual(self.m.starve_active_owners(pol2, w2.active_gpu_runs(now, pol2), now=now), set())
+
+    def test_starve_scenario_b_par4_single_quota_across_pool_and_race_skip(self):
+        # #876 场景 B（多机共有池，旧代码必失败）：
+        # 低权重高欠账用户 u_low 初始 0 卡在跑，有 par=4 共享清单 4 行同时等满 5 小时；高权重零占用用户 u_high 有 par=4 共享清单排队；
+        # 1) h1（2 卡）先跑：至多保底放行 u_low 的 1 条，第 2 张卡立即退回 fair_key 放行 u_high；
+        # 2) h2（2 卡）在 peer_st 尚未刷新（15s 同步窗内）紧接着跑：通过共享清单 current 实时认出 u_low 已在 h1 认领跑着 1 条，
+        #    u_low 其余 3 行全部失去 starve，h2 两张卡全分给 u_high（全池 4 卡：u_low 仅 1 条保底，u_high 拿 3 条）；
+        # 3) 毫秒级并发撞车（SKIP）：即使 h2 没读到 current 而在抢锁时撞车返回 SKIP，同轮也立即将 u_low 加入活跃主体，绝不连放第 2 条！
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_low": "u_low", "p_hi": "u_high"}
+        w1, pol1 = self._setup_pool_worker("h1", pool_hosts, ngpus=2, own=own)
+        w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=2, own=own)
+        for w, pol in ((w1, pol1), (w2, pol2)):
+            pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
+            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+
+        q_low = self._add_shared_queue("q_low", "p_low", ["# labmon: par=4"] + [f"low_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)])
+        self._add_shared_queue("q_hi", "p_hi", ["# labmon: par=4"] + [f"hi_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)])
+
+        for hid, w in (("h1", w1), ("h2", w2)):
+            self.hosts.status(
+                hid, age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None},
+                shared_room=self._make_peer_room(now, ngpus=2), info=w.info, room={"other_cpu": None},
+                gpu_procs=[], external=[], overrides=[], share={"run": []}, running=[],
+            )
+
+        def run_claim_admit(w, pol, *, refresh_peers=True):
+            if refresh_peers:
+                w.peer_t = 0
+                w.peers(now, every=0)
+            qs = w.registry()
+            w.queue_durs(qs)
+            _, reqs = w.requests(qs, False, pol=pol)
+            limits = {"tags": {}}
+            for r in reqs:
+                w.prep(r, now, limits)
+                r["since"] = now - 5 * 3600 if r["project"] == "p_low" else now - 60
+            launched = []
+            gpus = [(g["i"], g["uuid"], g["free"]) for g in w.info["gpus"]]
+
+            def _launch_fake(r, cs):
+                q = r["q"]
+                att, why, raced = self.m.claim_try(q, r["name"], w.host, now)
+                if att is None:
+                    return self.m.SKIP if raced else (why or "认领失败", False)
+                self.m.confirm_claim(q, r["name"], w.host, att, 30000 + len(launched))
+                self._put_running(w, r["name"], r["project"], [c["uuid"] for c in cs], t0=now, est_min=30.0, vram=50.0, pid=30000 + len(launched))
+                launched.append(r["name"])
+                return None
+
+            out = self.m.admit(
+                reqs, set(), pol, {"p_low": 20.0, "p_hi": 0.0}, now,
+                lambda r: w.place(r, w.snapshot(limits, gpus, []), launch=_launch_fake),
+                lambda r: None, cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True,
+                active_runs=w.active_gpu_runs(now, pol),
+            )
+            return launched, out
+
+        # 1. h1 放行：仅放 1 条 low_1 保底 + 1 条 hi_1
+        l1, out1 = run_claim_admit(w1, pol1, refresh_peers=True)
+        self.assertEqual(l1, ["low_1", "hi_1"])
+        for r, _, pos in out1:
+            if r["project"] == "p_low":
+                self.assertNotIn("starve", pos)
+
+        # 2. h2 不刷新 peer_st（模拟 15s 同步窗内，h2 仍看到 h1 share.run 为空），仅靠共享清单 current 实时认出 low_1 已在跑
+        w2.peer_t = now   # 跳过 peers 重读，保留旧的空 peer_by/peer_st
+        l2, out2 = run_claim_admit(w2, pol2, refresh_peers=False)
+        self.assertEqual(l2, ["hi_2", "hi_3"])
+        for r, _, pos in out2:
+            if r["project"] == "p_low":
+                self.assertNotIn("starve", pos)
+
+        # 3. 毫秒级同刻并发撞车（SKIP）：h1 刚抢先领走 low_1，h2 在进入 admit 前还未看到 current，导致 h2 认领 low_1 撞车返回 SKIP
+        #    admit 必须立刻将 u_low 记入活跃主体，使 h2 随后放行高权重 hi_new 而不是继续按防饿死连抢 low_2！
+        r_low1 = {"key": "k1", "kind": "queue", "project": "p_low", "name": "low_1", "since": now - 5 * 3600, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
+        r_low2 = {"key": "k2", "kind": "queue", "project": "p_low", "name": "low_2", "since": now - 5 * 3600, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
+        r_hi = {"key": "kh", "kind": "queue", "project": "p_hi", "name": "hi_1", "since": now - 60, "dur": 30.0, "charge": 0.5, "ngpu": 1, "excl": None}
+        picked = []
+
+        def _place_race(r):
+            if r["name"] == "low_1":
+                return self.m.SKIP
+            picked.append(r["name"])
+            return None
+
+        self.m.admit([r_low1, r_low2, r_hi], set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now, _place_race,
+                     cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True, active_runs=[])
+        self.assertEqual(picked, ["hi_1", "low_2"])
+        self.assertTrue(os.path.exists(os.path.join(q_low["state"], "current")))
+
+    def test_starve_scenario_c_non_holder_preempts_when_fits_and_releases_holder(self):
+        # #876 场景 C（多机共有池，旧代码必失败）：
+        # 真正 0 卡运行且等满 4h 的共享任务，在非 holder 机（带 no_hold="h1"）刚好有空位时压过未满 4h 的高权重任务立刻抢跑，
+        # 随即释放 holder 机 h1 的预约排空；若为独占任务且非 holder 机放不下，不留卡不建屏障且文案准确写明不陪等。
+        now = self.hosts.now()
+        pool_hosts = ["h1", "h2"]
+        own = {"p_low": "u_low", "p_hi": "u_high"}
+        w1, pol1 = self._setup_pool_worker("h1", pool_hosts, ngpus=1, own=own)
+        w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
+        for w, pol in ((w1, pol1), (w2, pol2)):
+            pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
+            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+            w.sample = lambda qs: None
+            w.alive_job = lambda j: True
+            w.gpu_now = lambda: []
+            w.keepalive = lambda need: None
+
+        q_starve = self._add_shared_queue("q_starve", "p_low", ["big_starve|sleep 30   # gpus=1 vram=50 est_min=30"])
+        self._add_shared_queue("q_hi", "p_hi", ["hi_new|sleep 30   # gpus=1 vram=50 est_min=30"])
+        # h1 上跑着 pb 的 40G 任务剩 10 分钟（放不下 50G，故 h1 为 big_starve 建立屏障并写入 pool_holds）
+        self._put_running(w1, "bg1", "p_other", ["GPU-h1-0"], t0=now - 600, est_min=20.0, vram=40.0)
+        room1 = self._make_peer_room(
+            now, ngpus=1,
+            jobs=[[now - 600, now + 600, "bg1", [0], [40960.0], 4.0, 2.0, 1, None, None, 0, 0, []]],
+        )
+        room2_busy = self._make_peer_room(
+            now, ngpus=1,
+            jobs=[[now - 600, now + 3000, "bg2", [0], [40960.0], 4.0, 2.0, 1, None, None, 0, 0, []]],
+        )
+        self.hosts.status(
+            "h2", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room2_busy,
+            info=w2.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[], share={"run": []}, running=[],
+        )
+        # h1 先跑一轮 tick：为等满 5h 的 big_starve 建屏障并记入 pool_holds（按 registry 真实 key 写 wsince）
+        qs1 = w1.registry()
+        k_starve = next(q["key"] for q in qs1 if q["root"] == q_starve["root"])
+        w1.wsince = {k_starve: ("big_starve", now - 5 * 3600, False)}
+        with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h1-0", 40960.0)]):
+            w1.peer_t = 0
+            w1.tick(qs1, False)
+        st1 = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        self.assertTrue(any(p[1] == "big_starve" for p in (st1.get("pool_holds") or ())))
+
+        # h2 刚腾出空卡（80G 全空，直接放得下 50G），但假设因快照滞回仍带着 no_hold="h1"：
+        # big_starve（u_low 0 卡在跑且等满 5h）必须压过高权重 hi_new 立刻在非 holder 机 h2 抢跑成功！
+        self.hosts.status(
+            "h1", age=1.0, caps=list(self.m.CAPS), shared_pools=["p1"], shared_scope={"p1": None}, shared_room=room1,
+            info=w1.info, room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[],
+            pool_holds=st1.get("pool_holds") or [], share={"run": []}, running=[],
+        )
+        w2.peer_t = 0
+        w2.peers(now, every=0)
+        qs2 = w2.registry()
+        w2.queue_durs(qs2)
+        _, reqs2 = w2.requests(qs2, False, pol=pol2)
+        limits = {"tags": {}}
+        for r in reqs2:
+            w2.prep(r, now, limits)
+            if r["name"] == "big_starve":
+                r["since"] = now - 5 * 3600
+                r["no_hold"] = "h1"
+                r["hold_eta"] = "（预计约 10 分钟后腾空）"
+            else:
+                r["since"] = now - 60
+        launched2 = []
+
+        def _launch_h2(r, cs):
+            att, why, raced = self.m.claim_try(r["q"], r["name"], w2.host, now)
+            if att is None:
+                return self.m.SKIP if raced else (why, False)
+            self.m.confirm_claim(r["q"], r["name"], w2.host, att, 40001)
+            self._put_running(w2, r["name"], r["project"], [c["uuid"] for c in cs], t0=now, est_min=30.0, vram=50.0, pid=40001)
+            launched2.append(r["name"])
+            return None
+
+        gpus2 = [(0, "GPU-h2-0", 81920.0)]
+        self.m.admit(
+            reqs2, set(), pol2, {"p_low": 20.0, "p_hi": 0.0}, now,
+            lambda r: w2.place(r, w2.snapshot(limits, gpus2, []), launch=_launch_h2),
+            lambda r: None, cuse={"p_low": 20.0, "p_hi": 0.0}, contended=True,
+            active_runs=w2.active_gpu_runs(now, pol2),
+        )
+        self.assertEqual(launched2, ["big_starve"])
+
+        # h1 下一轮 tick：big_starve 已被 h2 认领走，h1 自动释放 pool_holds 预约！
+        with mock.patch.object(self.m.measure, "query_gpus", side_effect=lambda **kw: [(0, "GPU-h1-0", 40960.0)]):
+            w1.peer_t = 0
+            w1.tick(w1.registry(), False)
+        st1_after = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
+        self.assertFalse(any(p[1] == "big_starve" for p in (st1_after.get("pool_holds") or ())))
+
+        # 补充核验：exclusive=host 真饿死带 no_hold="h1" 在非 holder 机放不下时，不留 excl_hold、不建屏障，文案准确写明不陪等
+        q_ex = self._add_shared_queue("q_ex_s", "p_low", ["ex_starve|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20"])
+        w2.running.clear()
+        self._put_running(w2, "bg_ex", "p_other", ["GPU-h2-0"], t0=now - 600, est_min=40.0, vram=10.0)
+        qs_ex = [q_ex]
+        w2.queue_durs(qs_ex)
+        _, reqs_ex = w2.requests(qs_ex, False, pol=pol2)
+        for r in reqs_ex:
+            w2.prep(r, now, limits)
+            r["since"] = now - 5 * 3600
+            r["no_hold"] = "h1"
+            r["hold_eta"] = "（预计约 10 分钟后腾空）"
+        out_ex = self.m.admit(
+            reqs_ex, set(), pol2, {}, now,
+            lambda r: w2.place(r, w2.snapshot(limits, [(0, "GPU-h2-0", 70000.0)], [])),
+            lambda r: None, cuse={}, contended=True, active_runs=[],
+        )
+        self.assertEqual(w2.excl_hold, {})
+        self.assertEqual(len(out_ex), 1)
+        self.assertFalse(out_ex[0][2].get("barrier"))
+        self.assertEqual(out_ex[0][2].get("starve"), 240)
+        self.assertEqual(out_ex[0][2].get("hold_host"), "h1")
+        self.assertEqual(out_ex[0][1], "已等满 240 分钟排最前，本机此刻放不下且已由主机 h1 预约排空（预计约 10 分钟后腾空），本机不陪等")
 
 
 if __name__ == "__main__":

@@ -944,6 +944,42 @@ class AdmissionUnitTest(UnitBase):
         finally:
             os.environ.pop("LABMON_GPUS", None)
 
+    def test_fit_queue_block_suppresses_starve_when_user_running(self):
+        # #876 场景 A（fit 与真放行同口径，旧代码必失败）：
+        # 低权重高欠账用户 u_low（项目 a）的 big1 已等满 5 小时成屏障，但 u_low 名下项目 a_run 正在同伴机 o 上跑 GPU 任务：
+        # 1) 高权重零占用 u_high（项目 bp）的 s1 按 fair_key 排在 big1 前面，fit 与真放行 tick 均直接放行 s1；
+        # 2) 若 s1 确实排在 big1 后面让位（如 bp 欠账更高），fit 必须依据屏障 pos.starve 报“等了 30 分钟以上的不再被越过”，
+        #    不再凭手写 t - since >= sv 误报“等了 240 分钟以上的排到最前”。
+        try:
+            now = self.hosts.now()
+            Path(self.w.p.sched).write_text(json.dumps({
+                "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
+                "person_weight": {"u_high": 4.0, "u_low": 1.0},
+            }))
+            self.hosts.status("o", age=1.0, share={"run": [["a_run", 1.0, now - 600, now + 3600, []]]})
+            self.w.peer_t = 0
+            qs, ql = self.barrier_on_t(300, a_use=50.0)
+            st = json.loads(Path(self.w.p.status).read_text())
+            big = next(w for w in st["waiting"] if w["name"] == "big1")
+            self.assertTrue(big["pos"].get("barrier"))
+            self.assertNotIn("starve", big["pos"])
+            # 1) 高权重 bp（0 欠账）排在 big1 前面 → fit 说可开，真 tick 也放行 s1
+            self.assertIn("s1 ← 卡", self.ask_fit())
+            # 2) 给 bp 记 500 卡·时欠账使 s1 排在 big1 后面让位 → fit 文案不得误报“等了 240 分钟以上的排到最前”
+            self.hosts.usage("o", [usage_row("old_bp", "bp", now - 7200, now - 3600, cards=500.0)])
+            self.w.reload_hist()
+            self.w.tick(qs, False)
+            out_behind = self.ask_fit()
+            self.assertIn("等了 30 分钟以上的不再被越过", out_behind)
+            self.assertNotIn("等了 240 分钟以上的排到最前", out_behind)
+            # 3) 恢复低欠账后真放行 s1（验证 tick 与 fit 一致）
+            self.hosts.usage("o", [usage_row("old_a2", "a", now - 7200, now - 3600, cards=1000.0)])
+            self.w.reload_hist()
+            self.w.tick(qs + [ql], False)
+            self.assertIn("s1", [j["name"] for j in self.w.running.values()])
+        finally:
+            os.environ.pop("LABMON_GPUS", None)
+
     def test_fit_short_row_backfills_before_barrier(self):
         # 回填：预计 10 分钟的行在屏障预计放行（30 分钟后）之前跑得完，fit 与真放行都放（fit --list 文字版同一判断）
         try:
