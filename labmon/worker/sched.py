@@ -249,6 +249,22 @@ def ram_warm(u, now=None, *, t0=None):
             and t - float(pkt) >= _C.RAM_STABLE_S - 1e-9)
 
 
+def ram_in_oom_cool(room, now=None):
+    """主机是否正处于容器 OOM 6 小时禁缩冷却期的唯一判定（#873，live_ram_peaks / fit_snapshot / FitHost / simulate 共用）：
+    避免仅用 room.ram_shrink_off 中文比对在借用机（优先报“借来的主机禁缩”）上被遮蔽。"""
+    if not isinstance(room, dict):
+        return False
+    if room.get("ram_shrink_off") == "近期容器 OOM 冷却中":
+        return True
+    ou = room.get("ram_oom_until")
+    if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou):
+        if now is None:
+            return ou > 0
+        if isinstance(now, (int, float)) and not isinstance(now, bool) and math.isfinite(now):
+            return float(ou) > float(now)
+    return False
+
+
 def ram_job_oom_locked(j, mem=None):
     """单任务是否因本次运行期间容器发生 OOM 杀进程而永久禁缩（#873，ram_job_can_shrink/snapshot/fit_snapshot/live_ram_peaks/ram_fit 共用）：
     已显式标 ram_no_shrink 或容器当前有效 oom_kill > 任务启动基线 oom0 时返回 True。"""
@@ -367,7 +383,7 @@ def live_ram_peaks(running, peer_st=None, pol=None, now=None, *, mem=None, skip_
         if sc_set is not None and h not in sc_set:
             continue
         if isinstance(st, dict):
-            if (st.get("room") or {}).get("ram_shrink_off") == "近期容器 OOM 冷却中":
+            if ram_in_oom_cool(st.get("room"), st.get("t")):
                 continue
             pmem = (st.get("info") or {}).get("mem") if isinstance(st.get("info"), dict) else None
             _collect(st.get("running"), None, pmem)
@@ -2284,7 +2300,7 @@ class SchedMixin:
         t = _C.time.time() if now is None else now
         return live_ram_peaks(self.running.values(), self.peer_st, pol, now=t,
                               mem=self.info.get("mem"),
-                              skip_local=(self.ram_shrink_off_reason(t) == "近期容器 OOM 冷却中"))
+                              skip_local=(getattr(self, "ram_oom_until", 0.0) or 0.0) > t)
 
     def acct(self, j, detail=False, now=None):
         """运行中任务的记账（#65/#292/#582/#873）：内存统一经唯一 ram_acct，显存支持 vrel 让出，CPU 满 CPU_WARM_S 回收。"""
@@ -2469,7 +2485,7 @@ class SchedMixin:
         mem_room, mem_margin = self._mem_bounds()
         snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
         return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
-                "oom_kill": m.get("oom_kill"),
+                "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
@@ -3016,7 +3032,7 @@ class SchedMixin:
     def ram_hints(self, now):
         """更新运行中任务手写 ram= 虚高检测结果 j["ram_fit"]（#873，供 status.json 与看板 ram_high: 告警）。"""
         mem = self.info.get("mem")
-        oom_cool = self.ram_shrink_off_reason(now) == "近期容器 OOM 冷却中"
+        oom_cool = (getattr(self, "ram_oom_until", 0.0) or 0.0) > now
         for j in self.running.values():
             j["ram_fit"] = ram_fit(j, now, hist_peak=self.ram_hist_peak(j), mem=mem, oom_cool=oom_cool)
 

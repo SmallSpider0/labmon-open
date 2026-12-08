@@ -1280,13 +1280,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             now_t = _C.time.time()
             old_info = old.get("info") if isinstance(old.get("info"), dict) else {}
             old_st = old_info.get("started")
-            if isinstance(old_st, (int, float)) and not isinstance(old_st, bool) and math.isfinite(old_st) and old_st > 0:
-                self._prev_started = float(old_st)
+            self._prev_started = (float(old_st)
+                                  if isinstance(old_st, (int, float)) and not isinstance(old_st, bool) and math.isfinite(old_st) and old_st > 0 else None)
             old_mem = old_info.get("mem") if isinstance(old_info.get("mem"), dict) else {}
             old_oom = old_mem.get("oom_kill")
             # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）
-            if isinstance(old_oom, (int, float)) and not isinstance(old_oom, bool) and math.isfinite(old_oom) and old_oom >= 0:
-                self.failcnt_oom = int(old_oom)
+            self.failcnt_oom = (int(old_oom)
+                                if isinstance(old_oom, (int, float)) and not isinstance(old_oom, bool) and math.isfinite(old_oom) and old_oom >= 0 else None)
             rm_all = old.get("room") if isinstance(old.get("room"), dict) else {}
             rm_old = rm_all if fresh else {}
             self.ram_shrink_hi = bool(rm_old.get("ram_shrink_hi")) or (rm_old.get("ram_shrink_off") == "物理内存水位偏高")

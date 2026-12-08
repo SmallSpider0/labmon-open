@@ -1283,6 +1283,14 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
                 "running": [{"project": "pb", "name": "v_s2", "tag": "tv", "t0": now - 2200, "hold": False, "oom0": 0,
                              "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0}}],
             },
+            # 借用机处于 OOM 冷却期：ram_shrink_off 被“借来的主机禁缩”遮蔽，但 room.ram_oom_until > st.t（按同伴自钟），仍须跳过
+            "h_guest_cool": {
+                "t": now + 600,
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {"ram_shrink_off": "借来的主机禁缩", "ram_oom_until": round(now + 4200)},
+                "running": [{"project": "pb", "name": "v_s3", "tag": "tv", "t0": now - 1600, "hold": False, "oom0": 1,
+                             "use": {"t": now + 600, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 1600, "ram_peak_t": now - 200, "ram_peak_ref": 2.0}}],
+            },
         }
         self.assertEqual(self.m.live_ram_peaks([], peer_st=peer_st, pol=pol, now=now), {})
 

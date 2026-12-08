@@ -71,7 +71,8 @@ def fit_snapshot(st):
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
     return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
-            "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"), "ram_shrink_off": room.get("ram_shrink_off"),
+            "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"),
+            "ram_oom_cool": _S.ram_in_oom_cool(room, st.get("t")), "ram_shrink_off": room.get("ram_shrink_off"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
             "cpu_cap": room.get("cpu_cap"), "cpu_room": None if room.get("cpu") is None else room["cpu"] + sum(j["cpu"] for j in jobs),
             "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "tags": (st.get("limits") or {}).get("tags") or {},
@@ -250,7 +251,7 @@ class FitHost:
         live_ram = _S.live_ram_peaks(
             self.st.get("running") or (), w.peer_st, pol, now=t,
             mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
-            skip_local=((self.st.get("room") or {}).get("ram_shrink_off") == "近期容器 OOM 冷却中"),
+            skip_local=_S.ram_in_oom_cool(self.st.get("room"), t),
         )
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),

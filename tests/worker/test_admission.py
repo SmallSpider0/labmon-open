@@ -2893,6 +2893,42 @@ class LiveRamShrinkTest(UnitBase):
         w_rst2.mem_events({"limit": 48.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}, t=now + 50, started=now - 5)
         self.assertEqual(w_rst2.ram_oom_until, now + 50 + self.m.RAM_OOM_COOL_S)
 
+        # 5) 容器重建彻底清空旧容器遗留的 ram_oom_until、ram_shrink_hi 与 failcnt（水位 0.70 滞回带内不再被旧脏态锁死）
+        st_dirty = json.loads(Path(self.w.p.status).read_text())
+        st_dirty["t"] = now - 20
+        st_dirty["info"]["started"] = now - 7200
+        st_dirty["info"]["mem"] = {"limit": 48.0, "anon": 37.0, "oom_kill": 3, "failcnt": 9}
+        st_dirty["room"]["ram_oom_until"] = round(now + 5 * 3600)
+        st_dirty["room"]["ram_shrink_hi"] = True
+        st_dirty["room"]["ram_shrink_off"] = "近期容器 OOM 冷却中"
+        Path(self.w.p.status).write_text(json.dumps(st_dirty))
+        with mock.patch.object(self.m.time, "time", return_value=now):
+            w_clean = self.m.Worker("t")
+        self.assertTrue(w_clean.ram_shrink_hi)
+        self.assertGreater(w_clean.ram_oom_until, now)
+        # 新容器 started=now-5、oom_kill=0、水位 0.70（33.6/48）：全部旧脏态复位并恢复允许收缩
+        w_clean.info = dict(self.w.info, started=now - 5, mem={"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0})
+        w_clean.mem_events(w_clean.info["mem"], t=now + 60, started=now - 5)
+        self.assertEqual((w_clean.failcnt_oom, w_clean.ram_oom_until, w_clean.ram_shrink_hi), (0, 0.0, False))
+        self.assertIsNone(w_clean.ram_shrink_off_reason(now + 60))
+        self.assertEqual(w_clean.acct(self._job(now + 60, ram=24.0, pk=2.0, oom0=0), detail=True, now=now + 60)["ram"], 6.0)
+        # 无 started 字段但 cgroup oom_kill 明确从 3 归零为 0 时，同步清零旧 ram_oom_until
+        st_nost = json.loads(json.dumps(st_dirty))
+        st_nost["info"].pop("started", None)
+        Path(self.w.p.status).write_text(json.dumps(st_nost))
+        with mock.patch.object(self.m.time, "time", return_value=now):
+            w_nost = self.m.Worker("t")
+        self.assertIsNone(w_nost._prev_started)
+        w_nost.mem_events({"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}, t=now + 70)
+        self.assertEqual((w_nost.failcnt_oom, w_nost.ram_oom_until), (0, 0.0))
+        # --replace 二次 load_prev() 时若新状态缺少 started / oom_kill 必须覆写为 None 不留旧值
+        st_empty = dict(st_nost, info={"gpus": [], "mem": {}})
+        Path(self.w.p.status).write_text(json.dumps(st_empty))
+        with mock.patch.object(self.m.time, "time", return_value=now):
+            w_clean.load_prev()
+        self.assertIsNone(w_clean._prev_started)
+        self.assertIsNone(w_clean.failcnt_oom)
+
     def test_oom_locked_job_excluded_across_ram_held_fit_ram_fit_and_live_peaks(self):
         """#873 熔断清盘（切面 B）：6h 全机冷却结束后，oom_kill > oom0 的永久禁缩任务在 ram_acct / ram_held / fit_snapshot / ram_fit / live_ram_peaks 全链路统一排除。"""
         now = self.hosts.now()
@@ -2932,7 +2968,7 @@ class LiveRamShrinkTest(UnitBase):
         self.m.place(x_req, S_fit, now)
         self.assertEqual(S_fit["code"], "ram")
 
-        # 4) live_ram_peaks 排除永久禁缩任务；整机处于 OOM 冷却时亦排除 ram_fit 与本机 live_ram_peaks
+        # 4) live_ram_peaks 排除永久禁缩任务；整机处于 OOM 冷却时亦排除 ram_fit 与本机 live_ram_peaks（含借用机不被"借来的主机禁缩"遮蔽）
         self.assertEqual(self.w.live_ram_peaks(self.m.POLICY, now=now), {})
         j_clean = self._job(now, name="clean_s1", ram=24.0, pk=2.0, oom0=1, warm_dt=2000.0, stab_dt=700.0)
         self.w.running = {j_clean["key"]: j_clean}
@@ -2940,6 +2976,19 @@ class LiveRamShrinkTest(UnitBase):
         self.w.ram_hints(now)
         self.assertIsNone(j_clean["ram_fit"])
         self.assertEqual(self.w.live_ram_peaks(self.m.POLICY, now=now), {})
+        # 借用机（guest()）叠加 OOM 冷却：ram_shrink_off_reason 报"借来的主机禁缩"，但本机 ram_hints / live_ram_peaks / snapshot 与 FitHost 仍准确识出 OOM 冷却
+        self.w.ovr = [{"kind": "guest", "target": None}]
+        self.assertEqual(self.w.ram_shrink_off_reason(now), "借来的主机禁缩")
+        self.w.ram_hints(now)
+        self.assertIsNone(j_clean["ram_fit"])
+        self.assertEqual(self.w.live_ram_peaks(self.m.POLICY, now=now), {})
+        self.assertTrue(self.w.snapshot({}, now=now).get("ram_oom_cool"))
+        self.w.write_status([], [], {}, self.m.POLICY, {}, now)
+        st_g = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(st_g["room"]["ram_shrink_off"], "借来的主机禁缩")
+        self.assertTrue(self.m.ram_in_oom_cool(st_g["room"], now))
+        self.assertTrue(self.m.fit_snapshot(st_g).get("ram_oom_cool"))
+        self.w.ovr = []
 
 
 if __name__ == "__main__":

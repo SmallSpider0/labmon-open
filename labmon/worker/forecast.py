@@ -166,7 +166,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     sim_live_ram = (dict(live_ram) if live_ram is not None
                     else _S.live_ram_peaks(S["jobs"], now=now,
                                            mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
-                                           skip_local=(S.get("ram_shrink_off") == "近期容器 OOM 冷却中")))
+                                           skip_local=bool(S.get("ram_oom_cool")) or _S.ram_in_oom_cool(S)))
     dset = _sim_dead_deps(queues, ends, dead, dead_deps)
     out, freed, last, blocked, dead_blocked = [], [], {}, {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
