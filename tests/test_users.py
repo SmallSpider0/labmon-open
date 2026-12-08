@@ -2445,6 +2445,99 @@ worker_home = "/data/lab/labmon"
         nw0 = norm_snap["hosts"][0]["status"]["waiting"][0]
         self.assertEqual((nw0["state"], nw0["gpu_n"]), ("vram", 2))
 
+    def test_live_ram_shrink_and_starve_hold_dual_order_isolation(self):
+        """#873：同进程「先管理员后普通用户 / 先普通用户后管理员」双序投影零污染；
+        他人运行中 ram_shrunk / ram_fit / use.ram_pk0 与等待中 ram_est 原文 / pos.starve_hold / tag 彻底剥离，
+        本人条目完整保留，room.ram_oom_until 在视图层剥离且原快照零原地篡改。"""
+        T0 = 1_795_120_000
+        import copy
+        raw_host = {
+            "id": "h1", "label": "节点 1", "worker_up": True,
+            "status": {
+                "t": T0, "host": "h1",
+                "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "total": 40960.0, "used": 1000.0, "free": 39960.0}]},
+                "room": {"ram": 30.0, "margin": 8.0, "gpus": {"GPU-0": 39960.0}, "cpu": 12.0, "cpu_cap": 16,
+                         "ram_shrink_off": "物理内存水位偏高", "ram_oom_until": T0 + 3600},
+                "running": [
+                    {
+                        "kind": "queue", "project": "bob-secret-proj", "name": "bob_ram_secret", "root": "/data/bob/sec", "queue": "jobs/b.txt",
+                        "pid": 101, "t0": T0 - 2000, "gpus": ["GPU-0"], "tag": "bob_secret_tag", "hold": False, "excl": None,
+                        "est": {"ram": 32.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+                        "acct": {"ram": 8.0, "vram": 4096, "cpu": 2.0},
+                        "ram_shrunk": {"from": 32.0, "to": 8.0, "peak": 2.0},
+                        "ram_fit": {"peak": 2.0, "ram": 32.0, "sug": 4, "by": "tag", "cls": "bob_secret_tag"},
+                        "use": {"t": T0, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": T0 - 2000, "ram_peak_t": T0 - 700, "ram_peak_ref": 2.0},
+                    },
+                    {
+                        "kind": "queue", "project": "alice-proj", "name": "alice_run_1", "root": "/data/alice/p", "queue": "jobs/a.txt",
+                        "pid": 102, "t0": T0 - 2000, "gpus": ["GPU-0"], "tag": "alice_tag", "hold": False, "excl": None,
+                        "est": {"ram": 24.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+                        "acct": {"ram": 6.0, "vram": 4096, "cpu": 2.0},
+                        "ram_shrunk": {"from": 24.0, "to": 6.0, "peak": 2.0},
+                        "use": {"t": T0, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": T0 - 2000, "ram_peak_t": T0 - 700, "ram_peak_ref": 2.0},
+                    },
+                ],
+                "external": [], "gpu_procs": [], "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+                "waiting": [
+                    {
+                        "kind": "queue", "project": "bob-secret-proj", "name": "bob_wait_secret", "tag": "bob_secret_tag",
+                        "root": "/data/bob/sec", "queue": "jobs/b.txt", "gpu_n": 1, "code": "ram_est",
+                        "why": "内存不够：要 24.0 GiB（提示值）+ 余量 8.0 GiB；实际物理内存充裕，是在跑的 1 个手写 ram= 任务记账共 30 GiB",
+                        "since": T0 - 16000, "start": T0 + 600,
+                        "pos": {"n": 1, "barrier": True, "starve_hold": "同变体稳定在跑峰值 2.0 GiB 远低于声明 24 GiB"},
+                    },
+                    {
+                        "kind": "queue", "project": "alice-proj", "name": "alice_wait_1", "tag": "alice_tag",
+                        "root": "/data/alice/p", "queue": "jobs/a.txt", "gpu_n": 1, "code": "ram_est",
+                        "why": "内存不够：要 20.0 GiB（提示值）+ 余量 8.0 GiB；实际物理内存充裕",
+                        "since": T0 - 15000, "start": T0 + 900,
+                        "pos": {"n": 2, "barrier": False, "starve_hold": "在跑手写 ram= 记账虚高（假性等内存）"},
+                    },
+                ],
+            },
+        }
+        orig_frozen = copy.deepcopy(raw_host)
+
+        # 序 1：先管理员后普通用户
+        va1 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+        vu1 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        # 序 2：先普通用户后管理员
+        vu2 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        va2 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+
+        self.assertEqual(raw_host, orig_frozen, "双序投影绝不可原地污染原共享快照")
+        self.assertEqual(va1, va2)
+        self.assertEqual(vu1, vu2)
+
+        for vu in (vu1, vu2):
+            blob = json.dumps(vu, ensure_ascii=False)
+            for tok in ("bob-secret-proj", "bob_ram_secret", "bob_wait_secret", "bob_secret_tag", "ram_pk0", "ram_oom_until"):
+                if tok == "ram_pk0":
+                    continue   # 仅检查他人条目不含 ram_pk0，本人条目照常保留
+                self.assertNotIn(tok, blob, f"普通用户视图泄露敏感信息：{tok}")
+            r_other, r_own = vu["status"]["running"]
+            self.assertTrue(r_other["other"])
+            self.assertEqual(r_other["acct"]["ram"], 8.0)
+            self.assertNotIn("ram_shrunk", r_other)
+            self.assertNotIn("ram_fit", r_other)
+            self.assertNotIn("ram_pk0", r_other["use"])
+            self.assertEqual(r_own["ram_shrunk"], {"from": 24.0, "to": 6.0, "peak": 2.0})
+
+            w_other, w_own = vu["status"]["waiting"]
+            self.assertEqual((w_other["other"], w_other["state"], w_other["why"], w_other["pos"]),
+                             (True, "ram", "等待可用内存", {"n": 1, "barrier": True}))
+            self.assertNotIn("tag", w_other)
+            self.assertNotIn("starve_hold", w_other["pos"])
+            self.assertEqual((w_own["state"], w_own["pos"]["starve_hold"]),
+                             ("ram", "在跑手写 ram= 记账虚高（假性等内存）"))
+
+        for va in (va1, va2):
+            self.assertNotIn("ram_oom_until", va["status"]["room"])
+            self.assertEqual(va["status"]["room"]["ram_shrink_off"], "物理内存水位偏高")
+            self.assertEqual(va["status"]["running"][0]["ram_shrunk"], {"from": 32.0, "to": 8.0, "peak": 2.0})
+            self.assertEqual(va["status"]["waiting"][0]["state"], "ram")
+            self.assertIn("starve_hold", va["status"]["waiting"][0]["pos"])
+
 
 if __name__ == "__main__":
     unittest.main()

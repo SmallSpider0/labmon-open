@@ -1619,5 +1619,62 @@ class ScanTimingTest(UnitBase):
         self.assertTrue(all(r.get("b") is not None for r in ix["units"].values()))
 
 
+class RamPeakStabilityTest(UnitBase):
+    """#873：measure() 维护 ram_pk0 / ram_peak_t / ram_peak_ref、缓慢爬升防早缩与 SIGSTOP 挂起顺延。"""
+
+    def test_measure_ram_peak_tracking_slow_climb_and_sigstop(self):
+        t0 = 20000.0
+        j = {"key": "q1", "kind": "queue", "name": "train_s1", "project": "pa", "pid": 101, "t0": t0, "gpus": ["GPU-a"], "use": {}}
+        self.w.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40000, "free": 40000}]}
+        pr_run = {101: {"comm": "py", "state": "R", "ppid": 1, "sid": 101, "ticks": 0, "hpid": None}}
+        pr_stop = {101: {"comm": "py", "state": "T", "ppid": 1, "sid": 101, "ticks": 0, "hpid": None}}
+
+        def step(dt, gib, stopped=False):
+            with mock.patch.dict(self.w.measure.__globals__, {"mem_of": lambda p, pr: int(gib * self.m.GIB)}):
+                self.w.measure(j, [101], pr_stop if stopped else pr_run, [], {}, {}, [j], t0 + dt, gp_ok=True)
+            return dict(j["use"])
+
+        # 1) 首次采样初始化三字段，小幅波动（< max(0.25, 5%)）不重置 ram_peak_t
+        u1 = step(0, 2.0)
+        self.assertEqual((u1["ram_pk0"], u1["ram_peak_t"], u1["ram_peak_ref"]), (t0, t0, 2.0))
+        u2 = step(300, 2.1)   # +0.10 GiB < 0.25 GiB：不重置
+        self.assertEqual((u2["ram_peak_t"], u2["ram_peak_ref"]), (t0, 2.0))
+        self.assertGreater(u2["ram_peak"], 2.05)
+
+        # 2) 缓慢爬升：每 5 分钟涨 0.30 GiB（>= 0.25 GiB），持续刷新 ram_peak_t，永远达不到 RAM_STABLE_S=600s
+        for idx, (dt, gib) in enumerate(((600, 2.3), (900, 2.6), (1200, 2.9), (1500, 3.2), (1800, 3.5), (2100, 3.8))):
+            u = step(dt, gib)
+            self.assertEqual(u["ram_peak_t"], t0 + dt, f"step {idx} 应刷新 ram_peak_t")
+            self.assertFalse(self.m.ram_warm(u, t0 + dt, t0=t0))
+
+        # 3) 随后稳定 600s 达稳；若期间发生 SIGSTOP 挂起（按每 100s <= STATUS_STALE_S 连续采样），挂起秒数计入 sus_s 并同步顺延 ram_peak_t
+        j2 = {"key": "q2", "kind": "queue", "name": "train_s2", "project": "pa", "pid": 101, "t0": t0, "gpus": ["GPU-a"], "use": {}}
+
+        def step2(dt, gib, stopped=False):
+            with mock.patch.dict(self.w.measure.__globals__, {"mem_of": lambda p, pr: int(gib * self.m.GIB)}):
+                self.w.measure(j2, [101], pr_stop if stopped else pr_run, [], {}, {}, [j2], t0 + dt, gp_ok=True)
+            return dict(j2["use"])
+
+        step2(0, 2.0)
+        for dt in range(600, 2000, 100):
+            u_sus = step2(dt, 2.0, stopped=True)
+            self.assertFalse(self.m.ram_warm(u_sus, t0 + dt, t0=t0))
+        u_res = step2(2000, 2.0, stopped=False)  # 挂起累计 1300s：净观察 700s < 1800s 且 ram_peak_t 被顺延
+        self.assertGreaterEqual(u_res["sus_s"], 1299.0)
+        self.assertGreaterEqual(u_res["ram_peak_t"], t0 + 1299.0)
+        self.assertFalse(self.m.ram_warm(u_res, t0 + 2000, t0=t0))
+        u_ok = step2(3200, 2.0, stopped=False)   # 净观察 3200 - 1300 = 1900 >= 1800 且距顺延后 peak_t >= 600
+        self.assertTrue(self.m.ram_warm(u_ok, t0 + 3200, t0=t0))
+
+        # 次要建议 3 回归：挂起期短步长 dt_sus=0.4s 连续采样时 ram_peak_t 按 0.1s 精度累加，与 sus_s 一致零整秒截断漂移
+        j3 = {"key": "q3", "kind": "queue", "name": "train_s3", "project": "pa", "pid": 101, "t0": t0, "gpus": ["GPU-a"], "use": {}}
+        with mock.patch.dict(self.w.measure.__globals__, {"mem_of": lambda p, pr: int(2.0 * self.m.GIB)}):
+            self.w.measure(j3, [101], pr_stop, [], {}, {}, [j3], t0, gp_ok=True)
+            for k in range(1, 11):
+                self.w.measure(j3, [101], pr_stop, [], {}, {}, [j3], t0 + 0.4 * k, gp_ok=True)
+        self.assertAlmostEqual(j3["use"]["sus_s"], 4.0, places=1)
+        self.assertAlmostEqual(j3["use"]["ram_peak_t"], t0 + 4.0, places=1)
+
+
 if __name__ == "__main__":
     unittest.main()

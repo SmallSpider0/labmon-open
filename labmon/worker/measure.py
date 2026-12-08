@@ -857,6 +857,23 @@ def card_conc(j, on, jobs):
     return sum(len({id(o) for o in jobs if not _C.is_hold(o["name"]) and g in (o.get("gpus") or [])} | {id(j)}) for g in on) / len(on)
 
 
+def ram_shrink_gate_step(was, mem):
+    """整机物理内存水位滞回熔断唯一实现（#873，measure.mem_events 与 sched.ram_shrink_off_reason 共用）：
+    anon/limit >= RAM_SHRINK_STOP 停缩，< RAM_SHRINK_RESUME 恢复；中间带或单轮 mem 瞬态缺失保留原状态 was（对齐 thr_step）。"""
+    if not isinstance(mem, dict):
+        return bool(was)
+    lim, anon = mem.get("limit"), mem.get("anon")
+    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
+            and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
+        return bool(was)
+    ratio = float(anon) / float(lim)
+    if ratio >= _C.RAM_SHRINK_STOP - 1e-9:
+        return True
+    if ratio < _C.RAM_SHRINK_RESUME - 1e-9:
+        return False
+    return bool(was)
+
+
 class MeasureMixin:
 
     def press(self, t):
@@ -1016,7 +1033,10 @@ class MeasureMixin:
         stopped = any(procs[p].get("state") == "T" for p in pids)
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:
-                u["sus_s"] = round(u.get("sus_s", 0.0) + t - u["t"], 1)
+                dt_sus = t - u["t"]
+                u["sus_s"] = round(u.get("sus_s", 0.0) + dt_sus, 1)
+                if u.get("ram_peak_t") is not None:
+                    u["ram_peak_t"] = round(u["ram_peak_t"] + dt_sus, 1)
             prev_pticks = j.get("_pticks")
             if cur_pticks is not None and prev_pticks is not None:
                 # Windows GetProcessTimes 不向父进程累加已退出子进程 CPU：按 (pid, start) 逐成员差分再汇总，
@@ -1055,13 +1075,24 @@ class MeasureMixin:
                 u["util_s"], u["util_wall"] = u.get("util_s", 0) + sum(ut) / len(ut) * (t - u["t"]), u.get("util_wall", 0) + t - u["t"]
                 u["util_mean"] = round(u["util_s"] / u["util_wall"])
         u.setdefault("pk0", round(t))         # 从何时起量窗口核数（pks）：开跑的就是开跑时，接管旧 worker 的从接管起，满 CPU_WARM_S 才回收
+        ram_r = round(ram, 2)
+        new_pk = round(max(ram, u.get("ram_peak") or 0.0), 2)
+        u.setdefault("ram_pk0", round(t))     # 从何时起量内存峰值（#873）：接管旧 worker 无此字段时从接管起算（宁晚不早）
+        if u.get("ram_peak_t") is None or u.get("ram_peak_ref") is None:
+            u["ram_peak_t"] = round(t)
+            u["ram_peak_ref"] = new_pk
+        else:
+            ref = float(u["ram_peak_ref"])
+            if new_pk >= ref + max(_C.RAM_PEAK_STEP_GB, ref * _C.RAM_PEAK_STEP_FRAC) - 1e-9:
+                u["ram_peak_t"] = round(t)
+                u["ram_peak_ref"] = new_pk
         if stopped:
             u["sus_on"] = True
         else:
             u.pop("sus_on", None)
         if cur_pticks is not None:
             j["_pticks"] = cur_pticks
-        u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=round(ram, 2), ram_peak=round(max(ram, u.get("ram_peak") or 0), 2),
+        u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
                  vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),
                  vram_by=vb)
@@ -1070,25 +1101,48 @@ class MeasureMixin:
         u["with_gpu"] = sorted(set(u.get("with_gpu", [])) | set(card))[:8]
         return on
 
-    def mem_events(self, m, t=None):
+    def mem_events(self, m, t=None, started=None):
         """内存闸门（收不回的内存到上限的 GATE；页缓存内核会先回收，不算）与撞上限事件（#262）：
         - 良性文件页缓存回收（大文件读写/mmap 触发）：无 oom_kill 且 anon / limit < GATE 时抑制 failcnt 刷屏；
         - 真实内存高压（anon / limit >= GATE）：首次（或距上次记事件已满 FAILCNT_WIN_S 且无积压）立即记，
           时间窗内继续递增则折叠累计，窗满记一条带累计增量与高压峰值的摘要；
-        - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟。
+        - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟；跨重启恢复基线，容器重建计数归零平滑衔接（#873）。
         不改 oom_of 判定，也不改 status.json 里的原始 failcnt / oom_kill 字段。"""
-        if not m.get("limit"):
+        cur_st = started if started is not None else (self.info.get("started") if isinstance(getattr(self, "info", None), dict) else None)
+        if isinstance(cur_st, (int, float)) and not isinstance(cur_st, bool) and math.isfinite(cur_st) and cur_st > 0:
+            prev_st = getattr(self, "_prev_started", None)
+            if isinstance(prev_st, (int, float)) and cur_st - prev_st > 60.0:
+                # 容器重建/续租导致开机时刻明显变新：先清空旧容器遗留的 OOM 冷却、水位滞回与计数基线，再按新容器当下快照评估（#873）
+                self.failcnt_oom = 0
+                self.failcnt = None
+                self.ram_oom_until = 0.0
+                self.ram_shrink_hi = False
+            self._prev_started = float(cur_st)
+        self.ram_shrink_hi = ram_shrink_gate_step(getattr(self, "ram_shrink_hi", False), m)
+        if not m or not m.get("limit"):
             return
         now = _C.time.time() if t is None else t
         on = m["anon"] / m["limit"] >= _C.GATE
         if on != self.gate:
             self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
             self.gate = on
-        fc, oom = m.get("failcnt"), m.get("oom_kill")
+        raw_fc, raw_oom = m.get("failcnt"), m.get("oom_kill")
+        fc = float(raw_fc) if (isinstance(raw_fc, (int, float)) and not isinstance(raw_fc, bool) and math.isfinite(raw_fc) and raw_fc >= 0) else None
+        oom = int(raw_oom) if (isinstance(raw_oom, (int, float)) and not isinstance(raw_oom, bool) and math.isfinite(raw_oom) and raw_oom >= 0) else None
         fc_delta = int(fc - self.failcnt) if (fc is not None and self.failcnt is not None and fc > self.failcnt) else 0
         oom_delta = int(oom - self.failcnt_oom) if (oom is not None and self.failcnt_oom is not None and oom > self.failcnt_oom) else 0
-        self.failcnt, self.failcnt_oom = fc, oom
+        if fc is not None:
+            self.failcnt = fc
+        if oom is not None:
+            if self.failcnt_oom is not None and oom == 0 and self.failcnt_oom > 0:
+                # 无 started 信息但 cgroup oom_kill 计数明确归零重置（容器重建）：同步清零旧容器遗留冷却、计数与滞回水位
+                self.ram_oom_until = 0.0
+                self.failcnt = None
+                self.ram_shrink_hi = ram_shrink_gate_step(False, m)
+            # 仅有效数值更新基线（容器重建无 started 时 oom < prev 平滑归新值）；单轮缺失或脏值保留原基线不抹零
+            self.failcnt_oom = oom
         if oom_delta > 0:
+            self.ram_oom_until = max(getattr(self, "ram_oom_until", 0.0) or 0.0, now + _C.RAM_OOM_COOL_S)
             tot = self.failcnt_pend + fc_delta
             last_fc = fc if fc is not None else self.failcnt_last_fc
             peak = max(self.failcnt_peak, m["anon"]) if self.failcnt_peak is not None else m["anon"]

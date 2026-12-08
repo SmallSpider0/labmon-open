@@ -1089,5 +1089,243 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(sorted(w.hacc.s), ["a1", "bp"])                               # 份额的累加里只有记了 project、30 天内的
 
 
+class LiveRamForecastAndMultiHostTest(UnitBase):
+    """#873：在跑手写 ram= 收缩与竞争期 starve_hold 在 snapshot / simulate / shared_room / backlog_sched / plan_key / 多主机跨机时钟偏差中的全链路一致性。"""
+
+    def test_plan_key_tracks_live_ram_shrink_and_multi_host_clock_skew(self):
+        now = self.hosts.now()
+        root = self.d / "pa"
+        (root / "jobs").mkdir(parents=True)
+        (root / "jobs" / "q.txt").write_text("next_s1|true   # vram=4 ram=24 est_min=30\n")
+        (root / "jobs" / "bg.txt").write_text("run_s1|true   # vram=4 ram=24 est_min=120\n")
+        q = self.m.load_queue({"_slug": "qa", "root": str(root), "jobs": "jobs/q.txt", "project": "pa"})
+        q_bg = self.m.load_queue({"_slug": "qbg", "root": str(root), "jobs": "jobs/bg.txt", "project": "pb"})
+        os.makedirs(q["state"], exist_ok=True)
+        os.makedirs(q_bg["state"], exist_ok=True)
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        # 运行中任务手写 ram=24，起初未满 30 分钟：记账 24 GiB，剩余 45-24=21 < 24+8=32，next_s1 排在运行结束后
+        j_run = {
+            "key": "qbg", "kind": "queue", "name": "run_s1", "project": "pb", "tag": "t_ram",
+            "pid": 201, "t0": now - 1200, "gpus": ["GPU-a"], "ngpu": 1, "q": q_bg, "est_min": 120.0,
+            "est": {"ram": 24.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 1200, "ram_peak_t": now - 900, "ram_peak_ref": 2.0,
+                    "vram_by": {"GPU-a": 2048.0}, "cores": 1.0},
+        }
+        self.w.running = {j_run["key"]: j_run}
+        self.w.queue_durs([q, q_bg])
+        req = self.m.queue_req(q, {"name": "next_s1", "cmd": "true", "ngpu": 1, "vram": 4.0, "ram": 24.0, "est_min": 30.0, "tag": "t_ram",
+                                   "excl": None, "cpus": 2, "io": None, "deps": [], "deps_any": [], "gang": None, "gn": None})
+        self.w.prep(req, now, {})
+        pol = self.m.POLICY
+        self.w.forecast([q], [req], {}, now, pol)
+        t_start_before = self.w.starts.get((req["key"], req["name"]))
+        self.assertIsNotNone(t_start_before)
+        self.assertGreater(t_start_before, now + 60)
+
+        # 稳态轻微实测抖动（+0.08 GiB）不改 acct.ram 取整，不打穿 plan_key 缓存
+        k0 = self.w.plan_key
+        j_run["use"]["ram"] = 2.08
+        self.w.forecast([q], [req], {}, now + 10, pol)
+        self.assertEqual(self.w.plan_key, k0)
+
+        # P1-2：无已收缩任务时（acct.ram 未变），物理水位跨过 0.75 或 OOM 冷却激活，当轮立刻刷新 plan_key
+        self.w.info["mem"] = {"limit": 48.0, "anon": 37.0, "oom_kill": 0, "failcnt": 0}
+        self.w.forecast([q], [req], {}, now + 12, pol)
+        k_hi = self.w.plan_key
+        self.assertNotEqual(k_hi, k0)
+        self.w.info["mem"] = {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0}
+        self.w.forecast([q], [req], {}, now + 14, pol)
+        self.assertEqual(self.w.plan_key, k0)
+        self.w.ram_oom_until = now + 3600
+        self.w.forecast([q], [req], {}, now + 15, pol)
+        k_oom = self.w.plan_key
+        self.assertNotEqual(k_oom, k0)
+        self.assertNotEqual(k_oom, k_hi)   # 物理高水位与 OOM 冷却互切时 plan_key 必变（不以单 bool 压缩）
+        # 借用机下叠加/解除 OOM 冷却同样立刻刷新 plan_key
+        self.w.ovr = [{"kind": "guest", "target": None}]
+        self.w.forecast([q], [req], {}, now + 15.5, pol)
+        k_g_oom = self.w.plan_key
+        self.w.ram_oom_until = 0.0
+        self.w.forecast([q], [req], {}, now + 15.8, pol)
+        self.assertNotEqual(self.w.plan_key, k_g_oom)
+        self.w.ovr = []
+        self.w.forecast([q], [req], {}, now + 16, pol)
+        self.assertEqual(self.w.plan_key, k0)
+
+        # simulate() 传过期 ram_oom_until（<= now）不误判为仍在 OOM 冷却中
+        S_exp = dict(self.m.sim_snapshot(self.w.snapshot({}, now=now), None), ram_oom_cool=False, ram_oom_until=now - 10)
+        self.assertFalse(self.m.ram_in_oom_cool(S_exp, now))
+        pol_c = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+        S_exp["jobs"] = [{
+            "key": "r_exp", "lane": "lb", "project": "pb", "name": "b_var_s1", "tag": "tv",
+            "t0": now - 2200, "t1": now + 3600, "gpus": [], "vram": {}, "ram": 30.0, "cpu": 1.0,
+            "excl": None, "hold": False, "ngpu": 0, "ram_src": "同名 近 3 次峰值 ×1.1", "ram_shrunk": None,
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0},
+            "cards": 0.0, "gang": None, "c_spans": [],
+        }]
+        q_a = {"key": "la", "kind": "queue", "project": "pa", "par": 1, "since": now - 60, "allowed": None,
+               "jobs": [{"name": "a1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 6.0, "ram_src": "提示值", "excl": None,
+                         "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}]}
+        q_b = {"key": "lb2", "kind": "queue", "project": "pb", "par": 1, "since": now - 5 * 3600, "allowed": None,
+               "jobs": [{"name": "b_var_s2", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 24.0, "ram_src": "提示值", "excl": None,
+                         "cpus": 2, "cpu_src": "提示值", "tag": "tv", "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}]}
+        out_exp, _ = self.m.simulate(now, S_exp, [q_a, q_b], set(), pol=pol_c, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0})
+        t0_exp = {e["name"]: e["t0"] for e in out_exp}
+        # ram_oom_until 已过期：同变体 b_var_s1 峰值 2 GiB 生效，Bob 虚高 24 GiB 被暂缓反超，Alice 先在 now 开跑
+        self.assertEqual(t0_exp["a1"], now)
+        self.assertGreater(t0_exp["b_var_s2"], now)
+
+        # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
+        j_run["use"]["ram_pk0"] = now - 2000
+        j_run["use"]["ram_peak_t"] = now - 700
+        self.w.forecast([q], [req], {}, now + 20, pol)
+        self.assertNotEqual(self.w.plan_key, k0)
+        t_start_after = self.w.starts.get((req["key"], req["name"]))
+        self.assertIsNotNone(t_start_after)
+        self.assertLessEqual(t_start_after, now + 30)
+
+        # 多主机（Hosts）：同伴机 h2 时钟快 600s，但 h2.use.t 与 h2.use.ram_pk0/ram_peak_t 均按 h2 自钟相减
+        # live_ram_peaks 对同伴机传 t_ref=None，完全免疫跨机时钟偏差
+        t_h2 = now + 600.0
+        self.hosts.status(
+            "h2", age=-600.0,
+            running=[{
+                "project": "pb", "name": "peer_var_s1", "tag": "t_p", "t0": t_h2 - 2200, "hold": False, "gpus": ["GPU-b"],
+                "use": {"t": t_h2, "ram": 2.5, "ram_peak": 2.5, "ram_pk0": t_h2 - 2200, "ram_peak_t": t_h2 - 800, "ram_peak_ref": 2.5},
+            }],
+        )
+        self.w.peer_t = 0
+        self.w.peers(now, every=0)
+        peaks = self.w.live_ram_peaks(pol, now=now)
+        self.assertEqual(peaks.get(self.m.hist_key({"project": "pb", "name": "peer_var_s2", "tag": "t_p"}, "tag_name")), 2.5)
+
+    def test_shared_room_and_backlog_sched_match_admit_ram_est_and_starve_hold(self):
+        now = self.hosts.now()
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        # 未满 30 分钟的在跑手写 ram=30 峰值仅 2 GiB：单机 place 与 shared_room -> _RoomHost.place 均必须返回 ram_est
+        j_run = {
+            "key": "q0|bg", "kind": "queue", "name": "bg", "project": "pc", "tag": None,
+            "pid": 301, "t0": now - 600, "gpus": ["GPU-a"], "ngpu": 1, "est_min": 60.0,
+            "est": {"ram": 30.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 600, "ram_peak_t": now - 300, "ram_peak_ref": 2.0,
+                    "vram_by": {"GPU-a": 2048.0}, "cores": 1.0},
+        }
+        self.w.running = {j_run["key"]: j_run}
+        S = self.m.sim_snapshot(self.w.snapshot({}), None)
+        S["jobs"][0]["t1"] = now + 3600
+        sr = self.m.shared_room(S, S["jobs"], now, nrun=1)
+        H = self.m._RoomHost(json.loads(json.dumps(sr)))
+        x_chk = {"key": "q1|b1", "name": "b1", "project": "pb", "ngpu": 1, "vram": 4.0, "src": "提示值",
+                 "ram": 16.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值", "excl": None, "tag": None,
+                 "dur": 30.0, "hold": False, "allowed": None}
+        S1 = dict(S, jobs=list(S["jobs"]), holds={}, gholds={})
+        self.m.place(x_chk, S1, now)
+        self.m.place(x_chk, H.at(now), now)
+        self.assertEqual((S1["code"], H.S["code"]), ("ram_est", "ram_est"))
+
+        # backlog_sched 与 simulate 同口径：竞争态下 Bob 5 小时虚高 ram_est 请求被暂缓反超，Alice（份额更优、小内存）先排上
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+        row_a = {"name": "a1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 6.0, "ram_src": "提示值", "excl": None,
+                 "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}
+        row_b = {"name": "b1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 16.0, "ram_src": "提示值", "excl": None,
+                 "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}
+        out_bl, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b]}],
+            {"t": sr}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0},
+        )
+        by_name = {e["name"]: e["t0"] for e in out_bl}
+        self.assertEqual(by_name["a1"], now)
+        self.assertGreater(by_name["b1"], now)
+
+        # P1-2：room_key 在低水位 mem_anon 连续波动时保持恒等（不打穿全池积压缓存），跨过 0.75 时立刻变化
+        sr_lo1 = dict(sr, mem_anon=6.2)
+        sr_lo2 = dict(sr, mem_anon=28.9)
+        sr_hi = dict(sr, mem_anon=36.0)   # 36 / 48 == 0.75
+        self.assertEqual(self.m.room_key(sr_lo1), self.m.room_key(sr_lo2))
+        self.assertNotEqual(self.m.room_key(sr_lo2), self.m.room_key(sr_hi))
+
+        # P1-3a：cuse=None 时 backlog_sched 仍经唯一 is_contended_at 识别多人竞争态，与 cuse 非空保持一致暂缓虚高 ram_est 反超
+        out_bl_nocuse, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b]}],
+            {"t": sr}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse=None,
+        )
+        by_nc = {e["name"]: e["t0"] for e in out_bl_nocuse}
+        self.assertEqual(by_nc["a1"], now)
+        self.assertGreater(by_nc["b1"], now)
+
+        # P1-3b：本机私有 plan 里排在未来 t0=now+7200 的大内存行，绝不误计入此刻（dur=30m）窗口、不得误剥夺 Bob 此刻可放行的 4 小时提权
+        S_fut = self.m.sim_snapshot(self.w.snapshot({}), None)
+        S_fut["jobs"] = [{
+            "key": "priv_fut", "lane": "l_priv", "project": "pc", "name": "priv_big",
+            "t0": now + 7200, "t1": now + 10800, "gpus": ["GPU-a"], "vram": {"GPU-a": 4096.0},
+            "ram": 36.0, "cpu": 2.0, "excl": None, "tag": None, "hold": False, "ngpu": 1,
+            "ram_src": "提示值", "ram_shrunk": None, "use": {"ram": 2.0, "ram_peak": 2.0}, "cards": 0.1,
+        }]
+        sr_fut = self.m.shared_room(S_fut, S_fut["jobs"], now, nrun=0)
+        # 单卡只够放 1 条（vram=30 GiB / total=40 GiB），Bob 5h 申请 16 GiB 且带 HINT_GUARD，但此刻空闲内存充足放得下，必优先于 Alice 在 t=now 开跑
+        row_a_bigv = dict(row_a, vram=30.0)
+        row_b_fit = dict(row_b, vram=30.0, ram=16.0, ram_src="提示值（高于旧历史 4.0 GiB）", dur=30.0)
+        out_fut, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a_bigv]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b_fit]}],
+            {"t": sr_fut}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0},
+        )
+        by_fut = {e["name"]: e["t0"] for e in out_fut}
+        self.assertEqual(by_fut["b1"], now)
+        self.assertGreater(by_fut["a1"], now)
+
+        # 切面 B 回归：6h 冷却结束后 oom_kill > oom0 的永久禁缩任务不进 shared_room["ram_hint"]、room_key 随其变化，
+        # 且 backlog_sched 不会误判 ram_est 剥夺 Bob 4 小时防饿死提权；同伴机 OOM 冷却或 oom_kill > oom0 同样不进 live_ram_peaks
+        self.w.info["mem"] = {"limit": 48.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}
+        self.w.ram_oom_until = 0.0
+        j_run["oom0"] = 0
+        self.w.running = {j_run["key"]: j_run}
+        S_oom = self.m.sim_snapshot(self.w.snapshot({}, now=now), None)
+        S_oom["jobs"][0]["t1"] = now + 3600
+        sr_oom = self.m.shared_room(S_oom, S_oom["jobs"], now, nrun=1)
+        self.assertNotIn("ram_hint", sr_oom)
+        self.assertNotEqual(self.m.room_key(sr_oom), self.m.room_key(sr))
+        H_oom = self.m._RoomHost(json.loads(json.dumps(sr_oom)))
+        self.m.place(x_chk, H_oom.at(now), now)
+        self.assertEqual(H_oom.S["code"], "ram")
+        # 复核同伴机 live_ram_peaks 过滤：同伴机处于 OOM 冷却或任务 oom_kill > oom0 均跳过
+        peer_st = {
+            "h_cool": {
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {"ram_shrink_off": "近期容器 OOM 冷却中"},
+                "running": [{"project": "pb", "name": "v_s1", "tag": "tv", "t0": now - 2200, "hold": False, "oom0": 1,
+                             "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0}}],
+            },
+            "h_lock": {
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {},
+                "running": [{"project": "pb", "name": "v_s2", "tag": "tv", "t0": now - 2200, "hold": False, "oom0": 0,
+                             "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0}}],
+            },
+            # 借用机处于 OOM 冷却期：ram_shrink_off 被“借来的主机禁缩”遮蔽，但 room.ram_oom_until > st.t（按同伴自钟），仍须跳过
+            "h_guest_cool": {
+                "t": now + 600,
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {"ram_shrink_off": "借来的主机禁缩", "ram_oom_until": round(now + 4200)},
+                "running": [{"project": "pb", "name": "v_s3", "tag": "tv", "t0": now - 1600, "hold": False, "oom0": 1,
+                             "use": {"t": now + 600, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 1600, "ram_peak_t": now - 200, "ram_peak_ref": 2.0}}],
+            },
+        }
+        self.assertEqual(self.m.live_ram_peaks([], peer_st=peer_st, pol=pol, now=now), {})
+
+
 if __name__ == "__main__":
     unittest.main()

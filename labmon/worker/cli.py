@@ -355,10 +355,12 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         gw = [w for w in j.get("gang_with") or [] if not scoped or (len(w) >= 2 and w[0] in projs)]
         gang = "，成组 %s（与 %s 一起开跑）" % (j["gang"], "、".join("%s（%s）" % (w[1], w[0]) for w in gw) or "—") if j.get("gang") else ""
         cores = (j.get("acct") or {}).get("cpu")
+        rsh = j.get("ram_shrunk")
+        rsh_s = "，内存已按实测收缩为 %g GiB（原 %g，峰 %g）" % (rsh["to"], rsh["from"], rsh["peak"]) if isinstance(rsh, dict) and rsh.get("to") is not None else ""
         rel = "，显存已让出（GPU 段 %s 结束）" % _C.now_str(j["vrel"])[11:16] if j.get("vrel") else ""   # #582
-        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s%s）%s" % (
+        lines.append("  运行 %s：%s（PID %d，%s 起，GPU %s%s%s%s%s）%s" % (
             j.get("queue") or "单元 " + str(j.get("project")), j["name"], j["pid"], _C.now_str(j["t0"]),
-            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", rel, gang, _S.shrunk_text(j.get("est"))))
+            ",".join(j.get("gpus") or []) or "无", "，CPU 记 %g 核" % cores if cores else "", rsh_s, rel, gang, _S.shrunk_text(j.get("est"))))
     for w in st.get("waiting") or []:               # 排位与预计开始取状态里的 pos、start，与看板的等待表一致；被临时指令挡住的没有排位
         if scoped and w.get("project") not in projs:
             continue
@@ -369,6 +371,8 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
                 starve_s_txt = "，等满 %d 分钟排到最前（已由主机 %s 预约排空，本机不陪等）" % (pos["starve"], pos["hold_host"])
             else:
                 starve_s_txt = "，等满 %d 分钟排到最前" % pos["starve"]
+        elif pos and pos.get("starve_hold"):
+            starve_s_txt = "，竞争期疑似虚高 ram= 暂缓防饿死反超"
         rank = "（排第 %d%s%s，预计开始 %s）" % (pos["n"], starve_s_txt, "，屏障" if pos.get("barrier") else "",
                                           ("马上" if start <= st.get("t", 0) + 60 else _C.now_str(start)[5:16]) if start else "—") if pos else ""
         lines.append("  等待 %s%s：%s%s%s" % (

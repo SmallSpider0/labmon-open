@@ -60,6 +60,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.storage = None                   # 本地盘：各项目的缓存与单格临时、labmon 之外的新写入（LocalDisk.summary）；共享盘上各项目目录（看板按它把共享盘用量分到项目）
         self.gate, self.failcnt, self.ovr, self.seen = False, None, [], set()
         self.failcnt_oom, self.failcnt_t, self.failcnt_pend, self.failcnt_peak, self.failcnt_last_fc = None, None, 0, None, None
+        self._prev_started = None             # 上一份状态的容器/主机启动时刻（用于区分同容器停机 OOM 与容器重建计数归零，#873）
         self.uwin = {}                        # 卡 UUID → 近 UTIL_WIN_S 秒的 (时刻, 利用率)：「在用时多高」，保活在的那几轮不记（util10，fit 用）
         self.bwin = {}                        # 卡 UUID → 近 BUSY_WIN_S 秒的 (时刻, 利用率)：「吃满程度」，只有保活的那几轮记 0（gpu_busy，页面用，#51）
         self.bka = {}                         # 卡 UUID → 这一轮只有保活时保活顶出来的原值（gpu_busy 的 ka）
@@ -77,6 +78,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.away_end = None                  # 借来的主机上对方说好不用、却回来了：{until: 作废的是到几点的那次, t: 何时, why}（end_away）
         self.away_base = None                 # 这次说好不用：开始时刻、开始时对方已有的 GPU 进程、之后新进程连着出现的轮数 {until, t0, pids, n}（guest_scan）
         self.oom_n, self.oom_ours, self.hit = None, 0, None   # 容器 oom_kill 计数（上一轮）、其间被杀的我们的任务数、最近一次杀了别人进程的时刻
+        self.ram_shrink_hi, self.ram_oom_until = False, 0.0   # 运行中手写 ram= 收缩：物理水位滞回熔断态、容器 OOM 冷却截止时刻（#873）
         self.squeezed = {}                    # 任务名 → 被挤掉（借来的主机上被对方挤掉、同卡让出显存的任务回卡）、重新排队的次数
         self.vback_keys = set()               # 显存让出后又回卡的同类键（hist_key 各档，#582）：本 worker 里同类不再让出（用量行收尾才写）
         self._vrel_ok = (None, {})            # 同类历史能不能让出显存的缓存 (hist_v, {(项目, tag, 去种子名): bool})
@@ -902,7 +904,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                             **({"nice": nice_inc} if nice_inc else {})}))
         if os.path.exists(base + ".why"):
             os.remove(base + ".why")
-        self.running[r["key"]] = dict(r, t0=_C.time.time(), gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]))
+        self.running[r["key"]] = dict(r, t0=_C.time.time(), gpus=[c["uuid"] for c in gpus], use={}, pstart=_C.pstart(r["pid"]), oom0=_M.oom_kills())
         self._init_cspan(self.running[r["key"]])
         extra = ("；" + r["flex"] if r.get("flex") else "") + ("，降优先级 nice +%d" % nice_inc if nice_inc else "")
         self.event("grant", "放行 %s 的单元 %s（%s）%s" % (r["project"], r["name"], "，".join("GPU %d" % c["i"] for c in gpus) or "不用 GPU", extra),
@@ -1275,6 +1277,23 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if fresh and isinstance(dg, dict):
                 self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb")}
                 self.disk_gate["on"] = bool(self.disk_gate.get("on"))
+            now_t = _C.time.time()
+            old_info = old.get("info") if isinstance(old.get("info"), dict) else {}
+            old_st = old_info.get("started")
+            self._prev_started = (float(old_st)
+                                  if isinstance(old_st, (int, float)) and not isinstance(old_st, bool) and math.isfinite(old_st) and old_st > 0 else None)
+            old_mem = old_info.get("mem") if isinstance(old_info.get("mem"), dict) else {}
+            old_oom = old_mem.get("oom_kill")
+            # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）
+            self.failcnt_oom = (int(old_oom)
+                                if isinstance(old_oom, (int, float)) and not isinstance(old_oom, bool) and math.isfinite(old_oom) and old_oom >= 0 else None)
+            rm_all = old.get("room") if isinstance(old.get("room"), dict) else {}
+            rm_old = rm_all if fresh else {}
+            self.ram_shrink_hi = bool(rm_old.get("ram_shrink_hi")) or (rm_old.get("ram_shrink_off") == "物理内存水位偏高")
+            # 容器 OOM 禁缩冷却长达 RAM_OOM_COOL_S（6h），独立按截止时间恢复且封顶至 now + RAM_OOM_COOL_S，不受短期 STATUS_STALE_S 门控（#873）
+            ou = rm_all.get("ram_oom_until")
+            self.ram_oom_until = (min(float(ou), now_t + _C.RAM_OOM_COOL_S)
+                                  if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou) and ou > now_t else 0.0)
             if fresh:
                 for g in (old.get("info") or {}).get("gpus") or []:
                     if isinstance(g, dict) and g.get("uuid") and g.get("unacct_busy"):
@@ -1330,7 +1349,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         gone = bool(state_gone or not os.path.isdir(q["state"]))
         job = dict(jh, name=name, cmd=cmd, kind="queue", pid=pid, t0=t0, q=q, project=q["project"], stop=q["stop"],
                    gpus=gpus, use=use, oom0=old.get("oom0"), fc0=old.get("fc0"), owner_gpu=old.get("owner_gpu"), io_sus=old.get("io_sus"),
-                   cpu_fit=old.get("cpu_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"),
+                   cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"), gang_with=old.get("gang_with"), gang_stop=old.get("gang_stop"),
                    killing=old.get("killing"))
         if att:
             job["attempt"] = att
@@ -1482,7 +1501,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 use.pop("sus_on", None)
                 self.running[key] = dict(req, t0=os.path.getmtime(base + ".ok"), gpus=gpus, use=use,
                                          est=old.get("est") or _S.estimate(self.hist, req, resets=getattr(self, "hist_resets", None)), pstart=_C.pstart(pid), io_sus=old.get("io_sus"),
-                                         cpu_fit=old.get("cpu_fit"))
+                                         oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"))
                 continue
             out.append(req)
         return out
@@ -1620,7 +1639,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         # 保活另记启动时刻（epoch 秒，状态的 gpu_procs[].t0：worker status 写“几点起”，#61）
         self.gprocs = [dict({k: v for k, v in g.items() if k != "_j"}, **({"t0": round(_C.started_at(g["pid"]) or 0) or None}
                                                                          if g["pid"] and (g["owner"] == "keepalive" or g["ka"]) else {})) for g in gp]
-        self.mem_events(m, t)
+        self.mem_events(m, t, started=h.get("started"))
 
     def void_check(self, jobs, cards_on, gp, extra, unacct=None):
         """独占任务运行中被打扰（intruders：同卡、整机独占时同机有别的，未归因外部活跃占卡，或 labmon 之外占了 VOID_CPU 核以上）连着两轮就作废。
@@ -2041,7 +2060,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             reqs = self._refresh_par_reqs(reqs, cur_dead)
         self.gang_sync(now)                       # 成组：认组、读同伴的 gang.json，在跑的成员该停的跟着停（gang_watch）
         reqs = self.gang_doomed(reqs, now)        # 同一次开跑的同伴在这边跟上之前就失败了：没开跑的也记失败
-        prep_snap = self.snapshot(limits) if reqs else None
+        prep_snap = self.snapshot(limits, now=now) if reqs else None
         for r in reqs:
             self.prep(r, now, limits, snap=prep_snap)
         lap("依赖与预处理")
@@ -2056,12 +2075,22 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.io_suspect(now)                      # 只记录：已跑过同类历史 1.5 倍、共享盘又慢的任务记一条事件（用 share 里 peers 读的同机任务）
         waiting += [dict(r, why=(r["held"] or r["dep"])[1]) for r in reqs if r["held"] or r["dep"]]     # 被临时指令、依赖挡住的不参与排队（没有排位）
         rest_box = [()]
+        live_ram = self.live_ram_peaks(pol, now=now) if (contended and admit_reqs) else {}
+        snap_box = [None]
+
+        def _cur_ram_snap():
+            if snap_box[0] is None:
+                snap_box[0] = self.snapshot(limits, gpus, apps, reclaim_ka=True)
+            return snap_box[0]
 
         def place_tick(r):
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
-            return self.place(r, S)
+            res = self.place(r, S)
+            if res is None or r.get("code") == "gang_hold":
+                snap_box[0] = None
+            return res
 
         self._tick_pol = pol
         self._tick_ka_buf = (gpus, apps)
@@ -2070,7 +2099,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                                  place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
                                  cuse=cuse, contended=contended,
-                                 active_runs=self.active_gpu_runs(now, pol))
+                                 active_runs=self.active_gpu_runs(now, pol),
+                                 ram_snap=_cur_ram_snap, live_peaks=live_ram)
             pool_holds = []
             seen_ph = set()
             for r, why, pos in admit_out:
@@ -2469,6 +2499,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         for w in waiting:                         # 原因里的数字（已等几分钟、剩几 GiB）每轮都变，按去掉数字后的类别去重
             # 因 CPU 被挡的算一类：可放核数随 labmon 之外的占用抖动，原因会在“按记账只剩”“labmon 之外占着”、带不带“封顶为”之间来回换
             cat = ("cpu" if w.get("code") in _C.CPU_CODES
+                   else "ram" if w.get("code") in _C.RAM_CODES
                    else ("pool_hold:" + str((w.get("pos") or {}).get("hold_host") or "")) if w.get("code") == "pool_hold_other"
                    else re.sub(r"[\d.]+", "#", w["why"]))
             if self.noted.get(w["key"]) != cat:
@@ -2579,9 +2610,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     def write_status(self, queues, waiting, limits, pol, use, now, cuse=None, contended=False):
         """写 status.json（看板探针读；字段是看板 ↔ worker 的契约，tests/test_contract.py 守着）。"""
-        S = self.snapshot(limits)
+        S = self.snapshot(limits, now=now)
         u10 = self.util10(now)                # 各卡「在用时多高」：fit、cpu_fit 与并行清单加行门槛（local_cards）用
         self.cpu_hints(S, u10)
+        self.ram_hints(now)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
         wait_gpu = sorted(_S.wait_gpu_projs(waiting))
         _C.write(self.p.status, json.dumps({
@@ -2625,7 +2657,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                      **({"holds": {k: {"cards": list(v["cards"]), "until": v["until"] and round(v["until"])} for k, v in self.excl_hold.items()}}
                         if self.excl_hold else {}),
                      **({"gholds": {k: {"gang": list(h["gang"]), "name": h["name"], "until": h["until"] and round(h["until"]), "job": h["job"]}
-                                    for k, h in self.gang_hold.items()}} if self.gang_hold else {})},
+                                    for k, h in self.gang_hold.items()}} if self.gang_hold else {}),
+                     **({"ram_shrink_off": S["ram_shrink_off"]} if S.get("ram_shrink_off") else {}),
+                     **({"ram_shrink_hi": True} if getattr(self, "ram_shrink_hi", False) else {}),
+                     **({"ram_oom_until": round(self.ram_oom_until)} if (getattr(self, "ram_oom_until", 0.0) or 0.0) > now else {})},
             "queues": [{"root": q["root"], "jobs": q["jobs"], "gpus": q["gpus"], "project": q["project"], "stop": q["stop"],
                         "empty": q.get("empty", False), "sleeping": bool(q.get("sleeping")), "empty_since": q.get("empty_since"),
                         "added_t": q.get("added_t"), "dur": self.durs.get(q["key"], {}),
@@ -2664,11 +2699,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                       "wait": wait_gpu,
                       "run": self.own_runs(now),
                       **({"pool": pol["pool"]} if pol.get("pool_hosts") else {})},   # use 只算这个池的成员主机（#683）；池外主机不带
-            "running": [dict(self.job_view(j), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
+            "running": [dict(self.job_view(j, now=now), t0=j["t0"], vram=j.get("vram"), excl=j.get("excl"), est_min=j.get("est_min"),
                              oom0=j.get("oom0"), fc0=j.get("fc0"), owner_gpu=j.get("owner_gpu"), wait=j.get("wait"), cpus=j.get("cpus"), io=j.get("io"),
                              io_sus=j.get("io_sus"),   # 记过读写拥塞嫌疑的时刻（io_suspect；接管时找回，同一任务不重复记）
                              # 这一次运行判过的开跑核数给少、给多（cpu_hints，#46）：看板据此出只给实验会话的 cpu_low:、cpu_high:，按 cls 合并同类（#91）
                              cpu_fit=dict(j["cpu_fit"], **_S.cpu_cls(j)) if j.get("cpu_fit") else None,
+                             **({"ram_fit": dict(j["ram_fit"], **_S.cpu_cls(j))} if j.get("ram_fit") else {}),
                              # 成组（#180）：组名、人数、一起开跑的同伴 [[主机, 任务]]、跟着同伴停下的 {kind, why, sent}（接管时找回）
                              gang=j.get("gang"), gn=j.get("gn"), gang_with=j.get("gang_with"), gang_stop=j.get("gang_stop"),
                              # 受控人工终止进行中状态（#340，仅含 epoch 秒，接管时找回）
@@ -2677,12 +2713,13 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              # 共享清单的池 id（#671）：来源已撤（借用进入归还阶段）时重启，shared_regs 按它把那条清单带成收尾车道，接管不丢共享身份
                              shared=(j.get("q") or {}).get("shared"))
                         for j in self.running.values()],
-            "external": [dict(self.job_view(e), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
+            "external": [dict(self.job_view(e, now=now), t0=e["t0"]) for e in self.ext.values()],   # 开始时刻同 running[]：epoch 秒 t0
             "waiting": [{"kind": w.get("kind", "queue"), "queue": w["q"]["jobs"] if w.get("q") else None, "root": w["q"]["root"] if w.get("q") else None,
                          "project": w.get("project") or (w["q"]["project"] if w.get("q") else None), "name": w["name"],
                          "shared": (w["q"].get("shared") if w.get("q") else None),
                          "gpu_n": (0 if _C.is_hold(w["name"]) else w.get("ngpu")) if w.get("name") else None,
                          "code": w.get("code"),
+                         **({"tag": w["tag"]} if w.get("tag") else {}),
                          "excl": w.get("excl"), "est": w.get("est"), "why": w["why"], "since": w["since"], "cpus": w.get("cpus"), "io": w.get("io"),
                          "cpu_wait": w.get("cpu_wait"),          # 一直因 CPU 被挡满 CPU_ALERT_S 后写已挡了多少秒（note_waits），看板据此告警；没满为 None
                          "miss": bool(w.get("miss")),            # 缺本地文件又补不了（Worker.place 定的）：看板的提醒与主机页按它认
@@ -2707,16 +2744,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             c = self.envc[q["key"]] = (ck, _Q.env_of(q, shared_root=sr))
         return c[1]
 
-    def job_view(self, j):
+    def job_view(self, j, now=None):
         """运行中任务写进 status.json 的公共部分：命令与日志末尾供页面展开看，估计值与记账供核对准入。"""
         q = j.get("q")
         lg = os.path.join(q["logs"], j["name"] + ".log") if q else j.get("log")
-        a = self.acct(j) if not j.get("ext") else None
+        a = self.acct(j, detail=True, now=now) if not j.get("ext") else None
         return {"kind": j.get("kind", "queue"), "queue": q["jobs"] if q else None, "root": q["root"] if q else None,
                 "project": j.get("project"), "name": j["name"], "pid": j["pid"], "gpus": j["gpus"], "tag": j.get("tag"),
                 "hold": _C.is_hold(j["name"]),
                 "stop": j.get("stop"), "use": j.get("use", {}), "cmd": j.get("cmd", ""), "est": j.get("est"),
                 "acct": {"ram": round(a["ram"], 2), "vram": round(sum(a["vram"].values())), "cpu": round(a["cpu"], 2)} if a else None,
+                **({"ram_shrunk": a["ram_shrunk"]} if a and a.get("ram_shrunk") else {}),
                 "vrel": j.get("vrel"),            # 显存已让出：GPU 段结束的时刻（#582，vram_release），没让出为 None
                 "log": (os.path.relpath(lg, q["root"]) if q else lg) if lg else None, "tail": _C.log_tail(lg) if lg else []}
 

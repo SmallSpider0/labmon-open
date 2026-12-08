@@ -2150,6 +2150,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
         for k in VIEW_INTERNAL:
             nst.pop(k, None)
+        if isinstance(st.get("room"), dict) and ("ram_oom_until" in st["room"] or "ram_shrink_hi" in st["room"]):
+            nst["room"] = {k: v for k, v in st["room"].items() if k not in ("ram_oom_until", "ram_shrink_hi")}
         if isinstance(st.get("disk"), dict):
             nst["disk"] = {**st["disk"], "now": None}
         if exclude_projs and isinstance(st.get("share"), dict):
@@ -2252,6 +2254,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
     for k in VIEW_INTERNAL:
         nst.pop(k, None)
+    if isinstance(st.get("room"), dict) and ("ram_oom_until" in st["room"] or "ram_shrink_hi" in st["room"]):
+        nst["room"] = {k: v for k, v in st["room"].items() if k not in ("ram_oom_until", "ram_shrink_hi")}
     if isinstance(st.get("throttle"), dict):
         th = dict(st["throttle"])
         if isinstance(th.get("over"), list):

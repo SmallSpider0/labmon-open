@@ -50,8 +50,11 @@ def fit_snapshot(st):
         if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
             ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
+    mem_info = info.get("mem") if isinstance(info.get("mem"), dict) else {}
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
              "vram": {}, "ram": acct(j, "ram"), "cpu": acct(j, "cpu"), "excl": j.get("excl"), "tag": j.get("tag"), "hold": bool(j.get("hold")),
+             "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": j.get("ram_shrunk"),
+             **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
     by = {j["name"]: j for j in jobs}
     gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None) for g in st.get("gpu_procs") or []   # 独占的判断（intruders）要看卡上有谁；
@@ -67,7 +70,9 @@ def fit_snapshot(st):
               "unacct_why": g.get("unacct_why") or "",
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
-    return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": (info.get("mem") or {}).get("limit"),
+    return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
+            "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"),
+            "ram_oom_cool": _S.ram_in_oom_cool(room, st.get("t")), "ram_shrink_off": room.get("ram_shrink_off"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
             "cpu_cap": room.get("cpu_cap"), "cpu_room": None if room.get("cpu") is None else room["cpu"] + sum(j["cpu"] for j in jobs),
             "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "tags": (st.get("limits") or {}).get("tags") or {},
@@ -189,6 +194,7 @@ class FitHost:
             return None                                   # 没有屏障：在等的上一轮都没放行，资源放得下的新来的照放
         me = {"kind": "queue", "key": x["key"], "project": x["project"], "name": x["name"], "since": t, "dur": x["dur"],
               "ngpu": x.get("ngpu", 0), "excl": x.get("excl"),
+              "ram": x.get("ram"), "ram_src": x.get("ram_src"), "tag": x.get("tag"),
               "charge": _S.charge_hours(x.get("cards", 0), x["dur"])}
         reqs = []
         for i, wt in enumerate(self.st.get("waiting") or []):
@@ -203,7 +209,7 @@ class FitHost:
             reqs.append({"kind": wt.get("kind") or "queue", "key": ("wait", i), "project": wt.get("project"), "name": wt["name"],
                          "since": float(since), "dur": None,
                          "ngpu": wt["gpu_n"] if wt.get("gpu_n") is not None else (0 if _C.is_hold(wt["name"]) else 1),
-                         "excl": wt.get("excl"),
+                         "excl": wt.get("excl"), "est": wt.get("est"), "tag": wt.get("tag"), "_code": wt.get("code"),
                          **({"no_hold": pos["hold_host"]} if pos.get("hold_host") else {}),
                          "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
@@ -242,9 +248,17 @@ class FitHost:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
+        raw_st_t = self.st.get("t")
+        st_t = float(raw_st_t) if isinstance(raw_st_t, (int, float)) and not isinstance(raw_st_t, bool) and math.isfinite(raw_st_t) else None
+        live_ram = _S.live_ram_peaks(
+            self.st.get("running") or (), w.peer_st, pol, now=st_t,
+            mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
+            skip_local=bool(self.S.get("ram_oom_cool")) or _S.ram_in_oom_cool(self.st.get("room"), st_t),
+        )
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
-                       cuse=cuse, contended=contended, active_runs=active_runs)
+                       cuse=cuse, contended=contended, active_runs=active_runs,
+                       ram_snap=self.S, live_peaks=live_ram)
         hit = next(((why, pos) for q, why, pos in out if q is me), None)
         if hit is None:
             return None

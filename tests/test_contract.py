@@ -311,6 +311,19 @@ class ContractTest(unittest.TestCase):
             self.assertEqual((a["key"], a["to"]), (f"no_work:{round(s['no_work_since'])}", "agent"))
             self.assertIn("没有活了", a["msg"])
 
+    def test_live_ram_shrink_fields_have_no_text_times(self):
+        """#873 契约校验：room.ram_shrink_off、running[].ram_shrunk/ram_fit、waiting[].pos.starve_hold 均不含文字时刻。"""
+        st = {
+            "t": 1793800000, "room": {"ram": 40.0, "margin": 8.0, "ram_shrink_off": "近期容器 OOM 冷却中", "ram_oom_until": 1793821600},
+            "running": [{"name": "a1", "t0": 1793797000, "acct": {"ram": 6.0, "vram": 4096, "cpu": 2.0},
+                         "ram_shrunk": {"from": 24.0, "to": 6.0, "peak": 2.0},
+                         "ram_fit": {"peak": 2.0, "ram": 24.0, "sug": 4, "by": "name", "cls": "a"}}],
+            "waiting": [{"name": "b1", "code": "ram_est", "since": 1793780000,
+                         "why": "内存不够：要 16.0 GiB（提示值）+ 余量 8.0 GiB；实际物理内存充裕，是在跑的 1 个手写 ram= 任务记账共 24 GiB（实测峰值共 2.0 GiB），稳定满 30 分钟后将按实测安全收缩",
+                         "pos": {"n": 2, "starve_hold": "在跑手写 ram= 记账虚高（假性等内存）"}}],
+        }
+        self.assertEqual(text_times(st), [])
+
 
 if __name__ == "__main__":
     unittest.main()

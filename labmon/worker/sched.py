@@ -220,8 +220,240 @@ def _card_cap(c):
 
 def is_hint_src(src):
     """资源估计来源是否属于清单提示值（含无自身 tag_name 精确历史时触发粗粒度保守保护的提示值，#785）。
-    card_need、ram_need、cpu_need、FitHost.open、par_more 与 cpu_fit 共用这一唯一判定入口。"""
+    card_need、ram_need、cpu_need、ram_acct、ram_held、ram_fit、FitHost.open、par_more 与 cpu_fit 共用这一唯一判定入口。"""
     return bool(src) and (src == "提示值" or src.startswith("提示值（"))
+
+
+def is_ram_hint_guard(src):
+    """内存来源是否命中跨模型粗粒度历史保守保护（_hint_guard_hit，#785/#873）。"""
+    return bool(src) and src.startswith("提示值（")
+
+
+from .measure import ram_shrink_gate_step  # 唯一实现在 measure.py，复出保持 sched.ram_shrink_gate_step 口径（#873）
+
+
+def ram_warm(u, now=None, *, t0=None):
+    """运行中任务内存峰值是否已过稳定观察期（ram_acct/ram_fit/live_ram_peaks 共用，#873）：
+    非挂起、扣除 SIGSTOP 有效观察满 RAM_SHRINK_WARM_S 且近 RAM_STABLE_S 未显著攀升。"""
+    if not isinstance(u, dict) or u.get("sus_on"):
+        return False
+    pk, pk0, pkt = u.get("ram_peak"), u.get("ram_pk0"), u.get("ram_peak_t")
+    t = u.get("t") if now is None else now
+    if pk is None or pk0 is None or pkt is None or t is None:
+        return False
+    t = float(t)
+    sus = max(0.0, float(u.get("sus_s") or 0.0))
+    if t0 is not None:
+        sus = min(max(0.0, t - float(t0)), sus)
+    return (t - float(pk0) - sus >= _C.RAM_SHRINK_WARM_S - 1e-9
+            and t - float(pkt) >= _C.RAM_STABLE_S - 1e-9)
+
+
+def ram_in_oom_cool(room, now=None):
+    """主机是否正处于容器 OOM 6 小时禁缩冷却期的唯一判定（#873，live_ram_peaks / fit_snapshot / FitHost / simulate 共用）：
+    避免仅用 room.ram_shrink_off 中文比对在借用机（优先报“借来的主机禁缩”）上被遮蔽。"""
+    if not isinstance(room, dict):
+        return False
+    if room.get("ram_shrink_off") == "近期容器 OOM 冷却中":
+        return True
+    ou = room.get("ram_oom_until")
+    if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou):
+        if now is None:
+            return ou > 0
+        if isinstance(now, (int, float)) and not isinstance(now, bool) and math.isfinite(now):
+            return float(ou) > float(now)
+    return False
+
+
+def ram_job_oom_locked(j, mem=None):
+    """单任务是否因本次运行期间容器发生 OOM 杀进程而永久禁缩（#873，ram_job_can_shrink/snapshot/fit_snapshot/live_ram_peaks/ram_fit 共用）：
+    已显式标 ram_no_shrink 或容器当前有效 oom_kill > 任务启动基线 oom0 时返回 True。"""
+    if not isinstance(j, dict):
+        return False
+    if j.get("ram_no_shrink"):
+        return True
+    oom_now = mem.get("oom_kill") if isinstance(mem, dict) else None
+    oom0 = j.get("oom0")
+    return (isinstance(oom_now, (int, float)) and not isinstance(oom_now, bool) and math.isfinite(oom_now)
+            and isinstance(oom0, (int, float)) and not isinstance(oom0, bool) and math.isfinite(oom0)
+            and oom_now > oom0)
+
+
+def ram_job_can_shrink(j, mem=None):
+    """单任务手写 ram= 可收缩资格唯一判定（#873，ram_acct / ram_held / shared_room / ram_fit 共用）：
+    非占位、声明内存 > 0、来源为手写提示（is_hint_src），且未因本次运行期间容器 OOM 永久禁缩（ram_job_oom_locked）。"""
+    if not isinstance(j, dict) or _is_hold_req(j):
+        return False
+    e = j.get("est") if isinstance(j.get("est"), dict) else {}
+    ram_val = float(e["ram"]) if e.get("ram") is not None else float(j.get("ram") or 0.0)
+    ram_src = j.get("ram_src") if "ram_src" in j else e.get("ram_src")
+    if ram_val <= 0.0 or not is_hint_src(ram_src):
+        return False
+    return not ram_job_oom_locked(j, mem)
+
+
+def ram_shrink_target(est_ram, peak):
+    """运行中手写 ram= 保守收缩目标 GiB 唯一公式（#873，ram_acct 与 ram_held 共用）。"""
+    return round(max(float(peak) * _C.RAM_SHRINK_MULT + _C.RAM_SHRINK_PAD_GB,
+                     _C.RAM_SHRINK_MIN_GB,
+                     float(est_ram) * _C.RAM_SHRINK_FLOOR_FRAC), 2)
+
+
+def ram_acct(j, mem=None, now=None, *, allow_shrink=True):
+    """运行中任务内存记账唯一实现（#873，Worker.acct 调用）：返回 (记账 GiB, 收缩摘要或 None)。
+    默认保守口径 max(est.ram, use.ram)；手写 ram= 提示满足全部 7 道防 OOM 护栏时按单调峰值有界保守收缩。"""
+    e, u = j.get("est") or {}, j.get("use") or {}
+    est_ram, cur_ram = float(e.get("ram") or 0.0), float(u.get("ram") or 0.0)
+    base = max(est_ram, cur_ram)
+    if not allow_shrink or not ram_job_can_shrink(j, mem):
+        return base, None
+    if not isinstance(mem, dict):
+        return base, None
+    lim, anon = mem.get("limit"), mem.get("anon")
+    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
+            and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
+        return base, None
+    if float(anon) / float(lim) >= _C.RAM_SHRINK_STOP - 1e-9:
+        return base, None
+    if not ram_warm(u, now, t0=j.get("t0")):
+        return base, None
+    pk = max(float(u["ram_peak"]), cur_ram)
+    target = ram_shrink_target(est_ram, pk)
+    if est_ram - target < _C.RAM_SHRINK_MIN_DROP_GB - 1e-9 or target < cur_ram:
+        return base, None
+    return target, {"from": round(est_ram, 2), "to": target, "peak": round(pk, 2)}
+
+
+def ram_held(S, room_gib, req_gib):
+    """内存记账不够时识别假性等内存（#873，place 与 ram_starve_hold_why 共用）：返回 (code, held 说明)。
+    物理水位 < RAM_SHRINK_STOP 且未禁缩时，加回在跑尚未收缩且具备收缩资格（ram_job_can_shrink）手写 ram= 的潜在水分即可放行返 ram_est，否则 ram。"""
+    if S.get("ram_shrink_off"):
+        return "ram", ""
+    lim, anon = S.get("limit"), S.get("mem_anon")
+    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
+            and isinstance(anon, (int, float)) and not isinstance(anon, bool)
+            and float(anon) / float(lim) < _C.RAM_SHRINK_STOP - 1e-9):
+        return "ram", ""
+    mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
+    over, spare = [], 0.0
+    for j in S.get("jobs") or ():
+        if j.get("ram_shrunk") or not ram_job_can_shrink(j, mem_s):
+            continue
+        u = j.get("use") or {}
+        if u.get("ram_peak") is None and u.get("ram") is None:
+            continue
+        pk = max(float(u.get("ram_peak") or 0.0), float(u.get("ram") or 0.0))
+        jram = float(j["ram"])
+        target = ram_shrink_target(jram, pk)
+        drop = jram - target
+        if drop >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9:
+            over.append((jram, pk))
+            spare += drop
+    if not over or room_gib + spare < req_gib - 1e-6:
+        return "ram", ""
+    held = ("；实际物理内存充裕，是在跑的 %d 个手写 ram= 任务记账共 %.0f GiB（实测峰值共 %.1f GiB），"
+            "稳定满 %d 分钟后将按实测安全收缩" % (len(over), sum(x[0] for x in over), sum(x[1] for x in over), _C.RAM_SHRINK_WARM_S // 60))
+    return "ram_est", held
+
+
+def live_ram_peaks(running, peer_st=None, pol=None, now=None, *, mem=None, skip_local=False):
+    """提取本机与同份额口径新鲜同伴状态中满稳定观察期任务的实测内存峰值 {变体键: 最大峰值 GiB}（#873）。
+    自动排除因容器 OOM 永久禁缩的单任务（ram_job_oom_locked）及正处于 OOM 冷却期的主机，防止失真峰值误伤同变体防饿死资格。"""
+    out = {}
+
+    def _collect(jobs, t_ref, m_ref):
+        for j in jobs or ():
+            if not isinstance(j, dict) or _is_hold_req(j) or not j.get("project") or not j.get("name"):
+                continue
+            if ram_job_oom_locked(j, m_ref):
+                continue
+            u = j.get("use") or {}
+            if not ram_warm(u, t_ref, t0=j.get("t0")):
+                continue
+            pk = max(float(u["ram_peak"]), float(u.get("ram") or 0.0))
+            vk = _C.hist_key(j, "tag_name" if j.get("tag") else "name")
+            if vk not in out or pk > out[vk]:
+                out[vk] = pk
+
+    if not skip_local:
+        _collect(running, now, mem)
+    sc = (pol or {}).get("pool_hosts")
+    sc_set = None if sc is None else set(sc)
+    for h, st in (peer_st or {}).items():
+        if sc_set is not None and h not in sc_set:
+            continue
+        if isinstance(st, dict):
+            if ram_in_oom_cool(st.get("room"), st.get("t")):
+                continue
+            pmem = (st.get("info") or {}).get("mem") if isinstance(st.get("info"), dict) else None
+            _collect(st.get("running"), None, pmem)
+    return out
+
+
+def ram_starve_hold_why(r, snap=None, *, contended=False, live_peaks=None, code=None):
+    """竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超唯一判定（admit/simulate/backlog_sched/fit 共用，#873）：
+    仅在多人竞争态、非占位、is_hint_src(ram_src)、此刻因 ram/ram_est 受阻且命中客观虚高证据时返回中文短语，否则 None。"""
+    if not contended or not isinstance(r, dict) or _is_hold_req(r):
+        return None
+    e = r.get("est") if isinstance(r.get("est"), dict) else {}
+    ram_val = float(e["ram"]) if e.get("ram") is not None else float(r.get("ram") or 0.0)
+    ram_src = e.get("ram_src") if "ram_src" in e else r.get("ram_src")
+    if ram_val <= 0.0 or not is_hint_src(ram_src):
+        return None
+    is_blocked, is_est = False, False
+    c = r.get("_code") if code is None else code
+    if c is not None:
+        is_blocked = c in _C.RAM_CODES
+        is_est = (c == "ram_est")
+    elif snap is not None:
+        snaps = snap if isinstance(snap, (list, tuple)) else (snap,)
+        checked, blocked_n = 0, 0
+        for S in snaps:
+            if not isinstance(S, dict):
+                continue
+            rg = ram_free(S)
+            if rg is None:
+                continue
+            need = ram_val + float(S.get("margin") or 0.0)
+            room = S.get("room")
+            if room is not None and need > float(room):
+                continue
+            checked += 1
+            if need > rg + 1e-6:
+                blocked_n += 1
+                if not is_est and ram_held(S, rg, need)[0] == "ram_est":
+                    is_est = True
+        is_blocked = checked > 0 and blocked_n == checked
+    if not is_blocked:
+        return None
+    if is_est:
+        return "在跑手写 ram= 记账虚高（假性等内存）"
+    if is_ram_hint_guard(ram_src):
+        return "手写 ram= 远高于同类历史（触发保守保护）"
+    if live_peaks and r.get("project") and r.get("name"):
+        vk = _C.hist_key(r, "tag_name" if r.get("tag") else "name")
+        pk = live_peaks.get(vk)
+        if pk is not None and pk < ram_val * _C.RAM_HIGH_FRAC - 1e-9:
+            return "同变体稳定在跑峰值 %.1f GiB 远低于声明 %.0f GiB" % (pk, ram_val)
+    return None
+
+
+def ram_fit(j, now=None, *, hist_peak=None, mem=None, oom_cool=False):
+    """运行中手写 ram= 虚高检测（#873，对标 cpu_fit）：满 30 分钟稳定且峰 <= ram*0.5、差 >= 4 GiB 返 {peak, ram, sug}。
+    容器处于 OOM 冷却或该任务因本次运行经历过容器 OOM 永久禁缩（ram_job_can_shrink 为 False）时抑制误导性降额建议。"""
+    u, e = j.get("use") or {}, j.get("est")
+    if oom_cool or not e or not ram_job_can_shrink(j, mem):
+        return None
+    est_ram = float(e.get("ram") or 0.0)
+    if est_ram <= 0.0 or not ram_warm(u, now, t0=j.get("t0")):
+        return None
+    pk = max(float(u["ram_peak"]), float(u.get("ram") or 0.0))
+    eff_pk = max(pk, float(hist_peak)) if hist_peak is not None else pk
+    if eff_pk <= est_ram * _C.RAM_HIGH_FRAC + 1e-9 and est_ram - eff_pk >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9:
+        sug = max(1, int(math.ceil(pk * 1.25 + 1.0)))
+        if sug < est_ram:
+            return {"peak": round(pk, 2), "ram": round(est_ram, 2), "sug": sug}
+    return None
 
 
 def _hint_guard_hit(r, kind, hist_val, hint_val, min_diff):
@@ -572,6 +804,8 @@ WHY = {
     "xhost_theirs": ("独占整机：等%(who)s用完", "独占整机：%(who)s在用（%(names)s），等用完；不为它留主机，别的任务照常放"),
     "xhost_wait": ("独占整机：等主机腾空", "独占整机：等主机腾空（还在跑：%(names)s）"),
     "ram": ("内存不够", "内存不够：要 %(ram).0f GiB（%(src)s，另留 %(margin).0f），按记账只剩 %(left).0f GiB"),
+    "ram_est": ("内存不够（在跑手写 ram= 记账虚高）",
+                "内存不够：要 %(ram).0f GiB（%(src)s，另留 %(margin).0f），按记账只剩 %(left).0f GiB%(held)s"),
     "nofit_cpu": ("放不下（要的核数比容器配额还多）",
                   "放不下：要 %(cpus)d 核（%(src)s），这台容器配额只有 %(cap)d 核；换配额大的主机或少开进程"),
     "cpu_other": ("CPU 不够（labmon 之外占着）",
@@ -783,7 +1017,8 @@ def _place(x, S, t, pre=None):
     room_gib = ram_free(S)
     ram, rsrc = ram_need(x, S)
     if room_gib is not None and ram + S["margin"] > room_gib:
-        return None, w("ram", ram=ram, src=rsrc, margin=S["margin"], left=max(0.0, room_gib)), True
+        code, held = ram_held(S, room_gib, ram + S["margin"])
+        return None, w(code, ram=ram, src=rsrc, margin=S["margin"], left=max(0.0, room_gib), held=held), True
     cores, rsv_left = cpu_free_for(x, S)
     n, src = cpu_need(x, S) if cores is not None else (0, None)
     flex_note = None
@@ -1113,11 +1348,11 @@ def starve_active_owners(pol, runs=(), now=None):
     return out
 
 
-def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None):
-    """防饿死提权唯一判定（admit/simulate/backlog_sched/fit 共用，#586/#876）：
+def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False):
+    """防饿死提权唯一判定（admit/simulate/backlog_sched/fit 共用，#586/#876/#873）：
     非占位且等满 starve_s(pol)、所属主体全池 0 在跑非占位 GPU（不因 no_hold 屏蔽）；
-    gang_hold 预约登记进 active_gangs 仅放行同组剩余成员、阻断同人他组或普通行；纯 CPU 保底仅抑制同轮纯 CPU 连环插队。"""
-    if _is_hold_req(r):
+    竞争期疑似虚高 ram= 命中 starve_hold 时暂缓反超；gang_hold 仅放行同组剩余成员；纯 CPU 保底仅抑制同轮纯 CPU 连环插队。"""
+    if starve_hold or _is_hold_req(r):
         return False
     since = r.get("since")
     if since is None:
@@ -1140,29 +1375,16 @@ def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None
     return True
 
 
-def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None):
-    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876）：(not_owner, not starved, fair_k[1:])。"""
+def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False):
+    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876/#873）：(not_owner, not starved, fair_k[1:])。"""
     fk = fair_key(r, focus, pol, use, tot)
     st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners,
-                     active_gangs=active_gangs, active_cpu_gangs=active_cpu_gangs)
+                     active_gangs=active_gangs, active_cpu_gangs=active_cpu_gangs, starve_hold=starve_hold)
     return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
 
 
-def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, active_runs=None):
-    """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。每次取排在最前的一个（admit_key / fair_key）：
-    个人共享机上先放机主项目（非抢占优先），再看真饿死保底，再比人（人层竞争期用量 cuse 按人合起来 ÷ 人员权重，#797；未传 cuse 时兼容退化为 use）；
-    同一人的项目之间 focus 的先，再比项目层全量衰减后的 GPU 用量 ÷ 权重（use，卡·时；pol["w"] 里没写的为 1），小的先，放行一个就记上它预计的卡·时（r["charge"]；
-    人层 cuse 仅当处于竞争态时同步累加），成组成员留下资源（place 的原因代码 gang_hold，记在 r["code"]）同样记上：留着就占着，后面的按记上之后的排；
-    项目内先来先跑。独占任务不另排前面，轮到它时才留卡（place 里）。等得久不另排前面（否则单卡跑长任务时轮到的总是等了一整个任务的那个，
-    权重不起作用；真饿死保底除外，见下），只防被越过：place(r) 放行返回 None，否则返回 (原因, 是否卡在资源上)；按这个顺序第一个卡在资源上又等满 pol["cap"] 的
-    成为屏障（非 holder 机带 no_hold 时不建屏障、不留卡），shadow(r) 给它预计最早能放行的时刻，排在它后面的（占位任务除外）只有预计在那之前跑完的才放（回填，fits_before），其余让位。
-    防饿死保底（#586、#876）：仅当所属主体（按人，无 own 按项目）当前全池无在跑非占位 GPU 任务（active_runs 经 starve_active_owners 提取）时，
-    等满 starve_s(pol)（STARVE_S，不少于 cap）的非占位请求才进入防饿死提权（不因 no_hold 屏蔽，非 holder 机放得下照常抢跑；个人共享机仍守在机主优先位之后）；
-    每人每轮最多保底放行 1 条，放行非占位 GPU 任务或靠防饿死提权放行 1 条后立即将该主体并入活跃集合，同主体其余已满 4 小时请求立即退回按 fair_key 排队。
-    before(r, left) 可选：在调用 place(r) 前传入当前剩余待评估请求列表 left（供真放行与推演统一计算动态 GPU 核预留）。
-    返回没放行的 [(请求, 原因, 排位)]：排位 {n 在没放行的里排第几, puse 轮到它时这人的有效竞争期用量（用量 ÷ 人员权重）, pw 人员权重（仅非 1 时附带）, owner_prio 机主非抢占优先（仅生效且命中时为 True）, focus, ratio 轮到它时项目的 用量÷权重, barrier 是屏障,
-    starve 触发真饿死保底排到同层最前（门槛分钟数，仅命中时附带；已有在跑任务未触发时不附带）, behind 被哪个屏障挡着 [项目, 任务], until 屏障自己的这一格才有：shadow 推出的预计最早放行时刻
-    （epoch 秒，推不出为 None；后面没有要它推的请求时不推、不写，真放行由 Worker.tick 补，fit 判新来的回填照它，#592）, hold_host 共享清单单点预约交由他机承接时的预约主机 id}，看板的等待表据此逐条解释。"""
+def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None, cuse=None, contended=None, active_runs=None, ram_snap=None, live_peaks=None):
+    """一轮放行的规则（tick 真放行、simulate 推演与 FitHost.queue_block 共用，规则只在这一处）。"""
     use, left, barrier, until, out = dict(use), list(reqs), None, False, []
     hold = _is_hold_req
     if cuse is None:
@@ -1173,6 +1395,7 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             charge_c = contended_from(pol, (), wait_gpu_projs(reqs))
         else:
             charge_c = bool(contended)
+    is_cont = bool(contended) if contended is not None else contended_from(pol, active_runs or (), wait_gpu_projs(reqs), now=now)
     bpos = None                                    # 屏障的排位：推出 until 后记进去
     has_owner_prio = bool(pol.get("owner_projects"))
     sv = starve_s(pol)
@@ -1180,21 +1403,30 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
     act_cpu_owners = set()
     act_gang_owners = {}
     act_cpu_gang_owners = {}
-    k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下、SKIP_ACTIVE）时重算（#598/#876），不每挑一个全算一遍
+    k0s = None                                     # 各请求的 admit_key 排序键：只在用量或活跃主体集合变了（放行、成组留下、SKIP_ACTIVE）时重算（#598/#876）
     kmeta = None
     while left:
         if k0s is None:
             tot = person_use(pol, cuse_map)
+            cur_snap, snap_ready = None, False
             k0s, kmeta = [], []
             for x in left:
+                st_raw = is_starving(x, now, pol, active_owners=act_owners, sv=sv, active_cpu_owners=act_cpu_owners,
+                                     active_gangs=act_gang_owners, active_cpu_gangs=act_cpu_gang_owners)
+                sh_why = None
+                if st_raw and is_cont:
+                    if not snap_ready:
+                        cur_snap = ram_snap() if callable(ram_snap) else ram_snap
+                        snap_ready = True
+                    sh_why = ram_starve_hold_why(x, cur_snap, contended=True, live_peaks=live_peaks)
                 sk, fk, st = admit_key(x, focus, pol, use, tot, now, act_owners, sv,
-                                       act_cpu_owners, act_gang_owners, act_cpu_gang_owners)
+                                       act_cpu_owners, act_gang_owners, act_cpu_gang_owners, starve_hold=bool(sh_why))
                 k0s.append(sk)
-                kmeta.append((fk, st))
+                kmeta.append((fk, st, sh_why))
         i = min(range(len(left)), key=k0s.__getitem__)
         r = left.pop(i)
         k0s.pop(i)
-        k, r_starve = kmeta.pop(i)
+        k, r_starve, r_sh_why = kmeta.pop(i)
         not_owner, puse, not_focus, ratio, _ = k
         pk = (pol.get("own") or {}).get(r["project"])
         pw = _person_weight(pol, pk)
@@ -1205,6 +1437,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pos["pw"] = round(pw, 3)
         if r_starve:
             pos["starve"] = round(sv / 60)
+        elif r_sh_why:
+            pos["starve_hold"] = r_sh_why
         if barrier and not hold(r):
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
@@ -2047,21 +2281,43 @@ class SchedMixin:
             rows.extend(live_cpu_rows(st.get("running") or (), cap, info.get("gpus") or ()))
         return rows
 
-    def acct(self, j):
-        """运行中任务的记账：max(估计值, 实测)（CPU 开跑满 CPU_WARM_S 后见下；显存让出后见下）。内存 GiB；显存按卡，MB；CPU 核（估计是 job_cpus 取整过的，实测取此刻的核数；占位任务不记）。
-        显存让出（#582）：vram_release 判定这一行用卡的进程已退出、同类历史不回卡（j 的 vrel）时，显存只记实测（此刻多半是 0）；回卡当轮 vrel 清掉，回到 max(估计, 实测)。
-        CPU 另有回收（#65、#292）：从开始量窗口核数（use 的 pk0）起满 CPU_WARM_S（3 分钟）后，估计那一份换成 min(开跑时给的核数, max(1, 近 CPU_WARM_S 内 1 分钟窗口核数的最大值))，
-        再与此刻实测取大：突增当轮立即跟进，回落后经 3 分钟窗口平滑释放。内存、显存是硬资源（超了 OOM），不回收；
-        CPU 超用只是被限流变慢。写了 cpus=0 的给 0 核，回收后仍是 0。"""
+    def ram_shrink_off_reason(self, now=None):
+        """整机禁止运行中 RAM 收缩的原因（#873）：借用机、近期容器 OOM 冷却或物理水位滞回熔断；允许时返回 None。"""
+        if self.guest():
+            return "借来的主机禁缩"
+        t = _C.time.time() if now is None else now
+        if (getattr(self, "ram_oom_until", 0.0) or 0.0) > t:
+            return "近期容器 OOM 冷却中"
+        if getattr(self, "ram_shrink_hi", False):
+            return "物理内存水位偏高"
+        m = self.info.get("mem")
+        if ram_shrink_gate_step(False, m):
+            return "物理内存水位偏高"
+        return None
+
+    def live_ram_peaks(self, pol=None, now=None):
+        """同机与同份额口径新鲜同伴状态中满稳定观察期任务的实测内存峰值映射（#873，排除 OOM 永久禁缩任务与 OOM 冷却机）。"""
+        t = _C.time.time() if now is None else now
+        return live_ram_peaks(self.running.values(), self.peer_st, pol, now=t,
+                              mem=self.info.get("mem"),
+                              skip_local=(getattr(self, "ram_oom_until", 0.0) or 0.0) > t)
+
+    def acct(self, j, detail=False, now=None):
+        """运行中任务的记账（#65/#292/#582/#873）：内存统一经唯一 ram_acct，显存支持 vrel 让出，CPU 满 CPU_WARM_S 回收。"""
         e, u = j.get("est") or {"ram": 0.0, "vram": 0.0}, j.get("use") or {}
         vb = u.get("vram_by") or {}
         give = float(cpu_give(e.get("cpus", _C.CPU_DEFAULT), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), job_ngpu(j), self.info.get("gpus") or ()))
         if cpu_warm(u):
             win_pks = [x[1] for x in u["pks"] if u["t"] - x[0] < _C.CPU_WARM_S] or [u["pks"][-1][1]]
             give = min(give, max(1.0, max(win_pks)))
-        return {"ram": max(e["ram"], u.get("ram") or 0.0),
-                "vram": {g: vb.get(g, 0.0) if j.get("vrel") else max(e["vram"] * 1024, vb.get(g, 0.0)) for g in j["gpus"]},
-                "cpu": 0.0 if _C.is_hold(j["name"]) else max(give, u.get("cores") or 0.0)}
+        t = _C.time.time() if now is None else now
+        ram_val, ram_sh = ram_acct(j, self.info.get("mem"), t, allow_shrink=self.ram_shrink_off_reason(t) is None)
+        out = {"ram": ram_val,
+               "vram": {g: vb.get(g, 0.0) if j.get("vrel") else max(e["vram"] * 1024, vb.get(g, 0.0)) for g in j["gpus"]},
+               "cpu": 0.0 if _C.is_hold(j["name"]) else max(give, u.get("cores") or 0.0)}
+        if detail:
+            out["ram_shrunk"] = ram_sh
+        return out
 
     def vram_release(self, t):
         """运行中任务的显存让出（#582）：每轮 sample 之后调一次，给每个在跑任务定 vrel（让出的为 GPU 段结束的时刻，否则 None），acct 据此记账。
@@ -2170,25 +2426,27 @@ class SchedMixin:
         ext = sum((j.get("use") or {}).get("cores") or 0.0 for j in self.ext.values())   # 旧 gpu_queue.sh 的任务不记账，此刻用的核算 labmon 之外（同 mem_room）
         return cap - (max(o, k["cpu"]) if k.get("cpu") and self.held() else o) - self.other.get("ka_cpu", 0.0) - ext
 
-    def snapshot(self, limits, gpus=None, gp=(), reclaim_ka=False):
+    def snapshot(self, limits, gpus=None, gp=(), reclaim_ka=False, now=None):
         """资源快照：准入核心 place 的输入（字段见 place 的说明），真放行每放一个就重拼一份（前面放行的已进 running），
         推演（forecast、shadow）拿它当起点。gpus 是 query_gpus 给的各卡空闲（停保活之后查的），不给时用 sample 读到的；
         gp 是 gpu_now 给的此刻 GPU 进程（有独占请求时才查）。reclaim_ka=True 仅在真放行（place_tick / gang_recheck）传入：
         将 worker 可控且未 ka_stuck 的保活显存加回对应卡空闲（受物理总显存封顶）并从 gp 中排除，使多卡任务在选卡后再精准停目标卡保活，
         不预先撤掉其余闲卡保活（#889）；write_status 传 False 以保持 room.gpus 与 fit_snapshot 契约不变。
         holds 就是 excl_hold 本身：place 在里面留卡、清卡；gholds 同理是成组留的资源 gang_hold。"""
-        now = _C.time.time()
+        now = _C.time.time() if now is None else now
         m = self.info.get("mem") or {}
         info = {g["uuid"]: g for g in self.info.get("gpus") or []}
         if gpus is None:
             gpus = [(g["i"], g["uuid"], g["free"]) for g in info.values()]
         seen, jobs = {}, []                   # seen：我们在跑任务在各卡上实测的显存。nvidia-smi 的空闲已经扣了它，记账在 jobs 里再扣，卡的 free 先加回去
         for j in self.running.values():
-            a, vb = self.acct(j), (j.get("use") or {}).get("vram_by") or {}
+            a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
             for g in j["gpus"]:
                 seen[g] = seen.get(g, 0.0) + vb.get(g, 0.0)
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
+                         "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
+                         **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
                          "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": j.get("use") or {}, "cards": self.job_cards(j), "gang": j.get("gang"),
                          "c_spans": [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]})
         ks = self.ka_stuck()
@@ -2226,7 +2484,9 @@ class SchedMixin:
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})
         mem_room, mem_margin = self._mem_bounds()
         snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
-        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "room": mem_room, "margin": mem_margin,
+        return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
+                "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
+                "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
@@ -2757,6 +3017,24 @@ class SchedMixin:
             for h in [h for h in rcache if h not in self.peer_st]:
                 rcache.pop(h, None)
         return self.peer
+
+    def ram_hist_peak(self, j):
+        """运行中任务 j 同类历史完成非 OOM 记录最高内存峰值（同 tag 同名 › 同 tag › 同名第一档，防多阶段前段早判 ram_high）。"""
+        if not self.hist or not j.get("name"):
+            return None
+        ix = hist_index(self.hist, getattr(self, "hist_resets", None))
+        for kind in (("tag_name", "tag", "name") if j.get("tag") else ("name",)):
+            same = [h for h in ix.rows(_C.hist_key(j, kind)) if ran_ok(h) and not h.get("oom") and h.get("ram_peak") is not None][-_C.HIST_N:]
+            if same:
+                return max(h["ram_peak"] for h in same)
+        return None
+
+    def ram_hints(self, now):
+        """更新运行中任务手写 ram= 虚高检测结果 j["ram_fit"]（#873，供 status.json 与看板 ram_high: 告警）。"""
+        mem = self.info.get("mem")
+        oom_cool = (getattr(self, "ram_oom_until", 0.0) or 0.0) > now
+        for j in self.running.values():
+            j["ram_fit"] = ram_fit(j, now, hist_peak=self.ram_hist_peak(j), mem=mem, oom_cool=oom_cool)
 
     def cpu_hist_peak(self, j):
         """运行中任务 j 同类历史完成记录的最高 1 分钟核数峰值（同 tag 同名 › 同 tag › 去种子号同名第一档，跑成功、非 OOM 的近 HIST_N 条）：

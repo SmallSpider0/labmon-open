@@ -407,6 +407,22 @@ CPU_FIT_WARM_S = 600     # cpu_fit 核数给多/给少告警与 gpu_slack 的防
 CPU_LIVE_SHRINK_S = CPU_FIT_WARM_S   # 同变体在跑任务作为排队 cpu_shrink 实测峰值轨迹的稳定观察期（秒，#292）
 
 
+RAM_CODES = ("ram", "ram_est")       # 算“因内存被挡”的原因代码（WHY 的键）：真内存不够、在跑手写 ram= 记账虚高挡住的；事件去重合为一类（#873）
+RAM_SHRINK_WARM_S = 1800             # 在跑手写 ram= 提示允许保守收缩的有效观察期（秒，30 分钟，扣除 SIGSTOP 挂起，#873）
+RAM_STABLE_S = 600                   # 收缩前要求实测峰值 ram_peak 最近这么久（10 分钟）未再显著攀升（#873）
+RAM_PEAK_STEP_GB = 0.25              # 显著新高绝对涨幅门槛（GiB）：较基准涨 >= max(0.25, 5%) 刷新 ram_peak_t（#873）
+RAM_PEAK_STEP_FRAC = 0.05            # 显著新高相对涨幅门槛（5%，#873）
+RAM_SHRINK_MULT = 1.5                # 收缩后相对单调实测峰值的安全倍率（#873）
+RAM_SHRINK_PAD_GB = 2.0              # 收缩后附加绝对缓冲（GiB，#873）
+RAM_SHRINK_MIN_GB = 4.0              # 收缩后单任务最低记账下限（GiB，#873）
+RAM_SHRINK_FLOOR_FRAC = 0.25         # 单任务收缩下限占原声明 ram= 的最低比例（最多释放 75% 水分，#873）
+RAM_SHRINK_MIN_DROP_GB = 4.0         # 至少能释放这么多 GiB 水分才生效收缩，避免小提示值或边缘抖动（#873）
+RAM_SHRINK_STOP = 0.75               # 整机物理水位滞回熔断上限：anon / limit >= 0.75 全机立即退回全额保守记账（#873）
+RAM_SHRINK_RESUME = 0.65             # 整机物理水位滞回恢复下限：anon / limit < 0.65 才恢复允许收缩（#873）
+RAM_OOM_COOL_S = 6 * 3600            # 容器 oom_kill 递增后全机禁缩熔断冷却时长（秒，6 小时，#873）
+RAM_HIGH_FRAC = 0.5                  # ram_high: 告警与竞争期虚高比对比例门槛（ram_peak <= ram * 0.5，#873）
+
+
 MIB = 2 ** 20
 
 

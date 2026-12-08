@@ -1927,6 +1927,7 @@ _NOFIT_CODES = frozenset(("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "n
 _EXCL_CODES = frozenset(("xhost_run", "xhost_hold", "xhost_theirs", "xhost_wait", "xgpu_none", "xgpu_theirs", "xgpu_wait", "pool_hold_other"))
 _VRAM_CODES = frozenset(("vram", "mps_busy", "ext_gpu"))
 _CPU_CODES = frozenset(("cpu", "cpu_est", "cpu_other"))
+_RAM_CODES = frozenset(("ram", "ram_est"))
 _GANG_CODES = frozenset(("gang_hold", "gang_unk"))
 _WHY_NGPU_RE = re.compile(r"要\s*(\d+)\s*张\s*GPU|×\s*(\d+)\s*张")
 
@@ -1976,7 +1977,7 @@ def wait_state(w):
         return "vram"
     if code in _CPU_CODES or w.get("cpu_wait") or "CPU" in why:
         return "cpu"
-    if code == "ram" or "内存" in why:
+    if code in _RAM_CODES or "内存" in why:
         return "ram"
     pos = w.get("pos") if isinstance(w.get("pos"), dict) else None
     if pos and ((pos.get("n") or 1) > 1 or pos.get("behind")) or "屏障" in why or "让它先" in why:
