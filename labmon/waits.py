@@ -24,8 +24,8 @@ from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
 from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
-from .worker.common import DEP_STALE_S
-from .worker.pure import DEAD_DEPS, cycle_wake_key, job_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -264,15 +264,22 @@ def _job_state_core(
 
     def stuck(j):
         ln = lanes.get(j["lane"], {})
-        if (ln.get("par") or 1) > 1:         # 并行清单（#147）：单行等不来时别的行照跑；但若窗口已被不可自愈依赖占满致 0/par 停摆（#334、#869），窗口外行也不会再跑
+        if (ln.get("par") or 1) > 1:         # 并行清单（#147、#869、#870）：单行等不来时别的行照跑；仅窗口被不可自愈依赖占满停摆或显式触发 #334 窗口死锁时窗口外行判 blocked
             if name in (ln.get("bad") or {}):
                 return f"不会再跑：{where(ln)} 卡在依赖上：{ln['bad'][name]}", False
             stall = par_dead_dep_stall(ln)
             if stall:
                 if stall["dep"] == "cycle":
-                    return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
-                behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
-                return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
+                    win_dl = ln.get("win_deadlock")
+                    if win_dl is None:
+                        # collect.parse_gpu_queue 仅在窗口死锁为真时写入 win_deadlock: True（非死锁车道省略该键）；
+                        # 缺键时回退核对 PAR_WIN_DEADLOCK_MARK 以兼容未带 win_deadlock 的旧快照/合成夹具（可删：#870 部署后活跃项目采过一轮新快照且夹具迁完，2026-12-22 后可删，见 docs/concepts.md「现有的兼容代码」）
+                        win_dl = PAR_WIN_DEADLOCK_MARK in str(ln.get("waiting") or "")
+                    if win_dl:
+                        return f"不会再跑：{where(ln)} 并行窗口已死锁：{ln.get('waiting')}", False
+                else:
+                    behind_s = f"，连带堵死后段 {stall['behind']} 行" if stall["behind"] else ""
+                    return f"不会再跑：{where(ln)} 并行窗口已被 {stall['bad_n']} 行不可自愈依赖占满（0/{stall['par']} 停摆{behind_s}）：{ln.get('waiting')}", False
         elif ln.get("dep") in DEAD_DEPS:
             return f"不会再跑：{where(ln)} 卡在依赖上：{ln.get('waiting')}", False
         if ln.get("returned"):
@@ -495,16 +502,19 @@ def board_deps_snapshot(
         host_skew = skews.get(hid, 0.0)
         todo_list: list[dict] = []
         plan_ends: dict[tuple[str, str], float | None] = {}
+        host_caps: set[str] = set()
         if st is not None and st.get("t"):
             host_st_t = float(st["t"]) - host_skew
             host_age = max(0.0, t - host_st_t)
             todo_list = [ln for ln in (st.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+            host_caps = {str(x) for x in (st.get("caps") or []) if isinstance(x, str)}
         else:
             dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
             if dl and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
                 host_st_t = float(dl["st_t"])
                 host_age = max(0.0, t - host_st_t)
                 todo_list = [ln for ln in dl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                host_caps = {str(x) for x in (dl.get("caps") or []) if isinstance(x, str)}
             elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
                 pe = prev_hosts_map[hid]
                 pst = pe.get("status") if isinstance(pe.get("status"), dict) else None
@@ -520,10 +530,12 @@ def board_deps_snapshot(
                     host_st_t = t - host_age
                     st = pst
                     todo_list = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    host_caps = {str(x) for x in (pst.get("caps") or []) if isinstance(x, str)}
                 elif pdl and pdl.get("todo") and isinstance(pdl.get("st_t"), (int, float)):
                     host_st_t = float(pdl["st_t"])
                     host_age = max(0.0, t - host_st_t)
                     todo_list = [ln for ln in pdl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    host_caps = {str(x) for x in (pdl.get("caps") or []) if isinstance(x, str)}
         if host_age is None or host_age > DEP_STALE_S or (st is None and not todo_list):
             continue
         if st is not None and host_age <= STALE_S:
@@ -542,6 +554,7 @@ def board_deps_snapshot(
             "plan_ends": plan_ends,
             "todo": todo_list,
             "home": _home_of(hid),
+            "deps_typed": DEPS_ANY_CAP in host_caps,
         }
         if host_age <= STALE_S and host_st_t is not None:
             tkeys = {(str(ln["project"]), str(n)) for ln in todo_list for n in ln.get("jobs") or [] if n}
@@ -672,9 +685,12 @@ def board_deps_snapshot(
                 }
 
     # 5. 叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑）
-    lanes_out: list[dict] = []
-    # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属
-    for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], item[0])):
+    # 同盘共享物理清单（同共享盘 HOME 且 pure.on_shared_disk：共享清单或在该盘工作根下）的几份副本先归组（lanes_out 里先放组键占位），
+    # 循环后按新鲜度裁决唯一拓扑（同 worker.deps._dedup_dep_lanes）；容器本地盘私有清单与独立主机的各台各列，互不合并（#870）
+    lanes_out: list = []
+    lane_groups: dict[tuple, list[tuple[list[str], dict | None]]] = {}
+    # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属及同盘共享清单唯一拓扑（#870）
+    for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], 0 if item[1].get("deps_typed") else 1, item[0])):
         st_t = lw["st_t"]
         is_stale = lw["stale"]
         plan_ends = lw["plan_ends"]
@@ -688,6 +704,12 @@ def board_deps_snapshot(
             held = ln.get("held") if isinstance(ln.get("held"), str) and ln.get("held") else None
             raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
             par = ln.get("par") if isinstance(ln.get("par"), int) and not isinstance(ln.get("par"), bool) and ln.get("par") > 1 else 1
+            lroot, lqueue = ln.get("root"), ln.get("queue")
+            home = lw["home"]
+            lkey = None
+            if lroot and lqueue and home[0] == "shared" and on_shared_disk(str(lroot), ln.get("shared"), str(home[1]).rsplit("/", 1)[0]):
+                lkey = (home, pid, path_key(list_path(str(lroot), str(lqueue))))
+            lane_row = None
             if raw_deps or len(jnames) > 1 or ln.get("gang"):
                 clean_deps = {}
                 for dn, ds in raw_deps.items():
@@ -695,7 +717,14 @@ def board_deps_snapshot(
                         cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
                         if cds:
                             clean_deps[dn] = cds
-                lanes_out.append({
+                raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
+                clean_any = {}
+                for dn, ds in raw_any.items():
+                    if isinstance(dn, str) and isinstance(ds, list):
+                        cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                        if cds:
+                            clean_any[dn] = cds
+                lane_row = {
                     "project": pid,
                     "host": hid,
                     "home": lw["home"],
@@ -703,7 +732,19 @@ def board_deps_snapshot(
                     "deps": clean_deps,
                     "par": par,
                     "held": held,
-                })
+                }
+                if clean_any:
+                    lane_row["deps_any"] = clean_any
+                if lw.get("deps_typed") or ("deps_any" in ln):
+                    lane_row["deps_typed"] = True
+            if lkey is None:
+                if lane_row is not None:
+                    lanes_out.append(lane_row)
+            else:
+                if lkey not in lane_groups:
+                    lane_groups[lkey] = []
+                    lanes_out.append(lkey)
+                lane_groups[lkey].append((jnames, lane_row))
             for nm in jnames:
                 k = (pid, nm)
                 cur = jobs_out.get(k)
@@ -732,7 +773,29 @@ def board_deps_snapshot(
                     "from_snap": True,
                 }
 
-    return {"t": t, "jobs": jobs_out, "lanes": lanes_out}
+    # 同一共享清单取最新鲜的、产出拓扑的那份（只列在跑无依赖单行的副本不占位吞掉别的副本的未认领行与依赖边）；
+    # 比它更新鲜的副本也列着的行以更新鲜的为准（那份没写依赖：清单改过或已开跑），去掉这份里的旧依赖
+    lanes_res: list[dict] = []
+    for item in lanes_out:
+        if isinstance(item, dict):
+            lanes_res.append(item)
+            continue
+        copies = lane_groups[item]
+        pick = next((i for i, c in enumerate(copies) if c[1] is not None), None)
+        if pick is None:
+            continue
+        row = copies[pick][1]
+        fresher = {n for jn, _ in copies[:pick] for n in jn}
+        if fresher:
+            row = dict(row, deps={n: ds for n, ds in row["deps"].items() if n not in fresher})
+            if "deps_any" in row:
+                da = {n: ds for n, ds in row["deps_any"].items() if n not in fresher}
+                if da:
+                    row["deps_any"] = da
+                else:
+                    row.pop("deps_any")
+        lanes_res.append(row)
+    return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
 
 def _k(k: tuple[str, str]) -> str:

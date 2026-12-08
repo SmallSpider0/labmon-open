@@ -443,6 +443,13 @@ def path_under(path, base):
     return p.startswith(prefix)
 
 
+def on_shared_disk(root, shared, data_root):
+    """清单（目录 root、登记的共享来源 shared）是不是同盘几台读到的同一份物理文件（唯一实现，#870：worker._dedup_dep_lanes 与 waits.board_deps_snapshot
+    跨机去重同一清单的多份 todo 只认它）：算力池/域共享清单（shared 有值）一定是；其余要在共享盘工作根 data_root 之下——
+    同共享盘 HOME 的几台各自登记的容器本地盘私有清单路径相同也各是各的；data_root 为空（独立主机）的都不算。"""
+    return bool(shared) or bool(data_root and root and path_under(root, data_root))
+
+
 def list_path(root, jobs):
     """认清单：目录 + 清单路径按跨平台规则规整后拼起来（兼容 POSIX 与 Windows 盘符/反斜杠路径）。"""
     r = norm_path(root)
@@ -749,7 +756,10 @@ def job_hints(cmd):
             "gang": gg.group(1) if gg else None, "gn": int(gg.group(2)) if gg and gg.group(2) else None}
 
 
-def par_window_blocks(lanes, active, gangs=None):
+PAR_WIN_DEADLOCK_MARK = "窗口内任务均在等窗口外靠后的任务"   # 并行窗口死锁（#334）的唯一文案标记（deps.dep_cycle 与 waits._job_state_core 共用）
+
+
+def par_window_blocks(lanes, active, gangs=None, skip_dead=None):
     """并行清单（par > 1）窗口死锁判定（唯一实现：worker/deps.py 与 queuectl.py 共用，Python 3.8 纯函数）。
 
     参数：
@@ -759,6 +769,8 @@ def par_window_blocks(lanes, active, gangs=None):
       - par：清单并行数（>= 1）
     - active：{(项目, 任务), ...}，当前所有仍在排/在跑的活跃任务集合（仅关心落在此集合内的依赖）
     - gangs：可选 {(项目, 任务): {(项目, 任务), ...}}，同组成组任务集合
+    - skip_dead：可选 {(项目, 任务), ...}，固有不可自愈死依赖集合（#870，由 deps.dead_dep_closure 唯一计算）：
+      在 par > 1 车道中不占窗口槽位（避免因死依赖占格对正常等待行误报窗口死锁），且自身永不可放行（不进入 ok）。
 
     通过可放行性不动点迭代：每轮将「所有 active 内依赖已解、且在所在每条清单剩余未完成列表中下标 < par
     （成组时同组活跃成员须同时满足）」的任务移入可解集 ok；收敛后，凡 par > 1 且剩余未完成数 > par 的清单，
@@ -766,7 +778,9 @@ def par_window_blocks(lanes, active, gangs=None):
     """
     act = set(active or ())
     gang_map = gangs or {}
-    rems = [list(jobs) for _, jobs, _, _ in lanes]
+    dead_set = set(skip_dead or ())
+    rems = [[n for n in jobs if not (par and par > 1 and (proj, n) in dead_set)]
+            for proj, jobs, _, par in lanes]
     node_deps = {}
     node_lanes = {}
     for i, (proj, jobs, deps, _par) in enumerate(lanes):
@@ -790,6 +804,8 @@ def par_window_blocks(lanes, active, gangs=None):
             in_win.append({(proj, n) for n in rems[i][:p_eff]})
         ready = set()
         for k in nodes - ok:
+            if k in dead_set:
+                continue
             if not node_deps.get(k, set()).issubset(ok):
                 continue
             if all(k in in_win[i] for i in node_lanes[k]):
@@ -958,18 +974,31 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
                     clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
                     if clean_ds:
                         deps_out[dn] = clean_ds
+            raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
+            deps_any_out = {}
+            for dn, ds in raw_any.items():
+                if isinstance(dn, str) and isinstance(ds, list):
+                    clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                    if clean_ds:
+                        deps_any_out[dn] = clean_ds
             par = ln.get("par")
             par = int(par) if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1
             held = ln.get("held")
             held = str(held) if isinstance(held, str) and held else None
-            lanes_out.append({
+            row_out = {
                 "project": proj,
                 "host": host,
                 "jobs": clean_jobs,
                 "deps": deps_out,
                 "par": par,
                 "held": held,
-            })
+                # 可删（#870 滚动升级兼容）：未带 da 与 deps_any 的旧版看板/worker 元数据视为边类型未知；
+                # 各台 worker 与主备看板升级并写过一轮状态后不再触发，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
+                "deps_typed": bool(ln.get("da")) or ("deps_any" in ln),
+            }
+            if deps_any_out:
+                row_out["deps_any"] = deps_any_out
+            lanes_out.append(row_out)
     return {
         "valid": True,
         "t": bt,
