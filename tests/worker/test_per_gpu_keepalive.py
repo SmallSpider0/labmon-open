@@ -394,6 +394,29 @@ class PerGpuKeepaliveTest(unittest.TestCase):
             self.assertEqual(set(self._ka_map().keys()), {0, 1, 2, 4, 5, 6, 7})
             self.assertLess(elapsed, 2.0)
 
+    def test_gpu_procs_failure_with_and_without_known_gpus(self):
+        """回归（CI 无 nvidia-smi 复现）：未采到卡（info.gpus 空）且 gpu_procs 返回 False 时沿用旧口径正常拉起；
+        已知有卡（info.gpus 非空）且 gpu_procs 查询失败/超时时保守不拉起保活并记录原因。"""
+        # 1) 无 GPU 环境（info.gpus 为空）且 gpu_procs 失败：照旧连续两轮拉起
+        w_no_gpu = self.m.Worker("h0")
+        os.makedirs(w_no_gpu.p.dir, exist_ok=True)
+        w_no_gpu.ka_others = lambda: []
+        with mock.patch.object(self.m.measure, "gpu_procs", return_value=([], False)):
+            for _ in range(2):
+                w_no_gpu.ka_checked = 0.0
+                w_no_gpu.keepalive(False)
+        self.assertEqual(self._calls(), ["start"])
+        # 2) 有 4 卡环境且 gpu_procs 驱动超时失败：保守不拉起保活
+        (self.ka_dir / "ka.calls").write_text("")
+        (self.ka_dir / "ka_map").write_text("")
+        w4 = self._mk_worker("h4", ncards=4)
+        with mock.patch.object(self.m.measure, "gpu_procs", return_value=([], False)):
+            for _ in range(2):
+                w4.ka_checked = 0.0
+                w4.keepalive(set())
+        self.assertEqual(self._calls(), [])
+        self.assertIn("查不到 GPU 进程状态", w4.ka_why or "")
+
 
 if __name__ == "__main__":
     unittest.main()

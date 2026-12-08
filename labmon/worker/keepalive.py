@@ -914,6 +914,10 @@ class KeepaliveMixin:
             others = self.ka_others()
             patched_apps = _M.gpu_apps() if _M.gpu_apps is not _M._ORIG_GPU_APPS else None
             live_procs, procs_ok = ([], True) if patched_apps is not None else _M.gpu_procs(with_ok=True)
+            # 仅当本机已知有 GPU（info.gpus 非空）时，nvidia-smi 查询失败才保守阻止拉起保活；
+            # 尚未采到卡（如无 nvidia-smi 的离线测试环境）沿用旧版 gpu_apps() 空列表口径。
+            if not procs_ok and not self.info.get("gpus"):
+                procs_ok = True
             pids_by_card = {}
             for hp, _, uu in live_procs:
                 ci = u2i.get(uu) if uu else None
