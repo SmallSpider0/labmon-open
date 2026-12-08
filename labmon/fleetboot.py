@@ -487,15 +487,16 @@ def known_people_names(cfg: dict | None = None) -> set[str]:
             nm = F.host_holder(h, cfg)
             if nm:
                 names.add(str(nm))
-    for nm in people_of().values():
-        if nm:
+    for nm, err in people_of().values():
+        if nm and not err:
             names.add(str(nm))
     return names
 
 
 def own_candidate_people(cfg: dict | None = None, account: str | None = None) -> list[str]:
     """返回本次核对需要只读拉取未登记作业详情的自有人员列表：
-    包含发起账号绑定人员、已有自用主机持有人与管理员绑定人员（去重保序），确保多管理员场景下各自作业都能在核对后就绪。"""
+    包含发起账号绑定人员、已有自用主机持有人与管理员绑定人员（经 users.people_of() 唯一实现读取，去重保序），
+    确保多管理员场景下各自作业都能在核对后就绪。"""
     out: list[str] = []
     if account:
         actor, err = person_of(account)
@@ -507,11 +508,13 @@ def own_candidate_people(cfg: dict | None = None, account: str | None = None) ->
             if nm and str(nm) not in out:
                 out.append(str(nm))
     from . import users as U
-    for rec in (U._read().get("users") or {}).values():
-        if isinstance(rec, dict) and rec.get("role") == "admin" and rec.get("person"):
-            nm = str(rec["person"])
-            if nm not in out:
-                out.append(nm)
+    um = U._read().get("users") or {}
+    links = people_of(um)
+    for acct, rec in um.items():
+        if isinstance(rec, dict) and rec.get("role") == "admin":
+            nm, err = links.get(acct, (None, None))
+            if nm and not err and str(nm) not in out:
+                out.append(str(nm))
     return out
 
 

@@ -713,6 +713,10 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
 
             def upd(b, s=s, j=j, d=d):
                 e = b.setdefault(s["id"], {})
+                if e.get("clone") and (e.get("clone_job") != j.get("id")
+                                       or (j.get("poolName") and e.get("pool") and e.get("pool") != j.get("poolName"))):
+                    for k in ("clone", "clone_job", "clone_t"):
+                        e.pop(k, None)
                 e.update(d, holder=s["holder"], job=j.get("taskName"), job_id=j.get("id"), src="平台核对", t=round(t))
             F.edit_state("boot.json", upd)
         r.step(f"对上 {len(found)} / {len(sl)} 台")
@@ -743,6 +747,8 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
         own_cands = FB.own_candidate_people(cfg, account)
         all_ppl = FB.known_people_names(cfg)
         all_hs = C.all_hosts()
+        fleet_ids = {str(s["id"]) for s in cfg.get("servers") or []}
+        host_ids = {str(h["id"]) for h in all_hs}
         for j in running:
             jid = j.get("id")
             if jid in found_ids or j.get("taskName") in own:
@@ -764,8 +770,12 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
                 port = int(p22) if p22 and str(p22).isdigit() and P.PORTS[0] <= int(p22) <= P.PORTS[1] else None
                 ssh = FB.ext_host(ip, cfg) if ip else None
                 restore = next((str(h["id"]) for h in all_hs if h.get("returned") and ssh and port
-                                and h.get("ssh") == ssh and int(h.get("port") or 0) == port), None)
-                suggested = restore or (FB.sid_of(ssh, port) if ssh and port else None)
+                                and h.get("ssh") == ssh and int(h.get("port") or 0) == port
+                                and str(h["id"]) not in fleet_ids), None)
+                auto_id = FB.sid_of(ssh, port) if ssh and port else None
+                if auto_id and (auto_id in fleet_ids or auto_id in host_ids):
+                    auto_id = None
+                suggested = restore or auto_id
                 for k, v in (("ip", ip), ("ssh", ssh), ("port", port), ("gpu", d.get("gpu")), ("image", d.get("image")),
                              ("cpu", d.get("cpu")), ("memory", d.get("memory")), ("disk", d.get("disk")),
                              ("suggested_id", suggested), ("restore_id", restore)):
@@ -835,8 +845,8 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
         raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
     _, plat_user = platform_conf(cfg)
     row_plat_user = str(row.get("platform_user") or "").strip() or None
-    if row_plat_user and row_plat_user != plat_user:
-        raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{row_plat_user}），严禁纳管他人作业")
+    if row.get("other_account") or (row_plat_user and row_plat_user != plat_user):
+        raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{row_plat_user or '未知'}），严禁纳管他人作业")
     all_ppl = FB.known_people_names(cfg)
     if not FB.own_scm_job(job_name, actor, all_ppl):
         raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
@@ -920,28 +930,52 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
 
     all_hs = C.all_hosts()
     restore_host = next((h for h in all_hs if h.get("returned") and h.get("ssh") == ssh and int(h.get("port") or 22) == port), None)
-    if custom_id is not None:
-        if any(str(s["id"]) == custom_id for s in cfg.get("servers") or []):
-            raise P.PlatformError(f"主机 id {custom_id} 已被组内服务器占用")
-        if any(str(h["id"]) == custom_id and h is not restore_host for h in all_hs):
-            raise P.PlatformError(f"主机清单里已有主机 id {custom_id}，请换一个 id")
+    if restore_host is not None:
+        restore_id = str(restore_host["id"])
+        if custom_id is not None and custom_id != restore_id:
+            raise P.PlatformError(f"{ssh}:{port} 对应已归还自用主机 {restore_id}，请留空主机 id 或填写 {restore_id} 以恢复原主机")
+        target_id = restore_id
+    else:
+        target_id = custom_id or FB.sid_of(ssh, port)
 
-    target_id = custom_id or (str(restore_host["id"]) if restore_host else FB.sid_of(ssh, port))
+    # 无论显式指定、恢复还是自动推导，均对最终主机 ID 强制校验合法性与全量防重（保护组内他人服务器与既有主机）
+    if not P.SSH_SEG_RE.fullmatch(target_id) or ".." in target_id:
+        raise U.Denied(400, f"主机 id 格式不对（只能用字母、数字、. _ -，最多 64 个字符）：{target_id}")
+    if target_id == POOL or is_pool_id(target_id):
+        raise U.Denied(400, f"主机 id 不能使用保留算力池名：{target_id}")
+    if any(str(s["id"]) == target_id for s in cfg.get("servers") or []):
+        if restore_host is not None:
+            raise P.PlatformError(f"待恢复主机 id {target_id} 与现存组内服务器重名，请先处理主机清单冲突")
+        if custom_id is None:
+            raise P.PlatformError(f"默认主机 id {target_id} 已被组内服务器占用，请指定一个不冲突的主机 id")
+        raise P.PlatformError(f"主机 id {target_id} 已被组内服务器占用")
+    if any(str(h["id"]) == target_id and h is not restore_host for h in all_hs):
+        if custom_id is None:
+            raise P.PlatformError(f"默认主机 id {target_id} 已在主机清单中存在，请指定一个不冲突的主机 id")
+        raise P.PlatformError(f"主机清单里已有主机 id {target_id}，请换一个 id")
+
     target_label = custom_label or f"{target_id}（自用）"
     _, hid = C.add_mine_host(target_id, job_name, ssh, port, pool, target_label, actor, update_label=bool(custom_label))
     saved_host = next((h for h in active_hosts() if str(h["id"]) == hid), {})
     final_label = str(saved_host.get("label") or target_label)
 
     def upd_boot(b):
-        e = b.setdefault(hid, {})
-        e.pop("dropped", None)
-        e.update(detail, holder=actor, job=job_name, job_id=jid, pool=pool,
-                 ports={"22": str(port), **(detail.get("ports") or {})},
-                 src="平台纳管", t=round(now))
+        # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
+        e = {
+            **detail,
+            "holder": actor,
+            "job": job_name,
+            "job_id": jid,
+            "pool": pool,
+            "ports": {"22": str(port), **(detail.get("ports") or {})},
+            "src": "平台纳管",
+            "t": round(now),
+        }
         if created:
             e["created"] = created
         if clone_cfg is not None:
             e.update(clone=clone_cfg, clone_job=jid, clone_t=round(now))
+        b[hid] = e
 
     F.edit_state("boot.json", upd_boot)
     _clear_stopped(hid)

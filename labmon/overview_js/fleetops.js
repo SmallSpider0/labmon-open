@@ -1025,7 +1025,7 @@ function adoptPop(row, elg) {
     <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${conn}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
     <div class="pform">
       <label for="fadopt-id">主机 ID</label>
-      <input id="fadopt-id" class="cap-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+      <input id="fadopt-id" class="cap-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}${row.restore_id ? " readonly" : ""}>
       <label for="fadopt-label">显示标签</label>
       <input id="fadopt-label" class="cap-in wide" data-pop-field="label" value="${esc(dr.label || "")}" placeholder="留空默认 主机ID（自用）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
     </div>
