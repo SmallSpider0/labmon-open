@@ -2800,12 +2800,36 @@ class LiveRamShrinkTest(UnitBase):
         txt = self.m.format_status(st, up=True, pid=100, now=now)
         self.assertIn("内存已按实测收缩为 6 GiB（原 24，峰 2）", txt)
         self.assertIn("暂缓防饿死反超", txt)
-        # 过期 status.json 不沿用熔断与冷却
-        st["t"] = now - self.m.STATUS_STALE_S - 60
-        Path(self.w.p.status).write_text(json.dumps(st))
-        w3 = self.m.Worker("t")
+        # 过期 status.json（如停机 5 分钟 > STATUS_STALE_S）：短期物理水位熔断不沿用（首拍重采），
+        # 但长达 6 小时的容器 OOM 冷却独立按截止时间保留，绝不因停机超 3 分钟绕过 OOM 安全冷却（#873 复审 P1）
+        t_cool = round(now + self.m.RAM_OOM_COOL_S - 300)
+        st_stale = dict(st, t=now - self.m.STATUS_STALE_S - 120,
+                        room=dict(st["room"], ram_shrink_hi=True, ram_shrink_off="物理内存水位偏高", ram_oom_until=t_cool))
+        Path(self.w.p.status).write_text(json.dumps(st_stale))
+        with mock.patch.object(self.m.time, "time", return_value=now):
+            w3 = self.m.Worker("t")
         self.assertFalse(w3.ram_shrink_hi)
-        self.assertEqual(w3.ram_oom_until, 0.0)
+        self.assertEqual(w3.ram_oom_until, t_cool)
+        w3.info = {"gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+                   "mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}, "cpu_quota": 16.0}
+        self.assertEqual(w3.ram_shrink_off_reason(now), "近期容器 OOM 冷却中")
+        a_cool = w3.acct(j_ok, detail=True, now=now)
+        self.assertEqual(a_cool["ram"], 24.0)
+        self.assertIsNone(a_cool["ram_shrunk"])
+
+        # 冷却已过期（ram_oom_until <= now）或非法值（bool / str）正常归零；异常超大值封顶至 now + RAM_OOM_COOL_S 防时钟回拨永久锁死
+        for bad_ou in (now - 10, now, True, "bad"):
+            st_exp = dict(st_stale, room=dict(st_stale["room"], ram_oom_until=bad_ou))
+            Path(self.w.p.status).write_text(json.dumps(st_exp))
+            with mock.patch.object(self.m.time, "time", return_value=now):
+                w_exp = self.m.Worker("t")
+            self.assertEqual(w_exp.ram_oom_until, 0.0, f"ram_oom_until={bad_ou!r} 应归零")
+            self.assertIsNone(w_exp.ram_shrink_off_reason(now))
+        st_far = dict(st_stale, room=dict(st_stale["room"], ram_oom_until=now + 10 * self.m.RAM_OOM_COOL_S))
+        Path(self.w.p.status).write_text(json.dumps(st_far))
+        with mock.patch.object(self.m.time, "time", return_value=now):
+            w_far = self.m.Worker("t")
+        self.assertEqual(w_far.ram_oom_until, now + self.m.RAM_OOM_COOL_S)
 
         # 次要建议 1 回归：write_status / snapshot / job_view 全链统一透传 now，跨 30 分钟边界零墙钟漂移
         j_edge = self._job(now, ram=24.0, pk=2.0, warm_dt=100.0, stab_dt=100.0)

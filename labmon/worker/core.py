@@ -1276,10 +1276,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if fresh and isinstance(dg, dict):
                 self.disk_gate = {k: dg.get(k) for k in ("on", "why", "free_gb", "stop_gb", "quota_gb", "work_gb")}
                 self.disk_gate["on"] = bool(self.disk_gate.get("on"))
-            rm_old = old.get("room") if fresh and isinstance(old.get("room"), dict) else {}
+            now_t = _C.time.time()
+            rm_all = old.get("room") if isinstance(old.get("room"), dict) else {}
+            rm_old = rm_all if fresh else {}
             self.ram_shrink_hi = bool(rm_old.get("ram_shrink_hi")) or (rm_old.get("ram_shrink_off") == "物理内存水位偏高")
-            ou = rm_old.get("ram_oom_until")
-            self.ram_oom_until = float(ou) if isinstance(ou, (int, float)) and not isinstance(ou, bool) and ou > _C.time.time() else 0.0
+            # 容器 OOM 禁缩冷却长达 RAM_OOM_COOL_S（6h），独立按截止时间恢复且封顶至 now + RAM_OOM_COOL_S，不受短期 STATUS_STALE_S 门控（#873）
+            ou = rm_all.get("ram_oom_until")
+            self.ram_oom_until = (min(float(ou), now_t + _C.RAM_OOM_COOL_S)
+                                  if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou) and ou > now_t else 0.0)
             if fresh:
                 for g in (old.get("info") or {}).get("gpus") or []:
                     if isinstance(g, dict) and g.get("uuid") and g.get("unacct_busy"):
