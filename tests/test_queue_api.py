@@ -2717,5 +2717,562 @@ class SharedQueueCtlTest(unittest.TestCase):
         self.assertEqual(len([e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit"]), evs_before + 1)
 
 
+class EnvFromDiskFallbackTest(unittest.TestCase):
+    """Issue #887：queue new --env-from 回退复用同项目目录围栏内未登记清单磁盘 .env 的全链路回归与安全集成测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        os.environ["LABMON_STATE"] = str(self.base / "state")
+        self.hosts_path = self.base / "hosts.toml"
+        os.environ["LABMON_HOSTS"] = str(self.hosts_path)
+
+        self.shared = self.base / "shared"
+        self.work_home = self.shared / "labmon"
+        self.work_home.mkdir(parents=True)
+
+        # 共有池用户规范目录（user_root_prefix = <shared>/users/{user}）与标准项目目录
+        self.amy_pool_proj = self.shared / "users" / "amy" / "projects" / "pa"
+        (self.amy_pool_proj / "queues").mkdir(parents=True)
+        (self.amy_pool_proj / "queues" / "old.txt").write_text("j0 | echo old\n", encoding="utf-8")
+        (self.amy_pool_proj / "queues" / "old.env").write_text(
+            "PY=/opt/venv/bin/python\n"
+            "OUT=/shared/users/amy/projects/pa/out\n"
+            "CODE=/shared/users/amy/projects/pa/src\n"
+            "QUEUE_STATE=results/_queue_old\n"
+            "QUEUE_LOGS=results/_logs_old\n",
+            encoding="utf-8",
+        )
+
+        self.boss_proj_dir = self.shared / "projects" / "p_boss"
+        (self.boss_proj_dir / "queues").mkdir(parents=True)
+        (self.boss_proj_dir / "queues" / "old.env").write_text(
+            "PY=/opt/boss/python\nQUEUE_STATE=results/_old_b\nQUEUE_LOGS=results/_log_b\n",
+            encoding="utf-8",
+        )
+
+        self.bob_pool_proj = self.shared / "users" / "bob" / "projects" / "pb"
+        (self.bob_pool_proj / "queues").mkdir(parents=True)
+        (self.bob_pool_proj / "queues" / "pb_old.env").write_text(
+            "PY=/opt/bob/python\nSECRET_BOB=topsecret\nQUEUE_STATE=results/_q_pb\nQUEUE_LOGS=results/_l_pb\n",
+            encoding="utf-8",
+        )
+
+        # 独立机工作目录（含公共固定独立机、个人共享独立机、他人私有独立机、两台普通独立机）
+        self.pub_dr = self.base / "pub_work"
+        (self.pub_dr / "users" / "amy" / "projects" / "pa").mkdir(parents=True)
+        (self.pub_dr / "users" / "amy" / "projects" / "pa" / "old_pub.env").write_text(
+            "PY=/pub/py\nQUEUE_STATE=results/_old_pub\nQUEUE_LOGS=results/_log_pub\n", encoding="utf-8",
+        )
+        (self.pub_dr / "projects" / "pa").mkdir(parents=True)
+        (self.pub_dr / "projects" / "pa" / "outside_pub.env").write_text("SECRET=pub_root\n", encoding="utf-8")
+
+        self.bob_box_dr = self.base / "bob_box_work"
+        (self.bob_box_dr / "projects" / "pb").mkdir(parents=True)
+        (self.bob_box_dr / "projects" / "pb" / "bob_only.env").write_text("SECRET=bob_owner\n", encoding="utf-8")
+        (self.bob_box_dr / "projects" / "p_boss").mkdir(parents=True)
+        (self.bob_box_dr / "projects" / "p_boss" / "bad_place.env").write_text("PY=/bad\n", encoding="utf-8")
+        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss").mkdir(parents=True)
+        (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss" / "good_boss.env").write_text(
+            "PY=/boss_box/py\nQUEUE_STATE=results/_gb\nQUEUE_LOGS=results/_lgb\n", encoding="utf-8",
+        )
+
+        self.mac_a_dr = self.base / "mac_a_work"
+        (self.mac_a_dr / "projects" / "pa").mkdir(parents=True)
+        (self.mac_a_dr / "projects" / "pa" / "legacy.env").write_text(
+            "PY=/mac_a/venv/python\nMODEL_TAG=v2\nQUEUE_STATE=results/_ma\nQUEUE_LOGS=results/_lma\n",
+            encoding="utf-8",
+        )
+        self.mac_b_dr = self.base / "mac_b_work"
+        (self.mac_b_dr / "projects" / "pa").mkdir(parents=True)
+
+        self.hosts_path.write_text(
+            f'[[hosts]]\nid = "p1"\nssh = "u@192.0.2.11"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}"\ndata_root = "{self.shared}"\n\n'
+            f'[[hosts]]\nid = "s1"\nssh = "u@192.0.2.12"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}"\ndata_root = "{self.shared}"\nusers = ["amy", "bob"]\n\n'
+            f'[[hosts]]\nid = "s2"\nssh = "u@192.0.2.13"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}"\ndata_root = "{self.shared}"\nusers = ["amy"]\n\n'
+            f'[[hosts]]\nid = "s3"\nssh = "u@192.0.2.14"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.work_home}"\ndata_root = "{self.shared}"\nusers = ["bob"]\n\n'
+            f'[[hosts]]\nid = "pub1"\nssh = "u@192.0.2.15"\npython = "{sys.executable}"\n'
+            f'platform_kind = "none"\nstandalone = true\ndata_root = "{self.pub_dr}"\nusers = ["amy"]\n\n'
+            f'[[hosts]]\nid = "bob_box"\nssh = "u@192.0.2.16"\npython = "{sys.executable}"\n'
+            f'platform_kind = "none"\nstandalone = true\nowner = "bob"\nusers = ["bob", "boss", "amy"]\n'
+            f'data_root = "{self.bob_box_dr}"\nallow_outside_root = true\n\n'
+            f'[[hosts]]\nid = "bob_priv"\nssh = "u@192.0.2.17"\npython = "{sys.executable}"\n'
+            f'platform_kind = "none"\nstandalone = true\nowner = "bob"\nusers = ["bob"]\n'
+            f'data_root = "{self.bob_box_dr}"\n\n'
+            f'[[hosts]]\nid = "mac_a"\nssh = "u@192.0.2.18"\npython = "{sys.executable}"\n'
+            f'platform_kind = "none"\nstandalone = true\nowner = "amy"\nusers = ["amy"]\n'
+            f'data_root = "{self.mac_a_dr}"\n\n'
+            f'[[hosts]]\nid = "mac_b"\nssh = "u@192.0.2.19"\npython = "{sys.executable}"\n'
+            f'platform_kind = "none"\nstandalone = true\nowner = "amy"\nusers = ["amy"]\n'
+            f'data_root = "{self.mac_b_dr}"\n\n'
+            f'[pools.gpu]\nlabel = "GPU 池"\nhosts = ["p1"]\nmembers = ["amy", "bob"]\n'
+            f'exclusive = true\nuser_root_prefix = "{self.shared}/users/{{user}}"\n\n'
+            f'[pools.secret]\nlabel = "隐藏池"\nhosts = ["s3"]\nmembers = ["bob"]\nexclusive = true\n',
+            encoding="utf-8",
+        )
+
+        def _local_ssh(_h, remote, stdin="", timeout=None):
+            r = subprocess.run(["bash", "-c", remote], input=stdin, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, r.stdout + r.stderr
+
+        self._ssh_patch = mock.patch.object(WCTL, "ssh", side_effect=_local_ssh)
+        self._ssh_patch.start()
+
+        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
+        self.amy_tok = make_token("amy", role="user", scopes=("project",))
+        self.bob_tok = make_token("bob", role="user", scopes=("project",))
+        PJ.put_config("pa", 'id = "pa"\n', owner="amy")
+        PJ.put_config("pb", 'id = "pb"\n', owner="bob")
+        PJ.put_config("p_boss", 'id = "p_boss"\n', owner="boss")
+
+        self.boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "token", "k_boss")
+        self.amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k_amy")
+        self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k_bob")
+
+        # 用真实上游 overview._host_entry() 构造快照 hosts（含 caps/tags），校验配置态与快照态等价
+        from labmon import caps as CP
+        from labmon import overview as OV
+        pm = CF.pools()
+        t_now = time.time()
+        sd = ST.state_dir()
+        self.host_entries = []
+        for raw_h in CF.active_hosts():
+            hd = CF.host_defaults(raw_h)
+            entry = OV._host_entry(hd, None, None, False, None, sd, t_now, pool_map=pm)
+            entry["worker_up"] = True
+            entry["status"] = {"running": [], "waiting": []}
+            self.assertEqual(CP.host_caps(hd, pool_map=pm), CP.caps_of_entry(entry))
+            self.host_entries.append(entry)
+
+        self.empty_snap = {"generated": int(t_now), "hosts": list(self.host_entries), "regs": []}
+        ST.save_json(ST.state_dir() / "snapshot.json", self.empty_snap)
+
+    def tearDown(self):
+        self._ssh_patch.stop()
+        self.tmp.cleanup()
+
+    def _ok_worker(self):
+        calls: list[tuple] = []
+
+        def fn(sub, hid, rest, **kw):
+            calls.append((sub, hid, rest, kw))
+            return {"rc": 0, "out": "added\n", "err": ""}
+
+        return fn, calls
+
+    def test_env_from_disk_fallback_after_restore_and_worker_rm(self):
+        """#887：project restore / worker rm 后，--env-from 回退读同项目目录围栏内磁盘 .env（pool / pool:<id> / 单机 / 无前缀 / domain），
+        保留 restore 不自动恢复登记设计，自动隔离 QUEUE_STATE/QUEUE_LOGS；磁盘不存在明确 404 不生成空 .env；命中他项目登记直接拒绝。"""
+        # 1. 验证 project restore 保持既有不自动恢复登记行为
+        ST.save_json(ST.state_dir() / "projects.json", {
+            "archived": {"pa": {"id": "pa", "title": "pa", "t": int(time.time()), "by": "测试",
+                                "regs": [{"host": "pool:gpu", "root": str(self.amy_pool_proj), "jobs": "queues/old.txt"}]}}
+        })
+        PJ.restore("pa")
+        self.assertNotIn("pa", PJ.archived())
+        # restore 后快照里没有任何 pa 登记
+        snap = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+
+        ok_w, calls = self._ok_worker()
+
+        # 2. pool:queues/old.txt（单池别名，无 --root，自动按 user_root_prefix 推导出规范目录）
+        r_pool = QCTL.new_queue(
+            self.amy, "pa", "pool", "queues/new_pool.txt", par=2,
+            env_from="pool:queues/old.txt", snap=snap, worker_fn=ok_w,
+        )
+        self.assertTrue(r_pool["ok"])
+        self.assertEqual(r_pool["host"], "pool:gpu")
+        self.assertEqual(r_pool["root"], str(self.amy_pool_proj))
+        self.assertEqual(r_pool["env_from"], "pool:gpu:queues/old.txt")
+        env_pool = (self.amy_pool_proj / "queues" / "new_pool.env").read_text(encoding="utf-8")
+        self.assertIn("PY=/opt/venv/bin/python\n", env_pool)
+        self.assertIn("OUT=/shared/users/amy/projects/pa/out\n", env_pool)
+        self.assertIn("CODE=/shared/users/amy/projects/pa/src\n", env_pool)
+        self.assertIn("QUEUE_STATE=results/_queue_queues_new_pool\n", env_pool)
+        self.assertIn("QUEUE_LOGS=results/_logs_queues_new_pool\n", env_pool)
+        self.assertNotIn("results/_queue_old", env_pool)
+        self.assertNotIn("results/_logs_old", env_pool)
+
+        # 3. pool:gpu:queues/old.txt 命名池写法
+        snap_empty = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+        r_named = QCTL.new_queue(
+            self.amy, "pa", "pool:gpu", "queues/new_named.txt",
+            env_from="pool:gpu:queues/old.txt", snap=snap_empty, worker_fn=ok_w,
+        )
+        self.assertEqual(r_named["env_from"], "pool:gpu:queues/old.txt")
+        self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "new_named.env").read_text(encoding="utf-8"))
+
+        # 4. 同主机无前缀写法 queues/old.txt（分别在 pool、单机 s1 与 domain 上验证）
+        snap_empty2 = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+        r_bare_pool = QCTL.new_queue(
+            self.amy, "pa", "pool", "queues/new_bare_pool.txt",
+            env_from="queues/old.txt", snap=snap_empty2, worker_fn=ok_w,
+        )
+        self.assertEqual(r_bare_pool["env_from"], "pool:gpu:queues/old.txt")
+        self.assertIn("CODE=/shared/users/amy/projects/pa/src\n", (self.amy_pool_proj / "queues" / "new_bare_pool.env").read_text(encoding="utf-8"))
+
+        # 模拟 worker rm 后：s1 上仅有另一条同项目清单 active.txt 在 amy_pool_proj，old.txt 已摘除
+        snap_after_rm = {
+            "generated": int(time.time()), "hosts": list(self.host_entries),
+            "regs": [{"host": "s1", "home": str(self.work_home), "queues": [
+                {"root": str(self.amy_pool_proj), "jobs": "queues/active.txt", "project": "pa"},
+            ]}],
+        }
+        r_s1 = QCTL.new_queue(
+            self.amy, "pa", "s1", "queues/new_s1.txt",
+            env_from="s1:queues/old.txt", snap=snap_after_rm, worker_fn=ok_w,
+        )
+        self.assertEqual(r_s1["env_from"], "s1:queues/old.txt")
+        self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "new_s1.env").read_text(encoding="utf-8"))
+
+        r_bare_s1 = QCTL.new_queue(
+            self.amy, "pa", "s1", "queues/new_bare_s1.txt",
+            env_from="queues/old.txt", snap=snap_after_rm, worker_fn=ok_w,
+        )
+        self.assertEqual(r_bare_s1["env_from"], "s1:queues/old.txt")
+        self.assertIn("OUT=/shared/users/amy/projects/pa/out\n", (self.amy_pool_proj / "queues" / "new_bare_s1.env").read_text(encoding="utf-8"))
+
+        # domain:queues/old.txt（需先将 pa 可用算力收口到单块共享盘 s1/s2）
+        r_dom = QCTL.new_queue(
+            self.amy, "pa", "domain", "queues/new_dom.txt",
+            root=str(self.amy_pool_proj), env_from="domain:queues/old.txt",
+            snap={"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []},
+            worker_fn=ok_w,
+        )
+        self.assertEqual((r_dom["host"], r_dom["env_from"]), ("domain", "domain:queues/old.txt"))
+        self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "new_dom.env").read_text(encoding="utf-8"))
+
+        # 5. 磁盘也不存在时明确 404，绝不静默生成空 .env 或 .txt，也不调用 worker_fn
+        calls_before = len(calls)
+        snap_missing = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(
+                self.amy, "pa", "pool", "queues/should_not_create.txt",
+                env_from="pool:queues/not_exists.txt", snap=snap_missing, worker_fn=ok_w,
+            )
+        self.assertEqual(cm.exception.code, 404)
+        self.assertIn("未找到未登记源清单", cm.exception.msg)
+        self.assertIn("not_exists.env", cm.exception.msg)
+        self.assertFalse((self.amy_pool_proj / "queues" / "should_not_create.txt").exists())
+        self.assertFalse((self.amy_pool_proj / "queues" / "should_not_create.env").exists())
+        self.assertEqual(len(calls), calls_before)
+
+        # 6. 优先命中已登记队列；命中他项目登记直接拒绝（普通用户 403、管理员 409），绝不回退读盘
+        snap_foreign = {
+            "generated": int(time.time()), "hosts": list(self.host_entries),
+            "regs": [{"host": "s1", "home": str(self.work_home), "queues": [
+                {"root": str(self.bob_pool_proj), "jobs": "queues/pb_old.txt", "project": "pb"},
+            ]}],
+        }
+        for bad_spec in ("s1:queues/pb_old.txt", "queues/pb_old.txt"):
+            with self.subTest(spec=bad_spec):
+                with self.assertRaises(QCTL.QueueError) as cm_u:
+                    QCTL.new_queue(self.amy, "pa", "s1", "queues/f1.txt", env_from=bad_spec, snap=snap_foreign, worker_fn=ok_w)
+                self.assertEqual(cm_u.exception.code, 403)
+                with self.assertRaises(QCTL.QueueError) as cm_a:
+                    QCTL.new_queue(self.boss, "p_boss", "s1", "queues/f2.txt", env_from=bad_spec, snap=snap_foreign, worker_fn=ok_w)
+                self.assertEqual(cm_a.exception.code, 409)
+        self.assertFalse((self.amy_pool_proj / "queues" / "f1.txt").exists())
+        self.assertFalse((self.boss_proj_dir / "queues" / "f2.txt").exists())
+
+        # 审计事件记录完整
+        evs = [e for e in RC.records(cat="queue") if e.get("kind") == "queue_edit" and e.get("action") == "new"]
+        self.assertTrue(any(e.get("env_from") == "pool:gpu:queues/old.txt" for e in evs))
+
+    def test_env_from_disk_fallback_security_fences_and_permissions(self):
+        """#887：全套权限、能力、路径围栏、个人共享机非机主（含管理员）、独立机 data_root、符号链接与跨项目冲突拦截。"""
+        from labmon import ephemeral as EP
+        ok_w, _ = self._ok_worker()
+        snap = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+
+        # 1. 非 .txt 源名、路径穿越、绝对路径、控制字符、敏感系统目录 -> 400
+        (self.amy_pool_proj / "secret.key").write_text("TOP_SECRET=1\n", encoding="utf-8")
+        for bad_from, bad_root in (
+            ("pool:secret.key", str(self.amy_pool_proj)),
+            ("pool:queues/old.env", str(self.amy_pool_proj)),
+            ("pool:../pb/queues/pb_old.txt", str(self.amy_pool_proj)),
+            ("pool:/etc/passwd.txt", str(self.amy_pool_proj)),
+            ("pool:old.txt\n", str(self.amy_pool_proj)),
+            ("s1:old.txt", "/etc"),
+        ):
+            with self.subTest(bad_from=bad_from, bad_root=bad_root):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.new_queue(self.amy, "pa", "s1", "queues/bad.txt", root=bad_root, env_from=bad_from, snap=snap, worker_fn=ok_w)
+                self.assertEqual(cm.exception.code, 400)
+
+        # 2. 共有池 user_root_prefix 围栏（越界目录 + 相似前缀 amy2 + 指向他人目录的符号链接逃逸）-> 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pool", "queues/x.txt", root=str(self.bob_pool_proj), env_from="pool:queues/pb_old.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        amy2_dir = self.shared / "users" / "amy2" / "projects" / "pa"
+        amy2_dir.mkdir(parents=True)
+        (amy2_dir / "old.env").write_text("SECRET=amy2\n", encoding="utf-8")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pool", "queues/x.txt", root=str(amy2_dir), env_from="pool:old.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 在 amy 合法围栏内建符号链接指向 bob 目录 -> 远端 op_queue_read_env realpath 围栏拦截 403
+        sym_to_bob = self.amy_pool_proj / "sym_bob"
+        sym_to_bob.symlink_to(self.bob_pool_proj)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pool", "queues/x.txt", root=str(sym_to_bob), env_from="pool:queues/pb_old.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        # .env 文件本身是符号链接指向 root 外部 -> 远端 _safe_join 拦截 403
+        (self.amy_pool_proj / "queues" / "sym_env.env").symlink_to(self.bob_pool_proj / "queues" / "pb_old.env")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pool", "queues/x.txt", root=str(self.amy_pool_proj), env_from="pool:queues/sym_env.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 3. 公共固定独立机默认围栏（<data_root>/users/<user>/projects/<proj>）：越界 403，合法目录放行
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pub1", "new_pub.txt", root=str(self.pub_dr / "projects" / "pa"), env_from="pub1:outside_pub.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+        r_pub = QCTL.new_queue(self.amy, "pa", "pub1", "new_pub.txt", env_from="pub1:old_pub.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(r_pub["root"], str(self.pub_dr / "users" / "amy" / "projects" / "pa"))
+        self.assertIn("PY=/pub/py\n", (self.pub_dr / "users" / "amy" / "projects" / "pa" / "new_pub.env").read_text(encoding="utf-8"))
+
+        # 4. 独立机 data_root 围栏（未开 allow_outside_root 越界 400；~ 开头 data_root 远端实盘拦截 400）
+        out_mac = self.base / "outside_mac_a"
+        out_mac.mkdir()
+        (out_mac / "old.env").write_text("PY=/bad\n", encoding="utf-8")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "mac_a", "new.txt", root=str(out_mac), env_from="mac_a:old.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 400)
+
+        fake_home = self.base / "tilde_home"
+        (fake_home / "work" / "projects" / "pa").mkdir(parents=True)
+        (fake_home / "work" / "projects" / "pa" / "ok_t.env").write_text("PY=/tilde/py\n", encoding="utf-8")
+        with open(self.hosts_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                f'\n[[hosts]]\nid = "mac_tilde"\nssh = "u@192.0.2.25"\npython = "{sys.executable}"\n'
+                f'platform_kind = "none"\nstandalone = true\nowner = "amy"\nusers = ["amy"]\n'
+                f'data_root = "~/work"\n'
+            )
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            # 越界目录在目标校验或远端 op_queue_read_env 实盘拦截 400
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.new_queue(self.amy, "pa", "mac_a", "from_t_bad.txt", root=str(out_mac), env_from="mac_tilde:old.txt", snap=snap, worker_fn=ok_w)
+            self.assertEqual(cm.exception.code, 400)
+            # 合法目录放行
+            r_t = QCTL.new_queue(
+                self.amy, "pa", "mac_tilde", "new_t.txt",
+                root=str(fake_home / "work" / "projects" / "pa"), env_from="mac_tilde:ok_t.txt",
+                snap=snap, worker_fn=ok_w,
+            )
+            self.assertIn("PY=/tilde/py\n", (fake_home / "work" / "projects" / "pa" / "new_t.env").read_text(encoding="utf-8"))
+            self.assertEqual(r_t["env_from"], "mac_tilde:ok_t.txt")
+
+        # 5. 个人共享独立机非机主（含被共享管理员 boss！）：即使机主 bob 开了 allow_outside_root，管理员也不豁免目录围栏且只能动自己项目
+        # 5a. 被共享管理员操作机主项目 pb -> need_host_project 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.boss, "pb", "s1", "q_steal.txt", root=str(self.bob_box_dr / "projects" / "pb"), env_from="bob_box:bob_only.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+        # 5b. 被共享管理员操作自己项目 p_boss，但越出 users/boss/projects/ -> 不豁免管理员且不受 allow_outside_root 豁免，403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.boss, "p_boss", "bob_box", "q_out.txt", root=str(self.bob_box_dr / "projects" / "p_boss"), env_from="bob_box:bad_place.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+        # 5c. 被共享管理员在自己围栏内建 symlink 指向机主目录 -> 远端 user_fence_inside 403
+        sym_boss = self.bob_box_dr / "users" / "boss" / "projects" / "p_boss_sym"
+        sym_boss.symlink_to(self.bob_box_dr / "projects" / "pb")
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.boss, "p_boss", "bob_box", "q_sym.txt", root=str(sym_boss), env_from="bob_box:bob_only.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+        # 5d. 被共享管理员在自己合法围栏下复用未登记 .env -> 成功
+        r_boss_box = QCTL.new_queue(
+            self.boss, "p_boss", "bob_box", "q_ok_boss.txt",
+            env_from="bob_box:good_boss.txt", snap=snap, worker_fn=ok_w,
+        )
+        self.assertEqual(r_boss_box["root"], str(self.bob_box_dr / "users" / "boss" / "projects" / "p_boss"))
+        self.assertIn("PY=/boss_box/py\n", (self.bob_box_dr / "users" / "boss" / "projects" / "p_boss" / "q_ok_boss.env").read_text(encoding="utf-8"))
+
+        # 6. 他人个人私有主机（未共享给管理员）-> 管理员 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.boss, "p_boss", "s1", "q_priv.txt", env_from="bob_priv:bob_only.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 7. check_cross_project：源路径虽不在 pool:gpu 登记下，但在同共享盘 s1 上登记在 pb 名下 -> 409 拦截
+        snap_cross = {
+            "generated": int(time.time()), "hosts": list(self.host_entries),
+            "regs": [{"host": "s1", "home": str(self.work_home), "queues": [
+                {"root": str(self.amy_pool_proj), "jobs": "queues/old.txt", "project": "pb"},
+            ]}],
+        }
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "pool", "queues/cross.txt", env_from="pool:queues/old.txt", snap=snap_cross, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 409)
+
+        # 8. projects.check_compute_target：项目 pa 可用算力仅限 ["s1"] 时，即使 amy 有权用 s2，--env-from s2:... 仍 403
+        PJ.set_compute("pa", ["s1"], "amy", who=self.amy)
+        try:
+            with self.assertRaises(QCTL.QueueError) as cm:
+                QCTL.new_queue(self.amy, "pa", "s1", "queues/oos.txt", root=str(self.amy_pool_proj), env_from="s2:queues/old.txt", snap=snap, worker_fn=ok_w)
+            self.assertEqual(cm.exception.code, 403)
+            self.assertIn("可用算力范围", cm.exception.msg)
+        finally:
+            PJ.set_compute("pa", None, "amy", who=self.amy)
+
+        # 9. 普通用户无权源主机（s3）与无权源算力池（pool:secret）-> 403
+        for bad_target in ("s3:queues/old.txt", "pool:secret:queues/old.txt"):
+            with self.subTest(bad_target=bad_target):
+                with self.assertRaises(QCTL.QueueError) as cm:
+                    QCTL.new_queue(self.amy, "pa", "s1", "queues/noauth.txt", root=str(self.amy_pool_proj), env_from=bad_target, snap=snap, worker_fn=ok_w)
+                self.assertEqual(cm.exception.code, 403)
+
+        # 10. 推模式临时主机（经真实上游 ephemeral.push + ephemeral.overview_hosts 构造）-> caps.supports 400 拒绝，且不泄露给他人
+        now_t = time.time()
+        EP.push({
+            "host_id": "colab-push", "instance_id": "inst-t4-1", "project": "pa",
+            "label": "Colab T4", "spec": "T4", "gpus": [{"name": "T4", "util": 0}],
+        }, who="amy", who_role="user", t=now_t)
+        EP.push({
+            "host_id": "colab-push-boss", "instance_id": "inst-a100-1", "project": "p_boss",
+            "label": "Colab A100", "spec": "A100", "gpus": [{"name": "A100", "util": 0}],
+        }, who="boss", who_role="admin", t=now_t)
+        eph_hosts, _ = EP.overview_hosts([{"id": "pa", "title": "pa"}, {"id": "p_boss", "title": "p_boss"}], {}, {}, now_t)
+        snap_eph = {"generated": int(now_t), "hosts": list(self.host_entries) + eph_hosts, "regs": []}
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.amy, "pa", "s1", "queues/from_eph.txt", root=str(self.amy_pool_proj), env_from="colab-push:queues/old.txt", snap=snap_eph, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("临时实例", cm.exception.msg)
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.boss, "p_boss", "s1", "queues/from_eph_b.txt", root=str(self.boss_proj_dir), env_from="colab-push-boss:queues/old.txt", snap=snap_eph, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("临时实例", cm.exception.msg)
+        # 他人（bob）不可探测 amy 的临时实例，统一 403
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.new_queue(self.bob, "pb", "s1", "queues/from_eph_bob.txt", root=str(self.bob_pool_proj), env_from="colab-push:queues/old.txt", snap=snap_eph, worker_fn=ok_w)
+        self.assertEqual(cm.exception.code, 403)
+
+        # 11. 跨独立机回退（mac_a -> mac_b，未传 --root）：各自按独立机 data_root 推导，成功复用并隔离状态目录
+        r_cross_sa = QCTL.new_queue(self.amy, "pa", "mac_b", "cloned.txt", env_from="mac_a:legacy.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual(r_cross_sa["host"], "mac_b")
+        self.assertEqual(r_cross_sa["root"], str(self.mac_b_dr / "projects" / "pa"))
+        self.assertEqual(r_cross_sa["env_from"], "mac_a:legacy.txt")
+        cloned_env = (self.mac_b_dr / "projects" / "pa" / "cloned.env").read_text(encoding="utf-8")
+        self.assertIn("PY=/mac_a/venv/python\n", cloned_env)
+        self.assertIn("MODEL_TAG=v2\n", cloned_env)
+        self.assertIn("QUEUE_STATE=results/_queue_cloned\n", cloned_env)
+        self.assertNotIn("results/_ma", cloned_env)
+
+        # 12. 出站 Agent 主机端到端走 AgentLink -> LabmonAgent.execute_op -> worker/ops.py:op_queue_read_env
+        from labmon import agent as AG
+        from labmon import labmon_agent as LA
+        ag_dr = self.base / "ag_work"
+        ag_wh = ag_dr / "labmon"
+        ag_proj = ag_dr / "projects" / "pa"
+        ag_proj.mkdir(parents=True)
+        (ag_wh / "worker").mkdir(parents=True)
+        repo_w = Path(__file__).resolve().parent.parent / "labmon" / "worker"
+        for fn in ("pure.py", "osutil.py", "ops.py"):
+            (ag_wh / "worker" / fn).write_text((repo_w / fn).read_text(encoding="utf-8"), encoding="utf-8")
+        (ag_proj / "ag_old.env").write_text("PY=/ag/venv/python\nQUEUE_STATE=results/_ag_old\nQUEUE_LOGS=results/_ag_log\n", encoding="utf-8")
+        with open(self.hosts_path, "a", encoding="utf-8") as fh:
+            fh.write(
+                f'\n[[hosts]]\nid = "ag_box"\ntransport = "agent"\nstandalone = true\n'
+                f'owner = "amy"\nusers = ["amy"]\nworker_home = "{ag_wh}"\ndata_root = "{ag_dr}"\n'
+            )
+        ag_inst = LA.LabmonAgent(["https://127.0.0.1:1"], "ag_box", "lma_test", worker_home=str(ag_wh), data_root=str(ag_dr))
+        seen_ops: list[tuple[str, bool]] = []
+
+        def fake_ag_dispatch(hid, op, spec, *, timeout=None, need_primary=True):
+            self.assertEqual(hid, "ag_box")
+            seen_ops.append((op, bool(need_primary)))
+            return ag_inst.execute_op(op, spec)
+
+        with mock.patch.object(AG, "require_current_bundle", return_value=None), \
+             mock.patch.object(AG, "dispatch", side_effect=fake_ag_dispatch):
+            r_ag = QCTL.new_queue(self.amy, "pa", "ag_box", "ag_new.txt", env_from="ag_old.txt", snap=snap, worker_fn=ok_w)
+        self.assertEqual((r_ag["host"], r_ag["env_from"]), ("ag_box", "ag_box:ag_old.txt"))
+        self.assertEqual(seen_ops, [("queue_read_env", False), ("queue_new", True)])
+        ag_new_env = (ag_proj / "ag_new.env").read_text(encoding="utf-8")
+        self.assertIn("PY=/ag/venv/python\n", ag_new_env)
+        self.assertIn("QUEUE_STATE=results/_queue_ag_new\n", ag_new_env)
+        self.assertNotIn("results/_ag_old", ag_new_env)
+
+    def test_env_from_disk_fallback_http_multiuser_order(self):
+        """#887：同进程 HTTP POST /api/queue/new 多用户双序（先管理员后普通用户 + 先普通用户后管理员）与越权/404 边界集成验证。"""
+        srv = SV.Server(("127.0.0.1", 0), [])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        boss_op = bearer_opener(self.boss_tok)
+        amy_op = bearer_opener(self.amy_tok)
+
+        def _post(url: str, data: dict):
+            return post_req(f"{base}{url}", json.dumps(data).encode())
+
+        try:
+            snap_empty = {"generated": int(time.time()), "hosts": list(self.host_entries), "regs": []}
+            with mock.patch.object(SV, "snapshot", return_value=snap_empty), \
+                 mock.patch.object(A, "worker", return_value={"rc": 0, "out": "added\n", "err": ""}):
+                # 顺序 1：先管理员后普通用户
+                with boss_op.open(_post("/api/queue/new", {
+                    "project": "p_boss", "host": "s1", "jobs": "queues/http_b1.txt",
+                    "env_from": "s1:queues/old.txt",
+                })) as r:
+                    d_b1 = json.loads(r.read())
+                    self.assertTrue(d_b1["ok"])
+                    self.assertEqual(d_b1["env_from"], "s1:queues/old.txt")
+                self.assertIn("PY=/opt/boss/python\n", (self.boss_proj_dir / "queues" / "http_b1.env").read_text(encoding="utf-8"))
+
+                with amy_op.open(_post("/api/queue/new", {
+                    "project": "pa", "host": "pool", "jobs": "queues/http_a1.txt",
+                    "env_from": "pool:queues/old.txt",
+                })) as r:
+                    d_a1 = json.loads(r.read())
+                    self.assertTrue(d_a1["ok"])
+                    self.assertEqual(d_a1["env_from"], "pool:gpu:queues/old.txt")
+                self.assertIn("PY=/opt/venv/bin/python\n", (self.amy_pool_proj / "queues" / "http_a1.env").read_text(encoding="utf-8"))
+
+                # 顺序 2：先普通用户后管理员
+                with amy_op.open(_post("/api/queue/new", {
+                    "project": "pa", "host": "pool", "jobs": "queues/http_a2.txt",
+                    "env_from": "queues/old.txt",
+                })) as r:
+                    d_a2 = json.loads(r.read())
+                    self.assertTrue(d_a2["ok"])
+                    self.assertEqual(d_a2["env_from"], "pool:gpu:queues/old.txt")
+
+                with boss_op.open(_post("/api/queue/new", {
+                    "project": "p_boss", "host": "s1", "jobs": "queues/http_b2.txt",
+                    "env_from": "queues/old.txt",
+                })) as r:
+                    d_b2 = json.loads(r.read())
+                    self.assertTrue(d_b2["ok"])
+                    self.assertEqual(d_b2["env_from"], "s1:queues/old.txt")
+
+                # 普通用户越权源主机 / 越界目录 -> HTTP 403；磁盘不存在 -> HTTP 404
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/new", {
+                        "project": "pa", "host": "s1", "jobs": "queues/http_forbid.txt",
+                        "root": str(self.amy_pool_proj), "env_from": "s3:queues/old.txt",
+                    }))
+                self.assertEqual(cm.exception.code, 403)
+
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/new", {
+                        "project": "pa", "host": "pool", "jobs": "queues/http_oob.txt",
+                        "root": str(self.bob_pool_proj), "env_from": "pool:queues/pb_old.txt",
+                    }))
+                self.assertEqual(cm.exception.code, 403)
+
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/queue/new", {
+                        "project": "pa", "host": "pool", "jobs": "queues/http_404.txt",
+                        "env_from": "pool:queues/missing_disk.txt",
+                    }))
+                self.assertEqual(cm.exception.code, 404)
+                self.assertFalse((self.amy_pool_proj / "queues" / "http_404.txt").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

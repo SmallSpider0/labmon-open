@@ -1225,9 +1225,14 @@ def cmd_queue(argv: list[str]) -> int:
     p_new = sub.add_parser("new", help="受控新建清单与配套 .env 并自动完成 worker add 登记")
     p_new.add_argument("host", help="目标主机 id 或共有池入口（如 29、pool、pool:gpu）")
     p_new.add_argument("jobs", help="新清单文件名（相对 root，必须以 .txt 结尾，如 queues/gpu_29.txt）")
-    p_new.add_argument("--env-from", dest="env_from", help="复用同项目已有清单的 .env（如 jobs.txt 或 29:jobs.txt），自动生成独立 QUEUE_STATE/QUEUE_LOGS")
+    p_new.add_argument(
+        "--env-from", dest="env_from",
+        help="复用同项目已有清单的 .env（支持 jobs.txt、29:jobs.txt、pool:jobs.txt、pool:<id>:jobs.txt、domain:jobs.txt；"
+             "优先匹配已登记清单，未登记时受控回退读同项目目录围栏内磁盘 .env，如 restore 或 worker rm 后的旧清单），"
+             "自动生成独立 QUEUE_STATE/QUEUE_LOGS",
+    )
     p_new.add_argument("--par", type=int, default=1, help="初始并行数（1..32，默认 1）")
-    p_new.add_argument("--root", help="新清单所在项目根目录（未指定时优先继承 --env-from 或项目唯一目录）")
+    p_new.add_argument("--root", help="新清单所在项目根目录（未指定时优先继承 --env-from、项目唯一目录或规范项目目录）")
     p_new.add_argument("--project", help="项目 id（缺省取当前目录 monitor.toml 的 id）")
     p_new.add_argument("-c", "--config", help="项目配置文件（缺省 monitor.toml）")
     p_new.add_argument("--stop", choices=["boundary", "term"], help="登记时的停止策略（缺省 boundary）")

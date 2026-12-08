@@ -8,7 +8,7 @@
 
 ```bash
 labmon project init <pool[:<池id>]|主机> <项目>                # 按目录规范建目录并列出共享资源
-labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（自动隔离 QUEUE_STATE/QUEUE_LOGS）并自动完成登记
+labmon queue new <pool[:<池id>]|domain|主机> <清单> [--env-from <已有清单>] [--par N] [--root <目录>] [--project <id>]  # 受控新建清单与配套 .env（--env-from 优先匹配已登记清单，restore / worker rm 后自动受控回退读同项目目录围栏内磁盘 .env 并隔离 QUEUE_STATE/QUEUE_LOGS；磁盘不存在明确报 404）并自动完成登记
 labmon queue ls --project <id> [--host <主机|pool>] [--jobs <清单>]   # 查看已登记队列及任务行状态（只读）
 labmon queue par <pool[:<池id>]|domain|主机> <清单> <N> [--project <id>] [--root <目录>]  # 原子调整已登记清单头部并行数（# labmon: par=N，含窗口死锁校验）
 labmon queue add <pool[:<池id>]|domain|主机> <清单> --project <id> --line "名 | 命令" [--before <任务名>]  # 受控原子追加/插前任务行（支持多次 --line 或 --stdin）
@@ -24,7 +24,7 @@ labmon worker clean ext-4090 [--project <id>] [--cache|--scratch] [--yes]   # �
 labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除废弃清单登记
 ```
 
-- **队列操作一律走 `labmon queue new / par / add / rm / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。
+- **队列操作一律走 `labmon queue new / par / add / rm / retry`**：内置语法/重名/成环与并行窗口死锁校验、权限隔离、路径围栏、防覆盖、休眠唤醒与远端 `flock` 原子操作，且记入审计日志；不直接 SSH 手改 `.txt` / `.env` 或手删 `.failed`。项目 `restore` 或 `worker rm` 摘除旧清单后，可直接用 `labmon queue new ... --env-from <pool[:<id>]:|domain:|主机:|><旧清单.txt>` 受控回退复用同项目目录围栏内磁盘 `.env`（自动隔离 `QUEUE_STATE`/`QUEUE_LOGS`；磁盘亦不存在时明确返 404，绝不静默建空 `.env`），无需临时 `worker add` 旧清单再摘除。
 - **同共享盘多机默认走共享清单**：交给 `pool[:<id>]` 或同盘域 `domain` 由各机自动认领，不必跨机手工拆表或挪行；同盘借用机无特殊硬件/多卡要求时亦不另建单机直投清单，直接重跑 `fit --list` 并调大已有池清单 `par`（归还时剩余任务自然留池继续跑）。
 - 失败任务留 `<状态目录>/<名称>.failed` 并跳过，修复后执行 `labmon queue retry` 受控重跑并自动唤醒休眠清单；若已拆分到新清单或确认作废不再重跑，执行 `labmon queue rm ... --cascade-after`（可先 `--dry-run` 预览）一次性移除失败任务及同清单全部未完成 `after=` 传递下游并清理残留 `.failed`/`.verify`/`.rc`（保留 `.done` 与 `afterany=` 行，未加 `--cascade-after` 时若漏删 `after=` 下游会写前拦截）。
 - 同清单 `--before` 插队重排、旧单机清单跨机迁移（`labmon queue move`）与单独手动登记已有清单（`labmon worker add`）见文末[「进阶与附录」](#进阶与附录)。
