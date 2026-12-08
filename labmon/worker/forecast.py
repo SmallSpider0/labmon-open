@@ -404,8 +404,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 gactive = gu is None or t < gu
                 eff_wpar = q.get("wpar") if gactive else None
                 eff_gpar = q.get("gpar") if gactive else None
+                eff_allowed = q["gallowed"] if (gactive and q.get("gallowed") is not None) else q["allowed"]
                 has_live = len(put[k]) + len(dead_idx[k]) < len(q["jobs"])
-                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and has_live:
+                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar") or q.get("gallowed") is not None) and has_live:
                     push(gu)                      # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
                 xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
                 if has_live:
@@ -428,7 +429,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         else:
                             rs = q["since"] if not init_done[0] else t
                         row_since[k][i] = rs
-                    r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=q["allowed"],
+                    r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=eff_allowed,
                              par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
                              **({"cap_new": True} if q.get("cap_new") else {}))
                     r["charge"] = _S.charge_hours(r["cards"], r["dur"])
@@ -1697,15 +1698,19 @@ class ForecastMixin:
             jobs = [self.job_spec(n, h, self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
                                   self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
-            par, wpar, allowed, gpar, gpar_until, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, 0
-            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），多卡有纯空卡且非本清单超核时不连坐锁死推演（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
+            par, wpar, allowed, gpar, gpar_until, gallowed, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, None, 0
+            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），仅明确归因于其他任务超核且本清单待排要卡并有足够纯空卡时限定在纯空卡豁免（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
                 if cur and shut and throttled:
+                    ng_need = int(pend[0][1].get("ngpu") or 0) if pend else 0
                     all_g = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
-                    pure_e = self.idle_gpu_cards(allowed) if len(all_g) >= 2 else []
+                    pure_e = self.idle_gpu_cards(allowed) if (len(all_g) >= 2 and ng_need > 0) else []
                     th_info = self.throttle(now) if pure_e else None
                     cur_names = {j["name"] if isinstance(j, dict) else j for j in cur}
-                    lane_over = bool(th_info and any(o.get("project") == q["project"] and o.get("name") in cur_names for o in (th_info.get("over") or ())))
-                    if not pure_e or lane_over:
+                    if ng_need > 0 and len(pure_e) >= ng_need and _P.cfs_exempt_lane(th_info, q["project"], cur_names):
+                        wpar = min(par, len(cur) + (len(pure_e) // ng_need))
+                        gpar_until = now + _C.GPAR_TRANSIENT_S
+                        gallowed = list(pure_e)
+                    else:
                         wpar = max(1, len(cur))
                         gpar_until = now + _C.GPAR_TRANSIENT_S
                 elif lvl.get(k, 0) > 0:
@@ -1713,6 +1718,7 @@ class ForecastMixin:
             qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
                   **({"wpar": wpar} if wpar is not None else {}),
                   **({"gpar_until": gpar_until} if gpar_until is not None else {}),
+                  **({"gallowed": gallowed} if gallowed is not None else {}),
                   **({"par_lvl": par_lvl} if par_lvl else {}),
                   **({"row_since": row_since_by[k]} if k in row_since_by else {}),
                   "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
@@ -1807,7 +1813,7 @@ class ForecastMixin:
         def rerun(pars):
             """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（本机清单 simulate，共享清单 backlog_sched），返回排上的。"""
             o2 = []
-            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
+            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "gallowed", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
             if any(k in pars for k in (q["key"] for q in qs)):
                 o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus,
                                  cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd, starve_runs=peer_starve,

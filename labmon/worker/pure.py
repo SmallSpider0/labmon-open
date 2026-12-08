@@ -785,29 +785,45 @@ def shm_small_warn(rootfs, ngpu=None, running=None):
     return "容器 /dev/shm 仅 %.2f GiB（低于 %.0f GiB），多卡 NCCL/DataLoader 易触发 SIGBUS 崩溃；建议调大 --shm-size 或设 NCCL_SHM_DISABLE=1" % (float(tot), SHM_MIN_GIB)
 
 
+def cfs_exempt_lane(th, project, running_names):
+    """判定容器 CFS 限流是否可对本清单的纯空 GPU 卡豁免放行（core.py 与 forecast.py 唯一实现，#889）：
+    仅当限流明确归因到其他任务超核（over 非空、无显著外部 other 抢核、且本清单在跑任务未超核）时返回 True；
+    未归因（over 为空）、外部进程抢核（other 为 True 或 >= 1.0 核）或本清单自身超核一律保守返回 False。"""
+    if not isinstance(th, dict):
+        return False
+    over = th.get("over") or ()
+    if not over:
+        return False
+    oth = th.get("other")
+    if oth is True or (isinstance(oth, (int, float)) and not isinstance(oth, bool) and oth >= 1.0):
+        return False
+    return not any(
+        isinstance(o, dict) and o.get("project") == project and o.get("name") in running_names
+        for o in over
+    )
+
+
 def shared_wait_tier(cw):
     """算力池共享清单多主机等待项合并优先级分档（pool.py 与 collect._shared_view 唯一实现，#889）：
-    - 0：可参与认领且非 nofit 的正常排队节点（有 pos 且非规格不符）；
-    - 1：规格不符（nofit）或无排位（缺 pos）的普通等待节点；
+    直接复用唯一实现 wait_state(cw) == "nofit"（完整覆盖 _NOFIT_CODES 与全部规格不符关键词）：
+    - 0：可参与认领、非 nofit 且有排位（pos）的正常排队节点；
+    - 1：可参与认领、非 nofit 但暂无 pos 的正常等待节点；
     - 2：正常等依赖（dep == "wait"）；
-    - 3：单机 held/miss 或不可自愈死依赖（DEAD_DEPS）。
-    使异构混池中 4 卡机的正常排队优先于 1 卡机的 nofit，防止项目页与算力池页等待原因被少卡机 nofit 污染。"""
+    - 3：单机 held / miss、规格不符（nofit）或不可自愈死依赖（DEAD_DEPS）。
+    使异构混池中可认领主机（如 4 卡机）严格优先于少卡机 nofit / 单机 miss / held，防等待原因污染。"""
     if not isinstance(cw, dict):
         return 3
-    if cw.get("held") or cw.get("miss"):
+    if cw.get("held") or cw.get("miss") or str(cw.get("why") or "").startswith("缺本地文件"):
         return 3
     dep = cw.get("dep")
     if dep in DEAD_DEPS:
         return 3
     if dep == "wait":
         return 2
-    code = str(cw.get("code") or "")
-    why = str(cw.get("why") or "")
-    is_nofit = code.startswith("nofit") or why.startswith("放不下")
+    if wait_state(cw) == "nofit":
+        return 3
     pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
-    if pos is not None and not is_nofit:
-        return 0
-    return 1
+    return 0 if pos is not None else 1
 
 
 def job_hints(cmd):

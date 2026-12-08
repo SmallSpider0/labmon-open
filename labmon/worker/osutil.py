@@ -553,7 +553,7 @@ def _posix_scan_lite(proc_root=None):
 
 
 def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
-    """收集 POSIX 任务仍存活的全部进程树/同 pgid/同 sid 成员（严格排除 worker 自身子树与保活进程组，#889）。"""
+    """收集 POSIX 任务仍存活的全部进程树/同 pgid/同 sid 成员（严格排除 worker 自身子树与保活进程组，兼容 PID 1/subreaper 托管孤儿与已退 slot 组长，#889）。"""
     pmap = procs if procs else _posix_scan_lite()
     if not pmap:
         return []
@@ -563,14 +563,26 @@ def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
     w_sid = wp.get("sid") if wp.get("sid") is not None else (os.getsid(0) if hasattr(os, "getsid") else None)
     skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
     skip_pids = {wpid} | {p for p, info in pmap.items() if info.get("pgid") in skip_pg}
-    # 仅在排除目标 pid 的前提下屏蔽 worker 自身其他子进程（防止测试中目标为当前进程子进程时被误排除）
-    worker_excl = set(_P.proc_tree(pmap, [wpid], exclude=[pid])) if wpid in pmap else {wpid}
-    skip_pids |= (worker_excl - {pid})
+    # 属于目标独立 pgid/sid 的成员（含被内核 reparent 到 wpid/subreaper 的残留孤儿）绝不被 worker_excl 吞掉
+    target_own = {pid}
+    if pid != w_pgid and pid not in skip_pg:
+        for p, info in pmap.items():
+            if p != wpid and info.get("pgid") == pid and info.get("pgid") not in skip_pg:
+                target_own.add(p)
+    if not is_slot and pid != w_sid:
+        for p, info in pmap.items():
+            if p != wpid and info.get("sid") == pid and info.get("pgid") not in skip_pg:
+                target_own.add(p)
+    worker_excl = set(_P.proc_tree(pmap, [wpid], exclude=target_own)) if wpid in pmap else {wpid}
+    skip_pids |= (worker_excl - target_own)
     roots = [pid] if pid in pmap else []
     pgids = []
     if is_slot:
         info = pmap.get(pid)
-        if info and info.get("pgid") == pid and pid != w_pgid and pid not in skip_pg:
+        if pid != w_pgid and pid not in skip_pg and (
+            (info and info.get("pgid") == pid)
+            or (info is None and any(p != wpid and v.get("pgid") == pid for p, v in pmap.items()))
+        ):
             pgids.append(pid)
     else:
         if pid != w_pgid and pid not in skip_pg:
@@ -593,13 +605,13 @@ def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
         skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
         w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
         live_map = _posix_scan_lite()
-        if live_map:
-            members = _posix_job_members(pid, is_slot=is_slot, procs=live_map, skip_pgids=skip_pg)
-            return any(is_pid_alive(p, treat_zombie_dead=True) for p in members)
-        if procs:
-            members = _posix_job_members(pid, is_slot=is_slot, procs=procs, skip_pgids=skip_pg)
+        pmap = live_map or procs
+        if pmap:
+            members = _posix_job_members(pid, is_slot=is_slot, procs=pmap, skip_pgids=skip_pg)
             if any(is_pid_alive(p, treat_zombie_dead=True) for p in members):
                 return True
+            if live_map:
+                return False
         if is_pid_alive(pid, treat_zombie_dead=True):
             return True
         if not is_slot and pid != w_pgid and pid not in skip_pg:
@@ -609,8 +621,9 @@ def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
                 return True
             except OSError:
                 return False
-            if os.path.exists("/proc/%d/stat" % pid) and is_pid_zombie(pid):
-                real_map = _posix_scan_lite("/proc")
+            proc_root = os.environ.get("LABMON_PROC", "/proc")
+            if os.path.exists(os.path.join(proc_root, str(pid), "stat")) and is_pid_zombie(pid):
+                real_map = _posix_scan_lite(proc_root)
                 if real_map:
                     members = _posix_job_members(pid, is_slot=False, procs=real_map, skip_pgids=skip_pg)
                     return any(is_pid_alive(p, treat_zombie_dead=True) for p in members)
@@ -749,8 +762,8 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, 
         skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
         if pid in skip_pg:
             raise ValueError("拒绝向受保护进程组（PGID %d）发信号" % pid)
-        live_map = _posix_scan_lite()
-        members = _posix_job_members(pid, is_slot=is_slot, procs=live_map or procs, skip_pgids=skip_pg)
+        pmap = _posix_scan_lite() or procs
+        members = _posix_job_members(pid, is_slot=is_slot, procs=pmap, skip_pgids=skip_pg)
         sent = False
         last_err = None
         if not is_slot:
@@ -759,23 +772,24 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, 
             try:
                 os.killpg(pid, sig)
                 sent = True
-            except ProcessLookupError as e:
+            except OSError as e:
                 last_err = e
             for p in reversed(members):
                 try:
                     os.kill(p, sig)
                     sent = True
-                except ProcessLookupError:
-                    pass
+                except OSError as e:
+                    if not isinstance(e, ProcessLookupError) or last_err is None:
+                        last_err = e
             if not sent:
                 raise (last_err or ProcessLookupError("目标进程组 %d 已不存在" % pid))
         else:
             w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
             targets = list(dict.fromkeys([pid] + list(reversed(members))))
-            if pid != w_pgid and pid in members:
+            if pid != w_pgid and pid not in skip_pg:
                 try:
-                    pmap = procs if procs else _posix_scan_lite()
-                    if (pmap.get(pid) or {}).get("pgid") == pid:
+                    p_info = (pmap or {}).get(pid)
+                    if (p_info and p_info.get("pgid") == pid) or (p_info is None and members):
                         os.killpg(pid, sig)
                         sent = True
                 except OSError:
@@ -784,8 +798,8 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, 
                 try:
                     os.kill(p, sig)
                     sent = True
-                except ProcessLookupError as e:
-                    if p == pid and last_err is None:
+                except OSError as e:
+                    if not isinstance(e, ProcessLookupError) or (p == pid and last_err is None):
                         last_err = e
             if not sent:
                 raise (last_err or ProcessLookupError("目标进程 %d 已不存在" % pid))

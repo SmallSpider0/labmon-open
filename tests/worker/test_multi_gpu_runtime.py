@@ -39,7 +39,7 @@ class MultiGpuRuntimeCoreTest(UnitBase):
             "mem": {"limit": 256.0, "used": 8.0, "anon": 4.0},
             "cpu_quota": 32.0,
             "cpu_quota_src": "cfs",
-            "disk": [{"path": self.hosts.d, "free": 200.0, "total": 500.0}],
+            "disk": [{"path": str(self.hosts.d), "free": 200.0, "total": 500.0}],
         }
 
     def test_p0_1_keepalive_bubble_never_starts_on_assigned_cards(self):
@@ -237,11 +237,13 @@ class MultiGpuRuntimeCoreTest(UnitBase):
                         break
                     time.sleep(0.05)
                 self.assertFalse(self.m.is_pid_alive(child_pid), "孤儿进程必须被 SIGKILL 清净")
-                # 下一拍 settle：孤儿清净，按原始 rc="0" 正常记 .done（绝不误标“人工终止”）
+                # 下一拍 settle：孤儿清净，按原始 rc="0" 正常记 .done 且 usage.jsonl 保留 rc="0"（绝不误标“人工终止”或 rc=None）
                 self.w.settle([q])
                 self.assertNotIn(q["key"], self.w.running)
                 self.assertTrue((Path(q["state"]) / "j_ok.done").exists())
                 self.assertFalse((Path(q["state"]) / "j_ok.failed").exists())
+                usage_rows = [json.loads(line) for line in Path(self.w.p.usage).read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual((usage_rows[-1]["rc"], usage_rows[-1]["requeued"]), ("0", False))
         finally:
             try:
                 os.kill(child_pid, signal.SIGKILL)
@@ -717,6 +719,329 @@ class HeterogeneousPoolEndToEndTest(UnitBase):
         self.assertLess(dt, 1.0, f"4+2+1 混池 56 任务推演耗时异常：{dt:.3f}s")
         zbytes = len(WCTL.worker_zipapp_bytes())
         self.assertLess(zbytes, 512 * 1024, f"worker zipapp 超出 512 KiB 上限：{zbytes}")
+
+
+class PreReviewSweepRegressionTest(UnitBase):
+    """独立双预审（#107 + #108）清盘回归测试：覆盖全部 12 类边界缺陷，每条在修复前均必败。"""
+
+    def _set_cards(self, specs):
+        self.w.info = {
+            "gpus": [{"i": i, "uuid": "GPU-r%d" % i, "name": "A100", "total": float(tot), "free": float(fr)} for i, (tot, fr) in enumerate(specs)],
+            "mem": {"limit": 256.0, "used": 8.0, "anon": 4.0},
+            "cpu_quota": 32.0,
+            "cpu_quota_src": "cfs",
+            "disk": [{"path": str(self.hosts.d), "free": 200.0, "total": 500.0}],
+        }
+
+    def test_idle_gpu_cards_ext_dict_unacct_busy_and_dry_step(self):
+        """#107-1：self.ext 为真实 dict 形状绝不崩；non-busy unacct 底噪不误排空卡；par_gate dry=True 按 ng_need 步长扣减。"""
+        self._set_cards([(40960, 40960)] * 4)
+        self.w.ext = {"ext_lane": {"name": "legacy_gpu", "gpus": ["GPU-r0"]}}
+        self.w.other["unacct"] = {
+            "GPU-r1": {"mb": 600.0, "deduct": 600.0, "busy": False, "why": "桌面底噪"},
+            "GPU-r2": {"mb": 12000.0, "deduct": 12000.0, "busy": True, "why": "宿主机占卡"},
+        }
+        # 卡 0 有 ext、卡 2 有 busy unacct → 排除；卡 1 仅 non-busy 底噪、卡 3 全空 → 保留 [1, 3]
+        self.assertEqual(self.w.idle_gpu_cards(), [1, 3])
+
+        # dry=True 按 ng_need=2 步长扣减：4 空卡上已模拟加 1 个 gpus=2（n=2, actual_n=1）→ 仅剩 2 空卡；n=3 → 剩 0 空卡被挡
+        self.w.ext = {}
+        self.w.other["unacct"] = {}
+        q = dict(self.hosts.queues({"d2": ["# labmon: par=4", "a|x   # gpus=2 vram=10", "b|x   # gpus=2 vram=10"]}, "pa")[0], par=4)
+        now = self.hosts.now()
+        self.w.running["d2|a"] = {"key": "d2|a", "kind": "queue", "q": q, "project": "pa", "name": "a", "t0": now, "gpus": [], "pid": 1}
+        r2 = self.m.queue_req(q, self.m.job_of("b", "x   # gpus=2 vram=10"))
+        self.assertEqual(self.w.par_gate(r2, now, dry=True, running_n=2), ([2, 3], None))
+        self.assertIsNone(self.w.par_gate(r2, now, dry=True, running_n=3)[0])
+
+    def test_par_gate_and_forecast_hetero_busy_card_and_cfs_attribution_parity(self):
+        """#108-1a/1b/1c：非阻塞路径不裁合规大显存忙卡；未归因/外部 CFS 限流保守拦截；纯 CPU 队列与 2 卡忙卡推演与真放行一致。"""
+        # 1a：异构 2 卡（GPU 0=80G 跑 10G 轻任务，GPU 1=24G 纯空），已过 PAR_STEP_S → 40G 任务必须保留卡 0 不卡死
+        self._set_cards([(81920, 71680), (24576, 24576)])
+        q = dict(self.hosts.queues({"ht": ["# labmon: par=2", "j1|x   # vram=10", "j2|x   # vram=40"]}, "pa")[0], par=2)
+        now = self.hosts.now()
+        self.w.par_t[q["key"]] = now - (self.m.PAR_STEP_S + 100)
+        self.w.running["ht|j1"] = {"key": "ht|j1", "kind": "queue", "q": q, "project": "pa", "name": "j1", "t0": now - 200, "gpus": ["GPU-r0"], "pid": 1}
+        r2 = self.m.queue_req(q, self.m.job_of("j2", "x   # vram=40"))
+        with mock.patch.object(self.w, "local_cards", lambda: ([0, 1], None)):
+            cards_ok, why_ok = self.w.par_gate(r2, now)
+        self.assertIsNone(why_ok)
+        self.assertIn(0, cards_ok, "非限流非爬坡时绝不可裁掉可放的 80G 忙卡 GPU 0")
+
+        # 1b：未归因 CFS 限流（over=[] / other=True 或 other>=1.0）→ par_gate 与 cfs_exempt_lane 一律保守拦截
+        th_unattr = {"since": now - 120, "for": 120, "thr": 45.0, "alert": False, "over": [], "other": True}
+        th_ext = {"since": now - 120, "for": 120, "thr": 45.0, "alert": False, "over": [{"project": "pb", "name": "o", "cores": 12.0, "give": 4}], "other": 4.0}
+        for th_bad in (th_unattr, th_ext):
+            self.assertFalse(WP.cfs_exempt_lane(th_bad, "pa", {"j1"}))
+            with mock.patch.object(self.w, "throttle", lambda t, _th=th_bad: _th), \
+                    mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+                self.assertIn("限流", self.w.par_gate(r2, now)[1])
+
+        # 1c：推演对齐——① 纯 CPU par=4 队列在 CFS 限流下即使有空 GPU 卡也绝不豁免；② 2 卡机（GPU 0 忙、GPU 1 空）par=4 限流期不往忙卡 GPU 0 叠塞 g2
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        q_cpu = dict(self.hosts.queues({"qc": ["# labmon: par=4", "c0|x   # gpus=0 est_min=30", "c1|x   # gpus=0 est_min=30"]}, "pa")[0], par=4)
+        q_gpu = dict(self.hosts.queues({"qg": ["# labmon: par=4", "g0|x   # vram=10 est_min=30", "g1|x   # vram=10 est_min=30", "g2|x   # vram=10 est_min=30"]}, "pa")[0], par=4)
+        os.makedirs(q_cpu["state"], exist_ok=True)
+        os.makedirs(q_gpu["state"], exist_ok=True)
+        for qx in (q_cpu, q_gpu):
+            self.w.qlists[qx["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(qx)])
+        k_c0 = self.m.run_key(q_cpu, "c0")
+        k_g0 = self.m.run_key(q_gpu, "g0")
+        self.w.running = {
+            k_c0: {"key": k_c0, "kind": "queue", "q": q_cpu, "project": "pa", "name": "c0", "t0": now - 60, "est_min": 30.0, "ngpu": 0, "gpus": [], "use": {}, "est": {"vram": 0.0, "ram": 1.0, "cpus": 2}, "pid": 10},
+            k_g0: {"key": k_g0, "kind": "queue", "q": q_gpu, "project": "pa", "name": "g0", "t0": now - 60, "est_min": 30.0, "ngpu": 1, "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 11},
+        }
+        self.w.plan_key = None
+        th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False, "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
+        with mock.patch.object(self.w, "throttle", lambda t: th_other), \
+                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+            self.w.forecast([q_cpu, q_gpu], [], {}, now, self.m.POLICY)
+        by_lane = {(ln["root"], ln["queue"]): {j["name"]: j for j in ln["jobs"]} for ln in self.w.plan["lanes"]}
+        # 纯 CPU c1 不得在此刻立刻放行（须等 GPAR_TRANSIENT_S 恢复窗）
+        self.assertGreater(by_lane[(q_cpu["root"], q_cpu["jobs"])]["c1"]["t0"], now + 10)
+        # 2 卡机 GPU 1 纯空：g1 立即落 GPU 1，但 g2 不得在限流期内叠塞进忙卡 GPU 0
+        self.assertEqual(by_lane[(q_gpu["root"], q_gpu["jobs"])]["g1"]["gpus"], [1])
+        self.assertLessEqual(by_lane[(q_gpu["root"], q_gpu["jobs"])]["g1"]["t0"], now + 1)
+        self.assertGreater(by_lane[(q_gpu["root"], q_gpu["jobs"])]["g2"]["t0"], now + 10)
+
+    def test_orphan_restart_adopt_preserves_done_and_master_port_and_pid_reuse_guard(self):
+        """#107-2/#107-6/#108-4：孤儿清理期重启接管绝不置 stopping=True 误重排；stop_job 不改 orphan；持久化 master_port/pstart；PID 复用绝不误杀。"""
+        self._set_cards([(40960, 40960)] * 2)
+        q, = self.hosts.queues({"or": ["j_o|true   # gpus=2"]}, "pa")
+        os.makedirs(q["state"], exist_ok=True)
+        os.makedirs(q["logs"], exist_ok=True)
+        now = self.hosts.now()
+        (Path(q["state"]) / "j_o.rc").write_text("0\n")
+        (Path(q["state"]) / "current").write_text(self.m.cur_line("j_o", 99991, now - 30, "t") + "\n")
+
+        # 1) 写入处于 kind="orphan" 的状态并含 master_port/pstart，重启新 worker 接管
+        self.w.running["or|j_o"] = {
+            "key": "or|j_o", "kind": "queue", "q": q, "project": "pa", "name": "j_o",
+            "pid": 99991, "t0": now - 30, "gpus": ["GPU-r0", "GPU-r1"], "use": {}, "est": {"vram": 10.0, "ram": 4.0, "cpus": 4},
+            "excl": "gpu", "stop": "term", "pstart": 123456, "master_port": 38888,
+            "killing": {"kind": "orphan", "requeue": False, "by": "worker", "t_term": now - 1, "t_kill": None, "pid": 99991, "pstart": 123456},
+        }
+        # stop_job 对 orphan 清理中的已退任务不得置 stopping=True
+        self.w.stop_job(self.w.running["or|j_o"])
+        self.assertFalse(self.w.running["or|j_o"].get("stopping"))
+
+        self.w.write_status([q], [], {}, self.m.POLICY, {}, now)
+        w2 = self.hosts.worker("t")
+        # 接管时孤儿仍存活：adopt 保留 killing(orphan)、master_port、pstart 且绝不置 stopping=True
+        with mock.patch.object(w2, "_pgrp_alive", lambda j: True), mock.patch.object(self.m, "alive", lambda *a: False):
+            w2.adopt(q, ("j_o", 99991, now - 30, "t"))
+        j2 = next(iter(w2.running.values()))
+        self.assertEqual((j2["killing"]["kind"], j2.get("stopping"), j2.get("master_port"), j2.get("pstart")),
+                         ("orphan", None, 38888, 123456))
+        # 孤儿清净后 settle -> finish：按原始 rc="0" 写 .done 且 usage.jsonl rc="0", requeued=False（绝不重排！）
+        with mock.patch.object(w2, "_pgrp_alive", lambda j: False), mock.patch.object(w2, "alive_job", lambda j: False):
+            w2.settle([q])
+        self.assertTrue((Path(q["state"]) / "j_o.done").exists())
+        urows = [json.loads(l) for l in Path(w2.p.usage).read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertEqual((urows[-1]["rc"], urows[-1]["requeued"]), ("0", False))
+
+        # 2) PID 复用守卫：主进程退出后同号 PID 被无关进程 X（pstart 变化）复用 → settle 绝不向 X 发信号，直接收尾
+        (Path(q["state"]) / "j_o.done").unlink()
+        (Path(q["state"]) / "j_o.rc").write_text("0\n")
+        j_reuse = {"key": "or|j_o", "kind": "queue", "q": q, "project": "pa", "name": "j_o",
+                   "pid": 88881, "t0": now - 30, "gpus": [], "use": {}, "est": None, "excl": None, "stop": "term", "pstart": 11111}
+        self.w.running["or|j_o"] = j_reuse
+        sig_calls = []
+        with mock.patch.object(self.w, "alive_job", lambda j: False), \
+                mock.patch.object(self.m, "pstart", lambda p: 99999 if p == 88881 else None), \
+                mock.patch.object(self.w, "send_signal", lambda j, s: sig_calls.append((j["pid"], s))):
+            self.w.settle([q])
+        self.assertEqual(sig_calls, [], "PID 复用时绝不可向无关新进程发信号")
+        self.assertNotIn("or|j_o", self.w.running)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 进程成员解析测试依赖 Linux")
+    def test_osutil_subreaper_reparent_exited_slot_and_perm_error_resilience(self):
+        """#107-6/#108-4：subreaper 托管孤儿不被 worker_excl 吞掉；已退 slot 同 pgid 孤儿检出；PermissionError 不中断补杀。"""
+        wpid = os.getpid()
+        wpg = os.getpgrp()
+        wsid = os.getsid(0)
+        # 场景 1：外层 pid=50000 已退，孤儿 50001 被 reparent 到 wpid（ppid=wpid）但保留 pgid=50000, sid=50000
+        pmap_sub = {
+            wpid: {"ppid": 1, "pgid": wpg, "sid": wsid},
+            50001: {"ppid": wpid, "pgid": 50000, "sid": 50000},
+            50002: {"ppid": 50001, "pgid": 50000, "sid": 50000},
+        }
+        got_sub = self.m.osutil._posix_job_members(50000, is_slot=False, procs=pmap_sub)
+        self.assertEqual(set(got_sub), {50001, 50002})
+
+        # 场景 2：slot 主进程 60000 已退，同 pgid 子进程 60001 仍存活
+        pmap_slot = {
+            wpid: {"ppid": 1, "pgid": wpg, "sid": wsid},
+            60001: {"ppid": 1, "pgid": 60000, "sid": 60000},
+        }
+        got_slot = self.m.osutil._posix_job_members(60000, is_slot=True, procs=pmap_slot)
+        self.assertEqual(got_slot, [60001])
+
+        # 场景 3：补杀循环遇 PermissionError 不中断，继续杀剩余孤儿 rank
+        killed = []
+
+        def fake_kill(p, sig):
+            if p == 50002:
+                raise PermissionError("EPERM")
+            killed.append((p, sig))
+
+        with mock.patch.object(self.m.osutil, "_posix_scan_lite", lambda *a: pmap_sub), \
+                mock.patch("os.killpg", side_effect=ProcessLookupError()), \
+                mock.patch("os.kill", side_effect=fake_kill):
+            self.m.stop_process_tree(50000, force=True)
+        self.assertEqual(killed, [(50001, signal.SIGKILL)])
+
+    def test_fleet_own_keepalive_does_not_reset_other_idle_cards(self):
+        """#107-3：看板自己在卡 0 起保活（ours=True）时，卡 1-3 的累计空闲计时绝不被清零重置；真实非本看板业务进程才重置。"""
+        cfg = {
+            "interval": 600, "lease_days": 7, "private_pools": [], "keepalive": ["keep_alive"],
+            "keepalive_cmd": "bash /x/ka.sh", "guard_idle_min": 60, "guard_watch_min": 5,
+            "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3}, "rules": [], "servers": [],
+        }
+        s = {"id": "s4", "holder": "AA", "ssh": "root@x", "port": 22, "pool": "pub", "guard": True}
+
+        def mk_probe(apps_lines, ps_lines, guard_lines=""):
+            return (
+                "@@ info\nclock 1700000000\nbtime 1699900000\ntck 100\np1 1000\nnproc 32\n"
+                "memlim 137438953472\nmemuse 8589934592\ninact 1073741824\nactf 1073741824\n"
+                "@@ gpu\n0, GPU-m0, A100, 0, 40960, 0\n1, GPU-m1, A100, 0, 40960, 0\n"
+                "2, GPU-m2, A100, 0, 40960, 0\n3, GPU-m3, A100, 0, 40960, 0\n"
+                "@@ util\n0, 0\n0, 0\n1, 0\n1, 0\n2, 0\n2, 0\n3, 0\n3, 0\n"
+                "@@ cpu\n0 0 100 1000\n"
+                f"@@ apps\n{apps_lines}\n@@ map\n@@ ps\n{ps_lines}\n@@ pss\n@@ ka_groups\n@@ guard\n{guard_lines}\n"
+            )
+
+        st = {}
+        FL.record(s, mk_probe("", ""), None, cfg, st, T0)
+        self.assertEqual(st["idle_cards"], {"0": T0, "1": T0, "2": T0, "3": T0})
+        # T0+600：看板自己在卡 0 开启保活（真实 fleet_guard.sh 格式：pgid=50 命中 guard.pgids → ours=True）
+        guard_lines = f"start {T0 + 500} 50 {T0 + 7200} board 2000 0:50:2000\nproc 50 2000"
+        FL.record(
+            s,
+            mk_probe("50, 2000, GPU-m0", "50 1 60 00:01:00 1 1024 python train_keep_alive.py", guard_lines),
+            None, cfg, st, T0 + 600,
+        )
+        # 卡 1-3 必须保持原 T0 起点，绝不被看板自开保活清零！
+        self.assertTrue(st["sample"]["guard"]["running"])
+        self.assertEqual(st["sample"].get("card_non_ours") or [], [])
+        self.assertEqual(st["idle_cards"], {"1": T0, "2": T0, "3": T0})
+        # T0+1200：真实非本看板业务进程在卡 1 启动 → 其余闲卡 2-3 计时重置到 T0+1200
+        FL.record(
+            s,
+            mk_probe("50, 2000, GPU-m0\n88, 9000, GPU-m1",
+                     "50 1 660 00:11:00 1 1024 python train_keep_alive.py\n88 1 10 00:00:10 50 2048 python train.py",
+                     guard_lines),
+            None, cfg, st, T0 + 1200,
+        )
+        self.assertEqual(st["sample"]["card_non_ours"], [1])
+        self.assertEqual(st["idle_cards"], {"2": T0 + 1200, "3": T0 + 1200})
+
+    def test_collect_multi_gpu_suspended_clock_skew_postprocess_and_tight_shm(self):
+        """#107-4a/4b/4c + #108-3：多卡挂起不误报、跨机时钟±20m 折算准确、postprocess 20m 宽限与超时、tight_idle 仍报 shm_small。"""
+        now = float(T0)
+        cfg = {"id": "pa", "hosts": [{"id": "h4", "label": "h4", "checks": []}, {"id": "h4h", "label": "h4h", "checks": []}],
+               "alerts": {"gpu_idle_min": 15, "gpu_idle_util": 5.0, "log_silent_min": 60, "disk_warn_gb": 10}}
+        hd4 = {
+            "id": "h4", "label": "h4", "ok": True, "caps": {"runner": "worker", "billing": "flat"},
+            "gpus": [{"index": i, "uuid": "G%d" % i, "util": 0} for i in range(4)],
+            "busy": [{"i": i, "now": 0.0, "m10": 0.0} for i in range(4)],
+        }
+        hist0 = [{"t": now - 1500 + k * 120, "host": "h4", "ok": True, "busy": [0.0] * 4, "util": [0.0] * 4} for k in range(13)]
+        info4 = {"gpus": [{"i": i, "uuid": "G%d" % i} for i in range(4)], "rootfs": {"shm_total": 0.064}}
+
+        # 4a：SIGSTOP 挂起（use.sus_on 或 snap["jobs"] suspended=True）→ 绝不误报 gpu_idle
+        st_sus = {"t": now, "info": info4, "running": [
+            {"project": "pa", "name": "mp_sus1", "t0": now - 3600, "gpus": ["G0", "G1"], "use": {"sus_on": now - 600}},
+            {"project": "pa", "name": "mp_sus2", "t0": now - 3600, "gpus": ["G2", "G3"], "use": {}},
+        ]}
+        snap_sus = {"hosts": [hd4], "lanes": [{"id": "ln1", "host": "h4", "label": "ln1", "unfinished": 2, "no_gpu": 0}],
+                    "jobs": [{"id": "mp_sus2", "lane": "ln1", "host": "h4", "status": "running", "suspended": True}], "alerts": []}
+        CL._host_alerts(cfg, snap_sus, {}, hist0, {"hosts": [{"id": "h4", "status": st_sus}]}, now)
+        self.assertEqual([a for a in snap_sus["alerts"] if a["key"].startswith("gpu_idle:")], [])
+
+        # 4b：远端时钟快 20 分钟（已死锁 25 分钟）仍精准报警；远端时钟慢 20 分钟（刚跑 1 分钟）不误报
+        st_fast = {"t": now + 1200, "info": info4, "running": [{"project": "pa", "name": "mp_fast", "t0": now + 1200 - 1500, "gpus": ["G0", "G1"]}]}
+        snap_fast = {"hosts": [hd4], "lanes": [{"id": "ln1", "host": "h4", "label": "ln1", "unfinished": 1, "no_gpu": 0}], "jobs": [], "alerts": []}
+        CL._host_alerts(cfg, snap_fast, {}, hist0, {"hosts": [{"id": "h4", "status": st_fast}]}, now)
+        self.assertTrue(any(a["key"].startswith("gpu_idle:h4:mp_fast:") for a in snap_fast["alerts"]), snap_fast["alerts"])
+
+        st_slow = {"t": now - 1200, "info": info4, "running": [{"project": "pa", "name": "mp_slow", "t0": now - 1200 - 60, "gpus": ["G0", "G1"]}]}
+        snap_slow = {"hosts": [hd4], "lanes": [{"id": "ln1", "host": "h4", "label": "ln1", "unfinished": 1, "no_gpu": 0}], "jobs": [], "alerts": []}
+        CL._host_alerts(cfg, snap_slow, {}, hist0, {"hosts": [{"id": "h4", "status": st_slow}]}, now)
+        self.assertEqual([a for a in snap_slow["alerts"] if a["key"].startswith("gpu_idle:")], [])
+
+        # #108-3：多卡常驻机 PHASE postprocess 5 分钟内豁免；超 20 分钟硬上限后恢复报警
+        st_pp = {"t": now, "info": info4, "running": [{"project": "pa", "name": "mp_post", "t0": now - 3600, "gpus": ["G0", "G1"]}]}
+        hst_pp = {}
+        snap_pp1 = {"hosts": [hd4], "lanes": [{"id": "ln1", "host": "h4", "label": "ln1", "unfinished": 1, "no_gpu": 0}],
+                    "jobs": [{"id": "mp_post", "lane": "ln1", "host": "h4", "status": "running", "phase": "postprocess"}], "alerts": []}
+        CL._host_alerts(cfg, snap_pp1, hst_pp, hist0, {"hosts": [{"id": "h4", "status": st_pp}]}, now)
+        self.assertEqual([a for a in snap_pp1["alerts"] if a["key"].startswith("gpu_idle:")], [])
+        # 25 分钟后超过 20 分钟上限 → 立即报警
+        t_late = now + 1500
+        hist_late = [{"t": t_late - 1500 + k * 120, "host": "h4", "ok": True, "busy": [0.0] * 4, "util": [0.0] * 4} for k in range(13)]
+        snap_pp2 = {"hosts": [hd4], "lanes": snap_pp1["lanes"], "jobs": snap_pp1["jobs"], "alerts": []}
+        CL._host_alerts(cfg, snap_pp2, hst_pp, hist_late, {"hosts": [{"id": "h4", "status": dict(st_pp, t=t_late)}]}, t_late)
+        self.assertTrue(any(a["key"].startswith("gpu_idle:h4:mp_post:") for a in snap_pp2["alerts"]), snap_pp2["alerts"])
+
+        # 4c：tight_idle=True（按时计费多卡 worker 主机）仍必须触发 shm_small
+        hd4_hr = dict(hd4, id="h4h", label="h4h", caps={"runner": "worker", "billing": "hourly"})
+        snap_hr = {"hosts": [hd4_hr], "lanes": [{"id": "ln2", "host": "h4h", "label": "ln2", "unfinished": 1, "no_gpu": 0}], "jobs": [], "alerts": []}
+        CL._host_alerts(cfg, snap_hr, {}, [], {"hosts": [{"id": "h4h", "status": st_pp}]}, now)
+        self.assertTrue(any(a["key"] == "shm_small:h4h" for a in snap_hr["alerts"]), snap_hr["alerts"])
+
+    def test_shared_wait_tier_and_probe_parity_for_xgpu_nofit_no_gpu_and_miss(self):
+        """#107-5/#108-5：shared_wait_tier 复用 wait_state；probe 同步降档 xgpu_nofit/no_gpu/no_gpu_darwin/miss，不污染正常等待。"""
+        w_wait = {"name": "mp", "code": "xgpu_wait", "why": "独占：等卡 0,1 腾空", "dep": None, "pos": {"n": 1}}
+        w_cpu = {"name": "mp", "code": "cpu", "why": "资源不足：需要 4 核", "dep": None, "pos": None}
+        for bad_w in (
+            {"name": "mp", "code": "xgpu_nofit", "why": "独占：没有放得下的卡（要显存 40 GiB）", "dep": None, "pos": {"n": 1}},
+            {"name": "mp", "code": "no_gpu", "why": "看不到 GPU", "dep": None, "pos": {"n": 1}},
+            {"name": "mp", "code": "no_gpu_darwin", "why": "本机无可用 GPU", "dep": None, "pos": {"n": 1}},
+            {"name": "mp", "code": None, "miss": True, "why": "缺本地文件 /data/a", "dep": None, "pos": None},
+        ):
+            self.assertLess(WP.shared_wait_tier(w_wait), WP.shared_wait_tier(bad_w), bad_w)
+            self.assertLess(WP.shared_wait_tier(w_cpu), WP.shared_wait_tier(bad_w), bad_w)
+            self.assertEqual(PR.aggregate_lane_waiting([bad_w, w_wait], shared=True)["wait"], w_wait["why"], bad_w)
+            self.assertEqual(PR.aggregate_lane_waiting([bad_w, w_cpu], shared=True)["wait"], w_cpu["why"], bad_w)
+
+    def test_anti_frag_yield_for_gpus2_and_zero_side_effects_before_yield(self):
+        """#107-7/#108-2：4+2 池中 gpus=2 同样让步 2 卡机；带 needs 共享任务让步时绝不提前触发 stage_bg 或修改 S['holds']。"""
+        now = self.hosts.now()
+        pol = {"pool": "mix", "pool_hosts": ["h4", "h2"], "claim": [{"pool": "mix"}]}
+        w4 = self.hosts.worker("h4")
+        Path(w4.p.sched).write_text(json.dumps(pol))
+        w4.info = {
+            "gpus": [{"i": i, "uuid": "G4-%d" % i, "name": "A100", "total": 40960.0, "free": 40960.0} for i in range(4)],
+            "mem": {"limit": 128.0, "used": 4.0, "anon": 2.0}, "cpu_quota": 32.0,
+        }
+        q, = self.hosts.queues({"sq2": ["t2|true   # gpus=2 vram=10 est_min=30 needs=/shared/a.bin"]}, "pa")
+        q["shared"] = "mix"
+        v2 = {"cards": [[0, 40960, 40960, ""], [1, 40960, 40960, ""]], "ng": 2, "cap": 32.0, "cpu": 32.0,
+              "mem": [128.0, 8.0, 140.0], "tags": {}, "cut": None, "jobs": [], "hw_vram": 40.0}
+        self.hosts.status(
+            "h2", age=1.0, caps=list(self.m.CAPS), shared_pools=["mix"], shared_scope={"mix": None},
+            shared_room=v2,
+            info={"gpus": [{"i": i, "uuid": "G2-%d" % i, "name": "A100", "total": 40960.0, "free": 40960.0} for i in range(2)],
+                  "mem": {"limit": 128.0, "anon": 2.0}, "cpu_quota": 32.0},
+            room={"other_cpu": None}, gpu_procs=[], external=[], overrides=[], running=[],
+        )
+        w4.peer_t = 0
+        w4.peers(now, every=0)
+        r = self.m.queue_req(q, self.m.job_of("t2", "true   # gpus=2 vram=10 est_min=30 needs=/shared/a.bin"))
+        w4.prep(r, now, {})
+        S4 = w4.snapshot({})
+        S4["holds"][r["key"]] = {"cards": ["G4-0", "G4-1"], "until": now + 600}
+        stage_calls = []
+        with mock.patch.object(w4, "missing", lambda req: None), \
+                mock.patch.object(self.m, "check_needs", lambda req, env: [{"copy": [("/shared/a.bin", "/local/a.bin")]}]), \
+                mock.patch.object(w4, "stage_bg", lambda req, cp: stage_calls.append(cp) or "正在拷"):
+            res = w4.place(r, S4, launch=lambda req, cs: self.fail("让步时绝不可放行"))
+        self.assertIsNotNone(res)
+        self.assertIn("少卡机 h2", res[0])
+        self.assertFalse(res[1])
+        self.assertEqual(stage_calls, [], "让步前绝不可提前触发 stage_bg")
+        self.assertIn(r["key"], S4["holds"], "让步前绝不可提前修改 S['holds']")
 
 
 if __name__ == "__main__":

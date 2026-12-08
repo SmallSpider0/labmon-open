@@ -2171,13 +2171,12 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         st = next((e.get("status") for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"] and not e.get("error")), None)
         hd_gpus = hd.get("gpus") or []
         hd_busy = hd.get("busy") or []
-        proj_run_gpu: list[dict] = []
-        if not tight_idle and len(hd_gpus) > 1 and isinstance(st, dict):
-            proj_run_gpu = [
-                j for j in (st.get("running") or ())
-                if isinstance(j, dict) and j.get("project") == cfg["id"]
-                and not is_hold(j.get("name")) and (j.get("gpus") or ())
-            ]
+        all_proj_run_gpu: list[dict] = [
+            j for j in (st.get("running") or ())
+            if isinstance(j, dict) and j.get("project") == cfg["id"]
+            and not is_hold(j.get("name")) and (j.get("gpus") or ())
+        ] if isinstance(st, dict) else []
+        proj_run_gpu: list[dict] = all_proj_run_gpu if (not tight_idle and len(hd_gpus) > 1) else []
         # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
         # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，1 卡机零回归，#889）
         if proj_run_gpu:
@@ -2195,6 +2194,26 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                     u2idx.setdefault(g["uuid"], gi)
                     if gi in idx2pos:
                         u2pos.setdefault(g["uuid"], idx2pos[gi])
+            # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess）
+            lane_by_id = {ln["id"]: ln for ln in snap["lanes"]}
+            snap_run_by: dict[tuple, dict] = {}
+            snap_run_name: dict[str, dict] = {}
+            for sj in snap["jobs"]:
+                if sj.get("status") != "running":
+                    continue
+                sj_host = sj.get("host") or lane_host_map.get(sj.get("lane"))
+                if sj_host != hd["id"]:
+                    ln_s = lane_by_id.get(sj.get("lane"))
+                    if not (ln_s and (ln_s.get("shared") or ln_s.get("pool"))):
+                        continue
+                sid = str(sj.get("id") or "")
+                if not sid:
+                    continue
+                ln_s = lane_by_id.get(sj.get("lane")) or {}
+                if ln_s.get("root") and ln_s.get("queue"):
+                    snap_run_by[(list_path(ln_s["root"], ln_s["queue"]), sid)] = sj
+                snap_run_name.setdefault(sid, sj)
+            st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
             job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
             live_jkeys: set[str] = set()
             busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
@@ -2203,8 +2222,26 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 jt0 = float(j["t0"]) if isinstance(j.get("t0"), (int, float)) and not isinstance(j.get("t0"), bool) else 0.0
                 jkey = f"{jname}:{round(jt0)}"
                 live_jkeys.add(jkey)
-                if j.get("suspended"):
+                jst = job_states.setdefault(jkey, {})
+                lp_j = list_path(j.get("root"), j.get("queue")) if j.get("root") and j.get("queue") else None
+                sj = (snap_run_by.get((lp_j, jname)) if lp_j else None) or snap_run_name.get(jname)
+                # 挂起任务（worker use.sus_on 或 snap["jobs"] suspended）不误报 gpu_idle
+                if j.get("suspended") or bool((j.get("use") or {}).get("sus_on")) or bool((sj or {}).get("suspended")):
                     continue
+                # 准备/收尾阶段豁免与 20 分钟硬上限（对齐 1 卡分支与 #786）：
+                j_phase = (sj or {}).get("phase") or hd.get("phase")
+                j_pmode = EP.phase_gpu_idle_mode(j_phase, []) if j_phase else "running"
+                if in_prep_phase or j_pmode == "prep":
+                    jst.pop("pp_since", None)
+                    continue
+                if j_pmode == "postprocess":
+                    pp_s = int(jst.get("pp_since") or round(t))
+                    jst["pp_since"] = pp_s
+                    if t - float(pp_s) < EP.POSTPROCESS_MAX_S:
+                        continue
+                else:
+                    if jst.pop("pp_since", None) is not None:
+                        jst["pp_end"] = round(t)
                 jgpus = list(j.get("gpus") or ())
                 card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
                 if not card_pos:
@@ -2212,14 +2249,17 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 bound_gpus = [hd_gpus[p] for p in card_pos if p < len(hd_gpus)]
                 if bound_gpus and (all(g.get("unacct_paused") for g in bound_gpus) or all(g.get("backend") == "mps" for g in bound_gpus)):
                     continue
-                jst = job_states.setdefault(jkey, {})
                 job_now_active = any(
                     ((((busy_by_i.get(hd_gpus[p].get("index")) if p < len(hd_gpus) else None)
                        or (hd_busy[p] if p < len(hd_busy) else {})).get("now")) or 0) >= al_cfg["gpu_idle_util"]
                     for p in card_pos
                 )
-                j_recent = [x for x in recent if not jt0 or x["t"] >= jt0 - 60]
-                run_long = (not jt0) or (t - jt0 >= win)
+                # 经远端 worker 状态时间 st["t"] 折算相对运行时长至看板时钟，消除跨机时钟偏差导致的漏报与误报（#889）
+                jt0_board = (t - max(0.0, st_t - jt0)) if (jt0 and st_t is not None) else jt0
+                pp_end = float(jst.get("pp_end") or 0.0)
+                jt0_eff = max(jt0_board, pp_end) if jt0_board else pp_end
+                j_recent = [x for x in recent if not jt0_eff or x["t"] >= jt0_eff - 60]
+                run_long = (not jt0_eff) or (t - jt0_eff >= win)
                 j_hist_ok = bool(
                     run_long and j_recent and t - j_recent[0]["t"] >= win - 150
                     and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"], idxs=card_pos) for x in j_recent)
@@ -2282,7 +2322,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                                         + (f"（{'；'.join(why)}）" if why else "")))
         if hcaps.runner != "worker":
             continue
-        shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=proj_run_gpu) if isinstance(st, dict) else None
+        shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=all_proj_run_gpu) if isinstance(st, dict) else None
         if shm_w:
             alerts.append(alert(f"shm_small:{hd['id']}", "user", f"{hd['label']}：{shm_w}"))
         # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次

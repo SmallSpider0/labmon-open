@@ -33,7 +33,7 @@
 
 ## 车道与队首
 
-- `gpu_idle:<主机>:…`：检查车道是否因暂停、依赖或缺少任务空置。**按 CU 计费的 Colab 临时实例**会按速率收紧门槛（A100 / ≥ 10 CU/hr 5 分钟，L4 / ≥ 3 CU/hr 8 分钟，T4 10 分钟；准备/保修期豁免；显式打印行首 `PHASE postprocess` 的 CPU 收尾阶段享 20 分钟硬上限豁免，超时立即恢复告警，见 [colab.md](colab.md)）并同时推给用户且提示产物落盘位置；确认卡住或无需继续时，核对产物已落 Drive 后立即 `labmon colab stop -s <会话>` 释放止损。
+- `gpu_idle:<主机>:…`（常驻多卡主机按运行中任务拆分为 `gpu_idle:<主机>:<任务>:<起点>`）：检查车道或具体多卡任务是否因暂停、依赖、死锁或缺少任务空置（常驻多卡主机按每个在跑任务的绑定卡集合整体判活：同一任务只要任意 1 张绑定卡活跃即整任务活跃，PP 气泡不误报；全部绑定卡持续低载满窗口才报警；挂起或 `PHASE postprocess` 20 分钟硬上限内豁免）。**按 CU 计费的 Colab 临时实例**会按速率收紧门槛（A100 / ≥ 10 CU/hr 5 分钟，L4 / ≥ 3 CU/hr 8 分钟，T4 10 分钟；准备/保修期豁免；显式打印行首 `PHASE postprocess` 的 CPU 收尾阶段享 20 分钟硬上限豁免，超时立即恢复告警，见 [colab.md](colab.md)）并同时推给用户且提示产物落盘位置；确认卡住或无需继续时，核对产物已落 Drive 后立即 `labmon colab stop -s <会话>` 释放止损。
 - `lock_dead:<车道>:…`：worker 进程丢失（常为容器重启）。查 `labmon records --host <主机>`，必要时请用户或本人执行 `labmon worker start <主机>` 拉起。
 - `cpu:<车道>`：队首因 CPU 核配额不足受阻满 10 分钟。提示“记账比实测多”时等自动回收；配额真不够则调小 `cpus=` 或换主机，严禁填 `cpus=0`。
 - `dep:<车道>:…`：依赖未就绪。前置失败则修复后 `labmon queue retry`；成环或写错则修 `after=`。
@@ -60,7 +60,8 @@
 - `disk:<项目>`：共享盘近 24 小时增长过快。把中间缓存迁到 `$LABMON_CACHE` 并声明 `needs=`，清理无用临时 checkpoint。
 - `bigwrite:<任务>:<时刻>`：单任务写共享盘超 5 GiB。可重算中间文件改写本地缓存；必须跨机中转的大体量数据补 `after=<下游>` 收尾清理行（[lists.md](lists.md#文件放哪)）。
 - `idle:<主机>:<检查>`：GPU 持续空闲且 **GPU 空载保活**检查未通过。检查阻塞任务、确认 worker 状态、清理 `monitor.toml` 过时主机检查。
-- `throttle:<主机>:<起点>`：容器 CPU 持续被限流。排查代码是否写死超额线程数，改为遵循 `$LABMON_CPUS`。
+- `throttle:<主机>:<起点>`：容器 CPU 持续被限流。排查代码是否写死超额线程数，改为遵循 `$LABMON_CPUS`（多卡任务 `OMP_NUM_THREADS` 等已默认按 `max(1, n // ngpu)` 分摊）。
+- `shm_small:<主机>`（仅给用户，`labmon status` 照列）：主机运行多卡任务且容器 `/dev/shm < 2 GiB`（常见默认 64 MiB），NCCL/DataLoader 易触发 SIGBUS 崩溃；建议调大容器 `--shm-size` 或在 `.env` 设 `NCCL_SHM_DISABLE=1`。
 - `returned_unfinished:<车道>:…`：主机已归还但队列未跑完。将清单重新登记（`worker add`）至其他可用主机。
 
 ## 借用与临时实例专用告警

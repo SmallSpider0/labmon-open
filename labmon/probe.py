@@ -589,10 +589,26 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
             if name is None:
                 has_anon_norm = True
             if shared:
-                # 与 worker.pure.shared_wait_tier 同口径：降档 nofit，防止异构混池中 1 卡机 nofit 污染 4 卡任务等待文案（#889）
-                is_nofit = str(w.get("code") or "").startswith("nofit") or str(why or "").startswith("放不下")
-                tier = 2 if dep is not None else (1 if is_nofit else 0)
-                nkey = (tier, str(name or ""), str(why or ""))
+                # 与 worker.pure.shared_wait_tier / wait_state 同口径（独立脚本镜像 _NOFIT_CODES 与四档优先级，#889）：
+                # 0=有 pos 正常等待，1=无 pos 正常等待，2=dep=="wait"，3=held/miss/nofit（含 xgpu_nofit/no_gpu 等）
+                _code = str(w.get("code") or "")
+                _why = str(why or "")
+                _is_nofit = (
+                    _code in ("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "nofit_vram", "nofit_cpu", "xgpu_nofit", "no_gpu", "no_gpu_darwin")
+                    or _why.startswith("放不下")
+                    or "没有放得下的卡" in _why
+                    or "看不到 GPU" in _why
+                    or "本机无可用 GPU" in _why
+                )
+                if w.get("held") or w.get("miss") or _why.startswith("缺本地文件") or _is_nofit:
+                    tier = 3
+                elif dep == "wait":
+                    tier = 2
+                elif isinstance(w.get("pos"), dict):
+                    tier = 0
+                else:
+                    tier = 1
+                nkey = (tier, str(name or ""), _why)
                 if best_norm_key is None or nkey < best_norm_key:
                     best_norm = w
                     best_norm_key = nkey
