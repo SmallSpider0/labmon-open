@@ -4,12 +4,14 @@
 由 `.github/workflows/codex-auto-review.yml` 在 `checks` workflow_run 完成后从默认分支调用，
 仅在满足全部安全、权限与去重条件时，才以维护者最小权限 PAT 发送严格单行 `@codex review` 评论。
 
-设计要点（读写分离）：
+设计要点（读写分离 + 发评前复核）：
 - `decide` 子命令只使用默认 `GITHUB_TOKEN` 执行全部只读查询（PR 查找、状态复核、reviews、
   comments、timeline、同一来源分支的 checks workflow_runs），不接触 `CODEX_REVIEW_PAT` 原文；
   若未配置 PAT（例如外部 fork 仓库）则直接静默跳过（退出码 0）。
-- `comment` 子命令仅在 `decide` 输出 `should_comment=true` 后运行，使用 `CODEX_REVIEW_PAT`
-  调用 `POST /repos/{owner}/{repo}/issues/{pr}/comments`，正文固定为单行 `@codex review`。
+- `comment` 子命令仅在 `decide` 输出 `should_comment=true` 后运行：先用默认 `GITHUB_TOKEN`
+  重新读取 PR 复核其仍开放、非 Draft、`head.sha == EXPECTED_HEAD_SHA` 且作者仍为协作者，
+  全部通过后才使用 `CODEX_REVIEW_PAT` 调用 `POST /repos/{owner}/{repo}/issues/{pr}/comments`，
+  正文固定为单行 `@codex review`。
 """
 from __future__ import annotations
 
@@ -51,6 +53,7 @@ class Decision:
     should_comment: bool
     reason: str
     pr_number: int | None = None
+    head_sha: str = ""
 
 
 def parse_iso8601(value: Any) -> datetime | None:
@@ -110,6 +113,23 @@ def _extract_head_repo(obj: dict[str, Any] | None) -> str:
     return ""
 
 
+def check_pr_eligibility(pr: dict[str, Any] | None, expected_head_sha: str) -> tuple[bool, str]:
+    """唯一 PR 资格核验函数（decide 与发评前复核共用）：开放、非 Draft、head 未变、协作者权限。"""
+    if not isinstance(pr, dict):
+        return False, "pr_not_found"
+    if pr.get("state") != "open":
+        return False, "pr_not_open"
+    if bool(pr.get("draft")):
+        return False, "pr_is_draft"
+    pr_head_sha = ((pr.get("head") or {}).get("sha") or "").strip()
+    if not expected_head_sha or pr_head_sha != expected_head_sha:
+        return False, "head_sha_mismatch"
+    association = (pr.get("author_association") or "").strip()
+    if association not in ALLOWED_ASSOCIATIONS:
+        return False, "author_not_collaborator"
+    return True, "eligible"
+
+
 def head_active_since(
     head_sha: str,
     *,
@@ -120,7 +140,8 @@ def head_active_since(
 ) -> datetime | None:
     """计算当前 head_sha 在 GitHub 服务端成为本 PR 有效 head 的起点时刻（UTC）。
 
-    完全基于 GitHub 服务端时间戳，绝不依赖本地 git commit 的 author/committer 时间：
+    完全基于 GitHub 服务端时间戳，绝不依赖本地 git commit 的 author/committer 时间，
+    也不用其他 SHA 的异步 review 完成时间干扰当前 head 的有效请审记录：
     1. 将同一 PR 来源（event=pull_request、同 head_branch 与 head_repository、且不早于 PR 创建）
        的 checks workflow_runs 按 created_at 升序排列，从最新一条等于 head_sha 的 run 往前追溯
        连续同 head_sha 段的最早 created_at，作为该 head_sha 本轮到达 GitHub 的服务端时刻。
@@ -156,7 +177,7 @@ def head_active_since(
 
     matched_runs: list[tuple[datetime, int, str]] = []
     for run in merged_runs:
-        if run.get("event") not in (None, "pull_request"):
+        if run.get("event") != "pull_request":
             continue
         run_sha = (run.get("head_sha") or "").strip()
         run_at = parse_iso8601(run.get("created_at"))
@@ -207,23 +228,6 @@ def head_active_since(
     return max(candidates) if candidates else None
 
 
-def latest_other_sha_review_time(reviews: list[dict[str, Any]], head_sha: str) -> datetime | None:
-    """找出 Codex 针对非当前 head_sha 提交的最新 review 时间，用于排除已被旧提交消费的请审评论。"""
-    times: list[datetime] = []
-    for rev in reviews:
-        if not isinstance(rev, dict):
-            continue
-        user = rev.get("user") or {}
-        login = (user.get("login") or "").lower()
-        commit_id = (rev.get("commit_id") or "").strip()
-        if login != CODEX_BOT_LOGIN or not commit_id or commit_id == head_sha:
-            continue
-        submitted_at = parse_iso8601(rev.get("submitted_at"))
-        if submitted_at is not None:
-            times.append(submitted_at)
-    return max(times) if times else None
-
-
 def check_dedup(
     head_sha: str,
     reviews: list[dict[str, Any]],
@@ -257,7 +261,7 @@ def check_dedup(
             return True, "codex_state_matches_head_sha"
 
     # ③ PR 评论中已存在严格单行 `@codex review`，且晚于当前 head_sha 在 GitHub 服务端生效起点
-    #    （并排除早于旧 commit review 的已被消费请审评论）
+    #    （仅以服务端 head_active_since 为下界，不受迟到的旧提交 review 完成时间干扰）
     active_since = head_active_since(
         head_sha,
         current_run=current_run,
@@ -265,10 +269,6 @@ def check_dedup(
         timeline=timeline,
         pr=pr,
     )
-    other_review_at = latest_other_sha_review_time(reviews, head_sha)
-    lower_bound = active_since
-    if other_review_at is not None and (lower_bound is None or other_review_at > lower_bound):
-        lower_bound = other_review_at
 
     for comment in comments:
         if not isinstance(comment, dict):
@@ -276,10 +276,10 @@ def check_dedup(
         body = comment.get("body")
         if not isinstance(body, str) or body.strip() != REVIEW_COMMENT_BODY:
             continue
-        if lower_bound is None:
+        if active_since is None:
             return True, "already_requested_for_head_sha"
         comment_at = parse_iso8601(comment.get("created_at"))
-        if comment_at is not None and comment_at > lower_bound:
+        if comment_at is not None and comment_at > active_since:
             return True, "already_requested_for_head_sha"
 
     return False, "eligible"
@@ -393,25 +393,15 @@ def evaluate_auto_review(
 
     pr, resolve_reason, resolved_num = resolve_pr(client, workflow_run)
     if pr is None:
-        return Decision(False, resolve_reason, resolved_num)
+        return Decision(False, resolve_reason, resolved_num, head_sha)
 
     pr_number = pr.get("number")
     if not isinstance(pr_number, int) or pr_number <= 0:
-        return Decision(False, "pr_not_found")
+        return Decision(False, "pr_not_found", None, head_sha)
 
-    if pr.get("state") != "open":
-        return Decision(False, "pr_not_open", pr_number)
-
-    if bool(pr.get("draft")):
-        return Decision(False, "pr_is_draft", pr_number)
-
-    pr_head_sha = ((pr.get("head") or {}).get("sha") or "").strip()
-    if pr_head_sha != head_sha:
-        return Decision(False, "head_sha_mismatch", pr_number)
-
-    association = (pr.get("author_association") or "").strip()
-    if association not in ALLOWED_ASSOCIATIONS:
-        return Decision(False, "author_not_collaborator", pr_number)
+    ok, reason = check_pr_eligibility(pr, head_sha)
+    if not ok:
+        return Decision(False, reason, pr_number, head_sha)
 
     reviews = client.list_pr_reviews(pr_number)
     comments = client.list_issue_comments(pr_number)
@@ -436,9 +426,32 @@ def evaluate_auto_review(
         pr=pr,
     )
     if should_skip:
-        return Decision(False, dedup_reason, pr_number)
+        return Decision(False, dedup_reason, pr_number, head_sha)
 
-    return Decision(True, "eligible", pr_number)
+    # 结束前复核一次 PR 实时状态，压缩查询期间新推提交/转 Draft/关闭带来的竞态窗口
+    latest_pr = client.get_pr(pr_number)
+    still_ok, latest_reason = check_pr_eligibility(latest_pr, head_sha)
+    if not still_ok:
+        return Decision(False, latest_reason, pr_number, head_sha)
+
+    return Decision(True, "eligible", pr_number, head_sha)
+
+
+def post_review_if_still_eligible(
+    pr_number: int,
+    expected_head_sha: str,
+    *,
+    read_client: Any,
+    write_client: Any,
+) -> tuple[bool, str, int | None]:
+    """发评前重新核验 PR 状态与 head_sha，仍满足全部条件才发送严格单行评论。"""
+    pr = read_client.get_pr(pr_number)
+    ok, reason = check_pr_eligibility(pr, expected_head_sha)
+    if not ok:
+        return False, reason, None
+    resp = write_client.post_review_comment(pr_number)
+    comment_id = resp.get("id") if isinstance(resp, dict) else None
+    return True, "commented", comment_id if isinstance(comment_id, int) else None
 
 
 def parse_next_link(link_header: str | None, expected_origin: str) -> str | None:
@@ -614,7 +627,7 @@ def cmd_decide() -> int:
     has_pat = (os.environ.get("HAS_REVIEW_PAT") or "").strip().lower() == "true"
     if not has_pat:
         print("未配置 CODEX_REVIEW_PAT，静默跳过自动请审。")
-        write_github_outputs({"should_comment": "false", "pr_number": "", "reason": "no_pat"})
+        write_github_outputs({"should_comment": "false", "pr_number": "", "head_sha": "", "reason": "no_pat"})
         return 0
 
     event_path = (os.environ.get("GITHUB_EVENT_PATH") or "").strip()
@@ -624,7 +637,7 @@ def cmd_decide() -> int:
 
     if not event_path or not repo:
         print("缺少 GITHUB_EVENT_PATH 或 GITHUB_REPOSITORY，跳过。", file=sys.stderr)
-        write_github_outputs({"should_comment": "false", "pr_number": "", "reason": "missing_env"})
+        write_github_outputs({"should_comment": "false", "pr_number": "", "head_sha": "", "reason": "missing_env"})
         return 0
 
     with open(event_path, "r", encoding="utf-8") as fh:
@@ -638,6 +651,7 @@ def cmd_decide() -> int:
         {
             "should_comment": "true" if decision.should_comment else "false",
             "pr_number": pr_str,
+            "head_sha": decision.head_sha,
             "reason": decision.reason,
         }
     )
@@ -657,15 +671,24 @@ def cmd_comment() -> int:
 
     repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
     pr_raw = (os.environ.get("PR_NUMBER") or "").strip()
+    expected_head_sha = (os.environ.get("EXPECTED_HEAD_SHA") or "").strip()
+    read_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
     api_base = (os.environ.get("GITHUB_API_URL") or DEFAULT_API_BASE).strip()
-    if not repo or not pr_raw.isdigit() or int(pr_raw) <= 0:
-        print("缺少有效 GITHUB_REPOSITORY 或 PR_NUMBER，中止评论。", file=sys.stderr)
+    if not repo or not pr_raw.isdigit() or int(pr_raw) <= 0 or not expected_head_sha:
+        print("缺少有效 GITHUB_REPOSITORY、PR_NUMBER 或 EXPECTED_HEAD_SHA，中止评论。", file=sys.stderr)
         return 1
 
     pr_number = int(pr_raw)
-    client = GitHubClient(repo=repo, token=pat, api_base=api_base)
+    # 读写分离：发评前仍用只读 GITHUB_TOKEN 复核 PR 实时状态，仅确认无变化后用 PAT 发评论
+    read_client = GitHubClient(repo=repo, token=read_token, api_base=api_base)
+    write_client = GitHubClient(repo=repo, token=pat, api_base=api_base)
     try:
-        resp = client.post_review_comment(pr_number)
+        sent, reason, comment_id = post_review_if_still_eligible(
+            pr_number,
+            expected_head_sha,
+            read_client=read_client,
+            write_client=write_client,
+        )
     except urlerror.HTTPError as exc:
         print(
             f"向 PR #{pr_number} 发送请审评论失败（HTTP {exc.code}）；"
@@ -674,7 +697,10 @@ def cmd_comment() -> int:
         )
         return 1
 
-    comment_id = resp.get("id")
+    if not sent:
+        print(f"PR #{pr_number} 发评前复核未通过（{reason}），跳过发送，等待新提交 checks。")
+        return 0
+
     print(f"已向 PR #{pr_number} 发送单行请审评论（comment_id={comment_id}）。")
     return 0
 

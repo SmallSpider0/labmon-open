@@ -32,6 +32,7 @@ class FakeGitHubClient:
         comments: dict[int, list[dict]] | None = None,
         timeline: dict[int, list[dict]] | None = None,
         workflow_runs: list[dict] | None = None,
+        on_list_comments=None,
     ) -> None:
         self.prs = prs or {}
         self.open_prs = open_prs if open_prs is not None else list(self.prs.values())
@@ -39,6 +40,7 @@ class FakeGitHubClient:
         self.comments = comments or {}
         self.timeline = timeline or {}
         self.workflow_runs = workflow_runs or []
+        self.on_list_comments = on_list_comments
         self.calls: list[tuple[str, object]] = []
 
     def get_pr(self, pr_number: int) -> dict | None:
@@ -55,6 +57,8 @@ class FakeGitHubClient:
 
     def list_issue_comments(self, pr_number: int) -> list[dict]:
         self.calls.append(("list_issue_comments", pr_number))
+        if self.on_list_comments is not None:
+            self.on_list_comments(self, pr_number)
         return list(self.comments.get(pr_number, []))
 
     def list_issue_timeline(self, pr_number: int) -> list[dict]:
@@ -144,7 +148,7 @@ def _make_pr(
 
 
 class TestAutoReviewLogic(unittest.TestCase):
-    """覆盖过滤、同仓/fork PR 匹配、权限边界、去重与复审触发。"""
+    """覆盖过滤、同仓/fork PR 匹配、权限边界、去重、复审与竞态复核。"""
 
     def test_no_pat_skips_without_api_calls(self) -> None:
         client = FakeGitHubClient(prs={42: _make_pr()})
@@ -174,6 +178,7 @@ class TestAutoReviewLogic(unittest.TestCase):
                 dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
                 self.assertTrue(dec.should_comment)
                 self.assertEqual(dec.pr_number, 42)
+                self.assertEqual(dec.head_sha, "aaa1111")
                 self.assertEqual(dec.reason, "eligible")
 
     def test_fork_pr_matches_when_workflow_run_pull_requests_empty(self) -> None:
@@ -202,6 +207,7 @@ class TestAutoReviewLogic(unittest.TestCase):
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
         self.assertEqual(dec.pr_number, 88)
+        self.assertEqual(dec.head_sha, "fff8888")
         self.assertIn(("list_open_prs", None), client.calls)
         self.assertIn(("get_pr", 88), client.calls)
 
@@ -292,8 +298,6 @@ class TestAutoReviewLogic(unittest.TestCase):
         self.assertTrue(dec.should_comment)
 
     def test_dedup_rule3_rerun_same_head_sha_skips_even_with_new_run_and_clock_skew(self) -> None:
-        # 即使重跑产生新 workflow_run，或开发者本地提交时间超前（clock skew），
-        # 只要同一 head_sha 连续段最早 run 创建于 01:00、请审评论发于 01:10，就必须跳过。
         pr = _make_pr(42, head_sha="aaa1111")
         client = FakeGitHubClient(
             prs={42: pr},
@@ -322,6 +326,61 @@ class TestAutoReviewLogic(unittest.TestCase):
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertFalse(dec.should_comment)
         self.assertEqual(dec.reason, "already_requested_for_head_sha")
+
+    def test_late_old_commit_review_does_not_invalidate_current_head_request(self) -> None:
+        """回归 P2-1：A 的审查迟到至 01:20 完成，不得使 B 在 01:15 发出的有效请审评论失效。"""
+        pr = _make_pr(42, head_sha="bbb2222")
+        client = FakeGitHubClient(
+            prs={42: pr},
+            reviews={
+                42: [
+                    {
+                        "user": {"login": "chatgpt-codex-connector[bot]"},
+                        "commit_id": "aaa1111",
+                        "state": "COMMENTED",
+                        "submitted_at": "2026-12-08T01:20:00Z",
+                    }
+                ]
+            },
+            comments={
+                42: [
+                    {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:05:00Z"},
+                    {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:15:00Z"},
+                ]
+            },
+            workflow_runs=[
+                _make_run(1003, "bbb2222", "2026-12-08T01:25:00Z"),
+                _make_run(1002, "bbb2222", "2026-12-08T01:10:00Z"),
+                _make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+            ],
+        )
+        ev = _make_event(
+            run_id=1003,
+            head_sha="bbb2222",
+            created_at="2026-12-08T01:25:00Z",
+            pull_requests=[{"number": 42}],
+        )
+        dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
+        self.assertFalse(dec.should_comment)
+        self.assertEqual(dec.reason, "already_requested_for_head_sha")
+
+    def test_head_change_during_decide_queries_aborts_before_eligible(self) -> None:
+        """回归 P2-2（decide 内竞态）：查询评论期间 head 从 A 变为 B，末尾复核必须拦截跳过。"""
+        pr_a = _make_pr(42, head_sha="aaa1111")
+        pr_b = _make_pr(42, head_sha="bbb2222")
+
+        def _push_b_midflight(cli: FakeGitHubClient, pr_num: int) -> None:
+            cli.prs[pr_num] = pr_b
+
+        client = FakeGitHubClient(
+            prs={42: pr_a},
+            workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z")],
+            on_list_comments=_push_b_midflight,
+        )
+        ev = _make_event(run_id=1001, head_sha="aaa1111", created_at="2026-12-08T01:00:00Z", pull_requests=[{"number": 42}])
+        dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
+        self.assertFalse(dec.should_comment)
+        self.assertEqual(dec.reason, "head_sha_mismatch")
 
     def test_non_single_line_mention_does_not_count_as_dedup(self) -> None:
         pr = _make_pr(42, head_sha="aaa1111")
@@ -372,7 +431,6 @@ class TestAutoReviewLogic(unittest.TestCase):
                     },
                     timeline={
                         42: [
-                            # A 与 B 在本地 00:50 就已创建，均早于 01:10 的请审评论
                             {"event": "committed", "sha": "aaa1111", "committer": {"date": "2026-12-08T00:50:00Z"}},
                             {"event": "committed", "sha": "bbb2222", "committer": {"date": "2026-12-08T00:50:30Z"}},
                         ]
@@ -391,6 +449,7 @@ class TestAutoReviewLogic(unittest.TestCase):
                 dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
                 self.assertTrue(dec.should_comment)
                 self.assertEqual(dec.pr_number, 42)
+                self.assertEqual(dec.head_sha, "bbb2222")
 
     def test_revert_to_old_sha_and_push_back_breaks_continuity_and_triggers_review(self) -> None:
         # 01:00 推 B（未审）→ 01:10 回退 A → 01:15 对 A 评 @codex review → 01:20 再推回 B
@@ -415,30 +474,6 @@ class TestAutoReviewLogic(unittest.TestCase):
             created_at="2026-12-08T01:20:00Z",
             pull_requests=[{"number": 42}],
         )
-        dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
-        self.assertTrue(dec.should_comment)
-
-    def test_old_review_for_different_sha_invalidates_earlier_request_without_runs(self) -> None:
-        # 即使 workflow_runs 为空且 current_run 缺少 created_at，已被旧 commit review 消费的请审评论也不抑制新 head
-        pr = _make_pr(42, head_sha="bbb2222", created_at="2026-12-08T00:55:00Z")
-        client = FakeGitHubClient(
-            prs={42: pr},
-            reviews={
-                42: [
-                    {
-                        "user": {"login": "chatgpt-codex-connector[bot]"},
-                        "commit_id": "aaa1111",
-                        "state": "COMMENTED",
-                        "submitted_at": "2026-12-08T01:12:00Z",
-                    }
-                ]
-            },
-            comments={
-                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"}]
-            },
-            workflow_runs=[],
-        )
-        ev = _make_event(head_sha="bbb2222", created_at=None, pull_requests=[{"number": 42}])
         dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
         self.assertTrue(dec.should_comment)
 
@@ -496,7 +531,7 @@ class TestAutoReviewLogic(unittest.TestCase):
 
 
 class TestClientAndCli(unittest.TestCase):
-    """覆盖评论正文严格单行、分页同源校验、无 PAT 退出码 0、runs 分页与错误脱敏。"""
+    """覆盖评论正文严格单行、发评前复核、分页同源校验、无 PAT 退出码 0、runs 分页与错误脱敏。"""
 
     def test_parse_next_link_enforces_same_origin(self) -> None:
         same = '<https://api.github.com/repos/org/repo/pulls?page=2>; rel="next", <https://api.github.com/repos/org/repo/pulls?page=5>; rel="last"'
@@ -580,6 +615,107 @@ class TestClientAndCli(unittest.TestCase):
         self.assertNotIn("<!--", payload["body"])
         self.assertEqual(headers.get("Authorization"), "Bearer dummy-token-value")
 
+    def test_cmd_comment_rechecks_pr_before_post_and_skips_when_changed(self) -> None:
+        """回归 P2-2（comment 发评前复核）：head 变化/转 Draft/关闭时必须跳过 POST 且退出码 0。"""
+        cases = (
+            ("head_changed", _make_pr(42, head_sha="bbb2222")),
+            ("turned_draft", _make_pr(42, head_sha="aaa1111", draft=True)),
+            ("closed", _make_pr(42, head_sha="aaa1111", state="closed")),
+        )
+        for label, current_pr in cases:
+            with self.subTest(case=label):
+                requests_seen: list[tuple[str, str, str]] = []
+
+                class _FakeResp:
+                    headers: dict[str, str] = {}
+
+                    def read(self) -> bytes:
+                        return json.dumps(current_pr).encode("utf-8")
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                def _fake_urlopen(req, timeout=0):
+                    requests_seen.append((req.get_method(), req.full_url, dict(req.header_items()).get("Authorization", "")))
+                    return _FakeResp()
+
+                env = {
+                    "GITHUB_TOKEN": "readonly-gh-token",
+                    "CODEX_REVIEW_PAT": "write-pat-token",
+                    "PR_NUMBER": "42",
+                    "EXPECTED_HEAD_SHA": "aaa1111",
+                    "GITHUB_REPOSITORY": "example-org/demo-repo",
+                }
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=_fake_urlopen):
+                        with contextlib.redirect_stdout(buf):
+                            rc = CAR.main(["comment"])
+                self.assertEqual(rc, 0)
+                # 只执行了一次只读 GET（使用 GITHUB_TOKEN），绝不发 POST
+                self.assertEqual(len(requests_seen), 1)
+                self.assertEqual(requests_seen[0][0], "GET")
+                self.assertTrue(requests_seen[0][1].endswith("/repos/example-org/demo-repo/pulls/42"))
+                self.assertEqual(requests_seen[0][2], "Bearer readonly-gh-token")
+
+    def test_cmd_comment_rechecks_pr_then_posts_with_pat_when_unchanged(self) -> None:
+        requests_seen: list[tuple[str, str, str, bytes | None]] = []
+        pr_a = _make_pr(42, head_sha="aaa1111")
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self._body = body
+                self.headers: dict[str, str] = {}
+
+            def read(self) -> bytes:
+                return json.dumps(self._body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            requests_seen.append(
+                (req.get_method(), req.full_url, dict(req.header_items()).get("Authorization", ""), req.data)
+            )
+            if req.get_method() == "GET":
+                return _FakeResp(pr_a)
+            return _FakeResp({"id": 777})
+
+        env = {
+            "GITHUB_TOKEN": "readonly-gh-token",
+            "CODEX_REVIEW_PAT": "write-pat-token",
+            "PR_NUMBER": "42",
+            "EXPECTED_HEAD_SHA": "aaa1111",
+            "GITHUB_REPOSITORY": "example-org/demo-repo",
+        }
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=_fake_urlopen):
+                with contextlib.redirect_stdout(buf):
+                    rc = CAR.main(["comment"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(requests_seen), 2)
+        self.assertEqual(requests_seen[0][:3], ("GET", "https://api.github.com/repos/example-org/demo-repo/pulls/42", "Bearer readonly-gh-token"))
+        self.assertEqual(requests_seen[1][:3], ("POST", "https://api.github.com/repos/example-org/demo-repo/issues/42/comments", "Bearer write-pat-token"))
+        self.assertEqual(json.loads(requests_seen[1][3].decode("utf-8")), {"body": "@codex review"})
+
+    def test_cmd_comment_missing_expected_head_sha_aborts(self) -> None:
+        err_buf = io.StringIO()
+        env = {
+            "CODEX_REVIEW_PAT": "write-pat-token",
+            "PR_NUMBER": "42",
+            "GITHUB_REPOSITORY": "example-org/demo-repo",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(err_buf):
+            rc = CAR.main(["comment"])
+        self.assertEqual(rc, 1)
+
     def test_cmd_decide_without_pat_exits_zero_and_writes_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_file = Path(tmp) / "github_output.txt"
@@ -590,6 +726,7 @@ class TestClientAndCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             content = out_file.read_text(encoding="utf-8")
             self.assertIn("should_comment=false\n", content)
+            self.assertIn("head_sha=\n", content)
             self.assertIn("reason=no_pat\n", content)
 
     def test_cmd_comment_without_pat_exits_zero(self) -> None:
@@ -601,6 +738,7 @@ class TestClientAndCli(unittest.TestCase):
 
     def test_cmd_comment_http_error_does_not_leak_token(self) -> None:
         secret = "synthetic-pat-never-print-12345"
+        pr_a = _make_pr(42, head_sha="aaa1111")
         http_err = urlerror.HTTPError(
             url="https://api.github.com/repos/example-org/demo-repo/issues/42/comments",
             code=403,
@@ -608,14 +746,34 @@ class TestClientAndCli(unittest.TestCase):
             hdrs=None,
             fp=None,
         )
+
+        class _FakeGetResp:
+            headers: dict[str, str] = {}
+
+            def read(self) -> bytes:
+                return json.dumps(pr_a).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            if req.get_method() == "GET":
+                return _FakeGetResp()
+            raise http_err
+
         err_buf = io.StringIO()
         env = {
+            "GITHUB_TOKEN": "readonly-gh-token",
             "CODEX_REVIEW_PAT": secret,
             "PR_NUMBER": "42",
+            "EXPECTED_HEAD_SHA": "aaa1111",
             "GITHUB_REPOSITORY": "example-org/demo-repo",
         }
         with mock.patch.dict(os.environ, env, clear=True):
-            with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=http_err):
+            with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=_fake_urlopen):
                 with contextlib.redirect_stderr(err_buf):
                     rc = CAR.main(["comment"])
         self.assertEqual(rc, 1)
@@ -671,7 +829,7 @@ class TestWorkflowAndDocsContract(unittest.TestCase):
         self.assertNotIn("ref: ${{ github.event.workflow_run.head_branch }}", text)
         # 严禁在 if: 中直接引用 secrets.（GitHub Actions 语法报错）
         self.assertIsNone(re.search(r"(?m)^\s*if:.*secrets\.", text))
-        # 读写分离：decide 步骤不注入 CODEX_REVIEW_PAT 原文
+        # 读写分离：decide 步骤不注入 CODEX_REVIEW_PAT 原文，comment 步骤必传 EXPECTED_HEAD_SHA 与 GITHUB_TOKEN
         decide_idx = text.index("tools/codex_auto_review.py decide")
         comment_idx = text.index("tools/codex_auto_review.py comment")
         self.assertLess(decide_idx, comment_idx)
@@ -679,6 +837,8 @@ class TestWorkflowAndDocsContract(unittest.TestCase):
         self.assertNotRegex(decide_section, r"(?m)^\s*CODEX_REVIEW_PAT:")
         comment_section = text[decide_idx:]
         self.assertIn("CODEX_REVIEW_PAT: ${{ secrets.CODEX_REVIEW_PAT }}", comment_section)
+        self.assertIn("EXPECTED_HEAD_SHA: ${{ steps.decide.outputs.head_sha }}", comment_section)
+        self.assertIn("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", comment_section)
 
     def test_agents_md_under_20kb_limit(self) -> None:
         size = AGENTS_FILE.stat().st_size

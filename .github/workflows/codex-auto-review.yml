@@ -47,10 +47,12 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python3 -I tools/codex_auto_review.py decide
 
-      - name: 以维护者身份发送单行请审评论
+      - name: 发评前复核 PR 状态并以维护者身份发送单行请审评论
         if: steps.decide.outputs.should_comment == 'true'
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CODEX_REVIEW_PAT: ${{ secrets.CODEX_REVIEW_PAT }}
           PR_NUMBER: ${{ steps.decide.outputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ steps.decide.outputs.head_sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python3 -I tools/codex_auto_review.py comment
