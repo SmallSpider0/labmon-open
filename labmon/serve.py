@@ -59,12 +59,12 @@
     /fleet/person/<名字>.json  人员详情：近 30 天逐日各状态的小时数、实验时利用率，按服务器的统计（打开这人的详情时取）
     POST /fleet/probe/<id>  立即探一次这一台（管理员、内网入口），返回新的组内服务器数据
     /fleet/op.json          组内服务器的平台操作：开机参数、上次核对结果、当前操作进度、人与池（操作时页面每 2 秒取一次）
-    /fleet/plan.json?kind=&sid=&person=&pool=&spec= 开机/换人/换节点向导的预览：要提交的参数、挑出的端口、规格与本地能核对的各项（不连平台）
+    /fleet/plan.json?kind=&sid=&person=&pool=&spec=&gpus= 开机/换人/换节点向导的预览：要提交的参数、挑出的端口、规格、GPU 卡数与本地能核对的各项（不连平台）
     POST /fleet/op/<动作>   平台操作（见 fleetops.py；管理员、入口获准）：captcha（取一张验证码，返回 {"code", "tok"}；要验证码的请求把输入的
                             code 与这张的 tok 一起带回，两个页面先后取过的不拿先取的那张去登录）、sync {"code", "tok"}、renew {"ids", "ack", "code", "tok"}、
                             ka {"ids"}（开保活，不碰平台）、off {"ids", "ack", "code", "tok"}（关机，可选自用主机）、
                             swap {"ids", "person", "ack", "code", "tok"}（换人，可选自用主机，也可换给自己）、
-                            open {"pool", "person", "code", "tok"}（开机：在池里开新的；关了机的服务器已删掉登记，不收 ids，#632）、
+                            open {"pool", "person", "spec", "gpus", "code", "tok"}（开机：在池里开新的，可选规格与 GPU 卡数；关了机的服务器已删掉登记，不收 ids，#632、#890）、
                             person {"name", "image", "run_cmd", "note", "remove"}（存人的设置；镜像与启动命令都不给就是加入，不碰平台）、
                             defaults {"image", "run_cmd"}（新的人默认）、guard {"id", "on"} 或 {"idle_min", "watch_min"}（保活守护的开关与时间）、
                             disk {"dir", "owner"}（共享盘一级目录归给谁，owner 为空回到缺省）或 {"name", "limit"}（某人的提醒线，GiB；空去掉）、
@@ -2276,7 +2276,8 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = F.conf()
                 if not cfg:
                     return self._send(404, "{}", "application/json")
-                out = FB.preview(cfg, q.get("kind", "open"), q.get("sid") or None, q.get("person"), q.get("pool"), account=who.name, spec=q.get("spec") or None)
+                out = FB.preview(cfg, q.get("kind", "open"), q.get("sid") or None, q.get("person"), q.get("pool"),
+                                 account=who.name, spec=q.get("spec") or None, gpus=q.get("gpus") or None)
             except (ConfigError, PF.PlatformError) as x:
                 return self._json(409, {"error": str(x)})
             return self._json(200, out)
@@ -2730,6 +2731,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.board.overview.wake_dirty()
                 log(f"算力池：{out['msg']}（{who.name}）")
                 return self._json(200, out)
+            if act == "fleet/adopt":                   # 一键纳管自有未登记运行中 SCM 作业（#890）：仅内网管理员，严格 admin=True, lan=True
+                raw_jid = body.get("job_id")
+                if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
+                    raise U.Denied(400, "job_id 须为非空字符串或整数")
+                for k in ("id", "label"):
+                    v = body.get(k)
+                    if v is not None and not isinstance(v, str):
+                        raise U.Denied(400, f"{k} 要是字符串")
+                out = FO.adopt_unlisted(
+                    str(raw_jid).strip(),
+                    who.name,
+                    host_id=s("id").strip() or None,
+                    label=s("label").strip() or None,
+                )
+                self.board.overview.wake_dirty()
+                log(f"平台纳管：{out['id']}（作业 {out['job']}，{out['ssh']}:{out['port']}，操作人 {who.name}）")
+                return self._json(200, out)
             if act == "agent/sync":
                 res, wake_ov, wake_ps = AG.sync(
                     who.host_id,
@@ -2936,7 +2954,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg, **x.extra})
         except PJ.Refused as x:
             return self._json(x.code, {"error": x.msg})
-        except (DP.Refused, ConfigError) as x:
+        except (DP.Refused, ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
         return self._json(404, {"error": f"不认识的动作 {act}"})
 
@@ -3233,6 +3251,8 @@ class Handler(BaseHTTPRequestHandler):
                     kw["spec"] = body.get("spec")
                 if act == "open":
                     kw["pool"] = body.get("pool")
+                    if "gpus" in body:
+                        kw["gpus"] = body.get("gpus")
                 FO.start(act, cfg, str(body.get("code") or "").strip() or None, tok=body.get("tok") or None, account=who.name, **kw)
             elif act == "person":
                 FB.set_person(str(body.get("name") or ""), *(None if body.get(k) is None else str(body[k]) for k in ("image", "run_cmd", "note")),
@@ -3852,6 +3872,7 @@ ROUTES = [
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
+    _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True),            # 一键纳管自有未登记运行中 SCM 作业（#890），仅内网管理员
     _R("GET", r"/assets/[A-Za-z0-9._-]+", "read"),                     # 带内容哈希的静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露
     _R("GET", r"/intro\.html", "read"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
     _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）

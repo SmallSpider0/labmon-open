@@ -2218,8 +2218,8 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
 
 @_hosts_edit
 def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str | None = None,
-                  holder: str | None = None) -> tuple[Path, str]:
-    """看板把一台换给自己：主机清单里有同一 ssh 与端口、已归还的自用主机就恢复它，否则照抄一台自用主机
+                  holder: str | None = None, *, update_label: bool = False) -> tuple[Path, str]:
+    """看板把一台换给自己或一键纳管自有平台作业：主机清单里有同一 ssh 与端口、已归还的自用主机就恢复它，否则照抄一台自用主机
     （写了 platform_job 的，连同 worker、保活检查等）加一块，改 id、label、ssh、port、platform_job、platform_pool。返回 (文件, 主机 id)。"""
     from .fleet import host_holder, legacy_person                # fleet 在上层 import 本模块
     p = hosts_file()
@@ -2227,14 +2227,19 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
     raw = _read_toml(p) if p.exists() else {}
     hosts = raw.get("hosts", [])
     fleet = raw.get("fleet")
+    fleet_server_ids = {str(x.get("id")) for x in (fleet or {}).get("servers") or [] if x.get("id") is not None}
     keys = {"returned": None, "platform_holder": holder, "platform_job": job, "platform_pool": pool, "borrow_until": None, "borrow_from": None}   # 上次借来时的约定不带过来
     for s, end, bid in _blocks(lines, "[[hosts]]"):
         h = next((x for x in hosts if str(x.get("id")) == bid), {})
         if h.get("ssh") == ssh and int(h.get("port") or 22) == int(port):
             if not h.get("returned"):
                 raise ConfigError(f"{p} 里已有在用的主机 {bid}（{ssh}:{port}）")
+            if bid in fleet_server_ids:
+                raise ConfigError(f"{p} 里主机 id {bid} 已被组内服务器占用")
             if holder is not None and host_holder(h, fleet) != holder:
                 keys["users"] = None                                     # 换了人：开给谁用是原来那人定的
+            if update_label and label:
+                keys["label"] = label
             updated = lines[:s + 1] + _set_keys(lines[s + 1:end], keys) + lines[end:]
             # 首次给旧主机写显式归属时，先把旧清单推断的人名固化。与主机改动同一次覆盖写。
             if holder is not None and not h.get("platform_holder") and fleet is not None and not fleet.get("me"):
@@ -2242,6 +2247,8 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
                     start, end, _ = _blocks(updated, "[fleet]")[0]
                     updated[start + 1:end] = _set_keys(updated[start + 1:end], {"me": original})
             return _write_checked(p, "".join(updated), f"{bid} 换给自己，恢复成自用主机"), bid
+    if hid in fleet_server_ids:
+        raise ConfigError(f"{p} 里主机 id {hid} 已被组内服务器占用")
     if any(str(x.get("id")) == hid for x in hosts):
         raise ConfigError(f"{p} 里已有主机 {hid}")
     tpl = sorted((b for b in _blocks(lines, "[[hosts]]") if any(str(x.get("id")) == b[2] and x.get("platform_job") for x in hosts)),
