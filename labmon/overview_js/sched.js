@@ -1921,6 +1921,7 @@ function rankTip(x, ws) {
       : P.behind ? `${P.behind[0] ? `；${pname(P.behind[0])} 的 ${P.behind[1]}` : `；${P.behind[1] || "他人任务"}`} 等满 ${cap} 分钟成了屏障，这个在它放行前跑不完，让它先`
       : (!P.starve && P.hold_host) ? `，已由主机 ${P.hold_host} 预约排空，本机不陪等`
       : (x.since && D.generated - x.since < cap * 60) ? `，还没等满 ${cap} 分钟` : ""),
+    ...(P.starve_hold ? [`竞争期疑似虚高 ram= 提示（${P.starve_hold}），暂不越过公平份额更优成员（建议核实清单 ram=）`] : []),
     `在等：${x.why}`].join("\n");
 }
 

@@ -2605,5 +2605,201 @@ class VramReleaseTest(UnitBase):
         self.assertEqual(self.w.usage_rec({"name": "c", "t0": t0, "gpus": [], "use": {}}, "0", None, False)["v_back"], None)   # 没用过卡
 
 
+class LiveRamShrinkTest(UnitBase):
+    """#873：在跑手写 ram= 有界保守收缩、7 道防 OOM 硬护栏、渐进背压、ram_est 去重、重启接管与 ram_fit。"""
+
+    def _job(self, now, *, ram=24.0, ram_src="提示值", pk=2.0, cur=None, warm_dt=2000.0, stab_dt=700.0,
+             name="exp_s1", project="pa", tag="t1", oom0=0, hold=False):
+        cur_v = pk if cur is None else cur
+        return {
+            "key": f"q|{name}", "kind": "queue", "name": name, "project": project, "tag": tag,
+            "pid": 1234, "t0": now - warm_dt, "gpus": ["GPU-a"], "ngpu": 1, "oom0": oom0,
+            "est": {"ram": ram, "ram_src": ram_src, "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+            "use": {"t": now, "ram": cur_v, "ram_peak": pk, "ram_pk0": now - warm_dt,
+                    "ram_peak_t": now - stab_dt, "ram_peak_ref": pk, "vram_by": {"GPU-a": 2048.0}, "cores": 1.0},
+        }
+
+    def test_live_ram_shrink_and_seven_oom_guardrails(self):
+        now = self.hosts.now()
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 6.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        j = self._job(now, ram=24.0, pk=2.0, warm_dt=1900.0, stab_dt=650.0)
+        self.w.running = {j["key"]: j}
+        # 1) 正常达稳：target = max(2*1.5+2, 4, 24*0.25) = 6.0 GiB，释放 18 GiB 放行后续 24 GiB 任务
+        a = self.w.acct(j, detail=True, now=now)
+        self.assertEqual(a["ram"], 6.0)
+        self.assertEqual(a["ram_shrunk"], {"from": 24.0, "to": 6.0, "peak": 2.0})
+        S = self.w.snapshot({})
+        x_next = {"key": "q2", "name": "next_s1", "project": "pb", "ngpu": 1, "vram": 4.0, "src": "提示值",
+                  "ram": 24.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值", "excl": None, "tag": None,
+                  "dur": 30.0, "hold": False, "allowed": None}
+        cs, why, _ = self.m.place(x_next, S, now)
+        self.assertIsNotNone(cs, f"收缩后应释放额度放行后续任务，却被挡：{why}")
+
+        # 2) 护栏①：未满 30m（29m）或近 10m 仍在爬升（9m 前创新高）一律不缩
+        j_young = self._job(now, warm_dt=1740.0, stab_dt=700.0)
+        self.assertEqual(self.w.acct(j_young, detail=True, now=now)["ram"], 24.0)
+        self.assertIsNone(self.w.acct(j_young, detail=True, now=now)["ram_shrunk"])
+        j_climb = self._job(now, warm_dt=2000.0, stab_dt=540.0)
+        self.assertEqual(self.w.acct(j_climb, detail=True, now=now)["ram"], 24.0)
+
+        # 3) 护栏②：第 45 分钟延迟突发（实测/峰值突涨至 18 GiB）当轮立刻撤销收缩，超提示则按实测 26 GiB 记账
+        j["use"]["ram"] = 18.0
+        j["use"]["ram_peak"] = 18.0
+        j["use"]["ram_peak_t"] = now
+        self.assertEqual(self.w.acct(j, detail=True, now=now)["ram"], 24.0)
+        self.assertIsNone(self.w.acct(j, detail=True, now=now)["ram_shrunk"])
+        j["use"]["ram"] = 26.0
+        j["use"]["ram_peak"] = 26.0
+        self.assertEqual(self.w.acct(j, detail=True, now=now)["ram"], 26.0)
+        j = self._job(now, ram=24.0, pk=2.0)
+        self.w.running = {j["key"]: j}
+
+        # 4) 护栏③：整机物理水位 0.75/0.65 滞回熔断 + 无有效 limit 禁缩 + mem_quota_gb 软配额协同
+        self.w.mem_events({"limit": 48.0, "anon": 36.0, "oom_kill": 0, "failcnt": 0}, t=now)   # 0.75 触发
+        self.w.info["mem"] = {"limit": 48.0, "anon": 36.0, "oom_kill": 0, "failcnt": 0}
+        self.assertTrue(self.w.ram_shrink_hi)
+        self.assertEqual(self.w.ram_shrink_off_reason(now), "物理内存水位偏高")
+        self.assertEqual(self.w.acct(j, detail=True, now=now)["ram"], 24.0)
+        # 回落至 0.70（33.6/48）：仍在滞回带内，继续保持熔断不抖动
+        self.w.mem_events({"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}, t=now + 10)
+        self.w.info["mem"] = {"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}
+        self.assertTrue(self.w.ram_shrink_hi)
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 10)["ram"], 24.0)
+        # 降至 0.64（30.7/48 < 0.65）：恢复收缩
+        self.w.mem_events({"limit": 48.0, "anon": 30.7, "oom_kill": 0, "failcnt": 0}, t=now + 20)
+        self.w.info["mem"] = {"limit": 48.0, "anon": 30.7, "oom_kill": 0, "failcnt": 0}
+        self.assertFalse(self.w.ram_shrink_hi)
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 20)["ram"], 6.0)
+        # 无有效 mem.limit 禁缩
+        self.w.info["mem"] = {"limit": None, "anon": 2.0}
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 20)["ram"], 24.0)
+        # mem_quota_gb 软配额下仍严守配额上限
+        self.w.info["mem"] = {"limit": 64.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}
+        self.w._mem_quota_gb = 16.0
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 20)["ram"], 6.0)
+        self.assertLessEqual(self.m.ram_free(self.w.snapshot({})), 10.0 + 1e-6)
+        self.w._mem_quota_gb = None
+
+        # 5) 护栏④：容器 oom_kill 递增触发 6 小时全机冷却 + 单任务 oom0 递增禁缩
+        self.w.failcnt_oom = 0
+        self.w.mem_events({"limit": 64.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}, t=now + 30)
+        self.w.info["mem"] = {"limit": 64.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}
+        self.assertEqual(self.w.ram_shrink_off_reason(now + 30), "近期容器 OOM 冷却中")
+        self.assertEqual(self.w.acct(j, detail=True, now=now + 30)["ram"], 24.0)
+        # 冷却期满 6h 后，但本任务 oom0=0 < oom_kill=1 仍禁缩；新任务 oom0=1 可恢复收缩
+        after_cool = now + 30 + self.m.RAM_OOM_COOL_S + 10
+        self.assertIsNone(self.w.ram_shrink_off_reason(after_cool))
+        self.assertEqual(self.w.acct(j, detail=True, now=after_cool)["ram"], 24.0)
+        j_fresh_oom = self._job(after_cool, oom0=1)
+        self.assertEqual(self.w.acct(j_fresh_oom, detail=True, now=after_cool)["ram"], 6.0)
+
+        # 6) 护栏⑤：按历史估、OOM 下限抬高、占位任务、降幅 < 4 GiB 均绝不收缩
+        self.w.ram_oom_until = 0.0
+        self.w.info["mem"] = {"limit": 64.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}
+        for bad_j in (
+            self._job(now, ram_src="同 tag 同名 近 2 次峰值 ×1.1"),
+            self._job(now, ram_src="同 tag 上次 OOM：放行时估 12.0 GiB ×2"),
+            self._job(now, name="hold_wait", ram=24.0, ram_src="提示值"),
+            self._job(now, ram=8.0, pk=2.0, ram_src="提示值"),   # target=5.0，降幅 3 < 4 GiB
+        ):
+            a_bad = self.w.acct(bad_j, detail=True, now=now)
+            self.assertIsNone(a_bad["ram_shrunk"], f"{bad_j['name']} / {bad_j['est']['ram_src']} 不应收缩")
+
+        # 7) 护栏⑥：借用机（guest()）强制禁缩
+        self.w.ovr = [{"kind": "guest", "target": None}]
+        self.assertEqual(self.w.ram_shrink_off_reason(now), "借来的主机禁缩")
+        self.assertEqual(self.w.acct(j, detail=True, now=now)["ram"], 24.0)
+        self.w.ovr = []
+
+        # 8) 护栏⑦（推荐 2）：渐进背压——在跑已达稳收缩时，estimate() 对未开跑排队行仍保持手写 ram=24，绝不传 live_ram_rows
+        req_queued = {"project": "pa", "name": "exp_s2", "tag": "t1", "ram": 24.0, "vram": 4.0, "root": "/r", "queue": "jobs/q.txt"}
+        e_q = self.m.estimate([], req_queued)
+        self.assertEqual((e_q["ram"], e_q["ram_src"]), (24.0, "提示值"))
+
+    def test_ram_est_reason_dedup_restart_and_ram_fit_cli(self):
+        now = self.hosts.now()
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        # 在跑任务写 ram=30 但只跑了 10 分钟（未收缩）、峰值仅 2 GiB：剩 45-30=15 < 16+8=24，但加上潜在水分 30-7.5=22.5 足够
+        j_young = self._job(now, ram=30.0, pk=2.0, warm_dt=600.0, stab_dt=200.0)
+        self.w.running = {j_young["key"]: j_young}
+        S = self.w.snapshot({})
+        x_req = {"key": "q2", "name": "wait_s1", "project": "pb", "ngpu": 1, "vram": 4.0, "src": "提示值",
+                 "ram": 16.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值", "excl": None, "tag": None,
+                 "dur": 30.0, "hold": False, "allowed": None}
+        cs, why, is_res = self.m.place(x_req, S, now)
+        self.assertIsNone(cs)
+        self.assertTrue(is_res)
+        self.assertEqual(S["code"], "ram_est")
+        self.assertIn("实际物理内存充裕", why)
+        from labmon.worker.pure import wait_state
+        self.assertEqual(wait_state({"code": "ram_est", "why": why}), "ram")
+
+        # 物理水位 >= 0.75 时不再判 ram_est，回到 ram（确保 labmon 全停放得下，不落入 nofit_ram）
+        self.w.info["mem"] = {"limit": 64.0, "anon": 49.0, "oom_kill": 0, "failcnt": 0}
+        j_young["use"]["ram"] = 20.0
+        j_young["use"]["ram_peak"] = 20.0
+        S_hi = self.w.snapshot({})
+        self.m.place(x_req, S_hi, now)
+        self.assertEqual(S_hi["code"], "ram")
+        self.w.info["mem"] = {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0}
+
+        # note_waits 中 ram ↔ ram_est 切换只记 1 条事件（RAM_CODES 去重）
+        self.w.noted.clear()
+        os.makedirs(self.w.p.dir, exist_ok=True)
+        w1 = {"key": "q2", "kind": "queue", "name": "wait_s1", "project": "pb", "code": "ram_est", "why": why, "q": {"jobs": "q.txt", "root": "/r"}}
+        self.w.note_waits([w1], [], now)
+        w2 = dict(w1, code="ram", why="内存不够：要 16.0 GiB")
+        self.w.note_waits([w2], [], now + 10)
+        evs = [json.loads(l) for l in Path(self.w.p.events).read_text().splitlines() if json.loads(l).get("kind") == "wait"]
+        self.assertEqual(len(evs), 1)
+
+        # ram_fit 检测与多阶段历史高内存峰值抑制早判
+        j_ok = self._job(now, ram=24.0, pk=2.0, warm_dt=2000.0, stab_dt=700.0)
+        self.w.running = {j_ok["key"]: j_ok}
+        self.w.hist = []
+        self.w.ram_hints(now)
+        self.assertEqual(j_ok["ram_fit"], {"peak": 2.0, "ram": 24.0, "sug": 4})
+        # 同类历史上跑完峰值 16 GiB（> 24*0.5）时抑制 ram_high 早判
+        self.w.hist = [usage_row("exp_s0", "pa", now - 7200, now - 3600, tag="t1", ram_peak=16.0)]
+        self.w.ram_hints(now)
+        self.assertIsNone(j_ok["ram_fit"])
+        self.w.hist = []
+        self.w.ram_hints(now)
+
+        # 重启接管（write_status → load_prev）：继承水位熔断态与 6h OOM 冷却；过期状态不沿用
+        self.w.ram_shrink_hi = True
+        self.w.ram_oom_until = now + 3600
+        self.w.info["mem"] = {"limit": 48.0, "anon": 37.0, "oom_kill": 1, "failcnt": 1}
+        self.w.write_status([], [], {}, self.m.POLICY, {}, now)
+        w2 = self.m.Worker("t")
+        self.assertTrue(w2.ram_shrink_hi)
+        self.assertEqual(w2.ram_oom_until, round(now + 3600))
+        # 写入 ram_shrunk 后的 status.json + starve_hold 在 cli.format_status 清晰渲染
+        self.w.ram_shrink_hi = False
+        self.w.ram_oom_until = 0.0
+        self.w.info["mem"] = {"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}
+        self.w.write_status([], [dict(w1, since=now - 15000, pos={"n": 2, "starve_hold": "在跑手写 ram= 记账虚高（假性等内存）"})],
+                            {}, self.m.POLICY, {}, now)
+        st = json.loads(Path(self.w.p.status).read_text())
+        self.assertEqual(st["running"][0]["ram_shrunk"], {"from": 24.0, "to": 6.0, "peak": 2.0})
+        txt = self.m.format_status(st, up=True, pid=100, now=now)
+        self.assertIn("内存已按实测收缩为 6 GiB（原 24，峰 2）", txt)
+        self.assertIn("暂缓防饿死反超", txt)
+        # 过期 status.json 不沿用熔断与冷却
+        st["t"] = now - self.m.STATUS_STALE_S - 60
+        Path(self.w.p.status).write_text(json.dumps(st))
+        w3 = self.m.Worker("t")
+        self.assertFalse(w3.ram_shrink_hi)
+        self.assertEqual(w3.ram_oom_until, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

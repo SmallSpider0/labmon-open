@@ -857,6 +857,23 @@ def card_conc(j, on, jobs):
     return sum(len({id(o) for o in jobs if not _C.is_hold(o["name"]) and g in (o.get("gpus") or [])} | {id(j)}) for g in on) / len(on)
 
 
+def ram_shrink_gate_step(was, mem):
+    """整机物理内存水位滞回熔断唯一实现（#873，measure.mem_events 与 sched.ram_shrink_off_reason 共用）：
+    anon/limit >= RAM_SHRINK_STOP 停缩，< RAM_SHRINK_RESUME 恢复；无有效 limit/anon 返回 False。"""
+    if not isinstance(mem, dict):
+        return False
+    lim, anon = mem.get("limit"), mem.get("anon")
+    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
+            and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
+        return False
+    ratio = float(anon) / float(lim)
+    if ratio >= _C.RAM_SHRINK_STOP - 1e-9:
+        return True
+    if ratio < _C.RAM_SHRINK_RESUME - 1e-9:
+        return False
+    return bool(was)
+
+
 class MeasureMixin:
 
     def press(self, t):
@@ -1016,7 +1033,10 @@ class MeasureMixin:
         stopped = any(procs[p].get("state") == "T" for p in pids)
         if u.get("t") and t > u["t"]:
             if stopped and u.get("sus_on") and t - u["t"] <= _C.STATUS_STALE_S:
-                u["sus_s"] = round(u.get("sus_s", 0.0) + t - u["t"], 1)
+                dt_sus = t - u["t"]
+                u["sus_s"] = round(u.get("sus_s", 0.0) + dt_sus, 1)
+                if u.get("ram_peak_t") is not None:
+                    u["ram_peak_t"] = round(u["ram_peak_t"] + dt_sus)
             prev_pticks = j.get("_pticks")
             if cur_pticks is not None and prev_pticks is not None:
                 # Windows GetProcessTimes 不向父进程累加已退出子进程 CPU：按 (pid, start) 逐成员差分再汇总，
@@ -1055,13 +1075,24 @@ class MeasureMixin:
                 u["util_s"], u["util_wall"] = u.get("util_s", 0) + sum(ut) / len(ut) * (t - u["t"]), u.get("util_wall", 0) + t - u["t"]
                 u["util_mean"] = round(u["util_s"] / u["util_wall"])
         u.setdefault("pk0", round(t))         # 从何时起量窗口核数（pks）：开跑的就是开跑时，接管旧 worker 的从接管起，满 CPU_WARM_S 才回收
+        ram_r = round(ram, 2)
+        new_pk = round(max(ram, u.get("ram_peak") or 0.0), 2)
+        u.setdefault("ram_pk0", round(t))     # 从何时起量内存峰值（#873）：接管旧 worker 无此字段时从接管起算（宁晚不早）
+        if u.get("ram_peak_t") is None or u.get("ram_peak_ref") is None:
+            u["ram_peak_t"] = round(t)
+            u["ram_peak_ref"] = new_pk
+        else:
+            ref = float(u["ram_peak_ref"])
+            if new_pk >= ref + max(_C.RAM_PEAK_STEP_GB, ref * _C.RAM_PEAK_STEP_FRAC) - 1e-9:
+                u["ram_peak_t"] = round(t)
+                u["ram_peak_ref"] = new_pk
         if stopped:
             u["sus_on"] = True
         else:
             u.pop("sus_on", None)
         if cur_pticks is not None:
             j["_pticks"] = cur_pticks
-        u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=round(ram, 2), ram_peak=round(max(ram, u.get("ram_peak") or 0), 2),
+        u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
                  vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),
                  vram_by=vb)
@@ -1077,7 +1108,8 @@ class MeasureMixin:
           时间窗内继续递增则折叠累计，窗满记一条带累计增量与高压峰值的摘要；
         - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟。
         不改 oom_of 判定，也不改 status.json 里的原始 failcnt / oom_kill 字段。"""
-        if not m.get("limit"):
+        self.ram_shrink_hi = ram_shrink_gate_step(getattr(self, "ram_shrink_hi", False), m)
+        if not m or not m.get("limit"):
             return
         now = _C.time.time() if t is None else t
         on = m["anon"] / m["limit"] >= _C.GATE
@@ -1089,6 +1121,7 @@ class MeasureMixin:
         oom_delta = int(oom - self.failcnt_oom) if (oom is not None and self.failcnt_oom is not None and oom > self.failcnt_oom) else 0
         self.failcnt, self.failcnt_oom = fc, oom
         if oom_delta > 0:
+            self.ram_oom_until = max(getattr(self, "ram_oom_until", 0.0) or 0.0, now + _C.RAM_OOM_COOL_S)
             tot = self.failcnt_pend + fc_delta
             last_fc = fc if fc is not None else self.failcnt_last_fc
             peak = max(self.failcnt_peak, m["anon"]) if self.failcnt_peak is not None else m["anon"]

@@ -154,6 +154,16 @@ module.exports = function register(ctx) {
     ok(!sv876[0].includes("成了屏障"), "非 holder 机真饿死不得误显示成了屏障");
     has(sv876[1], "属于本机机主，个人共享机有空资源时机主优先放行");
     ok(!leak(sv876.join("\n")), "#876 rankTip 漏 NaN/undefined");
+    // #873 竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超的 rankTip 展示与整表 XSS 转义
+    const sv873 = run(O, `(() => { const h = D.hosts[0];
+      const w_sh = {project: "proj-b", name: "ram_hold_j", h, since: D.generated - 5 * 3600, code: "ram_est", state: "ram",
+        why: "内存不够：实际物理内存充裕", pos: {n: 2, puse: 12.0, focus: false, ratio: 12.0, barrier: false, starve_hold: "在跑手写 ram= 记账虚高（假性等内存）"}};
+      const w_xss = {...w_sh, name: "ram_xss", pos: {...w_sh.pos, starve_hold: ${JSON.stringify(BAD)}}};
+      return [rankTip(w_sh, [w_sh]), waitingTable([w_xss], false)]; })()`);
+    has(sv873[0], "竞争期疑似虚高 ram= 提示（在跑手写 ram= 记账虚高（假性等内存）），暂不越过公平份额更优成员（建议核实清单 ram=）");
+    ok(!leak(sv873[0]), "#873 rankTip 漏 NaN/undefined");
+    clean(sv873[1], "#873 starve_hold XSS 转义");
+    has(sv873[1], BADESC);
   });
   t("overview", "调度卡：规则一句话短，算法细节（减半）只在 ⓘ 的提示里；权重、优先、暂停", () => {
     const h = run(O, "schedCard()"); clean(h, "调度卡");

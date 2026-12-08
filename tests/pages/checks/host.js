@@ -207,6 +207,12 @@ module.exports = function register(ctx) {
     // #582：用卡的进程退出、同类不回卡的显存让出：记账一行写“显存已让出（GPU 段几点结束）”，没让出的不写
     const r0 = OV.hosts[0].status.running[0], dv = run(O, `jobDetail(${JSON.stringify({...r0, vrel: r0.t0 + 600, acct: {...r0.acct, vram: 0}, h: OV.hosts[0]})})`);
     has(dv, "显存 0.0 GiB"); has(dv, "，显存已让出（GPU 段 "); has(dv, "显存按实测让出"); ok(!d.includes("显存已让出"), "没让出的也写了显存已让出");
+    // #873：在跑手写 ram= 保守收缩在任务详情「记账」行展示原提示与实测峰值，且恶意字符串零未转义标签
+    const drs = run(O, `jobDetail(${JSON.stringify({...r0, acct: {...r0.acct, ram: 6.0}, ram_shrunk: {from: 24.0, to: 6.0, peak: 2.0}, h: OV.hosts[0]})})`);
+    has(drs, "内存 6.0 GiB（已按实测峰值 2.0 GiB 收缩，原提示 24.0 GiB）"); has(drs, "手写 ram= 稳定运行满 30 分钟且物理水位充裕时按实测峰值保守收缩");
+    ok(!d.includes("已按实测峰值"), "未收缩任务不应显示已按实测峰值收缩");
+    const drsBad = run(O, `jobDetail(${JSON.stringify({...r0, acct: {...r0.acct, ram: 6.0}, ram_shrunk: {from: BAD, to: 6.0, peak: BAD}, h: OV.hosts[0]})})`);
+    clean(drsBad, "ram_shrunk XSS 转义");
     const w = run(O, "waitingTable(D.hosts[0].status.waiting.map(x => ({...x, h: D.hosts[0]})), false)");
     has(tips(w), "CPU 8 核（同名 近 3 次峰值 ×1.1）"); has(w, "CPU 不够：要 8 核");
     // #61：内存与显存的估计来源不同时分开写，相同时只写一次；没有 ram_src 的（#61 之前放行、被接管的）按同一来源

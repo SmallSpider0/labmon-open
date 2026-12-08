@@ -1089,5 +1089,117 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(sorted(w.hacc.s), ["a1", "bp"])                               # 份额的累加里只有记了 project、30 天内的
 
 
+class LiveRamForecastAndMultiHostTest(UnitBase):
+    """#873：在跑手写 ram= 收缩与竞争期 starve_hold 在 snapshot / simulate / shared_room / backlog_sched / plan_key / 多主机跨机时钟偏差中的全链路一致性。"""
+
+    def test_plan_key_tracks_live_ram_shrink_and_multi_host_clock_skew(self):
+        now = self.hosts.now()
+        root = self.d / "pa"
+        (root / "jobs").mkdir(parents=True)
+        (root / "jobs" / "q.txt").write_text("next_s1|true   # vram=4 ram=24 est_min=30\n")
+        (root / "jobs" / "bg.txt").write_text("run_s1|true   # vram=4 ram=24 est_min=120\n")
+        q = self.m.load_queue({"_slug": "qa", "root": str(root), "jobs": "jobs/q.txt", "project": "pa"})
+        q_bg = self.m.load_queue({"_slug": "qbg", "root": str(root), "jobs": "jobs/bg.txt", "project": "pb"})
+        os.makedirs(q["state"], exist_ok=True)
+        os.makedirs(q_bg["state"], exist_ok=True)
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 5.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        # 运行中任务手写 ram=24，起初未满 30 分钟：记账 24 GiB，剩余 45-24=21 < 24+8=32，next_s1 排在运行结束后
+        j_run = {
+            "key": "qbg", "kind": "queue", "name": "run_s1", "project": "pb", "tag": "t_ram",
+            "pid": 201, "t0": now - 1200, "gpus": ["GPU-a"], "ngpu": 1, "q": q_bg, "est_min": 120.0,
+            "est": {"ram": 24.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 1200, "ram_peak_t": now - 900, "ram_peak_ref": 2.0,
+                    "vram_by": {"GPU-a": 2048.0}, "cores": 1.0},
+        }
+        self.w.running = {j_run["key"]: j_run}
+        self.w.queue_durs([q, q_bg])
+        req = self.m.queue_req(q, {"name": "next_s1", "cmd": "true", "ngpu": 1, "vram": 4.0, "ram": 24.0, "est_min": 30.0, "tag": "t_ram",
+                                   "excl": None, "cpus": 2, "io": None, "deps": [], "deps_any": [], "gang": None, "gn": None})
+        self.w.prep(req, now, {})
+        pol = self.m.POLICY
+        self.w.forecast([q], [req], {}, now, pol)
+        t_start_before = self.w.starts.get((req["key"], req["name"]))
+        self.assertIsNotNone(t_start_before)
+        self.assertGreater(t_start_before, now + 60)
+
+        # 稳态轻微实测抖动（+0.08 GiB）不改 acct.ram 取整，不打穿 plan_key 缓存
+        k0 = self.w.plan_key
+        j_run["use"]["ram"] = 2.08
+        self.w.forecast([q], [req], {}, now + 10, pol)
+        self.assertEqual(self.w.plan_key, k0)
+
+        # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
+        j_run["use"]["ram_pk0"] = now - 2000
+        j_run["use"]["ram_peak_t"] = now - 700
+        self.w.forecast([q], [req], {}, now + 20, pol)
+        self.assertNotEqual(self.w.plan_key, k0)
+        t_start_after = self.w.starts.get((req["key"], req["name"]))
+        self.assertIsNotNone(t_start_after)
+        self.assertLessEqual(t_start_after, now + 30)
+
+        # 多主机（Hosts）：同伴机 h2 时钟快 600s，但 h2.use.t 与 h2.use.ram_pk0/ram_peak_t 均按 h2 自钟相减
+        # live_ram_peaks 对同伴机传 t_ref=None，完全免疫跨机时钟偏差
+        t_h2 = now + 600.0
+        self.hosts.status(
+            "h2", age=-600.0,
+            running=[{
+                "project": "pb", "name": "peer_var_s1", "tag": "t_p", "t0": t_h2 - 2200, "hold": False, "gpus": ["GPU-b"],
+                "use": {"t": t_h2, "ram": 2.5, "ram_peak": 2.5, "ram_pk0": t_h2 - 2200, "ram_peak_t": t_h2 - 800, "ram_peak_ref": 2.5},
+            }],
+        )
+        self.w.peer_t = 0
+        self.w.peers(now, every=0)
+        peaks = self.w.live_ram_peaks(pol, now=now)
+        self.assertEqual(peaks.get(self.m.hist_key({"project": "pb", "name": "peer_var_s2", "tag": "t_p"}, "tag_name")), 2.5)
+
+    def test_shared_room_and_backlog_sched_match_admit_ram_est_and_starve_hold(self):
+        now = self.hosts.now()
+        self.w.info = {
+            "gpus": [{"i": 0, "uuid": "GPU-a", "name": "A100", "total": 40960.0, "free": 36000.0}],
+            "mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0},
+            "cpu_quota": 16.0,
+        }
+        # 未满 30 分钟的在跑手写 ram=30 峰值仅 2 GiB：单机 place 与 shared_room -> _RoomHost.place 均必须返回 ram_est
+        j_run = {
+            "key": "q0|bg", "kind": "queue", "name": "bg", "project": "pc", "tag": None,
+            "pid": 301, "t0": now - 600, "gpus": ["GPU-a"], "ngpu": 1, "est_min": 60.0,
+            "est": {"ram": 30.0, "ram_src": "提示值", "vram": 4.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 600, "ram_peak_t": now - 300, "ram_peak_ref": 2.0,
+                    "vram_by": {"GPU-a": 2048.0}, "cores": 1.0},
+        }
+        self.w.running = {j_run["key"]: j_run}
+        S = self.m.sim_snapshot(self.w.snapshot({}), None)
+        S["jobs"][0]["t1"] = now + 3600
+        sr = self.m.shared_room(S, S["jobs"], now, nrun=1)
+        H = self.m._RoomHost(json.loads(json.dumps(sr)))
+        x_chk = {"key": "q1|b1", "name": "b1", "project": "pb", "ngpu": 1, "vram": 4.0, "src": "提示值",
+                 "ram": 16.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值", "excl": None, "tag": None,
+                 "dur": 30.0, "hold": False, "allowed": None}
+        S1 = dict(S, jobs=list(S["jobs"]), holds={}, gholds={})
+        self.m.place(x_chk, S1, now)
+        self.m.place(x_chk, H.at(now), now)
+        self.assertEqual((S1["code"], H.S["code"]), ("ram_est", "ram_est"))
+
+        # backlog_sched 与 simulate 同口径：竞争态下 Bob 5 小时虚高 ram_est 请求被暂缓反超，Alice（份额更优、小内存）先排上
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+        row_a = {"name": "a1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 6.0, "ram_src": "提示值", "excl": None,
+                 "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}
+        row_b = {"name": "b1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 16.0, "ram_src": "提示值", "excl": None,
+                 "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}
+        out_bl, _ = self.m.backlog_sched(
+            now,
+            [{"key": "la", "project": "pa", "par": 1, "since": now - 60, "run": [], "hosts": ["t"], "jobs": [row_a]},
+             {"key": "lb", "project": "pb", "par": 1, "since": now - 5 * 3600, "run": [], "hosts": ["t"], "jobs": [row_b]}],
+            {"t": sr}, pol=pol, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0},
+        )
+        by_name = {e["name"]: e["t0"] for e in out_bl}
+        self.assertEqual(by_name["a1"], now)
+        self.assertGreater(by_name["b1"], now)
+
+
 if __name__ == "__main__":
     unittest.main()

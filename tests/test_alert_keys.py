@@ -339,6 +339,48 @@ class AlertKeysUnificationTest(unittest.TestCase):
                     hits.append(f"{rel}: {ln.strip()}")
         self.assertEqual(hits, [], "检测到残留旧告警键代码行（违反 #690 Q12 / #715）：\n  - " + "\n  - ".join(hits))
 
+    def test_ram_high_alert_agent_only_and_cross_host_merge(self):
+        """#873：ram_high:<by>:<cls> 跨主机合并、严格 to='agent'（不进 user_alerts 与工作台红点）、无关项目不混入。"""
+        out_dir = self.d / "out_ram_high"
+        t0 = 1_795_090_000.0
+        hosts = [
+            {"id": "h1", "label": "机器 A", "ssh": "u@192.0.2.21", "transport": "ssh", "returned": None,
+             "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"},
+            {"id": "h2", "label": "机器 B", "ssh": "u@192.0.2.22", "transport": "ssh", "returned": None,
+             "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"},
+        ]
+        queues = [
+            {"id": "l1", "name": "车道 1", "label": "车道 1", "type": "gpu_queue", "host": "h1", "root": "/data/p1", "jobs": "jobs/q1.txt", "discover": False},
+            {"id": "l2", "name": "车道 2", "label": "车道 2", "type": "gpu_queue", "host": "h2", "root": "/data/p1", "jobs": "jobs/q2.txt", "discover": False},
+        ]
+        cfg = self._proj_cfg(hosts, queues=queues, pid="p-ram")
+        glob = {"hosts": [
+            {"id": "h1", "status": {"running": [
+                {"kind": "queue", "project": "p-ram", "root": "/data/p1", "queue": "jobs/q1.txt", "name": "exp_s1",
+                 "ram_fit": {"peak": 2.0, "ram": 24.0, "sug": 4, "by": "tag", "cls": "big_hint"}},
+                {"kind": "queue", "project": "other-proj", "root": "/data/other", "queue": "jobs/o.txt", "name": "other_s1",
+                 "ram_fit": {"peak": 1.0, "ram": 32.0, "sug": 3, "by": "tag", "cls": "big_hint"}},
+            ]}},
+            {"id": "h2", "status": {"running": [
+                {"kind": "queue", "project": "p-ram", "root": "/data/p1", "queue": "jobs/q2.txt", "name": "exp_s2",
+                 "ram_fit": {"peak": 2.8, "ram": 24.0, "sug": 5, "by": "tag", "cls": "big_hint"}},
+            ]}},
+        ]}
+        probe_ok = {"t": t0, "gpu": [], "gpu_procs": [], "checks": [], "mounts": {}, "queues": {}}
+        probes = {"h1": (probe_ok, None), "h2": (probe_ok, None)}
+        with mock.patch.object(C.time, "time", return_value=t0):
+            snap = C.build(cfg, probes, out_dir, {"ok": True, "since": None}, glob)
+        ram_als = [a for a in snap["alerts"] if a["key"].startswith("ram_high:")]
+        self.assertEqual(len(ram_als), 1)
+        a = ram_als[0]
+        self.assertEqual((a["key"], a["to"]), ("ram_high:tag:big_hint", "agent"))
+        self.assertIn("exp_s1", a["msg"])
+        self.assertIn("exp_s2", a["msg"])
+        self.assertIn("ram=5", a["msg"])
+        self.assertNotIn("other_s1", a["msg"])
+        # 严格不进工作台用户告警（user_alerts）
+        self.assertFalse(any(x["key"].startswith("ram_high:") for x in C.user_alerts(snap["alerts"])))
+
 
 if __name__ == "__main__":
     unittest.main()

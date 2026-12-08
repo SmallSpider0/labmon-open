@@ -2366,5 +2366,166 @@ class ContendedCspansTest(UnitBase):
         self.assertIsNotNone(why_cpu)
 
 
+class ContendedRamStarveHoldTest(UnitBase):
+    """#873：竞争期疑似虚高 ram= 提示暂缓 4 小时防饿死反超、不误伤合理大内存与单人独用、FitHost 同口径及最坏规模性能回归。"""
+
+    NOW = 1_500_000.0
+
+    def _pol(self):
+        return {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+
+    def _req(self, key, proj, name, wait_s, *, ram=30.0, ram_src="提示值", tag=None, ngpu=1):
+        return {
+            "key": key, "kind": "queue", "project": proj, "name": name, "tag": tag,
+            "since": self.NOW - wait_s, "dur": 60.0, "charge": 1.0, "ngpu": ngpu,
+            "est": {"ram": ram, "ram_src": ram_src, "vram": 8.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+        }
+
+    def _snap(self, *, room=18.0, margin=8.0, limit=48.0, anon=5.0, jobs=()):
+        return {
+            "cards": [{"i": 0, "uuid": "GPU-0", "total": 49152.0, "free": 40000.0, "keep": 0.0, "other": 0.0}],
+            "ngpus": 1, "limit": limit, "mem_anon": anon, "ram_shrink_off": None,
+            "room": room, "margin": margin, "cpu_cap": 16, "cpu_room": 16.0,
+            "jobs": list(jobs), "ext": [], "gp": [], "cpu": None, "holds": {}, "tags": {},
+            "owner": set(), "unacct": set(), "unacct_info": {}, "who": "其他", "kept": False,
+            "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {},
+        }
+
+    def test_three_objective_evidences_hold_starve_without_hurting_legit_or_solo(self):
+        pol = self._pol()
+        use = {"pa": 1.0, "pb": 12.0}   # Alice 公平份额明显更优，Bob 欠账高但等满 4 小时
+        r_a = self._req("qa", "pa", "a1", 60, ram=8.0)
+
+        # 证据 1：命中假性等内存 ram_est（在跑手写 ram=30 未收缩、实测仅 2 GiB）
+        j_over = {"key": "r0", "name": "bg", "project": "pc", "ram": 30.0, "ram_src": "提示值", "ram_shrunk": None,
+                  "hold": False, "use": {"ram": 2.0, "ram_peak": 2.0}}
+        S_est = self._snap(room=48.0, margin=8.0, limit=48.0, anon=4.0, jobs=[j_over])
+        r_b1 = self._req("qb1", "pb", "b_est", 5 * 3600, ram=16.0, ram_src="提示值")
+        order = []
+        out1 = self.m.admit([r_b1, r_a], set(), pol, use, self.NOW,
+                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
+                            cuse=use, contended=True, active_runs=(), ram_snap=S_est)
+        self.assertEqual(order, ["qa", "qb1"])
+        pos_b1 = dict((r["key"], pos) for r, _, pos in out1)["qb1"]
+        self.assertNotIn("starve", pos_b1)
+        self.assertIn("假性等内存", pos_b1.get("starve_hold", ""))
+
+        # 证据 2：触发 HINT_GUARD（ram_src="提示值（高于旧历史 4.0 GiB）"）
+        S_plain = self._snap(room=18.0, margin=8.0, limit=48.0, anon=20.0, jobs=[])
+        r_b2 = self._req("qb2", "pb", "b_guard", 5 * 3600, ram=24.0, ram_src="提示值（高于旧历史 4.0 GiB）")
+        order.clear()
+        out2 = self.m.admit([r_b2, r_a], set(), pol, use, self.NOW,
+                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
+                            cuse=use, contended=True, active_runs=(), ram_snap=S_plain)
+        self.assertEqual(order, ["qa", "qb2"])
+        pos_b2 = dict((r["key"], pos) for r, _, pos in out2)["qb2"]
+        self.assertIn("保守保护", pos_b2.get("starve_hold", ""))
+
+        # 证据 3：同机或同池已有同变体稳定在跑峰值 < 0.5 * ram
+        r_b3 = self._req("qb3", "pb", "b_var_s2", 5 * 3600, ram=24.0, ram_src="提示值", tag="t_v")
+        vk = self.m.hist_key(r_b3, "tag_name")
+        order.clear()
+        out3 = self.m.admit([r_b3, r_a], set(), pol, use, self.NOW,
+                            lambda r: (order.append(r["key"]), ("内存不够", True))[1],
+                            cuse=use, contended=True, active_runs=(), ram_snap=S_plain, live_peaks={vk: 3.0})
+        self.assertEqual(order, ["qa", "qb3"])
+        pos_b3 = dict((r["key"], pos) for r, _, pos in out3)["qb3"]
+        self.assertIn("同变体稳定在跑峰值", pos_b3.get("starve_hold", ""))
+
+        # 反例 1（合理无历史大内存绝不误伤）：无 ram_est、无 HINT_GUARD、无低峰同变体在跑 → 正常触发 starve 反超并建屏障
+        r_legit = self._req("qb_ok", "pb", "big_model_s1", 5 * 3600, ram=24.0, ram_src="提示值")
+        order.clear()
+        out_ok = self.m.admit([r_legit, r_a], set(), pol, use, self.NOW,
+                              lambda r: (order.append(r["key"]), ("内存不够", True))[1],
+                              cuse=use, contended=True, active_runs=(), ram_snap=S_plain, live_peaks={})
+        self.assertEqual(order[0], "qb_ok")
+        pos_map_ok = dict((r["key"], pos) for r, _, pos in out_ok)
+        self.assertEqual(pos_map_ok["qb_ok"].get("starve"), 240)
+        self.assertTrue(pos_map_ok["qb_ok"].get("barrier"))
+        self.assertNotIn("starve_hold", pos_map_ok["qb_ok"])
+        self.assertEqual(pos_map_ok["qa"].get("behind"), ["pb", "big_model_s1"])
+
+        # 反例 2（单人独用不触发 starve_hold）
+        order.clear()
+        out_solo = self.m.admit([r_b2], set(), pol, use, self.NOW,
+                                lambda r: (order.append(r["key"]), ("内存不够", True))[1],
+                                cuse=use, contended=False, active_runs=(), ram_snap=S_plain)
+        self.assertEqual(out_solo[0][2].get("starve"), 240)
+        self.assertNotIn("starve_hold", out_solo[0][2])
+
+        # 反例 3（30 分钟 WAIT_CAP_S 屏障语义完整保留：Bob 排前且已满 35m 时仍建屏障）
+        r_b_bar = self._req("qb_bar", "pb", "b_guard", 35 * 60, ram=24.0, ram_src="提示值（高于旧历史 4.0 GiB）")
+        out_bar = self.m.admit([r_b_bar, r_a], set(), pol, {"pa": 20.0, "pb": 1.0}, self.NOW,
+                               lambda r: ("内存不够", True), cuse={"pa": 20.0, "pb": 1.0},
+                               contended=True, active_runs=(), ram_snap=S_plain)
+        self.assertTrue(out_bar[0][2].get("barrier"))
+
+        # 反例 4（因显存而非内存受阻时即使手写虚高 ram= 也不触发 starve_hold）
+        S_mem_ok = self._snap(room=40.0, margin=8.0, limit=48.0, anon=4.0, jobs=[])
+        order.clear()
+        out_vram = self.m.admit([r_b2, r_a], set(), pol, use, self.NOW,
+                                lambda r: (order.append(r["key"]), ("显存不够", True))[1],
+                                cuse=use, contended=True, active_runs=(), ram_snap=S_mem_ok)
+        self.assertEqual(order[0], "qb2")
+        self.assertEqual(out_vram[0][2].get("starve"), 240)
+
+    def test_fit_queue_block_matches_admit_starve_hold(self):
+        now = self.hosts.now()
+        Path(self.w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.w.p.sched).write_text(json.dumps({
+            "half_life_h": 24.0, "wait_cap_min": 30.0, "weight": {},
+            "owner": {"pa": "pk-a", "pb": "pk-b"},
+        }))
+        st = {
+            "t": now, "host": "t", "standalone": True,
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "name": "A100", "total": 49152.0, "free": 40000.0}],
+                     "mem": {"limit": 48.0, "anon": 5.0}, "cpu_quota": 16.0},
+            "room": {"ram": 18.0, "margin": 8.0, "gpus": {"GPU-0": 40000.0}, "cpu": 14.0, "cpu_cap": 16},
+            "running": [{
+                "project": "pb", "name": "b_var_s1", "tag": "t_v", "gpus": [], "t0": now - 2200, "hold": False,
+                "est": {"ram": 24.0, "ram_src": "提示值", "vram": 0.0, "src": "提示值", "cpus": 1, "cpu_src": "提示值"},
+                "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0},
+            }],
+            "external": [], "overrides": [], "limits": {"tags": {}}, "gpu_procs": [],
+            "waiting": [{
+                "kind": "queue", "project": "pb", "name": "b_var_s2", "tag": "t_v", "root": "/rb", "queue": "b.txt",
+                "since": now - 5 * 3600, "ngpu": 1, "code": "ram", "why": "内存不够",
+                "est": {"ram": 24.0, "ram_src": "提示值", "vram": 8.0, "src": "提示值", "cpus": 2, "cpu_src": "提示值"},
+                "pos": {"n": 1, "puse": 12.0, "focus": False, "ratio": 12.0, "barrier": True, "until": now + 7200},
+            }],
+            "share": {
+                "wait_cap_min": 30.0, "half_life_h": 24.0, "weight": {},
+                "use": {"pa": 1.0, "pb": 12.0}, "cuse": {"pa": 1.0, "pb": 12.0},
+                "contended": True, "wait": ["pb"], "run": [],
+            },
+        }
+        fh = self.m.FitHost("t", st, [], {})
+        r_a = {"project": "pa", "name": "a_new", "root": "/ra", "queue": "a.txt"}
+        x_a = {"key": "fit:a_new", "project": "pa", "name": "a_new", "ngpu": 1, "excl": None, "dur": 180.0, "cards": 1.0,
+               "ram": 6.0, "ram_src": "提示值"}
+        # Bob 虽等满 5 小时但同变体在跑峰值仅 2 GiB << 24 GiB，被暂缓反超；Alice 份额更优，排在 Bob 屏障之前直接放行
+        self.assertIsNone(fh.queue_block(r_a, x_a, now))
+        # 对照：若 Bob 是无历史大内存（改名 b_legit，无同变体在跑），则正常获 4 小时防饿死排在 Alice 前成屏障拦住 Alice
+        st2 = json.loads(json.dumps(st))
+        st2["waiting"][0]["name"] = "b_legit"
+        fh2 = self.m.FitHost("t", st2, [], {})
+        self.assertIsNotNone(fh2.queue_block(r_a, x_a, now))
+
+    def test_worst_scale_admit_perf_and_lazy_ram_snap(self):
+        """J=32 在跑、R=64 排队、M=10 用户最坏规模回归：常规轮次零多余 ram_snap 调用且单轮耗时充裕。"""
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {f"p{i}": f"u{i}" for i in range(10)}, "pw": {}}
+        use = {f"p{i}": float(i) for i in range(10)}
+        reqs = [self._req(f"q{i}", f"p{i % 10}", f"j{i}", 60 + i, ram=16.0) for i in range(64)]
+        calls = [0]
+        S = self._snap(room=64.0, margin=8.0, limit=128.0, anon=20.0)
+        t0 = time.perf_counter()
+        self.m.admit(reqs, set(), pol, use, self.NOW, lambda r: ("显存不够", True),
+                     cuse=use, contended=True, active_runs=(),
+                     ram_snap=lambda: (calls.__setitem__(0, calls[0] + 1) or S))
+        dt = time.perf_counter() - t0
+        self.assertEqual(calls[0], 0, "无等满 4 小时请求时不得额外构造 ram_snap")
+        self.assertLess(dt, 0.2, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
+
+
 if __name__ == "__main__":
     unittest.main()

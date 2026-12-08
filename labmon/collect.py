@@ -1992,6 +1992,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     """主机级告警：GPU 空转（还有任务未完成、利用率却一直低，写明各车道在做什么）、CPU 持续被限流且本项目有超核的任务、开跑核数给少给多（只给会话）、drain 挡住本项目的任务、空闲关机风险（when_idle 检查）。"""
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
     fits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
+    ram_fits = {}                                 # (类按什么认, 类) → [(运行中任务, ram_fit, 在哪, 哪台)]：ram_high: 跨主机合并（_ram_fit_alerts，#873）
     spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
     lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     for hd in snap["hosts"]:
@@ -2179,13 +2180,20 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
         # 按类（cpu_fit 的 cls：tag，否则去种子号同名）跨主机合并、循环后一起报（#91）
         by_q = {list_path(ln["root"], ln["queue"]): ln for ln in lanes if ln.get("root") and ln.get("queue")}
         for r in (st or {}).get("running") or []:
-            f, lane = r.get("cpu_fit"), by_q.get(list_path(r.get("root"), r.get("queue")))
-            if not f or not f.get("sug") or r.get("kind") != "queue" or r.get("project") != cfg["id"] or lane is None:
+            lane = by_q.get(list_path(r.get("root"), r.get("queue")))
+            if r.get("kind") != "queue" or r.get("project") != cfg["id"] or lane is None:
                 continue
-            # 类连同来源（by：tag 还是去种子号的名字）认：tag 恰好等于另一类的名字时不合并（#99）。
-            # 还没升级的 worker 不给 cls：按任务名各报一条（by 记 job；部署拉起新 worker 后就没有了）
-            by, cls = (f.get("by") or "name", f["cls"]) if f.get("cls") else ("job", r["name"])
-            fits.setdefault((f["how"], by, cls), []).append((r, f, f"{hd['label']} {lane['label']}", hd["label"]))
+            where = f"{hd['label']} {lane['label']}"
+            f = r.get("cpu_fit")
+            if f and f.get("sug"):
+                # 类连同来源（by：tag 还是去种子号的名字）认：tag 恰好等于另一类的名字时不合并（#99）。
+                # 还没升级的 worker 不给 cls：按任务名各报一条（by 记 job；部署拉起新 worker 后就没有了）
+                by, cls = (f.get("by") or "name", f["cls"]) if f.get("cls") else ("job", r["name"])
+                fits.setdefault((f["how"], by, cls), []).append((r, f, where, hd["label"]))
+            rf = r.get("ram_fit")
+            if rf and rf.get("sug"):
+                by, cls = (rf.get("by") or "name", rf["cls"]) if rf.get("cls") else ("job", r["name"])
+                ram_fits.setdefault((by, cls), []).append((r, rf, where, hd["label"]))
         # drain 是整台主机的（续租预备、跑完就还、别的会话手动下的）：挡住本项目的任务时报一次，免得会话一直睡着不知道
         dr = [ln for ln in lanes if ln.get("held") == "drain" and ln.get("unfinished")]
         if dr:
@@ -2210,6 +2218,7 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                                 f"worker 不在就 labmon worker start {hd['id']}；保活由 worker 管，不自己 ka.sh start", idle_say))
 
     alerts.extend(_cpu_fit_alerts(fits))
+    alerts.extend(_ram_fit_alerts(ram_fits))
 
 
 def _gpu_idle_res_summary(hd: dict) -> str:
@@ -2297,6 +2306,25 @@ def _cpu_fit_alerts(fits: dict) -> list:
             out.append(alert(f"cpu_high:{by}:{cls}", "agent",
                              f"{subj}清单 cpus={hint}（给 {give} 核），1 分钟峰值仅 {rng('peak')} 核：写多了。"
                              f"同类跑满几次后自动按实测记账，一般不必改；想立即让出核可改为 cpus={sug} 或删 cpus=，在跑不必停（见 alerts.md）"))
+    return out
+
+
+def _ram_fit_alerts(ram_fits: dict) -> list:
+    """运行中手写 ram= 提示远高于实测峰值的告警（只给实验会话 to=agent，#873）：同项目同类跨主机合并，不进工作台红点与系统通知。"""
+    out = []
+    for (by, cls), xs in ram_fits.items():
+        if len(xs) == 1:
+            subj = f"任务 {xs[0][0]['name']}（{xs[0][2]}）"
+        else:
+            who = "；".join(f"{w}：{'、'.join(x[0]['name'] for x in xs if x[2] == w)}" for w in dict.fromkeys(x[2] for x in xs))
+            subj = f"{'同 tag' if by == 'tag' else '同类'} {cls} 的 {len(xs)} 个任务（{who}）"
+        a, b = min(x[1]["peak"] for x in xs), max(x[1]["peak"] for x in xs)
+        pk_s = f"{a:.1f}" if round(a, 1) == round(b, 1) else f"{a:.1f}–{b:.1f}"
+        rams = "、".join(f"{v:g}" for v in sorted({x[1]["ram"] for x in xs}))
+        sug = max(x[1]["sug"] for x in xs)
+        out.append(alert(f"ram_high:{by}:{cls}", "agent",
+                         f"{subj}手写 ram={rams} GiB，稳定运行满 30 分钟实测峰值仅 {pk_s} GiB：提示偏高。"
+                         f"建议将未开跑同类清单下调为 ram={sug} 或删 ram=（避免影响同机排队或竞争期防饿死资格），在跑任务不必停（见 alerts.md）"))
     return out
 
 
