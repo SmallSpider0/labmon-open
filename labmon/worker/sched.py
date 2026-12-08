@@ -1397,15 +1397,11 @@ def is_starving(r, now, pol, active_owners=None, sv=None, active_cpu_owners=None
     return True
 
 
-def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False, lane_load=None):
-    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876/#873/#877）：
-    默认返回 (not_owner, not starved, fair_k[1:])；传入同项目车道负载元组 lane_load 时
-    插入项目用量之后、since 之前，均衡同项目多并行车道且不改变跨人/防饿死/跨项目顺序。"""
+def admit_key(r, focus, pol, use, tot, now, active_owners=None, sv=None, active_cpu_owners=None, active_gangs=None, active_cpu_gangs=None, *, starve_hold=False):
+    """准入排序键唯一实现（admit/simulate/backlog_sched 共用，#876/#873）：(not_owner, not starved, fair_k[1:])。"""
     fk = fair_key(r, focus, pol, use, tot)
     st = is_starving(r, now, pol, active_owners=active_owners, sv=sv, active_cpu_owners=active_cpu_owners,
                      active_gangs=active_gangs, active_cpu_gangs=active_cpu_gangs, starve_hold=starve_hold)
-    if lane_load is not None:
-        return (fk[0], not st, fk[1], fk[2], fk[3]) + tuple(lane_load) + (fk[4],), fk, st
     return (fk[0], not st, fk[1], fk[2], fk[3], fk[4]), fk, st
 
 

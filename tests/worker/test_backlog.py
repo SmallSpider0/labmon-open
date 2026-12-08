@@ -1087,6 +1087,94 @@ class BacklogFairShareTest(UnitBase):
         self.assertEqual(sum(1 for n in at0_c if n.startswith("c1_")), 2, at0_c)
         self.assertEqual(sum(1 for n in at0_c if n.startswith("c2_")), 2, at0_c)
 
+    def test_lane_load_never_crosses_person_or_project_boundary(self):
+        # #877 预审 P1/P2 回归（459e72c 必失败）：lane_load 必须严格限定在胜出项目与同梯队内部，绝不跨人/跨项目翻转排序！
+        # 1) 跨人异权平手：Bob(pw=2, w=2, since=T-600) 占 2 卡（cuse/pw=1.0, use/w=1.0）vs Alice(pw=1, w=1, since=T) 占 1 卡（1.0），
+        #    4 卡池剩 1 张空卡 → 必选先到 10 分钟的 Bob，绝不因 active_cards (1 < 2) 翻转给 Alice。
+        pol1 = self.pol(own={"pa": "alice", "pb": "bob"}, pw={"alice": 1.0, "bob": 2.0}, w={"pa": 1.0, "pb": 2.0})
+        v1 = {"h1": view((60, 40), (60, 40), (60, 40), (0, 40))}
+        lists1 = [
+            {"key": "lb", "project": "pb", "par": 4, "since": T - 600,
+             "run": [["pb", "br1", T + 3600, 1.0], ["pb", "br2", T + 3600, 1.0]], "jobs": [row("b_1", 60, vram=30.0)]},
+            {"key": "la", "project": "pa", "par": 4, "since": T,
+             "run": [["pa", "ar1", T + 3600, 1.0]], "jobs": [row("a_1", 60, vram=30.0)]},
+        ]
+        got1, _ = self.sched(lists1, v1, pol=pol1, use={"pb": 2.0, "pa": 1.0}, cuse={"pb": 2.0, "pa": 1.0})
+        self.assertEqual((got1["b_1"][0], got1["a_1"][0]), (0, 60), got1)
+
+        # 2) 同人异权两项目平手：Alice 下 pa1(w=2, since=T-600) 占 2 卡 vs pa2(w=1, since=T) 占 1 卡（use/w 同为 1.0）→ 必选先到 pa1。
+        pol2 = self.pol(own={"pa1": "alice", "pa2": "alice"}, w={"pa1": 2.0, "pa2": 1.0})
+        lists2 = [
+            {"key": "l1", "project": "pa1", "par": 4, "since": T - 600,
+             "run": [["pa1", "r1", T + 3600, 1.0], ["pa1", "r2", T + 3600, 1.0]], "jobs": [row("a1_1", 60, vram=30.0)]},
+            {"key": "l2", "project": "pa2", "par": 4, "since": T,
+             "run": [["pa2", "r3", T + 3600, 1.0]], "jobs": [row("a2_1", 60, vram=30.0)]},
+        ]
+        got2, _ = self.sched(lists2, v1, pol=pol2, use={"pa1": 2.0, "pa2": 1.0}, cuse={"pa1": 2.0, "pa2": 1.0})
+        self.assertEqual((got2["a1_1"][0], got2["a2_1"][0]), (0, 60), got2)
+
+        # 3) 同权 use=0 混排：pa1(since=T-600) 跑着 1 个纯 CPU 预处理并等 GPU 卡，pa2(since=T) 空跑 → 必选先到 pa1 拿 GPU 卡。
+        pol3 = self.pol(own={"pa1": "alice", "pa2": "bob"})
+        lists3 = [
+            {"key": "l1", "project": "pa1", "par": 2, "since": T - 600,
+             "run": [["pa1", "cpu_pre", T + 3600, 0.0]], "jobs": [row("p1_gpu", 60, vram=30.0)]},
+            {"key": "l2", "project": "pa2", "par": 2, "since": T,
+             "run": [], "jobs": [row("p2_gpu", 60, vram=30.0)]},
+        ]
+        got3, _ = self.sched(lists3, {"h1": view((0, 40))}, pol=pol3, use={}, cuse={})
+        self.assertEqual((got3["p1_gpu"][0], got3["p2_gpu"][0]), (0, 60), got3)
+
+        # 4) 跨人纯 CPU 拆清单（Sybil 防护）：Bob 1 条早交清单（T-600, par=4）vs Alice 晚交拆 3 条清单（T+1..3），
+        #    4 核纯 CPU 池必须全部按先来先跑给 Bob，绝不让 Alice 靠拆清单抢走 3/4 核。
+        pol4 = self.pol(own={"pa": "alice", "pb": "bob"})
+        lists4 = [
+            {"key": "lb", "project": "pb", "par": 4, "since": T - 600,
+             "jobs": [row("b%d" % i, 60, ngpu=0, vram=0.0, cpus=1.0) for i in range(1, 5)]},
+            {"key": "la1", "project": "pa", "par": 2, "since": T + 1, "jobs": [row("a1_1", 60, ngpu=0, vram=0.0, cpus=1.0)]},
+            {"key": "la2", "project": "pa", "par": 2, "since": T + 2, "jobs": [row("a2_1", 60, ngpu=0, vram=0.0, cpus=1.0)]},
+            {"key": "la3", "project": "pa", "par": 2, "since": T + 3, "jobs": [row("a3_1", 60, ngpu=0, vram=0.0, cpus=1.0)]},
+        ]
+        got4, _ = self.sched(lists4, {"h1": view(cpu=4.0, cap=4.0)}, pol=pol4, use={}, cuse={})
+        at0_4 = sorted(n for n, (t0, _) in got4.items() if t0 == 0)
+        self.assertEqual(at0_4, ["b1", "b2", "b3", "b4"], got4)
+
+    def test_legacy_3tuple_run_def_cards_and_dormant_vmin_exclusion(self):
+        # #877 预审 P2 + 顺手加固回归（459e72c 必失败）：
+        # 1) 3 元组 run 缺省 def_cards：L1 首行是纯 CPU 行（cards=0）、后续是 GPU 行（且测试 GPU 行未填 cards 字段时回退 ngpu），
+        #    L1 已有 2 条 3 元组在跑、L2 0 在跑、4 卡池剩 2 空卡 → L1 active_cards > 0，2 张空卡全部给 L2 达成 2:2 均衡（旧版错排 3:1）。
+        pol = self.pol(own={"pa": "alice"})
+        views_2free = {"h1": view((60, 40), (60, 40), (0, 40), (0, 40), cpu=16.0, cap=16.0)}
+        gpu_no_cards = dict(row("g2", 60, vram=30.0))
+        gpu_no_cards.pop("cards", None)
+        lists_mix = [
+            {"key": "L1", "project": "pa", "par": 4, "since": T - 600,
+             "run": [["pa", "r1", T + 3600], ["pa", "r2", T + 3600]],
+             "jobs": [row("c_first", 60, ngpu=0, vram=0.0, cpus=1.0), gpu_no_cards]},
+            {"key": "L2", "project": "pa", "par": 4, "since": T,
+             "run": [], "jobs": [row("l1", 60, vram=30.0), row("l2", 60, vram=30.0)]},
+        ]
+        got_mix, _ = self.sched(lists_mix, views_2free, pol=pol)
+        self.assertEqual((got_mix["l1"][0], got_mix["l2"][0]), (0, 0), got_mix)
+
+        # 2) vmin 拉齐排除依赖受阻且无在跑的休眠车道：
+        #    3 卡池上 L_dormant 在 t=0 仅跑 1 条 60m 短任务后卡在远期依赖（t=600m）进入休眠（vuse 停留在低位）；
+        #    L_act 在 t=0..120m 持续跑满余卡（vuse 累积显著高于休眠车道）；
+        #    L_late 在 t=120m 解锁时，vmin 只看活跃的 L_act 而不被休眠的 L_dormant 拉低：
+        #    t=120m 3 张空卡平局时，更早的 L_act 拿 2 张、晚解锁的 L_late 拿 1 张（若未排除休眠车道，L_late 会靠低 vuse 抢走第 3 卡变 2:1 偏斜）。
+        views_3 = {"h1": view((0, 40), (0, 40), (0, 40))}
+        lists_v = [
+            {"key": "L_dormant", "project": "pa", "par": 1, "since": T,
+             "jobs": [row("d1", 60, vram=30.0), row("d2", 60, vram=30.0, deps=["far_dep"])]},
+            {"key": "L_act", "project": "pa", "par": 3, "since": T + 1,
+             "jobs": [row("a%d" % i, 60, vram=30.0) for i in range(1, 9)]},
+            {"key": "L_late", "project": "pa", "par": 3, "since": T + 2,
+             "jobs": [row("w%d" % i, 60, vram=30.0, deps=["mid_dep"]) for i in range(1, 4)]},
+        ]
+        got_v, _ = self.sched(lists_v, views_3, pol=pol, ends={("pa", "mid_dep"): T + 7200, ("pa", "far_dep"): T + 36000})
+        at120 = sorted(n for n, (t0, _) in got_v.items() if t0 == 120)
+        self.assertEqual(sum(1 for n in at120 if n.startswith("a")), 2, (at120, got_v))
+        self.assertEqual(sum(1 for n in at120 if n.startswith("w")), 1, (at120, got_v))
+
 
 class PoolForecastFairIntegrationTest(UnitBase):
     """#799 真实上游多主机集成测试：两台池成员主机经真实 sched.json（owner + person_weight + pool_hosts）与 Worker.tick 产出 plan，

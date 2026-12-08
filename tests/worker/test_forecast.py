@@ -1489,6 +1489,125 @@ class PoolContentionForecastTest(UnitBase):
         self.assertIsNotNone(ln_p.get("more"), ln_p)
         self.assertLess(ln_p["more"]["to"], ln_p["more"]["from"] - 60 * 60)
 
+    def test_uwin_stale_card_cap_co_resident_and_same_lane_recent_exit(self):
+        # #877 预审 P2 回归（459e72c 必失败）：
+        # 1) 异车道共卡前任刚退：GPU-a 上早启轻任务 a1（lane=qa, t0=now-1200, 剩 10m），用户 B 重任务 b0 刚在 now-30 退出写 hist，
+        #    退出后 3 拍实测已跌至 20% 但 10m 滑窗均值仍 >=85%（ufull）：必须判为滑窗残影走 +10m 唤醒解除，qa 后续 4 行 70m 完工而非 250m 串行；
+        # 2) 同车道 2 行刚退 1 行：qa 原跑 a0+a1 吃满，a0 在 now-30 退出后剩早启 a1（退出后 3 拍 45%）：同样判残影，不把 card_cap 降成 1 永久串行；
+        # 3) 对照：无近期退出的单任务（recent_end=None）与仅别机/shared_hist 记录不误判；退出后残余任务仍 >=85% 满 3 拍切回 False。
+        now = self.hosts.now()
+        self.assertFalse(self.m.uwin_stale_card_cap(
+            [(now - 300 + i * 20, 96.0) for i in range(10)], [{"t0": now - 1200}], now, recent_end=None))
+        self.assertTrue(self.m.uwin_stale_card_cap(
+            [(now - 300 + i * 20, 98.0) for i in range(10)] + [(now - 20, 20.0), (now - 10, 20.0), (now - 5, 20.0)],
+            [{"t0": now - 1200}], now, recent_end=now - 30))
+        self.assertFalse(self.m.uwin_stale_card_cap(
+            [(now - 300 + i * 20, 98.0) for i in range(10)] + [(now - 20, 95.0), (now - 10, 96.0), (now - 5, 94.0)],
+            [{"t0": now - 1200}], now, recent_end=now - 30))
+
+        self.cards(40960)
+        q, = self.hosts.queues({"qa": ["# labmon: par=4",
+                                       "a1|true   # vram=2 est_min=21",
+                                       "a2|true   # vram=2 est_min=60",
+                                       "a3|true   # vram=2 est_min=60",
+                                       "a4|true   # vram=2 est_min=60",
+                                       "a5|true   # vram=2 est_min=60"]}, "pa")
+        rows = self.m.list_jobs(q)
+        os.makedirs(q["state"], exist_ok=True)
+        self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in rows])
+        self.w.running = {
+            self.m.run_key(q, "a1"): {
+                "key": self.m.run_key(q, "a1"), "kind": "queue", "q": q, "name": "a1", "project": "pa",
+                "t0": now - 1200, "est_min": 30.0, "gpus": ["GPU-a"], "ngpu": 1,
+                "est": {"ram": 1.0, "vram": 2.0, "cpus": 1}, "use": {}, "tag": None, "excl": None,
+            }
+        }
+        self.w.ufull = {"GPU-a"}
+        self.w.uwin = {"GPU-a": [(now - 360 + i * 20, 99.0) for i in range(16)] + [(now - 20, 20.0), (now - 10, 20.0), (now - 5, 20.0)]}
+        reqs = [self.m.queue_req(q, self.m.job_of(n, cmd)) for n, cmd in rows[1:]]
+        for r in reqs:
+            self.w.prep(r, now, {})
+
+        # 仅有别机或 shared_hist 记录时，不误算成本机 recent_end（保持非残影）
+        self.w.hist = [
+            usage_row("other_host_b0", "pb", now - 600, now - 30, host="p2", gpus=["GPU-a"], cards=1.0),
+            dict(usage_row("shared_b0", "pb", now - 600, now - 30, host=self.w.host, gpus=["GPU-a"], cards=1.0), shared_hist=True),
+        ]
+        self.w.plan_key = None
+        self.w.forecast([q], reqs, {}, now, self.m.POLICY)
+        ends_no_local = sorted(round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5"))
+        self.assertEqual(ends_no_local, [10, 70, 130, 190])
+
+        # 场景 1（异车道共卡重任务 b0 在本机刚退出，且使用 HistRows 验证逆序扫描 + 提前 break）：+10m 全并发，绝不 250m 串行
+        hr = self.m.HistRows([
+            usage_row("old_run", "pb", now - 7200, now - 3600, host=self.w.host, gpus=["GPU-a"], cards=1.0),
+            usage_row("b0", "pb", now - 600, now - 30, host=self.w.host, gpus=["GPU-a"], cards=1.0),
+        ])
+        self.w.hist = hr
+        self.w.forecast([q], reqs, {}, now + 1, self.m.POLICY)
+        starts_co = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5")}
+        self.assertEqual(starts_co, {"a2": 10, "a3": 10, "a4": 10, "a5": 10})
+
+        # 场景 2（同车道 2 行刚退 1 行 a0，退出后 3 拍 45%）：同样识别滑窗残影，在 +10m 并发释放而非降成 card_cap=1 串行
+        self.w.uwin = {"GPU-a": [(now - 300 + i * 20, 99.0) for i in range(14)] + [(now - 20, 45.0), (now - 10, 45.0), (now - 5, 45.0)]}
+        self.w.hist = self.m.HistRows([usage_row("a0", "pa", now - 1200, now - 30, host=self.w.host, gpus=["GPU-a"], cards=0.5)])
+        self.w.plan_key = None
+        self.w.forecast([q], reqs, {}, now + 2, self.m.POLICY)
+        starts_same = {n: round((self.w.starts[(self.m.run_key(q, n), n)] - now) / 60) for n in ("a2", "a3", "a4", "a5")}
+        self.assertEqual(starts_same, {"a2": 10, "a3": 10, "a4": 10, "a5": 10})
+
+    def test_shared_ext_cards_matches_same_list_and_vram_fallback(self):
+        # #877 预审 P2 回归（459e72c 必失败）：
+        # 1) 同项目 heavy4.txt（4 卡整机独占）与 light1.txt（1 卡 2G）均含同名任务 eval_s1，
+        #    同伴机 p2 同时跑着两份 eval_s1 时，light1.txt 的 ext 必须按 same_list 精确匹配自身而非错配成 4.0 卡；
+        # 2) 同伴在跑任务缺 est 时回退顶层 vram；若 est 与顶层 vram 均缺失且无 excl 但占卡，保持 3 元组交由 backlog_sched 按 def_cards 兜底（绝不误算 0.0 卡）。
+        now = self.hosts.now()
+        self.cards(40960)
+        q_heavy, q_light = self.hosts.queues({
+            "heavy4": ["# labmon: par=2", "eval_s1|true   # vram=30 exclusive=host est_min=60", "h2|true   # vram=30 exclusive=host est_min=60"],
+            "light1": ["# labmon: par=2", "eval_s1|true   # vram=4 est_min=60", "l2|true   # vram=4 est_min=60", "l3|true   # vram=4 est_min=60"],
+        }, "pa")
+        for q in (q_heavy, q_light):
+            q["shared"] = "a100"
+            os.makedirs(q["state"], exist_ok=True)
+            rows = self.m.list_jobs(q)
+            self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in rows])
+            (Path(q["state"]) / "current").write_text("eval_s1 999 2026-12-08 00:00:00 z2 a1 t%d\n" % int(now - 60))
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice"}, "pw": {"alice": 1.0},
+               "pool": "a100", "pool_hosts": ["t", "z2"], "claim": [{"pool": "a100", "projects": None}]}
+        p2_gpus = [{"i": i, "uuid": "GPU-p%d" % i, "total": 40960.0, "free": 10000.0} for i in range(4)]
+
+        def run_with_peer_running(running_list):
+            self.w.peer_st = {"z2": {
+                "t": now, "caps": list(self.m.CAPS), "shared_pools": ["a100"], "shared_scope": {"a100": None},
+                "shared_lists": [], "info": {"gpus": p2_gpus}, "running": running_list,
+                "shared_room": {"cards": [[i, 40960.0, 40960.0, ""] for i in range(4)], "ng": 4, "cap": 16.0, "cpu": 16.0, "mem": None, "tags": {}, "jobs": []},
+            }}
+            self.w.peer_ends = {"z2": {("pa", "eval_s1"): now + 3600}}
+            self.w.plan_key = None
+            self.w.forecast([q_heavy, q_light], [], {}, now, pol)
+            lists_in = {L["key"]: L for L in self.w.blin[0]}
+            return lists_in[q_light["key"]]["run"]
+
+        # 1) 同名任务：heavy4 排在前面（4 卡整机独占）、light1 在后（缺 est 但有顶层 vram=4.0 → 0.1 卡）
+        run1 = run_with_peer_running([
+            {"kind": "queue", "project": "pa", "name": "eval_s1", "root": q_heavy["root"], "queue": q_heavy["jobs"],
+             "gpus": ["GPU-p0"], "excl": "host", "est": {"vram": 30.0}},
+            {"kind": "queue", "project": "pa", "name": "eval_s1", "root": q_light["root"], "queue": q_light["jobs"],
+             "gpus": ["GPU-p1"], "excl": None, "est": None, "vram": 4.0},
+        ])
+        self.assertEqual(len(run1), 1)
+        self.assertEqual(len(run1[0]), 4)
+        self.assertAlmostEqual(run1[0][3], 0.1, places=4)
+
+        # 2) 缺 est 且缺顶层 vram、无 excl 但占卡：保持 3 元组交由 backlog_sched 按 def_cards 兜底，绝不误写 0.0 卡
+        run2 = run_with_peer_running([
+            {"kind": "queue", "project": "pa", "name": "eval_s1", "root": q_light["root"], "queue": q_light["jobs"],
+             "gpus": ["GPU-p1"], "excl": None, "est": None},
+        ])
+        self.assertEqual(len(run2), 1)
+        self.assertEqual(len(run2[0]), 3, run2)
+
     def test_plan_key_peer_contention_refresh_and_no_thrashing(self):
         # 修复 3（正负双向断言，旧代码必失败）：
         # 正向：同伴机竞争方跑完（即使第三人仍在跑使 contended_now 不变，且同伴另有无估时任务使 starve_act_key 仍为 None）、

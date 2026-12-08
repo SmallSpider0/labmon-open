@@ -41,23 +41,25 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
                 gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
 
 
-def uwin_stale_card_cap(uwin_samples, init_jobs, now):
-    """判定处于 ufull 吃满态的卡是否属于「前任重任务已退出的 uwin 滑窗残影」（#877）：
-    卡上无在跑非占位 GPU 任务，或 uwin 近 UTIL_WIN_S 存在早于当前在跑任务最早 t0 的前任样本
-    且开跑后样本不足 3 个或均值低于 UTIL_FULL_CLEAR 时，判定为滑窗残影（按 GPAR_TRANSIENT_S 解除）。"""
+def uwin_stale_card_cap(uwin_samples, init_jobs, now, recent_end=None):
+    """判定处于 ufull 吃满态的卡是否属于「前任重任务刚退出的 uwin 滑窗残影」（#877）：
+    卡上无在跑非占位 GPU 任务，或 uwin 近 UTIL_WIN_S 存在早于参考分界时刻 ref_t
+    （当前在跑任务最早 t0 与该卡近 UTIL_WIN_S 内本机已结束非占位 GPU 任务最近 t1 的较大者）的前任样本，
+    且 ref_t 之后样本不足 3 个或均值低于 UTIL_FULL_CLEAR 时，判定为滑窗残影（按 GPAR_TRANSIENT_S 解除）。"""
     if not init_jobs:
         return True
     t0s = [float(y["t0"]) for y in init_jobs if isinstance(y.get("t0"), (int, float)) and not isinstance(y.get("t0"), bool)]
-    if not t0s:
-        return False
-    min_t0 = min(t0s)
     cut = now - _C.UTIL_WIN_S
+    has_re = isinstance(recent_end, (int, float)) and not isinstance(recent_end, bool) and float(recent_end) > cut
+    if not t0s and not has_re:
+        return False
+    ref_t = max(min(t0s), float(recent_end)) if (t0s and has_re) else (float(recent_end) if has_re else min(t0s))
     before = False
     after = []
     for ts, val in uwin_samples or ():
         if ts < cut:
             continue
-        if ts < min_t0 - 1e-6:
+        if ts < ref_t - 1e-6:
             before = True
         else:
             after.append(float(val))
@@ -924,7 +926,14 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     ev += [row[2] for row in active_starve_ext if row[2] is not None and now < row[2] < now + horizon]
     st = []
     for L in sorted(lists, key=lambda L: (L["since"], L["key"])):
-        def_cards = next((float(x.get("cards") or 0.0) for x in L["jobs"] if not x.get("hold")), 1.0)
+        def_cards = next(
+            (float(x["cards"]) if isinstance(x.get("cards"), (int, float)) and not isinstance(x.get("cards"), bool) and x["cards"] > 0
+             else float(x["ngpu"])
+             for x in L["jobs"]
+             if not x.get("hold") and ((isinstance(x.get("cards"), (int, float)) and not isinstance(x.get("cards"), bool) and x["cards"] > 0)
+                                       or (isinstance(x.get("ngpu"), (int, float)) and not isinstance(x.get("ngpu"), bool) and x["ngpu"] > 0))),
+            0.0 if any(not x.get("hold") for x in L["jobs"]) else 1.0,
+        )
         run = []
         vuse0 = 0.0
         for x in L.get("run") or ():
@@ -1032,12 +1041,16 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 cands.append({"s": s, "i": i, "r": r, "d": d, "dk": dk, "project": L["project"], "name": r["name"],
                               "hold": r["hold"], "ngpu": r["ngpu"], "excl": r["excl"], "since": eff_since, "lkey": L["key"]})
         if cands:
+            ready_l = {c["lkey"] for c in cands}
             vmin = {}
             for s in st:
-                if s["vseen"] and any(i not in s["dead_i"] for i in s["left"]):
-                    p = s["L"]["project"]
-                    if p not in vmin or s["vuse"] < vmin[p]:
-                        vmin[p] = s["vuse"]
+                if not s["vseen"]:
+                    continue
+                if s["L"]["key"] not in ready_l and not any((x[2] is None or x[2] > t) and not _C.is_hold(x[1]) for x in s["run"]):
+                    continue
+                p = s["L"]["project"]
+                if p not in vmin or s["vuse"] < vmin[p]:
+                    vmin[p] = s["vuse"]
             for c in cands:
                 s = c["s"]
                 if not s["vseen"]:
@@ -1145,11 +1158,19 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                                    else (None if x_chk.get("dur") is None else t + x_chk["dur"] * 60))
                         h_snaps = [H[h].at(t, end_chk, x_chk) for h in c["s"]["hosts"]]
                         sh_why = _S.ram_starve_hold_why(x_chk, h_snaps, contended=True, live_peaks=live_ram)
-                    ll = act_load[c["lkey"]]
                     ckeys[(c["lkey"], c["i"])] = _S.admit_key(c, focus, pol, u, tot, t, act_owners, sv, act_cpu_owners,
-                                                              starve_hold=bool(sh_why),
-                                                              lane_load=(round(ll[0], 4), ll[1], round(c["s"]["vuse"], 4)))
-            best = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
+                                                              starve_hold=bool(sh_why))
+            w0 = min(avail, key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
+            win_proj = w0["project"]
+            win_tier = ckeys[(w0["lkey"], w0["i"])][0][:2]
+            if win_proj:
+                same_p = [c for c in avail if c["project"] == win_proj and ckeys[(c["lkey"], c["i"])][0][:2] == win_tier]
+                best = min(same_p, key=lambda c: (
+                    (round(act_load[c["lkey"]][0], 4), act_load[c["lkey"]][1], round(c["s"]["vuse"], 4)),
+                    ckeys[(c["lkey"], c["i"])][0][5], c["lkey"], c["i"],
+                ))
+            else:
+                best = w0
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
@@ -1541,11 +1562,28 @@ class ForecastMixin:
         peer_runs_key = _S.peer_runs_plan_key(peer_runs)
         hist_share_key = (self.hacc.sig() if getattr(self, "hacc", None) is not None else (),
                           self.hcacc.sig() if getattr(self, "hcacc", None) is not None else ())
+        recent_gpu_ends = {}
+        if not (shut and throttled) and self.ufull:
+            cut_u = now - _C.UTIL_WIN_S
+            is_sorted = isinstance(self.hist, _C.HistRows) and len(self.hist) == len(self.hist.ts)
+            for h in reversed(self.hist):
+                t1_h = h.get("t1")
+                if not isinstance(t1_h, (int, float)) or isinstance(t1_h, bool):
+                    continue
+                if t1_h <= cut_u:
+                    if is_sorted:
+                        break
+                    continue
+                if h.get("shared_hist") or h.get("host") not in (None, self.host) or _C.is_hold(h.get("name") or ""):
+                    continue
+                for u in h.get("gpus") or ():
+                    if u in self.ufull and t1_h > recent_gpu_ends.get(u, 0.0):
+                        recent_gpu_ends[u] = float(t1_h)
         stale_cap_cards = (frozenset(
             u for u in self.ufull
             if uwin_stale_card_cap(self.uwin.get(u),
                                    [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
-                                   now)
+                                   now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
         key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, stale_cap_cards,
@@ -1613,14 +1651,23 @@ class ForecastMixin:
                     ec = None
                     if c[3] in self.peer_st:
                         pst = self.peer_st[c[3]]
-                        pj = next((j for j in pst.get("running") or () if isinstance(j, dict) and j.get("name") == c[0] and j.get("project") == q["project"]), None)
+                        pj = next((j for j in pst.get("running") or ()
+                                   if isinstance(j, dict) and j.get("kind", "queue") == "queue"
+                                   and j.get("name") == c[0] and j.get("project") == q["project"]
+                                   and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
                         if pj is not None:
                             if _C.is_hold(c[0]):
                                 ec = 0.0
                             else:
                                 pgs = (pst.get("info") or {}).get("gpus") or ()
                                 card_gb = min((g.get("total") or 0) for g in pgs) / 1024 if pgs else None
-                                ec = _S.card_share(len(pj.get("gpus") or ()), (pj.get("est") or {}).get("vram") or 0.0, pj.get("excl"), card_gb, len(pgs))
+                                ng_p = len(pj.get("gpus") or ())
+                                vram_p = (pj.get("est") or {}).get("vram")
+                                if vram_p is None:
+                                    vram_p = pj.get("vram")
+                                has_vram = isinstance(vram_p, (int, float)) and not isinstance(vram_p, bool)
+                                if has_vram or pj.get("excl") or ng_p == 0:
+                                    ec = _S.card_share(ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"), card_gb, len(pgs))
                     ext.append((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec))
                 fch = fchs.get(backlog_group(q["shared"], q["project"]))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
