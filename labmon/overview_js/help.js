@@ -324,7 +324,7 @@ const HELP_TIPS = {
     def: "上半区勾本项目允许用哪些主机或算力池（硬约束），下半区只读查看已登记的清单与车道。",
     pts: [
       "改完可用算力范围立即同步到 labmon host list 与提交校验；借用机按 borrow_for 自动关联，归还后自动消失。",
-      "增删任务行、重跑或级联清理失败行（labmon queue rm --cascade-after [--dry-run]，自动清 .failed/.verify/.rc 保留 .done）或调并发请在实验会话用 labmon queue 命令；并发度只认清单头 # labmon: par=N（不读 .env 的 PAR），推荐用 queue new --par、worker add --par 或 queue par 写入。",
+      "增删任务行、重跑或级联清理失败行（labmon queue rm --cascade-after [--dry-run]，自动清 .failed/.verify/.rc 保留 .done）或调并发请在实验会话用 labmon queue 命令；并发度只认清单头 # labmon: par=N（不读 .env 的 PAR），推荐用 queue new --par、worker add --par 或 queue par 写入；项目恢复或摘除旧清单后，queue new --env-from 可直接受控回退复用同项目目录围栏内的磁盘 .env 并自动隔离状态与日志目录。",
     ],
     sec: "overview",
   },

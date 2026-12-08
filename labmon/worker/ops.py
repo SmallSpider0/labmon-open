@@ -825,9 +825,39 @@ def op_queue_par(cfg, **_ctx):
 
 def op_queue_read_env(cfg, **_ctx):
     root, jobs = cfg["root"], cfg["jobs"]
+    strict_env = bool(cfg.get("strict_env"))
+    data_root = cfg.get("data_root")
+    user_root_prefix = cfg.get("user_root_prefix")
+    user_fence = cfg.get("user_fence")
+    user_fence_child = bool(cfg.get("user_fence_child"))
+    if strict_env or data_root or (isinstance(user_fence, str) and user_fence.strip()):
+        real_root = os.path.realpath(os.path.expanduser(root))
+        bad_root = _P.sensitive_root_reason(real_root)
+        if bad_root:
+            return _err(400, bad_root)
+        if isinstance(user_fence, str) and user_fence.strip():
+            if not _P.user_fence_inside(root, user_fence, require_child=user_fence_child):
+                rf = os.path.realpath(os.path.expanduser(user_fence.strip()))
+                return _err(403, "源清单目录真实路径越出你的受控用户目录 %s（请检查是否存在指向他人目录的符号链接）" % rf)
+        if data_root:
+            if not _P.standalone_root_inside(root, data_root, user_root_prefix=user_root_prefix, resolve=True):
+                dr_disp = os.path.expanduser(data_root).rstrip("/\\")
+                return _err(
+                    400,
+                    "独立主机源清单目录须位于 %s/projects/<项目>/（公共独立机普通用户在 %s/users/<账号>/projects/<项目>/）下"
+                    % (dr_disp, dr_disp),
+                )
+    if strict_env:
+        nj = _P.norm_path(str(jobs or "").strip())
+        if not nj.endswith(".txt") or nj == ".txt" or nj.endswith("/.txt"):
+            return _err(400, "未登记的源清单文件名必须以 .txt 结尾：%s" % jobs)
     env_rel = re.sub(r"\.txt$", ".env", jobs)
     ep = _safe_join(root, env_rel)
-    if not ep or not os.path.isfile(ep):
+    if not ep:
+        if strict_env:
+            return _err(403, "源 .env 文件路径越出目录边界：%s" % env_rel)
+        return {"ok": True, "exists": False, "text": ""}
+    if not os.path.isfile(ep):
         return {"ok": True, "exists": False, "text": ""}
     try:
         with open(ep, "r", encoding="utf-8", errors="replace") as fh:

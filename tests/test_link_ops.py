@@ -227,7 +227,7 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertEqual(s_rt2, a_rt2)
         self.assertEqual(s_rt2["retried"], ["j_fail"])
 
-        # 8. queue_read_env
+        # 8. queue_read_env（常规 + strict_env/围栏/符号链接越界两端严格等价，#887）
         s_env, a_env = self._run_both(
             ssh_lk, ag, "queue_read_env",
             {"root": str(s_root), "jobs": "q.txt"},
@@ -236,6 +236,70 @@ class SshAgentOpsParityTest(unittest.TestCase):
         self.assertTrue(s_env["exists"] and a_env["exists"])
         self.assertIn("EXTRA=ok", s_env["text"])
         self.assertIn("EXTRA=ok", a_env["text"])
+
+        s_env_strict, a_env_strict = self._run_both(
+            ssh_lk, ag, "queue_read_env",
+            {"root": str(s_root), "jobs": "q.txt", "strict_env": True, "data_root": str(s_dr), "user_fence": str(s_dr / "projects"), "user_fence_child": True},
+            {"root": str(a_root), "jobs": "q.txt", "strict_env": True, "data_root": str(a_dr), "user_fence": str(a_dr / "projects"), "user_fence_child": True},
+        )
+        self.assertTrue(s_env_strict["exists"] and a_env_strict["exists"])
+        self.assertEqual(s_env_strict["text"].splitlines()[-1], a_env_strict["text"].splitlines()[-1])
+
+        # strict_env 拦截非 .txt、符号链接逃逸 user_fence / data_root、.env 符号链接逃逸 root 与敏感目录（两端状态码严格一致）
+        for side_dir, side_dr, side_root in ((self.tmp / "ssh", s_dr, s_root), (self.tmp / "agent", a_dr, a_root)):
+            outside = side_dir / "outside_secret"
+            outside.mkdir(parents=True, exist_ok=True)
+            (outside / "leak.env").write_text("SECRET=1\n", encoding="utf-8")
+            (side_root / "secret.key").write_text("PRIVATE\n", encoding="utf-8")
+            sym_root = side_dr / "projects" / "sym_escape"
+            if not sym_root.exists():
+                sym_root.symlink_to(outside)
+            sym_env = side_root / "escape.env"
+            if not sym_env.exists():
+                sym_env.symlink_to(outside / "leak.env")
+
+        def _err_pair(s_spec: dict, a_spec: dict) -> tuple[int, int]:
+            with self.assertRaises(LK.LinkError) as s_cm:
+                ssh_lk.op("queue_read_env", s_spec, ssh_fn=_local_ssh_exec)
+            a_res = ag.execute_op("queue_read_env", a_spec)
+            self.assertFalse(a_res["ok"])
+            return s_cm.exception.code, int(a_res["data"]["code"])
+
+        self.assertEqual(
+            _err_pair(
+                {"root": str(s_root), "jobs": "secret.key", "strict_env": True},
+                {"root": str(a_root), "jobs": "secret.key", "strict_env": True},
+            ),
+            (400, 400),
+        )
+        self.assertEqual(
+            _err_pair(
+                {"root": str(s_dr / "projects" / "sym_escape"), "jobs": "leak.txt", "strict_env": True, "user_fence": str(s_dr / "projects"), "user_fence_child": True},
+                {"root": str(a_dr / "projects" / "sym_escape"), "jobs": "leak.txt", "strict_env": True, "user_fence": str(a_dr / "projects"), "user_fence_child": True},
+            ),
+            (403, 403),
+        )
+        self.assertEqual(
+            _err_pair(
+                {"root": str(s_dr / "projects" / "sym_escape"), "jobs": "leak.txt", "strict_env": True, "data_root": str(s_dr)},
+                {"root": str(a_dr / "projects" / "sym_escape"), "jobs": "leak.txt", "strict_env": True, "data_root": str(a_dr)},
+            ),
+            (400, 400),
+        )
+        self.assertEqual(
+            _err_pair(
+                {"root": str(s_root), "jobs": "escape.txt", "strict_env": True},
+                {"root": str(a_root), "jobs": "escape.txt", "strict_env": True},
+            ),
+            (403, 403),
+        )
+        self.assertEqual(
+            _err_pair(
+                {"root": "/etc", "jobs": "q.txt", "strict_env": True},
+                {"root": "/etc", "jobs": "q.txt", "strict_env": True},
+            ),
+            (400, 400),
+        )
 
         # 9. queue_new（外部源码仓原地建清单 + 外置运行目录展开）
         s_repo = self.tmp / "ssh" / "ext_repo"
@@ -724,6 +788,36 @@ class SingleImplementationGuardTest(unittest.TestCase):
              mock.patch.object(AG, "dispatch", return_value={"ok": True, "data": {"ok": True, "dry_run": True, "removed": ["a"]}}) as m_disp:
             res = lk.op("queue_rm", {"root": "/r", "jobs": "q.txt", "names": ["a"], "dry_run": True})
             self.assertTrue(res["dry_run"])
+            m_disp.assert_called_once()
+
+    def test_agent_link_refuses_stale_bundle_for_strict_queue_read_env(self):
+        """回归 #887：旧版 Agent 未同步当前 worker_bundle 时，携带围栏参数的 queue_read_env 派发前即拒绝 409，防旧端忽略围栏。"""
+        from labmon import agent as AG
+        lk = LK.link_for({"id": "ag-old", "transport": "agent", "worker_home": "/tmp/wh"})
+        with mock.patch.object(AG, "_bundle_sha", return_value="sha_new"), \
+             mock.patch.object(AG, "_load_state", return_value={"meta": {"worker_sha": "sha_old"}}), \
+             mock.patch.object(AG, "dispatch") as m_disp:
+            for extra in ({"strict_env": True}, {"user_fence": "/work/users/amy"}, {"data_root": "/work"}):
+                with self.subTest(extra=extra):
+                    with self.assertRaises(LK.LinkError) as cm:
+                        lk.op("queue_read_env", dict({"root": "/r", "jobs": "q.txt"}, **extra))
+                    self.assertEqual(cm.exception.code, 409)
+                    self.assertIn("尚未同步", cm.exception.msg)
+            m_disp.assert_not_called()
+
+        # 已登记常规读盘（不带新围栏参数）仍兼容旧版 Agent；同步新版后带围栏参数正常放行
+        with mock.patch.object(AG, "_bundle_sha", return_value="sha_new"), \
+             mock.patch.object(AG, "_load_state", return_value={"meta": {"worker_sha": "sha_old"}}), \
+             mock.patch.object(AG, "dispatch", return_value={"ok": True, "data": {"ok": True, "exists": True, "text": "PY=p\n"}}) as m_disp:
+            res = lk.op("queue_read_env", {"root": "/r", "jobs": "q.txt"})
+            self.assertTrue(res["exists"])
+            m_disp.assert_called_once()
+
+        with mock.patch.object(AG, "_bundle_sha", return_value="sha_new"), \
+             mock.patch.object(AG, "_load_state", return_value={"meta": {"worker_sha": "sha_new"}}), \
+             mock.patch.object(AG, "dispatch", return_value={"ok": True, "data": {"ok": True, "exists": True, "text": "PY=p\n"}}) as m_disp:
+            res = lk.op("queue_read_env", {"root": "/r", "jobs": "q.txt", "strict_env": True, "user_fence": "/work/users/amy"})
+            self.assertTrue(res["exists"])
             m_disp.assert_called_once()
 
     def test_worker_start_rechecks_removed_job_under_list_lock(self):

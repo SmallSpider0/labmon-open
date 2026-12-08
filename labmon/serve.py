@@ -2895,7 +2895,7 @@ class Handler(BaseHTTPRequestHandler):
                     who, s("project").strip(), s("host").strip(), s("jobs").strip(),
                     root=s("root").strip() or None,
                     par=1 if raw_par is None else raw_par,
-                    env_from=s("env_from").strip() or None,
+                    env_from=(s("env_from") if s("env_from").strip() else None),
                     stop=s("stop").strip() or None,
                     snap=snapshot(),
                 )

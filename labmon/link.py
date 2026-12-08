@@ -383,6 +383,12 @@ class AgentLink(Link):
                 why = AG.require_current_bundle(hid, feat)
                 if why:
                     raise LinkError(409, why)
+        elif name == "queue_read_env":
+            spec = payload or {}
+            if spec.get("strict_env") or spec.get("user_fence") or spec.get("data_root"):
+                why = AG.require_current_bundle(hid, "未登记源清单的 .env 围栏校验")
+                if why:
+                    raise LinkError(409, why)
         eff_timeout = float(timeout) if timeout is not None else (
             AG.START_TIMEOUT_S if name == "worker_start" else AG.CMD_TIMEOUT_S
         )
