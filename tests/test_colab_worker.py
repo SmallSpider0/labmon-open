@@ -126,8 +126,9 @@ class TestZipappBundle(unittest.TestCase):
         t0 = time.monotonic()
         raw = W.worker_zipapp_bytes()
         dt = time.monotonic() - t0
-        # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py，压缩后 < 450 KiB，单次打包 < 2 秒
-        self.assertLess(len(raw), 450 * 1024, f"zipapp 过大：{len(raw)} 字节")
+        # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py + ka.sh（ZIP_DEFLATED level=9），
+        # main 基线约 443.1 KiB（453.7 KB），叠加 #889 PR1 逐卡保活约 +5.4 KiB（实测 448.4 KiB），防膨胀上限设为 512 KiB（0.5 MiB），单次打包 < 2 秒
+        self.assertLess(len(raw), 512 * 1024, f"zipapp 过大：{len(raw)} 字节")
         self.assertLess(dt, 2.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
         t1 = time.monotonic()

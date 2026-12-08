@@ -136,9 +136,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.prows = [r for r in _C.load_jsonl(self.p.press) if (r.get("t") or 0) >= _C.time.time() - _C.PRESS_KEEP_S]   # 本机近 14 天的压力历史（io_base）
         self.ka_stop_by, self._ka_stop_t, self.ka_hits, self.fight = {}, 0.0, [], None   # 要卡的这段里逐卡停着的保活 {gpu_idx: 停时刻}、上次停时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124/#889）
         self.ka_mine_by = {}                  # worker 自己用 ka.sh start 拉起、此刻还在的逐卡保活：{gpu_idx: {g 进程组, born 组长出生时钟, t 启动时刻}}（ka_mark；状态的 keepalive.mine，#102/#889）
-        self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0 起始, n 次数, why 原因, said 记过事件}}，停下了或保活没了清掉（ka_note；load_prev 找回，#102/#889）
-        self._ka_tried_fail = set()           # 本轮 gpu_state / launch 已试停且失败的卡，避免同轮重复阻塞停保活（#889）
-        self.ka_idle_by, self.ka_why_by = {}, {}   # 逐卡空闲轮数与不拉起原因（#889）
+        self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0, n, why, said}}（#102/#889）
+        self._ka_tried_fail = set()           # 本轮已试停失败的卡（#889）
+        self._tick_ka_buf = None              # 本轮放行期 (gpus, apps) 缓冲，保持 launch(r, gpus) 两参兼容
+        self.ka_idle_by, self.ka_why_by = {}, {}
         # 成组（gang=，#180）：
         self.gang_local = {}                  # 本机清单里还会跑的成员 {(项目, 任务): {key, gang, n, root, queue}}（list_state，含在跑的）
         self.gctx, self.gsim = {}, {}         # 本机有成员的组此刻怎样（gang_sync 每轮建）与给 place、推演的那份 {(项目, 组名): {at, local}}
@@ -517,9 +518,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
 
     # ---- 任务 ----
     def launch(self, r, gpus, gpus_buf=None, apps_buf=None):
-        """放行：gpus 是快照里选中的卡（place 给的）。多卡机放行前先精准停掉即将占用卡的 GPU 保活（ka_stop_for_launch，不扰动其余闲卡，#889）；
-        从排到队首（单元：申请）到放行等了多久（分钟）记进运行中任务与用量记录，看板的调度卡算各项目平均等多久；占位任务不算。"""
+        """放行：gpus 是快照里选中的卡（place 给的）。多卡放行前先精准停目标卡保活（ka_stop_for_launch，#889）；
+        保持 launch(r, gpus) 两参调用兼容：未显式传缓冲时自动取 tick() 的 _tick_ka_buf。"""
         if r.get("ngpu", 1) > 0 or r.get("excl"):
+            if gpus_buf is None and apps_buf is None and getattr(self, "_tick_ka_buf", None):
+                gpus_buf, apps_buf = self._tick_ka_buf
             ka_err = self.ka_stop_for_launch(gpus, excl=r.get("excl"), gpus_buf=gpus_buf, apps_buf=apps_buf)
             if ka_err is not None:
                 return ka_err
@@ -2039,27 +2042,31 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             S = self.snapshot(limits, gpus, apps, reclaim_ka=True)
             if _S.job_ngpu(r) == 0:
                 S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], now, lambda q, sp: self._gpu_probe_spec(q, sp, now))
-            return self.place(r, S, launch=lambda r2, cs: self.launch(r2, cs, gpus_buf=gpus, apps_buf=apps))
+            return self.place(r, S)
 
-        admit_out = _S.admit(admit_reqs, focus, pol, use, now,
-                             place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
-                             before=lambda r, rest: rest_box.__setitem__(0, rest),
-                             cuse=cuse, contended=contended)
-        pool_holds = []
-        seen_ph = set()
-        for r, why, pos in admit_out:
-            waiting.append(dict(r, why=why, pos=pos))
-            if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
-                u = self.shadow(r, now, pol, focus, limits)
-                pos["until"] = u and round(u)
-            if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
-                pk_pair = _P.pool_hold_key(r["q"], r["name"])
-                if pk_pair and (pk_pair[0], pk_pair[1]) not in seen_ph:
-                    seen_ph.add((pk_pair[0], pk_pair[1]))
-                    pool_holds.append(pk_pair)
-        self.pool_holds = sorted(pool_holds)
-        self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
-        self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+        self._tick_ka_buf = (gpus, apps)
+        try:
+            admit_out = _S.admit(admit_reqs, focus, pol, use, now,
+                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
+                                 before=lambda r, rest: rest_box.__setitem__(0, rest),
+                                 cuse=cuse, contended=contended)
+            pool_holds = []
+            seen_ph = set()
+            for r, why, pos in admit_out:
+                waiting.append(dict(r, why=why, pos=pos))
+                if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
+                    u = self.shadow(r, now, pol, focus, limits)
+                    pos["until"] = u and round(u)
+                if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
+                    pk_pair = _P.pool_hold_key(r["q"], r["name"])
+                    if pk_pair and (pk_pair[0], pk_pair[1]) not in seen_ph:
+                        seen_ph.add((pk_pair[0], pk_pair[1]))
+                        pool_holds.append(pk_pair)
+            self.pool_holds = sorted(pool_holds)
+            self.gang_recheck(limits, gpus, apps, now)   # 成组：放掉这一轮没重新留的；这一轮回填的可能用了留着的资源，留着的成员按放行后的快照再看一遍
+            self.gang_commit(reqs, waiting, now)      # 成组：本机成员都留好、别的主机的都此刻就能，一起放行
+        finally:
+            self._tick_ka_buf = None
         lap("准入")
         self.forecast(queues, reqs, limits, now, pol)
         lap("推演")
@@ -2391,12 +2398,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return f, dict(self.usage_rec(j, rc, None, False), t0=round(t0), t1=round(t1), min=0, sus=0, cards=0, proxy=self.host)
 
     def gpu_state(self, reqs, now=None):
-        """放行前的 GPU 现状：按物理卡集合决定停保活（单卡与多卡统一口径，#889），再查各卡空闲（有要卡的请求时）与此刻的 GPU 进程（有独占请求时）；
-        清掉不再等的独占留卡与成组留的资源。
-        - 在跑任务占用的卡、独占留卡（excl_hold）与成组留卡（gang_hold）锁定的卡、整机独占（excl=='host'）全卡、单卡机活跃请求与多卡机已锁定必用卡范围的活跃请求预先停保活；
-        - 多卡机未限卡或可选范围大于 ngpu 的请求不预先撤全机保活，由 place 选卡后在 launch 前精准停目标卡保活（ka_stop_for_launch），避免其余闲卡闪断；
-        - 被临时指令挡住的、依赖没满足的、stall 与 no_hold 请求以及未临近的成组成员不触发停保活。
-        返回 (各卡空闲, GPU 进程)。"""
+        """放行前按物理卡集合停保活（#889），再查各卡空闲与 GPU 进程，并清理过期独占/成组留卡。
+        在跑占卡、已锁卡、整机独占、单卡机活跃请求与多卡机已锁必用卡范围及历史 ka_fails 卡预先停保活；
+        多卡未限卡请求延至 launch 前由 ka_stop_for_launch 精准停选中卡。返回 (各卡空闲, GPU 进程)。"""
         now = _C.time.time() if now is None else now
         self._ka_tried_fail = set()
         all_cards = self.ka_cards()
