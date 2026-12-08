@@ -2524,6 +2524,23 @@ class ContendedRamStarveHoldTest(UnitBase):
         S_ram_ok = self._snap(room=64.0, margin=8.0, limit=64.0, anon=10.0, jobs=[])
         self.assertIsNone(self.m.ram_starve_hold_why(r_nf, [S_nofit, S_ram_blk, S_ram_ok], contended=True))
 
+        # 切面 B 回归：在跑手写任务因 oom_kill > oom0 永久禁缩时，不计入 ram_held 假性余量，
+        # 等待中的 18 GiB 5 小时请求正常触发 4h 防饿死排在前面，不被误标 starve_hold
+        j_oom_lock = {"key": "r_oom", "name": "bg_oom", "project": "pc", "ram": 24.0, "ram_src": "提示值",
+                      "ram_shrunk": None, "ram_no_shrink": True, "hold": False, "use": {"ram": 2.0, "ram_peak": 2.0}}
+        S_oom_lock = self._snap(room=48.0, margin=8.0, limit=48.0, anon=4.0, jobs=[j_oom_lock])
+        r_wait18 = self._req("qw18", "pb", "legit_18g", 5 * 3600, ram=18.0, ram_src="提示值")
+        r_alice = self._req("qa18", "pa", "a_s1", 60, ram=4.0, ram_src="提示值")
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+        order_oom = []
+        out_oom = self.m.admit([r_wait18, r_alice], set(), pol, {"pa": 1.0, "pb": 12.0}, self.NOW,
+                               lambda r: (order_oom.append(r["key"]), ("内存不够", True))[1],
+                               cuse={"pa": 1.0, "pb": 12.0}, contended=True, active_runs=(), ram_snap=S_oom_lock)
+        self.assertEqual(order_oom[0], "qw18")
+        pos_w18 = dict((r["key"], pos) for r, _, pos in out_oom)["qw18"]
+        self.assertEqual(pos_w18.get("starve"), 240)
+        self.assertNotIn("starve_hold", pos_w18)
+
     def test_worst_scale_admit_perf_and_lazy_ram_snap(self):
         """J=32 在跑、R=64 排队、M=10 用户最坏规模回归：常规轮次零多余 ram_snap 调用且单轮耗时充裕。"""
         pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {f"p{i}": f"u{i}" for i in range(10)}, "pw": {}}

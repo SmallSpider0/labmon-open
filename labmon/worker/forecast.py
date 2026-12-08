@@ -163,7 +163,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     sruns = list(starve_runs or ())
     pwait = set(peer_wait or ())
     S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
-    sim_live_ram = dict(live_ram) if live_ram is not None else _S.live_ram_peaks(S["jobs"], now=now)
+    sim_live_ram = (dict(live_ram) if live_ram is not None
+                    else _S.live_ram_peaks(S["jobs"], now=now,
+                                           mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
+                                           skip_local=(S.get("ram_shrink_off") == "近期容器 OOM 冷却中")))
     dset = _sim_dead_deps(queues, ends, dead, dead_deps)
     out, freed, last, blocked, dead_blocked = [], [], {}, {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
@@ -461,6 +464,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None):
     owner, unacct, busy = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ())
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else ""))
+    mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
     jobs, kept_run, ram_hint = [], 0, {}
     for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
@@ -471,10 +475,10 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None):
         jobs.append([y.get("t0"), y.get("t1"), y["name"], [idx[u] for u in g], vr, y.get("ram") or 0.0, y.get("cpu") or 0.0,
                      _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0,
                      (wait or {}).get((y.get("project"), y["name"])) or []])
-        if not y.get("hold") and not y.get("ram_shrunk") and (y.get("ram") or 0.0) > 0.0:
+        if not y.get("ram_shrunk") and _S.ram_job_can_shrink(y, mem_s):
             rsrc = y.get("ram_src") if "ram_src" in y else (y.get("est") or {}).get("ram_src")
             u_j = y.get("use") or {}
-            if _S.is_hint_src(rsrc) and (u_j.get("ram_peak") is not None or u_j.get("ram") is not None):
+            if u_j.get("ram_peak") is not None or u_j.get("ram") is not None:
                 ram_hint[str(jidx)] = [rsrc, max(float(u_j.get("ram_peak") or 0.0), float(u_j.get("ram") or 0.0))]
         if nrun is None or pos_i < nrun:
             kept_run += 1
@@ -1373,9 +1377,11 @@ class ForecastMixin:
         # 等着的请求连同按历史估的时长、显存、内存、核数（#612）：清单行的随 durs_key 变，单元申请不在清单里，同类有新行时靠这几项当轮重推
         live_ram = self.live_ram_peaks(pol, now=now)
         ram_off = bool(self.ram_shrink_off_reason(now))
+        mem_now = self.info.get("mem")
         key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
                              tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
-               tuple(sorted((k, j["name"], round(self.acct(j, now=now)["ram"])) for k, j in self.running.items())),
+               tuple(sorted((k, j["name"], round(self.acct(j, now=now)["ram"]), bool(_S.ram_job_oom_locked(j, mem_now)))
+                            for k, j in self.running.items())),
                tuple(sorted((k, round(v * 2)) for k, v in live_ram.items())),
                ram_off,
                tuple(q["key"] for q in queues),

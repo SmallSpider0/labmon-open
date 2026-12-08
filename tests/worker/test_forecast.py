@@ -1255,6 +1255,37 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(by_fut["b1"], now)
         self.assertGreater(by_fut["a1"], now)
 
+        # 切面 B 回归：6h 冷却结束后 oom_kill > oom0 的永久禁缩任务不进 shared_room["ram_hint"]、room_key 随其变化，
+        # 且 backlog_sched 不会误判 ram_est 剥夺 Bob 4 小时防饿死提权；同伴机 OOM 冷却或 oom_kill > oom0 同样不进 live_ram_peaks
+        self.w.info["mem"] = {"limit": 48.0, "anon": 4.0, "oom_kill": 1, "failcnt": 1}
+        self.w.ram_oom_until = 0.0
+        j_run["oom0"] = 0
+        self.w.running = {j_run["key"]: j_run}
+        S_oom = self.m.sim_snapshot(self.w.snapshot({}, now=now), None)
+        S_oom["jobs"][0]["t1"] = now + 3600
+        sr_oom = self.m.shared_room(S_oom, S_oom["jobs"], now, nrun=1)
+        self.assertNotIn("ram_hint", sr_oom)
+        self.assertNotEqual(self.m.room_key(sr_oom), self.m.room_key(sr))
+        H_oom = self.m._RoomHost(json.loads(json.dumps(sr_oom)))
+        self.m.place(x_chk, H_oom.at(now), now)
+        self.assertEqual(H_oom.S["code"], "ram")
+        # 复核同伴机 live_ram_peaks 过滤：同伴机处于 OOM 冷却或任务 oom_kill > oom0 均跳过
+        peer_st = {
+            "h_cool": {
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {"ram_shrink_off": "近期容器 OOM 冷却中"},
+                "running": [{"project": "pb", "name": "v_s1", "tag": "tv", "t0": now - 2200, "hold": False, "oom0": 1,
+                             "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0}}],
+            },
+            "h_lock": {
+                "info": {"mem": {"limit": 48.0, "anon": 4.0, "oom_kill": 1}},
+                "room": {},
+                "running": [{"project": "pb", "name": "v_s2", "tag": "tv", "t0": now - 2200, "hold": False, "oom0": 0,
+                             "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0}}],
+            },
+        }
+        self.assertEqual(self.m.live_ram_peaks([], peer_st=peer_st, pol=pol, now=now), {})
+
 
 if __name__ == "__main__":
     unittest.main()

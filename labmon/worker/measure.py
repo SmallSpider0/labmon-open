@@ -1101,12 +1101,12 @@ class MeasureMixin:
         u["with_gpu"] = sorted(set(u.get("with_gpu", [])) | set(card))[:8]
         return on
 
-    def mem_events(self, m, t=None):
+    def mem_events(self, m, t=None, started=None):
         """内存闸门（收不回的内存到上限的 GATE；页缓存内核会先回收，不算）与撞上限事件（#262）：
         - 良性文件页缓存回收（大文件读写/mmap 触发）：无 oom_kill 且 anon / limit < GATE 时抑制 failcnt 刷屏；
         - 真实内存高压（anon / limit >= GATE）：首次（或距上次记事件已满 FAILCNT_WIN_S 且无积压）立即记，
           时间窗内继续递增则折叠累计，窗满记一条带累计增量与高压峰值的摘要；
-        - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟。
+        - 发生 oom_kill：立即记录（合并窗口内尚未输出的增量），不受时间窗延迟；跨重启恢复基线，容器重建计数归零平滑衔接（#873）。
         不改 oom_of 判定，也不改 status.json 里的原始 failcnt / oom_kill 字段。"""
         self.ram_shrink_hi = ram_shrink_gate_step(getattr(self, "ram_shrink_hi", False), m)
         if not m or not m.get("limit"):
@@ -1116,10 +1116,23 @@ class MeasureMixin:
         if on != self.gate:
             self.event("gate", "内存闸门%s：收不回的内存 %.1f / %.1f GiB" % ("关闭，停止放行" if on else "打开，恢复放行", m["anon"], m["limit"]))
             self.gate = on
-        fc, oom = m.get("failcnt"), m.get("oom_kill")
+        cur_st = started if started is not None else (self.info.get("started") if isinstance(getattr(self, "info", None), dict) else None)
+        if isinstance(cur_st, (int, float)) and not isinstance(cur_st, bool) and math.isfinite(cur_st) and cur_st > 0:
+            prev_st = getattr(self, "_prev_started", None)
+            if isinstance(prev_st, (int, float)) and cur_st - prev_st > 60.0:
+                # 容器重建/续租导致开机时刻明显变新：cgroup 计数已重新从 0 累计，归零基线以防旧计数掩盖新容器首拍前 OOM（#873）
+                self.failcnt_oom = 0
+            self._prev_started = float(cur_st)
+        raw_fc, raw_oom = m.get("failcnt"), m.get("oom_kill")
+        fc = float(raw_fc) if (isinstance(raw_fc, (int, float)) and not isinstance(raw_fc, bool) and math.isfinite(raw_fc) and raw_fc >= 0) else None
+        oom = int(raw_oom) if (isinstance(raw_oom, (int, float)) and not isinstance(raw_oom, bool) and math.isfinite(raw_oom) and raw_oom >= 0) else None
         fc_delta = int(fc - self.failcnt) if (fc is not None and self.failcnt is not None and fc > self.failcnt) else 0
         oom_delta = int(oom - self.failcnt_oom) if (oom is not None and self.failcnt_oom is not None and oom > self.failcnt_oom) else 0
-        self.failcnt, self.failcnt_oom = fc, oom
+        if fc is not None:
+            self.failcnt = fc
+        if oom is not None:
+            # 仅有效数值更新基线（容器重建无 started 时 oom < prev 平滑归新值）；单轮缺失或脏值保留原基线不抹零
+            self.failcnt_oom = oom
         if oom_delta > 0:
             self.ram_oom_until = max(getattr(self, "ram_oom_until", 0.0) or 0.0, now + _C.RAM_OOM_COOL_S)
             tot = self.failcnt_pend + fc_delta

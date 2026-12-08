@@ -50,9 +50,11 @@ def fit_snapshot(st):
         if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
             ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
+    mem_info = info.get("mem") if isinstance(info.get("mem"), dict) else {}
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
              "vram": {}, "ram": acct(j, "ram"), "cpu": acct(j, "cpu"), "excl": j.get("excl"), "tag": j.get("tag"), "hold": bool(j.get("hold")),
              "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": j.get("ram_shrunk"),
+             **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
     by = {j["name"]: j for j in jobs}
     gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None) for g in st.get("gpu_procs") or []   # 独占的判断（intruders）要看卡上有谁；
@@ -68,8 +70,8 @@ def fit_snapshot(st):
               "unacct_why": g.get("unacct_why") or "",
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
-    return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": (info.get("mem") or {}).get("limit"),
-            "mem_anon": (info.get("mem") or {}).get("anon"), "ram_shrink_off": room.get("ram_shrink_off"),
+    return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
+            "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"), "ram_shrink_off": room.get("ram_shrink_off"),
             "room": None if room.get("ram") is None else room["ram"] + sum(j["ram"] for j in jobs), "margin": room.get("margin") or 0,
             "cpu_cap": room.get("cpu_cap"), "cpu_room": None if room.get("cpu") is None else room["cpu"] + sum(j["cpu"] for j in jobs),
             "jobs": jobs, "ext": st.get("external") or [], "gp": gp, "cpu": room.get("other_cpu"), "tags": (st.get("limits") or {}).get("tags") or {},
@@ -245,7 +247,11 @@ class FitHost:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
-        live_ram = _S.live_ram_peaks(self.st.get("running") or (), w.peer_st, pol, now=t)
+        live_ram = _S.live_ram_peaks(
+            self.st.get("running") or (), w.peer_st, pol, now=t,
+            mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
+            skip_local=((self.st.get("room") or {}).get("ram_shrink_off") == "近期容器 OOM 冷却中"),
+        )
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),
                        cuse=cuse, contended=contended, active_runs=active_runs,
