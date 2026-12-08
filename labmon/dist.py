@@ -1069,7 +1069,8 @@ SKILL_HEADER_MAX = 512
 
 
 def encode_skill_header(changes: list[str] | None, *, limit: int = SKILL_HEADER_MAX) -> str:
-    """把 skill_changes 项压成 ASCII 安全、逗号分隔的相对文件名列表（#432）：去重保序，总长不超过 limit 字节。"""
+    """把 skill_changes 项压成 ASCII 安全、逗号分隔的相对文件名列表（#432、#888）：去重保序，总长不超过 limit 字节。
+    已删除文件带 '-' 前缀保留删除态（防止下游误将已删文件当待重读路径）；以 '-' 开头的非删除文件名首字节转义为 %2D 避免冲突。"""
     if not changes or limit <= 0:
         return ""
     seen: set[str] = set()
@@ -1078,11 +1079,15 @@ def encode_skill_header(changes: list[str] | None, *, limit: int = SKILL_HEADER_
     for item in changes:
         if not isinstance(item, str):
             continue
-        _, name = _parse_skill_change(item)
+        kind, name = _parse_skill_change(item)
         if not name or name in seen:
             continue
         seen.add(name)
         enc = quote(name, safe="/._-")
+        if kind == "removed":
+            enc = f"-{enc}"
+        elif enc.startswith("-"):
+            enc = f"%2D{enc[1:]}"
         add_len = len(enc) + (1 if parts else 0)
         if total + add_len > limit:
             break
@@ -1092,14 +1097,22 @@ def encode_skill_header(changes: list[str] | None, *, limit: int = SKILL_HEADER_
 
 
 def decode_skill_header(raw: str | None) -> list[str]:
-    """解析服务端 X-Labmon-Skill-Changed 响应头，还原为相对文件名列表（#432）。"""
+    """解析服务端 X-Labmon-Skill-Changed 响应头，还原为与 skill_changes 同口径的条目列表（#432、#888）：
+    带 '-' 前缀的项还原为 '删了 <相对路径>'；其余按相对路径还原（向后兼容旧服务端无前缀响应头）。"""
     if not raw or not isinstance(raw, str):
         return []
     out: list[str] = []
-    for part in raw.split(","):
-        p = unquote(part.strip()).strip()
-        if p and p not in out:
-            out.append(p)
+    for raw_part in raw.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        removed = part.startswith("-")
+        name = unquote(part[1:] if removed else part).strip()
+        if not name:
+            continue
+        val = f"删了 {name}" if removed else name
+        if val not in out:
+            out.append(val)
     return out
 
 
@@ -1317,7 +1330,7 @@ def skill_diff_summary(old: Path | None, new: Path | None, *,
         add_len = len(item) + (1 if kept else 0)
         if used + add_len > max_chars:
             if not kept:
-                kept.append(item[: max(1, max_chars - 1)].rstrip() + "…" if len(item) > max_chars else item)
+                kept.append(_clip_summary_line(item, max_chars))
             break
         kept.append(item)
         used += add_len

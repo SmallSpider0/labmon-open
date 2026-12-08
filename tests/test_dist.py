@@ -964,8 +964,8 @@ raise SystemExit(main(["host", "list"]))
         ]
         encoded = dist.encode_skill_header(changes)
         encoded.encode("ascii")
-        self.assertEqual("SKILL.md,colab.md,old.md,docs/%E4%B8%AD%E6%96%87%2C%E5%90%8D.md", encoded)
-        self.assertEqual(["SKILL.md", "colab.md", "old.md", "docs/中文,名.md"], dist.decode_skill_header(encoded))
+        self.assertEqual("SKILL.md,colab.md,-old.md,docs/%E4%B8%AD%E6%96%87%2C%E5%90%8D.md", encoded)
+        self.assertEqual(["SKILL.md", "colab.md", "删了 old.md", "docs/中文,名.md"], dist.decode_skill_header(encoded))
         self.assertEqual([], dist.decode_skill_header(""))
         self.assertEqual([], dist.decode_skill_header(None))
 
@@ -975,6 +975,58 @@ raise SystemExit(main(["host", "list"]))
         self.assertLessEqual(len(capped), 64)
         self.assertTrue(capped.startswith("file_000.md,"))
         self.assertEqual(dist.decode_skill_header(capped)[0], "file_000.md")
+
+    def test_skill_header_preserves_deleted_state_end_to_end(self):
+        # #888 复审回归：X-Labmon-Skill-Changed 响应头编码/解码须保留删除状态，串联 stale_hint 绝不要求重读已删文件
+        from labmon import client
+
+        entry = self.root / "hdr-data/labmon/skills/lab-experiments"
+        with patch.object(dist, "version", return_value="a" * 40), \
+                patch.object(dist, "skill_entry", return_value=entry):
+            # 1) 仅删除文件：编码带 '-' 前缀，解码还原 '删了 ...'，stale_hint 回退 SKILL.md，绝不指向已删文件路径
+            enc_del = dist.encode_skill_header(["删了 retired.md"])
+            self.assertEqual("-retired.md", enc_del)
+            dec_del = dist.decode_skill_header(enc_del)
+            self.assertEqual(["删了 retired.md"], dec_del)
+            with patch.object(dist, "installed", return_value=True):
+                h_del = client.stale_hint("b" * 40, dec_del)
+            self.assertIn("删了 retired.md", h_del)
+            self.assertIn(f"重读 {entry / 'SKILL.md'}", h_del)
+            self.assertNotIn(str(entry / "retired.md"), h_del)
+            with patch.object(dist, "installed", return_value=False):
+                h_del_src = client.stale_hint("b" * 40, dec_del)
+            self.assertTrue(h_del_src.endswith("重读 SKILL.md"), h_del_src)
+
+            # 2) 删除 + 新增/修改混合：跳过已删文件，仅列出仍存在文件
+            enc_mix = dist.encode_skill_header(["SKILL.md「红线」", "删了 retired.md", "新增 alerts.md"])
+            self.assertEqual("SKILL.md,-retired.md,alerts.md", enc_mix)
+            dec_mix = dist.decode_skill_header(enc_mix)
+            with patch.object(dist, "installed", return_value=True):
+                h_mix = client.stale_hint("b" * 40, dec_mix)
+            self.assertIn(str(entry / "SKILL.md"), h_mix)
+            self.assertIn(str(entry / "alerts.md"), h_mix)
+            self.assertNotIn(str(entry / "retired.md"), h_mix)
+
+            # 3) 以 '-' 开头的普通文件首字节转义为 %2D，不与删除前缀冲突；删除 '-lead.md' 编码为 '--lead.md'
+            enc_lead = dist.encode_skill_header(["-lead.md「一节」"])
+            self.assertEqual("%2Dlead.md", enc_lead)
+            dec_lead = dist.decode_skill_header(enc_lead)
+            self.assertEqual(["-lead.md"], dec_lead)
+            with patch.object(dist, "installed", return_value=True):
+                h_lead = client.stale_hint("b" * 40, dec_lead)
+            self.assertIn(str(entry / "-lead.md"), h_lead)
+
+            enc_lead_del = dist.encode_skill_header(["删了 -lead.md"])
+            self.assertEqual("--lead.md", enc_lead_del)
+            self.assertEqual(["删了 -lead.md"], dist.decode_skill_header(enc_lead_del))
+
+            # 4) 旧服务端无前缀头向后兼容；孤立 '-' 与非法路径不泄漏
+            self.assertEqual(["SKILL.md", "colab.md"], dist.decode_skill_header("SKILL.md,colab.md"))
+            self.assertEqual(["SKILL.md"], dist.decode_skill_header("-,SKILL.md"))
+            with patch.object(dist, "installed", return_value=True):
+                h_bad = client.stale_hint("b" * 40, dist.decode_skill_header("-../escape.md"))
+            self.assertIn(f"重读 {entry / 'SKILL.md'}", h_bad)
+            self.assertNotIn("escape.md", h_bad.split("重读 ", 1)[1])
 
     def test_ca_cert_validation_and_root_install_scripts(self):
         """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
