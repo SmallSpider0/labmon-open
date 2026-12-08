@@ -522,18 +522,101 @@ def is_pid_alive(pid, *, treat_zombie_dead=False):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def is_pgrp_alive(pid, job=None, procs=None):
-    """检查任务进程组/Job 进程树是否仍有存活成员（跨平台唯一实现）。"""
+def _posix_scan_lite(proc_root=None):
+    """轻量读取 POSIX /proc/<pid>/stat 返回 {pid: {"ppid", "pgid", "sid"}}（跳过僵尸 Z/X，零外部命令，#889）。"""
+    proc_root = proc_root or os.environ.get("LABMON_PROC", "/proc")
+    out = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        p = int(name)
+        try:
+            with open(os.path.join(proc_root, name, "stat"), encoding="utf-8", errors="replace") as f:
+                s = f.read()
+        except OSError:
+            continue
+        r = s.rfind(")")
+        if r < 0:
+            continue
+        flds = s[r + 2:].split()
+        if len(flds) < 4 or flds[0] in ("Z", "X", "x"):
+            continue
+        try:
+            out[p] = {"ppid": int(flds[1]), "pgid": int(flds[2]), "sid": int(flds[3])}
+        except ValueError:
+            continue
+    return out
+
+
+def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
+    """收集 POSIX 任务仍存活的全部进程树/同 pgid/同 sid 成员（严格排除 worker 自身子树与保活进程组，#889）。"""
+    pmap = procs if procs else _posix_scan_lite()
+    if not pmap:
+        return []
+    wpid = os.getpid()
+    wp = pmap.get(wpid) or {}
+    w_pgid = wp.get("pgid") if wp.get("pgid") is not None else (os.getpgrp() if hasattr(os, "getpgrp") else None)
+    w_sid = wp.get("sid") if wp.get("sid") is not None else (os.getsid(0) if hasattr(os, "getsid") else None)
+    skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+    skip_pids = {wpid} | {p for p, info in pmap.items() if info.get("pgid") in skip_pg}
+    # 仅在排除目标 pid 的前提下屏蔽 worker 自身其他子进程（防止测试中目标为当前进程子进程时被误排除）
+    worker_excl = set(_P.proc_tree(pmap, [wpid], exclude=[pid])) if wpid in pmap else {wpid}
+    skip_pids |= (worker_excl - {pid})
+    roots = [pid] if pid in pmap else []
+    pgids = []
+    if is_slot:
+        info = pmap.get(pid)
+        if info and info.get("pgid") == pid and pid != w_pgid and pid not in skip_pg:
+            pgids.append(pid)
+    else:
+        if pid != w_pgid and pid not in skip_pg:
+            pgids.append(pid)
+        if pid != w_sid:
+            for p, info in pmap.items():
+                if info.get("sid") == pid and p not in skip_pids and info.get("pgid") not in skip_pg:
+                    roots.append(p)
+    if not roots and not pgids:
+        return []
+    members = _P.proc_tree(pmap, roots, pgids=pgids, exclude=skip_pids)
+    return [p for p in members if p > 1 and p != wpid and p not in skip_pids and (pmap.get(p) or {}).get("pgid") not in skip_pg]
+
+
+def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
+    """检查任务进程组/同 sid/PPID 进程树/Job 进程树是否仍有存活（非僵尸）成员（跨平台唯一实现，#889）。"""
     if not isinstance(pid, int) or pid <= 1:
         return False
     if not is_windows():
-        try:
-            os.killpg(pid, 0)
+        skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+        w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+        live_map = _posix_scan_lite()
+        if live_map:
+            members = _posix_job_members(pid, is_slot=is_slot, procs=live_map, skip_pgids=skip_pg)
+            return any(is_pid_alive(p, treat_zombie_dead=True) for p in members)
+        if procs:
+            members = _posix_job_members(pid, is_slot=is_slot, procs=procs, skip_pgids=skip_pg)
+            if any(is_pid_alive(p, treat_zombie_dead=True) for p in members):
+                return True
+        if is_pid_alive(pid, treat_zombie_dead=True):
             return True
-        except PermissionError:
+        if not is_slot and pid != w_pgid and pid not in skip_pg:
+            try:
+                os.killpg(pid, 0)
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+            if os.path.exists("/proc/%d/stat" % pid) and is_pid_zombie(pid):
+                real_map = _posix_scan_lite("/proc")
+                if real_map:
+                    members = _posix_job_members(pid, is_slot=False, procs=real_map, skip_pgids=skip_pg)
+                    return any(is_pid_alive(p, treat_zombie_dead=True) for p in members)
+                return False
             return True
-        except OSError:
-            return False
+        return False
     if job is not None and getattr(job, "handle", None):
         ps = job.pids()
         if ps is not None:
@@ -650,9 +733,10 @@ def _win_force_kill_tree(pid, *, job=None, procs=None):
         raise OSError("TerminateProcess 终止 PID %d 失败" % pid)
 
 
-def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
-    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现）：
-    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL)，单元任务发 os.kill；
+def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, skip_pgids=()):
+    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现，#889）：
+    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL) 并按同 sid / PPID 树补杀脱离 pgid 的孤儿后代；
+      单元任务同时清理主 PID 与其 PPID/独立进程组后代；严格排除 worker 自身子树与 skip_pgids（保活进程组）；
     - Windows：
       * force=False：先尝试经 AttachConsole/GenerateConsoleCtrlEvent 或 os.kill 发 CTRL_BREAK_EVENT；
         若目标无控制台或后台 worker 无法附加控制台导致发送失败，自动兜底经 WinJob.terminate(1) / 进程树 TerminateProcess
@@ -662,12 +746,49 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
         raise ValueError("非法的目标 PID：%r" % (pid,))
     if not is_windows():
         sig = signal.SIGKILL if force else signal.SIGTERM
+        skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+        if pid in skip_pg:
+            raise ValueError("拒绝向受保护进程组（PGID %d）发信号" % pid)
+        live_map = _posix_scan_lite()
+        members = _posix_job_members(pid, is_slot=is_slot, procs=live_map or procs, skip_pgids=skip_pg)
+        sent = False
+        last_err = None
         if not is_slot:
             if hasattr(os, "getpgrp") and pid == os.getpgrp():
                 raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
-            os.killpg(pid, sig)
+            try:
+                os.killpg(pid, sig)
+                sent = True
+            except ProcessLookupError as e:
+                last_err = e
+            for p in reversed(members):
+                try:
+                    os.kill(p, sig)
+                    sent = True
+                except ProcessLookupError:
+                    pass
+            if not sent:
+                raise (last_err or ProcessLookupError("目标进程组 %d 已不存在" % pid))
         else:
-            os.kill(pid, sig)
+            w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+            targets = list(dict.fromkeys([pid] + list(reversed(members))))
+            if pid != w_pgid and pid in members:
+                try:
+                    pmap = procs if procs else _posix_scan_lite()
+                    if (pmap.get(pid) or {}).get("pgid") == pid:
+                        os.killpg(pid, sig)
+                        sent = True
+                except OSError:
+                    pass
+            for p in targets:
+                try:
+                    os.kill(p, sig)
+                    sent = True
+                except ProcessLookupError as e:
+                    if p == pid and last_err is None:
+                        last_err = e
+            if not sent:
+                raise (last_err or ProcessLookupError("目标进程 %d 已不存在" % pid))
         return
     if not force:
         if _win_send_ctrl_break(pid):

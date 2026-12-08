@@ -1037,7 +1037,7 @@ class PressTest(UnitBase):
     def test_thread_vars_default_to_labmon_cpus(self):
         # #38：没设的 OMP/MKL/OPENBLAS 线程数缺省同 LABMON_CPUS；worker 自己环境里的、.env 里的、清单行前缀的都不盖；cpus=0 导出 1、线程数也是 1
         e = {"OMP_NUM_THREADS": "", "MKL_NUM_THREADS": "2"}
-        self.assertEqual(self.m.cpu_env(e, 3), {"LABMON_CPUS": "3", "OMP_NUM_THREADS": "3", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "3"})
+        self.assertEqual(self.m.cpu_env(e, 3), {"LABMON_CPUS": "3", "OMP_NUM_THREADS": "3", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "3", "NUMEXPR_NUM_THREADS": "3"})
         show = "echo $LABMON_CPUS $OMP_NUM_THREADS $MKL_NUM_THREADS $OPENBLAS_NUM_THREADS"
         q, = self.hosts.queues({"t": [f"a|{show} > a.out   # gpus=0 cpus=3",
                                       f"b|OMP_NUM_THREADS=8 bash -c '{show}' > b.out   # gpus=0 cpus=0"]}, "p")

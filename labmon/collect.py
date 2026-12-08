@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, consumes, is_hold, job_hints, job_key, list_path, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -1084,11 +1084,29 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
 HISTORY_MIN_GAP_S = 30
 
 
-def _hist_gpu_active(rec: dict, thresh: float, *, raw_util: bool = False) -> bool:
-    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542）。
-    raw_util=True（按时计费临时实例，无 ka.sh 保活）优先看瞬时 util，避免 10 分钟滑窗 m10 与收紧后的空转窗口叠加延迟止损（#726）。"""
+def _hist_gpu_active(rec: dict, thresh: float, *, raw_util: bool = False, idxs: list[int] | tuple[int, ...] | None = None) -> bool:
+    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542/#889）。
+    - idxs=None：检查整机任意卡；idxs 给定：仅检查该任务绑定卡下标集合（任 1 张卡 >= thresh 即活跃）；
+    - raw_util=True（按时计费临时实例，无 ka.sh 保活）优先看瞬时 util，避免 10 分钟滑窗 m10 与收紧后的空转窗口叠加延迟止损（#726）。"""
+    if not rec.get("ok"):
+        return False
     vals = (rec.get("util") or rec.get("busy")) if raw_util else (rec.get("busy") or rec.get("util"))
-    return bool(rec.get("ok")) and max([u or 0 for u in vals or [0]]) >= thresh
+    if not vals:
+        return False
+    if idxs is not None:
+        sub = [vals[i] for i in idxs if 0 <= i < len(vals)]
+        vals = sub if sub else [0]
+    return max([u or 0 for u in vals]) >= thresh
+
+
+def _hist_gpu_active_mask(rec: dict, thresh: float, *, raw_util: bool = False) -> tuple[bool, ...]:
+    """逐卡 GPU 活跃布尔掩码（_should_persist_hist 与 _compact_history_rows 保真用，#889）：多卡任一卡跨阈值翻转或活跃脉冲均保真。"""
+    if not rec.get("ok"):
+        return ()
+    vals = (rec.get("util") or rec.get("busy")) if raw_util else (rec.get("busy") or rec.get("util"))
+    if not vals:
+        return ()
+    return tuple((u or 0) >= thresh for u in vals)
 
 
 def _should_persist_hist(
@@ -1099,8 +1117,8 @@ def _should_persist_hist(
     gpu_idle_util: float | None = None,
     raw_util: bool = False,
 ) -> bool:
-    """判断本轮单机采样是否应追加落盘到 SQLite history 表（写入防抖，#542/#511）：
-    - hist 中无该主机记录、ok 状态翻转、或 GPU 活跃状态跨过 gpu_idle_util 阈值时立即落盘（避免吞掉中断空转判定的活跃脉冲）；
+    """判断本轮单机采样是否应追加落盘到 SQLite history 表（写入防抖，#542/#511/#889）：
+    - hist 中无该主机记录、ok 状态翻转、或任意单卡 GPU 活跃状态跨过 gpu_idle_util 阈值时立即落盘（避免吞掉多卡单任务活跃脉冲）；
     - 否则距该主机最后一条历史记录至少间隔 min(HISTORY_MIN_GAP_S, max(5, interval // 2)) 秒才落盘；
     - 跳过落盘时本轮内存 hist 仍照常保留 rec，不影响 _long_term、当前快照与下轮 cpu_ns 差分。"""
     hid = rec.get("host")
@@ -1109,7 +1127,7 @@ def _should_persist_hist(
         return True
     if bool(last.get("ok")) != bool(rec.get("ok")):
         return True
-    if gpu_idle_util is not None and _hist_gpu_active(rec, gpu_idle_util, raw_util=raw_util) != _hist_gpu_active(last, gpu_idle_util, raw_util=raw_util):
+    if gpu_idle_util is not None and _hist_gpu_active_mask(rec, gpu_idle_util, raw_util=raw_util) != _hist_gpu_active_mask(last, gpu_idle_util, raw_util=raw_util):
         return True
     min_gap = min(HISTORY_MIN_GAP_S, max(5, int(interval) // 2))
     try:
@@ -1127,11 +1145,10 @@ def _compact_history_rows(
     gpu_idle_util: float | None = None,
     raw_util_hosts: set[str] | frozenset[str] = frozenset(),
 ) -> list[dict]:
-    """按主机最小步长 step 保真压实历史采样行（#542/#511）：
+    """按主机最小步长 step 保真压实历史采样行（#542/#511/#889）：
     - 仅保留 t >= t - keep_s 的有效行；
     - 每台主机按 step 分桶保留同桶最新 1 条原始完整行（完整保留 cpu_ns/cpu_quota/ram/disk/busy/util/mem 等字段）；
-    - 若同桶内含越过 gpu_idle_util 阈值的活跃点，亦保留该桶最新 1 条活跃点，避免压没中断空转判定的活跃样本
-      （raw_util_hosts 中的按时计费临时实例按 raw_util=True 与 _host_alerts 同口径判定，#726）；
+    - 若同桶内任意单卡出现越过 gpu_idle_util 阈值的活跃点，按 (桶, 卡下标) 保留最新活跃点，避免多卡机上卡 0 忙把卡 1–3 的活跃脉冲压没；
     - 强制保留每台主机的 ok 状态翻转前后点与最新 2 条完整原始行。"""
     cutoff = t - keep_s
     by_host: dict = {}
@@ -1154,12 +1171,15 @@ def _compact_history_rows(
         use_raw = hid in raw_util_hosts
         keep_idx: set[int] = {n - 1, n - 2}
         bucket_last: dict[int, int] = {}
-        bucket_active_last: dict[int, int] = {}
+        bucket_active_last: dict[tuple[int, int], int] = {}
         for i, p in enumerate(pts):
             b = int(p["t"] // step_eff)
             bucket_last[b] = i
-            if gpu_idle_util is not None and _hist_gpu_active(p, gpu_idle_util, raw_util=use_raw):
-                bucket_active_last[b] = i
+            if gpu_idle_util is not None:
+                mask = _hist_gpu_active_mask(p, gpu_idle_util, raw_util=use_raw)
+                for ci, act in enumerate(mask):
+                    if act:
+                        bucket_active_last[(b, ci)] = i
             if i > 0 and bool(p.get("ok")) != bool(pts[i - 1].get("ok")):
                 keep_idx.add(i - 1)
                 keep_idx.add(i)
@@ -2147,51 +2167,125 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
                 recent and t - recent[0]["t"] >= win - 150
                 and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"]) for x in recent)
             )
-        idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
-        used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
-        since = _idle_stretch(hs, idle_gpu, used, win, t)
-        if idle_gpu:
-            # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
-            why = []
-            for ln in lanes:
-                if ln.get("unfinished") and not gpu_left[ln["id"]]:
-                    continue                      # 只剩不用卡的任务的车道与 GPU 空着无关，不列
-                j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"), None)
-                if ln.get("paused"):
-                    why.append(f"{ln['label']} 已暂停")
-                elif j is None:
-                    why.append((f"{ln['label']} 等待中：{ln['waiting']}" if ln.get("waiting") else f"{ln['label']} 没有运行中的任务")
-                               if ln.get("unfinished") else None)
-                elif j.get("suspended"):
-                    why.append(f"{j['id']} 被挂起")
-                elif j.get("hold"):
-                    why.append(f"{j['id']} 暂停中")
-                elif j.get("log_mtime"):
-                    why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
-            why = [w for w in why if w]
-            if postprocess_expired:
-                why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
-            if tight_idle:
-                res_s = _gpu_idle_res_summary(hd)
-                rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
-                head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
-                        f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                        + (f"，{res_s}" if res_s else "")
-                        + (f"（{'；'.join(why)}）" if why else ""))
-                page_why = f"，{'；'.join(why)}" if why else ""
-                page_res = f"，{res_s}" if res_s else ""
-                page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
-                            f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
-                agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
-                alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
-            else:
-                alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
-                                    f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
-                                    + (f"（{'；'.join(why)}）" if why else "")))
+        # 工作台快照里这台 worker 的状态（多卡按任务绑定卡集合判活、/dev/shm 提示与 CPU 限流共用，#889）
+        st = next((e.get("status") for e in glob_snap.get("hosts", []) if e.get("id") == hd["id"] and not e.get("error")), None)
+        hd_gpus = hd.get("gpus") or []
+        hd_busy = hd.get("busy") or []
+        proj_run_gpu: list[dict] = []
+        if not tight_idle and len(hd_gpus) > 1 and isinstance(st, dict):
+            proj_run_gpu = [
+                j for j in (st.get("running") or ())
+                if isinstance(j, dict) and j.get("project") == cfg["id"]
+                and not is_hold(j.get("name")) and (j.get("gpus") or ())
+            ]
+        # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
+        # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，1 卡机零回归，#889）
+        if proj_run_gpu:
+            idx2pos = {g.get("index"): pos for pos, g in enumerate(hd_gpus) if g.get("index") is not None}
+            u2pos: dict[str, int] = {}
+            u2idx: dict[str, int] = {}
+            for pos, g in enumerate(hd_gpus):
+                if g.get("uuid"):
+                    u2pos[g["uuid"]] = pos
+                    if g.get("index") is not None:
+                        u2idx[g["uuid"]] = int(g["index"])
+            for g in ((st.get("info") or {}).get("gpus") or ()):
+                if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None:
+                    gi = int(g["i"])
+                    u2idx.setdefault(g["uuid"], gi)
+                    if gi in idx2pos:
+                        u2pos.setdefault(g["uuid"], idx2pos[gi])
+            job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
+            live_jkeys: set[str] = set()
+            busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
+            for j in proj_run_gpu:
+                jname = str(j.get("name") or "")
+                jt0 = float(j["t0"]) if isinstance(j.get("t0"), (int, float)) and not isinstance(j.get("t0"), bool) else 0.0
+                jkey = f"{jname}:{round(jt0)}"
+                live_jkeys.add(jkey)
+                if j.get("suspended"):
+                    continue
+                jgpus = list(j.get("gpus") or ())
+                card_pos = sorted({u2pos[u] for u in jgpus if u in u2pos})
+                if not card_pos:
+                    card_pos = list(range(len(hd_gpus)))
+                bound_gpus = [hd_gpus[p] for p in card_pos if p < len(hd_gpus)]
+                if bound_gpus and (all(g.get("unacct_paused") for g in bound_gpus) or all(g.get("backend") == "mps" for g in bound_gpus)):
+                    continue
+                jst = job_states.setdefault(jkey, {})
+                job_now_active = any(
+                    ((((busy_by_i.get(hd_gpus[p].get("index")) if p < len(hd_gpus) else None)
+                       or (hd_busy[p] if p < len(hd_busy) else {})).get("now")) or 0) >= al_cfg["gpu_idle_util"]
+                    for p in card_pos
+                )
+                j_recent = [x for x in recent if not jt0 or x["t"] >= jt0 - 60]
+                run_long = (not jt0) or (t - jt0 >= win)
+                j_hist_ok = bool(
+                    run_long and j_recent and t - j_recent[0]["t"] >= win - 150
+                    and all(not _hist_gpu_active(x, al_cfg["gpu_idle_util"], idxs=card_pos) for x in j_recent)
+                )
+                job_idle = bool(not job_now_active and j_hist_ok)
+                job_used = bool(j_recent) and _hist_gpu_active(j_recent[-1], al_cfg["gpu_idle_util"], idxs=card_pos)
+                jsince = _idle_stretch(jst, job_idle, job_used, win, t)
+                if job_idle:
+                    c_idxs = sorted({u2idx[u] for u in jgpus if u in u2idx} or {hd_gpus[p].get("index", p) for p in card_pos if p < len(hd_gpus)})
+                    c_label = "GPU " + ",".join(str(i) for i in c_idxs)
+                    alerts.append(alert(
+                        f"gpu_idle:{hd['id']}:{jname}:{jsince}", "agent",
+                        f"{hd['label']} 任务 {jname}（{c_label}）：全部绑定卡 GPU 利用率（近 10 分钟平均，只有保活时按 0）"
+                        f"已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%，请检查是否死锁或卡住",
+                    ))
+            hs["gpu_idle_jobs"] = {k: v for k, v in job_states.items() if k in live_jkeys}
+            hs["gpu_idle"] = None
+        else:
+            hs.pop("gpu_idle_jobs", None)
+            idle_gpu = bool(unfinished and not in_prep_phase and hd.get("gpus") and not all_unacct and not all_mps and not now_active and work_long and idle_hist_ok)
+            used = bool(recent) and _hist_gpu_active(recent[-1], al_cfg["gpu_idle_util"], raw_util=tight_idle)
+            since = _idle_stretch(hs, idle_gpu, used, win, t)
+            if idle_gpu:
+                # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
+                why = []
+                for ln in lanes:
+                    if ln.get("unfinished") and not gpu_left[ln["id"]]:
+                        continue                      # 只剩不用卡的任务的车道与 GPU 空着无关，不列
+                    j = next((x for x in snap["jobs"] if x["lane"] == ln["id"] and x["status"] == "running"), None)
+                    if ln.get("paused"):
+                        why.append(f"{ln['label']} 已暂停")
+                    elif j is None:
+                        why.append((f"{ln['label']} 等待中：{ln['waiting']}" if ln.get("waiting") else f"{ln['label']} 没有运行中的任务")
+                                   if ln.get("unfinished") else None)
+                    elif j.get("suspended"):
+                        why.append(f"{j['id']} 被挂起")
+                    elif j.get("hold"):
+                        why.append(f"{j['id']} 暂停中")
+                    elif j.get("log_mtime"):
+                        why.append(f"{j['id']} 日志 {(t - j['log_mtime']) / 60:.0f} 分钟前更新")
+                why = [w for w in why if w]
+                if postprocess_expired:
+                    why.insert(0, f"收尾阶段（postprocess）已持续 {postprocess_elapsed_s / 60:.0f} 分钟，超过 {EP.POSTPROCESS_MAX_MIN} 分钟上限")
+                if tight_idle:
+                    res_s = _gpu_idle_res_summary(hd)
+                    rate_s = f"（{rate_desc}，门槛按 CU 速率收紧至 {eff_min:g} 分钟）" if rate_desc else f"（按时计费，门槛收紧至 {eff_min:g} 分钟）"
+                    head = (f"{hd['label']}{rate_s}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                            f"GPU 利用率已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                            + (f"，{res_s}" if res_s else "")
+                            + (f"（{'；'.join(why)}）" if why else ""))
+                    page_why = f"，{'；'.join(why)}" if why else ""
+                    page_res = f"，{res_s}" if res_s else ""
+                    page_msg = (f"{hd['label']} GPU 空转：已 {eff_min:g} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%{page_res}"
+                                f"（剩 {unfinished} 个任务{page_why}），不用就停实例免烧 CU")
+                    agent_msg = f"{head}。先检查任务是否卡住或未用到 GPU；无需继续就执行 labmon colab stop 停实例（或看板「停止实例」）止损"
+                    alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "both", agent_msg, page_msg))
+                else:
+                    alerts.append(alert(f"gpu_idle:{hd['id']}:{since}", "agent", f"{hd['label']}：还有 {unfinished} 个{'要用卡的' if any(ln.get('no_gpu') for ln in lanes) else ''}任务未完成，"
+                                        f"GPU 利用率（近 10 分钟平均，只有保活时按 0）已 {al_cfg['gpu_idle_min']} 分钟低于 {al_cfg['gpu_idle_util']:.0f}%"
+                                        + (f"（{'；'.join(why)}）" if why else "")))
         if hcaps.runner != "worker":
             continue
+        shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=proj_run_gpu) if isinstance(st, dict) else None
+        if shm_w:
+            alerts.append(alert(f"shm_small:{hd['id']}", "user", f"{hd['label']}：{shm_w}"))
         # CPU 被配额限流（#39）：worker 判的（Worker.throttle，门槛只在那边），持续满时本项目有超核的任务才报；key 带这一段的起点，同一段只叫醒一次
-        st = next((e.get("status") for e in glob_snap.get("hosts", []) if e["id"] == hd["id"]), None)   # 工作台快照里这台 worker 的状态
         th = (st or {}).get("throttle")
         over = [o for o in (th or {}).get("over") or [] if o.get("project") == cfg["id"]] if (th or {}).get("alert") else []
         if over:

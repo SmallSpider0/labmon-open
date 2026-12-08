@@ -821,11 +821,16 @@ class KeepaliveMixin:
                 pids_by_card.setdefault(u2i.get(uu) if uu else None, []).append(str(hp))
             ready = []
             for c in need_start:
+                uu_c = i2u.get(c)
                 apps_c = list(patched_apps) if patched_apps is not None else sorted(set(pids_by_card.get(c, []) + pids_by_card.get(None, [])))
-                ext_c = self._ka_unacct(i2u.get(c), single, unacct)
+                ext_c = self._ka_unacct(uu_c, single, unacct)
+                other_mb = (self.other.get("vram") or {}).get(uu_c, 0.0) if uu_c else 0.0
+                other_gp = [str(g["hpid"]) for g in self.gp if g.get("owner") == "other" and (single or not uu_c or g.get("uuid") == uu_c)]
                 why_c = ("别的队列登记在跑（%s）" % ", ".join(others) if others else
                          "还有进程在用 GPU（PID %s）" % ", ".join(apps_c) if apps_c else
                          "、".join(ext_c) if ext_c else
+                         "还有外部进程占用 GPU（PID %s）" % ", ".join(sorted(set(other_gp))) if other_gp else
+                         "卡上仍有外部显存占用（%.1f GiB）" % (other_mb / 1024.0) if other_mb >= _C.UNACCT_VRAM_MB else
                          "查不到 GPU 进程状态" if not procs_ok else None)
                 if why_c:
                     if self.ka_why_by.get(c) != why_c:

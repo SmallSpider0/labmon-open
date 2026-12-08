@@ -351,6 +351,11 @@ start_multi() {   # $1 ka 命令 $2 watch_s $3 by $4 可选 gpus_csv $5 cards �
       to_start+=("$idx")
     fi
   done
+  # 无 worker 托管的多卡组内机：未显式指定经长时观测确认的目标闲卡列表时，检测到任意业务进程即拒盲保（防模型并行加载期误向其余卡起保活，#889）
+  if [ -z "$req_csv" ] && [ "$busy_n" -gt 0 ]; then
+    echo "busy $busy_n"
+    return
+  fi
   if [ "${#to_start[@]}" -eq 0 ]; then
     if [ "${#already[@]}" -gt 0 ]; then
       local a_csv; a_csv=$(IFS=,; printf '%s' "${already[*]}")

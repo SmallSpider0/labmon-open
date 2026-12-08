@@ -277,12 +277,13 @@ worker 每 5 分钟看一次待跑任务（含正在跑的）`needs=` 声明的�
 同一次扫描给出各项目缓存与单格临时。结果写进状态的 `storage`（字段见 [schema.md「工作台的全局快照与接口」](schema.md#工作台的全局快照与接口)），
 其中 `wrote` 是 labmon 之外新写的大头：前 8 处，四级及以下归到前三级 `/a/b/c`，一、二级目录本层的文件记成 `<目录>/.`（组内服务器的探针同一规则，见 [fleet.md「本地盘」](fleet.md#本地盘)）。
 借来的主机上从借来时算起（guest 指令的时刻，同一次借用里取最早的那个），归还的确认据此列“借用期间我们写的”（归还只删 `/tmp/labmon`，这些留在对方那边）。
-容器私有的 `/dev/shm`（挂载来源是 `shm`）的已用记在 `info.rootfs.shm`，续租同样清掉；与宿主共用的 tmpfs不算。
+容器私有的 `/dev/shm`（挂载来源是 `shm`）的已用记在 `info.rootfs.shm`，续租同样清掉；与宿主共用的 tmpfs 不算。`info.rootfs.shm_total` 另采 `/dev/shm` 总容量（GiB，#889），当低于 `2 GiB` 且启动或运行多卡任务（`gpus >= 2`）时给出中文预警，提示调大 `--shm-size` 或设 `NCCL_SHM_DISABLE=1` 防 NCCL SHM `SIGBUS`。
 看板把这两样合成 `lw`（`fleet.local_writes`）：labmon 之外的加私有 `/dev/shm` 到 1 GiB（`LOCAL_ACK`），续租、关机、换人前要先勾确认（[fleet.md「本地盘」](fleet.md#本地盘)）。
 
 ### 独占
 
-行尾写 `exclusive=gpu`（独占所用的卡）或 `exclusive=host`（独占整台主机），用于开销评估、计时测量。
+行尾写 `exclusive=gpu`（独占所用的卡）、`exclusive=host`（独占整台主机）或 `exclusive=none`（显式放开拼卡）。多卡任务（`gpus >= 2`）未显式写 `exclusive=none` 时默认等效 `exclusive=gpu` 整卡独占保护（防止模型并行被单卡任务打碎与拼卡干扰，自动走 `excl_hold` 预约排空，且 `vram_release` 不对多卡误释放显存；单元申请 `slot` 同样支持 `--exclusive none`，#889）。
+- 运行中若主进程/外层 shell 退出后同 `pgid`/`sid`/PPID 树仍有残留子进程（如卡在通信里的 NCCL rank），`settle` 自动经 `begin_kill` / `poll_kills` 先 `SIGTERM` 宽限再 `SIGKILL` 清净才 `finish`（不误标为人工终止）；`pause --now`（`stop_job` `term`）与 `void_job` 同样复用 `begin_kill` / `poll_kills` 宽限升级 `SIGKILL`（严格避开 worker 自身与 GPU 保活进程组）。
 
 - 轮到它时先把卡（主机）留住，上面的任务跑完、腾空后才启动；留着期间预计在腾空前跑得完的任务照样放（回填，腾空时刻 `hold_until` 取上面任务预计结束的最晚一个，有一个时长不明的就不回填）。它运行期间那张卡（主机）也不放别的任务。
 - 只有真在排队、卡在等腾空的才留着卡：被临时指令（项目暂停、drain、截止）或依赖挡住了，或因为别的原因放不了（缺文件、放不下、截止前跑不完、tag 到上限、在拷本地依赖、内存闸门），留着的卡当轮放掉，别的项目照常用。
@@ -360,7 +361,7 @@ worker 每轮现读主机容量（各卡显存与利用率、cgroup 内存上限
 - **`LABMON_CPUS` 与纯 CPU 降优先级**：开跑时导出（单元申请放行时经 `.ok` 带给客户端；旧 worker 的 `.ok` 不带时客户端按 `--cpus` 取，没写按 1 核），是开跑时给这个任务的核数（开跑满 3 分钟后记账会按实测回收，导出的值不变）：估计（`estimate` 的 `cpus`，见[准入](#准入)；按实测收小了记账的仍是清单的 `cpus=`，`cpu_threads`）封顶到该任务在这台的上限（`cpu_give` / `cpu_limit`：GPU 任务取配额上限 `cpu_cap`，带 GPU 主机上的纯 CPU 任务扣掉 GPU 保底核数；历史是各主机一起看的，在 17 核的主机上量到的峰值到 7 核的主机上不能照给），至少 1（写了 `cpus=0` 的不记账，导出 1）。
   带 GPU 主机上启动非占位纯 CPU 任务（`ngpu == 0`）时，自动降低 OS 调度优先级（`cpu_only_nice`：`nice +10`，优先保障 GPU 主进程与 DataLoader 时间片；清单任务优先 `nice -n 10` 缺失回退 `os.setpriority`，单元申请在 `execvp` 前 `os.nice`，权限或命令受限时静默降级不崩启动）；无 GPU 主机不降优先级（#225）。
   容器里 `nproc` 报的是宿主机的核数（29 上 144，配额只有 17），项目拿 `LABMON_CPUS` 设线程数、DataLoader 进程数。
-  任务环境里没设（或为空）的 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`、`OPENBLAS_NUM_THREADS` 缺省设成 `LABMON_CPUS`（`cpu_env`，#38；清单任务与单元都一样，`cpus=0` 的是 1）：
+  任务环境里没设（或为空）的 `OMP_NUM_THREADS`、`MKL_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`NUMEXPR_NUM_THREADS` 缺省设成 `LABMON_CPUS`（`cpu_env`，#38/#889；清单任务与单元都一样，`cpus=0` 的是 1）：多卡任务（`ngpu >= 2`）另导出 `LABMON_NGPUS`，并将上述线程变量默认按 `max(1, n // ngpu)` 分摊（`LABMON_CPUS` 仍保持整任务核数），避免多 rank × 整任务核数触发容器 CFS 限流；同时为多卡任务预分配空闲本地高端口导出 `LABMON_MASTER_PORT`（不覆盖用户显式设置的 `LABMON_MASTER_PORT` / `MASTER_PORT`），避免同机并发多组 `torchrun` 撞 `29500`。
   不设时 BLAS、OpenMP 与 PyTorch 按 `nproc` 起线程，一个任务就能把配额用满、被限流。已设的不盖：worker 与单元申请方自己环境里的不动，
   清单的 `.env` 与清单行前缀（`OMP_NUM_THREADS=8 python …`、`export …;`）在补缺省之后才生效（`bash -c` 里先 source `.env` 再 eval 命令行），要更多线程的在这两处写一行。
   按 `LABMON_CPUS` 设并行数的任务（现在也包括没自己设线程数的 BLAS/OpenMP 任务），历史峰值只会照着给它的核数长（给 1 核就只开 1 个、量到的也是 1 核），所以第一次要写 `cpus=`；没写又没历史的按 1 核。
@@ -389,6 +390,8 @@ worker 每轮现读主机容量（各卡显存与利用率、cgroup 内存上限
   历史只认跑成功的、或跑了 5 分钟以上的，且不是 OOM 的（用量行的 `oom`，见[用量](#用量)）：OOM 那次的峰值是被当时可用的量截住的，比真实需要小。
   “近 5 次”按跑成功的数；跑了 5 分钟以上又失败的（不是 OOM）没跑完，峰值只是下限，只在比这 5 次里最旧那条新时参与取最大值，只能抬高、不占名额（`peak_rows`，#134：以前近 5 次都是这种失败时，估计掉到它们的小峰值）；一次也没跑成功的照旧取最近 5 条。CPU 的峰值核数同样这么取。
   **连续瘦身离群淘汰**（#294，仅内存与显存，严守硬资源 OOM 物理边界、不做在跑下调与尾段叠跑）：同一档窗口内，若最近连续至少 3 次（`OUTLIER_DROP_N`）跑成功且非 OOM 的记录（含期间与之后的非 OOM 记录）峰值均严格低于窗口全量最大值的 50%（`OUTLIER_DROP_FRAC`，显存按单卡 GiB 折算），且这批记录之间及之后没有同资源 OOM，认定负载已稳定瘦身（如修复内存泄漏），截断旧离群高点、仅按瘦身后的连续低峰计算 `max × 1.1`；仅 1–2 次低峰、中间穿插高点或近期发生同资源 OOM 时不提前淘汰。
+  **OOM 归因与多卡显存峰值**（#62、#282、#889）：多卡任务除总显存 `vram_peak` 外另采单卡最高显存峰值 `vram_card_peak`（`max(vram_by.values())`，经跨机历史同步与脱敏白名单），估显存与 OOM 下限优先按 `vram_card_peak` 计算防 rank 显存不均低估 OOM（旧历史缺该字段时兼容回退均摊）。`oom_of` 扫本轮 `START_RE` 后末尾 300 行 / 128 KiB 原文日志防止多 rank stderr 把 CUDA OOM 挤出窗口，且在 cgroup `oom_kill`/`failcnt` 增长时同时覆盖 `rc="137"` 及多进程子 rank 被强杀导致主进程 `rc="1"`（日志含 `SIGKILL`/`Signal 9`/`ChildFailedError`/`Killed`）的 RAM OOM。
+  **空卡免爬坡、物理卡序与异构混池反碎片装箱**（#889）：多卡主机 `par_gate` 对纯空卡（`idle_gpu_cards`）免 `PAR_STEP_S=60s` 爬坡（4 空卡 `par=4` 同轮铺满），非本清单超核触发的容器 CFS 限流不连坐锁死其余纯空卡（同步推演）；`pick_cards` 选出多卡后按物理序号升序注入 `CUDA_VISIBLE_DEVICES`，`gpus=2` 条件等价时优先选 `(2k, 2k+1)` 相邻偶对；异构混池中真放行（`ANTI_FRAG_WAIT_S=30s` 短宽限防饿死）、推演 `backlog_sched` 与 `fit --list` 三处统一优先把单卡任务落少卡机、少打碎 4 卡整机。
   **OOM 后抬高**（#62、#282）：同 tag 同名、同 tag、同名各档里，取这一档最近一次跑成功之后的 OOM 记录，给 OOM 的那一项（显存或内存）一个下限 max(那次放行时的估计 `est` × 2, 那次量到的峰值 × 1.1)，几条取大；其中粗粒度“同 tag”档的 OOM 下限仅在该变体在“同 tag 同名”档尚无自身画像（无跑成功记录、且对该项无有效峰值及自身 OOM）时才回退采纳，避免重变体 OOM 污染同批轻量变体，同时轻变体自身 OOM 时下限照常生效。
   这一项的估计取 max(上面按顺序取的值, 下限)，提示值写小了的同样抬高。来源写成“同 tag 同名 上次 OOM：放行时估 7.1 GiB ×2”（峰值那头大时写“OOM 时峰值 14.9 GiB ×1.1”；新变体回退时写“同 tag 上次 OOM：…”）。
   连续 OOM 连续翻倍（每条的 `est` 已含上一次的下限：7.1 → 14.2 → 28.4 → 整卡），按整卡、整个容器封顶（见下）；这一档有一次新的跑成功（退出码 0；跑了 5 分钟以上又被停下或别的错误退出的不算，没证明资源够）就回到按实测估。同队列一档的 OOM 不算（同一份清单里可以是完全不同的任务）。

@@ -985,10 +985,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         return _S.contended_from(pol, cur_active_runs(cur_t), wp, now=cur_t)
 
     def fit(s, x, t, k, end=None):
-        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按台的先后（主机 id）问，只问领这条清单的台（hosts）；
-        放不下的同一类行（spec_key 为 k，且那台不算占用的本机行 skip 相同）到那台下一次腾出资源之前不再问。占位任务同样走这里：没有台领就不排出时刻。
-        返回 (台, 快照, 卡, 预计结束) 或 None。"""
-        for h in s["hosts"]:
+        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按反碎片最佳适配（card_fit_rank：少卡机优先，同卡数按主机 id）问，
+        只问领这条清单的台（hosts）；放不下的同一类行（spec_key 为 k，且那台不算占用的本机行 skip 相同）到那台下一次腾出资源之前不再问。
+        占位任务同样走这里：没有台领就不排出时刻。返回 (台, 快照, 卡, 预计结束) 或 None。"""
+        ng_need = int(x.get("ngpu") or 0)
+        hosts = s["hosts"] if ng_need <= 0 or len(s["hosts"]) <= 1 else sorted(
+            s["hosts"], key=lambda h: (_P.card_fit_rank(len(H[h].S["cards"]), ng_need), h))
+        for h in hosts:
             V = H[h]
             mk = (k, V.skip(x))
             m = V.memo.get(mk)
@@ -1315,10 +1318,12 @@ class ForecastMixin:
         cut：截止前的准入用的时长（duration 的 cut，已含余量，#139）；不给时按 dur × DUR_MARGIN。
         成组的带 gang（组名，place 按它留资源）：dur 是组里最长的（截止与回填按整组），durk 是自己的（推演里开跑后何时结束）。"""
         hold = _C.is_hold(n)
-        return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": None if hold else h["excl"],
-                "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
+        share_gpu = False if hold else bool(h.get("share_gpu") or h.get("excl") == "none")
+        excl = None if hold else _P.effective_excl(h["ngpu"], h.get("excl"), share_gpu)
+        return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+                "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
                 "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * _C.DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": None if hold else h.get("gang"),
-                "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], h["excl"])}
+                "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], excl)}
 
     def as_job(self, r):
         """补全过的请求（prep）→ place 认的任务：job_spec 加 key、project 与能用的卡（清单登记的 --gpus）。"""
@@ -1693,10 +1698,16 @@ class ForecastMixin:
                                   self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
             par, wpar, allowed, gpar, gpar_until, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, 0
-            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），卡吃满走卡级满载并发容量 card_cap 并保留 par_lvl 补位（#176、#308）
+            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），多卡有纯空卡且非本清单超核时不连坐锁死推演（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
                 if cur and shut and throttled:
-                    wpar = max(1, len(cur))
-                    gpar_until = now + _C.GPAR_TRANSIENT_S
+                    all_g = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
+                    pure_e = self.idle_gpu_cards(allowed) if len(all_g) >= 2 else []
+                    th_info = self.throttle(now) if pure_e else None
+                    cur_names = {j["name"] if isinstance(j, dict) else j for j in cur}
+                    lane_over = bool(th_info and any(o.get("project") == q["project"] and o.get("name") in cur_names for o in (th_info.get("over") or ())))
+                    if not pure_e or lane_over:
+                        wpar = max(1, len(cur))
+                        gpar_until = now + _C.GPAR_TRANSIENT_S
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
             qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,

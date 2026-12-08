@@ -886,7 +886,7 @@ class AdmissionUnitTest(UnitBase):
         if a_use:
             self.hosts.usage("o", [usage_row("old", "a", now - 7200, now - 3600, cards=a_use)])
             self.w.reload_hist()
-        qr, qbig, ql = self.hosts.queues({"r": ["r1|sleep 30   # vram=30 est_min=30"], "big": ["big1|true   # gpus=2 vram=30 est_min=60"],
+        qr, qbig, ql = self.hosts.queues({"r": ["r1|sleep 30   # vram=30 est_min=30"], "big": ["big1|true   # gpus=2 vram=30 est_min=60 exclusive=none"],
                                           "L": ["s1|true   # vram=10 est_min=120"]})
         qr["project"], qbig["project"], ql["project"] = "bp", "a", "bp"
         self.hosts.register("t", "L", "bp")

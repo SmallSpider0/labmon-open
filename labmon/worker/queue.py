@@ -276,7 +276,7 @@ def job_of(name, cmd):
     """清单里的一行 → 任务（资源提示加名字与命令）：next_job 与 fit 共用。"""
     h = hints(cmd)
     if _C.is_hold(name):                             # 占位任务只等条件、不算：不独占、不要卡（漏写 gpus=0 时也不占卡、不为它停保活），也不成组
-        h["excl"], h["ngpu"], h["gang"], h["gn"] = None, 0, None, None
+        h["excl"], h["share_gpu"], h["ngpu"], h["gang"], h["gn"] = None, False, 0, None, None
     return dict(h, name=name, cmd=cmd.strip())
 
 
@@ -361,11 +361,14 @@ def pick_window_indices(indices, jobs, project, par, cap, dead_deps=None):
 
 def new_req(kind, key, project, name, **kw):
     """一个等待放行的请求（清单队首 kind=queue，或一次单元申请 kind=slot）：tick、slot_reqs 与测试都从这里拼，字段只在这一处列全。
-    资源提示（ngpu、vram、ram、tag、excl、est_min、cpus、io、needs、deps、deps_any、gang、gn）的缺省同 hints；清单任务另带 q、root、queue，单元另带 id、pid、t（申请时刻）。
+    资源提示（ngpu、vram、ram、tag、excl、share_gpu、est_min、cpus、io、needs、deps、deps_any、gang、gn）的缺省同 hints；清单任务另带 q、root、queue，单元另带 id、pid、t（申请时刻）。
     est、held、stall、since、dur、charge 按主机现状算，由 Worker.prep 补。单元申请不成组（slot_reqs 不带 gang）。"""
-    r = {"key": key, "kind": kind, "project": project, "name": name, "ngpu": 1, "vram": 0.0, "ram": 0.0, "tag": None, "excl": None,
+    r = {"key": key, "kind": kind, "project": project, "name": name, "ngpu": 1, "vram": 0.0, "ram": 0.0, "tag": None, "excl": None, "share_gpu": False,
          "est_min": None, "cpus": None, "io": None, "needs": [], "deps": [], "deps_any": [], "gang": None, "gn": None, "cmd": "", "q": None, "root": None, "queue": None}
     r.update(kw)
+    if r.get("excl") == "none":
+        r["share_gpu"] = True
+    r["excl"] = _P.effective_excl(r["ngpu"], r.get("excl"), r.get("share_gpu"))
     return r
 
 

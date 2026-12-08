@@ -19,12 +19,12 @@ from .pure import person_use
 
 def card_share(ngpu, vram, excl, card, ncards):
     """一个任务占几张卡（公平份额按它记 GPU 用量）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
-    占卡总显存（card，GiB；不知道时算整卡）的比例；不用卡的为 0。"""
+    占卡总显存（card，GiB；不知道卡显存或未写 vram= 导致 vram<=0 时算整卡，#889）的比例；不用卡的为 0。"""
     if excl == "host":
         return float(max(ngpu, ncards))
     if not ngpu:
         return 0.0
-    return float(ngpu) if excl == "gpu" or not card else ngpu * min(1.0, vram / card)
+    return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
 
 
 def wait_gpu_projs(reqs):
@@ -187,9 +187,10 @@ def cut_min(x):
 def acct_job(x, cs, t, t1, cap, cards=()):
     """开跑的（推演里）或留着资源的（成组成员，place）任务在快照 jobs 里的记账：显存按估计值记在选中的卡 cs 上（MB）、内存（GiB）、核数（cpu_give 封顶到该任务的上限）。
     t、t1 是开始与预计结束（不知道为 None）。simulate 的 launch、place 的成组留资源、fit 与调 par 提示（forecast.par_more）共用。"""
+    excl = _P.effective_excl(x["ngpu"], x.get("excl"), x.get("share_gpu"))
     return {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
             "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
-            "excl": x["excl"], "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
+            "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
 
 
 def vram_kinds(r):
@@ -936,6 +937,29 @@ def place(x, S, t, pre=None):
     return None, why_of(S, "gang_hold", gang=x["gang"], at=_C.now_str(until)[5:16]), False
 
 
+def pick_cards(cands, ngpu, key_fn, tier_fn=None):
+    """从满足条件的候选卡中选出 ngpu 张卡（唯一实现，#889）：
+    - ngpu == 2 且存在同优层级（tier_fn）的相邻偶对 (2k, 2k+1) 时优先选偶对（4 卡机优先 (0,1)/(2,3)，兼容 2/4/8 卡）；
+    - 任意 ngpu >= 2 最终均按物理序号 c["i"] 升序返回，保证 CUDA_VISIBLE_DEVICES 物理卡序稳定不漂移。"""
+    n = int(ngpu or 0)
+    if n <= 0:
+        return []
+    ranked = sorted(cands, key=lambda c: (key_fn(c), c["i"]))
+    picked = ranked[:n]
+    if n == 2 and len(ranked) >= 2:
+        by_i = {c["i"]: c for c in cands}
+        base_tiers = sorted(tier_fn(c) for c in picked) if tier_fn else None
+        pairs = []
+        for idx in sorted(by_i):
+            if idx % 2 == 0 and (idx + 1) in by_i:
+                c0, c1 = by_i[idx], by_i[idx + 1]
+                if base_tiers is None or sorted((tier_fn(c0), tier_fn(c1))) <= base_tiers:
+                    pairs.append((c0, c1))
+        if pairs:
+            picked = list(min(pairs, key=lambda p: (sorted((key_fn(p[0]), key_fn(p[1]))), p[0]["i"])))
+    return sorted(picked, key=lambda c: c["i"])
+
+
 def _place(x, S, t, pre=None):
     """准入核心：放不放一个请求 x（Worker.as_job / job_spec 的形状）：按资源快照 S 定，规则只有这一份，只经 place（外面一层是成组）调。
     返回 (给哪几张卡, 原因, 是否卡在资源上)：放行时卡是快照里的卡（不用卡为 []）、原因 None；不放时卡为 None。
@@ -960,6 +984,9 @@ def _place(x, S, t, pre=None):
     S["flex"] = None
     if x["hold"] and not x["ngpu"]:
         return [], None, False
+    eff_excl = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
+    if eff_excl != x.get("excl"):
+        x = dict(x, excl=eff_excl)
     if x["ngpu"] and any(card_need(x, c) < need_mb(x["vram"]) for c in S["cards"]):
         x = dict(x, src=x["src"] + "，超过整卡按整卡算")          # 原因里写明
     cut = S["cut"]
@@ -1051,12 +1078,12 @@ def _place(x, S, t, pre=None):
         # 候选：没有 labmon 之外的进程、扣掉给对方的预留也放得下；上面只有我们的任务时留着等腾空
         cand = [c for c in mine if not occ[c["uuid"]][1] and c["total"] - c["keep"] >= card_need(x, c)]
         keep = [u for u in (S["holds"].get(x["key"]) or {}).get("cards", []) if u in {c["uuid"] for c in cand}]
-        empty = sorted((c for c in cand if not occ[c["uuid"]][0] and free[c["uuid"]] >= card_need(x, c)),
-                       key=lambda c: (c["uuid"] not in keep, c["keep"], -free[c["uuid"]]))   # 先挑上一轮留的；多卡时先挑没给对方留的
+        empty = [c for c in cand if not occ[c["uuid"]][0] and free[c["uuid"]] >= card_need(x, c)]
         if len(empty) >= x["ngpu"]:
             S["holds"].pop(x["key"], None)
             S["flex"] = flex_note
-            return empty[:x["ngpu"]], None, False
+            return pick_cards(empty, x["ngpu"], lambda c: (c["uuid"] not in keep, c["keep"], -free[c["uuid"]]),
+                              tier_fn=lambda c: (c["uuid"] not in keep, c["keep"])), None, False
         if len(cand) < x["ngpu"]:
             S["holds"].pop(x["key"], None)
             theirs = sorted({n for c in mine for n in occ[c["uuid"]][1]})
@@ -1072,10 +1099,10 @@ def _place(x, S, t, pre=None):
     if x["ngpu"] == 0:
         return [], None, False
     free = card_free(S)                                      # MB
-    ok = sorted((c for c in mine if free[c["uuid"]] >= card_need(x, c)), key=lambda c: -free[c["uuid"]])
+    ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
     if len(ok) >= x["ngpu"]:
         S["flex"] = flex_note
-        return ok[:x["ngpu"]], None, False
+        return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],)), None, False
     if not S["cards"]:                        # 不是资源等待，不成屏障：不然 30 分钟后连不用卡的任务也让位
         return None, w("no_gpu_darwin" if S.get("os") == "darwin" else "no_gpu"), False
     mps_hit = [c for c in allowed_cards if c["uuid"] in mps_busy]
@@ -1773,7 +1800,7 @@ def estimate(hist, r, live=None, resets=None, deps=None):
             if kind == "tag_name":
                 tn_has[f] = True
             e = (h.get("est") or {}).get(f) or 0.0
-            pk = (h.get("vram_peak") or 0) / 1024 / max(1, len(h.get("gpus") or [1])) if f == "vram" else h.get("ram_peak") or 0
+            pk = _peak_val(h, "vram_peak") if f == "vram" else h.get("ram_peak") or 0
             for v, s in ((2 * e, "放行时估 %.1f GiB ×2" % e), (1.1 * pk, "OOM 时峰值 %.1f GiB ×1.1" % pk)):
                 if round(v, 2) > floor[f][0]:
                     floor[f] = (round(v, 2), "%s 上次 OOM：%s" % (label[kind], s))
@@ -1865,9 +1892,14 @@ def trusted(q):
 
 
 def _peak_val(h, f):
-    """单条用量记录的峰值口径（与 estimate 一致）：vram_peak 折算为单卡 GiB，ram_peak / cores_peak 取原值。"""
-    v = h.get(f) or 0.0
-    return v / 1024.0 / max(1, len(h.get("gpus") or [1])) if f == "vram_peak" else float(v)
+    """单条用量记录的峰值口径（与 estimate 一致，#889）：vram_peak 优先取单卡最高显存峰值 vram_card_peak（MB → GiB），
+    兼容旧历史无 vram_card_peak 时回退 vram_peak / 卡数均摊（登记于 docs/concepts.md，2027-01-10 后可删）；ram_peak / cores_peak 取原值。"""
+    if f == "vram_peak":
+        cp = h.get("vram_card_peak")
+        if cp is not None:
+            return float(cp) / 1024.0
+        return (h.get("vram_peak") or 0.0) / 1024.0 / max(1, len(h.get("gpus") or ()) or int(h.get("ngpu") or 1))
+    return float(h.get(f) or 0.0)
 
 
 def peak_rows(rows, f, full=None):
@@ -1876,7 +1908,10 @@ def peak_rows(rows, f, full=None):
     这一档没有跑成功的，照旧取最近 HIST_N 条。
     连续瘦身离群淘汰（#294，仅内存/显存）：若窗口内自最后一个 >= max × OUTLIER_DROP_FRAC 的记录（且不早于该档全量 full 中最近一次同资源 OOM）
     之后至少有连续 OUTLIER_DROP_N 条跑成功的记录，且期间及之后无高点与同资源 OOM，则截断旧离群高点，仅返回这段连续低峰记录。"""
-    hs = [h for h in rows if h.get(f) is not None]
+    if f == "vram_peak":
+        hs = [h for h in rows if h.get("vram_card_peak") is not None or h.get("vram_peak") is not None]
+    else:
+        hs = [h for h in rows if h.get(f) is not None]
     good = [i for i, h in enumerate(hs) if ran_ok(h)][-_C.HIST_N:]
     win = hs[good[0]:] if good else hs[-_C.HIST_N:]
     if not win or f not in ("ram_peak", "vram_peak"):
@@ -2368,7 +2403,7 @@ class SchedMixin:
                                % (j["name"], _C.now_str(prev)[11:16]), name=j["name"], project=j.get("project"))
             j["_vb"] = nb
             gs = j.get("gpus") or []
-            ok = (not off and gs and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
+            ok = (not off and len(gs) == 1 and u.get("v_off") is not None and t - u["v_off"] >= _C.VRAM_REL_S
                   and not j.get("excl") and not _C.is_hold(j["name"]) and not j.get("ext")
                   and not any(g in mps or (unacct.get(g) or {}).get("deduct", 0.0) >= _C.UNACCT_VRAM_MB for g in gs))
             if ok and any(_C.hist_key(j, k) in self.vback_keys for k in vram_kinds(j)):

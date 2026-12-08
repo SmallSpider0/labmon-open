@@ -732,23 +732,104 @@ def job_body(cmd):
     return re.split(r"\s#", cmd or "", 1)[0]
 
 
+def effective_excl(ngpu, excl=None, share_gpu=False):
+    """统一判定任务有效独占模式（唯一实现，#889）：
+    - 显式 exclusive=none 或 share_gpu=True：放开拼卡，返回 None；
+    - 显式 gpu / host：保持原值；
+    - 未显式放开且 ngpu >= 2：默认整卡独占 "gpu"（防多卡模型并行被打碎与拼卡干扰，自动走 excl_hold 预约排空）；
+    - 其余（ngpu <= 1）：返回 None。"""
+    if share_gpu or excl == "none":
+        return None
+    if excl in ("gpu", "host"):
+        return excl
+    return "gpu" if (ngpu is not None and int(ngpu) >= 2) else None
+
+
+SHM_MIN_GIB = 2.0
+ANTI_FRAG_WAIT_S = 30.0
+
+
+def card_fit_rank(host_ngpus, need_ngpu):
+    """异构卡数混池单卡/多卡反碎片装箱排序键（core.py、forecast.py、fit.py 唯一实现，#889）：
+    - 纯 CPU 任务（need_ngpu <= 0）：不区分卡数，返回 (0, 0)；
+    - 要卡任务：能装下 need_ngpu 的主机按总卡数升序优先（1 卡机 < 2 卡机 < 4 卡机），装不下的排后。"""
+    need = int(need_ngpu or 0)
+    if need <= 0:
+        return (0, 0)
+    n = int(host_ngpus or 0)
+    return (0, n) if n >= need else (1, n)
+
+
+def shm_small_warn(rootfs, ngpu=None, running=None):
+    """容器 /dev/shm 容量过小（< SHM_MIN_GIB）且存在多卡任务时的唯一中文预警（#889，防范 NCCL SHM SIGBUS）。
+    - rootfs：info.rootfs 字典（读取 shm_total，单位 GiB）；
+    - ngpu：当前待启动/评估任务的用卡数；
+    - running：当前运行中任务列表（任一非占位任务占 >=2 张卡即触发）。
+    不满足预警条件返回 None。"""
+    if not isinstance(rootfs, dict):
+        return None
+    tot = rootfs.get("shm_total")
+    if not isinstance(tot, (int, float)) or isinstance(tot, bool) or tot <= 0 or tot >= SHM_MIN_GIB:
+        return None
+    has_multi = bool(ngpu is not None and int(ngpu) >= 2)
+    if not has_multi and running:
+        for j in running:
+            if not isinstance(j, dict) or is_hold(j.get("name")):
+                continue
+            gn = len(j.get("gpus") or ()) or int(j.get("gpu_n") or j.get("ngpu") or 0)
+            if gn >= 2:
+                has_multi = True
+                break
+    if not has_multi:
+        return None
+    return "容器 /dev/shm 仅 %.2f GiB（低于 %.0f GiB），多卡 NCCL/DataLoader 易触发 SIGBUS 崩溃；建议调大 --shm-size 或设 NCCL_SHM_DISABLE=1" % (float(tot), SHM_MIN_GIB)
+
+
+def shared_wait_tier(cw):
+    """算力池共享清单多主机等待项合并优先级分档（pool.py 与 collect._shared_view 唯一实现，#889）：
+    - 0：可参与认领且非 nofit 的正常排队节点（有 pos 且非规格不符）；
+    - 1：规格不符（nofit）或无排位（缺 pos）的普通等待节点；
+    - 2：正常等依赖（dep == "wait"）；
+    - 3：单机 held/miss 或不可自愈死依赖（DEAD_DEPS）。
+    使异构混池中 4 卡机的正常排队优先于 1 卡机的 nofit，防止项目页与算力池页等待原因被少卡机 nofit 污染。"""
+    if not isinstance(cw, dict):
+        return 3
+    if cw.get("held") or cw.get("miss"):
+        return 3
+    dep = cw.get("dep")
+    if dep in DEAD_DEPS:
+        return 3
+    if dep == "wait":
+        return 2
+    code = str(cw.get("code") or "")
+    why = str(cw.get("why") or "")
+    is_nofit = code.startswith("nofit") or why.startswith("放不下")
+    pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
+    if pos is not None and not is_nofit:
+        return 0
+    return 1
+
+
 def job_hints(cmd):
-    """清单行尾（或单元申请）的资源提示（唯一实现，#706）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
-    vram=（每张卡 GiB）ram=（GiB）tag= exclusive= est_min=，以及 needs=、after=/afterany=（记在 deps/deps_any）、
-    cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
+    """清单行尾（或单元申请）的资源提示（唯一实现，#706/#889）：gpus=（缺省 1；未写 gpus= 且显式写 vram=0 时按 0 不用卡处理）
+    vram=（每张卡 GiB）ram=（GiB）tag= exclusive=gpu|host|none（ngpu>=2 默认 gpu，exclusive=none 显式放开拼卡）est_min=，
+    以及 needs=、after=/afterany=（记在 deps/deps_any）、cpus=、io=heavy|light、gang=组名:人数（记在 gang/gn）。
     提示键前面不能是 - 或单词字符：命令自己的参数 --gpus=0、--ram=64 不算；needs=、after=、gang= 只认 # 之后。
     worker 与队列工具共用唯一实现。"""
     s = cmd or ""
     f = lambda k: re.search(r"(?<![\w-])%s=(\d+(?:\.\d+)?)" % k, s)
     g, v, r, e, c = f("gpus"), f("vram"), f("ram"), f("est_min"), f("cpus")
-    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])exclusive=(gpu|host)\b", s)
+    t, x = re.search(r"(?<![\w-])tag=([\w.-]+)", s), re.search(r"(?<![\w-])exclusive=(gpu|host|none)\b", s)
     io = re.search(r"(?<![\w-])io=(heavy|light)\b", s)
     tail = s[len(job_body(s)):]
     gg = re.search(r"(?<![\w-])gang=([\w.-]+)(?::(\d+))?", tail)
     vram = float(v.group(1)) if v else 0.0
     ngpu = int(float(g.group(1))) if g else (0 if v and vram == 0.0 else 1)
+    raw_excl = x.group(1) if x else None
+    share_gpu = raw_excl == "none"
     return {"ngpu": ngpu, "vram": vram, "ram": float(r.group(1)) if r else 0.0,
-            "tag": t.group(1) if t else None, "excl": x.group(1) if x else None, "est_min": float(e.group(1)) if e else None,
+            "tag": t.group(1) if t else None, "excl": effective_excl(ngpu, raw_excl, share_gpu),
+            "share_gpu": share_gpu, "est_min": float(e.group(1)) if e else None,
             "cpus": float(c.group(1)) if c else None, "io": io.group(1) if io else None,
             "needs": [p for v in re.findall(r"\bneeds=(\S+)", tail) for p in v.split(",") if p],
             "deps": [a for v in re.findall(r"(?<![\w-])after=(\S+)", tail) for a in v.split(",") if a],

@@ -133,21 +133,27 @@ def num(x):
 # ---------------- 硬件 ----------------
 def gpus():
     rc, txt = sh("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
-                 "power.draw,power.limit --format=csv,noheader,nounits")
+                 "power.draw,power.limit,uuid --format=csv,noheader,nounits")
     out = []
     for line in txt.splitlines():
         p = [x.strip() for x in line.split(",")]
-        if len(p) == 8:
-            out.append({"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]),
-                        "mem_total": num(p[4]), "temp": num(p[5]), "power": num(p[6]), "power_limit": num(p[7])})
+        if len(p) in (8, 9) and p[0].isdigit():
+            row = {"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]),
+                   "mem_total": num(p[4]), "temp": num(p[5]), "power": num(p[6]), "power_limit": num(p[7])}
+            if len(p) == 9 and p[8]:
+                row["uuid"] = p[8]
+            out.append(row)
     procs = []
     if out:
-        _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits")
+        _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits")
         for line in txt.splitlines():
             p = [x.strip() for x in line.split(",")]
-            if len(p) == 2 and p[0].isdigit():
+            if len(p) in (2, 3) and p[0].isdigit():
                 args = read("/proc/%s/cmdline" % p[0], "") or ""
-                procs.append({"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]})
+                pr = {"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]}
+                if len(p) == 3 and p[2]:
+                    pr["gpu_uuid"] = p[2]
+                procs.append(pr)
     return out, procs
 
 
@@ -583,7 +589,10 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
             if name is None:
                 has_anon_norm = True
             if shared:
-                nkey = (0 if dep is None else 1, str(name or ""), str(why or ""))
+                # 与 worker.pure.shared_wait_tier 同口径：降档 nofit，防止异构混池中 1 卡机 nofit 污染 4 卡任务等待文案（#889）
+                is_nofit = str(w.get("code") or "").startswith("nofit") or str(why or "").startswith("放不下")
+                tier = 2 if dep is not None else (1 if is_nofit else 0)
+                nkey = (tier, str(name or ""), str(why or ""))
                 if best_norm_key is None or nkey < best_norm_key:
                     best_norm = w
                     best_norm_key = nkey

@@ -1067,6 +1067,11 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["idle_since"] = (st.get("idle_since") if keep else None) or round(t) if a["state"] == "idle" else None
         if a.get("card_idle") is not None:
             old_ic = (st.get("idle_cards") or {}) if fresh_gap else {}
+            cur_idle = set(a["card_idle"])
+            ours_cards = set((a.get("guard") or {}).get("cards") or ())
+            # 若任一原先空闲的卡刚出现新业务进程（排除看板自开保活），重置其余闲卡计时，防止多卡模型并行加载期撞上旧阈值被立即起保活（#889）
+            if old_ic and any(str(k).isdigit() and int(k) not in cur_idle and int(k) not in ours_cards for k in old_ic):
+                old_ic = {}
             ic = {str(ci): old_ic.get(str(ci)) or round(t) for ci in a["card_idle"]}
             if ic:
                 st["idle_cards"] = ic
