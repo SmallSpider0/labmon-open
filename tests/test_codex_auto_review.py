@@ -303,7 +303,12 @@ class TestAutoReviewLogic(unittest.TestCase):
             prs={42: pr},
             comments={
                 42: [
-                    {"user": {"login": "maintainer-a"}, "body": "  @codex review\n", "created_at": "2026-12-08T01:10:00Z"},
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "  @codex review\n",
+                        "created_at": "2026-12-08T01:10:00Z",
+                    },
                 ]
             },
             timeline={
@@ -327,6 +332,35 @@ class TestAutoReviewLogic(unittest.TestCase):
         self.assertFalse(dec.should_comment)
         self.assertEqual(dec.reason, "already_requested_for_head_sha")
 
+    def test_dedup_rule3_ignores_non_collaborator_comment(self) -> None:
+        """回归 BLOCK-1：非协作者外部路人发 `@codex review` 不得阻断自动请审。"""
+        for role in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", ""):
+            with self.subTest(role=role):
+                pr = _make_pr(42, head_sha="aaa1111")
+                client = FakeGitHubClient(
+                    prs={42: pr},
+                    comments={
+                        42: [
+                            {
+                                "user": {"login": "random-visitor"},
+                                "author_association": role,
+                                "body": "@codex review",
+                                "created_at": "2026-12-08T01:02:00Z",
+                            }
+                        ]
+                    },
+                    workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z")],
+                )
+                ev = _make_event(
+                    run_id=1001,
+                    head_sha="aaa1111",
+                    created_at="2026-12-08T01:00:00Z",
+                    pull_requests=[{"number": 42}],
+                )
+                dec = CAR.evaluate_auto_review(ev, client, has_pat=True)
+                self.assertTrue(dec.should_comment)
+                self.assertEqual(dec.reason, "eligible")
+
     def test_late_old_commit_review_does_not_invalidate_current_head_request(self) -> None:
         """回归 P2-1：A 的审查迟到至 01:20 完成，不得使 B 在 01:15 发出的有效请审评论失效。"""
         pr = _make_pr(42, head_sha="bbb2222")
@@ -344,8 +378,18 @@ class TestAutoReviewLogic(unittest.TestCase):
             },
             comments={
                 42: [
-                    {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:05:00Z"},
-                    {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:15:00Z"},
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "@codex review",
+                        "created_at": "2026-12-08T01:05:00Z",
+                    },
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "@codex review",
+                        "created_at": "2026-12-08T01:15:00Z",
+                    },
                 ]
             },
             workflow_runs=[
@@ -388,7 +432,12 @@ class TestAutoReviewLogic(unittest.TestCase):
             prs={42: pr},
             comments={
                 42: [
-                    {"user": {"login": "maintainer-a"}, "body": "please @codex review later", "created_at": "2026-12-08T01:10:00Z"},
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "please @codex review later",
+                        "created_at": "2026-12-08T01:10:00Z",
+                    },
                 ]
             },
             workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z")],
@@ -421,7 +470,12 @@ class TestAutoReviewLogic(unittest.TestCase):
                     reviews=reviews,
                     comments={
                         42: [
-                            {"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"},
+                            {
+                                "user": {"login": "maintainer-a"},
+                                "author_association": "OWNER",
+                                "body": "@codex review",
+                                "created_at": "2026-12-08T01:10:00Z",
+                            },
                             {
                                 "user": {"login": "chatgpt-codex-connector[bot]"},
                                 "body": '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"aaa1111"}} -->',
@@ -457,7 +511,14 @@ class TestAutoReviewLogic(unittest.TestCase):
         client = FakeGitHubClient(
             prs={42: pr},
             comments={
-                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:15:00Z"}]
+                42: [
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "@codex review",
+                        "created_at": "2026-12-08T01:15:00Z",
+                    }
+                ]
             },
             workflow_runs=[
                 _make_run(1003, "bbb2222", "2026-12-08T01:20:00Z"),
@@ -482,7 +543,14 @@ class TestAutoReviewLogic(unittest.TestCase):
         client = FakeGitHubClient(
             prs={42: pr},
             comments={
-                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"}]
+                42: [
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "@codex review",
+                        "created_at": "2026-12-08T01:10:00Z",
+                    }
+                ]
             },
             timeline={
                 42: [
@@ -508,7 +576,14 @@ class TestAutoReviewLogic(unittest.TestCase):
         client = FakeGitHubClient(
             prs={42: pr},
             comments={
-                42: [{"user": {"login": "maintainer-a"}, "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"}]
+                42: [
+                    {
+                        "user": {"login": "maintainer-a"},
+                        "author_association": "OWNER",
+                        "body": "@codex review",
+                        "created_at": "2026-12-08T01:10:00Z",
+                    }
+                ]
             },
             timeline={
                 42: [
@@ -579,6 +654,53 @@ class TestClientAndCli(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         self.assertEqual(len(requested_urls), 2)
         self.assertIn("branch=feat%2Fdemo%2Fsub", requested_urls[0])
+
+    def test_get_paginated_follows_next_link_for_comments_dedup(self) -> None:
+        """PR 评论跨页（>100 条）时经 Link rel=next 完整翻页并命中第 2 页去重评论。"""
+        requested_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: list[dict], link: str | None = None) -> None:
+                self._body = body
+                self.headers = {"Link": link} if link else {}
+
+            def read(self) -> bytes:
+                return json.dumps(self._body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=0):
+            requested_urls.append(req.full_url)
+            if len(requested_urls) == 1:
+                return _FakeResp(
+                    [{"user": {"login": "dev"}, "author_association": "COLLABORATOR", "body": "normal", "created_at": "2026-12-08T01:01:00Z"}],
+                    link='<https://api.github.com/repos/example-org/demo-repo/issues/42/comments?per_page=100&page=2>; rel="next"',
+                )
+            return _FakeResp(
+                [{"user": {"login": "maintainer-a"}, "author_association": "OWNER", "body": "@codex review", "created_at": "2026-12-08T01:10:00Z"}],
+            )
+
+        client = CAR.GitHubClient(repo="example-org/demo-repo", token="dummy-token-value")
+        with mock.patch("tools.codex_auto_review.urlrequest.urlopen", side_effect=_fake_urlopen):
+            comments = client.list_issue_comments(42)
+
+        self.assertEqual(len(requested_urls), 2)
+        self.assertEqual(len(comments), 2)
+        should_skip, reason = CAR.check_dedup(
+            head_sha="aaa1111",
+            reviews=[],
+            comments=comments,
+            timeline=[],
+            current_run=_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z"),
+            workflow_runs=[_make_run(1001, "aaa1111", "2026-12-08T01:00:00Z")],
+            pr=_make_pr(42, head_sha="aaa1111"),
+        )
+        self.assertTrue(should_skip)
+        self.assertEqual(reason, "already_requested_for_head_sha")
 
     def test_post_review_comment_sends_exact_single_line_body(self) -> None:
         captured: list[tuple[str, bytes, dict]] = []
@@ -864,6 +986,10 @@ class TestWorkflowAndDocsContract(unittest.TestCase):
         agents = (REPO / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("--admin", agents)
         self.assertIn("不再常规手发", agents)
+        wf_html = (REPO / "docs" / "workflow.html").read_text(encoding="utf-8")
+        self.assertNotIn("开 PR 的人", wf_html)
+        self.assertNotIn("兜底：审查者", wf_html)
+        self.assertIn("--admin", wf_html)
 
 
 if __name__ == "__main__":

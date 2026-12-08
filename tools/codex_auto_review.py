@@ -260,8 +260,9 @@ def check_dedup(
         if login == CODEX_BOT_LOGIN and codex_state_matches_sha(comment.get("body"), head_sha):
             return True, "codex_state_matches_head_sha"
 
-    # ③ PR 评论中已存在严格单行 `@codex review`，且晚于当前 head_sha 在 GitHub 服务端生效起点
-    #    （仅以服务端 head_active_since 为下界，不受迟到的旧提交 review 完成时间干扰）
+    # ③ PR 评论中已存在由协作者（OWNER/MEMBER/COLLABORATOR）发出的严格单行 `@codex review`，
+    #    且晚于当前 head_sha 在 GitHub 服务端生效起点（防止非协作者路人评论阻断自动请审，
+    #    且仅以服务端 head_active_since 为下界，不受迟到的旧提交 review 完成时间干扰）
     active_since = head_active_since(
         head_sha,
         current_run=current_run,
@@ -272,6 +273,9 @@ def check_dedup(
 
     for comment in comments:
         if not isinstance(comment, dict):
+            continue
+        association = (comment.get("author_association") or "").strip()
+        if association not in ALLOWED_ASSOCIATIONS:
             continue
         body = comment.get("body")
         if not isinstance(body, str) or body.strip() != REVIEW_COMMENT_BODY:
