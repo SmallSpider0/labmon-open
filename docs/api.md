@@ -103,9 +103,10 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /`、`/overview.json`、`/records.json`、`/p/…`、`/api/me`、`/api/disk`、`/api/avatar/<name>`、`/api/project/<id>/config` | `read`（`/api/me` 另透出内网/公网双入口根地址 `board_urls: {"lan", "public", "public_exact"}`、`has_ca`（优先采用 `[server].public_url` 完整公网地址，#822、#852）、管理员二选一开关 `ssh_setup: bool`（缺省 `false` 表示已配好，无需额外配 SSH，#865）与轻量实验室 SSH 入口 `ssh_hosts: [{"id", "label", "ssh", "port", "pool", "tier", "tag"}]`（仅当 `ssh_setup == true` 时经 `users.accessible_ssh_hosts` 下发本人有权使用的活跃实验室 SSH 主机，`ssh_setup == false` 时直接返回 `[]`；严格排除他人机、个人电脑/个人独立机、借用机、已归还机、出站 Agent 机、临时机与回环/本机，普通用户不泄露无权池名，绝不含私钥路径或凭据且未登录 401 零泄露，#861、#865）；`/api/disk` 返回总盘概况与本人共享盘目录，#211；`/api/avatar/<name>` 必须已登录，所有已登录用户共享已设头像并按账号名大小写不敏感解析，不存在或未设统一 `404`，#458、#487） |
 | `GET /api/host/<id>/series.json`、`GET /api/overview/occ.json?days=N`、`GET /api/disk/detail.json`（总览重字段按需只读接口，#528） | `read`（内外网登录态均可读，全部复走 `users.py` 唯一可见性与脱敏口径：`series.json` 对无权或不存在的主机统一回 `404` 防枚举；`occ.json` 的 `days` 钳位 `[1, 7]` 缺省 7 并经 `users.clean_occ` 脱敏他人项目；`disk/detail.json` 管理员返回完整 `owners[].units` 与 30 天 `hist`，普通用户严格经 `disk.person_storage` 仅返本人明细；均走签名 LRU 缓存与强 `ETag`/`304`，快照缺失回 `503`） |
 | `GET /fleet/<id>.json`（单台服务器 7 天曲线，#211） | `read`；管理员全部可读，普通用户仅本人持有的服务器可读（`own="fleet_srv"`，核 `users.need_holder`；他人或不存在统一 403） |
-| `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员 |
+| `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员（`/fleet/plan.json` 另支持可选查询参数 `gpus` 预览单容器 GPU 卡数与规格余量，#890） |
 | `POST /fleet/pools/refresh`（复用热登录态只读刷新平台资源池余量，#328） | `read`，只给管理员；仅主服务可写，公网入口另须开启账号许可（`users.can_ops`，命令行需 `admin` 令牌）；受 60 秒冷却节流与在途平台操作互斥，绝不自动登录 |
-| `POST /fleet/op/…`、`/fleet/probe/…`、`/renew/…`（平台操作） | `admin`，只给管理员；公网须开启账号许可 |
+| `POST /fleet/op/…`、`/fleet/probe/…`、`/renew/…`（平台操作） | `admin`，只给管理员；公网须开启账号许可（`POST /fleet/op/open` 另支持可选正整数 `gpus` 指定单容器 `allocatedQuantity` 且保持 `machineAmount=1`，#890） |
+| `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的自有未登记运行中 SCM 作业，#890） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，服务端经 `users.person_of` + `fleetboot.own_scm_job` + 平台账号二次校验严禁纳管他人作业或重复登记，写 `hosts.toml` + `boot.json` + 清旧主机密钥并自动拉起 worker |
 | `POST /sched/weight`（调度权重，#16） | `project`，只给管理员 |
 | `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
 | `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |
@@ -419,7 +420,7 @@ labmon records [项目 id] [--host H] [--cat C] [-q 词] [-n 30] [--json]   # �
 
 ### 管理员公网平台操作（#275）
 
-账号详情「公网平台操作」可按管理员开启或关闭，设置本身从内网入口修改（POST `/api/users/public-ops`，`name`、布尔 `enabled`）。本机也可执行 `labmon user public-ops <账号> on|off`。其余账号默认关闭；降为普通用户会清除此许可，再升管理员仍需重新开启。旧会话及令牌下一次请求生效，令牌仍需 admin 作用域。公网获准操作包括续租、探测、开关机、换人、保活、借还；代码部署、worker代码推送和池管理仍沿原入口限制。维护者部署时按生产实际账号启用，不在代码中按名字自动赋权。
+账号详情「公网平台操作」可按管理员开启或关闭，设置本身从内网入口修改（POST `/api/users/public-ops`，`name`、布尔 `enabled`）。本机也可执行 `labmon user public-ops <账号> on|off`。其余账号默认关闭；降为普通用户会清除此许可，再升管理员仍需重新开启。旧会话及令牌下一次请求生效，令牌仍需 admin 作用域。公网获准操作包括续租、探测、开关机、换人、保活、借还；代码部署、worker代码推送、池管理与未登记作业纳管（`POST /api/fleet/adopt`）仍沿原入口限制，只在内网入口开放。维护者部署时按生产实际账号启用，不在代码中按名字自动赋权。
 
 ### 账号「配本机 SSH」管理员开关（#865）
 

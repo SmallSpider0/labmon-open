@@ -2218,8 +2218,8 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
 
 @_hosts_edit
 def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str | None = None,
-                  holder: str | None = None) -> tuple[Path, str]:
-    """看板把一台换给自己：主机清单里有同一 ssh 与端口、已归还的自用主机就恢复它，否则照抄一台自用主机
+                  holder: str | None = None, *, update_label: bool = False) -> tuple[Path, str]:
+    """看板把一台换给自己或一键纳管自有平台作业：主机清单里有同一 ssh 与端口、已归还的自用主机就恢复它，否则照抄一台自用主机
     （写了 platform_job 的，连同 worker、保活检查等）加一块，改 id、label、ssh、port、platform_job、platform_pool。返回 (文件, 主机 id)。"""
     from .fleet import host_holder, legacy_person                # fleet 在上层 import 本模块
     p = hosts_file()
@@ -2235,6 +2235,8 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
                 raise ConfigError(f"{p} 里已有在用的主机 {bid}（{ssh}:{port}）")
             if holder is not None and host_holder(h, fleet) != holder:
                 keys["users"] = None                                     # 换了人：开给谁用是原来那人定的
+            if update_label and label:
+                keys["label"] = label
             updated = lines[:s + 1] + _set_keys(lines[s + 1:end], keys) + lines[end:]
             # 首次给旧主机写显式归属时，先把旧清单推断的人名固化。与主机改动同一次覆盖写。
             if holder is not None and not h.get("platform_holder") and fleet is not None and not fleet.get("me"):

@@ -56,7 +56,7 @@ function homeSessionPill() {
   const act = !barOn ? ploginPop(st === "ok" ? "续登" : "登录") : "";
   return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}</span>`;
 }
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover", "pools-refresh"]);
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
@@ -269,6 +269,12 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (["host", "who", "to", "ncat", "nres"].includes(d.lg)) return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
+  if (t.id === "fwgpus" && FWIZ) {
+    FWIZ.gpus = t.value;
+    if (/^\d+$/.test(t.value.trim()) && Number(t.value.trim()) >= 1) wizPreview();
+    else render(false);
+    return;
+  }
   if ("bok" in d && POP) { POP.ok = t.checked; return render(false); }
   if ("baway" in d && POP) { POP.away = t.checked; return borrowSync(); }
   if ("blight" in d && POP) { POP.light = t.checked; return render(false); }
@@ -296,7 +302,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   render(false);
 });
 let FDK = {};              // 人员抽屉里还没保存的共享盘提醒线（limit → 输入框里的字）
-const FIN = {fwnew: ["W", "newp"], fpname: ["P", "name"], fpimg: ["P", "image"], fpcmd: ["P", "run_cmd"], fpnote: ["P", "note"],
+const FIN = {fwnew: ["W", "newp"], fwgpus: ["W", "gpus"], fpname: ["P", "name"], fpimg: ["P", "image"], fpcmd: ["P", "run_cmd"], fpnote: ["P", "note"],
              dklim: ["K", "limit"]};
 const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : FPED, K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
@@ -377,6 +383,8 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
   if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
   if (e.key === "Enter" && e.target.id === "fwnew" && FWIZ) { e.preventDefault(); return fopAct("wiznew"); }
+  if (e.key === "Enter" && e.target.id === "fwgpus" && FWIZ) { e.preventDefault(); return /^\d+$/.test(e.target.value.trim()) && Number(e.target.value.trim()) >= 1 ? wizPreview() : render(false); }
+  if (e.key === "Enter" && !e.isComposing && POP?.k === "adopt" && e.target.dataset?.popField) { e.preventDefault(); return fopAct("adopt-go", {ids: [POP.id]}); }
   if (e.key === "Enter" && FIN[e.target.id]?.[0] === "P" && finOf(FIN[e.target.id])) {
     e.preventDefault(); return fopAct(["pedit", "pdef"].includes(POP?.k) ? "person-pop-save" : "psave");
   }
@@ -484,7 +492,18 @@ document.addEventListener("click", e => {
   const wp = e.target.closest?.("[data-wp]");
   if (wp && FWIZ) { FWIZ = {...FWIZ, person: wp.dataset.wp, err: null}; wizPreview(); return; }
   const ws = e.target.closest?.("[data-ws]");
-  if (ws && FWIZ && !ws.disabled) { FWIZ = {...FWIZ, spec: ws.dataset.ws, err: null}; wizPreview(); return; }
+  if (ws && FWIZ && !ws.disabled) {
+    const next = {...FWIZ, spec: ws.dataset.ws, err: null};
+    if (next.kind === "open") {
+      const specs = (next.pv?.specs?.length ? next.pv.specs : poolSpecs(next.pool)) || [];
+      const sp = specs.find(s => s.specificationId === ws.dataset.ws);
+      const lim = Number(sp?.specificationAmount) || 0;
+      if (lim > 0 && Number(next.gpus) > lim) next.gpus = lim;
+    }
+    FWIZ = next; wizPreview(); return;
+  }
+  const wg = e.target.closest?.("[data-wg]");
+  if (wg && FWIZ && !wg.disabled) { FWIZ = {...FWIZ, gpus: Number(wg.dataset.wg), err: null}; wizPreview(); return; }
   const ac = e.target.closest?.("[data-acc]");
   if (ac) { if (!ac.disabled && !ACC.busy) accAct(ac.dataset.acc, ac.dataset); return; }
   const sb = e.target.closest?.("[data-sess]");

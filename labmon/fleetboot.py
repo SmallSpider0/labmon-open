@@ -27,9 +27,12 @@ from . import platform as P
 from .config import active_hosts, all_hosts, fmt_dur, fmt_time, parse_time
 from .records import log_events
 from .state import load_json, save_json
-from .users import person_of
+from .users import people_of, person_of
 
 PORT_RANGE = (15151, 15199)
+GPU_MAX = 64
+_JOB_SEPS = ("-", "_", "~")
+_PLAT_USER_KEYS = ("userName", "loginName", "createBy", "creatorName", "accountName")
 OPEN_POOL_ONLY = "开机只选资源池开新的：关了机的服务器已从清单删掉（#632）"
 
 
@@ -413,11 +416,127 @@ def specs_from_pools(rows: list[dict] | None, pool_id) -> list[dict]:
     return out
 
 
+def parse_gpus(val) -> int | None:
+    """校验可选单容器 GPU 卡数（allocatedQuantity 唯一解析实现，#890）：空值返回 None；须为 1..GPU_MAX 整数，拒绝 bool/浮点/负数/0/非数字。"""
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    if isinstance(val, bool):
+        raise P.PlatformError("GPU 卡数须为正整数（至少 1 张）")
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise P.PlatformError(f"GPU 卡数须为正整数（至少 1 张）：{val}")
+        n = int(s)
+    else:
+        raise P.PlatformError(f"GPU 卡数须为正整数（至少 1 张）：{val!r}")
+    if n < 1 or n > GPU_MAX:
+        raise P.PlatformError(f"GPU 卡数须在 1–{GPU_MAX} 之间：{n}")
+    return n
+
+
+def gpus_of_clone(c: dict | None) -> int:
+    """从克隆配置读取单容器 GPU 卡数（cloneTaskRoleVOList[0].allocatedQuantity，缺省或无效回落 1）。"""
+    role = ((c or {}).get("cloneTaskRoleVOList") or [{}])[0]
+    v = role.get("allocatedQuantity") if isinstance(role, dict) else None
+    try:
+        return parse_gpus(v) or 1
+    except P.PlatformError:
+        return 1
+
+
+def _opt_int(v) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _matches_person_job(jn: str, pn: str) -> bool:
+    return jn == pn or any(jn.startswith(pn + sep) for sep in _JOB_SEPS)
+
+
+def own_scm_job(job_name: str | None, person: str | None, other_people=()) -> bool:
+    """判定未登记 SCM 作业名是否归属 person（唯一实现，#890）：
+    严格要求作业名精确等于 person（忽略大小写）或以 person + (-/_/~) 为边界前缀，
+    且不得命中名册/主机清单中的其他人员（避免短名误匹配他人作业）。"""
+    jn = str(job_name or "").strip().casefold()
+    pn = str(person or "").strip().casefold()
+    if not jn or not pn or not _matches_person_job(jn, pn):
+        return False
+    for raw in other_people or ():
+        op = str(raw or "").strip().casefold()
+        if not op or op == pn:
+            continue
+        if _matches_person_job(jn, op) and len(op) >= len(pn):
+            return False
+    return True
+
+
+def known_people_names(cfg: dict | None = None) -> set[str]:
+    """收集已知人员名（people.json、组内服务器与自用主机持有人、账号绑定人员），供自有作业归属互斥核验。"""
+    names: set[str] = set(F.registered_people().keys())
+    for s in slots(cfg):
+        if s.get("holder"):
+            names.add(str(s["holder"]))
+    for h in all_hosts():
+        if h.get("platform_job"):
+            nm = F.host_holder(h, cfg)
+            if nm:
+                names.add(str(nm))
+    for nm in people_of().values():
+        if nm:
+            names.add(str(nm))
+    return names
+
+
+def own_candidate_people(cfg: dict | None = None, account: str | None = None) -> list[str]:
+    """返回本次核对需要只读拉取未登记作业详情的自有人员列表：
+    包含发起账号绑定人员、已有自用主机持有人与管理员绑定人员（去重保序），确保多管理员场景下各自作业都能在核对后就绪。"""
+    out: list[str] = []
+    if account:
+        actor, err = person_of(account)
+        if actor and not err and actor not in out:
+            out.append(actor)
+    for h in all_hosts():
+        if h.get("platform_job"):
+            nm = F.host_holder(h, cfg)
+            if nm and str(nm) not in out:
+                out.append(str(nm))
+    from . import users as U
+    for rec in (U._read().get("users") or {}).values():
+        if isinstance(rec, dict) and rec.get("role") == "admin" and rec.get("person"):
+            nm = str(rec["person"])
+            if nm not in out:
+                out.append(nm)
+    return out
+
+
+def job_platform_user(j: dict | None) -> str | None:
+    """若 SCM 作业行携带创建者平台账号字段，提取其去空白值；无则返回 None。"""
+    if not isinstance(j, dict):
+        return None
+    for k in _PLAT_USER_KEYS:
+        v = j.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,
-               checked_at: float | None = None) -> tuple[bool | None, str]:
-    """核对规格在不在池里、有没有空位（fleetboot.check 与 preview 共用）。
-    freed：同池、同规格先停一台再开（停完会空出同规格 1 位，不要求此刻有空位）；改选别的规格或换节点时为 False。
+               checked_at: float | None = None, gpus: int | None = None,
+               freed_gpus: int | None = None) -> tuple[bool | None, str]:
+    """核对规格在不在池里、单容器卡数是否超规格上限及有没有足够空位（fleetboot.check 与 preview 共用，#890）。
+    freed：同池、同规格先停一台再开（缺省视为释放 1 卡；传入 freed_gpus 时按实际释放卡数计入）；改选别的规格或换节点时为 False。
+    gpus：请求的单容器 GPU 卡数（默认 1）；为避免排队，要求 specificationAmount >= gpus 且 quantityAvailable + freed_n >= gpus。
     cached：来自上次核对/查询的 pools.json；checked_at：pools.json 的更新时间。"""
+    try:
+        need = parse_gpus(gpus) or 1
+    except P.PlatformError as x:
+        return False, str(x)
     if not specs:
         if cached:
             return None, (f"上次查询（{fmt_time(checked_at)}）时该池暂无可用规格（可能已满）"
@@ -428,17 +547,34 @@ def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, c
     sp = spec_of(specs, spec_id)
     if sp is None:
         return False, f"池里没有规格 {spec_id}"
+    sp_name = sp.get("specificationName") or spec_id
     avail = sp.get("quantityAvailable")
+    amount = sp.get("specificationAmount")
+    avail_n, amount_n = _opt_int(avail), _opt_int(amount)
+    if amount_n is not None and amount_n > 0 and need > amount_n:
+        return False, f"{sp_name}，请求 {need} 卡超过规格上限 {amount_n} 卡"
+    freed_n = int(freed_gpus) if freed_gpus is not None else (1 if freed else 0)
     q = "；不可排队" if str(sp.get("isSchedule")) == "0" else f"；排队 {sp.get('queueNum')}" if sp.get("queueNum") else ""
-    ok = True if freed or avail is None else int(avail or 0) >= 1
+    ok = True if avail_n is None else (avail_n + freed_n) >= need
     when = "上次核对时空" if cached else "空"
-    return ok, f"{sp.get('specificationName') or spec_id}，{when} {avail} / {sp.get('specificationAmount')}{q}"
+    if need == 1:
+        return ok, f"{sp_name}，{when} {avail} / {amount}{q}"
+    if ok:
+        return True, f"{sp_name}，需要 {need} 卡，{when} {avail} / {amount}{q}"
+    extra = f"（停旧释放 {freed_n} 卡后仍不足）" if freed_n > 0 else ""
+    return False, f"{sp_name}，需要 {need} 卡，但{when} {avail} / {amount}{extra}{q}"
 
 
-def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int, spec: str | None = None) -> dict:
-    """模板作业的克隆配置 → 要提交的配置：改作业名、镜像、启动命令、规格（spec 给了才换，否则沿用原规格），端口只留 22→port（别的映射在新服务器上可能撞）。"""
+def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port: int,
+            spec: str | None = None, gpus: int | None = None) -> dict:
+    """模板作业的克隆配置 → 要提交的配置：改作业名、镜像、启动命令、规格（spec 给了才换，否则沿用原规格），
+    可选单容器 GPU 卡数 gpus（缺省沿用模板 allocatedQuantity；显式传入时写入 allocatedQuantity 且保持 machineAmount = 1，#890），
+    端口只留 22→port（别的映射在新服务器上可能撞）。"""
+    qty = parse_gpus(gpus)
     c = copy.deepcopy(base)
     c["taskName"] = name
+    if qty is not None:
+        c["machineAmount"] = 1
     for role in c.get("cloneTaskRoleVOList") or []:
         if image:
             role["imageName"] = image
@@ -446,6 +582,8 @@ def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port:
             role["runCmd"] = run_cmd
         if spec:
             role["specificationId"] = spec
+        if qty is not None:
+            role["allocatedQuantity"] = qty
         p22 = next((p for p in role.get("cloneTaskHostPortDTOList") or [] if str(p.get("containerPort")) == "22"), None)
         role["cloneTaskHostPortDTOList"] = [{**(p22 or {"environmentPortName": "OTHER"}), "containerPort": "22", "hostPort": str(port)}]
     return c
@@ -454,7 +592,7 @@ def compose(base: dict, name: str, image: str | None, run_cmd: str | None, port:
 def summary(c: dict) -> dict:
     role = (c.get("cloneTaskRoleVOList") or [{}])[0]
     return {"name": c.get("taskName"), "image": role.get("imageName"), "run_cmd": role.get("runCmd"), "pool_id": c.get("poolId"),
-            "spec": role.get("specificationId"), "env": c.get("envMap") or None,
+            "spec": role.get("specificationId"), "gpus": gpus_of_clone(c), "env": c.get("envMap") or None,
             "volumes": [f"{v.get('storagePath')} → {v.get('mountPath')}（{v.get('perm')}）" for v in c.get("cloneStorageVolumeVOList") or []],
             "port": next((p.get("hostPort") for p in role.get("cloneTaskHostPortDTOList") or [] if str(p.get("containerPort")) == "22"), None)}
 
@@ -589,18 +727,28 @@ def find_image(cli: P.Client, image: str, human=lambda: None) -> tuple[bool | No
     return False, f"{repo} 里没有标签 {tag}"
 
 
-def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False) -> list[dict]:
-    """提交前逐项核对（只读）：[{"item", "ok": True/False/None, "note"}]。freed：同池同规格先停一台再开（不要求现在有空位）。"""
+def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False,
+          freed_gpus: int | None = None) -> list[dict]:
+    """提交前逐项核对（只读）：[{"item", "ok": True/False/None, "note"}]。freed：同池同规格先停一台再开（按 freed_gpus 或默认 1 计入空出卡数）。"""
     s = summary(c)
     out = [{"item": "作业名", "ok": bool(P.NAME_RE.match(s["name"] or "")), "note": s["name"]},
            {"item": "端口", "ok": bool(s["port"]) and P.PORTS[0] <= int(s["port"]) <= P.PORTS[1], "note": f"22→{s['port']}"}]
+    role0 = (c.get("cloneTaskRoleVOList") or [{}])[0]
+    raw_qty = role0.get("allocatedQuantity") if isinstance(role0, dict) else None
+    req_gpus = s["gpus"]
+    if raw_qty is not None:
+        try:
+            req_gpus = parse_gpus(raw_qty) or 1
+        except P.PlatformError as x:
+            out.append({"item": "GPU 卡数", "ok": False, "note": str(x)})
+            req_gpus = 1
     human()
     pool_id = c.get("poolId")
     specs = cli.specs(pool_id)
     if pool_id and not _has_spec_id(specs):
         human()
         specs = specs_from_pools(cli.pools(), pool_id) or specs
-    ok, note = check_spec(specs, s["spec"], freed=freed)
+    ok, note = check_spec(specs, s["spec"], freed=freed, gpus=req_gpus, freed_gpus=freed_gpus)
     out.append({"item": "规格", "ok": ok, "note": note})
     human()
     vols = cli.volumes()
@@ -732,13 +880,14 @@ def settings_of(pp: dict) -> tuple[str | None, str | None, str]:
 
 
 def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = None, pool: str | None = None,
-            tcp=tcp_open, *, account: str | None = None, spec: str | None = None) -> dict:
-    """向导里的预览：要提交的参数、挑出的端口、可选规格、本地能核对的各项（真正提交前还会连平台再核一次，端口也再探一次）。
+            tcp=tcp_open, *, account: str | None = None, spec: str | None = None, gpus=None) -> dict:
+    """向导里的预览：要提交的参数、挑出的端口、可选规格与 GPU 卡数、本地能核对的各项（真正提交前还会连平台再核一次，端口也再探一次）。
     端口试连的结果按 tcp_cached 缓存：页面每改一下就取一次预览，不能每次都去连节点的 sshd。"""
     if kind not in ("open", "swap", "move"):
         raise P.PlatformError(f"不支持这种向导预览：{kind}")
     if kind == "open" and sid:
         raise P.PlatformError(OPEN_POOL_ONLY)
+    req_gpus = parse_gpus(gpus)
     srv = {s["id"]: s for s in slots(cfg)}
     old = srv.get(sid) if sid else None
     if old is None and sid:
@@ -788,9 +937,10 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
         port = None
         items.append({"item": "端口", "ok": False, "note": str(x)})
     img, cmd, src = settings_of(pp)
-    c = compose(base, job_n or "?", img, cmd, port or 0, spec=chosen_spec)
+    orig_gpus = gpus_of_clone(base)
+    c = compose(base, job_n or "?", img, cmd, port or 0, spec=chosen_spec, gpus=req_gpus if kind == "open" else None)
     same_spec = bool(orig_spec and chosen_spec == orig_spec)
-    out.update(summary(c), spec=chosen_spec, spec_name=spec_name(specs, chosen_spec), nodes=nodes,
+    out.update(summary(c), spec=chosen_spec, spec_name=spec_name(specs, chosen_spec), orig_gpus=orig_gpus, nodes=nodes,
                sid=sid_of(nodes[0], port) if port and len(nodes) == 1 and same_spec else None, image_src=src, job=job_n)
     if kind == "move":
         out["after"] = (f"换好后原自用主机 {old['id']} 标成已归还，新节点接入自用（照抄现有自用主机，worker 自动拉起；原来的队列登记可到新主机页接上）" if mine
@@ -828,6 +978,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     elif kind == "move" and orig_spec and same_spec:
         items.append({"item": "规格", "ok": False, "note": f"与当前规格（{spec_name(specs, orig_spec)}）相同：原地重启请用「续租」"})
     elif chosen_spec:
-        ok, note = check_spec(specs, chosen_spec, freed=bool(stopping and same_spec), cached=True, checked_at=info.get("t"))
+        ok, note = check_spec(specs, chosen_spec, freed=bool(stopping and same_spec), cached=True, checked_at=info.get("t"),
+                              gpus=out.get("gpus"), freed_gpus=orig_gpus if (stopping and same_spec) else 0)
         items.append({"item": "规格", "ok": ok, "note": note})
     return out

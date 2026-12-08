@@ -416,6 +416,8 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
         raise P.PlatformError(f"要选看板认得的资源池：{kw.get('pool')}")
     if kind in ("swap", "move", "open"):
         kw["spec"] = str(kw.get("spec") or "").strip() or None
+    if kind == "open" or kw.get("gpus") not in (None, ""):
+        kw["gpus"] = FB.parse_gpus(kw.get("gpus"))
     if kind == "move":
         if not kw["spec"]:
             raise P.PlatformError("换节点要选目标规格")
@@ -464,6 +466,8 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
     spec_label = None
     if kind in ("swap", "open") and kw.get("person"):
         what = f"{what} → {kw['person']}"
+        if kind == "open" and kw.get("gpus") and kw["gpus"] > 1:
+            what = f"{what}（{kw['gpus']} 卡）"
     elif kind == "move" and kw.get("spec"):
         pl = sl[ids[0]]["pool"] if ids and ids[0] in sl else None
         spec_label = FB.spec_name(FB.pool_specs(pl), kw["spec"]) if pl else kw["spec"]
@@ -472,6 +476,8 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
     fn = {"sync": run_sync, "renew": run_renew, "ka": run_ka, "off": run_swap, "swap": run_swap, "move": run_swap, "open": run_swap, "borrow": run_borrow, "recover": run_recover}[kind]
     if kind != "sync":
         kw["ids"] = ids
+    if fn is run_sync:
+        kw["account"] = account
     if fn is run_swap:
         kw.update(kind=kind, account=account)
     if fn is run_borrow:
@@ -486,7 +492,7 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
             return "看板服务马上要重启（刚部署了新代码），等它起来再做"
         st.clear()
         st.update(kind=kind, t0=round(time.time()), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
-                  person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label,
+                  person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
                   servers={i: {} for i in ids}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
         th.start()                                    # 写进 op.json 的同时拉起线程：op() 按线程判活，中间不留空档
         return ""
@@ -639,9 +645,11 @@ def find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | No
     return _find_job(cli, jobs, s, human)[:3]
 
 
-def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict) -> dict:
+def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict,
+              unlisted_meta: dict[str, dict] | None = None) -> dict:
     """与平台核对的比对（纯函数，不连平台）。running：平台上运行中的作业；found：各台（sl 里的）找到的作业与详情 {id: (作业, from_detail 的字段)}；
-    old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id。
+    old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
+    unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
     返回 changes [(id, 规格变了的说明)]（镜像、CPU、内存、硬盘、IP 与上次存的不同）、rows（平台上运行中的作业，带登记到的 sid，
     自用主机写“自用 <id>”，没登记的 None）、pools（各池运行中台数）、public（公用池台数）、issues（没登记的作业、公用池超全组上限）。"""
     changes = []
@@ -654,11 +662,21 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
                 changes.append((s["id"], f"{s['holder']}（{s['id']}）的{name}由 {o[k]} 变为 {d[k]}"))
     mine = {s["id"] for s in sl if s.get("mine")}
     by_id = {j.get("id"): (f"自用 {sid}" if sid in mine else sid) for sid, (j, _) in found.items()}
+    meta_map = unlisted_meta or {}
     rows, pools, issues = [], {}, []
     for j in running:
-        sid = by_id.get(j.get("id")) or (f"自用 {own[j.get('taskName')]}" if j.get("taskName") in own else None)
-        rows.append({"id": j.get("id"), "name": j.get("taskName"), "pool": j.get("poolName"), "created": j.get("createTime"),
-                     "left": j.get("unusedTime"), "sid": sid})
+        jid = j.get("id")
+        sid = by_id.get(jid) or (f"自用 {own[j.get('taskName')]}" if j.get("taskName") in own else None)
+        row = {"id": jid, "name": j.get("taskName"), "pool": j.get("poolName"), "created": j.get("createTime"),
+               "left": j.get("unusedTime"), "sid": sid}
+        if sid is None:
+            extra = meta_map.get(jid) or {}
+            for k, v in extra.items():
+                if k not in row and v is not None:
+                    row[k] = v
+            if "platform_user" not in row and (pu := FB.job_platform_user(j)):
+                row["platform_user"] = pu
+        rows.append(row)
         pools[j.get("poolName")] = pools.get(j.get("poolName"), 0) + 1
         if sid is None:
             issues.append(f"平台上运行中、看板没登记：{j.get('taskName')}（{j.get('poolName')}，{_created(j)} 创建）")
@@ -668,7 +686,8 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues}
 
 
-def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pace: float = 3, t: float | None = None) -> None:
+def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pace: float = 3, t: float | None = None,
+             account: str | None = None) -> None:
     r = _Run(pace)
     try:
         url, user = platform_conf(cfg)
@@ -719,7 +738,45 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
             issues.append(f"读资源池与镜像没成功：{x}")
             r.step(f"没读成：{x}")
         own = {h.get("platform_job"): h["id"] for h in active_hosts() if h.get("platform_job")}
-        rec = reconcile(cfg, sl, running, found, old, own)
+        unlisted_meta: dict[str, dict] = {}
+        found_ids = {j.get("id") for j, _ in found.values()}
+        own_cands = FB.own_candidate_people(cfg, account)
+        all_ppl = FB.known_people_names(cfg)
+        all_hs = C.all_hosts()
+        for j in running:
+            jid = j.get("id")
+            if jid in found_ids or j.get("taskName") in own:
+                continue
+            row_user = FB.job_platform_user(j)
+            if row_user and row_user != user:
+                unlisted_meta[jid] = {"platform_user": row_user, "other_account": True}
+                continue
+            matched_owner = next((p for p in own_cands if FB.own_scm_job(j.get("taskName"), p, all_ppl)), None)
+            if not matched_owner:
+                continue
+            meta = {"owner": matched_owner, "platform_user": row_user or user}
+            try:
+                r.human()
+                roles = cli.roles(jid)
+                d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
+                ip = d.get("ip")
+                p22 = (d.get("ports") or {}).get("22")
+                port = int(p22) if p22 and str(p22).isdigit() and P.PORTS[0] <= int(p22) <= P.PORTS[1] else None
+                ssh = FB.ext_host(ip, cfg) if ip else None
+                restore = next((str(h["id"]) for h in all_hs if h.get("returned") and ssh and port
+                                and h.get("ssh") == ssh and int(h.get("port") or 0) == port), None)
+                suggested = restore or (FB.sid_of(ssh, port) if ssh and port else None)
+                for k, v in (("ip", ip), ("ssh", ssh), ("port", port), ("gpu", d.get("gpu")), ("image", d.get("image")),
+                             ("cpu", d.get("cpu")), ("memory", d.get("memory")), ("disk", d.get("disk")),
+                             ("suggested_id", suggested), ("restore_id", restore)):
+                    if v is not None:
+                        meta[k] = v
+            except P.AuthError:
+                raise
+            except Exception as x:  # noqa: BLE001 — 单条自有未登记作业详情失败不阻断核对
+                issues.append(f"读取未登记作业 {j.get('taskName')} 详情没成功：{x}")
+            unlisted_meta[jid] = meta
+        rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta)
         issues += rec["issues"]
         res = {"t": round(t), "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]]}
         F.state_dir().mkdir(parents=True, exist_ok=True)
@@ -729,6 +786,190 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
         r.done(f"{len(issues)} 处对不上" if issues else "都对得上")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面显示原因
         r.fail(x)
+
+
+def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, label: str | None = None,
+                   cfg: dict | None = None, client=None, forget_fn=None, t: float | None = None) -> dict:
+    """将「与平台核对」发现的自有未登记运行中 SCM 作业一键纳管为当前管理员的自用主机（唯一实现，#890）：
+    - 强制过服务租约 LS.need()（备节点拒绝）；
+    - 强制经账号库 users.person_of(account) 二次校验本人归属与平台账号一致（绝不信前端传参，严禁纳管他人作业）；
+    - 优先复用热登录态实时复核作业仍在运行并补拉克隆配置，无热态时回退 platform.json 核对缓存；
+    - 严格防重后复用 config.add_mine_host 写回 hosts.toml，更新 boot.json / platform.json，清旧 host key 与拉起冷却。"""
+    from . import overview as O
+    from . import users as U
+    from .worker.pure import POOL, is_pool_id
+
+    LS.need("纳管平台作业")
+    cfg = cfg if cfg is not None else F.conf()
+    if not cfg:
+        raise U.Denied(404, "主机清单里没有 [fleet] 段")
+    if op().get("active"):
+        raise P.PlatformError("正在操作平台，等它做完")
+    jid = str(job_id or "").strip()
+    if not jid:
+        raise U.Denied(400, "缺少要纳管的平台作业 id")
+    actor, err = person_of(account)
+    if err or not actor:
+        raise U.Denied(403, err or "当前账号未绑定组内人员，无法确认自有作业归属")
+    custom_id = str(host_id or "").strip() or None
+    if custom_id is not None:
+        if not P.SSH_SEG_RE.fullmatch(custom_id) or ".." in custom_id:
+            raise U.Denied(400, f"主机 id 格式不对（只能用字母、数字、. _ -，最多 64 个字符）：{custom_id}")
+        if custom_id == POOL or is_pool_id(custom_id):
+            raise U.Denied(400, f"主机 id 不能使用保留算力池名：{custom_id}")
+    custom_label = str(label or "").strip() or None
+    if custom_label is not None:
+        if len(custom_label) > C.TITLE_MAX or any(ch in custom_label for ch in ("\r", "\n")):
+            raise U.Denied(400, f"显示标签不能换行，最多 {C.TITLE_MAX} 个字")
+
+    plat = platform_state()
+    row = next((x for x in (plat.get("running") or []) if str(x.get("id")) == jid), None)
+    if row is None:
+        raise U.Denied(404, "在最近一次平台核对结果里找不到该运行中作业：请先「与平台核对」")
+    if row.get("sid"):
+        raise P.PlatformError(f"作业 {row.get('name')} 已在看板登记（{row['sid']}），不能重复纳管")
+
+    job_name = str(row.get("name") or "").strip()
+    pool = str(row.get("pool") or "").strip()
+    if not job_name or not pool:
+        raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
+    _, plat_user = platform_conf(cfg)
+    row_plat_user = str(row.get("platform_user") or "").strip() or None
+    if row_plat_user and row_plat_user != plat_user:
+        raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{row_plat_user}），严禁纳管他人作业")
+    all_ppl = FB.known_people_names(cfg)
+    if not FB.own_scm_job(job_name, actor, all_ppl):
+        raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
+
+    now = time.time() if t is None else t
+    _restore()
+    cli = client if client is not None else SESS.get("cli")
+    if cli is not None:
+        at = SESS.get("at") if cli is SESS.get("cli") else None
+        until = P.token_exp(getattr(cli, "token", None), at)
+        if until is not None and until - now <= 600:
+            cli = None
+
+    detail: dict = {}
+    clone_cfg: dict | None = None
+    created = row.get("created")
+    if cli is not None:
+        try:
+            js = [x for x in cli.jobs(job_name) if str(x.get("id")) == jid and x.get("taskName") == job_name and x.get("poolName") == pool]
+            live_j = next((x for x in js if _running(x)), None)
+            if live_j is None:
+                raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
+            live_u = FB.job_platform_user(live_j)
+            if live_u and live_u != plat_user:
+                raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{live_u}），严禁纳管他人作业")
+            if live_j.get("userId") and cli.user_id and str(live_j.get("userId")) != str(cli.user_id):
+                raise U.Denied(403, f"作业 {job_name} 属于其他平台用户，严禁纳管他人作业")
+            created = live_j.get("createTime") or created
+            roles = cli.roles(jid)
+            detail = from_detail({"workTaskRoleVOList": roles, "poolName": pool, "createTime": created})
+            p22 = (detail.get("ports") or {}).get("22")
+            if p22 and str(p22).isdigit():
+                try:
+                    c_raw = cli.clone(jid)
+                    if (c_raw or {}).get("taskName") == job_name and P.clone_port_ok(c_raw, int(p22)):
+                        clone_cfg = c_raw
+                except P.AuthError:
+                    raise
+                except Exception:  # noqa: BLE001 — 克隆只读补全失败不阻断纳管，后续核对可再补
+                    clone_cfg = None
+        except P.AuthError as x:
+            if SESS.get("cli") is cli:
+                logout(f"纳管核对时平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now)
+            raise P.PlatformError(f"平台登录已失效，无法复核作业状态：{x}") from None
+    else:
+        for k in ("ip", "gpu", "image", "cpu", "memory", "disk"):
+            if row.get(k) is not None:
+                detail[k] = row[k]
+        if row.get("port") is not None:
+            detail["ports"] = {"22": str(row["port"])}
+        if created:
+            detail["created"] = created
+        detail["pool"] = pool
+
+    ip = detail.get("ip")
+    p22 = (detail.get("ports") or {}).get("22")
+    if not ip or not p22 or not str(p22).isdigit():
+        raise P.PlatformError("缺少该作业的节点 IP 或 22 端口映射：请先确认作业映射了 SSH 端口，并登录平台重新「与平台核对」")
+    port = int(p22)
+    if not (P.PORTS[0] <= port <= P.PORTS[1]):
+        raise P.PlatformError(f"该作业映射端口 {port} 不在平台允许范围 {P.PORTS[0]}–{P.PORTS[1]} 内")
+    ssh = FB.ext_host(str(ip), cfg)
+    if not ssh:
+        raise P.PlatformError(f"作业在 {ip} 上，不知道本机怎么连它：请先确认主机清单里有同网段主机")
+
+    # 严格防重：不得覆盖在用 [[hosts]] 或 [[fleet.servers]]，也不得重复登记同一作业
+    for s in cfg.get("servers") or []:
+        if s.get("ssh") == ssh and int(s.get("port") or 0) == port:
+            raise P.PlatformError(f"{ssh}:{port} 已登记为组内服务器 {s['id']}（{s.get('holder')}），不能重复纳管")
+        if s.get("job") == job_name and s.get("pool") == pool:
+            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为组内服务器 {s['id']}，不能重复纳管")
+    for h in active_hosts():
+        if h.get("ssh") == ssh and int(h.get("port") or 22) == port:
+            raise P.PlatformError(f"{ssh}:{port} 已登记为在用主机 {h['id']}，不能重复纳管")
+        if h.get("platform_job") == job_name and h.get("platform_pool") == pool:
+            raise P.PlatformError(f"作业 {job_name}（{pool}）已登记为在用主机 {h['id']}，不能重复纳管")
+    active_ids = {str(h["id"]) for h in active_hosts()} | {str(s["id"]) for s in cfg.get("servers") or []}
+    for bid, be in boot().items():
+        if bid in active_ids and str(be.get("job_id") or "") == jid:
+            raise P.PlatformError(f"平台作业 {jid} 已登记在主机 {bid} 上，不能重复纳管")
+
+    all_hs = C.all_hosts()
+    restore_host = next((h for h in all_hs if h.get("returned") and h.get("ssh") == ssh and int(h.get("port") or 22) == port), None)
+    if custom_id is not None:
+        if any(str(s["id"]) == custom_id for s in cfg.get("servers") or []):
+            raise P.PlatformError(f"主机 id {custom_id} 已被组内服务器占用")
+        if any(str(h["id"]) == custom_id and h is not restore_host for h in all_hs):
+            raise P.PlatformError(f"主机清单里已有主机 id {custom_id}，请换一个 id")
+
+    target_id = custom_id or (str(restore_host["id"]) if restore_host else FB.sid_of(ssh, port))
+    target_label = custom_label or f"{target_id}（自用）"
+    _, hid = C.add_mine_host(target_id, job_name, ssh, port, pool, target_label, actor, update_label=bool(custom_label))
+    saved_host = next((h for h in active_hosts() if str(h["id"]) == hid), {})
+    final_label = str(saved_host.get("label") or target_label)
+
+    def upd_boot(b):
+        e = b.setdefault(hid, {})
+        e.pop("dropped", None)
+        e.update(detail, holder=actor, job=job_name, job_id=jid, pool=pool,
+                 ports={"22": str(port), **(detail.get("ports") or {})},
+                 src="平台纳管", t=round(now))
+        if created:
+            e["created"] = created
+        if clone_cfg is not None:
+            e.update(clone=clone_cfg, clone_job=jid, clone_t=round(now))
+
+    F.edit_state("boot.json", upd_boot)
+    _clear_stopped(hid)
+
+    unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
+
+    def upd_plat(d):
+        for item in d.get("running") or []:
+            if str(item.get("id")) == jid:
+                item["sid"] = f"自用 {hid}"
+                for k in ("suggested_id", "restore_id"):
+                    item.pop(k, None)
+        if d.get("issues"):
+            d["issues"] = [m for m in d["issues"] if not str(m).startswith(unlisted_prefix)]
+
+    F.edit_state("platform.json", upd_plat)
+
+    tgt = next((s for s in FB.mine(cfg) if s["id"] == hid),
+               {"id": hid, "ssh": ssh, "port": port, "mine": True,
+                "known_hosts": saved_host.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts")})
+    (forget_fn or F.forget)(tgt)
+    O.clear_relaunch(hid)
+    F._event("fleet_boot", hid, f"{actor}（{hid}）平台纳管：接管运行中作业 {job_name}（{pool}，22→{port}）", now, actor)
+    msg = (f"已纳管为自用主机 {hid}（{ssh}:{port}），已清理旧主机密钥，看板下一轮采集将自动拉起 worker"
+           + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
+    return {"id": hid, "label": final_label, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
+            "holder": actor, "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "restored": bool(restore_host),
+            "msg": msg, "ops": view(cfg, t=now)}
 
 
 # ---------- 续租、开保活 ----------
@@ -1240,10 +1481,10 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_min
 
 
 def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | None, prev: dict | None, pool: str | None, name: str, tcp,
-             *, kind: str = "swap", spec: str | None = None) -> dict:
+             *, kind: str = "swap", spec: str | None = None, gpus: int | None = None) -> dict:
     """换人、换节点、开机：拼好要提交的新作业并逐项核对（不提交）。模板：换人/换节点克隆旧作业，开机用这个池的模板作业；
-    数配额、定作业名（同名在跑就加后缀）、挑端口（接替的那台的端口优先，没登记的运行中作业占的也避开）、核对规格、挂载卷、镜像。
-    返回 {job 作业名, pool, port, c 克隆配置, nodes 池的节点, spec, spec_name, note 核对步骤的说明}；有一项不对就抛错，什么都没动。"""
+    数配额、定作业名（同名在跑就加后缀）、挑端口（接替的那台的端口优先，没登记的运行中作业占的也避开）、核对规格与卡数、挂载卷、镜像。
+    返回 {job 作业名, pool, port, c 克隆配置, nodes 池的节点, spec, spec_name, gpus, note 核对步骤的说明}；有一项不对就抛错，什么都没动。"""
     pl = prev["pool"] if prev else pool
     if old:
         r.human()
@@ -1255,6 +1496,8 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
         if base is None:
             raise P.PlatformError(f"开机参数里没有 {pl} 的克隆配置做模板：先与平台核对；什么都没动")
     orig_spec = FB.summary(base)["spec"]
+    orig_gpus = FB.gpus_of_clone(base)
+    req_gpus = FB.parse_gpus(gpus)
     spec = (spec or "").strip() or None
     if kind == "move":
         if not spec:
@@ -1275,18 +1518,19 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
     port, why = FB.pick_port(cfg, nodes, used, int(prev["port"]) if prev else FB.back_port(cfg, pl, name), [(old["ssh"], old["port"])] if old else [], tcp,
                              what="原端口" if prev else "上次的端口")
     img, cmd, _ = FB.settings_of(pp)
-    c = FB.compose(base, job, img, cmd, port, spec=target_spec)
+    c = FB.compose(base, job, img, cmd, port, spec=target_spec, gpus=req_gpus if kind == "open" else None)
     same_spec = bool(orig_spec and target_spec == orig_spec)
-    checks = FB.check(cli, c, r.human, freed=bool(old and same_spec))
+    checks = FB.check(cli, c, r.human, freed=bool(old and same_spec), freed_gpus=orig_gpus if (old and same_spec) else 0)
     bad = [x for x in checks if x["ok"] is False]
     if bad:
         raise P.PlatformError("；".join(f"{x['item']}：{x['note']}" for x in bad) + "；什么都没动")
     sp_chk = next((x for x in checks if x["item"] == "规格"), None)
     sp_note = sp_chk["note"] if sp_chk and sp_chk.get("ok") is True else None
     sp_label = sp_note.split("，", 1)[0] if sp_note and "，" in sp_note else FB.spec_name(FB.pool_specs(pl), target_spec)
-    return {"job": job, "pool": pl, "port": port, "c": c, "nodes": nodes, "spec": target_spec, "spec_name": sp_label,
+    final_gpus = FB.summary(c)["gpus"]
+    return {"job": job, "pool": pl, "port": port, "c": c, "nodes": nodes, "spec": target_spec, "spec_name": sp_label, "gpus": final_gpus,
             "note": f"开 {name}" + (f"（作业名 {job}）" if job != name else "") + f"：{FB.summary(c)['image']}"
-            + (f"，规格 {sp_label}" if sp_label else "") + f"，端口 {port}（{why}）"}
+            + (f"，规格 {sp_label}" if sp_label else "") + (f"，{final_gpus} 卡" if final_gpus and final_gpus > 1 else "") + f"，端口 {port}（{why}）"}
 
 
 def _mark_off(hosts: dict, old: dict, oj: dict | None, t1: float, *, drop: bool = True) -> None:
@@ -1435,7 +1679,8 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
         msg = f"{name}（{nsid}）开机：新作业 {_created(nj)} 创建{was}"
     F._event("fleet_boot", nsid, msg + (f"，作业名 {job}" if job != name else "") + ("，接成自用主机" if to_me else ""), t1, name)
     conn = {"sid": nsid, "holder": name, "cmd": f"ssh -p {nport} {node}", "image": FB.summary(plan["c"])["image"],
-            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "mine": to_me, "reused": bool(reused)}
+            "spec": plan.get("spec_name") or FB.summary(plan["c"])["spec"], "gpus": FB.summary(plan["c"])["gpus"],
+            "mine": to_me, "reused": bool(reused)}
     F.edit_state("op.json", lambda st: st.update(conn=conn))
     return new, conn
 
@@ -1450,7 +1695,7 @@ def _mine_host_spec(hid: str, tgt: dict) -> dict:
 
 
 def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "swap", person: str | None = None,
-             pool: str | None = None, spec: str | None = None, ack=(), password=P.password,
+             pool: str | None = None, spec: str | None = None, gpus: int | None = None, ack=(), password=P.password,
              pace: float = 3, poll: float = 20, fast: float = 6, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
              probe=_probe, probe_mine=_probe_mine, ssh_fn=None, forget_fn=None, tcp=None, hosts=None, t: float | None = None,
              account: str | None = None, clear_ovr=None) -> None:
@@ -1508,7 +1753,7 @@ def run_swap(cfg: dict, cli: P.Client, code: str | None, ids=(), kind: str = "sw
                 to_me = bool(name and actor and name.casefold() == actor.casefold())
                 if to_me:
                     name = actor
-            plan = _new_job(r, cli, cfg, old, oj, prev, pool, name, tcp, kind=kind, spec=spec)
+            plan = _new_job(r, cli, cfg, old, oj, prev, pool, name, tcp, kind=kind, spec=spec, gpus=gpus)
             notes.append(plan["note"])
         r.step("；".join(notes))
         if old:
@@ -2264,6 +2509,7 @@ def _pools_data(cfg: dict | None, info: dict | None = None) -> dict:
                        "known": name in known_set,
                        "private": FB.is_private(cfg, name) if cfg else False,
                        "ref": rsid, "spec": FB.summary(base)["spec"] if base else None,
+                       "gpus": FB.gpus_of_clone(base) if base else 1,
                        "hosts": p.get("hosts") or [], "specs": p.get("specs") or [],
                        "nodes": FB.pool_nodes(cfg, name) if cfg else []}
     return pools

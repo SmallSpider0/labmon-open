@@ -639,6 +639,9 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pop-ck { display: block; margin-top: 6px; }
 @media (min-width: 861px) { .pop:has(> .pform) { width: min(560px, calc(100vw - 32px)); max-width: none; } }   /* 人员设置（镜像、启动命令）：宽一些，输入框不截断（#15）；窄屏照常贴底 */
 @media (min-width: 861px) { .pop:has(> .pools-pop) { width: min(500px, calc(100vw - 32px)); max-width: none; } }   /* 资源池余量弹窗（#328） */
+@media (min-width: 861px) { .pop:has(> .adopt-pop) { width: min(460px, calc(100vw - 32px)); max-width: none; } }   /* 纳管自有平台作业浮窗（#890） */
+.adopt-pop { display: flex; flex-direction: column; gap: 8px; }
+.utbl td { vertical-align: middle; }
 @media (min-width: 861px) { .pop:has(> .push-pop-form) { width: min(420px, calc(100vw - 32px)); max-width: none; max-height: 75vh; overflow-y: auto; overscroll-behavior: contain; } }   /* 推送配置弹窗（#811） */
 .pools-pop { display: flex; flex-direction: column; gap: 8px; max-height: min(65vh, 480px); overflow: auto; }
 .pp-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--bg) 45%, var(--card)); }
@@ -1263,7 +1266,9 @@ a.btn { display: inline-flex; align-items: center; }
 .pchip:disabled { opacity: .55; cursor: not-allowed; }
 .pchip:disabled:hover { background: var(--card); }
 .spchip { padding: 5px 10px; min-width: 108px; }
-.spchip.zero .pc-t span { color: var(--warn); }
+.spchip.zero .pc-t span, .gpchip.zero .pc-t span { color: var(--warn); }
+.gpchip { padding: 5px 10px; min-width: 58px; justify-content: center; text-align: center; }
+.gpu-in { width: 76px; }
 /* 统一主机页选项卡与指标摘要条（#775）；不在平台服务器页时操作面板缩成一条 */
 .ftabs { display: flex; gap: 2px; align-self: stretch; margin: -10px 0 -11px 14px; overflow-x: auto; scrollbar-width: none; }
 .ftab { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; border-bottom: 2px solid transparent;

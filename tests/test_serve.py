@@ -1519,6 +1519,61 @@ class AuthTest(unittest.TestCase):
         with mock.patch.object(S.LS, "primary", return_value=False):
             self.assertEqual(self.call(self.lan + "/fleet/pools/refresh", {}, tok=read_tok)[0], 409)
 
+    def test_fleet_open_gpus_and_adopt_routes_auth_matrix(self):
+        """#890：plan.json 与 /fleet/op/open 透传并校验 gpus；POST /api/fleet/adopt 严格内网管理员（admin=True, lan=True）、备节点 409 standby、拒绝他人作业。"""
+        adm_tok = make_token("boss", scopes=("read", "project", "admin"))
+        proj_tok = make_token("boss", scopes=("read", "project"))
+        amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+        U.set_public_ops("boss", True, "boss")
+
+        # 1) GET /fleet/plan.json 与 POST /fleet/op/open 透传 gpus，非法 gpus 拦截 409
+        with mock.patch.object(S.F, "conf", return_value={"servers": [], "private_pools": ["p1"]}), \
+                mock.patch.object(S.L, "check", return_value={"ok": True}), \
+                mock.patch("labmon.serve.FB.preview", return_value={"gpus": 4}) as plan:
+            st, _, raw = self.call(self.lan + "/fleet/plan.json?kind=open&pool=p1&person=boss&gpus=4", tok=adm_tok)
+            self.assertEqual((st, json.loads(raw)["gpus"], plan.call_args.kwargs["gpus"]), (200, 4, "4"))
+        with mock.patch.object(S.F, "conf", return_value={"servers": [], "private_pools": ["p1"]}), \
+                mock.patch.object(S.L, "check", return_value={"ok": True}):
+            st, _, raw = self.call(self.lan + "/fleet/plan.json?kind=open&pool=p1&person=boss&gpus=0", tok=adm_tok)
+            self.assertEqual(st, 409)
+            self.assertIn("GPU 卡数", json.loads(raw)["error"])
+            st2, _, raw2 = self.call(self.lan + "/fleet/op/open", {"pool": "p1", "person": "boss", "gpus": -2}, tok=adm_tok)
+            self.assertEqual(st2, 409)
+            self.assertIn("GPU 卡数", json.loads(raw2)["error"])
+        with mock.patch.object(S.F, "conf", return_value={"servers": [], "private_pools": ["p1"]}), \
+                mock.patch.object(S.L, "check", return_value={"ok": True}), \
+                mock.patch.object(S.FO, "start") as start, mock.patch.object(S.FO, "view", return_value={"ok": True}):
+            st, _, _ = self.call(self.lan + "/fleet/op/open", {"pool": "p1", "person": "boss", "gpus": 4}, tok=adm_tok)
+            self.assertEqual((st, start.call_args.args[0], start.call_args.kwargs["gpus"]), (200, "open", 4))
+
+        # 2) POST /api/fleet/adopt 权限与主备隔离矩阵
+        self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"})[0], 401)
+        self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=amy_tok)[0], 403)
+        self.assertEqual(self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=proj_tok)[0], 403)
+        # 即使管理员开启了 public_ops 且持 admin 令牌，公网入口必须严格 404（lan=True）
+        self.assertEqual(self.call(self.wan + "/api/fleet/adopt", {"job_id": "j1"}, tok=adm_tok)[0], 404)
+        # 备用节点必须回 409 standby
+        with mock.patch.object(S.LS, "primary", return_value=False):
+            st, _, raw = self.call(self.lan + "/api/fleet/adopt", {"job_id": "j1"}, tok=adm_tok)
+            self.assertEqual(st, 409)
+            self.assertTrue(json.loads(raw).get("standby"))
+        # 内网管理员：拒绝他人作业 403，非法入参 400，合法自有作业 200
+        st, _, _ = self.call(self.lan + "/api/fleet/adopt", {"job_id": ["bad"]}, tok=adm_tok)
+        self.assertEqual(st, 400)
+        with mock.patch.object(S.FO, "adopt_unlisted", side_effect=U.Denied(403, "严禁纳管他人作业")):
+            st, _, raw = self.call(self.lan + "/api/fleet/adopt", {"job_id": "j_other"}, tok=adm_tok)
+            self.assertEqual(st, 403)
+            self.assertIn("严禁纳管他人作业", json.loads(raw)["error"])
+        fake_res = {"id": "29-15160", "label": "29-15160（自用）", "ssh": "root@198.51.100.29", "port": 15160,
+                    "job": "boss-4gpu", "pool": "p1", "holder": "boss", "gpu": 4, "has_clone": True,
+                    "restored": False, "msg": "已纳管", "ops": {"t": 1}}
+        with mock.patch.object(S.FO, "adopt_unlisted", return_value=fake_res) as adopt:
+            st, _, raw = self.call(self.lan + "/api/fleet/adopt", {"job_id": "j_own", "id": "my4", "label": "四卡机"}, tok=adm_tok)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["id"], "29-15160")
+            self.assertEqual(adopt.call_args.args, ("j_own", "boss"))
+            self.assertEqual(adopt.call_args.kwargs, {"host_id": "my4", "label": "四卡机"})
+
     def test_account_people_conflicts_do_not_merge_or_change_access(self):
         """账号库里两个账号绑到同一人（手改出来的）：两边都不认这人，管理员照样能登录、管账号；再给这人开账号 409（#19：只认账号库的绑定）。"""
         from labmon import fleetboot as FB

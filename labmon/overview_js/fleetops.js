@@ -2,8 +2,9 @@
 let OPS = null, OPOLL = null, FCAP = null, FERR = null;   // OPS：每 2 秒取的操作进度；FCAP：正在输验证码 {code, input, t, err, next}
 let FSCROLL = null;        // 打开操作面板后，重画完把它滚到眼前（元素 id）
 let FFOCUS = null;         // 重画完把光标放进这个输入框（验证码）
-let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
+let FWIZ = null;           // 换人、换节点、开机向导：{kind: swap | move | open, sid, pool, person, spec, gpus, ack, newp, adv: 展开镜像与参数, pv: 预览, err, busy}
 let FPED = null;           // 添加组内人员的独立抽屉草稿
+let ADOPT_ST = null;       // 一键纳管自有未登记 SCM 作业后的最近回执 {id, msg}
 const NAME_RE = /^[0-9A-Za-z_~-]{1,32}$/;      // 与 platform.py 一致
 const onFleetPage = () => (route().kind === "hosts" && route().tab === "scm") || route().kind === "people";
 async function startOp(act, body, pop = false) {          // 已登录就直接开始，否则先取验证码（pop：验证码出在发起处，true 是按钮旁的弹窗，"renew" 是批量续租抽屉的底部）
@@ -49,6 +50,7 @@ async function wizPreview() {
   const q = new URLSearchParams({kind: W.kind, person: W.person || ""});
   if (W.sid) q.set("sid", W.sid); else q.set("pool", W.pool);
   if (W.spec) q.set("spec", W.spec);
+  if (W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "") q.set("gpus", String(W.gpus).trim());
   const n = ++WSEQ;
   W.busy = true; render(false);
   try {
@@ -110,6 +112,21 @@ async function fopAct(act, body) {
       await refreshPools();
       return;
     }
+    else if (act === "adopt-pick") {
+      const jid = String(body?.ids?.[0] || "");
+      const row = (fops().platform?.running || []).find(r => String(r.id || "") === jid && !r.sid);
+      if (!row) return;
+      ADOPT_ST = null;
+      const sid0 = row.suggested_id || "";
+      popToggle("adopt", jid, {
+        route: location.hash, trigger: "fadopt-" + jid, busy: false, err: null,
+        draft: {id: sid0, label: sid0 ? `${sid0}（自用）` : ""},
+      });
+    }
+    else if (act === "adopt-go") {
+      await adoptUnlistedAct(String(body?.ids?.[0] || POP?.id || ""));
+      return;
+    }
     else if (act === "popx") {
       if (POP?.trigger) { document.activeElement?.blur(); FFOCUS = POP.trigger; }
       popClose();
@@ -129,7 +146,7 @@ async function fopAct(act, body) {
       await panel();
       FWIZ = {kind: body.kind, sid: x?.id || null, pool: x?.pool || body.pool,
               person: move ? x?.holder || null : body.name || null,
-              spec: null, ack: false, newp: "", adv: false};
+              spec: null, gpus: body.kind === "open" ? 1 : null, ack: false, newp: "", adv: false};
       wizPreview(); toPanel();          // 从人员抽屉、卡片墙点的：打开那一台（或那个池「开新的」）的抽屉，向导在里面
     } else if (act === "wizcancel") FWIZ = null;
     else if (act === "wizadv") FWIZ.adv = !FWIZ.adv;
@@ -139,8 +156,9 @@ async function fopAct(act, body) {
       FWIZ = {...FWIZ, person: n, newp: "", err: null}; wizPreview();
     } else if (act === "wizgo") {
       const W = FWIZ;
+      const gpusVal = W.kind === "open" && W.gpus != null && String(W.gpus).trim() !== "" ? Number(W.gpus) : null;
       await startOp(W.kind, {ids: W.sid ? [W.sid] : [], ...(W.kind === "move" ? {} : {person: W.person}), pool: W.pool,
-        ...(W.spec ? {spec: W.spec} : {}), ack: W.ack && W.sid ? [W.sid] : []});
+        ...(W.spec ? {spec: W.spec} : {}), ...(gpusVal != null ? {gpus: gpusVal} : {}), ack: W.ack && W.sid ? [W.sid] : []});
     } else if (act === "pgive") {
       if (popIs("pgive", body.name) && POP.place !== body.place) popClose();
       popToggle("pgive", body.name, {route: location.hash, place: body.place, trigger: personTrigger(act, body.name, body.place)});
@@ -314,14 +332,21 @@ function offAsk(x) {
 const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${x.mine && x.state === "job" || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
 // 换人、换节点、开机向导：选人（换节点同人免选）与规格 → 一句话核对 → 一个按钮。镜像与参数收在「高级」里
 const PGN = {me: "我", team: "工作台"};
+// 开新向导可选 GPU 卡数快捷档位（按所选规格总卡数 specificationAmount 动态约束，#890）
+function gpuChoices(tot) {
+  const n = Number(tot) || 0;
+  if (n >= 1 && n <= 4) return Array.from({length: n}, (_, i) => i + 1);
+  if (n > 4) return [...new Set([1, 2, 4, 8, n].filter(v => v <= n))].sort((a, b) => a - b);
+  return [1, 2, 4];
+}
 function wizForm() {
   const W = FWIZ, o = fops(), x = W.sid ? srvById(W.sid) : null, pv = W.pv || {}, ppl = o.people || {};
-  const swap = W.kind === "swap", move = W.kind === "move", stopping = swap || move;
+  const swap = W.kind === "swap", move = W.kind === "move", isOpen = W.kind === "open", stopping = swap || move;
   if (!move && ME?.fleet_person_error) return `<div class="rn-err">${esc(ME.fleet_person_error)}</div><div class="rn">${fopBtn("wizcancel", "关掉")}</div>`;
   if (W.sid && !x) return `<div class="rn-note">组内服务器里已经没有 ${esc(W.sid)}。</div><div class="rn">${fopBtn("wizcancel", "关掉")}</div>`;
   const q = move ? `换到哪个节点（规格）？<span class="sm mut">同一个人（${esc(x.holder)}）、同一个池：停掉旧作业后立刻按新规格开，空档十几秒</span>`
     : swap ? `把这台换给谁？<span class="sm mut">停掉 ${esc(x.holder)} 的作业后立刻开新的，沿用端口，空档十几秒</span>`
-    : `在这个池开一台给谁用？<span class="sm mut">端口自动挑</span>`;
+    : `在这个池开一台给谁用？<span class="sm mut">可选规格与 GPU 卡数，端口自动挑</span>`;
   let ppHtml = "";
   if (!move) {
     const names = Object.keys(ppl).sort(byName).filter(n => !(swap && n === x.holder));     // 选人只按首字母：要分给的多半是还没服务器的
@@ -337,44 +362,70 @@ function wizForm() {
   const specs = (pv.specs?.length ? pv.specs : poolSpecs(W.pool)) || [];
   const origSpec = pv.orig_spec || (x && o.boot?.[x.id]?.spec) || o.pools?.[W.pool]?.spec || null;
   const curSpec = W.spec || (move ? null : origSpec);
+  const curSp = specs.find(s => s.specificationId === curSpec) || null;
+  const spAmount = curSp?.specificationAmount != null ? Number(curSp.specificationAmount) : 0;
+  const spAvail = curSp?.quantityAvailable != null ? Number(curSp.quantityAvailable) : null;
+  const rawGpus = isOpen ? String(W.gpus ?? 1).trim() : "";
+  const numGpus = isOpen && /^\d+$/.test(rawGpus) ? Number(rawGpus) : NaN;
+  const gpusValid = !isOpen || (Number.isInteger(numGpus) && numGpus >= 1 && numGpus <= 64 && (!spAmount || numGpus <= spAmount));
+  const gpusBadMsg = !isOpen || gpusValid ? "" : (spAmount && Number.isInteger(numGpus) && numGpus > spAmount ? `GPU 卡数不能超过当前规格上限 ${spAmount} 卡` : "GPU 卡数须为至少 1 张的整数");
+  const needCards = isOpen && Number.isInteger(numGpus) && numGpus >= 1 ? numGpus : 1;
   const spChip = s => {
     const id = s.specificationId, nm = s.specificationName || id, avail = s.quantityAvailable, tot = s.specificationAmount;
     const isOrig = !!origSpec && id === origSpec, on = curSpec === id, dis = move && isOrig ? "disabled" : "";
-    const zero = avail != null && Number(avail) < 1 && !(swap && isOrig);
+    const zero = avail != null && Number(avail) < needCards && !(swap && isOrig);
     const sub = [isOrig ? (move ? "当前" : "原规格") : "", avail != null ? `空 ${avail}/${tot ?? "—"}` : ""].filter(Boolean).join(" · ");
     const h = isOrig && move ? "已在当前规格上：原地重启请用「续租」"
       : `${nm}${avail != null ? `\n上次核对时空 ${avail} / ${tot ?? "—"}` : ""}${String(s.isSchedule) === "0" ? "\n不可排队" : ""}\n提交前会连平台再核对一次`;
     return `<button class="pchip spchip${on ? " on" : ""}${zero ? " zero" : ""}" data-ws="${esc(id)}" ${dis} ${tip(h)}><span class="pc-t"><b>${esc(nm)}</b><span>${esc(sub || id)}</span></span></button>`;
   };
   const spHtml = specs.length || move ? `<div class="wz-pp"><div class="pg-row"><span class="k" ${tip(o.pools_t ? `上次查询：${ts(o.pools_t)}；提交前会连平台再核对一次` : "提交前会连平台再核对一次")}>${move ? "目标规格" : "规格"}</span><div class="pchips">${specs.length ? specs.map(spChip).join("") : `<span class="sm mut">${esc(poolEmptyText(o.pools_t))}</span>`}</div></div></div>` : "";
+  let gpuHtml = "";
+  if (isOpen) {
+    const ch = gpuChoices(spAmount);
+    const gpBtn = n => {
+      const on = Number.isInteger(numGpus) && numGpus === n;
+      const lack = spAvail != null && n > spAvail;
+      const h = lack ? `需要 ${n} 卡，但当前规格上次核对仅空 ${spAvail} / ${spAmount || "—"}` : `单容器申请 ${n} 张 GPU（allocatedQuantity=${n}）`;
+      return `<button type="button" class="pchip gpchip${on ? " on" : ""}${lack ? " zero" : ""}" data-wg="${n}" ${tip(h)}><span class="pc-t"><b>${n} 卡</b>${lack ? "<span>余量不足</span>" : ""}</span></button>`;
+    };
+    const needInput = !spAmount || spAmount > 4 || !ch.includes(numGpus);
+    const inp = needInput ? `<input id="fwgpus" class="cap-in gpu-in" type="number" inputmode="numeric" min="1" max="${spAmount || 64}" step="1" value="${esc(W.gpus ?? 1)}" aria-label="GPU 卡数" ${tip("填写单容器 GPU 卡数（正整数，不超过所选规格上限）")}>` : "";
+    const meta = spAmount ? (spAvail != null ? `当前规格空 ${spAvail} / ${spAmount} 卡` : `当前规格上限 ${spAmount} 卡`) : "提交前连平台核对余量";
+    gpuHtml = `<div class="wz-pp"><div class="pg-row"><span class="k" ${tip("同一节点规格下按卡数切分单容器资源（allocatedQuantity），默认 1 卡")}>GPU 卡数</span><div class="pchips">${ch.map(gpBtn).join("")}${inp}<span class="sm mut">${esc(meta)}</span></div></div></div>`;
+  }
   const picked = move ? !!W.spec : !!W.person;
   const items = (pv.items || []).filter(i => (W.person || i.item !== "作业名") && (!move || W.spec || i.item !== "规格"));
   const bad = items.filter(i => i.ok === false), unk = items.filter(i => i.ok === null);
   const busyMine = stopping && x.mine && x.state === "job", risky = stopping && FRISKY(x) && !busyMine;   // 自用主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
-  const ready = picked && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !o.op?.active;
+  const ready = picked && gpusValid && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !o.op?.active;
   const it = k => items.find(i => i.item === k)?.note || "";
   const base = s => String(s || "—").split("/").pop();     // 镜像只写最后一段
   const who = move ? x.holder : W.person;
+  const showGpus = pv.gpus || (isOpen && Number.isInteger(numGpus) ? numGpus : null);
   let chk = "";
   if (picked) {
-    if (W.busy && !items.length) chk = `<div class="sm mut">核对中…</div>`;
+    if (gpusBadMsg) chk = `<div class="steps"><span class="i err">✕</span><span>GPU 卡数</span><span class="sm err">${esc(gpusBadMsg)}</span></div>`;
+    else if (W.busy && !items.length) chk = `<div class="sm mut">核对中…</div>`;
     else if (bad.length) chk = `<div class="steps">${bad.map(i => `<span class="i err">✕</span><span>${esc(i.item)}</span><span class="sm err">${esc(i.note)}</span>`).join("")}</div>`;
     else if (items.length) chk = `<div class="wz-ok${unk.length ? " warn" : ""}"><span class="i ok">${unk.length ? "？" : "✓"}</span><span>${[`作业名 <b>${esc(pv.job || who)}</b>${pv.job && pv.job !== who ? `<span class="mut">（${esc(who)} 已在用）</span>` : ""}`,
         pv.spec_name ? `规格 <b>${esc(pv.spec_name)}</b>${pv.orig_spec && pv.spec !== pv.orig_spec ? '<span class="mut">（新规格）</span>' : ""}` : "",
+        isOpen && showGpus ? `GPU <b>${esc(showGpus)} 卡</b>` : "",
         `端口 ${esc(it("端口"))}`, `镜像 <code>${esc(base(pv.image))}</code> <span class="mut">${esc(pv.image_src || "")}</span>`, esc(it("配额"))].filter(Boolean).join(" · ")}
         ${unk.length ? `<div class="sm" style="color:var(--warn)">${esc(unk.map(i => i.note.startsWith("还没") ? i.note : `${i.item}没核对上（${pv.checked_at ? `按 ${ts(pv.checked_at)} 读的` : "还没读过资源池与镜像"}），开始前连平台再核一次`).join("；"))}</div>` : ""}</span></div>`;
   }
   const nodes = pv.nodes || [];
   const kv = picked && pv.name ? [["作业名", esc(pv.name)], ...(pv.spec_name || pv.spec ? [["规格", esc(pv.spec_name || pv.spec)]] : []),
+    ...(isOpen && showGpus ? [["GPU 卡数", `${esc(showGpus)} 卡`]] : []),
     ["镜像", `<code>${esc(pv.image || "—")}</code> <span class="sm mut">${esc(pv.image_src || "")}</span>`],
     ["连接", pv.port ? nodes.length === 1 && pv.spec === pv.orig_spec ? `<code>ssh -p ${esc(pv.port)} ${esc(nodes[0])}</code>` : `端口 ${esc(pv.port)}，节点 ${esc(nodes.map(fNode).join("、") || "—")} 之一（开好后看平台分到哪台）` : "—"],
     ["启动命令", `<code>${esc(pv.run_cmd || "—")}</code>`], ...((pv.volumes || []).length ? [["挂载", pv.volumes.map(esc).join("<br>")]] : [])] : [];
   const adv = W.adv ? `<div class="wz-adv">${kv.length ? `<div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("")}</div>` : ""}
       <div class="sm mut">${ppl[who] ? `镜像与启动命令按这人的设置；要换就到 <a href="${esc(DH.person(who))}" data-drw="${esc(DH.person(who))}">${esc(who)} 的设置</a>里改。` : "新的人按新的人默认的镜像与启动命令开；要换先在「人员」里加上这人。"}</div></div>` : "";
   const go = move ? (W.spec ? `停 ${x.holder}（${x.id}），换到 ${specName(W.pool, W.spec)}` : `停 ${x.holder}，换节点`)
-    : swap ? `停 ${x.holder}，换给 ${W.person || "？"}` : `给 ${W.person || "？"} 开机`;
-  const why = move && !W.spec ? "先选一个目标规格" : !move && !W.person ? "先点一个人" : busyMine ? "" : bad.length ? `${bad.map(i => i.item).join("、")}不对，改好才能开始` : risky && !W.ack ? "先勾“已说好”" : "";
-  return `<div class="wz-q">${q}</div>${ppHtml}${spHtml}${chk}
+    : swap ? `停 ${x.holder}，换给 ${W.person || "？"}` : (needCards > 1 ? `给 ${W.person || "？"} 开 ${needCards} 卡机` : `给 ${W.person || "？"} 开机`);
+  const why = move && !W.spec ? "先选一个目标规格" : !move && !W.person ? "先点一个人" : gpusBadMsg ? gpusBadMsg : busyMine ? "" : bad.length ? `${bad.map(i => i.item).join("、")}不对，改好才能开始` : risky && !W.ack ? "先勾“已说好”" : "";
+  return `<div class="wz-q">${q}</div>${ppHtml}${spHtml}${gpuHtml}${chk}
     ${picked && pv.after ? `<div class="rn-state">${esc(pv.after)}</div>` : ""}
     ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>` : ""}
     ${risky ? riskNeed(x, move ? "换节点" : "换人", "data-wack", W.ack) : ""}
@@ -384,14 +435,17 @@ function wizForm() {
     ${W.err ? `<div class="rn-err">${esc(W.err)}</div>` : ""}`;
 }
 function opProgress(op) {
-  const what = opName(op.kind) + (op.person && ["swap", "open"].includes(op.kind) ? `（${op.kind === "swap" ? "→ " : ""}${op.person}）`
+  const what = opName(op.kind) + (op.person && ["swap", "open"].includes(op.kind) ? `（${op.kind === "swap" ? "→ " : ""}${op.person}${op.kind === "open" && op.gpus > 1 ? ` · ${op.gpus} 卡` : ""}）`
     : op.kind === "move" && (op.spec_name || op.spec) ? `（→ ${op.spec_name || op.spec}）` : "");
   const head = op.active ? `${what}进行中，可以关掉页面，服务在后台做完` : op.error ? `${what}停下了` : `${what}完成`;
+  const adoptableN = op.kind === "sync" && !op.active && !op.error
+    ? (fops().platform?.running || []).filter(r => !r.sid && adoptEligibility(r).ok).length : 0;
   return `<div class="rn-note">${esc(head)}<span class="sm mut">（${ts(op.t0)} 开始）</span></div>
     <div class="steps">${op.steps.map(x => `<span class="i ${x.state}">${RICON[x.state]}</span><span class="${x.state === "err" ? "err" : ""}">${esc(x.name)}</span><span class="sm mut">${esc(x.note || "")}</span>`).join("")}</div>`
     + (op.server ? `<div class="rn-state${op.error ? " bad" : ""}">${esc(op.server)}</div>` : "")
-    + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">已接成 ${esc(op.conn.holder)} 的自用主机：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">主机详情</a>（下一轮采集拉起 worker）${adoptHint(op.conn.sid)}</div>`
-      : `<div class="rn-state">发给 ${esc(op.conn.holder)}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button></div>` : "")
+    + (adoptableN ? `<div class="rn-state">发现 ${adoptableN} 个本人自有未登记运行中作业，可在下方「平台未登记运行中作业」一键纳管。</div>` : "")
+    + (op.conn && !op.active && !op.error ? op.conn.mine ? `<div class="rn-state">已接成 ${esc(op.conn.holder)} 的自用主机${op.conn.gpus > 1 ? `（${esc(op.conn.gpus)} 卡）` : ""}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button> · <a href="${esc(DH.host(op.conn.sid))}" data-drw="${esc(DH.host(op.conn.sid))}">主机详情</a>（下一轮采集拉起 worker）${adoptHint(op.conn.sid)}</div>`
+      : `<div class="rn-state">发给 ${esc(op.conn.holder)}${op.conn.gpus > 1 ? `（${esc(op.conn.gpus)} 卡）` : ""}：<code>${esc(op.conn.cmd)}</code> <button class="lnk" data-copy="${esc(op.conn.cmd)}">复制</button></div>` : "")
     + (op.active ? "" : `<div class="rn">${fopBtn("dismiss", "知道了")}</div>`);
 }
 // 续租这一台要注意的（批量续租的抽屉与续租一台的弹窗共用）；local：带上本地文件会丢的一句（弹窗里自用主机改用 lossNote 的明细）；
@@ -907,4 +961,97 @@ function poolsPop() {
   </div>`;
   const go = canRef ? `<button class="btn pri" data-fop="pools-refresh" ${POP?.busy || o.op?.active || !logged ? "disabled" : ""} ${tip(!logged ? "平台未登录或已失效，请先在首页补登（不自动弹验证码）" : "复用主看板现有平台登录态发一次只读查询（60 秒内重复点击返回缓存）")}>${POP?.busy ? "刷新中…" : "刷新余量"}</button>` : "";
   return popConfirm(btn, open, body, go, true);
+}
+// 「与平台核对」未登记运行中作业一键纳管（仅限内网管理员本人自有作业，服务端强制二次校验，#890）
+const ADOPT_SEPS = ["-", "_", "~"];
+function isOwnScmJobName(jobName, person, otherPeople = []) {
+  const jn = String(jobName || "").trim().toLowerCase(), pn = String(person || "").trim().toLowerCase();
+  const match = (s, p) => s === p || ADOPT_SEPS.some(sep => s.startsWith(p + sep));
+  if (!jn || !pn || !match(jn, pn)) return false;
+  for (const raw of otherPeople) {
+    const op = String(raw || "").trim().toLowerCase();
+    if (!op || op === pn) continue;
+    if (match(jn, op) && op.length >= pn.length) return false;
+  }
+  return true;
+}
+function adoptEligibility(row) {
+  if (!row || row.sid) return {ok: false, reason: "已登记", owner: null};
+  if (LIVE && (!ME || !ME.admin)) return {ok: false, reason: "仅管理员可用", owner: null};
+  if (row.other_account) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
+  const mePerson = LIVE ? String(ME?.fleet_person || "").trim() : "ME";
+  if (LIVE && !mePerson) return {ok: false, reason: ME?.fleet_person_error || "当前账号未绑定组内人员", owner: null};
+  if (row.owner && row.owner.toLowerCase() !== mePerson.toLowerCase()) return {ok: false, reason: "他人作业（不可纳管）", owner: null};
+  const others = [
+    ...Object.keys(fops().people || {}),
+    ...(D.fleet?.servers || []).map(s => s.holder),
+    ...(D.fleet?.mine || []).map(s => s.holder),
+  ];
+  if (!isOwnScmJobName(row.name, mePerson, others)) return {ok: false, reason: "他人作业（不可纳管）", owner: null};
+  if (LIVE && ME?.entry !== "lan") return {ok: false, reason: "仅限内网入口纳管", owner: mePerson};
+  if (row.ip && !row.ssh) return {ok: false, reason: "未能换算节点 SSH 地址", owner: mePerson};
+  if (row.ip && !row.port) return {ok: false, reason: "缺少合法 22 端口映射", owner: mePerson};
+  return {ok: true, reason: "", owner: mePerson};
+}
+async function adoptUnlistedAct(jid) {
+  if (!popIs("adopt", jid) || POP.busy) return;
+  const pop = POP;
+  const hid = String(pop.draft?.id || "").trim(), lbl = String(pop.draft?.label || "").trim();
+  document.activeElement?.blur();
+  pop.busy = true; pop.err = null; render(false);
+  try {
+    const r = await postJSON("api/fleet/adopt", {job_id: jid, ...(hid ? {id: hid} : {}), ...(lbl ? {label: lbl} : {})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    if (j.ops) OPS = j.ops;
+    if (POP === pop) { FFOCUS = pop.trigger; popClose(); }
+    ADOPT_ST = {id: j.id, msg: j.msg || `已纳管为自用主机 ${j.id}`};
+    render(false);
+    collectNow(true);
+  } catch (e) {
+    if (POP === pop) { pop.busy = false; pop.err = e.message || String(e); }
+    render(false);
+  }
+}
+function adoptPop(row, elg) {
+  const jid = String(row.id || ""), open = popIs("adopt", jid), dis = fops().op?.active ? "disabled" : "";
+  const btn = `<button type="button" class="btn mini-btn pri" id="fadopt-${esc(jid)}" data-fop="adopt-pick" data-id="${esc(jid)}" aria-haspopup="dialog" aria-expanded="${open}" ${dis} ${tip("将该本人自有未登记运行中作业纳管为自用主机，清理旧主机密钥并自动拉起 worker")}>纳管到本机</button>`;
+  if (!open) return popConfirm(btn, false);
+  const dr = POP.draft || {id: row.suggested_id || "", label: row.suggested_id ? `${row.suggested_id}（自用）` : ""};
+  const conn = row.ssh && row.port ? `<code>ssh -p ${esc(row.port)} ${esc(row.ssh)}</code>` : row.ip && row.port ? `${esc(row.ip)}:${esc(row.port)}` : "提交时由平台核对补全";
+  const body = `<div class="adopt-pop">
+    <b>纳管自有作业 ${esc(row.name)} 为自用主机？</b>
+    <div class="rn-note">将写入本机自用主机清单（归属 <b>${esc(elg.owner || "")}</b>），清理旧主机密钥并由下一轮采集自动拉起 worker。${row.restore_id ? `将恢复同地址端口已归还主机 <code>${esc(row.restore_id)}</code>。` : ""}</div>
+    <div class="kv"><span>资源池</span><span>${esc(row.pool || "—")}</span><span>连接</span><span>${conn}</span>${row.gpu ? `<span>GPU</span><span>${esc(row.gpu)} 卡</span>` : ""}</div>
+    <div class="pform">
+      <label for="fadopt-id">主机 ID</label>
+      <input id="fadopt-id" class="cap-in wide" data-pop-field="id" value="${esc(dr.id || "")}" placeholder="留空自动按 节点-端口 推导" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+      <label for="fadopt-label">显示标签</label>
+      <input id="fadopt-label" class="cap-in wide" data-pop-field="label" value="${esc(dr.label || "")}" placeholder="留空默认 主机ID（自用）" autocomplete="off" spellcheck="false"${POP.busy ? " disabled" : ""}>
+    </div>
+    ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
+  </div>`;
+  const go = `<button type="button" class="btn pri" data-fop="adopt-go" data-id="${esc(jid)}" ${POP.busy || fops().op?.active ? "disabled" : ""}>${POP.busy ? "纳管中…" : "确认纳管"}</button>`;
+  return popConfirm(btn, true, body, go, true);
+}
+function unlistedCard() {
+  if (LIVE && ME && !ME.admin) return "";
+  const pf = fops().platform, rows = (pf?.running || []).filter(r => !r.sid);
+  const feedback = ADOPT_ST ? `<div class="rn-state" id="fleet-adopt-msg" role="status">${esc(ADOPT_ST.msg)}${ADOPT_ST.id ? ` · <a href="${esc(DH.host(ADOPT_ST.id))}" data-drw="${esc(DH.host(ADOPT_ST.id))}">查看主机详情</a>` : ""}</div>` : "";
+  if (!rows.length) return feedback ? `<div class="card" id="fleet-unlisted">${feedback}</div>` : "";
+  const tr = r => {
+    const elg = adoptEligibility(r);
+    const meta = [r.ssh && r.port ? `${fNode(r.ssh)}:${r.port}` : (r.ip && r.port ? `${r.ip}:${r.port}` : ""),
+      r.gpu ? `${r.gpu} 卡` : "", r.image ? String(r.image).split("/").pop() : ""].filter(Boolean).join(" · ");
+    const act = elg.ok ? adoptPop(r, elg)
+      : `<span class="sm mut" ${tip(elg.reason === "仅限内网入口纳管" ? "一键纳管仅限内网入口操作（服务端 lan=True 强校验）" : "仅本人自有未登记作业允许一键纳管，严禁纳管他人作业")}>${esc(elg.reason)}</span>`;
+    return `<tr>
+      <td class="nw"><b>${esc(r.name || "—")}</b><div class="sm mut">${r.created ? esc(fcr(r.created)) + " 创建" : ""}${r.left ? ` · 剩 ${esc(r.left)}` : ""}</div></td>
+      <td class="sm nw">${esc(r.pool || "—")}</td>
+      <td class="sm">${meta ? `<code>${esc(meta)}</code>` : `<span class="mut">—</span>`}</td>
+      <td class="r nw">${act}</td>
+    </tr>`;
+  };
+  return `<div class="card" id="fleet-unlisted"><div class="chd wrap"><b>平台未登记运行中作业</b><span class="sm mut">上次核对 ${pf?.t ? ts(pf.t) : "—"}，共 ${rows.length} 个未在看板登记；仅本人自有作业可一键纳管（限内网管理员）</span></div>
+    ${feedback}<div class="scroll"><table class="utbl"><tr><th>作业</th><th>资源池</th><th>连接与配置</th><th class="r">操作</th></tr>${rows.map(tr).join("")}</table></div></div>`;
 }
