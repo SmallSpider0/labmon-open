@@ -1893,12 +1893,15 @@ def trusted(q):
 
 def _peak_val(h, f):
     """单条用量记录的峰值口径（与 estimate 一致，#889）：vram_peak 优先取单卡最高显存峰值 vram_card_peak（MB → GiB），
-    兼容旧历史无 vram_card_peak 时回退 vram_peak / 卡数均摊（登记于 docs/concepts.md，2027-01-10 后可删）；ram_peak / cores_peak 取原值。"""
+    并与总峰值均摊下界 vram_peak / 卡数取 max（数学上 max_i v_i >= sum(v_i) / n_g 恒成立，防升级接管等部分历史低估，
+    同时兼容旧历史无 vram_card_peak 时回退均摊，登记于 docs/concepts.md，2027-01-10 后可删）；ram_peak / cores_peak 取原值。"""
     if f == "vram_peak":
+        ng = max(1, len(h.get("gpus") or ()) or int(h.get("ngpu") or 1))
+        avg = (h.get("vram_peak") or 0.0) / 1024.0 / ng
         cp = h.get("vram_card_peak")
         if cp is not None:
-            return float(cp) / 1024.0
-        return (h.get("vram_peak") or 0.0) / 1024.0 / max(1, len(h.get("gpus") or ()) or int(h.get("ngpu") or 1))
+            return max(float(cp) / 1024.0, avg)
+        return avg
     return float(h.get(f) or 0.0)
 
 

@@ -1131,10 +1131,19 @@ class MeasureMixin:
         if cur_pticks is not None:
             j["_pticks"] = cur_pticks
         card_now = max(vb.values()) if vb else 0.0
+        # 数学不变量 max_i v_i >= sum(v_i) / n_g 恒成立（#889）：worker 升级接管旧任务且旧状态无 vram_card_peak 时，
+        # 先按旧 vram_peak / 卡数 与旧 vram_by 最大值建下界，绝不用仅覆盖后半段的采样把历史单卡峰值压低至 0
+        ng_pk = max(1, len(j.get("gpus") or ()), len(on), int(j.get("ngpu") or 0))
+        prev_vp = u.get("vram_peak") or 0
+        prev_cp = u.get("vram_card_peak")
+        if prev_cp is None and (prev_vp or u.get("vram_by")):
+            prev_cp = max(float(prev_vp) / ng_pk, max((float(v) for v in (u.get("vram_by") or {}).values()), default=0.0))
+        new_vp = u.get("vram_peak") if vram_unmeasured else max(vram, prev_vp)
+        new_cp = prev_cp if vram_unmeasured else max(card_now, prev_cp or 0.0, (float(new_vp) / ng_pk) if new_vp else 0.0)
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
-                 vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),
-                 vram_card_peak=u.get("vram_card_peak") if vram_unmeasured else max(card_now, u.get("vram_card_peak") or 0),
+                 vram_peak=new_vp,
+                 vram_card_peak=new_cp,
                  vram_by=vb)
         card, host = (sum(_C.intruders(s, on, jobs, gp, None, j, unacct=unacct), []) for s in ("gpu", "host"))
         u["with_host"] = sorted(set(u.get("with_host", [])) | set(host))[:8]

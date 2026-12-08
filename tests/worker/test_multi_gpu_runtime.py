@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fixtures import Hosts, T0, load_worker, usage_row  # noqa: E402
 from worker.helpers import UnitBase  # noqa: E402
 
+from labmon import caps as CAPS  # noqa: E402
 from labmon import collect as CL  # noqa: E402
 from labmon import config as CF  # noqa: E402
 from labmon import fleet as FL  # noqa: E402
@@ -233,10 +234,10 @@ class MultiGpuRuntimeCoreTest(UnitBase):
                 self.hosts.advance(2.0)
                 self.w.poll_kills(self.hosts.now())
                 for _ in range(30):
-                    if not self.m.is_pid_alive(child_pid):
+                    if not self.m.is_pid_alive(child_pid, treat_zombie_dead=True):
                         break
                     time.sleep(0.05)
-                self.assertFalse(self.m.is_pid_alive(child_pid), "孤儿进程必须被 SIGKILL 清净")
+                self.assertFalse(self.m.is_pid_alive(child_pid, treat_zombie_dead=True), "孤儿进程必须被 SIGKILL 清净")
                 # 下一拍 settle：孤儿清净，按原始 rc="0" 正常记 .done 且 usage.jsonl 保留 rc="0"（绝不误标“人工终止”或 rc=None）
                 self.w.settle([q])
                 self.assertNotIn(q["key"], self.w.running)
@@ -521,7 +522,8 @@ class ProbeAndCollectMultiGpuTest(unittest.TestCase):
         cfg = {"id": "pa", "hosts": [{"id": "h4", "label": "h4", "checks": []}, {"id": "h1", "label": "h1", "checks": []}],
                "alerts": {"gpu_idle_min": 15, "gpu_idle_util": 5.0, "log_silent_min": 60, "disk_warn_gb": 10}}
         hd4 = {
-            "id": "h4", "label": "h4", "ok": True, "caps": {"runner": "worker", "billing": "flat"},
+            "id": "h4", "label": "h4", "ok": True,
+            "caps": CAPS.caps_to_dict(CAPS.host_caps(CF.host_defaults({"id": "h4", "ssh": "root@h4", "worker_home": "/data/labmon"}))),
             "gpus": [{"index": i, "uuid": "G%d" % i, "util": 0} for i in range(4)],
             "busy": [{"i": 0, "now": 85.0, "m10": 85.0}, {"i": 1, "now": 0.0, "m10": 0.0},
                      {"i": 2, "now": 0.0, "m10": 0.0}, {"i": 3, "now": 0.0, "m10": 0.0}],
@@ -556,7 +558,9 @@ class ProbeAndCollectMultiGpuTest(unittest.TestCase):
         self.assertEqual([a for a in snap_pp["alerts"] if a["key"].startswith("gpu_idle:")], [])
 
         # 对照 C：1 卡机沿用整机逻辑零回归
-        hd1 = {"id": "h1", "label": "h1", "ok": True, "caps": {"runner": "worker", "billing": "flat"},
+        hd1 = {
+            "id": "h1", "label": "h1", "ok": True,
+            "caps": CAPS.caps_to_dict(CAPS.host_caps(CF.host_defaults({"id": "h1", "ssh": "root@h1", "worker_home": "/data/labmon"}))),
                "gpus": [{"index": 0, "uuid": "G0", "util": 0}], "busy": [{"i": 0, "now": 0.0, "m10": 0.0}]}
         snap1 = {"hosts": [hd1], "lanes": [{"id": "ln1", "host": "h1", "label": "ln1", "unfinished": 1, "no_gpu": 0}], "jobs": [], "alerts": []}
         hist1 = [{"t": now - 1200 + k * 120, "host": "h1", "ok": True, "busy": [0.0], "util": [0.0]} for k in range(11)]
@@ -942,7 +946,8 @@ class PreReviewSweepRegressionTest(UnitBase):
         cfg = {"id": "pa", "hosts": [{"id": "h4", "label": "h4", "checks": []}, {"id": "h4h", "label": "h4h", "checks": []}],
                "alerts": {"gpu_idle_min": 15, "gpu_idle_util": 5.0, "log_silent_min": 60, "disk_warn_gb": 10}}
         hd4 = {
-            "id": "h4", "label": "h4", "ok": True, "caps": {"runner": "worker", "billing": "flat"},
+            "id": "h4", "label": "h4", "ok": True,
+            "caps": CAPS.caps_to_dict(CAPS.host_caps(CF.host_defaults({"id": "h4", "ssh": "root@h4", "worker_home": "/data/labmon"}))),
             "gpus": [{"index": i, "uuid": "G%d" % i, "util": 0} for i in range(4)],
             "busy": [{"i": i, "now": 0.0, "m10": 0.0} for i in range(4)],
         }
@@ -984,8 +989,13 @@ class PreReviewSweepRegressionTest(UnitBase):
         CL._host_alerts(cfg, snap_pp2, hst_pp, hist_late, {"hosts": [{"id": "h4", "status": dict(st_pp, t=t_late)}]}, t_late)
         self.assertTrue(any(a["key"].startswith("gpu_idle:h4:mp_post:") for a in snap_pp2["alerts"]), snap_pp2["alerts"])
 
-        # 4c：tight_idle=True（按时计费多卡 worker 主机）仍必须触发 shm_small
-        hd4_hr = dict(hd4, id="h4h", label="h4h", caps={"runner": "worker", "billing": "hourly"})
+        # 4c：tight_idle=True（按时计费多卡 worker 主机，如 ephemeral+agent，使用真实 caps_to_dict 构造完整字段）仍必须触发 shm_small
+        hd4_hr = dict(
+            hd4, id="h4h", label="h4h",
+            caps=CAPS.caps_to_dict(CAPS.host_caps({"id": "h4h", "ephemeral": True, "transport": "agent"})),
+        )
+        self.assertEqual(CAPS.caps_of_entry(hd4_hr).runner, "worker")
+        self.assertTrue(CAPS.supports(CAPS.caps_of_entry(hd4_hr), "gpu_idle_tight")[0])
         snap_hr = {"hosts": [hd4_hr], "lanes": [{"id": "ln2", "host": "h4h", "label": "ln2", "unfinished": 1, "no_gpu": 0}], "jobs": [], "alerts": []}
         CL._host_alerts(cfg, snap_hr, {}, [], {"hosts": [{"id": "h4h", "status": st_pp}]}, now)
         self.assertTrue(any(a["key"] == "shm_small:h4h" for a in snap_hr["alerts"]), snap_hr["alerts"])
@@ -1042,6 +1052,109 @@ class PreReviewSweepRegressionTest(UnitBase):
         self.assertFalse(res[1])
         self.assertEqual(stage_calls, [], "让步前绝不可提前触发 stage_bg")
         self.assertIn(r["key"], S4["holds"], "让步前绝不可提前修改 S['holds']")
+
+    def test_vram_card_peak_upgrade_adopt_preserves_floor(self):
+        """PR #900 P2-1：worker 升级接管旧任务后显存已释放时，measure 与 _peak_val 均严格保留 vram_peak/ng 下界绝不归零。"""
+        now = self.hosts.now()
+        # 1) 旧版启动的 2 卡任务，升级接管时仅有 vram_peak=32768 MB、无 vram_card_peak；此刻显存已释放（apps 为空）
+        j = {
+            "key": "up|j1", "kind": "queue", "project": "pa", "name": "mp_up", "pid": 51001,
+            "t0": now - 600, "gpus": ["GPU-r0", "GPU-r1"], "ngpu": 2,
+            "use": {"t": now - 10, "vram_peak": 32768.0, "ram_peak": 4.0},
+        }
+        procs = {51001: {"ppid": 1, "rss": 100 * 1024 * 1024, "ticks": 100, "rchar": 0, "wchar": 0}}
+        self.w.measure(j, [51001], procs, [], {"GPU-r0": 0.0, "GPU-r1": 0.0}, {}, [j], now)
+        self.assertEqual(j["use"]["vram_peak"], 32768.0)
+        self.assertEqual(j["use"]["vram_card_peak"], 16384.0, "无旧 vram_card_peak 时必须保留 vram_peak/ng 下界")
+
+        # 2) 旧版接管时若还带有不均衡 vram_by（24 GiB + 8 GiB = 32 GiB），取 max(32/2, 24) = 24 GiB
+        j_uneven = {
+            "key": "up|j2", "kind": "queue", "project": "pa", "name": "mp_up2", "pid": 51002,
+            "t0": now - 600, "gpus": ["GPU-r0", "GPU-r1"], "ngpu": 2,
+            "use": {"t": now - 10, "vram_peak": 32768.0, "vram_by": {"GPU-r0": 24576.0, "GPU-r1": 8192.0}},
+        }
+        procs2 = {51002: {"ppid": 1, "rss": 100 * 1024 * 1024, "ticks": 100, "rchar": 0, "wchar": 0}}
+        self.w.measure(j_uneven, [51002], procs2, [], {"GPU-r0": 0.0, "GPU-r1": 0.0}, {}, [j_uneven], now)
+        self.assertEqual(j_uneven["use"]["vram_card_peak"], 24576.0)
+
+        # 3) sched._peak_val 与 estimate 下游第二道数学不变量保险：即使历史行被异常写入 vram_card_peak=0 也不得低估至 vram_peak/ng 以下
+        bad_row = usage_row("mp_up", "pa", now - 1200, now, rc="0", gpus=["GPU-r0", "GPU-r1"], vram_peak=32768.0)
+        bad_row["vram_card_peak"] = 0.0
+        self.assertAlmostEqual(self.m.sched._peak_val(bad_row, "vram_peak"), 16.0, places=3)
+        est = self.m.estimate([bad_row], {"project": "pa", "name": "mp_up", "ngpu": 2, "vram": 0.0, "ram": 0.0})
+        self.assertAlmostEqual(est["vram"], 17.6, places=2)
+
+    def test_cfs_throttle_two_lanes_compete_single_empty_card_forecast_and_live_parity(self):
+        """PR #900 P2-3：2 卡机（GPU 0 忙、GPU 1 空）+ 两条 par=2 清单 CFS 限流期竞争同一张空卡，推演与真放行均仅放 1 条、第 2 条等限流恢复。"""
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        now = self.hosts.now()
+        q1 = dict(self.hosts.queues({"c1": ["# labmon: par=2", "a0|x   # vram=10 est_min=30", "a1|x   # vram=10 est_min=30"]}, "pa")[0], par=2)
+        q2 = dict(self.hosts.queues({"c2": ["# labmon: par=2", "b0|x   # vram=10 est_min=30", "b1|x   # vram=10 est_min=30"]}, "pa")[0], par=2)
+        for qx in (q1, q2):
+            os.makedirs(qx["state"], exist_ok=True)
+            self.w.qlists[qx["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(qx)])
+        k_a0, k_b0 = self.m.run_key(q1, "a0"), self.m.run_key(q2, "b0")
+        self.w.running = {
+            k_a0: {"key": k_a0, "kind": "queue", "q": q1, "project": "pa", "name": "a0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 21},
+            k_b0: {"key": k_b0, "kind": "queue", "q": q2, "project": "pa", "name": "b0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 22},
+        }
+        self.w.plan_key = None
+        th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
+                    "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
+        with mock.patch.object(self.w, "throttle", lambda t: th_other), \
+                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+            # 1) 推演路径：两条清单竞争唯一纯空卡 GPU 1，仅能有 1 条立刻落 GPU 1，另一条必须被拦截至 GPAR_TRANSIENT_S 后
+            self.w.forecast([q1, q2], [], {}, now, self.m.POLICY)
+            by_lane = {(ln["root"], ln["queue"]): {j["name"]: j for j in ln["jobs"]} for ln in self.w.plan["lanes"]}
+            ja1 = by_lane[(q1["root"], q1["jobs"])]["a1"]
+            jb1 = by_lane[(q2["root"], q2["jobs"])]["b1"]
+            imm = [x for x in (ja1, jb1) if x["t0"] <= now + 1]
+            delayed = [x for x in (ja1, jb1) if x["t0"] >= now + self.m.GPAR_TRANSIENT_S - 1]
+            self.assertEqual(len(imm), 1, f"限流期仅 1 张空卡时推演最多立刻放 1 条：{ja1}, {jb1}")
+            self.assertEqual(imm[0]["gpus"], [1])
+            self.assertEqual(len(delayed), 1, f"空卡被占后另一条清单须等限流恢复窗：{ja1}, {jb1}")
+
+            # 2) 真放行同 tick 顺序验证：a1 放行占走 GPU 1 后，b1 立刻被 par_gate 拦截
+            r_a1 = self.m.queue_req(q1, self.m.job_of("a1", "x   # vram=10 est_min=30"))
+            r_b1 = self.m.queue_req(q2, self.m.job_of("b1", "x   # vram=10 est_min=30"))
+            self.assertEqual(self.w.par_gate(r_a1, now), ([1], None))
+            k_a1 = self.m.run_key(q1, "a1")
+            self.w.running[k_a1] = {"key": k_a1, "kind": "queue", "q": q1, "project": "pa", "name": "a1", "t0": now, "gpus": ["GPU-r1"], "pid": 23}
+            self.assertIsNone(self.w.par_gate(r_b1, now)[0])
+            self.assertIn("限流", self.w.par_gate(r_b1, now)[1])
+
+            # 3) #115 回归：4 卡机（GPU 0 忙、GPU 1 有 600MB non-busy unacct 底噪、GPU 2-3 全空），par=4 限流期内
+            #    g1(1m)/g2(30m)/g3(30m) 在 t=0 铺满卡 1/2/3；t=+60s g1 完赛腾出卡 1 时，g4 须立即续落卡 1（不被负 base_slots 吃掉拖到 +600s）
+            self._set_cards([(40960, 40960), (40960, 40360), (40960, 40960), (40960, 40960)])
+            self.w.other["vram"] = {"GPU-r1": 600.0}
+            self.w.other["unacct"] = {"GPU-r1": {"mb": 600.0, "deduct": 600.0, "busy": False, "why": "桌面底噪"}}
+            q4 = dict(self.hosts.queues({"c4": [
+                "# labmon: par=4",
+                "g0|x   # vram=10 est_min=30",
+                "g1|x   # vram=10 est_min=1",
+                "g2|x   # vram=10 est_min=30",
+                "g3|x   # vram=10 est_min=30",
+                "g4|x   # vram=10 est_min=30",
+            ]}, "pa")[0], par=4)
+            os.makedirs(q4["state"], exist_ok=True)
+            self.w.qlists[q4["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q4)])
+            k_g0 = self.m.run_key(q4, "g0")
+            self.w.running = {
+                k_g0: {"key": k_g0, "kind": "queue", "q": q4, "project": "pa", "name": "g0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 31},
+            }
+            self.w.plan_key = None
+            r_g1 = self.m.queue_req(q4, self.m.job_of("g1", "x   # vram=10 est_min=1"))
+            self.assertEqual(self.w.par_gate(r_g1, now), ([1, 2, 3], None))
+            self.w.forecast([q4], [], {}, now, self.m.POLICY)
+            jobs4 = {j["name"]: j for ln in self.w.plan["lanes"] if ln["root"] == q4["root"] for j in ln["jobs"]}
+            for nm in ("g1", "g2", "g3"):
+                self.assertLessEqual(jobs4[nm]["t0"], now + 1, f"{nm} 应立落含 non-busy 底噪的纯空卡：{jobs4}")
+            self.assertEqual(sorted(jobs4[nm]["gpus"][0] for nm in ("g1", "g2", "g3")), [1, 2, 3])
+            self.assertLessEqual(jobs4["g4"]["t0"], now + 62, f"g1 60s 结束腾出纯空卡后 g4 必须立续，绝不可拖到 +600s：{jobs4['g4']}")
+            self.assertEqual(jobs4["g4"]["gpus"], jobs4["g1"]["gpus"])
 
 
 if __name__ == "__main__":
