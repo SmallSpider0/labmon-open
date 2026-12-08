@@ -248,10 +248,12 @@ class FitHost:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
         focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
+        raw_st_t = self.st.get("t")
+        st_t = float(raw_st_t) if isinstance(raw_st_t, (int, float)) and not isinstance(raw_st_t, bool) and math.isfinite(raw_st_t) else None
         live_ram = _S.live_ram_peaks(
-            self.st.get("running") or (), w.peer_st, pol, now=t,
+            self.st.get("running") or (), w.peer_st, pol, now=st_t,
             mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
-            skip_local=_S.ram_in_oom_cool(self.st.get("room"), t),
+            skip_local=bool(self.S.get("ram_oom_cool")) or _S.ram_in_oom_cool(self.st.get("room"), st_t),
         )
         out = _S.admit(reqs + [me], focus, pol, use, t,
                        lambda q: None if q is me else (q["_why"], q["_bar"]), lambda b: b.get("_until"),

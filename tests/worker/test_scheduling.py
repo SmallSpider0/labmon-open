@@ -2513,6 +2513,24 @@ class ContendedRamStarveHoldTest(UnitBase):
         fh2 = self.m.FitHost("t", st2, [], {})
         self.assertIsNotNone(fh2.queue_block(r_a, x_a, now))
 
+        # 熔断终核回归（跨机时钟偏移）：远程主机 B 时钟慢 30 分钟（st["t"] = now - 1800），在跑任务仅跑 60s（未满 30 分钟）
+        # 且 B 为 OOM 冷却中借用机（ram_oom_until = st_t + 600）：FitHost.queue_block 必须用目标主机自钟，绝不误判满 30 分钟或漏判 OOM 冷却
+        st_skew = json.loads(json.dumps(st))
+        st_b_t = now - 1800.0
+        st_skew["t"] = st_b_t
+        st_skew["room"]["ram_shrink_off"] = "借来的主机禁缩"
+        st_skew["room"]["ram_oom_until"] = round(st_b_t + 600.0)
+        st_skew["running"][0]["t0"] = st_b_t - 60.0
+        st_skew["running"][0]["use"] = {"t": st_b_t, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": st_b_t - 60.0, "ram_peak_t": st_b_t - 30.0, "ram_peak_ref": 2.0}
+        fh_skew = self.m.FitHost("t", st_skew, [], {})
+        self.assertIsNotNone(fh_skew.queue_block(r_a, x_a, now))
+        # 即使移除 OOM 冷却，仅因时钟慢 30 分钟而任务实跑仅 60s，仍不可误判为稳定满 30 分钟
+        st_skew2 = json.loads(json.dumps(st_skew))
+        st_skew2["room"].pop("ram_shrink_off", None)
+        st_skew2["room"].pop("ram_oom_until", None)
+        fh_skew2 = self.m.FitHost("t", st_skew2, [], {})
+        self.assertIsNotNone(fh_skew2.queue_block(r_a, x_a, now))
+
         # P1-4：nofit_ram（ram + margin > room）不属于 RAM_CODES，admit（无 code 查 snap）与 FitHost（带 _code="nofit_ram"）双路径均返回 None
         S_nofit = self._snap(room=30.0, margin=8.0, limit=32.0, anon=2.0, jobs=[])
         r_nf = self._req("qnf", "pb", "b_nf", 5 * 3600, ram=32.0, ram_src="提示值（高于旧历史 4.0 GiB）")

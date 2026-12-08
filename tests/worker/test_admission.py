@@ -2912,15 +2912,16 @@ class LiveRamShrinkTest(UnitBase):
         self.assertEqual((w_clean.failcnt_oom, w_clean.ram_oom_until, w_clean.ram_shrink_hi), (0, 0.0, False))
         self.assertIsNone(w_clean.ram_shrink_off_reason(now + 60))
         self.assertEqual(w_clean.acct(self._job(now + 60, ram=24.0, pk=2.0, oom0=0), detail=True, now=now + 60)["ram"], 6.0)
-        # 无 started 字段但 cgroup oom_kill 明确从 3 归零为 0 时，同步清零旧 ram_oom_until
+        # 无 started 字段但 cgroup oom_kill 明确从 3 归零为 0 时，同步清零旧 ram_oom_until、failcnt 与滞回态 ram_shrink_hi（水位 0.70 滞回带内不再锁死）
         st_nost = json.loads(json.dumps(st_dirty))
         st_nost["info"].pop("started", None)
         Path(self.w.p.status).write_text(json.dumps(st_nost))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_nost = self.m.Worker("t")
         self.assertIsNone(w_nost._prev_started)
-        w_nost.mem_events({"limit": 48.0, "anon": 4.0, "oom_kill": 0, "failcnt": 0}, t=now + 70)
-        self.assertEqual((w_nost.failcnt_oom, w_nost.ram_oom_until), (0, 0.0))
+        self.assertTrue(w_nost.ram_shrink_hi)
+        w_nost.mem_events({"limit": 48.0, "anon": 33.6, "oom_kill": 0, "failcnt": 0}, t=now + 70)
+        self.assertEqual((w_nost.failcnt_oom, w_nost.ram_oom_until, w_nost.ram_shrink_hi), (0, 0.0, False))
         # --replace 二次 load_prev() 时若新状态缺少 started / oom_kill 必须覆写为 None 不留旧值
         st_empty = dict(st_nost, info={"gpus": [], "mem": {}})
         Path(self.w.p.status).write_text(json.dumps(st_empty))

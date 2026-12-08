@@ -1142,10 +1142,42 @@ class LiveRamForecastAndMultiHostTest(UnitBase):
         self.assertEqual(self.w.plan_key, k0)
         self.w.ram_oom_until = now + 3600
         self.w.forecast([q], [req], {}, now + 15, pol)
-        self.assertNotEqual(self.w.plan_key, k0)
+        k_oom = self.w.plan_key
+        self.assertNotEqual(k_oom, k0)
+        self.assertNotEqual(k_oom, k_hi)   # 物理高水位与 OOM 冷却互切时 plan_key 必变（不以单 bool 压缩）
+        # 借用机下叠加/解除 OOM 冷却同样立刻刷新 plan_key
+        self.w.ovr = [{"kind": "guest", "target": None}]
+        self.w.forecast([q], [req], {}, now + 15.5, pol)
+        k_g_oom = self.w.plan_key
         self.w.ram_oom_until = 0.0
+        self.w.forecast([q], [req], {}, now + 15.8, pol)
+        self.assertNotEqual(self.w.plan_key, k_g_oom)
+        self.w.ovr = []
         self.w.forecast([q], [req], {}, now + 16, pol)
         self.assertEqual(self.w.plan_key, k0)
+
+        # simulate() 传过期 ram_oom_until（<= now）不误判为仍在 OOM 冷却中
+        S_exp = dict(self.m.sim_snapshot(self.w.snapshot({}, now=now), None), ram_oom_cool=False, ram_oom_until=now - 10)
+        self.assertFalse(self.m.ram_in_oom_cool(S_exp, now))
+        pol_c = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "alice", "pb": "bob"}, "pw": {}}
+        S_exp["jobs"] = [{
+            "key": "r_exp", "lane": "lb", "project": "pb", "name": "b_var_s1", "tag": "tv",
+            "t0": now - 2200, "t1": now + 3600, "gpus": [], "vram": {}, "ram": 30.0, "cpu": 1.0,
+            "excl": None, "hold": False, "ngpu": 0, "ram_src": "同名 近 3 次峰值 ×1.1", "ram_shrunk": None,
+            "use": {"t": now, "ram": 2.0, "ram_peak": 2.0, "ram_pk0": now - 2200, "ram_peak_t": now - 800, "ram_peak_ref": 2.0},
+            "cards": 0.0, "gang": None, "c_spans": [],
+        }]
+        q_a = {"key": "la", "kind": "queue", "project": "pa", "par": 1, "since": now - 60, "allowed": None,
+               "jobs": [{"name": "a1", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 6.0, "ram_src": "提示值", "excl": None,
+                         "cpus": 2, "cpu_src": "提示值", "tag": None, "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}]}
+        q_b = {"key": "lb2", "kind": "queue", "project": "pb", "par": 1, "since": now - 5 * 3600, "allowed": None,
+               "jobs": [{"name": "b_var_s2", "ngpu": 1, "vram": 4.0, "src": "提示值", "ram": 24.0, "ram_src": "提示值", "excl": None,
+                         "cpus": 2, "cpu_src": "提示值", "tag": "tv", "dur": 30.0, "durk": None, "cut": 36.0, "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.1}]}
+        out_exp, _ = self.m.simulate(now, S_exp, [q_a, q_b], set(), pol=pol_c, use={"pa": 1.0, "pb": 12.0}, cuse={"pa": 1.0, "pb": 12.0})
+        t0_exp = {e["name"]: e["t0"] for e in out_exp}
+        # ram_oom_until 已过期：同变体 b_var_s1 峰值 2 GiB 生效，Bob 虚高 24 GiB 被暂缓反超，Alice 先在 now 开跑
+        self.assertEqual(t0_exp["a1"], now)
+        self.assertGreater(t0_exp["b_var_s2"], now)
 
         # 满 30 分钟稳定后收缩至 6 GiB：当轮立刻刷新 plan_key 并重推，next_s1 预计立即可放行
         j_run["use"]["ram_pk0"] = now - 2000

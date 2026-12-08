@@ -1135,8 +1135,10 @@ class MeasureMixin:
             self.failcnt = fc
         if oom is not None:
             if self.failcnt_oom is not None and oom == 0 and self.failcnt_oom > 0:
-                # 无 started 信息但 cgroup oom_kill 计数明确归零重置（容器重建）：同步清零旧容器遗留冷却
+                # 无 started 信息但 cgroup oom_kill 计数明确归零重置（容器重建）：同步清零旧容器遗留冷却、计数与滞回水位
                 self.ram_oom_until = 0.0
+                self.failcnt = None
+                self.ram_shrink_hi = ram_shrink_gate_step(False, m)
             # 仅有效数值更新基线（容器重建无 started 时 oom < prev 平滑归新值）；单轮缺失或脏值保留原基线不抹零
             self.failcnt_oom = oom
         if oom_delta > 0:

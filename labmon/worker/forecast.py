@@ -166,7 +166,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     sim_live_ram = (dict(live_ram) if live_ram is not None
                     else _S.live_ram_peaks(S["jobs"], now=now,
                                            mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
-                                           skip_local=bool(S.get("ram_oom_cool")) or _S.ram_in_oom_cool(S)))
+                                           skip_local=bool(S.get("ram_oom_cool")) or _S.ram_in_oom_cool(S, now)))
     dset = _sim_dead_deps(queues, ends, dead, dead_deps)
     out, freed, last, blocked, dead_blocked = [], [], {}, {}, {}
     gstuck = {}             # 队列 key → 停在它这里的成组的行（同组还排不上，place 的 gang_unk）：同依赖，记进 on_dep
@@ -1376,7 +1376,7 @@ class ForecastMixin:
         peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))   # 跨主机依赖预计结束（按分取整）：变了当轮重推（#166）
         # 等着的请求连同按历史估的时长、显存、内存、核数（#612）：清单行的随 durs_key 变，单元申请不在清单里，同类有新行时靠这几项当轮重推
         live_ram = self.live_ram_peaks(pol, now=now)
-        ram_off = bool(self.ram_shrink_off_reason(now))
+        ram_off = (self.ram_shrink_off_reason(now), (getattr(self, "ram_oom_until", 0.0) or 0.0) > now)
         mem_now = self.info.get("mem")
         key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
                              tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
