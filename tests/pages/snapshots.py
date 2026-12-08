@@ -305,10 +305,10 @@ def _fleet(mine_host: dict) -> dict:
     holders[-1]["util_job"] = None
     return {"ops": {"t": NOW, "boot": {"srv-b": {**boot("srv-b", "OWNER"), "spec": "s2a"}, "srv-d": {**boot("srv-d", "PERSON3"), "spec": "s2a"},
                                        "srv-a": {**boot("srv-a", "ME"), "pool": "pool-private", "spec": "s1"}},
-                    "platform": {"t": NOW - 86400, "running": [
+                    "platform": {"t": NOW - 86400, "user": "lab", "user_id": "u1", "running": [
                         {"id": "j" * 8, "name": "OWNER", "pool": "pool-public", "created": "2026-11-05 10:36:50", "left": "6d 11h", "sid": "srv-b"},
                         {"id": "j_own_4gpu", "name": "ME-4gpu", "pool": "pool-private", "created": "2026-11-06 09:00:00", "left": "5d 18h", "sid": None,
-                         "owner": "ME", "platform_user": "lab", "ip": "192.0.2.1", "ssh": "root@192.0.2.1", "port": 15160, "gpu": 4,
+                         "owner": "ME", "platform_user": "lab", "platform_user_id": "u1", "ip": "192.0.2.1", "ssh": "root@192.0.2.1", "port": 15160, "gpu": 4,
                          "image": "registry.local/lab/ubuntu:me", "suggested_id": "1-15160"},
                         {"id": "j_other_unlisted", "name": "OTHER_JOB", "pool": "pool-public", "created": "2026-11-06 10:00:00", "left": "6d 2h", "sid": None},
                     ],

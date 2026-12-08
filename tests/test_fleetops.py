@@ -2560,12 +2560,14 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(by_id["j_other_acct"].get("other_account"))
         self.assertIsNone(by_id["jz"].get("owner"))
 
-        # 一键纳管 j_own4：写入 hosts.toml、更新 boot.json（补 clone）与 platform.json、清 host key
-        forgot = []
-        res = FO.adopt_unlisted("j_own4", acct, label="29 四卡自用", forget_fn=lambda s: forgot.append((s["id"], s["port"])))
+        # 一键纳管 j_own4：写入 hosts.toml、更新 boot.json（补 clone）与 platform.json、清 host key 与遗留借用指令
+        forgot, ovr_calls = [], []
+        noop_ovr = lambda hid, **k: ovr_calls.append((hid, k.get("borrow_only"))) or (True, "无遗留借用指令")  # noqa: E731
+        res = FO.adopt_unlisted("j_own4", acct, label="29 四卡自用", forget_fn=lambda s: forgot.append((s["id"], s["port"])), clear_ovr=noop_ovr)
         self.assertEqual((res["id"], res["label"], res["port"], res["gpu"], res["has_clone"], res["restored"]),
                          ("29-15160", "29 四卡自用", 15160, 4, True, False))
         self.assertEqual(forgot, [("29-15160", 15160)])
+        self.assertEqual(ovr_calls, [("29-15160", True)])
         hs = {h["id"]: h for h in C.active_hosts()}
         self.assertIn("29-15160", hs)
         self.assertEqual((hs["29-15160"]["platform_job"], hs["29-15160"]["platform_pool"], hs["29-15160"]["port"], hs["29-15160"]["label"]),
@@ -2577,7 +2579,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertFalse(any("ALICE-4gpu" in m for m in pf2["issues"]))
 
         # 一键纳管 j_own_ret：同 (ssh, port) 已有已归还旧块 29-old → 恢复旧块且可选更新标签
-        res2 = FO.adopt_unlisted("j_own_ret", acct, label="新四卡", forget_fn=lambda s: forgot.append((s["id"], s["port"])))
+        res2 = FO.adopt_unlisted("j_own_ret", acct, label="新四卡", forget_fn=lambda s: forgot.append((s["id"], s["port"])), clear_ovr=noop_ovr)
         self.assertEqual((res2["id"], res2["label"], res2["restored"]), ("29-old", "新四卡", True))
         hs2 = {h["id"]: h for h in C.active_hosts()}
         self.assertEqual((hs2["29-old"]["platform_job"], hs2["29-old"]["label"], hs2["29-old"].get("returned")),
@@ -2640,7 +2642,7 @@ class FleetOpsTest(unittest.TestCase):
             FO.adopt_unlisted("j_dup_srv", acct, forget_fn=lambda s: None)
         self.assertIn("已登记为组内服务器 a", str(cm.exception))
         # 5) 无热登录态时凭核对缓存离线回退纳管成功，再次纳管报重复
-        out = FO.adopt_unlisted("j_ok", acct, host_id="my-4gpu", forget_fn=lambda s: None)
+        out = FO.adopt_unlisted("j_ok", acct, host_id="my-4gpu", forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
         self.assertEqual((out["id"], out["has_clone"], out["gpu"]), ("my-4gpu", False, 4))
         with self.assertRaises(P.PlatformError) as cm:
             FO.adopt_unlisted("j_ok", acct, forget_fn=lambda s: None)
@@ -2700,7 +2702,7 @@ class FleetOpsTest(unittest.TestCase):
             C.add_mine_host("29-15176", "ALICE-clash", "root@198.51.100.29", 15176, PRIV, holder="ALICE")
 
         # 显式传入不冲突的新 id 可正常纳管，且对方 boot.json 完好无损
-        ok_res = FO.adopt_unlisted("j_clash", acct, host_id="my-15176", forget_fn=lambda s: None)
+        ok_res = FO.adopt_unlisted("j_clash", acct, host_id="my-15176", forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
         self.assertEqual(ok_res["id"], "my-15176")
         self.assertEqual(FO.boot()["29-15176"]["job_id"], "j_zz_srv")
 
@@ -2744,7 +2746,7 @@ class FleetOpsTest(unittest.TestCase):
             ],
             "stopped": [], "issues": [], "changes": [],
         })
-        res = FO.adopt_unlisted("j_new_priv", acct, forget_fn=lambda s: None)
+        res = FO.adopt_unlisted("j_new_priv", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
         self.assertEqual((res["id"], res["restored"], res["has_clone"]), ("29-old", True, False))
         be = FO.boot()["29-old"]
         for stale_k in ("clone", "clone_job", "clone_t", "dropped"):
@@ -2801,8 +2803,204 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIsNone(rows["j_carol"].get("owner"))
         # bob_adm 离线回退一键纳管成功
         FO.logout()
-        res = FO.adopt_unlisted("j_bob_4gpu", "bob_adm", forget_fn=lambda s: None)
+        res = FO.adopt_unlisted("j_bob_4gpu", "bob_adm", forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
         self.assertEqual((res["id"], res["holder"], res["gpu"]), ("29-15168", "BOB", 4))
+
+    def test_sync_and_adopt_enforce_platform_user_id_without_username(self):
+        """#890 第 2 轮熔断回归 P1：列表行仅带 userId 无用户名字段时，sync 绝不伪造 platform_user，保留并按 userId 隔离他人作业，离线回退同样强制校验。"""
+        from labmon import users as U
+
+        hf = Path(os.environ["LABMON_HOSTS"])
+        hf.write_text(
+            f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\nworker = "auto"\n'
+            f'platform = "{self.plat.url}"\nplatform_user = "u"\nplatform_job = "ALICE"\nplatform_pool = "{PRIV}"\n\n'
+            f'[fleet]\nprivate_pools = ["{PRIV}"]\npublic_max = 4\nplatform = "{self.plat.url}"\nplatform_user = "u"\n'
+        )
+        acct = self.me("alice", "ALICE")
+        # 构造 3 条均不含任何用户名字段（无 userName/loginName/createBy 等）的未登记运行中作业
+        self.plat.jobs = [
+            {"id": "j_alice", "taskName": "ALICE", "poolName": PRIV, "createTime": "2026-11-05 10:00:00",
+             "runningCount": 1, "port": "15155", "ip": "192.0.2.29", "image": REG + "ubuntu:aa", "gpu": 1, "userId": "u1"},
+            {"id": "j_uid_other", "taskName": "ALICE-uid-other", "poolName": PRIV, "createTime": "2026-11-06 08:00:00",
+             "runningCount": 1, "port": "15170", "ip": "192.0.2.29", "image": REG + "ubuntu:aa", "gpu": 2, "userId": "u_other"},
+            {"id": "j_uid_self", "taskName": "ALICE-uid-self", "poolName": PRIV, "createTime": "2026-11-06 08:05:00",
+             "runningCount": 1, "port": "15171", "ip": "192.0.2.29", "image": REG + "ubuntu:aa", "gpu": 4, "userId": "u1"},
+            {"id": "j_no_id_user", "taskName": "ALICE-plain", "poolName": PRIV, "createTime": "2026-11-06 08:10:00",
+             "runningCount": 1, "port": "15172", "ip": "192.0.2.29", "image": REG + "ubuntu:aa", "gpu": 1},
+        ]
+        self.plat.page = 20
+        c = F.conf()
+        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
+        FO.SESS["captcha_at"] = 0
+        FO.start("sync", c, "q7Wz", account=acct, password=lambda u: "pw", pace=0)
+        for th in threading.enumerate():
+            if th.name == "fleet-sync":
+                th.join(10)
+        self.assertIsNone(FO.op()["error"], FO.op())
+
+        role_ids = [p.rsplit("/", 1)[1] for p, _, _ in self.plat.calls if p.startswith("/workManage/getWorkTaskInfo/")]
+        self.assertNotIn("j_uid_other", role_ids, "他人 userId 作业绝不可调用 roles()")
+        self.assertIn("j_uid_self", role_ids)
+        self.assertIn("j_no_id_user", role_ids)
+
+        pf = FO.platform_state()
+        self.assertEqual((pf.get("user"), pf.get("user_id")), ("u", "u1"))
+        by_id = {r["id"]: r for r in pf["running"]}
+        # 1) 他人 userId 行：标 other_account=True、保留 platform_user_id，绝不伪造 platform_user 或 owner
+        self.assertTrue(by_id["j_uid_other"].get("other_account"))
+        self.assertEqual(by_id["j_uid_other"].get("platform_user_id"), "u_other")
+        self.assertIsNone(by_id["j_uid_other"].get("platform_user"))
+        self.assertIsNone(by_id["j_uid_other"].get("owner"))
+        # 2) 本人 userId 行与无身份字段行：不伪造不存在的 platform_user
+        self.assertEqual((by_id["j_uid_self"].get("owner"), by_id["j_uid_self"].get("platform_user_id")), ("ALICE", "u1"))
+        self.assertIsNone(by_id["j_uid_self"].get("platform_user"))
+        self.assertEqual(by_id["j_no_id_user"].get("owner"), "ALICE")
+        self.assertIsNone(by_id["j_no_id_user"].get("platform_user"))
+
+        # 3) 登出走离线缓存回退：j_uid_other 严格 403
+        FO.logout()
+        with self.assertRaises(U.Denied) as cm:
+            FO.adopt_unlisted("j_uid_other", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
+        self.assertEqual(cm.exception.code, 403)
+
+        # 4) 即使篡改缓存去掉 other_account 并补上 ip/port，仍凭 platform_user_id != platform.user_id 403 拦截
+        tampered = json.loads(json.dumps(pf))
+        for r in tampered["running"]:
+            if r["id"] == "j_uid_other":
+                r.pop("other_account", None)
+                r.update(owner="ALICE", ip="192.0.2.29", port=15170)
+        save_json(F.state_file("platform.json"), tampered)
+        with self.assertRaises(U.Denied) as cm:
+            FO.adopt_unlisted("j_uid_other", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
+        self.assertEqual(cm.exception.code, 403)
+
+        # 5) 缺少顶层 user_id（旧缓存）时，携带 platform_user_id 的行必须 fail-closed 403 拒绝
+        no_uid_plat = json.loads(json.dumps(tampered))
+        no_uid_plat.pop("user_id", None)
+        save_json(F.state_file("platform.json"), no_uid_plat)
+        with self.assertRaises(U.Denied) as cm:
+            FO.adopt_unlisted("j_uid_other", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
+        self.assertEqual(cm.exception.code, 403)
+
+        # 6) 平台核对缓存属于其他 platform_user 时，即使行无身份字段也必须 403 拒绝
+        wrong_acct_plat = json.loads(json.dumps(pf))
+        wrong_acct_plat["user"] = "other_plat_acct"
+        save_json(F.state_file("platform.json"), wrong_acct_plat)
+        with self.assertRaises(U.Denied) as cm:
+            FO.adopt_unlisted("j_no_id_user", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
+        self.assertEqual(cm.exception.code, 403)
+
+        # 7) 恢复正常核对缓存：本人 userId 作业在无用户名字段且登出离线回退时正常纳管
+        save_json(F.state_file("platform.json"), pf)
+        res = FO.adopt_unlisted("j_uid_self", acct, forget_fn=lambda s: None, clear_ovr=lambda *a, **k: (True, "无遗留借用指令"))
+        self.assertEqual((res["id"], res["holder"], res["gpu"]), ("29-15171", "ALICE", 4))
+
+    def test_adopt_unlisted_clears_leftover_borrow_overrides_and_state(self):
+        """#890 第 2 轮熔断回归 P2：纳管复用主机 ID 时自动经 workerctl.clear_overrides 清理遗留借用指令（先同盘代办、失败回退目标机），并清本机遗留状态。"""
+        import subprocess
+        from fixtures import Hosts
+
+        H = Hosts(Path(self.tmp.name) / "adopt_multi")
+        try:
+            hf = Path(os.environ["LABMON_HOSTS"])
+            hf.write_text(
+                f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\npython = "{sys.executable}"\n'
+                f'worker_home = "{H.home}"\nshared = ["{self.tmp.name}"]\nworker = "auto"\n'
+                f'platform = "{self.plat.url}"\nplatform_user = "u"\nplatform_job = "ALICE"\nplatform_pool = "{PRIV}"\n\n'
+                f'[fleet]\nprivate_pools = ["{PRIV}"]\npublic_max = 4\nplatform = "{self.plat.url}"\nplatform_user = "u"\n'
+            )
+            acct = self.me("alice", "ALICE")
+            FO.logout()
+            save_json(F.state_file("boot.json"), {
+                "29": {"ip": "192.0.2.29", "pool": PRIV, "job": "ALICE"},
+                "29-15161": {
+                    "ip": "192.0.2.29", "pool": PRIV, "job": "OLD", "job_id": "j_old_drop",
+                    "dropped": {"t": 1700000000, "holder": "BB", "port": 15161, "pool": PRIV, "ssh": "root@198.51.100.29"},
+                },
+            })
+            save_json(F.state_file("auto_renew.json"), {"skip": {"29-15161": {"lease_end": 1800000000, "by": "alice"}}})
+            save_json(F.state_file("platform.json"), {
+                "t": 1700000100, "user": "u", "user_id": "u1",
+                "running": [
+                    {"id": "j_reuse_borrow", "name": "ALICE-4gpu", "pool": PRIV, "created": "2026-11-06 08:00:00",
+                     "left": "6d", "sid": None, "owner": "ALICE", "platform_user_id": "u1",
+                     "ip": "192.0.2.29", "port": 15160, "gpu": 4},
+                    {"id": "j_reuse_dropped", "name": "ALICE-drop", "pool": PRIV, "created": "2026-11-06 08:05:00",
+                     "left": "6d", "sid": None, "owner": "ALICE", "platform_user_id": "u1",
+                     "ip": "192.0.2.29", "port": 15161, "gpu": 2},
+                    {"id": "j_clr_fail", "name": "ALICE-failclr", "pool": PRIV, "created": "2026-11-06 08:10:00",
+                     "left": "6d", "sid": None, "owner": "ALICE", "platform_user_id": "u1",
+                     "ip": "192.0.2.29", "port": 15162, "gpu": 1},
+                ],
+                "stopped": [], "issues": [], "changes": [],
+            })
+
+            # 场景 A：29-15160 曾被借用，共享盘残留 guest + deadline(borrow) + 普通 pause
+            ovr1 = H.home / "hosts" / "29-15160" / "overrides.json"
+            ovr1.parent.mkdir(parents=True, exist_ok=True)
+            now_ts = time.time()
+            ovr1.write_text(json.dumps([
+                {"kind": "guest", "target": "p1", "keep": {"vram": 2.0}},
+                {"kind": "deadline", "target": "borrow", "at": round(now_ts + 600)},
+                {"kind": "pause", "target": "my-proj", "until": round(now_ts + 3600)},
+            ], ensure_ascii=False))
+            save_json(state_dir() / "relaunch.json", {"29-15160": {"t": 1700000000, "rc": 1}})
+            O._SENT[("29-15160", "sched.json")] = {"stale": 1}
+            O._CLOCK["29-15160"] = 99
+
+            via_hosts = []
+
+            def local_run(h, cmd):
+                via_hosts.append(str(h["id"]))
+                r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+                return r.returncode, r.stdout + r.stderr
+
+            res1 = FO.adopt_unlisted("j_reuse_borrow", acct, forget_fn=lambda s: None, ssh_fn=local_run)
+            self.assertEqual(res1["id"], "29-15160")
+            self.assertEqual(via_hosts, ["29"], "应优先经同共享盘在线主机 29 代办清理，不连目标机")
+            self.assertIn("已清 2 条遗留借用指令", res1["msg"])
+            left1 = json.loads(ovr1.read_text())
+            self.assertEqual([(o["kind"], o.get("target")) for o in left1], [("pause", "my-proj")])
+            self.assertNotIn("29-15160", load_json(state_dir() / "relaunch.json", {}))
+            self.assertNotIn(("29-15160", "sched.json"), O._SENT)
+            self.assertNotIn("29-15160", O._CLOCK)
+
+            # 场景 B：29-15161 复用曾 dropped 组内机 ID；同盘主机 29 / 29-15160 均返回 255 时兜底走 target=mine_h 且整份删掉 overrides.json
+            ovr2 = H.home / "hosts" / "29-15161" / "overrides.json"
+            ovr2.parent.mkdir(parents=True, exist_ok=True)
+            ovr2.write_text(json.dumps([
+                {"kind": "guest", "target": "p1"},
+                {"kind": "pause", "target": "prev-owner-proj", "until": round(now_ts + 3600)},
+            ], ensure_ascii=False))
+            order = []
+
+            def fallback_run(h, cmd):
+                order.append(f"ssh:{h['id']}")
+                if str(h["id"]) != "29-15161":
+                    return 255, "Connection refused"
+                r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+                return r.returncode, r.stdout + r.stderr
+
+            res2 = FO.adopt_unlisted(
+                "j_reuse_dropped", acct,
+                forget_fn=lambda s: order.append(f"forget:{s['id']}"),
+                ssh_fn=fallback_run,
+            )
+            self.assertEqual(res2["id"], "29-15161")
+            self.assertFalse(ovr2.exists(), "复用曾 dropped 主机 ID 应整份删除前任遗留 overrides.json")
+            self.assertLess(order.index("forget:29-15161"), order.index("ssh:29-15161"), "兜底连目标机前须先清理旧 host key")
+            self.assertNotIn("29-15161", load_json(F.state_file("auto_renew.json"), {}).get("skip", {}))
+
+            # 场景 C：远端清理失败或抛异常不阻断已写入 hosts.toml 的纳管结果
+            res3 = FO.adopt_unlisted(
+                "j_clr_fail", acct,
+                forget_fn=lambda s: None,
+                clear_ovr=lambda *a, **k: (False, "ssh 连不上"),
+            )
+            self.assertEqual(res3["id"], "29-15162")
+            self.assertIn("29-15162", {h["id"] for h in C.active_hosts()})
+        finally:
+            H.close()
 
 
 if __name__ == "__main__":

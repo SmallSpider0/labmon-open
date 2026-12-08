@@ -1849,9 +1849,12 @@ module.exports = function register(ctx) {
     has(fl, "他人作业（不可纳管）");
     ok(!fl.includes('data-id="j_other_unlisted"'), "他人未登记作业绝不可渲染纳管按钮");
 
-    // 2. 边界隔离检查：短名前缀撞名、他平台账号、他人 owner 一律判定不可纳管
+    // 2. 边界隔离检查：短名前缀撞名、他平台账号、他平台 userId、他人 owner 一律判定不可纳管
     ok(run(A, 'adoptEligibility({id: "x1", name: "ME2", sid: null}).ok === false'), "无分隔符 ME2 不得算 ME 自有作业");
     ok(run(A, 'adoptEligibility({id: "x2", name: "ME-ext", sid: null, other_account: true}).ok === false'), "other_account 必须拦截");
+    ok(run(A, 'adoptEligibility({id: "x2a", name: "ME-pu", sid: null, platform_user: "other_lab"}).ok === false'), "不同 platform_user 必须拦截");
+    ok(run(A, 'adoptEligibility({id: "x2b", name: "ME-uid", sid: null, platform_user_id: "u_other"}).ok === false'), "不同 platform_user_id 必须拦截");
+    ok(run(A, 'adoptEligibility({id: "x2c", name: "ME-uid-ok", sid: null, platform_user_id: "u1"}).ok === true'), "一致 platform_user_id 放行");
     ok(run(A, 'adoptEligibility({id: "x3", name: "ME-x", sid: null, owner: "OWNER"}).ok === false'), "他人 owner 必须拦截");
 
     // 3. 点击「纳管到本机」打开浮窗（预填 suggested_id / 标签，无 <form>），编辑后提交走 postJSON("api/fleet/adopt")

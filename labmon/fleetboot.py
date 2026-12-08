@@ -33,6 +33,7 @@ PORT_RANGE = (15151, 15199)
 GPU_MAX = 64
 _JOB_SEPS = ("-", "_", "~")
 _PLAT_USER_KEYS = ("userName", "loginName", "createBy", "creatorName", "accountName")
+_PLAT_UID_KEYS = ("userId", "createUserId", "creatorId")
 OPEN_POOL_ONLY = "开机只选资源池开新的：关了机的服务器已从清单删掉（#632）"
 
 
@@ -527,6 +528,52 @@ def job_platform_user(j: dict | None) -> str | None:
         if isinstance(v, str) and v.strip():
             return v.strip()
     return None
+
+
+def norm_platform_uid(val) -> str | None:
+    """归一化 SCM 平台用户 ID（如 userId，兼容 int 与 str、排除 bool）：空或无效返回 None（唯一实现，#890）。"""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, str)):
+        s = str(val).strip()
+        if s:
+            return s
+    return None
+
+
+def job_platform_user_id(j: dict | None) -> str | None:
+    """若 SCM 作业行携带创建者平台用户 ID（如 userId），归一化为非空字符串；无则返回 None（唯一实现，#890）。"""
+    if not isinstance(j, dict):
+        return None
+    for k in _PLAT_UID_KEYS:
+        uid = norm_platform_uid(j.get(k))
+        if uid is not None:
+            return uid
+    return None
+
+
+def platform_owner_check(row_user, row_uid, *, plat_user: str | None, plat_uid=None,
+                         other_account: bool = False) -> tuple[bool, str | None]:
+    """核验 SCM 作业或核对缓存行是否归属当前平台账号（run_sync 与 adopt_unlisted 热/离线态共用唯一实现，#890）：
+    返回 (is_other_account, deny_reason)：
+    - 严禁把缺失的 row_user 默认伪造为当前 plat_user；
+    - 任一非空身份标识（平台账号名 / 平台用户 ID）与当前账号不一致，或已标 other_account，一律返回 (True, 拒绝原因)；
+    - 行携带平台用户 ID（row_uid）但缺少当前平台账号 user_id（plat_uid 为空）时，fail-closed 返回 (False, 无法核验原因)，绝不放行。"""
+    ru = row_user.strip() if isinstance(row_user, str) and row_user.strip() else None
+    ruid = norm_platform_uid(row_uid)
+    pu = plat_user.strip() if isinstance(plat_user, str) and plat_user.strip() else None
+    puid = norm_platform_uid(plat_uid)
+    if other_account:
+        who = ru or (f"ID {ruid}" if ruid else "未知")
+        return True, f"属于其他平台账号（{who}），严禁纳管他人作业"
+    if ru and pu and ru != pu:
+        return True, f"属于其他平台账号（{ru}），严禁纳管他人作业"
+    if ruid:
+        if not puid:
+            return False, f"携带平台用户 ID（{ruid}），但缺少本账号平台用户 ID 无法核验归属，请先登录平台重新「与平台核对」"
+        if ruid != puid:
+            return True, f"属于其他平台用户（ID {ruid}），严禁纳管他人作业"
+    return False, None
 
 
 def check_spec(specs: list[dict], spec_id: str | None, *, freed: bool = False, cached: bool = False,

@@ -106,7 +106,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 | `GET /fleet/(op\|plan\|pools).json`、`GET /fleet/person/….json` 与其余 `GET /fleet/…` | `read`，只给管理员（`/fleet/plan.json` 另支持可选查询参数 `gpus` 预览单容器 GPU 卡数与规格余量，#890） |
 | `POST /fleet/pools/refresh`（复用热登录态只读刷新平台资源池余量，#328） | `read`，只给管理员；仅主服务可写，公网入口另须开启账号许可（`users.can_ops`，命令行需 `admin` 令牌）；受 60 秒冷却节流与在途平台操作互斥，绝不自动登录 |
 | `POST /fleet/op/…`、`/fleet/probe/…`、`/renew/…`（平台操作） | `admin`，只给管理员；公网须开启账号许可（`POST /fleet/op/open` 另支持可选正整数 `gpus` 指定单容器 `allocatedQuantity` 且保持 `machineAmount=1`，#890） |
-| `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的自有未登记运行中 SCM 作业，#890） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，服务端经 `users.person_of` + `fleetboot.own_scm_job` + 平台账号二次校验严禁纳管他人作业或重复登记，写 `hosts.toml` + `boot.json` + 清旧主机密钥并自动拉起 worker |
+| `POST /api/fleet/adopt`（一键纳管「与平台核对」发现的自有未登记运行中 SCM 作业，#890） | `admin`，只给管理员，只在内网入口（`lan=True`，不随公网平台许可开放，仅主服务可写，备节点回 409 `standby`）；入参 `{"job_id", "id"?, "label"?}`，服务端经 `users.person_of` + `fleetboot.own_scm_job` + `fleetboot.platform_owner_check`（平台账号与 `userId` 热/离线同口径校验）严禁纳管他人作业或重复登记，写 `hosts.toml` + `boot.json` + 清旧主机密钥、共享盘遗留借用指令与本机旧状态并自动拉起 worker |
 | `POST /sched/weight`（调度权重，#16） | `project`，只给管理员 |
 | `POST /sched/…`、`/project/…`、`/reg/…`、`/p/<id>/collect`；`PUT /api/project/<id>/config` | `project`（含 `POST /project/compute` 设置项目可用算力范围，按 `users.need_project` 核，仅主服务可写，#357） |
 | `POST /collect` | `project` 或 `deploy`，只给管理员（普通用户用 `POST /p/<id>/collect` 采自己的项目） |

@@ -676,6 +676,8 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
                     row[k] = v
             if "platform_user" not in row and (pu := FB.job_platform_user(j)):
                 row["platform_user"] = pu
+            if "platform_user_id" not in row and (puid := FB.job_platform_user_id(j)):
+                row["platform_user_id"] = puid
         rows.append(row)
         pools[j.get("poolName")] = pools.get(j.get("poolName"), 0) + 1
         if sid is None:
@@ -749,18 +751,33 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
         all_hs = C.all_hosts()
         fleet_ids = {str(s["id"]) for s in cfg.get("servers") or []}
         host_ids = {str(h["id"]) for h in all_hs}
+        cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None))
         for j in running:
             jid = j.get("id")
             if jid in found_ids or j.get("taskName") in own:
                 continue
             row_user = FB.job_platform_user(j)
-            if row_user and row_user != user:
-                unlisted_meta[jid] = {"platform_user": row_user, "other_account": True}
+            row_uid = FB.job_platform_user_id(j)
+            is_other, deny_why = FB.platform_owner_check(row_user, row_uid, plat_user=user, plat_uid=cli_uid)
+            if deny_why:
+                m: dict = {}
+                if is_other:
+                    m["other_account"] = True
+                if row_user:
+                    m["platform_user"] = row_user
+                if row_uid:
+                    m["platform_user_id"] = row_uid
+                if m:
+                    unlisted_meta[jid] = m
                 continue
             matched_owner = next((p for p in own_cands if FB.own_scm_job(j.get("taskName"), p, all_ppl)), None)
             if not matched_owner:
                 continue
-            meta = {"owner": matched_owner, "platform_user": row_user or user}
+            meta: dict = {"owner": matched_owner}
+            if row_user:
+                meta["platform_user"] = row_user
+            if row_uid:
+                meta["platform_user_id"] = row_uid
             try:
                 r.human()
                 roles = cli.roles(jid)
@@ -788,7 +805,8 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
             unlisted_meta[jid] = meta
         rec = reconcile(cfg, sl, running, found, old, own, unlisted_meta=unlisted_meta)
         issues += rec["issues"]
-        res = {"t": round(t), "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]]}
+        res = {"t": round(t), "user": user, **({"user_id": cli_uid} if cli_uid else {}),
+               "running": rec["rows"], "stopped": stopped, "issues": issues, "changes": [m for _, m in rec["changes"]]}
         F.state_dir().mkdir(parents=True, exist_ok=True)
         save_json(F.state_file("platform.json"), res)
         for sid, m in rec["changes"]:
@@ -798,13 +816,28 @@ def run_sync(cfg: dict, cli: P.Client, code: str | None, password=P.password, pa
         r.fail(x)
 
 
+def _clear_mine_overrides(hid: str, mine_h: dict, *, borrow_only: bool, ovr_fn=clear_overrides,
+                          ovr_run=None) -> tuple[bool, str]:
+    """纳管或接成自用主机时清理共享盘 hosts/<hid>/overrides.json 遗留借用指令（优先同盘在用主机代办，失败回退目标机自身，异常不抛错）。"""
+    home = mine_h["worker_home"]
+    for kw in ({"skip": {hid}}, {"target": mine_h}):
+        try:
+            ok, msg = ovr_fn(hid, home=home, borrow_only=borrow_only, ssh_fn=ovr_run, **kw)
+        except Exception as x:  # noqa: BLE001 — 远端清理异常不阻断已落盘的自用主机登记
+            ok, msg = False, str(x)
+        if ok:
+            return True, msg
+    return False, msg
+
+
 def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, label: str | None = None,
-                   cfg: dict | None = None, client=None, forget_fn=None, t: float | None = None) -> dict:
+                   cfg: dict | None = None, client=None, forget_fn=None, clear_ovr=None, ssh_fn=None,
+                   t: float | None = None) -> dict:
     """将「与平台核对」发现的自有未登记运行中 SCM 作业一键纳管为当前管理员的自用主机（唯一实现，#890）：
     - 强制过服务租约 LS.need()（备节点拒绝）；
-    - 强制经账号库 users.person_of(account) 二次校验本人归属与平台账号一致（绝不信前端传参，严禁纳管他人作业）；
+    - 强制经账号库 users.person_of(account) 与 fleetboot.platform_owner_check 二次校验本人归属与平台账号/userId 一致（绝不信前端传参，严禁纳管他人作业）；
     - 优先复用热登录态实时复核作业仍在运行并补拉克隆配置，无热态时回退 platform.json 核对缓存；
-    - 严格防重后复用 config.add_mine_host 写回 hosts.toml，更新 boot.json / platform.json，清旧 host key 与拉起冷却。"""
+    - 严格防重后复用 config.add_mine_host 写回 hosts.toml，更新 boot.json / platform.json，清旧 host key、共享盘遗留借用指令与本机拉起冷却。"""
     from . import overview as O
     from . import users as U
     from .worker.pure import POOL, is_pool_id
@@ -844,12 +877,9 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
     if not job_name or not pool:
         raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
     _, plat_user = platform_conf(cfg)
-    row_plat_user = str(row.get("platform_user") or "").strip() or None
-    if row.get("other_account") or (row_plat_user and row_plat_user != plat_user):
-        raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{row_plat_user or '未知'}），严禁纳管他人作业")
-    all_ppl = FB.known_people_names(cfg)
-    if not FB.own_scm_job(job_name, actor, all_ppl):
-        raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
+    plat_cached_user = plat.get("user").strip() if isinstance(plat.get("user"), str) and plat.get("user").strip() else None
+    if plat_cached_user and plat_cached_user != plat_user:
+        raise U.Denied(403, f"最近一次平台核对账号（{plat_cached_user}）与当前配置（{plat_user}）不一致，请重新「与平台核对」")
 
     now = time.time() if t is None else t
     _restore()
@@ -860,6 +890,22 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
         if until is not None and until - now <= 600:
             cli = None
 
+    cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None)) if cli is not None else None
+    cached_uid = FB.norm_platform_uid(plat.get("user_id"))
+    eff_uid = cli_uid or cached_uid
+    _, deny_why = FB.platform_owner_check(
+        row.get("platform_user"),
+        row.get("platform_user_id"),
+        plat_user=plat_user,
+        plat_uid=eff_uid,
+        other_account=bool(row.get("other_account")),
+    )
+    if deny_why:
+        raise U.Denied(403, f"作业 {job_name} {deny_why}")
+    all_ppl = FB.known_people_names(cfg)
+    if not FB.own_scm_job(job_name, actor, all_ppl):
+        raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
+
     detail: dict = {}
     clone_cfg: dict | None = None
     created = row.get("created")
@@ -869,11 +915,14 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
             live_j = next((x for x in js if _running(x)), None)
             if live_j is None:
                 raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
-            live_u = FB.job_platform_user(live_j)
-            if live_u and live_u != plat_user:
-                raise U.Denied(403, f"作业 {job_name} 属于其他平台账号（{live_u}），严禁纳管他人作业")
-            if live_j.get("userId") and cli.user_id and str(live_j.get("userId")) != str(cli.user_id):
-                raise U.Denied(403, f"作业 {job_name} 属于其他平台用户，严禁纳管他人作业")
+            _, live_deny = FB.platform_owner_check(
+                FB.job_platform_user(live_j),
+                FB.job_platform_user_id(live_j),
+                plat_user=plat_user,
+                plat_uid=eff_uid,
+            )
+            if live_deny:
+                raise U.Denied(403, f"作业 {job_name} {live_deny}")
             created = live_j.get("createTime") or created
             roles = cli.roles(jid)
             detail = from_detail({"workTaskRoleVOList": roles, "poolName": pool, "createTime": created})
@@ -959,6 +1008,8 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
     saved_host = next((h for h in active_hosts() if str(h["id"]) == hid), {})
     final_label = str(saved_host.get("label") or target_label)
 
+    was_dropped = bool((boot().get(hid) or {}).get("dropped"))
+
     def upd_boot(b):
         # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
         e = {
@@ -978,7 +1029,7 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
         b[hid] = e
 
     F.edit_state("boot.json", upd_boot)
-    _clear_stopped(hid)
+    _forget_id(hid)
 
     unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
 
@@ -997,9 +1048,21 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
                {"id": hid, "ssh": ssh, "port": port, "mine": True,
                 "known_hosts": saved_host.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts")})
     (forget_fn or F.forget)(tgt)
+    mine_h = _mine_host_spec(hid, tgt)
+    ovr_fn = clear_ovr or clear_overrides
+    ovr_run = (lambda h, cmd: ssh_fn(h, cmd)[:2]) if ssh_fn is not None else None
+    ovr_cleared, ovr_msg = _clear_mine_overrides(
+        hid, mine_h, borrow_only=not was_dropped, ovr_fn=ovr_fn, ovr_run=ovr_run,
+    )
+    if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令":
+        log(f"平台纳管 {hid}：{ovr_msg}")
+    elif not ovr_cleared:
+        log(f"平台纳管 {hid}：未能清理遗留借用指令：{ovr_msg}")
+    O.clear_sent(hid)
     O.clear_relaunch(hid)
     F._event("fleet_boot", hid, f"{actor}（{hid}）平台纳管：接管运行中作业 {job_name}（{pool}，22→{port}）", now, actor)
-    msg = (f"已纳管为自用主机 {hid}（{ssh}:{port}），已清理旧主机密钥，看板下一轮采集将自动拉起 worker"
+    ovr_note = f"；{ovr_msg}" if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令" else ""
+    msg = (f"已纳管为自用主机 {hid}（{ssh}:{port}），已清理旧主机密钥{ovr_note}，看板下一轮采集将自动拉起 worker"
            + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
     return {"id": hid, "label": final_label, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
             "holder": actor, "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "restored": bool(restore_host),

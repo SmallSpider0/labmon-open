@@ -979,6 +979,14 @@ function adoptEligibility(row) {
   if (!row || row.sid) return {ok: false, reason: "已登记", owner: null};
   if (LIVE && (!ME || !ME.admin)) return {ok: false, reason: "仅管理员可用", owner: null};
   if (row.other_account) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
+  const ruser = row.platform_user != null ? String(row.platform_user).trim() : "";
+  const puser = fops().platform?.user != null ? String(fops().platform.user).trim() : "";
+  if (ruser && puser && ruser !== puser) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
+  const ruid = row.platform_user_id != null ? String(row.platform_user_id).trim() : "";
+  if (ruid) {
+    const puid = fops().platform?.user_id != null ? String(fops().platform.user_id).trim() : "";
+    if (!puid || ruid !== puid) return {ok: false, reason: "非本人账号作业（不可纳管）", owner: null};
+  }
   const mePerson = LIVE ? String(ME?.fleet_person || "").trim() : "ME";
   if (LIVE && !mePerson) return {ok: false, reason: ME?.fleet_person_error || "当前账号未绑定组内人员", owner: null};
   if (row.owner && row.owner.toLowerCase() !== mePerson.toLowerCase()) return {ok: false, reason: "他人作业（不可纳管）", owner: null};
