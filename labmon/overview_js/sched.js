@@ -380,7 +380,9 @@ function fleetDemoteBlockHtml(dem, verb = "关机") {
   if (!dem) return "";
   return dem.poolId
     ? `<div class="rn-err">这台已登记为常驻主机 [[hosts]] 且仍在算力池「${esc(dem.poolLabel)}」中：请先${canPoolManage() ? `<a href="${esc(DH.pool(dem.poolId))}" data-drw="${esc(DH.pool(dem.poolId))}">编辑该算力池</a>移出主机` : "在内网算力池管理中移出主机"}，再撤回常驻登记后${esc(verb)}。</div>`
-    : `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在当前抽屉的「调度接入」处点击「撤回常驻」撤回常驻登记，再${esc(verb)}。</div>`;
+    : canPoolManage()
+      ? `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在当前抽屉的「调度接入」处点击「撤回常驻」撤回常驻登记，再${esc(verb)}。</div>`
+      : `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在内网入口的当前抽屉「调度接入」处撤回常驻登记，再${esc(verb)}。</div>`;
 }
 function fleetDemoteFeedback(id, where) {
   if (DEM_ST.id !== id || DEM_ST.where !== where) return "";
@@ -394,7 +396,7 @@ async function fleetDemoteAct(act, d = {}) {
   if (act === "ask") {
     DEM_ST.err = null;
     if (where === "pool" && PM) PM.err = null;
-    popToggle(popKey, id);
+    popToggle(popKey, id, {route: location.hash});
     return render(false);
   }
   if (act !== "go" || DEM_ST.busy || (where === "pool" && PM?.busy)) return;
@@ -1269,7 +1271,7 @@ function poolPage() {
 
 function poolLeave() {
   PM = null;
-  if (POP?.k === "pl-del" || POP?.k === "pl-prom" || POP?.k === "pl-dem") popClose();
+  if (POP?.k === "pl-del" || POP?.k === "pl-prom" || POP?.k === "dem-pool") popClose();
 }
 function poolFillForm(st, p) {
   const mems = Array.isArray(p?.members) ? p.members.map(x => String(x).toLowerCase()) : [];

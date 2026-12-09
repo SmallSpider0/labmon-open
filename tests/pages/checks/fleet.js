@@ -630,6 +630,11 @@ module.exports = function register(ctx) {
     const drwDem = el(A, "drwp").innerHTML;
     clean(drwDem, "#434 撤回常驻确认弹窗");
     has(drwDem, 'data-dem="go" data-id="srv-c" data-where="pool"');
+    // #901 复审回归：poolLeave 清理 dem-pool 浮窗；再重新打开后执行提交
+    ok(run(A, 'POP?.k === "dem-pool" && POP?.route === location.hash'), "poolDrawer 撤回浮窗应绑定 dem-pool 与当前路由");
+    run(A, `const savedPM = PM; poolLeave(); PM = savedPM;`);
+    ok(run(A, "POP") === null, "poolLeave 必须清理已打开的 dem-pool 确认浮窗");
+    run(A, `fleetDemoteAct("ask", {id: "srv-c", where: "pool"})`);
     await run(A, `fleetDemoteAct("go", {id: "srv-c", where: "pool"})`);
     const demReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/demote')");
     ok(demReq && demReq[1]?.id === "srv-c", "撤回载荷不对：" + JSON.stringify(demReq));
@@ -2181,7 +2186,13 @@ module.exports = function register(ctx) {
     has(dWiz, "点击「撤回常驻」撤回常驻登记，再换人");
     ok(/data-fop="wizgo"[^>]*disabled/.test(dWiz), "换人向导应禁用已登记常驻主机的提交按钮");
     run(A, `FWIZ = null;`);
-    // 点击撤回常驻 -> 弹出 popConfirm -> 确认提交 POST api/fleet/demote
+    // 点击撤回常驻 -> 弹出 popConfirm（绑定当前路由，切换抽屉自动关闭）-> 重新打开后确认提交 POST api/fleet/demote
+    run(A, `nav("#/hosts/scm/srv/srv-hosted")`);
+    run(A, `fleetDemoteAct("ask", {id: "srv-hosted", where: "srv"})`);
+    ok(run(A, 'POP?.k === "dem-srv" && POP?.route === "#/hosts/scm/srv/srv-hosted"'), "srvDrawer 撤回浮窗应绑定当前路由");
+    run(A, `nav("#/hosts/scm")`);
+    ok(run(A, "POP") === null, "关闭/切换抽屉时应自动关闭已打开的 dem-srv 确认浮窗");
+    run(A, `nav("#/hosts/scm/srv/srv-hosted")`);
     run(A, `fleetDemoteAct("ask", {id: "srv-hosted", where: "srv"})`);
     const dAsk = el(A, "drwp").innerHTML;
     clean(dAsk, "#901 srvDrawer 撤回常驻确认弹窗");
@@ -2226,12 +2237,16 @@ module.exports = function register(ctx) {
     ok(!dErr.includes('data-dem="ask"'));
     has(dErr, "无法读取主机任务状态（离线或采集失败），暂不可撤回常驻");
 
-    // 4. 公网管理员（即便 ops=true）：置灰禁用并提示仅内网可操作
+    // 4. 公网管理员（即便 ops=true）：置灰禁用并提示仅内网可操作，关机拦截提示标明须在内网入口撤回
     const PUB = accCtx(SFree, {...ADMIN_ME, entry: "public", ops: true}, "#/hosts/scm");
     const dPub = drw(PUB, "#/hosts/scm/srv/srv-hosted");
     clean(dPub, "#901 公网管理员 srvDrawer");
     ok(!dPub.includes('data-dem="ask"'), "公网管理员不可点击撤回常驻");
     has(dPub, "仅内网管理员入口可撤回常驻登记");
+    run(PUB, `fopAct("offpick", {ids: ["srv-hosted"]})`);
+    const dPubOff = el(PUB, "drwp").innerHTML;
+    has(dPubOff, "请先在内网入口的当前抽屉「调度接入」处撤回常驻登记，再关机");
+    ok(/data-fop="offgo"[^>]*disabled/.test(dPubOff));
 
     // 5. 普通用户（即便本人持有）：绝不展示撤回常驻按钮或提示
     const SUser = mkSnap({pool: null});
