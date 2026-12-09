@@ -381,14 +381,6 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         dl = r.get("deadline")
         loss_cur = st["loss"].get(hid)
         has_fatal = bool(loss_cur and loss_cur.get("fatal"))
-        # 自然空闲快车道提前锁的 drain，在未到硬排空时刻（t < dl）若遇关闭自动续租/登录态失效/温和段熔断/致命本地依赖/本期不续，
-        # 安全解挂回 deadline，防止永久锁死空卡（#908）
-        if (r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast"
-                and dl and t < dl and not is_busy
-                and (not auto_en or not logged_in or gentle_failed or has_fatal or is_skipped)):
-            if unlock_idle_drain(hid, end, ovr=ovr, drain_s=r_margin, t=t):
-                r = state()["res"].get(hid) or r
-                st["res"][hid] = r
         sts = e.get("status") or {}
         # 暂停占位（等人删标记才退出）不算在跑：不等它，续租打断了也只是重开后接着停（同借卡的跑完就还）
         run, wait = [j for j in sts.get("running", []) if not j.get("hold")], sts.get("waiting", [])
@@ -406,11 +398,33 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             x for x in FO.pool_draining_hosts(pid, renew_st=st, busy_ids=busy_set, pool_map=pool_map, hosts_cfg=cfg, cfg=fcfg)
             if x != hid
         ] if pid else []
+        # 统一不变式（C_unlock ∩ C_lock == ∅）：在 t < dl 时空卡须停留在 deadline 不进入 ready=True/不锁 drain 的全部条件
+        defer_idle_in_dl = bool(
+            dl and t < dl and (
+                is_skipped
+                or (pid and other_dr)
+                or (auto_en and (has_fatal or not logged_in or gentle_failed))
+            )
+        )
+        # 自然空闲快车道提前锁的 drain（idle_fast）在 t < dl 的安全收敛：
+        # 1) 命中 defer_idle_in_dl（本期不续/同池错峰/登录失效/温和段熔断/致命本地依赖）→ 撤回 deadline，与下方空卡分支互斥零乒乓；
+        # 2) 中途关闭自动续租开关（not auto_en 且非本期不续）→ 空卡直接原地转 manual_ready（零多余 SSH），有任务则退回 deadline。
+        if r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast" and dl and t < dl and not is_busy:
+            if defer_idle_in_dl or (not auto_en and (run or ext_busy)):
+                if unlock_idle_drain(hid, end, ovr=ovr, drain_s=r_margin, t=t):
+                    r = state()["res"].get(hid) or r
+                    st["res"][hid] = r
+            elif not auto_en:
+                change(lambda s, hid=hid: s["res"].get(hid, {}).update(drain_reason="manual_ready"))
+                r["drain_reason"] = "manual_ready"
         stage = r.get("stage") or ("draining" if r.get("mode") == "drain" else "deadline")
         if e.get("status") is None:
             why, ready = "读不到主机状态", r["state"] == "ready"
         elif not run and not ext_busy and (r.get("mode") != "deadline" or all(_held(w) for w in wait)):
-            if r.get("mode") == "deadline" and dl and t < dl and pid and other_dr:
+            if r.get("mode") == "deadline" and dl and t < dl and is_skipped:
+                why = "已标「本期不续」，保持软截止控流（不锁排空）"
+                ready, stage = False, "deadline"
+            elif r.get("mode") == "deadline" and dl and t < dl and pid and other_dr:
                 why = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
                 ready, stage = False, "deadline"
             elif r.get("mode") == "deadline" and auto_en and has_fatal:
@@ -471,7 +485,10 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             _event(hid, msg)
             if r.get("mode") == "deadline":          # 冻结：进入排空/准备续租，不再放行新任务
                 if ovr("add", "drain", hid, end + EXTRA_S if end else None) == 0:
-                    dr_why = "idle_fast" if (dl and t < dl) else "deadline_reached"
+                    dr_why = (
+                        "idle_fast" if (auto_en and not is_skipped and dl and t < dl)
+                        else ("manual_ready" if (dl and t < dl) else "deadline_reached")
+                    )
                     change(lambda s, hid=hid, dw=dr_why: s["res"].get(hid, {}).update(mode="drain", drain_reason=dw))
         now_upd = {"state": "ready" if ready else "waiting", "stage": stage, "why": why,
                    "interrupt": names if ready else [], "late": late_meta}

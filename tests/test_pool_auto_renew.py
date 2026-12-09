@@ -730,6 +730,39 @@ borrow_by = "ME"
         self.assertEqual(R.state()["res"]["m1"]["mode"], "deadline")
         self.assertIn(("rm", "drain", "m1"), ovrs)
 
+        # 4b) 零乒乓不变式回归（C_unlock ∩ C_lock == ∅）：idle_fast + is_skipped / idle_fast + not auto_en 连续 2 轮零抖动
+        # 场景 A：idle_fast + 本期不续（is_skipped=True）→ 第 1 轮撤回 deadline 零重锁，第 2 轮零 SSH / 零通知
+        R.cancel("m1", ovr=lambda *a, **kw: 0)
+        R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
+        FO.set_skip_renew("m1", True, cfg=cfg, hosts=[self._mk_host("m1", end=end_far, now=now)], account="adm", t=now)
+        ovrs_a1, ovrs_a2 = [], []
+        m_a1 = R.check([self._mk_host("m1", end=end_far, now=now + 60)], hcfg, now + 60,
+                       ovr=lambda act, kind, hid, *a, **kw: ovrs_a1.append((act, kind, hid)) or 0)
+        self.assertEqual(R.state()["res"]["m1"]["mode"], "deadline")
+        self.assertNotIn(("add", "drain", "m1"), ovrs_a1)
+        self.assertEqual(m_a1, [])
+        m_a2 = R.check([self._mk_host("m1", end=end_far, now=now + 120)], hcfg, now + 120,
+                       ovr=lambda act, kind, hid, *a, **kw: ovrs_a2.append((act, kind, hid)) or 0)
+        self.assertEqual(ovrs_a2, [])
+        self.assertEqual(m_a2, [])
+        FO.set_skip_renew("m1", False, cfg=cfg, hosts=[self._mk_host("m1", end=end_far, now=now)], account="adm", t=now)
+
+        # 场景 B：idle_fast + 中途关闭自动续租开关（not auto_en）→ 原地转 manual_ready，零多余 rm/add 乒乓
+        self._write_pool_hosts(extra_fleet="pool_auto_renew = false\n")
+        hcfg_off = {h["id"]: h for h in CF.active_hosts()}
+        R.cancel("m1", ovr=lambda *a, **kw: 0)
+        R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
+        ovrs_b1, ovrs_b2 = [], []
+        R.check([self._mk_host("m1", end=end_far, now=now + 60)], hcfg_off, now + 60,
+                ovr=lambda act, kind, hid, *a, **kw: ovrs_b1.append((act, kind, hid)) or 0)
+        self.assertEqual(ovrs_b1, [])
+        self.assertEqual(R.state()["res"]["m1"]["drain_reason"], "manual_ready")
+        m_b2 = R.check([self._mk_host("m1", end=end_far, now=now + 120)], hcfg_off, now + 120,
+                       ovr=lambda act, kind, hid, *a, **kw: ovrs_b2.append((act, kind, hid)) or 0)
+        self.assertEqual(ovrs_b2, [])
+        self.assertEqual(m_b2, [])
+        self._write_pool_hosts(extra_fleet="pool_auto_renew = true\n")
+
         # 5) 异 ID 升格池机（hid="h_promo", fleet_server="srv_99"）在 busy_ids={"srv_99"} 命中 pool_draining_hosts
         pm = {"p_x": {"hosts": ["h_promo", "m1"]}}
         hc_map = {"h_promo": {"id": "h_promo", "fleet_server": "srv_99"}, "m1": {"id": "m1"}}

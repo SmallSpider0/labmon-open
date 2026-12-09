@@ -3126,7 +3126,11 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
             left = end - now
             urgent = (drain_s > 0 and left <= drain_s) or (warn_s > 0 and left <= warn_s)
             if not urgent:
-                other_dr = [x for x in pool_draining_hosts(pid, renew_st=rst, busy_ids=busy_ids, pool_map=pool_map) if x != hid]
+                other_dr = [
+                    x for x in pool_draining_hosts(
+                        pid, renew_st=rst, busy_ids=busy_ids, pool_map=pool_map, hosts_cfg=hosts_cfg, cfg=cfg,
+                    ) if x != hid
+                ]
                 if other_dr:
                     out[sid] = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
     return out
