@@ -98,33 +98,68 @@ def count_time_sleep(tree: ast.AST) -> int:
     return count
 
 
-def _resolve_node_expr(node: ast.AST, bindings: dict[str, ast.AST], depth: int = 0) -> str:
-    """仅在命中 write_text 时按需展开路径表达式（最多展开 3 层防环，避免无谓 ast.unparse）。"""
+def _resolve_node_exprs(node: ast.AST, bindings: dict[str, tuple[ast.AST, ...]], depth: int = 0) -> list[str]:
+    """按需展开路径表达式（支持分支多值保守合并，最多展开 3 层防环）。"""
     if depth < 3:
-        if isinstance(node, ast.Name) and node.id in bindings:
-            return _resolve_node_expr(bindings[node.id], bindings, depth + 1)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+        key: str | None = None
+        if isinstance(node, ast.Name):
+            key = node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
             key = f"self.{node.attr}"
-            if key in bindings:
-                return _resolve_node_expr(bindings[key], bindings, depth + 1)
+        if key and key in bindings:
+            out: list[str] = []
+            for rhs in bindings[key]:
+                out.extend(_resolve_node_exprs(rhs, bindings, depth + 1))
+            return out
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            left = _resolve_node_expr(node.left, bindings, depth + 1)
-            right = _resolve_node_expr(node.right, bindings, depth + 1)
-            return f"{left} / {right}"
-    return ast.unparse(node)
+            lefts = _resolve_node_exprs(node.left, bindings, depth + 1)
+            rights = _resolve_node_exprs(node.right, bindings, depth + 1)
+            return [f"{l_expr} / {r_expr}" for l_expr in lefts for r_expr in rights]
+    return [ast.unparse(node)]
 
 
-def _record_assign(stmt: ast.AST, env: dict[str, ast.AST]) -> None:
-    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        target = stmt.targets[0]
-        if isinstance(target, ast.Name):
-            env[target.id] = stmt.value
-        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
-            env[f"self.{target.attr}"] = stmt.value
+def _target_key(target: ast.AST | None) -> str | None:
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+        return f"self.{target.attr}"
+    return None
+
+
+def _bind_target(env: dict[str, tuple[ast.AST, ...]], target: ast.AST | None, value: ast.AST | None) -> None:
+    if target is None or value is None:
+        return
+    key = _target_key(target)
+    if key is not None:
+        env[key] = (value,)
+        return
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+        for t_el, v_el in zip(target.elts, value.elts):
+            _bind_target(env, t_el, v_el)
+
+
+def _merge_envs(envs: list[dict[str, tuple[ast.AST, ...]]]) -> dict[str, tuple[ast.AST, ...]]:
+    """保守合并多分支（if/else、try/except、match）的变量绑定，任一分支指向缓存路径均保留。"""
+    merged: dict[str, tuple[ast.AST, ...]] = {}
+    keys: set[str] = set()
+    for e in envs:
+        keys.update(e.keys())
+    for k in keys:
+        vals: list[ast.AST] = []
+        seen_ids: set[int] = set()
+        for e in envs:
+            for node in e.get(k, ()):
+                nid = id(node)
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    vals.append(node)
+        if vals:
+            merged[k] = tuple(vals)
+    return merged
 
 
 def count_cached_write_text(tree: ast.AST) -> int:
-    """统计 AST 中对被缓存读的 JSON 文件执行原地 .write_text(...) 的次数。"""
+    """按执行顺序递归遍历所有复合语句，统计对被缓存读 JSON 文件执行原地 .write_text(...) 的次数。"""
     has_wt = any(
         isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "write_text"
         for n in ast.walk(tree)
@@ -133,32 +168,105 @@ def count_cached_write_text(tree: ast.AST) -> int:
         return 0
 
     hits: set[tuple[int, int]] = set()
+    try_types: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    match_type: type[ast.AST] | None = getattr(ast, "Match", None)
 
-    def _scan_stmts(stmts: list[ast.stmt], inherited: dict[str, ast.AST]) -> None:
+    def _check_expr(expr: ast.AST | None, env: dict[str, tuple[ast.AST, ...]]) -> None:
+        if expr is None:
+            return
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.NamedExpr):
+                _bind_target(env, sub.target, sub.value)
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "write_text":
+                recv = ast.unparse(sub.func.value)
+                if _is_cached_path_expr(recv) or any(
+                    _is_cached_path_expr(cand) for cand in _resolve_node_exprs(sub.func.value, env)
+                ):
+                    hits.add((sub.lineno, sub.col_offset))
+
+    def _scan_stmts(
+        stmts: list[ast.stmt],
+        inherited: dict[str, tuple[ast.AST, ...]],
+    ) -> dict[str, tuple[ast.AST, ...]]:
         env = dict(inherited)
-        for stmt in stmts:
-            _record_assign(stmt, env)
         for stmt in stmts:
             if isinstance(stmt, ast.ClassDef):
                 cls_env = dict(env)
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in ("__init__", "setUp"):
-                        for sub in item.body:
-                            _record_assign(sub, cls_env)
-                _scan_stmts(stmt.body, cls_env)
+                        cls_env = _scan_stmts(item.body, cls_env)
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in ("__init__", "setUp"):
+                        continue
+                    _scan_stmts([item], cls_env)
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _check_expr(dec, env)
                 _scan_stmts(stmt.body, env)
                 continue
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Assign):
-                    _record_assign(sub, env)
-            for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "write_text":
-                    recv = ast.unparse(sub.func.value)
-                    resolved = _resolve_node_expr(sub.func.value, env)
-                    if _is_cached_path_expr(recv) or _is_cached_path_expr(resolved):
-                        hits.add((sub.lineno, sub.col_offset))
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                inner_env = dict(env)
+                for item in stmt.items:
+                    _check_expr(item.context_expr, inner_env)
+                    _bind_target(inner_env, item.optional_vars, item.context_expr)
+                env = _scan_stmts(stmt.body, inner_env)
+                continue
+            if isinstance(stmt, ast.If):
+                _check_expr(stmt.test, env)
+                b_env = _scan_stmts(stmt.body, env)
+                e_env = _scan_stmts(stmt.orelse, env) if stmt.orelse else dict(env)
+                env = _merge_envs([b_env, e_env])
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _check_expr(stmt.iter, env)
+                loop_env = dict(env)
+                if isinstance(stmt.iter, (ast.Tuple, ast.List, ast.Set)) and stmt.iter.elts:
+                    key = _target_key(stmt.target)
+                    if key is not None:
+                        loop_env[key] = tuple(stmt.iter.elts)
+                b_env = _scan_stmts(stmt.body, loop_env)
+                e_env = _scan_stmts(stmt.orelse, b_env) if stmt.orelse else b_env
+                env = _merge_envs([env, b_env, e_env])
+                continue
+            if isinstance(stmt, ast.While):
+                _check_expr(stmt.test, env)
+                b_env = _scan_stmts(stmt.body, env)
+                e_env = _scan_stmts(stmt.orelse, b_env) if stmt.orelse else b_env
+                env = _merge_envs([env, b_env, e_env])
+                continue
+            if isinstance(stmt, try_types):
+                body_env = _scan_stmts(stmt.body, env)
+                branch_envs = [body_env]
+                for handler in stmt.handlers:
+                    branch_envs.append(_scan_stmts(handler.body, _merge_envs([env, body_env])))
+                if stmt.orelse:
+                    branch_envs.append(_scan_stmts(stmt.orelse, body_env))
+                env = _merge_envs(branch_envs)
+                if stmt.finalbody:
+                    env = _scan_stmts(stmt.finalbody, env)
+                continue
+            if match_type is not None and isinstance(stmt, match_type):
+                _check_expr(stmt.subject, env)
+                case_envs: list[dict[str, tuple[ast.AST, ...]]] = [dict(env)]
+                for case in stmt.cases:
+                    c_env = dict(env)
+                    _check_expr(case.guard, c_env)
+                    case_envs.append(_scan_stmts(case.body, c_env))
+                env = _merge_envs(case_envs)
+                continue
+            if isinstance(stmt, ast.Assign):
+                _check_expr(stmt.value, env)
+                for tgt in stmt.targets:
+                    _check_expr(tgt, env)
+                    _bind_target(env, tgt, stmt.value)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                _check_expr(stmt.value, env)
+                _bind_target(env, stmt.target, stmt.value)
+                continue
+            _check_expr(stmt, env)
+        return env
 
     if isinstance(tree, ast.Module):
         _scan_stmts(tree.body, {})

@@ -178,8 +178,18 @@ def _resolve_size(test: Any, tid: str, class_sizes: dict[str, str]) -> str:
     return "unclassified"
 
 
+_STATUS_PRIORITY: dict[str, int] = {
+    "passed": 0,
+    "xfail": 1,
+    "skipped": 2,
+    "xpass": 3,
+    "failed": 4,
+    "error": 5,
+}
+
+
 class TimedTestResult(unittest.TextTestResult):
-    """记录每条用例的尺寸、耗时与结果状态，供 --slowest / --report / --summary-md 使用。"""
+    """记录每条用例的尺寸、耗时与结果状态（覆盖 unittest.TestResult 全部 7 个终态回调）。"""
 
     def __init__(
         self,
@@ -194,6 +204,16 @@ class TimedTestResult(unittest.TextTestResult):
         self._starts: dict[str, float] = {}
         self._status: dict[str, tuple[str, str | None]] = {}
         self.records: list[dict[str, Any]] = []
+        self.subtest_failures: int = 0
+        self.subtest_errors: int = 0
+
+    def _merge_status(self, tid: str, status: str, reason: str | None = None) -> None:
+        """按严格优先级（error > failed > xpass > skipped > xfail > passed）归并同一用例的状态。"""
+        prev = self._status.get(tid)
+        if prev is None or _STATUS_PRIORITY.get(status, -1) > _STATUS_PRIORITY.get(prev[0], -1):
+            self._status[tid] = (status, reason)
+        elif prev[0] == status and reason and not prev[1]:
+            self._status[tid] = (status, reason)
 
     def _record_non_case_event(self, test: Any, status: str, reason: str | None = None) -> None:
         """为未经过 startTest/stopTest 的类级或模块级事件（如 setUpClass 跳过/报错）直接补记报告条目。"""
@@ -208,41 +228,68 @@ class TimedTestResult(unittest.TextTestResult):
             rec["reason"] = reason
         self.records.append(rec)
 
+    def _active_tid(self, test: Any) -> str | None:
+        """定位当前处于活跃 startTest 中的用例 id（兼容 _SubTest.test_case 指向父用例）。"""
+        tid = _safe_test_id(test)
+        if tid in self._starts:
+            return tid
+        parent = getattr(test, "test_case", None)
+        if parent is not None:
+            ptid = _safe_test_id(parent)
+            if ptid in self._starts:
+                return ptid
+        return None
+
     def startTest(self, test: unittest.TestCase) -> None:
         self._starts[_safe_test_id(test)] = time.monotonic()
         super().startTest(test)
 
     def addSuccess(self, test: unittest.TestCase) -> None:
-        self._status[_safe_test_id(test)] = ("passed", None)
+        self._merge_status(_safe_test_id(test), "passed")
         super().addSuccess(test)
 
     def addFailure(self, test: unittest.TestCase, err: Any) -> None:
-        self._status[_safe_test_id(test)] = ("failed", None)
+        active = self._active_tid(test)
+        if active is not None:
+            self._merge_status(active, "failed")
+        else:
+            self._record_non_case_event(test, "failed")
         super().addFailure(test, err)
 
     def addError(self, test: unittest.TestCase, err: Any) -> None:
-        tid = _safe_test_id(test)
-        if tid in self._starts:
-            self._status[tid] = ("error", None)
+        active = self._active_tid(test)
+        if active is not None:
+            self._merge_status(active, "error")
         else:
             self._record_non_case_event(test, "error")
         super().addError(test, err)
 
     def addSkip(self, test: unittest.TestCase, reason: str) -> None:
-        tid = _safe_test_id(test)
-        if tid in self._starts:
-            self._status[tid] = ("skipped", reason)
+        active = self._active_tid(test)
+        if active is not None:
+            self._merge_status(active, "skipped", reason)
         else:
             self._record_non_case_event(test, "skipped", reason)
         super().addSkip(test, reason)
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
-        self._status[_safe_test_id(test)] = ("xfail", None)
+        self._merge_status(_safe_test_id(test), "xfail")
         super().addExpectedFailure(test, err)
 
     def addUnexpectedSuccess(self, test: unittest.TestCase) -> None:
-        self._status[_safe_test_id(test)] = ("xpass", None)
+        self._merge_status(_safe_test_id(test), "xpass")
         super().addUnexpectedSuccess(test)
+
+    def addSubTest(self, test: unittest.TestCase, subtest: Any, err: Any) -> None:
+        if err is not None:
+            is_failure = issubclass(err[0], test.failureException)
+            if is_failure:
+                self.subtest_failures += 1
+                self._merge_status(_safe_test_id(test), "failed")
+            else:
+                self.subtest_errors += 1
+                self._merge_status(_safe_test_id(test), "error")
+        super().addSubTest(test, subtest, err)
 
     def stopTest(self, test: unittest.TestCase) -> None:
         tid = _safe_test_id(test)
@@ -342,11 +389,14 @@ def build_report(
     return {
         "size_spec": size_spec,
         "ok": result.wasSuccessful(),
+        # 顶层 passed/failed/errors/skipped 严格与 records 逐条状态汇总口径一致（subTest 明细另计）
         "total": len(records),
         "passed": passed,
-        "failed": max(failed, len(result.failures) + len(result.unexpectedSuccesses)),
-        "errors": max(errors, len(result.errors)),
-        "skipped": max(skipped, len(result.skipped)),
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "subtest_failures": int(getattr(result, "subtest_failures", 0)),
+        "subtest_errors": int(getattr(result, "subtest_errors", 0)),
         "filtered_out": filtered_out,
         "duration_s": round(duration_s, 4),
         "sizes": sizes_summary,

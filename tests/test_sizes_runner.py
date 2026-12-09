@@ -420,6 +420,62 @@ class RunnerBehaviorTest(sizes.SmallTest):
             self.assertEqual(rep2["tests"][0]["size"], "medium")
             self.assertEqual(rep2["sizes"]["medium"]["count"], 1)
 
+    def test_report_merges_subtest_failures_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod = Path(td) / "test_subtests_mod.py"
+            mod.write_text(
+                "from tests.sizes import SmallTest\n"
+                "class SubCase(SmallTest):\n"
+                "    def test_two_failures(self):\n"
+                "        for i in (1, 2):\n"
+                "            with self.subTest(i=i):\n"
+                "                self.fail(f'bad {i}')\n"
+                "    def test_failure_and_error(self):\n"
+                "        with self.subTest(kind='fail'):\n"
+                "            self.fail('sub fail')\n"
+                "        with self.subTest(kind='err'):\n"
+                "            raise RuntimeError('sub boom')\n"
+                "    def test_all_pass(self):\n"
+                "        for i in (1, 2):\n"
+                "            with self.subTest(i=i):\n"
+                "                self.assertTrue(True)\n"
+                "    def test_sub_skip(self):\n"
+                "        for i in (1, 2):\n"
+                "            with self.subTest(i=i):\n"
+                "                if i == 1:\n"
+                "                    self.skipTest('skip one')\n"
+                "                self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            rc, rep = runner.run_tests(
+                targets=[str(mod)],
+                size="small",
+                slowest=0,
+                verbosity=0,
+                stream=io.StringIO(),
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(rep["total"], 4)
+            self.assertEqual(rep["passed"], 1)
+            self.assertEqual(rep["failed"], 1)
+            self.assertEqual(rep["errors"], 1)
+            self.assertEqual(rep["skipped"], 1)
+            self.assertEqual(rep["subtest_failures"], 3)
+            self.assertEqual(rep["subtest_errors"], 1)
+            by_name = {r["id"].rsplit(".", 1)[-1]: r["status"] for r in rep["tests"]}
+            self.assertEqual(
+                by_name,
+                {
+                    "test_two_failures": "failed",
+                    "test_failure_and_error": "error",
+                    "test_all_pass": "passed",
+                    "test_sub_skip": "skipped",
+                },
+            )
+            self.assertNotIn("unknown", by_name.values())
+            self.assertEqual(rep["sizes"]["small"]["count"], 4)
+            self.assertEqual(rep["sizes"]["unclassified"]["count"], 0)
+
 
 class SuiteRatchetScannerTest(sizes.SmallTest):
     """验证套件防膨胀棘轮的 7 项 AST 扫描语义与单调下降门槛。"""
@@ -458,6 +514,37 @@ class SuiteRatchetScannerTest(sizes.SmallTest):
             "    my_sleep(0.1)\n"
         )
         self.assertEqual(ratchet.count_time_sleep(ast.parse(src)), 4)
+
+    def test_cached_write_text_tracks_sequential_compound_bindings(self) -> None:
+        src = (
+            "from pathlib import Path\n"
+            "def f(cond, items):\n"
+            "    with tmp() as td:\n"
+            '        p = Path(td) / "status.json"\n'
+            '        p.write_text("{}", encoding="utf-8")\n'
+            '        p = Path(td) / "notes.txt"\n'
+            '        p.write_text("ok", encoding="utf-8")\n'
+            "        if cond:\n"
+            '            q = Path(td) / "sched.json"\n'
+            "        else:\n"
+            '            q = Path(td) / "other.txt"\n'
+            '        q.write_text("{}", encoding="utf-8")\n'
+            "        for it in items:\n"
+            '            r = Path(td) / "returned.json"\n'
+            '            r.write_text("{}", encoding="utf-8")\n'
+            '            r = Path(td) / "plain.txt"\n'
+            '            r.write_text("ok", encoding="utf-8")\n'
+            "        try:\n"
+            '            b = Path(td) / "deps_board.json"\n'
+            '            b.write_text("{}", encoding="utf-8")\n'
+            "        finally:\n"
+            '            b = Path(td) / "done.txt"\n'
+            '            b.write_text("ok", encoding="utf-8")\n'
+            '        for fp in (Path(td) / "status.json", Path(td) / "plain.txt"):\n'
+            '            fp.write_text("{}", encoding="utf-8")\n'
+        )
+        # 5 处缓存写（with / if 分支合并 / for 顺序 / try / for 字面量元组）
+        self.assertEqual(ratchet.count_cached_write_text(ast.parse(src)), 5)
 
     def test_ast_detects_all_seven_metrics(self) -> None:
         body_61 = "\n".join(f"        x = {i}" for i in range(60))
