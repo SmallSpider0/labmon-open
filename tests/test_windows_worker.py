@@ -1711,6 +1711,29 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
             self.assertTrue(PR._ps_alive(3000))
             self.assertTrue(LA._pid_alive(3000))
 
+    def test_colab_relay_remote_source_extracts_pid_alive_cleanly(self):
+        """回归：colab_relay.remote_source() 抽取全部远端入口（含 _pid_alive_kill 调用链）不得引用受限模块全局变量，且抽取源码可独立编译执行。"""
+        from labmon import colab_relay as CR
+
+        CR.remote_source.cache_clear()
+        src_all = CR.remote_source(CR._REMOTE_ENTRIES)
+        ns = {"__name__": "_test_labmon_relay"}
+        exec(compile(src_all, "<test-labmon-relay>", "exec"), ns)
+        for entry in CR._REMOTE_ENTRIES:
+            self.assertIn(entry, ns)
+            built = CR.build_remote_py_source(entry, {})
+            compile(built, f"<test-remote-{entry}>", "exec")
+
+        # 远端抽取命名空间内无 __package__/__file__ 时，Windows 下 _pid_alive_kill 自动走薄 Win32 兜底、绝不调用 os.kill
+        strict = _StrictWin32PidDll(alive={7000}, access_denied={4}, exited={7001: 0})
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
+                mock.patch.object(ctypes, "WinDLL", lambda name, use_last_error=False: strict, create=True):
+            self.assertTrue(ns["_pid_alive_kill"](7000))
+            self.assertTrue(ns["_pid_alive_kill"](4))
+            self.assertFalse(ns["_pid_alive_kill"](7001))
+            self.assertFalse(ns["_pid_alive_kill"](True))
+
 
 if __name__ == "__main__":
     unittest.main()

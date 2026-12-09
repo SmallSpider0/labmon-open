@@ -737,8 +737,6 @@ def parse_phase(line: str) -> Optional[str]:
 
 
 _PURE_MOD_CACHE: Dict[str, Any] = {}
-_OSUTIL_MOD_CACHE: Dict[str, Any] = {}
-_WIN_K32_CACHE: Optional[Any] = None
 _EMBEDDED_PURE_Z: Optional[str] = None  # 仅由服务端 GET /api/client/ephemeral.py 动态注入 worker/pure.py（供 detect_started_at / PHASE 解析单点复用，零源码重复）
 
 
@@ -791,16 +789,21 @@ def _load_worker_pure() -> Any:
 
 
 def _load_worker_osutil() -> Optional[Any]:
-    """按需加载共用模块 worker/osutil.py（供跨平台进程探活复用唯一实现）；单文件独立运行不可得时返回 None。"""
-    if __package__:
+    """按需加载共用模块 worker/osutil.py（供跨平台进程探活复用唯一实现）；单文件或远端抽取运行时不可得返回 None。"""
+    ns = globals()
+    pkg_cur = ns.get("__package__")
+    if pkg_cur:
         try:
-            from .worker import osutil as _osutil  # type: ignore[import-not-found]
-            return _osutil
-        except ImportError:
+            import importlib
+            return importlib.import_module(pkg_cur + ".worker.osutil")
+        except Exception:  # noqa: BLE001
             pass
+    mod_file = ns.get("__file__")
+    if not mod_file:
+        return None
     import importlib.util
     import types
-    base = os.path.dirname(os.path.abspath(__file__))
+    base = os.path.dirname(os.path.abspath(mod_file))
     wdir = os.path.join(base, "worker")
     op = os.path.join(wdir, "osutil.py")
     pp = os.path.join(wdir, "pure.py")
@@ -809,7 +812,11 @@ def _load_worker_osutil() -> Optional[Any]:
     try:
         st_o, st_p = os.stat(op), os.stat(pp)
         key = "%s:%d:%d:%d:%d" % (wdir, st_o.st_mtime_ns, st_o.st_size, st_p.st_mtime_ns, st_p.st_size)
-        cached = _OSUTIL_MOD_CACHE.get(key)
+        cache = getattr(_load_worker_osutil, "_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(_load_worker_osutil, "_cache", cache)
+        cached = cache.get(key)
         if cached is not None:
             return cached
         pkg_name = "_labmon_ephemeral_worker"
@@ -828,8 +835,8 @@ def _load_worker_osutil() -> Optional[Any]:
         m_os = importlib.util.module_from_spec(sp_os)
         sys.modules[pkg_name + ".osutil"] = m_os
         sp_os.loader.exec_module(m_os)
-        _OSUTIL_MOD_CACHE.clear()
-        _OSUTIL_MOD_CACHE[key] = m_os
+        cache.clear()
+        cache[key] = m_os
         return m_os
     except Exception:  # noqa: BLE001
         return None
@@ -837,7 +844,6 @@ def _load_worker_osutil() -> Optional[Any]:
 
 def _win_pid_alive_fallback(pid: int) -> bool:
     """单文件脱离 worker/osutil.py 运行且 os.name == 'nt' 时的薄 Win32 探活兜底（绝不调用 os.kill）。"""
-    global _WIN_K32_CACHE
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
         return False
     try:
@@ -847,8 +853,9 @@ def _win_pid_alive_fallback(pid: int) -> bool:
         k32 = None
         if win_dll_cls is not None:
             use_cache = getattr(win_dll_cls, "__module__", None) == "ctypes"
-            if use_cache and _WIN_K32_CACHE is not None:
-                k32 = _WIN_K32_CACHE
+            cached = getattr(_win_pid_alive_fallback, "_k32_cache", None)
+            if use_cache and cached is not None:
+                k32 = cached
             else:
                 k32 = win_dll_cls("kernel32", use_last_error=True)
                 try:
@@ -861,7 +868,7 @@ def _win_pid_alive_fallback(pid: int) -> bool:
                 except AttributeError:
                     pass
                 if use_cache:
-                    _WIN_K32_CACHE = k32
+                    setattr(_win_pid_alive_fallback, "_k32_cache", k32)
             use_last_err = use_cache and isinstance(win_dll_cls, type) and isinstance(k32, win_dll_cls)
         else:
             windll = getattr(ctypes, "windll", None)
