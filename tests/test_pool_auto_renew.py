@@ -965,6 +965,71 @@ borrow_by = "ME"
         self.assertIn(("add", "drain", "m1"), ovrs)
         self.assertEqual(stops, [("m1", "j_term")])
 
+    def test_grace_stop_never_leaves_premature_drain_on_old_worker_or_all_skipped(self):
+        """终审第 3 轮 P2 回归（4858906682）：
+        1) drain_h=2, grace_stop_min=300 且旧 worker 未报 gstop1 时，T-4h 绝不提前下发 drain，保持 deadline 可接短任务；
+        2) 支持 gstop1 但全部可中断任务均被永久跳过（jobs=[]）且尚早于 drain_h（T-4h）时，立即回滚刚落的 grace_stop drain 退回 deadline。"""
+        now = 1_800_000_000.0
+        self._write_pool_hosts(
+            fleet_extra="pool_auto_renew = true\nauto_renew_h = 24\nauto_renew_drain_h = 2\n"
+                        "force_warn_min = 360\ngrace_stop_min = 300\nforce_renew_min = 30\n",
+        )
+        cfg = F.conf()
+        self._login(now)
+        end_4h = now + 4 * 3600
+        j_term = {**running_job("j_old_wk", "p1", pid=7001), "stop": "term", "t0": now - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+
+        # 场景 1：旧 worker 缺 gstop1（caps=["shq1"]）→ 锁前直接拦截，0 drain，保持 deadline
+        R.reserve("m1", end_4h, auto=True, ovr=lambda *a, **kw: 0, drain_s=7200)
+        h_old = self._mk_host("m1", end=end_4h, now=now, running=[j_term], caps=["shq1"])
+        ovrs_old, stops_old = [], []
+        FO.auto_renew_tick(
+            cfg, hosts=[h_old], t=now,
+            ovr_fn=lambda act, kind, hid, *a, **kw: ovrs_old.append((act, kind, hid)) or 0,
+            grace_stop_fn=lambda *a, **kw: stops_old.append(a) or {"ok": True},
+        )
+        self.assertEqual(ovrs_old, [], "旧 worker 缺 gstop1 时 T-4h 绝不能提前下发 drain")
+        self.assertEqual(stops_old, [])
+        self.assertEqual(R.state()["res"]["m1"]["mode"], "deadline")
+        self.assertEqual(FO.auto_renew_state()["grace_stop"]["m1"]["jobs"], [])
+
+        # 场景 2：支持 gstop1，但任务全部被永久跳过（如无有效 PID / no_pid）→ T-4h 立即回滚刚落的 grace_stop drain 回 deadline
+        R.reserve("p2", end_4h, auto=True, ovr=lambda *a, **kw: 0, drain_s=7200)
+        h_skip = self._mk_host("p2", end=end_4h, now=now, running=[j_term], caps=list(WC.CAPS))
+        ovrs_sk = []
+        FO.auto_renew_tick(
+            cfg, hosts=[h_skip], t=now,
+            ovr_fn=lambda act, kind, hid, *a, **kw: ovrs_sk.append((act, kind, hid)) or 0,
+            grace_stop_fn=lambda *a, **kw: {"ok": False, "skipped": "no_pid", "reason": "缺少有效 PID"},
+        )
+        self.assertIn(("rm", "drain", "p2"), ovrs_sk)
+        self.assertEqual(R.state()["res"]["p2"]["mode"], "deadline")
+        self.assertEqual(FO.auto_renew_state()["grace_stop"]["p2"]["jobs"], [])
+
+        # 场景 3：崩溃残留（gs_rec is None）或上一租期旧 grace_stop 记录下，R.check() 自动解挂 grace_stop 回 deadline（零乒乓）
+        F.save_json(F.state_file("auto_renew.json"), {
+            "grace_stop": {"m1": {"lease_end": round(end_4h - 7 * 86400), "jobs": ["old_job"], "sent_keys": ["k0"]}},
+        })
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        R.cancel("m1", ovr=lambda *a, **kw: 0)
+        R.reserve("m1", end_4h, auto=True, ovr=lambda *a, **kw: 0, drain_s=7200)
+        R.lock_drain("m1", end_4h, reason="grace_stop", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
+        ovrs_c1, ovrs_c2 = [], []
+        h_c = self._mk_host("m1", end=end_4h, now=now + 30, running=[j_term])
+        R.check([h_c], hcfg, now + 30, ovr=lambda act, kind, hid, *a, **kw: ovrs_c1.append((act, kind, hid)) or 0)
+        self.assertIn(("rm", "drain", "m1"), ovrs_c1)
+        self.assertEqual(R.state()["res"]["m1"]["mode"], "deadline")
+        R.check([h_c], hcfg, now + 60, ovr=lambda act, kind, hid, *a, **kw: ovrs_c2.append((act, kind, hid)) or 0)
+        self.assertEqual(ovrs_c2, [])
+
+        # 场景 4：用户手动预备续租（auto=False, mode="drain"）绝不被 lock_drain(reason="grace_stop") + unlock_idle_drain 误撤
+        R.cancel("p2", ovr=lambda *a, **kw: 0)
+        R.reserve("p2", end_4h, auto=False, ovr=lambda *a, **kw: 0, drain_s=7200)
+        R.lock_drain("p2", end_4h, reason="grace_stop", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
+        self.assertNotEqual(R.state()["res"]["p2"].get("drain_reason"), "grace_stop")
+        self.assertFalse(R.unlock_idle_drain("p2", end_4h, ovr=lambda *a, **kw: 0, drain_s=7200, t=now, reasons=("grace_stop",)))
+        self.assertEqual(R.state()["res"]["p2"]["mode"], "drain")
+
 
 if __name__ == "__main__":
     unittest.main()

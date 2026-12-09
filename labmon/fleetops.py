@@ -2782,17 +2782,37 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                             continue
                         pending_jobs.append((jkey, j))
                     if pending_jobs:
+                        from . import queuectl as QCTL
+                        from .worker import common as _WC
+                        stop_fn = grace_stop_fn or QCTL.graceful_stop_job
+                        hc = hosts_cfg.get(hid) or {}
+                        caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), (list, tuple, set)) else None
+                        # 双重防守①：锁 drain 前先核对目标 worker 是否已上报 gstop1 能力，旧 worker 绝不提前锁卡空烧
+                        if not isinstance(caps, (list, tuple, set)) or _WC.GRACE_STOP_CAP not in caps:
+                            merged_keys = sorted(prev_keys | {jk for jk, _ in pending_jobs})
+                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                            rec_gs = {
+                                "lease_end": round(end), "t": round(now),
+                                "jobs": prev_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                            }
+                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
+                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+                            ))
+                            ar["grace_stop"][sid] = rec_gs
+                            if hid != sid:
+                                ar["grace_stop"][hid] = rec_gs
+                            log(f"续租优雅停 {label}：目标 worker 未报 {_WC.GRACE_STOP_CAP} 能力，跳过提前排空与优雅停")
+                            continue
                         # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
                         cur_ovrs = st_obj.get("overrides") or []
+                        locked_gs_now = False
                         if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
                             ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
                             if not ok_dr:
                                 log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
                                 continue
-                        from . import queuectl as QCTL
-                        stop_fn = grace_stop_fn or QCTL.graceful_stop_job
-                        hc = hosts_cfg.get(hid) or {}
-                        caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), list) else None
+                            locked_gs_now = True
                         new_sent_names: list[str] = []
                         new_sent_keys: set[str] = set()
                         perm_skip_keys: set[str] = set()
@@ -2812,9 +2832,12 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                             except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志，不写死 sent_keys 以便下轮补发
                                 log(f"续租优雅停 {hid}:{jname} 失败：{x}")
                                 skip_other.append(f"{jname}（{x}）")
+                        merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
+                        # 双重防守②：本轮在尚未到硬排空时刻（left > drain_s）刚锁了 grace_stop drain 但实际 0 任务发出，立即回滚回 deadline 防空烧
+                        if locked_gs_now and left > drain_s and not merged_jobs:
+                            R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now, reasons=("grace_stop",))
                         # 仅落盘已成功发送与不可恢复跳过的任务键；瞬时失败的任务留待后续轮次补发
                         if new_sent_keys or perm_skip_keys:
-                            merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
                             merged_keys = sorted(prev_keys | new_sent_keys | perm_skip_keys)
                             merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
                             rec_gs = {

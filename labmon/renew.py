@@ -153,7 +153,18 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_
     def put(st):
         cur = st["res"].get(hid)
         if isinstance(cur, dict) and cur.get("state") != "held":
-            cur.update(mode="drain", drain_reason=reason, drain_at=now)
+            same_lease = bool(not lease_end or not cur.get("end") or abs(float(cur["end"]) - float(lease_end)) <= 600)
+            # 已是用户手动预备（auto=False）或同租期已达人工就绪/到期硬排空时，保留原保护态不覆写为可自动解挂的 reason
+            keep_drain = (
+                cur.get("mode") == "drain"
+                and (
+                    not cur.get("auto")
+                    or (same_lease and cur.get("drain_reason") in ("manual", "manual_ready", "deadline_reached"))
+                )
+            )
+            cur.update(mode="drain", drain_at=now)
+            if not keep_drain:
+                cur["drain_reason"] = reason
             if cur.get("stage") != "grace_stop":
                 cur["stage"] = "draining"
             if lease_end and (not cur.get("end") or abs(float(cur["end"]) - float(lease_end)) > 600):
@@ -174,11 +185,13 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_
     return True, rec
 
 
-def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr=_ovr, drain_s: float | None = None, t: float | None = None) -> bool:
-    """自然空闲快车道安全解挂（#908）：仅当主机因 S1 自然空闲提前锁了 drain（drain_reason == 'idle_fast'）
-    且尚未到硬排空时刻（t < end - drain_h）时，若因平台登录失效等非致命原因无法续租，自动撤掉 drain 回退到 S1 deadline，避免永久锁死。"""
+def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr=_ovr, drain_s: float | None = None,
+                      t: float | None = None, reasons: tuple[str, ...] = ("idle_fast",)) -> bool:
+    """未到硬排空时刻（t < end - drain_h）提前排空锁的安全解挂（#908 唯一实现）：
+    仅当主机处于 mode == 'drain' 且 drain_reason 命中 reasons（默认仅 'idle_fast'，S4-b 回滚可传 ('grace_stop',)）
+    且非 'held' 时，自动撤掉 drain 回退到 S1 deadline，避免提前数小时锁死空卡。"""
     cur = state()["res"].get(hid)
-    if not isinstance(cur, dict) or cur.get("mode") != "drain" or cur.get("drain_reason") != "idle_fast" or cur.get("state") == "held":
+    if not isinstance(cur, dict) or cur.get("mode") != "drain" or cur.get("drain_reason") not in reasons or cur.get("state") == "held":
         return False
     if ovr("rm", "drain", hid) != 0:
         return False
@@ -406,9 +419,9 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
                 or (auto_en and (has_fatal or not logged_in or gentle_failed))
             )
         )
-        # 自然空闲快车道提前锁的 drain（idle_fast）在 t < dl 的安全收敛：
-        # 1) 命中 defer_idle_in_dl（本期不续/同池错峰/登录失效/温和段熔断/致命本地依赖）→ 撤回 deadline，与下方空卡分支互斥零乒乓；
-        # 2) 中途关闭自动续租开关（not auto_en 且非本期不续）→ 空卡直接原地转 manual_ready（零多余 SSH），有任务则退回 deadline。
+        # 提前锁的 drain（idle_fast / 未实际发出的 grace_stop）在 t < dl 的安全收敛：
+        # 1) idle_fast 命中 defer_idle_in_dl → 撤回 deadline，与下方空卡分支互斥零乒乓；中途关自动续租空卡原地转 manual_ready；
+        # 2) grace_stop 若未到硬排空且无实际已发优雅停任务（如崩溃残留/全跳过/本期不续/关开关）→ 撤回 deadline 防提前数小时锁死空卡。
         if r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast" and dl and t < dl and not is_busy:
             if defer_idle_in_dl or (not auto_en and (run or ext_busy)):
                 if unlock_idle_drain(hid, end, ovr=ovr, drain_s=r_margin, t=t):
@@ -417,6 +430,16 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             elif not auto_en:
                 change(lambda s, hid=hid: s["res"].get(hid, {}).update(drain_reason="manual_ready"))
                 r["drain_reason"] = "manual_ready"
+        elif (r.get("mode") == "drain" and r.get("drain_reason") == "grace_stop"
+                and dl and t < dl and not is_busy and not gs_active):
+            if defer_idle_in_dl or run or ext_busy:
+                if unlock_idle_drain(hid, end, ovr=ovr, drain_s=r_margin, t=t, reasons=("grace_stop",)):
+                    r = state()["res"].get(hid) or r
+                    st["res"][hid] = r
+            else:
+                next_reason = "idle_fast" if auto_en else "manual_ready"
+                change(lambda s, hid=hid, nr=next_reason: s["res"].get(hid, {}).update(drain_reason=nr))
+                r["drain_reason"] = next_reason
         stage = r.get("stage") or ("draining" if r.get("mode") == "drain" else "deadline")
         if e.get("status") is None:
             why, ready = "读不到主机状态", r["state"] == "ready"
