@@ -69,8 +69,8 @@ class AutoReloginTest(MediumTest):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        FO.SESS.update(cli=None, at=None, user=None, tried=True)
-        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
+        FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False, manual_out_dir=None))
 
     def _cfg(self, **extra) -> dict:
         c = plat_fleet_cfg(self.plat.url)
@@ -81,7 +81,7 @@ class AutoReloginTest(MediumTest):
         self.plat.fail.clear()
         self.plat.tokens.clear()
         self.plat.calls.clear()
-        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
 
     def _seed_session(self, now: float, ttl_s: float = 40 * 3600, life_s: float = 48 * 3600) -> P.Client:
         cli = P.Client(self.plat.url)
@@ -91,7 +91,7 @@ class AutoReloginTest(MediumTest):
         self.plat.tokens.add(tok)
         cli.token = tok
         issued = min(now, now + ttl_s - life_s)
-        FO.SESS.update(cli=cli, at=round(issued), user="u", tried=True)
+        FO.SESS.update(cli=cli, at=round(issued), user="u", tried=True, manual_out_dir=None)
         P.save_session(cli, "u", issued)
         FO._mark_session_ok(now)
         return cli
@@ -495,6 +495,181 @@ class AutoReloginTest(MediumTest):
         self.assertTrue(worker_entered.is_set())
         self.assertIsNone(FO.op()["error"], FO.op())
         self.assertTrue(FO.session(now + 60, cfg)["logged_in"])
+
+    def test_manual_logout_during_inflight_relogin_discards_result_and_keeps_logged_out(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        self._seed_session(now, ttl_s=6 * 3600)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_factory(url):
+            c = P.Client(url)
+            orig = c.login
+            def _slow_login(u, p, code):
+                entered.set()
+                release.wait(timeout=5)
+                orig(u, p, code)
+            c.login = _slow_login
+            return c
+
+        out = {}
+        th = threading.Thread(target=lambda: out.update(FO.auto_relogin_tick(cfg, t=now + 60, client_factory=slow_factory)))
+        th.start()
+        self.assertTrue(entered.wait(timeout=5))
+        # 在途自动续登等待网络响应期间，管理员主动退出：立即生效且不阻塞
+        self.assertTrue(FO.logout("管理员手动退出", manual=True, account="boss", t=now + 65))
+        release.set()
+        th.join(timeout=5)
+        self.assertEqual(out, {"action": "skip", "reason": "manual_logout"})
+        sess = FO.session(now + 70, cfg)
+        self.assertEqual((sess["logged_in"], sess["manual_logout"], sess["relogin_state"], sess["tripped"]), (False, True, "manual_logout", False))
+        self.assertIsNone(FO.SESS["cli"])
+        self.assertIsNone(P.secret("platform-token", "u"))
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3600), {"action": "skip", "reason": "manual_logout"})
+
+    def test_auto_renew_gentle_and_force_defer_when_relogin_lock_busy(self):
+        now = 1_800_000_000.0
+        for mode, left_s, state in (("gentle", 10 * 3600, "keepalive"), ("force", 20 * 60, "job")):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, {
+                "LABMON_STATE": str(self.d / f"st_busy_{mode}"),
+                "LABMON_SECRETS": str(self.d / f"sec_busy_{mode}"),
+            }):
+                self._reset_plat()
+                cfg = self._cfg(auto_renew=True, auto_renew_h=24, force_warn_min=60, force_renew_min=30)
+                self._seed_session(now, ttl_s=40 * 3600)
+                end = now + left_s
+                F.edit_state("state.json", lambda d, end=end, state=state: d.__setitem__("a", {
+                    "started": round(end - 7 * 86400), "fails": 0, "down": False,
+                    "sample": {"t": round(now), "state": state, "work": []},
+                }))
+                # 1) 真实 _RELOGIN_LOCK 被占用（如 refresh_pools 进行中）：暂缓本轮，不记 ok=False，不消耗本期机会
+                self.assertTrue(FO._RELOGIN_LOCK.acquire(blocking=False))
+                try:
+                    msgs1 = FO.auto_renew_tick(cfg, hosts=[], t=now)
+                finally:
+                    FO._RELOGIN_LOCK.release()
+                self.assertEqual(msgs1, [])
+                self.assertNotIn("a", FO.auto_renew_state()["tried"])
+                # 2) start_fn 抛出瞬态锁忙异常：同样撤回尝试占位不消耗本期机会
+                def _busy_start(*a, **kw):
+                    raise FO.TransientBusyError("正在自动续登平台，请稍候重试")
+                self.assertEqual(FO.auto_renew_tick(cfg, hosts=[], t=now + 30, start_fn=_busy_start), [])
+                self.assertNotIn("a", FO.auto_renew_state()["tried"])
+                # 3) 释锁后下一轮立刻正常执行自动续租 / 强续
+                started = []
+                FO.auto_renew_tick(cfg, hosts=[], t=now + 60, start_fn=lambda *a, **kw: started.append((a, kw)))
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0][1]["auto_mode"], mode)
+
+    def test_auto_recover_defers_when_relogin_lock_or_start_busy(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_recover=True, auto_recover_min=3, auto_recover_cool_min=30)
+        self._seed_session(now, ttl_s=40 * 3600)
+        self.plat.jobs[0]["runningCount"] = 0
+        F.edit_state("boot.json", lambda b: b.__setitem__("a", {
+            "holder": "AA", "job": "AA",
+            "clone": {"taskName": "AA", "cloneTaskRoleVOList": [{"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15001}]}]},
+        }))
+        F.edit_state("state.json", lambda d: d.__setitem__("a", {"fails": 3, "down": True, "since": round(now - 300)}))
+        # 1) 核对前 _RELOGIN_LOCK 被占用：安全暂缓，不记 tried/cooldown
+        self.assertTrue(FO._RELOGIN_LOCK.acquire(blocking=False))
+        try:
+            self.assertEqual(FO.auto_recover_tick(cfg, hosts=[], t=now), [])
+        finally:
+            FO._RELOGIN_LOCK.release()
+        self.assertEqual((FO.auto_recover_state()["tried"], FO.auto_recover_state()["cooldown"]), ({}, {}))
+        # 2) 核对后 start 遇瞬态锁忙：撤回尝试占位，不写 cooldown 不发失败告警
+        def _busy_start(*a, **kw):
+            raise FO.TransientBusyError("正在自动续登平台，请稍候重试")
+        self.assertEqual(FO.auto_recover_tick(cfg, hosts=[], t=now + 10, start_fn=_busy_start), [])
+        self.assertEqual((FO.auto_recover_state()["tried"], FO.auto_recover_state()["cooldown"]), ({}, {}))
+        # 3) 下一轮恢复正常后立刻拉起
+        started = []
+        FO.auto_recover_tick(cfg, hosts=[], t=now + 20, start_fn=lambda *a, **kw: started.append((a, kw)))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0][0], "recover")
+
+    def test_auto_ops_toctou_never_stealth_login_and_recover_drops_stale_cli(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=False, auto_renew=True, auto_recover=True, auto_recover_min=3)
+        P.set_secret("platform", "u", "pw")
+        # 1) P1-1：手动退出且关闭自动续登后，后台 auto_mode / recover 调 start() 绝不借 trigger="op" 偷登
+        FO.logout("手动退出", manual=True, account="boss", t=now)
+        mark = len(self.plat.calls)
+        for kind, kw in (("renew", {"ids": ["a"], "ack": [], "auto_mode": "gentle"}), ("recover", {"ids": ["a"]})):
+            with self.assertRaises(FO.TransientBusyError):
+                FO.start(kind, cfg, **kw)
+        self.assertEqual(self._login_calls(mark), [])
+        self.assertTrue(FO.session(now + 10, cfg)["manual_logout"])
+        # 2) P1-2：auto_recover_tick 锁前有会话、进 _RELOGIN_LOCK 前并发 logout(manual=True)，绝不回退旧 cli 打平台
+        self._seed_session(now, ttl_s=40 * 3600)
+        self.plat.jobs[0]["runningCount"] = 0
+        F.edit_state("boot.json", lambda b: b.__setitem__("a", {
+            "holder": "AA", "job": "AA",
+            "clone": {"taskName": "AA", "cloneTaskRoleVOList": [{"cloneTaskHostPortDTOList": [{"containerPort": 22, "hostPort": 15001}]}]},
+        }))
+        F.edit_state("state.json", lambda d: d.__setitem__("a", {"fails": 3, "down": True, "since": round(now - 300)}))
+        orig_lock = FO._RELOGIN_LOCK
+        class _LogoutOnAcquire:
+            def acquire(self, blocking=True, timeout=-1):
+                FO.logout("并发退出", manual=True, account="boss", t=now + 20)
+                return orig_lock.acquire(blocking=blocking)
+            def release(self):
+                orig_lock.release()
+        mark2 = len(self.plat.calls)
+        started = []
+        with mock.patch.object(FO, "_RELOGIN_LOCK", _LogoutOnAcquire()):
+            FO.auto_recover_tick(cfg, hosts=[], t=now + 20, start_fn=lambda *a, **kw: started.append(a))
+        self.assertEqual((self.plat.calls[mark2:], started), ([], []))
+        self.assertTrue(FO.session(now + 25, cfg)["manual_logout"])
+
+    def test_relogin_tick_cooldown_trip_and_reconnect_fail_respect_gen_cas(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=30)
+        P.set_secret("platform", "u", "pw")
+        # 1) P1-3：auto_relogin_tick 落盘 cooldown 前并发 logout(manual=True)，CAS 放弃脏覆写
+        FO.logout("被踢1", mark_expired=True, lost_why="令牌失效", t=now)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 10), {"action": "ok", "reason": "expired"})
+        FO.logout("被踢2", mark_expired=True, lost_why="令牌失效", t=now + 600)
+        orig_edit = F.edit_state
+        fired = [False]
+        def _logout_before_cool(name, fn, *a, **kw):
+            if name == "session_probe.json" and not fired[0]:
+                fired[0] = True
+                FO.logout("并发退出", manual=True, account="boss", t=now + 610)
+            return orig_edit(name, fn, *a, **kw)
+        with mock.patch.object(F, "edit_state", side_effect=_logout_before_cool):
+            res = FO.auto_relogin_tick(cfg, t=now + 610)
+        self.assertEqual(res, {"action": "skip", "reason": "manual_logout"})
+        self.assertEqual(FO.session(now + 615, cfg)["relogin_state"], "manual_logout")
+        # 2) P1-4：reconnect() 登录抛 AuthError 期间并发 logout(manual=True)，绝不把 manual_logout 覆盖为 tripped
+        entered, release = threading.Event(), threading.Event()
+        def fail_factory(url):
+            c = P.Client(url)
+            def _fail_login(u, p, code):
+                entered.set()
+                release.wait(timeout=5)
+                raise P.AuthError("密码错")
+            c.login = _fail_login
+            return c
+        err_box = []
+        th = threading.Thread(target=lambda: err_box.append(self._catch_reconnect(cfg, fail_factory, now + 700)))
+        th.start()
+        self.assertTrue(entered.wait(timeout=5))
+        FO.logout("重连中退出", manual=True, account="boss", t=now + 705)
+        release.set()
+        th.join(timeout=5)
+        self.assertTrue(err_box and isinstance(err_box[0], P.AuthError))
+        sess = FO.session(now + 710, cfg)
+        self.assertEqual((sess["relogin_state"], sess["tripped"], sess["manual_logout"]), ("manual_logout", False, True))
+
+    def _catch_reconnect(self, cfg, factory, t):
+        try:
+            FO.reconnect(cfg, client_factory=factory, account="boss", t=t)
+        except Exception as exc:
+            return exc
+        return None
 
 
 if __name__ == "__main__":

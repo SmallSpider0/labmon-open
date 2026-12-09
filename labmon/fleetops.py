@@ -79,7 +79,25 @@ _ROLE_STATUS_NAMES = {"0": "创建中", "1": "运行中", "2": "已结束", "3":
 _ROLE_FAIL_CODES = frozenset({"3"})
 _ROLE_TERMINAL_CODES = frozenset({"2", "4", "5"})
 _FAIL_DETAIL_KEYS = ("errorMsg", "failReason", "errMsg", "reason", "remark", "message", "msg", "statusMsg")
-SESS: dict = {"cli": None, "at": None, "user": None, "tried": False, "gen": 0}   # 当前平台会话与世代；读写都在 LOCK 里
+SESS: dict = {"cli": None, "at": None, "user": None, "tried": False, "gen": 0, "manual_out_dir": None}   # 当前平台会话、世代与手动退出标记（绑定 state_dir 防测试串味）；读写都在 LOCK 里
+
+
+def _is_mem_manual_logout() -> bool:
+    """须在持 LOCK 时调用：判断当前状态目录下内存是否已标记手动退出。"""
+    return bool(SESS.get("manual_out_dir")) and SESS.get("manual_out_dir") == str(F.state_dir())
+
+
+class TransientBusyError(P.PlatformError):
+    """会话锁或操作锁瞬态忙（如资源池刷新/后台续登进行中）：后台自动运维应暂缓到下轮重试，绝不记为本期失败。"""
+
+
+def _is_transient_start_busy(exc: Exception) -> bool:
+    if isinstance(exc, TransientBusyError):
+        return True
+    if not isinstance(exc, P.PlatformError):
+        return False
+    msg = str(exc)
+    return any(k in msg for k in ("正在自动续登平台", "正在操作，等它做完", "马上要重启", "平台会话已失效或已退出"))
 SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "读资源池与镜像", "汇总"]
 RENEW_EACH = ["停止旧作业", "提交新作业、等运行", "等 ssh、开保活"]
 TAIL_MINE = "等 ssh、拉起 worker"            # 自用主机续租的最后一步：保活由 worker 管
@@ -183,10 +201,12 @@ def platform_state() -> dict:
 
 
 def _restore() -> None:
-    """看板服务刚起来：钥匙串里有还没到期的令牌就接着用（每个进程只试一次）。"""
-    if SESS["cli"] is not None or SESS["tried"]:
-        return
-    SESS["tried"] = True
+    """看板服务刚起来：钥匙串里有还没到期的令牌就接着用（每个进程只试一次，受 LOCK 与世代 gen0 守卫防并发覆盖）。"""
+    with LOCK:
+        if SESS["cli"] is not None or SESS["tried"]:
+            return
+        SESS["tried"] = True
+        gen0 = int(SESS.get("gen") or 0)
     try:
         url, user = platform_conf(F.conf() or {})
     except (P.PlatformError, C.ConfigError):
@@ -194,7 +214,8 @@ def _restore() -> None:
     got = P.load_session(url, user)
     if got:
         with LOCK:
-            SESS.update(cli=got[0], at=got[1], user=user, gen=int(SESS.get("gen") or 0) + 1)
+            if SESS["cli"] is None and int(SESS.get("gen") or 0) == gen0 and not _is_mem_manual_logout():
+                SESS.update(cli=got[0], at=got[1], user=user, gen=gen0 + 1)
 
 
 def _probe_state() -> dict:
@@ -221,8 +242,12 @@ def _relogin_conf(cfg: dict | None = None) -> tuple[bool, float, int]:
     return en, max(1.0, lead_h), max(5, cool_min)
 
 
-def _mark_session_ok(at: float) -> None:
+def _mark_session_ok(at: float, *, expect_cli: P.Client | None = None) -> None:
     def f(d):
+        if expect_cli is not None:
+            with LOCK:
+                if SESS.get("cli") is not expect_cli:
+                    return
         d.update(probe_t=round(at), probe_err=None, lost_at=None, lost_why=None, lost_kind=None)
         d.pop("notified", None)
     F.edit_state("session_probe.json", f)
@@ -237,7 +262,7 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
     ps = _probe_state()
     rl = ps.get("relogin") if isinstance(ps.get("relogin"), dict) else {}
     with LOCK:
-        cli, at = SESS["cli"], SESS["at"]
+        cli, at, mem_manual_out = SESS["cli"], SESS["at"], _is_mem_manual_logout()
     until = P.token_exp(cli.token, at) if cli is not None else None
     # 短寿令牌防反复登录护栏：已知签发总时长 ttl 时将临期窗口钳位至不超过 ttl*0.5（≥600s），避免 lead_h>=ttl 导致每 30m 重登风暴
     eff_warn_s = min(warn_s, max(600.0, (until - at) * 0.5)) if (at is not None and until is not None and until > at) else warn_s
@@ -253,7 +278,7 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
     tripped = bool(rl.get("tripped"))
     cool_until = rl.get("cooldown_until")
     in_cool = bool(cool_until and float(cool_until) > now)
-    manual_logout = bool(rl.get("manual_logout")) and cli is None
+    manual_logout = (bool(rl.get("manual_logout")) or mem_manual_out) and cli is None
     if tripped:
         rl_state = "tripped"
     elif in_cool:
@@ -367,17 +392,32 @@ def platform_conf(cfg: dict) -> tuple[str, str]:
     return url, user
 
 
-def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who: str | None = None) -> None:
-    """单次自动续登失败或异地高频互踢时落盘熔断并记审计事件（绝不落盘密码/验证码/令牌）。"""
+def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who: str | None = None,
+                  expect_gen: int | None = None) -> bool:
+    """单次自动续登失败或异地高频互踢时落盘熔断并记审计事件（绝不落盘密码/验证码/令牌）。
+    传 expect_gen 时若期间发生手动退出或会话世代变更，则放弃覆盖 manual_logout 状态。"""
+    with LOCK:
+        if expect_gen is not None and int(SESS.get("gen") or 0) != expect_gen:
+            return False
     now = round(time.time() if t is None else t)
+    aborted = False
 
     def f(d):
+        nonlocal aborted
+        if expect_gen is not None:
+            with LOCK:
+                if int(SESS.get("gen") or 0) != expect_gen:
+                    aborted = True
+                    return
         rl = d.setdefault("relogin", {})
         rl.update(tripped=True, tripped_at=now, tripped_why=why, tripped_kind=kind, manual_logout=False)
         rl.pop("cooldown_until", None)
         rl.pop("cooldown_why", None)
     F.edit_state("session_probe.json", f)
+    if aborted:
+        return False
     log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已熔断：{why}"}])
+    return True
 
 
 def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.password,
@@ -386,8 +426,8 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
     """全站唯一的 SCM 平台无感自动登录实现（#917）：
     - 复用 platform.password 与 platform.save_session，不新增凭据配置，原文绝不落盘/打印/进 URL；
     - 与 start() / probe_session() / refresh_pools() 共用非阻塞互斥锁 _RELOGIN_LOCK，持锁后二次核对 op().active 防单会话互顶；
-    - 先核对密码存在再建连接，无密码零平台请求直接熔断；
-    - 单次失败立刻熔断并抛错，绝不自动重试；成功后递增会话世代 gen、更新 SESS、持久令牌与审计事件。"""
+    - 发起网络请求前捕获会话世代 gen0，发布结果前在 LOCK 内做 CAS 校验：若期间发生手动退出（logout(manual=True)）或会话变更，立即丢弃登录结果，绝不写 SESS、绝不存钥匙串、绝不覆盖 manual_logout；
+    - 先核对密码存在再建连接，无密码零平台请求直接熔断；单次失败立刻熔断并抛错，绝不自动重试。"""
     if not _locked:
         got_lock = _RELOGIN_LOCK.acquire(timeout=wait_lock_s) if wait_lock_s > 0 else _RELOGIN_LOCK.acquire(blocking=False)
         if not got_lock:
@@ -395,39 +435,61 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
     try:
         if trigger in ("auto", "manual") and (op().get("active") or DP.restarting()):
             raise P.PlatformError("正在操作平台，跳过续登" if trigger == "auto" else "正在操作平台，等它做完")
+        with LOCK:
+            gen0 = int(SESS.get("gen") or 0)
+            mem_manual_out = _is_mem_manual_logout()
+        if trigger == "auto" and (mem_manual_out or (_probe_state().get("relogin") or {}).get("manual_logout")):
+            raise P.PlatformError("已手动退出平台登录，跳过自动续登")
         now = time.time() if t is None else t
         url, user = platform_conf(cfg)
         try:
             pw = password(user)
         except P.PlatformError as x:
             err = str(x)
-            _trip_relogin(err, kind="no_password", t=now, who=account)
+            _trip_relogin(err, kind="no_password", t=now, who=account, expect_gen=gen0)
             raise
         if not pw:
             err = f"没有平台账号 {user} 的密码：在看板服务这台机器上跑 labmon secret set platform 放一次后再试"
-            _trip_relogin(err, kind="no_password", t=now, who=account)
+            _trip_relogin(err, kind="no_password", t=now, who=account, expect_gen=gen0)
             raise P.PlatformError(err)
         cli = (client_factory or P.Client)(url)
         try:
             code = cli.captcha()
             cli.login(user, pw, code)
         except P.AuthError as x:
-            _trip_relogin(str(x), kind="auth_error", t=now, who=account)
+            _trip_relogin(str(x), kind="auth_error", t=now, who=account, expect_gen=gen0)
             raise
         except (P.PlatformError, OSError) as x:
-            _trip_relogin(str(x), kind="error", t=now, who=account)
+            _trip_relogin(str(x), kind="error", t=now, who=account, expect_gen=gen0)
             raise
         until = P.token_exp(cli.token, now)
         if until is not None and until - now <= 600:
             err = "平台登录返回的令牌已过期或有效期异常过短，已熔断暂停自动续登"
-            _trip_relogin(err, kind="short_token", t=now, who=account)
+            _trip_relogin(err, kind="short_token", t=now, who=account, expect_gen=gen0)
             raise P.PlatformError(err)
         at = round(now)
+        # CAS 世代发布守卫：若网络请求期间发生 logout(manual=True) 或其他会话变更，立即丢弃结果，绝不回写 SESS / 钥匙串 / manual_logout
         with LOCK:
-            SESS.update(cli=cli, at=at, user=user, tried=True, gen=int(SESS.get("gen") or 0) + 1)
+            cur_gen = int(SESS.get("gen") or 0)
+            if cur_gen != gen0:
+                raise P.PlatformError("登录期间会话已退出或变更，已放弃写入")
+            new_gen = cur_gen + 1
+            SESS.update(cli=cli, at=at, user=user, tried=True, gen=new_gen, manual_out_dir=None)
         P.save_session(cli, user, at)
+        with LOCK:
+            still_cur = int(SESS.get("gen") or 0) == new_gen
+        if not still_cur:
+            P.drop_session(user)
+            raise P.PlatformError("登录期间会话已退出或变更，已放弃写入")
+
+        aborted_disk = False
 
         def upd(d):
+            nonlocal aborted_disk
+            with LOCK:
+                if int(SESS.get("gen") or 0) != new_gen:
+                    aborted_disk = True
+                    return
             d.update(probe_t=at, probe_err=None, lost_at=None, lost_why=None, lost_kind=None)
             d.pop("notified", None)
             rl = d.setdefault("relogin", {})
@@ -441,6 +503,9 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
                 hist.append(at)
                 rl["kick_ts"] = hist
         F.edit_state("session_probe.json", upd)
+        if aborted_disk:
+            P.drop_session(user)
+            raise P.PlatformError("登录期间会话已退出或变更，已放弃写入")
         reason_lbl = {"expiring": "临期自动续登", "expired": "掉线自动续登", "init": "启动自动登录",
                       "manual": "手动重连平台", "op": "平台操作按需登录"}.get(reason, "自动登录平台")
         who = f"，{account}" if account else ""
@@ -454,25 +519,38 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
 def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_why: str | None = None,
            lost_kind: str | None = None, manual: bool = False, account: str | None = None,
            t: float | None = None, expect_cli: P.Client | None = None) -> bool:
-    """清理当前平台会话；传 expect_cli 时仅在当前会话与对象及令牌完全一致时才清理，防止旧操作 AuthError 误清已换上的新会话。"""
+    """清理当前平台会话；传 expect_cli 时仅在当前会话与对象及令牌完全一致时才清理，防止旧操作 AuthError 误清已换上的新会话。
+    manual=True 在 LOCK 内立即递增世代 gen 并置 manual_logout=True（不被在途网络请求阻塞），阻止在途自动登录返回后抢登覆盖。"""
     with LOCK:
         cur = SESS.get("cli")
         if expect_cli is not None:
             if cur is not expect_cli or getattr(cur, "token", None) != getattr(expect_cli, "token", None):
                 return False
         user, was = SESS.get("user"), cur is not None
-        SESS.update(cli=None, at=None, tried=True, gen=int(SESS.get("gen") or 0) + 1)
+        new_gen = int(SESS.get("gen") or 0) + 1
+        SESS.update(cli=None, at=None, tried=True, gen=new_gen, manual_out_dir=str(F.state_dir()) if manual else None)
+    if not user and manual:
+        try:
+            _, user = platform_conf(F.conf() or {})
+        except (P.PlatformError, C.ConfigError):
+            user = None
     if user:
         P.drop_session(user)
     at = round(time.time() if t is None else t)
     if mark_expired:
         kind = lost_kind or "kicked"
         def upd(d):
+            with LOCK:
+                if int(SESS.get("gen") or 0) != new_gen:
+                    return
             d.update(lost_at=at, lost_why=lost_why or why, lost_kind=kind, probe_err=None)
             d.setdefault("relogin", {})["manual_logout"] = False
         F.edit_state("session_probe.json", upd)
     else:
         def upd(d):
+            with LOCK:
+                if int(SESS.get("gen") or 0) != new_gen:
+                    return
             d.update(lost_at=None, lost_why=None, lost_kind=None, probe_err=None)
             d.pop("notified", None)
             rl = d.setdefault("relogin", {})
@@ -481,6 +559,8 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
                 rl["tripped"] = False
                 for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why"):
                     rl.pop(k, None)
+            else:
+                rl["manual_logout"] = False
         F.edit_state("session_probe.json", upd)
     if was or manual:
         msg = f"{why}（{account}）" if manual and account else why
@@ -645,7 +725,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
 
     # 平台操作与后台自动续登共用 _RELOGIN_LOCK 原子边界：先占锁，再在同一临界区内读最新会话、写 op.json 并拉起线程，防止拿到即将被替换的旧令牌
     if needs_plat and not _RELOGIN_LOCK.acquire(blocking=False):
-        raise P.PlatformError("正在自动续登平台，请稍候重试")
+        raise TransientBusyError("正在自动续登平台，请稍候重试")
     try:
         now = time.time()
 
@@ -662,6 +742,9 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
                     until = P.token_exp(getattr(cur_cli, "token", None), cur_at)
                     if until is None or until - now > 600:
                         cli = cur_cli
+                # 后台自动运维（auto_mode / recover）禁止在热会话失效或已退出时借道 trigger="op" 偷登，返回暂缓让上层撤回占位并走正常未登录路径
+                if (bool(kw.get("auto_mode")) or kind == "recover") and cli is None:
+                    return "平台会话已失效或已退出，本轮自动运维暂缓"
             th = threading.Thread(target=fn, args=(cfg, cli), kwargs=kw, name=f"fleet-{kind}", daemon=True)
             st.clear()
             st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
@@ -671,7 +754,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
             th.start()                                # 写进 op.json 的同时拉起线程：op() 按线程判活，中间不留空档
             return ""
         if (why := F.edit_state("op.json", init)):
-            raise P.PlatformError(why)
+            raise TransientBusyError(why)
     finally:
         if needs_plat:
             _RELOGIN_LOCK.release()
@@ -2612,6 +2695,21 @@ def _mark_auto_try(sid: str, end: int, mode: str, now: float) -> None:
     F.edit_state("auto_renew.json", f)
 
 
+def _unmark_auto_try(sid: str, end: int, mode: str) -> None:
+    """start() 遇瞬态锁忙未启动后台线程时撤回本次尝试占位，绝不消耗本期尝试配额。"""
+    def f(d):
+        tried = d.get("tried")
+        if not isinstance(tried, dict):
+            return
+        cur = tried.get(sid)
+        if not isinstance(cur, dict) or not _same_period(cur.get("lease_end"), end):
+            return
+        cur.pop(mode, None)
+        if not any(k in cur for k in ("gentle", "force")):
+            tried.pop(sid, None)
+    F.edit_state("auto_renew.json", f)
+
+
 def _finish_auto_try(sid: str, end: int | None, mode: str, *, ok: bool, err: str | None, t: float | None = None) -> None:
     now = round(time.time() if t is None else t)
     def f(d):
@@ -2711,11 +2809,19 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
             return {"action": "auth_failed", "error": err}
         except (P.PlatformError, OSError) as x:
             err = str(x)
-            F.edit_state("session_probe.json", lambda d, err=err: d.update(probe_t=round(now), probe_err=err))
+            def upd_err(d, err=err):
+                with LOCK:
+                    if client is None and SESS.get("cli") is not cli:
+                        return
+                d.update(probe_t=round(now), probe_err=err)
+            F.edit_state("session_probe.json", upd_err)
             return {"action": "error", "error": err}
         if isinstance(rows, list):
             FB.merge_pool_rows(rows, now)                 # 零额外平台请求：顺手把探活拿回的池余量落盘（#328）
         def upd(d):
+            with LOCK:
+                if client is None and SESS.get("cli") is not cli:
+                    return
             d.update(probe_t=round(now), probe_err=None, lost_at=None, lost_why=None, lost_kind=None)
             if pre_targets:
                 d.setdefault("pre_probed", {}).update(pre_targets)
@@ -2747,6 +2853,8 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
         return {"action": "skip", "reason": "no_platform_conf"}
     now = time.time() if t is None else t
     _restore()
+    with LOCK:
+        gen0 = int(SESS.get("gen") or 0)
     sess = session(now, cfg)
     if sess["tripped"]:
         return {"action": "skip", "reason": "tripped"}
@@ -2770,7 +2878,8 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
         if sess.get("logged_in") or ps.get("lost_kind") == "ttl":
             if in_min_gap:
                 why = f"平台登录令牌有效期过短（距上次登录不足 {RELOGIN_MIN_GAP_S // 60} 分钟即自然到期），已熔断暂停自动续登"
-                _trip_relogin(why, kind="short_token", t=now)
+                if not _trip_relogin(why, kind="short_token", t=now, expect_gen=gen0):
+                    return {"action": "skip", "reason": "manual_logout"}
                 return {"action": "tripped", "kind": "short_token", "error": why}
             reason = "expiring"
         else:
@@ -2779,15 +2888,25 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
             cool_s = int(sess["cool_min"]) * 60
             if len(kick_ts) >= RELOGIN_STORM_MAX:
                 why = f"近 {RELOGIN_STORM_WIN_S // 3600} 小时内多次被异地登录踢下线，已熔断暂停自动续登，请核查共用账号是否在别处使用"
-                _trip_relogin(why, kind="kick_storm", t=now)
+                if not _trip_relogin(why, kind="kick_storm", t=now, expect_gen=gen0):
+                    return {"action": "skip", "reason": "manual_logout"}
                 return {"action": "tripped", "kind": "kick_storm", "error": why}
             if kick_ts and (now - kick_ts[-1]) < cool_s:
                 until_cool = round(now + cool_s)
                 why = f"短时间内再次被异地登录踢下线，暂停自动续登 {sess['cool_min']} 分钟，请核查共用账号是否在别处使用"
+                aborted_cool = False
+
                 def upd(d):
+                    nonlocal aborted_cool
+                    with LOCK:
+                        if int(SESS.get("gen") or 0) != gen0 or _is_mem_manual_logout():
+                            aborted_cool = True
+                            return
                     r = d.setdefault("relogin", {})
                     r.update(cooldown_until=until_cool, cooldown_why=why, kick_ts=kick_ts)
                 F.edit_state("session_probe.json", upd)
+                if aborted_cool:
+                    return {"action": "skip", "reason": "manual_logout"}
                 log_events([{"kind": "login", "msg": f"平台自动续登进入冷却：{why}"}])
                 return {"action": "cooldown", "until": until_cool, "error": why}
             reason = "expired"
@@ -2803,6 +2922,8 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
             return {"action": "skip", "reason": "busy"}
         if "正在操作平台" in err:
             return {"action": "skip", "reason": "op_active"}
+        if "已手动退出" in err or "已放弃写入" in err:
+            return {"action": "skip", "reason": "manual_logout"}
         return {"action": "failed", "reason": reason, "error": err}
     return {"action": "ok", "reason": reason}
 
@@ -2977,18 +3098,25 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
                     _alert_holder_and_admin(s, msg, holder_msg)
                 continue
+            if start_fn is None and _RELOGIN_LOCK.locked():
+                log(f"自动强续 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+                break
             _mark_auto_try(sid, round(end), "force", now)
             audit_msg = f"{label} 开始强续：剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前{summary}"
-            log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
             try:
                 (start_fn or start)("renew", cfg, ids=[sid], ack=[sid],
                                     auto_mode="force", auto_end=round(end), auto_summary=summary)
-            except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
+            except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
+                if _is_transient_start_busy(x):
+                    _unmark_auto_try(sid, round(end), "force")
+                    log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
+                    break
                 _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
                 err_msg = f"{label} 强续启动失败：{x}（本期不再重试）"
                 log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
                 _alert_holder_and_admin(s, err_msg)
                 break
+            log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
             _alert_holder_and_admin(s, audit_msg)
             break
 
@@ -3142,6 +3270,9 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     ]
                     if other_dr:
                         continue
+            if start_fn is None and _RELOGIN_LOCK.locked():
+                log(f"自动续租 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+                break
             # S2 原子先锁 drain（#908）：受管 SCM 主机发起温和续租前必先落盘 drain 锁住 worker，彻底消除抢跑短任务熔断竞态
             locked_now_idle = False
             if is_scm and (pid is not None or ovr_fn is not None or start_fn is None):
@@ -3158,17 +3289,22 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     locked_now_idle = dr_reason == "idle_fast"
             _mark_auto_try(sid, round(end), "gentle", now)
             msg = f"空闲自动续租：{label} 剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
-            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
             ignore_lw = True if pid is not None else bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
             try:
                 (start_fn or start)("renew", cfg, ids=[sid], ack=[],
                                     auto_mode="gentle", auto_end=round(end), auto_summary=summary,
                                     ignore_lw=ignore_lw)
-            except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
-                _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
+            except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
                 if locked_now_idle and left > drain_s:
                     R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now)
+                if _is_transient_start_busy(x):
+                    _unmark_auto_try(sid, round(end), "gentle")
+                    log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
+                    break
+                _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
                 out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
+                break
+            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
             break
     return out
 
@@ -3188,6 +3324,11 @@ def _mark_recover_try(sid: str, since: int, now: float) -> None:
     ts = round(now)
     F.edit_state("auto_recover.json", lambda d: d.setdefault("tried", {}).__setitem__(
         sid, {"since": since, "t": ts, "ok": None, "err": None}))
+
+
+def _unmark_recover_try(sid: str) -> None:
+    """start() 遇瞬态锁忙未启动自动拉起线程时撤回本次尝试占位，保留下轮拉起机会。"""
+    F.edit_state("auto_recover.json", lambda d: (d.get("tried") or {}).pop(sid, None))
 
 
 def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | None, t: float | None = None) -> None:
@@ -3350,13 +3491,17 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
             break
         try:
             with LOCK:
-                cur_cli = SESS.get("cli")
-            use_cli = cur_cli if cur_cli is not None else cli
+                cur_cli, cur_at = SESS.get("cli"), SESS.get("at")
+            if cur_cli is None:
+                break
+            cur_until = P.token_exp(getattr(cur_cli, "token", None), cur_at)
+            if cur_until is not None and cur_until - now <= 600:
+                break
             try:
-                js = use_cli.jobs(s["job"])
+                js = cur_cli.jobs(s["job"])
             except P.AuthError as x:
                 err = str(x)
-                logout(f"自动拉起核对时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=use_cli)
+                logout(f"自动拉起核对时平台登录失效，已退出：{err}", mark_expired=True, lost_why=err, t=now, expect_cli=cur_cli)
                 _warn_auth_lost(s, since, err)
                 break
             except (P.PlatformError, OSError) as x:
@@ -3376,16 +3521,20 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
             break
         _mark_recover_try(sid, round(since), now)
         audit_msg = f"{label} 自动拉起中：平台作业已停，正按克隆配置重开"
-        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
         try:
             (start_fn or start)("recover", cfg, ids=[sid], down_since=round(since))
-        except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
+        except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
+            if _is_transient_start_busy(x):
+                _unmark_recover_try(sid)
+                log(f"自动拉起 {label} 暂缓：{x}（保留本次拉起机会，下一轮继续）")
+                break
             _finish_recover_try(sid, round(since), ok=False, err=str(x), t=now)
             err_msg = f"{label} 自动拉起失败：{x}（本次不再重试，需人工处理）"
             holder_err = f"{label} 自动拉起失败：{x}（本次不再重试，联系管理员处理）"
             log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": err_msg}])
             _alert_holder_and_admin(s, err_msg, holder_err)
             break
+        log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
         _alert_holder_and_admin(s, audit_msg)
         break
     return out
@@ -3620,7 +3769,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
                 err = str(x)
                 return _ret(True, False, f"查询平台余量失败：{err}", info, error=err)
             info = FB.merge_pool_rows(rows, now, extra_specs=extra_specs or None, extra_ids=extra_ids or None)
-            _mark_session_ok(now)
+            _mark_session_ok(now, expect_cli=cli)
             return _ret(False, False, None, info)
         finally:
             _RELOGIN_LOCK.release()
