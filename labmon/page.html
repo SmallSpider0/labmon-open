@@ -423,19 +423,19 @@ function sharedEventHosts(l) {
   for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) add(a.host);
   return ids;
 }
-// 统计某共享清单伪主机（pool:<id> 或 domain）下实际参与认领的真实物理机（唯一实现，#732）：
-// 用 U3a 原语 hostCaps(h).pool 区分池成员与池外主机（含同盘借用机）
+// 统计某共享清单伪主机（pool:<id> 或 domain）下实际参与认领的真实物理机（唯一实现，#732、#906）：
+// 区分三类认领机：当前池内成员、现役/借用池外主机、已归还或已退租下线历史主机（正常收尾 running === 0 时绝不误标池外或计入 +N外部）
 function sharedClaimers(poolHost) {
   const isDom = poolHost.id === DOMAIN_ID;
   const shLanes = D.lanes.filter(l => l.shared && l.host === poolHost.id);
   const pid = sharedPoolId(poolHost, shLanes[0]);
+  const hostsById = new Map((D.hosts || []).map(h => [h.id, h]));
   const by = new Map();
   const slot = hid => {
     let rec = by.get(hid);
     if (!rec) {
-      const h = hostOf(hid);
-      const ext = !isDom && hostCaps(h).pool !== pid && h.pool_id !== pid;
-      rec = {hid, host: h, running: 0, done: 0, failed: 0, total: 0, external: ext};
+      const h = hostsById.get(hid) || hostOf(hid);
+      rec = {hid, host: h, running: 0, done: 0, failed: 0, total: 0, kind: "member", external: false, historical: false, tag: ""};
       by.set(hid, rec);
     }
     return rec;
@@ -451,7 +451,47 @@ function sharedClaimers(poolHost) {
     }
     for (const a of ATT_BY_LANE.get(l.id) || []) if (a.host) slot(a.host);
   }
-  return [...by.values()].sort((a, b) => (b.running - a.running) || (b.total - a.total) || (Number(b.external) - Number(a.external)) || hostShort(a.host).localeCompare(hostShort(b.host)));
+  for (const r of by.values()) {
+    const h = r.host;
+    const inHosts = hostsById.has(r.hid);
+    const isReturned = !!(h.returned || h.borrow?.returned);
+    const isBorrow = !!h.borrow;
+    const closedEph = ephemeralClosed(h) || !!h.eph_spec;
+    const samePool = isDom || hostCaps(h).pool === pid || h.pool_id === pid;
+    if (inHosts && !isReturned && !closedEph) {
+      if (samePool) {
+        r.kind = "member";
+        r.external = false;
+        r.historical = false;
+        r.tag = "";
+      } else {
+        r.kind = isBorrow ? "borrow" : "external";
+        r.external = true;
+        r.historical = false;
+        r.tag = isBorrow ? "（池外借用）" : "（池外）";
+      }
+    } else if (r.running === 0) {
+      r.kind = isReturned ? (isBorrow ? "returned_borrow" : "returned") : "history";
+      r.external = false;
+      r.historical = true;
+      r.tag = isReturned ? (isBorrow ? "（曾借用·已还）" : "（已归还）") : "（历史主机）";
+    } else {
+      // 异常收尾态（此刻仍有在跑任务）：非 domain 保持 external=true 避免表头隐藏在跑的非池成员机，并保留已归还提示
+      r.external = !isDom;
+      r.historical = false;
+      if (isReturned) {
+        r.kind = isBorrow ? "returned_borrow" : "returned";
+        r.tag = isBorrow ? "（曾借用·已还）" : "（已归还）";
+      } else if (!isDom) {
+        r.kind = isBorrow ? "borrow" : "external";
+        r.tag = isBorrow ? "（池外借用）" : "（池外）";
+      } else {
+        r.kind = "member";
+        r.tag = "";
+      }
+    }
+  }
+  return [...by.values()].sort((a, b) => (b.running - a.running) || (Number(a.historical) - Number(b.historical)) || (b.total - a.total) || (Number(b.external) - Number(a.external)) || hostShort(a.host).localeCompare(hostShort(b.host)));
 }
 // 共享清单伪主机在时间线左栏的表头文字（hostLab 与 lw 估算共用，#732）
 function poolHeadText(host) {
@@ -1746,9 +1786,8 @@ function hostLab(host, ev, y, h, c) {
   if (host.pool) {
     const W = sharedWhat(host.id), cl = sharedClaimers(host);
     const clLines = cl.map(x => {
-      const tag = x.external ? (x.host.borrow ? "（池外借用）" : "（池外）") : "";
       const st = [x.running ? `在跑 ${x.running}` : "", x.done ? `完成 ${x.done}` : "", x.failed ? `失败 ${x.failed}` : ""].filter(Boolean).join(" · ") || "仅失败尝试";
-      return `  ${hostShort(x.host)}${tag}：${st}`;
+      return `  ${hostShort(x.host)}${x.tag}：${st}`;
     });
     const pt = tlMode() === "host"
       ? `${host.label} · 待认领排队\n${W.name}中尚未被物理机认领的预测任务；已认领任务已按实际执行物理机展开到对应主机行`

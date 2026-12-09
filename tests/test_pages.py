@@ -669,6 +669,82 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
         for k, val in res.items():
             self.assertTrue(val, f"{k} 失败：{res}")
 
+    def test_shared_claimers_upstream_returned_host_e2e(self):
+        """#906 真实上游集成断言：collect._hosts 产出的 pool 伪主机、池成员、已归还 rhd 与池外借用机喂给 page.html 后，
+        表头仅计现役池外借用机、绝不把已归还/不在 D.hosts 的历史机计入 +N外部，悬停弹窗精准区分三类标签。"""
+        from labmon import config as CFG
+        now = 1793600000.0
+        h_pool = CFG._norm_host({"id": "pool:shared", "label": "共有算力池", "pool": True})
+        h_new = CFG._norm_host({"id": "srv-new", "label": "srv-new", "ssh": "u@h1"})
+        h_ret = CFG._norm_host({"id": "srv-old-ret", "label": "srv-old-ret", "ssh": "u@h2", "returned": CFG.fmt_time(now - 7200)})
+        h_ext = CFG._norm_host({"id": "srv-ext", "label": "srv-ext", "ssh": "u@h3",
+                                "borrow": {"holder": "组员乙", "until": now + 7200}})
+        cfg = {
+            "id": "proj-shared-906",
+            "title": "共享池历史主机测试",
+            "interval": 60,
+            "hosts": [h_pool, h_new, h_ret, h_ext],
+            "queues": [{"id": "ps/jobs/s.txt", "host": "pool:shared", "read_via": "srv-new"}],
+        }
+        probe_ok = {"gpu": [{"index": 0, "name": "RTX", "util": 40, "mem_used": 4096, "mem_total": 24576}], "mounts": [], "checks": []}
+        probes = {
+            "pool:shared": (None, None),
+            "srv-new": (probe_ok, None),
+            "srv-old-ret": (None, "已归还"),
+            "srv-ext": (probe_ok, None),
+        }
+        pool_map = {"shared": {"id": "shared", "label": "共有算力池", "hosts": ["srv-new"]}}
+        snap = {"id": cfg["id"], "title": cfg["title"], "generated": now, "hosts": [], "lanes": [], "jobs": [], "groups": [], "alerts": [], "history": []}
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(C, "pools", return_value=pool_map), \
+                mock.patch.object(C, "_owner_is_admin", return_value=True), \
+                mock.patch.object(C, "_owner_can_see_pool", return_value=True), \
+                mock.patch.object(C.FO, "busy_ops", return_value={}):
+            C._hosts(cfg, probes, False, {"hosts": []}, snap, {}, [], Path(td), now)
+        # 验证上游 collect._hosts 对已归还主机产出 pool_map={}（无 pool_id 且 caps.pool=None）
+        rhd = next(h for h in snap["hosts"] if h["id"] == "srv-old-ret")
+        self.assertTrue(rhd.get("returned"))
+        self.assertIsNone((rhd.get("caps") or {}).get("pool"))
+        self.assertNotIn("pool_id", rhd)
+        snap["groups"] = [{"id": "g1", "label": "实验组", "color": "#2f6fdd", "total": 4, "done": 3, "running": 1, "failed": 0, "queued": 0, "ratios": []}]
+        snap["lanes"] = [{
+            "id": "ps/jobs/s.txt", "label": "车道 1", "queue": "s.txt", "host": "pool:shared", "shared": "shared",
+            "pool": True, "type": "gpu_queue", "par": 4, "running_n": 1, "total": 4, "done": 3, "failed": 0,
+            "unfinished": 1, "alive": True, "managed": True, "stale": False,
+        }]
+        snap["jobs"] = [
+            {"id": "j_new", "lane": "ps/jobs/s.txt", "group": "g1", "status": "running", "start_ts": now - 1800, "eta_ts": now + 1800, "est_min": 60, "dur_min": 60, "host": "srv-new"},
+            {"id": "j_ret", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 14400, "end_ts": now - 10800, "est_min": 60, "actual_min": 60, "host": "srv-old-ret"},
+            {"id": "j_gone", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 18000, "end_ts": now - 14400, "est_min": 60, "actual_min": 60, "host": "srv-old-gone"},
+            {"id": "j_ext", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 7200, "end_ts": now - 3600, "est_min": 60, "actual_min": 60, "host": "srv-ext"},
+        ]
+        page_html = C.render_page("page.html", snap, title=cfg["title"])
+        src = SCRIPT.findall(page_html)[0]
+        js = (
+            "const fs = require('fs'), {mkCtx, run} = require('./tests/pages/dom.js');\n"
+            "const inp = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const ctx = mkCtx(inp.src, inp.snap, {filename: 'page-upstream.js'});\n"
+            "run(ctx, 'EV = {occ: {}, host: {}, lane: {}}; render(); TL.v = {a: -21600, b: 7200}; drawTimeline();');\n"
+            "const head = run(ctx, 'poolHeadText(hostOf(\"pool:shared\"))');\n"
+            "const cl = run(ctx, 'sharedClaimers(hostOf(\"pool:shared\")).map(x => ({hid: x.hid, external: x.external, historical: x.historical, tag: x.tag}))');\n"
+            "const tl = ctx.document.getElementById('tlbox').innerHTML;\n"
+            "console.log(JSON.stringify({head, cl, tl}));\n"
+        )
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"src": src, "snap": snap}), capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertEqual(res["head"], "共有算力池 +借 组员乙")
+        self.assertNotIn("外部", res["head"])
+        by_id = {x["hid"]: x for x in res["cl"]}
+        self.assertEqual((by_id["srv-new"]["external"], by_id["srv-new"]["historical"], by_id["srv-new"]["tag"]), (False, False, ""))
+        self.assertEqual((by_id["srv-ext"]["external"], by_id["srv-ext"]["historical"], by_id["srv-ext"]["tag"]), (True, False, "（池外借用）"))
+        self.assertEqual((by_id["srv-old-ret"]["external"], by_id["srv-old-ret"]["historical"], by_id["srv-old-ret"]["tag"]), (False, True, "（已归还）"))
+        self.assertEqual((by_id["srv-old-gone"]["external"], by_id["srv-old-gone"]["historical"], by_id["srv-old-gone"]["tag"]), (False, True, "（历史主机）"))
+        self.assertIn("srv-old-ret（已归还）：完成 1", res["tl"])
+        self.assertIn("srv-old-gone（历史主机）：完成 1", res["tl"])
+        self.assertNotIn("srv-old-ret（池外", res["tl"])
+        self.assertNotIn("srv-old-gone（池外", res["tl"])
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")
