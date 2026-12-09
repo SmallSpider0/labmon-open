@@ -175,7 +175,8 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         g_cnt = FB.server_gpus(sample=None if (st.get("down") and not live) else (smp or None),
                                boot_rec=boots.get(s["id"]),
                                host=snap_e if live else None,
-                               fallback_sample=st.get("sample"))
+                               fallback_sample=st.get("sample"),
+                               fallback_host=snap_e)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         "gpus": g_cnt,
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
@@ -200,9 +201,12 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     for x in FB.mine(cfg, hosts or []):                  # 自用主机：使用记录与组内服务器同一套（fleet.record_mine 记的）
         rows = _rows(x["id"], accs.get(x["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
+        snap_e = snap.get(x["id"])
+        fresh = F.worker_fresh(snap_e) if snap_e else False
         mg_cnt = FB.server_gpus(sample=None if x.get("down") else x.get("sample"),
                                 boot_rec=boots.get(x["id"]),
-                                host=snap.get(x["id"]))
+                                host=snap_e if fresh else None,
+                                fallback_host=snap_e)
         mine.append({**x, "gpus": mg_cnt, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
     q_all = FB.quota_usage(cfg, hosts=hosts, sts=sts, boots=boots, servers=servers, mine_rows=mine)

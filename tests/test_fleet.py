@@ -2721,6 +2721,75 @@ class FleetGpuQuotaTest(unittest.TestCase):
                                              {"specificationId": "b", "quantityAvailable": 0}], T0), (2, False))
         self.assertEqual(FB.pool_avail_gpus([{"specificationId": "a", "quantityAvailable": None}], T0), (None, False))
 
+        # 5) 回归（#903 预审项 1）：离线/过期或 lan_off 自用主机必须回退 boot.json（4 卡），不读取过期快照残留的旧 1 卡；
+        #    无 boot.json 时才下沉回退过期快照卡数；quota_usage 遇到未预填 gpus 的入参且 boots=None 时自动加载 boot.json
+        self.hf.write_text(
+            '[[hosts]]\nid = "m4"\nlabel = "自用4卡"\nssh = "root@198.51.100.29"\nport = 15156\n'
+            'platform_job = "ME4"\nplatform_pool = "P"\n'
+            '[[hosts]]\nid = "m_noboot"\nlabel = "自用无boot"\nssh = "root@198.51.100.29"\nport = 15157\n'
+            'platform_job = "ME2"\nplatform_pool = "PUB"\n', encoding="utf-8"
+        )
+        c_stale = fleet_cfg(private_pools=["P"], private_max=4, public_max=4, servers=[])
+        save_json(F.state_file("boot.json"), {
+            "m4": {"pool": "P", "clone": {"cloneTaskRoleVOList": [{"allocatedQuantity": 4}]}},
+        })
+        stale_hosts = [
+            {"id": "m4", "label": "自用4卡", "worker_up": False, "age": 9999, "lan_off": False,
+             "status": fake_status(info={"gpus": [{"i": 0, "used": 100, "total": 40000, "util": 10}]})},
+            {"id": "m_noboot", "label": "自用无boot", "worker_up": False, "age": 9999, "lan_off": True,
+             "status": fake_status(info={"gpus": [{"i": 0}, {"i": 1}]})},
+        ]
+        v_stale = FV.view(stale_hosts, T0, c_stale)
+        m_by_id = {x["id"]: x["gpus"] for x in v_stale["mine"]}
+        self.assertEqual(m_by_id, {"m4": 4, "m_noboot": 2})
+        self.assertEqual((v_stale["quota"]["private"], v_stale["quota"]["public"]), (4, 2))
+        q_stale = FB.quota_usage(c_stale, hosts=stale_hosts)
+        self.assertEqual((q_stale["private"], q_stale["public"]), (4, 2))
+        q_lanoff = FB.quota_usage(c_stale, hosts=[{**stale_hosts[0], "worker_up": True, "age": 5, "lan_off": True}])
+        self.assertEqual(q_lanoff["by_id"]["m4"], 4)
+        # 入参 servers/mine_rows 存在缺 gpus 的行且 boots=None 时按需加载 boot.json
+        q_lazy = FB.quota_usage(c_stale, hosts=stale_hosts, servers=[], mine_rows=[{"id": "m4", "pool": "P"}])
+        self.assertEqual(q_lazy["private"], 4)
+
+        # 6) 回归（#903 预审项 4）：多 role 克隆配置显式 0 卡辅助 role 不误加 1 卡，且 fleetboot.check() 汇总全 role 卡数
+        self.assertEqual(FB.gpus_of_clone({"cloneTaskRoleVOList": [{"allocatedQuantity": 4}, {"allocatedQuantity": 0}]}), 4)
+        self.assertEqual(FB.gpus_of_clone({"cloneTaskRoleVOList": [{"allocatedQuantity": 2}, {"allocatedQuantity": 2}]}), 4)
+        self.assertEqual(FB.gpus_of_clone({"cloneTaskRoleVOList": [{"allocatedQuantity": 0}, {"allocatedQuantity": 0}]}), 1)
+        fake_cli = unittest.mock.MagicMock()
+        fake_cli.specs.return_value = [{"specificationId": "s4", "specificationName": "4G", "quantityAvailable": 3, "specificationAmount": 4}]
+        fake_cli.volumes.return_value = []
+        fake_cli.image_repos.return_value = []
+        c_2x2 = {
+            "taskName": "AA", "poolId": "p1",
+            "cloneTaskRoleVOList": [
+                {"specificationId": "s4", "allocatedQuantity": 2, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+                {"specificationId": "s4", "allocatedQuantity": 2, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+            ],
+        }
+        chk_2x2 = FB.check(fake_cli, c_2x2)
+        sp_2x2 = next(x for x in chk_2x2 if x["item"] == "规格")
+        self.assertFalse(sp_2x2["ok"])
+        self.assertIn("需要 4 卡", sp_2x2["note"])
+        c_4_0 = {
+            "taskName": "AA", "poolId": "p1",
+            "cloneTaskRoleVOList": [
+                {"specificationId": "s4", "allocatedQuantity": 4, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+                {"specificationId": "s4", "allocatedQuantity": 0, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+            ],
+        }
+        chk_4_0 = FB.check(fake_cli, c_4_0)
+        self.assertFalse(any(x["item"] == "GPU 卡数" for x in chk_4_0))
+        self.assertIn("需要 4 卡", next(x for x in chk_4_0 if x["item"] == "规格")["note"])
+        c_0_0 = {
+            "taskName": "AA", "poolId": "p1",
+            "cloneTaskRoleVOList": [
+                {"specificationId": "s4", "allocatedQuantity": 0, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+                {"specificationId": "s4", "allocatedQuantity": 0, "imageName": "r/img:v1", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]},
+            ],
+        }
+        chk_0_0 = FB.check(fake_cli, c_0_0)
+        self.assertTrue(any(x["item"] == "GPU 卡数" and x["ok"] is False for x in chk_0_0))
+
 
 if __name__ == "__main__":
     unittest.main()

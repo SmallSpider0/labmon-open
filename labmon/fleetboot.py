@@ -438,17 +438,18 @@ def parse_gpus(val) -> int | None:
 
 
 def gpus_of_clone(c: dict | None) -> int:
-    """从克隆配置读取 GPU 总卡数（汇总 cloneTaskRoleVOList 各角色 allocatedQuantity，单角色兼容原语义；缺省或无效回落 1）。"""
+    """从克隆配置读取 GPU 总卡数（汇总 cloneTaskRoleVOList 各角色 allocatedQuantity，单角色兼容原语义；显式 0 计 0，无正数时整体回落 1）。"""
     roles = (c or {}).get("cloneTaskRoleVOList") or []
     if not roles:
         return 1
     total = 0
     for role in roles:
         v = role.get("allocatedQuantity") if isinstance(role, dict) else None
-        try:
-            total += parse_gpus(v) or 1
-        except P.PlatformError:
-            total += 1
+        if _opt_int(v) == 0:
+            continue
+        g = _pos_gpus(v)
+        if g is not None:
+            total += g
     return total or 1
 
 
@@ -472,15 +473,16 @@ def _pos_gpus(v) -> int | None:
 
 
 def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
-                host: dict | None = None, fallback_sample: dict | None = None) -> int:
+                host: dict | None = None, fallback_sample: dict | None = None,
+                fallback_host: dict | None = None, default: int | None = 1) -> int | None:
     """单台平台服务器/自用主机占用 GPU 卡数的唯一实现（#903）：
-    1) 优先取实时采集 sample.gpus 长度（或工作台快照 host.status.info.gpus 长度）；
+    1) 优先取实时采集 sample.gpus 长度（或新鲜工作台快照 host.status.info.gpus 长度）；
     2) 离线或尚未探到时回退 boot.json 中 clone 的 allocatedQuantity 汇总（gpus_of_clone）；
     3) 若 boot.json 无 clone 但有合法 gpu 字段（如核对/导入的 gpuTotal），取该值；
-    4) 再回退历史探测样本 fallback_sample.gpus 长度；
-    5) 缺省返回 1。"""
-    for src in (sample,):
-        gs = (src or {}).get("gpus") if isinstance(src, dict) else None
+    4) 再回退历史探测样本 fallback_sample.gpus 或过期快照 fallback_host.status.info.gpus 长度；
+    5) 缺省返回 default（默认 1；传 None 供上层继续回退 cached_gpu 等来源）。"""
+    if isinstance(sample, dict):
+        gs = sample.get("gpus")
         if isinstance(gs, list) and len(gs) > 0:
             return len(gs)
     if isinstance(host, dict):
@@ -498,7 +500,11 @@ def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
         gs = fallback_sample.get("gpus")
         if isinstance(gs, list) and len(gs) > 0:
             return len(gs)
-    return 1
+    if isinstance(fallback_host, dict):
+        gs = ((fallback_host.get("status") or {}).get("info") or {}).get("gpus")
+        if isinstance(gs, list) and len(gs) > 0:
+            return len(gs)
+    return default
 
 
 def pool_avail_gpus(specs: list[dict] | None, checked_at) -> tuple[int | None, bool]:
@@ -528,24 +534,32 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
     - private_servers / public_servers 为对应台数；
     - by_id 给出每台服务器计入的卡数，供 preview 换人/换节点扣减 old_gpus 保持加减守恒。"""
     priv_pools = list(cfg.get("private_pools") or [])
+    need_boots = (
+        servers is None or mine_rows is None
+        or any(_pos_gpus(x.get("gpus")) is None for x in (servers or []))
+        or any(_pos_gpus(x.get("gpus")) is None for x in (mine_rows or []))
+    )
     if servers is None or mine_rows is None:
         if hosts is None:
             hosts = (snapshot() or {}).get("hosts") or []
         snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
         sts = F._load_state() if sts is None else sts
-        boots = load_json(F.state_file("boot.json"), {}) if boots is None else boots
     else:
         snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
-        boots = {} if boots is None else boots
+    if boots is None:
+        boots = load_json(F.state_file("boot.json"), {}) if need_boots else {}
     priv_gpus = pub_gpus = priv_n = pub_n = 0
     by_id: dict[str, int] = {}
     if servers is not None:
         for x in servers:
+            snap_e = snap_by_id.get(x["id"])
+            live = F.worker_fresh(snap_e) if snap_e else False
             g = _pos_gpus(x.get("gpus")) or server_gpus(
-                sample=None if x.get("down") else x.get("sample"),
+                sample=None if (x.get("down") and not live) else x.get("sample"),
                 boot_rec=boots.get(x["id"]),
-                host=snap_by_id.get(x["id"]),
+                host=snap_e if live else None,
                 fallback_sample=x.get("sample"),
+                fallback_host=snap_e,
             )
             by_id[x["id"]] = g
             if x.get("pool") in priv_pools:
@@ -565,6 +579,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 boot_rec=(boots or {}).get(sid),
                 host=snap_e if live else None,
                 fallback_sample=st.get("sample"),
+                fallback_host=snap_e,
             )
             by_id[sid] = g
             if s.get("pool") in priv_pools:
@@ -575,11 +590,14 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 pub_n += 1
     m_list = mine_rows if mine_rows is not None else mine(cfg, hosts or [])
     for x in m_list:
+        snap_e = snap_by_id.get(x["id"])
+        fresh = F.worker_fresh(snap_e) if snap_e else False
         g = _pos_gpus(x.get("gpus")) or server_gpus(
             sample=None if x.get("down") else x.get("sample"),
             boot_rec=(boots or {}).get(x["id"]),
-            host=snap_by_id.get(x["id"]),
+            host=snap_e if fresh else None,
             fallback_sample=x.get("sample"),
+            fallback_host=snap_e,
         )
         by_id[x["id"]] = g
         if x.get("pool") in priv_pools:
@@ -927,15 +945,28 @@ def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False,
     s = summary(c)
     out = [{"item": "作业名", "ok": bool(P.NAME_RE.match(s["name"] or "")), "note": s["name"]},
            {"item": "端口", "ok": bool(s["port"]) and P.PORTS[0] <= int(s["port"]) <= P.PORTS[1], "note": f"22→{s['port']}"}]
-    role0 = (c.get("cloneTaskRoleVOList") or [{}])[0]
-    raw_qty = role0.get("allocatedQuantity") if isinstance(role0, dict) else None
-    req_gpus = s["gpus"]
-    if raw_qty is not None:
+    roles = [r for r in (c.get("cloneTaskRoleVOList") or []) if isinstance(r, dict)]
+    qty_err = None
+    has_pos = False
+    for role in roles:
+        raw_qty = role.get("allocatedQuantity")
+        if raw_qty is None:
+            continue
+        if len(roles) > 1 and _opt_int(raw_qty) == 0:
+            continue
         try:
-            req_gpus = parse_gpus(raw_qty) or 1
+            if (parse_gpus(raw_qty) or 0) >= 1:
+                has_pos = True
         except P.PlatformError as x:
-            out.append({"item": "GPU 卡数", "ok": False, "note": str(x)})
-            req_gpus = 1
+            qty_err = str(x)
+            break
+    if qty_err is None and len(roles) > 1 and any(r.get("allocatedQuantity") is not None for r in roles) and not has_pos:
+        qty_err = f"GPU 卡数须在 1–{GPU_MAX} 之间：0"
+    if qty_err is not None:
+        out.append({"item": "GPU 卡数", "ok": False, "note": qty_err})
+        req_gpus = 1
+    else:
+        req_gpus = s["gpus"]
     human()
     pool_id = c.get("poolId")
     specs = cli.specs(pool_id)

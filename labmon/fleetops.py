@@ -255,16 +255,20 @@ def parse_jobjson(text: str) -> dict:
 
 
 def from_detail(d: dict) -> dict:
-    """作业详情（Json 文件，或 getWorkTaskInfo 的返回）→ 开机参数里的字段。"""
-    r = (d.get("workTaskRoleVOList") or [{}])[0]
+    """作业详情（Json 文件，或 getWorkTaskInfo 的返回）→ 开机参数里的字段。
+    多 role 作业存在正整数 gpuTotal 时汇总为总卡数，单 role 行为完全兼容原语义。"""
+    roles = [x for x in (d.get("workTaskRoleVOList") or []) if isinstance(x, dict)]
+    r = roles[0] if roles else {}
     pm = r.get("portMap") or {}
     if isinstance(pm, str):
         try:
             pm = json.loads(pm)
         except ValueError:
             pm = {}
+    gpu_vals = [g for role in roles if (g := FB._pos_gpus(role.get("gpuTotal"))) is not None]
+    gpu = sum(gpu_vals) if len(roles) > 1 and gpu_vals else r.get("gpuTotal")
     out = {"image": r.get("imageName"), "ip": r.get("ipAddress"), "ports": {str(k): str(v) for k, v in pm.items()},
-           "cpu": r.get("cpuCoreNumber"), "memory": r.get("memory"), "disk": r.get("hardDisk"), "gpu": r.get("gpuTotal"),
+           "cpu": r.get("cpuCoreNumber"), "memory": r.get("memory"), "disk": r.get("hardDisk"), "gpu": gpu,
            "container": r.get("containerId"), "role_id": r.get("id"), "pool": d.get("poolName"), "created": d.get("createTime"),
            "env": d.get("envMap") or None, "gpu_uuids": d.get("uuidList") or None}
     return {k: v for k, v in out.items() if v not in (None, {}, [])}
@@ -646,13 +650,14 @@ def find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | No
 
 
 def _job_gpus(j: dict | None, *, detail: dict | None = None, boot_rec: dict | None = None,
-              state_rec: dict | None = None, host: dict | None = None, cached_gpu=None) -> int:
+              state_rec: dict | None = None, host: dict | None = None, cached_gpu=None,
+              default: int | None = 1) -> int | None:
     """平台运行中作业占用 GPU 卡数的唯一实现（reconcile / _quota / public_running 共用，#903）：
-    1) 优先取本次详情 detail["gpu"]（from_detail 的 gpuTotal）；
+    1) 优先取本次详情 detail["gpu"]（from_detail 或 _unlisted_ports 刚读回的 gpuTotal 汇总）；
     2) 其次取作业行自身携带的正整数 gpuTotal / allocatedQuantity / gpu；
-    3) 其次复用 fleetboot.server_gpus（实时采集 sample/host.gpus → boot.json clone 汇总/gpu → 历史样本）；
-    4) 再回退 cached_gpu（platform.json 或 _unlisted_ports 刚读回的 gpuTotal）；
-    5) 缺省返回 1。"""
+    3) 其次复用 fleetboot.server_gpus(default=None)（实时采集 sample/新鲜 host.gpus → boot.json clone 汇总/gpu → 历史样本/快照）；
+    4) 再回退 cached_gpu（platform.json 缓存的已知卡数）；
+    5) 缺省返回 default（默认 1；传 None 时供 reconcile 区分已知/未知，避免向未登记作业写假 1）。"""
     if isinstance(detail, dict):
         dg = FB._pos_gpus(detail.get("gpu"))
         if dg is not None:
@@ -665,16 +670,20 @@ def _job_gpus(j: dict | None, *, detail: dict | None = None, boot_rec: dict | No
     if state_rec is not None or host is not None or boot_rec is not None:
         st = state_rec if isinstance(state_rec, dict) else {}
         live = F.worker_fresh(host) if isinstance(host, dict) else False
-        return FB.server_gpus(
+        sg = FB.server_gpus(
             sample=None if (st.get("down") and not live) else st.get("sample"),
             boot_rec=boot_rec,
             host=host if live else None,
             fallback_sample=st.get("sample"),
+            fallback_host=host,
+            default=None,
         )
+        if sg is not None:
+            return sg
     cg = FB._pos_gpus(cached_gpu)
     if cg is not None:
         return cg
-    return 1
+    return default
 
 
 def _quota_context(cfg: dict) -> dict:
@@ -738,10 +747,13 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
                 row["platform_user"] = pu
             if "platform_user_id" not in row and (puid := FB.job_platform_user_id(j)):
                 row["platform_user_id"] = puid
-        rows.append(row)
         detail = found[raw_sid][1] if raw_sid in found else (meta_map.get(jid) if sid is None else None)
         boot_rec = old.get(raw_sid) if raw_sid else None
-        jg = _job_gpus(j, detail=detail, boot_rec=boot_rec)
+        jg_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, default=None)
+        if jg_known is not None and row.get("gpu") is None:
+            row["gpu"] = jg_known
+        rows.append(row)
+        jg = jg_known or 1
         pools[j.get("poolName")] = pools.get(j.get("poolName"), 0) + jg
         if sid is None:
             issues.append(f"平台上运行中、看板没登记：{j.get('taskName')}（{j.get('poolName')}，{_created(j)} 创建）")
@@ -1367,10 +1379,9 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *, unlisted_gpus
                 boot_rec = ctx["boots"].get(sid)
         state_rec = ctx["sts"].get(sid) if sid else None
         host = ctx["hosts"].get(sid) if sid else None
-        cached = extra_g.get(j.get("id")) if j.get("id") in extra_g else extra_g.get(jid)
-        if cached is None:
-            cached = ctx["plat_gpu"].get(jid)
-        g = _job_gpus(j, boot_rec=boot_rec, state_rec=state_rec, host=host, cached_gpu=cached)
+        live_u = extra_g.get(j.get("id")) if j.get("id") in extra_g else extra_g.get(jid)
+        detail = {"gpu": live_u} if live_u is not None else None
+        g = _job_gpus(j, detail=detail, boot_rec=boot_rec, state_rec=state_rec, host=host, cached_gpu=ctx["plat_gpu"].get(jid))
         total += g
         if jid:
             by_jid[jid] = g
@@ -1712,7 +1723,9 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
     pp = FB.people(cfg).get(name) or {}
     r.human()
     jobs = cli.jobs()
-    final_gpus = req_gpus if (kind == "open" and req_gpus is not None) else orig_gpus
+    # 与 compose / preview 完全同源地核算提交后的总卡数（覆盖多 role 模板下每个 role 写入 allocatedQuantity 的场景）
+    final_gpus = FB.gpus_of_clone(FB.compose(base, "tmp", None, None, P.PORTS[0], spec=target_spec,
+                                             gpus=req_gpus if kind == "open" else None))
     n, lim, priv, by_jid = _quota(jobs, cfg, pl, return_map=True)
     old_gpus = (by_jid.get(str(oj.get("id") or "")) if oj else None) or (orig_gpus if old else 0)
     after = max(0, n - (old_gpus if old else 0)) + final_gpus
