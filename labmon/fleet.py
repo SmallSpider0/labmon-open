@@ -167,14 +167,24 @@ def conf(path: Path | None = None) -> dict | None:
             raise ConfigError(
                 f"{hf} 的 [fleet] auto_renew_drain_h（{c['auto_renew_drain_h']}）不能大于 auto_renew_h（{c['auto_renew_h']}）"
             )
+    win_min = c["auto_renew_h"] * 60
     if "grace_stop_min" not in f:
-        if c["force_warn_min"] == 0 or c["grace_stop_min"] > c["force_warn_min"] or c["grace_stop_min"] < c["force_renew_min"]:
-            c["grace_stop_min"] = c["force_warn_min"] if c["force_warn_min"] >= c["force_renew_min"] else 0
+        fw, fr = c["force_warn_min"], c["force_renew_min"]
+        if fw == 0 or win_min == 0:
+            c["grace_stop_min"] = 0
+        else:
+            cap = min(fw, win_min)
+            if c["grace_stop_min"] > cap or c["grace_stop_min"] < fr:
+                c["grace_stop_min"] = cap if cap >= fr else 0
     elif c["grace_stop_min"] > 0:
         if c["grace_stop_min"] < c["force_renew_min"]:
             raise ConfigError(f"{hf} 的 [fleet] grace_stop_min（{c['grace_stop_min']}）不能小于 force_renew_min（{c['force_renew_min']}）")
         if c["force_warn_min"] > 0 and c["grace_stop_min"] > c["force_warn_min"]:
             raise ConfigError(f"{hf} 的 [fleet] grace_stop_min（{c['grace_stop_min']}）不能大于 force_warn_min（{c['force_warn_min']}）")
+        if c["grace_stop_min"] > win_min:
+            raise ConfigError(
+                f"{hf} 的 [fleet] grace_stop_min（{c['grace_stop_min']}）不能大于温和自动续租窗口（{c['auto_renew_h']} 小时 = {win_min:g} 分钟）"
+            )
     c["share"] = {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3, **(f.get("share") or {})}
     c["servers"] = []
     for s in f.get("servers", []):

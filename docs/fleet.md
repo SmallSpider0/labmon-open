@@ -453,7 +453,7 @@ auto_recover_cool_min = 30   # 平台核对作业仍在运行/排队中时的冷
 
 「自动续租」「平台异常停机自动拉起」与「保活守护」统一收口在平台服务器页的**「自动运维」**右侧抽屉中（`#/hosts/scm/auto`，宽屏右侧滑出、窄屏底部升起；卡片墙标题行提供简洁状态入口，不挂复杂下拉浮层；普通用户不可见，无 `canOps()` 许可的管理员仅只读展示）。具备平台操作许可（`canOps()`）的管理员可直接在同一抽屉内分组修改上述全部 8 项开关与阈值：
 
-- **算力池优雅自动续租与组内自动续租**：`pool_auto_renew`（算力池受管 SCM 常驻主机默认开启开关，也可在算力池编辑抽屉按池显式覆盖）、`auto_renew`（组内他人机与非池自用机独立开关，默认关闭）、`auto_renew_h`（1–72 小时）、`auto_renew_drain_h`（0.5–12 小时，默认 2，且 `<= auto_renew_h`）、`force_warn_min`（0–360 分钟）、`grace_stop_min`（0–360 分钟，默认 40，非 0 时须 `force_renew_min <= grace_stop_min <= force_warn_min`）、`force_renew_min`（0–180 分钟，且 `<= force_warn_min`）、`auto_renew_ignore_mine_lw`（仅对非池自用机生效）。
+- **算力池优雅自动续租与组内自动续租**：`pool_auto_renew`（算力池受管 SCM 常驻主机默认开启开关，也可在算力池编辑抽屉按池或单机 `[[hosts]].auto_renew` 显式覆盖）、`auto_renew`（组内他人机与非池自用机独立开关，默认关闭）、`auto_renew_h`（1–72 小时）、`auto_renew_drain_h`（0.5–12 小时，默认 2，且 `<= auto_renew_h`）、`force_warn_min`（0–360 分钟）、`grace_stop_min`（0–360 分钟，默认 40，非 0 时须满足 `force_renew_min <= grace_stop_min <= min(force_warn_min, auto_renew_h * 60)`，且运行期以温和续租窗口为上界）、`force_renew_min`（0–180 分钟，且 `<= force_warn_min`）、`auto_renew_ignore_mine_lw`（仅对非池自用机生效）。
 - **平台异常停机自动拉起**：`auto_recover`（开关）、`auto_recover_min`（1–60 分钟）、`auto_recover_cool_min`（5–240 分钟）。
 - 保存走 `POST /fleet/op/auto_config`（`admin=True, ops=True`，经 `lease.need` 仅主节点写盘），由 `config.set_fleet_auto` 在 `HOSTS_LOCK` 下原子写回 `~/.config/labmon/hosts.toml` 的 `[fleet]` 段，保留全部注释与其他配置并记录配置审计事件。保存后**无需重启看板服务**即刻热生效，前端立即刷新视图（若开启任一自动项且当前未登录平台，首页顶部立即展示补登提示）。
 

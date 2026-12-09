@@ -1086,6 +1086,8 @@ pool = "pool-pub"
 
                 ops_view = FO.view(F.conf(), hosts=[e_m1], t=now)
                 self.assertTrue(ops_view["auto_renew"]["pool_enabled"])
+                self.assertTrue(ops_view["auto_renew"]["any_enabled"])
+                self.assertTrue(ops_view["auto_renew"]["enabled_by_id"].get("m1"))
                 self.assertEqual(ops_view["auto_renew"]["drain_h"], 2)
                 self.assertEqual(ops_view["auto_renew"]["grace_stop_min"], 40)
 

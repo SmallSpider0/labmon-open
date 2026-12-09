@@ -2340,7 +2340,7 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
     """原子更新主机清单 [fleet] 段的自动续租与异常停机自动拉起配置（唯一实现，#323/#908）：
     - 走 HOSTS_LOCK，保留全部注释、其他配置段与 [fleet] 下其余键；
     - 已有键原地替换、缺键插到 [fleet] 块顶层、缺 [fleet] 段安全追加；
-    - 严格校验类型、范围与窗口先后约束（force_renew_min <= grace_stop_min <= force_warn_min、auto_renew_drain_h <= auto_renew_h），非法值抛 ConfigError。"""
+    - 严格校验类型、范围与窗口先后约束（force_renew_min <= grace_stop_min <= min(force_warn_min, auto_renew_h * 60)、auto_renew_drain_h <= auto_renew_h），非法值抛 ConfigError。"""
     if not isinstance(vals, dict) or not vals:
         raise ConfigError("没有要修改的自动运维设置")
     bad = [k for k in vals if k not in FLEET_AUTO_KEYS]
@@ -2366,13 +2366,18 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
     raw_fleet = raw.get("fleet") or {}
     cur = {**FLEET_AUTO_DEFAULTS, **{k: v for k, v in raw_fleet.items() if k in FLEET_AUTO_KEYS}}
     merged = {**cur, **clean}
+    win_min = merged["auto_renew_h"] * 60
     # 兼容历史未显式写 grace_stop_min / auto_renew_drain_h 的旧 hosts.toml：仅改动其它项时不因默认值与历史小窗口冲突而报错
     if "grace_stop_min" not in clean and "grace_stop_min" not in raw_fleet:
         fw, fr = merged["force_warn_min"], merged["force_renew_min"]
-        if fw == 0 or merged["grace_stop_min"] > fw or merged["grace_stop_min"] < fr:
-            merged["grace_stop_min"] = fw if fw >= fr else 0
+        if fw == 0 or win_min == 0:
+            merged["grace_stop_min"] = 0
+        else:
+            cap = min(fw, win_min)
+            if merged["grace_stop_min"] > cap or merged["grace_stop_min"] < fr:
+                merged["grace_stop_min"] = cap if cap >= fr else 0
     if "auto_renew_drain_h" not in clean and "auto_renew_drain_h" not in raw_fleet:
-        if merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
+        if merged["auto_renew_h"] > 0 and merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
             merged["auto_renew_drain_h"] = merged["auto_renew_h"]
     if merged["force_renew_min"] > merged["force_warn_min"]:
         raise ConfigError(f"临期强续门槛（{merged['force_renew_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
@@ -2381,7 +2386,11 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
             raise ConfigError(f"强续前优雅停（{merged['grace_stop_min']} 分钟）不能小于临期强续门槛（{merged['force_renew_min']} 分钟）")
         if merged["force_warn_min"] > 0 and merged["grace_stop_min"] > merged["force_warn_min"]:
             raise ConfigError(f"强续前优雅停（{merged['grace_stop_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
-    if merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
+        if merged["grace_stop_min"] > win_min:
+            raise ConfigError(
+                f"强续前优雅停（{merged['grace_stop_min']} 分钟）不能大于温和自动续租窗口（{merged['auto_renew_h']} 小时 = {win_min:g} 分钟）"
+            )
+    if merged["auto_renew_h"] > 0 and merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
         raise ConfigError(f"硬排空提前量（{merged['auto_renew_drain_h']} 小时）不能大于温和自动续租窗口（{merged['auto_renew_h']} 小时）")
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     b = _blocks(lines, "[fleet]")

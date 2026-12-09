@@ -2512,5 +2512,22 @@ module.exports = function register(ctx) {
     delete ovUsrNoDs.hosts[0].renew.drain_s;
     const C9Usr2 = accCtx(ovUsrNoDs, {name: "alice", admin: false, ops: false, write: false, entry: "lan", lan: true, scopes: ["read"]}, "#/");
     has(run(C9Usr2, "renewChip(D.hosts[0])"), "到期前 4 小时", "缺 drain_s 但有 end/deadline 时也应按差值推算「到期前 4 小时」");
+    // 7. 终审第 2 轮 P2 回归：后端权威 enabled_by_id / any_enabled 覆盖单机 [[hosts]].auto_renew=true，与 grace_stop_min > auto_renew_h * 60 前端校验
+    const ovHostOvr = JSON.parse(JSON.stringify(ovOff));
+    ovHostOvr.fleet.ops.auto_renew.enabled = false;
+    ovHostOvr.fleet.ops.auto_renew.pool_enabled = false;
+    ovHostOvr.fleet.ops.auto_renew.any_enabled = true;
+    ovHostOvr.fleet.ops.auto_renew.enabled_by_id = {[h0.id]: true, "srv-off": false};
+    const C9HostOvr = accCtx(ovHostOvr, {name: "boss", admin: true, ops: true, write: true, entry: "lan", lan: true, scopes: ["admin", "read", "project"]}, "#/");
+    ok(run(C9HostOvr, "sessionMeta()?.barOn === true"), "全局与池全关但单机覆盖 any_enabled=true 时顶栏必须提示未登录");
+    has(run(C9HostOvr, "skipRenewBtn(D.hosts[0])"), "本期不续", "权威 enabled_by_id 为 true 时必须展示「本期不续」");
+    ok(run(C9HostOvr, 'skipRenewBtn({id: "srv-off", lease_end: D.hosts[0].lease_end}) === ""'), "权威 enabled_by_id 为 false 时不应展示「本期不续」");
+    ok(run(C9HostOvr, 'skipRenewBtn({id: "toString", lease_end: D.hosts[0].lease_end}) === ""'), "enabled_by_id 必须防原型链属性穿透");
+    drw(C9HostOvr, "#/hosts/scm/auto");
+    fire(C9HostOvr, "input", {dataset: {acnum: "auto_renew_h"}, value: "1"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "auto_renew_drain_h"}, value: "0.5"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "force_warn_min"}, value: "300"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "grace_stop_min"}, value: "120"});
+    ok(run(C9HostOvr, 'autoCheck().errs.some(e => e.includes("强续前优雅停不能大于温和自动续租窗口"))'), "grace_stop_min > auto_renew_h * 60 必须被前端 autoCheck 拦截");
   });
 };

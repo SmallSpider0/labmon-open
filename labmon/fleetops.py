@@ -2282,6 +2282,31 @@ def slot_auto_renew_enabled(s: dict | None, cfg: dict | None, *,
     return bool(cfg.get("auto_renew")), None
 
 
+def _auto_renew_enabled_map(cfg: dict | None, *, slots: list[dict] | None = None,
+                            pool_map: dict[str, dict] | None = None,
+                            hosts_cfg: dict[str, dict] | None = None) -> tuple[dict[str, bool], bool]:
+    """汇总全部活跃平台槽位的权威自动续租生效表与全局存在性（唯一实现，#908）：
+    返回 (enabled_by_id, any_enabled)，覆盖全局 / 池级 / 单机 [[hosts]].auto_renew 三层优先级，
+    同时以 sid 与 hid（异 ID 升格机）双向索引，供 session_notices() 与 view() -> 前端唯一消费。"""
+    if not cfg:
+        return {}, False
+    pm = _pools_safe() if pool_map is None else pool_map
+    hcfg = _hosts_cfg_map() if hosts_cfg is None else hosts_cfg
+    if slots is None:
+        b = boot()
+        slots = [s for s in FB.slots(cfg) if not drop_pending(b.get(s["id"]))]
+    en_map: dict[str, bool] = {}
+    for s in slots:
+        en, _ = slot_auto_renew_enabled(s, cfg, pool_map=pm, hosts_cfg=hcfg)
+        sid = str(s["id"])
+        en_map[sid] = en
+        hid = C.fleet_host_id(s) or sid
+        if hid != sid:
+            en_map[hid] = en
+    any_en = bool(cfg.get("auto_renew") or any(en_map.values()))
+    return en_map, any_en
+
+
 def pool_draining_hosts(pid: str | None, *, renew_st: dict | None = None,
                         busy_ids: set[str] | None = None,
                         pool_map: dict[str, dict] | None = None,
@@ -2565,11 +2590,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     st = sess["state"]
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
-    has_pool_auto = any(
-        slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg) == (True, pid)
-        for s in slots for pid in [slot_pool_id(s, pool_map=pool_map)] if pid is not None
-    )
-    auto_renew = bool(cfg.get("auto_renew")) or has_pool_auto
+    _, auto_renew = _auto_renew_enabled_map(cfg, slots=slots, pool_map=pool_map, hosts_cfg=hosts_cfg)
     auto_recover = bool(cfg.get("auto_recover"))
     auto_on = auto_renew or auto_recover
     if st not in ("expired", "expiring") and not (auto_on and st == "none"):
@@ -2727,8 +2748,9 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                 log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
                 _alert_holder_and_admin(s, msg, holder_msg)
 
-        # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，仅对已声明 --stop term / --stop file:<path> 的在跑任务按任务幂等发优雅停
-        if is_scm and grace_s > force_s and left <= grace_s and not is_idle:
+        # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，且受温和续租窗口 win_s 夹紧（绝不在温和窗口外提前锁卡空烧）
+        grace_win_s = min(grace_s, win_s) if win_s > 0 else 0.0
+        if is_scm and grace_win_s > force_s and left <= grace_win_s and not is_idle:
             e_host = hosts_by_id.get(hid)
             if F.worker_fresh(e_host):
                 st_obj = (e_host or {}).get("status") or {}
@@ -3309,8 +3331,11 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
     sess = session(now)
     cur_op = op() or None
     blocked = _auto_renew_blocked(cfg, ar, sess, now, hosts=hosts, cur_op=cur_op)
+    en_map, any_en = _auto_renew_enabled_map(cfg)
     auto_renew = {"enabled": bool((cfg or {}).get("auto_renew")),
                   "pool_enabled": bool((cfg or {}).get("pool_auto_renew", True)),
+                  "any_enabled": any_en,
+                  "enabled_by_id": en_map,
                   "window_h": (cfg or {}).get("auto_renew_h", 24),
                   "drain_h": (cfg or {}).get("auto_renew_drain_h", 2),
                   "force_warn_min": (cfg or {}).get("force_warn_min", 60),

@@ -263,6 +263,22 @@ function poolAutoRenewOn(pid) {
   if (typeof p?.auto_renew === "boolean") return p.auto_renew;
   return fops().auto_renew?.pool_enabled === true;
 }
+// 单台主机/槽位自动续租实际生效判定（唯一实现，#908）：
+// 优先读取后端唯一实现 fleetops.slot_auto_renew_enabled 下发的权威 auto_renew.enabled_by_id（覆盖全局/池级/单机三层），
+// 仅在历史旧快照缺少 enabled_by_id 时回退全局 + 池级判定。
+function slotAutoRenewOn(x) {
+  if (!x || typeof x !== "object") return false;
+  const ar = fops().auto_renew || {}, map = ar.enabled_by_id;
+  const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
+  if (map && typeof map === "object") {
+    if (Object.prototype.hasOwnProperty.call(map, x.id)) return map[x.id] === true;
+    if (h?.id && Object.prototype.hasOwnProperty.call(map, h.id)) return map[h.id] === true;
+    return false;
+  }
+  if (ar.enabled) return true;
+  const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
+  return inPoolScm && poolAutoRenewOn(h.pool_id);
+}
 const autoRenewBlockReason = x => x && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
 function autoRenewBlockText(x) {
   const why = autoRenewBlockReason(x);
@@ -272,11 +288,8 @@ function autoRenewBlockText(x) {
 }
 function skipRenewBtn(x) {
   if (!canOps() || !x || !x.lease_end) return "";
-  const sk = skipInfo(x), ar = fops().auto_renew;
-  const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
-  const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
-  const poolOn = inPoolScm && poolAutoRenewOn(h.pool_id);
-  if (!ar?.enabled && !poolOn && !sk) return "";
+  const sk = skipInfo(x);
+  if (!slotAutoRenewOn(x) && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
 }
@@ -826,6 +839,9 @@ function autoCheck() {
     } else if (!bad.includes("force_warn_min") && body.force_warn_min > 0 && body.grace_stop_min > body.force_warn_min) {
       bad.push("grace_stop_min");
       errs.push("强续前优雅停不能大于临期强续预警");
+    } else if (!bad.includes("auto_renew_h") && body.grace_stop_min > body.auto_renew_h * 60) {
+      bad.push("grace_stop_min");
+      errs.push("强续前优雅停不能大于温和自动续租窗口");
     }
   }
   if (!bad.includes("auto_renew_drain_h") && !bad.includes("auto_renew_h") && body.auto_renew_drain_h > body.auto_renew_h) {

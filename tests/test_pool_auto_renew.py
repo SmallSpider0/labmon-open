@@ -885,6 +885,86 @@ borrow_by = "ME"
         self.assertEqual(attempts, [])
         self.assertEqual(msgs3, [])
 
+    def test_host_override_authoritative_view_and_grace_stop_bounded_by_window(self):
+        """终审第 2 轮 P2 双回归：
+        1) 全局 + 池级均关闭但单机 [[hosts]].auto_renew=true 时，FO.view() 下发权威 enabled_by_id / any_enabled 且 session_notices 生效；
+           全局 + 池级开启但单机 auto_renew=false 时 enabled_by_id 准确为 False；
+        2) grace_stop_min > auto_renew_h * 60 在 set_fleet_auto / fleet.conf 均抛 ConfigError，历史缺键安全钳位；
+           运行期 auto_renew_tick 对绕过校验的 grace_stop_min 同样夹紧到 win_s，绝不在温和续租窗口外提前锁 drain 空烧。"""
+        now = 1_800_000_000.0
+        # 1a) 全局关 + 池关 + 单机 m1 显式 auto_renew = true
+        self._write_pool_hosts(
+            fleet_extra="auto_renew = false\npool_auto_renew = false\n",
+            pool_extra="auto_renew = false\n",
+            host1_extra="auto_renew = true\n",
+        )
+        cfg = F.conf()
+        v = FO.view(cfg, t=now)["auto_renew"]
+        self.assertTrue(v["any_enabled"])
+        self.assertTrue(v["enabled_by_id"].get("m1"))
+        self.assertFalse(v["enabled_by_id"].get("p2"))
+        self.assertFalse(v["enabled_by_id"].get("other1"))
+        # 未登录时 session_notices 经 _auto_renew_enabled_map 同样识别单机覆盖并推送提醒
+        notices = FO.session_notices(cfg, hosts=[self._mk_host("m1", end=now + 10 * 3600, now=now)], t=now)
+        self.assertTrue(any("未登录" in n or "失效" in n for n in notices), f"单机开启自动续租应触发登录提醒：{notices}")
+
+        # 1b) 全局+池开 + 单机 m1 显式 auto_renew = false
+        self._write_pool_hosts(
+            fleet_extra="auto_renew = false\npool_auto_renew = true\n",
+            host1_extra="auto_renew = false\n",
+        )
+        cfg_b = F.conf()
+        v_b = FO.view(cfg_b, t=now)["auto_renew"]
+        self.assertTrue(v_b["any_enabled"])
+        self.assertFalse(v_b["enabled_by_id"].get("m1"))
+        self.assertTrue(v_b["enabled_by_id"].get("p2"))
+
+        # 2a) 配置校验：set_fleet_auto 与 fleet.conf 均拒绝 grace_stop_min > auto_renew_h * 60
+        with self.assertRaises(CF.ConfigError):
+            CF.set_fleet_auto({"auto_renew_h": 1, "auto_renew_drain_h": 0.5, "force_warn_min": 360, "grace_stop_min": 300, "force_renew_min": 30})
+        self._write_pool_hosts(
+            fleet_extra="auto_renew_h = 1\nauto_renew_drain_h = 0.5\nforce_warn_min = 360\ngrace_stop_min = 300\nforce_renew_min = 30\n",
+        )
+        with self.assertRaises(CF.ConfigError):
+            F.conf()
+
+        # 历史缺键 grace_stop_min 且 auto_renew_h = 0 时安全钳位为 0 不炸启动；force_warn_min = 0 时同样必得 0（绝不反向算成 1440）
+        self._write_pool_hosts(fleet_extra="auto_renew_h = 0\nauto_renew_drain_h = 2\nforce_warn_min = 60\nforce_renew_min = 30\n")
+        self.assertEqual(F.conf()["grace_stop_min"], 0)
+        saved_zero_h = CF.set_fleet_auto({"auto_recover": True})
+        self.assertEqual(saved_zero_h["grace_stop_min"], 0)
+        self._write_pool_hosts(fleet_extra="auto_renew_h = 24\nforce_warn_min = 0\nforce_renew_min = 0\n")
+        self.assertEqual(F.conf()["grace_stop_min"], 0)
+        saved_zero_fw = CF.set_fleet_auto({"auto_recover": True})
+        self.assertEqual(saved_zero_fw["grace_stop_min"], 0)
+
+        # 2b) 运行期双保险：即使直接传入未校验 cfg（auto_renew_h=1, grace_stop_min=300），T-4h 绝不提前锁 drain 或发优雅停
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
+        self._login(now)
+        raw_cfg = {**F.conf(), "auto_renew_h": 1, "auto_renew_drain_h": 0.5, "force_warn_min": 360, "grace_stop_min": 300, "force_renew_min": 30}
+        end_4h = now + 4 * 3600
+        j_term = {**running_job("j_term", "p1", pid=6001), "stop": "term", "t0": now - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+        h_4h = self._mk_host("m1", end=end_4h, now=now, running=[j_term])
+        ovrs, stops = [], []
+        FO.auto_renew_tick(
+            raw_cfg, hosts=[h_4h], t=now,
+            ovr_fn=lambda act, kind, hid, *a, **kw: ovrs.append((act, kind, hid)) or 0,
+            grace_stop_fn=lambda hid, job, **kw: stops.append((hid, job["name"])) or {"ok": True},
+        )
+        self.assertEqual(ovrs, [], "T-4h 在 1h 温和续租窗口之外，绝不能提前锁 drain")
+        self.assertEqual(stops, [], "T-4h 在 1h 温和续租窗口之外，绝不能提前发优雅停")
+
+        # 进入 1h 温和续租窗口内（T-45m）正常触发锁 drain + 优雅停
+        end_45m = now + 45 * 60
+        h_45m = self._mk_host("m1", end=end_45m, now=now, running=[j_term])
+        FO.auto_renew_tick(
+            raw_cfg, hosts=[h_45m], t=now,
+            ovr_fn=lambda act, kind, hid, *a, **kw: ovrs.append((act, kind, hid)) or 0,
+            grace_stop_fn=lambda hid, job, **kw: stops.append((hid, job["name"])) or {"ok": True},
+        )
+        self.assertIn(("add", "drain", "m1"), ovrs)
+        self.assertEqual(stops, [("m1", "j_term")])
+
 
 if __name__ == "__main__":
     unittest.main()

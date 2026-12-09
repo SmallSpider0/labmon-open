@@ -150,6 +150,7 @@ class TestSetFleetAuto(unittest.TestCase):
             {"force_renew_min": 181},
             {"force_warn_min": 20, "force_renew_min": 30},
             {"force_renew_min": 90},  # 现有 force_warn_min=60，部分更新也应拦截
+            {"auto_renew_h": 1, "force_warn_min": 120, "grace_stop_min": 90},  # 强续前优雅停不能大于温和自动续租窗口
             {"auto_recover_min": 0},
             {"auto_recover_min": 61},
             {"auto_recover_cool_min": 4},
