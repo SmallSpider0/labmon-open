@@ -549,10 +549,11 @@ class SshKeyIsolationTest(unittest.TestCase):
         self.assertNotIn("PRIVATE KEY", json.dumps(info))
 
         priv = P.ssh_key_path("Alice", "ext-1")
-        self.assertEqual(stat.S_IMODE(priv.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(priv.parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(priv.parent.parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(self.secrets.stat().st_mode), 0o700)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(priv.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(priv.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(priv.parent.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(self.secrets.stat().st_mode), 0o700)
 
         # 不传 rotate 幂等复用；rotate=True 换新密钥
         self.assertEqual(P.ensure_ssh_key("Alice", "ext-1")["fingerprint"], info["fingerprint"])

@@ -46,6 +46,7 @@ from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import waits as WA  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _make_worker(root: Path, hid: str, *, standalone: bool = True, data_root: Path | None = None,
@@ -631,7 +632,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
             w = workers.get(hid)
             if w and payload is not None:
                 Path(w.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-                Path(w.p.deps_board).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                write_atomic(Path(w.p.deps_board), json.dumps(payload, ensure_ascii=False))
         return snap, sent
 
     def _sync_qlists(self, m, w, qs: list[dict]) -> None:
@@ -650,7 +651,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
             "queues": [{"project": q["project"], "root": q["root"], "jobs": q["jobs"]} for q in qs],
         }
         Path(w.p.status).parent.mkdir(parents=True, exist_ok=True)
-        Path(w.p.status).write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        write_atomic(Path(w.p.status), json.dumps(st, ensure_ascii=False))
 
     def _run_dep_check(self, m, w, qs: list[dict], now: float) -> tuple[dict, dict]:
         """在离线环境中对 Worker 执行 dep_state + prep + forecast + dep_block，返回 (blocks, plan_map)。"""
@@ -789,7 +790,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
         resp, _, _ = AG.sync("ag-1", {"status": json.loads(Path(w_g.p.status).read_text(encoding="utf-8"))}, t=now)
         self.assertIn("deps_board.json", resp["put"])
         Path(w_g.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-        Path(w_g.p.deps_board).write_text(json.dumps(resp["put"]["deps_board.json"], ensure_ascii=False), encoding="utf-8")
+        write_atomic(Path(w_g.p.deps_board), json.dumps(resp["put"]["deps_board.json"], ensure_ascii=False))
 
         blocks, _ = self._run_dep_check(m_g, w_g, [qg1, qg2, qg3], now)
         self.assertEqual(blocks["use_ok"][0], "failed")     # bad_prep 失败阻断 after=
@@ -864,7 +865,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
             "lanes": [],
         }
         Path(w_e.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-        Path(w_e.p.deps_board).write_text(json.dumps(stale_board), encoding="utf-8")
+        write_atomic(Path(w_e.p.deps_board), json.dumps(stale_board))
 
         qs = [q_done, q_fail, q_any, q_pend, q_loc]
         blocks, plan_map = self._run_dep_check(m_e, w_e, qs, now)
@@ -885,7 +886,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
 
         # 6. 看板恢复刷新（t = now - 5）：w_done 与 w_any 下一轮立刻放行
         fresh_board = dict(stale_board, t=now - 5, r=int(now // 300))
-        Path(w_e.p.deps_board).write_text(json.dumps(fresh_board), encoding="utf-8")
+        write_atomic(Path(w_e.p.deps_board), json.dumps(fresh_board))
         blocks_ok, _ = self._run_dep_check(m_e, w_e, [q_done, q_any], now)
         self.assertIsNone(blocks_ok["w_done"])
         self.assertIsNone(blocks_ok["w_any"])
@@ -917,7 +918,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
             "lanes": [],
         }
         Path(w_e.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-        Path(w_e.p.deps_board).write_text(json.dumps(stale_board), encoding="utf-8")
+        write_atomic(Path(w_e.p.deps_board), json.dumps(stale_board))
 
         blocks, plan_map = self._run_dep_check(m_e, w_e, [q_ok, q_any], now)
         self.assertEqual(w_e.dep_idx.get(("pa", "up")), "failed")
@@ -966,7 +967,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
         m_e, w_e, dr_e, _ = _make_worker(self.td, "ext-1", standalone=True)
         q = _make_queue(dr_e, "qf", ["go|echo ok   # gpus=0 after=r_done", "hold|echo ok   # gpus=0 after=r_pend"])
         Path(w_e.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-        Path(w_e.p.deps_board).write_text(json.dumps({
+        write_atomic(Path(w_e.p.deps_board), json.dumps({
             "v": 1, "t": now - 5, "r": int(now // 300),
             "jobs": {
                 "pa": {
@@ -975,7 +976,7 @@ class CrossHostDepsEndToEndTest(unittest.TestCase):
                 },
             },
             "lanes": [],
-        }), encoding="utf-8")
+        }))
         rows = m_e.list_jobs(q)
         fw = m_e.fit_deps(w_e.p, q, rows, [], now)
         req_go = m_e.queue_req(q, m_e.job_of(rows[0][0], rows[0][1]))
@@ -1098,7 +1099,7 @@ class WorkerPy38AndPerfTest(unittest.TestCase):
                 q_wait = _make_queue(dr_e, "qw", ["wait_end|echo ok   # gpus=0 after=job_2499"])
                 w_e.qlists[q_wait["key"]] = (None, [(n, m_e.hints(c)) for n, c in m_e.list_jobs(q_wait)])
                 Path(w_e.p.deps_board).parent.mkdir(parents=True, exist_ok=True)
-                Path(w_e.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
+                write_atomic(Path(w_e.p.deps_board), json.dumps(payload))
                 t3 = time.perf_counter()
                 w_e.dep_state([q_wait], now)
                 t4 = time.perf_counter()

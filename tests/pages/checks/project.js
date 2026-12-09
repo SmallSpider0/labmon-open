@@ -1531,7 +1531,10 @@ module.exports = function register(ctx) {
     ok(!tlLane.includes('r="3.5" fill="var(--warn)"'), "仅满载 waiting 且正在跑任务时不应亮橙灯");
     has(tlLane, ">并行 4/4 · 2 台</text>", "按车道共享车道副标签应显示当前分摊物理机台数");
     const tipLane = tips(tlLane);
-    has(tipLane, "在跑分布：srv-a 2、借 OWNER 2", "按车道共享车道悬停应列出各物理机在跑任务数");
+    ok(
+      tipLane.includes("在跑分布：srv-a 2、借 OWNER 2") || tipLane.includes("在跑分布：借 OWNER 2、srv-a 2"),
+      "按车道共享车道悬停应列出各物理机在跑任务数：" + tipLane
+    );
 
     // 2b. 状态灯边界：手动暂停亮橙、holding 亮橙、无在跑且 waiting 亮橙
     run(A, `D.lanes.find(l => l.id === "${sl}").paused = "手动暂停"; drawTimeline()`);

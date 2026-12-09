@@ -23,7 +23,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import WORKER, gate, register, release, worker_env  # noqa: E402
+from fixtures import WORKER, gate, register, release, skip_on_windows, worker_env  # noqa: E402
 os.environ["LABMON_LAN"] = "on"                       # 本机主机不经 ssh：别判成不在内网
 
 from labmon import collect as C  # noqa: E402
@@ -47,6 +47,7 @@ def text_times(x, path="") -> list[str]:
     return [path] if isinstance(x, str) and TEXT_TIME.match(x) else []
 
 
+@skip_on_windows("依赖 POSIX bash 任务与 os.killpg 进程组信号")
 class ContractTest(unittest.TestCase):
     """两个项目各一条队列：pa 的 a0（不用卡）跑完、a1 等卡，pb 的 b1 占着卡在跑；卡只放得下一个 30 GiB 的任务。"""
 

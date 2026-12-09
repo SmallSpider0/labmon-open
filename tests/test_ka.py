@@ -8,7 +8,10 @@ CI 在 Linux 上跑）。脚本路径都在临时目录里，ps 扫到的别的�
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import os
 import signal
 import subprocess

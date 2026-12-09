@@ -15,10 +15,7 @@
 """
 from __future__ import annotations
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import hashlib
 import json
 import re
@@ -136,9 +133,7 @@ def _read_tokens() -> dict:
 def _edit_tokens():
     with _TOK_LOCK:
         p = token_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p.with_suffix(".lock"), "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(p.with_suffix(".lock")):
             try:
                 d = _parse_tokens(p.read_text(encoding="utf-8"))
             except OSError:

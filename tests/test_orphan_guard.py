@@ -345,7 +345,7 @@ class AgentParentGuardTest(unittest.TestCase):
              mock.patch.object(ag, "_check_lifecycle", return_value=False), \
              mock.patch.object(ag, "_shutdown", side_effect=lambda **kw: shutdown_called.append(kw)):
             t0 = time.monotonic()
-            rc = ag.run_ephemeral()
+            rc = FX.run_with_timeout(self, ag.run_ephemeral, timeout=15.0, on_timeout=ag.stop, label="orphan_guard run_ephemeral")
             elapsed = time.monotonic() - t0
         self.assertEqual(rc, 0)
         self.assertLess(elapsed, 2.0, f"临时 Agent 共享模块就绪后未补建守卫及时退出：elapsed={elapsed:.2f}s")

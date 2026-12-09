@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import Hosts, gate, load_worker, release  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class GangPureTest(unittest.TestCase):
@@ -138,6 +139,7 @@ class GangPureTest(unittest.TestCase):
         self.assertEqual(on_dep, {"a": "a1"})
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
 class GangHostsTest(unittest.TestCase):
     """两台 worker（t、o）共享一个 HOME（fixtures.Hosts）：各自清单里一个成员，经共享盘上的 status.json（todo）与 gang.json 认组、一起开跑、一起停。
     任务停在闸门上（fixtures.gate），看完再放行；不要卡（gpus=0），不碰本机 GPU。"""
@@ -323,7 +325,7 @@ class GangHostsTest(unittest.TestCase):
         # 等满上限成了屏障，A 回填不下、让位：这一轮没重新留，旧预留就该放掉（gang.json 不再写 ready），下一轮 C 开得了跑。
         # gang_recheck 不能把让位的旧预留又刷成这一轮的，否则 C 一直被挡、B 就绪后 A 还先开跑（Codex 审查）
         Path(self.o.p.limits).write_text(json.dumps({"tags": {"heavy": 1}}))
-        Path(self.t.p.sched).write_text(json.dumps({"wait_cap_min": 10}))
+        write_atomic(Path(self.t.p.sched), json.dumps({"wait_cap_min": 10}))
         real = self.m.host_info
         info = mock.patch.object(self.m, "host_info", lambda *a, **k: dict(real(*a, **k), mem={"limit": 100.0, "used": 5.0, "anon": 5.0}))
         info.start()
@@ -334,7 +336,7 @@ class GangHostsTest(unittest.TestCase):
         self.tick(self.o, [qx] + qb, True)                               # X 开跑；B 凑不齐，推演里 X 跑完才放得下
         self.tick(self.t, qa, True)                                      # A 为 B 留着资源
         self.assertIn("A", {h["name"] for h in self.t.gang_hold.values()})
-        Path(self.t.p.overrides).write_text(json.dumps([{"kind": "focus", "target": "pc"}]))
+        write_atomic(Path(self.t.p.overrides), json.dumps([{"kind": "focus", "target": "pc"}]))
         self.hosts.advance(60)
         self.tick(self.t, qa + [qc])                                     # C 排在前面，被 A 的预留挡住（120 分钟，回填不下）；A 照留
         self.assertEqual(self.t.running, {})
@@ -465,7 +467,7 @@ class GangHostsTest(unittest.TestCase):
         # （B 只有清单估时，截止按 50 × 1.5 = 75 分钟，o 写进 gang.json 的 cut，#139）
         qa, qb = self.lists(["A|true   # gpus=0 gang=ddp:2 est_min=10"], ["B|true   # gpus=0 gang=ddp:2 est_min=50"])
         self.tick(self.o, qb, True)
-        Path(self.t.p.overrides).write_text(json.dumps([{"kind": "deadline", "at": self.hosts.now() + 1800}]))
+        write_atomic(Path(self.t.p.overrides), json.dumps([{"kind": "deadline", "at": self.hosts.now() + 1800}]))
         self.tick(self.t, qa, True)
         self.assertEqual(self.t.running, {})
         why = self.waiting(self.t)["A"][1]

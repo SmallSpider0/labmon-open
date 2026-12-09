@@ -31,6 +31,7 @@ from labmon.waits import wait_check  # noqa: E402
 from labmon.config import ConfigError, load, user_hosts  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import save_json  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 HOSTS = """
 [[hosts]]
@@ -1477,7 +1478,7 @@ class GuestWorkerTest(unittest.TestCase):
         root = self.d / "demo-b"
         (root / "jobs").mkdir(parents=True)
         (root / "jobs" / "q.txt").write_text("a|true\n")
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "a1"}]))
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "guest", "target": "a1"}]))
         self.assertEqual(self.m.main(["add", str(root), "jobs/q.txt", "--host", "t", "--project", "demo-b"]), 2)
         self.assertEqual(self.m.main(["add", str(root), "jobs/q.txt", "--host", "t", "--project", "a1"]), 0)
 

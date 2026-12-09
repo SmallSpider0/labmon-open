@@ -331,7 +331,8 @@ class PathNormalizationTest(unittest.TestCase):
         self.assertTrue(P.path_under(r"c:\Work\Projects\p1", r"C:\work"))
         self.assertFalse(P.path_under(r"D:\work\p1", r"C:\work"))
         self.assertTrue(P.path_under("/data/projects/p1", "/data"))
-        self.assertFalse(P.path_under("/Data/projects/p1", "/data"))
+        with mock.patch.object(os, "name", "posix"):
+            self.assertFalse(P.path_under("/Data/projects/p1", "/data"))
 
     def test_project_dir_and_project_of_windows_paths(self):
         with mock.patch.object(W, "DATA_ROOT", r"C:\work"):
@@ -650,10 +651,11 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 W.queue_stop_path("file:../evil.flag", str(root))
 
-            # 拦截 NTFS 重解析点（junction/symlink）
+            # 拦截 NTFS 重解析点（junction/symlink）：无 st_file_attributes 时回退 Win32 GetFileAttributesW
             k32.reparse_paths.add(os.path.realpath(str(root / "sub")))
-            with self.assertRaises(OSError):
-                W.write_queue_stop(str(root), "file:sub/stop2.flag", "nope\n")
+            with mock.patch.object(os, "lstat", return_value=types.SimpleNamespace(st_mode=0o040755)):
+                with self.assertRaises(OSError):
+                    W.write_queue_stop(str(root), "file:sub/stop2.flag", "nope\n")
 
 
 class Win32SamplingAndWorkerTest(unittest.TestCase):
@@ -667,11 +669,12 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertTrue(OS.win_probe_ok(W.PROC))
             self.assertEqual(OS.clk_tck(), 100)
 
-            # host_info：内存来自 GlobalMemoryStatusEx、os="windows"、rootfs=None、disk 来自 shutil.disk_usage
+            # host_info：内存来自 GlobalMemoryStatusEx、os="windows"、rootfs=None、disk 来自 shutil.disk_usage（清空测试盘打桩后）
             dr = Path(td) / "work"
             dr.mkdir(parents=True, exist_ok=True)
             fake_du = shutil._ntuple_diskusage(500 * W.GIB, 200 * W.GIB, 300 * W.GIB)
-            with mock.patch.object(shutil, "disk_usage", return_value=fake_du), \
+            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": ""}, clear=False), \
+                    mock.patch.object(shutil, "disk_usage", return_value=fake_du), \
                     mock.patch.object(os, "cpu_count", return_value=12):
                 info = W.host_info([], str(dr))
             self.assertEqual(info["os"], "windows")
@@ -681,6 +684,10 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertIsNone(info["rootfs"])
             self.assertAlmostEqual(info["disk"][0]["free"], 300.0, places=3)
             self.assertIsNotNone(info["started"])
+            # 设置 LABMON_FAKE_DISK_FREE_GB 时走测试打桩余量，不依赖宿主机真实磁盘（#897 1b）
+            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "42.5"}, clear=False):
+                info_stub = W.host_info([], str(dr))
+            self.assertAlmostEqual(info_stub["disk"][0]["free"], 42.5, places=3)
 
             # 全机 CPU ticks（GetSystemTimes）与进程扫描（CreateToolhelp32Snapshot + GetProcessMemoryInfo）
             self.assertEqual(W.host_cpu_ticks(), 800)
@@ -1363,12 +1370,15 @@ class WindowsDotenvCaseAndPyPathTest(unittest.TestCase):
             (proj / "queues" / "q.env").write_text("py=.venv/Scripts/python.exe\n", encoding="utf-8")
             q = W.load_queue({"_slug": "s_win", "root": str(proj), "jobs": "queues/q.txt", "project": "p_win"})
             with mock.patch.dict(os.environ, {"Path": r"C:\Windows\System32"}, clear=False):
-                # 清理可能从 macOS/Linux 宿主继承的 PATH 以便精确断言
-                os.environ.pop("PATH", None)
+                # 清理可能从 macOS/Linux 宿主继承的 PATH 以便精确断言（Windows 下 env 键不区分大小写，不可删 PATH）
+                if os.name != "nt":
+                    os.environ.pop("PATH", None)
                 q_env = W.env_of(q)
-            self.assertIn("Path", q_env)
-            self.assertNotIn("PATH", q_env)
-            q_parts = q_env["Path"].split(";")
+            path_key = "PATH" if os.name == "nt" else "Path"
+            other_key = "Path" if os.name == "nt" else "PATH"
+            self.assertIn(path_key, q_env)
+            self.assertNotIn(other_key, q_env)
+            q_parts = q_env[path_key].split(";")
             self.assertEqual(P.path_key(q_parts[0], casefold=True), P.path_key(str(venv_scripts), casefold=True))
             self.assertIn(r"C:\Windows\System32", q_parts)
 
@@ -1585,16 +1595,10 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
         k32.access_denied_pids = {4}
         k32.exit_codes = {5555: 0}
 
-        fcntl_ctx = (
-            mock.patch.object(F, "fcntl", types.SimpleNamespace(LOCK_EX=2, flock=lambda *a, **kw: None))
-            if getattr(F, "fcntl", None) is None
-            else contextlib.nullcontext()
-        )
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_STATE": td}, clear=False), \
                 mock.patch.object(OS, "_win_dll", return_value=k32), \
-                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
-                fcntl_ctx:
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill):
             try:
                 self.assertTrue(FO._alive(4242))
                 self.assertTrue(FO._alive("4242"))
@@ -1733,6 +1737,152 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
             self.assertTrue(ns["_pid_alive_kill"](4))
             self.assertFalse(ns["_pid_alive_kill"](7001))
             self.assertFalse(ns["_pid_alive_kill"](True))
+
+
+class TestCrossPlatformLocksAndT0Regressions(unittest.TestCase):
+    """#897 PR1 回归：跨平台文件锁唯一收口、原子写防 fsig 同尺寸同 tick 缓存陈旧、冻结时钟与本地盘余量打桩。"""
+
+    def test_board_modules_no_bare_fcntl_and_osutil_lock_modes(self):
+        from labmon import agent, borrow, config, dist, ephemeral, fleet, hostcheck, projects, users
+
+        # 1. 看板侧模块已全面收口复用 worker.osutil，不再保留模块级 fcntl 引用
+        for mod in (agent, borrow, config, dist, ephemeral, fleet, hostcheck, projects, users):
+            self.assertFalse(hasattr(mod, "fcntl"), f"{mod.__name__} 不应再保留模块级 fcntl 引用")
+
+        # 2. 跨平台共享锁 / 独占锁 / 非阻塞冲突语义在当前 OS 原生生效
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "sub" / "demo.lock"
+            with OS.file_lock(lp, shared=True, nonblocking=True):
+                with OS.file_lock(lp, shared=True, nonblocking=True):
+                    with self.assertRaises(OSError):
+                        with OS.file_lock(lp, shared=False, nonblocking=True):
+                            pass
+            # 释放共享锁后可立即取得独占锁，且再次非阻塞争抢必冲突
+            with OS.file_lock(lp, shared=False, nonblocking=True):
+                with self.assertRaises(OSError):
+                    with OS.file_lock(lp, shared=False, nonblocking=True):
+                        pass
+
+        # 3. 模拟 Windows Win32 LockFileEx 非阻塞冲突（ERROR_LOCK_VIOLATION=33）抛出 BlockingIOError，且其他错误带错误码
+        k32 = _FakeKernel32()
+        k32.lock_ok = False
+        k32.last_error = OS.ERROR_LOCK_VIOLATION
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 777)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt):
+            p = Path(td) / "nb.lock"
+            with open(p, "a") as fh:
+                with self.assertRaises(BlockingIOError):
+                    OS.lock_file(fh, shared=False, nonblocking=True)
+                k32.last_error = 5
+                with self.assertRaises(OSError) as cm:
+                    OS.lock_file(fh, shared=False, nonblocking=False)
+                self.assertIn("err=5", str(cm.exception))
+            self.assertEqual(k32.calls[-2], ("LockFileEx", 777, OS.LOCKFILE_EXCLUSIVE_LOCK | OS.LOCKFILE_FAIL_IMMEDIATELY))
+
+        # 4. 模拟 Windows msvcrt 回退非阻塞冲突（EACCES/EDEADLK）统一抛出 BlockingIOError
+        import errno as _errno
+        def _fake_locking(_fd, _mode, _n):
+            raise PermissionError(_errno.EACCES, "locked")
+        fake_msvcrt_only = types.SimpleNamespace(locking=_fake_locking, LK_NBLCK=2, LK_LOCK=1, LK_UNLCK=0)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=None), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt_only):
+            p = Path(td) / "fb.lock"
+            with open(p, "a") as fh:
+                with self.assertRaises(BlockingIOError):
+                    OS.lock_file(fh, nonblocking=True)
+
+        # 5. dist._prune 回归：未持锁旧版本目录须彻底删净（含 Windows 关闭 ready 句柄防残留），持共享锁目录须保留
+        with tempfile.TemporaryDirectory() as td:
+            vers = Path(td) / "versions"
+            v_old = vers / "v_old"
+            v_busy = vers / "v_busy"
+            v_old.mkdir(parents=True)
+            v_busy.mkdir(parents=True)
+            (v_old / "ready").write_text("ok", encoding="utf-8")
+            (v_old / "dummy.txt").write_text("x", encoding="utf-8")
+            (v_busy / "ready").write_text("ok", encoding="utf-8")
+            with open(v_busy / "ready", "rb") as held:
+                tok = OS.lock_file(held, shared=True, nonblocking=True)
+                try:
+                    dist._prune(vers, set())
+                finally:
+                    OS.unlock_file(tok)
+            self.assertFalse(v_old.exists(), "未持锁旧版本目录应彻底删净，不得残留 ready")
+            self.assertTrue(v_busy.exists(), "被共享锁占用的版本目录应保留")
+
+    def test_same_size_same_tick_write_atomic_invalidates_fsig_cache(self):
+        """#897 1a 回归：同一秒同尺寸改写 status.json 与 deps_board.json，经 write_atomic 换新 inode 后 fsig 缓存必须立即感知。"""
+        from labmon.state import write_atomic
+
+        with tempfile.TemporaryDirectory() as td:
+            hosts = FX.Hosts(Path(td), fixed=1_760_000_000.0)
+            w = hosts.worker("h1")
+            now = hosts.now()
+
+            # 1) 同尺寸改写 peer status.json（固定 info/plan，仅改等长任务名 A1 -> B2，字节长度严格一致）
+            fixed_info = {"gpus": [], "mem": {}, "disk": [], "started": now - 3600}
+            fixed_plan = {"t": now, "lanes": []}
+            p_st = hosts.status("h2", age=10.0, info=fixed_info, plan=fixed_plan, todo=[{"project": "pa", "jobs": ["A1"], "deps": {}, "held": None}])
+            w.peers(now, every=0)
+            self.assertEqual(w.peer_st["h2"]["todo"][0]["jobs"], ["A1"])
+            old_bytes = p_st.read_bytes()
+
+            hosts.status("h2", age=10.0, reread=False, info=fixed_info, plan=fixed_plan, todo=[{"project": "pa", "jobs": ["B2"], "deps": {}, "held": None}])
+            new_bytes = p_st.read_bytes()
+            self.assertEqual(len(old_bytes), len(new_bytes), "测试前提：两份 status.json 字节数应完全一致")
+            # 强制不清空 peer_fcache，仅通过 write_atomic 新 inode 让 fsig 命中失效重读
+            w.peer_t = 0
+            w.peers(now, every=0)
+            self.assertEqual(w.peer_st["h2"]["todo"][0]["jobs"], ["B2"])
+
+            # 2) 同尺寸改写 deps_board.json（r 保持同位数，t 从 -1200 变为 -1000 或同尺寸 s='f' -> s='d'）
+            b1 = {"v": 1, "t": now - 10, "r": 1000, "jobs": {"pa": {"up": {"s": "f", "h": "srv-a", "t1": now - 50}}}, "lanes": []}
+            b2 = {"v": 1, "t": now - 10, "r": 1000, "jobs": {"pa": {"up": {"s": "d", "h": "srv-a", "t1": now - 50}}}, "lanes": []}
+            s1, s2 = json.dumps(b1), json.dumps(b2)
+            self.assertEqual(len(s1), len(s2))
+            dp = Path(w.p.deps_board)
+            write_atomic(dp, s1)
+            d1 = w.load_deps_board(now)
+            self.assertEqual(d1["jobs"][("pa", "up")]["st"], "failed")
+            write_atomic(dp, s2)
+            d2 = w.load_deps_board(now)
+            self.assertEqual(d2["jobs"][("pa", "up")]["st"], "done")
+
+    def test_clock_freeze_and_disk_gate_env_stub(self):
+        """#897 1a/1b：Clock 冻结模式仅随 advance/set 变化；LABMON_FAKE_DISK_FREE_GB 稳定控制磁盘闸门。"""
+        clk = FX.Clock(fixed=1_760_000_000.0)
+        self.assertEqual(clk.time(), 1_760_000_000.0)
+        self.assertEqual(clk.advance(12.5), 1_760_000_012.5)
+        self.assertEqual(clk.set(1_760_000_100.0), 1_760_000_100.0)
+        clk.unfreeze()
+        self.assertAlmostEqual(clk.time(), 1_760_000_100.0, delta=2.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            m = FX.worker_module(Path(td), LABMON_STANDALONE="1")
+            w = m.Worker("e1")
+            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "3.5"}, clear=False):
+                info_low = m.host_info([], td)
+            w.disk_events(info_low, {"disk_stop_gb": 10.0})
+            self.assertTrue(w.disk_gate["on"])
+            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "200"}, clear=False):
+                info_ok = m.host_info([], td)
+            w.disk_events(info_ok, {"disk_stop_gb": 10.0})
+            self.assertFalse(w.disk_gate["on"])
+            # 非法/无限值安全回退真实盘，total < free 时夹紧 total >= free
+            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "10", "LABMON_FAKE_DISK_TOTAL_GB": "5"}, clear=False):
+                info_clamp = m.host_info([], td)
+            self.assertEqual((info_clamp["disk"][0]["free"], info_clamp["disk"][0]["total"]), (10.0, 10.0))
+            fake_du = shutil._ntuple_diskusage(100 * m.GIB, 20 * m.GIB, 80 * m.GIB)
+            for bad_val in ("inf", "nan", "-5", "bad"):
+                with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": bad_val}, clear=False), \
+                        mock.patch.object(shutil, "disk_usage", return_value=fake_du):
+                    info_fb = m.host_info([], td)
+                self.assertAlmostEqual(info_fb["disk"][0]["free"], 80.0, places=3)
 
 
 if __name__ == "__main__":

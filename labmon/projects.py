@@ -17,10 +17,7 @@
 """
 from __future__ import annotations
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 from collections import OrderedDict
 import hashlib
 import re
@@ -75,9 +72,7 @@ def _locked():
     """projects.json 读 → 改 → 写的整段互斥：同一进程里的线程（两个页面同时点）用 _LOCK，看板服务与命令行、两个命令行之间用旁边 .lock 上的 flock。
     不锁的话两边各读一份、各删自己的条目，后写的把先写的那条又写回去。"""
     with _LOCK:
-        _file().parent.mkdir(parents=True, exist_ok=True)
-        with open(_file().with_suffix(".lock"), "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(_file().with_suffix(".lock")):
             yield
 
 
@@ -181,9 +176,7 @@ def _reg_locked():
     """登记目录读 → 改 → 写的整段互斥：页面上改配置（看板服务的线程）与命令行推（另一个进程）不会各读一份旧版本、后写的盖掉先写的。
     线程之间 _REG，进程之间 projects/registry.lock 上的 flock。也要锁归档记录时，先锁登记。"""
     with _REG:
-        root().mkdir(parents=True, exist_ok=True)
-        with open(root() / "registry.lock", "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(root() / "registry.lock"):
             yield
 
 

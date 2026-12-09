@@ -32,6 +32,7 @@ from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
 from labmon.state import load_json, save_json, state_dir  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 HOSTS = """[[hosts]]
 id = "here"
@@ -748,7 +749,7 @@ members = ["alice", "bob"]
                                ("h9/shared", "x.json", {"root": "/data/lab/px", "jobs": "jobs/x.txt", "project": "px"})):
             (home / "hosts" / sub).mkdir(parents=True, exist_ok=True)
             (home / "hosts" / sub / name).write_text(json.dumps(reg))
-        (home / "hosts" / "h1" / "status.json").write_text("{}")
+        write_atomic(home / "hosts" / "h1" / "status.json", "{}")
         cmd = OV._reg_cmd({"id": "h1", "worker_home": str(home), "regs": ["h1"]})
         out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True).stdout
         regs = OV._parse_regs(out)

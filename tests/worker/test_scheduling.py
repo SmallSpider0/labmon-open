@@ -18,6 +18,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import load_worker, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class AdmitTest(UnitBase):
@@ -518,7 +519,7 @@ class ShareTest(UnitBase):
             self.hosts.usage(h, [usage_row("j-" + h, p, now - 3 * 3600, now - 2 * 3600, cards=n, host=h)])
             self.hosts.status(h, share={"run": [[p, 1.0, now - 600, now + 600]]})
         self.w.reload_hist()
-        Path(self.w.p.sched).write_text(json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}, "pool": "a100", "pool_hosts": ["t", "p2"]}))
+        write_atomic(Path(self.w.p.sched), json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}, "pool": "a100", "pool_hosts": ["t", "p2"]}))
         pol = self.w.policy()
         self.assertEqual(pol["pool_hosts"], ["p2", "t"])
         use = self.w.share(now, pol)
@@ -538,13 +539,13 @@ class ShareTest(UnitBase):
         self.assertEqual(st["share"]["pool"], "a100")                                      # 状态里的用量是这个池的口径（看板 pick_share 按它取）
         self.assertNotIn("pa", st["share"]["use"])
         # x1 入池：名单变了，跑完的整份重算一次，x1 的历史与在跑的随即计入
-        Path(self.w.p.sched).write_text(json.dumps({"pool": "a100", "pool_hosts": ["t", "p2", "x1"]}))
+        write_atomic(Path(self.w.p.sched), json.dumps({"pool": "a100", "pool_hosts": ["t", "p2", "x1"]}))
         use2 = self.w.share(now, self.w.policy())
         self.assertIsNot(self.w.hacc, acc)
         self.assertGreater(use2["pa"], 4.0)
         self.assertEqual(len(self.w.share_base(now, self.w.policy())[0]), 2)              # 在跑的：p2、x1 的，借来的 g1 仍不算
         # 池外主机（看板不写 pool_hosts）照旧算同一 worker_home 下所有主机，状态不带 pool
-        Path(self.w.p.sched).write_text(json.dumps({}))
+        write_atomic(Path(self.w.p.sched), json.dumps({}))
         pol_out = self.w.policy()
         self.assertNotIn("pool_hosts", pol_out)
         use3 = self.w.share(now, pol_out)
@@ -559,7 +560,7 @@ class ShareTest(UnitBase):
             "run": [["pa", 3.0, now - 1800, now + 1800], ["pb", 2.0, now - 1800, now + 1800]],
         })
         # 本机收到看板下发的 sched.json：owner + person_weight（amy 权重 2，bob 缺省 1）
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "owner": {"pa": "pk_amy", "pb": "pk_bob"},
             "person_weight": {"pk_amy": 2, "pk_one": 1, "pk_bad": -3},
         }))
@@ -572,7 +573,7 @@ class ShareTest(UnitBase):
         # 跨主机合计 pa 约 3.0 / 2 = 1.5 < pb 约 2.0 / 1 = 2.0 → amy 在本机优先放行
         self.assertLess(ka[1], kb[1])
         # 清空 person_weight 后立即恢复按人均分（pb 2.0 < pa 3.0）
-        Path(self.w.p.sched).write_text(json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}}))
+        write_atomic(Path(self.w.p.sched), json.dumps({"owner": {"pa": "pk_amy", "pb": "pk_bob"}}))
         pol_eq = self.w.policy()
         self.assertEqual(pol_eq["pw"], {})
         self.assertGreater(
@@ -1106,6 +1107,7 @@ class GpuCpuReserveTest(unittest.TestCase):
         self.assertIsNone(why3)
         self.assertIn("卡 0", say3)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/nice 与 os.killpg")
     def test_start_and_slot_apply_capped_labmon_cpus_and_nice(self):
         # 17 核 1 卡启动纯 CPU 清单任务：LABMON_CPUS 自动封顶 15 且进程 nice 提升 +10；
         # 无 GPU 机启动纯 CPU：LABMON_CPUS 保持 16 且不降 nice；
@@ -1971,7 +1973,7 @@ class ContendedCspansTest(UnitBase):
         """单人多项目独用全池不攒人层竞争债，但项目层照旧按全量 [t0, t1] 积分并维持 [sched.weight] 顺序。"""
         now = self.hosts.now()
         self.cards(40000)
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "owner": {"pa1": "pk_amy", "pa2": "pk_amy", "pb": "pk_bob"},
             "weight": {"pa1": 1.0, "pa2": 4.0},
             "pool": "main",
@@ -2007,7 +2009,7 @@ class ContendedCspansTest(UnitBase):
         """闲时开跑的长任务：独用期不记 c_spans；他人到来排队立即切入 c_spans 并预记剩余未来段进人层；他人离开后停止追加，usage_rec 精确落盘竞争段。"""
         t0 = self.hosts.now()
         self.cards(40000)
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "owner": {"pa": "pk_amy", "pb": "pk_bob"},
             "pool": "main",
             "pool_hosts": ["t"],
@@ -2136,7 +2138,7 @@ class ContendedCspansTest(UnitBase):
         self.cards(40000)
         self.hosts.status("p2", age=0, reread=True, share={"run": [], "wait": ["pb"]})
         self.hosts.status("x_out", age=0, reread=True, share={"run": [["pc", 2.0, now - 600, now + 600]], "wait": ["pc"]})
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "owner": {"pa": "pk_amy", "pb": "pk_bob", "pc": "pk_carol"},
             "pool": "main",
             "pool_hosts": ["t", "p2"],
@@ -2324,7 +2326,7 @@ class ContendedCspansTest(UnitBase):
         now = self.hosts.now()
         # 写入主机 t 的 sched.json：A 与 B 属不同人员
         Path(self.w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "half_life_h": 24.0, "wait_cap_min": 30.0, "weight": {},
             "owner": {"pa": "pk-a", "pb": "pk-b"},
         }))
@@ -2474,7 +2476,7 @@ class ContendedRamStarveHoldTest(UnitBase):
     def test_fit_queue_block_matches_admit_starve_hold(self):
         now = self.hosts.now()
         Path(self.w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "half_life_h": 24.0, "wait_cap_min": 30.0, "weight": {},
             "owner": {"pa": "pk-a", "pb": "pk-b"},
         }))

@@ -13,10 +13,11 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import no_git_env  # noqa: E402
+from fixtures import no_git_env, skip_on_windows  # noqa: E402
 from labmon import workerctl  # noqa: E402
 
 
+@skip_on_windows("依赖 POSIX bash 与进程组信号")
 class StartTest(unittest.TestCase):
     def test_crash_on_start_is_failure(self):
         """worker 拉起后 START_CHECK_S 秒内就退出了（ls 说未运行）：退出码非 0，输出带 worker.log 末尾的出错位置。"""

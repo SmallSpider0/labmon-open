@@ -26,7 +26,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import Hosts, load_worker, worker_env  # noqa: E402
+from fixtures import Hosts, load_worker, skip_on_windows, worker_env  # noqa: E402
 
 # 支持逐卡 status/running/start/stop 的假 ka.sh：
 # 状态保存在 $AGRI_ROOT/ka_map（每行 "<gpu> <pgid>"），调用记录在 $AGRI_ROOT/ka.calls，
@@ -114,6 +114,7 @@ def _write_fake_proc(proc_dir: Path, pid: int, born: int, pgid: int | None = Non
     (p / "stat").write_text(f"{pid} (python3) S 1 {pg} {pg} " + "0 " * 15 + f"{born} 0 0\n")
 
 
+@skip_on_windows("依赖 POSIX bash 与 ka.sh")
 class PerGpuKeepaliveTest(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()

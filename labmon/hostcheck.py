@@ -15,10 +15,7 @@
 from __future__ import annotations
 
 import base64
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import json
 import os
 import re
@@ -315,9 +312,7 @@ def tick(t: float | None = None, maint_until: float | None = None, push: bool = 
     if not enabled():
         return []
     t = time.time() if t is None else t
-    _file().parent.mkdir(parents=True, exist_ok=True)
-    with open(_file().with_suffix(".lock"), "w") as lk:           # 读 → 改 → 写整段互斥：命令行与服务里的线程各跑一轮时，后写的不抹掉先记的“今天推过”
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with file_lock(_file().with_suffix(".lock")):           # 读 → 改 → 写整段互斥：命令行与服务里的线程各跑一轮时，后写的不抹掉先记的“今天推过”
         st = load_json(_file(), {}) or {}
         win = read_win()
         upd = read_updates(t) if force_updates or t - ((st.get("upd") or {}).get("checked") or 0) >= UPD_EVERY else None

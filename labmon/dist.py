@@ -18,10 +18,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import difflib
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
 import functools
 import hashlib
 import io
@@ -318,13 +314,8 @@ def skill_of(pkg: Path) -> Path:
 
 @contextlib.contextmanager
 def _install_lock(root: Path):
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / "install.lock").open("a") as lock:
-        tok = osutil.lock_file(lock)
-        try:
-            yield
-        finally:
-            osutil.unlock_file(tok)
+    with osutil.file_lock(root / "install.lock"):
+        yield
 
 
 def _swap(link: Path, target: Path) -> None:
@@ -866,7 +857,7 @@ def hold_version() -> None:
     """看板装的命令行一起来就对自己这版的 ready 加共享锁，持到进程结束（exec 换版本时随 O_CLOEXEC 放掉；__main__.main 调）：
     清旧版本（_prune）跳过有进程在用的，别的会话里退避中的旧 wait 不会被删掉自己那版（#18）。加不上（ready 正被删）就算了。"""
     global _HOLD
-    if _HOLD is not None or not installed() or fcntl is None:
+    if _HOLD is not None or not installed():
         return
     vr = _venv_root(HERE)
     if vr is None:
@@ -876,11 +867,11 @@ def hold_version() -> None:
     except OSError:
         return
     try:
-        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        tok = osutil.lock_file(fh, shared=True, nonblocking=True)
     except OSError:
         fh.close()
         return
-    _HOLD = fh
+    _HOLD = (fh, tok)
 
 
 def _prune(versions: Path, keep: set) -> None:
@@ -895,13 +886,24 @@ def _prune(versions: Path, keep: set) -> None:
         except OSError:
             shutil.rmtree(d, ignore_errors=True)
             continue
-        with fh:
-            if fcntl is not None:
+        if osutil.is_windows():
+            with fh:
                 try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    tok = osutil.lock_file(fh, nonblocking=True)
                 except OSError:
                     continue
+                osutil.unlock_file(tok)
             shutil.rmtree(d, ignore_errors=True)
+        else:
+            with fh:
+                try:
+                    tok = osutil.lock_file(fh, nonblocking=True)
+                except OSError:
+                    continue
+                try:
+                    shutil.rmtree(d, ignore_errors=True)
+                finally:
+                    osutil.unlock_file(tok)
 
 
 FAIL_FILE = "update_failed.json"

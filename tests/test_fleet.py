@@ -4,7 +4,10 @@
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import shutil
@@ -21,7 +24,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import GB, GUARD_PROBE as GUARD, KA_PROBE as KA, NO_HOSTS, T0, fake_op, fake_status, fleet_cfg as cfg, login, post_req, probe_out  # noqa: E402
+from fixtures import GB, GUARD_PROBE as GUARD, KA_PROBE as KA, NO_HOSTS, T0, fake_op, fake_status, fleet_cfg as cfg, login, post_req, probe_out, skip_on_windows  # noqa: E402
 os.environ["LABMON_LAN"] = "on"                       # 假服务器连不上：别判成本机不在内网
 os.environ["LABMON_HOSTS"] = NO_HOSTS
 
@@ -51,9 +54,11 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(s["ps"][9]["rss"], 3 * GB)
         self.assertEqual(F._secs("05:06"), 306)
 
+    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_script(self):
         subprocess.run(["bash", "-n", str(F.PROBE)], check=True)
 
+    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_unevictable_memory(self):
         """探针只送用量与文件页，本机算收不回的内存 = 用量 − 文件页（与 worker 的 mem_unevictable 同口径）：3.10 内核的 v1 没有 total_shmem，
         /dev/shm 的 20 GiB 照样算收不回的；v2 同理。真跑 fleet_probe.sh（LABMON_CG 指到假 cgroup，其余段在本机跑空）。"""
@@ -80,6 +85,7 @@ class ParseTest(unittest.TestCase):
             m = run()
             self.assertEqual((m["anon"], m["used"]), (5.5, 25.5))
 
+    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_ps_utf8_safe_truncation(self):
         """探针截断长 ps 命令行时按 UTF-8 字节边界回退（#232）：LC_ALL=C 与 UTF-8 环境下，
         2/3/4 字节字符落在第 400 字节边界都不腰斩成非法 UTF-8，且 fleet.fetch 正常采纳。"""
@@ -147,6 +153,7 @@ class ParseTest(unittest.TestCase):
                 for c_pid, _, _, _ in cases:
                     self.assertIn(c_pid, parsed["ps"])
 
+    @skip_on_windows("fleet_guard.sh 为 POSIX bash 脚本")
     def test_guard_running_groups_utf8_safe_truncation(self):
         """fleet_guard.sh 的 strict 报错截断到 200 字节同样按 UTF-8 边界回退（#232）。"""
         bad_line = "x" * 199 + "中文报错信息"
@@ -1084,7 +1091,7 @@ class LocalWritesTest(unittest.TestCase):
         self.assertEqual(F.lw_text(F.local_writes(dict(root, ok=False), None)), "")
         self.assertIsNone(F.local_writes(None, None))
 
-    @unittest.skipUnless(b"GNU" in subprocess.run(["find", "--version"], capture_output=True).stdout, "要 GNU find（服务器与 CI 的 Linux 上有；macOS 自带的是 BSD find）")
+    @unittest.skipUnless(sys.platform != "win32" and b"GNU" in subprocess.run(["find", "--version"], capture_output=True).stdout, "要 GNU find（服务器与 CI 的 Linux 上有；macOS 自带的是 BSD find）")
     def test_probe_scan_on_fake_root(self):
         """探针的 scan 段真跑（LABMON_SCAN_ROOT 指到假根盘）：开机以前的目录整棵不进、/proc 不进，按前三级目录汇总，与 worker 的 LocalDisk 同一规则。"""
         with tempfile.TemporaryDirectory() as td:
@@ -1125,6 +1132,7 @@ class LocalWritesTest(unittest.TestCase):
             out = subprocess.run(["bash", "-s", "--", *ka], input=F.PROBE.read_text(), capture_output=True, text=True, timeout=60, env=env).stdout
             return out if full else out.split("@@ scan\n", 1)[-1], F.parse(out)["scan"]
 
+    @skip_on_windows("fleet_probe.sh 为 POSIX bash 脚本")
     def test_probe_scan_while_job_runs(self):
         """GPU 上有不是保活的进程（对方在跑实验、容器里对不上的宿主机 PID）照样扫（维护者 11-10 定，#155；以前写 busy 不扫）。"""
         for apps in (["999999"], []):
@@ -1151,6 +1159,7 @@ class LocalWritesTest(unittest.TestCase):
             self.assertEqual(smp["ka_groups"][p.pid][0], p.pid)
 
 
+@skip_on_windows("fleet_guard.sh 为 POSIX bash/flock 脚本")
 class GuardTest(unittest.TestCase):
     """保活守护：空闲满一小时开保活、没开成隔一阵再试、盯的时间过了由探测让出。只用 b（公用池，缺省开守护）。"""
 

@@ -13,10 +13,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
-from fixtures import no_git_env  # noqa: E402
+from fixtures import no_git_env, skip_on_windows  # noqa: E402
 
 
 class SettingsTest(unittest.TestCase):
+    @skip_on_windows("SessionStart hook 为 POSIX shell 命令")
     def test_session_start_hook(self):
         d = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
         (entry,) = [e for e in d["hooks"]["SessionStart"] if not any("wait_hint.sh" in h["command"] for h in e["hooks"])]   # 查等待的那条见 test_issue_watch（#658）

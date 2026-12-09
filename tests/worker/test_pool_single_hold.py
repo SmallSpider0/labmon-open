@@ -10,8 +10,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fixtures import Hosts, fake_status, usage_row  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
+@unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class PoolSingleHoldTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -34,7 +36,7 @@ class PoolSingleHoldTest(unittest.TestCase):
             "pool_hosts": list(pool_hosts),
             "claim": [{"pool": "p1", "projects": None}],
         }
-        (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+        write_atomic(Path(w.p.dir) / "sched.json", json.dumps(pol))
         w.info = {
             "os": "linux",
             "gpus": [{"i": i, "uuid": f"GPU-{hid}-{i}", "total": total_mb, "free": free_mb, "name": "A100"} for i in range(ngpus)],
@@ -313,7 +315,7 @@ class PoolSingleHoldTest(unittest.TestCase):
 
     def test_failover_on_offline_disk_gate_drain_and_theirs(self):
         # 3 台主机：h1 最快（10 分钟）、h2 次快（30 分钟）、h3 最慢（60 分钟）
-        now = self.hosts.now()
+        now = self.hosts.freeze()
         pool_hosts = ["h1", "h2", "h3"]
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1)
         self._add_shared_queue("q_excl", "pa", ["ex_host|sleep 10   # exclusive=host gpus=1 vram=10 est_min=20"])
@@ -685,7 +687,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
         for w, pol in ((w1, pol1), (w2, pol2)):
             pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
-            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+            write_atomic(Path(w.p.dir) / "sched.json", json.dumps(pol))
 
         self._add_shared_queue("q_low", "p_low", ["low_wait|sleep 10   # gpus=1 vram=50 est_min=30"])
         self._add_shared_queue("q_hi", "p_hi", ["hi_new|sleep 10   # gpus=1 vram=50 est_min=30"])
@@ -774,7 +776,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=2, own=own)
         for w, pol in ((w1, pol1), (w2, pol2)):
             pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
-            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+            write_atomic(Path(w.p.dir) / "sched.json", json.dumps(pol))
 
         q_low = self._add_shared_queue("q_low", "p_low", ["# labmon: par=4"] + [f"low_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)])
         self._add_shared_queue("q_hi", "p_hi", ["# labmon: par=4"] + [f"hi_{i}|sleep 30   # gpus=1 vram=50 est_min=30" for i in range(1, 5)])
@@ -869,7 +871,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         own = {"p_low1": "u_low", "p_low2": "u_low", "p_hi": "u_high"}
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
         pol2["pw"] = {"u_high": 4.0, "u_low": 1.0}
-        (Path(w2.p.dir) / "sched.json").write_text(json.dumps(pol2), encoding="utf-8")
+        write_atomic(Path(w2.p.dir) / "sched.json", json.dumps(pol2))
         w2._tick_pol = pol2
 
         def run_case(tag, q_a_lines, mutate_after_collect, expect_first):
@@ -982,7 +984,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
         for w, pol in ((w1, pol1), (w2, pol2)):
             pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
-            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+            write_atomic(Path(w.p.dir) / "sched.json", json.dumps(pol))
             w.sample = lambda qs: None
             w.alive_job = lambda j: True
             w.gpu_now = lambda: []
@@ -1101,7 +1103,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         w2, pol2 = self._setup_pool_worker("h2", pool_hosts, ngpus=1, own=own)
         for w, pol in ((w1, pol1), (w2, pol2)):
             pol["pw"] = {"u_high": 4.0, "u_low": 1.0}
-            (Path(w.p.dir) / "sched.json").write_text(json.dumps(pol), encoding="utf-8")
+            write_atomic(Path(w.p.dir) / "sched.json", json.dumps(pol))
 
         # 记入历史欠账使 u_low 近期高欠账（use/cuse=20）、u_high 零占用
         self.hosts.usage("h1", [usage_row("past_lo", "p_low", now - 7200, now - 3600, cards=20.0, c_spans=[[now - 7200, now - 3600]])])
@@ -1284,7 +1286,7 @@ class PoolSingleHoldTest(unittest.TestCase):
             "claim": [{"pool": "p1", "projects": None}],
         }
         for w in (w1, w2):
-            (Path(w.p.dir) / "sched.json").write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.dir) / "sched.json", json.dumps(sched_cfg))
         pol1 = w1.policy()
 
         # 真实共享清单（p_a2，属于同一人 u_alice）含 GPU 行 a_run 与纯 CPU 行 a_cpu
@@ -1298,10 +1300,7 @@ class PoolSingleHoldTest(unittest.TestCase):
         (r_a1 / "jobs" / "q.txt").write_text("big1|sleep 10   # gpus=1 vram=60 est_min=60\n", encoding="utf-8")
         (r_a1 / "state").mkdir(exist_ok=True)
         Path(w1.p.queues).mkdir(parents=True, exist_ok=True)
-        (Path(w1.p.queues) / "loc_a1.json").write_text(
-            json.dumps({"root": str(r_a1), "jobs": "jobs/q.txt", "project": "p_a1", "gpus": None}),
-            encoding="utf-8",
-        )
+        write_atomic(Path(w1.p.queues) / "loc_a1.json", json.dumps({"root": str(r_a1), "jobs": "jobs/q.txt", "project": "p_a1", "gpus": None}))
         # 待 fit 评估的 p_b 新清单（s1，小显存可放得下）
         r_b = self.d / "loc_b"
         (r_b / "jobs").mkdir(parents=True, exist_ok=True)
@@ -1385,10 +1384,10 @@ class PoolSingleHoldTest(unittest.TestCase):
         check_still_blocked("失联超时冻结认领")
 
         # 2c) 已归还主机（returned.json 含 h2）
-        Path(w1.p.returned).write_text(json.dumps({"hosts": ["h2"]}), encoding="utf-8")
+        write_atomic(Path(w1.p.returned), json.dumps({"hosts": ["h2"]}))
         cur_path.write_text(self.m.cur_line("a_run", 12348, now - 5, "h2", 4) + "\n", encoding="utf-8")
         check_still_blocked("已归还主机认领")
-        Path(w1.p.returned).write_text(json.dumps({"hosts": []}), encoding="utf-8")
+        write_atomic(Path(w1.p.returned), json.dumps({"hosts": []}))
 
         # 2d) 孤儿认领（h2 状态在认领 120s 后、不再消费 p1 且 running 为空）
         self.hosts.status(

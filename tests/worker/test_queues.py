@@ -22,6 +22,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 from fixtures import dead_pid, pid_alive, running_job, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon import probe as P  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def read_eio(*suffixes):
@@ -85,6 +86,7 @@ class DepsTest(UnitBase):
         self.assertEqual(self.w.dep_block(dict(self.w.qlists[qs[1]["key"]][1][3][1], project="pa", name="w4"), now),
                          ("wait", "等 again 跑完（预计 %s）" % self.m.now_str(now + 3600)[5:16]))
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_tick_holds_back_until_deps_done(self):
         # b1 等 a1：a1 在跑时 b1 不放行、不排位，等待项标 dep；a1 跑完（.done）后下一轮放行。c1 等的不存在：标 missing，记 dep 事件
         qs = self.hosts.queues({"a": ["a1|sleep 1   # gpus=0 est_min=1"], "b": ["b1|sleep 30   # gpus=0 after=a1"], "c": ["c1|true   # gpus=0 after=nope"]}, "pa")
@@ -167,6 +169,7 @@ class DepsTest(UnitBase):
         self.w.ends[("pa", "a2")] = 0                                                              # a2 跑完了、它还没放行：算现在，不按超时往后推
         self.assertEqual(self.w.run_end(self.w.running["h5"], now + 10), now + 10)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_dep_why_matches_forecast_start(self):
         # #166：同份 status.json 中等待项的 why 预计时刻必须与推演 start 一致：
         # 1) 跨主机 peer_ends 从 16 小时后提前到 2 小时后：当轮立即重推，且同轮刷新 why，why 与 start 一致；
@@ -239,7 +242,7 @@ class DepsTest(UnitBase):
 
     def blocked(self, qs, now=None):
         """各清单队首的 dep_block：{任务: (状态, 原因) 或 None}。"""
-        now = now or time.time()
+        now = self.hosts.now() if now is None else now
         self.w.queue_durs(qs)
         self.w.dep_state(qs, now)
         return {r["name"]: self.w.dep_block(r, now) for r in self.w.requests(qs, False)[1]}
@@ -263,8 +266,8 @@ class DepsTest(UnitBase):
     def test_peer_todo(self):
         # 别的主机上被等的任务按那台状态里的 todo 认还会跑：排在时长不明的任务后面、所在清单被挡住的都看得到，
         # 以前跑成功过的（删了 .done 重跑）接着等；那台写状态之后才记下的用量记录说了算
+        now = self.hosts.freeze()
         qs = self.hosts.queues({"b": ["B|true   # gpus=0 after=pb/A"]}, "pa")
-        now = time.time()
         self.w.hist = [{"project": "pb", "name": "A", "rc": "0", "t1": now - 86400}]
         self.hosts.status("o", todo=[{"project": "pb", "jobs": ["x1", "A"], "deps": {}, "held": None}])
         self.assertEqual(self.blocked(qs)["B"], ("wait", "等 pb/A 跑完"))
@@ -278,7 +281,7 @@ class DepsTest(UnitBase):
         self.hosts.status("o", todo=[{"project": "pb", "jobs": ["A"], "deps": {}, "held": None}], age=self.m.DEP_STALE_S + 60)
         self.assertIsNone(self.blocked(qs)["B"])                                                  # 不在太久：退回用量记录（跑成功过）
         self.w.hist = []
-        t = time.time()
+        t = self.hosts.now()
         self.assertEqual(self.blocked(qs, t)["B"][0], "wait")                                     # 找不到：满 DEP_MISS_S 才报
         self.assertEqual(self.blocked(qs, t + self.m.DEP_MISS_S)["B"][0], "missing")
         self.hosts.status("o", todo=[{"project": "pb", "jobs": ["A"], "deps": {}, "held": None}], stopped=True)   # worker stop 过（归还）：不算
@@ -374,6 +377,7 @@ class DepsTest(UnitBase):
         self.assertEqual(sorted(e["name"] for e in self.events("dep")), ["J1", "J2", "J3"])
 
 
+@unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class PoolListTest(UnitBase):
     """交给算力池的清单（#24）：worker add --host pool 登记在共享盘 HOME/hosts/pool/shared/（#671 PR4a 起池只用共享队列，池内各台逐行认领）；
     收的清单有限制（不收 --gpus 与成组）；清单还有行在跑时，跑它的主机得能按共享的规矩收尾才收。"""
@@ -457,7 +461,7 @@ class PoolListTest(UnitBase):
         rc, out = self.add()
         self.assertEqual(rc, 2, out)
         self.assertIn("不会读这条共享清单", out)
-        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))           # 看板说 o 已归还：它的行由池内成员代收
+        write_atomic(Path(self.w.p.returned), json.dumps({"hosts": ["o"]}))           # 看板说 o 已归还：它的行由池内成员代收
         rc, out = self.add()
         self.assertEqual(rc, 0, out)
         self.assertFalse(on_o.exists())
@@ -482,6 +486,7 @@ class PoolListTest(UnitBase):
         self.assertEqual(rc, 2, out.getvalue())
 
 
+@unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class SharedBoundaryTest(UnitBase):
     """算力池共享队列的逻辑身份与协议边界（#581 PR1）：登记在 hosts/<池伪主机 id>/shared/，旧的扫法（hosts/*/queues）看不到，
     不领这个池的 worker 不当普通清单放行；登记目录表（reg_dirs）把它算一处，查状态目录冲突与搬登记都认得；current 第 6 段 a<N> 与 .verify 标记读得出。"""
@@ -570,6 +575,7 @@ class SharedBoundaryTest(UnitBase):
         self.assertEqual(len(list((self.hosts.home / "hosts" / "t" / "queues").glob("*.json"))), 1)
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.WNOHANG")
 class SharedClaimTest(UnitBase):
     """算力池共享队列的逐行认领（#581 PR2）：池内两台（t、o，sched.json 的 pool 都是 a100）在清单短锁里逐行认领同一条共享清单。
     par=N 是全池合计；启动握手没做完、放它的主机已归还且没留退出码的行记待核验（.verify），不自动重跑；
@@ -579,7 +585,7 @@ class SharedClaimTest(UnitBase):
         super().setUp()
         self.o = self.hosts.worker("o")
         for w in (self.w, self.o):
-            Path(w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+            write_atomic(Path(w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
 
     def shared(self, lines, par=None):
         q, = self.hosts.queues({"s": (["# labmon: par=%d" % par] if par else []) + lines}, "pa")
@@ -718,7 +724,7 @@ class SharedClaimTest(UnitBase):
         x = self.hosts.worker("x")
         for w, claim in ((self.w, [{"pool": "domain", "projects": ["pa"]}]), (self.o, [{"pool": "domain", "projects": ["pa"]}]),
                          (x, [{"pool": "domain", "projects": ["pb"]}])):
-            Path(w.p.sched).write_text(json.dumps({"claim": claim}))
+            write_atomic(Path(w.p.sched), json.dumps({"claim": claim}))
         st = self.tick(self.w)
         self.assertEqual(sorted(j["name"] for j in self.w.running.values()), ["j1", "j2"])
         self.assertEqual(st["shared_pools"], ["domain"])
@@ -766,7 +772,7 @@ class SharedClaimTest(UnitBase):
         q = self.shared(["j1|sleep 30   # gpus=0", "j2|sleep 30   # gpus=0", "j3|sleep 30   # gpus=0"], par=3)
         Path(q["state"], "current").write_text("j1 %d %s o a1\nj2 %d %s o a2\n" % (dead_pid(), self.m.now_str(), dead_pid(), self.m.now_str()))
         Path(q["state"], "j1.a1.rc").write_text("0")
-        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))           # 看板说 o 已归还（容器没了）
+        write_atomic(Path(self.w.p.returned), json.dumps({"hosts": ["o"]}))           # 看板说 o 已归还（容器没了）
         self.w.peer_t = 0
         self.tick(self.w)
         self.assertTrue(Path(q["state"], "j1.done").exists())                        # 留下了本次退出码：照它记
@@ -1117,10 +1123,11 @@ class SharedClaimTest(UnitBase):
         self.shared(["j1|true"])
         self.assertEqual([q.get("shared") for q in self.w.registry()], ["a100"])
         for sched in ({}, {"pool": "h100"}, {"pool": "a100", "standalone": True}):
-            Path(self.w.p.sched).write_text(json.dumps(sched))
+            write_atomic(Path(self.w.p.sched), json.dumps(sched))
             self.assertEqual(self.w.registry(), [], sched)
 
 
+@unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class SharedBacklogTest(UnitBase):
     """算力池共享清单的推演与负载（#581 PR3）：还没认领的行全池只由一台积压推演机推一次，别的成员只推自己认领的；
     全池 par 按别处认领着的行的预计结束占着；所在主机失联的认领行冻结着照样算“还会跑”（依赖不报找不到）；按主机算的负载不算积压。"""
@@ -1129,7 +1136,7 @@ class SharedBacklogTest(UnitBase):
         UnitBase.setUp(self)
         self.o = self.hosts.worker("o")
         for w in (self.w, self.o):
-            Path(w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+            write_atomic(Path(w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
 
     shared = SharedClaimTest.shared
     tick = SharedClaimTest.tick
@@ -1218,7 +1225,7 @@ class SharedBacklogTest(UnitBase):
         q = self.shared(self.rows(), par=2)
         self.both()
         for w in (self.w, self.o):                                                   # 项目 pa 两台都暂停
-            Path(w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "pa"}]))
+            write_atomic(Path(w.p.overrides), json.dumps([{"kind": "pause", "target": "pa"}]))
         st, so = self.rounds(fc="t")
         for x in (st, so):
             self.assertFalse([n for n, j in self.plan_rows(x).items() if not j.get("run")], x["plan"])
@@ -1233,8 +1240,8 @@ class SharedBacklogTest(UnitBase):
         self.assertEqual((ln["root"], ln["queue"], ln.get("shared")), (q["root"], "jobs/q.txt", "a100"))
         self.assertFalse([n for n, j in self.plan_rows(st).items() if not j.get("run")], st["plan"])
         lf.write_text(lf.read_text().replace("par=3", "par=2"))
-        Path(self.o.p.overrides).write_text("[]")                                     # 只剩 t drain：t 不领（take 为假、不报 next），积压换到 o 推
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "drain"}]))
+        write_atomic(Path(self.o.p.overrides), "[]")                                     # 只剩 t drain：t 不领（take 为假、不报 next），积压换到 o 推
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "drain"}]))
         st, so = self.rounds(fc="t")
         self.assertEqual([(x["take"], x["next"]) for x in st["shared_lists"]], [(False, None)])
         self.assertTrue(so["shared_lists"][0]["take"])
@@ -1379,6 +1386,7 @@ class SharedBacklogTest(UnitBase):
         self.assertEqual([e for e in self.events() if "找不到" in (e.get("msg") or "")], [])
 
 
+@unittest.skipIf(sys.platform == "win32", "Windows 文件系统不允许共享目录名含冒号 pool:<id>")
 class SharedScaleTest(UnitBase):
     """共享模式的真实规模（#598）：4 台池主机 × 20 条共享清单 × 每条 8 行（百余行积压）、全池几千行用量历史、等满防饿死门槛的屏障。
     以前每台每轮按整份历史逐行扫（每个请求的资源估计、每个任务每种同卡并行数的时长、在跑任务的核数历史），加上屏障在推演每一步重推，
@@ -1394,11 +1402,11 @@ class SharedScaleTest(UnitBase):
         self.addCleanup(env.stop)
         self.ws = [self.w] + [self.hosts.worker("h%d" % i) for i in range(1, self.HOSTS)]
         for w in self.ws:
-            Path(w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+            write_atomic(Path(w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
         for i in range(self.BORROW):                    # 借来的主机（#671）：看板写的 claim 只领借用项目，guest 与约定归还的截止同真借用
             b = self.hosts.worker("b%d" % i)
-            Path(b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": ["p0", "p1"]}]}))
-            Path(b.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "p0,p1"},
+            write_atomic(Path(b.p.sched), json.dumps({"claim": [{"pool": "a100", "projects": ["p0", "p1"]}]}))
+            write_atomic(Path(b.p.overrides), json.dumps([{"kind": "guest", "target": "p0,p1"},
                                                        {"kind": "deadline", "at": self.hosts.now() + 2 * 86400, "target": "borrow"}]))
             self.ws.append(b)
         sd = self.hosts.home / "hosts" / "pool:a100" / "shared"
@@ -1707,6 +1715,7 @@ jobs = "jobs/q.txt"
         self.assertEqual(sum(len(v) for v in left.values()), 1, left)
         self.assertEqual(left["t"], [], left)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_move_during_launch_not_run_twice(self):
         # Codex 审查 #120：t 正在开跑 j1（核过登记、还没写 current）时，另一个会话把登记搬到 o、o 的 worker 接着 tick：
         # 没有锁时 o 看不到 current 就也放了 j1，两台同跑、t 再覆盖 current。现在 t 核归属到写 current 在登记归属的锁里，
@@ -1862,6 +1871,7 @@ jobs = "jobs/q.txt"
             p.kill()
             p.wait()
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_legacy_name_moved_back_tracked_once(self):
         # Codex 审查 #120：t 上不带目录哈希的旧名登记（11-06 前，如 s.json）在跑 j1 时搬到 o、又搬回 t（搬回来的用 qslug 命名）：
         # t 沿用手上那一项、改记到新名下，不按新名再接管一次（同一个任务盯两份，收尾时 .done 与 .failed 都有）
@@ -1946,7 +1956,7 @@ jobs = "jobs/q.txt"
         self.assertFalse(Path(self.q["state"], "j1.done").exists())
         self.assertEqual([e["name"] for e in self.events("worker") if "放行的" in e["msg"]], ["j1"])
         self.assertIn("删掉状态目录里的 current", self.why()[0])
-        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))
+        write_atomic(Path(self.w.p.returned), json.dumps({"hosts": ["o"]}))
         self.w.peer_t = 0
         self.w.tick(self.w.registry(), False)
         self.assertTrue(Path(self.q["state"], "j1.done").exists())
@@ -1956,7 +1966,7 @@ jobs = "jobs/q.txt"
     def test_leftover_current_from_returned_host_is_interrupt(self):
         # 看板说 o 已归还：它状态里列着的不算在跑，current 是容器没了留下的，照旧记中断、重跑
         self.o_runs(who="o")
-        Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))
+        write_atomic(Path(self.w.p.returned), json.dumps({"hosts": ["o"]}))
         self.w.peer_t = 0
         self.w.tick(self.w.registry(), True)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["j1"])
@@ -1969,7 +1979,7 @@ jobs = "jobs/q.txt"
             start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.hosts.now() - 300))
             Path(self.q["state"], "current").write_text(f"j1 {p.pid} {start} o")
             Path(self.q["state"], "j1.rc").write_text("0\n")
-            Path(self.w.p.returned).write_text(json.dumps({"hosts": ["o"]}))
+            write_atomic(Path(self.w.p.returned), json.dumps({"hosts": ["o"]}))
             self.w.peer_t = 0
             self.w.tick(self.w.registry(), True)
             self.assertTrue(Path(self.q["state"], "j1.done").exists())
@@ -1996,6 +2006,7 @@ jobs = "jobs/q.txt"
         self.assertEqual(self.m.read_current(self.q["state"])[0][3], "o")
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg/SIGKILL")
 class ParallelListTest(UnitBase):
     """清单声明并行数（#147）：`# labmon: par=N` 的清单在一台上最多同时跑 N 行，worker 每轮按清单顺序补到上限（窗口）；current 一行一个在跑的。"""
 

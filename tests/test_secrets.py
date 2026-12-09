@@ -36,9 +36,10 @@ class FileStoreTest(unittest.TestCase):
         self.assertIsNone(P.secret("platform", "demo-tag"))
         P.set_secret("platform", "demo-tag", "口令 1")
         f = self.dir / "platform" / "demo-tag"
-        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(f.parent.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(self.dir.stat().st_mode), 0o700)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(f.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(self.dir.stat().st_mode), 0o700)
         self.assertEqual(P.secret("platform", "demo-tag"), "口令 1")
         self.assertEqual(P.password("demo-tag"), "口令 1")
         P.del_secret("platform", "demo-tag")
@@ -59,7 +60,8 @@ class FileStoreTest(unittest.TestCase):
         cli = P.Client("http://scm.x")
         cli.token, cli.user_id = "a.eyJleHAiOiA5OTk5OTk5OTk5fQ.b", 7
         P.save_session(cli, "demo-tag", 1000)
-        self.assertEqual(stat.S_IMODE((self.dir / "platform-token" / "demo-tag").stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE((self.dir / "platform-token" / "demo-tag").stat().st_mode), 0o600)
         got = P.load_session("http://scm.x/", "demo-tag", now=2000)
         self.assertEqual((got[0].token, got[0].user_id, got[1]), (cli.token, 7, 1000))
         self.assertIsNone(P.load_session("http://other", "demo-tag", now=2000))

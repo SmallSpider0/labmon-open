@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -24,6 +25,7 @@ from labmon import projects as PJ
 from labmon import queuectl as QCTL
 from labmon import serve as SV
 from labmon import state as ST
+from labmon.state import write_atomic
 from labmon import users as U
 from labmon import workerctl as W
 from labmon.worker.core import Worker
@@ -128,8 +130,9 @@ class AgentConfigAndPermTest(unittest.TestCase):
         # 3. agent_tokens.json 仅存 SHA-256 哈希，0600 权限，绝不含明文
         tp = AG.token_path()
         self.assertTrue(tp.is_file())
-        mode = stat.S_IMODE(tp.stat().st_mode)
-        self.assertEqual(mode, 0o600)
+        if sys.platform != "win32":
+            mode = stat.S_IMODE(tp.stat().st_mode)
+            self.assertEqual(mode, 0o600)
         raw_txt = tp.read_text(encoding="utf-8")
         self.assertNotIn(pub_res["agent_token"], raw_txt)
         self.assertNotIn(priv_res["agent_token"], raw_txt)
@@ -147,12 +150,12 @@ class AgentConfigAndPermTest(unittest.TestCase):
         wm = fixtures.worker_module(wh)
         w = wm.Worker("pc1", str(wh), standalone=True)
         Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-        Path(w.p.sched).write_text(json.dumps({
+        write_atomic(Path(w.p.sched), json.dumps({
             "standalone": True,
             "cpu_quota": 4,
             "mem_quota_gb": 12.0,
             "vram_quota_gb": 8.0,
-        }), encoding="utf-8")
+        }))
         w.info = {
             "os": "linux", "nproc": 16,
             "mem": {"limit": 64.0, "used": 8.0, "anon": 4.0},
@@ -173,9 +176,9 @@ class AgentConfigAndPermTest(unittest.TestCase):
         self.assertAlmostEqual(sim2["cards"][0]["free"], 8.0 * 1024.0, places=1)
 
         # P2 回归：64 GiB 物理机配 mem_quota_gb=8.0 时，不应被整机 8 GiB margin 吃光导致 1 GiB 任务放不下
-        Path(w.p.sched).write_text(json.dumps({
+        write_atomic(Path(w.p.sched), json.dumps({
             "standalone": True, "cpu_quota": 4, "mem_quota_gb": 8.0, "vram_quota_gb": 8.0,
-        }), encoding="utf-8")
+        }))
         w.policy()
         snap_small = w.snapshot({"tags": {}})
         self.assertAlmostEqual(snap_small["room"] - snap_small["margin"], 7.0, places=1)
@@ -370,7 +373,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             "share": {"use": {"proj-a": 0.5}, "run": [], "weight": {"proj-a": 1}, "wait_cap_min": 30, "half_life_h": 24},
             "plan": {"lanes": []},
         }
-        (hdir / "status.json").write_text(json.dumps(st_doc, ensure_ascii=False), encoding="utf-8")
+        write_atomic(hdir / "status.json", json.dumps(st_doc, ensure_ascii=False))
         (hdir / "events.jsonl").write_text(json.dumps({"t": round(now), "kind": "start", "msg": "worker up"}) + "\n", encoding="utf-8")
         (hdir / "usage.jsonl").write_text(json.dumps({"t0": round(now - 60), "t1": round(now - 10), "name": "exp0", "project": "proj-a", "root": str(proj_root), "queue": "gpu.txt", "gpus": ["GPU-AG-0"], "rc": "0", "wait": 1.0}) + "\n", encoding="utf-8")
         (hdir / "worker.log").write_text("worker started\n", encoding="utf-8")
@@ -563,9 +566,9 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         # 在 worker 本地登记该队列，让 ag-node 上报同步并写入看板快照，然后启动 poll
         qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
         qdir.mkdir(parents=True, exist_ok=True)
-        (qdir / "proj-alice__queues_gpu.txt.json").write_text(json.dumps({
+        write_atomic(qdir / "proj-alice__queues_gpu.txt.json", json.dumps({
             "project": "proj-alice", "root": str(proj_root), "jobs": "queues/gpu.txt",
-        }), encoding="utf-8")
+        }))
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)
@@ -1857,6 +1860,20 @@ class AgentTlsServerNameTest(unittest.TestCase):
             srv_key = d / "srv.key"
             srv_csr = d / "srv.csr"
             srv_crt = d / "srv.crt"
+            ca_cnf = d / "ca.cnf"
+            ca_cnf.write_text(
+                "[req]\n"
+                "distinguished_name=dn\n"
+                "x509_extensions=v3_ca\n"
+                "prompt=no\n"
+                "[dn]\n"
+                "CN=labmon-test-ca\n"
+                "[v3_ca]\n"
+                "basicConstraints=critical,CA:TRUE\n"
+                "keyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\n",
+                encoding="utf-8",
+            )
             ext = d / "ext.cnf"
             ext.write_text(
                 "basicConstraints=CA:FALSE\n"
@@ -1867,12 +1884,22 @@ class AgentTlsServerNameTest(unittest.TestCase):
             )
             subprocess.run(
                 [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1", "-subj", "/CN=labmon-test-ca"],
+                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
+                 "-config", str(ca_cnf), "-extensions", "v3_ca"],
                 check=True, capture_output=True,
+            )
+            srv_cnf = d / "srv.cnf"
+            srv_cnf.write_text(
+                "[req]\n"
+                "distinguished_name=dn\n"
+                "prompt=no\n"
+                "[dn]\n"
+                "CN=192.0.2.10\n",
+                encoding="utf-8",
             )
             subprocess.run(
                 [openssl, "req", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=192.0.2.10"],
+                 "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
                 check=True, capture_output=True,
             )
             subprocess.run(
@@ -2736,7 +2763,7 @@ class AgentSyncPayloadAndGzipTest(unittest.TestCase):
             "gpus": [],
             "queues": [{"name": f"j{i}", "pad": "q" * 200} for i in range(100)],
         }
-        (hdir / "status.json").write_text(json.dumps(big_status), encoding="utf-8")
+        write_atomic(hdir / "status.json", json.dumps(big_status))
         ag._probe_spec = {"queues": []}
         ag._batch_bytes = LA.SYNC_MIN_BATCH_BYTES  # 已缩到最小 16 KiB
 
@@ -2944,7 +2971,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         """端到端：整份 status/probe 哈希不变跳过正文、刷新 probe_t、纯心跳写盘节流与上游消费等价。"""
         now = time.time()
         st1 = self._status_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st1), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st1))
         self.agent._probe_spec = {"host": "ag-inc", "queues": []}
 
         sent: list[dict] = []
@@ -3034,7 +3061,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
 
             # status.t 变化 1 秒 -> 必须重新全量发送 status（防止 STALE_S 假掉线）
             st2 = self._status_doc(now + 20.0)
-            (self.hdir / "status.json").write_text(json.dumps(st2), encoding="utf-8")
+            write_atomic(self.hdir / "status.json", json.dumps(st2))
             with mock.patch.object(self.agent, "_run_probe_spec", return_value=self._probe_doc(now + 20.0)):
                 ok3, c3 = self.agent.sync_once()
             self.assertEqual((ok3, c3), (True, 200))
@@ -3047,7 +3074,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         """端到端：清单级增量上报（单清单变更、新增与删除清单、仅顶层指标变动）及精确项目唤醒。"""
         now = time.time()
         st = self._status_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
         self.agent._probe_spec = {"host": "ag-inc", "queues": []}
 
         sent: list[dict] = []
@@ -3121,7 +3148,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         """端到端异常自愈：服务端重启、落盘缺失、哈希失配与清单基线缺失均要求下一轮全量补发且零漂移。"""
         now = time.time()
         st = self._status_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
         self.agent._probe_spec = {"host": "ag-inc", "queues": []}
         p_cur = self._probe_doc(now)
 
@@ -3256,7 +3283,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         lt = threading.Thread(target=leg.serve_forever, daemon=True)
         lt.start()
         try:
-            (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+            write_atomic(self.hdir / "status.json", json.dumps(st))
             ag_old = LA.LabmonAgent(
                 [f"http://127.0.0.1:{leg.server_address[1]}"], "ag-inc", self.agent_tok,
                 data_root=self.work_dir.as_posix(), worker_home=self.wh_dir.as_posix(), interval=5, poll_timeout=1,
@@ -3391,7 +3418,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         now = time.time()
         st = self._status_doc(now)
         pr = self._probe_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
 
         s1_calls: list[dict] = []
         s2_calls: list[dict] = []
@@ -3491,7 +3518,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         now = time.time()
         st = self._status_doc(now)
         pr = self._probe_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
 
         s1_calls: list[dict] = []
         s2_calls: list[dict] = []
@@ -3628,7 +3655,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         import copy
         now = time.time()
         st = self._status_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
         self.agent._probe_spec = {"host": "ag-inc", "queues": []}
         p1 = self._bulky_probe(now)
         p2 = copy.deepcopy(p1)
@@ -3693,7 +3720,7 @@ class AgentSyncIncrementalHashTest(unittest.TestCase):
         now = time.time()
         st = self._status_doc(now)
         pr = self._probe_doc(now)
-        (self.hdir / "status.json").write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(self.hdir / "status.json", json.dumps(st))
         a_calls: list[dict] = []
         b_calls: list[dict] = []
         hook = {"rotate": None}

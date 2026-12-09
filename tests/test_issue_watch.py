@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -362,6 +363,7 @@ class GhTest(unittest.TestCase):
             self.assertEqual([x["number"] for x in IW.gh_issues()], [3])
 
 
+@unittest.skipIf(sys.platform == "win32", "wait_hint.sh 为 POSIX shell hook")
 class WaitHintHookTest(unittest.TestCase):
     """SessionStart hook：启动、续接、压缩之后查本机等待在不在跑，只读进程表（#658）。pgrep 打桩，不看本机真进程。"""
     ROOT = _P.parent.parent
