@@ -2294,6 +2294,7 @@ class ContendedCspansTest(UnitBase):
         t_wait = time.time()
         while not (root / "state" / "short_c.rc").exists() and time.time() - t_wait < 10:
             time.sleep(0.05)
+        self.hosts.advance(2.0)
         rec = self.w.usage_rec(self.w.running[k], "0", None, False)
         self.assertTrue(rec["c_spans"], "竞争态放行的短任务未跨 tick 也必须记入非空 c_spans")
         self.assertGreater(rec["c_spans"][0][1], rec["c_spans"][0][0])

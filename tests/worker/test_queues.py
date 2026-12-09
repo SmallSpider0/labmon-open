@@ -1280,9 +1280,13 @@ class SharedBacklogTest(UnitBase):
         self.hosts.register("x", "sx", "pa")
         seen = []
         for newer in ("o", "t"):                                                     # 依次让 o、t 的状态更新（dep_where 选到哪台都一样）
-            st, so = self.rounds(fc="t")
-            if newer == "t":
-                with mock.patch.object(self.m.pure, "backlog_host", return_value="t"):
+            st, _ = self.rounds(fc="t")
+            self.hosts.advance(1)
+            with mock.patch.object(self.m.pure, "backlog_host", return_value="t"):
+                if newer == "o":
+                    self.o.peer_t, self.o.plan_key = 0, None
+                    self.tick(self.o)
+                else:
                     self.w.peer_t, self.w.plan_key = 0, None
                     st = self.tick(self.w)
             self.assertTrue(st["shared_lists"][0]["fc"])
