@@ -823,11 +823,12 @@ class BorrowTest(Base):
         self.assertEqual([h for h, _ in via_calls], ["29"])
         self.assertTrue(any("已掉线且平台核对显示作业不在运行" in m for m in msgs), msgs)
         self.assertIn(f"borrow_done:{SID}:{self.ep('borrow_returned')}", [w["key"] for w in wake])
-        # 归还后关机与续租均不再被借用挡住（只差登录）
+        # 归还后关机与续租均不再被借用挡住（已越过借用拦截，仅因测试清单未写 platform 停在平台配置检查）
         FO.logout()
         with self.assertRaises(PF.PlatformError) as cm:
             FO.start("off", F.conf(), ids=[SID])
-        self.assertIn("验证码", str(cm.exception))
+        self.assertIn("platform", str(cm.exception))
+        self.assertNotIn("借用", str(cm.exception))
 
     def test_finish_gone_unreachable_falls_back_to_peer_and_no_peer(self):
         """#171 评论 #1：finish(gone=True) 连不上目标机（255）时不抛错卡住，回退经共用 worker_home 的在用主机删 overrides.json；
