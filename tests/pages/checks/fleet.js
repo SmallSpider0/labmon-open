@@ -1947,14 +1947,31 @@ module.exports = function register(ctx) {
     const hScm = page(A, "#/hosts/scm");
     clean(hScm, "#889 组内多卡页");
     has(hScm, "1忙·2保活·1空", "组内 4 卡机应展示逐卡混合保活态而非折叠误报");
+    has(hScm, "给对方留每卡显存 8 GiB（0 号卡与对方在用卡预留，至多 2 卡共 16 GiB）", "组内多卡借用机卡片徽标悬停应透传 ngpus 展示多卡预留口径");
     const dScm = drw(A, "#/hosts/scm/srv/fleet-4mix");
     clean(dScm, "#889 组内 4 卡机抽屉");
     has(dScm, "1忙·2保活·1空", "组内 4 卡机抽屉应展示逐卡混合保活态");
     const dBrw = drw(A, "#/hosts/scm/srv/brw2-a");
     clean(dBrw, "#889 借用 2 卡机抽屉");
-    has(dBrw, "每卡显存 8 GiB（2 卡共留 16 GiB）", "借用多卡机抽屉应标清每卡预留与全卡合计");
+    has(dBrw, "每卡显存 8 GiB（0 号卡与对方在用卡预留，至多 2 卡共 16 GiB）", "借用多卡机抽屉应标清每卡预留与至多全卡合计");
     has(dBrw, "受阻卡", "借用机有 guest.stuck_gpus 时应展示受阻卡行");
     has(dBrw, "GPU 0", "受阻卡行应标出受阻卡号 GPU 0");
+    // 复审回归（PR #911 comment 4852507465）：borrowSay 中 x.reserve.peak.vram 是整机合计峰值，多卡必须标「全卡合计显存」而非「每卡显存」
+    const bSay4 = run(A, `borrowSay({
+      id: "srv-4g-peak", holder: "OWNER", using: "轻用",
+      sample: {gpus: [0, 1, 2, 3].map(i => ({i, name: "A100"}))},
+      reserve: {vram: 6, ram: 16, cpu: 4, peak: {vram: 24, ram: 12, cpu: 3}},
+    }, {away: false, until: ""})`);
+    has(bSay4, "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "多卡 borrowSay 预留项应按 keep_left 口径标清每卡与至多合计");
+    has(bSay4, "最多用到全卡合计显存 24 GiB", "多卡 borrowSay 历史峰值 x.reserve.peak.vram 必须标为全卡合计显存");
+    ok(!bSay4.includes("最多用到每卡显存") && !bSay4.includes("96 GiB"), "绝不可将整机合计历史峰值误标为每卡显存或乘以卡数：" + bSay4);
+    const bSay1 = run(A, `borrowSay({
+      id: "srv-1g-peak", holder: "OWNER", using: "轻用",
+      sample: {gpus: [{i: 0, name: "A100"}]},
+      reserve: {vram: 6, ram: 16, cpu: 4, peak: {vram: 8, ram: 12, cpu: 3}},
+    }, {away: false, until: ""})`);
+    has(bSay1, "最多用到显存 8 GiB", "单卡 borrowSay 历史峰值保持原样");
+    ok(!bSay1.includes("全卡合计显存"), "单卡 borrowSay 不应赘述全卡合计");
     // 6. 普通用户隐私脱敏隔离
     const U = accCtx(OVMGU, {...OWNER_ME, hosts: ["gpu4-a", "gpu1-b", "gpu1-c", "gpu8-d"], pools: ["pool:mix", "pool:maint"], pool_member: true}, "#/pool");
     const hPoolU = page(U, "#/pool");

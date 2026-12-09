@@ -2889,6 +2889,34 @@ worker_home = "/data/lab/labmon"
         self.assertNotIn("holds", mix_user["status"]["room"])
         self.assertEqual(PL._free_gpu_count(mix_blk["status"]), 1)
         self.assertEqual(PL._free_gpu_count(mix_user["status"]), 1, "脱敏视图剥离原始 holds 后经 hold_summary 必须与原始快照 _free_gpu_count 严格等价")
+        # 显式 hold=False 不被 _anon_job / _clean_own_job / admin _clean_host / collect 离线规范化覆写；
+        # 缺 hold 键的旧快照任务在所有视角统一按 worker.pure.is_hold 补齐布尔 hold 且绝不原地污染共享快照
+        self.assertFalse(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"], "hold": False})["hold"])
+        self.assertTrue(U._anon_job({"name": "hold_gpu", "gpus": ["GS-0"]})["hold"])
+        legacy_run_hold = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_legacy", "gpus": ["GS-0"], "use": {}}
+        legacy_run_false = {"kind": "queue", "project": "alice-proj", "name": "hold_gpu_real", "gpus": ["GS-1"], "hold": False, "use": {}}
+        legacy_ext_hold = {"kind": "external", "project": "bob-secret-proj", "name": "pause_slot", "gpus": ["GS-2"], "use": {}}
+        legacy_host = copy.deepcopy(slot_host)
+        legacy_host["status"]["running"] = [legacy_run_hold, legacy_run_false]
+        legacy_host["status"]["external"] = [legacy_ext_hold]
+        legacy_adm = U._clean_host(legacy_host, {"alice-proj"}, admin=True)
+        self.assertIs(legacy_adm["status"]["running"][0]["hold"], True)
+        self.assertIs(legacy_adm["status"]["running"][1]["hold"], False)
+        self.assertIs(legacy_adm["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "管理员视图补齐 hold 不得原地修改共享快照")
+        self.assertNotIn("hold", legacy_ext_hold, "管理员视图补齐 external.hold 不得原地修改共享快照")
+        legacy_own = U._clean_host(legacy_host, {"alice-proj"}, admin=False)
+        self.assertIs(legacy_own["status"]["running"][0]["hold"], True)
+        self.assertIs(legacy_own["status"]["running"][1]["hold"], False)
+        self.assertIs(legacy_own["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "普通用户本人任务视图补齐 hold 不得原地修改共享快照")
+        from labmon import collect as C
+        ov_legacy = {"hosts": [legacy_host]}
+        ov_norm = C._normalize_overview_waiting(ov_legacy)
+        self.assertIs(ov_norm["hosts"][0]["status"]["running"][0]["hold"], True)
+        self.assertIs(ov_norm["hosts"][0]["status"]["running"][1]["hold"], False)
+        self.assertIs(ov_norm["hosts"][0]["status"]["external"][0]["hold"], True)
+        self.assertNotIn("hold", legacy_run_hold, "离线渲染规范化补齐 hold 不得原地修改调用方数据")
 
 
 if __name__ == "__main__":

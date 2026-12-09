@@ -1810,6 +1810,19 @@ def _clean_with(items: list | None, own_names: set[str]) -> list:
     return out
 
 
+def job_is_hold(j: dict) -> bool:
+    """按唯一占位口径读取在跑/外部任务是否占位（users / pool / collect 共用）：
+    显式 hold 键严格保留（如 hold=False），仅缺键时回退 worker.pure.is_hold。"""
+    return bool(j["hold"]) if "hold" in j else is_hold(j.get("name"))
+
+
+def norm_job_hold(j: dict) -> dict:
+    """为在跑/外部任务补齐规范化布尔 hold 字段（无变更时原样返回，绝不原地修改共享快照）。"""
+    if "hold" in j and isinstance(j["hold"], bool):
+        return j
+    return {**j, "hold": job_is_hold(j)}
+
+
 def _anon_job(j: dict) -> dict:
     """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
     保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
@@ -1829,7 +1842,7 @@ def _anon_job(j: dict) -> dict:
         "gpus": gpus,
         "gpu_n": j.get("gpu_n") if j.get("gpu_n") is not None else len(gpus),
         "t0": j.get("t0"),
-        "hold": bool(j.get("hold") or is_hold(j.get("name"))),
+        "hold": job_is_hold(j),
         "excl": j.get("excl"),
         "use": clean_u,
         "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
@@ -1843,16 +1856,17 @@ def _anon_job(j: dict) -> dict:
 
 
 def _clean_own_job(j: dict, own_names: set[str]) -> dict:
-    """本人项目运行中任务保留全量字段，仅清洗 use.with_gpu / use.with_host 中的他人任务名。"""
-    u = j.get("use")
+    """本人项目运行中任务保留全量字段，补齐规范化布尔 hold 并清洗 use.with_gpu / use.with_host 中的他人任务名。"""
+    nj = norm_job_hold(j)
+    u = nj.get("use")
     if not isinstance(u, dict) or ("with_gpu" not in u and "with_host" not in u):
-        return j
+        return nj
     nu = dict(u)
     if "with_gpu" in u:
         nu["with_gpu"] = _clean_with(u.get("with_gpu"), own_names)
     if "with_host" in u:
         nu["with_host"] = _clean_with(u.get("with_host"), own_names)
-    return {**j, "use": nu}
+    return {**nj, "use": nu}
 
 
 def _clean_done_row(r: dict, own_names: set[str]) -> dict:
@@ -2514,9 +2528,9 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst.pop("other_load", None)
         all_run_names = {j["name"] for j in raw_run + raw_ext if j.get("name")}
         if isinstance(st.get("running"), list):
-            nst["running"] = list(raw_run)
+            nst["running"] = [norm_job_hold(j) for j in raw_run]
         if isinstance(st.get("external"), list):
-            nst["external"] = list(raw_ext)
+            nst["external"] = [norm_job_hold(j) for j in raw_ext]
         if isinstance(st.get("waiting"), list):
             sp_map = _shared_pool_map(st)
             nst["waiting"] = [_enrich_waiting_row(_with_shared_pool(w, sp_map)) for w in st["waiting"] if isinstance(w, dict)]

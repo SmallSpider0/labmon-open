@@ -515,12 +515,12 @@ def _free_gpu_count(st: dict) -> int:
                 held_idx.add(str(ci))
     busy: set[str] = set()
     for j in st.get("running") or []:
-        if isinstance(j, dict) and not j.get("hold") and not is_hold(j.get("name")):
+        if isinstance(j, dict) and not U.job_is_hold(j):
             if j.get("excl") == "host":
                 return 0
             busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
     for j in st.get("external") or []:
-        if isinstance(j, dict) and not j.get("hold") and not is_hold(j.get("name")):
+        if isinstance(j, dict) and not U.job_is_hold(j):
             busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
     for g in st.get("gpu_procs") or []:
         if not isinstance(g, dict) or g.get("uuid") is None:

@@ -2943,6 +2943,10 @@ worker_home = "/data/lab/labmon"
         h4_xh1 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh1", "gpus": ["h4-G0"], "excl": "host"}])
         h4_xh0 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh0", "gpus": [], "excl": "host"}])
         self.assertEqual((P._free_gpu_count(h4_xh1["status"]), P._free_gpu_count(h4_xh0["status"])), (0, 0))
+        # 显式 hold=False 不被任务名 is_hold 覆写（与 worker.pure.idle_gpu_cards 一致）
+        h4_hf = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": False}])
+        h4_ht = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": True}])
+        self.assertEqual((P._free_gpu_count(h4_hf["status"]), P._free_gpu_count(h4_ht["status"])), (3, 4))
 
     def test_collect_build_multigpu_job_fields(self):
         """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的

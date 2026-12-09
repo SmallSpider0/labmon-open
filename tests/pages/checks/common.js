@@ -984,10 +984,10 @@ module.exports = function register(ctx) {
     const k4 = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, false, 4)`);
     const k4s = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, true, 4)`);
     has(k1, "显存 6 GiB", "单卡 keepText 应保持向后兼容");
-    ok(!k1.includes("共留"), "单卡 keepText 不应赘述合计");
-    has(k4, "给对方留每卡显存 6 GiB（4 卡共留 24 GiB）", "多卡 keepText 应标清每卡预留与全卡合计");
+    ok(!k1.includes("至多") && !k1.includes("每卡"), "单卡 keepText 不应赘述每卡或至多合计");
+    has(k4, "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "多卡 keepText 应按 keep_left 口径标清每卡预留与至多全卡合计");
     has(k4, "整机内存 16 GiB", "多卡 keepText 应标清整机内存");
-    has(k4s, "每卡显存 6 GiB（4 卡共留 24 GiB）", "多卡 short keepText 应标清每卡与合计");
+    has(k4s, "每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "多卡 short keepText 应标清每卡预留与至多合计");
     // waitStateMeta：细化 nofit_reason
     ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "no_host"}).label`) === "无匹配规格");
     ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "drain"}).label`) === "匹配机维护");
@@ -1082,5 +1082,29 @@ module.exports = function register(ctx) {
       },
     })`);
     ok(fcXh === "空 0/4 张卡", "project.js freeCards 必须复用 hostGpuCards 口径返回 空 0/4 张卡，实得：" + fcXh);
+    // 复审回归（PR #911 comment 4852507458）：前端严禁复制后端 HOLD_RE 占位正则，hostGpuCards 只消费后端规范化布尔 hold
+    ok(!ovSrc.includes("(?:hold|pause)"), "common.js 不得复制后端 HOLD_RE 占位正则（唯一实现在 worker.pure.is_hold）");
+    const holdFalseRes = run(C, `hostGpuCards({
+      id: "hf-1g",
+      status: {
+        info: {gpus: [{i: 0, uuid: "HF-0", name: "NVIDIA A100", used: 8000, total: 40960, util: 50}]},
+        running: [{project: "proj-a", name: "hold_gpu", gpus: ["HF-0"], hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(holdFalseRes && holdFalseRes.summary.avail === 0 && holdFalseRes.cards[0].state === "run",
+      "任务名含 hold_gpu 但后端明确 hold:false 时不得当成占位忽略：" + JSON.stringify(holdFalseRes?.summary));
+    const holdTrueRes = run(C, `hostGpuCards({
+      id: "ht-1g",
+      status: {
+        info: {gpus: [{i: 0, uuid: "HT-0", name: "NVIDIA A100", used: 0, total: 40960, util: 0}]},
+        running: [{project: "proj-a", name: "hold_gpu", gpus: ["HT-0"], hold: true}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(holdTrueRes && holdTrueRes.summary.avail === 1 && holdTrueRes.cards[0].state === "free",
+      "后端规范化 hold:true 时才按占位任务忽略：" + JSON.stringify(holdTrueRes?.summary));
+    has(run(C, `borrowText({holder: "OWNER", keep: {vram: 6, ram: 16, cpu: 4}}, D.generated, 4)`),
+      "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "borrowText 多卡应同步标清每卡预留与至多全卡合计");
   });
 };

@@ -709,21 +709,21 @@ const keepText = (k, short, ngpus = 1) => {
       : `对方说好 ${tsNear(k.away)} 前不用：不给对方留余量，对方此刻占着的照算、空着的都能用；对方有了新的 GPU 进程、或内核杀了 labmon 之外的进程，就当对方回来了，恢复按预留借卡`)
     : k.hold !== false
     ? (multi
-      ? `${short ? "" : "给对方留"}每卡显存 ${k.vram} GiB（${ngpus} 卡共留 ${vTot ?? "?"} GiB）、整机内存 ${k.ram} GiB、CPU ${k.cpu} 核`
+      ? `${short ? "" : "给对方留"}每卡显存 ${k.vram} GiB（0 号卡与对方在用卡预留，至多 ${ngpus} 卡共 ${vTot ?? "?"} GiB）、整机内存 ${k.ram} GiB、CPU ${k.cpu} 核`
       : `${short ? "" : "给对方留"}显存 ${k.vram} GiB、内存 ${k.ram} GiB、CPU ${k.cpu} 核`)
     : (multi
       ? `借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡（每卡口径）、整机内存超过 ${k.ram} GiB、CPU 超过 ${k.cpu} 核就不放新任务`
       : `借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡、内存超过 ${k.ram} GiB、CPU 超过 ${k.cpu} 核就不放新任务`);
   return body + (k.bump > 1 ? `（被挤到后 ×${k.bump}）` : "");
 };
-// 借用现在怎样的一句话（看板的卡片、抽屉、主机页，项目页的顶栏与资源组都取它）。now：页面上的“现在”
-function borrowText(b, now) {
+// 借用现在怎样的一句话（看板的卡片、抽屉、主机页，项目页的顶栏与资源组都取它）。now：页面上的“现在”；ngpus：多卡时标清每卡预留与合计
+function borrowText(b, now, ngpus = 1) {
   const who = b.holder || "原使用人", cut = b.cutoff ? `${tsNear(b.cutoff)} 前跑得完的任务才放行（${b.why}），` : "没约定时间，";
   const fg = (b.back?.length ? `；${who} 用得比预留多（${b.back.slice(0, 2).join("；")}），这部分不再放新任务` : "")
     + (b.tight ? `；快撞上限（${b.tight}），正在跑的照常跑完，要停和 ${who} 商量后点「现在停」` : "");
   if (b.swap) return (b.cutoff && now >= b.cutoff ? `到了约定时间：不再放新任务，跑完后在组内页「换人」换回给 ${who}` : `换给自己借来的，${cut}到时换回给 ${who}`) + fg;
   if (b.returning) return `要还给 ${who}：不再放新任务，${b.overdue ? "过了约定时间，" : ""}正在跑的跑完就还，还完开保活` + fg;
-  return `借 ${who} 的，${cut}到点不停正在跑的，跑完自动还` + (b.for ? `；只给 ${b.for.join("、")} 用` : "") + (b.keep ? `；${keepText(b.keep)}` : "") + fg;
+  return `借 ${who} 的，${cut}到点不停正在跑的，跑完自动还` + (b.for ? `；只给 ${b.for.join("、")} 用` : "") + (b.keep ? `；${keepText(b.keep, false, ngpus)}` : "") + fg;
 }
 // 共有算力池 SVG 紧凑角标（仅用于项目页时间线左栏 SVG 行名；HTML 主机徽章统一走 hostTags）
 const POOL_BADGE_TEXT = "池", POOL_BADGE_W = 16;
@@ -774,7 +774,7 @@ function hostTagList(h, {max = 4, only = null, exclude = null} = {}) {
   return xs.slice(0, max);
 }
 // 借用标签文案、配色与悬停的唯一计算（#690 U3a / #723）：供 hostTags 常规态、平台卡详版（borrowDetail）与机主借出态（borrowSelf）共用
-function _borrowTagSpec(b, now, {borrowDetail = false, borrowSelf = false, borrowPrefix = "借用中"} = {}) {
+function _borrowTagSpec(b, now, {borrowDetail = false, borrowSelf = false, borrowPrefix = "借用中", ngpus = 1} = {}) {
   if (!b) return null;
   if (borrowSelf) {
     const by = b.by ? `借给 ${b.by}` : "已借出", til = b.until ? ` · 到 ${tsNear(b.until)}` : "";
@@ -793,10 +793,10 @@ function _borrowTagSpec(b, now, {borrowDetail = false, borrowSelf = false, borro
     return {
       text: `${borrowPrefix} · ${bt}${b.for ? " · " + b.for.join("、") : ""}`,
       cls: bad ? "b-bad" : "b-warn",
-      tip: borrowText(b, now),
+      tip: borrowText(b, now, ngpus),
     };
   }
-  return {cls: bad ? "b-bad" : "b-warn", tip: borrowText(b, now)};
+  return {cls: bad ? "b-bad" : "b-warn", tip: borrowText(b, now, ngpus)};
 }
 function hostTags(h, opts = {}) {
   const xs = hostTagList(h, opts);
@@ -810,7 +810,8 @@ function hostTags(h, opts = {}) {
         cls = "b-pool";
         if (h?.pool_label) tp = poolBadgeTip(h);
       } else if (c.tenancy === "borrowed" || h?.borrow) {
-        const bs = _borrowTagSpec(h?.borrow, now, opts);
+        const ng = (h?.status?.info?.gpus || h?.gpus || []).length || 1;
+        const bs = _borrowTagSpec(h?.borrow, now, {...opts, ngpus: opts.ngpus ?? ng});
         cls = bs ? bs.cls : "b-warn";
         if (bs?.text) txt = bs.text;
         if (bs?.tip) tp = bs.tip;
@@ -1116,7 +1117,7 @@ function expiryOf(h, now) {
     if (bCut != null && (lEnd == null || bCut <= lEnd)) {
       t = bCut; kind = "borrow"; kindLabel = h.borrow.swap ? "换回截止" : "归还截止"; pre = h.borrow.swap ? "换回" : "归还";
       act = h.borrow.swap ? "换回" : "归还";
-      extraTip = "\n" + borrowText(h.borrow, ref);
+      extraTip = "\n" + borrowText(h.borrow, ref, (h?.status?.info?.gpus || h?.gpus || []).length || 1);
     } else if (lEnd != null) {
       t = lEnd;
       const isExt = c.platform_ops === "remind";
@@ -2120,7 +2121,8 @@ function hostGpuCards(h, opts = {}) {
   const st = h?.status;
   const gs = st?.info?.gpus;
   if (!Array.isArray(gs)) return null;
-  const isHoldJob = j => !!(j?.hold || (j?.name && /(?:^|[_.\-\d])(?:hold|pause)(?:$|[_.\-\d])/i.test(j.name)));
+  // 占位任务判定唯一实现在后端 worker.pure.is_hold（docs/concepts.md #50），前端只消费规范化布尔 hold
+  const isHoldJob = j => !!(j && j.hold);
   const running = (st.running || []).filter(j => j && !isHoldJob(j));
   const external = (st.external || []).filter(j => j && !isHoldJob(j));
   const hostExclJob = running.find(j => j.excl === "host") || null;

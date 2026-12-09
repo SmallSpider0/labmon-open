@@ -3510,8 +3510,22 @@ def _normalize_waiting_rows(rows: list) -> list:
     return out
 
 
+def _normalize_run_rows(rows: list) -> list:
+    """按唯一实现 users.norm_job_hold 补齐离线快照中 running / external 的布尔 hold 字段，不原地修改输入。"""
+    out = None
+    for i, j in enumerate(rows):
+        if not isinstance(j, dict):
+            continue
+        nj = U.norm_job_hold(j)
+        if nj is not j:
+            if out is None:
+                out = list(rows)
+            out[i] = nj
+    return out if out is not None else rows
+
+
 def _normalize_overview_waiting(data: dict) -> dict:
-    """确保渲染给 overview.html 的数据（含离线旧快照导出）里所有 waiting / pool.queue.items 均已经唯一实现规范化。"""
+    """确保渲染给 overview.html 的数据（含离线旧快照导出）里所有 waiting / pool.queue.items 与 running / external 均已经唯一实现规范化。"""
     if not isinstance(data, dict):
         return data
     changed = False
@@ -3521,13 +3535,24 @@ def _normalize_overview_waiting(data: dict) -> dict:
         nhosts = None
         for i, h in enumerate(hosts):
             st = h.get("status") if isinstance(h, dict) else None
-            ws = st.get("waiting") if isinstance(st, dict) else None
+            if not isinstance(st, dict):
+                continue
+            nst = None
+            ws = st.get("waiting")
             if isinstance(ws, list):
                 nws = _normalize_waiting_rows(ws)
                 if nws is not ws:
-                    if nhosts is None:
-                        nhosts = list(hosts)
-                    nhosts[i] = {**h, "status": {**st, "waiting": nws}}
+                    nst = {**st, "waiting": nws}
+            for rk in ("running", "external"):
+                rs = st.get(rk)
+                if isinstance(rs, list):
+                    nrs = _normalize_run_rows(rs)
+                    if nrs is not rs:
+                        nst = {**(nst or st), rk: nrs}
+            if nst is not None:
+                if nhosts is None:
+                    nhosts = list(hosts)
+                nhosts[i] = {**h, "status": nst}
         if nhosts is not None:
             out = {**out, "hosts": nhosts}
             changed = True

@@ -295,7 +295,8 @@ function fleetCard(x) {
   const selfView = D.fleet?.scope === "self";
   if (x.mine) { tags.push(`<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`); }
   else if (borrowOf(x)) {
-    tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, borrowDetail: !selfView, borrowSelf: selfView}));
+    const ngpus = (D.hosts.find(e => e.id === x.id)?.status?.info?.gpus || gs).length || 1;
+    tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, ngpus, borrowDetail: !selfView, borrowSelf: selfView}));
   }
   else {
     const mb = manageBadge(x);
@@ -718,7 +719,7 @@ function hostDrawer(id) {
     ownerVal = `共有算力池 <a href="#/pool">${esc(h.pool_label || c.pool || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`;
   } else if (c.tenancy === "borrowed" || h.borrow) {
     const srvLink = !h.borrow?.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">借用详情</a>` : "";
-    ownerVal = `${esc(h.borrow ? borrowText(h.borrow, now) : "借用主机")}${srvLink}`;
+    ownerVal = `${esc(h.borrow ? borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1) : "借用主机")}${srvLink}`;
   } else if (isEph) {
     const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "个人";
     ownerVal = `${projHtml} <span class="sm mut">· 个人付费算力，不计入组内份额</span>`;
@@ -1141,7 +1142,7 @@ function borrowSay(x, B) {
   const aw = B.away && whenT(B.until);
   const ngpus = (x.sample?.gpus || D.hosts.find(e => e.id === x.id)?.status?.info?.gpus || []).length || 1;
   return aw ? `${esc(keepText({...x.reserve, away: aw}, false, ngpus))}。正在跑的照常跑完；真撞上容器内存上限时先杀我们的，被挤掉的重新排队。`
-    : `${esc(keepText({...x.reserve, hold: !!x.using}, false, ngpus))}：按 ${esc(x.holder)} 近 7 天空着或轻用时的用量推荐（这些时候最多用到${ngpus > 1 ? "每卡" : ""}显存 ${x.reserve.peak.vram} GiB、内存 ${x.reserve.peak.ram} GiB、CPU ${x.reserve.peak.cpu} 核）。
+    : `${esc(keepText({...x.reserve, hold: !!x.using}, false, ngpus))}：按 ${esc(x.holder)} 近 7 天空着或轻用时的用量推荐（这些时候最多用到${ngpus > 1 ? "全卡合计显存" : "显存"} ${x.reserve.peak.vram} GiB、内存 ${x.reserve.peak.ram} GiB、CPU ${x.reserve.peak.cpu} 核）。
       对方超出的部分不放新任务；正在跑的照常跑完，快撞上限时提醒你和这人商量；真撞上容器内存上限时先杀我们的，被挤掉的重新排队。`;
 }
 // 借卡弹窗里跟着约定时间与勾选就地变的（焦点还在控件上，render(false) 会被 selecting 跳过）：说明句、「说好不用」能不能勾
@@ -1197,7 +1198,7 @@ function borrowSec(x) {
   const dh = DH.host(x.id);
   const btns = !LIVE ? "" : `<div class="rn"><button type="button" class="btn" data-drw="${esc(dh)}">调度与任务详情</button><a class="btn" href="#/host/${encodeURIComponent(x.id)}">完整主机页</a>${borrowBtns(x)}</div>`;
   const downTip = x.state === "down" ? `<div class="rn-state bad">这台已掉线，ssh 连不上时无法直接归还或续租：若怀疑作业已被平台停掉，先在平台服务器页点「与平台核对」，确认作业不在运行后会自动按已停归还，之后即可续租。</div>` : "";
-  return dSec("借用", `<div class="rn-state${hb.back?.length || hb.overdue ? " bad" : ""}">${esc(borrowText(hb, D.generated))}</div>`
+  return dSec("借用", `<div class="rn-state${hb.back?.length || hb.overdue ? " bad" : ""}">${esc(borrowText(hb, D.generated, ngpus))}</div>`
     + downTip + (BMSG?.id === x.id ? `<div class="sm mut">${esc(BMSG.msg)}</div>` : "") + kvHtml(kv) + btns, helpTip("scm_borrow"));
 }
 // 按钮旁的小弹窗：点按钮在它下面弹出说明与「确认 / 取消」，同一时间只开一个（POP 记着是哪个）。点外面或按 Esc 等于取消（closePop）；
