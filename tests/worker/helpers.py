@@ -111,8 +111,9 @@ class UnitBase(unittest.TestCase):
 
     def req(self, **kw):
         """一次单元申请（缺省不用卡），与 tick 一样经 new_req 拼、prep 补全（est、held、stall、since、dur、charge）；kw 覆盖字段。"""
-        r = self.m.new_req("slot", kw.pop("key", "r"), kw.pop("project", "p"), kw.pop("name", "u"), id="1", pid=1, ngpu=kw.pop("ngpu", 0), t=time.time(), **kw)
-        return self.w.prep(r, time.time(), {})
+        now = self.hosts.now()
+        r = self.m.new_req("slot", kw.pop("key", "r"), kw.pop("project", "p"), kw.pop("name", "u"), id="1", pid=1, ngpu=kw.pop("ngpu", 0), t=now, **kw)
+        return self.w.prep(r, now, {})
 
     def place(self, r, gpus=None, apps=()):
         """真放行一个请求：按此刻的快照（gpus 为 query_gpus 形状的各卡空闲，不给用 info 里的；apps 是 GPU 进程）。"""

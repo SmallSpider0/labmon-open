@@ -2965,7 +2965,7 @@ class RegsTest(unittest.TestCase):
     def reg(self, host, name, **kw):
         q = self.home / host / "queues"
         q.mkdir(parents=True, exist_ok=True)
-        (q / f"{name}.json").write_text(kw.pop("raw", None) or json.dumps(kw))
+        write_atomic(q / f"{name}.json", kw.pop("raw", None) or json.dumps(kw))
 
     def test_active_status_returned_files_and_stale(self):
         st_q = {"root": "/r/p1", "jobs": "jobs/a.txt", "gpus": [0], "project": "p1", "stop": "boundary", "empty": True, "dur": {}}

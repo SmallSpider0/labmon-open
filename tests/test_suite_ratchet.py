@@ -51,6 +51,11 @@ BOARD_EXCLUDE_FILES: frozenset[str] = frozenset({
     "labmon/probe.py",
 })
 
+# 看板侧唯一取时刻接缝自身允许调用 time.time()（Part of #897 T2）
+BOARD_TIME_EXEMPT: frozenset[str] = frozenset({
+    "labmon/util.py",
+})
+
 SIZE_BASE_NAMES: frozenset[str] = frozenset({"SmallTest", "MediumTest", "LargeTest"})
 
 _TIME_PATCH_TARGET_RE = re.compile(r"(?:^|\.)(?:time|monotonic|sleep|perf_counter)(?:\.|$)")
@@ -531,7 +536,7 @@ def scan_suite_metrics(root: Path = ROOT) -> dict[str, Any]:
     labmon_dir = root / "labmon"
     for p in sorted(labmon_dir.glob("*.py")):
         rel = p.relative_to(root).as_posix()
-        if rel in BOARD_EXCLUDE_FILES:
+        if rel in BOARD_EXCLUDE_FILES or rel in BOARD_TIME_EXEMPT:
             continue
         src = p.read_text(encoding="utf-8")
         if "time" not in src:
@@ -618,6 +623,7 @@ def build_baseline_payload(metrics: dict[str, Any]) -> dict[str, Any]:
         "exempt": {
             "manual_env_state": sorted(MANUAL_ENV_EXEMPT),
             "board_time_time_excluded": sorted(BOARD_EXCLUDE_FILES),
+            "board_time_time_exempt": sorted(BOARD_TIME_EXEMPT),
         },
         "metrics": metrics,
     }

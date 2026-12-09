@@ -20,6 +20,7 @@ from . import deploy as DP
 from . import ephemeral as EP
 from . import projects as PJ
 from . import store as DB
+from . import util
 from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
 from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
@@ -48,7 +49,7 @@ OLD_WID_MAX = 32              # 同一会话里已被新普通 wait 接替的旧
 def _new_alerts(sf: Path, current: dict, t: float | None = None) -> list[str]:
     """与已报的告警比，返回新出现的 key 并记账（wait_state.json：reported 是此刻还在、报过的；last 是报过的各 key 最后一次在场的时刻）。
     条件消失的告警从 reported 去掉，REWAKE_S 内再出现（last 里还在）不再报、照样记成报过；过了 REWAKE_S 再出现才再报（#88）。EACH_TIME 的消失再出现照报。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     st = load_json(sf, {})
     last = {k: v for k, v in (st.get("last") or {}).items() if t - v < REWAKE_S}
     reported = set(st.get("reported", [])) & set(current)
@@ -71,7 +72,7 @@ def gone_since(out: Path, t: float | None = None) -> float | None:
     只认 wait_t：t 是记账的时刻，labmon check 列出页面改动时也会改（check_told），不是 wait 来过的证据。
     从没挂过 wait 的项目（没有这个文件）不算；只在看板服务里判（deploy.RUNNING 的 started：labmon collect 命令行没有），
     看板刚重启时从启动时刻起算，等会话的 wait 连回来。项目有没有活由调用方（collect._wait_gone）看。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     started = DP.RUNNING.get("started")
     last = load_json(state_file(out), {}).get("wait_t")
     if not started or not isinstance(last, (int, float)) or t - max(last, started) < WAIT_GONE_S:
@@ -88,7 +89,7 @@ def push_held(key: str, t: float | None = None) -> bool:
         last = float(key.split(":", 1)[1])
     except ValueError:
         return False
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     return t - max(last, DP.RUNNING.get("started") or 0) < WAIT_GONE_PUSH_S
 
 
@@ -141,7 +142,7 @@ def _claim(pid: str, sf: Path, sess: str | None, who: str | None, take: bool, mi
 
 def dup_refused(out: Path, t: float | None = None) -> dict | None:
     """别的会话想挂 wait 被拦下了（#142，_claim 记的 refused）：DUP_SHOW_S 内、holder 还在时返回 {a: 被拦的账号, t: 时刻}，否则 None。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     st = load_json(state_file(out), {})
     r, h = st.get("refused") or {}, st.get("holder") or {}
     if not r.get("t") or t - r["t"] >= DUP_SHOW_S or t - (h.get("t") or 0) >= WAIT_GONE_S:
@@ -164,7 +165,7 @@ def check_told(cfg: dict, sf: Path, overview: Path | None = None, *, remember: b
     seen = set(st.get("reported", []))
     new = {k: m for k, m in _wakes(cfg["id"], None, overview).items() if k.startswith("page:") and k not in seen}
     if new and remember:
-        t = time.time()
+        t = util.now()
         save_json(sf, {**st, "reported": sorted(seen | set(new)), "last": {**(st.get("last") or {}), **{k: t for k in new}}, "t": t})
     return ([gone] if gone else []) + list(new.values())
 
@@ -172,7 +173,7 @@ def check_told(cfg: dict, sf: Path, overview: Path | None = None, *, remember: b
 def collector_stale(cfg: dict, snap: dict | None, out: Path) -> str | None:
     """项目的采集停了的那句（快照超过 max(3×interval, stale_min) + 1 分钟没更新（config.stale_limit），或没有快照），没停为 None。
     wait 报本项目的 collector_stale、wait --job 报被等的别的项目的 collector_stale:<项目> 都经它。"""
-    age = time.time() - snap["generated"] if snap else None
+    age = util.now() - snap["generated"] if snap else None
     if age is not None and age <= stale_limit(cfg["interval"], cfg["alerts"]["stale_min"]):
         return None
     return (f"采集已停 {age / 60:.0f} 分钟：看板服务可能没在跑，告诉用户（看板那台机器上 labmon service status）"
@@ -426,7 +427,7 @@ def board_deps_snapshot(
         "lanes": [{"project": str, "host": str, "home": (kind, key), "jobs": [...], "deps": {...}, "par": int, "held": str|None}],
       }
     """
-    t = time.time() if t is None else float(t)
+    t = util.now() if t is None else float(t)
     snap = snap or {}
     prev_snap = prev_snap or {}
     prog = prog or {}
@@ -815,7 +816,7 @@ class JobWatch:
     内部状态经 state() 交给客户端、下一次请求经 restore() 带回（#162：服务端不记会话）。overview：测试换一份全局快照用。"""
 
     def __init__(self, cfg: dict, out: Path, names: list[str], overview: Path | None = None):
-        self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, time.time()
+        self.pid, self.out, self.ov, self.t0 = cfg["id"], out, overview, util.now()
         self.keys = list(dict.fromkeys(job_key(n, self.pid) for n in names))
         self.live, self.streak, self.final, self.voids0, self.void_keys, self.stale = set(), {}, {}, None, set(), {}
         self.live_g: dict = {}          # 最后一次见到它在跑或排队的那份快照的 generated
@@ -885,7 +886,7 @@ class JobWatch:
                 continue
             if rows is None and not any(j["id"] == k[1] for j in (snap or {}).get("jobs", [])):
                 needed_projs = {x[0] for x in self.keys if x not in self.final}
-                rows = DB.query_usage(projects=needed_projs, since_t=time.time() - USAGE_KEEP_S)
+                rows = DB.query_usage(projects=needed_projs, since_t=util.now() - USAGE_KEEP_S)
             seen_g = self.live_g.get(k, 0)
             st = cur[k] = job_state(snap, k[1], [(h, r) for h, r in rows or () if (r.get("p"), r.get("n")) == k and (r.get("t") or 0) > seen_g - LIVE_SLACK_S])
             gen = (snap or {}).get("generated") or 0
@@ -942,7 +943,7 @@ def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, ho
     项目没登记抛 projects.Refused(404)；挂着的满了抛 Busy；account（普通账号的名字，管理员不传）同时挂着的已满 ACCOUNT_SLOTS 个抛 AccountBusy。rid 见模块说明。"""
     if stop_ev is not None and stop_ev.is_set():
         raise Busy("看板服务正在重启，请稍后重试")
-    now = time.time()
+    now = util.now()
     with _RID_LOCK:
         for r in [r for r, (t, _) in _RIDS.items() if t < now - RID_KEEP_S]:
             del _RIDS[r]
@@ -968,7 +969,7 @@ def wait(pid: str, names: list[str] | None = None, watch: dict | None = None, ho
                     del _HELD[account]
     if rid:
         with _RID_LOCK:
-            _RIDS[rid] = (time.time(), r)
+            _RIDS[rid] = (util.now(), r)
     return r
 
 
@@ -983,14 +984,16 @@ def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: di
     sf = state_file(out)
     w = JobWatch(cfg, out, names, overview).restore(watch) if names else None
     plain_wid = None if names else wid
-    end, sig, last, nap, mine = time.time() + hold, None, 0.0, stop_ev if stop_ev is not None else threading.Event(), False
+    mono_end = time.monotonic() + hold
+    sig, last_mono, nap, mine = None, None, stop_ev if stop_ev is not None else threading.Event(), False
     while True:
         if stop_ev is not None and stop_ev.is_set():
             raise Busy("看板服务正在重启，请稍后重试")
-        now = time.time()
+        mono_now = time.monotonic()
         s = _sig(out, w)
-        if s != sig or now - last >= POLL_S or now >= end:
-            sig, last = s, now
+        if s != sig or last_mono is None or mono_now - last_mono >= POLL_S or mono_now >= mono_end:
+            sig, last_mono = s, mono_now
+            now = util.now()
             st = w.check() if w else {}
             with PJ._reg_locked():
                 PJ.require(pid)
@@ -1002,7 +1005,7 @@ def _wait(pid: str, names: list[str], watch: dict | None, hold: float, extra: di
             if w:
                 new = {k: m for k, m in new.items() if k not in w.void_keys}     # 等的任务的 void: 只在任务那段写
             done = bool(st) and all(x["final"] for x in st.values())
-            if new or done or now >= end:
+            if new or done or mono_now >= mono_end:
                 return {"new": new, "jobs": [{"name": w.name(k), **x} for k, x in st.items()] if w else [],
                         "watch": w.state() if w else None, "done": done}
-        nap.wait(min(1.0, max(0.0, end - now)))
+        nap.wait(min(1.0, max(0.0, mono_end - mono_now)))

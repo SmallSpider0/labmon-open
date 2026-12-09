@@ -11,6 +11,9 @@
       "labmon/labmon_ephemeral.py",
       "labmon/labmon_worker.py",
       "labmon/probe.py"
+    ],
+    "board_time_time_exempt": [
+      "labmon/util.py"
     ]
   },
   "metrics": {
@@ -45,25 +48,7 @@
       "tests/worker/test_sampling.py": 7,
       "tests/worker/test_scheduling.py": 3
     },
-    "cached_write_text": {
-      "tests/test_agent.py": 5,
-      "tests/test_cross_timezone.py": 1,
-      "tests/test_local_queue.py": 13,
-      "tests/test_member_onboard.py": 4,
-      "tests/test_personal_host_share.py": 1,
-      "tests/test_pool_flux.py": 1,
-      "tests/test_projects.py": 1,
-      "tests/test_returned.py": 4,
-      "tests/test_serve.py": 1,
-      "tests/test_shared_dep_stall.py": 7,
-      "tests/test_windows_worker.py": 1,
-      "tests/worker/test_admission.py": 3,
-      "tests/worker/test_backlog.py": 1,
-      "tests/worker/test_dead_dep_skip.py": 3,
-      "tests/worker/test_pool_single_hold.py": 1,
-      "tests/worker/test_queues.py": 2,
-      "tests/worker/test_scheduling.py": 2
-    },
+    "cached_write_text": {},
     "time_patch": {
       "tests/test_agent.py": 3,
       "tests/test_alert_keys.py": 17,
@@ -85,11 +70,7 @@
       "tests/test_serve.py": 3,
       "tests/test_service.py": 1,
       "tests/test_wait_job.py": 6,
-      "tests/test_windows_worker.py": 2,
-      "tests/worker/test_admission.py": 9,
-      "tests/worker/test_dead_dep_skip.py": 3,
-      "tests/worker/test_pool_single_hold.py": 1,
-      "tests/worker/test_sampling.py": 2
+      "tests/test_windows_worker.py": 2
     },
     "manual_env_state": {
       "tests/pages/preview.py": 2,
@@ -399,19 +380,19 @@
       "tests/test_serve.py::UiVersionHeader559Test.test_public_url_prefix_and_unauth_boundary": 71,
       "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_cycle_stall_rm_guidance_passes_real_op_queue_rm": 90,
-      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dead_dep_skip_healthy_running_or_active_wait_vs_all_dead_stall": 142,
+      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dead_dep_skip_healthy_running_or_active_wait_vs_all_dead_stall": 140,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_mixed_failed_and_cross_project_missing_skips_missing_retry": 97,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_push_ephemeral_failed_upstream_skips_queue_retry": 127,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_cmd_cross_lane_and_cross_project": 68,
-      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_expands_all_four_failed_upstreams_and_skips_done": 96,
+      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_expands_all_four_failed_upstreams_and_skips_done": 94,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_multi_jobs_and_same_queue_name_root_disambiguation": 73,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_returned_host_and_mixed_cap_double_fail": 110,
-      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_skips_superseded_failed_upstream_via_job_state_core": 138,
+      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_dep_stall_retry_skips_superseded_failed_upstream_via_job_state_core": 136,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_real_multi_host_mixed_failed_and_cycle_wake_dedup": 90,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_real_multi_host_shared_cycle_wake_dedup": 85,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_shared_lane_dep_stall_full_pipeline_and_rewake": 84,
       "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_shared_pool_deadline_held_healthy_job_not_stalled_or_jobwatch_blocked": 142,
-      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_shared_pool_intrinsic_cycle_skip_vs_window_deadlock": 108,
+      "tests/test_shared_dep_stall.py::SharedDepStallIntegrationTest.test_shared_pool_intrinsic_cycle_skip_vs_window_deadlock": 106,
       "tests/test_standalone_p2.py::DiskGateWorkDiskCleanTest.test_disk_gate_hysteresis_and_place_blocking_without_killing_running": 82,
       "tests/test_standalone_p2.py::DiskGateWorkDiskCleanTest.test_workdisk_no_symlink_escape_and_reclaimable_and_clean_local": 176,
       "tests/test_standalone_p2.py::ExternalHostDualEntrySecurityTest.test_external_test_ssh_cmd_shell_quote_and_api_hosts_editable_fields": 64,
@@ -449,8 +430,8 @@
       "tests/worker/test_admission.py::AdmissionUnitTest.test_fit_list_other_load_hint_and_prefer_less_crowded": 68,
       "tests/worker/test_admission.py::AdmissionUnitTest.test_suspend_measure_adopt_usage_and_run_end": 93,
       "tests/worker/test_admission.py::LiveRamShrinkTest.test_live_ram_shrink_and_seven_oom_guardrails": 107,
-      "tests/worker/test_admission.py::LiveRamShrinkTest.test_ram_est_reason_dedup_restart_and_ram_fit_cli": 114,
-      "tests/worker/test_admission.py::LiveRamShrinkTest.test_restart_detects_downtime_oom_and_container_reset": 87,
+      "tests/worker/test_admission.py::LiveRamShrinkTest.test_ram_est_reason_dedup_restart_and_ram_fit_cli": 112,
+      "tests/worker/test_admission.py::LiveRamShrinkTest.test_restart_detects_downtime_oom_and_container_reset": 81,
       "tests/worker/test_backlog.py::BacklogFairPerfTest.test_backlog_parallel_window_preserves_unlaunched_row_since": 64,
       "tests/worker/test_backlog.py::EtaP0HeteroAndFallbackTest.test_hetero_model_dur_16_state_truth_table_and_est_min_fallback_guard": 82,
       "tests/worker/test_backlog.py::Issue921BarrierAndEffFreeTest.test_sim_snapshot_eff_free_alignment_no_phantom_vram_and_ka_reclaim": 94,
@@ -459,9 +440,9 @@
       "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_cross_host_deps_board_preserves_deps_any_end_to_end": 102,
       "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_par_list_skips_multiwave_dead_deps_and_keeps_alerts_stable": 84,
       "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_real_collect_pipeline_intrinsic_cycle_with_unknown_eta_wait_not_blocked": 84,
-      "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_remote_missing_dep_chain_propagates_to_local_skip": 95,
+      "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_remote_missing_dep_chain_propagates_to_local_skip": 94,
       "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_rolling_upgrade_old_worker_unknown_edge_type_conservative": 88,
-      "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_shared_list_edit_after_to_afterany_stale_peer_does_not_override": 122,
+      "tests/worker/test_dead_dep_skip.py::DeadDepParallelWindowTest.test_shared_list_edit_after_to_afterany_stale_peer_does_not_override": 118,
       "tests/worker/test_dead_dep_skip.py::DeadDepScalePerfTest.test_real_requests_prep_dead_dep_chain_perf": 66,
       "tests/worker/test_forecast.py::LiveRamForecastAndMultiHostTest.test_plan_key_tracks_live_ram_shrink_and_multi_host_clock_skew": 110,
       "tests/worker/test_forecast.py::LiveRamForecastAndMultiHostTest.test_shared_room_and_backlog_sched_match_admit_ram_est_and_starve_hold": 122,
@@ -618,11 +599,8 @@
       "labmon/fleetview.py": 3,
       "labmon/hostcheck.py": 2,
       "labmon/lan.py": 2,
-      "labmon/lease.py": 3,
-      "labmon/maint.py": 4,
       "labmon/overview.py": 7,
       "labmon/platform.py": 2,
-      "labmon/pool.py": 2,
       "labmon/projects.py": 3,
       "labmon/projsync.py": 1,
       "labmon/push.py": 2,
@@ -633,7 +611,6 @@
       "labmon/service.py": 6,
       "labmon/store.py": 3,
       "labmon/users.py": 10,
-      "labmon/waits.py": 13,
       "labmon/workerctl.py": 1
     }
   }

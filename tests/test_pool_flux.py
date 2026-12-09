@@ -27,7 +27,7 @@ from labmon import lease as LS  # noqa: E402
 from labmon import overview as OV  # noqa: E402
 from labmon.worker.common import SHARED_CAP  # noqa: E402
 from labmon.config import load  # noqa: E402
-from labmon.state import load_json  # noqa: E402
+from labmon.state import load_json, write_atomic  # noqa: E402
 
 
 class PoolFluxTest(unittest.TestCase):
@@ -81,7 +81,7 @@ members = ["alice"]
         """这台 worker 的状态（别的主机与看板眼里的它）：queues 是它载入的整条登记；age 秒前写的。"""
         f = self.H.home / "hosts" / host / "status.json"
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(fake_status(t=time.time() - age, host=host, queues=queues, **kw)))
+        write_atomic(f, json.dumps(fake_status(t=time.time() - age, host=host, queues=queues, **kw)))
 
     def alive(self, host: str) -> None:
         """这台的 worker 进程在（worker.pid 指着一个命令行含 labmon_worker 的进程）：状态过期时工作台判「worker 慢」而不是不在。"""

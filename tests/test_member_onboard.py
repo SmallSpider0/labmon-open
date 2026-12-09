@@ -320,8 +320,8 @@ class MemberAutoOnboardTest(unittest.TestCase):
         fake_home = self.root / "shared_home"
         qdir = fake_home / "hosts" / "srv-alice" / "queues"
         qdir.mkdir(parents=True)
-        (qdir / "borrower.json").write_text(json.dumps({"root": "/tmp/b", "jobs": "jobs.txt", "project": "p-admin"}))
-        (qdir / "holder.json").write_text(json.dumps({"root": "/tmp/a", "jobs": "jobs.txt", "project": "p-alice"}))
+        write_atomic(qdir / "borrower.json", json.dumps({"root": "/tmp/b", "jobs": "jobs.txt", "project": "p-admin"}))
+        write_atomic(qdir / "holder.json", json.dumps({"root": "/tmp/a", "jobs": "jobs.txt", "project": "p-alice"}))
         write_atomic(fake_home / "hosts" / "srv-alice" / "sched.json", json.dumps({"weight": {"p-admin": 2}}))
         # 更新 hosts.toml 的 worker_home 指向 fake_home 以便本地执行清理命令
         hf = Path(os.environ["LABMON_HOSTS"])
@@ -553,8 +553,8 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
                 d = root / nm
                 d.mkdir()
                 (d / "jobs.txt").write_text("j1|echo ok\n")
-            (qdir / "borrower.json").write_text(json.dumps({"root": str(root / "b"), "jobs": "jobs.txt", "project": "p-admin"}))
-            (qdir / "holder.json").write_text(json.dumps({"root": str(root / "a"), "jobs": "jobs.txt", "project": "p-alice"}))
+            write_atomic(qdir / "borrower.json", json.dumps({"root": str(root / "b"), "jobs": "jobs.txt", "project": "p-admin"}))
+            write_atomic(qdir / "holder.json", json.dumps({"root": str(root / "a"), "jobs": "jobs.txt", "project": "p-alice"}))
 
             old_rp = os.environ.get("LABMON_RESTRICT_PROJECTS")
             os.environ["LABMON_RESTRICT_PROJECTS"] = "1"

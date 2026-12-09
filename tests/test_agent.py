@@ -456,7 +456,7 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
             # check_project_idle 经 project_worker_state 实时核验（此时无队列登记文件时应放行，有登记时阻断）
             qdir = hdir / "queues"
             qdir.mkdir(parents=True, exist_ok=True)
-            (qdir / "q1.json").write_text(json.dumps({"project": "proj-a", "root": str(proj_root), "jobs": "gpu.txt"}), encoding="utf-8")
+            write_atomic(qdir / "q1.json", json.dumps({"project": "proj-a", "root": str(proj_root), "jobs": "gpu.txt"}))
             with self.assertRaises(CF.ConfigError) as ctx:
                 O.check_project_idle("proj-a", {"regs": []}, {"hosts": [{"id": "ag-node", "transport": "agent", "worker_home": str(self.wh_dir)}]}, {}, snap)
             self.assertIn("队列登记", str(ctx.exception))
@@ -725,12 +725,12 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         # 两个队列都在 ag-node 上登记
         qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
         qdir.mkdir(parents=True, exist_ok=True)
-        (qdir / "proj-a__q1.json").write_text(json.dumps({
+        write_atomic(qdir / "proj-a__q1.json", json.dumps({
             "project": "proj-a", "root": str(proj_root), "jobs": "queues/q1.txt",
-        }), encoding="utf-8")
-        (qdir / "proj-a__q2.json").write_text(json.dumps({
+        }))
+        write_atomic(qdir / "proj-a__q2.json", json.dumps({
             "project": "proj-a", "root": str(proj_root), "jobs": "queues/q2.txt",
-        }), encoding="utf-8")
+        }))
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)
@@ -1092,12 +1092,12 @@ class AgentSecurityAndProtocolE2ETest(unittest.TestCase):
         PJ.put_config("proj-bob-log", 'id = "proj-bob-log"\ntitle = "B"\n', {}, None, owner="bob")
         qdir = self.wh_dir / "hosts" / "ag-node" / "queues"
         qdir.mkdir(parents=True, exist_ok=True)
-        (qdir / "proj-alice-log__alice.json").write_text(json.dumps({
+        write_atomic(qdir / "proj-alice-log__alice.json", json.dumps({
             "project": "proj-alice-log", "root": str(shared_root), "jobs": "queues/alice.txt",
-        }), encoding="utf-8")
-        (qdir / "proj-bob-log__bob.json").write_text(json.dumps({
+        }))
+        write_atomic(qdir / "proj-bob-log__bob.json", json.dumps({
             "project": "proj-bob-log", "root": str(shared_root), "jobs": "queues/bob.txt",
-        }), encoding="utf-8")
+        }))
         ok, _ = self.agent.sync_once()
         self.assertTrue(ok)
         O.collect([], use_ssh=False)

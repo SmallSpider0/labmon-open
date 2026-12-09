@@ -10,8 +10,7 @@
 """
 from __future__ import annotations
 
-import time
-
+from . import util
 from .config import ConfigError, fmt_dur, fmt_time
 from .records import log_events
 from .state import load_json, save_json, state_dir
@@ -25,14 +24,14 @@ def _file():
 
 def until(t: float | None = None) -> float | None:
     """计划维护到何时；不在维护（没开、已到期、文件坏了）为 None。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     u = (load_json(_file(), {}) or {}).get("until")
     return float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) and u > t else None
 
 
 def start(end: float, by: str, t: float | None = None) -> str:
     """开计划维护到 end（epoch 秒）；已在维护的改成新的到期。超过 MAX_S、已经过去的拒绝（ConfigError）。记一条记录。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     if end <= t:
         raise ConfigError("计划维护的到期时间已经过去")
     if end - t > MAX_S + 60:
@@ -46,7 +45,7 @@ def start(end: float, by: str, t: float | None = None) -> str:
 
 def stop(by: str, t: float | None = None) -> str:
     """提前结束计划维护（没在维护就什么都不做）。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     if until(t) is None:
         return "没在计划维护"
     save_json(_file(), {"until": None, "by": by, "t": round(t)})
@@ -56,4 +55,4 @@ def stop(by: str, t: float | None = None) -> str:
 
 def show(t: float | None = None) -> str:
     u = until(t)
-    return f"计划维护到 {fmt_time(u)}（还有 {fmt_dur(u - (time.time() if t is None else t))}）" if u else "没在计划维护"
+    return f"计划维护到 {fmt_time(u)}（还有 {fmt_dur(u - (util.now() if t is None else t))}）" if u else "没在计划维护"

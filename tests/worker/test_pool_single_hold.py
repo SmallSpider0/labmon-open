@@ -1117,9 +1117,9 @@ class PoolSingleHoldTest(unittest.TestCase):
             (rdir / "state").mkdir(exist_ok=True)
             reg_dir = Path(w2.p.queues)
             reg_dir.mkdir(parents=True, exist_ok=True)
-            (reg_dir / f"{name}.json").write_text(
+            write_atomic(
+                reg_dir / f"{name}.json",
                 json.dumps({"root": str(rdir), "jobs": "jobs/q.txt", "project": project, "gpus": None}),
-                encoding="utf-8",
             )
             return rdir
 
@@ -1340,8 +1340,8 @@ class PoolSingleHoldTest(unittest.TestCase):
         # 1b) 经 fit_list（传 known_lists）亦允许 s1 立刻在 h1 开车道
         import io
         from contextlib import redirect_stdout
-        buf = io.StringIO()
-        with mock.patch.object(self.m.time, "time", return_value=now), redirect_stdout(buf):
+        buf, _ = io.StringIO(), self.hosts.clock.set(now)
+        with redirect_stdout(buf):
             rc = self.m.fit_list(w1.p, str(r_b), "jobs/q.txt", "p_b", ["h1"])
         self.assertEqual(rc, 0)
         self.assertIn("合计可再开 1 条车道", buf.getvalue())
