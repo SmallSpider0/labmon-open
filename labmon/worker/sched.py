@@ -2678,14 +2678,14 @@ class SchedMixin:
         ks = self.ka_stuck()
         u2i = {u: g["i"] for u, g in info.items() if g.get("i") is not None}
         can_reclaim = bool(reclaim_ka and self.ka_reg)
-        stuck, ka_rec = {}, {}                # worker 停不了的保活（ka_stuck，#102）：推演当它一直占着；真放行时非 stuck 可控保活显存可回收（#889）
+        stuck, ka_rec = {}, {}                # worker 停不了的保活（ka_stuck，#102）：推演当它一直占着；可控保活真放行与推演可回收（#889/#921）
         for g in self.gp:
             if g.get("owner") != "keepalive":
                 continue
             ci = u2i.get(g.get("uuid"))
             if _K.ka_card_stuck(ks, ci):
                 stuck[g["uuid"]] = stuck.get(g["uuid"], 0.0) + g["mb"]
-            elif can_reclaim and self.ka_card_reclaimable(ci, ks):
+            elif self.ka_reg and self.ka_card_reclaimable(ci, ks):
                 ka_rec[g["uuid"]] = ka_rec.get(g["uuid"], 0.0) + g["mb"]
         unacct = self.other.get("unacct") or {}
         unacct_busy = {u for u, v in unacct.items() if v.get("busy")}
@@ -2694,17 +2694,28 @@ class SchedMixin:
         vq_mb = float(vq_gb) * 1024.0 if (vq_gb is not None and vq_gb > 0) else None
         cards = []
         for i, u, f in gpus:
-            back, tot = seen.get(u, 0.0) + ka_rec.get(u, 0.0), (info.get(u) or {}).get("total") or 0.0
-            if tot:                           # 加回的不超过此刻卡上真有的（总显存 − 空闲 − labmon 之外的）：sample 之后、查空闲之前退出的进程，空闲里已含它的显存，不再加一遍（#582）
-                back = min(back, max(0.0, tot - f - self.other["vram"].get(u, 0.0)))
-            eff_free = f - self.keep_left(i, u) + back
-            if vq_mb is not None:
-                eff_free = min(eff_free, vq_mb)
-            cards.append({"i": i, "uuid": u, "total": (info.get(u) or {}).get("total") or 0.0, "keep": self.keep_left(i, u),
-                          "other": self.other["vram"].get(u, 0.0) + stuck.get(u, 0.0), "free": eff_free,
+            ginfo = info.get(u) or {}
+            tot, ov, kl = ginfo.get("total") or 0.0, self.other["vram"].get(u, 0.0), self.keep_left(i, u)
+            kr = ka_rec.get(u, 0.0)
+            sf = ginfo.get("free")
+            df = max(0.0, f - sf) if sf is not None else 0.0
+            drv_res = max(0.0, tot - float(ginfo["used"]) - sf) if (tot and ginfo.get("used") is not None and sf is not None) else 0.0
+            cap_back = max(0.0, tot - f - ov - drv_res) if tot else None
+            kr_eff = max(0.0, kr - df)
+            def _eff(b):
+                if cap_back is not None:
+                    b = min(b, cap_back)
+                ef = f - kl + b
+                return min(ef, vq_mb) if vq_mb is not None else ef
+            eff_free = _eff(seen.get(u, 0.0) + (kr_eff if can_reclaim else 0.0))
+            sim_f = _eff(seen.get(u, 0.0) + kr_eff) if (not can_reclaim and kr_eff > 0.0) else None
+            cards.append({"i": i, "uuid": u, "total": tot, "keep": kl,
+                          "other": ov + stuck.get(u, 0.0), "free": eff_free,
+                          **({"sim_free": sim_f} if sim_f is not None else {}),
+                          **({"drv_res": drv_res} if drv_res > 0.0 else {}),
                           "vram_cap": vq_mb,
                           "ka": bool(self.other["ka"].get(u)),
-                          "backend": (info.get(u) or {}).get("backend"),
+                          "backend": ginfo.get("backend"),
                           "unacct_mb": (unacct.get(u) or {}).get("deduct") or 0.0,
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})

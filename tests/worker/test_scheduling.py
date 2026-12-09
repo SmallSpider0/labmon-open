@@ -1326,7 +1326,7 @@ class GpuCpuReserveTest(unittest.TestCase):
 
         # 2) 待跑 GPU 显存不够（卡已满）或外部占卡（unacct）放不下新 GPU 任务时，动态预留为 0，纯 CPU 照常放行
         S_vram_full = self.snap(
-            [self.card(0, free=4000.0, total=46068.0)],
+            [self.card(0, free=45000.0, total=46068.0)],
             [self.ran("g1", ["GPU-a"], cpu=2.0, ngpu=1, project="pg", t1=self.now + 3600),
              self.ran("c1", [], cpu=7.0, ngpu=0, project="pc", t1=self.now + 3600)],
             cpu_cap=17,
