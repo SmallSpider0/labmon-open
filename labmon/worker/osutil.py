@@ -423,13 +423,14 @@ def unlock_file(token):
 
 
 @contextlib.contextmanager
-def file_lock(path, *, shared=False, nonblocking=False, mode="a"):
+def file_lock(path, *, shared=False, nonblocking=False, mode="ab"):
     """按路径打开锁文件并加/解跨平台文件锁的唯一上下文管理器（复用 lock_file / unlock_file）：
-    自动创建父目录，缺省以 'a' 打开避免 Windows 截断并发写冲突，离开时先 unlock_file 再关闭句柄。"""
+    自动创建父目录，缺省以二进制 'ab' 打开避免 Windows 截断并发写冲突与文本编码依赖，离开时先 unlock_file 再关闭句柄。"""
     parent = os.path.dirname(os.fspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, mode) as fh:
+    fh = open(path, "rb") if mode == "rb" else open(path, "ab")
+    with fh:
         tok = lock_file(fh, shared=shared, nonblocking=nonblocking)
         try:
             yield fh

@@ -1595,9 +1595,11 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
         k32.access_denied_pids = {4}
         k32.exit_codes = {5555: 0}
 
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: fd)
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_STATE": td}, clear=False), \
                 mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(OS, "_msvcrt", fake_msvcrt), \
                 mock.patch.object(os, "kill", side_effect=self._forbid_kill):
             try:
                 self.assertTrue(FO._alive(4242))
