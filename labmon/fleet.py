@@ -766,17 +766,21 @@ def analyze(smp: dict, cfg: dict) -> dict:
             w["ours"] = g["running"] and w["kind"] == "keepalive" and w["pid"] in live_pgs
         if g["running"] and g.get("identity") and all(w.get("ours") for w in work) and zero_cards:
             g["zero_cards"] = zero_cards
-    # 多卡逐卡空闲与局部冲突判定（仅当 >= 2 张卡且所有 GPU/进程均带 UUID 时启用，单卡及缺失 UUID 维持整机口径，#889）
-    card_idle, card_yield = None, None
+    # 多卡逐卡空闲、局部冲突与非本看板负载判定（仅当 >= 2 张卡且所有 GPU/进程均带 UUID 时启用，单卡及缺失 UUID 维持整机口径，#889）
+    card_idle, card_yield, card_non_ours = None, None, None
     if len(gs) > 1 and not missing_uuid and all(card.get("uuid") for card in gs):
-        card_idle, card_yield = [], []
+        card_idle, card_yield, card_non_ours = [], [], []
         for card in gs:
             uu, ci = card["uuid"], card["i"]
             on_card = [w for w in work if uu in w_uu_map.get(id(w), ())]
             if not on_card:
                 card_idle.append(ci)
-            elif any(w.get("ours") for w in on_card) and any(not w.get("ours") for w in on_card):
-                card_yield.append(ci)
+            else:
+                has_non_ours = any(not w.get("ours") for w in on_card)
+                if has_non_ours:
+                    card_non_ours.append(ci)
+                if any(w.get("ours") for w in on_card) and has_non_ours:
+                    card_yield.append(ci)
     manual_guard = None
     if not (g or {}).get("running") and zero_cards and work and all(w["kind"] == "keepalive" for w in work):
         p1 = smp.get("p1")
@@ -823,6 +827,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
             "started": smp["started"], "root": smp["root"], "vscode": vscode, "terms": terms, "guard": g, "manual_guard": manual_guard, "ka_group": ka_group, "mem_ka": ka_mem if m else None,
             **({"card_idle": card_idle} if card_idle is not None else {}),
             **({"card_yield": card_yield} if card_yield else {}),
+            **({"card_non_ours": card_non_ours} if card_non_ours else {}),
             "scan": smp.get("scan")}
 
 
@@ -1067,6 +1072,11 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["idle_since"] = (st.get("idle_since") if keep else None) or round(t) if a["state"] == "idle" else None
         if a.get("card_idle") is not None:
             old_ic = (st.get("idle_cards") or {}) if fresh_gap else {}
+            non_ours = set(a.get("card_non_ours") or ())
+            # 若任一原先空闲的卡刚出现真实非本看板保活的新进程（基于 analyze 逐卡 on_card 精确判定），
+            # 重置其余闲卡计时，防止多卡模型并行加载期撞上旧阈值被立即起保活，且看板自开保活绝不误清零其余闲卡计时（#889）
+            if old_ic and any(str(k).isdigit() and int(k) in non_ours for k in old_ic):
+                old_ic = {}
             ic = {str(ci): old_ic.get(str(ci)) or round(t) for ci in a["card_idle"]}
             if ic:
                 st["idle_cards"] = ic

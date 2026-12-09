@@ -22,7 +22,7 @@ from . import users as U
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
-from .worker.pure import DEAD_DEPS, DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, wait_state, waiting_gpu_n
+from .worker.pure import DEAD_DEPS, DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 最多保留的排队明细行数（兜底防止万行积压撑爆 HTTP 载荷，超限时附 items_total 与 items_truncated，#859）
@@ -757,26 +757,12 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         p, pk, n = dk
         seen_shared.add(dk)
 
-        def _cand_tier(cw: dict) -> int:
-            """多消费者合并优先级分档：仍可参与认领的节点严格优先于单机 drain/paused/miss/dep 阻塞节点。"""
-            if cw.get("held") or cw.get("miss"):
-                return 3
-            dep = cw.get("dep")
-            if dep in DEAD_DEPS:
-                return 3
-            if dep == "wait":
-                return 2
-            pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
-            if pos is not None and wait_state(cw) != "nofit":
-                return 0
-            return 1
-
         def _cand_key(pair: tuple[str, dict]):
             ch, cw = pair
             pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
             st_t = _num_or_none(cw.get("start"))
             return (
-                _cand_tier(cw),
+                shared_wait_tier(cw),
                 0 if cw.get("code") != "pool_hold_other" else 1,
                 0 if pos and pos.get("barrier") else 1,
                 0 if ch in pool_host_set else 1,
@@ -789,7 +775,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         cands.sort(key=_cand_key)
         rep_h, rep = cands[0]
         pinfo = plan_shared.get(dk) or {}
-        active_cands = [pair for pair in cands if _cand_tier(pair[1]) <= 1] or cands
+        active_cands = [pair for pair in cands if shared_wait_tier(pair[1]) <= 1] or cands
         sinces = [v for _, cw in active_cands if (v := _num_or_none(cw.get("since"))) is not None]
         since_v = min(sinces) if sinces else None
         starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]

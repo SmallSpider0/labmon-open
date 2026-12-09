@@ -529,8 +529,9 @@ def fit_list(p, root, jobs, project, hosts):
     left = list(todo)
     while left:
         n, c, _ = left[0]
+        ng_need = _Q.job_of(n, c)["ngpu"]
         done = False
-        for fh in sorted(fhs, key=lambda f: (len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0, fhs.index(f))):
+        for fh in sorted(fhs, key=lambda f: (_P.card_fit_rank(len(f.cards), ng_need), len(f.lanes), f.other["running"] + f.other["queued"], f.other["until"] or 0.0, fhs.index(f))):
             r, e, x = fh.req(q, n, c, None)
             say, why = fh.open(r, e, x, now)
             if say:

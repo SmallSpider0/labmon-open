@@ -32,7 +32,7 @@ def slot_main(argv):
     ap.add_argument("--vram", type=float, default=0.0, help="每张卡的显存 GiB")
     ap.add_argument("--gpus", type=int, default=1)
     ap.add_argument("--tag")
-    ap.add_argument("--exclusive", choices=["gpu", "host"])
+    ap.add_argument("--exclusive", choices=["gpu", "host", "none"])
     ap.add_argument("--cpus", type=float, help="要几个核（CPU 记账优先按它，没写按同类历史、再没有按 1 核；放行后导出成 LABMON_CPUS）")
     ap.add_argument("--io", choices=["heavy", "light"], help="读写重不重（只记录，准入不看）")
     ap.add_argument("--est-min", type=float, help="估时（分钟）：没有历史时续租截止、约定归还前按它判断跑不跑得完")
@@ -66,7 +66,8 @@ def slot_main(argv):
         if ok:
             ok = json.loads(ok)
             _M.accel_env(os.environ, ok.get("gpus", []), accel=ok.get("accel"))
-            _M.cpu_env(os.environ, ok.get("cpus") or max(1, _M.job_cpus(_C.CPU_DEFAULT if a.cpus is None else a.cpus)))   # 旧 worker 的 .ok 不带 cpus：按 --cpus 或缺省
+            _M.cpu_env(os.environ, ok.get("cpus") or max(1, _M.job_cpus(_C.CPU_DEFAULT if a.cpus is None else a.cpus)),
+                       ngpu=ok.get("ngpu", len(ok.get("gpus", []))), master_port=ok.get("master_port"))   # 旧 worker 的 .ok 不带 cpus/ngpu/master_port 时向后兼容
             if ok.get("adj"):                     # 借来的主机：撞容器内存上限时内核先杀我们的
                 try:
                     with open("/proc/self/oom_score_adj", "w") as f:
@@ -292,6 +293,9 @@ def format_status(st, up=False, pid=None, projects=None, now=None, wd=None, wsl_
         lines.append("  警告：" + wsl_warn)
     for ln in _M.unacct_lines(st):
         lines.append("  " + ln)
+    shm_w = _P.shm_small_warn((st.get("info") or {}).get("rootfs"), running=st.get("running"))
+    if shm_w:
+        lines.append("  警告：" + shm_w)
     for o in st.get("overrides") or []:
         if not scoped:
             lines.append("  临时指令 " + _C.ovr_text(o))

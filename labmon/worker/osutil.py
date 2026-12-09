@@ -522,18 +522,134 @@ def is_pid_alive(pid, *, treat_zombie_dead=False):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def is_pgrp_alive(pid, job=None, procs=None):
-    """检查任务进程组/Job 进程树是否仍有存活成员（跨平台唯一实现）。"""
+def _posix_scan_lite(proc_root=None, *, allow_none=False):
+    """轻量读取 POSIX /proc/<pid>/stat 返回 {pid: {"ppid", "pgid", "sid"}}（复用 is_dead_proc_stat 跳过僵尸 Z/X，零外部命令，#889）。
+    allow_none=True 时若目录读取失败返回 None，便于调用方区分“/proc 不可读”与“正常扫描后无匹配活进程”。"""
+    proc_root = proc_root or os.environ.get("LABMON_PROC", "/proc")
+    out = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return None if allow_none else out
+    for name in names:
+        if not name.isdigit():
+            continue
+        p = int(name)
+        try:
+            with open(os.path.join(proc_root, name, "stat"), encoding="utf-8", errors="replace") as f:
+                s = f.read()
+        except OSError:
+            continue
+        r = s.rfind(")")
+        if r < 0:
+            continue
+        flds = s[r + 2:].split()
+        if len(flds) < 4 or is_dead_proc_stat(flds[0]):
+            continue
+        try:
+            out[p] = {"ppid": int(flds[1]), "pgid": int(flds[2]), "sid": int(flds[3])}
+        except ValueError:
+            continue
+    return out
+
+
+def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
+    """收集 POSIX 任务仍存活的全部进程树/同 pgid/同 sid 成员（严格排除 worker 自身子树与保活进程组，兼容 PID 1/subreaper 托管孤儿与已退 slot 组长，#889）。"""
+    pmap = procs if procs else _posix_scan_lite()
+    if not pmap:
+        return []
+    wpid = os.getpid()
+    wp = pmap.get(wpid) or {}
+    w_pgid = wp.get("pgid") if wp.get("pgid") is not None else (os.getpgrp() if hasattr(os, "getpgrp") else None)
+    w_sid = wp.get("sid") if wp.get("sid") is not None else (os.getsid(0) if hasattr(os, "getsid") else None)
+    skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+    skip_pids = {wpid} | {p for p, info in pmap.items() if info.get("pgid") in skip_pg}
+    # 一次遍历收集目标独立 pgid/sid 成员（含被内核 reparent 到 wpid/subreaper 的残留孤儿），绝不被 worker_excl 吞掉
+    pg_members, sid_members = [], []
+    want_pg = pid != w_pgid and pid not in skip_pg
+    want_sid = not is_slot and pid != w_sid
+    if want_pg or want_sid:
+        for p, info in pmap.items():
+            if p == wpid or info.get("pgid") in skip_pg:
+                continue
+            if want_pg and info.get("pgid") == pid:
+                pg_members.append(p)
+            if want_sid and info.get("sid") == pid:
+                sid_members.append(p)
+    target_own = {pid} | set(pg_members) | set(sid_members)
+    worker_excl = set(_P.proc_tree(pmap, [wpid], exclude=target_own)) if wpid in pmap else {wpid}
+    skip_pids |= (worker_excl - target_own)
+    roots = [pid] if pid in pmap else []
+    pgids = []
+    if is_slot:
+        info = pmap.get(pid)
+        if want_pg and ((info and info.get("pgid") == pid) or (info is None and pg_members)):
+            pgids.append(pid)
+    else:
+        if want_pg:
+            pgids.append(pid)
+        roots.extend(p for p in sid_members if p not in skip_pids)
+    if not roots and not pgids:
+        return []
+    members = _P.proc_tree(pmap, roots, pgids=pgids, exclude=skip_pids)
+    return [p for p in members if p > 1 and p != wpid and p not in skip_pids and (pmap.get(p) or {}).get("pgid") not in skip_pg]
+
+
+def _posix_pgid_has_live(pgid, skip_pg=()):
+    """核验真实操作系统进程组 pgid 中是否仍存在非僵尸存活成员（复用 _posix_scan_lite 扫描真实 /proc，无 /proc 回退 ps -g，#889）。"""
+    wpid = os.getpid()
+    if os.path.isdir("/proc"):
+        pmap = _posix_scan_lite("/proc", allow_none=True)
+        if pmap is None:
+            return not is_pid_zombie(pgid)
+        return any(
+            p > 1 and p != wpid and info.get("pgid") == pgid and info.get("pgid") not in skip_pg
+            for p, info in pmap.items()
+        )
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "pid=,stat=", "-g", str(pgid)],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].isdigit():
+                    p = int(parts[0])
+                    if p > 1 and p != wpid and not is_dead_proc_stat(parts[1]):
+                        return True
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return not is_pid_zombie(pgid)
+
+
+def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
+    """检查任务进程组/同 sid/PPID 进程树/Job 进程树是否仍有存活（非僵尸）成员（跨平台唯一实现，#889）。"""
     if not isinstance(pid, int) or pid <= 1:
         return False
     if not is_windows():
-        try:
-            os.killpg(pid, 0)
+        skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+        w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+        live_map = _posix_scan_lite()
+        pmap = live_map or procs
+        if pmap:
+            members = _posix_job_members(pid, is_slot=is_slot, procs=pmap, skip_pgids=skip_pg)
+            if any(is_pid_alive(p, treat_zombie_dead=True) for p in members):
+                return True
+            if live_map:
+                return False
+        if is_pid_alive(pid, treat_zombie_dead=True):
             return True
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        if not is_slot and pid != w_pgid and pid not in skip_pg:
+            try:
+                os.killpg(pid, 0)
+            except PermissionError:
+                return _posix_pgid_has_live(pid, skip_pg)
+            except OSError:
+                return False
+            return _posix_pgid_has_live(pid, skip_pg)
+        return False
     if job is not None and getattr(job, "handle", None):
         ps = job.pids()
         if ps is not None:
@@ -650,9 +766,10 @@ def _win_force_kill_tree(pid, *, job=None, procs=None):
         raise OSError("TerminateProcess 终止 PID %d 失败" % pid)
 
 
-def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
-    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现）：
-    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL)，单元任务发 os.kill；
+def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, skip_pgids=()):
+    """向任务进程（或进程树）发优雅停或强杀信号（跨平台唯一实现，#889）：
+    - POSIX：清单任务发 os.killpg(SIGTERM/SIGKILL) 并按同 sid / PPID 树补杀脱离 pgid 的孤儿后代；
+      单元任务同时清理主 PID 与其 PPID/独立进程组后代；严格排除 worker 自身子树与 skip_pgids（保活进程组）；
     - Windows：
       * force=False：先尝试经 AttachConsole/GenerateConsoleCtrlEvent 或 os.kill 发 CTRL_BREAK_EVENT；
         若目标无控制台或后台 worker 无法附加控制台导致发送失败，自动兜底经 WinJob.terminate(1) / 进程树 TerminateProcess
@@ -662,12 +779,42 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None):
         raise ValueError("非法的目标 PID：%r" % (pid,))
     if not is_windows():
         sig = signal.SIGKILL if force else signal.SIGTERM
+        skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
+        if pid in skip_pg:
+            raise ValueError("拒绝向受保护进程组（PGID %d）发信号" % pid)
+        pmap = _posix_scan_lite() or procs
+        members = _posix_job_members(pid, is_slot=is_slot, procs=pmap, skip_pgids=skip_pg)
+        sent = False
+        last_err = None
         if not is_slot:
             if hasattr(os, "getpgrp") and pid == os.getpgrp():
                 raise ValueError("拒绝向 worker 自身进程组（PGID %d）发信号" % pid)
-            os.killpg(pid, sig)
+            try:
+                os.killpg(pid, sig)
+                sent = True
+            except OSError as e:
+                last_err = e
+            targets = list(reversed(members))
         else:
-            os.kill(pid, sig)
+            w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+            targets = list(dict.fromkeys([pid] + list(reversed(members))))
+            if pid != w_pgid and pid not in skip_pg:
+                try:
+                    p_info = (pmap or {}).get(pid)
+                    if (p_info and p_info.get("pgid") == pid) or (p_info is None and members):
+                        os.killpg(pid, sig)
+                        sent = True
+                except OSError:
+                    pass
+        for p in targets:
+            try:
+                os.kill(p, sig)
+                sent = True
+            except OSError as e:
+                if not isinstance(e, ProcessLookupError) or (last_err is None and (not is_slot or p == pid)):
+                    last_err = e
+        if not sent:
+            raise (last_err or ProcessLookupError("目标%s %d 已不存在" % ("进程" if is_slot else "进程组", pid)))
         return
     if not force:
         if _win_send_ctrl_break(pid):

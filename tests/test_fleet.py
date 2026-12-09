@@ -2127,9 +2127,12 @@ class MultiGpuGuardTest(unittest.TestCase):
                 f.write(f"{hpid}, GPU-m{gpu_idx}\n")
 
         try:
-            # 卡 0 有实验进程，卡 1/2/3 空闲
+            # 卡 0 有实验进程，卡 1/2/3 空闲：未显式指定目标闲卡列表时拒盲保（防模型并行加载期误向其余卡起保活，#889）
             add_ext(70, 9000, 0)
-            out = run("start", ka, "3", "守护")
+            self.assertEqual(run("start", ka, "3", "守护"), "busy 1")
+            self.assertEqual((d / "ka.map").read_text().strip() if (d / "ka.map").exists() else "", "")
+            # 经看板长时观测确认后显式指定目标闲卡 1,2,3：仅保卡 1/2/3
+            out = run("start", ka, "3", "守护", "1,2,3")
             self.assertTrue(out.startswith("ok start "), out)
             ka_map = dict(ln.split() for ln in (d / "ka.map").read_text().splitlines() if ln.strip())
             self.assertEqual(set(ka_map), {"1", "2", "3"})

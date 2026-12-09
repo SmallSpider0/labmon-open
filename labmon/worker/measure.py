@@ -3,6 +3,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -12,13 +13,19 @@ from . import queue as _Q
 from .pure import mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
+_RANK_OOM_RE = re.compile(
+    r"(?i:\bSIGKILL\b|\bsignal\s*9\b|\b(?:exit|return)\s*code(?:\s*[:=]\s*|\s+)(?:-9|137)\b|\boom[- ]?killer\b)"
+    r"|(?:^Killed\s*$|:\s+\d+\s+Killed(?:\s|$))",
+    re.M,
+)
+
 
 def oom_of(j, rc):
-    """一次失败的清单任务是不是 OOM（#62）：finish 记进用量行的 oom（estimate 据此抬高同类的估计），squeezed_by 据此判借来的主机上是不是被对方挤掉。
+    """一次失败的清单任务是不是 OOM（#62/#889）：finish 记进用量行的 oom（estimate 据此抬高同类的估计），squeezed_by 据此判借来的主机上是不是被对方挤掉。
     - "ram"：运行期间容器撞内存上限、内核杀过进程（oom_kill 计数涨了；3.10 内核的 cgroup v1 没有这个计数，退回到 memory.failcnt 涨了），
-      且这个任务是被 SIGKILL 的（退出码 137；bash 一起被杀时没留退出码）；
-    - "vram"：这一次的日志末尾 40 行（原文，不折叠）是 CUDA OOM；
-    - 都不是为 None。单元申请没有日志、不知道退出码，不认。子进程被杀、主进程以退出码 1 退出的（DataLoader worker）认不出。"""
+      且任务被 SIGKILL（退出码 137 / 无退出码），或主进程非零退出（如 torchrun rc="1"）且本轮日志含明确的 rank 被强杀证据（SIGKILL/Signal 9/exitcode -9 或 137/oom-killer/shell Killed；不凭裸 ChildFailedError 误判）；
+    - "vram"：这一次（START_RE 之后）末尾 300 行 / 128 KiB 原文日志命中 CUDA OOM（不被多 rank 并发 stderr 挤出末尾 40 行）；
+    - 都不是为 None。单元申请没有日志、不知道退出码，不认。"""
     if j.get("kind") == "slot":
         return None
     n, fc = oom_kills(), num(cg("memory/memory.failcnt"))
@@ -26,8 +33,11 @@ def oom_of(j, rc):
               fc is not None and j.get("fc0") is not None and fc > j["fc0"])
     if killed and rc in ("137", None):
         return "ram"
-    if _C.CUDA_OOM.search("\n".join(_C.log_tail(os.path.join(j["q"]["logs"], j["name"] + ".log"), 40, fold=False))):
+    tail = "\n".join(_C.log_tail(os.path.join(j["q"]["logs"], j["name"] + ".log"), 300, fold=False, nbytes=131072))
+    if _C.CUDA_OOM.search(tail):
         return "vram"
+    if killed and rc not in ("0", 0) and _RANK_OOM_RE.search(tail):
+        return "ram"
     return None
 
 
@@ -609,13 +619,43 @@ def nfs_slow(nfs):
     return bool(nfs and nfs.get("ms") is not None and (nfs.get("ops") or 0) >= _C.IO_MIN_OPS and nfs["ms"] > nfs["base"])
 
 
-def cpu_env(env, n):
-    """开跑时给任务的核数进环境（清单任务 Worker.start 与单元 slot_main 共用）：导出 LABMON_CPUS，THREAD_VARS 没设（或为空）的缺省设成它（#38）。
-    已设的不盖：worker 与申请方自己环境里的在这里留着；清单的 .env 与清单行前缀的赋值在这之后才生效（bash -c 里 source、eval），本来就盖过缺省。"""
+def alloc_master_port(used=()):
+    """为多卡分布式任务预分配一个本地空闲 TCP 端口（避开已分配端口与常见默认 29500，#889）；失败返回 None。"""
+    busy = {int(p) for p in (used or ()) if isinstance(p, (int, float)) or (isinstance(p, str) and p.isdigit())} | {29500}
+    for _ in range(16):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        except OSError:
+            return None
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        if port not in busy:
+            return port
+    return None
+
+
+def cpu_env(env, n, ngpu=None, master_port=None):
+    """开跑时给任务的核数、卡数与分布式端口进环境（清单任务 Worker.start 与单元 slot_main 共用，#38/#889）：
+    - 导出 LABMON_CPUS=n（整任务核数）；传 ngpu 时导出 LABMON_NGPUS；
+    - THREAD_VARS 没设（或为空）的：单卡/无卡缺省设成 n，多卡（ngpu >= 2）按 max(1, n // ngpu) 分摊防每 rank 线程爆炸触发 CFS throttle；
+    - 多卡预分配 master_port 导出为 LABMON_MASTER_PORT（不覆盖用户显式设置的 LABMON_MASTER_PORT / MASTER_PORT）。"""
     env["LABMON_CPUS"] = str(n)
+    ng = int(ngpu) if ngpu is not None else None
+    if ng is not None:
+        env["LABMON_NGPUS"] = str(max(0, ng))
+    per = max(1, int(n) // ng) if (ng is not None and ng >= 2) else int(n)
     for k in _C.THREAD_VARS:
         if not env.get(k):
-            env[k] = str(n)
+            env[k] = str(per)
+    if master_port is not None and not env.get("LABMON_MASTER_PORT"):
+        env["LABMON_MASTER_PORT"] = str(env["MASTER_PORT"]) if env.get("MASTER_PORT") else str(int(master_port))
     return env
 
 
@@ -774,12 +814,14 @@ def rootfs_info():
         host = None
     fs = mounts.get("/", (None, None))[1]
     out = {"used": round(used / _C.GIB, 3), "total": round(total / _C.GIB, 3), "fs": fs, "ok": fs == "overlay" and bool(host) and total < 0.9 * host}
-    if mounts.get("/dev/shm", ("",))[0] == "shm":
-        try:
-            d = shutil.disk_usage(os.path.join(_C.ROOTFS, "dev/shm"))
+    shm_path = os.path.join(_C.ROOTFS, "dev/shm")
+    try:
+        d = shutil.disk_usage(shm_path)
+        out["shm_total"] = round(d.total / _C.GIB, 3)
+        if mounts.get("/dev/shm", ("",))[0] == "shm":
             out["shm"] = round(d.used / _C.GIB, 3)
-        except OSError:
-            pass
+    except OSError:
+        pass
     return out
 
 
@@ -1092,9 +1134,20 @@ class MeasureMixin:
             u.pop("sus_on", None)
         if cur_pticks is not None:
             j["_pticks"] = cur_pticks
+        card_now = max(vb.values()) if vb else 0.0
+        # 数学不变量 max_i v_i >= sum(v_i) / n_g 恒成立（#889）：worker 升级接管旧任务且旧状态无 vram_card_peak 时，
+        # 先按旧 vram_peak / 卡数 与旧 vram_by 最大值建下界，绝不用仅覆盖后半段的采样把历史单卡峰值压低至 0
+        ng_pk = max(1, len(j.get("gpus") or ()), len(on), int(j.get("ngpu") or 0))
+        prev_vp = u.get("vram_peak") or 0
+        prev_cp = u.get("vram_card_peak")
+        if prev_cp is None and (prev_vp or u.get("vram_by")):
+            prev_cp = max(float(prev_vp) / ng_pk, max((float(v) for v in (u.get("vram_by") or {}).values()), default=0.0))
+        new_vp = u.get("vram_peak") if vram_unmeasured else max(vram, prev_vp)
+        new_cp = prev_cp if vram_unmeasured else max(card_now, prev_cp or 0.0, (float(new_vp) / ng_pk) if new_vp else 0.0)
         u.update(t=t, ticks=ticks, rchar=rd, wchar=wr, nproc=len(pids), ram=ram_r, ram_peak=new_pk,
                  vram=None if vram_unmeasured else vram,
-                 vram_peak=u.get("vram_peak") if vram_unmeasured else max(vram, u.get("vram_peak") or 0),
+                 vram_peak=new_vp,
+                 vram_card_peak=new_cp,
                  vram_by=vb)
         card, host = (sum(_C.intruders(s, on, jobs, gp, None, j, unacct=unacct), []) for s in ("gpu", "host"))
         u["with_host"] = sorted(set(u.get("with_host", [])) | set(host))[:8]
@@ -1252,10 +1305,20 @@ class MeasureMixin:
         }
 
     def gpu_now(self):
-        """停保活之后此刻的 GPU 进程（放行独占任务前看）：归属沿用这一轮 sample 认的，之后才冒出来的算 labmon 之外的。"""
-        known = {g["hpid"]: g for g in self.gp}
-        return [known.get(hp) or {"hpid": hp, "pid": None, "mb": mb, "uuid": uu, "comm": None, "owner": "other", "job": None, "_j": None}
-                for hp, mb, uu in gpu_procs()]
+        """停保活之后此刻的 GPU 进程（放行独占任务前看）：按 (hpid, uuid) 归属沿用这一轮 sample 认的，防单进程多卡覆盖 uuid（#889）；
+        同进程刚扩到新卡时沿用其归属并保留实测 mb/uuid；之后才冒出来的算 labmon 之外的。"""
+        known = {(g["hpid"], g.get("uuid")): g for g in self.gp}
+        by_hp = {g["hpid"]: g for g in self.gp}
+        out = []
+        for hp, mb, uu in gpu_procs():
+            g = known.get((hp, uu))
+            if g is not None:
+                out.append(dict(g, mb=mb, uuid=uu))
+            elif hp in by_hp:
+                out.append(dict(by_hp[hp], mb=mb, uuid=uu))
+            else:
+                out.append({"hpid": hp, "pid": None, "mb": mb, "uuid": uu, "comm": None, "owner": "other", "job": None, "_j": None})
+        return out
 
     def ka_cores(self, procs, pids, t, tree="all"):
         """保活进程树这一段占的核数：整棵树的累计 CPU 之和求差（cpu_since，同 measure）÷ 间隔，第一轮为 0。

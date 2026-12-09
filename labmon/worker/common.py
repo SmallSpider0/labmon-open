@@ -1032,19 +1032,19 @@ START_RE = re.compile(r"===== .* 开始（")
 OOM_SAY = {"vram": "CUDA 显存不够（OOM）", "ram": "容器内存撞上限被杀（OOM）"}   # 失败事件与队列日志句尾的说法（finish）
 
 
-def log_tail(path, n=12, fold=True):
-    """这一次运行的日志最后几行：读末尾 32 KB（截断的开头半行丢掉），进度条的回车也当换行。日志是追加写的，每次开跑先写一行分隔（START_RE），
+def log_tail(path, n=12, fold=True, nbytes=32768):
+    """这一次运行的日志最后几行：读末尾 nbytes 字节（默认 32 KB，截断的开头半行丢掉），进度条的回车也当换行。日志是追加写的，每次开跑先写一行分隔（START_RE），
     只取最后一行分隔之后的，上一次的输出（失败的回溯、OOM）不算进这一次。
     fold：这一次里逐字出现过的行算套话（库每次加载模型都打印的提示之类），连着的几行折成一行「…（N 行与前面重复，略）」；
     数字在变的行（进度、loss）每行都不一样，不受影响。OOM 判断要原文，传 fold=False。探针 probe.py 取最后一行与进度时同一口径。"""
     try:
         with open(path, "rb") as f:
             size = os.path.getsize(path)
-            f.seek(max(0, size - 32768))
+            f.seek(max(0, size - nbytes))
             text = f.read().decode("utf-8", "replace")
     except OSError:
         return []
-    ls = [l.rstrip() for l in re.split(r"[\r\n]+", text)[1 if size > 32768 else 0:] if l.strip()]
+    ls = [l.rstrip() for l in re.split(r"[\r\n]+", text)[1 if size > nbytes else 0:] if l.strip()]
     k = max((i for i, l in enumerate(ls) if START_RE.match(l)), default=-1)
     ls = ls[k + 1:]
     if fold:
@@ -1061,7 +1061,7 @@ def log_tail(path, n=12, fold=True):
     return [l[:300] for l in ls[-n:]]
 
 
-THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
 
 def lane_key(j):

@@ -607,7 +607,7 @@ def save_board_hist_reset(project: str, tag: str | None, name: str | None, t: fl
     return out
 
 
-HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用）
+HIST_ROW_KEYS = ("min", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "oom")    # 用量行带了其中之一才转送（估时与资源峰值要用，#889 补 vram_card_peak）
 def _hist_key(r: dict) -> tuple:
     """独立机历史转送里的“同类”：(project, tag, base_name, gpu)，每类留最近 RATIO_N 条（#282）。"""
     return (r.get("p"), r.get("tag"), base_name(r.get("n") or ""), r.get("gpu"))
@@ -735,7 +735,7 @@ def _hist_payload(h: dict, projects: list[dict], t: float, snap: dict | None = N
             "host": src_hid, "t0": r["s"], "t1": r["t"], "project": r["p"], "name": r["n"],
             "min": r.get("min"), "est_min": r.get("est_min"), "tag": r.get("tag"),
             "gpu": r.get("gpu"), "conc": r.get("conc"), "ram_peak": r.get("ram_peak"),
-            "vram_peak": r.get("vram_peak"), "cores_peak": r.get("cores_peak"),
+            "vram_peak": r.get("vram_peak"), "vram_card_peak": r.get("vram_card_peak"), "cores_peak": r.get("cores_peak"),
             "give": r.get("give"), "oom": r.get("oom"), "rc": r.get("rc"),
             "kind": r.get("kind") or "queue", "gpus": r.get("g") or [],
         }
@@ -1977,7 +1977,7 @@ def _keep_usage(
                "g": g, "gi": [idx[u] for u in g if u in idx], "st": st, "wait": r.get("wait"),
                "u": r.get("gpu_util")}   # 所用卡的平均利用率（worker 的 util_mean）：项目近 24 小时的平均利用率（collect.gpu_mine）
         # 追加独立主机历史转送（_hist_payload → hist_shared.json）所需估时与资源峰值字段（#114，旧行缺字段安全跳过），以及临时主机 accel/cu_rate（#395）、规格内存档位 mem_gb（#677）与临时 Agent 标记 eph（#739）
-        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
+        for k in ("min", "est_min", "tag", "gpu", "conc", "ram_peak", "vram_peak", "vram_card_peak", "cores_peak", "give", "oom", "rc", "kind", "est", "cpus", "timeout_inst", "accel", "cu_rate", "mem_gb", "eph", "v_back", "v_tail"):
             if r.get(k) is not None:
                 row[k] = r[k]
         row["ngpu"] = r["ngpu"] if r.get("ngpu") is not None else len(g)

@@ -61,9 +61,16 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
   - `needs=`：本地缓存依赖路径（`needs=本地` 或 `needs=本地<主副本`）。
   - `after=` / `afterany=`：任务依赖（逗号分隔；跨清单/跨项目写 `项目/任务名`）。
   - `gang=组名:人数`：成组协同启动（多机 DDP）。
-  - `exclusive=gpu|host`：独占模式；`io=heavy|light`：IO 标记。
+  - `exclusive=gpu|host|none`：独占模式（`gpus >= 2` 默认等效 `exclusive=gpu` 整卡独占防拼卡并自动预约排空，确需拼卡显式写 `exclusive=none`）；`io=heavy|light`：IO 标记。
 - 同名 `.env` 声明 `PY`、`QUEUE_STATE`、`QUEUE_LOGS` 与 `PYTHONPATH`（worker 启动清空外层 PYTHONPATH）；不同清单的 `QUEUE_STATE` 必须隔离。
 - **Windows 标签主机清单写法**：默认由 PowerShell 执行（不切 WSL2；可设 `LABMON_WIN_SHELL=cmd` 切 `cmd.exe`）。环境变量写 `$env:PY`（`cmd` 下 `%PY%`），不用 bash 语法；**PowerShell 5.1 不支持 `&&` / `||`**，多步命令拆成带 `after=` 的独立行、封装进 Python 脚本或用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。设 `PY=<路径>\python.exe` 时 worker 自动前置注入同级 `Scripts`、`Library\bin` 到 `Path`（无需 `conda activate`）；共用目录优先在 `.env` 设 `DATA_DIR`/`WEIGHTS_DIR`/`HF_HOME` 等环境变量替代 `mklink`。
+
+- **单容器多卡模型并行写法（TP / PP / FSDP / DeepSpeed / `device_map="auto"`）**：
+  - 行尾直接写 `gpus=2` 或 `gpus=4`（默认按整卡独占保护防单卡拼入，自动走预约排空；确需拼卡才写 `exclusive=none`），同时如实填写单卡最高显存 `vram=` 与整任务核数 `cpus=`。
+  - worker 自动导出 `LABMON_NGPUS`（分配卡数）与空闲通信端口 `LABMON_MASTER_PORT`（不覆盖显式设置的 `MASTER_PORT`/`LABMON_MASTER_PORT`），并将未显式设置的 `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`NUMEXPR_NUM_THREADS` 按 `max(1, LABMON_CPUS // LABMON_NGPUS)` 自动分摊防线程爆炸（`LABMON_CPUS` 仍保持整任务核数）。
+  - `torchrun` / DeepSpeed 推荐写法：`torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT train.py ...   # gpus=4 vram=30 cpus=16 est_min=120`。
+  - **严禁使用 `deepspeed --include localhost:0,1`**：该参数会覆盖 worker 注入的 UUID 版 `CUDA_VISIBLE_DEVICES`，导致进程跑歪到别的物理卡引发独占作废或互踩 OOM；请直接让 DeepSpeed 继承 `CUDA_VISIBLE_DEVICES`（或用 `torchrun --nproc_per_node=$LABMON_NGPUS --master_port=$LABMON_MASTER_PORT` 启动）。
+  - 容器 `/dev/shm` 若小于 2 GiB，多卡 NCCL/DataLoader 易触发 `SIGBUS`（worker 与看板会自动发中文提示），按提示调大 `--shm-size` 或临时设 `NCCL_SHM_DISABLE=1`。
 
 ## 进度行（必须）
 

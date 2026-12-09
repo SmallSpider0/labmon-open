@@ -35,10 +35,11 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     owner = {c["uuid"] for c in S["cards"] if c["ka"]}
     if owner_extra:
         owner |= set(owner_extra)
+    ext_busy = _P.ext_busy_cards(S)
     return dict(S, cards=cards,
                 jobs=[dict(j) for j in S["jobs"]], ext=[], gp=[], cpu=None, holds={}, owner=owner,
-                unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}), cut=cut, brief=True,
-                gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
+                unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}), ext_busy=ext_busy,
+                cut=cut, brief=True, gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
 
 
 def uwin_stale_card_cap(uwin_samples, init_jobs, now, recent_end=None):
@@ -274,7 +275,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         c = smemo.get((r["key"], r["name"]))
         if RESERVE_REUSE and c is not None and (c[0] is None or (t <= c[0] and all(e is not None and e <= c[0] for e in ends_at[c[1]:]))):
             return c[0]
-        q = {"key": r["key"], "kind": r["kind"], "project": r["project"], "allowed": r["allowed"], "since": r["since"], "jobs": [dict(r, gang=None, lane=None)]}
+        q = {"key": r["key"], "kind": r["kind"], "project": r["project"], "allowed": r["allowed"], "since": r["since"],
+             "jobs": [dict(r, gang=None, lane=None, wpar_lim=None, gpar_empty=False)]}
         o, _ = simulate(t, S, [q], focus, cut, now + horizon - t, pol, ends=ends, dead=dead, owner_extra=owner_extra)
         u = o[0]["t0"] if o else None
         smemo[(r["key"], r["name"])] = (u, len(ends_at))
@@ -328,24 +330,50 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     clanes[u] = il
         return (eff or None), (clanes or None)
 
+    def _dyn_wpar_allowed(cand, S_probe):
+        """瞬态 CFS 限流期动态空卡豁免核验（与真放行 par_gate 同口径，#889）：
+        车道在跑数已达限流封顶 wpar_lim 时，仅当已豁免且待排需卡（ngpu > 0）并按此刻 S_probe 实时存在足够纯空卡时，
+        才允许借这些动态纯空卡放行；首条清单占卡写入 S["jobs"] 后，竞争同卡的下一条清单立即见空卡耗尽而被拦截至 gpar_until。"""
+        wl = cand.get("wpar_lim")
+        if wl is None:
+            return cand["allowed"], True
+        lane = cand.get("lane") or cand["key"]
+        cur_n = sum(1 for y in S_probe["jobs"] if (y.get("lane") or y["key"]) == lane)
+        if cur_n < wl:
+            return cand["allowed"], True
+        if not cand.get("gpar_empty") or cand.get("hold") or cand["ngpu"] <= 0:
+            return None, False
+        em = _P.idle_gpu_cards(S_probe, cand["allowed"], min_cards=2)
+        if len(em) >= cand["ngpu"]:
+            return em, True
+        return None, False
+
     def check_dyn(cand, S_probe):
         if cand.get("gpar") and sum(1 for y in S_probe["jobs"] if (y.get("lane") or y["key"]) == (cand.get("lane") or cand["key"])) >= cand["gpar"]:
             return None
+        w_allowed, w_ok = _dyn_wpar_allowed(cand, S_probe)
+        if not w_ok:
+            return None
+        cand_w = dict(cand, allowed=w_allowed) if w_allowed != cand["allowed"] else cand
         ec, cl = eff_card_cap(S_probe, t)
-        eff_allowed, ok = card_cap_allowed(cand, S_probe, ec, cap_lanes=cl)
+        eff_allowed, ok = card_cap_allowed(cand_w, S_probe, ec, cap_lanes=cl)
         if not ok:
             return None
-        return dict(cand, allowed=eff_allowed) if eff_allowed != cand["allowed"] else cand
+        return dict(cand_w, allowed=eff_allowed) if eff_allowed != cand_w["allowed"] else cand_w
 
     def place_(r):
         if r.get("gpar") and r["ngpu"] > 0 and sum(1 for y in S["jobs"] if (y.get("lane") or y["key"]) == r["lane"]) >= r["gpar"]:
             return "并行清单的门槛此刻不给加要卡的行（卡吃满）", False   # forecast 的 gpar：逐行放行时按已排上的核，同一轮放了一行就到顶；不用卡的照排
+        w_allowed, w_ok = _dyn_wpar_allowed(r, S)
+        if not w_ok:
+            return "容器在限流：先减线程，不在这台多开车道", False
+        rw = dict(r, allowed=w_allowed) if w_allowed != r["allowed"] else r
         ec, cl = eff_card_cap(S, t)
-        eff_allowed, ok = card_cap_allowed(r, S, ec, cap_lanes=cl)
+        eff_allowed, ok = card_cap_allowed(rw, S, ec, cap_lanes=cl)
         if not ok:
             return ("各卡已吃满，暂不新建并发车道" if r.get("cap_new") or (r.get("par") or 1) <= 1
                     else "并行清单的门槛此刻不给加要卡的行（卡吃满）"), False
-        rx = dict(r, allowed=eff_allowed) if eff_allowed != r["allowed"] else r
+        rx = dict(rw, allowed=eff_allowed) if eff_allowed != rw["allowed"] else rw
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
@@ -404,8 +432,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 gactive = gu is None or t < gu
                 eff_wpar = q.get("wpar") if gactive else None
                 eff_gpar = q.get("gpar") if gactive else None
+                eff_gpar_empty = bool(gactive and q.get("gpar_empty"))
+                eff_allowed = q["allowed"]
                 has_live = len(put[k]) + len(dead_idx[k]) < len(q["jobs"])
-                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar")) and has_live:
+                if gu is not None and t < gu and (q.get("wpar") or q.get("gpar") or q.get("gpar_empty")) and has_live:
                     push(gu)                      # 瞬态限流/暂缓加行在恢复点自动唤醒，避免把短期限流外推至全队列（#297）
                 xb = sum(1 for e in q.get("ext") or () if e is None or e > t)     # 共享清单别的主机认领着、还没跑完的行占着全池 par（#581）
                 if has_live:
@@ -413,7 +443,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         if e is not None and e > t:
                             push(e)
                 rem = [i for i in range(len(q["jobs"])) if i not in put[k]]
-                win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, (eff_wpar or par_q) - busy.get(k, 0) - xb, dset)   # 窗口（同 next_jobs，#870）
+                # CFS 限流空卡豁免生效时保留完整并行候选窗口（与真实 next_jobs 同口径），避免被排在前面的纯 CPU 行按空卡数截断漏掉后续可借纯空卡的 GPU 行；
+                # 逐行能否放行（含过滤 CPU/hold 行、动态扣减空卡与守住 wpar_lim/par）统一由 _dyn_wpar_allowed 仲裁（#889）
+                win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
+                win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb, dset)   # 窗口（同 next_jobs，#870）
                 if first_dead is not None and k not in dead_blocked:
                     dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
                 if win:
@@ -428,8 +461,10 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         else:
                             rs = q["since"] if not init_done[0] else t
                         row_since[k][i] = rs
-                    r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=q["allowed"],
+                    r = dict(r_job, key=_Q.run_key(q, r_job["name"]), lane=k, _i=i, kind=q["kind"], project=q["project"], since=rs, allowed=eff_allowed,
                              par=q.get("par") or 1, par_lvl=q.get("par_lvl") or 0, gpar=eff_gpar,
+                             wpar_lim=eff_wpar if (eff_gpar_empty and eff_wpar is not None) else None,
+                             gpar_empty=bool(eff_gpar_empty and eff_wpar is not None),
                              **({"cap_new": True} if q.get("cap_new") else {}))
                     r["charge"] = _S.charge_hours(r["cards"], r["dur"])
                     d = _DP.dep_end(_DP.dep_keys(r), rs, ends, dead) if _DP.dep_keys(r) else None
@@ -985,10 +1020,13 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         return _S.contended_from(pol, cur_active_runs(cur_t), wp, now=cur_t)
 
     def fit(s, x, t, k, end=None):
-        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按台的先后（主机 id）问，只问领这条清单的台（hosts）；
-        放不下的同一类行（spec_key 为 k，且那台不算占用的本机行 skip 相同）到那台下一次腾出资源之前不再问。占位任务同样走这里：没有台领就不排出时刻。
-        返回 (台, 快照, 卡, 预计结束) 或 None。"""
-        for h in s["hosts"]:
+        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place）：按反碎片最佳适配（card_fit_rank：少卡机优先，同卡数按主机 id）问，
+        只问领这条清单的台（hosts）；放不下的同一类行（spec_key 为 k，且那台不算占用的本机行 skip 相同）到那台下一次腾出资源之前不再问。
+        占位任务同样走这里：没有台领就不排出时刻。返回 (台, 快照, 卡, 预计结束) 或 None。"""
+        ng_need = int(x.get("ngpu") or 0)
+        hosts = s["hosts"] if ng_need <= 0 or len(s["hosts"]) <= 1 else sorted(
+            s["hosts"], key=lambda h: (_P.card_fit_rank(len(H[h].S["cards"]), ng_need), h))
+        for h in hosts:
             V = H[h]
             mk = (k, V.skip(x))
             m = V.memo.get(mk)
@@ -1315,10 +1353,12 @@ class ForecastMixin:
         cut：截止前的准入用的时长（duration 的 cut，已含余量，#139）；不给时按 dur × DUR_MARGIN。
         成组的带 gang（组名，place 按它留资源）：dur 是组里最长的（截止与回填按整组），durk 是自己的（推演里开跑后何时结束）。"""
         hold = _C.is_hold(n)
-        return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": None if hold else h["excl"],
-                "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
+        share_gpu = False if hold else bool(h.get("share_gpu") or h.get("excl") == "none")
+        excl = None if hold else _P.effective_excl(h["ngpu"], h.get("excl"), share_gpu)
+        return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
+                "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
                 "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * _C.DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": None if hold else h.get("gang"),
-                "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], h["excl"])}
+                "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], excl)}
 
     def as_job(self, r):
         """补全过的请求（prep）→ place 认的任务：job_spec 加 key、project 与能用的卡（清单登记的 --gpus）。"""
@@ -1550,7 +1590,23 @@ class ForecastMixin:
         speers = {q["key"]: self.shared_peers(q) for q in queues if q.get("shared")}
         fchs = self.pool_fc(queues, pol)          # 各池的积压推演机（按池选一台，池里各条清单一起推；域按项目，backlog_group）
         cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
-        throttled = bool(self.throttle(now))
+        th_info = self.throttle(now)
+        throttled = bool(th_info)
+        # 瞬态 CFS 限流空卡豁免车道集与当前纯空卡集（#889）：预先算出并纳入 plan_key，
+        # 确保超核归因切换或外部进程/ext 占走空卡当轮立即重推，下游直接复用零重复计算，非限流期为空集稳态零打穿
+        all_g_fc = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
+        gpar_empty_lanes = frozenset()
+        if shut and throttled and len(all_g_fc) >= 2:
+            run_by_lane = {}
+            for j in self.running.values():
+                run_by_lane.setdefault(_C.lane_key(j), set()).add(j["name"])
+            gpar_empty_lanes = frozenset(
+                q["key"] for q in queues
+                if (q.get("par") or 1) > 1 and run_by_lane.get(q["key"])
+                and _P.cfs_exempt_lane(th_info, q["project"], run_by_lane[q["key"]])
+            )
+        gpar_empty_cards = frozenset(self.idle_gpu_cards(min_cards=2)) if gpar_empty_lanes else frozenset()
+        gpar_ext_busy = frozenset(self._ext_busy_uuids()) if gpar_empty_lanes else frozenset()
         spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
@@ -1585,7 +1641,7 @@ class ForecastMixin:
                                    [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
                                    now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
-        key += (bool(shut), throttled, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+        key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, stale_cap_cards,
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变
@@ -1692,16 +1748,18 @@ class ForecastMixin:
             jobs = [self.job_spec(n, h, self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
                                   self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
-            par, wpar, allowed, gpar, gpar_until, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, 0
-            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），卡吃满走卡级满载并发容量 card_cap 并保留 par_lvl 补位（#176、#308）
+            par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
+            if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），仅明确归因于其他任务超核时允许在模拟时刻动态消耗纯空卡（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
                 if cur and shut and throttled:
                     wpar = max(1, len(cur))
                     gpar_until = now + _C.GPAR_TRANSIENT_S
+                    gpar_empty = k in gpar_empty_lanes
                 elif lvl.get(k, 0) > 0:
                     par_lvl = lvl[k]
             qe = {"key": k, "kind": "queue", "project": q["project"], "allowed": allowed, "par": par, "gpar": gpar,
                   **({"wpar": wpar} if wpar is not None else {}),
                   **({"gpar_until": gpar_until} if gpar_until is not None else {}),
+                  **({"gpar_empty": True} if gpar_empty else {}),
                   **({"par_lvl": par_lvl} if par_lvl else {}),
                   **({"row_since": row_since_by[k]} if k in row_since_by else {}),
                   "since": heads[k]["since"] if k in heads else now, "jobs": jobs}
@@ -1796,7 +1854,7 @@ class ForecastMixin:
         def rerun(pars):
             """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（本机清单 simulate，共享清单 backlog_sched），返回排上的。"""
             o2 = []
-            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
+            q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "gpar_empty", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
             if any(k in pars for k in (q["key"] for q in qs)):
                 o2, _ = simulate(now, base, q2, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, gangs=gangs, card_cap=card_cap, owner_extra=g_gpus,
                                  cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd, starve_runs=peer_starve,

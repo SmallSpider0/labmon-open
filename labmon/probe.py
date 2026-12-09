@@ -133,21 +133,27 @@ def num(x):
 # ---------------- 硬件 ----------------
 def gpus():
     rc, txt = sh("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
-                 "power.draw,power.limit --format=csv,noheader,nounits")
+                 "power.draw,power.limit,uuid --format=csv,noheader,nounits")
     out = []
     for line in txt.splitlines():
         p = [x.strip() for x in line.split(",")]
-        if len(p) == 8:
-            out.append({"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]),
-                        "mem_total": num(p[4]), "temp": num(p[5]), "power": num(p[6]), "power_limit": num(p[7])})
+        if len(p) in (8, 9) and p[0].isdigit():
+            row = {"index": int(p[0]), "name": p[1], "util": num(p[2]), "mem_used": num(p[3]),
+                   "mem_total": num(p[4]), "temp": num(p[5]), "power": num(p[6]), "power_limit": num(p[7])}
+            if len(p) == 9 and p[8]:
+                row["uuid"] = p[8]
+            out.append(row)
     procs = []
     if out:
-        _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits")
+        _, txt = sh("nvidia-smi --query-compute-apps=pid,used_memory,gpu_uuid --format=csv,noheader,nounits")
         for line in txt.splitlines():
             p = [x.strip() for x in line.split(",")]
-            if len(p) == 2 and p[0].isdigit():
+            if len(p) in (2, 3) and p[0].isdigit():
                 args = read("/proc/%s/cmdline" % p[0], "") or ""
-                procs.append({"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]})
+                pr = {"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]}
+                if len(p) == 3 and p[2]:
+                    pr["gpu_uuid"] = p[2]
+                procs.append(pr)
     return out, procs
 
 
@@ -583,7 +589,26 @@ def aggregate_lane_waiting(items, ovt=None, shared=False):
             if name is None:
                 has_anon_norm = True
             if shared:
-                nkey = (0 if dep is None else 1, str(name or ""), str(why or ""))
+                # 与 worker.pure.shared_wait_tier / wait_state 同口径（独立脚本镜像 _NOFIT_CODES 与四档优先级，#889）：
+                # 0=有 pos 正常等待，1=无 pos 正常等待，2=dep=="wait"，3=held/miss/nofit（含 xgpu_nofit/no_gpu 等）
+                _code = str(w.get("code") or "")
+                _why = str(why or "")
+                _is_nofit = (
+                    _code in ("nofit_ram", "nofit_gpu_count", "nofit_vram_count", "nofit_vram", "nofit_cpu", "xgpu_nofit", "no_gpu", "no_gpu_darwin")
+                    or _why.startswith("放不下")
+                    or "没有放得下的卡" in _why
+                    or "看不到 GPU" in _why
+                    or "本机无可用 GPU" in _why
+                )
+                if w.get("held") or w.get("miss") or _why.startswith("缺本地文件") or _is_nofit:
+                    tier = 3
+                elif dep == "wait":
+                    tier = 2
+                elif isinstance(w.get("pos"), dict):
+                    tier = 0
+                else:
+                    tier = 1
+                nkey = (tier, str(name or ""), _why)
                 if best_norm_key is None or nkey < best_norm_key:
                     best_norm = w
                     best_norm_key = nkey
