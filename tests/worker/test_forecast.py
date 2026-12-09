@@ -125,11 +125,11 @@ class SimulateTest(unittest.TestCase):
         self.assertEqual(sorted(out[n][0] for n in ("p1", "p2", "p3", "p4")), [0.0, 10.0, 20.0, 30.0])
 
     def test_duration_by_cards_at_start(self):
-        # #67：推演按开跑时那张卡上的 labmon 任务数（含自己）取时长（job_spec 的 durk）：卡上已有 1 条时开跑的按 2 条算，再开的按 3 条算
+        # #67/#920 P1：同卡已有 1 条长任务时同刻拼入 a1/b1（k=3）经 PS 模型对称减速至 30m；没给 durk 用 dur
         durk = lambda k: {"min": 10.0 * k}                                     # noqa: E731
         out, _ = self.run_([(0, "A", 40000.0)], [self.ran("r", "r", 100, 1000.0)],
                            [self.q("a", [self.job("a1", vram=1.0, durk=durk)]), self.q("b", [self.job("b1", vram=1.0, durk=durk)])])
-        self.assertEqual(sorted((out["a1"][1], out["b1"][1])), [20.0, 30.0])
+        self.assertEqual(sorted((out["a1"][1], out["b1"][1])), [30.0, 30.0])
         out, _ = self.run_([(0, "A", 40000.0)], [], [self.q("a", [self.job("a1", vram=1.0, dur=7)])])   # 没给 durk：用 dur
         self.assertEqual(out["a1"][1], 7.0)
 
@@ -1699,6 +1699,109 @@ class PoolContentionForecastTest(UnitBase):
         self.assertEqual(len(out), 200)
         self.assertEqual(stuck, {})
         self.assertLess(took, 0.5, "200 行含 card_cap 推演耗时 %.3fs 超过 0.5s 预算" % took)
+
+
+class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
+    """Issue #920 阶段 P1：单机 simulate Processor-Sharing 动态加减速、统一 UTIL_FULL 算力门控与稳态回收事件。"""
+
+    def _snap(self, now, jobs=(), ncards=1, *, cpu=16, room=128.0, lim=128.0, anon=4.0, kept=False, os_name="Linux", ram_off=None):
+        cards = [{"i": i, "uuid": "G%d" % i, "total": 48000.0, "free": 48000.0, "keep": 0.0, "other": 0.0, "ka": False, "unacct_mb": 0.0} for i in range(ncards)]
+        return {"cards": cards, "ngpus": ncards, "os": os_name, "room": room, "margin": 8.0, "limit": lim, "mem_anon": anon,
+                "ram_shrink_off": ram_off, "cpu_cap": cpu, "cpu_room": float(cpu), "jobs": list(jobs), "ext": [], "gp": [], "cpu": None,
+                "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "who": "", "kept": kept, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+
+    def _job(self, name, dur, vram=10.0, ram=4.0, cpus=1, **kw):
+        return dict({"name": name, "ngpu": 1, "vram": vram, "src": "提示值", "ram": ram, "ram_src": "提示值", "excl": None,
+                     "cpus": cpus, "cpu_src": "提示值", "tag": None, "dur": dur, "durk": None, "cut": dur and dur * 1.2,
+                     "hold": False, "deps": [], "deps_any": [], "gang": None, "cards": 0.25}, **kw)
+
+    def _run(self, name, t0, t1, gpu="G0", vram_mb=10240.0, ram=4.0, cpu=1.0, **kw):
+        return dict({"key": "r|" + name, "lane": "r", "name": name, "project": "pb", "t0": t0, "t1": t1,
+                     "gpus": [gpu] if gpu else [], "vram": {gpu: vram_mb} if gpu else {}, "ram": ram, "cpu": cpu,
+                     "excl": None, "tag": None, "hold": False, "ngpu": 1 if gpu else 0, "use": {}, "cards": 0.25}, **kw)
+
+    def test_ps_dynamic_speedup_slowdown_and_degenerate(self):
+        now = 1_700_000_000.0
+        dk2 = lambda k: {"min": 60.0 if k <= 1.5 else 120.0}
+        cases = [
+            # k=2->1 提速：短任务 +30m 退出，j1 前 30m 完 25%，余 75% 满速 45m -> 总 75m
+            ("speedup_2_to_1", [self._run("short", now, now + 1800)],
+             [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 60.0, durk=dk2)]}],
+             {"j1": (0.0, 75.0)}),
+            # k=1->2->1 减速再提速：j1 独占 30m(剩 50%)，+30m 拼入 short2(20m) 减速 20m(完 1/6 剩 1/3)，+50m 恢复满速 20m -> 总 70m
+            ("slowdown_1_to_2_to_1", [],
+             [{"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 60.0, durk=dk2)]},
+              {"key": "q2", "kind": "queue", "project": "pb", "allowed": None, "since": now, "jobs": [self._job("s2", 20.0, deps=["dep30"])]}],
+             {"j1": (0.0, 70.0), "s2": (30.0, 50.0)}),
+            # solo util 饱和分摊（无 durk 差）：70%+70%=140%，u_s 同步减速至 14*1.4=19.6m 退出，u_l 余 46m 满速 -> 总 65.6m
+            ("util_ps_saturation", [self._run("u_s", now, now + 840, util=70.0)],
+             [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("u_l", 60.0, util=70.0)]}],
+             {"u_l": (0.0, 65.6)}),
+            # 无 durk 差且无 util：精确退化原行为
+            ("degenerate_no_ps", [self._run("b0", now, now + 1800)],
+             [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j0", 60.0)]}],
+             {"j0": (0.0, 60.0)}),
+        ]
+        for label, init_j, qs, exp in cases:
+            with self.subTest(case=label):
+                out, stuck = self.m.simulate(now, self._snap(now, init_j), qs, set(), ends={("pb", "dep30"): now + 1800})
+                self.assertEqual(stuck, {})
+                got = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in out}
+                self.assertEqual(got, exp)
+
+    def test_util_full_gate_and_cut_peer_guard(self):
+        now = 1_700_000_000.0
+        # 1) UTIL_FULL 唯一判定与 local_cards 同口径
+        self.assertTrue(self.m.card_util_full([{"gpus": ["G0"], "util": 50}, {"gpus": ["G0"], "util": 40}], "G0"))
+        self.assertFalse(self.m.card_util_full([{"gpus": ["G0"], "util": 50}, {"gpus": ["G0"], "util": 39}], "G0"))
+        self.assertTrue(self.m.card_util_full((), "G0", live_util=self.m.UTIL_FULL_CLEAR, was_full=True))
+        # 2) 单卡已有 90% 满载任务：拦拼卡至 +30m 释卡并报 static_cap:card_cap；双卡机则直接落空卡 G1
+        rs = {}
+        out1, _ = self.m.simulate(now, self._snap(now, [self._run("heavy", now, now + 1800, util=90.0)]),
+                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 30.0, util=40.0)]}],
+                                  set(), reasons=rs)
+        self.assertEqual(round((out1[0]["t0"] - now) / 60), 30)
+        self.assertTrue(any(r["k"] == "static_cap" and r.get("sub") == "card_cap" for r in rs.get("q") or ()))
+        out2, _ = self.m.simulate(now, self._snap(now, [self._run("heavy", now, now + 1800, util=90.0)], ncards=2),
+                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 30.0, util=40.0)]}], set())
+        self.assertEqual((round((out2[0]["t0"] - now) / 60), out2[0]["gpus"]), (0, ["G1"]))
+        # 3) cut 复审：卡上在跑任务剩 50m（单跑 50m，双拼 100m），cut=+70m；新任务短（10m）拼入会拖超 70m -> t=0 拦截，等 run_a +50m 完后再上卡；cut=+55m 时彻底拒放报 host_cut
+        dk = lambda k: {"min": 50.0 if k <= 1.5 else 100.0}
+        out_c, _ = self.m.simulate(now, self._snap(now, [self._run("run_a", now, now + 3000, durk=dk, _dur1=50.0)]),
+                                   [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j_sh", 10.0, cut=12.0)]}],
+                                   set(), cut=(now + 4200, True))
+        self.assertEqual(round((out_c[0]["t0"] - now) / 60), 50)
+        rs_c = {}
+        out_c2, _ = self.m.simulate(now, self._snap(now, [self._run("run_a", now, now + 3000, durk=dk, _dur1=50.0)]),
+                                    [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j_sh", 10.0, cut=12.0)]}],
+                                    set(), cut=(now + 3300, True), reasons=rs_c)
+        self.assertEqual(out_c2, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs_c.get("q") or ()))
+
+    def test_reclaim_events_cpu_ram_vram_and_conservative_guards(self):
+        now = 1_700_000_000.0
+        # 1) cpu_warm：在跑 8 核且 pks=[[t, 1.5]]、pk0=now-60 -> +120s 回收至 1.5 核，排队 4 核纯 CPU（留 2 核 GPU 保底）提前在 +120s 放行；无 pks 须等 +3600s
+        j_cpu = self._run("c0", now - 60, now + 3600, gpu=None, cpu=8.0, use={"pk0": now - 60, "pks": [[now - 10, 1.5]], "cores": 1.5, "t": now})
+        q_cpu = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("c1", 20.0, ngpu=0, vram=0.0, cpus=4)]}]
+        out_c, _ = self.m.simulate(now, self._snap(now, [j_cpu], cpu=8), q_cpu, set())
+        self.assertEqual(round(out_c[0]["t0"] - now), 120)
+        out_cn, _ = self.m.simulate(now, self._snap(now, [self._run("c0", now - 60, now + 3600, gpu=None, cpu=8.0)], cpu=8), q_cpu, set())
+        self.assertEqual(round(out_cn[0]["t0"] - now), 3600)
+        # 2) ram_acct：手写 ram=64 实测峰 8 GiB -> 满 RAM_SHRINK_WARM_S(30m) 缩至 16 GiB，后续 64 GiB 提前在 +20m 放行；借用机(kept=True)不乐观释放
+        j_ram = self._run("r0", now - 600, now + 7200, ram=64.0, ram_src="提示值",
+                          use={"ram": 8.0, "ram_peak": 8.0, "ram_pk0": now - 600, "ram_peak_t": now - 600, "t": now})
+        q_ram = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("r1", 20.0, ram=64.0)]}]
+        out_r, _ = self.m.simulate(now, self._snap(now, [j_ram], room=100.0, lim=128.0, anon=20.0), q_ram, set())
+        self.assertEqual(round((out_r[0]["t0"] - now) / 60), 20)
+        out_rk, _ = self.m.simulate(now, self._snap(now, [j_ram], room=100.0, lim=128.0, anon=20.0, kept=True), q_ram, set())
+        self.assertEqual(round((out_rk[0]["t0"] - now) / 60), 120)
+        # 3) vram_release：已离卡 v_off=now-60 且 vrel_ok=True -> +120s 释放显存提前放行；vrel_ok=False 保守等到 +60m
+        j_vr = self._run("v0", now - 600, now + 3600, vram_mb=40000.0, util=95.0, vrel_ok=True, use={"v_off": now - 60, "t": now})
+        q_vr = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("v1", 20.0, vram=40.0)]}]
+        out_v, _ = self.m.simulate(now, self._snap(now, [j_vr]), q_vr, set())
+        self.assertEqual(round(out_v[0]["t0"] - now), 120)
+        out_vn, _ = self.m.simulate(now, self._snap(now, [dict(j_vr, vrel_ok=False)]), q_vr, set())
+        self.assertEqual(round(out_vn[0]["t0"] - now), 3600)
 
 
 if __name__ == "__main__":

@@ -131,10 +131,10 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(got, {"x": (0, 60), "y1": (10, 40)})                         # a 被整机独占着：y1 等 b 空出
 
     def test_duration_by_rows_on_card(self):
-        # Codex 复审 P2：时长按开跑时同卡上的 labmon 任务数（含自己）取（dur_on，同 simulate 的 launch，#67）
+        # Codex 复审 P2 / #920 P1：同刻同卡拼入 s1/s2（k=2）经 PS 剩余工作量模型对称减速，均在 60m 完工
         dk = lambda k: {"min": 30 * k}
         got, _ = self.sched([{"key": "q", "par": 2, "jobs": [row("s1", 30, durk=dk), row("s2", 30, durk=dk)]}], {"a": view((0, 40))})
-        self.assertEqual(got, {"s1": (0, 30), "s2": (0, 60)})
+        self.assertEqual(got, {"s1": (0, 60), "s2": (0, 60)})
 
     def test_mps_card_and_tag_limit(self):
         # MPS 卡上有任务时不再放（place 的 mps_busy）；tag 上限把这台本机 plan 里还没跑完的同 tag 行一起算（快照的 jobs）
@@ -527,7 +527,7 @@ class BacklogForecastTest(UnitBase):
             for _ in range(3):
                 st = self.tick(self.w)
         self.assertEqual([j["name"] for j in self.w.running.values()], ["n1"])
-        self.assertEqual(sorted(self.plan(st).values()), [(60, 90), (60, 120)], self.plan(st))
+        self.assertEqual(sorted(self.plan(st).values()), [(60, 120), (60, 120)], self.plan(st))
 
     def test_room_from_sim_accounting_rows(self):
         # 交接用例 1（Codex 复审 P2）：容量快照里本机还没开跑的行从 simulate 的记账行取（带 excl、tag、hold），不从展示结果拼。
@@ -2290,3 +2290,113 @@ class Issue921BarrierAndEffFreeTest(UnitBase):
         ks = [r["k"] for r in rs.get("q_b") or ()]
         self.assertNotIn("fair_share", ks)
         self.assertIn("static_cap", ks)
+
+
+class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
+    """Issue #920 阶段 P1：算力池 backlog_sched PS 动态加减速、UTIL_FULL、稳态回收事件、多主机集成与 1600 任务性能基准。"""
+
+    def test_backlog_ps_dynamic_and_barrier_backfill_guard(self):
+        now = T
+        dk2 = lambda k: {"min": 60.0 if k <= 1.5 else 120.0}
+        # 1) k=2->1 提速 + 下游依赖自动提前：bg 占 10G 剩 30m，j1(单 60m/双 120m) 同卡拼入 -> t=30m 提速于 75m 完工，下游 dep1 75m 开跑
+        v1 = view((0, 48))
+        v1["jobs"] = [[now, now + 1800, "bg", [0], [10240.0], 2.0, 1.0, 1, None, None, 0, 0, []]]
+        out1, stuck1 = self.m.backlog_sched(now, [
+            {"key": "q1", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("j1", 60, vram=10.0, durk=dk2)]},
+            {"key": "q2", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("d1", 10, vram=10.0, deps=["pa/j1"])]},
+        ], {"h0": v1})
+        self.assertEqual(stuck1, {})
+        m1 = {e["name"]: (round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out1}
+        self.assertEqual(m1, {"j1": (0, 75), "d1": (75, 85)})
+        # 2) 屏障回填 PS 防拖慢：h0 上 j_run(+30m 完，单 30m/双 60m) + 高优大显存 big1(+30m 屏障)；回填 s_bf(5m) 若拼入把 j_run 拖超 30m 必须拦
+        v2 = view((0, 48))
+        v2["jobs"] = [[now, now + 1800, "j_run", [0], [15000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]
+        v2["job_util"] = {"0": 70}
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"}, pw={})
+        out2, _ = self.m.backlog_sched(now, [
+            {"key": "qb", "project": "pa", "par": 1, "since": now - 3600, "run": [], "hosts": ["h0"], "jobs": [row("big1", 30, vram=40.0)]},
+            {"key": "qs", "project": "pb", "par": 1, "since": now - 600, "run": [], "hosts": ["h0"], "jobs": [dict(row("s_bf", 5, vram=10.0), util=70.0)]},
+        ], {"h0": v2}, pol=pol, use={"pb": 20.0}, cuse={"pb": 20.0})
+        m2 = {e["name"]: round((e["t0"] - now) / 60) for e in out2}
+        self.assertEqual(m2["big1"], 30)
+        self.assertGreaterEqual(m2["s_bf"], 60)
+        # 3) _RoomHost.ready_at 识别 UTIL_FULL(含 flag "f")，不把吃满卡误判秒上
+        vf = {"cards": [[0, 48000.0, 48000.0, "f"]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0],
+              "tags": {}, "os": "Linux", "nrun": 1, "jobs": [[now - 60, now + 1800, "hot", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]}
+        rh = self.m._RoomHost(vf)
+        x_p = dict(row("p1", 20, vram=10.0), key="q|p1", lane="q", project="pa", allowed=None)
+        self.assertIsNone(rh.place(x_p, now))
+        self.assertEqual(rh.code, "card_cap")
+        self.assertEqual(rh.ready_at(x_p, now, now + 7200), (0, 1800.0))
+
+    def test_backlog_reclaim_cpu_ram_vram_and_no_optimistic_release(self):
+        now = T
+        # 1) shared_room.reclaim 驱动 backlog_sched + ready_at：在跑任务 +3m 回收 CPU / +5m 释放显存
+        v_rec = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 8, "cpu": 8, "mem": [100.0, 8.0, 128.0], "mem_anon": 16.0,
+                 "tags": {}, "os": "Linux", "nrun": 1,
+                 "jobs": [[now - 60, now + 3600, "r0", [0], [40000.0], 64.0, 7.0, 1, None, None, 0, 0, []]],
+                 "reclaim": {"0": [[now + 180, "cpu", 2.0], [now + 300, "vram", 0.0], [now + 600, "ram", 16.0]]}}
+        rh = self.m._RoomHost(v_rec)
+        x_g = dict(row("g1", 20, vram=30.0, cpus=4), ram=60.0, key="q|g1", lane="q", project="pa", allowed=None)
+        self.assertEqual(rh.ready_at(x_g, now, now + 7200), (0, 600.0))
+        out, stuck = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [x_g]}], {"h0": v_rec})
+        self.assertEqual((stuck, round(out[0]["t0"] - now)), ({}, 600))
+        # 2) 新放行手写 ram= 任务有 live_ram 稳定证据 -> +30m 收缩放行下一行；无 live_ram 保守等到 +120m
+        v_mem = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [100.0, 8.0, 128.0], "mem_anon": 16.0, "tags": {}, "os": "Linux", "jobs": []}
+        js = [dict(row("m_s1", 120, vram=10.0), ram=64.0, ram_src="提示值"), dict(row("m_s2", 120, vram=10.0), ram=64.0, ram_src="提示值")]
+        o_lr, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["h0"], "jobs": js}],
+                                       {"h0": v_mem}, live_ram={("name", "pa", "m"): 8.0})
+        self.assertEqual([round((e["t0"] - now) / 60) for e in o_lr], [0, 30])
+        o_no, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["h0"], "jobs": js}], {"h0": v_mem})
+        self.assertEqual([round((e["t0"] - now) / 60) for e in o_no], [0, 120])
+        # 3) vram_tail_min 保守护栏：有 v_back>0 或 v_tail<=3m 返回 None；2 条稳定尾段返回下界 min
+        h_ok = [usage_row("vt_s1", "pa", 0, 3600, v_back=0, v_tail=15.0), usage_row("vt_s2", "pa", 100, 3700, v_back=0, v_tail=20.0)]
+        self.assertEqual(self.m.vram_tail_min(h_ok, {"project": "pa", "name": "vt_s3"}), 15.0)
+        self.assertIsNone(self.m.vram_tail_min(h_ok + [usage_row("vt_s3", "pa", 200, 3800, v_back=1, v_tail=15.0)], {"project": "pa", "name": "vt_s4"}))
+
+    def test_multi_host_upstream_ps_reclaim_and_1600_perf(self):
+        # 1) 多主机 Hosts 真实上游集成：snapshot -> _sim_base -> sim_snapshot -> shared_room -> room_key -> backlog_sched
+        now = self.hosts.now()
+        w1, w2 = self.hosts.worker("h1"), self.hosts.worker("h2")
+        for w in (w1, w2):
+            w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G-%s-0" % w.host, "name": "A6000", "total": 49140.0, "used": 10000.0, "free": 39140.0, "util": 92.0}],
+                      "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+            w.hist = [usage_row("vt_s1", "pa", now - 9000, now - 5400, v_back=0, v_tail=20.0, gpus=["G-%s-0" % w.host]),
+                      usage_row("vt_s2", "pa", now - 8000, now - 4400, v_back=0, v_tail=25.0, gpus=["G-%s-0" % w.host])]
+        w1.ufull = {"G-h1-0"}
+        w1.running["r1"] = {"key": "r1", "kind": "queue", "project": "pa", "name": "vt_s3", "t0": now - 600, "gpus": ["G-h1-0"], "ngpu": 1,
+                            "est": {"vram": 40.0, "ram": 8.0, "cpus": 8, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值", "util": 95.0},
+                            "use": {"vram_by": {"G-h1-0": 10000.0}, "pk0": now - 60, "pks": [[now - 10, 2.0]], "cores": 2.0, "t": now}}
+        w1.run_end = lambda j, t: now + 3600.0
+        s1 = w1._sim_base(w1.snapshot({}, now=now), now, self.m.POLICY)
+        S1 = dict(self.m.sim_snapshot(s1, None), ufull=set(w1.ufull))
+        v1 = self.m.shared_room(S1, S1["jobs"], now, nrun=len(S1["jobs"]), model="A6000")
+        v2 = self.m.shared_room(self.m.sim_snapshot(w2.snapshot({}, now=now), None), [], now, nrun=0, model="A6000")
+        self.assertIn("f", v1["cards"][0][3])
+        self.assertTrue(v1.get("reclaim") and v1.get("job_util"))
+        self.assertIsInstance(self.m.room_key(v1), str)
+        out_h, stuck_h = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["h1", "h2"],
+                                                     "jobs": [row("n1", 30, vram=35.0), row("n2", 30, vram=35.0)]}], {"h1": v1, "h2": v2})
+        self.assertEqual(stuck_h, {})
+        by_n = {e["name"]: (e["host"], round((e["t0"] - now) / 60)) for e in out_h}
+        self.assertEqual(by_n["n1"], ("h2", 0))
+        self.assertEqual(by_n["n2"], ("h2", 30))
+        # 2) 1600 任务异构池含 PS 动态倍率性能基准（< 1s 且 durk 调用受缓存收敛）
+        mk_v = lambda ng, gb, mod: {"cards": [[i, gb * 1024, gb * 1024, ""] for i in range(ng)], "ng": ng, "cap": 32, "cpu": 32,
+                                    "mem": [256.0, 12.8, 256.0], "tags": {}, "os": "Linux", "model": mod, "jobs": []}
+        views = {"h1": mk_v(4, 48, "A6000"), "h2": mk_v(4, 48, "A6000"), "h3": mk_v(2, 24, "RTX4090"), "h4": mk_v(2, 24, "RTX4090")}
+        calls = [0]
+        def dk_perf(k, model=None):
+            calls[0] += 1
+            m = (20.0 if model == "RTX4090" else 30.0) * (1.0 if k <= 1.5 else 1.5)
+            return {"min": m, "cut": m * 1.2}
+        dk_perf._has_model = True
+        mk_r = lambda nm, d: dict(row(nm, d, vram=20.0, cpus=2, durk=dk_perf), ram=8.0, util=40.0)
+        lists = [{"key": "q%d" % q, "project": "p%d" % q, "par": 10 if q < 2 else 6, "since": now + q, "run": [], "hosts": sorted(views),
+                  "jobs": [mk_r("j%d_%d" % (q, i), 20 + q * 5) for i in range(600 if q < 2 else 400)]} for q in range(3)]
+        t0 = time.perf_counter()
+        out_p, st_p = self.m.backlog_sched(now, lists, views, pol=dict(self.m.POLICY, own={"p0": "u1", "p1": "u2", "p2": "u3"}, pw={}), use={}, cuse={})
+        dt = time.perf_counter() - t0
+        self.assertEqual((len(out_p), st_p), (1600, {}))
+        self.assertLess(dt, 1.0, "1600 任务含 PS 异构池耗时 %.3fs 超 1s" % dt)
+        self.assertLess(calls[0], 1600 * 6, "PS 缓存未生效：calls=%d" % calls[0])
