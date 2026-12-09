@@ -837,6 +837,103 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             for k, v in res.items():
                 self.assertTrue(v, f"端到端断言失败 {k}: {res}")
 
+    def test_fleet_demote_upstream_to_frontend_e2e(self):
+        """#901 真实上游集成断言：由真实 hosts.toml + overview._host_entry + fleetview.view + pool.manage_data 产出快照，验证前后端撤回判定 1:1 等价。"""
+        from labmon import caps as CP, collect, config as CF, fleet as F, fleetview as FV, overview as OV, pool as PO, state as ST
+        from tests.pages import snapshots as SN
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            sd = Path(td) / "st"
+            sd.mkdir()
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(sd), "LABMON_HOSTS": str(hf)}):
+                toml_pool = """
+[[hosts]]
+id = "srv-h1"
+label = "91（ALICE）"
+ssh = "u@198.51.100.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[pools.shared]
+label = "共有池"
+hosts = ["srv-h1"]
+members = ["*"]
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "srv-h1"
+holder = "ALICE"
+ssh = "u@198.51.100.91"
+port = 15091
+pool = "pool-pub"
+"""
+                hf.write_text(toml_pool, encoding="utf-8")
+                ST.save_json(F.state_file("state.json"), {
+                    "srv-h1": {"last": SN.NOW, "sample": {"t": SN.NOW, "state": "idle", "gpus": [{"i": 0, "util": 0, "used": 0, "total": 24000}]}},
+                })
+
+                def _build_ov(running_jobs):
+                    hcfg = next(h for h in CF.active_hosts() if h["id"] == "srv-h1")
+                    pm = CF.pools()
+                    raw_status = {"t": SN.NOW - 5, "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "RTX 4090", "used": 0, "total": 24576, "util": 0}]},
+                                  "running": running_jobs, "waiting": [], "external": []}
+                    e = OV._host_entry(hcfg, {"status": raw_status}, None, False, None, sd, SN.NOW, pool_map=pm)
+                    e["worker_up"] = True
+                    hp = CF.host_pool("srv-h1", pm)
+                    if hp:
+                        e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
+                        CP.attach_caps(e, pool_map=pm)
+                    fv = FV.view([e], t=SN.NOW, cfg=F.conf(hf))
+                    ov = SN.overview()
+                    ov["hosts"] = [e]
+                    ov["regs"] = []
+                    ov["pool"] = PO.tick([e], [], SN.NOW, lan_ok=True, pool_map=pm)
+                    ov["fleet"]["servers"] = fv["servers"]
+                    ov["fleet"]["mine"] = fv["mine"]
+                    opts = PO.manage_data(ov)
+                    return ov, next(h for h in opts["hosts"] if h["id"] == "srv-h1")
+
+                ov_pooled, opt_pooled = _build_ov([])
+                # 删光算力池后的空闲态与有任务态
+                hf.write_text(toml_pool.split("[pools.shared]")[0] + "[fleet]\n" + toml_pool.split("[fleet]\n")[1], encoding="utf-8")
+                ov_free, opt_free = _build_ov([])
+                ov_busy, opt_busy = _build_ov([{"project": "proj-a", "name": "j1"}])
+                self.assertEqual(opt_pooled["pool_id"], "shared")
+                self.assertTrue(opt_free["from_fleet"] and opt_free["can_demote"])
+                self.assertTrue(opt_busy["from_fleet"] and not opt_busy["can_demote"])
+
+                src = collect.render_page("overview.html", ov_free)
+                js = (
+                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+                    "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+                    "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+                    "const me={name:'boss',admin:true,entry:'lan',ops:true,scopes:['admin']};\n"
+                    "const mk=(ov)=>mkCtx(m[1], ov, {hash:'#/hosts/scm',filename:'overview.js',live:true,me});\n"
+                    "const wP=mk(p.ovPooled), wF=mk(p.ovFree), wB=mk(p.ovBusy);\n"
+                    "const stP=run(wP,'fleetDemoteState(\"srv-h1\")');\n"
+                    "const stF=run(wF,'fleetDemoteState(\"srv-h1\")');\n"
+                    "const stB=run(wB,'fleetDemoteState(\"srv-h1\")');\n"
+                    "const srvP=run(wP,'srvDrawer(\"srv-h1\")');\n"
+                    "const srvF=run(wF,'srvDrawer(\"srv-h1\")');\n"
+                    "const hostF=run(wF,'hostDrawer(\"srv-h1\")');\n"
+                    "console.log(JSON.stringify({\n"
+                    "  pooledMatch: !stP.canDemote && stP.poolId === 'shared' && srvP.includes('data-drw=\"#/pool/edit/shared\"'),\n"
+                    "  freeMatch: stF.canDemote === p.optFree.can_demote && srvF.includes('data-dem=\"ask\"') && hostF.includes('data-dem=\"ask\"'),\n"
+                    "  busyMatch: stB.canDemote === p.optBusy.can_demote && stB.why === p.optBusy.demote_why,\n"
+                    "}));\n"
+                )
+                proc = subprocess.run([NODE, "-e", js], input=json.dumps({
+                    "html": src, "ovPooled": ov_pooled, "ovFree": ov_free, "ovBusy": ov_busy,
+                    "optFree": opt_free, "optBusy": opt_busy,
+                }), capture_output=True, text=True, cwd=ROOT)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                res = json.loads(proc.stdout.strip())
+                for k, v in res.items():
+                    self.assertTrue(v, f"#901 上游集成断言失败 {k}: {res}")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")

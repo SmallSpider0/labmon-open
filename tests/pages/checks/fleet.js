@@ -611,7 +611,7 @@ module.exports = function register(ctx) {
     has(drwNew, "借用中，不可入池"); ok(!drwNew.includes("已关机"), "入池候选里不该再有已关机的组内服务器（#632）");
     has(drwNew, 'data-pl="promask" data-v="srv-d"');
     ok(!drwNew.includes('data-pl="promask" data-v="srv-e"'), "借用中组内服务器不应出现登记为常驻按钮");
-    has(drwNew, 'data-pl="demask" data-v="srv-c"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
+    has(drwNew, 'data-dem="ask" data-id="srv-c" data-where="pool"', "源自组内且未入池空闲主机应出现撤回常驻按钮");
     has(tips(drwNew), "主机上仍有 1 个在跑任务，暂不可撤回常驻");
     has(drwNew, 'href="#/hosts/scm/srv/srv-d"'); has(drwNew, 'href="#/hosts/scm"');
     has(drwNew, "检测到多个不同");
@@ -626,11 +626,16 @@ module.exports = function register(ctx) {
     await run(A, `poolAct("promgo", {v: "srv-d"})`);
     const promReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/promote')");
     ok(promReq && promReq[1]?.id === "srv-d" && promReq[1]?.confirmed === true, "登记载荷不对：" + JSON.stringify(promReq));
-    run(A, `poolAct("demask", {v: "srv-c"})`);
+    run(A, `fleetDemoteAct("ask", {id: "srv-c", where: "pool"})`);
     const drwDem = el(A, "drwp").innerHTML;
     clean(drwDem, "#434 撤回常驻确认弹窗");
-    has(drwDem, 'data-pl="demgo" data-v="srv-c"');
-    await run(A, `poolAct("demgo", {v: "srv-c"})`);
+    has(drwDem, 'data-dem="go" data-id="srv-c" data-where="pool"');
+    // #901 复审回归：poolLeave 清理 dem-pool 浮窗；再重新打开后执行提交
+    ok(run(A, 'POP?.k === "dem-pool" && POP?.route === location.hash'), "poolDrawer 撤回浮窗应绑定 dem-pool 与当前路由");
+    run(A, `const savedPM = PM; poolLeave(); PM = savedPM;`);
+    ok(run(A, "POP") === null, "poolLeave 必须清理已打开的 dem-pool 确认浮窗");
+    run(A, `fleetDemoteAct("ask", {id: "srv-c", where: "pool"})`);
+    await run(A, `fleetDemoteAct("go", {id: "srv-c", where: "pool"})`);
     const demReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/demote')");
     ok(demReq && demReq[1]?.id === "srv-c", "撤回载荷不对：" + JSON.stringify(demReq));
     run(A, "POSTED = []");
@@ -2132,5 +2137,128 @@ module.exports = function register(ctx) {
     const hN = page(CN, "#/hosts/scm");
     has(hN, 'data-kind="open" data-pool="pool-private"', "未查过平台余量时不应误拦 + 开新的");
     has(hN, "还能开 3 卡；端口自动挑");
+  });
+  ta("overview", "#901 平台服务器详情抽屉（srvDrawer）与关机拦截区的「撤回常驻」直达入口及权限边界", async () => {
+    const mkSnap = ({pool = null, hostPool = null, running = [], waiting = [], hostErr = null, regs = [], includeHost = true} = {}) => {
+      const S = JSON.parse(JSON.stringify(OV));
+      S.pool = pool;
+      S.regs = regs;
+      const srv = {
+        id: "srv-hosted", holder: "PERSON2", job: "PERSON2", label: "srv-hosted", ssh: "root@10.0.0.91", port: 15091,
+        pool: "pool-public", public: true, state: "idle", last: S.generated - 30, started: S.generated - 3600,
+        lease_end: S.generated + 86400 * 3, sample: {state: "idle", gpus: [{i: 0, name: "RTX 4090", used: 0, total: 24576, util: 0}], work: []},
+        guard: {status: "worker", on: false},
+        manage: {on: false, auto: false, opt_out: false, hosted: true, account: "bob", can_toggle: false, worker_up: true, state: "hosted", blocked: false, why: "已在主机清单 [[hosts]] 单独配置"},
+      };
+      S.fleet.servers = [...(S.fleet.servers || []).filter(x => x.id !== "srv-hosted"), srv];
+      S.hosts = (S.hosts || []).filter(x => x.id !== "srv-hosted");
+      if (includeHost) {
+        S.hosts.push({
+          id: "srv-hosted", label: "91（PERSON2）", worker_up: !hostErr, error: hostErr, log: [], done: [],
+          pool_id: hostPool ? hostPool.id : null, pool_label: hostPool ? hostPool.label : null,
+          caps: {source: "config", tenancy: "shared", link: "ssh", home: ["shared", "/data/me/labmon"]},
+          status: hostErr ? null : {t: S.generated - 10, info: {gpus: [{i: 0, uuid: "GPU-H", name: "RTX 4090", used: 0, total: 24576, util: 0}]}, running, waiting, external: []},
+        });
+      }
+      return S;
+    };
+
+    // 1. 内网管理员 + 算力池全删空（pool=null）+ 空闲：srvDrawer 直接展示可点「撤回常驻」，关机弹窗提前拦截并引导，确认后 POST api/fleet/demote
+    const SFree = mkSnap({pool: null});
+    const A = accCtx(SFree, ADMIN_ME, "#/hosts/scm");
+    run(A, `POSTED = []; COLLECTED = 0; collectNow = async () => { COLLECTED++; };`);
+    A.fetch = (u, o) => {
+      A.POSTED.push([u, o?.body ? JSON.parse(o.body) : null]);
+      return Promise.resolve({ok: true, json: async () => ({id: "srv-hosted", msg: "已撤回 srv-hosted 的常驻主机登记（恢复按组内服务器管理）"})});
+    };
+    const dFree = drw(A, "#/hosts/scm/srv/srv-hosted");
+    clean(dFree, "#901 srvDrawer 可撤回常驻");
+    has(dFree, 'data-dem="ask" data-id="srv-hosted" data-where="srv"', "空池空闲时 srvDrawer 应展示可点的撤回常驻按钮");
+    // 关机弹窗应提前拦截常驻主机并禁用关机提交
+    run(A, `fopAct("offpick", {ids: ["srv-hosted"]})`);
+    const dOff = el(A, "drwp").innerHTML;
+    clean(dOff, "#901 srvDrawer 关机常驻拦截弹窗");
+    has(dOff, "点击「撤回常驻」", "不在算力池时的关机弹窗应指引在当前抽屉点击撤回常驻");
+    ok(/data-fop="offgo"[^>]*disabled/.test(dOff), "已登记常驻的组内服务器在关机弹窗中应禁用确认关机按钮");
+    // 换人/换节点向导同步拦截常驻主机并禁用提交
+    run(A, `FWIZ = {kind: "swap", sid: "srv-hosted", pool: "pool-public", person: "NEWBIE", spec: null, ack: false, newp: "", adv: false, pv: {items: [{item: "端口", ok: true, note: "15091"}]}}; render(false);`);
+    const dWiz = el(A, "drwp").innerHTML;
+    has(dWiz, "点击「撤回常驻」撤回常驻登记，再换人");
+    ok(/data-fop="wizgo"[^>]*disabled/.test(dWiz), "换人向导应禁用已登记常驻主机的提交按钮");
+    run(A, `FWIZ = null;`);
+    // 点击撤回常驻 -> 弹出 popConfirm（绑定当前路由，切换抽屉自动关闭）-> 重新打开后确认提交 POST api/fleet/demote
+    run(A, `nav("#/hosts/scm/srv/srv-hosted")`);
+    run(A, `fleetDemoteAct("ask", {id: "srv-hosted", where: "srv"})`);
+    ok(run(A, 'POP?.k === "dem-srv" && POP?.route === "#/hosts/scm/srv/srv-hosted"'), "srvDrawer 撤回浮窗应绑定当前路由");
+    run(A, `nav("#/hosts/scm")`);
+    ok(run(A, "POP") === null, "关闭/切换抽屉时应自动关闭已打开的 dem-srv 确认浮窗");
+    run(A, `nav("#/hosts/scm/srv/srv-hosted")`);
+    run(A, `fleetDemoteAct("ask", {id: "srv-hosted", where: "srv"})`);
+    const dAsk = el(A, "drwp").innerHTML;
+    clean(dAsk, "#901 srvDrawer 撤回常驻确认弹窗");
+    has(dAsk, 'data-dem="go" data-id="srv-hosted" data-where="srv"');
+    has(dAsk, "撤回常驻主机");
+    await run(A, `fleetDemoteAct("go", {id: "srv-hosted", where: "srv"})`);
+    const demReq = run(A, "POSTED.find(x => x[0] === 'api/fleet/demote')");
+    ok(demReq && demReq[1]?.id === "srv-hosted", "应提交 POST api/fleet/demote：" + JSON.stringify(demReq));
+    ok(run(A, "COLLECTED") >= 1, "撤回成功后应触发快照刷新");
+    const dAfter = el(A, "drwp").innerHTML;
+    has(dAfter, "已撤回 srv-hosted 的常驻主机登记", "srvDrawer 应展示撤回成功回执");
+    ok(!dAfter.includes('data-dem="ask"'), "撤回成功后按钮应收起");
+
+    // 2. 内网管理员 + 仍在算力池中：置灰禁用「撤回常驻」并附「编辑算力池」直达入口，关机弹窗同步附直达链接
+    const SPool = mkSnap({
+      pool: {pools: [{id: "a100", label: "A100 池", hosts: [{id: "srv-hosted"}]}]},
+      hostPool: {id: "a100", label: "A100 池"},
+    });
+    const AP = accCtx(SPool, ADMIN_ME, "#/hosts/scm");
+    const dPool = drw(AP, "#/hosts/scm/srv/srv-hosted");
+    clean(dPool, "#901 srvDrawer 仍在算力池中");
+    ok(!dPool.includes('data-dem="ask"'), "仍在算力池中不可渲染可点撤回按钮");
+    has(dPool, "仍在算力池「A100 池」中，请先移出算力池后再撤回常驻");
+    has(dPool, 'data-drw="#/pool/edit/a100"', "仍在算力池中应附去编辑该池直达按钮");
+    run(AP, `fopAct("offpick", {ids: ["srv-hosted"]})`);
+    const dOffPool = el(AP, "drwp").innerHTML;
+    has(dOffPool, "仍在算力池「A100 池」中");
+    has(dOffPool, 'data-drw="#/pool/edit/a100"');
+    ok(/data-fop="offgo"[^>]*disabled/.test(dOffPool));
+
+    // 3. 内网管理员 + 不在池但有在跑/排队任务、未完成登记队列或离线不可核实：置灰禁用并附原因
+    const SRun = mkSnap({running: [{name: "j1"}], waiting: [{name: "j2"}]});
+    const dRun = drw(accCtx(SRun, ADMIN_ME, "#/hosts/scm"), "#/hosts/scm/srv/srv-hosted");
+    ok(!dRun.includes('data-dem="ask"'));
+    has(dRun, "主机上仍有 1 个在跑 / 1 个排队 任务，暂不可撤回常驻");
+    const SReg = mkSnap({regs: [{host: "srv-hosted", stale: false, queues: [{root: "/r", jobs: "q.txt", empty: false, sleeping: false}]}]});
+    const dReg = drw(accCtx(SReg, ADMIN_ME, "#/hosts/scm"), "#/hosts/scm/srv/srv-hosted");
+    ok(!dReg.includes('data-dem="ask"'));
+    has(dReg, "主机上仍有 1 条未完成登记队列，暂不可撤回常驻");
+    const SErr = mkSnap({hostErr: "ssh timeout"});
+    const dErr = drw(accCtx(SErr, ADMIN_ME, "#/hosts/scm"), "#/hosts/scm/srv/srv-hosted");
+    ok(!dErr.includes('data-dem="ask"'));
+    has(dErr, "无法读取主机任务状态（离线或采集失败），暂不可撤回常驻");
+
+    // 4. 公网管理员（即便 ops=true）：置灰禁用并提示仅内网可操作，关机拦截提示标明须在内网入口撤回
+    const PUB = accCtx(SFree, {...ADMIN_ME, entry: "public", ops: true}, "#/hosts/scm");
+    const dPub = drw(PUB, "#/hosts/scm/srv/srv-hosted");
+    clean(dPub, "#901 公网管理员 srvDrawer");
+    ok(!dPub.includes('data-dem="ask"'), "公网管理员不可点击撤回常驻");
+    has(dPub, "仅内网管理员入口可撤回常驻登记");
+    run(PUB, `fopAct("offpick", {ids: ["srv-hosted"]})`);
+    const dPubOff = el(PUB, "drwp").innerHTML;
+    has(dPubOff, "请先在内网入口的当前抽屉「调度接入」处撤回常驻登记，再关机");
+    ok(/data-fop="offgo"[^>]*disabled/.test(dPubOff));
+
+    // 5. 普通用户（即便本人持有）：绝不展示撤回常驻按钮或提示
+    const SUser = mkSnap({pool: null});
+    SUser.fleet.scope = "self";
+    const U = accCtx(SUser, {...OWNER_ME, admin: false, fleet_person: "PERSON2"}, "#/hosts/scm");
+    const dUser = drw(U, "#/hosts/scm/srv/srv-hosted");
+    clean(dUser, "#901 普通用户 srvDrawer");
+    ok(!dUser.includes("撤回常驻") && !dUser.includes("data-dem"), "普通用户绝不可见撤回常驻入口");
+
+    // 6. 仅 (ssh,port) 撞车但 D.hosts 无同 id 主机时，不误展示撤回按钮
+    const SNoHost = mkSnap({includeHost: false});
+    const dNoHost = drw(accCtx(SNoHost, ADMIN_ME, "#/hosts/scm"), "#/hosts/scm/srv/srv-hosted");
+    ok(!dNoHost.includes("撤回常驻"), "D.hosts 无同 id 主机时不得误展示撤回常驻");
   });
 };

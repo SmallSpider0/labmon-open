@@ -593,6 +593,9 @@ document.addEventListener("click", e => {
   if (tko) { const f = ST.get("cardOpen", {}), k = "tk:" + tko.dataset.tkopen; f[k] = !f[k]; ST.set("cardOpen", f); return render(false); }   // 总览任务卡折起的行（#605）
   const plb = e.target.closest?.("[data-pl]");
   if (plb) { if (!plb.disabled) poolAct(plb.dataset.pl, plb.dataset); return; }
+  const dm = e.target.closest?.("[data-dem]");
+  if (dm && LANOFF() && dm.dataset.dem === "go") return noNet(e, dm);
+  if (dm) { if (!dm.disabled) fleetDemoteAct(dm.dataset.dem, dm.dataset); return; }
   const fm = e.target.closest?.("[data-fman]");
   if (fm && LANOFF() && fm.dataset.fman === "go") return noNet(e, fm);
   if (fm) { if (!fm.disabled) manageAct(fm.dataset.fman, fm.dataset); return; }

@@ -396,14 +396,49 @@ def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) ->
 
 
 def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
-    """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434）。"""
+    """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434、#901）。"""
     if kind not in ("off", "swap", "move") or not ids:
         return
     hf = C.hosts_file()
-    raw_hosts = [dict(h) for h in (C._read_toml(hf).get("hosts") or []) if isinstance(h, dict)] if hf.exists() else []
-    hosted = [s["id"] for s in cfg.get("servers") or [] if s["id"] in ids and C.member_manage_state(s, raw_hosts).get("hosted")]
-    if hosted:
-        raise P.PlatformError(f"{'、'.join(hosted)} 已登记为常驻主机 [[hosts]]：请先在算力池管理中移出算力池并撤回常驻登记，再{OP_NAMES[kind]}")
+    raw = C._read_toml(hf) if hf.exists() else {}
+    raw_hosts = [dict(h) for h in (raw.get("hosts") or []) if isinstance(h, dict)]
+    hosted_srvs = [s for s in cfg.get("servers") or [] if s["id"] in ids and C.member_manage_state(s, raw_hosts).get("hosted")]
+    if not hosted_srvs:
+        return
+    try:
+        pm = C.pools(raw)
+    except C.ConfigError:
+        raw_pools = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+        pm = {
+            str(pid): {"hosts": [str(x) for x in pval["hosts"]]}
+            for pid, pval in raw_pools.items()
+            if isinstance(pval, dict) and isinstance(pval.get("hosts"), list)
+        }
+    pooled_ids = {hid for pcfg in pm.values() for hid in pcfg.get("hosts") or ()}
+    hosted_ids: list[str] = []
+    any_in_pool = False
+    all_gui_demote = True
+    for s in hosted_srvs:
+        sid = str(s["id"])
+        hosted_ids.append(sid)
+        h = next((x for x in raw_hosts if str(x.get("id") or "") == sid), None)
+        if h is None:
+            pair = C._ssh_port_pair(s)
+            if pair is not None:
+                h = next((x for x in raw_hosts if not x.get("returned") and C._ssh_port_pair(x) == pair), None)
+        hid = str(h.get("id") or "") if h is not None else ""
+        if sid in pooled_ids or (hid and hid in pooled_ids):
+            any_in_pool = True
+        if not (h is not None and hid == sid and not h.get("returned")):
+            all_gui_demote = False
+    names = "、".join(hosted_ids)
+    if any_in_pool:
+        if all_gui_demote:
+            raise P.PlatformError(f"{names} 已登记为常驻主机 [[hosts]] 且仍在算力池中：请先移出算力池，再在服务器或主机详情中撤回常驻登记，然后{OP_NAMES[kind]}")
+        raise P.PlatformError(f"{names} 已登记为常驻主机 [[hosts]] 且仍在算力池中：请先移出算力池，并在 hosts.toml 的 [[hosts]] 中移除对应常驻登记，然后{OP_NAMES[kind]}")
+    if all_gui_demote:
+        raise P.PlatformError(f"{names} 已登记为常驻主机 [[hosts]]：请先在当前服务器或主机详情中点击「撤回常驻」撤回常驻登记，再{OP_NAMES[kind]}")
+    raise P.PlatformError(f"{names} 已登记为常驻主机 [[hosts]]：请先在 hosts.toml 的 [[hosts]] 中移除对应常驻登记，再{OP_NAMES[kind]}")
 
 
 def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
