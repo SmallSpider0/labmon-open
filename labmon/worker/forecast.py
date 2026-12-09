@@ -314,6 +314,12 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             y["_live_i"] = len(live_out)
             live_out.append(ly)
     _ps_init_live(S["jobs"], now, cache=ps_cache)
+    if live_out is not None:
+        for y in S["jobs"]:
+            if y.get("_ps") and y.get("_live_i") is not None:
+                d0_eff = y["_ps"][1] * y["_ps"][2]
+                if _fin(d0_eff) and d0_eff > 0:
+                    live_out[y["_live_i"]]["_ps_d0"] = float(d0_eff)
     sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     t = now
     prev_t = [now]
@@ -798,7 +804,8 @@ def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
             y["_ps"] = [float(now), max(0.0, rem - (now - lt) / (d0 * of)) if now > lt else rem, d0, of]
         elif y.get("durk") is not None or y.get("util") is not None:
             f0 = _ps_factor(y, all_j, model, cache)
-            _ps_init_job(y, now, (rt1 - now) / f0, f0)
+            d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - now) / f0
+            _ps_init_job(y, now, d0, f0)
 
 
 def _ps_has_scaled(jobs):
@@ -980,7 +987,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
-    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx = [], 0, {}, {}, {}, {}, []
+    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map = [], 0, {}, {}, {}, {}, [], {}
     for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -1007,6 +1014,8 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             u_j = y.get("use") or {}
             if u_j.get("ram_peak") is not None or u_j.get("ram") is not None:
                 ram_hint[str(jidx)] = [rsrc, max(float(u_j.get("ram_peak") or 0.0), float(u_j.get("ram") or 0.0))]
+        if (nrun is None or pos_i < nrun) and not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
+            ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
         if nrun is None or pos_i < nrun:
             kept_run += 1
     hw_vram = (min((c.get("hw_total") or c.get("total") or 0.0) for c in S["cards"]) / 1024.0) if S["cards"] else None
@@ -1028,6 +1037,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             **({"job_util": job_util} if job_util else {}),
             **({"reclaim": rec_map} if rec_map else {}),
             **({"vrel": vrel_idx} if vrel_idx else {}),
+            **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run,
             **({"plan_runs": plan_runs} if plan_runs else {}), **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
@@ -1041,12 +1051,14 @@ def room_key(v):
     rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
-    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim")}
+    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0")}
     extra = {}
     if "plan_runs" in v:
         extra["plan_runs"] = pr
     if isinstance(v.get("est_t1"), dict):
         extra["est_t1"] = {k: m(val) for k, val in v["est_t1"].items() if _fin(val)}
+    if isinstance(v.get("ps_d0"), dict):
+        extra["ps_d0"] = {k: m(val) for k, val in v["ps_d0"].items() if _fin(val)}
     if isinstance(v.get("job_util"), dict):
         extra["job_util"] = {k: round(float(val) / 5) for k, val in v["job_util"].items() if _fin(val)}
     if isinstance(v.get("reclaim"), dict):
@@ -1092,6 +1104,7 @@ class _RoomHost:
         ju_map = v.get("job_util") if isinstance(v.get("job_util"), dict) else {}
         rc_map = v.get("reclaim") if isinstance(v.get("reclaim"), dict) else {}
         vr_set = set(v.get("vrel") or ()) if isinstance(v.get("vrel"), list) else set()
+        d0_map = v.get("ps_d0") if isinstance(v.get("ps_d0"), dict) else {}
         self.unk_n = 0
         for n, r in enumerate(v.get("jobs") or ()):
             y = dict(zip(ROOM_JOB, r))
@@ -1122,6 +1135,9 @@ class _RoomHost:
                     extra_y["reclaim"] = cleaned_r
             if n in vr_set:
                 extra_y["vrel"] = True
+            d0_v = d0_map.get(str(n))
+            if _fin(d0_v) and float(d0_v) > 0:
+                extra_y["_ps_d0"] = float(d0_v)
             if self.ufull_init and (self.nrun is None or n < self.nrun) and (set(gs) & self.ufull_init) and n not in vr_set:
                 extra_y["_uf_init"] = True
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=None, gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
@@ -1493,6 +1509,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     dset = _sim_dead_deps(lists, ends, dead, dead_deps)
     H = {h: _RoomHost(v) for h, v in views.items() if v}
     ev = [u for x in H.values() for u in x.times()]
+    ev += [y["t0"] for x in H.values() for y in x.own if y.get("t0") is not None and now < y["t0"] < now + horizon]
     ev += [row[2] for row in active_peer if row[2] is not None and now < row[2] < now + horizon]
     ev += [row[3] for row in active_peer if row[3] is not None and now < row[3] < now + horizon]
     ev += [row[1] for row in active_starve_ext if row[1] is not None and now < row[1] < now + horizon]
@@ -1836,8 +1853,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     dirty |= vr_j | vr_o
                     own_ch = ch_j or ch_o
                     for y in V.own:
-                        rt1 = _rel_t1(y)
-                        if rt1 is not None and pt < rt1 <= t and not y.get("hold"):
+                        rt1, t0_y = _rel_t1(y), y.get("t0")
+                        if not y.get("hold") and ((rt1 is not None and pt < rt1 <= t) or (t0_y is not None and pt < t0_y <= t and (rt1 is None or rt1 > t))):
                             dirty.update(y.get("gpus") or ())
                     if own_ch:
                         V.ver += 1

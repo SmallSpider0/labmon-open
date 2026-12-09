@@ -1890,6 +1890,50 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
                                   [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("fast", 60.0, durk=dk_lt1)]}], set())
         self.assertEqual(round((o_lt[0]["t1"] - now) / 60, 1), 50.0)
 
+    def test_shared_room_ps_d0_prevents_double_scaling_in_backlog(self):
+        # 复审回归 P1（#478）：shared_room 透传已结算 PS 结果 + ps_d0，经 backlog_sched 绝不二次缩放压低 t1/reclaim/ends
+        w, t0, rt = self.w, self.hosts.now(), self.d / "p_d0"
+        (rt / "jobs").mkdir(parents=True)
+        (rt / "jobs" / "loc.txt").write_text("co_s2|true   # vram=10 est_min=30\n", encoding="utf-8")
+        (rt / "jobs" / "sh.txt").write_text("sh1|true   # vram=10 est_min=10\n", encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "ql", "root": str(rt), "jobs": "jobs/loc.txt", "project": "pa"})
+        q_sh = dict(self.m.load_queue({"_slug": "qs", "root": str(rt), "jobs": "jobs/sh.txt", "project": "pb"}), shared="pool1")
+        for qx in (q_loc, q_sh):
+            os.makedirs(qx["state"], exist_ok=True)
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "total": 49140.0, "used": 15000.0, "free": 34140.0, "util": 60.0}],
+                  "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w.hist = [usage_row("r_s1", "pa", t0 - 9000, t0 - 5400, v_back=0, v_tail=20.0, gpus=["G0"]),
+                  usage_row("r_s2", "pa", t0 - 8000, t0 - 4400, v_back=0, v_tail=20.0, gpus=["G0"]),
+                  usage_row("co_s1", "pa", t0 - 5000, t0 - 3200, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"])]
+        w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_s3", "t0": t0, "gpus": ["G0"], "ngpu": 1,
+                           "est": {"vram": 15.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
+                           "use": {"vram_by": {"G0": 15000.0}, "t": t0}}
+        w.run_end = lambda j, t: t0 + 3600.0
+        w.queue_durs([q_loc, q_sh])
+        req_co = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="co_s2", cmd="true"))
+        w.prep(req_co, t0, {})
+        w.shared_peers = lambda q: {"t": {"take": True}}
+        w.forecast([q_loc, q_sh], [req_co], {}, t0, self.m.POLICY)
+        self.assertEqual(w.shv.get("ps_d0"), {"0": 3600})
+        # 1) 真实 w.shv 喂入 backlog_sched：co_s2 于 36m 退出后，r_s3 保持 66.0m、vram 回收保持 49.0m（绝非二次缩放为 61.0m / 44.0m）
+        o_bl1, _ = self.m.backlog_sched(t0, [
+            {"key": "q_dep", "project": "pc", "par": 1, "since": t0, "run": [], "hosts": ["t"], "jobs": [self._job("dep_r", 10.0, vram=10.0, deps=["pa/r_s3"])]},
+            {"key": "q_big", "project": "pd", "par": 1, "since": t0, "run": [], "hosts": ["t"], "jobs": [self._job("big_v", 10.0, vram=35.0)]},
+        ], {"t": w.shv}, ends={("pa", "r_s3"): w.ends[("pa", "r_s3")]})
+        m_bl1 = {e["name"]: round((e["t0"] - t0) / 60, 1) for e in o_bl1}
+        self.assertEqual((m_bl1["dep_r"], m_bl1["big_v"]), (66.0, 49.0))
+        # 2) 双在跑任务（零本机排队 book=[]）：r0(60m, 60%) + r1(10m, 60%) -> w.ends=51.67m，经 w.shv 进 backlog_sched 后仍保持 51.67m（绝非 44.72m）
+        w.running["r1"] = {"key": "r1", "kind": "queue", "project": "pb", "name": "peer10", "t0": t0, "gpus": ["G0"], "ngpu": 1,
+                           "est": {"vram": 10.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
+                           "use": {"vram_by": {"G0": 10000.0}, "t": t0}}
+        w.run_end = lambda j, t: t0 + (3600.0 if j["name"] == "r_s3" else 600.0)
+        w.forecast([q_sh], [], {}, t0, self.m.POLICY)
+        self.assertAlmostEqual((w.ends[("pa", "r_s3")] - t0) / 60, 51.67, places=1)
+        o_bl2, _ = self.m.backlog_sched(t0, [
+            {"key": "q_dep", "project": "pc", "par": 1, "since": t0, "run": [], "hosts": ["t"], "jobs": [self._job("dep2", 10.0, vram=10.0, deps=["pa/r_s3"])]},
+        ], {"t": w.shv}, ends={("pa", "r_s3"): w.ends[("pa", "r_s3")]})
+        self.assertAlmostEqual((o_bl2[0]["t0"] - t0) / 60, 51.67, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
