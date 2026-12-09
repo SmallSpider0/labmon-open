@@ -712,6 +712,7 @@ class TestCli(unittest.TestCase):
         self.assertEqual(sig_calls[0], 1)
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX 信号与 /proc 进程探测")
 class TestRelayEndToEndBoard(unittest.TestCase):
     """真实临时看板（FX.board）+ 本机 python 充当远端 kernel：中继经 client.call 上报、收尾与远程 stop。"""
 
@@ -1035,10 +1036,14 @@ class TestRelayEndToEndBoard(unittest.TestCase):
 
         boot_a = "550e8400-e29b-41d4-a716-446655440000"
 
+        def _spawn_until(flag: Path):
+            p = _spawn(f"import os, time\nwhile not os.path.exists({str(flag)!r}):\n    time.sleep(0.05)\n")
+            self.addCleanup(_reap, p)
+            return p
+
         # 1) 同 VM 脱离后重连同一个在跑进程：复用同一 (boot_id, pid, starttime)，不写 rc=-1 failed，最终仅一条 done
         flag1 = self.td / "done1"
-        proc1 = _spawn(f"import os, time\nwhile not os.path.exists({str(flag1)!r}):\n    time.sleep(0.05)\n")
-        self.addCleanup(_reap, proc1)
+        proc1 = _spawn_until(flag1)
         rc1 = self._relay(_runner_with_boot(boot_a, starttime_fallback=1001, detach_on_probe=2),
                           pid=proc1.pid, host_id="colab-reconn", job="exp-keep")
         self.assertEqual(rc1, 128 + signal.SIGINT)
@@ -1064,13 +1069,15 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual(usage_rows[0]["s"], round(start_ts_1))
 
         # 2) 同 VM 在上一个任务正常 closing=True 后立刻重跑同名短任务（新进程不同 pid/starttime）：自然换新 instance_id，不撞 closing / 10s 幂等窗口
-        # SQLite usage 按 (host, round(start_ts), name, root, queue) 整秒去重；跨过上一轮整秒桶（仍远在 10s 窗口内）避免亚秒碰撞合并
-        while time.time() < round(start_ts_1) + 0.6:
-            time.sleep(0.02)
-        proc_rerun = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc_rerun)
-        rc_rerun = self._relay(_runner_with_boot(boot_a, starttime_fallback=1002),
-                               pid=proc_rerun.pid, host_id="colab-reconn", job="exp-keep")
+        # 确定性拨快墙钟 +3s（仍在 10s 幂等窗口内，但严格跨过上一轮整秒桶，避免亚秒碰撞且零 wall-clock sleep，#897 1d）
+        flag2 = self.td / "done2"
+        proc_rerun = _spawn_until(flag2)
+        real_time = time.time
+        with mock.patch.object(time, "time", lambda: real_time() + 3.0):
+            rc_rerun = self._relay(
+                _runner_with_boot(boot_a, starttime_fallback=1002, on_first_probe=lambda: flag2.write_text("ok")),
+                pid=proc_rerun.pid, host_id="colab-reconn", job="exp-keep",
+            )
         self.assertEqual(rc_rerun, 0)
         rec_rerun = EP.load_json(EP._file("colab-reconn"), None)
         self.assertNotEqual(rec_rerun["instance_id"], iid1)
@@ -1079,8 +1086,7 @@ class TestRelayEndToEndBoard(unittest.TestCase):
 
         # 3) 同 VM 脱离后超过 ttl_s 被误结转为 failed，再重连同一个进程并完成：撤销超时失败行，仅留唯一 done
         flag3 = self.td / "done3"
-        proc_to = _spawn(f"import os, time\nwhile not os.path.exists({str(flag3)!r}):\n    time.sleep(0.05)\n")
-        self.addCleanup(_reap, proc_to)
+        proc_to = _spawn_until(flag3)
         self.assertEqual(
             self._relay(_runner_with_boot(boot_a, starttime_fallback=2001, detach_on_probe=2),
                         pid=proc_to.pid, host_id="colab-reconn-to", job="exp-to"),
@@ -1105,10 +1111,10 @@ class TestRelayEndToEndBoard(unittest.TestCase):
                         pid=proc_sw1.pid, host_id="colab-switch", job="exp-sw-old"),
             128 + signal.SIGINT,
         )
-        proc_sw2 = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc_sw2)
+        flag4 = self.td / "done4"
+        proc_sw2 = _spawn_until(flag4)
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=3002),
+            self._relay(_runner_with_boot(boot_a, starttime_fallback=3002, on_first_probe=lambda: flag4.write_text("ok")),
                         pid=proc_sw2.pid, host_id="colab-switch", job="exp-sw-new"),
             0,
         )
@@ -1125,10 +1131,10 @@ class TestRelayEndToEndBoard(unittest.TestCase):
                         pid=proc_old.pid, host_id="colab-reboot", job="exp-old"),
             128 + signal.SIGINT,
         )
-        proc_new = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc_new)
+        flag5 = self.td / "done5"
+        proc_new = _spawn_until(flag5)
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_b, starttime_fallback=4001),
+            self._relay(_runner_with_boot(boot_b, starttime_fallback=4001, on_first_probe=lambda: flag5.write_text("ok")),
                         pid=proc_new.pid, host_id="colab-reboot", job="exp-new"),
             0,
         )
@@ -1139,10 +1145,10 @@ class TestRelayEndToEndBoard(unittest.TestCase):
                          {"exp-old": ("failed", "-1"), "exp-new": ("done", "0")})
 
         # 6) 显式 --instance-id 覆盖远端 boot_id
-        proc_exp = _spawn("import time; time.sleep(0.5)")
-        self.addCleanup(_reap, proc_exp)
+        flag6 = self.td / "done6"
+        proc_exp = _spawn_until(flag6)
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=5001),
+            self._relay(_runner_with_boot(boot_a, starttime_fallback=5001, on_first_probe=lambda: flag6.write_text("ok")),
                         pid=proc_exp.pid, host_id="colab-override", job="exp-ovr", instance_id="manual-id-99"),
             0,
         )

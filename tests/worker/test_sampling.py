@@ -20,6 +20,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import Clock, running_job, usage_row, worker_module  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class UsageTest(unittest.TestCase):
@@ -862,10 +863,10 @@ class PressTest(UnitBase):
         th = self.w.throttle(self.hosts.now())
         self.assertTrue(th["alert"])
         self.assertEqual(th["for"], self.m.THR_HOLD_S)
-        Path(self.w.p.status).write_text(json.dumps({"t": self.hosts.now(), "running": [], "throttle": th}))
+        write_atomic(Path(self.w.p.status), json.dumps({"t": self.hosts.now(), "running": [], "throttle": th}))
         w2 = self.hosts.worker("t")                                         # 升级、重启：起点沿用，告警不从头计时
         self.assertEqual(w2.thr_since, th["since"])
-        Path(self.w.p.status).write_text(json.dumps({"t": self.hosts.now() - 3600, "running": [], "throttle": th}))
+        write_atomic(Path(self.w.p.status), json.dumps({"t": self.hosts.now() - 3600, "running": [], "throttle": th}))
         self.assertIsNone(self.hosts.worker("t").thr_since)                # 停久了：不沿用
         self.counters(periods=1900, throttled=630)                          # 缓过来（5%）：这一段结束
         self.w.press(self.hosts.advance(60))
@@ -1058,6 +1059,7 @@ class PressTest(UnitBase):
                 Path(q["state"], "current").unlink()
         self.assertEqual([Path(q["root"], n + ".out").read_text().strip() for n in "ab"], ["3 3 4 6", "1 8 4 6"])
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_peers_read_status_with_press_fields(self):
         # 别的主机写的状态带 info.press、运行中任务带读写，用量记录有新字段也有旧行：本机照常读进份额与历史、写出自己的 info.press
         o = {"thr": 2.0, "psi": None, "nfs": {"path": "/data", "addr": "192.0.2.7", "ms": 4.0, "ops": 1.0, "mib": 0.5, "base": 20.0, "n": 3, "need": 288, "floor": 20},

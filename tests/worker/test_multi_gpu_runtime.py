@@ -26,6 +26,7 @@ from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as WCTL  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class MultiGpuRuntimeCoreTest(UnitBase):
@@ -193,6 +194,7 @@ class MultiGpuRuntimeCoreTest(UnitBase):
                          [("GPU-c0", "job", "own_mp", 8100.0), ("GPU-c1", "job", "own_mp", 6000.0)])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 进程组/孤儿信号清理依赖 Linux")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX setsid/killpg 与 SIGKILL 孤儿进程树")
     def test_p0_4_orphan_rank_cleanup_and_stop_void_escalation_and_ka_protect(self):
         """项 4：主进程退出后残留抗 SIGTERM 孤儿进程自动 SIGTERM→SIGKILL 清理再按原退出码 finish；stop_job/void_job 升级强杀；保护保活 PGID。"""
         self._set_4gpu()
@@ -669,7 +671,7 @@ class HeterogeneousPoolEndToEndTest(UnitBase):
         now = self.hosts.now()
         pol = {"pool": "mix", "pool_hosts": ["h4", "h1"], "claim": [{"pool": "mix"}]}
         w4 = self.hosts.worker("h4")
-        Path(w4.p.sched).write_text(json.dumps(pol))
+        write_atomic(Path(w4.p.sched), json.dumps(pol))
         w4.info = {
             "gpus": [{"i": i, "uuid": "G4-%d" % i, "name": "A100", "total": 40960.0, "free": 40960.0} for i in range(4)],
             "mem": {"limit": 128.0, "used": 4.0, "anon": 2.0}, "cpu_quota": 32.0,
@@ -883,6 +885,7 @@ class PreReviewSweepRegressionTest(UnitBase):
         self.assertNotIn("or|j_o", self.w.running)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 进程成员解析测试依赖 Linux")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.getpgrp 进程组语义")
     def test_osutil_subreaper_reparent_exited_slot_and_perm_error_resilience(self):
         """#107-6/#108-4：subreaper 托管孤儿不被 worker_excl 吞掉；已退 slot 同 pgid 孤儿检出；PermissionError 不中断补杀。"""
         wpid = os.getpid()
@@ -1044,7 +1047,7 @@ class PreReviewSweepRegressionTest(UnitBase):
         now = self.hosts.now()
         pol = {"pool": "mix", "pool_hosts": ["h4", "h2"], "claim": [{"pool": "mix"}]}
         w4 = self.hosts.worker("h4")
-        Path(w4.p.sched).write_text(json.dumps(pol))
+        write_atomic(Path(w4.p.sched), json.dumps(pol))
         w4.info = {
             "gpus": [{"i": i, "uuid": "G4-%d" % i, "name": "A100", "total": 40960.0, "free": 40960.0} for i in range(4)],
             "mem": {"limit": 128.0, "used": 4.0, "anon": 2.0}, "cpu_quota": 32.0,
@@ -1181,6 +1184,7 @@ class PreReviewSweepRegressionTest(UnitBase):
             self.assertEqual(jobs4["g4"]["gpus"], jobs4["g1"]["gpus"])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX 隔离 /proc 僵尸进程组回归依赖 Linux")
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX fork/killpg 僵尸进程组")
     def test_osutil_is_pgrp_alive_isolated_proc_excludes_zombie_group(self):
         """PR #900 R2 P2-1（切面 A）：LABMON_PROC 指向不存在的隔离目录（如 no_host）时，纯僵尸进程组绝不可误判存活；真实活孤儿仍判活。"""
         # 构造未 wait 回收的纯僵尸进程组（start_new_session=True，子进程立刻退出成为本进程未回收僵尸）

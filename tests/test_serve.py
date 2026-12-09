@@ -2860,7 +2860,7 @@ class OverviewTest(unittest.TestCase):
                                                "jobs": [{"name": "j1", "t0": now - 3600, "t1": now + 600, "gpus": [0], "run": True},
                                                         {"name": "j2", "t0": now + 600, "t1": now + 1200, "gpus": [0], "after": [["a1", "x"]]}]}]}
             st["info"]["disk"] = [{"path": str(d / "alice"), "free": 200, "total": 1000}]
-            (wh / "status.json").write_text(json.dumps(st))
+            write_atomic(wh / "status.json", json.dumps(st))
             ix = d / "alice" / "labmon" / "disk"
             ix.mkdir(parents=True)
             (ix / "index.json").write_text(json.dumps({"root": str(d), "host": "here", "t": now, "split": [], "units": {
@@ -2970,7 +2970,7 @@ class RegsTest(unittest.TestCase):
     def test_active_status_returned_files_and_stale(self):
         st_q = {"root": "/r/p1", "jobs": "jobs/a.txt", "gpus": [0], "project": "p1", "stop": "boundary", "empty": True, "dur": {}}
         (self.home / "a").mkdir(parents=True)
-        (self.home / "a" / "status.json").write_text(json.dumps(fake_status(host="a", queues=[st_q])))
+        write_atomic(self.home / "a" / "status.json", json.dumps(fake_status(host="a", queues=[st_q])))
         self.reg("a", "only_in_file", root="/r/x", jobs="jobs/x.txt", project="p9")          # a 有状态：登记取状态，不读文件
         self.reg("b", "b1", root="/r/p1", jobs="jobs/b.txt", project="p1", added="2026-11-10 09:00")   # b 的 worker 没写过状态：读文件
         self.reg("gone", "g1", root="/r/p1", jobs="jobs/g.txt", project="p1", stop="term")
@@ -3049,7 +3049,7 @@ class RegsTest(unittest.TestCase):
         for h, added in (("a", 1_800_000_600), ("b", 1_800_000_000)):
             (self.home / h).mkdir(parents=True)
             q = {"root": "/r/p", "jobs": "jobs/q.txt", "gpus": None, "project": "p1", "stop": "boundary", "empty": False, "added_t": added, "dur": {}}
-            (self.home / h / "status.json").write_text(json.dumps(fake_status(host=h, queues=[q])))
+            write_atomic(self.home / h / "status.json", json.dumps(fake_status(host=h, queues=[q])))
         regs = O.collect([], use_ssh=False)["regs"]
         self.assertEqual({x["host"]: x["queues"][0]["added_t"] for x in regs if x["host"] in ("a", "b")}, {"a": 1_800_000_600, "b": 1_800_000_000})
         (self.d / "m.toml").write_text(f'id = "p1"\nout_dir = "{self.d / "out"}"\n')
@@ -3194,7 +3194,7 @@ class RegsTest(unittest.TestCase):
         for h in ("a", "b"):
             (self.home / h).mkdir(parents=True)
             q = {"root": f"/r/{h}", "jobs": "jobs/q.txt", "gpus": None, "project": "p1", "stop": "boundary", "empty": False, "dur": {}}
-            (self.home / h / "status.json").write_text(json.dumps(fake_status(host=h, queues=[q])))
+            write_atomic(self.home / h / "status.json", json.dumps(fake_status(host=h, queues=[q])))
             self.reg(h, "q", root=f"/r/{h}", jobs="jobs/q.txt", project="p1")
         self.assertEqual({x["host"]: len(x["queues"]) for x in O.collect([], use_ssh=False)["regs"] if x["queues"] is not None}, {"a": 1, "b": 1, "c": 0})
 
@@ -3300,7 +3300,7 @@ class RelaunchTest(unittest.TestCase):
                 hd = wh / "hosts" / "h1"
                 hd.mkdir(parents=True)
                 now = time.time()
-                (hd / "status.json").write_text(json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
+                write_atomic(hd / "status.json", json.dumps({"t": now - 400, "pid": wk.pid, "running": [], "external": [], "waiting": []}))
                 (hd / "worker.log").write_text("2026-12-04 10:00:00 这一轮用了 290 秒（超过 60 秒）：推演 280 秒\n"
                                                "2026-12-04 10:00:01 清单 /data/other-user/secret/jobs.txt 文件有变动\n")
                 h = {"id": "h1", "label": "H1", "worker_home": str(wh), "ssh": None, "port": 22, "worker": "auto"}

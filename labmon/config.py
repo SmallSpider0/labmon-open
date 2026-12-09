@@ -7,10 +7,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import datetime
 import difflib
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import lock_file, unlock_file
 import hashlib
 import functools
 import ipaddress
@@ -342,6 +339,7 @@ class _HostsLock:
         self._r = threading.RLock()
         self._depth = 0
         self._fh = None
+        self._tok = None
 
     def __enter__(self):
         self._r.acquire()
@@ -350,7 +348,7 @@ class _HostsLock:
                 state_root().mkdir(parents=True, exist_ok=True)
                 fh = open(state_root() / "hosts.lock", "a")
                 try:
-                    fcntl.flock(fh, fcntl.LOCK_EX)
+                    tok = lock_file(fh)
                 except BaseException:
                     fh.close()
                     raise
@@ -358,6 +356,7 @@ class _HostsLock:
                 self._r.release()
                 raise
             self._fh = fh
+            self._tok = tok
         self._depth += 1
         return self
 
@@ -365,7 +364,12 @@ class _HostsLock:
         self._depth -= 1
         if self._depth == 0:
             fh, self._fh = self._fh, None
-            fh.close()                                   # 关了就放掉 flock
+            tok, self._tok = self._tok, None
+            try:
+                unlock_file(tok)
+            finally:
+                if fh is not None:
+                    fh.close()
         self._r.release()
 
 

@@ -409,7 +409,8 @@ class BackupTest(Base):
         # 恢复：旧的挪到旁边、保留这台身份；账号库照旧 600（umask 022 下也是，Codex #188）；以备用起来，读到租约空了才接管（Codex #188：
         # 原来的主还在时，恢复出的那台不能凭标记先当主、在第一次读租约之前就起采集与组内服务器线程）
         out = BK.make(str(self.d))
-        self.assertEqual(out.stat().st_mode & 0o777, 0o600)                   # 包里有账号库的哈希：只给自己读
+        if sys.platform != "win32":
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)                   # 包里有账号库的哈希：只给自己读
         self.use("b")
         (self.d / "b" / "old.txt").write_text("b 原来的")
         with mock.patch.object(S, "installed", return_value=True):
@@ -421,7 +422,8 @@ class BackupTest(Base):
                 msg = BK.restore(str(out), t=time.time())
         finally:
             os.umask(old)
-        self.assertEqual((self.d / "b" / "users.json").stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            self.assertEqual((self.d / "b" / "users.json").stat().st_mode & 0o777, 0o600)
         self.assertIn("这台是 b-1", msg)
         self.assertEqual(json.loads((self.d / "b" / "overview" / "snapshot.json").read_text()), {"generated": 1})
         self.assertFalse((self.d / "b" / "old.txt").exists())
@@ -510,7 +512,8 @@ class BackupTest(Base):
             self.assertEqual(rc, 0, msg)
             self.assertIn("取到", msg)
             self.assertEqual(len(BK.listing(dest)), 2)
-            self.assertEqual(BK.listing(dest)[-1].stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(BK.listing(dest)[-1].stat().st_mode & 0o777, 0o600)
             self.assertIn("state/overview/snapshot.json", self.members(BK.listing(dest)[-1].read_bytes()))
             self.assertEqual(BK.pull("http://127.0.0.1:9", d=dest)[0], 0)          # 连不上：跳过
         with mock.patch.dict(os.environ, {"LABMON_TOKEN": "bad"}):

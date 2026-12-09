@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests import fixtures
+from labmon.state import write_atomic  # noqa: E402
 
 T0 = 1_760_000_000.0
 
@@ -1103,7 +1104,7 @@ class PersonalHostShareP2Test(unittest.TestCase):
         qdir = hdir / "queues"
         qdir.mkdir(parents=True)
         # 预写旧 sched.json（仍允许 p-alice）
-        (hdir / "sched.json").write_text(json.dumps({
+        write_atomic(hdir / "sched.json", json.dumps({
             "allowed_projects": ["p-alice", "p-bob"],
             "owner_projects": ["p-bob"],
             "standalone": True,

@@ -22,8 +22,10 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 from fixtures import WORKER, load_worker, pid_alive  # noqa: E402
 from helpers import WorkerBase, UnitBase  # noqa: E402
 from labmon import probe as P  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
 class WorkerTest(WorkerBase):
     def test_parallel_queues_marks_and_probe(self):
         a = self.queue("a", [f"a1|{self.gate()}; echo $X $CUDA_VISIBLE_DEVICES   # est_min=1", "a2|exit 3"], env="X=从env来\n")
@@ -158,7 +160,7 @@ class WorkerTest(WorkerBase):
         # 队列正在跑、下一个排着时推演要看它会不会被截止指令挡住（11-07 这里漏传队列 key，worker 出错退出）
         a = self.queue("a", ["a1|sleep 1   # est_min=1", "a2|true   # est_min=600"])
         (self.d / "home" / "hosts" / "t").mkdir(parents=True, exist_ok=True)
-        (self.d / "home" / "hosts" / "t" / "overrides.json").write_text(json.dumps([{"kind": "deadline", "at": time.time() + 3600}]))
+        write_atomic(self.d / "home" / "hosts" / "t" / "overrides.json", json.dumps([{"kind": "deadline", "at": time.time() + 3600}]))
         self.start()
         self.until(lambda: (a / "state" / "a1.done").exists())
         self.until(lambda: "截止" in json.dumps(self.status().get("waiting", []), ensure_ascii=False))
@@ -192,6 +194,7 @@ class WorkerTest(WorkerBase):
         self.assertFalse((a / "state" / "current").exists())
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
 class RegistryTest(WorkerBase):
     def test_add_rm_by_content(self):
         # 两个项目的子目录同名、清单路径也相同：各登记一份，不互相覆盖；再 add 同一条沿用原文件；rm 只删自己的
@@ -290,6 +293,7 @@ class RegistryTest(WorkerBase):
         self.assertEqual(list(qd.glob("*.json")) if qd.exists() else [], [])
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
 class EmptyQueueTest(WorkerBase):
     def test_empty_queue_marked(self):
         # 清单跑空了的队列（项目暂时没实验）照样登记着，状态里标“空着”，别的项目不当它在抢卡
@@ -303,12 +307,13 @@ class EmptyQueueTest(WorkerBase):
         self.until(lambda: (root / "state" / "b.done").exists())
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 执行 project_init 远端脚本")
 class ProjectInitTest(unittest.TestCase):
     def test_init_builds_layout(self):
         from labmon import workerctl
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
-            (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = "{d / "alice"}"\n')
+            (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = {json.dumps(str(d / "alice"))}\n')
             (d / "alice" / "envs" / "py311-torch2.4").mkdir(parents=True)
             old = os.environ.get("LABMON_HOSTS")
             os.environ["LABMON_HOSTS"] = str(d / "hosts.toml")
@@ -327,6 +332,7 @@ class ProjectInitTest(unittest.TestCase):
             self.assertTrue((d / "alice" / "README.md").read_text().startswith("# 共享盘目录"))
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash/ka.sh 真实 worker 生命周期")
 class LocalDepsTest(WorkerBase):
     """本地盘：标准目录、needs= 声明、放行前检查、续租前列出会丢的文件。"""
 
@@ -495,6 +501,7 @@ class SinceRestartTest(UnitBase):
         self.assertAlmostEqual(got["big"], 0, delta=1)                    # 停久了：从头计时
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
 class IdleSleepTest(UnitBase):
     """#164：跑空登记满 IDLE_REG_S（2 天）自动休眠：不摘登记、每轮只 stat 清单文件（不读 .env、状态目录、清单正文）；
     清单文件变动或重新 worker add 自动醒来；worker 重启从 status.json 恢复休眠态；
@@ -652,7 +659,7 @@ class IdleSleepTest(UnitBase):
             {"root": "/r/p", "jobs": "jobs/active.txt", "project": "pa", "empty": False, "sleeping": False},
             *[{"root": "/r/p", "jobs": f"jobs/s{i}.txt", "project": "pa", "empty": True, "sleeping": True} for i in range(4)],
         ]}
-        Path(self.w.p.status).write_text(json.dumps(st))
+        write_atomic(Path(self.w.p.status), json.dumps(st))
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
             rc = self.m.main(["ls", "--host", "t"])
@@ -860,6 +867,7 @@ class WorkerPackageTest(unittest.TestCase):
             self.assertIn("worker：未运行", r.stdout)
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg 与进程组信号")
 class TestAdoptOrphanStateGone(UnitBase):
     """Issue #310：队列摘除且状态目录被删后，worker 重启经 adopt_left 兜底接管存活任务且安全收尾。"""
 
@@ -952,13 +960,14 @@ class TestAdoptOrphanStateGone(UnitBase):
         # 把 prev 里的 pid 改成当前测试进程（存活但命令行不含 labmon-job:j1）
         st = json.loads(Path(self.w.p.status).read_text())
         st["running"][0]["pid"] = os.getpid()
-        Path(self.w.p.status).write_text(json.dumps(st, ensure_ascii=False))
+        write_atomic(Path(self.w.p.status), json.dumps(st, ensure_ascii=False))
         w2 = self.hosts.worker("t")
         w2.tick(w2.registry(), True)
         self.assertEqual(w2.running, {})
         self.assertFalse(os.path.exists(q["state"]))
 
 
+@unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg/os.WNOHANG 进程组终止")
 class QueueKillTest(UnitBase):
     """受控终止运行中任务（#340）：进程组 SIGTERM→SIGKILL、身份核对防误杀、默认 .failed 与 --requeue 重排、重启接管。"""
 

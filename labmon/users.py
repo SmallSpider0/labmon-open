@@ -19,10 +19,7 @@ backup 备份（#163），含 read；reports 总控的等待：读问题报告�
 from __future__ import annotations
 
 import base64
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import hashlib
 import hmac
 import json
@@ -138,9 +135,7 @@ def _edit(*, write=True):
     """users.json 读 → 改 → 写的整段互斥（同 projects._locked）：给出现读的数据，改完原子写回（600）；里面抛错就不写。"""
     with _LOCK:
         p = path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p.with_suffix(".lock"), "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(p.with_suffix(".lock")):
             try:
                 d = _parse(p.read_text(encoding="utf-8"))
             except OSError:

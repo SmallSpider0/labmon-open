@@ -266,7 +266,7 @@ module.exports = function register(ctx) {
     ok(run(O, "dtLocal(0)") === "" && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(run(O, `dtLocal(${NOW})`)), "dtLocal：epoch 秒 → 时刻控件的值");
   });
   t("overview", "窄屏的弹窗贴在屏幕底部，宽表照常横向滚，页面不被撑宽（Issue #11）", () => {
-    const m = /@media \(max-width: 860px\) \{([\s\S]*?)\n\}\n<\/style>/.exec(ovHtml); ok(m, "找不到窄屏一段");
+    const m = /@media \(max-width: 860px\) \{([\s\S]*?)\r?\n\}\r?\n<\/style>/.exec(ovHtml); ok(m, "找不到窄屏一段");
     const nar = m[1].replace(/\s+/g, " ");                 // 空白压成一个空格再比，换行、对齐改了不误报
     ok(/\.scroll:has\(\.pop\) ?\{ ?overflow-x: auto;? ?\}/.test(nar), "窄屏下开着弹窗的滚动区又不滚了（宽表会把整页撑宽）");
     ok(/\.pop, ?\.pop-l \.pop ?\{ ?position: fixed; top: auto;[^}]*bottom: calc\(var\(--tabh\) \+ var\(--kb, 0px\)\);[^}]*max-width: none;[^}]*overflow-y: auto;/.test(nar),

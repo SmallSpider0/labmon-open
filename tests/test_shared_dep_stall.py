@@ -29,6 +29,7 @@ from labmon.state import save_json
 from labmon.worker import ops as WOPS
 from labmon.worker import pure as WP
 from tests.fixtures import Hosts
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _make_shared_queue_dir(root: Path, lines: list[str], *, failed: tuple[str, ...] = (), done: tuple[str, ...] = (), paused: str | None = None) -> None:
@@ -564,7 +565,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         w2 = hosts.worker("m2")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q, = hosts.queues({"sh": ["# labmon: par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"]}, "p1")
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
@@ -649,7 +650,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         w2 = hosts.worker("m2")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q, = hosts.queues(
             {"mix": ["# labmon: par=3", "prep|echo fail", "b1|echo 0  # after=prep", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"]},
             "p1",
@@ -739,7 +740,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         w2 = hosts.worker("m2")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q, = hosts.queues({"cyc": ["# labmon: par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"]}, "p1")
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
@@ -830,7 +831,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         host_id = f"pool:{sid}" if use_pool else "domain"
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q_up, q_dn = hosts.queues(
             {
                 "up": ["prep_ok|echo ok", "prep1|echo 1", "prep2|echo 2", "prep3|echo 3", "prep4|echo 4"],
@@ -1057,7 +1058,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         host_id = f"pool:{sid}" if use_pool else "domain"
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q_old, q_new, q_dn = hosts.queues(
             {
                 "old_up": ["prep_ok|echo old_fail", "prep_bad|echo bad"],
@@ -1447,7 +1448,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         hosts = Hosts(mh_dir)
         w1 = hosts.worker("m1")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
-        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        write_atomic(Path(w1.p.sched), json.dumps(sched_cfg))
         q_up, q_dn = hosts.queues(
             {
                 "up": ["prep_fail|true   # gpus=0", "slow_up|true   # gpus=0"],
@@ -1590,7 +1591,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         hosts = Hosts(mh_dir)
         w1 = hosts.worker("m1")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
-        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        write_atomic(Path(w1.p.sched), json.dumps(sched_cfg))
         q_up, q_cyc, q_wl = hosts.queues(
             {
                 "up": ["slow_up|true   # gpus=0"],
@@ -1701,7 +1702,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         hosts = Hosts(mh_dir)
         w1 = hosts.worker("m1")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
-        Path(w1.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+        write_atomic(Path(w1.p.sched), json.dumps(sched_cfg))
         q_dn, = hosts.queues(
             {
                 "dn": [
@@ -1722,9 +1723,9 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
         )
         # 本机临时 deadline（30 分钟后截止）：est_min=5 的 b1/b2 不受 deadline 挡住仍报 dep=failed，est_min=120 的 h1 被 deadline 暂缓
-        Path(w1.p.overrides).write_text(json.dumps([{
+        write_atomic(Path(w1.p.overrides), json.dumps([{
             "id": "dl_tmp", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时续租截止",
-        }]), encoding="utf-8")
+        }]))
         launched = []
 
         def _fake_launch(r, cards):
@@ -1821,7 +1822,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
                     self.assertEqual(res2[("p1", "h1")]["st"], "queued")
 
                 # 临时 deadline 清除后，无需修复 prep_fail，下一轮 h1 立刻放行
-                Path(w1.p.overrides).write_text("[]", encoding="utf-8")
+                write_atomic(Path(w1.p.overrides), "[]")
                 w1.peer_t = 0
                 w1.tick(w1.registry(), True)
                 self.assertEqual(launched, ["h1"])

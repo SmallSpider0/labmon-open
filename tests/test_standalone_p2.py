@@ -39,6 +39,7 @@ from labmon import projects as PJ  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 from labmon import state as ST  # noqa: E402
 from labmon import users as U  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _http_json(opener, method: str, url: str, body: dict | None = None) -> tuple[int, dict]:
@@ -114,7 +115,7 @@ class StandaloneHistAndCrossHostTest(unittest.TestCase):
             # 6. peers 在独立模式短路不扫描同 worker_home 别机目录
             peer_dir = home / "hosts" / "fake-peer"
             peer_dir.mkdir(parents=True)
-            (peer_dir / "status.json").write_text(json.dumps({"t": now, "running": [], "queues": []}))
+            write_atomic(peer_dir / "status.json", json.dumps({"t": now, "running": [], "queues": []}))
             self.assertEqual(w.peers(now), [])
 
     def test_standalone_dep_gang_block_and_api_check_hint(self):
@@ -298,7 +299,7 @@ class DiskGateWorkDiskCleanTest(unittest.TestCase):
             self.assertEqual(snap_cq["cpu_cap"], 2)
             # 回归：启动环境含 LABMON_CPU_QUOTA=2，看板下发 sched.json 显式清除 cpu_quota: null 后不再回退旧值
             Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-            Path(w.p.sched).write_text(json.dumps({"standalone": True, "cpu_quota": None}), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps({"standalone": True, "cpu_quota": None}))
             with mock.patch.dict(os.environ, {"LABMON_CPU_QUOTA": "2"}):
                 self.assertNotIn("cpu_quota", w.policy())
             w.disk_gate = {"on": True, "why": "本地盘空间不足：剩 8.0 GiB", "free_gb": 8.0, "stop_gb": 10.0, "recover_gb": 12.0}
@@ -580,7 +581,8 @@ class ExternalHostDualEntrySecurityTest(unittest.TestCase):
         self.assertNotIn("PRIVATE KEY", json.dumps(r1))
         priv = PF.ssh_key_path("amy", "ext-1")
         self.assertTrue(priv.is_file())
-        self.assertEqual(priv.stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(priv.stat().st_mode & 0o777, 0o600)
 
         EH.add_external({"id": "ext-2", "ssh": "u@203.0.113.12"}, self.amy)
         EH.add_external({"id": "ext-3", "ssh": "u@203.0.113.13"}, self.amy)

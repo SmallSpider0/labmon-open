@@ -4012,8 +4012,9 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
         srv.overview.halt(LS.RELEASE_S)
         if LS.primary():
             LS.release()
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, bye)
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, bye)
     log(f"服务启动：内网入口 {'https' if srv.secure else 'http'}://{conf['lan_bind']}:{port}/" + (f"，公网入口 127.0.0.1:{public_port}（给隧道接）" if pub else "")
         + f" ；项目 {', '.join(p.id for p in projects)}；{'主' if role == 'primary' else '备用（' + LS.text() + '）'}" + ("" if U.any_user() else "；还没有账号：labmon user person <人员名>，再 labmon user add <账号> --person <人员名> --admin"))
     try:

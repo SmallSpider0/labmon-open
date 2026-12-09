@@ -866,8 +866,10 @@ class EphemeralClientTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 LE.check_drive_mount(p)
             os.makedirs(p)
-            # 未挂载（同级目录且非独立挂载点）报错
-            with mock.patch.object(os.path, "ismount", return_value=False):
+            # 未挂载（同级目录且非独立挂载点、与 / 同 st_dev）报错（不依赖宿主机 /tmp 是否独立挂载，#897 1b）
+            st_same = mock.Mock(st_dev=100)
+            with mock.patch.object(os.path, "ismount", return_value=False), \
+                    mock.patch.object(os, "stat", return_value=st_same):
                 with self.assertRaises(RuntimeError) as cm:
                     LE.check_drive_mount(p)
                 self.assertIn("未检测到挂载点", str(cm.exception))
@@ -885,7 +887,7 @@ class EphemeralClientTest(unittest.TestCase):
                 sd = os.path.join(d, f"loc{i}")
                 os.makedirs(sd)
                 sub_dirs.append(sd)
-            with mock.patch.object(os, "statvfs", return_value=fake_vfs) as mv:
+            with mock.patch.object(os, "statvfs", return_value=fake_vfs, create=True) as mv:
                 items = LE.collect_storage(drive_root=p, extra_local=sub_dirs)
                 self.assertEqual(len(items), 4)
                 self.assertEqual(items[0]["kind"], "cloud")
@@ -1632,12 +1634,11 @@ class EphemeralColabV2Test(unittest.TestCase):
         self.assertEqual(saved["last_ended_at"], t_exp)
         self.assertGreater(saved["updated"], saved["last_ended_at"])
 
-        # 7) 严守 #518 无 flock 读路径：get_colab / colab_view / colab_sig 全程不得获取 flock
-        if EP.fcntl is not None:
-            with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径不得获取 flock")):
-                self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_exp)
-                self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_exp)
-                self.assertIsInstance(EP.colab_sig("alice"), tuple)
+        # 7) 严守 #518 无文件锁读路径：get_colab / colab_view / colab_sig 全程不得获取 file_lock
+        with mock.patch.object(EP, "file_lock", side_effect=AssertionError("读路径不得获取文件锁")):
+            self.assertEqual(EP.get_colab("alice")["last_ended_at"], t_exp)
+            self.assertEqual(EP.colab_view("alice")["last_ended_at"], t_exp)
+            self.assertIsInstance(EP.colab_sig("alice"), tuple)
 
     def test_push_started_at_accel_cu_rate_passthrough(self):
         cfg_toml = 'id = "proj-v2"\ntitle = "V2"\n'
@@ -2808,16 +2809,16 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
         self.assertEqual(U.view(bob, snap)["ephemeral_ended"], [])
 
     def test_colab_view_read_path_never_takes_flock_and_invalidates(self):
-        """#518：ephemeral.colab_view() 与 colab_sig() 读路径彻底脱离 flock(LOCK_EX)，并随文件增删改实时失效。"""
-        # 1) 未用过 Colab 的用户：mock fcntl.flock 抛错，验证 colab_view / colab_sig 全程零 flock
-        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+        """#518：ephemeral.colab_view() 与 colab_sig() 读路径彻底脱离文件锁，并随文件增删改实时失效。"""
+        # 1) 未用过 Colab 的用户：mock file_lock 抛错，验证 colab_view / colab_sig 全程零文件锁
+        with mock.patch.object(EP, "file_lock", side_effect=AssertionError("读路径绝不可拿文件锁")):
             self.assertIsNone(EP.colab_view("amy"))
             sig0 = EP.colab_sig("amy")
             self.assertIsInstance(sig0, tuple)
 
         # 2) 写路径（push）正常持锁写入一台归属 proj-a（amy）的 Colab 主机后，读路径无锁立即可见且 colab_sig 变化
         EP.push(_sample_payload(host_id="colab-amy-1", instance_id="inst-a1", project="proj-a"), who="amy", who_role="user", t=1700001000.0)
-        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+        with mock.patch.object(EP, "file_lock", side_effect=AssertionError("读路径绝不可拿文件锁")):
             sig1 = EP.colab_sig("amy")
             self.assertNotEqual(sig1, sig0)
             v = EP.colab_view("amy")
@@ -2828,7 +2829,7 @@ class EphemeralUsageSummaryTest(unittest.TestCase):
 
         # 3) save_colab 保存个人额度后，无锁读取立即可见且签名切换为 ("file", sig)
         EP.save_colab("amy", {"balance": 42.5, "rate": 1.25}, t=1700001010.0)
-        with mock.patch.object(EP.fcntl, "flock", side_effect=AssertionError("读路径绝不可拿 flock")):
+        with mock.patch.object(EP, "file_lock", side_effect=AssertionError("读路径绝不可拿文件锁")):
             sig2 = EP.colab_sig("amy")
             self.assertEqual(sig2[0], "file")
             self.assertEqual(EP.colab_view("amy")["balance"], 42.5)
@@ -3065,6 +3066,7 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
             self.assertEqual(sent[-1]["jobs"][0]["progress"], [3, 3])
             self.assertEqual(sent[-1]["jobs"][0]["last_line"], "PROGRESS 3/3 created_later")
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg 与 SIGKILL 进程组信号")
     def test_attach_remote_stop_safe_signaling_grace_kill_and_unassign(self):
         """远程 stop：独立进程组首进程走 killpg、忽略 SIGTERM 经 grace 强杀并 unassign；非首进程/同组仅 kill(pid) 不误杀宿主。"""
         # 1) 信号安全护栏：非进程组首进程（宿主 Jupyter/shell 同组）绝不调用 os.killpg
@@ -3169,6 +3171,7 @@ class EphemeralAttachAndSyncHintTest(unittest.TestCase):
         proc_keep.terminate()
         proc_keep.wait(timeout=2.0)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.killpg 与 SIGKILL 进程组信号")
     def test_attach_remote_stop_waits_for_pgroup_children_and_kills_on_grace(self):
         """Codex P2-1 回归：独立进程组首进程提前退出时，必须继续等待组内子进程收尾，到期再 SIGKILL 清理后才 unassign。"""
         # 1) Linux 假 /proc 下 _is_pgroup_alive 识别同组活跃子进程，并过滤僵尸态与早于组长的进程

@@ -17,6 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class CrossHostTest(UnitBase):
@@ -66,14 +67,14 @@ class CrossHostTest(UnitBase):
         # #96：项目级暂停由看板随 sched.json 写给各在用主机：后来加入的 o 拿到同一份就挡住，todo 的 held 写 pause、
         # 等待原因写暂停；t 上撤了（sched.json 不再带）下一轮照常放行。以前逐台下指令，之后加入的主机上没有
         sched = json.dumps({"pause": {"pa": None}})
-        Path(self.w.p.sched).write_text(sched)
+        write_atomic(Path(self.w.p.sched), sched)
         o = self.hosts.worker("o")
-        Path(o.p.sched).write_text(sched)
+        write_atomic(Path(o.p.sched), sched)
         qo = self.hosts.queues({"d": ["D|true   # gpus=0"]}, "pa")
         o.tick(qo, True)
         self.assertEqual(self.waiting(o)["D"][1], "项目 pa 暂停中（暂停 pa，无期限，所有主机）")
         self.assertEqual([ln["held"] for ln in json.loads(Path(o.p.status).read_text())["todo"] if ln["root"]], ["pause"])
-        Path(o.p.sched).write_text("{}")
+        write_atomic(Path(o.p.sched), "{}")
         o.tick(qo, False)
         self.assertNotIn("D", self.waiting(o))
 
@@ -102,8 +103,10 @@ class CrossHostTest(UnitBase):
         self.assertEqual(self.waiting(self.w)["C"][0], "missing")
         self.assertEqual([e["name"] for e in self.events("dep")], ["C", "C"])     # 成环、找不到：原因的类别变了才记，时限内的在等不记 dep
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_dep_released_by_other_worker(self):
         # o 上 pb/A 所在清单暂停：t 上等它的 B 不放行，原因写明；o 恢复后跑完 A（.done 与 o 的用量记录），t 下一轮放行 B
+        self.hosts.freeze()
         o = self.hosts.worker("o")
         qt = self.hosts.queues({"b": ["B|sleep 30   # gpus=0 after=pb/A"]}, "pa")
         qa, = self.hosts.queues({"a": ["A|true   # gpus=0 est_min=1"]}, "pb")
@@ -114,10 +117,12 @@ class CrossHostTest(UnitBase):
             self.w.tick(qt, True)
             self.assertEqual(self.waiting(self.w)["B"], ("wait", "等 pb/A 跑完；pb/A 所在清单暂停中"))
             os.remove(Path(qa["state"], "paused"))
+            self.hosts.advance(2)
             o.tick([qa], False)
-            j, t = next(iter(o.running.values())), time.time()
-            while o.alive_job(j) and time.time() - t < 10:
-                time.sleep(0.1)
+            j, t = next(iter(o.running.values())), time.monotonic()
+            while o.alive_job(j) and time.monotonic() - t < 10:
+                time.sleep(0.05)
+            self.hosts.advance(2)
             o.tick([qa], False)                                         # 收尾：A.done，用量记录写进 o 的 usage.jsonl
             self.assertTrue(Path(qa["state"], "A.done").exists())
             self.hosts.advance(self.m.PEER_EVERY)
@@ -129,6 +134,7 @@ class CrossHostTest(UnitBase):
                     os.killpg(j["pid"], 9)
 
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_dep_on_job_just_started_elsewhere(self):
         # Issue #56：两边清单同时加行，o 先认出自己清单里的 A 并开跑、写进状态的 todo；t 隔几十秒才认出等 A 的 B，
         # 这时 t 读别的主机状态的缓存（peers，PEER_EVERY 秒一次）还是 A 加进来之前的：B 不该报找不到
@@ -225,7 +231,7 @@ class CrossHostTest(UnitBase):
         self.assertEqual(ovr("add", "pause", "pa", "--host", "t", "--until", str(self.hosts.now() + 600), "--by", "amy", "--expect-by", "Amy"), 0)  # 自己的能改（不分大小写）
         self.assertEqual(ovr("rm", "pause", "pa", "--host", "t", "--expect-by", "amy"), 0)
         self.assertEqual((on("o"), on("t")), ([("pause", "pa", "boss", False), ("pause", "pa", None, True)], []))
-        (self.hosts.home / "hosts" / "o" / "overrides.json").write_text(json.dumps([{"kind": "pause", "target": "pa", "until": None, "t": 1}]))
+        write_atomic(self.hosts.home / "hosts" / "o" / "overrides.json", json.dumps([{"kind": "pause", "target": "pa", "until": None, "t": 1}]))
         self.assertEqual(ovr("rm", "pause", "pa", "--host", "o", "--expect-by", "amy"), 2)                  # 没记是谁的：当管理员下的
         self.assertEqual(ovr("rm", "pause", "pa", "--host", "o"), 0)                                        # 不核（管理员）照撤
         self.assertEqual(ovr("add", "pause", "pa", "--host", "o", "--by", "boss"), 0)

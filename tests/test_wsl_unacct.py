@@ -37,6 +37,7 @@ from labmon import overview as O  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon.worker.pure import is_wsl_mnt, wsl_mnt_warn  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _gpu(i: int, used: float, total: float = 24576.0, util: float = 0.0, uuid: str | None = None) -> dict:
@@ -242,7 +243,7 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
 
                 # 通过 sched.json 开启 allow_shared_gpu（免重启 worker）
                 Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
-                Path(w.p.sched).write_text(json.dumps({"allow_shared_gpu": True}), encoding="utf-8")
+                write_atomic(Path(w.p.sched), json.dumps({"allow_shared_gpu": True}))
                 w.policy()
                 self.assertTrue(w.allow_shared_gpu())
 

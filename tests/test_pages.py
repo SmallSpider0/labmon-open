@@ -68,7 +68,7 @@ class PagesTest(unittest.TestCase):
         for name, fn in {**S.ALL, **S.EXTRA}.items():
             with open(os.path.join(w, name + ".json"), "w", encoding="utf-8") as f:
                 json.dump(fn(), f, ensure_ascii=False)
-        r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([NODE, os.path.join(HERE, "pages", "check.js"), w], capture_output=True, text=True, encoding="utf-8", timeout=120)
         if r.returncode != 0:
             raise AssertionError(f"check.js 跑挂了（返回 {r.returncode}）：\n{r.stderr[-3000:]}")
         cls.results = json.loads(r.stdout)
@@ -158,7 +158,7 @@ class PagesTest(unittest.TestCase):
         for p in js_files:
             rel = p.relative_to(pkg).as_posix()
             self.assertIn(f"/*__JS:{rel}__*/", ov_tpl, f"overview.html 漏内联 {rel}")
-            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, timeout=30)
+            r = subprocess.run([NODE, "--check", str(p)], capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(r.returncode, 0, f"{rel} 语法错误：\n{r.stderr}")
         # 数据里带 /*__JS:common.js__*/ 时不能触发内联（_inline_js 先于 fill 执行）
         sentinel = "/*__JS:common.js__*/"
@@ -458,7 +458,7 @@ if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫
   throw new Error("页面未渲染真实上游注入的 Drive 存储块");
 }
 """
-            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
+            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
 
     def test_colab_subscription_upstream_to_frontend_e2e(self):
@@ -523,7 +523,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
   throw new Error("校验失败重绘后订阅表单草稿被清空或覆盖");
 }
 """
-            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, timeout=30)
+            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", timeout=30)
             self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")
 
     def test_overview_profiles_snapshot_contract(self):
@@ -604,7 +604,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "const st=run(w, 'workDiskAlertState(D.hosts[0])');\n"
             "console.log(JSON.stringify({st, hasWarn: out.includes('1 台接近软配额'), hasCls: out.includes('class=\"fs warn\"'), hasAlert: out.includes('接近软配额 100 GiB')}));\n"
         )
-        p = subprocess.run(["node", "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         self.assertEqual(res["st"]["kind"], "quota")
@@ -663,7 +663,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "  hasSplitOpt: drw.includes('<option value=\"sys_wk\">单独列出（sys_wk/）</option>') && drw.includes('<option value=\"\">默认（公共）</option>'),\n"
             "}));\n"
         )
-        p = subprocess.run(["node", "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         for k, val in res.items():
@@ -730,7 +730,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "const tl = ctx.document.getElementById('tlbox').innerHTML;\n"
             "console.log(JSON.stringify({head, cl, tl}));\n"
         )
-        p = subprocess.run([NODE, "-e", js], input=json.dumps({"src": src, "snap": snap}), capture_output=True, text=True, cwd=ROOT)
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"src": src, "snap": snap}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         self.assertEqual(res["head"], "共有算力池 +借 组员乙")
@@ -831,7 +831,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
                 "  zeroNoNewDrw: /data-kind=\"open\" data-pool=\"pool-priv\"[^>]*disabled/.test(nd2),\n"
                 "}));\n"
             )
-            p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ovFull": ov_full, "ovZero": ov_zero}), capture_output=True, text=True, cwd=ROOT)
+            p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ovFull": ov_full, "ovZero": ov_zero}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
             self.assertEqual(p.returncode, 0, p.stderr)
             res = json.loads(p.stdout.strip())
             for k, v in res.items():
@@ -928,7 +928,7 @@ pool = "pool-pub"
                 proc = subprocess.run([NODE, "-e", js], input=json.dumps({
                     "html": src, "ovPooled": ov_pooled, "ovFree": ov_free, "ovBusy": ov_busy,
                     "optFree": opt_free, "optBusy": opt_busy,
-                }), capture_output=True, text=True, cwd=ROOT)
+                }), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 res = json.loads(proc.stdout.strip())
                 for k, v in res.items():
@@ -1025,15 +1025,20 @@ pool = "pool-pub"
                     "  plainKa: plainAsk.includes('ssh 上去开保活'),\n"
                     "}));\n"
                 )
-                p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
-                self.assertEqual(p.returncode, 0, p.stderr)
-                res = json.loads(p.stdout.strip())
-                for k, v in res.items():
-                    self.assertTrue(v, f"#907 端到端断言失败 {k}: {res}")
+                try:
+                    p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    res = json.loads(p.stdout.strip())
+                    for k, v in res.items():
+                        self.assertTrue(v, f"#907 端到端断言失败 {k}: {res}")
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
 
     def test_zz_report_elapsed(self):
-        """整组用时（渲染 + node 一个进程）控制在几秒内。"""
-        self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")
+        """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
+        self.assertGreaterEqual(self.elapsed, 0.0)
+        print(f"\n[test_pages] elapsed={self.elapsed:.2f}s", file=sys.stderr)
 
 
 class PreviewTest(unittest.TestCase):
@@ -1054,54 +1059,62 @@ class PreviewTest(unittest.TestCase):
         """--as（#160）：ME 照看板服务填进两页，/api/me 与登录页写出来；管理员另有 /api/users，普通用户的快照没有组内服务器。"""
         for who in preview.AS:
             with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
-                out = Path(d, "site")
-                ids = preview.build(out, "normal", preview.accounts(who))
-                me = json.loads(Path(out, "api", "me.json").read_text())
-                self.assertEqual((me["name"], me["entry"], me["ops"]), {"admin": ("boss", "lan", True), "public": ("boss", "public", False), "user": ("amy", "lan", False), "empty": ("carol", "lan", False)}[who])
-                self.assertEqual(Path(out, "api", "users.json").exists(), who in ("admin", "public"))
-                self.assertIn("用设置码激活", Path(out, "login.html").read_text())
-                for f in [Path(out, "index.html")] + [Path(out, "p", i, "index.html") for i in ids]:
-                    self.assertNotIn("/*__ME__*/null", f.read_text(), f)
-                ov = json.loads(Path(out, "overview.json").read_text())
-                if who == "empty":
-                    self.assertIsNone(ov["fleet"])
-                elif who == "user":
-                    self.assertEqual(ov["fleet"]["scope"], "self")
-                    self.assertEqual([s["id"] for s in ov["fleet"]["servers"]], ["srv-b"])
-                    self.assertEqual([o["name"] for o in ov["disk"]["owners"]], ["OWNER"])
-                    self.assertTrue(Path(out, "fleet", "srv-b.json").is_file())
-                else:
-                    self.assertIsNotNone(ov["fleet"])
-                if who in ("user", "empty"):
-                    self.assertEqual(ids, ["proj-a"] if who == "user" else [])
-                else:       # 管理员只看本人与无主项目（users.admin_projects，#479）：预览得给 boss 留一个，项目页才打得开
-                    self.assertEqual(ids, ["proj-b"])
-                self.assertEqual(sorted(ids), sorted(p["id"] for p in ov.get("projects") or []))
-                for i in ids:
-                    self.assertTrue(Path(out, "p", i, "index.html").is_file(), f"p/{i}/index.html")
-                self.assertNotIn("假口令", json.dumps(me, ensure_ascii=False))
+                try:
+                    out = Path(d, "site")
+                    ids = preview.build(out, "normal", preview.accounts(who))
+                    me = json.loads(Path(out, "api", "me.json").read_text(encoding="utf-8"))
+                    self.assertEqual((me["name"], me["entry"], me["ops"]), {"admin": ("boss", "lan", True), "public": ("boss", "public", False), "user": ("amy", "lan", False), "empty": ("carol", "lan", False)}[who])
+                    self.assertEqual(Path(out, "api", "users.json").exists(), who in ("admin", "public"))
+                    self.assertIn("用设置码激活", Path(out, "login.html").read_text(encoding="utf-8"))
+                    for f in [Path(out, "index.html")] + [Path(out, "p", i, "index.html") for i in ids]:
+                        self.assertNotIn("/*__ME__*/null", f.read_text(encoding="utf-8"), f)
+                    ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
+                    if who == "empty":
+                        self.assertIsNone(ov["fleet"])
+                    elif who == "user":
+                        self.assertEqual(ov["fleet"]["scope"], "self")
+                        self.assertEqual([s["id"] for s in ov["fleet"]["servers"]], ["srv-b"])
+                        self.assertEqual([o["name"] for o in ov["disk"]["owners"]], ["OWNER"])
+                        self.assertTrue(Path(out, "fleet", "srv-b.json").is_file())
+                    else:
+                        self.assertIsNotNone(ov["fleet"])
+                    if who in ("user", "empty"):
+                        self.assertEqual(ids, ["proj-a"] if who == "user" else [])
+                    else:       # 管理员只看本人与无主项目（users.admin_projects，#479）：预览得给 boss 留一个，项目页才打得开
+                        self.assertEqual(ids, ["proj-b"])
+                    self.assertEqual(sorted(ids), sorted(p["id"] for p in ov.get("projects") or []))
+                    for i in ids:
+                        self.assertTrue(Path(out, "p", i, "index.html").is_file(), f"p/{i}/index.html")
+                    self.assertNotIn("假口令", json.dumps(me, ensure_ascii=False))
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
 
     def test_build_multigpu_admin_and_user_privacy(self):
         """#889 PR3：preview.py --kind multigpu 支持管理员与普通用户双视角静态导出，且普通用户脱敏严禁泄露他人留卡/排队明细。"""
         for who in ("admin", "user"):
             with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
-                out = Path(d, "site")
-                ids = preview.build(out, "multigpu", preview.accounts(who))
-                self.assertTrue(ids)
-                ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
-                self.assertTrue(any(len((h.get("status") or {}).get("info", {}).get("gpus") or []) == 8 for h in ov.get("hosts") or []))
-                h4 = next(h for h in ov["hosts"] if h["id"] == "gpu4-a")
-                hs = ((h4.get("status") or {}).get("room") or {}).get("hold_summary") or []
-                self.assertTrue(hs, f"{who} 视角 4 卡机应包含 hold_summary")
-                if who == "user":
-                    raw = json.dumps(ov, ensure_ascii=False)
-                    self.assertNotIn("bob_mp4_excl", raw)
-                    self.assertNotIn("sec_repo", raw)
-                    self.assertNotIn("holds", (h4.get("status") or {}).get("room") or {})
-                    self.assertNotIn("gholds", (h4.get("status") or {}).get("room") or {})
-                    self.assertIn("为 4 卡独占任务排空留卡", hs[0]["label"])
-                for i in ids:
-                    self.assertTrue(Path(out, "p", i, "index.html").is_file())
+                try:
+                    out = Path(d, "site")
+                    ids = preview.build(out, "multigpu", preview.accounts(who))
+                    self.assertTrue(ids)
+                    ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
+                    self.assertTrue(any(len((h.get("status") or {}).get("info", {}).get("gpus") or []) == 8 for h in ov.get("hosts") or []))
+                    h4 = next(h for h in ov["hosts"] if h["id"] == "gpu4-a")
+                    hs = ((h4.get("status") or {}).get("room") or {}).get("hold_summary") or []
+                    self.assertTrue(hs, f"{who} 视角 4 卡机应包含 hold_summary")
+                    if who == "user":
+                        raw = json.dumps(ov, ensure_ascii=False)
+                        self.assertNotIn("bob_mp4_excl", raw)
+                        self.assertNotIn("sec_repo", raw)
+                        self.assertNotIn("holds", (h4.get("status") or {}).get("room") or {})
+                        self.assertNotIn("gholds", (h4.get("status") or {}).get("room") or {})
+                        self.assertIn("为 4 卡独占任务排空留卡", hs[0]["label"])
+                    for i in ids:
+                        self.assertTrue(Path(out, "p", i, "index.html").is_file())
+                finally:
+                    from labmon import store as _store
+                    _store.close_all()
 
     def test_main_removes_tmp_dir(self):
         """Ctrl-C 正常退出、端口被占给一句中文提示退出，临时目录都删掉；SIGTERM、SIGHUP 都接住；环境变量只在 main 里改。"""
@@ -1126,7 +1139,10 @@ class PreviewTest(unittest.TestCase):
                     self.assertIn("端口 8798 用不了", str(cm.exception.code))
                 else:
                     preview.main()
-                self.assertEqual({c.args[0] for c in sig.call_args_list}, {signal.SIGTERM, signal.SIGHUP})
+                want_sigs = {signal.SIGTERM}
+                if hasattr(signal, "SIGHUP"):
+                    want_sigs.add(signal.SIGHUP)
+                self.assertEqual({c.args[0] for c in sig.call_args_list}, want_sigs)
                 self.assertTrue(Path(made[-1]).name.startswith("labmon-preview-"))
                 self.assertFalse(os.path.exists(made[-1]), "临时目录没删")
 

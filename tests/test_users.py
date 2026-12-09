@@ -54,6 +54,7 @@ class UsersBase(unittest.TestCase):
 
 
 class StoreTest(UsersBase):
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.getuid 属主校验")
     def test_local_bootstrap_requires_roster_then_opens_admin(self):
         import contextlib
         import io
@@ -110,7 +111,8 @@ class StoreTest(UsersBase):
         d = json.loads(text)
         self.assertRegex(d["users"]["boss"]["pw"], r"^pbkdf2_sha256\$1000\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$")
         self.assertIsNone(d["users"]["boss"]["setup"])                   # 用过的设置码作废
-        self.assertEqual(stat.S_IMODE(U.path().stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(U.path().stat().st_mode), 0o600)
         self.assertTrue(tok.startswith("lm_"))
 
     def test_pw_hash_salted_and_checked(self):
@@ -613,6 +615,7 @@ class AdminTest(UsersBase):
         L = U.listing(t=T0)
         self.assertEqual([(u["name"], u["role"], u["pw"], len(u["sessions"]), len(u["tokens"])) for u in L["users"]], [("boss", "admin", True, 1, 1)])
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX os.getuid")
     def test_local_ok_refuses_other_owner(self):
         self.admin()
         U.local_ok()

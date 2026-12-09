@@ -33,6 +33,7 @@ from labmon import overview as O  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon import waits as W  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _fake_launch_factory(worker, launched):
@@ -418,10 +419,10 @@ class DeadDepParallelWindowTest(UnitBase):
         self.cards(40000)
         now = time.time()
         # 配 sched.json 让 t 认领默认池 pool
-        Path(self.w.p.sched).write_text(json.dumps({
+        write_atomic(Path(self.w.p.sched), json.dumps({
             "pool": "pool", "pool_hosts": ["t", "o"],
             "claim": [{"pool": "pool", "projects": None}],
-        }), encoding="utf-8")
+        }))
         # 建共享清单目录 HOME/hosts/pool/shared/
         sdir = Path(self.m.HOME, "hosts", "pool", "shared")
         sdir.mkdir(parents=True, exist_ok=True)
@@ -483,12 +484,12 @@ class DeadDepParallelWindowTest(UnitBase):
         os.makedirs(qs[0]["state"], exist_ok=True)
         Path(qs[0]["state"], "root_fail.failed").write_text("err\n", encoding="utf-8")
         # 写入本机新鲜状态，记录 ghost_z 已持续缺失满 DEP_MISS_S
-        Path(self.w.p.status).write_text(json.dumps({
+        write_atomic(Path(self.w.p.status), json.dumps({
             "t": now,
             "info": self.w.info,
             "dep_miss": [["pa", "ghost_z", int(now - self.m.DEP_MISS_S - 5)]],
             "todo": [],
-        }), encoding="utf-8")
+        }))
         rows = self.m.list_jobs(qs[1])
         hist = [{"project": "pa", "name": "root_fail", "rc": "1", "t1": now - 60}]
         dw = self.m.fit_deps(self.w.p, qs[1], rows, hist, now)
@@ -589,7 +590,7 @@ class DeadDepParallelWindowTest(UnitBase):
             payload = O._deps_board_payload(hosts_cfg[1], bd_snap, [{"id": "pa", "lanes": []}], now, ov_snap)
         self.assertIsNotNone(payload)
         self.assertEqual(payload["lanes"][0].get("da"), 1)
-        Path(self.w.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
+        write_atomic(Path(self.w.p.deps_board), json.dumps(payload))
 
         # worker 读取 deps_board.json 并运行 tick
         launched = []
@@ -835,7 +836,7 @@ class DeadDepParallelWindowTest(UnitBase):
         w3 = self.hosts.worker("m3")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["pa"]}], **({"pool": sid} if use_pool else {})}
         for w in (w1, w2):
-            Path(w.p.sched).write_text(json.dumps(sched_cfg), encoding="utf-8")
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         q_sh, q_dn, q_priv = self.hosts.queues({
             "sh": ["root_fail|true   # gpus=0", "mid|true   # gpus=0 est_min=120 after=root_fail"],
             "dn": [
@@ -876,7 +877,7 @@ class DeadDepParallelWindowTest(UnitBase):
             self.assertIn("deps2", st2_old.get("caps") or [])
             # 将 m2 状态时刻调早 20 秒，模拟滞后同伴快照
             st2_old["t"] = now - 20
-            Path(w2.p.status).write_text(json.dumps(st2_old), encoding="utf-8")
+            write_atomic(Path(w2.p.status), json.dumps(st2_old))
 
             # 阶段 2：改写共享清单 q_sh，将 mid 从 after=root_fail 改为 afterany=root_fail；
             # 给 m1 挂临时 deadline（30 分钟）使 est_min=120 的 mid 暂缓，同时 m2 未刷新旧快照
@@ -884,9 +885,9 @@ class DeadDepParallelWindowTest(UnitBase):
                 "root_fail|true   # gpus=0\nmid|true   # gpus=0 est_min=120 afterany=root_fail\n",
                 encoding="utf-8",
             )
-            Path(w1.p.overrides).write_text(json.dumps([{
+            write_atomic(Path(w1.p.overrides), json.dumps([{
                 "id": "dl1", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时截止",
-            }]), encoding="utf-8")
+            }]))
             w1.peer_t = 0
             w1.tick(w1.registry(), True)
             # 本机 m1 最新拓扑（afterany=root_fail）必须压过 m2 滞后旧副本的 hard 边
@@ -900,7 +901,7 @@ class DeadDepParallelWindowTest(UnitBase):
             # 阶段 3：第 3 台不消费 q_sh 的 worker（w3）同时看到新鲜 m1 与滞后 m2：按新鲜度选 m1 的 afterany 拓扑
             st1_fresh = json.loads(Path(w1.p.status).read_text(encoding="utf-8"))
             st1_fresh["t"] = now - 1
-            Path(w1.p.status).write_text(json.dumps(st1_fresh), encoding="utf-8")
+            write_atomic(Path(w1.p.status), json.dumps(st1_fresh))
             q_w3, = self.hosts.queues({"w3dn": ["# labmon: par=2", "w3a|true   # gpus=0 after=mid", "w3b|true   # gpus=0 after=mid", "w3free|true   # gpus=0"]}, "pa")
             os.makedirs(q_w3["state"], exist_ok=True)
             launched3 = []
@@ -1026,7 +1027,7 @@ class DeadDepParallelWindowTest(UnitBase):
             w4.tick([q_off], True)
             st4 = json.loads(Path(w4.p.status).read_text(encoding="utf-8"))
             st4["t"] = cur_t[0] - (self.hosts.m.STATUS_STALE_S + 60)
-            Path(w4.p.status).write_text(json.dumps(st4), encoding="utf-8")
+            write_atomic(Path(w4.p.status), json.dumps(st4))
             q_m1_off, = self.hosts.queues({"m1_off": ["# labmon: par=2", "g1|true   # gpus=0 after=off_mid", "g2|true   # gpus=0 after=off_mid", "free_off|true   # gpus=0"]}, "pa")
             os.makedirs(q_m1_off["state"], exist_ok=True)
             w1.peer_t = -1e9
@@ -1072,9 +1073,9 @@ class DeadDepPreReviewRegressionTest(UnitBase):
             os.makedirs(qx["state"], exist_ok=True)
         Path(q_m2a["state"], "f0.done").write_text("", encoding="utf-8")
         Path(q_m2b["state"], "f1.failed").write_text("", encoding="utf-8")
-        Path(w2.p.overrides).write_text(json.dumps([{
+        write_atomic(Path(w2.p.overrides), json.dumps([{
             "id": "dl2", "kind": "deadline", "at": t0 + 1800, "until": t0 + 3600, "t": int(t0), "why": "临时截止",
-        }]), encoding="utf-8")
+        }]))
         launched1, launched2 = [], []
         cur_t = [t0]
         with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
@@ -1154,9 +1155,9 @@ class DeadDepPreReviewRegressionTest(UnitBase):
         for qx in qs:
             os.makedirs(qx["state"], exist_ok=True)
         Path(qs[0]["state"], "prep_fail.failed").write_text("", encoding="utf-8")
-        Path(self.w.p.overrides).write_text(json.dumps([{
+        write_atomic(Path(self.w.p.overrides), json.dumps([{
             "id": "dl1", "kind": "deadline", "at": now + 1800, "until": now + 3600, "t": int(now), "why": "临时截止",
-        }]), encoding="utf-8")
+        }]))
         launched = []
         with mock.patch.object(self.w, "launch", _fake_launch_factory(self.w, launched)), \
              mock.patch.object(self.w, "alive_job", lambda j: True):
@@ -1284,7 +1285,7 @@ class DeadDepPreReviewRegressionTest(UnitBase):
         host_t = {"id": "t", "standalone": True, "data_root": "/t/work", "worker_home": "/t/home"}
         with mock.patch("labmon.overview._host_allowed_projects", lambda h: None):
             payload = O._deps_board_payload(host_t, bds, [{"id": "pa", "lanes": []}], now, snap)
-        Path(self.w.p.deps_board).write_text(json.dumps(payload), encoding="utf-8")
+        write_atomic(Path(self.w.p.deps_board), json.dumps(payload))
         self.w.sleep_marks = {}
         self.w.queue_durs([q_dn])
         for dt in (0, self.m.DEP_MISS_S + 60):

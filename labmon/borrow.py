@@ -29,10 +29,7 @@
 """
 from __future__ import annotations
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import shlex
 import time
 
@@ -64,9 +61,7 @@ BUMP_X, BUMP_MAX = 1.2, 3.0      # 借用中对方被挤到一次，这次借用
 def _update(fn):
     """改 borrow.json（看板线程与命令行共用，加文件锁）。"""
     sd = state_dir()
-    sd.mkdir(parents=True, exist_ok=True)
-    with open(sd / "borrow.lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with file_lock(sd / "borrow.lock"):
         st = load_json(sd / "borrow.json", {})
         out = fn(st)
         save_json(sd / "borrow.json", st)

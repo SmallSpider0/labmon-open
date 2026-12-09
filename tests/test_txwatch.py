@@ -315,6 +315,20 @@ class WatchTest(unittest.TestCase):
             d = Path(td)
             ca_key, ca_crt = d / "ca.key", d / "ca.crt"
             srv_key, srv_csr, srv_crt = d / "srv.key", d / "srv.csr", d / "srv.crt"
+            ca_cnf = d / "ca.cnf"
+            ca_cnf.write_text(
+                "[req]\n"
+                "distinguished_name=dn\n"
+                "x509_extensions=v3_ca\n"
+                "prompt=no\n"
+                "[dn]\n"
+                "CN=watch-test-ca\n"
+                "[v3_ca]\n"
+                "basicConstraints=critical,CA:TRUE\n"
+                "keyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\n",
+                encoding="utf-8",
+            )
             ext = d / "ext.cnf"
             ext.write_text(
                 "basicConstraints=CA:FALSE\n"
@@ -325,12 +339,22 @@ class WatchTest(unittest.TestCase):
             )
             subprocess.run(
                 [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "6", "-subj", "/CN=watch-test-ca"],
+                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "6",
+                 "-config", str(ca_cnf), "-extensions", "v3_ca"],
                 check=True, capture_output=True,
+            )
+            srv_cnf = d / "srv.cnf"
+            srv_cnf.write_text(
+                "[req]\n"
+                "distinguished_name=dn\n"
+                "prompt=no\n"
+                "[dn]\n"
+                "CN=198.51.100.10\n",
+                encoding="utf-8",
             )
             subprocess.run(
                 [openssl, "req", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=198.51.100.10"],
+                 "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
                 check=True, capture_output=True,
             )
             subprocess.run(

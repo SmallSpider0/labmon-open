@@ -286,7 +286,8 @@ class CallTest(_Base):
             self.assertEqual(client.login(name="boss", admin=True), 0)
         meta_path = client.admin_meta_file()
         self.assertTrue(meta_path.is_file())
-        self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
         raw_meta = meta_path.read_text()
         self.assertNotIn(secret_tok, raw_meta)
         self.assertEqual(json.loads(raw_meta)["until"], until)

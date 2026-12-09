@@ -13,10 +13,7 @@ from __future__ import annotations
 import calendar
 from collections import OrderedDict
 import datetime
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import json
 import math
 import os
@@ -149,10 +146,7 @@ def _root_for(hid: str) -> str:
 def _locked():
     """ephemeral 状态目录读改写的进程内与跨进程互斥锁。"""
     with _LOCK:
-        d = _dir()
-        d.mkdir(parents=True, exist_ok=True)
-        with open(d / ".lock", "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(_dir() / ".lock"):
             yield
 
 

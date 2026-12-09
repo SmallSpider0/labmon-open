@@ -52,6 +52,7 @@ from labmon import queuectl as QCTL  # noqa: E402
 from labmon import store as DB  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def _isolated(case: unittest.TestCase) -> tuple[Path, Path]:
@@ -394,7 +395,7 @@ class TestColabLifecycleAndRemoteStop(unittest.TestCase):
         )
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = ag.run_ephemeral()
+            rc = FX.run_with_timeout(self, ag.run_ephemeral, timeout=30.0, on_timeout=ag.stop, label="colab-auto-1 run_ephemeral")
         self.assertEqual(rc, 0)
         self.assertIn(LA.ONLINE_MARK, buf.getvalue())
         self.assertTrue(unassigned, "队列跑完后应自动调用 unassign()")
@@ -1090,7 +1091,10 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             token="", agent_token=revoked_tok, worker_dir=str(self.tmp / "w-late-401"),
         )
         with mock.patch.object(late_ag, "start_local_worker", side_effect=AssertionError("401 不应拉起本地 worker")):
-            self.assertEqual(late_ag.run_ephemeral(), 2)
+            self.assertEqual(
+                FX.run_with_timeout(self, late_ag.run_ephemeral, timeout=20.0, on_timeout=late_ag.stop, label="late_ag run_ephemeral"),
+                2,
+            )
 
         # 场景 D：并发新实例接替同名主机后，旧实例回滚绝不误删新实例记录或吊销新令牌
         st1, r1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
@@ -1208,7 +1212,10 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         with mock.patch.object(ag1, "sync_once", side_effect=_flaky_sync1), \
              mock.patch.object(ag1, "start_local_worker", side_effect=_spy_start1), \
              mock.patch.object(ag1._stop, "wait", return_value=False):
-            self.assertEqual(ag1.run_ephemeral(), 0)
+            self.assertEqual(
+                FX.run_with_timeout(self, ag1.run_ephemeral, timeout=25.0, on_timeout=ag1.stop, label="ag1 run_ephemeral"),
+                0,
+            )
         self.assertEqual(calls1["start_at_sync"], [3], f"必须等第 3 次同步成功后才启动 worker：{calls1}")
         self.assertFalse(marker.exists(), "同步恢复并落盘 pause 后任务绝不可抢跑")
 
@@ -1226,7 +1233,10 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         with mock.patch.object(ag2, "sync_once", side_effect=lambda: next(seq2)), \
              mock.patch.object(ag2, "start_local_worker", side_effect=AssertionError("未取得配置且遇到 401 绝不可拉起 worker")), \
              mock.patch.object(ag2._stop, "wait", return_value=False):
-            self.assertEqual(ag2.run_ephemeral(), 2)
+            self.assertEqual(
+                FX.run_with_timeout(self, ag2.run_ephemeral, timeout=20.0, on_timeout=ag2.stop, label="ag2 run_ephemeral"),
+                2,
+            )
 
     def test_timeout_rollback_preserves_token_after_remote_first_sync(self):
         """#851 复审回归（P1）：远端完成首次同步并可能已启动 worker 后，即使尚未打出 ONLINE_MARK 导致 launch 超时，
@@ -1330,7 +1340,7 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             unassign=True, unassign_fn=lambda: (unassigned.append(True) or True),
         )
         with self.assertRaises(RuntimeError):
-            ag1.run_ephemeral()
+            FX.run_with_timeout(self, ag1.run_ephemeral, timeout=20.0, on_timeout=ag1.stop, label="ag1 start-fail run_ephemeral")
         self.assertEqual(unassigned, [], "启动失败异常退出绝不可误调用 runtime.unassign()")
         rec1 = json.loads(EP._file("colab-start-fail").read_text("utf-8"))
         self.assertEqual((rec1["state"], rec1["closing"], rec1["released"]), ("down", True, False))
@@ -1992,12 +2002,12 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         hdir = wdir / "labmon" / "hosts" / "colab-retry-1"
         hdir.mkdir(parents=True, exist_ok=True)
         # 模拟 worker 已跑完并标记队列 empty=True、任务在 .failed 的状态快照
-        (hdir / "status.json").write_text(json.dumps({
+        write_atomic(hdir / "status.json", json.dumps({
             "t": int(time.time()),
             "running": [],
             "waiting": [],
             "queues": [{"project": "proj-a", "root": str(proj_dir), "jobs": "jobs.txt", "empty": True}],
-        }), encoding="utf-8")
+        }))
 
         now_box = [1_700_000_000.0]
         ag = LA.EphemeralAgent(
@@ -2077,10 +2087,10 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
         hd = wh / "hosts" / "colab-hist-1"
         hd.mkdir(parents=True, exist_ok=True)
         (hd / "hist_shared.json").write_text(json.dumps(put_map["hist_shared.json"]), encoding="utf-8")
-        (hd / "sched.json").write_text(json.dumps({
+        write_atomic(hd / "sched.json", json.dumps({
             "t": round(now), "standalone": True, "allowed_projects": ["proj-a"],
             "lease_deadline": round(now + 3600),
-        }), encoding="utf-8")
+        }))
         with mock.patch.object(WC, "HOME", str(wh)), \
              mock.patch.dict(os.environ, {"LABMON_NO_KA": "1"}):
             w = WCore.Worker("colab-hist-1", standalone=True)
@@ -2510,7 +2520,7 @@ class TestColabWorkerCodexRegressions(unittest.TestCase):
             return orig_start()
 
         with mock.patch.object(ag2, "start_local_worker", side_effect=_spy_start):
-            ag2.run_ephemeral()
+            FX.run_with_timeout(self, ag2.run_ephemeral, timeout=25.0, on_timeout=ag2.stop, label="ag2 paused run_ephemeral")
         self.assertEqual(saw_pause_before_start, [True], "预颁发令牌路径也必须在启动 worker 前落盘含全局暂停的 sched.json")
         self.assertFalse(marker.exists(), "预颁发令牌路径下已暂停项目的任务绝不可抢跑启动")
 

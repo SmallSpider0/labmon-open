@@ -34,6 +34,7 @@ from labmon import config as CF  # noqa: E402
 from labmon import health as H  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import pool as PO  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class LeaseDeadlineHealthAndOverviewTest(unittest.TestCase):
@@ -102,10 +103,10 @@ class WorkerLeaseDeadlineAdmissionTest(unittest.TestCase):
         self.td.cleanup()
 
     def _write_sched(self, payload: dict) -> None:
-        Path(self.w.p.sched).write_text(json.dumps(payload), encoding="utf-8")
+        write_atomic(Path(self.w.p.sched), json.dumps(payload))
 
     def _write_overrides(self, rows: list[dict]) -> None:
-        Path(self.w.p.overrides).write_text(json.dumps(rows), encoding="utf-8")
+        write_atomic(Path(self.w.p.overrides), json.dumps(rows))
 
     def _req(self, name: str, est_min: float | None = None, project: str = "p1") -> dict:
         r = {

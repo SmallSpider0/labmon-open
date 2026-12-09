@@ -63,8 +63,9 @@ def rotate_log() -> None:
     try:
         if LOG.stat().st_size <= LOG_MAX:
             return
-        for fd in (1, 2):
-            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_APPEND)
+        if fcntl is not None:
+            for fd in (1, 2):
+                fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_APPEND)
         shutil.copyfile(LOG, LOG.with_name(LOG.name + ".1"))
         os.truncate(LOG, 0)
     except OSError:

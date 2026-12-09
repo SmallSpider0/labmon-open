@@ -19,6 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import Hosts, gate, release, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 POOL = {"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}
 T = 1_000_000.0
@@ -351,7 +352,7 @@ class BacklogForecastTest(UnitBase):
         self.addCleanup(env.stop)
         self.o = self.hosts.worker("o")
         for w in (self.w, self.o):
-            Path(w.p.sched).write_text(json.dumps(POOL))
+            write_atomic(Path(w.p.sched), json.dumps(POOL))
 
     def shared(self, lines, par, name="s"):
         q, = self.hosts.queues({name: ["# labmon: par=%d" % par] + lines}, "pa")
@@ -420,9 +421,9 @@ class BacklogForecastTest(UnitBase):
     def test_borrowed_cut_and_status_view(self):
         # 借来的主机 b（只领 pa，约定 100 分钟后归还）：容量快照报 cut；积压推演机经 place 的截止判断，不把约定前跑不完的行派给它
         self.b = self.hosts.worker("b")
-        Path(self.b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": ["pa"]}]}))
+        write_atomic(Path(self.b.p.sched), json.dumps({"claim": [{"pool": "a100", "projects": ["pa"]}]}))
         at = self.hosts.now() + 100 * 60
-        Path(self.b.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "pa"}, {"kind": "deadline", "at": at, "target": "borrow"}]))
+        write_atomic(Path(self.b.p.overrides), json.dumps([{"kind": "guest", "target": "pa"}, {"kind": "deadline", "at": at, "target": "borrow"}]))
         self.shared(["j%d|%s   # vram=30 est_min=60" % (i, gate(self.d, "g%d" % i)) for i in range(1, 7)], par=6)
         for _ in range(3):
             st = {w.host: self.tick(w) for w in (self.w, self.o, self.b)}
@@ -437,7 +438,7 @@ class BacklogForecastTest(UnitBase):
     def test_own_row_after_backlog_does_not_hold_its_slot(self):
         # Codex 审查 P2：本机普通清单的 b1 after= 共享积压的 a2，两者都要同一张卡。b1 等 a2 跑完才排，算 a2 的空位时不能把 b1 算进去，
         # 不然 a2 要等 b1、b1 又等 a2，几遍推演越推越晚（改前 6 遍后 b1 在 540 分钟、a2 在 600 分钟）
-        Path(self.o.p.sched).write_text(json.dumps({}))                               # 只有 t 一台领这条共享清单
+        write_atomic(Path(self.o.p.sched), json.dumps({}))                               # 只有 t 一台领这条共享清单
         self.shared(["a1|%s   # vram=30 est_min=60" % gate(self.d, "ga1"), "a2|true   # vram=30 est_min=60"], par=1)
         self.hosts.queues({"b": ["b1|true   # vram=30 est_min=60 after=a2"]}, "pa")
         self.hosts.register("t", "b", "pa")
@@ -466,7 +467,7 @@ class BacklogForecastTest(UnitBase):
 
     def solo(self, gpus=None):
         """只有 t 一台领共享清单（o 不在池里）；gpus 改这台的卡。"""
-        Path(self.o.p.sched).write_text(json.dumps({}))
+        write_atomic(Path(self.o.p.sched), json.dumps({}))
         if gpus:
             env = mock.patch.dict(os.environ, LABMON_GPUS=gpus)
             env.start()
@@ -562,7 +563,7 @@ class BacklogForecastTest(UnitBase):
     def test_paused_hold_row_has_no_time(self):
         # Codex 复审 db5d12e P2（真实 Worker.tick 复现）：唯一的消费者把项目暂停了，清单第一行是占位任务：实际不会开跑，plan 不该写它的预计时刻
         self.solo()
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "pa"}]))
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "pause", "target": "pa"}]))
         self.shared(["a_hold|true   # gpus=0 est_min=10", "j1|true   # vram=10 est_min=30"], par=1)
         for _ in range(3):
             st = self.tick(self.w)
@@ -596,7 +597,7 @@ class PoolForecastTest(UnitBase):
         super().setUp()
         self.ws = [self.hosts.worker(h) for h in ("a", "b")]
         for w in self.ws:
-            Path(w.p.sched).write_text(json.dumps(POOL))
+            write_atomic(Path(w.p.sched), json.dumps(POOL))
         env = mock.patch.dict(os.environ, LABMON_GPU_APPS="")
         env.start()
         self.addCleanup(env.stop)
@@ -1190,7 +1191,7 @@ class PoolForecastFairIntegrationTest(UnitBase):
                          owner={"pa1": "alice", "pa2": "alice", "pa3": "alice", "pb": "bob"},
                          person_weight={"alice": 1.0, "bob": 2.0})
         for w in self.ws:
-            Path(w.p.sched).write_text(json.dumps(sched_cfg))
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         env = mock.patch.dict(os.environ, LABMON_GPU_APPS="")
         env.start()
         self.addCleanup(env.stop)
@@ -1241,7 +1242,7 @@ class PoolForecastFairIntegrationTest(UnitBase):
         self.GPUS = {"a": "GPU-a0:40960:40960,GPU-a1:40960:40960", "b": "GPU-b0:40960:40960"}
         sched_cfg = dict(POOL, pool_hosts=["a", "b"], owner={"pa1": "alice", "pb": "bob"}, person_weight={"alice": 1.0, "bob": 1.0})
         for w in self.ws:
-            Path(w.p.sched).write_text(json.dumps(sched_cfg))
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         self.hosts.queues({"ar1": ["a_run1|%s   # vram=30 est_min=60" % gate(self.d, "gar1")],
                            "ar2": ["a_run2|%s   # vram=30 est_min=60" % gate(self.d, "gar2")],
                            "br": ["a_runb|%s   # vram=30 est_min=70" % gate(self.d, "garb")]}, "pa1")
@@ -1274,7 +1275,7 @@ class PoolForecastFairIntegrationTest(UnitBase):
         # 3) 稳态再推进 15s（无新变更），a 命中 plan_key 缓存不重推（plan["t"] 不变，零缓存打穿）。
         sched_cfg = dict(POOL, pool_hosts=["a", "b"], owner={"pa1": "alice", "pb": "bob"}, person_weight={"alice": 1.0, "bob": 1.0})
         for w in self.ws:
-            Path(w.p.sched).write_text(json.dumps(sched_cfg))
+            write_atomic(Path(w.p.sched), json.dumps(sched_cfg))
         self.hosts.queues({"br1": ["b_run1|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_1")],
                            "br2": ["b_run2|%s   # vram=30 est_min=60" % gate(self.d, "gbr877_2")]}, "pb")
         self.hosts.register("b", "br1", "pb")

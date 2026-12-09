@@ -9,7 +9,9 @@
 5. Win32 资源与进程树采集（GlobalMemoryStatusEx / GetSystemTimes / GetTickCount64 / CreateToolhelp32Snapshot / GetProcessMemoryInfo）；
 6. Windows 安全停止请求文件写入（write_queue_stop_win，校验路径围栏并防符号链接/重解析点）。
 """
+import contextlib
 import ctypes
+import errno
 import os
 import re
 import shutil
@@ -40,7 +42,9 @@ DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
+LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+ERROR_LOCK_VIOLATION = 33
 
 JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
 JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
@@ -276,6 +280,22 @@ def _configure_kernel32(k32):
         k32.CloseHandle.restype = ctypes.c_int
     except AttributeError:
         pass
+    try:
+        k32.LockFileEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(OVERLAPPED),
+        ]
+        k32.LockFileEx.restype = ctypes.c_int
+    except AttributeError:
+        pass
+    try:
+        k32.UnlockFileEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(OVERLAPPED),
+        ]
+        k32.UnlockFileEx.restype = ctypes.c_int
+    except AttributeError:
+        pass
 
 
 def _win_dll(name):
@@ -336,27 +356,47 @@ def _ft_u64(ft):
 
 
 # ---------- 跨平台文件锁与原子替换 ----------
-def lock_file(f):
-    """对打开的文件对象加阻塞式独占锁（唯一实现，供 common.flock 调用）：
-    - POSIX：fcntl.flock(LOCK_EX)；
-    - Windows：优先 Win32 LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)，退回 msvcrt.locking(LK_LOCK)。
-    返回解锁所需的上下文对象（unlock_file 消费）。"""
+def lock_file(f, *, shared=False, nonblocking=False):
+    """对打开的文件对象加跨平台文件锁（唯一实现，供 worker 与看板各模块共用）：
+    - POSIX：fcntl.flock(LOCK_SH/LOCK_EX | optional LOCK_NB)；
+    - Windows：优先 Win32 LockFileEx（支持共享/独占与 LOCKFILE_FAIL_IMMEDIATELY 非阻塞），缺失句柄时回退 msvcrt.locking。
+    返回解锁所需的上下文对象（unlock_file 消费）；非阻塞冲突时抛出 BlockingIOError（OSError 子类）。"""
     if not is_windows():
         if _fcntl is None:
             raise OSError("当前环境不支持 fcntl.flock")
-        _fcntl.flock(f, _fcntl.LOCK_EX)
+        op = (_fcntl.LOCK_SH if shared else _fcntl.LOCK_EX) | (_fcntl.LOCK_NB if nonblocking else 0)
+        _fcntl.flock(f, op)
         return ("posix", f)
     k32 = _win_dll("kernel32")
-    if k32 is not None and _msvcrt is not None and hasattr(_msvcrt, "get_osfhandle"):
+    if k32 is not None and _msvcrt is not None and hasattr(_msvcrt, "get_osfhandle") and hasattr(k32, "LockFileEx"):
         handle = _msvcrt.get_osfhandle(f.fileno())
         ov = OVERLAPPED()
-        ok = k32.LockFileEx(ctypes.c_void_p(handle), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, ctypes.byref(ov))
+        flags = (0 if shared else LOCKFILE_EXCLUSIVE_LOCK) | (LOCKFILE_FAIL_IMMEDIATELY if nonblocking else 0)
+        win_dll_cls = getattr(ctypes, "WinDLL", None)
+        set_err = getattr(ctypes, "set_last_error", None)
+        if (
+            getattr(win_dll_cls, "__module__", None) == "ctypes"
+            and isinstance(win_dll_cls, type)
+            and isinstance(k32, win_dll_cls)
+            and callable(set_err)
+        ):
+            set_err(0)
+        ok = k32.LockFileEx(ctypes.c_void_p(handle), flags, 0, 1, 0, ctypes.byref(ov))
         if not ok:
-            raise OSError("LockFileEx 加锁失败")
+            err = _win_last_error(k32)
+            if nonblocking and err == ERROR_LOCK_VIOLATION:
+                raise BlockingIOError("LockFileEx 非阻塞加锁冲突")
+            raise OSError("LockFileEx 加锁失败 (err=%d)" % err)
         return ("win32", k32, handle)
     if _msvcrt is not None and hasattr(_msvcrt, "locking"):
         f.seek(0)
-        _msvcrt.locking(f.fileno(), getattr(_msvcrt, "LK_LOCK", 1), 1)
+        mode = getattr(_msvcrt, "LK_NBLCK", 2) if nonblocking else getattr(_msvcrt, "LK_LOCK", 1)
+        try:
+            _msvcrt.locking(f.fileno(), mode, 1)
+        except OSError as e:
+            if nonblocking and e.errno in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                raise BlockingIOError("msvcrt.locking 非阻塞加锁冲突") from e
+            raise
         return ("msvcrt", f)
     raise OSError("当前 Windows 环境缺少 LockFileEx / msvcrt 文件锁实现")
 
@@ -380,6 +420,22 @@ def unlock_file(token):
             _msvcrt.locking(f.fileno(), getattr(_msvcrt, "LK_UNLCK", 0), 1)
     except (OSError, ValueError):
         pass
+
+
+@contextlib.contextmanager
+def file_lock(path, *, shared=False, nonblocking=False, mode="ab"):
+    """按路径打开锁文件并加/解跨平台文件锁的唯一上下文管理器（复用 lock_file / unlock_file）：
+    自动创建父目录，缺省以二进制 'ab' 打开避免 Windows 截断并发写冲突与文本编码依赖，离开时先 unlock_file 再关闭句柄。"""
+    parent = os.path.dirname(os.fspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fh = open(path, "rb") if mode == "rb" else open(path, "ab")
+    with fh:
+        tok = lock_file(fh, shared=shared, nonblocking=nonblocking)
+        try:
+            yield fh
+        finally:
+            unlock_file(tok)
 
 
 def atomic_replace(src, dst):

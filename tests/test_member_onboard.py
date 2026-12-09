@@ -28,6 +28,7 @@ from labmon import serve as S  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
 from labmon.state import load_json, save_json, state_dir  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 HOSTS_TOML = """
@@ -321,7 +322,7 @@ class MemberAutoOnboardTest(unittest.TestCase):
         qdir.mkdir(parents=True)
         (qdir / "borrower.json").write_text(json.dumps({"root": "/tmp/b", "jobs": "jobs.txt", "project": "p-admin"}))
         (qdir / "holder.json").write_text(json.dumps({"root": "/tmp/a", "jobs": "jobs.txt", "project": "p-alice"}))
-        (fake_home / "hosts" / "srv-alice" / "sched.json").write_text(json.dumps({"weight": {"p-admin": 2}}))
+        write_atomic(fake_home / "hosts" / "srv-alice" / "sched.json", json.dumps({"weight": {"p-admin": 2}}))
         # 更新 hosts.toml 的 worker_home 指向 fake_home 以便本地执行清理命令
         hf = Path(os.environ["LABMON_HOSTS"])
         hf.write_text(hf.read_text().replace('worker_home = "/data/labmon/labmon"', f'worker_home = "{fake_home}"'))
@@ -569,7 +570,7 @@ class WorkerNoKeepaliveGuardTest(unittest.TestCase):
                 self.assertEqual(hit[0], "owner")
 
                 # 2. 看板下发 allowed_projects=["p-alice"]：仅加载 p-alice 队列，彻底跳过 p-admin 遗留队列与 slot
-                (home / "hosts" / "srv-alice" / "sched.json").write_text(json.dumps({"allowed_projects": ["p-alice"]}))
+                write_atomic(home / "hosts" / "srv-alice" / "sched.json", json.dumps({"allowed_projects": ["p-alice"]}))
                 qs = w.registry()
                 self.assertEqual([q["project"] for q in qs], ["p-alice"])
                 self.assertIsNone(w.override_hit({"project": "p-alice", "name": "s2", "kind": "slot"}))

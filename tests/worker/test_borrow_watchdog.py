@@ -17,8 +17,9 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import WORKER, Hosts, load_worker, worker_env  # noqa: E402
+from fixtures import WORKER, Hosts, load_worker, skip_on_windows, worker_env  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class GuestTest(UnitBase):
@@ -571,6 +572,7 @@ class BorrowEvacTest(unittest.TestCase):
         self.assertEqual(w.plan["lanes"][0]["jobs"], [])
 
 
+@skip_on_windows("依赖 POSIX bash 看门狗与 fcntl.flock")
 class WatchdogTest(unittest.TestCase):
     """保活看门狗：用假 /proc 认谁会把保活又拉起来；暂停、恢复用真的 sleep 进程试。"""
 
@@ -768,7 +770,7 @@ class WatchdogTest(unittest.TestCase):
         if age:
             st = json.loads(Path(w.p.status).read_text())
             st["t"] -= age
-            Path(w.p.status).write_text(json.dumps(st))
+            write_atomic(Path(w.p.status), json.dumps(st))
         return self.m.Worker("t")
 
     def test_kafight_survives_restart(self):

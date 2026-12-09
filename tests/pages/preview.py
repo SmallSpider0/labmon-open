@@ -113,7 +113,7 @@ def _accounts(U, who: str):
     for pid, owner in (("proj-a", "amy"), ("proj-b", "boss"), ("proj-old", "amy")):
         f = PJ.cfg_file(pid)
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(f'[project]\nid = "{pid}"\n')
+        f.write_text(f'[project]\nid = "{pid}"\n', encoding="utf-8")
         save_json(f.parent / "meta.json", {"owner": owner})
     name, entry = AS[who]
     return U.ident({"Cookie": f"{U.COOKIE}={raw['public' if who == 'public' else name]}"}), entry
@@ -178,13 +178,13 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             fdir = out / "fleet"
             fdir.mkdir(exist_ok=True)
             for s in (snap["fleet"].get("servers") or []) + (snap["fleet"].get("mine") or []):
-                (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False))
+                (fdir / f"{s['id']}.json").write_text(json.dumps({"id": s["id"], "series": S._series(30, 61.0, 1)}, ensure_ascii=False), encoding="utf-8")
         (out / "api").mkdir(exist_ok=True)
-        (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False))
+        (out / "api" / "me.json").write_text(json.dumps(me, ensure_ascii=False), encoding="utf-8")
         # 外部主机候选人列表与示例独立主机元数据（#481、#775，供离线预览 #/hosts/custom、#/ext/new、#/ext/share/<id> 零 404 渲染）
         (out / "api" / "hosts" / "external").mkdir(parents=True, exist_ok=True)
         (out / "api" / "hosts" / "external" / "candidates.json").write_text(
-            json.dumps(U.share_candidates(), ensure_ascii=False))
+            json.dumps(U.share_candidates(), ensure_ascii=False), encoding="utf-8")
         ext_demo = [
             {"id": "pub-fixed", "label": "实验室公共 4090", "standalone": True, "transport": "agent",
              "platform_kind": "none", "share": "private", "owner": "", "host_kind": "public", "shared_count": 2,
@@ -205,7 +205,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             ext_demo = [x for x in ext_demo if x["id"] in ("pub-fixed", "amy-mac")]
         elif ident.name == "carol":
             ext_demo = []
-        (out / "api" / "hosts.json").write_text(json.dumps({"hosts": ext_demo, "pools": [], "missing": False}, ensure_ascii=False))
+        (out / "api" / "hosts.json").write_text(json.dumps({"hosts": ext_demo, "pools": [], "missing": False}, ensure_ascii=False), encoding="utf-8")
         av_dir = out / "api" / "avatar"
         av_dir.mkdir(exist_ok=True)
         for av_name in set(((snap.get("avatars") or {}).get("users") or {})) | {"boss", "amy", "bob", "carol"}:
@@ -218,14 +218,14 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             "total_gpu_hours": 0.0, "total_cu": 0.0, "unrated_hours": 0.0,
             "jobs_done": 0, "jobs_failed": 0, "jobs_running": 0, "total_hours": 0.0, "daily": [], "specs": [],
         }
-        (out / "api" / "ephemeral" / "usage.json").write_text(json.dumps(eph_usage, ensure_ascii=False))
+        (out / "api" / "ephemeral" / "usage.json").write_text(json.dumps(eph_usage, ensure_ascii=False), encoding="utf-8")
         if listing:
             people = (snap.get("fleet") or {}).get("ops", {}).get("people", {})
             registered = {**F.registered_people(), **people}
             with patch.object(F, "registered_people", return_value=registered):
                 listing["person_choices"] = U.free_people({u["name"]: {"fleet_person": u["fleet_person"]} for u in listing["users"]})
                 listing["people"] = sorted(registered)
-            (out / "api" / "users.json").write_text(json.dumps(listing, ensure_ascii=False))
+            (out / "api" / "users.json").write_text(json.dumps(listing, ensure_ascii=False), encoding="utf-8")
             if entry == "lan":
                 # 仅内网管理员离线预览提供 /api/pools/options 假数据，验证新建/编辑抽屉交互且零 404（#240）
                 p_list = (snap.get("pool") or {}).get("pools") or []
@@ -279,9 +279,9 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                     "error": None,
                 }
                 (out / "api" / "pools").mkdir(parents=True, exist_ok=True)
-                (out / "api" / "pools" / "options.json").write_text(json.dumps(pool_opts, ensure_ascii=False))
+                (out / "api" / "pools" / "options.json").write_text(json.dumps(pool_opts, ensure_ascii=False), encoding="utf-8")
         (out / "login.html").write_text(C.render_page("login.html", {"empty": False, "entry": entry, "entry_name": U.ENTRIES[entry], "next": "",
-                                                                     "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}))
+                                                                     "pw_min": U.PW_MIN, "lock_min": U.LOCK_S // 60, "fails": U.FAIL_MAX}), encoding="utf-8")
     if not who or ident.role == "admin":
         from labmon import fleet as F, fleetview as FV
         from labmon.platform import NAME_RE
@@ -292,11 +292,11 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
             details.mkdir(parents=True, exist_ok=True)
             for n in people:
                 if NAME_RE.fullmatch(n):
-                    (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False))
-    fill = (lambda f: f.write_text(C.fill(f.read_text(), "ME", me))) if me else (lambda f: None)
+                    (details / f"{n}.json").write_text(json.dumps(FV.person(n, t=snap["generated"]), ensure_ascii=False), encoding="utf-8")
+    fill = (lambda f: f.write_text(C.fill(f.read_text(encoding="utf-8"), "ME", me), encoding="utf-8")) if me else (lambda f: None)
     C.write_page("overview.html", snap, out / "index.html", title="调度总览")
     fill(out / "index.html")
-    (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False))
+    (out / "overview.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     from labmon.records import cat_of
     rows = rec()                                    # 形状照 serve 的 /records.json：{rows, more, cats}（不按查询串筛，各分类的条数照实给）
     if who and (see := U.visible(ident, acc)):
@@ -304,7 +304,7 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
     cats: dict = {}
     for r in rows:
         cats[cat_of(r.get("kind"))] = cats.get(cat_of(r.get("kind")), 0) + 1
-    (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False))
+    (out / "records.json").write_text(json.dumps({"rows": rows, "more": False, "cats": cats}, ensure_ascii=False), encoding="utf-8")
     ids = []
     for p in snap.get("projects") or []:
         d = out / "p" / p["id"]
@@ -312,8 +312,8 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         ps = {**pj(), "id": p["id"], "title": p.get("title") or p["id"]}
         C.write_page("page.html", ps, d / "index.html", title=ps["title"])
         fill(d / "index.html")
-        (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False))
-        (d / "events.json").write_text(json.dumps(ev(), ensure_ascii=False))
+        (d / "snapshot.json").write_text(json.dumps(ps, ensure_ascii=False), encoding="utf-8")
+        (d / "events.json").write_text(json.dumps(ev(), ensure_ascii=False), encoding="utf-8")
         ids.append(p["id"])
     return ids
 
@@ -389,8 +389,9 @@ def main() -> None:
     pfx = "/" + a.prefix.strip("/") if a.prefix.strip("/") else ""
     if a.port == 8765:
         sys.exit("8765 是看板服务的端口，换一个")
-    for s in (signal.SIGTERM, signal.SIGHUP):     # 被 kill、关掉终端也走 finally（kill -9 接不住）
-        signal.signal(s, lambda *_: sys.exit(0))
+    for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):     # 被 kill、关掉终端也走 finally（kill -9 接不住）
+        if s is not None:
+            signal.signal(s, lambda *_: sys.exit(0))
     tmp = tempfile.mkdtemp(prefix="labmon-preview-")
     os.environ.update(LABMON_NO_NOTIFY="1", LABMON_NO_KEYCHAIN="1", LABMON_LAN="off",
                       LABMON_STATE=str(Path(tmp, "state")), LABMON_HOSTS=str(ROOT / "tests" / "_no_user_hosts.toml"))
@@ -398,7 +399,7 @@ def main() -> None:
         top = Path(tmp, "site")
         out = top / pfx.lstrip("/") if pfx else top
         ids = build(out, a.kind, accounts(a.who))
-        hosts = [h["id"] for h in json.loads((out / "overview.json").read_text()).get("hosts") or []]
+        hosts = [h["id"] for h in json.loads((out / "overview.json").read_text(encoding="utf-8")).get("hosts") or []]
         try:
             Handler.prefix = pfx
             srv = ThreadingHTTPServer(("127.0.0.1", a.port), functools.partial(Handler, directory=str(top)))
@@ -410,6 +411,11 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            from labmon import store as _store
+            _store.close_all()
+        except Exception:
+            pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 

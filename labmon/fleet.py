@@ -60,10 +60,7 @@ GPU 进程（宿主机 PID 经 /proc/<pid>/sched 对回容器 PID）与其父进
 """
 from __future__ import annotations
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
+from .worker.osutil import file_lock
 import hashlib
 import math
 import os
@@ -123,9 +120,7 @@ def edit_state(name: str, fn):
     fn(字典) 原地改，返回值原样返回。进程内用 _EDIT_LOCK，本机命令行登记人员与看板并行时也用文件锁。"""
     path = state_file(name)
     with _EDIT_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path.with_suffix(".lock"), "w") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with file_lock(path.with_suffix(".lock")):
             d = load_json(path, {})
             out = fn(d)
             save_json(path, d)
@@ -990,9 +985,7 @@ def record_mine(xs: list[dict], t: float, cfg: dict) -> None:
     sf, mf = state_file("state.json"), state_file("mine.json")
     if not xs and not mf.exists():
         return
-    state_dir().mkdir(parents=True, exist_ok=True)
-    with open(state_dir() / "lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with file_lock(state_dir() / "lock"):
         sts, fsts = load_json(mf, {}), _load_state()
         fleet_ids = {s["id"] for s in cfg["servers"]}
         moved = False
@@ -1629,10 +1622,7 @@ def sync_started(sid: str, started: float | None) -> bool:
     ts = _valid_ts(started)
     if not sid or ts is None:
         return False
-    state_dir().mkdir(parents=True, exist_ok=True)
-    with open(state_dir() / "lock", "w") as lk:
-        if fcntl is not None:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+    with file_lock(state_dir() / "lock"):
         sts = _load_state()
         st = sts.setdefault(str(sid), {})
         if not _advance_started(st, ts):
@@ -1706,9 +1696,7 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
     if not cfg or not cfg["servers"]:
         return []
     probe = fetch_fn is not None or L.check(t)["ok"]     # 本机不在内网：不探（不记连不上、不报掉线），租期照常提醒
-    state_dir().mkdir(parents=True, exist_ok=True)
-    with open(state_dir() / "lock", "w") as lk:      # 看板线程与命令行 labmon fleet probe 不同时改状态
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with file_lock(state_dir() / "lock"):            # 看板线程与命令行 labmon fleet probe 不同时改状态
         return _tick(time.time() if t is None else t, fetch_fn or fetch, cfg, force, probe, fetch_fn is None,
                      ssh_fn or (ssh if fetch_fn is None else None), busy, groups=groups, per_user=per_user,
                      suppress_up=suppress_up)

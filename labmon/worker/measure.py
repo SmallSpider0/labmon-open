@@ -777,12 +777,27 @@ def host_info(gpus, data_root):
         usage = str(int(kv(cg("cpu.stat")).get("usage_usec", 0)) * 1000)
     h["cpu_ns"] = int(usage) if usage and usage.isdigit() else None
     h["disk"] = []
-    try:
-        du = shutil.disk_usage(data_root)
-        h["disk"].append({"path": data_root, "free": du.free / _C.GIB, "total": du.total / _C.GIB,
-                          "kind": "local" if os.environ.get("LABMON_STANDALONE") == "1" else "shared"})
-    except OSError:
-        pass
+    disk_kind = "local" if os.environ.get("LABMON_STANDALONE") == "1" else "shared"
+    fake_free = os.environ.get("LABMON_FAKE_DISK_FREE_GB")
+    used_fake = False
+    if fake_free:
+        try:
+            fg = float(fake_free)
+            raw_tot = os.environ.get("LABMON_FAKE_DISK_TOTAL_GB")
+            tg = float(raw_tot) if raw_tot else max(fg * 2.0, 500.0)
+            if math.isfinite(fg) and math.isfinite(tg) and fg >= 0 and tg > 0:
+                tg = max(tg, fg)
+                h["disk"].append({"path": data_root, "free": fg, "total": tg, "kind": disk_kind})
+                used_fake = True
+        except ValueError:
+            pass
+    if not used_fake:
+        try:
+            du = shutil.disk_usage(data_root)
+            h["disk"].append({"path": data_root, "free": du.free / _C.GIB, "total": du.total / _C.GIB,
+                              "kind": disk_kind})
+        except OSError:
+            pass
     h["started"] = _C.started_at(1)          # 容器/主机启动时间（Linux 为 PID 1，Windows 为 GetTickCount64，macOS 为 kern.boottime）
     h["rootfs"] = rootfs_info()
     if is_wsl():

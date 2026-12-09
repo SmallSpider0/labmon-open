@@ -48,6 +48,7 @@ os.environ["LABMON_NO_NOTIFY"] = "1"                 # 测试不弹系统通知�
 os.environ["LABMON_NOTIFY_CONF"] = str(ROOT / "tests" / "_no_notify.toml")   # 不存在的推送配置：测试读不到本机的推送密钥（#159）
 os.environ["LABMON_NO_KEYCHAIN"] = "1"                # 测试不碰钥匙串里的平台令牌
 os.environ["LABMON_NO_HOSTCHECK"] = "1"               # 测试不调 powershell.exe（在 WSL 里跑测试也不启用体检，#166）
+os.environ.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")   # 测试默认打桩本地盘余量，避免宿主机 /tmp 低余量误触发磁盘闸门（#897 1b）
 os.environ.setdefault("LABMON_HOSTS", NO_HOSTS)
 SSH_GUARD = str(ROOT / "tests" / "bin")              # 假 ssh 放在 PATH 最前面：漏了桩的用例不真连服务器、也不等 20 秒连接超时
 if os.environ.get("PATH", "").split(os.pathsep)[0] != SSH_GUARD:
@@ -83,6 +84,73 @@ def _install_sigterm_cleanup() -> None:
 
 
 _install_sigterm_cleanup()
+
+
+def _install_win_tempdir_db_cleanup() -> None:
+    """Windows 下在 tempfile.TemporaryDirectory.cleanup() 删盘前自动关闭仍驻留在该临时目录下的 SQLite 连接（#897）：
+    仅检查已导入的 labmon.store._POOLS 内存键（零磁盘遍历），彻底避免 Windows [WinError 32] 占用导致 tearDown 误报。"""
+    if os.name != "nt":
+        return
+    orig = tempfile.TemporaryDirectory.cleanup
+    if getattr(orig, "_labmon_win_wrapped", False):
+        return
+
+    def _cleanup(self):
+        st_mod = sys.modules.get("labmon.store")
+        name = getattr(self, "name", None)
+        if st_mod is not None and name:
+            try:
+                pref = os.path.normcase(os.path.abspath(name)).rstrip("\\/") + os.sep
+                with st_mod._LOCKS_GUARD:
+                    keys = list(st_mod._POOLS.keys())
+                for k in keys:
+                    if os.path.normcase(os.path.abspath(k)).startswith(pref):
+                        st_mod.close_all(Path(k))
+            except Exception:
+                pass
+        return orig(self)
+
+    _cleanup._labmon_win_wrapped = True
+    tempfile.TemporaryDirectory.cleanup = _cleanup
+
+
+_install_win_tempdir_db_cleanup()
+
+
+# ---------- 跨平台测试门控与阻塞截止时间（#897） ----------
+def skip_on_windows(reason: str = "仅 POSIX 环境生效"):
+    """在原生 Windows 下显式跳过仅 POSIX 生效的用例，Linux/macOS 照常全量运行。"""
+    import unittest
+    return unittest.skipIf(sys.platform == "win32", reason)
+
+
+requires_posix = skip_on_windows
+
+
+def run_with_timeout(case, fn, timeout: float = 30.0, *, on_timeout=None, label: str = "阻塞调用"):
+    """在子线程运行阻塞测试调用并强制截止时间：超时后触发 on_timeout 清理并立即失败，绝不死等 300s 守卫（#897 1b）。"""
+    box: dict = {}
+
+    def _target():
+        try:
+            box["val"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["exc"] = exc
+
+    th = threading.Thread(target=_target, daemon=True)
+    th.start()
+    th.join(timeout=timeout)
+    if th.is_alive():
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                pass
+        th.join(timeout=5.0)
+        case.fail(f"{label} 超时（>{timeout:g}s 未返回）")
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("val")
 
 
 # ---------- 测试子进程与临时目录清理（唯一实现） ----------
@@ -206,9 +274,16 @@ def terminate_tmp_procs(tmp: Path, grace_s: float = 5.0) -> None:
 
 
 def cleanup_tmp(tmp: Path, *, procs: bool = True, grace_s: float = 5.0) -> None:
-    """先可靠回收本测试专属 tmp 下全部残留子进程（可选）并等其退出，再带重试彻底删除 tmp 目录。"""
+    """先可靠回收本测试专属 tmp 下全部残留子进程（可选）并等其退出，再关闭该目录下 SQLite 连接并带重试彻底删除 tmp 目录。"""
     if procs:
         terminate_tmp_procs(tmp, grace_s=grace_s)
+    if os.name == "nt":
+        try:
+            from labmon import store as _store
+            for db in tmp.rglob("labmon.db"):
+                _store.close_all(db)
+        except Exception:
+            pass
     for i in range(20):
         if not tmp.exists():
             return
@@ -284,7 +359,7 @@ def write_config(d: Path, root: Path, out: Path, host_extra: str = "") -> Path:
     cfg = d / "monitor.toml"
     write_atomic(cfg, f"""
 title = "测试监控"
-out_dir = "{out}"
+out_dir = {json.dumps(str(out))}
 [[hosts]]
 id = "here"
 label = "本机"
@@ -293,7 +368,7 @@ mounts = [{{ path = "/", label = "根", min_gb = 0.001 }}]
 [[queues]]
 id = "q"
 label = "训练方"
-root = "{root}"
+root = {json.dumps(str(root))}
 jobs = "jobs/q.txt"
 [[groups]]
 id = "A"
@@ -479,10 +554,15 @@ def no_git_env(case=None):
 
 
 def no_host(d: Path) -> dict:
-    """worker 读主机现状的三处（/proc 的用量与内存、cgroup 的上限、容器根盘）指到 d 下不存在的目录：测试不读跑测试的这台机器
-    （Linux 上 CI 机器的 /proc 与 cgroup 是真的，内存上限只有几 GiB，任务全都放不下；macOS 上本来就没有；根盘不指走的话 LocalDisk 会扫这台的 /）。
-    要假数据的用例另给 LABMON_PROC、LABMON_CGROUP、LABMON_ROOTFS。"""
-    return {"LABMON_PROC": str(d / "noproc"), "LABMON_CGROUP": str(d / "nocg"), "LABMON_ROOTFS": str(d / "noroot")}
+    """worker 读主机现状的四处（/proc 的用量与内存、cgroup 的上限、容器根盘、本地盘余量）与宿主机隔离：测试不读跑测试的这台机器
+    （Linux 上 CI 机器的 /proc 与 cgroup 是真的，内存上限只有几 GiB，任务全都放不下；macOS 上本来就没有；根盘不指走的话 LocalDisk 会扫这台的 /；
+    宿主机 /tmp 空间不足时会误触发磁盘闸门）。要假数据的用例另给 LABMON_PROC、LABMON_CGROUP、LABMON_ROOTFS、LABMON_FAKE_DISK_FREE_GB。"""
+    return {
+        "LABMON_PROC": str(d / "noproc"),
+        "LABMON_CGROUP": str(d / "nocg"),
+        "LABMON_ROOTFS": str(d / "noroot"),
+        "LABMON_FAKE_DISK_FREE_GB": "200",
+    }
 
 
 def worker_env(d: Path, **extra: str) -> dict:
@@ -559,39 +639,69 @@ def worker_module(d: Path, **extra: str):
 
 # ---------- 多主机 ----------
 class Clock:
-    """可推进的时钟：顶替一份 worker 模块里的 time（只换这一份，别的模块和测试代码照旧）。time() 是真时间加上推进的量，
-    其余函数照真的 time 模块；不推进时与真时间一样，测试里拿 time.time() 比也对得上。"""
+    """可推进与可冻结的时钟：顶替一份 worker 模块里的 time（只换这一份，别的模块和测试代码照旧）。
+    默认跟随真时间加上 offset（保持存量用例兼容）；传 frozen=True/fixed=<epoch> 或调用 freeze() 进入冻结模式，
+    time() 仅在 advance()/set() 时推进，彻底消除墙钟抖动与同 tick 竞态（#897 1a）。"""
 
-    def __init__(self):
+    def __init__(self, *, frozen: bool = False, fixed: float | None = None):
         self.offset = 0.0
+        if fixed is not None:
+            self._frozen: float | None = float(fixed)
+        elif frozen:
+            self._frozen = float(time.time())
+        else:
+            self._frozen = None
+
+    def freeze(self, t: float | None = None) -> float:
+        self._frozen = float(self.time() if t is None else t)
+        return self._frozen
+
+    def unfreeze(self) -> None:
+        if self._frozen is not None:
+            self.offset = self._frozen - time.time()
+            self._frozen = None
+
+    def set(self, t: float) -> float:
+        if self._frozen is not None:
+            self._frozen = float(t)
+        else:
+            self.offset = float(t) - time.time()
+        return self.time()
+
+    def advance(self, s: float) -> float:
+        if self._frozen is not None:
+            self._frozen += float(s)
+        else:
+            self.offset += float(s)
+        return self.time()
 
     def time(self) -> float:
-        return time.time() + self.offset
+        return self._frozen if self._frozen is not None else time.time() + self.offset
 
     def __getattr__(self, k):
         return getattr(time, k)
 
 
 class Hosts:
-    """多主机：共享一个临时 HOME（共享盘上的 worker_home，各台在 hosts/<主机>/ 下）的几台 worker，同一个可推进的时钟。
+    """多主机：共享一个临时 HOME（共享盘上的 worker_home，各台在 hosts/<主机>/ 下）的几台 worker，同一个可推进/可冻结的时钟。
     不起 worker 进程、直接调函数；worker 模块只有一份（各台跑的是同一个 labmon_worker.py），每台是一个 Worker。
     模块级的东西因此也只有一份：本地盘 ``LOCAL``、单元目录 ``SLOTS``、``LABMON_GPUS`` 各台共用，真实环境里每个容器各有一份；
     测本地依赖、按卡的逻辑时别拿它当几台独立的容器。
 
     - ``worker(host)``：建一台（状态目录已建）；它 ``tick`` 写出的 status.json、usage.jsonl 别的台按真实路径读
-    - ``status(host, age=0, stopped=False, reread=True, **fields)``：直接写一台的假状态（别的主机眼里的它）：fake_status 的形状，
+    - ``status(host, age=0, stopped=False, reread=True, **fields)``：经 state.write_atomic 写一台的假状态（别的主机眼里的它）：fake_status 的形状，
       ``t`` 是 age 秒前，fields 覆盖（``todo``、``share``、``plan``…）；``stopped`` 留下 worker stop 的标记（含借用归还），为假时清掉；
       ``reread`` 让各台下一次 ``peers`` 重读（不然 PEER_EVERY 内沿用）
     - ``usage(host, rows)``：在一台的 usage.jsonl 后面接几行（各台 load_hist 一起读）
     - ``queues({名: [清单行]}, project=None)``：建清单并按登记的样子载入，项目缺省同清单名；清单在 HOME 旁边，各台都能登记
-    - ``register(host, 名, project=None)``：把 ``queues`` 建的那条清单登记到一台（写 hosts/<主机>/queues/<名>.json，同 worker add）
-    - ``advance(s)``：时钟往前推 s 秒；``now()``：现在（各台眼里的）
+    - ``register(host, 名, project=None)``：把 ``queues`` 建的那条清单经 state.write_atomic 登记到一台（写 hosts/<主机>/queues/<名>.json，同 worker add）
+    - ``freeze(t=None)``：冻结时钟；``advance(s)``：时钟往前推 s 秒；``now()``：现在（各台眼里的）
     """
 
-    def __init__(self, d: Path, **extra: str):
+    def __init__(self, d: Path, *, frozen: bool = False, fixed: float | None = None, **extra: str):
         self.d = d
         self.m = worker_module(d, **extra)
-        self.clock = Clock()
+        self.clock = Clock(frozen=frozen, fixed=fixed)
         self.m.time = self.clock
         self.home = Path(self.m.HOME)
         self.ws: dict = {}
@@ -600,9 +710,11 @@ class Hosts:
     def now(self) -> float:
         return self.clock.time()
 
+    def freeze(self, t: float | None = None) -> float:
+        return self.clock.freeze(t)
+
     def advance(self, s: float) -> float:
-        self.clock.offset += s
-        return self.now()
+        return self.clock.advance(s)
 
     def worker(self, host: str):
         w = self.ws[host] = self.m.Worker(host)
@@ -611,14 +723,12 @@ class Hosts:
         return w
 
     def status(self, host: str, age: float = 0.0, stopped: bool = False, reread: bool = True, **fields) -> Path:
+        from labmon.state import write_atomic
         d = self.home / "hosts" / host
-        d.mkdir(parents=True, exist_ok=True)
         f = d / "status.json"
-        tmp = d / f"status.json.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
-        os.replace(tmp, f)
+        write_atomic(f, json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
         if stopped:
-            (d / "stopped").write_text("")
+            write_atomic(d / "stopped", "")
         else:
             (d / "stopped").unlink(missing_ok=True)
         if reread:
@@ -631,21 +741,23 @@ class Hosts:
     def usage(self, host: str, rows: list) -> None:
         d = self.home / "hosts" / host
         d.mkdir(parents=True, exist_ok=True)
-        with open(d / "usage.jsonl", "a") as f:
+        with open(d / "usage.jsonl", "a", encoding="utf-8", newline="\n") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)
 
     def queues(self, spec: dict, project: str | None = None) -> list:
+        from labmon.state import write_atomic
         out = []
         for n, lines in spec.items():
-            (self.d / n / "jobs").mkdir(parents=True)
-            (self.d / n / "jobs" / "q.txt").write_text("\n".join(lines) + "\n")
+            write_atomic(self.d / n / "jobs" / "q.txt", "\n".join(lines) + "\n")
             out.append(self.m.load_queue({"_slug": n, "root": str(self.d / n), "jobs": "jobs/q.txt", "project": project or n}))
         return out
 
     def close(self) -> None:
-        """清理临时目录之前调：各台 ``tick`` 真放行的清单任务（bash 子进程，自成一个进程组）还没退出的整组杀掉，并等它们都退出。
+        """清理临时目录之前调：各台 ``tick`` 真放行的清单任务还没退出的整组杀掉，并等它们都退出。
         任务收尾会往状态目录写 .rc、往日志续写，不等就删目录会报 “Directory not empty”（#185）。
         只认本进程的子进程（waitpid 认不出的跳过：已被回收，或是用例手写的假 PID），不碰别的进程。"""
+        if not hasattr(os, "WNOHANG") or not hasattr(os, "killpg"):
+            return
         for w in self.made:
             for j in list(w.running.values()):
                 pid = j.get("pid") if j.get("kind") == "queue" else None
@@ -662,10 +774,10 @@ class Hosts:
                     pass
 
     def register(self, host: str, name: str, project: str | None = None) -> Path:
+        from labmon.state import write_atomic
         d = self.home / "hosts" / host / "queues"
-        d.mkdir(parents=True, exist_ok=True)
         f = d / (name + ".json")
-        f.write_text(json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project or name}))
+        write_atomic(f, json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project or name}))
         return f
 
 

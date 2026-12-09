@@ -326,7 +326,8 @@ class PersonalNotifyTest(NotifyBase):
         form = {"push": "ntfy", "ntfy": {"topic": "topicsecret", "token": "token-secret"}}
         S.set_user_push("amy", form)
         S.set_user_push("bob", {"push": "bark", "bark": {"key": "other"}})
-        self.assertEqual(S.user_push_file("amy").stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(S.user_push_file("amy").stat().st_mode & 0o777, 0o600)
         self.assertNotIn("topicsecret", str(S.push_view("amy")))
         self.assertNotIn("token-secret", str(S.push_view("amy")))
         S.notify(["一条消息"], to=["amy"], cat="host_lease").join(5)

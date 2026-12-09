@@ -17,6 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import WORKER, running_job, usage_row, worker_module  # noqa: E402
 from helpers import WorkerBase, UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class AdmissionTest(WorkerBase):
@@ -173,7 +174,7 @@ class AdmissionTest(WorkerBase):
         # 列出生效中的指令时带上看板写来的项目级暂停、优先，不列 once
         sd = self.d / "home" / "hosts" / "t"
         sd.mkdir(parents=True, exist_ok=True)
-        (sd / "sched.json").write_text(json.dumps({"pause": {"p2": None}}))
+        write_atomic(sd / "sched.json", json.dumps({"pause": {"p2": None}}))
         self.w("override", "add", "pause", "p1")                                   # 这台单独下的暂停：全局的 pause --now 不替掉它（Codex 审查）
         self.assertIn("下一轮按停法停下 p1", self.w("override", "add", "pause", "p1", "--now", "--once").stdout)
         self.assertEqual([(o["target"], o.get("once")) for o in json.loads((sd / "overrides.json").read_text())], [("p1", None), ("p1", True)])
@@ -952,7 +953,7 @@ class AdmissionUnitTest(UnitBase):
         #    不再凭手写 t - since >= sv 误报“等了 240 分钟以上的排到最前”。
         try:
             now = self.hosts.now()
-            Path(self.w.p.sched).write_text(json.dumps({
+            write_atomic(Path(self.w.p.sched), json.dumps({
                 "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
                 "person_weight": {"u_high": 4.0, "u_low": 1.0},
             }))
@@ -985,7 +986,7 @@ class AdmissionUnitTest(UnitBase):
         # FitHost.queue_block 与真放行 tick 经唯一 peer_starve_runs 同样正确取消 u_low 防饿死，高权重零占用 s1 照常排在 big1 前面可放行
         try:
             now = self.hosts.now()
-            Path(self.w.p.sched).write_text(json.dumps({
+            write_atomic(Path(self.w.p.sched), json.dumps({
                 "owner": {"a": "u_low", "a_run": "u_low", "bp": "u_high"},
                 "person_weight": {"u_high": 4.0, "u_low": 1.0},
             }))
@@ -1778,7 +1779,7 @@ class AdmissionUnitTest(UnitBase):
         self.assertIsNone(self.block(self.req(est_min=20)))
 
     def test_overrides_expire(self):
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "drain", "until": time.time() - 1}, {"kind": "focus", "target": "a"}]))
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "drain", "until": time.time() - 1}, {"kind": "focus", "target": "a"}]))
         self.assertEqual([o["kind"] for o in self.w.load_overrides()], ["focus"])
         e = json.loads(Path(self.w.p.events).read_text().splitlines()[0])
         self.assertIn("到期", e["msg"])
@@ -1787,8 +1788,8 @@ class AdmissionUnitTest(UnitBase):
     def test_global_pause_focus_from_sched(self):
         # #96：看板写来的 sched.json 里项目级的暂停、优先当成同名的临时指令（global），接在这台单独下的后面；过期的跳过、不记事件
         now = time.time()
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "focus", "target": "a"}]))
-        Path(self.w.p.sched).write_text(json.dumps({"weight": {"p": 2}, "pause": {"p": None}, "focus": {"q": now + 600, "old": now - 1}}))
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "focus", "target": "a"}]))
+        write_atomic(Path(self.w.p.sched), json.dumps({"weight": {"p": 2}, "pause": {"p": None}, "focus": {"q": now + 600, "old": now - 1}}))
         self.w.ovr = self.w.load_overrides()
         self.assertEqual([(o["kind"], o["target"], bool(o.get("global"))) for o in self.w.ovr], [("focus", "a", False), ("pause", "p", True), ("focus", "q", True)])
         self.assertIn("项目 p 暂停中", self.block(self.req(project="p")))
@@ -1833,7 +1834,7 @@ class AdmissionUnitTest(UnitBase):
         # #96：不带 --host 的 pause --now 给各台下“只停一次”（once）：按停法停下这个项目正在跑的；全局暂停随 sched.json 送到之前它照样挡着
         # （Codex P1：停完立刻删，被停的任务下一轮就又放行了），送到了才删、由全局的接着挡；一直没送到的最多挡 ONCE_HOLD_S
         now = time.time()
-        Path(self.w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "p", "now": True, "once": True, "t": now}, {"kind": "drain"}]))
+        write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "pause", "target": "p", "now": True, "once": True, "t": now}, {"kind": "drain"}]))
         self.w.running = {"k": {"project": "p", "name": "j"}, "k2": {"project": "x", "name": "j2"}}
         with mock.patch.object(self.w, "stop_job") as stop:
             self.w.ovr = self.w.load_overrides()
@@ -1841,13 +1842,13 @@ class AdmissionUnitTest(UnitBase):
             self.assertEqual([(o["kind"], o.get("once")) for o in self.w.ovr], [("pause", True), ("drain", None)])
             self.w.running = {}
             self.assertIn("项目 p 暂停中", self.block(self.req(project="p")))       # 全局的还没到：照样挡
-            Path(self.w.p.sched).write_text(json.dumps({"pause": {"p": None}}))
+            write_atomic(Path(self.w.p.sched), json.dumps({"pause": {"p": None}}))
             ovr = self.w.load_overrides()
             self.assertEqual(stop.call_count, 1)                      # 只停一次
             self.assertEqual([(o["kind"], o.get("global")) for o in ovr], [("drain", None), ("pause", True)])
             self.assertEqual(json.loads(Path(self.w.p.overrides).read_text()), [{"kind": "drain"}])
-            Path(self.w.p.sched).write_text("{}")                     # 全局的一直没送到（或先被 resume 了）：最多挡 ONCE_HOLD_S
-            Path(self.w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "p", "now": True, "once": True, "applied": True,
+            write_atomic(Path(self.w.p.sched), "{}")                     # 全局的一直没送到（或先被 resume 了）：最多挡 ONCE_HOLD_S
+            write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "pause", "target": "p", "now": True, "once": True, "applied": True,
                                                               "t": now - self.m.ONCE_HOLD_S - 1}]))
             self.assertEqual(self.w.load_overrides(), [])
 
@@ -1876,6 +1877,7 @@ class AdmissionUnitTest(UnitBase):
         self.assertIn("没有可用显存", why["big"])
         self.assertIn("让位：a 的 big 已等 31 分钟", why["small"])
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_forecast_in_status(self):
         # 推演写进状态：a1 在跑（看板写来的预计结束 30 分钟后）；b1 等 a1 跑完腾出显存，after 写着等谁；a2 再等 b1
         qs = self.hosts.queues({"a": ["a1|sleep 30   # vram=20", "a2|true   # vram=20 est_min=10"], "b": ["b1|true   # vram=30 est_min=60"]})
@@ -1899,6 +1901,7 @@ class AdmissionUnitTest(UnitBase):
         self.assertEqual(plan["a"]["a2"]["after"], [["b", "b1"]])
         self.assertAlmostEqual(plan["a"]["a2"]["t1"] - plan["a"]["a2"]["t0"], 600, delta=2)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_fair_share_across_hosts(self):
         # 卡上一次只放得下一个：a 在别的主机上正跑着一个（它状态里的 share.run），先放 b；sched.json 给 a 的权重够大时先放 a
         qs = self.hosts.queues({n: [n + "1|sleep 5   # vram=30 est_min=10"] for n in "ab"})      # 有估时：推演才知道 b1 何时跑完
@@ -1917,22 +1920,23 @@ class AdmissionUnitTest(UnitBase):
             self.assertGreater(w["pos"]["ratio"], 1.0)
             self.assertIsNotNone(w["start"])                                      # 推演里 b1 跑完就轮到它
             self.assertEqual(st["running"][0]["wait"], 0.0)                        # 一来就放行
-            Path(self.w.p.sched).write_text(json.dumps({"weight": {"a": 100}, "wait_cap_min": 10}))
+            write_atomic(Path(self.w.p.sched), json.dumps({"weight": {"a": 100}, "wait_cap_min": 10}))
             self.assertEqual(self.w.policy(), {"cap": 600.0, "hl": 86400.0, "w": {"a": 100.0}, "own": {}, "pw": {}})
-            Path(self.w.p.sched).write_text(json.dumps({"owner": {"a": "k1", "b": "k1", "c": ""}}))      # 看板写的人员键（#23）；空的当没写
+            write_atomic(Path(self.w.p.sched), json.dumps({"owner": {"a": "k1", "b": "k1", "c": ""}}))      # 看板写的人员键（#23）；空的当没写
             self.assertEqual(self.w.policy()["own"], {"a": "k1", "b": "k1"})
         finally:
             os.environ.pop("LABMON_GPUS")
             for j in self.w.running.values():
                 os.killpg(j["pid"], 9)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_person_share_across_hosts(self):
         # 按人的份额跨主机（#23）：别的主机上 amy 的 b 正跑着（它状态里的 share.run），这台 amy 的 a 与 bob 的 c 都在等、卡上一次只放得下一个：
         # 按项目比 a 没用过、该先放；按人比 amy 已经在用，先放 bob 的 c
         qs = self.hosts.queues({n: [n + "1|sleep 5   # vram=30 est_min=10"] for n in "ac"})
         now = time.time()
         self.hosts.status("o", share={"run": [["b", 1.0, now - 3600, now + 3600]]})
-        Path(self.w.p.sched).write_text(json.dumps({"owner": {"a": "k-amy", "b": "k-amy", "c": "k-bob"}}))
+        write_atomic(Path(self.w.p.sched), json.dumps({"owner": {"a": "k-amy", "b": "k-amy", "c": "k-bob"}}))
         os.environ["LABMON_GPUS"] = "GPU-aaa:40000:40000"
         try:
             self.w.tick(qs, True)
@@ -1947,6 +1951,7 @@ class AdmissionUnitTest(UnitBase):
             for j in self.w.running.values():
                 os.killpg(j["pid"], 9)
 
+    @unittest.skipIf(sys.platform == "win32", "依赖 POSIX bash 任务与 os.killpg")
     def test_never_fits_does_not_block(self):
         # a 要的显存超过卡的总量：labmon 的任务全停也放不下，等多久都不挡后面的请求（以前整台主机所有项目都会停住）
         qs = self.hosts.queues({"a": ["big|true   # vram=100"], "b": ["small|sleep 5   # vram=1"]})
@@ -2066,12 +2071,12 @@ class AdmissionUnitTest(UnitBase):
         os.environ["LABMON_GPUS"] = "GPU-aaa:20000:40000"           # 卡上只剩 20 GiB：big 放不下、small 放得下
         os.environ["LABMON_GPU_APPS"] = "9999:20000:GPU-aaa"
         try:
-            Path(self.w.p.overrides).write_text(json.dumps([{"kind": "pause", "target": "pa", "until": None, "t": time.time()}]))
+            write_atomic(Path(self.w.p.overrides), json.dumps([{"kind": "pause", "target": "pa", "until": None, "t": time.time()}]))
             self.w.wsince = {"pa": ("big", time.time() - 31 * 60, False)}   # 暂停前已等了一阵
             self.w.tick(qs[:1], True)
             self.assertAlmostEqual(self.w.wsince["pa"][1], time.time(), delta=5)   # 暂停中：起点推到现在
             self.w.wsince["pa"] = ("big", time.time() - 31 * 60, True)          # 暂停了 31 分钟
-            Path(self.w.p.overrides).write_text("[]")                           # resume
+            write_atomic(Path(self.w.p.overrides), "[]")                           # resume
             self.w.tick(qs, False)
             st = json.loads(Path(self.w.p.status).read_text())
             w = {x["name"]: x for x in st["waiting"]}
@@ -2805,7 +2810,7 @@ class LiveRamShrinkTest(UnitBase):
         t_cool = round(now + self.m.RAM_OOM_COOL_S - 300)
         st_stale = dict(st, t=now - self.m.STATUS_STALE_S - 120,
                         room=dict(st["room"], ram_shrink_hi=True, ram_shrink_off="物理内存水位偏高", ram_oom_until=t_cool))
-        Path(self.w.p.status).write_text(json.dumps(st_stale))
+        write_atomic(Path(self.w.p.status), json.dumps(st_stale))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w3 = self.m.Worker("t")
         self.assertFalse(w3.ram_shrink_hi)
@@ -2820,13 +2825,13 @@ class LiveRamShrinkTest(UnitBase):
         # 冷却已过期（ram_oom_until <= now）或非法值（bool / str）正常归零；异常超大值封顶至 now + RAM_OOM_COOL_S 防时钟回拨永久锁死
         for bad_ou in (now - 10, now, True, "bad"):
             st_exp = dict(st_stale, room=dict(st_stale["room"], ram_oom_until=bad_ou))
-            Path(self.w.p.status).write_text(json.dumps(st_exp))
+            write_atomic(Path(self.w.p.status), json.dumps(st_exp))
             with mock.patch.object(self.m.time, "time", return_value=now):
                 w_exp = self.m.Worker("t")
             self.assertEqual(w_exp.ram_oom_until, 0.0, f"ram_oom_until={bad_ou!r} 应归零")
             self.assertIsNone(w_exp.ram_shrink_off_reason(now))
         st_far = dict(st_stale, room=dict(st_stale["room"], ram_oom_until=now + 10 * self.m.RAM_OOM_COOL_S))
-        Path(self.w.p.status).write_text(json.dumps(st_far))
+        write_atomic(Path(self.w.p.status), json.dumps(st_far))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_far = self.m.Worker("t")
         self.assertEqual(w_far.ram_oom_until, now + self.m.RAM_OOM_COOL_S)
@@ -2878,7 +2883,7 @@ class LiveRamShrinkTest(UnitBase):
         st_old["info"]["mem"]["oom_kill"] = 5
         st_old["info"]["started"] = now - 7200
         st_old["room"].pop("ram_oom_until", None)
-        Path(self.w.p.status).write_text(json.dumps(st_old))
+        write_atomic(Path(self.w.p.status), json.dumps(st_old))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_rst = self.m.Worker("t")
         self.assertEqual(w_rst.failcnt_oom, 5)
@@ -2901,7 +2906,7 @@ class LiveRamShrinkTest(UnitBase):
         st_dirty["room"]["ram_oom_until"] = round(now + 5 * 3600)
         st_dirty["room"]["ram_shrink_hi"] = True
         st_dirty["room"]["ram_shrink_off"] = "近期容器 OOM 冷却中"
-        Path(self.w.p.status).write_text(json.dumps(st_dirty))
+        write_atomic(Path(self.w.p.status), json.dumps(st_dirty))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_clean = self.m.Worker("t")
         self.assertTrue(w_clean.ram_shrink_hi)
@@ -2915,7 +2920,7 @@ class LiveRamShrinkTest(UnitBase):
         # 无 started 字段但 cgroup oom_kill 明确从 3 归零为 0 时，同步清零旧 ram_oom_until、failcnt 与滞回态 ram_shrink_hi（水位 0.70 滞回带内不再锁死）
         st_nost = json.loads(json.dumps(st_dirty))
         st_nost["info"].pop("started", None)
-        Path(self.w.p.status).write_text(json.dumps(st_nost))
+        write_atomic(Path(self.w.p.status), json.dumps(st_nost))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_nost = self.m.Worker("t")
         self.assertIsNone(w_nost._prev_started)
@@ -2924,7 +2929,7 @@ class LiveRamShrinkTest(UnitBase):
         self.assertEqual((w_nost.failcnt_oom, w_nost.ram_oom_until, w_nost.ram_shrink_hi), (0, 0.0, False))
         # --replace 二次 load_prev() 时若新状态缺少 started / oom_kill 必须覆写为 None 不留旧值
         st_empty = dict(st_nost, info={"gpus": [], "mem": {}})
-        Path(self.w.p.status).write_text(json.dumps(st_empty))
+        write_atomic(Path(self.w.p.status), json.dumps(st_empty))
         with mock.patch.object(self.m.time, "time", return_value=now):
             w_clean.load_prev()
         self.assertIsNone(w_clean._prev_started)

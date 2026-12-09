@@ -18,6 +18,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import dead_pid, gate, release  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 POOL = {"claim": [{"pool": "a100", "projects": None}], "pool": "a100"}
 
@@ -29,13 +30,13 @@ class BorrowClaimTest(UnitBase):
         self.o = self.hosts.worker("o")
         self.b = self.hosts.worker("b")
         for w in (self.w, self.o):
-            Path(w.p.sched).write_text(json.dumps(POOL))
+            write_atomic(Path(w.p.sched), json.dumps(POOL))
         self.lend(["pa"])
-        Path(self.b.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "pa"}]))   # 借给 pa（看板下的 guest 指令）
+        write_atomic(Path(self.b.p.overrides), json.dumps([{"kind": "guest", "target": "pa"}]))   # 借给 pa（看板下的 guest 指令）
 
     def lend(self, projects):
         """看板给 b 写的 sched.json：从池 a100 的共享清单只领这些项目的行（pool.claim_sources）；None 是来源撤了（归还阶段）。"""
-        Path(self.b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": projects}] if projects is not None else []}))
+        write_atomic(Path(self.b.p.sched), json.dumps({"claim": [{"pool": "a100", "projects": projects}] if projects is not None else []}))
 
     def shared(self, name, project, lines, par=None, stop=None):
         q, = self.hosts.queues({name: (["# labmon: par=%d" % par] if par else []) + lines}, project)
@@ -89,7 +90,7 @@ class BorrowClaimTest(UnitBase):
     def test_deadline_borrow_blocks_rows_that_cannot_finish(self):
         # 约定归还前跑不完的不领（真放行的 deadline，同借来主机自己的清单）：短的照领
         q = self.shared("sa", "pa", ["long|true   # gpus=0 est_min=120", "short|true   # gpus=0 est_min=5"], par=2)
-        Path(self.b.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "pa"},
+        write_atomic(Path(self.b.p.overrides), json.dumps([{"kind": "guest", "target": "pa"},
                                                         {"kind": "deadline", "target": "borrow", "at": time.time() + 1800}]))
         self.tick(self.b)
         self.assertEqual(self.names(self.b), ["short"])
@@ -129,7 +130,7 @@ class BorrowClaimTest(UnitBase):
         q = self.shared("sa", "pa", ["j1|%s   # gpus=0" % g], stop="term")
         self.tick(self.b)
         self.assertEqual(self.names(self.b), ["j1"])
-        Path(self.b.p.overrides).write_text(json.dumps([{"kind": "guest", "target": "pa"}, {"kind": "drain"},
+        write_atomic(Path(self.b.p.overrides), json.dumps([{"kind": "guest", "target": "pa"}, {"kind": "drain"},
                                                         {"kind": "pause", "target": "pa", "now": True}]))
         self.lend(None)
         self.tick(self.b)                                                               # 发停止请求
@@ -199,12 +200,12 @@ class BorrowClaimTest(UnitBase):
 
     def test_old_board_sched_without_claim(self):
         # 看板还没按新代码写 sched.json（只有 pool）：池内成员照旧领自己池的；借来的主机不领（兼容到 2026-12-18）
-        Path(self.w.p.sched).write_text(json.dumps({"pool": "a100"}))
-        Path(self.b.p.sched).write_text(json.dumps({"pool": "a100"}))
+        write_atomic(Path(self.w.p.sched), json.dumps({"pool": "a100"}))
+        write_atomic(Path(self.b.p.sched), json.dumps({"pool": "a100"}))
         self.b.ovr = [{"kind": "guest", "target": "pa"}]                                # tick 时从 overrides.json 读的
         self.assertEqual(self.w.shared_sources(), [("a100", None)])
         self.assertEqual(self.b.shared_sources(), [])
-        Path(self.b.p.sched).write_text(json.dumps({"claim": [{"pool": "a100", "projects": None}]}))
+        write_atomic(Path(self.b.p.sched), json.dumps({"claim": [{"pool": "a100", "projects": None}]}))
         self.assertEqual(self.b.shared_sources(), [])                                  # 借来的主机只认带项目名单的来源
         with mock.patch.object(self.b, "local_home", return_value=True):
             self.lend(["pa"])

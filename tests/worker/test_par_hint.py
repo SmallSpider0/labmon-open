@@ -18,6 +18,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 from fixtures import usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon import collect as CL  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 def gpus(n, mb=40000):
@@ -193,7 +194,7 @@ class SharedParHintTest(UnitBase):
         self.addCleanup(env.stop)
         ws = [self.w, self.hosts.worker("o")]
         for w in ws:
-            Path(w.p.sched).write_text(json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+            write_atomic(Path(w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
         sd = self.hosts.home / "hosts" / "pool:a100" / "shared"
         sd.mkdir(parents=True, exist_ok=True)
         q, = self.hosts.queues({"s": ["# labmon: par=1"] + ["s%d|sleep 30000   # vram=20 est_min=60" % i for i in range(6)]}, "pa")
