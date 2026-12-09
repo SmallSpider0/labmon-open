@@ -779,7 +779,10 @@ def worker_view(path, stale):
     for ln in (st.get("plan") or {}).get("lanes", []):
         k = key(ln.get("root"), ln.get("queue"))
         if ln.get("root") and k in out:
-            out[k].update(plan={j["name"]: j for j in ln["jobs"]}, stuck=ln.get("stuck"))
+            upd = {"plan": {j["name"]: j for j in ln["jobs"]}, "stuck": ln.get("stuck")}
+            if ln.get("eta_reasons"):
+                upd["eta_reasons"] = ln["eta_reasons"]
+            out[k].update(upd)
     by_q = {}
     for w in st.get("waiting", []):
         k = key(w.get("root"), w.get("queue"))

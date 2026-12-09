@@ -2167,4 +2167,62 @@ def waiting_gpu_n(w):
     return None
 
 
+ETA_REASON_KEYS = ("ext_busy", "unknown_run", "host_cut", "fair_share", "static_cap")
+ETA_REASON_SUBS = ("ram", "cpu", "vram", "card_cap", "tag")
+_ETA_REASON_RANK = {k: i for i, k in enumerate(ETA_REASON_KEYS)}
 
+
+def clean_eta_reasons(items, limit=3):
+    """校验并拷贝推演瓶颈归因列表（唯一实现，worker/collect/users 共用，#920）：
+    仅留白名单枚举键 k、正整数 n、有限时间戳 at 与白名单子类型 sub，物理杜绝自由文本与隐私泄露。"""
+    if not isinstance(items, (list, tuple)):
+        return []
+    out, seen = [], {}
+    for x in items:
+        if not isinstance(x, dict):
+            continue
+        k = x.get("k")
+        if k not in _ETA_REASON_RANK:
+            continue
+        rec = {"k": k}
+        n = x.get("n")
+        if isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) and n > 0:
+            ni = int(round(n))
+            if ni >= 1:
+                rec["n"] = ni
+        at = x.get("at")
+        if k == "host_cut" and isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and at > 0:
+            ai = int(round(at))
+            if ai >= 1:
+                rec["at"] = ai
+        sub = x.get("sub")
+        if k == "static_cap" and sub in ETA_REASON_SUBS:
+            rec["sub"] = sub
+        if k in seen:
+            old = seen[k]
+            rn, on = rec.get("n", 0), old.get("n", 0)
+            if rn > on:
+                old["n"] = rec["n"]
+                if "sub" in rec:
+                    old["sub"] = rec["sub"]
+                else:
+                    old.pop("sub", None)
+            elif rn == on and "sub" in rec:
+                if "sub" not in old or rec["sub"] < old["sub"]:
+                    old["sub"] = rec["sub"]
+            if "at" in rec and ("at" not in old or rec["at"] < old["at"]):
+                old["at"] = rec["at"]
+        else:
+            seen[k] = rec
+            out.append(rec)
+    out.sort(key=lambda r: _ETA_REASON_RANK[r["k"]])
+    return out[:limit]
+
+
+def merge_eta_reasons(groups, limit=3):
+    """合并多条主导车道的瓶颈归因列表并取 Top limit（#920）。"""
+    flat = []
+    for g in groups or ():
+        if isinstance(g, (list, tuple)):
+            flat.extend(g)
+    return clean_eta_reasons(flat, limit=limit)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import time
@@ -16,7 +17,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import gate, release  # noqa: E402
+from fixtures import Hosts, gate, release, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 
 POOL = {"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}
@@ -1495,3 +1496,442 @@ class BacklogFairPerfTest(UnitBase):
         mr = {e["name"]: (e["t0"] - T) / 60 for e in out_r}
         self.assertEqual((mr["lo_wait"], mr["hi_new"]), (1.0, 31.0))
 
+
+class EtaP0HeteroAndFallbackTest(UnitBase):
+    """Issue #920 阶段 P0 端到端集成与性能回归测试：
+    1. 推演释放层 t1=None 统计寿命兜底（不改真准入 run_end / host_ready_wait 保守契约）；
+    2. shared_room 补 model 按目标物理机型号与跨卡型 speed_ratio(B/A) 估时并对齐 cut；
+    3. 全池汇聚在跑进度 running[].prog_min；
+    4. Top 瓶颈归因 eta_reasons 输出；
+    5. 4 主机 1600 任务异构池性能回归基准。"""
+
+    def _hosts_pool(self, spec):
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        for h, mod in spec.items():
+            w = hs.worker(h)
+            sp = Path(w.p.sched)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(json.dumps({"pool": "mix", "pool_hosts": sorted(spec), "claim": [{"pool": "mix", "projects": None}]}))
+            w.hist = []
+            w.info = {"gpus": [{"i": 0, "uuid": "G-%s-0" % h, "name": mod, "total": 48000.0, "free": 48000.0, "util": 0}],
+                      "mem": {"limit": 128.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        return hs
+
+    def test_unknown_running_job_fallback_release_preserves_admission_contract(self):
+        # 多主机夹具：h1 上有一个无 est_min/无同类历史的在跑任务占满整卡；同项目历史完成中位数 40 分钟
+        now = T
+        hs = self._hosts_pool({"h1": "A6000", "h2": "A6000"})
+        w1 = hs.ws["h1"]
+        w1.hist = [usage_row("done_s%d" % i, "pa", now - 7200 + i * 100, now - 7200 + i * 100 + 2400, host="h1", gpu="A6000", gpus=["G-h1-0"], cards=1.0)
+                   for i in range(3)]
+        j_unk = {"key": "q_unk", "kind": "queue", "name": "unk_run", "project": "pa", "t0": now - 600, "est_min": None,
+                 "gpus": ["G-h1-0"], "est": {"ram": 4.0, "vram": 40.0, "cpus": 2}, "use": {}, "tag": None, "excl": None, "ngpu": 1}
+        w1.running["q_unk"] = j_unk
+        # 1) 真准入保守契约不变：run_end 仍返回 None
+        self.assertIsNone(w1.run_end(j_unk, now))
+        # 2) 构造队列与排队任务，跑 forecast：下游排队任务在统计寿命 t0 + 40m（now + 30m）释放后正常排出，不再锁死 7 天
+        q = hs.queues({"q_unk": ["unk_run|true", "next_j|true   # vram=40 est_min=20"]}, project="pa")[0]
+        Path(q["state"]).mkdir(parents=True, exist_ok=True)
+        qk = q["key"]
+        j_unk["key"] = qk
+        j_unk["q"] = q
+        w1.running = {qk: j_unk}
+        w1.qlists[qk] = ((1, 1, 1), [("unk_run", hs.m.hints("true")), ("next_j", hs.m.hints("true   # vram=40 est_min=20"))])
+        w1.durs = {qk: {"next_j": {"min": 20.0, "cut": 24.0, "src": "清单估时", "cut_src": "20 × 余量 1.2"}}}
+        w1.qest = {qk: {"next_j": {"vram": 40.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}}}
+        w1.forecast([q], [self.req(key=qk, project="pa", name="next_j", vram=40.0, est_min=20, q=q)], {}, now, hs.m.POLICY)
+        ln = next(x for x in w1.plan["lanes"] if x.get("queue") == "jobs/q.txt")
+        by_n = {x["name"]: x for x in ln["jobs"]}
+        self.assertIsNone(by_n["unk_run"]["t1"])
+        self.assertTrue(by_n["unk_run"].get("est_end"))
+        self.assertIn("next_j", by_n)
+        self.assertEqual(by_n["next_j"]["t0"], round(now + 1800))
+        self.assertEqual(by_n["next_j"]["t1"], round(now + 3000))
+        self.assertIsNone(ln["stuck"])
+        self.assertTrue(any(r["k"] == "unknown_run" for r in ln.get("eta_reasons") or ()))
+        # 3) shared_room 保持 jobs[0][1] is None 且另带 est_t1，保障 #798 room_run_snap + host_ready_wait 仍走未知档 (1, 1)
+        base = w1.snapshot({}, now=now)
+        sim_b = w1._sim_base(base, now, hs.m.POLICY)
+        S_sim = hs.m.sim_snapshot(sim_b, None)
+        rm = hs.m.shared_room(S_sim, sim_b["jobs"], now, nrun=len(sim_b["jobs"]), model="A6000")
+        self.assertEqual(rm["model"], "A6000")
+        self.assertIsNone(rm["jobs"][0][1])
+        self.assertEqual(rm["est_t1"]["0"], round(now + 1800))
+        st_mock = {"shared_room": rm, "info": w1.info, "gpu_procs": [], "external": [], "room": {}}
+        S_run = hs.m.room_run_snap(st_mock, now)
+        self.assertEqual(hs.m.host_ready_wait(S_run, dict(row("excl_x", 20, vram=40.0, excl="gpu"), key="probe"), now), (1, 1))
+        # 4) 超时在跑任务（已跑 90m > 统计中位数 40m）：按 overrun_left(90m) = 18m 外推，而非返回过去时刻
+        j_over = dict(j_unk, t0=now - 5400)
+        est_over = hs.m.fallback_run_end(j_over, now, w1.hist, host="h1", model="A6000")
+        self.assertAlmostEqual(est_over, now + 5400 * 0.2, delta=1.0)
+
+    def test_hetero_pool_target_model_speed_ratio_and_cut(self):
+        # 异构算力池：h_fast (H100) 与 h_slow (A6000)，2 个共同任务类证明 A6000 耗时是 H100 的 2.0 倍
+        now = T
+        hs = self._hosts_pool({"h_fast": "H100", "h_slow": "A6000"})
+        hist = [
+            usage_row("ref1_s1", "pa", now - 9000, now - 9000 + 600, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref1_s2", "pa", now - 8000, now - 8000 + 1200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            usage_row("ref2_s1", "pa", now - 7000, now - 7000 + 900, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref2_s2", "pa", now - 6000, now - 6000 + 1800, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            # 新类 newcls 只在 H100 跑过 30 分钟，且无 est_min；精确类 exact_b 在 A6000 跑过 60 分钟（H100 没跑过）
+            usage_row("newcls_s1", "pa", now - 5000, now - 5000 + 1800, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("exactb_s1", "pa", now - 4000, now - 4000 + 3600, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0, est_min=60),
+        ]
+        wf = hs.ws["h_fast"]
+        wf.hist = hist
+        self.assertAlmostEqual(self.m.speed_ratio(hist, "A6000", "H100"), 2.0, places=3)
+        # 在推演机 h_fast 上构造 job_spec（durk 支持按目标机型号查表）
+        dk_new = wf.dur_k({"name": "newcls_s2", "project": "pa", "est_min": None, "tag": None, "ngpu": 1})
+        self.assertAlmostEqual(dk_new(1, "H100")["min"], 30.0, places=2)
+        self.assertAlmostEqual(dk_new(1, "A6000")["min"], 60.0, places=2)
+        dk_ex = wf.dur_k({"name": "exactb_s2", "project": "pa", "est_min": 60, "tag": None, "ngpu": 1})
+        self.assertAlmostEqual(dk_ex(1, "A6000")["cut"], 72.0, places=2)  # A6000 同型号精确历史余量 1.2x
+        # 积压推演：h_fast 与 h_slow 各 1 卡，par=2 同放两行 newcls；h_fast 30m，h_slow 按目标型号+speed_ratio 估 60m
+        vf = dict(view((0, 48)), model="H100")
+        vs = dict(view((0, 48)), model="A6000")
+        r1 = row("newcls_s2", 30.0, vram=30.0, durk=dk_new)
+        r2 = row("newcls_s3", 30.0, vram=30.0, durk=dk_new)
+        out, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["h_fast", "h_slow"], "jobs": [r1, r2]}],
+                                      {"h_fast": vf, "h_slow": vs})
+        by_h = {e["host"]: round((e["t1"] - e["t0"]) / 60) for e in out}
+        self.assertEqual(by_h, {"h_fast": 30, "h_slow": 60})
+        # 借用机 cut 对齐：h_slow 截止 75m（> A6000 精确 cut 72m，但 < 推演机无历史误抬的 90m）→ 应放行给 h_slow
+        vs_cut_ok = dict(view((0, 48), cut=(75, True)), model="A6000")
+        r_ex = row("exactb_s2", 60.0, vram=30.0, durk=dk_ex, cut=90.0)
+        out_ok, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_ex]}],
+                                         {"h_slow": vs_cut_ok})
+        self.assertEqual(len(out_ok), 1)
+        # 截止 70m（< 72m）→ 拒绝 h_slow 并产出 host_cut 归因
+        vs_cut_no = dict(view((0, 48), cut=(70, True)), model="A6000")
+        rs_cut = {}
+        out_no, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_ex]}],
+                                         {"h_slow": vs_cut_no}, reasons=rs_cut)
+        self.assertEqual(out_no, [])
+        self.assertTrue(any(r["k"] == "host_cut" and r["at"] == round(now + 70 * 60) for r in rs_cut.get("q") or ()))
+
+    def test_cross_host_running_prog_min_aggregation(self):
+        # 推演机 h1 本机未跑 longjob，同伴机 h2 正在跑 longjob_s1 且 status.json 带 prog_min=180
+        now = T
+        hs = self._hosts_pool({"h1": "A100", "h2": "A100"})
+        w1, w2 = hs.ws["h1"], hs.ws["h2"]
+        w1.peer_st = {"h2": {
+            "t": now,
+            "info": w2.info,
+            "running": [{"project": "pa", "name": "longjob_s1", "t0": now - 1800, "gpus": ["G-h2-0"], "prog_min": 180}],
+        }}
+        # 兼容旧 2 元组接口 + 全池汇聚
+        self.assertEqual(w1.run_tot(), {("pa", "longjob"): [("longjob_s1", 180)]})
+        d = w1.dur_k({"name": "longjob_s2", "project": "pa", "est_min": 30, "tag": None, "ngpu": 1})(1)
+        self.assertEqual(d["min"], 180.0)
+        self.assertIn("同类在跑", d["src"])
+
+    def test_large_hetero_queue_perf_regression(self):
+        # 4 台异构主机（12 卡）、3 人竞争、1600 排队任务性能回归基准（断言缓存复用次数与耗时上限）
+        now = T
+        mk_v = lambda ng, gb, mod: {"cards": [[i, gb * 1024, gb * 1024, ""] for i in range(ng)], "ng": ng, "cap": 32, "cpu": 32,
+                                    "mem": [256.0, 12.8, 256.0], "tags": {}, "os": "Linux", "model": mod, "jobs": []}
+        views = {"h1": mk_v(4, 48, "A6000"), "h2": mk_v(4, 48, "A6000"), "h3": mk_v(2, 24, "RTX4090"), "h4": mk_v(2, 24, "RTX4090")}
+        calls = [0]
+
+        def fake_durk(k, model=None):
+            calls[0] += 1
+            m = 20.0 if model == "RTX4090" else 30.0
+            return {"min": m, "cut": m * 1.2}
+        fake_durk._has_model = True
+
+        def mk_r(nm, dur):
+            return {"name": nm, "ngpu": 1, "vram": 20.0, "src": "提示值", "ram": 8.0, "ram_src": "提示值", "excl": None,
+                    "cpus": 2, "cpu_src": "提示值", "tag": "t1", "hold": False, "dur": dur, "durk": fake_durk,
+                    "cut": dur * 1.2, "deps": [], "deps_any": [], "gang": None, "cards": 0.5}
+
+        lists = [
+            {"key": "q1", "project": "pa", "par": 10, "since": now, "run": [], "hosts": sorted(views), "jobs": [mk_r("a_%d" % i, 20) for i in range(600)]},
+            {"key": "q2", "project": "pb", "par": 10, "since": now + 1, "run": [], "hosts": sorted(views), "jobs": [mk_r("b_%d" % i, 25) for i in range(600)]},
+            {"key": "q3", "project": "pc", "par": 6, "since": now + 2, "run": [], "hosts": sorted(views), "jobs": [mk_r("c_%d" % i, 30) for i in range(400)]},
+        ]
+        pol = dict(self.m.POLICY, own={"pa": "u1", "pb": "u2", "pc": "u3"}, pw={})
+        rs = {}
+        t0 = time.perf_counter()
+        out, stuck = self.m.backlog_sched(now, lists, views, pol=pol, use={}, cuse={}, reasons=rs)
+        dt = time.perf_counter() - t0
+        self.assertEqual((len(out), stuck), (1600, {}))
+        self.assertTrue(any(r["k"] == "fair_share" for r in rs.get("q1") or ()))
+        self.assertLess(dt, 10.0, "1600 任务异构池推演耗时过高：%.2fs" % dt)
+        # 放不下缓存生效：durk 查表次数与任务数同阶（无 O(N^2) 重推）
+        self.assertLess(calls[0], 1600 * 12)
+
+    def test_hetero_without_speed_ratio_keeps_forecaster_dur(self):
+        # 预审 P1-1：异构池共同任务类 < 2（speed_ratio 为 None）时，目标型号查 durk 返回 None 必须保留推演机估时而不擦成 None 锁死队列
+        now = T
+        hs = self._hosts_pool({"h_fast": "H100", "h_slow": "A6000"})
+        wf = hs.ws["h_fast"]
+        wf.hist = [usage_row("cls1_s1", "pa", now - 3600, now - 1800, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0)]
+        dk = wf.dur_k({"name": "cls1_s2", "project": "pa", "est_min": None, "tag": None, "ngpu": 1})
+        self.assertIsNone(dk(1, "A6000"))
+        self.assertAlmostEqual(dk(1, "H100")["min"], 30.0, places=2)
+        vs = dict(view((0, 48)), model="A6000")
+        r1 = row("cls1_s2", 30.0, vram=30.0, durk=dk)
+        r2 = row("cls1_s3", 30.0, vram=30.0, durk=dk)
+        out, stuck = hs.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r1, r2]}],
+                                        {"h_slow": vs})
+        self.assertEqual(stuck, {})
+        self.assertEqual(len(out), 2)
+        self.assertEqual([round((e["t1"] - e["t0"]) / 60) for e in out], [30, 30])
+
+    def test_hetero_non_cut_memo_key_distinguishes_target_dur(self):
+        # 预审 P1-4：常驻异构机（无 cut）在 +40m 有计划占卡；同 spec_key 的 long_1(目标 60m) 放不下写缓存后，short_1(目标 30m) 仍须插进 [0, 40m)
+        now = T
+        v = dict(view((0, 48)), model="A6000")
+        v["jobs"] = [[now + 40 * 60, now + 160 * 60, "plan_blk", [0], [40 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+
+        def mk_dk(target_m):
+            def fn(k, model=None):
+                m = target_m if model == "A6000" else 30.0
+                return {"min": m, "cut": m * 1.2}
+            fn._has_model = True
+            return fn
+
+        r_long = row("long_1", 30.0, vram=30.0, durk=mk_dk(60.0))
+        r_short = row("short_1", 30.0, vram=30.0, durk=mk_dk(30.0))
+        out, stuck = self.m.backlog_sched(now, [
+            {"key": "q1", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_long]},
+            {"key": "q2", "project": "pb", "par": 1, "since": now + 1, "run": [], "hosts": ["h_slow"], "jobs": [r_short]},
+        ], {"h_slow": v})
+        self.assertEqual(stuck, {})
+        got = {e["name"]: (round((e["t0"] - now) / 60), round((e["t1"] - now) / 60)) for e in out}
+        self.assertEqual(got["short_1"], (0, 30))
+        self.assertEqual(got["long_1"], (160, 220))
+
+    def test_numeric_finiteness_merge_sub_and_zero_wait_no_false_reasons(self):
+        # 预审 P1-2/P1-3/P1-6/P2-8：有限性/下界守卫、static_cap sub 随大 n 更新、零等待不误报、is_gpu 复用 job_ngpu
+        now = T
+        # 1) clean_eta_reasons / merge_eta_reasons：n=0.2/at=0.2 不产出 0，static_cap 合并同步更新 sub
+        self.assertEqual(self.m.clean_eta_reasons([{"k": "ext_busy", "n": 0.2}, {"k": "host_cut", "at": 0.2}]),
+                         [{"k": "ext_busy"}, {"k": "host_cut"}])
+        merged = self.m.merge_eta_reasons([[{"k": "static_cap", "sub": "ram", "n": 2}], [{"k": "static_cap", "sub": "vram", "n": 10}]])
+        self.assertEqual(merged, [{"k": "static_cap", "n": 10, "sub": "vram"}])
+        # 2) fallback_run_end / _RoomHost / run_tot 有限性守卫（不抛 OverflowError、不混入 nan/0m）
+        self.assertTrue(math.isfinite(self.m.fallback_run_end({"name": "u", "project": "pa", "t0": float("inf")}, now, [], sus=float("nan"))))
+        rh = self.m._RoomHost({"cards": [[0, 48000, 48000, ""]], "ng": 1, "jobs": [[now - 60, None, "u", [0], [40000], 0, 0, 1, None, None, 0, 0]],
+                               "est_t1": {"0": float("nan")}})
+        self.assertEqual(rh.times(), [])
+        self.assertEqual(rh.unk_n, 0)
+        hs = self._hosts_pool({"h1": "A100", "h2": "A100"})
+        w1 = hs.ws["h1"]
+        w1.peer_st = {"h2": {"t": now, "info": hs.ws["h2"].info, "running": [
+            {"project": "pa", "name": "inf_j", "prog_min": float("inf")},
+            {"project": "pa", "name": "tiny_j", "prog_min": 0.2},
+            {"project": "pa", "name": "ok_j", "prog_min": 12.4},
+        ]}}
+        self.assertEqual(w1.run_tot(), {("pa", "ok_j"): [("ok_j", 12)]})
+        # 3) 空池双人零等待不误报 static_cap 与 fair_share
+        views = {"h_small": dict(view((0, 24)), model="RTX4090"), "h_big": dict(view((0, 48), (0, 48)), model="A6000")}
+        pol = dict(self.m.POLICY, own={"pa": "alice", "pb": "bob"}, pw={})
+        rs = {}
+        out, stuck = self.m.backlog_sched(now, [
+            {"key": "qa", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_small", "h_big"], "jobs": [row("a1", 30, vram=40.0)]},
+            {"key": "qb", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h_small", "h_big"], "jobs": [row("b1", 30, vram=40.0)]},
+        ], views, pol=pol, use={}, cuse={}, reasons=rs)
+        self.assertEqual((len(out), stuck), (2, {}))
+        self.assertEqual(rs, {})
+
+    def test_est_t1_usage_decay_and_collect_paused_filtering(self):
+        # 预审 P1-5 与 P2-7：est_t1 释放后 simulate 不再无限充电，collect 屏蔽暂停/已完成车道 eta_reasons 并仅聚合主导活跃车道
+        from labmon import collect as CL, probe as PR
+        now = T
+        snap = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 8000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                "jobs": [{"key": "qa", "lane": "qa", "name": "u1", "project": "pa", "t0": now - 600, "t1": None, "est_t1": now + 600,
+                          "est_end": True, "gpus": ["G0"], "vram": {"G0": 40000.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1,
+                          "excl": None, "tag": None, "hold": False, "use": {}, "cards": 1.0}],
+                "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(),
+                "unacct_info": {}, "who": "", "kept": False, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+        pol = dict(self.m.POLICY, own={"pa": "alice", "pb": "bob"}, pw={})
+        # pa 已有 1 个 est_t1=+10m 的未知任务，+10h 后两项目同时就绪：若未按 est_t1 截断，pa 虚高充电将落后于 pb；按 est_t1 截断后二者近似衰减
+        out, stuck = self.m.simulate(now, snap, [
+            {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1,
+             "jobs": [row("a_next", 30, vram=40.0)]},
+            {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "since": now, "par": 1,
+             "jobs": [row("b_next", 30, vram=40.0)]},
+        ], set(), pol=pol, use={}, cuse={})
+        self.assertEqual((len(out), stuck), (2, {}))
+        # probe.worker_view -> collect.parse_gpu_queue 真实上游串联：暂停车道屏蔽 eta_reasons，正常车道经 clean_eta_reasons 透传
+        t_live = time.time()
+        st_path = self.d / "wk_status.json"
+        st = {"t": t_live, "queues": [{"root": "/r/p", "jobs": "jobs/q.txt", "par": 1}],
+              "plan": {"t": t_live, "lanes": [
+                  {"root": "/r/p", "queue": "jobs/q.txt", "project": "pa", "jobs": [],
+                   "eta_reasons": [{"k": "ext_busy", "n": 2}, {"k": "bad", "n": 1}]}
+              ]}, "running": [], "waiting": []}
+        st_path.write_text(json.dumps(st), encoding="utf-8")
+        wv_map = PR.worker_view(str(st_path), 180)
+        wv_k = os.path.normcase(os.path.normpath(os.path.join("/r/p", "jobs/q.txt")))
+        wv = wv_map[wv_k]
+        ln_run, _ = CL.parse_gpu_queue({"jobs_text": "j1|true\n", "marks": "", "worker": wv}, t_live)
+        self.assertEqual(ln_run.get("eta_reasons"), [{"k": "ext_busy", "n": 2}])
+        ln_paused, _ = CL.parse_gpu_queue({"jobs_text": "j1|true\n", "marks": "", "paused": "手动暂停", "worker": wv}, t_live)
+        self.assertNotIn("eta_reasons", ln_paused)
+        # _shared_view 聚合推演机 eta_reasons；_lanes 主导车道聚合必须忽略 paused 车道
+        q_sh = {"root": "/r/p", "jobs": "jobs/q.txt", "host": "h1", "reg_shared": "mix"}
+        wst_sh = {"h1": {"worker_up": True, "status": dict(
+            st,
+            shared_pools=["mix"],
+            shared_scope={"mix": None},
+            shared_lists=[{"root": "/r/p", "jobs": "jobs/q.txt", "fc": True, "par": 1}],
+        )}}
+        sv = CL._shared_view(q_sh, wst_sh, t_live, project="pa", pool_map={"mix": {"id": "mix", "hosts": ["h1"]}}, all_hosts=[{"id": "h1"}])
+        self.assertEqual(sv.get("eta_reasons"), [{"k": "ext_busy", "n": 2}])
+        snap_p = {"lanes": [
+            {"id": "l_pause", "unfinished": 2, "paused": "手动暂停", "eta_ts": None, "eta_reasons": [{"k": "ext_busy", "n": 3}]},
+            {"id": "l_act", "unfinished": 1, "paused": None, "eta_ts": t_live + 3600, "eta_reasons": [{"k": "fair_share", "n": 2}]},
+        ]}
+        busy_l = [ln for ln in snap_p["lanes"] if ln.get("unfinished")]
+        dom_l = [ln.get("eta_reasons") for ln in busy_l if not ln.get("paused") and ln.get("eta_reasons")]
+        self.assertEqual(self.m.merge_eta_reasons(dom_l), [{"k": "fair_share", "n": 2}])
+
+    def test_speed_ratio_preserves_est_min_scaling_and_ignores_bad_old_ratio(self):
+        # 终审 P1（4857652158）：跨卡型 speed_ratio 换算前必须复用 same_dur 保留同类 est_min 缩放（并维持 #134 防写错比值放大）
+        now = T
+        hist = [
+            usage_row("ref1_s1", "pa", now - 9000, now - 8400, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref1_s2", "pa", now - 8000, now - 6800, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            usage_row("ref2_s1", "pa", now - 7000, now - 6100, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref2_s2", "pa", now - 6000, now - 4200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            # 源卡 H100 上同类任务 est_min=30, 实际 30m（比值 1.0）
+            usage_row("scaled_s1", "pa", now - 5000, now - 3200, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, est_min=30),
+            # 源卡 H100 上旧估时严重写错（est_min=5 实际 55m，比值 11x 超出 RATIO_OK）
+            usage_row("badest_s1", "pa", now - 4000, now - 700, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, est_min=5),
+        ]
+        # 1) 当前 est_min 调到 300，速度比 A6000/H100=2.0 -> 300 * 1.0 * 2.0 = 600m（cut=900m），绝不是 60m
+        d_sc = self.m.duration(hist, {"project": "pa", "name": "scaled_s2", "est_min": 300, "ngpu": 1}, model="A6000", k=1)
+        self.assertAlmostEqual(d_sc["min"], 600.0, places=2)
+        self.assertAlmostEqual(d_sc["cut"], 900.0, places=2)
+        # 2) 旧估时写错 11x 时（#134）：不拿 11x 放大改后的 est_min=60，按实际 55m * 2.0 = 110m 换算
+        d_bad = self.m.duration(hist, {"project": "pa", "name": "badest_s2", "est_min": 60, "ngpu": 1}, model="A6000", k=1)
+        self.assertAlmostEqual(d_bad["min"], 110.0, places=2)
+        self.assertAlmostEqual(d_bad["cut"], 165.0, places=2)
+
+    def test_place_rechecks_cut_at_actual_concurrency_k(self):
+        # 终审 P2（4857652176）：单跑 60m(cut=72)、双拼 120m(cut=144)、主机 100m 截止；卡上已有 1 个在跑任务（占 10G）时必须按 k=2 重审 cut 拒放
+        now = T
+
+        def dk_conc(k, model=None):
+            m = 60.0 if k <= 1.5 else 120.0
+            return {"min": m, "cut": m * 1.2}
+        dk_conc._has_model = True
+
+        r_co = row("j_co", 60.0, vram=10.0, durk=dk_conc, cut=72.0)
+        # 1) 积压推演：在跑任务持续 90m（t=0 时 k=2 cut=144>100 拒放；t=90m 剩 10m < 72m 仍拒放）-> 带 model 与不带 model 均拒放且报 host_cut
+        for mod in ("A6000", None):
+            v_blk = dict(view((0, 48), cut=(100, True)), **({"model": mod} if mod else {}))
+            v_blk["jobs"] = [[now - 60, now + 90 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+            rs = {}
+            out, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h"], "jobs": [r_co]}],
+                                          {"h": v_blk}, reasons=rs)
+            self.assertEqual(out, [], "model=%s 时双拼 120m 不得错放进 100m 截止主机" % (mod,))
+            self.assertTrue(any(x["k"] == "host_cut" for x in rs.get("q") or ()))
+        # 2) 若在跑任务仅剩 10m：t=0 时 k=2 拒放（且不污染 V.memo）；t=+10m 卡空 k=1 cut=72 <= 90m 正常放行
+        v_ok = dict(view((0, 48), cut=(100, True)), model="A6000")
+        v_ok["jobs"] = [[now - 60, now + 10 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+        out_ok, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h"], "jobs": [r_co]}],
+                                         {"h": v_ok})
+        self.assertEqual(len(out_ok), 1)
+        self.assertEqual((round((out_ok[0]["t0"] - now) / 60), round((out_ok[0]["t1"] - now) / 60)), (10, 70))
+        # 3) 单机 simulate() 同口径：卡上已有 1 个 90m 在跑任务、100m 截止 -> k=2 cut=144 > 100 拒放并产 host_cut
+        snap_s = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 38000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                  "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                  "jobs": [{"key": "q0", "lane": "q0", "name": "r0", "project": "pb", "t0": now - 60, "t1": now + 90 * 60,
+                            "gpus": ["G0"], "vram": {"G0": 10240.0}, "ram": 1.0, "cpu": 1.0, "ngpu": 1,
+                            "excl": None, "tag": None, "hold": False, "use": {}, "cards": 0.25}],
+                  "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(),
+                  "unacct_info": {}, "who": "", "kept": False, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+        rs_s = {}
+        out_s, _ = self.m.simulate(now, snap_s, [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1, "jobs": [r_co]}],
+                                   set(), cut=(now + 100 * 60, True), reasons=rs_s)
+        self.assertEqual(out_s, [])
+        self.assertTrue(any(x["k"] == "host_cut" for x in rs_s.get("q") or ()))
+
+    def test_hetero_model_dur_16_state_truth_table_and_est_min_fallback_guard(self):
+        # 2 轮熔断清盘（P2 4858207494）：完整 16 态真值表（目标卡有/无同类历史 × 有/无 speed_ratio × 源卡有/无同类历史 × 有/无 est_min），
+        # 外加 k=2 拼卡回退与它类 ratio_dur 不覆盖源卡本类实跑、100m 截止拒放端到端回归
+        now = T
+        hs = self._hosts_pool({"h_fast": "H100", "h_slow": "A6000"})
+        wf = hs.ws["h_fast"]
+        sr_rows = [
+            usage_row("ref1_s1", "pa", now - 9000, now - 8400, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref1_s2", "pa", now - 8000, now - 6800, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            usage_row("ref2_s1", "pa", now - 7000, now - 6100, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref2_s2", "pa", now - 6000, now - 4200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+        ]
+        # 1) 16 态穷举验证 spec_for 与 _dur_cut_on 统一契约
+        for has_t in (True, False):
+            for has_sr in (True, False):
+                for has_s in (True, False):
+                    for has_e in (True, False):
+                        hist = list(sr_rows) if has_sr else []
+                        if has_t:
+                            hist.append(usage_row("mat_s1", "pa", now - 5000, now - 5000 + 240 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0))
+                        if has_s:
+                            hist.append(usage_row("mat_s2", "pa", now - 4000, now - 4000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0))
+                        wf.hist = hist
+                        wf.durk = {}
+                        est = 60.0 if has_e else None
+                        dk = wf.dur_k({"name": "mat_s9", "project": "pa", "est_min": est, "tag": None, "ngpu": 1})
+                        d_base = dk(1)
+                        x = row("mat_s9", d_base["min"] if d_base else None, vram=30.0, durk=dk, cut=d_base["cut"] if d_base else None)
+                        rh = hs.m._RoomHost(dict(view((0, 48)), model="A6000"))
+                        xh = rh.spec_for(x)
+                        if has_t:
+                            exp = (240.0, 288.0)
+                        elif has_sr and has_s:
+                            exp = (240.0, 360.0)
+                        elif has_s:
+                            # 关键（4858207494）：无论有无 est_min，目标卡无历史无 speed_ratio 必保留源卡真实历史 120m 并以 CUT_EST_MARGIN 抬至 180m
+                            exp = (120.0, 180.0)
+                        elif has_e:
+                            exp = (60.0, 90.0)
+                        else:
+                            exp = (None, None)
+                        self.assertEqual((xh["dur"], xh["cut"]), exp,
+                                         "16 态断言失败 T=%s SR=%s S=%s E=%s got=(%s,%s)" % (has_t, has_sr, has_s, has_e, xh["dur"], xh["cut"]))
+        # 2) 精确复现 P2 (4858207494)：源卡 H100 历史 120m（无 est_min）、当前填 est_min=60、目标机 A6000 100m 截止 -> 拒放并产 host_cut
+        #    同时加入目标卡它类 ratio_dur(1.0x) 验证它类比值也不能覆盖源卡本类实跑 120m
+        wf.hist = [
+            usage_row("mat_s1", "pa", now - 5000, now - 5000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("oth_a1", "pa", now - 4000, now - 4000 + 10 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0, est_min=10),
+            usage_row("oth_b1", "pa", now - 3000, now - 3000 + 10 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0, est_min=10),
+        ]
+        wf.durk = {}
+        dk_p2 = wf.dur_k({"name": "mat_s2", "project": "pa", "est_min": 60.0, "tag": None, "ngpu": 1})
+        self.assertEqual(hs.m.dur_tier(dk_p2(1, "A6000")), 2)  # 目标机仅得它类 ratio_dur(60m)
+        self.assertEqual(hs.m.dur_tier(dk_p2(1)), 4)           # 推演机为本类实跑(120m)
+        r_p2 = row("mat_s2", 120.0, vram=30.0, durk=dk_p2, cut=144.0)
+        vs_cut = dict(view((0, 48), cut=(100, True)), model="A6000")
+        rs_p2 = {}
+        out_p2, _ = hs.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_p2]}],
+                                       {"h_slow": vs_cut}, reasons=rs_p2)
+        self.assertEqual(out_p2, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs_p2.get("q") or ()))
+        # 3) k=2 拼卡回退：源卡 k=1 历史 60m、k=2 历史 120m，目标卡无历史且填 est_min=50，主机 150m 截止 -> k=2 回退源卡 120m/cut=180m > 150m 拒放
+        wf.hist = [
+            usage_row("co_s1", "pa", now - 6000, now - 6000 + 60 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, conc=1.0),
+            usage_row("co_s2", "pa", now - 5000, now - 5000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, conc=2.0),
+        ]
+        wf.durk = {}
+        dk_k2 = wf.dur_k({"name": "co_s3", "project": "pa", "est_min": 50.0, "tag": None, "ngpu": 1})
+        r_k2 = row("co_s3", 60.0, vram=10.0, durk=dk_k2, cut=72.0)
+        vs_k2 = dict(view((0, 48), cut=(150, True)), model="A6000")
+        vs_k2["jobs"] = [[now - 60, now + 140 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+        rs_k2 = {}
+        out_k2, _ = hs.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_k2]}],
+                                       {"h_slow": vs_k2}, reasons=rs_k2)
+        self.assertEqual(out_k2, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs_k2.get("q") or ()))
+        # 4) 边角守卫：用户 tag="同类"/"按速度比" 的 ratio_dur 必归 tier=2 不误升；单机 model=None 回退保留原 fallback_cut 不抬升
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同 tag 同类 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同 tag 按速度比 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同前缀 同类_ 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, None, 60.0, 72.0), (60.0, 72.0))
+        self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, "A6000", 60.0, 72.0), (60.0, 90.0))

@@ -917,7 +917,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
   <!-- 推演 -->
   <div class="algo" id="a-sim">
     <h3>推演：排队任务何时开始、何时结束<span class="tag">simulate · forecast</span></h3>
-    <p class="prose">worker 从现在起按同一套准入与放行顺序一轮轮“假装放行”：在跑的到预计结束时腾出资源，队列接着取下一个，排到 7 天。各页面上排队任务的预计时间都只取这份结果。</p>
+    <p class="prose">worker 从现在起按同一套准入与放行顺序一轮轮“假装放行”：在跑的到预计结束时腾出资源（无估时/无历史的在跑任务在推演释放层按同项目/同人/同机统计寿命中位数或默认 60 分钟兜底释放，不改真准入保守契约，杜绝锁卡 7 天；异构算力池按目标物理机 GPU 型号查表并结合全池在跑进度与跨卡型速度比换算），队列接着取下一个，排到 7 天，并输出 Top 瓶颈归因（外部占卡、未知时长占位、临期退场、公平份额分流、资源封顶）供项目页「全部完成」与车道提示直白呈现（#920）。各页面上排队任务的预计时间都只取这份结果。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 240" role="img" aria-label="三条车道：车道 1 的任务已超过预计，剩余按已跑的 20% 估，之后排队任务接上；车道 2 的大任务要等车道 1 的排队任务腾出显存才开始；车道 3 前面有一个时长不明的任务，后面的不给预计开始">
@@ -1102,7 +1102,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
   <!-- 估计与时长 -->
   <div class="algo" id="a-est">
     <h3>资源估计与预计时长<span class="tag">estimate · duration</span></h3>
-    <p class="prose">显存、内存与时长，有同类任务跑过就按同类的实测：资源取近 5 次峰值的最大值 ×1.1，时长按同类的“实际 ÷ 估时”折算清单估时。显存、内存的同类依次认“同 tag 下去种子同名 › 同 tag › 去种子号同名”（#282），同批 tag 下的轻量变体已有自身实测时不被重变体污染，新变体尚无自身历史再回退到同 tag；若跨模型复用旧 tag（无自身 <code>tag_name</code> 历史而回退粗粒度 <code>tag</code> / <code>name</code> 档）且显式 <code>vram=</code>（≥ 2 倍旧估且多 ≥ 4 GiB）或 <code>ram=</code>（≥ 2 倍且多 ≥ 8 GiB）显著高于旧历史，则先按提示值保守估算并在 <code>fit</code> / 调 <code>par</code> 提示中按无实测隔离，跑出首条自身实测即自动切回 <code>tag_name</code> 历史（#785）；都没跑过时用清单写的 <code>vram=</code>、<code>ram=</code>，没写的那一项才看同一条清单里别的任务的峰值（这一档最弱，不盖过明写的提示值）。同类 OOM 失败过的，下一次至少按那次放行时估计的两倍（与 OOM 时峰值 ×1.1 取大），连续 OOM 连续翻倍、封顶到整卡或整个容器，跑成功一次后回到按实测（已有自身画像的变体不继承同 tag 粗粒度 OOM 下限）。CPU 反过来：清单写了 <code>cpus=</code> 就以它为准，没写才看同类的峰值核数。准入、推演、回填、截止前的准入和 <code>labmon worker fit</code> 都用这一份。</p>
+    <p class="prose">显存、内存与时长，有同类任务跑过就按同类的实测：资源取近 5 次峰值的最大值 ×1.1，时长优先取同型号同类实测与全池汇聚的同型号在跑实时进度（<code>prog_min</code>），目标型号尚无同类历史时基于共享盘 <code>usage.jsonl</code> 中共同任务类统计的跨卡型相对速度比 <code>speed_ratio(B/A)</code> 自动换算（#920），再按同类的“实际 ÷ 估时”折算清单估时。显存、内存的同类依次认“同 tag 下去种子同名 › 同 tag › 去种子号同名”（#282），同批 tag 下的轻量变体已有自身实测时不被重变体污染，新变体尚无自身历史再回退到同 tag；若跨模型复用旧 tag（无自身 <code>tag_name</code> 历史而回退粗粒度 <code>tag</code> / <code>name</code> 档）且显式 <code>vram=</code>（≥ 2 倍旧估且多 ≥ 4 GiB）或 <code>ram=</code>（≥ 2 倍且多 ≥ 8 GiB）显著高于旧历史，则先按提示值保守估算并在 <code>fit</code> / 调 <code>par</code> 提示中按无实测隔离，跑出首条自身实测即自动切回 <code>tag_name</code> 历史（#785）；都没跑过时用清单写的 <code>vram=</code>、<code>ram=</code>，没写的那一项才看同一条清单里别的任务的峰值（这一档最弱，不盖过明写的提示值）。同类 OOM 失败过的，下一次至少按那次放行时估计的两倍（与 OOM 时峰值 ×1.1 取大），连续 OOM 连续翻倍、封顶到整卡或整个容器，跑成功一次后回到按实测（已有自身画像的变体不继承同 tag 粗粒度 OOM 下限）。CPU 反过来：清单写了 <code>cpus=</code> 就以它为准，没写才看同类的峰值核数。准入、推演、回填、截止前的准入和 <code>labmon worker fit</code> 都用这一份。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 290" role="img" aria-label="三列退路：显存与内存先看同 tag 同名、同 tag、同名近 5 次峰值乘 1.1，没有用清单提示值，没写的那一项再看同一条清单的峰值乘 1.1，再按 0；同类 OOM 过的至少按上次估计的两倍，封顶到整卡、整个容器；CPU 先看清单 cpus=，再看同类 1 分钟峰值核数乘 1.1，再按 1 核；时长先看同类的实际除以估时的中位数，再依次借同 tag、同名字前缀、同一清单、本项目的比值中位数，再用清单 est_min，都没有就是时长不明">
