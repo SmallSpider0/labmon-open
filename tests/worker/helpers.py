@@ -18,6 +18,83 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 from fixtures import WORKER, Hosts, gate, release, worker_env  # noqa: E402
 
 
+def gpu_info(
+    hid: str = "h",
+    ngpus: int = 1,
+    *,
+    total_mb: float = 81920.0,
+    free_mb: float | None = None,
+    mem_gb: float = 128.0,
+    anon_gb: float = 4.0,
+    cpu: float = 16.0,
+    gpu_name: str = "A100",
+    os_name: str = "linux",
+) -> dict:
+    """构造标准 worker 硬件信息字典（同 worker.measure.host_info 结构，#897 T3）。"""
+    free = total_mb if free_mb is None else free_mb
+    used = max(0.0, float(total_mb) - float(free))
+    return {
+        "os": os_name,
+        "gpus": [
+            {"i": i, "uuid": f"GPU-{hid}-{i}", "name": gpu_name,
+             "total": float(total_mb), "used": used, "free": float(free), "util": 0.0}
+            for i in range(ngpus)
+        ],
+        "mem": {"limit": float(mem_gb), "used": float(anon_gb), "anon": float(anon_gb), "src": "cgroup"},
+        "cpu": {"quota": float(cpu), "src": "cgroup"},
+        "cpu_quota": float(cpu),
+        "cpu_quota_src": "cfs",
+        "nproc": max(1, int(cpu)),
+    }
+
+
+def running_entry(
+    name: str,
+    project: str,
+    gpus: list[str] | tuple[str, ...] = (),
+    *,
+    t0: float,
+    est_min: float | None = 30.0,
+    vram: float = 10.0,
+    ram: float = 4.0,
+    cpus: int = 2,
+    excl: str | None = None,
+    pid: int = 99991,
+    root: str = "/tmp",
+    jobs: str | None = None,
+    stop: str = "boundary",
+    hold: bool = False,
+    key: str | None = None,
+) -> dict:
+    """构造标准 Worker.running 运行中任务条目（#897 T3）。"""
+    rkey = key or f"run:{name}"
+    return {
+        "key": rkey,
+        "kind": "queue",
+        "project": project,
+        "name": name,
+        "pid": pid,
+        "t0": t0,
+        "gpus": list(gpus),
+        "ngpu": len(gpus),
+        "vram": vram,
+        "excl": excl,
+        "hold": hold,
+        "est": {"vram": vram, "ram": ram, "cpus": cpus, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值"},
+        "est_min": est_min,
+        "use": {},
+        "q": {
+            "key": f"q_{name}",
+            "root": str(root),
+            "jobs": jobs or f"{name}.txt",
+            "state": str(root),
+            "logs": str(root),
+            "project": project,
+            "stop": stop,
+        },
+    }
+
+
 class WorkerBase(unittest.TestCase):
     """起真 worker 进程的公共部分：临时目录、假保活、登记队列、等条件。"""
 

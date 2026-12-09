@@ -1,0 +1,65 @@
+{
+  "jobs": {
+    "pa": {
+      "bad_up": {
+        "h": "srv-a",
+        "s": "f",
+        "t1": 1759999940
+      },
+      "mid_any": {
+        "h": "srv-a",
+        "held": "paused",
+        "s": "p"
+      },
+      "ok_up": {
+        "h": "srv-a",
+        "s": "d",
+        "t1": 1759999880
+      },
+      "pend_up": {
+        "e": 1760000580,
+        "h": "srv-a",
+        "held": "paused",
+        "s": "p"
+      }
+    }
+  },
+  "lanes": [
+    {
+      "da": 1,
+      "deps": {
+        "mid_any": [
+          [
+            "pa",
+            "bad_up"
+          ]
+        ],
+        "pend_up": [
+          [
+            "pa",
+            "mid_any"
+          ]
+        ]
+      },
+      "deps_any": {
+        "mid_any": [
+          [
+            "pa",
+            "bad_up"
+          ]
+        ]
+      },
+      "h": "srv-a",
+      "held": "paused",
+      "jobs": [
+        "mid_any",
+        "pend_up"
+      ],
+      "p": "pa",
+      "par": 2
+    }
+  ],
+  "r": 5866666,
+  "t": 1760000000,
+  "v": 1
+}
