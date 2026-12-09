@@ -2484,3 +2484,32 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         o_lv, _ = self.m.backlog_sched(now, [{"key": "ql", "project": "pa", "par": 3, "par_lvl": 3, "since": now, "run": [("pa", "hot", now + 1800)], "hosts": ["h0"], "jobs": [row("jf", 20, vram=10.0)]}], {"h0": vf})
         o_no, _ = self.m.backlog_sched(now, [{"key": "ql", "project": "pa", "par": 3, "since": now, "run": [("pa", "hot", now + 1800)], "hosts": ["h0"], "jobs": [row("jf", 20, vram=10.0)]}], {"h0": vf})
         self.assertEqual((round((o_lv[0]["t0"] - now) / 60), round((o_no[0]["t0"] - now) / 60)), (0, 30))
+
+    def test_circuit_breaker_shared_room_vrel_and_lt1_ps(self):
+        # 熔断回归：P2-4860992181（shared_room/room_key/_RoomHost 保留恢复 vrel，单机=跨机）与 P2-4860992212（倍率 <1 跨机继续推钟）
+        now = T
+        # 1) vrel=True 离卡任务在 shared_room 中保留 vrel 标记，_RoomHost 不再计入 GPU 并发（单机 60m == 跨机 60m，绝非 120m）
+        dk2 = lambda k: {"min": 60.0 if k <= 1.5 else 120.0}
+        snap = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 48000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}}
+        j_vrel = {"key": "r0", "lane": "r0", "name": "r0", "project": "pb", "t0": now - 600, "t1": now + 3600, "gpus": ["G0"],
+                  "vram": {"G0": 0.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "vrel": now - 300, "use": {}, "cards": 0.25}
+        j_novr = {k: v for k, v in j_vrel.items() if k != "vrel"}
+        sr_v = self.m.shared_room(snap, [j_vrel], now, nrun=1)
+        sr_n = self.m.shared_room(snap, [j_novr], now, nrun=1)
+        self.assertEqual(sr_v.get("vrel"), [0])
+        self.assertNotIn("vrel", sr_n)
+        self.assertNotEqual(self.m.room_key(sr_v), self.m.room_key(sr_n))
+        o_sim, _ = self.m.simulate(now, dict(snap, jobs=[j_vrel], who="", kept=False, cut=None, brief=True, gangs={}, gfirst={}, gholds={}),
+                                   [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [row("j1", 60, vram=10.0, durk=dk2)]}], set())
+        o_bl, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("j1", 60, vram=10.0, durk=dk2)]}], {"h0": sr_v})
+        self.assertEqual((round((o_sim[0]["t1"] - now) / 60, 1), round((o_bl[0]["t1"] - now) / 60, 1)), (60.0, 60.0))
+        # 2) 倍率 < 1（durk(1)=60, durk(2)=30）：短任务 +10m 退出后跨机 backlog_sched 继续推钟结算 -> 50.0m
+        dk_lt1 = lambda k: {"min": 60.0 if k <= 1.5 else 30.0}
+        v_lt = view((0, 48))
+        v_lt["jobs"] = [[now, now + 600, "short", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]
+        o_lt, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("fast", 60, vram=10.0, durk=dk_lt1)]}], {"h0": v_lt})
+        self.assertEqual((round((o_lt[0]["t0"] - now) / 60, 1), round((o_lt[0]["t1"] - now) / 60, 1)), (0.0, 50.0))

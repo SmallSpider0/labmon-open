@@ -1841,6 +1841,55 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         o_bs, _ = self.m.simulate(now, self._snap(now, [self._run("run_a", now, now + 1800, vram_mb=15000.0)]), [q_big, q_self], set(), pol=pol, use={"pb": 20.0}, cuse={"pb": 20.0})
         self.assertEqual(round((next(e for e in o_bs if e["name"] == "big")["t0"] - now) / 60, 1), 30.0)
 
+    def test_circuit_breaker_shadow_isolation_live_out_and_lt1_ps(self):
+        now = 1_700_000_000.0
+        # 1) P1-4860992190：外层先放行 2 个同卡 PS 任务(_ea_i=0,1)，高优 big 触发 shadow() 递归且内层发生 PS 重算 -> 零 IndexError 且外层不写串
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub", "pc": "uc"}, pw={})
+        q_p = [
+            {"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("p1", 20.0, vram=10.0, util=70.0)]},
+            {"key": "q2", "kind": "queue", "project": "pa", "allowed": None, "since": now + 1, "jobs": [self._job("p2", 40.0, vram=10.0, util=70.0)]},
+            {"key": "q3", "kind": "queue", "project": "pb", "allowed": None, "since": now - 3600, "jobs": [self._job("big", 10.0, vram=40.0)]},
+            {"key": "q4", "kind": "queue", "project": "pc", "allowed": None, "since": now, "jobs": [self._job("bf", 5.0, vram=10.0)]},
+        ]
+        o_sh, st_sh = self.m.simulate(now, self._snap(now, []), q_p, set(), pol=pol, use={"pa": 0.0, "pb": 10.0, "pc": 20.0}, cuse={"pa": 0.0, "pb": 10.0, "pc": 20.0})
+        self.assertEqual((len(o_sh), st_sh), (4, {}))
+        m_sh = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in o_sh}
+        self.assertEqual(m_sh["p1"], (0.0, 28.0))
+        self.assertEqual(m_sh["p2"], (0.0, 48.0))
+        self.assertEqual(m_sh["big"][0], 48.0)
+        # 2) P2-4860992168：Worker.forecast() 运行行 PS 减速回传至 plan、self.ends 与 shared_room（且不污染 self.running）
+        w, t0, rt = self.w, self.hosts.now(), self.d / "p_live"
+        (rt / "jobs").mkdir(parents=True)
+        (rt / "jobs" / "loc.txt").write_text("co|true   # vram=10 est_min=30\n", encoding="utf-8")
+        (rt / "jobs" / "sh.txt").write_text("sh1|true   # vram=10 est_min=10\n", encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "ql", "root": str(rt), "jobs": "jobs/loc.txt", "project": "pa"})
+        q_sh = dict(self.m.load_queue({"_slug": "qs", "root": str(rt), "jobs": "jobs/sh.txt", "project": "pb"}), shared="pool1")
+        for qx in (q_loc, q_sh):
+            os.makedirs(qx["state"], exist_ok=True)
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "total": 49140.0, "used": 15000.0, "free": 34140.0, "util": 60.0}],
+                  "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w.hist = [usage_row("r_s1", "pa", t0 - 9000, t0 - 5400, v_back=0, v_tail=20.0, gpus=["G0"]),
+                  usage_row("r_s2", "pa", t0 - 8000, t0 - 4400, v_back=0, v_tail=20.0, gpus=["G0"]),
+                  usage_row("co_s1", "pa", t0 - 5000, t0 - 3200, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"])]
+        w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_s3", "t0": t0, "gpus": ["G0"], "ngpu": 1,
+                           "est": {"vram": 15.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
+                           "use": {"vram_by": {"G0": 15000.0}, "t": t0}}
+        w.run_end = lambda j, t: t0 + 3600.0
+        w.queue_durs([q_loc, q_sh])
+        req_co = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="co", cmd="true"))
+        w.prep(req_co, t0, {})
+        w.shared_peers = lambda q: {"t": {"take": True}}
+        w.forecast([q_loc, q_sh], [req_co], {}, t0, self.m.POLICY)
+        self.assertEqual(round((w.ends[("pa", "r_s3")] - t0) / 60, 1), 66.0)
+        plan_r = [j for ln in w.plan["lanes"] for j in ln["jobs"] if j["name"] == "r_s3"][0]
+        self.assertEqual((round((plan_r["t1"] - t0) / 60, 1), round((w.shv["jobs"][0][1] - t0) / 60, 1)), (66.0, 66.0))
+        self.assertEqual(round((w.shv["reclaim"]["0"][0][0] - t0) / 60, 1), 49.0)
+        # 3) P2-4860992212：durk(2)=30 < durk(1)=60（倍率 0.5 < 1），短任务 +10m 退出后继续推钟结算 -> 50.0m 而非 30.0m
+        dk_lt1 = lambda k: {"min": 60.0 if k <= 1.5 else 30.0}
+        o_lt, _ = self.m.simulate(now, self._snap(now, [self._run("short", now, now + 600)]),
+                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("fast", 60.0, durk=dk_lt1)]}], set())
+        self.assertEqual(round((o_lt[0]["t1"] - now) / 60, 1), 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()
