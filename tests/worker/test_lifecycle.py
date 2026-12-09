@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import WORKER, load_worker  # noqa: E402
+from fixtures import WORKER, load_worker, pid_alive  # noqa: E402
 from helpers import WorkerBase, UnitBase  # noqa: E402
 from labmon import probe as P  # noqa: E402
 
@@ -101,7 +101,7 @@ class WorkerTest(WorkerBase):
         p.terminate()
         p.wait()
         pid = int((a / "state" / "current").read_text().split()[1])
-        os.kill(pid, 0)                                         # worker 退出，任务还在跑
+        self.assertTrue(pid_alive(pid))                         # worker 退出，任务还在跑
         q = self.start()
         self.until(lambda: (a / "state" / "lock").read_text() == str(q.pid))   # 接管后 lock 指向新 worker
         self.release()
@@ -1085,12 +1085,10 @@ class QueueKillTest(UnitBase):
             deadline = time.time() + 3.0
             child_alive = True
             while time.time() < deadline:
-                try:
-                    os.kill(cpid, 0)
-                    time.sleep(0.05)
-                except OSError:
+                if not pid_alive(cpid):
                     child_alive = False
                     break
+                time.sleep(0.05)
             self.assertFalse(child_alive, "进程组内的子进程也应被 SIGKILL 清理")
         finally:
             self._cleanup_pgrp(pid)

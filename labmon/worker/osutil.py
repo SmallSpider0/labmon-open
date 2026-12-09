@@ -53,6 +53,7 @@ PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
 STILL_ACTIVE = 259
+ERROR_ACCESS_DENIED = 5
 THREAD_SUSPEND_RESUME = 0x0002
 
 TH32CS_SNAPPROCESS = 0x00000002
@@ -255,8 +256,44 @@ class THREADENTRY32(ctypes.Structure):
     ]
 
 
+_WIN_DLL_CACHE = {}
+
+
+def _configure_kernel32(k32):
+    """为 kernel32 进程句柄相关 API 显式声明 argtypes/restype（含 c_void_p 防 64 位句柄截断）。"""
+    try:
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+    except AttributeError:
+        pass
+    try:
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+    except AttributeError:
+        pass
+    try:
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+    except AttributeError:
+        pass
+
+
 def _win_dll(name):
     """按需加载 Win32 DLL（kernel32 / psapi / ntdll）；非 Windows 环境返回 None，单测可 patch 本函数注入桩。"""
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    if win_dll_cls is not None:
+        use_cache = getattr(win_dll_cls, "__module__", None) == "ctypes"
+        if use_cache and name in _WIN_DLL_CACHE:
+            return _WIN_DLL_CACHE[name]
+        try:
+            dll = win_dll_cls(name, use_last_error=True)
+            if name == "kernel32":
+                _configure_kernel32(dll)
+            if use_cache:
+                _WIN_DLL_CACHE[name] = dll
+            return dll
+        except (AttributeError, OSError):
+            return None
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return None
@@ -264,6 +301,34 @@ def _win_dll(name):
         return getattr(windll, name)
     except (AttributeError, OSError):
         return None
+
+
+def _win_last_error(k32):
+    """读取刚失败的 Win32 API 错误码：真实 WinDLL(use_last_error=True) 走 ctypes.get_last_error() 防覆写，单测桩回退 GetLastError()。"""
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    get_err = getattr(ctypes, "get_last_error", None)
+    is_real_windll = (
+        getattr(win_dll_cls, "__module__", None) == "ctypes"
+        and isinstance(win_dll_cls, type)
+        and isinstance(k32, win_dll_cls)
+    )
+    if is_real_windll and callable(get_err):
+        try:
+            return int(get_err())
+        except (OSError, TypeError, ValueError):
+            return 0
+    fn = getattr(k32, "GetLastError", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except (OSError, TypeError, ValueError):
+            return 0
+    if callable(get_err):
+        try:
+            return int(get_err())
+        except (OSError, TypeError, ValueError):
+            return 0
+    return 0
 
 
 def _ft_u64(ft):
@@ -462,7 +527,7 @@ def is_dead_proc_stat(stat):
 
 def is_pid_zombie(pid):
     """POSIX 下检测 PID 是否已进入僵尸/终结态（Z/X）或 /proc/<pid> 已消失（唯一实现）；Windows 直接返回 False。"""
-    if is_windows() or not isinstance(pid, int) or pid <= 0:
+    if is_windows() or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.path.isdir("/proc"):
         stat_path = "/proc/%d/stat" % pid
@@ -493,7 +558,7 @@ def is_pid_zombie(pid):
 
 def is_pid_alive(pid, *, treat_zombie_dead=False):
     """检查单个 PID 是否存活（跨平台唯一实现）。treat_zombie_dead=True 时将 POSIX 僵尸/终结态进程视为已退出。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if not is_windows():
         try:
@@ -507,12 +572,23 @@ def is_pid_alive(pid, *, treat_zombie_dead=False):
             return True
         except OSError:
             return False
+    if pid > 0xFFFFFFFF:
+        return False
     k32 = _win_dll("kernel32")
     if k32 is None:
         return False
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    set_err = getattr(ctypes, "set_last_error", None)
+    if (
+        getattr(win_dll_cls, "__module__", None) == "ctypes"
+        and isinstance(win_dll_cls, type)
+        and isinstance(k32, win_dll_cls)
+        and callable(set_err)
+    ):
+        set_err(0)
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not h:
-        return False
+        return _win_last_error(k32) == ERROR_ACCESS_DENIED
     try:
         code = ctypes.c_uint32(0)
         if k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
@@ -626,7 +702,7 @@ def _posix_pgid_has_live(pgid, skip_pg=()):
 
 def is_pgrp_alive(pid, job=None, procs=None, *, is_slot=False, skip_pgids=()):
     """检查任务进程组/同 sid/PPID 进程树/Job 进程树是否仍有存活（非僵尸）成员（跨平台唯一实现，#889）。"""
-    if not isinstance(pid, int) or pid <= 1:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
         return False
     if not is_windows():
         skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
@@ -1444,7 +1520,7 @@ def win_boot_time(now=None, k32=None):
 
 def win_proc_start(pid, k32=None):
     """Win32 GetProcessTimes 获取进程创建时刻（整型 epoch 秒）；读不到返回 None。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     k32 = _win_dll("kernel32") if k32 is None else k32
     if k32 is None:
@@ -1527,7 +1603,7 @@ def win_cmdline(pid, k32=None, ntdll=None):
     - 优先 NtQueryInformationProcess + ReadProcessMemory 读目标 PEB ProcessParameters->CommandLine；
     - 权限不足或跨位宽时回退 QueryFullProcessImageNameW（返回可执行路径）；
     - 进程不存在或已退出返回 None。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     k32 = _win_dll("kernel32") if k32 is None else k32
     if k32 is None:
