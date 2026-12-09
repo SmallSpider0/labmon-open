@@ -3639,6 +3639,116 @@ pool = "pub"
                     self.assertIn("当前服务器或主机详情中点击「撤回常驻」", msg_out)
                     self.assertIn("撤回常驻登记", msg_out)
                     self.assertNotIn("算力池管理中移出算力池", msg_out)
+                # 3) 异 ID 同 (ssh, port) 历史常驻主机：在池中必须识别并提示先移出算力池+清理 hosts.toml，不误导点击不存在的按钮
+                hf.write_text("""
+[[hosts]]
+id = "legacy_h1"
+label = "legacy_h1"
+ssh = "root@10.0.0.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[pools.gpu]
+label = "GPU 池"
+hosts = ["legacy_h1"]
+members = ["*"]
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+                fcfg3 = F.conf(hf)
+                with self.assertRaises(P.PlatformError) as cm_leg_in:
+                    FO._check_start("off", fcfg3, ["fsrv1"], {})
+                msg_leg_in = str(cm_leg_in.exception)
+                self.assertIn("仍在算力池中", msg_leg_in)
+                self.assertIn("移出算力池", msg_leg_in)
+                self.assertIn("hosts.toml", msg_leg_in)
+                self.assertNotIn("点击「撤回常驻」", msg_leg_in)
+                # 异 ID 同 (ssh, port) 不在池中：同样引导清理 hosts.toml，不误导点击不存在的按钮
+                hf.write_text("""
+[[hosts]]
+id = "legacy_h1"
+label = "legacy_h1"
+ssh = "root@10.0.0.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+                fcfg4 = F.conf(hf)
+                with self.assertRaises(P.PlatformError) as cm_leg_out:
+                    FO._check_start("off", fcfg4, ["fsrv1"], {})
+                msg_leg_out = str(cm_leg_out.exception)
+                self.assertIn("hosts.toml", msg_leg_out)
+                self.assertNotIn("仍在算力池中", msg_leg_out)
+                self.assertNotIn("点击「撤回常驻」", msg_leg_out)
+                # 4) 同 ID 已归还 [[hosts]]：抽屉不提供撤回按钮，引导清理 hosts.toml
+                hf.write_text("""
+[[hosts]]
+id = "fsrv1"
+label = "fsrv1"
+ssh = "root@10.0.0.91"
+port = 15091
+returned = "2026-12-01 00:00"
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+                fcfg5 = F.conf(hf)
+                with self.assertRaises(P.PlatformError) as cm_ret:
+                    FO._check_start("off", fcfg5, ["fsrv1"], {})
+                self.assertIn("hosts.toml", str(cm_ret.exception))
+                self.assertNotIn("点击「撤回常驻」", str(cm_ret.exception))
+                # 5) 损坏配置 pools = "oops" 与非 list hosts：兜底不崩 AttributeError，正常抛 PlatformError
+                for broken_pools in ('pools = "oops"', '[pools.bad]\nhosts = "fsrv1"'):
+                    hf.write_text(f"""
+{broken_pools}
+
+[[hosts]]
+id = "fsrv1"
+label = "fsrv1"
+ssh = "root@10.0.0.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+                    fcfg_bad = F.conf(hf)
+                    with self.assertRaises(P.PlatformError) as cm_bad:
+                        FO._check_start("off", fcfg_bad, ["fsrv1"], {})
+                    self.assertIn("已登记为常驻主机 [[hosts]]", str(cm_bad.exception))
 
 
 if __name__ == "__main__":
