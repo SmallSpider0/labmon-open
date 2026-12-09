@@ -24,7 +24,7 @@ from . import queuectl as QCTL
 from . import users as U
 from . import workerctl as W
 from .caps import caps_of_entry, caps_to_dict, host_caps, host_runtime, host_tags, supports
-from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, expand_pool_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
+from .config import DOMAIN_LABEL, GIB, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, fmt_dur, fmt_time, home_peers, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_ssh_key, host_transport, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, own_hosts, pool_id_of, pools, resolve_pool, set_returned, set_sched_ovr, user_hosts, worker_on
 from .health import lease_end as _lease_end
 from .probe import par_dead_dep_stall
 from .worker import base_name, cpu_line, format_status, ka_lines, unacct_lines
@@ -451,10 +451,21 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                         if not is_entry(h) and (why := U.check_host_feature(h, "pause", who=who)):
                             o.err(f"[labmon] {why}")
                             return o.done(2)
-                exp_ids = expand_pool_hosts(host_ids, who=who) if host_ids else None
+                draining_ids: set[str] = set()
+                pool_map: dict[str, str] = {}
+                if host_ids:
+                    try:
+                        exp_ids, draining_ids, pool_map = QCTL.expand_override_hosts(who, target, host_ids, verb=verb)
+                    except QCTL.QueueError as e:
+                        if e.code == 403:
+                            raise U.Denied(403, e.msg) from e
+                        raise ConfigError(e.msg) from e
+                else:
+                    exp_ids = None
                 if who is not None and exp_ids:
                     for h in exp_ids:
-                        U.need_host(who, h)
+                        if h not in draining_ids:
+                            U.need_host(who, h)
                         U.need_host_project(who, h, target)
                 if exp_ids:
                     hs = exp_ids
@@ -477,7 +488,8 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                     for h in hs:
                         check(h)
                 rs = W.override_each(action, kind, tgt, hs, until, now, by=by if kind in ("pause", "focus") else None,
-                                     expect_by=by if own and kind == "pause" else None)
+                                     expect_by=by if own and kind == "pause" else None,
+                                     **({"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {}))
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
@@ -1000,9 +1012,11 @@ def _colab_budget_lines(o: Out, b: dict, now: float) -> None:
         o.p("  " + dt)
 
 
-def status(pid: str, glob: dict | None = None, now: float | None = None, *, viewer: str | None = None) -> dict:
-    """labmon status（#52）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
-    排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取本项目在跑任务的 CPU、各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）。
+def status(pid: str, glob: dict | None = None, now: float | None = None, *,
+           viewer: str | None = None, raw_glob: dict | None = None) -> dict:
+    """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
+    排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
+    raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
     viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
     快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是项目快照原样（没有为 None）。"""
     now = time.time() if now is None else now
@@ -1031,6 +1045,12 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
     o.p("主机：")
     g_hosts = {e.get("id"): e for e in (glob or {}).get("hosts") or [] if e.get("id")}
     wst = {hid: e.get("status") for hid, e in g_hosts.items() if e.get("worker_up")}   # worker 不在时状态是旧的，不报保活
+    pm: dict[str, dict] | None = None
+    if hosts_file().exists():
+        try:
+            pm = pools()
+        except ConfigError:
+            pm = None
     eph_ended = []
     for h in snap.get("hosts") or []:
         name = h.get("label") or h["id"]
@@ -1040,8 +1060,13 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
         if h.get("returned"):
             o.p(f"  {name}：已归还（{fmt_time(h['returned'])}）")
             continue
-        if h.get("pool"):                          # 算力池（#24）：合成主机，没有卡；连没连上看代读池车道的那台
-            o.p(f"  {name}：交给池、还没放到哪台的清单在这里等" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
+        if h.get("pool"):                          # 算力池（#24）/ 域（#671）：合成主机，没有卡；连没连上看代读池车道的那台
+            hid_p = str(h.get("id") or "")
+            p_id = pool_id_of(hid_p) if is_pool_id(hid_p) else None
+            orphan_pool = bool(p_id and pm is not None and p_id not in pm)
+            desc = ("算力池已移除，仅余在跑/残留队列收尾（不放新任务；可用 labmon queue kill / worker rm 收尾）"
+                    if orphan_pool else "交给池、还没放到哪台的清单在这里等")
+            o.p(f"  {name}：{desc}" + ("" if h.get("ok") else f"；这一轮没读到池里的清单（{h.get('error') or '代读的主机连不上'}）"))
             continue
         if caps_of_entry(h).source == "ephemeral":                     # 临时主机（#213、#366、#570、#576、#739、#740）：标注 [临时] 并附云盘/本地盘余量，省略保活与借用
             gu = h.get("grace_until")
@@ -1099,11 +1124,24 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
         o.p(f"  另有 {len(done_lanes)} 条已跑完的车道（共 {sum(ln.get('total', 0) for ln in done_lanes)} 个任务，不占车道编号）")
     jobs = snap.get("jobs") or []
 
-    def where(j):
+    def _job_host(j: dict) -> str | None:
+        return j.get("host") or (lanes.get(j.get("lane")) or {}).get("host")
+
+    def where(j: dict) -> str:
         ln = lanes.get(j.get("lane"))
-        return f"{ln.get('label') or j['lane']}（{ln.get('host')}）" if ln else str(j.get("lane"))
+        if not ln:
+            return str(j.get("host") or j.get("lane"))
+        lhost = ln.get("host")
+        rhost = j.get("host")
+        if rhost and rhost != lhost:
+            loc = f"{lhost}，在 {rhost} 运行" if j.get("status") == "running" else f"{lhost}@{rhost}"
+        else:
+            loc = str(lhost)
+        return f"{ln.get('label') or j['lane']}（{loc}）"
+
+    cores_src = raw_glob if raw_glob is not None else glob
     cores = {(e.get("id"), r.get("name")): u.get("cores")
-             for e in (glob or {}).get("hosts") or []
+             for e in (cores_src or {}).get("hosts") or []
              for r in (e.get("status") or {}).get("running") or [] if r.get("project") == pid for u in [r.get("use") or {}]}
     hosts_by_id = {h["id"]: h for h in snap.get("hosts") or [] if h.get("id")}
 
@@ -1111,7 +1149,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
         ad = j.get("artifact_dir")
         if not ad:
             return ""
-        hid = j.get("host") or (lanes.get(j.get("lane")) or {}).get("host")
+        hid = _job_host(j)
         h = hosts_by_id.get(hid) if hid else None
         if h is not None and caps_of_entry(h).home[0] == "ephemeral":
             return EP.artifact_vol_text(ad, h.get("mounts"))
@@ -1122,7 +1160,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
     for j in jobs:
         if j.get("status") != "done" or not j.get("artifact_dir"):
             continue
-        hid = j.get("host") or (lanes.get(j.get("lane")) or {}).get("host")
+        hid = _job_host(j)
         h = hosts_by_id.get(hid) if hid else None
         if h is not None and caps_of_entry(h).home[0] == "ephemeral":
             t_art = EP.artifact_vol_text(j["artifact_dir"], h.get("mounts"))
@@ -1135,7 +1173,7 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *, view
     if run:
         o.p("运行中：")
     for j in run:
-        host = (lanes.get(j.get("lane")) or {}).get("host")
+        host = _job_host(j)
         in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
         bits = [f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）" if in_prep else (f"进度 {j['progress'][0]}/{j['progress'][1]}" if j.get("progress") else "没有进度行"),
                 f"已跑 {fmt_dur(j['elapsed_min'] * 60)}" if (not in_prep and j.get("elapsed_min") is not None) else "",

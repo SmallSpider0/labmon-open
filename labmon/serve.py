@@ -141,7 +141,7 @@ from . import client as CL
 from .config import CLIENT_HEADER, COMMIT_HEADER, SKILL_CHANGED_HEADER, UI_VERSION_HEADER, server as server_conf
 from . import dist as DI
 from . import service as S
-from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, expand_pool_hosts, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
+from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
 from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
@@ -1660,16 +1660,26 @@ class Handler(BaseHTTPRequestHandler):
             except (U.Denied, ConfigError):
                 raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
             return True
-        if r.own == "queue":                           # 受控队列 API（#304）：普通用户只能读/改本人项目与有权使用的主机/池
-            def _need_target_host(hid: str) -> None:
+        if r.own == "queue":                           # 受控队列 API（#304、#902）：普通用户只能读/改本人项目与有权使用的主机/池，孤儿池仅放行本项目收尾入口
+            def _need_target_host(hid: str, *, allow_orphan_running: bool = False, allow_orphan_reg: bool = False,
+                                  root: str | None = None, jobs: str | None = None) -> None:
                 if not hid:
+                    return
+                if hid == DOMAIN:
+                    U.need_host(who, hid)
                     return
                 if is_entry(hid):
                     try:
-                        p = resolve_pool(hid, who=who)
-                    except ConfigError as e:
-                        raise U.Denied(400, str(e)) from e
-                    U.need_host(who, p["host_id"] if p else hid)
+                        pt = QCTL.resolve_pool_target(
+                            who, pid, hid,
+                            allow_orphan_running=allow_orphan_running,
+                            allow_orphan_reg=allow_orphan_reg,
+                            root=root, jobs=jobs,
+                        )
+                    except QCTL.QueueError as e:
+                        raise U.Denied(e.code, e.msg) from e
+                    if not pt["orphan"]:
+                        U.need_host(who, pt["host_id"])
                 else:
                     U.need_host(who, hid)
             if r.method == "GET":
@@ -1678,7 +1688,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not pid:
                     raise U.Denied(400, "缺少 project 参数")
                 U.need_project(who, pid)
-                _need_target_host((qs.get("host") or "").strip())
+                _need_target_host(
+                    (qs.get("host") or "").strip(),
+                    allow_orphan_reg=path in ("/api/queue/ls", "/api/queue/log"),
+                    root=(qs.get("root") or "").strip() or None,
+                    jobs=(qs.get("jobs") or "").strip() or None,
+                )
                 return True
             body = self._body()
             if body is None:
@@ -1688,10 +1703,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise U.Denied(400, "缺少 project 参数")
             U.need_project(who, pid)
             if path == "/api/queue/move":
-                _need_target_host(str(body.get("from_host") or "").strip())
+                _need_target_host(
+                    str(body.get("from_host") or "").strip(),
+                    allow_orphan_reg=True,
+                    root=str(body.get("from_root") or "").strip() or None,
+                    jobs=str(body.get("from_jobs") or "").strip() or None,
+                )
                 _need_target_host(str(body.get("to_host") or "").strip())
             else:
-                _need_target_host(str(body.get("host") or "").strip())
+                _need_target_host(
+                    str(body.get("host") or "").strip(),
+                    allow_orphan_running=(path == "/api/queue/kill"),
+                    allow_orphan_reg=(path == "/api/queue/rm"),
+                    root=str(body.get("root") or "").strip() or None,
+                    jobs=str(body.get("jobs") or "").strip() or None,
+                )
             return True
         body = self._body()
         if body is None:
@@ -1734,15 +1760,18 @@ class Handler(BaseHTTPRequestHandler):
             U.need_project(who, s("project"))
             for j in _strings(body, "jobs"):
                 U.need_project(who, WT.job_key(j, s("project"))[0])
-        elif r.own == "override":                      # 暂停与优先（#16、#27、#535）：项目是他的，--host 只许他能用的（支持 pool[:<id>] 展开）；暂停与恢复另核是不是他下的（users.need_pause）
-            pid, pause, hosts = s("target"), path.rsplit("/", 1)[-1] in ("pause", "resume"), _strings(body, "hosts")
+        elif r.own == "override":                      # 暂停与优先（#16、#27、#535、#902）：项目归这人所有，--host 只许用有权主机（pause/resume 支持退池与孤儿池收尾展开）；暂停与恢复另核是否由这人所下（users.need_pause）
+            verb = path.rsplit("/", 1)[-1]
+            pid, pause, hosts = s("target"), verb in ("pause", "resume"), _strings(body, "hosts")
+            draining_hosts: set[str] = set()
             if hosts:
                 try:
-                    hosts = expand_pool_hosts(hosts, who=who)
-                except ConfigError as e:
-                    raise U.Denied(400, str(e)) from e
+                    hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, pid, hosts, verb=verb)
+                except QCTL.QueueError as e:
+                    raise U.Denied(e.code, e.msg) from e
             for h in hosts:
-                U.need_host(who, h)
+                if h not in draining_hosts:
+                    U.need_host(who, h)
 
             def guard(host=None):
                 U.need_project(who, pid)
@@ -2386,7 +2415,8 @@ class Handler(BaseHTTPRequestHandler):
         except PJ.Refused as x:
             return self._json(x.code, {"error": x.msg})
         if what == "status":
-            return self._json(200, A.status(pid, U.view(who, snapshot()), viewer=who.name))
+            raw_snap = snapshot()
+            return self._json(200, A.status(pid, U.view(who, raw_snap), viewer=who.name, raw_glob=raw_snap))
         if what == "disk":
             return self._json(200, A.disk(pid))
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -3101,12 +3131,13 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_host_manage(who, s("target"))
             elif hosts:
                 try:
-                    exp_hosts = expand_pool_hosts(hosts, who=who)
-                except ConfigError:
-                    exp_hosts = None
+                    exp_hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, s("target"), hosts, verb=verb)
+                except QCTL.QueueError:
+                    exp_hosts, draining_hosts = None, set()
                 if exp_hosts is not None:
                     for h in exp_hosts:
-                        U.need_host(who, h)
+                        if h not in draining_hosts:
+                            U.need_host(who, h)
             allowed = None
             if who.role != "admin" and verb == "pause" and now and not hosts:
                 allowed = [str(h["id"]) for h in A.controllable_hosts_for_project(who, s("target"))]

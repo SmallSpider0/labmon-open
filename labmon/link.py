@@ -325,6 +325,7 @@ class SSHLink(Link):
                 once=bool(spec.get("once")),
                 by=spec.get("by"),
                 expect_by=spec.get("expect_by"),
+                **({"pool": spec.get("pool")} if spec.get("pool") else {}),
             )
             r0 = rs[0] if rs else {"rc": 1, "out": "下发失败"}
             return {"ok": r0.get("rc") == 0, "rc": int(r0.get("rc", 1)), "out": r0.get("out") or ""}

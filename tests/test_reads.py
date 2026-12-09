@@ -394,6 +394,116 @@ class ReadsTest(unittest.TestCase):
             self.assertEqual(jhosts["h1"]["lease_end"], le1)
             self.assertNotIn("lease_end", jhosts["ext1"])
 
+    def test_status_shared_pool_and_orphan_pool_host_and_cpu_from_real_collect(self):
+        """#902：经真实 collect.collect 上游快照验证正常共享池与已删孤儿池（管理员与无单机权限普通用户）的宿主机 id、实时 CPU 核数与孤儿池提示。"""
+        from labmon import collect as CL
+        from labmon import probe as PR
+
+        wh = self.d / "shared_wh"
+        (wh / "hosts" / "h1").mkdir(parents=True)
+        (wh / "hosts" / "h2").mkdir(parents=True)
+        proj_root = self.d / "shared_p1"
+        logs_dir = proj_root / "_logs"
+        state_q = proj_root / "_state"
+        logs_dir.mkdir(parents=True)
+        state_q.mkdir(parents=True)
+        (proj_root / "pool_jobs.txt").write_text("train_s1 | python train.py\ntrain_s2 | python eval.py\n", encoding="utf-8")
+        (proj_root / "pool_jobs.env").write_text(f"QUEUE_STATE={state_q}\nQUEUE_LOGS={logs_dir}\n", encoding="utf-8")
+        (logs_dir / "train_s1.log").write_text("PROGRESS 10/100 loss=0.4\n", encoding="utf-8")
+        (state_q / "current").write_text(f"train_s1 {os.getpid()} 2026-12-08 12:00:00 h2 a1 t{int(self.now - 300)}\n", encoding="utf-8")
+        dom_state = proj_root / "_dom_state"
+        dom_logs = proj_root / "_dom_logs"
+        dom_state.mkdir(parents=True)
+        dom_logs.mkdir(parents=True)
+        (proj_root / "dom_jobs.txt").write_text("dom_j1 | python dom.py\n", encoding="utf-8")
+        (proj_root / "dom_jobs.env").write_text(f"QUEUE_STATE={dom_state}\nQUEUE_LOGS={dom_logs}\n", encoding="utf-8")
+
+        hosts_toml = self.d / "hosts_pool.toml"
+        hosts_base = (
+            f'[[hosts]]\nid = "h1"\nssh = "root@192.0.2.1"\nlabel = "节点1"\nworker_home = "{wh.as_posix()}"\n'
+            f'[[hosts]]\nid = "h2"\nssh = "root@192.0.2.2"\nlabel = "节点2"\nworker_home = "{wh.as_posix()}"\n'
+        )
+        hosts_toml.write_text(
+            hosts_base + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1", "h2"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        g_snap = {
+            "generated": self.now,
+            "hosts": [
+                {"id": "h1", "worker_up": True, "home": str(wh), "status": {"t": self.now, "running": [], "info": {"gpus": []}}},
+                {
+                    "id": "h2", "worker_up": True, "home": str(wh),
+                    "status": {
+                        "t": self.now,
+                        "running": [{"project": "p1", "name": "train_s1", "shared": "g", "use": {"cores": 4.5}}],
+                        "shared_pools": ["g"],
+                        "shared_scope": {"g": None},
+                        "info": {"gpus": []},
+                    },
+                },
+            ],
+            "regs": [
+                {
+                    "host": "pool:g", "state": "pool", "pool_id": "g", "home": str(wh), "stale": False,
+                    "queues": [{"root": str(proj_root), "jobs": "pool_jobs.txt", "project": "p1", "shared": "g"}],
+                },
+                {
+                    "host": "domain", "state": "pool", "pool_id": "domain", "home": str(wh), "stale": False,
+                    "queues": [{"root": str(proj_root), "jobs": "dom_jobs.txt", "project": "p1", "shared": "domain"}],
+                },
+            ],
+        }
+
+        def fake_run_probe(cfg_arg, h_arg):
+            spec = CL.probe_spec(cfg_arg, h_arg)
+            return {
+                "t": self.now, "gpu": [], "cgroup": {}, "mounts": {}, "checks": {},
+                "queues": {q["id"]: PR.queue_gpu_queue(dict(q, me=spec.get("host"))) for q in spec["queues"]},
+            }, None
+
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
+            save_json(state_dir() / "snapshot.json", g_snap)
+            with mock.patch.object(CL, "run_probe", side_effect=fake_run_probe):
+                psnap = CL.collect(PJ.load_cfg("p1"), write_html=False)
+            j1 = next(j for j in psnap["jobs"] if j["id"] == "train_s1")
+            self.assertEqual(j1.get("host"), "h2")
+
+            board(self)
+            PJ.set_owner("p1", "amy", "测试")
+            adm_tok = os.environ["LABMON_TOKEN"]
+            amy_tok = make_token("amy", role="user", scopes=("read", "project"))
+
+            # 1. 正常共享池：管理员与普通用户均能看到实际宿主机 h2 与实时 CPU 4.5 核，且不误标已移除
+            for tok in (adm_tok, amy_tok):
+                os.environ["LABMON_TOKEN"] = tok
+                rc, out, err = run(["status", "p1"])
+                self.assertEqual(rc, 0, err)
+                self.assertIn("共有池G：交给池、还没放到哪台的清单在这里等", out)
+                self.assertNotIn("算力池已移除", out)
+                run_line = next(ln for ln in out.splitlines() if "train_s1（" in ln)
+                self.assertIn("pool:g，在 h2 运行", run_line)
+                self.assertIn("CPU 4.5 核", run_line)
+
+            # 2. 移除 [pools.g] 成为孤儿池（amy 对 h2 无单机 users 权限），重新跑真实 collect.collect
+            hosts_toml.write_text(hosts_base, encoding="utf-8")
+            with mock.patch.object(CL, "run_probe", side_effect=fake_run_probe):
+                psnap_orphan = CL.collect(PJ.load_cfg("p1"), write_html=False)
+            j1_o = next(j for j in psnap_orphan["jobs"] if j["id"] == "train_s1")
+            self.assertEqual(j1_o.get("host"), "h2")
+
+            for tok in (adm_tok, amy_tok):
+                os.environ["LABMON_TOKEN"] = tok
+                rc, out, err = run(["status", "p1"])
+                self.assertEqual(rc, 0, err)
+                self.assertIn("pool:g：算力池已移除，仅余在跑/残留队列收尾", out)
+                # domain 共享盘域伪主机绝不被误标为已移除算力池
+                dom_lines = [ln for ln in out.splitlines() if "同盘共享清单：" in ln]
+                self.assertTrue(dom_lines, out)
+                self.assertNotIn("算力池已移除", dom_lines[0])
+                run_line = next(ln for ln in out.splitlines() if "train_s1（" in ln)
+                self.assertIn("pool:g，在 h2 运行", run_line)
+                self.assertIn("CPU 4.5 核", run_line)
+
 
 if __name__ == "__main__":
     unittest.main()

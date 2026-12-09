@@ -551,11 +551,251 @@ def _reg_pool_id(reg_host: str, q: dict) -> str | None:
     return q.get("shared") or (WP.pool_id_of(reg_host) if WP.is_pool_id(reg_host) else None)
 
 
+def pool_running_hosts(project: str | None, pid: str, snap: dict | None = None, *,
+                       exclude: set[str] | None = None, who: U.Ident | None = None) -> list[str]:
+    """返回全局快照中此刻正在运行（可选限定项目 project）且共享来源 shared == pid 的物理宿主机 id 列表（去重保序，唯一实现，#902）。
+    用于共有算力池成员机退池收尾、同共享盘借用机代领、已移除算力池/移出成员的孤儿任务受控终止、暂停/恢复定位与 _snap_running_names 在跑防删判定。"""
+    if not pid:
+        return []
+    snap = snapshot() if snap is None else snap
+    skip = exclude or set()
+    out: list[str] = []
+    seen: set[str] = set()
+    for e in (snap or {}).get("hosts") or []:
+        if not isinstance(e, dict) or not e.get("id"):
+            continue
+        eh = str(e["id"])
+        if eh in skip or eh in seen:
+            continue
+        if who is not None and CF.is_other_private_host(_host_cfg_for(eh), who):
+            continue
+        st = e.get("status") or {}
+        if any(
+            isinstance(j, dict) and j.get("shared") == pid and (project is None or j.get("project") == project)
+            for j in st.get("running") or ()
+        ):
+            seen.add(eh)
+            out.append(eh)
+    return out
+
+
+def pool_paused_hosts(project: str, pid: str, snap: dict | None = None, *,
+                      exclude: set[str] | None = None,
+                      who: U.Ident | None = None) -> list[str]:
+    """返回全局快照中挂着本项目单机 pause 覆盖、且明确归属算力池 pid 的物理宿主机 id 列表（去重保序，唯一实现，#902）。
+    供 `resume --host pool[:<id>]` 在 `pause --now` 停掉在跑任务后仍能找回退池成员机与已删孤儿池宿主机解除暂停：
+    - 复用 projects.host_ovr 与 users.pause_ok 口径（排除 global/once；普通用户仅命中本人所下暂停，管理员不限 by）；
+    - 双重安全护栏：宿主机须非 is_other_private_host 且非独立盘主机；
+    - 精准池关联（严禁仅凭共享盘 worker_home 相同扩大范围，防止同盘他池或单机暂停被误撤）：
+      1) 暂停条目显式记录 pool 时，严格要求 pool == pid；
+      2) 兼容无 pool 字段的旧暂停：仅当主机此刻仍在按本项目范围认领该池（worker.pure.consumes(st, pid, project)）或仍在跑本项目 shared == pid 时才命中。"""
+    if not project or not pid:
+        return []
+    snap = snapshot() if snap is None else snap
+    skip = exclude or set()
+    paused_ids: list[str] = []
+    seen_p: set[str] = set()
+    for eh, kind, _by in PJ.host_ovr(project, snap or {}):
+        eh_s = str(eh or "")
+        if kind != "pause" or not eh_s or eh_s in skip or eh_s in seen_p:
+            continue
+        seen_p.add(eh_s)
+        paused_ids.append(eh_s)
+    if not paused_ids:
+        return []
+    snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+    out: list[str] = []
+    for eh in paused_ids:
+        e = snap_hosts.get(eh)
+        if not isinstance(e, dict):
+            continue
+        hc = _host_cfg_for(eh)
+        if who is not None and CF.is_other_private_host(hc, who):
+            continue
+        if e.get("standalone") or (hc is not None and CP.host_caps(hc).home[0] != "shared"):
+            continue
+        st = e.get("status") or {}
+        p_ovrs = [
+            o for o in st.get("overrides") or ()
+            if isinstance(o, dict) and o.get("kind") == "pause" and o.get("target") == project
+            and not o.get("global") and not o.get("once")
+        ]
+        if not p_ovrs:
+            continue
+        tagged = [o.get("pool") for o in p_ovrs if o.get("pool")]
+        if tagged:
+            matched = pid in tagged
+        else:
+            in_running = any(
+                isinstance(j, dict) and j.get("project") == project and j.get("shared") == pid
+                for j in st.get("running") or ()
+            )
+            matched = WP.consumes(st, pid, project) or in_running
+        if not matched:
+            continue
+        if who is not None and who.role != "admin" and not U.pause_ok(who, project, eh, snap):
+            continue
+        out.append(eh)
+    return out
+
+
+def pool_project_regs(project: str, pid: str, snap: dict | None = None, *,
+                      root: str | None = None, jobs: str | None = None) -> list[dict]:
+    """返回全局快照 regs 中属于项目 project 且归属算力池 pid 的残留登记列表（唯一实现，#902）。
+    用于已移除算力池或移出成员残留清单的只读查看/查日志/删待跑行/移出收尾判定。"""
+    if not project or not pid:
+        return []
+    snap = snapshot() if snap is None else snap
+    phid = WP.pool_host_id(pid) if WP.POOL_ID_RE.fullmatch(pid) else None
+    norm_j = WP.norm_path(jobs.strip()) if jobs and not root else None
+    out: list[dict] = []
+    for x in (snap or {}).get("regs") or []:
+        if not isinstance(x, dict):
+            continue
+        xh = str(x.get("host") or "")
+        xhome = x.get("home") or None
+        for q in x.get("queues") or []:
+            if not isinstance(q, dict) or q.get("project") != project:
+                continue
+            qr, qj = q.get("root"), q.get("jobs")
+            if not (qr and qj):
+                continue
+            qpid = _reg_pool_id(xh, q)
+            if qpid != pid and (not phid or xh != phid):
+                continue
+            if root and jobs:
+                if not WP.same_list(q, root, jobs):
+                    continue
+            elif norm_j:
+                if WP.norm_path(str(qj)) != norm_j:
+                    continue
+            out.append({"host": xh, "home": xhome, "root": str(qr), "jobs": str(qj), "queue": q})
+    return out
+
+
+def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
+                        snap: dict | None = None,
+                        allow_orphan_running: bool = False,
+                        allow_orphan_reg: bool = False,
+                        allow_orphan_paused: bool = False,
+                        root: str | None = None, jobs: str | None = None) -> dict:
+    """解析共有算力池入口（pool / pool:<id>）对应的在配池、退池/借用收尾宿主机与已删孤儿池收尾目标（唯一实现，#902）。
+    - 正常有权池：经 config.resolve_pool 解析，并仅在管理员或项目主人本人视角下并入快照中仍在跑本项目 shared==pid 任务的退池/借用代领宿主机（draining_hosts）；
+      allow_orphan_paused=True（resume）时同步并入明确归属该池（pause 条目带 pool==pid 或仍在认领该池）的退池暂停宿主机（pool_paused_hosts）；
+    - 已移除算力池或非成员收尾：仅在 allow_orphan_running / allow_orphan_reg / allow_orphan_paused 为真、普通用户严格先过 users.need_project(who, project) 且命中本项目自身运行任务/残留登记/本人池暂停时放行（orphan=True）；
+    - 未命中时普通用户统一回 403（多有权池裸 pool 歧义除外仍回 400），绝不泄露池是否存在、他人项目或任何宿主机名。"""
+    snap = snapshot() if snap is None else snap
+    pcfg: dict | None = None
+    res_err: CF.ConfigError | None = None
+    try:
+        pcfg = CF.resolve_pool(str(hid), who=who)
+    except CF.ConfigError as e:
+        res_err = e
+    if pcfg is not None:
+        active = [str(x) for x in (pcfg.get("active_hosts") or [])]
+        can_drain = (who is None or who.role == "admin" or (bool(project) and U.owns(who, project)))
+        draining = pool_running_hosts(project, pcfg["id"], snap, exclude=set(active), who=who) if (can_drain and project) else []
+        if allow_orphan_paused and can_drain and project:
+            draining = draining + pool_paused_hosts(
+                project, pcfg["id"], snap, exclude=set(active) | set(draining), who=who,
+            )
+        return {
+            "pcfg": pcfg,
+            "pool_id": pcfg["id"],
+            "host_id": pcfg["host_id"],
+            "orphan": False,
+            "active_hosts": active,
+            "draining_hosts": draining,
+            "target_hosts": active + draining,
+            "regs": [],
+        }
+    pid = WP.pool_id_of(str(hid))
+    if pid and (allow_orphan_running or allow_orphan_reg or allow_orphan_paused):
+        if who is not None and who.role != "admin":
+            try:
+                U.need_project(who, project)
+            except U.Denied as e:
+                raise QueueError(e.code, e.msg) from e
+        draining = pool_running_hosts(project, pid, snap, who=who) if (allow_orphan_running and project) else []
+        regs = pool_project_regs(project, pid, snap, root=root, jobs=jobs) if (allow_orphan_reg and project) else []
+        if allow_orphan_paused and project:
+            draining = draining + pool_paused_hosts(project, pid, snap, exclude=set(draining), who=who)
+        if draining or (allow_orphan_reg and regs):
+            return {
+                "pcfg": None,
+                "pool_id": pid,
+                "host_id": WP.pool_host_id(pid),
+                "orphan": True,
+                "active_hosts": [],
+                "draining_hosts": draining,
+                "target_hosts": draining,
+                "regs": regs if allow_orphan_reg else [],
+            }
+    if who is not None and who.role != "admin":
+        if res_err is not None and str(hid) == WP.POOL:
+            raise QueueError(400, str(res_err)) from res_err
+        raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
+    if res_err is not None:
+        raise QueueError(400, str(res_err)) from res_err
+    raise QueueError(404, f"未配置算力池 {hid}")
+
+
+def expand_override_hosts(who: U.Ident | None, project: str, host_ids: list[str], *,
+                          verb: str, snap: dict | None = None) -> tuple[list[str], set[str], dict[str, str]]:
+    """展开 pause/resume/focus/unfocus 的 --host 列表（唯一实现，#902）：返回 (展开后的主机列表, 退池/孤儿池收尾宿主机集合, 来源池映射 {host: pool_id})。
+    仅 pause / resume 对算力池入口走 resolve_pool_target(..., allow_orphan_running=True, allow_orphan_paused=(verb == 'resume'))
+    纳入退池与孤儿池在跑及暂停收尾宿主机，并记录每台由池入口展开的主机来源池（同时显式点名为单机时不标池）；
+    focus / unfocus 沿用 config.expand_pool_hosts，不对已删孤儿池开放。"""
+    if verb not in ("pause", "resume"):
+        try:
+            return CF.expand_pool_hosts(host_ids, who=who), set(), {}
+        except CF.ConfigError as e:
+            raise QueueError(400, str(e)) from e
+    snap = snapshot() if snap is None else snap
+    out: list[str] = []
+    seen: set[str] = set()
+    draining_set: set[str] = set()
+    pool_map: dict[str, str] = {}
+    explicit_hosts: set[str] = set()
+    for raw in host_ids:
+        hid = str(raw)
+        if WP.is_pool_id(hid) or hid.startswith(WP.POOL_PREFIX):
+            pt = resolve_pool_target(
+                who, project, hid, snap=snap,
+                allow_orphan_running=True,
+                allow_orphan_paused=(verb == "resume"),
+            )
+            if not pt["target_hosts"]:
+                pcfg = pt["pcfg"]
+                label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）" if pcfg else f"算力池 {pt['host_id']}"
+                raise QueueError(409, f"{label}目前没有在用主机")
+            for x in pt["active_hosts"]:
+                if x not in explicit_hosts:
+                    pool_map.setdefault(x, pt["pool_id"])
+                if x not in seen:
+                    seen.add(x)
+                    out.append(x)
+            for x in pt["draining_hosts"]:
+                draining_set.add(x)
+                if x not in explicit_hosts:
+                    pool_map.setdefault(x, pt["pool_id"])
+                if x not in seen:
+                    seen.add(x)
+                    out.append(x)
+        else:
+            explicit_hosts.add(hid)
+            pool_map.pop(hid, None)
+            if hid not in seen:
+                seen.add(hid)
+                out.append(hid)
+    return out, draining_set, pool_map
+
+
 def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,
-                  snap: dict | None = None) -> tuple[dict | None, str | None]:
-    """命令里的 host 是共享清单入口时它指向哪（#671 B4）：(池配置, 域的 worker_home)。池走 resolve_pool（普通用户只解析到自己是成员的池，
-    没有就 403，管理员 404）；域走 pool.domain_home（一个项目的域只在一块盘上：已有登记就是那块盘，new 新建也只能落在那里；定不了 409），
-    root、jobs 只在域登记分在几块盘上时用来认这条清单在哪块。不是入口的为 (pool_for_target 所属的池, None)。"""
+                  snap: dict | None = None, allow_orphan: bool = False) -> tuple[dict | None, str | None]:
+    """命令里的 host 是共享清单入口时它指向哪（#671 B4、#902）：(池配置, 域的 worker_home)。
+    池统一委托 resolve_pool_target（allow_orphan=True 时允许命中本项目在已删/退成员孤儿池的残留登记，返回 (None, None)）；
+    域走 pool.domain_home（一个项目的域只在一块盘上：已有登记就是那块盘，new 新建也只能落在那里；定不了 409）。不是入口的为 (pool_for_target 所属的池, None)。"""
     if not CF.is_entry(hid):
         return pool_for_target(hid, who=who), None
     if hid == WP.DOMAIN:
@@ -563,15 +803,12 @@ def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = Fa
             return None, PO.domain_home(project, new=new, root=root, jobs=jobs, snap=snap)
         except CF.ConfigError as e:
             raise QueueError(409, str(e)) from e
-    try:
-        pcfg = CF.resolve_pool(str(hid), who=who)
-    except CF.ConfigError as e:
-        raise QueueError(400, str(e)) from e
-    if pcfg is None:
-        if who is not None and who.role != "admin":
-            raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
-        raise QueueError(404, f"未配置算力池 {hid}")
-    return pcfg, None
+    pt = resolve_pool_target(
+        who, project, hid, snap=snap,
+        allow_orphan_reg=allow_orphan and not new,
+        root=root, jobs=jobs,
+    )
+    return pt["pcfg"], None
 
 
 def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None, dom_home: str | None = None, reg_home: str | None = None) -> bool:
@@ -584,14 +821,19 @@ def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
         phid = pcfg["host_id"]
         if reg_host == phid or (pid == WP.POOL and reg_host == WP.POOL):
             return True
+    elif WP.is_pool_id(want_host):
+        pid = WP.pool_id_of(want_host)
+        if pid and (reg_host == WP.pool_host_id(pid) or (pid == WP.POOL and reg_host == WP.POOL)):
+            return True
     return False
 
 
 def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
                  root: str | None = None, snap: dict | None = None,
-                 allow_missing: bool = False) -> dict | None:
+                 allow_missing: bool = False, allow_orphan: bool = False) -> dict | None:
     """定位已登记队列并核对项目归属、路径围栏与用户目录围栏。
-    allow_missing=True 时仅当入口校验通过且快照 regs 中既无同项目也无他项目匹配时返回 None（供 --env-from 受控回退读盘复用）。"""
+    allow_missing=True 时仅当入口校验通过且快照 regs 中既无同项目也无他项目匹配时返回 None（供 --env-from 受控回退读盘复用）。
+    allow_orphan=True 时允许对已移除算力池/非成员的本项目残留登记执行只读/收尾操作（queue log/rm/move --from）。"""
     if not project or not PJ.ID_RE.fullmatch(project):
         raise QueueError(400, "缺少或非法的项目 id")
     if not hid:
@@ -607,7 +849,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     want_pool_entry = CF.is_entry(hid)
     if not want_pool_entry and (why := U.check_host_feature(hid, "queue", who=who, snap=snap)):
         raise QueueError(400, why)
-    pcfg, dom_home = _entry_target(who, project, hid, root=root, jobs=jobs, snap=snap)
+    pcfg, dom_home = _entry_target(who, project, hid, root=root, jobs=jobs, snap=snap, allow_orphan=allow_orphan)
     if who is not None and not want_pool_entry:
         if who.role == "admin":
             try:
@@ -688,7 +930,7 @@ def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
     nr, nj = check_queue_path(chosen["root"], chosen["jobs"])
     chosen["root"], chosen["jobs"] = nr, nj
     check_cross_project(nr, nj, project, snap, home=chosen["home"], host=chosen["host"], standalone=chosen.get("standalone", False))
-    eff_pool = pcfg or (pool_for_target(f"pool:{chosen['pool']}", who=who) if chosen["pool"] else None)
+    eff_pool = pcfg or (pool_for_target(WP.pool_host_id(chosen["pool"])) if chosen["pool"] else None)
     check_user_root_fence(who, nr, eff_pool, hid=chosen["host"], project=project)
     return chosen
 
@@ -711,8 +953,11 @@ def _snap_running_names(snap: dict | None, root: str, jobs: str, *,
     pool_hosts: set[str] | None = None
     if host and (CF.is_entry(host)):
         pcfg = pool_for_target(host)
-        if pcfg:
-            pool_hosts = set(pcfg.get("hosts") or ())
+        pool_hosts = set(pcfg.get("hosts") or ()) if pcfg else set()
+        pool_pid = WP.pool_id_of(host) if WP.is_pool_id(host) else (WP.DOMAIN if host == WP.DOMAIN else None)
+        if pool_pid:
+            # 复用 pool_running_hosts 并入退池成员机、同盘借用代领机与已删孤儿池仍在跑 shared==pool_pid 任务的宿主机（#902）
+            pool_hosts.update(pool_running_hosts(None, pool_pid, snap))
 
     out: set[str] = set()
     for e in (snap or {}).get("hosts") or []:
@@ -863,7 +1108,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
 
     snap = snapshot() if snap is None else snap
     want_pool = bool(host and (CF.is_entry(host)))
-    pcfg, dom_home = _entry_target(who, project, host, root=root, jobs=jobs, snap=snap) if host else (None, None)
+    pcfg, dom_home = _entry_target(who, project, host, root=root, jobs=jobs, snap=snap, allow_orphan=True) if host else (None, None)
     if who is not None and host and not want_pool:
         if who.role == "admin":
             try:
@@ -896,7 +1141,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
                 continue
             if who is not None and not U.may_host(who, xh):
                 qp = _reg_pool_id(xh, q)
-                if who.role == "admin" or not (qp and PO.member(who, qp)):
+                if who.role == "admin" or not (qp and (PO.member(who, qp) or (WP.is_pool_id(xh) and U.owns(who, project)))):
                     continue
             if adm_projs is not None and not WP.is_shared_host(xh) and not U.can_host_project(who, cfg_by_id.get(xh), project, own_projs=adm_projs):
                 blocked_personal = True
@@ -1041,7 +1286,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
     clean_names = list(dict.fromkeys(validate_job_name(n) for n in job_names))
 
     snap = snapshot() if snap is None else snap
-    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)
     snap_run = _snap_running_names(
         snap, target["root"], target["jobs"],
         host=target["host"], home=target["home"], standalone=target.get("standalone", False),
@@ -1195,7 +1440,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     before_name = validate_job_name(before) if before else None
 
     snap = snapshot() if snap is None else snap
-    src = _resolve_reg(who, project, from_host, from_jobs, root=from_root, snap=snap)
+    src = _resolve_reg(who, project, from_host, from_jobs, root=from_root, snap=snap, allow_orphan=True)
     dst = _resolve_reg(who, project, to_host, to_jobs, root=to_root, snap=snap)
     same_file = (
         (src["host"] == dst["host"] and WP.same_list(src, dst["root"], dst["jobs"]))
@@ -2084,10 +2329,18 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     want_pool = CF.is_entry(hid)
     if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):
         raise QueueError(400, why)
+    if who is not None and who.role != "admin":
+        try:
+            U.need_project(who, project)
+        except U.Denied as e:
+            raise QueueError(e.code, e.msg) from e
+    snap = snapshot() if snap is None else snap
     pcfg: dict | None = None
+    pool_id: str | None = None
+    pool_host: str | None = None
+    active_set: set[str] = set()
     if hid == WP.DOMAIN:                       # 域（#671 B4）：在会领这个项目域清单的那几台上找：可用算力里、在它的域盘上（pool.domain_home、domain_hosts）
         # 再加上快照里在跑本项目域行、在这块盘上的主机：已从可用算力里去掉、还在收尾的主机上的行照样终止得了
-        snap = snapshot() if snap is None else snap
         _, dom_home = _entry_target(who, project, hid, snap=snap)
         dk = CF.home_key({"id": WP.DOMAIN, "worker_home": dom_home})
         target_hosts = list(dict.fromkeys([str(h["id"]) for h in PO.domain_hosts(project, home=dom_home)] + [
@@ -2097,27 +2350,24 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         if not target_hosts:
             raise QueueError(409, f"项目 {project} 的可用算力里没有 {dom_home} 这块盘上的主机，也没有在跑它的域任务的主机")
         target_label = CF.DOMAIN_LABEL
+        active_set = set(target_hosts)
     elif want_pool:
-        try:
-            pcfg = CF.resolve_pool(hid, who=who)
-        except CF.ConfigError as e:
-            raise QueueError(400, str(e)) from e
-        if pcfg is None:
-            if who is not None and who.role != "admin":
-                raise QueueError(403, f"你没有使用算力池 {hid} 的权限或尚未配置可用算力池")
-            raise QueueError(404, f"未配置算力池 {hid}")
-        target_hosts = [str(x) for x in (pcfg.get("active_hosts") or [])]
+        pt = resolve_pool_target(who, project, hid, snap=snap, allow_orphan_running=True)
+        pcfg = pt["pcfg"]
+        pool_id = pt["pool_id"]
+        pool_host = pt["host_id"]
+        active_set = set(pt["active_hosts"])
+        target_hosts = pt["target_hosts"]
         if not target_hosts:
             raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
-        target_label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）"
+        target_label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）" if pcfg else f"算力池 {pool_host}"
     else:
         target_hosts = [hid]
         target_label = f"主机 {hid}"
+        active_set = {hid}
 
     if who is not None:
         try:
-            if who.role != "admin":
-                U.need_project(who, project)
             if pcfg is not None:
                 U.need_host(who, pcfg["host_id"])
             elif not want_pool:
@@ -2126,7 +2376,6 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         except U.Denied as e:
             raise QueueError(e.code, e.msg) from e
 
-    snap = snapshot() if snap is None else snap
     snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
     matches: list[dict] = []
     waiting_hosts: list[str] = []
@@ -2135,21 +2384,27 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         e = snap_hosts.get(th)
         if not isinstance(e, dict):
             continue
+        in_active = th in active_set
         st = e.get("status") or {}
         for j in st.get("running") or []:
-            if not isinstance(j, dict) or j.get("name") != job_name or (hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN):   # 域只认域清单的行
+            if not isinstance(j, dict) or j.get("name") != job_name:
+                continue
+            if hid == WP.DOMAIN and j.get("shared") != WP.DOMAIN:   # 域只认域清单的行
+                continue
+            if pool_id and not in_active and j.get("shared") != pool_id:   # 退池/借用/孤儿池收尾宿主机只认该池 shared==pool_id 的行，不碰同机其他任务
                 continue
             jr = WP.norm_path(str(j["root"])) if j.get("root") else None
             if norm_r and jr and WP.path_key(jr) != WP.path_key(norm_r):
                 continue
             if j.get("project") == project:
-                matches.append({"host": th, "entry": e, "job": j, "root": jr, "queue": j.get("queue")})
-            elif j.get("project"):
+                matches.append({"host": th, "entry": e, "job": j, "root": jr, "queue": j.get("queue"), "draining": not in_active})
+            elif j.get("project") and in_active:
                 foreign_projs.add(str(j["project"]))
-        for w in st.get("waiting") or []:
-            if isinstance(w, dict) and w.get("project") == project and w.get("name") == job_name:
-                if th not in waiting_hosts:
-                    waiting_hosts.append(th)
+        if in_active:
+            for w in st.get("waiting") or []:
+                if isinstance(w, dict) and w.get("project") == project and w.get("name") == job_name:
+                    if th not in waiting_hosts:
+                        waiting_hosts.append(th)
 
     if not matches:
         if waiting_hosts:
@@ -2177,7 +2432,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
         raise QueueError(409, f"主机 {th} 上任务 {job_name} 缺少有效的运行进程 PID，无法下发终止")
 
     if chosen["root"]:
-        eff_pool = pcfg or pool_for_target(th, who=who)
+        eff_pool = pcfg or (pool_for_target(WP.pool_host_id(pool_id)) if pool_id else pool_for_target(th, who=who))
         check_user_root_fence(who, chosen["root"], eff_pool, hid=th, project=project)
 
     hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == th), None) or _host_cfg_for(th)
@@ -2204,7 +2459,14 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     }, ssh_fn=ssh_fn, who=who)
 
     mode_txt = "按作废重排（不写 .failed）" if requeue else "记为人工终止（写 .failed，不自动重拉）"
-    via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）" if pcfg else ""
+    if pcfg and chosen.get("draining"):
+        via_txt = f"（经 {pcfg['host_id']} 退池收尾定位到主机 {th}）"
+    elif pcfg:
+        via_txt = f"（经 {pcfg['host_id']} 定位到主机 {th}）"
+    elif pool_host:
+        via_txt = f"（经 {pool_host} 收尾定位到主机 {th}）"
+    else:
+        via_txt = ""
     dedup_txt = "（已有相同的待处理终止请求）" if res.get("dedup") else ""
     msg = f"{actor} 下发受控终止 {th}:{job_name}（项目 {project}，PID {pid}，{mode_txt}）{via_txt}{dedup_txt}"
     log_events([{
@@ -2233,7 +2495,7 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         raise QueueError(400, "lines 必须是 1..1000 之间的整数")
     if host and not CF.is_entry(host) and (why := U.check_host_feature(host, "job_log", who=who, snap=snap)):
         raise QueueError(400, why)
-    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap)
+    target = _resolve_reg(who, project, host, jobs, root=root, snap=snap, allow_orphan=True)
     log_spec: dict = {
         "root": target["root"], "jobs": target["jobs"], "job": job_name,
         "lines": lines, "max_bytes": JOB_LOG_MAX_BYTES,

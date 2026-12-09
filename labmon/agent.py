@@ -1681,7 +1681,7 @@ def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, 
 def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
                  until: float | None = None, now: bool = False, at: float | None = None,
                  keep: dict | None = None, once: bool = False, by: str | None = None,
-                 expect_by: str | None = None) -> dict:
+                 expect_by: str | None = None, pool: str | None = None) -> dict:
     """供 workerctl.override_each 分发到 Agent 主机。"""
     hid = str(h["id"])
     payload = {
@@ -1691,6 +1691,8 @@ def override_one(h: dict, action: str, kind: str, target: str | None = None, *,
         "worker_home": h["worker_home"], "python": h.get("python") or "python3",
         "env": CP.host_env(h),
     }
+    if pool:
+        payload["pool"] = pool
     res = dispatch(hid, "override", payload, timeout=CMD_TIMEOUT_S)
     return {"host": hid, "rc": int(res.get("rc", 0 if res.get("ok") else 1)),
             "out": res.get("out") or res.get("error") or ""}

@@ -293,7 +293,7 @@ const HELP_TIPS = {
     pts: [
       "往池交清单后，行顺序只是领取先后：用 par=N 控并发数，有先后依赖的行必须写 after=任务名；par>1 遇不可自愈 after= 死依赖（含多波次传递下游）会自动跳过占格不堵后续无依赖行并保留告警，若无健康任务可跑致 0/par 停摆（或窗口死锁），看板会自动发 dep 停摆告警并在 labmon status 给出处置指引。",
       "每张池卡下方直接展示池级去重「排队中」列表（含共享清单待认领与直投等待，普通成员看他人任务匿名显示为「他人排队」）。",
-      "某台失联超 10 分钟或退出结果不明的行会自动冻结为「待核验」，确认后再用 labmon queue retry 放行。",
+      "某台失联超 10 分钟或退出结果不明的行会自动冻结为「待核验」，确认后再用 labmon queue retry 放行；成员机退池或删池后的在跑收尾任务在 labmon status 会标出实际宿主机与实时核数，仍可经 pool:<id> 用 labmon queue kill / rm / move --from 或 worker rm 收尾。",
     ],
     sec: "pool",
     userSec: "overview",

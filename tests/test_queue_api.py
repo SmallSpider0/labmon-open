@@ -3274,5 +3274,517 @@ class EnvFromDiskFallbackTest(unittest.TestCase):
             srv.server_close()
 
 
+class OrphanAndDrainingPoolTest(unittest.TestCase):
+    """#902：退池成员机收尾、已删孤儿池与移出成员收尾（queue kill/ls/log/rm/move --from 与 pause/resume）及跨项目防枚举隔离。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.state_dir = self.root / "state"
+        self.wh = self.root / "wh"
+        (self.wh / "hosts" / "h1").mkdir(parents=True)
+        (self.wh / "hosts" / "h2").mkdir(parents=True)
+        (self.wh / "hosts" / "h3").mkdir(parents=True)
+
+        self.pa_root = self.root / "shared" / "pa"
+        self.pb_root = self.root / "shared" / "pb"
+        self.pc_root = self.root / "shared" / "pc"
+        for pr in (self.pa_root, self.pb_root, self.pc_root):
+            (pr / "_st").mkdir(parents=True)
+            (pr / "_lg").mkdir(parents=True)
+
+        (self.pa_root / "q_old.txt").write_text("j_run | python run.py\nj_pend | python pend.py\nj_move | python mv.py\n", encoding="utf-8")
+        (self.pa_root / "q_old.env").write_text("QUEUE_STATE=_st\nQUEUE_LOGS=_lg\n", encoding="utf-8")
+        (self.pa_root / "_lg" / "j_run.log").write_text("step 1\nstep 2 loss=0.12\n", encoding="utf-8")
+
+        (self.pa_root / "q_h1.txt").write_text("h1_j0 | python base.py\n", encoding="utf-8")
+        (self.pa_root / "q_h1.env").write_text("QUEUE_STATE=_st_h1\nQUEUE_LOGS=_lg_h1\n", encoding="utf-8")
+
+        (self.pb_root / "qb_old.txt").write_text("jb_run | python b.py\njb_pend | python b2.py\n", encoding="utf-8")
+        (self.pb_root / "qb_old.env").write_text("QUEUE_STATE=_st\nQUEUE_LOGS=_lg\n", encoding="utf-8")
+        (self.pb_root / "_lg" / "jb_run.log").write_text("bob secret log\n", encoding="utf-8")
+
+        self.hosts_path = self.root / "hosts.toml"
+        self.env_patch = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.state_dir),
+            "LABMON_HOSTS": str(self.hosts_path),
+            "LABMON_LAN": "on",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+        # h1 对 amy 开放单机访问；h2、h3 不对 amy 开放单机 users（模拟仅经算力池获得权限的普通成员）
+        self.hosts_base = (
+            f'[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.wh.as_posix()}"\nusers = ["amy", "bob"]\n'
+            f'[[hosts]]\nid = "h2"\nssh = "u@192.0.2.2"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.wh.as_posix()}"\n'
+            f'[[hosts]]\nid = "h3"\nssh = "u@192.0.2.3"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.wh.as_posix()}"\n'
+        )
+        self.hosts_path.write_text(
+            self.hosts_base + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+
+        def _local_ssh(_h, remote, stdin="", timeout=None):
+            r = subprocess.run(["bash", "-c", remote], input=stdin, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, r.stdout + r.stderr
+
+        self.ssh_patch = mock.patch.object(WCTL, "ssh", side_effect=_local_ssh)
+        self.ssh_patch.start()
+        self.addCleanup(self.ssh_patch.stop)
+
+        self.boss_tok = make_token("boss", role="admin", scopes=("admin",))
+        self.amy_tok = make_token("amy", role="user", scopes=("project",))
+        self.bob_tok = make_token("bob", role="user", scopes=("project",))
+        self.carol_tok = make_token("carol", role="user", scopes=("project",))
+
+        PJ.put_config("pa", 'id = "pa"\n', owner="amy")
+        PJ.put_config("pb", 'id = "pb"\n', owner="bob")
+        PJ.put_config("pc", 'id = "pc"\n', owner="carol")
+
+        self.boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "token", "k_boss")
+        self.amy = U.Ident("amy", "user", frozenset({"read", "project"}), "token", "k_amy")
+        self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "token", "k_bob")
+        self.carol = U.Ident("carol", "user", frozenset({"read", "project"}), "token", "k_carol")
+
+    def _build_entries(self, extra_status: dict[str, dict]) -> list[dict]:
+        """经真实上游 overview._host_entry() 构造快照 hosts（并验证配置态与快照态能力等价）。"""
+        from labmon import caps as CP
+        from labmon import overview as OV
+
+        pm = CF.pools()
+        t_now = time.time()
+        sd = ST.state_dir()
+        entries = []
+        for raw_h in CF.all_hosts():
+            hd = CF.host_defaults(raw_h)
+            entry = OV._host_entry(hd, None, None, False, None, sd, t_now, pool_map=pm)
+            entry["worker_up"] = True
+            entry["status"] = extra_status.get(str(hd["id"]), {"running": [], "waiting": []})
+            self.assertEqual(CP.host_caps(hd, pool_map=pm), CP.caps_of_entry(entry))
+            entries.append(entry)
+        return entries
+
+    def test_kill_pool_ex_member_draining_and_isolation(self):
+        """#902：正常池退池成员机（含 active_hosts 为空、成员机迁入新池带不同围栏）的共享收尾任务可被 queue kill，同机非该池任务严格隔离。"""
+        # pool:g 仅含 h1；h2 已退池进入带不同 user_root_prefix 的 pool:other，但 h2 仍在跑 pa 的 shared=="g" 任务与一条非该池单机任务
+        self.hosts_path.write_text(
+            self.hosts_base
+            + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n'
+            + '\n[pools.other]\nlabel = "其他池"\nhosts = ["h2"]\nmembers = ["bob"]\nuser_root_prefix = "/other_only/{user}"\n',
+            encoding="utf-8",
+        )
+        entries = self._build_entries({
+            "h1": {"running": [], "waiting": []},
+            "h2": {
+                "running": [
+                    {"project": "pa", "name": "j_drain", "pid": 7101, "t0": 1730000000.0,
+                     "root": str(self.pa_root), "queue": "q_old.txt", "shared": "g"},
+                    {"project": "pa", "name": "j_solo", "pid": 7102, "t0": 1730000010.0,
+                     "root": str(self.pa_root), "queue": "q_h1.txt"},
+                ],
+                "waiting": [],
+            },
+        })
+        snap = {"generated": int(time.time()), "hosts": entries, "regs": []}
+
+        # 1. 普通用户 amy 无 h2 单机权限，且 h2 已迁入带不同围栏的 pool:other，但仍能经 pool:g 终止退池收尾任务 j_drain
+        r = QCTL.kill_job(self.amy, "pa", "pool:g", "j_drain", snap=snap)
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["host"], r["pid"]), ("h2", 7101))
+        self.assertIn("退池收尾", r["out"])
+
+        # 2. 同机非该池任务 j_solo（无 shared=="g"）绝不被 pool:g 误匹配
+        with self.assertRaises(QCTL.QueueError) as cm:
+            QCTL.kill_job(self.amy, "pa", "pool:g", "j_solo", snap=snap)
+        self.assertEqual(cm.exception.code, 404)
+
+        # 3. 当 pool:g 的 active_hosts 全部已归还为空，但 h2 仍在收尾时仍可终止
+        self.hosts_path.write_text(
+            f'[[hosts]]\nid = "h1"\nssh = "u@192.0.2.1"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.wh.as_posix()}"\nreturned = "2026-11-01 10:00"\n'
+            f'[[hosts]]\nid = "h2"\nssh = "u@192.0.2.2"\npython = "{sys.executable}"\n'
+            f'worker_home = "{self.wh.as_posix()}"\n'
+            + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        entries_empty_act = self._build_entries({
+            "h2": {
+                "running": [
+                    {"project": "pa", "name": "j_drain2", "pid": 7109, "t0": 1730000020.0,
+                     "root": str(self.pa_root), "queue": "q_old.txt", "shared": "g"},
+                ],
+                "waiting": [],
+            },
+        })
+        snap_empty_act = {"generated": int(time.time()), "hosts": entries_empty_act, "regs": []}
+        r2 = QCTL.kill_job(self.amy, "pa", "pool:g", "j_drain2", snap=snap_empty_act)
+        self.assertEqual((r2["host"], r2["pid"]), ("h2", 7109))
+
+    def test_orphan_pool_http_kill_ls_log_rm_move_pause_and_isolation(self):
+        """#902：已删孤儿池下管理员与无单机权限普通用户的端到端 HTTP 收尾（kill/ls/log/rm/move --from/pause/resume）与跨项目防枚举隔离。"""
+        # 仅保留无池的 hosts.toml（原 pool:old 已被彻底移除；amy 对 h2 无单机 users 权限）
+        self.hosts_path.write_text(self.hosts_base, encoding="utf-8")
+        entries = self._build_entries({
+            "h1": {"running": [], "waiting": []},
+            "h2": {
+                "running": [
+                    {"project": "pa", "name": "j_run", "pid": 8201, "t0": 1730000100.0,
+                     "root": str(self.pa_root), "queue": "q_old.txt", "shared": "old"},
+                    {"project": "pb", "name": "jb_run", "pid": 8202, "t0": 1730000110.0,
+                     "root": str(self.pb_root), "queue": "qb_old.txt", "shared": "old"},
+                ],
+                "waiting": [],
+                "overrides": [],
+            },
+        })
+        # 故意把 h2 的 home 置空一份以验证 _snap_running_names 不依赖 home 也能拦住孤儿池在跑任务
+        entries_no_home = [{**e, **({"home": None} if e["id"] == "h2" else {})} for e in entries]
+        snap = {
+            "generated": int(time.time()),
+            "hosts": entries_no_home,
+            "regs": [
+                {
+                    "host": "pool:old", "state": "pool", "pool_id": "old", "home": str(self.wh), "stale": False,
+                    "queues": [
+                        {"root": str(self.pa_root), "jobs": "q_old.txt", "project": "pa", "shared": "old"},
+                        {"root": str(self.pb_root), "jobs": "qb_old.txt", "project": "pb", "shared": "old"},
+                    ],
+                },
+                {
+                    "host": "h1", "state": "active", "home": str(self.wh), "stale": False,
+                    "queues": [{"root": str(self.pa_root), "jobs": "q_h1.txt", "project": "pa"}],
+                },
+            ],
+        }
+        ST.save_json(ST.state_dir() / "snapshot.json", snap)
+
+        srv = SV.Server(("127.0.0.1", 0), [])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        boss_op = bearer_opener(self.boss_tok)
+        amy_op = bearer_opener(self.amy_tok)
+        bob_op = bearer_opener(self.bob_tok)
+        carol_op = bearer_opener(self.carol_tok)
+
+        def _post(path: str, payload: dict):
+            return post_req(f"{base}{path}", json.dumps(payload).encode())
+
+        try:
+            # 1. queue kill：无单机权限普通用户 amy 与管理员 boss 均可终止已删孤儿池 pool:old 上 pa 的 j_run
+            with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+                dk = json.loads(r.read())
+                self.assertTrue(dk["ok"])
+                self.assertEqual((dk["host"], dk["pid"]), ("h2", 8201))
+                self.assertIn("pool:old", dk["out"])
+            with boss_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+                dk_b = json.loads(r.read())
+                self.assertTrue(dk_b["ok"])
+                self.assertTrue(dk_b["dedup"])
+
+            # 2. queue ls：指定 host=pool:old 与省略 host 均能看到 pa 的孤儿池残留登记（且绝不混入 pb）
+            with amy_op.open(f"{base}/api/queue/ls?project=pa&host=pool:old") as r:
+                dl = json.loads(r.read())
+                self.assertEqual([q["jobs"] for q in dl["queues"]], ["q_old.txt"])
+            with amy_op.open(f"{base}/api/queue/ls?project=pa") as r:
+                dl_all = json.loads(r.read())
+                self.assertIn("q_old.txt", {q["jobs"] for q in dl_all["queues"]})
+                self.assertNotIn("qb_old.txt", {q["jobs"] for q in dl_all["queues"]})
+
+            # 3. queue log：无单机权限普通用户 amy 可读孤儿池残留清单的任务日志
+            with amy_op.open(f"{base}/api/queue/log?project=pa&host=pool:old&jobs=q_old.txt&job=j_run") as r:
+                dlg = json.loads(r.read())
+                self.assertTrue(dlg["ok"])
+                self.assertIn("loss=0.12", dlg["text"])
+
+            # 4. queue rm：在跑任务 j_run 仍被 409 硬拦截，待跑任务 j_pend 可正常移除
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/rm", {
+                    "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"],
+                }))
+            self.assertEqual(cm.exception.code, 409)
+
+            with amy_op.open(_post("/api/queue/rm", {
+                "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_pend"],
+            })) as r:
+                drm = json.loads(r.read())
+                self.assertEqual(drm["removed"], ["j_pend"])
+
+            # 5. queue move --from pool:old → h1 允许移出；--to pool:old 严格拒绝
+            with amy_op.open(_post("/api/queue/move", {
+                "project": "pa", "from_host": "pool:old", "from_jobs": "q_old.txt",
+                "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_move"],
+            })) as r:
+                dmv = json.loads(r.read())
+                self.assertEqual(dmv["moved"], ["j_move"])
+            self.assertIn("j_move | python mv.py", (self.pa_root / "q_h1.txt").read_text(encoding="utf-8"))
+
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/move", {
+                    "project": "pa", "from_host": "h1", "from_jobs": "q_h1.txt",
+                    "to_host": "pool:old", "to_jobs": "q_old.txt", "names": ["h1_j0"],
+                }))
+            self.assertEqual(cm.exception.code, 403)
+
+            # 6. queue add / par / retry / new 在已删孤儿池上一律拒绝（普通用户 403，管理员 400）
+            for ep, payload in (
+                ("/api/queue/add", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x1 | echo 1"]}),
+                ("/api/queue/par", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "par": 2}),
+                ("/api/queue/retry", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
+                ("/api/queue/new", {"project": "pa", "host": "pool:old", "jobs": "q_new.txt"}),
+            ):
+                with self.subTest(endpoint=ep, role="user"):
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        amy_op.open(_post(ep, payload))
+                    self.assertEqual(cm.exception.code, 403)
+                with self.subTest(endpoint=ep, role="admin"):
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        boss_op.open(_post(ep, payload))
+                    self.assertEqual(cm.exception.code, 400)
+
+            # 7. pause / resume --host pool:old 支持收尾定位到 h2；focus 不开放孤儿池；且守住 need_pause
+            ov_calls: list[tuple] = []
+
+            def fake_ovr(action, kind, tgt, hs, until, now, **kw):
+                ov_calls.append((action, kind, tgt, list(hs), now, kw.get("by"), kw.get("host_pools")))
+                return [{"host": h, "rc": 0, "out": f"生效中：暂停 {tgt}，一直\n"} for h in hs]
+
+            with mock.patch.object(WCTL, "override_each", side_effect=fake_ovr):
+                with amy_op.open(_post("/api/override/pause", {"target": "pa", "hosts": ["pool:old"], "now": True})) as r:
+                    dp = json.loads(r.read())
+                    self.assertEqual(dp["rc"], 0)
+                self.assertEqual(ov_calls[-1][0:4], ("add", "pause", "pa", ["h2"]))
+                self.assertEqual(ov_calls[-1][6], {"h2": "old"})
+
+                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                    dr = json.loads(r.read())
+                    self.assertEqual(dr["rc"], 0)
+                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
+
+                # focus 对已删孤儿池拒绝 403
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/override/focus", {"target": "pa", "hosts": ["pool:old"]}))
+                self.assertEqual(cm.exception.code, 403)
+
+                # 若 h2 上存在管理员下的暂停，普通用户 resume --host pool:old 仍被 need_pause 403 拦截
+                snap_paused = json.loads(json.dumps(snap))
+                snap_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
+                ST.save_json(ST.state_dir() / "snapshot.json", snap_paused)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
+                self.assertEqual(cm.exception.code, 403)
+
+                # 7b. 孤儿池 pause --now 停掉任务后（running 已清空，overrides 留有带 pool="old" 的 pause）：
+                # amy 仍可经 resume --host pool:old 解除自己下的暂停；boss 暂停的仍 403 挡住 amy、放行 boss；carol 仍 403 防枚举
+                snap_after_now = json.loads(json.dumps(snap))
+                snap_after_now["hosts"][1]["status"]["running"] = []
+                snap_after_now["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "old"}]
+                ST.save_json(ST.state_dir() / "snapshot.json", snap_after_now)
+                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                    dr2 = json.loads(r.read())
+                    self.assertEqual(dr2["rc"], 0)
+                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
+
+                # 管理员下的暂停在 running 清空后：amy 仍 403，boss 可解除
+                snap_after_boss = json.loads(json.dumps(snap_after_now))
+                snap_after_boss["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "boss", "pool": "old"}]
+                ST.save_json(ST.state_dir() / "snapshot.json", snap_after_boss)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]}))
+                self.assertEqual(cm.exception.code, 403)
+                with boss_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:old"]})) as r:
+                    dr_boss = json.loads(r.read())
+                    self.assertEqual(dr_boss["rc"], 0)
+                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h2"]))
+
+                # carol 持 pc 探测 resume --host pool:old（running 清空态）仍严格 403 防枚举
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    carol_op.open(_post("/api/override/resume", {"target": "pc", "hosts": ["pool:old"]}))
+                self.assertEqual(cm.exception.code, 403)
+                err_c = cm.exception.read().decode("utf-8", errors="replace")
+                for secret in ("h2", "pa", "pb"):
+                    self.assertNotIn(secret, err_c)
+
+                # 7c. 活跃池退池成员机（active_hosts=["h1"]，h2 退池，pause --now 后 h2 running 为空且挂着带 pool="g" 的 pause）：
+                # resume --host pool:g 同时覆盖 h1 与退池机 h2，不残留幽灵暂停；同盘他池与异盘单机暂停绝不被误带入
+                self.hosts_path.write_text(
+                    self.hosts_base + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n',
+                    encoding="utf-8",
+                )
+                snap_ex_paused = json.loads(json.dumps(snap_after_now))
+                snap_ex_paused["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "g"}]
+                snap_ex_paused["hosts"].append({
+                    "id": "h_other", "worker_up": True, "home": self.wh.as_posix(), "standalone": False,
+                    "status": {"running": [], "waiting": [], "overrides": [{"kind": "pause", "target": "pa", "by": "amy"}]},
+                })
+                ST.save_json(ST.state_dir() / "snapshot.json", snap_ex_paused)
+                with amy_op.open(_post("/api/override/resume", {"target": "pa", "hosts": ["pool:g"]})) as r:
+                    dr_ex = json.loads(r.read())
+                    self.assertEqual(dr_ex["rc"], 0)
+                self.assertEqual(ov_calls[-1][0:4], ("rm", "pause", "pa", ["h1", "h2"]))
+                self.hosts_path.write_text(self.hosts_base, encoding="utf-8")
+                ST.save_json(ST.state_dir() / "snapshot.json", snap)
+
+            # 8. 严格防枚举与跨项目隔离：
+            # (a) bob 尝试操作 amy 的项目 pa -> 403
+            for ep, payload in (
+                ("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"}),
+                ("/api/queue/rm", {"project": "pa", "host": "pool:old", "jobs": "q_old.txt", "names": ["j_run"]}),
+                ("/api/override/pause", {"target": "pa", "hosts": ["pool:old"]}),
+            ):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    bob_op.open(_post(ep, payload))
+                self.assertEqual(cm.exception.code, 403)
+
+            # (b) carol 持本人项目 pc（无 pool:old 任何运行任务或登记）探测 pool:old 与 pool:nope -> 均回 403 且绝不泄露 h2/pa/pb
+            for probe_pool in ("pool:old", "pool:nope"):
+                for method, path, payload in (
+                    ("POST", "/api/queue/kill", {"project": "pc", "host": probe_pool, "job": "j_run"}),
+                    ("GET", f"/api/queue/ls?project=pc&host={probe_pool}", None),
+                    ("GET", f"/api/queue/log?project=pc&host={probe_pool}&jobs=q_old.txt&job=j_run", None),
+                    ("POST", "/api/queue/rm", {"project": "pc", "host": probe_pool, "jobs": "q_old.txt", "names": ["j_run"]}),
+                    ("POST", "/api/queue/move", {"project": "pc", "from_host": probe_pool, "from_jobs": "q_old.txt", "to_host": "h1", "to_jobs": "q_h1.txt", "names": ["j_run"]}),
+                    ("POST", "/api/override/pause", {"target": "pc", "hosts": [probe_pool]}),
+                ):
+                    with self.subTest(probe_pool=probe_pool, path=path):
+                        with self.assertRaises(urllib.error.HTTPError) as cm:
+                            if method == "GET":
+                                carol_op.open(f"{base}{path}")
+                            else:
+                                carol_op.open(_post(path, payload))
+                        self.assertEqual(cm.exception.code, 403)
+                        body_err = cm.exception.read().decode("utf-8", errors="replace")
+                        for secret in ("h2", "pa", "pb", "jb_run"):
+                            self.assertNotIn(secret, body_err)
+
+            # 9. 池仍在 hosts.toml 但 amy 被移出 members 后的在跑收尾（POOL_NOT_MEMBER 场景）：
+            # amy 仍可通过 pool:old 终止自己项目 pa 的在跑任务，不能再 add；carol 仍被 403 挡住防枚举
+            self.hosts_path.write_text(
+                self.hosts_base + '\n[pools.old]\nlabel = "原池"\nhosts = ["h2"]\nmembers = ["bob"]\n',
+                encoding="utf-8",
+            )
+            with amy_op.open(_post("/api/queue/kill", {"project": "pa", "host": "pool:old", "job": "j_run"})) as r:
+                dk_nm = json.loads(r.read())
+                self.assertTrue(dk_nm["ok"])
+                self.assertEqual(dk_nm["host"], "h2")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                amy_op.open(_post("/api/queue/add", {
+                    "project": "pa", "host": "pool:old", "jobs": "q_old.txt", "lines": ["x2 | echo 2"],
+                }))
+            self.assertEqual(cm.exception.code, 403)
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                carol_op.open(_post("/api/queue/kill", {"project": "pc", "host": "pool:old", "job": "j_run"}))
+            self.assertEqual(cm.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pool_resume_same_home_other_pool_not_resumed(self):
+        """#902（PR #910 P2 回归）：双池同 worker_home 时 resume --host pool:g 绝不误撤他池或单机暂停；
+        经 pause --host pool:<pid> 写入 pool 标记后，退池/删池且 running 清空仍精准恢复，且迁入他池改单机暂停后不误撤。"""
+        from labmon import api as API, workerctl as WCTL
+        from labmon.worker import cli as WCLI
+
+        wh_s = self.wh.as_posix()
+        self.hosts_path.write_text(
+            self.hosts_base
+            + '\n[pools.g]\nlabel = "共有池G"\nhosts = ["h1"]\nmembers = ["amy"]\n'
+            + '\n[pools.other]\nlabel = "共有池Other"\nhosts = ["h3"]\nmembers = ["amy"]\n',
+            encoding="utf-8",
+        )
+        # 1. 双池共用同一 worker_home：h3 属于 pool:other，挂着单机暂停（无 pool 标记）或 pool:other 暂停；
+        #    h2 已退池并迁入 pool:other，挂着之前由 pool:g 下发的暂停（带 pool="g"）
+        snap = {
+            "t": 1700000100.0,
+            "hosts": [
+                {"id": "h1", "worker_up": True, "home": wh_s, "standalone": False,
+                 "status": {"running": [], "waiting": [], "shared_pools": ["g"],
+                            "overrides": [{"kind": "pause", "target": "pa", "by": "amy", "pool": "g"}]}},
+                {"id": "h2", "worker_up": True, "home": wh_s, "standalone": False,
+                 "status": {"running": [], "waiting": [], "shared_pools": ["other"],
+                            "overrides": [{"kind": "pause", "target": "pa", "by": "amy", "pool": "g"}]}},
+                {"id": "h3", "worker_up": True, "home": wh_s, "standalone": False,
+                 "status": {"running": [], "waiting": [], "shared_pools": ["other"],
+                            "overrides": [{"kind": "pause", "target": "pa", "by": "amy"}]}},
+            ],
+            "regs": [],
+        }
+        # resume --host pool:g 应仅恢复 h1 与带 pool="g" 标记的退池机 h2，绝不碰同盘他池 h3 的单机暂停
+        exp = QCTL.expand_override_hosts(self.amy, "pa", ["pool:g"], verb="resume", snap=snap)
+        self.assertEqual(exp[0], ["h1", "h2"])
+        self.assertEqual(exp[1], {"h2"})
+
+        # 若 h3 挂着显式 pool="other" 暂停，且 h2 已被用户改成单机暂停（无 pool）或 pool="other"：
+        # resume --host pool:g 只能恢复 h1，h2 与 h3 均不被误撤
+        snap2 = json.loads(json.dumps(snap))
+        snap2["hosts"][1]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy"}]
+        snap2["hosts"][2]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy", "pool": "other"}]
+        exp2 = QCTL.expand_override_hosts(self.amy, "pa", ["pool:g"], verb="resume", snap=snap2)
+        self.assertEqual(exp2[0], ["h1"])
+        self.assertEqual(exp2[1], set())
+
+        # 2. 兼容无 pool 字段的旧暂停：仅当主机按项目范围认领目标池（WP.consumes(st, pid, project)）时才命中；
+        #    仅替他项目 pb 外援 pool:g 的借用机 h3（shared_scope={"g": ["pb"]}）绝不误撤 pa 的单机暂停
+        snap_legacy = json.loads(json.dumps(snap2))
+        snap_legacy["hosts"][1]["status"]["shared_pools"] = ["g"]
+        snap_legacy["hosts"][2]["status"]["shared_pools"] = ["g"]
+        snap_legacy["hosts"][2]["status"]["shared_scope"] = {"g": ["pb"]}
+        snap_legacy["hosts"][2]["status"]["overrides"] = [{"kind": "pause", "target": "pa", "by": "amy"}]
+        exp_leg = QCTL.expand_override_hosts(self.amy, "pa", ["pool:g"], verb="resume", snap=snap_legacy)
+        self.assertEqual(exp_leg[0], ["h1", "h2"])
+        self.assertEqual(exp_leg[1], {"h2"})
+        # 若 h3 的 shared_scope 包含 pa，则合法命中
+        snap_legacy["hosts"][2]["status"]["shared_scope"] = {"g": ["pa"]}
+        exp_leg_pa = QCTL.expand_override_hosts(self.amy, "pa", ["pool:g"], verb="resume", snap=snap_legacy)
+        self.assertEqual(exp_leg_pa[0], ["h1", "h2", "h3"])
+        self.assertEqual(exp_leg_pa[1], {"h2", "h3"})
+
+        # 3. 端到端写入校验：api.override("pause", "pa", ["pool:g"], ...) 向 override_each 传 host_pools；
+        #    worker/cli.py --pool g 真实落盘 pool="g"，后续单机 pause（无 --pool）自动覆盖清掉 pool 字段
+        ST.save_json(ST.state_dir() / "snapshot.json", snap2)
+        seen_kw: list[dict] = []
+
+        def fake_ovr(action, kind, target, hosts, *args, **kwargs):
+            seen_kw.append({"action": action, "kind": kind, "target": target, "hosts": list(hosts), **kwargs})
+            return [{"host": h, "rc": 0, "out": f"生效中：暂停 {target}\n"} for h in hosts]
+
+        with mock.patch.object(WCTL, "override_each", side_effect=fake_ovr):
+            res = API.override("pause", "pa", ["pool:g"], None, True, by="amy", own=True, who=self.amy)
+        self.assertEqual(res["rc"], 0)
+        self.assertEqual(seen_kw[-1]["hosts"], ["h1"])
+        self.assertEqual(seen_kw[-1].get("host_pools"), {"h1": "g"})
+
+        # 真实 workerctl.override_each SSH 参数拼接（含 --pool 与非池暂停不含 --pool）+ worker/cli.py 落盘与单机覆盖清 pool 验证
+        ssh_cmds: list[str] = []
+
+        def cap_ssh(_h, remote, stdin="", timeout=None):
+            ssh_cmds.append(remote)
+            return 0, "生效中：暂停 pa\n"
+
+        with mock.patch.object(WCTL, "ssh", side_effect=cap_ssh):
+            WCTL.override_each("add", "pause", "pa", ["h1", "h3"], host_pools={"h1": "g"})
+        self.assertIn("--pool g", ssh_cmds[0])
+        self.assertNotIn("--pool", ssh_cmds[1])
+
+        wh_tmp = Path(self.tmp.name) / "w_ovr_home"
+        with mock.patch.object(WCLI._C, "HOME", str(wh_tmp)):
+            self.assertEqual(WCLI.main(["override", "add", "pause", "pa", "--by", "amy", "--pool", "g", "--host", "h2"]), 0)
+            ovr_path = wh_tmp / "hosts" / "h2" / "overrides.json"
+            rows = json.loads(ovr_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].get("pool"), "g")
+            self.assertEqual(rows[0].get("by"), "amy")
+            # 单机覆盖不传 --pool：自动清除旧 pool 标记，避免后续被原池误恢复
+            self.assertEqual(WCLI.main(["override", "add", "pause", "pa", "--by", "amy", "--host", "h2"]), 0)
+            rows2 = json.loads(ovr_path.read_text(encoding="utf-8"))
+            self.assertNotIn("pool", rows2[0])
+
+
 if __name__ == "__main__":
     unittest.main()

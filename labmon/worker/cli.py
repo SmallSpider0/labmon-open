@@ -445,6 +445,7 @@ def main(argv=None):
     ap.add_argument("--by", help="override add：谁下的（看板的账号名，记进这条的 by；看板据它判断谁能撤，#27）")
     ap.add_argument("--expect-by", help="override add / rm：在锁里核对这台已有的同种同目标指令（不算 once）是这个账号下的，或没有；"
                                         "是别人下的或没记是谁的就不改（看板按 users.need_pause 定了才传，#27）")
+    ap.add_argument("--pool", help="override add pause：记录该暂停经哪个算力池入口下发，供退池或删池后按池恢复收尾（#902）")
     ap.add_argument("--keep", type=json.loads, help='override add guest：给对方留的量，JSON {"vram": 每张对方的卡 GiB, "ram": GiB, "cpu": 核, "hold": 预先留出, "away": 对方说好不用到几点（epoch 秒，那以前不留）}')
     ap.add_argument("--list", action="store_true", help="fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在几台上再开几条车道")
     ap.add_argument("--hosts", help="fit --list：看哪几台（逗号分隔；看板按共用 worker 目录的在用主机给，缺省只看这台）")
@@ -692,7 +693,8 @@ def main(argv=None):
                 if a.args[0] == "add":
                     ovr.append({"kind": kind, "target": target, "until": a.until, "now": a.now, "t": _C.time.time(),
                                 **({"at": a.at} if a.at else {}), **({"keep": a.keep} if a.keep else {}), **({"once": True} if a.once else {}),
-                                **({"by": a.by} if a.by else {})})
+                                **({"by": a.by} if a.by else {}),
+                                **({"pool": a.pool} if (a.pool and kind == "pause" and not a.once) else {})})
                 _C.write(p.overrides, json.dumps(ovr, ensure_ascii=False))
             if a.once:                            # 只停一次：暂停的记录由看板记（全局的那条），停下的任务 worker 各记一条 stop
                 print("下一轮按停法停下 %s 正在跑的" % target)
