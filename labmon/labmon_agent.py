@@ -1609,6 +1609,8 @@ class LabmonAgent:
             argv.extend(["--by", str(p["by"])])
         if p.get("expect_by") is not None:
             argv.extend(["--expect-by", str(p["expect_by"])])
+        if p.get("pool"):
+            argv.extend(["--pool", str(p["pool"])])
         argv.extend(["--host", self.host_id])
         r = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20, shell=False, **_no_window_kwargs())
         return {"ok": r.returncode == 0, "rc": r.returncode, "out": r.stdout + r.stderr}

@@ -1766,7 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
             draining_hosts: set[str] = set()
             if hosts:
                 try:
-                    hosts, draining_hosts = QCTL.expand_override_hosts(who, pid, hosts, verb=verb)
+                    hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, pid, hosts, verb=verb)
                 except QCTL.QueueError as e:
                     raise U.Denied(e.code, e.msg) from e
             for h in hosts:
@@ -3131,7 +3131,7 @@ class Handler(BaseHTTPRequestHandler):
                 U.need_host_manage(who, s("target"))
             elif hosts:
                 try:
-                    exp_hosts, draining_hosts = QCTL.expand_override_hosts(who, s("target"), hosts, verb=verb)
+                    exp_hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, s("target"), hosts, verb=verb)
                 except QCTL.QueueError:
                     exp_hosts, draining_hosts = None, set()
                 if exp_hosts is not None:

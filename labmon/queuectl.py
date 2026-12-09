@@ -580,18 +580,19 @@ def pool_running_hosts(project: str | None, pid: str, snap: dict | None = None, 
 
 
 def pool_paused_hosts(project: str, pid: str, snap: dict | None = None, *,
-                      homes: set[str] | None = None,
                       exclude: set[str] | None = None,
                       who: U.Ident | None = None) -> list[str]:
-    """返回全局快照中挂着本项目单机 pause 覆盖、且同属算力池 pid 共享域或共享来源的物理宿主机 id 列表（去重保序，唯一实现，#902）。
+    """返回全局快照中挂着本项目单机 pause 覆盖、且明确归属算力池 pid 的物理宿主机 id 列表（去重保序，唯一实现，#902）。
     供 `resume --host pool[:<id>]` 在 `pause --now` 停掉在跑任务后仍能找回退池成员机与已删孤儿池宿主机解除暂停：
     - 复用 projects.host_ovr 与 users.pause_ok 口径（排除 global/once；普通用户仅命中本人所下暂停，管理员不限 by）；
-    - 双重安全护栏：宿主机须非 is_other_private_host 且非独立盘主机，并满足 worker_home 命中目标池共享盘域 homes 或 status.shared_pools 含 pid。"""
+    - 双重安全护栏：宿主机须非 is_other_private_host 且非独立盘主机；
+    - 精准池关联（严禁仅凭共享盘 worker_home 相同扩大范围，防止同盘他池或单机暂停被误撤）：
+      1) 暂停条目显式记录 pool 时，严格要求 pool == pid；
+      2) 兼容无 pool 字段的旧暂停：仅当主机此刻仍在按本项目范围认领该池（worker.pure.consumes(st, pid, project)）或仍在跑本项目 shared == pid 时才命中。"""
     if not project or not pid:
         return []
     snap = snapshot() if snap is None else snap
     skip = exclude or set()
-    norm_homes = {h.rstrip("/") for h in (homes or ()) if isinstance(h, str) and h.strip()}
     paused_ids: list[str] = []
     seen_p: set[str] = set()
     for eh, kind, _by in PJ.host_ovr(project, snap or {}):
@@ -614,12 +615,23 @@ def pool_paused_hosts(project: str, pid: str, snap: dict | None = None, *,
         if e.get("standalone") or (hc is not None and CP.host_caps(hc).home[0] != "shared"):
             continue
         st = e.get("status") or {}
-        sh_pools = st.get("shared_pools") or ()
-        in_shared_pools = isinstance(sh_pools, (list, tuple, set)) and pid in sh_pools
-        ehome = e.get("home") or (hc or {}).get("worker_home") or ""
-        ehome_norm = ehome.rstrip("/") if isinstance(ehome, str) and ehome.strip() else None
-        in_home = bool(norm_homes and ehome_norm and ehome_norm in norm_homes)
-        if not (in_home or in_shared_pools):
+        p_ovrs = [
+            o for o in st.get("overrides") or ()
+            if isinstance(o, dict) and o.get("kind") == "pause" and o.get("target") == project
+            and not o.get("global") and not o.get("once")
+        ]
+        if not p_ovrs:
+            continue
+        tagged = [o.get("pool") for o in p_ovrs if o.get("pool")]
+        if tagged:
+            matched = pid in tagged
+        else:
+            in_running = any(
+                isinstance(j, dict) and j.get("project") == project and j.get("shared") == pid
+                for j in st.get("running") or ()
+            )
+            matched = WP.consumes(st, pid, project) or in_running
+        if not matched:
             continue
         if who is not None and who.role != "admin" and not U.pause_ok(who, project, eh, snap):
             continue
@@ -669,8 +681,8 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
                         root: str | None = None, jobs: str | None = None) -> dict:
     """解析共有算力池入口（pool / pool:<id>）对应的在配池、退池/借用收尾宿主机与已删孤儿池收尾目标（唯一实现，#902）。
     - 正常有权池：经 config.resolve_pool 解析，并仅在管理员或项目主人本人视角下并入快照中仍在跑本项目 shared==pid 任务的退池/借用代领宿主机（draining_hosts）；
-      allow_orphan_paused=True（resume）时同步并入同共享盘域仍挂着本项目 pause 的退池宿主机（pool_paused_hosts）；
-    - 已移除算力池或非成员收尾：仅在 allow_orphan_running / allow_orphan_reg / allow_orphan_paused 为真、普通用户严格先过 users.need_project(who, project) 且命中本项目自身运行任务/残留登记/本人暂停时放行（orphan=True）；
+      allow_orphan_paused=True（resume）时同步并入明确归属该池（pause 条目带 pool==pid 或仍在认领该池）的退池暂停宿主机（pool_paused_hosts）；
+    - 已移除算力池或非成员收尾：仅在 allow_orphan_running / allow_orphan_reg / allow_orphan_paused 为真、普通用户严格先过 users.need_project(who, project) 且命中本项目自身运行任务/残留登记/本人池暂停时放行（orphan=True）；
     - 未命中时普通用户统一回 403（多有权池裸 pool 歧义除外仍回 400），绝不泄露池是否存在、他人项目或任何宿主机名。"""
     snap = snapshot() if snap is None else snap
     pcfg: dict | None = None
@@ -684,9 +696,8 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
         can_drain = (who is None or who.role == "admin" or (bool(project) and U.owns(who, project)))
         draining = pool_running_hosts(project, pcfg["id"], snap, exclude=set(active), who=who) if (can_drain and project) else []
         if allow_orphan_paused and can_drain and project:
-            p_homes = {pcfg["worker_home"]} if pcfg.get("worker_home") else set()
             draining = draining + pool_paused_hosts(
-                project, pcfg["id"], snap, homes=p_homes, exclude=set(active) | set(draining), who=who,
+                project, pcfg["id"], snap, exclude=set(active) | set(draining), who=who,
             )
         return {
             "pcfg": pcfg,
@@ -706,10 +717,9 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
             except U.Denied as e:
                 raise QueueError(e.code, e.msg) from e
         draining = pool_running_hosts(project, pid, snap, who=who) if (allow_orphan_running and project) else []
-        regs = pool_project_regs(project, pid, snap, root=root, jobs=jobs) if ((allow_orphan_reg or allow_orphan_paused) and project) else []
+        regs = pool_project_regs(project, pid, snap, root=root, jobs=jobs) if (allow_orphan_reg and project) else []
         if allow_orphan_paused and project:
-            p_homes = {r["home"] for r in regs if r.get("home")}
-            draining = draining + pool_paused_hosts(project, pid, snap, homes=p_homes, exclude=set(draining), who=who)
+            draining = draining + pool_paused_hosts(project, pid, snap, exclude=set(draining), who=who)
         if draining or (allow_orphan_reg and regs):
             return {
                 "pcfg": None,
@@ -731,19 +741,22 @@ def resolve_pool_target(who: U.Ident | None, project: str, hid: str, *,
 
 
 def expand_override_hosts(who: U.Ident | None, project: str, host_ids: list[str], *,
-                          verb: str, snap: dict | None = None) -> tuple[list[str], set[str]]:
-    """展开 pause/resume/focus/unfocus 的 --host 列表（唯一实现，#902）：返回 (展开后的主机列表, 退池/孤儿池收尾宿主机集合)。
+                          verb: str, snap: dict | None = None) -> tuple[list[str], set[str], dict[str, str]]:
+    """展开 pause/resume/focus/unfocus 的 --host 列表（唯一实现，#902）：返回 (展开后的主机列表, 退池/孤儿池收尾宿主机集合, 来源池映射 {host: pool_id})。
     仅 pause / resume 对算力池入口走 resolve_pool_target(..., allow_orphan_running=True, allow_orphan_paused=(verb == 'resume'))
-    纳入退池与孤儿池在跑及暂停收尾宿主机；focus / unfocus 沿用 config.expand_pool_hosts，不对已删孤儿池开放。"""
+    纳入退池与孤儿池在跑及暂停收尾宿主机，并记录每台由池入口展开的主机来源池（同时显式点名为单机时不标池）；
+    focus / unfocus 沿用 config.expand_pool_hosts，不对已删孤儿池开放。"""
     if verb not in ("pause", "resume"):
         try:
-            return CF.expand_pool_hosts(host_ids, who=who), set()
+            return CF.expand_pool_hosts(host_ids, who=who), set(), {}
         except CF.ConfigError as e:
             raise QueueError(400, str(e)) from e
     snap = snapshot() if snap is None else snap
     out: list[str] = []
     seen: set[str] = set()
     draining_set: set[str] = set()
+    pool_map: dict[str, str] = {}
+    explicit_hosts: set[str] = set()
     for raw in host_ids:
         hid = str(raw)
         if WP.is_pool_id(hid) or hid.startswith(WP.POOL_PREFIX):
@@ -757,19 +770,25 @@ def expand_override_hosts(who: U.Ident | None, project: str, host_ids: list[str]
                 label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）" if pcfg else f"算力池 {pt['host_id']}"
                 raise QueueError(409, f"{label}目前没有在用主机")
             for x in pt["active_hosts"]:
+                if x not in explicit_hosts:
+                    pool_map.setdefault(x, pt["pool_id"])
                 if x not in seen:
                     seen.add(x)
                     out.append(x)
             for x in pt["draining_hosts"]:
                 draining_set.add(x)
+                if x not in explicit_hosts:
+                    pool_map.setdefault(x, pt["pool_id"])
                 if x not in seen:
                     seen.add(x)
                     out.append(x)
         else:
+            explicit_hosts.add(hid)
+            pool_map.pop(hid, None)
             if hid not in seen:
                 seen.add(hid)
                 out.append(hid)
-    return out, draining_set
+    return out, draining_set, pool_map
 
 
 def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = False, root: str | None = None, jobs: str | None = None,

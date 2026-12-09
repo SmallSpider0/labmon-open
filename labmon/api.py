@@ -452,9 +452,10 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                             o.err(f"[labmon] {why}")
                             return o.done(2)
                 draining_ids: set[str] = set()
+                pool_map: dict[str, str] = {}
                 if host_ids:
                     try:
-                        exp_ids, draining_ids = QCTL.expand_override_hosts(who, target, host_ids, verb=verb)
+                        exp_ids, draining_ids, pool_map = QCTL.expand_override_hosts(who, target, host_ids, verb=verb)
                     except QCTL.QueueError as e:
                         if e.code == 403:
                             raise U.Denied(403, e.msg) from e
@@ -487,7 +488,8 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
                     for h in hs:
                         check(h)
                 rs = W.override_each(action, kind, tgt, hs, until, now, by=by if kind in ("pause", "focus") else None,
-                                     expect_by=by if own and kind == "pause" else None)
+                                     expect_by=by if own and kind == "pause" else None,
+                                     **({"host_pools": pool_map} if action == "add" and kind == "pause" and pool_map else {}))
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
