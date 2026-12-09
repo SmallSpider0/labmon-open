@@ -745,6 +745,98 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
         self.assertNotIn("srv-old-ret（池外", res["tl"])
         self.assertNotIn("srv-old-gone（池外", res["tl"])
 
+    def test_fleet_gpu_quota_upstream_to_frontend_e2e(self):
+        """#903 真实上游集成断言：由 fleetview.view() 与 fleetops._pools_data() 产出真实 quota/avail_gpus/exhausted，喂给前端渲染器验证 4 卡占满与余量归零联动。"""
+        from labmon import collect, fleet as F, fleetops as FO, fleetview as FV, state as ST
+        from tests.fixtures import fleet_cfg
+        from tests.pages import snapshots as SN
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": os.path.join(td, "no_hosts.toml")}):
+            cfg = fleet_cfg(
+                servers=[
+                    {"id": "srv-4g", "holder": "ALICE", "job": "ALICE", "pool": "pool-priv", "ssh": "u@198.51.100.1", "port": 15151},
+                ],
+                private_pools=["pool-priv"],
+                private_max=4,
+                public_max=2,
+            )
+            sample4 = {"t": SN.NOW, "state": "job", "gpus": [{"i": k, "util": 40, "used": 2000, "total": 24000} for k in range(4)]}
+            ST.save_json(F.state_file("state.json"), {
+                "srv-4g": {"last": SN.NOW, "sample": sample4},
+            })
+            clone4 = {"taskName": "ALICE", "poolId": "p1", "cloneTaskRoleVOList": [{"specificationId": "s4", "allocatedQuantity": 4, "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]}]}
+            ST.save_json(F.state_file("boot.json"), {
+                "srv-4g": {"pool": "pool-priv", "holder": "ALICE", "job": "ALICE", "gpu": 4, "clone": clone4, "t": SN.NOW - 60},
+            })
+            ST.save_json(F.state_file("pools.json"), {
+                "t": SN.NOW - 30,
+                "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": []}},
+            })
+            fv_full = FV.view([], t=SN.NOW, cfg=cfg)
+            pools_full = FO._pools_data(cfg)
+            self.assertEqual(fv_full["quota"]["private"], 4)
+            self.assertEqual(fv_full["quota"]["private_servers"], 1)
+            self.assertEqual(fv_full["servers"][0]["gpus"], 4)
+            self.assertEqual(pools_full["pool-priv"]["avail_gpus"], 0)
+            self.assertTrue(pools_full["pool-priv"]["exhausted"])
+
+            # 场景 B：仅 1 台 1 卡机（配额 1/4 未满），但平台所有规格 quantityAvailable == 0
+            sample1 = {"t": SN.NOW, "state": "job", "gpus": [{"i": 0, "util": 40, "used": 2000, "total": 24000}]}
+            ST.save_json(F.state_file("state.json"), {
+                "srv-4g": {"last": SN.NOW, "sample": sample1},
+            })
+            ST.save_json(F.state_file("pools.json"), {
+                "t": SN.NOW - 30,
+                "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": [
+                    {"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 0, "specificationAmount": 4},
+                ]}},
+            })
+            fv_zero = FV.view([], t=SN.NOW, cfg=cfg)
+            pools_zero = FO._pools_data(cfg)
+            self.assertEqual(fv_zero["quota"]["private"], 1)
+            self.assertEqual(pools_zero["pool-priv"]["avail_gpus"], 0)
+            self.assertTrue(pools_zero["pool-priv"]["exhausted"])
+
+            def _ov_with(fv_part, pools_part):
+                ov = SN.overview()
+                ov["fleet"]["quota"] = fv_part["quota"]
+                ov["fleet"]["servers"] = fv_part["servers"]
+                ov["fleet"]["mine"] = fv_part["mine"]
+                ov["fleet"]["ops"]["pools"] = pools_part
+                ov["fleet"]["ops"]["pools_t"] = SN.NOW - 30
+                return ov
+
+            ov_full = _ov_with(fv_full, pools_full)
+            ov_zero = _ov_with(fv_zero, pools_zero)
+            src = collect.render_page("overview.html", ov_full)
+            js = (
+                "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+                "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+                "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+                "const w1=mkCtx(m[1], payload.ovFull, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+                "const h1=w1.document.getElementById('view').innerHTML;\n"
+                "const g1=run(w1, 'givePicker(\"NEWBIE\")');\n"
+                "const w2=mkCtx(m[1], payload.ovZero, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+                "const h2=w2.document.getElementById('view').innerHTML;\n"
+                "const g2=run(w2, 'givePicker(\"NEWBIE\")');\n"
+                "const nd2=run(w2, 'newDrawer(\"pool-priv\")');\n"
+                "console.log(JSON.stringify({\n"
+                "  fullQuotaText: h1.includes('专用池已占 4 / 4 卡（1 台）'),\n"
+                "  fullBadge: h1.includes('>已满</span>'),\n"
+                "  fullNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h1),\n"
+                "  fullNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g1),\n"
+                "  zeroDisabled: /<button type=\"button\" class=\"fc add\" disabled aria-disabled=\"true\"/.test(h2),\n"
+                "  zeroReason: h2.includes('节点/池余量已满，需先关机或换人'),\n"
+                "  zeroNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h2),\n"
+                "  zeroNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g2),\n"
+                "  zeroNoNewDrw: /data-kind=\"open\" data-pool=\"pool-priv\"[^>]*disabled/.test(nd2),\n"
+                "}));\n"
+            )
+            p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ovFull": ov_full, "ovZero": ov_zero}), capture_output=True, text=True, cwd=ROOT)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            res = json.loads(p.stdout.strip())
+            for k, v in res.items():
+                self.assertTrue(v, f"端到端断言失败 {k}: {res}")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")

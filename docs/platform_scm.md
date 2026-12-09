@@ -52,7 +52,7 @@
 3. `POST /api/submitWork/addWorkTask`，请求体由克隆结果改名得到 → `code "0"`：
    - `taskName`、`poolId`、`machineAmount`、`envMap` 原样（单容器多卡时 `machineAmount` 恒为 `1`）
    - `storageVolumeAddDTOList` = `cloneStorageVolumeVOList`
-   - `taskRoleAddDTOList` = `cloneTaskRoleVOList`，每个角色加 `poolId`，`cloneTaskHostPortDTOList` 改名为 `taskHostPortAddDTOList`；`allocatedQuantity`（`int >= 1`）是唯一控制单容器 GPU 卡数的字段（同一节点规格下 `specificationId` 在 1/2/4 卡时保持不变，无其他隐藏联动字段，CPU/内存按规格单卡份额成倍放大；`fleetboot.compose` 按需覆写该字段并固定 `machineAmount = 1`）
+   - `taskRoleAddDTOList` = `cloneTaskRoleVOList`，每个角色加 `poolId`，`cloneTaskHostPortDTOList` 改名为 `taskHostPortAddDTOList`；`allocatedQuantity`（`int >= 1`）是唯一控制单容器 GPU 卡数的字段（同一节点规格下 `specificationId` 在 1/2/4 卡时保持不变，无其他隐藏联动字段，CPU/内存按规格单卡份额成倍放大；`fleetboot.compose` 按需覆写该字段并固定 `machineAmount = 1`，各角色 `allocatedQuantity` 汇总亦作为服务器离线/未探到时 `private_max` / `public_max` 卡数配额的回退依据，并与 `quantityAvailable` 联动控制「+ 开新的」可用性，#890、#903）
    - 去掉 `minFail`、`minSuccess`
 4. 之后 `workManage/list` 里出现新的 ALICE 行，`runningCount` 为 1，`unusedTime` 约 7 天。
 

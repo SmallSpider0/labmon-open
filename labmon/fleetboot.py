@@ -26,7 +26,7 @@ from . import fleet as F
 from . import platform as P
 from .config import active_hosts, all_hosts, fmt_dur, fmt_time, parse_time
 from .records import log_events
-from .state import load_json, save_json
+from .state import load_json, save_json, snapshot
 from .users import people_of, person_of
 
 PORT_RANGE = (15151, 15199)
@@ -438,13 +438,18 @@ def parse_gpus(val) -> int | None:
 
 
 def gpus_of_clone(c: dict | None) -> int:
-    """从克隆配置读取单容器 GPU 卡数（cloneTaskRoleVOList[0].allocatedQuantity，缺省或无效回落 1）。"""
-    role = ((c or {}).get("cloneTaskRoleVOList") or [{}])[0]
-    v = role.get("allocatedQuantity") if isinstance(role, dict) else None
-    try:
-        return parse_gpus(v) or 1
-    except P.PlatformError:
+    """从克隆配置读取 GPU 总卡数（汇总 cloneTaskRoleVOList 各角色 allocatedQuantity，单角色兼容原语义；缺省或无效回落 1）。"""
+    roles = (c or {}).get("cloneTaskRoleVOList") or []
+    if not roles:
         return 1
+    total = 0
+    for role in roles:
+        v = role.get("allocatedQuantity") if isinstance(role, dict) else None
+        try:
+            total += parse_gpus(v) or 1
+        except P.PlatformError:
+            total += 1
+    return total or 1
 
 
 def _opt_int(v) -> int | None:
@@ -454,6 +459,145 @@ def _opt_int(v) -> int | None:
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def _pos_gpus(v) -> int | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        n = parse_gpus(v)
+        return n if n is not None and n >= 1 else None
+    except P.PlatformError:
+        return None
+
+
+def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
+                host: dict | None = None, fallback_sample: dict | None = None) -> int:
+    """单台平台服务器/自用主机占用 GPU 卡数的唯一实现（#903）：
+    1) 优先取实时采集 sample.gpus 长度（或工作台快照 host.status.info.gpus 长度）；
+    2) 离线或尚未探到时回退 boot.json 中 clone 的 allocatedQuantity 汇总（gpus_of_clone）；
+    3) 若 boot.json 无 clone 但有合法 gpu 字段（如核对/导入的 gpuTotal），取该值；
+    4) 再回退历史探测样本 fallback_sample.gpus 长度；
+    5) 缺省返回 1。"""
+    for src in (sample,):
+        gs = (src or {}).get("gpus") if isinstance(src, dict) else None
+        if isinstance(gs, list) and len(gs) > 0:
+            return len(gs)
+    if isinstance(host, dict):
+        gs = ((host.get("status") or {}).get("info") or {}).get("gpus")
+        if isinstance(gs, list) and len(gs) > 0:
+            return len(gs)
+    if isinstance(boot_rec, dict):
+        clone = boot_rec.get("clone")
+        if isinstance(clone, dict) and (clone.get("cloneTaskRoleVOList") or []):
+            return gpus_of_clone(clone)
+        bg = _pos_gpus(boot_rec.get("gpu"))
+        if bg is not None:
+            return bg
+    if isinstance(fallback_sample, dict):
+        gs = fallback_sample.get("gpus")
+        if isinstance(gs, list) and len(gs) > 0:
+            return len(gs)
+    return 1
+
+
+def pool_avail_gpus(specs: list[dict] | None, checked_at) -> tuple[int | None, bool]:
+    """核算资源池平台实测可用 GPU 卡数与是否已满（唯一实现，#903）：
+    返回 (avail_gpus, exhausted)：
+    - checked_at 为空（从未查询过平台余量）：(None, False)，不误判已满；
+    - checked_at 非空且 specs 为空：(0, True)（平台暂无可用规格/可能已满）；
+    - specs 非空且含合法 quantityAvailable 整数：(sum(max(0, v)), total <= 0)；
+    - specs 非空但 quantityAvailable 均认不出：(None, False)，不误拦。"""
+    if checked_at is None:
+        return None, False
+    if not specs:
+        return 0, True
+    vals = [_opt_int(sp.get("quantityAvailable")) for sp in specs if isinstance(sp, dict)]
+    nums = [v for v in vals if v is not None]
+    if not nums:
+        return None, False
+    tot = sum(max(0, v) for v in nums)
+    return tot, tot <= 0
+
+
+def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
+                sts: dict | None = None, boots: dict | None = None,
+                servers: list[dict] | None = None, mine_rows: list[dict] | None = None) -> dict:
+    """看板口径专用/公用池 GPU 卡数与台数唯一汇总（fleetview.view 与 fleetboot.preview 共用，#903）：
+    - private / public 为已占 GPU 卡数（与 private_max / public_max 同口径，单卡时与台数完全相等）；
+    - private_servers / public_servers 为对应台数；
+    - by_id 给出每台服务器计入的卡数，供 preview 换人/换节点扣减 old_gpus 保持加减守恒。"""
+    priv_pools = list(cfg.get("private_pools") or [])
+    if servers is None or mine_rows is None:
+        if hosts is None:
+            hosts = (snapshot() or {}).get("hosts") or []
+        snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
+        sts = F._load_state() if sts is None else sts
+        boots = load_json(F.state_file("boot.json"), {}) if boots is None else boots
+    else:
+        snap_by_id = {e["id"]: e for e in hosts or [] if isinstance(e, dict) and e.get("id")}
+        boots = {} if boots is None else boots
+    priv_gpus = pub_gpus = priv_n = pub_n = 0
+    by_id: dict[str, int] = {}
+    if servers is not None:
+        for x in servers:
+            g = _pos_gpus(x.get("gpus")) or server_gpus(
+                sample=None if x.get("down") else x.get("sample"),
+                boot_rec=boots.get(x["id"]),
+                host=snap_by_id.get(x["id"]),
+                fallback_sample=x.get("sample"),
+            )
+            by_id[x["id"]] = g
+            if x.get("pool") in priv_pools:
+                priv_gpus += g
+                priv_n += 1
+            else:
+                pub_gpus += g
+                pub_n += 1
+    else:
+        for s in cfg.get("servers") or []:
+            sid = s["id"]
+            st = (sts or {}).get(sid) or {}
+            snap_e = snap_by_id.get(sid)
+            live = F.worker_fresh(snap_e) if snap_e else False
+            g = server_gpus(
+                sample=None if (st.get("down") and not live) else st.get("sample"),
+                boot_rec=(boots or {}).get(sid),
+                host=snap_e if live else None,
+                fallback_sample=st.get("sample"),
+            )
+            by_id[sid] = g
+            if s.get("pool") in priv_pools:
+                priv_gpus += g
+                priv_n += 1
+            else:
+                pub_gpus += g
+                pub_n += 1
+    m_list = mine_rows if mine_rows is not None else mine(cfg, hosts or [])
+    for x in m_list:
+        g = _pos_gpus(x.get("gpus")) or server_gpus(
+            sample=None if x.get("down") else x.get("sample"),
+            boot_rec=(boots or {}).get(x["id"]),
+            host=snap_by_id.get(x["id"]),
+            fallback_sample=x.get("sample"),
+        )
+        by_id[x["id"]] = g
+        if x.get("pool") in priv_pools:
+            priv_gpus += g
+            priv_n += 1
+        else:
+            pub_gpus += g
+            pub_n += 1
+    return {
+        "private": priv_gpus,
+        "private_servers": priv_n,
+        "private_max": cfg.get("private_max"),
+        "public": pub_gpus,
+        "public_servers": pub_n,
+        "public_max": cfg.get("public_max"),
+        "private_pools": priv_pools,
+        "by_id": by_id,
+    }
 
 
 def _matches_person_job(jn: str, pn: str) -> bool:
@@ -1016,13 +1160,14 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     if pp.get("slots") and not pp.get("image"):       # 占着服务器、还没读到现有作业的：别默默用默认镜像
         items[-1] = {"item": "镜像", "ok": None, "note": f"还没读到 {name} 现有作业的镜像，先「与平台核对」；现在会用默认的 {img}"}
     priv = is_private(cfg, pool)
-    lim = cfg.get("private_max") if priv else cfg.get("public_max")
-    n = sum(1 for s in cfg["servers"] if is_private(cfg, s["pool"]) == priv)
-    n += sum(1 for h in active_hosts() if h.get("platform_job") and h.get("platform_pool")
-             and is_private(cfg, h["platform_pool"]) == priv)
-    after = n - (1 if stopping else 0) + 1
+    q = quota_usage(cfg)
+    lim = q["private_max"] if priv else q["public_max"]
+    used_gpus = q["private"] if priv else q["public"]
+    old_gpus = (q["by_id"].get(old["id"]) or orig_gpus) if stopping and old else 0
+    final_gpus = out.get("gpus") or 1
+    after = max(0, used_gpus - old_gpus) + final_gpus
     items.append({"item": "配额", "ok": lim is None or after <= lim,
-                  "note": f"{'专用' if priv else '公用'}池开完 {after} 台" + (f"（上限 {lim}）" if lim is not None else "")})
+                  "note": f"{'专用' if priv else '公用'}池开完 {after} 卡" + (f"（上限 {lim} 卡）" if lim is not None else "")})
     if kind == "move" and not chosen_spec:
         items.append({"item": "规格", "ok": False, "note": "要选目标规格"})
     elif kind == "move" and orig_spec and same_spec:

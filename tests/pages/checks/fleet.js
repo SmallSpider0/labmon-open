@@ -22,7 +22,9 @@ module.exports = function register(ctx) {
   t("overview", "short：去掉括号、超过 5 个字截成 4 个加省略号", () => { ok(run(O, 'short("abcdefg")') === "abcd…"); ok(run(O, 'short("主机（A6000）")') === "主机"); });
   t("overview", "组内服务器页：指标、各状态的卡片、未识别进程；人员与共享盘选项卡", () => {
     const h = page(O, "#/hosts/scm");
-    has(h, "2 / 4 台", "专用池"); has(h, "3 / 2 台", "公用池"); has(h, "超过全组上限"); has(h, "未识别的 GPU 进程"); has(h, "宿主机 PID 777");
+    has(h, "3 / 4 卡（2 台）", "专用池"); has(h, "4 / 2 卡", "公用池"); has(h, "超过全组上限"); has(h, "未识别的 GPU 进程"); has(h, "宿主机 PID 777");
+    has(h, "专用池已占 3 / 4 卡（2 台）", "专用池分组按卡数与台数展示");
+    has(h, "还能开 1 卡；端口自动挑", "专用池剩 1 卡（min(4-3, 2)）");
     has(h, "PERSON4 的作业在平台上找不到", "核对的提醒"); has(h, "掉线");
     const p = page(O, "#/people"); has(p, "NEWBIE"); has(page(O, "#/people/NEWBIE"), "下个月来");
     const d = page(O, "#/disk"); has(d, "OWNER"); has(d, "stray_dir");
@@ -2049,5 +2051,86 @@ module.exports = function register(ctx) {
     clean(page(E, "#/pool"), "#889 算力池页恶意字段转义");
     clean(drw(E, "#/host-drw/gpu4-a"), "#889 主机抽屉恶意字段转义");
     clean(drw(E, "#/hosts/scm/srv/brw2-a"), "#889 借用抽屉恶意字段转义");
+  });
+
+  t("overview", "#903 多卡配额核算与平台余量联动：4 卡占满专用池、specs 为空或 0 余量同步禁用「+ 开新的」与分配一台", () => {
+    const {clone} = ctx;
+    // 1. 1 台 4 卡容器占满 4 卡专用池（private=4, private_servers=1, private_max=4, specs=[]）
+    const S4 = clone(OV);
+    S4.fleet.quota = {private: 4, private_servers: 1, private_max: 4, public: 1, public_servers: 1, public_max: 2, private_pools: ["pool-private"]};
+    S4.fleet.ops.pools["pool-private"].specs = [];
+    S4.fleet.ops.pools["pool-private"].avail_gpus = 0;
+    S4.fleet.ops.pools["pool-private"].exhausted = true;
+    const C4 = ovCtx(S4, RR, "#/hosts/scm");
+    const h4 = page(C4, "#/hosts/scm");
+    clean(h4, "#903 4卡占满专用池");
+    has(h4, "4 / 4 卡（1 台）", "顶部指标应展示 4 / 4 卡（1 台）");
+    has(h4, "专用池已占 4 / 4 卡（1 台）", "专用池标题栏应展示 4 / 4 卡（1 台）");
+    has(h4, ">已满</span>", "专用池占满应标已满");
+    ok(!h4.includes("还能开 3 台"), "绝不再误报还能开 3 台");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(h4), "配额已满不该渲染可点击的 + 开新的");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(run(C4, 'givePicker("NEWBIE")')), "分配一台不应列出已满专用池开新");
+
+    // 2. 配额未满（1 / 4 卡）但平台 specs 为空（pools_t 非空）：置灰禁用 + 开新的并提示原因，givePicker 同步隐藏
+    const SEmpty = clone(OV);
+    SEmpty.fleet.quota = {private: 1, private_servers: 1, private_max: 4, public: 1, public_servers: 1, public_max: 2, private_pools: ["pool-private"]};
+    SEmpty.fleet.ops.pools["pool-private"].specs = [];
+    SEmpty.fleet.ops.pools["pool-private"].avail_gpus = 0;
+    SEmpty.fleet.ops.pools["pool-private"].exhausted = true;
+    const CE = ovCtx(SEmpty, RR, "#/hosts/scm");
+    const hE = page(CE, "#/hosts/scm");
+    clean(hE, "#903 平台 specs 为空");
+    has(hE, "暂无可用（可能已满）", "标题应保留平台暂无可用提示");
+    has(hE, "节点/池余量已满，需先关机或换人", "平台余量已满时应明确提示原因");
+    ok(/<button type="button" class="fc add" disabled aria-disabled="true"/.test(hE), "+ 开新的应置灰禁用");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(hE), "平台余量已满绝不可挂载可点击 data-kind=open");
+    ok(!hE.includes("还能开 3"), "平台余量已满绝不可误报还能开 3 台/卡");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(run(CE, 'givePicker("NEWBIE")')), "givePicker 同步隐藏余量已满池的开新入口");
+
+    // 3. 配额未满但平台所有规格 quantityAvailable <= 0（由后端透出 avail_gpus=0, exhausted=true）：同样置灰禁用 + 开新的且 givePicker/newDrawer 同步拦截
+    const SZero = clone(SEmpty);
+    SZero.fleet.ops.pools["pool-private"].specs = [
+      {specificationId: "s1", specificationName: "nodeA-1GPU", quantityAvailable: 0, specificationAmount: 4, isSchedule: 0, queueNum: 0},
+      {specificationId: "s2", specificationName: "nodeB-1GPU", quantityAvailable: 0, specificationAmount: 4, isSchedule: 0, queueNum: 0},
+    ];
+    SZero.fleet.ops.pools["pool-private"].avail_gpus = 0;
+    SZero.fleet.ops.pools["pool-private"].exhausted = true;
+    const CZ = ovCtx(SZero, RR, "#/hosts/scm");
+    const hZ = page(CZ, "#/hosts/scm");
+    clean(hZ, "#903 全规格 0 余量");
+    has(hZ, "节点/池余量已满，需先关机或换人");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(hZ), "全 0 余量不可渲染可点击 open");
+    ok(!/data-kind="open" data-pool="pool-private"/.test(run(CZ, 'givePicker("NEWBIE")')), "givePicker 同步隐藏全 0 余量池");
+    const ndZ = drw(CZ, "#/hosts/scm/new/pool-private");
+    has(ndZ, "节点/池余量已满，需先关机或换人", "newDrawer 在平台满时应展示禁用原因");
+    ok(/data-kind="open" data-pool="pool-private"[^>]*disabled/.test(ndZ), "newDrawer 在平台满时应禁用选人按钮");
+    const nd4 = drw(C4, "#/hosts/scm/new/pool-private");
+    has(nd4, "已达配额上限，需先关机或换人", "newDrawer 在配额满时应展示禁用原因");
+    ok(/data-kind="open" data-pool="pool-private"[^>]*disabled/.test(nd4), "newDrawer 在配额满时应禁用选人按钮");
+
+    // 4. 剩余可开卡数按 min(剩余配额卡数, 平台可用卡数) 封顶：前端只消费后端 avail_gpus（即使 specs 被篡改也不重复重算）
+    const SCap = clone(SEmpty);
+    SCap.fleet.ops.pools["pool-private"].specs = [
+      {specificationId: "s1", specificationName: "priv-1GPU", quantityAvailable: 9, specificationAmount: 9, isSchedule: 0, queueNum: 0},
+    ];
+    SCap.fleet.ops.pools["pool-private"].avail_gpus = 1;
+    SCap.fleet.ops.pools["pool-private"].exhausted = false;
+    const CC = ovCtx(SCap, RR, "#/hosts/scm");
+    const hC = page(CC, "#/hosts/scm");
+    clean(hC, "#903 min(配额剩, 平台空)");
+    has(hC, 'data-kind="open" data-pool="pool-private"', "有余量时应可开");
+    has(hC, "还能开 1 卡；端口自动挑", "剩余提示应只消费后端 avail_gpus 并按 min(3, 1)=1 卡封顶");
+    has(tips(hC), "配额剩 3 卡，平台当前空 1 卡");
+    has(run(CC, 'givePicker("NEWBIE")'), "还能开 1 卡 · 端口自动挑");
+
+    // 5. 从未查询过平台余量（pools_t = null, specs = []）：不误拦，按配额剩余展示
+    const SNever = clone(SEmpty);
+    SNever.fleet.ops.pools_t = null;
+    SNever.fleet.ops.pools["pool-private"].avail_gpus = null;
+    SNever.fleet.ops.pools["pool-private"].exhausted = false;
+    const CN = ovCtx(SNever, RR, "#/hosts/scm");
+    const hN = page(CN, "#/hosts/scm");
+    has(hN, 'data-kind="open" data-pool="pool-private"', "未查过平台余量时不应误拦 + 开新的");
+    has(hN, "还能开 3 卡；端口自动挑");
   });
 };
