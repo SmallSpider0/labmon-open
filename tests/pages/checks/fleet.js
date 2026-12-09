@@ -58,6 +58,25 @@ module.exports = function register(ctx) {
     has(pd, 'data-dkown="weights"', "公共抽屉应为 weights 提供归属调整下拉框");
     has(pd, '<option value="">默认（公共）</option>', "默认公共目录缺省选项应标明默认（公共）");
     has(pd, '<option value="weights">单独列出（weights/）</option>', "默认公共目录应提供单独拆出选项");
+    // 回归 #912 预审 F1：前端不硬编码 DEFAULT_PUBLIC_DIRS，严格消费后端 K.public_dirs
+    const S1 = JSON.parse(JSON.stringify(OV));
+    S1.disk.public_dirs = ["custom_pub"];
+    S1.disk.owners.find(o => o.public).dirs = ["custom_pub", "weights", "."];
+    S1.disk.owners_set = {weights: "LEGACY_GROUP"};
+    const C1 = ovCtx(S1, RR);
+    const pd1 = drw(C1, "#/people/%E5%85%AC%E5%85%B1");
+    clean(pd1, "#912 公共抽屉自定义 public_dirs 与覆盖态");
+    has(pd1, 'data-dkown="custom_pub" aria-label="custom_pub/ 归给谁"><option value="">默认（公共）</option><option value="custom_pub">单独列出（custom_pub/）</option>', "仅后端 K.public_dirs 中的目录显示默认（公共）与单独列出");
+    has(pd1, 'data-dkown="weights" aria-label="weights/ 归给谁"><option value="">按名字（缺省）</option>', "不在 K.public_dirs 中的 weights 不得被前端硬编码误判为默认公共目录");
+    // 回归 #912 预审 F3：抽屉右上角目录副文案统一复用 diskDirName，遇到根目录 "." 显示「根目录文件」而非 "./"
+    has(pd1, "根目录文件", "抽屉目录副文案应将 . 渲染为根目录文件");
+    ok(!pd1.includes("./"), "抽屉目录副文案不应裸露 ./");
+    // 回归 #912 预审 F2：默认公共目录被覆写为非名单自定义名时，保留已选项且不丢单独列出选项
+    const S2 = JSON.parse(JSON.stringify(OV));
+    S2.disk.owners_set = {weights: "LEGACY_GROUP"};
+    const C2 = ovCtx(S2, RR);
+    const pd2 = drw(C2, "#/people/%E5%85%AC%E5%85%B1");
+    has(pd2, '<option value="weights">单独列出（weights/）</option><option value="LEGACY_GROUP" selected>LEGACY_GROUP</option>', "默认公共目录被覆写为非名单名时应同时保留单独列出与已选覆盖项");
     // 自定义 worker_home 目录名与 XSS 防护验证
     const SX = JSON.parse(JSON.stringify(OV));
     SX.disk.public_dirs = ["datasets", "envs", "labmon", "weights", BAD];

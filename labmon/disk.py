@@ -69,6 +69,19 @@ def _worker_home_top_dir(worker_home: str | None, root: str | None) -> str | Non
     return rel
 
 
+def _is_split_public(top: str, owner: str | None, pub_cf: set[str], known_names: set[str] | None = None) -> bool:
+    """判断 owners.json 中的 top -> owner 是否为「将默认公共目录单独拆出为非人独立目录」：
+    top 命中默认公共目录（不区分大小写）、owner 与 top 完全一致且未精确命中已登记人员名。"""
+    if not isinstance(top, str) or not isinstance(owner, str):
+        return False
+    t_clean, o_clean = top.strip(), owner.strip()
+    if not t_clean or not o_clean or o_clean != t_clean:
+        return False
+    if t_clean.casefold() not in pub_cf:
+        return False
+    return o_clean not in (known_names or ())
+
+
 def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None) -> tuple[str, ...]:
     """共享盘默认归入「公共」的一级目录名集合（唯一实现）：
     包含 PUBLIC_RES_DIRS（envs/datasets/weights）、DEFAULT_WORKER_HOME_DIR（labmon），
@@ -89,14 +102,18 @@ def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None
         cfg_hosts = list(all_hosts())
     except Exception:
         cfg_hosts = []
-    scan_hosts = [*(hosts or []), *cfg_hosts]
-    for h in scan_hosts:
+    cfg_by_id = {str(h.get("id")): h for h in cfg_hosts if isinstance(h, dict) and h.get("id") is not None}
+
+    # 第一趟：合并配置态与快照态筛出共享盘主机，汇齐共享盘根与候选 worker_home（消除独立机快照串台与遍历顺序依赖）
+    wh_items: list[tuple[str, list[str]]] = []
+    for h in [*(hosts or []), *cfg_hosts]:
         if not isinstance(h, dict):
             continue
         is_entry = "status" in h
-        if not _is_shared_host(h if is_entry else None, None if is_entry else h):
+        hcfg = cfg_by_id.get(str(h.get("id"))) if is_entry and h.get("id") is not None else (None if is_entry else h)
+        if not _is_shared_host(h if is_entry else None, hcfg):
             continue
-        sh = h.get("shared")
+        sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
         h_roots: list[str] = []
         if isinstance(sh, (list, tuple)):
             h_roots = [str(s).strip().rstrip("/") for s in sh if isinstance(s, str) and s.strip()]
@@ -108,9 +125,13 @@ def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None
                     roots.append(r)
         wh = h.get("worker_home")
         if wh:
-            match_roots = [fixed_root] if fixed_root else (h_roots or roots)
-            for r in match_roots:
-                _add(_worker_home_top_dir(wh, r))
+            wh_items.append((wh, h_roots))
+
+    # 第二趟：基于已汇齐的共享盘根提取直接位于根下一级的 worker_home 目录名
+    for wh, h_roots in wh_items:
+        match_roots = [fixed_root] if fixed_root else (h_roots or roots)
+        for r in match_roots:
+            _add(_worker_home_top_dir(wh, r))
 
     try:
         from .config import pools
@@ -231,6 +252,18 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
             seen.add(s)
             cands.append(s)
 
+    cur_snap = snapshot() if snap is None else snap
+    dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
+    pub_raw = dk.get("public_dirs") if isinstance(dk, dict) and isinstance(dk.get("public_dirs"), (list, tuple)) else None
+    pub_cf = {str(d).casefold() for d in (pub_raw or default_public_dirs(dk.get("root") if isinstance(dk, dict) else None))}
+    if isinstance(dk, dict) and isinstance(dk.get("names"), (list, tuple)):
+        known_names = {n.strip() for n in dk["names"] if isinstance(n, str) and n.strip()}
+    else:
+        try:
+            known_names = set(_names(F.conf()))
+        except Exception:
+            known_names = set()
+
     try:
         owners_map = settings().get("owners") or {}
     except Exception:
@@ -243,28 +276,29 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
         os_val = own.strip()
         if ts:
             explicit_owners[ts] = os_val
+            if _is_split_public(ts, os_val, pub_cf, known_names):
+                continue
             if os_val != PUBLIC and os_val.lower() in want_owners:
                 _add(ts)
 
-    cur_snap = snapshot() if snap is None else snap
-    dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
-    pub_raw = dk.get("public_dirs") if isinstance(dk, dict) and isinstance(dk.get("public_dirs"), (list, tuple)) else None
-    pub_low = {str(d).lower() for d in (pub_raw or default_public_dirs(dk.get("root") if isinstance(dk, dict) else None))}
     for entry in (dk.get("owners") or []) if isinstance(dk, dict) else []:
         if not isinstance(entry, dict) or entry.get("public"):
             continue
         ename = entry.get("name")
         if isinstance(ename, str) and ename.strip().lower() in want_owners:
+            is_non_person = entry.get("person") is False
             for d in entry.get("dirs") or []:
                 ds = _valid_seg(d)
                 if not ds:
                     continue
-                # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
                 cur_own = explicit_owners.get(ds)
+                if _is_split_public(ds, cur_own, pub_cf, known_names):
+                    continue
+                # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
                 if cur_own is not None and (cur_own == PUBLIC or cur_own.lower() not in want_owners):
                     continue
-                # 默认公共目录未被 owners.json 显式归给本人时，防御旧快照残留条目干扰成员目录解析
-                if cur_own is None and ds.lower() in pub_low:
+                # 默认公共目录未被 owners.json 显式归给本人（或条目本身是非人拆出目录）时，绝不作为成员目录
+                if ds.casefold() in pub_cf and (cur_own is None or is_non_person):
                     continue
                 _add(ds)
 
@@ -904,9 +938,21 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
     want_cf = {x for x in (p_cf, u_cf) if x}
 
     allow_user = False
+    known_names = {n.strip() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
     explicit_owners: dict[str, str] = {}
+    for src in (dk.get("owners_set"), None):
+        if src is None:
+            try:
+                src = settings().get("owners")
+            except Exception:
+                src = None
+        if isinstance(src, dict):
+            for top, own in src.items():
+                if isinstance(top, str) and isinstance(own, str) and own.strip():
+                    explicit_owners[top.strip()] = own.strip()
+
     if u_cf and u_cf != p_cf:
-        snap_names_cf = {n.strip().casefold() for n in (dk.get("names") or []) if isinstance(n, str) and n.strip()}
+        snap_names_cf = {n.casefold() for n in known_names}
         other_people_cf: set[str] = set()
         try:
             from .users import people_of
@@ -918,16 +964,6 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
             pass
         if u_cf not in snap_names_cf and u_cf not in other_people_cf:
             allow_user = True
-            for src in (dk.get("owners_set"), None):
-                if src is None:
-                    try:
-                        src = settings().get("owners")
-                    except Exception:
-                        src = None
-                if isinstance(src, dict):
-                    for top, own in src.items():
-                        if isinstance(top, str) and isinstance(own, str) and own.strip():
-                            explicit_owners[top.strip()] = own.strip()
 
     pub_raw = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
     pub_cf = {str(x).casefold() for x in (pub_raw or default_public_dirs(dk.get("root")))}
@@ -935,6 +971,8 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
     def _dir_owned_by_other(seg: str) -> bool:
         cur_own = explicit_owners.get(seg)
         if cur_own is not None:
+            if _is_split_public(seg, cur_own, pub_cf, known_names):
+                return True
             return cur_own == PUBLIC or cur_own.casefold() not in want_cf
         return seg.casefold() in pub_cf
 
@@ -943,15 +981,25 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
     for o in dk.get("owners") or []:
         if not isinstance(o, dict) or o.get("public") or not isinstance(o.get("name"), str):
             continue
-        oname_cf = o["name"].casefold()
+        oname = o["name"].strip()
+        oname_cf = oname.casefold()
+        dirs = [seg.strip() for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
+        # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
+        if o.get("person") is False:
+            chk_segs = dirs or ([oname] if oname else [])
+            if any(_is_split_public(seg, explicit_owners.get(seg), pub_cf, known_names) for seg in chk_segs):
+                continue
+            if any(seg.casefold() in pub_cf and explicit_owners.get(seg) is None for seg in chk_segs):
+                continue
         if p_cf and oname_cf == p_cf:
+            if o.get("person") is False and oname not in known_names:
+                continue
             by_person.append(o)
         elif allow_user and oname_cf == u_cf and not o.get("person"):
-            dirs = [seg for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
             if dirs:
-                if any(_dir_owned_by_other(seg.strip()) for seg in dirs):
+                if any(_dir_owned_by_other(seg) for seg in dirs):
                     continue
-            elif _dir_owned_by_other(o["name"].strip()):
+            elif _dir_owned_by_other(oname):
                 continue
             by_user.append(o)
 

@@ -79,7 +79,6 @@ async function loadDiskDetail() {
   }
   if (changed && diskDetailVisible()) render(false);
 }
-const DEFAULT_PUBLIC_DIRS = ["envs", "datasets", "weights", "labmon"];
 const DKC = n => n === "公共" ? "var(--pub)" : D.disk?.colors?.[n] || "var(--muted)";
 const diskDirName = d => d === "." ? "根目录文件" : d + "/";
 const diskPubDirsText = (dirs, max = 4) => {
@@ -283,7 +282,7 @@ function diskBar(K) {
 function diskBarSelf(K, me) {
   const T = K.df.total, myB = me?.b || 0, other = Math.max(0, K.df.used - myB);
   const segs = [];
-  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(d => d + "/").join("、")}）`, me.name));
+  if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(diskDirName).join("、")}）`, me.name));
   if (other > 0) segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − 本人已统计目录）`, "其他已用", "hatch"));
   const legend = [...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
     ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
@@ -613,7 +612,7 @@ function personDiskLine(n) {
   const o = diskOf(n);
   if (!o || (o.t0 == null && !(o.pending > 0))) return "";
   const total = o.t0 == null ? "待扫描" : `${GB(o.b)} GiB`;
-  const title = `共享盘：${o.dirs.map(d => d + "/").join("、")}${o.pending ? `\n还有 ${o.pending} 个目录没扫` : ""}`;
+  const title = `共享盘：${(o.dirs || []).map(diskDirName).join("、")}${o.pending ? `\n还有 ${o.pending} 个目录没扫` : ""}`;
   const alert = o.over ? '<span style="color:var(--bad)">超线</span>' : heatTag(diskHeat(o, burstOf(n)));
   return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}共享盘 ${total}</div>`;
 }
@@ -626,7 +625,7 @@ function diskOwner(n, manage = true) {
       <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : o?.limit ? `<div class="sm mut">提醒线 ${o.limit} GiB</div>` : "";
   if (!o) return `<div class="empty">共享盘上没有归到 ${esc(n)} 的目录。</div>${lim}`;
   const names = [...new Set([...(K.names || []), "公共"])];
-  const pubSet = new Set((Array.isArray(K.public_dirs) && K.public_dirs.length ? K.public_dirs : DEFAULT_PUBLIC_DIRS).map(x => String(x).toLowerCase()));
+  const pubSet = new Set((Array.isArray(K.public_dirs) ? K.public_dirs : []).map(x => String(x).toLowerCase()));
   const isDefPub = d => pubSet.has(String(d).toLowerCase());
   const own = d => {
     if (!edit) return "";
@@ -635,7 +634,8 @@ function diskOwner(n, manage = true) {
     const opts = [`<option value="">${defLbl}</option>`];
     if (isDefPub(d) && !names.includes(d)) {
       opts.push(`<option value="${esc(d)}"${cur === d ? " selected" : ""}>单独列出（${esc(d)}/）</option>`);
-    } else if (cur && !names.includes(cur)) {
+    }
+    if (cur && !names.includes(cur) && !(isDefPub(d) && cur === d)) {
       opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
     }
     for (const m of names) {

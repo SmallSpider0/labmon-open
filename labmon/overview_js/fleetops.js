@@ -615,7 +615,7 @@ function personSections(n, p, u) {
     + (borrowed.length ? `<div class="slcs">${borrowed.join("")}</div>` : "")
     + (!rows.length && !borrowed.length ? '<div class="empty">现在没有服务器。</div>' : ""), give);
   s += dSec("近 30 天", perHist(pd), `${helpTip("usage_scopes")}<span class="sm mut">含 SCM 机、自用机与公共固定机，不含个人机与 Colab</span>`);
-  if (diskOf(n) || p) s += dSec("共享盘", diskOwner(n, true), diskOf(n) ? `<span class="sm mut">${esc(diskOf(n).dirs.map(d => d + "/").join("、"))}</span>` : "", "pdisk");
+  if (diskOf(n) || p) s += dSec("共享盘", diskOwner(n, true), diskOf(n) ? `<span class="sm mut">${esc((diskOf(n).dirs || []).map(diskDirName).join("、"))}</span>` : "", "pdisk");
   s += dSec("事件", recSlice({who: n}, 15, `还没有和 ${n} 有关的记录。`),
     u ? `<a class="btn mini-btn" href="${esc(logHref({cat: "notify", to: u.name}))}">推送记录 →</a>` : "");
   if (p) s += dSec("设置", kvHtml([

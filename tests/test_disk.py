@@ -240,6 +240,75 @@ class DiskPublicDirsTest(unittest.TestCase):
             pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pm["gpu"])
         self.assertEqual(pref, "/r/alice_space")
 
+    def test_split_public_dir_cannot_be_claimed_by_person_or_user(self):
+        """回归 #912 预审 B1：管理员将默认公共目录单独拆出（owners.json: {d: d}）时，撞名成员与同名普通账号均不得认领该目录。"""
+        save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}, "ENVS": {}})
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n',
+            encoding="utf-8",
+        )
+        t0 = 1_800_000_000
+        ix = {
+            "root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+            "units": {
+                "/r/envs/pt": _unit(20, t0),
+                "/r/envs_personal/code": _unit(12, t0),
+                "/r/weights/m1": _unit(40, t0),
+                "/r/weights_home/code": _unit(6, t0),
+            },
+        }
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+        cfg = {"servers": [], "disk": {}}
+
+        # 管理员拆出 envs 与 weights（owner == dir），同时把 envs_personal 归给 ENVS、weights_home 归给普通账号 weights
+        DK.set_owner("envs", "envs")
+        DK.set_owner("envs_personal", "ENVS")
+        DK.set_owner("weights", "weights")
+        DK.set_owner("weights_home", "weights")
+        v, _ = DK.update(hosts, t0, cfg)
+        snap = {"disk": v}
+
+        # 1. 撞名成员 ENVS：person_disk_dir 不得返回拆出的 envs；person_storage 不得合并非人条目 envs
+        self.assertEqual(DK.person_disk_dir("charlie", "ENVS", snap=snap), "envs_personal")
+        ps_envs = DK.person_storage("ENVS", snap, user="charlie")
+        self.assertEqual([o["name"] for o in ps_envs["owners"]], ["ENVS"])
+        self.assertEqual(ps_envs["owners"][0]["dirs"], ["envs_personal"])
+
+        # 无个人目录时回退 charlie，绝不认领拆出的 envs
+        DK.set_owner("envs_personal", None)
+        v_no_p = DK.view(hosts, t0 + 5, cfg)
+        self.assertEqual(DK.person_disk_dir("charlie", "ENVS", snap={"disk": v_no_p}), "charlie")
+        self.assertEqual(DK.person_storage("ENVS", {"disk": v_no_p}, user="charlie")["owners"], [])
+
+        # 2. 同名普通账号 user="weights"（不在 names）：不得认领拆出的 weights，只认显式归自己的 weights_home
+        self.assertEqual(DK.person_disk_dir("weights", None, snap=snap), "weights_home")
+        DK.set_owner("weights_home", None)
+        v_no_wh = DK.view(hosts, t0 + 10, cfg)
+        self.assertEqual(DK.person_storage(None, {"disk": v_no_wh}, user="weights")["owners"], [])
+
+        # 3. 管理员显式把 envs 归给成员 ENVS（owners["envs"] = "ENVS"）时，最高优先级覆盖正常生效
+        DK.set_owner("envs", "ENVS")
+        v_asg = DK.view(hosts, t0 + 15, cfg)
+        self.assertEqual(DK.person_disk_dir("charlie", "ENVS", snap={"disk": v_asg}), "envs")
+        ps_asg = DK.person_storage("ENVS", {"disk": v_asg}, user="charlie")
+        self.assertEqual(ps_asg["owners"][0]["dirs"], ["envs"])
+
+    def test_default_public_dirs_entry_standalone_and_order_independence(self):
+        """回归 #912 预审 B2：独立主机快照条目合并配置态不串台，且 root=None 不依赖遍历顺序。"""
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n\n'
+            '[[hosts]]\nid = "loc1"\nssh = "u@192.0.2.12"\nstandalone = true\ndata_root = "/r/local_only"\nworker_home = "/r/loc_wk"\n',
+            encoding="utf-8",
+        )
+        # 1. 传入缺 caps 的独立主机快照条目，必须合并 hosts.toml 配置态判定为独立机，绝不串入 loc_wk
+        pubs_fixed = DK.default_public_dirs("/r", [{"id": "loc1", "status": {}, "worker_home": "/r/loc_wk"}])
+        self.assertNotIn("loc_wk", pubs_fixed)
+        # 2. root=None 且参数 hosts 在前（无 shared 字段）、hosts.toml 在后（含 shared=["/r"]），不因遍历顺序漏提 wk_from_arg
+        pubs_none = DK.default_public_dirs(None, [{"id": "hx", "worker_home": "/r/wk_from_arg"}])
+        self.assertIn("wk_from_arg", pubs_none)
+        self.assertNotIn("loc_wk", pubs_none)
+
 
 if __name__ == "__main__":
     unittest.main()
