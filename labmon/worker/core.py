@@ -315,7 +315,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return None
 
     def _arm_kill(self, j, requeue, actor, now, kind):
-        """登记终止/清理宽限状态，供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889）。"""
+        """登记终止/清理宽限状态（全仓唯一构造入口，stop_job/void_job/begin_kill 共用），供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889）。"""
         pid = j.get("pid")
         j["killing"] = {
             "kind": kind,
@@ -450,15 +450,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         return handled
 
     def begin_kill(self, j, requeue, actor, now, *, kind="kill"):
-        """向一个在跑的任务进程组/树发 SIGTERM，记下终止状态（poll_kills 宽限 KILL_GRACE_S 后升级 SIGKILL，finish 按 kind 收尾）。
+        """向一个在跑的任务进程组/树发 SIGTERM，经唯一 _arm_kill 记下终止状态（poll_kills 宽限 KILL_GRACE_S 后升级 SIGKILL，finish 按 kind 收尾）。
         kind：kill（受控人工终止/隔离旧格）、stop（pause --now 停任务）、void（独占作废）、orphan（外层退出后残留孤儿 rank 清理，不改 stopping 与任务成败，#889）。
         发不出去时清掉 killing、记日志，返回 False。"""
-        j["killing"] = {
-            "kind": kind,
-            "requeue": requeue, "by": actor,
-            "t_term": now, "t_kill": None,
-            "pid": j["pid"], "pstart": _C.pstart(j["pid"]),
-        }
+        self._arm_kill(j, requeue, actor, now, kind)
         if kind != "orphan":
             j["stopping"] = True
         try:
@@ -990,38 +985,28 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.par_hi[k] = (n, now)
 
     def _ext_busy_uuids(self, gp=None):
-        """此刻被外部进程/外部显存/外部不可停保活/卡住保活占用的 GPU UUID 集合（idle_gpu_cards 与 snapshot 共用，#889）。"""
+        """此刻被外部进程/外部显存/外部不可停保活/卡住保活/旧队列占用的 GPU UUID 集合（整包委托唯一 pure.ext_busy_cards，#889）。"""
         other = self.other or {}
-        busy = {u for u, v in (other.get("ka") or {}).items() if v}
-        unacct = other.get("unacct") or {}
-        for u, mb in (other.get("vram") or {}).items():
-            uv = unacct.get(u)
-            non_busy_unacct = 0.0 if (isinstance(uv, dict) and uv.get("busy")) else float((uv.get("deduct") if isinstance(uv, dict) else 0.0) or 0.0)
-            if max(0.0, float(mb or 0.0) - non_busy_unacct) > 1e-6:
-                busy.add(u)
+        ovram, oka, unacct = other.get("vram") or {}, other.get("ka") or {}, other.get("unacct") or {}
+        cards = []
+        for u in set(ovram) | set(oka):
+            uv = unacct.get(u) if isinstance(unacct.get(u), dict) else {}
+            cards.append({"uuid": u, "other": ovram.get(u, 0.0), "ka": bool(oka.get(u)),
+                          "unacct_mb": uv.get("deduct") or 0.0, "unacct_busy": bool(uv.get("busy"))})
         ka_st = self.ka_stuck()
         u2i = {g["uuid"]: int(g["i"]) for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
-        for src in (self.gp or (), gp or ()):
-            for g in src:
-                if not isinstance(g, dict):
-                    continue
-                uu = g.get("uuid")
-                if not uu:
-                    continue
-                ow = g.get("owner")
-                if ow == "other" or g.get("ka") or (ow == "keepalive" and _K.ka_card_stuck(ka_st, u2i.get(uu))):
-                    busy.add(uu)
-        return busy
+        gp_all = list(self.gp or ()) + list(gp or ())
+        stuck_ka = {g["uuid"] for g in gp_all if isinstance(g, dict) and g.get("uuid") and g.get("owner") == "keepalive" and _K.ka_card_stuck(ka_st, u2i.get(g["uuid"]))}
+        ext_vals = list(self.ext.values()) if isinstance(self.ext, dict) else list(self.ext or ())
+        return _P.ext_busy_cards({"cards": cards, "ext_busy": stuck_ka, "ext": ext_vals, "gp": gp_all})
 
     def idle_gpu_cards(self, allowed=None, *, min_cards=1):
         """当前主机上真正纯空且可放任务的 GPU 物理卡号列表（委托唯一纯函数 worker.pure.idle_gpu_cards，#889）。"""
         unacct = (self.other or {}).get("unacct") or {}
         unacct_busy = {u: v for u, v in unacct.items() if (v.get("busy") if isinstance(v, dict) else bool(v))}
-        ext_vals = list(self.ext.values()) if isinstance(self.ext, dict) else list(self.ext or ())
         S = {
             "cards": self.info.get("gpus") or (),
             "jobs": list(self.running.values()),
-            "ext": ext_vals,
             "holds": self.excl_hold,
             "gholds": self.gang_hold,
             "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
@@ -1108,9 +1093,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         name, oom, sq, requeue, failed, done_ok, pending = j["name"], None, None, False, False, False, None
         now = _C.time.time()
         mins = round(max(0.0, now - j["t0"] - _M.job_sus(j, now)) / 60, 1)
+        ki_raw = j.get("killing")
+        ki = ki_raw if (ki_raw and (ki_raw.get("kind") or "kill") == "kill") else None
         if j.get("kind") == "slot":
-            ki_raw = j.get("killing")
-            ki = ki_raw if (ki_raw and (ki_raw.get("kind") or "kill") == "kill") else None
             requeue = bool(ki.get("requeue")) if ki else bool(j.get("stopping"))     # 人工终止默认不重排；作废/暂停停下的单元由申请方重新申请
             for ext in (".req", ".ok", ".why"):
                 f = os.path.join(_C.SLOTS, j["id"] + ext)
@@ -1128,8 +1113,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             shared = _Q.shared_row(q, att)       # 共享清单的一格（#581）：标记攒着，最后在清单锁内核对行身份再写
             rcf = _Q.rc_path(q["state"], name, att)
             rc = rc if state_ok else None         # 开头已严格读过
-            ki_raw = j.get("killing")
-            ki = ki_raw if (ki_raw and (ki_raw.get("kind") or "kill") == "kill") else None
             marks, notes = [], []
 
             def put(ext, text=""):
@@ -1230,8 +1213,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.after_commit(j, gk, done_ok and committed, mins, notes)
         # 记失败而进程退出码为 0 的（成组的跟着同伴停下、被作废、人工终止）记 null：各处只认 "0" 为跑成功（#180、#340）；被对方挤掉或人工终止的不算 OOM
         # 被隔离的（fenced）照记用量（真用了卡），rc 记 null、requeued 记真（usage_rec）；仅人工终止 ki（不含 orphan 孤儿清理）置 rc=None（#889）
-        manual_ki = (j.get("killing") or {}).get("kind", "kill") == "kill" if j.get("killing") else False
-        rec_rc = None if (manual_ki and not requeue) or (failed and rc == "0") or j.get("fenced") else rc
+        rec_rc = None if (ki and not requeue) or (failed and rc == "0") or j.get("fenced") else rc
         rec = self.usage_rec(j, rec_rc, None if sq else oom, requeue)
         if pending:                               # 结果还没提交：结果消息、成组结果、完成事件、主副本与用量行都等 drain_unsettled 提交后按结果做
             self.unsettled[pending] = {"j": j, "marks": marks, "notes": notes, "gang": gk, "done": done_ok, "mins": mins, "rec": rec}
@@ -2106,11 +2088,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if ok is not None:
             x["allowed"] = [i for i in ok if x["allowed"] is None or i in x["allowed"]]
 
-        def pre_ro():
+        def pre(dry=False):
             if gate:
                 return gate
+            # 磁盘闸门必须在启动 needs 本地依赖拷贝之前拦截，避免空间不足时 stage_bg 继续拷贝写满磁盘
             if (self.disk_gate or {}).get("on"):
                 return self.disk_gate.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务；请运行 labmon disk 查看并清理缓存或旧运行目录"
+            if not dry and r["kind"] == "queue" and r.get("needs"):
+                cp = [m for c in _Q.check_needs(r, self.qenv(r["q"])) for m in c["copy"]]
+                why = (cp or (r["key"], r["name"]) in self.stagers) and self.stage_bg(r, cp)   # 拷完的那一轮 cp 已空，也要收结果
+                if why:
+                    return why
             if self.gate:
                 m = self.info["mem"]
                 return "内存闸门：收不回的内存 %.0f / %.0f GiB 超过 %d%%，暂停放行" % (m["anon"], m["limit"], _C.GATE * 100)
@@ -2120,26 +2108,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         af_why = self._anti_frag_yield(r, x, now_t)
         if af_why:
             S_probe = dict(S, holds=dict(S["holds"]), gholds=dict(S["gholds"]), gfirst=dict(S["gfirst"]))
-            cards_probe, _, _ = _S.place(x, S_probe, now_t, pre_ro)
+            cards_probe, _, _ = _S.place(x, S_probe, now_t, lambda: pre(dry=True))
             if cards_probe is not None:
                 r["code"] = None
                 return af_why, False
 
-        def pre():
-            if gate:
-                return gate
-            # 磁盘闸门必须在启动 needs 本地依赖拷贝之前拦截，避免空间不足时 stage_bg 继续拷贝写满磁盘
-            if (self.disk_gate or {}).get("on"):
-                return self.disk_gate.get("why") or "磁盘闸门：本地盘空间不足，暂停放新任务；请运行 labmon disk 查看并清理缓存或旧运行目录"
-            if r["kind"] == "queue" and r.get("needs"):
-                cp = [m for c in _Q.check_needs(r, self.qenv(r["q"])) for m in c["copy"]]
-                why = (cp or (r["key"], r["name"]) in self.stagers) and self.stage_bg(r, cp)   # 拷完的那一轮 cp 已空，也要收结果
-                if why:
-                    return why
-            if self.gate:
-                m = self.info["mem"]
-                return "内存闸门：收不回的内存 %.0f / %.0f GiB 超过 %d%%，暂停放行" % (m["anon"], m["limit"], _C.GATE * 100)
-            return None
         cards, why, res = _S.place(x, S, now_t, pre)
         r["code"] = S["code"]
         r["flex"] = S.get("flex")

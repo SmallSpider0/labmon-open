@@ -443,23 +443,17 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         if e is not None and e > t:
                             push(e)
                 rem = [i for i in range(len(q["jobs"])) if i not in put[k]]
-                base_slots = max(0, (eff_wpar or par_q) - busy.get(k, 0) - xb)
-                rem_slots = max(0, par_q - busy.get(k, 0) - xb - base_slots)
-                extra_empty = 0
-                if eff_gpar_empty and eff_wpar is not None and rem_slots > 0:
-                    dyn_e = len(_P.idle_gpu_cards(S, eff_allowed, min_cards=2))
-                    if dyn_e > 0:
-                        extra_empty = min(rem_slots, dyn_e)
-                win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, base_slots + extra_empty, dset)   # 窗口（同 next_jobs，#870）
+                # CFS 限流空卡豁免生效时保留完整并行候选窗口（与真实 next_jobs 同口径），避免被排在前面的纯 CPU 行按空卡数截断漏掉后续可借纯空卡的 GPU 行；
+                # 逐行能否放行（含过滤 CPU/hold 行、动态扣减空卡与守住 wpar_lim/par）统一由 _dyn_wpar_allowed 仲裁（#889）
+                win_par = par_q if (eff_gpar_empty and eff_wpar is not None) else (eff_wpar or par_q)
+                win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, win_par - busy.get(k, 0) - xb, dset)   # 窗口（同 next_jobs，#870）
                 if first_dead is not None and k not in dead_blocked:
                     dead_blocked[k] = dict(q["jobs"][first_dead], project=q["project"])
                 if win:
                     blocked.pop(k, None)
                 base_rs = base_rs_map[k]
-                for w_pos, i in enumerate(win):
+                for i in win:
                     r_job = q["jobs"][i]
-                    if extra_empty and w_pos >= base_slots and (r_job.get("hold") or (r_job.get("ngpu") or 0) <= 0):
-                        continue                  # 纯 CPU / 占位任务不借空卡限流豁免提前进窗口
                     rs = row_since[k].get(i)
                     if rs is None:
                         if base_rs is not None:
@@ -1612,13 +1606,7 @@ class ForecastMixin:
                 and _P.cfs_exempt_lane(th_info, q["project"], run_by_lane[q["key"]])
             )
         gpar_empty_cards = frozenset(self.idle_gpu_cards(min_cards=2)) if gpar_empty_lanes else frozenset()
-        if gpar_empty_lanes:
-            ext_vals = self.ext.values() if isinstance(self.ext, dict) else (self.ext or ())
-            gpar_ext_busy = frozenset(self._ext_busy_uuids()) | frozenset(
-                u for ex in ext_vals if isinstance(ex, dict) and not _C.is_hold(ex.get("name")) for u in (ex.get("gpus") or ())
-            )
-        else:
-            gpar_ext_busy = frozenset()
+        gpar_ext_busy = frozenset(self._ext_busy_uuids()) if gpar_empty_lanes else frozenset()
         spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推

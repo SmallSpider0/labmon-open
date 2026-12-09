@@ -1502,6 +1502,148 @@ class PreReviewSweepRegressionTest(UnitBase):
         self.assertIsNone(j_q["excl"], "队列 adopt 升级接管旧版 excl=None 双卡任务必须保留 excl=None")
         self.assertTrue(j_q["share_gpu"])
 
+    def test_cfs_throttle_mixed_cpu_gpu_window_does_not_truncate_eligible_gpu_row(self):
+        """PR #900 R5 P2（4850451763）：2 卡 par=4 且 GPU 0 在跑、后续 [cpu1, cpu2, gpu1, gpu2] 混排时，
+        CFS 空卡豁免保留完整并行候选窗口，真实放行与推演一致立即放 gpu1 上 GPU 1，且 cpu1/cpu2/gpu2 均不误放、不超 par。"""
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        now = self.hosts.now()
+        q = dict(self.hosts.queues({"mix": [
+            "# labmon: par=4",
+            "j0|x   # vram=10 est_min=30",
+            "cpu1|x   # gpus=0 ram=1 cpus=1 est_min=5",
+            "cpu2|x   # gpus=0 ram=1 cpus=1 est_min=5",
+            "gpu1|x   # gpus=1 vram=10 est_min=20",
+            "gpu2|x   # gpus=1 vram=10 est_min=20",
+        ]}, "pa")[0], par=4)
+        os.makedirs(q["state"], exist_ok=True)
+        self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q)])
+        k_j0 = self.m.run_key(q, "j0")
+        self.w.running = {
+            k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 81},
+        }
+        self.w.gp = []
+        self.w.other["vram"] = {}
+        self.w.plan_key = None
+        th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
+                    "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
+        with mock.patch.object(self.w, "throttle", lambda t: th_other), \
+                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+            # 1) 真实 next_jobs + par_gate：返回 [cpu1, cpu2, gpu1]（3 格），仅 gpu1 获纯空 GPU 1 放行，cpu1/cpu2 仍被限流拦截
+            next_rows = self.m.next_jobs(q, {"j0"})
+            self.assertEqual([j["name"] for j in next_rows], ["cpu1", "cpu2", "gpu1"])
+            for jr in next_rows[:2]:
+                self.assertIsNone(self.w.par_gate(self.m.queue_req(q, jr), now)[0])
+            self.assertEqual(self.w.par_gate(self.m.queue_req(q, next_rows[2]), now), ([1], None))
+
+            # 2) 推演必须与真实放行完全同构：gpu1 立即排上 GPU 1；cpu1/cpu2/gpu2 均不早于恢复窗 GPAR_TRANSIENT_S
+            self.w.forecast([q], [], {}, now, self.m.POLICY)
+            by_name = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+            self.assertEqual(by_name["gpu1"]["gpus"], [1])
+            self.assertLessEqual(by_name["gpu1"]["t0"], now + 1, f"混排在 CPU 行之后的 gpu1 必须立即上纯空 GPU 1：{by_name}")
+            for blocked_nm in ("cpu1", "cpu2", "gpu2"):
+                self.assertGreaterEqual(by_name[blocked_nm]["t0"], now + self.m.GPAR_TRANSIENT_S - 1,
+                                        f"{blocked_nm} 限流期不可提前误放：{by_name[blocked_nm]}")
+
+            # 3) 多空卡且 par=2 上限：4 卡机 3 张空卡但 par=2 仅剩 1 格，绝不可超 par 放两张卡
+            self._set_cards([(40960, 40960)] * 4)
+            q2 = dict(self.hosts.queues({"mix_par2": [
+                "# labmon: par=2",
+                "a0|x   # vram=10 est_min=30",
+                "a1|x   # gpus=1 vram=10 est_min=20",
+                "a2|x   # gpus=1 vram=10 est_min=20",
+            ]}, "pa")[0], par=2)
+            os.makedirs(q2["state"], exist_ok=True)
+            self.w.qlists[q2["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q2)])
+            k_a0 = self.m.run_key(q2, "a0")
+            self.w.running = {
+                k_a0: {"key": k_a0, "kind": "queue", "q": q2, "project": "pa", "name": "a0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 82},
+            }
+            self.w.plan_key = None
+            self.w.forecast([q2], [], {}, now, self.m.POLICY)
+            by_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}
+            self.assertLessEqual(by_a["a1"]["t0"], now + 1)
+            self.assertGreaterEqual(by_a["a2"]["t0"], now + 20 * 60 - 60, f"par=2 上限不可突破：{by_a}")
+
+    def test_unified_arm_kill_contract_across_begin_stop_void_and_orphan(self):
+        """PR #900 R5 P1（4850451684）：begin_kill（kill/orphan）、stop_job（stop）与 void_job（void）全部经唯一 _arm_kill 登记一致契约。"""
+        now = self.hosts.now()
+        expected_keys = {"kind", "requeue", "by", "t_term", "t_kill", "pid", "pstart"}
+        j_kill = {"key": "k1", "kind": "queue", "project": "pa", "name": "j_kill", "pid": 9101, "stop": "term"}
+        j_orph = {"key": "k2", "kind": "queue", "project": "pa", "name": "j_orph", "pid": 9102, "stop": "term"}
+        j_stop = {"key": "k3", "kind": "queue", "project": "pa", "name": "j_stop", "pid": 9103, "stop": "term"}
+        j_void = {"key": "k4", "kind": "queue", "project": "pa", "name": "j_void", "pid": 9104, "stop": "boundary"}
+        with mock.patch.object(self.w, "_arm_kill", wraps=self.w._arm_kill) as arm_spy, \
+                mock.patch.object(self.w, "send_signal", lambda j, sig: None), \
+                mock.patch.object(self.w, "send_stop", lambda j, mode: True), \
+                mock.patch.object(self.m, "pstart", lambda p: p * 10):
+            self.assertTrue(self.w.begin_kill(j_kill, False, "alice", now, kind="kill"))
+            self.assertTrue(self.w.begin_kill(j_orph, False, "worker", now, kind="orphan"))
+            self.w.stop_job(j_stop)
+            self.w.void_job(j_void, "同卡出现外部进程")
+            self.assertEqual(arm_spy.call_count, 4, "全部 4 条终止/清理路径必须统一经唯一 _arm_kill 登记 j['killing']")
+        for j, exp_kind, exp_req, exp_stop in (
+            (j_kill, "kill", False, True),
+            (j_orph, "orphan", False, False),
+            (j_stop, "stop", True, True),
+            (j_void, "void", True, True),
+        ):
+            ki = j.get("killing")
+            self.assertIsInstance(ki, dict)
+            self.assertEqual(set(ki.keys()), expected_keys)
+            self.assertEqual((ki["kind"], ki["requeue"], ki["pid"], ki["pstart"], ki["t_kill"]),
+                             (exp_kind, exp_req, j["pid"], j["pid"] * 10, None))
+            self.assertEqual(bool(j.get("stopping")), exp_stop)
+
+    def test_keepalive_non_busy_unacct_noise_does_not_block_real_other_vram_still_blocks(self):
+        """PR #900 R5 唯一实现专项终审（#142）：600 MB busy=False 非活跃未归因底噪绝不阻断拉起保活，真实外部显存 >= 512 MB 或 busy=True 仍阻断。"""
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        ka_dir = Path(self.m.HOME) / "ka_reg_noise"
+        ka_dir.mkdir(parents=True, exist_ok=True)
+        self.w.ka_reg = str(ka_dir)
+        self.w.running = {}
+        self.w.gp = []
+        self.w.ka_idle_by = {}
+        self.w.ka_why_by = {}
+        self.w.ka_mine = None
+        started_calls = []
+
+        def fake_ka(act, gpus=None):
+            if act == "running":
+                return subprocess.CompletedProcess([], 1, "", "")
+            if act == "start":
+                started_calls.append(gpus)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with mock.patch.object(self.w, "ka", fake_ka), \
+                mock.patch.object(self.w, "ka_others", lambda: []), \
+                mock.patch.object(self.w, "ka_mark", lambda gpus: None), \
+                mock.patch.object(self.m, "gpu_procs", lambda with_ok=False: ([], True) if with_ok else []):
+            # 1) GPU 0 仅有 600 MB busy=False 未归因底噪，GPU 1 有 600 MB 真实外部显存（无 unacct 扣除）
+            self.w.other["vram"] = {"GPU-r0": 600.0, "GPU-r1": 600.0}
+            self.w.other["unacct"] = {"GPU-r0": {"mb": 600.0, "deduct": 600.0, "busy": False, "why": ""}}
+            self.assertEqual(self.w._ext_busy_uuids(), {"GPU-r1"})
+            step_s = self.m.KA_CHECK_S + 5.0
+            self.w.ka_t = 0.0
+            self.w.keepalive([])
+            self.hosts.advance(step_s)
+            self.w.keepalive([])
+            self.assertEqual(started_calls, [[0]], f"600 MB 非活跃底噪应放行 GPU 0 保活，真实外部显存应阻断 GPU 1：{started_calls}")
+            self.assertIn("外部显存", self.w.ka_why_by.get(1) or "")
+
+            # 2) GPU 0 升级为 busy=True（活跃外部占卡）：必须阻断保活
+            started_calls.clear()
+            self.w.ka_idle_by = {}
+            self.w.ka_why_by = {}
+            self.w.other["vram"] = {"GPU-r0": 1800.0}
+            self.w.other["unacct"] = {"GPU-r0": {"mb": 1800.0, "deduct": 1800.0, "busy": True, "why": "外部占卡"}}
+            self.hosts.advance(step_s)
+            self.w.keepalive([])
+            self.hosts.advance(step_s)
+            self.w.keepalive([])
+            self.assertEqual(started_calls, [[1]], f"busy=True 活跃外部占卡必须阻断 GPU 0 保活：{started_calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

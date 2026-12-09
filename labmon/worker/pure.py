@@ -803,14 +803,19 @@ def cfs_exempt_lane(th, project, running_names):
     )
 
 
+def ext_other_vram_mb(other_mb, unacct_mb=0.0, unacct_busy=False):
+    """扣除未归因非活跃底噪（busy=False 的 unacct_mb）后的有效外部显存占用（MB；pure.ext_busy_cards、core._ext_busy_uuids 与 keepalive 唯一实现，#889）。"""
+    non_busy = 0.0 if unacct_busy else float(unacct_mb or 0.0)
+    return max(0.0, float(other_mb or 0.0) - non_busy)
+
+
 def ext_busy_cards(S):
-    """快照 S 中此刻被外部进程/外部显存/外部不可停保活/旧队列占用的 GPU UUID 集合（pure.idle_gpu_cards 与 forecast.sim_snapshot 唯一实现，#889）。"""
+    """快照 S 中此刻被外部进程/外部显存/外部不可停保活/旧队列占用的 GPU UUID 集合（pure.idle_gpu_cards、core._ext_busy_uuids 与 forecast.sim_snapshot 唯一实现，#889）。"""
     busy = set(S.get("ext_busy") or ())
     for c in S.get("cards") or ():
         if not isinstance(c, dict) or not c.get("uuid"):
             continue
-        non_busy_unacct = 0.0 if c.get("unacct_busy") else float(c.get("unacct_mb") or 0.0)
-        if max(0.0, float(c.get("other") or 0.0) - non_busy_unacct) > 1e-6 or c.get("ka"):
+        if ext_other_vram_mb(c.get("other"), c.get("unacct_mb"), c.get("unacct_busy")) > 1e-6 or c.get("ka"):
             busy.add(c["uuid"])
     for ex in S.get("ext") or ():
         if isinstance(ex, dict) and not (ex["hold"] if "hold" in ex else is_hold(ex.get("name"))):

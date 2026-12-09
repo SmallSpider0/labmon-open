@@ -564,34 +564,31 @@ def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
     w_sid = wp.get("sid") if wp.get("sid") is not None else (os.getsid(0) if hasattr(os, "getsid") else None)
     skip_pg = {int(g) for g in (skip_pgids or ()) if isinstance(g, int) and g > 1}
     skip_pids = {wpid} | {p for p, info in pmap.items() if info.get("pgid") in skip_pg}
-    # 属于目标独立 pgid/sid 的成员（含被内核 reparent 到 wpid/subreaper 的残留孤儿）绝不被 worker_excl 吞掉
-    target_own = {pid}
-    if pid != w_pgid and pid not in skip_pg:
+    # 一次遍历收集目标独立 pgid/sid 成员（含被内核 reparent 到 wpid/subreaper 的残留孤儿），绝不被 worker_excl 吞掉
+    pg_members, sid_members = [], []
+    want_pg = pid != w_pgid and pid not in skip_pg
+    want_sid = not is_slot and pid != w_sid
+    if want_pg or want_sid:
         for p, info in pmap.items():
-            if p != wpid and info.get("pgid") == pid and info.get("pgid") not in skip_pg:
-                target_own.add(p)
-    if not is_slot and pid != w_sid:
-        for p, info in pmap.items():
-            if p != wpid and info.get("sid") == pid and info.get("pgid") not in skip_pg:
-                target_own.add(p)
+            if p == wpid or info.get("pgid") in skip_pg:
+                continue
+            if want_pg and info.get("pgid") == pid:
+                pg_members.append(p)
+            if want_sid and info.get("sid") == pid:
+                sid_members.append(p)
+    target_own = {pid} | set(pg_members) | set(sid_members)
     worker_excl = set(_P.proc_tree(pmap, [wpid], exclude=target_own)) if wpid in pmap else {wpid}
     skip_pids |= (worker_excl - target_own)
     roots = [pid] if pid in pmap else []
     pgids = []
     if is_slot:
         info = pmap.get(pid)
-        if pid != w_pgid and pid not in skip_pg and (
-            (info and info.get("pgid") == pid)
-            or (info is None and any(p != wpid and v.get("pgid") == pid for p, v in pmap.items()))
-        ):
+        if want_pg and ((info and info.get("pgid") == pid) or (info is None and pg_members)):
             pgids.append(pid)
     else:
-        if pid != w_pgid and pid not in skip_pg:
+        if want_pg:
             pgids.append(pid)
-        if pid != w_sid:
-            for p, info in pmap.items():
-                if info.get("sid") == pid and p not in skip_pids and info.get("pgid") not in skip_pg:
-                    roots.append(p)
+        roots.extend(p for p in sid_members if p not in skip_pids)
     if not roots and not pgids:
         return []
     members = _P.proc_tree(pmap, roots, pgids=pgids, exclude=skip_pids)
@@ -797,15 +794,7 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, 
                 sent = True
             except OSError as e:
                 last_err = e
-            for p in reversed(members):
-                try:
-                    os.kill(p, sig)
-                    sent = True
-                except OSError as e:
-                    if not isinstance(e, ProcessLookupError) or last_err is None:
-                        last_err = e
-            if not sent:
-                raise (last_err or ProcessLookupError("目标进程组 %d 已不存在" % pid))
+            targets = list(reversed(members))
         else:
             w_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
             targets = list(dict.fromkeys([pid] + list(reversed(members))))
@@ -817,15 +806,15 @@ def stop_process_tree(pid, *, is_slot=False, force=False, job=None, procs=None, 
                         sent = True
                 except OSError:
                     pass
-            for p in targets:
-                try:
-                    os.kill(p, sig)
-                    sent = True
-                except OSError as e:
-                    if not isinstance(e, ProcessLookupError) or (p == pid and last_err is None):
-                        last_err = e
-            if not sent:
-                raise (last_err or ProcessLookupError("目标进程 %d 已不存在" % pid))
+        for p in targets:
+            try:
+                os.kill(p, sig)
+                sent = True
+            except OSError as e:
+                if not isinstance(e, ProcessLookupError) or (last_err is None and (not is_slot or p == pid)):
+                    last_err = e
+        if not sent:
+            raise (last_err or ProcessLookupError("目标%s %d 已不存在" % ("进程" if is_slot else "进程组", pid)))
         return
     if not force:
         if _win_send_ctrl_break(pid):

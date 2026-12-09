@@ -1084,29 +1084,26 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
 HISTORY_MIN_GAP_S = 30
 
 
-def _hist_gpu_active(rec: dict, thresh: float, *, raw_util: bool = False, idxs: list[int] | tuple[int, ...] | None = None) -> bool:
-    """判断一条历史采样是否达到 GPU 活跃阈值（_host_alerts、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542/#889）。
-    - idxs=None：检查整机任意卡；idxs 给定：仅检查该任务绑定卡下标集合（任 1 张卡 >= thresh 即活跃）；
-    - raw_util=True（按时计费临时实例，无 ka.sh 保活）优先看瞬时 util，避免 10 分钟滑窗 m10 与收紧后的空转窗口叠加延迟止损（#726）。"""
-    if not rec.get("ok"):
-        return False
-    vals = (rec.get("util") or rec.get("busy")) if raw_util else (rec.get("busy") or rec.get("util"))
-    if not vals:
-        return False
-    if idxs is not None:
-        sub = [vals[i] for i in idxs if 0 <= i < len(vals)]
-        vals = sub if sub else [0]
-    return max([u or 0 for u in vals]) >= thresh
-
-
 def _hist_gpu_active_mask(rec: dict, thresh: float, *, raw_util: bool = False) -> tuple[bool, ...]:
-    """逐卡 GPU 活跃布尔掩码（_should_persist_hist 与 _compact_history_rows 保真用，#889）：多卡任一卡跨阈值翻转或活跃脉冲均保真。"""
+    """逐卡 GPU 活跃布尔掩码（_hist_gpu_active、_should_persist_hist 与 _compact_history_rows 共用唯一口径，#542/#889）：
+    raw_util=True（按时计费临时实例，无 ka.sh 保活）优先看瞬时 util，避免 10 分钟滑窗 m10 与收紧后的空转窗口叠加延迟止损（#726）。"""
     if not rec.get("ok"):
         return ()
     vals = (rec.get("util") or rec.get("busy")) if raw_util else (rec.get("busy") or rec.get("util"))
     if not vals:
         return ()
     return tuple((u or 0) >= thresh for u in vals)
+
+
+def _hist_gpu_active(rec: dict, thresh: float, *, raw_util: bool = False, idxs: list[int] | tuple[int, ...] | None = None) -> bool:
+    """判断一条历史采样是否达到 GPU 活跃阈值（委托 _hist_gpu_active_mask 唯一口径，#542/#889）：
+    idxs=None 检查整机任意卡；idxs 给定仅检查该任务绑定卡下标集合（任 1 张卡 >= thresh 即活跃）。"""
+    mask = _hist_gpu_active_mask(rec, thresh, raw_util=raw_util)
+    if not mask:
+        return False
+    if idxs is None:
+        return any(mask)
+    return any(mask[i] for i in idxs if 0 <= i < len(mask))
 
 
 def _should_persist_hist(

@@ -824,7 +824,8 @@ class KeepaliveMixin:
                 uu_c = i2u.get(c)
                 apps_c = list(patched_apps) if patched_apps is not None else sorted(set(pids_by_card.get(c, []) + pids_by_card.get(None, [])))
                 ext_c = self._ka_unacct(uu_c, single, unacct)
-                other_mb = (self.other.get("vram") or {}).get(uu_c, 0.0) if uu_c else 0.0
+                uv_c = unacct.get(uu_c) if uu_c and isinstance(unacct.get(uu_c), dict) else {}
+                other_mb = _P.ext_other_vram_mb((self.other.get("vram") or {}).get(uu_c, 0.0), uv_c.get("deduct"), uv_c.get("busy")) if uu_c else 0.0
                 other_gp = [str(g["hpid"]) for g in self.gp if g.get("owner") == "other" and (single or not uu_c or g.get("uuid") == uu_c)]
                 why_c = ("别的队列登记在跑（%s）" % ", ".join(others) if others else
                          "还有进程在用 GPU（PID %s）" % ", ".join(apps_c) if apps_c else
