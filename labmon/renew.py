@@ -156,9 +156,12 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_
             cur.update(mode="drain", drain_reason=reason, drain_at=now)
             if cur.get("stage") != "grace_stop":
                 cur["stage"] = "draining"
-            if lease_end and not cur.get("end"):
+            if lease_end and (not cur.get("end") or abs(float(cur["end"]) - float(lease_end)) > 600):
                 cur["end"] = round(lease_end)
-            if dl and not cur.get("deadline"):
+                if dl:
+                    cur["deadline"] = dl
+                cur["drain_s"] = round(margin)
+            elif dl and not cur.get("deadline"):
                 cur["deadline"] = dl
             return dict(cur)
         entry = {"t": now, "auto": True, "mode": "drain", "stage": "draining", "state": "ready",
@@ -262,6 +265,7 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     """每轮全局采集后调用：到期前自动预备（S1 软截止控流 → S2 排空）；预备中的主机判断阶段与能否续租。给每台主机填 e["renew"] 与 e["auto_res"]
     （自动预备的时刻 at、这一期取消过不再自动预备 off；页面据此决定「取消预备」要不要先确认），返回要弹通知的消息。
     busy：正在做平台操作的主机（fleetops.busy()，调用方给）：不预备。renew.json 一轮只读一次；本地文件依赖、预备的状态变了才写（一次写完）。"""
+    from . import config as _CF
     from . import fleetboot as FB
     from . import fleetops as FO
     out, st, changes, boot = [], state(), [], FO.boot()        # changes：要写回的改动（套在当时的文件内容上，页面同时在改的不覆盖）
@@ -274,6 +278,7 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     except ConfigError:
         pool_map = {}
     margin_s = drain_margin_s(fcfg)
+    force_en = bool(fcfg and float(fcfg.get("force_renew_min", 30)) > 0)
     ar = FO.auto_renew_state()
     sess = FO.session(t)
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
@@ -284,16 +289,12 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         for ph in pcfg.get("hosts") or ():
             host_to_pool[str(ph)] = str(pid)
 
-    pool_draining: dict[str, set[str]] = {}
-    for pid, pcfg in pool_map.items():
-        dr = set()
-        for ph in pcfg.get("hosts") or ():
-            ph_s = str(ph)
-            rr = st["res"].get(ph_s)
-            if ph_s in busy_set or (isinstance(rr, dict) and rr.get("mode") == "drain" and rr.get("state") != "held"):
-                dr.add(ph_s)
-        if dr:
-            pool_draining[str(pid)] = dr
+    slot_by_hid: dict[str, dict] = {}
+    if fcfg:
+        for s in FB.slots(fcfg):
+            shid = _CF.fleet_host_id(s) or str(s.get("id") or "")
+            if shid and shid not in slot_by_hid:
+                slot_by_hid[shid] = s
 
     def change(fn):
         fn(st)
@@ -305,7 +306,8 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         hid = str(e["id"])
         c, end = cfg.get(hid, {}), e.get("lease_end")
         scm = is_scm_managed_host(c)
-        fid = str(c.get("fleet_server") or (e.get("platform") or {}).get("fleet_id") or "")
+        slot_obj = slot_by_hid.get(hid)
+        fid = str(c.get("fleet_server") or (e.get("platform") or {}).get("fleet_id") or (slot_obj.get("id") if slot_obj else "") or "")
         if not fid and scm and fcfg:
             fsrv = fleet_server_for_host(c, servers=fcfg.get("servers"))
             if fsrv is not None:
@@ -337,21 +339,17 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
         )
         e["auto_res"] = {"at": round(at), "off": off} if at else None
         is_busy = hid in busy_set or (bool(fid) and fid in busy_set)
-        pid = host_to_pool.get(hid) if scm else None
-        if pid and is_busy:
-            pool_draining.setdefault(pid, set()).add(hid)
-        pool_ar_on = False
-        if pid:
-            h_ar = c.get("auto_renew")
-            p_ar = (pool_map.get(pid) or {}).get("auto_renew")
-            if isinstance(h_ar, bool):
-                pool_ar_on = h_ar
-            elif isinstance(p_ar, bool):
-                pool_ar_on = p_ar
-            else:
-                pool_ar_on = bool((fcfg or {}).get("pool_auto_renew", True))
-        skip_rec = (ar.get("skip") or {}).get(hid) or (ar.get("skip") or {}).get(fid)
+        # 复用唯一实现 fleetops.slot_auto_renew_enabled 判定自动续租开关与归属算力池（#908）
+        if slot_obj is not None and fcfg:
+            auto_en, pid = FO.slot_auto_renew_enabled(slot_obj, fcfg, pool_map=pool_map, hosts_cfg=cfg)
+        else:
+            auto_en, pid = False, (host_to_pool.get(hid) if scm else None)
+        skip_rec = (ar.get("skip") or {}).get(hid) or ((ar.get("skip") or {}).get(fid) if fid else None)
         is_skipped = bool(skip_rec and end and abs(float(skip_rec.get("lease_end") or 0) - float(end)) < 600)
+        gentle_rec = FO._tried_mode(ar, fid or hid, end, "gentle") if end else None
+        if gentle_rec is None and fid and fid != hid and end:
+            gentle_rec = FO._tried_mode(ar, hid, end, "gentle")
+        gentle_failed = bool(gentle_rec and gentle_rec.get("ok") is False)
         if (hid not in st["res"] and at and at <= t < end and not off and not stale_lease
                 and not e.get("error") and not is_busy and not is_skipped):    # 正在续租/本期不续的不预备；刚续租完且快照仍持旧租期的不预备
             try:
@@ -378,34 +376,36 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
                 wake_msg = f"{e['label']} 已换新租期（约到 {fmt_time(end)}），旧预备续租已自动解除、可恢复安排任务"
                 change(lambda s, hid=hid, wm=wake_msg, ni=now_i: (s["res"].pop(hid, None), _add_wake(s, hid, wm, ni)))
                 _event(hid, f"{e['label']} 已换新租期（约到 {fmt_time(end)}），自动解除旧预备续租")
-                if pid:
-                    pool_draining.get(pid, set()).discard(hid)
                 e["renew"] = None
                 continue
         dl = r.get("deadline")
         loss_cur = st["loss"].get(hid)
         has_fatal = bool(loss_cur and loss_cur.get("fatal"))
-        # 自然空闲快车道提前锁的 drain，在未到硬排空时刻（t < dl）若遇登录态失效/致命本地依赖/本期不续，安全解挂回 deadline，防止永久锁死空卡（#908）
-        if (pool_ar_on and r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast"
-                and dl and t < dl and not is_busy and (not logged_in or has_fatal or is_skipped)):
+        # 自然空闲快车道提前锁的 drain，在未到硬排空时刻（t < dl）若遇关闭自动续租/登录态失效/温和段熔断/致命本地依赖/本期不续，
+        # 安全解挂回 deadline，防止永久锁死空卡（#908）
+        if (r.get("mode") == "drain" and r.get("drain_reason") == "idle_fast"
+                and dl and t < dl and not is_busy
+                and (not auto_en or not logged_in or gentle_failed or has_fatal or is_skipped)):
             if unlock_idle_drain(hid, end, ovr=ovr, drain_s=r_margin, t=t):
                 r = state()["res"].get(hid) or r
                 st["res"][hid] = r
-                if pid:
-                    pool_draining.get(pid, set()).discard(hid)
         sts = e.get("status") or {}
         # 暂停占位（等人删标记才退出）不算在跑：不等它，续租打断了也只是重开后接着停（同借卡的跑完就还）
         run, wait = [j for j in sts.get("running", []) if not j.get("hold")], sts.get("waiting", [])
         names = [j.get("name") for j in run]
         late = [j for j in run if dl and eta_of(j) and eta_of(j) > dl]
         late_meta = [{"name": j.get("name"), "eta": round(eta_of(j))} for j in late]
-        gs_rec = (ar.get("grace_stop") or {}).get(hid) or (ar.get("grace_stop") or {}).get(fid)
-        gs_active = bool(gs_rec and end and abs(float(gs_rec.get("lease_end") or 0) - float(end)) < 600)
+        gs_rec = (ar.get("grace_stop") or {}).get(hid) or ((ar.get("grace_stop") or {}).get(fid) if fid else None)
+        gs_active = bool(gs_rec and end and abs(float(gs_rec.get("lease_end") or 0) - float(end)) < 600 and gs_rec.get("jobs"))
         ext_busy = False
         if e.get("status") is not None:
             pst, _ = FB.worker_probe_state(e)
             ext_busy = pst == "unknown"
-        other_dr = sorted(x for x in pool_draining.get(pid, ()) if x != hid) if pid else []
+        # 复用唯一实现 fleetops.pool_draining_hosts（同时覆盖异 ID 升格机的 sid/hid 与本轮刚进入 drain 的主机）
+        other_dr = [
+            x for x in FO.pool_draining_hosts(pid, renew_st=st, busy_ids=busy_set, pool_map=pool_map, hosts_cfg=cfg, cfg=fcfg)
+            if x != hid
+        ] if pid else []
         stage = r.get("stage") or ("draining" if r.get("mode") == "drain" else "deadline")
         if e.get("status") is None:
             why, ready = "读不到主机状态", r["state"] == "ready"
@@ -413,34 +413,39 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             if r.get("mode") == "deadline" and dl and t < dl and pid and other_dr:
                 why = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
                 ready, stage = False, "deadline"
-            elif r.get("mode") == "deadline" and pool_ar_on and has_fatal:
+            elif r.get("mode") == "deadline" and auto_en and has_fatal:
                 why = f"存在不可自愈本地文件依赖（{_names(loss_cur['fatal'])}），需人工处理后再续租"
                 ready, stage = False, "deadline"
-            elif r.get("mode") == "deadline" and pool_ar_on and dl and t < dl and not logged_in:
-                why = "主机空闲，平台登录态失效，请先在首页补登"
+            elif r.get("mode") == "deadline" and auto_en and dl and t < dl and (not logged_in or gentle_failed):
+                why = (
+                    "主机空闲，本期温和自动续租已失败熔断，保持软截止控流（可手动续租或待硬排空）"
+                    if gentle_failed else "主机空闲，平台登录态失效，请先在首页补登"
+                )
                 ready, stage = False, "deadline"
             else:
                 why, ready, stage = "正在跑的都跑完了，保活已接手", True, "ready"
         elif dl and t >= dl:
-            if r.get("auto"):
+            if r.get("auto") and auto_en and not is_skipped:
                 # S2 硬排空点（T - drain_h）：临期红线豁免 max_draining=1，立即下 drain 锁新任务并等在跑完
                 if r.get("mode") == "deadline":
                     if ovr("add", "drain", hid, end + EXTRA_S if end else None) == 0:
                         change(lambda s, hid=hid: s["res"].get(hid, {}).update(mode="drain", drain_reason="deadline_reached"))
                         r["mode"] = "drain"
-                        if pid:
-                            pool_draining.setdefault(pid, set()).add(hid)
-                stage = "grace_stop" if gs_active else "draining"
-                if gs_active:
-                    why = f"已向可中断任务发优雅停，等待 {'、'.join(names)} 退出"
+                if logged_in and force_en:
+                    stage = "grace_stop" if gs_active else "draining"
+                    if gs_active:
+                        why = f"已向可中断任务发优雅停，等待 {'、'.join(names)} 退出"
+                    else:
+                        why = f"离到期不到 {_fmt_margin_h(r_margin)}，已硬排空等待 {'、'.join(names)} 跑完（不再放新）"
+                    ready = False
                 else:
-                    why = f"离到期不到 {_fmt_margin_h(r_margin)}，已硬排空等待 {'、'.join(names)} 跑完（不再放新）"
-                ready = False
+                    why = f"离到期不到 {_fmt_margin_h(r_margin)}，不再等 {'、'.join(names)} 跑完：续租会中断它们"
+                    ready, stage = True, "ready"
             else:
                 why = f"离到期不到 {_fmt_margin_h(r_margin)}，不再等 {'、'.join(names)} 跑完：续租会中断它们"
                 ready, stage = True, "ready"
         elif late:
-            if r.get("mode") == "deadline" and r.get("auto"):
+            if r.get("mode") == "deadline" and r.get("auto") and auto_en and not is_skipped:
                 # S1 软截止控流（#908）：单卡超长任务仅记录并提示预警，绝不提前整机 drain，让其余空卡继续跑短任务
                 late_desc = "、".join(f"{j.get('name')} 预计 {fmt_time(eta_of(j), date=False)} 跑完" for j in late)
                 why = f"截止 {fmt_time(dl)} 前跑得完的照常放行（超长任务 {late_desc}，晚于截止）"
@@ -468,8 +473,6 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
                 if ovr("add", "drain", hid, end + EXTRA_S if end else None) == 0:
                     dr_why = "idle_fast" if (dl and t < dl) else "deadline_reached"
                     change(lambda s, hid=hid, dw=dr_why: s["res"].get(hid, {}).update(mode="drain", drain_reason=dw))
-                    if pid:
-                        pool_draining.setdefault(pid, set()).add(hid)
         now_upd = {"state": "ready" if ready else "waiting", "stage": stage, "why": why,
                    "interrupt": names if ready else [], "late": late_meta}
         if any(r.get(k) != v for k, v in now_upd.items()):

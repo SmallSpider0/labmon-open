@@ -2632,7 +2632,7 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             "held": "续租后待管理员恢复放行",
         }.get(st_name, "续租维护准备中")
         nh["renew"] = {
-            k: rr[k] for k in ("state", "mode", "deadline", "end") if k in rr
+            k: rr[k] for k in ("state", "mode", "deadline", "end", "drain_s", "auto") if k in rr
         }
         nh["renew"]["stage"] = st_name
         nh["renew"]["why"] = safe_why

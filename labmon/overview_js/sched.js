@@ -2280,12 +2280,6 @@ function lossNote(h, {hold = true} = {}) {
     + (cp.length ? `<div class="rn-state">${nm(cp)} 的本地文件会丢，共享盘有主副本，续租后放行前拷回来（${healText(cp)}）。</div>` : "")
     + (ok.length ? `<div class="rn-state">${nm(ok)} 的本地文件会丢，命令能自己补，续租后重新生成（要多花些时间）。</div>` : "");
 }
-function _safeRenewTs(v) {
-  const n = finiteNum(v);
-  if (n == null || n <= 0) return "";
-  const ms = n * 1000;
-  return Number.isFinite(new Date(ms).getTime()) ? ts(n) : "";
-}
 function renewChip(h, {skipIncluded = true} = {}) {
   if (!h || typeof h !== "object") return "";
   const run = renewOpForHost(h), r = h.renew && typeof h.renew === "object" ? h.renew : null, sx = srvForHost(h);
@@ -2294,19 +2288,20 @@ function renewChip(h, {skipIncluded = true} = {}) {
     return `<span class="badge b-warn" ${tip(run.auto_mode === "force" ? "临期自动强续保卡进行中" : run.auto_mode === "gentle" ? "优雅自动续租进行中" : "平台续租进行中")}>${lbl}</span>`;
   }
   if (run?.error) return `<span class="badge b-bad">续租停下</span>`;
-  const sk = skipIncluded ? (skipInfo(sx) || skipInfo(h)) : null;
-  if (sk) {
-    const endTxt = _safeRenewTs(sk.lease_end);
-    return `<span class="badge b-warn" ${tip(`已标「本期不续」${endTxt ? `（${endTxt} 到期这一期不自动续租${sk.by ? "，由 " + sk.by + " 设置" : ""}）` : ""}，换期自动清除`)}>本期不续</span>`;
+  if (skipIncluded) {
+    const skb = skipBadge(sx) || skipBadge(h);
+    if (skb) return skb;
   }
   if (!r) {
     return h.auto_res?.off ? `<span class="badge b-mute" ${tip("这一期在自动预备的时段里取消过预备，到期前不再自动预备；要预备就点「预备续租」")}>不自动预备</span>` : "";
   }
-  const drainRaw = finiteNum(r.drain_s);
+  const drainRaw = finiteNum(r.drain_s), endRaw = finiteNum(r.end), dlRaw = finiteNum(r.deadline);
   const drainH = drainRaw != null && drainRaw > 0
     ? +(drainRaw / 3600).toFixed(1)
-    : (finiteNum(fops().auto_renew?.drain_h) ?? 2);
-  const dlTxt = _safeRenewTs(r.deadline);
+    : (endRaw != null && dlRaw != null && endRaw > dlRaw
+      ? +((endRaw - dlRaw) / 3600).toFixed(1)
+      : (finiteNum(fops().auto_renew?.drain_h) ?? 2));
+  const dlTxt = safeTs(r.deadline);
   const why = `${r.auto ? "已自动预备" : "已预备"}：${r.why || ""}${dlTxt && r.mode !== "deadline" ? `\n截止 ${dlTxt}（到期前 ${drainH} 小时）` : ""}`;
   const stage = typeof r.stage === "string" && r.stage
     ? r.stage

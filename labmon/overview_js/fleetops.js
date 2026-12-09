@@ -247,9 +247,22 @@ const capBox = () => {
   <input id="fcapin" class="cap-in" autocomplete="off" spellcheck="false" placeholder="输入验证码" value="${esc(FCAP.input || "")}">
   ${fopBtn("go", pure ? "登录" : "登录并开始", "pri", "", "submit")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}</form>`;
 };
-// 单台按期「本期不续」豁免（#319）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页共用
+// 单台按期「本期不续」豁免（#319/#908）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页、renewChip 唯一实现
 const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
-const skipBadge = x => { const r = skipInfo(x); return r ? `<span class="badge b-warn" ${tip(`已标「本期不续」（${ts(r.lease_end)} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}），换期自动清除`)}>本期不续</span>` : ""; };
+const skipBadge = x => {
+  const r = skipInfo(x);
+  if (!r) return "";
+  const endTxt = safeTs(r.lease_end);
+  const tail = endTxt ? `（${endTxt} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}）` : (r.by ? `（由 ${r.by} 设置）` : "");
+  return `<span class="badge b-warn" ${tip(`已标「本期不续」${tail}，换期自动清除`)}>本期不续</span>`;
+};
+// 单算力池优雅自动续租生效判定（唯一实现，#908）：池级显式 bool 覆盖优先，否则跟随全局 auto_renew.pool_enabled === true
+function poolAutoRenewOn(pid) {
+  if (!pid) return false;
+  const p = (D.pool?.pools || []).find(item => item.id === pid);
+  if (typeof p?.auto_renew === "boolean") return p.auto_renew;
+  return fops().auto_renew?.pool_enabled === true;
+}
 const autoRenewBlockReason = x => x && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
 function autoRenewBlockText(x) {
   const why = autoRenewBlockReason(x);
@@ -262,7 +275,7 @@ function skipRenewBtn(x) {
   const sk = skipInfo(x), ar = fops().auto_renew;
   const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
   const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
-  const poolOn = ar?.pool_enabled !== false && inPoolScm;
+  const poolOn = inPoolScm && poolAutoRenewOn(h.pool_id);
   if (!ar?.enabled && !poolOn && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;

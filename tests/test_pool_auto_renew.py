@@ -641,6 +641,122 @@ borrow_by = "ME"
         elapsed = time.perf_counter() - t0
         self.assertLess(elapsed, 2.0, f"32 台池机 R.check + 1000 次 host_can_hold 耗时过长: {elapsed:.3f}s")
 
+    # ---------- 预审清盘回归：人工 ready=True 保留、fail-closed、异 ID 错峰、解挂与配置/推演边界 ----------
+    def test_audit_regressions_manual_ready_fail_closed_unlock_hetero_id_and_bounds(self):
+        """回归覆盖 7 项预审缺陷：
+        1) 关闭自动续租/未登录主机在 t>=dl 与 late 保留人工 ready=True 提醒；
+        2) queuectl.graceful_stop_job 缺 gstop1 或 caps=None 统一 fail-closed；
+        3) S4-b lock_drain 失败不发优雅停、全 boundary 不误展 stage=grace_stop、瞬时异常不写死幂等键；
+        4) run_renew 异常与 renew.check 遇 gentle 熔断/关开关时在 t<dl 自动解挂 idle_fast drain；
+        5) 异 ID 升格池机（hid != fleet_server）命中 pool_draining_hosts 与 renew.check max_draining=1；
+        6) fleet.conf() 拒绝显式 auto_renew_drain_h > auto_renew_h；
+        7) host_can_hold 面对非法 overrides/dur_min 安全返回不崩溃。"""
+        from labmon import queuectl as QCTL
+
+        now = 1_800_000_000.0
+        # 1) 关闭自动续租的池机与非池自用机在 t >= dl 与 late 保留人工 ready=True 通知
+        self._write_pool_hosts(extra_fleet="pool_auto_renew = false\n")
+        cfg = F.conf()
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        end_dl = now + 3600  # 剩 1h < drain_h=2h
+        R.reserve("m1", end_dl, auto=True, ovr=lambda *a, **kw: 0, drain_s=7200)
+        e_m1 = self._mk_host("m1", end=end_dl, now=now, running=[running_job("r_run", "p1")])
+        msgs = R.check([e_m1], hcfg, now, ovr=lambda *a, **kw: 0)
+        self.assertEqual(e_m1["renew"]["state"], "ready")
+        self.assertTrue(any("可以续租了" in m for m in msgs))
+
+        # 2) queuectl.graceful_stop_job 对 caps=None 与缺 gstop1 的旧 worker（term / file:）一律 fail-closed
+        for smode in ("term", "file:.stop"):
+            for bad_caps in (None, ["shared1"]):
+                res = QCTL.graceful_stop_job(
+                    "m1", {"name": "j1", "project": "p1", "pid": 2000, "stop": smode},
+                    home="/data/lab/labmon", caps=bad_caps,
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res.get("skipped"), "old_worker")
+
+        # 3) S4-b：lock_drain 失败直接跳过不发优雅停；全 boundary 不误展 stage=grace_stop；瞬时错误不写死幂等键
+        self._write_pool_hosts(extra_fleet="pool_auto_renew = true\n")
+        cfg = F.conf()
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        self._login(now)
+        end_s4 = now + 38 * 60
+        j_term = {**running_job("t1", "p1", pid=3001), "stop": "term", "t0": now - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+        j_bnd = {**running_job("b1", "p1", pid=3002), "stop": "boundary", "t0": now - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+        h_fail_dr = self._mk_host("m1", end=end_s4, now=now, running=[j_term])
+        sent = []
+        FO.auto_renew_tick(
+            cfg, hosts=[h_fail_dr], t=now,
+            ovr_fn=lambda *a, **kw: 1,  # drain 下发失败
+            grace_stop_fn=lambda *a, **kw: sent.append(a) or {"ok": True},
+        )
+        self.assertEqual(sent, [])
+
+        # 瞬时异常不写死幂等键，下轮可重试成功
+        calls_n = {"n": 0}
+        def flaky_stop(*a, **kw):
+            calls_n["n"] += 1
+            if calls_n["n"] == 1:
+                raise RuntimeError("ssh timeout")
+            return {"ok": True}
+        FO.auto_renew_tick(
+            cfg, hosts=[h_fail_dr], t=now,
+            ovr_fn=lambda *a, **kw: 0,
+            grace_stop_fn=flaky_stop,
+        )
+        self.assertNotIn("m1", FO.auto_renew_state().get("grace_stop") or {})
+        FO.auto_renew_tick(
+            cfg, hosts=[h_fail_dr], t=now + 30,
+            ovr_fn=lambda *a, **kw: 0,
+            grace_stop_fn=flaky_stop,
+        )
+        self.assertEqual(calls_n["n"], 2)
+        self.assertEqual(FO.auto_renew_state()["grace_stop"]["m1"]["jobs"], ["t1"])
+
+        # 全 boundary 跳过时 renew.check 绝不误展 stage="grace_stop"
+        h_only_bnd = self._mk_host("p2", end=end_s4, now=now, running=[j_bnd])
+        FO.auto_renew_tick(cfg, hosts=[h_only_bnd], t=now, ovr_fn=lambda *a, **kw: 0)
+        self.assertEqual(FO.auto_renew_state()["grace_stop"]["p2"]["jobs"], [])
+        R.check([h_only_bnd], hcfg, now, ovr=lambda *a, **kw: 0)
+        self.assertEqual(h_only_bnd["renew"]["stage"], "draining")
+
+        # 4) gentle 失败熔断后 renew.check 在 t < dl 自动解挂 idle_fast drain 回 deadline
+        end_far = now + 10 * 3600
+        R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
+        FO._finish_auto_try("m1", round(end_far), "gentle", ok=False, err="boom", t=now)
+        ovrs = []
+        e_far = self._mk_host("m1", end=end_far, now=now + 60)
+        R.check([e_far], hcfg, now + 60, ovr=lambda act, kind, hid, *a, **kw: ovrs.append((act, kind, hid)) or 0)
+        self.assertEqual(R.state()["res"]["m1"]["mode"], "deadline")
+        self.assertIn(("rm", "drain", "m1"), ovrs)
+
+        # 5) 异 ID 升格池机（hid="h_promo", fleet_server="srv_99"）在 busy_ids={"srv_99"} 命中 pool_draining_hosts
+        pm = {"p_x": {"hosts": ["h_promo", "m1"]}}
+        hc_map = {"h_promo": {"id": "h_promo", "fleet_server": "srv_99"}, "m1": {"id": "m1"}}
+        dr_list = FO.pool_draining_hosts("p_x", renew_st={"res": {}}, busy_ids={"srv_99"}, pool_map=pm, hosts_cfg=hc_map)
+        self.assertEqual(dr_list, ["h_promo"])
+
+        # 6) fleet.conf() 校验显式 auto_renew_drain_h > auto_renew_h
+        self._write_pool_hosts(extra_fleet="auto_renew_h = 4\nauto_renew_drain_h = 6\n")
+        with self.assertRaises(CF.ConfigError):
+            F.conf()
+
+        # 7) host_can_hold 面对非法 overrides/dur_min 安全返回不崩溃
+        st_bad = {
+            "t": "bad_t", "caps": list(WC.CAPS), "shared_pools": ["shared_pool"],
+            "shared_scope": {"shared_pool": None},
+            "shared_room": {"ng": 4, "cards": [{"i": 0, "uuid": "u0", "total": 24000, "used": 0}], "own": [], "nrun": 0},
+            "overrides": [
+                {"kind": "deadline", "at": "not-a-number"},
+                {"kind": "deadline", "at": True},
+                {"kind": "deadline", "at": float("inf")},
+                {"kind": "deadline", "at": now + 3600},
+            ],
+        }
+        self.assertTrue(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=30))
+        self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=float("nan")))
+        self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=True))
+
 
 if __name__ == "__main__":
     unittest.main()

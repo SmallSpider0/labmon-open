@@ -889,23 +889,29 @@ def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_mi
         return False
     if (st.get("guest") or {}).get("block"):
         return False
-    t_ref = float(now) if now is not None else float(st.get("t") or 0.0)
+    raw_t = now if now is not None else st.get("t")
+    t_ref = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) else 0.0
     for o in st.get("overrides") or ():
         if not isinstance(o, dict):
             continue
         k = o.get("kind")
         if k == "drain":
             return False
-        if k == "deadline" and o.get("at"):
-            dl_at = float(o["at"])
-            if t_ref > 0 and t_ref >= dl_at:
-                return False
-            if dur_min is not _UNSET:
-                if dur_min is None:
-                    if o.get("target") not in ("borrow", "lease"):
-                        return False
-                elif t_ref > 0 and not _S.fits_before(t_ref, dur_min, dl_at, 1):
+        if k == "deadline":
+            raw_at = o.get("at")
+            if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(raw_at) and raw_at > 0:
+                dl_at = float(raw_at)
+                if t_ref > 0 and t_ref >= dl_at:
                     return False
+                if dur_min is not _UNSET:
+                    if dur_min is None:
+                        if o.get("target") not in ("borrow", "lease"):
+                            return False
+                    elif isinstance(dur_min, (int, float)) and not isinstance(dur_min, bool) and math.isfinite(dur_min):
+                        if t_ref > 0 and not _S.fits_before(t_ref, float(dur_min), dl_at, 1):
+                            return False
+                    else:
+                        return False
         if k == "pause" and o.get("target") == project:
             return False
         if k == "guest":

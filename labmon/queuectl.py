@@ -2491,19 +2491,19 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
 
 def graceful_stop_job(hid: str, job: dict, *, actor: str = "auto_renew", home: str | None = None,
-                      caps: list[str] | tuple[str, ...] | None = None, ssh_fn=None) -> dict:
+                      caps: list[str] | tuple[str, ...] | set[str] | None = None, ssh_fn=None) -> dict:
     """续租前受控优雅停单个在跑任务（#908，复用 kills.json 通道与 worker 既有 stop_job）：
     - 强制过主租约 LS.need()；
     - 严格仅允许显式声明 --stop term 或 --stop file:<path> 的任务，boundary 一律拒绝；
-    - 对 --stop file:<path> 强制核对目标 worker 是否已报 GRACE_STOP_CAP（gstop1），避免旧 worker 误发 SIGTERM；
+    - 统一 fail-closed 核对目标 worker 是否已报 GRACE_STOP_CAP（gstop1），缺能力或旧 worker 一律跳过不误强杀；
     - 下发 mode='grace_stop', requeue=True 请求，由 worker 调 stop_job 退出后干净 requeued 不落 .verify。"""
     from .worker import common as _WC
     LS.need("续租优雅停")
     stop_mode = str((job or {}).get("stop") or "boundary").strip()
     if stop_mode != "term" and not stop_mode.startswith("file:"):
         return {"ok": False, "skipped": "boundary", "reason": f"任务停法为 {stop_mode}，不提前打断"}
-    if stop_mode.startswith("file:") and caps is not None and _WC.GRACE_STOP_CAP not in caps:
-        return {"ok": False, "skipped": "old_worker", "reason": "目标主机 worker 尚未支持 --stop file: 远程优雅停，需先更新 worker"}
+    if not isinstance(caps, (list, tuple, set)) or _WC.GRACE_STOP_CAP not in caps:
+        return {"ok": False, "skipped": "old_worker", "reason": "目标主机 worker 尚未支持续租前受控优雅停（gstop1），需先更新 worker"}
     pid = (job or {}).get("pid")
     if not isinstance(pid, int) or pid <= 1:
         return {"ok": False, "skipped": "no_pid", "reason": "缺少有效的运行进程 PID"}

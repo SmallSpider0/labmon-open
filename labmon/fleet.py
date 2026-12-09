@@ -160,6 +160,13 @@ def conf(path: Path | None = None) -> dict | None:
             raise ConfigError(f"{hf} 的 [fleet] {k}（{label}）要在 {lo}–{hi} 之间")
     if c["force_warn_min"] < c["force_renew_min"]:
         raise ConfigError(f"{hf} 的 [fleet] force_warn_min（{c['force_warn_min']}）不能小于 force_renew_min（{c['force_renew_min']}）")
+    if c["auto_renew_h"] > 0 and c["auto_renew_drain_h"] > c["auto_renew_h"]:
+        if "auto_renew_drain_h" not in f:
+            c["auto_renew_drain_h"] = max(0.25, c["auto_renew_h"])
+        else:
+            raise ConfigError(
+                f"{hf} 的 [fleet] auto_renew_drain_h（{c['auto_renew_drain_h']}）不能大于 auto_renew_h（{c['auto_renew_h']}）"
+            )
     if "grace_stop_min" not in f:
         if c["force_warn_min"] == 0 or c["grace_stop_min"] > c["force_warn_min"] or c["grace_stop_min"] < c["force_renew_min"]:
             c["grace_stop_min"] = c["force_warn_min"] if c["force_warn_min"] >= c["force_renew_min"] else 0

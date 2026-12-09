@@ -698,8 +698,10 @@ const dur = s => s == null || isNaN(s) ? "—" : s < 60 ? `${Math.max(0, Math.ro
 // 给对方留的量（borrow.reserve_for：按对方近 7 天轻用时的用量推荐；借用中被挤到会调高）
 // hold 为假：借来时对方空着，不预先留，对方回来用时才按它判断超出；away：对方说好不用到几点，那以前不留（与 borrow.keep_text 同一句话）
 // short：借用抽屉里一行的短式（行名已写“给对方留”或“说好不用”）
-// 严格有限数字解析（唯一实现，#889 PR3 / #920）：仅认 number 与非空白 string，拦截 null / "" / boolean / 数组对象穿透陷阱
+// 严格有限数字解析（唯一实现，#889 PR3 / #920 / #908）：仅认 number 与非空白 string，拦截 null / "" / boolean / 数组对象穿透陷阱
 const finiteNum = v => ((typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v))) ? Number(v) : null;
+// 安全时间戳格式化（唯一实现，#908）：过滤非正数与超 Date 范围越界值（如 1e15），绝不泄露 NaN-NaN
+const safeTs = v => { const n = finiteNum(v); if (n == null || n <= 0) return ""; return Number.isFinite(new Date(n * 1000).getTime()) ? ts(n) : ""; };
 const keepText = (k, short, ngpus = 1) => {
   const multi = Number.isInteger(ngpus) && ngpus > 1;
   const vPer = finiteNum(k.vram);
