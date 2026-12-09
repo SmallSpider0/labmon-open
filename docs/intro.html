@@ -1402,7 +1402,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
     <details><summary>细节：强校验、入池清单规则与为什么删掉整条调度</summary><div class="in">
       <ul>
         <li><b>强校验</b>：池内主机须为同 <code>worker_home</code>（同一共享盘）的常驻远端主机（不含本机、<code>standalone</code> 独立机、借用机与出站 Agent 主机），一台主机至多属一个池；池 id 不得与任何主机重名。</li>
-        <li><b>清单限制</b>：入池仅拒绝指定卡号（<code>--gpus</code>）与成组起跑（<code>gang=</code>）；默认停法 <code>boundary</code> 与占位任务 <code>hold_*</code> 均可入池。空清单连续 2 天同样自动休眠，改文件即唤醒。</li>
+        <li><b>清单限制与退池/删池收尾</b>：入池仅拒绝指定卡号（<code>--gpus</code>）与成组起跑（<code>gang=</code>）；默认停法 <code>boundary</code> 与占位任务 <code>hold_*</code> 均可入池。空清单连续 2 天同样自动休眠，改文件即唤醒。成员机退池或管理员强制删除算力池后，已在跑任务不中断，<code>labmon status</code> 仍标注实际运行宿主机 id 与实时 <code>CPU x.x 核</code>（并对已移除池伪主机提示仅余收尾），项目方仍可经 <code>pool:&lt;id&gt;</code> 受控执行 <code>queue kill / ls / log / rm / move --from</code>、<code>pause / resume --host pool:&lt;id&gt;</code> 与 <code>worker rm</code> 收尾，禁止新投或迁入。</li>
         <li><b>为什么删掉整条调度</b>：以前看板替各台估“立刻可放行”再把整条清单落到一台、空闲时窃取、出事时撤离，估不准就让清单在几台之间来回搬（现场一条清单 1.5 小时搬了 6 台，#592）。现在去处交给各台开跑时的真放行，看板只记失联、出统计。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#算力池">fleet.md「算力池」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
