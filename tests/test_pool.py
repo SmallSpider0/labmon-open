@@ -2947,6 +2947,22 @@ worker_home = "/data/lab/labmon"
         h4_hf = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": False}])
         h4_ht = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "hold_gpu", "gpus": ["h4-G0"], "hold": True}])
         self.assertEqual((P._free_gpu_count(h4_hf["status"]), P._free_gpu_count(h4_ht["status"])), (3, 4))
+        # 复审回归（PR #911 comment 4853023450）：成组留卡 gholds（1 卡或 0 卡 excl="host"）与 holds excl="host" 均须判定全卡留卡返回 0
+        h4_gh1 = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_gh1["status"]["room"] = {"gholds": {"g1": {"gang": ["pa", "g"], "name": "m1", "until": t_now + 600,
+                                                      "job": {"gpus": ["h4-G0"], "ngpu": 1, "excl": "host", "hold": False}}}}
+        h4_gh0 = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_gh0["status"]["room"] = {"gholds": {"g0": {"gang": ["pa", "g"], "name": "m0", "until": t_now + 600,
+                                                      "job": {"gpus": [], "ngpu": 0, "excl": "host", "hold": False}}}}
+        h4_hx = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hx["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0"], "excl": "host", "until": t_now + 600}}}
+        h4_hsx = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hsx["status"]["room"] = {"hold_summary": [{"kind": "gang", "cards": ["h4-G0"], "card_indices": [0], "all_cards": False, "excl": "host"}]}
+        self.assertEqual(
+            (P._free_gpu_count(h4_gh1["status"]), P._free_gpu_count(h4_gh0["status"]),
+             P._free_gpu_count(h4_hx["status"]), P._free_gpu_count(h4_hsx["status"])),
+            (0, 0, 0, 0),
+        )
 
     def test_collect_build_multigpu_job_fields(self):
         """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的

@@ -2918,6 +2918,51 @@ worker_home = "/data/lab/labmon"
         self.assertIs(ov_norm["hosts"][0]["status"]["external"][0]["hold"], True)
         self.assertNotIn("hold", legacy_run_hold, "离线渲染规范化补齐 hold 不得原地修改调用方数据")
 
+        # 复审回归（PR #911 comment 4853023450）：成组留卡 gholds 以 excl="host" 仅申请 1 卡或 0 卡（job.gpus 不写 "*"）
+        # 以及 holds 命中 excl="host" 时，原始/管理员/普通用户脱敏三视角必须统一为全卡留卡（all_cards=True、cards=["*"]、全卡下标），
+        # 且 _free_gpu_count 恒为 0、普通用户零泄名
+        for case_name, g_gpus, g_ngpu in (("1卡整机成组留卡", ["GS-0"], 1), ("0卡整机成组留卡", [], 0)):
+            gh_xh = copy.deepcopy(slot_host)
+            gh_xh["status"]["running"] = []
+            gh_xh["status"]["waiting"] = []
+            gh_xh["status"]["room"] = {
+                "ram": 64.0, "margin": 8.0,
+                "gholds": {
+                    "gx": {
+                        "gang": ["bob-secret-proj", "secret_gang_xh"], "name": "bob_gang_xh", "until": T0 + 1200,
+                        "job": {"project": "bob-secret-proj", "name": "bob_gang_xh", "gpus": g_gpus, "ngpu": g_ngpu, "excl": "host", "hold": False},
+                    },
+                },
+            }
+            gh_adm = U._clean_host(gh_xh, {"alice-proj"}, admin=True)
+            gh_usr = U._clean_host(gh_xh, {"alice-proj"}, admin=False)
+            for tag, view in (("admin", gh_adm), ("user", gh_usr)):
+                hs_list = view["status"]["room"].get("hold_summary") or []
+                self.assertEqual(len(hs_list), 1, f"{case_name} ({tag}) 应产出 1 条全卡留卡摘要")
+                hs = hs_list[0]
+                self.assertTrue(hs["all_cards"], f"{case_name} ({tag}) excl=host 必须置 all_cards=True: {hs}")
+                self.assertEqual(hs["cards"], ["*"], f"{case_name} ({tag}) cards 应归一为 ['*']")
+                self.assertEqual(hs["card_indices"], [0, 1, 2, 3], f"{case_name} ({tag}) 应覆盖全机 4 张卡")
+                self.assertEqual(hs["excl"], "host")
+            self.assertEqual(gh_usr["status"]["room"]["hold_summary"][0]["label"], "为独占整机成组任务排空留卡")
+            usr_dump = json.dumps(gh_usr, ensure_ascii=False)
+            self.assertNotIn("bob_gang_xh", usr_dump)
+            self.assertNotIn("secret_gang_xh", usr_dump)
+            self.assertNotIn("bob-secret-proj", usr_dump)
+            self.assertEqual(PL._free_gpu_count(gh_xh["status"]), 0, f"{case_name}: 原始快照 _free_gpu_count 必须为 0")
+            self.assertEqual(PL._free_gpu_count(gh_adm["status"]), 0, f"{case_name}: 管理员视图 _free_gpu_count 必须为 0")
+            self.assertEqual(PL._free_gpu_count(gh_usr["status"]), 0, f"{case_name}: 普通用户视图 _free_gpu_count 必须为 0")
+
+        # holds 命中 excl="host"（显式 v.excl 或关联 waiting.excl）同样必须升级为 all_cards=True 且 _free_gpu_count=0
+        h_xh = copy.deepcopy(slot_host)
+        h_xh["status"]["running"] = []
+        h_xh["status"]["waiting"] = [{"key": "k_xh", "project": "bob-secret-proj", "name": "bob_w_xh", "excl": "host", "gpu_n": 1}]
+        h_xh["status"]["room"] = {"ram": 64.0, "margin": 8.0, "holds": {"k_xh": {"cards": ["GS-0"], "until": T0 + 900}}}
+        h_xh_usr = U._clean_host(h_xh, {"alice-proj"}, admin=False)
+        self.assertTrue(h_xh_usr["status"]["room"]["hold_summary"][0]["all_cards"])
+        self.assertEqual(h_xh_usr["status"]["room"]["hold_summary"][0]["card_indices"], [0, 1, 2, 3])
+        self.assertEqual((PL._free_gpu_count(h_xh["status"]), PL._free_gpu_count(h_xh_usr["status"])), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

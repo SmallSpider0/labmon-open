@@ -2039,17 +2039,21 @@ function holdSummaryText(hd) {
 function hostHoldSummary(h) {
   const room = h?.status?.room;
   if (!room || typeof room !== "object") return [];
-  if (Array.isArray(room.hold_summary)) return room.hold_summary.filter(x => x && typeof x === "object");
+  if (Array.isArray(room.hold_summary)) {
+    return room.hold_summary.filter(x => x && typeof x === "object").map(x =>
+      (x.excl === "host" || (Array.isArray(x.cards) && x.cards.includes("*"))) && !x.all_cards ? {...x, all_cards: true} : x
+    );
+  }
   const gs = h?.status?.info?.gpus || [];
-  const u2i = Object.fromEntries(gs.filter(g => g?.uuid && g.i != null).map(g => [g.uuid, g.i]));
-  const allIdx = gs.filter(g => g?.i != null).map(g => g.i);
+  const u2i = Object.fromEntries(gs.map((g, pos) => [g?.uuid, g?.i ?? pos]).filter(([u]) => u != null));
+  const allIdx = gs.map((g, pos) => g?.i ?? pos);
   const out = [];
   if (room.holds && typeof room.holds === "object") {
     for (const v of Object.values(room.holds)) {
       if (!v || typeof v !== "object") continue;
       const cards = Array.isArray(v.cards) ? v.cards.map(String).filter(Boolean) : [];
-      if (!cards.length) continue;
-      const all = cards.includes("*");
+      const all = cards.includes("*") || v.excl === "host";
+      if (!cards.length && !all) continue;
       const card_indices = all ? [...allIdx] : cards.map(c => u2i[c]).filter(i => i != null).sort((a, b) => a - b);
       out.push({
         kind: "excl", cards: all ? ["*"] : cards, card_indices, all_cards: all,
@@ -2063,13 +2067,26 @@ function hostHoldSummary(h) {
   if (room.gholds && typeof room.gholds === "object") {
     for (const gh of Object.values(room.gholds)) {
       if (!gh || typeof gh !== "object") continue;
-      const cards = Array.isArray(gh.job?.gpus) ? gh.job.gpus.map(String).filter(Boolean) : [];
-      const card_indices = cards.map(c => u2i[c]).filter(i => i != null).sort((a, b) => a - b);
+      const jb = (gh.job && typeof gh.job === "object") ? gh.job : {};
+      if (jb.hold === true) continue;
+      const cards = Array.isArray(jb.gpus) ? jb.gpus.map(String).filter(Boolean) : [];
+      for (const c of (Array.isArray(gh.cards) ? gh.cards : [])) {
+        const u = (c && typeof c === "object") ? (c.uuid != null ? String(c.uuid) : "") : (typeof c === "string" ? c : "");
+        if (u && !cards.includes(u)) cards.push(u);
+      }
+      const excl = (cards.includes("*") || jb.excl === "host" || gh.excl === "host")
+        ? "host"
+        : (jb.excl === "gpu" || gh.excl === "gpu" ? "gpu" : null);
+      const all = cards.includes("*") || excl === "host";
+      const card_indices = all ? [...allIdx] : cards.map(c => u2i[c]).filter(i => i != null).sort((a, b) => a - b);
+      const nonStar = cards.filter(c => c !== "*");
+      const rawGn = jb.ngpu != null ? jb.ngpu : jb.gpu_n;
+      const gpu_n = (Number.isInteger(rawGn) && rawGn > 0) ? rawGn : (nonStar.length || (all ? (allIdx.length || null) : null));
       out.push({
-        kind: "gang", cards, card_indices, all_cards: false,
+        kind: "gang", cards: all ? ["*"] : cards, card_indices, all_cards: all,
         until: finiteNum(gh.until),
-        gpu_n: cards.length || null, excl: null, pool: false, other: true,
-        label: cards.length ? `为 ${cards.length} 卡成组任务排空留卡` : "为成组任务排空留卡",
+        gpu_n, excl, pool: false, other: true,
+        label: all ? "为独占整机成组任务排空留卡" : (gpu_n ? `为 ${gpu_n} 卡成组任务排空留卡` : "为成组任务排空留卡"),
       });
     }
   }
@@ -2163,7 +2180,7 @@ function hostGpuCards(h, opts = {}) {
     const kaStuckCard = !!(hasKa && kaStuck && (!kaStuckGpus || kaStuckGpus.has(String(idx))));
     const unacct = !!(g.unacct_paused || (unacctSet.size && ((uu && unacctSet.has(String(uu))) || unacctSet.has(String(idx)))));
     const ownerPaused = !!(ownerSet.size && ((uu && ownerSet.has(String(uu))) || ownerSet.has(String(idx))));
-    const cardHolds = holds.filter(hd => hd.all_cards || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
+    const cardHolds = holds.filter(hd => hd.all_cards || hd.excl === "host" || (hd.cards || []).includes("*") || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
     const primaryHold = cardHolds[0] || null;
     const u = g.backend === "mps" ? {big: "MPS", v: null, span: "", sub: "", tip: "Apple Silicon (MPS)"} : utilText(busyObj, g.util);
     const vPct = g.total > 0 && g.used != null ? Math.round(100 * g.used / g.total) : 0;

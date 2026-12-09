@@ -482,32 +482,16 @@ def _free_gpu_count(st: dict) -> int:
            for pos, g in enumerate(gs) if isinstance(g, dict) and g.get("uuid") is not None}
     held_u: set[str] = set()
     held_idx: set[str] = set()
-    for hv in (room.get("holds") or {}).values():
-        if isinstance(hv, dict):
-            cards = hv.get("cards") or ()
-            if "*" in cards:
-                return 0
-            held_u.update(str(c) for c in cards if c)
-    for gh in (room.get("gholds") or {}).values():
-        if isinstance(gh, dict):
-            jb = gh.get("job") if isinstance(gh.get("job"), dict) else {}
-            cards = jb.get("gpus") or ()
-            if "*" in cards:
-                return 0
-            held_u.update(str(c) for c in cards if c)
-            for c in gh.get("cards") or ():
-                if isinstance(c, dict) and c.get("uuid"):
-                    held_u.add(str(c["uuid"]))
-                elif isinstance(c, str) and c:
-                    if c == "*":
-                        return 0
-                    held_u.add(c)
-    # 兼容经过 users._clean_room 脱敏后剥离原始 holds/gholds 仅留 hold_summary 的快照，确保原快照与脱敏视图 100% 等价
-    for hs in room.get("hold_summary") or ():
+    # 留卡排空（原始 holds/gholds 含 excl=="host" 与脱敏 hold_summary）统一复用唯一实现 users.room_hold_summary，
+    # 同时合并 room.hold_summary 以覆盖管理员 exclude_projs 视图中已从原始 holds/gholds 剥离的隐藏项，保证三视角 1:1 等价
+    hold_items = list(room.get("hold_summary") or ())
+    if room.get("holds") or room.get("gholds"):
+        hold_items.extend(U.room_hold_summary(st, set(), show_others=True))
+    for hs in hold_items:
         if not isinstance(hs, dict):
             continue
         cards = hs.get("cards") or ()
-        if hs.get("all_cards") or "*" in cards:
+        if hs.get("all_cards") or hs.get("excl") == "host" or "*" in cards:
             return 0
         held_u.update(str(c) for c in cards if c)
         for ci in hs.get("card_indices") or ():

@@ -1106,5 +1106,31 @@ module.exports = function register(ctx) {
       "后端规范化 hold:true 时才按占位任务忽略：" + JSON.stringify(holdTrueRes?.summary));
     has(run(C, `borrowText({holder: "OWNER", keep: {vram: 6, ram: 16, cpu: 4}}, D.generated, 4)`),
       "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "borrowText 多卡应同步标清每卡预留与至多全卡合计");
+    // 复审回归（PR #911 comment 4853023450）：原始 gholds（1 卡或 0 卡 excl="host"）、holds excl="host" 与 hold_summary excl="host"
+    // 均必须判定全卡留卡（all_cards=true），hostGpuCards 全卡归 hold 且 summary.avail === 0
+    for (const [tag, roomObj] of [
+      ["gholds 1卡 excl=host", {gholds: {g1: {gang: ["p", "g"], name: "m1", until: 1795120600, job: {gpus: ["GH-0"], ngpu: 1, excl: "host", hold: false}}}}],
+      ["gholds 0卡 excl=host", {gholds: {g0: {gang: ["p", "g"], name: "m0", until: 1795120600, job: {gpus: [], ngpu: 0, excl: "host", hold: false}}}}],
+      ["holds excl=host", {holds: {k1: {cards: ["GH-0"], excl: "host", until: 1795120600}}}],
+      ["hold_summary excl=host", {hold_summary: [{kind: "gang", cards: ["GH-0"], card_indices: [0], all_cards: false, excl: "host", label: "为独占整机成组任务排空留卡"}]}],
+    ]) {
+      const ghRes = run(C, `hostGpuCards({
+        id: "gh-xh-4g",
+        status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "GH-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+          running: [], external: [], gpu_procs: [], room: ${JSON.stringify(roomObj)},
+        },
+      })`);
+      ok(ghRes && ghRes.summary.avail === 0 && ghRes.summary.hold === 4 && ghRes.cards.every(c => c.state === "hold"),
+        `${tag} 必须将 4 卡机全部标为 hold 且 avail === 0：` + JSON.stringify(ghRes?.summary));
+    }
+    const ghRawSum = run(C, `hostHoldSummary({
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "GH-" + i, name: "NVIDIA A100"}))},
+        room: {gholds: {g1: {gang: ["p", "g"], name: "m1", until: 1795120600, job: {gpus: ["GH-0"], ngpu: 1, excl: "host", hold: false}}}},
+      },
+    })`);
+    ok(ghRawSum.length === 1 && ghRawSum[0].all_cards === true && ghRawSum[0].label === "为独占整机成组任务排空留卡",
+      "hostHoldSummary 兜底 gholds excl=host 应归为 all_cards=true：" + JSON.stringify(ghRawSum));
   });
 };

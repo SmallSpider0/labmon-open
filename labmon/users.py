@@ -2134,6 +2134,8 @@ def _hold_label(kind: str, gpu_n: int | None, excl: str | None, all_cards: bool,
             spec = ""
         return f"为 {who}（{spec}）排空留卡" if spec else f"为 {who} 排空留卡"
     if kind == "gang":
+        if all_cards or excl == "host":
+            return "为独占整机成组任务排空留卡"
         return f"为 {gpu_n} 卡成组任务排空留卡" if gpu_n else "为成组任务排空留卡"
     if all_cards or excl == "host":
         return "为独占整机任务排空留卡"
@@ -2282,8 +2284,11 @@ def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = froz
         return []
 
     info_gpus = ((st.get("info") or {}).get("gpus") or []) if isinstance(st.get("info"), dict) else []
-    uuid_to_i = {str(g["uuid"]): g["i"] for g in info_gpus if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
-    all_indices = sorted(g["i"] for g in info_gpus if isinstance(g, dict) and g.get("i") is not None)
+    uuid_to_i = {
+        str(g["uuid"]): (g["i"] if g.get("i") is not None else pos)
+        for pos, g in enumerate(info_gpus) if isinstance(g, dict) and g.get("uuid")
+    }
+    all_indices = sorted(g["i"] if g.get("i") is not None else pos for pos, g in enumerate(info_gpus) if isinstance(g, dict))
     pool_holds = {
         (str(x[0]), str(x[1]))
         for x in (st.get("pool_holds") or [])
@@ -2299,18 +2304,18 @@ def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = froz
             if not isinstance(v, dict):
                 continue
             cards = [str(c) for c in (v.get("cards") or []) if c]
-            if not cards:
-                continue
-            all_cards = "*" in cards
-            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
             w, matched_proj = _match_hold_wait(str(k), wait_idx, hold_count, slot_hold_count=slot_hold_count)
             proj = matched_proj or (str(v["project"]) if v.get("project") else None)
             name = str(w["name"]) if (w and w.get("name")) else (str(v["name"]) if v.get("name") else None)
-            excl = "host" if all_cards else (
+            excl = "host" if "*" in cards else (
                 str(w["excl"]) if (w and w.get("excl") in ("gpu", "host")) else (
                     str(v["excl"]) if v.get("excl") in ("gpu", "host") else "gpu"
                 )
             )
+            all_cards = ("*" in cards) or (excl == "host")
+            if not cards and not all_cards:
+                continue
+            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
             gpu_n = waiting_gpu_n(w) if w else None
             if gpu_n is None and isinstance(v.get("gpu_n"), int) and not isinstance(v.get("gpu_n"), bool) and v["gpu_n"] > 0:
                 gpu_n = v["gpu_n"]
@@ -2346,18 +2351,33 @@ def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = froz
             if not isinstance(h, dict):
                 continue
             job = h.get("job") if isinstance(h.get("job"), dict) else {}
+            if job.get("hold") is True:
+                continue
             cards = [str(c) for c in (job.get("gpus") or []) if c]
-            all_cards = "*" in cards
+            for c in h.get("cards") or ():
+                if isinstance(c, dict) and c.get("uuid"):
+                    u = str(c["uuid"])
+                    if u not in cards:
+                        cards.append(u)
+                elif isinstance(c, str) and c and c not in cards:
+                    cards.append(c)
+            excl = "host" if ("*" in cards or job.get("excl") == "host" or h.get("excl") == "host") else (
+                str(job["excl"]) if job.get("excl") in ("gpu", "host") else (
+                    str(h["excl"]) if h.get("excl") in ("gpu", "host") else None
+                )
+            )
+            all_cards = ("*" in cards) or (excl == "host")
             card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
             gang_pair = h.get("gang") if isinstance(h.get("gang"), (list, tuple)) else ()
             proj = str(gang_pair[0]) if (len(gang_pair) >= 1 and gang_pair[0]) else (str(job["project"]) if job.get("project") else None)
             gang_name = str(gang_pair[1]) if (len(gang_pair) >= 2 and gang_pair[1]) else None
             name = str(h["name"]) if h.get("name") else (str(job["name"]) if job.get("name") else None)
             raw_g_n = job.get("ngpu") if job.get("ngpu") is not None else job.get("gpu_n")
-            gpu_n = len(cards) if (cards and not all_cards) else (
-                raw_g_n if isinstance(raw_g_n, int) and not isinstance(raw_g_n, bool) and raw_g_n > 0 else (len(all_indices) if all_cards and all_indices else None)
+            non_star = [c for c in cards if c != "*"]
+            gpu_n = (
+                raw_g_n if isinstance(raw_g_n, int) and not isinstance(raw_g_n, bool) and raw_g_n > 0
+                else (len(non_star) if non_star else (len(all_indices) if all_cards and all_indices else None))
             )
-            excl = "host" if all_cards else (str(job["excl"]) if job.get("excl") in ("gpu", "host") else None)
             if proj:
                 can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
             else:
@@ -2387,15 +2407,16 @@ def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = froz
             if not isinstance(pre, dict):
                 continue
             cards = [str(c) for c in (pre.get("cards") or []) if c]
-            all_cards = bool(pre.get("all_cards")) or ("*" in cards)
+            excl = pre.get("excl") if pre.get("excl") in ("gpu", "host") else ("host" if (bool(pre.get("all_cards")) or "*" in cards) else None)
+            all_cards = bool(pre.get("all_cards")) or ("*" in cards) or (excl == "host")
             card_indices = (
-                [int(i) for i in pre["card_indices"] if isinstance(i, int) and not isinstance(i, bool)]
-                if isinstance(pre.get("card_indices"), list)
-                else (list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
+                list(all_indices) if all_cards
+                else ([int(i) for i in pre["card_indices"] if isinstance(i, int) and not isinstance(i, bool)]
+                      if isinstance(pre.get("card_indices"), list)
+                      else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
             )
             kind = "gang" if pre.get("kind") == "gang" else "excl"
             gpu_n = pre.get("gpu_n") if isinstance(pre.get("gpu_n"), int) and not isinstance(pre.get("gpu_n"), bool) and pre["gpu_n"] > 0 else None
-            excl = pre.get("excl") if pre.get("excl") in ("gpu", "host") else ("host" if all_cards else None)
             proj = str(pre["project"]) if pre.get("project") else None
             name = str(pre["name"]) if pre.get("name") else None
             gang_name = str(pre["gang"]) if pre.get("gang") else None
