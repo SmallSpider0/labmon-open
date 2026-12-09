@@ -656,20 +656,34 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     return out, stuck
 
 
+def _resolve_model_dur(durk, k, model, fallback_dur=None, fallback_cut=None):
+    """按目标机型号 model 与并发数 k 解析 (dur, cut)（唯一实现，spec_for 与 _dur_cut_on 共用，#920）：
+    目标型号仅得纯清单兜底/它类比值/无解（dur_tier < 3）且推演机存在更高置信证据时，
+    保留推演机真实历史估时并将 cut 保守抬升至 CUT_EST_MARGIN，绝不以纯清单覆盖真实历史。"""
+    d_tgt = _call_durk(durk, k, model)
+    t_tgt = _S.dur_tier(d_tgt)
+    if model is not None and getattr(durk, "_has_model", False) and t_tgt < 3:
+        d_base = _call_durk(durk, k)
+        if _S.dur_tier(d_base) > t_tgt:
+            dm = d_base["min"]
+            return dm, max(d_base.get("cut") or 0.0, float(dm) * _C.CUT_EST_MARGIN)
+    if d_tgt is not None and d_tgt.get("min") is not None:
+        dm = d_tgt["min"]
+        return dm, d_tgt.get("cut", dm * _C.DUR_MARGIN)
+    if fallback_dur is not None:
+        if model is None:
+            return fallback_dur, fallback_cut
+        return fallback_dur, max(fallback_cut or 0.0, float(fallback_dur) * _C.CUT_EST_MARGIN)
+    return None, None
+
+
 def _dur_cut_on(r, S, cs, model=None):
     """一行开跑时按选中那几张卡上 labmon 任务数 k（含自己）与目标机型号取 (dur, cut)（#67/#920）；
-    目标型号无精确历史且缺速度比时回退推演机 durk(k)，cut 至少按 CUT_EST_MARGIN 保守抬升，绝不擦成 None 锁死队列。"""
+    复用 _resolve_model_dur，与 spec_for 保持完全一致的跨卡型回退与余量契约。"""
     d, c = r["dur"], r.get("cut")
     if r.get("durk") and cs and not r["hold"]:
         k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and c0["uuid"] in y["gpus"]) for c0 in cs) / len(cs)
-        got = _call_durk(r["durk"], k, model)
-        if got is not None:
-            return got["min"], got.get("cut", got["min"] * _C.DUR_MARGIN)
-        if model is not None:
-            got0 = _call_durk(r["durk"], k)
-            if got0 is not None:
-                d0 = got0["min"]
-                return d0, max(got0.get("cut") or 0.0, d0 * _C.CUT_EST_MARGIN)
+        return _resolve_model_dur(r["durk"], k, model, d, c)
     return d, c
 
 
@@ -819,18 +833,12 @@ class _RoomHost:
         return S
 
     def spec_for(self, x):
-        """按目标物理机型号 self.model 适配任务 x 的 dur / cut（#920）：不改原 dict，仅在值变化时浅拷贝；
-        目标型号无精确历史且缺速度比时保留推演机估时并将 cut 至少按 CUT_EST_MARGIN 保守抬升，绝不擦除已有估时。"""
+        """按目标物理机型号 self.model 适配任务 x 的 dur / cut（#920）：复用唯一实现 _resolve_model_dur，
+        不改原 dict，仅在值变化时浅拷贝；目标型号无历史且无速度比时绝不用纯清单兜底覆盖推演机真实历史。"""
         if not x.get("hold") and self.model and x.get("durk") and getattr(x["durk"], "_has_model", False):
-            d1 = _call_durk(x["durk"], 1, self.model)
-            if d1:
-                dm, dc = d1["min"], d1["cut"]
-                if dm != x.get("dur") or dc != x.get("cut"):
-                    return dict(x, dur=dm, cut=dc)
-            elif x.get("dur") is not None:
-                dc = max(x.get("cut") or 0.0, float(x["dur"]) * _C.CUT_EST_MARGIN)
-                if dc != x.get("cut"):
-                    return dict(x, cut=dc)
+            dm, dc = _resolve_model_dur(x["durk"], 1, self.model, x.get("dur"), x.get("cut"))
+            if dm != x.get("dur") or dc != x.get("cut"):
+                return dict(x, dur=dm, cut=dc)
         return x
 
     def place(self, x, t, end=None, _spec_done=False):

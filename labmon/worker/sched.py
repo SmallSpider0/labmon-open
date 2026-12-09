@@ -2117,6 +2117,27 @@ def speed_ratio(hist, target_model, src_model):
     return hist_index(hist).speed_ratio(target_model, src_model)
 
 
+def dur_tier(d):
+    """duration() 返回结果的证据置信档位（唯一实现，供异构池目标机估时回退比较，#920）：
+    0=无解(None), 1=纯清单兜底(清单估时), 2=它类比值(ratio_dur),
+    3=跨卡同类比值/同类在跑进度, 4=目标卡同类历史/跨卡速度比换算(或精简测试桩)。
+    使用严格固定前缀锚点而非裸子串，防止用户自定义 tag/任务名前缀（如 tag='同类'/'按速度比'）污染分级。"""
+    if not isinstance(d, dict) or d.get("min") is None:
+        return 0
+    src = d.get("src")
+    if src is None:
+        return 4
+    if src == "清单估时":
+        return 1
+    if d.get("same") or (src.startswith("由 ") and " 同类近 " in src and "按速度比" in src) or (
+        src.startswith("同类其它型号卡在跑的 ") and src.endswith("按速度比换算")
+    ):
+        return 4
+    if src.startswith("同类") or (src.startswith("别的型号 ") and " 上同类近 " in src):
+        return 3
+    return 2
+
+
 def fallback_run_dur(hist, project, host=None, model=None, pol=None):
     """推演释放层无估时/无历史在跑任务的分层统计寿命（分钟，#920，不改真准入 run_end）：
     同项目近期中位数（优先同型号）› 同人近期中位数 › 同主机近期中位数 › 全池近期中位数 › FALLBACK_RUN_MIN。"""

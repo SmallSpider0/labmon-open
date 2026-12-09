@@ -1852,3 +1852,86 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
                                    set(), cut=(now + 100 * 60, True), reasons=rs_s)
         self.assertEqual(out_s, [])
         self.assertTrue(any(x["k"] == "host_cut" for x in rs_s.get("q") or ()))
+
+    def test_hetero_model_dur_16_state_truth_table_and_est_min_fallback_guard(self):
+        # 2 轮熔断清盘（P2 4858207494）：完整 16 态真值表（目标卡有/无同类历史 × 有/无 speed_ratio × 源卡有/无同类历史 × 有/无 est_min），
+        # 外加 k=2 拼卡回退与它类 ratio_dur 不覆盖源卡本类实跑、100m 截止拒放端到端回归
+        now = T
+        hs = self._hosts_pool({"h_fast": "H100", "h_slow": "A6000"})
+        wf = hs.ws["h_fast"]
+        sr_rows = [
+            usage_row("ref1_s1", "pa", now - 9000, now - 8400, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref1_s2", "pa", now - 8000, now - 6800, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            usage_row("ref2_s1", "pa", now - 7000, now - 6100, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref2_s2", "pa", now - 6000, now - 4200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+        ]
+        # 1) 16 态穷举验证 spec_for 与 _dur_cut_on 统一契约
+        for has_t in (True, False):
+            for has_sr in (True, False):
+                for has_s in (True, False):
+                    for has_e in (True, False):
+                        hist = list(sr_rows) if has_sr else []
+                        if has_t:
+                            hist.append(usage_row("mat_s1", "pa", now - 5000, now - 5000 + 240 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0))
+                        if has_s:
+                            hist.append(usage_row("mat_s2", "pa", now - 4000, now - 4000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0))
+                        wf.hist = hist
+                        wf.durk = {}
+                        est = 60.0 if has_e else None
+                        dk = wf.dur_k({"name": "mat_s9", "project": "pa", "est_min": est, "tag": None, "ngpu": 1})
+                        d_base = dk(1)
+                        x = row("mat_s9", d_base["min"] if d_base else None, vram=30.0, durk=dk, cut=d_base["cut"] if d_base else None)
+                        rh = hs.m._RoomHost(dict(view((0, 48)), model="A6000"))
+                        xh = rh.spec_for(x)
+                        if has_t:
+                            exp = (240.0, 288.0)
+                        elif has_sr and has_s:
+                            exp = (240.0, 360.0)
+                        elif has_s:
+                            # 关键（4858207494）：无论有无 est_min，目标卡无历史无 speed_ratio 必保留源卡真实历史 120m 并以 CUT_EST_MARGIN 抬至 180m
+                            exp = (120.0, 180.0)
+                        elif has_e:
+                            exp = (60.0, 90.0)
+                        else:
+                            exp = (None, None)
+                        self.assertEqual((xh["dur"], xh["cut"]), exp,
+                                         "16 态断言失败 T=%s SR=%s S=%s E=%s got=(%s,%s)" % (has_t, has_sr, has_s, has_e, xh["dur"], xh["cut"]))
+        # 2) 精确复现 P2 (4858207494)：源卡 H100 历史 120m（无 est_min）、当前填 est_min=60、目标机 A6000 100m 截止 -> 拒放并产 host_cut
+        #    同时加入目标卡它类 ratio_dur(1.0x) 验证它类比值也不能覆盖源卡本类实跑 120m
+        wf.hist = [
+            usage_row("mat_s1", "pa", now - 5000, now - 5000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("oth_a1", "pa", now - 4000, now - 4000 + 10 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0, est_min=10),
+            usage_row("oth_b1", "pa", now - 3000, now - 3000 + 10 * 60, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0, est_min=10),
+        ]
+        wf.durk = {}
+        dk_p2 = wf.dur_k({"name": "mat_s2", "project": "pa", "est_min": 60.0, "tag": None, "ngpu": 1})
+        self.assertEqual(hs.m.dur_tier(dk_p2(1, "A6000")), 2)  # 目标机仅得它类 ratio_dur(60m)
+        self.assertEqual(hs.m.dur_tier(dk_p2(1)), 4)           # 推演机为本类实跑(120m)
+        r_p2 = row("mat_s2", 120.0, vram=30.0, durk=dk_p2, cut=144.0)
+        vs_cut = dict(view((0, 48), cut=(100, True)), model="A6000")
+        rs_p2 = {}
+        out_p2, _ = hs.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_p2]}],
+                                       {"h_slow": vs_cut}, reasons=rs_p2)
+        self.assertEqual(out_p2, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs_p2.get("q") or ()))
+        # 3) k=2 拼卡回退：源卡 k=1 历史 60m、k=2 历史 120m，目标卡无历史且填 est_min=50，主机 150m 截止 -> k=2 回退源卡 120m/cut=180m > 150m 拒放
+        wf.hist = [
+            usage_row("co_s1", "pa", now - 6000, now - 6000 + 60 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, conc=1.0),
+            usage_row("co_s2", "pa", now - 5000, now - 5000 + 120 * 60, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, conc=2.0),
+        ]
+        wf.durk = {}
+        dk_k2 = wf.dur_k({"name": "co_s3", "project": "pa", "est_min": 50.0, "tag": None, "ngpu": 1})
+        r_k2 = row("co_s3", 60.0, vram=10.0, durk=dk_k2, cut=72.0)
+        vs_k2 = dict(view((0, 48), cut=(150, True)), model="A6000")
+        vs_k2["jobs"] = [[now - 60, now + 140 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+        rs_k2 = {}
+        out_k2, _ = hs.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_k2]}],
+                                       {"h_slow": vs_k2}, reasons=rs_k2)
+        self.assertEqual(out_k2, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs_k2.get("q") or ()))
+        # 4) 边角守卫：用户 tag="同类"/"按速度比" 的 ratio_dur 必归 tier=2 不误升；单机 model=None 回退保留原 fallback_cut 不抬升
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同 tag 同类 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同 tag 按速度比 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m.dur_tier({"min": 60.0, "src": "同前缀 同类_ 近 2 个 实际/估时 ×1.00", "same": False}), 2)
+        self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, None, 60.0, 72.0), (60.0, 72.0))
+        self.assertEqual(hs.m._resolve_model_dur(lambda k: None, 1, "A6000", 60.0, 72.0), (60.0, 90.0))
