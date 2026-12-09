@@ -1790,3 +1790,65 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
         busy_l = [ln for ln in snap_p["lanes"] if ln.get("unfinished")]
         dom_l = [ln.get("eta_reasons") for ln in busy_l if not ln.get("paused") and ln.get("eta_reasons")]
         self.assertEqual(self.m.merge_eta_reasons(dom_l), [{"k": "fair_share", "n": 2}])
+
+    def test_speed_ratio_preserves_est_min_scaling_and_ignores_bad_old_ratio(self):
+        # 终审 P1（4857652158）：跨卡型 speed_ratio 换算前必须复用 same_dur 保留同类 est_min 缩放（并维持 #134 防写错比值放大）
+        now = T
+        hist = [
+            usage_row("ref1_s1", "pa", now - 9000, now - 8400, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref1_s2", "pa", now - 8000, now - 6800, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            usage_row("ref2_s1", "pa", now - 7000, now - 6100, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0),
+            usage_row("ref2_s2", "pa", now - 6000, now - 4200, host="h_slow", gpu="A6000", gpus=["G-1"], cards=1.0),
+            # 源卡 H100 上同类任务 est_min=30, 实际 30m（比值 1.0）
+            usage_row("scaled_s1", "pa", now - 5000, now - 3200, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, est_min=30),
+            # 源卡 H100 上旧估时严重写错（est_min=5 实际 55m，比值 11x 超出 RATIO_OK）
+            usage_row("badest_s1", "pa", now - 4000, now - 700, host="h_fast", gpu="H100", gpus=["G-0"], cards=1.0, est_min=5),
+        ]
+        # 1) 当前 est_min 调到 300，速度比 A6000/H100=2.0 -> 300 * 1.0 * 2.0 = 600m（cut=900m），绝不是 60m
+        d_sc = self.m.duration(hist, {"project": "pa", "name": "scaled_s2", "est_min": 300, "ngpu": 1}, model="A6000", k=1)
+        self.assertAlmostEqual(d_sc["min"], 600.0, places=2)
+        self.assertAlmostEqual(d_sc["cut"], 900.0, places=2)
+        # 2) 旧估时写错 11x 时（#134）：不拿 11x 放大改后的 est_min=60，按实际 55m * 2.0 = 110m 换算
+        d_bad = self.m.duration(hist, {"project": "pa", "name": "badest_s2", "est_min": 60, "ngpu": 1}, model="A6000", k=1)
+        self.assertAlmostEqual(d_bad["min"], 110.0, places=2)
+        self.assertAlmostEqual(d_bad["cut"], 165.0, places=2)
+
+    def test_place_rechecks_cut_at_actual_concurrency_k(self):
+        # 终审 P2（4857652176）：单跑 60m(cut=72)、双拼 120m(cut=144)、主机 100m 截止；卡上已有 1 个在跑任务（占 10G）时必须按 k=2 重审 cut 拒放
+        now = T
+
+        def dk_conc(k, model=None):
+            m = 60.0 if k <= 1.5 else 120.0
+            return {"min": m, "cut": m * 1.2}
+        dk_conc._has_model = True
+
+        r_co = row("j_co", 60.0, vram=10.0, durk=dk_conc, cut=72.0)
+        # 1) 积压推演：在跑任务持续 90m（t=0 时 k=2 cut=144>100 拒放；t=90m 剩 10m < 72m 仍拒放）-> 带 model 与不带 model 均拒放且报 host_cut
+        for mod in ("A6000", None):
+            v_blk = dict(view((0, 48), cut=(100, True)), **({"model": mod} if mod else {}))
+            v_blk["jobs"] = [[now - 60, now + 90 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+            rs = {}
+            out, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h"], "jobs": [r_co]}],
+                                          {"h": v_blk}, reasons=rs)
+            self.assertEqual(out, [], "model=%s 时双拼 120m 不得错放进 100m 截止主机" % (mod,))
+            self.assertTrue(any(x["k"] == "host_cut" for x in rs.get("q") or ()))
+        # 2) 若在跑任务仅剩 10m：t=0 时 k=2 拒放（且不污染 V.memo）；t=+10m 卡空 k=1 cut=72 <= 90m 正常放行
+        v_ok = dict(view((0, 48), cut=(100, True)), model="A6000")
+        v_ok["jobs"] = [[now - 60, now + 10 * 60, "r0", [0], [10 * 1024], 0.0, 0.0, 1, None, None, 0, 0]]
+        out_ok, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h"], "jobs": [r_co]}],
+                                         {"h": v_ok})
+        self.assertEqual(len(out_ok), 1)
+        self.assertEqual((round((out_ok[0]["t0"] - now) / 60), round((out_ok[0]["t1"] - now) / 60)), (10, 70))
+        # 3) 单机 simulate() 同口径：卡上已有 1 个 90m 在跑任务、100m 截止 -> k=2 cut=144 > 100 拒放并产 host_cut
+        snap_s = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 38000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                  "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                  "jobs": [{"key": "q0", "lane": "q0", "name": "r0", "project": "pb", "t0": now - 60, "t1": now + 90 * 60,
+                            "gpus": ["G0"], "vram": {"G0": 10240.0}, "ram": 1.0, "cpu": 1.0, "ngpu": 1,
+                            "excl": None, "tag": None, "hold": False, "use": {}, "cards": 0.25}],
+                  "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(),
+                  "unacct_info": {}, "who": "", "kept": False, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+        rs_s = {}
+        out_s, _ = self.m.simulate(now, snap_s, [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1, "jobs": [r_co]}],
+                                   set(), cut=(now + 100 * 60, True), reasons=rs_s)
+        self.assertEqual(out_s, [])
+        self.assertTrue(any(x["k"] == "host_cut" for x in rs_s.get("q") or ()))

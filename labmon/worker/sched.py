@@ -2051,17 +2051,17 @@ def gpus_of(hs):
     return "、".join(sorted({h["gpu"] for h in hs if h.get("gpu")}))
 
 
-def same_dur(hs, r, e, k, other=False):
+def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
     """duration 的同类那一支（hs 是可用的记录）：同类近 HIST_N 次（按并行数挑）。这一个与记录都有估时就按 实际/估时 的中位数折算
     （估时与现在相同的优先），否则取实际用时的中位数；估时改过、旧比值又不在 RATIO_OK 里时也取实际用时（#134）。
-    other：hs 是别的型号的记录（#139）——速度不同，只借比值（要这一个有估时）、不用实际用时，截止余量按 CUT_EST_MARGIN。没有为 None。"""
+    other：hs 是别的型号的记录（#139）——速度不同，只借比值（要这一个有估时）、不用实际用时，截止余量按 CUT_EST_MARGIN。
+    scale：跨卡型速度比 speed_ratio(target/src)（#920）——先按同口径完成估时缩放/实际用时解释源卡历史，再乘 scale 并按 CUT_EST_MARGIN 取 cut。没有为 None。"""
     cls = _C.base_name(r["name"])
     same = near([h for h in hs if _C.base_name(h.get("name") or "") == cls][-_C.RATIO_N:], k, _C.HIST_N)
     if not same:
         return None
     cs = [c for c in map(rec_conc, same) if c is not None]
     par = "（同卡并行约 %g 条）" % round(statistics.median(cs), 1) if cs and max(cs) > 1.05 else ""
-    pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
     ks = [(h["est_min"], h["min"] / h["est_min"]) for h in same if h.get("est_min")]
     off = None
     if e and ks:
@@ -2069,12 +2069,25 @@ def same_dur(hs, r, e, k, other=False):
         qs = cur or [q for _, q in ks]
         q = statistics.median(qs)
         if cur or trusted(q):
+            if scale is not None:
+                sm = src_model or gpus_of(same)
+                m = e * q * scale
+                return with_cut({"min": m, "src": "由 %s 同类近 %d 次%s实际/估时 ×%.2f 按速度比 ×%.2f 换算" % (sm, len(qs), par, q, scale),
+                                 "k": round(m / e, 3), "cls": cls, "same": False},
+                                e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN)
+            pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
             return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other},
                             e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
     if other:
         return None
     ms = [h["min"] for h in same]
+    if scale is not None:
+        sm = src_model or gpus_of(same)
+        m = statistics.median(ms) * scale
+        return with_cut({"min": m, "src": "由 %s 同类近 %d 次%s按速度比 ×%.2f 换算%s" % (sm, len(same), par, scale, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
+                         "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
+                        max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN)
     m = statistics.median(ms)
     return with_cut({"min": m, "src": "同类近 %d 次%s实际用时%s" % (len(same), par, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
                      "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same))
@@ -2191,21 +2204,12 @@ def duration(hist, r, model=None, k=1, run=None, deps=None):
             for h in oth_cls:
                 if h.get("gpu"):
                     by_m.setdefault(h["gpu"], []).append(h)
-            best_sr = None
             for sm, srows in sorted(by_m.items(), key=lambda kv: (-len(kv[1]), kv[0])):
                 sr = ix.speed_ratio(model, sm)
                 if sr is not None:
-                    same = near(srows[-_C.RATIO_N:], k, _C.HIST_N)
-                    if same:
-                        best_sr = (sm, sr, same)
-                        break
-            if best_sr is not None:
-                sm, sr, same = best_sr
-                ms = [h["min"] for h in same]
-                m = statistics.median(ms) * sr
-                return with_cut({"min": m, "src": "由 %s 同类近 %d 次按速度比 ×%.2f 换算" % (sm, len(same), sr),
-                                 "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
-                                max(ms) * sr, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN)
+                    d_sr = same_dur(srows, r, e, k, scale=sr, src_model=sm)
+                    if d_sr:
+                        return d_sr
         if run_other:
             conv = []
             for mv, sm in run_other:

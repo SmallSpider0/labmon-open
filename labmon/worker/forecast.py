@@ -430,6 +430,14 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
+            if cs is not None and S.get("cut") and rx.get("durk") and not rx["hold"]:
+                _, c_new = _dur_cut_on(rx, S, cs)
+                cur_c = rx.get("cut")
+                if (c_new is None and cur_c is not None) or (c_new is not None and (cur_c is None or c_new > cur_c + 1e-9)):
+                    cut_u = S["cut"]
+                    if (c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1)):
+                        S["gholds"].pop(rx["key"], None)
+                        cs, why, res = _S.place(dict(rx, cut=c_new), S, t)
         finally:
             S["gpu_cpu_dyn"] = 0.0
         r["code"] = S["code"]                     # admit 按它认成组留下的（同 Worker.place）
@@ -648,17 +656,27 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     return out, stuck
 
 
-def dur_on(r, S, cs, model=None):
-    """一行开跑时的预计时长（分钟，不知道为 None）：有 durk 时按选中那几张卡上 labmon 的任务数（含自己）与目标机型号取（#67/#920），
-    目标型号无精确历史且缺速度比时回退推演机估时，绝不擦成 None 锁死队列。"""
-    d = r["dur"]
+def _dur_cut_on(r, S, cs, model=None):
+    """一行开跑时按选中那几张卡上 labmon 任务数 k（含自己）与目标机型号取 (dur, cut)（#67/#920）；
+    目标型号无精确历史且缺速度比时回退推演机 durk(k)，cut 至少按 CUT_EST_MARGIN 保守抬升，绝不擦成 None 锁死队列。"""
+    d, c = r["dur"], r.get("cut")
     if r.get("durk") and cs and not r["hold"]:
-        k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and c["uuid"] in y["gpus"]) for c in cs) / len(cs)
+        k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and c0["uuid"] in y["gpus"]) for c0 in cs) / len(cs)
         got = _call_durk(r["durk"], k, model)
-        if got is None and model is not None:
-            got = _call_durk(r["durk"], k)
-        d = got["min"] if got else r["dur"]
-    return d
+        if got is not None:
+            return got["min"], got.get("cut", got["min"] * _C.DUR_MARGIN)
+        if model is not None:
+            got0 = _call_durk(r["durk"], k)
+            if got0 is not None:
+                d0 = got0["min"]
+                return d0, max(got0.get("cut") or 0.0, d0 * _C.CUT_EST_MARGIN)
+    return d, c
+
+
+def dur_on(r, S, cs, model=None):
+    """一行开跑时的预计时长（分钟，不知道为 None）：复用 _dur_cut_on（#67/#920）。
+    simulate 的 launch 与积压推演（backlog_sched）共用。"""
+    return _dur_cut_on(r, S, cs, model=model)[0]
 
 
 ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
@@ -830,8 +848,14 @@ class _RoomHost:
             self.firm = False
             if end is not None:
                 return S, cs, end
-            d = dur_on(xh, S, cs, model=self.model)
+            d, c_new = _dur_cut_on(xh, S, cs, model=self.model)
             t1 = None if d is None else t + d * 60
+            cut_u = S.get("cut")
+            if cut_u and ((c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1))):
+                xh = dict(xh, cut=c_new)
+                if e is not None and (t1 is None or t1 > e):
+                    e = t1
+                continue
             if e is None or (t1 is not None and t1 <= e):
                 return S, cs, t1
             e = t1
