@@ -246,7 +246,7 @@ const wkDownWord = h => h?.worker_slow ? "worker 慢" : "worker 不在";
 function hostDot(h) {
   const st = hostState(h, D?.generated);
   if (isEphemeralHost(h)) return st.dot;
-  const o = renewOp(h.id);
+  const o = renewOpForHost(h);
   if (h.lan_off) return "var(--faint)";
   if (o?.error) return "var(--bad)";
   if (o?.active) return "var(--warn)";

@@ -2261,7 +2261,7 @@ function lossNote(h, {hold = true} = {}) {
     + (ok.length ? `<div class="rn-state">${nm(ok)} 的本地文件会丢，命令能自己补，续租后重新生成（要多花些时间）。</div>` : "");
 }
 function renewChip(h) {
-  const run = renewOp(h.id), r = h.renew;
+  const run = renewOpForHost(h), r = h.renew;
   const why = r ? `${r.auto ? "已自动预备" : "已预备"}：${r.why || ""}${r.deadline && r.mode !== "deadline" ? `\n截止 ${ts(r.deadline)}（到期前 1 小时）` : ""}` : "";
   return run?.active ? `<span class="badge b-warn">续租中</span>` : run?.error ? `<span class="badge b-bad">续租停下</span>`
     : r?.state === "held" ? `<span class="badge b-warn" ${tip(r.why || "")}>待恢复放行</span>`
@@ -2307,7 +2307,7 @@ function renewBtns(h) {
 function renewCard(h) {
   const sx = srvForHost(h), sid = sx?.id || h.id, lent = h.borrow && !h.borrow.swap && LIVE && sx;
   if ((!h.platform && !lent) || !hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";
-  const run = renewOp(sid), P = fPanel(sx || {id: h.id});
+  const run = renewOpForHost(h), P = fPanel(sx || {id: h.id});
   if (!P.h) return "";
   const lease = h.lease_end ? `${ts(h.lease_end)} 到期（${leaseRem(h.lease_end)}）` : "租期未知";
   const k = P.h.lastIndexOf('<div class="rn">'), go = `<button class="btn pri" data-fop="ka" data-id="${esc(sid)}" ${tip("只等 ssh、拉起 worker，不碰平台")}>${icon("renew")}继续</button>`;

@@ -26,7 +26,7 @@ import time
 from . import fleet as F
 from . import health as H
 from . import platform as P
-from .config import fmt_time, is_scm_managed_host, parse_time
+from .config import fleet_server_for_host, fmt_time, is_scm_managed_host, parse_time
 from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
@@ -195,9 +195,13 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     for e in hosts:
         c, end = cfg.get(e["id"], {}), e.get("lease_end")
         scm = is_scm_managed_host(c)
+        fid = str(c.get("fleet_server") or (e.get("platform") or {}).get("fleet_id") or "")
+        if not fid and scm and fcfg:
+            fsrv = fleet_server_for_host(c, servers=fcfg.get("servers"))
+            if fsrv is not None:
+                fid = str(fsrv["id"])
         auto_h = c.get("lease_reserve_h", AUTO_H)
         if scm:
-            fid = str(c.get("fleet_server") or (e.get("platform") or {}).get("fleet_id") or "")
             b_rec = boot.get(e["id"]) or (boot.get(fid) if fid else None) or {}
             b_created = b_rec.get("created")
             days = c.get("lease_days")
@@ -222,8 +226,9 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             )
         )
         e["auto_res"] = {"at": round(at), "off": off} if at else None
+        is_busy = e["id"] in busy or (bool(fid) and fid in busy)
         if (e["id"] not in st["res"] and at and at <= t < end and not off and not stale_lease
-                and not e.get("error") and e["id"] not in busy):    # 正在续租（或换人、关机）的不预备；刚续租完且快照仍持旧租期的不预备
+                and not e.get("error") and not is_busy):    # 正在续租（或换人、关机）的不预备（含异 ID 升格机）；刚续租完且快照仍持旧租期的不预备
             try:
                 out.append(f"{e['label']} " + reserve_fn(e["id"], end, auto=True) + (f"；{lt}" if lt else ""))
                 st["res"][e["id"]] = state()["res"].get(e["id"])      # reserve 自己写了文件：取它写的

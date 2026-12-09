@@ -159,6 +159,7 @@ const srvById = id => D.fleet?.servers.find(s => s.id === id) || D.fleet?.mine.f
 // 升格入池常驻 SCM 主机与平台服务器唯一关联/身份判定（与后端 config.is_promoted_fleet / is_scm_slot / is_fleet_worker_managed 同口径，#907）
 const srvForHost = h => !h ? null : (srvById(h.id) || (h.platform?.fleet_id ? srvById(h.platform.fleet_id) : null));
 const hostForSrv = x => !x ? null : D.hosts.find(e => e.id === (x.host_id || x.id));
+const renewOpForHost = h => !h ? null : renewOp(srvForHost(h)?.id || h.id);
 const isPromotedSrv = x => !!(!x?.mine && (x?.promoted !== undefined ? x.promoted : x?.manage?.hosted));
 const isManagedScmSrv = x => !!(x?.mine || isPromotedSrv(x));
 const isWorkerSideSrv = x => !!(x?.mine || (!x?.mine && borrowOf(x)) || isPromotedSrv(x));
@@ -324,7 +325,7 @@ function fleetCard(x) {
   const selfView = D.fleet?.scope === "self";
   if (x.mine) { tags.push(`<span class="chip" ${tip("worker 管任务与保活；续租、换人、关机在这台的详情里，任务与队列在主机页")}>${myFleetHost(x) ? "我的自用主机" : "自用"}</span>`); }
   else if (borrowOf(x)) {
-    const ngpus = (D.hosts.find(e => e.id === x.id)?.status?.info?.gpus || gs).length || 1;
+    const ngpus = (hostForSrv(x)?.status?.info?.gpus || gs).length || 1;
     tags.push(hostTags({id: x.id, borrow: hostBorrow(x), caps: {tenancy: "borrowed"}}, {only: ["tenancy"], now, ngpus, borrowDetail: !selfView, borrowSelf: selfView}));
   }
   else {
@@ -759,7 +760,7 @@ function hostDrawer(id) {
   if (c.pool || h.pool_id) {
     ownerVal = `共有算力池 <a href="#/pool">${esc(h.pool_label || c.pool || h.pool_id)}</a> <span class="sm mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`;
   } else if (c.tenancy === "borrowed" || h.borrow) {
-    const srvLink = !h.borrow?.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">借用详情</a>` : "";
+    const srvLink = !h.borrow?.swap && LIVE && srv ? ` · <a href="${esc(DH.srv(srv.id))}" data-drw="${esc(DH.srv(srv.id))}">借用详情</a>` : "";
     ownerVal = `${esc(h.borrow ? borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1) : "借用主机")}${srvLink}`;
   } else if (isEph) {
     const projHtml = h.project ? (visibleProject(h.project) ? `<a href="#/p/${encodeURIComponent(h.project)}">${esc(h.project)}</a>` : esc(h.project)) : "个人";
@@ -843,7 +844,7 @@ function hostDrawer(id) {
       acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.ext(h.id))}">${icon("gear")}编辑配置</button>`);
     }
     if (canSrv) {
-      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(h.id))}">${icon("server")}${lent ? "借用与平台" : "平台与运维"}</button>`);
+      acts.push(`<button type="button" class="btn mini-btn" data-drw="${esc(DH.srv(srv.id))}">${icon("server")}${lent ? "借用与平台" : "平台与运维"}</button>`);
     }
     const demPop = fleetDemotePop(h.id, {where: "host", showPoolLink: true, showWhy: false});
     if (demPop) acts.push(demPop);
@@ -1450,7 +1451,8 @@ function srvDrawer(id) {
   else if (x.manage) kv.push(["调度接入", `<span class="row wrap" style="gap:6px;align-items:center"><span>${esc(x.manage.why)}</span>${managePop(x, "drw")}${fleetDemotePop(x.id, {where: "srv", showPoolLink: true, showWhy: true})}</span>`]);
   const manNote = (MAN.id === id && MAN.where === "drw" ? (MAN.msg ? `<div class="rn-state">${esc(MAN.msg)}</div>` : MAN.err && !popIs("fman-drw", id) ? `<div class="rn-err">${esc(MAN.err)}</div>` : "") : "")
     + fleetDemoteFeedback(id, "srv");
-  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${RERR[id] ? `<div class="rn-err">${esc(RERR[id])}</div>` : ""}` : "";
+  const rhId = hostForSrv(x)?.id, rerr = RERR[id] || (rhId && rhId !== id ? RERR[rhId] : "");
+  const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${rerr ? `<div class="rn-err">${esc(rerr)}</div>` : ""}` : "";
   s += dSec("概况", kvHtml(kv) + manNote + btns) + borrowSec(x) + workerSec(x);
   s += srvNowSec(x) + srvWorkSec(x, {allowKaMark: true});
   const L = x.lw, hm = isManagedScmSrv(x) && hostForSrv(x);

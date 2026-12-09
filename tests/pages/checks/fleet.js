@@ -2334,5 +2334,72 @@ module.exports = function register(ctx) {
     const plainAsk = run(C, '(() => { POP = {k: "renew", id: "srv-d", ack: false}; const s = renewAsk(srvById("srv-d")); POP = null; return s; })()');
     has(plainAsk, "ssh 上去开保活", "未入池他人机续租确认应维持开保活流程");
     ok(!plainAsk.includes("管整台主机：") && !plainAsk.includes("续租完先不恢复放行"), "未入池他人机续租确认严禁混入 affects 或 lossNote");
+
+    // 6. 异 ID 旧配置兼容（h.id="gpu-pool-1" ↔ s.id="srv-e"）：renewChip / hostDot / hostDrawer / srvDrawer RERR 与 offAsk/offGo/wizForm 拦截
+    const S2 = clone(OV);
+    const se2 = S2.fleet.servers.find(x => x.id === "srv-e");
+    Object.assign(se2, {
+      promoted: true,
+      host_id: "gpu-pool-1",
+      state: "job",
+      error: null,
+      down: null,
+      reserve: null,
+      guard: {on: false, status: "worker"},
+      manage: {on: false, auto: false, opt_out: false, hosted: true, can_toggle: false, worker_up: true, state: "hosted", blocked: false, why: "已在主机清单 [[hosts]] 单独配置"},
+      work: [{kind: "job", label: "alpha_train_s1"}],
+    });
+    const baseH2 = clone(S2.hosts.find(h => h.id === "srv-a"));
+    const aliasH = Object.assign(baseH2, {
+      id: "gpu-pool-1",
+      label: "异ID常驻机",
+      platform_kind: "scm",
+      platform: {job: se2.job || se2.holder, fleet_id: "srv-e"},
+      pool_id: "shared-a100",
+      pool_label: "共有算力池",
+      pool_exclusive: true,
+      borrow: null,
+      renew: null,
+      caps: {...baseH2.caps, source: "hosts", platform_ops: "scm", keepalive: "own", pool: "shared-a100"},
+    });
+    S2.hosts.push(aliasH);
+    const C2 = ovCtx(S2, RR, "#/hosts/scm");
+    // 6a. 续租进行中 / 续租出错停下：op.ids=["srv-e"] 正确映射到 gpu-pool-1 的 renewChip 与 hostDot
+    const opRes = run(C2, `(() => {
+      const h = D.hosts.find(e => e.id === "gpu-pool-1");
+      D.fleet.ops.op = {kind: "renew", active: true, error: null, ids: ["srv-e"], steps: [], servers: {}};
+      const cAct = renewChip(h), dAct = hostDot(h);
+      D.fleet.ops.op = {kind: "renew", active: false, error: "boom", ids: ["srv-e"], steps: [], servers: {"srv-e": {up: true}}};
+      const cErr = renewChip(h), dErr = hostDot(h);
+      D.fleet.ops.op = null;
+      return [cAct, dAct, cErr, dErr];
+    })()`);
+    has(opRes[0], "续租中", "异 ID 升格机续租进行中应显示续租中徽章");
+    ok(opRes[1] === "var(--warn)", "异 ID 升格机续租进行中 hostDot 应为警告黄：" + opRes[1]);
+    has(opRes[2], "续租停下", "异 ID 升格机续租停下应显示续租停下徽章");
+    ok(opRes[3] === "var(--bad)", "异 ID 升格机续租出错停下 hostDot 应为错误红：" + opRes[3]);
+    // 6b. hostDrawer「平台与运维」按钮链接指向 srv.id（srv-e）而非 gpu-pool-1
+    const hd2 = drw(C2, "#/host-drw/gpu-pool-1");
+    has(hd2, 'data-drw="#/hosts/scm/srv/srv-e"', "异 ID 升格机 hostDrawer 平台与运维按钮应指向 #/hosts/scm/srv/srv-e");
+    ok(!hd2.includes('data-drw="#/hosts/scm/srv/gpu-pool-1"'), "绝不可生成失效的 #/hosts/scm/srv/gpu-pool-1");
+    // 6c. srvDrawer 展示挂在 RERR["gpu-pool-1"] 的预备续租错误
+    const sdErr = run(C2, `(() => { RERR["gpu-pool-1"] = "预备续租失败示例"; const s = srvDrawer("srv-e"); delete RERR["gpu-pool-1"]; return s; })()`);
+    has(sdErr, "预备续租失败示例", "异 ID 升格机 srvDrawer 应展示 RERR[h.id] 报错");
+    // 6d. 升格机 state="job" 时关机/换人前端与后端 fleetops._need_ack 一致阻断，并链到主机详情 #/host-drw/gpu-pool-1
+    const offRes = run(C2, `(() => {
+      const x = srvById("srv-e");
+      POP = {k: "off", id: "srv-e", ack: true};
+      const a = offAsk(x), g = offGo(x);
+      POP = null;
+      FWIZ = {kind: "swap", sid: "srv-e", pool: x.pool, person: "NEWBIE", spec: null, pv: {items: [{item: "配额", ok: true, note: "可开"}]}, ack: true};
+      const w = wizForm();
+      FWIZ = null;
+      return [a, g, w];
+    })()`);
+    has(offRes[0], "先在<a href=\"#/host-drw/gpu-pool-1\"", "升格机在跑时 offAsk 应提示先去主机详情暂停队列");
+    ok(/data-fop="offgo"[^>]*disabled/.test(offRes[1]), "升格机在跑时即便 ack=true，offGo 也必须禁用");
+    has(offRes[2], "这台 worker 还有任务在跑", "升格机在跑时 swap 向导应触发 busyMine 阻断");
+    has(offRes[2], 'data-drw="#/host-drw/gpu-pool-1"', "swap 向导阻断提示应链到异 ID 对应的主机详情抽屉");
+    ok(/data-fop="wizgo"[^>]*disabled/.test(offRes[2]), "升格机在跑时 swap 提交按钮必须禁用");
   });
 };

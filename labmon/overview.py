@@ -1300,7 +1300,7 @@ def _notices(hosts: list[dict], hcfg: dict, t: float, per_host: dict | None = No
     except Exception as x:  # noqa: BLE001 — fleet 配置异常降级，不影响工作台主流程
         cfg_err = x
     fleet_ids = {str(s["id"]) for s in (cfg or {}).get("servers") or [] if s.get("id")}
-    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, per_user=per_user, host_active=host_active)
+    host_msgs = health(hosts, hcfg, t, per_host=per_host, fleet_ids=fleet_ids, fleet_cfg=cfg, per_user=per_user, host_active=host_active)
     host_msgs += R.check(hosts, hcfg, t, busy=set(FO.busy()))     # 预备续租：到期前自动预备、判断能否续租（正在做平台操作的不预备）
     ops_msgs: list[str] = []
     try:
@@ -1747,6 +1747,7 @@ def status_active_projects(st: dict | None) -> set[str]:
 
 def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: dict | None = None,
            fleet_ids: set[str] | frozenset[str] | None = None,
+           fleet_cfg: dict | None = None,
            per_user: dict[str, list[str]] | None = None,
            host_active: dict[str, list[str]] | None = None) -> list[str]:
     """连通状态与租期：给每台主机填 e["health"] 与 e["lease_end"]，掉线、恢复、换了容器、租期将到都记进本机 SQLite events 表。
@@ -1763,20 +1764,27 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     st = load_json(sd / "health.json", {})
     out, evs = [], []
     busy = FO.busy_ops()
-    fleet_plat = None
-    if fleet_ids is None:
+    fcfg = fleet_cfg
+    if fcfg is None and (fleet_ids is None or bool(fleet_ids)):
         try:
             fcfg = F.conf()
-            fids = {str(s["id"]) for s in (fcfg or {}).get("servers") or [] if s.get("id")}
-            fleet_plat = (fcfg or {}).get("platform")
-        except Exception:  # noqa: BLE001 — fleet 配置异常降级为空集，不影响工作台主流程
-            fids = set()
+        except Exception:  # noqa: BLE001 — fleet 配置异常降级为空，不影响工作台主流程
+            fcfg = None
+    fleet_servers = (fcfg or {}).get("servers") if isinstance(fcfg, dict) else None
+    fleet_plat = (fcfg or {}).get("platform") if isinstance(fcfg, dict) else None
+    fleet_lease_days = (fcfg or {}).get("lease_days") if isinstance(fcfg, dict) else None
+    if fleet_ids is None:
+        fids = {str(s["id"]) for s in (fleet_servers or []) if isinstance(s, dict) and s.get("id")}
     else:
         fids = {str(x) for x in fleet_ids}
     for e in hosts:
         c, hs = cfg.get(e["id"], {}), st.setdefault(e["id"], {"fails": 0, "down": None, "warned": []})
         plat_info = e.get("platform") if isinstance(e.get("platform"), dict) else None
-        fid = str(plat_info.get("fleet_id") or c.get("fleet_server") or "") if plat_info or c.get("fleet_server") else ""
+        fid = str((plat_info or {}).get("fleet_id") or c.get("fleet_server") or "")
+        if not fid and fleet_servers:
+            fsrv = fleet_server_for_host(c, servers=fleet_servers)
+            if fsrv is not None:
+                fid = str(fsrv["id"])
         bop = busy.get(e["id"]) or (busy.get(fid) if fid else None)
         if bop:
             e["op_kind"], e["op_label"] = bop["kind"], bop["label"]
@@ -1787,16 +1795,18 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
         in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids or (bool(fid) and fid in fids)
-        pk = host_platform(c, fleet_ids=fids)
+        pk = host_platform(c, fleet_ids=fids, fleet_servers=fleet_servers)
+        is_scm_managed = is_scm_managed_host(c, fleet_servers=fleet_servers)
+        eff_days = c.get("lease_days") if c.get("lease_days") is not None else (fleet_lease_days if in_fleet and is_scm_managed else None)
         is_priv = is_personal_host(c)
         if e.get("lan_off"):
             pass
         elif e.get("error"):
             if step == "down":
                 ecaps = host_caps({**{k: v for k, v in e.items() if k != "caps"}, **c, "platform_kind": pk}) if c else caps_of_entry(e)
-                end = lease_end(hs.get("started"), c.get("lease_days"), c.get("lease_until"))
+                end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
                 lease_exp = bool(end and t >= end - 3600)
-                plat_url = c.get("platform") or (fleet_plat if in_fleet and is_scm_managed_host(c) else None)
+                plat_url = c.get("platform") or (fleet_plat if in_fleet and is_scm_managed else None)
                 plat_up = probe(plat_url) if (not lease_exp and ecaps.platform_ops == "scm" and plat_url) else None
                 why = host_down_why(ecaps, lease_expired=lease_exp, platform_up=plat_up)
                 hs["down"] = why
@@ -1822,7 +1832,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         e["health"] = {"state": "lan", "fails": 0, "since": None, "why": None} if e.get("lan_off") else \
             {"state": "down" if hs["down"] else "suspect" if hs["fails"] else "ok", "fails": hs["fails"],
              "since": hs.get("since") if hs["fails"] else None, "why": hs["down"]}
-        end = lease_end(hs.get("started"), c.get("lease_days"), c.get("lease_until"))
+        end = lease_end(hs.get("started"), eff_days, c.get("lease_until"))
         if end:
             e["lease_end"] = end
             if not in_fleet and lease_due([(hs, end)], t):

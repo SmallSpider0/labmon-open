@@ -934,6 +934,85 @@ pool = "pool-pub"
                 for k, v in res.items():
                     self.assertTrue(v, f"#901 上游集成断言失败 {k}: {res}")
 
+    def test_promoted_scm_host_upstream_to_frontend_e2e(self):
+        """#907 真实上游集成断言：经 pool.promote_fleet_server() + overview._host_entry() + fleetview.view() 产出真实快照喂给前端渲染器，
+        验证升格入池 SCM 主机展示预备续租、worker 节与 renewAsk(affects/lossNote)，未入池他人机严格不误展。"""
+        from labmon import collect, config as CF, fleet as F, fleetview as FV, lease as LS, overview as O, pool as PO, state as ST
+        from tests.pages import snapshots as SN
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "mine1"\nlabel = "自用机"\nssh = "root@198.51.100.10"\nport = 15100\n'
+                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\nplatform_job = "ME"\nplatform_pool = "priv"\nlease_days = 10\n'
+                '[fleet]\nplatform = "http://127.0.0.1:9/"\nplatform_user = "u"\nprivate_pools = ["priv"]\npublic_max = 4\nlease_days = 10\n'
+                '[[fleet.servers]]\nid = "fsrv_promo"\nholder = "AA"\njob = "AA"\nssh = "root@198.51.100.21"\nport = 15001\npool = "priv"\n'
+                'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n'
+                '[[fleet.servers]]\nid = "fsrv_plain"\nholder = "DD"\njob = "DD"\nssh = "root@198.51.100.24"\nport = 15004\npool = "pub"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
+                with mock.patch.object(LS, "primary", return_value=True):
+                    PO.promote_fleet_server("fsrv_promo", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
+                active = {h["id"]: h for h in CF.active_hosts()}
+                now = SN.NOW
+                st_promo = {
+                    "t": now - 5,
+                    "info": {
+                        "started": now - 3600,
+                        "gpus": [{"i": 0, "name": "A100", "total": 80000, "used": 2000, "util": 0, "uuid": "GPU-0"}],
+                        "cpu_quota": 16, "nproc": 64,
+                        "mem": {"used": 4 * CF.GIB, "limit": 64 * CF.GIB},
+                    },
+                    "running": [
+                        {"name": "job_a", "project": "proj-a", "gpus": [0], "t0": now - 600},
+                        {"name": "job_b", "project": "proj-b", "gpus": [], "t0": now - 300},
+                    ],
+                    "waiting": [], "external": [], "queues": [],
+                    "local": {"jobs": [{"project": "proj-a", "job": "job_fatal", "heal": False, "bytes": 4096, "files": ["/tmp/f.bin"]}]},
+                }
+                entry_promo = O._host_entry(active["fsrv_promo"], {"status": st_promo, "clock": int(now)}, None, False, None, Path(td), now)
+                entry_promo.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
+                ST.save_json(F.state_file("state.json"), {
+                    "fsrv_plain": {"last": now - 60, "started": now - 7200, "sample": {"t": now - 60, "state": "idle", "work": [], "gpus": [{"i": 0, "util": 0, "used": 100, "total": 80000}]}},
+                })
+                fv = FV.view([entry_promo], t=now, cfg=F.conf())
+                ov = SN.overview()
+                ov["hosts"] = [entry_promo]
+                ov["fleet"]["servers"] = fv["servers"]
+                ov["fleet"]["mine"] = fv["mine"]
+                ov["fleet"]["quota"] = fv["quota"]
+                src = collect.render_page("overview.html", ov)
+                js = (
+                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+                    "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+                    "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+                    "const w=mkCtx(m[1], payload.ov, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+                    "const hp=run(w, 'hostPage(\"fsrv_promo\")');\n"
+                    "const hd=run(w, 'hostDrawer(\"fsrv_promo\")');\n"
+                    "const sd=run(w, 'srvDrawer(\"fsrv_promo\")');\n"
+                    "const ask=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_promo\",ack:false}; const s=renewAsk(srvById(\"fsrv_promo\")); POP=null; return s; })()');\n"
+                    "const plainSd=run(w, 'srvDrawer(\"fsrv_plain\")');\n"
+                    "const plainAsk=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_plain\",ack:false}; const s=renewAsk(srvById(\"fsrv_plain\")); POP=null; return s; })()');\n"
+                    "console.log(JSON.stringify({\n"
+                    "  hpReserve: hp.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+                    "  hdReserve: hd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+                    "  sdReserve: sd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+                    "  sdWorker: sd.includes('<b>worker</b>'),\n"
+                    "  askWorker: ask.includes('等 ssh、拉起 worker'),\n"
+                    "  askAffects: ask.includes('管整台主机：'),\n"
+                    "  askLossHold: ask.includes('续租完先不恢复放行'),\n"
+                    "  plainNoReserve: !plainSd.includes('data-kind=\"reserve\"'),\n"
+                    "  plainNoWorker: !plainSd.includes('<b>worker</b>'),\n"
+                    "  plainKa: plainAsk.includes('ssh 上去开保活'),\n"
+                    "}));\n"
+                )
+                p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                res = json.loads(p.stdout.strip())
+                for k, v in res.items():
+                    self.assertTrue(v, f"#907 端到端断言失败 {k}: {res}")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")

@@ -88,6 +88,7 @@ PROBE = HERE / "fleet_probe.sh"
 GUARD = HERE / "fleet_guard.sh"
 GUARD_RETRY_S = 1800            # 保活守护没开成或尝试过重开：隔这么久再试
 GUARD_ZERO_S = 600              # 至少两次有效探测、跨这么久一直无 GPU 活动才重开
+DEFAULT_LEASE_DAYS = 7          # 平台作业默认每期天数（[fleet] 未显式配置时的唯一默认值）
 TICK = 60                       # 看板每轮间隔；连不上的服务器隔这么久再试一次（掉线判定与看板主机同一规则：health.link_step）
 MERGE_S = 2 * 3600              # 租期提醒：相差这么久以内到期的合成一条
 LEASE_BOOT_TOL_S = 600          # boot.json created 比现有容器启动时间晚超此阈值（秒）才视为新一期作业，防同容器时钟偏差抖动
@@ -141,7 +142,7 @@ def conf(path: Path | None = None) -> dict | None:
     f = d.get("fleet")
     if not f:
         return None
-    c = {"interval": 600, "lease_days": 7, "private_pools": [], "private_max": None, "public_max": None,
+    c = {"interval": 600, "lease_days": DEFAULT_LEASE_DAYS, "private_pools": [], "private_max": None, "public_max": None,
          "keepalive": ["keep_alive"], "keepalive_cmd": None, "guard_idle_min": 60, "guard_watch_min": 5,
          "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
          "auto_renew_ignore_mine_lw": False,
@@ -1147,10 +1148,10 @@ def _guard_track(s: dict, st: dict, cfg: dict, t: float, a: dict | None, prev: f
     """保存这一轮连续零利用率的起点。新容器、进程、卡数、缺样或任何活动都打断旧证据。
     停了没开成的缺口（guard_gap）只在见到肯定的变化时清：换了容器、GPU 上有了负载、借用中、关了守护；没探到的那次不动它。"""
     gap = st.get("guard_gap")
-    if gap and (borrowed(s) or not guard_on(s, cfg) or a and (a["state"] != "idle" or a["started"] != gap.get("container"))):
+    if gap and (borrowed(s) or is_promoted_fleet(s) or not guard_on(s, cfg) or a and (a["state"] != "idle" or a["started"] != gap.get("container"))):
         st.pop("guard_gap")
     stall = _guard_stall(a or {})
-    if not stall or borrowed(s) or not guard_on(s, cfg):
+    if not stall or borrowed(s) or is_promoted_fleet(s) or not guard_on(s, cfg):
         st.pop("guard_zero", None)
         return
     z = st.get("guard_zero") or {}
@@ -1530,9 +1531,11 @@ def holder_notify_accounts(s: dict) -> list[str]:
     - 经 users.person_notify_accounts 排除管理员账号，避免「持有人即管理员」收到两份推送。"""
     if not s or s.get("mine"):
         return []
-    from .config import host_pool
+    from .config import fleet_host_id, host_pool
     try:
-        if host_pool(str(s["id"])) is not None:
+        sid = str(s["id"])
+        hid = fleet_host_id(s)
+        if host_pool(sid) is not None or (hid and hid != sid and host_pool(hid) is not None):
             return []
     except ConfigError:
         pass

@@ -176,8 +176,9 @@ def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None
     if fleet_servers is not None:
         if fleet_server_for_host(h, servers=fleet_servers) is not None:
             return "scm"
-    elif fleet_ids is None and fleet_server_for_host(h) is not None:
-        return "scm"
+    elif fleet_ids is None or bool(fleet_ids):
+        if fleet_server_for_host(h) is not None:
+            return "scm"
     if h.get("lease_until") or h.get("lease_days"):
         return "other"
     return "none"

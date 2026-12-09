@@ -734,6 +734,7 @@ def _quota_context(cfg: dict) -> dict:
     hosts_by_id = {e["id"]: e for e in (snapshot() or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     sl = FB.slots(cfg)
     active_ids = {s["id"] for s in sl}
+    host_id_by_sid = {s["id"]: C.fleet_host_id(s) for s in sl}
     by_jid: dict[str, tuple[str | None, dict | None]] = {}
     by_name_pool: dict[tuple[str, str], str] = {}
     for s in sl:
@@ -750,7 +751,8 @@ def _quota_context(cfg: dict) -> dict:
             g = FB._pos_gpus(row.get("gpu"))
             if g is not None:
                 plat_gpu[str(row["id"])] = g
-    return {"boots": boots, "sts": sts, "hosts": hosts_by_id, "by_jid": by_jid, "by_name_pool": by_name_pool, "plat_gpu": plat_gpu}
+    return {"boots": boots, "sts": sts, "hosts": hosts_by_id, "host_id_by_sid": host_id_by_sid,
+            "by_jid": by_jid, "by_name_pool": by_name_pool, "plat_gpu": plat_gpu}
 
 
 def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict,
@@ -1424,7 +1426,7 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
             if sid and boot_rec is None:
                 boot_rec = ctx["boots"].get(sid)
         state_rec = ctx["sts"].get(sid) if sid else None
-        host = ctx["hosts"].get(sid) if sid else None
+        host = ctx["hosts"].get(ctx["host_id_by_sid"].get(sid, sid)) if sid else None
         live_u = extra_g.get(j.get("id")) if j.get("id") in extra_g else extra_g.get(jid)
         detail = {"gpu": live_u} if live_u is not None else None
         g_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, state_rec=state_rec,
@@ -1816,7 +1818,11 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lamb
 def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_mine) -> tuple[dict | None, list[dict], str | None]:
     """关机、换人：核对要停掉的那台。先探一次（按 _need_ack 的规则，在跑、未识别、没探到的要勾过确认），再在平台上找到它运行中的作业。
     返回 (作业, 角色, 探到的状态)。关机时连不上、平台上也没有它运行中的作业（多半已被平台停掉）：作业 None，只在看板上标关机。"""
-    st, what = (probe_mine if old.get("mine") else probe)(old["id"])
+    if C.is_fleet_worker_managed(old):
+        hid = C.fleet_host_id(old) or old["id"]
+        st, what = probe_mine(hid, borrowed=F.borrowed(old)) if probe_mine is _probe_mine else probe_mine(hid)
+    else:
+        st, what = probe(old["id"])
     _need_ack(kind, old, st, what, ack, "什么都没动", _lw(old))
     r.human()
     run = [j for j in cli.jobs(old["job"]) if j.get("taskName") == old["job"] and j.get("poolName") == old["pool"] and _running(j)]

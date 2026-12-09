@@ -574,6 +574,129 @@ pool = "{PUB}"
         self.assertEqual(ka_calls, [])
         self.assertEqual(m_begin.call_count, 0)
 
+    def test_pre_review_regression_probes(self):
+        """对抗预审回归：覆盖 health(fleet_ids) 平台探测、默认 lease_days=7 自动预备、host_platform(fleet_ids)、
+        renew.check 异 ID busy 拦截、public_fixed 去重、holder_notify_accounts、quota_usage/_pool_running_gpus、_old_job 与 _guard_track。"""
+        self._write_base_hosts()
+        # 为 CC 绑定普通用户 carol，测试已入池异 ID 升格机 fsrv_addr（h_legacy_addr）绝不误推给普通持有人
+        with mock.patch.object(U, "_check_bind"):
+            U.add("carol", "user", "boss", person="CC")
+        self._promote_new_into_pool()
+
+        raw = CF._read_toml(self.hosts_path)
+        raw_by_id = {h["id"]: h for h in raw["hosts"]}
+        fcfg = F.conf()
+        fids = {str(s["id"]) for s in fcfg["servers"]}
+        srvs = {s["id"]: s for s in fcfg["servers"]}
+        active = {h["id"]: h for h in CF.active_hosts()}
+        now = time.time()
+
+        # 1c. host_platform 传入非空 fleet_ids 时仍能经 (ssh, port) 识别异 ID 旧升格机为 scm
+        self.assertEqual(CF.host_platform(raw_by_id["h_legacy_addr"], fleet_ids=fids), "scm")
+        # 显式传空集 fleet_ids=set() 时不误判普通外租机
+        self.assertEqual(CF.host_platform(raw_by_id["rent_ext"], fleet_ids=set()), "other")
+
+        # 1a. O.health(..., fleet_ids=fids) 生产主路径对掉线升格机正确回退探测 [fleet].platform
+        e_down = O._host_entry(active["fsrv_new"], None, "ssh timeout", False, None, self.d, now)
+        probed_urls: list[str] = []
+        # 连续失败满 DOWN_S 触发掉线与 platform probe
+        O.health([e_down], active, now - 600, probe=lambda u: probed_urls.append(u) or True, fleet_ids=fids)
+        O.health([e_down], active, now, probe=lambda u: probed_urls.append(u) or True, fleet_ids=fids)
+        self.assertEqual(probed_urls, [self.plat.url])
+
+        # 2. renew.check() 传入 busy={"fsrv_addr"} 时正确拦截异 ID 升格机 h_legacy_addr，不误发 deadline
+        e_addr = O._host_entry(active["h_legacy_addr"], {
+            "status": self._worker_status(t=now, started=now - 9 * 86400),
+            "clock": int(now),
+        }, None, False, None, self.d, now)
+        e_addr["lease_end"] = now + 8 * 3600
+        drains: list[str] = []
+        R.check(
+            [e_addr], active, now,
+            reserve_fn=lambda hid, end, auto=False: drains.append(hid) or R.reserve(hid, end, auto=auto, ovr=lambda *a, **k: 0),
+            ovr=lambda *a, **k: 0,
+            busy={"fsrv_addr"},
+        )
+        self.assertEqual(drains, [])
+        self.assertIsNone(e_addr.get("renew"))
+
+        # 3. fleetboot.public_fixed() 严格排除异 ID 升格机 h_legacy_addr，防止使用记录双份重复写入
+        pf_ids = [x["id"] for x in FB.public_fixed(fcfg, [])]
+        self.assertNotIn("h_legacy_addr", pf_ids)
+        self.assertNotIn("fsrv_new", pf_ids)
+        self.assertNotIn("fsrv_old", pf_ids)
+
+        # 4a. holder_notify_accounts 对已入池的异 ID 升格机 fsrv_addr 返回 []（不打扰普通持有人 carol）
+        self.assertEqual(F.holder_notify_accounts(srvs["fsrv_addr"]), [])
+
+        # 4b. quota_usage 与 _pool_running_gpus 对异 ID 升格机 h_legacy_addr 的 4 卡实时 worker 快照均准确记 4 卡
+        gpus4 = [{"i": k, "name": "A100", "total": 80000, "used": 2000, "util": 0, "uuid": f"GPU-{k}"} for k in range(4)]
+        st4 = self._worker_status(t=now, started=now - 3600)
+        st4["info"]["gpus"] = gpus4
+        e_addr_4g = {
+            "id": "h_legacy_addr", "label": "旧升格同地址", "worker_up": True, "age": 5.0,
+            "lan_off": False, "error": None, "health": {"state": "ok", "fails": 0, "since": None, "why": None},
+            "status": st4,
+        }
+        q_res = FB.quota_usage(fcfg, hosts=[e_addr_4g], sts={}, boots={})
+        self.assertEqual(q_res["by_id"]["fsrv_addr"], 4)
+        with mock.patch.object(FO, "snapshot", return_value={"hosts": [e_addr_4g]}):
+            tot, by_jid = FO._pool_running_gpus(
+                [{"id": "j_addr", "taskName": "CC", "poolName": PUB, "runningCount": 1}],
+                fcfg, priv=False,
+            )
+        self.assertEqual(by_jid["j_addr"], 4)
+        self.assertEqual(tot, 4)
+
+        # 4c. _old_job 对升格机 fsrv_new 调用 probe_mine(hid) 而非 probe(sid)
+        called_probe: list[tuple[str, str]] = []
+        cli = P.Client(self.plat.url)
+        cli.login("u", "pw", cli.captcha())
+        FO._old_job(
+            FO._Run(0), cli, "renew", srvs["fsrv_new"], ack=[],
+            probe=lambda sid: called_probe.append(("probe", sid)) or ("idle", ""),
+            probe_mine=lambda hid, **kw: called_probe.append(("probe_mine", hid)) or ("idle", ""),
+        )
+        self.assertEqual(called_probe, [("probe_mine", "fsrv_new")])
+
+        # 4d. _guard_track 对升格机清理残留 guard_gap 与 guard_zero
+        gst = {"guard_gap": {"container": 123}, "guard_zero": {"identity": ["x"], "container": 123, "since": now - 900}}
+        F._guard_track(srvs["fsrv_new"], gst, fcfg, now, {"state": "idle", "started": 123, "manual_guard": {"identity": ["x"], "target": ["x"], "at": 0}}, now - 600)
+        self.assertNotIn("guard_gap", gst)
+        self.assertNotIn("guard_zero", gst)
+
+        # 1b. [fleet] 与模板均未显式写 lease_days（走默认 7 天）时，新升格机仍能算出 lease_end 并触发自动预备
+        with tempfile.TemporaryDirectory() as td2:
+            hf2 = Path(td2) / "hosts.toml"
+            hf2.write_text(
+                f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\n'
+                f'[[fleet.servers]]\nid = "fsrv_def7"\nholder = "GG"\njob = "GG"\n'
+                f'ssh = "root@198.51.100.27"\nport = 15007\npool = "{PRIV}"\n'
+                f'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(td2) / "st"), "LABMON_HOSTS": str(hf2), "LABMON_LAN": "on"}):
+                with mock.patch.object(LS, "primary", return_value=True):
+                    PO.promote_fleet_server("fsrv_def7", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
+                raw2 = CF._read_toml(hf2)
+                self.assertEqual(raw2["hosts"][0].get("lease_days"), F.DEFAULT_LEASE_DAYS)
+                act2 = {h["id"]: h for h in CF.active_hosts()}
+                e7 = O._host_entry(act2["fsrv_def7"], {
+                    "status": self._worker_status(t=now, started=now - 6.5 * 86400),
+                    "clock": int(now),
+                }, None, False, None, Path(td2), now)
+                O.health([e7], act2, now, fleet_ids={"fsrv_def7"})
+                self.assertIsNotNone(e7.get("lease_end"))
+                res7: list[str] = []
+                R.check(
+                    [e7], act2, now,
+                    reserve_fn=lambda hid, end, auto=False: res7.append(hid) or R.reserve(hid, end, auto=auto, ovr=lambda *a, **k: 0),
+                    ovr=lambda *a, **k: 0,
+                    busy=(),
+                )
+                self.assertEqual(res7, ["fsrv_def7"])
+                self.assertIsNotNone(e7.get("auto_res"))
+
 
 if __name__ == "__main__":
     unittest.main()
