@@ -722,6 +722,7 @@ borrow_by = "ME"
         self.assertEqual(h_only_bnd["renew"]["stage"], "draining")
 
         # 4) gentle 失败熔断后 renew.check 在 t < dl 自动解挂 idle_fast drain 回 deadline
+        R.cancel("p2", ovr=lambda *a, **kw: 0)
         end_far = now + 10 * 3600
         R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
         FO._finish_auto_try("m1", round(end_far), "gentle", ok=False, err="boom", t=now)
@@ -732,6 +733,8 @@ borrow_by = "ME"
         self.assertIn(("rm", "drain", "m1"), ovrs)
 
         # 4b) 零乒乓不变式回归（C_unlock ∩ C_lock == ∅）：idle_fast + is_skipped / idle_fast + not auto_en 连续 2 轮零抖动
+        # 清理前序子段在 m1 遗留的 gentle 熔断记录，确保场景 A/B 各自独立纯净
+        F.save_json(F.state_file("auto_renew.json"), {})
         # 场景 A：idle_fast + 本期不续（is_skipped=True）→ 第 1 轮撤回 deadline 零重锁，第 2 轮零 SSH / 零通知
         R.cancel("m1", ovr=lambda *a, **kw: 0)
         R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
