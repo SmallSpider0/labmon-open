@@ -1145,7 +1145,7 @@ function expiryHtml(h, now, {pre = true} = {}) {
 function expiryLine(h, y, hh, c, now) {
   const ex = expiryOf(h, now);
   if (!ex || ex.t < c.t0 || ex.t > c.t1) return "";
-  c.seen.add("expiry");
+  if (ex.t >= c.vt0 && ex.t <= c.vt1) c.seen.add("expiry");
   const x = c.X(ex.t);
   return `<line class="tl-expiry" data-expiry-kind="${esc(ex.kind)}" x1="${x}" x2="${x}" y1="${y}" y2="${y + hh}" stroke="var(--bad)" stroke-dasharray="4 3" stroke-width="1.5"/>`
     + `<rect class="tl-expiry-hit" x="${x - 4}" y="${y}" width="8" height="${hh}" fill="transparent" ${tip(ex.tip)}/>`;
@@ -1572,7 +1572,7 @@ const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="us
   <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted)" stroke-width="2.2" stroke-opacity=".55"/></pattern>
   <pattern id="hatchw" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--warn)" fill-opacity=".12"/><line x1="0" y1="0" x2="0" y2="5" stroke="var(--warn)" stroke-width="2" stroke-opacity=".6"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
-// c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些），
+// c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
 // o.under(c) 画完各行后调、结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
 // 多画（#650）：o.ov = k 时绘图区左右各多画 k 个窗口宽，给 draw、under 的 c 换成多画的范围（t0、t1、L、PW、cl、win 都按它，X 不变；vt0、vt1 仍是看的窗口），
 // lab 拿看的窗口。绘图区的东西（刻度、行的 draw、under、里程碑与现在线）各包在裁到绘图区的 <g class="tl-pan"> 里，之后只挪不画时改它们的平移（tlPan）。
@@ -1589,7 +1589,8 @@ function tlSvg(box, rows, o = {}) {
   const L = Math.round(Math.max(L0, Math.min(lw, narrow ? 128 : 200, W * (narrow ? .34 : .3)))), PW = W - L - R;
   TL.g = {L, PW, W, t0, t1};
   const X = t => L + PW * (t - t0) / (t1 - t0);
-  const c = {t0, t1, vt0: t0, vt1: t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: (a, b) => a != null && b != null && b > t0 && a < t1, seen};
+  const winVis = (a, b) => a != null && b != null && b > t0 && a < t1;
+  const c = {t0, t1, vt0: t0, vt1: t1, W, L, R, PW, narrow, X, cl: t => Math.max(L, Math.min(W - R, X(t))), win: winVis, vwin: winVis, seen};
   const k = o.ov || 0, bt0 = t0 - k * (t1 - t0), bt1 = t1 + k * (t1 - t0), xl = X(bt0), xr = X(bt1);
   const cb = !k ? c : {...c, t0: bt0, t1: bt1, L: xl, PW: xr - xl, W: xr + R, cl: t => Math.max(xl, Math.min(xr, X(t))), win: (a, b) => a != null && b != null && b > bt0 && a < bt1};
   const rowGap = (r, i) => !i ? 0 : r.sep ? (o.sepGap ?? 4) : (r.gap ?? 2);
@@ -1851,7 +1852,7 @@ function occBars(items, y, h, c, o) {
   const pad = lay.pad ?? 4, th = (h - pad) / lay.n, bh = Math.max(4, th - 1), now = TL.cfg.now();
   const drawOne = (x, k) => {
     const xa = c.cl(x.t0), w = Math.max(1.5, c.cl(x.t1) - xa - 1), yy = y + pad / 2 + k * th, st = OCC_BAR[x.st] || "done";
-    c.seen.add("occ_" + x.st);
+    if (c.vwin(x.t0, x.t1)) c.seen.add("occ_" + x.st);
     let r = jobBar(st, false, xa, yy, w, bh, x.st === "failed" ? "var(--bad)" : x.st === "stop" ? "var(--warn)" : o.color(x.p),
       st === "running" ? (c.cl(now) - xa) / w : 0, tip(o.text(x)));
     if (w > 56 && th >= 11.5) r += `<text x="${xa + 4}" y="${yy + bh / 2 + 3.5}" style="font-size:10px;pointer-events:none;fill:${st === "done" ? "#fff" : "var(--fg)"}">${esc(fit(o.label(x), w - 8, o.pre ? o.pre(x) : true))}</text>`;

@@ -1591,7 +1591,7 @@ function drawTimeline() {
       const two = packOf(l).n > 1 && !!parTag(l);
       return 26 + 7 * Math.min(4, multi ? gsOf(l).length : 0) + Math.max(textW(laneLabel(l) + laneTail(l, two)), two ? textW(parTag(l)) * 0.85 : 0);
     })]));
-  const seen = tlShow(box, rows, {markers: D.markers, more, under: depLines, lw, items: () => tlItems(gcolor([...used][0]))});
+  tlShow(box, rows, {markers: D.markers, more, under: depLines, lw, items: () => tlItems(gcolor([...used][0]))});
   const bar = document.getElementById("tlbar");
   if (bar) {
     let pre = "";
@@ -1608,7 +1608,7 @@ function drawTimeline() {
       pre += `<div class="seg"><button data-tlhf="all" class="${hf === "all" ? "on" : ""}">全部 ${allShown.length}</button><button data-tlhf="run" class="${hf === "run" ? "on" : ""}">仅运行中 ${runN}</button></div>`
         + `<select class="btn" data-tlhsel aria-label="按主机筛选时间线">${opts}</select>`;
     }
-    if (seen.has("dep")) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
+    if (depEdges().length) pre += `<button class="btn${depShow ? " on" : ""}" data-tldep aria-pressed="${depShow}" ${tip(depShow ? "已显示平时常驻的关键依赖虚线，点击隐藏（悬停任务条时仍高亮上下游）" : "已隐藏平时常驻的依赖线，点击显示（悬停任务条时仍高亮上下游）")}>依赖线</button>`;
     if (pre) bar.innerHTML = pre + bar.innerHTML;
   }
   const lg = document.getElementById("tllegend");
@@ -1661,7 +1661,7 @@ function depLines(c) {
   DEPH.pos = P; DEPH.edges = [];
   const E = depEdges().filter(([a, b]) => P[a] && P[b] && P[b].x0 >= P[a].x1 - 2 && !key.has(a + "\n" + b) && key.add(a + "\n" + b));
   if (!E.length) return "";
-  c.seen.add("dep");
+  if (E.some(([a, b]) => P[a].vis && P[b].vis)) c.seen.add("dep");
   const rows = {};
   for (const [id, p] of Object.entries(P)) (rows[p.r] ||= []).push([p.x0, id]);
   const lane = Object.values(rows).flatMap(xs => xs.sort((u, v) => u[0] - v[0]).slice(1).map((x, i) => [xs[i][1], x[1]]));     // 车道顺序：同一行相邻的两格
@@ -1774,12 +1774,12 @@ function hostRow(host, hb, ev, y, h, c) {
   let s = "";
   for (const sg of gpuS.segs) {
     const l = sg.map((p, i) => (i ? "L" : "M") + c.X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
-    c.seen.add("util");
+    if (c.vwin(sg[0][0], sg[sg.length - 1][0])) c.seen.add("util");
     s += `<path d="${l}L${c.X(sg[sg.length - 1][0])},${ub}L${c.X(sg[0][0])},${ub}Z" fill="var(--accent)" fill-opacity=".13"/><path d="${l}" fill="none" stroke="var(--accent)" stroke-width="1" stroke-opacity=".7"/>`;
   }
   for (const sg of cpuS.segs) {
     const l = sg.map((p, i) => (i ? "L" : "M") + c.X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
-    c.seen.add("cpu");
+    if (c.vwin(sg[0][0], sg[sg.length - 1][0])) c.seen.add("cpu");
     s += `<path d="${l}" fill="none" stroke="var(--cpu)" stroke-width="1.25" stroke-opacity=".9"/>`;
   }
   if (gpuS.pts.length || cpuS.pts.length) {
@@ -1790,7 +1790,7 @@ function hostRow(host, hb, ev, y, h, c) {
   const bs = ev ? hb.iv.filter(x => c.win(x.t0, x.t1)).map(x => ({x, xa: c.cl(x.t0), w: Math.max(2, c.cl(x.t1) - c.cl(x.t0))})).sort((a, b) => a.xa - b.xa) : [];
   let free = -Infinity;
   bs.forEach(({x, xa, w}, i) => {
-    c.seen.add(["down", "nospan", "ret", "ephoff"].includes(x.k) ? x.k : "warn");
+    if (c.vwin(x.t0, x.t1)) c.seen.add(["down", "nospan", "ret", "ephoff"].includes(x.k) ? x.k : "warn");
     s += bandRect(x.k, xa, y + h - 13, w, 8, tip(x.text));
     const room = Math.min(w, (bs.slice(i + 1).find(b => b.xa > xa + 40)?.xa ?? Infinity) - xa);     // 挨得很近的后一条本来也写不下标签
     if (room <= 40 || xa < free) return;
@@ -1801,7 +1801,7 @@ function hostRow(host, hb, ev, y, h, c) {
   const th = ev ? h - 4 : h;
   for (const x of hb.ticks) {
     if (x.t < c.t0 || x.t > c.t1) continue;
-    c.seen.add("restart");
+    if (x.t >= c.vt0 && x.t <= c.vt1) c.seen.add("restart");
     s += tickLine(c.X(x.t), y, th, x.k) + `<rect x="${c.X(x.t) - 4}" y="${y}" width="8" height="${th}" fill="transparent" ${tip(x.text)}/>`;
   }
   s += expiryLine(host, y, h, c, NOW);
@@ -1901,7 +1901,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
   for (const g of l.away || l.eph_spec || isSharedWait(l) ? [] : laneGaps(l, js, hb)) {     // 已关闭实例的归组车道、物理机共享认领行与待认领行不画车道空档
     if (!c.win(g.a, g.b)) continue;
     const xa = c.cl(g.a), xb = c.cl(g.b), gw = xb - xa, top1 = g.why[0];
-    c.seen.add("gap");
+    if (c.vwin(g.a, g.b)) c.seen.add("gap");
     const lab = top1 ? top1.short : "原因未记录";
     s += `<line x1="${xa}" x2="${xb}" y1="${y + h / 2}" y2="${y + h / 2}" stroke="var(--faint)" stroke-dasharray="2 3"/>`;
     if (gw > 34) {
@@ -1927,9 +1927,9 @@ function laneRow(l, hb, y, h, c, used, pk) {
       + (l.eph_spec ? `\n实例：${l.inst.get(j.lane) || j.lane}（已关闭）` : "")
       + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "")
       + (j.last_line ? "\n" + j.last_line.slice(0, 90) : "");
-    const yy = y + 3 + th * k;
-    (c.pos ||= {})[j.id] = {x0: c.X(a0), x1: c.X(e0), y: yy + bh / 2, yt: y, yb: y + h, r};     // 依赖连线（depLines）从这里取
-    c.seen.add(j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status);
+    const yy = y + 3 + th * k, vis = e0 >= c.vt0 && a0 <= c.vt1;
+    (c.pos ||= {})[j.id] = {x0: c.X(a0), x1: c.X(e0), y: yy + bh / 2, yt: y, yb: y + h, r, vis};     // 依赖连线（depLines）从这里取
+    if (vis) c.seen.add(j.hold ? "hold" : j.status === "failed" ? (j.killed ? "killed" : "failed") : j.status);
     // 运行中的填色到“现在”：条从开始画到预计结束，条上的百分比也是现在线在条上的位置（runFrac）；按步数比例会因启动、加载那段没有步数、多段任务只报当前这段而对不上（Issue #33），步数进度写在悬停里
     let out = `<g class="jg${DEPH.ch?.has(j.id) ? " on" : ""}" data-j="${esc(j.id)}">` + jobBar(j.status, j.hold, xa, yy, w, bh, col, j.status === "running" ? (c.cl(NOW) - xa) / w : 0, `class="j" data-id="${esc(j.id)}" ${tip(tt)}`);
     if (w > 56 && th >= 13) {     // 超 4 道压细后不写字，悬停照给完整信息（#178）
@@ -1956,7 +1956,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
       else {
         const w = Math.max(1.5, m.xe - m.xa);
         s += tlMoreBar(m.xa, yy, w, bh, m.items.map(it => `${it.j.id}（${stOf(it.j)[0]} · ${tsHM(it.t0)}→${tsHM(it.t1)}）`));
-        for (const it of m.items) (c.pos ||= {})[it.j.id] = {x0: c.X(it.t0), x1: c.X(it.t1), y: yy + bh / 2, yt: y, yb: y + h, r};
+        for (const it of m.items) (c.pos ||= {})[it.j.id] = {x0: c.X(it.t0), x1: c.X(it.t1), y: yy + bh / 2, yt: y, yb: y + h, r, vis: it.t1 >= c.vt0 && it.t0 <= c.vt1};
       }
     }
   }
@@ -1969,7 +1969,7 @@ function laneRow(l, hb, y, h, c, used, pk) {
     if (m && xa - m.x1 < 14) { m.xs.push(x); m.x1 = Math.max(m.x1, c.cl(x.t1)); } else cs.push({x0: xa, x1: c.cl(x.t1), xs: [x]});
   }
   for (const m of cs) {
-    c.seen.add("attempt");
+    if (m.xs.some(x => c.vwin(x.t0, x.t1))) c.seen.add("attempt");
     const n = m.xs.length, list = m.xs.slice(0, 8).map(x => `${ts(x.t0)} ${x.name}（${dur(x.t1 - x.t0)}${l.shared && !l.away && x.host ? ` · ${hostShort(hostOf(x.host))}` : ""}）`).join("\n");     // 时长按起止算（collect._attempts 只给 t0、t1）；共享清单的尝试画在池那一行时写是哪台
     s += attemptMark((m.x0 + m.x1) / 2, y + h - 6, n, `style="cursor:default" ${tip(`失败的尝试${n > 1 ? ` ${n} 次` : ""}（后来重跑成功的也留着）\n${list}${n > 8 ? `\n… 另 ${n - 8} 次` : ""}`)}`);
   }
