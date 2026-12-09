@@ -955,7 +955,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         with _C.flock(self.p.scratch_lock):
             self._note_scratch(r.get("project"), r.get("name"), r.get("pid"))
             _C.write(base + ".ok", json.dumps({"gpus": [c["uuid"] for c in gpus], "accel": _M.accel_kind(gpus), "t": _C.time.time(), "cpus": self.cpus_for(r),
-                                            "ngpu": ng_run, "shared": self.shared_root(),
+                                            "ngpu": ng_run, "excl": r.get("excl"), "shared": self.shared_root(),
                                             **({"master_port": mport} if mport else {}),
                                             **({"adj": _C.GUEST_ADJ} if self.guest() else {}),
                                             **({"nice": nice_inc} if nice_inc else {})}))
@@ -989,43 +989,47 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if n and n >= lv:
             self.par_hi[k] = (n, now)
 
-    def idle_gpu_cards(self, allowed=None):
-        """当前主机上真正纯空且可放任务的 GPU 物理卡号列表（无在跑非占位任务、无 ext、无独占/成组留卡、无外部占卡/卡住保活、非 MPS，#889）。"""
-        gs = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps" and g.get("i") is not None]
-        if not gs:
-            return []
-        busy_u = set()
-        for j in self.running.values():
-            if _C.is_hold(j.get("name")):
-                continue
-            if j.get("excl") == "host":
-                return []
-            busy_u.update(j.get("gpus") or ())
-        ext_vals = self.ext.values() if isinstance(self.ext, dict) else (self.ext or ())
-        for j in ext_vals:
-            if isinstance(j, dict) and not _C.is_hold(j.get("name")):
-                busy_u.update(j.get("gpus") or ())
-        for h in self.excl_hold.values():
-            hc = h.get("cards") or ()
-            if "*" in hc:
-                return []
-            busy_u.update(hc)
-        for h in self.gang_hold.values():
-            for c in (h.get("cards") or ()):
-                if isinstance(c, dict) and c.get("uuid"):
-                    busy_u.add(c["uuid"])
-        busy_u |= {u for u, v in (self.other.get("unacct") or {}).items() if (v.get("busy") if isinstance(v, dict) else bool(v))}
-        busy_u |= {u for u in self.back_last if u not in ("ram", "cpu")}
+    def _ext_busy_uuids(self, gp=None):
+        """此刻被外部进程/外部显存/外部不可停保活/卡住保活占用的 GPU UUID 集合（idle_gpu_cards 与 snapshot 共用，#889）。"""
+        other = self.other or {}
+        busy = {u for u, v in (other.get("ka") or {}).items() if v}
+        unacct = other.get("unacct") or {}
+        for u, mb in (other.get("vram") or {}).items():
+            uv = unacct.get(u)
+            non_busy_unacct = 0.0 if (isinstance(uv, dict) and uv.get("busy")) else float((uv.get("deduct") if isinstance(uv, dict) else 0.0) or 0.0)
+            if max(0.0, float(mb or 0.0) - non_busy_unacct) > 1e-6:
+                busy.add(u)
         ka_st = self.ka_stuck()
-        u2i = {g["uuid"]: int(g["i"]) for g in gs if g.get("uuid")}
-        for gp in (self.gp or ()):
-            uu = gp.get("uuid")
-            if not uu:
-                continue
-            ow = gp.get("owner")
-            if ow == "other" or (ow == "keepalive" and _K.ka_card_stuck(ka_st, u2i.get(uu))):
-                busy_u.add(uu)
-        return sorted(int(g["i"]) for g in gs if g.get("uuid") not in busy_u and (allowed is None or int(g["i"]) in allowed))
+        u2i = {g["uuid"]: int(g["i"]) for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+        for src in (self.gp or (), gp or ()):
+            for g in src:
+                if not isinstance(g, dict):
+                    continue
+                uu = g.get("uuid")
+                if not uu:
+                    continue
+                ow = g.get("owner")
+                if ow == "other" or g.get("ka") or (ow == "keepalive" and _K.ka_card_stuck(ka_st, u2i.get(uu))):
+                    busy.add(uu)
+        return busy
+
+    def idle_gpu_cards(self, allowed=None, *, min_cards=1):
+        """当前主机上真正纯空且可放任务的 GPU 物理卡号列表（委托唯一纯函数 worker.pure.idle_gpu_cards，#889）。"""
+        unacct = (self.other or {}).get("unacct") or {}
+        unacct_busy = {u: v for u, v in unacct.items() if (v.get("busy") if isinstance(v, dict) else bool(v))}
+        ext_vals = list(self.ext.values()) if isinstance(self.ext, dict) else list(self.ext or ())
+        S = {
+            "cards": self.info.get("gpus") or (),
+            "jobs": list(self.running.values()),
+            "ext": ext_vals,
+            "holds": self.excl_hold,
+            "gholds": self.gang_hold,
+            "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
+            "unacct": unacct_busy,
+            "unacct_info": unacct_busy,
+            "ext_busy": self._ext_busy_uuids(),
+        }
+        return _P.idle_gpu_cards(S, allowed=allowed, min_cards=min_cards)
 
     def par_gate(self, r, now, dry=False, running_n=None):
         """并行清单加行的门槛（#147/#889）：这条清单已有行在跑时，再加一行要过它（第一行不过，同以前）。返回 (能放的卡号或 None 不限, 不加的原因或 None)。
@@ -1041,9 +1045,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if not n:
             return None, None
         allowed = r["q"].get("gpus") if r["kind"] == "queue" else None
-        all_gpus = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
         ng_need = int(r.get("ngpu") or 0)
-        pure_empty = self.idle_gpu_cards(allowed) if (len(all_gpus) >= 2 and ng_need > 0) else []
+        pure_empty = self.idle_gpu_cards(allowed, min_cards=2) if ng_need > 0 else []
         avail_empty = pure_empty if not dry else pure_empty[max(0, (n - actual_n) * max(1, ng_need)):]
         can_empty = ng_need > 0 and len(avail_empty) >= ng_need
         cards, why = self.local_cards()
@@ -1450,8 +1453,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
         jh = _Q.hints(cmd)
         if not cmd:                               # 清单与 old["cmd"] 都缺失时从上一份状态兜底资源提示，避免记账与绑核恢复丢字段
-            if old.get("gpus") == []:
-                jh["ngpu"] = 0
+            if isinstance(old.get("gpus"), list):
+                jh["ngpu"] = len(old["gpus"])
             for fk in ("vram", "cpus", "est_min", "tag", "io", "gang", "gn"):
                 if old.get(fk) is not None and not jh.get(fk):
                     jh[fk] = old[fk]
@@ -1476,6 +1479,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
+        if job.get("excl") is None and (job.get("ngpu") or 0) >= 2:
+            job["share_gpu"] = True
         # 停止/人工终止/作废请求已发时收尾照原规则记；但 orphan 孤儿清理绝不置 stopping=True，避免重启后把正常完赛任务误重排（#889）
         if (job["gang_stop"] and job["gang_stop"].get("sent")) or (job.get("killing") and job["killing"].get("kind") != "orphan"):
             job["stopping"] = True
@@ -1604,25 +1609,34 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             pid = int(r.get("pid") or 0)
             req = _Q.new_req("slot", key, r.get("project") or "?", r.get("name") or rid, id=rid, pid=pid, ngpu=int(r.get("gpus", 1)),
                           vram=float(r.get("vram") or 0), ram=float(r.get("ram") or 0), tag=r.get("tag"), excl=r.get("excl"),
+                          share_gpu=bool(r.get("share_gpu")),
                           stop=r.get("stop") or "term", cmd=r.get("cmd", ""), log=r.get("log"), t=r.get("t") or _C.time.time(), est_min=r.get("est_min"),
                           cpus=r.get("cpus"), io=r.get("io"))
-            if _C.cmdline(pid) is None:              # 申请方已经没了（含放行后跑完、崩溃）
+            ok = _C.read(base + ".ok")
+            old = self.prev.get((None, None, req["name"], pid), {}) if ok else {}
+            if _C.cmdline(pid) is None and not (ok and old.get("killing") and _OS.is_pgrp_alive(pid, is_slot=True, skip_pgids=self.ka_mine_pgids())):
                 for ext in (".req", ".ok", ".why"):
                     if os.path.exists(base + ext):
                         os.remove(base + ext)
                 continue
-            ok = _C.read(base + ".ok")
-            if ok:                                # 上一个 worker 放行过：接着盯
-                old = self.prev.get((None, None, req["name"], pid), {})
+            if ok:                                # 上一个 worker 放行过：接着盯并严格保留原独占模式（防升级接管旧版多卡单元被新默认误作废，#889）
                 try:
                     ok_d = json.loads(ok)
                     gpus = ok_d.get("gpus", [])
                 except ValueError:
                     ok_d, gpus = {}, []
+                if "excl" in old:
+                    excl_eff = old["excl"]
+                elif isinstance(ok_d, dict) and "excl" in ok_d:
+                    excl_eff = ok_d["excl"]
+                else:
+                    raw_excl = r.get("excl")
+                    excl_eff = raw_excl if raw_excl in ("gpu", "host") else None
+                share_eff = bool(req.get("share_gpu") or (excl_eff is None and req["ngpu"] >= 2))
                 use = dict(old.get("use") or {})
                 use.pop("sus_on", None)
                 mport = ok_d.get("master_port") or old.get("master_port")
-                self.running[key] = dict(req, t0=os.path.getmtime(base + ".ok"), gpus=gpus, use=use,
+                self.running[key] = dict(req, excl=excl_eff, share_gpu=share_eff, t0=os.path.getmtime(base + ".ok"), gpus=gpus, use=use,
                                          est=old.get("est") or _S.estimate(self.hist, req, resets=getattr(self, "hist_resets", None)),
                                          pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
                                          io_sus=old.get("io_sus"), oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"),

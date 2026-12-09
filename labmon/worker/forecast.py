@@ -35,46 +35,11 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     owner = {c["uuid"] for c in S["cards"] if c["ka"]}
     if owner_extra:
         owner |= set(owner_extra)
-    sim_ext_busy = set(S.get("sim_ext_busy") or ())
-    for c in S["cards"]:
-        non_busy_unacct = 0.0 if c.get("unacct_busy") else float(c.get("unacct_mb") or 0.0)
-        if max(0.0, float(c.get("other") or 0.0) - non_busy_unacct) > 1e-6 or c.get("ka"):
-            sim_ext_busy.add(c["uuid"])
-    for ex in S.get("ext") or ():
-        if isinstance(ex, dict) and not _C.is_hold(ex.get("name")):
-            sim_ext_busy.update(ex.get("gpus") or ())
-    for gp in S.get("gp") or ():
-        if isinstance(gp, dict) and gp.get("uuid") and gp.get("owner") == "other":
-            sim_ext_busy.add(gp["uuid"])
+    ext_busy = _P.ext_busy_cards(S)
     return dict(S, cards=cards,
                 jobs=[dict(j) for j in S["jobs"]], ext=[], gp=[], cpu=None, holds={}, owner=owner,
-                unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}), sim_ext_busy=sim_ext_busy,
+                unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}), ext_busy=ext_busy,
                 cut=cut, brief=True, gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
-
-
-def _sim_idle_gpu_cards(S, allowed=None):
-    """推演快照 S 下当前真正纯空的非 MPS 卡物理序号列表（与 core.idle_gpu_cards 同口径，#889）：
-    排除任意非占位在跑/已排任务的卡（遇整机独占返回空）、holds/gholds、owner、unacct、unacct_info 与初始外部占卡 sim_ext_busy。"""
-    gs = [c for c in (S.get("cards") or ()) if isinstance(c, dict) and c.get("backend") != "mps"]
-    if len(gs) < 2:
-        return []
-    busy_u = set(S.get("owner") or ()) | set(S.get("unacct") or ()) | set(S.get("unacct_info") or ()) | set(S.get("sim_ext_busy") or ())
-    for y in S.get("jobs") or ():
-        if y.get("hold"):
-            continue
-        if y.get("excl") == "host":
-            return []
-        busy_u.update(y.get("gpus") or ())
-    for h in (S.get("holds") or {}).values():
-        hc = h.get("cards") or ()
-        if "*" in hc:
-            return []
-        busy_u.update(hc)
-    for h in (S.get("gholds") or {}).values():
-        for c in (h.get("cards") or ()):
-            if isinstance(c, dict) and c.get("uuid"):
-                busy_u.add(c["uuid"])
-    return sorted(int(c["i"]) for c in gs if c.get("uuid") not in busy_u and (allowed is None or int(c["i"]) in allowed))
 
 
 def uwin_stale_card_cap(uwin_samples, init_jobs, now, recent_end=None):
@@ -378,7 +343,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             return cand["allowed"], True
         if not cand.get("gpar_empty") or cand.get("hold") or cand["ngpu"] <= 0:
             return None, False
-        em = _sim_idle_gpu_cards(S_probe, cand["allowed"])
+        em = _P.idle_gpu_cards(S_probe, cand["allowed"], min_cards=2)
         if len(em) >= cand["ngpu"]:
             return em, True
         return None, False
@@ -482,7 +447,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 rem_slots = max(0, par_q - busy.get(k, 0) - xb - base_slots)
                 extra_empty = 0
                 if eff_gpar_empty and eff_wpar is not None and rem_slots > 0:
-                    dyn_e = len(_sim_idle_gpu_cards(S, eff_allowed))
+                    dyn_e = len(_P.idle_gpu_cards(S, eff_allowed, min_cards=2))
                     if dyn_e > 0:
                         extra_empty = min(rem_slots, dyn_e)
                 win, first_dead = _Q.pick_window_indices(rem, q["jobs"], q["project"], par_q, base_slots + extra_empty, dset)   # 窗口（同 next_jobs，#870）
@@ -1646,7 +1611,14 @@ class ForecastMixin:
                 if (q.get("par") or 1) > 1 and run_by_lane.get(q["key"])
                 and _P.cfs_exempt_lane(th_info, q["project"], run_by_lane[q["key"]])
             )
-        gpar_empty_cards = frozenset(self.idle_gpu_cards()) if gpar_empty_lanes else frozenset()
+        gpar_empty_cards = frozenset(self.idle_gpu_cards(min_cards=2)) if gpar_empty_lanes else frozenset()
+        if gpar_empty_lanes:
+            ext_vals = self.ext.values() if isinstance(self.ext, dict) else (self.ext or ())
+            gpar_ext_busy = frozenset(self._ext_busy_uuids()) | frozenset(
+                u for ex in ext_vals if isinstance(ex, dict) and not _C.is_hold(ex.get("name")) for u in (ex.get("gpus") or ())
+            )
+        else:
+            gpar_ext_busy = frozenset()
         spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
         lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
         g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
@@ -1681,7 +1653,7 @@ class ForecastMixin:
                                    [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
                                    now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
-        key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
+        key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, stale_cap_cards,
                 # 共享清单（#581）：积压推演机换了、别处认领着的行（及其所在主机 plan 里的预计结束，按分取整）变了当轮重推；
                 # 本机推积压时另看别的消费者领不领（take）与报的容量快照（room_key 取粗，#671 PR2）：只让积压推演机重推，别的成员不随它变

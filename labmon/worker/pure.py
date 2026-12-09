@@ -803,6 +803,53 @@ def cfs_exempt_lane(th, project, running_names):
     )
 
 
+def ext_busy_cards(S):
+    """快照 S 中此刻被外部进程/外部显存/外部不可停保活/旧队列占用的 GPU UUID 集合（pure.idle_gpu_cards 与 forecast.sim_snapshot 唯一实现，#889）。"""
+    busy = set(S.get("ext_busy") or ())
+    for c in S.get("cards") or ():
+        if not isinstance(c, dict) or not c.get("uuid"):
+            continue
+        non_busy_unacct = 0.0 if c.get("unacct_busy") else float(c.get("unacct_mb") or 0.0)
+        if max(0.0, float(c.get("other") or 0.0) - non_busy_unacct) > 1e-6 or c.get("ka"):
+            busy.add(c["uuid"])
+    for ex in S.get("ext") or ():
+        if isinstance(ex, dict) and not (ex["hold"] if "hold" in ex else is_hold(ex.get("name"))):
+            busy.update(ex.get("gpus") or ())
+    for gp in S.get("gp") or ():
+        if isinstance(gp, dict) and gp.get("uuid") and (gp.get("owner") == "other" or gp.get("ka")):
+            busy.add(gp["uuid"])
+    return busy
+
+
+def idle_gpu_cards(S, allowed=None, *, min_cards=1):
+    """快照 S 下当前真正纯空且可放任务的非 MPS GPU 物理卡号列表（core.py 与 forecast.py 唯一实现，#889）：
+    排除任意非占位在跑/已排任务的卡（遇整机独占返回空）、holds（遇 "*" 返回空）、gholds、
+    owner、unacct、unacct_info 及唯一外部占卡集合 ext_busy_cards(S)。
+    min_cards：要求主机至少具备这么多张非 MPS 卡（CFS 限流空卡豁免传 2）。"""
+    gs = [c for c in (S.get("cards") or ()) if isinstance(c, dict) and c.get("backend") != "mps" and c.get("i") is not None]
+    if len(gs) < min_cards:
+        return []
+    busy_u = set(S.get("owner") or ()) | set(S.get("unacct") or ()) | set(S.get("unacct_info") or ()) | ext_busy_cards(S)
+    for y in S.get("jobs") or ():
+        if not isinstance(y, dict):
+            continue
+        if y["hold"] if "hold" in y else is_hold(y.get("name")):
+            continue
+        if y.get("excl") == "host":
+            return []
+        busy_u.update(y.get("gpus") or ())
+    for h in (S.get("holds") or {}).values():
+        hc = h.get("cards") or ()
+        if "*" in hc:
+            return []
+        busy_u.update(hc)
+    for h in (S.get("gholds") or {}).values():
+        for c in (h.get("cards") or ()):
+            if isinstance(c, dict) and c.get("uuid"):
+                busy_u.add(c["uuid"])
+    return sorted(int(c["i"]) for c in gs if c.get("uuid") not in busy_u and (allowed is None or int(c["i"]) in allowed))
+
+
 def shared_wait_tier(cw):
     """算力池共享清单多主机等待项合并优先级分档（pool.py 与 collect._shared_view 唯一实现，#889）：
     直接复用唯一实现 wait_state(cw) == "nofit"（完整覆盖 _NOFIT_CODES 与全部规格不符关键词）：

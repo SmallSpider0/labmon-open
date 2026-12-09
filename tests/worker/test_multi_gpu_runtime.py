@@ -1329,6 +1329,179 @@ class PreReviewSweepRegressionTest(UnitBase):
             j1_d = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
             self.assertGreaterEqual(j1_d["t0"], now30 + self.m.GPAR_TRANSIENT_S - 1)
 
+    def test_zero_mb_other_gpu_proc_blocks_cfs_exempt_in_live_and_forecast_and_plan_key(self):
+        """PR #900 R4 P1-1（模式 A）：两卡机 GPU 1 存在 owner='other', mb=0 外部进程时，真实 par_gate 与推演 forecast 均拒绝 CFS 空卡豁免且 plan_key 当轮失效。"""
+        self._set_cards([(40960, 40960), (40960, 40960)])
+        now = self.hosts.now()
+        q = dict(self.hosts.queues({"zmb": ["# labmon: par=2", "j0|x   # vram=10 est_min=30", "j1|x   # vram=10 est_min=30"]}, "pa")[0], par=2)
+        os.makedirs(q["state"], exist_ok=True)
+        self.w.qlists[q["key"]] = (None, [(n, self.m.hints(c)) for n, c in self.m.list_jobs(q)])
+        k_j0 = self.m.run_key(q, "j0")
+        self.w.running = {
+            k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now - 60, "est_min": 30.0, "ngpu": 1,
+                   "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 61},
+        }
+        self.w.gp = []
+        self.w.other["vram"] = {}
+        self.w.plan_key = None
+        th_other = {"since": now - 120, "for": 120, "thr": 40.0, "alert": False,
+                    "over": [{"project": "pb", "name": "other_x", "cores": 12.0, "give": 4}], "other": 0.0}
+        r_j1 = self.m.queue_req(q, self.m.job_of("j1", "x   # vram=10 est_min=30"))
+        with mock.patch.object(self.w, "throttle", lambda t: th_other), \
+                mock.patch.object(self.w, "local_cards", lambda: (None, "容器在限流：先减线程，不在这台多开车道")):
+            # 1) 初始无外部进程：真放行与推演一致放行至纯空 GPU 1
+            self.assertEqual(self.w.par_gate(r_j1, now), ([1], None))
+            self.w.forecast([q], [], {}, now, self.m.POLICY)
+            j1_a = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertEqual(j1_a["gpus"], [1])
+            self.assertLessEqual(j1_a["t0"], now + 1)
+            k1 = self.w.plan_key
+
+            # 2) 10 秒后 GPU 1 出现 mb=0 的 owner="other" 外部进程（other["vram"] 仍为 0）→ 真放行、推演与 plan_key 必须一致拦截！
+            now10 = self.hosts.advance(10.0)
+            self.w.gp = [{"hpid": 8888, "uuid": "GPU-r1", "mb": 0.0, "owner": "other"}]
+            self.assertIsNone(self.w.par_gate(r_j1, now10)[0])
+            self.assertIn("限流", self.w.par_gate(r_j1, now10)[1])
+            snap10 = self.w.snapshot({}, now=now10)
+            self.assertIn("GPU-r1", snap10.get("ext_busy") or set())
+            self.assertEqual(self.m.idle_gpu_cards(snap10, min_cards=2), [])
+            sim10 = self.m.sim_snapshot(snap10, None)
+            self.assertEqual(self.m.idle_gpu_cards(sim10, min_cards=2), [])
+            # 嵌套 sim_snapshot（shadow 推演）必须幂等保留 ext_busy
+            self.assertEqual(self.m.idle_gpu_cards(self.m.sim_snapshot(sim10, None), min_cards=2), [])
+            self.w.forecast([q], [], {}, now10, self.m.POLICY)
+            self.assertNotEqual(self.w.plan_key, k1, "零显存外部进程上卡必须使 plan_key 失效当轮重推")
+            j1_b = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertGreaterEqual(j1_b["t0"], now10 + self.m.GPAR_TRANSIENT_S - 1,
+                                    f"GPU 1 有 mb=0 外部进程时推演绝不可提前排入：{j1_b}")
+
+            # 3) 再过 10 秒外部进程退出：plan_key 立即失效且推演恢复放行至纯空 GPU 1
+            now20 = self.hosts.advance(10.0)
+            k2 = self.w.plan_key
+            self.w.gp = []
+            self.w.forecast([q], [], {}, now20, self.m.POLICY)
+            self.assertNotEqual(self.w.plan_key, k2)
+            j1_c = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertEqual(j1_c["gpus"], [1])
+            self.assertLessEqual(j1_c["t0"], now20 + 1)
+
+            # 4) 仅含 cards[].other 且未预填 ext_busy 的原始快照：idle_gpu_cards(S) 与 idle_gpu_cards(sim_snapshot(S)) 恒一致
+            raw_s = {
+                "cards": [
+                    {"i": 0, "uuid": "GPU-r0", "total": 40960.0, "free": 30960.0, "other": 10000.0, "keep": 0.0, "ka": False},
+                    {"i": 1, "uuid": "GPU-r1", "total": 40960.0, "free": 40960.0, "other": 0.0, "keep": 0.0, "ka": False},
+                ],
+                "jobs": [], "ext": [], "gp": [], "holds": {}, "gholds": {}, "owner": set(), "unacct": set(), "unacct_info": {},
+            }
+            self.assertEqual(self.m.idle_gpu_cards(raw_s, min_cards=2), [1])
+            self.assertEqual(self.m.idle_gpu_cards(self.m.sim_snapshot(raw_s, None), min_cards=2), [1])
+
+            # 5) 在跑卡（两卡皆在跑，idle_gpu_cards==[]）上 60s 后腾空的 GPU 0 落入 owner="other", mb=0 外部进程时，
+            #    plan_key 必须经 gpar_ext_busy 当轮失效，把原本 +60s 接盘的 j1 延后至 GPAR_TRANSIENT_S 后
+            now30 = self.hosts.advance(10.0)
+            q_pb = self.hosts.queues({"pb_short": ["other_x|x   # vram=10 est_min=1"]}, "pb")[0]
+            os.makedirs(q_pb["state"], exist_ok=True)
+            k_pb = self.m.run_key(q_pb, "other_x")
+            self.w.running = {
+                k_pb: {"key": k_pb, "kind": "queue", "q": q_pb, "project": "pb", "name": "other_x", "t0": now30, "est_min": 1.0, "ngpu": 1,
+                       "gpus": ["GPU-r0"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 62},
+                k_j0: {"key": k_j0, "kind": "queue", "q": q, "project": "pa", "name": "j0", "t0": now30 - 60, "est_min": 30.0, "ngpu": 1,
+                       "gpus": ["GPU-r1"], "use": {}, "est": {"vram": 10.0, "ram": 2.0, "cpus": 2}, "pid": 61},
+            }
+            self.w.gp = []
+            self.w.plan_key = None
+            self.w.forecast([q], [], {}, now30, self.m.POLICY)
+            k3 = self.w.plan_key
+            j1_d = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertLess(j1_d["t0"] - now30, 120, f"pb 任务 60s 结束后应触发动态空卡豁免：{j1_d}")
+
+            now40 = self.hosts.advance(10.0)
+            self.w.gp = [{"hpid": 8889, "uuid": "GPU-r0", "mb": 0.0, "owner": "other"}]
+            self.w.forecast([q], [], {}, now40, self.m.POLICY)
+            self.assertNotEqual(self.w.plan_key, k3, "在跑卡上出现零显存外部进程必须使 plan_key 失效当轮重推")
+            j1_e = {j["name"]: j for ln in self.w.plan["lanes"] for j in ln["jobs"]}["j1"]
+            self.assertGreaterEqual(j1_e["t0"], now40 + self.m.GPAR_TRANSIENT_S - 1,
+                                    f"在跑卡 GPU 0 有 mb=0 外部进程时，pb 结束后不可误触发空卡豁免：{j1_e}")
+
+    def test_slot_reqs_upgrade_adopt_preserves_legacy_excl_none_and_avoids_void(self):
+        """PR #900 R4 P1-2（模式 B）：升级接管旧版已放行的 excl=None 双卡单元时严格保留 excl=None 不被 void_check 误杀；未放行新申请仍默认 excl='gpu'。"""
+        self._set_cards([(40960, 40960)] * 2)
+        os.makedirs(self.m.SLOTS, exist_ok=True)
+        now = self.hosts.now()
+        # 1) 旧版 worker 放行的双卡拼卡单元（.req excl=None，旧 .ok 无 excl，status.json 中 excl=None）
+        rid_old = "legacy-2g-slot"
+        base_old = Path(self.m.SLOTS) / rid_old
+        (base_old.with_suffix(".req")).write_text(json.dumps({
+            "pid": 71001, "project": "pa", "name": "mp_slot", "gpus": 2, "vram": 10.0, "ram": 4.0, "excl": None, "cmd": "python run.py",
+        }), encoding="utf-8")
+        (base_old.with_suffix(".ok")).write_text(json.dumps({"gpus": ["GPU-r0", "GPU-r1"], "t": now - 120}), encoding="utf-8")
+
+        # 2) 尚未放行的新双卡申请（无 .ok，.req excl=None）→ 必须应用新默认 excl="gpu"
+        rid_new = "pending-2g-slot"
+        base_new = Path(self.m.SLOTS) / rid_new
+        (base_new.with_suffix(".req")).write_text(json.dumps({
+            "pid": 71002, "project": "pa", "name": "new_slot", "gpus": 2, "vram": 10.0, "ram": 4.0, "excl": None, "cmd": "python run2.py",
+        }), encoding="utf-8")
+
+        # 3) 升级后新 worker 接管（prev 含旧状态 excl=None）
+        w2 = self.hosts.worker("t")
+        w2.info = self.w.info
+        w2.prev = {(None, None, "mp_slot", 71001): {"kind": "slot", "name": "mp_slot", "pid": 71001, "excl": None, "gpus": ["GPU-r0", "GPU-r1"], "use": {}}}
+        with mock.patch.object(self.m, "cmdline", lambda p: "python run.py" if p in (71001, 71002) else None), \
+                mock.patch.object(self.m, "pstart", lambda p: 1001):
+            pending = w2.slot_reqs()
+        j_old = w2.running["slot:" + rid_old]
+        self.assertIsNone(j_old["excl"], "升级接管已放行旧双卡单元必须保留原 excl=None")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["excl"], "gpu", "未放行的新双卡单元申请必须仍默认 excl='gpu'")
+
+        # 同卡存在合法拼卡的另一单卡任务：连续 3 轮 void_check 绝不可误杀被接管的旧双卡单元
+        peer_job = {"key": "p|j", "kind": "queue", "project": "pb", "name": "co_job", "pid": 71003,
+                    "t0": now - 60, "gpus": ["GPU-r0"], "use": {}, "excl": None}
+        w2.running[peer_job["key"]] = peer_job
+        void_calls = []
+        with mock.patch.object(w2, "void_job", lambda j, why: void_calls.append((j["name"], why))):
+            for _ in range(3):
+                w2.void_check([j_old, peer_job], {id(j_old): {"GPU-r0", "GPU-r1"}, id(peer_job): {"GPU-r0"}}, [], None)
+        self.assertEqual(void_calls, [], f"接管的 excl=None 旧双卡单元绝不可被 void_check 误杀：{void_calls}")
+
+        # 4) 衍生保护：即使 status.json 丢失（prev 为空），旧 worker 放行（.ok 无 excl 键）的 excl=None 单元也保留 excl=None；
+        #    而新版 grant() 写入 .ok 带 "excl": "gpu" 时，丢了 status.json 仍精准还原 excl="gpu"
+        w3 = self.hosts.worker("t")
+        w3.info = self.w.info
+        w3.prev = {}
+        rid_v2 = "v2-2g-slot"
+        base_v2 = Path(self.m.SLOTS) / rid_v2
+        (base_v2.with_suffix(".req")).write_text(json.dumps({
+            "pid": 71004, "project": "pa", "name": "v2_slot", "gpus": 2, "vram": 10.0, "ram": 4.0, "excl": None, "cmd": "python run3.py",
+        }), encoding="utf-8")
+        (base_v2.with_suffix(".ok")).write_text(json.dumps({"gpus": ["GPU-r0", "GPU-r1"], "excl": "gpu", "t": now - 30}), encoding="utf-8")
+        with mock.patch.object(self.m, "cmdline", lambda p: "python" if p in (71001, 71002, 71004) else None), \
+                mock.patch.object(self.m, "pstart", lambda p: 1001):
+            w3.slot_reqs()
+        self.assertIsNone(w3.running["slot:" + rid_old]["excl"], "旧 .ok 无 excl 且 status 丢失时仍保留 excl=None 防误杀")
+        self.assertTrue(w3.running["slot:" + rid_old]["share_gpu"])
+        self.assertEqual(w3.running["slot:" + rid_v2]["excl"], "gpu", "新版 .ok 显式记 excl='gpu' 时丢状态仍精准恢复")
+
+        # 5) 新版 grant() 落盘 .ok 必须记录 excl，且队列 adopt() 同样保留旧版 excl=None 并同步 share_gpu=True
+        r_grant = self.m.new_req("slot", "slot:gr-2g", "pa", "gr_slot", id="gr-2g", pid=71005, ngpu=2,
+                                 est={"vram": 10.0, "ram": 4.0, "cpus": 2})
+        with mock.patch.object(self.m, "pstart", lambda p: 2001):
+            w3.grant(r_grant, self.w.info["gpus"])
+        ok_written = json.loads((Path(self.m.SLOTS) / "gr-2g.ok").read_text(encoding="utf-8"))
+        self.assertEqual(ok_written.get("excl"), "gpu")
+        q_leg = self.hosts.queues({"leg_mp": ["mp_q|python run.py   # gpus=2 vram=10"]}, "pa")[0]
+        os.makedirs(q_leg["state"], exist_ok=True)
+        w4 = self.hosts.worker("t")
+        w4.info = self.w.info
+        w4.prev = {(q_leg["root"], q_leg["jobs"], "mp_q", 71006): {"kind": "queue", "name": "mp_q", "pid": 71006, "excl": None, "gpus": ["GPU-r0", "GPU-r1"], "use": {}}}
+        with mock.patch.object(self.m, "alive", lambda pid, *a, **kw: pid == 71006), \
+                mock.patch.object(self.m, "pstart", lambda p: 3001):
+            w4.adopt(q_leg, ("mp_q", 71006, now - 60, "t"))
+        j_q = next(iter(w4.running.values()))
+        self.assertIsNone(j_q["excl"], "队列 adopt 升级接管旧版 excl=None 双卡任务必须保留 excl=None")
+        self.assertTrue(j_q["share_gpu"])
+
 
 if __name__ == "__main__":
     unittest.main()
