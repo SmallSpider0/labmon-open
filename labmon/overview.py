@@ -49,7 +49,7 @@ from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
 from .collect import eta_by_progress, write_page
-from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_personal_host, is_pool_id, is_public_standalone, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
+from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
@@ -1104,6 +1104,12 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     hc = host_caps(h, pool_map=pool_map)
     pk, standalone = host_platform(h), hc.home[0] == "local"
     is_ma = hc.source == "member"
+    fsrv = fleet_server_for_host(h) if is_scm_managed_host(h) and not h.get("platform") else None
+    plat_meta = (
+        {"job": h.get("platform_job")}
+        if pk == "scm" and h.get("platform")
+        else ({"job": fsrv.get("job") or fsrv.get("holder"), "fleet_id": str(fsrv["id"])} if fsrv else None)
+    )
     e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
          "member_account": member_owner(h), "member_holder": h.get("member_holder"),
@@ -1116,7 +1122,7 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
          "disk_warn_gb": h.get("disk_warn_gb"), "disk_stop_gb": h.get("disk_stop_gb"), "disk_quota_gb": h.get("disk_quota_gb"),
          **({"cpu_quota": h.get("cpu_quota"), "mem_quota_gb": h.get("mem_quota_gb"), "vram_quota_gb": h.get("vram_quota_gb"),
              "mps_vram_gb": h.get("mps_vram_gb"), "allow_shared_gpu": bool(h.get("allow_shared_gpu"))} if standalone else {}),
-         "platform": {"job": h.get("platform_job")} if pk == "scm" and h.get("platform") else None}
+         "platform": plat_meta}
     if lan_off and prev:
         e.update({k: v for k, v in prev.items() if k in ("status", "log", "done", "clock", "clock_skew", "stopped", "series", "dep_last")})
     if raw is None:
@@ -1757,17 +1763,21 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
     st = load_json(sd / "health.json", {})
     out, evs = [], []
     busy = FO.busy_ops()
+    fleet_plat = None
     if fleet_ids is None:
         try:
             fcfg = F.conf()
             fids = {str(s["id"]) for s in (fcfg or {}).get("servers") or [] if s.get("id")}
+            fleet_plat = (fcfg or {}).get("platform")
         except Exception:  # noqa: BLE001 — fleet 配置异常降级为空集，不影响工作台主流程
             fids = set()
     else:
         fids = {str(x) for x in fleet_ids}
     for e in hosts:
         c, hs = cfg.get(e["id"], {}), st.setdefault(e["id"], {"fails": 0, "down": None, "warned": []})
-        bop = busy.get(e["id"])
+        plat_info = e.get("platform") if isinstance(e.get("platform"), dict) else None
+        fid = str(plat_info.get("fleet_id") or c.get("fleet_server") or "") if plat_info or c.get("fleet_server") else ""
+        bop = busy.get(e["id"]) or (busy.get(fid) if fid else None)
         if bop:
             e["op_kind"], e["op_label"] = bop["kind"], bop["label"]
         if e.get("error") and bop:                       # 正在续租（或换人、关机）：连不上是预期的，不算掉线
@@ -1776,7 +1786,7 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
         started = ((e.get("status") or {}).get("info") or {}).get("started")
         label = e["label"]
         step = link_step(hs, None if e.get("lan_off") else not e.get("error"), t)
-        in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids
+        in_fleet = host_caps(c).source == "member" or str(e["id"]) in fids or (bool(fid) and fid in fids)
         pk = host_platform(c, fleet_ids=fids)
         is_priv = is_personal_host(c)
         if e.get("lan_off"):
@@ -1786,7 +1796,8 @@ def health(hosts: list[dict], cfg: dict, t: float, probe=platform_ok, per_host: 
                 ecaps = host_caps({**{k: v for k, v in e.items() if k != "caps"}, **c, "platform_kind": pk}) if c else caps_of_entry(e)
                 end = lease_end(hs.get("started"), c.get("lease_days"), c.get("lease_until"))
                 lease_exp = bool(end and t >= end - 3600)
-                plat_up = probe(c["platform"]) if (not lease_exp and ecaps.platform_ops == "scm" and c.get("platform")) else None
+                plat_url = c.get("platform") or (fleet_plat if in_fleet and is_scm_managed_host(c) else None)
+                plat_up = probe(plat_url) if (not lease_exp and ecaps.platform_ops == "scm" and plat_url) else None
                 why = host_down_why(ecaps, lease_expired=lease_exp, platform_up=plat_up)
                 hs["down"] = why
                 msg = host_down_event_msg(ecaps, label, hs["since"], why)

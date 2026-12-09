@@ -76,7 +76,7 @@ from pathlib import Path
 
 from . import lan as L
 from . import lease as LS
-from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_hosts, check_fleet_manage, check_legacy_pool, fmt_time, guest_host, host_defaults, hosts_file, is_pool_id, is_shared_host, member_manage_state, parse_time, set_fleet_keys  # noqa: F401
+from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_hosts, check_fleet_manage, check_legacy_pool, fmt_time, guest_host, host_defaults, hosts_file, is_pool_id, is_promoted_fleet, is_shared_host, member_manage_state, parse_time, set_fleet_keys  # noqa: F401
 from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
@@ -1187,7 +1187,7 @@ def guard_state(s: dict, st: dict, cfg: dict, t: float, busy: bool = False) -> d
     act：yield（服务器上盯的时间已过，有了别的负载；关了守护也照样让）；repair（保活持续空转）、warn（自行开启的保活空转但无法核实）；
     start（空闲满 guard_idle_min 分钟，或上次重开停了旧的、新的没开成：gap，下次探测直接开）。
     按这个顺序判一次：让路 → 关守护、平台操作 → 空转 → 停了没开成 → 空闲计时。"""
-    if s.get("mine"):
+    if s.get("mine") or is_promoted_fleet(s):
         return {"on": False, "status": "worker"}
     a, on = st.get("sample") or {}, guard_on(s, cfg)
     if borrowed(s):

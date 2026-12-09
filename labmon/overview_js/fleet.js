@@ -156,6 +156,12 @@ const fpct = v => v == null ? "—" : Math.round(100 * v) + "%";
 const FREE_H = 12;                                    // 连着这么多小时只有保活或空闲：标「闲置」
 const fNode = s => String(s || "").split("@").pop();
 const srvById = id => D.fleet?.servers.find(s => s.id === id) || D.fleet?.mine.find(s => s.id === id);     // 自用主机也能换人、关机
+// 升格入池常驻 SCM 主机与平台服务器唯一关联/身份判定（与后端 config.is_promoted_fleet / is_scm_slot / is_fleet_worker_managed 同口径，#907）
+const srvForHost = h => !h ? null : (srvById(h.id) || (h.platform?.fleet_id ? srvById(h.platform.fleet_id) : null));
+const hostForSrv = x => !x ? null : D.hosts.find(e => e.id === (x.host_id || x.id));
+const isPromotedSrv = x => !!(!x?.mine && (x?.promoted !== undefined ? x.promoted : x?.manage?.hosted));
+const isManagedScmSrv = x => !!(x?.mine || isPromotedSrv(x));
+const isWorkerSideSrv = x => !!(x?.mine || (!x?.mine && borrowOf(x)) || isPromotedSrv(x));
 // 换人（含换给自己、自用主机换给别人）、开机换了 id：旧的从列表去掉、新的登记上（op.conn.sid）。开着旧那台的抽屉跟到新的那台，
 // 地址原地换掉、不记历史；不然抽屉停在“已经没有这一台”，要关掉重开（#72）。
 // 换地址的唯一例外：它在 render 里调，经 nav 会再走 onRoute → render 重入，所以直接 history.replaceState、改 RHASH
@@ -267,7 +273,8 @@ function srvBtns(x) {
   const move = specs.length === 1 ? "" : `<button class="btn" data-fop="wiz" data-kind="move" data-id="${esc(x.id)}" ${dis || !specs.length ? "disabled" : ""} ${tip(!specs.length ? poolEmptyText(fops().pools_t) : x.mine ? "同人同池停旧后立刻按新规格（物理节点）开新的，旧自用主机标成已归还\nworker 有任务在跑时不让换，先在主机页暂停队列" : "同人同池停旧后立刻按新规格（物理节点）开新的，空档十几秒；新节点重新登记并给出新连接命令")}>${icon("server")}换节点</button>`;
   const off = `<span class="vsep"></span>` + opPop("off", x, `<button class="btn danger" data-fop="offpick" data-id="${esc(x.id)}" ${dis} ${tip(x.mine ? "在平台上停掉你这台的作业，自用主机标成已归还（看板不再连它）。点了先出确认" : "在平台上停掉这台的作业，并从清单删掉这台的登记（开机参数、事件与用量留着；要用就在池里「+ 开新的」）。点了先出确认")}>${icon("power")}关机</button>`,
     () => offAsk(x), () => offGo(x));
-  if (x.mine) { const h = D.hosts.find(e => e.id === x.id); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
+  if (x.mine) { const h = hostForSrv(x); return (h ? renewBtns(h) : "") + (x.state === "down" ? "" : swap + move) + off; }
+  if (isPromotedSrv(x)) { const h = hostForSrv(x); return (h ? renewBtns(h) : (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x)) + (x.state === "down" ? "" : swap + move) + off; }
   const probe = `<button class="btn" data-probe="${esc(x.id)}" ${PROBING ? "disabled" : ""} ${tip("立即只读探一次（一条 ssh，约 10 秒）")}>${icon("renew")}${PROBING === x.id ? "探测中…" : "立即探测"}</button>`;
   if (borrowOf(x)) return probe + (x.state !== "down" ? goRenew(x) + skipRenewBtn(x) : "") + skipRecoverBtn(x);
   return probe + [x.reserve ? borrowPop(x, `<button class="btn" data-fop="bpick" data-id="${esc(x.id)}" ${dis} ${tip(`和 ${x.holder} 说好后借来给自己的项目跑：拉起 worker，不动平台；${x.using ? `${x.holder} 在轻用（${x.using}），给这人留出余量；` : ""}到约定时间不再放新任务，跑完自动还回去、开保活`)}>${icon("users")}借来用</button>`) : "",
@@ -513,7 +520,7 @@ function srvNowSec(x) {
   if (a.mem) r += resBarRow("内存", fbar([[a.mem_real, "var(--accent)", `实际 ${g1(a.mem_real)} GiB`], [a.mem.used - a.mem_real, KA, "保活", "hatch"]], a.mem.limit, "big"),
     `${g1(a.mem_real)} / ${g1(a.mem.limit)} GiB`, sp(r => r.ml ? 100 * r.mr / r.ml : null, {ref: sh.mem != null ? 100 * sh.mem : undefined}),
     "工作集 = 用量 − 不活跃页缓存" + (a.mem_ka == null ? "；含保活（worker 状态里没有保活进程树单独的量），CPU 也一样" : "，再减去保活进程树的 PSS"));
-  const L = x.lw, hm = x.mine && D.hosts.find(e => e.id === x.id);
+  const L = x.lw, hm = isManagedScmSrv(x) && hostForSrv(x);
   if (L) r += resBarRow("本地盘", lwBar(L, hm?.status?.storage?.local), lwVal(L), heatTag(lwHeat(L)) || "续租会清空", LW_TIP);
   return dSec("现在", r ? `<div class="rs">${r}</div>` : `<div class="empty">${x.error ? esc(x.error) : "还没探到。"}</div>`, `<span class="sm mut">深色是实际用量（去掉保活），斜纹是保活；本地盘的斜纹是 labmon 之外写的</span><span class="sp"></span>
     <span class="seg">${[[24, "24 小时"], [168, "7 天"]].map(([v, l]) => `<button data-frange="${v}" class="${v === FRANGE ? "on" : ""}">${l}</button>`).join("")}</span>`);
@@ -729,7 +736,7 @@ function hostDrawer(id) {
   const info = h.status?.info || {}, run = jobsOf(h), wait = h.status?.waiting || [];
   if (isLoc) standaloneMetaNeed();
   const meta = isLoc ? (STANDALONE_META.byId[h.id] || null) : null;
-  const srv = !isEph && !isLoc ? srvById(h.id) : null;
+  const srv = !isEph && !isLoc ? srvForHost(h) : null;
   const canSrv = !!(srv && (!selfView || !h.pool_id));
 
   // 1. 概况固定 5 项：状态 / 标签 / 到期 / 盘 / 归属与共享
@@ -1379,7 +1386,7 @@ function fitPops() {
   }
 }
 // 这一台上 worker 在跑的任务（去掉占位）：借用节、自用主机的 worker 节、借用按钮的确认共用
-const hostRun = x => (D.hosts.find(e => e.id === x.id)?.status?.running || []).filter(j => !j.hold);
+const hostRun = x => (hostForSrv(x)?.status?.running || []).filter(j => !j.hold);
 // 借用的操作按钮（组内服务器抽屉与主机页共用）：改约定（弹出表单）、跑完就还 ↔ 撤销还（原地换，还掉之前能撤）、现在停（不能撤）。
 // 跑完就还、现在停先在按钮旁确认；过了约定时间的撤不了（下一轮又会要还），要先改约定。正在停下的不出按钮
 function borrowBtns(x) {
@@ -1437,7 +1444,7 @@ function srvDrawer(id) {
   if (arBlk) kv.push(["自动续租", `<span style="color:var(--warn)">${esc(arBlk)}</span>`]);
   kv.push(
     ["容器", x.started ? `已运行 ${dur(now - x.started)} <span class="mut">${ts(x.started)} 启动${e.created ? ` · 作业 ${esc(fcr(e.created))} 创建` : ""}</span>` : "—"],
-    ["上次探测", x.last ? `<span ${tip(x.mine ? "worker 最近一次写状态的时刻（自用主机不另外探，每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span style="color:var(--bad)">${esc(x.error)}</span>` : ""}` : "还没探过"],
+    ["上次探测", x.last ? `<span ${tip(isManagedScmSrv(x) ? "worker 最近一次写状态的时刻（常驻主机每轮采集读 worker 状态）" : "最近一次只读探测")}>${ts(x.last)}</span>${x.error ? ` <span style="color:var(--bad)">${esc(x.error)}</span>` : ""}` : "还没探过"],
     ["保活守护", `${esc(guardText(x))}${wk || selfView ? "" : ` <a href="${DH.auto()}">设置</a>`}`]);
   if (x.mine) kv.push(["调度接入", "已在主机清单 [[hosts]] 单独配置"]);
   else if (x.manage) kv.push(["调度接入", `<span class="row wrap" style="gap:6px;align-items:center"><span>${esc(x.manage.why)}</span>${managePop(x, "drw")}${fleetDemotePop(x.id, {where: "srv", showPoolLink: true, showWhy: true})}</span>`]);
@@ -1446,8 +1453,8 @@ function srvDrawer(id) {
   const btns = LIVE && !selfView ? `<div class="rn">${srvBtns(x)}</div>${PERR[id] ? `<div class="rn-err">${esc(PERR[id])}</div>` : ""}${RERR[id] ? `<div class="rn-err">${esc(RERR[id])}</div>` : ""}` : "";
   s += dSec("概况", kvHtml(kv) + manNote + btns) + borrowSec(x) + workerSec(x);
   s += srvNowSec(x) + srvWorkSec(x, {allowKaMark: true});
-  const L = x.lw, hm = x.mine && D.hosts.find(e => e.id === x.id);
-  if (L?.ok) s += dSec("本地盘", lwBlock(L, {started: x.started, loc: hm?.status?.storage?.local, why: x.mine ? "worker 还没扫到：限速轮流扫，开机后头一轮要一会儿"
+  const L = x.lw, hm = isManagedScmSrv(x) && hostForSrv(x);
+  if (L?.ok) s += dSec("本地盘", lwBlock(L, {started: x.started, loc: hm?.status?.storage?.local, why: isManagedScmSrv(x) ? "worker 还没扫到：限速轮流扫，开机后头一轮要一会儿"
     : borrowOf(x) ? "借用中不扫：扫出来的混着我们的" : L.used < 0.0625 ? "开机以来几乎没写" : "下一次探测时扫"}),
     `${helpTip("host_local_disk")}<span class="sm mut">续租、关机、换人、换节点前要挪的</span>`);
   s += weekSec(x);
@@ -1469,11 +1476,11 @@ function weekSec(x) {
   for (let k = 0; k < 168; k++) { const t = x.h0 + k * 3600; if (new Date(t * 1000).getHours() === 0) ax.push(`<span style="left:${100 * k / 168}%">${tsMD(t)}</span>`); }
   return dSec("近 7 天", `${hourStrip(x, true)}<div class="hax">${ax.join("")}</div>${fLegend()}${kvHtml([["近 7 天", fSum(x.s7)], ["近 30 天", fSum(x.s30)]])}`, `<span class="sm mut">每小块一小时，悬停看那一小时</span>`);
 }
-// 自用主机与已自动接入调度的组员服务器的「worker」节（借来的组内服务器的 worker 在「借用」节）：worker 在不在、在跑与排队、预备续租、主机页上的告警，链到主机页
+// 自用主机、升格常驻主机与已自动接入调度的组员服务器的「worker」节（借来的组内服务器的 worker 在「借用」节）：worker 在不在、在跑与排队、预备续租、主机页上的告警，链到主机页
 function workerSec(x) {
-  const h = (x.mine || x.manage?.on) && D.hosts.find(e => e.id === x.id);
+  const h = (x.mine || x.manage?.on || isPromotedSrv(x)) && hostForSrv(x);
   if (!h) return "";
-  const run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), dh = DH.host(x.id), hp = `#/host/${encodeURIComponent(x.id)}`;
+  const hid = h.id, run = hostRun(x), wait = h.status?.waiting || [], al = forUser(alertsOf(h)), rc = renewChip(h), dh = DH.host(hid), hp = `#/host/${encodeURIComponent(hid)}`;
   const kv = [["状态", x.error || !h.worker_up ? `<span style="color:var(--warn)">${esc(x.error || wkDownWord(h))}</span>` : `在写状态 <span class="mut">${dur(h.age || 0)} 前</span>`],
     ["在跑", run.length ? run.map(j => isOtherJob(j) ? "他人占用" : projName(j.project) + esc(j.name)).join("、") : `<span class="mut">没有任务</span>`],
     ["排队", wait.length ? `${wait.length} 个` : `<span class="mut">没有</span>`], ...rc ? [["续租", rc]] : [],

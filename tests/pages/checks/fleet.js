@@ -2261,4 +2261,78 @@ module.exports = function register(ctx) {
     const dNoHost = drw(accCtx(SNoHost, ADMIN_ME, "#/hosts/scm"), "#/hosts/scm/srv/srv-hosted");
     ok(!dNoHost.includes("撤回常驻"), "D.hosts 无同 id 主机时不得误展示撤回常驻");
   });
+  t("overview", "#907 升格入池的组内 SCM 常驻主机：预备续租、worker 节、续租确认 affects/lossNote 与保活分组；未入池他人机不误展", () => {
+    const clone = x => JSON.parse(JSON.stringify(x));
+    const S = clone(OV);
+    // 将 srv-e 改造为升格入池的组内 SCM 常驻主机；保留 srv-d 作为未入池、未借用的普通组内他人机对照
+    const sc = S.fleet.servers.find(x => x.id === "srv-e");
+    const sd = S.fleet.servers.find(x => x.id === "srv-d");
+    ok(sc && sd, "快照需含 srv-e 与 srv-d");
+    Object.assign(sc, {
+      promoted: true,
+      state: "job",
+      error: null,
+      down: null,
+      reserve: null,
+      guard: {on: false, status: "worker"},
+      manage: {on: false, auto: false, opt_out: false, hosted: true, can_toggle: false, worker_up: true, state: "hosted", blocked: false, why: "已在主机清单 [[hosts]] 单独配置"},
+      work: [{kind: "job", label: "alpha_train_s1"}],
+    });
+    const baseH = clone(S.hosts.find(h => h.id === "srv-a"));
+    const promoH = Object.assign(baseH, {
+      id: "srv-e",
+      label: "srv-e（算力池常驻）",
+      platform_kind: "scm",
+      platform: {job: sc.job || sc.holder, fleet_id: "srv-e"},
+      pool_id: "shared-a100",
+      pool_label: "共有算力池",
+      pool_exclusive: true,
+      borrow: null,
+      renew: null,
+      caps: {...baseH.caps, source: "hosts", platform_ops: "scm", keepalive: "own", pool: "shared-a100"},
+    });
+    S.hosts.push(promoH);
+
+    const C = ovCtx(S, RR, "#/hosts/scm");
+    // 1. 主机页与主机抽屉展示「预备续租」
+    const hp = page(C, "#/host/srv-e");
+    clean(hp, "#907 升格主机页");
+    has(hp, 'data-fop="rpop" data-kind="reserve" data-id="srv-e"', "升格主机页应展示预备续租按钮");
+    const hdrw = drw(C, "#/host-drw/srv-e");
+    clean(hdrw, "#907 升格主机抽屉");
+    has(hdrw, 'data-fop="rpop" data-kind="reserve" data-id="srv-e"', "升格主机抽屉应展示预备续租按钮");
+
+    // 2. 平台服务器抽屉：展示「预备续租」与 worker 节，隐藏「借来用」「开保活」
+    const sdrw = drw(C, "#/hosts/scm/srv/srv-e");
+    clean(sdrw, "#907 升格平台服务器抽屉");
+    has(sdrw, 'data-fop="rpop" data-kind="reserve" data-id="srv-e"', "平台服务器抽屉应展示预备续租按钮");
+    has(sdrw, "<b>worker</b>", "平台服务器抽屉应展示 worker 节");
+    has(sdrw, 'href="#/host/srv-e"', "worker 节应链接到主机页");
+    ok(!sdrw.includes('data-fop="bpick"') && !sdrw.includes('data-fop="ka"'), "升格常驻机抽屉不应显示借来用或开保活按钮");
+
+    // 3. 续租确认弹窗 renewAsk：完整展示 affects、lossNote（含续租完先不恢复放行）及拉起 worker 流程说明
+    const ask = run(C, '(() => { POP = {k: "renew", id: "srv-e", ack: false}; const s = renewAsk(srvById("srv-e")); POP = null; return s; })()');
+    clean(ask, "#907 升格续租确认");
+    has(ask, "等 ssh、拉起 worker", "续租确认应写拉起 worker 而非开保活");
+    has(ask, "丢掉", "续租确认结论应含不可自愈本地文件提示");
+    has(ask, "管整台主机：", "续租确认细节应展示 affects 任务影响");
+    has(ask, "续租完先不恢复放行", "续租确认细节应展示 lossNote（hold: true）");
+
+    // 4. 批量续租抽屉与自动运维抽屉：续租列表提示本地盘不可自愈，保活守护归入 worker 托管保活分组
+    const rdrw = drw(C, "#/hosts/scm/renew/srv-e");
+    has(rdrw, "算力池常驻", "批量续租抽屉说明应包含算力池常驻");
+    has(rdrw, "续租完先不恢复放行", "批量续租抽屉应展示升格机不可自愈本地盘提示");
+    const aodrw = drw(C, "#/hosts/scm/auto");
+    has(aodrw, "worker 在管保活，不用守护", "自动运维抽屉应将升格机归入 worker 托管保活");
+    ok(!aodrw.includes('data-gd="srv-e"'), "升格机不应出现组内保活守护开关");
+
+    // 5. 反向红线断言：未入池、未借用的普通组内他人机 srv-d 严禁误展预备续租、worker 节或 affects/lossNote
+    const plainDrw = drw(C, "#/hosts/scm/srv/srv-d");
+    clean(plainDrw, "#907 普通组内他人机抽屉");
+    ok(!plainDrw.includes('data-kind="reserve"'), "未入池他人机严禁误展预备续租");
+    ok(!plainDrw.includes("<b>worker</b>"), "未入池他人机严禁误展 worker 节");
+    const plainAsk = run(C, '(() => { POP = {k: "renew", id: "srv-d", ack: false}; const s = renewAsk(srvById("srv-d")); POP = null; return s; })()');
+    has(plainAsk, "ssh 上去开保活", "未入池他人机续租确认应维持开保活流程");
+    ok(!plainAsk.includes("管整台主机：") && !plainAsk.includes("续租完先不恢复放行"), "未入池他人机续租确认严禁混入 affects 或 lossNote");
+  });
 };

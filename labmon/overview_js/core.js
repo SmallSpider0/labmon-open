@@ -217,7 +217,7 @@ function alertsOf(h) {
     const ksg = Array.isArray(ks.gpus) && ks.gpus.length ? `（卡 ${ks.gpus.join(",")}）` : "";
     add("user", `${h.label}：GPU 保活${ksg}停不下来（${ks.why}，${tsNear(ks.t0)} 起 ${ks.n} 次），任务和它同卡分算力、少了它占的显存；${h.borrow ? `请 ${h.borrow.holder || "对方"} 停掉它或查 ka.sh` : "请查 ka.sh"}`);
   }
-  if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvById(h.id) ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`, "lease");
+  if (h.renew?.state === "ready") add("user", `${h.label}：可以续租了（${h.renew.why}），${srvForHost(h) ? "到主机页点「续租」" : "请到平台手动续租（未配置组内服务器管理）"}`, "lease");
   else if (leaseSoon(h.lease_end)) add("user", `${h.label}：${leaseText(h)}（${ts(h.lease_end)} 到期）${h.renew ? "，已预备续租：" + h.renew.why : h.platform_kind === "other" ? "，请在外平台手动续租或提前迁移任务" : h.platform ? "，到主机页点「预备续租」" : "，找个任务间隙在平台续租"}`, "lease");
   const sBlock = h.stopped_blocks != null ? !!h.stopped_blocks : !!h.stopped;
   if (h.auto && !h.error && !h.status_error && !h.lan_off && h.status && !h.worker_up && !h.worker_slow && !sBlock) add("user", `${h.label}：worker 不在，看板会自动拉起（10 分钟内一次）`);

@@ -26,7 +26,7 @@ import time
 from . import fleet as F
 from . import health as H
 from . import platform as P
-from .config import fmt_time, host_platform, parse_time
+from .config import fmt_time, is_scm_managed_host, parse_time
 from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
@@ -183,6 +183,10 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     busy：正在做平台操作的主机（fleetops.busy()，调用方给）：不预备。renew.json 一轮只读一次；本地文件依赖、预备的状态变了才写（一次写完）。"""
     from . import fleetops as FO
     out, st, changes, boot = [], state(), [], FO.boot()        # changes：要写回的改动（套在当时的文件内容上，页面同时在改的不覆盖）
+    try:
+        fcfg = F.conf()
+    except Exception:  # noqa: BLE001 — 无 [fleet] 配置或格式异常时回退为空，不影响独立自用主机续租
+        fcfg = None
 
     def change(fn):
         fn(st)
@@ -190,11 +194,16 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
 
     for e in hosts:
         c, end = cfg.get(e["id"], {}), e.get("lease_end")
-        scm = host_platform(c) == "scm" and bool(c.get("platform"))
+        scm = is_scm_managed_host(c)
         auto_h = c.get("lease_reserve_h", AUTO_H)
         if scm:
-            b_created = (boot.get(e["id"]) or {}).get("created")
-            boot_end = H.lease_end(parse_time(b_created), c.get("lease_days"), c.get("lease_until")) if b_created else None
+            fid = str(c.get("fleet_server") or (e.get("platform") or {}).get("fleet_id") or "")
+            b_rec = boot.get(e["id"]) or (boot.get(fid) if fid else None) or {}
+            b_created = b_rec.get("created")
+            days = c.get("lease_days")
+            if days is None and fcfg:
+                days = fcfg.get("lease_days")
+            boot_end = H.lease_end(parse_time(b_created), days, c.get("lease_until")) if b_created else None
             if boot_end and (end is None or boot_end > end):
                 end = boot_end
                 e["lease_end"] = boot_end

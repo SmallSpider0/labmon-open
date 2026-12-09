@@ -156,9 +156,11 @@ def _is_member_host(h: dict | None) -> bool:
     return isinstance(c, dict) and c.get("source") == "member"
 
 
-def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None = None) -> str:
+def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None = None,
+                  fleet_servers: list[dict] | None = None) -> str:
     """主机的平台分类（唯一实现）：scm（SCM 平台）/ other（外平台租用，只做租期提醒不做平台操作）/ none（自有机器）。
-    显式写了 platform_kind 时校验合法值；未写时按已有字段与组内服务器归属（member_auto 或 fleet_ids）自动推断，确保旧 hosts.toml 零改写。"""
+    显式写了 platform_kind 时校验合法值；未写时按已有字段与组内服务器归属（member_auto、fleet_server、fleet_ids 或 [[fleet.servers]] 同 id / 未归还同 ssh:port）
+    自动推断，确保历史已升格入池的旧 hosts.toml 零改写即识别为 scm（#907）。"""
     h = h or {}
     v = h.get("platform_kind")
     if v is not None:
@@ -167,7 +169,14 @@ def host_platform(h: dict | None, *, fleet_ids: set[str] | frozenset[str] | None
         return v
     if any(h.get(k) for k in ("platform_job", "platform", "platform_pool", "platform_holder")):
         return "scm"
-    if _is_member_host(h) or (fleet_ids and str(h.get("id") or "") in fleet_ids):
+    if _is_member_host(h) or h.get("fleet_server"):
+        return "scm"
+    if fleet_ids is not None and str(h.get("id") or "") in fleet_ids:
+        return "scm"
+    if fleet_servers is not None:
+        if fleet_server_for_host(h, servers=fleet_servers) is not None:
+            return "scm"
+    elif fleet_ids is None and fleet_server_for_host(h) is not None:
         return "scm"
     if h.get("lease_until") or h.get("lease_days"):
         return "other"
@@ -474,6 +483,134 @@ def _fleet_conflict_hosts(hosts: list[dict]) -> tuple[set[str], set[tuple[str, i
     ids = {str(h["id"]) for h in hosts if "id" in h}
     pairs = {p for h in hosts if not h.get("returned") and (p := _ssh_port_pair(h))}
     return ids, pairs
+
+
+def _is_direct_borrow_host(h: dict | None) -> bool:
+    """是否直接借用的组内主机条目（guest_host，排除换人借用的自用主机 swap）。"""
+    b = h.get("borrow") if isinstance(h, dict) else None
+    return isinstance(b, dict) and not b.get("swap")
+
+
+def _read_fleet_servers_raw() -> list[dict]:
+    """只读返回 hosts.toml 中 [[fleet.servers]] 原始条目列表（复用 _read_toml 缓存，文件缺失或损坏返回空）。"""
+    hf = hosts_file()
+    if not hf.exists():
+        return []
+    try:
+        d = _read_toml(hf)
+    except Exception:
+        return []
+    return [s for s in ((d.get("fleet") or {}).get("servers") or []) if isinstance(s, dict) and s.get("id")]
+
+
+def _read_hosts_raw() -> list[dict]:
+    """只读返回 hosts.toml 中 [[hosts]] 原始条目列表（复用 _read_toml 缓存，文件缺失或损坏返回空）。"""
+    hf = hosts_file()
+    if not hf.exists():
+        return []
+    try:
+        d = _read_toml(hf)
+    except Exception:
+        return []
+    return [h for h in (d.get("hosts") or []) if isinstance(h, dict) and h.get("id")]
+
+
+def fleet_server_for_host(h: dict | None, servers: list[dict] | None = None) -> dict | None:
+    """给定 [[hosts]] 主机条目，反查关联的 [[fleet.servers]] 条目（唯一实现，#907）：
+    - 严格排除临时主机（ephemeral）、组员自动接入（member_auto）与直接借用（guest）；
+    - 优先按 fleet_server / 同 id 匹配，其次（未归还时）按同 (ssh, port) 匹配（兼容历史未写 platform_kind 的旧配置，全部旧清单补齐后可删）。"""
+    if not isinstance(h, dict) or h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
+        return None
+    srvs = _read_fleet_servers_raw() if servers is None else [s for s in servers if isinstance(s, dict) and s.get("id")]
+    if not srvs:
+        return None
+    fid = str(h.get("fleet_server") or "")
+    if fid:
+        hit = next((s for s in srvs if str(s.get("id") or "") == fid), None)
+        if hit is not None:
+            return hit
+    hid = str(h.get("id") or "")
+    if hid:
+        hit = next((s for s in srvs if str(s.get("id") or "") == hid), None)
+        if hit is not None:
+            return hit
+    if not h.get("returned"):
+        pair = _ssh_port_pair(h)
+        if pair is not None:
+            return next((s for s in srvs if _ssh_port_pair(s) == pair), None)
+    return None
+
+
+def promoted_fleet_host(s: dict | None, raw_hosts: list[dict] | None = None) -> dict | None:
+    """给定 [[fleet.servers]] 一项，查找其在 [[hosts]] 中对应的在用常驻主机条目（唯一实现，#907）：
+    - 自用主机（mine=True）直接返回 None（它本身来自 fleetboot.mine，不在 [[fleet.servers]] 升格链路）；
+    - 严格排除已归还（returned）、临时（ephemeral）、组员自动接入（member_auto）与直接借用（guest）；
+    - 优先同 id 匹配，其次同 (ssh, port) 匹配，未升格的普通组内他人机返回 None。"""
+    if not isinstance(s, dict) or s.get("mine"):
+        return None
+    hs = _read_hosts_raw() if raw_hosts is None else [h for h in raw_hosts if isinstance(h, dict) and h.get("id")]
+    if not hs:
+        return None
+    active = [h for h in hs if not h.get("returned") and not h.get("ephemeral")
+              and not _is_member_host(h) and not _is_direct_borrow_host(h)]
+    if not active:
+        return None
+    sid = str(s.get("id") or "")
+    if sid:
+        hit = next((h for h in active if str(h.get("id") or "") == sid), None)
+        if hit is not None:
+            return hit
+    pair = _ssh_port_pair(s)
+    if pair is not None:
+        return next((h for h in active if _ssh_port_pair(h) == pair), None)
+    return None
+
+
+def is_promoted_fleet(s: dict | None, raw_hosts: list[dict] | None = None) -> bool:
+    """判断 [[fleet.servers]] 条目是否已升格登记为在用常驻主机 [[hosts]]（唯一实现，#907）。"""
+    return promoted_fleet_host(s, raw_hosts=raw_hosts) is not None
+
+
+def fleet_host_id(s: dict | None, raw_hosts: list[dict] | None = None) -> str:
+    """返回 [[fleet.servers]] 或 fleetboot.mine 条目对应的 worker 主机 id（唯一实现，#907）：
+    标准升格与自用/借用均返回 s['id']；历史异名同 (ssh, port) 旧配置解析为对应 [[hosts]] 条目 id。"""
+    if not isinstance(s, dict):
+        return ""
+    if s.get("mine"):
+        return str(s.get("id") or "")
+    h = promoted_fleet_host(s, raw_hosts=raw_hosts)
+    return str(h["id"]) if h is not None else str(s.get("id") or "")
+
+
+def is_scm_slot(s: dict | None, raw_hosts: list[dict] | None = None) -> bool:
+    """判断平台槽位（fleetboot.slots 一项）是否为受管 SCM 常驻主机（自用主机或升格常驻主机，唯一实现，#907）。
+    不含普通组内他人机、member_auto 与直接借用机；用于 renew.begin/after 本地盘保护与 run_ka 续跑判定。"""
+    return bool(s and (s.get("mine") or is_promoted_fleet(s, raw_hosts=raw_hosts)))
+
+
+def is_fleet_worker_managed(s: dict | None, raw_hosts: list[dict] | None = None) -> bool:
+    """判断平台槽位是否由常驻或借用 worker 接管（自用主机、借用中组内机或升格常驻主机，唯一实现，#907）。
+    统一替换全仓零散的 `s.get('mine') or F.borrowed(s)`；借用判定委托 fleet.borrowed 唯一实现，未入池、未借用的组内他人机严格返回 False。"""
+    if not isinstance(s, dict):
+        return False
+    if s.get("mine"):
+        return True
+    from . import fleet as F
+    if F.borrowed(s):
+        return True
+    return is_promoted_fleet(s, raw_hosts=raw_hosts)
+
+
+def is_scm_managed_host(h: dict | None, *, fleet_servers: list[dict] | None = None) -> bool:
+    """判断主机是否为受管 SCM 常驻主机（配置态与快照态严格等价，唯一实现，#907）：
+    - 覆盖自用 SCM 主机与升格入池的组内 SCM 常驻主机（含历史旧配置兼容识别）；
+    - 严格排除临时主机（ephemeral）、组员自动接入（member_auto）、直接借用（guest）、外租（other）与自有（none）。"""
+    if not isinstance(h, dict) or h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
+        return False
+    c = h.get("caps")
+    if isinstance(c, dict):
+        return c.get("source") == "hosts" and c.get("platform_ops") == "scm"
+    return host_platform(h, fleet_servers=fleet_servers) == "scm"
 
 
 def _member_account(holder: str | None, links: dict[str, tuple[str | None, str | None]]) -> str | None:
@@ -799,11 +936,14 @@ def user_hosts() -> list[dict]:
             h["borrow"] = {"holder": h.get("borrow_from"), "since": None, **_until(h["borrow_until"]), "for": None, "swap": True}
     fleet_raw = d.get("fleet") or {}
     servers = fleet_raw.get("servers", [])
-    fleet_ids = {str(s.get("id")) for s in servers if s.get("id")}
-    if fleet_ids:
+    if servers:
         for h in hosts:
-            if str(h.get("id") or "") in fleet_ids and h.get("platform_kind") is None:
-                h["platform_kind"] = "scm"
+            fsrv = fleet_server_for_host(h, servers)
+            if fsrv is not None:
+                if h.get("platform_kind") is None:
+                    h["platform_kind"] = "scm"
+                if not h.get("returned") and h.get("fleet_server") is None:
+                    h["fleet_server"] = str(fsrv["id"])
     for s in servers:
         check_legacy_pool(hf, s)
         check_fleet_manage(hf, s)

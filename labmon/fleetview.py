@@ -15,7 +15,7 @@ from . import fleetboot as FB
 from . import fleetops as FO
 from . import lease as LS
 from . import users as U
-from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, all_hosts, fmt_time, hosts_file, member_manage_state, parse_time
+from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, all_hosts, fleet_host_id, fmt_time, hosts_file, is_promoted_fleet, member_manage_state, parse_time
 from .state import iter_rows, load_json, read_rows_since, state_dir
 
 
@@ -154,21 +154,24 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         st = sts.get(s["id"]) or {}
         rows = _rows(s["id"], accs.get(s["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
-        snap_e = snap.get(s["id"])
-        ms = member_manage_state(s, hosts_raw, links=links, snap_e=snap_e, relaunch_rec=relaunch_map.get(s["id"]))
-        # 借用中或已自动接入调度且 worker 状态新鲜（与自用主机同一门槛 fleet.worker_fresh，#174、#224）：实时 sample 改用 worker 状态，避免滞后最多 10 分钟；
-        # worker 过期、不在内网或掉线时回退探测样本。小时使用记录（hours/ 的 bw）仍由探针统一记，保持同一小时采样密度一致。
-        e = snap_e if F.borrowed(s) or ms["on"] else None
+        hid = fleet_host_id(s, hosts_raw)
+        is_hosted = is_promoted_fleet(s, hosts_raw)
+        snap_e = snap.get(hid)
+        ms = member_manage_state(s, hosts_raw, links=links, snap_e=snap_e, relaunch_rec=relaunch_map.get(hid))
+        # 借用中、升格入池常驻或已自动接入调度且 worker 状态新鲜（与自用主机同一门槛 fleet.worker_fresh，#174、#224、#907）：
+        # 实时 sample 改用 worker 状态，避免滞后最多 10 分钟；worker 过期、不在内网或掉线时回退探测样本。小时使用记录（hours/ 的 bw）仍由探针统一记，保持同一小时采样密度一致。
+        e = snap_e if F.borrowed(s) or ms["on"] or is_hosted else None
         live = F.worker_fresh(e)
         smp = F.from_worker(e["status"], cfg, s["holder"], job_owner=F.borrower(s, cfg) if F.borrowed(s) else s["holder"]) if live else st.get("sample") or {}
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
             smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"],
                                                                        **({"ka_word": F.keepalive_word(w)} if w["kind"] == "job" and w.get("pid") else {})}
                                    for w in smp.get("work", [])]}
-        # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与原持有人/外来 GPU 进程，#316、#332）
-        b_state, b_work = FB.worker_probe_state(e, borrowed=True) if (live and F.borrowed(s)) else (None, None)
+        # 借用中或升格入池常驻且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，#316、#332、#907）
+        use_wp = live and (F.borrowed(s) or is_hosted)
+        b_state, b_work = FB.worker_probe_state(e, borrowed=F.borrowed(s)) if use_wp else (None, None)
         # 有效容器启动时间与租期统一经 fleet.effective_started / fleet.lease_end 收口，保证 started、lease_end、lease_cut 完全同源一致（#904）
-        lease_host = snap_e if (F.borrowed(s) or ms["on"] or ms.get("hosted")) else None
+        lease_host = snap_e if (F.borrowed(s) or ms["on"] or is_hosted) else None
         started = F.effective_started(st, host=lease_host, boot_rec=boots.get(s["id"]),
                                       started=smp.get("started") if live else None)
         lease = F.lease_end(None, cfg, started=started)
@@ -178,17 +181,19 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                fallback_sample=st.get("sample"),
                                fallback_host=snap_e)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
+                        **({"promoted": True} if is_hosted else {}),
+                        **({"host_id": hid} if is_hosted and hid != s["id"] else {}),
                         "gpus": g_cnt,
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
                         "down": None if live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if live else st.get("since"),
                         "started": started,
                         "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0],   # lease_cut：借用最晚截止到它（借来用的表单提示）
                         "last_job": st.get("last_job"),
-                        "state": b_state if (live and F.borrowed(s)) else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
-                        **({"work": b_work} if (live and F.borrowed(s)) else {}),
+                        "state": b_state if use_wp else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
+                        **({"work": b_work} if use_wp else {}),
                         "sample": smp or None,
-                        # 本地盘开机以来的新写入（#149）：借用中优先取快照 worker 侧 lw（与 fleetops._lw 对齐，#316），回退探针记录
-                        "lw": (snap_e.get("lw") if snap_e and F.borrowed(s) else None) or F.server_lw(st),
+                        # 本地盘开机以来的新写入（#149）：借用中或升格入池常驻优先取快照 worker 侧 lw（与 fleetops._lw 对齐，#316、#907），回退探针记录
+                        "lw": (snap_e.get("lw") if snap_e and (F.borrowed(s) or is_hosted) else None) or F.server_lw(st),
                         "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                         "guard": F.guard_state(s, st, cfg, t, s["id"] in busy),
                         "manage": ms,

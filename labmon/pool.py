@@ -1438,6 +1438,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
             "ssh": str(s["ssh"]),
             "port": int(s.get("port") or CF.PORT),
             "known_hosts": str(F.state_file("known_hosts")),
+            "platform_kind": "scm",
             "worker": "auto",
             "share": "pool",
         })
