@@ -50,6 +50,79 @@ HOURS_KEEP = 366 * 86400
 LIST_S = 600            # worker 多久列一次目录（删掉的目录在两次之间消失）
 USER_ALERT_COOL_S = 6 * 3600   # 共享盘个人超线/暴涨定向推送冷却（秒，#489）：恢复后短时间内再次越线不重复轰炸
 PUBLIC = "公共"
+PUBLIC_RES_DIRS = ("envs", "datasets", "weights")      # 共享盘公共资源一级目录（唯一定义，与 workerctl.project_init 共用）
+DEFAULT_WORKER_HOME_DIR = "labmon"                     # 共享盘根下默认 worker_home 一级目录名
+
+
+def _worker_home_top_dir(worker_home: str | None, root: str | None) -> str | None:
+    """若 worker_home 直接位于共享盘 root 一级目录下（<root>/<dir>），返回该一级目录名；
+    若位于个人子目录（如 <root>/<person>/labmon）或其它路径下，返回 None，避免误把个人目录归为公共。"""
+    if not isinstance(worker_home, str) or not isinstance(root, str):
+        return None
+    wh = worker_home.strip().rstrip("/")
+    rt = root.strip().rstrip("/")
+    if not wh or not rt or not wh.startswith(rt + "/"):
+        return None
+    rel = wh[len(rt) + 1:].strip("/")
+    if not rel or "/" in rel or rel in (".", ".."):
+        return None
+    return rel
+
+
+def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None) -> tuple[str, ...]:
+    """共享盘默认归入「公共」的一级目录名集合（唯一实现）：
+    包含 PUBLIC_RES_DIRS（envs/datasets/weights）、DEFAULT_WORKER_HOME_DIR（labmon），
+    以及当前配置共享盘主机与算力池直接位于共享盘根下一级的 worker_home 目录名。"""
+    dirs: list[str] = [*PUBLIC_RES_DIRS, DEFAULT_WORKER_HOME_DIR]
+    seen_low = {d.lower() for d in dirs}
+
+    def _add(seg: str | None) -> None:
+        if seg and seg.lower() not in seen_low:
+            seen_low.add(seg.lower())
+            dirs.append(seg)
+
+    fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
+    roots: list[str] = [fixed_root] if fixed_root else []
+
+    cfg_hosts: list[dict] = []
+    try:
+        cfg_hosts = list(all_hosts())
+    except Exception:
+        cfg_hosts = []
+    scan_hosts = [*(hosts or []), *cfg_hosts]
+    for h in scan_hosts:
+        if not isinstance(h, dict):
+            continue
+        is_entry = "status" in h
+        if not _is_shared_host(h if is_entry else None, None if is_entry else h):
+            continue
+        sh = h.get("shared")
+        h_roots: list[str] = []
+        if isinstance(sh, (list, tuple)):
+            h_roots = [str(s).strip().rstrip("/") for s in sh if isinstance(s, str) and s.strip()]
+        elif isinstance(sh, str) and sh.strip():
+            h_roots = [sh.strip().rstrip("/")]
+        if not fixed_root:
+            for r in h_roots:
+                if r not in roots:
+                    roots.append(r)
+        wh = h.get("worker_home")
+        if wh:
+            match_roots = [fixed_root] if fixed_root else (h_roots or roots)
+            for r in match_roots:
+                _add(_worker_home_top_dir(wh, r))
+
+    try:
+        from .config import pools
+        for p in pools().values():
+            wh = p.get("worker_home")
+            if wh:
+                for r in roots:
+                    _add(_worker_home_top_dir(wh, r))
+    except Exception:
+        pass
+
+    return tuple(dirs)
 
 
 def _f(name: str):
@@ -175,6 +248,8 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
 
     cur_snap = snapshot() if snap is None else snap
     dk = (cur_snap or {}).get("disk") if isinstance(cur_snap, dict) else None
+    pub_raw = dk.get("public_dirs") if isinstance(dk, dict) and isinstance(dk.get("public_dirs"), (list, tuple)) else None
+    pub_low = {str(d).lower() for d in (pub_raw or default_public_dirs(dk.get("root") if isinstance(dk, dict) else None))}
     for entry in (dk.get("owners") or []) if isinstance(dk, dict) else []:
         if not isinstance(entry, dict) or entry.get("public"):
             continue
@@ -187,6 +262,9 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
                 # 若 owners.json 已将该目录显式重新分配给他人或公共目录，忽略尚未刷新的旧快照条目
                 cur_own = explicit_owners.get(ds)
                 if cur_own is not None and (cur_own == PUBLIC or cur_own.lower() not in want_owners):
+                    continue
+                # 默认公共目录未被 owners.json 显式归给本人时，防御旧快照残留条目干扰成员目录解析
+                if cur_own is None and ds.lower() in pub_low:
                     continue
                 _add(ds)
 
@@ -202,7 +280,7 @@ def person_disk_dir(user: str, person: str | None = None, *, snap: dict | None =
 
 
 def set_owner(top: str, owner: str | None) -> dict:
-    """一级目录归给谁（人名或「公共」）；owner 为空就回到缺省（与名字对得上的人，否则目录名本身）。"""
+    """一级目录归给谁（人名、「公共」或目录名本身以拆出独立目录）；owner 为空就回到缺省（默认公共目录归「公共」，其余与名字对得上的人，否则目录名本身）。"""
     top = (top or "").strip().strip("/")
     if not top or "/" in top:
         raise ValueError(f"要写共享盘根下的一级目录名：{top or '（空）'}")
@@ -236,10 +314,14 @@ def _names(cfg: dict | None) -> list[str]:
     return sorted(names - {None})
 
 
-def owner_of(top: str, owners: dict, names: list[str]) -> str:
+def owner_of(top: str, owners: dict, names: list[str],
+             public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> str:
     if top in owners:
         return owners[top]
     if top == ".":
+        return PUBLIC
+    pubs = default_public_dirs() if public_dirs is None else public_dirs
+    if top.lower() in {d.lower() for d in pubs}:
         return PUBLIC
     return {n.lower(): n for n in names}.get(top.lower(), top)
 
@@ -250,12 +332,14 @@ def whose(cfg: dict | None, hosts: list[dict]):
     root = next((h["shared"][0] for h in hosts if h.get("shared")), None)
     if not root:
         return lambda texts: None
-    owners, names, pat = settings()["owners"], _names(cfg), re.compile(re.escape(root.rstrip("/")) + r"/([^/\s'\"]+)")
+    owners, names = settings()["owners"], _names(cfg)
+    pub_dirs = default_public_dirs(root, hosts)
+    pat = re.compile(re.escape(root.rstrip("/")) + r"/([^/\s'\"]+)")
 
     def f(texts: list[str | None]) -> str | None:
         for x in texts:
             for top in pat.findall(x or ""):
-                o = owner_of(top, owners, names)
+                o = owner_of(top, owners, names, pub_dirs)
                 if o in names:
                     return o
         return None
@@ -311,6 +395,8 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
     sh_sig = tuple(
         (
             e.get("id"),
+            e.get("worker_home"),
+            tuple(e.get("shared") or ()) if isinstance(e.get("shared"), (list, tuple)) else e.get("shared"),
             us_sig,
             tuple(sorted((((e.get("status") or {}).get("storage") or {}).get("projects") or {}).items())),
             tuple((j.get("project"), j.get("name"), j.get("t0")) for j in (e.get("status") or {}).get("running") or []),
@@ -346,6 +432,7 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
 def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict, persist_hours: bool) -> dict:
     """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
+    pub_dirs = default_public_dirs(root, hosts)
     ser, now = _series(), t
     by: dict = {}
     grow: dict = {}                                # 各单位近 24 小时、7 天的增量（按人与按项目共用）
@@ -353,7 +440,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
     for u, r in units.items():
         rel = u[len(root):].lstrip("/") if u.startswith(root) else u
         top = rel.split("/", 1)[0] or "."
-        o = by.setdefault(owner_of(top, sets["owners"], names), {"dirs": set(), "units": []})
+        o = by.setdefault(owner_of(top, sets["owners"], names, pub_dirs), {"dirs": set(), "units": []})
         o["dirs"].add(top)
         s = ser.get(u)
         g = grow[u] = tuple((r["b"] - _at(s, now - w)) if s and r.get("b") is not None else 0 for w in (86400, 7 * 86400))
@@ -365,7 +452,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
             rel = u[len(root):].lstrip("/") if u.startswith(root) else u
             top = rel.split("/", 1)[0] or "."
             g = dead[u] = (-_at(s, now - 86400), -_at(s, now - 7 * 86400))
-            o = by.get(owner_of(top, sets["owners"], names))
+            o = by.get(owner_of(top, sets["owners"], names, pub_dirs))
             if o is not None:
                 o.setdefault("gone", []).append({"u": rel, "d24": g[0], "d7": g[1]})
     hrs = _rows("hours.jsonl")
@@ -398,6 +485,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
          "hist": [[r["t"], r["used"]] for r in hrs if r["t"] >= t - 30 * 86400],
          "warn_gb": dc.get("warn_gb", WARN_GB), "soon_days": dc.get("soon_days", SOON_D), "burst_gb": dc.get("burst_gb", BURST_GB),
          "bigwrite_gb": dc.get("bigwrite_gb", BIGWRITE_GB), "names": names, "owners_set": sets["owners"],
+         "public_dirs": sorted(pub_dirs),
          "now": scan.get("now"), "yield": scan.get("yield")}       # 正在扫的单位；共享盘慢、推迟中的说明
     v["ours"] = _ours(hosts, units, ser, grow, dead, t, v)
     return v
@@ -841,9 +929,14 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
                         if isinstance(top, str) and isinstance(own, str) and own.strip():
                             explicit_owners[top.strip()] = own.strip()
 
+    pub_raw = dk.get("public_dirs") if isinstance(dk.get("public_dirs"), (list, tuple)) else None
+    pub_cf = {str(x).casefold() for x in (pub_raw or default_public_dirs(dk.get("root")))}
+
     def _dir_owned_by_other(seg: str) -> bool:
         cur_own = explicit_owners.get(seg)
-        return cur_own is not None and (cur_own == PUBLIC or cur_own.casefold() not in want_cf)
+        if cur_own is not None:
+            return cur_own == PUBLIC or cur_own.casefold() not in want_cf
+        return seg.casefold() in pub_cf
 
     by_person: list[dict] = []
     by_user: list[dict] = []

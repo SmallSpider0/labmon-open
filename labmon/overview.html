@@ -8,13 +8,13 @@
 <style>
 :root {
   --bg: #f4f5f7; --card: #ffffff; --fg: #1d2330; --muted: #6b7280; --faint: #9aa1ab; --line: #e4e7ec; --soft: #eef0f3;
-  --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --heat: #6a3fd0;
+  --ok: #1a7f4b; --warn: #a86400; --bad: #c62828; --accent: #2f6fdd; --heat: #6a3fd0; --pub: #0e7c86;
   --tl-alt: rgba(15, 23, 42, .032); --tl-hov: rgba(47, 111, 221, .065); --tl-ind: #cbd5e1;
   --side: #1d2330; --side-fg: #c9ced8; --side-mut: #8a93a3; --side-on: #2c3442; --side-line: #2c3442;
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #121519; --card: #1b1f26; --fg: #e6e8ec; --muted: #9aa3ae; --faint: #6b7380; --line: #2b3139; --soft: #242a32;
-          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --heat: #b39dff;
+          --ok: #4cc38a; --warn: #f0a640; --bad: #ff6b6b; --accent: #6ea0ff; --heat: #b39dff; --pub: #45b7c2;
           --tl-alt: rgba(255, 255, 255, .035); --tl-hov: rgba(110, 160, 255, .10); --tl-ind: #3d4654;
           --side: #0d1014; --side-fg: #c9ced8; --side-mut: #7d8696; --side-on: #1f252e; --side-line: #1f252e; }
 }
@@ -932,6 +932,8 @@ a.w-proj:hover { color: var(--accent); text-decoration: underline; }
 .b-mute { background: color-mix(in srgb, var(--muted) 16%, transparent); color: var(--muted); }
 .b-ncat { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
 .b-acc { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.b-pub { background: color-mix(in srgb, var(--pub) 15%, transparent); color: var(--pub);
+         border: 1px solid color-mix(in srgb, var(--pub) 28%, transparent); }
 .b-pool { padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 15px; vertical-align: 1px;
           background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent);
           border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); }
@@ -968,6 +970,7 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .dkp td:first-child { min-width: 7em; }            /* 共享盘「按人」：按目录名列出的长名字折行，不把「统计于」挤出去（#108）；窄屏只留人、占用、24 小时、90 天没改、统计于 */
 .dkp td:first-child b { overflow-wrap: anywhere; }
 .dkp td.dkb { min-width: 150px; }
+.dk-pub-dirs { margin-top: 2px; line-height: 1.35; overflow-wrap: anywhere; }
 /* 共享盘增长的关注档（diskHeat）：紫色一系，不借告警红、提醒琥珀与状态绿；带文字与箭头，不只靠颜色 */
 .heat { display: inline-block; white-space: nowrap; font-size: 11px; font-weight: 600; line-height: 1.5; padding: 0 6px; border-radius: 9px;
         color: var(--heat); background: color-mix(in srgb, var(--heat) 14%, transparent); }
@@ -2206,6 +2209,7 @@ body.more-open { overflow: hidden; }
   .dkp tr.link:last-child { border-bottom: 0; }
   .dkp td { min-width: 0; border-bottom: 0; padding: 0; text-align: left; overflow-wrap: anywhere; }
   .dkp td:first-child { grid-column: 1 / -1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+  .dkp .dk-pub-dirs { flex-basis: 100%; margin-top: 0; min-width: 0; }
   .dkp td.dkb { grid-column: 1 / -1; min-width: 0; }
   .dkp td[colspan] { grid-column: 1 / -1; }
   .dkp td:nth-child(3)::before, .dkp td:nth-child(6)::before, .dkp td:nth-child(9)::before { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; line-height: 1.25; }

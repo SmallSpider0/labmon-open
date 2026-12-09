@@ -38,6 +38,7 @@ from . import lan as L
 from . import lease as LS
 from . import link as LK
 from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, home_key, host_defaults, host_pool, hosts_file, is_entry, is_other_private_host, is_pool_id, is_shared_host, pool_home, resolve_pool, shell_path, user_hosts
+from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
 from .state import snapshot
 
 from .worker import queue_stop_path
@@ -391,6 +392,8 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
         pcfg = host_pool(hid)
         cands = [h]
 
+    res_sp = " ".join(PUBLIC_RES_DIRS)
+    res_brace = "{" + ",".join(PUBLIC_RES_DIRS) + "}"
     h0 = cands[0]
     h0_caps = CP.host_caps(h0)
     if not want_pool and h0_caps.home[0] != "shared":
@@ -417,9 +420,9 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                 f"已建 {proj_base}/{name}/（含 code/、queues/、runs/）"
                 if name else f"个人项目目录：{proj_base}/"
             )
-            remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p labmon envs datasets weights archive .tmp && {proj_cmd} && "
+            remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p {DEFAULT_WORKER_HOME_DIR} {res_sp} archive .tmp && {proj_cmd} && "
                       f"cat > README.md.new && mv README.md.new README.md && "
-                      f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
+                      f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                       f" && echo {shlex.quote(done_msg)}")
             return ssh(h0, remote, committed("data_root_standalone_readme.md"))
         rel_base = proj_rel or "projects"
@@ -430,9 +433,9 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
             f"已建 {root}/{rel_base}/{name}/（含 code/、queues/、runs/）"
             if name else (f"个人项目目录：{root}/{rel_base}/" if proj_rel else "")
         )
-        remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p labmon envs datasets weights archive .tmp {proj} && "
+        remote = (f"mkdir -p {rq} && cd {rq} && mkdir -p {DEFAULT_WORKER_HOME_DIR} {res_sp} archive .tmp {proj} && "
                   f"cat > README.md.new && mv README.md.new README.md && "
-                  f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
+                  f"for d in {res_sp}; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
                   + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
         return ssh(h0, remote, committed("data_root_standalone_readme.md"))
 
@@ -455,7 +458,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
         pub = _shared_public_root(hc)
         pq = shell_path(pub) if pub else None
         pub_pick = (
-            f'PUB={rq}; for d in envs datasets weights; do '
+            f'PUB={rq}; for d in {res_sp}; do '
             f'if [ -d {pq}/"$d" ] && [ -n "$(ls -A {pq}/"$d" 2>/dev/null)" ]; then PUB={pq}; break; fi; done'
             if pq else f"PUB={rq}"
         )
@@ -465,7 +468,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
             f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 "
             if (want_pool or pcfg) else ""
         )
-        tip_cmd = f' && printf "%s%s/{{envs,datasets,weights}}\\n" {shlex.quote(tip_prefix)} "$PUB"' if tip_prefix else ""
+        tip_cmd = f' && printf "%s%s/{res_brace}\\n" {shlex.quote(tip_prefix)} "$PUB"' if tip_prefix else ""
         if user_pref:
             base = user_pref.rstrip("/")
             proj_base = base if base.endswith("/projects") else f"{base}/projects"
@@ -474,7 +477,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
             done_msg = f"已建 {target_dir}/" if name else f"个人项目目录：{target_dir}/"
             remote = (
                 f"mkdir -p {tq} && {pub_pick} && "
-                f'for d in envs datasets weights; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done && '
+                f'for d in {res_sp}; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done && '
                 f"echo {shlex.quote(done_msg)}"
                 + tip_cmd
             )
@@ -482,9 +485,9 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
         proj = f"projects/{shlex.quote(name)}" if name else "projects"
         done_msg = f"已建 {root}/projects/{name}/" if name else (f"项目目录：{root}/projects/" if (want_pool or pcfg) else "")
         remote = (
-            f"cd {rq} && mkdir -p envs datasets weights archive {proj} && "
+            f"cd {rq} && mkdir -p {res_sp} archive {proj} && "
             f"cat > README.md.new && mv README.md.new README.md && {pub_pick} && "
-            f'for d in envs datasets weights; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done'
+            f'for d in {res_sp}; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done'
             + (f" && echo {shlex.quote(done_msg)}" if done_msg else "")
             + tip_cmd
         )

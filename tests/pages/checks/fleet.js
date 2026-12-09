@@ -27,6 +27,45 @@ module.exports = function register(ctx) {
     const p = page(O, "#/people"); has(p, "NEWBIE"); has(page(O, "#/people/NEWBIE"), "下个月来");
     const d = page(O, "#/disk"); has(d, "OWNER"); has(d, "stray_dir");
   });
+  t("overview", "共享盘公共资源行标记、独立柔和色、抽屉目录拆出与 diskBar 图例一致（#912）", () => {
+    const C = ovCtx(OV, RR);
+    ok(run(C, 'DKC("公共")') === "var(--pub)", "公共行应使用独立语义色 var(--pub)");
+    ok(run(C, 'DKC("stray_dir")') === "var(--muted)", "未认领目录应继续使用灰色 var(--muted)");
+    has(ovHtml, "--pub:", "overview.html 应定义 --pub 语义色变量");
+    has(ovHtml, ".b-pub {", "overview.html 应定义 .b-pub 徽章样式");
+    ok(!ovHtml.includes("var(--border)"), "overview.html 不应引入未定义的 var(--border)");
+    const dh = page(C, "#/disk");
+    clean(dh, "#912 共享盘页");
+    // 按人表格：公共行带「公共资源」徽章、var(--pub) 标识色与包含的一级目录副文案
+    has(dh, 'background:var(--pub)', "共享盘页应为公共行与 diskBar 使用 var(--pub)");
+    has(dh, 'class="badge b-pub nw"', "公共行应带轻量 .b-pub 徽章");
+    has(dh, ">公共资源</span>", "公共行徽章文案应为公共资源");
+    has(dh, 'class="sm mut dk-pub-dirs"', "公共行应展示包含的一级目录副文案");
+    has(dh, "datasets/、envs/、labmon/、weights/", "副文案应展示公共包含的一级目录");
+    has(tips(dh), "共享盘公共资源与系统目录：datasets/、envs/、labmon/、weights/", "悬停提示应展示公共目录明细");
+    // 未认领目录仍显示灰色圆点与「目录」字样
+    ok(/background:var\(--muted\)[\s\S]*?<b>stray_dir<\/b>\s*<span class="sm mut nw"[^>]*>目录<\/span>/.test(dh), "未认领目录应保持灰色与目录标记");
+    // diskBar 中公共色块与下方图例一致使用 var(--pub)
+    const barHtml = run(C, "diskBar(D.disk)");
+    ok(/style="[^"]*background:var\(--pub\)[^"]*"[^>]*>公共</.test(barHtml) || /background:var\(--pub\)[\s\S]*?公共/.test(barHtml), "diskBar 色块应包含公共与 var(--pub)");
+    ok(/<i class="dot\s*" style="background:var\(--pub\)"><\/i>公共 /.test(barHtml), "diskBar 图例应与色块一致使用 var(--pub)");
+    // 点开公共行抽屉：保留各子目录独立占用、增量与归属调整下拉框（含「默认（公共）」与「单独列出」）
+    const pd = drw(C, "#/people/%E5%85%AC%E5%85%B1");
+    clean(pd, "#912 公共抽屉");
+    for (const u of ["weights/llama-8b", "datasets/imagenet", "envs/pt24", "labmon/hosts"]) {
+      has(pd, u.replace("/", "/<wbr>"), "公共抽屉应列出子目录 " + u);
+    }
+    has(pd, 'data-dkown="weights"', "公共抽屉应为 weights 提供归属调整下拉框");
+    has(pd, '<option value="">默认（公共）</option>', "默认公共目录缺省选项应标明默认（公共）");
+    has(pd, '<option value="weights">单独列出（weights/）</option>', "默认公共目录应提供单独拆出选项");
+    // 自定义 worker_home 目录名与 XSS 防护验证
+    const SX = JSON.parse(JSON.stringify(OV));
+    SX.disk.public_dirs = ["datasets", "envs", "labmon", "weights", BAD];
+    SX.disk.owners.find(o => o.public).dirs = ["weights", BAD];
+    const CX = ovCtx(SX, RR);
+    clean(page(CX, "#/disk"), "#912 共享盘页目录名 XSS");
+    clean(drw(CX, "#/people/%E5%85%AC%E5%85%B1"), "#912 公共抽屉目录名 XSS");
+  });
   // #632：关机即删掉登记，页面上不再有“已关机”的卡、收起折叠与按 id 的「开机」；要用只在池里「+ 开新的」
   t("overview", "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）", () => {
     const O = ovCtx(OV, RR);

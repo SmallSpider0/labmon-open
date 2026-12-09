@@ -79,7 +79,14 @@ async function loadDiskDetail() {
   }
   if (changed && diskDetailVisible()) render(false);
 }
-const DKC = n => n === "公共" ? "var(--faint)" : D.disk?.colors?.[n] || "var(--muted)";
+const DEFAULT_PUBLIC_DIRS = ["envs", "datasets", "weights", "labmon"];
+const DKC = n => n === "公共" ? "var(--pub)" : D.disk?.colors?.[n] || "var(--muted)";
+const diskDirName = d => d === "." ? "根目录文件" : d + "/";
+const diskPubDirsText = (dirs, max = 4) => {
+  const xs = (dirs || []).map(diskDirName);
+  if (!xs.length) return "";
+  return xs.length > max ? `${xs.slice(0, max).join("、")} 等 ${xs.length} 项` : xs.join("、");
+};
 const diskOf = (n, K = diskDetailData()) => (K?.owners || []).find(o => o.name === n);
 const ago = t => t ? dur(D.generated - t) + "前" : "—";
 // 共享盘增长的关注档（#108，按人表、人员卡、抽屉里的各目录共用）：照近 24 小时与近 7 天里快的那个速度，多少天占满剩余；
@@ -266,7 +273,7 @@ function storageOverviewCard({
 
 function diskBar(K) {
   const T = K.df.total, os = K.owners.filter(o => o.b > 0), main = os.slice(0, 7), rest = os.slice(7), rb = rest.reduce((a, o) => a + o.b, 0);
-  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${o.dirs.map(d => d + "/").join("、")}）`, o.name));
+  const segs = main.map(o => seg(100 * o.b / T, DKC(o.name), `${o.name}：${GB(o.b)} GiB（${(o.dirs || []).map(diskDirName).join("、")}）`, o.name));
   if (rb) segs.push(seg(100 * rb / T, "var(--muted)", `其他 ${rest.length} 个：${GB(rb)} GiB\n` + rest.map(o => `${o.name} ${GB(o.b)}`).join("\n"), "其他"));
   if (K.unscanned > GIB) segs.push(seg(100 * K.unscanned / T, "var(--muted)", `未统计 ${GB(K.unscanned)} GiB：df 已用 − 已统计的各目录${K.pending ? `（还有 ${K.pending} 个目录没扫）` : "（统计以后的变化）"}`, "", "hatch"));
   const legend = [...main.map(o => [DKC(o.name), `${o.name} ${GB(o.b)}`, ""]), ...(rb ? [["var(--muted)", `其他 ${GB(rb)}`, ""]] : []),
@@ -578,16 +585,26 @@ function diskTab() {
     banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
     footHtml: esc(diskProg(K)),
   });
+  const diskOwnerCell = (o, h) => {
+    const dirsAll = (o.dirs || []).map(diskDirName).join("、");
+    if (o.public) {
+      const pubTip = `共享盘公共资源与系统目录${dirsAll ? "：" + dirsAll : ""}\n点开可查看各目录明细与调整归属`;
+      const sub = diskPubDirsText(o.dirs, 4);
+      return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b> <span class="badge b-pub nw" ${tip(pubTip)}>公共资源</span>${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}${sub ? `<div class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(sub)}</div>` : ""}`;
+    }
+    const dirTag = o.person ? "" : ` <span class="sm mut nw"${o.t0 == null ? "" : ` ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}`}>目录</span>`;
+    return `<i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${dirTag}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}`;
+  };
   const rows = K.owners.filter(o => o.t0 != null || o.pending > 0).map(o => { const h = o.t0 == null ? null : diskHeat(o, burstOf(o.name));
     return o.t0 == null ? `<tr class="link" tabindex="0" data-drw="${esc(DH.person(o.name))}">
-      <td><i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${o.person || o.public ? "" : ` <span class="sm mut nw">目录</span>`}</td>
+      <td>${diskOwnerCell(o, null)}</td>
       <td colspan="8" class="sm mut">还没扫（${o.pending} 个目录排着）</td></tr>` : `<tr class="link${h ? " heat-" + h.lv : ""}" tabindex="0" data-drw="${esc(DH.person(o.name))}">
-      <td><i class="dot" style="background:${DKC(o.name)}"></i> <b>${esc(o.name)}</b>${o.person || o.public ? "" : ` <span class="sm mut nw" ${tip("不在人员名单里：按目录名列出；点开可以归给某人或「公共」")}>目录</span>`}${o.over ? ` <span class="badge b-bad nw" ${tip(`超过提醒线 ${o.limit} GiB`)}>超线</span>` : ""}${heatTag(h)}</td>
+      <td>${diskOwnerCell(o, h)}</td>
       <td class="dkb"><div class="row" style="flex-wrap:nowrap">${segBar([{w: 100 * o.b / (K.owners[0]?.b || 1), bg: DKC(o.name)}], {cls: "bar thin", style: "flex:1"})}<span class="sm num nw">${GB(o.b)}</span></div></td>
       <td class="r">${heatNum(h, dGB(o.d24))}</td><td class="r hide-sm">${heatNum(h, dGB(o.d7))}</td><td class="hide-sm">${mini(o.spark, DKC(o.name))}</td>
       <td class="r" ${tip("最后修改在 90 天以前的文件")}>${GB(o.cold)}</td><td class="r hide-sm">${o.n.toLocaleString()}</td><td class="r sm hide-sm">${ago(o.m)}</td>
       <td class="r sm mut" ${tip(o.pending ? `还有 ${o.pending} 个目录没扫` : "这人各目录里最久没重扫的那个")}>${o.pending ? `还差 ${o.pending} 个` : ago(o.t0)}</td></tr>`; }).join("");
-  s += `<div class="card"><div class="chd wrap"><b>按人</b><span class="sm mut">共享盘根下的一级目录按名字归人（不分大小写），对不上的按目录名列出；点一行看这人的各目录、改归属与提醒线。数字的单位是 GiB；「⇈暴涨」「↑在涨」：照最近的速度 ${HEAT_HI} 天、${HEAT_MID} 天内会占满剩余（悬停看怎么算的）</span></div>
+  s += `<div class="card"><div class="chd wrap"><b>按人</b><span class="sm mut">共享盘根下的一级目录按名字归人（不分大小写），公共资源与系统目录默认归入「公共」，其余对不上的按目录名列出；点一行看各目录、改归属与提醒线。数字的单位是 GiB；「⇈暴涨」「↑在涨」：照最近的速度 ${HEAT_HI} 天、${HEAT_MID} 天内会占满剩余（悬停看怎么算的）</span></div>
     <div class="scroll"><table class="dkp"><tr><th>人</th><th>占用</th><th class="r">24 小时</th><th class="r hide-sm">7 天</th><th class="hide-sm">近 30 天</th><th class="r">90 天没改</th><th class="r hide-sm">文件数</th><th class="r hide-sm">最近修改</th><th class="r">统计于</th></tr>${rows}</table></div></div>`;
   return s;
 }
@@ -609,7 +626,23 @@ function diskOwner(n, manage = true) {
       <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : o?.limit ? `<div class="sm mut">提醒线 ${o.limit} GiB</div>` : "";
   if (!o) return `<div class="empty">共享盘上没有归到 ${esc(n)} 的目录。</div>${lim}`;
   const names = [...new Set([...(K.names || []), "公共"])];
-  const own = d => edit ? `<select class="ain sm-sel" data-dkown="${esc(d)}" aria-label="${esc(d)}/ 归给谁"><option value="">按名字（缺省）</option>${names.map(m => `<option value="${esc(m)}"${K.owners_set?.[d] === m ? " selected" : ""}>${esc(m)}</option>`).join("")}</select>` : "";
+  const pubSet = new Set((Array.isArray(K.public_dirs) && K.public_dirs.length ? K.public_dirs : DEFAULT_PUBLIC_DIRS).map(x => String(x).toLowerCase()));
+  const isDefPub = d => pubSet.has(String(d).toLowerCase());
+  const own = d => {
+    if (!edit) return "";
+    const cur = K.owners_set?.[d];
+    const defLbl = isDefPub(d) ? "默认（公共）" : "按名字（缺省）";
+    const opts = [`<option value="">${defLbl}</option>`];
+    if (isDefPub(d) && !names.includes(d)) {
+      opts.push(`<option value="${esc(d)}"${cur === d ? " selected" : ""}>单独列出（${esc(d)}/）</option>`);
+    } else if (cur && !names.includes(cur)) {
+      opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+    }
+    for (const m of names) {
+      opts.push(`<option value="${esc(m)}"${cur === m ? " selected" : ""}>${esc(m)}</option>`);
+    }
+    return `<select class="ain sm-sel" data-dkown="${esc(d)}" aria-label="${esc(d)}/ 归给谁">${opts.join("")}</select>`;
+  };
   const hasUnits = Array.isArray(o.units);
   const units = hasUnits ? o.units.map(u => { const h = u.b == null ? null : diskHeat(u);
     return `<tr${h ? ` class="heat-${h.lv}"` : ""}><td class="sm" ${tip([u.u, ...(u.top || []).map(([k, b]) => `${k}  ${GB(b)} GiB`)].join("\n"))}><code>${esc(u.u).replaceAll("/", "/<wbr>")}</code>${u.err ? ` <span style="color:var(--bad)" ${tip(u.err)}>出错</span>` : ""}${heatTag(h)}</td>

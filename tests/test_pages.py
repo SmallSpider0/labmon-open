@@ -613,6 +613,62 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
         self.assertTrue(res["hasCls"], res)
         self.assertTrue(res["hasAlert"], res)
 
+    def test_disk_public_dirs_upstream_to_frontend_e2e(self):
+        """#912 真实上游集成断言：disk.absorb + disk.update（含自定义 worker_home）→ 前端 #/disk 公共徽章、独立色、diskBar 图例与抽屉拆出选项。"""
+        from labmon import collect, disk as DK
+        from labmon.state import save_json
+        from tests.pages import snapshots as SN
+        gib = 1024 ** 3
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/sys_wk"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf)}):
+                (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+                save_json(Path(td) / "overview" / "fleet" / "people.json", {"ALICE": {}})
+                u = lambda gb: {"b": int(gb * gib), "n": 5, "m": SN.NOW - 600, "age": [int(gb * gib), 0, 0, 0, 0], "t": SN.NOW - 300, "s": 2}
+                ix = {
+                    "root": "/r", "host": "h1", "t": SN.NOW, "listed": SN.NOW, "split": [],
+                    "units": {
+                        "/r/alice/exp": u(60),
+                        "/r/weights/m1": u(30),
+                        "/r/datasets/d1": u(20),
+                        "/r/envs/e1": u(10),
+                        "/r/sys_wk/hosts": u(2),
+                        "/r/unclaimed/x": u(5),
+                    },
+                }
+                DK.absorb("1\n" + json.dumps(ix), SN.NOW)
+                hosts = [{"id": "h1", "status": {"t": SN.NOW, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+                dv, _ = DK.update(hosts, SN.NOW, {"servers": [], "disk": {}})
+        ov = SN.overview()
+        ov["disk"] = dv
+        src = collect.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w=mkCtx(m[1], payload.ov, {hash: '#/disk', filename: 'overview.js'});\n"
+            "const out=w.document.getElementById('view').innerHTML;\n"
+            "const bar=run(w, 'diskBar(D.disk)');\n"
+            "const drw=run(w, 'diskOwner(\"公共\", true)');\n"
+            "console.log(JSON.stringify({\n"
+            "  hasBadge: out.includes('class=\"badge b-pub nw\"') && out.includes('>公共资源</span>'),\n"
+            "  hasSysWk: out.includes('sys_wk/'),\n"
+            "  hasPubColor: out.includes('background:var(--pub)') && bar.includes('background:var(--pub)'),\n"
+            "  hasLegendMatch: /<i class=\"dot\\s*\" style=\"background:var\\(--pub\\)\"><\\/i>公共 /.test(bar),\n"
+            "  hasUnclaimedGray: out.includes('<b>unclaimed</b>') && out.includes('background:var(--muted)'),\n"
+            "  hasSplitOpt: drw.includes('<option value=\"sys_wk\">单独列出（sys_wk/）</option>') && drw.includes('<option value=\"\">默认（公共）</option>'),\n"
+            "}));\n"
+        )
+        p = subprocess.run(["node", "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, val in res.items():
+            self.assertTrue(val, f"{k} 失败：{res}")
+
     def test_zz_report_elapsed(self):
         """整组用时（渲染 + node 一个进程）控制在几秒内。"""
         self.assertLess(self.elapsed, 20, f"test_pages 用了 {self.elapsed:.1f} 秒")
