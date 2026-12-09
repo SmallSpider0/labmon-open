@@ -2544,6 +2544,8 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             nh["work_disk"] = dict(nh["work_disk"])
         if isinstance(nh.get("borrow"), dict):
             nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=True)
+        if isinstance(nh.get("renew"), dict):
+            nh["renew"] = dict(nh["renew"])
         if not isinstance(st, dict):
             return nh
         nst = dict(st)
@@ -2612,6 +2614,28 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
     if isinstance(nh.get("borrow"), dict):
         nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=admin)
+    if isinstance(nh.get("renew"), dict):
+        # 普通用户/非机主视图剥离续租详情中的他人任务名、阻塞清单与本地路径，仅保留脱敏阶段与时间窗口（#908）
+        rr = nh["renew"]
+        st_name = rr.get("stage") or (
+            "held" if rr.get("state") == "held"
+            else "ready" if rr.get("state") == "ready"
+            else "draining" if rr.get("mode") == "drain"
+            else "deadline"
+        )
+        safe_why = {
+            "deadline": "软截止控流中，截止前跑得完的任务照常放行",
+            "draining": "排空中，等待当前在跑任务完成",
+            "grace_stop": "续租前优雅停宽限中，等待任务退出",
+            "ready": "已排空，准备续租",
+            "renewing": "自动续租中",
+            "held": "续租后待管理员恢复放行",
+        }.get(st_name, "续租维护准备中")
+        nh["renew"] = {
+            k: rr[k] for k in ("state", "mode", "deadline", "end", "drain_s", "auto") if k in rr
+        }
+        nh["renew"]["stage"] = st_name
+        nh["renew"]["why"] = safe_why
     if not admin and not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
         sc = nh["lw"]["scan"]
         nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}

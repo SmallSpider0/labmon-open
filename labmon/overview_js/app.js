@@ -8,8 +8,15 @@ const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>
 function sessionMeta() {
   if (!canOps() || !D.fleet?.ops?.session) return null;
   const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, rec = o.auto_recover || {}, st = s.state;
-  const autoOn = !!(ar.enabled || rec.enabled);
-  const autoLabel = ar.enabled && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
+  const renewOn = typeof ar.any_enabled === "boolean"
+    ? ar.any_enabled
+    : !!(ar.enabled || (D.pool?.pools || []).some(p => poolAutoRenewOn(p.id) && (p.hosts || []).some(ph => {
+        if (ph.returned) return false;
+        const h = (D.hosts || []).find(item => item.id === ph.id);
+        return !!(h && (h.platform_kind === "scm" || h.platform));
+      })));
+  const autoOn = !!(renewOn || rec.enabled);
+  const autoLabel = renewOn && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
   const expiring = st === "expiring";
   const lost = st === "expired" || (st === "none" && autoOn);
   return {o, s, st, autoOn, autoLabel, expiring, lost, barOn: expiring || lost};

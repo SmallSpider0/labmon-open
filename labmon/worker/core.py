@@ -435,11 +435,26 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 continue
             if target.get("killing"):
                 continue
+            is_grace = req.get("mode") == "grace_stop"
+            if is_grace and target.get("stopping"):
+                continue
             if not self.alive_job(target):
                 self.wlog("忽略终止请求：%s（PID %d）进程已不在，等待本轮收尾" % (target["name"], target["pid"]))
                 continue
-            requeue = bool(req.get("requeue"))
             actor = str(req.get("by") or "user")
+            if is_grace:
+                # 续租前优雅停兜底（#908）：二次核对队列声明的停法，仅允许 --stop term 或 --stop file:<path>，绝不打断 boundary
+                stop_mode = str(target.get("stop") or "boundary").strip()
+                if stop_mode != "term" and not stop_mode.startswith("file:"):
+                    self.wlog("忽略续租优雅停请求：%s 停法为 %s（非可中断停法，不提前打断）" % (target["name"], stop_mode))
+                    continue
+                self.stop_job(target)
+                if target.get("stopping"):
+                    handled = True
+                    if target.get("kind") != "slot" and not target.get("state_gone") and os.path.isdir(target["q"]["state"]):
+                        self.qlog(target["q"], "续租优雅停 %s（触发方 %s，按 %s 停下，退出后干净重排）" % (target["name"], actor, stop_mode))
+                continue
+            requeue = bool(req.get("requeue"))
             mode_txt = "完成后重新排队" if requeue else "记为人工终止 .failed"
             if self.begin_kill(target, requeue, actor, now):
                 handled = True
@@ -2063,7 +2078,8 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             p_ng = int(sr.get("ng") if sr.get("ng") is not None else len(sr.get("cards") or ()))
             if p_ng < ng_need or p_ng >= my_ng:
                 continue
-            if not _FC.host_can_hold(pst, pool_id, q.get("project"), list_pk, r.get("name")):
+            if not _FC.host_can_hold(pst, pool_id, q.get("project"), list_pk, r.get("name"),
+                                     now=now, dur_min=self.req_dur(r, cut=True)):
                 continue
             cands.append((_P.card_fit_rank(p_ng, ng_need), h, pst))
         cands.sort(key=lambda it: (it[0], it[1]))
@@ -2170,7 +2186,9 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             pid, proj = q["shared"], q["project"]
             pk_pair = _P.pool_hold_key(q, r["name"])
             list_pk = pk_pair[0] if pk_pair else None
-            peers_ok = [h for h, st in sorted((self.peer_st or {}).items()) if _FC.host_can_hold(st, pid, proj, list_pk, r["name"])]
+            r_dur = self.req_dur(r, cut=True)
+            peers_ok = [h for h, st in sorted((self.peer_st or {}).items())
+                        if _FC.host_can_hold(st, pid, proj, list_pk, r["name"], now=now, dur_min=r_dur)]
             if not peers_ok:
                 continue                          # 单机池或无其他健康候选：本机直接承接，零模拟开销
             x = self.as_job(r)

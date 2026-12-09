@@ -247,9 +247,38 @@ const capBox = () => {
   <input id="fcapin" class="cap-in" autocomplete="off" spellcheck="false" placeholder="输入验证码" value="${esc(FCAP.input || "")}">
   ${fopBtn("go", pure ? "登录" : "登录并开始", "pri", "", "submit")}${FCAP.pop ? popX : fopBtn("close", "取消")}<span id="capage" class="sm mut">${capAge()}</span></div>${FCAP.err ? `<div class="rn-err">${esc(FCAP.err)}</div>` : ""}</form>`;
 };
-// 单台按期「本期不续」豁免（#319）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页共用
+// 单台按期「本期不续」豁免（#319/#908）与窗口内暂未自动续租原因提示（#326）：卡片、详情抽屉、主机页、renewChip 唯一实现
 const skipInfo = x => { const r = x?.lease_end ? fops().auto_renew?.skip?.[x.id] : null; return r && Math.abs(r.lease_end - x.lease_end) < 600 ? r : null; };
-const skipBadge = x => { const r = skipInfo(x); return r ? `<span class="badge b-warn" ${tip(`已标「本期不续」（${ts(r.lease_end)} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}），换期自动清除`)}>本期不续</span>` : ""; };
+const skipBadge = x => {
+  const r = skipInfo(x);
+  if (!r) return "";
+  const endTxt = safeTs(r.lease_end);
+  const tail = endTxt ? `（${endTxt} 到期这一期不自动续租${r.by ? "，由 " + r.by + " 设置" : ""}）` : (r.by ? `（由 ${r.by} 设置）` : "");
+  return `<span class="badge b-warn" ${tip(`已标「本期不续」${tail}，换期自动清除`)}>本期不续</span>`;
+};
+// 单算力池优雅自动续租生效判定（唯一实现，#908）：池级显式 bool 覆盖优先，否则跟随全局 auto_renew.pool_enabled === true
+function poolAutoRenewOn(pid) {
+  if (!pid) return false;
+  const p = (D.pool?.pools || []).find(item => item.id === pid);
+  if (typeof p?.auto_renew === "boolean") return p.auto_renew;
+  return fops().auto_renew?.pool_enabled === true;
+}
+// 单台主机/槽位自动续租实际生效判定（唯一实现，#908）：
+// 优先读取后端唯一实现 fleetops.slot_auto_renew_enabled 下发的权威 auto_renew.enabled_by_id（覆盖全局/池级/单机三层），
+// 仅在历史旧快照缺少 enabled_by_id 时回退全局 + 池级判定。
+function slotAutoRenewOn(x) {
+  if (!x || typeof x !== "object") return false;
+  const ar = fops().auto_renew || {}, map = ar.enabled_by_id;
+  const h = x.mine || isPromotedSrv(x) ? hostForSrv(x) : (D.hosts || []).find(item => item.id === x.id);
+  if (map && typeof map === "object") {
+    if (Object.prototype.hasOwnProperty.call(map, x.id)) return map[x.id] === true;
+    if (h?.id && Object.prototype.hasOwnProperty.call(map, h.id)) return map[h.id] === true;
+    return false;
+  }
+  if (ar.enabled) return true;
+  const inPoolScm = !!(h?.pool_id && (x.mine || isPromotedSrv(x) || h.platform_kind === "scm" || h.platform));
+  return inPoolScm && poolAutoRenewOn(h.pool_id);
+}
 const autoRenewBlockReason = x => x && !skipInfo(x) ? (fops().auto_renew?.blocked?.[x.id] || "") : "";
 function autoRenewBlockText(x) {
   const why = autoRenewBlockReason(x);
@@ -259,8 +288,8 @@ function autoRenewBlockText(x) {
 }
 function skipRenewBtn(x) {
   if (!canOps() || !x || !x.lease_end) return "";
-  const sk = skipInfo(x), ar = fops().auto_renew;
-  if (!ar?.enabled && !sk) return "";
+  const sk = skipInfo(x);
+  if (!slotAutoRenewOn(x) && !sk) return "";
   const dis = fops().op?.active ? "disabled" : "";
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
 }
@@ -749,7 +778,9 @@ async function gdSave() {
 let ACFG = null;          // 自动续租与异常停机自动拉起草稿 {draft, busy, err, msg}
 const AUTO_NUMS = {
   auto_renew_h: {id: "ac-rwh", lo: 1, hi: 72, step: "any", label: "温和自动续租窗口", unit: "小时"},
+  auto_renew_drain_h: {id: "ac-rdh", lo: 0.5, hi: 12, step: "any", label: "硬排空提前量", unit: "小时"},
   force_warn_min: {id: "ac-fwm", lo: 0, hi: 360, step: "1", label: "临期强续预警", unit: "分钟"},
+  grace_stop_min: {id: "ac-gsm", lo: 0, hi: 360, step: "1", label: "强续前优雅停", unit: "分钟"},
   force_renew_min: {id: "ac-frm", lo: 0, hi: 180, step: "1", label: "临期强续门槛", unit: "分钟"},
   auto_recover_min: {id: "ac-rcm", lo: 1, hi: 60, step: "1", label: "连续失联门槛", unit: "分钟"},
   auto_recover_cool_min: {id: "ac-rcc", lo: 5, hi: 240, step: "1", label: "核对冷却", unit: "分钟"},
@@ -757,9 +788,12 @@ const AUTO_NUMS = {
 function autoCur() {
   const o = fops(), ar = o.auto_renew || {}, rec = o.auto_recover || {};
   return {
+    pool_auto_renew: ar.pool_enabled !== false,
     auto_renew: !!ar.enabled,
     auto_renew_h: ar.window_h ?? 24,
+    auto_renew_drain_h: ar.drain_h ?? 2,
     force_warn_min: ar.force_warn_min ?? 60,
+    grace_stop_min: ar.grace_stop_min ?? 40,
     force_renew_min: ar.force_renew_min ?? 30,
     auto_renew_ignore_mine_lw: !!ar.ignore_mine_lw,
     auto_recover: !!rec.enabled,
@@ -774,11 +808,19 @@ function autoEnsureDraft() {
 }
 function autoCheck() {
   const cur = autoCur(), dr = autoDraft();
-  const body = {auto_renew: !!dr.auto_renew, auto_renew_ignore_mine_lw: !!dr.auto_renew_ignore_mine_lw, auto_recover: !!dr.auto_recover}, bad = [], errs = [];
-  let changed = body.auto_renew !== cur.auto_renew || body.auto_renew_ignore_mine_lw !== cur.auto_renew_ignore_mine_lw || body.auto_recover !== cur.auto_recover;
+  const body = {
+    pool_auto_renew: !!dr.pool_auto_renew,
+    auto_renew: !!dr.auto_renew,
+    auto_renew_ignore_mine_lw: !!dr.auto_renew_ignore_mine_lw,
+    auto_recover: !!dr.auto_recover,
+  }, bad = [], errs = [];
+  let changed = body.pool_auto_renew !== cur.pool_auto_renew
+    || body.auto_renew !== cur.auto_renew
+    || body.auto_renew_ignore_mine_lw !== cur.auto_renew_ignore_mine_lw
+    || body.auto_recover !== cur.auto_recover;
   for (const [k, m] of Object.entries(AUTO_NUMS)) {
-    const raw = dr[k], v = Number(raw);
-    if (raw == null || String(raw).trim() === "" || !Number.isFinite(v) || v < m.lo || v > m.hi) {
+    const raw = dr[k], v = finiteNum(raw);
+    if (raw == null || String(raw).trim() === "" || v == null || v < m.lo || v > m.hi) {
       bad.push(k);
       errs.push(`${m.label}须在 ${m.lo}–${m.hi} ${m.unit}之间`);
       continue;
@@ -789,6 +831,22 @@ function autoCheck() {
   if (!bad.includes("force_warn_min") && !bad.includes("force_renew_min") && body.force_renew_min > body.force_warn_min) {
     bad.push("force_renew_min");
     errs.push("临期强续门槛不能大于临期强续预警");
+  }
+  if (!bad.includes("grace_stop_min") && body.grace_stop_min > 0) {
+    if (!bad.includes("force_renew_min") && body.grace_stop_min < body.force_renew_min) {
+      bad.push("grace_stop_min");
+      errs.push("强续前优雅停不能小于临期强续门槛");
+    } else if (!bad.includes("force_warn_min") && body.force_warn_min > 0 && body.grace_stop_min > body.force_warn_min) {
+      bad.push("grace_stop_min");
+      errs.push("强续前优雅停不能大于临期强续预警");
+    } else if (!bad.includes("auto_renew_h") && body.grace_stop_min > body.auto_renew_h * 60) {
+      bad.push("grace_stop_min");
+      errs.push("强续前优雅停不能大于温和自动续租窗口");
+    }
+  }
+  if (!bad.includes("auto_renew_drain_h") && !bad.includes("auto_renew_h") && body.auto_renew_drain_h > body.auto_renew_h) {
+    bad.push("auto_renew_drain_h");
+    errs.push("硬排空提前量不能大于温和自动续租窗口");
   }
   return {bad, errs, body: !bad.length && changed ? body : null};
 }
@@ -835,7 +893,7 @@ function autoOpsLeave() {
 // 组内卡片墙标题行的简洁状态入口：直接打开右侧「自动运维」抽屉（唯一编辑表单在 autoOpsDrawer）
 function autoOpsLink() {
   if (!D.fleet || D.fleet.error || (LIVE && ME && !ME.admin)) return "";
-  const cur = autoCur(), onCnt = (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
+  const cur = autoCur(), onCnt = (cur.pool_auto_renew ? 1 : 0) + (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
   const gdOn = (D.fleet.servers || []).filter(x => x.guard?.on).length;
   return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${onCnt ? `<span class="cdot" style="background:var(--ok)"></span>` : ""}</button>`;
 }
@@ -873,7 +931,7 @@ function autoOpsDrawer() {
   const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("worker 托管保活", wkOwned, own);
   return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置保活守护、自动续租与平台异常停机自动拉起", "", helpTip("scm_auto"))
     + `<div class="db ao-body" id="fleet-auto-ops">
-      <div class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
+      <div class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.pool_auto_renew ? "b-ok" : "b-mute"}">池自动续租 ${cur.pool_auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">组内自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
       <section class="ao-sec" id="ao-guard">
         <div class="ao-sec-hd"><div><b>保活守护</b><div class="sm mut">GPU 连着空闲就自动开保活，免得服务器因为没保活被平台释放；用户保活持续空转且归属核实后，切换为看板保活</div></div><span class="sm mut nw">已开 ${gdOn} 台</span></div>
         <div class="ao-gd-bar">
@@ -888,9 +946,10 @@ function autoOpsDrawer() {
         <div>${srvs}</div>
       </section>
       <section class="ao-sec" id="ao-renew">
-        ${acSw("auto_renew", "自动续租（空闲温和 + 临期强续）", "空闲窗口内温和续租；临期未续且未豁免时按阈值预警并强续保卡")}
-        <div class="ao-grid">${acNum("auto_renew_h")}${acNum("force_warn_min")}${acNum("force_renew_min")}</div>
-        <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略自用机本地盘写入风险<span class="sm mut">（仅对自用机生效，组内他人机仍严格拦住本地盘大写入）</span></span></label>
+        ${acSw("pool_auto_renew", "算力池优雅自动续租（默认开启）", "对算力池受管 SCM 常驻主机自动执行软截止控流、先锁 drain 后续租、强续前优雅停与同池滚动错峰；无不可自愈本地依赖时忽略常规缓存写入")}
+        <div style="margin-top:10px">${acSw("auto_renew", "组内他人机自动续租（空闲温和 + 临期强续）", "与算力池开关解耦；开启后对未入池组内机与非池自用机在空闲窗口温和续租，临期未续按阈值预警并强续保卡")}</div>
+        <div class="ao-grid">${acNum("auto_renew_h")}${acNum("auto_renew_drain_h")}${acNum("force_warn_min")}${acNum("grace_stop_min")}${acNum("force_renew_min")}</div>
+        <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
       </section>
       <section class="ao-sec" id="ao-recover">
         ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
@@ -902,7 +961,7 @@ function autoOpsDrawer() {
       ${ACFG?.err ? `<div class="rn-err" role="alert">${esc(ACFG.err)}</div>` : ""}
       ${ACFG?.msg ? `<div class="rn-state" role="status">${esc(ACFG.msg)}</div>` : ""}
       <div class="ao-foot">
-        <span class="sm mut">${ops ? "默认关闭，保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
+        <span class="sm mut">${ops ? "算力池优雅自动续租默认开启，其余项默认关闭；保存后立即热生效，无需重启看板服务。" : opsNote()}</span>
         ${ops ? `<div class="ao-foot-acts"><button class="btn" data-acreset ${!ACFG?.draft || ACFG?.busy ? "disabled" : ""}>重置</button><button class="btn pri" data-acsave ${!autoPayload() ? "disabled" : ""}>${ACFG?.busy ? "保存中…" : "保存自动运维设置"}</button></div>` : ""}
       </div>
     </footer>`;

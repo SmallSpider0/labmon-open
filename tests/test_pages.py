@@ -1035,6 +1035,100 @@ pool = "pool-pub"
                     from labmon import store as _store
                     _store.close_all()
 
+    def test_pool_graceful_autorenew_upstream_to_frontend_e2e(self):
+        """#908 真实上游端到端集成断言：由真实 hosts.toml + renew.check + fleetops.view + users._clean_host 双序投影喂给前端渲染器，
+        验证软截止控流、排空中等待在跑完、算力池优雅续租开关与普通用户脱敏零泄露。"""
+        from labmon import collect, config as CF, fleet as F, fleetops as FO, overview as O, renew as R, users as U
+        from tests.pages import snapshots as SN
+        with tempfile.TemporaryDirectory() as d:
+            hp = Path(d) / "hosts.toml"
+            st_dir = Path(d) / "state"
+            now = 1_800_000_000.0
+            end = now + 8 * 3600
+            hp.write_text(
+                '[[hosts]]\n'
+                'id = "m1"\nlabel = "池自用1"\nssh = "root@198.51.100.11"\nport = 15101\n'
+                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
+                'platform_job = "ME1"\nplatform_pool = "priv"\nlease_days = 7\n\n'
+                '[pools.p_main]\nlabel = "共有算力池"\nhosts = ["m1"]\nmembers = ["alice"]\n\n'
+                '[fleet]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
+                'private_pools = ["priv"]\nlease_days = 7\n',
+                encoding="utf-8",
+            )
+            env = {
+                "LABMON_HOSTS": str(hp),
+                "LABMON_STATE": str(st_dir),
+                "LABMON_NO_NOTIFY": "1",
+                "LABMON_NO_KEYCHAIN": "1",
+                "LABMON_LAN": "on",
+            }
+            with mock.patch.dict(os.environ, env):
+                hcfg = {h["id"]: h for h in CF.active_hosts()}
+                st_m1 = {
+                    "t": now,
+                    "running": [{"name": "secret_long_run", "project": "proj_adm", "pid": 1001, "gpus": [0],
+                                 "prog": {"eta_ts": end - 1800}, "stop": "boundary"}],
+                    "waiting": [], "overrides": [], "external": [], "queues": [],
+                    "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "total": 24000, "used": 12000, "util": 50},
+                                      {"i": 1, "uuid": "GPU-1", "total": 24000, "used": 0, "util": 0}],
+                             "mem": {"used": 8, "limit": 64}, "cpu_used": 2, "cpu_quota": 16},
+                }
+                e_m1 = O._host_entry(hcfg["m1"], {"status": st_m1, "clock": int(now)}, None, False, None, Path(d), now)
+                e_m1.update(worker_up=True, age=5.0, lease_end=end, pool_id="p_main", pool_label="共有算力池")
+                R.check([e_m1], hcfg, now, ovr=lambda *a, **kw: 0)
+                self.assertEqual(e_m1["renew"]["stage"], "deadline")
+                # 双序隐私脱敏：先普通用户再管理员，确保绝不原地污染 raw
+                usr_h = U._clean_host(e_m1, {"proj_alice"}, admin=False)
+                adm_h = U._clean_host(e_m1, {"proj_adm"}, admin=True)
+                self.assertNotIn("secret_long_run", json.dumps(usr_h["renew"], ensure_ascii=False))
+                self.assertIn("secret_long_run", adm_h["renew"]["why"])
+
+                ops_view = FO.view(F.conf(), hosts=[e_m1], t=now)
+                self.assertTrue(ops_view["auto_renew"]["pool_enabled"])
+                self.assertTrue(ops_view["auto_renew"]["any_enabled"])
+                self.assertTrue(ops_view["auto_renew"]["enabled_by_id"].get("m1"))
+                self.assertEqual(ops_view["auto_renew"]["drain_h"], 2)
+                self.assertEqual(ops_view["auto_renew"]["grace_stop_min"], 40)
+
+                ov_adm = SN.overview()
+                ov_adm["generated"] = now
+                ov_adm["lan"] = {"ok": True}
+                ov_adm["hosts"] = [adm_h]
+                ov_adm["fleet"]["servers"] = []
+                ov_adm["fleet"]["mine"] = [{"id": "m1", "label": "池自用1", "holder": "ME", "ssh": "root@198.51.100.11",
+                                            "port": 15101, "pool": "priv", "job": "ME1", "mine": True,
+                                            "lease_end": end, "state": "job", "sample": {"gpus": []}, "guard": {"status": "worker"}}]
+                ov_adm["fleet"]["ops"] = ops_view
+                ov_adm["pool"] = {"pools": [{"id": "p_main", "host_id": "pool:p_main", "label": "共有算力池", "exclusive": True,
+                                             "auto_renew": None, "members": ["alice"], "shares": [], "online": 1, "total": 1,
+                                             "gpus": 2, "free_gpus": 1, "running": 1, "queued": 0, "queue": {"lists": 0, "backlog": 0, "items": []},
+                                             "hosts": [{"id": "m1", "label": "池自用1", "online": True, "returned": False, "gpus": 2, "free_gpus": 1}]}]}
+                ov_usr = {**ov_adm, "hosts": [usr_h], "fleet": None}
+                src = collect.render_page("overview.html", ov_adm)
+                js = (
+                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+                    "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+                    "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+                    "const wa=mkCtx(m[1], p.adm, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'boss', admin:true, entry:'lan', ops:true, lan:true}});\n"
+                    "const poolAdm=run(wa, 'poolPage()');\n"
+                    "const autoAdm=run(wa, 'autoOpsDrawer()');\n"
+                    "const wu=mkCtx(m[1], p.usr, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'alice', admin:false, entry:'lan', ops:false, lan:true}});\n"
+                    "const poolUsr=run(wu, 'poolPage()');\n"
+                    "console.log(JSON.stringify({\n"
+                    "  admStage: poolAdm.includes('软截止控流'),\n"
+                    "  admSwitch: autoAdm.includes('算力池优雅自动续租（默认开启）') && autoAdm.includes('data-acsw=\"pool_auto_renew\"'),\n"
+                    "  usrStage: poolUsr.includes('软截止控流'),\n"
+                    "  usrNoSecret: !poolUsr.includes('secret_long_run'),\n"
+                    "}));\n"
+                )
+                r = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "adm": ov_adm, "usr": ov_usr}),
+                                   capture_output=True, text=True, cwd=ROOT)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out = json.loads(r.stdout.strip())
+                for k, v in out.items():
+                    self.assertTrue(v, f"#908 端到端断言失败 {k}: {out}")
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)

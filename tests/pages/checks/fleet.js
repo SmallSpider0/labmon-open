@@ -953,12 +953,16 @@ module.exports = function register(ctx) {
     has(openHtml, 'id="ao-guard"', "自动运维抽屉应包含保活守护区块");
     has(openHtml, 'id="ao-renew"', "自动运维抽屉应包含自动续租区块");
     has(openHtml, 'id="ao-recover"', "自动运维抽屉应包含平台异常停机自动拉起区块");
-    has(openHtml, "自动续租（空闲温和 + 临期强续）", "应包含自动续租分组标题");
+    has(openHtml, "算力池优雅自动续租（默认开启）", "应包含算力池优雅自动续租开关标题");
+    has(openHtml, "组内他人机自动续租（空闲温和 + 临期强续）", "应包含组内自动续租分组标题");
     has(openHtml, "平台异常停机自动拉起", "应包含平台异常停机自动拉起分组标题");
-    has(openHtml, "默认关闭，保存后立即热生效，无需重启看板服务", "应说明默认关闭且热生效");
+    has(openHtml, "算力池优雅自动续租默认开启，其余项默认关闭；保存后立即热生效，无需重启看板服务", "应说明默认值与热生效");
+    has(openHtml, 'data-acsw="pool_auto_renew"', "应包含 pool_auto_renew 开关");
     has(openHtml, 'data-acsw="auto_renew"', "应包含 auto_renew 开关");
-    has(openHtml, 'data-acsw="auto_renew_ignore_mine_lw"', "应包含自用机本地盘忽略勾选框");
-    has(openHtml, "仅对自用机生效，组内他人机仍严格拦住本地盘大写入", "应说明仅对自用机生效");
+    has(openHtml, 'data-acnum="auto_renew_drain_h"', "应包含硬排空提前量输入框");
+    has(openHtml, 'data-acnum="grace_stop_min"', "应包含强续前优雅停输入框");
+    has(openHtml, 'data-acsw="auto_renew_ignore_mine_lw"', "应包含非池自用机本地盘忽略勾选框");
+    has(openHtml, "算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入", "应说明算力池与组内他人机差异");
     has(openHtml, 'data-acsw="auto_recover"', "应包含 auto_recover 开关");
     has(openHtml, 'data-gdsave', "应包含保活守护时间保存按钮");
     has(openHtml, 'class="dft ao-dft"', "抽屉底部应包含固定操作栏");
@@ -2401,5 +2405,129 @@ module.exports = function register(ctx) {
     has(offRes[2], "这台 worker 还有任务在跑", "升格机在跑时 swap 向导应触发 busyMine 阻断");
     has(offRes[2], 'data-drw="#/host-drw/gpu-pool-1"', "swap 向导阻断提示应链到异 ID 对应的主机详情抽屉");
     ok(/data-fop="wizgo"[^>]*disabled/.test(offRes[2]), "升格机在跑时 swap 提交按钮必须禁用");
+  });
+
+  t("overview", "#908 算力池优雅自动续租：全阶段标签、算力池/自动运维开关校验、XSS与越界时间对抗", () => {
+    const OV908 = JSON.parse(JSON.stringify(OV));
+    const now = OV908.generated;
+    const end = now + 8 * 3600;
+    const pid0 = OV908.pool?.pools?.[0]?.id || "pool";
+    OV908.fleet.ops.auto_renew = {
+      enabled: false, pool_enabled: true, window_h: 24, drain_h: 2,
+      force_warn_min: 60, grace_stop_min: 40, force_renew_min: 30,
+      ignore_mine_lw: false,
+      skip: {"srv-b": {lease_end: end, by: '<img src=x onerror=alert(1)>'}},
+      tried: {}, grace_stop: {}, blocked: {},
+    };
+    const h0 = OV908.hosts[0];
+    h0.lease_end = end;
+    h0.pool_id = pid0;
+    h0.renew = {
+      stage: "deadline", mode: "deadline", state: "waiting", auto: true,
+      deadline: end - 7200, drain_s: 7200, end,
+      why: '截止前跑得完的照常放行 <script>alert(1)</script>',
+    };
+    if (OV908.pool?.pools?.[0]?.hosts?.length) {
+      OV908.pool.pools[0].hosts[0].id = h0.id;
+      OV908.pool.pools[0].hosts[0].online = true;
+      OV908.pool.pools[0].hosts[0].returned = false;
+    }
+    const C9 = accCtx(OV908, {name: "boss", admin: true, ops: true, write: true, entry: "lan", lan: true, scopes: ["admin", "read", "project"]}, "#/");
+    // 1. renewChip 全阶段标签验证（软截止控流 / 排空中等待在跑完 / 优雅停等待中 / 自动续租中 / 本期不续 / 待恢复放行）
+    const cDl = run(C9, "renewChip(D.hosts[0])");
+    has(cDl, "软截止控流", "deadline 阶段应渲染「软截止控流」");
+    ok(!cDl.includes("<script>"), "renew.why 必须转义防 XSS");
+    const cDr = run(C9, 'renewChip({...D.hosts[0], renew: {...D.hosts[0].renew, stage: "draining", mode: "drain"}})');
+    has(cDr, "排空中等待在跑完", "draining 阶段应渲染「排空中等待在跑完」");
+    const cGs = run(C9, 'renewChip({...D.hosts[0], renew: {...D.hosts[0].renew, stage: "grace_stop", mode: "drain"}})');
+    has(cGs, "优雅停等待中", "grace_stop 阶段应渲染「优雅停等待中」");
+    const cRn = run(C9, 'renewChip({...D.hosts[0], renew: {...D.hosts[0].renew, stage: "renewing"}})');
+    has(cRn, "自动续租中", "renewing 阶段应渲染「自动续租中」");
+    const cSk = run(C9, 'renewChip({id: "srv-b", lease_end: D.hosts[0].lease_end})');
+    has(cSk, "本期不续", "skip 命中应渲染「本期不续」");
+    ok(!cSk.includes("<img"), "skip.by 必须转义防 XSS");
+    // 2. 越界 deadline=1e15、布尔输入与原型链 stage="toString" 对抗：不输出 NaN-NaN 且不泄漏原型文本
+    const cBadTs = run(C9, 'renewChip({...D.hosts[0], renew: {stage: "draining", mode: "drain", deadline: 1e15, drain_s: true, why: "ok"}})');
+    ok(!cBadTs.includes("NaN"), "越界时间戳与布尔 drain_s 严禁泄露 NaN：" + cBadTs);
+    const cProto = run(C9, 'renewChip({...D.hosts[0], renew: {stage: "toString", why: "ok"}})');
+    has(cProto, "预备续租", "未知或原型链 stage 应安全回退「预备续租」");
+    ok(!cProto.includes("native code"), "原型链 stage 严禁泄露 native code");
+    const cPrim = run(C9, 'renewChip({...D.hosts[0], renew: "broken"})');
+    ok(cPrim === "", "畸形非对象 renew 应安全返回空串而非崩溃");
+    // 3. 算力池页 poolRackCard 复用 renewChip 渲染阶段标签
+    const pHtml = page(C9, "#/pool");
+    clean(pHtml, "pool page with renew stage");
+    has(pHtml, "软截止控流", "算力池机架卡应复用 renewChip 展示「软截止控流」");
+    // 4. 自动运维抽屉：pool_auto_renew 开关 + drain_h / grace_stop_min 联动校验
+    const ad = drw(C9, "#/hosts/scm/auto");
+    clean(ad, "autoOpsDrawer #908");
+    has(ad, "池自动续租 已开", "顶部摘要条应展示「池自动续租 已开」");
+    fire(C9, "input", {dataset: {acnum: "grace_stop_min"}, value: "20"});
+    ok(run(C9, 'autoCheck().errs.some(e => e.includes("强续前优雅停不能小于临期强续门槛"))'), "grace_stop_min < force_renew_min 应拦截");
+    fire(C9, "input", {dataset: {acnum: "grace_stop_min"}, value: "70"});
+    ok(run(C9, 'autoCheck().errs.some(e => e.includes("强续前优雅停不能大于临期强续预警"))'), "grace_stop_min > force_warn_min 应拦截");
+    fire(C9, "input", {dataset: {acnum: "grace_stop_min"}, value: "40"});
+    fire(C9, "input", {dataset: {acnum: "auto_renew_drain_h"}, value: "30"});
+    ok(run(C9, 'autoCheck().errs.some(e => e.includes("硬排空提前量"))'), "drain_h 超范围应拦截");
+    fire(C9, "input", {dataset: {acnum: "auto_renew_drain_h"}, value: "3"});
+    fire(C9, "change", {dataset: {acsw: "pool_auto_renew"}, checked: false});
+    ok(run(C9, "autoPayload()?.pool_auto_renew === false && autoPayload()?.auto_renew_drain_h === 3"), "合法改动应生成含 pool_auto_renew 与 auto_renew_drain_h 的 payload");
+    // 5. 算力池编辑抽屉 poolDrawer：支持显式开启/关闭/跟随全局
+    const pd = drw(C9, "#/pool/edit/" + encodeURIComponent(pid0));
+    clean(pd, "poolDrawer #908");
+    has(pd, "池优雅自动续租", "算力池抽屉应展示「池优雅自动续租」选项");
+    has(pd, 'data-pl="autorenew"', "算力池抽屉应包含池级自动续租分段按钮");
+    run(C9, 'poolAct("autorenew", {v: "0"})');
+    ok(run(C9, "PM?.form?.auto_renew === false"), "点击显式关闭应更新 PM.form.auto_renew=false");
+    run(C9, 'poolAct("autorenew", {v: "1"})');
+    ok(run(C9, "PM?.form?.auto_renew === true"), "点击显式开启应更新 PM.form.auto_renew=true");
+    run(C9, 'poolAct("autorenew", {v: "auto"})');
+    ok(run(C9, "PM?.form?.auto_renew === null"), "点击跟随全局应恢复 PM.form.auto_renew=null");
+    // 6. 预审回归：池级 auto_renew 双向覆盖下 sessionMeta / skipRenewBtn、skipBadge 越界零 NaN、finiteNum 空白串/数组拦截、普通用户非默认 drain_h=4
+    ok(run(C9, 'finiteNum("   ") === null && finiteNum([1]) === null && safeTs([1]) === "" && safeTs(1e15) === ""'), "finiteNum/safeTs 必须拦截空白串、数组与越界时间戳");
+    const sbBad = run(C9, '(() => { const saved = D.fleet.ops.auto_renew.skip; D.fleet.ops.auto_renew.skip = {"srv-z": {lease_end: 1e15, by: "adm"}}; const s = skipBadge({id: "srv-z", lease_end: 1e15}); D.fleet.ops.auto_renew.skip = saved; return s; })()');
+    has(sbBad, "本期不续", "越界 lease_end 下 skipBadge 仍应渲染「本期不续」");
+    ok(!sbBad.includes("NaN"), "skipBadge(1e15) 严禁泄露 NaN：" + sbBad);
+    const ovBid = JSON.parse(JSON.stringify(OV908));
+    ovBid.fleet.ops.session = {state: "none", logged_in: false};
+    ovBid.fleet.ops.auto_renew.enabled = false;
+    ovBid.fleet.ops.auto_renew.pool_enabled = false;
+    ovBid.fleet.ops.auto_recover = {enabled: false};
+    ovBid.pool.pools[0].auto_renew = true;
+    const C9On = accCtx(ovBid, {name: "boss", admin: true, ops: true, write: true, entry: "lan", lan: true, scopes: ["admin", "read", "project"]}, "#/");
+    ok(run(C9On, "sessionMeta()?.barOn === true"), "全局 pool_enabled=false 但池显式 auto_renew=true 时顶栏必须提示未登录");
+    has(run(C9On, "skipRenewBtn(D.hosts[0])"), "本期不续", "池显式 auto_renew=true 时应展示单机「本期不续」按钮");
+    const ovOff = JSON.parse(JSON.stringify(ovBid));
+    ovOff.fleet.ops.auto_renew.pool_enabled = true;
+    for (const p of ovOff.pool.pools) p.auto_renew = false;
+    const C9Off = accCtx(ovOff, {name: "boss", admin: true, ops: true, write: true, entry: "lan", lan: true, scopes: ["admin", "read", "project"]}, "#/");
+    ok(run(C9Off, "sessionMeta()?.barOn === false"), "全部池显式 auto_renew=false 且全局组内关闭时顶栏不应误报红条");
+    ok(run(C9Off, 'skipRenewBtn(D.hosts[0]) === ""'), "池显式 auto_renew=false 时不应误展「本期不续」按钮");
+    const ovUsr = JSON.parse(JSON.stringify(OV908));
+    ovUsr.fleet = null;
+    ovUsr.hosts[0].renew = {stage: "draining", mode: "drain", state: "waiting", auto: true, end, deadline: end - 14400, drain_s: 14400, why: "排空中"};
+    const C9Usr = accCtx(ovUsr, {name: "alice", admin: false, ops: false, write: false, entry: "lan", lan: true, scopes: ["read"]}, "#/");
+    has(run(C9Usr, "renewChip(D.hosts[0])"), "到期前 4 小时", "普通用户视图（D.fleet=null）下非默认 drain_h=4 必须展示「到期前 4 小时」");
+    const ovUsrNoDs = JSON.parse(JSON.stringify(ovUsr));
+    delete ovUsrNoDs.hosts[0].renew.drain_s;
+    const C9Usr2 = accCtx(ovUsrNoDs, {name: "alice", admin: false, ops: false, write: false, entry: "lan", lan: true, scopes: ["read"]}, "#/");
+    has(run(C9Usr2, "renewChip(D.hosts[0])"), "到期前 4 小时", "缺 drain_s 但有 end/deadline 时也应按差值推算「到期前 4 小时」");
+    // 7. 终审第 2 轮 P2 回归：后端权威 enabled_by_id / any_enabled 覆盖单机 [[hosts]].auto_renew=true，与 grace_stop_min > auto_renew_h * 60 前端校验
+    const ovHostOvr = JSON.parse(JSON.stringify(ovOff));
+    ovHostOvr.fleet.ops.auto_renew.enabled = false;
+    ovHostOvr.fleet.ops.auto_renew.pool_enabled = false;
+    ovHostOvr.fleet.ops.auto_renew.any_enabled = true;
+    ovHostOvr.fleet.ops.auto_renew.enabled_by_id = {[h0.id]: true, "srv-off": false};
+    const C9HostOvr = accCtx(ovHostOvr, {name: "boss", admin: true, ops: true, write: true, entry: "lan", lan: true, scopes: ["admin", "read", "project"]}, "#/");
+    ok(run(C9HostOvr, "sessionMeta()?.barOn === true"), "全局与池全关但单机覆盖 any_enabled=true 时顶栏必须提示未登录");
+    has(run(C9HostOvr, "skipRenewBtn(D.hosts[0])"), "本期不续", "权威 enabled_by_id 为 true 时必须展示「本期不续」");
+    ok(run(C9HostOvr, 'skipRenewBtn({id: "srv-off", lease_end: D.hosts[0].lease_end}) === ""'), "权威 enabled_by_id 为 false 时不应展示「本期不续」");
+    ok(run(C9HostOvr, 'skipRenewBtn({id: "toString", lease_end: D.hosts[0].lease_end}) === ""'), "enabled_by_id 必须防原型链属性穿透");
+    drw(C9HostOvr, "#/hosts/scm/auto");
+    fire(C9HostOvr, "input", {dataset: {acnum: "auto_renew_h"}, value: "1"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "auto_renew_drain_h"}, value: "0.5"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "force_warn_min"}, value: "300"});
+    fire(C9HostOvr, "input", {dataset: {acnum: "grace_stop_min"}, value: "120"});
+    ok(run(C9HostOvr, 'autoCheck().errs.some(e => e.includes("强续前优雅停不能大于温和自动续租窗口"))'), "grace_stop_min > auto_renew_h * 60 必须被前端 autoCheck 拦截");
   });
 };

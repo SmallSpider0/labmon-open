@@ -873,10 +873,13 @@ class _RoomHost:
         return min((u for u in self.times() + [_rel_t1(y) for y in self.jobs if _rel_t1(y) is not None] if u > t), default=float("inf"))
 
 
-def host_can_hold(st, pid, project, list_pk=None, name=None):
-    """共有算力池/域单点预约排空（#798）的候选主机资格唯一判定：
+_UNSET = object()
+
+
+def host_can_hold(st, pid, project, list_pk=None, name=None, *, now=None, dur_min=_UNSET):
+    """共有算力池/域单点预约排空（#798/#908）的候选主机资格唯一判定：
     主机状态 st 健康且正在消费来源 pid 下项目 project 的共享清单、已报 shared_room，无满盘闸门（disk_gate）、
-    内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target），
+    内存闸门（gate）、借用整机退让（guest.block）或挡住该项目的持久临时指令（drain / pause / guest target / 已过或不足以跑完的 deadline），
     且该清单与该行在 st 上未被整条阻塞或行级前置条件挡住（shared_lists.drain / !take、waiting 的 miss / held / dep / elsewhere）时返回 True。"""
     if not isinstance(st, dict) or not st.get("shared_room"):
         return False
@@ -886,12 +889,29 @@ def host_can_hold(st, pid, project, list_pk=None, name=None):
         return False
     if (st.get("guest") or {}).get("block"):
         return False
+    raw_t = now if now is not None else st.get("t")
+    t_ref = float(raw_t) if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) else 0.0
     for o in st.get("overrides") or ():
         if not isinstance(o, dict):
             continue
         k = o.get("kind")
         if k == "drain":
             return False
+        if k == "deadline":
+            raw_at = o.get("at")
+            if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(raw_at) and raw_at > 0:
+                dl_at = float(raw_at)
+                if t_ref > 0 and t_ref >= dl_at:
+                    return False
+                if dur_min is not _UNSET:
+                    if dur_min is None:
+                        if o.get("target") not in ("borrow", "lease"):
+                            return False
+                    elif isinstance(dur_min, (int, float)) and not isinstance(dur_min, bool) and math.isfinite(dur_min):
+                        if t_ref > 0 and not _S.fits_before(t_ref, float(dur_min), dl_at, 1):
+                            return False
+                    else:
+                        return False
         if k == "pause" and o.get("target") == project:
             return False
         if k == "guest":

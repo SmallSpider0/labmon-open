@@ -2714,6 +2714,11 @@ class Handler(BaseHTTPRequestHandler):
                     if mw is not None and not isinstance(mw, dict):
                         raise U.Denied(400, "member_weights 要是对象映射")
                     extra_kw["member_weights"] = mw
+                if "auto_renew" in body:
+                    ar = body.get("auto_renew")
+                    if ar is not None and not isinstance(ar, bool):
+                        raise U.Denied(400, "auto_renew 要是布尔值或留空")
+                    extra_kw["auto_renew"] = ar
                 snap = snapshot()
                 old_pm = {}
                 if not create:

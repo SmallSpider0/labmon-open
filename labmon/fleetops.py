@@ -29,6 +29,7 @@ boot.json 里它的开机参数留着（池的模板作业、新的人默认）�
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -541,6 +542,7 @@ def start(kind: str, cfg: dict, code: str | None = None, ids: list[str] | None =
         st.clear()
         st.update(kind=kind, t0=round(time.time()), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
                   person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
+                  auto_mode=kw.get("auto_mode"),
                   servers={i: {} for i in ids}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
         th.start()                                    # 写进 op.json 的同时拉起线程：op() 按线程判活，中间不留空档
         return ""
@@ -1247,8 +1249,8 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
     """这一台此刻为什么不能直接动（续租、关机、换人要先勾「已说好」）；None 是可以动。
     自用主机上 worker 有任务在跑的那一支只有续租走到：关机、换人在 _need_ack 里先一步拒绝。
     lw：本地盘开机以来的新写入（local_writes）：labmon 之外写的到 LOCAL_ACK（risk）时同样要勾（续租、关机、换人都会清空本地盘，#149）。
-    ignore_lw：仅在自用主机（s.get("mine")）温和自动续租且开启 auto_renew_ignore_mine_lw 时传 True，只跳过 lw 风险检查，
-    绝不绕过在跑任务、外部 GPU 进程或未探到状态检查，且对升格常驻机、借用机与组内他人机完全无效（#326）。"""
+    ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过 lw 风险检查，
+    绝不绕过在跑任务、外部 GPU 进程、未探到状态或不可自愈本地依赖检查，且对未入池组内他人机与借用机完全无效（#326/#908）。"""
     worker_side = C.is_fleet_worker_managed(s)
     if st == "job":
         return f"worker 还有任务在跑（{what}）" if worker_side else f"在跑实验（{what}）"
@@ -1256,7 +1258,7 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
         return f"有 labmon 之外的 GPU 进程（{what}）" if worker_side else f"有未识别的 GPU 进程（{what}）"
     if st is None:
         return "没探到这台此刻在跑什么"
-    if ignore_lw and s.get("mine"):
+    if ignore_lw and C.is_scm_slot(s):
         return None
     return F.lw_text(lw, OP_NAMES.get(kind, kind)) or None
 
@@ -1557,7 +1559,7 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
               ignore_lw: bool = False) -> None:
     """后台线程：批量续租，组内服务器与自用主机同一条流程。ack：页面上确认过“会中断在跑的实验”的服务器。
     auto_mode："gentle"（温和空闲自动续租）或 "force"（临期强续保卡），完成或失败后回写 auto_renew.json 按期熔断记录（绝不重试）。
-    ignore_lw：仅对自用主机（s.get("mine")）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326）。
+    ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326/#908）。
     自用主机与借用中组内服务器的最后一步是等 ssh、拉起 worker、解除预备（不开保活：保活归 worker 管，借用状态保持不归还）。出错停在那一步，不往下做，也不自动重试。"""
     ssh_fn = ssh_fn or F.ssh
     forget_fn = forget_fn or F.forget
@@ -1656,9 +1658,17 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         if cur and rest:
             note += f"还没动：{'、'.join(rest)}。"
         if auto_mode:
+            t_fail = time.time() if t is None else t
+            d_s = R.drain_margin_s(cfg)
             for sid in ids:
                 if srv[sid]["holder"] not in done and srv[sid].get("label") not in done:
-                    _finish_auto_try(sid, auto_end, auto_mode, ok=False, err=str(x))
+                    _finish_auto_try(sid, auto_end, auto_mode, ok=False, err=str(x), t=t_fail)
+                    if auto_mode == "gentle" and auto_end and C.is_scm_slot(srv[sid]) and (auto_end - d_s) > t_fail:
+                        hid_f = C.fleet_host_id(srv[sid]) or sid
+                        try:
+                            R.unlock_idle_drain(hid_f, auto_end, ovr=ovr or R._ovr, drain_s=d_s, t=t_fail)
+                        except Exception as ux:  # noqa: BLE001 — 解挂失败不掩盖主续租错误
+                            log(f"自动续租失败后解挂 {hid_f} idle_fast drain 异常：{ux}")
         steps = op().get("steps") or []
         r.fail(x, note)
         step_name = steps[r.i]["name"] if r.i < len(steps) else "?"
@@ -2219,13 +2229,128 @@ def _fleet_low_load(smp: dict, cfg: dict) -> bool:
     return True
 
 
+def _pools_safe() -> dict[str, dict]:
+    try:
+        return C.pools()
+    except C.ConfigError:
+        return {}
+
+
+def _hosts_cfg_map() -> dict[str, dict]:
+    return {str(h["id"]): h for h in active_hosts() if h.get("id")}
+
+
+def slot_pool_id(s: dict | None, *, pool_map: dict[str, dict] | None = None) -> str | None:
+    """判断平台槽位是否属于共有算力池的受管 SCM 常驻主机（唯一实现，#908）：
+    仅覆盖自用 SCM 入池机与升格入池的组内 SCM 常驻主机（config.is_scm_slot）；
+    严格排除未入池组内他人机、借用中组内机、member_auto 与非 SCM 外租机。"""
+    if not C.is_scm_slot(s):
+        return None
+    hid = C.fleet_host_id(s) or str(s.get("id") or "")
+    if not hid:
+        return None
+    pm = _pools_safe() if pool_map is None else pool_map
+    for pid, pcfg in pm.items():
+        if hid in (pcfg.get("hosts") or ()):
+            return str(pid)
+    return None
+
+
+def slot_auto_renew_enabled(s: dict | None, cfg: dict | None, *,
+                            pool_map: dict[str, dict] | None = None,
+                            hosts_cfg: dict[str, dict] | None = None) -> tuple[bool, str | None]:
+    """判定单台平台槽位是否开启自动续租及其所属算力池 ID（唯一实现，#908）：
+    - 算力池受管 SCM 常驻主机（slot_pool_id 非空）：独立遵循 [fleet].pool_auto_renew（默认 True），
+      与组内他人机强续开关 [fleet].auto_renew 彻底解耦；支持单主机 [[hosts]].auto_renew 与池级 [pools.<id>].auto_renew 显式覆盖；
+    - 非池自用机、借用机与未入池组内他人机：仅跟随 [fleet].auto_renew（默认 False），单主机可显式设 auto_renew = false 关闭。"""
+    if not isinstance(s, dict) or not cfg:
+        return False, None
+    pm = _pools_safe() if pool_map is None else pool_map
+    pid = slot_pool_id(s, pool_map=pm)
+    hid = C.fleet_host_id(s) or str(s.get("id") or "")
+    hc = (hosts_cfg or {}).get(hid) if hosts_cfg is not None else _hosts_cfg_map().get(hid)
+    h_ar = hc.get("auto_renew") if isinstance(hc, dict) else None
+    if pid is not None:
+        if isinstance(h_ar, bool):
+            return h_ar, pid
+        p_ar = (pm.get(pid) or {}).get("auto_renew")
+        if isinstance(p_ar, bool):
+            return p_ar, pid
+        return bool(cfg.get("pool_auto_renew", True)), pid
+    if h_ar is False:
+        return False, None
+    return bool(cfg.get("auto_renew")), None
+
+
+def _auto_renew_enabled_map(cfg: dict | None, *, slots: list[dict] | None = None,
+                            pool_map: dict[str, dict] | None = None,
+                            hosts_cfg: dict[str, dict] | None = None) -> tuple[dict[str, bool], bool]:
+    """汇总全部活跃平台槽位的权威自动续租生效表与全局存在性（唯一实现，#908）：
+    返回 (enabled_by_id, any_enabled)，覆盖全局 / 池级 / 单机 [[hosts]].auto_renew 三层优先级，
+    同时以 sid 与 hid（异 ID 升格机）双向索引，供 session_notices() 与 view() -> 前端唯一消费。"""
+    if not cfg:
+        return {}, False
+    pm = _pools_safe() if pool_map is None else pool_map
+    hcfg = _hosts_cfg_map() if hosts_cfg is None else hosts_cfg
+    if slots is None:
+        b = boot()
+        slots = [s for s in FB.slots(cfg) if not drop_pending(b.get(s["id"]))]
+    en_map: dict[str, bool] = {}
+    for s in slots:
+        en, _ = slot_auto_renew_enabled(s, cfg, pool_map=pm, hosts_cfg=hcfg)
+        sid = str(s["id"])
+        en_map[sid] = en
+        hid = C.fleet_host_id(s) or sid
+        if hid != sid:
+            en_map[hid] = en
+    any_en = bool(cfg.get("auto_renew") or any(en_map.values()))
+    return en_map, any_en
+
+
+def pool_draining_hosts(pid: str | None, *, renew_st: dict | None = None,
+                        busy_ids: set[str] | None = None,
+                        pool_map: dict[str, dict] | None = None,
+                        hosts_cfg: dict[str, dict] | None = None,
+                        cfg: dict | None = None) -> list[str]:
+    """同一算力池当前处于「硬排空（mode == drain 且非 held）或平台操作中」的主机列表（唯一实现，#908）。
+    同时检查主机 ID（hid）及其关联组内槽位 ID（fleet_server / sid），确保异 ID 升格池机不击穿 max_draining=1。"""
+    if not pid:
+        return []
+    pm = _pools_safe() if pool_map is None else pool_map
+    pcfg = pm.get(pid) or {}
+    rst = R.state() if renew_st is None else renew_st
+    res_map = rst.get("res") or {}
+    bset = {str(x) for x in (busy_ids if busy_ids is not None else busy())}
+    hcfg = _hosts_cfg_map() if hosts_cfg is None else hosts_cfg
+    hid_aliases: dict[str, set[str]] = {}
+    for ph in pcfg.get("hosts") or ():
+        ph_s = str(ph)
+        al = hid_aliases.setdefault(ph_s, {ph_s})
+        hc = hcfg.get(ph_s) if isinstance(hcfg, dict) else None
+        if isinstance(hc, dict) and hc.get("fleet_server"):
+            al.add(str(hc["fleet_server"]))
+    if cfg:
+        for s in FB.slots(cfg):
+            shid = C.fleet_host_id(s) or str(s.get("id") or "")
+            if shid in hid_aliases:
+                hid_aliases[shid].add(str(s["id"]))
+    out = []
+    for ph_s, aliases in hid_aliases.items():
+        rr = res_map.get(ph_s)
+        if (aliases & bset) or (isinstance(rr, dict) and rr.get("mode") == "drain" and rr.get("state") != "held"):
+            out.append(ph_s)
+    return sorted(out)
+
+
 def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict],
-                          *, boots: dict | None = None) -> tuple[float | None, bool, str, bool, str | None]:
-    """一台主机（自用 / 借用 / 组内）的 (lease_end, 是否满足第一段空闲自动续租, 占用摘要, 是否 worker 侧, 温和段阻断原因)。
-    is_idle 与温和段阻断原因在同一处计算，避免两套口径漂移（#326）；租期统一复用 fleet.effective_started / fleet.lease_end（#904）。"""
+                          *, boots: dict | None = None, pool_map: dict[str, dict] | None = None,
+                          renew_st: dict | None = None) -> tuple[float | None, bool, str, bool, str | None]:
+    """一台主机（自用 / 升格池机 / 借用 / 组内）的 (lease_end, 是否满足温和自动续租条件, 占用摘要, 是否 worker 侧, 温和段阻断原因)。
+    is_idle 与温和段阻断原因在同一处计算，避免两套口径漂移（#326/#908）；租期统一复用 fleet.effective_started / fleet.lease_end（#904）。
+    本地盘策略：算力池受管 SCM 主机无 loss.fatal 时默认忽略 lw.risk，仅在存在 loss.fatal 时拦截；非池自用机看 auto_renew_ignore_mine_lw；其余严格拦 lw.risk。"""
     sid = s["id"]
     worker_side = C.is_fleet_worker_managed(s)
-    ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
+    pid = slot_pool_id(s, pool_map=pool_map)
     boot_map = boots if boots is not None else boot()
     boot_rec = boot_map.get(sid) if isinstance(boot_map, dict) else None
     hid = C.fleet_host_id(s) or sid
@@ -2266,6 +2391,15 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
             else:
                 why = F.NAMES.get(st, str(st or "状态未知"))
             return end, False, summary, True, why
+        if pid is not None:
+            loss = R.loss_of((e or {}).get("status"))
+            if loss is None and isinstance(renew_st, dict):
+                loss = (renew_st.get("loss") or {}).get(hid)
+            if loss and loss.get("fatal"):
+                return end, False, summary, True, f"存在不可自愈本地文件依赖（{R._names(loss['fatal'])}），需人工处理"
+            ignore_lw = True
+        else:
+            ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
         if lw and lw.get("risk") and not ignore_lw:
             gb = (lw.get("user") or 0) + (lw.get("shm") or 0)
             return end, False, summary, True, f"本地盘写入 {gb:.1f} GiB"
@@ -2311,7 +2445,8 @@ def _active_slots(cfg: dict, hosts: list[dict] | None = None) -> tuple[list[dict
 
 def auto_renew_state() -> dict:
     st = load_json(F.state_file("auto_renew.json"), {})
-    return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}), "warned": dict(st.get("warned") or {})}
+    return {"skip": dict(st.get("skip") or {}), "tried": dict(st.get("tried") or {}),
+            "warned": dict(st.get("warned") or {}), "grace_stop": dict(st.get("grace_stop") or {})}
 
 
 def _tried_mode(ar: dict, sid: str, end: float, mode: str) -> dict | None:
@@ -2402,13 +2537,17 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
     last_t = max(SESS.get("at") or 0, ps.get("probe_t") or 0)
     regular_due = (now - last_t) >= PROBE_INTERVAL_S
     pre_targets: dict[str, int] = {}
-    if cfg.get("auto_renew") and (now - last_t) >= PRE_RENEW_MIN_GAP_S:
+    if (now - last_t) >= PRE_RENEW_MIN_GAP_S:
         win_s = float(cfg.get("auto_renew_h", 24)) * 3600
         slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+        pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
         boots = boot()
         probed = ps.get("pre_probed") or {}
         for s in slots:
-            end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
+            en, _ = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
+            if not en:
+                continue
+            end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map)
             if not end or end <= now:
                 continue
             if end - win_s - now <= PRE_RENEW_PROBE_S and not _same_period(probed.get(s["id"]), end):
@@ -2449,16 +2588,17 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     now = time.time() if t is None else t
     sess = session(now)
     st = sess["state"]
-    auto_renew = bool(cfg.get("auto_renew"))
+    slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
+    _, auto_renew = _auto_renew_enabled_map(cfg, slots=slots, pool_map=pool_map, hosts_cfg=hosts_cfg)
     auto_recover = bool(cfg.get("auto_recover"))
     auto_on = auto_renew or auto_recover
     if st not in ("expired", "expiring") and not (auto_on and st == "none"):
         return []
-    slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
     boots = boot()
     due = []
     for s in slots:
-        end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
+        end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map)
         if end and 0 < end - now <= SESSION_NOTIFY_DUE_S:
             label = s["label"] if s.get("mine") else f"{s['holder']}（{s['id']}）"
             due.append((end, f"{label} 约剩 {max(0.1, (end - now) / 3600):.1f} 小时"))
@@ -2493,38 +2633,53 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
 
 
 def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
-                    start_fn=None, notify_fn=None) -> list[str]:
-    """两段式自动续租主调度（#319，默认关闭）：
-    - 仅主租约节点、开启 [fleet] auto_renew、无在途平台操作、服务未准备重启时执行；
-    - 候选按剩余租期最短排序，单轮最多触发 1 台（与人工平台操作共用 op.json 串行锁）；
-    - 同一主机同一 lease_end 期号最多自动触发 1 次（失败即熔断不重试）；
-    - 第一段：距到期 ≤ auto_renew_h 且主机空闲（无运行任务/外部占卡/高风险写入）→ 温和自动续租（ack=[]）；
-    - 第二段：覆盖组内主机（支持单台按期「本期不续」豁免），到期前 force_warn_min 发预警，force_renew_min 仍未续则强续保卡（ack=[sid]，记 auto_force_renew 审计；登录失效绝不自动登录，立刻推紧急告警）。"""
+                    start_fn=None, notify_fn=None, ovr_fn=None, grace_stop_fn=None) -> list[str]:
+    """四阶段算力池优雅自动续租 + 组内两段式自动续租主调度（#319/#908）：
+    - 仅主租约节点、无在途平台操作、服务未准备重启时执行；
+    - 开关解耦：算力池受管 SCM 常驻主机由 pool_auto_renew（默认 True，支持池级/单机/本期不续关闭）控制；
+      未入池组内他人机、借用机与非池自用机仍严格由 [fleet].auto_renew（默认 False）控制；
+    - 候选按剩余租期最短排序，单轮最多触发 1 台续租（与人工平台操作共用 op.json 串行锁）；
+    - S1→S2→S3：算力池 SCM 主机发起温和续租前必先原子落盘 drain（R.lock_drain）防抢跑竞态，无 loss.fatal 默认忽略 lw.risk；
+      同池 max_draining=1 错峰（逼近 drain_h 或 force_warn_min 临期红线豁免）；
+    - S4 撞红线：T-60m 预警 → T-40m 仅向受管 SCM 主机上已声明 --stop term / --stop file:<path> 的阻塞任务发一次优雅停（绝不打断 boundary，
+      绝不碰未入池他人机与借用机）→ T-30m 仍未清空走 force 强续保卡 + 审计通知。"""
     if not LS.primary():
         return []
     cfg = cfg if cfg is not None else F.conf()
-    if not cfg or not cfg.get("auto_renew"):
+    if not cfg:
         return []
     if op().get("active") or DP.restarting():
         return []
     now = time.time() if t is None else t
     win_s = float(cfg.get("auto_renew_h", 24)) * 3600
+    drain_s = R.drain_margin_s(cfg)
     warn_s = float(cfg.get("force_warn_min", 60)) * 60
+    grace_s = float(cfg.get("grace_stop_min", 40)) * 60
     force_s = float(cfg.get("force_renew_min", 30)) * 60
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
     boots = boot()
+    rst = R.state()
     ar = auto_renew_state()
     sess = session(now)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cands = []
     for s in slots:
-        end, is_idle, summary, worker_side, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
+        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
+        if not en:
+            continue
+        end, is_idle, summary, worker_side, _ = _host_lease_and_state(
+            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
+        )
         if not end or end <= now:
             continue
-        cands.append((end - now, end, s, is_idle, summary, worker_side))
+        cands.append((end - now, end, s, is_idle, summary, worker_side, pid))
+    if not cands:
+        return []
     cands.sort(key=lambda x: x[0])
 
     out: list[str] = []
+    use_ovr = ovr_fn or R._ovr
 
     def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
         out.append(msg)
@@ -2536,10 +2691,13 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
             else:
                 notify([hmsg], to=accts, cat="host_lease")
 
-    for left, end, s, is_idle, summary, worker_side in cands:
+    for left, end, s, is_idle, summary, worker_side, pid in cands:
         sid = s["id"]
+        hid = C.fleet_host_id(s) or sid
+        is_scm = C.is_scm_slot(s)
         label = s["label"] if s.get("mine") else f"{s['holder']}（{sid}）"
-        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end):
+        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end) or (
+                hid != sid and _same_period((ar["skip"].get(hid) or {}).get("lease_end"), end)):
             continue
         gentle_rec = _tried_mode(ar, sid, end, "gentle")
         force_rec = _tried_mode(ar, sid, end, "force")
@@ -2548,7 +2706,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         warned = ar["warned"].get(sid) or {}
         same_warn = _same_period(warned.get("lease_end"), end)
 
-        # 第二段：临期强续保卡（与第一段按段独立熔断：第一段温和续租失败或中止绝不吞掉本段强续）
+        # S4-c：临期强续保卡（与第一段按段独立熔断，且豁免池级 max_draining=1 防掉卡）
         if force_s > 0 and left <= force_s:
             if force_rec is not None:
                 continue
@@ -2577,32 +2735,182 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
             _alert_holder_and_admin(s, audit_msg)
             break
 
-        # 第二段前哨：到期前 force_warn_min 分钟预警（发完预警后不阻断落入第一段温和空闲续租，#326）
+        # S4-a：到期前 force_warn_min 分钟预警（发完预警后不阻断落入 S4-b 优雅停或 S3 温和续租，#326/#908）
         if warn_s > 0 and left <= warn_s:
             if not (same_warn and warned.get("kind") in ("force_warn", "auth_lost")):
                 F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
                     sid, {"lease_end": round(end), "kind": "force_warn", "t": round(now)}))
                 left_m = max(1, round(left / 60))
                 fm = int(cfg.get("force_renew_min", 30))
-                msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续；不续去看板标「本期不续」"
+                force_at = f"（预计 {fmt_time(end - force_s, date=False)} 强续）" if force_s > 0 else ""
+                msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续{force_at}；不续去看板标「本期不续」"
                 holder_msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续；不续联系管理员"
                 log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
                 _alert_holder_and_admin(s, msg, holder_msg)
 
-        # 第一段：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
+        # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，且受温和续租窗口 win_s 夹紧（绝不在温和窗口外提前锁卡空烧）
+        grace_win_s = min(grace_s, win_s) if win_s > 0 else 0.0
+        if is_scm and grace_win_s > force_s and left <= grace_win_s and not is_idle:
+            e_host = hosts_by_id.get(hid)
+            if F.worker_fresh(e_host):
+                st_obj = (e_host or {}).get("status") or {}
+                run_jobs = [j for j in (st_obj.get("running") or []) if isinstance(j, dict) and not j.get("hold")]
+                gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
+                same_gs = isinstance(gs_prev, dict) and _same_period(gs_prev.get("lease_end"), end)
+                # 兼容历史无 sent_keys 字段的同租期记录：避免升级瞬间对旧记录整机重发
+                legacy_done = same_gs and "sent_keys" not in gs_prev
+                if run_jobs and not legacy_done:
+                    prev_keys = set(gs_prev.get("sent_keys") or ()) if same_gs else set()
+                    prev_jobs = list(gs_prev.get("jobs") or ()) if same_gs else []
+                    prev_skipped = list(gs_prev.get("skipped") or ()) if same_gs else []
+                    pending_jobs: list[tuple[str, dict]] = []
+                    skip_bnd: list[str] = []
+                    for j in run_jobs:
+                        smode = str(j.get("stop") or "boundary").strip()
+                        jname = str(j.get("name") or "?")
+                        if smode != "term" and not smode.startswith("file:"):
+                            skip_bnd.append(jname)
+                            continue
+                        t0_raw = j.get("t0")
+                        t0_s = (
+                            str(round(float(t0_raw)))
+                            if isinstance(t0_raw, (int, float)) and not isinstance(t0_raw, bool) and math.isfinite(float(t0_raw))
+                            else ""
+                        )
+                        jkey = f"{j.get('project') or ''}/{jname}:{j.get('pid')}:{t0_s}"
+                        if jkey in prev_keys:
+                            continue
+                        pending_jobs.append((jkey, j))
+                    if pending_jobs:
+                        from . import queuectl as QCTL
+                        from .worker import common as _WC
+                        stop_fn = grace_stop_fn or QCTL.graceful_stop_job
+                        hc = hosts_cfg.get(hid) or {}
+                        caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), (list, tuple, set)) else None
+                        # 双重防守①：锁 drain 前先核对目标 worker 是否已上报 gstop1 能力，旧 worker 绝不提前锁卡空烧
+                        if not isinstance(caps, (list, tuple, set)) or _WC.GRACE_STOP_CAP not in caps:
+                            merged_keys = sorted(prev_keys | {jk for jk, _ in pending_jobs})
+                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                            rec_gs = {
+                                "lease_end": round(end), "t": round(now),
+                                "jobs": prev_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                            }
+                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
+                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+                            ))
+                            ar["grace_stop"][sid] = rec_gs
+                            if hid != sid:
+                                ar["grace_stop"][hid] = rec_gs
+                            log(f"续租优雅停 {label}：目标 worker 未报 {_WC.GRACE_STOP_CAP} 能力，跳过提前排空与优雅停")
+                            continue
+                        # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
+                        cur_ovrs = st_obj.get("overrides") or []
+                        locked_gs_now = False
+                        if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
+                            ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
+                            if not ok_dr:
+                                log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
+                                continue
+                            locked_gs_now = True
+                        new_sent_names: list[str] = []
+                        new_sent_keys: set[str] = set()
+                        perm_skip_keys: set[str] = set()
+                        skip_other: list[str] = []
+                        for jkey, j in pending_jobs:
+                            jname = str(j.get("name") or "?")
+                            try:
+                                res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
+                                if isinstance(res, dict) and res.get("ok"):
+                                    new_sent_names.append(jname)
+                                    new_sent_keys.add(jkey)
+                                else:
+                                    sk_code = (res or {}).get("skipped")
+                                    if sk_code in ("boundary", "old_worker", "no_pid", "invalid_job", "no_home"):
+                                        perm_skip_keys.add(jkey)
+                                    skip_other.append(f"{jname}（{(res or {}).get('reason', '未发送')}）")
+                            except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志，不写死 sent_keys 以便下轮补发
+                                log(f"续租优雅停 {hid}:{jname} 失败：{x}")
+                                skip_other.append(f"{jname}（{x}）")
+                        merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
+                        # 双重防守②：本轮在尚未到硬排空时刻（left > drain_s）刚锁了 grace_stop drain 但实际 0 任务发出，立即回滚回 deadline 防空烧
+                        if locked_gs_now and left > drain_s and not merged_jobs:
+                            R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now, reasons=("grace_stop",))
+                        # 仅落盘已成功发送与不可恢复跳过的任务键；瞬时失败的任务留待后续轮次补发
+                        if new_sent_keys or perm_skip_keys:
+                            merged_keys = sorted(prev_keys | new_sent_keys | perm_skip_keys)
+                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                            rec_gs = {
+                                "lease_end": round(end), "t": round(now),
+                                "jobs": merged_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                            }
+                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
+                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+                            ))
+                            ar["grace_stop"][sid] = rec_gs
+                            if hid != sid:
+                                ar["grace_stop"][hid] = rec_gs
+                        if new_sent_names:
+                            bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd and not prev_jobs else ""
+                            act_lbl = "补发优雅停" if prev_jobs else "发优雅停"
+                            gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(new_sent_names)} {act_lbl}（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
+                            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
+                            out.append(gmsg)
+                        elif skip_other:
+                            log(f"续租优雅停 {hid} 未能发送：{'；'.join(skip_other)}")
+                    elif not same_gs:
+                        # 首次扫描且全为 boundary 不可中断任务：落盘空 jobs 记录（renew.py 依赖 jobs 非空不误展 grace_stop）
+                        rec_gs = {"lease_end": round(end), "t": round(now), "jobs": [], "sent_keys": [], "skipped": skip_bnd}
+                        F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+                            d.setdefault("grace_stop", {}).__setitem__(sid, r),
+                            d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+                        ))
+                        ar["grace_stop"][sid] = rec_gs
+                        if hid != sid:
+                            ar["grace_stop"][hid] = rec_gs
+
+        # S1/S2/S3：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
         if win_s > 0 and left <= win_s and is_idle:
             if gentle_rec is not None or not logged_in:
                 continue
+            # 池级滚动错峰 max_draining = 1（临期红线 left <= drain_s 或 left <= warn_s 豁免防掉卡）
+            if pid is not None:
+                urgent = (drain_s > 0 and left <= drain_s) or (warn_s > 0 and left <= warn_s)
+                if not urgent:
+                    other_dr = [
+                        x for x in pool_draining_hosts(
+                            pid, renew_st=rst, pool_map=pool_map, hosts_cfg=hosts_cfg, cfg=cfg,
+                        ) if x != hid
+                    ]
+                    if other_dr:
+                        continue
+            # S2 原子先锁 drain（#908）：受管 SCM 主机发起温和续租前必先落盘 drain 锁住 worker，彻底消除抢跑短任务熔断竞态
+            locked_now_idle = False
+            if is_scm and (pid is not None or ovr_fn is not None or start_fn is None):
+                e_host = hosts_by_id.get(hid) or {}
+                cur_ovrs = (e_host.get("status") or {}).get("overrides") or []
+                has_drain_ovr = any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs)
+                cur_res = (rst.get("res") or {}).get(hid) or {}
+                if not has_drain_ovr or cur_res.get("mode") != "drain":
+                    dr_reason = "deadline_reached" if left <= drain_s else "idle_fast"
+                    ok_dr, _ = R.lock_drain(hid, end, reason=dr_reason, ovr=use_ovr, drain_s=drain_s, t=now)
+                    if not ok_dr:
+                        log(f"自动续租 {label}：下发 drain 锁失败，本轮暂不发起续租")
+                        continue
+                    locked_now_idle = dr_reason == "idle_fast"
             _mark_auto_try(sid, round(end), "gentle", now)
             msg = f"空闲自动续租：{label} 剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
             log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
-            ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
+            ignore_lw = True if pid is not None else bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
             try:
                 (start_fn or start)("renew", cfg, None, ids=[sid], ack=[],
                                     auto_mode="gentle", auto_end=round(end), auto_summary=summary,
                                     ignore_lw=ignore_lw)
             except Exception as x:  # noqa: BLE001 — 失败即熔断，绝不重试
                 _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
+                if locked_now_idle and left > drain_s:
+                    R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now)
                 out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
             break
     return out
@@ -2855,27 +3163,38 @@ def auto_tick(snap: dict | None = None, *, cfg: dict | None = None, t: float | N
 
 def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
                         *, hosts: list[dict] | None = None, cur_op: dict | None = None) -> dict[str, str]:
-    """按主机汇总进入 auto_renew_h 温和窗口但暂未触发自动续租的阻断原因（唯一实现，#326）。
-    仅对开启 auto_renew、未设「本期不续」、本期未完成续租、当前未在做平台操作且已进入温和窗口的在用主机计算；
-    优先级：平台未登录/已失效 > 温和段已熔断 > 现场状态阻断（复用 _host_lease_and_state）。"""
-    if not cfg or not cfg.get("auto_renew"):
+    """按主机汇总进入 auto_renew_h 温和窗口但暂未触发自动续租的阻断原因（唯一实现，#326/#908）。
+    对所有经 slot_auto_renew_enabled 开启自动续租、未设「本期不续」、本期未完成续租、当前未在做平台操作且已进入温和窗口的在用主机计算；
+    优先级：平台未登录/已失效 > 温和段已熔断 > 现场状态/本地依赖阻断 > 同池滚动错峰等待。"""
+    if not cfg:
         return {}
     win_s = float(cfg.get("auto_renew_h", 24)) * 3600
     if win_s <= 0:
         return {}
+    drain_s = R.drain_margin_s(cfg)
+    warn_s = float(cfg.get("force_warn_min", 60)) * 60
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
     busy_ids = set(cur_op.get("ids") or []) if cur_op and cur_op.get("active") else set()
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    pool_map, hosts_cfg = _pools_safe(), _hosts_cfg_map()
+    rst = R.state()
     boots = boot()
     out: dict[str, str] = {}
     for s in slots:
         sid = s["id"]
         if sid in busy_ids:
             continue
-        end, is_idle, _, _, why = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
+        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
+        if not en:
+            continue
+        hid = C.fleet_host_id(s) or sid
+        end, is_idle, _, _, why = _host_lease_and_state(
+            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
+        )
         if not end or end <= now or (end - now) > win_s:
             continue
-        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end):
+        if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end) or (
+                hid != sid and _same_period((ar["skip"].get(hid) or {}).get("lease_end"), end)):
             continue
         gentle_rec = _tried_mode(ar, sid, end, "gentle")
         force_rec = _tried_mode(ar, sid, end, "force")
@@ -2890,6 +3209,17 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
             out[sid] = f"温和段已熔断（{err}）" if err else "温和段已熔断"
         elif not is_idle:
             out[sid] = why or "主机未空闲"
+        elif pid is not None:
+            left = end - now
+            urgent = (drain_s > 0 and left <= drain_s) or (warn_s > 0 and left <= warn_s)
+            if not urgent:
+                other_dr = [
+                    x for x in pool_draining_hosts(
+                        pid, renew_st=rst, busy_ids=busy_ids, pool_map=pool_map, hosts_cfg=hosts_cfg, cfg=cfg,
+                    ) if x != hid
+                ]
+                if other_dr:
+                    out[sid] = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
     return out
 
 
@@ -3024,10 +3354,18 @@ def view(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float |
     sess = session(now)
     cur_op = op() or None
     blocked = _auto_renew_blocked(cfg, ar, sess, now, hosts=hosts, cur_op=cur_op)
-    auto_renew = {"enabled": bool((cfg or {}).get("auto_renew")), "window_h": (cfg or {}).get("auto_renew_h", 24),
-                  "force_warn_min": (cfg or {}).get("force_warn_min", 60), "force_renew_min": (cfg or {}).get("force_renew_min", 30),
+    en_map, any_en = _auto_renew_enabled_map(cfg)
+    auto_renew = {"enabled": bool((cfg or {}).get("auto_renew")),
+                  "pool_enabled": bool((cfg or {}).get("pool_auto_renew", True)),
+                  "any_enabled": any_en,
+                  "enabled_by_id": en_map,
+                  "window_h": (cfg or {}).get("auto_renew_h", 24),
+                  "drain_h": (cfg or {}).get("auto_renew_drain_h", 2),
+                  "force_warn_min": (cfg or {}).get("force_warn_min", 60),
+                  "grace_stop_min": (cfg or {}).get("grace_stop_min", 40),
+                  "force_renew_min": (cfg or {}).get("force_renew_min", 30),
                   "ignore_mine_lw": bool((cfg or {}).get("auto_renew_ignore_mine_lw")),
-                  "skip": ar["skip"], "tried": ar["tried"], "blocked": blocked}
+                  "skip": ar["skip"], "tried": ar["tried"], "grace_stop": ar["grace_stop"], "blocked": blocked}
     rec = auto_recover_state()
     auto_recover = {"enabled": bool((cfg or {}).get("auto_recover")), "down_min": (cfg or {}).get("auto_recover_min", 3),
                     "cool_min": (cfg or {}).get("auto_recover_cool_min", 30),

@@ -324,13 +324,14 @@ pool = "{PUB}"
             ovr=fake_ovr, busy=(),
         )
         by_id = {e["id"]: e for e in entries}
-        # 三台升格常驻机全部自动预备并采集本地盘依赖
+        # 三台升格常驻机全部自动进入 S1 软截止控流并采集本地盘依赖（因存在 loss.fatal 且未登录，#908 不会提前将三台全锁 drain）
         for hid in ("fsrv_new", "fsrv_old", "h_legacy_addr"):
             self.assertIsNotNone(by_id[hid]["auto_res"], hid)
             self.assertIsNotNone(by_id[hid]["renew"], hid)
+            self.assertEqual(by_id[hid]["renew"]["stage"], "deadline", hid)
             self.assertIn(hid, R.state()["loss"])
             self.assertTrue(any(d[0] == hid and d[1] == "deadline" for d in drains), (hid, drains))
-        self.assertEqual(len(msgs), 6)
+        self.assertEqual(len(msgs), 3)
         self.assertTrue(all(any(hid in m or active[hid]["label"] in m for hid in ("fsrv_new", "fsrv_old", "h_legacy_addr")) for m in msgs), msgs)
         self.assertFalse(any(hid in m for m in msgs for hid in ("fsrv_ma", "fsrv_br", "rent_ext")), msgs)
         # 红线隔离：member_auto / 借用 guest / 非 SCM 外租 other 绝不进入自动预备，也不下发 deadline/drain

@@ -90,7 +90,9 @@ class TestSetFleetAuto(unittest.TestCase):
             "auto_recover_cool_min": 40,
         }, by="boss")
         self.assertEqual(out, {
-            "auto_renew": True, "auto_renew_h": 12, "force_warn_min": 90, "force_renew_min": 45,
+            "pool_auto_renew": True,
+            "auto_renew": True, "auto_renew_h": 12, "auto_renew_drain_h": 2,
+            "force_warn_min": 90, "grace_stop_min": 90, "force_renew_min": 45,
             "auto_renew_ignore_mine_lw": True,
             "auto_recover": True, "auto_recover_min": 5, "auto_recover_cool_min": 40,
         })
@@ -148,6 +150,7 @@ class TestSetFleetAuto(unittest.TestCase):
             {"force_renew_min": 181},
             {"force_warn_min": 20, "force_renew_min": 30},
             {"force_renew_min": 90},  # 现有 force_warn_min=60，部分更新也应拦截
+            {"auto_renew_h": 1, "force_warn_min": 120, "grace_stop_min": 90},  # 强续前优雅停不能大于温和自动续租窗口
             {"auto_recover_min": 0},
             {"auto_recover_min": 61},
             {"auto_recover_cool_min": 4},
@@ -241,7 +244,9 @@ class TestAutoConfigEndpoint(unittest.TestCase):
         # 内网管理员正常提交 -> 200，返回最新 config 与完整摘要
         code, res = self.post(self.lan, payload, tok=admin_tok)
         self.assertEqual(code, 200, res)
-        self.assertEqual(res["config"], payload)
+        self.assertEqual(res["config"], {
+            **payload, "pool_auto_renew": True, "auto_renew_drain_h": 2, "grace_stop_min": 40,
+        })
         self.assertEqual(res["auto_renew"]["enabled"], True)
         self.assertEqual(res["auto_renew"]["window_h"], 16)
         self.assertEqual(res["auto_renew"]["force_warn_min"], 80)
