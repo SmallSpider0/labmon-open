@@ -2838,6 +2838,102 @@ worker_home = "/data/lab/labmon"
         self.assertEqual(it_solo["state"], "paused")
         self.assertNotIn("nofit_reason", it_solo)
 
+        # 场景 G（PR #911 终审回归）：池外 4 卡借用机仅授权认领 pa（shared_scope={"mix": ["pa"]}），
+        # 绝不可被算入 pb 的可调度能力——既不能让 pb 4 卡任务在仅 1 卡成员池漏判 no_host，也不能在 4 卡成员 drain/离线时掩盖 drain/offline
+        brw4 = _mk_host("brw4", ["NVIDIA A100"] * 4)
+        brw4["status"]["shared_pools"] = ["mix"]
+        brw4["status"]["shared_scope"] = {"mix": ["pa"]}
+        brw4["status"]["shared_lists"] = [{"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": False}]
+        brw4["status"]["waiting"] = [
+            {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
+             "shared": "mix", "gpu_n": 4, "excl": "gpu", "why": "等 4 卡独占", "since": t_now - 100},
+        ]
+        regs_ab = [{"host": "pool:mix", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "mix"},
+            {"root": "/data/bob/p", "jobs": "jobs/qb.txt", "project": "pb", "shared": "mix"},
+        ]}]
+        # G1: 仅 1 卡成员池 + 仅限 pa 的 4 卡借用机 → pa 可跑（非 nofit），pb 精准判 no_host
+        pm_1g = dict(pm["mix"], hosts=["h1a", "h1b"], active_hosts=["h1a", "h1b"])
+        h1a_ab = _mk_host(
+            "h1a", ["NVIDIA RTX 4090"],
+            waiting=[
+                {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                 "shared": "mix", "gpu_n": 4, "code": "gpu_nofit", "why": "主机只有 1 张卡，需要 4 张卡"},
+                {"project": "pb", "name": "pb_need4", "root": "/data/bob/p", "queue": "jobs/qb.txt",
+                 "shared": "mix", "gpu_n": 4, "code": "gpu_nofit", "why": "主机只有 1 张卡，需要 4 张卡"},
+            ],
+        )
+        h1a_ab["status"]["shared_lists"] = [
+            {"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": True},
+            {"pool": "mix", "root": "/data/bob/p", "jobs": "jobs/qb.txt", "fc": True},
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg[1:]), \
+                mock.patch.object(P.CF, "pools", return_value={"mix": pm_1g}):
+            res_g1 = P.tick([h1a_ab, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map={"mix": pm_1g})
+        items_g1 = {x["name"]: x for x in res_g1["pools"][0]["queue"]["items"]}
+        self.assertNotEqual(items_g1["pa_need4"]["state"], "nofit")
+        self.assertNotIn("nofit_reason", items_g1["pa_need4"])
+        self.assertEqual((items_g1["pb_need4"]["state"], items_g1["pb_need4"]["nofit_reason"]), ("nofit", "no_host"))
+
+        # G2: 4 卡成员机 drain + 1 卡成员机 + 仅限 pa 的 4 卡借用机 → pa 可跑，pb 仍精准判 drain
+        h4_dr_ab = _mk_host(
+            "h4", ["NVIDIA A100"] * 4, drain=True,
+            waiting=[
+                {"project": "pa", "name": "pa_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                 "shared": "mix", "gpu_n": 4, "held": "drain", "why": "drain"},
+                {"project": "pb", "name": "pb_need4", "root": "/data/bob/p", "queue": "jobs/qb.txt",
+                 "shared": "mix", "gpu_n": 4, "held": "drain", "why": "drain"},
+            ],
+            todo=[
+                {"project": "pa", "root": "/data/alice/p", "queue": "jobs/q.txt", "shared": "mix", "held": "drain", "jobs": ["pa_need4"]},
+                {"project": "pb", "root": "/data/bob/p", "queue": "jobs/qb.txt", "shared": "mix", "held": "drain", "jobs": ["pb_need4"]},
+            ],
+        )
+        import copy
+        h1a_g2 = copy.deepcopy(h1a_ab)
+        h1a_g2["status"]["todo"] = [
+            {"project": "pa", "root": "/data/alice/p", "queue": "jobs/q.txt", "shared": "mix", "held": None, "jobs": ["pa_need4"]},
+            {"project": "pb", "root": "/data/bob/p", "queue": "jobs/qb.txt", "shared": "mix", "held": None, "jobs": ["pb_need4"]},
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_g2 = P.tick([h4_dr_ab, h1a_g2, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map=pm)
+        items_g2 = {x["name"]: x for x in res_g2["pools"][0]["queue"]["items"]}
+        self.assertNotEqual(items_g2["pa_need4"]["state"], "nofit")
+        self.assertEqual((items_g2["pb_need4"]["state"], items_g2["pb_need4"]["nofit_reason"]), ("nofit", "drain"))
+
+        # G3: 4 卡成员机离线 + 仅限 pa 的 4 卡借用机 → pa 可跑，pb 精准判 offline
+        h4_off_ab = _mk_host("h4", ["NVIDIA A100"] * 4, online=False)
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_g3 = P.tick([h4_off_ab, h1a_ab, _mk_host("h1b", ["NVIDIA RTX 4090"]), brw4], regs_ab, t_now, pool_map=pm)
+        items_g3 = {x["name"]: x for x in res_g3["pools"][0]["queue"]["items"]}
+        self.assertNotEqual(items_g3["pa_need4"]["state"], "nofit")
+        self.assertEqual((items_g3["pb_need4"]["state"], items_g3["pb_need4"]["nofit_reason"]), ("nofit", "offline"))
+
+        # 场景 H（PR #911 终审回归）：_free_gpu_count 与 pool_gpu_stats 同步排除 room.owner、room.unacct、keepalive.stuck 与 room.holds
+        h4_own = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_own["status"]["room"] = {
+            "owner": ["h4-G0", "h4-G1"],
+            "unacct": ["h4-G2"],
+            "holds": {},
+        }
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_h = P.tick([h4_own, _mk_host("h1a", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r1", "gpus": ["h1a-G0"]}]),
+                            _mk_host("h1b", ["NVIDIA RTX 4090"], running=[{"project": "pa", "name": "r2", "gpus": ["h1b-G0"]}])],
+                           regs, t_now, pool_map=pm)
+        ph = res_h["pools"][0]
+        self.assertEqual((ph["free_gpus"], ph["max_free_gpus"]), (1, 1), "room.owner(2) 与 room.unacct(1) 必须排除出可调度空卡")
+        # 再叠加卡 3 的 keepalive.stuck，整机可调度空卡降为 0
+        h4_own["status"]["gpu_procs"] = [{"uuid": "h4-G3", "owner": "keepalive", "mb": 500}]
+        h4_own["status"]["keepalive"] = {"stuck": {"t0": t_now - 200, "n": 3, "why": "timeout", "gpus": [3]}}
+        self.assertEqual(P._free_gpu_count(h4_own["status"]), 0)
+        # 单独留卡排空也排除出可调度空卡
+        h4_hold = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hold["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0", "h4-G1"], "until": t_now + 600}}}
+        self.assertEqual(P._free_gpu_count(h4_hold["status"]), 2)
+
     def test_collect_build_multigpu_job_fields(self):
         """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的
         gpus（卡号列表）、gpu_n、vram、vram_by（卡号键）、vram_peak 与 vram_card_peak，保持单卡兼容。"""

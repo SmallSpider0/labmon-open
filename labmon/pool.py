@@ -22,6 +22,7 @@ from . import users as U
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
+from .worker.keepalive import ka_card_stuck
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
@@ -465,14 +466,57 @@ def tell_removed(old_pool: dict, *, old_pools: dict[str, dict] | None = None) ->
 
 
 def _free_gpu_count(st: dict) -> int:
-    """一台在线主机此刻空闲的 GPU 卡数（不含占位与保活）。"""
+    """一台在线主机此刻空闲可调度的 GPU 卡数（不含占位与可控保活；同步排除 room.owner / room.unacct / keepalive.stuck 暂停放行的卡与 room.holds / gholds 留卡，与 common.js:hostGpuCards 同口径）。"""
     gs = (st.get("info") or {}).get("gpus") or []
     if not gs:
         return 0
-    busy = ({u for j in st.get("running") or [] if not j.get("hold") and not is_hold(j.get("name")) for u in j.get("gpus") or []}
-            | {u for j in st.get("external") or [] for u in j.get("gpus") or []}
-            | {g.get("uuid") for g in st.get("gpu_procs") or [] if g.get("owner") != "keepalive"})
-    return sum(1 for g in gs if g.get("uuid") not in busy)
+    room = st.get("room") if isinstance(st.get("room"), dict) else {}
+    owner_raw = room.get("owner")
+    owner_vals = owner_raw.keys() if isinstance(owner_raw, dict) else (owner_raw or ())
+    owner_set = {str(x) for x in owner_vals if x is not None}
+    unacct_set = {str(x) for x in (room.get("unacct") or ()) if x is not None}
+    ka_stuck = (st.get("keepalive") or {}).get("stuck") if isinstance(st.get("keepalive"), dict) else None
+    u2i = {str(g.get("uuid")): g.get("i") for g in gs if isinstance(g, dict) and g.get("uuid") is not None}
+    held_u: set[str] = set()
+    for hv in (room.get("holds") or {}).values():
+        if isinstance(hv, dict):
+            cards = hv.get("cards") or ()
+            if "*" in cards:
+                return 0
+            held_u.update(str(c) for c in cards if c)
+    for gh in (room.get("gholds") or {}).values():
+        if isinstance(gh, dict):
+            jb = gh.get("job") if isinstance(gh.get("job"), dict) else {}
+            cards = jb.get("gpus") or ()
+            if "*" in cards:
+                return 0
+            held_u.update(str(c) for c in cards if c)
+    busy: set[str] = set()
+    for j in st.get("running") or []:
+        if isinstance(j, dict) and not j.get("hold") and not is_hold(j.get("name")):
+            if j.get("excl") == "host":
+                return 0
+            busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
+    for j in st.get("external") or []:
+        if isinstance(j, dict):
+            busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
+    for g in st.get("gpu_procs") or []:
+        if not isinstance(g, dict) or g.get("uuid") is None:
+            continue
+        uu = str(g["uuid"])
+        if g.get("owner") != "keepalive" or ka_card_stuck(ka_stuck, u2i.get(uu)):
+            busy.add(uu)
+    blocked = busy | owner_set | unacct_set | held_u
+    free_n = 0
+    for pos, g in enumerate(gs):
+        if not isinstance(g, dict):
+            continue
+        uu = str(g["uuid"]) if g.get("uuid") is not None else ""
+        idx = g.get("i") if g.get("i") is not None else pos
+        if (uu and uu in blocked) or (str(idx) in owner_set):
+            continue
+        free_n += 1
+    return free_n
 
 
 def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
@@ -700,51 +744,70 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             return (p, pk, n) in run_pkn or (p, pk, n) in skip_pkn or (p, n) in run_pn_nopk or (p, n) in skip_pn_nopk
         return (p, n) in run_pn_all or (p, n) in skip_pn_all
 
-    # 1.5 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）
+    # 1.5 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）；
+    # 池外借用代领机与带受限 shared_scope 的主机按任务所属 project 经唯一 consumes(st, pid, project) 过滤，防跨项目能力误算
     now_ts = float(now) if now is not None else time.time()
-    member_caps: list[tuple[str, int, bool, bool]] = []
+    member_caps: list[tuple[str, int, bool, bool, dict | None]] = []
     if hviews is not None:
         for hv in hviews:
             if not isinstance(hv, dict) or hv.get("returned"):
                 continue
-            member_caps.append((str(hv.get("id") or ""), int(hv.get("gpus") or 0), bool(hv.get("online")), bool(hv.get("drain"))))
+            hid = str(hv.get("id") or "")
+            e = by_host.get(hid) or {}
+            st = e.get("status") if isinstance(e.get("status"), dict) else None
+            member_caps.append((hid, int(hv.get("gpus") or 0), bool(hv.get("online")), bool(hv.get("drain")), st))
     else:
         for hid in pool_hosts:
             e = by_host.get(hid) or {}
-            st = e.get("status") if isinstance(e.get("status"), dict) else {}
+            st = e.get("status") if isinstance(e.get("status"), dict) else None
             online = bool(e and not e.get("error") and e.get("worker_up"))
-            drain = bool(online and _has_override(st, "drain", now_ts))
-            ng = len(((st.get("info") or {}).get("gpus") or []))
-            member_caps.append((hid, ng, online, drain))
-    sched_caps: list[tuple[str, int]] = [(hid, ng) for hid, ng, on, dr in member_caps if on and not dr and ng > 0]
+            drain = bool(online and st is not None and _has_override(st, "drain", now_ts))
+            ng = len((((st or {}).get("info") or {}).get("gpus") or []))
+            member_caps.append((hid, ng, online, drain, st))
+    aid_caps: list[tuple[str, int, bool, dict]] = []
     for hid, st in consumers:
         if hid in pool_host_set:
             continue
-        if _has_override(st, "drain", now_ts):
-            continue
         ng = len(((st.get("info") or {}).get("gpus") or []))
         if ng > 0:
-            sched_caps.append((hid, ng))
-    known_member_gpus = [ng for _, ng, _, _ in member_caps if ng > 0]
-    max_member_gpus = max(known_member_gpus, default=0)
-    unknown_offline = any((not on) and ng <= 0 for _, ng, on, _ in member_caps)
+            aid_caps.append((hid, ng, _has_override(st, "drain", now_ts), st))
 
-    def _classify_gpu_nofit(gpu_n: int | None) -> tuple[str | None, str | None]:
-        """当共享等待项需要 gpu_n > 0 张卡且当前无任何在线可调度主机满足该卡数时，
+    def _member_allows(st: dict | None, project: str | None) -> bool:
+        """在线池成员机默认承接本池全部项目；仅当其显式上报受限 shared_scope 时按 consumes(st, pid, project) 过滤。"""
+        if not isinstance(st, dict) or not isinstance(st.get("shared_scope"), dict):
+            return True
+        return consumes(st, pid, project) if project else consumes(st, pid, whole=True)
+
+    def _aid_allows(st: dict, project: str | None) -> bool:
+        """池外借用代领机严格按 consumes(st, pid, project)（缺 project 时要求 whole=True）判断能否承接该任务。"""
+        return consumes(st, pid, project) if project else consumes(st, pid, whole=True)
+
+    def _classify_gpu_nofit(gpu_n: int | None, project: str | None = None) -> tuple[str | None, str | None]:
+        """当共享等待项需要 gpu_n > 0 张卡且当前无任何对该项目可见的在线可调度主机满足该卡数时，
         区分 drain（匹配规格主机维护/排空）、offline（匹配规格或未知规格离线主机）与 no_host（全池确无匹配卡数主机）。"""
         if not isinstance(gpu_n, int) or isinstance(gpu_n, bool) or gpu_n <= 0:
             return None, None
-        if any(ng >= gpu_n for _, ng in sched_caps):
+        proj = str(project) if project else None
+        if any(on and not dr and ng >= gpu_n and _member_allows(st, proj) for _, ng, on, dr, st in member_caps):
             return None, None
-        fit_members = [(hid, ng, on, dr) for hid, ng, on, dr in member_caps if ng >= gpu_n]
-        if any(on and dr for _, _, on, dr in fit_members):
+        proj_aids = [(hid, ng, dr, st) for hid, ng, dr, st in aid_caps if _aid_allows(st, proj)]
+        if any((not dr) and ng >= gpu_n for _, ng, dr, _ in proj_aids):
+            return None, None
+        fit_members = [
+            (hid, ng, on, dr)
+            for hid, ng, on, dr, st in member_caps
+            if ng >= gpu_n and (not on or _member_allows(st, proj))
+        ]
+        if any(on and dr for _, _, on, dr in fit_members) or any(dr and ng >= gpu_n for _, ng, dr, _ in proj_aids):
             return "drain", f"匹配规格（需 {gpu_n} 卡）的主机当前处于维护/排空（drain），恢复放行后自动认领"
         if any(not on for _, _, on, _ in fit_members):
             return "offline", f"匹配规格（需 {gpu_n} 卡）的主机当前离线，恢复上线后自动认领"
-        if unknown_offline:
+        if any((not on) and ng <= 0 for _, ng, on, _, _ in member_caps):
             return "offline", f"池内有主机离线（规格待恢复探测，需 {gpu_n} 卡），恢复上线后自动认领"
-        if known_member_gpus and max_member_gpus < gpu_n:
-            return "no_host", f"全池无匹配卡数主机（需 {gpu_n} 卡，池内单机最多 {max_member_gpus} 卡）"
+        known_gpus = [ng for _, ng, on, _, st in member_caps if ng > 0 and (not on or _member_allows(st, proj))]
+        known_gpus.extend(ng for _, ng, _, _ in proj_aids if ng > 0)
+        if known_gpus and max(known_gpus) < gpu_n:
+            return "no_host", f"全池无匹配卡数主机（需 {gpu_n} 卡，池内单机最多 {max(known_gpus)} 卡）"
         return None, None
 
     # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次其余消费者）
@@ -899,7 +962,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             is_bl = False
         nofit_reason = None
         if item_held not in ("paused", "pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
-            nr, nr_why = _classify_gpu_nofit(gpu_n)
+            nr, nr_why = _classify_gpu_nofit(gpu_n, p or rep.get("project"))
             if nr is not None:
                 nofit_reason = nr
                 st_code = "nofit"
@@ -957,7 +1020,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             why_txt = "等待前置依赖完成" if has_wait else "共享队列待认领，按公平份额与空卡顺序自动认领"
             is_bl = True
             if not has_wait:
-                nr, nr_why = _classify_gpu_nofit(pinfo.get("gpu_n"))
+                nr, nr_why = _classify_gpu_nofit(pinfo.get("gpu_n"), p)
                 if nr is not None:
                     nofit_reason = nr
                     st_code = "nofit"

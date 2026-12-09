@@ -997,5 +997,28 @@ module.exports = function register(ctx) {
     ok(dUnbal && dUnbal.unbalanced === true && dUnbal.maxCard.idx === 0 && dUnbal.cardPeakMb === 23552, "22G vs 14G 应判定显存不均衡并标出最重卡 #0");
     const dBal = run(C, `vramDistInfo({vram: 28672, vram_by: {"0": 14336, "1": 14336}})`);
     ok(dBal && dBal.unbalanced === false, "14G vs 14G 不应误报不均衡");
+    // 终审回归（PR #911）：room.owner（借用冷静期对方刚退暂停放行）与 keepalive.stuck 卡均必须排除出 summary.avail，不得误算为空闲可调度
+    const ownerRes = run(C, `hostGpuCards({
+      id: "brw-quiet",
+      status: {
+        info: {gpus: [
+          {i: 0, uuid: "G0", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+          {i: 1, uuid: "G1", name: "NVIDIA A100", used: 500, total: 40960, util: 0},
+          {i: 2, uuid: "G2", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+        ]},
+        running: [], external: [],
+        gpu_procs: [{uuid: "G1", owner: "keepalive", ka: true, mb: 500}],
+        keepalive: {stuck: {t0: 1700000000, n: 3, why: "停保活超时", gpus: [1]}},
+        room: {owner: ["G0"], unacct: []},
+      },
+    })`);
+    ok(ownerRes && ownerRes.summary.avail === 1 && ownerRes.summary.busy === 2 && ownerRes.summary.ownerPaused === 1,
+      "room.owner 与 keepalive.stuck 暂停放行卡必须排除出 avail：" + JSON.stringify(ownerRes?.summary));
+    ok(ownerRes.cards[0].state === "ext" && ownerRes.cards[0].ownerPaused === true && ownerRes.cards[0].label === "暂停放行",
+      "room.owner 卡应归为暂停放行非空闲态：" + JSON.stringify(ownerRes.cards[0]));
+    has(ownerRes.cards[0].tip, "暂停放行", "room.owner 悬停应说明对方刚退/暂停放行");
+    ok(ownerRes.cards[1].state === "ext" && ownerRes.cards[1].kaStuck === true,
+      "keepalive.stuck 卡不应算作可回收空闲保活：" + JSON.stringify(ownerRes.cards[1]));
+    ok(ownerRes.cards[2].state === "free", "未受阻的卡 2 应保持 free");
   });
 };

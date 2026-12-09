@@ -2123,7 +2123,12 @@ function hostGpuCards(h, opts = {}) {
   const running = (st.running || []).filter(j => j && !j.hold);
   const external = (st.external || []).filter(Boolean);
   const gprocs = st.gpu_procs || [];
-  const unacctSet = new Set(st.room?.unacct || []);
+  const unacctSet = new Set((st.room?.unacct || []).map(String));
+  const rawOwner = st.room?.owner;
+  const ownerList = Array.isArray(rawOwner) ? rawOwner : (rawOwner && typeof rawOwner === "object" ? Object.keys(rawOwner) : []);
+  const ownerSet = new Set(ownerList.map(String));
+  const kaStuck = (st.keepalive && typeof st.keepalive.stuck === "object") ? st.keepalive.stuck : null;
+  const kaStuckGpus = Array.isArray(kaStuck?.gpus) && kaStuck.gpus.length ? new Set(kaStuck.gpus.map(String)) : null;
   const holds = hostHoldSummary(h);
   const isOther = typeof opts.isOtherJob === "function" ? opts.isOtherJob : (j => !!j?.other);
   const isVis = typeof opts.visibleProject === "function" ? opts.visibleProject : (() => true);
@@ -2150,7 +2155,9 @@ function hostGpuCards(h, opts = {}) {
     const otherJobP = gprocs.filter(p => p.uuid === uu && p.owner === "other_job");
     const busyObj = gpuBusy(h, idx) || (uu ? st.gpu_busy?.[uu] : null) || null;
     const hasKa = !!(busyObj?.ka != null || g.ka || gprocs.some(p => p.uuid === uu && (p.owner === "keepalive" || p.ka)));
-    const unacct = !!(uu && unacctSet.has(uu));
+    const kaStuckCard = !!(hasKa && kaStuck && (!kaStuckGpus || kaStuckGpus.has(String(idx))));
+    const unacct = !!(uu && unacctSet.has(String(uu)));
+    const ownerPaused = !!(ownerSet.size && ((uu && ownerSet.has(String(uu))) || ownerSet.has(String(idx))));
     const cardHolds = holds.filter(hd => hd.all_cards || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
     const primaryHold = cardHolds[0] || null;
     const u = g.backend === "mps" ? {big: "MPS", v: null, span: "", sub: "", tip: "Apple Silicon (MPS)"} : utilText(busyObj, g.util);
@@ -2194,22 +2201,28 @@ function hostGpuCards(h, opts = {}) {
         if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
       }
       if (holdNote) detailLines.push(`排空计划：${holdNote}`);
-    } else if (exts.length || otherJobP.length || otherP.length || unacct) {
+    } else if (exts.length || otherJobP.length || otherP.length || unacct || ownerPaused || kaStuckCard) {
       const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
-      if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !otherP.length && !unacct)) {
+      if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !otherP.length && !unacct && !ownerPaused && !kaStuckCard)) {
         state = "other_proj";
         label = "他人占用";
         bg = "var(--faint)";
         detailLines = ["他人占用"];
       } else {
         state = "ext";
-        label = ownExts.length ? "旧队列" : "外部";
+        label = ownExts.length ? "旧队列"
+          : (ownerPaused && !otherP.length && !unacct) ? "暂停放行"
+          : (kaStuckCard && !otherP.length && !unacct && !ownerPaused) ? "保活卡住"
+          : "外部";
         bg = "var(--muted)";
         const namedOther = otherP.filter(p => p.comm);
         detailLines = [
           ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
+            : (ownerPaused && !otherP.length && !unacct) ? "对方刚退 / 暂停放行（借用冷静期暂不放新任务）"
+            : (kaStuckCard && !otherP.length && !unacct && !ownerPaused) ? `保活停不下（暂占该卡，不计入可调度空卡）${kaStuck?.why ? `：${kaStuck.why}` : ""}`
             : (showAdmin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
             : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
+            : ownerPaused ? "对方占卡暂停放行（暂不放新任务）"
             : "外部 / 占位占用",
         ];
       }
@@ -2235,15 +2248,16 @@ function hostGpuCards(h, opts = {}) {
       state, kind: state === "ka" ? "free" : state,
       label, bg, pid, pids, job, jobs: runs,
       groupKey, groupSize,
-      hasKa, unacct, hold: primaryHold, holds: cardHolds, holdText: holdNote,
+      hasKa, kaStuck: kaStuckCard, unacct, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
       used: g.used || 0, total: g.total || 0, vPct,
       util: u.big, utilV: u.v, utilObj: u,
       tip: [headLine, ...detailLines, statLine].filter(Boolean).join("\n"),
     };
   });
 
-  const summary = {total: cards.length, run: 0, other: 0, hold: 0, ext: 0, ka: 0, free: 0, busy: 0, avail: 0, mixedKa: false, hasHold: false, holds};
+  const summary = {total: cards.length, run: 0, other: 0, hold: 0, ext: 0, ka: 0, free: 0, busy: 0, avail: 0, ownerPaused: 0, mixedKa: false, hasHold: false, holds};
   for (const c of cards) {
+    if (c.ownerPaused) summary.ownerPaused++;
     if (c.state === "run") { summary.run++; summary.busy++; }
     else if (c.state === "other_proj") { summary.other++; summary.busy++; }
     else if (c.state === "ext") { summary.ext++; summary.busy++; }

@@ -1973,5 +1973,26 @@ module.exports = function register(ctx) {
     })()`);
     has(holdKaHtml, "3保活", "0 忙 + 1 留卡 + 3 保活主机应展示 3保活");
     ok(!holdKaHtml.includes("0忙"), "0 忙 + 留卡 + 保活主机绝不应出现「0忙」");
+    // 终审回归（PR #911）：借用主机对方刚退处于 GUEST_QUIET_S 冷静期（gpu_procs 为空，仅 room.owner 含卡 0），总览不得把卡 0 计入空卡，主机页显「对方暂停放行」
+    const ownerQuietRes = run(A, `(() => {
+      const h = {
+        id: "h-brw-quiet", label: "借 OWNER", worker_up: true,
+        status: {
+          info: {gpus: [
+            {i: 0, uuid: "BQ-0", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+            {i: 1, uuid: "BQ-1", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+          ]},
+          running: [], external: [], gpu_procs: [], gpu_busy: {},
+          room: {gpus: {"BQ-0": 0, "BQ-1": 40960}, owner: ["BQ-0"], unacct: []},
+        },
+      };
+      return {
+        block: hostGpuBlock(h, h.status.info.gpus, {compact: false}),
+        res: resCard(h),
+      };
+    })()`);
+    has(ownerQuietRes.block, "2卡 · 空1", "room.owner 暂停放行的卡必须排除出总览空卡数");
+    has(tips(ownerQuietRes.block), "暂停放行", "总览悬停应说明卡 0 暂停放行");
+    has(ownerQuietRes.res, "对方暂停放行", "主机页资源卡应标注对方暂停放行");
   });
 };
