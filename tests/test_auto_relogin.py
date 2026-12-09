@@ -671,6 +671,47 @@ class AutoReloginTest(MediumTest):
             return exc
         return None
 
+    def test_auto_relogin_rechecks_tripped_after_concurrent_reconnect_failure(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        self._seed_session(now, ttl_s=6 * 3600)
+        # 1) auto_relogin_tick 即将获取 _RELOGIN_LOCK 前，并发执行一次失败的 reconnect() 写入 tripped=True
+        orig_lock = FO._RELOGIN_LOCK
+        ran = [False]
+        class _FailReconnectBeforeLock:
+            def acquire(self, blocking=True, timeout=-1):
+                if not ran[0]:
+                    ran[0] = True
+                    self.plat_fail_once()
+                return orig_lock.acquire(blocking=blocking)
+            def release(self):
+                orig_lock.release()
+            def plat_fail_once(inner):
+                self.plat.fail["/user/login"] = "密码已改"
+                try:
+                    with mock.patch.object(FO, "_RELOGIN_LOCK", orig_lock):
+                        try:
+                            FO.reconnect(cfg, account="boss", t=now + 30)
+                        except P.PlatformError:
+                            pass
+                finally:
+                    self.plat.fail.pop("/user/login", None)
+        with mock.patch.object(FO, "_RELOGIN_LOCK", _FailReconnectBeforeLock()):
+            mark = len(self.plat.calls)
+            res = FO.auto_relogin_tick(cfg, t=now + 60)
+        self.assertEqual(res, {"action": "skip", "reason": "tripped"})
+        # reconnect 的 1 次失败后，auto_relogin_tick 绝不再发起二次登录且严格保持 tripped=True
+        self.assertEqual(self._login_calls(mark), ["/user/captchaImage", "/user/login"])
+        self.assertTrue(FO.session(now + 65, cfg)["tripped"])
+        # 2) 直调 _auto_login(trigger="auto") 在 tripped=True 时同样防御性拒登不抹熔断
+        mark2 = len(self.plat.calls)
+        with self.assertRaises(P.PlatformError) as cm:
+            FO._auto_login(cfg, reason="expiring", trigger="auto", t=now + 70)
+        self.assertIn("已熔断", str(cm.exception))
+        self.assertEqual(self._login_calls(mark2), [])
+        self.assertTrue(FO.session(now + 75, cfg)["tripped"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -435,12 +435,19 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
     try:
         if trigger in ("auto", "manual") and (op().get("active") or DP.restarting()):
             raise P.PlatformError("正在操作平台，跳过续登" if trigger == "auto" else "正在操作平台，等它做完")
+        now = time.time() if t is None else t
+        if trigger == "auto":
+            sess_chk = session(now, cfg)
+            if sess_chk["tripped"]:
+                raise P.PlatformError("自动续登已熔断，跳过自动续登")
+            if sess_chk["relogin_state"] == "cooldown":
+                raise P.PlatformError("自动续登冷却中，跳过自动续登")
+            if sess_chk["manual_logout"]:
+                raise P.PlatformError("已手动退出平台登录，跳过自动续登")
+            if sess_chk["state"] == "ok":
+                raise P.PlatformError("会话已恢复正常，跳过自动续登")
         with LOCK:
             gen0 = int(SESS.get("gen") or 0)
-            mem_manual_out = _is_mem_manual_logout()
-        if trigger == "auto" and (mem_manual_out or (_probe_state().get("relogin") or {}).get("manual_logout")):
-            raise P.PlatformError("已手动退出平台登录，跳过自动续登")
-        now = time.time() if t is None else t
         url, user = platform_conf(cfg)
         try:
             pw = password(user)
@@ -2851,81 +2858,94 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
         platform_conf(cfg)
     except (P.PlatformError, C.ConfigError):
         return {"action": "skip", "reason": "no_platform_conf"}
-    now = time.time() if t is None else t
-    _restore()
-    with LOCK:
-        gen0 = int(SESS.get("gen") or 0)
-    sess = session(now, cfg)
-    if sess["tripped"]:
-        return {"action": "skip", "reason": "tripped"}
-    if sess["relogin_state"] == "cooldown":
-        return {"action": "skip", "reason": "cooldown"}
-    if sess["manual_logout"]:
-        return {"action": "skip", "reason": "manual_logout"}
-    st = sess["state"]
-    if st == "ok":
-        return {"action": "skip", "reason": "ok"}
-    last_rl = sess.get("relogin_at")
-    in_min_gap = bool(last_rl is not None and (now - float(last_rl)) < RELOGIN_MIN_GAP_S)
-    if st == "expiring":
-        if in_min_gap:
-            return {"action": "skip", "reason": "min_gap"}
-        reason = "expiring"
-    elif st == "expired":
-        ps = _probe_state()
-        # 令牌自然到期（内存未登出且剩 ≤10m，或 probe_session 记 lost_kind="ttl"）走临期平滑换新，不计入异地互踢 kick_ts；
-        # 但同样严格受 RELOGIN_MIN_GAP_S 最小间隔保护：短寿令牌未满最小间隔即自然到期时直接熔断，杜绝每几分钟连登风暴
-        if sess.get("logged_in") or ps.get("lost_kind") == "ttl":
-            if in_min_gap:
-                why = f"平台登录令牌有效期过短（距上次登录不足 {RELOGIN_MIN_GAP_S // 60} 分钟即自然到期），已熔断暂停自动续登"
-                if not _trip_relogin(why, kind="short_token", t=now, expect_gen=gen0):
-                    return {"action": "skip", "reason": "manual_logout"}
-                return {"action": "tripped", "kind": "short_token", "error": why}
-            reason = "expiring"
-        else:
-            rl = ps.get("relogin") if isinstance(ps.get("relogin"), dict) else {}
-            kick_ts = [int(x) for x in (rl.get("kick_ts") or []) if isinstance(x, (int, float)) and now - float(x) <= RELOGIN_STORM_WIN_S]
-            cool_s = int(sess["cool_min"]) * 60
-            if len(kick_ts) >= RELOGIN_STORM_MAX:
-                why = f"近 {RELOGIN_STORM_WIN_S // 3600} 小时内多次被异地登录踢下线，已熔断暂停自动续登，请核查共用账号是否在别处使用"
-                if not _trip_relogin(why, kind="kick_storm", t=now, expect_gen=gen0):
-                    return {"action": "skip", "reason": "manual_logout"}
-                return {"action": "tripped", "kind": "kick_storm", "error": why}
-            if kick_ts and (now - kick_ts[-1]) < cool_s:
-                until_cool = round(now + cool_s)
-                why = f"短时间内再次被异地登录踢下线，暂停自动续登 {sess['cool_min']} 分钟，请核查共用账号是否在别处使用"
-                aborted_cool = False
-
-                def upd(d):
-                    nonlocal aborted_cool
-                    with LOCK:
-                        if int(SESS.get("gen") or 0) != gen0 or _is_mem_manual_logout():
-                            aborted_cool = True
-                            return
-                    r = d.setdefault("relogin", {})
-                    r.update(cooldown_until=until_cool, cooldown_why=why, kick_ts=kick_ts)
-                F.edit_state("session_probe.json", upd)
-                if aborted_cool:
-                    return {"action": "skip", "reason": "manual_logout"}
-                log_events([{"kind": "login", "msg": f"平台自动续登进入冷却：{why}"}])
-                return {"action": "cooldown", "until": until_cool, "error": why}
-            reason = "expired"
-    else:
-        if in_min_gap:
-            return {"action": "skip", "reason": "min_gap"}
-        reason = "init"
+    if not _RELOGIN_LOCK.acquire(blocking=False):
+        return {"action": "skip", "reason": "busy"}
     try:
-        _auto_login(cfg, reason=reason, trigger="auto", password=password, client_factory=client_factory, t=now)
-    except (P.PlatformError, OSError) as x:
-        err = str(x)
-        if "正在自动登录平台" in err:
-            return {"action": "skip", "reason": "busy"}
-        if "正在操作平台" in err:
+        if op().get("active") or DP.restarting():
             return {"action": "skip", "reason": "op_active"}
-        if "已手动退出" in err or "已放弃写入" in err:
+        now = time.time() if t is None else t
+        _restore()
+        with LOCK:
+            gen0 = int(SESS.get("gen") or 0)
+        sess = session(now, cfg)
+        if sess["tripped"]:
+            return {"action": "skip", "reason": "tripped"}
+        if sess["relogin_state"] == "cooldown":
+            return {"action": "skip", "reason": "cooldown"}
+        if sess["manual_logout"]:
             return {"action": "skip", "reason": "manual_logout"}
-        return {"action": "failed", "reason": reason, "error": err}
-    return {"action": "ok", "reason": reason}
+        st = sess["state"]
+        if st == "ok":
+            return {"action": "skip", "reason": "ok"}
+        last_rl = sess.get("relogin_at")
+        in_min_gap = bool(last_rl is not None and (now - float(last_rl)) < RELOGIN_MIN_GAP_S)
+        if st == "expiring":
+            if in_min_gap:
+                return {"action": "skip", "reason": "min_gap"}
+            reason = "expiring"
+        elif st == "expired":
+            ps = _probe_state()
+            # 令牌自然到期（内存未登出且剩 ≤10m，或 probe_session 记 lost_kind="ttl"）走临期平滑换新，不计入异地互踢 kick_ts；
+            # 但同样严格受 RELOGIN_MIN_GAP_S 最小间隔保护：短寿令牌未满最小间隔即自然到期时直接熔断，杜绝每几分钟连登风暴
+            if sess.get("logged_in") or ps.get("lost_kind") == "ttl":
+                if in_min_gap:
+                    why = f"平台登录令牌有效期过短（距上次登录不足 {RELOGIN_MIN_GAP_S // 60} 分钟即自然到期），已熔断暂停自动续登"
+                    if not _trip_relogin(why, kind="short_token", t=now, expect_gen=gen0):
+                        return {"action": "skip", "reason": "manual_logout"}
+                    return {"action": "tripped", "kind": "short_token", "error": why}
+                reason = "expiring"
+            else:
+                rl = ps.get("relogin") if isinstance(ps.get("relogin"), dict) else {}
+                kick_ts = [int(x) for x in (rl.get("kick_ts") or []) if isinstance(x, (int, float)) and now - float(x) <= RELOGIN_STORM_WIN_S]
+                cool_s = int(sess["cool_min"]) * 60
+                if len(kick_ts) >= RELOGIN_STORM_MAX:
+                    why = f"近 {RELOGIN_STORM_WIN_S // 3600} 小时内多次被异地登录踢下线，已熔断暂停自动续登，请核查共用账号是否在别处使用"
+                    if not _trip_relogin(why, kind="kick_storm", t=now, expect_gen=gen0):
+                        return {"action": "skip", "reason": "manual_logout"}
+                    return {"action": "tripped", "kind": "kick_storm", "error": why}
+                if kick_ts and (now - kick_ts[-1]) < cool_s:
+                    until_cool = round(now + cool_s)
+                    why = f"短时间内再次被异地登录踢下线，暂停自动续登 {sess['cool_min']} 分钟，请核查共用账号是否在别处使用"
+                    aborted_cool = False
+
+                    def upd(d):
+                        nonlocal aborted_cool
+                        with LOCK:
+                            if int(SESS.get("gen") or 0) != gen0 or _is_mem_manual_logout():
+                                aborted_cool = True
+                                return
+                        r = d.setdefault("relogin", {})
+                        r.update(cooldown_until=until_cool, cooldown_why=why, kick_ts=kick_ts)
+                    F.edit_state("session_probe.json", upd)
+                    if aborted_cool:
+                        return {"action": "skip", "reason": "manual_logout"}
+                    log_events([{"kind": "login", "msg": f"平台自动续登进入冷却：{why}"}])
+                    return {"action": "cooldown", "until": until_cool, "error": why}
+                reason = "expired"
+        else:
+            if in_min_gap:
+                return {"action": "skip", "reason": "min_gap"}
+            reason = "init"
+        try:
+            _auto_login(cfg, reason=reason, trigger="auto", password=password, client_factory=client_factory, t=now, _locked=True)
+        except (P.PlatformError, OSError) as x:
+            err = str(x)
+            if "正在自动登录平台" in err:
+                return {"action": "skip", "reason": "busy"}
+            if "正在操作平台" in err:
+                return {"action": "skip", "reason": "op_active"}
+            if "已手动退出" in err or "已放弃写入" in err:
+                return {"action": "skip", "reason": "manual_logout"}
+            if "自动续登已熔断，跳过" in err:
+                return {"action": "skip", "reason": "tripped"}
+            if "自动续登冷却中，跳过" in err:
+                return {"action": "skip", "reason": "cooldown"}
+            if "会话已恢复正常，跳过" in err:
+                return {"action": "skip", "reason": "ok"}
+            return {"action": "failed", "reason": reason, "error": err}
+        return {"action": "ok", "reason": reason}
+    finally:
+        _RELOGIN_LOCK.release()
 
 
 def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None) -> list[str]:
