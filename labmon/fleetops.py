@@ -396,14 +396,24 @@ def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) ->
 
 
 def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
-    """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434）。"""
+    """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434、#901）。"""
     if kind not in ("off", "swap", "move") or not ids:
         return
     hf = C.hosts_file()
-    raw_hosts = [dict(h) for h in (C._read_toml(hf).get("hosts") or []) if isinstance(h, dict)] if hf.exists() else []
+    raw = C._read_toml(hf) if hf.exists() else {}
+    raw_hosts = [dict(h) for h in (raw.get("hosts") or []) if isinstance(h, dict)]
     hosted = [s["id"] for s in cfg.get("servers") or [] if s["id"] in ids and C.member_manage_state(s, raw_hosts).get("hosted")]
-    if hosted:
-        raise P.PlatformError(f"{'、'.join(hosted)} 已登记为常驻主机 [[hosts]]：请先在算力池管理中移出算力池并撤回常驻登记，再{OP_NAMES[kind]}")
+    if not hosted:
+        return
+    try:
+        pm = C.pools(raw)
+    except C.ConfigError:
+        pm = {str(pid): {"hosts": [str(x) for x in (pval.get("hosts") or [])]}
+              for pid, pval in (raw.get("pools") or {}).items() if isinstance(pval, dict)}
+    pooled_ids = {hid for pcfg in pm.values() for hid in pcfg.get("hosts") or ()}
+    if any(sid in pooled_ids for sid in hosted):
+        raise P.PlatformError(f"{'、'.join(hosted)} 已登记为常驻主机 [[hosts]] 且仍在算力池中：请先移出算力池，再在服务器或主机详情中撤回常驻登记，然后{OP_NAMES[kind]}")
+    raise P.PlatformError(f"{'、'.join(hosted)} 已登记为常驻主机 [[hosts]]：请先在当前服务器或主机详情中点击「撤回常驻」撤回常驻登记，再{OP_NAMES[kind]}")
 
 
 def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:

@@ -276,9 +276,178 @@ function myPersonShareStrip(ps) {
 // 池管理严格仅限内网管理员（canPoolManage），公网灰显提示不开放；非池成员普通用户 D.pool 为 null 且隐藏入口。
 const canPoolManage = () => LIVE && !!ME?.admin && ME.entry === "lan" && !!ME.scopes?.includes("admin");
 const POOL_LAN_TIP = "仅内网入口可新建、编辑或删除算力池（不随公网平台操作开放）";
+const DEMOTE_LAN_TIP = "仅内网管理员入口可撤回常驻登记（不随公网平台操作开放）";
 const POOL_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const POOL_RESERVED = new Set(["new", "edit", "options", "save", "remove"]);
 let PM = null, PMSG = null, PM_TMR = 0;
+let DEM_ST = {busy: false, id: null, where: null, msg: null, err: null};
+
+// 源自组内服务器的常驻主机「撤回常驻」状态判定与交互唯一实现（#901：poolDrawer、srvDrawer、hostDrawer 与 offAsk 共用）
+function fleetDemoteState(id, optHost = null) {
+  if (!id) return null;
+  const srv = (D.fleet?.servers || []).find(s => s.id === id) || null;
+  const host = (D.hosts || []).find(e => e.id === id && !isEphemeralHost(e)) || null;
+  const fromFleet = optHost
+    ? !!optHost.from_fleet
+    : !!(srv && srv.manage?.hosted && host && !host.borrow && hostCaps(host).source !== "member");
+  if (!fromFleet) return null;
+  const label = optHost?.label || host?.label || srv?.label || id;
+  let poolId = optHost ? (optHost.pool_id || null) : (host?.pool_id || null);
+  let poolLabel = optHost ? (optHost.pool_label || null) : (host?.pool_label || null);
+  if (!optHost && !poolId) {
+    const fp = (D.pool?.pools || []).find(p => (p.hosts || []).some(ph => ph.id === id));
+    if (fp) { poolId = fp.id; poolLabel = fp.label || fp.id; }
+  }
+  if (poolId && !poolLabel) poolLabel = poolId;
+  const opBusy = !!(fops().op?.active && (fops().op.ids || []).includes(id));
+  if (poolId) {
+    return {id, label, poolId, poolLabel, canDemote: false, why: `仍在算力池「${poolLabel}」中，请先移出算力池后再撤回常驻`, opBusy};
+  }
+  if (opBusy) {
+    return {id, label, poolId: null, poolLabel: null, canDemote: false, why: "正在执行平台操作，请等操作结束后再撤回常驻", opBusy};
+  }
+  if (optHost) {
+    const canDemote = !!optHost.can_demote;
+    return {id, label, poolId: null, poolLabel: null, canDemote, why: canDemote ? "" : (optHost.demote_why || "当前不可撤回常驻"), opBusy};
+  }
+  let why = "";
+  if (!host || host.error || host.stale || !host.status || typeof host.status !== "object") {
+    why = "无法读取主机任务状态（离线或采集失败），暂不可撤回常驻";
+  } else {
+    const running = (host.status.running || []).filter(j => j && typeof j === "object");
+    const waiting = (host.status.waiting || []).filter(w => w && typeof w === "object");
+    if (running.length || waiting.length) {
+      const parts = [];
+      if (running.length) parts.push(`${running.length} 个在跑`);
+      if (waiting.length) parts.push(`${waiting.length} 个排队`);
+      why = `主机上仍有 ${parts.join(" / ")} 任务，暂不可撤回常驻`;
+    } else {
+      for (const x of D.regs || []) {
+        if (!x || String(x.host || "") !== id) continue;
+        if (x.queues == null || x.stale) {
+          why = "无法读取主机登记队列状态，暂不可撤回常驻";
+          break;
+        }
+        const activeQs = x.queues.filter(q => q && typeof q === "object" && !q.empty && !q.sleeping);
+        if (activeQs.length) {
+          why = `主机上仍有 ${activeQs.length} 条未完成登记队列，暂不可撤回常驻`;
+          break;
+        }
+      }
+    }
+  }
+  return {id, label, poolId: null, poolLabel: null, canDemote: !why, why, opBusy};
+}
+function fleetDemotePop(id, {where = "srv", optHost = null, showPoolLink = true, showWhy = false} = {}) {
+  if (!LIVE || !ME?.admin) return "";
+  const st = fleetDemoteState(id, optHost);
+  if (!st) return "";
+  if (where === "pool" && st.poolId) return "";
+  const can = canPoolManage();
+  const busy = DEM_ST.busy || (where === "pool" && !!PM?.busy);
+  if (!can) {
+    const btn = `<button class="btn mini-btn" type="button" disabled ${tip(DEMOTE_LAN_TIP)}>撤回常驻</button>`;
+    const note = showWhy ? `<span class="sm mut">${esc(st.poolId ? `仍在算力池「${st.poolLabel}」中 · ${DEMOTE_LAN_TIP}` : DEMOTE_LAN_TIP)}</span>` : "";
+    return btn + note;
+  }
+  if (st.canDemote) {
+    const popKey = `dem-${where}`, open = popIs(popKey, id);
+    return popConfirm(
+      `<button class="btn mini-btn" type="button" data-dem="ask" data-id="${esc(id)}" data-where="${esc(where)}" aria-haspopup="dialog" aria-expanded="${open}"${busy ? " disabled" : ""}>撤回常驻</button>`,
+      open,
+      !open ? "" : `<div class="rk-say"><b>撤回常驻主机「${esc(st.label)}」（<code>${esc(id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
+        ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
+      `<button class="btn pri dz" type="button" data-dem="go" data-id="${esc(id)}" data-where="${esc(where)}"${busy ? " disabled" : ""}>${busy ? "撤回中…" : "确认撤回"}</button>`,
+      true
+    );
+  }
+  const disBtn = `<button class="btn mini-btn" type="button" disabled ${tip(st.why || "当前不可撤回常驻")}>撤回常驻</button>`;
+  const poolBtn = showPoolLink && st.poolId
+    ? `<button class="btn mini-btn" type="button" data-drw="${esc(DH.pool(st.poolId))}" ${tip(`打开「${st.poolLabel}」编辑抽屉以移出该主机`)}>${icon("pencil")}编辑算力池</button>`
+    : "";
+  const note = showWhy && st.why ? `<span class="sm mut">${esc(st.why)}</span>` : "";
+  return disBtn + poolBtn + note;
+}
+function fleetDemoteHint(id) {
+  if (!LIVE || !ME?.admin) return "";
+  const st = fleetDemoteState(id);
+  if (!st) return "";
+  if (!canPoolManage()) return `<div class="sm mut" style="margin-top:6px">撤回常驻暂不可用：${esc(st.poolId ? `仍在算力池「${st.poolLabel}」中 · ${DEMOTE_LAN_TIP}` : DEMOTE_LAN_TIP)}</div>`;
+  if (!st.canDemote && st.why) return `<div class="sm mut" style="margin-top:6px">撤回常驻暂不可用：${esc(st.why)}</div>`;
+  return "";
+}
+function fleetDemoteBlockHtml(dem, verb = "关机") {
+  if (!dem) return "";
+  return dem.poolId
+    ? `<div class="rn-err">这台已登记为常驻主机 [[hosts]] 且仍在算力池「${esc(dem.poolLabel)}」中：请先${canPoolManage() ? `<a href="${esc(DH.pool(dem.poolId))}" data-drw="${esc(DH.pool(dem.poolId))}">编辑该算力池</a>移出主机` : "在内网算力池管理中移出主机"}，再撤回常驻登记后${esc(verb)}。</div>`
+    : `<div class="rn-err">这台已登记为常驻主机 [[hosts]]：请先在当前抽屉的「调度接入」处点击「撤回常驻」撤回常驻登记，再${esc(verb)}。</div>`;
+}
+function fleetDemoteFeedback(id, where) {
+  if (DEM_ST.id !== id || DEM_ST.where !== where) return "";
+  if (DEM_ST.msg) return `<div class="rn-state">${esc(DEM_ST.msg)}</div>`;
+  if (DEM_ST.err && !popIs(`dem-${where}`, id)) return `<div class="rn-err">${esc(DEM_ST.err)}</div>`;
+  return "";
+}
+async function fleetDemoteAct(act, d = {}) {
+  const id = d.id || "", where = d.where || "srv", popKey = `dem-${where}`;
+  if (!id || !canPoolManage()) return;
+  if (act === "ask") {
+    DEM_ST.err = null;
+    if (where === "pool" && PM) PM.err = null;
+    popToggle(popKey, id);
+    return render(false);
+  }
+  if (act !== "go" || DEM_ST.busy || (where === "pool" && PM?.busy)) return;
+  const pmRef = where === "pool" ? PM : null, pmVisit = pmRef?.visit;
+  DEM_ST = {busy: true, id, where, msg: null, err: null};
+  if (pmRef) { pmRef.busy = true; pmRef.err = null; }
+  if (POP?.k === popKey && POP.id === id) POP.err = null;
+  render(false);
+  try {
+    const r = await postJSON("api/fleet/demote", {id});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    const msg = j.msg || `已撤回 ${id} 的常驻主机登记`;
+    popClose();
+    if (where === "pool") {
+      DEM_ST = {busy: false, id: null, where: null, msg: null, err: null};
+      if (pmRef && PM === pmRef && pmRef.visit === pmVisit) {
+        pmRef.form.hosts.delete(id);
+        pmRef.busy = false;
+        pmRef.note = msg;
+        await poolLoadOpts(pmRef, true);
+        collectNow(false);                             // 复用后端刚唤醒的新配置采集轮次（#554）
+      }
+      return;
+    }
+    DEM_ST = {busy: false, id, where, msg, err: null};
+    const srv = (D.fleet?.servers || []).find(s => s.id === id);
+    if (srv?.manage?.hosted) srv.manage = {...srv.manage, hosted: false, state: "demoted", why: "已撤回常驻登记（刷新中…）"};
+    render(false);
+    await collectNow(false);                           // 复用后端刚唤醒的新配置采集轮次（#554）
+    if (where === "host" && route().drw?.k === "host" && route().drw?.id === id && !(D.hosts || []).some(e => e.id === id)) {
+      if (srvById(id)) {
+        if (DEM_ST.id === id) DEM_ST.where = "srv";
+        const hHash = DH.host(id), sHash = DH.srv(id);
+        DSTACK = DSTACK.filter(x => x !== hHash && x !== sHash);
+        nav(sHash, false, {back: true});
+      } else {
+        closeDrw();
+      }
+    }
+  } catch (e) {
+    const msg = e.message || String(e);
+    DEM_ST = {busy: false, id, where, msg: null, err: msg};
+    if (pmRef && PM === pmRef && pmRef.visit === pmVisit) {
+      pmRef.busy = false;
+      if (POP?.k === popKey && POP.id === id) POP.err = msg;
+      else pmRef.err = msg;
+    } else if (POP?.k === popKey && POP.id === id) {
+      POP.err = msg;
+    }
+    render(false);
+  }
+}
 
 function poolMsg(m) {
   PMSG = m;
@@ -1320,19 +1489,7 @@ function poolDrawer(id) {
   const sortedHosts = [...allHosts].sort((a, b) => poolHostOpt(a).ord - poolHostOpt(b).ord || a.id.localeCompare(b.id));
   const hostRows = sortedHosts.map(h => {
     const s = poolHostOpt(h), lock = !can || st.busy || s.disabled;
-    const demOpen = can && h.from_fleet && !h.pool_id && h.can_demote && popIs("pl-dem", h.id);
-    const demBtn = can && h.from_fleet && !h.pool_id
-      ? (h.can_demote
-        ? popConfirm(
-          `<button class="btn mini-btn" type="button" data-pl="demask" data-v="${esc(h.id)}"${st.busy ? " disabled" : ""}>撤回常驻</button>`,
-          demOpen,
-          !demOpen ? "" : `<div class="rk-say"><b>撤回常驻主机「${esc(h.label || h.id)}」（<code>${esc(h.id)}</code>）</b>：将从 <code>hosts.toml</code> 的 <code>[[hosts]]</code> 移除，恢复按组内服务器管理。</div>
-            ${POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`,
-          `<button class="btn pri dz" type="button" data-pl="demgo" data-v="${esc(h.id)}"${st.busy ? " disabled" : ""}>${st.busy ? "撤回中…" : "确认撤回"}</button>`,
-          true
-        )
-        : `<button class="btn mini-btn" type="button" disabled ${tip(h.demote_why || "当前不可撤回常驻")}>撤回常驻</button>`)
-      : "";
+    const demBtn = can ? fleetDemotePop(h.id, {where: "pool", optHost: h, showPoolLink: false}) : "";
     const gpuSpec = h.gpu_names?.length
       ? gpuModelSummary(h.gpu_names, {singleCount: (h.gpus || h.gpu_names.length) > 1})
       : (h.gpus != null ? `${h.gpus} 卡` : "");
@@ -1557,11 +1714,6 @@ async function poolAct(act, d) {
     popToggle("pl-prom", d.v);
     return render(false);
   }
-  if (act === "demask" && d.v) {
-    st.err = null;
-    popToggle("pl-dem", d.v);
-    return render(false);
-  }
   if (act === "promgo" && d.v) {
     if (!f.promAck) return;
     st.busy = true; st.err = null;
@@ -1583,32 +1735,6 @@ async function poolAct(act, d) {
       if (PM === st && st.visit === visit) {
         st.busy = false;
         if (POP?.k === "pl-prom") POP.err = e.message || String(e);
-        else st.err = e.message || String(e);
-        render(false);
-      }
-    }
-    return;
-  }
-  if (act === "demgo" && d.v) {
-    st.busy = true; st.err = null;
-    if (POP?.k === "pl-dem") POP.err = null;
-    render(false);
-    try {
-      const r = await postJSON("api/fleet/demote", {id: d.v});
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-      if (PM === st && st.visit === visit) {
-        popClose();
-        f.hosts.delete(d.v);
-        st.busy = false;
-        st.note = j.msg || `已撤回 ${d.v} 的常驻主机登记`;
-        await poolLoadOpts(st, true);
-        collectNow(false);                             // 复用后端刚唤醒的新配置采集轮次（#554）
-      }
-    } catch (e) {
-      if (PM === st && st.visit === visit) {
-        st.busy = false;
-        if (POP?.k === "pl-dem") POP.err = e.message || String(e);
         else st.err = e.message || String(e);
         render(false);
       }

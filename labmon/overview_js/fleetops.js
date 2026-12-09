@@ -320,16 +320,18 @@ const riskMore = body => body ? `<details class="rk-more" ${POP?.more ? "open" :
 // 关机的确认（弹窗里，分层见 riskSay）：做什么、会不会中断；在跑别人实验的要勾「已说好」，自用主机 worker 有任务就不让关
 function offAsk(x) {
   const down = x.state === "down", busy = x.mine && x.state === "job";
+  const dem = !x.mine ? fleetDemoteState(x.id) : null;
+  const hostedErr = fleetDemoteBlockHtml(dem, "关机");
   const what = x.mine ? `在平台上停掉 ${esc(x.holder)} 的作业 ${esc(x.job)}，主机清单里这台标成已归还（看板不再连它，也不再拉起 worker）。之后要用可以在这个池点「开新的」。`
     : `在平台上停掉它的作业（作业名、资源池、端口 22→${esc(x.port)} 都对上才停；开始前再探一次）。停了以后从清单删掉这台的登记，开机参数、事件与用量留着；要用就在这个池点「开新的」。`;
   const head = `<b>关机${x.mine ? (myFleetHost(x) ? "（我的自用主机）" : "（自用主机）") : " " + esc(x.holder)}</b>：${x.mine ? "停掉作业，这台标成已归还" : "停掉作业，这台从清单删掉"}。`;
-  return `<div class="rk-say">${head}${busy ? "" : esc(riskSay(x))}</div>`
-    + (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>`
-      : riskNeed(x, "关机", "data-pack", POP.ack))
+  return `<div class="rk-say">${head}${busy || dem ? "" : esc(riskSay(x))}</div>`
+    + (hostedErr || (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>`
+      : riskNeed(x, "关机", "data-pack", POP.ack)))
     + riskMore(`<div>${what}</div>${x.mine ? "" : `<div class="mut">要接着给别人用，点「换人」更好：停旧后立刻开新的，这台不会被别人占走。</div>`}`
       + (down && !x.mine ? `<div class="pop-w">现在连不上：平台上要是已经没有它运行中的作业，就直接从清单删掉这台的登记。</div>` : ""));
 }
-const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${x.mine && x.state === "job" || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
+const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${(!x.mine && !!fleetDemoteState(x.id)) || (x.mine && x.state === "job") || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
 // 换人、换节点、开机向导：选人（换节点同人免选）与规格 → 一句话核对 → 一个按钮。镜像与参数收在「高级」里
 const PGN = {me: "我", team: "工作台"};
 // 开新向导可选 GPU 卡数快捷档位（按所选规格总卡数 specificationAmount 动态约束，#890）
@@ -397,8 +399,9 @@ function wizForm() {
   const picked = move ? !!W.spec : !!W.person;
   const items = (pv.items || []).filter(i => (W.person || i.item !== "作业名") && (!move || W.spec || i.item !== "规格"));
   const bad = items.filter(i => i.ok === false), unk = items.filter(i => i.ok === null);
-  const busyMine = stopping && x.mine && x.state === "job", risky = stopping && FRISKY(x) && !busyMine;   // 自用主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
-  const ready = picked && gpusValid && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !o.op?.active;
+  const busyMine = stopping && x.mine && x.state === "job", hostedDem = stopping && x && !x.mine ? fleetDemoteState(x.id) : null;
+  const risky = stopping && FRISKY(x) && !busyMine && !hostedDem;   // 自用主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
+  const ready = picked && gpusValid && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !hostedDem && !o.op?.active;
   const it = k => items.find(i => i.item === k)?.note || "";
   const base = s => String(s || "—").split("/").pop();     // 镜像只写最后一段
   const who = move ? x.holder : W.person;
@@ -424,9 +427,10 @@ function wizForm() {
       <div class="sm mut">${ppl[who] ? `镜像与启动命令按这人的设置；要换就到 <a href="${esc(DH.person(who))}" data-drw="${esc(DH.person(who))}">${esc(who)} 的设置</a>里改。` : "新的人按新的人默认的镜像与启动命令开；要换先在「人员」里加上这人。"}</div></div>` : "";
   const go = move ? (W.spec ? `停 ${x.holder}（${x.id}），换到 ${specName(W.pool, W.spec)}` : `停 ${x.holder}，换节点`)
     : swap ? `停 ${x.holder}，换给 ${W.person || "？"}` : (needCards > 1 ? `给 ${W.person || "？"} 开 ${needCards} 卡机` : `给 ${W.person || "？"} 开机`);
-  const why = move && !W.spec ? "先选一个目标规格" : !move && !W.person ? "先点一个人" : gpusBadMsg ? gpusBadMsg : busyMine ? "" : bad.length ? `${bad.map(i => i.item).join("、")}不对，改好才能开始` : risky && !W.ack ? "先勾“已说好”" : "";
+  const why = move && !W.spec ? "先选一个目标规格" : !move && !W.person ? "先点一个人" : gpusBadMsg ? gpusBadMsg : busyMine || hostedDem ? "" : bad.length ? `${bad.map(i => i.item).join("、")}不对，改好才能开始` : risky && !W.ack ? "先勾“已说好”" : "";
   return `<div class="wz-q">${q}</div>${ppHtml}${spHtml}${gpuHtml}${chk}
     ${picked && pv.after ? `<div class="rn-state">${esc(pv.after)}</div>` : ""}
+    ${hostedDem ? fleetDemoteBlockHtml(hostedDem, move ? "换节点" : "换人") : ""}
     ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>` : ""}
     ${risky ? riskNeed(x, move ? "换节点" : "换人", "data-wack", W.ack) : ""}
     ${picked ? `<button class="lnk sm wz-tg" data-fop="wizadv">${W.adv ? "收起镜像与参数" : "镜像与参数"}</button>${adv}` : ""}

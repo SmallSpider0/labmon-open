@@ -3570,6 +3570,76 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("MYSTERY", FO.op()["error"])
         self.assertEqual(self.paths(n4), [])
 
+    def test_check_hosted_fleet_message_distinguishes_pool(self):
+        """#901：_check_hosted_fleet 区分“仍在算力池中”与“已不在任何算力池中”的拦截文案。"""
+        from unittest import mock
+        from labmon import config as CF
+
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text("""
+[[hosts]]
+id = "fsrv1"
+label = "fsrv1"
+ssh = "root@10.0.0.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[pools.shared]
+label = "共有池"
+hosts = ["fsrv1"]
+members = ["*"]
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+            with mock.patch.object(CF, "hosts_file", return_value=hf):
+                fcfg = F.conf(hf)
+                # 1) 仍在算力池中：提示先移出算力池，再在服务器或主机详情中撤回常驻登记
+                for kind, kw in (("off", {}), ("swap", {"person": "BB"}), ("move", {"spec": "s1"})):
+                    with self.assertRaises(P.PlatformError) as cm_in:
+                        FO._check_start(kind, fcfg, ["fsrv1"], dict(kw))
+                    msg_in = str(cm_in.exception)
+                    self.assertIn("仍在算力池中", msg_in)
+                    self.assertIn("移出算力池", msg_in)
+                    self.assertIn("撤回常驻登记", msg_in)
+                # 2) 已删除全部算力池（不在任何算力池中）：直接指出在当前服务器或主机详情中点击「撤回常驻」
+                hf.write_text("""
+[[hosts]]
+id = "fsrv1"
+label = "fsrv1"
+ssh = "root@10.0.0.91"
+port = 15091
+worker = "auto"
+worker_home = "/data/lab/labmon"
+share = "pool"
+
+[fleet]
+interval = 600
+[[fleet.servers]]
+id = "fsrv1"
+holder = "AA"
+ssh = "root@10.0.0.91"
+port = 15091
+pool = "pub"
+""", encoding="utf-8")
+                fcfg2 = F.conf(hf)
+                for kind, kw in (("off", {}), ("swap", {"person": "BB"}), ("move", {"spec": "s1"})):
+                    with self.assertRaises(P.PlatformError) as cm_out:
+                        FO._check_start(kind, fcfg2, ["fsrv1"], dict(kw))
+                    msg_out = str(cm_out.exception)
+                    self.assertIn("当前服务器或主机详情中点击「撤回常驻」", msg_out)
+                    self.assertIn("撤回常驻登记", msg_out)
+                    self.assertNotIn("算力池管理中移出算力池", msg_out)
+
 
 if __name__ == "__main__":
     unittest.main()
