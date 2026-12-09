@@ -698,8 +698,8 @@ const dur = s => s == null || isNaN(s) ? "—" : s < 60 ? `${Math.max(0, Math.ro
 // 给对方留的量（borrow.reserve_for：按对方近 7 天轻用时的用量推荐；借用中被挤到会调高）
 // hold 为假：借来时对方空着，不预先留，对方回来用时才按它判断超出；away：对方说好不用到几点，那以前不留（与 borrow.keep_text 同一句话）
 // short：借用抽屉里一行的短式（行名已写“给对方留”或“说好不用”）
-// 严格有限数字解析（唯一实现，#889 PR3）：拦截 JS Number(null)===0 / Number("")===0 / Number(false)===0 陷阱
-const finiteNum = v => (v != null && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
+// 严格有限数字解析（唯一实现，#889 PR3 / #920）：仅认 number 与非空白 string，拦截 null / "" / boolean / 数组对象穿透陷阱
+const finiteNum = v => ((typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v))) ? Number(v) : null;
 const keepText = (k, short, ngpus = 1) => {
   const multi = Number.isInteger(ngpus) && ngpus > 1;
   const vPer = finiteNum(k.vram);
@@ -2392,25 +2392,27 @@ function vramDistHtml(jobOrUse, hostGpus = null, {compact = false} = {}) {
 }
 
 // 推演 ETA 瓶颈归因唯一文案映射（#920，与 worker/pure.py ETA_REASON_KEYS 同口径；仅消费结构化枚举与数字，不含人称代词）
-const _ETA_CAP_TEXT = {
+const _ETA_CAP_TEXT = Object.assign(Object.create(null), {
   ram: "内存记账空间偏紧，限制并发数",
   cpu: "CPU 核数记账偏紧，限制并发数",
   vram: "单卡显存容量偏紧，限制并发数",
   card_cap: "GPU 利用率已吃满，暂不加行",
   tag: "受同 tag 并发上限约束",
-};
-const _ETA_CAP_SHORT = {ram: "内存受限", cpu: "CPU 受限", vram: "显存受限", card_cap: "卡已吃满", tag: "tag 限额"};
+});
+const _ETA_CAP_SHORT = Object.assign(Object.create(null), {ram: "内存受限", cpu: "CPU 受限", vram: "显存受限", card_cap: "卡已吃满", tag: "tag 限额"});
 function etaReasonText(r) {
   if (!r || typeof r !== "object") return "";
-  const n = Number.isFinite(Number(r.n)) && Number(r.n) > 0 ? Math.round(Number(r.n)) : 0;
+  const nRaw = finiteNum(r.n);
+  const n = nRaw != null && nRaw > 0 ? Math.round(nRaw) : 0;
   if (r.k === "ext_busy") return n ? `外部进程/预留占用 ${n} 张卡，可用算力减少` : "存在外部占卡，可用算力减少";
   if (r.k === "unknown_run") return n ? `有 ${n} 个未知时长在跑任务，推演按统计寿命估时释放` : "有未知时长在跑任务，推演按统计寿命估时释放";
   if (r.k === "borrow_cut") {
-    const at = Number.isFinite(Number(r.at)) && Number(r.at) > 0 ? `将于 ${ts(Number(r.at))} ` : "";
+    const atRaw = finiteNum(r.at);
+    const at = atRaw != null && atRaw > 0 && Number.isFinite(new Date(atRaw * 1000).getTime()) ? `将于 ${ts(atRaw)} ` : "";
     return n ? `有 ${n} 台临期/借用主机${at}退场，后半程算力减少` : `临期/借用主机${at}退场，后半程算力减少`;
   }
   if (r.k === "fair_share") return "多人共享算力池，公平份额分流影响排期";
-  if (r.k === "static_cap") return _ETA_CAP_TEXT[r.sub] || "主机资源容量限制并发";
+  if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_TEXT[r.sub]) || "主机资源容量限制并发";
   return "";
 }
 function etaReasonShort(r) {
@@ -2419,6 +2421,6 @@ function etaReasonShort(r) {
   if (r.k === "unknown_run") return "未知时长占位";
   if (r.k === "borrow_cut") return "临期主机退场";
   if (r.k === "fair_share") return "公平份额分流";
-  if (r.k === "static_cap") return _ETA_CAP_SHORT[r.sub] || "资源封顶";
+  if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_SHORT[r.sub]) || "资源封顶";
   return "";
 }

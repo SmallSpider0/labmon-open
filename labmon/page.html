@@ -765,8 +765,10 @@ function kpis() {
   if (paused.length) sub += ` · <span style="color:var(--warn)">${paused.length} 条车道暂停，未计入</span>`;
   else if (holding) sub += " · 含暂停";
   const holdNote = holding ? "含暂停任务，" + (holdGuess(D.jobs) ? "没写 after= 的时长按估时猜" : "按它等的任务预计结束算") : "";
-  const projReasons = (Array.isArray(D.eta_reasons) && D.eta_reasons.length ? D.eta_reasons : (busy[0]?.eta_reasons || []))
-    .map(r => ({r, text: etaReasonText(r)})).filter(x => x.text);
+  const rawProjReasons = prepping || (!end && !busy.length) ? []
+    : (Array.isArray(D.eta_reasons) && D.eta_reasons.length ? D.eta_reasons
+      : (Array.isArray(busy[0]?.eta_reasons) ? busy[0].eta_reasons : []));
+  const projReasons = rawProjReasons.map(r => ({r, text: etaReasonText(r)})).filter(x => x.text);
   const doneNotes = [
     end ? `预计全部完成：${ts(end)}（剩余约 ${dur(end - NOW)}）` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? noWorkTip(D.no_work_since) : "当前没有未完成的任务",
     mileNote,
@@ -787,7 +789,7 @@ function kpis() {
   }
   if (busy.length) {
     doneSections.push(kpiSecHtml("各车道预计完成", busy.map(l => {
-      const topWhy = Array.isArray(l.eta_reasons) && l.eta_reasons.length ? etaReasonShort(l.eta_reasons[0]) : "";
+      const topWhy = Array.isArray(l.eta_reasons) ? (l.eta_reasons.map(etaReasonShort).find(Boolean) || "") : "";
       const tags = [
         l.started === false ? "未启动，按现在开跑估" : "",
         l.has_hold ? "含暂停" : "",
@@ -1919,7 +1921,7 @@ function laneLab(l, gs, y, h, c, pk) {
   const js = rowJobs(l, l.away || l.host);
   pk ||= parPack(l, js);
   const runHosts = l.shared && !l.away && !isSharedWait(l) ? sharedRunHosts(l) : [];
-  const laneWhy = Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join("；") : "";
+  const laneWhy = !l.done_lane && Array.isArray(l.eta_reasons) && l.eta_reasons.length ? l.eta_reasons.map(etaReasonText).filter(Boolean).join("；") : "";
   const lt = l.eph_spec ? `${hostOf(l.host).label || l.host}：已关闭的临时实例按规格归在这一行，悬停任务条看是哪台实例\n实例：${[...new Set(l.inst.values())].join("、")}\n完成 ${l.done}/${l.total}${l.failed ? " · 失败 " + l.failed : ""}`
     : l.shared && l.away ? (() => {
         const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;

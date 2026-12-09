@@ -2055,20 +2055,66 @@ module.exports = function register(ctx) {
     has(mod, "临期主机退场", "弹窗应展示临期退场短标签");
     has(mod, "内存受限", "弹窗应展示资源受限短标签");
     run(P, "closeKpi()");
-    // 恶意非白名单或注入值必须被安全忽略/转义，不触发 XSS 且不漏 undefined/NaN
+    // 恶意非白名单、原型链键、布尔/数组穿透、越界时间戳与未知首项必须安全处理，不触发 XSS、不崩溃且不漏 undefined/NaN
     const X = clone(PJ);
     X.eta_reasons = [
       {k: "ext_busy", n: 2},
       {k: "fair_share", n: "NaN"},
       {k: "static_cap", sub: BAD, n: 1},
+      {k: "static_cap", sub: "toString", n: 1},
+      {k: "static_cap", sub: "constructor", n: 1},
+      {k: "ext_busy", n: true},
+      {k: "borrow_cut", n: true, at: true},
+      {k: "borrow_cut", n: 1, at: 1e15},
       {k: BAD, n: 1, text: BAD},
     ];
-    X.lanes[0].eta_reasons = X.eta_reasons;
+    // 车道首项为未知枚举，次项为合法 ext_busy：「各车道预计完成」副标题应跳过未知首项显示「外部占卡」
+    X.lanes[0].eta_reasons = [{k: "future_unknown", n: 1}, {k: "ext_busy", n: 2}];
     const Q = pjCtx(X, EVN), hq = app(Q);
     clean(hq, "恶意归因快照");
     ok(!leak(hq), "恶意 eta_reasons 字段不得发生 XSS 泄露");
+    ok(!hq.includes("native code") && !hq.includes("function toString"), "原型链键不得污染渲染");
     has(tips(hq), "外部进程/预留占用 2 张卡");
     has(tips(hq), "公平份额分流");
     has(tips(hq), "主机资源容量限制并发");
+    ok(!tips(hq).includes("占用 1 张卡") && !tips(hq).includes("12-31"), "布尔 n/at 不得穿透为 1 或 12-31");
+    run(Q, 'openKpi("done")');
+    const modQ = el(Q, "kpi-modal-bd").innerHTML;
+    clean(modQ, "恶意归因弹窗");
+    has(modQ, "外部占卡", "车道首项为未知枚举时副标题应跳过并取后续合法归因");
+    run(Q, "closeKpi()");
+    // D.eta_reasons 缺失且 busy[0].eta_reasons 为非数组真值：整页 render 不崩溃
+    const NonArr = clone(PJ);
+    delete NonArr.eta_reasons;
+    NonArr.lanes[0].eta_reasons = {k: "ext_busy", n: 1};
+    const NA = pjCtx(NonArr, EVN), hna = app(NA);
+    clean(hna, "非数组 busy[0].eta_reasons 不崩溃");
+    // prepping 态（临时主机准备中，lane.prep=true 且 all_done_ts=null）即使 lane 残留归因也不在「全部完成」KPI 悬停与弹窗展示主要影响因素
+    const Prep = clone(PJ);
+    delete Prep.eta_reasons;
+    Prep.all_done_ts = null;
+    Prep.lanes[0].prep = true;
+    Prep.lanes[0].eta_reasons = [{k: "ext_busy", n: 2}];
+    const PR = pjCtx(Prep, EVN), hpr = app(PR);
+    clean(hpr, "prepping 态屏蔽归因");
+    const doneTipPrep = run(PR, `KPI_MAP.done.body`);
+    ok(!doneTipPrep.includes("主要影响因素"), "prepping 态全部完成明细不应展示主要影响因素");
+    const doneCardMatch = hpr.match(/data-kpi="done"[^>]*data-tip="([^"]*)"/);
+    ok(doneCardMatch && !doneCardMatch[1].includes("主要影响因素"), "prepping 态全部完成 KPI 悬停不应展示主要影响因素");
+    run(PR, 'openKpi("done")');
+    ok(!el(PR, "kpi-modal-bd").innerHTML.includes("主要影响因素"), "prepping 态弹窗不应展示主要影响因素");
+    run(PR, "closeKpi()");
+    // 无未完成任务态（!end && !busy.length）即使残留 D.eta_reasons 也不在「全部完成」KPI 展示主要影响因素
+    const Idle = clone(PJ);
+    Idle.all_done_ts = null;
+    Idle.lanes.forEach(l => { l.unfinished = 0; l.eta_ts = null; });
+    Idle.eta_reasons = [{k: "ext_busy", n: 2}];
+    const ID = pjCtx(Idle, EVN), hid = app(ID);
+    clean(hid, "无未完成态屏蔽归因");
+    const idleCardMatch = hid.match(/data-kpi="done"[^>]*data-tip="([^"]*)"/);
+    ok(idleCardMatch && !idleCardMatch[1].includes("主要影响因素"), "无未完成态全部完成 KPI 悬停不应展示主要影响因素");
+    run(ID, 'openKpi("done")');
+    ok(!el(ID, "kpi-modal-bd").innerHTML.includes("主要影响因素"), "无未完成态弹窗不应展示主要影响因素");
+    run(ID, "closeKpi()");
   });
 };

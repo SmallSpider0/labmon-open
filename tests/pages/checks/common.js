@@ -1133,4 +1133,25 @@ module.exports = function register(ctx) {
     ok(ghRawSum.length === 1 && ghRawSum[0].all_cards === true && ghRawSum[0].label === "为独占整机成组任务排空留卡",
       "hostHoldSummary 兜底 gholds excl=host 应归为 all_cards=true：" + JSON.stringify(ghRawSum));
   });
+  t("common", "推演归因唯一实现与输入边界（#920）：etaReasonText/etaReasonShort/finiteNum 仅定义一次，拦截原型链污染、布尔/数组穿透与越界时间戳 NaN", () => {
+    once("finiteNum");
+    once("etaReasonText");
+    once("etaReasonShort");
+    for (const bad of [null, undefined, "", "   ", true, false, [1], [2], {}, NaN, Infinity]) {
+      ok(run(P, `finiteNum(${JSON.stringify(bad)})`) === null, `finiteNum 应拒绝 ${JSON.stringify(bad)}`);
+    }
+    ok(run(P, `finiteNum(3.5) === 3.5 && finiteNum("42") === 42`), "finiteNum 应接受有限数字与数字字符串");
+    for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+      const txt = run(P, `etaReasonText({k: "static_cap", sub: ${JSON.stringify(protoKey)}, n: 1})`);
+      const sh = run(P, `etaReasonShort({k: "static_cap", sub: ${JSON.stringify(protoKey)}, n: 1})`);
+      ok(txt === "主机资源容量限制并发" && sh === "资源封顶", `原型链键 ${protoKey} 发生污染：${txt} / ${sh}`);
+    }
+    const boolExt = run(P, `etaReasonText({k: "ext_busy", n: true})`);
+    const arrExt = run(P, `etaReasonText({k: "ext_busy", n: [2]})`);
+    const boolCut = run(P, `etaReasonText({k: "borrow_cut", n: true, at: true})`);
+    const bigCut = run(P, `etaReasonText({k: "borrow_cut", n: 1, at: 1e15})`);
+    ok(boolExt === "存在外部占卡，可用算力减少" && arrExt === "存在外部占卡，可用算力减少", `布尔/数组 n 不得穿透：${boolExt} / ${arrExt}`);
+    ok(boolCut === "临期/借用主机退场，后半程算力减少", `布尔 n/at 不得穿透：${boolCut}`);
+    ok(bigCut === "有 1 台临期/借用主机退场，后半程算力减少" && !bigCut.includes("NaN"), `越界 at 不得吐出 NaN：${bigCut}`);
+  });
 };
