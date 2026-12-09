@@ -433,13 +433,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             if target is None:
                 self.wlog("忽略未命中的终止请求：%s/%s（PID %s，任务已结束或实例不匹配）" % (req.get("project"), req.get("name"), req.get("pid")))
                 continue
-            if target.get("killing") or target.get("stopping"):
+            if target.get("killing"):
+                continue
+            is_grace = req.get("mode") == "grace_stop"
+            if is_grace and target.get("stopping"):
                 continue
             if not self.alive_job(target):
                 self.wlog("忽略终止请求：%s（PID %d）进程已不在，等待本轮收尾" % (target["name"], target["pid"]))
                 continue
             actor = str(req.get("by") or "user")
-            if req.get("mode") == "grace_stop":
+            if is_grace:
                 # 续租前优雅停兜底（#908）：二次核对队列声明的停法，仅允许 --stop term 或 --stop file:<path>，绝不打断 boundary
                 stop_mode = str(target.get("stop") or "boundary").strip()
                 if stop_mode != "term" and not stop_mode.startswith("file:"):

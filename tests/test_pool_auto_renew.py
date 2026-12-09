@@ -794,6 +794,97 @@ borrow_by = "ME"
         self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=float("nan")))
         self.assertFalse(FC.host_can_hold(st_bad, "shared_pool", "p1", now=now, dur_min=True))
 
+    def test_manual_kill_overrides_file_stopping_and_partial_grace_stop_retries_only_failed(self):
+        """终审 P2 双回归：
+        1) --stop file:<path> 任务已置 stopping=True 等待文件停机时，重复 grace_stop 幂等跳过，但普通人工 queue kill 仍正常进入 begin_kill()；
+        2) 同机双可中断任务一成一败（瞬时异常）后，下一轮仅向失败任务补发，绝不对已成功任务重复发、也不打断 boundary。"""
+        # 1) worker load_kills：file: 置 stopping=True 后，重复 grace_stop 去重，但普通人工 kill 必走 begin_kill()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            (root / "state").mkdir(parents=True)
+            home = Path(td) / "home"
+            local = Path(td) / "local"
+            with mock.patch.object(WC, "HOME", str(home)), mock.patch.object(WC, "LOCAL", str(local)):
+                w = WK.Worker("h1")
+                os.makedirs(os.path.dirname(w.p.kills), exist_ok=True)
+                now = time.time()
+                q = {"root": str(root), "jobs": "jobs/q.txt", "state": str(root / "state"), "logs": str(root / "logs")}
+                w.running = {
+                    "k_file": {"name": "j_file", "project": "p1", "pid": 4242, "t0": now - 10,
+                               "stop": "file:.stop_flag", "q": q, "kind": "queue"},
+                }
+                base_req = {
+                    "id": "r1", "project": "p1", "name": "j_file", "pid": 4242, "t0": now - 10,
+                    "root": str(root), "queue": "jobs/q.txt", "requeue": True, "by": "auto_renew", "t": now,
+                }
+                # 首次 grace_stop：写停文件、置 stopping=True，未设 killing
+                Path(w.p.kills).write_text(json.dumps([{**base_req, "mode": "grace_stop"}]), encoding="utf-8")
+                with mock.patch.object(w, "alive_job", return_value=True):
+                    self.assertTrue(w.load_kills(now=now))
+                self.assertTrue(w.running["k_file"].get("stopping"))
+                self.assertFalse(w.running["k_file"].get("killing"))
+
+                # 重复 grace_stop：幂等跳过
+                Path(w.p.kills).write_text(json.dumps([{**base_req, "id": "r2", "mode": "grace_stop"}]), encoding="utf-8")
+                with mock.patch.object(w, "alive_job", return_value=True):
+                    self.assertFalse(w.load_kills(now=now + 5))
+
+                # 普通人工 kill（无 mode="grace_stop"）：必须不被 stopping 拦截，正常进入 begin_kill() 发 SIGTERM
+                sigs = []
+                Path(w.p.kills).write_text(
+                    json.dumps([{**base_req, "id": "r3", "requeue": False, "by": "alice"}]),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(w, "alive_job", return_value=True), \
+                     mock.patch.object(w, "send_signal", side_effect=lambda j, sig: sigs.append((j["name"], sig))):
+                    self.assertTrue(w.load_kills(now=now + 10))
+                self.assertEqual(len(sigs), 1)
+                self.assertEqual(sigs[0][0], "j_file")
+                self.assertTrue(w.running["k_file"].get("killing"))
+
+        # 2) auto_renew_tick S4-b：同机两可中断任务一成一败后，下轮仅补发失败任务，不重发已成功任务
+        now2 = 1_800_000_000.0
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
+        cfg = F.conf()
+        self._login(now2)
+        end = now2 + 38 * 60
+        j_ok = {**running_job("exp_ok", "p1", pid=5001), "stop": "term", "t0": now2 - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+        j_retry = {**running_job("exp_retry", "p1", pid=5002), "stop": "file:.stop", "t0": now2 - 600, "root": "/data/lab/p1", "queue": "jobs/q.txt"}
+        j_bnd = {**running_job("exp_bnd", "p2", pid=5003), "stop": "boundary", "t0": now2 - 600, "root": "/data/lab/p2", "queue": "jobs/q.txt"}
+        h_m1 = self._mk_host("m1", end=end, now=now2, running=[j_ok, j_retry, j_bnd])
+        attempts = []
+        round_no = {"n": 1}
+
+        def partial_stop(hid, job, **kw):
+            attempts.append((round_no["n"], job["name"]))
+            if round_no["n"] == 1 and job["name"] == "exp_retry":
+                raise RuntimeError("ssh transient error")
+            return {"ok": True}
+
+        msgs1 = FO.auto_renew_tick(cfg, hosts=[h_m1], t=now2, ovr_fn=lambda *a, **kw: 0, grace_stop_fn=partial_stop)
+        self.assertEqual(attempts, [(1, "exp_ok"), (1, "exp_retry")])
+        gs1 = FO.auto_renew_state()["grace_stop"]["m1"]
+        self.assertEqual(gs1["jobs"], ["exp_ok"])
+        self.assertEqual(len(gs1["sent_keys"]), 1)
+        self.assertTrue(any("exp_ok" in m and "exp_retry" not in m for m in msgs1))
+
+        # 第 2 轮：只向 exp_retry 补发，绝不对 exp_ok 重复发、也不打断 exp_bnd
+        round_no["n"] = 2
+        attempts.clear()
+        msgs2 = FO.auto_renew_tick(cfg, hosts=[h_m1], t=now2 + 30, ovr_fn=lambda *a, **kw: 0, grace_stop_fn=partial_stop)
+        self.assertEqual(attempts, [(2, "exp_retry")])
+        gs2 = FO.auto_renew_state()["grace_stop"]["m1"]
+        self.assertEqual(gs2["jobs"], ["exp_ok", "exp_retry"])
+        self.assertEqual(len(gs2["sent_keys"]), 2)
+        self.assertTrue(any("exp_retry" in m and "补发" in m for m in msgs2))
+
+        # 第 3 轮：全部可中断任务均已发送，零调用、零通知
+        round_no["n"] = 3
+        attempts.clear()
+        msgs3 = FO.auto_renew_tick(cfg, hosts=[h_m1], t=now2 + 60, ovr_fn=lambda *a, **kw: 0, grace_stop_fn=partial_stop)
+        self.assertEqual(attempts, [])
+        self.assertEqual(msgs3, [])
+
 
 if __name__ == "__main__":
     unittest.main()

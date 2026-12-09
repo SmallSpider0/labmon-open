@@ -29,6 +29,7 @@ boot.json 里它的开机参数留着（池的模板作业、新的人默认）�
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -2726,62 +2727,103 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                 log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
                 _alert_holder_and_admin(s, msg, holder_msg)
 
-        # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，仅对已声明 --stop term / --stop file:<path> 的在跑任务发一次优雅停
+        # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，仅对已声明 --stop term / --stop file:<path> 的在跑任务按任务幂等发优雅停
         if is_scm and grace_s > force_s and left <= grace_s and not is_idle:
             e_host = hosts_by_id.get(hid)
-            gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
-            if F.worker_fresh(e_host) and not _same_period((gs_prev or {}).get("lease_end"), end):
+            if F.worker_fresh(e_host):
                 st_obj = (e_host or {}).get("status") or {}
                 run_jobs = [j for j in (st_obj.get("running") or []) if isinstance(j, dict) and not j.get("hold")]
-                if run_jobs:
-                    # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
-                    cur_ovrs = st_obj.get("overrides") or []
-                    if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
-                        ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
-                        if not ok_dr:
-                            log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
-                            continue
-                    from . import queuectl as QCTL
-                    stop_fn = grace_stop_fn or QCTL.graceful_stop_job
-                    hc = hosts_cfg.get(hid) or {}
-                    caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), list) else None
-                    sent_names, skip_bnd, skip_other = [], [], []
-                    interruptible_n, transient_n = 0, 0
+                gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
+                same_gs = isinstance(gs_prev, dict) and _same_period(gs_prev.get("lease_end"), end)
+                # 兼容历史无 sent_keys 字段的同租期记录：避免升级瞬间对旧记录整机重发
+                legacy_done = same_gs and "sent_keys" not in gs_prev
+                if run_jobs and not legacy_done:
+                    prev_keys = set(gs_prev.get("sent_keys") or ()) if same_gs else set()
+                    prev_jobs = list(gs_prev.get("jobs") or ()) if same_gs else []
+                    prev_skipped = list(gs_prev.get("skipped") or ()) if same_gs else []
+                    pending_jobs: list[tuple[str, dict]] = []
+                    skip_bnd: list[str] = []
                     for j in run_jobs:
                         smode = str(j.get("stop") or "boundary").strip()
                         jname = str(j.get("name") or "?")
                         if smode != "term" and not smode.startswith("file:"):
                             skip_bnd.append(jname)
                             continue
-                        interruptible_n += 1
-                        try:
-                            res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
-                            if isinstance(res, dict) and res.get("ok"):
-                                sent_names.append(jname)
-                            else:
-                                sk_code = (res or {}).get("skipped")
-                                if sk_code not in ("boundary", "old_worker", "no_pid", "invalid_job", "no_home"):
-                                    transient_n += 1
-                                skip_other.append(f"{jname}（{(res or {}).get('reason', '未发送')}）")
-                        except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志不崩整轮
-                            transient_n += 1
-                            log(f"续租优雅停 {hid}:{jname} 失败：{x}")
-                            skip_other.append(f"{jname}（{x}）")
-                    # 若有可中断任务但全因瞬时远程失败未发出，不写死本期幂等键以允许后续轮次重试
-                    if sent_names or interruptible_n == 0 or transient_n == 0:
-                        rec_gs = {"lease_end": round(end), "t": round(now), "jobs": sent_names, "skipped": skip_bnd}
+                        t0_raw = j.get("t0")
+                        t0_s = (
+                            str(round(float(t0_raw)))
+                            if isinstance(t0_raw, (int, float)) and not isinstance(t0_raw, bool) and math.isfinite(float(t0_raw))
+                            else ""
+                        )
+                        jkey = f"{j.get('project') or ''}/{jname}:{j.get('pid')}:{t0_s}"
+                        if jkey in prev_keys:
+                            continue
+                        pending_jobs.append((jkey, j))
+                    if pending_jobs:
+                        # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
+                        cur_ovrs = st_obj.get("overrides") or []
+                        if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
+                            ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
+                            if not ok_dr:
+                                log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
+                                continue
+                        from . import queuectl as QCTL
+                        stop_fn = grace_stop_fn or QCTL.graceful_stop_job
+                        hc = hosts_cfg.get(hid) or {}
+                        caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), list) else None
+                        new_sent_names: list[str] = []
+                        new_sent_keys: set[str] = set()
+                        perm_skip_keys: set[str] = set()
+                        skip_other: list[str] = []
+                        for jkey, j in pending_jobs:
+                            jname = str(j.get("name") or "?")
+                            try:
+                                res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
+                                if isinstance(res, dict) and res.get("ok"):
+                                    new_sent_names.append(jname)
+                                    new_sent_keys.add(jkey)
+                                else:
+                                    sk_code = (res or {}).get("skipped")
+                                    if sk_code in ("boundary", "old_worker", "no_pid", "invalid_job", "no_home"):
+                                        perm_skip_keys.add(jkey)
+                                    skip_other.append(f"{jname}（{(res or {}).get('reason', '未发送')}）")
+                            except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志，不写死 sent_keys 以便下轮补发
+                                log(f"续租优雅停 {hid}:{jname} 失败：{x}")
+                                skip_other.append(f"{jname}（{x}）")
+                        # 仅落盘已成功发送与不可恢复跳过的任务键；瞬时失败的任务留待后续轮次补发
+                        if new_sent_keys or perm_skip_keys:
+                            merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
+                            merged_keys = sorted(prev_keys | new_sent_keys | perm_skip_keys)
+                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                            rec_gs = {
+                                "lease_end": round(end), "t": round(now),
+                                "jobs": merged_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                            }
+                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
+                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+                            ))
+                            ar["grace_stop"][sid] = rec_gs
+                            if hid != sid:
+                                ar["grace_stop"][hid] = rec_gs
+                        if new_sent_names:
+                            bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd and not prev_jobs else ""
+                            act_lbl = "补发优雅停" if prev_jobs else "发优雅停"
+                            gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(new_sent_names)} {act_lbl}（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
+                            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
+                            out.append(gmsg)
+                        elif skip_other:
+                            log(f"续租优雅停 {hid} 未能发送：{'；'.join(skip_other)}")
+                    elif not same_gs:
+                        # 首次扫描且全为 boundary 不可中断任务：落盘空 jobs 记录（renew.py 依赖 jobs 非空不误展 grace_stop）
+                        rec_gs = {"lease_end": round(end), "t": round(now), "jobs": [], "sent_keys": [], "skipped": skip_bnd}
                         F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
                             d.setdefault("grace_stop", {}).__setitem__(sid, r),
                             d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
                         ))
                         ar["grace_stop"][sid] = rec_gs
-                    if sent_names:
-                        bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd else ""
-                        gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(sent_names)} 发优雅停（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
-                        log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
-                        out.append(gmsg)
-                    elif skip_other:
-                        log(f"续租优雅停 {hid} 未能发送：{'；'.join(skip_other)}")
+                        if hid != sid:
+                            ar["grace_stop"][hid] = rec_gs
 
         # S1/S2/S3：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
         if win_s > 0 and left <= win_s and is_idle:
