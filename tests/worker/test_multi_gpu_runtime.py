@@ -336,6 +336,30 @@ class MultiGpuRuntimeCoreTest(UnitBase):
         with mock.patch.object(self.m, "oom_kills", lambda: 3), mock.patch.object(self.m, "cg", lambda *a: None):
             self.assertIsNone(self.m.oom_of(j, "1"))
 
+        # PR #900 R3 P2 + #126：同容器 oom_kill 递增但本任务仅为普通异常（含 torchrun ChildFailedError、DeepSpeed sigkill_handler、行首普通 Killed 文本）→ 绝不可误判 ram
+        for benign in (
+            "Traceback (most recent call last):\nValueError: bad config\n"
+            "torch.distributed.elastic.multiprocessing.errors.ChildFailedError:\nrank 0 failed (exitcode: 1)\n",
+            "[ERROR] [launch.py:321:sigkill_handler] ['/usr/bin/python', '-u', 'train.py'] exits with return code = 1\n",
+            "Killed 2 stale worker processes before cleanup\nValueError: bad config\n",
+            "INFO: killed stale temp worker before exit\nRuntimeError: bad input shape\n",
+        ):
+            lg.write_text("===== 2026-12-08 12:01:30 labmon 开始（GPU 0,1）=====\n" + benign, encoding="utf-8")
+            with mock.patch.object(self.m, "oom_kills", lambda: 3), mock.patch.object(self.m, "cg", lambda *a: None):
+                self.assertIsNone(self.m.oom_of(j, "1"), f"无明确强杀证据绝不可误判 RAM OOM：{benign}")
+
+        # 正例补充：ChildFailedError 同时明确带 Signal 9 / exit code 137（含无冒号格式）/ 独立行 Killed / bash : <pid> Killed → 正确归因 ram
+        for sig_log in (
+            "ChildFailedError: rank 2 terminated by Signal 9\n",
+            "rank 1 failed with exit code: 137\n",
+            "Worker rank 1 exited with exit code 137\n",
+            "Killed\n",
+            "run.sh: line 12: 54321 Killed   python train.py\n",
+        ):
+            lg.write_text("===== 2026-12-08 12:01:45 labmon 开始（GPU 0,1）=====\n" + sig_log, encoding="utf-8")
+            with mock.patch.object(self.m, "oom_kills", lambda: 3), mock.patch.object(self.m, "cg", lambda *a: None):
+                self.assertEqual(self.m.oom_of(j, "1"), "ram", sig_log)
+
         # 2) CUDA OOM 被多 rank stderr + 汇总挤出末尾 40 行（位于距末尾 110 行处）→ 仍精准判 vram
         filler = "\n".join("rank %d traceback line %d" % (i % 4, i) for i in range(110))
         lg.write_text("===== 2026-12-08 12:02:00 labmon 开始（GPU 0,1,2,3）=====\n"

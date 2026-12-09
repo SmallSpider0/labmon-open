@@ -522,14 +522,15 @@ def is_pid_alive(pid, *, treat_zombie_dead=False):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def _posix_scan_lite(proc_root=None):
-    """轻量读取 POSIX /proc/<pid>/stat 返回 {pid: {"ppid", "pgid", "sid"}}（跳过僵尸 Z/X，零外部命令，#889）。"""
+def _posix_scan_lite(proc_root=None, *, allow_none=False):
+    """轻量读取 POSIX /proc/<pid>/stat 返回 {pid: {"ppid", "pgid", "sid"}}（复用 is_dead_proc_stat 跳过僵尸 Z/X，零外部命令，#889）。
+    allow_none=True 时若目录读取失败返回 None，便于调用方区分“/proc 不可读”与“正常扫描后无匹配活进程”。"""
     proc_root = proc_root or os.environ.get("LABMON_PROC", "/proc")
     out = {}
     try:
         names = os.listdir(proc_root)
     except OSError:
-        return out
+        return None if allow_none else out
     for name in names:
         if not name.isdigit():
             continue
@@ -543,7 +544,7 @@ def _posix_scan_lite(proc_root=None):
         if r < 0:
             continue
         flds = s[r + 2:].split()
-        if len(flds) < 4 or flds[0] in ("Z", "X", "x"):
+        if len(flds) < 4 or is_dead_proc_stat(flds[0]):
             continue
         try:
             out[p] = {"ppid": int(flds[1]), "pgid": int(flds[2]), "sid": int(flds[3])}
@@ -598,37 +599,16 @@ def _posix_job_members(pid, *, is_slot=False, procs=None, skip_pgids=()):
 
 
 def _posix_pgid_has_live(pgid, skip_pg=()):
-    """核验真实操作系统进程组 pgid 中是否仍存在非僵尸存活成员（仅看 pgid == 目标，绝不把纯僵尸进程组判活或误涉无关宿主进程，#889）。"""
+    """核验真实操作系统进程组 pgid 中是否仍存在非僵尸存活成员（复用 _posix_scan_lite 扫描真实 /proc，无 /proc 回退 ps -g，#889）。"""
     wpid = os.getpid()
     if os.path.isdir("/proc"):
-        try:
-            names = os.listdir("/proc")
-        except OSError:
+        pmap = _posix_scan_lite("/proc", allow_none=True)
+        if pmap is None:
             return not is_pid_zombie(pgid)
-        for name in names:
-            if not name.isdigit():
-                continue
-            p = int(name)
-            if p <= 1 or p == wpid:
-                continue
-            try:
-                with open("/proc/%s/stat" % name, encoding="utf-8", errors="replace") as f:
-                    s = f.read()
-            except OSError:
-                continue
-            r = s.rfind(")")
-            if r < 0:
-                continue
-            flds = s[r + 2:].split()
-            if len(flds) < 4 or is_dead_proc_stat(flds[0]):
-                continue
-            try:
-                p_pgid = int(flds[2])
-            except ValueError:
-                continue
-            if p_pgid == pgid and p_pgid not in skip_pg:
-                return True
-        return False
+        return any(
+            p > 1 and p != wpid and info.get("pgid") == pgid and info.get("pgid") not in skip_pg
+            for p, info in pmap.items()
+        )
     try:
         r = subprocess.run(
             ["ps", "-o", "pid=,stat=", "-g", str(pgid)],

@@ -13,13 +13,17 @@ from . import queue as _Q
 from .pure import mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
-_RANK_OOM_RE = re.compile(r"SIGKILL|Signal\s*9|ChildFailedError|(?:exit|return)code\s*[:=]\s*-?9\b|\bKilled\b|killed by signal 9", re.I)
+_RANK_OOM_RE = re.compile(
+    r"(?i:\bSIGKILL\b|\bsignal\s*9\b|\b(?:exit|return)\s*code(?:\s*[:=]\s*|\s+)(?:-9|137)\b|\boom[- ]?killer\b)"
+    r"|(?:^Killed\s*$|:\s+\d+\s+Killed(?:\s|$))",
+    re.M,
+)
 
 
 def oom_of(j, rc):
     """一次失败的清单任务是不是 OOM（#62/#889）：finish 记进用量行的 oom（estimate 据此抬高同类的估计），squeezed_by 据此判借来的主机上是不是被对方挤掉。
     - "ram"：运行期间容器撞内存上限、内核杀过进程（oom_kill 计数涨了；3.10 内核的 cgroup v1 没有这个计数，退回到 memory.failcnt 涨了），
-      且任务被 SIGKILL（退出码 137 / 无退出码），或主进程非零退出（如 torchrun rc="1"）且本轮日志含子 rank 被 SIGKILL/ChildFailedError 特征；
+      且任务被 SIGKILL（退出码 137 / 无退出码），或主进程非零退出（如 torchrun rc="1"）且本轮日志含明确的 rank 被强杀证据（SIGKILL/Signal 9/exitcode -9 或 137/oom-killer/shell Killed；不凭裸 ChildFailedError 误判）；
     - "vram"：这一次（START_RE 之后）末尾 300 行 / 128 KiB 原文日志命中 CUDA OOM（不被多 rank 并发 stderr 挤出末尾 40 行）；
     - 都不是为 None。单元申请没有日志、不知道退出码，不认。"""
     if j.get("kind") == "slot":
