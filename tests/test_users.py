@@ -2857,6 +2857,39 @@ worker_home = "/data/lab/labmon"
         self.assertEqual((hs_bob["other"], hs_bob["label"]), (True, "为 4 卡独占任务排空留卡"))
         self.assertNotIn("bob_q_secret", json.dumps(vu_slot, ensure_ascii=False))
 
+        # 8) 熔断清盘回归（PR #911 comment 4852030922）：原始快照与 _clean_host 脱敏快照在全部 GPU 阻断源上严格等价：
+        #    - 他人 excl="host"（仅绑 1 卡）脱敏后保留 excl="host" 且不泄名，原始与脱敏视图 _free_gpu_count 均为 0；
+        #    - room.holds 剥离后由 hold_summary 承接，叠加 room.owner 与 room.unacct，原始与脱敏视图 _free_gpu_count 严格一致
+        from labmon import pool as PL
+        xh_raw = copy.deepcopy(slot_host)
+        xh_raw["status"]["running"] = [{
+            "kind": "queue", "project": "bob-secret-proj", "name": "bob_xhost_1g",
+            "root": "/data/bob/secret_repo", "queue": "jobs/secret_4gpu.txt",
+            "pid": 301, "t0": T0 - 300, "gpus": ["GS-0"], "gpu_n": 1, "hold": False, "excl": "host", "use": {},
+        }]
+        xh_raw["status"]["room"] = {"ram": 64.0, "margin": 8.0, "owner": [], "unacct": []}
+        xh_raw["status"]["waiting"] = []
+        xh_user = U._clean_host(xh_raw, {"alice-proj"}, admin=False)
+        self.assertEqual(xh_user["status"]["running"][0]["excl"], "host")
+        self.assertTrue(xh_user["status"]["running"][0]["other"])
+        self.assertNotIn("bob_xhost_1g", json.dumps(xh_user, ensure_ascii=False))
+        self.assertEqual(PL._free_gpu_count(xh_raw["status"]), 0)
+        self.assertEqual(PL._free_gpu_count(xh_user["status"]), 0)
+
+        mix_blk = copy.deepcopy(slot_host)
+        mix_blk["status"]["running"] = []
+        mix_blk["status"]["waiting"] = []
+        mix_blk["status"]["room"] = {
+            "ram": 64.0, "margin": 8.0,
+            "owner": ["GS-0"],
+            "unacct": ["GS-1"],
+            "holds": {f"{bob_slug}|bob_q_secret": {"cards": ["GS-2"], "until": T0 + 600}},
+        }
+        mix_user = U._clean_host(mix_blk, {"alice-proj"}, admin=False)
+        self.assertNotIn("holds", mix_user["status"]["room"])
+        self.assertEqual(PL._free_gpu_count(mix_blk["status"]), 1)
+        self.assertEqual(PL._free_gpu_count(mix_user["status"]), 1, "脱敏视图剥离原始 holds 后经 hold_summary 必须与原始快照 _free_gpu_count 严格等价")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -555,11 +555,13 @@ function hostNowSec(h) {
         free: ["空闲", "b-ok"],
       };
       cardDetailHtml = `<div class="hc-card-list">${hc.cards.map(c => {
-        const [stTxt, stCls] = c.state === "ext" && c.ownerPaused && !c.unacct
+        const [stTxt, stCls] = c.hostExclLocked
+          ? (c.state === "other_proj" ? ["他人", "b-mute"] : ["独占", "b-warn"])
+          : c.state === "ext" && c.ownerPaused && !c.unacct
           ? ["暂停", "b-warn"]
           : (c.state === "ext" && c.kaStuck && !c.unacct && !c.ownerPaused ? ["保活", "b-warn"] : (stMeta[c.state] || ["空闲", "b-ok"]));
         const who = c.state === "run" ? `${esc(c.label)}${c.groupSize > 1 ? ` <span class="badge b-mute tag-sm num">${c.groupSize}卡</span>` : ""}`
-          : c.state === "other_proj" ? `<span class="mut">他人占用${c.groupSize > 1 ? `（${c.groupSize}卡）` : ""}</span>`
+          : c.state === "other_proj" ? `<span class="mut">${c.hostExclLocked ? "他人整机独占锁定" : `他人占用${c.groupSize > 1 ? `（${c.groupSize}卡）` : ""}`}</span>`
           : c.state === "hold" ? `<span style="color:var(--warn)">${esc(c.holdText || "排空留卡中")}</span>`
           : c.state === "ext" ? `<span class="mut">${esc(c.label)}</span>`
           : c.state === "ka" ? `<span class="mut">空闲 · 保活运行中</span>`

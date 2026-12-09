@@ -1994,5 +1994,36 @@ module.exports = function register(ctx) {
     has(ownerQuietRes.block, "2卡 · 空1", "room.owner 暂停放行的卡必须排除出总览空卡数");
     has(tips(ownerQuietRes.block), "暂停放行", "总览悬停应说明卡 0 暂停放行");
     has(ownerQuietRes.res, "对方暂停放行", "主机页资源卡应标注对方暂停放行");
+    // 熔断清盘回归：4 卡机运行 1 卡 excl="host"（管理员与普通用户脱敏双视角）总览必须显示「4卡 · 空0」而非「空3」，主机页标「整机独占锁定」
+    const xhostVis = run(A, `(() => {
+      const h = {
+        id: "h-xhost", label: "4卡独占机", worker_up: true,
+        status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "HX-" + i, name: "NVIDIA A100", used: i === 0 ? 12000 : 0, total: 40960, util: i === 0 ? 75 : 0}))},
+          running: [{project: "proj-a", name: "xhost_1g", gpus: ["HX-0"], excl: "host", hold: false}],
+          external: [], gpu_procs: [], gpu_busy: {},
+          room: {gpus: {"HX-0": 0, "HX-1": 40960, "HX-2": 40960, "HX-3": 40960}, owner: [], unacct: []},
+        },
+      };
+      const hu = {
+        ...h,
+        status: {
+          ...h.status,
+          running: [{other: true, project: null, name: null, gpus: ["HX-0"], gpu_n: 1, excl: "host", hold: false}],
+        },
+      };
+      return {
+        admBlock: hostGpuBlock(h, h.status.info.gpus, {compact: false}),
+        admRes: resCard(h),
+        usrBlock: hostGpuBlock(hu, hu.status.info.gpus, {compact: false}),
+        usrNow: hostNowSec(hu),
+      };
+    })()`);
+    has(xhostVis.admBlock, "4卡 · 空0", "4 卡机跑 1 卡 excl=host 时总览必须显示 4卡 · 空0");
+    ok(!xhostVis.admBlock.includes("空3"), "绝不可误显空 3");
+    has(xhostVis.admRes, "整机独占锁定", "主机页未绑卡应标整机独占锁定");
+    has(xhostVis.usrBlock, "4卡 · 空0", "普通用户脱敏视角下他人 excl=host 也必须显示 4卡 · 空0");
+    has(xhostVis.usrNow, "他人整机独占锁定", "普通用户主机详情抽屉应显示他人整机独占锁定且零泄名");
+    ok(!xhostVis.usrNow.includes("xhost_1g"), "普通用户抽屉不得泄露他人整机独占任务名");
   });
 };

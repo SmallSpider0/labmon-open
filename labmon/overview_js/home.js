@@ -188,8 +188,8 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
     const c = cards[pos];
     const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
     const stTag = c && gs.length > 1
-      ? (c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? "[他人占用]" : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
-      : (c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
+      ? (c.hostExclLocked ? (c.state === "other_proj" ? "[他人整机独占]" : "[整机独占]") : c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? "[他人占用]" : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
+      : (c?.hostExclLocked ? "[整机独占]" : c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
     const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
       : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
       : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
@@ -201,7 +201,7 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
   const modelSum = gpuModelSummary(gs);
   const stateHead = [];
-  if (gs.length > 1 && !allMps) stateHead.push(`${modelSum ? modelSum + " · " : ""}${gs.length} 卡（空 ${sum.avail}${sum.busy ? `，忙 ${sum.busy}` : ""}${sum.ka ? `，保活 ${sum.ka}` : ""}${sum.hold ? `，排空留卡 ${sum.hold}` : ""}）`);
+  if (gs.length > 1 && !allMps) stateHead.push(`${modelSum ? modelSum + " · " : ""}${gs.length} 卡（空 ${sum.avail}${sum.busy ? `，忙 ${sum.busy}` : ""}${sum.ka ? `，保活 ${sum.ka}` : ""}${sum.hold ? `，排空留卡 ${sum.hold}` : ""}${sum.hostExcl ? "，整机独占" : ""}）`);
   if (sum.holds?.length) stateHead.push(...sum.holds.map(hd => `排空留卡：${holdSummaryText(hd)}`));
   const gpuTip = [...stateHead, allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
   const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
@@ -1951,6 +1951,7 @@ function resCard(h) {
     const cardSt = hCards?.cards?.[k];
     const holdBadge = cardSt?.holdText ? ` <span class="badge b-warn" ${tip(cardSt.holdText)}>排空留卡</span>` : "";
     const ownerBadge = !up && cardSt?.ownerPaused ? ` <span class="badge b-warn" ${tip("借用主机对方刚退或超出预留，冷静期内暂停放行新任务，回落后自动恢复")}>对方暂停放行</span>` : "";
+    const hostExclBadge = !up && cardSt?.hostExclLocked ? ` <span class="badge b-warn" ${tip("当前主机有整机独占任务运行中，本卡暂停放行新任务")}>整机独占锁定</span>` : "";
     const kaBadge = gs.length > 1 && cardSt?.state === "ka" ? ` <span class="badge b-mute" ${tip("空闲可调度（保活运行中，放行任务时自动让出）")}>保活</span>` : "";
     const uNote = isMps
       ? ` <span class="badge b-mute" ${tip("Apple Silicon MPS 逻辑卡：按统一内存保守估算容量，默认单卡互斥")}>MPS</span>`
@@ -1959,7 +1960,7 @@ function resCard(h) {
       ? ` <span class="badge b-warn" ${tip(`外部（如宿主机）占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}\n不报异常、不杀已跑任务，释放后自动恢复`)}>外部占卡暂停放行</span>`
       : (room != null ? `<span class="mut" ${tip("按记账还能放（空闲 − 运行中任务还没占上的预留）")}>可放 ${mb2g(room)}</span>` : "")
         + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "")
-        + ownerBadge + holdBadge + kaBadge;
+        + ownerBadge + hostExclBadge + holdBadge + kaBadge;
     const gsBar = gpuSegs(h, g);
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);

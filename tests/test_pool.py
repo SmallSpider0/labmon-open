@@ -2929,10 +2929,20 @@ worker_home = "/data/lab/labmon"
         h4_own["status"]["gpu_procs"] = [{"uuid": "h4-G3", "owner": "keepalive", "mb": 500}]
         h4_own["status"]["keepalive"] = {"stuck": {"t0": t_now - 200, "n": 3, "why": "timeout", "gpus": [3]}}
         self.assertEqual(P._free_gpu_count(h4_own["status"]), 0)
-        # 单独留卡排空也排除出可调度空卡
+        # 单独留卡排空也排除出可调度空卡（原始 holds 与脱敏 hold_summary 同口径）
         h4_hold = _mk_host("h4", ["NVIDIA A100"] * 4)
         h4_hold["status"]["room"] = {"holds": {"k1": {"cards": ["h4-G0", "h4-G1"], "until": t_now + 600}}}
         self.assertEqual(P._free_gpu_count(h4_hold["status"]), 2)
+        h4_hs = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hs["status"]["room"] = {"hold_summary": [{"kind": "excl", "cards": ["h4-G0", "h4-G1"], "card_indices": [0, 1], "all_cards": False}]}
+        self.assertEqual(P._free_gpu_count(h4_hs["status"]), 2)
+        h4_hs_all = _mk_host("h4", ["NVIDIA A100"] * 4)
+        h4_hs_all["status"]["room"] = {"hold_summary": [{"kind": "excl", "cards": ["*"], "card_indices": [0, 1, 2, 3], "all_cards": True}]}
+        self.assertEqual(P._free_gpu_count(h4_hs_all["status"]), 0)
+        # 整机独占 excl="host"（1 卡绑定与 0 卡绑定）整机可调度空卡均为 0
+        h4_xh1 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh1", "gpus": ["h4-G0"], "excl": "host"}])
+        h4_xh0 = _mk_host("h4", ["NVIDIA A100"] * 4, running=[{"project": "pa", "name": "xh0", "gpus": [], "excl": "host"}])
+        self.assertEqual((P._free_gpu_count(h4_xh1["status"]), P._free_gpu_count(h4_xh0["status"])), (0, 0))
 
     def test_collect_build_multigpu_job_fields(self):
         """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的

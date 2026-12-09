@@ -1182,5 +1182,19 @@ module.exports = function register(ctx) {
     has(tips(dUser), "为 4 卡独占任务排空留卡", "普通用户悬停应显示脱敏留卡原因");
     ok(!dUser.includes("bob_mp4_excl") && !dUser.includes("sec_repo") && !dUser.includes("proj-b"),
       "普通用户主机抽屉严禁泄露他人项目名、任务名或路径");
+    // 熔断清盘回归：主机抽屉 hostNowSec 对 excl="host" 与 room.unacct 均排除空闲可调度态
+    const xhDrw = run(A, `(() => {
+      const h = {
+        id: "h-xh-drw", label: "4卡机", worker_up: true,
+        status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XD-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+          running: [{project: "proj-a", name: "xhost_one", gpus: ["XD-0"], excl: "host", hold: false}],
+          external: [], gpu_procs: [], room: {owner: [], unacct: []},
+        },
+      };
+      return hostNowSec(h);
+    })()`);
+    has(xhDrw, "整机独占", "主机抽屉未绑卡行应标整机独占");
+    ok(!xhDrw.includes("空闲可调度"), "整机独占期间主机抽屉绝不可出现空闲可调度");
   });
 };

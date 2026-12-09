@@ -1020,5 +1020,67 @@ module.exports = function register(ctx) {
     ok(ownerRes.cards[1].state === "ext" && ownerRes.cards[1].kaStuck === true,
       "keepalive.stuck 卡不应算作可回收空闲保活：" + JSON.stringify(ownerRes.cards[1]));
     ok(ownerRes.cards[2].state === "free", "未受阻的卡 2 应保持 free");
+    // 熔断清盘回归（PR #911 comment 4852030922）：excl="host" 整机独占（1 卡绑定、0 卡绑定、普通用户脱敏 other:true）均必须锁死全机其余卡，summary.avail === 0
+    const xh1 = run(C, `hostGpuCards({
+      id: "xh-4g",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XH-" + i, name: "NVIDIA A100", used: i === 0 ? 12000 : 0, total: 40960, util: i === 0 ? 80 : 0}))},
+        running: [{project: "proj-a", name: "xhost_1g", gpus: ["XH-0"], excl: "host", hold: false}],
+        external: [], gpu_procs: [{uuid: "XH-2", owner: "keepalive", ka: true, mb: 500}],
+        room: {owner: [], unacct: []},
+      },
+    })`);
+    ok(xh1 && xh1.summary.avail === 0 && xh1.summary.hostExcl === true && xh1.summary.busy === 4,
+      "4 卡机运行 1 卡 excl=host 任务时 summary.avail 必须为 0：" + JSON.stringify(xh1?.summary));
+    ok(xh1.cards[0].state === "run" && !xh1.cards[0].hostExclLocked, "已绑定的 GPU 0 应保持在跑态");
+    ok([1, 2, 3].every(i => xh1.cards[i].state === "run" && xh1.cards[i].hostExclLocked === true && xh1.cards[i].label.includes("整机独占")),
+      "未绑定的 GPU 1..3 应标整机独占锁定且不计入空闲：" + JSON.stringify(xh1.cards.slice(1)));
+    const xh0 = run(C, `hostGpuCards({
+      id: "xh-0g",
+      status: {
+        info: {gpus: [0, 1].map(i => ({i, uuid: "X0-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{project: "proj-a", name: "xhost_cpu", gpus: [], excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(xh0 && xh0.summary.avail === 0 && xh0.cards.every(c => c.hostExclLocked === true),
+      "0 卡 excl=host 整机独占同样必须将全机 avail 置 0：" + JSON.stringify(xh0?.summary));
+    const xhUser = run(C, `hostGpuCards({
+      id: "xh-other",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XO-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{other: true, project: null, name: null, gpus: ["XO-0"], gpu_n: 1, excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(xhUser && xhUser.summary.avail === 0 && xhUser.summary.hostExcl === true,
+      "普通用户视角下他人脱敏 excl=host 任务也必须将 summary.avail 置 0：" + JSON.stringify(xhUser?.summary));
+    ok([1, 2, 3].every(i => xhUser.cards[i].state === "other_proj" && xhUser.cards[i].label === "他人整机独占" && xhUser.cards[i].hostExclLocked === true),
+      "普通用户视角未绑卡应标他人整机独占且零泄名：" + JSON.stringify(xhUser.cards.slice(1)));
+    // room.unacct 与 g.unacct_paused 同步排除出 avail；project.js:freeCards 复用唯一 hostGpuCards.summary.avail
+    const unRes = run(C, `hostGpuCards({
+      id: "un-4g",
+      status: {
+        info: {gpus: [
+          {i: 0, uuid: "UN-0", name: "NVIDIA A100", used: 4000, total: 40960, util: 0},
+          {i: 1, uuid: "UN-1", name: "NVIDIA A100", used: 4000, total: 40960, util: 0, unacct_paused: true},
+          {i: 2, uuid: "UN-2", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+          {i: 3, uuid: "UN-3", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+        ]},
+        running: [], external: [], gpu_procs: [],
+        room: {unacct: ["UN-0"]},
+      },
+    })`);
+    ok(unRes && unRes.summary.avail === 2 && unRes.cards[0].state === "ext" && unRes.cards[1].state === "ext",
+      "room.unacct 与 unacct_paused 卡均必须排除出 avail：" + JSON.stringify(unRes?.summary));
+    const fcXh = run(C, `freeCards({
+      id: "xh-4g",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XH-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{project: "proj-a", name: "xhost_1g", gpus: ["XH-0"], excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(fcXh === "空 0/4 张卡", "project.js freeCards 必须复用 hostGpuCards 口径返回 空 0/4 张卡，实得：" + fcXh);
   });
 };

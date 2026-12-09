@@ -2120,8 +2120,10 @@ function hostGpuCards(h, opts = {}) {
   const st = h?.status;
   const gs = st?.info?.gpus;
   if (!Array.isArray(gs)) return null;
-  const running = (st.running || []).filter(j => j && !j.hold);
-  const external = (st.external || []).filter(Boolean);
+  const isHoldJob = j => !!(j?.hold || (j?.name && /(?:^|[_.\-\d])(?:hold|pause)(?:$|[_.\-\d])/i.test(j.name)));
+  const running = (st.running || []).filter(j => j && !isHoldJob(j));
+  const external = (st.external || []).filter(j => j && !isHoldJob(j));
+  const hostExclJob = running.find(j => j.excl === "host") || null;
   const gprocs = st.gpu_procs || [];
   const unacctSet = new Set((st.room?.unacct || []).map(String));
   const rawOwner = st.room?.owner;
@@ -2153,10 +2155,11 @@ function hostGpuCards(h, opts = {}) {
     const exts = external.filter(j => (j.gpus || []).includes(uu));
     const otherP = gprocs.filter(p => p.uuid === uu && p.owner !== "keepalive" && p.owner !== "job" && p.owner !== "other_job");
     const otherJobP = gprocs.filter(p => p.uuid === uu && p.owner === "other_job");
+    const orphanJobP = runs.length ? [] : gprocs.filter(p => p.uuid === uu && p.owner === "job");
     const busyObj = gpuBusy(h, idx) || (uu ? st.gpu_busy?.[uu] : null) || null;
     const hasKa = !!(busyObj?.ka != null || g.ka || gprocs.some(p => p.uuid === uu && (p.owner === "keepalive" || p.ka)));
     const kaStuckCard = !!(hasKa && kaStuck && (!kaStuckGpus || kaStuckGpus.has(String(idx))));
-    const unacct = !!(uu && unacctSet.has(String(uu)));
+    const unacct = !!(g.unacct_paused || (unacctSet.size && ((uu && unacctSet.has(String(uu))) || unacctSet.has(String(idx)))));
     const ownerPaused = !!(ownerSet.size && ((uu && ownerSet.has(String(uu))) || ownerSet.has(String(idx))));
     const cardHolds = holds.filter(hd => hd.all_cards || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
     const primaryHold = cardHolds[0] || null;
@@ -2169,7 +2172,7 @@ function hostGpuCards(h, opts = {}) {
     const holdNote = primaryHold ? holdSummaryText(primaryHold) : "";
 
     let state = "free", label = "空闲", bg = "var(--ok)", pid = null, pids = [];
-    let groupKey = null, groupSize = 1, job = null, detailLines = [];
+    let groupKey = null, groupSize = 1, job = null, hostExclLocked = false, detailLines = [];
     if (runs.length) {
       const vis = runs.filter(j => !isOther(j) && isVis(j.project));
       const etas = runs.map(j => getEta({...j, h})?.ts).filter(t => t != null);
@@ -2190,20 +2193,22 @@ function hostGpuCards(h, opts = {}) {
         detailLines = vis.map(j => {
           const e = getEta({...j, h});
           const gTag = (j.gpus || []).length > 1 ? ` [${j.gpus.length}卡]` : "";
-          return `· ${projLbl(j.project)} / ${j.name}${gTag}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`;
+          const xTag = j.excl === "host" ? " [整机独占]" : "";
+          return `· ${projLbl(j.project)} / ${j.name}${gTag}${xTag}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`;
         });
         if (hideN > 0) detailLines.push(`· 另有 ${hideN} 个他人任务同卡运行`);
       } else {
         state = "other_proj";
         label = "他人占用";
         bg = "var(--faint)";
-        detailLines = [groupSize > 1 ? `他人占用（${groupSize} 卡任务）` : "他人占用"];
+        const xNote = runs.some(j => j.excl === "host") ? "（整机独占）" : (groupSize > 1 ? `（${groupSize} 卡任务）` : "");
+        detailLines = [`他人占用${xNote}`];
         if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
       }
       if (holdNote) detailLines.push(`排空计划：${holdNote}`);
-    } else if (exts.length || otherJobP.length || otherP.length || unacct || ownerPaused || kaStuckCard) {
+    } else if (exts.length || otherJobP.length || orphanJobP.length || otherP.length || unacct || ownerPaused || kaStuckCard) {
       const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
-      if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !otherP.length && !unacct && !ownerPaused && !kaStuckCard)) {
+      if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !orphanJobP.length && !otherP.length && !unacct && !ownerPaused && !kaStuckCard)) {
         state = "other_proj";
         label = "他人占用";
         bg = "var(--faint)";
@@ -2211,19 +2216,47 @@ function hostGpuCards(h, opts = {}) {
       } else {
         state = "ext";
         label = ownExts.length ? "旧队列"
-          : (ownerPaused && !otherP.length && !unacct) ? "暂停放行"
-          : (kaStuckCard && !otherP.length && !unacct && !ownerPaused) ? "保活卡住"
+          : (ownerPaused && !otherP.length && !unacct && !orphanJobP.length) ? "暂停放行"
+          : (kaStuckCard && !otherP.length && !unacct && !ownerPaused && !orphanJobP.length) ? "保活卡住"
+          : (orphanJobP.length && !otherP.length && !unacct && !ownerPaused) ? "任务占卡"
           : "外部";
         bg = "var(--muted)";
         const namedOther = otherP.filter(p => p.comm);
         detailLines = [
           ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
-            : (ownerPaused && !otherP.length && !unacct) ? "对方刚退 / 暂停放行（借用冷静期暂不放新任务）"
-            : (kaStuckCard && !otherP.length && !unacct && !ownerPaused) ? `保活停不下（暂占该卡，不计入可调度空卡）${kaStuck?.why ? `：${kaStuck.why}` : ""}`
+            : (ownerPaused && !otherP.length && !unacct && !orphanJobP.length) ? "对方刚退 / 暂停放行（借用冷静期暂不放新任务）"
+            : (kaStuckCard && !otherP.length && !unacct && !ownerPaused && !orphanJobP.length) ? `保活停不下（暂占该卡，不计入可调度空卡）${kaStuck?.why ? `：${kaStuck.why}` : ""}`
+            : (orphanJobP.length && !otherP.length && !unacct && !ownerPaused) ? "任务进程占卡中（暂不计入可调度空卡）"
             : (showAdmin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
             : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
             : ownerPaused ? "对方占卡暂停放行（暂不放新任务）"
             : "外部 / 占位占用",
+        ];
+      }
+      if (hostExclJob) detailLines.push("整机独占任务运行中，本卡暂停放行");
+      if (holdNote) detailLines.push(`排空计划：${holdNote}`);
+    } else if (hostExclJob) {
+      const visHost = !isOther(hostExclJob) && isVis(hostExclJob.project);
+      job = hostExclJob;
+      hostExclLocked = true;
+      const e = getEta({...hostExclJob, h});
+      if (visHost) {
+        state = "run";
+        pid = hostExclJob.project;
+        pids = pid ? [pid] : [];
+        bg = projColor(pid);
+        label = `${projLbl(pid)}（整机独占）`;
+        detailLines = [
+          `整机独占锁定：${projLbl(pid)} / ${hostExclJob.name}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`,
+          "整机独占任务运行期间，本机所有其余 GPU 暂停放行" + (hasKa ? "（保活运行中）" : ""),
+        ];
+      } else {
+        state = "other_proj";
+        label = "他人整机独占";
+        bg = "var(--faint)";
+        detailLines = [
+          "他人整机独占任务运行中，本卡暂停放行" + (hasKa ? "（保活运行中）" : ""),
+          ...(e ? [`预计完成：${tsNear(e.ts)}`] : []),
         ];
       }
       if (holdNote) detailLines.push(`排空计划：${holdNote}`);
@@ -2247,7 +2280,7 @@ function hostGpuCards(h, opts = {}) {
       i: idx, uuid: uu, name: g.name || "", backend: g.backend || "", g,
       state, kind: state === "ka" ? "free" : state,
       label, bg, pid, pids, job, jobs: runs,
-      groupKey, groupSize,
+      groupKey, groupSize, hostExclLocked,
       hasKa, kaStuck: kaStuckCard, unacct, ownerPaused, hold: primaryHold, holds: cardHolds, holdText: holdNote,
       used: g.used || 0, total: g.total || 0, vPct,
       util: u.big, utilV: u.v, utilObj: u,
@@ -2255,7 +2288,7 @@ function hostGpuCards(h, opts = {}) {
     };
   });
 
-  const summary = {total: cards.length, run: 0, other: 0, hold: 0, ext: 0, ka: 0, free: 0, busy: 0, avail: 0, ownerPaused: 0, mixedKa: false, hasHold: false, holds};
+  const summary = {total: cards.length, run: 0, other: 0, hold: 0, ext: 0, ka: 0, free: 0, busy: 0, avail: 0, ownerPaused: 0, hostExcl: !!hostExclJob, mixedKa: false, hasHold: false, holds};
   for (const c of cards) {
     if (c.ownerPaused) summary.ownerPaused++;
     if (c.state === "run") { summary.run++; summary.busy++; }

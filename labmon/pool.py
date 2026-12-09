@@ -466,7 +466,8 @@ def tell_removed(old_pool: dict, *, old_pools: dict[str, dict] | None = None) ->
 
 
 def _free_gpu_count(st: dict) -> int:
-    """一台在线主机此刻空闲可调度的 GPU 卡数（不含占位与可控保活；同步排除 room.owner / room.unacct / keepalive.stuck 暂停放行的卡与 room.holds / gholds 留卡，与 common.js:hostGpuCards 同口径）。"""
+    """一台在线主机此刻空闲可调度的 GPU 卡数（不含占位与可控保活；同步排除 excl=='host' 整机独占、room.owner、room.unacct、
+    keepalive.stuck、原始 room.holds/gholds 与脱敏 room.hold_summary，与 worker.pure.idle_gpu_cards 及 common.js:hostGpuCards 严格 1:1 同口径）。"""
     gs = (st.get("info") or {}).get("gpus") or []
     if not gs:
         return 0
@@ -476,8 +477,11 @@ def _free_gpu_count(st: dict) -> int:
     owner_set = {str(x) for x in owner_vals if x is not None}
     unacct_set = {str(x) for x in (room.get("unacct") or ()) if x is not None}
     ka_stuck = (st.get("keepalive") or {}).get("stuck") if isinstance(st.get("keepalive"), dict) else None
-    u2i = {str(g.get("uuid")): g.get("i") for g in gs if isinstance(g, dict) and g.get("uuid") is not None}
+    gpu_busy = st.get("gpu_busy") if isinstance(st.get("gpu_busy"), dict) else {}
+    u2i = {str(g.get("uuid")): (g.get("i") if g.get("i") is not None else pos)
+           for pos, g in enumerate(gs) if isinstance(g, dict) and g.get("uuid") is not None}
     held_u: set[str] = set()
+    held_idx: set[str] = set()
     for hv in (room.get("holds") or {}).values():
         if isinstance(hv, dict):
             cards = hv.get("cards") or ()
@@ -491,6 +495,24 @@ def _free_gpu_count(st: dict) -> int:
             if "*" in cards:
                 return 0
             held_u.update(str(c) for c in cards if c)
+            for c in gh.get("cards") or ():
+                if isinstance(c, dict) and c.get("uuid"):
+                    held_u.add(str(c["uuid"]))
+                elif isinstance(c, str) and c:
+                    if c == "*":
+                        return 0
+                    held_u.add(c)
+    # 兼容经过 users._clean_room 脱敏后剥离原始 holds/gholds 仅留 hold_summary 的快照，确保原快照与脱敏视图 100% 等价
+    for hs in room.get("hold_summary") or ():
+        if not isinstance(hs, dict):
+            continue
+        cards = hs.get("cards") or ()
+        if hs.get("all_cards") or "*" in cards:
+            return 0
+        held_u.update(str(c) for c in cards if c)
+        for ci in hs.get("card_indices") or ():
+            if isinstance(ci, int) and not isinstance(ci, bool):
+                held_idx.add(str(ci))
     busy: set[str] = set()
     for j in st.get("running") or []:
         if isinstance(j, dict) and not j.get("hold") and not is_hold(j.get("name")):
@@ -498,7 +520,7 @@ def _free_gpu_count(st: dict) -> int:
                 return 0
             busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
     for j in st.get("external") or []:
-        if isinstance(j, dict):
+        if isinstance(j, dict) and not j.get("hold") and not is_hold(j.get("name")):
             busy.update(str(u) for u in (j.get("gpus") or ()) if u is not None)
     for g in st.get("gpu_procs") or []:
         if not isinstance(g, dict) or g.get("uuid") is None:
@@ -513,7 +535,12 @@ def _free_gpu_count(st: dict) -> int:
             continue
         uu = str(g["uuid"]) if g.get("uuid") is not None else ""
         idx = g.get("i") if g.get("i") is not None else pos
-        if (uu and uu in blocked) or (str(idx) in owner_set):
+        sidx = str(idx)
+        if g.get("unacct_paused") or (uu and uu in blocked) or sidx in owner_set or sidx in unacct_set or sidx in held_idx:
+            continue
+        bobj = gpu_busy.get(uu) or gpu_busy.get(sidx) or {}
+        has_ka = bool(g.get("ka") or (isinstance(bobj, dict) and bobj.get("ka") is not None))
+        if has_ka and ka_card_stuck(ka_stuck, idx):
             continue
         free_n += 1
     return free_n
