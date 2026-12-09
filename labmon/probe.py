@@ -282,10 +282,19 @@ def _tree_stopped(pid):
     return False
 
 
+_WIN_K32_CACHE = None
+
+
 def _win_osutil():
-    """原生 Windows 上按需复用同级 worker/osutil.py 的进程存活与命令行查询，不另写第二份 Win32 ctypes。"""
+    """原生 Windows 上按需复用包内或同级 worker/osutil.py 的进程存活与命令行查询，不另写第二份 Win32 ctypes。"""
     if os.name != "nt":
         return None
+    if __package__:
+        try:
+            from .worker import osutil as _wos
+            return _wos
+        except Exception:  # noqa: BLE001
+            pass
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         if os.path.isfile(os.path.join(here, "worker", "osutil.py")):
@@ -298,12 +307,80 @@ def _win_osutil():
     return None
 
 
+def _win_pid_alive_fallback(pid):
+    """单文件脱离 worker/osutil.py 运行且 os.name == 'nt' 时的薄 Win32 探活兜底（绝不调用 os.kill）。"""
+    global _WIN_K32_CACHE
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    try:
+        import ctypes
+        win_dll_cls = getattr(ctypes, "WinDLL", None)
+        use_last_err = False
+        k32 = None
+        if win_dll_cls is not None:
+            use_cache = getattr(win_dll_cls, "__module__", None) == "ctypes"
+            if use_cache and _WIN_K32_CACHE is not None:
+                k32 = _WIN_K32_CACHE
+            else:
+                k32 = win_dll_cls("kernel32", use_last_error=True)
+                try:
+                    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                    k32.OpenProcess.restype = ctypes.c_void_p
+                    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+                    k32.GetExitCodeProcess.restype = ctypes.c_int
+                    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                    k32.CloseHandle.restype = ctypes.c_int
+                except AttributeError:
+                    pass
+                if use_cache:
+                    _WIN_K32_CACHE = k32
+            use_last_err = use_cache and isinstance(win_dll_cls, type) and isinstance(k32, win_dll_cls)
+        else:
+            windll = getattr(ctypes, "windll", None)
+            k32 = getattr(windll, "kernel32", None) if windll is not None else None
+        if k32 is None:
+            return False
+        if use_last_err:
+            set_err = getattr(ctypes, "set_last_error", None)
+            if callable(set_err):
+                set_err(0)
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = 0
+            get_err = getattr(ctypes, "get_last_error", None)
+            if use_last_err and callable(get_err):
+                err = int(get_err())
+            else:
+                gle = getattr(k32, "GetLastError", None)
+                if callable(gle):
+                    err = int(gle())
+                elif callable(get_err):
+                    err = int(get_err())
+            return err == 5  # ERROR_ACCESS_DENIED
+        try:
+            code = ctypes.c_uint32(0)
+            if k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return int(code.value) == 259  # STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pid_alive(pid, match=None):
-    if not pid:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
         wos = _win_osutil()
-        alive = wos.is_pid_alive(pid) if wos is not None else _ps_alive(pid)
+        alive = None
+        if wos is not None and hasattr(wos, "is_pid_alive"):
+            try:
+                alive = bool(wos.is_pid_alive(pid))
+            except Exception:  # noqa: BLE001
+                alive = None
+        if alive is None:
+            alive = _win_pid_alive_fallback(pid)
         if not alive:
             return False
         if match:
@@ -321,6 +398,16 @@ def _pid_alive(pid, match=None):
 
 
 def _ps_alive(pid):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        wos = _win_osutil()
+        if wos is not None and hasattr(wos, "is_pid_alive"):
+            try:
+                return bool(wos.is_pid_alive(pid))
+            except Exception:  # noqa: BLE001
+                pass
+        return _win_pid_alive_fallback(pid)
     try:
         os.kill(pid, 0)
         return True

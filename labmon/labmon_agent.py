@@ -225,6 +225,7 @@ def _write_atomic(path: str, text: str, mode: Optional[int] = None) -> None:
 
 
 _OSUTIL_MOD_CACHE: Dict[str, Any] = {}
+_WIN_K32_CACHE: Optional[Any] = None
 
 
 def _load_worker_osutil(worker_home: Optional[str] = None):
@@ -3065,9 +3066,70 @@ def _poll_parent_guard(guard_box: List[Optional[dict]], worker_home: Optional[st
     return _parent_guard_reason(g, worker_home)
 
 
+def _win_pid_alive_fallback(pid: int) -> bool:
+    """单文件脱离 worker/osutil.py 运行且 os.name == 'nt' 时的薄 Win32 探活兜底（绝不调用 os.kill）。"""
+    global _WIN_K32_CACHE
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    try:
+        import ctypes
+        win_dll_cls = getattr(ctypes, "WinDLL", None)
+        use_last_err = False
+        k32 = None
+        if win_dll_cls is not None:
+            use_cache = getattr(win_dll_cls, "__module__", None) == "ctypes"
+            if use_cache and _WIN_K32_CACHE is not None:
+                k32 = _WIN_K32_CACHE
+            else:
+                k32 = win_dll_cls("kernel32", use_last_error=True)
+                try:
+                    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                    k32.OpenProcess.restype = ctypes.c_void_p
+                    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+                    k32.GetExitCodeProcess.restype = ctypes.c_int
+                    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                    k32.CloseHandle.restype = ctypes.c_int
+                except AttributeError:
+                    pass
+                if use_cache:
+                    _WIN_K32_CACHE = k32
+            use_last_err = use_cache and isinstance(win_dll_cls, type) and isinstance(k32, win_dll_cls)
+        else:
+            windll = getattr(ctypes, "windll", None)
+            k32 = getattr(windll, "kernel32", None) if windll is not None else None
+        if k32 is None:
+            return False
+        if use_last_err:
+            set_err = getattr(ctypes, "set_last_error", None)
+            if callable(set_err):
+                set_err(0)
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = 0
+            get_err = getattr(ctypes, "get_last_error", None)
+            if use_last_err and callable(get_err):
+                err = int(get_err())
+            else:
+                gle = getattr(k32, "GetLastError", None)
+                if callable(gle):
+                    err = int(gle())
+                elif callable(get_err):
+                    err = int(get_err())
+            return err == 5  # ERROR_ACCESS_DENIED
+        try:
+            code = ctypes.c_uint32(0)
+            if k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return int(code.value) == 259  # STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:
     """检查单个 PID 是否存活：优先复用唯一实现 worker.osutil.is_pid_alive，仅独立单文件无共享模块时薄兜底。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     osutil = _load_worker_osutil(worker_home)
     if osutil is not None and hasattr(osutil, "is_pid_alive"):
@@ -3076,21 +3138,7 @@ def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:
         except Exception:  # noqa: BLE001
             pass
     if os.name == "nt":
-        try:
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not h:
-                return False
-            try:
-                code = ctypes.c_ulong(0)
-                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return code.value == 259  # STILL_ACTIVE
-                return False
-            finally:
-                k32.CloseHandle(h)
-        except Exception:  # noqa: BLE001
-            return False
+        return _win_pid_alive_fallback(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -3104,7 +3152,7 @@ def _pid_alive(pid: int, worker_home: Optional[str] = None) -> bool:
 
 def _win_proc_start(pid: int, worker_home: Optional[str] = None) -> Optional[int]:
     """获取 Windows 进程创建时刻（整型 epoch 秒）：优先复用唯一实现 worker.osutil.win_proc_start，无共享模块时薄兜底。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     osutil = _load_worker_osutil(worker_home)
     if osutil is not None and hasattr(osutil, "win_proc_start"):
@@ -3141,7 +3189,7 @@ def _win_proc_start(pid: int, worker_home: Optional[str] = None) -> Optional[int
 
 def _win_proc_cmdline(pid: int, worker_home: Optional[str] = None) -> str:
     """获取 Windows 进程命令行或可执行路径：优先复用唯一实现 worker.osutil.win_cmdline，无共享模块时回退 QueryFullProcessImageNameW。"""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return ""
     osutil = _load_worker_osutil(worker_home)
     if osutil is not None and hasattr(osutil, "win_cmdline"):
@@ -3179,7 +3227,7 @@ def _verify_win_agent_pid(info: Optional[Dict[str, Any]], host_id: str, worker_h
     if not isinstance(info, dict):
         return False
     pid = info.get("pid")
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if info.get("host") and str(info["host"]) != str(host_id):
         return False

@@ -788,6 +788,121 @@ def _load_worker_pure() -> Any:
     )
 
 
+def _load_worker_osutil() -> Optional[Any]:
+    """按需加载共用模块 worker/osutil.py（供跨平台进程探活复用唯一实现）；单文件或远端抽取运行时不可得返回 None。"""
+    ns = globals()
+    pkg_cur = ns.get("__package__")
+    if pkg_cur:
+        try:
+            import importlib
+            return importlib.import_module(pkg_cur + ".worker.osutil")
+        except Exception:  # noqa: BLE001
+            pass
+    mod_file = ns.get("__file__")
+    if not mod_file:
+        return None
+    import importlib.util
+    import types
+    base = os.path.dirname(os.path.abspath(mod_file))
+    wdir = os.path.join(base, "worker")
+    op = os.path.join(wdir, "osutil.py")
+    pp = os.path.join(wdir, "pure.py")
+    if not (os.path.isfile(op) and os.path.isfile(pp)):
+        return None
+    try:
+        st_o, st_p = os.stat(op), os.stat(pp)
+        key = "%s:%d:%d:%d:%d" % (wdir, st_o.st_mtime_ns, st_o.st_size, st_p.st_mtime_ns, st_p.st_size)
+        cache = getattr(_load_worker_osutil, "_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(_load_worker_osutil, "_cache", cache)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        pkg_name = "_labmon_ephemeral_worker"
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [wdir]
+        sys.modules[pkg_name] = pkg
+        sp_pure = importlib.util.spec_from_file_location(pkg_name + ".pure", pp)
+        if not (sp_pure and sp_pure.loader):
+            return None
+        m_pure = importlib.util.module_from_spec(sp_pure)
+        sys.modules[pkg_name + ".pure"] = m_pure
+        sp_pure.loader.exec_module(m_pure)
+        sp_os = importlib.util.spec_from_file_location(pkg_name + ".osutil", op)
+        if not (sp_os and sp_os.loader):
+            return None
+        m_os = importlib.util.module_from_spec(sp_os)
+        sys.modules[pkg_name + ".osutil"] = m_os
+        sp_os.loader.exec_module(m_os)
+        cache.clear()
+        cache[key] = m_os
+        return m_os
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _win_pid_alive_fallback(pid: int) -> bool:
+    """单文件脱离 worker/osutil.py 运行且 os.name == 'nt' 时的薄 Win32 探活兜底（绝不调用 os.kill）。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    try:
+        import ctypes
+        win_dll_cls = getattr(ctypes, "WinDLL", None)
+        use_last_err = False
+        k32 = None
+        if win_dll_cls is not None:
+            use_cache = getattr(win_dll_cls, "__module__", None) == "ctypes"
+            cached = getattr(_win_pid_alive_fallback, "_k32_cache", None)
+            if use_cache and cached is not None:
+                k32 = cached
+            else:
+                k32 = win_dll_cls("kernel32", use_last_error=True)
+                try:
+                    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                    k32.OpenProcess.restype = ctypes.c_void_p
+                    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+                    k32.GetExitCodeProcess.restype = ctypes.c_int
+                    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                    k32.CloseHandle.restype = ctypes.c_int
+                except AttributeError:
+                    pass
+                if use_cache:
+                    setattr(_win_pid_alive_fallback, "_k32_cache", k32)
+            use_last_err = use_cache and isinstance(win_dll_cls, type) and isinstance(k32, win_dll_cls)
+        else:
+            windll = getattr(ctypes, "windll", None)
+            k32 = getattr(windll, "kernel32", None) if windll is not None else None
+        if k32 is None:
+            return False
+        if use_last_err:
+            set_err = getattr(ctypes, "set_last_error", None)
+            if callable(set_err):
+                set_err(0)
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = 0
+            get_err = getattr(ctypes, "get_last_error", None)
+            if use_last_err and callable(get_err):
+                err = int(get_err())
+            else:
+                gle = getattr(k32, "GetLastError", None)
+                if callable(gle):
+                    err = int(gle())
+                elif callable(get_err):
+                    err = int(get_err())
+            return err == 5  # ERROR_ACCESS_DENIED
+        try:
+            code = ctypes.c_uint32(0)
+            if k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)):
+                return int(code.value) == 259  # STILL_ACTIVE
+            return False
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def post_push(
     url: str,
     token: str,
@@ -1746,9 +1861,17 @@ def _read_proc_stat(pid: int, proc_root: Optional[str] = None) -> Optional[Tuple
 
 
 def _pid_alive_kill(pid: int) -> bool:
-    """非 Linux 环境回退：通过 os.kill(pid, 0) 检查进程是否仍存在。"""
+    """非 /proc 路径下的跨平台进程探活：优先复用 worker.osutil.is_pid_alive，Windows 单文件走薄 Win32 兜底，绝不调用 os.kill(pid, 0)。"""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    osutil = _load_worker_osutil()
+    if osutil is not None and hasattr(osutil, "is_pid_alive"):
+        try:
+            return bool(osutil.is_pid_alive(pid))
+        except Exception:  # noqa: BLE001
+            pass
+    if os.name == "nt":
+        return _win_pid_alive_fallback(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -1762,6 +1885,8 @@ def _pid_alive_kill(pid: int) -> bool:
 
 def _is_target_alive(pid: int, expected_starttime: Optional[int], proc_root: Optional[str] = None) -> bool:
     """校验补挂目标进程是否仍存活且未被 PID 复用（Linux 校验同 starttime 且非僵尸态 Z）。"""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
     if expected_starttime is not None:
         info = _read_proc_stat(pid, proc_root=proc_root)
         if info is None:

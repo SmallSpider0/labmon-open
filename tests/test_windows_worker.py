@@ -69,6 +69,9 @@ class _FakeKernel32:
         self.terminated_pids = []
         self.alive_pids = {1000, 1001, 1002}
         self.exit_codes = {}
+        self.access_denied_pids = set()
+        self.last_error = 0
+        self.open_calls = []
         self.mem_total = 32 * 1024 ** 3
         self.mem_avail = 20 * 1024 ** 3
         self.sys_idle = 1000 * 100000
@@ -150,11 +153,20 @@ class _FakeKernel32:
 
     def OpenProcess(self, access, inherit, pid):
         pid = int(pid)
-        if pid not in self.alive_pids and pid not in {r[0] for r in self.proc_list} and pid not in self.exit_codes:
+        self.open_calls.append((int(access), bool(inherit), pid))
+        if pid in self.access_denied_pids:
+            self.last_error = OS.ERROR_ACCESS_DENIED
             return 0
+        if pid not in self.alive_pids and pid not in {r[0] for r in self.proc_list} and pid not in self.exit_codes:
+            self.last_error = 87
+            return 0
+        self.last_error = 0
         h = self._alloc()
         self._open_handles[h] = pid
         return h
+
+    def GetLastError(self):
+        return int(self.last_error)
 
     def GetExitCodeProcess(self, h, code_ptr):
         pid = self._open_handles.get(self._hval(h))
@@ -1450,6 +1462,277 @@ class WindowsNoWindowPopupTest(unittest.TestCase):
         self.assertNotIn("& $py @argsList", pyw_branch)
         self.assertIn("& $py @argsList", py_branch)
         self.assertIn("exit $LASTEXITCODE", py_branch)
+
+
+class _StrictWin32PidDll:
+    """模拟 ctypes.WinDLL('kernel32', use_last_error=True)：校验 argtypes/restype、c_void_p 句柄封装与错误码。"""
+
+    def __init__(self, *, alive=(), access_denied=(), exited=None):
+        self.alive = set(alive)
+        self.access_denied = set(access_denied)
+        self.exited = dict(exited or {})
+        self.open_calls = []
+        self.closed = []
+        self.last_error = 0
+        self._handles = {}
+        self._next = 0x100000004  # 超过 32 位边界的高位句柄，验证 c_void_p 零截断
+
+        dll = self
+
+        class _Fn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        def _open(access, inherit, pid):
+            pid = int(pid)
+            dll.open_calls.append((int(access), bool(inherit), pid))
+            if pid in dll.access_denied:
+                dll.last_error = 5
+                return 0
+            if pid not in dll.alive and pid not in dll.exited:
+                dll.last_error = 87
+                return 0
+            dll.last_error = 0
+            h = dll._next
+            dll._next += 4
+            dll._handles[h] = pid
+            return h
+
+        def _get_exit(h, code_ptr):
+            assert isinstance(h, ctypes.c_void_p), f"GetExitCodeProcess 必须传 c_void_p，实际：{type(h)}"
+            pid = dll._handles.get(h.value)
+            if pid is None:
+                return 0
+            code = code_ptr._obj if hasattr(code_ptr, "_obj") else code_ptr
+            code.value = dll.exited[pid] if pid in dll.exited else 259
+            return 1
+
+        def _close(h):
+            assert isinstance(h, ctypes.c_void_p), f"CloseHandle 必须传 c_void_p，实际：{type(h)}"
+            dll.closed.append(h.value)
+            dll._handles.pop(h.value, None)
+            return 1
+
+        self.OpenProcess = _Fn(_open)
+        self.GetExitCodeProcess = _Fn(_get_exit)
+        self.CloseHandle = _Fn(_close)
+
+    def GetLastError(self):
+        return int(self.last_error)
+
+
+class WindowsPidAliveConsolidationTest(unittest.TestCase):
+    """Issue #923：Windows 下全仓进程探活收口回归测试（严禁调用 os.kill(pid, 0)）。"""
+
+    def _forbid_kill(self, *args, **kwargs):
+        raise AssertionError(f"Windows 进程探活严禁调用 os.kill：{args!r} {kwargs!r}")
+
+    def test_osutil_is_pid_alive_windows_semantics_and_no_kill(self):
+        k32 = _FakeKernel32()
+        k32.alive_pids = {1000}
+        k32.access_denied_pids = {4}
+        k32.exit_codes = {2000: 0, 2001: 1}
+
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill):
+            # STILL_ACTIVE (259) -> True，仅请求 PROCESS_QUERY_LIMITED_INFORMATION（不带 SYNCHRONIZE）
+            self.assertTrue(OS.is_pid_alive(1000))
+            self.assertEqual(k32.open_calls[-1], (OS.PROCESS_QUERY_LIMITED_INFORMATION, False, 1000))
+            self.assertFalse(k32.open_calls[-1][0] & OS.SYNCHRONIZE)
+            self.assertEqual(k32._open_handles, {})
+
+            # ERROR_ACCESS_DENIED (5) -> True（与 POSIX PermissionError 对称）
+            self.assertTrue(OS.is_pid_alive(4))
+            self.assertEqual(k32.open_calls[-1], (OS.PROCESS_QUERY_LIMITED_INFORMATION, False, 4))
+
+            # 已退出进程（exit code != 259）与不存在 PID（ERROR_INVALID_PARAMETER=87）-> False
+            self.assertFalse(OS.is_pid_alive(2000))
+            self.assertFalse(OS.is_pid_alive(2001))
+            self.assertFalse(OS.is_pid_alive(999999))
+            self.assertEqual(k32._open_handles, {})
+
+            # bool / 非正 / 非整数 / 超过 DWORD 上限 -> 直接 False，不触发 OpenProcess 也不调 os.kill
+            n_before = len(k32.open_calls)
+            for bad in (True, False, 0, -1, None, "1000", 1.5, 1 << 32):
+                self.assertFalse(OS.is_pid_alive(bad), f"非法 PID {bad!r} 应返回 False")
+            self.assertEqual(len(k32.open_calls), n_before)
+
+            # fixtures.pid_alive 直接复用唯一实现
+            self.assertTrue(FX.pid_alive(1000))
+            self.assertTrue(FX.pid_alive(4))
+            self.assertFalse(FX.pid_alive(True))
+            self.assertFalse(FX.pid_alive(999999))
+
+        # POSIX 分支同样拦截 bool / 非正 PID，绝不把 True 当作 PID 1 探活
+        with mock.patch.dict(os.environ, {"LABMON_OS": "linux"}, clear=False), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill):
+            for bad in (True, False, 0, -5, None, "1"):
+                self.assertFalse(OS.is_pid_alive(bad))
+
+    def test_fleetops_alive_and_op_reuse_osutil_without_os_kill(self):
+        from labmon import fleet as F
+        from labmon import fleetops as FO
+        from labmon import store as ST
+
+        k32 = _FakeKernel32()
+        k32.alive_pids = {4242}
+        k32.access_denied_pids = {4}
+        k32.exit_codes = {5555: 0}
+
+        fcntl_ctx = (
+            mock.patch.object(F, "fcntl", types.SimpleNamespace(LOCK_EX=2, flock=lambda *a, **kw: None))
+            if getattr(F, "fcntl", None) is None
+            else contextlib.nullcontext()
+        )
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_STATE": td}, clear=False), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
+                fcntl_ctx:
+            try:
+                self.assertTrue(FO._alive(4242))
+                self.assertTrue(FO._alive("4242"))
+                self.assertTrue(FO._alive(4))
+                self.assertFalse(FO._alive(5555))
+                self.assertFalse(FO._alive(999999))
+                for bad in (True, False, 0, -1, None, "", "bad", 1.5):
+                    self.assertFalse(FO._alive(bad), f"fleetops._alive({bad!r}) 应返回 False")
+
+                # 真实上游 op() 集成：陈旧死 PID 标记 active=False；异进程活 PID 保持 active=True，全程零 os.kill
+                F.state_dir().mkdir(parents=True, exist_ok=True)
+                (F.state_dir() / "op.json").write_text(json.dumps({
+                    "kind": "renew", "active": True, "pid": 4242, "ids": ["s1"],
+                    "steps": [{"name": "登录", "state": "run", "note": None}],
+                }), encoding="utf-8")
+                self.assertTrue(FO.op()["active"])
+
+                (F.state_dir() / "op.json").write_text(json.dumps({
+                    "kind": "renew", "active": True, "pid": 999999, "ids": ["s1"],
+                    "steps": [{"name": "登录", "state": "run", "note": None}],
+                }), encoding="utf-8")
+                st = FO.op()
+                self.assertFalse(st["active"])
+                self.assertEqual(st["steps"][0]["state"], "err")
+            finally:
+                ST.close_all()
+
+    def test_single_file_modules_windows_reuse_and_standalone_fallback_no_kill(self):
+        from labmon import labmon_agent as LA
+        from labmon import labmon_ephemeral as LE
+        from labmon import probe as PR
+
+        # 1. 仓库同级存在 worker/osutil.py 时优先动态复用唯一实现，零 os.kill
+        k32 = _FakeKernel32()
+        k32.alive_pids = {1234}
+        k32.access_denied_pids = {4}
+        k32.exit_codes = {2345: 0}
+
+        la_osutil = LA._load_worker_osutil()
+        self.assertIsNotNone(la_osutil)
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(OS, "_win_dll", return_value=k32), \
+                mock.patch.object(la_osutil, "_win_dll", return_value=k32), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill):
+            self.assertTrue(LE._pid_alive_kill(1234))
+            self.assertTrue(LE._is_target_alive(1234, None))
+            self.assertTrue(LE._is_pgroup_alive(1234, proc_root="/nonexistent_labmon_proc"))
+            self.assertTrue(LE._pid_alive_kill(4))
+            self.assertFalse(LE._pid_alive_kill(2345))
+            self.assertFalse(LE._pid_alive_kill(True))
+
+            self.assertTrue(PR._pid_alive(1234))
+            self.assertTrue(PR._ps_alive(1234))
+            self.assertTrue(PR._pid_alive(4))
+            self.assertFalse(PR._pid_alive(2345))
+            self.assertFalse(PR._pid_alive(True))
+            self.assertFalse(PR._ps_alive(False))
+
+            self.assertTrue(LA._pid_alive(1234))
+            self.assertTrue(LA._pid_alive(4))
+            self.assertFalse(LA._pid_alive(2345))
+            self.assertFalse(LA._pid_alive(True))
+
+        # 2. 单文件脱离 worker/osutil.py 独立运行（或 osutil 加载返回 None / 抛错）时走薄 Win32 兜底，绝不跌落 os.kill
+        strict = _StrictWin32PidDll(alive={3000}, access_denied={4}, exited={3001: 0, 3002: 2})
+        windll_calls = []
+
+        def fake_windll(name, use_last_error=False):
+            windll_calls.append((name, use_last_error))
+            return strict
+
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
+                mock.patch.object(ctypes, "WinDLL", fake_windll, create=True), \
+                mock.patch.object(LE, "_load_worker_osutil", return_value=None), \
+                mock.patch.object(PR, "_win_osutil", return_value=None), \
+                mock.patch.object(LA, "_load_worker_osutil", return_value=None):
+            for label, fn in (
+                ("labmon_ephemeral._pid_alive_kill", LE._pid_alive_kill),
+                ("labmon_ephemeral._is_target_alive", lambda p: LE._is_target_alive(p, None)),
+                ("labmon_ephemeral._is_pgroup_alive", lambda p: LE._is_pgroup_alive(p, proc_root="/nonexistent_labmon_proc")),
+                ("probe._pid_alive", PR._pid_alive),
+                ("probe._ps_alive", PR._ps_alive),
+                ("labmon_agent._pid_alive", LA._pid_alive),
+            ):
+                self.assertTrue(fn(3000), f"{label} 应对 STILL_ACTIVE 返回 True")
+                self.assertTrue(fn(4), f"{label} 应对 ERROR_ACCESS_DENIED(5) 返回 True")
+                self.assertFalse(fn(3001), f"{label} 应对已退出进程返回 False")
+                self.assertFalse(fn(3002), f"{label} 应对非 259 退出码返回 False")
+                self.assertFalse(fn(999999), f"{label} 应对不存在 PID 返回 False")
+                for bad in (True, False, 0, -1, 1 << 32):
+                    self.assertFalse(fn(bad), f"{label} 应对非法 PID {bad!r} 返回 False")
+
+        # 校验所有单文件兜底均使用 use_last_error=True、显式 c_void_p 声明、仅申请 0x1000 且全部句柄已释放
+        self.assertTrue(windll_calls)
+        self.assertTrue(all(c == ("kernel32", True) for c in windll_calls))
+        self.assertEqual(strict.OpenProcess.restype, ctypes.c_void_p)
+        self.assertEqual(strict.GetExitCodeProcess.argtypes[0], ctypes.c_void_p)
+        self.assertEqual(strict.CloseHandle.argtypes, [ctypes.c_void_p])
+        self.assertTrue(all(acc == 0x1000 for acc, _, _ in strict.open_calls))
+        self.assertEqual(strict._handles, {})
+
+        # 3. 即使 osutil.is_pid_alive 抛异常，单文件模块在 Windows 下也只回退薄 Win32 兜底，绝不跌落 os.kill
+        broken_osutil = types.SimpleNamespace(is_pid_alive=mock.Mock(side_effect=RuntimeError("boom")))
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
+                mock.patch.object(ctypes, "WinDLL", fake_windll, create=True), \
+                mock.patch.object(LE, "_load_worker_osutil", return_value=broken_osutil), \
+                mock.patch.object(PR, "_win_osutil", return_value=broken_osutil), \
+                mock.patch.object(LA, "_load_worker_osutil", return_value=broken_osutil):
+            self.assertTrue(LE._pid_alive_kill(3000))
+            self.assertTrue(PR._pid_alive(3000))
+            self.assertTrue(PR._ps_alive(3000))
+            self.assertTrue(LA._pid_alive(3000))
+
+    def test_colab_relay_remote_source_extracts_pid_alive_cleanly(self):
+        """回归：colab_relay.remote_source() 抽取全部远端入口（含 _pid_alive_kill 调用链）不得引用受限模块全局变量，且抽取源码可独立编译执行。"""
+        from labmon import colab_relay as CR
+
+        CR.remote_source.cache_clear()
+        src_all = CR.remote_source(CR._REMOTE_ENTRIES)
+        ns = {"__name__": "_test_labmon_relay"}
+        exec(compile(src_all, "<test-labmon-relay>", "exec"), ns)
+        for entry in CR._REMOTE_ENTRIES:
+            self.assertIn(entry, ns)
+            built = CR.build_remote_py_source(entry, {})
+            compile(built, f"<test-remote-{entry}>", "exec")
+
+        # 远端抽取命名空间内无 __package__/__file__ 时，Windows 下 _pid_alive_kill 自动走薄 Win32 兜底、绝不调用 os.kill
+        strict = _StrictWin32PidDll(alive={7000}, access_denied={4}, exited={7001: 0})
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os, "kill", side_effect=self._forbid_kill), \
+                mock.patch.object(ctypes, "WinDLL", lambda name, use_last_error=False: strict, create=True):
+            self.assertTrue(ns["_pid_alive_kill"](7000))
+            self.assertTrue(ns["_pid_alive_kill"](4))
+            self.assertFalse(ns["_pid_alive_kill"](7001))
+            self.assertFalse(ns["_pid_alive_kill"](True))
 
 
 if __name__ == "__main__":

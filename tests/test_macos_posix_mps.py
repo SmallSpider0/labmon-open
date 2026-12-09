@@ -572,11 +572,9 @@ class RealDarwinIntegrationTest(unittest.TestCase):
                 end_t = time.time() + 8.0
                 wpid = int(pid_file.read_text().strip()) if pid_file.exists() and pid_file.read_text().strip().isdigit() else 0
                 while wpid and time.time() < end_t:
-                    try:
-                        os.kill(wpid, 0)
-                        time.sleep(0.1)
-                    except OSError:
+                    if not W.is_pid_alive(wpid):
                         break
+                    time.sleep(0.1)
                 if wpid:
                     try:
                         os.kill(wpid, 9)

@@ -49,6 +49,7 @@ from .records import log_events
 from .service import log, notify
 from .state import load_json, save_json, snapshot
 from .users import person_of
+from .worker import osutil as _WOS
 from .workerctl import clear_overrides
 
 LOCK = threading.Lock()
@@ -87,11 +88,17 @@ def boot() -> dict:
 
 
 def _alive(pid) -> bool:
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except (OSError, TypeError, ValueError):
+    """检查 op.json 记录的看板进程是否存活：直接复用跨平台唯一实现 worker.osutil.is_pid_alive。"""
+    if isinstance(pid, bool):
         return False
+    if isinstance(pid, int):
+        return _WOS.is_pid_alive(pid)
+    if isinstance(pid, str):
+        try:
+            return _WOS.is_pid_alive(int(pid.strip()))
+        except ValueError:
+            return False
+    return False
 
 
 def _live(st: dict) -> bool:

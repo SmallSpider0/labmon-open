@@ -19,7 +19,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from fixtures import dead_pid, running_job, usage_row  # noqa: E402
+from fixtures import dead_pid, pid_alive, running_job, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon import probe as P  # noqa: E402
 
@@ -606,9 +606,7 @@ class SharedClaimTest(UnitBase):
                 if os.waitpid(pid, os.WNOHANG) != (0, 0):
                     return
             except ChildProcessError:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
+                if not pid_alive(pid):
                     return
             time.sleep(0.02)
         self.fail("任务进程 %d 没有退出" % pid)
