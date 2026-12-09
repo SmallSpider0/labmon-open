@@ -1813,6 +1813,34 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         j_old_off = self._run("v_old", now - 600, now + 3600, vram_mb=40000.0, use={"v_off": now - 300, "t": now})
         self.assertEqual(self.m.job_reclaim_events(j_old_off, now, self._snap(now, [j_old_off]), vrel_ok=True, tail_min=20.0, end_t=now + 3600), [])
 
+    def test_live_ps_syncs_deps_and_barrier_backfill_ps_guard(self):
+        now = 1_700_000_000.0
+        # 1) P2-4860595451：在跑任务 r0(util=60%, 剩 60m) 被 +2m 拼入的 co(util=60%, 30m) 拖至 +66m，下游 dep1 须同步推迟到 +66m
+        j_r0 = self._run("r0", now, now + 3600, util=60.0)
+        q_dep = [
+            {"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("co", 30.0, util=60.0, deps=["pa/d2"])]},
+            {"key": "q2", "kind": "queue", "project": "pc", "allowed": None, "since": now, "jobs": [self._job("dep1", 10.0, deps=["pb/r0"])]},
+        ]
+        o_dep, _ = self.m.simulate(now, self._snap(now, [j_r0]), q_dep, set(), ends={("pa", "d2"): now + 120, ("pb", "r0"): now + 3600})
+        self.assertEqual({e["name"]: round((e["t0"] - now) / 60, 1) for e in o_dep}, {"co": 2.0, "dep1": 66.0})
+        # 2) P2-4860595503：单机屏障回填 PS 防拖慢（拖慢同伴 + 拖慢自身 durk(2) 均拦截，双卡机自动改落空卡 G1）
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub"}, pw={})
+        j_a = self._run("run_a", now, now + 1800, vram_mb=15000.0, util=70.0)
+        q_big = {"key": "qb", "kind": "queue", "project": "pa", "allowed": None, "since": now - 3600, "jobs": [self._job("big", 30.0, vram=40.0)]}
+        q_bf = {"key": "qs", "kind": "queue", "project": "pb", "allowed": None, "since": now - 600, "jobs": [self._job("s_bf", 5.0, vram=10.0, util=70.0)]}
+        o_b1, _ = self.m.simulate(now, self._snap(now, [j_a]), [q_big, q_bf], set(), pol=pol, use={"pb": 20.0}, cuse={"pb": 20.0})
+        m_b1 = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_b1}
+        self.assertEqual(m_b1["big"], 30.0)
+        self.assertGreaterEqual(m_b1["s_bf"], 60.0)
+        j_b = self._run("run_b", now, now + 1800, gpu="G1", vram_mb=20000.0)
+        o_b2, _ = self.m.simulate(now, self._snap(now, [j_a, j_b], ncards=2), [q_big, q_bf], set(), pol=pol, use={"pb": 20.0}, cuse={"pb": 20.0})
+        by_b2 = {e["name"]: (round((e["t0"] - now) / 60, 1), e["gpus"]) for e in o_b2}
+        self.assertEqual((by_b2["s_bf"], by_b2["big"][0]), ((0.0, ["G1"]), 30.0))
+        dk_s = lambda k: {"min": 20.0 if k <= 1.5 else 40.0}
+        q_self = {"key": "qs", "kind": "queue", "project": "pb", "allowed": None, "since": now - 600, "jobs": [self._job("s_self", 20.0, vram=10.0, durk=dk_s)]}
+        o_bs, _ = self.m.simulate(now, self._snap(now, [self._run("run_a", now, now + 1800, vram_mb=15000.0)]), [q_big, q_self], set(), pol=pol, use={"pb": 20.0}, cuse={"pb": 20.0})
+        self.assertEqual(round((next(e for e in o_bs if e["name"] == "big")["t0"] - now) / 60, 1), 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

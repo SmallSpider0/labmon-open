@@ -486,6 +486,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
+            bar_u = r.get("_bar_until")
             if cs is not None and S.get("cut") and not rx["hold"]:
                 cut_u = S["cut"]
                 _, c_new = _dur_cut_on(rx, S, cs, cache=ps_cache)
@@ -499,6 +500,22 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     cs, why, res = (_S.place(dict(rx, allowed=rem_al), S, t) if len(rem_al) >= rx["ngpu"] else (None, _S.why_of(S, "cut"), False))
                     if cs is not None and _ps_would_exceed(rx, cs, S["jobs"], t, cut_u[0], cache=ps_cache):
                         cs, why, res = None, _S.why_of(S, "cut"), False
+            if cs is not None and bar_u is not None and not rx["hold"]:
+                rx_b, cut_u = rx, S.get("cut")
+                while cs is not None:
+                    d_b, c_b = _dur_cut_on(rx_b, S, cs, cache=ps_cache)
+                    cut_ok = not cut_u or (not (c_b is None and not cut_u[1]) and (c_b is None or _S.fits_before(t, c_b, cut_u[0], 1))
+                                           and not _ps_would_exceed(rx_b, cs, S["jobs"], t, cut_u[0], cache=ps_cache))
+                    if cut_ok and _S.fits_before(t, d_b, bar_u) and not _ps_would_exceed(rx_b, cs, S["jobs"], t, bar_u, cache=ps_cache):
+                        break
+                    S["gholds"].pop(rx["key"], None)
+                    rem_al = _exclude_cards(rx_b, S, cs)
+                    if len(rem_al) < rx_b["ngpu"]:
+                        cs, why, res = None, "让位：同卡拼入会拖过预约屏障", False
+                        S["code"] = "bar_ps"
+                        break
+                    rx_b = dict(rx_b, allowed=rem_al)
+                    cs, why, res = _S.place(rx_b, S, t)
         finally:
             S["gpu_cpu_dyn"] = 0.0
         r["code"] = S["code"]                     # admit 按它认成组留下的（同 Worker.place）
@@ -786,14 +803,14 @@ def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
 
 def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None):
     """PS 速率重算后同步写回任务结束时刻及关联索引（simulate 与 backlog_sched 共用，#920）。"""
-    if y.get("t1") is not None:
+    has_real = y.get("t1") is not None
+    if has_real:
         y["t1"] = new_t1
     elif y.get("est_t1") is not None:
         y["est_t1"] = new_t1
     eo = y.get("_out")
     if eo is not None:
         eo["t1"] = new_t1
-        ends[(eo["project"], eo["name"])] = new_t1
     bk = y.get("_book")
     if bk is not None:
         bk["t1"] = new_t1
@@ -804,6 +821,10 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None):
                     break
     if y.get("_run_ref") is not None:
         y["_run_ref"][2] = new_t1
+    pr = eo["project"] if eo is not None else (y.get("project") or (y["_run_ref"][0] if y.get("_run_ref") is not None else None))
+    nm = eo["name"] if eo is not None else y.get("name")
+    if has_real and pr and nm and not y.get("hold"):
+        ends[(pr, nm)] = new_t1
     if rows is not None and y.get("_row_i") is not None:
         rows[y["_row_i"]][3] = new_t1
     if ends_at is not None and y.get("_ea_i") is not None:
@@ -955,7 +976,8 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             est_t1[str(jidx)] = int(round(float(y["est_t1"])))
         if not y.get("hold") and not y.get("vrel") and _fin(y.get("util")) and float(y["util"]) > 0:
             job_util[str(jidx)] = round(float(y["util"]))
-        recs = [[int(round(float(ev[0]))), ev[1], round(float(ev[2]), 2)]
+        vt_s = int(round(float(y["_vtail_s"]))) if (_fin(y.get("_vtail_s")) and float(y["_vtail_s"]) > 0) else None
+        recs = [[int(round(float(ev[0]))), ev[1], round(float(ev[2]), 2)] + ([vt_s] if ev[1] == "vram" and vt_s else [])
                 for ev in (y.get("reclaim") or ()) if len(ev) >= 3 and _fin(ev[0]) and float(ev[0]) > now]
         if recs:
             rec_map[str(jidx)] = recs
@@ -1006,7 +1028,8 @@ def room_key(v):
     if isinstance(v.get("job_util"), dict):
         extra["job_util"] = {k: round(float(val) / 5) for k, val in v["job_util"].items() if _fin(val)}
     if isinstance(v.get("reclaim"), dict):
-        extra["reclaim"] = {k: [[m(e[0]), e[1], round(float(e[2]))] for e in evs if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2])]
+        extra["reclaim"] = {k: [[m(e[0]), e[1], round(float(e[2]))] + ([m(e[3])] if len(e) >= 4 and _fin(e[3]) else [])
+                                for e in evs if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2])]
                             for k, evs in v["reclaim"].items()}
     mem = v.get("mem")
     anon = v.get("mem_anon")
@@ -1066,7 +1089,12 @@ class _RoomHost:
                 extra_y["util"] = float(jv)
             rvs = rc_map.get(str(n))
             if isinstance(rvs, list):
-                cleaned_r = [[float(e[0]), e[1], float(e[2])] for e in rvs if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2])]
+                cleaned_r = []
+                for e in rvs:
+                    if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2]):
+                        cleaned_r.append([float(e[0]), e[1], float(e[2])])
+                        if e[1] == "vram" and len(e) >= 4 and _fin(e[3]) and float(e[3]) > 0:
+                            extra_y["_vtail_s"] = float(e[3])
                 if cleaned_r:
                     extra_y["reclaim"] = cleaned_r
             if self.ufull_init and (self.nrun is None or n < self.nrun) and (set(gs) & self.ufull_init):
@@ -1495,18 +1523,27 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if hs0:
                     prev_hold[(s["L"]["key"], idx_j)] = list(hs0)
     rmemo, ps_cache = {}, {}
-    run_lane, run_by_name = {}, {}
+    run_lane, run_by_name, ends_by_name = {}, {}, {}
     for s in st:
         lk_s, pr_s = s["L"]["key"], s["L"]["project"]
         for rn in s["run"]:
-            nm = rn[1]
-            run_lane[(pr_s, nm)] = lk_s
-            run_by_name[nm] = lk_s if nm not in run_by_name else (lk_s if run_by_name[nm] == lk_s else None)
+            nm, ent = rn[1], (lk_s, rn)
+            run_lane[(pr_s, nm)] = ent
+            run_by_name[nm] = ent if nm not in run_by_name else (ent if run_by_name[nm] and run_by_name[nm][0] == lk_s and run_by_name[nm][1] is rn else None)
+    for pk_e, nm_e in ends:
+        if pk_e and nm_e:
+            ends_by_name[nm_e] = pk_e if nm_e not in ends_by_name else (pk_e if ends_by_name[nm_e] == pk_e else None)
     for V in H.values():
         for y in (V.own if V.nrun is None else V.own[:V.nrun]):
-            lk_o = run_lane.get((y.get("project"), y.get("name"))) or (run_by_name.get(y.get("name")) if y.get("project") is None else None)
-            if lk_o:
-                y["lane"] = lk_o
+            ent = run_lane.get((y.get("project"), y.get("name"))) or (run_by_name.get(y.get("name")) if y.get("project") is None else None)
+            if ent:
+                y["lane"], y["_run_ref"] = ent
+                if y.get("project") is None:
+                    y["project"] = ent[1][0]
+            elif y.get("project") is None:
+                ep = ends_by_name.get(y.get("name"))
+                if ep:
+                    y["project"] = ep
         _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)
         _ps_init_live(V.own, now, model=V.model, cache=ps_cache, active=V.active_at(now), limit=V.nrun)
 
@@ -1592,8 +1629,18 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             got = V.place(xh, t, end, _spec_done=True, cache=ps_cache)
             if got is not None:
                 if b is not None:
-                    d_real = None if got[2] is None else (got[2] - t) / 60.0
-                    if not _S.fits_before(t, d_real, b[0]) or _ps_would_exceed(xh, got[1], got[0]["jobs"], t, b[0], model=V.model, cache=ps_cache):
+                    xh_b = xh
+                    while got is not None:
+                        d_real = None if got[2] is None else (got[2] - t) / 60.0
+                        if _S.fits_before(t, d_real, b[0]) and not _ps_would_exceed(xh_b, got[1], got[0]["jobs"], t, b[0], model=V.model, cache=ps_cache):
+                            break
+                        rem_al = _exclude_cards(xh_b, got[0], got[1])
+                        if len(rem_al) < xh_b["ngpu"]:
+                            got = None
+                            break
+                        xh_b = dict(xh_b, allowed=rem_al)
+                        got = V.place(xh_b, t, end, _spec_done=True, cache=ps_cache)
+                    if got is None:
                         if bar_hits is not None:
                             bar_hits.add(b[1])
                         if res_hosts is not None:
@@ -1863,7 +1910,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
-            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None, par=L.get("par") or 1)
+            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None, par=L.get("par") or 1, par_lvl=L.get("par_lvl") or 0)
             can_bar = not r["hold"] and (t - best["since"] >= pol["cap"] or x.get("excl") in ("gpu", "host"))
             res_hs = [] if can_bar else None
             own_c = _S.starve_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
@@ -2676,7 +2723,7 @@ class ForecastMixin:
                                  live_ram=live_ram, card_cap_until=card_cap_until)
             lists, views, ends, bl_kw = self.blin
             if any(L["key"] in pars for L in lists):
-                o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
+                o2 += backlog_sched(now, [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
             return o2
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S

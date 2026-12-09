@@ -2445,3 +2445,42 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         fmt = lambda xs: [(e["name"], round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in xs]
         self.assertEqual(fmt(o_rec), fmt(o_ctl))
         self.assertEqual(dict((x[0], x[1]) for x in fmt(o_rec))["big_wait"], 66.0)
+
+    def test_codex_p2_vown_sync_vtail_shared_room_and_par_lvl(self):
+        # 复审回归：P2-4860595451(V.own PS 同步并行窗口与依赖) / P2-4860595465(shared_room 传 _vtail_s) / P2-4860595488(par_lvl 补位)
+        now = T
+        # 1) V.own r0(util=60%, 剩 60m) 被 +2m 拼入的 co(util=60%, 30m) 拖至 +66m -> 同清单 par=1 下一行与下游依赖均须等到 +66m
+        v_own = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 1,
+                 "jobs": [[now, now + 3600, "r0", [0], [15000.0], 4.0, 2.0, 1, None, None, 0, 0, []]], "job_util": {"0": 60}}
+        o1, _ = self.m.backlog_sched(now, [
+            {"key": "qa", "project": "pa", "par": 1, "since": now, "run": [("pa", "r0", now + 3600)], "hosts": ["h0"], "jobs": [row("a_next", 10, vram=10.0)]},
+            {"key": "qb", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [dict(row("co", 30, vram=10.0, deps=["pb/d2"]), util=60.0)]},
+            {"key": "qc", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("d_after", 10, vram=10.0, deps=["pa/r0"])]},
+        ], {"h0": v_own}, ends={("pb", "d2"): now + 120, ("pa", "r0"): now + 3600})
+        m1 = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o1}
+        self.assertEqual((m1["a_next"], m1["d_after"]), (66.0, 66.0))
+        # 2) shared_room 保留 _vtail_s(4 元组) 随 PS 从 +43m 推迟至 +49m，且与实测 v_off 固定 3 元组区分 room_key 且不随 PS 漂移
+        snap_b = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 48000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                  "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                  "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}}
+        j_t = {"key": "j0", "name": "r0", "project": "pa", "t0": now, "t1": now + 3600, "gpus": ["G0"], "vram": {"G0": 35000.0},
+               "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "util": 60.0,
+               "reclaim": [[now + 2580.0, "vram", 0.0]], "_vtail_s": 1020.0}
+        j_f = dict(j_t)
+        j_f.pop("_vtail_s")
+        sr_t = self.m.shared_room(snap_b, [j_t], now, nrun=1)
+        sr_f = self.m.shared_room(snap_b, [j_f], now, nrun=1)
+        self.assertEqual((len(sr_t["reclaim"]["0"][0]), len(sr_f["reclaim"]["0"][0])), (4, 3))
+        self.assertNotEqual(self.m.room_key(sr_t), self.m.room_key(sr_f))
+        l_vt = [{"key": "q1", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [dict(row("co", 30, vram=10.0, deps=["pa/d2"]), util=60.0)]},
+                {"key": "q2", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("big_v", 10, vram=35.0)]}]
+        ot, _ = self.m.backlog_sched(now, l_vt, {"h0": sr_t}, ends={("pa", "d2"): now + 120})
+        of, _ = self.m.backlog_sched(now, l_vt, {"h0": sr_f}, ends={("pa", "d2"): now + 120})
+        self.assertEqual(round((next(e for e in ot if e["name"] == "big_v")["t0"] - now) / 60, 1), 49.0)
+        self.assertEqual(round((next(e for e in of if e["name"] == "big_v")["t0"] - now) / 60, 1), 43.0)
+        # 3) P2-4860595488：backlog_sched 透传 par_lvl，par=3/par_lvl=3 在吃满卡上 0m 补位放行，par_lvl=0 拦至 +30m
+        vf = {"cards": [[0, 48000.0, 48000.0, "f"]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 1,
+              "jobs": [[now - 60, now + 1800, "hot", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]], "job_util": {"0": 92}}
+        o_lv, _ = self.m.backlog_sched(now, [{"key": "ql", "project": "pa", "par": 3, "par_lvl": 3, "since": now, "run": [("pa", "hot", now + 1800)], "hosts": ["h0"], "jobs": [row("jf", 20, vram=10.0)]}], {"h0": vf})
+        o_no, _ = self.m.backlog_sched(now, [{"key": "ql", "project": "pa", "par": 3, "since": now, "run": [("pa", "hot", now + 1800)], "hosts": ["h0"], "jobs": [row("jf", 20, vram=10.0)]}], {"h0": vf})
+        self.assertEqual((round((o_lv[0]["t0"] - now) / 60), round((o_no[0]["t0"] - now) / 60)), (0, 30))

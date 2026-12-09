@@ -1613,7 +1613,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pos["starve"] = round(sv / 60)
         elif r_sh_why:
             pos["starve_hold"] = r_sh_why
-        if barrier and not hold(r):
+        bar_act = bool(barrier and not hold(r))
+        if bar_act:
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
                 bpos["until"] = until and round(until)
@@ -1624,9 +1625,17 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                     "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue
+            r["_bar_until"] = until
         if before is not None:
             before(r, left)
-        res = place(r)
+        try:
+            res = place(r)
+        finally:
+            if bar_act:
+                r.pop("_bar_until", None)
+        if bar_act and res is not None and r.get("code") == "bar_ps":
+            out.append((r, res[0], dict(pos, behind=[barrier["project"], barrier["name"]])))
+            continue
         if res is SKIP or res is SKIP_ACTIVE:
             # 仅在锁内确认存在同口径活跃非占位 GPU 认领（SKIP_ACTIVE）时更新活跃主体；行已删/刚标完/无 GPU 认领（SKIP）绝不误扣防饿死名额（#876）
             if res is SKIP_ACTIVE:
