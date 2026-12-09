@@ -560,4 +560,31 @@ module.exports = function register(ctx) {
     c.L.pointerdown[0](er);
     ok(er.prevented === false, "右键 pointerdown 不应拦默认行为");
   });
+  t("timeline", "#905 总览时间线拖动过画缓冲（B.k=1）照常多画缓冲区内容但不污染图例 seen", () => {
+    const D0 = clone(OV);
+    D0.hosts[0].lease_end = NOW + 4 * H;
+    D0.occ = {
+      "srv-a": [
+        {p: "proj-a", n: "buf_failed_job", lane: "车道 1", t0: NOW - 5 * H, t1: NOW - 4 * H, g: [0], st: "failed"},
+        {p: "proj-a", n: "vis_run_job", lane: "车道 1", t0: NOW - H, t1: NOW + H, g: [0], st: "run"},
+      ],
+      "srv-b": [],
+    };
+    const C = ovCtx(D0, RR, "#/");
+    run(C, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    ok(run(C, "TL.pb.k") === 0, "静止帧应无过画缓冲");
+    const key0 = el(C, "tlkey").innerHTML;
+    has(key0, "在跑", "静止帧图例应含当前可视窗口内的在跑条");
+    ok(!key0.includes(">失败<") && !key0.includes("到期截止"), `静止帧图例不应含窗口外条目：${key0}`);
+    // 开启拖动过画缓冲（B.k = 1，缓冲区间 [NOW - 6H, NOW + 6H] 覆盖 buf_failed_job 与 lease_end）
+    run(C, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
+    ok(run(C, "TL.pb.k") === 1, "拖动平移应启用过画缓冲");
+    const svg1 = el(C, "tlbox").innerHTML, key1 = el(C, "tlkey").innerHTML;
+    has(svg1, "buf_failed_job", "过画缓冲仍应绘制缓冲区内的任务条以支持平滑平移");
+    has(svg1, "tl-expiry", "过画缓冲仍应绘制缓冲区内的到期线");
+    ok(key1 === key0, `总览拖动过画态图例不应闪现窗口外条目：\n静止=${key0}\n拖动=${key1}`);
+    // 松手后恢复静止帧
+    run(C, "TL.d = null; TL.lk = null; drawTimeline()");
+    ok(run(C, "TL.pb.k") === 0 && el(C, "tlkey").innerHTML === key0, "松手后图例应与静止/拖动帧一致");
+  });
 };

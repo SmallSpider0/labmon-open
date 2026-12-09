@@ -1878,4 +1878,72 @@ module.exports = function register(ctx) {
     SE.hosts.find(h => h.gpus?.length).gpus[0].name = "A100 " + BAD;
     clean(app(pjCtx(SE, EVN)), "#889 多卡项目页 XSS 转义");
   });
+  t("project", "#905 项目页「依赖线」按钮按同项目依赖稳定常驻，拖动过画缓冲不污染图例", () => {
+    const S = clone(PJ);
+    const l0 = S.lanes[0].id, l1 = (S.lanes[1] || S.lanes[0]).id;
+    S.hosts[0].lease_end = NOW + 4 * H;
+    S.jobs = [
+      {id: "dep_up", lane: l0, group: "alpha_", status: "done", start_ts: NOW - 5 * H, end_ts: NOW - 4 * H, dur_min: 60},
+      {id: "dep_fail_buf", lane: l0, group: "alpha_", status: "failed", start_ts: NOW - 4.5 * H, end_ts: NOW - 4 * H, dur_min: 30},
+      {id: "dep_dn", lane: l1, group: "alpha_", status: "running", start_ts: NOW - H, eta_ts: NOW + H, elapsed_min: 60, remaining_min: 60, dur_min: 120, deps: [[S.id, "dep_up"]]},
+    ];
+    S.attempts = [{lane: l0, name: "dep_fail_buf", t0: NOW - 4.8 * H, t1: NOW - 4.6 * H}];
+    const ev = clone(EVN);
+    ev.events = {
+      [S.hosts[0].id]: [
+        {t: NOW - 5 * H, kind: "override", okind: "drain", act: "add", msg: "缓冲区 drain"},
+        {t: NOW - 4 * H, kind: "override", okind: "drain", act: "del", msg: "撤销 drain"},
+        {t: NOW - 3.5 * H, kind: "renew", msg: "缓冲区续租"},
+        {t: NOW - 1.5 * H, kind: "host_down", msg: "可视窗口掉线"},
+        {t: NOW - H, kind: "host_up", msg: "恢复"},
+      ],
+    };
+    ev.occ = {
+      [S.hosts[0].id]: [
+        {p: "proj-b", n: "buf_fail", lane: "车道 1", t0: NOW - 5 * H, t1: NOW - 4 * H, g: [0], st: "failed"},
+        {p: "proj-b", n: "vis_run", lane: "车道 1", t0: NOW - H, t1: NOW + H, g: [0], st: "run"},
+      ],
+    };
+    S.history = [
+      {t: NOW - 5 * H, host: S.hosts[0].id, ok: true, util: [80], busy: [80], cpu_pct: 50},
+      {t: NOW - 4.5 * H, host: S.hosts[0].id, ok: true, util: [82], busy: [82], cpu_pct: 55},
+    ];
+    S.util_hourly = {}; S.cpu_hourly = {};
+    const A = pjCtx(S, ev); app(A);
+    run(A, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    ok(run(A, "TL.pb.k") === 0, "静止帧应无过画缓冲");
+    const bar0 = el(A, "tlbar").innerHTML, key0 = el(A, "tlkey").innerHTML;
+    has(bar0, 'data-tldep aria-pressed="true"', "存在同项目依赖时即使一端在窗口外也应稳定显示「依赖线」按钮");
+    has(key0, "连不上", "静止帧可视窗口内事件带应正常进图例");
+    for (const label of ["依赖（after=）", ">失败<", "重开/重排", "暂停/drain/续租", "到期截止", "他项失败", "失败尝试", "GPU 利用率", "CPU 占用"]) {
+      ok(!key0.includes(label), `静止帧窗口外缓冲元素不应进图例：${label}`);
+    }
+    // 开启拖动过画缓冲（B.k = 1，左/右各多画 4H，覆盖 [NOW - 6H, NOW + 6H]）
+    run(A, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
+    ok(run(A, "TL.pb.k") === 1, "拖动平移应启用过画缓冲 B.k=1");
+    const svg1 = el(A, "tlbox").innerHTML, bar1 = el(A, "tlbar").innerHTML, key1 = el(A, "tlkey").innerHTML;
+    has(svg1, 'data-a="dep_up" data-b="dep_dn"', "拖动过画缓冲应照常绘制缓冲区内依赖边供平移层露出");
+    has(svg1, "buf_fail", "拖动过画缓冲应照常绘制缓冲区内他项占用条");
+    has(svg1, "缓冲区续租", "拖动过画缓冲应照常绘制缓冲区内主机竖线");
+    has(svg1, "缓冲区 drain", "拖动过画缓冲应照常绘制缓冲区内事件色带");
+    has(bar1, 'data-tldep aria-pressed="true"', "拖动过画态「依赖线」按钮应保持存在");
+    ok(key1 === key0, `拖动过画态图例不应闪现窗口外条目：\n静止=${key0}\n拖动=${key1}`);
+    // 松手恢复静止帧（B.k = 0）
+    run(A, "TL.d = null; TL.lk = null; drawTimeline()");
+    ok(run(A, "TL.pb.k") === 0, "松手后应回到无过画缓冲");
+    const bar2 = el(A, "tlbar").innerHTML, key2 = el(A, "tlkey").innerHTML;
+    has(bar2, 'data-tldep aria-pressed="true"', "松手后「依赖线」按钮不得消失");
+    ok(key2 === key0, "松手后图例应与静止/拖动帧完全一致");
+    // 拉宽视窗使依赖边两端均可见时，图例正常列出依赖
+    run(A, `TL.v = {a: ${-6 * H}, b: ${2 * H}}; drawTimeline()`);
+    has(el(A, "tlkey").innerHTML, "依赖（after=）", "依赖边两端均在可视窗口内时图例应显示依赖");
+    // 仅跨项目依赖或无依赖项目：静止与拖动过画态均不显示「依赖线」按钮
+    const Sx = clone(S);
+    Sx.jobs.forEach(j => { j.deps = j.id === "dep_dn" ? [["other-proj", "ext_job"]] : undefined; });
+    const Ax = pjCtx(Sx, ev); app(Ax);
+    run(Ax, `TL.v = {a: ${-2 * H}, b: ${2 * H}}; drawTimeline()`);
+    ok(!el(Ax, "tlbar").innerHTML.includes("data-tldep"), "仅跨项目依赖时静止态不应显示「依赖线」按钮");
+    run(Ax, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
+    ok(!el(Ax, "tlbar").innerHTML.includes("data-tldep"), "仅跨项目依赖时拖动过画态也不应显示「依赖线」按钮");
+  });
 };
