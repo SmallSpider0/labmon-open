@@ -945,9 +945,13 @@ pool = "pool-pub"
                 '[[hosts]]\nid = "mine1"\nlabel = "自用机"\nssh = "root@198.51.100.10"\nport = 15100\n'
                 'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
                 'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\nplatform_job = "ME"\nplatform_pool = "priv"\nlease_days = 10\n'
+                '[[hosts]]\nid = "h_legacy_plat"\nlabel = "显式平台异名升格机"\nssh = "root@198.51.100.25"\nport = 15005\n'
+                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\n'
                 '[fleet]\nplatform = "http://127.0.0.1:9/"\nplatform_user = "u"\nprivate_pools = ["priv"]\npublic_max = 4\nlease_days = 10\n'
                 '[[fleet.servers]]\nid = "fsrv_promo"\nholder = "AA"\njob = "AA"\nssh = "root@198.51.100.21"\nport = 15001\npool = "priv"\n'
                 'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n'
+                '[[fleet.servers]]\nid = "fsrv_legacy_plat"\nholder = "EE"\njob = "JOB_EE"\nssh = "root@198.51.100.25"\nport = 15005\npool = "priv"\n'
                 '[[fleet.servers]]\nid = "fsrv_plain"\nholder = "DD"\njob = "DD"\nssh = "root@198.51.100.24"\nport = 15004\npool = "pub"\n',
                 encoding="utf-8",
             )
@@ -973,15 +977,19 @@ pool = "pool-pub"
                 }
                 entry_promo = O._host_entry(active["fsrv_promo"], {"status": st_promo, "clock": int(now)}, None, False, None, Path(td), now)
                 entry_promo.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
+                entry_legacy = O._host_entry(active["h_legacy_plat"], {"status": st_promo, "clock": int(now)}, None, False, None, Path(td), now)
+                entry_legacy.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
+                self.assertEqual((entry_legacy.get("platform") or {}).get("fleet_id"), "fsrv_legacy_plat")
                 ST.save_json(F.state_file("state.json"), {
                     "fsrv_plain": {"last": now - 60, "started": now - 7200, "sample": {"t": now - 60, "state": "idle", "work": [], "gpus": [{"i": 0, "util": 0, "used": 100, "total": 80000}]}},
                 })
-                fv = FV.view([entry_promo], t=now, cfg=F.conf())
+                fv = FV.view([entry_promo, entry_legacy], t=now, cfg=F.conf())
                 ov = SN.overview()
-                ov["hosts"] = [entry_promo]
+                ov["hosts"] = [entry_promo, entry_legacy]
                 ov["fleet"]["servers"] = fv["servers"]
                 ov["fleet"]["mine"] = fv["mine"]
                 ov["fleet"]["quota"] = fv["quota"]
+                ov["fleet"]["ops"]["op"] = {"active": True, "kind": "renew", "ids": ["fsrv_legacy_plat"], "label": "显式平台异名升格机", "steps": [{"name": "停旧作业", "state": "run"}]}
                 src = collect.render_page("overview.html", ov)
                 js = (
                     "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
@@ -992,6 +1000,11 @@ pool = "pool-pub"
                     "const hd=run(w, 'hostDrawer(\"fsrv_promo\")');\n"
                     "const sd=run(w, 'srvDrawer(\"fsrv_promo\")');\n"
                     "const ask=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_promo\",ack:false}; const s=renewAsk(srvById(\"fsrv_promo\")); POP=null; return s; })()');\n"
+                    "const legSrv=run(w, 'srvForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))?.id || null');\n"
+                    "const legOp=run(w, '!!renewOpForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))');\n"
+                    "const legBtns=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const b=renewBtns(D.hosts.find(e=>e.id===\"h_legacy_plat\")); D.fleet.ops.op=saved; return b; })()');\n"
+                    "const legHd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=hostDrawer(\"h_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
+                    "const legSd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=srvDrawer(\"fsrv_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
                     "const plainSd=run(w, 'srvDrawer(\"fsrv_plain\")');\n"
                     "const plainAsk=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_plain\",ack:false}; const s=renewAsk(srvById(\"fsrv_plain\")); POP=null; return s; })()');\n"
                     "console.log(JSON.stringify({\n"
@@ -1002,6 +1015,11 @@ pool = "pool-pub"
                     "  askWorker: ask.includes('等 ssh、拉起 worker'),\n"
                     "  askAffects: ask.includes('管整台主机：'),\n"
                     "  askLossHold: ask.includes('续租完先不恢复放行'),\n"
+                    "  legSrvOk: legSrv === 'fsrv_legacy_plat',\n"
+                    "  legOpOk: legOp === true,\n"
+                    "  legBtnsRenew: legBtns.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legBtns.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
+                    "  legHdRenew: legHd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"'),\n"
+                    "  legSdRenew: legSd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legSd.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
                     "  plainNoReserve: !plainSd.includes('data-kind=\"reserve\"'),\n"
                     "  plainNoWorker: !plainSd.includes('<b>worker</b>'),\n"
                     "  plainKa: plainAsk.includes('ssh 上去开保活'),\n"

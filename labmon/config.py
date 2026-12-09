@@ -479,11 +479,31 @@ def _ssh_port_pair(h: dict) -> tuple[str, int] | None:
     return ssh, port
 
 
-def _fleet_conflict_hosts(hosts: list[dict]) -> tuple[set[str], set[tuple[str, int]]]:
-    """[[hosts]] 已显式配置的主机 id 集合与在用 (ssh, port) 集合：组内服务器命中任一项时尊重 [[hosts]] 不重复覆盖。"""
-    ids = {str(h["id"]) for h in hosts if "id" in h}
-    pairs = {p for h in hosts if not h.get("returned") and (p := _ssh_port_pair(h))}
-    return ids, pairs
+def _host_fleet_match_kind(h: dict | None, s: dict | None, *, include_returned: bool = False) -> int:
+    """判断 [[hosts]] 条目 h 与 [[fleet.servers]] 条目 s 是否关联（唯一核心规则，#907）：
+    返回匹配优先级：3=显式 fleet_server 指向 s['id']，2=同 id，1=同 (ssh, port)，0=不匹配。
+    - 严格排除虚拟/借用条目（ephemeral / member_auto / 直接借用 guest）与自用槽位（mine）；
+    - include_returned=False（在用升格判定）：已归还主机一律返回 0；
+    - include_returned=True（清单占位与历史归属判定）：已归还主机仍按 fleet_server / 同 id 匹配，
+      但绝不按 (ssh, port) 匹配（旧机归还后同地址可由新机复用）。"""
+    if not isinstance(h, dict) or not isinstance(s, dict) or s.get("mine"):
+        return 0
+    if h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
+        return 0
+    returned = bool(h.get("returned"))
+    if returned and not include_returned:
+        return 0
+    sid = str(s.get("id") or "")
+    if sid:
+        if str(h.get("fleet_server") or "") == sid:
+            return 3
+        if str(h.get("id") or "") == sid:
+            return 2
+    if not returned:
+        hp = _ssh_port_pair(h)
+        if hp is not None and hp == _ssh_port_pair(s):
+            return 1
+    return 0
 
 
 def _is_direct_borrow_host(h: dict | None) -> bool:
@@ -516,55 +536,44 @@ def _read_hosts_raw() -> list[dict]:
     return [h for h in (d.get("hosts") or []) if isinstance(h, dict) and h.get("id")]
 
 
-def fleet_server_for_host(h: dict | None, servers: list[dict] | None = None) -> dict | None:
-    """给定 [[hosts]] 主机条目，反查关联的 [[fleet.servers]] 条目（唯一实现，#907）：
-    - 严格排除临时主机（ephemeral）、组员自动接入（member_auto）与直接借用（guest）；
-    - 优先按 fleet_server / 同 id 匹配，其次（未归还时）按同 (ssh, port) 匹配（兼容历史未写 platform_kind 的旧配置，全部旧清单补齐后可删）。"""
-    if not isinstance(h, dict) or h.get("ephemeral") or _is_member_host(h) or _is_direct_borrow_host(h):
+def host_for_fleet_server(s: dict | None, raw_hosts: list[dict] | None = None, *, include_returned: bool = False) -> dict | None:
+    """给定 [[fleet.servers]] 一项，复用唯一核心关联规则查找匹配的 [[hosts]] 条目（唯一实现，#907）：
+    - 优先级：显式 fleet_server > 同 id > 在用同 (ssh, port)；
+    - include_returned=False：仅返回在用常驻主机（promoted_fleet_host 使用）；
+    - include_returned=True：含已归还的同 id 占位条目（member_manage_state 的 hosted 判定使用）。"""
+    if not isinstance(s, dict) or s.get("mine"):
+        return None
+    hs = _read_hosts_raw() if raw_hosts is None else [h for h in raw_hosts if isinstance(h, dict)]
+    best, best_rank = None, 0
+    for h in hs:
+        rank = _host_fleet_match_kind(h, s, include_returned=include_returned)
+        if rank > best_rank:
+            best, best_rank = h, rank
+            if rank == 3:
+                break
+    return best
+
+
+def fleet_server_for_host(h: dict | None, servers: list[dict] | None = None, *, include_returned: bool = True) -> dict | None:
+    """给定 [[hosts]] 主机条目，复用唯一核心关联规则反查关联的 [[fleet.servers]] 条目（唯一实现，#907）：
+    - 优先级：显式 fleet_server > 同 id > 在用同 (ssh, port)（兼容历史未写 platform_kind 的旧配置，全部旧清单补齐后可删）；
+    - 默认 include_returned=True：已归还主机仍按 fleet_server / 同 id 保留平台归属，绝不按 (ssh, port) 匹配。"""
+    if not isinstance(h, dict):
         return None
     srvs = _read_fleet_servers_raw() if servers is None else [s for s in servers if isinstance(s, dict) and s.get("id")]
-    if not srvs:
-        return None
-    fid = str(h.get("fleet_server") or "")
-    if fid:
-        hit = next((s for s in srvs if str(s.get("id") or "") == fid), None)
-        if hit is not None:
-            return hit
-    hid = str(h.get("id") or "")
-    if hid:
-        hit = next((s for s in srvs if str(s.get("id") or "") == hid), None)
-        if hit is not None:
-            return hit
-    if not h.get("returned"):
-        pair = _ssh_port_pair(h)
-        if pair is not None:
-            return next((s for s in srvs if _ssh_port_pair(s) == pair), None)
-    return None
+    best, best_rank = None, 0
+    for s in srvs:
+        rank = _host_fleet_match_kind(h, s, include_returned=include_returned)
+        if rank > best_rank:
+            best, best_rank = s, rank
+            if rank == 3:
+                break
+    return best
 
 
 def promoted_fleet_host(s: dict | None, raw_hosts: list[dict] | None = None) -> dict | None:
-    """给定 [[fleet.servers]] 一项，查找其在 [[hosts]] 中对应的在用常驻主机条目（唯一实现，#907）：
-    - 自用主机（mine=True）直接返回 None（它本身来自 fleetboot.mine，不在 [[fleet.servers]] 升格链路）；
-    - 严格排除已归还（returned）、临时（ephemeral）、组员自动接入（member_auto）与直接借用（guest）；
-    - 优先同 id 匹配，其次同 (ssh, port) 匹配，未升格的普通组内他人机返回 None。"""
-    if not isinstance(s, dict) or s.get("mine"):
-        return None
-    hs = _read_hosts_raw() if raw_hosts is None else [h for h in raw_hosts if isinstance(h, dict) and h.get("id")]
-    if not hs:
-        return None
-    active = [h for h in hs if not h.get("returned") and not h.get("ephemeral")
-              and not _is_member_host(h) and not _is_direct_borrow_host(h)]
-    if not active:
-        return None
-    sid = str(s.get("id") or "")
-    if sid:
-        hit = next((h for h in active if str(h.get("id") or "") == sid), None)
-        if hit is not None:
-            return hit
-    pair = _ssh_port_pair(s)
-    if pair is not None:
-        return next((h for h in active if _ssh_port_pair(h) == pair), None)
-    return None
+    """给定 [[fleet.servers]] 一项，复用唯一核心关联规则查找其在 [[hosts]] 中对应的在用常驻主机条目（唯一实现，#907）。"""
+    return host_for_fleet_server(s, raw_hosts=raw_hosts, include_returned=False)
 
 
 def is_promoted_fleet(s: dict | None, raw_hosts: list[dict] | None = None) -> bool:
@@ -580,7 +589,7 @@ def fleet_host_id(s: dict | None, raw_hosts: list[dict] | None = None) -> str:
     if s.get("mine"):
         return str(s.get("id") or "")
     h = promoted_fleet_host(s, raw_hosts=raw_hosts)
-    return str(h["id"]) if h is not None else str(s.get("id") or "")
+    return str(h.get("id") or "") if h is not None and h.get("id") else str(s.get("id") or "")
 
 
 def is_scm_slot(s: dict | None, raw_hosts: list[dict] | None = None) -> bool:
@@ -842,12 +851,9 @@ def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None
     if links is None:
         from .users import people_of
         links = people_of()
-    sid = str(s.get("id") or "")
     holder = str(s.get("holder") or "")
     acct = _member_account(holder, links)
-    ids, pairs = _fleet_conflict_hosts(hosts)
-    pair = _ssh_port_pair(s)
-    hosted = sid in ids or (pair is not None and pair in pairs)
+    hosted = host_for_fleet_server(s, raw_hosts=hosts, include_returned=True) is not None
     is_borrowed = bool(s.get("borrow_since")) and not s.get("borrow_returned")
     opt_out = s.get("manage") is False
     worker_up = bool((snap_e or {}).get("worker_up"))

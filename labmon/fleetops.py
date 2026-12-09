@@ -421,11 +421,7 @@ def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
     for s in hosted_srvs:
         sid = str(s["id"])
         hosted_ids.append(sid)
-        h = next((x for x in raw_hosts if str(x.get("id") or "") == sid), None)
-        if h is None:
-            pair = C._ssh_port_pair(s)
-            if pair is not None:
-                h = next((x for x in raw_hosts if not x.get("returned") and C._ssh_port_pair(x) == pair), None)
+        h = C.host_for_fleet_server(s, raw_hosts, include_returned=True)
         hid = str(h.get("id") or "") if h is not None else ""
         if sid in pooled_ids or (hid and hid in pooled_ids):
             any_in_pool = True

@@ -697,6 +697,103 @@ pool = "{PUB}"
                 self.assertEqual(res7, ["fsrv_def7"])
                 self.assertIsNotNone(e7.get("auto_res"))
 
+    def test_unified_host_fleet_matching_equivalence(self):
+        """#907 P1 唯一实现回归：底层关联函数 host_for_fleet_server 在 include_returned=True/False 下
+        与 member_manage_state / fleet_server_for_host / promoted_fleet_host 严格等价，且旧重复实现 _fleet_conflict_hosts 已删。"""
+        self.assertFalse(hasattr(CF, "_fleet_conflict_hosts"))
+        s_same_act = {"id": "s_act", "holder": "甲", "ssh": "root@198.51.100.41", "port": 15041, "pool": PRIV}
+        s_same_ret = {"id": "s_ret", "holder": "乙", "ssh": "root@198.51.100.42", "port": 15042, "pool": PRIV}
+        s_addr_act = {"id": "s_addr", "holder": "丙", "ssh": "root@198.51.100.43", "port": 15043, "pool": PRIV}
+        s_addr_ret = {"id": "s_addr_ret", "holder": "丁", "ssh": "root@198.51.100.44", "port": 15044, "pool": PRIV}
+        s_ptr = {"id": "s_ptr", "holder": "戊", "ssh": "root@198.51.100.45", "port": 15045, "pool": PRIV}
+        s_none = {"id": "s_none", "holder": "己", "ssh": "root@198.51.100.46", "port": 15046, "pool": PRIV}
+        s_mine = {"id": "s_act", "holder": "甲", "ssh": "root@198.51.100.41", "port": 15041, "pool": PRIV, "mine": True}
+        srvs = [s_same_act, s_same_ret, s_addr_act, s_addr_ret, s_ptr, s_none]
+
+        h_same_act = {"id": "s_act", "ssh": "root@198.51.100.41", "port": 15041}
+        h_same_ret = {"id": "s_ret", "ssh": "root@198.51.100.42", "port": 15042, "returned": "2026-01-01 00:00"}
+        h_addr_act = {"id": "h_renamed_43", "ssh": "ROOT@198.51.100.43", "port": 15043}
+        h_addr_ret = {"id": "h_old_44", "ssh": "root@198.51.100.44", "port": 15044, "returned": "2026-01-01 00:00"}
+        h_ptr = {"id": "h_ptr_45", "ssh": "root@198.51.100.99", "port": 15099, "fleet_server": "s_ptr"}
+        h_ephem = {"id": "s_none", "ssh": "root@198.51.100.46", "port": 15046, "ephemeral": True}
+        h_ma = {"id": "s_none", "ssh": "root@198.51.100.46", "port": 15046, "member_auto": True}
+        h_guest = {"id": "s_none", "ssh": "root@198.51.100.46", "port": 15046, "borrow": {"holder": "己"}}
+        raw_hosts = [h_same_act, h_same_ret, h_addr_act, h_addr_ret, h_ptr, h_ephem, h_ma, h_guest]
+        links = {"u1": ("甲", None), "u2": ("乙", None), "u3": ("丙", None), "u4": ("丁", None), "u5": ("戊", None), "u6": ("己", None)}
+
+        # 同 id 在用：include_returned=True/False 均命中，hosted=True，promoted 命中，反查命中
+        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=True), h_same_act)
+        self.assertIs(CF.host_for_fleet_server(s_same_act, raw_hosts, include_returned=False), h_same_act)
+        self.assertIs(CF.promoted_fleet_host(s_same_act, raw_hosts), h_same_act)
+        self.assertTrue(CF.member_manage_state(s_same_act, raw_hosts, links=links)["hosted"])
+        self.assertIs(CF.fleet_server_for_host(h_same_act, srvs), s_same_act)
+
+        # 同 id 已归还：include_returned=True 与 member_manage_state.hosted=True 保留 id 占位，但 promoted / include_returned=False 返回 None
+        self.assertIs(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=True), h_same_ret)
+        self.assertIsNone(CF.host_for_fleet_server(s_same_ret, raw_hosts, include_returned=False))
+        self.assertIsNone(CF.promoted_fleet_host(s_same_ret, raw_hosts))
+        self.assertTrue(CF.member_manage_state(s_same_ret, raw_hosts, links=links)["hosted"])
+        self.assertIs(CF.fleet_server_for_host(h_same_ret, srvs), s_same_ret)
+        self.assertIsNone(CF.fleet_server_for_host(h_same_ret, srvs, include_returned=False))
+
+        # 异名同 (ssh, port) 在用：include_returned=True/False 均命中，hosted=True，promoted 命中，反查命中
+        self.assertIs(CF.host_for_fleet_server(s_addr_act, raw_hosts, include_returned=True), h_addr_act)
+        self.assertIs(CF.host_for_fleet_server(s_addr_act, raw_hosts, include_returned=False), h_addr_act)
+        self.assertIs(CF.promoted_fleet_host(s_addr_act, raw_hosts), h_addr_act)
+        self.assertTrue(CF.member_manage_state(s_addr_act, raw_hosts, links=links)["hosted"])
+        self.assertIs(CF.fleet_server_for_host(h_addr_act, srvs), s_addr_act)
+
+        # 异名同 (ssh, port) 已归还：不占位、不冲突（与原 _fleet_conflict_hosts 等价），新机复用同地址可正常接入
+        self.assertIsNone(CF.host_for_fleet_server(s_addr_ret, raw_hosts, include_returned=True))
+        self.assertIsNone(CF.host_for_fleet_server(s_addr_ret, raw_hosts, include_returned=False))
+        self.assertIsNone(CF.promoted_fleet_host(s_addr_ret, raw_hosts))
+        self.assertFalse(CF.member_manage_state(s_addr_ret, raw_hosts, links=links)["hosted"])
+        self.assertIsNone(CF.fleet_server_for_host(h_addr_ret, srvs))
+
+        # 显式 fleet_server 指向：优先于地址匹配
+        self.assertIs(CF.host_for_fleet_server(s_ptr, raw_hosts, include_returned=False), h_ptr)
+        self.assertIs(CF.fleet_server_for_host(h_ptr, srvs), s_ptr)
+
+        # 虚拟/借用条目与 mine=True 槽位绝不误匹配
+        self.assertIsNone(CF.host_for_fleet_server(s_none, raw_hosts, include_returned=True))
+        self.assertIsNone(CF.host_for_fleet_server(s_mine, raw_hosts, include_returned=True))
+        self.assertFalse(CF.member_manage_state(s_none, raw_hosts, links=links)["hosted"])
+        for vh in (h_ephem, h_ma, h_guest):
+            self.assertIsNone(CF.fleet_server_for_host(vh, srvs))
+
+    def test_legacy_renamed_host_with_explicit_platform_preserves_fleet_id(self):
+        """#907 P2 回归：历史异名升格主机即使已显式配置 platform 地址，_host_entry() 仍稳定在 platform 中保留 fleet_id。"""
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text(
+                f'[[hosts]]\nid = "mine_only"\nlabel = "纯自用"\nssh = "root@198.51.100.10"\nport = 15100\n'
+                f'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                f'shared = ["/data/lab"]\nplatform = "{self.plat.url}"\nplatform_job = "JOB_SELF"\nplatform_pool = "{PRIV}"\n'
+                f'[[hosts]]\nid = "h_explicit_plat"\nlabel = "显式平台异名机"\nssh = "root@198.51.100.51"\nport = 15051\n'
+                f'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                f'shared = ["/data/lab"]\nplatform = "{self.plat.url}"\n'
+                f'[[hosts]]\nid = "h_explicit_job"\nlabel = "显式平台带作业异名机"\nssh = "root@198.51.100.52"\nport = 15052\n'
+                f'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+                f'shared = ["/data/lab"]\nplatform = "{self.plat.url}"\nplatform_job = "JOB_CUSTOM"\n'
+                f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\nlease_days = 10\n'
+                f'[[fleet.servers]]\nid = "fsrv_exp_51"\nholder = "甲"\njob = "JOB_51"\n'
+                f'ssh = "root@198.51.100.51"\nport = 15051\npool = "{PRIV}"\n'
+                f'[[fleet.servers]]\nid = "fsrv_exp_52"\nholder = "乙"\njob = "JOB_52"\n'
+                f'ssh = "root@198.51.100.52"\nport = 15052\npool = "{PRIV}"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(Path(td) / "st"), "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
+                active = {h["id"]: h for h in CF.active_hosts()}
+                self.assertEqual(active["h_explicit_plat"].get("fleet_server"), "fsrv_exp_51")
+                self.assertEqual(active["h_explicit_job"].get("fleet_server"), "fsrv_exp_52")
+                now = 1_800_000_000.0
+                e51 = O._host_entry(active["h_explicit_plat"], {"status": self._worker_status(t=now, started=now - 3600), "clock": int(now)}, None, False, None, Path(td), now)
+                e52 = O._host_entry(active["h_explicit_job"], {"status": self._worker_status(t=now, started=now - 3600), "clock": int(now)}, None, False, None, Path(td), now)
+                e_self = O._host_entry(active["mine_only"], {"status": self._worker_status(t=now, started=now - 3600), "clock": int(now)}, None, False, None, Path(td), now)
+                self.assertEqual(e51["platform"], {"job": "JOB_51", "fleet_id": "fsrv_exp_51"})
+                self.assertEqual(e52["platform"], {"job": "JOB_CUSTOM", "fleet_id": "fsrv_exp_52"})
+                self.assertEqual(e_self["platform"], {"job": "JOB_SELF"})
+
 
 if __name__ == "__main__":
     unittest.main()

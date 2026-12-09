@@ -1104,11 +1104,12 @@ def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool,
     hc = host_caps(h, pool_map=pool_map)
     pk, standalone = host_platform(h), hc.home[0] == "local"
     is_ma = hc.source == "member"
-    fsrv = fleet_server_for_host(h) if is_scm_managed_host(h) and not h.get("platform") else None
+    fsrv = fleet_server_for_host(h) if is_scm_managed_host(h) else None
     plat_meta = (
-        {"job": h.get("platform_job")}
-        if pk == "scm" and h.get("platform")
-        else ({"job": fsrv.get("job") or fsrv.get("holder"), "fleet_id": str(fsrv["id"])} if fsrv else None)
+        {"job": h.get("platform_job") or (fsrv.get("job") or fsrv.get("holder") if fsrv else None),
+         **({"fleet_id": str(fsrv["id"])} if fsrv else {})}
+        if pk == "scm" and (h.get("platform") or fsrv)
+        else None
     )
     e = {"id": h["id"], "label": h.get("label", h["id"]), "transport": host_transport(h), "error": err, "status_error": None, "status": None, "log": [], "done": [],
          "lan_off": lan_off, "worker_alive": None, "auto": h.get("worker") == "auto",
