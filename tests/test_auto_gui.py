@@ -90,6 +90,7 @@ class TestSetFleetAuto(unittest.TestCase):
             "auto_recover_cool_min": 40,
         }, by="boss")
         self.assertEqual(out, {
+            "auto_relogin": True, "auto_relogin_lead_h": 12, "auto_relogin_cool_min": 30,
             "pool_auto_renew": True,
             "auto_renew": True, "auto_renew_h": 12, "auto_renew_drain_h": 2,
             "force_warn_min": 90, "grace_stop_min": 90, "force_renew_min": 45,
@@ -245,7 +246,9 @@ class TestAutoConfigEndpoint(unittest.TestCase):
         code, res = self.post(self.lan, payload, tok=admin_tok)
         self.assertEqual(code, 200, res)
         self.assertEqual(res["config"], {
-            **payload, "pool_auto_renew": True, "auto_renew_drain_h": 2, "grace_stop_min": 40,
+            **payload,
+            "auto_relogin": True, "auto_relogin_lead_h": 12, "auto_relogin_cool_min": 30,
+            "pool_auto_renew": True, "auto_renew_drain_h": 2, "grace_stop_min": 40,
         })
         self.assertEqual(res["auto_renew"]["enabled"], True)
         self.assertEqual(res["auto_renew"]["window_h"], 16)

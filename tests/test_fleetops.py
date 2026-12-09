@@ -241,7 +241,6 @@ class FleetOpsTest(unittest.TestCase):
         hf.write_text(f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\nplatform_job = "ALICE"\nplatform_pool = "{PRIV}"\n')
         os.environ["LABMON_HOSTS"] = str(hf)
         FO.logout()
-        FO.SESS["captcha_at"] = 0
         self.plat = FleetPlat(page=5)                 # BB 不在第一页，要按名字查
         self.busy = set()                             # 本机连得上的 (节点, 端口)：端口探测的替身
         FB._TCP.clear()                               # 预览里端口试连的缓存：各测试的替身不同
@@ -259,10 +258,7 @@ class FleetOpsTest(unittest.TestCase):
 
     def sync(self, code="q7Wz"):
         c = cfg(self.plat.url)
-        if code:
-            self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-            FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, code, password=lambda u: "pw", pace=0)
+        FO.start("sync", c, password=lambda u: "pw", pace=0)
         for t in threading.enumerate():
             if t.name == "fleet-sync":
                 t.join(10)
@@ -318,39 +314,18 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.kick()
         op = self.sync(code=None)
         self.assertEqual([s["state"] for s in op["steps"][:2]], ["ok", "err"])
-        self.assertIn("重新输验证码", op["error"])
+        self.assertIn("平台登录已失效", op["error"])
+        self.assertNotIn("验证码", op["error"])
         self.assertFalse(FO.session()["logged_in"])
         r = records(cat="op")
         self.assertEqual(r[0]["kind"], "op_fail")                              # 停下的原因留在记录里
         self.assertIn("与平台核对停在「读作业列表」", r[0]["msg"])
         self.assertIn("平台登录失效", r[1]["msg"])
-        with self.assertRaises(P.PlatformError):
-            FO.start("sync", cfg(self.plat.url))                       # 没登录：要验证码
-
-    def test_captcha_gap_and_busy(self):
-        c = cfg(self.plat.url)
-        FO.captcha(c)
-        with self.assertRaises(P.PlatformError):
-            FO.captcha(c)                                              # 换得太快
-        with self.assertRaises(P.PlatformError):
-            FO.start("sync", c)                                        # 没登录也没给验证码
-
-    def test_captcha_token(self):
-        """两个页面先后取验证码：带着先取那张的 tok 来提交，不拿它去登录（平台只认最后一张）；不带 tok 的照旧。"""
-        c = cfg(self.plat.url)
-        first = FO.captcha(c)
-        FO.SESS["captcha_at"] = 0
-        second = FO.captcha(c)
-        self.assertNotEqual(first["tok"], second["tok"])
-        with self.assertRaises(P.PlatformError) as cm:
-            FO.start("sync", c, "q7Wz", tok=first["tok"], password=lambda u: "pw", pace=0)
-        self.assertIn("别的页面", str(cm.exception))
-        self.assertNotIn("/user/login", [x[0] for x in self.plat.calls])
-        FO.start("sync", c, "q7Wz", tok=second["tok"], password=lambda u: "pw", pace=0)
-        for t in threading.enumerate():
-            if t.name == "fleet-sync":
-                t.join(10)
-        self.assertIsNone(FO.op()["error"], FO.op())
+        # 掉线后再次发起核对：无需验证码，后端第一步自动无感重登并完成核对
+        op2 = self.sync(code=None)
+        self.assertIsNone(op2["error"], op2)
+        self.assertTrue(FO.session()["logged_in"])
+        self.assertIn("自动登录", op2["steps"][0]["note"])
 
     def test_op_thread_gone(self):
         """操作线程在收尾里出错退出、没来得及清 active：op() 看线程不在就标成停下，能收起、不挡新操作。"""
@@ -372,13 +347,15 @@ class FleetOpsTest(unittest.TestCase):
                 FO.start(kind, c, ids=["b"], **kw)
             self.assertIn("先在它的「借用」里还掉", str(cm.exception))
             self.assertIn("与平台核对", str(cm.exception))
+        # 借用中允许续租：通过本地前置校验，缺平台配置时才报平台配置错
+        c_no_plat = {**c, "platform": None, "platform_user": None}
         with self.assertRaises(P.PlatformError) as cm:
-            FO.start("renew", c, ids=["b"])                             # 借用中允许续租：此时只差登录
-        self.assertIn("验证码", str(cm.exception))
-        c["servers"][1]["borrow_returned"] = "2026-11-07 10:00"
+            FO.start("renew", c_no_plat, ids=["b"])
+        self.assertIn("platform_user", str(cm.exception))
+        c_no_plat["servers"][1]["borrow_returned"] = "2026-11-07 10:00"
         with self.assertRaises(P.PlatformError) as cm:
-            FO.start("off", c, ids=["b"])                               # 还了：关机也只差登录
-        self.assertIn("验证码", str(cm.exception))
+            FO.start("off", c_no_plat, ids=["b"])
+        self.assertIn("platform_user", str(cm.exception))
 
     def test_reconcile(self):
         """核对的比对段是纯函数：规格变了、没登记的作业（自用主机的算登记）、各池台数与公用池上限。"""
@@ -436,9 +413,6 @@ class FleetOpsTest(unittest.TestCase):
 
     def renew(self, ids, remote=None, code="q7Wz", ack=(), kind="renew", **kw):
         c = cfg(self.plat.url)
-        if code:
-            FO.captcha(c)
-            FO.SESS["captcha_at"] = 0
         self.remote = remote or Remote()
         base = {"probe": self.remote.probe}
         if kind != "off":
@@ -451,7 +425,7 @@ class FleetOpsTest(unittest.TestCase):
             self.hosts = []
             base.update(fast=0.01, tcp=lambda n, p: (n, p) in self.busy, hosts=self.fake_hosts())
         kw = {**base, **kw}
-        FO.start(kind, c, code if kind != "ka" else None, ids=ids, **kw)
+        FO.start(kind, c, ids=ids, **kw)
         for t in threading.enumerate():
             if t.name == f"fleet-{kind}":
                 t.join(10)
@@ -489,7 +463,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual([e["host"] for e in evs if e["kind"] == "fleet_renew"], ["a", "b"])
         self.assertEqual([e["kind"] for e in evs if e["kind"].startswith("op_")][-2:], ["op_start", "op_done"])
         self.assertEqual(evs[-1]["hosts"], ["a", "b"])                         # 一次续两台：记录里两台都能筛到
-        self.assertTrue(any(e["msg"].startswith("登录平台") for e in evs if e["kind"] == "login"))
+        self.assertTrue(any(e["msg"].startswith("平台操作按需登录") for e in evs if e["kind"] == "login"))
         # 再续一次：沿用登录，换掉的是上次新开的那个
         n = len(self.plat.calls)
         op = self.renew(["a"], code=None)
@@ -504,7 +478,6 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("没确认", op["error"])
         self.assertIn("什么都没动", op["server"])
         self.assertEqual(self.paths(), [])                                     # a 也没动
-        FO.SESS["captcha_at"] = 0
         op = self.renew(["b"], Remote(states={"b": ("job", "demo_eval 评测")}), code=None, ack=["b"])
         self.assertIsNone(op["error"], op)
 
@@ -548,7 +521,8 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.on["/workManage/stop"] = self.plat.kick                     # 停止请求发出后，网页上有人登录
         op = self.renew(["a", "b"])
         self.assertEqual(op["steps"][2]["state"], "err")
-        self.assertIn("重新输验证码", op["error"])
+        self.assertIn("平台登录已失效", op["error"])
+        self.assertNotIn("验证码", op["error"])
         self.assertIn("停止请求已发出", op["server"])
         self.assertIn("还没动：BB", op["server"])
         self.assertFalse(FO.session()["logged_in"])
@@ -670,7 +644,7 @@ class FleetOpsTest(unittest.TestCase):
         seq, n = [], len(self.plat.calls)
         rem = Remote(down=1)
         # 1. 无 ack：在跑任务被拦截，平台零动作、不拉起 worker
-        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -680,7 +654,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("没确认", op["error"])
         self.assertEqual((self.paths(n), seq, rem.probed), ([], [], []))
         # 2. 带 ack：成功续租，尾步等 ssh 并拉起 worker，保持借用状态不归还且不触碰 overrides
-        FO.start("renew", c, None, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -724,14 +698,14 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(FV.view([host_lw], t_now, c)["servers"][1]["lw"]["risk"])
         seq, n = [], len(self.plat.calls)
         rem = Remote(down=0)
-        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
                 th.join(10)
         self.assertIn("本地盘", FO.op()["error"])
         self.assertEqual((self.paths(n), seq), ([], []))
-        FO.start("renew", c, None, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -763,7 +737,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("python", why)
         seq, n = [], len(self.plat.calls)
         rem = Remote(down=0)
-        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -780,14 +754,14 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(v_ext["sample"]["state"], "unknown")
         self.assertEqual(v_ext["work"], [{"kind": "unknown", "label": "宿主机 PID 999（容器里找不到）", "mb": 6000}])
         self.assertEqual(FO._probe_mine("b", borrowed=True), ("unknown", "宿主机 PID 999（容器里找不到）"))
-        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
                 th.join(10)
         self.assertIn("没确认", FO.op()["error"])
         self.assertEqual((self.paths(n), seq), ([], []))
-        FO.start("renew", c, None, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], ack=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -905,8 +879,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(all("off" not in x for x in v["servers"]))
         self.assertEqual(v["quota"]["private"], 1)                             # 自用主机 29 算，删掉的 a 不算
         self.plat.jobs[0]["runningCount"] = 0                                  # 平台上 AA 已停
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, None, password=lambda u: "pw", pace=0)
+        FO.start("sync", c, password=lambda u: "pw", pace=0)
         for t in threading.enumerate():
             if t.name == "fleet-sync":
                 t.join(10)
@@ -1027,7 +1000,6 @@ class FleetOpsTest(unittest.TestCase):
         FB.set_person("DD", image=REG + "ubuntu:dd", run_cmd=RUN, cfg=cfg(self.plat.url))
         self.local_disk("a")
         for kind, verb in (("renew", "续租"), ("off", "关机"), ("swap", "换人")):
-            FO.SESS["captcha_at"] = 0
             op = self.renew(["a"], code=None, kind=kind, **({"person": "DD"} if kind == "swap" else {}))
             self.assertIn(f"本地盘开机以来 labmon 之外写了 3.2 GiB（/root/ckpt），{verb}会清空，要留的先挪到共享盘，选的时候没确认", op["error"])
             self.assertEqual(self.paths(), [])
@@ -1078,7 +1050,6 @@ class FleetOpsTest(unittest.TestCase):
     def test_swap_refuses(self):
         op = self.renew(["a"], Remote(states={"a": ("job", "demo_eval 评测")}), kind="swap", person="DD")
         self.assertIn("没确认", op["error"])                                   # 在跑实验：要先说好
-        FO.SESS["captcha_at"] = 0
         FB.set_person("DD", image=REG + "ubuntu:nope", run_cmd=RUN, cfg=cfg(self.plat.url))
         op = self.renew(["a"], code=None, kind="swap", person="DD")
         self.assertIn("镜像：grp/ubuntu 里没有标签 nope", op["error"])         # 换人克隆旧作业，不用模板作业；镜像要在仓库里
@@ -1108,9 +1079,8 @@ class FleetOpsTest(unittest.TestCase):
         c = cfg(self.plat.url)
         c["servers"] = [s for s in c["servers"] if s["id"] != "a"]
         calls = []
-        FO.SESS["captcha_at"] = 0
         self.hosts = []
-        FO.start("open", c, None, ids=[], person="GG", pool=PRIV, probe=Remote().probe,
+        FO.start("open", c, ids=[], person="GG", pool=PRIV, probe=Remote().probe,
                  ssh_fn=Remote().ssh, forget_fn=Remote().forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, hosts=self.fake_hosts(),
                  clear_ovr=lambda hid, **k: calls.append((hid, k.get("borrow_only"), k.get("clear_queues") is not None)) or (True, "已清"))
@@ -1141,8 +1111,7 @@ class FleetOpsTest(unittest.TestCase):
             FO.start("open", c, ids=["a"], person="AA", pool=PRIV)             # 关了的不能按 id 重开
         self.assertIn("只选资源池", str(cm.exception))
         n, self.hosts = len(self.plat.calls), []
-        FO.SESS["captcha_at"] = 0
-        FO.start("open", c, None, ids=[], person="AA", pool=PRIV, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+        FO.start("open", c, ids=[], person="AA", pool=PRIV, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
             if t.name == "fleet-open":
@@ -1161,13 +1130,12 @@ class FleetOpsTest(unittest.TestCase):
         FB.set_defaults(REG + "ubuntu:bb", RUN)
         op = self.renew([], code=None, kind="open", person="EE", pool=PUB)
         self.assertIn("会超", op["error"])                                     # 公用池上限 1，已开 2
-        FO.SESS["captcha_at"] = 0
         c = cfg(self.plat.url)
         c["public_max"] = 3
         self.busy = {("root@198.51.100.27", 15151)}
         self.plat.jobs[2]["port"] = "15152"                                    # 没登记的 ZZ 占着 15152（要取详情才知道）
         n = len(self.plat.calls)
-        FO.start("open", c, None, ids=[], person="EE", pool=PUB, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+        FO.start("open", c, ids=[], person="EE", pool=PUB, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: (nd, p) in self.busy,
                  hosts=self.fake_hosts())
         self.hosts = []
@@ -1190,7 +1158,6 @@ class FleetOpsTest(unittest.TestCase):
         FB.set_person("EE", image=REG + "ubuntu:nope", run_cmd=RUN, cfg=c)
         op = self.renew(["c"], code=None, kind="off")                          # c 在平台上没有运行中的作业：关不了
         self.assertIn("没有运行中的 CC", op["error"])
-        FO.SESS["captcha_at"] = 0
         self.plat.avail["p1"] = 0
         op = self.renew([], code=None, kind="open", person="EE", pool=PRIV)
         self.assertIn("规格：", op["error"])
@@ -1345,7 +1312,6 @@ class FleetOpsTest(unittest.TestCase):
         # 2) 其他共用主机连不上（255）→ 等新容器 a 的 ssh 连上后直接在 a 上清理
         write_legacy()
         via.clear()
-        FO.SESS["captcha_at"] = 0
 
         def ssh_only_new(s, cmd, input=None, timeout=60):
             if "overrides.json" in cmd:
@@ -1373,7 +1339,6 @@ class FleetOpsTest(unittest.TestCase):
         op = self.renew(["29"], code=None, kind="swap", person="DD", ack=["29"], probe_mine=lambda h: ("job", "r9 第 3 条"))
         self.assertIn("先在主机页暂停队列", op["error"])
         self.assertEqual(self.paths(), [])
-        FO.SESS["captcha_at"] = 0
         n = len(self.plat.calls)
         op = self.renew(["29"], code=None, kind="swap", person="DD", probe_mine=lambda h: ("keepalive", ""))
         self.assertIsNone(op["error"], op)
@@ -1407,10 +1372,9 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual((pv["job"], pv["port"], pv["mine"]), ("ALICE", "15155", True))
         self.assertIn("沿用上次的端口", next(x for x in pv["items"] if x["item"] == "端口")["note"])
         self.assertIn("恢复已归还的自用主机 29", pv["after"])                  # #86：会恢复那一块，不是“加一台”
-        FO.SESS["captcha_at"] = 0
         n = len(self.plat.calls)
         self.hosts = []
-        FO.start("open", c, None, ids=[], person="ALICE", pool=PRIV, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+        FO.start("open", c, ids=[], person="ALICE", pool=PRIV, probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts(), account="alice")
         for t in threading.enumerate():
             if t.name == "fleet-open":
@@ -1455,8 +1419,7 @@ class FleetOpsTest(unittest.TestCase):
         def ssh_fn(s, remote, input=None, timeout=60):
             sshed.append(s.get("known_hosts"))
             return self.remote.ssh(s, remote, input, timeout)
-        FO.SESS["captcha_at"] = 0
-        FO.start("open", cfg(self.plat.url), None, ids=[], person="ALICE", pool=PRIV, probe=self.remote.probe, ssh_fn=ssh_fn,
+        FO.start("open", cfg(self.plat.url), ids=[], person="ALICE", pool=PRIV, probe=self.remote.probe, ssh_fn=ssh_fn,
                  forget_fn=lambda s: got.append(dict(s)), ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, account=self.me())
         for t in threading.enumerate():
@@ -1479,7 +1442,6 @@ class FleetOpsTest(unittest.TestCase):
         op = self.renew(["29"], code=None, kind="swap", person="DD")
         self.assertIn("有 labmon 之外的 GPU 进程（python）", op["error"])
         self.assertEqual(self.paths(), [])
-        FO.SESS["captcha_at"] = 0
         n = len(self.plat.calls)
         op = self.renew(["29"], code=None, kind="off", ack=["29"])
         self.assertIsNone(op["error"], op)
@@ -1636,7 +1598,7 @@ class FleetOpsTest(unittest.TestCase):
         self.remote = Remote()
         n = len(self.plat.calls)
         self.hosts = []
-        FO.start("open", c, None, ids=[], person="EE", pool=PUB, spec="sB", probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("open", c, ids=[], person="EE", pool=PUB, spec="sB", probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
@@ -1652,7 +1614,7 @@ class FleetOpsTest(unittest.TestCase):
         FB.set_person("DD", REG + "ubuntu:dd", RUN, cfg=c)
         n = len(self.plat.calls)
         self.hosts = []
-        FO.start("swap", c, None, ids=["b"], person="DD", spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("swap", c, ids=["b"], person="DD", spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
@@ -1668,7 +1630,7 @@ class FleetOpsTest(unittest.TestCase):
         with self.assertRaises(P.PlatformError):
             FB.preview(c, "open", "c", "CC", PUB, tcp=lambda n, p: False, spec="sA")
         with self.assertRaises(P.PlatformError):
-            FO.start("open", c, None, ids=["c"], person="CC", spec="sA")
+            FO.start("open", c, ids=["c"], person="CC", spec="sA")
 
     def test_spec_unavailable_blocks_and_same_spec_freed(self):
         """目标规格无空位时（开新的、换人改选规格、换节点）预览与提交前均拦截、平台上什么都不动；换人沿用原规格空位 0 仍放行（freed=True）。"""
@@ -1693,7 +1655,7 @@ class FleetOpsTest(unittest.TestCase):
         for kind, kw in (("swap", {"person": "DD", "spec": "sB"}), ("move", {"spec": "sB"})):
             n = len(self.plat.calls)
             self.hosts = []
-            FO.start(kind, c, None, ids=["b"], ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+            FO.start(kind, c, ids=["b"], ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                      ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts(), **kw)
             for t in threading.enumerate():
                 if t.name == f"fleet-{kind}":
@@ -1705,7 +1667,7 @@ class FleetOpsTest(unittest.TestCase):
         # swap 沿用原规格 sA（空 0，但停旧释放同规格）：照常放行
         n = len(self.plat.calls)
         self.hosts = []
-        FO.start("swap", c, None, ids=["b"], person="DD", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
+        FO.start("swap", c, ids=["b"], person="DD", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
             if t.name == "fleet-swap":
@@ -1726,9 +1688,7 @@ class FleetOpsTest(unittest.TestCase):
         )
         self._multi_spec_pub(avail_a=1, avail_b=2)
         c = F.conf()
-        FO.captcha(c)
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", password=lambda u: "pw", pace=0)
+        FO.start("sync", c, password=lambda u: "pw", pace=0)
         for t in threading.enumerate():
             if t.name == "fleet-sync":
                 t.join(10)
@@ -1736,7 +1696,7 @@ class FleetOpsTest(unittest.TestCase):
         # 第一次换节点：27-15002 → sB（28），原端口 15002 在 28 空闲 → 28-15002
         self.remote = Remote()
         n = len(self.plat.calls)
-        FO.start("move", F.conf(), None, ids=["27-15002"], spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("move", F.conf(), ids=["27-15002"], spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False)
         for t in threading.enumerate():
             if t.name == "fleet-move":
@@ -1758,7 +1718,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "fleet_boot" and "换节点" in e["msg"] and "原节点 27-15002" in e["msg"] for e in evs), evs)
         # 第二次换节点：28-15002 → sA（27），但 27 上 15002 被占 → 自动挑 15151，id 变 27-15151
         n = len(self.plat.calls)
-        FO.start("move", F.conf(), None, ids=["28-15002"], spec="sA", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("move", F.conf(), ids=["28-15002"], spec="sA", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: (nd, p) == ("root@198.51.100.27", 15002))
         for t in threading.enumerate():
@@ -1786,9 +1746,7 @@ class FleetOpsTest(unittest.TestCase):
         self._multi_spec_pub(avail_a=1, avail_b=2)
         bob = self.me("bob", "BOB")
         c = F.conf()
-        FO.captcha(c)
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", password=lambda u: "pw", pace=0)
+        FO.start("sync", c, password=lambda u: "pw", pace=0)
         for t in threading.enumerate():
             if t.name == "fleet-sync":
                 t.join(10)
@@ -1798,7 +1756,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual((pv["person"], pv["spec"], pv["orig_spec"]), ("ALICE", "sB", "sA"))
         # worker 有任务在跑：即使勾 ack 也拒绝
         self.remote = Remote()
-        FO.start("move", F.conf(), None, ids=["27-15155"], spec="sB", ack=["27-15155"], account=bob,
+        FO.start("move", F.conf(), ids=["27-15155"], spec="sB", ack=["27-15155"], account=bob,
                  probe_mine=lambda h: ("job", "exp1"), ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False)
         for t in threading.enumerate():
@@ -1807,7 +1765,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("先在主机页暂停队列", FO.op()["error"])
         # 空闲时由 bob 触发换节点：旧 27-15155 标归还，新 28-15155 仍归 ALICE 为自用主机，last_mine 指向 27-15155
         n = len(self.plat.calls)
-        FO.start("move", F.conf(), None, ids=["27-15155"], spec="sB", ack=[], account=bob,
+        FO.start("move", F.conf(), ids=["27-15155"], spec="sB", ack=[], account=bob,
                  probe_mine=lambda h: ("keepalive", ""), ssh_fn=self.remote.ssh, forget_fn=self.remote.forget,
                  ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False)
         for t in threading.enumerate():
@@ -1876,7 +1834,7 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.spec_ip["sB"] = "10.99.0.50"
         self.remote = Remote()
         self.hosts = []
-        FO.start("move", c_odd, None, ids=["b"], spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("move", c_odd, ids=["b"], spec="sB", ack=[], probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
@@ -1961,7 +1919,7 @@ class FleetOpsTest(unittest.TestCase):
         # 5) 端到端开机：specs() 返回空时仍能正常核对并完成开机
         self.remote = Remote()
         self.hosts = []
-        FO.start("open", c, None, ids=[], person="EE", pool=PUB, spec="sB", probe=self.remote.probe, ssh_fn=self.remote.ssh,
+        FO.start("open", c, ids=[], person="EE", pool=PUB, spec="sB", probe=self.remote.probe, ssh_fn=self.remote.ssh,
                  forget_fn=self.remote.forget, ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, fast=0.01,
                  tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for t in threading.enumerate():
@@ -2069,25 +2027,38 @@ class FleetOpsTest(unittest.TestCase):
         self.assertTrue(r_cool["cached"])
         self.assertIn("60 秒", r_cool["note"])
 
-        # 4) 无登录态返回缓存并标 stale=True，不自动登录
+        # 4) 无登录态且未存密码：零平台请求直接熔断并返回缓存与错误
         FO.SESS.update(cli=None, at=None, user="u", tried=True)
         r_none = FO.refresh_pools(c, t=t0, human=lambda: None)
         self.assertTrue(r_none["cached"])
         self.assertTrue(r_none["stale"])
-        self.assertIn("未登录", r_none["note"])
+        self.assertIn("自动登录平台失败", r_none["note"])
+        self.assertTrue(r_none["session"]["tripped"])
 
-        # 5) 令牌距过期 ≤ 600s 不碰平台，返回 stale=True
+        # 5) 传入显式临期过期 client 时不碰平台，返回 stale=True
         class DummyCli:
             token = "tok"
 
             def pools(self):
                 raise AssertionError("临期过期令牌不得碰平台")
 
-        FO.SESS.update(cli=DummyCli(), at=t0 - 48 * 3600 + 300, user="u", tried=True)
-        r_exp = FO.refresh_pools(c, t=t0, human=lambda: None)
+        dummy_cli = DummyCli()
+        FO.SESS.update(cli=dummy_cli, at=t0 - 48 * 3600 + 300, user="u", tried=True)
+        r_exp = FO.refresh_pools(c, t=t0, client=dummy_cli, human=lambda: None)
         self.assertTrue(r_exp["cached"])
         self.assertTrue(r_exp["stale"])
         self.assertIn("即将过期", r_exp["note"])
+
+        # 5b) 无会话但存有平台密码：按需自动无感登录一次并刷新余量（清除先前熔断）
+        FO.SESS.update(cli=None, at=None, user="u", tried=True)
+        r_auto = FO.refresh_pools(c, t=t0, human=lambda: None, password=lambda u: "pw")
+        self.assertFalse(r_auto["cached"])
+        self.assertFalse(r_auto["stale"])
+        self.assertTrue(r_auto["session"]["logged_in"])
+        self.assertFalse(r_auto["session"]["tripped"])
+        # 回退缓存时间戳以便下方第 6 步直接测试 OkCli
+        FB.merge_pool_rows([{"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10",
+                             "specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 2, "specificationAmount": 4}], t0 - 300)
 
         # 6) 正常刷新：cli.pools() 返回 pool-extra（带规格）与 PRIV（不带规格，触发 1 次 cli.specs 回退）
         calls = []
@@ -2451,7 +2422,7 @@ class FleetOpsTest(unittest.TestCase):
             self.assertTrue(all(x["ok"] for x in pv["items"]), pv["items"])
             n0 = len(self.plat.calls)
             self.hosts = []
-            FO.start("open", c, None, ids=[], person=pname, pool=PRIV, gpus=qty, probe=self.remote.probe,
+            FO.start("open", c, ids=[], person=pname, pool=PRIV, gpus=qty, probe=self.remote.probe,
                      ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                      password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
             for th in threading.enumerate():
@@ -2487,7 +2458,7 @@ class FleetOpsTest(unittest.TestCase):
             with self.assertRaises(P.PlatformError, msg=f"preview 应拦截 {bad!r}"):
                 FB.preview(c, "open", None, "EE", PRIV, tcp=lambda n, p: False, gpus=bad)
             with self.assertRaises(P.PlatformError, msg=f"start 应拦截 {bad!r}"):
-                FO.start("open", c, None, ids=[], person="EE", pool=PRIV, gpus=bad)
+                FO.start("open", c, ids=[], person="EE", pool=PRIV, gpus=bad)
         # 余量 2 / 上限 4：选 2 卡通过；选 3 卡余量不足拦截（即便 isSchedule=1 也不排队）；选 5 卡超上限拦截
         pv2 = FB.preview(c, "open", None, "EE", PRIV, tcp=lambda n, p: False, gpus=2)
         self.assertTrue(next(x for x in pv2["items"] if x["item"] == "规格")["ok"])
@@ -2503,7 +2474,7 @@ class FleetOpsTest(unittest.TestCase):
         self.remote = Remote()
         for qty, expect in ((3, "需要 3 卡"), (5, "超过规格上限 4 卡")):
             n0 = len(self.plat.calls)
-            FO.start("open", c, None, ids=[], person="EE", pool=PRIV, gpus=qty, probe=self.remote.probe,
+            FO.start("open", c, ids=[], person="EE", pool=PRIV, gpus=qty, probe=self.remote.probe,
                      ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                      password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
             for th in threading.enumerate():
@@ -2539,9 +2510,7 @@ class FleetOpsTest(unittest.TestCase):
                                   "image": REG + "ubuntu:aa", "gpu": 1, "userName": "other_scm"})
         self.plat.page = 20
         c = F.conf()
-        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", account=acct, password=lambda u: "pw", pace=0)
+        FO.start("sync", c, account=acct, password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -2681,9 +2650,7 @@ class FleetOpsTest(unittest.TestCase):
         ]
         self.plat.page = 20
         c = F.conf()
-        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", account=acct, password=lambda u: "pw", pace=0)
+        FO.start("sync", c, account=acct, password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -2790,9 +2757,7 @@ class FleetOpsTest(unittest.TestCase):
              "runningCount": 1, "port": "15169", "ip": "192.0.2.29", "image": REG + "ubuntu:aa", "gpu": 2, "userName": "u"},
         ]
         self.plat.page = 20
-        self.assertEqual(FO.captcha(cfg)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", cfg, "q7Wz", account="alice", password=lambda u: "pw", pace=0)
+        FO.start("sync", cfg, account="alice", password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -2832,9 +2797,7 @@ class FleetOpsTest(unittest.TestCase):
         ]
         self.plat.page = 20
         c = F.conf()
-        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", account=acct, password=lambda u: "pw", pace=0)
+        FO.start("sync", c, account=acct, password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -3137,7 +3100,7 @@ class FleetOpsTest(unittest.TestCase):
         # 1. 借用机 b 续租走 mine_up（不跑 _probe）
         seq = []
         rem = Remote(down=0)
-        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, t=ct1, **self.mine_kw(seq))
         for th in threading.enumerate():
             if th.name == "fleet-renew":
@@ -3157,7 +3120,7 @@ class FleetOpsTest(unittest.TestCase):
             raise RuntimeError("ssh 探测临时失败")
 
         rem_a = Remote(down=0)
-        FO.start("renew", c, None, ids=["a"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("renew", c, ids=["a"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=lambda sid: ("keepalive", "") if sid == "a" and not rem_a.ssh_calls else boom_probe(sid),
                  ssh_fn=rem_a.ssh, forget_fn=rem_a.forget, t=ct2)
         for th in threading.enumerate():
@@ -3176,7 +3139,7 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.jobs = [j for j in self.plat.jobs if j["taskName"] != "BB"]
         seq2 = []
         rem_r = Remote(down=0)
-        FO.start("recover", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+        FO.start("recover", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=rem_r.probe, ssh_fn=rem_r.ssh, forget_fn=rem_r.forget, t=ct3, down_since=round(ct3 - 300),
                  **self.mine_kw(seq2))
         for th in threading.enumerate():
@@ -3208,9 +3171,7 @@ class FleetOpsTest(unittest.TestCase):
              "runningCount": 1, "port": "15002", "image": REG + "ubuntu:bb", "gpu": 1},
         ]
         c = F.conf()
-        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
-        FO.start("sync", c, "q7Wz", password=lambda u: "pw", pace=0)
+        FO.start("sync", c, password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -3228,7 +3189,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("开完 4 卡（上限 4 卡）", q_swap["note"])
         # 真提交 open 同样被 _new_job 按 GPU 卡数拦截，平台零提交
         n0 = len(self.plat.calls)
-        FO.start("open", c, None, ids=[], person="EE", pool=PRIV, gpus=1, probe=self.remote.probe,
+        FO.start("open", c, ids=[], person="EE", pool=PRIV, gpus=1, probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for th in threading.enumerate():
@@ -3255,7 +3216,7 @@ class FleetOpsTest(unittest.TestCase):
              "runningCount": 1, "port": "15002", "image": REG + "ubuntu:bb", "gpu": 1},
         ]
         c2 = F.conf()
-        FO.start("sync", c2, None, password=lambda u: "pw", pace=0)
+        FO.start("sync", c2, password=lambda u: "pw", pace=0)
         for th in threading.enumerate():
             if th.name == "fleet-sync":
                 th.join(10)
@@ -3265,7 +3226,7 @@ class FleetOpsTest(unittest.TestCase):
         pv2 = FB.preview(c2, "open", None, "EE", PRIV, tcp=lambda n, p: False, gpus=2)
         self.assertFalse(next(x for x in pv2["items"] if x["item"] == "配额")["ok"])
         n1 = len(self.plat.calls)
-        FO.start("open", c2, None, ids=[], person="EE", pool=PRIV, gpus=2, probe=self.remote.probe,
+        FO.start("open", c2, ids=[], person="EE", pool=PRIV, gpus=2, probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for th in threading.enumerate():
@@ -3276,7 +3237,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 3) 公用池多卡超 public_max=2：open 2 卡（1+2>2）、reconcile、停机重开 renew 与异常拉起 recover 均拦截
         n2 = len(self.plat.calls)
-        FO.start("open", c2, None, ids=[], person="EE", pool=PUB, gpus=2, probe=self.remote.probe,
+        FO.start("open", c2, ids=[], person="EE", pool=PUB, gpus=2, probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for th in threading.enumerate():
@@ -3312,7 +3273,7 @@ class FleetOpsTest(unittest.TestCase):
                                          "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15004"}]}],
             }))
         n3 = len(self.plat.calls)
-        FO.start("renew", c3, None, ids=["b2"], probe=lambda sid: ("down", "已停"),
+        FO.start("renew", c3, ids=["b2"], probe=lambda sid: ("down", "已停"),
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01)
         for th in threading.enumerate():
@@ -3322,7 +3283,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.paths(n3), [])
 
         n4 = len(self.plat.calls)
-        FO.start("recover", c3, None, ids=["b2"], probe=self.remote.probe,
+        FO.start("recover", c3, ids=["b2"], probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000000)
         for th in threading.enumerate():
@@ -3336,7 +3297,7 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.jobs.append({"id": "jun3", "taskName": "ZZ3", "poolName": PUB, "createTime": "2026-11-05 11:00:00",
                                "runningCount": 1, "port": "15188", "image": REG + "ubuntu:bb", "gpu": 3})
         n5 = len(self.plat.calls)
-        FO.start("open", c4, None, ids=[], person="EE", pool=PUB, gpus=1, probe=self.remote.probe,
+        FO.start("open", c4, ids=[], person="EE", pool=PUB, gpus=1, probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for th in threading.enumerate():
@@ -3414,7 +3375,7 @@ class FleetOpsTest(unittest.TestCase):
         self.plat.jobs = [{"id": "j_mr1", "taskName": "AA", "poolName": PRIV, "createTime": "2026-11-05 10:00:00",
                            "runningCount": 1, "port": "15001", "image": REG + "ubuntu:aa", "gpu": 1}]
         n6 = len(self.plat.calls)
-        FO.start("open", c_mr, None, ids=[], person="CC", pool=PRIV, gpus=1, probe=self.remote.probe,
+        FO.start("open", c_mr, ids=[], person="CC", pool=PRIV, gpus=1, probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, fast=0.01, tcp=lambda nd, p: False, hosts=self.fake_hosts())
         for th in threading.enumerate():
@@ -3436,8 +3397,6 @@ class FleetOpsTest(unittest.TestCase):
             encoding="utf-8",
         )
         c = F.conf()
-        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
-        FO.SESS["captcha_at"] = 0
         # 平台公用池已有 1 个未登记 2 卡作业（列表行不带 gpu，本地无 boot/state/platform.json 缓存），
         # 待恢复/重开的 b1 为已停 1 卡作业，public_max=2：旧实现按 1+1<=2 漏放行，新实现须实查 roles 识出 2 卡拦截
         clone_b1 = {
@@ -3471,7 +3430,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 1) run_renew（公用池停机重开）：实查 jun_pub2 roles=2 卡，2+1>2 拦截，零 submit
         n0 = len(self.plat.calls)
-        FO.start("renew", c, "q7Wz", ids=["b1"], probe=lambda sid: ("down", "已停"),
+        FO.start("renew", c, ids=["b1"], probe=lambda sid: ("down", "已停"),
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01)
         for th in threading.enumerate():
@@ -3483,7 +3442,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 2) run_recover（公用池自动拉起）：实查 jun_pub2 roles=2 卡，2+1>2 拦截，零 submit
         n1 = len(self.plat.calls)
-        FO.start("recover", c, None, ids=["b1"], probe=self.remote.probe,
+        FO.start("recover", c, ids=["b1"], probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000000)
         for th in threading.enumerate():
@@ -3495,7 +3454,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 3) 专用池 private_max 在 run_renew（停机重开）与 run_recover 同样按唯一实现实查拦截
         n2 = len(self.plat.calls)
-        FO.start("renew", c, None, ids=["a1"], probe=lambda sid: ("down", "已停"),
+        FO.start("renew", c, ids=["a1"], probe=lambda sid: ("down", "已停"),
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01)
         for th in threading.enumerate():
@@ -3505,7 +3464,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.paths(n2), [])
 
         n3 = len(self.plat.calls)
-        FO.start("recover", c, None, ids=["a1"], probe=self.remote.probe,
+        FO.start("recover", c, ids=["a1"], probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000001)
         for th in threading.enumerate():
@@ -3560,7 +3519,7 @@ class FleetOpsTest(unittest.TestCase):
              "runningCount": 1, "port": "15188", "image": REG + "ubuntu:bb", "gpu": None},
         ]
         n4 = len(self.plat.calls)
-        FO.start("recover", c, None, ids=["b1"], probe=self.remote.probe,
+        FO.start("recover", c, ids=["b1"], probe=self.remote.probe,
                  ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
                  password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000002)
         for th in threading.enumerate():

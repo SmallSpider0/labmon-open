@@ -159,10 +159,10 @@ module.exports = function register(ctx) {
     r = run(O, 'RPICK = {key: DH.renew(""), sel: new Set(["srv-d"]), ack: new Set()}; renewDrawer("")'); has(r, LD("续租")); has(r, 'data-rack="srv-d"'); has(r, "在跑实验或本地盘写得多：先勾选确认");
     ok(/data-fop="renewgo" disabled/.test(r), "没勾就能批量续租");
     ok(!/data-fop="renewgo" disabled/.test(run(O, 'RPICK.ack.add("srv-d"); renewDrawer("")')), "勾了确认还是不能批量续租");
-    // 输验证码时勾选锁住：要提交的 ids、ack 已记进 FCAP.next，再改勾选只改了页面、提交的还是旧的（Codex 审查 #20）
-    r = run(O, 'FCAP = {code: "ab12", tok: "t", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}; renewDrawer("")');
-    ok(/data-rsel="srv-d" checked\s+disabled/.test(r) && /data-rack="srv-d" checked\s+disabled/.test(r), "输验证码时还能改勾选");
-    run(O, "FCAP = null; RPICK = null");
+    // 提交中勾选锁住：busy=true 时不允许再改勾选
+    r = run(O, 'RPICK.busy = true; renewDrawer("")');
+    ok(/data-rsel="srv-d" checked\s+disabled/.test(r) && /data-rack="srv-d" checked\s+disabled/.test(r), "提交中还能改勾选");
+    run(O, "RPICK = null");
     // #316：借用中的在线服务器在抽屉、主机页与批量续租抽屉均允许直接续租（换人/换节点/关机/开保活仍隐藏）；批量续租默认不自动勾选借用机，单台入口默认勾选并走确认框
     const sbBtns = run(O, 'srvBtns(D.fleet.servers.find(s => s.id === "srv-b"))');
     has(sbBtns, 'data-fop="renewone"');

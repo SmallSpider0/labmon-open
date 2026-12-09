@@ -1,0 +1,396 @@
+"""Issue #917 平台自动续登（定期探活、临期无感续登、单飞锁、防互踢冷却与单次失败熔断、移除手动补登/验证码）离线测试。
+
+    LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 python3.11 -m unittest tests.test_auto_relogin -v
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixtures import NO_HOSTS, board, make_token, post_req  # noqa: E402
+from test_fleetops import FleetPlat, PRIV, cfg as plat_fleet_cfg  # noqa: E402
+
+os.environ["LABMON_LAN"] = "on"
+os.environ["LABMON_HOSTS"] = NO_HOSTS
+os.environ["LABMON_NO_NOTIFY"] = "1"
+os.environ["LABMON_NO_KEYCHAIN"] = "1"
+
+from labmon import config as C  # noqa: E402
+from labmon import fleet as F  # noqa: E402
+from labmon import fleetops as FO  # noqa: E402
+from labmon import lease as LS  # noqa: E402
+from labmon import platform as P  # noqa: E402
+from labmon import serve as SV  # noqa: E402
+from labmon import users as U  # noqa: E402
+from labmon.records import records  # noqa: E402
+
+
+def _post(url: str, body: dict, token: str) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+    req = post_req(url, json.dumps(body).encode("utf-8"))
+    req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def _jwt_with_exp(exp: float) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+    pay = base64.urlsafe_b64encode(json.dumps({"exp": round(exp)}).encode()).decode().rstrip("=")
+    return f"{hdr}.{pay}.sig"
+
+
+class AutoReloginTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self.plat = FleetPlat(lag=0)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.plat.srv.shutdown)
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_SECRETS": str(self.d / "secrets"),
+            "LABMON_HOSTS": NO_HOSTS,
+            "LABMON_LAN": "on",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
+
+    def _cfg(self, **extra) -> dict:
+        c = plat_fleet_cfg(self.plat.url)
+        c.update(extra)
+        return c
+
+    def _reset_plat(self) -> None:
+        self.plat.fail.clear()
+        self.plat.tokens.clear()
+        self.plat.calls.clear()
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+
+    def _seed_session(self, now: float, ttl_s: float = 40 * 3600, life_s: float = 48 * 3600) -> P.Client:
+        cli = P.Client(self.plat.url)
+        code = cli.captcha()
+        cli.login("u", "pw", code)
+        tok = _jwt_with_exp(now + ttl_s)
+        self.plat.tokens.add(tok)
+        cli.token = tok
+        issued = min(now, now + ttl_s - life_s)
+        FO.SESS.update(cli=cli, at=round(issued), user="u", tried=True)
+        P.save_session(cli, "u", issued)
+        FO._mark_session_ok(now)
+        return cli
+
+    def _login_calls(self, start: int = 0) -> list[str]:
+        return [c[0] for c in self.plat.calls[start:] if c[0] in ("/user/captchaImage", "/user/login")]
+
+    def test_expiring_silent_relogin_and_min_gap(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_relogin_lead_h=12)
+        P.set_secret("platform", "u", "pw")
+        self._seed_session(now, ttl_s=6 * 3600)
+        mark = len(self.plat.calls)
+        res = FO.auto_relogin_tick(cfg, t=now + 60)
+        self.assertEqual(res, {"action": "ok", "reason": "expiring"})
+        self.assertEqual(self._login_calls(mark), ["/user/captchaImage", "/user/login"])
+        sess = FO.session(now + 60, cfg)
+        self.assertEqual((sess["state"], sess["relogin_state"], sess["relogin_reason"]), ("ok", "ok", "expiring"))
+        self.assertIsNotNone(P.secret("platform-token", "u"))
+        # 审计与状态中绝不出现密码与验证码原文
+        evs = records(cat="op")
+        self.assertTrue(any(e["kind"] == "login" and "临期自动续登" in e["msg"] for e in evs))
+        dump = json.dumps(evs, ensure_ascii=False)
+        self.assertNotIn("q7Wz", dump)
+        # 短间隔保护：即使会话再进入临期，RELOGIN_MIN_GAP_S 内绝不二次续登
+        FO.SESS["at"] = round(now - 45 * 3600)
+        FO.SESS["cli"].token = _jwt_with_exp(now + 3 * 3600)
+        mark2 = len(self.plat.calls)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 600), {"action": "skip", "reason": "min_gap"})
+        self.assertEqual(self._login_calls(mark2), [])
+
+    def test_probe_kicked_then_auto_tick_recovers_silently(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_renew=True)
+        P.set_secret("platform", "u", "pw")
+        self._seed_session(now, ttl_s=40 * 3600)
+        self.plat.kick()
+        mark = len(self.plat.calls)
+        msgs = FO.auto_tick({"hosts": []}, cfg=cfg, t=now + FO.PROBE_INTERVAL_S + 10)
+        self.assertEqual(msgs, [])
+        paths = [c[0] for c in self.plat.calls[mark:]]
+        self.assertEqual(paths, ["/submitWork/getResourcePool/1", "/user/captchaImage", "/user/login"])
+        sess = FO.session(now + FO.PROBE_INTERVAL_S + 10, cfg)
+        self.assertTrue(sess["logged_in"])
+        self.assertEqual((sess["state"], sess["relogin_state"], sess["relogin_reason"]), ("ok", "ok", "expired"))
+
+    def test_init_login_manual_logout_and_reconnect(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now), {"action": "ok", "reason": "init"})
+        self.assertEqual(FO.session(now, cfg)["relogin_reason"], "init")
+        # 管理员手动退出：后台不再自动抢登
+        FO.logout("管理员手动退出", manual=True, account="boss", t=now + 60)
+        sess = FO.session(now + 60, cfg)
+        self.assertTrue(sess["manual_logout"])
+        self.assertEqual(sess["relogin_state"], "manual_logout")
+        mark = len(self.plat.calls)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3600), {"action": "skip", "reason": "manual_logout"})
+        self.assertEqual(self._login_calls(mark), [])
+        # 无验证码一键重连恢复在线并清 manual_logout
+        v = FO.reconnect(cfg, account="boss", t=now + 3700)
+        self.assertTrue(v["session"]["logged_in"])
+        self.assertFalse(v["session"]["manual_logout"])
+        self.assertEqual(v["session"]["relogin_reason"], "manual")
+
+    def test_on_demand_login_in_refresh_pools_and_sync(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        # 1. 无会话直接刷新资源池：自动无感登录并拉取池余量
+        out = FO.refresh_pools(cfg, t=now)
+        self.assertIn("pools", out)
+        self.assertTrue(FO.session(now, cfg)["logged_in"])
+        # 2. 退出后直接发起 sync（不传任何 code/tok）：第一步自动无感登录完成核对
+        FO.logout("测按需登录", manual=True, t=now + 60)
+        mark = len(self.plat.calls)
+        with mock.patch.object(FO._Run, "human", lambda self: None):
+            FO.start("sync", cfg)
+            for th in threading.enumerate():
+                if th.name == "fleet-sync":
+                    th.join(timeout=5)
+        op = FO.op()
+        self.assertIsNone(op["error"], op)
+        self.assertEqual(self._login_calls(mark), ["/user/captchaImage", "/user/login"])
+        self.assertTrue(FO.session(now + 120, cfg)["logged_in"])
+
+    def test_single_failure_trips_circuit_no_retry_table(self):
+        now = 1_800_000_000.0
+        cases = [
+            ("no_password", None, None, "no_password", 0),
+            ("login_fail", "pw", "login_fail", "error", 2),
+            ("network", "pw", "net_err", "error", 0),
+            ("short_token", "pw", "short_jwt", "short_token", 2),
+        ]
+        for name, pw, mode, exp_kind, exp_calls in cases:
+            with self.subTest(case=name), mock.patch.dict(os.environ, {
+                "LABMON_STATE": str(self.d / f"st_{name}"),
+                "LABMON_SECRETS": str(self.d / f"sec_{name}"),
+            }):
+                self._reset_plat()
+                cfg = self._cfg(auto_relogin=True, auto_renew=True)
+                if pw:
+                    P.set_secret("platform", "u", pw)
+                factory = None
+                if mode == "login_fail":
+                    self.plat.fail["/user/login"] = "密码错误或账号锁定"
+                elif mode == "net_err":
+                    def factory(url):
+                        c = P.Client(url)
+                        c.captcha = mock.Mock(side_effect=OSError("connection refused"))
+                        return c
+                elif mode == "short_jwt":
+                    def factory(url):
+                        c = P.Client(url)
+                        orig_login = c.login
+                        def _short_login(u, p, code):
+                            orig_login(u, p, code)
+                            c.token = _jwt_with_exp(now + 120)
+                        c.login = _short_login
+                        return c
+                r1 = FO.auto_relogin_tick(cfg, t=now, client_factory=factory)
+                self.assertEqual(r1["action"], "failed")
+                self.assertEqual(len(self._login_calls()), exp_calls)
+                sess = FO.session(now, cfg)
+                self.assertEqual((sess["tripped"], sess["relogin_state"], sess["tripped_kind"]), (True, "tripped", exp_kind))
+                mark2 = len(self.plat.calls)
+                for step in (60, 600, 3600):
+                    self.assertEqual(FO.auto_relogin_tick(cfg, t=now + step, client_factory=factory), {"action": "skip", "reason": "tripped"})
+                self.assertEqual(self._login_calls(mark2), [])
+                m1 = FO.session_notices(cfg, hosts=[], t=now + 60)
+                self.assertEqual(len(m1), 1)
+                self.assertIn("已熔断", m1[0])
+                self.assertNotIn("q7Wz", m1[0])
+                self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 600), [])
+
+    def test_kick_storm_cooldown_then_trip(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=30)
+        P.set_secret("platform", "u", "pw")
+        # 第 1 次掉线：自动续登恢复并记录 kick_ts
+        FO.logout("被踢1", mark_expired=True, lost_why="令牌失效", t=now)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 10), {"action": "ok", "reason": "expired"})
+        # 10 分钟后（< 30 分钟冷却期）再次被踢：进入 cooldown，不发登录请求，告警去重 1 条
+        FO.logout("被踢2", mark_expired=True, lost_why="令牌失效", t=now + 600)
+        mark = len(self.plat.calls)
+        rc = FO.auto_relogin_tick(cfg, t=now + 610)
+        self.assertEqual(rc["action"], "cooldown")
+        self.assertEqual(self._login_calls(mark), [])
+        self.assertEqual(FO.session(now + 610, cfg)["relogin_state"], "cooldown")
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 900), {"action": "skip", "reason": "cooldown"})
+        m_cool = FO.session_notices(cfg, hosts=[], t=now + 620)
+        self.assertEqual(len(m_cool), 1)
+        self.assertIn("冷却", m_cool[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 900), [])
+        # 冷却结束后第 2 次自动恢复成功；再被踢第 3 次（2h 窗口满 2 次）升级 kick_storm 熔断
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 2500), {"action": "ok", "reason": "expired"})
+        FO.logout("被踢3", mark_expired=True, lost_why="令牌失效", t=now + 4500)
+        mark3 = len(self.plat.calls)
+        rt = FO.auto_relogin_tick(cfg, t=now + 4510)
+        self.assertEqual((rt["action"], rt["kind"]), ("tripped", "kick_storm"))
+        self.assertEqual(self._login_calls(mark3), [])
+        self.assertEqual(FO.session(now + 4510, cfg)["tripped_kind"], "kick_storm")
+
+    def test_guards_standby_disabled_active_op_and_singleflight(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cases = [
+            ("standby", {"auto_relogin": True}, "standby"),
+            ("disabled", {"auto_relogin": False}, "disabled"),
+            ("op_active", {"auto_relogin": True}, "op_active"),
+            ("singleflight", {"auto_relogin": True}, "busy"),
+        ]
+        for name, extra, exp_reason in cases:
+            with self.subTest(guard=name):
+                cfg = self._cfg(**extra)
+                mark = len(self.plat.calls)
+                if name == "standby":
+                    with mock.patch.object(LS, "primary", return_value=False):
+                        res = FO.auto_relogin_tick(cfg, t=now)
+                elif name == "op_active":
+                    with mock.patch.object(FO, "op", return_value={"active": True}):
+                        res = FO.auto_relogin_tick(cfg, t=now)
+                elif name == "singleflight":
+                    self.assertTrue(FO._RELOGIN_LOCK.acquire(blocking=False))
+                    try:
+                        res = FO.auto_relogin_tick(cfg, t=now)
+                    finally:
+                        FO._RELOGIN_LOCK.release()
+                else:
+                    res = FO.auto_relogin_tick(cfg, t=now)
+                    self.assertEqual(FO.session(now, cfg)["relogin_state"], "off")
+                self.assertEqual(res, {"action": "skip", "reason": exp_reason})
+                self.assertEqual(self._login_calls(mark), [])
+
+    def test_config_validation_and_real_upstream_view_privacy(self):
+        hosts_toml = self.d / "hosts.toml"
+        hosts_toml.write_text(
+            f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\n'
+            f'[[fleet.servers]]\nid = "s1"\nholder = "AA"\nssh = "root@192.0.2.31"\nport = 15001\npool = "{PRIV}"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
+            C.set_fleet_auto({"auto_relogin": False, "auto_relogin_lead_h": 8, "auto_relogin_cool_min": 45})
+            fc = F.conf()
+            self.assertEqual((fc["auto_relogin"], fc["auto_relogin_lead_h"], fc["auto_relogin_cool_min"]), (False, 8, 45))
+            for bad in ({"auto_relogin_lead_h": 0}, {"auto_relogin_lead_h": 25}, {"auto_relogin_cool_min": 4}, {"auto_relogin_cool_min": 300}):
+                with self.assertRaises(C.ConfigError):
+                    C.set_fleet_auto(bad)
+            # 真实上游 FO.view + users.view 同进程管理员↔普通用户双序隔离校验
+            ov = {"generated": 1_800_000_000, "hosts": [], "projects": [], "fleet": {"ops": FO.view(fc), "servers": []}}
+            adm_id = U.Ident(name="boss", role="admin", scopes=frozenset(("admin", "read", "project")), via="token", key="k-adm")
+            usr_id = U.Ident(name="amy", role="user", scopes=frozenset(("read", "project")), via="token", key="k-usr")
+            admin_v = U.view(adm_id, ov)
+            user_v = U.view(usr_id, ov)
+            admin_v2 = U.view(adm_id, ov)
+            self.assertIn("auto_relogin", admin_v["fleet"]["ops"])
+            self.assertEqual(admin_v["fleet"]["ops"]["session"]["relogin_state"], "off")
+            self.assertEqual(admin_v["fleet"]["ops"], admin_v2["fleet"]["ops"])
+            self.assertNotIn("ops", user_v.get("fleet") or {})
+
+    def test_routes_removed_and_reconnect_auto_config_permissions(self):
+        hosts_toml = self.d / "hosts.toml"
+        hosts_toml.write_text(
+            f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\nprivate_pools = ["{PRIV}"]\n'
+            f'[[fleet.servers]]\nid = "s1"\nholder = "AA"\nssh = "root@192.0.2.32"\nport = 15001\npool = "{PRIV}"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
+            P.set_secret("platform", "u", "pw")
+            srv = board(self, scopes=("admin",))
+            pub = SV.Listener(("127.0.0.1", 0), srv)
+            threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(pub.server_close)
+            self.addCleanup(pub.shutdown)
+            lan = f"http://127.0.0.1:{srv.server_address[1]}"
+            pub_u = f"http://127.0.0.1:{pub.server_address[1]}"
+            adm = os.environ["LABMON_TOKEN"]
+            usr = make_token("amy", "user", ("read", "project"))
+            # 1. 已移除路由返回 404
+            for dead in ("captcha", "login"):
+                self.assertEqual(_post(f"{lan}/fleet/op/{dead}", {}, adm)[0], 404)
+            # 2. 权限矩阵：普通用户 403、公网无 public_ops 403
+            for ep, payload in (("reconnect", {}), ("auto_config", {"auto_relogin": False})):
+                self.assertEqual(_post(f"{lan}/fleet/op/{ep}", payload, usr)[0], 403)
+                self.assertEqual(_post(f"{pub_u}/fleet/op/{ep}", payload, adm)[0], 403)
+            # 3. 内网管理员 logout → manual_logout → reconnect 恢复 → auto_config 落盘
+            st, res = _post(f"{lan}/fleet/op/logout", {}, adm)
+            self.assertEqual((st, res["session"]["manual_logout"]), (200, True))
+            st, res = _post(f"{lan}/fleet/op/reconnect", {}, adm)
+            self.assertEqual((st, res["session"]["logged_in"], res["session"]["manual_logout"]), (200, True, False))
+            st, res = _post(f"{lan}/fleet/op/auto_config", {"auto_relogin": False, "auto_relogin_lead_h": 6, "auto_relogin_cool_min": 20}, adm)
+            self.assertEqual((st, res["auto_relogin"]["enabled"], res["auto_relogin"]["lead_h"], res["auto_relogin"]["cool_min"]), (200, False, 6, 20))
+
+    def test_short_ttl_clamps_lead_h_no_relogin_loop(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_relogin_lead_h=12)
+        P.set_secret("platform", "u", "pw")
+
+        def short_ttl_factory(url, ttl_s=10 * 3600):
+            c = P.Client(url)
+            orig = c.login
+            def _login(u, p, code):
+                orig(u, p, code)
+                tok = _jwt_with_exp(now + ttl_s)
+                self.plat.tokens.add(tok)
+                c.token = tok
+            c.login = _login
+            return c
+
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now, client_factory=short_ttl_factory), {"action": "ok", "reason": "init"})
+        mark = len(self.plat.calls)
+        # 10h 令牌配 lead_h=12：临期窗口钳位到 5h（过半 TTL），35m/70m/2h 内保持 ok 零重登
+        for dt in (35 * 60, 70 * 60, 2 * 3600):
+            self.assertEqual(FO.session(now + dt, cfg)["state"], "ok")
+            self.assertEqual(FO.auto_relogin_tick(cfg, t=now + dt, client_factory=short_ttl_factory), {"action": "skip", "reason": "ok"})
+        self.assertEqual(self._login_calls(mark), [])
+        # 过半 TTL（剩 4.5h <= 5h）才进入 expiring 并完成 1 次续登
+        self.assertEqual(FO.session(now + 5.5 * 3600, cfg)["state"], "expiring")
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 5.5 * 3600), {"action": "ok", "reason": "expiring"})
+
+    def test_natural_ttl_expiry_not_counted_as_kick(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=30)
+        P.set_secret("platform", "u", "pw")
+        # 1. 先经历 1 次真实异地被踢恢复，kick_ts 已有 1 条记录
+        FO.logout("真实异地被踢", mark_expired=True, lost_why="令牌失效", lost_kind="kicked", t=now)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 10), {"action": "ok", "reason": "expired"})
+        # 2. 10 分钟后（仍在 30 分钟冷却期内）会话令牌自然到期（until - now <= 600）
+        FO.SESS["cli"].token = _jwt_with_exp(now + 700)
+        self.assertEqual(FO.probe_session(cfg, t=now + 600)["action"], "expired")
+        mark = len(self.plat.calls)
+        res = FO.auto_relogin_tick(cfg, t=now + 605)
+        self.assertEqual(res, {"action": "ok", "reason": "expiring"})
+        self.assertEqual(self._login_calls(mark), ["/user/captchaImage", "/user/login"])
+        sess = FO.session(now + 605, cfg)
+        self.assertEqual((sess["state"], sess["relogin_state"]), ("ok", "ok"))
+        self.assertEqual(len((FO._probe_state().get("relogin") or {}).get("kick_ts") or []), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

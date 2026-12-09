@@ -6,7 +6,7 @@
           全部跑完（或剩下的都跑不完）就通知“可以续租了”，并下 drain 冻结，等人来续租时不再放行新任务。
           截止时刻是到期前 1 小时：有任务预计在截止后才跑完，或已到截止，就不再等，直接通知续租（会中断这些任务）。
           取消预备时记下这一期的到期时刻（kept）：在自动预备的时段里取消过的，这一期不再自动预备（不然下一轮采集又预备回来）。
-    续租：与组内服务器同一条流程（fleetops.run_renew，同一个平台登录，48 小时内不用再输验证码）：
+    续租：与组内服务器同一条流程（fleetops.run_renew，复用平台自动续登与按需无感登录，全程无需验证码）：
           登录或沿用登录 → 探测并核对（worker 有任务在跑要页面上确认会中断）→ 停止旧作业 → 提交新作业、等运行 →
           等 ssh、拉起 worker、解除预备（after）。作业已被平台停掉的，跳过停止，克隆同池最近一个同名作业重新提交。
           出错停在那一步；新作业已在运行时只给“继续”（fleetops 的 ka：等 ssh、拉起 worker），不再碰平台。
@@ -293,7 +293,7 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
     margin_s = drain_margin_s(fcfg)
     force_en = bool(fcfg and float(fcfg.get("force_renew_min", 30)) > 0)
     ar = FO.auto_renew_state()
-    sess = FO.session(t)
+    sess = FO.session(t, fcfg)
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
     busy_set = {str(x) for x in (busy or ())}
 
@@ -456,7 +456,10 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
             elif r.get("mode") == "deadline" and auto_en and dl and t < dl and (not logged_in or gentle_failed):
                 why = (
                     "主机空闲，本期温和自动续租已失败熔断，保持软截止控流（可手动续租或待硬排空）"
-                    if gentle_failed else "主机空闲，平台登录态失效，请先在首页补登"
+                    if gentle_failed else (
+                        "主机空闲，平台自动续登已熔断，请在看板排查后点「重新连接」"
+                        if sess.get("tripped") else "主机空闲，平台登录态失效，请等待自动续登或在看板点「重新连接」"
+                    )
                 )
                 ready, stage = False, "deadline"
             else:

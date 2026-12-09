@@ -331,7 +331,7 @@ class BorrowTest(Base):
                         start=lambda hid: (0, "ok\n"), ovr=self.ovr, step=step, light=light, away=away, account=account)
         with mock.patch.object(F, "parse", lambda raw: raw), mock.patch.object(F, "analyze", lambda smp, cfg: a), \
                 mock.patch.object(B, "begin", fake):
-            FO.start("borrow", F.conf(), None, ids=[SID], projects=["a1"], account="second")
+            FO.start("borrow", F.conf(), ids=[SID], projects=["a1"], account="second")
             for th in threading.enumerate():               # 等线程退出，不只看 active（r.done 先清 active，#615）
                 if th.name == "fleet-borrow":
                     th.join(10)

@@ -67,8 +67,8 @@ class PoolGracefulAutoRenewTest(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=True)
-        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=False))
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
     def _write_pool_hosts(self, *, fleet_extra: str = "", pool_extra: str = "", host1_extra: str = ""):
         self.hosts_path.write_text(f"""
@@ -892,9 +892,9 @@ borrow_by = "ME"
         2) grace_stop_min > auto_renew_h * 60 在 set_fleet_auto / fleet.conf 均抛 ConfigError，历史缺键安全钳位；
            运行期 auto_renew_tick 对绕过校验的 grace_stop_min 同样夹紧到 win_s，绝不在温和续租窗口外提前锁 drain 空烧。"""
         now = 1_800_000_000.0
-        # 1a) 全局关 + 池关 + 单机 m1 显式 auto_renew = true
+        # 1a) 全局关 + 池关 + 单机 m1 显式 auto_renew = true（关闭自动续登时校验 session_notices 识别单机覆盖）
         self._write_pool_hosts(
-            fleet_extra="auto_renew = false\npool_auto_renew = false\n",
+            fleet_extra="auto_relogin = false\nauto_renew = false\npool_auto_renew = false\n",
             pool_extra="auto_renew = false\n",
             host1_extra="auto_renew = true\n",
         )

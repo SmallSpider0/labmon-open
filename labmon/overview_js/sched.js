@@ -2244,7 +2244,7 @@ function recList(rows, o = {}) {
   }).join("") + `</div>`;
 }
 
-/* ---------- 平台续租：预备 → 跑完这格 → 续租（与组内服务器同一条操作：fopAct("renewone")，进度、验证码都用组内的） ---------- */
+/* ---------- 平台续租：预备 → 跑完这格 → 续租（与组内服务器同一条操作：fopAct("renewone")，进度用组内的） ---------- */
 let RERR = {};                     // 按主机的上次预备、取消预备出错
 // 这台主机正在续租或续租结束后还没点「知道了」的组内操作（续租、继续）
 const renewOp = id => { const op = fops().op; return op?.steps && ["renew", "ka"].includes(op.kind) && (op.ids || []).includes(id) ? op : null; };
@@ -2259,9 +2259,6 @@ function jobLine(j) {
   const p = j.prog?.progress, t0 = j.t0, eta = j.prog?.eta_ts;
   return `${projName(j.project)}<b>${esc(j.name)}</b>${p ? ` ${p[0]}/${p[1]}` : ""}${t0 ? `，已跑 ${dur(D.generated - t0)}` : ""}${eta ? `，预计 ${tsHM(eta)}` : ""}`;
 }
-const CAP_OLD = 180;               // 验证码取来超过这么多秒就提示可能过期
-const capAge = () => { const s = (Date.now() - FCAP.t) / 1000; return s < 60 ? "刚取的" : `${Math.floor(s / 60)} 分钟前取的` + (s > CAP_OLD ? "，可能已过期：点验证码换一张" : ""); };
-setInterval(() => { const el = document.getElementById("capage"); if (el && FCAP) { el.textContent = capAge(); el.classList.toggle("rn-err", (Date.now() - FCAP.t) / 1000 > CAP_OLD); } }, 10000);
 // 缺本地文件又补不了的等待项（worker 等待项的 miss）：提醒、概况条与本地依赖表都按它认
 const missW = h => (h.status?.waiting || []).filter(w => !w.other && w.miss);
 // 本地依赖续租、换容器后怎么补（worker 的 local.jobs 的 how：copy 从共享盘主副本拷 / redo 命令自己重算 / mixed 两种都有 / null 补不了）
@@ -2314,7 +2311,7 @@ function renewChip(h, {skipIncluded = true} = {}) {
   if (stage === "deadline") return `<span class="badge b-mute" ${tip(why)}>软截止控流</span>`;
   return `<span class="badge b-mute" ${tip(why)}>预备续租</span>`;
 }
-const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开。48 小时内登录过平台就不用再输验证码";
+const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开（无有效会话时自动无感登录平台）";
 // 续租一台（主机页与组内服务器抽屉共用）：点了先在按钮旁确认，会中断在跑的要勾上。会中断是红框，可以续租了（primary）是主色
 const goRenew = (x, primary = false) => !x ? "" : opPop("renew", x,
   `<button class="btn ${FRISKY(x) ? "danger" : primary ? "pri" : ""}" data-fop="renewone" data-id="${esc(x.id)}" ${fops().op?.active ? "disabled" : ""} ${tip(RENEW_TIP)}>${icon("renew")}续租</button>`,
@@ -2352,7 +2349,7 @@ function renewBtns(h) {
     : rb("cancel", "undo", "undo", "取消预备", "撤掉预备时下的指令，恢复放行新任务");
   return undo + goRenew(sx, r.state === "ready") + skipRenewBtn(sx || h) + skipRecoverBtn(sx || h);
 }
-// 续租卡：只在续租进行中、停下了、在面板里输验证码时出现（进度与「继续」）；按钮都在概况条里
+// 续租卡：只在续租进行中或停下时出现（进度与「继续」）；按钮都在概况条里
 function renewCard(h) {
   const sx = srvForHost(h), sid = sx?.id || h.id, lent = h.borrow && !h.borrow.swap && LIVE && sx;
   if ((!h.platform && !lent) || !hostSupports(h, "platform_renew").ok || (h.platform_kind && h.platform_kind !== "scm")) return "";

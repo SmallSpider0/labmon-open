@@ -351,45 +351,29 @@ module.exports = function register(ctx) {
     ok(run(C, "POSTS.length === 1 && !GDDRAFT.busy && GDDRAFT.err === '测试保存失败'"), "重复提交或丢了失败提示");
     has(run(C, "autoOpsDrawer()"), 'value="0"', "保存失败后丢草稿");
   });
-  ta("overview", "批量续租：验证码回来前抽屉关了或换了一份勾选，旧回执作废（Codex 审查 #20）", async () => {
+  ta("overview", "批量续租与与平台核对（#917）：未登录时直接发起操作，零 captcha 请求与零验证码弹窗", async () => {
     const C = accCtx(OV, ADMIN_ME, "#/hosts/scm/renew/srv-d");
-    run(C, `render(true); OPS = {...fops(), session: {logged_in: false}}; RPICK.ack.add("srv-d");
-      fleetPost = async k => { if (k === "captcha") { RPICK = {key: DH.renew("srv-e"), sel: new Set(["srv-e"]), ack: new Set()}; return {code: "c1", tok: "t1"}; } return {}; }`);
-    await run(C, 'startOp("renew", rpBody(RPICK), "renew")');
-    ok(run(C, "FCAP") === null, "抽屉换了一份勾选，旧的验证码回执还是记进了 FCAP");
-    run(C, 'fleetPost = async k => k === "captcha" ? {code: "c2", tok: "t2"} : {}');
-    await run(C, 'startOp("renew", rpBody(RPICK), "renew")');
-    ok(run(C, 'FCAP?.next.body.ids.join()') === "srv-e", "同一份勾选的验证码该记下");
-    // 验证码已出来、不关抽屉直接换地址（换了一份勾选）：旧验证码作废，底部回到「续租所选」（Codex 审查 #20）
-    const h = run(C, 'RPICK = {key: DH.renew("srv-d"), sel: new Set(["srv-d"]), ack: new Set(["srv-d"])}; FCAP = {code: "c3", tok: "t3", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}; renewDrawer("srv-e")');
-    ok(run(C, "FCAP") === null && h.includes('data-fop="renewgo"') && !h.includes("fcapin"), "换了抽屉地址，旧的验证码还留着");
-    // 从续租抽屉切到别的抽屉（服务器抽屉）再关：离开续租那一刻就作废，在途的回执也不再记下（Codex 审查 #20）
-    drw(C, "#/hosts/scm/renew/srv-d");
-    run(C, 'RPICK.ack.add("srv-d"); FCAP = {code: "c4", tok: "t4", input: "", t: Date.now(), next: {act: "renew", body: rpBody(RPICK)}, pop: "renew"}');
+    run(C, `render(true); OPS = {...fops(), session: {logged_in: false, state: "none"}}; RPICK.ack.add("srv-d");
+      CALLS = []; fleetPost = async (k, b) => { CALLS.push([k, b]); return {...fops(), op: {kind: k, active: false, t0: D.generated, ids: b?.ids || [], steps: [{name: "登录", state: "ok", note: "自动登录 u"}]}}; }; pollOps = () => {};`);
+    await run(C, 'fopAct("renewgo")');
+    ok(run(C, 'CALLS.length === 1 && CALLS[0][0] === "renew" && CALLS[0][1].ids.join() === "srv-d"'), "未登录点续租应直接 POST renew，不得先拉 captcha");
+    const hRen = drw(C, "#/hosts/scm/renew/srv-d");
+    ok(!hRen.includes("fcapin") && !hRen.includes("cap-code") && !hRen.includes("验证码"), "续租抽屉不得再出现验证码输入");
     drw(C, "#/hosts/scm/srv/srv-e");
-    ok(run(C, "RPICK") === null && run(C, "FCAP") === null, "切到服务器抽屉后，续租的勾选与验证码还留着");
-    drw(C, "#/hosts/scm/renew/srv-d");
-    run(C, 'RPICK.ack.add("srv-d"); fleetPost = async k => { if (k === "captcha") { location.hash = "#/hosts/scm/srv/srv-e"; render(true); return {code: "c5", tok: "t5"}; } return {}; }');
-    await run(C, 'startOp("renew", rpBody(RPICK), "renew")');
-    drw(C, "#/hosts/scm");
-    ok(run(C, "FCAP") === null && run(C, "RPICK") === null, "离开续租抽屉后回来的验证码回执还是记进了 FCAP");
-    ok(!drw(C, "#/hosts/scm/renew/srv-d").includes("fcapin"), "重新打开续租抽屉恢复了旧的验证码");
-  });
-  ta("overview", "与平台核对的验证码在原按钮旁，取消后不接收旧请求", async () => {
+    ok(run(C, "RPICK") === null, "切到服务器抽屉后应清理续租勾选");
+
     const A = accCtx(OV, ADMIN_ME, "#/hosts/scm");
     page(A, "#/hosts/scm");
-    run(A, `D.fleet.ops = {...D.fleet.ops, session: {logged_in: false}};
-      ANSWER = null; fleetPost = () => new Promise(resolve => { ANSWER = resolve; });`);
-    const start = run(A, 'fopAct("sync")');
-    await run(A, 'fopAct("popx")');
-    run(A, 'ANSWER({code:"已取消的验证码", tok:"t1"})');
-    await start;
-    ok(run(A, "FCAP === null"), "取消后接收了旧验证码");
-    run(A, 'fleetPost = async () => ({code: "测试验证码", tok:"t2"})');
+    run(A, `D.fleet.ops = {...D.fleet.ops, session: {logged_in: false, state: "none"}};
+      SYNC_CALLS = []; fleetPost = async (k, b) => { SYNC_CALLS.push([k, b]); return {...fops(), op: {kind: "sync", active: false, t0: D.generated, steps: [{name: "登录", state: "ok", note: "自动登录 u"}]}}; }; pollOps = () => {};`);
     await run(A, 'fopAct("sync")');
-    const h = page(A, "#/hosts/scm");
-    has(h, 'role="dialog"'); has(h, "测试验证码");
-    ok(run(A, "FCAP.pop && !fPanel().h"), "验证码出现在页面内的操作面板");
+    ok(run(A, 'SYNC_CALLS.length === 1 && SYNC_CALLS[0][0] === "sync"'), "未登录点与平台核对应直接 POST sync");
+    const hSync = page(A, "#/hosts/scm");
+    ok(!hSync.includes("fcapin") && !hSync.includes("cap-code"), "与平台核对不得弹出验证码框");
+    // 出错时在原按钮旁展示错误
+    run(A, 'fleetPost = async () => { throw new Error("网络异常"); }');
+    await run(A, 'fopAct("sync")');
+    has(page(A, "#/hosts/scm"), "网络异常");
   });
   /* ---------- 旧借用型算力池 UI 已彻底移除（#212 PR 1） ---------- */
   t("overview", "旧借用型算力池 UI 已移除（#212）：组内页、服务器抽屉、主机页、我的账号与侧栏不再出现入池/收回/旧池抽屉", () => {
@@ -469,10 +453,14 @@ module.exports = function register(ctx) {
     has(popOpen, "暂无可用（可能已满）");
     has(popOpen, 'data-fop="pools-refresh"');
     ok(!/data-fop="pools-refresh"[^>]*disabled/.test(popOpen), "已登录时刷新余量按钮应可点");
-    // 未登录态：提示先补登且禁用刷新，绝不触发验证码
+    // 未登录态：允许点刷新（后端按需自动无感登录），不再出现补登提示
     const popNoSess = run(C, 'D.fleet.ops.session = {logged_in: false, state: "none"}; poolsPop()');
-    has(popNoSess, "平台未登录或已失效，请先在首页补登后再刷新");
-    ok(/data-fop="pools-refresh"[^>]*disabled/.test(popNoSess), "未登录时刷新按钮应禁用");
+    has(popNoSess, "自动无感登录并刷新");
+    ok(!/data-fop="pools-refresh"[^>]*disabled/.test(popNoSess), "未登录时刷新按钮应可点击按需无感登录");
+    // 熔断态：展示熔断原因提示，且可点刷新尝试单次重连
+    const popTrip = run(C, 'D.fleet.ops.session = {logged_in: false, state: "none", tripped: true, tripped_why: "密码错误<img src=x>"}; poolsPop()');
+    has(popTrip, "平台自动续登已熔断");
+    ok(!popTrip.includes("<img src=x>"), "熔断原因必须 XSS 转义");
     // syncPoolsState 同步更新 OPS 与 D.fleet.ops
     const synced = run(C, 'syncPoolsState({t: 1794000999, pools: {"pool-x": {known: false, private: true, specs: [{specificationId: "sx", specificationName: "gpu-x", quantityAvailable: 3, specificationAmount: 4}]}}, session: {logged_in: true, state: "ok"}}); JSON.stringify({t: fops().pools_t, n: Object.keys(fops().pools).length, sp: poolSpecs("pool-x")[0]?.quantityAvailable})');
     ok(synced === JSON.stringify({t: 1794000999, n: 1, sp: 3}), `syncPoolsState 结果不符：${synced}`);
@@ -704,30 +692,37 @@ module.exports = function register(ctx) {
     await new Promise(r => setTimeout(r, 0));
     clean(el(AE, "drwp").innerHTML, "#240 恶意候选数据转义");
   });
-  t("overview", "#319 首页平台登录态提示条（仅 canOps 管理员）与「本期不续」徽标/按钮", () => {
+  t("overview", "#319/#917 首页平台登录态提示条（仅 canOps 管理员）与「本期不续」徽标/按钮", () => {
     // 1. 正常登录态（state="ok"）：首页不占版面，无 #sessbar
     const okHtml = page(O, "#/");
     ok(!okHtml.includes('id="sessbar"'), "正常登录态首页不应渲染 #sessbar");
 
-    // 2. 快过期（state="expiring"）：仅对 canOps 管理员显示温和提示条与「续登」
+    // 2. 开启自动续登时的临期态（state="expiring", auto_relogin=true）：由后台无感续登，首页不弹 #sessbar
+    const OV_EXP_AUTO = structuredClone(OV);
+    OV_EXP_AUTO.fleet.ops.session = {logged_in: true, at: OV.generated - 38 * 3600, until: OV.generated + 6 * 3600, state: "expiring", auto_relogin: true, relogin_state: "ok", probe_t: OV.generated - 1800, probe_err: null, lost_at: null, lost_why: null};
+    const OEA = ovCtx(OV_EXP_AUTO, RR, "#/");
+    run(OEA, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OEA, "view").innerHTML.includes('id="sessbar"'), "开启自动续登时 expiring 由后台无感续登，不应渲染 #sessbar");
+
+    // 3. 关闭自动续登且快过期（state="expiring", auto_relogin=false）：仅对 canOps 管理员显示温和提示条与无验证码「重新连接」
     const OV_EXP = structuredClone(OV);
-    OV_EXP.fleet.ops.session = {logged_in: true, at: OV.generated - 38 * 3600, until: OV.generated + 6 * 3600, state: "expiring", probe_t: OV.generated - 1800, probe_err: null, lost_at: null, lost_why: null};
+    OV_EXP.fleet.ops.session = {logged_in: true, at: OV.generated - 38 * 3600, until: OV.generated + 6 * 3600, state: "expiring", auto_relogin: false, relogin_state: "off", probe_t: OV.generated - 1800, probe_err: null, lost_at: null, lost_why: null};
     const OE = ovCtx(OV_EXP, RR, "#/");
     run(OE, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hExp = el(OE, "view").innerHTML;
     clean(hExp, "sessionBar expiring");
-    has(hExp, 'id="sessbar"', "expiring 应渲染 #sessbar");
+    has(hExp, 'id="sessbar"', "关闭自动续登时 expiring 应渲染 #sessbar");
     has(hExp, "平台登录即将过期", "expiring 应显示温和提示文案");
-    has(hExp, ">续登</button>", "expiring 应提供「续登」按钮");
+    has(hExp, ">重新连接</button>", "expiring 应提供无验证码「重新连接」按钮");
     ok(!hExp.includes('class="lanbar bad"'), "expiring 不应使用醒目红条样式");
 
     // 普通用户（非 canOps）：即使 expiring/expired 也不渲染 #sessbar
     run(OE, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
     ok(!el(OE, "view").innerHTML.includes('id="sessbar"'), "普通用户首页不应渲染 #sessbar");
 
-    // 3. 已失效（state="expired"）+ 开启 auto_renew + 单台「本期不续」豁免
+    // 4. 关闭自动续登且已失效（state="expired", auto_relogin=false）+ 开启 auto_renew + 单台「本期不续」豁免
     const OV_LOST = structuredClone(OV);
-    OV_LOST.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", probe_t: OV.generated - 600, probe_err: null, lost_at: OV.generated - 600, lost_why: "令牌失效"};
+    OV_LOST.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", auto_relogin: false, relogin_state: "off", probe_t: OV.generated - 600, probe_err: null, lost_at: OV.generated - 600, lost_why: "令牌失效"};
     const srvB = OV_LOST.fleet.servers.find(x => x.id === "srv-b");
     OV_LOST.fleet.ops.auto_renew = {enabled: true, window_h: 24, force_warn_min: 60, force_renew_min: 30,
       skip: {"srv-b": {lease_end: srvB.lease_end, by: "boss", t: OV.generated - 300}}, tried: {}};
@@ -735,8 +730,9 @@ module.exports = function register(ctx) {
     run(OL, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hLost = el(OL, "view").innerHTML;
     clean(hLost, "sessionBar expired");
-    has(hLost, 'class="lanbar bad" id="sessbar"', "expired 应渲染醒目红条");
-    has(hLost, ">立即登录</button>", "expired 应提供「立即登录」按钮");
+    has(hLost, 'class="lanbar bad" id="sessbar"', "关闭自动续登且 expired 应渲染醒目红条");
+    has(hLost, ">重新连接</button>", "expired 应提供无验证码「重新连接」按钮");
+    ok(!hLost.includes("验证码") && !hLost.includes("plogin"), "expired 提示条不得残留验证码或 plogin");
 
     // 组内卡片与抽屉展示「本期不续」徽标与「恢复自动续租」/「本期不续」切换按钮
     const hFleet = page(OL, "#/hosts/scm");
@@ -750,9 +746,9 @@ module.exports = function register(ctx) {
     has(hDrwD, ">本期不续</button>", "开启自动续租后未豁免服务器抽屉应显示「本期不续」按钮");
   });
 
-  t("overview", "#321 异常停机自动拉起单台「不自动拉起」徽标/按钮与未登录补登条", () => {
+  t("overview", "#321/#917 异常停机自动拉起单台「不自动拉起」徽标/按钮与关闭自动续登时的未登录提示条", () => {
     const OV_REC = structuredClone(OV);
-    OV_REC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
+    OV_REC.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", auto_relogin: false, relogin_state: "off", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
     OV_REC.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
     OV_REC.fleet.ops.auto_recover = {enabled: true, down_min: 3, cool_min: 30,
       skip: {"srv-d": {by: "boss", t: OV.generated - 300}}, tried: {}, cooldown: {}};
@@ -760,9 +756,10 @@ module.exports = function register(ctx) {
     run(OR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const hHome = el(OR, "view").innerHTML;
     clean(hHome, "sessionBar auto_recover");
-    has(hHome, 'class="lanbar bad" id="sessbar"', "仅开 auto_recover 且未登录时首页应渲染醒目补登条");
-    has(hHome, "自动拉起已暂停", "补登条文案应提及自动拉起");
-    has(hHome, ">立即登录</button>", "应提供「立即登录」按钮");
+    has(hHome, 'class="lanbar bad" id="sessbar"', "关闭自动续登且仅开 auto_recover 未登录时首页应渲染醒目告警条");
+    has(hHome, "自动拉起已暂停", "告警条文案应提及自动拉起");
+    has(hHome, ">重新连接</button>", "应提供无验证码「重新连接」按钮");
+    ok(!hHome.includes("fcapin") && !hHome.includes("plogin"), "首页不得残留手动验证码或 plogin 入口");
 
     const hFleet = page(OR, "#/hosts/scm");
     clean(hFleet, "fleet skipRecoverBadge");
@@ -778,90 +775,128 @@ module.exports = function register(ctx) {
     has(hHostA, ">不自动拉起</button>", "自用主机页概况条应显示「不自动拉起」按钮");
   });
 
-  t("overview", "#750 总览常驻平台登录有效期胶囊（唯一 plogin 弹窗）与移动端 .pop 防失焦位移及表单提交", () => {
+  t("overview", "#750/#917 总览常驻平台登录态与自动续登胶囊（零手动验证码/补登弹窗、熔断与冷却提示、XSS 防护）", () => {
     const count = (s, sub) => s.split(sub).length - 1;
-    // 1. 正常登录态（state="ok"）：无 #sessbar，总览顶栏显示剩余有效期胶囊与唯一 plogin 续登按钮
+    // 1. 正常登录态（state="ok", auto_relogin=true）：无 #sessbar、无手动补登按钮，总览顶栏静默展示剩余有效期胶囊
     const OV_OK = structuredClone(OV);
-    OV_OK.fleet.ops.session = {logged_in: true, at: OV.generated - 12 * 3600, until: OV.generated + 36 * 3600, state: "ok", probe_t: OV.generated - 900, probe_err: null, lost_at: null, lost_why: null};
+    OV_OK.fleet.ops.session = {logged_in: true, at: OV.generated - 12 * 3600, until: OV.generated + 36 * 3600, state: "ok", auto_relogin: true, relogin_state: "ok", relogin_at: OV.generated - 12 * 3600, relogin_reason: "expiring", lead_h: 12, cool_min: 30, probe_t: OV.generated - 900, probe_err: null, lost_at: null, lost_why: null};
     const OO = ovCtx(OV_OK, RR, "#/");
     run(OO, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     const topOk = el(OO, "top").innerHTML, viewOk = el(OO, "view").innerHTML, hOk = topOk + viewOk;
-    clean(hOk, "#750 home ok");
+    clean(hOk, "#917 home ok");
     ok(!hOk.includes('id="sessbar"'), "正常态不渲染 #sessbar");
-    has(topOk, 'id="home-psess"', "正常态应在总览顶栏渲染平台登录有效期胶囊");
-    ok(!viewOk.includes('id="home-psess"'), "正常态平台登录有效期胶囊不应留在内容区");
+    has(topOk, 'id="home-psess"', "正常态应在总览顶栏渲染平台登录态胶囊");
+    ok(!viewOk.includes('id="home-psess"'), "正常态平台登录态胶囊不应留在内容区");
     has(topOk, "平台登录 · 剩 ", "正常态应显示剩余有效期");
     has(topOk, run(OO, `ts(${OV_OK.fleet.ops.session.until})`), "悬停提示应含精确到期时刻");
     has(topOk, run(OO, `ts(${OV_OK.fleet.ops.session.probe_t})`), "悬停提示应含最近探活时刻");
-    ok(count(hOk, 'id="home-plogin"') === 1, "正常态全页应仅渲染 1 处 home-plogin 按钮");
-    has(topOk, ">续登</button>", "正常态胶囊应提供「续登」按钮");
+    has(topOk, "自动续登：已开启", "悬停提示应含自动续登状态");
+    ok(!hOk.includes("home-plogin") && !hOk.includes("fcapin") && !hOk.includes("cap-code"), "正常态全页不得残留 plogin / fcapin / cap-code");
+    ok(count(hOk, 'id="home-reconnect"') === 0, "正常在线态不应渲染重连按钮");
 
-    // 打开 plogin 弹窗：全页仅 1 处弹窗，且 capBox 为语义化 <form method="post" data-fop-form="go">
-    run(OO, 'POP = {k: "plogin", id: "", route: "#/", trigger: "home-plogin"}; FCAP = {code: "AB12", tok: "t1", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(false)');
-    const hCap = el(OO, "top").innerHTML + el(OO, "view").innerHTML;
-    clean(hCap, "#750 plogin capBox");
-    ok(count(hCap, 'id="home-plogin"') === 1, "展开弹窗时全页仍仅 1 处 home-plogin");
-    ok(count(hCap, 'id="fcapin"') === 1, "展开弹窗时全页应仅 1 处验证码输入框");
-    has(hCap, '<form method="post" data-fop-form="go">', "capBox 应包裹语义化 post form");
-    has(hCap, '<button type="submit" class="btn pri" data-fop="go"', "登录按钮应为 type=submit");
-    has(hCap, '<button type="button" class="btn" data-fop="popx" data-pop-x>取消</button>', "弹窗取消按钮应为 type=button");
-    // 非弹窗态 capBox 的取消按钮同样显式 type="button"
-    const hNonPopCap = run(OO, 'FCAP = {code: "CD34", tok: "t2", input: "", t: Date.now(), next: {act: "renew", body: {}}, pop: false}; capBox()');
-    has(hNonPopCap, '<button type="button" class="btn " data-fop="close"', "非弹窗取消按钮也应显式 type=button");
+    // 2. 自动续登熔断（tripped=true）：#sessbar 标红并转义 XSS、顶栏胶囊标红，全页仅 1 处无验证码 #home-reconnect
+    const OV_TRIP = structuredClone(OV_OK);
+    OV_TRIP.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "tripped", tripped: true, tripped_at: OV.generated - 120, tripped_why: '密码错误<img src=x onerror=alert(1)>', tripped_kind: "error"};
+    const OT = ovCtx(OV_TRIP, RR, "#/");
+    run(OT, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const topTrip = el(OT, "top").innerHTML, viewTrip = el(OT, "view").innerHTML, hTrip = topTrip + viewTrip;
+    clean(hTrip, "#917 tripped");
+    has(viewTrip, 'class="lanbar bad" id="sessbar"', "熔断态应渲染红色 #sessbar");
+    has(viewTrip, "平台自动续登已熔断", "熔断条应显示明确标题");
+    ok(!hTrip.includes("<img src=x"), "熔断原因必须经 esc 转义防 XSS");
+    has(topTrip, 'class="psess bad" id="home-psess"', "熔断态胶囊应标红");
+    has(topTrip, "平台续登 · 已熔断", "熔断态胶囊文字应明确");
+    ok(count(hTrip, 'id="home-reconnect"') === 1, "熔断态全页只能有 1 处 #home-reconnect（不重复）");
 
-    // 2. expiring（#sessbar 展开）：胶囊标橙，不重复挂第二个 plogin 弹窗 / 重复 id
-    const OV_EX = structuredClone(OV_OK);
-    OV_EX.fleet.ops.session = {logged_in: true, at: OV.generated - 40 * 3600, until: OV.generated + 8 * 3600, state: "expiring", probe_t: OV.generated - 600, probe_err: null, lost_at: null, lost_why: null};
-    const OEX = ovCtx(OV_EX, RR, "#/");
-    run(OEX, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; POP = {k: "plogin", id: ""}; FCAP = {code: "EF56", tok: "t3", input: "", t: Date.now(), next: {act: "login", body: {}}, pop: "plogin"}; render(true)');
-    const topEx = el(OEX, "top").innerHTML, viewEx = el(OEX, "view").innerHTML, hEx = topEx + viewEx;
-    has(viewEx, 'id="sessbar"', "expiring 应显示 #sessbar");
-    has(topEx, 'class="psess warn" id="home-psess"', "expiring 胶囊应标橙且位于顶栏");
-    ok(count(hEx, 'id="home-plogin"') === 1, "expiring 时全页只能有 1 处 home-plogin（不重复）");
-    ok(count(hEx, 'id="fcapin"') === 1, "expiring 展开弹窗时全页只能有 1 处 fcapin（无双弹窗）");
+    // 3. 防异地互踢冷却（relogin_state="cooldown"）：#sessbar 标橙展示冷却时间与原因，胶囊标橙，唯一重连按钮
+    const OV_COOL = structuredClone(OV_OK);
+    OV_COOL.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "cooldown", cooldown_until: OV.generated + 1800, cooldown_why: "短时间内再次被异地登录踢下线"};
+    const OCL = ovCtx(OV_COOL, RR, "#/");
+    run(OCL, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hCool = el(OCL, "top").innerHTML + el(OCL, "view").innerHTML;
+    clean(hCool, "#917 cooldown");
+    has(el(OCL, "view").innerHTML, 'class="lanbar" id="sessbar"', "冷却态应渲染橙色提示条");
+    has(el(OCL, "view").innerHTML, "平台自动续登冷却中", "冷却条文案应明确");
+    has(el(OCL, "top").innerHTML, "平台续登 · 冷却中", "冷却态胶囊文案应明确");
+    ok(count(hCool, 'id="home-reconnect"') === 1, "冷却态全页只能有 1 处 #home-reconnect");
 
-    // 3. none 且自动运维关闭：无 #sessbar，胶囊标红并可点「登录」复用唯一 plogin 弹窗
+    // 4. 关闭自动续登且 none、自动运维全关：无 #sessbar，胶囊标红并带唯一无验证码重连按钮
     const OV_NONE = structuredClone(OV_OK);
-    OV_NONE.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
-    OV_NONE.fleet.ops.auto_renew = {enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
+    OV_NONE.fleet.ops.session = {logged_in: false, at: null, until: null, state: "none", auto_relogin: false, relogin_state: "off", probe_t: null, probe_err: null, lost_at: null, lost_why: null};
+    OV_NONE.fleet.ops.auto_renew = {enabled: false, pool_enabled: false, any_enabled: false, window_h: 24, force_warn_min: 60, force_renew_min: 30, skip: {}, tried: {}};
     OV_NONE.fleet.ops.auto_recover = {enabled: false, down_min: 3, cool_min: 30, skip: {}, tried: {}, cooldown: {}};
     const ON = ovCtx(OV_NONE, RR, "#/");
     run(ON, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    const topNone = el(ON, "top").innerHTML, viewNone = el(ON, "view").innerHTML, hNone = topNone + viewNone;
+    const topNone = el(ON, "top").innerHTML, hNone = topNone + el(ON, "view").innerHTML;
     ok(!hNone.includes('id="sessbar"'), "自动运维关闭且未登录时不渲染 #sessbar");
     has(topNone, 'class="psess bad" id="home-psess"', "未登录胶囊应标红且位于顶栏");
     has(topNone, "平台未登录", "未登录应显示「平台未登录」");
-    ok(count(hNone, 'id="home-plogin"') === 1, "未登录胶囊应提供唯一 home-plogin 按钮");
-    has(topNone, ">登录</button>", "未登录胶囊按钮文案应为「登录」");
+    ok(count(hNone, 'id="home-reconnect"') === 1, "关闭自动续登且未登录胶囊应提供唯一无验证码重连按钮");
 
-    // 4. 非管理员或无平台操作许可的管理员不展示胶囊
+    // 5. 非管理员或无平台操作许可的管理员不展示胶囊
     run(OO, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
-    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "普通用户不应展示平台登录有效期胶囊");
+    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "普通用户不应展示平台登录态胶囊");
     run(OO, 'ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录有效期胶囊");
+    ok(!(el(OO, "top").innerHTML + el(OO, "view").innerHTML).includes('id="home-psess"'), "无 ops 许可的管理员不应展示平台登录态胶囊");
 
-    // 4b. #775 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台登录提示条与唯一 #home-plogin 契约
-    const OV_LOST2 = structuredClone(OV_OK);
-    OV_LOST2.fleet.ops.session = {logged_in: false, at: null, until: null, state: "expired", probe_t: OV.generated - 300, probe_err: "401", lost_at: OV.generated - 300, lost_why: "会话已失效"};
-    for (const [label, snap, barExpected] of [["ok", OV_OK, false], ["expiring", OV_EX, true], ["expired", OV_LOST2, true]]) {
+    // 5b. #775/#917 统一「主机」页（#/hosts 及全部 4 个子 Tab）的平台告警条与唯一 #home-reconnect 契约
+    for (const [label, snap, barExpected] of [["ok", OV_OK, false], ["tripped", OV_TRIP, true], ["cooldown", OV_COOL, true]]) {
       for (const tabHash of ["#/hosts", "#/hosts/scm", "#/hosts/custom", "#/hosts/colab"]) {
         const OH = ovCtx(snap, RR, tabHash);
         run(OH, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
         const hh = el(OH, "view").innerHTML;
         ok(hh.includes('id="sessbar"') === barExpected, `${tabHash} (${label}) #sessbar 预期=${barExpected}`);
-        const wantBtn = barExpected || tabHash === "#/hosts" ? 1 : 0;
-        ok(count(hh, 'id="home-plogin"') === wantBtn, `${tabHash} (${label}) #home-plogin 数量应为 ${wantBtn}，实际 ${count(hh, 'id="home-plogin"')}`);
+        const wantBtn = barExpected ? 1 : 0;
+        ok(count(hh, 'id="home-reconnect"') === wantBtn, `${tabHash} (${label}) #home-reconnect 数量应为 ${wantBtn}，实际 ${count(hh, 'id="home-reconnect"')}`);
       }
     }
-    // 普通用户与未配 SCM 环境在 #/hosts 各 Tab 绝不误显 #sessbar 或 #home-plogin
-    const OHU = ovCtx(OV_EX, RR, "#/hosts");
+    // 普通用户与未配 SCM 环境在 #/hosts 各 Tab 绝不误显 #sessbar 或 #home-reconnect
+    const OHU = ovCtx(OV_TRIP, RR, "#/hosts");
     run(OHU, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
-    ok(!el(OHU, "view").innerHTML.includes('id="sessbar"') && !el(OHU, "view").innerHTML.includes('id="home-plogin"'), "普通用户在 #/hosts 不得误显平台补登入口");
-    const OV_NOSCM = structuredClone(OV_EX);
+    ok(!el(OHU, "view").innerHTML.includes('id="sessbar"') && !el(OHU, "view").innerHTML.includes('id="home-reconnect"'), "普通用户在 #/hosts 不得误显平台重连入口");
+    const OV_NOSCM = structuredClone(OV_TRIP);
     OV_NOSCM.fleet = null;
     const OHN = ovCtx(OV_NOSCM, RR, "#/hosts");
     run(OHN, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
-    ok(!el(OHN, "view").innerHTML.includes('id="sessbar"') && !el(OHN, "view").innerHTML.includes('id="home-plogin"'), "未配置 SCM 时 #/hosts 不得误显平台补登入口");
+    ok(!el(OHN, "view").innerHTML.includes('id="sessbar"') && !el(OHN, "view").innerHTML.includes('id="home-reconnect"'), "未配置 SCM 时 #/hosts 不得误显平台重连入口");
+
+    // 5c. #917 预审回归：原型键 relogin_reason 防污染、越界时间戳 safeTs 防 NaN、抽屉/胶囊展示 FERR、reloginState 四处同口径
+    const OV_EDGE = structuredClone(OV_OK);
+    OV_EDGE.fleet.ops.session = {
+      ...OV_OK.fleet.ops.session,
+      logged_in: true, state: "ok", auto_relogin: true, relogin_state: "ok",
+      until: 1e15, at: 1e15, probe_t: 1e15, relogin_at: 1e15, relogin_reason: "toString",
+    };
+    const OE1 = ovCtx(OV_EDGE, RR, "#/hosts/scm/auto");
+    run(OE1, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hEdge = el(OE1, "top").innerHTML + el(OE1, "view").innerHTML + el(OE1, "drwp").innerHTML;
+    ok(!hEdge.includes("native code"), "relogin_reason='toString' 绝不可读原型链渲染 native code");
+    ok(!hEdge.includes("NaN"), "越界时间戳 1e15 必须经 safeTs 过滤，绝不泄露 NaN");
+    // 越界 cooldown_until 也不得泄露 NaN
+    const OV_COOL_BIG = structuredClone(OV_COOL);
+    OV_COOL_BIG.fleet.ops.session = {...OV_COOL.fleet.ops.session, cooldown_until: 1e15};
+    const OCB = ovCtx(OV_COOL_BIG, RR, "#/");
+    run(OCB, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!(el(OCB, "top").innerHTML + el(OCB, "view").innerHTML).includes("NaN"), "越界 cooldown_until 绝不泄露 NaN");
+    // 自动运维抽屉 #ao-relogin 与未展 #sessbar 的顶栏胶囊必须展示 FERR 重连错误
+    run(OE1, 'FERR = "平台网络超时 504"; render(true)');
+    has(el(OE1, "drwp").innerHTML, "平台网络超时 504", "自动运维抽屉 #ao-relogin 必须展示重连失败错误 FERR");
+    run(ON, 'FERR = "重连鉴权失败"; render(true)');
+    has(el(ON, "top").innerHTML, "重连鉴权失败", "首页 #sessbar 未展开时顶栏胶囊应展示重连失败错误 FERR");
+    // syncLine / autoOpsLink / sessionMeta 对仅设 relogin_state="tripped" 及已过期冷却口径一致
+    const OV_ONLY_RL = structuredClone(OV_NONE);
+    OV_ONLY_RL.fleet.ops.auto_relogin = {enabled: false, lead_h: 12, cool_min: 30};
+    OV_ONLY_RL.fleet.ops.session = {logged_in: false, state: "expired", auto_relogin: false, relogin_state: "tripped", tripped_why: "凭据无效"};
+    const OOR = ovCtx(OV_ONLY_RL, RR, "#/hosts/scm");
+    run(OOR, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const hOnlyRl = el(OOR, "view").innerHTML;
+    has(hOnlyRl, "自动续登已熔断", "仅设 relogin_state='tripped' 时 syncLine 应同步识别熔断");
+    has(hOnlyRl, 'style="background:var(--bad)"', "onCnt=0 且熔断时 autoOpsLink 仍应保留红点");
+    const OV_EXPIRED_COOL = structuredClone(OV_OK);
+    OV_EXPIRED_COOL.fleet.ops.session = {...OV_OK.fleet.ops.session, logged_in: false, state: "expired", relogin_state: "cooldown", cooldown_until: OV.generated - 60, cooldown_why: "旧冷却"};
+    const OEC = ovCtx(OV_EXPIRED_COOL, RR, "#/hosts/scm");
+    run(OEC, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OEC, "view").innerHTML.includes("自动续登冷却中"), "已过期 cooldown_until < D.generated 时 syncLine 不得误显冷却中");
 
     // 4c. #775 独立主机工作盘告警唯一实现 workDiskAlertState：软配额预警（quota_warn）与 work_disk.disk_gate 均同步反映到 #/hosts/custom 摘要与告警条
     const OV_WD = structuredClone(OV_OK);
@@ -950,13 +985,18 @@ module.exports = function register(ctx) {
     const openHtml = drw(OA, "#/hosts/scm/auto");
     clean(openHtml, "fleet autoOpsDrawer");
     has(openHtml, 'id="fleet-auto-ops"', "打开 #/hosts/scm/auto 应在抽屉内渲染自动运维主体");
+    has(openHtml, 'id="ao-relogin"', "自动运维抽屉应包含平台自动续登区块");
     has(openHtml, 'id="ao-guard"', "自动运维抽屉应包含保活守护区块");
     has(openHtml, 'id="ao-renew"', "自动运维抽屉应包含自动续租区块");
     has(openHtml, 'id="ao-recover"', "自动运维抽屉应包含平台异常停机自动拉起区块");
+    has(openHtml, "平台自动续登（默认开启）", "应包含平台自动续登开关标题");
     has(openHtml, "算力池优雅自动续租（默认开启）", "应包含算力池优雅自动续租开关标题");
     has(openHtml, "组内他人机自动续租（空闲温和 + 临期强续）", "应包含组内自动续租分组标题");
     has(openHtml, "平台异常停机自动拉起", "应包含平台异常停机自动拉起分组标题");
-    has(openHtml, "算力池优雅自动续租默认开启，其余项默认关闭；保存后立即热生效，无需重启看板服务", "应说明默认值与热生效");
+    has(openHtml, "平台自动续登与算力池优雅自动续租默认开启，其余项默认关闭；保存后立即热生效，无需重启看板服务", "应说明默认值与热生效");
+    has(openHtml, 'data-acsw="auto_relogin"', "应包含 auto_relogin 开关");
+    has(openHtml, 'data-acnum="auto_relogin_lead_h"', "应包含临期提前续登输入框");
+    has(openHtml, 'data-acnum="auto_relogin_cool_min"', "应包含异地互踢冷却输入框");
     has(openHtml, 'data-acsw="pool_auto_renew"', "应包含 pool_auto_renew 开关");
     has(openHtml, 'data-acsw="auto_renew"', "应包含 auto_renew 开关");
     has(openHtml, 'data-acnum="auto_renew_drain_h"', "应包含硬排空提前量输入框");
@@ -984,16 +1024,16 @@ module.exports = function register(ctx) {
     fire(OA, "input", {dataset: {acnum: "force_warn_min"}, value: "60"});
     fire(OA, "input", {dataset: {acnum: "force_renew_min"}, value: "30"});
     ok(run(OA, "autoPayload()?.auto_renew === true"), "修正为合法改动后应产出保存 payload");
-    run(OA, `AC_POSTS = []; fleetPost = async (act, body) => { AC_POSTS.push([act, body]); return {...fops(), t: D.generated + 10, auto_renew: {...fops().auto_renew, enabled: true}}; }; collectNow = async () => {};`);
+    run(OA, `AC_POSTS = []; fleetPost = async (act, body) => { AC_POSTS.push([act, body]); return {...fops(), t: D.generated + 10, session: {...fops().session, auto_relogin: false, relogin_state: "off"}, auto_relogin: {...fops().auto_relogin, enabled: false}, auto_renew: {...fops().auto_renew, enabled: true}}; }; collectNow = async () => {};`);
     await run(OA, "autoSave()");
     ok(run(OA, "AC_POSTS.length === 1 && AC_POSTS[0][0] === 'auto_config' && AC_POSTS[0][1].auto_renew === true"), "保存应提交至 POST /fleet/op/auto_config");
     has(el(OA, "drwp").innerHTML, "自动运维设置已保存并热生效", "保存成功后抽屉内应展示热生效反馈");
     run(OA, "closeDrw()");
     ok(run(OA, "DKEY === null && ACFG === null && GDDRAFT === null"), "关闭自动运维抽屉应清理非 busy 草稿与旧提示");
 
-    // 热生效后跳回首页，未登录平台立即出现补登条
+    // 热生效后（关闭自动续登且开启自动续租）跳回首页，未登录平台立即出现告警与重连条
     const hHomeAfter = page(OA, "#/");
-    has(hHomeAfter, 'class="lanbar bad" id="sessbar"', "开启自动续租后首页应立即显示平台补登提示条");
+    has(hHomeAfter, 'class="lanbar bad" id="sessbar"', "关闭自动续登且开启自动续租后首页应立即显示平台告警提示条");
 
     // 4. 权限控制：普通用户完全不可见且打不开抽屉；无 ops 管理员只读（控件禁用且无保存按钮）
     run(OA, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
@@ -2489,7 +2529,7 @@ module.exports = function register(ctx) {
     has(sbBad, "本期不续", "越界 lease_end 下 skipBadge 仍应渲染「本期不续」");
     ok(!sbBad.includes("NaN"), "skipBadge(1e15) 严禁泄露 NaN：" + sbBad);
     const ovBid = JSON.parse(JSON.stringify(OV908));
-    ovBid.fleet.ops.session = {state: "none", logged_in: false};
+    ovBid.fleet.ops.session = {state: "none", logged_in: false, auto_relogin: false, relogin_state: "off"};
     ovBid.fleet.ops.auto_renew.enabled = false;
     ovBid.fleet.ops.auto_renew.pool_enabled = false;
     ovBid.fleet.ops.auto_recover = {enabled: false};

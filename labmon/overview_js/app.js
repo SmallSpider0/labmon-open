@@ -4,7 +4,20 @@ const lanBar = () => LANOFF() ? `<div class="lanbar"><b>本机不在内网</b><s
   + `这期间不探测、不报掉线，统计里算没有数据；续租、换人等平台操作要回到内网再做。回到内网后下一轮采集自动恢复。</span></div>` : "";
 // 这台看板服务是备用（服务租约，#163）：各页顶上一条，说主是谁、何时能接管；数据停在当主时的最后一轮，写操作回 409
 const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>备用</b><span>${esc(D.server.say || "")}</span></div>` : "";
-// 首页平台登录态唯一判定与唯一 plogin 弹窗（#319、#750）：#sessbar 与主机卡标题行胶囊共用，确保全页任意时刻至多渲染一处 plogin 弹窗
+// 首页平台登录态与自动续登状态唯一判定（#319、#750、#917）：#sessbar、顶栏胶囊、syncLine 与自动运维抽屉共用，全页任意时刻至多渲染 1 处 #home-reconnect
+const RELOGIN_REASONS = Object.assign(Object.create(null), {expiring: "临期续登", expired: "掉线续登", init: "启动登录", manual: "手动重连", op: "操作按需登录"});
+const reloginReasonText = k => (typeof k === "string" && k) ? (RELOGIN_REASONS[k] || k) : "";
+function reloginState(ss, autoOn = undefined) {
+  const s = ss || {};
+  const enabled = autoOn !== undefined ? !!autoOn : s.auto_relogin !== false;
+  if (s.tripped || s.relogin_state === "tripped") return "tripped";
+  const coolN = finiteNum(s.cooldown_until);
+  const coolTs = safeTs(coolN);
+  const inCool = !!(coolTs && coolN > D.generated);
+  if (inCool || (s.relogin_state === "cooldown" && coolN == null)) return "cooldown";
+  if (s.manual_logout || s.relogin_state === "manual_logout") return "manual_logout";
+  return enabled ? "ok" : "off";
+}
 function sessionMeta() {
   if (!canOps() || !D.fleet?.ops?.session) return null;
   const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, rec = o.auto_recover || {}, st = s.state;
@@ -17,53 +30,82 @@ function sessionMeta() {
       })));
   const autoOn = !!(renewOn || rec.enabled);
   const autoLabel = renewOn && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
+  const autoReloginOn = s.auto_relogin !== false;
+  const rlState = reloginState(s, autoReloginOn);
+  const tripped = rlState === "tripped", cool = rlState === "cooldown", manualOut = rlState === "manual_logout";
   const expiring = st === "expiring";
   const lost = st === "expired" || (st === "none" && autoOn);
-  return {o, s, st, autoOn, autoLabel, expiring, lost, barOn: expiring || lost};
+  const barOn = tripped || cool || ((!autoReloginOn || manualOut) && (expiring || lost));
+  return {o, s, st, rlState, autoReloginOn, tripped, cool, manualOut, autoOn, autoLabel, expiring, lost, barOn};
 }
-function ploginPop(label, {pri = false} = {}) {
-  const o = fops(), open = popIs("plogin", ""), dis = o.op?.active ? "disabled" : "";
-  const btn = `<button type="button" class="btn mini-btn${pri ? " pri" : ""}" id="home-plogin" data-fop="plogin" ${dis} ${tip("仅刷新平台登录态，不触发任何续租或关机操作")}>${label}</button>`;
-  return popConfirm(btn, open, !open ? "" : FCAP?.pop === "plogin" ? capBox() : POP?.err ? `<div class="rn-err">${esc(POP.err)}</div>` : "", FCAP?.pop === "plogin" ? null : "", FCAP?.pop === "plogin");
+function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect"} = {}) {
+  const o = fops(), dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
+  return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip("清熔断/冷却并单次无感重连平台，不触发续租或关机")}>${esc(RCONN_BUSY ? "重连中…" : label)}</button>`;
 }
-// 首页顶部平台登录态紧凑提示条（#319）：仅对具平台操作许可的管理员展示；正常不占版面
+// 首页与主机页顶部平台异常/熔断紧凑提示条（#319/#917）：仅在熔断、防互踢冷却或关闭自动续登/手动退出且需关注时展示；正常不占版面
 function sessionBar() {
   const m = sessionMeta();
   if (!m || !m.barOn) return "";
-  const {s, autoOn, autoLabel, expiring, lost} = m;
-  const pop = ploginPop(lost ? "立即登录" : "续登", {pri: lost});
-  const msg = expiring
-    ? `<b>平台登录即将过期</b><span>将于 ${ts(s.until)} 到期（约剩 ${dur(Math.max(0, (s.until || 0) - D.generated))}），可提前补登免中断${autoLabel}</span>`
-    : `<b>平台登录已失效</b><span>${s.lost_why ? esc(s.lost_why) : "当前未登录平台"}${autoOn ? `；${autoLabel}已暂停，请补登后恢复` : ""}</span>`;
-  return `<div class="lanbar${lost ? " bad" : ""}" id="sessbar">${msg}<span class="sp"></span>${pop}</div>`;
+  const {s, tripped, cool, manualOut, autoOn, autoLabel, expiring, lost} = m;
+  let cls = "lanbar", msg = "", act = reconnectBtn("重新连接", {pri: tripped || lost});
+  if (tripped) {
+    cls = "lanbar bad";
+    msg = `<b>平台自动续登已熔断</b><span>${esc(s.tripped_why || "自动登录失败")}；排查后点右侧重新连接恢复</span>`;
+  } else if (cool) {
+    const coolTs = safeTs(s.cooldown_until);
+    const untilTxt = coolTs ? `（至 ${coolTs}）` : "";
+    msg = `<b>平台自动续登冷却中</b><span>${esc(s.cooldown_why || "短时间内被异地登录踢下线")}${untilTxt}</span>`;
+    act = reconnectBtn("立即重连");
+  } else if (expiring) {
+    const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
+    const whenTxt = untilTs ? `将于 ${untilTs} 到期（约剩 ${dur(Math.max(0, untilN - D.generated))}），` : "";
+    msg = `<b>平台登录即将过期</b><span>${whenTxt}已关闭自动续登，可点右侧重连或开启自动续登免中断${autoLabel}</span>`;
+  } else {
+    cls = "lanbar bad";
+    const why = manualOut ? "已手动退出平台登录" : (s.lost_why || "当前未登录平台");
+    msg = `<b>平台登录已失效</b><span>${esc(why)}${autoOn ? `；${autoLabel}已暂停，点右侧重新连接恢复` : ""}</span>`;
+  }
+  return `<div class="${cls}" id="sessbar">${msg}<span class="sp"></span>${act}${FERR ? `<div class="rn-err" role="alert" style="flex-basis:100%">${esc(FERR)}</div>` : ""}</div>`;
 }
-// 总览顶栏与全部主机页标题行常驻平台登录态与有效期胶囊（#750）：仅对具平台操作许可且有 session 摘要的管理员展示；
-// 顶部 #sessbar 未展开时直接复用唯一 plogin 弹窗支持提前续登，#sessbar 已展开时仅显示状态文字避免重复弹窗与重复 id
+// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917）：正常在线静默展示，异常且顶部条未展开时提供一键无感重连
 function homeSessionPill() {
   const m = sessionMeta();
   if (!m) return "";
-  const {s, st, barOn} = m;
-  const rem = s.until ? Math.max(0, s.until - D.generated) : null;
-  const cls = st === "expiring" ? " warn" : (st === "expired" || st === "none") ? " bad" : "";
-  const txt = st === "ok"
-    ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
-    : st === "expiring"
-    ? `平台登录 · 剩 ${rem != null ? dur(rem) : "即将过期"}`
-    : st === "expired"
-    ? "平台登录 · 已失效"
+  const {s, st, rlState, autoReloginOn, tripped, cool, manualOut, barOn} = m;
+  const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
+  const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
+  const cls = tripped || st === "expired" || (st === "none" && !manualOut && !cool) ? " bad"
+    : cool || manualOut || st === "expiring" ? " warn" : "";
+  const txt = tripped ? "平台续登 · 已熔断"
+    : cool ? "平台续登 · 冷却中"
+    : manualOut ? "平台登录 · 已退出"
+    : st === "ok" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
+    : st === "expiring" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "即将过期"}`
+    : st === "expired" ? "平台登录 · 已失效"
     : "平台未登录";
   const tips = [];
-  if (s.until && (st === "ok" || st === "expiring")) tips.push(`将于 ${ts(s.until)} 到期（约剩 ${dur(rem)}）`);
+  if (tripped) tips.push(`自动续登已熔断：${s.tripped_why || "自动登录失败"}`);
+  else if (cool) {
+    const coolTs = safeTs(s.cooldown_until);
+    tips.push(`防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${s.cooldown_why || "短时间内再次掉线"}`);
+  }
+  else if (manualOut) tips.push("已手动退出平台登录（后台不再自动抢登，点重连或发起平台操作时恢复）");
+  else if (untilTs && (st === "ok" || st === "expiring")) tips.push(`将于 ${untilTs} 到期（约剩 ${dur(rem)}）`);
   else if (st === "expired") tips.push(s.lost_why ? `平台登录已失效：${s.lost_why}` : "平台登录已失效");
   else if (st === "none") tips.push("当前未登录平台");
-  if (s.at && (st === "ok" || st === "expiring")) tips.push(`登录于 ${ts(s.at)}`);
-  if (s.lost_at && st === "expired") tips.push(`失效于 ${ts(s.lost_at)}`);
-  if (s.probe_t) tips.push(`最近探活 ${ts(s.probe_t)}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
-  if (barOn) tips.push("顶部提示条可直接补登");
-  const act = !barOn ? ploginPop(st === "ok" ? "续登" : "登录") : "";
-  return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}</span>`;
+  const atTs = safeTs(s.at), lostTs = safeTs(s.lost_at), probeTs = safeTs(s.probe_t), reloginTs = safeTs(s.relogin_at);
+  if (atTs && (st === "ok" || st === "expiring")) tips.push(`登录于 ${atTs}`);
+  if (lostTs && st === "expired") tips.push(`失效于 ${lostTs}`);
+  if (probeTs) tips.push(`最近探活 ${probeTs}${s.probe_err ? `（异常：${s.probe_err}）` : "（正常）"}`);
+  tips.push(`自动续登：${autoReloginOn ? `已开启（提前 ${s.lead_h ?? 12} 小时）` : "已关闭"}`);
+  const rTxt = reloginReasonText(s.relogin_reason);
+  if (reloginTs) tips.push(`最近续登：${reloginTs}${rTxt ? `（${rTxt}）` : ""}`);
+  const needAct = !barOn && (tripped || cool || manualOut || (!autoReloginOn && st !== "ok") || (st === "none" && rlState === "off"));
+  const act = needAct ? reconnectBtn("重连") : "";
+  const errHtml = !barOn && FERR ? `<span class="rn-err" role="alert">${esc(FERR)}</span>` : "";
+  return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}${errHtml}</span>`;
 }
-const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "newcode", "go", "bgo", "bretgo", "bkeep", "plogin", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
+const NONET = new Set(["sync", "renewone", "renewgo", "renew1", "offpick", "offgo", "wiz", "wizgo", "ka", "bgo", "bretgo", "bkeep", "reconnect", "skiprenew", "skiprecover", "pools-refresh", "adopt-go"]);
 const noNet = (e, el) => flashTip(e, "本机不在内网：回到内网再操作", el);
 // 项目页用 iframe 嵌入：每个项目一个，切走时只隐藏，回来不重新加载、状态不丢。FRAME 是正显示的那个项目
 let FRAME = null;
@@ -78,7 +120,6 @@ function syncTopHeight() {
 }
 function setTop(html) {
   if (html === TOP_LAST) return false;
-  if (document.activeElement?.id === "fcapin") FFOCUS = "fcapin";
   document.getElementById("top").innerHTML = TOP_LAST = html;
   syncTopHeight();
   return true;
@@ -195,7 +236,7 @@ function drawNav(r = route(), nm = navModel(r)) {
   if (MORE) { document.getElementById("morep").innerHTML = morePanel(r, nm); if (!open) document.getElementById("morep").focus({preventScroll: true}); }
 }
 // 抽屉只有一个，开关时加减 class 做滑入滑出；内容按 key 重画，同一个抽屉重画时保留它的滚动位置
-function renewLeave() { RPICK = null; if (FCAP?.pop === "renew") FCAP = null; }     // 离开续租抽屉：勾选与抽屉里取的验证码一起作废，在途的回执经 startOp 的实例比较丢掉
+function renewLeave() { RPICK = null; }     // 离开续租抽屉：清掉勾选
 function canOpenDrawer(r) {
   if (!r.drw) return false;
   const k = r.drw.k;
@@ -303,7 +344,7 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if (d.hcm === "tl" || d.hcm === "task-list") return homeCustomAct(d.hcm, {on: t.checked});
   if ("avfile" in d) { const f = t.files?.[0]; t.value = ""; if (f) avatarPickFile(f); return; }
   const sel = d.rsel, ack = d.rack;
-  if (!RPICK || (!sel && !ack) || FCAP?.pop === "renew" || RPICK.busy) return;      // 输验证码、提交中不改（同 renewDrawer 的 lock）
+  if (!RPICK || (!sel && !ack) || RPICK.busy) return;      // 提交中不改（同 renewDrawer 的 lock）
   const set = sel ? RPICK.sel : RPICK.ack, id = sel || ack;
   t.checked ? set.add(id) : set.delete(id);
   render(false);
@@ -314,7 +355,6 @@ const FIN = {fwnew: ["W", "newp"], fwgpus: ["W", "gpus"], fpname: ["P", "name"],
 const finOf = f => ({W: FWIZ, P: ["pdef", "pedit"].includes(POP?.k) ? POP.draft : FPED, K: FDK})[f[0]];     // 输入框的值记在哪个状态里
 document.addEventListener("input", e => {               // 输入框的值先记下：重画后照样填回去
   const id = e.target.id, f = FIN[id], o = f && finOf(f);
-  if (id === "fcapin" && FCAP) FCAP.input = e.target.value;
   if (id === "lgq") { LGQ = e.target.value; clearTimeout(LGT); LGT = setTimeout(() => logSet({q: LGQ.trim()}), 300); }    // 边打边筛：停手 0.3 秒再取
   if (o) o[f[1]] = e.target.value;
   if ((id === "gdidle" || id === "gdwatch") && canOps()) { gdEnsureDraft(); GDDRAFT[id === "gdidle" ? "idle_min" : "watch_min"] = e.target.value; gdSyncSave(); }
@@ -377,7 +417,6 @@ document.addEventListener("keydown", e => {
     if (e.key === "Enter") { e.preventDefault(); return poolWCommit(e.target.dataset.plwin, e.target.value); }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); return poolWCancel(); }
   }
-  if (e.key === "Enter" && e.target.id === "fcapin" && FCAP) { e.preventDefault(); return fopAct("go"); }
   if (e.key === "Enter" && !e.isComposing && (e.target.id === "gdidle" || e.target.id === "gdwatch")) { e.preventDefault(); return gdSave(); }
   if (e.key === "Enter" && !e.isComposing && e.target.dataset?.acnum) { e.preventDefault(); return autoSave(); }
   if (e.key === "Enter" && ["schu", "schp"].includes(e.target.id) && POP) { e.preventDefault(); return schedAct({schu: "fgo", schp: "pgo"}[e.target.id], POP.id); }
@@ -386,7 +425,6 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && document.querySelector(".pop")) { e.preventDefault(); closePop(); return; }     // 先关弹窗（有输入的也关），不连带关抽屉
   if (e.key === "Escape" && PROJ_POP) { e.preventDefault(); PROJ_POP = false; return drawNav(); }
   if (e.key === "Escape" && MORE) { e.preventDefault(); MORE = false; MORE_EDIT = false; MORE_ERR = ""; return drawNav(); }
-  if (e.key === "Escape" && e.target.id === "fcapin" && FCAP) { e.target.blur(); return fopAct("close"); }
   if (e.key === "Enter" && e.target.id === "lgq") { e.preventDefault(); return logSet({q: e.target.value.trim()}); }
   if (e.key === "Escape" && e.target.id === "lgq" && e.target.value) { e.preventDefault(); LGQ = ""; return logSet({q: ""}); }
   if (e.key === "Enter" && e.target.id === "fwnew" && FWIZ) { e.preventDefault(); return fopAct("wiznew"); }
@@ -609,7 +647,6 @@ document.addEventListener("click", e => {
   const fo = e.target.closest?.("[data-fop]");
   if (fo && LANOFF() && NONET.has(fo.dataset.fop)) { if (fo.type === "submit") e.preventDefault(); return noNet(e, fo); }
   if (fo) {
-    if (fo.type === "submit" && fo.closest?.("[data-fop-form]")) e.preventDefault();
     if (fo.disabled) return;
     const d = fo.dataset, body = d.id || d.kind || d.pool || d.name || d.place ? {ids: d.id ? [d.id] : undefined, kind: d.kind, pool: d.pool, name: d.name, place: d.place} : undefined;
     fo.disabled = true; fopAct(d.fop, body); return;
@@ -667,14 +704,7 @@ document.addEventListener("error", e => {
   p.classList.remove("has-av");
   img.replaceWith(document.createTextNode(img.dataset.avfb || "?"));
 }, true);
-document.addEventListener("submit", e => {                // 账号表单与验证码表单（支持手机键盘「前往/完成」直接提交，#750）
-  const fopF = e.target.closest?.("[data-fop-form]");
-  if (fopF) {
-    e.preventDefault();
-    const act = fopF.dataset.fopForm;
-    if (LANOFF() && NONET.has(act)) return noNet(e, fopF);
-    return fopAct(act);
-  }
+document.addEventListener("submit", e => {                // 账号表单
   const f = e.target.closest?.("[data-accf]");
   if (!f) return;
   e.preventDefault();

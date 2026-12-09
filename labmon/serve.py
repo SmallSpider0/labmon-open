@@ -60,11 +60,12 @@
     POST /fleet/probe/<id>  立即探一次这一台（管理员、内网入口），返回新的组内服务器数据
     /fleet/op.json          组内服务器的平台操作：开机参数、上次核对结果、当前操作进度、人与池（操作时页面每 2 秒取一次）
     /fleet/plan.json?kind=&sid=&person=&pool=&spec=&gpus= 开机/换人/换节点向导的预览：要提交的参数、挑出的端口、规格、GPU 卡数与本地能核对的各项（不连平台）
-    POST /fleet/op/<动作>   平台操作（见 fleetops.py；管理员、入口获准）：captcha（取一张验证码，返回 {"code", "tok"}；要验证码的请求把输入的
-                            code 与这张的 tok 一起带回，两个页面先后取过的不拿先取的那张去登录）、sync {"code", "tok"}、renew {"ids", "ack", "code", "tok"}、
-                            ka {"ids"}（开保活，不碰平台）、off {"ids", "ack", "code", "tok"}（关机，可选自用主机）、
-                            swap {"ids", "person", "ack", "code", "tok"}（换人，可选自用主机，也可换给自己）、
-                            open {"pool", "person", "spec", "gpus", "code", "tok"}（开机：在池里开新的，可选规格与 GPU 卡数；关了机的服务器已删掉登记，不收 ids，#632、#890）、
+    POST /fleet/op/<动作>   平台操作（见 fleetops.py；管理员、入口获准；全链路无感自动登录，不再收验证码）：
+                            reconnect（清熔断/冷却/手动退出标记并单次自动重连平台）、sync {}、renew {"ids", "ack"}、
+                            ka {"ids"}（开保活，不碰平台）、off {"ids", "ack"}（关机，可选自用主机）、
+                            swap {"ids", "person", "ack"}（换人，可选自用主机，也可换给自己）、
+                            move {"ids", "spec", "ack"}（换节点，同人同池按新规格重开）、
+                            open {"pool", "person", "spec", "gpus"}（开机：在池里开新的，可选规格与 GPU 卡数；关了机的服务器已删掉登记，不收 ids，#632、#890）、
                             person {"name", "image", "run_cmd", "note", "remove"}（存人的设置；镜像与启动命令都不给就是加入，不碰平台）、
                             defaults {"image", "run_cmd"}（新的人默认）、guard {"id", "on"} 或 {"idle_min", "watch_min"}（保活守护的开关与时间）、
                             disk {"dir", "owner"}（共享盘一级目录归给谁，owner 为空回到缺省）或 {"name", "limit"}（某人的提醒线，GiB；空去掉）、
@@ -689,7 +690,7 @@ class Overview(_Collector):
             if need_html:
                 self._last_html = now_h
             self.wake_moved(snap)
-            auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、临期推送与两段式自动续租（#319，仅主节点且默认关闭自动续租）
+            auto_msgs = FO.auto_tick(snap)      # 平台登录态低频探活、自动续登、节制告警、自动续租与异常拉起（#319/#917，仅主节点）
             groups = snap.get("notice_groups")
             if isinstance(groups, dict):
                 for cat, msgs in groups.items():
@@ -3255,20 +3256,18 @@ class Handler(BaseHTTPRequestHandler):
                 except ConfigError as x:
                     return self._json(400, {"error": str(x)})
                 self.board.overview.wake.set()
-                log(f"自动运维设置（{who.name}）：auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m, ignore_mine_lw={saved['auto_renew_ignore_mine_lw']}), "
+                log(f"自动运维设置（{who.name}）：auto_relogin={saved['auto_relogin']}({saved['auto_relogin_lead_h']}h/{saved['auto_relogin_cool_min']}m), "
+                    f"auto_renew={saved['auto_renew']}({saved['auto_renew_h']}h/{saved['force_warn_min']}m/{saved['force_renew_min']}m, ignore_mine_lw={saved['auto_renew_ignore_mine_lw']}), "
                     f"auto_recover={saved['auto_recover']}({saved['auto_recover_min']}m/{saved['auto_recover_cool_min']}m)")
                 return self._json(200, {**FO.view(), "config": saved})
             cfg = F.conf()
             if not cfg:
                 return self._json(404, {"error": "主机清单里没有 [fleet] 段"})
-            if act in ("captcha", "login") or act in FO.KINDS:
+            if act == "reconnect" or act in FO.KINDS:
                 if not L.check(force=True)["ok"]:
                     return self._json(409, {"error": OFFLINE})
-            if act == "captcha":
-                return self._json(200, FO.captcha(cfg))
-            if act == "login":                             # 首页一键纯补登（#319）：仅刷新平台令牌，不触发续租/关机
-                return self._json(200, FO.login_only(cfg, str(body.get("code") or "").strip() or None,
-                                                     tok=body.get("tok") or None, account=who.name))
+            if act == "reconnect":                         # 无验证码一键恢复/重连平台（#917）：清熔断、冷却与手动退出标记并单次自动登录
+                return self._json(200, FO.reconnect(cfg, account=who.name))
             if act == "skip_renew":                        # 单台按期切换「本期不续」豁免（#319）
                 return self._json(200, FO.set_skip_renew(str(body.get("id") or ""), bool(body.get("skip")),
                                                          cfg=cfg, account=who.name))
@@ -3289,7 +3288,7 @@ class Handler(BaseHTTPRequestHandler):
                     kw["pool"] = body.get("pool")
                     if "gpus" in body:
                         kw["gpus"] = body.get("gpus")
-                FO.start(act, cfg, str(body.get("code") or "").strip() or None, tok=body.get("tok") or None, account=who.name, **kw)
+                FO.start(act, cfg, account=who.name, **kw)
             elif act == "person":
                 FB.set_person(str(body.get("name") or ""), *(None if body.get(k) is None else str(body[k]) for k in ("image", "run_cmd", "note")),
                               remove=bool(body.get("remove")), cfg=cfg, create=bool(body.get("create")))
@@ -3325,7 +3324,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif srv and not F.borrowed(srv):              # 借来用：后台跑，进度在 op.json（和别的组内操作一样）
                     if not body.get("ok"):
                         return self._json(409, {"error": f"先和 {srv['holder']} 说好再借"})
-                    FO.start("borrow", cfg, None, ids=[sid], until=until, projects=body.get("for") or None, light=bool(body.get("light")),
+                    FO.start("borrow", cfg, ids=[sid], until=until, projects=body.get("for") or None, light=bool(body.get("light")),
                              away=bool(body.get("away")), account=who.name)
                     log(f"借用：开始借 {sid}")
                     return self._json(200, FO.view())
@@ -3338,7 +3337,7 @@ class Handler(BaseHTTPRequestHandler):
             elif act == "dismiss":
                 FO.dismiss()
             elif act == "logout":
-                FO.logout()
+                FO.logout(manual=True, account=who.name)
             else:
                 return self._json(404, {"error": f"不认识的动作 {act}"})
         except U.Denied as x:

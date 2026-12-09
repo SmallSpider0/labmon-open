@@ -2316,14 +2316,17 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
 
 
 FLEET_AUTO_DEFAULTS = {
+    "auto_relogin": True, "auto_relogin_lead_h": 12, "auto_relogin_cool_min": 30,
     "pool_auto_renew": True,
     "auto_renew": False, "auto_renew_h": 24, "auto_renew_drain_h": 2,
     "force_warn_min": 60, "grace_stop_min": 40, "force_renew_min": 30,
     "auto_renew_ignore_mine_lw": False,
     "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
 }
-FLEET_AUTO_BOOLS = ("pool_auto_renew", "auto_renew", "auto_renew_ignore_mine_lw", "auto_recover")
+FLEET_AUTO_BOOLS = ("auto_relogin", "pool_auto_renew", "auto_renew", "auto_renew_ignore_mine_lw", "auto_recover")
 FLEET_AUTO_NUMS = (
+    ("auto_relogin_lead_h", 1, 24, "临期自动续登提前量（小时）"),
+    ("auto_relogin_cool_min", 5, 240, "异地互踢续登冷却（分钟）"),
     ("auto_renew_h", 1, 72, "温和自动续租窗口（小时）"),
     ("auto_renew_drain_h", 0.5, 12, "硬排空提前量（小时）"),
     ("force_warn_min", 0, 360, "临期强续预警（分钟）"),
