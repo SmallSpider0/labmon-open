@@ -337,6 +337,11 @@ function fleetCard(x) {
     if (!selfView && !fops().boot?.[x.id]?.has_clone) tags.push(`<span class="sm" style="color:var(--warn)" ${tip("还没存平台克隆出的整份配置：开机、换人要用它。点「与平台核对」补存")}>开机参数不全</span>`);
   }
   if (x.lw?.risk) tags.push(heatTag(lwHeat(x.lw)));
+  if (x.mine || isPromotedSrv(x)) {
+    const h = hostForSrv(x);
+    const rc = h ? renewChip(h, {skipIncluded: false}) : "";
+    if (rc) tags.push(rc);
+  }
   const skb = skipBadge(x);
   if (skb) tags.push(skb);
   const srb = skipRecoverBadge(x);

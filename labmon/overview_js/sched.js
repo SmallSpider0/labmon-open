@@ -1016,10 +1016,11 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
     ? gpuModelSummary(specSrc, {singleCount: specSrc.length > 1, fallback: h.gpus > 0 ? `${h.gpus} 卡` : ""})
     : (h.gpus > 0 ? `${h.gpus} 卡` : "");
   const isWide = (cards?.length || h.gpus || 0) > 4;
+  const rnBadge = eh ? renewChip(eh) : "";
   const stBadge = h.returned ? `<span class="badge b-mute">已归还</span>`
     : !h.online ? `<span class="badge b-bad">离线</span>`
-    : h.drain ? `<span class="badge b-warn">drain</span>`
-    : h.deadline ? `<span class="badge b-warn">预备续租</span>` : "";
+    : rnBadge || (h.drain ? `<span class="badge b-warn">排空中等待在跑完</span>`
+    : h.deadline ? `<span class="badge b-mute">软截止控流</span>` : "");
   const etaTag = h.online && h.gpus > 0
     ? (h.free_gpus > 0
       ? `<span class="prc-free num">空 ${h.free_gpus}/${h.gpus}</span>`
@@ -1290,6 +1291,7 @@ function poolFillForm(st, p) {
     id: p ? p.id : "",
     label: p ? (p.label || "") : "",
     exclusive: p ? p.exclusive !== false : true,
+    auto_renew: p && typeof p.auto_renew === "boolean" ? p.auto_renew : null,
     user_root_prefix: p ? (p.user_root_prefix || "") : "",
     hosts: new Set(hs),
     members: new Set(all ? [] : mems),
@@ -1460,6 +1462,19 @@ function poolDrawer(id) {
       <div class="sm mut" style="margin-top:5px">${f.exclusive
         ? "推荐：禁止对池内单台主机直接 <code>worker add</code>，所有任务统一经池入口公平调度。"
         : "开放：既可经池入口提交，也允许有权限的用户直投池内单台主机。"}</div>
+    </div>
+    <div style="margin-top:10px">
+      <div class="sm mut" style="margin-bottom:5px">池优雅自动续租（SCM 常驻主机）</div>
+      <div class="seg form-seg" role="radiogroup" aria-label="池优雅自动续租">
+        <button type="button" role="radio" aria-checked="${f.auto_renew === null}" class="${f.auto_renew === null ? "on" : ""}" data-pl="autorenew" data-v="auto"${dis}>跟随全局</button>
+        <button type="button" role="radio" aria-checked="${f.auto_renew === true}" class="${f.auto_renew === true ? "on" : ""}" data-pl="autorenew" data-v="1"${dis}>显式开启</button>
+        <button type="button" role="radio" aria-checked="${f.auto_renew === false}" class="${f.auto_renew === false ? "on" : ""}" data-pl="autorenew" data-v="0"${dis}>显式关闭</button>
+      </div>
+      <div class="sm mut" style="margin-top:5px">${f.auto_renew === false
+        ? "已关闭本池自动续租：池内主机仍可自动软截止预备或手动续租，不会自动触发平台续租。"
+        : f.auto_renew === true
+        ? "已显式开启本池四阶段优雅自动续租（即使全局池自动续租关闭也生效）。"
+        : `跟随「自动运维 → 算力池优雅自动续租」全局设置（当前默认${fops().auto_renew?.pool_enabled !== false ? "已开" : "已关"}）。`}</div>
     </div>
     <div style="margin-top:10px">
       <label>成员项目目录围栏 <code>user_root_prefix</code>（多人池推荐）
@@ -1666,6 +1681,10 @@ async function poolAct(act, d) {
     f.exclusive = d.v === "1"; st.dirty = true; st.err = null;
     return render(false);
   }
+  if (act === "autorenew") {
+    f.auto_renew = d.v === "1" ? true : d.v === "0" ? false : null; st.dirty = true; st.err = null;
+    return render(false);
+  }
   if (act === "pwe" && d.v) {
     const low = String(d.v).toLowerCase(), cur = f.weights[low] > 0 ? f.weights[low] : 1;
     f.editW = {user: low, val: wtxt(cur)};
@@ -1759,6 +1778,7 @@ async function poolAct(act, d) {
         members: f.allMembers ? ["*"] : [...f.members],
         member_weights: mw,
         exclusive: !!f.exclusive,
+        auto_renew: typeof f.auto_renew === "boolean" ? f.auto_renew : null,
         user_root_prefix: f.user_root_prefix.trim() || null,
         create: st.isNew,
       };
@@ -2260,13 +2280,44 @@ function lossNote(h, {hold = true} = {}) {
     + (cp.length ? `<div class="rn-state">${nm(cp)} 的本地文件会丢，共享盘有主副本，续租后放行前拷回来（${healText(cp)}）。</div>` : "")
     + (ok.length ? `<div class="rn-state">${nm(ok)} 的本地文件会丢，命令能自己补，续租后重新生成（要多花些时间）。</div>` : "");
 }
-function renewChip(h) {
-  const run = renewOpForHost(h), r = h.renew;
-  const why = r ? `${r.auto ? "已自动预备" : "已预备"}：${r.why || ""}${r.deadline && r.mode !== "deadline" ? `\n截止 ${ts(r.deadline)}（到期前 1 小时）` : ""}` : "";
-  return run?.active ? `<span class="badge b-warn">续租中</span>` : run?.error ? `<span class="badge b-bad">续租停下</span>`
-    : r?.state === "held" ? `<span class="badge b-warn" ${tip(r.why || "")}>待恢复放行</span>`
-    : r?.state === "ready" ? `<span class="badge b-warn" ${tip(r.why || "")}>可续租</span>` : r ? `<span class="badge b-mute" ${tip(why)}>预备续租</span>`
-    : h.auto_res?.off ? `<span class="badge b-mute" ${tip("这一期在自动预备的时段里取消过预备，到期前不再自动预备；要预备就点「预备续租」")}>不自动预备</span>` : "";
+function _safeRenewTs(v) {
+  const n = finiteNum(v);
+  if (n == null || n <= 0) return "";
+  const ms = n * 1000;
+  return Number.isFinite(new Date(ms).getTime()) ? ts(n) : "";
+}
+function renewChip(h, {skipIncluded = true} = {}) {
+  if (!h || typeof h !== "object") return "";
+  const run = renewOpForHost(h), r = h.renew && typeof h.renew === "object" ? h.renew : null, sx = srvForHost(h);
+  if (run?.active) {
+    const lbl = run.auto_mode ? "自动续租中" : "续租中";
+    return `<span class="badge b-warn" ${tip(run.auto_mode === "force" ? "临期自动强续保卡进行中" : run.auto_mode === "gentle" ? "优雅自动续租进行中" : "平台续租进行中")}>${lbl}</span>`;
+  }
+  if (run?.error) return `<span class="badge b-bad">续租停下</span>`;
+  const sk = skipIncluded ? (skipInfo(sx) || skipInfo(h)) : null;
+  if (sk) {
+    const endTxt = _safeRenewTs(sk.lease_end);
+    return `<span class="badge b-warn" ${tip(`已标「本期不续」${endTxt ? `（${endTxt} 到期这一期不自动续租${sk.by ? "，由 " + sk.by + " 设置" : ""}）` : ""}，换期自动清除`)}>本期不续</span>`;
+  }
+  if (!r) {
+    return h.auto_res?.off ? `<span class="badge b-mute" ${tip("这一期在自动预备的时段里取消过预备，到期前不再自动预备；要预备就点「预备续租」")}>不自动预备</span>` : "";
+  }
+  const drainRaw = finiteNum(r.drain_s);
+  const drainH = drainRaw != null && drainRaw > 0
+    ? +(drainRaw / 3600).toFixed(1)
+    : (finiteNum(fops().auto_renew?.drain_h) ?? 2);
+  const dlTxt = _safeRenewTs(r.deadline);
+  const why = `${r.auto ? "已自动预备" : "已预备"}：${r.why || ""}${dlTxt && r.mode !== "deadline" ? `\n截止 ${dlTxt}（到期前 ${drainH} 小时）` : ""}`;
+  const stage = typeof r.stage === "string" && r.stage
+    ? r.stage
+    : (r.state === "held" ? "held" : r.state === "ready" ? "ready" : r.mode === "drain" ? "draining" : r.mode === "deadline" ? "deadline" : "");
+  if (stage === "held" || r.state === "held") return `<span class="badge b-warn" ${tip(r.why || "")}>待恢复放行</span>`;
+  if (stage === "renewing") return `<span class="badge b-warn" ${tip(r.why || "自动续租中")}>自动续租中</span>`;
+  if (stage === "grace_stop") return `<span class="badge b-warn" ${tip(r.why || "已向可中断任务发优雅停，等待退出")}>优雅停等待中</span>`;
+  if (stage === "draining") return `<span class="badge b-warn" ${tip(why)}>排空中等待在跑完</span>`;
+  if (stage === "ready" || r.state === "ready") return `<span class="badge b-warn" ${tip(r.why || "")}>可续租</span>`;
+  if (stage === "deadline") return `<span class="badge b-mute" ${tip(why)}>软截止控流</span>`;
+  return `<span class="badge b-mute" ${tip(why)}>预备续租</span>`;
 }
 const RENEW_TIP = "停止作业、克隆重开、拉起 worker；作业已被平台停掉的直接重开。48 小时内登录过平台就不用再输验证码";
 // 续租一台（主机页与组内服务器抽屉共用）：点了先在按钮旁确认，会中断在跑的要勾上。会中断是红框，可以续租了（primary）是主色
@@ -2292,11 +2343,14 @@ function renewBtns(h) {
   const pb = (k, cls, ic, text, hint) => `<button class="btn ${cls}" data-fop="rpop" data-kind="${k}" data-id="${id}" ${dis} ${tip(hint)}>${icon(ic)}${text}</button>`;
   if (r?.state === "held") return rb("cancel", "pri", "play", "恢复放行", `${r.why ? r.why + "\n" : ""}撤掉 drain，worker 照常放行排队任务`);
   const run = (h.status?.running || []).filter(j => !j.hold);     // 暂停占位不等（同 renew.py）
-  if (!r) return popConfirm(pb("reserve", "", "hourglass", "预备续租", "不再放新任务，正在跑的跑完后开保活，到时通知你续租"), popIs("reserve", h.id),
-      `<b>预备续租</b>：不再放新任务，${run.length ? "下面这些跑完后" : "现在没有任务在跑，"}开保活、通知你来续租；离到期不到 1 小时就不再等。可以取消。`
+  if (!r) {
+    const dh = finiteNum(fops().auto_renew?.drain_h) ?? 2;
+    return popConfirm(pb("reserve", "", "hourglass", "预备续租", "不再放新任务，正在跑的跑完后开保活，到时通知你续租"), popIs("reserve", h.id),
+      `<b>预备续租</b>：不再放新任务，${run.length ? "下面这些跑完后" : "现在没有任务在跑，"}开保活、通知你来续租；离到期不到 ${esc(dh)} 小时进入硬排空。可以取消。`
       + (run.length ? `<ul class="rn-jobs">${run.map(j => `<li>${jobLine(j)}</li>`).join("")}</ul>` : "") + affects(h) + lossNote(h)
       + (h.lw?.risk ? `<div class="pop-w">${esc(lwText(h.lw))}</div>` : ""),
       rb("reserve", "pri", "", "预备续租")) + goRenew(sx) + skipRenewBtn(sx || h) + skipRecoverBtn(sx || h);
+  }
   const late = h.auto_res && D.generated >= h.auto_res.at;
   const undo = late ? popConfirm(pb("cancel", "undo", "undo", "取消预备", "撤掉预备，恢复放行新任务"), popIs("cancel", h.id),
       `撤掉预备，恢复放行新任务。这一期不再自动预备：${h.lease_end ? ts(h.lease_end) + " " : ""}到期时还在跑的会随作业被平台停掉。`, rb("cancel", "pri", "", "取消预备"))

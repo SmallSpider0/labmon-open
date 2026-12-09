@@ -406,22 +406,31 @@ labmon 之外的按目录一段段斜纹，过门槛变紫），下面「本地�
 - 无会话或令牌距过期 ≤ 10 分钟时返回缓存并提示先在首页补登，绝不自动登录或触发验证码；遇 `AuthError` 核对当前会话后立即退出并标已失效，网络或平台异常直接返回缓存与错误，绝不重试。
 - `pools.json` 更新后，池分组标题、换节点按钮提示与开机/换人/换节点向导（`plan.json`）同步获得最新余量。
 
-### 两段式自动续租（默认关闭）
+### 算力池优雅自动续租（默认开启）与组内两段式自动续租（默认关闭）
 
-在 `~/.config/labmon/hosts.toml` 的 `[fleet]` 段可配置两段式自动续租，**默认关闭**：
+在 `~/.config/labmon/hosts.toml` 的 `[fleet]` 段可配置算力池优雅自动续租与组内他人机两段式自动续租（#319、#908），**两者开关彻底解耦**：
 
 ```toml
 [fleet]
-auto_renew = false                  # 总开关（默认关闭）
-auto_renew_h = 24                   # 第一段：距到期 ≤ 多少小时且空闲时温和自动续租
-force_warn_min = 60                 # 第二段预警：到期前多少分钟向持有人与管理员发高优预警
-force_renew_min = 30                # 第二段强续：到期前多少分钟仍未续租且未标「本期不续」时强续保卡
-auto_renew_ignore_mine_lw = false   # 仅对自用机生效：温和自动续租时忽略本地盘写入风险（默认关闭，借用机与组内他人机仍严格拦截）
+pool_auto_renew = true              # 算力池受管 SCM 常驻主机优雅自动续租总开关（默认开启，可按池 [pools.<id>] auto_renew 或单机 [[hosts]] auto_renew 显式覆盖）
+auto_renew = false                  # 组内他人机与非池自用机自动续租总开关（默认关闭，与 pool_auto_renew 彻底解耦）
+auto_renew_h = 24                   # S1 软截止控流与温和自动续租窗口（小时，默认 24）
+auto_renew_drain_h = 2              # S2 硬排空提前量（小时，默认 2，可配置，替代写死 1h）
+force_warn_min = 60                 # S4 临期强续高优预警（分钟，默认 60）
+grace_stop_min = 40                 # S4 强续前优雅停兜底（分钟，默认 40；仅对受管 SCM 主机上声明 --stop term / file:<path> 的在跑任务生效）
+force_renew_min = 30                # S4 临期强续保卡门槛（分钟，默认 30）
+auto_renew_ignore_mine_lw = false   # 仅对非池自用机生效：温和自动续租时忽略本地盘写入风险（算力池 SCM 主机无 loss.fatal 时默认忽略常规缓存；组内他人机与借用机仍严格拦截）
 ```
 
-- **第一段（温和空闲自动续租）**：距到期 ≤ `auto_renew_h`、主机无运行中任务且无外部占卡或本地盘高风险写入（自用、升格常驻与借用机走实时 worker 状态 `running == 0`；未入池未借用组内他人机 GPU 空闲或仅保活）时，主节点复用唯一续租流程自动续租（`ack = []`，现场复核发现新负载会安全中止）。若开启 `auto_renew_ignore_mine_lw = true`，仅对**自用主机**在第一段判定与现场复核时忽略本地盘写入风险（`ignore_lw=True`，绝不绕过在跑任务或外部占卡检查；升格常驻机、借用机与组内他人机不受影响）。主机已进入温和窗口但因未登录、温和段已熔断、本地盘写入、在跑任务或高负载暂未触发时，看板卡片与详情抽屉会简洁展示未触发原因及预计强续时间。
-- **第二段（临期强续保卡）**：开启后默认覆盖组内主机（含非本人在用、正在跑实验的机器），支持单台按当前 `lease_end` 期号在页面点击「本期不续」（`POST /fleet/op/skip_renew`，换期自动清除）。到期前 `force_warn_min` 向持有人与管理员发高优预警（发完预警后若主机此时已空闲且温和段未熔断，立刻落入第一段温和续租，不必干等到强续时间）；到期前 `force_renew_min` 仍未续租且未豁免时，若登录态有效则直接强续并记 `auto_force_renew` 审计（自用、升格常驻与借用机拉起 worker，未入池未借用组内他人机只拉起保活并通知持有人），若登录态失效则绝不自动登录并立即推紧急告警。已加入共有算力池（`[pools.*]`）的服务器，续租提醒、临期预警与强续完成仅推给管理员，不再打扰普通成员；未入池的组员机仍通知持有人与管理员（持有人即管理员时自动去重只推 1 条）。
-- **共用风控**：同一主机同一 `lease_end` 期号最多自动触发 1 次（失败即熔断不重试）；全局与人工平台操作共用 `op.json` 串行锁，多台临期按剩余时间最短排队逐台处理；续租完成解除预备后经 `renew_ready:<主机>:<时刻>` 唤醒使用该主机的实验会话恢复排任务。
+- **算力池受管 SCM 主机四阶段优雅闭环（仅作用于归属共有池的自用与升格 SCM 常驻主机，#908）**：
+  - **S0 正常**（`left > 24h`）：正常调度。
+  - **S1 软截止控流**（`drain_h < left <= 24h`）：`renew.check` 下发 `deadline(at = lease_end - drain_h)`（默认锚定 `T-2h`）；短任务照常跑，长任务与无估时任务在共有池自动分流到其他非临期主机；存在单卡 `late`（`eta > dl`）超长任务时**仅记录预警，不再提前整机 `drain`**，多卡机其余空卡照常接短任务。若实时状态无在跑、无外部占卡、无 `loss.fatal` 且满足池级并发上限 `max_draining = 1`（按 `lease_end` 最早者优先），立即进入 S1 自然空闲快车道。
+  - **S2 原子先锁 `drain`（自然空闲快车道 或 `left <= drain_h = 2h`）**：发起温和续租前必须先经 `renew.lock_drain` 落盘 `drain` 锁住 worker 不再放行新任务，再调用 `fleetops.run_renew(auto_mode="gentle")`，彻底消除空闲快照到平台登录停顿间抢跑短任务引发永久熔断的竞态；若自然空闲快车道提前锁了 `drain` 但尚未到 `drain_h` 时遇登录态失效等非致命阻断，经 `renew.unlock_idle_drain` 自动安全解挂回 S1 `deadline` 并告警管理员补登，避免无故永久锁死空卡。
+  - **S3 温和自动续租与善后**：无 `loss.fatal`（`needs=` 不可自愈本地依赖）时默认忽略容器根盘/`/dev/shm` 常规缓存（`lw.risk`），存在 `loss.fatal` 时严格拦截并提示人工处理；续租后走统一 `F.sync_started` + `mine_up` → `R.after` 拉起 worker、自动撤 `drain`/`deadline` 并写 `renew_ready` 唤醒 `labmon wait` 回 S0。
+  - **S4 撞红线兜底**：`left <= 60m` 推送高优预警（列阻塞任务名、预计强续时刻与「本期不续」入口）；`left <= 40m` 仅向已显式声明 `--stop term` 或 `--stop file:<path>` 的阻塞在跑任务发一次优雅停（同 `lease_end` 期号幂等，经 `queuectl.graceful_stop_job` → `kills.json(mode="grace_stop")` → worker 既有 `stop_job`，退出后干净 `requeued` 不落 `.verify`；**未声明可中断的 `boundary` 任务绝不提前打断**；宽限内清空立即转 S3 温和续租）；`left <= 30m` 仍未清空且未标「本期不续」时走 `auto_mode="force"` 强续保卡 + `auto_force_renew` 审计。
+  - **多机池滚动错峰（`max_draining = 1`）与红线豁免**：同一共有算力池同时进入硬排空/自动续租上限 1 台（`lease_end` 最早优先）；逼近临期红线（`left <= drain_h` 或 `force_warn_min`）豁免限制防到期掉卡。`worker/forecast.py:host_can_hold` 同步过滤已过截止与截止前跑不完/无估时的主机，避免多卡预约选到即将续租的机器。
+- **组内他人机与非池主机（红线不变）**：未入池、未借用的组内他人服务器严格只读，**绝不**自动下发 `deadline`/`drain`、不发优雅停、不拉起 worker；仅在显式开启 `[fleet] auto_renew = true` 时按既有「第一段空闲温和续（严格校验 GPU/CPU/内存低负载与 `lw.risk`）+ 第二段临期强续保卡（支持单台「本期不续」）」执行。借用中组内服务器与非 SCM 外租机维持各自既有生命周期。
+- **共用风控**：仅主租约节点（`lease.primary()`）执行；同一主机同一 `lease_end` 期号各阶段失败即熔断不循环重试；全局与人工平台操作共用 `op.json` 串行锁；登录态失效零重试立即推送管理员补登。已加入共有算力池的服务器，续租提醒、临期预警与强续完成仅推给管理员，不再打扰普通成员。
 
 ### 平台异常停机自动核对与拉起（默认关闭）
 
@@ -444,7 +453,7 @@ auto_recover_cool_min = 30   # 平台核对作业仍在运行/排队中时的冷
 
 「自动续租」「平台异常停机自动拉起」与「保活守护」统一收口在平台服务器页的**「自动运维」**右侧抽屉中（`#/hosts/scm/auto`，宽屏右侧滑出、窄屏底部升起；卡片墙标题行提供简洁状态入口，不挂复杂下拉浮层；普通用户不可见，无 `canOps()` 许可的管理员仅只读展示）。具备平台操作许可（`canOps()`）的管理员可直接在同一抽屉内分组修改上述全部 8 项开关与阈值：
 
-- **自动续租（空闲温和 + 临期强续）**：`auto_renew`（开关）、`auto_renew_h`（1–72 小时）、`force_warn_min`（0–360 分钟）、`force_renew_min`（0–180 分钟，且须满足 `force_renew_min <= force_warn_min`）、`auto_renew_ignore_mine_lw`（温和续租忽略自用机本地盘写入风险，仅对自用机生效）。
+- **算力池优雅自动续租与组内自动续租**：`pool_auto_renew`（算力池受管 SCM 常驻主机默认开启开关，也可在算力池编辑抽屉按池显式覆盖）、`auto_renew`（组内他人机与非池自用机独立开关，默认关闭）、`auto_renew_h`（1–72 小时）、`auto_renew_drain_h`（0.5–12 小时，默认 2，且 `<= auto_renew_h`）、`force_warn_min`（0–360 分钟）、`grace_stop_min`（0–360 分钟，默认 40，非 0 时须 `force_renew_min <= grace_stop_min <= force_warn_min`）、`force_renew_min`（0–180 分钟，且 `<= force_warn_min`）、`auto_renew_ignore_mine_lw`（仅对非池自用机生效）。
 - **平台异常停机自动拉起**：`auto_recover`（开关）、`auto_recover_min`（1–60 分钟）、`auto_recover_cool_min`（5–240 分钟）。
 - 保存走 `POST /fleet/op/auto_config`（`admin=True, ops=True`，经 `lease.need` 仅主节点写盘），由 `config.set_fleet_auto` 在 `HOSTS_LOCK` 下原子写回 `~/.config/labmon/hosts.toml` 的 `[fleet]` 段，保留全部注释与其他配置并记录配置审计事件。保存后**无需重启看板服务**即刻热生效，前端立即刷新视图（若开启任一自动项且当前未登录平台，首页顶部立即展示补登提示）。
 

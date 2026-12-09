@@ -139,15 +139,19 @@ def conf(path: Path | None = None) -> dict | None:
         return None
     c = {"interval": 600, "lease_days": DEFAULT_LEASE_DAYS, "private_pools": [], "private_max": None, "public_max": None,
          "keepalive": ["keep_alive"], "keepalive_cmd": None, "guard_idle_min": 60, "guard_watch_min": 5,
-         "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
+         "pool_auto_renew": True,
+         "auto_renew": False, "auto_renew_h": 24, "auto_renew_drain_h": 2,
+         "force_warn_min": 60, "grace_stop_min": 40, "force_renew_min": 30,
          "auto_renew_ignore_mine_lw": False,
          "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
          **{k: v for k, v in f.items() if k not in ("servers", "rules", "share")}}
-    for bk in ("auto_renew", "auto_renew_ignore_mine_lw", "auto_recover"):
+    for bk in ("pool_auto_renew", "auto_renew", "auto_renew_ignore_mine_lw", "auto_recover"):
         if not isinstance(c[bk], bool):
             raise ConfigError(f"{hf} 的 [fleet] {bk} 要是 true 或 false")
     for k, lo, hi, label in (("auto_renew_h", 0, 168, "温和自动续租窗口（小时）"),
+                             ("auto_renew_drain_h", 0.25, 24, "硬排空提前量（小时）"),
                              ("force_warn_min", 0, 1440, "临期强续预警（分钟）"),
+                             ("grace_stop_min", 0, 1440, "强续前优雅停（分钟）"),
                              ("force_renew_min", 0, 1440, "临期强续门槛（分钟）"),
                              ("auto_recover_min", 1, 60, "自动拉起连续失联门槛（分钟）"),
                              ("auto_recover_cool_min", 5, 240, "自动拉起核对冷却（分钟）")):
@@ -156,6 +160,14 @@ def conf(path: Path | None = None) -> dict | None:
             raise ConfigError(f"{hf} 的 [fleet] {k}（{label}）要在 {lo}–{hi} 之间")
     if c["force_warn_min"] < c["force_renew_min"]:
         raise ConfigError(f"{hf} 的 [fleet] force_warn_min（{c['force_warn_min']}）不能小于 force_renew_min（{c['force_renew_min']}）")
+    if "grace_stop_min" not in f:
+        if c["force_warn_min"] == 0 or c["grace_stop_min"] > c["force_warn_min"] or c["grace_stop_min"] < c["force_renew_min"]:
+            c["grace_stop_min"] = c["force_warn_min"] if c["force_warn_min"] >= c["force_renew_min"] else 0
+    elif c["grace_stop_min"] > 0:
+        if c["grace_stop_min"] < c["force_renew_min"]:
+            raise ConfigError(f"{hf} 的 [fleet] grace_stop_min（{c['grace_stop_min']}）不能小于 force_renew_min（{c['force_renew_min']}）")
+        if c["force_warn_min"] > 0 and c["grace_stop_min"] > c["force_warn_min"]:
+            raise ConfigError(f"{hf} 的 [fleet] grace_stop_min（{c['grace_stop_min']}）不能大于 force_warn_min（{c['force_warn_min']}）")
     c["share"] = {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3, **(f.get("share") or {})}
     c["servers"] = []
     for s in f.get("servers", []):

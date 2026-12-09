@@ -1480,7 +1480,7 @@ def _guest_tpl(hosts: list[dict]) -> dict:
     return next((h for h in cand if not h.get("returned") and not h.get("borrow")), cand[0] if cand else {})
 
 
-POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights")
+POOL_KEYS = ("label", "hosts", "members", "exclusive", "user_root_prefix", "member_weights", "auto_renew")
 POOL_RESERVED_IDS = frozenset({"new", "edit", "options", "save", "remove", DOMAIN})   # DOMAIN：域的认领来源 id 与池 id 同一个命名空间（#671 B4）
 _UNSET = object()
 
@@ -1506,7 +1506,7 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET,
+              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET, auto_renew=_UNSET,
               create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
@@ -1539,6 +1539,12 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
             raise ConfigError(f"池成员账号不存在：{'、'.join(missing)}（请先在「人员与账号」开通账号）")
     if not isinstance(exclusive, bool):
         raise ConfigError("提交模式 exclusive 要是布尔值")
+    norm_ar = _UNSET
+    if auto_renew is not _UNSET:
+        if auto_renew is None or isinstance(auto_renew, bool):
+            norm_ar = auto_renew
+        else:
+            raise ConfigError("算力池优雅自动续租 auto_renew 要是布尔值（true/false）或留空跟随全局")
     norm_urp = _UNSET
     if user_root_prefix is not _UNSET:
         if user_root_prefix is None:
@@ -1587,6 +1593,8 @@ def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: 
         kv["user_root_prefix"] = norm_urp
     if norm_mw is not _UNSET:
         kv["member_weights"] = norm_mw
+    if norm_ar is not _UNSET:
+        kv["auto_renew"] = norm_ar
     if create:
         if any(re.match(r"\s*%s\s*=" % re.escape(pid), l) for s, end, _ in _blocks(lines, "[pools]") for l in lines[s + 1:end]):
             raise ConfigError(f"{p} 里 [pools] 已含 {pid} 内联定义，请先清理或改写成 [pools.{pid}] 段")
@@ -1783,6 +1791,9 @@ def pools(data: dict | None = None) -> dict[str, dict]:
         label = lbl.strip() if isinstance(lbl, str) else (POOL_LABEL if pid == POOL else pid)
         urp = check_user_root_prefix(sec.get("user_root_prefix"), f"{hf} 的 [pools.{pid}]", allow_tilde=False)
         mw = check_member_weights(sec.get("member_weights"), f"{hf} 的 [pools.{pid}]")
+        ar = sec.get("auto_renew")
+        if ar is not None and not isinstance(ar, bool):
+            raise ConfigError(f"{hf} 的 [pools.{pid}] auto_renew 要写 true 或 false")
         out[pid] = {
             "id": pid,
             "host_id": pool_host_id(pid),
@@ -1794,6 +1805,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             "exclusive": excl,
             "worker_home": wh,
             "user_root_prefix": urp,
+            "auto_renew": ar,
         }
     if cache_key is not None and cache_sig is not None and file_sig(hf) == cache_sig:
         with _POOLS_CACHE_LOCK:
@@ -2304,14 +2316,18 @@ def set_fleet_keys(keys: dict, why: str | None = None, sid: str | None = None, h
 
 
 FLEET_AUTO_DEFAULTS = {
-    "auto_renew": False, "auto_renew_h": 24, "force_warn_min": 60, "force_renew_min": 30,
+    "pool_auto_renew": True,
+    "auto_renew": False, "auto_renew_h": 24, "auto_renew_drain_h": 2,
+    "force_warn_min": 60, "grace_stop_min": 40, "force_renew_min": 30,
     "auto_renew_ignore_mine_lw": False,
     "auto_recover": False, "auto_recover_min": 3, "auto_recover_cool_min": 30,
 }
-FLEET_AUTO_BOOLS = ("auto_renew", "auto_renew_ignore_mine_lw", "auto_recover")
+FLEET_AUTO_BOOLS = ("pool_auto_renew", "auto_renew", "auto_renew_ignore_mine_lw", "auto_recover")
 FLEET_AUTO_NUMS = (
     ("auto_renew_h", 1, 72, "温和自动续租窗口（小时）"),
+    ("auto_renew_drain_h", 0.5, 12, "硬排空提前量（小时）"),
     ("force_warn_min", 0, 360, "临期强续预警（分钟）"),
+    ("grace_stop_min", 0, 360, "强续前优雅停（分钟）"),
     ("force_renew_min", 0, 180, "临期强续门槛（分钟）"),
     ("auto_recover_min", 1, 60, "自动拉起连续失联门槛（分钟）"),
     ("auto_recover_cool_min", 5, 240, "自动拉起核对冷却（分钟）"),
@@ -2321,10 +2337,10 @@ FLEET_AUTO_KEYS = (*FLEET_AUTO_BOOLS, *(k for k, *_ in FLEET_AUTO_NUMS))
 
 @_hosts_edit
 def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) -> dict:
-    """原子更新主机清单 [fleet] 段的自动续租与异常停机自动拉起配置（唯一实现，#323）：
+    """原子更新主机清单 [fleet] 段的自动续租与异常停机自动拉起配置（唯一实现，#323/#908）：
     - 走 HOSTS_LOCK，保留全部注释、其他配置段与 [fleet] 下其余键；
     - 已有键原地替换、缺键插到 [fleet] 块顶层、缺 [fleet] 段安全追加；
-    - 严格校验类型、范围与 force_renew_min <= force_warn_min，非法值抛 ConfigError。"""
+    - 严格校验类型、范围与窗口先后约束（force_renew_min <= grace_stop_min <= force_warn_min、auto_renew_drain_h <= auto_renew_h），非法值抛 ConfigError。"""
     if not isinstance(vals, dict) or not vals:
         raise ConfigError("没有要修改的自动运维设置")
     bad = [k for k in vals if k not in FLEET_AUTO_KEYS]
@@ -2347,10 +2363,26 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
             clean[k] = int(v) if isinstance(v, float) and v.is_integer() else v
     p = hosts_file()
     raw = _read_toml(p) if p.exists() else {}
-    cur = {**FLEET_AUTO_DEFAULTS, **{k: v for k, v in (raw.get("fleet") or {}).items() if k in FLEET_AUTO_KEYS}}
+    raw_fleet = raw.get("fleet") or {}
+    cur = {**FLEET_AUTO_DEFAULTS, **{k: v for k, v in raw_fleet.items() if k in FLEET_AUTO_KEYS}}
     merged = {**cur, **clean}
+    # 兼容历史未显式写 grace_stop_min / auto_renew_drain_h 的旧 hosts.toml：仅改动其它项时不因默认值与历史小窗口冲突而报错
+    if "grace_stop_min" not in clean and "grace_stop_min" not in raw_fleet:
+        fw, fr = merged["force_warn_min"], merged["force_renew_min"]
+        if fw == 0 or merged["grace_stop_min"] > fw or merged["grace_stop_min"] < fr:
+            merged["grace_stop_min"] = fw if fw >= fr else 0
+    if "auto_renew_drain_h" not in clean and "auto_renew_drain_h" not in raw_fleet:
+        if merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
+            merged["auto_renew_drain_h"] = merged["auto_renew_h"]
     if merged["force_renew_min"] > merged["force_warn_min"]:
         raise ConfigError(f"临期强续门槛（{merged['force_renew_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
+    if merged["grace_stop_min"] > 0:
+        if merged["grace_stop_min"] < merged["force_renew_min"]:
+            raise ConfigError(f"强续前优雅停（{merged['grace_stop_min']} 分钟）不能小于临期强续门槛（{merged['force_renew_min']} 分钟）")
+        if merged["force_warn_min"] > 0 and merged["grace_stop_min"] > merged["force_warn_min"]:
+            raise ConfigError(f"强续前优雅停（{merged['grace_stop_min']} 分钟）不能大于临期强续预警（{merged['force_warn_min']} 分钟）")
+    if merged["auto_renew_drain_h"] > merged["auto_renew_h"]:
+        raise ConfigError(f"硬排空提前量（{merged['auto_renew_drain_h']} 小时）不能大于温和自动续租窗口（{merged['auto_renew_h']} 小时）")
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True) if p.exists() else []
     b = _blocks(lines, "[fleet]")
     if b:

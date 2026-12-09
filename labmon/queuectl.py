@@ -2490,6 +2490,56 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     }
 
 
+def graceful_stop_job(hid: str, job: dict, *, actor: str = "auto_renew", home: str | None = None,
+                      caps: list[str] | tuple[str, ...] | None = None, ssh_fn=None) -> dict:
+    """续租前受控优雅停单个在跑任务（#908，复用 kills.json 通道与 worker 既有 stop_job）：
+    - 强制过主租约 LS.need()；
+    - 严格仅允许显式声明 --stop term 或 --stop file:<path> 的任务，boundary 一律拒绝；
+    - 对 --stop file:<path> 强制核对目标 worker 是否已报 GRACE_STOP_CAP（gstop1），避免旧 worker 误发 SIGTERM；
+    - 下发 mode='grace_stop', requeue=True 请求，由 worker 调 stop_job 退出后干净 requeued 不落 .verify。"""
+    from .worker import common as _WC
+    LS.need("续租优雅停")
+    stop_mode = str((job or {}).get("stop") or "boundary").strip()
+    if stop_mode != "term" and not stop_mode.startswith("file:"):
+        return {"ok": False, "skipped": "boundary", "reason": f"任务停法为 {stop_mode}，不提前打断"}
+    if stop_mode.startswith("file:") and caps is not None and _WC.GRACE_STOP_CAP not in caps:
+        return {"ok": False, "skipped": "old_worker", "reason": "目标主机 worker 尚未支持 --stop file: 远程优雅停，需先更新 worker"}
+    pid = (job or {}).get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return {"ok": False, "skipped": "no_pid", "reason": "缺少有效的运行进程 PID"}
+    project = str((job or {}).get("project") or "")
+    job_name = str((job or {}).get("name") or "")
+    if not project or not job_name:
+        return {"ok": False, "skipped": "invalid_job", "reason": "缺少项目或任务名"}
+    hc = next((CF.host_defaults(h) for h in CF.active_hosts() if str(h.get("id")) == str(hid)), None) or _host_cfg_for(str(hid))
+    target_home = home or (hc or {}).get("worker_home")
+    if not target_home:
+        return {"ok": False, "skipped": "no_home", "reason": f"无法确定主机 {hid} 的 worker_home"}
+    req = {
+        "id": uuid.uuid4().hex[:12],
+        "project": project,
+        "name": job_name,
+        "pid": pid,
+        "t0": job.get("t0"),
+        "root": WP.norm_path(str(job["root"])) if job.get("root") else None,
+        "queue": job.get("queue"),
+        "requeue": True,
+        "mode": "grace_stop",
+        "by": actor,
+        "t": time.time(),
+    }
+    res = _run_remote(str(hid), target_home, "queue_kill", {
+        "worker_home": target_home, "host": str(hid), "req": req,
+    }, ssh_fn=ssh_fn, who=None)
+    msg = f"续租前优雅停 {hid}:{job_name}（项目 {project}，PID {pid}，停法 {stop_mode}，退出后重排）"
+    log_events([{
+        "kind": "auto_renew", "host": str(hid), "project": project,
+        "actor": actor, "name": job_name, "pid": pid, "requeue": True,
+        "msg": msg,
+    }])
+    return {"ok": True, "host": str(hid), "project": project, "job": job_name, "stop": stop_mode, "dedup": bool(res.get("dedup"))}
+
+
 JOB_LOG_MAX_BYTES = WOPS.JOB_LOG_MAX_BYTES  # 读取受限任务日志单次字节上限（64 KiB）
 
 
