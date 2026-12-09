@@ -80,7 +80,10 @@ function fleetAlerts(mine = true, includeDisk = true) {      // mine=false：首
       if (leaseSoon(x.lease_end)) out.push(`${fName(x)}：${leaseText(x)}（${ts(x.lease_end)} 到期），需在平台续租`);
       if (x.guard?.status === "fail") out.push(`${fName(x)}：保活守护${guardText(x)}`);
     }
-    if (q.public_max != null && q.public > q.public_max) out.push(`公用池开了 ${q.public} 台，超过全组上限 ${q.public_max}：可能被警告甚至强制关机`);
+    if (q.public_max != null && q.public > q.public_max) {
+      const srvN = q.public_servers ?? q.public;
+      out.push(`公用池已占 ${q.public} 卡（${srvN} 台），超过全组上限 ${q.public_max} 卡：可能被警告甚至强制关机`);
+    }
     for (const m of fops().platform?.issues || []) out.push(`与平台核对（${ts(fops().platform.t)}）：${m}`);
   }
   if (includeDisk && (F || (LIVE && ME && !ME.admin && D.disk?.df))) {
@@ -171,10 +174,29 @@ function fPools() {
   return [...m].sort((a, b) => b[1] - a[1] || byName(a[0], b[0]));
 }
 const byName = (a, b) => String(a).localeCompare(String(b), "en", {sensitivity: "base"});
-// 公用、专用两类池在看板上开了几台、上限、满没满（唯一判定：池标题「已满」、开新的、分配一台、指标条共用；平台口径另由 fleetops._quota 在开机时核对）
+// 公用、专用两类池在看板上已占 GPU 卡数、台数、上限、剩余与满没满（唯一判定：池标题「已满」、开新的、分配一台、指标条共用；平台口径另由 fleetops._quota 在开机时核对）
 function poolQuota(priv) {
-  const q = D.fleet?.quota || {}, n = priv ? q.private : q.public, max = priv ? q.private_max : q.public_max;
-  return {n, max, full: max != null && n >= max};
+  const q = D.fleet?.quota || {};
+  const n = priv ? q.private : q.public;
+  const servers = priv ? (q.private_servers ?? n) : (q.public_servers ?? n);
+  const max = priv ? q.private_max : q.public_max;
+  const left = max == null || n == null ? null : Math.max(0, max - n);
+  return {n, servers, max, left, full: max != null && n >= max};
+}
+// 池此刻能否「+ 开新的」及剩余可开卡数（唯一实现，poolGroup、givePicker 与 newDrawer 共用，#903）：
+// 直接消费后端 poolQuota（fleetview.view）与 avail_gpus/exhausted（fleetboot.pool_avail_gpus），零前端卡数/余量重算
+function poolOpenState(p, priv) {
+  const q = poolQuota(priv), info = fops().pools?.[p] || {};
+  const platAvail = info.avail_gpus != null && Number.isFinite(Number(info.avail_gpus))
+    ? Math.max(0, Number(info.avail_gpus)) : null;
+  const platFull = !!info.exhausted || (platAvail != null && platAvail <= 0);
+  const canCards = q.left != null && platAvail != null ? Math.min(q.left, platAvail)
+    : q.left != null ? q.left : platAvail;
+  const blocked = q.full || platFull;
+  const reason = q.full ? "已达配额上限，需先关机或换人"
+    : platFull ? "节点/池余量已满，需先关机或换人"
+    : !info.ref ? "这个池还没有模板作业：先与平台核对" : "";
+  return {...q, platAvail, platFull, canCards, blocked, reason, canOpen: !!(p && !blocked && info.ref)};
 }
 const poolMembers = p => [...D.fleet?.servers || [], ...D.fleet?.mine || []].filter(x => (x.pool || "") === p)
   .sort((a, b) => byName(a.holder, b.holder) || byName(a.id, b.id));
@@ -327,15 +349,27 @@ function fleetCard(x) {
     <div class="fc-ft sm">${lease}${tags.join("")}</div></div>`;
 }
 function poolGroup([p, priv]) {
-  const info = fops().pools?.[p] || {}, op = fops().op, {n, max, full} = poolQuota(priv);
+  const info = fops().pools?.[p] || {}, op = fops().op;
+  const {n, servers, max, left, full, platAvail, platFull, canCards, reason} = poolOpenState(p, priv);
   const specs = info.specs || [], sp = specs.find(x => x.specificationId === info.spec);
   const spText = specs.length > 1 ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>各规格空：${specs.map(s => `${esc(s.specificationName || s.specificationId)} ${esc(s.quantityAvailable)}/${esc(s.specificationAmount)}`).join(" · ")}</span>`
     : sp ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>平台上这种规格空 ${esc(sp.quantityAvailable)} / ${esc(sp.specificationAmount)}</span>`
     : fops().pools_t ? `<span ${tip(`${ts(fops().pools_t)} 查询`)}>暂无可用（可能已满）</span>` : "";
-  const head = [(info.nodes || []).length ? `节点 ${esc(info.nodes.map(fNode).join("、"))}` : "", max != null ? `${priv ? "专用" : "公用"}池已开 ${n} / ${max} 台${priv ? "" : "（全组）"}${full ? `<span class="badge b-mute" style="margin-left:6px" ${tip("到上限了：要给别人用，在一台上点「换人」，或先关掉一台")}>已满</span>` : ""}` : "",
+  const srvPart = servers != null ? `（${servers} 台${priv ? "" : "，全组"}）` : (priv ? "" : "（全组）");
+  const head = [(info.nodes || []).length ? `节点 ${esc(info.nodes.map(fNode).join("、"))}` : "", max != null ? `${priv ? "专用" : "公用"}池已占 ${n} / ${max} 卡${srvPart}${full ? `<span class="badge b-mute" style="margin-left:6px" ${tip("到上限了：要给别人用，在一台上点「换人」，或先关掉一台")}>已满</span>` : ""}` : "",
     spText].filter(Boolean).join(" · ");
-  const add = !p || full || !canOps() ? "" : `<button class="fc add" data-fop="wiz" data-kind="open" data-pool="${esc(p)}" ${info.ref && !op?.active ? "" : "disabled"} ${info.ref ? "" : tip("这个池还没有模板作业：先与平台核对")}>
-        <span class="plus">+</span><b>开新的</b><span class="sm mut">${max == null ? "没写上限" : `还能开 ${max - n} 台`}；端口自动挑</span></button>`;
+  let add = "";
+  if (p && !full && canOps()) {
+    if (platFull) {
+      add = `<button type="button" class="fc add" disabled aria-disabled="true" ${tip(reason)}>
+        <span class="plus">+</span><b>开新的</b><span class="sm mut">${esc(reason)}</span></button>`;
+    } else {
+      const sub = canCards == null ? "没写上限；端口自动挑" : `还能开 ${canCards} 卡；端口自动挑`;
+      const openTip = !info.ref ? reason : (left != null && platAvail != null && platAvail < left ? `配额剩 ${left} 卡，平台当前空 ${platAvail} 卡` : "");
+      add = `<button class="fc add" data-fop="wiz" data-kind="open" data-pool="${esc(p)}" ${info.ref && !op?.active ? "" : "disabled"} ${openTip ? tip(openTip) : ""}>
+        <span class="plus">+</span><b>开新的</b><span class="sm mut">${sub}</span></button>`;
+    }
+  }
   return `<div class="pg"><div class="pg-hd"><b>${esc(p || "没写资源池")}</b><span class="chip">${priv ? "专用" : "公用"}</span><span class="sm mut">${head}</span></div>
     <div class="fwall">${poolMembers(p).map(fleetCard).join("")}${add}</div></div>`;
 }
@@ -1005,11 +1039,16 @@ function hostsScmTab() {
   const due = fleetDue(), dueIds = new Set(due.map(x => x.id));       // 24 小时内到期的已在提醒条里，指标卡给下一个
   const lease = all.filter(x => x.lease_end && !dueIds.has(x.id)).sort((a, b) => a.lease_end - b.lease_end)[0];
   const other = ["keepalive", "unknown", "idle", "down"].filter(k => cnt(k)).map(k => `${FSN[k]} ${cnt(k)}`).join("，");
-  const pubFull = poolQuota(false).full;
+  const privQ = poolQuota(true), pubQ = poolQuota(false);
+  const pubFull = pubQ.full;
   const o = fops(), P = fPanel(), pools = fPools(), act = o.op?.active ? "disabled" : "";
+  const privSrv = privQ.servers ?? q.private, pubSrv = pubQ.servers ?? q.public;
   let s = summaryStrip([
-    {k: "专用池", v: `${q.private} / ${q.private_max ?? "—"} 台`, tip: (q.private_pools || []).join("\n")},
-    {k: "公用池", v: `${q.public} / ${q.public_max ?? "—"} 台${pubFull && q.public <= q.public_max ? " · 已满" : ""}`, tip: q.public_max == null ? "没写上限" : q.public > q.public_max ? "超过全组上限，可能被强制关机" : pubFull ? "到全组上限了，再开会被警告" : `全组还能开 ${q.public_max - q.public} 台`, bad: q.public_max != null && q.public > q.public_max},
+    {k: "专用池", v: `${privQ.n} / ${privQ.max ?? "—"} 卡${privSrv != null && privSrv !== privQ.n ? `（${privSrv} 台）` : ""}${privQ.full && privQ.n <= privQ.max ? " · 已满" : ""}`,
+      tip: `${privSrv ?? privQ.n} 台${(q.private_pools || []).length ? "\n" + q.private_pools.join("\n") : ""}`},
+    {k: "公用池", v: `${pubQ.n} / ${pubQ.max ?? "—"} 卡${pubSrv != null && pubSrv !== pubQ.n ? `（${pubSrv} 台）` : ""}${pubFull && pubQ.n <= pubQ.max ? " · 已满" : ""}`,
+      tip: pubQ.max == null ? `${pubSrv ?? pubQ.n} 台 · 没写上限` : pubQ.n > pubQ.max ? `${pubSrv ?? pubQ.n} 台 · 超过全组上限，可能被强制关机` : pubFull ? `${pubSrv ?? pubQ.n} 台 · 到全组上限了，再开会被警告` : `${pubSrv ?? pubQ.n} 台 · 全组还能开 ${pubQ.left} 卡`,
+      bad: pubQ.max != null && pubQ.n > pubQ.max},
     {k: "在跑实验", v: `${cnt("job")} / ${all.length} 台`, tip: other || "其余没有异常"},
     {k: "可共享 · 闲置", v: `${sh.length} · ${free.length} 台`, tip: `可共享：${sh.map(x => x.holder).join("、") || "—"}\n闲置：${free.map(x => x.holder).join("、") || "—"}\n\n可共享：除保活外显存 < ${100 * F.share.vram}%、利用率 < ${F.share.util}%、CPU < ${100 * F.share.cpu}% 配额、内存 < ${100 * F.share.mem}% 上限\n闲置：最近连着 ${FREE_H} 小时以上只有保活或空闲`},
     D.disk?.df ? {k: "共享盘剩", v: `${GB(D.disk.df.free)} GiB${D.disk.eta != null ? ` · 约 ${D.disk.eta} 天满` : ""}`,
@@ -1440,8 +1479,10 @@ function workerSec(x) {
 // 在一个池开新的：向导与进度放在这个抽屉里
 function newDrawer(pool) {
   const o = fops(), op = o.op, P = fPanel(), info = o.pools?.[pool] || {};
+  const priv = (D.fleet?.quota?.private_pools || []).includes(pool) || !!info.private;
+  const open = poolOpenState(pool, priv);
   const h = P.h && !P.sid && P.pool === pool ? P.h : op?.steps && op.kind === "open" && op.pool === pool && !(op.ids || []).length ? opProgress(op) : "";
   return dHead(`<span class="fav">+</span>`, "开新的", esc(pool)) + `<div class="db">${h ? `<div class="card" id="fpanel">${h}</div>${fErr()}`
-    : `<div class="card"><div class="rn-note">在这个池开一台：选人、规格与 GPU 卡数，端口自动挑；提交前连平台再核一次。</div>
-      <div class="rn">${canOps() ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-pool="${esc(pool)}" ${info.ref && !op?.active ? "" : "disabled"}>选人</button>` : opsNote()}</div>${fErr()}</div>`}</div>`;
+    : `<div class="card"><div class="rn-note">${open.blocked ? esc(open.reason) : "在这个池开一台：选人、规格与 GPU 卡数，端口自动挑；提交前连平台再核一次。"}</div>
+      <div class="rn">${canOps() ? `<button class="btn pri" data-fop="wiz" data-kind="open" data-pool="${esc(pool)}" ${open.canOpen && !op?.active ? "" : "disabled"} ${open.reason ? tip(open.reason) : ""}>选人</button>` : opsNote()}</div>${fErr()}</div>`}</div>`;
 }

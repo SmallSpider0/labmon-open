@@ -172,7 +172,13 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         started = F.effective_started(st, host=lease_host, boot_rec=boots.get(s["id"]),
                                       started=smp.get("started") if live else None)
         lease = F.lease_end(None, cfg, started=started)
+        g_cnt = FB.server_gpus(sample=None if (st.get("down") and not live) else (smp or None),
+                               boot_rec=boots.get(s["id"]),
+                               host=snap_e if live else None,
+                               fallback_sample=st.get("sample"),
+                               fallback_host=snap_e)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
+                        "gpus": g_cnt,
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
                         "down": None if live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if live else st.get("since"),
                         "started": started,
@@ -195,18 +201,22 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     for x in FB.mine(cfg, hosts or []):                  # 自用主机：使用记录与组内服务器同一套（fleet.record_mine 记的）
         rows = _rows(x["id"], accs.get(x["id"]), since=since30)
         strip, idle_h = _strip(rows, h0)
-        mine.append({**x, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
+        snap_e = snap.get(x["id"])
+        fresh = F.worker_fresh(snap_e) if snap_e else False
+        mg_cnt = FB.server_gpus(sample=None if x.get("down") else x.get("sample"),
+                                boot_rec=boots.get(x["id"]),
+                                host=snap_e if fresh else None,
+                                fallback_host=snap_e)
+        mine.append({**x, "gpus": mg_cnt, "strip": strip, "h0": h0, "idle_h": idle_h, "s7": _stats(rows, t - 7 * 86400), "s30": _stats(rows, t - 30 * 86400),
                      "guard": F.guard_state(x, {}, cfg, t)})
-    allx = servers + mine
-    priv = sum(1 for x in allx if x.get("pool") in cfg["private_pools"])
-    pub = len(allx) - priv
+    q_all = FB.quota_usage(cfg, hosts=hosts, sts=sts, boots=boots, servers=servers, mine_rows=mine)
+    quota = {k: v for k, v in q_all.items() if k != "by_id"}
     unknown = [{"id": x["id"], "holder": x["holder"], **w} for x in servers for w in (x["sample"] or {}).get("work", []) if w["kind"] == "unknown"]
     holders = sorted(({"holder": k, "servers": sorted({x["id"] for x in servers + mine if x["holder"] == k} | set(v)),
                        **_stats([p for ps in v.values() for p in ps], t - 30 * 86400), **_lending(v)}
                       for k, v in _by_person(t - 30 * 86400).items()), key=lambda x: x["holder"])
     return {"ops": FO.view(cfg, hosts=hosts, t=t), "servers": servers, "mine": mine, "holders": holders, "unknown": unknown,
-            "quota": {"private": priv, "private_max": cfg["private_max"], "public": pub, "public_max": cfg["public_max"],
-                      "private_pools": cfg["private_pools"]},
+            "quota": quota,
             "interval": cfg["interval"], "share": cfg["share"], "names": F.NAMES}
 
 

@@ -245,6 +245,7 @@ def _server(sid: str, holder: str, state: str | None, **kw) -> dict:
         "t": int(NOW - 300)}
     wrote = kw.pop("wrote", None)
     base = {"id": sid, "holder": holder, "job": holder, "label": holder, "ssh": "root@192.0.2.9", "port": 15100 + len(sid), "pool": "pool-public", "public": True,
+            "gpus": len(sample["gpus"]) if sample else 1,
             "last": NOW - 300, "error": None, "down": None, "fails": 0, "since": None, "started": NOW - 3 * 86400, "lease_end": NOW + 4 * 86400,
             "last_job": NOW - 100, "state": state, "sample": sample, "strip": _strip(state or "idle"), "h0": int(NOW // 3600 * 3600) - 167 * 3600, "idle_h": 0,
             "s7": _stats(0.2, 0.7), "s30": _stats(0.3, 0.6), "guard": {"on": False, "status": "off", "since": None}, "borrow": None, "using": "",
@@ -283,6 +284,7 @@ def _fleet(mine_host: dict) -> dict:
     # 自用主机（#58）：字段与组内服务器同名，sample 与探针的 analyze 同形（fleet.from_worker 由 worker 状态换出：按任务归组、不带 pid、没有保活进程树单独的量）
     info = mine_host["status"]["info"]
     mine = [{"id": "srv-a", "holder": "ME", "job": "ME", "label": mine_host["label"], "pool": "pool-private", "ssh": "root@192.0.2.1", "port": 15155, "mine": True, "public": False,
+             "gpus": len(info["gpus"]),
              "state": "job", "lease_end": mine_host["lease_end"], "work": [{"kind": "job", "label": "alpha_train_s1", "mb": None}, {"kind": "unknown", "label": "jupyter", "mb": 150.0}],
              "last": mine_host["status"]["t"], "error": None, "down": None, "since": None, "started": info["started"], "guard": {"on": False, "status": "worker"},
              "sample": {"state": "job", "util": 49.0, "util_real": 49.0, "vram": 21900.0, "vram_total": 92136.0, "vram_real": 20650.0, "vram_ka": 700.0,
@@ -323,15 +325,17 @@ def _fleet(mine_host: dict) -> dict:
                     "defaults": {"image": "registry.local/lab/ubuntu:base", "run_cmd": "/etc/init.d/ssh restart && sleep infinity", "saved": True},
                     "pools": {"pool-private": {"private": True, "ref": "srv-a", "spec": "s1", "hosts": [],
                                                "specs": [{"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+                                               "avail_gpus": 2, "exhausted": False,
                                                "nodes": ["root@192.0.2.1"]},
                               "pool-public": {"private": False, "ref": "srv-b", "spec": "s2a", "hosts": [],
                                               "specs": [{"specificationId": "s2a", "specificationName": "nodeA-1GPU", "quantityAvailable": 2, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0},
                                                         {"specificationId": "s2b", "specificationName": "nodeB-1GPU", "quantityAvailable": 0, "specificationAmount": 4, "isSchedule": 0, "queueNum": 0}],
+                                              "avail_gpus": 2, "exhausted": False,
                                               "nodes": ["root@192.0.2.9", "root@192.0.2.10"]}},
                     "pools_t": NOW - 86400, "volumes": [{"path": "/nfs/lab", "name": "lab"}], "port_range": [15151, 15199]},
             "servers": servers, "mine": mine, "holders": holders,
             "unknown": [{"id": "srv-d", "holder": "PERSON3", "kind": "unknown", "label": "宿主机 PID 777（容器里找不到）", "mb": 5000, "cwd": None, "chain": [], "names": []}],
-            "quota": {"private": 2, "private_max": 4, "public": 3, "public_max": 2, "private_pools": ["pool-private"]},
+            "quota": {"private": 3, "private_servers": 2, "private_max": 4, "public": 4, "public_servers": 4, "public_max": 2, "private_pools": ["pool-private"]},
             "interval": 600, "share": {"vram": 0.3, "util": 30, "cpu": 0.3, "mem": 0.3},
             "names": {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}}
 

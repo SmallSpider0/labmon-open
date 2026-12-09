@@ -9,8 +9,8 @@
     interval = 600                  # 每台多久探一次（秒）。看板每分钟最多连一台，轮流来
     lease_days = 7                  # 平台作业每期天数：从容器启动时间算到期，到期前 24、6 小时提醒（相近到期的合成一条）
     private_pools = ["pool-private"]   # 组里专用的资源池
-    private_max = 4                 # 专用池一共几台
-    public_max = 2                  # 公用池全组最多开几台（多开会被警告甚至强制关机）
+    private_max = 4                 # 专用池上限（按 GPU 卡数核算，单卡机等同台数）
+    public_max = 2                  # 公用池全组最多占几张 GPU 卡（多开会被警告甚至强制关机）
     keepalive = ["keep_alive"]      # GPU 进程自己的命令行含这些字样就算保活（只看它自己，不看父进程：有人用 keepalive_guard.sh 包着真实验）
     keepalive_cmd = "KA_CALLER=labmon-fleet bash /root/data1/alice/keepalive-demo/bin/ka.sh"   # 开、停保活的命令（后接 start / stop / running）
     guard_idle_min = 60             # 保活守护：GPU 连着空闲（没有实验也没有保活）这么久就开保活，免得服务器被平台收回

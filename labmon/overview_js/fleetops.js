@@ -665,7 +665,8 @@ function givePicker(n) {
   const b = (attrs, av, t, sub, dot) => `<button class="pchip" data-fop="wiz" data-name="${esc(n)}" ${attrs} ${dis}><span class="fav sm">${av}${dot ? `<span class="cdot" style="background:${dot}"></span>` : ""}</span><span class="pc-t"><b>${t}</b><span>${sub}</span></span></button>`;
   const rows = fPools().map(([p, priv]) => {
     const bs = poolMembers(p).map(x => x.holder === n || x.state === "down" ? "" : b(`data-kind="swap" data-id="${esc(x.id)}"`, esc(pabbr(x.holder)), esc(x.holder), `${esc(x.mine ? "自用 " + x.id : x.port)} · ${x.state ? FSN[x.state] : "还没探到"}`, fDot(x)));
-    if (p && fops().pools?.[p]?.ref && !poolQuota(priv).full) bs.push(b(`data-kind="open" data-pool="${esc(p)}"`, "+", "开新的", "端口自动挑"));
+    const open = poolOpenState(p, priv);
+    if (open.canOpen) bs.push(b(`data-kind="open" data-pool="${esc(p)}"`, "+", "开新的", open.canCards == null ? "端口自动挑" : `还能开 ${open.canCards} 卡 · 端口自动挑`));
     return bs.join("") ? `<div class="pg-row"><span class="k" ${tip(p || "没写资源池")}>${priv ? "专用池" : "公用池"}</span><div class="pchips">${bs.join("")}</div></div>` : "";
   }).join("");
   return `<div class="wz-q">把哪一台分配给 ${esc(n)}？<span class="sm mut">点一台打开它的向导，${esc(n)} 已经选好；在跑实验的在向导里还要再确认</span></div>
