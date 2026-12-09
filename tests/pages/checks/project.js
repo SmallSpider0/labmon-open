@@ -1384,9 +1384,102 @@ module.exports = function register(ctx) {
     run(A, `D.jobs.find(j => j.id === "sh_3").host = "srv-b"; D.jobs = D.jobs.filter(j => j.id !== "sh_v"); indexJobs(D); drawTimeline()`);
     ok(!run(A, "__rows").includes("host:pool"), "无未认领任务时按主机视图不显示空伪主机行：" + JSON.stringify(run(A, "__rows")));
 
-    // 2d. 多个池外主机认领时，按车道表头紧凑显示 +2外部
-    run(A, `D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
+    // 2d. 多个现役池外主机认领时，按车道表头紧凑显示 +2外部
+    run(A, `D.hosts.push({id: "srv-ext2", label: "srv-ext2", ok: true, gpus: [], caps: {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: null}}); D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
     has(el(A, "tlbox").innerHTML, "算力池 +2外部", "多台池外主机认领时表头紧凑显示 +N外部");
+  });
+  t("project", "#906 共享池表头与弹窗区分现役池外机与已归还/已下线历史主机，不误计入 +N外部", () => {
+    const d = J("project_shared.json"), sl = "ps/jobs/s.txt";
+    const mkCaps = (pool, extras = {}) => ({
+      source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared",
+      claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none",
+      tenancy: "public", keepalive: "none", pool, ...extras,
+    });
+    // 构造重建池场景：1 台当前池内新机 + 3 台已归还/不在 D.hosts 历史完成机（含仅失败尝试）+ 1 台现役池外借用机 + 1 台曾借用已还机 + 1 台已关闭临时机
+    const poolHost = d.hosts.find(h => h.id === "pool");
+    d.hosts = [
+      poolHost,
+      {id: "srv-new", label: "srv-new（4 卡新机）", ok: true, gpus: [], pool_id: "shared", pool_label: "共有算力池", caps: mkCaps("shared")},
+      // 模拟 collect._hosts 对已归还主机产出的 rhd（pool_map={}，不含 pool_id 与 caps.pool）
+      {id: "srv-old-ret", label: "srv-old-ret", ok: false, returned: NOW - 2 * H, error: "已归还", caps: mkCaps(null)},
+      // 现役池外借用机
+      {id: "srv-ext", label: "srv-ext（池外借用）", ok: true, gpus: [], borrow: {holder: "组员乙", until: NOW + 2 * H}, caps: mkCaps(null, {lifetime: "borrowed", deadline: true, tenancy: "borrowed"})},
+      // 曾借用已归还机
+      {id: "srv-old-borrow", label: "srv-old-borrow（借 组员丙）", ok: false, returned: NOW - H, borrow: {holder: "组员丙", returned: NOW - H}, error: "已归还", caps: mkCaps(null, {lifetime: "borrowed", tenancy: "borrowed"})},
+      // 已关闭临时机
+      {id: "eph-closed", label: "临时 L4", ok: false, worker_up: false, ephemeral: true, spec: "L4", caps: mkCaps(null, {source: "ephemeral", link: "agent", runner: "ephemeral", home: ["local", ""], disk_scan: "local", lifetime: "ephemeral"})},
+    ];
+    d.jobs = [
+      {id: "n_run", lane: sl, group: "g1", status: "running", start_ts: NOW - H, eta_ts: NOW + H, est_min: 120, dur_min: 120, host: "srv-new"},
+      {id: "n_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 3 * H, end_ts: NOW - 2 * H, est_min: 60, actual_min: 60, host: "srv-new"},
+      {id: "r_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 6 * H, end_ts: NOW - 5 * H, est_min: 60, actual_min: 60, host: "srv-old-ret"},
+      {id: "r_d2", lane: sl, group: "g1", status: "done", start_ts: NOW - 5 * H, end_ts: NOW - 4 * H, est_min: 60, actual_min: 60, host: "srv-old-ret"},
+      {id: "r_d3", lane: sl, group: "g1", status: "done", start_ts: NOW - 4 * H, end_ts: NOW - 3 * H, est_min: 60, actual_min: 60, host: "srv-old-ret"},
+      {id: "g1_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 7 * H, end_ts: NOW - 6 * H, est_min: 60, actual_min: 60, host: "srv-old-gone1"},
+      {id: "g1_d2", lane: sl, group: "g1", status: "done", start_ts: NOW - 6 * H, end_ts: NOW - 5 * H, est_min: 60, actual_min: 60, host: "srv-old-gone1"},
+      {id: "ext_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 2 * H, end_ts: NOW - H, est_min: 60, actual_min: 60, host: "srv-ext"},
+      {id: "ob_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 4 * H, end_ts: NOW - 3 * H, est_min: 60, actual_min: 60, host: "srv-old-borrow"},
+      {id: "ep_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 5 * H, end_ts: NOW - 4 * H, est_min: 60, actual_min: 60, host: "eph-closed"},
+      // 不在 D.hosts 且含特殊字符的历史主机，验证 esc() 防 XSS
+      {id: "xss_d1", lane: sl, group: "g1", status: "done", start_ts: NOW - 5 * H, end_ts: NOW - 4.5 * H, est_min: 30, actual_min: 30, host: "old<img onerror=1>"},
+    ];
+    d.attempts = [
+      {name: "gone_fail", lane: sl, t0: NOW - 3.5 * H, t1: NOW - 3.4 * H, host: "srv-old-gone2"},
+    ];
+    const A = pjCtx(d, EVN);
+    run(A, `TL.v = {a: ${-8 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tl1 = el(A, "tlbox").innerHTML, tip1 = tips(tl1);
+    clean(tl1, "#906 共享池重建时间线");
+    ok(!tl1.includes("<img onerror=1>"), "含特殊字符的历史主机名不能未经转义进入 SVG");
+    // 1. 表头仅计现役池外借用机，绝不把已归还/不在 D.hosts 的历史机计入 +N外部
+    has(tl1, "算力池 +借 组员乙", "表头仅显示现役借用机短名");
+    ok(!/\+\d+外部/.test(tl1), "已归还与历史主机不应计入 +N外部：" + tl1.slice(0, 600));
+    // 2. 弹窗精准区分五类标签且不误标（池外）
+    has(tip1, "srv-new：在跑 1 · 完成 1", "当前池成员无外部或历史标签");
+    has(tip1, "借 组员乙（池外借用）：完成 1", "现役借用机标池外借用");
+    has(tip1, "借 组员丙（曾借用·已还）：完成 1", "曾借用已还机标曾借用·已还");
+    has(tip1, "srv-old-ret（已归还）：完成 3", "已归还旧池成员标已归还");
+    has(tip1, "srv-old-gone1（历史主机）：完成 2", "不在 D.hosts 的旧池成员标历史主机");
+    has(tip1, "srv-old-gone2（历史主机）：仅失败尝试", "仅失败尝试的历史主机标历史主机");
+    has(tip1, "临时 eph-closed（历史主机）：完成 1", "已关闭临时机标历史主机");
+    has(tip1, "old&lt;img onerror=1&gt;（历史主机）：完成 1", "含特殊字符的历史主机名在 data-tip 中经 esc() 转义");
+    for (const s of ["srv-old-ret（池外", "srv-old-gone1（池外", "srv-old-gone2（池外", "借 组员丙（池外", "临时 eph-closed（池外"]) {
+      ok(!tip1.includes(s), "已归还/历史主机绝不能误标为池外：" + s);
+    }
+    // 3. 排序：现役认领机排在已归还/历史主机之前（即使历史机完成数更多）
+    const clOrder = run(A, "sharedClaimers(hostOf('pool')).map(x => x.hid)");
+    ok(clOrder.indexOf("srv-new") < clOrder.indexOf("srv-old-ret") && clOrder.indexOf("srv-ext") < clOrder.indexOf("srv-old-ret"),
+      "现役认领机应排在历史主机之前：" + JSON.stringify(clOrder));
+
+    // 4. 加入 1 台现役他池非借用机：表头变为 +2外部，弹窗标（池外）
+    run(A, `D.hosts.push({id: "srv-other", label: "srv-other", ok: true, gpus: [], pool_id: "pool-b", pool_label: "另一池", caps: ${JSON.stringify(mkCaps("pool-b"))}});
+      D.jobs.push({id: "oth_d1", lane: "${sl}", group: "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, est_min: 60, actual_min: 60, host: "srv-other"});
+      indexJobs(D); drawTimeline()`);
+    const tl2 = el(A, "tlbox").innerHTML, tip2 = tips(tl2);
+    has(tl2, "算力池 +2外部", "仅 2 台现役池外主机计入 +2外部");
+    has(tip2, "srv-other（池外）：完成 1", "现役他池非借用机标池外");
+
+    // 5. 异常收尾态（running > 0）：已归还机与不在 D.hosts 的在跑机不隐藏，计入表头外部数，且已归还机保留（已归还）、未知活跃机标（池外）
+    run(A, `D.jobs.push(
+        {id: "ret_run", lane: "${sl}", group: "g1", status: "running", start_ts: NOW - ${0.5 * H}, eta_ts: NOW + ${0.5 * H}, est_min: 60, dur_min: 60, host: "srv-old-ret"},
+        {id: "ghost_run", lane: "${sl}", group: "g1", status: "running", start_ts: NOW - ${0.5 * H}, eta_ts: NOW + ${0.5 * H}, est_min: 60, dur_min: 60, host: "srv-ghost-run"}
+      ); indexJobs(D); drawTimeline()`);
+    const tl3 = el(A, "tlbox").innerHTML, tip3 = tips(tl3);
+    has(tl3, "算力池 +4外部", "异常收尾态在跑的非池成员机不隐藏，计入 +4外部");
+    has(tip3, "srv-old-ret（已归还）：在跑 1 · 完成 3", "已归还机异常在跑时保留（已归还）标签");
+    has(tip3, "srv-ghost-run（池外）：在跑 1", "不在 D.hosts 的异常在跑机标（池外）");
+
+    // 6. 同盘域（domain）场景：无池外概念，已归还/不在 D.hosts 历史机仍正常标（已归还）/（历史主机）且不计 +N外部
+    const domD = JSON.parse(JSON.stringify(d));
+    domD.hosts[0] = {id: "domain", label: "同盘共享", pool: true, ok: true};
+    domD.lanes = [{...domD.lanes.find(l => l.id === sl), host: "domain", shared: "domain"}];
+    const B = pjCtx(domD, EVN);
+    run(B, `TL.v = {a: ${-8 * H}, b: ${2 * H}}; drawTimeline()`);
+    const tlDom = el(B, "tlbox").innerHTML, tipDom = tips(tlDom);
+    ok(!/\+/.test(run(B, "poolHeadText(hostOf('domain'))")), "同盘域表头不加 +外部：" + run(B, "poolHeadText(hostOf('domain'))"));
+    has(tipDom, "srv-old-ret（已归还）：完成 3", "同盘域弹窗区分已归还机");
+    has(tipDom, "srv-old-gone1（历史主机）：完成 2", "同盘域弹窗区分不在 D.hosts 的历史机");
+    ok(!tipDom.includes("（池外"), "同盘域弹窗不出现池外标签");
   });
   t("project", "#760 项目页时间线按车道/按主机 5 项细节：满载绿灯、按主机折起已跑完、尾注保护与待认领副标签、按车道分摊台数", () => {
     // 1. laneFit 保护尾注不被截断：只截正文、完整保留 tail
