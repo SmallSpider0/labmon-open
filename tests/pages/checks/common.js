@@ -1137,8 +1137,8 @@ module.exports = function register(ctx) {
     once("finiteNum");
     once("etaReasonText");
     once("etaReasonShort");
-    for (const bad of [null, undefined, "", "   ", true, false, [1], [2], {}, NaN, Infinity]) {
-      ok(run(P, `finiteNum(${JSON.stringify(bad)})`) === null, `finiteNum 应拒绝 ${JSON.stringify(bad)}`);
+    for (const expr of ["null", "undefined", '""', '"   "', "true", "false", "[1]", "[2]", "{}", "NaN", "Infinity", "-Infinity"]) {
+      ok(run(P, `finiteNum(${expr})`) === null, `finiteNum 应拒绝 ${expr}`);
     }
     ok(run(P, `finiteNum(3.5) === 3.5 && finiteNum("42") === 42`), "finiteNum 应接受有限数字与数字字符串");
     for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {

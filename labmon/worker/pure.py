@@ -2187,21 +2187,31 @@ def clean_eta_reasons(items, limit=3):
         rec = {"k": k}
         n = x.get("n")
         if isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) and n > 0:
-            rec["n"] = int(round(n))
+            ni = int(round(n))
+            if ni >= 1:
+                rec["n"] = ni
         at = x.get("at")
         if k == "borrow_cut" and isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and at > 0:
-            rec["at"] = int(round(at))
+            ai = int(round(at))
+            if ai >= 1:
+                rec["at"] = ai
         sub = x.get("sub")
         if k == "static_cap" and sub in ETA_REASON_SUBS:
             rec["sub"] = sub
         if k in seen:
             old = seen[k]
-            if rec.get("n", 0) > old.get("n", 0):
+            rn, on = rec.get("n", 0), old.get("n", 0)
+            if rn > on:
                 old["n"] = rec["n"]
+                if "sub" in rec:
+                    old["sub"] = rec["sub"]
+                else:
+                    old.pop("sub", None)
+            elif rn == on and "sub" in rec:
+                if "sub" not in old or rec["sub"] < old["sub"]:
+                    old["sub"] = rec["sub"]
             if "at" in rec and ("at" not in old or rec["at"] < old["at"]):
                 old["at"] = rec["at"]
-            if "sub" in rec and "sub" not in old:
-                old["sub"] = rec["sub"]
         else:
             seen[k] = rec
             out.append(rec)

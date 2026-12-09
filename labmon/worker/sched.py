@@ -2141,12 +2141,13 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
         return None
     d_min = fallback_run_dur(hist, j.get("project"), host=host, model=model, pol=pol)
     t0 = j.get("t0")
-    if not isinstance(t0, (int, float)) or isinstance(t0, bool):
+    if not isinstance(t0, (int, float)) or isinstance(t0, bool) or not math.isfinite(t0):
         return now + d_min * 60.0
-    end = float(t0) + float(sus or 0.0) + d_min * 60.0
+    sus_v = float(sus) if (isinstance(sus, (int, float)) and not isinstance(sus, bool) and math.isfinite(sus)) else 0.0
+    end = float(t0) + sus_v + d_min * 60.0
     if end > now:
         return end
-    return now + _C.overrun_left(max(0.0, now - float(t0) - float(sus or 0.0)))
+    return now + _C.overrun_left(max(0.0, now - float(t0) - sus_v))
 
 
 def duration(hist, r, model=None, k=1, run=None, deps=None):
@@ -2180,7 +2181,7 @@ def duration(hist, r, model=None, k=1, run=None, deps=None):
         m = statistics.median(run_same)
         return with_cut({"min": m, "src": "同类在跑的 %d 个按进度估" % len(run_same), "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
                         max(run_same), "同类在跑的 %d 个里最长的" % len(run_same))
-    is_gpu = r.get("ngpu", 1) != 0
+    is_gpu = job_ngpu(r) > 0
     if model and is_gpu:
         if deps is not None:
             deps.add(("sr",))
@@ -2822,9 +2823,10 @@ class SchedMixin:
                 if not isinstance(j, dict) or not j.get("name") or _C.is_hold(j["name"]):
                     continue
                 pv = j.get("prog_min")
-                if isinstance(pv, (int, float)) and not isinstance(pv, bool) and pv > 0:
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv) and pv > 0:
                     m = round(float(pv))
-                    out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
+                    if m >= 1:
+                        out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
         return out
 
     def dur_k(self, r, deps=None):
