@@ -827,8 +827,7 @@ class BorrowTest(Base):
         FO.logout()
         with self.assertRaises(PF.PlatformError) as cm:
             FO.start("off", F.conf(), ids=[SID])
-        self.assertIn("platform", str(cm.exception))
-        self.assertNotIn("借用", str(cm.exception))
+        self.assertTrue("platform" in str(cm.exception) and "借用" not in str(cm.exception))
 
     def test_finish_gone_unreachable_falls_back_to_peer_and_no_peer(self):
         """#171 评论 #1：finish(gone=True) 连不上目标机（255）时不抛错卡住，回退经共用 worker_home 的在用主机删 overrides.json；

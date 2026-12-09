@@ -245,11 +245,7 @@ class TestAutoConfigEndpoint(unittest.TestCase):
         # 内网管理员正常提交 -> 200，返回最新 config 与完整摘要
         code, res = self.post(self.lan, payload, tok=admin_tok)
         self.assertEqual(code, 200, res)
-        self.assertEqual(res["config"], {
-            **payload,
-            "auto_relogin": True, "auto_relogin_lead_h": 12, "auto_relogin_cool_min": 30,
-            "pool_auto_renew": True, "auto_renew_drain_h": 2, "grace_stop_min": 40,
-        })
+        self.assertEqual(res["config"], {**payload, "auto_relogin": True, "auto_relogin_lead_h": 12, "auto_relogin_cool_min": 30, "pool_auto_renew": True, "auto_renew_drain_h": 2, "grace_stop_min": 40})
         self.assertEqual(res["auto_renew"]["enabled"], True)
         self.assertEqual(res["auto_renew"]["window_h"], 16)
         self.assertEqual(res["auto_renew"]["force_warn_min"], 80)

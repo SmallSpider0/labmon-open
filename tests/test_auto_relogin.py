@@ -16,10 +16,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import NO_HOSTS, board, make_token, post_req  # noqa: E402
+from sizes import MediumTest  # noqa: E402
 from test_fleetops import FleetPlat, PRIV, cfg as plat_fleet_cfg  # noqa: E402
 
 os.environ["LABMON_LAN"] = "on"
-os.environ["LABMON_HOSTS"] = NO_HOSTS
 os.environ["LABMON_NO_NOTIFY"] = "1"
 os.environ["LABMON_NO_KEYCHAIN"] = "1"
 
@@ -51,7 +51,7 @@ def _jwt_with_exp(exp: float) -> str:
     return f"{hdr}.{pay}.sig"
 
 
-class AutoReloginTest(unittest.TestCase):
+class AutoReloginTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()
@@ -375,21 +375,126 @@ class AutoReloginTest(unittest.TestCase):
 
     def test_natural_ttl_expiry_not_counted_as_kick(self):
         now = 1_800_000_000.0
-        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=30)
+        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=60)
         P.set_secret("platform", "u", "pw")
         # 1. 先经历 1 次真实异地被踢恢复，kick_ts 已有 1 条记录
         FO.logout("真实异地被踢", mark_expired=True, lost_why="令牌失效", lost_kind="kicked", t=now)
         self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 10), {"action": "ok", "reason": "expired"})
-        # 2. 10 分钟后（仍在 30 分钟冷却期内）会话令牌自然到期（until - now <= 600）
-        FO.SESS["cli"].token = _jwt_with_exp(now + 700)
-        self.assertEqual(FO.probe_session(cfg, t=now + 600)["action"], "expired")
+        # 2. 35 分钟后（> 30m 最小登录间隔，但仍在 60m 异地互踢冷却期内）自然到期：走平滑换新，不进互踢冷却、不增 kick_ts
+        FO.SESS["cli"].token = _jwt_with_exp(now + 2400)
+        self.assertEqual(FO.probe_session(cfg, t=now + 2000)["action"], "expired")
         mark = len(self.plat.calls)
-        res = FO.auto_relogin_tick(cfg, t=now + 605)
+        res = FO.auto_relogin_tick(cfg, t=now + 2005)
         self.assertEqual(res, {"action": "ok", "reason": "expiring"})
         self.assertEqual(self._login_calls(mark), ["/user/captchaImage", "/user/login"])
-        sess = FO.session(now + 605, cfg)
+        sess = FO.session(now + 2005, cfg)
         self.assertEqual((sess["state"], sess["relogin_state"]), ("ok", "ok"))
         self.assertEqual(len((FO._probe_state().get("relogin") or {}).get("kick_ts") or []), 1)
+
+    def test_relogin_and_start_op_atomic_mutex_and_stale_auth_guard(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        old_cli = self._seed_session(now, ttl_s=6 * 3600)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_factory(url):
+            c = P.Client(url)
+            orig = c.login
+            def _slow_login(u, p, code):
+                entered.set()
+                release.wait(timeout=5)
+                orig(u, p, code)
+            c.login = _slow_login
+            return c
+
+        out = {}
+        t_rl = threading.Thread(target=lambda: out.update(FO.auto_relogin_tick(cfg, t=now + 60, client_factory=slow_factory)))
+        t_rl.start()
+        self.assertTrue(entered.wait(timeout=5))
+        # 后台续登进行中：start() 绝不拿旧会话启动操作，probe_session/refresh_pools 同样原子让路
+        with self.assertRaises(P.PlatformError) as cm:
+            FO.start("sync", cfg)
+        self.assertIn("正在自动续登平台", str(cm.exception))
+        self.assertEqual(FO.probe_session(cfg, t=now + 65), {"action": "skip", "reason": "busy"})
+        self.assertTrue(FO.refresh_pools(cfg, t=now + 65, human=lambda: None)["cached"])
+        release.set()
+        t_rl.join(timeout=5)
+        self.assertEqual(out, {"action": "ok", "reason": "expiring"})
+        new_cli = FO.SESS["cli"]
+        self.assertIsNot(new_cli, old_cli)
+        # 旧会话令牌报 AuthError 清理：按对象+令牌比对，绝不误清已换上的新会话
+        self.assertFalse(FO.logout("旧操作失效", mark_expired=True, expect_cli=old_cli))
+        self.assertIs(FO.SESS["cli"], new_cli)
+        # 反向互斥：操作已占位时 _auto_login(trigger="auto") 二次检查直接让路且不熔断
+        with mock.patch.object(FO, "op", return_value={"active": True}):
+            with self.assertRaises(P.PlatformError) as cm2:
+                FO._auto_login(cfg, reason="expiring", trigger="auto", t=now + 3600)
+        self.assertIn("跳过续登", str(cm2.exception))
+        self.assertFalse(FO.session(now + 3600, cfg)["tripped"])
+
+    def test_short_lived_15min_jwt_blocked_by_min_gap_and_trips(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True, auto_renew=True)
+        P.set_secret("platform", "u", "pw")
+        issued_at = [now]
+
+        def short15_factory(url):
+            c = P.Client(url)
+            orig = c.login
+            def _login(u, p, code):
+                orig(u, p, code)
+                tok = _jwt_with_exp(issued_at[0] + 15 * 60)
+                self.plat.tokens.add(tok)
+                c.token = tok
+            c.login = _login
+            return c
+
+        # t0 首登拿到 15 分钟 JWT；5 分钟后剩 600s，probe_session 判自然到期
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now, client_factory=short15_factory), {"action": "ok", "reason": "init"})
+        self.assertEqual(FO.probe_session(cfg, t=now + 300)["action"], "expired")
+        mark = len(self.plat.calls)
+        # 距上次登录不足 1800s 即自然到期：立即熔断 short_token，严禁绕过最小间隔连登
+        r2 = FO.auto_relogin_tick(cfg, t=now + 305, client_factory=short15_factory)
+        self.assertEqual((r2["action"], r2["kind"]), ("tripped", "short_token"))
+        for dt in (600, 1200, 3600):
+            issued_at[0] = now + dt
+            self.assertEqual(FO.auto_relogin_tick(cfg, t=now + dt, client_factory=short15_factory), {"action": "skip", "reason": "tripped"})
+        self.assertEqual(self._login_calls(mark), [])
+        msgs = FO.session_notices(cfg, hosts=[], t=now + 310)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("已熔断", msgs[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 900), [])
+
+    def test_start_on_demand_login_waits_for_start_release_no_self_lock(self):
+        now = 1_800_000_000.0
+        cfg = self._cfg(auto_relogin=True)
+        P.set_secret("platform", "u", "pw")
+        main_th = threading.current_thread()
+        worker_entered = threading.Event()
+        orig_auto_login = FO._auto_login
+        orig_edit_state = F.edit_state
+
+        def _spy_auto_login(*a, **kw):
+            worker_entered.set()
+            return orig_auto_login(*a, **kw)
+
+        def _slow_edit_state(name, fn, *a, **kw):
+            res = orig_edit_state(name, fn, *a, **kw)
+            if name == "op.json" and threading.current_thread() is main_th and not worker_entered.is_set():
+                worker_entered.wait(timeout=5)
+            return res
+
+        with mock.patch.object(FO._Run, "human", lambda self: None), \
+             mock.patch.object(FO, "_auto_login", side_effect=_spy_auto_login), \
+             mock.patch.object(F, "edit_state", side_effect=_slow_edit_state):
+            FO.start("sync", cfg)
+            for th in threading.enumerate():
+                if th.name == "fleet-sync":
+                    th.join(timeout=5)
+        self.assertTrue(worker_entered.is_set())
+        self.assertIsNone(FO.op()["error"], FO.op())
+        self.assertTrue(FO.session(now + 60, cfg)["logged_in"])
 
 
 if __name__ == "__main__":

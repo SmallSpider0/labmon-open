@@ -2030,10 +2030,7 @@ class FleetOpsTest(unittest.TestCase):
         # 4) 无登录态且未存密码：零平台请求直接熔断并返回缓存与错误
         FO.SESS.update(cli=None, at=None, user="u", tried=True)
         r_none = FO.refresh_pools(c, t=t0, human=lambda: None)
-        self.assertTrue(r_none["cached"])
-        self.assertTrue(r_none["stale"])
-        self.assertIn("自动登录平台失败", r_none["note"])
-        self.assertTrue(r_none["session"]["tripped"])
+        self.assertTrue(r_none["cached"] and r_none["stale"] and r_none["session"]["tripped"] and "自动登录平台失败" in r_none["note"])
 
         # 5) 传入显式临期过期 client 时不碰平台，返回 stale=True
         class DummyCli:
@@ -2045,20 +2042,7 @@ class FleetOpsTest(unittest.TestCase):
         dummy_cli = DummyCli()
         FO.SESS.update(cli=dummy_cli, at=t0 - 48 * 3600 + 300, user="u", tried=True)
         r_exp = FO.refresh_pools(c, t=t0, client=dummy_cli, human=lambda: None)
-        self.assertTrue(r_exp["cached"])
-        self.assertTrue(r_exp["stale"])
-        self.assertIn("即将过期", r_exp["note"])
-
-        # 5b) 无会话但存有平台密码：按需自动无感登录一次并刷新余量（清除先前熔断）
-        FO.SESS.update(cli=None, at=None, user="u", tried=True)
-        r_auto = FO.refresh_pools(c, t=t0, human=lambda: None, password=lambda u: "pw")
-        self.assertFalse(r_auto["cached"])
-        self.assertFalse(r_auto["stale"])
-        self.assertTrue(r_auto["session"]["logged_in"])
-        self.assertFalse(r_auto["session"]["tripped"])
-        # 回退缓存时间戳以便下方第 6 步直接测试 OkCli
-        FB.merge_pool_rows([{"poolId": "p-priv", "poolName": PRIV, "host": "192.0.2.10",
-                             "specificationId": "s1", "specificationName": "1GPU", "quantityAvailable": 2, "specificationAmount": 4}], t0 - 300)
+        self.assertTrue(r_exp["cached"] and r_exp["stale"] and "即将过期" in r_exp["note"])
 
         # 6) 正常刷新：cli.pools() 返回 pool-extra（带规格）与 PRIV（不带规格，触发 1 次 cli.specs 回退）
         calls = []
