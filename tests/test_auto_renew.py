@@ -758,8 +758,12 @@ class AutoRenewTest(unittest.TestCase):
                 pushed.clear()
                 with mock.patch.object(FO, "notify", side_effect=fake_notify):
                     FO.start("renew", cfg, None, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
-                             ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None), ssh_fn=lambda *a, **k: (0, "ok", ""),
-                             forget_fn=lambda s: None, auto_mode="force", auto_end=round(end))
+                             ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None),
+                             probe_mine=lambda x, **k: ("idle", ""),
+                             ssh_fn=lambda *a, **k: (0, "ok", ""),
+                             forget_fn=lambda s: None,
+                             start_worker=lambda hid: (0, "ok"), ovr=lambda *a, **k: (0, ""),
+                             auto_mode="force", auto_end=round(end))
                     # 等操作线程本身退出，而不是等 op.json 的 active 变 False：r.done() 先清 active，
                     # 线程随后才发收尾的 fleet_ops 通知，只看 active 会在通知发出前就断言（#615）。
                     for th in threading.enumerate():

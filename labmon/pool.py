@@ -1432,12 +1432,15 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
                 entry["worker_home"] = src["home"]
             if src.get("ka") is not None and src.get("ka_bin") is None:
                 entry["ka_bin"] = src["ka"]
+        if entry.get("lease_days") is None:
+            entry["lease_days"] = F.DEFAULT_LEASE_DAYS
         entry.update({
             "id": sid,
             "label": CF.fleet_host_label(s),
             "ssh": str(s["ssh"]),
             "port": int(s.get("port") or CF.PORT),
             "known_hosts": str(F.state_file("known_hosts")),
+            "platform_kind": "scm",
             "worker": "auto",
             "share": "pool",
         })

@@ -374,7 +374,7 @@ def login_only(cfg: dict, code: str | None, tok: str | None = None, *, password=
 def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) -> list[str]:
     sl = {x["id"]: x for x in FB.slots(cfg)}
     names = {i: x["label"] if x.get("mine") else x["holder"] for i, x in sl.items()}     # 自用主机按主机名称叫
-    tail = {i: TAIL_MINE if x.get("mine") or F.borrowed(x) else RENEW_EACH[-1] for i, x in sl.items()}
+    tail = {i: TAIL_MINE if C.is_fleet_worker_managed(x) else RENEW_EACH[-1] for i, x in sl.items()}
     if kind == "renew":
         return ["登录", "探测并核对"] + [f"{names[i]}：{n}" for i in ids for n in RENEW_EACH[:-1] + [tail[i]]]
     if kind == "recover":
@@ -421,11 +421,7 @@ def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
     for s in hosted_srvs:
         sid = str(s["id"])
         hosted_ids.append(sid)
-        h = next((x for x in raw_hosts if str(x.get("id") or "") == sid), None)
-        if h is None:
-            pair = C._ssh_port_pair(s)
-            if pair is not None:
-                h = next((x for x in raw_hosts if not x.get("returned") and C._ssh_port_pair(x) == pair), None)
+        h = C.host_for_fleet_server(s, raw_hosts, include_returned=True)
         hid = str(h.get("id") or "") if h is not None else ""
         if sid in pooled_ids or (hid and hid in pooled_ids):
             any_in_pool = True
@@ -734,6 +730,7 @@ def _quota_context(cfg: dict) -> dict:
     hosts_by_id = {e["id"]: e for e in (snapshot() or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     sl = FB.slots(cfg)
     active_ids = {s["id"] for s in sl}
+    host_id_by_sid = {s["id"]: C.fleet_host_id(s) for s in sl}
     by_jid: dict[str, tuple[str | None, dict | None]] = {}
     by_name_pool: dict[tuple[str, str], str] = {}
     for s in sl:
@@ -750,7 +747,8 @@ def _quota_context(cfg: dict) -> dict:
             g = FB._pos_gpus(row.get("gpu"))
             if g is not None:
                 plat_gpu[str(row["id"])] = g
-    return {"boots": boots, "sts": sts, "hosts": hosts_by_id, "by_jid": by_jid, "by_name_pool": by_name_pool, "plat_gpu": plat_gpu}
+    return {"boots": boots, "sts": sts, "hosts": hosts_by_id, "host_id_by_sid": host_id_by_sid,
+            "by_jid": by_jid, "by_name_pool": by_name_pool, "plat_gpu": plat_gpu}
 
 
 def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict,
@@ -1229,11 +1227,12 @@ def _probe_mine(hid: str, *, borrowed: bool = False) -> tuple[str | None, str]:
 
 def _lw(s: dict) -> dict | None:
     """这一台本地盘开机以来的新写入（fleet.local_writes，#149）：组内服务器取最近一次探测（_probe 刚探过）与扫出的路径，
-    自用主机与借用中服务器取看板最近一次采集（与 _probe_mine 同一份快照，借用中快照无值时回退探测记录）。"""
+    自用主机、升格常驻主机与借用中服务器取看板最近一次采集（与 _probe_mine 同一份快照，非自用主机快照无值时回退探测记录）。"""
     if s.get("mine"):
         return next((e.get("lw") for e in snapshot().get("hosts") or [] if e.get("id") == s["id"]), None)
-    if F.borrowed(s):
-        return next((e.get("lw") for e in snapshot().get("hosts") or [] if e.get("id") == s["id"]), None) or F.server_lw(F._load_state().get(s["id"]) or {})
+    if C.is_fleet_worker_managed(s):
+        hid = C.fleet_host_id(s)
+        return next((e.get("lw") for e in snapshot().get("hosts") or [] if e.get("id") == hid), None) or F.server_lw(F._load_state().get(s["id"]) or {})
     return F.server_lw(F._load_state().get(s["id"]) or {})
 
 
@@ -1242,8 +1241,8 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
     自用主机上 worker 有任务在跑的那一支只有续租走到：关机、换人在 _need_ack 里先一步拒绝。
     lw：本地盘开机以来的新写入（local_writes）：labmon 之外写的到 LOCAL_ACK（risk）时同样要勾（续租、关机、换人都会清空本地盘，#149）。
     ignore_lw：仅在自用主机（s.get("mine")）温和自动续租且开启 auto_renew_ignore_mine_lw 时传 True，只跳过 lw 风险检查，
-    绝不绕过在跑任务、外部 GPU 进程或未探到状态检查，且对借用机与组内他人机完全无效（#326）。"""
-    worker_side = bool(s.get("mine") or F.borrowed(s))
+    绝不绕过在跑任务、外部 GPU 进程或未探到状态检查，且对升格常驻机、借用机与组内他人机完全无效（#326）。"""
+    worker_side = C.is_fleet_worker_managed(s)
     if st == "job":
         return f"worker 还有任务在跑（{what}）" if worker_side else f"在跑实验（{what}）"
     if st == "unknown":
@@ -1257,9 +1256,9 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
 
 def _need_ack(kind: str, s: dict, st: str | None, what: str, ack, tail: str, lw: dict | None = None, *, ignore_lw: bool = False) -> None:
     """续租、关机、换人开始前：这一台此刻能不能动。在跑实验、有未识别的 GPU 进程、没探到的、本地盘写了不少（lw 的 risk）的，要页面上勾过「已说好」（ack 里有它）。
-    自用主机上 worker 还有任务在跑：续租勾「可以中断」就行；关机、换人不行，先在主机页暂停队列（不中断任务）。"""
-    if kind != "renew" and s.get("mine") and st == "job":
-        raise P.PlatformError(f"你的 {s['id']} 上 worker 还有任务在跑（{what}）：先在主机页暂停队列；{tail}")
+    自用与升格常驻主机上 worker 还有任务在跑：续租勾「可以中断」就行；关机、换人不行，先在主机页暂停队列（不中断任务）。"""
+    if kind != "renew" and C.is_scm_slot(s) and st == "job":
+        raise P.PlatformError(f"{s['id']} 上 worker 还有任务在跑（{what}）：先在主机页暂停队列；{tail}")
     why = _risk(s, st, what, lw, kind, ignore_lw=ignore_lw)
     if why and s["id"] not in ack:
         raise P.PlatformError(f"{s['label'] if s.get('mine') else s['holder']}（{s['id']}）现在{why}，选的时候没确认；{tail}")
@@ -1380,7 +1379,7 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     old：停掉的那台（续租里就是它自己；开新的没有）；name：新作业的使用人（自用主机按主机名称叫）。"""
     again = "续租" if kind == "renew" else "开机"
     if x.get("up"):
-        if kind in ("renew", "recover") and old and old.get("mine"):
+        if kind in ("renew", "recover") and old and C.is_scm_slot(old):
             what, fix = "worker", "点「继续」（只等 ssh、拉起 worker，不碰平台）"
         elif kind in ("renew", "recover") and old and F.borrowed(old):
             what, fix = "worker", "等能连上后看板下一轮采集会自动拉起 worker（或手动 labmon worker start）"
@@ -1423,7 +1422,7 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
             if sid and boot_rec is None:
                 boot_rec = ctx["boots"].get(sid)
         state_rec = ctx["sts"].get(sid) if sid else None
-        host = ctx["hosts"].get(sid) if sid else None
+        host = ctx["hosts"].get(ctx["host_id_by_sid"].get(sid, sid)) if sid else None
         live_u = extra_g.get(j.get("id")) if j.get("id") in extra_g else extra_g.get(jid)
         detail = {"gpu": live_u} if live_u is not None else None
         g_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, state_rec=state_rec,
@@ -1531,14 +1530,17 @@ def keepalive(s: dict, cfg: dict, ssh_fn, poll: float, wait_s: float) -> str:
 
 
 def mine_up(s: dict, ssh_fn, poll: float, wait_s: float, start_worker=None, ovr=None, lease_days: int | None = None) -> str:
-    """自用主机与借用中组内服务器续租后：等 ssh 连得上（每次只连一次，连不上隔 poll 秒再试），再交给 renew.after 挡住或放行、拉起 worker。"""
+    """自用主机、升格常驻主机与借用中组内服务器续租后：等 ssh 连得上（每次只连一次，连不上隔 poll 秒再试），再交给 renew.after 挡住或放行、拉起 worker。"""
     _until(lambda: ssh_fn(s, "true", timeout=60)[0] != 255, "连上", wait_s, poll)
-    h = next((x for x in active_hosts() if x["id"] == s["id"]), {})
+    hid = C.fleet_host_id(s) or s["id"]
+    h = next((x for x in active_hosts() if x["id"] == hid), {})
     days = h.get("lease_days") if h.get("lease_days") is not None else lease_days
-    end = lease_end(parse_time((boot().get(s["id"]) or {}).get("created")), days)   # 没存开机参数的没有租期
+    bmap = boot()
+    brec = bmap.get(s["id"]) or (bmap.get(hid) if hid != s["id"] else None) or {}
+    end = lease_end(parse_time(brec.get("created")), days)   # 没存开机参数的没有租期
     label = s.get("label") or h.get("label") or (f"{s['holder']}（{s['id']}）" if s.get("holder") else s["id"])
     kw = {k: v for k, v in (("start_worker", start_worker), ("ovr", ovr)) if v}
-    return R.after(s["id"], label, end, **kw)
+    return R.after(hid, label, end, **kw)
 
 
 def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=(), password=P.password,
@@ -1561,9 +1563,10 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         plan, notes = [], []
         for sid in ids:
             s = srv[sid]
-            use_worker = bool(s.get("mine") or F.borrowed(s))
+            use_worker = C.is_fleet_worker_managed(s)
             if use_worker:
-                st, what = probe_mine(sid, borrowed=F.borrowed(s)) if probe_mine is _probe_mine else probe_mine(sid)
+                hid = C.fleet_host_id(s) or sid
+                st, what = probe_mine(hid, borrowed=F.borrowed(s)) if probe_mine is _probe_mine else probe_mine(hid)
             else:
                 st, what = probe(sid)
             _need_ack("renew", s, st, what, ack, "哪台都没动", _lw(s), ignore_lw=ignore_lw)
@@ -1582,19 +1585,21 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         r.step("；".join(notes))
         for s, j, c, stopped in plan:
             cur, sid, name = s, s["id"], s["job"]
+            hid = C.fleet_host_id(s) or sid
+            scm_slot = C.is_scm_slot(s)
             if stopped:
                 priv_p = FB.is_private(cfg, s["pool"])
                 if (cfg.get("private_max") if priv_p else cfg.get("public_max")) is not None:
                     r.human()
                     _enforce_pool_quota(cli, cfg, s["pool"], FB.gpus_of_clone(c),
                                         jobs=cli.jobs(), human=r.human, action_name=name, suffix="")
-                if s.get("mine"):
-                    R.begin(sid)                         # 停旧作业或重开前记下本地文件依赖，续租后据此决定放不放行
+                if scm_slot:
+                    R.begin(hid)                         # 停旧作业或重开前记下本地文件依赖，续租后据此决定放不放行
                 _srv(sid, stopped=True)
                 r.step("作业已被平台停掉，跳过")
             else:
-                if s.get("mine"):
-                    R.begin(sid)                         # 停旧作业前记下本地文件依赖，续租后据此决定放不放行
+                if scm_slot:
+                    R.begin(hid)                         # 停旧作业前记下本地文件依赖，续租后据此决定放不放行
                 stop_job(r, cli, sid, j, name, wait_s, poll)
                 r.step(f"{_created(j)} 创建的已停")
             r.human()
@@ -1610,9 +1615,11 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
             r.step(f"{_created(new)} 创建")
             forget_fn(s)
             from . import overview as O
-            if s.get("mine") or F.borrowed(s):
+            if C.is_fleet_worker_managed(s):
                 note = mine_up(s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, lease_days=cfg.get("lease_days"))
-                O.clear_relaunch(sid)
+                O.clear_relaunch(hid)
+                if hid != sid:
+                    O.clear_relaunch(sid)
             else:
                 note = keepalive(s, cfg, ssh_fn, ssh_poll, ssh_wait_s)
                 _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
@@ -1676,8 +1683,9 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
             _enforce_pool_quota(cli, cfg, s["pool"], FB.gpus_of_clone(c),
                                 jobs=cli.jobs(), human=r.human, action_name=s["job"], suffix="；什么都没动")
         r.step(f"{s['job']}（{s['pool']}，端口 22→{s['port']}）")
-        if s.get("mine"):
-            R.begin(sid)
+        hid = C.fleet_host_id(s) or sid
+        if C.is_scm_slot(s):
+            R.begin(hid)
         r.human()
         new = submit_job(r, cli, sid, c, s["job"], s["pool"], wait_s, poll)
         t1 = time.time() if t is None else t
@@ -1692,9 +1700,11 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         r.step(f"{_created(new)} 创建")
         forget_fn(s)
         from . import overview as O
-        if s.get("mine") or F.borrowed(s):
+        if C.is_fleet_worker_managed(s):
             note = mine_up(s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, lease_days=cfg.get("lease_days"))
-            O.clear_relaunch(sid)
+            O.clear_relaunch(hid)
+            if hid != sid:
+                O.clear_relaunch(sid)
         else:
             note = keepalive(s, cfg, ssh_fn, ssh_poll, ssh_wait_s)
             _probe(sid, suppress_up=True) if probe is _probe else probe(sid)
@@ -1736,8 +1746,8 @@ def run_ka(cfg: dict, cli, code, ids: list[str], ssh_poll: float = 30, ssh_wait_
         r.mark("run")
         for k, sid in enumerate(ids):
             s = srv[sid]
-            if s.get("mine"):
-                note = mine_up(s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr)
+            if C.is_scm_slot(s):
+                note = mine_up(s, ssh_fn, ssh_poll, ssh_wait_s, start_worker, ovr, lease_days=cfg.get("lease_days"))
             else:
                 if "主机密钥" in str((sts.get(sid) or {}).get("error")):
                     forget_fn(s)
@@ -1804,7 +1814,11 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lamb
 def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_mine) -> tuple[dict | None, list[dict], str | None]:
     """关机、换人：核对要停掉的那台。先探一次（按 _need_ack 的规则，在跑、未识别、没探到的要勾过确认），再在平台上找到它运行中的作业。
     返回 (作业, 角色, 探到的状态)。关机时连不上、平台上也没有它运行中的作业（多半已被平台停掉）：作业 None，只在看板上标关机。"""
-    st, what = (probe_mine if old.get("mine") else probe)(old["id"])
+    if C.is_fleet_worker_managed(old):
+        hid = C.fleet_host_id(old) or old["id"]
+        st, what = probe_mine(hid, borrowed=F.borrowed(old)) if probe_mine is _probe_mine else probe_mine(hid)
+    else:
+        st, what = probe(old["id"])
     _need_ack(kind, old, st, what, ack, "什么都没动", _lw(old))
     r.human()
     run = [j for j in cli.jobs(old["job"]) if j.get("taskName") == old["job"] and j.get("poolName") == old["pool"] and _running(j)]
@@ -2203,11 +2217,12 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
     """一台主机（自用 / 借用 / 组内）的 (lease_end, 是否满足第一段空闲自动续租, 占用摘要, 是否 worker 侧, 温和段阻断原因)。
     is_idle 与温和段阻断原因在同一处计算，避免两套口径漂移（#326）；租期统一复用 fleet.effective_started / fleet.lease_end（#904）。"""
     sid = s["id"]
-    worker_side = bool(s.get("mine") or F.borrowed(s))
+    worker_side = C.is_fleet_worker_managed(s)
     ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
     boot_map = boots if boots is not None else boot()
     boot_rec = boot_map.get(sid) if isinstance(boot_map, dict) else None
-    e = hosts_by_id.get(sid)
+    hid = C.fleet_host_id(s) or sid
+    e = hosts_by_id.get(hid) if worker_side else hosts_by_id.get(sid)
     fst = fleet_sts.get(sid) or {}
     if worker_side:
         live = F.worker_fresh(e)
@@ -2233,7 +2248,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
         if not live:
             return end, False, "worker 状态不可用", True, "worker 状态不可用"
         st, work = FB.worker_probe_state(e, borrowed=F.borrowed(s))
-        lw = (e or {}).get("lw") or (F.server_lw(fst) if F.borrowed(s) else None)
+        lw = (e or {}).get("lw") or (F.server_lw(fst) if not s.get("mine") else None)
         what = "、".join(w["label"] for w in work if w.get("label"))
         summary = what or F.NAMES.get(st, str(st or "状态未知"))
         if st not in ("idle", "keepalive"):
@@ -2658,8 +2673,9 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
 def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[bool, int, float | None]:
     """返回一台受管主机的 (是否在线, 连续失败次数 fails, 本次掉线首次失败时刻 since)。复用 health.link_step 写入的状态。"""
     sid = s["id"]
-    worker_side = bool(s.get("mine") or F.borrowed(s))
-    e = hosts_by_id.get(sid) if worker_side else None
+    worker_side = C.is_fleet_worker_managed(s)
+    hid = C.fleet_host_id(s) or sid
+    e = hosts_by_id.get(hid) if worker_side else None
     if e and isinstance(e.get("health"), dict):
         hl = e["health"]
         st = hl.get("state")

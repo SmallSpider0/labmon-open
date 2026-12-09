@@ -295,7 +295,7 @@ function hostCard(h, opts = {}) {
       if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
         + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
         h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : ""));
-      const arBlk = autoRenewBlockText(srvById(h.id) || h);
+      const arBlk = autoRenewBlockText(srvForHost(h) || h);
       if (arBlk) notes.push(it("clock", `<span style="color:var(--warn)">${esc(arBlk)}</span>`));
       if (info?.started) notes.push(it("clock", `${info.os === "darwin" ? "主机" : "容器"}已运行 ${dur(now - info.started)} <span class="mut">${ts(info.started)} 启动</span>`));
       const L = h.lw;

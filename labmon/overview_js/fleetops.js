@@ -301,12 +301,12 @@ const ackText = x => { const w = [FBUSY(x) && "可以中断", x.lw?.risk && "本
   return myFleetHost(x) ? `确认${w}` : `已和 ${esc(x.holder)} 说好，${w}`; };
 const workOf = x => (x.work || x.sample?.work || []).filter(v => v.kind !== "keepalive").map(v => v.label).slice(0, 2).join("、");
 // 会中断什么（FBUSY 时）：批量续租的注意、确认里要勾的风险共用；verb：续租、关机、换人
-const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x), wk = x.mine || rpBorrowed(x);
+const busyText = (x, verb) => { if (!FBUSY(x)) return ""; const w = workOf(x), wk = isWorkerSideSrv(x);
   return `${x.state === "job" ? `在跑${wk ? "任务" : "实验"}` : wk ? "有 labmon 之外的 GPU 进程" : "有未识别的 GPU 进程"}${w ? `（${w}）` : ""}，${verb}会中断它`; };
 // 平台操作（续租一台、关机、换人）确认的分层（#14）：一句结论 riskSay → 要勾才动的风险 riskNeed（同 FRISKY，后端 fleetops._risk）→ 其余折进 riskMore。
-// 结论只说会中断、清空、丢掉什么（lose：调用处另加的，如自用主机补不了的本地文件），具体的进程与路径在 riskNeed 里
+// 结论只说会中断、清空、丢掉什么（lose：调用处另加的，如自用与升格常驻主机补不了的本地文件），具体的进程与路径在 riskNeed 里
 function riskSay(x, lose = []) {
-  const wk = x.mine || rpBorrowed(x);
+  const wk = isWorkerSideSrv(x);
   const hit = [FBUSY(x) && (x.state === "job" ? `中断在跑的${wk ? "任务" : "实验"}` : wk ? "中断 labmon 之外的 GPU 进程" : "中断未识别的 GPU 进程"),
     x.lw?.risk && `清空本地盘上 labmon 之外写的 ${g1(lwOut(x.lw))} GiB`, ...lose].filter(Boolean);
   return hit.length ? `会${hit.join("，")}。` : x.state === "down" ? "现在连不上，看不到在跑什么。" : !x.state ? "还没探到在跑什么。"
@@ -317,21 +317,23 @@ const riskNeed = (x, verb, attr, on) => !FRISKY(x) ? "" : `<div class="rk-need">
   <label class="pop-ck"><input type="checkbox" ${attr} ${on ? "checked" : ""}> ${ackText(x)}</label></div>`;
 // 弹窗里折起来的细节；开合记在 POP.more（document 上的 toggle 监听记），定时重画不收回去
 const riskMore = body => body ? `<details class="rk-more" ${POP?.more ? "open" : ""}><summary>细节</summary>${body}</details>` : "";
-// 关机的确认（弹窗里，分层见 riskSay）：做什么、会不会中断；在跑别人实验的要勾「已说好」，自用主机 worker 有任务就不让关
+// 关机/换人/换节点前受管常驻 SCM 主机（自用与升格常驻）有 worker 任务在跑时拦截（与后端 fleetops._need_ack 的 C.is_scm_slot 对齐，#907）
+const busyManagedScm = x => isManagedScmSrv(x) && x.state === "job";
+// 关机的确认（弹窗里，分层见 riskSay）：做什么、会不会中断；在跑别人实验的要勾「已说好」，自用与升格常驻主机 worker 有任务就不让关
 function offAsk(x) {
-  const down = x.state === "down", busy = x.mine && x.state === "job";
+  const down = x.state === "down", busy = busyManagedScm(x), hid = hostForSrv(x)?.id || x.id;
   const dem = !x.mine ? fleetDemoteState(x.id) : null;
   const hostedErr = fleetDemoteBlockHtml(dem, "关机");
   const what = x.mine ? `在平台上停掉 ${esc(x.holder)} 的作业 ${esc(x.job)}，主机清单里这台标成已归还（看板不再连它，也不再拉起 worker）。之后要用可以在这个池点「开新的」。`
     : `在平台上停掉它的作业（作业名、资源池、端口 22→${esc(x.port)} 都对上才停；开始前再探一次）。停了以后从清单删掉这台的登记，开机参数、事件与用量留着；要用就在这个池点「开新的」。`;
   const head = `<b>关机${x.mine ? (myFleetHost(x) ? "（我的自用主机）" : "（自用主机）") : " " + esc(x.holder)}</b>：${x.mine ? "停掉作业，这台标成已归还" : "停掉作业，这台从清单删掉"}。`;
   return `<div class="rk-say">${head}${busy || dem ? "" : esc(riskSay(x))}</div>`
-    + (hostedErr || (busy ? `<div class="rn-err">worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>`
+    + (hostedErr || (busy ? `<div class="rn-err">worker 还有任务在跑（${esc((x.work || []).map(w => w.label).join("、") || workOf(x))}）：先在<a href="${esc(DH.host(hid))}" data-drw="${esc(DH.host(hid))}">主机详情</a>暂停队列。</div>`
       : riskNeed(x, "关机", "data-pack", POP.ack)))
     + riskMore(`<div>${what}</div>${x.mine ? "" : `<div class="mut">要接着给别人用，点「换人」更好：停旧后立刻开新的，这台不会被别人占走。</div>`}`
       + (down && !x.mine ? `<div class="pop-w">现在连不上：平台上要是已经没有它运行中的作业，就直接从清单删掉这台的登记。</div>` : ""));
 }
-const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${(!x.mine && !!fleetDemoteState(x.id)) || (x.mine && x.state === "job") || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
+const offGo = x => `<button class="btn pri dz" data-fop="offgo" data-id="${esc(x.id)}" ${(!x.mine && !!fleetDemoteState(x.id)) || busyManagedScm(x) || FRISKY(x) && !POP.ack || fops().op?.active ? "disabled" : ""}>关机</button>`;
 // 换人、换节点、开机向导：选人（换节点同人免选）与规格 → 一句话核对 → 一个按钮。镜像与参数收在「高级」里
 const PGN = {me: "我", team: "工作台"};
 // 开新向导可选 GPU 卡数快捷档位（按所选规格总卡数 specificationAmount 动态约束，#890）
@@ -399,8 +401,8 @@ function wizForm() {
   const picked = move ? !!W.spec : !!W.person;
   const items = (pv.items || []).filter(i => (W.person || i.item !== "作业名") && (!move || W.spec || i.item !== "规格"));
   const bad = items.filter(i => i.ok === false), unk = items.filter(i => i.ok === null);
-  const busyMine = stopping && x.mine && x.state === "job", hostedDem = stopping && x && !x.mine ? fleetDemoteState(x.id) : null;
-  const risky = stopping && FRISKY(x) && !busyMine && !hostedDem;   // 自用主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
+  const busyMine = stopping && busyManagedScm(x), hostedDem = stopping && x && !x.mine ? fleetDemoteState(x.id) : null, busyHid = x ? (hostForSrv(x)?.id || x.id) : "";
+  const risky = stopping && FRISKY(x) && !busyMine && !hostedDem;   // 自用与升格常驻主机上 labmon 之外的 GPU 进程、本地盘写得多也要勾
   const ready = picked && gpusValid && items.length && !bad.length && !W.busy && !(risky && !W.ack) && !busyMine && !hostedDem && !o.op?.active;
   const it = k => items.find(i => i.item === k)?.note || "";
   const base = s => String(s || "—").split("/").pop();     // 镜像只写最后一段
@@ -431,7 +433,7 @@ function wizForm() {
   return `<div class="wz-q">${q}</div>${ppHtml}${spHtml}${gpuHtml}${chk}
     ${picked && pv.after ? `<div class="rn-state">${esc(pv.after)}</div>` : ""}
     ${hostedDem ? fleetDemoteBlockHtml(hostedDem, move ? "换节点" : "换人") : ""}
-    ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc(x.work.map(w => w.label).join("、"))}）：先在<a href="${esc(DH.host(x.id))}" data-drw="${esc(DH.host(x.id))}">主机详情</a>暂停队列。</div>` : ""}
+    ${busyMine ? `<div class="rn-state bad">这台 worker 还有任务在跑（${esc((x.work || []).map(w => w.label).join("、") || workOf(x))}）：先在<a href="${esc(DH.host(busyHid))}" data-drw="${esc(DH.host(busyHid))}">主机详情</a>暂停队列。</div>` : ""}
     ${risky ? riskNeed(x, move ? "换节点" : "换人", "data-wack", W.ack) : ""}
     ${picked ? `<button class="lnk sm wz-tg" data-fop="wizadv">${W.adv ? "收起镜像与参数" : "镜像与参数"}</button>${adv}` : ""}
     <div class="rn"><button class="btn pri" data-fop="wizgo" ${ready ? "" : "disabled"} ${tip("开始前连平台再核一次，有一项不对就什么都不动；出错停在那一步，不自动重试")}>${esc(go)}</button>${fopBtn("wizcancel", "取消")}
@@ -455,10 +457,10 @@ function opProgress(op) {
 // 续租这一台要注意的（批量续租的抽屉与续租一台的弹窗共用）；local：带上本地文件会丢的一句（弹窗里自用主机改用 lossNote 的明细）；
 // risk：带上要勾的两件（会中断、会清空本地盘；弹窗里它们在 riskNeed 里）
 function renewWarn(x, {local = true, risk = true} = {}) {
-  const w = [], fatal = x.mine && local ? (D.hosts.find(e => e.id === x.id)?.status?.local?.jobs || []).filter(r => !r.heal) : [];
+  const w = [], fatal = isManagedScmSrv(x) && local ? (hostForSrv(x)?.status?.local?.jobs || []).filter(r => !r.heal) : [];
   if (risk && FBUSY(x)) w.push(busyText(x, "续租"));
   if (x.state === "down") w.push(x.down || "连不上");          // x.down 本身就是一句（“连不上：timeout”）
-  if (!x.last && !x.mine) w.push("还没探过");
+  if (!x.last && !isManagedScmSrv(x)) w.push("还没探过");
   if (fatal.length) w.push(`${fatal.length} 格要用的本地文件会随容器重启清空，续租完先不恢复放行`);
   if (risk && x.lw?.risk) w.push(lwText(x.lw));
   if (x.lease_end && leaseLeft(x.lease_end) > 2 * 86400) w.push(`租期还${leaseRem(x.lease_end)}，不急`);
@@ -488,7 +490,7 @@ function renewDrawer(id) {
   const foot = !ops ? `<div class="rn">${opsNote()}</div>` : FCAP?.pop === "renew" ? capBox()
     : `<div class="rn"><button class="btn pri" data-fop="renewgo" ${!ids.length || need.length || R.busy || op?.active ? "disabled" : ""}>续租所选（${ids.length} 台）</button>
       <button class="btn" data-dclose>取消</button>${why ? `<span class="sm" style="color:${ids.length ? "var(--warn)" : "var(--muted)"}">${esc(why)}</span>` : ""}</div>`;
-  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用主机与借用中服务器是拉起 worker）；一台续完再动下一台")
+  return dHead(`<span class="fav">${icon("hourglass")}</span>`, "续租", "只登录一次，逐台：停旧作业 → 提交新作业、等运行 → ssh 上去开保活（自用、算力池常驻与借用中服务器是拉起 worker）；一台续完再动下一台")
     + `<div class="db">${op?.steps && op.kind === "renew" ? `<div class="card">${opProgress(op)}</div>` : ""}
       ${dSec("服务器", sv.map(row).join("") || `<div class="empty">没有服务器。</div>`, `<span class="sm mut">开始前会再探一次各台，在跑实验或本地盘写得多而这里没确认的就停，哪台都不动。状态是 ${D.fleet.interval / 60 | 0} 分钟内探的</span>`)}</div>
     <footer class="dft">${foot}${fErr()}</footer>`;
@@ -863,10 +865,12 @@ function autoOpsDrawer() {
     return `<div class="gd-row">${pfav(x.holder, `<span class="cdot" style="background:${fDot(x)}"></span>`)}
       <div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · ${esc(x.guard?.status === "off" ? gdSit(x) : guardText(x))}</span></div>${gdIcon(x)}
       <label class="sw" ${tip(on ? "关掉：不再自动开（已开的照样让路）" : "打开：GPU 连着空闲就自动开保活")}><input type="checkbox" role="switch" data-gd="${esc(x.id)}" ${on ? "checked" : ""} ${pend ? "disabled" : dis} aria-label="${esc(x.holder)}（${esc(x.id)}）的保活守护"><i></i></label></div>`; };
-  const list = srvOrder().map(srvById).filter(x => x && !x.mine), mine = F.mine || [];
+  const allOrd = srvOrder().map(srvById).filter(Boolean);
+  const list = allOrd.filter(x => !x.mine && x.guard?.status !== "worker");
+  const wkOwned = [...(F.mine || []), ...allOrd.filter(x => !x.mine && x.guard?.status === "worker")];
   const grp = (t, xs, f = gdRow) => xs.length ? `<div class="gd-h">${t}</div><div class="gd-rows">${xs.map(f).join("")}</div>` : "";
   const own = x => `<div class="gd-row">${pfav(x.holder)}<div class="fc-t"><b>${esc(x.holder)}</b><span class="sm mut">${esc(x.id)} · worker 在管保活，不用守护</span></div></div>`;
-  const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("自用", mine, own);
+  const srvs = grp("公用池 · 默认开", list.filter(x => x.public)) + grp("专用池 · 默认关", list.filter(x => !x.public)) + grp("worker 托管保活", wkOwned, own);
   return dHead(`<span class="fav">${icon("shield")}</span>`, "自动运维", "统一配置保活守护、自动续租与平台异常停机自动拉起", "", helpTip("scm_auto"))
     + `<div class="db ao-body" id="fleet-auto-ops">
       <div class="ao-tags"><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>

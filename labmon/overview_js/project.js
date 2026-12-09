@@ -289,7 +289,8 @@ function projComputeSec(p) {
     ? `<div class="cs-bor"><div class="cs-glbl">自动关联的借用主机（只读）</div>${borrowed.map(h => {
         const b = h.borrow || {};
         const due = b.until ? `约定 ${ts(b.until)} 还` : h.lease_end ? `租期到 ${ts(h.lease_end)}` : "未约归还时刻";
-        const link = LIVE && srvById(h.id) ? `<a href="${esc(DH.srv(h.id))}" data-drw="${esc(DH.srv(h.id))}">组内详情</a>`
+        const sx = LIVE ? srvForHost(h) : null;
+        const link = sx ? `<a href="${esc(DH.srv(sx.id))}" data-drw="${esc(DH.srv(sx.id))}">组内详情</a>`
           : LIVE && ME?.admin ? `<a href="#/hosts/scm">平台服务器</a>` : "";
         const dh = DH.host(h.id);
         return `<div class="cs-brow"><a href="${esc(dh)}" data-drw="${esc(dh)}"><b>${esc(hostShort(h))}</b></a>`

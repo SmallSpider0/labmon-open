@@ -24,7 +24,7 @@ import time
 from . import caps as CAP
 from . import fleet as F
 from . import platform as P
-from .config import active_hosts, all_hosts, fmt_dur, fmt_time, parse_time
+from .config import active_hosts, all_hosts, fleet_host_id, fleet_server_for_host, fmt_dur, fmt_time, parse_time
 from .records import log_events
 from .state import load_json, save_json, snapshot
 from .users import people_of, person_of
@@ -143,12 +143,13 @@ def public_fixed(cfg: dict | None, hosts: list[dict] = (), *, skip_ids: set[str]
     严格限定 tenancy == "public" 且 supports(caps, "fleet_usage")，个人私有/个人共享机与临时实例一律不进入。
     holder 为 None（不经 legacy_person 误归管理员）；此刻在跑 GPU 实验的组内人员写入 by，供 fleet._hour 记入按人统计。"""
     snap = {e["id"]: e for e in hosts}
-    fleet_ids = {s["id"] for s in (cfg or {}).get("servers") or []}
+    fleet_srvs = (cfg or {}).get("servers") or []
+    fleet_ids = {s["id"] for s in fleet_srvs}
     skip = set(skip_ids) if skip_ids is not None else {x["id"] for x in mine(cfg, hosts)}
     out: list[dict] = []
     for h in active_hosts():
         hid = str(h["id"])
-        if hid in skip or hid in fleet_ids:
+        if hid in skip or hid in fleet_ids or fleet_server_for_host(h, servers=fleet_srvs) is not None:
             continue
         c = CAP.host_caps(h)
         if c.tenancy != "public" or not CAP.supports(c, "fleet_usage")[0]:
@@ -570,7 +571,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
     by_id: dict[str, int] = {}
     if servers is not None:
         for x in servers:
-            snap_e = snap_by_id.get(x["id"])
+            snap_e = snap_by_id.get(x.get("host_id") or x["id"]) or snap_by_id.get(fleet_host_id(x))
             live = F.worker_fresh(snap_e) if snap_e else False
             g = _pos_gpus(x.get("gpus")) or server_gpus(
                 sample=None if (x.get("down") and not live) else x.get("sample"),
@@ -590,7 +591,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
         for s in cfg.get("servers") or []:
             sid = s["id"]
             st = (sts or {}).get(sid) or {}
-            snap_e = snap_by_id.get(sid)
+            snap_e = snap_by_id.get(fleet_host_id(s))
             live = F.worker_fresh(snap_e) if snap_e else False
             g = server_gpus(
                 sample=None if (st.get("down") and not live) else st.get("sample"),
