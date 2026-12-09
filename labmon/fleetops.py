@@ -1376,6 +1376,8 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
             F.edit_state("boot.json", lambda b, s=s, new=new: b.setdefault(s["id"], {}).update(
                 holder=s["holder"], job=s["job"], job_id=new.get("id"), created=new.get("createTime"), clone=c,
                 clone_job=new.get("id"), src="续租", t=round(t1)))
+            if not s.get("mine"):
+                F.sync_started(sid, parse_time(new.get("createTime")) or t1)
             _clear_stopped(sid)
             F._event("fleet_renew", sid, f"{s['holder']}（{sid}）续租：新作业 {_created(new)} 创建", t1, s["holder"])
             r.step(f"{_created(new)} 创建")
@@ -1455,6 +1457,8 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         F.edit_state("boot.json", lambda b, s=s, new=new: b.setdefault(s["id"], {}).update(
             holder=s["holder"], job=s["job"], job_id=new.get("id"), created=new.get("createTime"), clone=c,
             clone_job=new.get("id"), src="自动拉起", t=round(t1)))
+        if not s.get("mine"):
+            F.sync_started(sid, parse_time(new.get("createTime")) or t1)
         _clear_stopped(sid)
         log_events([{"kind": "auto_recover", "host": sid, "who": s.get("holder"),
                      "msg": f"平台异常停机自动拉起：{label} 已重新提交，新作业 {_created(new)} 创建"}])
@@ -1767,6 +1771,8 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
         x.update(d, holder=name, job=job, job_id=nj.get("id"), created=nj.get("createTime"), clone=plan["c"], clone_job=nj.get("id"),
                  clone_t=round(t1), src={"swap": "换人", "move": "换节点", "open": "开机"}[kind], t=round(t1))
     F.edit_state("boot.json", upd)
+    if not to_me:
+        F.sync_started(nsid, parse_time(nj.get("createTime")) or t1)
     _clear_stopped(nsid)
     if kind == "move":
         was = f"，原节点 {prev['id']}" if prev and prev["id"] != nsid else ""
@@ -1940,22 +1946,42 @@ def _fleet_low_load(smp: dict, cfg: dict) -> bool:
     return True
 
 
-def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict]) -> tuple[float | None, bool, str, bool, str | None]:
+def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, dict],
+                          *, boots: dict | None = None) -> tuple[float | None, bool, str, bool, str | None]:
     """一台主机（自用 / 借用 / 组内）的 (lease_end, 是否满足第一段空闲自动续租, 占用摘要, 是否 worker 侧, 温和段阻断原因)。
-    is_idle 与温和段阻断原因在同一处计算，避免两套口径漂移（#326）。"""
+    is_idle 与温和段阻断原因在同一处计算，避免两套口径漂移（#326）；租期统一复用 fleet.effective_started / fleet.lease_end（#904）。"""
     sid = s["id"]
     worker_side = bool(s.get("mine") or F.borrowed(s))
     ignore_lw = bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
+    boot_map = boots if boots is not None else boot()
+    boot_rec = boot_map.get(sid) if isinstance(boot_map, dict) else None
+    e = hosts_by_id.get(sid)
+    fst = fleet_sts.get(sid) or {}
     if worker_side:
-        e = hosts_by_id.get(sid)
-        end = (e or {}).get("lease_end")
-        if not end and not s.get("mine"):
-            end = F.lease_end(fleet_sts.get(sid) or {}, cfg)
         live = F.worker_fresh(e)
+        if s.get("mine"):
+            end = (e or {}).get("lease_end")
+            if isinstance(e, dict) and ("lease_days" in e or "lease_until" in e):
+                days, until = e.get("lease_days"), e.get("lease_until")
+            else:
+                h_cfg = next((x for x in active_hosts() if str(x.get("id")) == str(sid)), None) or {}
+                days, until = h_cfg.get("lease_days"), h_cfg.get("lease_until")
+            eff_end = lease_end(F.effective_started(None, host=e, boot_rec=boot_rec), days, until)
+            if eff_end is not None and (end is None or eff_end > float(end) + LEASE_PERIOD_TOL_S):
+                end = eff_end
+        else:
+            eff_end = F.lease_end(fst, cfg, host=e, boot_rec=boot_rec)
+            snap_end = F._valid_ts((e or {}).get("lease_end"))
+            if eff_end is None:
+                end = snap_end
+            elif snap_end is not None and live and snap_end > eff_end + 60:
+                end = snap_end
+            else:
+                end = eff_end
         if not live:
             return end, False, "worker 状态不可用", True, "worker 状态不可用"
         st, work = FB.worker_probe_state(e, borrowed=F.borrowed(s))
-        lw = (e or {}).get("lw") or (F.server_lw(fleet_sts.get(sid) or {}) if F.borrowed(s) else None)
+        lw = (e or {}).get("lw") or (F.server_lw(fst) if F.borrowed(s) else None)
         what = "、".join(w["label"] for w in work if w.get("label"))
         summary = what or F.NAMES.get(st, str(st or "状态未知"))
         if st not in ("idle", "keepalive"):
@@ -1970,8 +1996,7 @@ def _host_lease_and_state(s: dict, cfg: dict, hosts_by_id: dict[str, dict], flee
             gb = (lw.get("user") or 0) + (lw.get("shm") or 0)
             return end, False, summary, True, f"本地盘写入 {gb:.1f} GiB"
         return end, True, summary, True, None
-    fst = fleet_sts.get(sid) or {}
-    end = F.lease_end(fst, cfg)
+    end = F.lease_end(fst, cfg, host=e, boot_rec=boot_rec)
     smp = fst.get("sample") or {}
     lw = F.server_lw(fst)
     low_load = _fleet_low_load(smp, cfg)
@@ -2061,7 +2086,7 @@ def set_skip_renew(sid: str, skip: bool, *, cfg: dict | None = None, hosts: list
     s = next((x for x in slots if x["id"] == sid), None)
     if s is None:
         raise P.PlatformError(f"找不到在用的服务器 {sid}")
-    end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts)
+    end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boot())
     if not end:
         raise P.PlatformError(f"{s['holder']}（{sid}）当前没有租期信息，无法设置「本期不续」")
     now = round(time.time() if t is None else t)
@@ -2106,9 +2131,10 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
     if cfg.get("auto_renew") and (now - last_t) >= PRE_RENEW_MIN_GAP_S:
         win_s = float(cfg.get("auto_renew_h", 24)) * 3600
         slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+        boots = boot()
         probed = ps.get("pre_probed") or {}
         for s in slots:
-            end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts)
+            end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
             if not end or end <= now:
                 continue
             if end - win_s - now <= PRE_RENEW_PROBE_S and not _same_period(probed.get(s["id"]), end):
@@ -2155,9 +2181,10 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     if st not in ("expired", "expiring") and not (auto_on and st == "none"):
         return []
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    boots = boot()
     due = []
     for s in slots:
-        end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts)
+        end, _, _, _, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
         if end and 0 < end - now <= SESSION_NOTIFY_DUE_S:
             label = s["label"] if s.get("mine") else f"{s['holder']}（{s['id']}）"
             due.append((end, f"{label} 约剩 {max(0.1, (end - now) / 3600):.1f} 小时"))
@@ -2211,12 +2238,13 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     warn_s = float(cfg.get("force_warn_min", 60)) * 60
     force_s = float(cfg.get("force_renew_min", 30)) * 60
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    boots = boot()
     ar = auto_renew_state()
     sess = session(now)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
     cands = []
     for s in slots:
-        end, is_idle, summary, worker_side, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts)
+        end, is_idle, summary, worker_side, _ = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
         if not end or end <= now:
             continue
         cands.append((end - now, end, s, is_idle, summary, worker_side))
@@ -2563,12 +2591,13 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
     logged_in = bool(sess.get("logged_in") and sess.get("state") != "expired")
     busy_ids = set(cur_op.get("ids") or []) if cur_op and cur_op.get("active") else set()
     slots, hosts_by_id, fleet_sts = _active_slots(cfg, hosts)
+    boots = boot()
     out: dict[str, str] = {}
     for s in slots:
         sid = s["id"]
         if sid in busy_ids:
             continue
-        end, is_idle, _, _, why = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts)
+        end, is_idle, _, _, why = _host_lease_and_state(s, cfg, hosts_by_id, fleet_sts, boots=boots)
         if not end or end <= now or (end - now) > win_s:
             continue
         if _same_period((ar["skip"].get(sid) or {}).get("lease_end"), end):

@@ -834,6 +834,146 @@ class TickTest(unittest.TestCase):
         self.assertEqual((records()[0]["kind"], records()[0]["started"]), ("container_new", T0 + 100))   # 带容器启动时刻，项目页的里程碑取它
         self.assertEqual(F._load_state()["a"]["started"], T0 + 100)
 
+    def test_worker_fresh_started_syncs_view_lease_and_notices(self):
+        """#904 真实上游集成回归：探针 st['started'] 停在 5 天前，但经 overview._host_entry/_annotate/health 产出的新鲜 worker 快照
+        info.started 为刚刚启动（0 天前）时：
+        1. fleetview.view() 对 borrowed 与 member_auto 返回一致的新 started / lease_end / lease_cut（约 7 天）；
+        2. fleet.lease_notices() 不被旧探针 st['started'] 误导发旧租期提醒，且后续 worker 短暂失联也不倒流误报；
+        3. worker 过期（age >= STALE_S）/ lan_off / 掉线回退 st['started'] 或更新的 boot.json created；
+        4. 旧 boot.json、dropped 记录、滞后旧快照及同容器时钟偏差（<600s）均不倒退或抖动覆盖真实新容器。"""
+        from labmon import borrow as B
+        from labmon import config as C
+        from labmon import overview as O
+        from labmon.state import state_dir
+        from fixtures import add_account
+
+        now = T0 + 6.5 * 86400
+        old_started = T0                                       # 6.5 天前旧容器（剩 12 小时，已进 24h 提醒窗）
+        new_started = now - 60                                 # 刚刚启动的新容器（约 7 天后到期）
+        c = cfg(me="ME")
+        c["servers"][0] = {**c["servers"][0], "borrow_since": "2026-11-01 00:00", "borrow_by": "ME"}
+        # 为服务器 b 绑定组员账号，使其成为真实 member_auto 接入主机
+        with unittest.mock.patch("labmon.users._log"):
+            add_account("adm", "admin", person="ME")
+            add_account("bob", "user", person="BB")
+        hf = Path(self.tmp.name) / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "tpl"\nssh = "root@198.51.100.1"\nport = 15151\n'
+            'worker_home = "/root/data1/labmon"\ndata_root = "/root/data1"\npython = "/usr/bin/python3"\n\n'
+            '[fleet]\nprivate_pools = ["priv"]\nlease_days = 7\n\n'
+            '[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15158\npool = "priv"\n'
+            'borrow_since = "2026-11-01 00:00"\nborrow_by = "ME"\n\n'
+            '[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@198.51.100.28"\nport = 15159\npool = "pub"\n',
+            encoding="utf-8",
+        )
+        old_hosts_env = os.environ.get("LABMON_HOSTS")
+        os.environ["LABMON_HOSTS"] = str(hf)
+        try:
+            # 先写入旧探针缓存（两台均停在 6.5 天前的旧容器）
+            self.out["a"] = probe_out(started=old_started)
+            self.out["b"] = probe_out(started=old_started)
+            F.tick(old_started + 60, self.fetch, c, force="a")
+            F.tick(old_started + 120, self.fetch, c, force="b")
+
+            uh = {h["id"]: h for h in C.active_hosts()}
+            self.assertIn("a", uh)
+            self.assertIn("b", uh)
+            self.assertTrue(uh["b"].get("member_auto"))
+
+            def build_entry(hid: str, *, st_started: float, st_t: float, lan_off: bool = False, err: str | None = None):
+                h = uh[hid]
+                info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 2000, "total": 46000, "free": 44000, "util": 0}],
+                        "mem": {"used": 4.0, "limit": 120.0, "anon": 2.0, "src": "cgroup"},
+                        "cpu_used": 0.5, "cpu_quota": 16.0, "nproc": 64, "started": st_started}
+                raw = None if err else {"status": fake_status(t=st_t, info=info), "clock": round(now)}
+                e = O._host_entry(h, raw, err, lan_off, None, state_dir(), now)
+                O._annotate(e, h, [], {}, {}, now)
+                O.health([e], {hid: h}, now, fleet_ids={"a", "b"})
+                return e
+
+            e_a = build_entry("a", st_started=new_started, st_t=now - 10)
+            e_b = build_entry("b", st_started=new_started, st_t=now - 10)
+            self.assertTrue(F.worker_fresh(e_a))
+            self.assertTrue(F.worker_fresh(e_b))
+
+            # 1. fleetview.view：借用中 a 与自动接入 b 的 started / lease_end / lease_cut 立即对齐约 7 天新租期
+            expected_end = new_started + 7 * 86400
+            v = FV.view([e_a, e_b], now, c)
+            by_id = {x["id"]: x for x in v["servers"]}
+            for sid in ("a", "b"):
+                self.assertAlmostEqual(by_id[sid]["started"], new_started, delta=1)
+                self.assertAlmostEqual(by_id[sid]["lease_end"], expected_end, delta=1)
+                self.assertEqual(by_id[sid]["lease_cut"], B.cutoff({"holder": by_id[sid]["holder"]}, expected_end)[0])
+
+            # 2. fleet.lease_notices：落盘真实全局快照后，绝不被旧探针 st['started'] 误导发旧租期提醒
+            save_json(state_dir() / "snapshot.json", {"t": round(now), "hosts": [e_a, e_b]})
+            sts = F._load_state()
+            self.assertEqual(F.lease_notices(c, sts, now), [])
+            # 后续若 worker 短暂过期，因已确认进入新容器，绝不倒流回旧探针误报旧租期提醒
+            e_a_stale = build_entry("a", st_started=new_started, st_t=now - C.STALE_S - 60)
+            e_b_stale = build_entry("b", st_started=new_started, st_t=now - C.STALE_S - 60)
+            self.assertFalse(F.worker_fresh(e_a_stale))
+            self.assertEqual(F.lease_notices(c, sts, now + 60, hosts=[e_a_stale, e_b_stale]), [])
+
+            # 3. 视图层在 worker 过期 / lan_off / 掉线且无更新 boot.json 时回退探针 st['started']
+            # 重新把 state.json 恢复为旧容器探针，测试只读回退边界
+            raw_sts = F._load_state()
+            raw_sts["a"]["started"] = old_started
+            raw_sts["b"]["started"] = old_started
+            save_json(F.state_dir() / "state.json", raw_sts)
+            e_b_lan = build_entry("b", st_started=new_started, st_t=now - 10, lan_off=True)
+            for bad_b in (e_b_stale, e_b_lan):
+                self.assertFalse(F.worker_fresh(bad_b))
+                vb = {x["id"]: x for x in FV.view([e_a_stale, bad_b], now, c)["servers"]}["b"]
+                self.assertEqual(vb["started"], old_started)
+                self.assertEqual(vb["lease_end"], old_started + 7 * 86400)
+
+            # 4. worker 过期但 boot.json 有更晚未关机 created 时，回退并采用 boot.json created
+            boot_new_ts = now - 120
+            save_json(F.state_file("boot.json"), {
+                "a": {"created": C.fmt_time(boot_new_ts, year=True), "dropped": {"t": round(now)}},
+                "b": {"created": C.fmt_time(boot_new_ts, year=True)},
+            })
+            v_boot = {x["id"]: x for x in FV.view([e_a_stale, e_b_stale], now, c)["servers"]}
+            self.assertAlmostEqual(v_boot["b"]["started"], boot_new_ts, delta=60)
+            self.assertAlmostEqual(v_boot["b"]["lease_end"], boot_new_ts + 7 * 86400, delta=60)
+            # dropped 的 boot.json 绝不采信，仍回退探针 old_started
+            self.assertEqual(v_boot["a"]["started"], old_started)
+            self.assertEqual(v_boot["a"]["lease_end"], old_started + 7 * 86400)
+
+            # 5. 单调与防抖护栏：旧 boot.json / 滞后旧快照绝不倒退覆盖新容器；同容器时钟快 120s 的 boot.json 不覆盖真实容器 started
+            save_json(F.state_file("boot.json"), {
+                "a": {"created": C.fmt_time(old_started, year=True)},
+                "b": {"created": C.fmt_time(new_started + 120, year=True)},
+            })
+            raw_sts["a"]["started"] = new_started
+            raw_sts["b"]["started"] = new_started
+            save_json(F.state_dir() / "state.json", raw_sts)
+            e_a_old_snap = build_entry("a", st_started=old_started, st_t=now - 10)
+            v_mono = {x["id"]: x for x in FV.view([e_a_old_snap, e_b], now, c)["servers"]}
+            self.assertEqual(v_mono["a"]["started"], new_started)
+            self.assertEqual(v_mono["b"]["started"], new_started)
+
+            # 6. 换期不吞新一期 24h 提醒：旧状态带 warned=[24] 且无 lease_end 键时，经新鲜 worker 推进须同步清 warned 与 guard_*
+            legacy_sts = {"a": {"started": old_started, "warned": [24], "guard_repair_at": round(old_started)}}
+            c_one = {**c, "servers": [c["servers"][0]]}
+            self.assertEqual(F.lease_notices(c_one, legacy_sts, now, hosts=[e_a], boots={}), [])
+            self.assertEqual(legacy_sts["a"]["started"], round(new_started))
+            self.assertEqual(legacy_sts["a"]["warned"], [])
+            self.assertNotIn("guard_repair_at", legacy_sts["a"])
+            # 推进到新一期到期前 12 小时，24h 提醒必须正常触发
+            next_msgs = F.lease_notices(c_one, legacy_sts, new_started + 6.5 * 86400, hosts=[e_a], boots={})
+            self.assertEqual(len(next_msgs), 1)
+            self.assertIn("AA", next_msgs[0])
+
+            # 7. 非有限时间戳（inf / nan）安全拦截，不抛 OverflowError
+            self.assertIsNone(F.effective_started({"started": float("inf")}, started=float("nan")))
+            self.assertFalse(F.sync_started("a", float("inf")))
+            self.assertFalse(F.sync_started("a", float("nan")))
+        finally:
+            os.environ["LABMON_HOSTS"] = old_hosts_env if old_hosts_env is not None else NO_HOSTS
+
+
 
 IDLE = probe_out(used=0, util=(0, 0))
 KA_PS = (9, 1, "/root/miniconda3/envs/py38/bin/python /root/data1/alice/ka/train_keep_alive.py", 100.0, 3 * 1024 * 1024)
