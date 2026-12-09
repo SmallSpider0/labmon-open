@@ -2270,7 +2270,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._tick_ka_buf = (gpus, apps)
         try:
             admit_out = _S.admit(admit_reqs, focus, pol, use, now,
-                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits),
+                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits, gpus=gpus),
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
                                  cuse=cuse, contended=contended,
                                  active_runs=self.active_gpu_runs(now, pol),
@@ -2280,7 +2280,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             for r, why, pos in admit_out:
                 waiting.append(dict(r, why=why, pos=pos))
                 if pos.get("barrier") and "until" not in pos:     # 后面没有要它推的：照样推一次写进状态，fit 判新来的（算力池搬来的）能不能回填照它（#592）
-                    u = self.shadow(r, now, pol, focus, limits)
+                    u = self.shadow(r, now, pol, focus, limits, gpus=gpus)
                     pos["until"] = u and round(u)
                 if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and (r["key"] in self.excl_hold or pos.get("barrier")):
                     pk_pair = _P.pool_hold_key(r["q"], r["name"])
