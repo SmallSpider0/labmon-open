@@ -45,7 +45,7 @@ from . import projects as PJ
 from .records import log_events, tell
 from .renew import eta_of
 from .service import log
-from .state import load_json, read_rows_since, save_json, state_dir
+from .state import load_json, read_rows_since, save_json, snapshot, state_dir
 from .users import people_of, person_of
 from .workerctl import _clear_queues_cmd, clear_overrides, host_conf, override_each, run_out
 
@@ -340,13 +340,19 @@ def _want(b: dict, cut: float | None, keep: dict | None = None) -> dict:
     return out
 
 
-def _guest_cut(hid: str, lease: float | None = None) -> tuple[dict | None, float | None]:
-    """借来的主机（用户级主机清单里的样子）与它现在的约定时间；不在借返回 (None, None)。lease：对方租期到期，None 就从组内状态取。"""
+def _guest_cut(hid: str, lease: float | None = None, *, host: dict | None = None) -> tuple[dict | None, float | None]:
+    """借来的主机（用户级主机清单里的样子）与它现在的约定时间；不在借返回 (None, None)。lease：对方租期到期，None 就从组内状态、新鲜 worker 快照与 boot.json 统一取（#904）。"""
     h = next((x for x in user_hosts() if str(x.get("id")) == hid), None)
     if not h or not h.get("borrow"):
         return None, None
     if lease is None and not h["borrow"].get("swap"):
-        lease = F.lease_end(F._load_state().get(hid) or {}, F.conf() or {})
+        snap_e = host if host is not None else next(
+            (e for e in ((snapshot() or {}).get("hosts") or []) if isinstance(e, dict) and str(e.get("id")) == hid),
+            None,
+        )
+        boots = load_json(F.state_file("boot.json"), {})
+        boot_rec = boots.get(hid) if isinstance(boots, dict) else None
+        lease = F.lease_end(F._load_state().get(hid) or {}, F.conf() or {}, host=snap_e, boot_rec=boot_rec)
     return h, cutoff(h["borrow"], lease)[0]
 
 
@@ -628,13 +634,16 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
     cfg_arg = cfg
     cfg = cfg if cfg is not None else F.conf() or {}
     sts, fst = load_json(state_dir() / "borrow.json", {}), F._load_state()
+    boots = load_json(F.state_file("boot.json"), {})
+    if not isinstance(boots, dict):
+        boots = {}
     out, wake, evs, by, returned_any = [], [], [], {e["id"]: e for e in hosts}, False
     for h in user_hosts():
         b, hid = h.get("borrow"), str(h.get("id"))
         if not b or h.get("returned") or hid not in by:
             continue
         e, swap = by[hid], bool(b.get("swap"))
-        lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg)
+        lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg, host=e, boot_rec=boots.get(hid))
         cut, why = cutoff(b, lease)
         st = sts.setdefault(hid, {})
         st.setdefault("warned", [])

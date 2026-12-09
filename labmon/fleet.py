@@ -80,7 +80,7 @@ from .config import GIB, LEGACY_POOL_KEYS, POOL, ConfigError, _read_toml, all_ho
 from .health import container_step, lease_due, link_step
 from .health import lease_end as _lease_end
 from .records import log_events
-from .state import append_row, load_json, save_json, state_dir as _state_dir
+from .state import append_row, load_json, save_json, snapshot, state_dir as _state_dir
 from .worker.pure import mem_unevictable, proc_tree, script_arg
 
 HERE = Path(__file__).resolve().parent
@@ -90,6 +90,7 @@ GUARD_RETRY_S = 1800            # 保活守护没开成或尝试过重开：隔�
 GUARD_ZERO_S = 600              # 至少两次有效探测、跨这么久一直无 GPU 活动才重开
 TICK = 60                       # 看板每轮间隔；连不上的服务器隔这么久再试一次（掉线判定与看板主机同一规则：health.link_step）
 MERGE_S = 2 * 3600              # 租期提醒：相差这么久以内到期的合成一条
+LEASE_BOOT_TOL_S = 600          # boot.json created 比现有容器启动时间晚超此阈值（秒）才视为新一期作业，防同容器时钟偏差抖动
 SERIES_KEEP = 7 * 86400
 HOURS_KEEP = 366 * 86400
 # 本地盘开机以来的新写入（续租、关机、换人会清空，#149）：组内服务器、自用主机与借来的同一个口径（local_writes）
@@ -1040,7 +1041,9 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         st["idle_since"] = None
         st.pop("idle_cards", None)
         if link_step(st, False, t) == "down":
-            end = lease_end(st, cfg)
+            boots = load_json(state_file("boot.json"), {})
+            boot_rec = boots.get(s["id"]) if isinstance(boots, dict) else None
+            end = lease_end(st, cfg, boot_rec=boot_rec)
             why = "租期已到，需在平台续租" if end and t >= end - 3600 else f"连不上（{err}）"
             st["down"] = why
             msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
@@ -1551,16 +1554,103 @@ def notify_tick(groups: dict[str, list[str]], per_user: dict[str, list[str]]) ->
             notify(umsgs, to=[acct], cat="host_lease")
 
 
-def lease_end(st: dict, cfg: dict) -> float | None:
-    return _lease_end(st.get("started"), cfg.get("lease_days"))
+def _valid_ts(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+        return float(v)
+    return None
 
 
-def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]] | None = None) -> list[str]:
+def effective_started(st: dict | None, *, host: dict | None = None, boot_rec: dict | None = None,
+                      started: float | None = None) -> float | None:
+    """一台组内服务器的有效容器启动时间（epoch 秒，唯一实现，#904）：
+    按实时性与单调性融合探针缓存 st['started']、新鲜 worker 快照（经 worker_fresh 校验）与未关机的 boot.json['created']：
+    1. 实时容器源（新鲜 worker 与探针）：worker 新鲜时优先采信其 info.started，
+       但若探针已抓到明显更新的容器（差超 60 秒，说明全局快照滞后一轮），保持探针值绝不倒退；
+    2. 平台开机/续租记录（boot_rec['created']，跳过 dropped）：当尚无实时基准，或 created 明显晚于当前基准
+       （超 LEASE_BOOT_TOL_S=600 秒）时采信，避免同容器时钟偏差引起抖动或旧 boot 倒退覆盖新容器。"""
+    base = _valid_ts((st or {}).get("started"))
+    w_ts = _valid_ts(started)
+    if w_ts is None and worker_fresh(host):
+        w_ts = _valid_ts(((host.get("status") or {}).get("info") or {}).get("started"))
+    if w_ts is not None and (base is None or w_ts >= base - 60):
+        base = w_ts
+    if isinstance(boot_rec, dict) and not boot_rec.get("dropped") and boot_rec.get("created"):
+        b_ts = _valid_ts(parse_time(str(boot_rec["created"])))
+        if b_ts is not None and (base is None or b_ts > base + LEASE_BOOT_TOL_S):
+            base = b_ts
+    return base
+
+
+def lease_end(st: dict | None, cfg: dict | None, *, host: dict | None = None, boot_rec: dict | None = None,
+              started: float | None = None) -> float | None:
+    """组内服务器的租期到期时刻（唯一实现，#904）：先经 effective_started 求有效容器启动时间，再复用 health.lease_end 计算。"""
+    return _lease_end(effective_started(st, host=host, boot_rec=boot_rec, started=started), (cfg or {}).get("lease_days"))
+
+
+def _advance_started(st: dict, started: float | None) -> bool:
+    """单调推进组内服务器状态中的容器启动时间（sync_started 与 lease_notices 共用，#904）：
+    仅在首次写入或晚于旧值超 60 秒时更新 st['started']，并同步清空旧期 warned、lease_end 与旧容器守护状态，
+    防止换容器后旧期已发提醒残留并吞掉新一期租期提醒。"""
+    ts = _valid_ts(started)
+    if ts is None:
+        return False
+    old = _valid_ts(st.get("started"))
+    if old is not None and ts <= old + 60:
+        return False
+    st["started"] = round(ts)
+    st["warned"] = []
+    st.pop("lease_end", None)
+    st.pop("guard_repair_at", None)
+    st.pop("guard_gap", None)
+    st.pop("guard_zero", None)
+    return True
+
+
+def sync_started(sid: str, started: float | None) -> bool:
+    """续租/自动拉起/换人新作业运行后，在 fleet 同一 state.json 锁下原子同步该组内服务器的 started（唯一实现，#904）：
+    复用 _advance_started 仅在首次写入或晚于旧值超 60 秒时推进，同时清空旧期已发租期提醒 warned、旧 lease_end 与旧容器守护空转状态，
+    杜绝 mine_up 分支或 _probe 失败窗口内残留旧容器租期误触发提醒或重复自动续租。"""
+    ts = _valid_ts(started)
+    if not sid or ts is None:
+        return False
+    state_dir().mkdir(parents=True, exist_ok=True)
+    with open(state_dir() / "lock", "w") as lk:
+        if fcntl is not None:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+        sts = _load_state()
+        st = sts.setdefault(str(sid), {})
+        if not _advance_started(st, ts):
+            return False
+        _save_state(sts)
+        return True
+
+
+def lease_notices(cfg: dict, sts: dict, t: float, per_user: dict[str, list[str]] | None = None,
+                  *, hosts: list[dict] | None = None, boots: dict | None = None) -> list[str]:
     """组内服务器的租期提醒（判定在 health.lease_due，与看板主机共用：到期前 24、6 小时各一次，已进 6 小时内的不再报 24；
     同一轮里相近到期（MERGE_S 内）的合成一条）。
+    优先融合新鲜 worker 快照（hosts，缺省读全局快照）与未关机的 boot.json created（经唯一实现 effective_started / lease_end），
+    避免已接入 worker 或刚续租/拉起后在探针滞后窗口内仍按旧 st['started'] 误发旧租期提醒（#904）。
     per_user 非空时，对未入共有算力池的组内服务器按单台生成独立提醒写入 per_user[持有人非管理员账号]（不泄露他人主机，#489）。"""
     srv = cfg["servers"]
-    ends = [(sts.get(s["id"]) or {}, lease_end(sts.get(s["id"]) or {}, cfg)) for s in srv]
+    snap_hosts = hosts if hosts is not None else ((snapshot() or {}).get("hosts") or [])
+    by_id = {str(e["id"]): e for e in snap_hosts if isinstance(e, dict) and e.get("id")}
+    boot_map = boots if boots is not None else load_json(state_file("boot.json"), {})
+    if not isinstance(boot_map, dict):
+        boot_map = {}
+    ends = []
+    for s in srv:
+        sid = s["id"]
+        st = sts.get(sid)
+        eff = effective_started(st, host=by_id.get(sid), boot_rec=boot_map.get(sid))
+        end = _lease_end(eff, cfg.get("lease_days"))
+        if eff is not None:
+            if st is None:
+                st = sts.setdefault(sid, {})
+            # 确认已进入明显更新的新容器（差超 60 秒）时复用 _advance_started 同步推进 st['started'] 并清旧期 warned/guard_*，
+            # 既防止后续 worker 暂失联倒流误报，又避免旧 warned 残留吞掉新一期 24h 提醒
+            _advance_started(st, eff)
+        ends.append((st if st is not None else {}, end))
     out = []
     for grp in lease_due(ends, t, MERGE_S):
         msg = "租期将到：" + "、".join(f"{srv[i]['holder']} 剩 {(ends[i][1] - t) / 3600:.0f} 小时（{fmt_time(ends[i][1])}）" for i in grp)

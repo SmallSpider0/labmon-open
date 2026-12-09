@@ -3002,6 +3002,190 @@ class FleetOpsTest(unittest.TestCase):
         finally:
             H.close()
 
+    def test_auto_renew_and_borrow_respect_fresh_worker_and_boot_lease(self):
+        """#904 真实上游集成回归：探针 st['started'] 滞后在 6.5 天前（已进 24h 自动续租窗口），
+        经 overview._host_entry/_annotate/health 产出的新鲜 worker 快照 info.started 为刚刚启动（0 天前）时：
+        1. member_auto 与 borrowed 主机在 _host_lease_and_state / auto_renew_tick / set_skip_renew / borrow.check 均立即使用约 7 天新租期；
+        2. worker 过期（not worker_fresh）时自动回退 st['started'] 或更晚的 boot.json created。"""
+        from labmon import borrow as B
+        from labmon import overview as O
+        from fixtures import add_account
+
+        now = 1_800_000_000.0
+        old_started = now - 6.5 * 86400                        # 剩 12 小时，已进 24h 温和自动续租窗口
+        new_started = now - 120                                # 刚启动的新容器，剩约 7 天
+        with unittest.mock.patch("labmon.users._log"):
+            add_account("alice", "admin", person="ALICE")
+            add_account("aa_member", "user", person="AA")
+        hf = Path(self.tmp.name) / "hosts.toml"
+        hf.write_text(
+            f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\nplatform_job = "ALICE"\nplatform_pool = "{PRIV}"\n'
+            'worker_home = "/root/data1/labmon"\ndata_root = "/root/data1"\npython = "/usr/bin/python3"\n\n'
+            f'[fleet]\nprivate_pools = ["{PRIV}"]\nlease_days = 7\nauto_renew = true\nauto_renew_h = 24\n'
+            f'platform = "{self.plat.url}"\nplatform_user = "u"\n\n'
+            f'[[fleet.servers]]\nid = "a"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15158\npool = "{PRIV}"\n\n'
+            f'[[fleet.servers]]\nid = "b"\nholder = "BB"\nssh = "root@198.51.100.28"\nport = 15159\npool = "{PUB}"\n'
+            'borrow_since = "2026-11-01 00:00"\nborrow_by = "ALICE"\n',
+            encoding="utf-8",
+        )
+        os.environ["LABMON_HOSTS"] = str(hf)
+        c = F.conf()
+        # 写入旧探针缓存（两台均空闲、启动于 6.5 天前）
+        save_json(F.state_dir() / "state.json", {
+            "a": {"started": old_started, "last": now - 600, "sample": {"state": "keepalive", "work": [], "share": True}},
+            "b": {"started": old_started, "last": now - 600, "sample": {"state": "keepalive", "work": [], "share": True}},
+        })
+        cli = P.Client(self.plat.url)
+        cli.token = "tok"
+        FO.SESS.update(cli=cli, at=now, url=self.plat.url, user="u", bad=False)
+
+        uh = {h["id"]: h for h in C.active_hosts()}
+        self.assertTrue(uh["a"].get("member_auto"))
+        self.assertTrue(uh["b"].get("borrow"))
+
+        def make_entry(hid: str, *, st_started: float, st_t: float):
+            h = uh[hid]
+            info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "used": 2000, "total": 46000, "free": 44000, "util": 0}],
+                    "mem": {"used": 4.0, "limit": 120.0, "anon": 2.0, "src": "cgroup"},
+                    "cpu_used": 0.5, "cpu_quota": 16.0, "nproc": 64, "started": st_started}
+            raw = {"status": fake_status(t=st_t, info=info), "clock": round(now)}
+            e = O._host_entry(h, raw, None, False, None, state_dir(), now)
+            O._annotate(e, h, [], {}, {}, now)
+            O.health([e], {hid: h}, now, fleet_ids={"a", "b"})
+            return e
+
+        e_a = make_entry("a", st_started=new_started, st_t=now - 10)
+        e_b = make_entry("b", st_started=new_started, st_t=now - 10)
+        expected_end = new_started + 7 * 86400
+
+        # 1. _host_lease_and_state 与 auto_renew_tick：两台均识别为约 7 天新租期，绝不误触发自动续租
+        end_a, _, _, _, _ = FO._host_lease_and_state(c["servers"][0], c, {"a": e_a, "b": e_b}, F._load_state())
+        end_b, _, _, _, _ = FO._host_lease_and_state(c["servers"][1], c, {"a": e_a, "b": e_b}, F._load_state())
+        self.assertAlmostEqual(end_a, expected_end, delta=1)
+        self.assertAlmostEqual(end_b, expected_end, delta=1)
+
+        called = []
+        FO.auto_renew_tick(c, hosts=[e_a, e_b], t=now, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertEqual(called, [])
+
+        # set_skip_renew 绑定的期号也是新租期，而非旧探针租期
+        FO.set_skip_renew("a", True, cfg=c, hosts=[e_a, e_b], account="alice", t=now)
+        self.assertAlmostEqual(FO.auto_renew_state()["skip"]["a"]["lease_end"], round(expected_end), delta=1)
+        FO.set_skip_renew("a", False, cfg=c, hosts=[e_a, e_b], account="alice", t=now)
+
+        # borrow.check 与 _guest_cut：借用截止同步反映新租期（不再按旧租期剩 11 小时截止）
+        ovr_calls = []
+        B.check([e_a, e_b], now, cfg=c, ovr=lambda *a: (ovr_calls.append(a), 0)[1])
+        self.assertAlmostEqual(e_b["borrow"]["cutoff"], expected_end - B.MARGIN_S, delta=1)
+        save_json(state_dir() / "snapshot.json", {"t": round(now), "hosts": [e_a, e_b]})
+        self.assertAlmostEqual(B._guest_cut("b")[1], expected_end - B.MARGIN_S, delta=1)
+
+        # 2. worker 过期（not worker_fresh）且无 boot.json 时，回退旧探针 st['started']（会触发温和自动续租）
+        e_a_stale = make_entry("a", st_started=new_started, st_t=now - C.STALE_S - 60)
+        self.assertFalse(F.worker_fresh(e_a_stale))
+        end_a_stale, is_idle, _, _, _ = FO._host_lease_and_state(c["servers"][0], c, {"a": e_a_stale}, F._load_state())
+        self.assertEqual(end_a_stale, old_started + 7 * 86400)
+        self.assertTrue(is_idle)
+        # 写入更新的 boot.json created 后，即使 worker 仍过期也不再退回旧租期
+        save_json(F.state_file("boot.json"), {"a": {"created": C.fmt_time(new_started, year=True)}})
+        end_a_boot, _, _, _, _ = FO._host_lease_and_state(c["servers"][0], c, {"a": e_a_stale}, F._load_state())
+        self.assertAlmostEqual(end_a_boot, expected_end, delta=60)
+        FO.auto_renew_tick(c, hosts=[e_a_stale], t=now, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertEqual(called, [])
+
+        # 3. 未配 lease_days / lease_until 的自用主机绝不回退 [fleet] lease_days，不误触发自动续租
+        mine_slot = next(x for x in FB.slots(c) if x["id"] == "29")
+        e_29 = make_entry("29", st_started=old_started, st_t=now - 10)
+        self.assertIsNone(e_29.get("lease_days"))
+        self.assertIsNone(e_29.get("lease_end"))
+        end_29, _, _, _, _ = FO._host_lease_and_state(mine_slot, c, {"29": e_29}, F._load_state(), boots={})
+        self.assertIsNone(end_29)
+        FO.auto_renew_tick(c, hosts=[e_29], t=now, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertFalse(any("29" in kw.get("ids", []) for kw in called))
+        # 若自用机自身配了独立短租期 lease_days=3 且快照条目缺 lease_days 键，按自身 3 天算而不被 [fleet] 7 天覆写
+        hf.write_text(hf.read_text(encoding="utf-8").replace('platform_job = "ALICE"\n', 'platform_job = "ALICE"\nlease_days = 3\n'), encoding="utf-8")
+        e_29_min = {k: v for k, v in e_29.items() if k not in ("lease_days", "lease_until", "lease_end")}
+        end_29_3d, _, _, _, _ = FO._host_lease_and_state(mine_slot, c, {"29": e_29_min}, F._load_state(), boots={})
+        self.assertAlmostEqual(end_29_3d, old_started + 3 * 86400, delta=1)
+
+    def test_renew_and_recover_sync_fleet_started_without_probe(self):
+        """#904 善后同步回归：
+        1. 借用中组内服务器续租走 mine_up（不跑 _probe），写完 boot.json 后即同步刷新 state.json[sid]['started'] 并清旧 warned；
+           紧接着跑 fleet.lease_notices 与 auto_renew_tick 均不误触发旧租期提醒或重复自动续租；
+        2. 普通组内服务器续租在 keepalive/_probe 失败停在最后一步时，state.json[sid]['started'] 同样已刷新，不残留旧租期；
+        3. 异常停机自动拉起 run_recover 走借用机 mine_up 分支时，同样同步刷新 state.json[sid]['started']。"""
+        self.sync()
+        c = cfg(self.plat.url)
+        c.update(auto_renew=True, auto_renew_h=24, public_max=4)
+        c["servers"][1].update(borrow_since="2026-11-06 10:00", borrow_until="2026-11-20 18:00", borrow_for=["p1"])
+        # FleetPlat 提交第 1/2/3 个新作业的 createTime 分别为 "2026-11-06 01/02/03:00:00"
+        ct1 = C.parse_time("2026-11-06 01:00:00")
+        ct2 = C.parse_time("2026-11-06 02:00:00")
+        ct3 = C.parse_time("2026-11-06 03:00:00")
+        old_started = ct1 - 6.5 * 86400
+        save_json(F.state_dir() / "state.json", {
+            "a": {"started": old_started, "warned": [24], "lease_end": round(old_started + 7 * 86400),
+                  "sample": {"state": "keepalive", "work": [], "share": True}},
+            "b": {"started": old_started, "warned": [24], "lease_end": round(old_started + 7 * 86400),
+                  "sample": {"state": "keepalive", "work": [], "share": True}},
+        })
+        save_json(state_dir() / "snapshot.json", {"hosts": [{"id": "b", "label": "27（借 BB）", "worker_up": True,
+                                                             "status": fake_status(running=[])}]})
+
+        # 1. 借用机 b 续租走 mine_up（不跑 _probe）
+        seq = []
+        rem = Remote(down=0)
+        FO.start("renew", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem.probe, ssh_fn=rem.ssh, forget_fn=rem.forget, t=ct1, **self.mine_kw(seq))
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIsNone(FO.op()["error"], FO.op())
+        self.assertEqual(rem.probed, [])
+        st_b = F._load_state()["b"]
+        self.assertEqual(st_b["started"], round(ct1))
+        self.assertEqual(st_b["warned"], [])
+        self.assertEqual(F.lease_notices(c, F._load_state(), ct1 + 60, hosts=[]), [])
+        called = []
+        FO.auto_renew_tick(c, hosts=[], t=ct1 + 60, start_fn=lambda *a, **kw: called.append(kw))
+        self.assertFalse(any("b" in kw.get("ids", []) for kw in called))
+
+        # 2. 普通组内机 a 续租在 _probe 失败窗口内，state.json['a']['started'] 依然已更新
+        def boom_probe(sid):
+            raise RuntimeError("ssh 探测临时失败")
+
+        rem_a = Remote(down=0)
+        FO.start("renew", c, None, ids=["a"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=lambda sid: ("keepalive", "") if sid == "a" and not rem_a.ssh_calls else boom_probe(sid),
+                 ssh_fn=rem_a.ssh, forget_fn=rem_a.forget, t=ct2)
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIsNotNone(FO.op()["error"])
+        st_a = F._load_state()["a"]
+        self.assertEqual(st_a["started"], round(ct2))
+        self.assertEqual(st_a["warned"], [])
+
+        # 3. 异常停机自动拉起 run_recover 走借用机 b 的 mine_up 分支同样同步刷新 state.json['b']['started']
+        st_all = F._load_state()
+        st_all["b"]["started"] = old_started
+        st_all["b"]["warned"] = [24]
+        save_json(F.state_dir() / "state.json", st_all)
+        self.plat.jobs = [j for j in self.plat.jobs if j["taskName"] != "BB"]
+        seq2 = []
+        rem_r = Remote(down=0)
+        FO.start("recover", c, None, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
+                 probe=rem_r.probe, ssh_fn=rem_r.ssh, forget_fn=rem_r.forget, t=ct3, down_since=round(ct3 - 300),
+                 **self.mine_kw(seq2))
+        for th in threading.enumerate():
+            if th.name == "fleet-recover":
+                th.join(10)
+        self.assertIsNone(FO.op()["error"], FO.op())
+        st_b2 = F._load_state()["b"]
+        self.assertEqual(st_b2["started"], round(ct3))
+        self.assertEqual(st_b2["warned"], [])
+
+
 
 if __name__ == "__main__":
     unittest.main()

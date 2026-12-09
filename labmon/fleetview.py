@@ -138,6 +138,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         return None
     t = time.time() if t is None else t
     sts, busy, accs = F._load_state(), FO.busy(), F.accs()
+    boots = FO.boot()
     hf = hosts_file()
     hosts_raw = [dict(h) for h in (_read_toml(hf).get("hosts") or [])] if hf.exists() else []
     links = U.people_of()
@@ -166,11 +167,15 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                    for w in smp.get("work", [])]}
         # 借用中且 worker 新鲜时，平台操作口径 state / work 复用 fleetboot.worker_probe_state（与 fleetops._probe_mine 同源，覆盖纯 CPU 任务与原持有人/外来 GPU 进程，#316、#332）
         b_state, b_work = FB.worker_probe_state(e, borrowed=True) if (live and F.borrowed(s)) else (None, None)
-        lease = F.lease_end(st, cfg)
+        # 有效容器启动时间与租期统一经 fleet.effective_started / fleet.lease_end 收口，保证 started、lease_end、lease_cut 完全同源一致（#904）
+        lease_host = snap_e if (F.borrowed(s) or ms["on"] or ms.get("hosted")) else None
+        started = F.effective_started(st, host=lease_host, boot_rec=boots.get(s["id"]),
+                                      started=smp.get("started") if live else None)
+        lease = F.lease_end(None, cfg, started=started)
         servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         "public": s["pool"] not in cfg["private_pools"], "last": st.get("last"), "error": None if live else st.get("error"),
                         "down": None if live else st.get("down"), "fails": 0 if live else st.get("fails", 0), "since": None if live else st.get("since"),
-                        "started": (smp.get("started") if live else None) or st.get("started"),
+                        "started": started,
                         "lease_end": lease, "lease_cut": B.cutoff({"holder": s["holder"]}, lease)[0],   # lease_cut：借用最晚截止到它（借来用的表单提示）
                         "last_job": st.get("last_job"),
                         "state": b_state if (live and F.borrowed(s)) else smp["state"] if live else "down" if st.get("down") else smp.get("state"),
