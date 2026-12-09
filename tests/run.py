@@ -17,10 +17,12 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import unittest
+import unittest.util as _unittest_util
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -150,14 +152,61 @@ def _safe_test_id(test: Any) -> str:
     return str(test)
 
 
+_HOLDER_TARGET_RE = re.compile(r"\(([^()]+)\)\s*$")
+
+
+def _collect_class_sizes(suite: unittest.TestSuite) -> dict[str, str]:
+    """预先收集测试套件中所有测试类的 strclass -> size 映射，供类级 setUpClass 跳过/报错归类。"""
+    mapping: dict[str, str] = {}
+    for case in _iter_cases(suite):
+        cls = case.__class__
+        sz = test_size_of(cls)
+        if sz:
+            mapping[_unittest_util.strclass(cls)] = sz
+    return mapping
+
+
+def _resolve_size(test: Any, tid: str, class_sizes: dict[str, str]) -> str:
+    direct = test_size_of(test)
+    if direct:
+        return direct
+    m = _HOLDER_TARGET_RE.search(tid)
+    if m:
+        sz = class_sizes.get(m.group(1).strip())
+        if sz:
+            return sz
+    return "unclassified"
+
+
 class TimedTestResult(unittest.TextTestResult):
     """记录每条用例的尺寸、耗时与结果状态，供 --slowest / --report / --summary-md 使用。"""
 
-    def __init__(self, stream: Any, descriptions: bool, verbosity: int) -> None:
+    def __init__(
+        self,
+        stream: Any,
+        descriptions: bool,
+        verbosity: int,
+        *,
+        class_sizes: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(stream, descriptions, verbosity)
+        self._class_sizes: dict[str, str] = dict(class_sizes or {})
         self._starts: dict[str, float] = {}
         self._status: dict[str, tuple[str, str | None]] = {}
         self.records: list[dict[str, Any]] = []
+
+    def _record_non_case_event(self, test: Any, status: str, reason: str | None = None) -> None:
+        """为未经过 startTest/stopTest 的类级或模块级事件（如 setUpClass 跳过/报错）直接补记报告条目。"""
+        tid = _safe_test_id(test)
+        rec: dict[str, Any] = {
+            "id": tid,
+            "size": _resolve_size(test, tid, self._class_sizes),
+            "duration_s": 0.0,
+            "status": status,
+        }
+        if reason:
+            rec["reason"] = reason
+        self.records.append(rec)
 
     def startTest(self, test: unittest.TestCase) -> None:
         self._starts[_safe_test_id(test)] = time.monotonic()
@@ -172,11 +221,19 @@ class TimedTestResult(unittest.TextTestResult):
         super().addFailure(test, err)
 
     def addError(self, test: unittest.TestCase, err: Any) -> None:
-        self._status[_safe_test_id(test)] = ("error", None)
+        tid = _safe_test_id(test)
+        if tid in self._starts:
+            self._status[tid] = ("error", None)
+        else:
+            self._record_non_case_event(test, "error")
         super().addError(test, err)
 
     def addSkip(self, test: unittest.TestCase, reason: str) -> None:
-        self._status[_safe_test_id(test)] = ("skipped", reason)
+        tid = _safe_test_id(test)
+        if tid in self._starts:
+            self._status[tid] = ("skipped", reason)
+        else:
+            self._record_non_case_event(test, "skipped", reason)
         super().addSkip(test, reason)
 
     def addExpectedFailure(self, test: unittest.TestCase, err: Any) -> None:
@@ -194,7 +251,7 @@ class TimedTestResult(unittest.TextTestResult):
         status, reason = self._status.pop(tid, ("unknown", None))
         rec: dict[str, Any] = {
             "id": tid,
-            "size": test_size_of(test) or "unclassified",
+            "size": _resolve_size(test, tid, self._class_sizes),
             "duration_s": round(elapsed, 4),
             "status": status,
         }
@@ -428,12 +485,13 @@ def run_tests(
             sizes=sizes,
             include_unclassified=include_unclassified,
         )
+        class_sizes = _collect_class_sizes(filtered)
         t0 = time.monotonic()
         runner = unittest.TextTestRunner(
             stream=out,
             verbosity=verbosity,
             failfast=failfast,
-            resultclass=TimedTestResult,
+            resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
         )
         result = runner.run(filtered)
         elapsed = time.monotonic() - t0

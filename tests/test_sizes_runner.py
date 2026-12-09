@@ -210,6 +210,40 @@ class MediumTestGuardsTest(sizes.MediumTest):
         self.assertIn("test_exceeds_medium_deadline", res.failures[0][1])
         self.assertIn("超出 medium 尺寸截止时间", res.failures[0][1])
 
+    def test_teardown_and_cleanup_exceeding_deadline_fail(self) -> None:
+        def _busy_wait(sec: float) -> None:
+            end = time.monotonic() + sec
+            while time.monotonic() < end:
+                pass
+
+        class _SlowTearDown(sizes.MediumTest):
+            TEST_DEADLINE_S = 0.01
+
+            def test_fast_body(self) -> None:
+                self.assertTrue(True)
+
+            def tearDown(self) -> None:
+                _busy_wait(0.04)
+
+        class _SlowCleanup(sizes.MediumTest):
+            TEST_DEADLINE_S = 0.01
+
+            def test_fast_body_slow_cleanup(self) -> None:
+                self.addCleanup(_busy_wait, 0.04)
+
+        for cls, name in ((_SlowTearDown, "test_fast_body"), (_SlowCleanup, "test_fast_body_slow_cleanup")):
+            with self.subTest(case=name), mock.patch.object(sizes.sys, "stderr", io.StringIO()):
+                res = _run_case(cls, name)
+            self.assertEqual(len(res.failures), 1)
+            self.assertIn(name, res.failures[0][1])
+            self.assertIn("含清理阶段", res.failures[0][1])
+            self.assertIn("超出 medium 尺寸截止时间", res.failures[0][1])
+
+    def test_cold_worker_subdir_discovery(self) -> None:
+        # 冷导入整个 tests/worker 子包放进 MediumTest（15s 预算），避免慢机冷跑撞上 SmallTest 2s 线
+        worker_suite = runner.discover_tests(["tests/worker"])
+        self.assertGreater(worker_suite.countTestCases(), 0)
+
 
 class RunnerBehaviorTest(sizes.SmallTest):
     """验证 tests/run.py 的尺寸解析、过滤、报告写出、Markdown 摘要与环境隔离。"""
@@ -325,9 +359,66 @@ class RunnerBehaviorTest(sizes.SmallTest):
             )
             suite = runner.discover_tests([str(root)])
             self.assertEqual(suite.countTestCases(), 1)
-            # 确认仓库 tests/worker 子包目录发现正常
-            worker_suite = runner.discover_tests(["tests/worker"])
-            self.assertGreater(worker_suite.countTestCases(), 0)
+
+    def test_report_records_class_level_skip_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skip_mod = root / "test_cls_skip_mod.py"
+            skip_mod.write_text(
+                "from tests.sizes import LargeTest\n"
+                "class NeedNodeCase(LargeTest):\n"
+                "    REQUIRES = frozenset({'node'})\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise AssertionError('should not run')\n"
+                "    def test_x(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            rep_file = root / "skip_report.json"
+            rc, rep = runner.run_tests(
+                targets=[str(skip_mod)],
+                size="all",
+                slowest=0,
+                report_path=rep_file,
+                disable_resources=("node",),
+                verbosity=0,
+                stream=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(rep["total"], 1)
+            self.assertEqual(rep["skipped"], 1)
+            self.assertEqual(len(rep["tests"]), 1)
+            self.assertEqual(rep["tests"][0]["size"], "large")
+            self.assertEqual(rep["sizes"]["large"]["count"], 1)
+            self.assertIn("node", rep["tests"][0].get("reason", ""))
+            disk_rep = json.loads(rep_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk_rep["total"], 1)
+
+            err_mod = root / "test_cls_err_mod.py"
+            err_mod.write_text(
+                "from tests.sizes import MediumTest\n"
+                "class BrokenClass(MediumTest):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise RuntimeError('init boom')\n"
+                "    def test_y(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            rc2, rep2 = runner.run_tests(
+                targets=[str(err_mod)],
+                size="all",
+                slowest=0,
+                verbosity=0,
+                stream=io.StringIO(),
+            )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(rep2["total"], 1)
+            self.assertEqual(rep2["errors"], 1)
+            self.assertEqual(len(rep2["tests"]), 1)
+            self.assertEqual(rep2["tests"][0]["size"], "medium")
+            self.assertEqual(rep2["sizes"]["medium"]["count"], 1)
 
 
 class SuiteRatchetScannerTest(sizes.SmallTest):

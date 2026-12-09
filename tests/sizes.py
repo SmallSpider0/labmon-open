@@ -187,13 +187,34 @@ class _SizedTest(unittest.TestCase):
     def _install_size_guards(self) -> None:
         """由子类覆写安装对应尺寸的资源硬门控。"""
 
+    def _finalize_deadline(self) -> None:
+        """在 setUp / 测试体 / tearDown / 用户 addCleanup 全部完成后取消计时器并校验总耗时。"""
+        timer = getattr(self, "_size_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._size_timer = None
+        if getattr(self, "_size_prior_exc", False):
+            return
+        deadline = _effective_deadline(self)
+        t0 = getattr(self, "_size_t0", None)
+        if deadline is not None and t0 is not None:
+            elapsed = time.monotonic() - t0
+            if getattr(self, "_size_timed_out", False) or elapsed > deadline:
+                self.fail(
+                    f"用例 {self.id()}（含清理阶段）超出 {self.TEST_SIZE} 尺寸截止时间："
+                    f"{elapsed:.2f}s > {deadline:g}s（可通过类属性 TEST_DEADLINE_S 合理调整或拆分用例）"
+                )
+
     def _callSetUp(self) -> None:
         reason = check_requires(getattr(self, "REQUIRES", ()))
         if reason is not None:
             self.skipTest(reason)
         self._size_t0 = time.monotonic()
         self._size_timed_out = False
+        self._size_prior_exc = False
         self._size_timer: threading.Timer | None = None
+        # 先于资源门控与用户清理压入清理栈底（LIFO 最后执行），覆盖 setUp/测试体/tearDown/addCleanup 全周期
+        self.addCleanup(self._finalize_deadline)
         deadline = _effective_deadline(self)
         # SmallTest 禁止阻塞原语，采用零线程同步计时；Medium/Large 附带轻量 Timer 及时输出超时告警
         if deadline is not None and self.TEST_SIZE in ("medium", "large"):
@@ -204,7 +225,7 @@ class _SizedTest(unittest.TestCase):
                 self._size_timed_out = True
                 try:
                     sys.stderr.write(
-                        f"\n[timeout] 用例 {test_id} 已超出 {size_name} 尺寸截止时间（>{deadline:g}s）\n"
+                        f"\n[timeout] 用例 {test_id}（含清理阶段）已超出 {size_name} 尺寸截止时间（>{deadline:g}s）\n"
                     )
                     sys.stderr.flush()
                 except Exception:
@@ -214,27 +235,35 @@ class _SizedTest(unittest.TestCase):
             timer.daemon = True
             _ORIG_THREAD_START(timer)
             self._size_timer = timer
-            self.addCleanup(timer.cancel)
 
         self._install_size_guards()
-        super()._callSetUp()
+        try:
+            super()._callSetUp()
+        except BaseException:
+            self._size_prior_exc = True
+            raise
 
     def _callTestMethod(self, method) -> None:
         try:
             super()._callTestMethod(method)
-        finally:
-            timer = getattr(self, "_size_timer", None)
-            if timer is not None:
-                timer.cancel()
-        deadline = _effective_deadline(self)
-        t0 = getattr(self, "_size_t0", None)
-        if deadline is not None and t0 is not None:
-            elapsed = time.monotonic() - t0
-            if getattr(self, "_size_timed_out", False) or elapsed > deadline:
-                self.fail(
-                    f"用例 {self.id()} 超出 {self.TEST_SIZE} 尺寸截止时间："
-                    f"{elapsed:.2f}s > {deadline:g}s（可通过类属性 TEST_DEADLINE_S 合理调整或拆分用例）"
-                )
+        except BaseException:
+            self._size_prior_exc = True
+            raise
+
+    def _callTearDown(self) -> None:
+        try:
+            super()._callTearDown()
+        except BaseException:
+            self._size_prior_exc = True
+            raise
+
+    def _callCleanup(self, function, /, *args, **kwargs) -> None:
+        try:
+            super()._callCleanup(function, *args, **kwargs)
+        except BaseException:
+            if function != self._finalize_deadline:
+                self._size_prior_exc = True
+            raise
 
 
 class SmallTest(_SizedTest):
