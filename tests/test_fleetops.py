@@ -3423,6 +3423,153 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("专用池运行中 1 卡（上限 2 卡），再开 2 卡会超（开完 3 卡）", FO.op()["error"])
         self.assertEqual(self.paths(n6), [])
 
+    def test_unknown_unlisted_job_quota_enforced_across_renew_recover_open(self):
+        """#903 终审 P1 回归：run_renew（停机重开）、run_recover 与 _new_job 遇到未知未登记作业时，
+        按需实查 cli.roles 核实真实卡数；查得超限立即拦截，查询失败或无合法卡数时保守阻断且零提交。"""
+        self.remote = Remote()
+        hf = Path(os.environ["LABMON_HOSTS"])
+        hf.write_text(
+            f'[fleet]\nprivate_pools = ["{PRIV}"]\nprivate_max = 2\npublic_max = 2\n'
+            f'platform = "{self.plat.url}"\nplatform_user = "u"\n'
+            f'[[fleet.servers]]\nid = "b1"\nholder = "BB"\nssh = "root@198.51.100.27"\nport = 15002\npool = "{PUB}"\n'
+            f'[[fleet.servers]]\nid = "a1"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n',
+            encoding="utf-8",
+        )
+        c = F.conf()
+        self.assertEqual(FO.captcha(c)["code"], "q7Wz")
+        FO.SESS["captcha_at"] = 0
+        # 平台公用池已有 1 个未登记 2 卡作业（列表行不带 gpu，本地无 boot/state/platform.json 缓存），
+        # 待恢复/重开的 b1 为已停 1 卡作业，public_max=2：旧实现按 1+1<=2 漏放行，新实现须实查 roles 识出 2 卡拦截
+        clone_b1 = {
+            "taskName": "BB", "poolId": PID[PUB], "machineAmount": 1, "envMap": {},
+            "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
+            "cloneTaskRoleVOList": [{"taskRoleName": "taskRole1", "allocatedQuantity": 1, "specificationId": "s",
+                                     "imageName": REG + "ubuntu:bb", "runCmd": RUN,
+                                     "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15002"}]}],
+        }
+        clone_a1 = {
+            "taskName": "AA", "poolId": PID[PRIV], "machineAmount": 1, "envMap": {},
+            "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
+            "cloneTaskRoleVOList": [{"taskRoleName": "taskRole1", "allocatedQuantity": 1, "specificationId": "s",
+                                     "imageName": REG + "ubuntu:aa", "runCmd": RUN,
+                                     "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15001"}]}],
+        }
+        save_json(F.state_file("boot.json"), {
+            "b1": {"holder": "BB", "job": "BB", "pool": PUB, "clone": clone_b1},
+            "a1": {"holder": "AA", "job": "AA", "pool": PRIV, "clone": clone_a1},
+        })
+        self.plat.jobs = [
+            {"id": "jb1_stopped", "taskName": "BB", "poolName": PUB, "createTime": "2026-11-05 09:00:00",
+             "runningCount": 0, "port": "15002", "image": REG + "ubuntu:bb", "gpu": 1},
+            {"id": "jun_pub2", "taskName": "OTHER2", "poolName": PUB, "createTime": "2026-11-05 10:00:00",
+             "runningCount": 1, "port": "15188", "image": REG + "ubuntu:bb", "gpu": 2},
+            {"id": "ja1_stopped", "taskName": "AA", "poolName": PRIV, "createTime": "2026-11-05 09:00:00",
+             "runningCount": 0, "port": "15001", "image": REG + "ubuntu:aa", "gpu": 1},
+            {"id": "jun_priv2", "taskName": "OTHER_P2", "poolName": PRIV, "createTime": "2026-11-05 10:00:00",
+             "runningCount": 1, "port": "15189", "image": REG + "ubuntu:aa", "gpu": 2},
+        ]
+
+        # 1) run_renew（公用池停机重开）：实查 jun_pub2 roles=2 卡，2+1>2 拦截，零 submit
+        n0 = len(self.plat.calls)
+        FO.start("renew", c, "q7Wz", ids=["b1"], probe=lambda sid: ("down", "已停"),
+                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
+                 password=lambda u: "pw", pace=0, poll=0.01)
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIn("公用池已占 2 卡（全组上限 2 卡），再开 BB（1 卡）会超", FO.op()["error"])
+        self.assertEqual(self.paths(n0), [])
+        self.assertIn("/workManage/getWorkTaskInfo/jun_pub2", [p for p, *_ in self.plat.calls[n0:]])
+
+        # 2) run_recover（公用池自动拉起）：实查 jun_pub2 roles=2 卡，2+1>2 拦截，零 submit
+        n1 = len(self.plat.calls)
+        FO.start("recover", c, None, ids=["b1"], probe=self.remote.probe,
+                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
+                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000000)
+        for th in threading.enumerate():
+            if th.name == "fleet-recover":
+                th.join(10)
+        self.assertIn("公用池已占 2 卡（全组上限 2 卡），再开 BB（1 卡）会超", FO.op()["error"])
+        self.assertEqual(self.paths(n1), [])
+        self.assertIn("/workManage/getWorkTaskInfo/jun_pub2", [p for p, *_ in self.plat.calls[n1:]])
+
+        # 3) 专用池 private_max 在 run_renew（停机重开）与 run_recover 同样按唯一实现实查拦截
+        n2 = len(self.plat.calls)
+        FO.start("renew", c, None, ids=["a1"], probe=lambda sid: ("down", "已停"),
+                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
+                 password=lambda u: "pw", pace=0, poll=0.01)
+        for th in threading.enumerate():
+            if th.name == "fleet-renew":
+                th.join(10)
+        self.assertIn("专用池已占 2 卡（上限 2 卡），再开 AA（1 卡）会超", FO.op()["error"])
+        self.assertEqual(self.paths(n2), [])
+
+        n3 = len(self.plat.calls)
+        FO.start("recover", c, None, ids=["a1"], probe=self.remote.probe,
+                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
+                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000001)
+        for th in threading.enumerate():
+            if th.name == "fleet-recover":
+                th.join(10)
+        self.assertIn("专用池已占 2 卡（上限 2 卡），再开 AA（1 卡）会超", FO.op()["error"])
+        self.assertEqual(self.paths(n3), [])
+
+        # 4) 查询失败或 roles 未返回合法正整数 gpuTotal：run_renew / run_recover / _new_job 保守阻断新增占用
+        class _FailRolesCli:
+            def __init__(self, jobs_list, mode="error"):
+                self._jobs = jobs_list
+                self.mode = mode
+                self.role_calls = []
+
+            def jobs(self, name=""):
+                return [j for j in self._jobs if not name or j.get("taskName") == name]
+
+            def roles(self, jid):
+                self.role_calls.append(jid)
+                if self.mode == "error":
+                    raise P.PlatformError("平台详情超时")
+                return [{"id": "r-x", "ipAddress": IP[PUB], "portMap": {"22": "15188"}, "gpuTotal": None}]
+
+        pub_jobs = [{"id": "jun_bad", "taskName": "MYSTERY", "poolName": PUB, "runningCount": 1}]
+        cli_err = _FailRolesCli(pub_jobs, mode="error")
+        with self.assertRaises(P.PlatformError) as cm_err:
+            FO._enforce_pool_quota(cli_err, c, PUB, 1, jobs=pub_jobs, action_name="BB", suffix="；什么都没动")
+        self.assertIn("无法确认 GPU 卡数", str(cm_err.exception))
+        self.assertIn("MYSTERY", str(cm_err.exception))
+        self.assertEqual(cli_err.role_calls, ["jun_bad"])
+
+        # _unlisted_ports 已查过但 roles 无合法 gpuTotal：通过 probed_ids 去重不二次请求，且仍保守拦截
+        cli_nogpu = _FailRolesCli(pub_jobs, mode="nogpu")
+        unlisted_g: dict[str, int] = {}
+        probed: set[str] = set()
+        FO._unlisted_ports(cli_nogpu, c, pub_jobs, lambda: None, gpus_out=unlisted_g, probed_out=probed)
+        self.assertEqual(cli_nogpu.role_calls, ["jun_bad"])
+        self.assertEqual(unlisted_g, {})
+        self.assertEqual(probed, {"jun_bad"})
+        with self.assertRaises(P.PlatformError) as cm_nogpu:
+            FO._enforce_pool_quota(cli_nogpu, c, PUB, 1, jobs=pub_jobs,
+                                   unlisted_gpus=unlisted_g, probed_ids=probed, suffix="；什么都没动")
+        self.assertIn("无法确认 GPU 卡数", str(cm_nogpu.exception))
+        self.assertEqual(cli_nogpu.role_calls, ["jun_bad"])  # 去重生效，零重复平台请求
+
+        # 端到端通过 run_recover 验证 roles 缺合法 gpuTotal 时保守拦截且零 submit
+        self.plat.jobs = [
+            {"id": "jb1_stopped", "taskName": "BB", "poolName": PUB, "createTime": "2026-11-05 09:00:00",
+             "runningCount": 0, "port": "15002", "image": REG + "ubuntu:bb", "gpu": 1},
+            {"id": "jun_nogpu", "taskName": "MYSTERY", "poolName": PUB, "createTime": "2026-11-05 10:00:00",
+             "runningCount": 1, "port": "15188", "image": REG + "ubuntu:bb", "gpu": None},
+        ]
+        n4 = len(self.plat.calls)
+        FO.start("recover", c, None, ids=["b1"], probe=self.remote.probe,
+                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
+                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000002)
+        for th in threading.enumerate():
+            if th.name == "fleet-recover":
+                th.join(10)
+        self.assertIn("无法确认 GPU 卡数", FO.op()["error"])
+        self.assertIn("MYSTERY", FO.op()["error"])
+        self.assertEqual(self.paths(n4), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -437,12 +437,16 @@ def parse_gpus(val) -> int | None:
     return n
 
 
-def gpus_of_clone(c: dict | None) -> int:
-    """从克隆配置读取 GPU 总卡数（汇总 cloneTaskRoleVOList 各角色 allocatedQuantity，单角色兼容原语义；显式 0 计 0，无正数时整体回落 1）。"""
+def _clone_gpu_info(c: dict | None) -> tuple[int | None, int]:
+    """解析克隆配置的 GPU 总卡数与正 GPU 角色个数（唯一实现，#903）：
+    返回 (total_gpus, positive_role_count)：
+    - 无 cloneTaskRoleVOList 或无正整数 role 时返回 (None, 0)（由 gpus_of_clone 统一回落 1，server_gpus 则继续穿透后续来源）；
+    - 显式 0 辅助 role 计 0，不计入 positive_role_count。"""
     roles = (c or {}).get("cloneTaskRoleVOList") or []
     if not roles:
-        return 1
+        return None, 0
     total = 0
+    pos_roles = 0
     for role in roles:
         v = role.get("allocatedQuantity") if isinstance(role, dict) else None
         if _opt_int(v) == 0:
@@ -450,7 +454,13 @@ def gpus_of_clone(c: dict | None) -> int:
         g = _pos_gpus(v)
         if g is not None:
             total += g
-    return total or 1
+            pos_roles += 1
+    return (total, pos_roles) if total > 0 else (None, 0)
+
+
+def gpus_of_clone(c: dict | None) -> int:
+    """从克隆配置读取 GPU 总卡数（汇总 cloneTaskRoleVOList 各角色 allocatedQuantity，单角色兼容原语义；显式 0 计 0，无正数时整体回落 1）。"""
+    return _clone_gpu_info(c)[0] or 1
 
 
 def _opt_int(v) -> int | None:
@@ -477,22 +487,30 @@ def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
                 fallback_host: dict | None = None, default: int | None = 1) -> int | None:
     """单台平台服务器/自用主机占用 GPU 卡数的唯一实现（#903）：
     1) 优先取实时采集 sample.gpus 长度（或新鲜工作台快照 host.status.info.gpus 长度）；
+       若 boot.json 的 clone 包含多个正 GPU role（多容器/多角色作业），单容器探测仅反映单个容器卡数，
+       总卡数保底取 max(clone_gpus, live_gpus) 绝不向下覆盖；
     2) 离线或尚未探到时回退 boot.json 中 clone 的 allocatedQuantity 汇总（gpus_of_clone）；
     3) 若 boot.json 无 clone 但有合法 gpu 字段（如核对/导入的 gpuTotal），取该值；
     4) 再回退历史探测样本 fallback_sample.gpus 或过期快照 fallback_host.status.info.gpus 长度；
     5) 缺省返回 default（默认 1；传 None 供上层继续回退 cached_gpu 等来源）。"""
+    clone = boot_rec.get("clone") if isinstance(boot_rec, dict) else None
+    clone_gpus, pos_roles = _clone_gpu_info(clone if isinstance(clone, dict) else None)
+    live_gpus: int | None = None
     if isinstance(sample, dict):
         gs = sample.get("gpus")
         if isinstance(gs, list) and len(gs) > 0:
-            return len(gs)
-    if isinstance(host, dict):
+            live_gpus = len(gs)
+    if live_gpus is None and isinstance(host, dict):
         gs = ((host.get("status") or {}).get("info") or {}).get("gpus")
         if isinstance(gs, list) and len(gs) > 0:
-            return len(gs)
+            live_gpus = len(gs)
+    if live_gpus is not None:
+        if pos_roles > 1 and clone_gpus is not None:
+            return max(clone_gpus, live_gpus)
+        return live_gpus
+    if clone_gpus is not None:
+        return clone_gpus
     if isinstance(boot_rec, dict):
-        clone = boot_rec.get("clone")
-        if isinstance(clone, dict) and (clone.get("cloneTaskRoleVOList") or []):
-            return gpus_of_clone(clone)
         bg = _pos_gpus(boot_rec.get("gpu"))
         if bg is not None:
             return bg

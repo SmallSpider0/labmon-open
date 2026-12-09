@@ -254,6 +254,12 @@ def parse_jobjson(text: str) -> dict:
     return json.loads(re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
 
 
+def _roles_gpu_total(roles: list[dict] | None) -> int | None:
+    """从平台作业角色列表（workTaskRoleVOList / cli.roles 返回）汇总正整数 gpuTotal 总卡数；无合法正整数时返回 None。"""
+    vals = [g for role in (roles or []) if isinstance(role, dict) and (g := FB._pos_gpus(role.get("gpuTotal"))) is not None]
+    return sum(vals) if vals else None
+
+
 def from_detail(d: dict) -> dict:
     """作业详情（Json 文件，或 getWorkTaskInfo 的返回）→ 开机参数里的字段。
     多 role 作业存在正整数 gpuTotal 时汇总为总卡数，单 role 行为完全兼容原语义。"""
@@ -265,8 +271,8 @@ def from_detail(d: dict) -> dict:
             pm = json.loads(pm)
         except ValueError:
             pm = {}
-    gpu_vals = [g for role in roles if (g := FB._pos_gpus(role.get("gpuTotal"))) is not None]
-    gpu = sum(gpu_vals) if len(roles) > 1 and gpu_vals else r.get("gpuTotal")
+    multi_gpu = _roles_gpu_total(roles) if len(roles) > 1 else None
+    gpu = multi_gpu if multi_gpu is not None else r.get("gpuTotal")
     out = {"image": r.get("imageName"), "ip": r.get("ipAddress"), "ports": {str(k): str(v) for k, v in pm.items()},
            "cpu": r.get("cpuCoreNumber"), "memory": r.get("memory"), "disk": r.get("hardDisk"), "gpu": gpu,
            "container": r.get("containerId"), "role_id": r.get("id"), "pool": d.get("poolName"), "created": d.get("createTime"),
@@ -652,7 +658,7 @@ def find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | No
 def _job_gpus(j: dict | None, *, detail: dict | None = None, boot_rec: dict | None = None,
               state_rec: dict | None = None, host: dict | None = None, cached_gpu=None,
               default: int | None = 1) -> int | None:
-    """平台运行中作业占用 GPU 卡数的唯一实现（reconcile / _quota / public_running 共用，#903）：
+    """平台运行中作业占用 GPU 卡数的唯一实现（reconcile / _quota / _enforce_pool_quota 共用，#903）：
     1) 优先取本次详情 detail["gpu"]（from_detail 或 _unlisted_ports 刚读回的 gpuTotal 汇总）；
     2) 其次取作业行自身携带的正整数 gpuTotal / allocatedQuantity / gpu；
     3) 其次复用 fleetboot.server_gpus(default=None)（实时采集 sample/新鲜 host.gpus → boot.json clone 汇总/gpu → 历史样本/快照）；
@@ -687,7 +693,7 @@ def _job_gpus(j: dict | None, *, detail: dict | None = None, boot_rec: dict | No
 
 
 def _quota_context(cfg: dict) -> dict:
-    """为 _quota / public_running 组装一次性的本地查找表（boot.json / state.json / snapshot / platform.json），避免循环内重复读盘。"""
+    """为 _quota / _enforce_pool_quota 组装一次性的本地查找表（boot.json / state.json / snapshot / platform.json），避免循环内重复读盘。"""
     boots = boot()
     sts = F._load_state()
     hosts_by_id = {e["id"]: e for e in (snapshot() or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
@@ -1362,12 +1368,16 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     return "平台上什么都没动。"
 
 
-def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *, unlisted_gpus: dict | None = None) -> tuple[int, dict[str, int]]:
-    """平台运行中作业按专用/公用池汇总占用 GPU 总卡数（_quota 与 public_running 共用唯一实现，#903）。"""
+def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
+                       unlisted_gpus: dict | None = None,
+                       return_unknown: bool = False):
+    """平台运行中作业按专用/公用池汇总占用 GPU 总卡数（_quota 与 _enforce_pool_quota 共用唯一实现，#903）。
+    本地及 unlisted_gpus 均无确切卡数的作业按至少 1 卡计入下界，并在 return_unknown=True 时额外返回这些未知作业列表。"""
     ctx = _quota_context(cfg)
     extra_g = unlisted_gpus or {}
     total = 0
     by_jid: dict[str, int] = {}
+    unknown: list[dict] = []
     for j in jobs:
         if not _running(j) or FB.is_private(cfg, j.get("poolName") or "") != priv:
             continue
@@ -1381,16 +1391,94 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *, unlisted_gpus
         host = ctx["hosts"].get(sid) if sid else None
         live_u = extra_g.get(j.get("id")) if j.get("id") in extra_g else extra_g.get(jid)
         detail = {"gpu": live_u} if live_u is not None else None
-        g = _job_gpus(j, detail=detail, boot_rec=boot_rec, state_rec=state_rec, host=host, cached_gpu=ctx["plat_gpu"].get(jid))
+        g_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, state_rec=state_rec,
+                            host=host, cached_gpu=ctx["plat_gpu"].get(jid), default=None)
+        if g_known is None:
+            unknown.append(j)
+            g = 1
+        else:
+            g = g_known
         total += g
         if jid:
             by_jid[jid] = g
-    return total, by_jid
+    return (total, by_jid, unknown) if return_unknown else (total, by_jid)
 
 
-def public_running(cli: P.Client, cfg: dict) -> int:
-    """平台上公用池当前运行中作业占用的 GPU 总卡数（与 _quota 同口径，#903）。"""
-    return _pool_running_gpus(cli.jobs(), cfg, False)[0]
+def _resolve_unknown_job_gpus(cli: P.Client, unknown: list[dict], *,
+                              human=lambda: None, skip_ids: set[str] | None = None) -> tuple[dict[str, int], list[dict]]:
+    """按需向平台实查缺少本地卡数缓存的运行中作业真实 GPU 总卡数（唯一实现，#903）：
+    - 仅查传入的未知作业（跳过已查过的 skip_ids），严守不连刷平台红线；
+    - 遇 AuthError 立即上抛，遇网络/平台错误或未返回合法正整数 gpuTotal 时记入 unresolved，绝不重试。"""
+    resolved: dict[str, int] = {}
+    unresolved: list[dict] = []
+    skipped = skip_ids or set()
+    for j in unknown:
+        jid = str(j.get("id") or "")
+        if not jid or jid in skipped:
+            unresolved.append(j)
+            continue
+        human()
+        try:
+            g = _roles_gpu_total(cli.roles(j["id"]))
+        except P.AuthError:
+            raise
+        except Exception:  # noqa: BLE001 — 单次只读查询失败即保守阻断，绝不重试
+            g = None
+        if g is None:
+            unresolved.append(j)
+        else:
+            resolved[jid] = g
+    return resolved, unresolved
+
+
+def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
+                        jobs: list[dict], old_jid=None, old_fallback_gpus: int = 0,
+                        unlisted_gpus: dict | None = None, probed_ids: set[str] | None = None,
+                        human=lambda: None, action_name: str | None = None,
+                        suffix: str = "；什么都没动") -> tuple[int, int | None, bool]:
+    """即将新增平台占用前的统一 GPU 卡数配额门禁（run_renew 停机重开、run_recover、_new_job 共用唯一实现，#903）：
+    1) 先按本地缓存与已有实查结果算下界，已超限则立刻拦截（零额外平台请求）；
+    2) 若目标池类仍有未知卡数的运行中作业，按需逐个实查 cli.roles 汇总真实总卡数后复核；
+    3) 若仍有无法确认卡数的未知作业，保守阻断新增占用并给出明确中文提示，严防静默按 1 卡放行突破上限。"""
+    priv = FB.is_private(cfg, pool)
+    lim = cfg.get("private_max") if priv else cfg.get("public_max")
+    n, by_jid, unknown = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=unlisted_gpus, return_unknown=True)
+    if lim is None:
+        return n, lim, priv
+    old_key = str(old_jid) if old_jid is not None and str(old_jid) else None
+    old_gpus = (by_jid.get(old_key) if old_key else 0) or old_fallback_gpus
+
+    def _raise_over(cur_n: int, cur_after: int) -> None:
+        kind_s = "专用" if priv else "公用"
+        if action_name is not None:
+            lim_s = "上限" if priv else "全组上限"
+            raise P.PlatformError(f"{kind_s}池已占 {cur_n} 卡（{lim_s} {lim} 卡），再开 {action_name}（{add_gpus} 卡）会超{suffix}")
+        raise P.PlatformError(f"{kind_s}池运行中 {cur_n} 卡（上限 {lim} 卡），再开 {add_gpus} 卡会超（开完 {cur_after} 卡）{suffix}")
+
+    after = max(0, n - old_gpus) + add_gpus
+    if after > lim:
+        _raise_over(n, after)
+    todo = [j for j in unknown if not (old_key and str(j.get("id") or "") == old_key)]
+    if not todo:
+        return n, lim, priv
+    resolved, unresolved = _resolve_unknown_job_gpus(cli, todo, human=human, skip_ids=probed_ids)
+    merged = {**(unlisted_gpus or {}), **resolved}
+    n2, by_jid2 = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=merged)
+    old_gpus2 = (by_jid2.get(old_key) if old_key else 0) or old_fallback_gpus
+    after2 = max(0, n2 - old_gpus2) + add_gpus
+    if after2 > lim:
+        _raise_over(n2, after2)
+    if unresolved:
+        names = "、".join(str(j.get("taskName") or j.get("id") or "?") for j in unresolved[:3])
+        if len(unresolved) > 3:
+            names += f" 等 {len(unresolved)} 个作业"
+        kind_s = "专用" if priv else "公用"
+        lim_s = "上限" if priv else "全组上限"
+        raise P.PlatformError(
+            f"{kind_s}池存在无法确认 GPU 卡数的运行中作业（{names}），"
+            f"为避免超过{lim_s} {lim} 卡已中止操作；请先「与平台核对」或在平台确认后再试{suffix}"
+        )
+    return n2, lim, priv
 
 
 def keepalive(s: dict, cfg: dict, ssh_fn, poll: float, wait_s: float) -> str:
@@ -1459,18 +1547,19 @@ def run_renew(cfg: dict, cli: P.Client, code: str | None, ids: list[str], ack=()
         r.step("；".join(notes))
         for s, j, c, stopped in plan:
             cur, sid, name = s, s["id"], s["job"]
-            if s.get("mine"):
-                R.begin(sid)                         # 停旧作业前记下本地文件依赖，续租后据此决定放不放行
             if stopped:
-                if s["pool"] not in cfg["private_pools"] and cfg.get("public_max") is not None:
+                priv_p = FB.is_private(cfg, s["pool"])
+                if (cfg.get("private_max") if priv_p else cfg.get("public_max")) is not None:
                     r.human()
-                    n = public_running(cli, cfg)
-                    req_gpus = FB.gpus_of_clone(c)
-                    if n + req_gpus > cfg["public_max"]:
-                        raise P.PlatformError(f"公用池已占 {n} 卡（全组上限 {cfg['public_max']} 卡），再开 {name}（{req_gpus} 卡）会超")
+                    _enforce_pool_quota(cli, cfg, s["pool"], FB.gpus_of_clone(c),
+                                        jobs=cli.jobs(), human=r.human, action_name=name, suffix="")
+                if s.get("mine"):
+                    R.begin(sid)                         # 停旧作业或重开前记下本地文件依赖，续租后据此决定放不放行
                 _srv(sid, stopped=True)
                 r.step("作业已被平台停掉，跳过")
             else:
+                if s.get("mine"):
+                    R.begin(sid)                         # 停旧作业前记下本地文件依赖，续租后据此决定放不放行
                 stop_job(r, cli, sid, j, name, wait_s, poll)
                 r.step(f"{_created(j)} 创建的已停")
             r.human()
@@ -1546,12 +1635,11 @@ def run_recover(cfg: dict, cli: P.Client, code: str | None, ids: list[str], pass
         c = (boot().get(sid) or {}).get("clone")
         if not c or (c.get("taskName") != s["job"]) or not P.clone_port_ok(c, s["port"]):
             raise P.PlatformError(f"{label} 的开机参数缺少有效克隆配置（作业名 {s['job']}，端口 22→{s['port']}）；什么都没动")
-        if s["pool"] not in cfg["private_pools"] and cfg.get("public_max") is not None:
+        priv_p = FB.is_private(cfg, s["pool"])
+        if (cfg.get("private_max") if priv_p else cfg.get("public_max")) is not None:
             r.human()
-            n = public_running(cli, cfg)
-            req_gpus = FB.gpus_of_clone(c)
-            if n + req_gpus > cfg["public_max"]:
-                raise P.PlatformError(f"公用池已占 {n} 卡（全组上限 {cfg['public_max']} 卡），再开 {s['job']}（{req_gpus} 卡）会超；什么都没动")
+            _enforce_pool_quota(cli, cfg, s["pool"], FB.gpus_of_clone(c),
+                                jobs=cli.jobs(), human=r.human, action_name=s["job"], suffix="；什么都没动")
         r.step(f"{s['job']}（{s['pool']}，端口 22→{s['port']}）")
         if s.get("mine"):
             R.begin(sid)
@@ -1653,9 +1741,10 @@ def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None
 
 
 def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lambda m: None,
-                    gpus_out: dict | None = None) -> list[tuple[str, int]]:
+                    gpus_out: dict | None = None, probed_out: set[str] | None = None) -> list[tuple[str, int]]:
     """平台上运行中、看板没登记的作业占的端口（各取一次详情，每次隔几秒）：挑端口时避开。note(文字)：进度写给页面看。
-    gpus_out：可选 dict，顺带写入各未登记作业从 roles 读到的 GPU 卡数汇总（零额外平台请求，供 _new_job 复核多卡配额）。"""
+    gpus_out：可选 dict，顺带写入各未登记作业从 roles 读到的 GPU 卡数汇总（零额外平台请求，供 _new_job 复核多卡配额）；
+    probed_out：可选 set，记录已调用过 cli.roles 的作业 ID，避免配额复核阶段重复查询同一作业。"""
     known = {e.get("job_id") for e in boot().values()}
     own = {h.get("platform_job") for h in active_hosts() if h.get("platform_job")}
     todo = [j for j in jobs if _running(j) and j.get("id") not in known and j.get("taskName") not in own]
@@ -1664,16 +1753,16 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lamb
         note(f"读第 {k}/{len(todo)} 个未登记作业（{j.get('taskName')}）的端口")
         human()
         roles = cli.roles(j["id"])
-        g_sum = 0
         for role in roles:
             d = from_detail({"workTaskRoleVOList": [role]})
             node = FB.ext_host(d.get("ip"), cfg)
             out += [(node, int(v)) for v in (d.get("ports") or {}).values() if node and str(v).isdigit()]
-            rg = FB._pos_gpus(d.get("gpu"))
-            if rg is not None:
-                g_sum += rg
-        if gpus_out is not None and g_sum > 0 and j.get("id"):
-            gpus_out[str(j["id"])] = g_sum
+        jid = str(j.get("id") or "")
+        if probed_out is not None and jid:
+            probed_out.add(jid)
+        g_sum = _roles_gpu_total(roles)
+        if gpus_out is not None and g_sum is not None and jid:
+            gpus_out[jid] = g_sum
     return out
 
 
@@ -1735,13 +1824,15 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
                                           [j.get("taskName") for j in jobs if _running(j) and (not oj or j.get("id") != oj.get("id"))]))
     nodes = FB.pool_nodes(cfg, pl)
     unlisted_gpus: dict[str, int] = {}
-    used = FB.used_ports(cfg, _unlisted_ports(cli, cfg, jobs, r.human, lambda m: r.mark("run", m), gpus_out=unlisted_gpus))
-    if lim is not None and any(v > 1 for v in unlisted_gpus.values()):
-        n2, _, _, by_jid2 = _quota(jobs, cfg, pl, unlisted_gpus=unlisted_gpus, return_map=True)
-        old_gpus2 = (by_jid2.get(str(oj.get("id") or "")) if oj else None) or (orig_gpus if old else 0)
-        after2 = max(0, n2 - (old_gpus2 if old else 0)) + final_gpus
-        if after2 > lim:
-            raise P.PlatformError(f"{'专用' if priv else '公用'}池运行中 {n2} 卡（上限 {lim} 卡），再开 {final_gpus} 卡会超（开完 {after2} 卡）；什么都没动")
+    probed_ids: set[str] = set()
+    used = FB.used_ports(cfg, _unlisted_ports(cli, cfg, jobs, r.human, lambda m: r.mark("run", m),
+                                              gpus_out=unlisted_gpus, probed_out=probed_ids))
+    if lim is not None:
+        _enforce_pool_quota(cli, cfg, pl, final_gpus, jobs=jobs,
+                            old_jid=oj.get("id") if (old and oj) else None,
+                            old_fallback_gpus=orig_gpus if old else 0,
+                            unlisted_gpus=unlisted_gpus, probed_ids=probed_ids,
+                            human=r.human, suffix="；什么都没动")
     port, why = FB.pick_port(cfg, nodes, used, int(prev["port"]) if prev else FB.back_port(cfg, pl, name), [(old["ssh"], old["port"])] if old else [], tcp,
                              what="原端口" if prev else "上次的端口")
     img, cmd, _ = FB.settings_of(pp)

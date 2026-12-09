@@ -2790,6 +2790,104 @@ class FleetGpuQuotaTest(unittest.TestCase):
         chk_0_0 = FB.check(fake_cli, c_0_0)
         self.assertTrue(any(x["item"] == "GPU 卡数" and x["ok"] is False for x in chk_0_0))
 
+    def test_multi_gpu_role_not_overridden_by_single_container_probe(self):
+        """#903 终审 P2 回归：多 GPU role 作业在线探测单容器卡数时，绝不压低总卡数（覆盖 server_gpus/view/quota_usage/preview/自用主机）。"""
+        from labmon import fleetboot as FB
+        from labmon import fleetops as FO
+        from tests.fixtures import fake_status, fleet_cfg
+
+        clone_2x2 = {
+            "taskName": "AA", "poolId": "p1", "machineAmount": 1, "envMap": {},
+            "cloneStorageVolumeVOList": [{"mountPath": "/root/data1", "perm": "rw", "storagePath": "/nfs/x"}],
+            "cloneTaskRoleVOList": [
+                {"taskRoleName": "r1", "allocatedQuantity": 2, "specificationId": "s4", "imageName": "r/img:v1",
+                 "runCmd": "sleep infinity", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15001"}]},
+                {"taskRoleName": "r2", "allocatedQuantity": 2, "specificationId": "s4", "imageName": "r/img:v1",
+                 "runCmd": "sleep infinity", "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15002"}]},
+            ],
+        }
+        clone_1pos_1zero = {
+            "taskName": "BB", "poolId": "p1",
+            "cloneTaskRoleVOList": [{"allocatedQuantity": 4}, {"allocatedQuantity": 0}],
+        }
+        clone_zero_only = {
+            "taskName": "ZZ", "poolId": "p1",
+            "cloneTaskRoleVOList": [{"allocatedQuantity": 0}, {"allocatedQuantity": None}],
+        }
+
+        # 1) 直接测 server_gpus：2x2 多 GPU role 在线单容器探到 2 卡（sample 或新鲜 host）仍计 4 卡；
+        #    若单容器异常探到 6 卡取 max(4, 6)=6；单正 GPU role（含 0 卡辅助 role）仍优先取新鲜实时探测卡数
+        live_2_sample = {"gpus": [{"i": 0}, {"i": 1}]}
+        live_6_sample = {"gpus": [{"i": i} for i in range(6)]}
+        live_2_host = {"id": "m2", "worker_up": True, "age": 5, "status": fake_status(info={"gpus": [{"i": 0}, {"i": 1}]})}
+        self.assertEqual(FB.server_gpus(sample=live_2_sample, boot_rec={"clone": clone_2x2}), 4)
+        self.assertEqual(FB.server_gpus(host=live_2_host, boot_rec={"clone": clone_2x2}), 4)
+        self.assertEqual(FB.server_gpus(sample=live_6_sample, boot_rec={"clone": clone_2x2}), 6)
+        self.assertEqual(FB.server_gpus(sample=live_2_sample, boot_rec={"clone": clone_1pos_1zero}), 2)
+        # clone 缺失正整数 allocatedQuantity 时，gpus_of_clone 仍回落 1，而 server_gpus 穿透到 boot_rec["gpu"]
+        self.assertEqual(FB.gpus_of_clone(clone_zero_only), 1)
+        self.assertEqual(FB.server_gpus(boot_rec={"clone": clone_zero_only, "gpu": 3}), 3)
+        self.assertIsNone(FB.server_gpus(boot_rec={"clone": clone_zero_only}, default=None))
+
+        # 2) 端到端集成：组内服务器（探针 sample 2 卡）与自用主机（新鲜 worker 快照 2 卡）均为 2x2 多 role 作业
+        self.hf.write_text(
+            '[fleet]\nprivate_pools = ["P"]\nprivate_max = 4\npublic_max = 4\n'
+            '[[fleet.servers]]\nid = "s2x2"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "P"\n'
+            '[[hosts]]\nid = "m2x2"\nlabel = "自用多角色"\nssh = "root@198.51.100.27"\nport = 15003\n'
+            'platform_pool = "U"\nplatform_job = "ME"\n',
+            encoding="utf-8",
+        )
+        c_cfg = fleet_cfg(
+            private_pools=["P"], private_max=4, public_max=4,
+            servers=[{"id": "s2x2", "holder": "AA", "job": "AA", "ssh": "root@198.51.100.29", "port": 15001, "pool": "P"}],
+        )
+        save_json(F.state_file("boot.json"), {
+            "s2x2": {"job_id": "j_s2x2", "holder": "AA", "job": "AA", "pool": "P", "ip": "198.51.100.29", "clone": clone_2x2},
+            "m2x2": {"job_id": "j_m2x2", "holder": "ME", "job": "ME", "pool": "U", "ip": "198.51.100.27",
+                     "clone": {**clone_2x2, "taskName": "ME", "poolId": "p2"}},
+        })
+        # s2x2 通过探针在线采到单容器 2 卡
+        F.tick(T0, lambda s, scan=None: (self._raw_ngpu(2), None), c_cfg, force="s2x2")
+        # m2x2 通过 worker 新鲜快照报单容器 2 卡
+        snap_hosts = [{
+            "id": "m2x2", "label": "自用多角色", "worker_up": True, "age": 5, "lan_off": False,
+            "status": fake_status(info={"gpus": [{"i": 0}, {"i": 1}]}),
+        }]
+        save_json(F.state_file("snapshot.json"), {"t": T0, "hosts": snap_hosts})
+
+        v = FV.view(snap_hosts, T0, c_cfg)
+        self.assertEqual(v["servers"][0]["gpus"], 4)
+        self.assertEqual(v["mine"][0]["gpus"], 4)
+        self.assertEqual((v["quota"]["private"], v["quota"]["public"]), (4, 4))
+        q = FB.quota_usage(c_cfg, hosts=snap_hosts)
+        self.assertEqual((q["private"], q["public"], q["by_id"]["s2x2"], q["by_id"]["m2x2"]), (4, 4, 4, 4))
+
+        # preview 在线单容器探到 2 卡时，专用池已占仍按 4 卡核算，再开 1 卡（2x2 模板开完或 1 卡开完）必拦截
+        FB.set_defaults("r/img:v1", "sleep infinity")
+        pv = FB.preview(c_cfg, "open", None, "CC", "P", tcp=lambda n, p: False, gpus=1)
+        q_item = next(x for x in pv["items"] if x["item"] == "配额")
+        self.assertFalse(q_item["ok"], q_item)
+        self.assertIn("开完 6 卡（上限 4 卡）", q_item["note"])
+
+        # fleetops._job_gpus 与 _pool_running_gpus 消费同一 server_gpus 口径，同样按 4 卡核算
+        self.assertEqual(
+            FO._job_gpus({"id": "j_s2x2", "taskName": "AA", "poolName": "P"},
+                         boot_rec={"clone": clone_2x2}, state_rec={"sample": live_2_sample}),
+            4,
+        )
+        self.assertEqual(
+            FO._job_gpus({"id": "j_m2x2", "taskName": "ME", "poolName": "U"},
+                         boot_rec={"clone": clone_2x2}, host=snap_hosts[0]),
+            4,
+        )
+        tot_priv, by_priv = FO._pool_running_gpus(
+            [{"id": "j_s2x2", "taskName": "AA", "poolName": "P", "runningCount": 1}], c_cfg, True,
+        )
+        tot_pub, by_pub = FO._pool_running_gpus(
+            [{"id": "j_m2x2", "taskName": "ME", "poolName": "U", "runningCount": 1}], c_cfg, False,
+        )
+        self.assertEqual((tot_priv, by_priv["j_s2x2"], tot_pub, by_pub["j_m2x2"]), (4, 4, 4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()
