@@ -959,4 +959,43 @@ module.exports = function register(ctx) {
     const noFeat = run(C, `hostFeatures(D.hosts[0]).find(x => !x.ok)`);
     if (noFeat) has(drwSelf, run(C, `esc(${JSON.stringify(noFeat.why)})`), "hostDrawer 应展示单源生成的不支持中文原因");
   });
+
+  t("common", "#889 PR3 多卡共用纯函数唯一实现收口在 common.js，旧平行实现已删，卡型/借用/nofit/显存分布口径一致", () => {
+    for (const n of ["finiteNum", "jobGpuCount", "gpuShortName", "gpuModelSummary", "holdSummaryText", "hostHoldSummary", "gpuIndexList", "gpuIndexText", "hostGpuCards", "vramDistInfo", "vramDistHtml"]) {
+      once(n);
+    }
+    ok(!ovSrc.includes("function poolGpuShort"), "sched.js 旧 poolGpuShort 应已删除并统一复用 common.js gpuShortName");
+    ok(!pgSrc.includes("r.busy[g.index]"), "page.html 不得再以物理 g.index 作 r.busy 数组下标");
+    const C = ovCtx(OV, RR);
+    // finiteNum 与 jobGpuCount：真实 usage_rec 的 gpu 是字符串卡型名，卡数应取 gpus.length / ngpu / g.length / gpu_n
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100-SXM4-40GB", gpus: ["G0", "G1", "G2", "G3"]}) === 4`), "真实 usage_rec 4卡应返回 4");
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100", ngpu: 2}) === 2`), "SQLite usage ngpu=2 应返回 2");
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100", gpus: []}) === 0`), "纯 CPU 任务 gpus=[] 应返回 0");
+    ok(run(C, `finiteNum(null) === null && finiteNum(undefined) === null && finiteNum("") === null && finiteNum(false) === null && finiteNum(0) === 0 && finiteNum("12.5") === 12.5`), "finiteNum 应严格区分空值与 0");
+    ok(run(C, `vramDistInfo({use: {vram: null, vram_peak: null, vram_card_peak: null, vram_by: {"0": null}}}) === null`), "全 null 显存不得误算出 0 GiB 分布");
+    ok(run(C, `vramDistHtml({gpus: [], gpu_n: 0, use: {vram: 0, vram_peak: 0, vram_card_peak: 0}}) === ""`), "纯 CPU 任务不应渲染多卡显存分布");
+    ok(run(C, `vramDistHtml({gpus: ["G0"], gpu_n: 1, use: {vram: 10240, vram_peak: 10240, vram_card_peak: 10240}}) === ""`), "普通单卡任务不应渲染多卡显存分布");
+    ok(run(C, `hostHoldSummary({status: {info: {gpus: [{i: 0, uuid: "G0"}]}, room: {holds: {k: {cards: ["G0"], until: null}}}}})[0].until === null`), "hostHoldSummary 兜底 until:null 不得误转为 0");
+    ok(!run(C, `keepText({vram: null, ram: 16, cpu: 4}, false, 4)`).includes("0 GiB"), "keepText vram=null 不得误算为 0 GiB");
+    ok(run(C, `gpuModelSummary([{name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}])`) === "A100 ×4", "同构 4 卡应归并为 A100 ×4");
+    ok(run(C, `gpuModelSummary([{name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA L40"}, {name: "NVIDIA L40"}])`) === "2×A100 + 2×L40", "异构 4 卡应归并为 2×A100 + 2×L40");
+    // keepText：单卡向后兼容，多卡明确区分每卡预留与 N 卡合计
+    const k1 = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, false, 1)`);
+    const k4 = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, false, 4)`);
+    const k4s = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, true, 4)`);
+    has(k1, "显存 6 GiB", "单卡 keepText 应保持向后兼容");
+    ok(!k1.includes("共留"), "单卡 keepText 不应赘述合计");
+    has(k4, "给对方留每卡显存 6 GiB（4 卡共留 24 GiB）", "多卡 keepText 应标清每卡预留与全卡合计");
+    has(k4, "整机内存 16 GiB", "多卡 keepText 应标清整机内存");
+    has(k4s, "每卡显存 6 GiB（4 卡共留 24 GiB）", "多卡 short keepText 应标清每卡与合计");
+    // waitStateMeta：细化 nofit_reason
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "no_host"}).label`) === "无匹配规格");
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "drain"}).label`) === "匹配机维护");
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "offline"}).label`) === "匹配机离线");
+    // vramDistInfo：显存明显不均衡判定与最重卡高亮
+    const dUnbal = run(C, `vramDistInfo({vram: 36864, vram_by: {"0": 22528, "1": 14336}, vram_card_peak: 23552})`);
+    ok(dUnbal && dUnbal.unbalanced === true && dUnbal.maxCard.idx === 0 && dUnbal.cardPeakMb === 23552, "22G vs 14G 应判定显存不均衡并标出最重卡 #0");
+    const dBal = run(C, `vramDistInfo({vram: 28672, vram_by: {"0": 14336, "1": 14336}})`);
+    ok(dBal && dBal.unbalanced === false, "14G vs 14G 不应误报不均衡");
+  });
 };

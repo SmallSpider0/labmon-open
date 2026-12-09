@@ -87,12 +87,17 @@ details.rgrp[open] > summary::before { content: "▾"; }
 .cols.stack .rjobs .jr { padding: 3px 0; min-width: 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 45%, transparent); grid-template-columns: minmax(70px, 1fr) minmax(0, 9.5em) 64px 136px; }
 .cols.stack .rfull { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(430px, 100%), 1fr)); gap: 8px 16px; margin-top: 6px; align-items: start; }
 .cols.stack .rfull .job { border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .hgrp { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .card > .row + .hgrp { border-top: 0; padding-top: 0; }
-.hhd { flex-wrap: wrap; gap: 6px 12px; }
+.hhd { flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .hgrp .minis { margin-top: 6px; }
 .chip { background: var(--soft); border-radius: 6px; padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
+.vram-dist { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; vertical-align: middle; }
+.vram-pill { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 5px; font-size: 11px; line-height: 17px; background: var(--soft); color: var(--fg); border: 1px solid var(--line); white-space: nowrap; }
+.vram-pill.hi { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--warn); font-weight: 650; }
+.j-mg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; font-size: 11.5px; }
+.tag-sm { font-size: 10.5px; padding: 0 5px; line-height: 16px; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; flex: none; }
 .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11.5px; padding: 2px 9px; cursor: pointer; }
 .seg button.on { background: var(--soft); color: var(--fg); font-weight: 600; }
@@ -763,7 +768,8 @@ function kpis() {
     end ? ts(end) : "—", meter, sub, doneHover));
 
   // 2) GPU 与 3) 显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
-  const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map(g => ({...g, host: h})) : []);
+  // 保留每张卡在所属主机 h.gpus 内的位置下标 _gi，修复非连续卡号下按物理编号索引错位取值的 Bug（#889）
+  const gl = D.hosts.flatMap(h => h.ok ? (h.gpus || []).map((g, gi) => ({...g, _gi: gi, host: h})) : []);
   const hostColorIdx = new Map();
   gl.forEach((g, k) => { if (!hostColorIdx.has(g.host.id)) hostColorIdx.set(g.host.id, k); });
   if (gl.length) {
@@ -773,7 +779,7 @@ function kpis() {
     const dot = (k, txt) => `<span class="nw"><span class="cdot" style="background:${CC[k % CC.length]}"></span> ${txt}</span>`;
     // 利用率：近 10 分钟的吃满程度（只有保活时按 0，worker 的 10 秒样本，#51、#665），utilText 出字；曲线同样是各卡近 10 分钟平均
     const series = gl.map((g, k) => ({name: gl.length > 1 ? gname(g) : "", color: CC[k % CC.length],
-      pts: HIST(g.host.id).filter(r => r.busy && r.busy[g.index] != null).map(r => [r.t, r.busy[g.index]])}));
+      pts: HIST(g.host.id).filter(r => r.busy && r.busy[g._gi] != null).map(r => [r.t, r.busy[g._gi]])}));
     const ut = g => utilText(gpuBusy(g.host, g.index), g.util), U = utilText(utilAvg(gl.map(g => gpuBusy(g.host, g.index)), gl.map(g => g.util)));
     const mine = utilMine(D.gpu_mine);
     // 卡与显存是整台主机的（含同机别的项目与 labmon 之外的进程）：本项目没任务在跑时写明，免得看成自己的
@@ -1908,7 +1914,12 @@ function laneRow(l, hb, y, h, c, used, pk) {
   const drawJob = (j, a0, e0, k) => {
     const xa = c.X(Math.max(a0, c.t0)), xe = c.X(Math.min(e0, c.t1)), w = Math.max(1.5, xe - xa - 1.5);
     const col = j.status === "failed" ? (j.killed ? "var(--warn)" : "var(--bad)") : gcolor(j.group);
+    const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
+    const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
+    const jVd = vramDistInfo(j, jHostGpus);
     const tt = `${j.id}\n${stOf(j)[0]} · ${ts(a0)} → ${ts(e0)}` + (j.hold && j.status !== "done" ? `（${holdDepEta(j) ? clipWaitWhy(j.dur_src) : "时长按估时猜"}）` : "")
+      + (jGpuTxt ? `\n卡位：${jGpuTxt}` : "")
+      + (jVd?.tip ? `\n${jVd.tip}` : "")
       + (j.deps && !j.hold ? `\n${j.status === "queued" && j.wait ? `等 ${afterText(j.wait, D.id)} 跑完才开始` : "依赖 " + afterText(j.deps, D.id)}` : "") + (j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (j.dur_min ? `\n预计 ${dur(j.dur_min * 60)}` : "") + (j.overrun_min ? ` · 已超 ${dur(j.overrun_min * 60)}` : "") + (j.actual_min != null ? ` · 实际 ${dur(j.actual_min * 60)}` : "")
       + (j.status === "running" && !j.hold && j.eta_source ? `\n预计结束依据：${j.eta_source}` : "") + (j.host ? `\n${awayText(j)}（${l.shared ? `${sharedWhat(l.shared).name}，${sharedWhat(l.shared).who}逐行认领` : "清单已搬到 " + hostShort(hostOf(l.host))}）` : "")
@@ -2054,11 +2065,19 @@ function runItem(j, l) {
       <span class="sm nw mut">暂不推演 ETA</span></div>
     <div class="sm mut ell" style="margin-top:3px">${esc(j.last_line || `当前处于${ph.label}阶段，进入 running 后恢复 ETA 推演与停滞判定`)}</div></div>`;
   const f = jobFrac(j), sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
-  return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
-    <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span><span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
+  const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
+  const multiGpu = (jobGpuCount(j) || 0) > 1;
+  const gpuTag = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1))
+    ? `<span class="badge b-mute tag-sm num">${esc(gpuIndexText(j, jHostGpus))}</span>` : "";
+  const vd = multiGpu ? vramDistInfo(j, jHostGpus) : null;
+  const vdHtml = multiGpu ? vramDistHtml(j, jHostGpus) : "";
+  const mgRow = vdHtml ? `<div class="j-mg-row">${vdHtml}</div>` : "";
+  return `<div class="job" ${tip(`${j.id}（${jobLane(j, l)}）\n开始 ${ts(j.start_ts)} · 已用 ${dur(j.elapsed_min * 60)}\n预计结束依据：${j.eta_source}` + (j.gpus?.length ? `\n占用：${gpuIndexText(j, jHostGpus)}` : "") + (vd?.tip ? `\n${vd.tip}` : "") + (j.artifact_dir ? `\n产物目录：${j.artifact_dir}` : "") + (j.last_line ? "\n" + j.last_line : ""))}>
+    <div class="row"><span class="dot" style="background:${gcolor(j.group)}"></span><span class="mono ell">${esc(j.id)}</span>${gpuTag}<span class="sm mut ell hide-sm">${esc(jobLane(j, l))}</span><span class="sp"></span>
       <span class="sm nw">${j.overrun_min ? `<span style="color:var(--warn)">超估时 <b>+${dur(j.overrun_min * 60)}</b></span> · 估 ${dur(j.dur_min * 60)}` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`}</span></div>
     <div class="row" style="margin-top:4px">${segBar([{w: f * 100, bg: gcolor(j.group), cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "flex:1;margin:0"})}
       <span class="sm num nw" style="width:92px;text-align:right">${j.progress ? `${j.progress[0]}/${j.progress[1]}` : j.overrun_min ? "超估时" : Math.round(f * 100) + "% 估"}</span></div>
+    ${mgRow}
     ${sp.length >= 2 ? speedTile(j, sp)
       : `<div class="sm mut" style="margin-top:2px">${j.progress ? "速度曲线需要两次以上进度采样" : j.overrun_min ? "日志没有进度行，已超出估时，完成时间未知" : "日志没有进度行，按估时推算"}</div>`}</div>`;
 }
@@ -2076,7 +2095,12 @@ function runCompact(run) {
   const row = j => {
     const l = lane(j), ln = jobLane(j, l), f = jobFrac(j), c = gcolor(j.group), ph = ephemeralPhase(j), inPrep = !!(ph && ph.key !== "running");
     const sp = (j.speed || []).filter(p => p[0] >= NOW - 6 * 3600);
+    const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
+    const jGpuTxt = (j.gpus?.length || (j.gpu_n != null && j.gpu_n !== 1)) ? gpuIndexText(j, jHostGpus) : "";
+    const jVd = vramDistInfo(j, jHostGpus);
     const tt = `${j.id}（${ln}）\n开始 ${ts(j.start_ts)}` + (inPrep ? `\n阶段：${ph.label}（暂停 noprogress 告警与 ETA 推演）` : ` · 已用 ${dur(j.elapsed_min * 60)}`)
+      + (jGpuTxt ? `\n占用：${jGpuTxt}` : "")
+      + (jVd?.tip ? `\n${jVd.tip}` : "")
       + (!inPrep && j.progress ? `\n进度 ${j.progress[0]}/${j.progress[1]}` : "")
       + (!inPrep && sp.length >= 2 ? `\n速度 现在 ${f1(j.rate_per_min, 1)} · 近 ${dur(NOW - sp[0][0])} 均 ${f1(avg(sp.map(p => p[1])), 1)} 步/分` : "")
       + (inPrep ? "" : j.hold ? holdLine(j) || "\n等条件放行" : j.suspended ? "\n进程被 SIGSTOP 挂起，kill -CONT 恢复" : j.eta_source ? `\n预计结束 ${ts(j.eta_ts)}（依据：${j.eta_source}）` : "")
@@ -2084,7 +2108,9 @@ function runCompact(run) {
       + (j.last_line ? "\n" + j.last_line : "");
     const right = inPrep ? `<span style="color:var(--warn)">${esc(ph.label)} · 暂不推演</span>` : j.hold ? `<span style="color:var(--warn)">⏸ 已等 ${dur(j.elapsed_min * 60)}</span>` : j.suspended ? `<span style="color:var(--warn)">⏸ 挂起 · 停在 ${tsNear(j.log_mtime)}</span>`
       : j.overrun_min ? `<span style="color:var(--warn)">超估时 +${dur(j.overrun_min * 60)}</span>` : `剩 <b>${dur(j.remaining_min * 60)}</b> · ${tsNear(j.eta_ts)}`;
-    return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
+    const mgTag = jGpuTxt ? ` <span class="sm mut num">[${esc(jGpuTxt)}]</span>` : "";
+    const unbalTag = jVd?.unbalanced ? ` <span class="badge b-warn tag-sm">不均</span>` : "";
+    return `<div class="jr" ${tip(tt)}><span class="mono ell">${esc(barName(j))}${mgTag}${unbalTag}</span><span class="sm mut ell hide-sm">${esc(ln)}</span>
       ${segBar([{w: (j.hold || inPrep ? 0 : f) * 100, bg: j.suspended ? "var(--muted)" : c, cls: j.overrun_min ? "ovr" : ""}], {cls: "meter", style: "margin:0"})}
       <span class="sm num ell" style="text-align:right">${right}</span></div>`;
   };
@@ -2152,9 +2178,20 @@ function resourcesCardInner() {
       tiles.push(tile(`${mpsOnly ? "MPS 显存" : "显存"} · ${f1(tot, 0)} GiB`, memVal,
         line(H.filter(r => r.mem).map(r => [r.t, sum(r.mem) / 1024]), tot, v => f1(v) + " GiB"),
         [unacctTip, procTip || (mpsOnly ? "Apple Silicon 统一内存保守估算（默认单卡互斥）" : unacctTip ? "" : "无 GPU 进程")].filter(Boolean).join("\n")));
-      for (const g of gp) {
-        if (g.backend === "mps") chips.push(`<span class="chip">${esc(g.name || "Apple Silicon (MPS)")}</span>`);
-        else chips.push(`<span class="chip">${gp.length > 1 ? "GPU" + g.index + " " : ""}${f1(g.temp, 0)}°C · ${f1(g.power, 0)} W</span>`);
+      // 8 卡等高密主机（> 4 卡）收拢温度/功耗为单个汇总芯片，防 .hhd .chips 平铺撑爆标题行（#889）；悬停列出全卡明细
+      if (gp.length > 4 && !mpsOnly) {
+        const temps = gp.map(g => finiteNum(g.temp)).filter(v => v != null);
+        const pwrs = gp.map(g => finiteNum(g.power)).filter(v => v != null);
+        const tRng = temps.length ? (Math.round(Math.min(...temps)) === Math.round(Math.max(...temps)) ? `${f1(temps[0], 0)}°C` : `${f1(Math.min(...temps), 0)}–${f1(Math.max(...temps), 0)}°C`) : "—";
+        const pRng = pwrs.length ? (Math.round(Math.min(...pwrs)) === Math.round(Math.max(...pwrs)) ? `${f1(pwrs[0], 0)}W` : `${f1(Math.min(...pwrs), 0)}–${f1(Math.max(...pwrs), 0)}W`) : "—";
+        const gModel = gpuModelSummary(gp, {singleCount: true});
+        const allTip = gp.map(g => `GPU${g.index} ${g.name || ""}：${f1(g.temp, 0)}°C · ${f1(g.power, 0)}/${f1(g.power_limit, 0)} W · 显存 ${f1((g.mem_used || 0) / 1024, 1)}/${f1((g.mem_total || 0) / 1024, 0)} GiB`).join("\n");
+        chips.push(`<span class="chip num" ${tip(allTip)}>${esc(gModel || `${gp.length}卡`)} · 温 ${tRng} · 功 ${pRng}</span>`);
+      } else {
+        for (const g of gp) {
+          if (g.backend === "mps") chips.push(`<span class="chip">${esc(g.name || "Apple Silicon (MPS)")}</span>`);
+          else chips.push(`<span class="chip">${gp.length > 1 ? "GPU" + g.index + " " : ""}${f1(g.temp, 0)}°C · ${f1(g.power, 0)} W</span>`);
+        }
       }
     }
     const cv = cpuView(h);
@@ -2296,8 +2333,13 @@ function jobDetailsBody(filt, gf, q) {
         const est = j.dur_min == null ? "—" : j.est_min == null || Math.abs(j.dur_min - j.est_min) > .5
           ? `<span style="border-bottom:1px dotted var(--muted)" ${tip((j.est_min != null ? "清单估时 " + dur(j.est_min * 60) + "，" : "清单没写估时，") + "预计按" + j.dur_src)}>${dur(j.dur_min * 60)}</span>` : dur(j.est_min * 60);
         const prog = j.status === "running" && j.progress ? ` <span class="sm num mut nw">${j.progress[0]}/${j.progress[1]}</span>` : "";
+        const jHostGpus = hostOf(j.host || l.host)?.gpus || [];
+        const jGpuBadge = (j.gpus?.length > 1 || (j.gpu_n != null && j.gpu_n !== 1))
+          ? ` <span class="badge b-mute tag-sm num">${esc(gpuIndexText(j, jHostGpus))}</span>` : "";
+        const jMultiGpu = (jobGpuCount(j) || 0) > 1;
+        const jVdCompact = jMultiGpu ? vramDistHtml(j, jHostGpus, {compact: true}) : "";
         const out = jobOutCell(j);
-        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
+        return `<tr id="job-${esc(j.id)}" class="${j.status === "running" ? "run" : ""}"><td class="mono"><span class="dot" style="background:${gcolor(j.group)}"></span> ${esc(j.id)}${jGpuBadge}${jVdCompact ? `<div class="sm jdet-vram">${jVdCompact}</div>` : ""}${j.artifact_dir ? `<div class="sm mut ell jdet-art" ${tip("产物目录：" + j.artifact_dir)}>产物：${esc(j.artifact_dir)}</div>` : ""}</td>
         <td>${badge(...stOf(j))}${prog}${j.host ? ` <span class="sm mut nw">${esc(awayText(j))}</span>` : ""}</td><td class="r">${est}</td><td class="r">${j.actual_min != null ? dur(j.actual_min * 60) : j.elapsed_min != null ? dur(j.elapsed_min * 60) : "—"}</td>
         <td class="r hide-sm">${tsNear(jobT0(j))}</td><td class="r">${tsNear(jobT1(j))}</td><td class="mono ${out.cls} ell hide-sm" style="max-width:340px" ${out.tip ? tip(out.tip) : ""}>${esc(out.txt)}</td></tr>`; }).join("")}
       ${pager}</table></div></details>`;

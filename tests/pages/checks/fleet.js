@@ -1907,4 +1907,72 @@ module.exports = function register(ctx) {
     await run(E, `fopAct("adopt-pick", {ids: [${JSON.stringify(badJid)}]})`);
     clean(page(E, "#/hosts/scm"), "#890 恶意纳管确认浮窗");
   });
+
+  t("overview", "#889 PR3 算力池异构混池/8卡机架/多卡编组/留卡槽位/nofit细分、池抽屉卡型、组内逐卡保活/借用受阻卡与隐私脱敏/XSS", () => {
+    const {OVMG, OVMGU, accCtx, ADMIN_ME, OWNER_ME, drw, clone} = ctx;
+    const A = accCtx(OVMG, ADMIN_ME, "#/pool");
+    const hPool = page(A, "#/pool");
+    clean(hPool, "#889 管理员多卡算力池页");
+    // 1. 混池头：最大单机空卡、按卡数规格分布（含维护/离线计数）
+    has(hPool, "单机最大空 1 卡", "混池页头应显示单机最大空卡");
+    has(hPool, "1×4卡", "混池页头应显示 4 卡规格分布");
+    has(hPool, "2×1卡", "混池页头应显示 1 卡规格分布");
+    has(hPool, "1 维护", "维护池规格分布应标出维护台数");
+    has(hPool, "1 离线", "维护池规格分布应标出离线台数");
+    // 2. 机架卡：异构卡型、多卡徽标 .ps-mg + data-jgrp、留卡槽位 .pslot.hold、8 卡 .prc-wide + .pslots.c8
+    has(hPool, "2×A100 + 2×L40", "4 卡异构机架卡头应展示 2×A100 + 2×L40");
+    has(hPool, 'class="ps-mg num">2卡</span>', "2 卡任务卡槽应渲染 2卡 统一徽标");
+    has(hPool, 'class="ps-mg num">4卡</span>', "4 卡任务卡槽应渲染 4卡 统一徽标");
+    has(hPool, 'data-jgrp="gpu4-a:', "多卡任务卡槽应带 data-jgrp 联动标识");
+    has(hPool, 'data-jgrp="gpu8-d:', "8 卡机 4 卡任务卡槽应带 data-jgrp 联动标识");
+    has(hPool, 'class="pslot hold"', "排空留卡槽位应渲染 .pslot.hold");
+    has(hPool, "排空留卡", "排空留卡槽位应展示排空留卡文字");
+    has(hPool, 'class="prc prc-wide"', "8 卡主机应使用宽机架卡 .prc-wide 防 .pslots.c8 压字");
+    has(hPool, 'class="pslots c8"', "8 卡主机卡槽应使用 .pslots.c8");
+    // 3. 等待区 nofit_reason 精确区分
+    has(hPool, "无匹配规格", "全池无匹配卡数主机应标「无匹配规格」");
+    has(hPool, "匹配机维护", "匹配规格主机均 drain 时应标「匹配机维护」");
+    has(hPool, "匹配机离线", "匹配规格主机均离线时应标「匹配机离线」");
+    // 4. 池管理抽屉候选主机勾选行展示卡数与卡型
+    drw(A, "#/pool/edit/mix");
+    run(A, `PM.loading = false; PM.opts = {hosts: [
+      {id: "gpu4-a", label: "gpu4-a（4卡异构）", gpus: 4, gpu_names: ["NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA L40", "NVIDIA L40"], worker_home: "/root/data1/labmon", pool_id: "mix", eligible: true, standalone: false, borrow: false, returned: false},
+      {id: "gpu8-d", label: "gpu8-d（8卡）", gpus: 8, gpu_names: Array(8).fill("NVIDIA A100-SXM4-80GB"), worker_home: "/root/data1/labmon", pool_id: null, eligible: true, standalone: false, borrow: false, returned: false},
+    ], users: [{name: "amy", fleet_person: "OWNER"}, {name: "bob", fleet_person: "PERSON3"}], fleet_servers: [], pools: D.pool.pools};`);
+    const pDrw = drw(A, "#/pool/edit/mix");
+    clean(pDrw, "#889 算力池编辑抽屉");
+    has(pDrw, '<span class="badge b-mute num">2×A100 + 2×L40</span>', "池抽屉候选主机应展示异构卡数与卡型");
+    has(pDrw, '<span class="badge b-mute num">A100 ×8</span>', "池抽屉候选主机应展示同构卡数与卡型");
+    // 5. 组内页多卡混合保活 + 借用机 keepText 每卡/合计 + stuck_gpus
+    const hScm = page(A, "#/hosts/scm");
+    clean(hScm, "#889 组内多卡页");
+    has(hScm, "1忙·2保活·1空", "组内 4 卡机应展示逐卡混合保活态而非折叠误报");
+    const dScm = drw(A, "#/hosts/scm/srv/fleet-4mix");
+    clean(dScm, "#889 组内 4 卡机抽屉");
+    has(dScm, "1忙·2保活·1空", "组内 4 卡机抽屉应展示逐卡混合保活态");
+    const dBrw = drw(A, "#/hosts/scm/srv/brw2-a");
+    clean(dBrw, "#889 借用 2 卡机抽屉");
+    has(dBrw, "每卡显存 8 GiB（2 卡共留 16 GiB）", "借用多卡机抽屉应标清每卡预留与全卡合计");
+    has(dBrw, "受阻卡", "借用机有 guest.stuck_gpus 时应展示受阻卡行");
+    has(dBrw, "GPU 0", "受阻卡行应标出受阻卡号 GPU 0");
+    // 6. 普通用户隐私脱敏隔离
+    const U = accCtx(OVMGU, {...OWNER_ME, hosts: ["gpu4-a", "gpu1-b", "gpu1-c", "gpu8-d"], pools: ["pool:mix", "pool:maint"], pool_member: true}, "#/pool");
+    const hPoolU = page(U, "#/pool");
+    clean(hPoolU, "#889 普通用户多卡算力池页");
+    has(hPoolU, 'class="pslot hold"', "普通用户算力池页应看到留卡排空槽位");
+    has(hPoolU, "为 4 卡独占任务排空留卡", "普通用户算力池页应显示脱敏留卡原因");
+    has(hPoolU, "他人占用", "普通用户算力池页应将他人占卡脱敏为他人占用");
+    has(hPoolU, "他人排队", "普通用户算力池页应将他人排队脱敏为他人排队");
+    ok(!hPoolU.includes("bob_mp4_excl") && !hPoolU.includes("sec_repo") && !hPoolU.includes("proj-b"),
+      "普通用户算力池页严禁泄露他人留卡/排队任务名、项目名或路径");
+    // 7. XSS 转义检查
+    const SE = clone(OVMG);
+    SE.hosts[0].status.info.gpus[0].name = "A100 " + BAD;
+    SE.hosts[0].status.room.hold_summary[0].label = "排空" + BAD;
+    SE.hosts.find(x => x.id === "brw2-a").status.guest.stuck_gpus = ["GPU-" + BAD];
+    const E = accCtx(SE, ADMIN_ME, "#/pool");
+    clean(page(E, "#/pool"), "#889 算力池页恶意字段转义");
+    clean(drw(E, "#/host-drw/gpu4-a"), "#889 主机抽屉恶意字段转义");
+    clean(drw(E, "#/hosts/scm/srv/brw2-a"), "#889 借用抽屉恶意字段转义");
+  });
 };

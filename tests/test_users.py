@@ -2538,6 +2538,325 @@ worker_home = "/data/lab/labmon"
             self.assertEqual(va["status"]["waiting"][0]["state"], "ram")
             self.assertIn("starve_hold", va["status"]["waiting"][0]["pos"])
 
+    def test_room_hold_summary_privacy_and_dual_order_isolation(self):
+        """#889 PR3：room.holds / room.gholds / pool_holds 脱敏摘要与双序隔离：
+        - 管理员正常视图保留完整归属与预计腾空时刻；管理员带 exclude_projs 时剥离隐藏私有项目留卡；
+        - 普通用户（同池成员与无关陌生用户）彻底剥离原始 room.holds / room.gholds（含路径 slug、任务名、成组名），
+          仅输出脱敏 room.hold_summary（本人留卡见归属，他人留卡仅见「为 4 卡独占任务排空留卡」等安全文案）；
+        - _anon_job 保留纯数字 use.vram_by 供前端逐卡显存拆分且零泄名；
+        - _anon_waiting 透传白名单 nofit_reason 枚举并映射安全短文案，拒绝未知值与原始 why 泄漏；
+        - 管理员→普通用户 / 普通用户→管理员 双顺序零原地污染原共享快照。"""
+        import copy
+        from labmon.worker.queue import qslug
+        T0 = 1_795_120_000
+        bob_slug = qslug("/data/bob/secret_repo", "jobs/secret_4gpu.txt")
+        alice_slug = qslug("/data/alice/repo", "jobs/a_excl.txt")
+        raw_host = {
+            "id": "gpu4-a", "label": "4卡节点 A", "worker_up": True,
+            "status": {
+                "t": T0, "host": "gpu4-a",
+                "info": {"gpus": [
+                    {"i": 0, "uuid": "GPU-0", "name": "NVIDIA A100", "total": 40960.0, "used": 22528.0, "free": 18432.0, "util": 88},
+                    {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "total": 40960.0, "used": 14336.0, "free": 26624.0, "util": 62},
+                    {"i": 2, "uuid": "GPU-2", "name": "NVIDIA A100", "total": 40960.0, "used": 600.0, "free": 40360.0, "util": 0},
+                    {"i": 3, "uuid": "GPU-3", "name": "NVIDIA A100", "total": 40960.0, "used": 100.0, "free": 40860.0, "util": 0},
+                ]},
+                "room": {
+                    "ram": 64.0, "margin": 8.0,
+                    "ram_oom_until": T0 + 1800,
+                    "holds": {
+                        f"{bob_slug}|bob_4gpu_secret": {"cards": ["GPU-3"], "until": T0 + 1200},
+                        f"{alice_slug}|alice_excl_1": {"cards": ["GPU-2"], "until": T0 + 600},
+                    },
+                    "gholds": {
+                        "bob_gang_key": {
+                            "gang": ["bob-secret-proj", "bob_secret_gang"],
+                            "name": "bob_gang_member",
+                            "until": T0 + 900,
+                            "job": {"project": "bob-secret-proj", "name": "bob_gang_member", "gpus": ["GPU-2", "GPU-3"]},
+                        },
+                    },
+                },
+                "pool_holds": [["/data/bob/secret_repo/jobs/secret_4gpu.txt", "bob_4gpu_secret"]],
+                "running": [
+                    {
+                        "kind": "queue", "project": "bob-secret-proj", "name": "bob_mp2_secret",
+                        "root": "/data/bob/secret_repo", "queue": "jobs/secret_4gpu.txt",
+                        "pid": 201, "t0": T0 - 900, "gpus": ["GPU-0", "GPU-1"], "gpu_n": 2,
+                        "hold": False, "excl": "gpu",
+                        "use": {
+                            "vram": 36864, "vram_peak": 38912, "vram_card_peak": 24576,
+                            "vram_by": {"GPU-0": 22528, "GPU-1": 14336},
+                            "ram": 28.0, "ram_peak": 30.0, "cores": 8.0, "cores_peak": 12.0, "nproc": 4,
+                        },
+                    },
+                ],
+                "external": [], "gpu_procs": [], "queues": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+                "waiting": [
+                    {
+                        "kind": "queue", "project": "bob-secret-proj", "name": "bob_4gpu_secret",
+                        "root": "/data/bob/secret_repo", "queue": "jobs/secret_4gpu.txt",
+                        "gpu_n": 4, "excl": "gpu", "shared": "mix", "code": "xgpu_wait",
+                        "why": "要 4 张独占卡，正在等 GPU-0/1 腾空（涉及 /data/bob/secret_repo）",
+                        "since": T0 - 300, "start": T0 + 1200, "pos": {"n": 1, "barrier": True},
+                    },
+                    {
+                        "kind": "queue", "project": "alice-proj", "name": "alice_excl_1",
+                        "root": "/data/alice/repo", "queue": "jobs/a_excl.txt",
+                        "gpu_n": 1, "excl": "gpu", "code": "xgpu_wait",
+                        "why": "要独占卡，等当前卡腾空",
+                        "since": T0 - 120, "start": T0 + 600, "pos": {"n": 2, "barrier": False},
+                    },
+                ],
+            },
+        }
+        orig_frozen = copy.deepcopy(raw_host)
+
+        # 双顺序投影：管理员→普通用户（同池）→陌生普通用户 vs 陌生普通用户→普通用户→管理员
+        va1 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+        vu1 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        vs1 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
+        ve1 = U._clean_host(raw_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+
+        vs2 = U._clean_host(raw_host, {"carol-proj"}, admin=False)
+        vu2 = U._clean_host(raw_host, {"alice-proj"}, admin=False)
+        va2 = U._clean_host(raw_host, {"alice-proj"}, admin=True)
+
+        self.assertEqual(raw_host, orig_frozen, "room_hold_summary 与 _clean_host 绝不可原地污染原共享快照")
+        self.assertEqual(va1, va2)
+        self.assertEqual(vu1, vu2)
+        self.assertEqual(vs1, vs2)
+
+        # 1) 管理员完整可见
+        adm_room = va1["status"]["room"]
+        self.assertIn("holds", adm_room)
+        self.assertIn("gholds", adm_room)
+        self.assertNotIn("ram_oom_until", adm_room)
+        adm_hs = adm_room["hold_summary"]
+        self.assertEqual(len(adm_hs), 3)
+        bob_h = next(x for x in adm_hs if x.get("name") == "bob_4gpu_secret")
+        self.assertEqual((bob_h["other"], bob_h["project"], bob_h["gpu_n"], bob_h["card_indices"], bob_h["pool"], bob_h["until"]),
+                         (False, "bob-secret-proj", 4, [3], True, T0 + 1200))
+        self.assertIn("bob-secret-proj/bob_4gpu_secret", bob_h["label"])
+
+        # 2) 同池普通用户：绝不泄露他人任何敏感标识；本人留卡保留归属，他人留卡严格脱敏
+        for view_u, own_visible in ((vu1, True), (vs1, False)):
+            blob = json.dumps(view_u, ensure_ascii=False)
+            for secret in ("bob-secret-proj", "bob_4gpu_secret", "bob_mp2_secret", "bob_gang_member", "bob_secret_gang", "secret_repo", "secret_4gpu"):
+                self.assertNotIn(secret, blob, f"普通用户视图泄露敏感字样：{secret}")
+            if not own_visible:
+                for secret in ("alice-proj", "alice_excl_1", "/data/alice"):
+                    self.assertNotIn(secret, blob, f"陌生用户视图泄露他人字样：{secret}")
+            rm = view_u["status"]["room"]
+            self.assertNotIn("holds", rm)
+            self.assertNotIn("gholds", rm)
+            self.assertNotIn("pool_holds", view_u["status"])
+            hs = rm["hold_summary"]
+            self.assertEqual(len(hs), 3)
+            other_excl = next(x for x in hs if x["kind"] == "excl" and x["card_indices"] == [3])
+            self.assertTrue(other_excl["other"])
+            self.assertEqual(other_excl["label"], "为 4 卡独占任务排空留卡")
+            self.assertEqual(other_excl["until"], T0 + 1200)
+            for forbidden in ("project", "name", "gang", "key", "root", "queue", "job"):
+                self.assertNotIn(forbidden, other_excl)
+            other_gang = next(x for x in hs if x["kind"] == "gang")
+            self.assertTrue(other_gang["other"])
+            self.assertEqual(other_gang["label"], "为 2 卡成组任务排空留卡")
+            alice_h = next(x for x in hs if x["kind"] == "excl" and x["card_indices"] == [2])
+            if own_visible:
+                self.assertFalse(alice_h["other"])
+                self.assertEqual(alice_h["project"], "alice-proj")
+                self.assertEqual(alice_h["name"], "alice_excl_1")
+            else:
+                self.assertTrue(alice_h["other"])
+                self.assertNotIn("project", alice_h)
+            # _anon_job 保留纯数字 vram_by 且零泄名
+            run0 = view_u["status"]["running"][0]
+            self.assertTrue(run0["other"])
+            self.assertEqual(run0["use"]["vram_by"], {"GPU-0": 22528, "GPU-1": 14336})
+            self.assertEqual(run0["use"]["vram_card_peak"], 24576)
+
+        # 3) 管理员带 exclude_projs 时同步剔除隐藏私有项目的原始 holds/gholds 并脱敏 hold_summary
+        ve_room_blob = json.dumps(ve1["status"]["room"], ensure_ascii=False)
+        for secret in ("bob-secret-proj", "bob_4gpu_secret", "bob_gang_member", "bob_secret_gang"):
+            self.assertNotIn(secret, ve_room_blob)
+        self.assertEqual(len(ve1["status"]["room"]["hold_summary"]), 3)
+        self.assertTrue(next(x for x in ve1["status"]["room"]["hold_summary"] if x["card_indices"] == [3])["other"])
+
+        # 4) _anon_waiting 透传白名单 nofit_reason 且屏蔽未知枚举与原始主机名
+        w_drain = U._anon_waiting({
+            "project": "bob-secret-proj", "name": "b4", "gpu_n": 4, "state": "nofit",
+            "nofit_reason": "drain", "why": "gpu4-a 正在 drain 维护",
+        })
+        self.assertEqual((w_drain["nofit_reason"], w_drain["why"]), ("drain", "匹配规格的主机维护/排空中"))
+        self.assertNotIn("gpu4-a", json.dumps(w_drain, ensure_ascii=False))
+        w_bad = U._anon_waiting({
+            "project": "bob-secret-proj", "name": "b4", "gpu_n": 4, "state": "nofit",
+            "nofit_reason": "secret_host_xyz", "why": "secret_host_xyz 离线",
+        })
+        self.assertNotIn("nofit_reason", w_bad)
+        self.assertNotIn("secret_host_xyz", json.dumps(w_bad, ensure_ascii=False))
+
+        # 5) 回归 #152：按真实 worker write_status() 结构（waiting 无 key/id）构造双 hold（队列 + slot:）：
+        #    - 管理员带 exclude_projs 时，隐藏私有 slot 与无 waiting 佐证的未知归属 hold 一律保守剔除（fail-closed）；
+        #    - 普通用户 Alice 自己的 slot 留卡与同机他人队列留卡共存时，精准识别本人 slot 并脱敏他人队列。
+        slot_host = {
+            "id": "gpu4-slot", "label": "4卡节点 Slot", "worker_up": True,
+            "status": {
+                "t": T0, "host": "gpu4-slot",
+                "info": {"gpus": [{"i": i, "uuid": f"GS-{i}", "name": "NVIDIA A100", "total": 40960.0, "used": 100.0} for i in range(4)]},
+                "room": {
+                    "ram": 64.0, "margin": 8.0,
+                    "holds": {
+                        f"{bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": T0 + 1200},
+                        "slot:bob-secret-slot-id": {"cards": ["GS-2"], "until": T0 + 900},
+                    },
+                },
+                "queues": [{"root": "/data/bob/secret_repo", "jobs": "jobs/secret_4gpu.txt", "project": "bob-secret-proj"}],
+                "shared_lists": [{"root": "/data/bob/shared_repo", "jobs": "jobs/serial_4gpu.txt", "project": "bob-secret-proj", "pool": "mix"}],
+                "running": [], "external": [], "gpu_procs": [], "todo": [], "overrides": [], "plan": {"t": T0, "lanes": []},
+                "waiting": [
+                    # 真实 write_status() 输出不含 "key" 也不含 "id"
+                    {"kind": "slot", "queue": None, "root": None, "project": "bob-secret-proj", "name": "bob_slot_job",
+                     "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 张独占卡", "since": T0 - 100},
+                ],
+            },
+        }
+        ve_slot = U._clean_host(slot_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        ve_slot_blob = json.dumps(ve_slot["status"]["room"], ensure_ascii=False)
+        for sec in ("bob-secret-proj", "bob-secret-slot-id", "bob_q_secret", "bob_slot_job"):
+            self.assertNotIn(sec, ve_slot_blob, f"exclude_projs 下不得泄漏原始 hold 键或任务名：{sec}")
+        self.assertNotIn("holds", ve_slot["status"]["room"])
+        self.assertTrue(all(x["other"] for x in ve_slot["status"]["room"]["hold_summary"]))
+        # 无 exclude_projs 管理员可凭真实 queues["jobs"] 反查出归属项目
+        va_slot = U._clean_host(slot_host, {"alice-proj"}, admin=True)
+        hs_bob_q = next(x for x in va_slot["status"]["room"]["hold_summary"] if x["card_indices"] == [3])
+        self.assertEqual((hs_bob_q["other"], hs_bob_q["project"]), (False, "bob-secret-proj"))
+
+        # 6) 回归 #159：真实上游 queues/shared_lists 的 "jobs" 键 + par=1 串行留卡（无 "|"）反查 + 跨用户防泄漏/防错绑
+        bob_serial_slug = qslug("/data/bob/shared_repo", "jobs/serial_4gpu.txt")
+        serial_host = copy.deepcopy(slot_host)
+        serial_host["status"]["waiting"] = []
+        serial_host["status"]["room"]["holds"] = {bob_serial_slug: {"cards": ["GS-3"], "until": T0 + 1200}}
+        va_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True)
+        self.assertEqual((va_ser["status"]["room"]["hold_summary"][0]["other"], va_ser["status"]["room"]["hold_summary"][0]["project"]),
+                         (False, "bob-secret-proj"))
+        ve_ser = U._clean_host(serial_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_ser["status"]["room"])
+        self.assertTrue(ve_ser["status"]["room"]["hold_summary"][0]["other"])
+
+        # 跨用户防泄漏 A/B/C：Bob 的队列留卡暂不在 waiting 且无 queues 佐证，而同机有 Alice 的 queue_excl / slot_excl / 同名 queue_excl 时，
+        # 绝不可误绑到 Alice（既不可在 exclude_projs 下泄漏 Bob 原始 holds 键，也不可在 Alice 视角下错标 other=False）
+        for case_name, bob_hold_key, alice_wait in (
+            ("queue_vs_alice_queue", f"{bob_slug}|bob_secret_job",
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
+            ("queue_vs_alice_slot", f"{bob_slug}|bob_secret_job",
+             {"kind": "slot", "root": None, "queue": None, "project": "alice-proj",
+              "name": "alice_slot_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
+            ("serial_vs_alice_queue", bob_serial_slug,
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "alice_excl_job", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
+            ("same_name_diff_slug", f"{bob_slug}|train",
+             {"kind": "queue", "root": "/data/alice/repo", "queue": "jobs/a_excl.txt", "project": "alice-proj",
+              "name": "train", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 80}),
+        ):
+            leak_host = copy.deepcopy(slot_host)
+            leak_host["status"]["queues"] = []
+            leak_host["status"]["shared_lists"] = []
+            leak_host["status"]["room"]["holds"] = {bob_hold_key: {"cards": ["GS-3"], "until": T0 + 1200}}
+            leak_host["status"]["waiting"] = [alice_wait]
+            ve_leak = U._clean_host(leak_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+            self.assertNotIn("holds", ve_leak["status"]["room"], f"{case_name}: exclude_projs 下误留原始 holds")
+            self.assertNotIn("secret_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
+            self.assertNotIn("shared_repo", json.dumps(ve_leak["status"]["room"], ensure_ascii=False), f"{case_name}: 泄露 Bob 路径")
+            self.assertTrue(ve_leak["status"]["room"]["hold_summary"][0]["other"], f"{case_name}: exclude_projs 未 fail-closed")
+            vu_leak = U._clean_host(leak_host, {"alice-proj"}, admin=False)
+            hs_leak = vu_leak["status"]["room"]["hold_summary"][0]
+            self.assertTrue(hs_leak["other"], f"{case_name}: 普通用户视图把 Bob 留卡误标为 Alice 本人")
+            self.assertNotIn("project", hs_leak, f"{case_name}: 错填他人留卡 project")
+            self.assertNotIn("name", hs_leak, f"{case_name}: 错填他人留卡 name")
+
+        # 真实 worker acct_job 的 gholds 字段 ngpu（无 gpu_n、无卡片列表）正确识别卡数
+        gh_host = copy.deepcopy(slot_host)
+        gh_host["status"]["waiting"] = []
+        gh_host["status"]["room"] = {
+            "ram": 64.0, "margin": 8.0,
+            "gholds": {
+                "g1": {"gang": ["bob-secret-proj", "g_real"], "name": "m1", "until": T0 + 900,
+                       "job": {"project": "bob-secret-proj", "name": "m1", "gpus": [], "ngpu": 4, "excl": "gpu"}},
+            },
+        }
+        vu_gh = U._clean_host(gh_host, {"alice-proj"}, admin=False)
+        self.assertEqual((vu_gh["status"]["room"]["hold_summary"][0]["gpu_n"], vu_gh["status"]["room"]["hold_summary"][0]["label"]),
+                         (4, "为 4 卡成组任务排空留卡"))
+
+        # 7) 回归 #163：真实 worker todo（queue 为路径串、jobs 为待跑任务名列表）正确反查 slug_proj 且绝不把 list 串化为脏键；
+        #    显式带不匹配 id/key 的 slot 等待项绝不跨槽位误绑
+        todo_slug = qslug("/data/bob/todo_repo", "jobs/todo_4gpu.txt")
+        todo_host = copy.deepcopy(slot_host)
+        todo_host["status"]["queues"] = []
+        todo_host["status"]["shared_lists"] = []
+        todo_host["status"]["waiting"] = []
+        todo_host["status"]["todo"] = [
+            {"project": "bob-secret-proj", "root": "/data/bob/todo_repo", "queue": "jobs/todo_4gpu.txt", "jobs": ["t1", "t2"]},
+        ]
+        todo_host["status"]["room"]["holds"] = {todo_slug: {"cards": ["GS-3"], "until": T0 + 1200}}
+        idx_todo = U._index_hold_waits(todo_host["status"])
+        self.assertEqual(idx_todo["slug_proj"], {todo_slug: "bob-secret-proj"})
+        va_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True)
+        self.assertEqual((va_todo["status"]["room"]["hold_summary"][0]["other"], va_todo["status"]["room"]["hold_summary"][0]["project"]),
+                         (False, "bob-secret-proj"))
+        ve_todo = U._clean_host(todo_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_todo["status"]["room"])
+        self.assertTrue(ve_todo["status"]["room"]["hold_summary"][0]["other"])
+
+        mismatch_slot = copy.deepcopy(slot_host)
+        mismatch_slot["status"]["queues"] = []
+        mismatch_slot["status"]["shared_lists"] = []
+        mismatch_slot["status"]["room"]["holds"] = {"slot:bob-secret-id": {"cards": ["GS-2"], "until": T0 + 900}}
+        mismatch_slot["status"]["waiting"] = [
+            {"kind": "slot", "id": "alice-other-id", "queue": None, "root": None, "project": "alice-proj",
+             "name": "alice_slot", "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 50},
+        ]
+        ve_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_ms["status"]["room"])
+        self.assertTrue(ve_ms["status"]["room"]["hold_summary"][0]["other"])
+        vu_ms = U._clean_host(mismatch_slot, {"alice-proj"}, admin=False)
+        self.assertTrue(vu_ms["status"]["room"]["hold_summary"][0]["other"])
+        self.assertNotIn("project", vu_ms["status"]["room"]["hold_summary"][0])
+
+        # 无法证实归属的孤儿 hold 在带 exclude_projs 时同样保守剔除且标 other=True
+        orphan_host = copy.deepcopy(slot_host)
+        orphan_host["status"]["waiting"] = []
+        orphan_host["status"]["queues"] = []
+        orphan_host["status"]["room"]["holds"] = {"slot:unmatched-secret": {"cards": ["GS-1"], "until": T0 + 600}}
+        ve_orp = U._clean_host(orphan_host, {"alice-proj"}, admin=True, exclude_projs={"bob-secret-proj"})
+        self.assertNotIn("holds", ve_orp["status"]["room"])
+        self.assertNotIn("unmatched-secret", json.dumps(ve_orp["status"]["room"], ensure_ascii=False))
+        self.assertTrue(ve_orp["status"]["room"]["hold_summary"][0]["other"])
+
+        # Alice 自己的 slot 留卡与 Bob 队列留卡同机共存（waiting 均无 key/id）
+        alice_slot_host = copy.deepcopy(slot_host)
+        alice_slot_host["status"]["room"]["holds"] = {
+            f"{bob_slug}|bob_q_secret": {"cards": ["GS-3"], "until": T0 + 1200},
+            "slot:alice-slot-1": {"cards": ["GS-2"], "until": T0 + 600},
+        }
+        alice_slot_host["status"]["waiting"] = [
+            {"kind": "queue", "queue": "jobs/secret_4gpu.txt", "root": "/data/bob/secret_repo",
+             "project": "bob-secret-proj", "name": "bob_q_secret", "gpu_n": 4, "excl": "gpu", "code": "xgpu_wait", "why": "等 4 卡", "since": T0 - 200},
+            {"kind": "slot", "queue": None, "root": None, "project": "alice-proj", "name": "alice_slot_job",
+             "gpu_n": 2, "excl": "gpu", "code": "xgpu_wait", "why": "等 2 卡", "since": T0 - 100},
+        ]
+        vu_slot = U._clean_host(alice_slot_host, {"alice-proj"}, admin=False)
+        vu_hs = vu_slot["status"]["room"]["hold_summary"]
+        hs_alice = next(x for x in vu_hs if x["card_indices"] == [2])
+        hs_bob = next(x for x in vu_hs if x["card_indices"] == [3])
+        self.assertEqual((hs_alice["other"], hs_alice["project"], hs_alice["name"], hs_alice["gpu_n"]),
+                         (False, "alice-proj", "alice_slot_job", 2))
+        self.assertEqual((hs_bob["other"], hs_bob["label"]), (True, "为 4 卡独占任务排空留卡"))
+        self.assertNotIn("bob_q_secret", json.dumps(vu_slot, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()

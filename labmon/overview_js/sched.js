@@ -344,81 +344,23 @@ function poolWeightBar(rows, gpus, {compact = false, meName = "", actionHtml = "
   return `<div class="pw-box${compact ? " compact" : ""}"${id ? ` id="${id}"` : ""}>${hd}${segBar(segs, {cls: `bar pool-wbar${compact ? " compact" : ""}`, tip: barTip})}<div class="pw-leg">${leg.join("")}</div></div>`;
 }
 
-// 算力池可视化辅助（#437、#548、#662）：型号简写、项目归属人标签、逐卡归属、全池四行水位条、机架卡、池外候选轻量条
+// 算力池可视化辅助（#437、#548、#662、#889）：项目归属人标签、逐卡归属（复用 common.js 唯一 hostGpuCards）、全池四行水位条、机架卡、池外候选轻量条
 function poolProjLabel(pid) {
   const nm = pname(pid);
   const person = D?.proj_meta?.[pid]?.person;
   return person && !nm.startsWith(`${person} ·`) ? `${person} · ${nm}` : nm;
 }
-function poolGpuShort(name) {
-  if (!name) return "";
-  return String(name).trim()
-    .replace(/^NVIDIA\s+/i, "")
-    .replace(/^GeForce\s+/i, "")
-    .replace(/^Tesla\s+/i, "")
-    .replace(/^RTX\s+(A\d{4}\b)/i, "$1")
-    .replace(/\s+\d+GB\b.*$/i, "")
-    .replace(/-(SXM\d*|PCIE|PCIe)(-\d+GB)?$/i, "")
-    .trim();
-}
 function poolCardStates(h, eh, admin) {
   if (!h.online || !eh?.status?.info) return null;
-  const st = eh.status, gs = st.info.gpus || [], running = st.running || [], external = st.external || [], gprocs = st.gpu_procs || [];
-  return gs.map(g => {
-    const runs = running.filter(j => !j.hold && (j.gpus || []).includes(g.uuid));
-    const exts = external.filter(j => (j.gpus || []).includes(g.uuid));
-    const otherP = gprocs.filter(p => p.uuid === g.uuid && p.owner !== "keepalive" && p.owner !== "job" && p.owner !== "other_job");
-    const otherJobP = gprocs.filter(p => p.uuid === g.uuid && p.owner === "other_job");
-    const hasKa = gprocs.some(p => p.uuid === g.uuid && p.owner === "keepalive");
-    const unacct = typeof unacctPaused === "function" && unacctPaused(eh, g);
-    const u = utilText(gpuBusy(eh, g.i), g.util);
-    const vPct = pct(g.used, g.total) ?? 0;
-    const headLine = `GPU ${g.i}${g.name ? " · " + g.name : ""}`;
-    const statLine = `显存 ${mb2g(g.used)} / ${mb2g(g.total)} GiB（${vPct}%）· 利用率 ${u.big}${u.span ? `（${u.span}）` : ""}`;
-    if (runs.length) {
-      const vis = runs.filter(j => !isOtherJob(j) && visibleProject(j.project));
-      const etas = runs.map(j => etaOf({...j, h: eh})?.ts).filter(t => t != null);
-      const maxEta = etas.length ? Math.max(...etas) : null;
-      if (vis.length) {
-        const visPids = [...new Set(vis.map(j => j.project))];
-        const lead = vis[0], pid = lead.project, hideN = runs.length - vis.length;
-        const visNames = visPids.map(p => poolProjLabel(p));
-        const baseLbl = visNames.length <= 2 ? visNames.join("、") : `${visNames[0]} 等${visNames.length}项`;
-        const lbl = hideN > 0 ? `${baseLbl} +他人` : baseLbl;
-        const jobLines = vis.map(j => {
-          const e = etaOf({...j, h: eh});
-          return `· ${poolProjLabel(j.project)} / ${j.name}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`;
-        });
-        if (hideN > 0) jobLines.push(`· 另有 ${hideN} 个他人任务同卡运行`);
-        return {i: g.i, name: g.name, kind: "run", pid, pids: visPids, label: lbl, bg: color(pid), used: g.used, total: g.total, vPct, util: u.big, utilV: u.v,
-          tip: [headLine, ...jobLines, statLine].join("\n")};
-      }
-      const lines = [headLine, "他人占用", maxEta ? `预计完成：${tsNear(maxEta)}` : "", statLine].filter(Boolean);
-      return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct, util: u.big, utilV: u.v,
-        tip: lines.join("\n")};
-    }
-    if (exts.length || otherJobP.length || otherP.length || unacct) {
-      const ownExts = exts.filter(j => !isOtherJob(j) && visibleProject(j.project));
-      if (exts.length && !ownExts.length) {
-        return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct, util: u.big, utilV: u.v,
-          tip: [headLine, "他人占用", statLine].join("\n")};
-      }
-      if (!ownExts.length && otherJobP.length && !otherP.length && !unacct) {
-        return {i: g.i, name: g.name, kind: "other_proj", pid: null, label: "他人占用", bg: "var(--faint)", used: g.used, total: g.total, vPct, util: u.big, utilV: u.v,
-          tip: [headLine, "他人占用", statLine].join("\n")};
-      }
-      const lbl = ownExts.length ? "旧队列" : "外部";
-      const namedOther = otherP.filter(p => p.comm);
-      const det = ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
-        : (admin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
-        : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
-        : "外部 / 占位占用";
-      return {i: g.i, name: g.name, kind: "ext", pid: null, label: lbl, bg: "var(--muted)", used: g.used, total: g.total, vPct, util: u.big, utilV: u.v,
-        tip: [headLine, det, statLine].join("\n")};
-    }
-    return {i: g.i, name: g.name, kind: "free", pid: null, label: "空闲", bg: "var(--ok)", used: g.used, total: g.total, vPct, util: u.big, utilV: u.v, hasKa,
-      tip: [headLine, hasKa ? "空闲可调度（保活运行中，放行任务时自动让出）" : "空闲可调度", statLine].join("\n")};
+  const hc = hostGpuCards(eh, {
+    isOtherJob,
+    visibleProject,
+    projLabel: poolProjLabel,
+    projColor: p => color(p),
+    etaOf,
+    admin,
   });
+  return hc ? hc.cards : null;
 }
 function poolVramState(h, eh) {
   if (!h.online || !eh?.status?.info) return null;
@@ -466,6 +408,8 @@ function poolVramState(h, eh) {
           else cardOther += mb;
         } else if (uniqPids.length > 1) {
           const weights = cands.map(j => {
+            const vb = finiteNum(j.use?.vram_by?.[g.uuid]);
+            if (vb != null && vb > 0) return vb;
             const ng = Math.max(1, (j.gpus || []).length);
             const raw = Number(j.use?.vram || 0) / ng;
             return Number.isFinite(raw) && raw > 0 ? raw : 0;
@@ -484,10 +428,12 @@ function poolVramState(h, eh) {
         }
       }
     } else if (cardRuns.length) {
-      // gpu_procs 缺失或未采到任务进程时，按各任务实测 use.vram（多卡按卡数均分；缺省均分）分摊扣除外部/保活后的已用显存
+      // gpu_procs 缺失或未采到任务进程时，优先按逐卡 use.vram_by（无则按 use.vram / 卡数；缺省均分）分摊扣除外部/保活后的已用显存
       const avail = Math.max(0, effUsed - nonJobMb - gUnacct);
       if (avail > 0) {
         const shares = cardRuns.map(j => {
+          const vb = finiteNum(j.use?.vram_by?.[g.uuid]);
+          if (vb != null && vb > 0) return vb;
           const ng = Math.max(1, (j.gpus || []).length);
           const raw = Number(j.use?.vram || 0) / ng;
           return Number.isFinite(raw) && raw > 0 ? raw : 0;
@@ -894,8 +840,11 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
   const canGo = !!eh;
   const goAttr = canGo ? ` data-go="${esc(DH.host(h.id))}" tabindex="0" role="button" aria-label="${esc(h.label || h.id)} 的主机详情"` : "";
   const dotBg = eh ? hostDot(eh) : h.returned ? "var(--faint)" : h.online ? "var(--ok)" : "var(--bad)";
-  const model = cards?.length ? poolGpuShort(cards[0].name) : "";
-  const specTxt = h.gpus > 0 ? (model ? `${model} ×${h.gpus}` : `${h.gpus} 卡`) : "";
+  const specSrc = cards?.length ? cards : (eh?.status?.info?.gpus?.length ? eh.status.info.gpus : (h.gpu_names || []));
+  const specTxt = specSrc.length
+    ? gpuModelSummary(specSrc, {singleCount: specSrc.length > 1, fallback: h.gpus > 0 ? `${h.gpus} 卡` : ""})
+    : (h.gpus > 0 ? `${h.gpus} 卡` : "");
+  const isWide = (cards?.length || h.gpus || 0) > 4;
   const stBadge = h.returned ? `<span class="badge b-mute">已归还</span>`
     : !h.online ? `<span class="badge b-bad">离线</span>`
     : h.drain ? `<span class="badge b-warn">drain</span>`
@@ -914,10 +863,17 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
   else if (cards && cards.length) {
     const colCls = cards.length <= 2 ? " c2" : cards.length <= 4 ? " c4" : " c8";
     slotsHtml = `<div class="pslots${colCls}">${cards.map(c => {
+      if (c.state === "hold") {
+        const eta = c.hold?.until ? `<span class="ps-eta num">${tsHM(c.hold.until)}</span>` : "";
+        const sub = c.hold?.label || "排空留卡中";
+        return `<div class="pslot hold" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">排空留卡</span>${eta}</div><div class="ps-hsub ell">${esc(sub)}</div></div>`;
+      }
       if (c.kind === "free") {
         return `<div class="pslot free" ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">空闲</span>${c.hasKa ? `<span class="ps-ka">保活</span>` : ""}</div></div>`;
       }
       const cls = c.kind === "run" ? "run" : c.kind === "other_proj" ? "other" : "ext";
+      const grpAttr = c.groupKey ? ` data-jgrp="${esc(h.id + ":" + c.groupKey)}"` : "";
+      const mgBadge = c.groupSize > 1 ? `<span class="ps-mg num">${c.groupSize}卡</span>` : "";
       const sty = c.kind === "run" ? ` style="--sc:${c.bg}"` : "";
       const memTxt = c.total
         ? (cards.length > 4 ? `${Math.round((c.used || 0) / 1024)}G` : `${Math.round((c.used || 0) / 1024)}/${Math.round(c.total / 1024)}G`)
@@ -926,7 +882,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
       const utilTxt = c.utilV != null ? c.util : "—";
       const ubar = segBar([{w: uPct, bg: c.bg}], {cls: "bar ps-bar ps-bar-u"});
       const vbar = segBar([{w: c.vPct, bg: c.bg, op: 0.52}], {cls: "bar ps-bar"});
-      return `<div class="pslot ${cls}"${sty} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span></div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">算</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">存</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
+      return `<div class="pslot ${cls}"${sty}${grpAttr} ${tip(c.tip)}><div class="ps-top"><span class="ps-id num">#${c.i}</span><span class="ps-nm">${esc(c.label)}</span>${mgBadge}</div><div class="ps-bars"><div class="ps-brow"><span class="ps-blbl">算</span>${ubar}<span class="ps-bval num">${utilTxt}</span></div><div class="ps-brow"><span class="ps-blbl">存</span>${vbar}<span class="ps-bval num">${memTxt}</span></div></div></div>`;
     }).join("")}</div>`;
   } else {
     slotsHtml = `<div class="prc-empty sm mut">在线 · 空 ${h.free_gpus}/${h.gpus} 卡</div>`;
@@ -1013,7 +969,7 @@ function poolRackCard(h, eh, cards, cpu, mem, admin, now) {
     }
   }
   const footR = h.lease_end ? `<span class="sm nw">${leaseHtml(h.lease_end, "租期")}</span>` : "";
-  return `<div class="prc${!h.online || h.returned ? " off" : ""}"${goAttr}>
+  return `<div class="prc${!h.online || h.returned ? " off" : ""}${isWide ? " prc-wide" : ""}"${goAttr}>
     <div class="prc-hd"><span class="cdot" style="background:${dotBg}"></span><b class="prc-nm">${esc(h.label || h.id)}</b>${specTxt ? `<span class="prc-sp num">${esc(specTxt)}</span>` : ""}<span class="sp"></span>${stBadge}${etaTag}</div>
     ${slotsHtml}${cpuHtml}${projsHtml}
     <div class="prc-ft">${footL}${footR}</div></div>`;
@@ -1071,10 +1027,12 @@ function poolPage() {
   const totFree = ps.reduce((a, p) => a + (p.free_gpus || 0), 0), totGpus = ps.reduce((a, p) => a + (p.gpus || 0), 0);
   const totRun = ps.reduce((a, p) => a + (p.running || 0), 0), totQ = ps.reduce((a, p) => a + (p.queued || 0), 0);
   const totLists = ps.reduce((a, p) => a + (p.queue?.lists || 0), 0), totBacklog = ps.reduce((a, p) => a + (p.queue?.backlog || 0), 0);
+  const maxSingleFree = ps.reduce((m, p) => Math.max(m, Number(p.max_free_gpus ?? 0)), 0);
+  const hasMultiGpuPool = ps.some(p => (p.gpu_specs || []).some(x => x.gpus > 1) || (p.hosts || []).some(h => h.gpus > 1));
   let s = msg + `<div class="kpis">
     <div class="kpi"><div class="k">共有算力池</div><div class="v">${ps.length}<small> 个</small></div><div class="s">${ps.map(p => esc(p.host_id)).join(" · ")}</div></div>
     <div class="kpi"><div class="k">在线主机</div><div class="v">${totOnline}<small> / ${totHosts} 台</small></div><div class="s">运行 ${totRun} · 排队 ${totQ}</div></div>
-    <div class="kpi"><div class="k">空闲 GPU</div><div class="v">${totFree}<small> / ${totGpus} 张</small></div><div class="s">池内各台空出卡就认领下一行</div></div>
+    <div class="kpi"><div class="k">空闲 GPU</div><div class="v">${totFree}<small> / ${totGpus} 张</small></div><div class="s">${hasMultiGpuPool ? `单机最大空 ${maxSingleFree} 卡 · 空出即认领` : "池内各台空出卡就认领下一行"}</div></div>
     <div class="kpi"><div class="k">共享清单</div><div class="v">${totLists}<small> 条</small></div><div class="s">积压 ${totBacklog} 行</div></div></div>`;
   for (const p of ps) {
     const memTag = Array.isArray(p.members)
@@ -1115,9 +1073,25 @@ function poolPage() {
     } else {
       queueHtml = `<div class="pq-empty sm mut">当前没有共享清单 · 可向 <code>${esc(p.host_id)}</code> 提交实验清单，池内各台按公平份额逐行认领</div>`;
     }
-    const metaParts = [memTag, `<span class="sm mut">${esc(poolQueueText(p))}</span>`].filter(Boolean);
+    const specs = Array.isArray(p.gpu_specs) ? p.gpu_specs : [];
+    const specChips = specs.length ? specs.map(sp => {
+      const notes = [];
+      if (sp.drain > 0) notes.push(`${sp.drain} 维护`);
+      if (sp.offline > 0) notes.push(`${sp.offline} 离线`);
+      const tail = notes.length ? `（${notes.join("·")}）` : "";
+      const tipTxt = `${sp.gpus} 卡规格主机共 ${sp.total} 台：在线可调度 ${sp.sched} 台${sp.drain ? `，维护/排空 ${sp.drain} 台` : ""}${sp.offline ? `，离线 ${sp.offline} 台` : ""}，单机最大空 ${sp.max_free} 卡`;
+      const cls = sp.sched === 0 ? "b-warn" : "b-mute";
+      return `<span class="badge ${cls} tag-sm num" ${tip(tipTxt)}>${sp.total}×${sp.gpus}卡${esc(tail)}</span>`;
+    }).join(" ") : "";
+    const maxFreeTxt = p.max_free_gpus != null && (specs.some(x => x.gpus > 1) || p.max_free_gpus > 1)
+      ? ` · 单机最大空 ${p.max_free_gpus} 卡` : "";
+    const metaParts = [
+      specChips ? `<span class="row wrap" style="gap:4px">${specChips}</span>` : "",
+      memTag,
+      `<span class="sm mut">${esc(poolQueueText(p))}</span>`,
+    ].filter(Boolean);
     s += `<div class="card pool-card"><div class="chd wrap"><b>${esc(p.label)}</b><code class="sm">${esc(p.host_id)}</code>${modeTag}${helpTip("pool_mode")}<span class="sp"></span>
-      <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡</span>${poolEditBtn(p.id)}</div>
+      <span class="sm mut num">在线 ${p.online}/${p.total} 台 · 空 ${p.free_gpus}/${p.gpus} 卡${esc(maxFreeTxt)}</span>${poolEditBtn(p.id)}</div>
       <div class="row wrap" style="gap:4px 12px;margin:-4px 0 8px">${metaParts.join("")}</div>
       ${weightHtml}${waterHtml}${racksHtml}${queueHtml}</div>`;
   }
@@ -1359,9 +1333,12 @@ function poolDrawer(id) {
         )
         : `<button class="btn mini-btn" type="button" disabled ${tip(h.demote_why || "当前不可撤回常驻")}>撤回常驻</button>`)
       : "";
+    const gpuSpec = h.gpu_names?.length
+      ? gpuModelSummary(h.gpu_names, {singleCount: (h.gpus || h.gpu_names.length) > 1})
+      : (h.gpus != null ? `${h.gpus} 卡` : "");
     return `<div class="pl-row${s.disabled ? " mut" : ""}">
       <label class="pl-lbl"><input type="checkbox" data-plf="host" data-v="${esc(h.id)}"${s.checked ? " checked" : ""}${lock ? " disabled" : ""}>
-      <span class="pl-m"><span class="pl-t"><b>${esc(h.label || h.id)}</b><code class="sm">${esc(h.id)}</code><span class="chip">${esc(h.worker_home || "—")}</span>${h.from_fleet ? `<span class="badge b-mute">源自组内</span>` : ""}</span>
+      <span class="pl-m"><span class="pl-t"><b>${esc(h.label || h.id)}</b><code class="sm">${esc(h.id)}</code>${gpuSpec ? `<span class="badge b-mute num">${esc(gpuSpec)}</span>` : ""}<span class="chip">${esc(h.worker_home || "—")}</span>${h.from_fleet ? `<span class="badge b-mute">源自组内</span>` : ""}</span>
       ${s.why ? `<span class="sm mut">${esc(s.why)}</span>` : ""}</span></label>${demBtn ? `<span class="pl-ops">${demBtn}</span>` : ""}</div>`;
   }).join("");
   const multiHomes = new Set(allHosts.filter(h => h.eligible && h.worker_home).map(h => h.worker_home)).size > 1;
@@ -1900,7 +1877,7 @@ function rankTip(x, ws) {
       ? (sprev ? `前面的 ${pname(prev.project)} 是${who(sprev)}的，这人近期${pp.pw || P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`
                : `前面的 ${pname(prev.project)} 所属人员近期${P.pw ? "按权重折算" : ""}用得更少（${g1(pp.puse)} < ${g1(P.puse)} 卡·时）`)
     : pp.focus && !P.focus ? `前面的 ${pname(prev.project)} 优先`
-    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : (pp.ratio != null && P.ratio != null && pp.ratio < P.ratio) ? `前面的 ${pname(prev.project)} 是 ${pp.ratio}，更小` : `前面的 ${pname(prev.project)} 也是 ${pp.ratio ?? P.ratio}，它先来`;
+    : prev.project === x.project ? `前面的 ${prev.name} 是同一项目、先来的` : (pp.ratio != null && P.ratio != null && pp.ratio < P.ratio) ? `前面的 ${pname(prev.project)} 是 ${pp.ratio}，更小` : (pp.ratio ?? P.ratio) != null ? `前面的 ${pname(prev.project)} 也是 ${pp.ratio ?? P.ratio}，它先来` : `前面的 ${pname(prev.project)} 先来`;
   const hostObj = x.h || waitHostById(x.host);
   const where = isPoolRow ? (x.pool_label || "算力池") : (hostObj ? hostShort(hostObj) : "主机");
   const headLine = isPoolRow

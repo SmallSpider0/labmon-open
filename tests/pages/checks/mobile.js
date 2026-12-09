@@ -655,4 +655,27 @@ module.exports = function register(ctx) {
     has(ph, '<table class="usgtbl"><tr class="m-hd">', "人员抽屉服务器统计表应带 .usgtbl 与 .m-hd");
     assertAllTablesInScroll(ph, "perHist");
   });
+
+  t("mobile", "#889 PR3 多卡新样式（.hc-gstrip / .hc-card-row / .prc-wide / .pslots.c8 / .vram-dist）375px 窄屏与无横溢防线", () => {
+    const {OVMG, accCtx, ADMIN_ME} = ctx;
+    for (const sel of [".hc-gstrip", ".hc-card-row", ".vram-dist", ".prc.prc-wide", ".pslot.hold", ".ps-mg", ".pslot.grp-hi"]) {
+      has(ovHtml, sel, `overview.html 缺少多卡样式 ${sel}`);
+    }
+    has(pgHtml, ".vram-dist", "page.html 缺少 .vram-dist 样式");
+    has(pgHtml, ".vram-pill.hi", "page.html 缺少 .vram-pill.hi 样式");
+    const mobCss = ovHtml.slice(ovHtml.indexOf("@media (max-width: 860px)"));
+    has(ovHtml, "@media (min-width: 960px)", ".prc.prc-wide 跨两列断点应为 ≥960px 避免 861-900px 单列溢出");
+    ok(!/@media \(min-width: 680px\)\s*\{\s*\.prc\.prc-wide/.test(ovHtml), ".prc.prc-wide 不得在 680px 过早跨两列");
+    has(mobCss, ".prc.prc-wide", "窄屏 CSS 应将 .prc.prc-wide 退回单列");
+    has(mobCss, ".pslots.c8", "窄屏 CSS 应将 8 卡 .pslots.c8 收敛为 2 列防压字");
+    has(mobCss, ".hc-card-row { grid-template-columns: 2em auto auto minmax(0, 1fr) auto;", "窄屏 .hc-card-row 应保留 5 列对齐异构卡型末列防折行错位");
+    // 375px 窄屏下完整渲染总览、算力池、8 卡主机页及异构 4 卡主机抽屉，验证所有表格包在 .scroll 且零脏值
+    const M = accCtx(OVMG, ADMIN_ME, "#/");
+    M.innerWidth = 375;
+    for (const [h, name] of [["#/", "375px 多卡总览"], ["#/pool", "375px 多卡算力池"], ["#/host/gpu8-d", "375px 8卡主机页"], ["#/host-drw/gpu4-a", "375px 异构4卡主机抽屉"]]) {
+      const out = page(M, h);
+      clean(out, name);
+      assertAllTablesInScroll(out, name);
+    }
+  });
 };

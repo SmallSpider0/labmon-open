@@ -1598,11 +1598,520 @@ def overview_profiles() -> dict:
     return d
 
 
+def overview_multigpu() -> dict:
+    """#889 PR3 多卡主机与模型并行任务离线预览快照（--kind multigpu）：
+    完整覆盖 Issue #889 Comment #3 全部场景：
+    1) 4 卡单容器主机 gpu4-a（异构 2×A100 + 2×L40）：1 个 gpus=2 显存不均衡模型并行任务（GPU 0 22G / GPU 1 14G）+ GPU 2 保活 + GPU 3 为他人 4 卡独占任务 excl_hold 留卡排空；
+    2) 异构混池 pool:mix（1×4卡 gpu4-a + 2×1卡 gpu1-b/gpu1-c）：含 gpus=4 / gpus=2 / gpus=8(no_host) 排队；
+       另含维护/离线边界池 pool:maint（4 卡机 drain + 2 卡机离线 + 1 卡机在线），覆盖 drain / offline 区分；
+    3) 8 卡单容器主机 gpu8-d（pool:dense8）：含 1 个 gpus=4 模型并行任务 + 2 保活 + 2 空闲，验证 .pslots.c8 与微状态条不压字；
+    4) 组内 4 卡混合保活服务器（1 忙 2 保活 1 空）与 2 卡借用受阻机（keep 每卡 vs 合计 + guest.stuck_gpus）。"""
+    from labmon.pool import pool_gpu_stats
+    from labmon.users import room_hold_summary
+    from labmon.worker.queue import qslug
+
+    d = overview()
+    base_h = copy.deepcopy(d["hosts"][0])
+    bob_slug = qslug("/data/bob/sec_repo", "jobs/bob_4gpu.txt")
+
+    def _mk_mg_host(hid: str, label: str, gpus: list[dict], *, pool_id: str | None = None,
+                    pool_label: str | None = None, pool_excl: bool = True, online: bool = True,
+                    drain: bool = False, running: list[dict] | None = None, waiting: list[dict] | None = None,
+                    gpu_procs: list[dict] | None = None, gpu_busy_map: dict | None = None,
+                    room_extra: dict | None = None, pool_holds: list | None = None,
+                    done: list[dict] | None = None, borrow: dict | None = None,
+                    guest: dict | None = None) -> dict:
+        h = copy.deepcopy(base_h)
+        h["id"] = hid
+        h["label"] = label
+        h["error"] = None if online else "SSH 连接超时（主机维护或离线）"
+        h["worker_up"] = online
+        h["worker_alive"] = online
+        h["health"] = {"state": "ok" if online else "down", "fails": 0 if online else 3, "since": None if online else NOW - 900, "why": h["error"]}
+        h["lease_end"] = NOW + 6 * 86400
+        h["borrow"] = borrow
+        h["done"] = done or []
+        if pool_id:
+            h["pool_id"] = pool_id
+            h["pool_label"] = pool_label or pool_id
+            h["pool_exclusive"] = pool_excl
+        else:
+            h.pop("pool_id", None)
+            h.pop("pool_label", None)
+            h.pop("pool_exclusive", None)
+        st = h["status"]
+        st["host"] = hid
+        st["t"] = NOW - 5
+        st["info"]["gpus"] = gpus
+        st["info"]["cpu_quota"] = 32.0 if len(gpus) >= 4 else 12.0
+        st["info"]["nproc"] = 64 if len(gpus) >= 4 else 16
+        st["info"]["cpu_used"] = 14.2 if running else 1.2
+        st["info"]["mem"] = {"limit": 256.0 if len(gpus) >= 8 else 128.0 if len(gpus) >= 4 else 48.0,
+                             "used": 74.0 if running else 8.5, "anon": 58.0 if running else 4.2, "src": "cgroup"}
+        st["running"] = running or []
+        st["external"] = []
+        st["waiting"] = waiting or []
+        st["gpu_procs"] = gpu_procs or []
+        st["overrides"] = [{"kind": "drain", "until": NOW + 3600}] if drain else []
+        st["queues"] = []
+        st["plan"] = {"t": NOW - 5, "lanes": []}
+        st["gpu_busy"] = gpu_busy_map or {
+            g["uuid"]: {"now": g.get("util") or 0.0, "m10": g.get("util") or 0.0, "h1": g.get("util") or 0.0, "cov": 1800}
+            for g in gpus
+        }
+        st["room"] = {
+            "ram": 62.0, "margin": 8.0,
+            "gpus": {g["uuid"]: g.get("free", max(0.0, g["total"] - g["used"])) for g in gpus},
+            "cpu": 18.0, "cpu_cap": st["info"]["cpu_quota"],
+            **(room_extra or {}),
+        }
+        if pool_holds:
+            st["pool_holds"] = pool_holds
+        else:
+            st.pop("pool_holds", None)
+        hs = room_hold_summary(st, {"proj-a", "proj-b"}, show_others=True)
+        if hs:
+            st["room"]["hold_summary"] = hs
+        if guest:
+            st["guest"] = guest
+        else:
+            st.pop("guest", None)
+        h["series"] = _series(12, st["info"]["mem"]["limit"], len(gpus))
+        h["busy"] = [
+            {"i": g["i"], **st["gpu_busy"].get(g["uuid"], {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800})}
+            for g in gpus
+        ]
+        pm_local = {pool_id: {"id": pool_id, "host_id": f"pool:{pool_id}", "label": pool_label or pool_id,
+                              "hosts": [hid], "exclusive": pool_excl}} if pool_id else {}
+        _with_caps(h, pool_map=pm_local, pool_label=pool_label)
+        return h
+
+    # 1. 4 卡异构单容器主机 gpu4-a：gpus=2 显存不均衡（22G/14G）+ GPU 2 保活 + GPU 3 为 4 卡独占任务 excl_hold 留卡排空
+    g4a = [
+        {"i": 0, "uuid": "GPU-4a-0", "name": "NVIDIA A100-SXM4-40GB", "total": 40960.0, "used": 22528.0, "free": 18432.0, "util": 91.0},
+        {"i": 1, "uuid": "GPU-4a-1", "name": "NVIDIA A100-SXM4-40GB", "total": 40960.0, "used": 14336.0, "free": 26624.0, "util": 64.0},
+        {"i": 2, "uuid": "GPU-4a-2", "name": "NVIDIA L40", "total": 46068.0, "used": 620.0, "free": 45448.0, "util": 0.0},
+        {"i": 3, "uuid": "GPU-4a-3", "name": "NVIDIA L40", "total": 46068.0, "used": 120.0, "free": 45948.0, "util": 0.0},
+    ]
+    run_mp2 = {
+        "kind": "queue", "src": "worker", "project": "proj-a", "link": "proj-a", "name": "mp2_unbal",
+        "root": "/data/me/proj-a", "queue": "jobs/mix.txt", "cmd": "torchrun --nproc_per_node=2 train.py # gpus=2",
+        "log": "logs/mp2_unbal.log", "pid": 4102, "t0": NOW - 2400, "gpus": ["GPU-4a-0", "GPU-4a-1"], "gpu_n": 2,
+        "hold": False, "excl": "gpu", "est_min": 90, "t1": NOW + 3000,
+        "est": {"ram": 32.0, "ram_src": "历史同类", "vram": 24.0, "src": "历史同类", "cpus": 8, "cpu_src": "提示值"},
+        "acct": {"ram": 32.0, "vram": 49152.0, "cpu": 8.0},
+        "prog": {"progress": [420, 1000], "rate_per_min": 11.2, "eta_ts": NOW + 3100, "eta_source": "进度速度"},
+        "use": {
+            "vram": 36864.0, "vram_peak": 38912.0, "vram_card_peak": 24576.0,
+            "vram_by": {"GPU-4a-0": 22528.0, "GPU-4a-1": 14336.0},
+            "ram": 28.4, "ram_peak": 31.2, "cores": 7.6, "cores_peak": 10.4, "nproc": 4, "with_gpu": [], "with_host": [],
+        },
+        "tail": ["step 420/1000 loss=1.42 gpu0=22.0G gpu1=14.0G"],
+    }
+    wait_4a = [
+        {
+            "kind": "queue", "project": "proj-b", "link": "proj-b", "name": "bob_mp4_excl",
+            "root": "/data/bob/sec_repo", "queue": "jobs/bob_4gpu.txt", "shared": "mix",
+            "gpu_n": 4, "excl": "gpu", "code": "xgpu_wait", "state": "excl",
+            "why": "需要 4 张独占卡，正在为排空留卡等待 GPU-0/1 跑完",
+            "since": NOW - 720, "start": NOW + 1800, "pos": {"n": 1, "barrier": True, "ratio": 0.4, "puse": 0.8, "use": 0.8, "w": 2.0},
+        },
+        {
+            "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_mp2_wait",
+            "root": "/data/me/proj-a", "queue": "jobs/mix.txt", "shared": "mix",
+            "gpu_n": 2, "excl": "gpu", "code": "vram", "state": "vram",
+            "why": "等待 2 张可用卡与显存",
+            "since": NOW - 300, "start": NOW + 3200, "pos": {"n": 2, "barrier": False, "ratio": 1.2, "puse": 1.2, "use": 1.2, "w": 1.0},
+        },
+    ]
+    h_gpu4a = _mk_mg_host(
+        "gpu4-a", "gpu4-a（4卡异构）", g4a, pool_id="mix", pool_label="异构混池",
+        running=[run_mp2], waiting=wait_4a,
+        gpu_procs=[
+            {"uuid": "GPU-4a-0", "pid": 4102, "hpid": 14102, "owner": "job", "project": "proj-a", "job": "mp2_unbal", "mb": 22528.0},
+            {"uuid": "GPU-4a-1", "pid": 4103, "hpid": 14103, "owner": "job", "project": "proj-a", "job": "mp2_unbal", "mb": 14336.0},
+            {"uuid": "GPU-4a-2", "pid": 9002, "hpid": 19002, "owner": "keepalive", "ka": True, "mb": 620.0},
+        ],
+        gpu_busy_map={
+            "GPU-4a-0": {"now": 91.0, "m10": 89.0, "h1": 85.0, "cov": 1800},
+            "GPU-4a-1": {"now": 64.0, "m10": 62.0, "h1": 60.0, "cov": 1800},
+            "GPU-4a-2": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800, "ka": 96.0},
+            "GPU-4a-3": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800},
+        },
+        room_extra={"holds": {f"{bob_slug}|bob_mp4_excl": {"cards": ["GPU-4a-3"], "until": int(NOW + 1800)}}},
+        pool_holds=[["/data/bob/sec_repo/jobs/bob_4gpu.txt", "bob_mp4_excl"]],
+        done=[{
+            "project": "proj-a", "name": "done_mp4", "root": "/data/me/proj-a", "queue": "jobs/mix.txt",
+            "t0": NOW - 6120, "t1": NOW - 3600, "min": 42, "rc": "0",
+            "gpu": "NVIDIA A100-SXM4-40GB", "gpus": ["GPU-4a-0", "GPU-4a-1", "GPU-4a-2", "GPU-4a-3"],
+            "excl": "gpu", "vram_peak": 86016.0, "vram_card_peak": 24576.0, "ram_peak": 52.0, "cores_mean": 12.4,
+            "with_gpu": [], "with_host": [],
+        }],
+    )
+
+    # 2. 异构混池另外 2 台 1 卡机：gpu1-b（忙碌）、gpu1-c（空闲）
+    h_gpu1b = _mk_mg_host(
+        "gpu1-b", "gpu1-b（单卡 4090）",
+        [{"i": 0, "uuid": "GPU-1b-0", "name": "NVIDIA GeForce RTX 4090", "total": 24564.0, "used": 16384.0, "free": 8180.0, "util": 78.0}],
+        pool_id="mix", pool_label="异构混池",
+        running=[{
+            "kind": "queue", "src": "worker", "project": "proj-b", "link": "proj-b", "name": "bob_single_eval",
+            "root": "/data/bob/sec_repo", "queue": "jobs/bob_4gpu.txt", "pid": 5201, "t0": NOW - 900,
+            "gpus": ["GPU-1b-0"], "gpu_n": 1, "hold": False, "excl": None, "est_min": 40, "t1": NOW + 1500,
+            "use": {"vram": 16384.0, "vram_peak": 17408.0, "vram_card_peak": 17408.0, "ram": 14.0, "ram_peak": 16.0, "cores": 4.0, "nproc": 2},
+        }],
+        gpu_procs=[{"uuid": "GPU-1b-0", "pid": 5201, "hpid": 15201, "owner": "job", "project": "proj-b", "job": "bob_single_eval", "mb": 16384.0}],
+    )
+    h_gpu1c = _mk_mg_host(
+        "gpu1-c", "gpu1-c（单卡 4090）",
+        [{"i": 0, "uuid": "GPU-1c-0", "name": "NVIDIA GeForce RTX 4090", "total": 24564.0, "used": 400.0, "free": 24164.0, "util": 0.0}],
+        pool_id="mix", pool_label="异构混池",
+        gpu_procs=[{"uuid": "GPU-1c-0", "pid": 9100, "hpid": 19100, "owner": "keepalive", "ka": True, "mb": 400.0}],
+        gpu_busy_map={"GPU-1c-0": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800, "ka": 92.0}},
+    )
+
+    # 3. 8 卡单容器主机 gpu8-d：gpus=4 模型并行任务占 0–3 + 卡 4–5 保活 + 卡 6–7 空闲
+    g8d = [
+        {"i": i, "uuid": f"GPU-8d-{i}", "name": "NVIDIA A100-SXM4-80GB", "total": 81920.0,
+         "used": 18432.0 if i < 4 else 600.0 if i < 6 else 120.0,
+         "free": 63488.0 if i < 4 else 81320.0 if i < 6 else 81800.0,
+         "util": 86.0 if i < 4 else 0.0}
+        for i in range(8)
+    ]
+    run_mp4 = {
+        "kind": "queue", "src": "worker", "project": "proj-a", "link": "proj-a", "name": "mp4_train",
+        "root": "/data/me/proj-a", "queue": "jobs/dense8.txt", "cmd": "torchrun --nproc_per_node=4 pretrain.py # gpus=4",
+        "log": "logs/mp4_train.log", "pid": 6100, "t0": NOW - 3600,
+        "gpus": [f"GPU-8d-{i}" for i in range(4)], "gpu_n": 4, "hold": False, "excl": "gpu", "est_min": 180, "t1": NOW + 7200,
+        "est": {"ram": 64.0, "ram_src": "历史同类", "vram": 20.0, "src": "历史同类", "cpus": 16, "cpu_src": "提示值"},
+        "acct": {"ram": 64.0, "vram": 81920.0, "cpu": 16.0},
+        "prog": {"progress": [300, 900], "rate_per_min": 5.0, "eta_ts": NOW + 7200, "eta_source": "进度速度"},
+        "use": {
+            "vram": 73728.0, "vram_peak": 77824.0, "vram_card_peak": 19456.0,
+            "vram_by": {f"GPU-8d-{i}": 18432.0 for i in range(4)},
+            "ram": 58.0, "ram_peak": 62.0, "cores": 15.2, "cores_peak": 16.0, "nproc": 8, "with_gpu": [], "with_host": [],
+        },
+        "tail": ["step 300/900 loss=0.98 4xA100 balanced"],
+    }
+    h_gpu8d = _mk_mg_host(
+        "gpu8-d", "gpu8-d（8卡 A100）", g8d, pool_id="dense8", pool_label="8卡训练池",
+        running=[run_mp4],
+        gpu_procs=[
+            *[{"uuid": f"GPU-8d-{i}", "pid": 6100 + i, "hpid": 16100 + i, "owner": "job", "project": "proj-a", "job": "mp4_train", "mb": 18432.0} for i in range(4)],
+            {"uuid": "GPU-8d-4", "pid": 9404, "hpid": 19404, "owner": "keepalive", "ka": True, "mb": 600.0},
+            {"uuid": "GPU-8d-5", "pid": 9405, "hpid": 19405, "owner": "keepalive", "ka": True, "mb": 600.0},
+        ],
+        gpu_busy_map={
+            **{f"GPU-8d-{i}": {"now": 86.0, "m10": 84.0, "h1": 82.0, "cov": 1800} for i in range(4)},
+            "GPU-8d-4": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800, "ka": 95.0},
+            "GPU-8d-5": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800, "ka": 94.0},
+            "GPU-8d-6": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800},
+            "GPU-8d-7": {"now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800},
+        },
+    )
+
+    # 4. 维护/离线边界池（pool:maint）：1 台维护中 4 卡 + 1 台离线 2 卡 + 1 台在线 1 卡
+    h_gpu4m = _mk_mg_host(
+        "gpu4-m", "gpu4-m（4卡维护中）",
+        [{"i": i, "uuid": f"GPU-4m-{i}", "name": "NVIDIA A100-SXM4-40GB", "total": 40960.0, "used": 100.0, "free": 40860.0, "util": 0.0} for i in range(4)],
+        pool_id="maint", pool_label="维护边界池", drain=True,
+    )
+    h_gpu2off = _mk_mg_host(
+        "gpu2-off", "gpu2-off（2卡离线）",
+        [{"i": i, "uuid": f"GPU-2o-{i}", "name": "NVIDIA L40", "total": 46068.0, "used": 0.0, "free": 46068.0, "util": 0.0} for i in range(2)],
+        pool_id="maint", pool_label="维护边界池", online=False,
+    )
+    h_gpu1m = _mk_mg_host(
+        "gpu1-m", "gpu1-m（1卡在线）",
+        [{"i": 0, "uuid": "GPU-1m-0", "name": "NVIDIA RTX 4090", "total": 24564.0, "used": 200.0, "free": 24364.0, "util": 0.0}],
+        pool_id="maint", pool_label="维护边界池",
+    )
+
+    # 5. 2 卡借用主机（验证多卡 keepText 每卡 vs 合计 + guest.stuck_gpus 受阻卡号）
+    h_brw2 = _mk_mg_host(
+        "brw2-a", "brw2-a（借用 2卡）",
+        [
+            {"i": 0, "uuid": "GPU-brw-0", "name": "NVIDIA A100-SXM4-40GB", "total": 40960.0, "used": 14000.0, "free": 26960.0, "util": 42.0},
+            {"i": 1, "uuid": "GPU-brw-1", "name": "NVIDIA A100-SXM4-40GB", "total": 40960.0, "used": 200.0, "free": 40760.0, "util": 0.0},
+        ],
+        borrow={"holder": "PERSON2", "by": "boss", "since": NOW - 7200, "until": NOW + 10800,
+                "cutoff": NOW + 10800, "why": "约定归还", "for": ["proj-a"],
+                "keep": {"vram": 8.0, "ram": 16.0, "cpu": 4, "hold": True},
+                "other": {"vram": {"GPU-brw-0": 14000.0}, "ram": 8.0, "cpu": 2.0},
+                "back": ["GPU 0 对方正在使用"]},
+        guest={"back": ["GPU 0 对方正在使用"], "stuck_gpus": ["GPU-brw-0"], "stuck_since": NOW - 1500},
+    )
+
+    def _hv(eh: dict, free_g: int, drain: bool = False) -> dict:
+        gs = eh["status"]["info"]["gpus"]
+        online = bool(eh["worker_up"])
+        return {
+            "id": eh["id"], "label": eh["label"], "returned": False, "online": online, "down": not online,
+            "drain": drain, "deadline": False, "lease_end": eh["lease_end"],
+            "gpus": len(gs), "free_gpus": free_g if online else 0,
+            "running": len(eh["status"]["running"]) if online else 0,
+            "queued": len(eh["status"]["waiting"]) if online else 0,
+            "until": NOW + 3000 if eh["status"]["running"] else None,
+            "util": round(sum(g["util"] for g in gs) / len(gs), 1) if (online and gs) else None,
+            "vram_used_mb": int(sum(g["used"] for g in gs)) if online else 0,
+            "vram_total_mb": int(sum(g["total"] for g in gs)) if online else 0,
+            "gpu_names": [g["name"] for g in gs],
+        }
+
+    hv_mix = [_hv(h_gpu4a, 1), _hv(h_gpu1b, 0), _hv(h_gpu1c, 1)]
+    gs_mix = pool_gpu_stats(hv_mix)
+    hv_maint = [_hv(h_gpu4m, 4, drain=True), _hv(h_gpu2off, 0), _hv(h_gpu1m, 1)]
+    gs_maint = pool_gpu_stats(hv_maint)
+    hv_dense8 = [_hv(h_gpu8d, 4)]
+    gs_dense8 = pool_gpu_stats(hv_dense8)
+
+    d["hosts"] = [h_gpu4a, h_gpu1b, h_gpu1c, h_gpu8d, h_gpu4m, h_gpu2off, h_gpu1m, h_brw2]
+    d["occ"] = {
+        "gpu4-a": [
+            {"p": "proj-a", "n": "mp2_unbal", "lane": "异构混池", "t0": int(NOW - 2400), "t1": int(NOW + 3000), "g": [0, 1], "st": "run"},
+            {"p": "proj-b", "n": "bob_mp4_excl", "lane": "异构混池", "t0": int(NOW + 3000), "t1": int(NOW + 6600), "g": [0, 1, 2, 3], "st": "plan"},
+        ],
+        "gpu1-b": [{"p": "proj-b", "n": "bob_single_eval", "lane": "异构混池", "t0": int(NOW - 900), "t1": int(NOW + 1500), "g": [0], "st": "run"}],
+        "gpu1-c": [],
+        "gpu8-d": [{"p": "proj-a", "n": "mp4_train", "lane": "8卡训练池", "t0": int(NOW - 3600), "t1": int(NOW + 7200), "g": [0, 1, 2, 3], "st": "run"}],
+        "gpu4-m": [], "gpu2-off": [], "gpu1-m": [], "brw2-a": [],
+    }
+    d["pool"] = {"pools": [
+        {
+            "id": "mix", "host_id": "pool:mix", "label": "异构混池", "exclusive": True,
+            "members": ["amy", "bob"], "member_weights": {"amy": 2, "bob": 1},
+            "shares": [
+                {"user": "amy", "name": "OWNER", "weight": 2, "pct": 66.7, "admin": False},
+                {"user": "bob", "name": "PERSON3", "weight": 1, "pct": 33.3, "admin": False},
+            ],
+            "hosts": hv_mix, "online": 3, "total": 3, "gpus": 6, "free_gpus": 2,
+            "max_free_gpus": gs_mix["max_free_gpus"], "gpu_specs": gs_mix["gpu_specs"],
+            "running": 2, "queued": 3,
+            "queue": {
+                "lists": 2, "claims": {"gpu4-a": 1, "gpu1-b": 1}, "backlog": 3,
+                "items": [
+                    {
+                        "kind": "queue", "project": "proj-b", "link": "proj-b", "name": "bob_mp4_excl",
+                        "root": "/data/bob/sec_repo", "queue": "jobs/bob_4gpu.txt",
+                        "host": None, "est_host": "gpu4-a", "shared": "mix", "backlog": False,
+                        "gpu_n": 4, "excl": "gpu", "state": "excl", "why": "需要 4 张独占卡，正在为排空留卡等待",
+                        "since": NOW - 720, "start": NOW + 1800, "pos": {"n": 1, "barrier": True, "ratio": 0.4, "puse": 0.8, "use": 0.8, "w": 2.0}, "pool_rank": 1,
+                    },
+                    {
+                        "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_mp2_wait",
+                        "root": "/data/me/proj-a", "queue": "jobs/mix.txt",
+                        "host": None, "est_host": "gpu4-a", "shared": "mix", "backlog": False,
+                        "gpu_n": 2, "excl": "gpu", "state": "vram", "why": "等待 2 张可用卡与显存",
+                        "since": NOW - 300, "start": NOW + 3200, "pos": {"n": 2, "barrier": False, "ratio": 1.2, "puse": 1.2, "use": 1.2, "w": 1.0}, "pool_rank": 2,
+                    },
+                    {
+                        "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_need8",
+                        "root": "/data/me/proj-a", "queue": "jobs/mix.txt",
+                        "host": None, "est_host": None, "shared": "mix", "backlog": False,
+                        "gpu_n": 8, "excl": "gpu", "state": "nofit", "nofit_reason": "no_host",
+                        "why": "全池无匹配卡数主机（需 8 卡，池内单机最多 4 卡）",
+                        "since": NOW - 120, "start": None, "pos": None, "pool_rank": None,
+                    },
+                ],
+            },
+        },
+        {
+            "id": "maint", "host_id": "pool:maint", "label": "维护边界池", "exclusive": True,
+            "members": ["amy"], "member_weights": {}, "shares": [],
+            "hosts": hv_maint, "online": 2, "total": 3, "gpus": 5, "free_gpus": 5,
+            "max_free_gpus": gs_maint["max_free_gpus"], "gpu_specs": gs_maint["gpu_specs"],
+            "running": 0, "queued": 2,
+            "queue": {
+                "lists": 1, "claims": {}, "backlog": 2,
+                "items": [
+                    {
+                        "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_wait_drain4",
+                        "root": "/data/me/proj-a", "queue": "jobs/maint.txt",
+                        "host": None, "est_host": None, "shared": "maint", "backlog": False,
+                        "gpu_n": 4, "excl": "gpu", "state": "nofit", "nofit_reason": "drain",
+                        "why": "匹配规格（需 4 卡）的主机当前处于维护/排空（drain），恢复放行后自动认领",
+                        "since": NOW - 600, "start": None, "pos": None, "pool_rank": None,
+                    },
+                    {
+                        "kind": "queue", "project": "proj-a", "link": "proj-a", "name": "alice_wait_off2",
+                        "root": "/data/me/proj-a", "queue": "jobs/maint.txt",
+                        "host": None, "est_host": None, "shared": "maint", "backlog": False,
+                        "gpu_n": 2, "excl": "gpu", "state": "nofit", "nofit_reason": "offline",
+                        "why": "匹配规格（需 2 卡）的主机当前离线，恢复上线后自动认领",
+                        "since": NOW - 480, "start": None, "pos": None, "pool_rank": None,
+                    },
+                ],
+            },
+        },
+        {
+            "id": "dense8", "host_id": "pool:dense8", "label": "8卡训练池", "exclusive": False,
+            "members": ["amy", "bob"], "member_weights": {}, "shares": [],
+            "hosts": hv_dense8, "online": 1, "total": 1, "gpus": 8, "free_gpus": 4,
+            "max_free_gpus": gs_dense8["max_free_gpus"], "gpu_specs": gs_dense8["gpu_specs"],
+            "running": 1, "queued": 0,
+            "queue": {"lists": 1, "claims": {"gpu8-d": 1}, "backlog": 0, "items": []},
+        },
+    ]}
+    # 组内页增加 4 卡混合保活服务器（1 忙 2 保活 1 空）与 2 卡借用受阻机
+    if isinstance(d.get("fleet"), dict) and isinstance(d["fleet"].get("servers"), list):
+        base_srv = copy.deepcopy(d["fleet"]["servers"][0])
+        srv_mix4 = copy.deepcopy(base_srv)
+        srv_mix4.update(id="fleet-4mix", label="OWNER-4卡混态", holder="OWNER", state="job", mine=False, borrow=None)
+        srv_mix4["sample"] = {
+            **srv_mix4["sample"], "state": "job", "util": 40.0, "util_real": 21.0,
+            "vram": 19200.0, "vram_real": 18000.0, "vram_ka": 1200.0, "vram_total": 163840.0,
+            "gpus": [
+                {"i": 0, "uuid": "FG-0", "name": "NVIDIA A100", "used": 18000.0, "total": 40960.0, "util": 84.0},
+                {"i": 1, "uuid": "FG-1", "name": "NVIDIA A100", "used": 600.0, "total": 40960.0, "util": 38.0, "ka": True},
+                {"i": 2, "uuid": "FG-2", "name": "NVIDIA A100", "used": 600.0, "total": 40960.0, "util": 38.0, "ka": True},
+                {"i": 3, "uuid": "FG-3", "name": "NVIDIA A100", "used": 0.0, "total": 40960.0, "util": 0.0},
+            ],
+        }
+        srv_brw2 = copy.deepcopy(base_srv)
+        srv_brw2.update(id="brw2-a", label="PERSON2-2卡借用", holder="PERSON2", state="job", mine=False,
+                        borrow={"holder": "PERSON2", "by": "boss", "since": NOW - 7200, "until": NOW + 10800, "returned": None})
+        srv_brw2["sample"] = {
+            **srv_brw2["sample"], "state": "job", "vram_total": 81920.0,
+            "gpus": [
+                {"i": 0, "uuid": "GPU-brw-0", "name": "NVIDIA A100-SXM4-40GB", "used": 14000.0, "total": 40960.0, "util": 42.0},
+                {"i": 1, "uuid": "GPU-brw-1", "name": "NVIDIA A100-SXM4-40GB", "used": 200.0, "total": 40960.0, "util": 0.0},
+            ],
+        }
+        d["fleet"]["servers"] = [srv_mix4, srv_brw2]
+    return d
+
+
+def overview_multigpu_user() -> dict:
+    """#889 PR3 普通用户视角的多卡快照（经真实 users.view + pool.summary 产出，用于断言隐私脱敏）。"""
+    from unittest.mock import patch
+    from labmon import pool as PO
+    from labmon import users as U
+
+    d = overview_multigpu()
+    pm = {
+        p["id"]: {
+            "id": p["id"], "host_id": p["host_id"], "label": p["label"],
+            "hosts": [h["id"] for h in p["hosts"]],
+            "active_hosts": [h["id"] for h in p["hosts"] if not h.get("returned")],
+            "members": list(p["members"]), "member_weights": dict(p.get("member_weights") or {}),
+            "exclusive": bool(p["exclusive"]), "worker_home": "/root/data1/labmon",
+        }
+        for p in d["pool"]["pools"]
+    }
+    amy = Ident("amy", "user", frozenset({"read", "project"}), "session", "k")
+    all_hids = {h["id"] for h in d["hosts"] if h["id"] != "brw2-a"}
+    acc = Access(frozenset({"proj-a", "proj-old"}), all_hids, all_hids)
+    orig_summary = PO.summary
+    with patch.object(U, "person_of", return_value=("OWNER", None)), \
+            patch.object(PO, "user_pools", return_value=pm), \
+            patch.object(PO, "summary", side_effect=lambda sp, who, acc_=None: orig_summary(sp, who, acc_, pool_map=pm)):
+        out = view(amy, d, acc)
+    return out
+
+
+def project_multigpu() -> dict:
+    """#889 PR3 多卡项目页快照（--kind multigpu）：含 4 卡异构机 + 8 卡 A100 主机、显存不均衡 2 卡运行任务、
+    4 卡模型并行运行任务、4 卡已完成峰值任务、非零起始卡号历史映射回归与混池排队。"""
+    d = project()
+    d["title"] = "多卡并行实验"
+    h4 = {
+        "id": "gpu4-a", "label": "gpu4-a（4卡异构）", "ok": True, "stale": False, "last_ok": NOW - 5,
+        "pool_label": "异构混池", "pool_exclusive": True, "lease_end": NOW + 6 * 86400,
+        "gpus": [
+            {"index": 0, "name": "NVIDIA A100-SXM4-40GB", "util": 91, "mem_used": 22528, "mem_total": 40960, "temp": 71, "power": 245, "power_limit": 400},
+            {"index": 1, "name": "NVIDIA A100-SXM4-40GB", "util": 64, "mem_used": 14336, "mem_total": 40960, "temp": 63, "power": 182, "power_limit": 400},
+            {"index": 2, "name": "NVIDIA L40", "util": 0, "mem_used": 620, "mem_total": 46068, "temp": 41, "power": 58, "power_limit": 300},
+            {"index": 3, "name": "NVIDIA L40", "util": 0, "mem_used": 120, "mem_total": 46068, "temp": 38, "power": 42, "power_limit": 300},
+        ],
+        "busy": [
+            {"i": 0, "now": 91.0, "m10": 89.0, "h1": 85.0, "cov": 1800},
+            {"i": 1, "now": 64.0, "m10": 62.0, "h1": 60.0, "cov": 1800},
+            {"i": 2, "now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800, "ka": 96.0},
+            {"i": 3, "now": 0.0, "m10": 0.0, "h1": 0.0, "cov": 1800},
+        ],
+        "gpu_procs": [], "cgroup": {"cpu_quota": 32, "mem_rss": 28 * 1024**3, "mem_used": 40 * 1024**3, "mem_limit": 128 * 1024**3},
+        "cpu": {"pct": 44.0, "cores": 14.1, "quota": 32.0}, "mounts": [{"path": "/root/data1", "label": "共享盘", "total_gb": 2000.0, "avail_gb": 820.5, "used_pct": 59.0, "min_gb": 50.0}],
+        "checks": [],
+    }
+    h8 = {
+        "id": "gpu8-d", "label": "gpu8-d（8卡 A100）", "ok": True, "stale": False, "last_ok": NOW - 5,
+        "pool_label": "8卡训练池", "pool_exclusive": False, "lease_end": NOW + 8 * 86400,
+        "gpus": [
+            {"index": i, "name": "NVIDIA A100-SXM4-80GB", "util": 86 if i < 4 else 0,
+             "mem_used": 18432 if i < 4 else 600 if i < 6 else 120, "mem_total": 81920,
+             "temp": 62 + i * 2, "power": 230 + i * 5 if i < 4 else 65, "power_limit": 400}
+            for i in range(8)
+        ],
+        "busy": [
+            {"i": i, "now": 86.0 if i < 4 else 0.0, "m10": 84.0 if i < 4 else 0.0, "h1": 82.0 if i < 4 else 0.0, "cov": 1800,
+             **({"ka": 95.0} if 4 <= i < 6 else {})}
+            for i in range(8)
+        ],
+        "gpu_procs": [], "cgroup": {"cpu_quota": 64, "mem_rss": 58 * 1024**3, "mem_used": 76 * 1024**3, "mem_limit": 256 * 1024**3},
+        "cpu": {"pct": 24.0, "cores": 15.2, "quota": 64.0}, "mounts": [], "checks": [],
+    }
+    h_pool = {"id": "pool:mix", "label": "异构混池", "pool": True, "ok": True, "stale": False, "gpus": [], "mounts": [], "checks": []}
+    d["hosts"] = [h_pool, h4, h8]
+    d["history"] = [
+        {"t": NOW - 1800 + k * 300, "host": "gpu4-a", "ok": True, "busy": [88.0, 62.0, 0.0, 0.0], "util": [90, 64, 0, 0], "mem": [22000, 14000, 600, 120], "cpu_pct": 44.0, "ram": 28 * 1024**3, "disk": {"/root/data1": 820.5}}
+        for k in range(6)
+    ] + [
+        {"t": NOW - 1800 + k * 300, "host": "gpu8-d", "ok": True, "busy": [84.0, 84.0, 84.0, 84.0, 0.0, 0.0, 0.0, 0.0], "util": [86, 86, 86, 86, 0, 0, 0, 0], "mem": [18432] * 4 + [600, 600, 120, 120], "cpu_pct": 24.0, "ram": 58 * 1024**3}
+        for k in range(6)
+    ]
+    d["lanes"] = [
+        {"id": "pool:mix/jobs/mix.txt", "label": "异构混池队列", "host": "pool:mix", "type": "gpu_queue", "pool": True, "shared": "mix",
+         "stale": False, "alive": False, "managed": True, "par": 2, "root": "/data/me/proj-a", "queue": "jobs/mix.txt",
+         "total": 3, "done": 1, "failed": 0, "unfinished": 2, "eta_ts": NOW + 6800, "consumers": ["gpu4-a"]},
+        {"id": "gpu8-d/jobs/dense8.txt", "label": "8卡训练队列", "host": "gpu8-d", "type": "gpu_queue",
+         "stale": False, "alive": True, "managed": True, "par": 2, "root": "/data/me/proj-a", "queue": "jobs/dense8.txt",
+         "total": 1, "done": 0, "failed": 0, "unfinished": 1, "eta_ts": NOW + 7200},
+    ]
+    d["jobs"] = [
+        {
+            "id": "done_mp4", "lane": "pool:mix/jobs/mix.txt", "host": "gpu4-a", "status": "done", "hold": False, "group": "mp_",
+            "start_ts": NOW - 6120, "end_ts": NOW - 3600, "est_min": 45, "dur_min": 45, "dur_src": "清单估时", "actual_min": 42.0,
+            "gpu_n": 4, "vram_peak": 86016.0, "vram_card_peak": 24576.0,
+        },
+        {
+            "id": "mp2_unbal", "lane": "pool:mix/jobs/mix.txt", "host": "gpu4-a", "status": "running", "hold": False, "group": "mp_",
+            "start_ts": NOW - 2400, "eta_ts": NOW + 3100, "est_min": 90, "dur_min": 91.6, "dur_src": "进度速度",
+            "elapsed_min": 40.0, "remaining_min": 51.6, "eta_source": "进度速度", "progress": [420, 1000], "rate_per_min": 11.2,
+            "speed": [[NOW - 1200, 10.8], [NOW - 600, 11.0], [NOW - 60, 11.2]],
+            "gpus": [0, 1], "gpu_n": 2, "vram": 36864.0, "vram_peak": 38912.0, "vram_card_peak": 24576.0,
+            "vram_by": {"0": 22528.0, "1": 14336.0},
+            "last_line": "step 420/1000 loss=1.42 gpu0=22.0G gpu1=14.0G",
+        },
+        {
+            "id": "alice_mp4_q", "lane": "pool:mix/jobs/mix.txt", "status": "queued", "hold": False, "group": "mp_",
+            "plan_start_ts": NOW + 3200, "eta_ts": NOW + 6800, "est_min": 60, "dur_min": 60, "dur_src": "清单估时",
+            "gpu_n": 4,
+        },
+        {
+            "id": "mp4_train", "lane": "gpu8-d/jobs/dense8.txt", "host": "gpu8-d", "status": "running", "hold": False, "group": "mp_",
+            "start_ts": NOW - 3600, "eta_ts": NOW + 7200, "est_min": 180, "dur_min": 180, "dur_src": "进度速度",
+            "elapsed_min": 60.0, "remaining_min": 120.0, "eta_source": "进度速度", "progress": [300, 900], "rate_per_min": 5.0,
+            "speed": [[NOW - 1800, 4.9], [NOW - 600, 5.1], [NOW - 60, 5.0]],
+            "gpus": [0, 1, 2, 3], "gpu_n": 4, "vram": 73728.0, "vram_peak": 77824.0, "vram_card_peak": 19456.0,
+            "vram_by": {"0": 18432.0, "1": 18432.0, "2": 18432.0, "3": 18432.0},
+            "last_line": "step 300/900 loss=0.98 4xA100",
+        },
+    ]
+    d["groups"] = [{"id": "mp_", "label": "模型并行", "color": "#2f6fdd", "auto": False, "done_when": None,
+                    "status": "运行中", "total": 4, "done": 1, "failed": 0, "running": 2, "queued": 1,
+                    "eta_ts": NOW + 7200, "ratios": []}]
+    d["all_done_ts"] = NOW + 7200
+    d["attempts"] = []
+    d["alerts"] = []
+    return d
+
+
 EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_member, "overview_user_pool": overview_user_pool, "records": records, "records_evil": records_evil,
          "events": project_events, "events_evil": project_events_evil,
          "project_overdue": project_overdue, "project_longq": project_longq, "project_moved": project_moved, "events_overdue": project_events_overdue,
          "project_dense": project_dense, "overview_dense": overview_dense, "overview_lite": overview_lite, "project_many": project_many,
          "project_deps": project_deps, "project_par10": project_par10, "overview_shared": overview_shared, "project_shared": project_shared,
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
-         "overview_profiles": overview_profiles}
+         "overview_profiles": overview_profiles,
+         "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu}
 

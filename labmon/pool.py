@@ -475,7 +475,8 @@ def _free_gpu_count(st: dict) -> int:
     return sum(1 for g in gs if g.get("uuid") not in busy)
 
 
-def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict]) -> dict:
+def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
+                  hviews: list[dict] | None = None, now: float | None = None) -> dict:
     """池卡上共享队列的统计（#581）：还没跑完的共享清单几条（lists：池共享目录下没空、没休眠的登记）、
     池内各台此刻认领着几行（claims {主机: 行数}，状态 running 里所在清单在 shared_lists 的）、
     同共享盘借来的主机认领着的（aid {台数 n, 行数 rows}，#671：只给数，池卡对池成员可见，不带借用人与主机名）、
@@ -507,7 +508,7 @@ def _shared_stats(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dic
     lists = sum(1 for x in regs or [] if x.get("host") == pcfg["host_id"] for q in x.get("queues") or []
                 if q.get("shared") and not q.get("empty") and not q.get("sleeping"))
     out = {"lists": lists, "claims": claims, "backlog": len(left - run - frozen), **({"aid": aid} if aid["n"] else {})}
-    items, total_n = _pool_queue_items(pid, pcfg, by_host, regs)
+    items, total_n = _pool_queue_items(pid, pcfg, by_host, regs, hviews=hviews, now=now)
     out["items"] = items
     if total_n > len(items):
         out["items_total"] = total_n
@@ -527,7 +528,47 @@ def _num_or_none(v) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict]) -> tuple[list[dict], int]:
+def pool_gpu_stats(hviews: list[dict]) -> dict:
+    """计算共有算力池的最大单机空卡数与按单机卡数规格分布（pool.tick 与测试共用唯一实现，#889）：
+    - max_free_gpus：在线且未处于 drain/维护、未归还成员主机中的最大单机空闲 GPU 数；
+    - gpu_specs：按单机物理卡数降序汇总未归还成员机的规格分布
+      [{gpus, total, online, sched, drain, offline, free_hosts, max_free}, ...]。"""
+    max_free = 0
+    by_n: dict[int, dict] = {}
+    for h in hviews or []:
+        if not isinstance(h, dict) or h.get("returned"):
+            continue
+        online = bool(h.get("online"))
+        drain = bool(h.get("drain"))
+        fg = int(h.get("free_gpus") or 0) if online else 0
+        if online and not drain:
+            max_free = max(max_free, fg)
+        ng = int(h.get("gpus") or 0)
+        if ng <= 0:
+            continue
+        row = by_n.setdefault(ng, {
+            "gpus": ng, "total": 0, "online": 0, "sched": 0,
+            "drain": 0, "offline": 0, "free_hosts": 0, "max_free": 0,
+        })
+        row["total"] += 1
+        if online:
+            row["online"] += 1
+            if drain:
+                row["drain"] += 1
+            else:
+                row["sched"] += 1
+                if fg > 0:
+                    row["free_hosts"] += 1
+                if fg > row["max_free"]:
+                    row["max_free"] = fg
+        else:
+            row["offline"] += 1
+    specs = [by_n[n] for n in sorted(by_n, reverse=True)]
+    return {"max_free_gpus": max_free, "gpu_specs": specs}
+
+
+def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
+                      hviews: list[dict] | None = None, now: float | None = None) -> tuple[list[dict], int]:
     """汇总共有算力池 pid 的池级去重排队列表（唯一实现，#859）：
     - 合并两类来源：
       1) 池共享清单待认领任务（同一 (project, 规范清单路径, name) 全池去重只保留 1 行；优先取积压推演机 fc 的排位、
@@ -658,6 +699,53 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         if pk:
             return (p, pk, n) in run_pkn or (p, pk, n) in skip_pkn or (p, n) in run_pn_nopk or (p, n) in skip_pn_nopk
         return (p, n) in run_pn_all or (p, n) in skip_pn_all
+
+    # 1.5 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）
+    now_ts = float(now) if now is not None else time.time()
+    member_caps: list[tuple[str, int, bool, bool]] = []
+    if hviews is not None:
+        for hv in hviews:
+            if not isinstance(hv, dict) or hv.get("returned"):
+                continue
+            member_caps.append((str(hv.get("id") or ""), int(hv.get("gpus") or 0), bool(hv.get("online")), bool(hv.get("drain"))))
+    else:
+        for hid in pool_hosts:
+            e = by_host.get(hid) or {}
+            st = e.get("status") if isinstance(e.get("status"), dict) else {}
+            online = bool(e and not e.get("error") and e.get("worker_up"))
+            drain = bool(online and _has_override(st, "drain", now_ts))
+            ng = len(((st.get("info") or {}).get("gpus") or []))
+            member_caps.append((hid, ng, online, drain))
+    sched_caps: list[tuple[str, int]] = [(hid, ng) for hid, ng, on, dr in member_caps if on and not dr and ng > 0]
+    for hid, st in consumers:
+        if hid in pool_host_set:
+            continue
+        if _has_override(st, "drain", now_ts):
+            continue
+        ng = len(((st.get("info") or {}).get("gpus") or []))
+        if ng > 0:
+            sched_caps.append((hid, ng))
+    known_member_gpus = [ng for _, ng, _, _ in member_caps if ng > 0]
+    max_member_gpus = max(known_member_gpus, default=0)
+    unknown_offline = any((not on) and ng <= 0 for _, ng, on, _ in member_caps)
+
+    def _classify_gpu_nofit(gpu_n: int | None) -> tuple[str | None, str | None]:
+        """当共享等待项需要 gpu_n > 0 张卡且当前无任何在线可调度主机满足该卡数时，
+        区分 drain（匹配规格主机维护/排空）、offline（匹配规格或未知规格离线主机）与 no_host（全池确无匹配卡数主机）。"""
+        if not isinstance(gpu_n, int) or isinstance(gpu_n, bool) or gpu_n <= 0:
+            return None, None
+        if any(ng >= gpu_n for _, ng in sched_caps):
+            return None, None
+        fit_members = [(hid, ng, on, dr) for hid, ng, on, dr in member_caps if ng >= gpu_n]
+        if any(on and dr for _, _, on, dr in fit_members):
+            return "drain", f"匹配规格（需 {gpu_n} 卡）的主机当前处于维护/排空（drain），恢复放行后自动认领"
+        if any(not on for _, _, on, _ in fit_members):
+            return "offline", f"匹配规格（需 {gpu_n} 卡）的主机当前离线，恢复上线后自动认领"
+        if unknown_offline:
+            return "offline", f"池内有主机离线（规格待恢复探测，需 {gpu_n} 卡），恢复上线后自动认领"
+        if known_member_gpus and max_member_gpus < gpu_n:
+            return "no_host", f"全池无匹配卡数主机（需 {gpu_n} 卡，池内单机最多 {max_member_gpus} 卡）"
+        return None, None
 
     # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次其余消费者）
     plan_shared: dict[tuple[str, str, str], dict] = {}
@@ -809,6 +897,17 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             item_held = rep_held
             item_dep = rep.get("dep")
             is_bl = False
+        nofit_reason = None
+        if item_held not in ("paused", "pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
+            nr, nr_why = _classify_gpu_nofit(gpu_n)
+            if nr is not None:
+                nofit_reason = nr
+                st_code = "nofit"
+                why_txt = nr_why or why_txt
+                is_bl = False
+                pos_v = None
+                est_host = None
+                start_v = None
         item = {
             "kind": rep.get("kind") or "queue",
             "project": rep.get("project"),
@@ -831,6 +930,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "dep": item_dep,
             "pos": pos_v,
             "state": st_code,
+            **({"nofit_reason": nofit_reason} if nofit_reason else {}),
             "why": why_txt,
             "since": None if local_only_held else since_v,
             "start": start_v,
@@ -847,6 +947,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         seen_shared.add(dk)
         held_v = _pool_lane_held(p, pk)
         has_wait = bool(pinfo.get("wait"))
+        nofit_reason = None
         if held_v:
             st_code = wait_state({"held": held_v})
             why_txt = _held_why(held_v)
@@ -855,6 +956,13 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             st_code = "dep" if has_wait else "backlog"
             why_txt = "等待前置依赖完成" if has_wait else "共享队列待认领，按公平份额与空卡顺序自动认领"
             is_bl = True
+            if not has_wait:
+                nr, nr_why = _classify_gpu_nofit(pinfo.get("gpu_n"))
+                if nr is not None:
+                    nofit_reason = nr
+                    st_code = "nofit"
+                    why_txt = nr_why or why_txt
+                    is_bl = False
         items.append({
             "kind": "queue",
             "project": p or None,
@@ -863,7 +971,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "queue": pinfo.get("queue"),
             "link": p if p in known_links else None,
             "host": None,
-            "est_host": None if held_v else pinfo.get("est_host"),
+            "est_host": None if (held_v or nofit_reason) else pinfo.get("est_host"),
             "shared": pid,
             "backlog": is_bl,
             "gpu_n": pinfo.get("gpu_n"),
@@ -873,9 +981,10 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "dep": None if held_v else ("wait" if has_wait else None),
             "pos": None,
             "state": st_code,
+            **({"nofit_reason": nofit_reason} if nofit_reason else {}),
             "why": why_txt,
             "since": None,
-            "start": None if held_v else pinfo.get("t0"),
+            "start": None if (held_v or nofit_reason) else pinfo.get("t0"),
             **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
             "_ord": pinfo.get("order", 10**9),
         })
@@ -991,6 +1100,7 @@ def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: flo
         "gpus": n_gpu, "free_gpus": free_g, "running": ld["running"], "queued": ld["queued"],
         "until": ld["until"], "util": util,
         "vram_used_mb": vram_used_mb, "vram_total_mb": vram_total_mb,
+        **({"gpu_names": [str(g.get("name") or "") for g in gs if isinstance(g, dict) and g.get("name")]} if gs else {}),
     }
 
 
@@ -1079,6 +1189,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
     out_pools: list[dict] = []
     for pid, pcfg in pool_map.items():
         hviews = [_host_view(hid, all_h, by_host, t) for hid in pcfg["hosts"]]
+        gstats = pool_gpu_stats(hviews)
         out_pools.append({
             "id": pid,
             "host_id": pcfg["host_id"],
@@ -1092,9 +1203,11 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             "total": sum(1 for h in hviews if not h["returned"]),
             "gpus": sum(h["gpus"] for h in hviews if h["online"]),
             "free_gpus": sum(h["free_gpus"] for h in hviews if h["online"]),
+            "max_free_gpus": gstats["max_free_gpus"],
+            "gpu_specs": gstats["gpu_specs"],
             "running": sum(h["running"] for h in hviews if h["online"]),
             "queued": sum(h["queued"] for h in hviews if h["online"]),
-            "queue": _shared_stats(pid, pcfg, by_host, regs),
+            "queue": _shared_stats(pid, pcfg, by_host, regs, hviews=hviews, now=t),
         })
     return {"pools": out_pools}
 
@@ -1411,12 +1524,15 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             else:
                 can_demote = True
         se_info = ((snap_by_id.get(hid) or {}).get("status") or {}).get("info")
-        ngpus = len(se_info.get("gpus") or []) if isinstance(se_info, dict) else None
+        se_gpus = (se_info.get("gpus") or []) if isinstance(se_info, dict) else []
+        ngpus = len(se_gpus) if isinstance(se_info, dict) else None
+        gpu_names = [str(g.get("name") or "") for g in se_gpus if isinstance(g, dict) and g.get("name")]
         hosts_out.append({
             "id": hid,
             "label": hd.get("label") or hid,
             "worker_home": hd["worker_home"],
             "gpus": ngpus,
+            **({"gpu_names": gpu_names} if gpu_names else {}),
             "returned": returned,
             "standalone": standalone,
             "borrow": borrowed,

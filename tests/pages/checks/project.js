@@ -1819,4 +1819,63 @@ module.exports = function register(ctx) {
     ok(whySp.length === 1 && whySp[0].short === "全池掉线" && whySp[0].t0 === NOW - 1.3 * H && whySp[0].t1 === NOW - 1.0 * H,
       "不在 D.hosts 中的已归还借用机经 consumer_spans 应精准在归还前不误标、归还后标全池掉线：" + JSON.stringify(whySp));
   });
+
+  t("project", "#889 PR3 项目页多卡显存分布、单卡峰值、8卡标题芯片折叠、非零物理卡号 busy 下标回归与 XSS 转义", () => {
+    const {PJMG} = ctx;
+    const A = pjCtx(PJMG, EVN);
+    const html = app(A);
+    clean(html, "#889 多卡项目页");
+    has(html, "GPU 0,1", "运行中 2 卡任务应展示占用卡号 GPU 0,1");
+    has(html, "GPU 0,1,2,3", "运行中 4 卡任务应展示占用卡号 GPU 0,1,2,3");
+    has(html, 'class="vram-dist"', "多卡运行中任务应展示逐卡显存分布 .vram-dist");
+    has(html, 'class="vram-pill num hi">#0 22.0G↑', "不均衡任务应高亮最重卡 #0 22.0G↑");
+    has(html, "显存不均衡", "不均衡任务应标出显存不均衡徽标");
+    has(html, "单卡峰 <b>24.0</b> GiB", "多卡任务应展示单卡峰值 vram_card_peak");
+    // 8 卡主机标题栏 .hhd .chips 应折叠为单枚汇总芯片而非平铺 8 枚 GPU 芯片
+    const resHtml = run(A, "resourcesCard()");
+    const h8Pos = resHtml.indexOf("gpu8-d（8卡 A100）");
+    ok(h8Pos >= 0, "项目页资源卡应渲染 8 卡主机");
+    const h8Hd = resHtml.slice(h8Pos, resHtml.indexOf('<div class="minis">', h8Pos));
+    has(h8Hd, "A100 ×8 · 温", "8 卡主机 .hhd .chips 应折叠为紧凑汇总芯片");
+    has(h8Hd, "· 功", "8 卡主机汇总芯片应含功耗范围");
+    ok((h8Hd.match(/class="chip\b/g) || []).length === 1, "8 卡主机标题行应只渲染 1 枚汇总芯片防撑爆标题行");
+    has(tips(h8Hd), "GPU7", "8 卡汇总芯片悬停应完整保留 GPU7 明细");
+    // 展开任务明细并切全部，验证已完成多卡任务单卡峰值
+    run(A, 'SS.set("jobsOpen", true); LS.set("filter", "all"); render()');
+    const htmlAll = app(A);
+    clean(htmlAll, "#889 多卡项目页（全部任务明细）");
+    has(htmlAll, "单卡峰 24.0G", "已完成多卡任务明细应展示单卡峰值");
+    // 回归：非零物理 g.index（如 GPU 2、3）按位置 g._gi 读 r.busy[g._gi]，不得越界取 r.busy[g.index]
+    const SIdx = clone(PJMG);
+    SIdx.hosts = [{
+      id: "gpu-offset", label: "gpu-offset（非零卡号）", ok: true, stale: false, last_ok: NOW - 5,
+      gpus: [
+        {index: 2, name: "NVIDIA A100-SXM4-40GB", util: 88, mem_used: 20480, mem_total: 40960, temp: 68, power: 230, power_limit: 400},
+        {index: 3, name: "NVIDIA A100-SXM4-40GB", util: 12, mem_used: 4096, mem_total: 40960, temp: 45, power: 90, power_limit: 400},
+      ],
+      busy: [{i: 2, now: 88, m10: 88, h1: 84, cov: 1800}, {i: 3, now: 12, m10: 12, h1: 15, cov: 1800}],
+      cpu: {used: 4, quota: 16, cpus: 16, pct: 25}, mounts: [], checks: [],
+    }];
+    SIdx.history = [
+      {t: NOW - 300, host: "gpu-offset", ok: true, util: [88, 12], busy: [88, 12], mem: [20480, 4096], cpu_pct: 25, ram: 10, disk: {}},
+      {t: NOW - 60, host: "gpu-offset", ok: true, util: [86, 14], busy: [86, 14], mem: [20480, 4096], cpu_pct: 24, ram: 10, disk: {}},
+    ];
+    SIdx.lanes = []; SIdx.jobs = []; SIdx.groups = [];
+    const AIdx = pjCtx(SIdx, {colors: {}, events: {}, occ: {}});
+    const hIdx = app(AIdx);
+    clean(hIdx, "#889 非零物理卡号 busy 下标回归");
+    has(hIdx, "GPU2", "非零物理卡号应展示 GPU2");
+    has(hIdx, "GPU3", "非零物理卡号应展示 GPU3");
+    has(hIdx, "<path ", "非零物理卡号经 r.busy[g._gi] 应正确绘制 GPU 利用率折线而非越界空图");
+    // 回归：纯 CPU 与普通单卡任务在 runItem 中不渲染 .j-mg-row
+    const cpuItemHtml = run(A, `runItem({id: "cpu_r", lane: D.lanes[0].id, status: "running", gpus: [], gpu_n: 0, vram: 0, vram_peak: 0, vram_card_peak: 0, start_ts: NOW - 60, elapsed_min: 1, remaining_min: 10, dur_min: 11, eta_ts: NOW + 600, eta_source: "估时"}, D.lanes[0])`);
+    ok(!cpuItemHtml.includes("j-mg-row"), "纯 CPU 任务运行项不应渲染多卡显存分布行 .j-mg-row");
+    const oneItemHtml = run(A, `runItem({id: "one_r", lane: D.lanes[0].id, status: "running", gpus: [0], gpu_n: 1, vram: 10240, vram_peak: 10240, vram_card_peak: 10240, start_ts: NOW - 60, elapsed_min: 1, remaining_min: 10, dur_min: 11, eta_ts: NOW + 600, eta_source: "估时"}, D.lanes[0])`);
+    ok(!oneItemHtml.includes("j-mg-row"), "普通单卡任务运行项不应渲染多卡显存分布行 .j-mg-row");
+    // XSS 转义
+    const SE = clone(PJMG);
+    SE.jobs[0].id = "mp_" + BAD;
+    SE.hosts.find(h => h.gpus?.length).gpus[0].name = "A100 " + BAD;
+    clean(app(pjCtx(SE, EVN)), "#889 多卡项目页 XSS 转义");
+  });
 };

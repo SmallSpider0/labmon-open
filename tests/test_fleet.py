@@ -2432,6 +2432,62 @@ class MultiGpuGuardTest(unittest.TestCase):
                 extra_user.kill()
             subprocess.run(["bash", str(d / "ka.sh"), "stop"], env=env)
 
+    def test_per_card_keepalive_flag_analyze_and_from_worker(self):
+        """#889 PR3：多卡混合保活（1 忙 2 保活 1 空）下 analyze() 与 from_worker() 精准只给保活卡打 ka=True。"""
+        raw = "\n".join([
+            "@@ info", f"clock {T0}", f"btime {T0 - 86400}", "tck 100", "p1 1000", "nproc 64",
+            f"memlim {61 * GB}", f"memuse {12 * GB}", f"inact {2 * GB}", f"actf {4 * GB}",
+            "cpuq 1600000 100000", "cpumax ", "root 786432000 1048576",
+            "@@ gpu",
+            "0, GPU-0, NVIDIA A100, 18000, 40960, 82",
+            "1, GPU-1, NVIDIA A100, 600, 40960, 35",
+            "2, GPU-2, NVIDIA A100, 600, 40960, 35",
+            "3, GPU-3, NVIDIA A100, 0, 40960, 0",
+            "@@ util",
+            "0, 82", "1, 35", "2, 35", "3, 0",
+            "@@ cpu", "0 0 5000000000 5000000000",
+            "@@ apps",
+            "500, 18000, GPU-0",
+            "501, 600, GPU-1",
+            "502, 600, GPU-2",
+            "@@ map",
+            "10 500 /work/exp",
+            "11 501 /work/ka",
+            "12 502 /work/ka",
+            "@@ ps",
+            "1 0 3600 00:01:00 0.0 1024 /bin/bash",
+            "10 1 3600 01:00:00 100.0 102400 python train.py",
+            "11 1 3600 01:00:00 5.0 51200 python keep_alive.py --gpu 1",
+            "12 1 3600 01:00:00 5.0 51200 python keep_alive.py --gpu 2",
+        ]) + "\n"
+        a = F.analyze(F.parse(raw), cfg())
+        self.assertEqual(a["state"], "job")
+        self.assertEqual([bool(g.get("ka")) for g in a["gpus"]], [False, True, True, False])
+
+        wst = {
+            "t": T0,
+            "info": {"gpus": [
+                {"i": 0, "uuid": "GPU-0", "name": "NVIDIA A100", "used": 18000, "total": 40960, "util": 82},
+                {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "used": 600, "total": 40960, "util": 35},
+                {"i": 2, "uuid": "GPU-2", "name": "NVIDIA A100", "used": 600, "total": 40960, "util": 35},
+                {"i": 3, "uuid": "GPU-3", "name": "NVIDIA A100", "used": 0, "total": 40960, "util": 0},
+            ]},
+            "gpu_procs": [
+                {"uuid": "GPU-0", "pid": 10, "owner": "job", "job": "train1", "mb": 18000},
+                {"uuid": "GPU-1", "pid": 11, "owner": "keepalive", "ka": True, "mb": 600},
+            ],
+            "gpu_busy": {
+                "GPU-0": {"now": 82, "m10": 80},
+                "GPU-1": {"now": 0, "m10": 0, "ka": 35},
+                "GPU-2": {"now": 0, "m10": 0, "ka": 35},
+                "GPU-3": {"now": 0, "m10": 0},
+            },
+            "running": [{"name": "train1", "root": "/work/exp", "t0": T0 - 300}],
+        }
+        fw = F.from_worker(wst, cfg(), holder="AA")
+        self.assertEqual(fw["state"], "job")
+        self.assertEqual([bool(g.get("ka")) for g in fw["gpus"]], [False, True, True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

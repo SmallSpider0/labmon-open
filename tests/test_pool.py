@@ -2678,6 +2678,313 @@ worker_home = "/data/lab/labmon"
             self.assertNotIn("h-admin-ret", c_bob)
             self.assertNotIn("h-bool-ret", c_bob)
 
+    def test_mixed_pool_gpu_specs_max_free_and_nofit_reason(self):
+        """#889 PR3：异构混池（1×4卡 + 2×1卡）pool.tick / manage_data / summary 端到端集成：
+        - pool 摘要输出 max_free_gpus（在线非 drain 最大单机空卡）与 gpu_specs（按卡数降序分布）；
+        - manage_data 返回候选主机 gpu_names 列表；
+        - 准确区分全池无匹配卡数主机（no_host）、匹配主机维护/排空（drain，不再错退化为 backlog）与匹配主机离线（offline）；
+        - 普通用户经 pool.summary() 收到脱敏 nofit_reason 且绝不泄露他人任务名或隐藏主机名。"""
+        t_now = 1795120000.0
+        hosts_cfg = [
+            {"id": "h4", "label": "4卡主节点", "worker_home": "/data/labmon", "ssh": "u@h4"},
+            {"id": "h1a", "label": "1卡节点 A", "worker_home": "/data/labmon", "ssh": "u@h1a"},
+            {"id": "h1b", "label": "1卡节点 B", "worker_home": "/data/labmon", "ssh": "u@h1b"},
+        ]
+        pm = {
+            "mix": {
+                "id": "mix", "host_id": "pool:mix", "label": "异构混池",
+                "hosts": ["h4", "h1a", "h1b"], "active_hosts": ["h4", "h1a", "h1b"],
+                "members": ["alice", "bob"], "member_weights": {}, "exclusive": True,
+                "worker_home": "/data/labmon",
+            },
+        }
+        regs = [{"host": "pool:mix", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "mix"},
+            {"root": "/data/bob/sec", "jobs": "jobs/b.txt", "project": "pb", "shared": "mix"},
+        ]}]
+
+        def _mk_host(hid, gpu_names, *, online=True, drain=False, running=None, waiting=None, todo=None):
+            gs = [{"i": i, "uuid": f"{hid}-G{i}", "name": nm, "total": 40960, "used": 200, "util": 0} for i, nm in enumerate(gpu_names)]
+            st = {
+                "t": t_now, "host": hid,
+                "caps": [P.CLAIM_CAP], "shared_pools": ["mix"],
+                "shared_lists": [{"pool": "mix", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": hid == "h1a"}],
+                "info": {"gpus": gs},
+                "running": running or [], "external": [], "gpu_procs": [],
+                "waiting": waiting or [], "todo": todo or [],
+                "overrides": ([{"kind": "drain", "until": t_now + 3600}] if drain else []),
+                "plan": {"t": t_now, "lanes": []},
+            }
+            return {"id": hid, "label": hid, "worker_up": online, "error": None if online else "SSH 超时", "status": st}
+
+        # 场景 A：4 卡机在线且 2 卡在跑（空 2 卡）、1 卡机空 1 卡；另有 8 卡任务 → no_host
+        snap_hosts_a = [
+            _mk_host("h4", ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"],
+                     running=[{"project": "pa", "name": "mp2", "gpus": ["h4-G0", "h4-G1"], "hold": False}],
+                     waiting=[{"project": "pa", "name": "need8", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                               "shared": "mix", "gpu_n": 8, "code": "nofit_gpu_count", "why": "要 8 张卡，本机只有 4 张"}]),
+            _mk_host("h1a", ["NVIDIA RTX 4090"],
+                     waiting=[{"project": "pa", "name": "need8", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                               "shared": "mix", "gpu_n": 8, "code": "nofit_gpu_count", "why": "要 8 张卡，本机只有 1 张"}]),
+            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_a = P.tick(snap_hosts_a, regs, t_now, pool_map=pm)
+        pa_a = res_a["pools"][0]
+        self.assertEqual((pa_a["gpus"], pa_a["free_gpus"], pa_a["max_free_gpus"]), (6, 4, 2))
+        self.assertEqual([(s["gpus"], s["total"], s["sched"], s["max_free"]) for s in pa_a["gpu_specs"]],
+                         [(4, 1, 1, 2), (1, 2, 2, 1)])
+        self.assertEqual(pa_a["hosts"][0]["gpu_names"], ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"])
+        it_nohost = next(x for x in pa_a["queue"]["items"] if x["name"] == "need8")
+        self.assertEqual((it_nohost["state"], it_nohost["nofit_reason"]), ("nofit", "no_host"))
+        self.assertIn("全池无匹配卡数主机", it_nohost["why"])
+
+        # 场景 B：4 卡机在线但处于 drain 维护（即使 4 卡机报 held=drain、1 卡机报 nofit_gpu_count，也不得错变 backlog！）
+        snap_hosts_b = [
+            _mk_host("h4", ["NVIDIA A100"] * 4, drain=True,
+                     waiting=[{"project": "pb", "name": "bob_need4", "root": "/data/bob/sec", "queue": "jobs/b.txt",
+                               "shared": "mix", "gpu_n": 4, "held": "drain", "why": "主机维护排空中"}],
+                     todo=[{"project": "pb", "root": "/data/bob/sec", "queue": "jobs/b.txt", "shared": "mix", "held": "drain", "jobs": ["bob_need4"]}]),
+            _mk_host("h1a", ["NVIDIA RTX 4090"],
+                     waiting=[{"project": "pb", "name": "bob_need4", "root": "/data/bob/sec", "queue": "jobs/b.txt",
+                               "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}],
+                     todo=[{"project": "pb", "root": "/data/bob/sec", "queue": "jobs/b.txt", "shared": "mix", "held": None, "jobs": ["bob_need4"]}]),
+            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_b = P.tick(snap_hosts_b, regs, t_now, pool_map=pm)
+        pa_b = res_b["pools"][0]
+        # 4 卡机 drain 时，max_free_gpus 仅计在线可调度主机（1 卡），gpu_specs 准确标注 drain=1
+        self.assertEqual(pa_b["max_free_gpus"], 1)
+        self.assertEqual(pa_b["gpu_specs"][0], {"gpus": 4, "total": 1, "online": 1, "sched": 0, "drain": 1, "offline": 0, "free_hosts": 0, "max_free": 0})
+        it_drain = next(x for x in pa_b["queue"]["items"] if x["name"] == "bob_need4")
+        self.assertEqual((it_drain["state"], it_drain["nofit_reason"], it_drain["backlog"]), ("nofit", "drain", False))
+        # 普通用户 alice 经 pool.summary() 看到他人任务脱敏 nofit_reason="drain" 且零泄名
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
+        acc_a = U.Access(projects=frozenset({"pa"}), hosts=frozenset({"h4", "h1a", "h1b"}), allowed=frozenset({"h4", "h1a", "h1b"}))
+        sum_b = P.summary(res_b, alice, acc=acc_a, pool_map=pm)
+        anon_b = sum_b["pools"][0]["queue"]["items"][0]
+        self.assertEqual((anon_b["other"], anon_b["state"], anon_b["nofit_reason"]), (True, "nofit", "drain"))
+        self.assertNotIn("bob_need4", json.dumps(sum_b, ensure_ascii=False))
+
+        # 场景 C：4 卡机离线 → nofit_reason="offline"
+        snap_hosts_c = [
+            _mk_host("h4", ["NVIDIA A100"] * 4, online=False),
+            _mk_host("h1a", ["NVIDIA RTX 4090"],
+                     waiting=[{"project": "pa", "name": "alice_need4", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                               "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}]),
+            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_c = P.tick(snap_hosts_c, regs, t_now, pool_map=pm)
+        pa_c = res_c["pools"][0]
+        self.assertEqual(pa_c["gpu_specs"][0]["offline"], 1)
+        it_off = next(x for x in pa_c["queue"]["items"] if x["name"] == "alice_need4")
+        self.assertEqual((it_off["state"], it_off["nofit_reason"]), ("nofit", "offline"))
+        self.assertIn("离线", it_off["why"])
+
+        # 场景 D：manage_data 附带候选主机 gpu_names
+        raw_cfg = {"hosts": hosts_cfg, "pools": {"mix": {"label": "异构混池", "hosts": ["h4", "h1a", "h1b"], "members": ["alice"]}}}
+        with mock.patch.object(P.CF, "_read_toml", return_value=raw_cfg), \
+                mock.patch.object(P.CF, "hosts_file", return_value=Path(self.tmp.name) / "hosts.toml"), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            (Path(self.tmp.name) / "hosts.toml").write_text("", encoding="utf-8")
+            md = P.manage_data({"hosts": snap_hosts_a, "regs": regs})
+        h4_md = next(x for x in md["hosts"] if x["id"] == "h4")
+        self.assertEqual((h4_md["gpus"], h4_md["gpu_names"]), (4, ["NVIDIA A100", "NVIDIA A100", "NVIDIA L40", "NVIDIA L40"]))
+
+        # 场景 E（回归 #152）：冷离线成员（status=None，卡数未知）+ 1 卡在线机，4 卡任务必须归 offline 而非误判 no_host
+        snap_hosts_cold = [
+            {"id": "h4", "label": "h4", "worker_up": False, "error": "SSH 超时", "status": None},
+            _mk_host("h1a", ["NVIDIA RTX 4090"],
+                     waiting=[{"project": "pa", "name": "alice_need4_cold", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                               "shared": "mix", "gpu_n": 4, "code": "nofit_gpu_count", "why": "要 4 张卡，本机只有 1 张"}]),
+            _mk_host("h1b", ["NVIDIA RTX 4090"]),
+        ]
+        with mock.patch.object(P.CF, "all_hosts", return_value=hosts_cfg), \
+                mock.patch.object(P.CF, "pools", return_value=pm):
+            res_cold = P.tick(snap_hosts_cold, regs, t_now, pool_map=pm)
+        it_cold = next(x for x in res_cold["pools"][0]["queue"]["items"] if x["name"] == "alice_need4_cold")
+        self.assertEqual((it_cold["state"], it_cold["nofit_reason"]), ("nofit", "offline"))
+        self.assertNotIn("全池无匹配卡数主机", it_cold["why"])
+
+        # 场景 F（回归 #152）：全池唯一 1 卡机处于 drain（全池统一维护而非异构局部 drain），保持 state="paused" 不覆写为 nofit
+        pm_solo = {
+            "solo": {
+                "id": "solo", "host_id": "pool:solo", "label": "单机池",
+                "hosts": ["h1a"], "active_hosts": ["h1a"],
+                "members": ["alice"], "member_weights": {}, "exclusive": True,
+                "worker_home": "/data/labmon",
+            },
+        }
+        regs_solo = [{"host": "pool:solo", "state": "pool", "home": "/data/labmon", "queues": [
+            {"root": "/data/alice/p", "jobs": "jobs/q.txt", "project": "pa", "shared": "solo"},
+        ]}]
+        h1_drain = _mk_host(
+            "h1a", ["NVIDIA RTX 4090"], drain=True,
+            waiting=[{"project": "pa", "name": "j_1g", "root": "/data/alice/p", "queue": "jobs/q.txt",
+                      "shared": "solo", "gpu_n": 1, "held": "drain", "why": "主机已 drain"}],
+            todo=[{"project": "pa", "root": "/data/alice/p", "queue": "jobs/q.txt", "shared": "solo", "held": "drain", "jobs": ["j_1g"]}],
+        )
+        h1_drain["status"]["shared_pools"] = ["solo"]
+        h1_drain["status"]["shared_lists"] = [{"pool": "solo", "root": "/data/alice/p", "jobs": "jobs/q.txt", "fc": True}]
+        with mock.patch.object(P.CF, "all_hosts", return_value=[hosts_cfg[1]]), \
+                mock.patch.object(P.CF, "pools", return_value=pm_solo):
+            res_solo = P.tick([h1_drain], regs_solo, t_now, pool_map=pm_solo)
+        it_solo = next(x for x in res_solo["pools"][0]["queue"]["items"] if x["name"] == "j_1g")
+        self.assertEqual(it_solo["state"], "paused")
+        self.assertNotIn("nofit_reason", it_solo)
+
+    def test_collect_build_multigpu_job_fields(self):
+        """#889 PR3：collect.build() 构造项目页 snap['jobs'] 时合入多卡运行中/历史任务的
+        gpus（卡号列表）、gpu_n、vram、vram_by（卡号键）、vram_peak 与 vram_card_peak，保持单卡兼容。"""
+        from labmon import collect as CL
+        t_now = 1795120000.0
+        glob_snap = {
+            "hosts": [{
+                "id": "gpu4-a", "label": "4卡节点 A", "worker_up": True, "error": None,
+                "status": {
+                    "t": t_now,
+                    "info": {"gpus": [
+                        {"i": 0, "uuid": "GPU-0", "name": "NVIDIA A100", "total": 40960, "used": 22528, "util": 90},
+                        {"i": 1, "uuid": "GPU-1", "name": "NVIDIA A100", "total": 40960, "used": 14336, "util": 70},
+                        {"i": 2, "uuid": "GPU-2", "name": "NVIDIA A100", "total": 40960, "used": 500, "util": 0},
+                        {"i": 3, "uuid": "GPU-3", "name": "NVIDIA A100", "total": 40960, "used": 100, "util": 0},
+                    ]},
+                    "running": [{
+                        "kind": "queue", "project": "pm", "name": "train_mp2",
+                        "root": "/data/pm", "queue": "jobs/q.txt", "pid": 321, "t0": t_now - 600,
+                        "gpus": ["GPU-1", "GPU-0"], "gpu_n": 2, "excl": "gpu",
+                        "use": {
+                            "vram": 36864, "vram_peak": 38912, "vram_card_peak": 24576,
+                            "vram_by": {"GPU-0": 22528, "GPU-1": 14336},
+                            "ram": 30.0, "cores": 8.0,
+                        },
+                    }],
+                    "external": [],
+                },
+                "done": [{
+                    "project": "pm", "name": "prev_mp4", "root": "/data/pm", "queue": "jobs/q.txt",
+                    "t0": t_now - 3900, "t1": t_now - 1200, "min": 45, "rc": "0",
+                    "gpu": "NVIDIA A100-SXM4-40GB", "gpus": ["GPU-0", "GPU-1", "GPU-2", "GPU-3"],
+                    "vram_peak": 90112, "vram_card_peak": 25600, "ram_peak": 64.0,
+                }],
+            }],
+            "regs": [], "projects": [], "colors": {},
+        }
+        cfg = {
+            "id": "pm", "title": "多卡项目", "refresh": 60, "interval": 60, "history_hours": 24,
+            "markers": [], "groups": [], "auto_groups": False,
+            "alerts": {"stale_min": 5, "disk_gb": 10, "gpu_idle_min": 15, "gpu_idle_util": 5, "noprogress_min": 30, "log_silent_min": 30},
+            "hosts": [{"id": "gpu4-a", "label": "4卡节点 A", "ssh": None, "returned": None, "mounts": [], "checks": []}],
+            "queues": [{
+                "id": "gpu4-a/jobs/q.txt", "host": "gpu4-a", "type": "gpu_queue",
+                "root": "/data/pm", "jobs": "jobs/q.txt", "name": "主队列", "discover": False,
+                "project": "pm", "state_dir": "state", "logs_dir": "logs", "par": 2,
+            }],
+        }
+        probes = {
+            "gpu4-a": ({
+                "t": t_now,
+                "gpu": [{"index": i, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960} for i in range(4)],
+                "cgroup": {}, "mounts": {}, "checks": [],
+                "queues": {
+                    "gpu4-a/jobs/q.txt": {
+                        "jobs": [
+                            {"name": "prev_mp4", "cmd": "python train.py # gpus=4", "est_min": 50, "ngpu": 4},
+                            {"name": "train_mp2", "cmd": "python train.py # gpus=2", "est_min": 60, "ngpu": 2},
+                            {"name": "single_q", "cmd": "python eval.py", "est_min": 15},
+                        ],
+                        "marks": {"prev_mp4.done": t_now - 1200},
+                        "current": [{"name": "train_mp2", "pid": 321, "t0": t_now - 600, "alive": True}],
+                        "activity": t_now - 10,
+                    },
+                },
+            }, None),
+        }
+        out_dir = Path(self.tmp.name) / "out_multigpu_889"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(CL, "pools", return_value={}), \
+                mock.patch.object(CL, "user_hosts", return_value=[]):
+            snap = CL.build(cfg, probes, out_dir, lan={"ok": True}, glob_snap=glob_snap)
+
+        by_id = {j["id"]: j for j in snap["jobs"]}
+        run_j = by_id["train_mp2"]
+        self.assertEqual(run_j["gpus"], [0, 1])
+        self.assertEqual(run_j["gpu_n"], 2)
+        self.assertEqual(run_j["vram"], 36864)
+        self.assertEqual(run_j["vram_peak"], 38912)
+        self.assertEqual(run_j["vram_card_peak"], 24576)
+        self.assertEqual(run_j["vram_by"], {"0": 22528, "1": 14336})
+
+        done_j = by_id["prev_mp4"]
+        self.assertEqual((done_j["gpu_n"], done_j["vram_peak"], done_j["vram_card_peak"]), (4, 90112, 25600))
+
+        # 单卡未声明任务向后兼容，无噪声字段
+        q_j = by_id["single_q"]
+        self.assertNotIn("vram_by", q_j)
+        self.assertNotIn("vram_card_peak", q_j)
+
+        # 回归 #152：同项目两条清单同名任务防串台（running / done / DB.query_usage）+ 缺 gpus 键不覆写 ng
+        work_iso = {
+            "wst": {
+                "gpu4-a": {
+                    "id": "gpu4-a",
+                    "status": {
+                        "info": {"gpus": [{"i": i, "uuid": f"GPU-{i}"} for i in range(4)]},
+                        "running": [
+                            {"project": "pm", "name": "train", "root": "/data/pm", "queue": "jobs/q_a.txt",
+                             "t0": t_now - 100, "gpus": ["GPU-0", "GPU-1", "GPU-2", "GPU-3"],
+                             "use": {"vram": 80000, "vram_peak": 82000, "vram_card_peak": 22000}},
+                            {"project": "pm", "name": "no_gpus_key", "root": "/data/pm", "queue": "jobs/q_b.txt",
+                             "t0": t_now - 50, "use": {"vram": 12000}},
+                        ],
+                        "external": [],
+                    },
+                    "done": [
+                        {"project": "pm", "name": "eval", "root": "/data/pm", "queue": "jobs/q_a.txt",
+                         "t1": t_now - 200, "gpu": "NVIDIA A100", "gpus": ["GPU-0", "GPU-1", "GPU-2", "GPU-3"],
+                         "vram_peak": 88000, "vram_card_peak": 24000},
+                    ],
+                },
+            },
+        }
+        j_run_b = {"id": "train", "status": "running", "host": "gpu4-a"}
+        CL._enrich_job_gpu(j_run_b, 1, {"host": "gpu4-a", "root": "/data/pm", "jobs": "jobs/q_b.txt"},
+                           {"root": "/data/pm", "queue": "jobs/q_b.txt"}, "pm", work_iso)
+        self.assertNotIn("vram", j_run_b)
+        self.assertNotIn("gpus", j_run_b)
+        self.assertEqual(j_run_b["gpu_n"], 1)
+
+        j_nog = {"id": "no_gpus_key", "status": "running", "host": "gpu4-a"}
+        CL._enrich_job_gpu(j_nog, 2, {"host": "gpu4-a", "root": "/data/pm", "jobs": "jobs/q_b.txt"},
+                           {"root": "/data/pm", "queue": "jobs/q_b.txt"}, "pm", work_iso)
+        self.assertEqual(j_nog["gpu_n"], 2)
+
+        # DB.query_usage 同样严防跨清单串台，并按真实 ngpu/g 取卡数
+        fake_db_rows = [
+            ("gpu4-a", {"n": "eval", "p": "pm", "root": "/data/pm", "queue": "jobs/q_a.txt",
+                        "t": t_now - 200, "gpu": "NVIDIA A100", "g": ["GPU-0", "GPU-1", "GPU-2", "GPU-3"], "ngpu": 4,
+                        "vram_peak": 88000, "vram_card_peak": 24000}),
+            ("gpu4-a", {"n": "eval_db", "p": "pm", "root": "/data/pm", "queue": "jobs/q_b.txt",
+                        "t": t_now - 100, "gpu": "NVIDIA A100", "g": ["GPU-0", "GPU-1"], "ngpu": 2,
+                        "vram_peak": 32000, "vram_card_peak": 18000}),
+        ]
+        with mock.patch.object(CL.DB, "query_usage", return_value=fake_db_rows):
+            j_done_b = {"id": "eval", "status": "done", "host": "gpu4-a"}
+            CL._enrich_job_gpu(j_done_b, 1, {"host": "gpu4-a", "root": "/data/pm", "jobs": "jobs/q_b.txt"},
+                               {"root": "/data/pm", "queue": "jobs/q_b.txt"}, "pm", work_iso)
+            self.assertNotIn("vram_peak", j_done_b)
+            self.assertEqual(j_done_b["gpu_n"], 1)
+
+            j_done_db = {"id": "eval_db", "status": "done", "host": "gpu4-a"}
+            CL._enrich_job_gpu(j_done_db, None, {"host": "gpu4-a", "root": "/data/pm", "jobs": "jobs/q_b.txt"},
+                               {"root": "/data/pm", "queue": "jobs/q_b.txt"}, "pm", work_iso)
+            self.assertEqual((j_done_db["gpu_n"], j_done_db["vram_peak"], j_done_db["vram_card_peak"]), (2, 32000, 18000))
+
 
 if __name__ == "__main__":
     unittest.main()

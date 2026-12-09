@@ -46,7 +46,8 @@ KINDS = {"normal": ("overview", "project", "records", "project_events"),
          "ephemeral": ("overview_ephemeral", "project_ephemeral", "records", "project_events"),
          "scale": ("overview_scale", "project_scale", "records", "project_events"),     # #650：时间线性能基准（40 台 × 8 卡约 2.4 万条占用、项目页 40 条车道）
          "lite": ("overview_lite", "project", "records", "project_events"),     # #603：/overview.json 的汇总形状（推演车道只带 end 与在跑的行、todo 只带 n）
-         "profiles": ("overview_profiles", "project", "records", "project_events")}     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
+         "profiles": ("overview_profiles", "project", "records", "project_events"),     # #690 U2+S5：10 类全档案主机快照（含 caps / tags）
+         "multigpu": ("overview_multigpu", "project_multigpu", "records", "project_events")}     # #889 PR3：多卡主机、模型并行、异构混池与 8 卡机预览
 
 
 AS = {"admin": ("boss", "lan"), "public": ("boss", "public"), "user": ("amy", "lan"), "empty": ("carol", "lan")}     # --as：用哪个假账号、从哪个入口来
@@ -133,6 +134,12 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
         hosts = [{"id": "srv-a", "label": "主机 A", "ssh": "root@192.0.2.1", "port": 15155, "worker_home": "/root/data1/labmon", "users": ["amy"]},
                  {"id": "srv-b", "label": "主机 B", "ssh": "root@192.0.2.2", "port": 15156, "worker_home": "/root/data1/labmon"},
                  {"id": "srv-old2", "label": "旧主机", "ssh": "root@192.0.2.3", "port": 15157, "returned": True}]
+        if kind == "multigpu":
+            hosts = [
+                {"id": h["id"], "label": h.get("label") or h["id"], "ssh": f"root@192.0.2.{10 + idx}", "port": 15200 + idx,
+                 "worker_home": "/root/data1/labmon", **({"users": ["amy"]} if h["id"] != "brw2-a" else {})}
+                for idx, h in enumerate(snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
+            ]
         snap_pools = (snap.get("pool") or {}).get("pools") or []
         pm_mock = {
             p["id"]: {
@@ -230,22 +237,34 @@ def build(out: Path, kind: str = "normal", who=None) -> list[str]:
                                "user_root_prefix": "/root/data1/{user}",
                                "lists": (p.get("queue") or {}).get("lists", 0)} for p in p_list],
                     "hosts": [
-                        {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "returned": False,
+                        {"id": "srv-a", "label": "srv-a（A6000）", "worker_home": "/root/data1/labmon", "gpus": 2, "gpu_names": ["NVIDIA RTX A6000", "NVIDIA RTX A6000"], "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": p_list[0]["id"] if p_list else None, "pool_label": p_list[0]["label"] if p_list else None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "gpus": 4, "returned": False,
+                        {"id": "srv-c", "label": "srv-c（A6000 备用）", "worker_home": "/root/data1/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100-SXM4-40GB", "NVIDIA A100-SXM4-40GB", "NVIDIA L40", "NVIDIA L40"], "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": True, "fleet_holder": "OWNER", "can_demote": True, "demote_why": ""},
-                        {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "gpus": 4, "returned": False,
+                        {"id": "srv-other", "label": "srv-other（异域集群）", "worker_home": "/data/other/labmon", "gpus": 4, "gpu_names": ["NVIDIA A100"] * 4, "returned": False,
                          "standalone": False, "borrow": False, "share_host": True, "eligible": True, "why": "",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
-                        {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "gpus": 1, "returned": False,
+                        {"id": "srv-ext", "label": "ext-4090（独立机）", "worker_home": "~/.local/share/labmon/work/labmon", "gpus": 1, "gpu_names": ["NVIDIA GeForce RTX 4090"], "returned": False,
                          "standalone": True, "borrow": False, "share_host": True, "eligible": False, "why": "独立主机不共享集群 worker_home，不可入池",
                          "pool_id": None, "pool_label": None,
                          "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": ""},
+                    ] if kind != "multigpu" else [
+                        {
+                            "id": h["id"], "label": h.get("label") or h["id"], "worker_home": "/root/data1/labmon",
+                            "gpus": len(((h.get("status") or {}).get("info") or {}).get("gpus") or []),
+                            "gpu_names": [g.get("name") or "" for g in (((h.get("status") or {}).get("info") or {}).get("gpus") or []) if g.get("name")],
+                            "returned": False, "standalone": False, "borrow": bool(h.get("borrow")),
+                            "share_host": True, "eligible": not bool(h.get("borrow")),
+                            "why": "借用主机不可入池" if h.get("borrow") else "",
+                            "pool_id": h.get("pool_id"), "pool_label": h.get("pool_label"),
+                            "from_fleet": False, "fleet_holder": "", "can_demote": False, "demote_why": "",
+                        }
+                        for h in (snap.get("hosts") or []) if isinstance(h, dict) and h.get("id")
                     ],
                     "fleet_servers": [
                         {"id": "srv-d", "label": "srv-d", "holder": "OWNER", "pool": "pool-public",
@@ -363,7 +382,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=8799)
-    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机、算力池开了共享队列（#581）、时间线性能基准（#650）")
+    ap.add_argument("--kind", choices=KINDS, default="normal", help="快照：正常、恶意字符串、字段大量缺省、高并行短任务、大量小规模并行（项目页的紧凑视图）、借来的主机过了约定时间、车道的清单名长、清单搬走后原主机在跑完一格、依赖多且跨两台主机、算力池开了共享队列（#581）、时间线性能基准（#650）、多卡主机与模型并行（#889）")
     ap.add_argument("--as", dest="who", choices=AS, default="admin", help="我是谁：内网管理员、公网管理员、普通用户、刚加入的普通用户")
     ap.add_argument("--prefix", default="", help="照反代挂在这个路径前缀下（如 /pfx，#165）")
     a = ap.parse_args()

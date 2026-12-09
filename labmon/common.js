@@ -698,10 +698,24 @@ const dur = s => s == null || isNaN(s) ? "—" : s < 60 ? `${Math.max(0, Math.ro
 // 给对方留的量（borrow.reserve_for：按对方近 7 天轻用时的用量推荐；借用中被挤到会调高）
 // hold 为假：借来时对方空着，不预先留，对方回来用时才按它判断超出；away：对方说好不用到几点，那以前不留（与 borrow.keep_text 同一句话）
 // short：借用抽屉里一行的短式（行名已写“给对方留”或“说好不用”）
-const keepText = (k, short) => (k.away ? (short ? `${tsNear(k.away)} 前不用，不给对方留余量`
-    : `对方说好 ${tsNear(k.away)} 前不用：不给对方留余量，对方此刻占着的照算、空着的都能用；对方有了新的 GPU 进程、或内核杀了 labmon 之外的进程，就当对方回来了，恢复按预留借卡`)
-  : k.hold !== false ? `${short ? "" : "给对方留"}显存 ${k.vram} GiB、内存 ${k.ram} GiB、CPU ${k.cpu} 核`
-  : `借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡、内存超过 ${k.ram} GiB、CPU 超过 ${k.cpu} 核就不放新任务`) + (k.bump > 1 ? `（被挤到后 ×${k.bump}）` : "");
+// 严格有限数字解析（唯一实现，#889 PR3）：拦截 JS Number(null)===0 / Number("")===0 / Number(false)===0 陷阱
+const finiteNum = v => (v != null && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
+const keepText = (k, short, ngpus = 1) => {
+  const multi = Number.isInteger(ngpus) && ngpus > 1;
+  const vPer = finiteNum(k.vram);
+  const vTot = multi && vPer != null ? +((vPer * ngpus).toFixed(1)) : null;
+  const body = k.away
+    ? (short ? `${tsNear(k.away)} 前不用，不给对方留余量`
+      : `对方说好 ${tsNear(k.away)} 前不用：不给对方留余量，对方此刻占着的照算、空着的都能用；对方有了新的 GPU 进程、或内核杀了 labmon 之外的进程，就当对方回来了，恢复按预留借卡`)
+    : k.hold !== false
+    ? (multi
+      ? `${short ? "" : "给对方留"}每卡显存 ${k.vram} GiB（${ngpus} 卡共留 ${vTot ?? "?"} GiB）、整机内存 ${k.ram} GiB、CPU ${k.cpu} 核`
+      : `${short ? "" : "给对方留"}显存 ${k.vram} GiB、内存 ${k.ram} GiB、CPU ${k.cpu} 核`)
+    : (multi
+      ? `借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡（每卡口径）、整机内存超过 ${k.ram} GiB、CPU 超过 ${k.cpu} 核就不放新任务`
+      : `借来时对方空着，不预先留；对方回来用时，有这人 GPU 进程的卡、内存超过 ${k.ram} GiB、CPU 超过 ${k.cpu} 核就不放新任务`);
+  return body + (k.bump > 1 ? `（被挤到后 ×${k.bump}）` : "");
+};
 // 借用现在怎样的一句话（看板的卡片、抽屉、主机页，项目页的顶栏与资源组都取它）。now：页面上的“现在”
 function borrowText(b, now) {
   const who = b.holder || "原使用人", cut = b.cutoff ? `${tsNear(b.cutoff)} 前跑得完的任务才放行（${b.why}），` : "没约定时间，";
@@ -1770,7 +1784,15 @@ const isBlockedQueue = w => !!(w && !w.name && !w.other);
 // 等待/排队状态短码与所需卡数统一由后端唯一实现 worker.pure.wait_state / waiting_gpu_n 写入快照（#859），
 // 前端仅读取已规范化字段并查表渲染短标签/色调/安全短文案，绝不保留第二套平行分类或正则推断。
 const waitStateCode = w => (w && typeof w === "object" && w.state && WAIT_STATE_MAP[w.state]) ? w.state : "other";
+const NOFIT_REASON_META = {
+  no_host: {code: "nofit", label: "无匹配规格", tone: "bad", why: "全池无匹配卡数主机"},
+  drain: {code: "nofit", label: "匹配机维护", tone: "warn", why: "匹配规格的主机维护/排空中"},
+  offline: {code: "nofit", label: "匹配机离线", tone: "warn", why: "匹配规格的主机当前离线"},
+};
 function waitStateMeta(w) {
+  if (w && typeof w === "object" && w.nofit_reason && NOFIT_REASON_META[w.nofit_reason]) {
+    return NOFIT_REASON_META[w.nofit_reason];
+  }
   const code = waitStateCode(w);
   const base = WAIT_STATE_MAP[code] || WAIT_STATE_MAP.other || {code: "other", label: "资源等待", tone: "info", why: "等待可用资源"};
   if (code === "cpu" && w && w.cpu_wait) return {...base, tone: "warn"};
@@ -1970,4 +1992,335 @@ function helpTipBind() {
   document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 }
 
+/* ---------- 多卡主机与模型并行任务共用纯函数（#889，唯一实现，overview.html 与 page.html 共用） ---------- */
+// 紧凑卡型简写（唯一实现，取代分散的 gpus[0].name 截断与 poolGpuShort）
+function gpuShortName(name) {
+  if (!name) return "";
+  return String(name).trim()
+    .replace(/^NVIDIA\s+/i, "")
+    .replace(/^GeForce\s+/i, "")
+    .replace(/^Tesla\s+/i, "")
+    .replace(/^RTX\s+(A\d{4}\b)/i, "$1")
+    .replace(/\s+\d+GB\b.*$/i, "")
+    .replace(/-(SXM\d*|PCIE|PCIe)(-\d+GB)?$/i, "")
+    .trim();
+}
+// 同构/异构卡型归并汇总（同构如 A100 ×4 / H100 ×8，异构如 2×A100 + 2×L40）；输入支持 GPU 对象数组或卡名字符串数组
+function gpuModelSummary(gpus, {singleCount = false, fallback = ""} = {}) {
+  const arr = Array.isArray(gpus) ? gpus : [];
+  if (!arr.length) return fallback;
+  const counts = new Map();
+  let named = 0;
+  for (const item of arr) {
+    const raw = typeof item === "string" ? item : (item && typeof item === "object" ? item.name : "");
+    const short = gpuShortName(raw);
+    if (!short) continue;
+    named++;
+    counts.set(short, (counts.get(short) || 0) + 1);
+  }
+  if (!counts.size) return fallback || `${arr.length} 卡`;
+  const rest = arr.length - named;
+  if (counts.size === 1 && rest === 0) {
+    const [[nm, n]] = [...counts.entries()];
+    return (n > 1 || singleCount) ? `${nm} ×${n}` : nm;
+  }
+  const parts = [...counts.entries()].map(([nm, n]) => `${n}×${nm}`);
+  if (rest > 0) parts.push(`${rest}×GPU`);
+  return parts.join(" + ");
+}
+// 格式化单条留卡排空摘要（后端 label 不含绝对本地时钟，这里按用户本地时区拼预计 HH:MM）
+function holdSummaryText(hd) {
+  if (!hd || typeof hd !== "object") return "排空留卡中";
+  const base = hd.label || "排空留卡中";
+  return hd.until ? `${base}，预计 ${tsHM(hd.until)}` : base;
+}
+// 读取主机留卡排空摘要（优先消费 users.room_hold_summary 产出的脱敏 hold_summary；旧快照仅有 room.holds/gholds 时兜底规约）
+function hostHoldSummary(h) {
+  const room = h?.status?.room;
+  if (!room || typeof room !== "object") return [];
+  if (Array.isArray(room.hold_summary)) return room.hold_summary.filter(x => x && typeof x === "object");
+  const gs = h?.status?.info?.gpus || [];
+  const u2i = Object.fromEntries(gs.filter(g => g?.uuid && g.i != null).map(g => [g.uuid, g.i]));
+  const allIdx = gs.filter(g => g?.i != null).map(g => g.i);
+  const out = [];
+  if (room.holds && typeof room.holds === "object") {
+    for (const v of Object.values(room.holds)) {
+      if (!v || typeof v !== "object") continue;
+      const cards = Array.isArray(v.cards) ? v.cards.map(String).filter(Boolean) : [];
+      if (!cards.length) continue;
+      const all = cards.includes("*");
+      const card_indices = all ? [...allIdx] : cards.map(c => u2i[c]).filter(i => i != null).sort((a, b) => a - b);
+      out.push({
+        kind: "excl", cards: all ? ["*"] : cards, card_indices, all_cards: all,
+        until: finiteNum(v.until),
+        gpu_n: all ? (allIdx.length || null) : (Number.isInteger(v.gpu_n) ? v.gpu_n : null),
+        excl: all ? "host" : "gpu", pool: false, other: true,
+        label: all ? "为独占整机任务排空留卡" : "为独占任务排空留卡",
+      });
+    }
+  }
+  if (room.gholds && typeof room.gholds === "object") {
+    for (const gh of Object.values(room.gholds)) {
+      if (!gh || typeof gh !== "object") continue;
+      const cards = Array.isArray(gh.job?.gpus) ? gh.job.gpus.map(String).filter(Boolean) : [];
+      const card_indices = cards.map(c => u2i[c]).filter(i => i != null).sort((a, b) => a - b);
+      out.push({
+        kind: "gang", cards, card_indices, all_cards: false,
+        until: finiteNum(gh.until),
+        gpu_n: cards.length || null, excl: null, pool: false, other: true,
+        label: cards.length ? `为 ${cards.length} 卡成组任务排空留卡` : "为成组任务排空留卡",
+      });
+    }
+  }
+  return out;
+}
+function _fmtGib1(mb) {
+  const n = finiteNum(mb);
+  return n != null ? (n / 1024).toFixed(1) : "—";
+}
+// 统一读取任务/用量记录占卡数（唯一实现，#889 PR3）：真实 usage_rec/done[] 的 gpu 为字符串卡型，卡数在 gpus.length / ngpu / g.length / gpu_n；仅整数时兼容旧 gpu
+function jobGpuCount(r) {
+  if (!r || typeof r !== "object") return null;
+  if (Array.isArray(r.gpus)) return r.gpus.length;
+  const ng = finiteNum(r.ngpu);
+  if (ng != null && Number.isInteger(ng) && ng >= 0) return ng;
+  if (Array.isArray(r.g)) return r.g.length;
+  const gn = finiteNum(r.gpu_n);
+  if (gn != null && Number.isInteger(gn) && gn >= 0) return gn;
+  if (typeof r.gpu === "number" && Number.isInteger(r.gpu) && r.gpu >= 0) return r.gpu;
+  return null;
+}
+// 统一多卡任务占用卡号文本（如 GPU 0,1,2,3 或 0,1；兼容 UUID 与整数卡号）
+function gpuIndexList(j, hostGpus = null) {
+  const raw = Array.isArray(j?.gpus) ? j.gpus : [];
+  if (!raw.length) return [];
+  const u2i = new Map();
+  for (const g of hostGpus || []) {
+    if (g && g.uuid != null && (g.i != null || g.index != null)) u2i.set(String(g.uuid), g.i ?? g.index);
+  }
+  const out = raw.map(x => {
+    if (typeof x === "number" && Number.isInteger(x)) return x;
+    const s = String(x);
+    if (u2i.has(s)) return u2i.get(s);
+    if (/^\d+$/.test(s)) return Number(s);
+    return s;
+  });
+  return out.every(x => typeof x === "number") ? [...out].sort((a, b) => a - b) : out;
+}
+function gpuIndexText(j, hostGpus = null, {prefix = true} = {}) {
+  const list = gpuIndexList(j, hostGpus);
+  if (list.length) return (prefix ? "GPU " : "") + list.join(",");
+  const gn = j?.gpu_n;
+  if (typeof gn === "number" && Number.isInteger(gn)) return gn === 0 ? "纯CPU" : `${gn}卡`;
+  return "—";
+}
+// 全站唯一逐卡状态归类与聚合口径（#889）：总览 hostGpuBlock、算力池 poolRackCard、主机抽屉 hostNowSec、主机页 resCard 共用
+// state 枚举："run" | "other_proj" | "hold" | "ext" | "ka" | "free"
+function hostGpuCards(h, opts = {}) {
+  const st = h?.status;
+  const gs = st?.info?.gpus;
+  if (!Array.isArray(gs)) return null;
+  const running = (st.running || []).filter(j => j && !j.hold);
+  const external = (st.external || []).filter(Boolean);
+  const gprocs = st.gpu_procs || [];
+  const unacctSet = new Set(st.room?.unacct || []);
+  const holds = hostHoldSummary(h);
+  const isOther = typeof opts.isOtherJob === "function" ? opts.isOtherJob : (j => !!j?.other);
+  const isVis = typeof opts.visibleProject === "function" ? opts.visibleProject : (() => true);
+  const projLbl = typeof opts.projLabel === "function" ? opts.projLabel : (pid => String(pid || ""));
+  const projColor = typeof opts.projColor === "function" ? opts.projColor : (() => "var(--accent)");
+  const getEta = typeof opts.etaOf === "function" ? opts.etaOf : (() => null);
+  const showAdmin = !!opts.admin;
+  const groupIds = new Map();
+  let grpSeq = 0;
+  const jobGrpId = j => {
+    const raw = isOther(j)
+      ? `other:${j.t0 ?? ""}:${(j.gpus || []).slice().sort().join(",")}`
+      : `run:${j.project || ""}|${j.root || ""}|${j.queue || ""}|${j.name || ""}`;
+    if (!groupIds.has(raw)) groupIds.set(raw, `g${++grpSeq}`);
+    return groupIds.get(raw);
+  };
+
+  const cards = gs.map((g, pos) => {
+    const idx = g.i ?? g.index ?? pos;
+    const uu = g.uuid;
+    const runs = running.filter(j => (j.gpus || []).includes(uu));
+    const exts = external.filter(j => (j.gpus || []).includes(uu));
+    const otherP = gprocs.filter(p => p.uuid === uu && p.owner !== "keepalive" && p.owner !== "job" && p.owner !== "other_job");
+    const otherJobP = gprocs.filter(p => p.uuid === uu && p.owner === "other_job");
+    const busyObj = gpuBusy(h, idx) || (uu ? st.gpu_busy?.[uu] : null) || null;
+    const hasKa = !!(busyObj?.ka != null || g.ka || gprocs.some(p => p.uuid === uu && (p.owner === "keepalive" || p.ka)));
+    const unacct = !!(uu && unacctSet.has(uu));
+    const cardHolds = holds.filter(hd => hd.all_cards || (uu && (hd.cards || []).includes(uu)) || (hd.card_indices || []).includes(idx));
+    const primaryHold = cardHolds[0] || null;
+    const u = g.backend === "mps" ? {big: "MPS", v: null, span: "", sub: "", tip: "Apple Silicon (MPS)"} : utilText(busyObj, g.util);
+    const vPct = g.total > 0 && g.used != null ? Math.round(100 * g.used / g.total) : 0;
+    const headLine = `GPU ${idx}${g.name ? " · " + g.name : ""}`;
+    const statLine = g.backend === "mps"
+      ? `统一内存 ${_fmtGib1(g.used)} / ${_fmtGib1(g.total)} GiB（${vPct}%）`
+      : `显存 ${_fmtGib1(g.used)} / ${_fmtGib1(g.total)} GiB（${vPct}%）· 利用率 ${u.big}${u.span ? `（${u.span}）` : ""}`;
+    const holdNote = primaryHold ? holdSummaryText(primaryHold) : "";
+
+    let state = "free", label = "空闲", bg = "var(--ok)", pid = null, pids = [];
+    let groupKey = null, groupSize = 1, job = null, detailLines = [];
+    if (runs.length) {
+      const vis = runs.filter(j => !isOther(j) && isVis(j.project));
+      const etas = runs.map(j => getEta({...j, h})?.ts).filter(t => t != null);
+      const maxEta = etas.length ? Math.max(...etas) : null;
+      const primary = vis[0] || runs[0];
+      job = primary;
+      const gn = Math.max(1, (primary.gpus || []).length || primary.gpu_n || 1);
+      if (gn > 1) { groupSize = gn; groupKey = jobGrpId(primary); }
+      if (vis.length) {
+        state = "run";
+        pids = [...new Set(vis.map(j => j.project))];
+        pid = primary.project;
+        bg = projColor(pid);
+        const hideN = runs.length - vis.length;
+        const visNames = pids.map(p => projLbl(p));
+        const baseLbl = visNames.length <= 2 ? visNames.join("、") : `${visNames[0]} 等${visNames.length}项`;
+        label = hideN > 0 ? `${baseLbl} +他人` : baseLbl;
+        detailLines = vis.map(j => {
+          const e = getEta({...j, h});
+          const gTag = (j.gpus || []).length > 1 ? ` [${j.gpus.length}卡]` : "";
+          return `· ${projLbl(j.project)} / ${j.name}${gTag}${e ? `（预计 ${tsNear(e.ts)} 完成）` : ""}`;
+        });
+        if (hideN > 0) detailLines.push(`· 另有 ${hideN} 个他人任务同卡运行`);
+      } else {
+        state = "other_proj";
+        label = "他人占用";
+        bg = "var(--faint)";
+        detailLines = [groupSize > 1 ? `他人占用（${groupSize} 卡任务）` : "他人占用"];
+        if (maxEta) detailLines.push(`预计完成：${tsNear(maxEta)}`);
+      }
+      if (holdNote) detailLines.push(`排空计划：${holdNote}`);
+    } else if (exts.length || otherJobP.length || otherP.length || unacct) {
+      const ownExts = exts.filter(j => !isOther(j) && isVis(j.project));
+      if ((exts.length && !ownExts.length) || (!ownExts.length && otherJobP.length && !otherP.length && !unacct)) {
+        state = "other_proj";
+        label = "他人占用";
+        bg = "var(--faint)";
+        detailLines = ["他人占用"];
+      } else {
+        state = "ext";
+        label = ownExts.length ? "旧队列" : "外部";
+        bg = "var(--muted)";
+        const namedOther = otherP.filter(p => p.comm);
+        detailLines = [
+          ownExts.length ? `旧队列：${ownExts.map(j => j.name || "任务").join("、")}`
+            : (showAdmin && namedOther.length) ? `外部进程：${namedOther.map(p => `${p.comm}(${Math.round((p.mb || 0) / 1024 * 10) / 10}G)`).join("、")}`
+            : (unacct && g.unacct_why) ? `外部占卡：${g.unacct_why}`
+            : "外部 / 占位占用",
+        ];
+      }
+      if (holdNote) detailLines.push(`排空计划：${holdNote}`);
+    } else if (primaryHold) {
+      state = "hold";
+      label = "排空留卡";
+      bg = "var(--warn)";
+      detailLines = [holdNote + (hasKa ? "（保活运行中）" : "")];
+    } else if (hasKa) {
+      state = "ka";
+      label = "保活";
+      bg = "var(--ok)";
+      detailLines = ["空闲可调度（保活运行中，放行任务时自动让出）"];
+    } else {
+      state = "free";
+      label = "空闲";
+      bg = "var(--ok)";
+      detailLines = ["空闲可调度"];
+    }
+    return {
+      i: idx, uuid: uu, name: g.name || "", backend: g.backend || "", g,
+      state, kind: state === "ka" ? "free" : state,
+      label, bg, pid, pids, job, jobs: runs,
+      groupKey, groupSize,
+      hasKa, unacct, hold: primaryHold, holds: cardHolds, holdText: holdNote,
+      used: g.used || 0, total: g.total || 0, vPct,
+      util: u.big, utilV: u.v, utilObj: u,
+      tip: [headLine, ...detailLines, statLine].filter(Boolean).join("\n"),
+    };
+  });
+
+  const summary = {total: cards.length, run: 0, other: 0, hold: 0, ext: 0, ka: 0, free: 0, busy: 0, avail: 0, mixedKa: false, hasHold: false, holds};
+  for (const c of cards) {
+    if (c.state === "run") { summary.run++; summary.busy++; }
+    else if (c.state === "other_proj") { summary.other++; summary.busy++; }
+    else if (c.state === "ext") { summary.ext++; summary.busy++; }
+    else if (c.state === "hold") { summary.hold++; }
+    else if (c.state === "ka") { summary.ka++; summary.avail++; }
+    else { summary.free++; summary.avail++; }
+  }
+  summary.mixedKa = summary.ka > 0 && (summary.busy > 0 || summary.hold > 0);
+  summary.hasHold = summary.hold > 0 || holds.length > 0;
+  return {cards, summary};
+}
+// 多卡逐卡显存分布格式化与明显不均衡判定（唯一实现，#889）：
+// 兼容工作台 job（j.use.vram_by）与项目页 job（j.vram_by）两种输入，输出最重卡高亮与不均衡状态
+function vramDistInfo(jobOrUse, hostGpus = null) {
+  if (!jobOrUse || typeof jobOrUse !== "object") return null;
+  const u = (jobOrUse.use && typeof jobOrUse.use === "object") ? jobOrUse.use : jobOrUse;
+  const vb = (u.vram_by && typeof u.vram_by === "object") ? u.vram_by : null;
+  const u2i = new Map();
+  for (const g of hostGpus || []) {
+    if (g && g.uuid != null && (g.i != null || g.index != null)) u2i.set(String(g.uuid), g.i ?? g.index);
+  }
+  const cards = [];
+  if (vb) {
+    for (const [k, rawV] of Object.entries(vb)) {
+      const mb = finiteNum(rawV);
+      if (mb == null || mb < 0) continue;
+      const mapped = u2i.has(k) ? u2i.get(k) : (/^\d+$/.test(k) ? Number(k) : k);
+      cards.push({idx: mapped, key: k, mb});
+    }
+    cards.sort((a, b) => (typeof a.idx === "number" && typeof b.idx === "number") ? a.idx - b.idx : String(a.idx).localeCompare(String(b.idx)));
+  }
+  const totalMb = finiteNum(u.vram) ?? (cards.length ? cards.reduce((a, c) => a + c.mb, 0) : null);
+  const peakMb = finiteNum(u.vram_peak);
+  const cardPeakMb = finiteNum(u.vram_card_peak);
+  if (!cards.length && totalMb == null && peakMb == null && cardPeakMb == null) return null;
+  let maxCard = null, minCard = null;
+  for (const c of cards) {
+    if (!maxCard || c.mb > maxCard.mb) maxCard = c;
+    if (!minCard || c.mb < minCard.mb) minCard = c;
+  }
+  const diffMb = maxCard && minCard ? maxCard.mb - minCard.mb : 0;
+  const ratio = maxCard && minCard ? maxCard.mb / Math.max(minCard.mb, 512) : 1;
+  const unbalanced = !!(
+    cards.length >= 2 && maxCard && maxCard.mb >= 1024 && diffMb >= 4096
+    && (ratio >= 1.35 || diffMb / maxCard.mb >= 0.3)
+  );
+  const line = cards.length ? cards.map(c => `#${c.idx} ${_fmtGib1(c.mb)}G`).join(" · ") : "";
+  const tipParts = [];
+  if (cards.length) tipParts.push(`逐卡实时显存：${cards.map(c => `GPU ${c.idx} ${_fmtGib1(c.mb)} GiB${unbalanced && c === maxCard ? "（最重卡）" : ""}`).join("、")}`);
+  if (totalMb != null) tipParts.push(`合计实时：${_fmtGib1(totalMb)} GiB`);
+  if (cardPeakMb != null) tipParts.push(`单卡峰值：${_fmtGib1(cardPeakMb)} GiB`);
+  if (peakMb != null) tipParts.push(`合计峰值：${_fmtGib1(peakMb)} GiB`);
+  if (unbalanced) tipParts.push(`显存分布明显不均衡：最重卡 GPU ${maxCard.idx}（${_fmtGib1(maxCard.mb)} GiB）比最轻卡 GPU ${minCard.idx}（${_fmtGib1(minCard.mb)} GiB）高 ${_fmtGib1(diffMb)} GiB`);
+  return {cards, maxCard, minCard, diffMb, unbalanced, totalMb, peakMb, cardPeakMb, line, tip: tipParts.join("\n")};
+}
+function vramDistHtml(jobOrUse, hostGpus = null, {compact = false} = {}) {
+  const info = vramDistInfo(jobOrUse, hostGpus);
+  if (!info) return "";
+  const multi = info.cards.length > 1 || (jobGpuCount(jobOrUse) || 0) > 1;
+  // 纯 CPU 与普通单卡任务不在多卡显存分布区产生冗余噪声
+  if (!multi || (!info.cards.length && info.cardPeakMb == null)) return "";
+  if (compact) {
+    const parts = [];
+    if (info.cards.length > 1) parts.push(`<span class="sm mut num">${esc(info.line)}</span>`);
+    if (info.unbalanced) parts.push(`<span class="badge b-warn tag-sm" ${tip(info.tip)}>显存不均</span>`);
+    if (info.cardPeakMb != null) parts.push(`<span class="sm mut num" ${tip(info.tip)}>单卡峰 ${_fmtGib1(info.cardPeakMb)}G</span>`);
+    return parts.join(" ");
+  }
+  const pills = info.cards.map(c => {
+    const hi = info.cards.length > 1 && info.maxCard && c === info.maxCard && (info.unbalanced || info.diffMb >= 1024);
+    return `<span class="vram-pill num${hi ? " hi" : ""}">#${esc(c.idx)} ${_fmtGib1(c.mb)}G${hi ? "↑" : ""}</span>`;
+  }).join("");
+  const meta = [];
+  if (info.unbalanced) meta.push(`<span class="badge b-warn tag-sm" ${tip(info.tip)}>显存不均衡</span>`);
+  if (info.cardPeakMb != null) meta.push(`<span class="sm mut num">单卡峰 <b>${_fmtGib1(info.cardPeakMb)}</b> GiB</span>`);
+  if (info.peakMb != null) meta.push(`<span class="sm mut num">总峰 ${_fmtGib1(info.peakMb)} GiB</span>`);
+  else if (info.totalMb != null && info.cards.length > 1) meta.push(`<span class="sm mut num">合计 ${_fmtGib1(info.totalMb)} GiB</span>`);
+  return `<span class="vram-dist" ${tip(info.tip)}>${pills}${meta.join("")}</span>`;
+}
 

@@ -45,6 +45,7 @@ function createHarness(W, groupFilter = null) {
   const PJ = J("project.json"), PJE = J("project_evil.json"), PJS = J("project_sparse.json");
   const RR = J("records.json"), RRE = J("records_evil.json"), EVN = J("events.json"), EVE = J("events_evil.json");
   const OVU = J("overview_user.json"), OVUM = J("overview_user_member.json"), OVUP = J("overview_user_pool.json");
+  const OVMG = J("overview_multigpu.json"), OVMGU = J("overview_multigpu_user.json"), PJMG = J("project_multigpu.json");
   const NOW = OV.generated, H = 3600;
   freezeClock(NOW * 1000);          // “现在”就是快照的 generated（dom.js 的 freezeClock），之后建的上下文都用它
 
@@ -122,7 +123,7 @@ function createHarness(W, groupFilter = null) {
     fs, path, vm, W, rd, J, R, PEND, ok, t, ta,
     BAD, BADESC, raw, text, tips, clean, has, clone,
     ovSrc, pgSrc, ovHtml, pgHtml, lgSrc, lgHtml,
-    OV, OVE, OVS, PJ, PJE, PJS, RR, RRE, EVN, EVE, OVU, OVUM, OVUP,
+    OV, OVE, OVS, PJ, PJE, PJS, RR, RRE, EVN, EVE, OVU, OVUM, OVUP, OVMG, OVMGU, PJMG,
     NOW, H, ROUTES, TABS,
     mkCtx, run, fire, freezeClock, leak, ADMIN_ME,
     ovCtx, pjCtx, el, app, side, drw, focusText, clickOn, page, defs, once,

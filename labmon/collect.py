@@ -1351,6 +1351,164 @@ def _state_dir_dup_alerts(snap: dict, work: dict) -> None:
         ))
 
 
+def _row_gpu_count(r: dict) -> int | None:
+    """从 running/done/SQLite usage 行按真实上游契约提取占卡数（#889 PR3）：
+    真实 usage_rec / done[] 中 r['gpu'] 为字符串卡型名，卡数存于 len(gpus) / ngpu / len(g) / gpu_n；仅 int 时兼容旧字段。"""
+    if not isinstance(r, dict):
+        return None
+    gpus = r.get("gpus")
+    if isinstance(gpus, list):
+        return len(gpus)
+    ngpu = r.get("ngpu")
+    if isinstance(ngpu, int) and not isinstance(ngpu, bool) and ngpu >= 0:
+        return ngpu
+    g_list = r.get("g")
+    if isinstance(g_list, list):
+        return len(g_list)
+    gn = r.get("gpu_n")
+    if isinstance(gn, int) and not isinstance(gn, bool) and gn >= 0:
+        return gn
+    g_raw = r.get("gpu")
+    if isinstance(g_raw, int) and not isinstance(g_raw, bool) and g_raw >= 0:
+        return g_raw
+    return None
+
+
+def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work: dict,
+                    plan: dict | None = None) -> None:
+    """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）：
+    - 运行中任务：从全局快照 work['wst'] 对应主机 status.running/external 匹配同项目同清单同名任务，
+      合入 gpus（按主机 info.gpus 映射为卡号列表）、gpu_n、vram、vram_by（按卡号键）、vram_peak、vram_card_peak；
+    - 已结束任务（done/failed）：优先从 work['wst'][h]['done']、兜底懒加载一次项目级 DB.query_usage，
+      合入 vram_peak、vram_card_peak 与真实 gpu_n（兼容 usage_rec 的 gpus/ngpu/g，不误把字符串 gpu 当整数）；
+    - 同项目多清单同名任务严格按 (root, queue) 过滤防串台；单卡或旧快照缺字段时向后兼容，不写空噪声字段。"""
+    wst = work.get("wst") or {}
+    lroot, lqueue = lane.get("root") or q.get("root"), lane.get("queue") or q.get("jobs")
+    cand_hids: list[str] = []
+    for hid in [j.get("host"), q.get("host"), *(lane.get("consumers") or ())]:
+        if hid and str(hid) not in cand_hids:
+            cand_hids.append(str(hid))
+
+    def _pick_best(rows: list[dict], *, t_key: str = "t0") -> dict | None:
+        if not rows:
+            return None
+        if lroot and lqueue:
+            exact: list[dict] = []
+            unscoped: list[dict] = []
+            for r in rows:
+                rr, rq = r.get("root"), r.get("queue")
+                if rr and rq:
+                    if same_list({"root": rr, "jobs": rq}, lroot, lqueue):
+                        exact.append(r)
+                else:
+                    unscoped.append(r)
+            if exact:
+                rows = exact
+            elif unscoped:
+                rows = unscoped
+            else:
+                return None
+        return max(rows, key=lambda r: float(r.get(t_key) or r.get("t1") or r.get("t") or 0))
+
+    if j.get("status") == "running":
+        matched_e, matched_j = None, None
+        for hid in cand_hids:
+            we = wst.get(hid)
+            if not isinstance(we, dict):
+                continue
+            st = we.get("status")
+            if not isinstance(st, dict):
+                continue
+            cands = [
+                r for r in list(st.get("running") or ()) + list(st.get("external") or ())
+                if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
+            ]
+            hit = _pick_best(cands, t_key="t0")
+            if hit is not None:
+                matched_e, matched_j = we, hit
+                break
+        if matched_j is not None:
+            info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
+            uuid_to_i = {
+                str(g["uuid"]): g["i"]
+                for g in info_gpus
+                if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None
+            }
+            raw_gpus_val = matched_j.get("gpus")
+            raw_gpus = [u for u in (raw_gpus_val or []) if u is not None] if isinstance(raw_gpus_val, list) else []
+            mapped = [uuid_to_i[str(u)] if str(u) in uuid_to_i else u for u in raw_gpus]
+            if mapped and all(isinstance(x, int) and not isinstance(x, bool) for x in mapped):
+                mapped = sorted(mapped)
+            if mapped:
+                j["gpus"] = mapped
+            gn = matched_j.get("gpu_n")
+            if isinstance(gn, int) and not isinstance(gn, bool) and gn >= 0:
+                j["gpu_n"] = gn
+            elif isinstance(raw_gpus_val, list):
+                j["gpu_n"] = len(mapped)
+            u = matched_j.get("use") if isinstance(matched_j.get("use"), dict) else {}
+            if isinstance(u.get("vram"), (int, float)) and not isinstance(u.get("vram"), bool):
+                j["vram"] = u["vram"]
+            if isinstance(u.get("vram_peak"), (int, float)) and not isinstance(u.get("vram_peak"), bool):
+                j["vram_peak"] = u["vram_peak"]
+            if isinstance(u.get("vram_card_peak"), (int, float)) and not isinstance(u.get("vram_card_peak"), bool):
+                j["vram_card_peak"] = u["vram_card_peak"]
+            vb = u.get("vram_by")
+            if isinstance(vb, dict) and vb:
+                mapped_vb = {
+                    str(uuid_to_i.get(str(k), k)): v
+                    for k, v in vb.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                if mapped_vb:
+                    j["vram_by"] = mapped_vb
+    elif j.get("status") in ("done", "failed"):
+        done_cands: list[dict] = []
+        for hid in cand_hids:
+            we = wst.get(hid)
+            if not isinstance(we, dict):
+                continue
+            for r in we.get("done") or []:
+                if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id"):
+                    done_cands.append(r)
+        hit = _pick_best(done_cands, t_key="t1")
+        if hit is None:
+            uc = work.get("usage_done")
+            if uc is None:
+                uc = {}
+                try:
+                    for uh, ur in DB.query_usage(project=pid, st_in=("done", "failed")):
+                        nm = ur.get("n") or ur.get("name")
+                        if nm:
+                            uc.setdefault(str(nm), []).append((str(uh), ur))
+                except Exception:  # noqa: BLE001 — 单测未初始化 DB 时安全跳过
+                    pass
+                work["usage_done"] = uc
+            urows = uc.get(str(j.get("id") or "")) or []
+            if urows:
+                cand_set = set(cand_hids)
+                pref_rows = [r for uh, r in urows if uh in cand_set]
+                hit = _pick_best(pref_rows, t_key="t") if pref_rows else None
+                if hit is None:
+                    hit = _pick_best([r for _, r in urows], t_key="t")
+        if hit is not None:
+            if isinstance(hit.get("vram_peak"), (int, float)) and not isinstance(hit.get("vram_peak"), bool):
+                j["vram_peak"] = hit["vram_peak"]
+            if isinstance(hit.get("vram_card_peak"), (int, float)) and not isinstance(hit.get("vram_card_peak"), bool):
+                j["vram_card_peak"] = hit["vram_card_peak"]
+            gcnt = _row_gpu_count(hit)
+            if j.get("gpu_n") is None and gcnt is not None:
+                j["gpu_n"] = gcnt
+
+    if j.get("gpu_n") is None:
+        if isinstance(ng, int) and not isinstance(ng, bool) and ng >= 0:
+            j["gpu_n"] = ng
+        elif isinstance(j.get("gpus"), list):
+            j["gpu_n"] = len(j["gpus"])
+        elif isinstance(plan, dict) and isinstance(plan.get("gpus"), list):
+            j["gpu_n"] = len(plan["gpus"])
+
+
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
     """一条队列：按它的类型解析成车道与任务（QUEUE_PARSERS），各任务的归组与时间（_job_times），车道的汇总（总数、完成、未完成、预计完成）；
     已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定或外租到期截止挡住不会再放（host_cut）、归还后还有任务没跑完的告警。"""
@@ -1430,11 +1588,11 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"cpu:{q['id']}", "agent", f"{where} 因 CPU 被挡 {lane['cpu_wait'] // 60} 分钟：{lane['waiting']}"))
     lane["started"] = "activity" not in raw or raw["activity"] is not None   # 从没启动过（预先登记的队列）
     plans = {j["id"]: j.get("plan") for j in jobs}      # worker 推演里的这一条（_job_times 取走，_queued_times 还要按车道排）
-    ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，不进快照）
+    ngpu_by_idx = [j.pop("ngpu", None) for j in jobs]   # 清单行声明的用卡数（#312，转由 _enrich_job_gpu 统一规约写入 gpu_n）
     host_art = (work["hcfg"].get(q["host"]) or {}).get("artifact_dir")
     host_is_eph = bool(work["hcfg"].get(q["host"]) and host_caps(work["hcfg"][q["host"]]).source == "ephemeral")
     host_storage = (work["hcfg"].get(q["host"]) or {}).get("storage") or (hp or {}).get("storage")
-    for j in jobs:
+    for j, ng in zip(jobs, ngpu_by_idx):
         j["lane"] = q["id"]
         if host_art and not j.get("artifact_dir"):
             j["artifact_dir"] = host_art
@@ -1444,6 +1602,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         j["hold"] = is_hold(j["id"])
         j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
         _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
+        _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
         if j["status"] == "failed":
             art = j.get("artifact_dir")
             lane_hc = work["hcfg"].get(q["host"])

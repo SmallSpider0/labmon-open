@@ -1908,4 +1908,70 @@ module.exports = function register(ctx) {
     has(poolEmpty, "当前无排队任务 · 共享清单 1 条；认领中 srv-a 1 行", "有活跃共享清单但无排队时应展示单行轻量提示");
     ok(!poolEmpty.includes('<table class="waittbl'), "无排队时不应渲染空排队表");
   });
+
+  t("overview", "#889 PR3 总览多卡主机紧凑微状态条、混合保活/排空留卡、混池规格摘要与多卡显存不均衡分布", () => {
+    const {OVMG, OVMGU, accCtx, ADMIN_ME, OWNER_ME} = ctx;
+    const A = accCtx(OVMG, ADMIN_ME, "#/");
+    const hCompact = page(A, "#/");
+    clean(hCompact, "#889 管理员多卡总览（紧凑模式）");
+    has(hCompact, "4卡 · 空1", "4 卡异构机应展示 4卡 · 空1");
+    has(hCompact, "8卡 · 空4", "8 卡单容器机（4忙2保活2空）应展示 8卡 · 空4");
+    has(hCompact, 'class="hc-gstrip hrow-gstrip"', "多卡紧凑行应渲染逐卡微状态条 .hc-gstrip");
+    has(hCompact, 'class="bar xs hrow-bar"', "多卡紧凑行仍保留 4px 水平显存微条");
+    ok(!hCompact.includes('class="gt'), "多卡总览不得恢复厚重竖柱阵 .gt");
+    has(hCompact, "2忙 1保活", "4 卡机 2 忙 1 保活 1 留卡应露出混合保活态");
+    has(hCompact, "4忙 2保活", "8 卡机 4 忙 2 保活应露出混合保活态");
+    has(hCompact, "留卡", "排空留卡主机应露出留卡徽标");
+    has(hCompact, "单机最大空 1 卡", "混池摘要条应展示单机最大空卡");
+    has(hCompact, "1×4卡 + 2×1卡", "混池摘要条应展示按卡数规格分布");
+    has(hCompact, "GPU 0,1", "2 卡在跑任务应展示占用卡号 GPU 0,1");
+    has(hCompact, "GPU 0,1,2,3", "4 卡在跑任务应展示占用卡号 GPU 0,1,2,3");
+    has(hCompact, ">不均<", "22G/14G 不均衡 2 卡任务应在表格行标出不均徽标");
+    // 展开显存不均衡任务详情：逐卡分布胶囊 + 最重卡高亮 + 单卡峰值
+    const detHtml = run(A, `(() => { const h = D.hosts.find(x => x.id === "gpu4-a"); const j = h.status.running[0]; return jobDetail({...j, h}); })()`);
+    clean(detHtml, "#889 多卡任务详情");
+    has(detHtml, 'class="vram-dist"', "多卡任务详情应渲染逐卡显存分布 .vram-dist");
+    has(detHtml, 'class="vram-pill num hi">#0 22.0G↑', "最重卡 GPU 0 应带 .hi 高亮与上箭头");
+    has(detHtml, "显存不均衡", "不均衡任务详情应标出显存不均衡");
+    has(detHtml, "单卡峰 <b>24.0</b> GiB", "多卡详情应展示单卡峰值 vram_card_peak");
+    // 已完成多卡任务表（真实 usage_rec 结构：gpu 为字符串型号、gpus 为 4 UUID）展示 4卡 徽标与单卡峰值
+    const doneHtml = run(A, `doneTable(D.hosts.find(x => x.id === "gpu4-a").done)`);
+    has(doneHtml, '>4卡<', "真实 usage_rec 格式已完成 4 卡任务应展示 4卡 徽标");
+    has(doneHtml, '>24.0<span class="mut"> 单卡</span>', "真实 usage_rec 格式已完成多卡任务显存列应展示单卡峰值");
+    has(tips(doneHtml), "单卡峰值 24.0 GiB", "已完成多卡任务显存悬停应展示单卡峰值与合计峰值");
+    // 切换卡片模式，验证同一 hostGpuBlock 输出一致微条与悬停口径
+    clickOn(A, "[data-hact]", {hact: "host-mode", v: "card"});
+    const hCard = el(A, "view").innerHTML;
+    clean(hCard, "#889 管理员多卡总览（卡片模式）");
+    has(hCard, 'class="hc-gstrip"', "卡片模式多卡主机应渲染 .hc-gstrip");
+    has(tips(hCard), "2×A100 + 2×L40", "卡片模式悬停应含异构卡型 2×A100 + 2×L40");
+    has(tips(hCard), "排空留卡", "卡片模式悬停应含排空留卡说明");
+    // 普通用户视角总览隐私脱敏验证
+    const U = accCtx(OVMGU, {...OWNER_ME, hosts: ["gpu4-a", "gpu1-b", "gpu1-c", "gpu8-d"], pools: ["pool:mix", "pool:maint"], pool_member: true}, "#/");
+    const hUser = page(U, "#/");
+    clean(hUser, "#889 普通用户多卡总览");
+    has(hUser, "留卡", "普通用户应看到排空留卡状态标签");
+    has(tips(hUser), "为 4 卡独占任务排空留卡", "普通用户悬停应显示脱敏后的留卡原因");
+    ok(!hUser.includes("bob_mp4_excl") && !hUser.includes("sec_repo") && !hUser.includes("proj-b"),
+      "普通用户总览页严禁泄露他人留卡任务名、项目名或路径");
+    // 回归：纯 CPU 与单卡任务详情不渲染「多卡与显存」行；0 忙 + 1 留卡 + 3 保活主机不出现「0忙 3保活」
+    const detCpu = run(A, `(() => { const h = D.hosts[0]; return jobDetail({project: "proj-a", name: "cpu_only", gpus: [], gpu_n: 0, use: {vram: 0, vram_peak: 0, vram_card_peak: 0}, h}); })()`);
+    ok(!detCpu.includes("多卡与显存"), "纯 CPU 任务详情不应误渲染多卡与显存行");
+    const detOne = run(A, `(() => { const h = D.hosts[0]; return jobDetail({project: "proj-a", name: "gpu_one", gpus: ["GPU-4a-0"], gpu_n: 1, use: {vram: 10240, vram_peak: 10240, vram_card_peak: 10240}, h}); })()`);
+    ok(!detOne.includes("多卡与显存"), "普通单卡任务详情不应误渲染多卡与显存行");
+    const holdKaHtml = run(A, `(() => {
+      const h = {
+        id: "h-hold-ka", status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "HK-" + i, name: "NVIDIA A100", used: i < 3 ? 500 : 0, total: 40960, util: 0}))},
+          running: [], external: [],
+          gpu_procs: [0, 1, 2].map(i => ({uuid: "HK-" + i, owner: "keepalive", ka: true, mb: 500})),
+          gpu_busy: Object.fromEntries([0, 1, 2].map(i => ["HK-" + i, {now: 0, m10: 0, ka: 90}])),
+          room: {gpus: {}, hold_summary: [{kind: "excl", cards: ["HK-3"], card_indices: [3], all_cards: false, until: null, gpu_n: 4, label: "为 4 卡独占任务排空留卡"}]},
+        },
+      };
+      return hostGpuBlock(h, h.status.info.gpus, {compact: false});
+    })()`);
+    has(holdKaHtml, "3保活", "0 忙 + 1 留卡 + 3 保活主机应展示 3保活");
+    ok(!holdKaHtml.includes("0忙"), "0 忙 + 留卡 + 保活主机绝不应出现「0忙」");
+  });
 };
