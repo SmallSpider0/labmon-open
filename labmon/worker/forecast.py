@@ -1495,10 +1495,16 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if hs0:
                     prev_hold[(s["L"]["key"], idx_j)] = list(hs0)
     rmemo, ps_cache = {}, {}
-    run_lane = {(s["L"]["project"], rn[1]): s["L"]["key"] for s in st for rn in s["run"]}
+    run_lane, run_by_name = {}, {}
+    for s in st:
+        lk_s, pr_s = s["L"]["key"], s["L"]["project"]
+        for rn in s["run"]:
+            nm = rn[1]
+            run_lane[(pr_s, nm)] = lk_s
+            run_by_name[nm] = lk_s if nm not in run_by_name else (lk_s if run_by_name[nm] == lk_s else None)
     for V in H.values():
-        for y in V.own:
-            lk_o = run_lane.get((y.get("project"), y.get("name")))
+        for y in (V.own if V.nrun is None else V.own[:V.nrun]):
+            lk_o = run_lane.get((y.get("project"), y.get("name"))) or (run_by_name.get(y.get("name")) if y.get("project") is None else None)
             if lk_o:
                 y["lane"] = lk_o
         _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)

@@ -2332,6 +2332,14 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         self.assertIsNone(rh.place(x_p2, now))
         self.assertEqual(rh.code, "card_cap")
         self.assertEqual(rh.ready_at(x_p2, now, now + 7200), (0, 1800.0))
+        # 4) backlog_sched 自动回填 V.own(project=None) 的 lane：q_par2 已跑 hot(util=92%) 时同车道 j1 拦至 +30m，独立 par=1 立即可跑
+        vf2 = dict(vf, job_util={"0": 92})
+        o_u2, _ = self.m.backlog_sched(now, [
+            {"key": "q_par2", "project": "pa", "par": 2, "since": now, "run": [("pa", "hot", now + 1800)], "hosts": ["h0"], "jobs": [row("j1", 20, vram=10.0)]},
+            {"key": "q_p1", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("solo1", 20, vram=10.0)]},
+        ], {"h0": vf2})
+        by_u2 = {e["name"]: round((e["t0"] - now) / 60) for e in o_u2}
+        self.assertEqual(by_u2, {"solo1": 0, "j1": 30})
 
     def test_backlog_reclaim_cpu_ram_vram_and_no_optimistic_release(self):
         now = T
