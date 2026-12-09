@@ -261,6 +261,7 @@ borrow_by = "ME"
         """S1 锚定 deadline = end - drain_h（默认 2h）；单卡超长任务 eta > dl 仅记录预警不提前 23h 下整机 drain。"""
         now = 1_800_000_000.0
         self._write_pool_hosts(fleet_extra="auto_renew_drain_h = 2")
+        self._login(now)
         end = now + 20 * 3600
         hcfg = {h["id"]: h for h in CF.active_hosts()}
         ovrs = []
@@ -655,7 +656,7 @@ borrow_by = "ME"
 
         now = 1_800_000_000.0
         # 1) 关闭自动续租的池机与非池自用机在 t >= dl 与 late 保留人工 ready=True 通知
-        self._write_pool_hosts(extra_fleet="pool_auto_renew = false\n")
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = false\n")
         cfg = F.conf()
         hcfg = {h["id"]: h for h in CF.active_hosts()}
         end_dl = now + 3600  # 剩 1h < drain_h=2h
@@ -676,7 +677,7 @@ borrow_by = "ME"
                 self.assertEqual(res.get("skipped"), "old_worker")
 
         # 3) S4-b：lock_drain 失败直接跳过不发优雅停；全 boundary 不误展 stage=grace_stop；瞬时错误不写死幂等键
-        self._write_pool_hosts(extra_fleet="pool_auto_renew = true\n")
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
         cfg = F.conf()
         hcfg = {h["id"]: h for h in CF.active_hosts()}
         self._login(now)
@@ -748,7 +749,7 @@ borrow_by = "ME"
         FO.set_skip_renew("m1", False, cfg=cfg, hosts=[self._mk_host("m1", end=end_far, now=now)], account="adm", t=now)
 
         # 场景 B：idle_fast + 中途关闭自动续租开关（not auto_en）→ 原地转 manual_ready，零多余 rm/add 乒乓
-        self._write_pool_hosts(extra_fleet="pool_auto_renew = false\n")
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = false\n")
         hcfg_off = {h["id"]: h for h in CF.active_hosts()}
         R.cancel("m1", ovr=lambda *a, **kw: 0)
         R.lock_drain("m1", end_far, reason="idle_fast", ovr=lambda *a, **kw: 0, drain_s=7200, t=now)
@@ -761,7 +762,7 @@ borrow_by = "ME"
                        ovr=lambda act, kind, hid, *a, **kw: ovrs_b2.append((act, kind, hid)) or 0)
         self.assertEqual(ovrs_b2, [])
         self.assertEqual(m_b2, [])
-        self._write_pool_hosts(extra_fleet="pool_auto_renew = true\n")
+        self._write_pool_hosts(fleet_extra="pool_auto_renew = true\n")
 
         # 5) 异 ID 升格池机（hid="h_promo", fleet_server="srv_99"）在 busy_ids={"srv_99"} 命中 pool_draining_hosts
         pm = {"p_x": {"hosts": ["h_promo", "m1"]}}
@@ -770,7 +771,7 @@ borrow_by = "ME"
         self.assertEqual(dr_list, ["h_promo"])
 
         # 6) fleet.conf() 校验显式 auto_renew_drain_h > auto_renew_h
-        self._write_pool_hosts(extra_fleet="auto_renew_h = 4\nauto_renew_drain_h = 6\n")
+        self._write_pool_hosts(fleet_extra="auto_renew_h = 4\nauto_renew_drain_h = 6\n")
         with self.assertRaises(CF.ConfigError):
             F.conf()
 
