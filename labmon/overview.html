@@ -197,7 +197,7 @@ body.mini .sfoot .nav { width: 40px; }
 .hrow-cnt { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; }
 .hrow-vr { font-weight: 650; color: var(--fg); flex: none; }
 .hrow-vr small { font-size: 10.5px; font-weight: 400; color: var(--muted); }
-.hrow-bar-col { display: flex; align-items: center; width: 56px; min-width: 0; }
+.hrow-bar-col { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 56px; min-width: 0; }
 .hrow-bar { width: 100%; flex: none; }
 .hrow-util { text-align: right; white-space: nowrap; font-size: 11.5px; }
 .hrow-sub { display: flex; align-items: center; gap: 4px 6px; min-width: 0; overflow: hidden; font-size: 11.5px; white-space: nowrap; }
@@ -449,6 +449,27 @@ details.card.fold.colab-drive-fold { margin-top: 0; width: 100%; align-self: str
 .hc-ext { font-size: 10.5px; }
 .hc-gr { flex: none; font-size: 11.5px; white-space: nowrap; }
 .hc-gr b { font-weight: 650; color: var(--fg); }
+/* 多卡主机轻量逐卡微状态条与混态/留卡标注（#889，保持紧凑高度、不恢复厚重竖柱阵） */
+.hc-gstrip { display: flex; align-items: stretch; gap: 2px; width: 100%; height: 4px; }
+.hc-gstrip.hrow-gstrip { height: 4px; }
+.hc-gdot { flex: 1 1 0; min-width: 3px; border-radius: 2px; background: color-mix(in srgb, var(--ok) 26%, var(--soft)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent); }
+.hc-gdot.st-run { background: var(--sc, var(--accent)); box-shadow: none; }
+.hc-gdot.st-other_proj { background: var(--faint); box-shadow: none; }
+.hc-gdot.st-hold { background: color-mix(in srgb, var(--warn) 38%, var(--card)); background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warn) 65%, transparent) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent); }
+.hc-gdot.st-ext { background: var(--muted); background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.35) 0 2px, transparent 2px 4px); box-shadow: none; }
+.hc-gdot.st-ka { background: color-mix(in srgb, var(--muted) 32%, var(--soft)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent); }
+.hc-mix { font-size: 10.5px; color: var(--muted); }
+/* 主机详情抽屉紧凑逐卡明细行（hostNowSec，#889） */
+.hc-card-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.hc-card-row { display: grid; grid-template-columns: 2.2em auto auto auto minmax(0, 1fr) auto; align-items: center; gap: 4px 7px; padding: 3px 6px; border-radius: 6px; background: var(--soft); font-size: 11.5px; min-width: 0; }
+.hc-ci { font-weight: 650; color: var(--muted); }
+.hc-cm, .hc-cu { color: var(--fg); white-space: nowrap; }
+.hc-cu { color: var(--muted); min-width: 2.8em; text-align: right; }
+.hc-cw { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 逐卡显存分布胶囊与最重卡高亮（#889） */
+.vram-dist { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; vertical-align: middle; }
+.vram-pill { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 5px; font-size: 11px; line-height: 17px; background: var(--soft); color: var(--fg); border: 1px solid var(--line); white-space: nowrap; }
+.vram-pill.hi { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--warn); font-weight: 650; }
 .hc-nogpu, .hc-off-msg { font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
 .hc-res { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; padding-top: 3px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); font-size: 11px; line-height: 1.3; color: var(--fg); }
 .hc-custom-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin-top: 2px; font-size: 11.5px; line-height: 1.35; overflow-wrap: anywhere; }
@@ -794,6 +815,9 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .prc[data-go]:active { transform: scale(.99); }
 .prc[data-go]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .prc.off { background: var(--soft); opacity: .78; }
+@media (min-width: 960px) {
+  .prc.prc-wide { grid-column: span 2; }
+}
 .prc-hd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
 .prc-nm { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .prc-sp { font-size: 11px; color: var(--muted); background: var(--soft); border-radius: 5px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
@@ -815,6 +839,13 @@ tr.sch-pp td { background: var(--soft); }          /* 调度卡按人分组时�
 .pslot.ext { --sc: var(--muted); border-color: color-mix(in srgb, var(--muted) 42%, var(--line));
              background-color: var(--soft); background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--muted) 14%, transparent) 0 4px, transparent 4px 8px); }
 .pslot.free { border: 1px dashed color-mix(in srgb, var(--ok) 48%, var(--line)); background: color-mix(in srgb, var(--ok) 6%, var(--card)); }
+.pslot.hold { border: 1px dashed color-mix(in srgb, var(--warn) 65%, var(--line)); background: color-mix(in srgb, var(--warn) 9%, var(--card)); }
+.pslot.hold .ps-nm { color: var(--warn); font-weight: 600; }
+.ps-eta { flex: none; font-size: 10px; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.ps-hsub { font-size: 10px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-mg { flex: none; font-size: 9.5px; font-weight: 650; line-height: 14px; padding: 0 4px; border-radius: 4px; color: var(--sc, var(--accent)); background: color-mix(in srgb, var(--sc, var(--accent)) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--sc, var(--accent)) 32%, transparent); white-space: nowrap; }
+.pslot[data-jgrp] { box-shadow: inset 0 2px 0 color-mix(in srgb, var(--sc, var(--accent)) 45%, transparent); }
+.pslot.grp-hi { border-color: var(--sc, var(--accent)); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--sc, var(--accent)) 55%, transparent); }
 .ps-top { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11.5px; line-height: 1.3; }
 .ps-id { flex: none; font-size: 10.5px; font-weight: 600; color: var(--muted); }
 .ps-nm { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1992,7 +2023,10 @@ body.more-open { overflow: hidden; }
   .waittbl.wqtbl.no-host tr:not(.m-hd):not(.m-empty) > td:nth-child(3) { grid-column: 1 / -1; order: 4; }
 
   .pracks { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .prc.prc-wide { grid-column: auto; }
   .pslots.c8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hc-card-row { grid-template-columns: 2em auto auto minmax(0, 1fr) auto; gap: 3px 6px; }
+  .hc-card-row .hc-cu { display: none; }
   .pool-leg-free { margin-left: 0; }
 
   .donetbl tr:not(.m-hd):not(.m-empty) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 8px; padding: 8px 2px; border-bottom: 1px solid var(--line); align-items: start; }

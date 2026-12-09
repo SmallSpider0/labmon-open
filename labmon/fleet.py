@@ -769,6 +769,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
             g["zero_cards"] = zero_cards
     # 多卡逐卡空闲、局部冲突与非本看板负载判定（仅当 >= 2 张卡且所有 GPU/进程均带 UUID 时启用，单卡及缺失 UUID 维持整机口径，#889）
     card_idle, card_yield, card_non_ours = None, None, None
+    card_ka_uuids: set[str] = set()
     if len(gs) > 1 and not missing_uuid and all(card.get("uuid") for card in gs):
         card_idle, card_yield, card_non_ours = [], [], []
         for card in gs:
@@ -777,11 +778,15 @@ def analyze(smp: dict, cfg: dict) -> dict:
             if not on_card:
                 card_idle.append(ci)
             else:
+                if all(w.get("kind") == "keepalive" for w in on_card):
+                    card_ka_uuids.add(uu)
                 has_non_ours = any(not w.get("ours") for w in on_card)
                 if has_non_ours:
                     card_non_ours.append(ci)
                 if any(w.get("ours") for w in on_card) and has_non_ours:
                     card_yield.append(ci)
+    elif len(gs) == 1 and gs[0].get("uuid") and work and all(w.get("kind") == "keepalive" for w in work):
+        card_ka_uuids.add(gs[0]["uuid"])
     manual_guard = None
     if not (g or {}).get("running") and zero_cards and work and all(w["kind"] == "keepalive" for w in work):
         p1 = smp.get("p1")
@@ -824,7 +829,8 @@ def analyze(smp: dict, cfg: dict) -> dict:
     return {"state": st, "work": work, "util": util, "util_real": ur, "vram": sum(g["used"] for g in smp["gpus"]), "vram_total": vt,
             "vram_real": vr, "vram_ka": sum(w["mb"] for w in work if w["kind"] == "keepalive"), "cpu": smp["cpu"], "cpu_real": cr,
             "cpu_quota": smp["cpu_quota"], "nproc": smp["nproc"], "mem": m, "mem_real": mr, "mem_anon": ma, "share": bool(share),
-            "gpus": [{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")} for g in smp["gpus"]],
+            "gpus": [{**{k: g[k] for k in ("i", "uuid", "name", "used", "total", "util")},
+                      **({"ka": True} if g.get("uuid") in card_ka_uuids else {})} for g in smp["gpus"]],
             "started": smp["started"], "root": smp["root"], "vscode": vscode, "terms": terms, "guard": g, "manual_guard": manual_guard, "ka_group": ka_group, "mem_ka": ka_mem if m else None,
             **({"card_idle": card_idle} if card_idle is not None else {}),
             **({"card_yield": card_yield} if card_yield else {}),
@@ -886,8 +892,15 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
             "vram_total": vt, "vram_real": vr, "vram_ka": sum(p.get("mb") or 0 for p in gp if is_ka(p)),
             "cpu": cr, "cpu_real": cr, "cpu_quota": info.get("cpu_quota"), "nproc": info.get("nproc"), "mem": m or None, "mem_real": mr, "mem_ka": None,
             "share": bool(cfg) and shareable(vr, vt, ur, cr, info.get("cpu_quota"), mu, m.get("limit"), cfg),
-            # 各卡带上 worker 的吃满程度（gpu_busy：只有保活时按 0 的近 10 分钟、1 小时平均，#51）：组内页卡片与抽屉上的利用率按它（页面 fUtil、fCardU）
-            "gpus": [{**{k: g.get(k) for k in ("i", "uuid", "name", "used", "total", "util")}, "busy": (st.get("gpu_busy") or {}).get(g.get("uuid"))} for g in gs],
+            # 各卡带上 worker 的吃满程度（gpu_busy：只有保活时按 0 的近 10 分钟、1 小时平均，#51）：组内页卡片与抽屉上的利用率按它（页面 fUtil、fCardU）；
+            # 同步标注逐卡仅保活标志 ka，使多卡混合保活（如 1 忙 3 保活）与探针样本保持同一口径（#889）
+            "gpus": [{**{k: g.get(k) for k in ("i", "uuid", "name", "used", "total", "util")},
+                      "busy": (st.get("gpu_busy") or {}).get(g.get("uuid")),
+                      **({"ka": True} if (
+                          ((st.get("gpu_busy") or {}).get(g.get("uuid")) or {}).get("ka") is not None
+                          or (g.get("uuid") and any(p.get("uuid") == g.get("uuid") and is_ka(p) for p in gp)
+                              and not any(p.get("uuid") == g.get("uuid") and not is_ka(p) for p in gp))
+                      ) else {})} for g in gs],
             "root": info.get("rootfs"), "started": info.get("started")}
 
 

@@ -53,8 +53,8 @@ const regId = (x, q) => `${x.host}\n${nrm(q.root)}\n${q.jobs}`;
 const regHost = id => { const h = D.hosts.find(e => e.id === id); return h ? hostShort(h) : (D.regs || []).find(x => x.host === id)?.label || id; };
 const regItem = (x, q) => ({host: x.host, root: q.root, jobs: q.jobs, project: q.project, stop: q.stop || null});
 const regMine = (hid, pid) => { const x = regOf(hid, pid); return x ? {x, qs: (x.queues || []).filter(q => q.project === pid)} : null; };
-// 一台主机此刻空着几张卡（没有任务占着的 GPU，含旧 gpu_queue.sh 的任务）：「换到」里给人挑主机用，不进准入
-const freeCards = h => { const gs = h?.status?.info?.gpus || [], busy = new Set(jobsOf(h).flatMap(j => j.gpus || [])); return gs.length ? `空 ${gs.filter(g => !busy.has(g.uuid)).length}/${gs.length} 张卡` : ""; };
+// 一台主机此刻空着几张卡（复用 common.js 唯一 hostGpuCards.summary.avail 口径，同步排除整机独占、留卡排空与暂停放行卡）：「换到」与可用算力里给人挑主机用
+const freeCards = h => { const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE}); return hc?.cards?.length ? `空 ${hc.summary.avail}/${hc.cards.length} 张卡` : ""; };
 // 能换去的主机：worker 目录相同（同一块共享盘，换过去时才删得掉原来那份）的别的在用主机；借来的只给别的项目用的置灰（worker 也会拒），drain、worker 没在跑的写在后面；
 // info 是给人挑的：空着几张卡、租期
 // 他人自动接入的组员服务器（#236）：前端双保险，不出现在 regTo / adoptCard / 可用算力勾选

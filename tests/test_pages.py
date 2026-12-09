@@ -663,6 +663,28 @@ class PreviewTest(unittest.TestCase):
                     self.assertTrue(Path(out, "p", i, "index.html").is_file(), f"p/{i}/index.html")
                 self.assertNotIn("假口令", json.dumps(me, ensure_ascii=False))
 
+    def test_build_multigpu_admin_and_user_privacy(self):
+        """#889 PR3：preview.py --kind multigpu 支持管理员与普通用户双视角静态导出，且普通用户脱敏严禁泄露他人留卡/排队明细。"""
+        for who in ("admin", "user"):
+            with self.subTest(who), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d + "/st"}):
+                out = Path(d, "site")
+                ids = preview.build(out, "multigpu", preview.accounts(who))
+                self.assertTrue(ids)
+                ov = json.loads(Path(out, "overview.json").read_text(encoding="utf-8"))
+                self.assertTrue(any(len((h.get("status") or {}).get("info", {}).get("gpus") or []) == 8 for h in ov.get("hosts") or []))
+                h4 = next(h for h in ov["hosts"] if h["id"] == "gpu4-a")
+                hs = ((h4.get("status") or {}).get("room") or {}).get("hold_summary") or []
+                self.assertTrue(hs, f"{who} 视角 4 卡机应包含 hold_summary")
+                if who == "user":
+                    raw = json.dumps(ov, ensure_ascii=False)
+                    self.assertNotIn("bob_mp4_excl", raw)
+                    self.assertNotIn("sec_repo", raw)
+                    self.assertNotIn("holds", (h4.get("status") or {}).get("room") or {})
+                    self.assertNotIn("gholds", (h4.get("status") or {}).get("room") or {})
+                    self.assertIn("为 4 卡独占任务排空留卡", hs[0]["label"])
+                for i in ids:
+                    self.assertTrue(Path(out, "p", i, "index.html").is_file())
+
     def test_main_removes_tmp_dir(self):
         """Ctrl-C 正常退出、端口被占给一句中文提示退出，临时目录都删掉；SIGTERM、SIGHUP 都接住；环境变量只在 main 里改。"""
         made = []

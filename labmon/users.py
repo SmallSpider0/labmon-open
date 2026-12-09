@@ -47,6 +47,7 @@ from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hos
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
 from .worker.pure import DOMAIN, WAIT_STATE_MAP, is_hold, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
 
@@ -1809,11 +1810,29 @@ def _clean_with(items: list | None, own_names: set[str]) -> list:
     return out
 
 
+def job_is_hold(j: dict) -> bool:
+    """按唯一占位口径读取在跑/外部任务是否占位（users / pool / collect 共用）：
+    显式 hold 键严格保留（如 hold=False），仅缺键时回退 worker.pure.is_hold。"""
+    return bool(j["hold"]) if "hold" in j else is_hold(j.get("name"))
+
+
+def norm_job_hold(j: dict) -> dict:
+    """为在跑/外部任务补齐规范化布尔 hold 字段（无变更时原样返回，绝不原地修改共享快照）。"""
+    if "hold" in j and isinstance(j["hold"], bool):
+        return j
+    return {**j, "hold": job_is_hold(j)}
+
+
 def _anon_job(j: dict) -> dict:
     """将非本人项目的 running/external 条目脱敏为匿名资源占位（#442）：
     保留卡位、资源用量、记账（含显存让出时刻 vrel）、起跑时刻与独占/占位标记，彻底剥离 project/name/root/queue/cmd/log/tail/link/pid 等明细。"""
     u = j.get("use") if isinstance(j.get("use"), dict) else {}
     clean_u = {k: u[k] for k in _ANON_USE_KEYS if k in u}
+    vb = u.get("vram_by")
+    if isinstance(vb, dict) and vb:
+        clean_vb = {str(k): v for k, v in vb.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        if clean_vb:
+            clean_u["vram_by"] = clean_vb
     gpus = list(j.get("gpus") or [])
     out = {
         "other": True,
@@ -1823,7 +1842,7 @@ def _anon_job(j: dict) -> dict:
         "gpus": gpus,
         "gpu_n": j.get("gpu_n") if j.get("gpu_n") is not None else len(gpus),
         "t0": j.get("t0"),
-        "hold": bool(j.get("hold") or is_hold(j.get("name"))),
+        "hold": job_is_hold(j),
         "excl": j.get("excl"),
         "use": clean_u,
         "acct": dict(j["acct"]) if isinstance(j.get("acct"), dict) else None,
@@ -1837,16 +1856,17 @@ def _anon_job(j: dict) -> dict:
 
 
 def _clean_own_job(j: dict, own_names: set[str]) -> dict:
-    """本人项目运行中任务保留全量字段，仅清洗 use.with_gpu / use.with_host 中的他人任务名。"""
-    u = j.get("use")
+    """本人项目运行中任务保留全量字段，补齐规范化布尔 hold 并清洗 use.with_gpu / use.with_host 中的他人任务名。"""
+    nj = norm_job_hold(j)
+    u = nj.get("use")
     if not isinstance(u, dict) or ("with_gpu" not in u and "with_host" not in u):
-        return j
+        return nj
     nu = dict(u)
     if "with_gpu" in u:
         nu["with_gpu"] = _clean_with(u.get("with_gpu"), own_names)
     if "with_host" in u:
         nu["with_host"] = _clean_with(u.get("with_host"), own_names)
-    return {**j, "use": nu}
+    return {**nj, "use": nu}
 
 
 def _clean_done_row(r: dict, own_names: set[str]) -> dict:
@@ -1925,13 +1945,22 @@ def _with_shared_pool(w: dict, sp_map: dict[str, str]) -> dict:
     return {**w, "shared": pid}
 
 
+_NOFIT_REASON_WHY = {
+    "no_host": "全池无匹配卡数主机",
+    "drain": "匹配规格的主机维护/排空中",
+    "offline": "匹配规格的主机当前离线",
+}
+
+
 def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None,
                   vis_pools: set[str] | frozenset[str] | None = None) -> dict:
-    """将非本人项目的等待/排队条目脱敏为匿名占位（唯一实现，与 _anon_job 同口径，#859）：
-    严格白名单仅保留排位/屏障、所需卡数、独占标记、安全通用短状态码与短文案、已等起始与预计开跑；
+    """将非本人项目的等待/排队条目脱敏为匿名占位（唯一实现，与 _anon_job 同口径，#859/#889）：
+    严格白名单仅保留排位/屏障、所需卡数、独占标记、安全通用短状态码、nofit_reason 枚举与短文案、已等起始与预计开跑；
     彻底剥离 project/name/root/queue/cmd/link/est/behind/after/miss/dep/cpu_wait/held/elsewhere/stuck 与原始 why。"""
     st_code = wait_state(w)
     st_meta = WAIT_STATE_MAP.get(st_code) or WAIT_STATE_MAP["other"]
+    nofit_reason = w.get("nofit_reason")
+    why_safe = _NOFIT_REASON_WHY[nofit_reason] if nofit_reason in _NOFIT_REASON_WHY else st_meta["why"]
     raw_pos = w.get("pos")
     pos_out = None
     if isinstance(raw_pos, dict) and raw_pos.get("n") is not None:
@@ -1950,11 +1979,13 @@ def _anon_waiting(w: dict, *, vis_hosts: set[str] | frozenset[str] | None = None
         "gpu_n": waiting_gpu_n(w),
         "excl": w.get("excl"),
         "state": st_code,
-        "why": st_meta["why"],
+        "why": why_safe,
         "since": w.get("since"),
         "start": w.get("start"),
         "pos": pos_out,
     }
+    if nofit_reason in _NOFIT_REASON_WHY:
+        out["nofit_reason"] = nofit_reason
     raw_sh = w.get("shared")
     if raw_sh:
         if isinstance(raw_sh, str):
@@ -2082,6 +2113,398 @@ def _lite_plan_todo(nst: dict) -> None:
                        for t in nst["todo"] if isinstance(t, dict)]
 
 
+def _hold_label(kind: str, gpu_n: int | None, excl: str | None, all_cards: bool, *,
+                proj: str | None = None, name: str | None = None, gang: str | None = None,
+                can_see: bool = False) -> str:
+    """生成留卡排空摘要标签（room_hold_summary 唯一文案口径，#889）：
+    can_see=True 时带项目/任务归属；can_see=False 时严格脱敏，绝不含任何项目名、任务名、路径、成组名或用户名。"""
+    if can_see and (proj or name):
+        who = f"{proj}/{name}" if (proj and name) else str(name or proj)
+        if kind == "gang":
+            return f"为成组任务 {who}（{gang}）排空留卡" if gang else f"为成组任务 {who} 排空留卡"
+        if all_cards or excl == "host":
+            spec = "独占整机"
+        elif gpu_n and excl == "gpu":
+            spec = f"{gpu_n} 卡独占"
+        elif gpu_n:
+            spec = f"{gpu_n} 卡"
+        elif excl == "gpu":
+            spec = "独占"
+        else:
+            spec = ""
+        return f"为 {who}（{spec}）排空留卡" if spec else f"为 {who} 排空留卡"
+    if kind == "gang":
+        if all_cards or excl == "host":
+            return "为独占整机成组任务排空留卡"
+        return f"为 {gpu_n} 卡成组任务排空留卡" if gpu_n else "为成组任务排空留卡"
+    if all_cards or excl == "host":
+        return "为独占整机任务排空留卡"
+    if gpu_n and excl == "gpu":
+        return f"为 {gpu_n} 卡独占任务排空留卡"
+    if gpu_n:
+        return f"为 {gpu_n} 卡任务排空留卡"
+    if excl == "gpu":
+        return "为独占任务排空留卡"
+    return "排空留卡中"
+
+
+_QSLUG_RE = re.compile(r"__[0-9a-f]{6}$")
+
+
+def _queue_path_str(d: dict) -> str | None:
+    """从 queues/shared_lists/todo/running/waiting 提取清单路径字符串：
+    todo/running/waiting 路径在 str 'queue'（todo['jobs'] 为待跑任务名列表），queues/shared_lists 在 str 'jobs'；绝不串化 list。"""
+    q = d.get("queue")
+    if isinstance(q, str) and q:
+        return q
+    j = d.get("jobs")
+    if isinstance(j, str) and j:
+        return j
+    return None
+
+
+def _index_hold_waits(st: dict) -> dict:
+    """索引主机 waiting / queues / shared_lists / todo / running 中用于反查 room.holds 归属的映射（room_hold_summary 与 _clean_room 共用）。"""
+    wait_by_key: dict[str, dict] = {}
+    wait_by_slug: dict[str, list[dict]] = {}
+    wait_excl_names: dict[str, list[tuple[dict, str | None]]] = {}
+    slot_excl_waits: list[dict] = []
+    queue_excl_waits: list[tuple[dict, str | None]] = []
+    slug_proj: dict[str, str] = {}
+    for src_key in ("queues", "shared_lists", "todo", "running"):
+        for q in st.get(src_key) or []:
+            if not isinstance(q, dict):
+                continue
+            q_root, q_jobs, q_proj = q.get("root"), _queue_path_str(q), q.get("project")
+            if isinstance(q_root, str) and q_root and q_jobs and isinstance(q_proj, str) and q_proj:
+                slug_proj.setdefault(qslug(q_root, q_jobs), q_proj)
+    for w in st.get("waiting") or []:
+        if not isinstance(w, dict):
+            continue
+        if w.get("key"):
+            wait_by_key[str(w["key"])] = w
+        if w.get("kind") == "slot" and w.get("id"):
+            wait_by_key[f"slot:{w['id']}"] = w
+        w_root, w_jobs = w.get("root"), _queue_path_str(w)
+        w_slug = qslug(w_root, w_jobs) if (isinstance(w_root, str) and w_root and w_jobs) else None
+        if w_slug:
+            if isinstance(w.get("project"), str) and w["project"]:
+                slug_proj.setdefault(w_slug, w["project"])
+            wait_by_slug.setdefault(w_slug, []).append(w)
+            if w.get("name"):
+                wait_by_key[f"{w_slug}|{w['name']}"] = w
+        if w.get("excl") in ("gpu", "host") or w.get("code") in ("xgpu_wait", "xhost_wait"):
+            if w.get("kind") == "slot":
+                slot_excl_waits.append(w)
+            else:
+                queue_excl_waits.append((w, w_slug))
+                if w.get("name"):
+                    wait_excl_names.setdefault(str(w["name"]), []).append((w, w_slug))
+    wait_excl_by_name = {nm: ws[0] for nm, ws in wait_excl_names.items() if len(ws) == 1}
+    return {
+        "by_key": wait_by_key,
+        "by_slug": wait_by_slug,
+        "by_name": wait_excl_by_name,
+        "slot_excl": slot_excl_waits,
+        "queue_excl": queue_excl_waits,
+        "slug_proj": slug_proj,
+    }
+
+
+def _match_hold_wait(key: str, idx: dict, hold_count: int, *, slot_hold_count: int = 0) -> tuple[dict | None, str | None]:
+    """按 room.holds 键反查匹配的 waiting 条目与归属项目（兼容真实 worker 无 key/id 的 slot:、par=1 串行与 par>1 并行队列留卡；
+    严格禁止跨类绑定与 slug/name/project/显式 slot id 冲突误绑，无法证实归属一律返回 (None, None) 走 fail-closed）。"""
+    by_key = idx["by_key"]
+    slug_proj = idx["slug_proj"]
+    if key in by_key:
+        w = by_key[key]
+        return w, (str(w["project"]) if w.get("project") else None)
+    if key.startswith("slot:"):
+        slot_waits = idx["slot_excl"]
+        if slot_hold_count == 1 and len(slot_waits) == 1:
+            w = slot_waits[0]
+            if w.get("key") and str(w["key"]) != key:
+                return None, None
+            if w.get("id") and f"slot:{w['id']}" != key:
+                return None, None
+            return w, (str(w["project"]) if w.get("project") else None)
+        return None, None
+    slug, tail = key.split("|", 1) if "|" in key else (key, None)
+    slug_p = slug_proj.get(slug)
+    is_real_slug = bool(_QSLUG_RE.search(slug))
+    if tail is None and slug in idx["by_slug"]:
+        ws = idx["by_slug"][slug]
+        ews = [w for w in ws if w.get("excl") in ("gpu", "host") or w.get("code") in ("xgpu_wait", "xhost_wait")]
+        pick = ews[0] if len(ews) == 1 else (ws[0] if len(ws) == 1 else None)
+        if pick is not None:
+            return pick, (str(pick["project"]) if pick.get("project") else slug_p)
+        if slug_p:
+            return None, slug_p
+    if tail is not None and tail in idx["by_name"]:
+        w, w_slug = idx["by_name"][tail]
+        wp = str(w["project"]) if w.get("project") else None
+        slug_ok = (w_slug == slug) if (w_slug is not None or is_real_slug) else True
+        proj_ok = (not slug_p or not wp or wp == slug_p)
+        if slug_ok and proj_ok:
+            return w, (wp or slug_p)
+    if slug_p:
+        return None, slug_p
+    queue_hold_count = hold_count - slot_hold_count
+    if queue_hold_count == 1 and len(idx["queue_excl"]) == 1:
+        w, w_slug = idx["queue_excl"][0]
+        if tail is not None and w.get("name") and str(w["name"]) != tail:
+            return None, None
+        if (w_slug is not None or is_real_slug) and w_slug != slug:
+            return None, None
+        return w, (str(w["project"]) if w.get("project") else None)
+    return None, None
+
+
+def _num_ts(v) -> int | float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return round(v)
+    return None
+
+
+def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = frozenset(), *,
+                      show_others: bool = False, exclude_projs: set[str] | None = None) -> list[dict]:
+    """从主机原始 worker status 提取留卡排空摘要（唯一实现，#889）：
+    统一消费 room.holds（独占/多卡排空留卡）、room.gholds（成组屏障留卡）、pool_holds 与 waiting；
+    - 管理员（show_others=True 且未命中 exclude_projs）或本人可见项目（project in own_set）：返回完整归属与预计腾空时刻；
+    - 普通用户看他人留卡、命中 exclude_projs 或带 exclude_projs 时无法证实归属（fail-closed）：返回严格脱敏条目（other=True，绝不含 project/name/gang/key/root/queue/job）。"""
+    if not isinstance(st, dict):
+        return []
+    room = st.get("room")
+    if not isinstance(room, dict):
+        return []
+    raw_holds = room.get("holds") if isinstance(room.get("holds"), dict) else {}
+    raw_gholds = room.get("gholds") if isinstance(room.get("gholds"), dict) else {}
+    raw_pre = room.get("hold_summary") if isinstance(room.get("hold_summary"), list) else []
+    if not raw_holds and not raw_gholds and not raw_pre:
+        return []
+
+    info_gpus = ((st.get("info") or {}).get("gpus") or []) if isinstance(st.get("info"), dict) else []
+    uuid_to_i = {
+        str(g["uuid"]): (g["i"] if g.get("i") is not None else pos)
+        for pos, g in enumerate(info_gpus) if isinstance(g, dict) and g.get("uuid")
+    }
+    all_indices = sorted(g["i"] if g.get("i") is not None else pos for pos, g in enumerate(info_gpus) if isinstance(g, dict))
+    pool_holds = {
+        (str(x[0]), str(x[1]))
+        for x in (st.get("pool_holds") or [])
+        if isinstance(x, (list, tuple)) and len(x) == 2 and x[0] and x[1]
+    }
+    wait_idx = _index_hold_waits(st)
+
+    out: list[dict] = []
+    if raw_holds or raw_gholds:
+        hold_count = len(raw_holds)
+        slot_hold_count = sum(1 for k in raw_holds if str(k).startswith("slot:"))
+        for k, v in raw_holds.items():
+            if not isinstance(v, dict):
+                continue
+            cards = [str(c) for c in (v.get("cards") or []) if c]
+            w, matched_proj = _match_hold_wait(str(k), wait_idx, hold_count, slot_hold_count=slot_hold_count)
+            proj = matched_proj or (str(v["project"]) if v.get("project") else None)
+            name = str(w["name"]) if (w and w.get("name")) else (str(v["name"]) if v.get("name") else None)
+            excl = "host" if "*" in cards else (
+                str(w["excl"]) if (w and w.get("excl") in ("gpu", "host")) else (
+                    str(v["excl"]) if v.get("excl") in ("gpu", "host") else "gpu"
+                )
+            )
+            all_cards = ("*" in cards) or (excl == "host")
+            if not cards and not all_cards:
+                continue
+            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
+            gpu_n = waiting_gpu_n(w) if w else None
+            if gpu_n is None and isinstance(v.get("gpu_n"), int) and not isinstance(v.get("gpu_n"), bool) and v["gpu_n"] > 0:
+                gpu_n = v["gpu_n"]
+            if gpu_n is None and all_cards and all_indices:
+                gpu_n = len(all_indices)
+            w_q = _queue_path_str(w) if w else None
+            pk = path_key(list_path(w["root"], w_q)) if (w and isinstance(w.get("root"), str) and w["root"] and w_q) else ""
+            is_pool = bool((w and w.get("shared")) or (pk and name and (pk, name) in pool_holds))
+            if proj:
+                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
+            else:
+                can_see = bool(show_others) and not bool(exclude_projs)
+            item: dict = {
+                "kind": "excl",
+                "cards": ["*"] if all_cards else cards,
+                "card_indices": card_indices,
+                "all_cards": all_cards,
+                "until": _num_ts(v.get("until")),
+                "gpu_n": gpu_n,
+                "excl": excl,
+                "pool": is_pool,
+                "other": not can_see,
+                "label": _hold_label("excl", gpu_n, excl, all_cards, proj=proj, name=name, can_see=can_see),
+            }
+            if can_see:
+                if proj:
+                    item["project"] = proj
+                if name:
+                    item["name"] = name
+            out.append(item)
+
+        for k, h in raw_gholds.items():
+            if not isinstance(h, dict):
+                continue
+            job = h.get("job") if isinstance(h.get("job"), dict) else {}
+            if job.get("hold") is True:
+                continue
+            cards = [str(c) for c in (job.get("gpus") or []) if c]
+            for c in h.get("cards") or ():
+                if isinstance(c, dict) and c.get("uuid"):
+                    u = str(c["uuid"])
+                    if u not in cards:
+                        cards.append(u)
+                elif isinstance(c, str) and c and c not in cards:
+                    cards.append(c)
+            excl = "host" if ("*" in cards or job.get("excl") == "host" or h.get("excl") == "host") else (
+                str(job["excl"]) if job.get("excl") in ("gpu", "host") else (
+                    str(h["excl"]) if h.get("excl") in ("gpu", "host") else None
+                )
+            )
+            all_cards = ("*" in cards) or (excl == "host")
+            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
+            gang_pair = h.get("gang") if isinstance(h.get("gang"), (list, tuple)) else ()
+            proj = str(gang_pair[0]) if (len(gang_pair) >= 1 and gang_pair[0]) else (str(job["project"]) if job.get("project") else None)
+            gang_name = str(gang_pair[1]) if (len(gang_pair) >= 2 and gang_pair[1]) else None
+            name = str(h["name"]) if h.get("name") else (str(job["name"]) if job.get("name") else None)
+            raw_g_n = job.get("ngpu") if job.get("ngpu") is not None else job.get("gpu_n")
+            non_star = [c for c in cards if c != "*"]
+            gpu_n = (
+                raw_g_n if isinstance(raw_g_n, int) and not isinstance(raw_g_n, bool) and raw_g_n > 0
+                else (len(non_star) if non_star else (len(all_indices) if all_cards and all_indices else None))
+            )
+            if proj:
+                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
+            else:
+                can_see = bool(show_others) and not bool(exclude_projs)
+            item = {
+                "kind": "gang",
+                "cards": ["*"] if all_cards else cards,
+                "card_indices": card_indices,
+                "all_cards": all_cards,
+                "until": _num_ts(h.get("until")),
+                "gpu_n": gpu_n,
+                "excl": excl,
+                "pool": False,
+                "other": not can_see,
+                "label": _hold_label("gang", gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
+            }
+            if can_see:
+                if proj:
+                    item["project"] = proj
+                if name:
+                    item["name"] = name
+                if gang_name:
+                    item["gang"] = gang_name
+            out.append(item)
+    else:
+        for pre in raw_pre:
+            if not isinstance(pre, dict):
+                continue
+            cards = [str(c) for c in (pre.get("cards") or []) if c]
+            excl = pre.get("excl") if pre.get("excl") in ("gpu", "host") else ("host" if (bool(pre.get("all_cards")) or "*" in cards) else None)
+            all_cards = bool(pre.get("all_cards")) or ("*" in cards) or (excl == "host")
+            card_indices = (
+                list(all_indices) if all_cards
+                else ([int(i) for i in pre["card_indices"] if isinstance(i, int) and not isinstance(i, bool)]
+                      if isinstance(pre.get("card_indices"), list)
+                      else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
+            )
+            kind = "gang" if pre.get("kind") == "gang" else "excl"
+            gpu_n = pre.get("gpu_n") if isinstance(pre.get("gpu_n"), int) and not isinstance(pre.get("gpu_n"), bool) and pre["gpu_n"] > 0 else None
+            proj = str(pre["project"]) if pre.get("project") else None
+            name = str(pre["name"]) if pre.get("name") else None
+            gang_name = str(pre["gang"]) if pre.get("gang") else None
+            if pre.get("other"):
+                can_see = False
+            elif proj:
+                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
+            else:
+                can_see = bool(show_others) and not bool(exclude_projs)
+            item = {
+                "kind": kind,
+                "cards": ["*"] if all_cards else cards,
+                "card_indices": card_indices,
+                "all_cards": all_cards,
+                "until": _num_ts(pre.get("until")),
+                "gpu_n": gpu_n,
+                "excl": excl,
+                "pool": bool(pre.get("pool")),
+                "other": not can_see,
+                "label": _hold_label(kind, gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
+            }
+            if can_see:
+                if proj:
+                    item["project"] = proj
+                if name:
+                    item["name"] = name
+                if gang_name:
+                    item["gang"] = gang_name
+            out.append(item)
+
+    out.sort(key=lambda x: (0 if x["kind"] == "excl" else 1, 0 if x["all_cards"] else 1, x["card_indices"], x["until"] or 0))
+    return out
+
+
+def _clean_room(st: dict, own_set: set[str], *, show_others: bool,
+                exclude_projs: set[str] | None = None) -> dict | None:
+    """裁剪并拷贝主机 status.room（唯一实现，#889）：
+    - 始终剥离内部防抖字段 ram_oom_until / ram_shrink_hi；
+    - 写入统一脱敏后的 hold_summary（仅非空时）；
+    - 非管理员视图（show_others=False）彻底剥离原始 room.holds 与 room.gholds，防路径/成组名/任务名泄漏；
+    - 管理员视图带 exclude_projs 时同步剔除属于隐藏私有项目或无法证实归属（fail-closed）的原始 holds/gholds 项。"""
+    room = st.get("room")
+    if not isinstance(room, dict):
+        return None
+    nroom = {k: v for k, v in room.items() if k not in ("ram_oom_until", "ram_shrink_hi", "hold_summary")}
+    summary = room_hold_summary(st, own_set, show_others=show_others, exclude_projs=exclude_projs)
+    if not show_others:
+        nroom.pop("holds", None)
+        nroom.pop("gholds", None)
+    else:
+        if isinstance(room.get("holds"), dict):
+            if exclude_projs:
+                kept_h = {}
+                wait_idx = _index_hold_waits(st)
+                slot_hold_count = sum(1 for k in room["holds"] if str(k).startswith("slot:"))
+                for k, v in room["holds"].items():
+                    _, matched_proj = _match_hold_wait(str(k), wait_idx, len(room["holds"]), slot_hold_count=slot_hold_count)
+                    proj = matched_proj or (v.get("project") if isinstance(v, dict) else None)
+                    if not proj or str(proj) in exclude_projs:
+                        continue
+                    kept_h[k] = dict(v) if isinstance(v, dict) else v
+                if kept_h:
+                    nroom["holds"] = kept_h
+                else:
+                    nroom.pop("holds", None)
+            else:
+                nroom["holds"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in room["holds"].items()}
+        if isinstance(room.get("gholds"), dict):
+            kept_g = {}
+            for k, h in room["gholds"].items():
+                if exclude_projs:
+                    if not isinstance(h, dict):
+                        continue
+                    gp = h.get("gang") if isinstance(h.get("gang"), (list, tuple)) else ()
+                    jb = h.get("job") if isinstance(h.get("job"), dict) else {}
+                    proj = (gp[0] if (len(gp) >= 1 and gp[0]) else None) or jb.get("project")
+                    if not proj or str(proj) in exclude_projs:
+                        continue
+                kept_g[k] = dict(h) if isinstance(h, dict) else h
+            if kept_g:
+                nroom["gholds"] = kept_g
+            else:
+                nroom.pop("gholds", None)
+    if summary:
+        nroom["hold_summary"] = summary
+    return nroom
+
+
 def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
@@ -2126,9 +2549,9 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst.pop("other_load", None)
         all_run_names = {j["name"] for j in raw_run + raw_ext if j.get("name")}
         if isinstance(st.get("running"), list):
-            nst["running"] = list(raw_run)
+            nst["running"] = [norm_job_hold(j) for j in raw_run]
         if isinstance(st.get("external"), list):
-            nst["external"] = list(raw_ext)
+            nst["external"] = [norm_job_hold(j) for j in raw_ext]
         if isinstance(st.get("waiting"), list):
             sp_map = _shared_pool_map(st)
             nst["waiting"] = [_enrich_waiting_row(_with_shared_pool(w, sp_map)) for w in st["waiting"] if isinstance(w, dict)]
@@ -2148,10 +2571,10 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
             nst["plan"] = dict(st["plan"])
         if isinstance(st.get("voided"), list):
             nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
+        if isinstance(st.get("room"), dict):
+            nst["room"] = _clean_room(st, own_set, show_others=True, exclude_projs=exclude_projs)
         for k in VIEW_INTERNAL:
             nst.pop(k, None)
-        if isinstance(st.get("room"), dict) and ("ram_oom_until" in st["room"] or "ram_shrink_hi" in st["room"]):
-            nst["room"] = {k: v for k, v in st["room"].items() if k not in ("ram_oom_until", "ram_shrink_hi")}
         if isinstance(st.get("disk"), dict):
             nst["disk"] = {**st["disk"], "now": None}
         if exclude_projs and isinstance(st.get("share"), dict):
@@ -2251,11 +2674,11 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
         nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
     if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
         nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
+    if isinstance(st.get("room"), dict):
+        nst["room"] = _clean_room(st, own_set, show_others=False)
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
     for k in VIEW_INTERNAL:
         nst.pop(k, None)
-    if isinstance(st.get("room"), dict) and ("ram_oom_until" in st["room"] or "ram_shrink_hi" in st["room"]):
-        nst["room"] = {k: v for k, v in st["room"].items() if k not in ("ram_oom_until", "ram_shrink_hi")}
     if isinstance(st.get("throttle"), dict):
         th = dict(st["throttle"])
         if isinstance(th.get("over"), list):

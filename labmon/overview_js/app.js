@@ -773,6 +773,29 @@ window.addEventListener("resize", () => {
 });     // 时间线随窗口宽度每帧跟着画（#650）；跨过窄屏断点时项目页 iframe 定不定高与总览端形态默认折叠跟着变（#660、#789）
 document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
 document.addEventListener("toggle", e => { if (e.target?.matches?.("details.help-deep")) helpDeepOnToggle(e.target); }, true);
+// 算力池多卡任务同组卡槽悬停联动高亮（#889，仅精确指针桌面端启用）
+let HI_GRP = "";
+function setSlotGroupHi(grp) {
+  if (grp === HI_GRP) return;
+  if (HI_GRP) document.querySelectorAll(`.pslot.grp-hi`).forEach(el => el.classList.remove("grp-hi"));
+  HI_GRP = grp || "";
+  if (HI_GRP) {
+    const escGrp = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(HI_GRP) : HI_GRP.replace(/["\\]/g, "\\$&");
+    document.querySelectorAll(`.pslot[data-jgrp="${escGrp}"]`).forEach(el => el.classList.add("grp-hi"));
+  }
+}
+if (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches) {
+  document.addEventListener("pointerover", e => {
+    if (e.pointerType === "touch") return;
+    const slot = e.target?.closest?.(".pslot[data-jgrp]");
+    setSlotGroupHi(slot ? slot.dataset.jgrp : "");
+  });
+  document.addEventListener("pointerout", e => {
+    if (e.pointerType === "touch" || !HI_GRP) return;
+    const to = e.relatedTarget?.closest?.(".pslot[data-jgrp]");
+    if (!to || to.dataset.jgrp !== HI_GRP) setSlotGroupHi("");
+  });
+}
 let vvF = 0; const vvFit = () => { if (!vvF) vvF = requestAnimationFrame(() => { vvF = 0; fitPops(); }); };    // 软键盘弹出、收起：贴底的弹窗跟着让（scroll 很密，一帧量一次）
 window.visualViewport?.addEventListener("resize", vvFit);
 window.visualViewport?.addEventListener("scroll", vvFit);

@@ -1129,4 +1129,72 @@ module.exports = function register(ctx) {
     page(C0, "#/hosts/colab");
     has(el(C0, "view").innerHTML, 'class="hosts-empty"', "0 台在线 Colab 实例应使用统一空态组件");
   });
+
+  t("overview", "#889 PR3 多卡主机页 gpuSegs 防均分预留、resCard 留卡/保活徽标与 hostDrawer 逐卡紧凑明细（含普通用户脱敏）", () => {
+    const {OVMG, OVMGU, accCtx, ADMIN_ME, OWNER_ME} = ctx;
+    const A = accCtx(OVMG, ADMIN_ME, "#/host/gpu4-a");
+    const hp = page(A, "#/host/gpu4-a");
+    clean(hp, "#889 4 卡异构主机页");
+    has(hp, "排空留卡", "GPU 3 留卡排空应在资源卡展示排空留卡徽标");
+    has(hp, "保活", "GPU 2 空闲保活应在资源卡展示保活徽标");
+    // 回归：gpuSegs 多卡预留计算不得按卡数盲目均分总 acct.vram
+    const segRes = run(A, `(() => {
+      const h = {
+        id: "t-mg",
+        status: {
+          info: {gpus: [
+            {i: 0, uuid: "G0", used: 22528, total: 40960, util: 90},
+            {i: 1, uuid: "G1", used: 14336, total: 40960, util: 60},
+            {i: 2, uuid: "G2", used: 12288, total: 40960, util: 50},
+          ]},
+          running: [{
+            project: "proj-a", name: "mp3_asym", gpus: ["G0", "G1", "G2"],
+            est: {vram: 16},
+            acct: {vram: 61440},
+            use: {vram: 49152, vram_by: {"G0": 22528, "G1": 14336, "G2": 12288}},
+          }],
+          external: [], gpu_procs: [], room: {gpus: {}},
+        },
+      };
+      return [0, 1, 2].map(idx => {
+        const g = h.status.info.gpus[idx];
+        const r = gpuSegs(h, g);
+        return {idx, mark: r.mark};
+      });
+    })()`);
+    ok(!segRes[0].mark, "GPU 0 实测 22G ≥ 单卡估计 16G，不应按 acct/3=20G 误画预留竖标：" + JSON.stringify(segRes[0]));
+    ok(segRes[1].mark && segRes[1].mark.includes("16.0 / 40.0 GiB") && segRes[1].mark.includes("含预留 2.0 GiB"), "GPU 1 实测 14G < 单卡估计 16G，应按每卡 16.0 GiB 标预留：" + JSON.stringify(segRes[1]));
+    ok(segRes[2].mark && segRes[2].mark.includes("16.0 / 40.0 GiB") && segRes[2].mark.includes("含预留 4.0 GiB"), "GPU 2 实测 12G < 单卡估计 16G，应按每卡 16.0 GiB 标预留：" + JSON.stringify(segRes[2]));
+    // hostDrawer 逐卡紧凑明细行 + 异构卡型汇总
+    const dAdmin = drw(A, "#/host-drw/gpu4-a");
+    clean(dAdmin, "#889 管理员 4 卡异构主机抽屉");
+    has(dAdmin, "2×A100 + 2×L40", "主机抽屉应展示异构卡型 2×A100 + 2×L40");
+    has(dAdmin, 'class="hc-card-list"', "多卡主机抽屉应渲染逐卡紧凑明细列表 .hc-card-list");
+    has(dAdmin, 'class="hc-card-row"', "多卡主机抽屉应渲染逐卡明细行 .hc-card-row");
+    has(dAdmin, "排空留卡", "主机抽屉 GPU 3 应标排空留卡");
+    has(dAdmin, "保活", "主机抽屉 GPU 2 应标保活");
+    // 普通用户打开同一 4 卡机抽屉：保留脱敏排空留卡，绝不泄名
+    const U = accCtx(OVMGU, {...OWNER_ME, hosts: ["gpu4-a", "gpu1-b", "gpu1-c", "gpu8-d"], pools: ["pool:mix", "pool:maint"], pool_member: true}, "#/hosts");
+    const dUser = drw(U, "#/host-drw/gpu4-a");
+    clean(dUser, "#889 普通用户 4 卡异构主机抽屉");
+    has(dUser, "2×A100 + 2×L40", "普通用户主机抽屉保留异构卡型");
+    has(dUser, "排空留卡", "普通用户主机抽屉应展示脱敏排空留卡态");
+    has(tips(dUser), "为 4 卡独占任务排空留卡", "普通用户悬停应显示脱敏留卡原因");
+    ok(!dUser.includes("bob_mp4_excl") && !dUser.includes("sec_repo") && !dUser.includes("proj-b"),
+      "普通用户主机抽屉严禁泄露他人项目名、任务名或路径");
+    // 熔断清盘回归：主机抽屉 hostNowSec 对 excl="host" 与 room.unacct 均排除空闲可调度态
+    const xhDrw = run(A, `(() => {
+      const h = {
+        id: "h-xh-drw", label: "4卡机", worker_up: true,
+        status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XD-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+          running: [{project: "proj-a", name: "xhost_one", gpus: ["XD-0"], excl: "host", hold: false}],
+          external: [], gpu_procs: [], room: {owner: [], unacct: []},
+        },
+      };
+      return hostNowSec(h);
+    })()`);
+    has(xhDrw, "整机独占", "主机抽屉未绑卡行应标整机独占");
+    ok(!xhDrw.includes("空闲可调度"), "整机独占期间主机抽屉绝不可出现空闲可调度");
+  });
 };

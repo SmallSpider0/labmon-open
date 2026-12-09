@@ -172,7 +172,7 @@ const projName = (id, {always = false, plain = false} = {}) => {
   return plain ? t + " " : `<span class="nw"><span class="dot" style="background:${color(id)}"></span> <span ${tip(id)}>${esc(t)}</span></span> `;
 };
 let AL_EXP = false;                // 总览告警超 5 条时默认折叠，点击展开/收起
-// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789、#833）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、外部占卡判定与逐卡悬停文案
+// 统一主机 GPU 核心展示唯一实现（#415、#690 U3a、#789、#833、#889）：卡片模式（默认）与总览紧凑行（compact=true）共用同一显存汇总、利用率、MPS 分支、多卡逐卡微状态条、混合保活/排空留卡态与逐卡悬停文案
 function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} = {}) {
   if (!gs.length) {
     if (compact) {
@@ -182,35 +182,57 @@ function hostGpuBlock(h, gs, {compact = false, isEph = false, extraOut = null} =
     return `<div class="hc-nogpu sm mut">无 GPU（仅 CPU）</div>`;
   }
   const allMps = gs.every(g => g.backend === "mps");
-  const cardTips = gs.map(g => {
+  const hc = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
+  const cards = hc?.cards || [], sum = hc?.summary || {total: gs.length, busy: 0, avail: 0, ka: 0, hold: 0, mixedKa: false, hasHold: false, holds: []};
+  const cardTips = gs.map((g, pos) => {
+    const c = cards[pos];
     const isMps = g.backend === "mps", U = utilText(gpuBusy(h, g.i), g.util), up = unacctPaused(h, g), umb = g.unacct_mb || 0;
+    const stTag = c && gs.length > 1
+      ? (c.hostExclLocked ? (c.state === "other_proj" ? "[他人整机独占]" : "[整机独占]") : c.state === "run" ? `[在跑:${c.label}]` : c.state === "other_proj" ? "[他人占用]" : c.state === "hold" ? `[排空留卡:${c.holdText}]` : c.state === "ext" ? `[${c.label}]` : c.state === "ka" ? "[保活]" : "[空闲]")
+      : (c?.hostExclLocked ? "[整机独占]" : c?.state === "hold" ? `[排空留卡:${c.holdText}]` : c?.ownerPaused ? "[暂停放行]" : "");
     const utip = isMps ? `（${g.name || "Apple Silicon MPS"} 统一内存，默认单卡互斥）`
       : up ? `；外部占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}`
       : umb >= 512 ? `；外部未归因显存约 ${mb2g(umb)} GiB` : "";
-    return `GPU ${g.i}${g.name ? " " + g.name : ""}：显存 ${mb2g(g.used)}/${mb2g(g.total)} GiB（${pct(g.used, g.total)}%），${isMps ? "MPS 逻辑卡" : U.tip}${utip}`;
+    return `GPU ${g.i}${g.name ? " " + g.name : ""}${stTag ? " " + stTag : ""}：显存 ${mb2g(g.used)}/${mb2g(g.total)} GiB（${pct(g.used, g.total)}%），${isMps ? "MPS 逻辑卡" : U.tip}${utip}`;
   });
   const vUsed = gs.reduce((a, g) => a + (g.used || 0), 0), vTot = gs.reduce((a, g) => a + (g.total || 0), 0);
   const vPct = vTot ? 100 * vUsed / vTot : 0;
   const anyUp = gs.some(g => unacctPaused(h, g)), sumUmb = gs.reduce((a, g) => a + (g.unacct_mb || 0), 0);
   const hU = allMps ? null : utilText(utilAvg(gs.map(g => gpuBusy(h, g.i)), gs.map(g => g.util)));
-  const gpuTip = [allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
+  const modelSum = gpuModelSummary(gs);
+  const stateHead = [];
+  if (gs.length > 1 && !allMps) stateHead.push(`${modelSum ? modelSum + " · " : ""}${gs.length} 卡（空 ${sum.avail}${sum.busy ? `，忙 ${sum.busy}` : ""}${sum.ka ? `，保活 ${sum.ka}` : ""}${sum.hold ? `，排空留卡 ${sum.hold}` : ""}${sum.hostExcl ? "，整机独占" : ""}）`);
+  if (sum.holds?.length) stateHead.push(...sum.holds.map(hd => `排空留卡：${holdSummaryText(hd)}`));
+  const gpuTip = [...stateHead, allMps ? `MPS 统一内存（${gs.length} 卡）` : hU.tip, ...cardTips].join("\n");
   const vbar = segBar([{w: vPct, bg: anyUp ? "var(--warn)" : vPct >= 90 ? "var(--bad)" : "var(--ok)"}], {cls: compact ? "bar xs hrow-bar" : "bar xs"});
+  const gstrip = (!allMps && cards.length > 1)
+    ? `<span class="hc-gstrip${compact ? " hrow-gstrip" : ""}" aria-hidden="true">${cards.map(c => `<i class="hc-gdot st-${c.state}"${c.state === "run" ? ` style="--sc:${c.bg}"` : ""}></i>`).join("")}</span>`
+    : "";
   const extTag = anyUp ? `<span class="badge b-warn">外部占卡</span>` : sumUmb >= 512 ? `<span class="hc-ext mut nw">外${mb2g(sumUmb)}G</span>` : "";
+  const holdTag = sum.hold > 0 ? `<span class="badge b-warn tag-sm">留卡${sum.hold > 1 ? " " + sum.hold : ""}</span>` : "";
+  const mixParts = [sum.busy ? `${sum.busy}忙` : "", `${sum.ka}保活`].filter(Boolean);
+  const mixTag = sum.mixedKa ? `<span class="hc-mix sm mut nw">${mixParts.join(" ")}</span>` : "";
   const vrHtml = vTot ? `${mb2g(vUsed)}<small>/${mb2g(vTot)}G</small>` : "—";
+  const multiCnt = !isEph && !allMps && gs.length > 1 ? `${gs.length}卡 · 空${sum.avail}` : `${gs.length}卡`;
   if (compact) {
-    const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : `${gs.length}卡`;
+    const cntTxt = isEph && (h.spec || h.accel) ? esc(ephemeralSpec(h)) : allMps ? `MPS ${gs.length}卡` : multiCnt;
     const utilHtml = allMps ? `<span class="mut">统一内存</span>` : `<span class="num">${hU.big}</span>`;
-    if (extraOut && extTag) extraOut.push(extTag);
-    const inlineExt = !extraOut && extTag ? `<span class="hrow-ext">${extTag}</span>` : "";
-    return `<div class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-vram"><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span></span><span class="hrow-bar-col">${vbar}</span><span class="hrow-util">${utilHtml}</span>${inlineExt}</div>`;
+    if (extraOut) {
+      if (extTag) extraOut.push(extTag);
+      if (holdTag) extraOut.push(holdTag);
+      if (mixTag) extraOut.push(mixTag);
+    }
+    const inlineTags = !extraOut ? [extTag, holdTag, mixTag].filter(Boolean).join("") : "";
+    const inlineExt = inlineTags ? `<span class="hrow-ext">${inlineTags}</span>` : "";
+    return `<div class="hrow-gpu" ${tip(gpuTip)}><span class="hrow-vram"><span class="hrow-cnt">${cntTxt}</span><span class="num hrow-vr">${vrHtml}</span></span><span class="hrow-bar-col">${gstrip}${vbar}</span><span class="hrow-util">${utilHtml}</span>${inlineExt}</div>`;
   }
   const left = allMps
     ? `<span class="hc-gl"><b>MPS</b><span class="mut">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span></span>`
-    : `<span class="hc-gl"><span class="hc-cnt">${gs.length}卡</span><span class="hc-vr num">${vrHtml}</span>${extTag}</span>`;
+    : `<span class="hc-gl"><span class="hc-cnt">${multiCnt}</span><span class="hc-vr num">${vrHtml}</span>${extTag}${holdTag}${mixTag}</span>`;
   const right = allMps
     ? `<span class="hc-gr mut">统一内存</span>`
     : `<span class="hc-gr num"><span class="mut">利用</span> <b>${hU.big}</b></span>`;
-  return `<div class="hc-gpu" ${tip(gpuTip)}><div class="hc-gt">${left}${right}</div>${vbar}</div>`;
+  return `<div class="hc-gpu" ${tip(gpuTip)}><div class="hc-gt">${left}${right}</div>${gstrip}${vbar}</div>`;
 }
 // 主机卡与总览紧凑行共用的状态备注、运行/等待汇总、租期尾签与离线提示（唯一生成，避免双份漂移）
 function hostRowCommon(h, now, st, isEph, noteCls) {
@@ -270,7 +292,7 @@ function hostCard(h, opts = {}) {
       if (wda?.kind === "gate") notes.push(it("db", `<b style="color:var(--bad)">磁盘闸门已触发</b> <span class="mut">${esc(wda.dg.why || "已暂停放新任务")}</span>`));
       if (h.pool_id) notes.push(it("zap", `共有算力池 <a href="#/pool">${esc(h.pool_label || h.pool_id)}</a> <span class="mut">${h.pool_exclusive ? "独占 · 请经池入口提交" : "开放 · 允许直投单台"}</span>`,
         h.pool_exclusive ? "这台主机归属独占共有算力池，请经算力池统一提交任务" : "这台主机归属开放共有算力池，既可经算力池提交也可直投单台"));
-      if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
+      if (h.borrow) notes.push(it("users", `${esc(borrowText(h.borrow, now, (h.status?.info?.gpus || []).length || 1))}${!h.borrow.swap && LIVE && srvById(h.id) ? ` <a href="${DH.srv(h.id)}">借用详情</a>` : ""}`
         + (BMSG?.id === h.id ? `<span class="mut">（${esc(BMSG.msg)}）</span>` : ""),
         h.borrow.swap ? "如需修改借用约定，请联系管理员调整" : ""));
       const arBlk = autoRenewBlockText(srvById(h.id) || h);
@@ -556,8 +578,13 @@ function homePoolStrip() {
       ? `<span class="badge b-mute tag-sm" ${tip("独占模式：禁止向池内单台主机直投，请经算力池统一提交")}>独占</span>`
       : `<span class="badge b-ok tag-sm" ${tip("开放模式：既可经算力池提交也可直投单台")}>开放</span>`;
     const bar = gpus > 0 ? segBar([{w: usedPct, bg: usedPct >= 90 ? "var(--bad)" : "var(--accent)"}], {cls: "bar xs hp-bar"}) : "";
-    const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
-    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${bar}<span class="sm mut nw">在线 ${p.online}/${p.total} · ${q.backlog ? `积压 <b>${q.backlog}</b> 行` : "无积压"}</span></a>`;
+    const specs = Array.isArray(p.gpu_specs) ? p.gpu_specs : [];
+    const specTxt = specs.length > 1 || (specs.length === 1 && specs[0].gpus > 1)
+      ? specs.map(x => `${x.total}×${x.gpus}卡`).join(" + ") : "";
+    const maxFree = p.max_free_gpus != null ? p.max_free_gpus : null;
+    const maxFreeHtml = maxFree != null && (specs.some(x => x.gpus > 1) || maxFree > 1) ? `<span class="sm mut nw">单机最大空 <b>${maxFree}</b> 卡</span>` : "";
+    const tipTxt = `${p.label}（${p.host_id}）：在线 ${p.online}/${p.total} 台，空闲 ${free}/${gpus} 张 GPU${maxFree != null ? `（单机最大空 ${maxFree} 卡）` : ""}${specTxt ? `，规格 ${specTxt}` : ""}，运行 ${p.running} / 排队 ${p.queued}，共享清单 ${q.lists || 0} 条，积压 ${q.backlog || 0} 行`;
+    return `<a class="hp-item" href="#/pool" ${tip(tipTxt)}><b>${esc(p.label)}</b>${modeTag}<span class="num">空 <b>${free}</b>/${gpus} 卡</span>${maxFreeHtml}${bar}<span class="sm mut nw">在线 ${p.online}/${p.total}${specTxt ? ` · ${esc(specTxt)}` : ""} · ${q.backlog ? `积压 <b>${q.backlog}</b> 行` : "无积压"}</span></a>`;
   }).join("");
   return `<div class="hpool-strip"><span class="hp-lbl sm mut nw">算力池${helpTip("pool_mode")}</span><div class="hp-items">${items}</div><a class="sm nw hp-more" href="#/pool">算力池详情 →</a></div>`;
 }
@@ -1384,9 +1411,14 @@ function jobsTable(rows, showHost, fold = false) {
   rows = f.rows;
   return `<div class="scroll"><table class="jobtbl${showHost ? "" : " no-host"}"><tr class="m-hd"><th>项目</th><th>任务</th>${showHost ? "<th>主机</th>" : ""}<th>进度</th><th>预计结束</th><th class="r">已运行</th><th>GPU</th>
     <th class="r">显存 GiB</th><th class="r">内存 GiB</th><th class="r">核</th></tr>` + rows.map(j => {
-    const h = j.h, idx = Object.fromEntries((h?.status?.info?.gpus || []).map(g => [g.uuid, g.i]));
+    const h = j.h, hGpus = h?.status?.info?.gpus || [];
     const u = j.use || {}, t0 = j.t0, wg = u.with_gpu || [], anon = isOtherJob(j);
     const key = anon ? "" : jobKey(j), open = !anon && OPEN.has(key);
+    const gpuMulti = (jobGpuCount(j) || 0) > 1;
+    const gpuTxt = gpuIndexText(j, hGpus, {prefix: gpuMulti});
+    const vd = gpuMulti ? vramDistInfo(j, hGpus) : null;
+    const vramTipAttr = vd && (vd.cards.length > 1 || vd.cardPeakMb != null) ? tip(vd.tip) : "";
+    const vramUnbal = vd?.unbalanced ? ` <span class="badge b-warn tag-sm">不均</span>` : "";
     const ex = j.excl ? (wg.length ? `<span class="badge b-bad" ${tip("独占任务运行期间同卡出现过：" + wg.join("、"))}>独占被打扰</span>`
                                    : `<span class="badge b-ok">独占${j.excl === "host" ? "整机" : "卡"}</span>`) : "";
     const old = anon ? ""
@@ -1401,8 +1433,8 @@ function jobsTable(rows, showHost, fold = false) {
     const trAttr = anon ? "" : ` class="link job ${open ? "open" : ""}" tabindex="0" aria-expanded="${open}" data-job="${esc(key)}" data-mk="j:${esc(key)}"`;     // data-mk：局部更新按它对齐行（morphHtml）
     let tr = `<tr${trAttr}><td>${projCell(j)}</td><td>${nameHtml} ${old}${ex}</td>
       ${showHost ? `<td class="nw"><a href="${esc(DH.host(h.id))}" data-drw="${esc(DH.host(h.id))}">${esc(hostShort(h))}</a></td>` : ""}
-      <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm">${(j.gpus || []).map(x => idx[x] ?? "?").join(",") || "—"}</td>
-      <td class="r">${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span></td>
+      <td>${prog}</td><td class="sm">${eta}</td><td class="r">${t0 ? dur(D.generated - t0) : "—"}</td><td class="sm nw">${esc(gpuTxt)}</td>
+      <td class="r" ${vramTipAttr}>${u.vram != null ? esc(mb2gs(u.vram)) : "—"} <span class="mut">/ ${u.vram_peak != null ? esc(mb2gs(u.vram_peak)) : "—"}</span>${vramUnbal}</td>
       <td class="r">${u.ram != null ? esc(g1s(u.ram)) : "—"} <span class="mut">/ ${u.ram_peak != null ? esc(g1s(u.ram_peak)) : "—"}</span></td><td class="r">${u.cores != null ? esc(g1s(u.cores)) : "—"}</td></tr>`;
     if (open) tr += `<tr class="detail" data-mk="jd:${esc(key)}"><td colspan="${n}">${jobDetail(j)}</td></tr>`;
     return tr;
@@ -1455,6 +1487,13 @@ function jobDetail(j) {
     ...(j.kind === "ephemeral" ? ephemeralUseRows(j) : []),
   ];
   if (j.est) kv.push(["记账", `内存 ${g1(j.acct?.ram)} GiB${j.ram_shrunk && typeof j.ram_shrunk.peak === "number" && Number.isFinite(j.ram_shrunk.peak) && typeof j.ram_shrunk.from === "number" && Number.isFinite(j.ram_shrunk.from) ? `（已按实测峰值 ${g1(j.ram_shrunk.peak)} GiB 收缩，原提示 ${g1(j.ram_shrunk.from)} GiB）` : ""}、显存 ${mb2g(j.acct?.vram)} GiB${j.acct?.cpu != null ? `、CPU ${g1(j.acct.cpu)} 核` : ""}${j.vrel ? `，显存已让出（GPU 段 ${tsNear(j.vrel)} 结束）` : ""}（内存、显存 = max(估计值, 实测)；手写 ram= 稳定运行满 30 分钟且物理水位充裕时按实测峰值保守收缩；用卡的进程都退出满 3 分钟、同类近几次 GPU 段结束后都没再回卡时，显存按实测让出；CPU 开跑满 3 分钟后按近 3 分钟窗口核数回收；估计 ${esc(estText(j.est))}）`]);
+  const hGpus = j.h?.status?.info?.gpus || [];
+  const isMultiGpu = (jobGpuCount(j) || 0) > 1;
+  const vdHtml = isMultiGpu ? vramDistHtml(j, hGpus) : "";
+  if (isMultiGpu) {
+    const gTxt = gpuIndexText(j, hGpus);
+    kv.push(["多卡与显存", `<span class="nw">${esc(gTxt)}</span>${vdHtml ? ` ${vdHtml}` : ""}`]);
+  }
   if (j.tag || j.stop) kv.push(["tag / 停法", `${esc(j.tag || "—")} / ${esc(j.stop || "—")}`]);
   if (u.rd != null || u.cores_peak != null) kv.push(["CPU 与读写", [`此刻 ${esc(g1s(u.cores))} 核、读 ${g1(u.rd)} / 写 ${g1(u.wr)} MiB/s`, ioText(u)].filter(Boolean).join("；")]);
   if (hintText(j)) kv.push(["资源提示", `${esc(hintText(j))} <span class="mut">（${HINT_NOTE}）</span>`]);
@@ -1680,10 +1719,15 @@ function doneTable(d, showHost) {
     const wg = r.with_gpu || [], wh = r.with_host || [];
     const alone = !wg.length && !wh.length ? `<span class="badge b-ok">独自运行</span>`
       : `<span class="sm" ${tip("同卡：" + (wg.join("、") || "无") + "\n同机：" + (wh.join("、") || "无"))}>${wg.length ? "同卡 " + wg.length : "卡上独自"} · 同机 ${wh.length}</span>`;
-    return `<tr><td class="sm nw">${ts(r.t1)}</td><td>${projCell(r)}</td><td>${esc(r.name)}${r.excl ? ` <span class="badge b-mute">独占</span>` : ""}</td>
+    const rGpuN = jobGpuCount(r) || 0;
+    const multiCardPk = finiteNum(r.vram_card_peak) != null && rGpuN > 1;
+    const vramCell = multiCardPk
+      ? `<td class="r" ${tip(`单卡峰值 ${mb2gs(r.vram_card_peak)} GiB · 全任务合计峰值 ${mb2gs(r.vram_peak)} GiB（${rGpuN} 卡）`)}>${esc(mb2gs(r.vram_card_peak))}<span class="mut"> 单卡</span></td>`
+      : `<td class="r">${esc(mb2gs(r.vram_peak))}</td>`;
+    return `<tr><td class="sm nw">${ts(r.t1)}</td><td>${projCell(r)}</td><td>${esc(r.name)}${rGpuN > 1 ? ` <span class="badge b-mute tag-sm num">${rGpuN}卡</span>` : ""}${r.excl ? ` <span class="badge b-mute">独占</span>` : ""}</td>
       ${showHost ? `<td class="nw">${esc(r.hostText || hostShort(r.h))}</td>` : ""}<td class="r">${r.min} 分钟</td>
       <td>${r.kind === "slot" ? `<span class="badge b-mute">单元结束</span>` : r.rc === "0" ? `<span class="badge b-ok">完成</span>` : `<span class="badge b-bad">失败 ${esc(r.rc ?? "")}</span>`}</td>
-      <td class="r">${esc(mb2gs(r.vram_peak))}</td><td class="r">${esc(g1s(r.ram_peak))}</td><td class="r" ${ioText(r) ? tip(ioText(r)) : ""}>${esc(g1s(r.cores_mean))}</td><td>${alone}</td></tr>`;
+      ${vramCell}<td class="r">${esc(g1s(r.ram_peak))}</td><td class="r" ${ioText(r) ? tip(ioText(r)) : ""}>${esc(g1s(r.cores_mean))}</td><td>${alone}</td></tr>`;
   }).join("") + `</table></div>`;
 }
 
@@ -1708,27 +1752,61 @@ function gpuSegs(h, g) {
         `${j.project} · ${j.name}\n${mb2g(g.used)} GiB${pk}（临时主机整卡显存）`, j.name));
     }
   } else {
-    let otherAcctVram = 0;
+    // 计算单个多卡/单卡任务在本卡尚未占满的预留显存（#889）：不再把总记账 acct.vram 盲目除以卡数，
+    // 优先用每卡估时 est.vram（已为每卡 GiB）或按 vram_by 扣除已实测差额，防止显存不均衡多卡任务误画假预留
+    const cardResvMb = (j, cardActualMb) => {
+      if (j.vrel) return 0;
+      const ng = Math.max(1, (j.gpus || []).length);
+      const estV = finiteNum(j.est?.vram);
+      if (estV != null && estV > 0) {
+        return Math.max(0, estV * 1024 - cardActualMb);
+      }
+      const acctTot = finiteNum(j.acct?.vram) ?? 0;
+      if (!(acctTot > 0)) return 0;
+      const vb = j.use?.vram_by;
+      if (ng > 1 && vb && typeof vb === "object") {
+        const vbVals = Object.values(vb).map(finiteNum).filter(v => v != null);
+        const vbSum = vbVals.reduce((a, v) => a + v, 0);
+        const totRem = Math.max(0, acctTot - vbSum);
+        if (totRem <= 0) return 0;
+        const thisMb = finiteNum(vb[g.uuid]) ?? cardActualMb;
+        return Math.min(totRem, Math.max(0, acctTot / ng - thisMb));
+      }
+      return Math.max(0, acctTot / ng - cardActualMb);
+    };
+    let otherResvSum = 0;
     for (const j of jobs) {
       if (isOtherJob(j)) {
-        if ((j.gpus || []).includes(g.uuid) && j.acct?.vram) otherAcctVram += j.acct.vram / Math.max(1, (j.gpus || []).length);
+        if ((j.gpus || []).includes(g.uuid)) {
+          const vb = j.use?.vram_by;
+          const vbOther = vb ? finiteNum(vb[g.uuid]) : null;
+          const omb = vbOther != null ? vbOther
+            : (mine.filter(p => p.owner === "other_job").reduce((a, p) => a + p.mb, 0) / Math.max(1, jobs.filter(x => isOtherJob(x) && (x.gpus || []).includes(g.uuid)).length));
+          otherResvSum += cardResvMb(j, omb);
+        }
         continue;
       }
-      const ps = mine.filter(p => p.owner === "job" && p.job === j.name && (!p.project || p.project === j.project)), mb = ps.reduce((a, p) => a + p.mb, 0);
+      const ps = mine.filter(p => p.owner === "job" && p.job === j.name && (!p.project || p.project === j.project));
+      const procMb = ps.reduce((a, p) => a + p.mb, 0);
+      const vbMb = finiteNum(j.use?.vram_by?.[g.uuid]) ?? 0;
+      const mb = procMb > 0 ? procMb : vbMb;
       if (!ps.length && !(j.gpus || []).includes(g.uuid)) continue;
-      if (mb > 0) segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}）`, j.name));
-      const resv = j.acct ? j.acct.vram / Math.max(1, (j.gpus || []).length) - mb : 0;
+      if (mb > 0) {
+        if (!procMb) accounted += mb;
+        const srcDesc = ps.length ? `PID ${ps.map(p => p.pid).join(",")}，宿主机 ${ps.map(p => p.hpid).join(",")}` : "逐卡显存采样";
+        segs.push(seg(100 * mb / g.total, color(j.project), `${j.project} · ${j.name}\n${mb2g(mb)} GiB（${srcDesc}）`, j.name));
+      }
+      const resv = cardResvMb(j, mb);
       if (resv > 256) {
         resvSum += resv;
-        resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按估计值预留：${j.est?.src || ""}）`);
+        resvLines.push(`${j.name}：记账还没占上的 ${mb2g(resv)} GiB（按每卡估计值预留：${j.est?.src || ""}）`);
       }
     }
     const otherJobMb = mine.filter(p => p.owner === "other_job").reduce((a, p) => a + p.mb, 0);
     if (otherJobMb > 0) segs.push(seg(100 * otherJobMb / g.total, "var(--faint)", `他人占用\n${mb2g(otherJobMb)} GiB`, "他人占用"));
-    const otherResv = otherAcctVram - otherJobMb;
-    if (otherResv > 256) {
-      resvSum += otherResv;
-      resvLines.push(`他人占用：记账还没占上的 ${mb2g(otherResv)} GiB`);
+    if (otherResvSum > 256) {
+      resvSum += otherResvSum;
+      resvLines.push(`他人占用：记账还没占上的 ${mb2g(otherResvSum)} GiB`);
     }
     for (const p of mine.filter(p => p.owner !== "job" && p.owner !== "other_job")) {
       const lab = p.owner === "keepalive" ? "GPU 保活"
@@ -1865,17 +1943,24 @@ function resCard(h) {
     : serLoading ? `<span class="sm mut">曲线加载中…</span>` : serErr ? `<span class="sm mut">曲线取不到</span>` : `<span>数据还不够</span>`;
   const row = (l, bar, v, spk, lt = "") => `<span class="l" ${lt ? tip(lt) : ""}>${l}</span>${bar}<span class="v">${v}</span><div class="spk">${spk}</div>`;
   const big = (segs, marks = "") => segBar(segs, {cls: "bar big", marks});
+  const hCards = hostGpuCards(h, {isOtherJob, visibleProject, projLabel: p => pname(p), projColor: p => color(p), etaOf, admin: !LIVE});
   let s = "";
   gs.forEach((g, k) => {
     const isMps = g.backend === "mps", room = st.room?.gpus?.[g.uuid], nm = gs.length > 1 ? `GPU ${g.i} ` : "GPU ";
     const up = unacctPaused(h, g), umb = g.unacct_mb || 0;
+    const cardSt = hCards?.cards?.[k];
+    const holdBadge = cardSt?.holdText ? ` <span class="badge b-warn" ${tip(cardSt.holdText)}>排空留卡</span>` : "";
+    const ownerBadge = !up && cardSt?.ownerPaused ? ` <span class="badge b-warn" ${tip("借用主机对方刚退或超出预留，冷静期内暂停放行新任务，回落后自动恢复")}>对方暂停放行</span>` : "";
+    const hostExclBadge = !up && cardSt?.hostExclLocked ? ` <span class="badge b-warn" ${tip("当前主机有整机独占任务运行中，本卡暂停放行新任务")}>整机独占锁定</span>` : "";
+    const kaBadge = gs.length > 1 && cardSt?.state === "ka" ? ` <span class="badge b-mute" ${tip("空闲可调度（保活运行中，放行任务时自动让出）")}>保活</span>` : "";
     const uNote = isMps
       ? ` <span class="badge b-mute" ${tip("Apple Silicon MPS 逻辑卡：按统一内存保守估算容量，默认单卡互斥")}>MPS</span>`
         + (room != null ? `<span class="mut" ${tip("按统一内存与记账还能放")}>可放 ${mb2g(room)}</span>` : "")
       : up
       ? ` <span class="badge b-warn" ${tip(`外部（如宿主机）占卡暂停放行${umb ? `（约 ${mb2g(umb)} GiB）` : ""}${g.unacct_why ? `：${g.unacct_why}` : ""}\n不报异常、不杀已跑任务，释放后自动恢复`)}>外部占卡暂停放行</span>`
       : (room != null ? `<span class="mut" ${tip("按记账还能放（空闲 − 运行中任务还没占上的预留）")}>可放 ${mb2g(room)}</span>` : "")
-        + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "");
+        + (umb >= 512 ? `<span class="mut" ${tip(`外部（如宿主机）未归因显存约 ${mb2g(umb)} GiB，已从可放显存扣减${g.unacct_busy ? "（已开启允许与外部共享 GPU）" : ""}`)}>外部占 ${mb2g(umb)} GiB</span>` : "")
+        + ownerBadge + hostExclBadge + holdBadge + kaBadge;
     const gsBar = gpuSegs(h, g);
     s += row(nm + (isMps ? "显存（MPS）" : "显存"), big(gsBar.segs, gsBar.mark), `${mb2g(g.used)} / ${mb2g(g.total)} GiB${uNote}`,
       sp(r => r.gpu?.[k] ? 100 * r.gpu[k][0] / r.gpu[k][1] : null), `GPU ${g.i}：${g.name || ""}${isMps ? "\nApple Silicon 统一内存保守估算，默认单卡互斥" : ""}`);

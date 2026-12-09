@@ -959,4 +959,178 @@ module.exports = function register(ctx) {
     const noFeat = run(C, `hostFeatures(D.hosts[0]).find(x => !x.ok)`);
     if (noFeat) has(drwSelf, run(C, `esc(${JSON.stringify(noFeat.why)})`), "hostDrawer 应展示单源生成的不支持中文原因");
   });
+
+  t("common", "#889 PR3 多卡共用纯函数唯一实现收口在 common.js，旧平行实现已删，卡型/借用/nofit/显存分布口径一致", () => {
+    for (const n of ["finiteNum", "jobGpuCount", "gpuShortName", "gpuModelSummary", "holdSummaryText", "hostHoldSummary", "gpuIndexList", "gpuIndexText", "hostGpuCards", "vramDistInfo", "vramDistHtml"]) {
+      once(n);
+    }
+    ok(!ovSrc.includes("function poolGpuShort"), "sched.js 旧 poolGpuShort 应已删除并统一复用 common.js gpuShortName");
+    ok(!pgSrc.includes("r.busy[g.index]"), "page.html 不得再以物理 g.index 作 r.busy 数组下标");
+    const C = ovCtx(OV, RR);
+    // finiteNum 与 jobGpuCount：真实 usage_rec 的 gpu 是字符串卡型名，卡数应取 gpus.length / ngpu / g.length / gpu_n
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100-SXM4-40GB", gpus: ["G0", "G1", "G2", "G3"]}) === 4`), "真实 usage_rec 4卡应返回 4");
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100", ngpu: 2}) === 2`), "SQLite usage ngpu=2 应返回 2");
+    ok(run(C, `jobGpuCount({gpu: "NVIDIA A100", gpus: []}) === 0`), "纯 CPU 任务 gpus=[] 应返回 0");
+    ok(run(C, `finiteNum(null) === null && finiteNum(undefined) === null && finiteNum("") === null && finiteNum(false) === null && finiteNum(0) === 0 && finiteNum("12.5") === 12.5`), "finiteNum 应严格区分空值与 0");
+    ok(run(C, `vramDistInfo({use: {vram: null, vram_peak: null, vram_card_peak: null, vram_by: {"0": null}}}) === null`), "全 null 显存不得误算出 0 GiB 分布");
+    ok(run(C, `vramDistHtml({gpus: [], gpu_n: 0, use: {vram: 0, vram_peak: 0, vram_card_peak: 0}}) === ""`), "纯 CPU 任务不应渲染多卡显存分布");
+    ok(run(C, `vramDistHtml({gpus: ["G0"], gpu_n: 1, use: {vram: 10240, vram_peak: 10240, vram_card_peak: 10240}}) === ""`), "普通单卡任务不应渲染多卡显存分布");
+    ok(run(C, `hostHoldSummary({status: {info: {gpus: [{i: 0, uuid: "G0"}]}, room: {holds: {k: {cards: ["G0"], until: null}}}}})[0].until === null`), "hostHoldSummary 兜底 until:null 不得误转为 0");
+    ok(!run(C, `keepText({vram: null, ram: 16, cpu: 4}, false, 4)`).includes("0 GiB"), "keepText vram=null 不得误算为 0 GiB");
+    ok(run(C, `gpuModelSummary([{name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}])`) === "A100 ×4", "同构 4 卡应归并为 A100 ×4");
+    ok(run(C, `gpuModelSummary([{name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA A100-SXM4-40GB"}, {name: "NVIDIA L40"}, {name: "NVIDIA L40"}])`) === "2×A100 + 2×L40", "异构 4 卡应归并为 2×A100 + 2×L40");
+    // keepText：单卡向后兼容，多卡明确区分每卡预留与 N 卡合计
+    const k1 = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, false, 1)`);
+    const k4 = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, false, 4)`);
+    const k4s = run(C, `keepText({vram: 6, ram: 16, cpu: 4}, true, 4)`);
+    has(k1, "显存 6 GiB", "单卡 keepText 应保持向后兼容");
+    ok(!k1.includes("至多") && !k1.includes("每卡"), "单卡 keepText 不应赘述每卡或至多合计");
+    has(k4, "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "多卡 keepText 应按 keep_left 口径标清每卡预留与至多全卡合计");
+    has(k4, "整机内存 16 GiB", "多卡 keepText 应标清整机内存");
+    has(k4s, "每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "多卡 short keepText 应标清每卡预留与至多合计");
+    // waitStateMeta：细化 nofit_reason
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "no_host"}).label`) === "无匹配规格");
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "drain"}).label`) === "匹配机维护");
+    ok(run(C, `waitStateMeta({state: "nofit", nofit_reason: "offline"}).label`) === "匹配机离线");
+    // vramDistInfo：显存明显不均衡判定与最重卡高亮
+    const dUnbal = run(C, `vramDistInfo({vram: 36864, vram_by: {"0": 22528, "1": 14336}, vram_card_peak: 23552})`);
+    ok(dUnbal && dUnbal.unbalanced === true && dUnbal.maxCard.idx === 0 && dUnbal.cardPeakMb === 23552, "22G vs 14G 应判定显存不均衡并标出最重卡 #0");
+    const dBal = run(C, `vramDistInfo({vram: 28672, vram_by: {"0": 14336, "1": 14336}})`);
+    ok(dBal && dBal.unbalanced === false, "14G vs 14G 不应误报不均衡");
+    // 终审回归（PR #911）：room.owner（借用冷静期对方刚退暂停放行）与 keepalive.stuck 卡均必须排除出 summary.avail，不得误算为空闲可调度
+    const ownerRes = run(C, `hostGpuCards({
+      id: "brw-quiet",
+      status: {
+        info: {gpus: [
+          {i: 0, uuid: "G0", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+          {i: 1, uuid: "G1", name: "NVIDIA A100", used: 500, total: 40960, util: 0},
+          {i: 2, uuid: "G2", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+        ]},
+        running: [], external: [],
+        gpu_procs: [{uuid: "G1", owner: "keepalive", ka: true, mb: 500}],
+        keepalive: {stuck: {t0: 1700000000, n: 3, why: "停保活超时", gpus: [1]}},
+        room: {owner: ["G0"], unacct: []},
+      },
+    })`);
+    ok(ownerRes && ownerRes.summary.avail === 1 && ownerRes.summary.busy === 2 && ownerRes.summary.ownerPaused === 1,
+      "room.owner 与 keepalive.stuck 暂停放行卡必须排除出 avail：" + JSON.stringify(ownerRes?.summary));
+    ok(ownerRes.cards[0].state === "ext" && ownerRes.cards[0].ownerPaused === true && ownerRes.cards[0].label === "暂停放行",
+      "room.owner 卡应归为暂停放行非空闲态：" + JSON.stringify(ownerRes.cards[0]));
+    has(ownerRes.cards[0].tip, "暂停放行", "room.owner 悬停应说明对方刚退/暂停放行");
+    ok(ownerRes.cards[1].state === "ext" && ownerRes.cards[1].kaStuck === true,
+      "keepalive.stuck 卡不应算作可回收空闲保活：" + JSON.stringify(ownerRes.cards[1]));
+    ok(ownerRes.cards[2].state === "free", "未受阻的卡 2 应保持 free");
+    // 熔断清盘回归（PR #911 comment 4852030922）：excl="host" 整机独占（1 卡绑定、0 卡绑定、普通用户脱敏 other:true）均必须锁死全机其余卡，summary.avail === 0
+    const xh1 = run(C, `hostGpuCards({
+      id: "xh-4g",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XH-" + i, name: "NVIDIA A100", used: i === 0 ? 12000 : 0, total: 40960, util: i === 0 ? 80 : 0}))},
+        running: [{project: "proj-a", name: "xhost_1g", gpus: ["XH-0"], excl: "host", hold: false}],
+        external: [], gpu_procs: [{uuid: "XH-2", owner: "keepalive", ka: true, mb: 500}],
+        room: {owner: [], unacct: []},
+      },
+    })`);
+    ok(xh1 && xh1.summary.avail === 0 && xh1.summary.hostExcl === true && xh1.summary.busy === 4,
+      "4 卡机运行 1 卡 excl=host 任务时 summary.avail 必须为 0：" + JSON.stringify(xh1?.summary));
+    ok(xh1.cards[0].state === "run" && !xh1.cards[0].hostExclLocked, "已绑定的 GPU 0 应保持在跑态");
+    ok([1, 2, 3].every(i => xh1.cards[i].state === "run" && xh1.cards[i].hostExclLocked === true && xh1.cards[i].label.includes("整机独占")),
+      "未绑定的 GPU 1..3 应标整机独占锁定且不计入空闲：" + JSON.stringify(xh1.cards.slice(1)));
+    const xh0 = run(C, `hostGpuCards({
+      id: "xh-0g",
+      status: {
+        info: {gpus: [0, 1].map(i => ({i, uuid: "X0-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{project: "proj-a", name: "xhost_cpu", gpus: [], excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(xh0 && xh0.summary.avail === 0 && xh0.cards.every(c => c.hostExclLocked === true),
+      "0 卡 excl=host 整机独占同样必须将全机 avail 置 0：" + JSON.stringify(xh0?.summary));
+    const xhUser = run(C, `hostGpuCards({
+      id: "xh-other",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XO-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{other: true, project: null, name: null, gpus: ["XO-0"], gpu_n: 1, excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(xhUser && xhUser.summary.avail === 0 && xhUser.summary.hostExcl === true,
+      "普通用户视角下他人脱敏 excl=host 任务也必须将 summary.avail 置 0：" + JSON.stringify(xhUser?.summary));
+    ok([1, 2, 3].every(i => xhUser.cards[i].state === "other_proj" && xhUser.cards[i].label === "他人整机独占" && xhUser.cards[i].hostExclLocked === true),
+      "普通用户视角未绑卡应标他人整机独占且零泄名：" + JSON.stringify(xhUser.cards.slice(1)));
+    // room.unacct 与 g.unacct_paused 同步排除出 avail；project.js:freeCards 复用唯一 hostGpuCards.summary.avail
+    const unRes = run(C, `hostGpuCards({
+      id: "un-4g",
+      status: {
+        info: {gpus: [
+          {i: 0, uuid: "UN-0", name: "NVIDIA A100", used: 4000, total: 40960, util: 0},
+          {i: 1, uuid: "UN-1", name: "NVIDIA A100", used: 4000, total: 40960, util: 0, unacct_paused: true},
+          {i: 2, uuid: "UN-2", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+          {i: 3, uuid: "UN-3", name: "NVIDIA A100", used: 0, total: 40960, util: 0},
+        ]},
+        running: [], external: [], gpu_procs: [],
+        room: {unacct: ["UN-0"]},
+      },
+    })`);
+    ok(unRes && unRes.summary.avail === 2 && unRes.cards[0].state === "ext" && unRes.cards[1].state === "ext",
+      "room.unacct 与 unacct_paused 卡均必须排除出 avail：" + JSON.stringify(unRes?.summary));
+    const fcXh = run(C, `freeCards({
+      id: "xh-4g",
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "XH-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+        running: [{project: "proj-a", name: "xhost_1g", gpus: ["XH-0"], excl: "host", hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(fcXh === "空 0/4 张卡", "project.js freeCards 必须复用 hostGpuCards 口径返回 空 0/4 张卡，实得：" + fcXh);
+    // 复审回归（PR #911 comment 4852507458）：前端严禁复制后端 HOLD_RE 占位正则，hostGpuCards 只消费后端规范化布尔 hold
+    ok(!ovSrc.includes("(?:hold|pause)"), "common.js 不得复制后端 HOLD_RE 占位正则（唯一实现在 worker.pure.is_hold）");
+    const holdFalseRes = run(C, `hostGpuCards({
+      id: "hf-1g",
+      status: {
+        info: {gpus: [{i: 0, uuid: "HF-0", name: "NVIDIA A100", used: 8000, total: 40960, util: 50}]},
+        running: [{project: "proj-a", name: "hold_gpu", gpus: ["HF-0"], hold: false}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(holdFalseRes && holdFalseRes.summary.avail === 0 && holdFalseRes.cards[0].state === "run",
+      "任务名含 hold_gpu 但后端明确 hold:false 时不得当成占位忽略：" + JSON.stringify(holdFalseRes?.summary));
+    const holdTrueRes = run(C, `hostGpuCards({
+      id: "ht-1g",
+      status: {
+        info: {gpus: [{i: 0, uuid: "HT-0", name: "NVIDIA A100", used: 0, total: 40960, util: 0}]},
+        running: [{project: "proj-a", name: "hold_gpu", gpus: ["HT-0"], hold: true}],
+        external: [], gpu_procs: [], room: {},
+      },
+    })`);
+    ok(holdTrueRes && holdTrueRes.summary.avail === 1 && holdTrueRes.cards[0].state === "free",
+      "后端规范化 hold:true 时才按占位任务忽略：" + JSON.stringify(holdTrueRes?.summary));
+    has(run(C, `borrowText({holder: "OWNER", keep: {vram: 6, ram: 16, cpu: 4}}, D.generated, 4)`),
+      "给对方留每卡显存 6 GiB（0 号卡与对方在用卡预留，至多 4 卡共 24 GiB）", "borrowText 多卡应同步标清每卡预留与至多全卡合计");
+    // 复审回归（PR #911 comment 4853023450）：原始 gholds（1 卡或 0 卡 excl="host"）、holds excl="host" 与 hold_summary excl="host"
+    // 均必须判定全卡留卡（all_cards=true），hostGpuCards 全卡归 hold 且 summary.avail === 0
+    for (const [tag, roomObj] of [
+      ["gholds 1卡 excl=host", {gholds: {g1: {gang: ["p", "g"], name: "m1", until: 1795120600, job: {gpus: ["GH-0"], ngpu: 1, excl: "host", hold: false}}}}],
+      ["gholds 0卡 excl=host", {gholds: {g0: {gang: ["p", "g"], name: "m0", until: 1795120600, job: {gpus: [], ngpu: 0, excl: "host", hold: false}}}}],
+      ["holds excl=host", {holds: {k1: {cards: ["GH-0"], excl: "host", until: 1795120600}}}],
+      ["hold_summary excl=host", {hold_summary: [{kind: "gang", cards: ["GH-0"], card_indices: [0], all_cards: false, excl: "host", label: "为独占整机成组任务排空留卡"}]}],
+    ]) {
+      const ghRes = run(C, `hostGpuCards({
+        id: "gh-xh-4g",
+        status: {
+          info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "GH-" + i, name: "NVIDIA A100", used: 0, total: 40960, util: 0}))},
+          running: [], external: [], gpu_procs: [], room: ${JSON.stringify(roomObj)},
+        },
+      })`);
+      ok(ghRes && ghRes.summary.avail === 0 && ghRes.summary.hold === 4 && ghRes.cards.every(c => c.state === "hold"),
+        `${tag} 必须将 4 卡机全部标为 hold 且 avail === 0：` + JSON.stringify(ghRes?.summary));
+    }
+    const ghRawSum = run(C, `hostHoldSummary({
+      status: {
+        info: {gpus: [0, 1, 2, 3].map(i => ({i, uuid: "GH-" + i, name: "NVIDIA A100"}))},
+        room: {gholds: {g1: {gang: ["p", "g"], name: "m1", until: 1795120600, job: {gpus: ["GH-0"], ngpu: 1, excl: "host", hold: false}}}},
+      },
+    })`);
+    ok(ghRawSum.length === 1 && ghRawSum[0].all_cards === true && ghRawSum[0].label === "为独占整机成组任务排空留卡",
+      "hostHoldSummary 兜底 gholds excl=host 应归为 all_cards=true：" + JSON.stringify(ghRawSum));
+  });
 };
