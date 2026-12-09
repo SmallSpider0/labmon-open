@@ -2320,14 +2320,18 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         m2 = {e["name"]: round((e["t0"] - now) / 60) for e in out2}
         self.assertEqual(m2["big1"], 30)
         self.assertGreaterEqual(m2["s_bf"], 60)
-        # 3) _RoomHost.ready_at 识别 UTIL_FULL(含 flag "f")，不把吃满卡误判秒上
+        # 3) _RoomHost.ready_at 与 par_gate 零分叉：par=1/room_run_snap 在 flag "f" 卡上立即可跑；par=2 同车道加行拦至 +30m
         vf = {"cards": [[0, 48000.0, 48000.0, "f"]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0],
               "tags": {}, "os": "Linux", "nrun": 1, "jobs": [[now - 60, now + 1800, "hot", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]}
         rh = self.m._RoomHost(vf)
-        x_p = dict(row("p1", 20, vram=10.0), key="q|p1", lane="q", project="pa", allowed=None)
-        self.assertIsNone(rh.place(x_p, now))
+        rh.own[0]["lane"] = "q"
+        x_p1 = dict(row("p1", 20, vram=10.0), key="q1|p1", lane="q1", project="pa", allowed=None, par=1)
+        self.assertIsNotNone(rh.place(x_p1, now))
+        self.assertEqual(self.m.host_ready_wait(self.m.room_run_snap({"shared_room": vf}, now), x_p1, now), (0, 0.0))
+        x_p2 = dict(row("p2", 20, vram=10.0), key="q|p2", lane="q", project="pa", allowed=None, par=2)
+        self.assertIsNone(rh.place(x_p2, now))
         self.assertEqual(rh.code, "card_cap")
-        self.assertEqual(rh.ready_at(x_p, now, now + 7200), (0, 1800.0))
+        self.assertEqual(rh.ready_at(x_p2, now, now + 7200), (0, 1800.0))
 
     def test_backlog_reclaim_cpu_ram_vram_and_no_optimistic_release(self):
         now = T
@@ -2400,3 +2404,36 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         self.assertEqual((len(out_p), st_p), (1600, {}))
         self.assertLess(dt, 1.0, "1600 任务含 PS 异构池耗时 %.3fs 超 1s" % dt)
         self.assertLess(calls[0], 1600 * 6, "PS 缓存未生效：calls=%d" % calls[0])
+
+    def test_rmemo_ver_ea_split_and_own_reclaim_ps_persistence(self):
+        # 预审回归 P1-1（V.ver 与 len(V.ends_at) 分离防 rmemo 击穿）与 P1-2（V.own 消费 reclaim 后 PS 减速落盘不丢失）
+        now = T
+        # 1) P1-1：h0 在 +120s 触发 cpu_warm（V.ver++ 但 ends_at 不增），big30 建 rmemo，+300s hi_long 抢上 h0 -> RESERVE_REUSE=True/False 严格等价
+        v0 = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 1,
+              "jobs": [[now - 60, now + 1200, "j0", [0], [10000.0], 4.0, 8.0, 1, None, None, 0, 0, []]],
+              "reclaim": {"0": [[now + 120, "cpu", 2.0]]}}
+        v1 = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 1,
+              "jobs": [[now - 60, now + 1800, "j1", [0], [10000.0], 4.0, 2.0, 1, None, None, 0, 0, []]]}
+        pol = dict(self.m.POLICY, own={"pa": "ua", "pb": "ub", "pc": "uc"}, pw={})
+        lists = [
+            {"key": "q_hi", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("hi_long", 120, vram=10.0, deps=["pa/d5"])]},
+            {"key": "q_big", "project": "pb", "par": 1, "since": now - 3600, "run": [], "hosts": ["h0", "h1"], "jobs": [dict(row("big30", 60, vram=10.0), excl="gpu")]},
+            {"key": "q_sm", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h1"], "jobs": [row("sm_block", 40, vram=10.0, deps=["pc/d15"])]},
+        ]
+        ends_in = {("pa", "d5"): now + 300, ("pc", "d15"): now + 900}
+        res_pair = []
+        for rr in (True, False):
+            with mock.patch.object(self.m, "RESERVE_REUSE", rr):
+                o, _ = self.m.backlog_sched(now, lists, {"h0": v0, "h1": v1}, ends=dict(ends_in), pol=pol, use={"pa": 0.0, "pb": 5.0, "pc": 10.0}, cuse={"pa": 0.0, "pb": 5.0, "pc": 10.0})
+                res_pair.append([(e["name"], e["host"], round((e["t0"] - now) / 60, 1)) for e in o])
+        self.assertEqual(res_pair[0], res_pair[1])
+        # 2) P1-2：own0(util=60%, t1=+60m) 在 +1m 触发 cpu_warm 后，+2m co(util=60%, 30m) 拼入同卡 -> own0 PS 减速至 +66m，big_wait 须等到 +66m（与无回收对照严格一致）
+        base_v = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 1,
+                  "jobs": [[now, now + 3600, "own0", [0], [15000.0], 4.0, 8.0, 1, None, None, 0, 0, []]], "job_util": {"0": 60}}
+        l_ps = [{"key": "q1", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [dict(row("co", 30, vram=10.0, deps=["pa/d2"]), util=60.0)]},
+                {"key": "q2", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("big_wait", 10, vram=35.0)]}]
+        o_rec, _ = self.m.backlog_sched(now, l_ps, {"h0": dict(base_v, reclaim={"0": [[now + 60, "cpu", 2.0]]})}, ends={("pa", "d2"): now + 120})
+        o_ctl, _ = self.m.backlog_sched(now, l_ps, {"h0": dict(base_v)}, ends={("pa", "d2"): now + 120})
+        fmt = lambda xs: [(e["name"], round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in xs]
+        self.assertEqual(fmt(o_rec), fmt(o_ctl))
+        self.assertEqual(dict((x[0], x[1]) for x in fmt(o_rec))["big_wait"], 66.0)

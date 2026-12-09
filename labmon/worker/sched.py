@@ -287,8 +287,9 @@ def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None
         c0 = next((c for c in S.get("cards") or () if c["uuid"] == gs[0]), None)
         if (c0 is not None and c0.get("backend") != "mps" and gs[0] not in (S.get("unacct") or ())
                 and not c0.get("unacct_busy") and float(c0.get("unacct_mb") or 0.0) < _C.UNACCT_VRAM_MB):
-            if not is_new and vrel_ok and _num_ok(u.get("v_off")) and ok_t(float(u["v_off"]) + _C.VRAM_REL_S):
-                evs.append([float(u["v_off"]) + _C.VRAM_REL_S, "vram", 0.0])
+            if not is_new and _num_ok(u.get("v_off")):
+                if vrel_ok and ok_t(float(u["v_off"]) + _C.VRAM_REL_S):
+                    evs.append([float(u["v_off"]) + _C.VRAM_REL_S, "vram", 0.0])
             elif _num_ok(tail_min) and float(tail_min) > _C.VRAM_REL_S / 60.0 + 1e-6 and _num_ok(end_t):
                 vs = float(tail_min) * 60.0 - _C.VRAM_REL_S
                 if ok_t(float(end_t) - vs):
@@ -1212,17 +1213,20 @@ def _place(x, S, t, pre=None):
         return [], None, False
     free = card_free(S)                                      # MB
     ufull_u = set()
-    if S.get("sim_util_gate"):
+    ug = x.get("_util_gate") if S.get("sim_util_gate") else False
+    if ug:
         init_uf = S.get("ufull_init") or ()
         for c in mine:
             cu = c["uuid"]
             if (cu in init_uf and any(cu in j["gpus"] and j.get("_uf_init") and not j.get("vrel") for j in jobs)) or card_util_full(jobs, cu):
                 ufull_u.add(cu)
     ok = [c for c in mine if c["uuid"] not in ufull_u and free[c["uuid"]] >= card_need(x, c)]
+    if len(ok) < x["ngpu"] and ug == "prefer":
+        ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
     if len(ok) >= x["ngpu"]:
         S["flex"] = flex_note
         return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],)), None, False
-    if ufull_u and sum(1 for c in mine if free[c["uuid"]] >= card_need(x, c)) >= x["ngpu"]:
+    if ufull_u and ug != "prefer" and sum(1 for c in mine if free[c["uuid"]] >= card_need(x, c)) >= x["ngpu"]:
         return None, w("card_cap"), True
     if not S["cards"]:                        # 不是资源等待，不成屏障：不然 30 分钟后连不用卡的任务也让位
         return None, w("no_gpu_darwin" if S.get("os") == "darwin" else "no_gpu"), False

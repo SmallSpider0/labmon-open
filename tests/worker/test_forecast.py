@@ -1708,7 +1708,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         cards = [{"i": i, "uuid": "G%d" % i, "total": 48000.0, "free": 48000.0, "keep": 0.0, "other": 0.0, "ka": False, "unacct_mb": 0.0} for i in range(ncards)]
         return {"cards": cards, "ngpus": ncards, "os": os_name, "room": room, "margin": 8.0, "limit": lim, "mem_anon": anon,
                 "ram_shrink_off": ram_off, "cpu_cap": cpu, "cpu_room": float(cpu), "jobs": list(jobs), "ext": [], "gp": [], "cpu": None,
-                "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "who": "", "kept": kept, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
+                "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "who": "", "kept": kept, "cut": None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
 
     def _job(self, name, dur, vram=10.0, ram=4.0, cpus=1, **kw):
         return dict({"name": name, "ngpu": 1, "vram": vram, "src": "提示值", "ram": ram, "ram_src": "提示值", "excl": None,
@@ -1755,17 +1755,25 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         self.assertTrue(self.m.card_util_full([{"gpus": ["G0"], "util": 50}, {"gpus": ["G0"], "util": 40}], "G0"))
         self.assertFalse(self.m.card_util_full([{"gpus": ["G0"], "util": 50}, {"gpus": ["G0"], "util": 39}], "G0"))
         self.assertTrue(self.m.card_util_full((), "G0", live_util=self.m.UTIL_FULL_CLEAR, was_full=True))
-        # 2) 单卡已有 90% 满载任务：拦拼卡至 +30m 释卡并报 static_cap:card_cap；双卡机则直接落空卡 G1
+        # 2) 真放行零分叉（P1-3）：par=1 独立车道在 util=92% 卡上，place/sim_snapshot/host_ready_wait/simulate 全部立即可跑
+        s_hot = self._snap(now, [self._run("heavy", now, now + 3000, util=92.0)])
+        x_p1 = dict(self._job("p1", 30.0, util=40.0), key="q1|p1", lane="q1", project="pa", allowed=None)
+        self.assertIsNotNone(self.m.place(x_p1, dict(s_hot, jobs=list(s_hot["jobs"])), now)[0])
+        sim_h = self.m.sim_snapshot(s_hot, None)
+        self.assertIsNotNone(self.m.place(x_p1, dict(sim_h, jobs=list(sim_h["jobs"])), now)[0])
+        self.assertEqual(self.m.host_ready_wait(sim_h, x_p1, now), (0, 0.0))
+        out_p1, _ = self.m.simulate(now, s_hot, [{"key": "q1", "kind": "queue", "project": "pa", "par": 1, "allowed": None, "since": now, "jobs": [self._job("p1", 30.0, util=40.0)]}], set())
+        self.assertEqual(round((out_p1[0]["t0"] - now) / 60), 0)
+        # 3) 并行加行对齐 par_gate：同车道 q 已在卡 0 跑 heavy(util=90%)，par=2 加行单卡拦至 +30m 报 static_cap:card_cap，双卡直接落空卡 G1
         rs = {}
-        out1, _ = self.m.simulate(now, self._snap(now, [self._run("heavy", now, now + 1800, util=90.0)]),
-                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 30.0, util=40.0)]}],
-                                  set(), reasons=rs)
+        j_q = self._run("heavy", now, now + 1800, util=90.0, lane="q")
+        q_par2 = [{"key": "q", "kind": "queue", "project": "pa", "par": 2, "allowed": None, "since": now, "jobs": [self._job("j1", 30.0, util=40.0)]}]
+        out1, _ = self.m.simulate(now, self._snap(now, [j_q]), q_par2, set(), reasons=rs)
         self.assertEqual(round((out1[0]["t0"] - now) / 60), 30)
         self.assertTrue(any(r["k"] == "static_cap" and r.get("sub") == "card_cap" for r in rs.get("q") or ()))
-        out2, _ = self.m.simulate(now, self._snap(now, [self._run("heavy", now, now + 1800, util=90.0)], ncards=2),
-                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j1", 30.0, util=40.0)]}], set())
+        out2, _ = self.m.simulate(now, self._snap(now, [j_q], ncards=2), q_par2, set())
         self.assertEqual((round((out2[0]["t0"] - now) / 60), out2[0]["gpus"]), (0, ["G1"]))
-        # 3) cut 复审：卡上在跑任务剩 50m（单跑 50m，双拼 100m），cut=+70m；新任务短（10m）拼入会拖超 70m -> t=0 拦截，等 run_a +50m 完后再上卡；cut=+55m 时彻底拒放报 host_cut
+        # 4) cut 复审：卡上在跑任务剩 50m（单 50m/双 100m），cut=+70m 时短任务 10m 拼入会拖超 70m -> t=0 拦截；cut=+55m 拒放报 host_cut
         dk = lambda k: {"min": 50.0 if k <= 1.5 else 100.0}
         out_c, _ = self.m.simulate(now, self._snap(now, [self._run("run_a", now, now + 3000, durk=dk, _dur1=50.0)]),
                                    [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("j_sh", 10.0, cut=12.0)]}],
@@ -1780,14 +1788,14 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
 
     def test_reclaim_events_cpu_ram_vram_and_conservative_guards(self):
         now = 1_700_000_000.0
-        # 1) cpu_warm：在跑 8 核且 pks=[[t, 1.5]]、pk0=now-60 -> +120s 回收至 1.5 核，排队 4 核纯 CPU（留 2 核 GPU 保底）提前在 +120s 放行；无 pks 须等 +3600s
+        # 1) cpu_warm：在跑 8 核且 pks=[[t, 1.5]]、pk0=now-60 -> +120s 回收至 1.5 核，排队 4 核纯 CPU 提前在 +120s 放行；无 pks 须等 +3600s
         j_cpu = self._run("c0", now - 60, now + 3600, gpu=None, cpu=8.0, use={"pk0": now - 60, "pks": [[now - 10, 1.5]], "cores": 1.5, "t": now})
         q_cpu = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("c1", 20.0, ngpu=0, vram=0.0, cpus=4)]}]
         out_c, _ = self.m.simulate(now, self._snap(now, [j_cpu], cpu=8), q_cpu, set())
         self.assertEqual(round(out_c[0]["t0"] - now), 120)
         out_cn, _ = self.m.simulate(now, self._snap(now, [self._run("c0", now - 60, now + 3600, gpu=None, cpu=8.0)], cpu=8), q_cpu, set())
         self.assertEqual(round(out_cn[0]["t0"] - now), 3600)
-        # 2) ram_acct：手写 ram=64 实测峰 8 GiB -> 满 RAM_SHRINK_WARM_S(30m) 缩至 16 GiB，后续 64 GiB 提前在 +20m 放行；借用机(kept=True)不乐观释放
+        # 2) ram_acct：手写 ram=64 实测峰 8 GiB -> 满 30m 缩至 16 GiB，后续 64 GiB +20m 放行；借用机(kept=True)不乐观释放
         j_ram = self._run("r0", now - 600, now + 7200, ram=64.0, ram_src="提示值",
                           use={"ram": 8.0, "ram_peak": 8.0, "ram_pk0": now - 600, "ram_peak_t": now - 600, "t": now})
         q_ram = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("r1", 20.0, ram=64.0)]}]
@@ -1795,13 +1803,15 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         self.assertEqual(round((out_r[0]["t0"] - now) / 60), 20)
         out_rk, _ = self.m.simulate(now, self._snap(now, [j_ram], room=100.0, lim=128.0, anon=20.0, kept=True), q_ram, set())
         self.assertEqual(round((out_rk[0]["t0"] - now) / 60), 120)
-        # 3) vram_release：已离卡 v_off=now-60 且 vrel_ok=True -> +120s 释放显存提前放行；vrel_ok=False 保守等到 +60m
+        # 3) vram_release：v_off=now-60 且 vrel_ok=True -> +120s 释放；vrel_ok=False 保守等到 +60m；v_off 已过窗口(P2-1)绝不落入 tail_min 编造未来事件
         j_vr = self._run("v0", now - 600, now + 3600, vram_mb=40000.0, util=95.0, vrel_ok=True, use={"v_off": now - 60, "t": now})
         q_vr = [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("v1", 20.0, vram=40.0)]}]
         out_v, _ = self.m.simulate(now, self._snap(now, [j_vr]), q_vr, set())
         self.assertEqual(round(out_v[0]["t0"] - now), 120)
         out_vn, _ = self.m.simulate(now, self._snap(now, [dict(j_vr, vrel_ok=False)]), q_vr, set())
         self.assertEqual(round(out_vn[0]["t0"] - now), 3600)
+        j_old_off = self._run("v_old", now - 600, now + 3600, vram_mb=40000.0, use={"v_off": now - 300, "t": now})
+        self.assertEqual(self.m.job_reclaim_events(j_old_off, now, self._snap(now, [j_old_off]), vrel_ok=True, tail_min=20.0, end_t=now + 3600), [])
 
 
 if __name__ == "__main__":
