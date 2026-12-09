@@ -2045,7 +2045,7 @@ module.exports = function register(ctx) {
     const tt = tips(h);
     has(tt, "主要影响因素", "全部完成与车道提示应展示主要影响因素");
     has(tt, "未知时长在跑任务，推演按统计寿命估时释放", "悬停应含 unknown_run 文案");
-    has(tt, "临期/借用主机将于", "悬停应含 borrow_cut 退场时刻");
+    has(tt, "临期/借用主机将于", "悬停应含 host_cut 退场时刻");
     has(tt, "内存记账空间偏紧", "悬停应含 static_cap(ram) 文案");
     run(P, 'openKpi("done")');
     const mod = el(P, "kpi-modal-bd").innerHTML;
@@ -2064,8 +2064,8 @@ module.exports = function register(ctx) {
       {k: "static_cap", sub: "toString", n: 1},
       {k: "static_cap", sub: "constructor", n: 1},
       {k: "ext_busy", n: true},
-      {k: "borrow_cut", n: true, at: true},
-      {k: "borrow_cut", n: 1, at: 1e15},
+      {k: "host_cut", n: true, at: true},
+      {k: "host_cut", n: 1, at: 1e15},
       {k: BAD, n: 1, text: BAD},
     ];
     // 车道首项为未知枚举，次项为合法 ext_busy：「各车道预计完成」副标题应跳过未知首项显示「外部占卡」

@@ -636,7 +636,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             if init_unk_n > 0 and (waited or any((y.get("lane") or y["key"]) == k and y.get("est_end") for y in snap.get("jobs") or ())):
                 rs.append({"k": "unknown_run", "n": init_unk_n})
             if cut and cut[0] and (k in r_cut or end_by.get(k, 0) > cut[0]):
-                rs.append({"k": "borrow_cut", "n": 1, "at": int(round(cut[0]))})
+                rs.append({"k": "host_cut", "n": 1, "at": int(round(cut[0]))})
             if r_fair.get(k):
                 rs.append({"k": "fair_share", "n": r_fair[k]})
             if r_caps.get(k) and waited:
@@ -1471,7 +1471,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if unk_n > 0 and (waited or s["r_est"] > 0):
                 rs.append({"k": "unknown_run", "n": unk_n})
             if cut_hs:
-                rs.append({"k": "borrow_cut", "n": len(cut_hs), "at": int(round(min(cut_hs)))})
+                rs.append({"k": "host_cut", "n": len(cut_hs), "at": int(round(min(cut_hs)))})
             if s["r_fair"] > 0:
                 rs.append({"k": "fair_share", "n": s["r_fair"]})
             if s["r_caps"] and waited:

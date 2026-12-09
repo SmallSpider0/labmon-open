@@ -1603,13 +1603,13 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
         out_ok, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_ex]}],
                                          {"h_slow": vs_cut_ok})
         self.assertEqual(len(out_ok), 1)
-        # 截止 70m（< 72m）→ 拒绝 h_slow 并产出 borrow_cut 归因
+        # 截止 70m（< 72m）→ 拒绝 h_slow 并产出 host_cut 归因
         vs_cut_no = dict(view((0, 48), cut=(70, True)), model="A6000")
         rs_cut = {}
         out_no, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h_slow"], "jobs": [r_ex]}],
                                          {"h_slow": vs_cut_no}, reasons=rs_cut)
         self.assertEqual(out_no, [])
-        self.assertTrue(any(r["k"] == "borrow_cut" and r["at"] == round(now + 70 * 60) for r in rs_cut.get("q") or ()))
+        self.assertTrue(any(r["k"] == "host_cut" and r["at"] == round(now + 70 * 60) for r in rs_cut.get("q") or ()))
 
     def test_cross_host_running_prog_min_aggregation(self):
         # 推演机 h1 本机未跑 longjob，同伴机 h2 正在跑 longjob_s1 且 status.json 带 prog_min=180
@@ -1708,8 +1708,8 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
         # 预审 P1-2/P1-3/P1-6/P2-8：有限性/下界守卫、static_cap sub 随大 n 更新、零等待不误报、is_gpu 复用 job_ngpu
         now = T
         # 1) clean_eta_reasons / merge_eta_reasons：n=0.2/at=0.2 不产出 0，static_cap 合并同步更新 sub
-        self.assertEqual(self.m.clean_eta_reasons([{"k": "ext_busy", "n": 0.2}, {"k": "borrow_cut", "at": 0.2}]),
-                         [{"k": "ext_busy"}, {"k": "borrow_cut"}])
+        self.assertEqual(self.m.clean_eta_reasons([{"k": "ext_busy", "n": 0.2}, {"k": "host_cut", "at": 0.2}]),
+                         [{"k": "ext_busy"}, {"k": "host_cut"}])
         merged = self.m.merge_eta_reasons([[{"k": "static_cap", "sub": "ram", "n": 2}], [{"k": "static_cap", "sub": "vram", "n": 10}]])
         self.assertEqual(merged, [{"k": "static_cap", "n": 10, "sub": "vram"}])
         # 2) fallback_run_end / _RoomHost / run_tot 有限性守卫（不抛 OverflowError、不混入 nan/0m）

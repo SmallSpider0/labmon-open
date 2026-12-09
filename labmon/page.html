@@ -784,7 +784,7 @@ function kpis() {
       main: esc(etaReasonShort(r) || "推演因素"),
       val: "",
       sub: esc(text),
-      level: r.k === "ext_busy" || r.k === "borrow_cut" || r.k === "unknown_run" ? "warn" : "",
+      level: r.k === "ext_busy" || r.k === "host_cut" || r.k === "unknown_run" ? "warn" : "",
     })).join(""), projReasons.length));
   }
   if (busy.length) {

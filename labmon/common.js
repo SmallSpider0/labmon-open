@@ -2406,7 +2406,7 @@ function etaReasonText(r) {
   const n = nRaw != null && nRaw > 0 ? Math.round(nRaw) : 0;
   if (r.k === "ext_busy") return n ? `外部进程/预留占用 ${n} 张卡，可用算力减少` : "存在外部占卡，可用算力减少";
   if (r.k === "unknown_run") return n ? `有 ${n} 个未知时长在跑任务，推演按统计寿命估时释放` : "有未知时长在跑任务，推演按统计寿命估时释放";
-  if (r.k === "borrow_cut") {
+  if (r.k === "host_cut") {
     const atRaw = finiteNum(r.at);
     const at = atRaw != null && atRaw > 0 && Number.isFinite(new Date(atRaw * 1000).getTime()) ? `将于 ${ts(atRaw)} ` : "";
     return n ? `有 ${n} 台临期/借用主机${at}退场，后半程算力减少` : `临期/借用主机${at}退场，后半程算力减少`;
@@ -2419,7 +2419,7 @@ function etaReasonShort(r) {
   if (!r || typeof r !== "object") return "";
   if (r.k === "ext_busy") return "外部占卡";
   if (r.k === "unknown_run") return "未知时长占位";
-  if (r.k === "borrow_cut") return "临期主机退场";
+  if (r.k === "host_cut") return "临期主机退场";
   if (r.k === "fair_share") return "公平份额分流";
   if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_SHORT[r.sub]) || "资源封顶";
   return "";

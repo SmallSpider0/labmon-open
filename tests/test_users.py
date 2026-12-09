@@ -2986,7 +2986,7 @@ worker_home = "/data/w"
         boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
         alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
         raw_reasons = [
-            {"k": "borrow_cut", "n": 1, "at": int(T0 + 3600), "secret": "bob-private-host"},
+            {"k": "host_cut", "n": 1, "at": int(T0 + 3600), "secret": "bob-private-host"},
             {"k": "evil_kind", "n": 9, "text": "bob-secret-proj"},
             {"k": "static_cap", "sub": "ram", "n": 5},
         ]
@@ -3041,7 +3041,7 @@ worker_home = "/data/w"
             lanes_u = st_u["plan"]["lanes"]
             self.assertEqual(len(lanes_u), 1)
             self.assertEqual(lanes_u[0]["eta_reasons"], [
-                {"k": "borrow_cut", "n": 1, "at": int(T0 + 3600)},
+                {"k": "host_cut", "n": 1, "at": int(T0 + 3600)},
                 {"k": "static_cap", "n": 5, "sub": "ram"},
             ])
         for va in (va1, va2):

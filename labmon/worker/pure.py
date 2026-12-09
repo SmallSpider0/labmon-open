@@ -2167,7 +2167,7 @@ def waiting_gpu_n(w):
     return None
 
 
-ETA_REASON_KEYS = ("ext_busy", "unknown_run", "borrow_cut", "fair_share", "static_cap")
+ETA_REASON_KEYS = ("ext_busy", "unknown_run", "host_cut", "fair_share", "static_cap")
 ETA_REASON_SUBS = ("ram", "cpu", "vram", "card_cap", "tag")
 _ETA_REASON_RANK = {k: i for i, k in enumerate(ETA_REASON_KEYS)}
 
@@ -2191,7 +2191,7 @@ def clean_eta_reasons(items, limit=3):
             if ni >= 1:
                 rec["n"] = ni
         at = x.get("at")
-        if k == "borrow_cut" and isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and at > 0:
+        if k == "host_cut" and isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and at > 0:
             ai = int(round(at))
             if ai >= 1:
                 rec["at"] = ai

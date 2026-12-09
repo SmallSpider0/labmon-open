@@ -9,7 +9,7 @@
   "schema": 2, "id": "a1", "title": "A1 实验监控", "generated": 1793776260.1,
   "refresh": 60, "interval": 120,
   "all_done_ts": 1793970791.0,                 // 各车道完成时间的最大值（排不上、不知道时长的车道没有完成时间，不计；有临时主机车道还在准备（lanes[].prep）时为 null，#576）；只在项目页快照，工作台的 projects[] 没有它
-  "eta_reasons": [{"k": "borrow_cut", "n": 1, "at": 1793960000}],   // 可选（#920）：主导项目「全部完成」的最晚车道合并 Top 3 结构化瓶颈归因（白名单枚举 k ∈ ext_busy|unknown_run|borrow_cut|fair_share|static_cap 与纯数字/Unix 秒，零自由文本与他人隐私）
+  "eta_reasons": [{"k": "host_cut", "n": 1, "at": 1793960000}],   // 可选（#920）：主导项目「全部完成」的最晚车道合并 Top 3 结构化瓶颈归因（白名单枚举 k ∈ ext_busy|unknown_run|host_cut|fair_share|static_cap 与纯数字/Unix 秒，零自由文本与他人隐私）
   "no_work_since": null,                       // 暂时没实验（清单里没有待办、worker 上也没有本项目在跑在等的）的起点：最后一个任务跑完的时刻；
                                                // 这时本项目不报主机的事（常驻主机 host_down、外租 host_expiring、disk_low、idle），往清单里加任务就接着跑
   "lan": {"ok": false, "since": 1793776000, "checked": 1793776260},   // 只在本机不在内网时有（lan.check）：这轮没连 ssh，数据是离开前的，

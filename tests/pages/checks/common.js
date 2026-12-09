@@ -1148,8 +1148,8 @@ module.exports = function register(ctx) {
     }
     const boolExt = run(P, `etaReasonText({k: "ext_busy", n: true})`);
     const arrExt = run(P, `etaReasonText({k: "ext_busy", n: [2]})`);
-    const boolCut = run(P, `etaReasonText({k: "borrow_cut", n: true, at: true})`);
-    const bigCut = run(P, `etaReasonText({k: "borrow_cut", n: 1, at: 1e15})`);
+    const boolCut = run(P, `etaReasonText({k: "host_cut", n: true, at: true})`);
+    const bigCut = run(P, `etaReasonText({k: "host_cut", n: 1, at: 1e15})`);
     ok(boolExt === "存在外部占卡，可用算力减少" && arrExt === "存在外部占卡，可用算力减少", `布尔/数组 n 不得穿透：${boolExt} / ${arrExt}`);
     ok(boolCut === "临期/借用主机退场，后半程算力减少", `布尔 n/at 不得穿透：${boolCut}`);
     ok(bigCut === "有 1 台临期/借用主机退场，后半程算力减少" && !bigCut.includes("NaN"), `越界 at 不得吐出 NaN：${bigCut}`);
