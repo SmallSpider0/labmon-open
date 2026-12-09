@@ -1770,7 +1770,7 @@ class EtaP0HeteroAndFallbackTest(UnitBase):
                   {"root": "/r/p", "queue": "jobs/q.txt", "project": "pa", "jobs": [],
                    "eta_reasons": [{"k": "ext_busy", "n": 2}, {"k": "bad", "n": 1}]}
               ]}, "running": [], "waiting": []}
-        st_path.write_text(json.dumps(st), encoding="utf-8")
+        write_atomic(st_path, json.dumps(st))
         wv_map = PR.worker_view(str(st_path), 180)
         wv_k = os.path.normcase(os.path.normpath(os.path.join("/r/p", "jobs/q.txt")))
         wv = wv_map[wv_k]

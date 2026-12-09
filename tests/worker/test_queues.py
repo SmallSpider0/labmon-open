@@ -591,7 +591,7 @@ class SharedClaimTest(UnitBase):
         q, = self.hosts.queues({"s": (["# labmon: par=%d" % par] if par else []) + lines}, "pa")
         d = self.hosts.home / "hosts" / "pool:a100" / "shared"
         d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+        write_atomic(d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         os.makedirs(q["state"], exist_ok=True)
         return q
 
@@ -667,7 +667,7 @@ class SharedClaimTest(UnitBase):
         q, = self.hosts.queues({"s": ["j1|true   # gpus=0", "j2|true   # gpus=0"]}, "pa")
         d = self.hosts.home / "hosts" / "t" / "queues"
         d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+        write_atomic(d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         locked, real_lock = [], self.m.queue.list_lock
 
         def lock_spy(qq, *a, **kw):
@@ -719,7 +719,7 @@ class SharedClaimTest(UnitBase):
         q, = self.hosts.queues({"s": ["# labmon: par=2", "j1|true   # gpus=0", "j2|sleep 30   # gpus=0", "j3|sleep 30   # gpus=0"]}, "pa")
         d = self.hosts.home / "hosts" / "domain" / "shared"
         d.mkdir(parents=True, exist_ok=True)
-        (d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json")).write_text(json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+        write_atomic(d / (self.m.qslug(q["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         os.makedirs(q["state"], exist_ok=True)
         x = self.hosts.worker("x")
         for w, claim in ((self.w, [{"pool": "domain", "projects": ["pa"]}]), (self.o, [{"pool": "domain", "projects": ["pa"]}]),
@@ -1280,9 +1280,13 @@ class SharedBacklogTest(UnitBase):
         self.hosts.register("x", "sx", "pa")
         seen = []
         for newer in ("o", "t"):                                                     # 依次让 o、t 的状态更新（dep_where 选到哪台都一样）
-            st, so = self.rounds(fc="t")
-            if newer == "t":
-                with mock.patch.object(self.m.pure, "backlog_host", return_value="t"):
+            st, _ = self.rounds(fc="t")
+            self.hosts.advance(1)
+            with mock.patch.object(self.m.pure, "backlog_host", return_value="t"):
+                if newer == "o":
+                    self.o.peer_t, self.o.plan_key = 0, None
+                    self.tick(self.o)
+                else:
                     self.w.peer_t, self.w.plan_key = 0, None
                     st = self.tick(self.w)
             self.assertTrue(st["shared_lists"][0]["fc"])
@@ -2179,7 +2183,7 @@ class ParallelListTest(UnitBase):
         # pause --now：并行清单在跑的几行各停各的、各自重排，current 清空，之后不再加行
         self.setup_list(self.lines(3, par=3))
         f = self.hosts.home / "hosts" / "t" / "queues" / "s.json"
-        f.write_text(json.dumps(dict(json.loads(f.read_text()), stop="term")))
+        write_atomic(f, json.dumps(dict(json.loads(f.read_text(encoding="utf-8")), stop="term")))
         self.w.tick(self.w.registry(), True)
         self.assertEqual(len(self.w.running), 3)
         out = io.StringIO()

@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import posixpath
-import time
 from pathlib import Path
 
 from . import caps as CP
@@ -19,6 +18,7 @@ from . import health as HL
 from . import lease as LS
 from . import projects as PJ
 from . import users as U
+from . import util
 from .records import tell
 from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
@@ -757,7 +757,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
 
     # 1.5 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）；
     # 池外借用代领机与带受限 shared_scope 的主机按任务所属 project 经唯一 consumes(st, pid, project) 过滤，防跨项目能力误算
-    now_ts = float(now) if now is not None else time.time()
+    now_ts = float(now) if now is not None else util.now()
     member_caps: list[tuple[str, int, bool, bool, dict | None]] = []
     if hviews is not None:
         for hv in hviews:
@@ -1765,7 +1765,7 @@ def queue_text(p: dict) -> str:
 def status_text(pcfg: dict, snap: dict | None, *, own: bool = False, projects: set[str] | None = None, now: float | None = None) -> str:
     """`labmon worker status pool[:<id>]` 排版输出：池摘要、共享队列统计、各主机在线/空卡/负载、池里的共享清单、当前份额摘要。
     own=True 或传了 projects 时只列允许项目的清单（他人清单仅列聚合计数），主机负载用脱敏 other_load_text，绝不泄露他人项目名与路径。"""
-    now = time.time() if now is None else now
+    now = util.now() if now is None else now
     snap = snap or {}
     pid, phid = pcfg["id"], pcfg["host_id"]
     mode = "独占（仅经池入口提交）" if pcfg.get("exclusive", True) else "开放（允许直投单台）"

@@ -381,14 +381,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             ["# par=2", "m1|echo 1  # after=ghost", "m2|echo 2  # after=ghost", "ok1|echo 3"],
         )
         st_file = Path(self.tmp.name) / "status.json"
-        st_file.write_text(json.dumps({
+        write_atomic(st_file, json.dumps({
             "t": now,
             "queues": [{"root": str(self.root), "jobs": "jobs/q.txt", "par": 2}],
             "waiting": [
                 {"root": str(self.root), "queue": "jobs/q.txt", "name": "m1", "dep": "missing", "why": "找不到等的 ghost"},
                 {"root": str(self.root), "queue": "jobs/q.txt", "name": "m2", "dep": "missing", "why": "找不到等的 ghost"},
             ],
-        }), encoding="utf-8")
+        }))
         wv = P.worker_view(str(st_file), 180)
         k = os.path.normcase(os.path.normpath(os.path.join(str(self.root), "jobs/q.txt")))
         raw_q = P.queue_gpu_queue({"id": "q1", "type": "gpu_queue", "root": str(self.root), "jobs": "jobs/q.txt", "logs": "logs", "worker": wv[k], "me": "h1"})
@@ -854,9 +854,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         # 上游登记到 m1，下游登记到共享车道
         up_reg = hosts.home / "hosts" / "m1" / "queues"
         up_reg.mkdir(parents=True, exist_ok=True)
-        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
-            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
-        )
+        write_atomic(up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}))
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
         (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
@@ -1097,9 +1095,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         for hid, qx in (("m1", q_old), ("m2", q_new)):
             rdir = hosts.home / "hosts" / hid / "queues"
             rdir.mkdir(parents=True, exist_ok=True)
-            (rdir / (hosts.m.qslug(qx["root"], "jobs/q.txt") + ".json")).write_text(
-                json.dumps({"root": qx["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
-            )
+            write_atomic(rdir / (hosts.m.qslug(qx["root"], "jobs/q.txt") + ".json"), json.dumps({"root": qx["root"], "jobs": "jobs/q.txt", "project": "p1"}))
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
         (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
@@ -1357,14 +1353,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             ["# par=2", "b1|echo 1  # after=prep_bad,quiet_fail", "b2|echo 2  # after=other_p/ghost", "free1|echo 3"],
         )
         st_file = Path(self.tmp.name) / "blk2_status.json"
-        st_file.write_text(json.dumps({
+        write_atomic(st_file, json.dumps({
             "t": now,
             "queues": [{"root": str(root_s), "jobs": "jobs/q.txt", "par": 2}],
             "waiting": [
                 {"root": str(root_s), "queue": "jobs/q.txt", "name": "b1", "dep": "failed", "why": "等的 prep_bad、quiet_fail 跑失败了"},
                 {"root": str(root_s), "queue": "jobs/q.txt", "name": "b2", "dep": "missing", "why": "找不到等的 other_p/ghost"},
             ],
-        }), encoding="utf-8")
+        }))
         wv = P.worker_view(str(st_file), 180)
         k = os.path.normcase(os.path.normpath(os.path.join(str(root_s), "jobs/q.txt")))
         raw_s = P.queue_gpu_queue({"id": "qs", "type": "gpu_queue", "root": str(root_s), "jobs": "jobs/q.txt", "logs": "logs", "worker": wv[k], "me": "m1"})
@@ -1398,14 +1394,14 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         root_wc = Path(self.tmp.name) / "wc_cyc"
         _make_shared_queue_dir(root_wc, ["# par=2", "c1|echo 1  # after=c2", "c2|echo 2  # after=c1", "tail1|echo 3"])
         st_file = Path(self.tmp.name) / "wc_status.json"
-        st_file.write_text(json.dumps({
+        write_atomic(st_file, json.dumps({
             "t": now,
             "queues": [{"root": str(root_wc), "jobs": "jobs/q.txt", "par": 2}],
             "waiting": [
                 {"root": str(root_wc), "queue": "jobs/q.txt", "name": "c1", "dep": "cycle", "why": "依赖成环：c1 -> c2 -> c1"},
                 {"root": str(root_wc), "queue": "jobs/q.txt", "name": "c2", "dep": "cycle", "why": "依赖成环：c2 -> c1 -> c2"},
             ],
-        }), encoding="utf-8")
+        }))
         wv = P.worker_view(str(st_file), 180)
         k = os.path.normcase(os.path.normpath(os.path.join(str(root_wc), "jobs/q.txt")))
         raw_wc = P.queue_gpu_queue({"id": "exp:train", "type": "gpu_queue", "root": str(root_wc), "jobs": "jobs/q.txt", "logs": "logs", "worker": wv[k], "me": "h1"})
@@ -1467,9 +1463,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
         Path(q_up["state"], "prep_fail.failed").write_text("", encoding="utf-8")
         up_reg = hosts.home / "hosts" / "m1" / "queues"
         up_reg.mkdir(parents=True, exist_ok=True)
-        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
-            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
-        )
+        write_atomic(up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}))
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
         (sh_dir / (hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
@@ -1604,9 +1598,7 @@ class SharedDepStallIntegrationTest(unittest.TestCase):
             os.makedirs(qx["state"], exist_ok=True)
         up_reg = hosts.home / "hosts" / "m1" / "queues"
         up_reg.mkdir(parents=True, exist_ok=True)
-        (up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json")).write_text(
-            json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}), encoding="utf-8",
-        )
+        write_atomic(up_reg / (hosts.m.qslug(q_up["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q_up["root"], "jobs": "jobs/q.txt", "project": "p1"}))
         sh_dir = hosts.home / "hosts" / host_id / "shared"
         sh_dir.mkdir(parents=True, exist_ok=True)
         for qx in (q_cyc, q_wl):

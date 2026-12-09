@@ -773,7 +773,7 @@ class DeadDepParallelWindowTest(UnitBase):
             for w_item in st_old["waiting"]:
                 w_item.pop("win_deadlock", None)
             old_sf = Path(self.hosts.d, "old_worker_status.json")
-            old_sf.write_text(json.dumps(st_old), encoding="utf-8")
+            write_atomic(old_sf, json.dumps(st_old))
             wv_old = P.worker_view(str(old_sf), 180)
             self.assertFalse(wv_old[k_par]["win_deadlock"])
             self.assertTrue(wv_old[k_wl]["win_deadlock"])
@@ -857,14 +857,10 @@ class DeadDepParallelWindowTest(UnitBase):
         )
         m1_reg = self.hosts.home / "hosts" / "t" / "queues"
         m1_reg.mkdir(parents=True, exist_ok=True)
-        (m1_reg / (self.hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json")).write_text(
-            json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8",
-        )
+        write_atomic(m1_reg / (self.hosts.m.qslug(q_dn["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q_dn["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         m2_reg = self.hosts.home / "hosts" / "m2" / "queues"
         m2_reg.mkdir(parents=True, exist_ok=True)
-        (m2_reg / (self.hosts.m.qslug(q_priv["root"], "jobs/q.txt") + ".json")).write_text(
-            json.dumps({"root": q_priv["root"], "jobs": "jobs/q.txt", "project": "pa"}), encoding="utf-8",
-        )
+        write_atomic(m2_reg / (self.hosts.m.qslug(q_priv["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q_priv["root"], "jobs": "jobs/q.txt", "project": "pa"}))
         launched1, launched2 = [], []
         with mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
              mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
@@ -978,9 +974,8 @@ class DeadDepParallelWindowTest(UnitBase):
         for qx in (q_m2, q_m3, q_m1, q_m1_2hop, q_m1_fresh):
             os.makedirs(qx["state"], exist_ok=True)
         launched1, launched2, launched3 = [], [], []
-        cur_t = [t0]
-        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
-             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+        self.hosts.clock.set(t0)
+        with mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
              mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
              mock.patch.object(w3, "launch", _fake_launch_factory(w3, launched3)), \
              mock.patch.object(w1, "alive_job", lambda j: True), \
@@ -997,7 +992,7 @@ class DeadDepParallelWindowTest(UnitBase):
             self.assertIn(("pa", "brand_new"), w1.dep_miss)
 
             # 时刻 T0 + 30s：brand_new 在 m3 上新出现，应立即清除 dep_miss 且不误判缺失
-            cur_t[0] = t0 + 30
+            self.hosts.clock.set(t0 + 30)
             q_m3_new, = self.hosts.queues({"m3_new": ["brand_new|true   # gpus=0 after=r2"]}, "pa")
             os.makedirs(q_m3_new["state"], exist_ok=True)
             for w, qs in ((w3, [q_m3, q_m3_new]), (w2, [q_m2]), (w1, [q_m1, q_m1_2hop, q_m1_fresh])):
@@ -1008,7 +1003,7 @@ class DeadDepParallelWindowTest(UnitBase):
 
             # 时刻 T0 + DEP_MISS_S + 15s：远端 typo 与两跳 typo2 均满宽限期 -> m1 跳过 d1/d2 与 e1/e2 并放行 free1/free2；
             # brand_new 依赖 r2->typo2 亦随之传播，但先核对 d1/d2 与 e1/e2 的根因均为准确远端缺失任务
-            cur_t[0] = t0 + self.hosts.m.DEP_MISS_S + 15
+            self.hosts.clock.set(t0 + self.hosts.m.DEP_MISS_S + 15)
             for w, qs in ((w3, [q_m3]), (w2, [q_m2]), (w1, [q_m1, q_m1_2hop])):
                 w.peer_t = -1e9
                 w.tick(qs, True)
@@ -1026,7 +1021,7 @@ class DeadDepParallelWindowTest(UnitBase):
             w4.peer_t = -1e9
             w4.tick([q_off], True)
             st4 = json.loads(Path(w4.p.status).read_text(encoding="utf-8"))
-            st4["t"] = cur_t[0] - (self.hosts.m.STATUS_STALE_S + 60)
+            st4["t"] = self.hosts.now() - (self.hosts.m.STATUS_STALE_S + 60)
             write_atomic(Path(w4.p.status), json.dumps(st4))
             q_m1_off, = self.hosts.queues({"m1_off": ["# labmon: par=2", "g1|true   # gpus=0 after=off_mid", "g2|true   # gpus=0 after=off_mid", "free_off|true   # gpus=0"]}, "pa")
             os.makedirs(q_m1_off["state"], exist_ok=True)
@@ -1077,14 +1072,13 @@ class DeadDepPreReviewRegressionTest(UnitBase):
             "id": "dl2", "kind": "deadline", "at": t0 + 1800, "until": t0 + 3600, "t": int(t0), "why": "临时截止",
         }]))
         launched1, launched2 = [], []
-        cur_t = [t0]
-        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
-             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+        self.hosts.clock.set(t0)
+        with mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
              mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
              mock.patch.object(w1, "alive_job", lambda j: True), \
              mock.patch.object(w2, "alive_job", lambda j: True):
             for step in (0, 30, self.hosts.m.DEP_MISS_S + 60, 3 * self.hosts.m.DEP_MISS_S):
-                cur_t[0] = t0 + step
+                self.hosts.clock.set(t0 + step)
                 for w, qs in ((w2, [q_m2a, q_m2b]), (w1, [q_dn, q_dn2])):
                     w.peer_t = -1e9
                     w.tick(qs, step == 0)
@@ -1114,14 +1108,13 @@ class DeadDepPreReviewRegressionTest(UnitBase):
         for qx in (q_m2, q_dn):
             os.makedirs(qx["state"], exist_ok=True)
         launched1, launched2 = [], []
-        cur_t = [t0]
-        with mock.patch("labmon.worker.common.time.time", side_effect=lambda: cur_t[0]), \
-             mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
+        self.hosts.clock.set(t0)
+        with mock.patch.object(w1, "launch", _fake_launch_factory(w1, launched1)), \
              mock.patch.object(w2, "launch", _fake_launch_factory(w2, launched2)), \
              mock.patch.object(w1, "alive_job", lambda j: True), \
              mock.patch.object(w2, "alive_job", lambda j: True):
             for step in (0, self.hosts.m.DEP_MISS_S + 30):
-                cur_t[0] = t0 + step
+                self.hosts.clock.set(t0 + step)
                 for w, qs in ((w2, [q_m2]), (w1, [q_dn])):
                     w.peer_t = -1e9
                     w.tick(qs, step == 0)
@@ -1134,7 +1127,7 @@ class DeadDepPreReviewRegressionTest(UnitBase):
             self.assertIn(["pa", "typo"], [x[:2] for x in st2["dep_miss"]])
             # m2 改对 after=（typo 不再被等）：下一轮两边都不再计时，m1 不靠自己旧值续命
             Path(q_m2["root"], "jobs", "q.txt").write_text("mid|true   # gpus=0 est_min=600\n", encoding="utf-8")
-            cur_t[0] += 10
+            self.hosts.advance(10)
             for w, qs in ((w2, [q_m2]), (w1, [q_dn])):
                 w.peer_t = -1e9
                 w.tick(qs, False)

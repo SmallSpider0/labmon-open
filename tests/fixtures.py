@@ -553,16 +553,119 @@ def no_git_env(case=None):
     return p
 
 
-def no_host(d: Path) -> dict:
+def touch_changed(path: Path | str, text: str | bytes | None = None) -> Path:
+    """经 state.write_atomic 写或原地刷新被缓存读的文件，并保证 worker.pure.file_sig(path) 必然变化（#897 T2）。
+    即使连续两次内容字节数相同且落在同一文件系统时间戳粒度（或复用同 inode），也会自动推进 mtime 确保缓存必失效。"""
+    from labmon.state import write_atomic
+    from labmon.worker.pure import file_sig
+
+    p = Path(path)
+    before = file_sig(p) if p.exists() else None
+    if text is None:
+        payload: str | bytes = p.read_bytes() if p.exists() else b""
+    else:
+        payload = text
+    write_atomic(p, payload)
+    if before is not None:
+        after = file_sig(p)
+        step_ns = 10_000_000
+        for _ in range(6):
+            if after != before:
+                break
+            st = os.stat(p)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + step_ns))
+            after = file_sig(p)
+            step_ns *= 10
+    return p
+
+
+def no_host(
+    d: Path,
+    *,
+    disk_free_gb: float | str | None = 200,
+    disk_total_gb: float | str | None = None,
+) -> dict:
     """worker 读主机现状的四处（/proc 的用量与内存、cgroup 的上限、容器根盘、本地盘余量）与宿主机隔离：测试不读跑测试的这台机器
     （Linux 上 CI 机器的 /proc 与 cgroup 是真的，内存上限只有几 GiB，任务全都放不下；macOS 上本来就没有；根盘不指走的话 LocalDisk 会扫这台的 /；
-    宿主机 /tmp 空间不足时会误触发磁盘闸门）。要假数据的用例另给 LABMON_PROC、LABMON_CGROUP、LABMON_ROOTFS、LABMON_FAKE_DISK_FREE_GB。"""
-    return {
+    宿主机 /tmp 空间不足时会误触发磁盘闸门）。要假数据的用例可传 disk_free_gb / disk_total_gb 或另给 LABMON_PROC、LABMON_CGROUP、LABMON_ROOTFS。"""
+    env = {
         "LABMON_PROC": str(d / "noproc"),
         "LABMON_CGROUP": str(d / "nocg"),
         "LABMON_ROOTFS": str(d / "noroot"),
-        "LABMON_FAKE_DISK_FREE_GB": "200",
+        "LABMON_FAKE_DISK_FREE_GB": "" if disk_free_gb is None else str(disk_free_gb),
     }
+    if disk_total_gb is not None:
+        env["LABMON_FAKE_DISK_TOTAL_GB"] = str(disk_total_gb)
+    return env
+
+
+@contextlib.contextmanager
+def fake_disk_free(free_gb: float | str | None, *, total_gb: float | str | None = None):
+    """临时覆盖本地盘余量测试缝（LABMON_FAKE_DISK_FREE_GB / LABMON_FAKE_DISK_TOTAL_GB），退出时精确恢复原值（#897 T2）。
+    传 free_gb=None 或空串时暂时关闭假盘余量（用于测试真实回退路径）。"""
+    keys = ("LABMON_FAKE_DISK_FREE_GB", "LABMON_FAKE_DISK_TOTAL_GB")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ["LABMON_FAKE_DISK_FREE_GB"] = "" if free_gb is None else str(free_gb)
+        if total_gb is None:
+            os.environ.pop("LABMON_FAKE_DISK_TOTAL_GB", None)
+        else:
+            os.environ["LABMON_FAKE_DISK_TOTAL_GB"] = str(total_gb)
+        yield
+    finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
+@contextlib.contextmanager
+def fake_drive_mount(path: Path | str, *, mounted: bool, dev_id: int = 200, root_dev_id: int = 100):
+    """临时打桩云盘目录的挂载判定（os.path.ismount 与 os.stat.st_dev），保留真实 os.stat_result（st_mode/存在性等），
+    消除宿主机 /tmp 或 Windows 盘符挂载环境依赖（#897 T2）。"""
+    import stat
+    from unittest import mock
+
+    target = os.path.normcase(os.path.abspath(str(path)))
+    root_norm = os.path.normcase(os.path.abspath("/"))
+    ancestors: set[str] = set()
+    cur = target
+    while cur and cur not in ancestors:
+        ancestors.add(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    real_ismount = os.path.ismount
+    real_stat = os.stat
+
+    def _with_dev(real_res: os.stat_result, new_dev: int) -> os.stat_result:
+        vals = list(real_res)
+        vals[stat.ST_DEV] = new_dev
+        return os.stat_result(vals)
+
+    def _ismount(p):
+        norm = os.path.normcase(os.path.abspath(str(p)))
+        if norm == target:
+            return bool(mounted)
+        if not mounted and norm in ancestors:
+            return False
+        return real_ismount(p)
+
+    def _stat(p, *args, **kwargs):
+        real_res = real_stat(p, *args, **kwargs)
+        if not args and not kwargs and isinstance(p, (str, os.PathLike)):
+            norm = os.path.normcase(os.path.abspath(str(p)))
+            if norm == target:
+                return _with_dev(real_res, dev_id if mounted else root_dev_id)
+            if str(p) == "/" or norm == root_norm:
+                return _with_dev(real_res, root_dev_id)
+        return real_res
+
+    with mock.patch.object(os.path, "ismount", side_effect=_ismount), \
+            mock.patch.object(os, "stat", side_effect=_stat):
+        yield
 
 
 def worker_env(d: Path, **extra: str) -> dict:
@@ -639,18 +742,44 @@ def worker_module(d: Path, **extra: str):
 
 # ---------- 多主机 ----------
 class Clock:
-    """可推进与可冻结的时钟：顶替一份 worker 模块里的 time（只换这一份，别的模块和测试代码照旧）。
-    默认跟随真时间加上 offset（保持存量用例兼容）；传 frozen=True/fixed=<epoch> 或调用 freeze() 进入冻结模式，
-    time() 仅在 advance()/set() 时推进，彻底消除墙钟抖动与同 tick 竞态（#897 1a）。"""
+    """默认冻结、可显式推进的统一测试时钟：同时支持驱动 worker 模块的 ``time`` 与看板侧 ``labmon.util.now()``（#897 T2）。
+    缺省 ``frozen=True``（仅 ``advance()`` / ``set()`` 推进，消除墙钟抖动与同 tick 竞态）；显式传 ``frozen=False`` 保留真时间加 offset 兼容模式。
+    经 ``with Clock(...) as clk:`` 或 ``clk.install(case)`` 挂接看板 ``util.now()``，退出或用例清理时自动幂等卸载、绝不泄漏。"""
 
-    def __init__(self, *, frozen: bool = False, fixed: float | None = None):
+    def __init__(self, *, frozen: bool = True, fixed: float | None = None, bind_board: bool = False):
         self.offset = 0.0
+        self._board_restore = None
         if fixed is not None:
             self._frozen: float | None = float(fixed)
         elif frozen:
             self._frozen = float(time.time())
         else:
             self._frozen = None
+        if bind_board:
+            self.install()
+
+    def install(self, case=None) -> "Clock":
+        """将当前时钟同步挂接到看板唯一取时刻接缝 ``labmon.util.now()``；传入 ``case`` 自动注册 ``addCleanup`` 防泄漏。"""
+        if self._board_restore is None:
+            from labmon import util as _util
+            self._board_restore = _util.set_clock(self.time)
+        if case is not None:
+            case.addCleanup(self.uninstall)
+        return self
+
+    def uninstall(self) -> None:
+        """幂等卸载对看板 ``labmon.util.now()`` 的挂接。"""
+        restore = self._board_restore
+        if restore is not None:
+            self._board_restore = None
+            restore()
+
+    def __enter__(self) -> "Clock":
+        self.install()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.uninstall()
 
     def freeze(self, t: float | None = None) -> float:
         self._frozen = float(self.time() if t is None else t)
@@ -669,10 +798,10 @@ class Clock:
         return self.time()
 
     def advance(self, s: float) -> float:
+        ds = float(s)
+        self.offset += ds
         if self._frozen is not None:
-            self._frozen += float(s)
-        else:
-            self.offset += float(s)
+            self._frozen += ds
         return self.time()
 
     def time(self) -> float:
@@ -683,7 +812,7 @@ class Clock:
 
 
 class Hosts:
-    """多主机：共享一个临时 HOME（共享盘上的 worker_home，各台在 hosts/<主机>/ 下）的几台 worker，同一个可推进/可冻结的时钟。
+    """多主机：共享一个临时 HOME（共享盘上的 worker_home，各台在 hosts/<主机>/ 下）的几台 worker，同一个默认冻结、可推进的时钟。
     不起 worker 进程、直接调函数；worker 模块只有一份（各台跑的是同一个 labmon_worker.py），每台是一个 Worker。
     模块级的东西因此也只有一份：本地盘 ``LOCAL``、单元目录 ``SLOTS``、``LABMON_GPUS`` 各台共用，真实环境里每个容器各有一份；
     测本地依赖、按卡的逻辑时别拿它当几台独立的容器。
@@ -695,17 +824,41 @@ class Hosts:
     - ``usage(host, rows)``：在一台的 usage.jsonl 后面接几行（各台 load_hist 一起读）
     - ``queues({名: [清单行]}, project=None)``：建清单并按登记的样子载入，项目缺省同清单名；清单在 HOME 旁边，各台都能登记
     - ``register(host, 名, project=None)``：把 ``queues`` 建的那条清单经 state.write_atomic 登记到一台（写 hosts/<主机>/queues/<名>.json，同 worker add）
-    - ``freeze(t=None)``：冻结时钟；``advance(s)``：时钟往前推 s 秒；``now()``：现在（各台眼里的）
+    - ``freeze(t=None)``：冻结时钟；``advance(s)``：时钟往前推 s 秒；``now()``：现在（各台眼里的）；``bind_board(case)``：联动看板 ``util.now()``
     """
 
-    def __init__(self, d: Path, *, frozen: bool = False, fixed: float | None = None, **extra: str):
+    def __init__(
+        self,
+        d: Path,
+        *,
+        frozen: bool = True,
+        fixed: float | None = None,
+        case=None,
+        bind_board: bool = False,
+        **extra: str,
+    ):
         self.d = d
         self.m = worker_module(d, **extra)
         self.clock = Clock(frozen=frozen, fixed=fixed)
         self.m.time = self.clock
+        if case is not None:
+            self.clock.install(case)
+        elif bind_board:
+            self.clock.install()
         self.home = Path(self.m.HOME)
         self.ws: dict = {}
         self.made: list = []          # 建过的每一台（同一主机重建的旧 Worker 也在），close 收它们放行的任务
+
+    def bind_board(self, case=None) -> Clock:
+        """将当前多主机时钟同步挂接到看板 ``labmon.util.now()``。"""
+        return self.clock.install(case)
+
+    def __enter__(self) -> "Hosts":
+        self.clock.install()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def now(self) -> float:
         return self.clock.time()
@@ -726,7 +879,7 @@ class Hosts:
         from labmon.state import write_atomic
         d = self.home / "hosts" / host
         f = d / "status.json"
-        write_atomic(f, json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
+        touch_changed(f, json.dumps(fake_status(**dict({"t": self.now() - age, "host": host}, **fields))))
         if stopped:
             write_atomic(d / "stopped", "")
         else:
@@ -745,17 +898,17 @@ class Hosts:
             f.writelines(json.dumps(r) + "\n" for r in rows)
 
     def queues(self, spec: dict, project: str | None = None) -> list:
-        from labmon.state import write_atomic
         out = []
         for n, lines in spec.items():
-            write_atomic(self.d / n / "jobs" / "q.txt", "\n".join(lines) + "\n")
+            touch_changed(self.d / n / "jobs" / "q.txt", "\n".join(lines) + "\n")
             out.append(self.m.load_queue({"_slug": n, "root": str(self.d / n), "jobs": "jobs/q.txt", "project": project or n}))
         return out
 
     def close(self) -> None:
-        """清理临时目录之前调：各台 ``tick`` 真放行的清单任务还没退出的整组杀掉，并等它们都退出。
+        """清理临时目录之前调：先卸载看板时钟挂接，再把各台 ``tick`` 真放行的清单任务还没退出的整组杀掉并等它们退出。
         任务收尾会往状态目录写 .rc、往日志续写，不等就删目录会报 “Directory not empty”（#185）。
         只认本进程的子进程（waitpid 认不出的跳过：已被回收，或是用例手写的假 PID），不碰别的进程。"""
+        self.clock.uninstall()
         if not hasattr(os, "WNOHANG") or not hasattr(os, "killpg"):
             return
         for w in self.made:
@@ -774,10 +927,9 @@ class Hosts:
                     pass
 
     def register(self, host: str, name: str, project: str | None = None) -> Path:
-        from labmon.state import write_atomic
         d = self.home / "hosts" / host / "queues"
         f = d / (name + ".json")
-        write_atomic(f, json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project or name}))
+        touch_changed(f, json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project or name}))
         return f
 
 

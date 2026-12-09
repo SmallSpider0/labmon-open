@@ -21,10 +21,9 @@ import shlex
 import socket
 import subprocess
 import threading
-import time
-
 from . import caps as CP
 from . import lan as L
+from . import util
 from .config import ConfigError, active_hosts, fmt_time, shell_path
 from .records import log_events
 from .state import load_json, save_json, state_root
@@ -109,7 +108,7 @@ def set_marker(on: bool, why: str) -> None:
     me = ident()
     with _LOCK:
         st = _load()
-        st.update(primary=on, role="primary" if on else "standby", t=round(time.time()))
+        st.update(primary=on, role="primary" if on else "standby", t=round(util.now()))
         save_json(_file(), st)
     log_events([{"kind": "server", "msg": f"这台看板服务（{me}）{'记为主' if on else '记为备用'}：{why}"}])
 
@@ -243,7 +242,7 @@ def op(mode: str, hosts: list[dict] | None = None, me: str | None = None, timeou
                 continue
             r = _run(h, mode, me, timeout)
             if r is not None:
-                out[home] = {**r, "at": time.time()}
+                out[home] = {**r, "at": util.now()}
                 break
     return out
 
@@ -257,7 +256,7 @@ def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = Non
     """按这一轮读到的定主备，记进 server.json；返回 "primary" 或 "standby"。
     readings：{worker_home: [各台读回的]}（同一个 worker_home 下几台都续，哪台读到都算）；hs：这一轮在用主机的 worker_home。
     角色变了记一条；从主变成备用、或发现租约文件写坏了，推一条通知（这时另一台是主，不会重复）。"""
-    t = time.time() if t is None else t
+    t = util.now() if t is None else t
     me = ident()
     with _LOCK:
         st = _load()

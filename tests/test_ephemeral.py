@@ -866,18 +866,13 @@ class EphemeralClientTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 LE.check_drive_mount(p)
             os.makedirs(p)
-            # 未挂载（同级目录且非独立挂载点、与 / 同 st_dev）报错（不依赖宿主机 /tmp 是否独立挂载，#897 1b）
-            st_same = mock.Mock(st_dev=100)
-            with mock.patch.object(os.path, "ismount", return_value=False), \
-                    mock.patch.object(os, "stat", return_value=st_same):
+            # 未挂载（同级目录且非独立挂载点、与 / 同 st_dev）报错（不依赖宿主机 /tmp 是否独立挂载，#897 T2）
+            with FX.fake_drive_mount(p, mounted=False):
                 with self.assertRaises(RuntimeError) as cm:
                     LE.check_drive_mount(p)
                 self.assertIn("未检测到挂载点", str(cm.exception))
             # 是挂载点且与 / 不同文件系统时通过
-            st_drive = mock.Mock(st_dev=200)
-            st_local = mock.Mock(st_dev=100)
-            with mock.patch.object(os.path, "ismount", return_value=True), \
-                    mock.patch.object(os, "stat", side_effect=lambda x: st_drive if x == p else st_local):
+            with FX.fake_drive_mount(p, mounted=True):
                 LE.check_drive_mount(p)
 
             # collect_storage 仅调用 os.statvfs，上限 4 项

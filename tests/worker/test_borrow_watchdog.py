@@ -470,7 +470,7 @@ class VoidTest(UnitBase):
         self.assertEqual((h["void"], stops[-1]), ("独占整机期间有 labmon 之外的进程占 1.5 核", ("h", "term")))
         self.assertIn("单元已停下", self.events("void")[-1]["msg"])
         # note_stop：留 VOID_KEEP_S，过期的清掉；被挤掉的 how 为 squeeze
-        self.w.voided[0]["t"] = time.time() - self.m.VOID_KEEP_S - 1
+        self.w.voided[0]["t"] = self.hosts.now() - self.m.VOID_KEEP_S - 1
         self.w.note_stop(n, "容器内存撞上限", "squeeze")
         self.assertEqual([(v["name"], v["how"]) for v in self.w.voided], [("h", "void"), ("n", "squeeze")])
 

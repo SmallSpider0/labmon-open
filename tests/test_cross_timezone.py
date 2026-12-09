@@ -38,6 +38,7 @@ from labmon import overview as OV  # noqa: E402
 from labmon import probe as PR  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import worker as W  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 from labmon.worker import pure as WP  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -428,7 +429,7 @@ class CrossTimezoneEndToEndTest(unittest.TestCase):
 
             # labmon_agent._read_local_regs 同样优先取 reg.json 的 added_t，旧文件回退 st_mtime
             old_rf = wh / "hosts" / "h_west" / "queues" / "legacy.json"
-            old_rf.write_text(json.dumps({"root": "/r2", "jobs": "j2.txt", "project": "p1", "added": "2026-11-01 10:00:00"}), encoding="utf-8")
+            write_atomic(old_rf, json.dumps({"root": "/r2", "jobs": "j2.txt", "project": "p1", "added": "2026-11-01 10:00:00"}))
             os.utime(old_rf, (1700000456, 1700000456))
             ag = object.__new__(LA.LabmonAgent)
             ag_regs = {r["key"]: r for r in ag._read_local_regs(str(wh / "hosts" / "h_west"))}

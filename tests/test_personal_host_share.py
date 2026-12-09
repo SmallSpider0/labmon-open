@@ -1115,7 +1115,7 @@ class PersonalHostShareP2Test(unittest.TestCase):
         st_dir.mkdir(parents=True)
         (proj_dir / "q.txt").write_text("j1 | echo 1\nj2 | echo 2\n")
         (proj_dir / "q.env").write_text(f"QUEUE_STATE={st_dir}\nQUEUE_LOGS={proj_dir / 'logs'}\n")
-        (qdir / "q1.json").write_text(json.dumps({
+        write_atomic(qdir / "q1.json", json.dumps({
             "root": str(proj_dir), "jobs": "q.txt", "project": "p-alice", "stop": "boundary",
         }))
 

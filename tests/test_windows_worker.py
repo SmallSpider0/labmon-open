@@ -25,6 +25,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures as FX  # noqa: E402
 from labmon import worker as W  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 from labmon.worker import osutil as OS  # noqa: E402
 from labmon.worker import pure as P  # noqa: E402
 
@@ -1024,9 +1025,9 @@ class WindowsReviewRegressionTest(unittest.TestCase):
             (root / "q2.txt").write_text("j2|echo 2\n", encoding="utf-8")
             (root / "q1.env").write_text("QUEUE_STATE=results/state\n", encoding="utf-8")
             (root / "q2.env").write_text("QUEUE_STATE=results/STATE\n", encoding="utf-8")
-            (qdir / "r1.json").write_text(json.dumps({
+            write_atomic(qdir / "r1.json", json.dumps({
                 "root": str(root), "jobs": "q1.txt", "project": "p1",
-            }), encoding="utf-8")
+            }))
 
             # 1) 模拟 Windows（os.name == "nt"）：results/state 与 results/STATE 判为同一状态目录冲突
             with mock.patch.object(P.os, "name", "nt"):
@@ -1867,21 +1868,21 @@ class TestCrossPlatformLocksAndT0Regressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             m = FX.worker_module(Path(td), LABMON_STANDALONE="1")
             w = m.Worker("e1")
-            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "3.5"}, clear=False):
+            with FX.fake_disk_free(3.5):
                 info_low = m.host_info([], td)
             w.disk_events(info_low, {"disk_stop_gb": 10.0})
             self.assertTrue(w.disk_gate["on"])
-            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "200"}, clear=False):
+            with FX.fake_disk_free(200):
                 info_ok = m.host_info([], td)
             w.disk_events(info_ok, {"disk_stop_gb": 10.0})
             self.assertFalse(w.disk_gate["on"])
             # 非法/无限值安全回退真实盘，total < free 时夹紧 total >= free
-            with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": "10", "LABMON_FAKE_DISK_TOTAL_GB": "5"}, clear=False):
+            with FX.fake_disk_free(10, total_gb=5):
                 info_clamp = m.host_info([], td)
             self.assertEqual((info_clamp["disk"][0]["free"], info_clamp["disk"][0]["total"]), (10.0, 10.0))
             fake_du = shutil._ntuple_diskusage(100 * m.GIB, 20 * m.GIB, 80 * m.GIB)
             for bad_val in ("inf", "nan", "-5", "bad"):
-                with mock.patch.dict(os.environ, {"LABMON_FAKE_DISK_FREE_GB": bad_val}, clear=False), \
+                with FX.fake_disk_free(bad_val), \
                         mock.patch.object(shutil, "disk_usage", return_value=fake_du):
                     info_fb = m.host_info([], td)
                 self.assertAlmostEqual(info_fb["disk"][0]["free"], 80.0, places=3)

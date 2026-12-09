@@ -327,8 +327,6 @@ class UsageTest(unittest.TestCase):
         (d / "cg" / "cpu" / "cpu.cfs_period_us").write_text("100000")
         m = worker_module(d, LABMON_PROC=str(self.p), LABMON_CGROUP=str(d / "cg"))
         clock = Clock()
-        base = time.time()
-        clock.time = lambda: base + clock.offset                                 # 冻结真时间：两轮 sample 的间隔恰好是推进的 15 秒，不被机器卡顿掺进零头（核数按这段时长求）
         m.time = clock
         tck = os.sysconf("SC_CLK_TCK")
 
@@ -357,7 +355,7 @@ class UsageTest(unittest.TestCase):
                 for i in range(3):
                     ticks(17 * i)                                                 # 每 15 秒：主进程 17 秒、子进程各 4.25 秒，整棵树 25.5 秒 = 1.7 核
                     w.sample([])
-                    clock.offset += 15
+                    clock.advance(15)
             finally:
                 for k in env:
                     os.environ.pop(k)
@@ -387,7 +385,7 @@ class UsageTest(unittest.TestCase):
                 os.environ["LABMON_GPU_APPS"] = apps
                 ticks(sec)
                 w.sample([])
-                clock.offset += 15
+                clock.advance(15)
         finally:
             for k in ("LABMON_GPUS", "LABMON_GPU_APPS"):
                 os.environ.pop(k, None)
@@ -488,7 +486,7 @@ class UsageTest(unittest.TestCase):
                     os.environ["LABMON_GPU_APPS"] = apps
                     ticks(17 * i)
                     w.sample([])
-                    clock.offset += 15
+                    clock.advance(15)
             finally:
                 for k in ("LABMON_GPUS", "LABMON_GPU_APPS"):
                     os.environ.pop(k, None)
@@ -960,9 +958,7 @@ class PressTest(UnitBase):
         (self.proc / str(pid) / "io").write_text(f"rchar: {rchar}\nwchar: {wchar}\nsyscr: 1\nsyscw: 1\nread_bytes: 0\nwrite_bytes: {wchar}\n")
 
     def test_job_io_peaks_and_usage_row(self):
-        # 精确采样间隔只由advance推进，CI文件读写耗时不应改变预期峰值。
-        base = self.hosts.now() - self.hosts.clock.offset
-        self.enterContext(mock.patch.object(self.hosts.clock, "time", side_effect=lambda: base + self.hosts.clock.offset))
+        # 精确采样间隔只由默认冻结时钟的 advance 推进，CI 文件读写耗时不应改变预期峰值。
         M, tck = 2 ** 20, os.sysconf("SC_CLK_TCK")
         j = {"key": "s", "name": "u", "kind": "slot", "id": "1", "pid": 100, "t0": self.hosts.now(), "gpus": [], "project": "p", "cpus": 4.0, "io": "heavy"}
         self.w.running["s"] = j
@@ -1162,9 +1158,8 @@ class IoYieldTest(UnitBase):
         self.w.slow = None
         self.w.io_suspect(now + 60)
         self.assertEqual(self.events("io_suspect"), [])                    # 共享盘不慢
-        freeze = mock.patch.object(self.m.time, "time", return_value=now + 61)   # 快照里超了预计的在跑任务按现在估剩余：两次取同一个现在
-        with freeze:
-            before = self.w.snapshot({})
+        self.hosts.clock.set(now + 61)                                       # 快照里超了预计的在跑任务按现在估剩余：两次取同一个现在
+        before = self.w.snapshot({})
         self.w.slow = self.NF
         self.w.io_suspect(now + 61)
         self.w.io_suspect(now + 120)
@@ -1173,8 +1168,7 @@ class IoYieldTest(UnitBase):
         self.assertIn("读写拥塞嫌疑：train_s9 已跑 15 分钟，同类历史约 10 分钟（同类近 3 次实际用时）", ev[0]["msg"])
         self.assertEqual(self.w.running["k"]["io_sus"], round(now + 61))
         self.assertNotIn("io_sus", self.w.running["h"])
-        with freeze:
-            self.assertEqual(self.w.snapshot({}), before)
+        self.assertEqual(self.w.snapshot({}), before)
         self.w.running["k"].pop("io_sus")
         self.w.hist = []                                                   # 只有清单估时：不是同类历史，不记
         self.w.running["k"]["est_min"] = 5

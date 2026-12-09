@@ -15,11 +15,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import dead_pid, kill_procs, make_queue, mkdtemp, queue_procs, write_config  # noqa: E402
+from fixtures import dead_pid, kill_procs, make_queue, mkdtemp, queue_procs, touch_changed, write_config  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import probe as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import ConfigError, load, parse_time  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class LocalQueueTest(unittest.TestCase):
@@ -47,7 +48,7 @@ class LocalQueueTest(unittest.TestCase):
         st = wh / "hosts" / "here" / "status.json"
         st.parent.mkdir(parents=True)
         now, root = time.time(), str(self.d / "proj")
-        st.write_text(json.dumps({"t": now, "waiting": [], "queues": [{"root": root, "jobs": "jobs/q.txt", "dur": {
+        write_atomic(st, json.dumps({"t": now, "waiting": [], "queues": [{"root": root, "jobs": "jobs/q.txt", "dur": {
             "b_next": {"min": 12.0, "src": "同一清单近 3 个 实际/估时 ×0.60", "k": 0.6, "cls": "b_next"}}}],
             "plan": {"t": now, "lanes": [{"root": root, "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": "推演到 7 天后还没轮到",
                                           "jobs": [{"name": "a_run", "t0": now - 600, "t1": now + 600, "gpus": [0], "run": True},
@@ -81,7 +82,7 @@ class LocalQueueTest(unittest.TestCase):
             jobs = [{"name": "a_run", "t0": now - 600, "t1": run_t1, "gpus": [0], "run": True}, dict(nxt, name="b_next", gpus=[0])]
             if hold:
                 jobs.append(dict(hold, name="c_hold", gpus=[], deps=[list(d) for d in deps]))
-            st.write_text(json.dumps({"t": now, "waiting": [], "queues": [{"root": str(root), "jobs": "jobs/q.txt", "dur": {}}],
+            write_atomic(st, json.dumps({"t": now, "waiting": [], "queues": [{"root": str(root), "jobs": "jobs/q.txt", "dur": {}}],
                 "plan": {"t": now, "lanes": [{"root": str(root), "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": None, "jobs": jobs}]}}))
             return {j["id"]: j for j in C.collect(cfg)["jobs"]}
 
@@ -127,7 +128,7 @@ class LocalQueueTest(unittest.TestCase):
             f.write("c_hold|sleep 1   # est_min=60 after=b_next\nd_run|true   # est_min=10 after=b_next afterany=other/x1\n")
         ha = [["out", "b_next"], ["other", "x1"]]
         wt = [{"kind": "queue", "root": str(root), "queue": "jobs/q.txt", "project": "out", "name": "b_next", "why": "找不到等的 zz（任务名写错了）", "dep": "missing"}]
-        st.write_text(json.dumps({"t": now, "waiting": wt, "queues": [{"root": str(root), "jobs": "jobs/q.txt", "dur": {}}],
+        write_atomic(st, json.dumps({"t": now, "waiting": wt, "queues": [{"root": str(root), "jobs": "jobs/q.txt", "dur": {}}],
             "plan": {"t": now, "lanes": [{"root": str(root), "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": None, "jobs": [
                 {"name": "w_hold", "t0": now - 600, "t1": now + 3600, "gpus": [], "run": True, "deps": ha},
                 {"name": "b_next", "t0": now + 3600, "t1": now + 4800, "gpus": [0]},
@@ -152,15 +153,15 @@ class LocalQueueTest(unittest.TestCase):
         self.assertEqual(len(al), 1)
         self.assertIn("卡在依赖上：找不到等的 zz", al[0])
         for dep, alert in (("cycle", True), ("wait", False)):                       # 成环也告警（wait 以外的都是等不来）；还在等的不报
-            st.write_text(st.read_text().replace('"dep": "%s"' % ("missing" if dep == "cycle" else "cycle"), '"dep": "%s"' % dep))
+            touch_changed(st, st.read_text(encoding="utf-8").replace('"dep": "%s"' % ("missing" if dep == "cycle" else "cycle"), '"dep": "%s"' % dep))
             snap = C.collect(cfg)
             self.assertEqual((snap["lanes"][0]["dep"], any(a["key"].startswith("dep:") for a in snap["alerts"])), (dep, alert))
         # 队首因 CPU 被挡：worker 满 10 分钟才写 cpu_wait，看板只认这个字段，出一条 cpu:<车道> 告警（只报给这条车道的项目）
         why = "CPU 不够：要 4 核（提示值），按记账只剩 1.0 核（配额 8）"
         for cw, n in ((None, 0), (720, 1)):
-            data = json.loads(st.read_text())
+            data = json.loads(st.read_text(encoding="utf-8"))
             data["waiting"][0].update(dep=None, why=why, cpu_wait=cw)
-            st.write_text(json.dumps(data))
+            touch_changed(st, json.dumps(data))
             snap = C.collect(cfg)
             al = [a["msg"] for a in snap["alerts"] if a["key"].startswith("cpu:")]
             self.assertEqual((snap["lanes"][0]["cpu_wait"], len(al)), (cw, n))
@@ -263,7 +264,7 @@ class LocalQueueTest(unittest.TestCase):
         st = wh / "hosts" / "here" / "status.json"
         st.parent.mkdir(parents=True)
         now, root = time.time(), str(self.d / "proj")
-        st.write_text(json.dumps({"t": now, "waiting": [], "queues": [{"root": root, "jobs": "jobs/q.txt"}],
+        write_atomic(st, json.dumps({"t": now, "waiting": [], "queues": [{"root": root, "jobs": "jobs/q.txt"}],
             "plan": {"t": now, "lanes": [{"root": root, "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": None,
                                           "jobs": [{"name": "a_run", "t0": now - 600, "t1": now + 600, "gpus": [], "run": True},
                                                    {"name": "b_next", "t0": now + 600, "t1": now + 1800, "gpus": [0]}]}]}}))
@@ -284,7 +285,7 @@ class LocalQueueTest(unittest.TestCase):
             wh = root / "wh"
             st = wh / "hosts" / "here" / "status.json"
             st.parent.mkdir(parents=True)
-            st.write_text(json.dumps({"t": now, "waiting": [], "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
+            write_atomic(st, json.dumps({"t": now, "waiting": [], "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
                 "plan": {"t": now, "lanes": [{"root": str(root), "queue": "jobs/q.txt", "project": "out", "kind": "queue", "stuck": None,
                                               "jobs": plan_jobs}]}}))
             cfg = load(write_config(self.d, root, PJ.out_dir("out"), f'worker_home = "{wh}"'))
@@ -336,8 +337,8 @@ class LocalQueueTest(unittest.TestCase):
         why = "没有可用显存够 23 GiB 的卡"
 
         def status(age):
-            sf.write_text(json.dumps({"t": time.time() - age, "queues": [{"root": str(root) + "/", "jobs": "jobs/q.txt"}],
-                                      "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why}]}))
+            touch_changed(sf, json.dumps({"t": time.time() - age, "queues": [{"root": str(root) + "/", "jobs": "jobs/q.txt"}],
+                                          "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why}]}))
             return C.collect(load(cfg))
         snap = status(5)
         lane = snap["lanes"][0]
@@ -358,8 +359,8 @@ class LocalQueueTest(unittest.TestCase):
         (root / "state" / "current").unlink()                # 车道上没有在跑的
 
         def status(held, why):
-            sf.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
-                                      "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why, "held": held}]}))
+            touch_changed(sf, json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
+                                          "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why, "held": held}]}))
             return C.collect(load(cfg))
         snap = status("pause", "项目 p 暂停中（无期限）")
         self.assertEqual(snap["lanes"][0]["paused"], "项目 p 暂停中（无期限）")
@@ -378,7 +379,7 @@ class LocalQueueTest(unittest.TestCase):
         cfg.write_text(cfg.read_text().replace('label = "本机"', f'label = "本机"\nworker_home = "{self.d}/wh"'))
         sf = self.d / "wh" / "hosts" / "here" / "status.json"
         sf.parent.mkdir(parents=True)
-        sf.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "waiting": []}))
+        write_atomic(sf, json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "waiting": []}))
         over = [{"project": "out", "name": "a_run", "cores": 6.0, "give": 2}, {"project": "other", "name": "x", "cores": 9.0, "give": 1}]
 
         def alerts(th):
@@ -406,7 +407,7 @@ class LocalQueueTest(unittest.TestCase):
         cfg.write_text(cfg.read_text().replace('label = "本机"', f'label = "本机"\nworker_home = "{self.d}/wh"'))
         sf = self.d / "wh" / "hosts" / "here" / "status.json"
         sf.parent.mkdir(parents=True)
-        sf.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "waiting": []}))
+        write_atomic(sf, json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "waiting": []}))
         low = {"how": "low", "avg": 0.98, "peak": 1.0, "give": 1, "sug": 2, "by": "name", "cls": "a_run"}
         high = {"how": "high", "avg": 0.9, "peak": 1.2, "give": 5, "sug": 2, "by": "name", "cls": "a_run"}
 
@@ -509,8 +510,8 @@ class LocalQueueTest(unittest.TestCase):
         late = [{"project": "out", "root": str(root), "queue": "jobs/q.txt", "name": "b_next", "why": why, "n": 3}]
 
         def status(held, borrow, returned=None):
-            sf.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
-                                      "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why, "held": held}]}))
+            touch_changed(sf, json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}],
+                                          "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": "b_next", "why": why, "held": held}]}))
             glob = {"hosts": [{"id": "here", "borrow": borrow}] if borrow else []}
             c = load(cfg)
             if returned:
@@ -562,9 +563,9 @@ class LocalQueueTest(unittest.TestCase):
         late = [{"project": "out", "root": str(root), "queue": "jobs/q.txt", "name": "b_next", "why": why, "n": 3}]
 
         def snap(head="b_next", dep=None, held=None, ovr=(), borrow=None, returned=None):
-            st.write_text(json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "overrides": list(ovr),
-                                      "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": head, "why": "等不来" if dep else why,
-                                                   "dep": dep, "held": held}]}))
+            touch_changed(st, json.dumps({"t": time.time(), "queues": [{"root": str(root), "jobs": "jobs/q.txt"}], "overrides": list(ovr),
+                                          "waiting": [{"queue": "jobs/q.txt", "root": str(root), "name": head, "why": "等不来" if dep else why,
+                                                       "dep": dep, "held": held}]}))
             c = load(cfg)
             if returned:
                 c["hosts"][0]["returned"] = returned

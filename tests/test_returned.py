@@ -20,6 +20,7 @@ from fixtures import fake_status, kill_procs, make_queue, queue_procs, running_j
 from labmon import collect as C  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import load, parse_time, set_returned  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -484,7 +485,7 @@ class RegLanesTest(Base):
         # worker 在管 here 上的清单（状态里有，跑完的也有）：#94 以前也按“在”算，一直显示
         wst = self.d / "data" / "labmon" / "hosts" / "here" / "status.json"
         wst.parent.mkdir(parents=True)
-        wst.write_text(json.dumps(fake_status(queues=[{"root": x["root"], "jobs": x["jobs"], "project": "p1"} for x in here])))
+        write_atomic(wst, json.dumps(fake_status(queues=[{"root": x["root"], "jobs": x["jobs"], "project": "p1"} for x in here])))
         gone = [q(gold, added="2026-11-01 10:00"), q(gpend, added="2026-11-01 10:00"), q(gempty, added="2026-11-01 10:00")]
         save_json(state_dir() / "snapshot.json", {"regs": [{"host": "here", "state": "active", "stale": False, "t": 0, "queues": here},
                                                            {"host": "gone", "state": "returned", "stale": False, "t": 0, "queues": gone}]})
@@ -525,7 +526,7 @@ class RegLanesTest(Base):
         q = lambda r, **kw: {"root": str(r), "jobs": f"jobs/{r.name}.txt", "project": "p1", "stop": None, "gpus": None, "added_t": now - 9 * 86400, **kw}   # noqa: E731
         wst = self.d / "data" / "labmon" / "hosts" / "here" / "status.json"
         wst.parent.mkdir(parents=True)
-        wst.write_text(json.dumps(fake_status(queues=[
+        write_atomic(wst, json.dumps(fake_status(queues=[
             {"root": str(slp), "jobs": "jobs/slp.txt", "project": "p1", "empty": True, "sleeping": True, "empty_since": int(now - 3 * 86400)},
             {"root": str(kept), "jobs": "jobs/kept.txt", "project": "p1", "empty": True, "sleeping": False},
         ])))
@@ -585,7 +586,7 @@ class RegLanesTest(Base):
         now = time.time()
         wst = self.d / "data" / "labmon" / "hosts" / "here" / "status.json"
         wst.parent.mkdir(parents=True)
-        wst.write_text(json.dumps(fake_status(queues=[
+        write_atomic(wst, json.dumps(fake_status(queues=[
             {"root": str(kept), "jobs": "jobs/kept.txt", "project": "p1", "empty": True, "sleeping": True, "empty_since": int(now - 3 * 86400)},
         ])))
         save_json(state_dir() / "snapshot.json", {"regs": [
@@ -640,7 +641,7 @@ class RegLanesTest(Base):
         wst = self.d / "data" / "labmon" / "hosts" / "here" / "status.json"
         wst.parent.mkdir(parents=True)
         # status.json 已经过期（早于 STALE_S），所以 probe.worker_view 忽略它，现场读清单
-        wst.write_text(json.dumps(fake_status(t=now - 3600, queues=[
+        write_atomic(wst, json.dumps(fake_status(t=now - 3600, queues=[
             {"root": str(slp), "jobs": "jobs/slp.txt", "project": "p1", "empty": True, "sleeping": True, "empty_since": int(now - 3 * 86400)},
         ])))
         save_json(state_dir() / "snapshot.json", {"regs": [

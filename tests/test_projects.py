@@ -28,6 +28,7 @@ from labmon import config as K  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon.config import ConfigError  # noqa: E402
 from labmon.records import records  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
 
 
 class ArchiveTest(unittest.TestCase):
@@ -57,7 +58,7 @@ class ArchiveTest(unittest.TestCase):
     def reg(self, host: str, name: str, project: str) -> dict:
         q = self.wh / "hosts" / host / "queues"
         q.mkdir(parents=True, exist_ok=True)
-        (q / f"{name}.json").write_text(json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project}))
+        write_atomic(q / f"{name}.json", json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project}))
         return {"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project}
 
     def regs_left(self) -> dict:
