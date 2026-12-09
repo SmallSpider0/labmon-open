@@ -723,7 +723,8 @@ def project() -> dict:
         "id": id_, "label": label, "host": host, "type": "gpu_queue", "stale": False, "root": root, "queue": queue, "alive": False, "pid": None,
         "state_dir": root + "/results/_queue", "paused": None, "managed": True, "waiting": None, "held": None, "stuck": None, "fs_skew": -184.1, "started": True,
         "holding": False, "has_hold": False, "overrun": False, "total": 0, "done": 0, "failed": 0, "unfinished": 0, "eta_ts": None, **kw}
-    lanes = [lane(la, "车道 1", "srv-a", "/data/me/proj-a/q1", "jobs/q1.txt", total=5, done=1, failed=1, unfinished=3, eta_ts=NOW + 7 * H),
+    lanes = [lane(la, "车道 1", "srv-a", "/data/me/proj-a/q1", "jobs/q1.txt", total=5, done=1, failed=1, unfinished=3, eta_ts=NOW + 7 * H,
+                  eta_reasons=[{"k": "unknown_run", "n": 1}, {"k": "borrow_cut", "n": 1, "at": int(NOW + 4 * H)}, {"k": "static_cap", "sub": "ram", "n": 3}]),
              lane(lb, "车道 2", "srv-a", "/data/me/proj-a/q2", "jobs/q2.txt", paused="临时指令 pause", held="pause", holding=True, has_hold=True, total=2, unfinished=2),
              lane(lc, "车道 1", "srv-b", "/data/me/proj-a/b2", "jobs/b2.txt", waiting="等 beta_eval_s7 跑完", stuck="推演到 7 天后还没轮到", total=2, done=1, unfinished=1),
              lane("ph/jobs/h.txt", "车道 1", "srv-h", "/data/me/proj-a/ph", "jobs/h.txt", alive=True, total=2, done=1, unfinished=1, eta_ts=NOW + 25 * 60)]
@@ -777,6 +778,7 @@ def project() -> dict:
             "spans": [[NOW - 40 * H, NOW - 30 * H], [NOW - 29 * H, NOW]], "util_hourly": {"srv-a": [[NOW - k * 3600, 80.0 + k % 9] for k in range(30 * 24, 0, -1)], "srv-b": [[NOW - 3600, 85.0]]},
             "cpu_hourly": {"srv-a": [[NOW - k * 3600, 52.0 + k % 17] for k in range(30 * 24, 0, -1)], "srv-b": [[NOW - 3600, 14.0]]},
             "history": hist, "all_done_ts": NOW + 7 * H, "gpu_mine": {"util": 63.2, "card_s": 52200, "n": 4},
+            "eta_reasons": [{"k": "unknown_run", "n": 1}, {"k": "borrow_cut", "n": 1, "at": int(NOW + 4 * H)}, {"k": "static_cap", "sub": "ram", "n": 3}],
             "attempts": [{"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.1 * H, "t1": NOW - 6 * H}, {"name": "alpha_probe_s9", "lane": la, "t0": NOW - 6.3 * H, "t1": NOW - 6.2 * H}],
             "no_work_since": None, "thresholds": {"stale_s": stale_limit(120, 5)},
             # 本项目的存储（disk.project_storage，#53）：项目根下的一级目录（「.」是根下的文件）、删掉的、近来写得多的任务
@@ -2124,4 +2126,3 @@ EXTRA = {"overview_user": overview_user, "overview_user_member": overview_user_m
          "overview_ephemeral": overview_ephemeral, "project_ephemeral": project_ephemeral,
          "overview_profiles": overview_profiles,
          "overview_multigpu": overview_multigpu, "overview_multigpu_user": overview_multigpu_user, "project_multigpu": project_multigpu}
-

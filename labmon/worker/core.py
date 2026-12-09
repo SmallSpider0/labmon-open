@@ -2817,6 +2817,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.ram_hints(now)
         hits = [round(t) for t in self.ka_hits if t > now - _K.FIGHT_S]   # 近 FIGHT_S 秒保活被拉起的时刻（kafight，重启后 load_prev 找回）
         wait_gpu = sorted(_S.wait_gpu_projs(waiting))
+        prog_by = {(p, n): m for (p, _), vs in _S.run_tot(self.running.values(), self.eta, self.eta_t, self.eta_prog).items() for n, m in vs}
         _C.write(self.p.status, json.dumps({
             "t": _C.time.time(), "pid": os.getpid(), "host": self.host, "standalone": self.local_home(), "info": self.info, "gpu_procs": self.gprocs,
             "gate": {"on": self.gate, "at": _C.GATE},
@@ -2913,6 +2914,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                              **({"pstart": j["pstart"]} if j.get("pstart") is not None else {}),
                              **({"master_port": j["master_port"]} if j.get("master_port") else {}),
                              attempt=j.get("attempt"),   # 共享清单的第几次认领（#581）：重启接管时按它认这一格还在不在 current（adopt_left）
+                             **({"prog_min": prog_by[(j.get("project"), j["name"])]} if (j.get("project"), j["name"]) in prog_by else {}),
                              # 共享清单的池 id（#671）：来源已撤（借用进入归还阶段）时重启，shared_regs 按它把那条清单带成收尾车道，接管不丢共享身份
                              shared=(j.get("q") or {}).get("shared"))
                         for j in self.running.values()],

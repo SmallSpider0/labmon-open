@@ -1582,7 +1582,8 @@ class HistIndex:
     - kv：各组最后一次有新行时的版本（四种键，加 ("ok", 项目)、("cls", 项目, 同类名)），推演的缓存键按本机排队行用到的组取（ver）。"""
 
     def __init__(self, rows, v=0, base=None):
-        self.by, self.ok, self.ok_cls, self._split, self._tiers = {}, {}, {}, {}, {}
+        self.by, self.ok, self.ok_cls, self.ok_all, self.ok_host = {}, {}, {}, [], {}
+        self._split, self._tiers, self._sr = {}, {}, {}
         self.est, self.est_dep, self.kv = {}, {}, {}
         self.v, self.base = v, base            # 跟到的 HistRows 版本（整份历史的 v、base；普通列表为 None）
         self.uid = next(_IXN)
@@ -1594,6 +1595,10 @@ class HistIndex:
             if h.get("min") and ran_ok(h) and not h.get("requeued"):
                 self.ok.setdefault(proj, []).append(h)
                 self.ok_cls.setdefault((proj, bn), []).append(h)
+                if not _C.is_hold(h.get("name")):
+                    self.ok_all.append(h)
+                    if h.get("host"):
+                        self.ok_host.setdefault(h["host"], []).append(h)
 
     def add(self, rows, v):
         """新行归并进各组（按结束时刻，同一时刻排在已有的后面，与 HistRows.add 一致）；碰到的组记版本 v，用到它们的估计与分档缓存失效。"""
@@ -1607,16 +1612,57 @@ class HistIndex:
             if h.get("min") and ran_ok(h) and not h.get("requeued"):
                 _ins(self.ok.setdefault(proj, []), h)
                 _ins(self.ok_cls.setdefault((proj, bn), []), h)
-                touched.update((("ok", proj), ("cls", proj, bn)))
+                if not _C.is_hold(h.get("name")):
+                    _ins(self.ok_all, h)
+                    if h.get("host"):
+                        _ins(self.ok_host.setdefault(h["host"], []), h)
+                touched.update((("ok", proj), ("cls", proj, bn), ("sr",)))
                 projs.add(proj)
         for k in touched:
             self.kv[k] = v
             for mk in self.est_dep.pop(k, ()):
                 self.est.pop(mk, None)
+        if projs:
+            self._sr.clear()
         for sk in [sk for sk in self._split if sk[0] in projs]:
             for hs in self._split.pop(sk):
                 self._tiers.pop(id(hs), None)
         self.v = v
+
+    def speed_ratio(self, target, src):
+        """跨卡型相对速度比 target/src（#920）：对同时在两种卡型跑过的非占位 GPU 共同任务类取中位数比值，
+        达 SPEED_RATIO_MIN_CLS 门槛才返回并夹紧至 [0.15, 6.0]，按历史版本缓存。"""
+        if not target or not src or target == src:
+            return None
+        ck = (target, src)
+        if ck in self._sr:
+            return self._sr[ck]
+        ratios = []
+        for (_, bn), rows in self.ok_cls.items():
+            if _C.is_hold(bn):
+                continue
+            ta, tb = [], []
+            for h in rows:
+                g = h.get("gpu")
+                if g != target and g != src:
+                    continue
+                if not (h.get("gpus") or h.get("cards") or h.get("ngpu")):
+                    continue
+                (ta if g == target else tb).append(h)
+            if not ta or not tb:
+                continue
+            ta, tb = ta[-20:], tb[-20:]
+            sa = [h["min"] for h in ta if (rec_conc(h) or 1.0) <= 1.2]
+            sb = [h["min"] for h in tb if (rec_conc(h) or 1.0) <= 1.2]
+            ma = statistics.median(sa if (sa and sb) else [h["min"] for h in ta])
+            mb = statistics.median(sb if (sa and sb) else [h["min"] for h in tb])
+            if ma > 0 and mb > 0:
+                rc = ma / mb
+                if 0.1 <= rc <= 10.0:
+                    ratios.append(rc)
+        val = max(0.15, min(6.0, statistics.median(ratios))) if len(ratios) >= _C.SPEED_RATIO_MIN_CLS else None
+        self._sr[ck] = val
+        return val
 
     def ver(self, keys):
         """这几组里最后一次有新行时的版本（都没有为 0）。"""
@@ -2053,21 +2099,64 @@ def ratio_dur(hs, r, e, k, ix, other=False):
     return None
 
 
+def speed_ratio(hist, target_model, src_model):
+    """跨卡型相对速度比 target/src（#920，委托 HistIndex 缓存）。"""
+    return hist_index(hist).speed_ratio(target_model, src_model)
+
+
+def fallback_run_dur(hist, project, host=None, model=None, pol=None):
+    """推演释放层无估时/无历史在跑任务的分层统计寿命（分钟，#920，不改真准入 run_end）：
+    同项目近期中位数（优先同型号）› 同人近期中位数 › 同主机近期中位数 › 全池近期中位数 › FALLBACK_RUN_MIN。"""
+    ix = hist_index(hist)
+    pick = lambda rows: [h["min"] for h in rows if not _C.is_hold(h.get("name")) and (h.get("min") or 0) > 0][-20:]
+    if project:
+        prows = ix.ok.get(project) or ()
+        if model:
+            same_m = pick([h for h in prows if h.get("gpu") == model])
+            if same_m:
+                return float(statistics.median(same_m))
+        pm = pick(prows)
+        if pm:
+            return float(statistics.median(pm))
+        own = (pol or {}).get("own") or {}
+        who = own.get(project)
+        if who:
+            urows = [h for p, rs in ix.ok.items() if own.get(p) == who for h in rs[-20:]]
+            urows.sort(key=lambda h: h.get("t1") or 0)
+            um = pick(urows)
+            if um:
+                return float(statistics.median(um))
+    if host:
+        hm = pick(ix.ok_host.get(host) or ())
+        if hm:
+            return float(statistics.median(hm))
+    am = pick(ix.ok_all)
+    return float(statistics.median(am)) if am else float(_C.FALLBACK_RUN_MIN)
+
+
+def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
+    """推演释放层为非占位、t1 is None 在跑任务计算统计释放时刻（#920）：
+    未超统计寿命取 t0 + sus + 寿命，已超时复用 pure.overrun_left 外推；占位任务返回 None。"""
+    if not isinstance(j, dict) or j.get("hold") or _C.is_hold(j.get("name")):
+        return None
+    d_min = fallback_run_dur(hist, j.get("project"), host=host, model=model, pol=pol)
+    t0 = j.get("t0")
+    if not isinstance(t0, (int, float)) or isinstance(t0, bool):
+        return now + d_min * 60.0
+    end = float(t0) + float(sus or 0.0) + d_min * 60.0
+    if end > now:
+        return end
+    return now + _C.overrun_left(max(0.0, now - float(t0) - float(sus or 0.0)))
+
+
 def duration(hist, r, model=None, k=1, run=None, deps=None):
     """任务要跑多久（分钟，中间值）：看板的预计时间与截止前的准入共用这一处。r 是请求（项目、名字、est_min，有的再带 tag、清单 root + queue）。依次看：
     - 同型号的同类（项目 + 去掉种子编号的名字）跑成功过的（same_dur）；
-    - 同类还没有跑完的、有在跑的：run 给的各个在跑同类按日志进度估的总时长（看板写来的 eta.json）的中位数；
-    - 这一个有估时的：别的型号上同类的 实际/估时（#139：借来的主机常是别的型号，正是截止准入最要准的时候；速度不同，只借比值）；
-      同型号别的名字的 实际/估时（ratio_dur，#113）；别的型号别的名字的；
-    - 清单的 est_min。
-    只认跑完的（停下重排的只跑了一段）、本项目的记录；没记型号的旧记录算同型号。同类与借来的比值的记录都按同卡并行数挑（near）：
-    k 是这个任务预计会遇到的同卡 labmon 任务数（含自己），取并行数与它最接近的那几条——几条任务分时共用一张卡时，有的类几乎不拖慢、有的拖慢好几倍，
-    单跑的记录估不了挤着跑的（#67：27 上的小任务并行 4 条与 6 条都是 20 分钟，sm_vit 并行 4 条要 300 分钟）。
-    占位任务等的是条件、不是算力：就按清单估时，不看同类、不折算，它的时长也不进借来的比值（写了依赖的另由 dep_end 算）。
-    返回 {"min", "src", "k"（实际/估时，不知道为 None）, "cls"（同类名）, "same"（是不是同型号同类历史给的：读写拥塞嫌疑只认它）,
-    "cut", "cut_src"（截止前的准入用的时长与说明，with_cut：同型号的 × DUR_MARGIN、同类的再与最长的一次取大，别的型号与清单估时 × CUT_EST_MARGIN）}；
-    没有估时也没有同类记录为 None。
-    deps 给了（集合）时记下结果用到的历史组（HistIndex.kv 的键：同类 ("cls", 项目, 同类名)，借比值的再加 ("ok", 项目)），推演的缓存键按它取版本（#612）。"""
+    - 同型号（含全池汇聚）同类在跑按日志进度估的总时长（run）；
+    - 异型号同类完赛历史或在跑进度经跨卡型速度比 speed_ratio(target/src) 换算（#920，仅 GPU 任务）；
+    - 异型号同类在跑进度（无速度比时降级沿用）；
+    - 这一个有估时的：别的型号上同类的 实际/估时（#139）；同型号别的名字的 实际/估时（ratio_dur，#113）；别的型号别的名字的；
+    - 清单的 est_min。"""
     cls, proj, e = _C.base_name(r["name"]), r["project"], r.get("est_min")
     if _C.is_hold(r["name"]):
         return with_cut({"min": e, "src": "清单估时", "k": None, "cls": cls, "same": False}) if e else None
@@ -2077,10 +2166,61 @@ def duration(hist, r, model=None, k=1, run=None, deps=None):
     d = same_dur(ix.cls(proj, cls, model), r, e, k)
     if d:
         return d
-    if run:
-        m = statistics.median(run)
-        return with_cut({"min": m, "src": "同类在跑的 %d 个按进度估" % len(run), "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
-                        max(run), "同类在跑的 %d 个里最长的" % len(run))
+    run_same, run_other = [], []
+    for item in run or ():
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            m_val, rm = item[0], item[1]
+            if not model or not rm or rm == model:
+                run_same.append(m_val)
+            else:
+                run_other.append((m_val, rm))
+        else:
+            run_same.append(item)
+    if run_same:
+        m = statistics.median(run_same)
+        return with_cut({"min": m, "src": "同类在跑的 %d 个按进度估" % len(run_same), "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
+                        max(run_same), "同类在跑的 %d 个里最长的" % len(run_same))
+    is_gpu = r.get("ngpu", 1) != 0
+    if model and is_gpu:
+        if deps is not None:
+            deps.add(("sr",))
+        oth_cls = ix.cls(proj, cls, model, True)
+        if oth_cls:
+            by_m = {}
+            for h in oth_cls:
+                if h.get("gpu"):
+                    by_m.setdefault(h["gpu"], []).append(h)
+            best_sr = None
+            for sm, srows in sorted(by_m.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+                sr = ix.speed_ratio(model, sm)
+                if sr is not None:
+                    same = near(srows[-_C.RATIO_N:], k, _C.HIST_N)
+                    if same:
+                        best_sr = (sm, sr, same)
+                        break
+            if best_sr is not None:
+                sm, sr, same = best_sr
+                ms = [h["min"] for h in same]
+                m = statistics.median(ms) * sr
+                return with_cut({"min": m, "src": "由 %s 同类近 %d 次按速度比 ×%.2f 换算" % (sm, len(same), sr),
+                                 "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
+                                max(ms) * sr, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN)
+        if run_other:
+            conv = []
+            for mv, sm in run_other:
+                sr = ix.speed_ratio(model, sm)
+                if sr is not None:
+                    conv.append(mv * sr)
+            if conv:
+                m = statistics.median(conv)
+                return with_cut({"min": m, "src": "同类其它型号卡在跑的 %d 个按速度比换算" % len(conv),
+                                 "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
+                                max(conv), "同类其它型号卡在跑里最长的按速度比换算", _C.CUT_EST_MARGIN)
+    if run_other:
+        ms = [mv for mv, _ in run_other]
+        m = statistics.median(ms)
+        return with_cut({"min": m, "src": "同类在跑的 %d 个按进度估" % len(ms), "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
+                        max(ms), "同类在跑的 %d 个里最长的" % len(ms), _C.CUT_EST_MARGIN)
     if not e:
         return None
     if deps is not None:
@@ -2616,7 +2756,7 @@ class SchedMixin:
             h = _Q.first_rows(lists[k][1]).get(j["name"]) if k in lists else None
             if h:
                 j["deps"], j["deps_any"] = h["deps"], h["deps_any"]
-        kn, runs, live = self.k_now(), self.run_tot(), self.live_cpu()
+        kn, runs, live = self.k_now(), self.run_tot(with_model=True), self.live_cpu()
         # 运行中任务那一行按它自己的 k（k_of，同 run_end；dur_k 按取整的 k 缓存）：看板据它算剩余、写回 eta.json，不能按给新任务的 k_now（#138）
         rk = {k: conc_key(self.k_of(j)) for k, j in self.running.items() if not _C.is_hold(j["name"])}
         live_sig = tuple(sorted((x.get("project") or "", x.get("tag") or "", _C.base_name(x["name"]), x["give"], cpu_from_peak(x["cores_peak"])) for x in live))
@@ -2668,34 +2808,47 @@ class SchedMixin:
             return c or 1
         return _M.card_conc(j, on, self.running.values())
 
-    def run_tot(self):
-        """在跑任务按日志进度估的总时长（模块级 run_tot，fit 也用）。"""
-        return run_tot(self.running.values(), self.eta, self.eta_t, self.eta_prog)
+    def run_tot(self, with_model=False):
+        """全池在跑任务按日志进度估的总时长（#920）：汇聚本机 eta.json 与同共享盘新鲜同伴机 status.json 的 running[].prog_min。
+        默认返回兼容 2 元组 {(项目, 同类名): [(任务, 分钟)]}；with_model=True 返回 3 元组附带型号。"""
+        my_m = self.model()
+        out = {k: [(n, m, my_m) if with_model else (n, m) for n, m in vs]
+               for k, vs in run_tot(self.running.values(), self.eta, self.eta_t, self.eta_prog).items()}
+        for h, st in sorted((getattr(self, "peer_st", None) or {}).items()):
+            if not isinstance(st, dict):
+                continue
+            pm = (((st.get("info") or {}).get("gpus") or [{}])[0]).get("name")
+            for j in st.get("running") or ():
+                if not isinstance(j, dict) or not j.get("name") or _C.is_hold(j["name"]):
+                    continue
+                pv = j.get("prog_min")
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool) and pv > 0:
+                    m = round(float(pv))
+                    out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
+        return out
 
     def dur_k(self, r, deps=None):
-        """清单里一个任务在同卡有 k 条 labmon 任务（含自己）时的预计时长（duration 的结果；估不出为 None）：返回 k → 结果 的函数，
-        推演按开跑时那几张卡上的任务数调它（job_spec 的 durk）。r 是清单行（hints 加 name、project、root、queue）、请求或运行中任务（清单在 q 里）：
-        tag 与所在清单要传进 duration，同类没有历史时借同 tag、同一清单的比值（#113）。
-        按 (任务, 在跑同类按进度估的总长, k) 缓存：duration 的输入全在键里，每条记下用到的历史组与当时的版本，那几组有新行才重算（#598、#612；
-        以前清单、在跑的、实测核数一变就整份清掉，后来是历史有任何新行就整份清掉）；deps 给了时把用到的组并进去（queue_durs 的缓存键）。"""
+        """清单里一个任务在同卡有 k 条 labmon 任务（含自己）时的预计时长，支持按目标机型号 model 查表（#920）。"""
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
-             "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
-        run = [m for n, m in self.run_tot().get((x["project"], _C.base_name(x["name"])), []) if n != x["name"]]
-        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["root"], x["queue"], tuple(run))
+             "ngpu": r.get("ngpu", 1), "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
+        run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], _C.base_name(x["name"])), []) if n != x["name"]]
+        ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))
 
         ix = hist_index(self.hist)
 
-        def f(k):
+        def f(k, model=None):
             k = conc_key(k)
-            c = self.durk.get(ck + (k,))
+            m_eff = self.model() if model is None else model
+            c = self.durk.get(ck + (k, m_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, self.model(), k, run, deps=dp)
-                c = self.durk[ck + (k,)] = (ix.uid, dp, ix.ver(dp), d)
+                d = duration(self.hist, x, m_eff, k, run, deps=dp)
+                c = self.durk[ck + (k, m_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
             return c[3]
+        f._has_model = True
         return f
 
     def load_eta(self):

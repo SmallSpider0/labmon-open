@@ -2963,6 +2963,92 @@ worker_home = "/data/lab/labmon"
         self.assertEqual(h_xh_usr["status"]["room"]["hold_summary"][0]["card_indices"], [0, 1, 2, 3])
         self.assertEqual((PL._free_gpu_count(h_xh["status"]), PL._free_gpu_count(h_xh_usr["status"])), (0, 0))
 
+    def test_eta_reasons_and_prog_min_privacy_both_orders(self):
+        """#920：plan.lanes[].eta_reasons 白名单清洗拷贝与 running[].prog_min 匿名剥离，同进程双序零泄露且不原地改共享快照。"""
+        import copy
+        from labmon import overview as O
+        from labmon import config as CF
+
+        T0 = 1_760_000_000.0
+        hosts_toml = """
+[pools.shared]
+label = "共有池"
+hosts = ["h1"]
+members = ["alice", "bob"]
+
+[[hosts]]
+id = "h1"
+label = "池节点 1"
+ssh = "h1"
+worker_home = "/data/w"
+"""
+        (Path(self.tmp.name) / "hosts.toml").write_text(hosts_toml)
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        raw_reasons = [
+            {"k": "borrow_cut", "n": 1, "at": int(T0 + 3600), "secret": "bob-private-host"},
+            {"k": "evil_kind", "n": 9, "text": "bob-secret-proj"},
+            {"k": "static_cap", "sub": "ram", "n": 5},
+        ]
+        st = {
+            "t": T0, "host": "h1",
+            "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 40960, "free": 20480}]},
+            "running": [
+                {"project": "alice-p", "name": "a_run", "t0": T0 - 600, "gpus": ["G0"], "prog_min": 120},
+                {"project": "bob-secret-proj", "name": "bob_run", "t0": T0 - 600, "gpus": ["G0"], "prog_min": 240},
+            ],
+            "waiting": [], "queues": [], "todo": [],
+            "plan": {"t": T0, "lanes": [
+                {"root": "/data/alice", "queue": "q.txt", "project": "alice-p", "kind": "queue",
+                 "jobs": [{"name": "a_next", "t0": T0 + 600, "t1": T0 + 1200, "after": [["bob-secret-proj", "bob_run"]]}],
+                 "stuck": None, "eta_reasons": copy.deepcopy(raw_reasons)},
+                {"root": "/data/bob", "queue": "b.txt", "project": "bob-secret-proj", "kind": "queue",
+                 "jobs": [], "stuck": None, "eta_reasons": [{"k": "fair_share", "n": 2}]},
+            ]},
+        }
+        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-secret-proj" else None)), \
+             mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-secret-proj": {}}):
+            hcfg = {h["id"]: h for h in CF.active_hosts()}
+            sd = Path(self.tmp.name) / "state" / "overview"
+            sd.mkdir(parents=True, exist_ok=True)
+            entry = O._host_entry(hcfg["h1"], {"t": T0, "worker": st}, None, False, None, sd, T0)
+            entry["status"] = st
+            snap = {
+                "generated": T0, "hosts": [entry],
+                "projects": [{"id": "alice-p", "owner": "alice"}, {"id": "bob-secret-proj", "owner": "bob"}],
+                "archived": [], "colors": {}, "regs": [], "occ": {}, "sched": None,
+                "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [],
+                "lan": {"ok": True}, "server": {"role": "primary"},
+            }
+            snap_orig = copy.deepcopy(snap)
+            va1, vu1 = U.view(boss, snap), U.view(alice, snap)
+            vu2, va2 = U.view(alice, snap), U.view(boss, snap)
+        # 共享快照未被原地修改
+        self.assertEqual(snap, snap_orig)
+        for vu in (vu1, vu2):
+            dump = json.dumps(vu, ensure_ascii=False)
+            self.assertNotIn("bob-secret-proj", dump)
+            self.assertNotIn("bob-private-host", dump)
+            self.assertNotIn("evil_kind", dump)
+            st_u = vu["hosts"][0]["status"]
+            # 普通用户保留本人 prog_min，他人任务经 _anon_job 剥离 prog_min
+            own_r = [j for j in st_u["running"] if not j.get("other")]
+            oth_r = [j for j in st_u["running"] if j.get("other")]
+            self.assertEqual(own_r[0].get("prog_min"), 120)
+            self.assertNotIn("prog_min", oth_r[0])
+            # 本人推演车道 eta_reasons 经白名单清洗：剔除 evil_kind 与 secret 字段
+            lanes_u = st_u["plan"]["lanes"]
+            self.assertEqual(len(lanes_u), 1)
+            self.assertEqual(lanes_u[0]["eta_reasons"], [
+                {"k": "borrow_cut", "n": 1, "at": int(T0 + 3600)},
+                {"k": "static_cap", "n": 5, "sub": "ram"},
+            ])
+        for va in (va1, va2):
+            st_a = va["hosts"][0]["status"]
+            self.assertEqual(len(st_a["plan"]["lanes"]), 2)
+            self.assertEqual(len(st_a["running"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

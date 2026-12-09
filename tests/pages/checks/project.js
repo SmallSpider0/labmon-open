@@ -2039,4 +2039,36 @@ module.exports = function register(ctx) {
     run(Ax, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
     ok(!el(Ax, "tlbar").innerHTML.includes("data-tldep"), "仅跨项目依赖时拖动过画态也不应显示「依赖线」按钮");
   });
+  t("project", "推演 Top 瓶颈归因（#920）：全部完成悬停/明细弹窗与车道提示清晰展示，异常输入不漏 XSS/NaN", () => {
+    const h = app(P);
+    clean(h, "项目页归因");
+    const tt = tips(h);
+    has(tt, "主要影响因素", "全部完成与车道提示应展示主要影响因素");
+    has(tt, "未知时长在跑任务，推演按统计寿命估时释放", "悬停应含 unknown_run 文案");
+    has(tt, "临期/借用主机将于", "悬停应含 borrow_cut 退场时刻");
+    has(tt, "内存记账空间偏紧", "悬停应含 static_cap(ram) 文案");
+    run(P, 'openKpi("done")');
+    const mod = el(P, "kpi-modal-bd").innerHTML;
+    clean(mod, "全部完成弹窗");
+    has(mod, "主要影响因素", "弹窗应有主要影响因素小节");
+    has(mod, "未知时长占位", "弹窗应展示短标签");
+    has(mod, "临期主机退场", "弹窗应展示临期退场短标签");
+    has(mod, "内存受限", "弹窗应展示资源受限短标签");
+    run(P, "closeKpi()");
+    // 恶意非白名单或注入值必须被安全忽略/转义，不触发 XSS 且不漏 undefined/NaN
+    const X = clone(PJ);
+    X.eta_reasons = [
+      {k: "ext_busy", n: 2},
+      {k: "fair_share", n: "NaN"},
+      {k: "static_cap", sub: BAD, n: 1},
+      {k: BAD, n: 1, text: BAD},
+    ];
+    X.lanes[0].eta_reasons = X.eta_reasons;
+    const Q = pjCtx(X, EVN), hq = app(Q);
+    clean(hq, "恶意归因快照");
+    ok(!leak(hq), "恶意 eta_reasons 字段不得发生 XSS 泄露");
+    has(tips(hq), "外部进程/预留占用 2 张卡");
+    has(tips(hq), "公平份额分流");
+    has(tips(hq), "主机资源容量限制并发");
+  });
 };
