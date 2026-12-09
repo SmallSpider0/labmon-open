@@ -293,6 +293,20 @@ exclusive = true
         self.assertIn(f"{self.shared / 'admin'}/projects/adm_p/", out_a)
         self.assertIn("共享盘同池各机互通", out_a)
 
+        # 共享盘根（shared[0]）配齐公共只读目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
+        (self.shared / "envs" / "pub-pt26").mkdir(parents=True)
+        (self.shared / "weights" / "hf").mkdir(parents=True)
+        with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):
+            rc_pub_u, out_pub_u = W.project_init("pool:a100", "exp_pub", who=self.alice)
+            rc_pub_a, out_pub_a = W.project_init("pool:a100", "adm_pub", who=self.boss)
+        self.assertEqual(rc_pub_u, 0, out_pub_u)
+        self.assertIn("envs/：pub-pt26", out_pub_u)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_u)
+        self.assertNotIn(f"共用资源位于 {self.shared / 'admin'}", out_pub_u)
+        self.assertEqual(rc_pub_a, 0, out_pub_a)
+        self.assertIn("envs/：pub-pt26", out_pub_a)
+        self.assertIn(f"共用资源位于 {self.shared}/{{envs,datasets,weights}}", out_pub_a)
+
         # 端到端 HTTP POST /api/project/init：单池自动解析、多池 400、非池成员 403、空池 rc=3
         srv = board(self, scopes=("admin",), name="boss", role="admin")
         base = f"http://127.0.0.1:{srv.server_address[1]}"

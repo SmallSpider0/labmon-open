@@ -234,23 +234,26 @@ def user_root_prefix_for(who: U.Ident | None, *, pool_cfg: dict | None = None,
 
 
 def check_user_root_fence(who: U.Ident | None, root: str, pool_cfg: dict | None = None, *,
-                          host_cfg: dict | None = None, hid: str | None = None, project: str | None = None) -> None:
+                          host_cfg: dict | None = None, hid: str | None = None, project: str | None = None,
+                          require_child: bool = False) -> None:
     """用户目录前缀围栏（唯一实现）：覆盖共有算力池 [pools.<id>].user_root_prefix、公共固定独立主机与个人共享独立机非机主（#423/#481）；
-    同盘域 domain 按域里会领这个项目的主机所在池的围栏逐个核（domain_fence_pools，#671 B4）。越界抛 403。"""
+    同盘域 domain 按域里会领这个项目的主机所在池的围栏逐个核（domain_fence_pools，#671 B4）。越界抛 403。
+    require_child=True 用于新建/新登记清单入口，禁止直接将清单目录挂在个人根目录本身（保留对历史旧登记摘除与查询的兼容）。"""
     if pool_cfg is None and hid == WP.DOMAIN:
         for fp in domain_fence_pools(project):
-            check_user_root_fence(who, root, fp)
+            check_user_root_fence(who, root, fp, require_child=require_child)
         return
     pref, desc, req_child = user_root_prefix_for(who, pool_cfg=pool_cfg, host_cfg=host_cfg, hid=hid)
     if not pref:
         return
+    eff_child = bool(req_child or require_child)
     nr = WP.norm_path(root)
     if pref.startswith("~/"):
-        ok = _tilde_prefix_ok(nr, pref, req_child)
+        ok = _tilde_prefix_ok(nr, pref, eff_child)
     else:
-        ok = WP.path_under(nr, pref) and (not req_child or WP.path_key(nr) != WP.path_key(pref))
+        ok = WP.path_under(nr, pref) and (not eff_child or WP.path_key(nr) != WP.path_key(pref))
     if not ok:
-        hint = f"{pref}/<项目>/" if req_child else f"{pref}/"
+        hint = f"{pref}/<项目>/" if eff_child else f"{pref}/"
         who_label = "非机主成员" if (who is not None and who.role == "admin") else "普通用户"
         raise QueueError(403, f"{desc}要求{who_label}的清单目录位于 {hint} 下（当前：{nr}）")
 
@@ -2173,7 +2176,10 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
             inferred_root = eff_root
 
     nr, nj = check_queue_path(eff_root, nj_raw)
-    check_user_root_fence(who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
+    check_user_root_fence(
+        who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project,
+        require_child=True,
+    )
     _check_standalone_data_root(nr, data_root, host_urp)
     check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
 
@@ -2227,7 +2233,7 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
     new_spec: dict = {
         "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
         "data_root": data_root, "user_root_prefix": host_urp,
-        "user_fence": user_fence, "user_fence_child": bool(user_fence_child),
+        "user_fence": user_fence, "user_fence_child": bool(user_fence_child or user_fence),
     }
     if external_runs is not None:
         new_spec["external_runs"] = external_runs

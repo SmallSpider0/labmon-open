@@ -436,15 +436,36 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                   + (f" && echo {shlex.quote(done_msg)}" if done_msg else ""))
         return ssh(h0, remote, committed("data_root_standalone_readme.md"))
 
+    def _shared_public_root(hc: dict) -> str | None:
+        sh = hc.get("shared")
+        if isinstance(sh, (list, tuple)):
+            for item in sh:
+                s = str(item or "").strip().rstrip("/")
+                if s and s != hc["data_root"].rstrip("/"):
+                    return s
+        elif isinstance(sh, str):
+            s = sh.strip().rstrip("/")
+            if s and s != hc["data_root"].rstrip("/"):
+                return s
+        return None
+
     def _run_shared(hc: dict) -> tuple[int, str]:
         root = hc["data_root"].rstrip("/")
         rq = shell_path(root)
+        pub = _shared_public_root(hc)
+        pq = shell_path(pub) if pub else None
+        pub_pick = (
+            f'PUB={rq}; for d in envs datasets weights; do '
+            f'if [ -d {pq}/"$d" ] && [ -n "$(ls -A {pq}/"$d" 2>/dev/null)" ]; then PUB={pq}; break; fi; done'
+            if pq else f"PUB={rq}"
+        )
         user_pref, _, _ = QCTL.user_root_prefix_for(who, pool_cfg=pcfg, host_cfg=hc)
         via_note = f"（本次经 {hc['id']} 执行）" if (want_pool or pcfg) else ""
-        tip_msg = (
-            f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 {root}/{{envs,datasets,weights}}"
+        tip_prefix = (
+            f"共享盘同池各机互通，可通过 {_ssh_hint(hc)} 传代码{via_note}，共用资源位于 "
             if (want_pool or pcfg) else ""
         )
+        tip_cmd = f' && printf "%s%s/{{envs,datasets,weights}}\\n" {shlex.quote(tip_prefix)} "$PUB"' if tip_prefix else ""
         if user_pref:
             base = user_pref.rstrip("/")
             proj_base = base if base.endswith("/projects") else f"{base}/projects"
@@ -452,20 +473,20 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
             tq = shell_path(target_dir)
             done_msg = f"已建 {target_dir}/" if name else f"个人项目目录：{target_dir}/"
             remote = (
-                f"mkdir -p {tq} && "
-                f"for d in envs datasets weights; do if [ -d {rq}/\"$d\" ]; then echo \"$d/：$(ls {rq}/\"$d\" | tr '\\n' ' ')\"; fi; done && "
+                f"mkdir -p {tq} && {pub_pick} && "
+                f'for d in envs datasets weights; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done && '
                 f"echo {shlex.quote(done_msg)}"
-                + (f" && echo {shlex.quote(tip_msg)}" if tip_msg else "")
+                + tip_cmd
             )
             return ssh(hc, remote)
         proj = f"projects/{shlex.quote(name)}" if name else "projects"
         done_msg = f"已建 {root}/projects/{name}/" if name else (f"项目目录：{root}/projects/" if (want_pool or pcfg) else "")
         remote = (
             f"cd {rq} && mkdir -p envs datasets weights archive {proj} && "
-            f"cat > README.md.new && mv README.md.new README.md && "
-            f"for d in envs datasets weights; do echo \"$d/：$(ls $d | tr '\\n' ' ')\"; done"
+            f"cat > README.md.new && mv README.md.new README.md && {pub_pick} && "
+            f'for d in envs datasets weights; do if [ -d "$PUB/$d" ]; then echo "$d/：$(ls "$PUB/$d" | tr \'\\n\' \' \')"; fi; done'
             + (f" && echo {shlex.quote(done_msg)}" if done_msg else "")
-            + (f" && echo {shlex.quote(tip_msg)}" if tip_msg else "")
+            + tip_cmd
         )
         return ssh(hc, remote, committed("data_root_readme.md"))
 

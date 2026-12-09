@@ -1144,6 +1144,14 @@ class QueueOpsAndServerTest(unittest.TestCase):
 
         # 合法目录放行
         QCTL.check_user_root_fence(amy, str(self.pa_root), pool_cfg)
+        QCTL.check_user_root_fence(amy, str(self.pa_root), pool_cfg, require_child=True)
+        # 历史已登记旧清单（require_child=False）允许在个人根目录摘除/查询，但新建/新登记（require_child=True）禁止直接挂在个人根目录本身
+        amy_home = str(self.base / "shared" / "users" / "amy")
+        QCTL.check_user_root_fence(amy, amy_home, pool_cfg, require_child=False)
+        with self.assertRaises(QCTL.QueueError) as cm_root:
+            QCTL.check_user_root_fence(amy, amy_home, pool_cfg, require_child=True)
+        self.assertEqual(cm_root.exception.code, 403)
+        self.assertIn("<项目>/", cm_root.exception.msg)
         # 越界目录拦截 403
         with self.assertRaises(QCTL.QueueError) as cm:
             QCTL.check_user_root_fence(amy, str(self.pa_out), pool_cfg)

@@ -697,10 +697,10 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
                     t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
                 QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
-            QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project)
+            QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, require_child=(sub == "add"))
             uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
             if uf:
-                add_fence = {"user_fence": uf, "user_fence_child": uf_child}
+                add_fence = {"user_fence": uf, "user_fence_child": bool(uf_child or sub == "add")}
         par_snap: dict | None = None
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
