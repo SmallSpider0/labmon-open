@@ -56,7 +56,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, filter_todo_lanes, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, filter_todo_lanes, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -845,83 +845,28 @@ def _deps_board_payload(
     had_deps = (hid, "deps_board.json") in _SENT or (c.link == "agent" and AG.has_put_file(hid, "deps_board.json"))
 
     if not target_pids:
-        return {"v": 1, "t": round(t + skew_m), "jobs": {}, "lanes": []} if had_deps else None
+        return encode_deps_board({}, [], t, skew_s=skew_m) if had_deps else None
 
-    pend_items: list[tuple[tuple[str, str], dict]] = []
-    ref_done_items: list[tuple[tuple[str, str], dict]] = []
-    other_done_items: list[tuple[tuple[str, str], dict]] = []
-    for k, item in all_jobs.items():
-        pid = k[0]
-        if pid not in target_pids:
-            continue
-        if item.get("host") == hid or item.get("home") == c.home:
-            continue
-        st = item.get("st")
-        if st == "pending":
-            pend_items.append((k, item))
-        elif st in ("done", "failed"):
-            if k in dep_keys:
-                ref_done_items.append((k, item))
-            else:
-                other_done_items.append((k, item))
-
-    other_done_items.sort(key=lambda kv: (not kv[1].get("from_snap"), -(kv[1].get("t1") or 0.0), kv[0][0], kv[0][1]))
-    chosen = pend_items + ref_done_items
-    rem = max(0, DEPS_BOARD_MAX - len(chosen))
-    if rem > 0 and other_done_items:
-        chosen.extend(other_done_items[:rem])
-
-    st_code = {"done": "d", "failed": "f", "pending": "p"}
-    jobs_out: dict[str, dict[str, dict]] = {}
-    selected_pending: set[tuple[str, str]] = set()
-    for (pid, nm), item in sorted(chosen, key=lambda kv: kv[0]):
-        st = item["st"]
-        entry: dict = {"s": st_code[st], "h": item.get("host") or ""}
-        if st == "pending":
-            selected_pending.add((pid, nm))
-            if item.get("eta") is not None:
-                entry["e"] = round((float(item["eta"]) + skew_m) / 60) * 60
-            if item.get("held"):
-                entry["held"] = item["held"]
-            if item.get("st_t") is not None:
-                entry["st"] = round(float(item["st_t"]) + skew_m)
-        else:
-            if item.get("t1") is not None:
-                entry["t1"] = round(float(item["t1"]) + skew_m)
-        jobs_out.setdefault(pid, {})[nm] = entry
-
-    lanes_out: list[dict] = []
-    for ln in all_lanes:
-        pid = ln.get("project")
-        if pid not in target_pids or ln.get("host") == hid or ln.get("home") == c.home:
-            continue
-        jlist = ln.get("jobs") or []
-        if not any((pid, n) in selected_pending for n in jlist):
-            continue
-        row: dict = {"p": pid, "h": ln.get("host") or "", "jobs": list(jlist)}
-        if ln.get("deps"):
-            row["deps"] = ln["deps"]
-        if ln.get("deps_any"):
-            row["deps_any"] = ln["deps_any"]
-        if ln.get("deps_typed"):
-            row["da"] = 1
-        if (ln.get("par") or 1) > 1:
-            row["par"] = int(ln["par"])
-        if ln.get("held"):
-            row["held"] = ln["held"]
-        lanes_out.append(row)
-    lanes_out.sort(key=lambda x: (x["p"], x["h"], tuple(x["jobs"])))
-
-    if not jobs_out and not lanes_out:
-        return {"v": 1, "t": round(t + skew_m), "jobs": {}, "lanes": []} if had_deps else None
-
-    return {
-        "v": 1,
-        "t": round(t + skew_m),
-        "r": int(t // DEPS_BOARD_REFRESH_S),
-        "jobs": jobs_out,
-        "lanes": lanes_out,
+    filt_jobs = {
+        k: item for k, item in all_jobs.items()
+        if k[0] in target_pids and item.get("host") != hid and item.get("home") != c.home
     }
+    filt_lanes = [
+        ln for ln in all_lanes
+        if ln.get("project") in target_pids and ln.get("host") != hid and ln.get("home") != c.home
+    ]
+    payload = encode_deps_board(
+        filt_jobs,
+        filt_lanes,
+        t,
+        skew_s=skew_m,
+        ref_keys=dep_keys,
+        refresh_bucket=int(t // DEPS_BOARD_REFRESH_S),
+        max_jobs=DEPS_BOARD_MAX,
+    )
+    if not payload["jobs"] and not payload["lanes"]:
+        return payload if had_deps else None
+    return payload
 
 
 def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = None, *,

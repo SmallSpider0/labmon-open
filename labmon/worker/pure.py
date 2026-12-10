@@ -19,6 +19,8 @@ STALE_S = 180                  # status.json 这么久没更新（按里面的 t
 DEPS_BOARD_STALE_S = 900       # 看板中转依赖状态 deps_board.json 超过 15 分钟未刷新即判陈旧（fail-closed 不放行跨主机依赖，#731）
 DEPS_BOARD_REFRESH_S = 300     # 看板对非空 deps_board.json 的保活刷新周期（5 分钟，随既有轮询顺带刷新、零额外连接，#731）
 DEPS_BOARD_MAX = 2000          # 单台主机 deps_board.json 最大任务条目数（优先保留全部 pending 与本机显式依赖，#731）
+DEPS_BOARD_ST_ENCODE = {"done": "d", "failed": "f", "pending": "p"}
+DEPS_BOARD_ST_DECODE = {k: st for st, s in DEPS_BOARD_ST_ENCODE.items() for k in (s, st)}
 DEAD_DEPS = ("cycle", "failed", "missing")  # 不可自愈依赖种类（唯一权威定义，严重度由高到低：cycle > failed > missing，#869）
 IDLE_REG_S = 2 * 86400         # 跑空的登记满这么久自动休眠（只看清单 file_sig，不再读状态目录与 .env；#164）
 POOL = "pool"                  # 算力池的保留主机 id：默认池的共享清单登记在 hosts/pool/shared/
@@ -727,6 +729,52 @@ def clean_dep_pairs(ds):
     return [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
 
 
+def _clean_dep_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for dn, ds in raw.items():
+        if isinstance(dn, str) and dn and isinstance(ds, (list, tuple)):
+            cds = clean_dep_pairs(ds)
+            if cds:
+                out[dn] = cds
+    return out
+
+
+def _ne_str(v, default=None):
+    return str(v) if isinstance(v, str) and v else default
+
+
+def clean_dep_lane(ln, *, project=None, host=None, home=None, deps_typed=None):
+    """清洗单条依赖车道（todo / deps_board.lanes）为规整 dict（唯一实现）；非法或空 jobs 返回 None。"""
+    if not isinstance(ln, dict):
+        return None
+    proj = _ne_str(ln.get("p") or ln.get("project") if project is None else project)
+    jlist = ln.get("jobs")
+    if not proj or not isinstance(jlist, (list, tuple)):
+        return None
+    jobs = [str(x) for x in jlist if isinstance(x, str) and x]
+    if not jobs:
+        return None
+    par = ln.get("par")
+    # 可删（#870 滚动升级兼容）：缺 da 与 deps_any 的旧元数据边类型未知，2026-12-22 后可删（docs/concepts.md）
+    row = {
+        "project": proj,
+        "host": _ne_str(ln.get("h") or ln.get("host"), "") if host is None else str(host),
+        "jobs": jobs,
+        "deps": _clean_dep_map(ln.get("deps")),
+        "par": int(par) if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1,
+        "held": _ne_str(ln.get("held")),
+        "deps_typed": (bool(ln.get("da")) or bool(ln.get("deps_typed")) if deps_typed is None else bool(deps_typed)) or ("deps_any" in ln),
+    }
+    if home is not None:
+        row["home"] = home
+    deps_any = _clean_dep_map(ln.get("deps_any"))
+    if deps_any:
+        row["deps_any"] = deps_any
+    return row
+
+
 def filter_todo_lanes(todo):
     """过滤 worker status / dep_last 中同时带非空 project 与 jobs 的有效 todo 车道（唯一实现）。"""
     if not isinstance(todo, (list, tuple)):
@@ -1079,119 +1127,98 @@ def after_closure(parsed, project, roots, done=()):
     return [nm for nm in order if nm in closure and nm not in root_set]
 
 
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def encode_deps_board(jobs, lanes, t, *, skew_s=0, ref_keys=(), refresh_bucket=None, max_jobs=DEPS_BOARD_MAX):
+    """将已裁剪的跨主机依赖任务与车道编码为 deps_board.json v:1 载荷（唯一实现，与 parse_deps_board 成对，#731）。"""
+    refs = set(ref_keys or ())
+    pend, ref_done, other_done = [], [], []
+    for k, item in (jobs or {}).items():
+        if not (isinstance(k, (tuple, list)) and len(k) == 2 and isinstance(item, dict)):
+            continue
+        pid, nm, st = _ne_str(k[0]), _ne_str(k[1]), item.get("st")
+        if not pid or not nm or st not in DEPS_BOARD_ST_ENCODE:
+            continue
+        pair = (pid, nm)
+        (pend if st == "pending" else ref_done if pair in refs else other_done).append((pair, item))
+
+    other_done.sort(key=lambda kv: (not kv[1].get("from_snap"), -(_num(kv[1].get("t1")) or 0.0), kv[0][0], kv[0][1]))
+    chosen = pend + ref_done + other_done[:max(0, int(max_jobs) - len(pend) - len(ref_done))]
+
+    jobs_out, sel_pend = {}, set()
+    for (pid, nm), item in sorted(chosen, key=lambda kv: kv[0]):
+        st = item["st"]
+        entry = {"s": DEPS_BOARD_ST_ENCODE[st], "h": _ne_str(item.get("host"), "")}
+        if st == "pending":
+            sel_pend.add((pid, nm))
+            eta, held, st_t = _num(item.get("eta")), _ne_str(item.get("held")), _num(item.get("st_t"))
+            if eta is not None:
+                entry["e"] = round((eta + skew_s) / 60) * 60
+            if held:
+                entry["held"] = held
+            if st_t is not None:
+                entry["st"] = round(st_t + skew_s)
+        else:
+            t1 = _num(item.get("t1"))
+            if t1 is not None:
+                entry["t1"] = round(t1 + skew_s)
+        jobs_out.setdefault(pid, {})[nm] = entry
+
+    lanes_out = []
+    for ln in lanes or ():
+        cl = clean_dep_lane(ln)
+        if cl is None or not any((cl["project"], n) in sel_pend for n in cl["jobs"]):
+            continue
+        row = {"p": cl["project"], "h": cl["host"], "jobs": cl["jobs"]}
+        for k in ("deps", "deps_any", "held"):
+            if cl.get(k):
+                row[k] = cl[k]
+        if cl["deps_typed"]:
+            row["da"] = 1
+        if cl["par"] > 1:
+            row["par"] = cl["par"]
+        lanes_out.append(row)
+    lanes_out.sort(key=lambda x: (x["p"], x["h"], tuple(x["jobs"])))
+
+    out = {"v": 1, "t": round(float(t) + skew_s), "jobs": jobs_out, "lanes": lanes_out}
+    if (jobs_out or lanes_out) and refresh_bucket is not None:
+        out["r"] = int(refresh_bucket)
+    return out
+
+
 def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400):
-    """解析看板下发的跨主机依赖状态快照 deps_board.json（Python 3.8 纯函数，唯一实现，#731）。
-
-    输入格式（compact JSON）：
-      {"v": 1, "t": <epoch>, "jobs": {proj: {name: {"s": "d"|"f"|"p", "h": hid, "t1"?: ts, "e"?: eta, "held"?: str, "st"?: st_t}}},
-       "lanes": [{"p": proj, "h": hid, "jobs": [...], "deps"?: {name: [[dp, dn], ...]}, "par"?: int, "held"?: str}]}
-
-    返回规整结构：
-      {"valid": bool, "t": float, "age": float, "stale": bool, "expired": bool,
-       "jobs": {(proj, name): {"st": "done"|"failed"|"pending", "host": str, "t1": float|None, "eta": float|None, "held": str|None, "st_t": float|None}},
-       "lanes": [{"project": str, "host": str, "jobs": [...], "deps": {...}, "par": int, "held": str|None}]}
-    """
+    """解析 deps_board.json v:1 跨主机依赖快照（唯一实现，与 encode_deps_board 成对，#731）。"""
     empty = {"valid": False, "t": 0.0, "age": 0.0, "stale": False, "expired": False, "jobs": {}, "lanes": []}
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or raw.get("v") not in (None, 1):
         return empty
-    if raw.get("v") not in (None, 1):
+    bt = _num(raw.get("t"))
+    if bt is None:
         return empty
-    bt = raw.get("t")
-    if not isinstance(bt, (int, float)) or isinstance(bt, bool):
-        return empty
-    bt = float(bt)
     age = max(0.0, float(now) - bt)
-    stale = age > float(stale_s)
-    expired = age > float(max_stale_s)
-    st_map = {"d": "done", "f": "failed", "p": "pending", "done": "done", "failed": "failed", "pending": "pending"}
+    stale, expired = age > float(stale_s), age > float(max_stale_s)
     jobs_out = {}
-    raw_jobs = raw.get("jobs")
-    if isinstance(raw_jobs, dict):
-        for proj, pmap in raw_jobs.items():
-            if not isinstance(proj, str) or not proj or not isinstance(pmap, dict):
+    if isinstance(raw.get("jobs"), dict):
+        for proj, pmap in raw["jobs"].items():
+            if not _ne_str(proj) or not isinstance(pmap, dict):
                 continue
             for nm, item in pmap.items():
-                if not isinstance(nm, str) or not nm or not isinstance(item, dict):
+                if not _ne_str(nm) or not isinstance(item, dict):
                     continue
-                st = st_map.get(item.get("s"))
-                if not st:
+                st = DEPS_BOARD_ST_DECODE.get(item.get("s"))
+                if not st or (st == "pending" and expired):
                     continue
-                if st == "pending" and expired:
-                    continue
-                h = item.get("h")
-                host = str(h) if isinstance(h, str) and h else ""
-                t1 = item.get("t1")
-                t1 = float(t1) if isinstance(t1, (int, float)) and not isinstance(t1, bool) else None
-                eta = item.get("e")
-                eta = float(eta) if isinstance(eta, (int, float)) and not isinstance(eta, bool) else None
-                st_t = item.get("st")
-                st_t = float(st_t) if isinstance(st_t, (int, float)) and not isinstance(st_t, bool) else None
-                held = item.get("held")
-                held = str(held) if isinstance(held, str) and held else None
                 jobs_out[(proj, nm)] = {
                     "st": st,
-                    "host": host,
-                    "t1": t1,
-                    "eta": eta,
-                    "held": held,
-                    "st_t": st_t,
+                    "host": _ne_str(item.get("h"), ""),
+                    "t1": _num(item.get("t1")),
+                    "eta": _num(item.get("e")),
+                    "held": _ne_str(item.get("held")),
+                    "st_t": _num(item.get("st")),
                 }
-    lanes_out = []
-    raw_lanes = raw.get("lanes")
-    if not expired and isinstance(raw_lanes, list):
-        for ln in raw_lanes:
-            if not isinstance(ln, dict):
-                continue
-            proj = ln.get("p") or ln.get("project")
-            jlist = ln.get("jobs")
-            if not isinstance(proj, str) or not proj or not isinstance(jlist, list) or not jlist:
-                continue
-            clean_jobs = [str(x) for x in jlist if isinstance(x, str) and x]
-            if not clean_jobs:
-                continue
-            h = ln.get("h") or ln.get("host")
-            host = str(h) if isinstance(h, str) and h else ""
-            raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
-            deps_out = {}
-            for dn, ds in raw_deps.items():
-                if isinstance(dn, str) and isinstance(ds, list):
-                    clean_ds = clean_dep_pairs(ds)
-                    if clean_ds:
-                        deps_out[dn] = clean_ds
-            raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
-            deps_any_out = {}
-            for dn, ds in raw_any.items():
-                if isinstance(dn, str) and isinstance(ds, list):
-                    clean_ds = clean_dep_pairs(ds)
-                    if clean_ds:
-                        deps_any_out[dn] = clean_ds
-            par = ln.get("par")
-            par = int(par) if isinstance(par, int) and not isinstance(par, bool) and par > 1 else 1
-            held = ln.get("held")
-            held = str(held) if isinstance(held, str) and held else None
-            row_out = {
-                "project": proj,
-                "host": host,
-                "jobs": clean_jobs,
-                "deps": deps_out,
-                "par": par,
-                "held": held,
-                # 可删（#870 滚动升级兼容）：未带 da 与 deps_any 的旧版看板/worker 元数据视为边类型未知；
-                # 各台 worker 与主备看板升级并写过一轮状态后不再触发，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
-                "deps_typed": bool(ln.get("da")) or ("deps_any" in ln),
-            }
-            if deps_any_out:
-                row_out["deps_any"] = deps_any_out
-            lanes_out.append(row_out)
-    return {
-        "valid": True,
-        "t": bt,
-        "age": age,
-        "stale": stale,
-        "expired": expired,
-        "jobs": jobs_out,
-        "lanes": lanes_out,
-    }
+    lanes_out = [r for ln in raw["lanes"] for r in (clean_dep_lane(ln),) if r is not None] if (not expired and isinstance(raw.get("lanes"), list)) else []
+    return {"valid": True, "t": bt, "age": age, "stale": stale, "expired": expired, "jobs": jobs_out, "lanes": lanes_out}
 
 
 def merge_dep_state(
