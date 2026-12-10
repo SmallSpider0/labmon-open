@@ -159,69 +159,13 @@ def _add_edges(edge_map, ln):
             edge_map.setdefault((proj, n), []).extend((dp, dn) for dp, dn in pairs)
 
 
-def _lane_file_key(ln, data_root):
-    """同盘共享物理清单的规范文件键 (project, path_key(list_path(root, queue)))；无 root/queue（单元申请或跨盘车道）、
-    或不是同盘共享的物理文件（pure.on_shared_disk：容器本地盘私有清单、独立主机）返回 None，各台的副本互不合并（#870）。"""
-    proj, root, queue = ln.get("project"), ln.get("root"), ln.get("queue")
-    if proj and root and queue and _P.on_shared_disk(root, ln.get("shared"), data_root):
-        return (proj, _P.path_key(_P.list_path(root, queue)))
-    return None
-
-
-def _dedup_dep_lanes(raw_lanes, peer_caps=None, local_qkeys=(), data_root=""):
-    """对同盘同一物理清单（含共享清单）的多主机 todo 副本按本机权威与快照新鲜度选定唯一拓扑（#870）。
-
-    规则：
-    - 仅对具有相同 (project, path_key(list_path(root, queue))) 且确为同盘共享物理文件（_lane_file_key，data_root 为本机共享盘根）的条目去重；
-      不同清单、容器本地盘私有清单或无 root/queue 的单元申请互不合并；
-    - 优先级：本机（host is None）> 同伴按 age 越小（t 越新）优先 > 具备 deps2（deps_typed=True）优先 > host 字典序；
-    - 若某清单键在 local_qkeys 中（本机本轮已完整读盘）但本机未产出 todo（盘上已无未认领行），则剥离滞后同伴副本中的旧 deps/deps_any；
-    - 合并非权威同伴副本上正在运行（无 deps）的 gang 成员信息，避免丢失跨机运行中成组成员。"""
-    pcaps = peer_caps or {}
-    loc_set = set(local_qkeys or ())
-    grouped = {}
-    order = []
-    out = []
-    for entry in raw_lanes or ():
-        host, age, t, ln = entry
-        fk = _lane_file_key(ln, data_root)
-        if fk is None:
-            out.append(entry)
-            continue
-        if host is None:
-            deps_typed = True
-        elif "deps_typed" in ln:
-            deps_typed = bool(ln["deps_typed"])
-        else:
-            deps_typed = (_C.DEPS_ANY_CAP in pcaps.get(host, ())) or ("deps_any" in ln)
-        rk = (0 if host is None else 1, float(age), 0 if deps_typed else 1, "" if host is None else str(host))
-        if fk not in grouped:
-            grouped[fk] = []
-            order.append(fk)
-        grouped[fk].append((rk, entry))
-    for fk in order:
-        items = grouped[fk]
-        items.sort(key=lambda x: x[0])
-        best_host, best_age, best_t, best_ln = items[0][1]
-        if best_host is not None and fk in loc_set:
-            # 本机本轮已读该清单且无未认领行：滞后同伴副本仅可能贡献正在运行的无依赖行，绝不沿用旧 deps/deps_any
-            stripped = dict(best_ln, deps={})
-            stripped.pop("deps_any", None)
-            best_ln = stripped
-        elif len(items) > 1:
-            extra_gang = {}
-            base_gang = best_ln.get("gang") or {}
-            for _, (_, _, _, pln) in items[1:]:
-                pdeps = pln.get("deps") or {}
-                for gn, gv in (pln.get("gang") or {}).items():
-                    if gn not in base_gang and gn not in pdeps and gn not in extra_gang:
-                        extra_gang[gn] = gv
-            if extra_gang:
-                merged_gang = dict(base_gang)
-                merged_gang.update(extra_gang)
-                best_ln = dict(best_ln, gang=merged_gang)
-        out.append((best_host, best_age, best_t, best_ln))
-    return out
+def _lane_deps_typed(host, ln, peer_caps):
+    """判定车道 ln 是否区分 after=/afterany= 边类型（本机恒真；同伴看显式标志、deps2 能力或 deps_any）。"""
+    if host is None:
+        return True
+    if "deps_typed" in ln:
+        return bool(ln["deps_typed"])
+    return (_C.DEPS_ANY_CAP in peer_caps.get(host, ())) or ("deps_any" in ln)
 
 
 def dead_dep_closure(
@@ -514,11 +458,15 @@ class DepsMixin:
         # 同盘同一物理清单按本机权威与快照新鲜度选定唯一拓扑，避免共享清单修改后被同伴旧 todo 的强边/旧依赖覆盖（#870）
         data_root = self.shared_root()
         local_qkeys = {
-            _lane_file_key({"project": q.get("project"), "root": q.get("root"), "queue": q.get("jobs"), "shared": q.get("shared")}, data_root)
+            _P.lane_file_key(q, data_root, queue=q.get("jobs"))
             for q in queues
             if not q.get("sleeping") and q.get("_jobs_ok")
         } - {None}
-        lanes = _dedup_dep_lanes(raw_lanes, getattr(self, "peer_caps", None) or {}, local_qkeys, data_root)
+        pcaps = getattr(self, "peer_caps", None) or {}
+        lanes = _P.dedup_lane_replicas(
+            [(_P.lane_file_key(ln, data_root), h, a, _lane_deps_typed(h, ln, pcaps), ln, True, t) for h, a, t, ln in raw_lanes],
+            prefer_local=True, require_topology=False, local_qkeys=local_qkeys, merge_gang=True,
+        )
         want = {(d[0], d[1]) for ln in self.todo for ds in ln["deps"].values() for d in ds} | {k[:2] for r in reqs for k in dep_keys(r)}
         peer_hosts = set(self.peer_st)
         # 沿本机与新鲜同盘同伴车道、以及新鲜看板中转跨盘车道展开可达显式依赖闭包（#870）：供休眠标记懒读与远端缺失根因计时。
@@ -658,12 +606,7 @@ class DepsMixin:
             dmap = ln.get("deps") or {}
             # 可删（#870 滚动升级兼容）：按 peer_caps 里的 deps2（或 deps_board 透传的 deps_typed）识别是否具备边类型区分能力；
             # 各台 worker 与主备看板升级并写过一轮状态后不再需要区分旧版未知边，2026-12-22 后可删（见 docs/concepts.md「现有的兼容代码」）
-            if host is None:
-                deps_typed = True
-            elif "deps_typed" in ln:
-                deps_typed = bool(ln["deps_typed"])
-            else:
-                deps_typed = (_C.DEPS_ANY_CAP in peer_caps.get(host, ())) or ("deps_any" in ln)
+            deps_typed = _lane_deps_typed(host, ln, peer_caps)
             lanes_in.append((proj, ln["jobs"], dmap, ln.get("deps_any") or {}, ln.get("par") or 1, deps_typed))
             for n in ln["jobs"]:
                 k = (proj, n)

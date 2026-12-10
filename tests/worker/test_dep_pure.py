@@ -1,4 +1,4 @@
-"""跨主机依赖纯函数收敛（概念 A/B/C/D/E/F/G/H）、probe.py 镜像等价与 deps_board v:1 编解码往返测试（Part of #897 5①/5②/5③）。"""
+"""跨主机依赖纯函数收敛（概念 A/B/C/D/E/F/G/H/I）、probe.py 镜像等价与 deps_board v:1 编解码往返测试（Part of #897 5①/5②/5③/5④）。"""
 from __future__ import annotations
 
 import ast
@@ -14,6 +14,7 @@ from labmon.worker import common as WC
 from labmon.worker import deps as WD
 from labmon.worker import ops as WOPS
 from labmon.worker import pure as P
+from tests.scenario import World
 from tests.sizes import SmallTest
 
 
@@ -48,6 +49,9 @@ class DepPureConvergeTest(SmallTest):
         self.assertIs(worker.peer_dep_view, P.peer_dep_view)
         self.assertIs(worker.terminal_supersedes, P.terminal_supersedes)
         self.assertIs(worker.pick_newer_pending, P.pick_newer_pending)
+        self.assertIs(worker.lane_file_key, P.lane_file_key)
+        self.assertIs(worker.lane_authority_rank, P.lane_authority_rank)
+        self.assertIs(worker.dedup_lane_replicas, P.dedup_lane_replicas)
         self.assertEqual(worker.DEP_STALE_S, P.DEP_STALE_S)
         self.assertEqual(WC.DEP_STALE_S, P.DEP_STALE_S)
         self.assertIs(worker.encode_deps_board, P.encode_deps_board)
@@ -60,6 +64,9 @@ class DepPureConvergeTest(SmallTest):
         self.assertFalse(hasattr(WOPS, "dep_keys_full"))
         self.assertFalse(hasattr(worker, "dep_keys_full"))
         self.assertFalse(hasattr(collect, "_cmd_deps"))
+        self.assertFalse(hasattr(WD, "_lane_file_key"))
+        self.assertFalse(hasattr(WD, "_dedup_dep_lanes"))
+        self.assertNotIn("lane_groups", Path(waits.__file__).read_text(encoding="utf-8"))
 
     def test_clean_dep_lane_table(self):
         cases = [
@@ -591,3 +598,131 @@ class DepPureEFGTest(SmallTest):
         self.assertEqual(bd["jobs"][("pa", "m60_lt")]["st"], "pending")
         self.assertEqual(bd["jobs"][("pa", "eph_eq")]["st"], "pending")
         self.assertEqual(bd["jobs"][("pa", "eph_gt")]["st"], "done")
+
+
+class DepPureITest(SmallTest):
+    """概念 I（同盘同一清单多主机 todo 副本选权威）全边界、同规则等价与差异策略测试（Part of #897 5④）。"""
+
+    def test_lane_file_key_table(self):
+        h_sh = ("shared", "/srv/data1/labmon")
+        cases = [
+            ("single_shared_disk", ({"project": "pa", "root": "/srv/data1/p", "queue": "jobs/q.txt"}, "/srv/data1", {}),
+             ("pa", P.path_key("/srv/data1/p/jobs/q.txt"))),
+            ("single_rel_path_norm", ({"project": "pa", "root": "/srv/data1/p/sub", "queue": "../jobs/q.txt"}, "/srv/data1", {}),
+             ("pa", P.path_key("/srv/data1/p/jobs/q.txt"))),
+            ("single_shared_flag_no_dr", ({"project": "pa", "root": "/any/p", "queue": "q.txt", "shared": "demo"}, "", {}),
+             ("pa", P.path_key("/any/p/q.txt"))),
+            ("single_queue_kw_override", ({"project": "pa", "root": "/srv/data1/p", "jobs": "q.txt"}, "/srv/data1", {"queue": "q.txt"}),
+             ("pa", P.path_key("/srv/data1/p/q.txt"))),
+            ("single_local_container_none", ({"project": "pa", "root": "/workspace/p", "queue": "q.txt"}, "/srv/data1", {}), None),
+            ("single_standalone_none", ({"project": "pa", "root": "/srv/data1/p", "queue": "q.txt"}, "", {}), None),
+            ("missing_or_bool_fields", ({"project": True, "root": "/srv/data1/p", "queue": "q.txt"}, "/srv/data1", {}), None),
+            ("win_path_casefold", ({"project": "pa", "root": r"C:\Data\Proj", "queue": r"jobs\Q.txt"}, r"c:/data", {}),
+             ("pa", "c:/data/proj/jobs/q.txt")),
+            ("board_shared_home", ({"project": "pa", "root": "/srv/data1/p", "queue": "q.txt"}, "", {"home": h_sh}),
+             (h_sh, "pa", P.path_key("/srv/data1/p/q.txt"))),
+            ("board_shared_home_trailing_slash", ({"project": "pa", "root": "/srv/data1/p", "queue": "q.txt"}, "", {"home": ("shared", "/srv/data1/labmon/")}),
+             (("shared", "/srv/data1/labmon/"), "pa", P.path_key("/srv/data1/p/q.txt"))),
+            ("board_container_local_none", ({"project": "pa", "root": "/workspace/p", "queue": "q.txt"}, "", {"home": h_sh}), None),
+            ("board_root_home_safe_none", ({"project": "pa", "root": "/workspace/p", "queue": "q.txt"}, "", {"home": ("shared", "/labmon")}), None),
+            ("board_no_slash_home_safe_none", ({"project": "pa", "root": "/workspace/p", "queue": "q.txt"}, "", {"home": ("shared", "labmon")}), None),
+            ("board_root_home_with_shared", ({"project": "pa", "root": "/workspace/p", "queue": "q.txt", "shared": "pool"}, "", {"home": ("shared", "/labmon")}),
+             (("shared", "/labmon"), "pa", P.path_key("/workspace/p/q.txt"))),
+            ("board_local_or_eph_home_none", ({"project": "pa", "root": "/srv/data1/p", "queue": "q.txt", "shared": "demo"}, "", {"home": ("local", "h1")}), None),
+            ("board_ephemeral_home_none", ({"project": "pa", "root": "/srv/data1/p", "queue": "q.txt"}, "", {"home": ("ephemeral", "e1")}), None),
+        ]
+        for label, (ln, dr, kw), want in cases:
+            with self.subTest(label):
+                self.assertEqual(P.lane_file_key(ln, dr, **kw), want)
+
+    def test_rank_and_same_rule_worker_board_equivalence(self):
+        peers = [
+            ("h_old", 30.0, True),
+            ("h_b", 10.0, True),
+            ("h_a", 10.0, True),
+            ("h_untyped", 10.0, False),
+            ("h_nan", float("nan"), True),
+            ("h_none_age", None, True),
+        ]
+        ord_w = sorted(peers, key=lambda x: P.lane_authority_rank(x[0], x[1], x[2], prefer_local=True))
+        ord_b = sorted(peers, key=lambda x: P.lane_authority_rank(x[0], x[1], x[2], prefer_local=False))
+        self.assertEqual([x[0] for x in ord_w], ["h_a", "h_b", "h_untyped", "h_old", "h_nan", "h_none_age"])
+        self.assertEqual(ord_w, ord_b)
+        # 同输入且均为有拓扑远端副本时，worker 策略与看板策略选出完全同一份权威副本
+        fk = ("pa", "/srv/data1/p/q.txt")
+        mk = lambda h, age, dt, deps: (fk, h, age, dt, {"project": "pa", "host": h, "jobs": ["j1", "j2"], "deps": deps}, True, age)
+        cases = [
+            ("fresher_wins", [mk("m2", 20.0, True, {"j2": [["pa", "j1"]]}), mk("m1", 5.0, False, {"j2": [["pa", "x"]]})], "m1"),
+            ("typed_breaks_age_tie", [mk("m1", 10.0, False, {"j2": [["pa", "j1"]]}), mk("m2", 10.0, True, {"j2": [["pa", "j1"]]})], "m2"),
+            ("host_breaks_full_tie", [mk("m2", 10.0, True, {"j2": [["pa", "j1"]]}), mk("m1", 10.0, True, {"j2": [["pa", "j1"]]})], "m1"),
+        ]
+        for label, reps, want_host in cases:
+            with self.subTest(label):
+                w_res = P.dedup_lane_replicas(reps, prefer_local=True, require_topology=False, merge_gang=True)
+                b_res = P.dedup_lane_replicas(reps, prefer_local=False, require_topology=True)
+                self.assertEqual(len(w_res), 1)
+                self.assertEqual(w_res, b_res)
+                self.assertEqual(w_res[0][0], want_host)
+
+    def test_dedup_lane_replicas_worker_vs_board_policies(self):
+        fk = ("pa", "/srv/data1/p/q.txt")
+        ln_loc = {"project": "pa", "jobs": ["a"], "deps": {}, "gang": {"a": ["g1", 2]}}
+        ln_p1 = {"project": "pa", "jobs": ["a", "b"], "deps": {"b": [["pa", "a"]]}, "deps_any": {"b": [["pa", "a"]]}, "gang": {"c": ["g1", 2], "b": ["g2", 2]}}
+        # 1) worker：本机优先 + 合并非权威无 deps 的运行中 gang（跳过带 deps 的 b）
+        w1 = P.dedup_lane_replicas([(fk, "m1", 0.0, True, ln_p1, True, 100), (fk, None, 999.0, True, ln_loc, False, 100)],
+                                   prefer_local=True, require_topology=False, merge_gang=True)
+        self.assertEqual((w1[0][0], w1[0][3]["gang"]), (None, {"a": ["g1", 2], "c": ["g1", 2]}))
+        self.assertEqual(ln_loc["gang"], {"a": ["g1", 2]})  # 不原地改写输入
+        # 2) worker：local_qkeys 命中且权威为同伴 -> 剥离旧 deps/deps_any，不合入同伴 gang
+        w2 = P.dedup_lane_replicas([(fk, "m1", 5.0, True, ln_p1, True, 90), (fk, "m2", 10.0, True, {"project": "pa", "jobs": ["x"], "deps": {}, "gang": {"x": ["g3", 2]}}, False, 80)],
+                                   prefer_local=True, require_topology=False, local_qkeys={fk}, merge_gang=True)
+        self.assertEqual((w2[0][3]["deps"], "deps_any" in w2[0][3], "x" in w2[0][3]["gang"]), ({}, False, False))
+        self.assertEqual(ln_p1["deps"], {"b": [["pa", "a"]]})
+        # 3) 看板：require_topology=True 跳过更新鲜无拓扑单行副本，选有拓扑副本并剥离 fresher 已覆盖任务的旧依赖
+        ln_fresh_single = {"project": "pa", "jobs": ["b"], "deps": {}}
+        ln_topo = {"project": "pa", "jobs": ["a", "b", "c"], "deps": {"b": [["pa", "a"]], "c": [["pa", "b"]]}, "deps_any": {"b": [["pa", "a"]]}}
+        b1 = P.dedup_lane_replicas([(fk, "m2", 10.0, True, ln_topo, True, None), (fk, "m1", 1.0, True, ln_fresh_single, False, None),
+                                    (None, "m3", 2.0, True, {"project": "pa", "jobs": ["solo"], "deps": {}}, False, None)],
+                                   prefer_local=False, require_topology=True)
+        self.assertEqual(len(b1), 1)
+        self.assertEqual((b1[0][0], b1[0][3]["deps"], "deps_any" in b1[0][3]), ("m2", {"c": [["pa", "b"]]}, False))
+        # 4) 看板：全组无拓扑不输出；不同 fk（不同共享盘）互不合并
+        b2 = P.dedup_lane_replicas([(fk, "m1", 1.0, True, ln_fresh_single, False, None)], prefer_local=False, require_topology=True)
+        self.assertEqual(b2, [])
+        b3 = P.dedup_lane_replicas([(fk, "m1", 1.0, True, ln_topo, True, None), (("pb", "/srv/data2/p/q.txt"), "m2", 2.0, True, ln_topo, True, None)],
+                                   prefer_local=False, require_topology=True)
+        self.assertEqual([x[0] for x in b3], ["m1", "m2"])
+
+    def test_worker_and_board_integration_equivalence_and_diff(self):
+        w = World(self)
+        t, m1, m2 = w.host("t").shared(), w.host("m1").shared(), w.host("m2").shared()
+        sh_root = str(Path(t.worker.shared_root()) / "proj_sh")
+        loc_root = str(Path(t.worker.shared_root()).parent / "local_only")
+        q_t = w.queue("pa", "qt", ["watch|true # gpus=0 after=s2"], on=t, register=False)
+        sh_ln1 = {"project": "pa", "root": sh_root, "queue": "q.txt", "shared": "demo", "jobs": ["s1", "s2"], "deps": {"s2": [["pa", "s1"]]}, "gang": {}, "held": None}
+        sh_ln2 = {"project": "pa", "root": sh_root, "queue": "q.txt", "shared": "demo", "jobs": ["s1", "s2"], "deps": {"s2": [["pa", "old"]]}, "gang": {}, "held": None}
+        loc_ln1 = {"project": "pa", "root": loc_root, "queue": "q.txt", "jobs": ["l1", "l2"], "deps": {"l2": [["pa", "l1"]]}, "gang": {}, "held": None}
+        loc_ln2 = {"project": "pa", "root": loc_root, "queue": "q.txt", "jobs": ["r1", "r2"], "deps": {"r2": [["pa", "r1"]]}, "gang": {}, "held": None}
+        m1.write_status(t=w.now - 5, todo=[sh_ln1, loc_ln1], caps=list(t.m.CAPS))
+        m2.write_status(t=w.now - 20, todo=[sh_ln2, loc_ln2], caps=list(t.m.CAPS))
+        w.tick(t, queues=[q_t])
+        w_sh = [(h, ln["jobs"], ln["deps"]) for h, _, _, ln in t.worker.dep_lanes if ln.get("shared") == "demo"]
+        w_loc = sorted((h, ln["jobs"]) for h, _, _, ln in t.worker.dep_lanes if ln.get("root") == loc_root)
+        home = ("shared", str(Path(t.worker.shared_root()) / "labmon"))
+        snap = {"generated": w.now, "hosts": [
+            {"id": "m1", "clock_skew": 0.0, "status": {"t": w.now - 5, "caps": list(t.m.CAPS), "todo": [sh_ln1, loc_ln1]}},
+            {"id": "m2", "clock_skew": 0.0, "status": {"t": w.now - 20, "caps": list(t.m.CAPS), "todo": [sh_ln2, loc_ln2]}},
+        ]}
+        with mock.patch.object(waits.DB, "query_usage", return_value=[]), mock.patch.object(waits.PJ, "registered", return_value=[]):
+            bd = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=w.now, host_homes={"m1": home, "m2": home})
+        b_sh = [(ln["host"], ln["jobs"], ln["deps"]) for ln in bd["lanes"] if ln["jobs"] == ["s1", "s2"]]
+        b_loc = sorted((ln["host"], ln["jobs"]) for ln in bd["lanes"] if ln["jobs"][0] in ("l1", "r1"))
+        self.assertEqual(w_sh, [("m1", ["s1", "s2"], {"s2": [["pa", "s1"]]})])
+        self.assertEqual(b_sh, w_sh)
+        self.assertEqual(w_loc, [("m1", ["l1", "l2"]), ("m2", ["r1", "r2"])])
+        self.assertEqual(b_loc, w_loc)
+        # 差异验证：m1 更新鲜但仅列单行无依赖在跑，看板跳过占位选 m2 并剥离 s2 旧依赖
+        snap["hosts"][0]["status"]["todo"] = [dict(sh_ln1, jobs=["s2"], deps={})]
+        with mock.patch.object(waits.DB, "query_usage", return_value=[]), mock.patch.object(waits.PJ, "registered", return_value=[]):
+            bd_diff = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=w.now, host_homes={"m1": home, "m2": home})
+        self.assertEqual([(ln["host"], ln["deps"]) for ln in bd_diff["lanes"] if ln["jobs"] == ["s1", "s2"]], [("m2", {})])
