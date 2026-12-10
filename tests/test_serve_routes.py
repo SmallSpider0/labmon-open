@@ -1,6 +1,7 @@
-"""serve.ROUTES 表驱动分派（7a）与 GET 路由 × 身份状态码/通用契约快照表（4b，Part of #897）。"""
+"""serve.ROUTES 表驱动分派（7a/7b）与 GET/POST API 路由 × 身份状态码/通用契约快照表（4b，Part of #897）。"""
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.client
 import json
@@ -21,19 +22,28 @@ from tests.sizes import MediumTest, SmallTest
 
 
 def _http_req(port: int, path: str, *, method: str = "GET", tok: str | None = None,
-              headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+              headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, str], bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     hdrs = dict(headers or {})
     if tok:
         hdrs["Authorization"] = f"Bearer {tok}"
     try:
-        conn.request(method, path, headers=hdrs)
+        conn.request(method, path, body=body, headers=hdrs)
         resp = conn.getresponse()
-        body = resp.read()
+        data = resp.read()
         out_h = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, out_h, body
+        return resp.status, out_h, data
     finally:
         conn.close()
+
+
+def _post_json(port: int, path: str, payload: dict | None = None, *, tok: str | None = None,
+               cookie: str | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    if cookie:
+        hdrs["Cookie"] = f"{U.COOKIE}={cookie}"
+    raw = json.dumps({} if payload is None else payload, ensure_ascii=False).encode("utf-8")
+    return _http_req(port, path, method="POST", tok=tok, headers=hdrs, body=raw)
 
 
 class ServeRoutesTableSmallTest(SmallTest):
@@ -52,6 +62,20 @@ class ServeRoutesTableSmallTest(SmallTest):
             self.assertTrue(callable(fn), f"GET handler 未在 Handler 上定义：{pat} -> {r.handler}")
         self.assertEqual(len(patterns), len(set(patterns)), "ROUTES 中存在重复的 GET 正则条目")
 
+    def test_all_api_post_routes_bind_valid_handler(self) -> None:
+        api_routes = [r for r in S.ROUTES if r.method == "POST" and r.path.pattern.startswith("/api/")]
+        self.assertGreaterEqual(len(api_routes), 50)
+        patterns: list[str] = []
+        for r in api_routes:
+            pat = r.path.pattern
+            patterns.append(pat)
+            self.assertTrue(r.handler, f"POST /api 路由缺少 handler：{pat}")
+            self.assertTrue(r.handler.startswith("_api_"), f"POST /api handler 命名不规范：{pat} -> {r.handler}")
+            fn = getattr(S.Handler, r.handler, None)
+            self.assertTrue(callable(fn), f"POST /api handler 未在 Handler 上定义：{pat} -> {r.handler}")
+        self.assertEqual(len(patterns), len(set(patterns)), "ROUTES 中存在重复的 POST /api 正则条目")
+        self.assertFalse(hasattr(S.Handler, "_cli"), "旧双层分派方法 Handler._cli 应已删除")
+
     def test_routes_table_policies_and_order(self) -> None:
         lan_gets = {r.path.pattern for r in S.ROUTES if r.method == "GET" and r.lan}
         self.assertEqual(lan_gets, {r"/api/admin/backup", r"/api/admin/deploy", r"/api/users", r"/api/pools/options"})
@@ -66,6 +90,53 @@ class ServeRoutesTableSmallTest(SmallTest):
         self.assertFalse(S.route_of("GET", "/fleet/s-alice.json").admin)
         fallback = S.route_of("GET", "/unregistered/path")
         self.assertEqual((fallback.scope, fallback.admin, fallback.lan, fallback.handler), ("read", False, False, None))
+
+    def test_api_routes_table_policies(self) -> None:
+        cases = [
+            ("/api/login", S.OPEN, False, False, None, False),
+            ("/api/setup", S.OPEN, False, False, None, False),
+            ("/api/logout", S.OPEN, False, False, None, False),
+            ("/api/password", U.ACCOUNT, False, False, "self", False),
+            ("/api/tokens/add", U.ACCOUNT, False, False, "self", False),
+            ("/api/revoke", U.ACCOUNT, False, False, "self", False),
+            ("/api/push", U.ACCOUNT, False, False, "self", False),
+            ("/api/push/test", U.ACCOUNT, False, False, "self", False),
+            ("/api/account/avatar", U.ACCOUNT, False, False, "self", False),
+            ("/api/users/add", "admin", True, True, None, False),
+            ("/api/users/public-ops", "admin", True, True, None, False),
+            ("/api/users/ssh-setup", "admin", True, True, None, False),
+            ("/api/pools/save", "admin", True, True, None, False),
+            ("/api/pools/remove", "admin", True, True, None, False),
+            ("/api/fleet/promote", "admin", True, True, None, False),
+            ("/api/fleet/demote", "admin", True, True, None, False),
+            ("/api/fleet/adopt", "admin", True, True, None, False),
+            ("/api/admin/deploy", "deploy", True, True, None, False),
+            ("/api/deploy/tell", "deploy", True, True, None, False),
+            ("/api/report/deployed", "deploy", True, True, None, False),
+            ("/api/report/triage", "reports", True, False, None, False),
+            ("/api/report/fixed", "reports", True, False, None, False),
+            ("/api/borrow", "admin", True, False, None, True),
+            ("/api/host/return", "admin", True, False, None, True),
+            ("/api/host/restore", "admin", True, False, None, True),
+            ("/api/agent/sync", S.AGENT, False, False, None, False),
+            ("/api/agent/ack", S.AGENT, False, False, None, False),
+            ("/api/worker/start", ("deploy", "project", U.ACCOUNT), False, False, "worker_ctrl", False),
+            ("/api/worker/stop", ("admin", "project", U.ACCOUNT), False, False, "worker_ctrl", False),
+            ("/api/worker/add", "project", False, False, "worker", False),
+            ("/api/override/pause", "project", False, False, "override", False),
+            ("/api/override/drain", ("admin", "project", U.ACCOUNT), False, False, "drain", False),
+            ("/api/queue/add", "project", False, False, "queue", False),
+            ("/api/hosts/external", "project", False, False, "ext_host", False),
+            ("/api/hosts/external/h1/test", "project", False, False, "ext_host", False),
+            ("/api/ephemeral/eph-1/stop", ("project", U.ACCOUNT), False, False, "ephemeral_stop", False),
+            ("/api/fleet/manage", "project", False, False, "fleet_manage", False),
+            ("/api/project/p1/check", "project", False, False, "new", False),
+            ("/api/unregistered", "admin", True, False, None, False),
+        ]
+        for path, scope, admin, lan, own, ops in cases:
+            with self.subTest(path=path):
+                r = S.route_of("POST", path)
+                self.assertEqual((r.scope, r.admin, r.lan, r.own, r.ops), (scope, admin, lan, own, ops))
 
 
 class ServeGetMatrixTest(MediumTest):
@@ -319,6 +390,305 @@ class ServeGetMatrixTest(MediumTest):
         st_p, _, body_p = _http_req(self.lan_port, "/api/agent/poll?timeout=0", tok=self.agent_tok)
         self.assertEqual(st_p, 200)
         self.assertIsInstance(json.loads(body_p), dict)
+
+
+class ServeApiMatrixTest(MediumTest):
+    """4b：全量 POST /api/* 路由 × 7 身份状态码矩阵（内网 + 公网）、Agent 通道与 Keep-Alive 防串态。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tmp = fixtures.isolated(self, lan="off", primary=True)
+        self._init_env()
+        self._start_servers()
+
+    def _init_env(self) -> None:
+        for p in (
+            mock.patch.object(S.Project, "start", lambda self, name: None),
+            mock.patch.object(S, "log", lambda msg: None),
+            mock.patch.object(S.DP, "head", return_value="0" * 40),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.object(FB, "log_events"):
+            FB.set_person("OWNER", create=True, roster_only=True)
+            FB.set_person("OTHER", create=True, roster_only=True)
+        write_atomic(
+            K.hosts_file(),
+            '[[hosts]]\nid = "h1"\nssh = "remote-h1"\nusers = ["alice"]\n'
+            '[[hosts]]\nid = "h-ext"\ntransport = "agent"\n'
+            '[[hosts]]\nid = "h-ext-alice"\nssh = "u@203.0.113.51"\nstandalone = true\nowner = "alice"\nshare = "private"\n'
+            '[fleet]\n'
+            '[[fleet.servers]]\nid = "s-alice"\nholder = "OWNER"\nssh = "root@192.0.2.10"\nport = 15101\npool = "p1"\n'
+            '[[fleet.servers]]\nid = "s-bob"\nholder = "OTHER"\nssh = "root@192.0.2.11"\nport = 15102\npool = "p1"\n',
+        )
+        self.toks = {
+            "anon": None,
+            "admin": fixtures.make_token("boss", "admin", ("admin", "deploy", "backup", "reports", "project", "read")),
+            "admin_ro": U.token_add("boss", "ro", ["read"])[0],
+            "admin_ops": fixtures.make_token("boss2", "admin", ("admin", "deploy", "backup", "reports", "project", "read")),
+            "alice": fixtures.make_token("alice", "user", ("read", "project")),
+            "alice_ro": U.token_add("alice", "ro", ["read"])[0],
+            "bob": fixtures.make_token("bob", "user", ("read", "project")),
+        }
+        with U._edit() as d:
+            d["users"]["alice"]["fleet_person"] = "OWNER"
+            d["users"]["bob"]["fleet_person"] = "OTHER"
+        U.set_public_ops("boss2", True, "测试")
+        code = fixtures.add_account("sessuser", "user")
+        self.sess_cookie, _ = U.setup("sessuser", code, "sess-pass-1234", "lan", "test")
+        self.agent_tok = AG.issue_token("h-ext", "测试")[0]
+        cfg_text = 'id = "p-alice"\ntitle = "Alice项目"\n[[hosts]]\nid = "h1"\nlabel = "H1"\n'
+        PJ.put_config("p-alice", cfg_text, {}, None, owner="alice", by="测试", ops=True)
+        snap = {
+            "generated": 1700000000,
+            "hosts": [fixtures.fake_host("h1", status={"host": "h1"})],
+            "regs": [{"host": "h1", "queues": [{"root": "/r", "jobs": "q.txt", "project": "p-alice"}]}],
+            "projects": [{"id": "p-alice", "title": "Alice项目", "owner": "alice", "hosts": ["h1"]}],
+            "fleet": {"servers": [], "people": {}},
+        }
+        write_atomic(state_dir() / "snapshot.json", json.dumps(snap, ensure_ascii=False))
+
+    def _start_servers(self) -> None:
+        self.srv = S.Server(("127.0.0.1", 0))
+        self.srv.sync()
+        self.pub = S.Listener(("127.0.0.1", 0), self.srv)
+        self.lan_port = self.srv.server_address[1]
+        self.pub_port = self.pub.server_address[1]
+        for s in (self.srv, self.pub):
+            threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+
+    def _api_stubs(self) -> contextlib.ExitStack:
+        st = contextlib.ExitStack()
+        patches = [
+            mock.patch.object(S.U, "login", return_value=("tok-login", "alice")),
+            mock.patch.object(S.U, "setup", return_value=("tok-setup", "alice")),
+            mock.patch.object(S.U, "logout", return_value=None),
+            mock.patch.object(S.U, "change_pw", return_value="ok"),
+            mock.patch.object(S.U, "set_avatar", return_value={"ok": True}),
+            mock.patch.object(S.U, "token_add", return_value=("raw-tok", {"id": "t1", "name": "n"})),
+            mock.patch.object(S.U, "revoke", return_value="ok"),
+            mock.patch.object(S.U, "add", return_value="CODE123"),
+            mock.patch.object(S.U, "set_public_ops", return_value="ok"),
+            mock.patch.object(S.U, "set_ssh_setup", return_value="ok"),
+            mock.patch.object(S.U, "set_role", return_value="ok"),
+            mock.patch.object(S.U, "reset", return_value="CODE456"),
+            mock.patch.object(S.U, "remove", return_value="ok"),
+            mock.patch.object(S.S, "set_user_push", return_value="ok"),
+            mock.patch.object(S.S, "push_view", return_value={}),
+            mock.patch.object(S.S, "user_push_test", return_value="ok"),
+            mock.patch.object(S.S, "send_session_push", return_value={"rc": 0, "code": 200, "sent": 1, "suppressed": 0}),
+            mock.patch.object(S, "set_host_users", return_value="ok"),
+            mock.patch.object(S, "save_pool", return_value={"msg": "ok", "changed": False, "pool": {"id": "p1"}}),
+            mock.patch.object(S, "remove_pool", return_value="ok"),
+            mock.patch.object(S.PO, "promote_fleet_server", return_value={"msg": "ok"}),
+            mock.patch.object(S.PO, "demote_fleet_server", return_value={"msg": "ok"}),
+            mock.patch.object(S.FO, "adopt_unlisted", return_value={"id": "h9", "job": "j9", "ssh": "u@192.0.2.9", "port": 22}),
+            mock.patch.object(S.F, "set_member_manage", return_value={"msg": "ok"}),
+            mock.patch.object(S.EH, "add_external", return_value={"host": {"id": "h-new"}}),
+            mock.patch.object(S.EH, "test_external", return_value={"ok": True}),
+            mock.patch.object(S.EH, "key_external", return_value={"pubkey": "k"}),
+            mock.patch.object(S.EH, "token_external", return_value={"token": "t", "rotated": False}),
+            mock.patch.object(S.DP, "apply", return_value={"msg": "ok"}),
+            mock.patch.object(S.DP, "tell_sessions", return_value={"msg": "ok", "notified": 0}),
+            mock.patch.object(S.EP, "push", return_value=({"ok": True}, False)),
+            mock.patch.object(S.EP, "register_agent", return_value=({"ok": True, "project": "p-alice"}, False)),
+            mock.patch.object(S.EP, "save_colab", return_value={"online_count": 0}),
+            mock.patch.object(S.EP, "cleanup", return_value={"removed": [], "projects": []}),
+            mock.patch.object(S.EP, "owner_project", side_effect=lambda hid: "p-alice" if hid == "eph-1" else None),
+            mock.patch.object(S.EP, "request_stop", return_value={"ok": True, "project": "p-alice"}),
+            mock.patch.object(S.QCTL, "add_jobs", return_value={"added": ["j1"]}),
+            mock.patch.object(S.QCTL, "rm_jobs", return_value={"removed": ["j1"]}),
+            mock.patch.object(S.QCTL, "move_jobs", return_value={"moved": ["j1"]}),
+            mock.patch.object(S.QCTL, "set_par", return_value={"old_par": 1, "par": 2}),
+            mock.patch.object(S.QCTL, "new_queue", return_value={"host": "h1", "jobs": "q.txt", "par": 1}),
+            mock.patch.object(S.QCTL, "kill_job", return_value={"host": "h1", "job": "j1", "pid": 1, "requeue": False}),
+            mock.patch.object(S.QCTL, "retry_jobs", return_value={"retried": ["j1"], "all_failed": False}),
+            mock.patch.object(S, "report", return_value="R-001"),
+            mock.patch.object(S, "triage_report", return_value={"status": "triaged"}),
+            mock.patch.object(S, "advance_reports", return_value={"advanced": [], "pending": 0, "stale": 0}),
+            mock.patch.object(S.WT, "wait", return_value={"rc": 0, "events": []}),
+            mock.patch.object(S.A, "check", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "worker", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "reset_hist", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "override", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "project_init", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "borrow", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.A, "host", return_value={"rc": 0, "out": ""}),
+            mock.patch.object(S.AG, "sync", return_value=({"ok": True}, False, [])),
+            mock.patch.object(S.AG, "ack", return_value={"ok": True}),
+        ]
+        for p in patches:
+            st.enter_context(p)
+        return st
+
+    def _lan_api_rows(self) -> list[tuple[str, dict, dict[str, int]]]:
+        adm_only = {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin_ro": 403, "admin": 200, "admin_ops": 200}
+        acct_tok = {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin": 403, "admin_ro": 403, "admin_ops": 403}
+        p_own = {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 200, "admin_ro": 403}
+        q_base = {"project": "p-alice", "host": "h1", "jobs": "q.txt"}
+        return [
+            ("/api/login", {"name": "alice", "password": "pw"}, {"anon": 200, "alice": 200, "admin": 200}),
+            ("/api/setup", {"name": "alice", "code": "c", "password": "pw"}, {"anon": 200, "alice": 200}),
+            ("/api/logout", {}, {"anon": 200, "alice": 200, "admin": 200}),
+            ("/api/password", {"old": "a", "new": "b"}, acct_tok),
+            ("/api/tokens/add", {"name": "t", "scopes": ["read"]}, acct_tok),
+            ("/api/revoke", {"id": "t1"}, acct_tok),
+            ("/api/push", {}, acct_tok),
+            ("/api/push/test", {}, acct_tok),
+            ("/api/account/avatar", {"data": "AAAA"}, acct_tok),
+            ("/api/users/add", {"name": "u1"}, adm_only),
+            ("/api/users/role", {"name": "alice", "admin": False}, adm_only),
+            ("/api/users/reset", {"name": "alice"}, adm_only),
+            ("/api/users/revoke", {"name": "alice"}, adm_only),
+            ("/api/users/remove", {"name": "alice"}, adm_only),
+            ("/api/users/hosts", {"name": "alice", "hosts": ["h1"]}, adm_only),
+            ("/api/users/ssh-setup", {"name": "alice", "enabled": True}, adm_only),
+            ("/api/users/public-ops", {"name": "boss", "enabled": False}, adm_only),
+            ("/api/pools/save", {"id": "p1", "hosts": ["h1"], "members": ["alice"]}, adm_only),
+            ("/api/pools/remove", {"id": "p1"}, adm_only),
+            ("/api/fleet/promote", {"id": "s-alice"}, adm_only),
+            ("/api/fleet/demote", {"id": "s-alice"}, adm_only),
+            ("/api/fleet/adopt", {"job_id": "123"}, adm_only),
+            ("/api/admin/deploy", {"bundle": "AAAA"}, adm_only),
+            ("/api/deploy/tell", {"commit": "abc1234"}, adm_only),
+            ("/api/report/deployed", {"before": 1700000000}, adm_only),
+            ("/api/report/triage", {"report_id": "R-1", "status": "accepted"}, adm_only),
+            ("/api/report/fixed", {"issues": [1]}, adm_only),
+            ("/api/borrow", {"id": "s-alice"}, adm_only),
+            ("/api/host/return", {"id": "h1"}, adm_only),
+            ("/api/host/restore", {"id": "h1"}, adm_only),
+            ("/api/report", {"title": "t", "evidence": "e", "project": "p-alice"}, {"anon": 401, "alice": 201, "alice_ro": 403, "bob": 403, "admin": 201, "admin_ro": 403}),
+            ("/api/notify/send", {"project": "p-alice", "message": "hi"}, p_own),
+            ("/api/ephemeral/push", {"project": "p-alice"}, p_own),
+            ("/api/ephemeral/register", {"project": "p-alice"}, p_own),
+            ("/api/ephemeral/colab", {"enabled": True}, {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 200, "admin": 200, "admin_ro": 403}),
+            ("/api/ephemeral/cleanup", {"project": "p-alice"}, p_own),
+            ("/api/ephemeral/eph-1/stop", {}, p_own),
+            ("/api/queue/add", {**q_base, "lines": ["echo 1"]}, p_own),
+            ("/api/queue/rm", {**q_base, "names": ["j1"]}, p_own),
+            ("/api/queue/move", {"project": "p-alice", "from_host": "h1", "from_jobs": "q.txt", "to_host": "h1", "to_jobs": "q2.txt", "names": ["j1"]}, p_own),
+            ("/api/queue/par", {**q_base, "par": 2}, p_own),
+            ("/api/queue/new", q_base, p_own),
+            ("/api/queue/kill", {"project": "p-alice", "host": "h1", "job": "j1"}, p_own),
+            ("/api/queue/retry", {**q_base, "names": ["j1"]}, p_own),
+            ("/api/hosts/external", {"id": "h-new", "ssh": "u@203.0.113.52"}, {"anon": 401, "alice": 201, "alice_ro": 403, "admin": 201, "admin_ro": 403}),
+            ("/api/hosts/external/h-ext-alice/test", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("/api/hosts/external/h-ext-alice/key", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("/api/hosts/external/h-ext-alice/token", {}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("/api/fleet/manage", {"id": "s-alice", "on": True}, p_own),
+            ("/api/worker/start", {"host": "h1"}, {"anon": 401, "alice": 403, "bob": 403, "admin": 200, "admin_ro": 403}),
+            ("/api/worker/start", {"host": "h-ext-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403}),
+            ("/api/worker/stop", {"host": "h1"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ro": 403}),
+            ("/api/worker/limit", {"host": "h1", "args": ["t=1"]}, {"anon": 401, "alice": 403, "admin": 200, "admin_ro": 403}),
+            ("/api/worker/add", {"host": "h1", "project": "p-alice", "args": ["/r", "q.txt"]}, p_own),
+            ("/api/worker/rm", {"host": "h1", "project": "p-alice", "args": ["/r", "q.txt"]}, p_own),
+            ("/api/worker/status", {"host": "h1"}, {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 200, "admin_ro": 403}),
+            ("/api/worker/fit", {"host": "h1", "project": "p-alice", "args": ["j1"]}, p_own),
+            ("/api/worker/clean", {"host": "h1", "project": "p-alice"}, p_own),
+            ("/api/worker/reset-hist", {"host": "h1", "project": "p-alice", "tag": "t"}, p_own),
+            ("/api/override/pause", {"target": "p-alice"}, p_own),
+            ("/api/override/resume", {"target": "p-alice"}, p_own),
+            ("/api/override/focus", {"target": "p-alice"}, p_own),
+            ("/api/override/unfocus", {"target": "p-alice"}, p_own),
+            ("/api/override/drain", {"target": "h1"}, adm_only),
+            ("/api/override/undrain", {"target": "h1"}, adm_only),
+            ("/api/wait", {"project": "p-alice"}, p_own),
+            ("/api/project/init", {"host": "h1", "name": "d1"}, {"anon": 401, "alice": 200, "alice_ro": 403, "bob": 403, "admin": 200, "admin_ro": 403}),
+            ("/api/project/p-alice/check", {"text": ""}, p_own),
+            ("/api/no-such-act", {}, {"anon": 401, "alice": 403, "alice_ro": 403, "bob": 403, "admin_ro": 403, "admin": 404, "admin_ops": 404}),
+            ("/api/me", {}, {"anon": 401, "alice": 403, "admin": 404, "admin_ops": 404}),
+        ]
+
+    def test_api_post_matrix_lan(self) -> None:
+        with self._api_stubs():
+            for path, payload, expects in self._lan_api_rows():
+                for role, want in expects.items():
+                    with self.subTest(entry="lan", path=path, role=role):
+                        st, _, _ = _post_json(self.lan_port, path, payload, tok=self.toks[role])
+                        self.assertEqual(st, want)
+
+    def test_api_post_matrix_public(self) -> None:
+        lan_only = {"anon": 404, "alice": 404, "alice_ro": 404, "bob": 404, "admin": 404, "admin_ro": 404, "admin_ops": 404}
+        ops_pub = {"anon": 401, "alice": 403, "bob": 403, "admin": 403, "admin_ro": 403, "admin_ops": 200}
+        rows = [
+            ("/api/users/add", {"name": "u1"}, lan_only),
+            ("/api/users/public-ops", {"name": "boss", "enabled": True}, lan_only),
+            ("/api/pools/save", {"id": "p1", "hosts": ["h1"], "members": ["alice"]}, lan_only),
+            ("/api/pools/remove", {"id": "p1"}, lan_only),
+            ("/api/fleet/promote", {"id": "s-alice"}, lan_only),
+            ("/api/fleet/demote", {"id": "s-alice"}, lan_only),
+            ("/api/fleet/adopt", {"job_id": "123"}, lan_only),
+            ("/api/admin/deploy", {"bundle": "AAAA"}, lan_only),
+            ("/api/deploy/tell", {"commit": "abc1234"}, lan_only),
+            ("/api/report/deployed", {"before": 1700000000}, lan_only),
+            ("/api/borrow", {"id": "s-alice"}, ops_pub),
+            ("/api/host/return", {"id": "h1"}, ops_pub),
+            ("/api/host/restore", {"id": "h1"}, ops_pub),
+            ("/api/fleet/manage", {"id": "s-alice", "on": True}, {"anon": 401, "alice": 200, "bob": 403, "admin": 403, "admin_ops": 200}),
+            ("/api/worker/start", {"host": "h1"}, {"anon": 401, "alice": 403, "admin": 404, "admin_ops": 404}),
+            ("/api/worker/start", {"host": "h-ext-alice"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 404}),
+            ("/api/report/triage", {"report_id": "R-1", "status": "accepted"}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
+            ("/api/report/fixed", {"issues": [1]}, {"anon": 401, "alice": 403, "admin": 200, "admin_ops": 200}),
+            ("/api/notify/send", {"project": "p-alice", "message": "hi"}, {"anon": 401, "alice": 200, "bob": 403, "admin": 200, "admin_ops": 200}),
+            ("/api/no-such-act", {}, {"anon": 401, "alice": 403, "admin": 404, "admin_ops": 404}),
+        ]
+        with self._api_stubs():
+            for path, payload, expects in rows:
+                for role, want in expects.items():
+                    with self.subTest(entry="public", path=path, role=role):
+                        st, _, _ = _post_json(self.pub_port, path, payload, tok=self.toks[role])
+                        self.assertEqual(st, want)
+
+    def test_api_account_session_and_agent_channels(self) -> None:
+        acct_rows = [
+            ("/api/password", {"old": "a", "new": "b"}, 200),
+            ("/api/tokens/add", {"name": "t1", "scopes": ["read"]}, 200),
+            ("/api/revoke", {"id": "t1"}, 200),
+            ("/api/push", {}, 200),
+            ("/api/push/test", {}, 200),
+            ("/api/account/avatar", {"data": "AAAA"}, 200),
+            ("/api/account/avatar", {}, 400),
+        ]
+        with self._api_stubs():
+            for path, payload, want in acct_rows:
+                with self.subTest(session_path=path):
+                    st, _, _ = _post_json(self.lan_port, path, payload, cookie=self.sess_cookie)
+                    self.assertEqual(st, want)
+            for path in ("/api/agent/sync", "/api/agent/ack"):
+                for role in ("anon", "alice", "admin", "admin_ops"):
+                    with self.subTest(agent_path=path, role=role):
+                        st, _, _ = _post_json(self.lan_port, path, {}, tok=self.toks[role])
+                        self.assertEqual(st, 401)
+                st_ok, _, _ = _post_json(self.lan_port, path, {}, tok=self.agent_tok)
+                self.assertEqual(st_ok, 200)
+
+    def test_api_gate_json_errors_and_keepalive_isolation(self) -> None:
+        st415, _, _ = _http_req(self.lan_port, "/api/login", method="POST", body=b"{}")
+        self.assertEqual(st415, 415)
+        st403, _, _ = _post_json(self.lan_port, "/api/login", {}, headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st403, 403)
+        st400, _, _ = _http_req(self.lan_port, "/api/login", method="POST",
+                                headers={"Content-Type": "application/json"}, body=b"{bad")
+        self.assertEqual(st400, 400)
+        conn = http.client.HTTPConnection("127.0.0.1", self.lan_port, timeout=10)
+        self.addCleanup(conn.close)
+        seq = [
+            ("/api/notify/send", {"project": "p-alice", "message": "ok"}, self.toks["alice"], 200),
+            ("/api/no-such-act", {}, self.toks["admin"], 404),
+            ("/api/users/add", {"name": "u2"}, self.toks["alice"], 403),
+            ("/api/report/fixed", {"issues": [1]}, self.toks["admin"], 200),
+            ("/api/no-such-act", {}, self.toks["alice"], 403),
+        ]
+        with self._api_stubs():
+            for path, payload, tok, want in seq:
+                raw = json.dumps(payload).encode("utf-8")
+                hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {tok}", "Connection": "keep-alive"}
+                conn.request("POST", path, body=raw, headers=hdrs)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, want, path)
 
 
 if __name__ == "__main__":

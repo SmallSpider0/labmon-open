@@ -2670,384 +2670,16 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, out)
 
     def _api(self, act: str, who: U.Ident | None):
-        """账号（#160，users.py）：登录、用设置码设口令、退出不要登录；改口令、自己的令牌只认浏览器会话；/api/users/* 只给管理员（路由表定）。
+        """POST /api/* 单源表驱动分派（#160、#897 7b）：权限与目标方法均由 ROUTES 声明，复用 _allow 阶段命中的 _matched_route。
         口令、设置码、令牌原文只在请求体与这一次回话里，不进日志。"""
         body = self._body()
         if body is None:
             return
-        ua = (self.headers.get("User-Agent") or "")[:160]
-        s = lambda k: str(body.get(k) or "")   # noqa: E731
+        r = self._matched_route
+        if r is None or not r.handler:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
         try:
-            if act in ("login", "setup"):
-                raw, name = (U.login(s("name"), s("password"), self.entry, ua) if act == "login" else
-                             U.setup(s("name"), s("code"), s("password"), self.entry, ua))
-                self.cookies.append(self._cookie(raw))
-                return self._json(200, {"name": name, "msg": "口令设好了，已登录" if act == "setup" else "已登录"})
-            if act == "logout":
-                U.logout(self.headers)
-                self.cookies.append(self._cookie(None))
-                return self._json(200, {"msg": "已退出"})
-            if act == "password":
-                return self._json(200, {"msg": U.change_pw(who, s("old"), s("new"))})
-            if act == "account/avatar":
-                raw_data = body.get("data")
-                if not isinstance(raw_data, str) or not raw_data.strip():
-                    return self._json(400, {"error": "请提供头像图片数据"})
-                b64 = raw_data.strip()
-                if b64.startswith("data:"):
-                    if "," not in b64:
-                        return self._json(400, {"error": "头像数据格式无效"})
-                    b64 = b64.split(",", 1)[1]
-                try:
-                    raw = base64.b64decode(b64, validate=True)
-                except ValueError:
-                    return self._json(400, {"error": "头像数据不是有效的 Base64 编码"})
-                try:
-                    return self._json(200, U.set_avatar(who.name, raw))
-                except ConfigError as x:
-                    return self._json(409, {"error": str(x)})
-            if act == "tokens/add":
-                raw, tok = U.token_add(who.name, s("name"), body.get("scopes") if isinstance(body.get("scopes"), list) else [])
-                return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
-            if act == "revoke":
-                return self._json(200, {"msg": U.revoke(who.name, who.name, ids=[s("id")])})
-            if act == "push":                          # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传 mute 保留原密钥
-                msg = S.set_user_push(who.name, body)
-                removed = not body or ("push" in body and body.get("push") in (None, ""))
-                log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")
-                return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin")})
-            if act == "push/test":
-                return self._json(200, {"msg": S.user_push_test(who.name)})
-            if act == "users/add":
-                role = "admin" if body.get("admin") else "user"
-                person = body.get("person")
-                ssh_setup = body.get("ssh_setup", False)
-                code = U.add(s("name"), role, who.name, person=person, ssh_setup=ssh_setup)
-                self.board.overview.wake.set()
-                return self._json(200, {"code": code,
-                                        "msg": f"加了 {s('name')}：把设置码交给这人，24 小时内在登录页「用设置码激活」设口令"})
-            if act == "users/public-ops":
-                return self._json(200, {"msg": U.set_public_ops(s("name"), body.get("enabled"), who.name)})
-            if act == "users/ssh-setup":
-                return self._json(200, {"msg": U.set_ssh_setup(s("name"), body.get("enabled"), who.name)})
-            if act == "users/role":
-                return self._json(200, {"msg": U.set_role(s("name"), "admin" if body.get("admin") else "user", who.name)})
-            if act == "users/reset":
-                return self._json(200, {"code": U.reset(s("name"), who.name),
-                                        "msg": f"重置了 {s('name')} 的口令：这人已登录的浏览器都要重新登录，令牌一并吊销（命令行与实验会话要重新 labmon login）"})
-            if act == "users/revoke":
-                return self._json(200, {"msg": U.revoke(s("name"), who.name, ids=[s("id")] if body.get("id") else None)})
-            if act == "users/remove":
-                msg = U.remove(s("name"), who.name)
-                self.board.overview.wake.set()
-                return self._json(200, {"msg": msg})
-            if act == "fleet/manage":                  # 组员名下服务器一键切换接入本人调度 / 仅监控（#224）
-                out = F.set_member_manage(s("id"), body.get("on"), who.name)
-                self.board.overview.wake.set()
-                log(f"组内服务器：{out['msg']}（{who.name}）")
-                return self._json(200, out)
-            if act == "users/hosts":                   # 给普通用户开主机（#167）：改主机清单各主机项的 users
-                a = U.account(s("name"))
-                if not a:
-                    return self._json(404, {"error": f"没有账号 {s('name')}"})
-                if a["role"] == "admin":
-                    return self._json(409, {"error": f"{a['name']} 是管理员：本来就能用全部主机"})
-                msg = set_host_users(a["name"], _strings(body, "hosts"), who.name)
-                self.board.overview.wake.set()
-                log(f"账号：{msg}（{who.name}）")
-                return self._json(200, {"msg": msg})
-            if act == "pools/save":                    # 新建/编辑共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
-                LS.need("修改共有算力池配置")
-                pid = s("id").strip()
-                label = body.get("label")
-                if label is not None and not isinstance(label, str):
-                    raise U.Denied(400, "显示名称要是字符串")
-                hosts_in = _strings(body, "hosts")
-                members_in = _strings(body, "members")
-                exclusive = body.get("exclusive", True)
-                if not isinstance(exclusive, bool):
-                    raise U.Denied(400, "exclusive 要是布尔值")
-                create = body.get("create", False)
-                if not isinstance(create, bool):
-                    raise U.Denied(400, "create 要是布尔值")
-                extra_kw = {}
-                if "user_root_prefix" in body:
-                    urp = body.get("user_root_prefix")
-                    if urp is not None and not isinstance(urp, str):
-                        raise U.Denied(400, "user_root_prefix 要是字符串")
-                    extra_kw["user_root_prefix"] = urp
-                if "member_weights" in body:
-                    mw = body.get("member_weights")
-                    if mw is not None and not isinstance(mw, dict):
-                        raise U.Denied(400, "member_weights 要是对象映射")
-                    extra_kw["member_weights"] = mw
-                if "auto_renew" in body:
-                    ar = body.get("auto_renew")
-                    if ar is not None and not isinstance(ar, bool):
-                        raise U.Denied(400, "auto_renew 要是布尔值或留空")
-                    extra_kw["auto_renew"] = ar
-                snap = snapshot()
-                old_pm = {}
-                if not create:
-                    try:
-                        old_pm = list_pools()
-                    except ConfigError:
-                        old_pm = {}
-                out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
-                                create=create, by=who.name, snap=snap, **extra_kw)
-                if out.get("changed"):
-                    PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
-                self.board.overview.wake_dirty()
-                log(f"算力池：{out['msg']}（{who.name}）")
-                return self._json(200, out)
-            if act == "pools/remove":                  # 删除共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
-                LS.need("删除共有算力池")
-                pid = s("id").strip()
-                force = body.get("force", False)
-                if not isinstance(force, bool):
-                    raise U.Denied(400, "force 要是布尔值")
-                snap = snapshot()
-                try:
-                    old_pm = list_pools()
-                except ConfigError:
-                    old_pm = {}
-                old_pool = old_pm.get(pid)
-                msg = remove_pool(pid, force=force, by=who.name, snap=snap)
-                if old_pool:
-                    PO.tell_removed(old_pool, old_pools=old_pm)
-                self.board.overview.wake_dirty()
-                log(f"算力池：{msg}（{who.name}）")
-                return self._json(200, {"msg": msg})
-            if act == "fleet/promote":                 # 组内服务器一键登记为常驻主机（#434）：仅内网管理员，严格 admin=True, lan=True
-                sid = s("id").strip()
-                confirmed = body.get("confirmed", False)
-                if not isinstance(confirmed, bool):
-                    raise U.Denied(400, "confirmed 要是布尔值")
-                out = PO.promote_fleet_server(sid, confirmed=confirmed, by=who.name, snap=snapshot())
-                self.board.overview.wake_dirty()
-                log(f"算力池：{out['msg']}（{who.name}）")
-                return self._json(200, out)
-            if act == "fleet/demote":                  # 撤回源自组内服务器的常驻主机登记（#434）：仅内网管理员，严格 admin=True, lan=True
-                sid = s("id").strip()
-                out = PO.demote_fleet_server(sid, by=who.name, snap=snapshot())
-                self.board.overview.wake_dirty()
-                log(f"算力池：{out['msg']}（{who.name}）")
-                return self._json(200, out)
-            if act == "fleet/adopt":                   # 一键纳管自有未登记运行中 SCM 作业（#890）：仅内网管理员，严格 admin=True, lan=True
-                raw_jid = body.get("job_id")
-                if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
-                    raise U.Denied(400, "job_id 须为非空字符串或整数")
-                for k in ("id", "label"):
-                    v = body.get(k)
-                    if v is not None and not isinstance(v, str):
-                        raise U.Denied(400, f"{k} 要是字符串")
-                out = FO.adopt_unlisted(
-                    str(raw_jid).strip(),
-                    who.name,
-                    host_id=s("id").strip() or None,
-                    label=s("label").strip() or None,
-                )
-                self.board.overview.wake_dirty()
-                log(f"平台纳管：{out['id']}（作业 {out['job']}，{out['ssh']}:{out['port']}，操作人 {who.name}）")
-                return self._json(200, out)
-            if act == "agent/sync":
-                res, wake_ov, wake_ps = AG.sync(
-                    who.host_id,
-                    body,
-                    instance_id=who.instance_id,
-                    token_hash=who.token_hash,
-                )
-                if wake_ov:
-                    self.board.overview.wake.set()
-                for pid in wake_ps:
-                    if p := self.board.projects.get(pid):
-                        p.wake.set()
-                return self._json(200, res)
-            if act == "agent/ack":
-                res = AG.ack(who.host_id, body, instance_id=who.instance_id)
-                return self._json(200, res)
-            if act == "hosts/external":
-                out = EH.add_external(body, who, base_url=self._req_base_url())
-                self.board.overview.wake.set()
-                log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
-                return self._json(201, out)
-            em = re.fullmatch(r"hosts/external/([^/]+)/(test|key|token)", act)
-            if em:
-                hid, what = unquote(em[1]), em[2]
-                if what == "test":
-                    out = EH.test_external(hid, who)
-                    return self._json(200, out)
-                if what == "token":
-                    out = EH.token_external(hid, who, rotate=bool(body.get("rotate")), base_url=self._req_base_url())
-                    if out.get("rotated"):
-                        log(f"外部主机：{who.name} 轮换了 {hid} 的 Agent 令牌")
-                    return self._json(200, out)
-                out = EH.key_external(hid, who, rotate=bool(body.get("rotate")))
-                if body.get("rotate"):
-                    log(f"外部主机：{who.name} 轮换了 {hid} 的专用密钥")
-                return self._json(200, out)
-            if act == "admin/deploy":
-                out = DP.apply(body.get("bundle"))
-                log(f"部署由 {who.name} 发起：{out['msg']}")
-                return self._json(200, out)
-            if act == "deploy/tell":
-                commit = body.get("commit")
-                if not isinstance(commit, str) or not commit.strip() or len(commit.strip()) > 64 or "\x00" in commit:
-                    raise U.Denied(400, "commit 要是 1 到 64 字的非空字符串")
-                commits = _strings(body, "commits")
-                files = _strings(body, "files")
-                restart = body.get("restart")
-                worker = body.get("worker")
-                if restart not in (None, False, True) or worker not in (None, False, True):
-                    raise U.Denied(400, "restart 与 worker 要是布尔值")
-                projects = None if body.get("projects") is None else _strings(body, "projects")
-                out = DP.tell_sessions(commit.strip(), commits, files, restart=restart, worker=worker, projects=projects)
-                if out["notified"]:
-                    self.board.overview.wake.set()
-                log(f"部署通知（{who.name}）：{out['msg']}")
-                return self._json(200, out)
-            if act == "ephemeral/push":
-                res, wake = EP.push(body, who=who.name, who_role=who.role)
-                pid = res.pop("project", None)
-                if wake:
-                    if pid and (p := self.board.projects.get(pid)):
-                        p.wake.set()
-                    self.board.overview.wake.set()
-                return self._json(200, res)
-            if act == "ephemeral/register":
-                res, wake = EP.register_agent(body, who=who.name, who_role=who.role)
-                pid = res.get("project")
-                if wake:
-                    if pid and (p := self.board.projects.get(pid)):
-                        p.wake.set()
-                    self.board.overview.wake.set()
-                return self._json(200, res)
-            if act == "ephemeral/colab":
-                wake: list[str] = []
-                colab = EP.save_colab(who.name, body, wake=wake)
-                if wake:
-                    for pid in dict.fromkeys(wake):
-                        if p := self.board.projects.get(pid):
-                            p.wake.set()
-                    self.board.overview.wake.set()
-                return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
-            if act == "ephemeral/cleanup":
-                owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
-                res = EP.cleanup(
-                    host_id=body.get("host_id"),
-                    project=body.get("project"),
-                    who=who.name,
-                    who_role=who.role,
-                    owned_projects=owned,
-                )
-                if res.get("removed"):
-                    for pid in res.get("projects") or []:
-                        if p := self.board.projects.get(pid):
-                            p.wake.set()
-                    self.board.overview.wake.set()
-                    log(f"临时主机：{who.name} 清理已结束记录 {','.join(res['removed'])}")
-                return self._json(200, res)
-            esm = EPHEMERAL_STOP_PATH.fullmatch("/api/" + act)
-            if esm:
-                hid = unquote(esm[1])
-                res = EP.request_stop(hid, who=who.name)
-                pid = res.get("project")
-                if pid and (p := self.board.projects.get(pid)):
-                    p.wake.set()
-                self.board.overview.wake.set()
-                log(f"临时主机：{who.name} 下发远程停止 {hid}")
-                return self._json(200, res)
-            if act == "queue/add":
-                lines = body.get("lines")
-                if isinstance(body.get("line"), str) and lines is None:
-                    lines = [body["line"]]
-                res = QCTL.add_jobs(
-                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    lines, root=s("root").strip() or None, before=s("before").strip() or None, snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：add {s('project')} {s('host')}:{s('jobs')} +{len(res.get('added') or [])}")
-                return self._json(200, res)
-            if act == "queue/rm":
-                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
-                if jnames is None and body.get("job") is not None:
-                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
-                cascade_after = bool(body.get("cascade_after"))
-                dry_run = bool(body.get("dry_run"))
-                res = QCTL.rm_jobs(
-                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    jnames, cascade_after=cascade_after, dry_run=dry_run,
-                    root=s("root").strip() or None, snap=snapshot(),
-                )
-                if not dry_run:
-                    self.board.overview.wake.set()
-                tag = "rm(dry-run)" if dry_run else "rm"
-                log(f"队列 API（{who.name}）：{tag} {s('project')} {s('host')}:{s('jobs')} -{len(res.get('removed') or [])}")
-                return self._json(200, res)
-            if act == "queue/move":
-                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
-                if jnames is None and body.get("job") is not None:
-                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
-                res = QCTL.move_jobs(
-                    who, s("project").strip(),
-                    s("from_host").strip(), s("from_jobs").strip(),
-                    s("to_host").strip(), s("to_jobs").strip(),
-                    jnames,
-                    from_root=s("from_root").strip() or None,
-                    to_root=s("to_root").strip() or None,
-                    before=s("before").strip() or None,
-                    snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：move {s('project')} {s('from_host')}:{s('from_jobs')} -> {s('to_host')}:{s('to_jobs')} ({len(res.get('moved') or [])})")
-                return self._json(200, res)
-            if act == "queue/par":
-                res = QCTL.set_par(
-                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    body.get("par"), root=s("root").strip() or None, snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：par {s('project')} {s('host')}:{s('jobs')} {res.get('old_par')}->{res.get('par')}")
-                return self._json(200, res)
-            if act == "queue/new":
-                raw_par = body.get("par")
-                res = QCTL.new_queue(
-                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    root=s("root").strip() or None,
-                    par=1 if raw_par is None else raw_par,
-                    env_from=(s("env_from") if s("env_from").strip() else None),
-                    stop=s("stop").strip() or None,
-                    snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：new {s('project')} {res.get('host')}:{res.get('jobs')} par={res.get('par')}")
-                return self._json(200, res)
-            if act == "queue/kill":
-                res = QCTL.kill_job(
-                    who, s("project").strip(), s("host").strip(), s("job").strip(),
-                    requeue=bool(body.get("requeue")),
-                    root=s("root").strip() or None,
-                    snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：kill {s('project')} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
-                return self._json(200, res)
-            if act == "queue/retry":
-                jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
-                if jnames is None and body.get("job") is not None:
-                    jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
-                res = QCTL.retry_jobs(
-                    who, s("project").strip(), s("host").strip(), s("jobs").strip(),
-                    jnames, all_failed=bool(body.get("all_failed")), force=body.get("force") is True,
-                    root=s("root").strip() or None, snap=snapshot(),
-                )
-                self.board.overview.wake.set()
-                log(f"队列 API（{who.name}）：retry {s('project')} {s('host')}:{s('jobs')} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}"
-                    + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
-                return self._json(200, res)
-            r = self._cli(act, body, who)
-            if r is not None:
-                return self._json(*r)
+            return getattr(self, r.handler)(act, body, who)
         except QCTL.QueueError as x:
             return self._json(x.code, {"error": x.msg})
         except EP.EphemeralError as x:
@@ -3058,179 +2690,620 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(x.code, {"error": x.msg})
         except (DP.Refused, ConfigError, PF.PlatformError) as x:
             return self._json(409, {"error": str(x)})
-        return self._json(404, {"error": f"不认识的动作 {act}"})
 
-    def _cli(self, act: str, body: dict, who: U.Ident):
-        """命令行的接口（#162，api.py、waits.py）：返回 (状态码, 回话)，由 _api 发；回话是 {rc, out, err}（命令行原样打出、按 rc 退出）。
-        改东西的记一行服务日志（谁、做了什么、退出码）。不认识的动作返回 None。"""
-        s = lambda k: str(body.get(k) or "")   # noqa: E731
-        num = lambda k: _number(body, k)   # noqa: E731
-        if act == "notify/send":
-            pid = _report_text(body, "project", "项目", 64, required=True)
-            msg = _report_text(body, "message", "消息", 1000, required=True)
-            title = _report_text(body, "title", "标题", 80)
-            PJ.require(pid)
+    def _cli_done(self, who: U.Ident, what: str, res: dict, *, silent: bool = False):
+        if not silent:
+            log(f"命令行（{who.name}）：{what.strip()}：退出码 {res['rc']}")
+        return self._json(200, res)
+
+    def _api_login(self, act: str, body: dict, who: U.Ident | None):
+        ua = (self.headers.get("User-Agent") or "")[:160]
+        raw, name = U.login(_str_field(body, "name"), _str_field(body, "password"), self.entry, ua)
+        self.cookies.append(self._cookie(raw))
+        return self._json(200, {"name": name, "msg": "已登录"})
+
+    def _api_setup(self, act: str, body: dict, who: U.Ident | None):
+        ua = (self.headers.get("User-Agent") or "")[:160]
+        raw, name = U.setup(_str_field(body, "name"), _str_field(body, "code"), _str_field(body, "password"), self.entry, ua)
+        self.cookies.append(self._cookie(raw))
+        return self._json(200, {"name": name, "msg": "口令设好了，已登录"})
+
+    def _api_logout(self, act: str, body: dict, who: U.Ident | None):
+        U.logout(self.headers)
+        self.cookies.append(self._cookie(None))
+        return self._json(200, {"msg": "已退出"})
+
+    def _api_password(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.change_pw(who, _str_field(body, "old"), _str_field(body, "new"))})
+
+    def _api_account_avatar(self, act: str, body: dict, who: U.Ident):
+        raw_data = body.get("data")
+        if not isinstance(raw_data, str) or not raw_data.strip():
+            return self._json(400, {"error": "请提供头像图片数据"})
+        b64 = raw_data.strip()
+        if b64.startswith("data:"):
+            if "," not in b64:
+                return self._json(400, {"error": "头像数据格式无效"})
+            b64 = b64.split(",", 1)[1]
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return self._json(400, {"error": "头像数据不是有效的 Base64 编码"})
+        return self._json(200, U.set_avatar(who.name, raw))
+
+    def _api_tokens_add(self, act: str, body: dict, who: U.Ident):
+        raw, tok = U.token_add(who.name, _str_field(body, "name"), body.get("scopes") if isinstance(body.get("scopes"), list) else [])
+        return self._json(200, {"token": raw, **tok, "commit": DP.RUNNING["commit"], "msg": f"建好了令牌「{tok['name']}」：原文只显示这一次，现在复制"})
+
+    def _api_revoke(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.revoke(who.name, who.name, ids=[_str_field(body, "id")])})
+
+    def _api_push(self, act: str, body: dict, who: U.Ident):
+        # 自己的推送（#167、#352）：{"push": "bark"|"ntfy"|null, "bark"|"ntfy": {...}, "mute": [...]}，null 是删掉；仅传 mute 保留原密钥
+        msg = S.set_user_push(who.name, body)
+        removed = not body or ("push" in body and body.get("push") in (None, ""))
+        log(f"账号：{who.name} {'删了' if removed else '改了'}自己的推送")
+        return self._json(200, {"msg": msg, "push": S.push_view(who.name, admin=who.role == "admin")})
+
+    def _api_push_test(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": S.user_push_test(who.name)})
+
+    def _api_users_add(self, act: str, body: dict, who: U.Ident):
+        role = "admin" if body.get("admin") else "user"
+        name = _str_field(body, "name")
+        code = U.add(name, role, who.name, person=body.get("person"), ssh_setup=body.get("ssh_setup", False))
+        self.board.overview.wake.set()
+        return self._json(200, {"code": code,
+                                "msg": f"加了 {name}：把设置码交给这人，24 小时内在登录页「用设置码激活」设口令"})
+
+    def _api_users_public_ops(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.set_public_ops(_str_field(body, "name"), body.get("enabled"), who.name)})
+
+    def _api_users_ssh_setup(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.set_ssh_setup(_str_field(body, "name"), body.get("enabled"), who.name)})
+
+    def _api_users_role(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.set_role(_str_field(body, "name"), "admin" if body.get("admin") else "user", who.name)})
+
+    def _api_users_reset(self, act: str, body: dict, who: U.Ident):
+        name = _str_field(body, "name")
+        return self._json(200, {"code": U.reset(name, who.name),
+                                "msg": f"重置了 {name} 的口令：这人已登录的浏览器都要重新登录，令牌一并吊销（命令行与实验会话要重新 labmon login）"})
+
+    def _api_users_revoke(self, act: str, body: dict, who: U.Ident):
+        return self._json(200, {"msg": U.revoke(_str_field(body, "name"), who.name, ids=[_str_field(body, "id")] if body.get("id") else None)})
+
+    def _api_users_remove(self, act: str, body: dict, who: U.Ident):
+        msg = U.remove(_str_field(body, "name"), who.name)
+        self.board.overview.wake.set()
+        return self._json(200, {"msg": msg})
+
+    def _api_fleet_manage(self, act: str, body: dict, who: U.Ident):
+        # 组员名下服务器一键切换接入本人调度 / 仅监控（#224）
+        out = F.set_member_manage(_str_field(body, "id"), body.get("on"), who.name)
+        self.board.overview.wake.set()
+        log(f"组内服务器：{out['msg']}（{who.name}）")
+        return self._json(200, out)
+
+    def _api_users_hosts(self, act: str, body: dict, who: U.Ident):
+        # 给普通用户开主机（#167）：改主机清单各主机项的 users
+        name = _str_field(body, "name")
+        a = U.account(name)
+        if not a:
+            return self._json(404, {"error": f"没有账号 {name}"})
+        if a["role"] == "admin":
+            return self._json(409, {"error": f"{a['name']} 是管理员：本来就能用全部主机"})
+        msg = set_host_users(a["name"], _strings(body, "hosts"), who.name)
+        self.board.overview.wake.set()
+        log(f"账号：{msg}（{who.name}）")
+        return self._json(200, {"msg": msg})
+
+    def _api_pools_save(self, act: str, body: dict, who: U.Ident):
+        # 新建/编辑共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
+        LS.need("修改共有算力池配置")
+        pid = _str_field(body, "id").strip()
+        label = body.get("label")
+        if label is not None and not isinstance(label, str):
+            raise U.Denied(400, "显示名称要是字符串")
+        hosts_in = _strings(body, "hosts")
+        members_in = _strings(body, "members")
+        exclusive = body.get("exclusive", True)
+        if not isinstance(exclusive, bool):
+            raise U.Denied(400, "exclusive 要是布尔值")
+        create = body.get("create", False)
+        if not isinstance(create, bool):
+            raise U.Denied(400, "create 要是布尔值")
+        extra_kw = {}
+        if "user_root_prefix" in body:
+            urp = body.get("user_root_prefix")
+            if urp is not None and not isinstance(urp, str):
+                raise U.Denied(400, "user_root_prefix 要是字符串")
+            extra_kw["user_root_prefix"] = urp
+        if "member_weights" in body:
+            mw = body.get("member_weights")
+            if mw is not None and not isinstance(mw, dict):
+                raise U.Denied(400, "member_weights 要是对象映射")
+            extra_kw["member_weights"] = mw
+        if "auto_renew" in body:
+            ar = body.get("auto_renew")
+            if ar is not None and not isinstance(ar, bool):
+                raise U.Denied(400, "auto_renew 要是布尔值或留空")
+            extra_kw["auto_renew"] = ar
+        snap = snapshot()
+        old_pm = {}
+        if not create:
             try:
-                res = S.send_session_push(who, pid, msg, title=title)
-            except NotifyQuota as x:
-                log(f"会话推送限流（{who.name} / {pid}）：{x}")
-                raise U.Denied(429, str(x)) from x
-            log(f"会话推送（{who.name} / {pid}）：code={res.get('code')} sent={res.get('sent')} suppressed={res.get('suppressed')}")
-            return 200, res
-        if act == "report":
-            title = _report_text(body, "title", "现象", 200, required=True)
-            evidence = _report_text(body, "evidence", "证据", 12000, required=True)
-            pid = _report_text(body, "project", "项目", 128)
-            hid = _report_text(body, "host", "主机", 128)
-            rkind = body.get("kind")
-            if rkind in (None, ""):
-                rkind = None
-            elif not isinstance(rkind, str) or rkind not in REPORT_KINDS:
-                raise U.Denied(400, f"问题分类只能是 {'、'.join(REPORT_KINDS)}")
-            occurred = body.get("occurred")
-            if occurred is not None and (type(occurred) not in (int, float) or not 0 <= occurred <= time.time() + 300):
-                raise U.Denied(400, "发生时刻要是已过去的时刻")
-            try:
-                rid = report(who.name, title, evidence, pid, hid, occurred, capped=who.role != "admin", report_kind=rkind)
-            except ReportQuota as x:
-                raise U.Denied(429, str(x)) from x
-            return 201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid}
-        if act == "report/triage":
-            LS.need("标记问题报告处置状态")
-            if body.get("report_ids") is not None:              # 一次标多份（#657：labmon report triage 给多个编号）
-                rids = [x.strip() for x in _strings(body, "report_ids")]
-                if not 1 <= len(rids) <= REPORT_BATCH or any(not x or len(x) > 80 for x in rids):
-                    raise U.Denied(400, f"report_ids 要是 1 到 {REPORT_BATCH} 个报告编号")
-            else:
-                rids = [(_report_text(body, "report_id", "报告编号", 80, required=True) or "").strip()]
-            status = body.get("status")
-            if not isinstance(status, str) or status not in REPORT_TRIAGE_STATUSES:
-                raise U.Denied(400, f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
-            raw_note = body.get("note")
-            note = None if raw_note in (None, "") else _report_text(body, "note", "说明", 200)
-            issue = body.get("issue")
-            if issue is not None and (type(issue) is not int or not 1 <= issue <= 10**7):
-                raise U.Denied(400, "关联单号要是正整数")
-            try:
-                tr = triage_report(rids, status, by=who.name, note=note, issue=issue)
-            except LookupError as x:
-                raise U.Denied(404, str(x)) from x
-            rids = list(dict.fromkeys(rids))
-            what = rids[0] if len(rids) == 1 else f"{len(rids)} 份"
-            log(f"问题报告处置：{what} -> {status}（{who.name}）")
-            return 200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
-                         "report_id": rids[0], "report_ids": rids, "triage": tr}
-        if act in ("report/fixed", "report/deployed"):
-            # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
-            # deployed 由部署脚本核对通过后调（deploy 作用域、只在内网入口）；只回条数，不回报告编号
-            to = act.split("/")[1]
-            if to == "fixed":
-                issues = body.get("issues")
-                if (not isinstance(issues, list) or len(issues) > 20000
-                        or any(type(n) is not int or not 1 <= n <= 10**7 for n in issues)):
-                    raise U.Denied(400, "issues 要是正整数列表")
-                res = advance_reports("fixed", by=who.name, issues=issues)
-            else:
-                before = body.get("before")
-                if type(before) not in (int, float) or not 0 < before <= time.time() + 300:
-                    raise U.Denied(400, "before 要是已过去的时刻（epoch 秒）")
-                res = advance_reports("deployed", by=who.name, before=before)
-            n = len(res["advanced"])
-            if n:
-                log(f"问题报告自动推进：{n} 份 -> {to}（{who.name}）")
-            return 200, {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
-                         "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"}
-        if act == "wait":
-            try:
-                self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
-            except OSError:
-                pass
-            try:
-                jobs = _strings(body, "jobs")
-                extra = body.get("extra")
-                if extra is not None and not isinstance(extra, dict):
-                    raise U.Denied(400, "extra 要是对象")
-                rid = json.dumps([who.key, s("project"), jobs, s("rid")]) if s("rid") else None
-                r = WT.wait(s("project"), jobs, body.get("watch") if isinstance(body.get("watch"), dict) else None,
-                            num("hold") or 0, {str(k): str(v) for k, v in (extra or {}).items()}, rid,
-                            account=None if who.role == "admin" else who.name,
-                            session=s("session")[:64] or None, take=body.get("take") is True, who=who.name,
-                            wid=s("wid")[:64] or None, stop_ev=self.board.shutdown_ev)
-            except WT.AccountBusy as x:
-                return 429, {"error": str(x)}
-            except WT.Busy as x:
-                return 503, {"error": str(x)}
-            running = DP.RUNNING["commit"]
-            cli = self.headers.get(CLIENT_HEADER)
-            status = DI.client_status(cli, running, self.board.min_client_commit)
-            extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
-            b_urls = self._board_urls_info()
-            pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
-            return 200, {**r, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill}
-        m = re.fullmatch(r"project/([^/]+)/check", act)
-        if m:
-            may = lambda hid: U.may_host(who, hid)
-            running = DP.RUNNING["commit"]
-            extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
-            return 200, {**A.check(unquote(m[1]), s("text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill}   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
-        if act.startswith("worker/"):
-            sub = act[len("worker/"):]
-            args = _worker_args(sub, body)
-            if sub in ("start", "stop", "limit") and s("host"):
-                U.need_host_manage(who, s("host"))
-            may = lambda hid: U.may_host(who, hid)
-            if sub == "reset-hist":
-                all_tags = bool(body.get("all_tags"))
-                r = A.reset_hist(s("host"), body.get("project") or None, body.get("tag") or None, body.get("name") or None,
-                                 all_tags=all_tags, may=may, who=who)
-                what = f"worker reset-hist {s('host')} project={s('project')} tag={s('tag')} name={s('name')} all_tags={all_tags}"
-            else:
-                r = A.worker(sub, s("host"), args, body.get("gpus") or None, project=body.get("project") or None,
-                             stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
-                             may=may, who=who, par=body.get("par"),
-                             cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
-                             dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
-                what = f"worker {sub} {s('host')} {' '.join(args)}"
-                if sub in ("add", "rm", "start", "stop", "limit") and r.get("rc") == 0:
-                    self.board.overview.wake_dirty()
-        elif act.startswith("override/"):
-            verb = act[len("override/"):]
-            now = body.get("now", False)
-            if not isinstance(now, bool):
-                raise U.Denied(400, "now 要是布尔值")
-            hosts = _strings(body, "hosts")
-            if verb in ("drain", "undrain") and s("target"):
-                U.need_host_manage(who, s("target"))
-            elif hosts:
-                try:
-                    exp_hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, s("target"), hosts, verb=verb)
-                except QCTL.QueueError:
-                    exp_hosts, draining_hosts = None, set()
-                if exp_hosts is not None:
-                    for h in exp_hosts:
-                        if h not in draining_hosts:
-                            U.need_host(who, h)
-            allowed = None
-            if who.role != "admin" and verb == "pause" and now and not hosts:
-                allowed = [str(h["id"]) for h in A.controllable_hosts_for_project(who, s("target"))]
-            r, what = A.override(verb, s("target"), hosts or None, num("until"), now, immediate_hosts=allowed,
-                                 by=who.name, check=self.guard, own=who.role != "admin", who=who), f"{verb} {s('target')}"
-        elif act == "project/init":
-            name = body.get("name") or None
-            if name is not None and (not isinstance(name, str) or "/" in name or name in (".", "..") or "\x00" in name):
-                raise U.Denied(400, "项目目录名称要是单个目录名")
-            r, what = A.project_init(s("host"), name, who=who), f"project init {s('host')} {s('name')}"
-        elif act == "borrow":
-            r, what = A.borrow(s("id"), num("until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name), f"borrow {s('id')}"
-        elif act.startswith("host/"):
-            if s("id"):
-                U.need_host_manage(who, s("id"))
-            r, what = A.host(act[len("host/"):], s("id"), num("at"), bool(body.get("now")), who=who), f"host {act[len('host/'):]} {s('id')}"
+                old_pm = list_pools()
+            except ConfigError:
+                old_pm = {}
+        out = save_pool(pid, label=label, hosts=hosts_in, members=members_in, exclusive=exclusive,
+                        create=create, by=who.name, snap=snap, **extra_kw)
+        if out.get("changed"):
+            PO.tell_saved(out["pool"], create=create, old_pool=old_pm.get(pid), old_pools=old_pm, snap=snap)
+        self.board.overview.wake_dirty()
+        log(f"算力池：{out['msg']}（{who.name}）")
+        return self._json(200, out)
+
+    def _api_pools_remove(self, act: str, body: dict, who: U.Ident):
+        # 删除共有型算力池（#240）：仅内网管理员，严格 admin=True, lan=True
+        LS.need("删除共有算力池")
+        pid = _str_field(body, "id").strip()
+        force = body.get("force", False)
+        if not isinstance(force, bool):
+            raise U.Denied(400, "force 要是布尔值")
+        snap = snapshot()
+        try:
+            old_pm = list_pools()
+        except ConfigError:
+            old_pm = {}
+        old_pool = old_pm.get(pid)
+        msg = remove_pool(pid, force=force, by=who.name, snap=snap)
+        if old_pool:
+            PO.tell_removed(old_pool, old_pools=old_pm)
+        self.board.overview.wake_dirty()
+        log(f"算力池：{msg}（{who.name}）")
+        return self._json(200, {"msg": msg})
+
+    def _api_fleet_promote(self, act: str, body: dict, who: U.Ident):
+        # 组内服务器一键登记为常驻主机（#434）：仅内网管理员，严格 admin=True, lan=True
+        sid = _str_field(body, "id").strip()
+        confirmed = body.get("confirmed", False)
+        if not isinstance(confirmed, bool):
+            raise U.Denied(400, "confirmed 要是布尔值")
+        out = PO.promote_fleet_server(sid, confirmed=confirmed, by=who.name, snap=snapshot())
+        self.board.overview.wake_dirty()
+        log(f"算力池：{out['msg']}（{who.name}）")
+        return self._json(200, out)
+
+    def _api_fleet_demote(self, act: str, body: dict, who: U.Ident):
+        # 撤回源自组内服务器的常驻主机登记（#434）：仅内网管理员，严格 admin=True, lan=True
+        sid = _str_field(body, "id").strip()
+        out = PO.demote_fleet_server(sid, by=who.name, snap=snapshot())
+        self.board.overview.wake_dirty()
+        log(f"算力池：{out['msg']}（{who.name}）")
+        return self._json(200, out)
+
+    def _api_fleet_adopt(self, act: str, body: dict, who: U.Ident):
+        # 一键纳管自有未登记运行中 SCM 作业（#890）：仅内网管理员，严格 admin=True, lan=True
+        raw_jid = body.get("job_id")
+        if raw_jid is None or isinstance(raw_jid, bool) or not isinstance(raw_jid, (str, int)):
+            raise U.Denied(400, "job_id 须为非空字符串或整数")
+        for k in ("id", "label"):
+            v = body.get(k)
+            if v is not None and not isinstance(v, str):
+                raise U.Denied(400, f"{k} 要是字符串")
+        out = FO.adopt_unlisted(
+            str(raw_jid).strip(),
+            who.name,
+            host_id=_str_field(body, "id").strip() or None,
+            label=_str_field(body, "label").strip() or None,
+        )
+        self.board.overview.wake_dirty()
+        log(f"平台纳管：{out['id']}（作业 {out['job']}，{out['ssh']}:{out['port']}，操作人 {who.name}）")
+        return self._json(200, out)
+
+    def _api_agent_sync(self, act: str, body: dict, who):
+        res, wake_ov, wake_ps = AG.sync(
+            who.host_id,
+            body,
+            instance_id=who.instance_id,
+            token_hash=who.token_hash,
+        )
+        if wake_ov:
+            self.board.overview.wake.set()
+        for pid in wake_ps:
+            if p := self.board.projects.get(pid):
+                p.wake.set()
+        return self._json(200, res)
+
+    def _api_agent_ack(self, act: str, body: dict, who):
+        return self._json(200, AG.ack(who.host_id, body, instance_id=who.instance_id))
+
+    def _api_hosts_external_add(self, act: str, body: dict, who: U.Ident):
+        out = EH.add_external(body, who, base_url=self._req_base_url())
+        self.board.overview.wake.set()
+        log(f"外部主机：{who.name} 添加了 {out['host']['id']}")
+        return self._json(201, out)
+
+    def _api_hosts_external_act(self, act: str, body: dict, who: U.Ident):
+        em = EXT_HOST_ACT.fullmatch("/api/" + act)
+        if not em:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        hid, what = unquote(em[1]), em[2]
+        if what == "test":
+            return self._json(200, EH.test_external(hid, who))
+        if what == "token":
+            out = EH.token_external(hid, who, rotate=bool(body.get("rotate")), base_url=self._req_base_url())
+            if out.get("rotated"):
+                log(f"外部主机：{who.name} 轮换了 {hid} 的 Agent 令牌")
+            return self._json(200, out)
+        out = EH.key_external(hid, who, rotate=bool(body.get("rotate")))
+        if body.get("rotate"):
+            log(f"外部主机：{who.name} 轮换了 {hid} 的专用密钥")
+        return self._json(200, out)
+
+    def _api_admin_deploy(self, act: str, body: dict, who: U.Ident):
+        out = DP.apply(body.get("bundle"))
+        log(f"部署由 {who.name} 发起：{out['msg']}")
+        return self._json(200, out)
+
+    def _api_deploy_tell(self, act: str, body: dict, who: U.Ident):
+        commit = body.get("commit")
+        if not isinstance(commit, str) or not commit.strip() or len(commit.strip()) > 64 or "\x00" in commit:
+            raise U.Denied(400, "commit 要是 1 到 64 字的非空字符串")
+        commits = _strings(body, "commits")
+        files = _strings(body, "files")
+        restart = body.get("restart")
+        worker = body.get("worker")
+        if restart not in (None, False, True) or worker not in (None, False, True):
+            raise U.Denied(400, "restart 与 worker 要是布尔值")
+        projects = None if body.get("projects") is None else _strings(body, "projects")
+        out = DP.tell_sessions(commit.strip(), commits, files, restart=restart, worker=worker, projects=projects)
+        if out["notified"]:
+            self.board.overview.wake.set()
+        log(f"部署通知（{who.name}）：{out['msg']}")
+        return self._json(200, out)
+
+    def _api_ephemeral_push(self, act: str, body: dict, who: U.Ident):
+        res, wake = EP.push(body, who=who.name, who_role=who.role)
+        pid = res.pop("project", None)
+        if wake:
+            if pid and (p := self.board.projects.get(pid)):
+                p.wake.set()
+            self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_ephemeral_register(self, act: str, body: dict, who: U.Ident):
+        res, wake = EP.register_agent(body, who=who.name, who_role=who.role)
+        pid = res.get("project")
+        if wake:
+            if pid and (p := self.board.projects.get(pid)):
+                p.wake.set()
+            self.board.overview.wake.set()
+        return self._json(200, res)
+
+    def _api_ephemeral_colab(self, act: str, body: dict, who: U.Ident):
+        wake: list[str] = []
+        colab = EP.save_colab(who.name, body, wake=wake)
+        if wake:
+            for pid in dict.fromkeys(wake):
+                if p := self.board.projects.get(pid):
+                    p.wake.set()
+            self.board.overview.wake.set()
+        return self._json(200, {"ok": True, "colab": colab, "online_count": colab["online_count"]})
+
+    def _api_ephemeral_cleanup(self, act: str, body: dict, who: U.Ident):
+        owned = U.admin_projects(who) if who.role == "admin" else U.access(who).projects
+        res = EP.cleanup(
+            host_id=body.get("host_id"),
+            project=body.get("project"),
+            who=who.name,
+            who_role=who.role,
+            owned_projects=owned,
+        )
+        if res.get("removed"):
+            for pid in res.get("projects") or []:
+                if p := self.board.projects.get(pid):
+                    p.wake.set()
+            self.board.overview.wake.set()
+            log(f"临时主机：{who.name} 清理已结束记录 {','.join(res['removed'])}")
+        return self._json(200, res)
+
+    def _api_ephemeral_stop(self, act: str, body: dict, who: U.Ident):
+        esm = EPHEMERAL_STOP_PATH.fullmatch("/api/" + act)
+        if not esm:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        hid = unquote(esm[1])
+        res = EP.request_stop(hid, who=who.name)
+        pid = res.get("project")
+        if pid and (p := self.board.projects.get(pid)):
+            p.wake.set()
+        self.board.overview.wake.set()
+        log(f"临时主机：{who.name} 下发远程停止 {hid}")
+        return self._json(200, res)
+
+    def _api_queue_add(self, act: str, body: dict, who: U.Ident):
+        lines = body.get("lines")
+        if isinstance(body.get("line"), str) and lines is None:
+            lines = [body["line"]]
+        proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
+        res = QCTL.add_jobs(
+            who, proj.strip(), host.strip(), jobs.strip(),
+            lines, root=_str_field(body, "root").strip() or None, before=_str_field(body, "before").strip() or None, snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：add {proj} {host}:{jobs} +{len(res.get('added') or [])}")
+        return self._json(200, res)
+
+    def _api_queue_rm(self, act: str, body: dict, who: U.Ident):
+        jnames = _queue_job_names(body)
+        cascade_after = bool(body.get("cascade_after"))
+        dry_run = bool(body.get("dry_run"))
+        proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
+        res = QCTL.rm_jobs(
+            who, proj.strip(), host.strip(), jobs.strip(),
+            jnames, cascade_after=cascade_after, dry_run=dry_run,
+            root=_str_field(body, "root").strip() or None, snap=snapshot(),
+        )
+        if not dry_run:
+            self.board.overview.wake.set()
+        tag = "rm(dry-run)" if dry_run else "rm"
+        log(f"队列 API（{who.name}）：{tag} {proj} {host}:{jobs} -{len(res.get('removed') or [])}")
+        return self._json(200, res)
+
+    def _api_queue_move(self, act: str, body: dict, who: U.Ident):
+        jnames = _queue_job_names(body)
+        proj = _str_field(body, "project")
+        fh, fj = _str_field(body, "from_host"), _str_field(body, "from_jobs")
+        th, tj = _str_field(body, "to_host"), _str_field(body, "to_jobs")
+        res = QCTL.move_jobs(
+            who, proj.strip(), fh.strip(), fj.strip(), th.strip(), tj.strip(), jnames,
+            from_root=_str_field(body, "from_root").strip() or None,
+            to_root=_str_field(body, "to_root").strip() or None,
+            before=_str_field(body, "before").strip() or None,
+            snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：move {proj} {fh}:{fj} -> {th}:{tj} ({len(res.get('moved') or [])})")
+        return self._json(200, res)
+
+    def _api_queue_par(self, act: str, body: dict, who: U.Ident):
+        proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
+        res = QCTL.set_par(
+            who, proj.strip(), host.strip(), jobs.strip(),
+            body.get("par"), root=_str_field(body, "root").strip() or None, snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：par {proj} {host}:{jobs} {res.get('old_par')}->{res.get('par')}")
+        return self._json(200, res)
+
+    def _api_queue_new(self, act: str, body: dict, who: U.Ident):
+        raw_par = body.get("par")
+        proj = _str_field(body, "project")
+        env_from = _str_field(body, "env_from")
+        res = QCTL.new_queue(
+            who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "jobs").strip(),
+            root=_str_field(body, "root").strip() or None,
+            par=1 if raw_par is None else raw_par,
+            env_from=(env_from if env_from.strip() else None),
+            stop=_str_field(body, "stop").strip() or None,
+            snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：new {proj} {res.get('host')}:{res.get('jobs')} par={res.get('par')}")
+        return self._json(200, res)
+
+    def _api_queue_kill(self, act: str, body: dict, who: U.Ident):
+        proj = _str_field(body, "project")
+        res = QCTL.kill_job(
+            who, proj.strip(), _str_field(body, "host").strip(), _str_field(body, "job").strip(),
+            requeue=bool(body.get("requeue")),
+            root=_str_field(body, "root").strip() or None,
+            snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：kill {proj} {res.get('host')}:{res.get('job')} pid={res.get('pid')} requeue={bool(res.get('requeue'))}")
+        return self._json(200, res)
+
+    def _api_queue_retry(self, act: str, body: dict, who: U.Ident):
+        jnames = _queue_job_names(body)
+        proj, host, jobs = _str_field(body, "project"), _str_field(body, "host"), _str_field(body, "jobs")
+        res = QCTL.retry_jobs(
+            who, proj.strip(), host.strip(), jobs.strip(),
+            jnames, all_failed=bool(body.get("all_failed")), force=body.get("force") is True,
+            root=_str_field(body, "root").strip() or None, snap=snapshot(),
+        )
+        self.board.overview.wake.set()
+        log(f"队列 API（{who.name}）：retry {proj} {host}:{jobs} {len(res.get('retried') or [])} all_failed={bool(res.get('all_failed'))}"
+            + (f" force={len(res.get('forced') or [])}" if res.get("forced") else ""))
+        return self._json(200, res)
+
+    def _api_notify_send(self, act: str, body: dict, who: U.Ident):
+        pid = _report_text(body, "project", "项目", 64, required=True)
+        msg = _report_text(body, "message", "消息", 1000, required=True)
+        title = _report_text(body, "title", "标题", 80)
+        PJ.require(pid)
+        try:
+            res = S.send_session_push(who, pid, msg, title=title)
+        except NotifyQuota as x:
+            log(f"会话推送限流（{who.name} / {pid}）：{x}")
+            raise U.Denied(429, str(x)) from x
+        log(f"会话推送（{who.name} / {pid}）：code={res.get('code')} sent={res.get('sent')} suppressed={res.get('suppressed')}")
+        return self._json(200, res)
+
+    def _api_report(self, act: str, body: dict, who: U.Ident):
+        title = _report_text(body, "title", "现象", 200, required=True)
+        evidence = _report_text(body, "evidence", "证据", 12000, required=True)
+        pid = _report_text(body, "project", "项目", 128)
+        hid = _report_text(body, "host", "主机", 128)
+        rkind = body.get("kind")
+        if rkind in (None, ""):
+            rkind = None
+        elif not isinstance(rkind, str) or rkind not in REPORT_KINDS:
+            raise U.Denied(400, f"问题分类只能是 {'、'.join(REPORT_KINDS)}")
+        occurred = body.get("occurred")
+        if occurred is not None and (type(occurred) not in (int, float) or not 0 <= occurred <= time.time() + 300):
+            raise U.Denied(400, "发生时刻要是已过去的时刻")
+        try:
+            rid = report(who.name, title, evidence, pid, hid, occurred, capped=who.role != "admin", report_kind=rkind)
+        except ReportQuota as x:
+            raise U.Denied(429, str(x)) from x
+        return self._json(201, {"rc": 0, "out": f"[labmon] 已提交问题报告 {rid}\n", "report_id": rid})
+
+    def _api_report_triage(self, act: str, body: dict, who: U.Ident):
+        LS.need("标记问题报告处置状态")
+        if body.get("report_ids") is not None:              # 一次标多份（#657：labmon report triage 给多个编号）
+            rids = [x.strip() for x in _strings(body, "report_ids")]
+            if not 1 <= len(rids) <= REPORT_BATCH or any(not x or len(x) > 80 for x in rids):
+                raise U.Denied(400, f"report_ids 要是 1 到 {REPORT_BATCH} 个报告编号")
         else:
-            return None
-        if act not in ("worker/status", "worker/fit"):
-            log(f"命令行（{who.name}）：{what.strip()}：退出码 {r['rc']}")
-        return 200, r
+            rids = [(_report_text(body, "report_id", "报告编号", 80, required=True) or "").strip()]
+        status = body.get("status")
+        if not isinstance(status, str) or status not in REPORT_TRIAGE_STATUSES:
+            raise U.Denied(400, f"处置状态只能是 {'、'.join(REPORT_TRIAGE_STATUSES)}")
+        raw_note = body.get("note")
+        note = None if raw_note in (None, "") else _report_text(body, "note", "说明", 200)
+        issue = body.get("issue")
+        if issue is not None and (type(issue) is not int or not 1 <= issue <= 10**7):
+            raise U.Denied(400, "关联单号要是正整数")
+        try:
+            tr = triage_report(rids, status, by=who.name, note=note, issue=issue)
+        except LookupError as x:
+            raise U.Denied(404, str(x)) from x
+        rids = list(dict.fromkeys(rids))
+        what = rids[0] if len(rids) == 1 else f"{len(rids)} 份"
+        log(f"问题报告处置：{what} -> {status}（{who.name}）")
+        return self._json(200, {"rc": 0, "out": f"[labmon] 已更新问题报告 {what} 处置状态：{REPORT_TRIAGE_LABELS[status]}\n",
+                                "report_id": rids[0], "report_ids": rids, "triage": tr})
+
+    def _api_report_advance(self, act: str, body: dict, who: U.Ident):
+        # 回执自动推进（#657，records.advance_reports）：fixed 由总控等待按已关闭的公开单号调（reports 作用域），
+        # deployed 由部署脚本核对通过后调（deploy 作用域、只在内网入口）；只回条数，不回报告编号
+        to = act.split("/")[1]
+        if to == "fixed":
+            issues = body.get("issues")
+            if (not isinstance(issues, list) or len(issues) > 20000
+                    or any(type(n) is not int or not 1 <= n <= 10**7 for n in issues)):
+                raise U.Denied(400, "issues 要是正整数列表")
+            res = advance_reports("fixed", by=who.name, issues=issues)
+        else:
+            before = body.get("before")
+            if type(before) not in (int, float) or not 0 < before <= time.time() + 300:
+                raise U.Denied(400, "before 要是已过去的时刻（epoch 秒）")
+            res = advance_reports("deployed", by=who.name, before=before)
+        n = len(res["advanced"])
+        if n:
+            log(f"问题报告自动推进：{n} 份 -> {to}（{who.name}）")
+        return self._json(200, {"rc": 0, "advanced": n, "pending": res["pending"], "stale": res["stale"],
+                                "out": f"[labmon] {n} 份问题报告推进为{REPORT_TRIAGE_LABELS[to]}\n"})
+
+    def _api_wait(self, act: str, body: dict, who: U.Ident):
+        try:
+            self.connection.settimeout(None)       # labmon wait 长轮询期间取消空闲读超时，防止误杀（#518）
+        except OSError:
+            pass
+        try:
+            jobs = _strings(body, "jobs")
+            extra = body.get("extra")
+            if extra is not None and not isinstance(extra, dict):
+                raise U.Denied(400, "extra 要是对象")
+            proj = _str_field(body, "project")
+            rid_s = _str_field(body, "rid")
+            rid = json.dumps([who.key, proj, jobs, rid_s]) if rid_s else None
+            r = WT.wait(proj, jobs, body.get("watch") if isinstance(body.get("watch"), dict) else None,
+                        _number(body, "hold") or 0, {str(k): str(v) for k, v in (extra or {}).items()}, rid,
+                        account=None if who.role == "admin" else who.name,
+                        session=_str_field(body, "session")[:64] or None, take=body.get("take") is True, who=who.name,
+                        wid=_str_field(body, "wid")[:64] or None, stop_ev=self.board.shutdown_ev)
+        except WT.AccountBusy as x:
+            return self._json(429, {"error": str(x)})
+        except WT.Busy as x:
+            return self._json(503, {"error": str(x)})
+        running = DP.RUNNING["commit"]
+        cli = self.headers.get(CLIENT_HEADER)
+        status = DI.client_status(cli, running, self.board.min_client_commit)
+        extra_skill = {"skill_changes": changes} if (status in ("outdated", "below_minimum") and (changes := DI.skill_diff_commits(cli, running))) else {}
+        b_urls = self._board_urls_info()
+        pub_urls = {"lan": b_urls["lan"], "public": b_urls["public"], "public_exact": b_urls["public_exact"]}
+        return self._json(200, {**r, "commit": running, "client_status": status, "board_urls": pub_urls, **extra_skill})
+
+    def _api_project_check(self, act: str, body: dict, who: U.Ident):
+        m = PROJECT_CHECK_PATH.fullmatch("/api/" + act)
+        if not m:
+            return self._json(404, {"error": f"不认识的动作 {act}"})
+        may = lambda hid: U.may_host(who, hid)
+        running = DP.RUNNING["commit"]
+        extra_skill = {"skill_changes": changes} if (changes := self._client_skill_changes(running)) else {}
+        return self._json(200, {**A.check(unquote(m[1]), _str_field(body, "text"), may, probe=bool(body.get("probe"))), "commit": running, **extra_skill})   # 在跑的提交：命令行与自己的不同时提示 labmon update（#167）
+
+    def _api_worker(self, act: str, body: dict, who: U.Ident):
+        sub = act[len("worker/"):]
+        args = _worker_args(sub, body)
+        host = _str_field(body, "host")
+        if sub in ("start", "stop", "limit") and host:
+            U.need_host_manage(who, host)
+        may = lambda hid: U.may_host(who, hid)
+        if sub == "reset-hist":
+            all_tags = bool(body.get("all_tags"))
+            r = A.reset_hist(host, body.get("project") or None, body.get("tag") or None, body.get("name") or None,
+                             all_tags=all_tags, may=may, who=who)
+            what = f"worker reset-hist {host} project={_str_field(body, 'project')} tag={_str_field(body, 'tag')} name={_str_field(body, 'name')} all_tags={all_tags}"
+        else:
+            r = A.worker(sub, host, args, body.get("gpus") or None, project=body.get("project") or None,
+                         stop=body.get("stop") or None, own=who.role != "admin", lst=bool(body.get("list")),
+                         may=may, who=who, par=body.get("par"),
+                         cache=bool(body.get("cache")), scratch=bool(body.get("scratch")),
+                         dry_run=bool(body.get("dry_run")), yes=bool(body.get("yes")))
+            what = f"worker {sub} {host} {' '.join(args)}"
+            if sub in ("add", "rm", "start", "stop", "limit") and r.get("rc") == 0:
+                self.board.overview.wake_dirty()
+        return self._cli_done(who, what, r, silent=act in ("worker/status", "worker/fit"))
+
+    def _api_override(self, act: str, body: dict, who: U.Ident):
+        verb = act[len("override/"):]
+        now = body.get("now", False)
+        if not isinstance(now, bool):
+            raise U.Denied(400, "now 要是布尔值")
+        hosts = _strings(body, "hosts")
+        target = _str_field(body, "target")
+        if verb in ("drain", "undrain") and target:
+            U.need_host_manage(who, target)
+        elif hosts:
+            try:
+                exp_hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, target, hosts, verb=verb)
+            except QCTL.QueueError:
+                exp_hosts, draining_hosts = None, set()
+            if exp_hosts is not None:
+                for h in exp_hosts:
+                    if h not in draining_hosts:
+                        U.need_host(who, h)
+        allowed = None
+        if who.role != "admin" and verb == "pause" and now and not hosts:
+            allowed = [str(h["id"]) for h in A.controllable_hosts_for_project(who, target)]
+        r = A.override(verb, target, hosts or None, _number(body, "until"), now, immediate_hosts=allowed,
+                       by=who.name, check=self.guard, own=who.role != "admin", who=who)
+        return self._cli_done(who, f"{verb} {target}", r)
+
+    def _api_project_init(self, act: str, body: dict, who: U.Ident):
+        name = body.get("name") or None
+        if name is not None and (not isinstance(name, str) or "/" in name or name in (".", "..") or "\x00" in name):
+            raise U.Denied(400, "项目目录名称要是单个目录名")
+        host = _str_field(body, "host")
+        r = A.project_init(host, name, who=who)
+        return self._cli_done(who, f"project init {host} {_str_field(body, 'name')}", r)
+
+    def _api_borrow(self, act: str, body: dict, who: U.Ident):
+        sid = _str_field(body, "id")
+        r = A.borrow(sid, _number(body, "until"), body.get("for") or None, body.get("from") or None, bool(body.get("away")), account=who.name)
+        return self._cli_done(who, f"borrow {sid}", r)
+
+    def _api_host(self, act: str, body: dict, who: U.Ident):
+        sub = act[len("host/"):]
+        hid = _str_field(body, "id")
+        if hid:
+            U.need_host_manage(who, hid)
+        r = A.host(sub, hid, _number(body, "at"), bool(body.get("now")), who=who)
+        return self._cli_done(who, f"host {sub} {hid}", r)
 
     def _client(self, what: str):
         """由看板发客户端（#167，dist.py）：install.sh?base=<看板根地址> 一个装好命令行的 sh 脚本（嵌着 wheel、填好地址的 client.toml、[server] ca_cert 的 CA），
@@ -3878,10 +3951,22 @@ def live_snapshot() -> dict:
 # 备用时照收的写请求（#163）：登录与账号（只动本机的账号库）、部署（换代码、重启，主备都要能部署）。别的写请求回 409。
 PROJECT_CONFIG_PATH = re.compile(r"/api/project/([^/]+)/config")
 PROJECT_READ_PATH = re.compile(r"/api/project/([^/]+)/(status|disk|records)")   # 实验会话的只读命令（#52）：labmon status、disk、records
+PROJECT_CHECK_PATH = re.compile(r"/api/project/([^/]+)/check")                  # 项目配置体检（#162）：POST
 EXT_HOST_PATH = re.compile(r"/api/hosts/external/([^/]+)")                      # 外部主机改/删（#114）：PUT / DELETE
 EXT_HOST_ACT = re.compile(r"/api/hosts/external/([^/]+)/(test|key|token)")      # 外部主机测试/密钥/Agent令牌（#114、#402）：POST
 EPHEMERAL_STOP_PATH = re.compile(r"/api/ephemeral/([^/]+)/stop")                # 临时主机心跳单向远程安全停止（#288）：POST
 AVATAR_PATH = re.compile(r"/api/avatar/([^/]+)")                                # 自定义头像读取（#458）：GET，必须已登录
+
+
+def _str_field(body: dict, key: str) -> str:
+    return str(body.get(key) or "")
+
+
+def _queue_job_names(body: dict):
+    jnames = body.get("jobs_names") if body.get("jobs_names") is not None else body.get("names")
+    if jnames is None and body.get("job") is not None:
+        jnames = [body["job"]] if isinstance(body["job"], str) else body["job"]
+    return jnames
 HOST_SERIES_PATH = re.compile(r"/api/host/([^/]+)/series\.json")                # 单机 24h 资源曲线按需只读接口（#528）：GET，复用 users._view_scope 权限隔离
 AVATAR_BODY_MAX_BYTES = 200 * 1024                                              # 头像上传 JSON 请求体上限（128 KiB 原图 Base64 约 171 KiB）
 CLI_READS = re.compile(r"/api/(hosts|disk|queue/(ls|log)|project/[^/]+/(config|status|disk|records)|client/(wheel|agent\.py)|reports)")     # 命令行读的接口：备用上同样回 409 standby（_standby），命令行接着找主那台
@@ -3912,56 +3997,67 @@ AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.au
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
 OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "drain", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False, handler=None: Route(m, re.compile(p), scope, admin, lan, own, ops, handler)   # noqa: E731
-# 看板服务的路由表（#160、#897 7a）：每条路由的权限与 GET 分派方法单源声明；Handler._allow 按它调 users.check，do_GET 复用同一次匹配结果的 handler。
+# 看板服务的路由表（#160、#897 7a/7b）：每条路由的权限与分派方法单源声明；Handler._allow 按它调 users.check，do_GET 与 _api 复用同一次匹配结果的 handler。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
 ROUTES = [
     _R("GET", r"/login", OPEN, handler="_get_login"),
     _R("GET", r"/favicon\.ico", OPEN, handler="_get_favicon"),
     _R("GET", r"/healthz", OPEN, handler="_get_healthz"),               # /healthz：TX 的看门狗探活，只回四项（health，#165）
-    _R("POST", r"/api/(login|setup|logout)", OPEN),
+    _R("POST", r"/api/login", OPEN, handler="_api_login"),
+    _R("POST", r"/api/setup", OPEN, handler="_api_setup"),
+    _R("POST", r"/api/logout", OPEN, handler="_api_logout"),
     _R("GET", r"/api/me", "read", handler="_get_api_me"),
-    _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True),
+    _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True, handler="_api_users_public_ops"),
     _R("GET", r"/api/reports", "reports", admin=True, handler="_get_api_reports"),
-    _R("POST", r"/api/report", "project", own="report"),
-    _R("POST", r"/api/report/triage", "reports", admin=True),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
-    _R("POST", r"/api/report/fixed", "reports", admin=True),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
-    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
-    _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
-    _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
-    _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
+    _R("POST", r"/api/report", "project", own="report", handler="_api_report"),
+    _R("POST", r"/api/report/triage", "reports", admin=True, handler="_api_report_triage"),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
+    _R("POST", r"/api/report/fixed", "reports", admin=True, handler="_api_report_advance"),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
+    _R("POST", r"/api/report/deployed", "deploy", admin=True, lan=True, handler="_api_report_advance"),   # 部署脚本核对通过后推进为已部署并告诉报告人（#657）
+    _R("POST", r"/api/notify/send", "project", own="body", handler="_api_notify_send"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
+    _R("POST", r"/api/ephemeral/push", "project", own="body", handler="_api_ephemeral_push"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
+    _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body", handler="_api_ephemeral_register"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
     _R("GET", r"/api/ephemeral/colab", "read", handler="_get_ephemeral_colab"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
     _R("GET", r"/api/ephemeral/usage", "read", handler="_get_ephemeral_usage"),                         # 临时主机近期用量汇总（#395，严格按项目权限过滤）
-    _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
-    _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
-    _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop"),  # 临时主机单向远程停机（#288）
+    _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self", handler="_api_ephemeral_colab"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
+    _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup", handler="_api_ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
+    _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop", handler="_api_ephemeral_stop"),  # 临时主机单向远程停机（#288）
     _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
     _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
-    _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
-    _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
-    _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
+    _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_api_admin_deploy"),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
+    _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True, handler="_api_deploy_tell"),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
+    _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl", handler="_api_worker"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
     # 命令行（#162，api.py）：会改整台主机、借卡、改主机清单在用不在用的要 admin 令牌（实验会话的 project 令牌做不了，交给用户）；本人外部主机可自助启停限流（#483）
-    _R("POST", r"/api/worker/(stop|limit)", ("admin", "project", U.ACCOUNT), own="worker_ctrl"),
-    _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
-    _R("POST", r"/api/agent/(sync|ack)", AGENT),                       # 出站 HTTPS Agent 周期同步与指令回执（#402，绑定单台 host_id）
+    _R("POST", r"/api/worker/(stop|limit)", ("admin", "project", U.ACCOUNT), own="worker_ctrl", handler="_api_worker"),
+    _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker", handler="_api_worker"),
+    _R("POST", r"/api/agent/sync", AGENT, handler="_api_agent_sync"),  # 出站 HTTPS Agent 周期同步（#402，绑定单台 host_id）
+    _R("POST", r"/api/agent/ack", AGENT, handler="_api_agent_ack"),    # 出站 HTTPS Agent 指令回执（#402，绑定单台 host_id）
     _R("GET", r"/api/agent/poll", AGENT, handler="_get_agent_poll"),   # 出站 HTTPS Agent 长轮询（#402）
     _R("GET", r"/api/agent/bundle", AGENT, handler="_get_agent_bundle"),  # 出站 HTTPS Agent worker 代码包拉取（#402）
     _R("GET", r"/api/queue/ls", "read", own="queue", handler="_get_queue_ls"),            # 受控队列查询（#304、#402）：普通用户仅看本人项目与可用主机/池
     _R("GET", r"/api/queue/log", "read", own="queue", handler="_get_queue_log"),          # 受限任务日志读取（#304、#402）
-    _R("POST", r"/api/queue/(add|rm|move|par|new|kill|retry)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记、终止与重跑失败任务（#304、#336、#340、#409）：严格权限隔离、路径围栏与 flock 原子写
+    # 受控队列增删挪行、调并行度、新建登记、终止与重跑失败任务（#304、#336、#340、#409）：严格权限隔离、路径围栏与 flock 原子写
+    _R("POST", r"/api/queue/add", "project", own="queue", handler="_api_queue_add"),
+    _R("POST", r"/api/queue/rm", "project", own="queue", handler="_api_queue_rm"),
+    _R("POST", r"/api/queue/move", "project", own="queue", handler="_api_queue_move"),
+    _R("POST", r"/api/queue/par", "project", own="queue", handler="_api_queue_par"),
+    _R("POST", r"/api/queue/new", "project", own="queue", handler="_api_queue_new"),
+    _R("POST", r"/api/queue/kill", "project", own="queue", handler="_api_queue_kill"),
+    _R("POST", r"/api/queue/retry", "project", own="queue", handler="_api_queue_retry"),
     _R("GET", r"/api/hosts/external/candidates", "read", handler="_get_external_candidates"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
-    _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
+    _R("POST", r"/api/hosts/external", "project", own="ext_host", handler="_api_hosts_external_add"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),
-    _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host"),
-    _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
-    _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain"),
-    _R("POST", r"/api/(borrow|host/return|host/restore)", "admin", admin=True, ops=True),   # 借用与借来的还：会 ssh 到组内服务器
-    _R("POST", r"/api/wait", "project", own="wait"),                   # labmon wait 的长轮询（waits.wait）
-    _R("POST", r"/api/project/init", "project", own="init"),
-    _R("POST", r"/api/project/[^/]+/check", "project", own="new"),
+    _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
+    _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
+    _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),
+    _R("POST", r"/api/borrow", "admin", admin=True, ops=True, handler="_api_borrow"),                     # 借用：会 ssh 到组内服务器
+    _R("POST", r"/api/host/(return|restore)", "admin", admin=True, ops=True, handler="_api_host"),        # 借来的还与归还恢复
+    _R("POST", r"/api/wait", "project", own="wait", handler="_api_wait"),                                 # labmon wait 的长轮询（waits.wait）
+    _R("POST", r"/api/project/init", "project", own="init", handler="_api_project_init"),
+    _R("POST", PROJECT_CHECK_PATH.pattern, "project", own="new", handler="_api_project_check"),
     _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
-    _R("POST", r"/api/fleet/manage", "project", own="fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
+    _R("POST", r"/api/fleet/manage", "project", own="fleet_manage", handler="_api_fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
     _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
     _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
     _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
@@ -3969,16 +4065,30 @@ ROUTES = [
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
-    _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
+    # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
+    _R("POST", r"/api/password", U.ACCOUNT, own="self", handler="_api_password"),
+    _R("POST", r"/api/tokens/add", U.ACCOUNT, own="self", handler="_api_tokens_add"),
+    _R("POST", r"/api/revoke", U.ACCOUNT, own="self", handler="_api_revoke"),
+    _R("POST", r"/api/push", U.ACCOUNT, own="self", handler="_api_push"),
+    _R("POST", r"/api/push/test", U.ACCOUNT, own="self", handler="_api_push_test"),
+    _R("POST", r"/api/account/avatar", U.ACCOUNT, own="self", handler="_api_account_avatar"),
     _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
     _R("GET", AVATAR_PATH.pattern, "read", handler="_get_avatar"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
     _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read", handler="_get_client"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True, handler="_get_api_users"),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
-    _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts|ssh-setup)", "admin", admin=True, lan=True),
+    _R("POST", r"/api/users/add", "admin", admin=True, lan=True, handler="_api_users_add"),
+    _R("POST", r"/api/users/role", "admin", admin=True, lan=True, handler="_api_users_role"),
+    _R("POST", r"/api/users/reset", "admin", admin=True, lan=True, handler="_api_users_reset"),
+    _R("POST", r"/api/users/revoke", "admin", admin=True, lan=True, handler="_api_users_revoke"),
+    _R("POST", r"/api/users/remove", "admin", admin=True, lan=True, handler="_api_users_remove"),
+    _R("POST", r"/api/users/hosts", "admin", admin=True, lan=True, handler="_api_users_hosts"),
+    _R("POST", r"/api/users/ssh-setup", "admin", admin=True, lan=True, handler="_api_users_ssh_setup"),
     _R("GET", r"/api/pools/options", "admin", admin=True, lan=True, handler="_get_pools_options"),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
-    _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
-    _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
-    _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True),            # 一键纳管自有未登记运行中 SCM 作业（#890），仅内网管理员
+    _R("POST", r"/api/pools/save", "admin", admin=True, lan=True, handler="_api_pools_save"),
+    _R("POST", r"/api/pools/remove", "admin", admin=True, lan=True, handler="_api_pools_remove"),
+    _R("POST", r"/api/fleet/promote", "admin", admin=True, lan=True, handler="_api_fleet_promote"),  # 组内服务器一键登记常驻主机（#434），仅内网管理员
+    _R("POST", r"/api/fleet/demote", "admin", admin=True, lan=True, handler="_api_fleet_demote"),    # 组内服务器撤回常驻主机（#434），仅内网管理员
+    _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True, handler="_api_fleet_adopt"),      # 一键纳管自有未登记运行中 SCM 作业（#890），仅内网管理员
     _R("GET", r"/assets/.*", "read", handler="_get_asset"),                     # 静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露；非法或未知路径由 _get_asset 回 404
     _R("GET", r"/intro\.html", "read", handler="_get_intro_html"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
     _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：普通用户只看到自己的（users.view）
