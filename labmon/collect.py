@@ -2081,7 +2081,6 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
-        seen_hids.add(hid)
         eh = _ehome(e)
         if eh:
             cons_homes.add(eh)
@@ -2090,6 +2089,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
             out["up"] = True
         if sl is None or not e.get("worker_up"):
             continue
+        seen_hids.add(hid)
         out["par"] = out["par"] or sl.get("par")
         if sl.get("fc"):
             has_fc = True
@@ -2120,8 +2120,8 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 continue
             st = e.get("status") or {}
             for ln in (st.get("plan") or {}).get("lanes") or []:
-                if not (ln.get("fc") and ln.get("shared") == pid and ln.get("root")
-                        and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
+                if not (ln.get("fc") and ln.get("shared") == pid and q.get("project") in (None, ln.get("project"))
+                        and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
                     continue
                 if ln.get("stuck"):
                     out["stuck"] = ln["stuck"]

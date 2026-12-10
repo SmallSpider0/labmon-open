@@ -679,7 +679,12 @@ class DepsMixin:
             for x in st.get("shared_lists") or []:
                 if x.get("fc") and x.get("root") and x.get("jobs"):
                     k = _P.path_key(_P.list_path(x["root"], x["jobs"]))
-                    if k not in mine:
+                    if k not in mine and h not in out.get(k, ()):
+                        out.setdefault(k, []).append(h)
+            for ln in (st.get("plan") or {}).get("lanes") or ():
+                if isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("root") and ln.get("queue"):
+                    k = _P.path_key(_P.list_path(ln["root"], ln["queue"]))
+                    if k not in mine and h not in out.get(k, ()):
                         out.setdefault(k, []).append(h)
         return out
 

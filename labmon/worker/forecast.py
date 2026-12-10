@@ -2813,6 +2813,13 @@ class ForecastMixin:
                 for x in q.get("jobs") or ():
                     for dp, dn, _ in _DP.dep_keys(x, q.get("project")):
                         priv_refs.add((dp, dn))
+            dls = [ln for _, _, _, ln in (getattr(self, "dep_lanes", None) or ())] or [
+                x[3] for x in (getattr(self, "peer_todo", None) or ())]
+            for ln in dls:
+                for ds in (ln.get("deps") or {}).values():
+                    for d in ds or ():
+                        if len(d) >= 2:
+                            priv_refs.add((d[0], d[1]))
         own_map = []
         self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs)
         views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
@@ -2825,13 +2832,11 @@ class ForecastMixin:
                 if isinstance(item, (list, tuple)) and len(item) == 2:
                     init_holds.setdefault((str(item[0]), str(item[1])), []).append(h_k)
         lists = []
-        fc_grps = set()
         for k, x in shl.items():
             v = shq[k]
             v["next"] = backlog_next(now, x, view) if v["take"] else None
             if not (v["fc"] and x["jobs"]):
                 continue
-            fc_grps.add(backlog_group(v["pool"], v["project"]))
             hosts = [h for h, p in speers[k].items() if h != self.host and (
                 p.get("take") or (((views.get(h) or {}).get("ext_reg") or [0, (), 0, 0, 0])[4] and self._peer_reg_ok(h, x["project"]))
             )] + ([self.host] if (v["take"] or k in reg_lanes) else [])
@@ -2841,7 +2846,7 @@ class ForecastMixin:
             run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
             lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
         bl_pol, bl_pr = pol, peer_runs
-        if len(fc_grps) > 1 and isinstance(pol, dict) and pol.get("pool_hosts") is not None:
+        if isinstance(pol, dict) and pol.get("pool_hosts") is not None:
             orig_ph = set(pol["pool_hosts"])
             extra_h = [h for h in views if h != self.host and h not in orig_ph]
             if extra_h:

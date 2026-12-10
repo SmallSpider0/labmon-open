@@ -2861,3 +2861,73 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         dt = time.monotonic() - t0
         self.assertEqual((len(out), st), (800, {}))
         self.assertLess(dt, 5.0, f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
+
+    def test_p2b_same_domain_proxy_collect_pool_and_deps_backlog_hosts(self):
+        # 预审 P1 #1/#2 + 同模式 pool.py：同 domain 不同项目代理不被 seen_hids 误吞；pool._pool_queue_items 与 deps.backlog_hosts 消费代理 fc
+        from labmon import collect as CL, pool as PL
+        now = T
+        home = "/shared/labmon"
+        prx_ln = {"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "domain", "fc": True, "proxy": True,
+                  "eta_reasons": [{"k": "static_cap", "sub": "vram", "n": 1}], "eta_hi": int(now + 7200),
+                  "jobs": [{"name": "b1", "t0": int(now + 600), "t1": int(now + 2400), "host": "h3"}]}
+        st_h1 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pa"]},
+                 "shared_lists": [{"root": "/d/pa", "jobs": "qa.txt", "project": "pa", "pool": "domain", "fc": True, "par": 1}],
+                 "plan": {"t": now, "lanes": [prx_ln]}}
+        st_h2 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pa", "pb"]},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "domain", "fc": False, "par": 2}],
+                 "plan": {"t": now, "lanes": []}}
+        st_h3 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pb"]},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "domain", "fc": False, "par": 2}],
+                 "plan": {"t": now, "lanes": []}, "todo": [{"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "domain", "jobs": ["b1"]}]}
+        caps_h = {"home": ["shared", home]}
+        wst = {h: {"id": h, "worker_up": True, "caps": caps_h, "status": st} for h, st in (("h1", st_h1), ("h2", st_h2), ("h3", st_h3))}
+        # 1) collect._shared_view：h1 虽 consumes(st_h1, "domain") 为真，但仍能在代理回退中命中 domain/pb 计划
+        sv = CL._shared_view({"reg_shared": "domain", "project": "pb", "root": "/d/pb", "jobs": "qb.txt", "reg_home": home}, wst, now)
+        self.assertEqual((sv["up"], set(sv["plans"]), sv["eta_hi"], sv["consumers"]), (True, {"b1"}, int(now + 7200), ["h2", "h3"]))
+        self.assertEqual(sv["eta_reasons"], [{"k": "static_cap", "sub": "vram", "n": 1}])
+        # 2) pool._pool_queue_items：池 b 无直接 fc 时消费同盘代理主机 h1 的 proxy 计划
+        st_p1 = dict(st_h1, shared_pools=["pa_pool"], shared_scope={"pa_pool": None},
+                     plan={"t": now, "lanes": [dict(prx_ln, shared="pb_pool")]})
+        st_p3 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["pb_pool"], "shared_scope": {"pb_pool": None},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "pb_pool", "fc": False, "par": 1}],
+                 "todo": [{"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "pb_pool", "jobs": ["b1"]}],
+                 "waiting": [], "running": [], "plan": {"t": now, "lanes": []}}
+        by_h = {"h1": {"id": "h1", "worker_up": True, "caps": caps_h, "status": st_p1},
+                "h3": {"id": "h3", "worker_up": True, "caps": caps_h, "status": st_p3}}
+        items, total = PL._pool_queue_items("pb_pool", {"hosts": ["h3"]}, by_h, [], now=now)
+        self.assertEqual((total, items[0]["name"], items[0]["est_host"], items[0]["start"]), (1, "b1", "h3", int(now + 600)))
+        # 3) deps.backlog_hosts + dep_base_ends：池外主机 h4 识别代理 fc h1 并取到 b1 预计结束
+        w4 = self.w
+        w4.shq = {}
+        w4.peer_st = {"h1": st_h1, "h2": st_h2, "h3": st_h3}
+        w4.peer_todo = [("h3", 1.0, now, st_h3["todo"][0])]
+        w4.peer_ends = {"h1": {("pb", "b1"): now + 2400}}
+        pk = self.m.pure.path_key(self.m.pure.list_path("/d/pb", "qb.txt"))
+        self.assertEqual(w4.backlog_hosts().get(pk), ["h1"])
+        self.assertEqual(w4.dep_base_ends().get(("pb", "b1")), now + 2400)
+
+    def test_p2b_cross_host_priv_refs_and_single_group_cross_pool_share(self):
+        # 预审 P1 #3 + P2 #4：dep_lanes 跨机依赖进入 priv_refs 保留私有任务名；单代理组仍扩展 bl_pol['pool_hosts'] 与 bl_pr
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w1 = hs.worker("h1")
+        w1.info = {"gpus": [{"i": 0, "uuid": "G1", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                   "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        # 1) dep_lanes 中跨机任务依赖本机私有队列第 2 行 p_1 -> shared_backlog 将其加入 priv_refs，不误折叠且保留 nm
+        w1.dep_lanes = [("h3", 1.0, now, {"project": "pb", "jobs": ["down"], "deps": {"down": [["pa", "p_1"]]}})]
+        p_qs = [{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": [row(f"p_{i}", 30, vram=20.0) for i in range(3)]}]
+        shl = {"q_prx": {"key": "q_prx", "project": "pb", "par": 1, "since": now, "jobs": [row("b1", 30, vram=20.0)], "ext": [], "ext_hosts": []}}
+        shq = {"q_prx": {"next": None, "take": False, "fc": True, "fch": "h1", "pool": "domain", "project": "pb", "pk": "pk_prx", "_proxy": True}}
+        # 2) h1 原 pool_hosts 仅含 h1/h2，此刻仅代理的 domain/pb 有积压（len(fc_grps)==1），h3 属跨池消费机且正在跑 pb 任务
+        h3_run = [["pb", 1.0, now - 600, now + 3600, []]]
+        w1.peer_st = {"h3": {"t": now, "caps": list(self.m.CAPS), "shared_room": view((0, 48)), "share": {"run": h3_run}}}
+        speers = {"q_prx": {"h1": shq["q_prx"], "h3": {"take": True, "fc": False}}}
+        pol = dict(hs.m.POLICY, pool="pool", pool_hosts=["h1", "h2"], own={"pa": "ua", "pb": "ub"})
+        w1.shared_backlog(now, shl, shq, speers, w1.snapshot({}, now=now), [], set(), {}, {}, {}, pol=pol, focus=set(), use={}, cuse={}, peer_runs=[], priv_qs=p_qs)
+        priv_rows = w1.shv["priv"][0]["j"]
+        self.assertEqual([r[0] for r in priv_rows], [1, 1, 1])
+        self.assertEqual(priv_rows[1][-1].get("nm"), "p_1")
+        bl_kw = w1.blin[3]
+        self.assertIn("h3", bl_kw["pol"]["pool_hosts"])
+        self.assertEqual(bl_kw["peer_runs"], h3_run)
