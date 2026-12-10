@@ -647,18 +647,6 @@ def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_
     return snap
 
 
-def _last_probe(path: Path) -> dict | None:
-    """上一次存的探针结果（last_probe_*.json：掉线、已归还时沿用）。#147 之前存的队列 current 是单个对象（一条清单只有一个在跑的），
-    读到就一次迁成列表、写回（已归还又没有代读的主机一直读这份，不迁会一直是旧形状）。#147 部署后各项目采过一轮就可删这段迁移。"""
-    p = load_json(path, None)
-    qs = [q for q in ((p or {}).get("queues") or {}).values() if isinstance(q, dict) and isinstance(q.get("current"), dict)]
-    for q in qs:
-        q["current"] = [q["current"]]
-    if qs:
-        save_json(path, p)
-    return p
-
-
 def _host_cpu(cg: dict, prev: dict | None, t: float, w_entry: dict | None) -> dict | None:
     """一台主机的 CPU 实时占用摘要（项目快照 hosts[].cpu，#208）：
     优先复用工作台全局快照里新鲜的 worker 状态（fleet.worker_fresh：内网、未掉线且 worker_up，读 info.cpu_used / cpu_quota / nproc / press.thr 与 throttle），
@@ -736,7 +724,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if h.get("reader_only"):
             # 只替算力池代读、不是本项目的主机：读到的只用来解析池车道，不进项目快照（主机卡、采样历史、告警都不要）
             if p is None:
-                p = _last_probe(last_path)
+                p = load_json(last_path, None)
             else:
                 save_json(last_path, p)
             raw_by_host[h["id"]] = p
@@ -819,7 +807,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if h["returned"]:
             # 已归还：只留一张标注卡片；没有代读主机的队列沿用归还前最后一次采到的状态
             hs.update(fails=0, down=None)
-            raw_by_host[h["id"]] = _last_probe(last_path)
+            raw_by_host[h["id"]] = load_json(last_path, None)
             rhd: dict = {"id": h["id"], "label": h["label"], "ok": False, "returned": h["returned"], "error": "已归还"}
             if h.get("out_of_scope"):
                 rhd["out_of_scope"] = True
@@ -866,7 +854,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         if hp and _owner_can_see_pool(cfg["id"], hp["id"], pm):
             hd["pool_id"], hd["pool_label"] = hp["id"], hp["label"]
         if p is None:
-            p = _last_probe(last_path)            # 显示上一次的数据，并标明过期
+            p = load_json(last_path, None)            # 显示上一次的数据，并标明过期
             hd["stale"] = p is not None
             hd["last_ok"] = p["t"] if p else None
         else:

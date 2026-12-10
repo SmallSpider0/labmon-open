@@ -803,21 +803,24 @@ class DurationTest(unittest.TestCase):
             h.close()
 
     def test_filters(self):
-        hist = [self.rec("x_s1", 100.0, 100), self.rec("x_s2", 50.0, 100, gpu="V100"),        # 别的型号不认
-                self.rec("x_s3", 200.0, 100, with_gpu=["y_s1"]),                              # 和别的任务同卡、不知道并行几条（旧行）：有知道的就不用
+        hist = [self.rec("x_s1", 100.0, 100, conc=1.0), self.rec("x_s2", 50.0, 100, gpu="V100"),   # 别的型号不认
+                self.rec("x_s3", 200.0, 100, with_gpu=["y_s1"]),                                   # 未记录 conc：有带 conc 的记录时优先不用
                 self.rec("x_s4", 10.0, 100, requeued=True), self.rec("x_s5", 30.0, 100, rc="143")]   # 停下重排、失败的不算
         d = self.dur(hist, "x_s9", 100, model="NVIDIA RTX A6000")
         self.assertEqual((d["min"], d["src"]), (100.0, "同类近 1 次 实际/估时 ×1.00"))
 
     def test_by_concurrency(self):
-        # #67：同类挤着跑与单跑差得多时，按预计的同卡并行数挑记录：k=1 取单跑的，k=6 取并行约 6 条的；旧行没有 conc：同卡没别的任务当 1，其余不知道、排最后
-        hist = [self.rec("v_s1", 20.0, 30, conc=1.0), self.rec("v_s2", 21.0, 30, with_gpu=[]),
+        # #67：同类挤着跑与单跑差得多时，按预计的同卡并行数挑记录：k=1 取单跑的，k=6 取并行约 6 条的；缺 conc 不再按 with_gpu 回退
+        hist = [self.rec("v_s1", 20.0, 30, conc=1.0), self.rec("v_s2", 21.0, 30, conc=1.0),
                 self.rec("v_s3", 60.0, 30, conc=6.0), self.rec("v_s4", 64.0, 30, conc=5.4), self.rec("v_s5", 90.0, 30, with_gpu=["w_s1"])]
         self.assertAlmostEqual(self.dur(hist, "v_s9", 30)["min"], 20.5)
+        for bad in (self.rec("v_s0", 20.0, 30, with_gpu=[]), self.rec("v_s0", 20.0, 30, with_gpu=["GPU 保活"]),
+                    self.rec("v_s0", 20.0, 30, conc=0), self.rec("v_s0", 20.0, 30, conc=True)):
+            self.assertIsNone(self.m.rec_conc(bad))
         d = self.dur(hist, "v_s9", 30, k=6)
         self.assertEqual((round(d["min"], 6), d["src"]), (62.0, "同类近 2 次（同卡并行约 5.7 条） 实际/估时 ×2.07"))
         self.assertEqual(self.dur(hist, "v_s9", k=6)["src"], "同类近 2 次（同卡并行约 5.7 条）实际用时")
-        old = [self.rec("v_s5", 90.0, 30, with_gpu=["w_s1"]), self.rec("v_s6", 80.0, 30, with_gpu=["w_s2"])]   # 都不知道并行数：取最新的几条
+        old = [self.rec("v_s5", 90.0, 30, with_gpu=["w_s1"]), self.rec("v_s6", 80.0, 30, with_gpu=[])]   # 都未记 conc：取最新的几条
         self.assertEqual(self.dur(old, "v_s9", k=3)["min"], 85.0)
         # 项目比值同样按并行数挑：新类在挤着跑的项目里，按挤着跑的比值折算
         d = self.dur(hist + [self.rec("u_s1", 10.0, 30, conc=1.0), self.rec("u_s2", 10.0, 30, conc=1.0)], "new_s1", 90, k=6)

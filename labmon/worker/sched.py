@@ -2122,18 +2122,18 @@ def peak_rows(rows, f, full=None):
 
 
 def rec_conc(h):
-    """一条用量记录跑的时候同卡平均有几条 labmon 任务（含自己，measure 记的 conc，#67）。
-    11-09 前的行没有 conc：同卡没有别的任务（with_gpu 只有保活）的当 1，其余不知道（None）。这条回退 11-23 后可删（那时同类近几次都有 conc）。"""
-    if h.get("conc") is not None:
-        return h["conc"]
-    return None if [x for x in h.get("with_gpu") or [] if x != "GPU 保活"] else 1.0
+    """一条用量记录跑的时候同卡平均有几条 labmon 任务（含自己，measure 记的 conc，#67；不用卡或未记录时为 None）。"""
+    c = h.get("conc")
+    if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and c > 0:
+        return float(c)
+    return None
 
 
 def near(hs, k, n, need=1):
     """按同卡并行数挑记录（duration 用）：知道并行数的里按比例的差 |c − k| / k 取与 k 最接近的那一档（差不超过最接近的那条再多 NEAR_TOL），
     这一档不到 need 条时放宽到第 need 近的那条再多 NEAR_TOL；取其中最新的 n 条。同类那一支 need=1（有一条并行数对得上的就用它），
     借比值的各档 need=2（各档至少要 2 条）。以前按绝对差“最接近的 + 1”，1 条与 2 条并行总落在一起，k=1 也取挤着跑的（#138）。
-    都不知道并行数（11-09 前的、挤着跑的旧行）时取最新的 n 条。保持原来的先后。"""
+    都不知道并行数（如不用卡或未记录 conc）时取最新的 n 条。保持原来的先后。"""
     known = [(h, abs(c - k) / k) for h in hs for c in [rec_conc(h)] if c is not None]
     if not known:
         return hs[-n:]

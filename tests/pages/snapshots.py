@@ -49,7 +49,7 @@ def _dur(name: str, mins: float, cls: str) -> dict:
 
 def _done(name: str, project: str, rc: str, t0: float, t1: float, root: str, queue: str, **kw) -> dict:
     return {"min": round((t1 - t0) / 60, 1), "kind": "queue", "root": root, "queue": queue, "project": project, "name": name, "tag": None,
-            "rc": rc, "gpus": ["GPU-aaaa-0"], "est": {"ram": 1.3, "vram": 10.2, "src": "同队列 近 1 次峰值 ×1.1"},
+            "rc": rc, "gpus": ["GPU-aaaa-0"], "est": {"ram": 1.3, "vram": 10.2, "src": "同队列 近 1 次峰值 ×1.1", "ram_src": "同队列 近 1 次峰值 ×1.1"},
             "excl": None, "ram_peak": 1.1, "vram_peak": 11374.0, "cores_mean": 1.0, "with_gpu": [], "with_host": [], "link": project,
             "cores_peak": 1.4, "rd_peak": 210.5, "wr_peak": 12.0, "rd_b": 48 * 2 ** 30, "wr_b": 3 * 2 ** 30, "cpus": None, "io": None,
             "t0": t0, "t1": t1, **kw}
@@ -205,8 +205,8 @@ def _host_b() -> dict:
         "running": [{"kind": "queue", "queue": q, "root": root, "project": "proj-b", "name": "beta_eval_s7", "pid": 3002, "gpus": ["GPU-bbbb-0"], "tag": None,
                      "hold": False, "stop": "boundary", "use": {"t": NOW - 6, "nproc": 2, "ram": 2.3, "ram_peak": 2.5, "vram": 6700.0, "vram_peak": 6900.0,
                                                                   "with_host": [], "with_gpu": ["stray_proc"], "cores": 1.2},
-                     "cmd": "python eval.py --seed 7",   # est 没有 ram_src：#61 之前放行、新 worker 接管的任务
-                     "est": {"ram": 3.0, "vram": 7.0, "util": 80, "src": "提示值", "cpus": 1, "cpu_src": "缺省 1 核"},
+                     "cmd": "python eval.py --seed 7",
+                     "est": {"ram": 3.0, "vram": 7.0, "util": 80, "src": "提示值", "ram_src": "提示值", "cpus": 1, "cpu_src": "缺省 1 核"},
                      "acct": {"ram": 3.0, "vram": 7168, "cpu": 1.2}, "vrel": None,
                      "log": "logs/beta_eval_s7.log", "tail": ["eval batch 3"], "vram": 7.0, "excl": None, "est_min": 180.0, "oom0": None, "owner_gpu": None,
                      "wait": 0.5, "link": "proj-b", "t0": NOW - H}],

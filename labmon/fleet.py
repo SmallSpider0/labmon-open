@@ -238,7 +238,8 @@ def borrower(s: dict, cfg: dict | None) -> str | None:
 
 
 def legacy_person(cfg: dict | None) -> str | None:
-    """旧清单中没有归属字段的主机和借用沿用原人名。旧清单补齐后可删。"""
+    """组内默认管理员/原主人员名兜底（常设）：优先取 [fleet].me，否则从缺少 platform_holder 的自用机 platform_job 推导；
+    供无主项目归属、单管理员权重映射、缺归属字段的自用主机/借用与磁盘归属统计共用。"""
     if (cfg or {}).get("me"):
         return str(cfg["me"])
     job = next((h["platform_job"] for h in all_hosts() if h.get("platform_job") and not h.get("platform_holder")), None)
