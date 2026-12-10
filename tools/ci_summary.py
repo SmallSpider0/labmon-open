@@ -146,47 +146,76 @@ def _extract_test_records(report: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _parse_discovery_slice(report: dict[str, Any], label: str, errors: list[str]) -> tuple[int, int, int, list[str]] | None:
+    """提取并校验单路报告的发现口径字段（discovered_total / selected_total / filtered_out / selected_ids）。"""
+    missing = [k for k in ("discovered_total", "selected_total", "filtered_out", "selected_ids") if k not in report]
+    if missing:
+        errors.append(f"{label} 缺少发现口径字段：{', '.join(missing)}")
+        return None
+    raw_ids = report.get("selected_ids")
+    if not isinstance(raw_ids, list) or not all(isinstance(x, str) and x for x in raw_ids):
+        errors.append(f"{label} 的 selected_ids 必须为非空字符串列表")
+        return None
+    for key in ("discovered_total", "selected_total", "filtered_out"):
+        if isinstance(report[key], bool):
+            errors.append(f"{label} 的 {key} 不能为布尔值")
+            return None
+    try:
+        discovered = int(report["discovered_total"])
+        selected = int(report["selected_total"])
+        filtered_out = int(report["filtered_out"])
+    except (TypeError, ValueError) as exc:
+        errors.append(f"{label} 的发现口径计数字段非法：{exc}")
+        return None
+    if selected < 0 or filtered_out < 0 or discovered < 0:
+        errors.append(f"{label} 的发现口径计数不能为负数")
+        return None
+    if selected + filtered_out != discovered:
+        errors.append(
+            f"{label} 发现口径自洽性失败：selected_total({selected}) + filtered_out({filtered_out}) != discovered_total({discovered})"
+        )
+    if len(raw_ids) != selected:
+        errors.append(f"{label} 的 selected_ids 长度({len(raw_ids)}) 与 selected_total({selected}) 不一致")
+    if len(set(raw_ids)) != len(raw_ids):
+        errors.append(f"{label} 的 selected_ids 内部存在重复用例 ID")
+    return discovered, selected, filtered_out, raw_ids
+
+
 def _check_zero_miss_zero_overlap(
     fast: dict[str, Any],
     large: dict[str, Any],
     errors: list[str],
 ) -> dict[str, int]:
-    """零漏跑与零重叠断言：校验 fast 与 large 100% 互斥覆盖全部已发现用例。"""
-    try:
-        fast_total = int(fast["total"])
-        fast_filtered = int(fast["filtered_out"])
-        large_total = int(large["total"])
-        large_filtered = int(large["filtered_out"])
-    except (KeyError, TypeError, ValueError) as exc:
-        errors.append(f"报告缺少用例计数整数字段：{exc}")
-        return {"fast_total": 0, "large_total": 0, "discovered_fast": 0, "discovered_large": 0}
+    """基于发现口径（不受 setUpClass/setUpModule 整类跳过压缩影响）执行零漏跑与零重叠断言。"""
+    f_slice = _parse_discovery_slice(fast, "tests-fast 报告", errors)
+    l_slice = _parse_discovery_slice(large, "tests-large 报告", errors)
+    if f_slice is None or l_slice is None:
+        return {"fast_selected": 0, "large_selected": 0, "discovered_fast": 0, "discovered_large": 0}
 
-    discovered_fast = fast_total + fast_filtered
-    discovered_large = large_total + large_filtered
-    combined = fast_total + large_total
+    discovered_fast, fast_selected, _fast_filtered, fast_ids_list = f_slice
+    discovered_large, large_selected, _large_filtered, large_ids_list = l_slice
+    combined_selected = fast_selected + large_selected
 
-    if combined != discovered_fast:
-        errors.append(
-            f"零漏跑/零重叠断言失败：fast.total({fast_total}) + large.total({large_total}) = {combined} "
-            f"!= fast.total + fast.filtered_out ({discovered_fast})"
-        )
     if discovered_fast != discovered_large:
         errors.append(
             f"两路用例发现总数不一致：fast({discovered_fast}) != large({discovered_large})"
         )
-    if combined <= 0:
-        errors.append("合并后总用例数为 0，疑似测试发现异常")
+    if combined_selected != discovered_fast:
+        errors.append(
+            f"零漏跑/零重叠断言失败：fast.selected_total({fast_selected}) + large.selected_total({large_selected}) = {combined_selected} "
+            f"!= discovered_total({discovered_fast})"
+        )
+    if combined_selected <= 0:
+        errors.append("合并后发现并选中的总用例数为 0，疑似测试发现异常")
 
-    fast_ids = {str(r.get("id")) for r in fast.get("tests", []) if isinstance(r, dict) and r.get("id")}
-    large_ids = {str(r.get("id")) for r in large.get("tests", []) if isinstance(r, dict) and r.get("id")}
-    overlap = sorted(fast_ids & large_ids)
+    overlap = sorted(set(fast_ids_list) & set(large_ids_list))
     if overlap:
         sample = ", ".join(overlap[:5])
-        errors.append(f"检测到 fast 与 large 存在重复执行的用例（共 {len(overlap)} 项，示例：{sample}）")
+        errors.append(f"检测到 fast 与 large 存在重复选中的用例（共 {len(overlap)} 项，示例：{sample}）")
 
     return {
-        "fast_total": fast_total,
-        "large_total": large_total,
+        "fast_selected": fast_selected,
+        "large_selected": large_selected,
         "discovered_fast": discovered_fast,
         "discovered_large": discovered_large,
     }
@@ -198,7 +227,7 @@ def merge_reports(
     *,
     slowest_n: int = 20,
 ) -> dict[str, Any]:
-    """合并 fast 与 large 两份测试报告的尺寸耗时与全局最慢列表。"""
+    """合并 fast 与 large 两份测试报告的发现计数、结果记录统计、尺寸耗时与全局最慢列表。"""
     reports = [r for r in (fast, large) if isinstance(r, dict)]
     sizes: dict[str, dict[str, Any]] = {
         b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
@@ -207,6 +236,18 @@ def merge_reports(
     sum_duration = 0.0
     max_duration = 0.0
     all_records: list[dict[str, Any]] = []
+
+    fast_selected = int(fast["selected_total"]) if isinstance(fast, dict) and isinstance(fast.get("selected_total"), int) else 0
+    large_selected = int(large["selected_total"]) if isinstance(large, dict) and isinstance(large.get("selected_total"), int) else 0
+    discovered_total = (
+        int(fast["discovered_total"])
+        if isinstance(fast, dict) and isinstance(fast.get("discovered_total"), int)
+        else (
+            int(large["discovered_total"])
+            if isinstance(large, dict) and isinstance(large.get("discovered_total"), int)
+            else fast_selected + large_selected
+        )
+    )
 
     for rep in reports:
         total += int(rep.get("total", 0))
@@ -234,6 +275,10 @@ def merge_reports(
         key=lambda r: (-float(r.get("duration_s", 0.0)), str(r.get("id", ""))),
     )
     return {
+        "discovered_total": discovered_total,
+        "fast_selected": fast_selected,
+        "large_selected": large_selected,
+        "selected_total": fast_selected + large_selected,
         "total": total,
         "passed": passed,
         "skipped": skipped,
@@ -274,14 +319,14 @@ def format_ci_summary_md(
     lines.extend([
         "| 指标 | 数值 |",
         "|---|---|",
-        f"| 总用例数（fast + large） | {merged['total']} |",
-        f"| 通过 / 跳过 / 失败 / 错误 | {merged['passed']} / {merged['skipped']} / {merged['failed']} / {merged['errors']} |",
+        f"| 发现并选中用例数（fast + large） | {merged['selected_total']} / {merged['discovered_total']}（{merged['fast_selected']} + {merged['large_selected']}） |",
+        f"| 执行结果记录数（通过 / 跳过 / 失败 / 错误） | {merged['total']}（{merged['passed']} / {merged['skipped']} / {merged['failed']} / {merged['errors']}） |",
         f"| 门控：`flake8` / `sim (20 seeds)` | {gate_flake8} / {gate_sim} |",
         f"| 累计耗时 / 并行估算墙钟 | {merged['sum_duration_s']:.2f}s / {merged['wall_duration_s']:.2f}s |",
         "",
-        "### 按尺寸耗时汇总",
+        "### 按尺寸耗时汇总（按结果记录）",
         "",
-        "| 尺寸 | 用例数 | 累计耗时 (s) |",
+        "| 尺寸 | 记录数 | 累计耗时 (s) |",
         "|---|---:|---:|",
     ])
     for bucket in ALL_SIZE_BUCKETS:

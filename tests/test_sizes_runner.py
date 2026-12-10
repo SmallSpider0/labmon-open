@@ -314,6 +314,10 @@ class RunnerBehaviorTest(sizes.SmallTest):
             self.assertEqual(rc, 0)
             self.assertEqual(rep["total"], 1)
             self.assertEqual(rep["filtered_out"], 1)
+            self.assertEqual(rep["discovered_total"], 2)
+            self.assertEqual(rep["selected_total"], 1)
+            self.assertEqual(len(rep["selected_ids"]), 1)
+            self.assertIn("DemoSmall.test_ok", rep["selected_ids"][0])
             self.assertEqual(rep["sizes"]["small"]["count"], 1)
             self.assertEqual(rep["sizes"]["medium"]["count"], 0)
             self.assertIn("最慢的 1 项用例", buf.getvalue())
@@ -475,6 +479,32 @@ class RunnerBehaviorTest(sizes.SmallTest):
             self.assertNotIn("unknown", by_name.values())
             self.assertEqual(rep["sizes"]["small"]["count"], 4)
             self.assertEqual(rep["sizes"]["unclassified"]["count"], 0)
+
+    def test_report_discovery_fields_preserved_on_setupclass_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod = Path(td) / "test_cls_skip_multi.py"
+            mod.write_text(
+                "import unittest\n"
+                "from tests.sizes import LargeTest, SmallTest\n"
+                "class S(SmallTest):\n"
+                "    def test_s(self): self.assertTrue(True)\n"
+                "class SkippedMulti(LargeTest):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls): raise unittest.SkipTest('skip cls')\n"
+                "    def test_a(self): self.fail('nope')\n"
+                "    def test_b(self): self.fail('nope')\n",
+                encoding="utf-8",
+            )
+            rc, rep = runner.run_tests(
+                targets=[str(mod)], size="large", slowest=0, verbosity=0, stream=io.StringIO(),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(rep["discovered_total"], 3)
+            self.assertEqual(rep["selected_total"], 2)
+            self.assertEqual(rep["filtered_out"], 1)
+            self.assertEqual(len(rep["selected_ids"]), 2)
+            self.assertEqual(rep["total"], 1)
+            self.assertEqual(rep["skipped"], 1)
 
 
 class SuiteRatchetScannerTest(sizes.SmallTest):

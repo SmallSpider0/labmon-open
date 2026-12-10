@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import tools.ci_summary as CS
+from tests import run as test_runner
 from tests.sizes import SmallTest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -22,6 +23,9 @@ def _make_report(
     size_spec: str = "small,medium",
     filtered_out: int = 2,
     records: list[dict] | None = None,
+    selected_ids: list[str] | None = None,
+    selected_total: int | None = None,
+    discovered_total: int | None = None,
     duration_s: float = 1.5,
 ) -> dict:
     recs = list(records) if records is not None else [
@@ -43,9 +47,15 @@ def _make_report(
             errors += 1
         elif st == "skipped":
             skipped += 1
+    sel_ids = list(selected_ids) if selected_ids is not None else [r["id"] for r in recs]
+    sel_total = len(sel_ids) if selected_total is None else selected_total
+    disc_total = (sel_total + filtered_out) if discovered_total is None else discovered_total
     return {
         "size_spec": size_spec,
         "ok": ok,
+        "discovered_total": disc_total,
+        "selected_total": sel_total,
+        "selected_ids": sel_ids,
         "total": len(recs),
         "passed": passed,
         "failed": failed,
@@ -67,7 +77,7 @@ def _write_json(path: Path, data: dict) -> Path:
 
 
 class CiSummarySmallTest(SmallTest):
-    """验证 tools/ci_summary.py 的门控标记、合并摘要、失败拦截、零漏跑断言与测试/源码比统计。"""
+    """验证 tools/ci_summary.py 的门控标记、合并摘要、真实上游集成、失败拦截、零漏跑断言与测试/源码比统计。"""
 
     def test_write_fast_gate_strict_outcomes(self) -> None:
         cases = [
@@ -117,16 +127,68 @@ class CiSummarySmallTest(SmallTest):
             self.assertEqual(rc, 0)
             self.assertEqual(errs, [])
             self.assertIn("Python 3.11 | PASS", md)
-            self.assertIn("| 总用例数（fast + large） | 4 |", md)
+            self.assertIn("| 发现并选中用例数（fast + large） | 4 / 4（2 + 2） |", md)
+            self.assertIn("| 执行结果记录数（通过 / 跳过 / 失败 / 错误） | 4（3 / 1 / 0 / 0） |", md)
             self.assertIn("| `small` | 1 | 0.150 |", md)
             self.assertIn("| `medium` | 1 | 2.400 |", md)
             self.assertIn("| `large` | 1 | 4.800 |", md)
             self.assertIn("| `unclassified` | 1 | 0.600 |", md)
-            self.assertIn("全局最慢的 3 项用例", md)
             self.assertLess(md.index("test_l"), md.index("test_m"))
             self.assertLess(md.index("test_m"), md.index("test_u"))
-            self.assertNotIn("test_s", md)
             self.assertEqual(summary_out.read_text(encoding="utf-8"), md)
+
+    def test_real_upstream_run_tests_integration_with_setupclass_skip(self) -> None:
+        """真实上游 tests/run.py 生成 fast/large 报告：含 setUpClass 整类 SkipTest（3 方法）不得误报漏跑。"""
+        mod_src = (
+            "import unittest\n"
+            "from tests.sizes import SmallTest, MediumTest, LargeTest\n"
+            "class S(SmallTest):\n"
+            "    def test_s1(self): self.assertEqual(1, 1)\n"
+            "    def test_s2(self): self.assertEqual(2, 2)\n"
+            "class M(MediumTest):\n"
+            "    def test_m1(self): self.assertTrue(True)\n"
+            "class SkippedLarge(LargeTest):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        raise unittest.SkipTest('模拟缺少可选环境，整类跳过')\n"
+            "    def test_l1(self): self.fail('should not run')\n"
+            "    def test_l2(self): self.fail('should not run')\n"
+            "    def test_l3(self): self.fail('should not run')\n"
+            "class LegacyCase(unittest.TestCase):\n"
+            "    def test_u1(self): self.assertTrue(True)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_file = root / "test_upstream_skip_demo.py"
+            mod_file.write_text(mod_src, encoding="utf-8")
+            f_path = root / ".report-fast.json"
+            l_path = root / ".report-large.json"
+            g_path = root / ".fast-gate.json"
+
+            rc_f, f_rep = test_runner.run_tests(
+                targets=[str(mod_file)], size="small,medium", slowest=0,
+                report_path=f_path, verbosity=0, stream=io.StringIO(),
+            )
+            rc_l, l_rep = test_runner.run_tests(
+                targets=[str(mod_file)], size="large", include_unclassified=True, slowest=0,
+                report_path=l_path, verbosity=0, stream=io.StringIO(),
+            )
+            CS.write_fast_gate(g_path, flake8_outcome="success", tests_outcome="success", sim_outcome="success")
+
+            self.assertEqual((rc_f, rc_l), (0, 0))
+            self.assertEqual((f_rep["discovered_total"], f_rep["selected_total"], f_rep["filtered_out"], f_rep["total"]), (7, 3, 4, 3))
+            # 3 个 LargeTest 方法因 setUpClass 跳过压缩为 1 条记录 + 1 条 LegacyCase = total 2，但 selected_total 仍为 4
+            self.assertEqual((l_rep["discovered_total"], l_rep["selected_total"], l_rep["filtered_out"], l_rep["total"]), (7, 4, 3, 2))
+            self.assertEqual(l_rep["skipped"], 1)
+
+            rc, md, errs = CS.evaluate_and_summarize(
+                python_version="3.11", fast_result="success", large_result="success",
+                fast_report_path=f_path, fast_gate_path=g_path, large_report_path=l_path,
+            )
+            self.assertEqual(rc, 0, f"整类 setUpClass SkipTest 不应误报漏跑：{errs}")
+            self.assertEqual(errs, [])
+            self.assertIn("7 / 7（3 + 4）", md)
+            self.assertIn("| 执行结果记录数（通过 / 跳过 / 失败 / 错误） | 5（4 / 1 / 0 / 0） |", md)
 
     def test_gate_failures_return_nonzero(self) -> None:
         base_fast = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
@@ -151,12 +213,8 @@ class CiSummarySmallTest(SmallTest):
                     p_g = _write_json(sub / "g.json", fgate) if fgate is not None else sub / "missing_g.json"
                     p_l = _write_json(sub / "l.json", lrep) if lrep is not None else sub / "missing_l.json"
                     rc, md, errs = CS.evaluate_and_summarize(
-                        python_version="3.12",
-                        fast_result=fr,
-                        large_result=lr,
-                        fast_report_path=p_f,
-                        fast_gate_path=p_g,
-                        large_report_path=p_l,
+                        python_version="3.12", fast_result=fr, large_result=lr,
+                        fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
                     )
                     self.assertEqual(rc, 1)
                     self.assertIn("FAIL", md)
@@ -166,11 +224,15 @@ class CiSummarySmallTest(SmallTest):
         r1 = {"id": "t.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}
         r2 = {"id": "t.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}
         r3 = {"id": "t.test_3", "size": "unclassified", "duration_s": 0.3, "status": "passed"}
+        no_disc = _make_report(filtered_out=1, records=[r1])
+        del no_disc["discovered_total"]
         cases = [
             ("missed_unclassified", _make_report(filtered_out=2, records=[r1]), _make_report(filtered_out=2, records=[r2]), "零漏跑/零重叠断言失败"),
             ("double_counted", _make_report(filtered_out=1, records=[r1, r2]), _make_report(filtered_out=1, records=[r2, r3]), "零漏跑/零重叠断言失败"),
             ("discovered_mismatch", _make_report(filtered_out=1, records=[r1]), _make_report(filtered_out=2, records=[r2]), "两路用例发现总数不一致"),
-            ("overlapping_ids", _make_report(filtered_out=1, records=[r1]), _make_report(filtered_out=1, records=[r1]), "重复执行的用例"),
+            ("overlapping_ids", _make_report(filtered_out=1, records=[r1]), _make_report(filtered_out=1, records=[r1]), "重复选中的用例"),
+            ("missing_discovery_field", no_disc, _make_report(filtered_out=1, records=[r2]), "缺少发现口径字段"),
+            ("inconsistent_slice", _make_report(filtered_out=1, records=[r1], discovered_total=9), _make_report(filtered_out=1, records=[r2]), "发现口径自洽性失败"),
         ]
         with tempfile.TemporaryDirectory() as td:
             for name, frep, lrep, expect_err in cases:
@@ -180,12 +242,8 @@ class CiSummarySmallTest(SmallTest):
                     p_g = _write_json(sub / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
                     p_l = _write_json(sub / "l.json", lrep)
                     rc, _md, errs = CS.evaluate_and_summarize(
-                        python_version="3.13",
-                        fast_result="success",
-                        large_result="success",
-                        fast_report_path=p_f,
-                        fast_gate_path=p_g,
-                        large_report_path=p_l,
+                        python_version="3.13", fast_result="success", large_result="success",
+                        fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
                     )
                     self.assertEqual(rc, 1)
                     self.assertTrue(any(expect_err in e for e in errs), f"未命中 {expect_err!r}：{errs}")
@@ -201,40 +259,32 @@ class CiSummarySmallTest(SmallTest):
         for label, text, exp_t, exp_s, exp_r, exp_w in numstat_cases:
             with self.subTest(case=label):
                 info = CS.compute_numstat_ratio(text)
-                self.assertEqual(info["test_added"], exp_t)
-                self.assertEqual(info["source_added"], exp_s)
-                self.assertEqual(info["ratio"], exp_r)
-                self.assertEqual(info["warn"], exp_w)
+                self.assertEqual((info["test_added"], info["source_added"], info["ratio"], info["warn"]), (exp_t, exp_s, exp_r, exp_w))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             p_f = _write_json(root / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
             p_g = _write_json(root / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
             p_l = _write_json(root / "l.json", _make_report(filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
-            # 1) 比值 > 2 提示但不阻断 CI（rc == 0）
             with mock.patch.object(CS, "_run_git_numstat", return_value=("10\t0\tlabmon/x.py\n35\t0\ttests/test_x.py\n", None)):
                 rc, md, errs = CS.evaluate_and_summarize(
                     python_version="3.11", fast_result="success", large_result="success",
                     fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
                 )
-            self.assertEqual(rc, 0)
-            self.assertEqual(errs, [])
+            self.assertEqual((rc, errs), (0, []))
             self.assertIn("3.50x", md)
             self.assertIn("比值超过 2x", md)
-            # 2) git diff 失败也不阻断 CI
             with mock.patch.object(CS, "_run_git_numstat", return_value=(None, "bad revision")):
                 rc2, md2, errs2 = CS.evaluate_and_summarize(
                     python_version="3.11", fast_result="success", large_result="success",
                     fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
                 )
-            self.assertEqual(rc2, 0)
-            self.assertEqual(errs2, [])
+            self.assertEqual((rc2, errs2), (0, []))
             self.assertIn("跳过统计", md2)
 
     def test_cli_entrypoints_and_checks_yml_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            gate_p = root / "gate.json"
+            gate_p = Path(td) / "gate.json"
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = CS.main([
                     "write-fast-gate", "--output", str(gate_p),
@@ -245,18 +295,10 @@ class CiSummarySmallTest(SmallTest):
 
         text = CHECKS_YML.read_text(encoding="utf-8")
         for needle in (
-            "name: checks",
-            "tests-fast:",
-            "tests-large:",
-            "  tests:",
-            "  worker-py38:",
-            'python-version: ["3.11", "3.12", "3.13"]',
-            "--size small,medium",
-            "tests/run.py sim --seeds 20 --steps 8",
-            "--size large --include-unclassified",
-            "include-hidden-files: true",
-            "needs: [tests-fast, tests-large]",
-            "tools/ci_summary.py summarize",
+            "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
+            'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
+            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified",
+            "include-hidden-files: true", "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
 
