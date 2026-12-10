@@ -4445,15 +4445,9 @@ class ForecastMixin:
         """各来源组积压推演机 {group: 主机}（#671/#920）。"""
         return self._comp_fc_info(queues, pol)[0]
 
-    def forecast(self, queues, reqs, limits, now, pol):
-        """推演本机及所负责算力池共享清单未来排期，写进 status.plan（含外部占用统计回归与完成区间 eta_hi，详述见 docs/worker.md）。"""
-        self.load_eta()
-        dd = self._dead_deps_at(now)
-        wait = [r for r in reqs if r["key"] not in self.running]
-        base_ends = self.dep_base_ends()
-        peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))   # 跨主机依赖预计结束（按分取整）：变了当轮重推（#166）
-        # 等着的请求连同按历史估的时长、显存、内存、核数（#612）：清单行的随 durs_key 变，单元申请不在清单里，同类有新行时靠这几项当轮重推
-        live_ram = self.live_ram_peaks(pol, now=now)
+    def _forecast_plan_key(self, queues, wait, now, pol, dd, base_ends, live_ram):
+        """构造 forecast 缓存键与前置元数据（供 Worker.forecast 复用，0 行为改动纯拆分）。"""
+        peer_key = tuple(sorted((k, None if v is None else round(v / 60)) for k, v in base_ends.items() if v != 0))
         ram_off = (self.ram_shrink_off_reason(now), (getattr(self, "ram_oom_until", 0.0) or 0.0) > now)
         mem_now = self.info.get("mem")
         key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
@@ -4465,26 +4459,22 @@ class ForecastMixin:
                ram_off,
                tuple(q["key"] for q in queues),
                self.durs_key, json.dumps(self.ovr, sort_keys=True), self.eta_m, json.dumps(pol, sort_keys=True), frozenset(self.dep_idx.items()),
-               frozenset((k, v[0]) for k, v in dd.items()),   # 固有不可自愈死依赖闭包（#870）：missing 满时限或跨机传递跃迁当轮重推
+               frozenset((k, v[0]) for k, v in dd.items()),
                frozenset((getattr(self, "dep_board_stale", None) or {}).keys()),
                peer_key,
-               json.dumps(self.todo),         # 还会跑的行（删了 .failed 重跑时清单与队首都没变）：plan 与写进状态的 todo 同一轮对得上（#25）
-               frozenset(self.other["ka"]),   # 借来的主机上有停不了的保活的卡（推演不放它，#45）：出现、消失当轮重推
-               # 未归因外部占卡（#114）：显存扣减、占卡态或共享配置变了当轮重推，对齐真放行
+               json.dumps(self.todo),
+               frozenset(self.other["ka"]),
                tuple(sorted((u, round((v.get("deduct") or 0.0) / 128), bool(v.get("busy"))) for u, v in (self.other.get("unacct") or {}).items())),
                bool(self.allow_shared_gpu()),
-               # 成组：别的主机上的成员预计何时能一起开跑（此刻就能的记 0，不随时钟变）、本机成员在不在队首
                tuple((gk, g["at"] and (0 if g["at"] <= now else round(g["at"] / 60)), tuple(sorted((k, n, e and e <= now) for (k, n), e in g["local"].items())))
                      for gk, g in sorted(self.gsim.items())))
         fchs, all_grp, _ = self._comp_fc_info(queues, pol)
         proxy_qs = self._proxy_shared_queues(queues, fchs, all_grp, pol)
         all_sh_qs = [q for q in queues if q.get("shared")] + proxy_qs
         speers = {q["key"]: self.shared_peers(q) for q in all_sh_qs}
-        cards, shut = self.local_cards()         # 并行清单加行的门槛（par_gate）：推演里区分瞬态 CFS 限流与持久卡吃满（#147、#297）
+        cards, shut = self.local_cards()
         th_info = self.throttle(now)
         throttled = bool(th_info)
-        # 瞬态 CFS 限流空卡豁免车道集与当前纯空卡集（#889）：预先算出并纳入 plan_key，
-        # 确保超核归因切换或外部进程/ext 占走空卡当轮立即重推，下游直接复用零重复计算，非限流期为空集稳态零打穿
         all_g_fc = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("backend") != "mps"]
         gpar_empty_lanes = frozenset()
         if shut and throttled and len(all_g_fc) >= 2:
@@ -4498,14 +4488,14 @@ class ForecastMixin:
             )
         gpar_empty_cards = frozenset(self.idle_gpu_cards(min_cards=2)) if gpar_empty_lanes else frozenset()
         gpar_ext_busy = frozenset(self._ext_busy_uuids()) if gpar_empty_lanes else frozenset()
-        spare = self.spare_cards(cards, now)     # 此刻还能再放一行的卡（调 par 提示，#671 PR3）：新开跑的行过了爬坡宽限当轮重推
-        lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}   # 补位到的行数（#176）
-        g_whole, g_gpus, _ = self.guest_stuck(now)   # 借用机持续超出预留满 GUEST_STUCK_S（#333）：状态切换当轮立即重推
+        spare = self.spare_cards(cards, now)
+        lvl = {q["key"]: self.par_level(q["key"], now) for q in queues if (q.get("par") or 1) > 1}
+        g_whole, g_gpus, _ = self.guest_stuck(now)
         peer_wait = self.peer_wait_projs(pol)
         contended_now = self.is_contended(now, pol, [r for r in wait if not r.get("held") and not r.get("dep")])
         peer_starve = self.peer_gpu_runs(now, pol)
         starve_act_key = _S.starve_plan_key(pol, list(self.running.values()) + peer_starve, now=now)
-        peer_runs, hist_use, hist_cuse = self.share_parts(now, pol)       # 同真放行的两层份额口径（池成员只算池内，#683/#797）；下文直接复用零重复
+        peer_runs, hist_use, hist_cuse = self.share_parts(now, pol)
         peer_runs_key = _S.peer_runs_plan_key(peer_runs)
         hist_share_key = (self.hacc.sig() if getattr(self, "hacc", None) is not None else (),
                           self.hcacc.sig() if getattr(self, "hcacc", None) is not None else ())
@@ -4522,36 +4512,13 @@ class ForecastMixin:
                                 bh[1].sig() if bh and bh[1] is not None else (),
                                 tuple(sorted(self.peer_wait_projs(bl_pol0))),
                                 _S.starve_plan_key(bl_pol0, list(self.running.values()) + self.peer_gpu_runs(now, bl_pol0), now=now))
-        recent_gpu_ends = {}
-        if not (shut and throttled) and self.ufull:
-            cut_u = now - _C.UTIL_WIN_S
-            is_sorted = isinstance(self.hist, _C.HistRows) and len(self.hist) == len(self.hist.ts)
-            for h in reversed(self.hist):
-                t1_h = h.get("t1")
-                if not isinstance(t1_h, (int, float)) or isinstance(t1_h, bool):
-                    continue
-                if t1_h <= cut_u:
-                    if is_sorted:
-                        break
-                    continue
-                if h.get("shared_hist") or h.get("host") not in (None, self.host) or _C.is_hold(h.get("name") or ""):
-                    continue
-                for u in h.get("gpus") or ():
-                    if u in self.ufull and t1_h > recent_gpu_ends.get(u, 0.0):
-                        recent_gpu_ends[u] = float(t1_h)
-        stale_cap_cards = (frozenset(
-            u for u in self.ufull
-            if uwin_stale_card_cap(self.uwin.get(u),
-                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and not j.get("vrel") and u in (j.get("gpus") or ())],
-                                   now, recent_end=recent_gpu_ends.get(u))
-        ) if (not (shut and throttled) and self.ufull) else frozenset())
+        stale_cap_cards = self._forecast_stale_cap_cards(now, shut, throttled)
         ext_prof = self.ext_reg_profile(now) if hasattr(self, "ext_reg_profile") else None
         ext_prof_key = (ext_prof["dwell"] // 600, tuple(sorted((k, v // 256) for k, v in (ext_prof.get("v") or {}).items())),
                         tuple(ext_prof.get("b") or ()), round(ext_prof.get("r") or 0), round(ext_prof.get("c") or 0),
                         bool(ext_prof.get("w"))) if ext_prof else None
         key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool(contended_now), tuple(sorted(peer_wait)), starve_act_key, peer_runs_key, hist_share_key, bl_extra_key, stale_cap_cards, ext_prof_key,
-        # 共享清单（#581）：推演机/认领/room_key 变更当轮重推（仅推演机随同伴 room_key 变）
                 tuple((q["key"], fchs.get(backlog_group(q["shared"], q["project"])),
                        (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
@@ -4559,31 +4526,104 @@ class ForecastMixin:
                        tuple(sorted((h, bool(x.get("take")), x.get("more"), room_key(self.peer_st[h].get("shared_room")))
                                     for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(backlog_group(q["shared"], q["project"])) == self.host else ())
                       for q in all_sh_qs))
-        if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
-            return
-        self.plan_key = key
-        # 排除持久挡法队列（短抖动照排；持续 guest_block 标 stuck 或按 ext_reg 解冻；par>1 截止逐行判）
-        held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
-                if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
-        base = self.snapshot(limits, now=now)
-        ext_reg = _build_ext_reg(base, now, ext_prof, g_whole=bool(g_whole), cut=self.cutoff(), keep=self.keep(), other=self.other, owner_extra=g_gpus)
-        g_whole_reg = bool(g_whole and ext_reg and ext_reg[4])
-        reg_lanes = set()
-        card_cap, card_cap_until = None, None
-        if not (shut and throttled):              # 非 CFS 限流时，此刻不可加行的卡记为卡级满载并发容量基线（#308/#877）
-            full_cards = base["cards"] if shut else [c for c in base["cards"] if c["i"] not in cards] if cards is not None else []
-            if full_cards:
-                card_n = {}
-                for y in base["jobs"]:
-                    if not y["hold"] and not y.get("vrel"):
-                        for u in y["gpus"]:
-                            card_n[u] = card_n.get(u, 0) + 1
-                card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
-                stale_u = {c["uuid"]: now + _C.GPAR_TRANSIENT_S for c in full_cards if c["uuid"] in stale_cap_cards}
-                if stale_u:
-                    card_cap_until = stale_u
-        qs, info, guest_stuck_lanes = [], {}, {}
-        heads, row_since_by, lanes = {}, {}, {}   # 各车道最早等待、行级等待起点（par>1 逐行保留，同 run_key，#876）、在跑的行
+        ctx = {"fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
+               "throttled": throttled, "gpar_empty_lanes": gpar_empty_lanes, "spare": spare, "lvl": lvl,
+               "g_whole": g_whole, "g_gpus": g_gpus, "peer_wait": peer_wait, "peer_starve": peer_starve,
+               "peer_runs": peer_runs, "hist_use": hist_use, "hist_cuse": hist_cuse,
+               "stale_cap_cards": stale_cap_cards, "ext_prof": ext_prof}
+        return key, ctx
+
+    def _forecast_stale_cap_cards(self, now, shut, throttled):
+        """找出非 CFS 限流期利用历史已过期需按宽限回收的 ufull 卡集合。"""
+        if (shut and throttled) or not self.ufull:
+            return frozenset()
+        recent_gpu_ends = {}
+        cut_u = now - _C.UTIL_WIN_S
+        is_sorted = isinstance(self.hist, _C.HistRows) and len(self.hist) == len(self.hist.ts)
+        for h in reversed(self.hist):
+            t1_h = h.get("t1")
+            if not isinstance(t1_h, (int, float)) or isinstance(t1_h, bool):
+                continue
+            if t1_h <= cut_u:
+                if is_sorted:
+                    break
+                continue
+            if h.get("shared_hist") or h.get("host") not in (None, self.host) or _C.is_hold(h.get("name") or ""):
+                continue
+            for u in h.get("gpus") or ():
+                if u in self.ufull and t1_h > recent_gpu_ends.get(u, 0.0):
+                    recent_gpu_ends[u] = float(t1_h)
+        return frozenset(
+            u for u in self.ufull
+            if uwin_stale_card_cap(self.uwin.get(u),
+                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and not j.get("vrel") and u in (j.get("gpus") or ())],
+                                   now, recent_end=recent_gpu_ends.get(u))
+        )
+
+    def _forecast_ext_claims(self, q, cl, now, pol):
+        """汇总共享清单 q 在其他主机上的活跃认领，返回 (ext, ext_hosts)。"""
+        ext, ext_hosts = [], []
+        for c in cl:
+            if c[3] == self.host:
+                continue
+            pend_c = None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0]))
+            ec = None
+            est_c = False
+            if c[3] in self.peer_st:
+                pst = self.peer_st[c[3]]
+                pj = next((j for j in pst.get("running") or ()
+                           if isinstance(j, dict) and j.get("kind", "queue") == "queue"
+                           and j.get("name") == c[0] and j.get("project") == q["project"]
+                           and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
+                if pj is not None:
+                    if _C.is_hold(c[0]):
+                        ec = 0.0
+                    else:
+                        pgs = (pst.get("info") or {}).get("gpus") or ()
+                        card_gb = min((g.get("total") or 0) for g in pgs) / 1024 if pgs else None
+                        ng_p = len(pj.get("gpus") or ())
+                        vram_p = (pj.get("est") or {}).get("vram")
+                        if vram_p is None:
+                            vram_p = pj.get("vram")
+                        has_vram = isinstance(vram_p, (int, float)) and not isinstance(vram_p, bool)
+                        if has_vram or pj.get("excl") or ng_p == 0:
+                            ec = _S.card_share(ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"), card_gb, len(pgs))
+                        if pend_c is None:
+                            pr_rm = pst.get("shared_room") or {}
+                            pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
+                            pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
+                            pr_jobs = pr_rm.get("jobs") or ()
+                            pr_nrun = pr_rm.get("nrun") if (_iint(pr_rm.get("nrun")) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
+                            cand_et = []
+                            pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
+                            for jidx, rj in enumerate(pr_jobs[:pr_nrun]):
+                                if len(rj) >= 3 and rj[2] == c[0] and rj[1] is None and str(jidx) in pr_et:
+                                    if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
+                                        continue
+                                    ev_raw = pr_et[str(jidx)]
+                                    if not _fin(ev_raw):
+                                        continue
+                                    if pj_t0 is not None and _fin(rj[0]) and abs(float(rj[0]) - float(pj_t0)) > 2.0:
+                                        continue
+                                    cand_et.append(float(ev_raw))
+                            if len(cand_et) == 1:
+                                pend_c = cand_et[0]
+                            if pend_c is None:
+                                pm = pr_rm.get("model") or (pgs[0].get("name") if pgs else None)
+                                pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol)
+                            if pend_c is not None:
+                                est_c = True
+            ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
+            ext_hosts.append(c[3])
+        return ext, ext_hosts
+
+    def _forecast_collect_queues(self, queues, wait, now, pol, held, ctx, g_whole_reg):
+        """组装推演队列输入 (qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes)。"""
+        fchs, proxy_qs = ctx["fchs"], ctx["proxy_qs"]
+        shut, throttled = ctx["shut"], ctx["throttled"]
+        gpar_empty_lanes, lvl, g_whole = ctx["gpar_empty_lanes"], ctx["lvl"], ctx["g_whole"]
+        qs, info, guest_stuck_lanes, reg_lanes = [], {}, {}, set()
+        heads, row_since_by, lanes = {}, {}, {}
         for r in sorted(wait, key=lambda r: -r["since"]):
             lk = _C.lane_key(r)
             heads[lk] = r
@@ -4591,11 +4631,9 @@ class ForecastMixin:
                 row_since_by.setdefault(lk, {})[r["name"]] = r["since"]
         for j in self.running.values():
             lanes.setdefault(_C.lane_key(j), []).append(j["name"])
-        shq, shl = {}, {}                         # 共享清单（#581）：各条的 take、next、fc、more；还没认领的行（不进本机 simulate，backlog_sched 推）
-        full = {}                                 # 并行窗口占满（本机在跑的加别处认领着的 = par）、还有行没开跑的清单：调 par 提示看它们（#671 PR3）
+        shq, shl, full = {}, {}, {}
         for q in list(queues) + proxy_qs:
             k, is_prx = q["key"], bool(q.get("_proxy"))
-            # 本机是这个池的积压推演机：本机被临时指令挡住的清单照样推（别的消费者照领），只是本机不领（take 为假）
             fck = is_prx or (bool(q.get("shared")) and not q.get("drain") and fchs.get(backlog_group(q["shared"], q["project"])) == self.host)
             if not is_prx and ((k in held and not fck) or (k not in lanes and k not in heads and not q.get("shared")) or k not in self.qlists):
                 continue
@@ -4607,77 +4645,23 @@ class ForecastMixin:
             marks, pend = _Q.rows_left(q["state"], qrows, list(cur) + [c[0] for c in cl], skip_verify=True)
             if marks is None:
                 continue
-            if "paused" in marks or q.get("drain"):   # 清单暂停着（状态目录的 paused）、共享清单的认领来源已撤（drain，#671）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
+            if "paused" in marks or q.get("drain"):
                 pend = []
             ext, ext_hosts = None, None
-            if q.get("shared") and not q.get("drain"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
-                ext, ext_hosts = [], []
-                for c in cl:
-                    if c[3] == self.host:
-                        continue
-                    pend_c = None if c[3] not in self.peer_st else (self.peer_ends.get(c[3]) or {}).get((q["project"], c[0]))
-                    ec = None
-                    est_c = False
-                    if c[3] in self.peer_st:
-                        pst = self.peer_st[c[3]]
-                        pj = next((j for j in pst.get("running") or ()
-                                   if isinstance(j, dict) and j.get("kind", "queue") == "queue"
-                                   and j.get("name") == c[0] and j.get("project") == q["project"]
-                                   and (not j.get("queue") or _P.same_list(q, j.get("root"), j.get("queue")))), None)
-                        if pj is not None:
-                            if _C.is_hold(c[0]):
-                                ec = 0.0
-                            else:
-                                pgs = (pst.get("info") or {}).get("gpus") or ()
-                                card_gb = min((g.get("total") or 0) for g in pgs) / 1024 if pgs else None
-                                ng_p = len(pj.get("gpus") or ())
-                                vram_p = (pj.get("est") or {}).get("vram")
-                                if vram_p is None:
-                                    vram_p = pj.get("vram")
-                                has_vram = isinstance(vram_p, (int, float)) and not isinstance(vram_p, bool)
-                                if has_vram or pj.get("excl") or ng_p == 0:
-                                    ec = _S.card_share(ng_p, float(vram_p) if has_vram else 0.0, pj.get("excl"), card_gb, len(pgs))
-                                if pend_c is None:
-                                    pr_rm = pst.get("shared_room") or {}
-                                    pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
-                                    pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
-                                    pr_jobs = pr_rm.get("jobs") or ()
-                                    pr_nrun = pr_rm.get("nrun") if (_iint(pr_rm.get("nrun")) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
-                                    # 仅限在跑段且结合 proj/t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
-                                    cand_et = []
-                                    pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
-                                    for jidx, rj in enumerate(pr_jobs[:pr_nrun]):
-                                        if len(rj) >= 3 and rj[2] == c[0] and rj[1] is None and str(jidx) in pr_et:
-                                            if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
-                                                continue
-                                            ev_raw = pr_et[str(jidx)]
-                                            if not _fin(ev_raw):
-                                                continue
-                                            if pj_t0 is not None and _fin(rj[0]) and abs(float(rj[0]) - float(pj_t0)) > 2.0:
-                                                continue
-                                            cand_et.append(float(ev_raw))
-                                    if len(cand_et) == 1:
-                                        pend_c = cand_et[0]
-                                    if pend_c is None:
-                                        pm = pr_rm.get("model") or (pgs[0].get("name") if pgs else None)
-                                        pend_c = _S.fallback_run_end(pj, now, self.hist, host=c[3], model=pm, pol=pol)
-                                    if pend_c is not None:
-                                        est_c = True
-                    ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
-                    ext_hosts.append(c[3])
+            if q.get("shared") and not q.get("drain"):
+                ext, ext_hosts = self._forecast_ext_claims(q, cl, now, pol)
                 fch = fchs.get(backlog_group(q["shared"], q["project"]))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"])), **({"_proxy": True} if is_prx else {})}
                 if not (cur or pend):
                     continue
-            # 没出请求的车道同样按持久临时指令判定 take（同 held 口径，#581）
             take = (not is_prx) and (k not in held)
             hit = (not is_prx) and (cur or k not in heads) and pend and self.override_hit(dict(pend[0][1], q=q, key=k, kind="queue", name=pend[0][0], project=q["project"]), lasting=True)
             if hit and hit[0] != "deadline":
                 take = False
                 if not fck:
                     pend = []
-            if not is_prx and g_whole and pend:                  # 整机持续 guest_block（#333）：未开跑任务标为受阻，但有可回归历史且早于 cut 时在推演层按 t_reg 解冻（#920）
+            if not is_prx and g_whole and pend:
                 if g_whole_reg and take:
                     take = False
                     if k in shq:
@@ -4708,7 +4692,7 @@ class ForecastMixin:
                 est_r = self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None))
                 jobs.append(self.job_spec(n, h, est_r, dur_r, dk_r, cut_r, v_tail=_vtail_for(n, h)))
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
-            if par > 1 and not is_prx:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），仅明确归因于其他任务超核时允许在模拟时刻动态消耗纯空卡（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
+            if par > 1 and not is_prx:
                 if cur and shut and throttled:
                     wpar = max(1, len(cur))
                     gpar_until = now + _C.GPAR_TRANSIENT_S
@@ -4725,7 +4709,7 @@ class ForecastMixin:
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue",
                        **({"shared": q["shared"]} if q.get("shared") else {}),
                        **({"fc": True, "proxy": True} if is_prx else {})}
-            if k in shq:                          # 共享清单：在跑的认领行在快照里照常推，还没认领的行另由积压推演机推（backlog_sched）
+            if k in shq:
                 shq[k]["take"] = take and bool(pend)
                 shl[k] = dict(qe, ext=ext, ext_hosts=ext_hosts)
             else:
@@ -4738,12 +4722,71 @@ class ForecastMixin:
                            "jobs": [self.as_job(r)]})
         for j in self.running.values():
             jq = j.get("q") or {}
-            # 被挡住共享清单的在跑行仍带清单与 shared（#581）
             info.setdefault(_C.lane_key(j), {"root": None, "queue": None, "project": j.get("project"), "kind": j.get("kind", "queue")} if not jq.get("shared") else
                             {"root": jq["root"], "queue": jq["jobs"], "project": j.get("project"), "kind": "queue", "shared": jq["shared"]})
         for r in wait:
             info.setdefault(r["key"], {"root": None, "queue": None, "project": r["project"], "kind": r["kind"]})
-        # 调 par 提示（#671 PR3，带本轮 gp 认空卡，同 fit_snapshot）
+        return qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes
+
+    def _forecast_card_caps(self, base, cards, shut, throttled, stale_cap_cards, now):
+        """非 CFS 限流期按此刻不可加行的卡计算卡级满载并发容量基线 (card_cap, card_cap_until)。"""
+        if shut and throttled:
+            return None, None
+        full_cards = base["cards"] if shut else [c for c in base["cards"] if c["i"] not in cards] if cards is not None else []
+        if not full_cards:
+            return None, None
+        card_n = {}
+        for y in base["jobs"]:
+            if not y["hold"] and not y.get("vrel"):
+                for u in y["gpus"]:
+                    card_n[u] = card_n.get(u, 0) + 1
+        card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
+        stale_u = {c["uuid"]: now + _C.GPAR_TRANSIENT_S for c in full_cards if c["uuid"] in stale_cap_cards}
+        return card_cap, (stale_u or None)
+
+    @staticmethod
+    def _forecast_apply_bl_adj(sim_run, out, bl_adj):
+        """将共享积压 PS 调整写回本机在跑与计划行副本，返回 (sim_run, next_bl_ext)。"""
+        s_jobs, n_run, next_bl_ext = list(sim_run["jobs"]), len(sim_run["jobs"]), {}
+        for pos_i, (new_t1, new_vt) in bl_adj.items():
+            if pos_i < n_run:
+                ly = dict(s_jobs[pos_i])
+                if ly.get("t1") is not None:
+                    ly["t1"] = new_t1
+                elif ly.get("est_t1") is not None:
+                    ly["est_t1"] = new_t1
+                if new_vt is not None and ly.get("reclaim"):
+                    ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
+                s_jobs[pos_i] = ly
+                next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt)
+            elif pos_i - n_run < len(out):
+                eo = out[pos_i - n_run]
+                eo["t1"] = new_t1
+                next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
+        return dict(sim_run, jobs=s_jobs), next_bl_ext
+
+    def forecast(self, queues, reqs, limits, now, pol):
+        """推演本机及所负责算力池共享清单未来排期，写进 status.plan（含外部占用统计回归与完成区间 eta_hi，详述见 docs/worker.md）。"""
+        self.load_eta()
+        dd = self._dead_deps_at(now)
+        wait = [r for r in reqs if r["key"] not in self.running]
+        base_ends = self.dep_base_ends()
+        live_ram = self.live_ram_peaks(pol, now=now)
+        key, ctx = self._forecast_plan_key(queues, wait, now, pol, dd, base_ends, live_ram)
+        if key == self.plan_key and now - self.plan["t"] < _C.FORECAST_EVERY:
+            return
+        self.plan_key = key
+        speers, cards, shut, throttled = ctx["speers"], ctx["cards"], ctx["shut"], ctx["throttled"]
+        spare, g_whole, g_gpus = ctx["spare"], ctx["g_whole"], ctx["g_gpus"]
+        peer_wait, peer_starve, peer_runs = ctx["peer_wait"], ctx["peer_starve"], ctx["peer_runs"]
+        hist_use, hist_cuse, stale_cap_cards, ext_prof = ctx["hist_use"], ctx["hist_cuse"], ctx["stale_cap_cards"], ctx["ext_prof"]
+        held = {_C.lane_key(r) for r in wait if r["held"] for h in [self.override_hit(r, lasting=True)]
+                if h and not (h[0] == "deadline" and ((r.get("q") or {}).get("par") or 1) > 1)}
+        base = self.snapshot(limits, now=now)
+        ext_reg = _build_ext_reg(base, now, ext_prof, g_whole=bool(g_whole), cut=self.cutoff(), keep=self.keep(), other=self.other, owner_extra=g_gpus)
+        g_whole_reg = bool(g_whole and ext_reg and ext_reg[4])
+        card_cap, card_cap_until = self._forecast_card_caps(base, cards, shut, throttled, stale_cap_cards, now)
+        qs, shl, shq, full, info, guest_stuck_lanes, reg_lanes = self._forecast_collect_queues(queues, wait, now, pol, held, ctx, g_whole_reg)
         more = self.par_more({k: q for k, q in full.items() if k not in shq or shq[k]["take"]}, dict(base, gp=list(self.gp)), now, spare,
                              bool(shut and throttled)) if full else {}
         for k, n in more.items():
@@ -4755,19 +4798,17 @@ class ForecastMixin:
         own_past = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
                     for y in sim_base["jobs"] if not y["hold"] and y["cards"] > 0]
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
-        waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}     # 写了依赖的任务（积压只在推演机上排）
+        waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
         gangs = self.gsim
         local_ends, run_ends, bl_ext = {}, None, {}
-        # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）；
-        # 若共享积压 PS 调整了本机在跑/计划行结束时刻，同样重跑本机 simulate 重排串行窗口与资源占用（无调整时不额外重跑）
         need_iter = bool(waits or any(e is None for g in gangs.values() for e in g["local"].values()))
         max_pass = 6 if (need_iter or (shl and qs)) else 1
         t_go = _time.monotonic()
-        over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与调 par 提示先不做
-        self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
-        self.blin = ([], {}, {}, {})                 # 积压推演的输入（shared_backlog 记，调 par 提示再推一次用）
+        over = False
+        self.shv = None
+        self.blin = ([], {}, {}, {})
         local_wait = [r for r in wait if not r.get("held") and not r.get("dep")]
         sim_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) in shl])
         bl_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) not in shl])
@@ -4782,16 +4823,13 @@ class ForecastMixin:
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
             if run_ends:
                 ends_in.update(run_ends)
-            on_dep = {}
-            reasons = {}
-            first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
-            book, live_sim = [], []               # 本遍排上的记账行与在跑行 PS 调整副本（共享快照与 plan 共用）
+            on_dep, reasons, first, book, live_sim = {}, {}, {}, [], []
             out, stuck = simulate(now, sim_base, qs, focus, self.cutoff(), ends=ends_in, on_dep=on_dep,
                                   gangs=gangs, first=first, book=book, live_out=live_sim,
                                   reasons=reasons, _ext_adj=bl_ext or None, ext_reg=ext_reg, **sim_kw)
             sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
             next_bl_ext = {}
-            if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
+            if shl:
                 ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
                 own_r = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
@@ -4802,23 +4840,7 @@ class ForecastMixin:
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
                                                  pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv, card_cap=card_cap, card_cap_until=card_cap_until)
                 if bl_adj:
-                    s_jobs, n_run = list(sim_run["jobs"]), len(sim_run["jobs"])
-                    for pos_i, (new_t1, new_vt) in bl_adj.items():
-                        if pos_i < n_run:
-                            ly = dict(s_jobs[pos_i])
-                            if ly.get("t1") is not None:
-                                ly["t1"] = new_t1
-                            elif ly.get("est_t1") is not None:
-                                ly["est_t1"] = new_t1
-                            if new_vt is not None and ly.get("reclaim"):
-                                ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
-                            s_jobs[pos_i] = ly
-                            next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt)
-                        elif pos_i - n_run < len(out):
-                            eo = out[pos_i - n_run]
-                            eo["t1"] = new_t1
-                            next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
-                    sim_run = dict(sim_run, jobs=s_jobs)
+                    sim_run, next_bl_ext = self._forecast_apply_bl_adj(sim_run, out, bl_adj)
                 if bl_priv:
                     out = _apply_priv_out(out, stuck, qs, bl_priv, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
                 out = out + bo
@@ -4829,7 +4851,6 @@ class ForecastMixin:
             ends_out.update(new_run)
             ends_out.update(new_local)
             self.ends = ends_out
-            # 本机成员还不知道何时放得下的（上一轮推演没有它、不在队首）：下一遍按这一遍里它最早何时放得下算，同组的才留得住
             unk = any(e is None for g in gangs.values() for e in g["local"].values())
             if i + 1 >= max_pass or (not unk and not need_iter and next_bl_ext == bl_ext) or (not unk and new_local == local_ends and new_run == run_ends and next_bl_ext == bl_ext):
                 break
@@ -4879,7 +4900,7 @@ class ForecastMixin:
             self.noted["_fc_budget"] = self.plan_key
         self.shq = {k: v for k, v in shq.items() if not v.get("_proxy")}
         self.plan = {"t": now, "lanes": self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons, eta_hi=eta_hi),
-                     **({"over": round(_time.monotonic() - t_go)} if over else {})}   # 超了时间预算：这份没做完依赖收敛等后几步（秒数），看得出“没算完”
+                     **({"over": round(_time.monotonic() - t_go)} if over else {})}
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
 
