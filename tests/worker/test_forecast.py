@@ -2286,14 +2286,19 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         s_in = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 31616.0, "keep": 6384.0, "other": 10000.0, "ka": False}],
                 "owner": set(), "unacct": set(), "kept": True}
         self.assertIsNone(self.m._build_ext_reg(s_in, now, prof, keep={"vram": 16.0}, other={"vram": {"G0": 10000.0}}))
-        # 2) unacct 封卡解封后 c["total"] 必须收回到 nt=38000（绝不残留硬件全显存 48000）
+        # 2) unacct 封卡解封后保留硬件物理 total=48000、仅将 free 恢复至 nt=38000（#922：不缩 total 防历史估 card_need 幽灵放行）
         s_un = self.m.sim_snapshot({
             "cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 18000.0, "keep": 0.0, "other": 30000.0, "ka": False, "unacct_busy": True}],
             "jobs": [], "ext": [], "gp": [], "owner": set(), "unacct": {"G0"}, "unacct_info": {"G0": {"busy": True}},
         }, None)
         self.assertEqual(s_un["cards"][0]["total"], 48000.0)
         self.assertTrue(self.m._apply_ext_reg(s_un, [int(now + 1800), [[0, 38000.0, 20000.0, 1]], 0.0, 0.0, 0]))
-        self.assertEqual((s_un["cards"][0]["total"], s_un["cards"][0]["free"], "G0" in s_un["unacct"]), (38000.0, 38000.0, False))
+        self.assertEqual((s_un["cards"][0]["total"], s_un["cards"][0]["free"], "G0" in s_un["unacct"]), (48000.0, 38000.0, False))
+        # 验证回归后仍剩 10 GiB 外部占用时，历史估 45 GiB 任务不被 card_need 缩水幽灵放行
+        big_hist = {"key": "k_big", "project": "pa", "name": "big_h", "ngpu": 1, "vram": 45.0, "ram": 4.0, "cpus": 2,
+                    "excl": None, "share_gpu": False, "tag": None, "dur": 30.0, "cut": 36.0, "hold": False, "allowed": None,
+                    "src": "同类历史", "ram_src": "同类历史", "cpu_src": "同类历史", "cards": 1.0}
+        self.assertIsNone(self.m.place(big_hist, dict(s_un, room=None, margin=0, limit=None, cpu_cap=None, cpu_room=None, tags={}, who="外部", kept=False), now + 1800)[0])
         # 3) _calc_eta_hi：共享队列同伴已知时长在跑行 t1=now+7200（无 est_end）+ 积压行 now+1800 -> 零不确定性不误报 eta_hi
         w = self.w
         w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0}]}

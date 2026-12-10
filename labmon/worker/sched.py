@@ -588,13 +588,23 @@ def _hint_guard_hit(r, kind, hist_val, hint_val, min_diff):
             and hint_val - hist_val >= min_diff - 1e-9)
 
 
+def _card_avail_cap(c):
+    """卡 c 扣除停不掉保活、软配额 vram_cap 与给对方预留 keep 后的可用显存上限（MB，card_need 与 _place_pick_excl_gpu 唯一实现，#922）：
+    既尊重 sim_snapshot 写入 c['total'] 的 vram_cap / ka_stuck 扣减，又按物理总显存 hw_total 扣 keep，杜绝 vram_cap + keep 双重扣减。"""
+    cap_tot = _card_cap(c)
+    if not cap_tot:
+        return 0.0
+    hw = float(c.get("hw_total") if c.get("hw_total") is not None else (c.get("total") or 0.0))
+    return max(0.0, min(cap_tot, hw - float(c.get("keep") or 0.0)))
+
+
 def card_need(x, c):
     """请求 x 在卡 c 上要有多少空闲显存（MB）才放（place、nofit 用）：need_mb；按历史估的（不是清单写的提示值）超过这张卡腾空后能给的
-    （总显存 − 给对方留的 − 1 GiB，1 GiB 盖过驱动保留的几百 MB；配了 vram_quota_gb 时以配额为上限），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
+    （物理总显存 − 给对方留的与配额取小 − 1 GiB，1 GiB 盖过驱动保留的几百 MB），按整卡算：卡上没有别的任务就放，不因为 ×1.1 的余量永远排不上
     （一次 OOM 的峰值就是整张卡）；配置没改的会再 OOM 一次、记失败。运行中的记账照估计值（整卡以上），这张卡上不再放别的。"""
     n = need_mb(x["vram"])
-    cap_tot = _card_cap(c)
-    return n if is_hint_src(x["src"]) or not cap_tot else min(n, cap_tot - c["keep"] - 1024)
+    avail = _card_avail_cap(c)
+    return n if is_hint_src(x["src"]) or not avail else min(n, avail - 1024)
 
 
 def ram_need(x, S):
@@ -616,11 +626,12 @@ def ram_margin(limit_gib):
 
 
 def busy_cards(S):
-    """快照里有别的任务的卡 {UUID}：labmon 在跑的（占位任务不算）、旧 gpu_queue.sh 的（ext）、卡上 labmon 之外的进程（gp，保活不算：放任务前 worker 先停它）
-    与外部未归因占卡。估计只有提示值（没有实测）的 GPU 行只放不在这里面的卡、不与别的任务同卡：fit 开车道与调 par 提示（forecast.par_more）同一口径。"""
-    return ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]} | {u for j in S["ext"] for u in j.get("gpus") or []}
-            | {g["uuid"] for g in S.get("gp") or () if g.get("owner") != "keepalive"}
-            | {c["uuid"] for c in S["cards"] if c.get("unacct_busy") or c.get("unacct_mb", 0) >= _C.UNACCT_VRAM_MB})
+    """快照里有别的任务的卡 {UUID}：labmon 在跑的（占位任务不算）与唯一外部占卡集合 pure.ext_busy_cards(S)（旧 gpu_queue.sh、外部 GPU 进程、
+    外部显存/未归因占卡与推演快照保留的 ext_busy，#922）。估计只有提示值（没有实测）的 GPU 行只放不在这里面的卡、不与别的任务同卡：
+    fit 开车道与调 par 提示（forecast.par_more）同一口径。"""
+    return ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]}
+            | {g["uuid"] for g in S.get("gp") or () if g.get("uuid") and g.get("owner") != "keepalive"}
+            | _P.ext_busy_cards(S))
 
 
 def solo_cards(S, x, hint, allowed, solo):
@@ -799,7 +810,8 @@ def gpu_cpu_flex(x, S, n, blocked=()):
       且不超过 cpu_room（不挤占外部进程或借来主机预留，也避免 cpu_need 封顶后的 n 把高核 GPU 任务误当低核任务放行）；
     - 至少有 ngpu 张真正空闲且显存够的卡（无非占位 labmon 任务、无旧 gpu_queue.sh、无外部 GPU 进程、不在 owner/blocked 中）。"""
     ngpu = job_ngpu(x)
-    if ngpu <= 0 or x.get("excl") == "host" or n <= 0:
+    eff_excl = _P.effective_excl(ngpu, x.get("excl"), x.get("share_gpu"))
+    if ngpu <= 0 or eff_excl == "host" or n <= 0:
         return None, None
     cap, room = S["cpu_cap"], S["cpu_room"]
     ngpus = snap_ngpus(S)
@@ -814,9 +826,7 @@ def gpu_cpu_flex(x, S, n, blocked=()):
     if gpu_used + need > rsv + 1e-6 or gpu_used + need > room + 1e-6:
         return None, None
     busy = ({u for j in S["jobs"] if not j["hold"] for u in j["gpus"]}
-            | {u for j in S["ext"] for u in j.get("gpus") or []}
-            | {g["uuid"] for g in S["gp"] if g.get("owner") == "other"}
-            | {c["uuid"] for c in S["cards"] if c.get("other", 0) > 0}
+            | _P.ext_busy_cards(S)
             | set(S["owner"]) | set(S.get("unacct") or ()) | set(blocked))
     free = card_free(S)
     idle = {c["uuid"] for c in S["cards"]
@@ -1094,7 +1104,7 @@ def _place_ext_detail(cs):
 
 def _place_check_host_excl(x, S, t, all_jobs, unacct_info, w):
     """检查整机独占（excl == 'host'）的前置打扰与留机；通过返回 None，拦截返回 (None, 原因, res)。"""
-    ours, theirs = _C.intruders("host", (), all_jobs, S["gp"], S["cpu"], unacct=unacct_info)
+    ours, theirs = _C.intruders("host", (), all_jobs, S["gp"], S["cpu"], unacct=unacct_info, ext_busy=S.get("ext_theirs"))
     if theirs:
         S["holds"].pop(x["key"], None)
         return None, w("xhost_theirs", who=S["who"], names="、".join(theirs[:3])), False
@@ -1115,9 +1125,10 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
             S["holds"].pop(x["key"], None)
         return None, w("xgpu_none"), True
     free = card_free(S)                                  # MB
-    occ = {c["uuid"]: _C.intruders("gpu", [c["uuid"]], all_jobs, S["gp"], None, unacct=unacct_info) for c in mine}
-    # 候选：没有 labmon 之外的进程、扣掉给对方的预留也放得下；上面只有我们的任务时留着等腾空
-    cand = [c for c in mine if not occ[c["uuid"]][1] and c["total"] - c["keep"] >= card_need(x, c)]
+    ext_th = S.get("ext_theirs")
+    occ = {c["uuid"]: _C.intruders("gpu", [c["uuid"]], all_jobs, S["gp"], None, unacct=unacct_info, ext_busy=ext_th) for c in mine}
+    # 候选：没有 labmon 之外的进程、扣掉给对方的预留且不超过显存配额也放得下；上面只有我们的任务时留着等腾空
+    cand = [c for c in mine if not occ[c["uuid"]][1] and _card_avail_cap(c) >= card_need(x, c)]
     keep = [u for u in (S["holds"].get(x["key"]) or {}).get("cards", []) if u in {c["uuid"] for c in cand}]
     empty = [c for c in cand if not occ[c["uuid"]][0] and free[c["uuid"]] >= card_need(x, c)]
     if len(empty) >= x["ngpu"]:
@@ -2875,6 +2886,7 @@ class SchedMixin:
             sim_f = _eff(seen.get(u, 0.0) + kr_eff) if (not can_reclaim and kr_eff > 0.0) else None
             cards.append({"i": i, "uuid": u, "total": tot, "keep": kl,
                           "other": ov + stuck.get(u, 0.0), "free": eff_free,
+                          **({"ka_stuck_mb": stuck[u]} if stuck.get(u) else {}),
                           **({"sim_free": sim_f} if sim_f is not None else {}),
                           **({"drv_res": drv_res} if drv_res > 0.0 else {}),
                           "vram_cap": vq_mb,
@@ -2893,6 +2905,7 @@ class SchedMixin:
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
                 "jobs": jobs, "ext": list(self.ext.values()), "gp": snap_gp, "ext_busy": self._ext_busy_uuids(gp),
+                **({"_ka_stuck_u": set(stuck)} if stuck else {}),
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
