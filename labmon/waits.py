@@ -401,56 +401,37 @@ def job_state(snap: dict | None, name: str, rows: list[tuple[str, dict]]) -> dic
     return {"st": "missing", "text": "找不到：项目的清单里没有这一行，近 30 天也没跑过（任务名写错了，或它所在的清单没登记）"}
 
 
-def board_deps_snapshot(
-    snap: dict | None = None,
+def _dep_home_of(homes: dict[str, tuple[str, str]], hid: str | None) -> tuple[str, str]:
+    if not hid:
+        return ("unknown", "")
+    return homes.get(hid, ("unknown", hid))
+
+
+def _to_board_ts(ts: float | None, hid: str | None, skews: dict[str, float], eph_ids: set[str]) -> float | None:
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return None
+    if not hid or hid in eph_ids:
+        return float(ts)
+    return float(ts) - skews.get(hid, 0.0)
+
+
+def _dep_homes_skews(
+    snap_hosts: list[dict],
+    prev_hosts_map: dict[str, dict],
+    eph_recs: list[dict],
     *,
-    prev_snap: dict | None = None,
-    ephemeral_recs: list[dict] | tuple[dict, ...] | None = None,
-    prog: dict | None = None,
-    projects: set[str] | list[str] | tuple[str, ...] | None = None,
-    t: float | None = None,
-    since_t: float | None = None,
-    returned_ids: set[str] | None = None,
+    snap_gen: float,
+    prev_gen: float = 0.0,
+    t: float = 0.0,
     host_homes: dict[str, tuple[str, str]] | None = None,
     host_skews: dict[str, float] | None = None,
-) -> dict:
-    """看板侧跨主机依赖状态聚合的唯一实现（#690 X1 / #731）：
-    复用 _job_state_core（项目快照 + SQLite usage）并叠加实时临时实例与在线/宽限期内 worker todo/plan，
-    供 overview._to_worker 下发 deps_board.json 与 queuectl._dep_status_context 共用。
-
-    返回：
-      {
-        "t": float,
-        "jobs": {(project, name): {"st": "done"|"failed"|"pending", "host": str, "home": (kind, key),
-                                   "t1": float|None, "eta": float|None, "held": str|None, "st_t": float|None,
-                                   "from_snap": bool}},
-        "lanes": [{"project": str, "host": str, "home": (kind, key), "jobs": [...], "deps": {...}, "par": int, "held": str|None}],
-      }
-    """
-    t = util.now() if t is None else float(t)
-    snap = snap or {}
-    prev_snap = prev_snap or {}
-    prog = prog or {}
-    ret_ids = set(returned_ids or ())
-    proj_filter: set[str] | None = None
-    if projects is not None:
-        proj_filter = {str(p) for p in projects if p}
-        if not proj_filter:
-            return {"t": t, "jobs": {}, "lanes": []}
-
-    # 1. 建立主机 -> home（共享域标识）与时钟偏差 skew（host_clk - board_t）映射，统一消费 caps.caps_of_entry
+) -> tuple[dict[str, tuple[str, str]], dict[str, float], set[str]]:
+    """建立主机 -> home（共享域标识）与时钟偏差 skew（host_clk - board_t）映射，统一消费 caps.caps_of_entry。"""
     homes: dict[str, tuple[str, str]] = dict(host_homes or {})
     skews: dict[str, float] = {
         str(k): float(v) for k, v in (host_skews or {}).items()
         if isinstance(v, (int, float)) and not isinstance(v, bool)
     }
-    snap_hosts = [e for e in (snap.get("hosts") or []) if isinstance(e, dict) and e.get("id")]
-    prev_hosts_map = {
-        str(e["id"]): e for e in (prev_snap.get("hosts") or [])
-        if isinstance(e, dict) and e.get("id")
-    }
-    snap_gen = float(snap.get("generated") or t)
-    prev_gen = float(prev_snap.get("generated") or 0.0)
     for e, ref_t in (*((pe, prev_gen or t) for pe in prev_hosts_map.values()), *((ce, snap_gen) for ce in snap_hosts)):
         hid = str(e["id"])
         caps_e = CP.caps_of_entry(e)
@@ -463,10 +444,6 @@ def board_deps_snapshot(
         elif hid not in skews and isinstance(e.get("clock"), (int, float)) and not isinstance(e.get("clock"), bool):
             skews[hid] = float(e["clock"]) - ref_t
 
-    if ephemeral_recs is None:
-        eph_recs = list(EP._load_all_cached())
-    else:
-        eph_recs = [r for r in ephemeral_recs if isinstance(r, dict) and r.get("host_id")]
     eph_ids: set[str] = set()
     for rec in eph_recs:
         ehid = str(rec["host_id"])
@@ -474,20 +451,20 @@ def board_deps_snapshot(
         if not EP._is_agent_rec(rec):
             eph_ids.add(ehid)
             skews[ehid] = 0.0
+    return homes, skews, eph_ids
 
-    def _home_of(hid: str | None) -> tuple[str, str]:
-        if not hid:
-            return ("unknown", "")
-        return homes.get(hid, ("unknown", hid))
 
-    def _to_board_ts(ts: float | None, hid: str | None) -> float | None:
-        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
-            return None
-        if not hid or hid in eph_ids:
-            return float(ts)
-        return float(ts) - skews.get(hid, 0.0)
-
-    # 2. 解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）
+def _live_worker_todos(
+    snap_hosts: list[dict],
+    prev_hosts_map: dict[str, dict],
+    homes: dict[str, tuple[str, str]],
+    skews: dict[str, float],
+    ret_ids: set[str],
+    *,
+    t: float,
+    prev_gen: float = 0.0,
+) -> tuple[dict[str, dict], dict[str, tuple[float, set[tuple[str, str]]]]]:
+    """解析各 worker 主机（含临时 Agent 统一 worker）的实时 todo / plan / 新鲜度（瞬断或读状态失败沿用 dep_last / prev_snap 中 DEP_STALE_S 内的 todo）。"""
     live_worker: dict[str, dict] = {}
     fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]] = {}
     for e in snap_hosts:
@@ -527,14 +504,22 @@ def board_deps_snapshot(
             "stale": view["stale"],
             "plan_ends": view["plan_ends"],
             "todo": view["todo"],
-            "home": _home_of(hid),
+            "home": _dep_home_of(homes, hid),
             "deps_typed": DEPS_ANY_CAP in view["caps"],
         }
         if view["fresh"]:
             tkeys = {(str(ln["project"]), str(n)) for ln in view["todo"] for n in ln.get("jobs") or [] if n}
             fresh_worker_todos[hid] = (view["st_t"], tkeys)
+    return live_worker, fresh_worker_todos
 
-    # 3. 查询 SQLite usage（单次按项目索引查询，并将结束时刻 t 统一归一化到看板时钟），按 _job_state_core 汇总项目快照 + usage 基线
+
+def _usage_by_proj(
+    proj_filter: set[str] | None,
+    since_t: float | None,
+    skews: dict[str, float],
+    eph_ids: set[str],
+) -> dict[str, dict[str, list[tuple[str, dict]]]]:
+    """查询 SQLite usage（单次按项目索引查询，并将结束时刻 t 统一归一化到看板时钟），按 project -> name 分组。"""
     usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
     usage_rows = (
         DB.query_usage(projects=sorted(proj_filter), since_t=since_t)
@@ -546,10 +531,25 @@ def board_deps_snapshot(
         nm = row.get("n") or row.get("name")
         if p and nm:
             hs = str(h)
-            norm_t = _to_board_ts(row.get("t"), hs)
+            norm_t = _to_board_ts(row.get("t"), hs, skews, eph_ids)
             nrow = dict(row, t=norm_t) if norm_t is not None and norm_t != row.get("t") else row
             usage_by_proj.setdefault(str(p), {}).setdefault(str(nm), []).append((hs, nrow))
+    return usage_by_proj
 
+
+def _baseline_jobs(
+    proj_filter: set[str] | None,
+    usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]],
+    live_worker: dict[str, dict],
+    fresh_worker_todos: dict[str, tuple[float, set[tuple[str, str]]]],
+    eph_recs: list[dict],
+    prog: dict,
+    ret_ids: set[str],
+    homes: dict[str, tuple[str, str]],
+    skews: dict[str, float],
+    eph_ids: set[str],
+) -> dict[tuple[str, str], dict]:
+    """按 _job_state_core 汇总项目快照 + usage 基线，并处理新鲜 worker 已移出 todo 时的终态防滞留。"""
     reg_pids = set(PJ.registered())
     if proj_filter is not None:
         proj_ids = set(proj_filter)
@@ -588,7 +588,7 @@ def board_deps_snapshot(
                     if done_rows:
                         rh, rr = max(done_rows, key=lambda x: x[1].get("t") or 0)
                         jobs_out[(pid, nm)] = {
-                            "st": rr["st"], "host": rh, "home": _home_of(rh),
+                            "st": rr["st"], "host": rh, "home": _dep_home_of(homes, rh),
                             "t1": float(rr["t"]) if rr.get("t") is not None else None,
                             "eta": None, "held": None, "st_t": None, "from_snap": True,
                         }
@@ -598,7 +598,7 @@ def board_deps_snapshot(
                 if pj and pj.get("eta_ts"):
                     eta_v = float(pj["eta_ts"])
                 jobs_out[(pid, nm)] = {
-                    "st": "pending", "host": hid, "home": _home_of(hid),
+                    "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": None, "eta": float(eta_v) if isinstance(eta_v, (int, float)) else None,
                     "held": None, "st_t": None, "from_snap": True,
                 }
@@ -606,16 +606,28 @@ def board_deps_snapshot(
                 t1_v = core.get("t1")
                 # 来自项目快照非 ephemeral 主机的 end_ts 为来源机时钟，需归一化到看板时钟；来自 usage row 的已在上方归一化
                 if core["job"] is not None:
-                    t1_norm = _to_board_ts(t1_v, hid)
+                    t1_norm = _to_board_ts(t1_v, hid, skews, eph_ids)
                 else:
                     t1_norm = float(t1_v) if isinstance(t1_v, (int, float)) and not isinstance(t1_v, bool) else None
                 jobs_out[(pid, nm)] = {
-                    "st": st, "host": hid, "home": _home_of(hid),
+                    "st": st, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_norm,
                     "eta": None, "held": None, "st_t": None, "from_snap": core["job"] is not None,
                 }
+    return jobs_out
 
-    # 4. 叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准
+
+def _overlay_ephemeral(
+    jobs_out: dict[tuple[str, str], dict],
+    eph_recs: list[dict],
+    live_worker: dict[str, dict],
+    proj_filter: set[str] | None,
+    prog: dict,
+    homes: dict[str, tuple[str, str]],
+    *,
+    t: float,
+) -> None:
+    """叠加实时临时实例（Colab）：推模式直接来自 ephemeral 状态文件；临时 Agent 若已进入 live_worker 则以 worker todo/plan 为准。"""
     for rec in eph_recs:
         pid = str(rec.get("project") or "")
         if not pid or (proj_filter is not None and pid not in proj_filter):
@@ -644,7 +656,7 @@ def board_deps_snapshot(
                 elif cur and cur["st"] == "pending" and cur.get("host") == hid:
                     eta_v = cur.get("eta")
                 jobs_out[k] = {
-                    "st": "pending", "host": hid, "home": _home_of(hid),
+                    "st": "pending", "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": None, "eta": float(eta_v) if isinstance(eta_v, (int, float)) else None,
                     "held": None, "st_t": None, "from_snap": True,
                 }
@@ -656,13 +668,20 @@ def board_deps_snapshot(
                 if cur and cur["st"] in ("done", "failed") and cur.get("t1") and t1_f is not None and cur["t1"] >= t1_f:
                     continue
                 jobs_out[k] = {
-                    "st": jst, "host": hid, "home": _home_of(hid),
+                    "st": jst, "host": hid, "home": _dep_home_of(homes, hid),
                     "t1": t1_f, "eta": None, "held": None, "st_t": None, "from_snap": True,
                 }
 
-    # 5. 叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑）
-    # 同盘共享物理清单（经 pure.lane_file_key / dedup_lane_replicas）跨机归组并按新鲜度选唯一有拓扑副本；
-    # 容器本地盘私有清单与独立主机的各台各列，互不合并（#870/#897）
+
+def _overlay_worker_todo(
+    jobs_out: dict[tuple[str, str], dict],
+    live_worker: dict[str, dict],
+    proj_filter: set[str] | None,
+    prog: dict,
+) -> list[dict]:
+    """叠加实时 worker status.todo / plan（含 slot、held、st_t 及跨主机成环检测所需车道拓扑），并返回去重后的车道列表。
+    同盘共享物理清单（经 pure.lane_file_key / dedup_lane_replicas）跨机归组并按新鲜度选唯一有拓扑副本；
+    容器本地盘私有清单与独立主机的各台各列，互不合并（#870/#897）。"""
     lane_replicas: list[tuple] = []
     worker_pending: dict[tuple[str, str], tuple[str, float]] = {}
     # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属及同盘共享清单唯一拓扑（#870）
@@ -715,11 +734,69 @@ def board_deps_snapshot(
 
     # 同一共享清单取最新鲜的、产出拓扑的那份（只列在跑无依赖单行的副本不占位吞掉别的副本的未认领行与依赖边），
     # 并剥离排在其前更“新鲜”副本已覆盖任务名的旧依赖
-    lanes_res = [
+    return [
         row for _, _, _, row in dedup_lane_replicas(
             lane_replicas, prefer_local=False, require_topology=True,
         )
     ]
+
+
+def board_deps_snapshot(
+    snap: dict | None = None,
+    *,
+    prev_snap: dict | None = None,
+    ephemeral_recs: list[dict] | tuple[dict, ...] | None = None,
+    prog: dict | None = None,
+    projects: set[str] | list[str] | tuple[str, ...] | None = None,
+    t: float | None = None,
+    since_t: float | None = None,
+    returned_ids: set[str] | None = None,
+    host_homes: dict[str, tuple[str, str]] | None = None,
+    host_skews: dict[str, float] | None = None,
+) -> dict:
+    """看板侧跨主机依赖状态聚合的唯一实现（#690 X1 / #731）：
+    复用 _job_state_core（项目快照 + SQLite usage）并叠加实时临时实例与在线/宽限期内 worker todo/plan，
+    供 overview._to_worker 下发 deps_board.json 与 queuectl._dep_status_context 共用。
+
+    返回：
+      {
+        "t": float,
+        "jobs": {(project, name): {"st": "done"|"failed"|"pending", "host": str, "home": (kind, key),
+                                   "t1": float|None, "eta": float|None, "held": str|None, "st_t": float|None,
+                                   "from_snap": bool}},
+        "lanes": [{"project": str, "host": str, "home": (kind, key), "jobs": [...], "deps": {...}, "par": int, "held": str|None}],
+      }
+    """
+    t = util.now() if t is None else float(t)
+    snap = snap or {}
+    prev_snap = prev_snap or {}
+    prog = prog or {}
+    ret_ids = set(returned_ids or ())
+    proj_filter: set[str] | None = None
+    if projects is not None:
+        proj_filter = {str(p) for p in projects if p}
+        if not proj_filter:
+            return {"t": t, "jobs": {}, "lanes": []}
+
+    snap_hosts = [e for e in (snap.get("hosts") or []) if isinstance(e, dict) and e.get("id")]
+    prev_hosts_map = {str(e["id"]): e for e in (prev_snap.get("hosts") or []) if isinstance(e, dict) and e.get("id")}
+    snap_gen, prev_gen = float(snap.get("generated") or t), float(prev_snap.get("generated") or 0.0)
+    eph_recs = list(EP._load_all_cached()) if ephemeral_recs is None else [r for r in ephemeral_recs if isinstance(r, dict) and r.get("host_id")]
+
+    homes, skews, eph_ids = _dep_homes_skews(
+        snap_hosts, prev_hosts_map, eph_recs,
+        snap_gen=snap_gen, prev_gen=prev_gen, t=t, host_homes=host_homes, host_skews=host_skews,
+    )
+    live_worker, fresh_worker_todos = _live_worker_todos(
+        snap_hosts, prev_hosts_map, homes, skews, ret_ids, t=t, prev_gen=prev_gen,
+    )
+    usage_by_proj = _usage_by_proj(proj_filter, since_t, skews, eph_ids)
+    jobs_out = _baseline_jobs(
+        proj_filter, usage_by_proj, live_worker, fresh_worker_todos, eph_recs,
+        prog, ret_ids, homes, skews, eph_ids,
+    )
+    _overlay_ephemeral(jobs_out, eph_recs, live_worker, proj_filter, prog, homes, t=t)
+    lanes_res = _overlay_worker_todo(jobs_out, live_worker, proj_filter, prog)
     return {"t": t, "jobs": jobs_out, "lanes": lanes_res}
 
 

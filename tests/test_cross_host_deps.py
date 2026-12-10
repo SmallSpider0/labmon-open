@@ -110,6 +110,142 @@ class DepsBoardPureTest(SmallTest):
         self.assertEqual((idx_s[("pa", "r_done")], idx_s[("pa", "r_fail")], idx_s[("pa", "r_pend")]), ("stale", "failed", "pending"))
 
 
+class BoardDepsHelpersTest(SmallTest):
+    """waits.board_deps_snapshot 拆分后 6 个私有子函数及值域辅助的边界单测（Part of #897 6a）。"""
+
+    def test_dep_homes_skews_and_clock_helpers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            e_prev = FX.host_entry({"id": "srv-a", "ssh": "a@10.0.0.1", "worker_home": "/shared/labmon"}, {"t": T0 - 5}, sd=sd, now=T0 - 20, clock=int(T0 - 10))
+            e_cur = FX.host_entry({"id": "srv-a", "ssh": "a@10.0.0.1", "worker_home": "/shared/labmon"}, {"t": T0 - 2}, sd=sd, now=T0, clock=int(T0 + 30))
+            e_cur["clock_skew"] = 30.0
+            e_ext = FX.host_entry({"id": "ext-1", "ssh": "e@10.0.0.2"}, {"t": T0 - 2}, sd=sd, now=T0, clock=int(T0 - 15))
+            eph_recs = [
+                {"host_id": "colab-p", "project": "pa", "state": "online", "last_seen": T0},
+                {"host_id": "colab-ag", "project": "pa", "mode": "agent", "state": "online", "last_seen": T0},
+            ]
+            homes, skews, eph_ids = WA._dep_homes_skews(
+                [e_cur, e_ext], {"srv-a": e_prev}, eph_recs,
+                snap_gen=T0, prev_gen=T0 - 20, t=T0,
+                host_homes={"ext-1": ("custom", "ext-1")},
+                host_skews={"colab-ag": 12.0, "bad_bool": True},
+            )
+            self.assertEqual(homes["srv-a"], ("shared", "/shared/labmon"))
+            self.assertEqual(homes["ext-1"], ("custom", "ext-1"))
+            self.assertEqual(homes["colab-p"], ("ephemeral", "colab-p"))
+            self.assertAlmostEqual(skews["srv-a"], 30.0)
+            self.assertAlmostEqual(skews["ext-1"], -15.0)
+            self.assertAlmostEqual(skews["colab-p"], 0.0)
+            self.assertAlmostEqual(skews["colab-ag"], 12.0)
+            self.assertNotIn("bad_bool", skews)
+            self.assertEqual(eph_ids, {"colab-p"})
+            self.assertEqual(WA._dep_home_of(homes, None), ("unknown", ""))
+            self.assertEqual(WA._dep_home_of(homes, "miss"), ("unknown", "miss"))
+            self.assertIsNone(WA._to_board_ts(True, "srv-a", skews, eph_ids))
+            self.assertAlmostEqual(WA._to_board_ts(T0, "srv-a", skews, eph_ids), T0 - 30.0)
+            self.assertAlmostEqual(WA._to_board_ts(T0, "colab-p", skews, eph_ids), T0)
+
+    def test_live_worker_todos_and_usage_by_proj(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            todo_a = [{"project": "pa", "root": "/shared/r", "queue": "q.txt", "jobs": ["j1"], "deps": {}}]
+            todo_b = [{"project": "pa", "root": "/shared/r", "queue": "q2.txt", "jobs": ["j2"], "deps": {}}]
+            e_a = FX.host_entry({"id": "srv-a", "ssh": "a@10.0.0.1"}, {"t": T0 - 5, "caps": [WA.DEPS_ANY_CAP], "todo": todo_a}, sd=sd, now=T0)
+            e_b_prev = FX.host_entry({"id": "srv-b", "ssh": "b@10.0.0.2"}, {"t": T0 - 25, "todo": todo_b}, sd=sd, now=T0 - 20)
+            e_b_cur = FX.host_entry({"id": "srv-b", "ssh": "b@10.0.0.2"}, None, err="timeout", sd=sd, now=T0)
+            e_c_prev = FX.host_entry({"id": "srv-c", "ssh": "c@10.0.0.3"}, {"t": T0 - 25, "todo": todo_b}, sd=sd, now=T0 - 20)
+            e_c_cur = FX.host_entry({"id": "srv-c", "ssh": "c@10.0.0.3"}, {"t": T0 - WA.DEP_STALE_S - 60, "todo": todo_b}, sd=sd, now=T0)
+            e_ret = FX.host_entry({"id": "srv-ret", "ssh": "r@10.0.0.4"}, {"t": T0 - 5, "todo": todo_a}, sd=sd, now=T0)
+            e_stop = FX.host_entry({"id": "srv-stop", "ssh": "s@10.0.0.5"}, {"t": T0 - 5, "todo": todo_a}, sd=sd, now=T0)
+            e_stop["stopped"] = True
+            homes = {h: ("host", h) for h in ("srv-a", "srv-b", "srv-c", "srv-ret", "srv-stop")}
+            live, fresh = WA._live_worker_todos(
+                [e_a, e_b_cur, e_c_cur, e_ret, e_stop],
+                {"srv-b": e_b_prev, "srv-c": e_c_prev},
+                homes, {}, {"srv-ret"}, t=T0, prev_gen=T0 - 20,
+            )
+            self.assertEqual(set(live), {"srv-a", "srv-b"})
+            self.assertTrue(live["srv-a"]["deps_typed"])
+            self.assertIn(("pa", "j1"), fresh["srv-a"][1])
+            self.assertAlmostEqual(live["srv-b"]["age"], 25.0)
+            self.assertNotIn("srv-c", live)
+
+        raw_rows = [
+            ("srv-a", {"p": "pa", "n": "j1", "st": "done", "t": T0 + 30.0}),
+            ("colab-p", {"project": "pa", "name": "j2", "st": "failed", "t": T0 + 30.0}),
+            ("srv-a", {"p": "pa", "st": "done", "t": T0}),
+        ]
+        with mock.patch.object(WA.DB, "query_usage", return_value=raw_rows) as qmock:
+            by_p = WA._usage_by_proj({"pa"}, T0 - 100, {"srv-a": 30.0, "colab-p": 30.0}, {"colab-p"})
+        qmock.assert_called_once_with(projects=["pa"], since_t=T0 - 100)
+        self.assertAlmostEqual(by_p["pa"]["j1"][0][1]["t"], T0)
+        self.assertAlmostEqual(by_p["pa"]["j2"][0][1]["t"], T0 + 30.0)
+        self.assertEqual(set(by_p["pa"]), {"j1", "j2"})
+
+    def test_baseline_jobs_boundaries(self):
+        psnap = {
+            "generated": T0,
+            "hosts": [{"id": "srv-a"}, {"id": "srv-ret"}],
+            "lanes": [{"id": "l1", "host": "srv-a"}, {"id": "l2", "host": "srv-ret", "returned": True}],
+            "jobs": [
+                {"id": "j_hit", "lane": "l1", "status": "queued"},
+                {"id": "j_miss", "lane": "l1", "status": "queued"},
+                {"id": "j_ret", "lane": "l2", "status": "queued"},
+                {"id": "j_done", "lane": "l1", "status": "done", "end_ts": T0 + 20.0},
+            ],
+        }
+        usage = {
+            "pa": {
+                "j_hit": [("srv-a", {"st": "done", "t": T0 - 60.0})],
+                "j_miss": [("srv-a", {"st": "done", "t": T0 - 61.0})],
+            }
+        }
+        with mock.patch.object(WA.PJ, "registered", return_value=["pa"]), \
+                mock.patch.object(WA.PJ, "out_dir", return_value=Path("/fake/pa")), \
+                mock.patch.object(WA, "cached_json", return_value=psnap):
+            out = WA._baseline_jobs(
+                {"pa"}, usage, {}, {"srv-a": (T0 + 5.0, set())}, [], {}, set(),
+                {"srv-a": ("host", "srv-a")}, {"srv-a": 30.0}, set(),
+            )
+        self.assertEqual(out[("pa", "j_hit")]["st"], "done")
+        self.assertEqual(out[("pa", "j_miss")]["st"], "pending")
+        self.assertNotIn(("pa", "j_ret"), out)
+        self.assertAlmostEqual(out[("pa", "j_done")]["t1"], T0 - 10.0)
+
+    def test_overlay_ephemeral_and_worker_todo_boundaries(self):
+        homes = {"colab-p": ("ephemeral", "colab-p"), "colab-ag": ("ephemeral", "colab-ag"), "srv-a": ("shared", "/shared/labmon"), "srv-b": ("shared", "/shared/labmon")}
+        jobs_out = {
+            ("pa", "keep_done"): {"st": "done", "host": "srv-a", "home": homes["srv-a"], "t1": T0 + 6.0, "eta": None, "held": None, "st_t": None, "from_snap": True},
+            ("pa", "flip_pend"): {"st": "done", "host": "srv-a", "home": homes["srv-a"], "t1": T0 + 5.0, "eta": None, "held": None, "st_t": None, "from_snap": True},
+            ("pa", "other_pend"): {"st": "pending", "host": "srv-a", "home": homes["srv-a"], "t1": None, "eta": None, "held": None, "st_t": None, "from_snap": True},
+        }
+        eph_recs = [
+            {"host_id": "colab-ag", "project": "pa", "mode": "agent", "state": "online", "last_seen": T0, "jobs": [{"id": "ag_j", "status": "running"}]},
+            {"host_id": "colab-p", "project": "pa", "state": "online", "last_seen": T0, "jobs": [
+                {"id": "keep_done", "status": "running"},
+                {"id": "flip_pend", "status": "queued"},
+                {"id": "other_pend", "status": "done", "end_ts": T0},
+            ]},
+        ]
+        live_worker = {
+            "colab-ag": {"age": 2.0, "st_t": T0 - 2.0, "stale": False, "plan_ends": {}, "todo": [], "home": homes["colab-ag"], "deps_typed": True},
+            "srv-a": {"age": 5.0, "st_t": T0 - 5.0, "stale": False, "plan_ends": {}, "home": homes["srv-a"], "deps_typed": True,
+                      "todo": [{"project": "pa", "root": "/shared/r", "queue": "q.txt", "shared": True, "jobs": ["x"], "deps": {}}]},
+            "srv-b": {"age": 15.0, "st_t": T0 - 15.0, "stale": False, "plan_ends": {("pa", "x"): T0 + 300.0}, "home": homes["srv-b"], "deps_typed": True,
+                      "todo": [{"project": "pa", "root": "/shared/r", "queue": "q.txt", "shared": True, "jobs": ["x", "y"], "deps": {"y": [["pa", "x"]]}}]},
+        }
+        WA._overlay_ephemeral(jobs_out, eph_recs, live_worker, {"pa"}, {}, homes, t=T0)
+        self.assertNotIn(("pa", "ag_j"), jobs_out)
+        self.assertEqual((jobs_out[("pa", "keep_done")]["st"], jobs_out[("pa", "flip_pend")]["st"], jobs_out[("pa", "other_pend")]["st"]), ("done", "pending", "pending"))
+
+        lanes = WA._overlay_worker_todo(jobs_out, live_worker, {"pa"}, {})
+        self.assertEqual((jobs_out[("pa", "x")]["host"], jobs_out[("pa", "x")]["eta"]), ("srv-a", T0 + 300.0))
+        self.assertEqual(len(lanes), 1)
+        self.assertEqual((lanes[0]["host"], lanes[0]["jobs"]), ("srv-b", ["x", "y"]))
+
+
 class BoardDepsSnapshotAndPayloadTest(MediumTest):
     """看板侧 board_deps_snapshot、_deps_board_payload、_to_worker、权限隔离与黄金契约。"""
 
