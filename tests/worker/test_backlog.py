@@ -3217,3 +3217,55 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         self.m.backlog_sched(now, [{"key": "q_d", "project": "pd", "par": 1, "since": now + 999, "run": [], "hosts": ["h0"], "jobs": [row("d1", 10.0, vram=10.0)]}],
                              {"h0": sr4}, ends={("pa", "r0"): now + 600}, priv_out=po4, priv_host="h0")
         self.assertEqual((round((po4[(0, 0)]["t0"] - now) / 60, 1), round((po4[(2, 0)]["t0"] - now) / 60, 1), round((po4[(1, 0)]["t0"] - now) / 60, 1)), (10.0, 10.0, 30.0))
+
+    def test_p2b_review_4870254523_priv_dead_deps_real_name_skip(self):
+        # P2 (4870254523)：私有 par>1 死依赖行在 _pack_priv 保留真实名与 dead_deps 匹配，窗口跳过两行死依赖后 good 0m 启动且写回不抹排期
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2,
+              "jobs": [row("d1", 10.0, vram=10.0, deps=["pa/failed_up"]), row("d2", 10.0, vram=10.0, deps=["pa/failed_up"]), row("good", 20.0, vram=10.0)]}
+        dd = {("pa", "d1"): ("failed", "failed_up"), ("pa", "d2"): ("failed", "failed_up")}
+        o_sim, st_sim = self.m.simulate(now, S0, [qp], set(), dead_deps=dd)
+        pv = self.m.forecast._pack_priv([qp], ref_names={("pa", "good")})
+        self.assertEqual((pv[0]["j"][0][-1].get("nm"), pv[0]["j"][1][-1].get("nm")), ("d1", "d2"))
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0, priv=pv)
+        po = {}
+        o_bl, st_bl = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                                  "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/good"])]}],
+                                           {"h0": sr}, dead_deps=dd, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, dict(st_sim), [qp], po, {0: "G0"})
+        self.assertEqual((st_bl, round((o_sim[0]["t0"] - now) / 60, 1), round((o_wb[0]["t0"] - now) / 60, 1), round((o_bl[0]["t0"] - now) / 60, 1)), ({}, 0.0, 0.0, 20.0))
+        pv_dd = self.m.forecast._pack_priv([{"key": "q2", "project": "pa", "par": 2, "since": now, "jobs": [row("x_dead", 10.0, vram=10.0)]}], dead_deps={("pa", "x_dead")})
+        self.assertEqual(pv_dd[0]["j"][0][-1].get("nm"), "x_dead")
+
+    def test_p2b_review_4870254530_priv_cpu_gpu_dyn_reserve_and_memo(self):
+        # P2 (4870254530)：统一堆放行纯 CPU 时复用 gpu_dyn_reserve（16 核单卡：优先 12 核纯 CPU 60m 让核给 8 核 GPU 30m → GPU 0m、CPU 30m、下游共享 30m），
+        # 且双机下 GPU 落 h0 后 h1 dyn 归零，纯 CPU 不命中旧 V.memo 缓存于 0m 立即落 h1
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qc = {"key": "qc", "kind": "queue", "project": "pa", "allowed": None, "since": now - 100, "par": 1, "jobs": [row("c_big", 60.0, ngpu=0, vram=0.0, cpus=12.0)]}
+        qg = {"key": "qg", "kind": "queue", "project": "pb", "allowed": None, "since": now, "par": 1, "jobs": [row("g_priv", 30.0, ngpu=1, vram=10.0, cpus=8.0)]}
+        o_sim, _ = self.m.simulate(now, S0, [qc, qg], set())
+        pv = self.m.forecast._pack_priv([qc, qg], ref_names={("pb", "g_priv")})
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0, priv=pv)
+        po = {}
+        o_bl, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("s_after", 10.0, vram=10.0, deps=["pb/g_priv"])]}],
+                                       {"h0": sr}, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qc, qg], po, {0: "G0"})
+        m_sim = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_sim}
+        m_wb = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_wb}
+        self.assertEqual((m_sim, m_wb, round((o_bl[0]["t0"] - now) / 60, 1)),
+                         ({"g_priv": 0.0, "c_big": 30.0}, {"g_priv": 0.0, "c_big": 30.0}, 30.0))
+        # 双机 memo 隔离：共享纯 CPU(12c) 先让核给共享 GPU(8c)，GPU 落 h0 后 h1 dyn 归零，纯 CPU 0m 立即落 h1
+        sr0 = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0)
+        o2, _ = self.m.backlog_sched(now, [
+            {"key": "q_cpu", "project": "pa", "par": 1, "since": now - 100, "run": [], "hosts": ["h0", "h1"], "jobs": [row("c_sh", 60.0, ngpu=0, vram=0.0, cpus=12.0)]},
+            {"key": "q_gpu", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0", "h1"], "jobs": [row("g_sh", 30.0, ngpu=1, vram=10.0, cpus=8.0)]},
+        ], {"h0": sr0, "h1": dict(sr0)})
+        by2 = {e["name"]: (e["host"], round((e["t0"] - now) / 60, 1)) for e in o2}
+        self.assertEqual((by2["g_sh"], by2["c_sh"]), (("h0", 0.0), ("h1", 0.0)))

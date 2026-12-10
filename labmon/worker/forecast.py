@@ -1201,12 +1201,12 @@ def _priv_lanes(qs):
     return [q for q in (qs or ()) if q.get("jobs") and not any(x.get("gang") for x in q["jobs"])]
 
 
-def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
+def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_deps=None):
     """压缩本机私有队列为 shared_room['priv']（#920）。"""
-    out, dkc, refs = [], ({} if dkc is None else dkc), set(ref_names or ())
+    out, dkc, refs = [], ({} if dkc is None else dkc), set(ref_names or ()) | set(dead_deps or ())
     for q in _priv_lanes(qs):
         js = q["jobs"]
-        p, rsm, rows, s0 = q.get("project"), q.get("row_since") or {}, [], float(q.get("since") or 0)
+        p, rsm, rows, s0, is_par = q.get("project"), q.get("row_since") or {}, [], float(q.get("since") or 0), (q.get("par") or 1) > 1
         for x in js:
             hd, opt = bool(x.get("hold")), {}
             fl = (("h" if hd else "") + ("s" if x.get("share_gpu") else "") + ("V" if _S.is_hint_src(x.get("src")) else "")
@@ -1229,7 +1229,7 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
                     if dv:
                         opt[dk_k] = dv
             nm = x.get("name")
-            if nm and (p, nm) in refs:
+            if nm and ((p, nm) in refs or (is_par and ds)):
                 opt["nm"] = nm
             if nm and nm in rsm and _fin(rsm[nm]):
                 opt["rs"] = float(rsm[nm])
@@ -1657,7 +1657,7 @@ class _RoomHost:
                 return dict(x, dur=dm, cut=dc)
         return x
 
-    def place(self, x, t, end=None, _spec_done=False, cache=None):
+    def place(self, x, t, end=None, _spec_done=False, cache=None, gpu_cpu_dyn=0.0):
         """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
         if self.ext_reg and self.ext_reg[4] and t < self.ext_t:
             self.why, self.code, self.firm, self.res = "借来的主机：对方超出预留，暂不放行", "ext_gpu", True, True
@@ -1681,7 +1681,11 @@ class _RoomHost:
                 if eff_al != xh_c.get("allowed"):
                     xh_c = dict(xh_c, allowed=eff_al)
             ug = _util_gate_mode(xh_c, S["jobs"])
-            cs, why, res = _S.place(dict(xh_c, _util_gate=ug) if ug else xh_c, S, t)
+            S["gpu_cpu_dyn"] = float(gpu_cpu_dyn) if gpu_cpu_dyn else 0.0
+            try:
+                cs, why, res = _S.place(dict(xh_c, _util_gate=ug) if ug else xh_c, S, t)
+            finally:
+                S["gpu_cpu_dyn"] = 0.0
             if cs is None:
                 self.why, self.code, self.res = why, S.get("code"), bool(res)
                 return None
@@ -2194,9 +2198,19 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             wp |= pwait
         return _S.contended_from(pol, cur_active_runs(cur_t), wp, now=cur_t)
 
-    def fit(s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None):
-        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填校验，#921）。"""
+    def _cand_job(s_c, r_c, cur_t):
+        L_c = s_c["L"]
+        _, ew_c, eg_c, ege_c = _pgate(L_c, cur_t)
+        return dict(r_c, key=_Q.run_key(L_c, r_c["name"]), lane=L_c["key"], project=L_c["project"],
+                    allowed=L_c.get("allowed"), par=L_c.get("par") or 1, par_lvl=L_c.get("par_lvl") or 0,
+                    **({"cap_new": True} if L_c.get("cap_new") else {}),
+                    **({"gpar": eg_c} if eg_c else {}),
+                    **({"wpar_lim": ew_c, "gpar_empty": True} if (ege_c and ew_c is not None) else {}))
+
+    def fit(s, x, t, k, end=None, barriers=None, res_hosts=None, bar_hits=None, bar_own=None, dyn_cands=None, yielded=None):
+        """x 此刻在哪台、哪几张卡放得下（经 _RoomHost.place 问准入核心 place，带单点屏障回填与纯 CPU 动态让核校验，#921）。"""
         ng_need = int(x.get("ngpu") or 0)
+        need_dyn = bool(dyn_cands and not x.get("hold") and _S.job_ngpu(x) == 0)
         hosts = s["hosts"] if ng_need <= 0 or len(s["hosts"]) <= 1 else sorted(
             s["hosts"], key=lambda h: (_P.card_fit_rank(len(H[h].S["cards"]), ng_need), h))
         try_cut = set()
@@ -2223,24 +2237,55 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     continue
                 if w_al != xh.get("allowed"):
                     xh, al_h = dict(xh, allowed=w_al), tuple(w_al)
+            dyn = 0.0
+            if need_dyn:
+                h_reqs = [c_d for c_d in dyn_cands if h in c_d["s"]["hosts"]]
+                if h_reqs:
+                    if V.card_cap and not V._cc_ready:
+                        V.init_cc(t)
+                    def _chk_dyn(c_d, S_p, _V=V):
+                        if _V.ext_reg and _V.ext_reg[4] and t < _V.ext_t:
+                            return None
+                        cx = _cand_job(c_d["s"], c_d["r"], t)
+                        if cx.get("gpar") and sum(1 for y in S_p["jobs"] if (y.get("lane") or y["key"]) == cx["lane"]) >= cx["gpar"]:
+                            return None
+                        wa, wok = _dyn_wpar_allowed(cx, S_p)
+                        if not wok:
+                            return None
+                        cx_w = dict(cx, allowed=wa) if wa != cx["allowed"] else cx
+                        if _V.card_cap:
+                            ec, cl = _eff_card_cap(S_p["jobs"], _V.card_cap, _V.cap_until, _V.cap_init_lanes, t)
+                            ea, cok = card_cap_allowed(cx_w, S_p, ec, cap_lanes=cl)
+                            if not cok:
+                                return None
+                            if ea != cx_w["allowed"]:
+                                cx_w = dict(cx_w, allowed=ea)
+                        ug = _util_gate_mode(cx_w, S_p["jobs"])
+                        return dict(cx_w, _util_gate=ug) if ug else cx_w
+                    dyn = _S.gpu_dyn_reserve(V.at(t, None, xh), h_reqs, t, check=_chk_dyn)
             b = barriers.get(h) if chk_bar else None
             ug_h = ug_k or (x.get("lane") if x.get("lane") in V.cap_self_lanes else None)
-            mk = (k, V.skip(x), ug_h, al_h) if xh is x else (k, V.skip(x), ug_h, al_h, xh.get("dur"), xh.get("cut"))
+            al_m = (al_h, round(dyn, 2)) if dyn > 0 else al_h
+            mk = (k, V.skip(x), ug_h, al_m) if xh is x else (k, V.skip(x), ug_h, al_m, xh.get("dur"), xh.get("cut"))
             m = V.memo.get(mk)
             memo_hit = bool(m and m[0] == V.ver and t < m[1])
             if b is not None and not _S.fits_before(t, xh["dur"], b[0]):
                 if memo_hit:
+                    if yielded is not None and dyn > 0 and not m[2] and m[3] in _C.CPU_CODES:
+                        yielded[0] = True
                     if res_hosts is not None and (m[2] or m[3] == "tag"):
                         res_hosts.append(h)
                     continue
                 if bar_hits is not None and b[1] and bar_own is not None and _S.starve_owner(pol, b[1]) != bar_own:
-                    if V.place(xh, t, end, _spec_done=True, cache=ps_cache) is not None:
+                    if V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn) is not None:
                         bar_hits.add(b[1])
                         if res_hosts is not None:
                             res_hosts.append(h)
                     else:
                         if V.firm:
                             V.memo[mk] = (V.ver, V.until(t), V.res, V.code)
+                        if yielded is not None and dyn > 0 and not V.res and V.code in _C.CPU_CODES:
+                            yielded[0] = True
                         if res_hosts is not None and (V.res or V.code == "tag"):
                             res_hosts.append(h)
                         if reasons is not None:
@@ -2255,10 +2300,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     res_hosts.append(h)
                 continue
             if memo_hit:
+                if yielded is not None and dyn > 0 and not m[2] and m[3] in _C.CPU_CODES:
+                    yielded[0] = True
                 if res_hosts is not None and (m[2] or m[3] == "tag"):
                     res_hosts.append(h)
                 continue
-            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache)
+            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn)
             if got is not None:
                 if b is not None:
                     xh_b = xh
@@ -2271,7 +2318,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                             got = None
                             break
                         xh_b = dict(xh_b, allowed=rem_al)
-                        got = V.place(xh_b, t, end, _spec_done=True, cache=ps_cache)
+                        got = V.place(xh_b, t, end, _spec_done=True, cache=ps_cache, gpu_cpu_dyn=dyn)
                     if got is None:
                         if bar_hits is not None:
                             bar_hits.add(b[1])
@@ -2281,6 +2328,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 return (h, V) + got
             if V.firm:
                 V.memo[mk] = (V.ver, V.until(t), V.res, V.code)
+            if yielded is not None and dyn > 0 and not V.res and V.code in _C.CPU_CODES:
+                yielded[0] = True
             if res_hosts is not None and (V.res or V.code == "tag"):
                 res_hosts.append(h)
             s["why"] = V.why
@@ -2573,6 +2622,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             cu = None
 
         tried = set()
+        cpu_yielded = set()
         barriers = {}
         bar_fair = set()
         placed_owners = set()
@@ -2622,18 +2672,17 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
-            _, ew, eg, ege = _pgate(L, t)
-            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=L.get("allowed"),
-                     par=L.get("par") or 1, par_lvl=L.get("par_lvl") or 0,
-                     **({"cap_new": True} if L.get("cap_new") else {}),
-                     **({"gpar": eg} if eg else {}),
-                     **({"wpar_lim": ew, "gpar_empty": True} if (ege and ew is not None) else {}))
+            x = _cand_job(s, r, t)
             can_bar = not r["hold"] and (t - best["since"] >= pol["cap"] or x.get("excl") in ("gpu", "host"))
             res_hs = [] if can_bar else None
             own_c = _S.starve_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
             bhits = set() if (reasons is not None and barriers and cur_contended and own_c is not None and L["key"] not in bar_fair) else None
+            dyn_cs = (sorted((c for c in avail if c is not best and not c["hold"] and c["ngpu"] > 0),
+                             key=lambda c: (ckeys[(c["lkey"], c["i"])][0], c["lkey"], c["i"]))
+                      if (not r["hold"] and _S.job_ngpu(x) == 0) else None)
+            y_box = [False] if dyn_cs else None
             got = fit(s, x, t, s["sk"][i], max(t, d) if r["hold"] and dk else None,
-                      barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c)
+                      barriers=barriers or None, res_hosts=res_hs, bar_hits=bhits, bar_own=own_c, dyn_cands=dyn_cs, yielded=y_box)
             if got is None:
                 if reasons is not None:
                     s["r_wait"] = True
@@ -2642,7 +2691,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if can_bar and res_hs:
                     pick_barrier(x, t, s["sk"][i], res_hs, (best["lkey"], i), barriers)
                 tried.add((best["lkey"], i))
+                if y_box and y_box[0]:
+                    cpu_yielded.add((best["lkey"], i))
                 continue
+            if cpu_yielded:
+                tried -= cpu_yielded
+                cpu_yielded.clear()
             h_id, V, S, cs, t1 = got
             prev_hold.pop((best["lkey"], i), None)
             if reasons is not None:
@@ -3023,6 +3077,8 @@ class ForecastMixin:
         wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
         priv_refs = set()
         if priv_qs:
+            if dead_deps:
+                priv_refs.update(dead_deps)
             for q in list(shl.values()) + list(priv_qs):
                 for x in q.get("jobs") or ():
                     for dp, dn, _ in _DP.dep_keys(x, q.get("project")):
@@ -3030,10 +3086,11 @@ class ForecastMixin:
             dls = [ln for _, _, _, ln in (getattr(self, "dep_lanes", None) or ())] or [
                 x[3] for x in (getattr(self, "peer_todo", None) or ())]
             for ln in dls:
-                for ds in (ln.get("deps") or {}).values():
-                    for d in ds or ():
-                        if len(d) >= 2:
-                            priv_refs.add((d[0], d[1]))
+                for dk_f in ("deps", "deps_any"):
+                    for ds in (ln.get(dk_f) or {}).values():
+                        for d in ds or ():
+                            if len(d) >= 2:
+                                priv_refs.add((d[0], d[1]))
         own_map = []
         self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until)
         views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
