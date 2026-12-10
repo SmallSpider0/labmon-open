@@ -2956,3 +2956,72 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
                                                pol=pol, use={}, cuse={}, peer_runs=pr, peer_wait={"pa1"})
                 m = {e["name"]: (e["host"], round((e["t0"] - now) / 60)) for e in out}
                 self.assertEqual((st, m), ({}, {"b_bl": ("a", 60), "a_bl": ("b", 70)}), (frac, sa_k, m))
+
+    def test_p2b_review_4869270140_priv_plan_writeback_no_overlap_and_eta_hi(self):
+        # 首轮审查 4869270140（P1）：共享高优任务（focus=pb）抢先占单卡时，本机私有任务新 (t0, t1, gpus) 完整回写 plan.lanes / ends / eta_hi，零资源重叠
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w = hs.worker("h1")
+        Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(w.p.sched).write_text(json.dumps({"pool": "pool", "pool_hosts": ["h1"], "claim": [{"pool": "pool", "projects": None}]}), encoding="utf-8")
+        w.info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                  "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        w.ovr = [{"kind": "focus", "target": "pb"}]
+        qp = hs.queues({"qp": ["p1|true # vram=30 est_min=30"]}, project="pa")[0]
+        qd = hs.queues({"qd": ["d1|true # vram=30 est_min=15 after=pa/p1"]}, project="pc")[0]
+        qs = dict(hs.queues({"qs": ["s1|true # vram=30 est_min=30"]}, project="pb")[0], shared="pool")
+        for q, nm, dm, c in ((qp, "p1", 30.0, "true # vram=30 est_min=30"),
+                             (qd, "d1", 15.0, "true # vram=30 est_min=15 after=pa/p1"),
+                             (qs, "s1", 30.0, "true # vram=30 est_min=30")):
+            Path(q["state"]).mkdir(parents=True, exist_ok=True)
+            w.qlists[q["key"]] = ((1, 1, 1), [(nm, hs.m.hints(c))])
+            w.durs[q["key"]] = {nm: {"min": dm, "cut": dm * 1.2, "src": "清单估时", "cut_src": "估时"}}
+            w.qest[q["key"]] = {nm: {"vram": 30.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}}
+        w.dep_idx = {("pa", "p1"): "pending"}
+        mk_r = lambda q, nm, dm, ds=(): {"key": q["key"], "kind": "queue", "name": nm, "project": q["project"], "q": q, "since": now, "held": False,
+                                         "dep": None, "ngpu": 1, "vram": 30.0, "ram": 4.0, "cpus": 2, "excl": None, "tag": None, "deps": list(ds),
+                                         "deps_any": [], "est": w.qest[q["key"]][nm], "dur": dm, "cut": dm * 1.2}
+        reqs = [mk_r(qp, "p1", 30.0), mk_r(qd, "d1", 15.0, ["pa/p1"]), mk_r(qs, "s1", 30.0)]
+        w.forecast([qp, qd, qs], reqs, {}, now, w.policy())
+        jobs = {j["name"]: (round((j["t0"] - now) / 60), round((j["t1"] - now) / 60), j["gpus"]) for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual((jobs["s1"], jobs["p1"], jobs["d1"]), ((0, 30, []), (30, 60, [0]), (60, 75, [0])))
+        self.assertEqual(round((w.ends[("pa", "p1")] - now) / 60), 60)
+        # 叠加外部占卡回归：保守重推 _calc_eta_hi 同步回写私有车道 eta_hi（严格晚于基准）
+        w.info["gpus"][0].update(used=38000.0, free=10000.0)
+        w.other["vram"] = {"G0": 38000.0}
+        w.other["unacct"] = {"G0": {"mb": 38000.0, "deduct": 38000.0, "busy": True}}
+        w.plan_key = None
+        with mock.patch.object(w, "ext_reg_profile", return_value={"dwell": 1800, "v": {"0": 0}}):
+            w.forecast([qp, qd, qs], reqs, {}, now, w.policy())
+        ln_p = next(ln for ln in w.plan["lanes"] if ln["project"] == "pa")
+        self.assertEqual(round((ln_p["jobs"][0]["t0"] - now) / 60), 60)
+        self.assertGreater(ln_p.get("eta_hi", 0), ln_p["jobs"][-1]["t1"])
+
+    def test_p2b_review_4869270149_late_priv_arrival_ps_slowdown_on_shared(self):
+        # 首轮审查 4869270149（P2）：共享行全排完后仍有未来入卡的私有行，事件堆须继续推进至共享完工，精确结算 PS 降速（60m -> 66.0m）
+        now = T
+        p_row = dict(row("p60", 60, vram=10.0, deps=["px/gate30"]), util=60.0)
+        pv = self.m.forecast._pack_priv([{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": [p_row]}])
+        v0 = dict(view((0, 48)), nrun=0, priv=pv)
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [dict(row("s60", 60, vram=10.0), util=60.0)]}]
+        out, st = self.m.backlog_sched(now, sh, {"h0": v0}, ends={("px", "gate30"): now + 1800})
+        self.assertEqual((st, round((out[0]["t0"] - now) / 60, 1), round((out[0]["t1"] - now) / 60, 1)), ({}, 0.0, 66.0))
+
+    def test_p2b_review_4869270160_priv_fold_over_5000_no_truncation(self):
+        # 首轮审查 4869270160（P2）：超 5000 行同质私有任务惰性按块展开零截断；6000×1m + last(10m) 使共享下游准确在 6010m 开跑，且超大计数零 OOM
+        now = T
+        p_jobs = [row(f"p{i}", 1.0, vram=20.0) for i in range(6000)] + [row("last", 10.0, vram=20.0)]
+        pv = self.m.forecast._pack_priv([{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": p_jobs}], ref_names={("pa", "last")})
+        self.assertEqual([r[0] for r in pv[0]["j"]], [6000, 1])
+        v0 = dict(view((0, 48)), nrun=0, priv=pv)
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [row("down", 10.0, vram=20.0, deps=["pa/last"])]}]
+        out, st = self.m.backlog_sched(now, sh, {"h0": v0})
+        self.assertEqual((st, round((out[0]["t0"] - now) / 60, 1)), ({}, 6010.0))
+        # 防 OOM：超大折叠计数（10^8）按块惰性弹出并在 horizon=7 天自然停表，不分配巨型列表
+        pv_huge = [{"p": "pa", "s": now, "j": [[10**8, 1, 20.0, 2.0, 1.0, None, None, 60.0, 72.0, ""]]}]
+        o_h, st_h = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                                "jobs": [row("s1", 30.0, vram=20.0)]}], {"h0": dict(view((0, 48)), nrun=0, priv=pv_huge)})
+        self.assertEqual((len(o_h), st_h), (1, {}))
