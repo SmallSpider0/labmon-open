@@ -2069,6 +2069,46 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
                for ln in w.plan["lanes"] for j in ln["jobs"]}
         self.assertEqual(pm2, pm)
 
+    def test_vrel_releases_card_cap_and_smemo_preserves_par_cpu_ram(self):
+        # 熔断清盘（P2-4867122402）：中途/初始 vrel 同步释放 card_cap/_cc_init/smemo，但仍保持 par=1 槽位与 CPU/RAM 占用
+        now = 1_700_000_000.0
+        # 1) 单卡同车道 par=2/par_lvl=0：在跑行 +2m 触发 vram_release、+60m 结束；显存 30G+30G 下 cc=None 与 cc={"G0": 1} 均于 +2m 启动；
+        #    显存 20G+20G 下 cc={"G0": 1} 在 t=0 被 card_cap 挡住、+2m 离卡即解除启动（绝不等到 +60m）
+        r_mid = dict(self._run("r0", now - 600, now + 3600, gpu="G0", vram_mb=30000.0, ram=16.0, cpu=4.0),
+                     lane="q", reclaim=[[now + 120, "vram", 0.0]])
+        q_par2 = {"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2, "par_lvl": 0,
+                  "jobs": [self._job("j2", 20.0, vram=30.0, ram=8.0, cpus=2.0)]}
+        for cc in (None, {"G0": 1}):
+            o, _ = self.m.simulate(now, self._snap(now, [r_mid]), [q_par2], set(), card_cap=cc)
+            self.assertEqual(round((o[0]["t0"] - now) / 60, 1), 2.0)
+        r_fit = dict(r_mid, vram={"G0": 20000.0})
+        q_fit = dict(q_par2, jobs=[self._job("j2", 20.0, vram=20.0, ram=8.0, cpus=2.0)])
+        o_cc, _ = self.m.simulate(now, self._snap(now, [r_fit]), [q_fit], set(), card_cap={"G0": 1})
+        self.assertEqual(round((o_cc[0]["t0"] - now) / 60, 1), 2.0)
+        # 2) 初始即已 vrel=True：card_cap={"G0": 1} 不把它打成 _cc_init/card_n，par=2 下一行 +0m 立刻放行
+        r_done = dict(self._run("r0", now - 600, now + 3600, gpu="G0", vram_mb=0.0, ram=16.0, cpu=4.0), lane="q", vrel=now - 60)
+        o_init, _ = self.m.simulate(now, self._snap(now, [r_done]), [q_par2], set(), card_cap={"G0": 1})
+        self.assertEqual(round((o_init[0]["t0"] - now) / 60, 1), 0.0)
+        # 3) 保护性反例：vrel 离卡后仍必须继续占用 par=1 串行槽位、CPU（余 2 < 4）与 RAM（余 16 < 24），均等到 +60m
+        q_par1 = dict(q_par2, par=1)
+        o_p1, _ = self.m.simulate(now, self._snap(now, [r_done]), [q_par1], set(), card_cap={"G0": 1})
+        o_cpu, _ = self.m.simulate(now, self._snap(now, [r_done], cpu=6.0),
+                                   [{"key": "q2", "kind": "queue", "project": "pb", "allowed": None, "since": now,
+                                     "jobs": [self._job("jcpu", 20.0, vram=10.0, cpus=4.0)]}], set())
+        o_ram, _ = self.m.simulate(now, self._snap(now, [r_done], room=32.0),
+                                   [{"key": "q3", "kind": "queue", "project": "pb", "allowed": None, "since": now,
+                                     "jobs": [self._job("jram", 20.0, vram=10.0, ram=24.0)]}], set())
+        self.assertEqual((round((o_p1[0]["t0"] - now) / 60, 1), round((o_cpu[0]["t0"] - now) / 60, 1),
+                          round((o_ram[0]["t0"] - now) / 60, 1)), (60.0, 60.0, 60.0))
+        # 4) shadow() 屏障预约对照：r_big(26G) 于 +2m 离卡 -> big(30G) 预约 +2m 挡住 fill(20G, 10m) t=0 回填，big +2m 先跑、fill +22m
+        r_big = dict(self._run("rb", now - 600, now + 3600, gpu="G0", vram_mb=26000.0), lane="qb", reclaim=[[now + 120, "vram", 0.0]])
+        o_sh, _ = self.m.simulate(now, self._snap(now, [r_big]), [
+            {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "since": now - 3600, "jobs": [self._job("big", 20.0, vram=30.0)]},
+            {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "since": now, "jobs": [self._job("fill", 10.0, vram=20.0)]},
+        ], set())
+        m_sh = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_sh}
+        self.assertEqual((m_sh["big"], m_sh["fill"]), (2.0, 22.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -172,14 +172,14 @@ def card_cap_allowed(r, S, card_cap, *, cap_lanes=None):
         eff_cap = card_cap
     if not eff_cap:
         return r["allowed"], True
-    cap_new_gpus = {u for y in S["jobs"] if not y["hold"] and y.get("cap_new") for u in y["gpus"]}
-    lane_gpu_n = sum(1 for y in S["jobs"] if not y["hold"] and (y.get("lane") or y["key"]) == lane and y["gpus"])
+    cap_new_gpus = {u for y in S["jobs"] if not y["hold"] and not y.get("vrel") and y.get("cap_new") for u in y["gpus"]}
+    lane_gpu_n = sum(1 for y in S["jobs"] if not y["hold"] and not y.get("vrel") and (y.get("lane") or y["key"]) == lane and y["gpus"])
     is_par_add = (r.get("par") or 1) > 1 and lane_gpu_n > 0
     if not new_lane and not is_par_add and not cap_new_gpus:
         return r["allowed"], True
     card_n = {}
     for y in S["jobs"]:
-        if not y["hold"]:
+        if not y["hold"] and not y.get("vrel"):
             for u in y["gpus"]:
                 card_n[u] = card_n.get(u, 0) + 1
     if new_lane or is_par_add:
@@ -265,7 +265,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     if card_cap:
         cap_init_seen = set()
         for ci, y in enumerate(S["jobs"]):
-            if y["hold"]:
+            if y["hold"] or y.get("vrel"):
                 continue
             yl = y.get("lane") or y["key"]
             hit = False
@@ -448,7 +448,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             return None, None
         live_u = set()
         for y in S_probe["jobs"]:
-            if "_cc_init" in y:
+            if "_cc_init" in y and not y.get("vrel"):
                 for u in y["gpus"]:
                     if u in card_cap:
                         live_u.add(u)
@@ -589,7 +589,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     def release_done(cur_t):
         nonlocal freed
         freed = []
-        _, vrel_u = _S.apply_reclaims(S["jobs"], cur_t)
+        ch_r, vrel_u = _S.apply_reclaims(S["jobs"], cur_t)
+        if ch_r:
+            smemo.clear()
         dirty = set(vrel_u)
         while True:
             done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
@@ -2639,7 +2641,7 @@ class ForecastMixin:
         stale_cap_cards = (frozenset(
             u for u in self.ufull
             if uwin_stale_card_cap(self.uwin.get(u),
-                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
+                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and not j.get("vrel") and u in (j.get("gpus") or ())],
                                    now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
         key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
@@ -2667,7 +2669,7 @@ class ForecastMixin:
             if full_cards:
                 card_n = {}
                 for y in base["jobs"]:
-                    if not y["hold"]:
+                    if not y["hold"] and not y.get("vrel"):
                         for u in y["gpus"]:
                             card_n[u] = card_n.get(u, 0) + 1
                 card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
