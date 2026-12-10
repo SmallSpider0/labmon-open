@@ -36,7 +36,7 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
 | 代码、队列与长期产物 | 共享盘 `projects/<项目>/`（池配 `user_root_prefix` 时统一落 `<个人根>/projects/<项目>/`，不散放或直接挂在个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志自动外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
-| 共用环境、数据集、权重 | 共享盘公共 `envs/`、`datasets/`、`weights/`（只读共用；不跨人硬依赖他人个人目录） | `<data_root>/{envs,datasets,weights}`（只读共用） | Drive 共享层 `{datasets,weights,envs}`，加载前拷到热盘 `/content/work/` |
+| 共用环境、数据集、权重 | 共享盘公共 `envs/`、`datasets/`、`weights/`（已有只读共用，查重无副本可原子建独立子目录；不跨人硬依赖他人个人目录） | `<data_root>/{envs,datasets,weights}`（已有只读共用，查重无副本可原子建独立子目录） | Drive 共享层 `{datasets,weights,envs}`（已有只读，查重无副本可新增），加载前拷到热盘 `/content/work/` |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
 | 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
@@ -45,8 +45,8 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 - **共享盘防 IO 抖动原则（重要）**：最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=` 复用）**，不把高吞吐随机读直接压在共享盘上，避免拖慢整组共享盘引发 `nfs` / `io_suspect` 抖动。
 - **本机盘隔离与环境速装**：`labmon project init <主机> <项目>` 自动建好对应隔离目录（不写脏源码开发仓；WSL2 须放 Linux ext4 禁 `/mnt/c`）。环境优先复用 `envs/`，新建首选 `uv venv` + `uv pip install`，缓存指到 `$LABMON_CACHE`。
 - **共享盘共用、去重与目录隔离**：
-  - **禁止跨人硬依赖他人个人目录**：优先复用 `labmon project init` 列出的公共只读 `envs/`、`datasets/`、`weights/`，不要直接硬编码引用他人个人目录下的 conda 环境、脚本或权重（避免原主人整理清理时炸掉实验）；新建队列与产物统一落在 `<个人根>/projects/<项目>/`（`--root` 不挂个人根目录，避免代码/清单/结果混堆）。
-  - **下载公开权重/数据集前先查重**：拉取主流大模型权重或公开数据集前，先确认共享盘公共只读目录是否已有副本，避免多人重复下载挤占共享盘。
+  - **禁止跨人硬依赖他人个人目录**：优先复用 `labmon project init` 列出的公共 `envs/`、`datasets/`、`weights/`，不要直接硬编码引用他人个人目录下的 conda 环境、脚本或权重（避免原主人整理清理时炸掉实验）；新建队列与产物统一落在 `<个人根>/projects/<项目>/`（`--root` 不挂个人根目录，避免代码/清单/结果混堆）。
+  - **公共目录「已有只读、新增可原子建独立子目录」**：`envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**，禁止普通用户与实验会话原地修改、覆盖或删除他人或已有公共内容；下载主流大模型权重、公开数据集或建公共环境前先查重（`labmon project init` 或检查对应公共目录），确认公共区尚无副本时，允许在 `envs/`、`datasets/`、`weights/` 下**新建独立子目录**供全组复用——先写入同级临时名（如 `<名称>.tmp`），校验完整后再同盘原子改名（如 `mv foo.tmp foo`，取带来源/版本等标识的清晰规范名，绝不覆盖已有目录；不要重复下载到个人目录挤占共享盘；如遇共享盘 OS 层被锁只读再联系管理员）。
 - **压缩包与大体量共享盘中转用完即删**：任何传到共享盘的 `.tar`/`.zip` 包在解压并校验通过后立即删除原包（不限于大文件）；> 20 GiB 暂存投前用 `labmon disk` 核对余量，优先流式或逐格消费，确需暂存共享盘时在同一清单补一条收尾行（`after=<下游>`，`gpus=0`）用完即删，避免触发 `disk:` / `bigwrite:`。
 
 > **重要提醒（共享清单天然跨容器盘，本地依赖勿漏守卫）**：

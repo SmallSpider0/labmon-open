@@ -293,7 +293,7 @@ exclusive = true
         self.assertIn(f"{self.shared / 'admin'}/projects/adm_p/", out_a)
         self.assertIn("共享盘同池各机互通", out_a)
 
-        # 共享盘根（shared[0]）配齐公共只读目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
+        # 共享盘根（shared[0]）配齐公共资源目录 envs/weights 后，普通用户与管理员的 project_init 均优先展示公共根目录而非管理员个人 data_root
         (self.shared / "envs" / "pub-pt26").mkdir(parents=True)
         (self.shared / "weights" / "hf").mkdir(parents=True)
         with mock.patch.object(W, "ssh", side_effect=lambda h, r, stdin="", timeout=None: real_ssh({**h, "ssh": None}, r, stdin=stdin)):

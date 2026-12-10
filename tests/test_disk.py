@@ -14,6 +14,7 @@ from labmon import queuectl as QCTL
 from labmon import users as U
 from labmon import workerctl as W
 from labmon.state import save_json
+from tests.sizes import SmallTest
 
 
 GIB = 2 ** 30
@@ -308,6 +309,29 @@ class DiskPublicDirsTest(unittest.TestCase):
         pubs_none = DK.default_public_dirs(None, [{"id": "hx", "worker_home": "/r/wk_from_arg"}])
         self.assertIn("wk_from_arg", pubs_none)
         self.assertNotIn("loc_wk", pubs_none)
+
+
+class PublicDirsPolicyTest(SmallTest):
+    """共享盘与独立机公共目录规范（#955）：已有只读共用、新增可原子建独立子目录，与 skill 保持口径一致。"""
+
+    def test_readme_and_skill_public_dirs_append_policy(self):
+        repo = Path(__file__).resolve().parent.parent
+        files = {
+            "readme": repo / "labmon" / "data_root_readme.md",
+            "standalone_readme": repo / "labmon" / "data_root_standalone_readme.md",
+            "skill": repo / "skills" / "lab-experiments" / "SKILL.md",
+            "lists": repo / "skills" / "lab-experiments" / "lists.md",
+        }
+        for label, path in files.items():
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(file=label):
+                for d in DK.PUBLIC_RES_DIRS:
+                    self.assertIn(f"{d}/", text)
+                self.assertIn("已有子目录只读共用", text)
+                self.assertIn(".tmp", text)
+                self.assertIn("独立子目录", text)
+                self.assertIn("绝不覆盖已有目录", text)
+                self.assertNotIn("公共只读", text)
 
 
 if __name__ == "__main__":

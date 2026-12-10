@@ -5,9 +5,9 @@
 
 ```
 labmon/              worker 代码、状态、日志与队列登记（worker_home）
-envs/<名称>/         本机共用 Python 环境
-datasets/<名称>/     只读共享数据集（各项目只读引用；本机 Mac 可建软链接指向已有数据，不重复拷贝）
-weights/<名称>/      共用预训练权重与缓存（TORCH_HOME / HF_HOME）
+envs/<名称>/         本机共用 Python 环境（已有只读共用，新版本另建独立子目录）
+datasets/<名称>/     共享数据集（已有只读共用，查重无副本可建独立子目录；本机 Mac 可建软链接指向已有数据，不重复拷贝）
+weights/<名称>/      共用预训练权重与缓存（TORCH_HOME / HF_HOME；已有只读共用，新权重建独立子目录）
 projects/<项目>/     项目独立运行根（worker add 的合法边界）
 ├── code/            隔离运行代码副本（与日常开发仓物理隔离）
 ├── queues/          清单与 .env（QUEUE_STATE / QUEUE_LOGS 落在此处）
@@ -16,5 +16,6 @@ projects/<项目>/     项目独立运行根（worker add 的合法边界）
 archive/<日期>/      归档记录
 ```
 
-- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}`（多人共用的公共固定独立主机对普通用户自动建在 `users/<账号>/projects/<项目>/` 下，管理员不受限）并列出现有只读共用的环境、数据集与权重。
+- 公共资源目录（`envs/`、`datasets/`、`weights/`）遵循**已有只读、新增可原子建独立子目录**：已有子目录只读共用、禁止原地修改/覆盖或删除；查重确认尚无副本时，允许先写入同级临时名（如 `<名称>.tmp`），校验完整后再同盘原子 `mv` 为带来源/版本等标识的规范名（绝不覆盖已有目录；如遇 OS 层被锁只读再联系管理员）。
+- 新项目：`labmon project init <主机> <项目>` 建立 `projects/<项目>/{code,queues,runs}`（多人共用的公共固定独立主机对普通用户自动建在 `users/<账号>/projects/<项目>/` 下，管理员不受限）并列出现有共用的环境、数据集与权重。
 - labmon 绝不自动删除 `projects/` 下的运行产物与日志；请定期经 `labmon disk` 查看余量并人工清理旧目录。
