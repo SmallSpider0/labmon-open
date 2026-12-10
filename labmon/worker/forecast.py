@@ -506,36 +506,35 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
-            bar_u = r.get("_bar_until")
-            if cs is not None and S.get("cut") and not rx["hold"]:
-                cut_u = S["cut"]
-                _, c_new = _dur_cut_on(rx, S, cs, cache=ps_cache)
-                cur_c = rx.get("cut")
-                if (c_new is None and cur_c is not None and not cut_u[1]) or (c_new is not None and (cur_c is None or c_new > cur_c + 1e-9) and not _S.fits_before(t, c_new, cut_u[0], 1)):
-                    S["gholds"].pop(rx["key"], None)
-                    cs, why, res = _S.place(dict(rx, cut=c_new), S, t)
-                elif _ps_would_exceed(rx, cs, S["jobs"], t, cut_u[0], cache=ps_cache):
-                    S["gholds"].pop(rx["key"], None)
-                    rem_al = _exclude_cards(rx, S, cs)
-                    cs, why, res = (_S.place(dict(rx, allowed=rem_al), S, t) if len(rem_al) >= rx["ngpu"] else (None, _S.why_of(S, "cut"), False))
-                    if cs is not None and _ps_would_exceed(rx, cs, S["jobs"], t, cut_u[0], cache=ps_cache):
-                        cs, why, res = None, _S.why_of(S, "cut"), False
-            if cs is not None and bar_u is not None and not rx["hold"]:
-                rx_b, cut_u = rx, S.get("cut")
+            cut_u, bar_u = S.get("cut"), r.get("_bar_until")
+            if cs is not None and (cut_u or bar_u is not None) and not rx["hold"]:
+                rx_t, hit_bar = rx, False
                 while cs is not None:
-                    d_b, c_b = _dur_cut_on(rx_b, S, cs, cache=ps_cache)
-                    cut_ok = not cut_u or (not (c_b is None and not cut_u[1]) and (c_b is None or _S.fits_before(t, c_b, cut_u[0], 1))
-                                           and not _ps_would_exceed(rx_b, cs, S["jobs"], t, cut_u[0], cache=ps_cache))
-                    if cut_ok and _S.fits_before(t, d_b, bar_u) and not _ps_would_exceed(rx_b, cs, S["jobs"], t, bar_u, cache=ps_cache):
+                    d_t, c_t = _dur_cut_on(rx_t, S, cs, cache=ps_cache)
+                    bad_cut = bool(cut_u and (
+                        (c_t is None and not cut_u[1])
+                        or (c_t is not None and not _S.fits_before(t, c_t, cut_u[0], 1))
+                        or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], cache=ps_cache)
+                    ))
+                    bad_bar = bool(not bad_cut and bar_u is not None and (
+                        not _S.fits_before(t, d_t, bar_u)
+                        or _ps_would_exceed(rx_t, cs, S["jobs"], t, bar_u, cache=ps_cache)
+                    ))
+                    if not bad_cut and not bad_bar:
                         break
+                    hit_bar = hit_bar or bad_bar
                     S["gholds"].pop(rx["key"], None)
-                    rem_al = _exclude_cards(rx_b, S, cs)
-                    if len(rem_al) < rx_b["ngpu"]:
-                        cs, why, res = None, "让位：同卡拼入会拖过预约屏障", False
-                        S["code"] = "bar_ps"
+                    rem_al = _exclude_cards(rx_t, S, cs) if cs else []
+                    if not cs or len(rem_al) < rx_t["ngpu"]:
+                        if hit_bar:
+                            cs, why, res = None, "让位：同卡拼入会拖过预约屏障", False
+                            S["code"] = "bar_ps"
+                        else:
+                            cs, why, res = None, _S.why_of(S, "cut"), False
+                            S["code"] = "cut"
                         break
-                    rx_b = dict(rx_b, allowed=rem_al)
-                    cs, why, res = _S.place(rx_b, S, t)
+                    rx_t = dict(rx_t, allowed=rem_al)
+                    cs, why, res = _S.place(rx_t, S, t)
         finally:
             S["gpu_cpu_dyn"] = 0.0
         r["code"] = S["code"]                     # admit 按它认成组留下的（同 Worker.place）
@@ -949,7 +948,7 @@ def _ps_would_exceed(x, cs, jobs, t, lim_t, model=None, cache=None):
 def _dur_cut_on(r, S, cs, model=None, cache=None):
     """一行开跑时按选中那几张卡上活跃 labmon 任务数 k（含自己，排除已 vrel 离卡）与 PS 饱和度取 (dur, cut)（#67/#920）；
     复用 _resolve_model_dur，与 spec_for 保持完全一致的跨卡型回退与余量契约。"""
-    d, c = r["dur"], r.get("cut")
+    d, c = r["dur"], _S.cut_min(r)
     if not cs or r["hold"]:
         return d, c
     k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and not y.get("vrel") and c0["uuid"] in y["gpus"]) for c0 in cs) / len(cs)
@@ -1196,15 +1195,11 @@ class _RoomHost:
             cut_u = S.get("cut")
             if cut_u:
                 bad_self = (c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1))
-                if bad_self:
-                    xh = dict(xh, cut=c_new)
-                    if e is not None and (t1 is None or t1 > e):
-                        e = t1
-                    continue
-                if _ps_would_exceed(xh, cs, S["jobs"], t, cut_u[0], model=self.model, cache=cache):
-                    rem_al = _exclude_cards(xh, S, cs)
-                    if len(rem_al) >= xh["ngpu"]:
+                if bad_self or _ps_would_exceed(xh, cs, S["jobs"], t, cut_u[0], model=self.model, cache=cache):
+                    rem_al = _exclude_cards(xh, S, cs) if cs else []
+                    if cs and len(rem_al) >= xh["ngpu"]:
                         xh = dict(xh, allowed=rem_al)
+                        e = None if xh["dur"] is None else t + xh["dur"] * 60
                         continue
                     self.why, self.code, self.res = _S.why_of(S, "cut"), "cut", False
                     return None
@@ -1249,12 +1244,13 @@ class _RoomHost:
                             return (1, len(unk))
                         d_u, c_u = _dur_cut_on(xh_u, S0, cs_u, model=self.model, cache=cache)
                         t1_u = None if d_u is None else ev_t + d_u * 60
-                        if (c_u is None and not cut_u[1]) or (c_u is not None and not _S.fits_before(ev_t, c_u, cut_u[0], 1)):
-                            xh_u = dict(xh_u, cut=c_u)
-                            if e is not None and (t1_u is None or t1_u > e):
-                                e = t1_u
-                            continue
-                        if _ps_would_exceed(xh_u, cs_u, S0["jobs"], ev_t, cut_u[0], model=self.model, cache=cache):
+                        bad_u = (c_u is None and not cut_u[1]) or (c_u is not None and not _S.fits_before(ev_t, c_u, cut_u[0], 1))
+                        if bad_u or _ps_would_exceed(xh_u, cs_u, S0["jobs"], ev_t, cut_u[0], model=self.model, cache=cache):
+                            rem_u = _exclude_cards(xh_u, S0, cs_u) if cs_u else []
+                            if cs_u and len(rem_u) >= xh_u["ngpu"]:
+                                xh_u = dict(xh_u, allowed=rem_u)
+                                e = None if xh_u["dur"] is None else ev_t + xh_u["dur"] * 60
+                                continue
                             break
                         if e is None or (t1_u is not None and t1_u <= e):
                             return (1, len(unk))
@@ -1805,6 +1801,24 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         init_done[0] = True
         return cands
 
+    def _bl_keep_going(cur_t):
+        if any(any(i not in s["dead_i"] for i in s["left"]) for s in st):
+            return True
+        for V in H.values():
+            if _ps_has_scaled(V.jobs):
+                return True
+            ps_j = [y for y in V.jobs if y.get("_ps") and not y.get("vrel") and y.get("gpus")]
+            if not ps_j:
+                continue
+            for o in V.own:
+                t0_o = o.get("t0")
+                if t0_o is None or t0_o <= cur_t or o.get("hold") or not o.get("gpus"):
+                    continue
+                ogs = set(o["gpus"])
+                if any((ogs & set(y["gpus"])) and (_rel_t1(y) is None or t0_o < _rel_t1(y)) for y in ps_j):
+                    return True
+        return False
+
     def tick(t, push):
         if first_tick[0]:
             first_tick[0] = False
@@ -1879,7 +1893,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         if not cands:
             if cuse0 is not None:
                 prev_contended[0] = is_contended_at(t, ())
-            return any(any(i not in s["dead_i"] for i in s["left"]) for s in st) or any(_ps_has_scaled(V.jobs) for V in H.values())
+            return _bl_keep_going(t)
 
         d_fac = 0.5 ** ((t - now) / pol["hl"])
         u = {p: v * d_fac for p, v in use0.items()}
@@ -2058,7 +2072,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     bumped.add(c["lkey"])
         if cuse0 is not None:
             prev_contended[0] = is_contended_at(t, cands)
-        return any(any(i not in s["dead_i"] for i in s["left"]) for s in st) or any(_ps_has_scaled(V.jobs) for V in H.values())
+        return _bl_keep_going(t)
 
     _P.event_clock(now, tick, ev, now + horizon)
     stuck = {}

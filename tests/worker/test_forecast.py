@@ -1934,6 +1934,24 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         ], {"t": w.shv}, ends={("pa", "r_s3"): w.ends[("pa", "r_s3")]})
         self.assertAlmostEqual((o_bl2[0]["t0"] - t0) / 60, 51.67, places=1)
 
+    def test_recut_on_fallback_card_after_ps_peer_exclusion(self):
+        # Round 3 P2（4861678695）：G0 因拖慢既有任务触发换卡到 G1，G1 已有 2 任务且 durk(3)=100 > cut=70 -> 必须重新校验自身动态 cut 拒放报 host_cut
+        now = 1_700_000_000.0
+        dk_a = lambda k: {"min": 50.0 if k <= 1.5 else 100.0}
+        dk_j = lambda k: {"min": 20.0 if k <= 2.5 else 100.0, "cut": 24.0 if k <= 2.5 else 100.0}
+        init_j = [
+            self._run("run_a", now, now + 3000, gpu="G0", vram_mb=10000.0, durk=dk_a, _dur1=50.0),
+            self._run("b1", now, now + 4800, gpu="G1", vram_mb=10000.0),
+            self._run("b2", now, now + 4800, gpu="G1", vram_mb=10000.0),
+        ]
+        rs = {}
+        out, _ = self.m.simulate(now, self._snap(now, init_j, ncards=2),
+                                 [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now,
+                                   "jobs": [self._job("j_co", 20.0, vram=10.0, durk=dk_j, cut=24.0)]}],
+                                 set(), cut=(now + 4200, True), reasons=rs)
+        self.assertEqual(out, [])
+        self.assertTrue(any(r["k"] == "host_cut" for r in rs.get("q") or ()))
+
 
 if __name__ == "__main__":
     unittest.main()

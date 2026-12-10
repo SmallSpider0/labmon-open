@@ -174,11 +174,11 @@ class BacklogSchedTest(UnitBase):
         self.assertEqual(got, {"short": (0, 30)})
         got, _ = self.sched([{"key": "q", "jobs": [row("long", 90, vram=30.0)]}], {"a": v})
         self.assertEqual(got, {"long": (120, 210)})
-        dk = lambda k: {"min": 50 * k}       # 本机一行 40 分钟后在同卡开跑（10G）：估计 50 分钟的与它重叠，同卡两条时 100 分钟，按变长后的结束再看一次
+        dk = lambda k: {"min": 50 * k}       # 本机一行 40 分钟后在同卡开跑（10G）：前 40 分钟独跑完 80%，余 10 分钟同卡 2x 耗时 20 分钟，PS 于 60 分钟完工
         v = view((0, 40))
         v["jobs"].append([T + 2400, T + 7200, "n", [0], [10240], 0.0, 0.0, 1, None, None, 0, 0])
         got, _ = self.sched([{"key": "q", "jobs": [row("k", 50, vram=10.0, durk=dk)]}], {"a": v})
-        self.assertEqual(got, {"k": (0, 100)})
+        self.assertEqual(got, {"k": (0, 60)})
 
     def test_gang_rows_not_scheduled(self):
         # Codex 审查 P2：成组的行（交给算力池的清单本来不收 gang=）不当普通行排出时刻，占着窗口、写原因、记 on_dep
@@ -2513,3 +2513,9 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         o_lt, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
                                               "jobs": [row("fast", 60, vram=10.0, durk=dk_lt1)]}], {"h0": v_lt})
         self.assertEqual((round((o_lt[0]["t0"] - now) / 60, 1), round((o_lt[0]["t1"] - now) / 60, 1)), (0.0, 50.0))
+        # 3) Round 3 P2（4861678702）：无后续任务且初始 factor=1 时，同卡 +30m 未来本机计划行仍须推进事件时钟，精确结算 66.0m（绝非 72.0m）
+        v_fut = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 0,
+                 "jobs": [[now + 1800, now + 5400, "plan30", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]], "job_util": {"0": 60}}
+        o_fut, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                               "jobs": [dict(row("solo60", 60, vram=10.0), util=60.0)]}], {"h0": v_fut})
+        self.assertEqual((round((o_fut[0]["t0"] - now) / 60, 1), round((o_fut[0]["t1"] - now) / 60, 1)), (0.0, 66.0))
