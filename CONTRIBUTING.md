@@ -6,7 +6,7 @@
 
 ## 1. 合作边界与权限约定
 
-- **提交路径**：默认以 **Fork 仓库 → 提 PR 到 `SmallSpider0/labmon-open` 的 `main`** 为主路径；已获得仓库写权限的受邀协作者也可直接在本仓库建特性分支提 PR。`main` 分支已启用基础分支保护（禁止直推/强推/删除 `main`，要求 PR + 1 个 Approve + CI 3 项 `tests (3.11)`、`tests (3.12)`、`worker-py38` 全绿，推送新提交会自动作废旧 Approve）。
+- **提交路径**：默认以 **Fork 仓库 → 提 PR 到 `SmallSpider0/labmon-open` 的 `main`** 为主路径；已获得仓库写权限的受邀协作者也可直接在本仓库建特性分支提 PR。`main` 分支已启用基础分支保护（禁止直推/强推/删除 `main`，要求 PR + 1 个 Approve + 分支保护当前必填项 `tests (3.11)`、`tests (3.12)`、`worker-py38` 全绿，推送新提交会自动作废旧 Approve；CI 完整矩阵覆盖 `tests (3.11)`、`tests (3.12)`、`tests (3.13)`、`worker-py38`）。
 - **职责分工**：合作开发者负责把 PR 做到 **CI 全绿 + Codex 审查意见全部清盘**；**Approve、squash 合并与部署到看板服务统一由维护者处理**。
 - **明确不做的事**：不直推 `main`、不自行执行 `gh pr merge`、不运行 `tools/issue_watch.py` 或 `tools/deploy.py`、不连接或操作任何真实实验室服务器与生产看板。
 - **触发 CI 与 Codex 审查**：
@@ -23,7 +23,7 @@
 
 ### 环境要求
 
-- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；CI 在 Python 3.11 / 3.12 上运行）
+- **Python ≥ 3.11**（本机看板与测试用到内置 `tomllib`，无第三方运行时依赖；CI 在 Python `3.11` / `3.12` / `3.13` 上按尺寸并行运行 `tests-fast` + `tests-large` 并经 `tests` 汇总门控）
 - **Node.js**（`tests.test_pages` 在 node DOM 桩中渲染页面，CI 使用 Node 22；未安装 node 时页面测试组会跳过）
 - **`flake8`**（用于检查 F 类静态错误）
 - **Python 3.8 语法兼容**：若改动了服务器端脚本或共享底层模块（`labmon/labmon_worker.py`、`labmon/labmon_ephemeral.py`、`labmon/labmon_agent.py`、`labmon/worker/*.py`、`labmon/probe.py`、`labmon/state.py`），须保持 Python 3.8 标准库兼容（避开 `match`、导入时求值的 `list[str]` 注解、`str.removeprefix` 等 3.9+ 特性）
@@ -38,14 +38,16 @@ python3 -m pip install flake8
 # 2. 静态检查（只查 F 类）
 python3 -m flake8 --select=F --max-line-length=200 labmon tools
 
-# 3. 全量离线单测（隔离状态目录与空主机清单）
-LABMON_STATE=$(mktemp -d)
-LABMON_HOSTS="$LABMON_STATE/hosts.toml"
-: > "$LABMON_HOSTS"
-LABMON_STATE="$LABMON_STATE" LABMON_HOSTS="$LABMON_HOSTS" \
-  LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off \
-  python3 -m unittest discover -s tests -v
+# 3. 离线测试（tests/run.py 自动隔离 LABMON_STATE / 空 LABMON_HOSTS / 禁通知与钥匙串）
+python3 tests/run.py --size small,medium        # 日常快跑
+python3 tests/run.py --size all --slowest 20    # 全量离线回归
+python3 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度不变量模拟
 ```
+
+### Windows 宿主机本地校验边界
+
+- **原生优先、无需借道 WSL `/mnt/<盘符>`**：在 Windows 上开发时，不必通过 WSL 访问 `/mnt/c`（9P 跨盘 I/O 开销高、易慢且偶发文件锁异常）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `python tests/run.py tests/test_pages.py` 与 `python tests/pages/preview.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。
+- **确需在 WSL2 本地复现 Linux 用例时**：请将仓库克隆/工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`）中运行，避免在 `/mnt/<盘符>` 跨盘路径下跑全量测试。
 
 改动对应区域时补充以下校验：
 
@@ -64,13 +66,14 @@ LABMON_STATE="$LABMON_STATE" LABMON_HOSTS="$LABMON_HOSTS" \
 
 ---
 
-## 3. 提 PR 前必守 5 条红线
+## 3. 提 PR 前必守 6 条红线
 
 1. **职责边界（不平台化实验代码与环境）**：labmon 负责约定范围内的算力调度、监控、告警与权限；代码同步、环境管理、源码快照/哈希、服务器代码版本管理、强制版本目录、池内实验依赖编排等仍由实验会话按 [`skills/lab-experiments/SKILL.md`](skills/lab-experiments/SKILL.md) 沿 SSH 与共享盘完成，不将其做成平台服务。其余运行期安全红线（平台操作、SSH 长连接、不冗余扫盘、组内服务器只读与权限等）见 [`AGENTS.md`「只守真会出事的规则」](AGENTS.md#只守真会出事的规则)。
 2. **公开仓库脱敏（仅用合成数据）**：本仓库公开可读。Issue、PR、评论、源码、测试夹具与截图严禁出现真实主机名/编号、资源池名、项目名、人名、账号、内网地址、令牌、证书私钥、生产日志或私有报告编号；页面截图仅允许使用 `tests/pages/preview.py` 的合成离线预览。
 3. **一个概念一处实现与能力声明**：动手前先搜唯一实现表 [`docs/concepts.md`](docs/concepts.md)，已有概念直接复用或扩展，取代旧做法时同提交删旧；新增或改写概念判定函数后全仓 `/usr/bin/grep` 清掉残余手写判断；跨模块消费上游结构（如 `_host_entry()`、`collect()`）须补真实上游构造器集成断言；涉及主机能力或新主机功能须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持时的自然中文原因，并通过 `tests/test_caps_ratchet.py`。
-4. **行为变更同步文档四件套**：改动用户可见行为、页面交互或权限时，同 PR 更新受影响文档并删除旧说法，必核四件套：`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`（改动工作流规则时同步 `docs/workflow.html`）。
-5. **全中文文案与提交**：Issue/PR 说明、文档、代码注释、页面文字与 commit message 一律使用中文（代码标识符、命令与路径保留原文）；页面提到某人用“这人”或名字，不用“他/她”。
+4. **测试防膨胀棘轮与巨型函数随改随拆**（#897）：新测试文件必须继承 `tests/sizes.py` 的 `SmallTest` / `MediumTest` / `LargeTest`，新 `def test_*` 方法硬上限 **≤ 60 行**，优先表驱动 `subTest` 并复用 `tests/scenario.py`（`World`）、`tests/golden.py`、`tests/sim/` 与三个标准测试缝（`labmon/util.now()` / `fixtures.Clock`、`state.write_atomic` / `fixtures.touch_changed`、`LABMON_FAKE_DISK_FREE_GB`），且通过 `tests/test_suite_ratchet.py`（7 项指标只降不升）；触碰 **>150 行**旧函数须先提纯拆分提交（行为零变动）再改功能（完整写法见 [`docs/dev-workflow.md`「审查清单」第 5 条](docs/dev-workflow.md#审查清单18-条)）。
+5. **行为变更同步文档四件套**：改动用户可见行为、页面交互或权限时，同 PR 更新受影响文档并删除旧说法，必核四件套：`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`（改动工作流规则时同步 `docs/workflow.html`）。
+6. **全中文文案与提交**：Issue/PR 说明、文档、代码注释、页面文字与 commit message 一律使用中文（代码标识符、命令与路径保留原文）；页面提到某人用“这人”或名字，不用“他/她”。
 
 ---
 

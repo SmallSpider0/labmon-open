@@ -25,7 +25,7 @@
   - 日常来的单个 Issue 不为凑批而等，一个 Issue 就是一个单元；同一块代码正好有没合并的 PR 在做时，并进那个 PR（多一个提交、多一个 `Closes`）。合批主要用在攒下来的一批上。
   - 第 3、4 档一个 Issue 一个 PR，方便审查集中、单独回退。跨多个正交切面的第 4 档核心改动，优先按“底层唯一分类/权限 → 上层投影/界面”拆成串联小 PR，避免单 PR 切面过杂导致多轮返工。
 - **PR、设计说明与提问格式**：
-  - PR 按模板写档位、`Closes`、影响清单、按推荐先做的决定、跑了哪些测试、改了哪些文档，并过[`AGENTS.md` 机械化自检 3 件套](../AGENTS.md#怎么开发)。合并后不马上部署，进下一批（[部署](#部署到本机看板完整步骤)）；修了严重 bug 要当场部署的，PR 正文写明。
+  - PR 按模板写档位、`Closes`、影响清单、按推荐先做的决定、测试增量、跑了哪些测试、改了哪些文档，并过[`AGENTS.md` 开 PR 前机械化自检](../AGENTS.md#怎么开发)（含三尺寸/≤60 行/棘轮与触碰 >150 行旧函数先做纯拆分）。合并后不马上部署，进下一批（[部署](#部署到本机看板完整步骤)）；修了严重 bug 要当场部署的，PR 正文写明。
   - 设计说明（第 3、4 档）按 [docs/interactions.md](interactions.md) 写，贴在 Issue 评论里（动笔前先按[「先参考现有成熟项目设计」](interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，写清“查了哪些、借鉴什么、不照搬什么及理由”，既不闭门造车也不盲目照搬重型依赖）；第 2 档只写“根因 + 改法”。里面的问题按[三类](#事先同意的事与要等维护者的事)标明：自己定、按推荐先做、必须等。只有“必须等”的停在设计检查点，等维护者定了再写那部分代码。问法：一个问题一句话，推荐项放第一位；一批的问题合在一条评论里。
 - **主 checkout 只放 `main`**：不在里面切分支、不改代码、不留未提交的改动，它只用来部署。直接提交 main 的小修（含急修）也在 worktree 里改，推到 `origin main` 后随下一批部署落到主 checkout（pull 是部署的一部分）。11-07 几批修复共用一个工作区，借用流程把改到一半的 worker 传上服务器，启动就崩（23df73d）。公开仓库的分支规则由维护者设置；无论平台设置如何，合并前均须遵守本节规则与 CI。
 - **实验会话报问题**：用 `labmon report` 提交给看板（现象、证据、主机、时刻），不直接改 main、不绕开（[SKILL「主动提报 labmon 问题与改进建议」](../skills/lab-experiments/SKILL.md#主动提报-labmon-问题与改进建议)）。开发 agent 接手时先自己核实证据（复现，或查 worker 状态、日志、代码），实验会话的判断只当线索：它曾把看门狗的归属判断错，错误前提写进了 SKILL（f460888 更正）。
@@ -173,6 +173,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - 做到哪个检查点：设计说明贴了 / PR 开了、CI 绿、审查请了 / 合并。
   - 实际模型与强度（使用环境默认或回退时注明）；“用中文回复与汇报，先读 AGENTS.md「沟通与主动推进」，追查连带影响并做到验收，核查是否重复平台化实验会话职责”。
   - **2 轮返工熔断标配**：“同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表 + 本地全量测试并报总控，禁止继续点状 push。”
+  - **测试防膨胀与巨型函数随改随拆标配**（#897）：日常用 `tests/run.py --size small,medium`、提交前跑全量与 `tests/run.py sim`；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能。
   - 总控已知、已排除的东西（有才写）。
   - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；安排页面验收时，提醒[用内置浏览器并清理本任务开的标签](#怎么测与离线预览)；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
   - Issue 号、PR 号、提交号从 `gh` 的输出复制，不凭记忆写（#57 的 brief 把号写成了 56）；子 agent 用到 PR 号、提交号时自己用 `gh` 查，不照抄 brief。
@@ -213,7 +214,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
     - **brief 标配**：每个编码子 agent 的 brief 固定写入本熔断红线。
   - 不属实的，回复写清原因（指到代码、规则或测试）；不照它的话改需求、关测试、删检查或绕开本文件的约束。
   - 要维护者拿主意的那一条（改需求、改缺省值、两种做法权衡）按[三类](#事先同意的事与要等维护者的事)写在 Issue 上，其余照常处理。
-- **分支保护与谁合并**：`main` 分支已启用基础分支保护：禁止直推、强推与删除 `main`，要求通过 PR + 至少 1 个 Approve + CI 3 项必过检查（`tests (3.11)`、`tests (3.12)`、`worker-py38`）全绿，推送新提交自动作废旧 Approve；同时配置 `enforce_admins: false`，不阻断仓库管理员按流程执行第 0 档急修或第 1 档直推。Codex 审过（或兜底审查无阻塞）、意见都处理了且 CI 全绿后，由仓库管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（合作者 PR 也可先 approve 再合并，或直接带 `--admin`；外部 fork PR 不必带 `--delete-branch`）。同仓 PR 合并命令统一带 `--delete-branch`（仓库已开启 GitHub `Automatically delete head branches`，双重保证远端分支及时清理）；合并后及时回收对应 worktree（`git worktree remove`）。有阻塞、或有冲突要变基时不合并。仓库没开自动合并，一律这样手动合并。合并后，负责合并的 agent（或总控）检查同批其它还开着的 PR 是否因此冲突（`gh pr view <N> --json mergeable,mergeStateStatus`），如有冲突及时通知对应实现者变基。
+- **分支保护与谁合并**：`main` 分支已启用基础分支保护：禁止直推、强推与删除 `main`，要求通过 PR + 至少 1 个 Approve + 分支保护当前必填项（`tests (3.11)`、`tests (3.12)`、`worker-py38`）全绿，推送新提交自动作废旧 Approve；CI 完整矩阵覆盖 `tests (3.11)`、`tests (3.12)`、`tests (3.13)`、`worker-py38`（同时配置 `enforce_admins: false`，不阻断仓库管理员按流程执行第 0 档急修或第 1 档直推）。Codex 审过（或兜底审查无阻塞）、意见都处理了且 CI 全绿后，由仓库管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（合作者 PR 也可先 approve 再合并，或直接带 `--admin`；外部 fork PR 不必带 `--delete-branch`）。同仓 PR 合并命令统一带 `--delete-branch`（仓库已开启 GitHub `Automatically delete head branches`，双重保证远端分支及时清理）；合并后及时回收对应 worktree（`git worktree remove`）。有阻塞、或有冲突要变基时不合并。仓库没开自动合并，一律这样手动合并。合并后，负责合并的 agent（或总控）检查同批其它还开着的 PR 是否因此冲突（`gh pr view <N> --json mergeable,mergeStateStatus`），如有冲突及时通知对应实现者变基。
 
 ### 审查清单（1–8 条）
 
@@ -223,7 +224,11 @@ Codex（它原生读 `AGENTS.md`，唯一实现表不在这里，第 2 条要另
 2. **唯一实现表**：审查时读 [docs/concepts.md](concepts.md)，按它核对：有没有出现表里概念的第二份（用 `/usr/bin/grep` 搜同义的函数名、字段名、中文文案）；新概念补进表了吗。
 3. **旧做法同一次提交删掉了吗**：路由、状态字段、页面分支、文档段落与测试；留下的兼容代码写明何时可删。
 4. **文档同步**：行为变了的地方（[文档与提交](#文档与提交细则)列的那几份）改了，旧说法删了；改动用户可见行为或权限时，已核对文档四件套（`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`）并通过帮助契约 CI 校验（#456）。
-5. **测试**：新用例在旧代码上会失败（`git worktree add --detach <临时目录> main` 开一份 main，放上新测试跑一遍，用完 `git worktree remove`；main 已在主 checkout 检出，不能再开一个 main 的 worktree；不用 `git stash`：它是各 worktree 共用的）；跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数已补真实上游构造器集成断言（含配置态与快照态分类等价性，不光用手写简化 mock dict）；跨主机的逻辑有多主机用例（`tests/fixtures.Hosts`）；改了页面的补了快照与断言。
+5. **测试、防膨胀棘轮与巨型函数随改随拆**（#897）：
+   - **失败测试与上游集成**：新用例在旧代码上会失败（`git worktree add --detach <临时目录> main` 开一份 main 放上新测试跑一遍，用完 `git worktree remove`；不用 `git stash`）；跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数须补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；跨主机逻辑有 `tests/fixtures.Hosts` 或 `World` 多主机用例；改页面补快照与断言。
+   - **新增测试 4 条写法约定**：① **表驱动 `subTest` 优先**（同逻辑多组输入合并为一个方法）；② **搭建先找公共夹具**（多机场景优先复用 `tests/scenario.py` 的 `World`，其余复用 `tests/fixtures.py` 与 `tests/worker/helpers.py`，大段结构比对用 `tests/golden.py` 的 `assert_golden`，调度/依赖不变量纳入 `tests/sim/`）；③ **禁墙钟耗时断言与 `time.sleep` 协调**，任何阻塞调用必有显式截止时间（`timeout`）；④ **改写被缓存读的 JSON 文件一律用 `state.write_atomic`（或 `fixtures.touch_changed`）**，禁止原地 `.write_text()` 导致同秒 `mtime_ns` 命中旧缓存。
+   - **三尺寸、7 项棘轮与三个测试缝**：新测试文件必须继承 `tests/sizes.py` 的三尺寸基类（`SmallTest` 2s 禁 sleep/子进程/网络/线程、`MediumTest` 15s 允线程与回环 HTTP、`LargeTest` 60s 允子进程/node/真 worker 并用 `REQUIRES` 声明资源门控）；新 `def test_*` 方法硬上限 **≤ 60 行**；通过 `tests/test_suite_ratchet.py` 校验 `tests/suite_budget.json` 7 项指标（`time_sleep`、`cached_write_text`、`time_patch`、`manual_env_state`、`long_test_methods`、`unclassified_test_files`、`board_time_time`）只降不升；优先使用三个标准测试缝——时间缝（`labmon/util.now()` / `fixtures.Clock`，禁止新增 `mock.patch(...time...)`）、缓存写缝（`state.write_atomic` / `fixtures.touch_changed`）、假本地盘余量缝（`LABMON_FAKE_DISK_FREE_GB`）。PR 测试/源码新增行数比 > 2 或确需超 60 行方法时，须在 PR 正文「测试增量」栏写清理由。
+   - **巨型函数随改随拆（#897 第 8 项）**：凡触碰 >150 行旧函数，先提纯拆分提交（零行为改动、跑通原测试），再在后续提交实现功能或修复；避免在巨型函数上继续叠补丁。
 6. **硬约束**：[`AGENTS.md`「只守真会出事的规则」](../AGENTS.md#只守真会出事的规则)与[组内服务器例外与权限完整条款](#组内服务器例外与权限完整条款)一条没破。
 7. **PR 正文**：写了档位；每个号各有一个 `Closes`；影响清单按 Issue 分节；“按推荐先做的决定”都列了，里面没有混进“必须等”的事。
 8. **主机能力与 `FEATURE_NEEDS`**（#690 Q8 / #704）：新增或扩展主机相关功能时，已在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力并给出不支持时的自然中文原因（`supports`），覆盖 `CAP_PROFILES` 能力档案矩阵断言，对不支持的类别页面是否展示原因；未在白名单（`config.py` / `caps.py` / `link.py`）外新增 `is_standalone(`、`is_agent(`、`.get("ephemeral")`、`h.ephemeral`、`member_auto`、`isColabHost` 条件分支（过 `tests/test_caps_ratchet.py` 棘轮测试）。
@@ -250,14 +255,22 @@ Codex（它原生读 `AGENTS.md`，唯一实现表不在这里，第 2 条要另
 ## 怎么测与离线预览
 
 ```bash
-LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3.11 -m unittest discover -s tests
+python3.11 tests/run.py --size small,medium        # 日常快跑（自动隔离状态目录/空主机清单/禁通知与钥匙串）
+python3.11 tests/run.py --size all --slowest 20    # 全量离线回归并打印最慢 20 项
+python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度模拟与不变量批量验证
 ~/.local/bin/flake8 --select=F --max-line-length=200 labmon tools
 ```
 
-- 本机整套测试约 1 分钟。子 agent 开 PR 或推了新提交后，先查 PR 可合并状态（`gh pr view <N> --json mergeable,mergeStateStatus`）：若是 `CONFLICTING` / `DIRTY` 则 GitHub 不会触发 PR checks，须先变基到最新 `origin/main` 解冲突，再等 CI；按已有规则，手工解过冲突的要重新请审。
-- 确认可合并后，在前台 `gh pr checks <N> --watch` 等 CI 跑完再收尾，失败就修；不挂后台轮询。若推完约 5 分钟仍显示 `no checks reported`，当作未触发排查，先查可合并状态与 workflow 运行记录（`gh run list --branch <分支>`），不继续干等。
-- CI（`.github/workflows/checks.yml`）在每个 PR 与推到 main 的提交上用 Linux 跑同样两条，另用 Python 3.8 编译并导入 `labmon_worker.py` 与 `probe.py`（服务器上用 3.8 跑）。测试不依赖跑它的机器：worker 的测试经 `fixtures.no_host` 不读本机的 `/proc` 与 cgroup，launchctl、systemctl、钥匙串、通知都打桩。确实只能在 macOS 上跑的个别用例用 `skipUnless(sys.platform == "darwin")` 并在注释里写原因，不整套跳过。
-- 跨主机的逻辑（依赖、公平份额、`peers`、借用）用 `tests/fixtures.Hosts` 写一条多主机用例：共享 HOME 的几台 worker 互相读状态，别的主机的假状态（`todo`、`share`、`plan`、`t`、`stopped`），推进时钟看过期（例子见 `tests/worker/test_crosshost.py` 的 `CrossHostTest`）。
+- **`tests/run.py` 常用参数**：支持直接传目标文件/目录/点分模块名（如 `python3.11 tests/run.py tests/test_ci_summary.py`）；`--size small,medium|large|all` 按 `tests/sizes.py` 三尺寸过滤（筛 `large` 时加 `--include-unclassified` 一并覆盖尚未迁完尺寸的存量用例）；`--slowest N` 打印耗时最慢 N 项；`--report <json>` 与 `--summary-md <md>` 输出机器报告与 Markdown 摘要（默认不写盘、不污染工作树）；`--disable-resource node,bash` 手动屏蔽指定资源标签；子命令 `tests/run.py sim --seeds N [--start S] [--steps K] [--failfast]` 跑确定性多机不变量模拟，失败直接打印单种子复现命令。运行器会自动注入临时 `LABMON_STATE`、空 `LABMON_HOSTS`、`LABMON_NO_NOTIFY=1`、`LABMON_NO_KEYCHAIN=1`、`LABMON_LAN=off`、`LABMON_FAKE_DISK_FREE_GB=200`，结束时自动关闭连接并清理临时目录。
+- **PR 状态与前台等 CI**：子 agent 开 PR 或推了新提交后，先查 PR 可合并状态（`gh pr view <N> --json mergeable,mergeStateStatus`）：若是 `CONFLICTING` / `DIRTY` 则 GitHub 不会触发 PR checks，须先变基到最新 `origin/main` 解冲突，再等 CI；手工解过冲突的须重新等复审。确认可合并后，在前台 `gh pr checks <N> --watch` 等 CI 跑完再收尾，失败就修；不挂后台轮询。推完约 5 分钟仍 `no checks reported` 即查可合并状态与 `gh run list --branch <分支>` 排查，不干等。
+- **CI 按尺寸并行结构（`.github/workflows/checks.yml`）**：每个 PR 与推到 `main` 的提交在 Linux 上覆盖 Python `3.11`、`3.12`、`3.13` 三版本，每版本拆成并行两路再汇总：
+  1. `tests-fast`：跑 `flake8 --select=F`、`tests/run.py --size small,medium` 与 `tests/run.py sim --seeds 20 --steps 8`，按真实步骤 outcome 写门控标记并上传报告产物；
+  2. `tests-large`（含 Node 22）：跑 `tests/run.py --size large --include-unclassified`（涵盖 `tests.test_pages` 与全部存量用例）并上传报告产物；
+  3. `tests`（轻量汇总门控，产出与分支保护 100% 兼容的 check 名 `tests (3.11)` / `tests (3.12)` / `tests (3.13)`，分支保护当前必填项为 `tests (3.11)`、`tests (3.12)`、`worker-py38`）：调用 `tools/ci_summary.py` 校验两路均未取消、单测与 `flake8`/`sim` 门控全通过、且两路用例总数满足零漏跑零重叠断言，将按尺寸耗时表与全局最慢 20 项写入 Job Summary；在 `pull_request`（Python 3.11）下额外展示 `git diff --numstat` 的测试/源码新增行数比（纯展示不阻断 CI，> 2 时提示在 PR 正文说明理由）；
+  4. `worker-py38`：在 Python 3.8 容器编译并导入服务器端脚本与 `tools/issue_watch.py`。
+  测试不依赖宿主机：worker 测试经 `fixtures.no_host` 不读本机 `/proc` 与 cgroup，launchctl/systemctl/钥匙串/通知均打桩；确实只能在 macOS 上跑的个别用例用 `skipUnless(sys.platform == "darwin")` 并注明原因。
+- **Windows 宿主机本地校验边界**：Windows 开发者**无需**借道 WSL `/mnt/<盘符>`（9P 跨盘访问高开销且易慢/锁文件）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `tests.test_pages` 与 `preview.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。若确需在 WSL2 本地复现 Linux 专用用例，须将仓库工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`），不要在 `/mnt/c` 等跨盘挂载路径下直接运行全量测试。
+- **跨主机与公共夹具**：多机调度/跨主机依赖场景优先复用 `tests/scenario.py` 的链式 `World`（共享 HOME 用 `.shared()`、独立主机用 `.standalone()`，内部走真实上游构造器）或 `tests/fixtures.Hosts`（例子见 `tests/worker/test_crosshost.py` 的 `CrossHostTest` 与 `tests/test_cross_host_deps.py`）；大段结构回归用 `tests/golden.py` 的 `assert_golden`（更新基线用 `LABMON_UPDATE_GOLDEN=1`）。
 - 改了页面：`tests.test_pages` 会渲染工作台、项目页与登录页、编译脚本，再在 node 的 DOM 桩里逐个路由渲染并断言（不漏 NaN/undefined、恶意字符串都转义、各处回归）。快照在 `tests/pages/snapshots.py`，加了字段或页面分支就补进去，断言按页面/主题补在 `tests/pages/checks/` 对应模块（统一入口为 `tests/pages/check.js`）。然后在各客户端对应的浏览器工具核对离线预览（`#/`、`#/hosts`、`#/hosts/scm`、`#/hosts/custom`、`#/hosts/colab`、`#/disk`、`#/people`、`#/host/srv-a`、`#/p/proj-a`、抽屉），宽屏与窄屏各看一次（截图不进分支，PR 正文按模板用文字写看了哪些路由、各看到了什么），确认控制台没有报错；改了按身份收起的按钮、账号自助与人员管理或登录页的，`--as` 的三种身份都看。预览怎么起（`tests/pages/preview.py`、worktree 里不能按名字起的情况）、窄屏、读控制台与它放了哪些数据（只该有 404、501 两类报错），见 [tests/pages/README.md](../tests/pages/README.md)。
 - 页面人工验收方式按客户端并列：
   1. **Antigravity**：使用 `browser` 子代理（`Model: "flash"`）核验离线预览页面与控制台报错；Swarm worker 若环境无内置浏览器工具，可回退本机无头浏览器脚本核对，或交总控调 `browser` 验收；

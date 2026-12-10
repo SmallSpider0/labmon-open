@@ -364,8 +364,11 @@ def build_report(
     size_spec: str,
     filtered_out: int,
     result: unittest.TestResult,
+    selected_ids: Sequence[str] | None = None,
+    selected_total: int | None = None,
+    discovered_total: int | None = None,
 ) -> dict[str, Any]:
-    """根据运行记录汇总尺寸分布、状态统计与最慢用例报告。"""
+    """根据运行记录与筛选前后发现用例汇总尺寸分布、状态统计与最慢用例报告。"""
     sizes_summary: dict[str, dict[str, Any]] = {
         b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
     }
@@ -387,10 +390,23 @@ def build_report(
         bucket["duration_s"] = round(bucket["duration_s"], 4)
     ranked = sorted(records, key=lambda r: (-float(r["duration_s"]), r["id"]))
     slowest = ranked[: max(0, slowest_n)] if slowest_n > 0 else []
+    sel_ids = (
+        [str(tid) for tid in selected_ids]
+        if selected_ids is not None
+        else [str(r["id"]) for r in records if isinstance(r, dict) and r.get("id")]
+    )
+    sel_total = int(selected_total) if selected_total is not None else (
+        len(sel_ids) if selected_ids is not None else len(records)
+    )
+    disc_total = int(discovered_total) if discovered_total is not None else (sel_total + int(filtered_out))
     return {
         "size_spec": size_spec,
         "ok": result.wasSuccessful(),
-        # 顶层 passed/failed/errors/skipped 严格与 records 逐条状态汇总口径一致（subTest 明细另计）
+        # 发现口径（筛选前/后测试方法数与 ID，不受 setUpClass/setUpModule 整类跳过压缩影响）
+        "discovered_total": disc_total,
+        "selected_total": sel_total,
+        "selected_ids": sel_ids,
+        # 运行结果记录口径（与 records 逐条状态汇总一致；subTest 明细另计）
         "total": len(records),
         "passed": passed,
         "failed": failed,
@@ -420,13 +436,15 @@ def format_slowest_text(report: dict[str, Any]) -> str:
 def format_summary_md(report: dict[str, Any]) -> str:
     """生成可供 CI Job Summary 使用的 Markdown 耗时与尺寸统计摘要。"""
     status_word = "PASS" if report["ok"] else "FAIL"
+    sel_total = int(report.get("selected_total", report["total"]))
+    disc_total = int(report.get("discovered_total", sel_total + int(report["filtered_out"])))
     lines = [
         f"## 测试报告（{status_word} | `--size {report['size_spec']}`）",
         "",
         "| 指标 | 数值 |",
         "|---|---|",
-        f"| 总用例数 | {report['total']}（过滤跳过 {report['filtered_out']}） |",
-        f"| 通过 / 跳过 / 失败 / 错误 | {report['passed']} / {report['skipped']} / {report['failed']} / {report['errors']} |",
+        f"| 发现 / 选中 / 过滤跳过 | {disc_total} / {sel_total} / {report['filtered_out']} |",
+        f"| 结果记录数（通过 / 跳过 / 失败 / 错误） | {report['total']}（{report['passed']} / {report['skipped']} / {report['failed']} / {report['errors']}） |",
         f"| 总耗时 | {report['duration_s']:.2f}s |",
         "",
         "### 按尺寸统计",
@@ -536,6 +554,9 @@ def run_tests(
             sizes=sizes,
             include_unclassified=include_unclassified,
         )
+        selected_ids = [_safe_test_id(case) for case in _iter_cases(filtered)]
+        selected_total = len(selected_ids)
+        discovered_total = selected_total + filtered_out
         class_sizes = _collect_class_sizes(filtered)
         t0 = time.monotonic()
         runner = unittest.TextTestRunner(
@@ -555,6 +576,9 @@ def run_tests(
         size_spec=size,
         filtered_out=filtered_out,
         result=result,
+        selected_ids=selected_ids,
+        selected_total=selected_total,
+        discovered_total=discovered_total,
     )
     if slowest > 0:
         text = format_slowest_text(report)

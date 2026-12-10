@@ -1,4 +1,5 @@
-# 每个 PR 与推到 main 的提交都跑：离线测试、flake8 的 F 类、worker 与探针在 Python 3.8 上能编译能导入。
+# 每个 PR 与推到 main 的提交都跑：按尺寸并行的离线测试（fast + large）、flake8 的 F 类、
+# 20 种子确定性多机模拟、轻量汇总门控（tests），以及 worker 与探针在 Python 3.8 上的编译导入检查。
 # 规则见 AGENTS.md「怎么测」「怎么开发」。测试在 Linux 上跑，不依赖宿主的 /proc、cgroup、launchctl、systemctl、钥匙串（打桩，见 tests/fixtures.py）。
 name: checks
 
@@ -18,12 +19,83 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    # 3.11 是本机看板的解释器；3.12 是常驻机 dashboard-host 上 Ubuntu 24.04 的系统 Python（#164）
+  tests-fast:
+    # 3.11 本机看板；3.12 常驻机 Ubuntu 24.04 系统 Python（#164）；3.13 新版兼容覆盖（#897 T6）
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # workerctl.committed 只取 main 上已提交的版本；PR 的检出是游离的合并提交，没有本地 main，照远端补一个
+      - name: 本地 main 分支
+        run: git rev-parse --verify -q refs/heads/main || git branch main origin/main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: flake8（只查 F 类）
+        id: flake8
+        run: |
+          python -m pip install --quiet flake8
+          python -m flake8 --select=F --max-line-length=200 labmon tools
+      - name: 离线快测（small,medium）
+        id: fast-tests
+        env:
+          LABMON_NO_NOTIFY: "1"
+          LABMON_NO_KEYCHAIN: "1"
+          LABMON_LAN: "off"
+        run: |
+          export LABMON_STATE="$(mktemp -d)"
+          export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
+          : > "$LABMON_HOSTS"
+          python tests/run.py --size small,medium --slowest 20 \
+            --report tests/.report-fast.json \
+            --summary-md tests/.summary-fast.md
+      - name: 确定性多机模拟（20 种子不变量）
+        id: sim
+        env:
+          LABMON_NO_NOTIFY: "1"
+          LABMON_NO_KEYCHAIN: "1"
+          LABMON_LAN: "off"
+        run: |
+          export LABMON_STATE="$(mktemp -d)"
+          export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
+          : > "$LABMON_HOSTS"
+          python tests/run.py sim --seeds 20 --steps 8
+      - name: 记录 fast 门控结果
+        if: always()
+        env:
+          FLAKE8_OUTCOME: ${{ steps.flake8.outcome }}
+          TESTS_OUTCOME: ${{ steps.fast-tests.outcome }}
+          SIM_OUTCOME: ${{ steps.sim.outcome }}
+        run: |
+          python3 -I tools/ci_summary.py write-fast-gate \
+            --output tests/.fast-gate.json \
+            --flake8-outcome "$FLAKE8_OUTCOME" \
+            --tests-outcome "$TESTS_OUTCOME" \
+            --sim-outcome "$SIM_OUTCOME"
+      - name: 上传 fast 报告产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-fast-py${{ matrix.python-version }}
+          path: |
+            tests/.report-fast.json
+            tests/.summary-fast.md
+            tests/.fast-gate.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  tests-large:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -35,15 +107,11 @@ jobs:
         run: git rev-parse --verify -q refs/heads/main || git branch main origin/main
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
+          python-version: ${{ matrix.python-version }}
       - uses: actions/setup-node@v5          # tests.test_pages 在 node 里渲染两个页面
         with:
           node-version: 22
-      - name: flake8（只查 F 类）
-        run: |
-          python -m pip install --quiet flake8
-          python -m flake8 --select=F --max-line-length=200 labmon tools
-      - name: 离线测试
+      - name: 离线全量慢测（large 与存量未分类）
         env:
           LABMON_NO_NOTIFY: "1"
           LABMON_NO_KEYCHAIN: "1"
@@ -52,7 +120,72 @@ jobs:
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          python -m unittest discover -s tests -v
+          python tests/run.py --size large --include-unclassified --slowest 20 \
+            --report tests/.report-large.json \
+            --summary-md tests/.summary-large.md
+      - name: 上传 large 报告产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-large-py${{ matrix.python-version }}
+          path: |
+            tests/.report-large.json
+            tests/.summary-large.md
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  tests:
+    # 轻量汇总门控：保持 check 名为 tests (3.11) / tests (3.12) / tests (3.13)，完全兼容 main 分支保护与 codex-auto-review.yml
+    needs: [tests-fast, tests-large]
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: 下载 fast 报告产物
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: test-report-fast-py${{ matrix.python-version }}
+          path: ci-artifacts/fast
+      - name: 下载 large 报告产物
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: test-report-large-py${{ matrix.python-version }}
+          path: ci-artifacts/large
+      - name: 拉取 PR base 提交（用于统计测试/源码新增行数比）
+        if: github.event_name == 'pull_request' && matrix.python-version == '3.11'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+      - name: 汇总门控与 Job Summary
+        env:
+          PY_VER: ${{ matrix.python-version }}
+          FAST_RESULT: ${{ needs.tests-fast.result }}
+          LARGE_RESULT: ${{ needs.tests-large.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          DIFF_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PY_VER" = "3.11" ] && [ -n "$PR_BASE_SHA" ]; then
+            DIFF_BASE="$PR_BASE_SHA"
+          fi
+          python3 -I tools/ci_summary.py summarize \
+            --python-version "$PY_VER" \
+            --fast-result "$FAST_RESULT" \
+            --large-result "$LARGE_RESULT" \
+            --fast-report ci-artifacts/fast/.report-fast.json \
+            --fast-gate ci-artifacts/fast/.fast-gate.json \
+            --large-report ci-artifacts/large/.report-large.json \
+            --summary-out "$GITHUB_STEP_SUMMARY" \
+            --diff-base "$DIFF_BASE"
 
   worker-py38:
     # labmon_worker.py、worker/*.py 与 probe.py 在服务器上用系统自带的 Python 3.8 跑、不 import 本包：编译并单独导入一次，
