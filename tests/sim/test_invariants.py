@@ -1,0 +1,188 @@
+"""确定性模拟与 5 条调度不变量回归测试（Part of #897 T4）。
+
+包含：
+1. SimInvariantsUnitTest（SmallTest）：故意注入违例状态，验证 assert_invariants() 精准拦截并打印 seed 与违例详情；
+2. SimFixedSeedsTest（MediumTest）：20 个固定种子（1..20）分 4 组门控，跨平台全量运行；
+3. SimRunnerCliTest（MediumTest）：验证 tests/run.py sim --seeds 3 CLI 退出码 0、汇总输出与同种子确定性。
+"""
+from __future__ import annotations
+
+import io
+import unittest
+
+from labmon.worker import pure as WP
+from tests import run as runner
+from tests.sim import (
+    CI_FIXED_SEEDS,
+    InvariantViolation,
+    SimContext,
+    assert_invariants,
+    run_seed,
+)
+from tests.sizes import MediumTest, SmallTest
+
+
+def _minimal_sim(case: unittest.TestCase, seed: int = 77) -> tuple[SimContext, object, object, object]:
+    """构造最小两机共享清单模拟上下文（供不变量负向注入单测复用）。"""
+    sim = SimContext(seed, steps=4, case=case)
+    sim.world.project("p1", owner="alice")
+    s1 = sim.world.host("srv-1").shared().gpus(1)
+    s2 = sim.world.host("srv-2").shared().gpus(1)
+    sim.hosts = {"srv-1": s1, "srv-2": s2}
+    sim.shared_hosts = [s1, s2]
+    cfg = {"claim": [{"pool": WP.DOMAIN, "projects": ["p1"]}]}
+    s1.sched(cfg)
+    s2.sched(cfg)
+    qh = sim.world.queue(
+        "p1",
+        "q_sh",
+        [
+            "a|echo a  # gpus=0 est_min=2",
+            "b|echo b  # gpus=0 est_min=2 after=a",
+            "c|echo c  # gpus=0 est_min=2 afterany=a",
+        ],
+        on=s1,
+        pool=WP.DOMAIN,
+        par=1,
+    )
+    sim.queues = [qh]
+    sim.queue_specs = ["q_sh(domain,par=1,n=3)"]
+    sim.step = 2
+    return sim, s1, s2, qh
+
+
+class SimInvariantsUnitTest(SmallTest):
+    """验证 5 条核心调度不变量对违例状态的精准拦截与种子/摘要报告。"""
+
+    def test_catches_shared_claim_double_owner_violation(self) -> None:
+        sim, s1, s2, qh = _minimal_sim(self, seed=101)
+        s1.worker.running["k1"] = {"kind": "queue", "q": qh.q, "project": "p1", "name": "a", "attempt": 1}
+        s2.worker.running["k2"] = {"kind": "queue", "q": qh.q, "project": "p1", "name": "a", "attempt": 2}
+        qh.running("a", host="srv-1", pid=91001, attempt=1)
+        with self.assertRaises(InvariantViolation) as cm:
+            assert_invariants(sim)
+        msg = str(cm.exception)
+        self.assertIn("seed=101", msg)
+        self.assertIn("step=2", msg)
+        self.assertIn("shared_claim_exclusive", msg)
+        self.assertIn("--start 101", msg)
+
+    def test_catches_dep_order_guard_violation(self) -> None:
+        sim, s1, _s2, qh = _minimal_sim(self, seed=102)
+        # a 尚未 .done（pending），强依赖 after=a 的 b 绝不可进入 running 或放行集合
+        s1.worker.running["k1"] = {
+            "kind": "queue", "q": qh.q, "project": "p1", "name": "b",
+            "deps": ["a"], "deps_any": [],
+        }
+        qh.running("b", host="srv-1", pid=91002, attempt=1)
+        with self.assertRaises(InvariantViolation) as cm:
+            assert_invariants(sim)
+        msg = str(cm.exception)
+        self.assertIn("seed=102", msg)
+        self.assertIn("dep_order_guard", msg)
+        self.assertIn("after=p1/a", msg)
+        self.assertIn("'pending'", msg)
+
+        # 改放弱依赖 afterany=a 的 c：在 a 未终态时同样必须拦住
+        s1.worker.running.clear()
+        qh.clear_current()
+        sim.last_launched = [{"host": "srv-1", "project": "p1", "name": "c", "deps": [], "deps_any": ["a"]}]
+        with self.assertRaises(InvariantViolation) as cm2:
+            assert_invariants(sim)
+        self.assertIn("afterany=p1/a", str(cm2.exception))
+        self.assertIn("'pending'", str(cm2.exception))
+
+    def test_catches_plan_dep_block_inconsistency(self) -> None:
+        sim, s1, _s2, qh = _minimal_sim(self, seed=103)
+        req_b = {"project": "p1", "name": "b", "deps": ["a"], "deps_any": []}
+        s1.worker.plan = {"t": sim.world.now, "lanes": [{"project": "p1", "jobs": [{"name": "b", "t0": round(sim.world.now)}]}]}
+        sim.last_blocks = {"srv-1": {("p1", "b"): {"req": req_b, "block": ("failed", "上游 a 失败")}}}
+        with self.assertRaises(InvariantViolation) as cm:
+            assert_invariants(sim)
+        msg = str(cm.exception)
+        self.assertIn("seed=103", msg)
+        self.assertIn("plan_dep_block_consistent", msg)
+
+        # 放行项（block=None）被 dead_deps 误标死依赖也必须拦住
+        s1.worker.plan = {"t": sim.world.now, "lanes": []}
+        s1.worker.dead_deps = {("p1", "b"): ("failed", ("p1", "a"), ("p1", "a"))}
+        sim.last_blocks = {"srv-1": {("p1", "b"): {"req": req_b, "block": None}}}
+        with self.assertRaises(InvariantViolation) as cm2:
+            assert_invariants(sim)
+        self.assertIn("dead_deps 误标", str(cm2.exception))
+
+    def test_catches_queue_row_conservation_overlap(self) -> None:
+        sim, _s1, _s2, qh = _minimal_sim(self, seed=104)
+        qh.done("a").failed("a")
+        with self.assertRaises(InvariantViolation) as cm:
+            assert_invariants(sim)
+        msg = str(cm.exception)
+        self.assertIn("seed=104", msg)
+        self.assertIn("queue_row_conservation", msg)
+        self.assertIn("互斥状态", msg)
+
+    def test_catches_alert_key_duplicate_and_kind_mix(self) -> None:
+        sim, _s1, _s2, _qh = _minimal_sim(self, seed=105)
+        sim.last_alert_lanes = {"lane_0": {"id": "lane_0", "dep": "cycle"}}
+        sim.last_alerts = [{"key": "dep:lane_0:a:failed", "to": "agent", "msg": "错配"}]
+        with self.assertRaises(InvariantViolation) as cm:
+            assert_invariants(sim)
+        self.assertIn("seed=105", str(cm.exception))
+        self.assertIn("alert_key_unique", str(cm.exception))
+
+        sim.last_alert_lanes = {"lane_0": {"id": "lane_0", "dep": "failed"}}
+        sim.last_alerts = [
+            {"key": "dep:lane_0:a:failed", "to": "agent", "msg": "1"},
+            {"key": "dep:lane_0:a:failed", "to": "agent", "msg": "2"},
+        ]
+        with self.assertRaises(InvariantViolation) as cm2:
+            assert_invariants(sim)
+        self.assertIn("重复键", str(cm2.exception))
+
+
+class SimFixedSeedsTest(MediumTest):
+    """CI 20 固定种子确定性模拟门控（分 4 组防撞 MediumTest 15s 单例截止线）。"""
+
+    def _assert_seed_batch(self, seeds: tuple[int, ...]) -> None:
+        for seed in seeds:
+            with self.subTest(seed=seed):
+                res = run_seed(seed)
+                self.assertTrue(res.ok, res.error or f"seed={seed} 模拟失败")
+                self.assertGreater(res.launched, 0, f"seed={seed} 未放行任何任务")
+
+    def test_fixed_seeds_01_to_05(self) -> None:
+        self._assert_seed_batch(CI_FIXED_SEEDS[0:5])
+
+    def test_fixed_seeds_06_to_10(self) -> None:
+        self._assert_seed_batch(CI_FIXED_SEEDS[5:10])
+
+    def test_fixed_seeds_11_to_15(self) -> None:
+        self._assert_seed_batch(CI_FIXED_SEEDS[10:15])
+
+    def test_fixed_seeds_16_to_20(self) -> None:
+        self._assert_seed_batch(CI_FIXED_SEEDS[15:20])
+
+
+class SimRunnerCliTest(MediumTest):
+    """验证 tests/run.py sim 子命令退出码、摘要输出与同种子确定性。"""
+
+    def test_run_py_sim_cli_seeds_3_and_determinism(self) -> None:
+        buf1 = io.StringIO()
+        rc1 = runner.main(["sim", "--seeds", "3", "--start", "1", "--steps", "6"], stream=buf1)
+        out1 = buf1.getvalue()
+        self.assertEqual(rc1, 0, out1)
+        self.assertIn("[sim] PASS: 3/3 种子通过", out1)
+        self.assertIn("总耗时", out1)
+
+        # 相同种子重复运行：放行、收尾与告警校验计数必须 100% 确定性一致
+        r1 = run_seed(7, steps=6)
+        r2 = run_seed(7, steps=6)
+        self.assertTrue(r1.ok and r2.ok)
+        self.assertEqual(
+            (r1.launched, r1.finished, r1.board_rounds, r1.alerts_seen),
+            (r2.launched, r2.finished, r2.board_rounds, r2.alerts_seen),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

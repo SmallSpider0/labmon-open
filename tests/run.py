@@ -4,6 +4,7 @@
     python tests/run.py --size small,medium
     python tests/run.py --size all --slowest 20 --report /tmp/report.json --summary-md /tmp/summary.md
     python tests/run.py tests/test_pure.py --slowest 5 -v
+    python tests/run.py sim --seeds 50 --start 1 --steps 8
 
 特性：
 - 纯标准库实现，兼容 Python 3.11 / 3.12 / 3.13（补齐 3.11 缺失的 --durations）；
@@ -567,9 +568,81 @@ def run_tests(
     return (0 if result.wasSuccessful() else 1), report
 
 
+def build_sim_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tests/run.py sim",
+        description="确定性多机调度模拟与不变量批量验证（Part of #897 T4）",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        default=20,
+        help="要运行的确定性随机种子数量（默认 20）",
+    )
+    parser.add_argument(
+        "--start",
+        type=int,
+        default=1,
+        help="起始种子号（默认 1，连续运行 start .. start+seeds-1）",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=8,
+        help="每个种子的步进轮数（默认 8）",
+    )
+    parser.add_argument(
+        "--failfast",
+        action="store_true",
+        help="首个失败种子后立即停止",
+    )
+    parser.add_argument("-q", "--quiet", action="store_true", help="仅输出最终汇总与失败详情")
+    return parser
+
+
+def run_sim_cli(argv: Sequence[str], *, stream: Any = None) -> int:
+    """执行 tests/run.py sim --seeds N [--start S] [--steps K] 子命令，返回退出码。"""
+    parser = build_sim_arg_parser()
+    args = parser.parse_args(list(argv))
+    if args.seeds <= 0:
+        parser.error("--seeds 必须为正整数")
+    if args.steps <= 0:
+        parser.error("--steps 必须为正整数")
+
+    from tests.sim.runner import format_repro_cmd, run_seeds
+
+    out = sys.stdout if stream is None else stream
+    seeds = list(range(int(args.start), int(args.start) + int(args.seeds)))
+    t0 = time.monotonic()
+    with isolated_test_env():
+        results = run_seeds(seeds, steps=int(args.steps), failfast=bool(args.failfast))
+    elapsed = time.monotonic() - t0
+    passed = sum(1 for r in results if r.ok)
+    failed = [r for r in results if not r.ok]
+    launched = sum(r.launched for r in results)
+    finished = sum(r.finished for r in results)
+    alerts = sum(r.alerts_seen for r in results)
+
+    for res in failed:
+        out.write((res.error or f"seed={res.seed} failed") + "\n")
+        out.write(f"快速复现：{format_repro_cmd(res.seed, res.steps)}\n")
+
+    status = "PASS" if not failed else "FAIL"
+    out.write(
+        f"[sim] {status}: {passed}/{len(results)} 种子通过"
+        f"（start={args.start}, steps={args.steps}, 放行={launched}, 收尾={finished}, "
+        f"告警校验={alerts}, 总耗时 {elapsed:.2f}s）\n"
+    )
+    out.flush()
+    return 0 if not failed else 1
+
+
 def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "sim":
+        return run_sim_cli(raw_argv[1:], stream=stream)
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         parse_size_spec(args.size)
     except ValueError as exc:
