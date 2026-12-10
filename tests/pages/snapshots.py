@@ -315,7 +315,7 @@ def _fleet(mine_host: dict) -> dict:
                         {"id": "j_other_unlisted", "name": "OTHER_JOB", "pool": "pool-public", "created": "2026-11-06 10:00:00", "left": "6d 2h", "sid": None},
                     ],
                                  "issues": ["PERSON4 的作业在平台上找不到"], "changes": []},
-                    "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
+                    "op": None, "session": {"logged_in": True, "at": NOW - 86400, "until": NOW + 86400, "state": "ok", "auto_relogin": True, "relogin_state": "ok", "backoff": None, "probe_t": NOW - 3600, "probe_err": None, "lost_at": None, "lost_why": None},
                     "names": {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"},
                     "guard": {"idle_min": 60, "watch_min": 5},
                     "auto_renew": {"enabled": False, "pool_enabled": True, "window_h": 24, "drain_h": 2,

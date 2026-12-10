@@ -898,6 +898,64 @@ module.exports = function register(ctx) {
     run(OEC, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
     ok(!el(OEC, "view").innerHTML.includes("自动续登冷却中"), "已过期 cooldown_until < D.generated 时 syncLine 不得误显冷却中");
 
+    // 5d. #934 瞬态退避自愈（backoff）黄色呈现、在线态次要重连入口、权限隐藏、在途禁用、XSS 与越界时间戳对抗
+    const OV_BO = structuredClone(OV_OK);
+    OV_BO.fleet.ops.session = {
+      ...OV_OK.fleet.ops.session,
+      logged_in: false, state: "expired", auto_relogin: true, relogin_state: "backoff",
+      backoff: {attempts: 2, max_attempts: 3, next_retry_at: OV.generated + 7200, at: OV.generated - 30, last_error: '502 Bad Gateway<img src=x onerror=alert(1)>'},
+    };
+    const OBO = ovCtx(OV_BO, RR, "#/");
+    run(OBO, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const topBo = el(OBO, "top").innerHTML, viewBo = el(OBO, "view").innerHTML, hBo = topBo + viewBo;
+    clean(hBo, "#934 backoff home");
+    has(topBo, 'class="psess warn" id="home-psess"', "退避态胶囊即使 state=expired 也应保持黄色 .warn 而非红 .bad");
+    has(topBo, "平台续登 · 退避中 2/3", "退避态胶囊应展示当前尝试次数 2/3");
+    has(viewBo, 'class="lanbar" id="sessbar"', "退避态顶部提示条应为黄色 .lanbar");
+    has(viewBo, "平台自动续登退避中", "退避态提示条标题应明确");
+    has(viewBo, run(OBO, `ts(${OV_BO.fleet.ops.session.backoff.next_retry_at})`), "退避态提示条应以 ts() 格式化下次自动重试时刻");
+    ok(!hBo.includes("<img src=x"), "退避原因必须经 esc 转义防 XSS");
+    ok(count(hBo, 'id="home-reconnect"') === 1, "退避态全页仅 1 处 #home-reconnect");
+    // 平台服务器卡标题行 syncLine、自动运维抽屉 #ao-relogin 与池余量弹窗同步呈现黄色退避态
+    const scmBo = page(OBO, "#/hosts/scm");
+    clean(scmBo, "#934 backoff scm");
+    has(scmBo, "自动续登退避中（2/3）", "syncLine 应呈现黄色退避计数");
+    has(scmBo, 'style="background:var(--warn)"', "退避态 autoOpsLink 入口点应标黄");
+    const aoBo = drw(OBO, "#/hosts/scm/auto");
+    clean(aoBo, "#934 backoff auto drawer");
+    has(aoBo, "自动续登 退避中 2/3", "自动运维抽屉徽标应标明退避中 2/3");
+    has(aoBo, "退避进度", "自动运维抽屉 KV 应展示退避进度");
+    has(aoBo, 'class="rn-state warn"', "自动运维抽屉应以黄色提示框展示退避自愈提示");
+    has(aoBo, 'id="ao-reconnect"', "自动运维抽屉退避态应提供重连按钮");
+    const popBo = run(OBO, '(() => { POP = {k: "pools", id: "", route: "#/hosts/scm", trigger: "fleet-pools"}; const s = poolsPop(); POP = null; return s; })()');
+    has(popBo, "平台自动续登退避中", "池余量弹窗应同步展示退避提示");
+    // 越界时间戳 next_retry_at=1e15 绝不泄露 NaN；关闭 auto_relogin 时不误显退避
+    const OV_BO_EDGE = structuredClone(OV_BO);
+    OV_BO_EDGE.fleet.ops.session.backoff.next_retry_at = 1e15;
+    const OBE = ovCtx(OV_BO_EDGE, RR, "#/");
+    run(OBE, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!(el(OBE, "top").innerHTML + el(OBE, "view").innerHTML).includes("NaN"), "越界 next_retry_at 绝不泄露 NaN");
+    ok(run(OBE, 'reloginState({...D.fleet.ops.session, auto_relogin: false}) === "off"'), "关闭 auto_relogin 时 reloginState 应为 off 而非 backoff");
+    // 在线正常态（logged_in=true, state=ok）：#ao-relogin 与 syncLine 保留次要「重新连接」入口，遵循权限与在途互斥守卫
+    const OON = ovCtx(OV_OK, RR, "#/hosts/scm");
+    run(OON, 'ME = {name: "boss", admin: true, ops: true, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    const scmOn = el(OON, "view").innerHTML;
+    clean(scmOn, "#934 online scm");
+    has(scmOn, '已登录平台 <button class="lnk" data-fop="reconnect"', "正常在线态平台卡标题行应保留次要重新连接链接");
+    const aoOn = drw(OON, "#/hosts/scm/auto");
+    clean(aoOn, "#934 online auto drawer");
+    has(aoOn, 'class="btn mini-btn" id="ao-reconnect" data-fop="reconnect"', "正常在线态 #ao-relogin 应保留次要（非 .pri）重新连接按钮");
+    ok(!aoOn.includes('class="btn mini-btn pri" id="ao-reconnect"'), "正常在线态 #ao-reconnect 不得使用主按钮 .pri 样式");
+    // 在途平台操作时禁用在线态重连入口
+    run(OON, 'D.fleet.ops.op = {kind: "sync", active: true, t0: D.generated, ids: [], steps: []}; render(true)');
+    ok(/data-fop="reconnect"[^>]*disabled/.test(el(OON, "drwp").innerHTML), "在途平台操作时 #ao-reconnect 必须禁用");
+    ok(/data-fop="reconnect"[^>]*disabled/.test(el(OON, "view").innerHTML), "在途平台操作时 syncLine 重新连接必须禁用");
+    // 无 ops 许可的公网管理员与普通用户严禁展示在线态/退避态重连按钮
+    run(OON, 'D.fleet.ops.op = null; ME = {name: "boss", admin: true, ops: false, write: true, scopes: ["admin", "read", "project"]}; render(true)');
+    ok(!el(OON, "drwp").innerHTML.includes('id="ao-reconnect"') && !el(OON, "view").innerHTML.includes('data-fop="reconnect"'), "无 ops 许可管理员不得展示在线态重连按钮");
+    run(OBO, 'ME = {name: "amy", admin: false, ops: false, write: true, scopes: ["read", "project"]}; render(true)');
+    ok(!(el(OBO, "top").innerHTML + el(OBO, "view").innerHTML).includes("home-psess") && !(el(OBO, "view").innerHTML).includes("sessbar"), "普通用户不得展示退避胶囊或提示条");
+
     // 4c. #775 独立主机工作盘告警唯一实现 workDiskAlertState：软配额预警（quota_warn）与 work_disk.disk_gate 均同步反映到 #/hosts/custom 摘要与告警条
     const OV_WD = structuredClone(OV_OK);
     OV_WD.hosts.push({

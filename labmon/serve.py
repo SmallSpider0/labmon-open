@@ -61,7 +61,7 @@
     /fleet/op.json          组内服务器的平台操作：开机参数、上次核对结果、当前操作进度、人与池（操作时页面每 2 秒取一次）
     /fleet/plan.json?kind=&sid=&person=&pool=&spec=&gpus= 开机/换人/换节点向导的预览：要提交的参数、挑出的端口、规格、GPU 卡数与本地能核对的各项（不连平台）
     POST /fleet/op/<动作>   平台操作（见 fleetops.py；管理员、入口获准；全链路无感自动登录，不再收验证码）：
-                            reconnect（清熔断/冷却/手动退出标记并单次自动重连平台）、sync {}、renew {"ids", "ack"}、
+                            reconnect（清熔断/退避/冷却/手动退出标记并单次自动重连平台，在线态亦可用于主动刷新令牌）、sync {}、renew {"ids", "ack"}、
                             ka {"ids"}（开保活，不碰平台）、off {"ids", "ack"}（关机，可选自用主机）、
                             swap {"ids", "person", "ack"}（换人，可选自用主机，也可换给自己）、
                             move {"ids", "spec", "ack"}（换节点，同人同池按新规格重开）、
@@ -3498,7 +3498,7 @@ class Handler(BaseHTTPRequestHandler):
             if act == "reconnect" or act in FO.KINDS:
                 if not L.check(force=True)["ok"]:
                     return self._json(409, {"error": OFFLINE})
-            if act == "reconnect":                         # 无验证码一键恢复/重连平台（#917）：清熔断、冷却与手动退出标记并单次自动登录
+            if act == "reconnect":                         # 无验证码一键恢复/重连平台（#917/#934）：在线态、退避态与熔断态均可重置并单次自动登录
                 return self._json(200, FO.reconnect(cfg, account=who.name))
             if act == "skip_renew":                        # 单台按期切换「本期不续」豁免（#319）
                 return self._json(200, FO.set_skip_renew(str(body.get("id") or ""), bool(body.get("skip")),

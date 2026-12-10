@@ -25,10 +25,11 @@ boot.json 里它的开机参数留着（池的模板作业、新的人默认）�
 
 平台会话：同一账号只保留一个登录，看板登录会把网页上的人顶下线，网页上有人登录也会让看板的令牌失效。
 令牌存在钥匙串（与密码同一处），看板服务重启后接着用，48 小时到期；主看板低频探活并在临期、掉线或平台操作按需时自动无感续登，
-单次失败即熔断不自动重试，短时间异地反复互踢进入冷却/熔断暂停并告警转人工排查。
+按失败类型区分确定性错误立即硬熔断与瞬态故障长间隔（1h → 2h → 4h，最多 3 次）退避自愈，短时间异地反复互踢进入冷却/熔断暂停并告警转人工排查。
 """
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -36,6 +37,7 @@ import random
 import re
 import threading
 import time
+import urllib.error
 
 from . import config as C
 from . import deploy as DP
@@ -44,6 +46,7 @@ from . import fleetboot as FB
 from . import lease as LS
 from . import platform as P
 from . import renew as R
+from . import util as UT
 from .config import active_hosts, fmt_time, parse_time
 from .health import lease_end
 from .records import log_events
@@ -62,6 +65,13 @@ SESSION_WARN_S = 12 * 3600       # 缺省临期阈值（12 小时）：JWT 距�
 RELOGIN_MIN_GAP_S = 1800         # 两次临期自动续登的最短间隔（30 分钟），防止异常短寿 JWT 触发刷新死循环（#917）
 RELOGIN_STORM_WIN_S = 2 * 3600   # 异地登录互踢统计窗口（2 小时）：窗口内掉线续登满上限后再次掉线直接升级熔断（#917）
 RELOGIN_STORM_MAX = 2            # 2 小时内允许因掉线自动续登的上限次数（第 3 次掉线直接熔断转人工排查）
+RELOGIN_BACKOFF_DELAYS = (3600, 7200, 14400)  # B 类瞬态平台/网络故障指数退避间隔：1h → 2h → 4h，最多自动重试 3 次（总跨度 7 小时，#934）
+_TRANSIENT_CAPTCHA_RE = re.compile(
+    r"(?:(?:验证码|captcha).{0,12}(?:过期|失效|超时|无效|为空|空值|不存在|已过|expired|invalid)"
+    r"|(?:expired|invalid).{0,12}(?:验证码|captcha))",
+    re.IGNORECASE,
+)
+_AUTH_DENY_RE = re.compile(r"(密码|账号|账户|用户|锁定|禁用|冻结|停用|password|locked|disabled|banned)", re.IGNORECASE)
 PRE_RENEW_PROBE_S = 6 * 3600     # 开启自动续租且主机将在 6 小时内进入续租窗口时提前探活一次
 PRE_RENEW_MIN_GAP_S = 1800       # 提前预探距上次登录/探活至少隔 30 分钟
 SESSION_NOTIFY_DUE_S = 24 * 3600 # 提醒附带的临期主机窗口（≤ 24h）；未开自动运维且已失效时仅在此窗口有主机才推送
@@ -97,7 +107,7 @@ def _is_transient_start_busy(exc: Exception) -> bool:
     if not isinstance(exc, P.PlatformError):
         return False
     msg = str(exc)
-    return any(k in msg for k in ("正在自动续登平台", "正在操作，等它做完", "马上要重启", "平台会话已失效或已退出"))
+    return any(k in msg for k in ("正在自动续登平台", "正在自动登录平台", "正在操作，等它做完", "马上要重启", "平台会话已失效或已退出"))
 SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "读资源池与镜像", "汇总"]
 RENEW_EACH = ["停止旧作业", "提交新作业、等运行", "等 ssh、开保活"]
 TAIL_MINE = "等 ssh、拉起 worker"            # 自用主机续租的最后一步：保活由 worker 管
@@ -254,9 +264,9 @@ def _mark_session_ok(at: float, *, expect_cli: P.Client | None = None) -> None:
 
 
 def session(now: float | None = None, cfg: dict | None = None) -> dict:
-    """平台登录态唯一摘要（#319/#917）：返回登录态、有效期、探活与自动续登熔断/冷却/手动退出状态。"""
+    """平台登录态唯一摘要（#319/#917/#934）：返回登录态、有效期、探活与自动续登熔断/退避/冷却/手动退出状态。"""
     _restore()
-    now = time.time() if now is None else now
+    now = UT.now() if now is None else now
     auto_relogin, lead_h, cool_min = _relogin_conf(cfg)
     warn_s = lead_h * 3600
     ps = _probe_state()
@@ -279,16 +289,33 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
     cool_until = rl.get("cooldown_until")
     in_cool = bool(cool_until and float(cool_until) > now)
     manual_logout = (bool(rl.get("manual_logout")) or mem_manual_out) and cli is None
+    bo_raw = rl.get("backoff") if isinstance(rl.get("backoff"), dict) else None
+    bo_att = int(bo_raw.get("attempts") or 0) if bo_raw else 0
+    bo_next = bo_raw.get("next_retry_at") if bo_raw else None
+    in_backoff = bool(not tripped and not in_cool and not manual_logout and auto_relogin and bo_att > 0 and bo_next is not None)
     if tripped:
         rl_state = "tripped"
     elif in_cool:
         rl_state = "cooldown"
     elif manual_logout:
         rl_state = "manual_logout"
+    elif in_backoff:
+        rl_state = "backoff"
     elif not auto_relogin:
         rl_state = "off"
     else:
         rl_state = "ok"
+    backoff_info = (
+        {
+            "attempts": bo_att,
+            "max_attempts": len(RELOGIN_BACKOFF_DELAYS),
+            "next_retry_at": round(float(bo_next)),
+            "last_error": bo_raw.get("last_error"),
+            "at": bo_raw.get("at"),
+        }
+        if in_backoff
+        else None
+    )
     return {
         "logged_in": cli is not None, "at": at, "until": until, "state": st,
         "probe_t": ps.get("probe_t"), "probe_err": ps.get("probe_err"),
@@ -303,6 +330,7 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
         "tripped_kind": rl.get("tripped_kind") if tripped else None,
         "cooldown_until": round(float(cool_until)) if in_cool else None,
         "cooldown_why": rl.get("cooldown_why") if in_cool else None,
+        "backoff": backoff_info,
         "manual_logout": manual_logout,
     }
 
@@ -392,14 +420,36 @@ def platform_conf(cfg: dict) -> tuple[str, str]:
     return url, user
 
 
+def _classify_relogin_error(exc: Exception) -> tuple[bool, str]:
+    """自动续登失败原因二分（唯一实现，#934）：返回 (is_transient, kind)。
+    - A 类确定性错误（False）：AuthError、明确业务/账号拒绝 Refused（非验证码过期/空值）、HTTP 4xx 与其余未知 PlatformError → 立即永久硬熔断；
+    - B 类瞬态故障（True）：TransientError、非 HTTPError 的 OSError/TimeoutError/URLError、HTTP 5xx 与明确验证码过期/失效/空值 → 长间隔有限次退避自愈。"""
+    if isinstance(exc, P.AuthError):
+        return False, "auth_error"
+    if isinstance(exc, P.Refused):
+        msg = str(exc)
+        if _TRANSIENT_CAPTCHA_RE.search(msg) and not _AUTH_DENY_RE.search(msg):
+            return True, "captcha_transient"
+        return False, "auth_refused"
+    if isinstance(exc, P.TransientError):
+        return True, "transient"
+    if isinstance(exc, urllib.error.HTTPError):
+        if 500 <= int(getattr(exc, "code", 0) or 0) <= 599:
+            return True, "http_5xx"
+        return False, "error"
+    if isinstance(exc, (OSError, TimeoutError, http.client.HTTPException)):
+        return True, "network"
+    return False, "error"
+
+
 def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who: str | None = None,
                   expect_gen: int | None = None) -> bool:
-    """单次自动续登失败或异地高频互踢时落盘熔断并记审计事件（绝不落盘密码/验证码/令牌）。
+    """确定性错误、异地高频互踢或瞬态退避耗尽时落盘永久硬熔断并记审计事件（绝不落盘密码/验证码/令牌）。
     传 expect_gen 时若期间发生手动退出或会话世代变更，则放弃覆盖 manual_logout 状态。"""
     with LOCK:
         if expect_gen is not None and int(SESS.get("gen") or 0) != expect_gen:
             return False
-    now = round(time.time() if t is None else t)
+    now = round(UT.now() if t is None else t)
     aborted = False
 
     def f(d):
@@ -411,8 +461,8 @@ def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who:
                     return
         rl = d.setdefault("relogin", {})
         rl.update(tripped=True, tripped_at=now, tripped_why=why, tripped_kind=kind, manual_logout=False)
-        rl.pop("cooldown_until", None)
-        rl.pop("cooldown_why", None)
+        for k in ("cooldown_until", "cooldown_why", "backoff"):
+            rl.pop(k, None)
     F.edit_state("session_probe.json", f)
     if aborted:
         return False
@@ -420,34 +470,109 @@ def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who:
     return True
 
 
+def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None = None,
+                            expect_gen: int | None = None, advance: bool = True) -> dict | None:
+    """记录 B 类瞬态平台/网络故障退避状态（1h → 2h → 4h，最多自动重试 3 次，总跨度 7 小时；#934）。
+    - advance=True（后台自动续登触发）：递增 attempts；超过 3 次自动重试（第 4 次失败）升级为永久硬熔断 tripped（kind='backoff_exhausted'）；
+    - advance=False（手动重连或操作按需触发）：进入或保留退避态但不额外消耗自动重试配额；
+    - 严格受 expect_gen CAS 守卫，期间发生手动退出或会话变更则直接放弃写入并返回 None。"""
+    with LOCK:
+        if expect_gen is not None and int(SESS.get("gen") or 0) != expect_gen:
+            return None
+    now = round(UT.now() if t is None else t)
+    aborted = False
+    escalated = False
+    res: dict = {}
+
+    def f(d):
+        nonlocal aborted, escalated
+        if expect_gen is not None:
+            with LOCK:
+                if int(SESS.get("gen") or 0) != expect_gen:
+                    aborted = True
+                    return
+        rl = d.setdefault("relogin", {})
+        if not advance:
+            with LOCK:
+                mem_out = _is_mem_manual_logout()
+            cool_u = rl.get("cooldown_until")
+            in_disk_cool = bool(cool_u and float(cool_u) > now)
+            if mem_out or bool(rl.get("tripped")) or bool(rl.get("manual_logout")) or in_disk_cool:
+                aborted = True
+                return
+        prev = rl.get("backoff") if isinstance(rl.get("backoff"), dict) else {}
+        prev_n = int(prev.get("attempts") or 0)
+        new_n = (prev_n + 1) if advance else max(1, prev_n)
+        if advance and new_n > len(RELOGIN_BACKOFF_DELAYS):
+            escalated = True
+            err_msg = f"瞬态故障连续自动重试 {len(RELOGIN_BACKOFF_DELAYS)} 次仍失败（{why}），已升级熔断暂停自动续登"
+            rl.update(tripped=True, tripped_at=now, tripped_why=err_msg, tripped_kind="backoff_exhausted", manual_logout=False)
+            for k in ("backoff", "cooldown_until", "cooldown_why"):
+                rl.pop(k, None)
+            res.update(state="tripped", kind="backoff_exhausted", error=err_msg, at=now)
+            return
+        delay_s = RELOGIN_BACKOFF_DELAYS[min(new_n, len(RELOGIN_BACKOFF_DELAYS)) - 1]
+        next_at = now + delay_s
+        if not advance and prev_n > 0 and prev.get("next_retry_at") and float(prev["next_retry_at"]) > now:
+            next_at = round(float(prev["next_retry_at"]))
+        bo = {"attempts": new_n, "next_retry_at": next_at, "last_error": why, "at": now}
+        rl.update(tripped=False, manual_logout=False, backoff=bo)
+        for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why"):
+            rl.pop(k, None)
+        res.update(state="backoff", attempts=new_n, max_attempts=len(RELOGIN_BACKOFF_DELAYS),
+                   next_retry_at=next_at, last_error=why, at=now)
+
+    F.edit_state("session_probe.json", f)
+    if aborted:
+        return None
+    if escalated:
+        log_events([{"kind": "login", "who": who, "msg": f"平台自动续登已熔断：{res['error']}"}])
+    else:
+        log_events([{"kind": "login", "who": who,
+                     "msg": f"平台自动续登遇瞬态故障，进入退避自愈（第 {res['attempts']}/{res['max_attempts']} 次，下次重试 {fmt_time(res['next_retry_at'])}）：{why}"}])
+    return res
+
+
 def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.password,
                 client_factory=None, account: str | None = None, t: float | None = None,
-                clear_guard: bool = False, _locked: bool = False, wait_lock_s: float = 0.0) -> P.Client:
-    """全站唯一的 SCM 平台无感自动登录实现（#917）：
+                clear_guard: bool = False, _locked: bool = False, wait_lock_s: float = 0.0,
+                expect_gen: int | None = None) -> P.Client:
+    """全站唯一的 SCM 平台无感自动登录实现（#917/#934）：
     - 复用 platform.password 与 platform.save_session，不新增凭据配置，原文绝不落盘/打印/进 URL；
     - 与 start() / probe_session() / refresh_pools() 共用非阻塞互斥锁 _RELOGIN_LOCK，持锁后二次核对 op().active 防单会话互顶；
-    - 发起网络请求前捕获会话世代 gen0，发布结果前在 LOCK 内做 CAS 校验：若期间发生手动退出（logout(manual=True)）或会话变更，立即丢弃登录结果，绝不写 SESS、绝不存钥匙串、绝不覆盖 manual_logout；
-    - 先核对密码存在再建连接，无密码零平台请求直接熔断；单次失败立刻熔断并抛错，绝不自动重试。"""
+    - 发起状态检查与网络请求前先在 LOCK 内捕获会话世代 gen0（支持上层透传 expect_gen），发布结果或落盘失败状态前均在 LOCK 内做 CAS 校验：若期间发生手动退出（logout(manual=True)）或会话变更，立即丢弃结果绝不覆写；
+    - 先核对密码存在再建连接，无密码零平台请求直接熔断；失败按 _classify_relogin_error 二分：A 类确定性错误立即永久硬熔断，B 类瞬态故障按 1h → 2h → 4h 最多自动重试 3 次，全败升级硬熔断。"""
     if not _locked:
         got_lock = _RELOGIN_LOCK.acquire(timeout=wait_lock_s) if wait_lock_s > 0 else _RELOGIN_LOCK.acquire(blocking=False)
         if not got_lock:
-            raise P.PlatformError("正在自动登录平台，请稍候重试")
+            raise TransientBusyError("正在自动登录平台，请稍候重试")
     try:
         if trigger in ("auto", "manual") and (op().get("active") or DP.restarting()):
-            raise P.PlatformError("正在操作平台，跳过续登" if trigger == "auto" else "正在操作平台，等它做完")
-        now = time.time() if t is None else t
+            raise TransientBusyError("正在操作平台，跳过续登" if trigger == "auto" else "正在操作平台，等它做完")
+        now = UT.now() if t is None else t
+        _restore()
+        with LOCK:
+            cur_gen = int(SESS.get("gen") or 0)
+            if expect_gen is not None and cur_gen != expect_gen:
+                raise P.PlatformError("登录期间会话已退出或变更，已放弃写入")
+            if trigger == "auto" and _is_mem_manual_logout():
+                raise P.PlatformError("已手动退出平台登录，跳过自动续登")
+            gen0 = cur_gen
+        sess_chk = session(now, cfg)
+        cur_sess_ok = bool(sess_chk["logged_in"] and sess_chk["state"] == "ok")
         if trigger == "auto":
-            sess_chk = session(now, cfg)
             if sess_chk["tripped"]:
                 raise P.PlatformError("自动续登已熔断，跳过自动续登")
             if sess_chk["relogin_state"] == "cooldown":
                 raise P.PlatformError("自动续登冷却中，跳过自动续登")
+            if sess_chk["relogin_state"] == "backoff":
+                bo_chk = sess_chk.get("backoff") or {}
+                if bo_chk.get("next_retry_at") is not None and float(bo_chk["next_retry_at"]) > now:
+                    raise P.PlatformError("自动续登退避中，跳过自动续登")
             if sess_chk["manual_logout"]:
                 raise P.PlatformError("已手动退出平台登录，跳过自动续登")
             if sess_chk["state"] == "ok":
                 raise P.PlatformError("会话已恢复正常，跳过自动续登")
-        with LOCK:
-            gen0 = int(SESS.get("gen") or 0)
         url, user = platform_conf(cfg)
         try:
             pw = password(user)
@@ -463,11 +588,16 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
         try:
             code = cli.captcha()
             cli.login(user, pw, code)
-        except P.AuthError as x:
-            _trip_relogin(str(x), kind="auth_error", t=now, who=account, expect_gen=gen0)
-            raise
-        except (P.PlatformError, OSError) as x:
-            _trip_relogin(str(x), kind="error", t=now, who=account, expect_gen=gen0)
+        except (P.PlatformError, OSError, http.client.HTTPException) as x:
+            is_trans, err_kind = _classify_relogin_error(x)
+            if is_trans:
+                auto_en = bool(cfg.get("auto_relogin", True))
+                if trigger == "auto":
+                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, advance=True)
+                elif auto_en and not cur_sess_ok and sess_chk["relogin_state"] not in ("tripped", "manual_logout", "cooldown"):
+                    _record_relogin_backoff(str(x), t=now, who=account, expect_gen=gen0, advance=False)
+            else:
+                _trip_relogin(str(x), kind=err_kind, t=now, who=account, expect_gen=gen0)
             raise
         until = P.token_exp(cli.token, now)
         if until is not None and until - now <= 600:
@@ -501,7 +631,7 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
             d.pop("notified", None)
             rl = d.setdefault("relogin", {})
             rl.update(at=at, reason=reason, tripped=False, manual_logout=False)
-            for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why"):
+            for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why", "backoff"):
                 rl.pop(k, None)
             if clear_guard:
                 rl["kick_ts"] = []
@@ -543,7 +673,7 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
             user = None
     if user:
         P.drop_session(user)
-    at = round(time.time() if t is None else t)
+    at = round(UT.now() if t is None else t)
     if mark_expired:
         kind = lost_kind or "kicked"
         def upd(d):
@@ -564,10 +694,11 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
             if manual:
                 rl["manual_logout"] = True
                 rl["tripped"] = False
-                for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why"):
+                for k in ("tripped_at", "tripped_why", "tripped_kind", "cooldown_until", "cooldown_why", "backoff"):
                     rl.pop(k, None)
             else:
                 rl["manual_logout"] = False
+                rl.pop("backoff", None)
         F.edit_state("session_probe.json", upd)
     if was or manual:
         msg = f"{why}（{account}）" if manual and account else why
@@ -576,12 +707,12 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
 
 
 def reconnect(cfg: dict, *, password=P.password, client_factory=None, account: str | None = None, t: float | None = None) -> dict:
-    """无验证码一键恢复/重连平台（#917）：清熔断、冷却与手动退出标记并执行单次自动登录。"""
+    """无验证码一键恢复/重连平台（#917/#934）：在线态、退避态、熔断态与手动退出态均可立即重置并执行单次自动登录。"""
     if not LS.primary():
         raise P.PlatformError(f"重连平台没做：{LS.text()}")
     if op().get("active"):
         raise P.PlatformError("正在操作平台，等它做完")
-    now = time.time() if t is None else t
+    now = UT.now() if t is None else t
     _auto_login(cfg, reason="manual", trigger="manual", password=password,
                 client_factory=client_factory, account=account, t=now, clear_guard=True)
     return view(cfg, t=now)
@@ -2840,11 +2971,11 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
 
 def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float | None = None,
                       password=P.password, client_factory=None) -> dict:
-    """平台登录态自动续登调度（#917）：
+    """平台登录态自动续登调度（#917/#934）：
     - 仅主租约节点、开启 [fleet].auto_relogin、无在途平台操作且服务未准备重启时执行；
     - 覆盖三类触发：临期平滑换新令牌（until - now <= lead_h）、已掉线自动恢复（expired）、启动后无会话初始化登录（none 且非手动退出）；
     - 防异地登录死循环互踢：短于 cool_min 分钟再掉线立即进入冷却暂停，2 小时窗口内掉线续登满 RELOGIN_STORM_MAX 次后再掉线升级熔断；
-    - 单次失败立刻熔断绝不自动重试，待人工排查后由无验证码重连或主动平台操作恢复。"""
+    - 失败原因二分：A 类确定性错误立即永久硬熔断（0 重试），B 类瞬态平台/网络故障按 1h → 2h → 4h 退避最多自动重试 3 次，全败升级硬熔断。"""
     if not LS.primary():
         return {"action": "skip", "reason": "standby"}
     cfg = cfg if cfg is not None else F.conf()
@@ -2863,7 +2994,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
     try:
         if op().get("active") or DP.restarting():
             return {"action": "skip", "reason": "op_active"}
-        now = time.time() if t is None else t
+        now = UT.now() if t is None else t
         _restore()
         with LOCK:
             gen0 = int(SESS.get("gen") or 0)
@@ -2874,6 +3005,11 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
             return {"action": "skip", "reason": "cooldown"}
         if sess["manual_logout"]:
             return {"action": "skip", "reason": "manual_logout"}
+        if sess["relogin_state"] == "backoff":
+            bo = sess.get("backoff") or {}
+            nxt = bo.get("next_retry_at")
+            if nxt is not None and float(nxt) > now:
+                return {"action": "skip", "reason": "backoff", "attempts": bo.get("attempts", 0), "next_retry_at": nxt}
         st = sess["state"]
         if st == "ok":
             return {"action": "skip", "reason": "ok"}
@@ -2927,10 +3063,13 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
                 return {"action": "skip", "reason": "min_gap"}
             reason = "init"
         try:
-            _auto_login(cfg, reason=reason, trigger="auto", password=password, client_factory=client_factory, t=now, _locked=True)
-        except (P.PlatformError, OSError) as x:
+            _auto_login(cfg, reason=reason, trigger="auto", password=password, client_factory=client_factory,
+                        t=now, _locked=True, expect_gen=gen0)
+        except (P.PlatformError, OSError, http.client.HTTPException) as x:
             err = str(x)
-            if "正在自动登录平台" in err:
+            if isinstance(x, TransientBusyError) or "正在自动登录平台" in err:
+                if "正在操作平台" in err:
+                    return {"action": "skip", "reason": "op_active"}
                 return {"action": "skip", "reason": "busy"}
             if "正在操作平台" in err:
                 return {"action": "skip", "reason": "op_active"}
@@ -2940,8 +3079,22 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
                 return {"action": "skip", "reason": "tripped"}
             if "自动续登冷却中，跳过" in err:
                 return {"action": "skip", "reason": "cooldown"}
+            if "自动续登退避中，跳过" in err:
+                return {"action": "skip", "reason": "backoff"}
             if "会话已恢复正常，跳过" in err:
                 return {"action": "skip", "reason": "ok"}
+            with LOCK:
+                gen_changed = int(SESS.get("gen") or 0) != gen0
+            after_s = session(now, cfg)
+            if gen_changed:
+                if after_s["manual_logout"]:
+                    return {"action": "skip", "reason": "manual_logout"}
+                if after_s["state"] == "ok":
+                    return {"action": "skip", "reason": "ok"}
+            if after_s["relogin_state"] == "backoff" and after_s.get("backoff"):
+                bo = after_s["backoff"]
+                return {"action": "backoff", "reason": reason, "attempts": bo["attempts"],
+                        "next_retry_at": bo["next_retry_at"], "error": err}
             return {"action": "failed", "reason": reason, "error": err}
         return {"action": "ok", "reason": reason}
     finally:
@@ -2949,8 +3102,9 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
 
 
 def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None) -> list[str]:
-    """平台登录态节制提醒（#319、#748、#917）：
+    """平台登录态节制提醒（#319、#748、#917、#934）：
     - 自动续登已熔断（tripped）：按 tripped:<tripped_at> 去重推一次性告警（无密码且未开自动运维且无临期主机且未曾登录时不打扰）；
+    - 自动续登退避自愈（backoff）：首次瞬态失败（attempts == 1）仅在存在 24h 内临期主机时立即推送，否则静默仅页面黄条展示；连续失败 >= 2 次立即按轮次去重推送；
     - 自动续登处于异地互踢冷却（cooldown）：按 cooldown:<cooldown_until> 去重推一次性告警；
     - 自动续登关闭或手动退出时，沿用临期/失效/未登录节制提醒，引导一键重连或开启自动续登（不再出现手动补登/验证码文案）。"""
     if not LS.primary():
@@ -2958,7 +3112,7 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     cfg = cfg if cfg is not None else F.conf()
     if not cfg:
         return []
-    now = time.time() if t is None else t
+    now = UT.now() if t is None else t
     sess = session(now, cfg)
     st = sess["state"]
     rl_st = sess["relogin_state"]
@@ -2997,6 +3151,20 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         return _emit(
             f"tripped:{round(sess.get('tripped_at') or 0)}",
             f"平台自动续登已熔断：{why}{due_tail}；请排查后到看板点「重新连接」恢复",
+        )
+    if rl_st == "backoff":
+        bo = sess.get("backoff") or {}
+        att = int(bo.get("attempts") or 0)
+        mx = int(bo.get("max_attempts") or len(RELOGIN_BACKOFF_DELAYS))
+        next_at = bo.get("next_retry_at")
+        why = bo.get("last_error") or "瞬态网络或平台故障"
+        if att <= 1 and not due:
+            return []
+        next_txt = f"将于 {fmt_time(next_at)} 自动重试" if next_at else "待自动重试"
+        nkey = f"backoff:{att}:{round(next_at or 0)}{':due' if (att <= 1 and due) else ''}"
+        return _emit(
+            nkey,
+            f"平台自动续登遇瞬态故障（第 {att}/{mx} 次，{next_txt}）：{why}{due_tail}；可等待自动恢复或到看板点「重新连接」",
         )
     if rl_st == "cooldown":
         why = sess.get("cooldown_why") or "短时间内被异地登录踢下线"
@@ -3642,6 +3810,8 @@ def _auto_renew_blocked(cfg: dict | None, ar: dict, sess: dict, now: float,
         if not logged_in:
             if sess.get("tripped"):
                 out[sid] = "平台自动续登已熔断"
+            elif sess.get("relogin_state") == "backoff":
+                out[sid] = "平台自动续登退避重试中"
             elif sess.get("relogin_state") == "cooldown":
                 out[sid] = "平台自动续登冷却中"
             elif sess.get("manual_logout"):
@@ -3713,7 +3883,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
     - 在途平台操作期间不并发碰平台，返回上次缓存；
     - 非阻塞互斥锁防止并发请求穿透冷却；
     - 冷却节流 POOL_REFRESH_COOL_S 秒；
-    - 无会话或令牌距过期 ≤ 600s 时调用唯一 _auto_login 按需无感登录一次（单次失败即熔断返回错误，绝不重试）；
+    - 无会话或令牌距过期 ≤ 600s 时调用唯一 _auto_login 按需无感登录一次（确定性错误立即熔断，瞬态故障进入退避并返回错误，绝不连刷重试）；
     - 遇 AuthError 并发核对后立即 logout(..., mark_expired=True) 绝不重试；网络/平台错返回错误与缓存绝不重试。"""
     LS.need("刷新资源池余量")
     now = time.time() if t is None else t
