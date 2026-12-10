@@ -1417,448 +1417,516 @@ class Handler(BaseHTTPRequestHandler):
         return who if ok else False
 
     def _own(self, r: Route, path: str, who: U.Ident) -> bool:
-        """普通用户按对象核（#167，路由表的 own 列）：项目要是他的（users.need_project）、主机要开给他（need_host）、清单登记要是他项目的（need_reg、need_list）。
-        不行抛 users.Denied(403)；请求体不是 JSON 对象时已回 400、返回 False。管理员、读的路由（没写 own）不核；没写 own 的写路由普通用户一律 403。
-        对象鉴权只在这里定（#19）：项目的主人、登记新项目的名额（need_room）、暂停是不是他下的（need_pause）当场核一次，同一份记成 self.guard(主机)，
+        """对象级鉴权单源表驱动分派（#167、#19、#897 7c）：按路由表的 own 列查 OWN_HANDLERS 分派至对应 _own_* 方法。
+        不行抛 users.Denied(403)；请求体不是 JSON 对象时已回 400、返回 False。管理员、读的路由（没写 own）不核；没写 own 或未登记策略的写路由普通用户一律 403。
+        项目的主人、登记新项目的名额（need_room）、暂停是不是本人所下（need_pause）当场核一次，同一份记成 self.guard(主机)，
         要在锁里再核的业务函数（推配置、改配置、归档、恢复的 check_owner，调度卡与命令行的暂停）都调它，不各自另写。"""
-        if r.own == "ext_host":                        # 外部主机双入口（#114/#479）：管理员走 can_ops，且与普通用户一样经 need_external_host 拦截他人私有机
-            if who.role == "admin" and not U.can_ops(who, self.entry):
-                raise U.Denied(403, "管理员操作外部主机需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
-            m = EXT_HOST_PATH.fullmatch(path) or EXT_HOST_ACT.fullmatch(path)
-            if m:
-                U.need_external_host(who, unquote(m[1]))
-            return True
-        if r.own == "worker_ctrl":                     # worker start/stop/limit 双路径鉴权（#483/#481）：个人主机严格仅机主本人可管（被共享管理员一律 403）
-            sub = path.rsplit("/", 1)[-1]
-            body = self._body()
-            if body is None:
-                return False
-            hid = str(body.get("host") or "").strip()
-            if who.role == "admin":
-                if sub == "start":
-                    if self.entry != "lan":
-                        raise U.Denied(404, "这项操作要在内网入口做")
-                    if "deploy" not in who.scopes:
-                        raise U.Denied(403, "这个令牌没有「部署」或「管理员」权限：请在内网入口使用管理员令牌（labmon login --admin）")
-                elif "admin" not in who.scopes:
-                    raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
-                if hid:
-                    U.need_host_manage(who, hid)
+        if r.own is None:
+            if who.role == "admin" or r.method == "GET":
                 return True
-            if sub in ("stop", "limit") and hid:
-                eph = EP.active_agent_host(hid)
-                if eph is not None and U.owns(who, str(eph.get("project") or "")):
-                    return True
-            U.need_external_host(who, hid)
+            raise U.Denied(403, "这件事只有管理员能做：普通用户只能动自己的项目、用开给自己的主机")
+        fn = OWN_HANDLERS.get(r.own)
+        if fn is None:
+            raise U.Denied(403, "这件事只有管理员能做：普通用户只能动自己的项目、用开给自己的主机")
+        return getattr(self, fn)(r, path, who)
+
+    def _own_self(self, r: Route, path: str, who: U.Ident) -> bool:
+        return True
+
+    def _own_ext_host(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 外部主机双入口（#114/#479）：管理员走 can_ops，且与普通用户一样经 need_external_host 拦截他人私有机
+        if who.role == "admin" and not U.can_ops(who, self.entry):
+            raise U.Denied(403, "管理员操作外部主机需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
+        m = EXT_HOST_PATH.fullmatch(path) or EXT_HOST_ACT.fullmatch(path)
+        if m:
+            U.need_external_host(who, unquote(m[1]))
+        return True
+
+    def _own_worker_ctrl(self, r: Route, path: str, who: U.Ident) -> bool:
+        # worker start/stop/limit 双路径鉴权（#483/#481）：个人主机严格仅机主本人可管（被共享管理员一律 403）
+        sub = path.rsplit("/", 1)[-1]
+        body = self._body()
+        if body is None:
+            return False
+        hid = _str_field(body, "host").strip()
+        if who.role == "admin":
+            if sub == "start":
+                if self.entry != "lan":
+                    raise U.Denied(404, "这项操作要在内网入口做")
+                if "deploy" not in who.scopes:
+                    raise U.Denied(403, "这个令牌没有「部署」或「管理员」权限：请在内网入口使用管理员令牌（labmon login --admin）")
+            elif "admin" not in who.scopes:
+                raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
+            if hid:
+                U.need_host_manage(who, hid)
             return True
-        if r.own == "drain":                           # drain/undrain 双路径鉴权（#739）：管理员要求 admin 作用域+need_host_manage，普通用户仅限本人项目的活跃临时 Agent 主机
-            body = self._body()
-            if body is None:
-                return False
-            hid = str(body.get("target") or "").strip()
-            if who.role == "admin":
-                if "admin" not in who.scopes:
-                    raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
-                if hid:
-                    U.need_host_manage(who, hid)
-                return True
-            eph = EP.active_agent_host(hid) if hid else None
+        if sub in ("stop", "limit") and hid:
+            eph = EP.active_agent_host(hid)
             if eph is not None and U.owns(who, str(eph.get("project") or "")):
                 return True
-            raise U.Denied(403, "这件事只有管理员能做（普通用户仅可 drain 本人项目的临时 Agent 主机）")
-        if r.own == "fleet_manage":                    # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
-            if who.role == "admin":
-                if not U.can_ops(who, self.entry):
-                    raise U.Denied(403, "管理员代切换组员服务器接入需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
-                return True
-            body = self._body()
-            if body is None:
-                return False
-            U.need_holder(who, str(body.get("id") or ""))
-            return True
-        if r.own == "ephemeral_stop":                  # 临时主机单向远程停止（#288、#444）：管理员或该实例所属项目的主人；不存在或非本人统一 403 防枚举
-            if who.role == "admin":
-                return True
-            m = EPHEMERAL_STOP_PATH.fullmatch(path)
-            hid = unquote(m[1]) if m else ""
-            pid = EP.owner_project(hid)
-            if pid is None:
-                raise U.Denied(403, "只能停止自己项目的临时主机")
-            U.need_project(who, pid)
-            return True
-        if r.own == "ephemeral_cleanup":               # 清理已结束临时主机记录（#366）：管理员或所属项目主人
-            if who.role == "admin":
-                return True
-            body = self._body()
-            if body is None:
-                return False
-            hid = body.get("host_id")
-            if isinstance(hid, str) and hid.strip():
-                pid = EP.owner_project(hid.strip())
-                if pid is not None:
-                    U.need_project(who, pid)
-            proj = body.get("project")
-            if isinstance(proj, str) and proj.strip():
-                U.need_project(who, proj.strip())
-            return True
+        U.need_external_host(who, hid)
+        return True
+
+    def _own_drain(self, r: Route, path: str, who: U.Ident) -> bool:
+        # drain/undrain 双路径鉴权（#739）：管理员要求 admin 作用域+need_host_manage，普通用户仅限本人项目的活跃临时 Agent 主机
+        body = self._body()
+        if body is None:
+            return False
+        hid = _str_field(body, "target").strip()
         if who.role == "admin":
-            # 管理员同样严禁使用他人未共享私有机（#479），且在被共享的他人个人主机上仅限操作本人项目（#481，全量委托 users 唯一判定与 queuectl.check_cross_project）
-            _adm_projs_cache: list[set[str] | None] = [None]
-            _uh_cache: list[dict[str, dict] | None] = [None]
-
-            def _hcfg(hid_chk: str) -> dict | None:
-                if not hid_chk or is_entry(hid_chk):
-                    return None
-                if _uh_cache[0] is None:
-                    _uh_cache[0] = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
-                return _uh_cache[0].get(hid_chk) or EP.active_agent_host(hid_chk)
-
-            def _own_projs() -> set[str]:
-                if _adm_projs_cache[0] is None:
-                    _adm_projs_cache[0] = U.admin_projects(who)
-                return _adm_projs_cache[0]
-
-            def _check_cross_in_scope(hid_t: str, root_t: str, jobs_t: str, pid_t: str, snap_t: dict, conflict_code: int = 409) -> None:
-                tp = QCTL.pool_for_target(hid_t, who=who)
-                if tp and (is_entry(hid_t)):
-                    t_home, t_sa = tp.get("worker_home"), False
-                else:
-                    hc_t = _hcfg(hid_t)
-                    t_home = hc_t.get("worker_home") if hc_t else None
-                    t_sa = bool(hc_t and CP.host_caps(hc_t).home[0] != "shared")
-                try:
-                    QCTL.check_cross_project(root_t, jobs_t, pid_t, snap_t, home=t_home, host=hid_t, standalone=t_sa)
-                except QCTL.QueueError as e:
-                    raise U.Denied(conflict_code if e.code == 409 else e.code, e.msg) from e
-
-            if r.own == "queue":
-                if r.method == "GET":
-                    qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                    qh = (qs.get("host") or "").strip()
-                    if qh and not (is_entry(qh)):
-                        U.need_host(who, qh)
-                        U.need_host_project(who, qh, (qs.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
-                else:
-                    body = self._body()
-                    if body is None:
-                        return False
-                    hs_chk = [str(body.get("from_host") or "").strip(), str(body.get("to_host") or "").strip()] \
-                        if path == "/api/queue/move" else [str(body.get("host") or "").strip()]
-                    for qh in hs_chk:
-                        if qh and not (is_entry(qh)):
-                            U.need_host(who, qh)
-                            U.need_host_project(who, qh, str(body.get("project") or "").strip(), host_cfg=_hcfg(qh), own_projs=_own_projs())
-            elif r.own in ("worker", "init", "override", "reg"):
-                body = self._body()
-                if body is None:
-                    return False
-                s = lambda k: str(body.get(k) or "")   # noqa: E731
-                if r.own == "worker":
-                    sub = path.rsplit("/", 1)[-1]
-                    hid = s("host")
-                    if hid and not (sub == "reset-hist" and hid == "all") and not (is_entry(hid)):
-                        U.need_host(who, hid)
-                        hc = _hcfg(hid)
-                        if U.is_non_owner_personal(who, hc):
-                            args = _worker_args(sub, body)
-                            if sub == "clean":
-                                pid_c = s("project").strip()
-                                if not pid_c:
-                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker clean 必须通过 --project 指定自己的项目")
-                                U.need_host_project(who, hid, pid_c, host_cfg=hc, own_projs=_own_projs())
-                            elif sub == "fit":
-                                pid_f = s("project").strip()
-                                if not pid_f:
-                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker fit 必须通过 --project 指定自己的项目")
-                                U.need_host_project(who, hid, pid_f, host_cfg=hc, own_projs=_own_projs())
-                                if body.get("list") and len(args) == 2:
-                                    _check_cross_in_scope(hid, args[0], args[1], pid_f, snapshot(), conflict_code=403)
-                            elif sub == "add":
-                                pid_a = s("project").strip()
-                                if not pid_a:
-                                    raise U.Denied(403, "在他人共享的个人主机上运行 worker add 必须通过 --project 指定自己的项目")
-                                U.need_host_project(who, hid, pid_a, host_cfg=hc, own_projs=_own_projs())
-                                if len(args) == 2:
-                                    _check_cross_in_scope(hid, args[0], args[1], pid_a, snapshot(), conflict_code=409)
-                            elif sub == "rm":
-                                if len(args) == 2:
-                                    ps = U.reg_projects(snapshot(), args[0], args[1], hid)
-                                    if not ps or len(ps) != 1 or not U.can_host_project(who, hc, next(iter(ps)), own_projs=_own_projs()):
-                                        raise U.Denied(403, f"在他人共享的个人主机 {hid} 上只能移除你自己项目的队列登记")
-                                    body["project"] = next(iter(ps))
-                            elif sub == "reset-hist":
-                                U.need_host_project(who, hid, s("project"), host_cfg=hc, own_projs=_own_projs())
-                elif r.own == "init":
-                    if s("host"):
-                        U.need_host(who, s("host"))
-                elif r.own == "override":
-                    ov_hosts = _strings(body, "hosts")
-                    for h in ov_hosts:
-                        U.need_host(who, h)
-                        U.need_host_project(who, h, s("target"), host_cfg=_hcfg(h), own_projs=_own_projs())
-                elif r.own == "reg":
-                    items = _reg_items(body, move=path.endswith("/move"))
-                    snap_r = snapshot()
-                    if path.endswith("/move"):
-                        to_h = s("to")
-                        to_cfg = None
-                        if to_h and not (is_entry(to_h)):
-                            U.need_host(who, to_h)
-                            to_cfg = _hcfg(to_h)
-                        for it in items:
-                            fh = it.get("host") or ""
-                            fh_cfg = None
-                            if fh and not (is_entry(fh)):
-                                U.need_host(who, fh)
-                                fh_cfg = _hcfg(fh)
-                            if U.is_non_owner_personal(who, to_cfg) or U.is_non_owner_personal(who, fh_cfg):
-                                pid_r = str(it.get("project") or "")
-                                if U.is_non_owner_personal(who, to_cfg):
-                                    U.need_host_project(who, to_h, pid_r, host_cfg=to_cfg, own_projs=_own_projs())
-                                if U.is_non_owner_personal(who, fh_cfg):
-                                    U.need_host_project(who, fh, pid_r, host_cfg=fh_cfg, own_projs=_own_projs())
-                                root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
-                                if fh and root_r and jobs_r:
-                                    ps = U.reg_projects(snap_r, root_r, jobs_r, fh)
-                                    if not ps or ps != {pid_r}:
-                                        raise U.Denied(403, f"在他人共享的个人主机上只能搬移你自己项目的真实登记（{jobs_r}）")
-                                if to_h and root_r and jobs_r:
-                                    _check_cross_in_scope(to_h, root_r, jobs_r, pid_r, snap_r, conflict_code=409)
-                    else:
-                        hid_r = s("host")
-                        hc_r = None
-                        if hid_r and not (is_entry(hid_r)):
-                            U.need_host(who, hid_r)
-                            hc_r = _hcfg(hid_r)
-                        if U.is_non_owner_personal(who, hc_r):
-                            pid_r = s("project").strip()
-                            U.need_host_project(who, hid_r, pid_r, host_cfg=hc_r, own_projs=_own_projs())
-                            for it in items:
-                                root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
-                                ps = U.reg_projects(snap_r, root_r, jobs_r, hid_r) if (root_r and jobs_r) else set()
-                                if not ps or ps != {pid_r}:
-                                    raise U.Denied(403, f"在他人共享的个人主机 {hid_r} 上只能移除你自己项目的真实登记")
+            if "admin" not in who.scopes:
+                raise U.Denied(403, "这个令牌没有「管理员」权限：请使用管理员令牌（labmon login --admin）")
+            if hid:
+                U.need_host_manage(who, hid)
             return True
-        if r.own == "self" or (r.own is None and r.method == "GET"):
+        eph = EP.active_agent_host(hid) if hid else None
+        if eph is not None and U.owns(who, str(eph.get("project") or "")):
             return True
-        if r.own is None:
-            raise U.Denied(403, "这件事只有管理员能做：普通用户只能动自己的项目、用开给自己的主机")
-        if r.own in ("path", "new"):
-            m = PATH_PID.fullmatch(path)
-            pid, new = unquote(m[1]) if m else "", r.own == "new"
+        raise U.Denied(403, "这件事只有管理员能做（普通用户仅可 drain 本人项目的临时 Agent 主机）")
 
-            def guard(host=None):
-                U.need_project(who, pid, new_ok=new)
-                if new and r.method == "PUT":            # 第一次推就登记（#161）：名下项目的名额（#18）
-                    U.need_room(who, pid)
-            self._guard(guard)
-            return True
-        if r.own == "fleet_srv":                       # 本人持有服务器的曲线（#211）：非本人持有或不存在一律 403（防 ID 枚举）
-            sid = unquote(path[len("/fleet/"):-len(".json")])
-            try:
-                cfg = F.conf()
-                U.need_holder(who, sid, cfg)
-                if not FV.known(sid, cfg):
-                    raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
-            except (U.Denied, ConfigError):
-                raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
-            return True
-        if r.own == "queue":                           # 受控队列 API（#304、#902）：普通用户只能读/改本人项目与有权使用的主机/池，孤儿池仅放行本项目收尾入口
-            def _need_target_host(hid: str, *, allow_orphan_running: bool = False, allow_orphan_reg: bool = False,
-                                  root: str | None = None, jobs: str | None = None) -> None:
-                if not hid:
-                    return
-                if hid == DOMAIN:
-                    U.need_host(who, hid)
-                    return
-                if is_entry(hid):
-                    try:
-                        pt = QCTL.resolve_pool_target(
-                            who, pid, hid,
-                            allow_orphan_running=allow_orphan_running,
-                            allow_orphan_reg=allow_orphan_reg,
-                            root=root, jobs=jobs,
-                        )
-                    except QCTL.QueueError as e:
-                        raise U.Denied(e.code, e.msg) from e
-                    if not pt["orphan"]:
-                        U.need_host(who, pt["host_id"])
-                else:
-                    U.need_host(who, hid)
-            if r.method == "GET":
-                qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-                pid = (qs.get("project") or "").strip()
-                if not pid:
-                    raise U.Denied(400, "缺少 project 参数")
-                U.need_project(who, pid)
-                _need_target_host(
-                    (qs.get("host") or "").strip(),
-                    allow_orphan_reg=path in ("/api/queue/ls", "/api/queue/log"),
-                    root=(qs.get("root") or "").strip() or None,
-                    jobs=(qs.get("jobs") or "").strip() or None,
-                )
-                return True
-            body = self._body()
-            if body is None:
-                return False
-            pid = str(body.get("project") or "").strip()
-            if not pid:
-                raise U.Denied(400, "缺少 project 参数")
-            U.need_project(who, pid)
-            if path == "/api/queue/move":
-                _need_target_host(
-                    str(body.get("from_host") or "").strip(),
-                    allow_orphan_reg=True,
-                    root=str(body.get("from_root") or "").strip() or None,
-                    jobs=str(body.get("from_jobs") or "").strip() or None,
-                )
-                _need_target_host(str(body.get("to_host") or "").strip())
-            else:
-                _need_target_host(
-                    str(body.get("host") or "").strip(),
-                    allow_orphan_running=(path == "/api/queue/kill"),
-                    allow_orphan_reg=(path == "/api/queue/rm"),
-                    root=str(body.get("root") or "").strip() or None,
-                    jobs=str(body.get("jobs") or "").strip() or None,
-                )
+    def _own_fleet_manage(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 组员服务器切换接入调度 / 仅监控（#224）：持有人本人或具平台操作许可的管理员
+        if who.role == "admin":
+            if not U.can_ops(who, self.entry):
+                raise U.Denied(403, "管理员代切换组员服务器接入需在内网入口或开启公网平台操作（命令行需 admin 令牌）")
             return True
         body = self._body()
         if body is None:
             return False
-        s = lambda k: str(body.get(k) or "")   # noqa: E731
-        if r.own == "report":
-            pid = _report_text(body, "project", "项目", 128)
-            hid = _report_text(body, "host", "主机", 128)
-            if pid:
-                U.need_project(who, pid)
-            if hid:
-                if is_entry(hid):
-                    try:
-                        p = resolve_pool(hid, who=who)
-                    except ConfigError as e:
-                        raise U.Denied(400, str(e)) from e
-                    if p is None:
-                        raise U.Denied(403, "只能报告你可见的主机")
-                elif hid not in U.access(who).hosts:
-                    raise U.Denied(403, "只能报告你可见的主机")
-        elif r.own == "body":                          # 调度卡、项目「管理」：暂停与恢复另核是不是他下的（项目级的，#16）
-            pid, pause = s("project"), path in ("/sched/pause", "/sched/resume")
+        U.need_holder(who, _str_field(body, "id"))
+        return True
 
-            def guard(host=None):
+    def _own_ephemeral_stop(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 临时主机单向远程停止（#288、#444）：管理员或该实例所属项目的主人；不存在或非本人统一 403 防枚举
+        if who.role == "admin":
+            return True
+        m = EPHEMERAL_STOP_PATH.fullmatch(path)
+        hid = unquote(m[1]) if m else ""
+        pid = EP.owner_project(hid)
+        if pid is None:
+            raise U.Denied(403, "只能停止自己项目的临时主机")
+        U.need_project(who, pid)
+        return True
+
+    def _own_ephemeral_cleanup(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 清理已结束临时主机记录（#366）：管理员或所属项目主人
+        if who.role == "admin":
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        hid = body.get("host_id")
+        if isinstance(hid, str) and hid.strip():
+            pid = EP.owner_project(hid.strip())
+            if pid is not None:
                 U.need_project(who, pid)
-                if pause:
-                    U.need_pause(who, pid)
-            self._guard(guard)
-        elif r.own == "init":
-            hid = s("host")
+        proj = body.get("project")
+        if isinstance(proj, str) and proj.strip():
+            U.need_project(who, proj.strip())
+        return True
+
+    def _own_path(self, r: Route, path: str, who: U.Ident) -> bool:
+        if who.role == "admin":
+            return True
+        m = PATH_PID.fullmatch(path)
+        pid, new = unquote(m[1]) if m else "", r.own == "new"
+
+        def guard(host=None):
+            U.need_project(who, pid, new_ok=new)
+            if new and r.method == "PUT":                # 第一次推就登记（#161）：名下项目的名额（#18）
+                U.need_room(who, pid)
+        self._guard(guard)
+        return True
+
+    def _own_fleet_srv(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 本人持有服务器的曲线（#211）：非本人持有或不存在一律 403（防 ID 枚举）
+        if who.role == "admin":
+            return True
+        sid = unquote(path[len("/fleet/"):-len(".json")])
+        try:
+            cfg = F.conf()
+            U.need_holder(who, sid, cfg)
+            if not FV.known(sid, cfg):
+                raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
+        except (U.Denied, ConfigError):
+            raise U.Denied(403, "只有持有人本人和管理员能看这台服务器的曲线")
+        return True
+
+    def _own_admin_queue(self, r: Route, path: str, who: U.Ident) -> bool:
+        ctx = _AdminOwnCtx(who)
+        if r.method == "GET":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            qh = (qs.get("host") or "").strip()
+            if qh and not is_entry(qh):
+                U.need_host(who, qh)
+                U.need_host_project(who, qh, (qs.get("project") or "").strip(), host_cfg=ctx.hcfg(qh), own_projs=ctx.own_projs())
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        hs_chk = [_str_field(body, "from_host").strip(), _str_field(body, "to_host").strip()] \
+            if path == "/api/queue/move" else [_str_field(body, "host").strip()]
+        for qh in hs_chk:
+            if qh and not is_entry(qh):
+                U.need_host(who, qh)
+                U.need_host_project(who, qh, _str_field(body, "project").strip(), host_cfg=ctx.hcfg(qh), own_projs=ctx.own_projs())
+        return True
+
+    def _own_queue(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 受控队列 API（#304、#479、#481、#902）：管理员严禁使用他人私有机并在共享个人机上限本人项目；普通用户只能读/改本人项目与有权主机/池（孤儿池放行本项目收尾）
+        if who.role == "admin":
+            return self._own_admin_queue(r, path, who)
+
+        def _need_target_host(hid: str, *, allow_orphan_running: bool = False, allow_orphan_reg: bool = False,
+                              root: str | None = None, jobs: str | None = None) -> None:
+            if not hid:
+                return
+            if hid == DOMAIN:
+                U.need_host(who, hid)
+                return
+            if is_entry(hid):
+                try:
+                    pt = QCTL.resolve_pool_target(
+                        who, pid, hid,
+                        allow_orphan_running=allow_orphan_running,
+                        allow_orphan_reg=allow_orphan_reg,
+                        root=root, jobs=jobs,
+                    )
+                except QCTL.QueueError as e:
+                    raise U.Denied(e.code, e.msg) from e
+                if not pt["orphan"]:
+                    U.need_host(who, pt["host_id"])
+            else:
+                U.need_host(who, hid)
+        if r.method == "GET":
+            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            pid = (qs.get("project") or "").strip()
+            if not pid:
+                raise U.Denied(400, "缺少 project 参数")
+            U.need_project(who, pid)
+            _need_target_host(
+                (qs.get("host") or "").strip(),
+                allow_orphan_reg=path in ("/api/queue/ls", "/api/queue/log"),
+                root=(qs.get("root") or "").strip() or None,
+                jobs=(qs.get("jobs") or "").strip() or None,
+            )
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        pid = _str_field(body, "project").strip()
+        if not pid:
+            raise U.Denied(400, "缺少 project 参数")
+        U.need_project(who, pid)
+        if path == "/api/queue/move":
+            _need_target_host(
+                _str_field(body, "from_host").strip(),
+                allow_orphan_reg=True,
+                root=_str_field(body, "from_root").strip() or None,
+                jobs=_str_field(body, "from_jobs").strip() or None,
+            )
+            _need_target_host(_str_field(body, "to_host").strip())
+        else:
+            _need_target_host(
+                _str_field(body, "host").strip(),
+                allow_orphan_running=(path == "/api/queue/kill"),
+                allow_orphan_reg=(path == "/api/queue/rm"),
+                root=_str_field(body, "root").strip() or None,
+                jobs=_str_field(body, "jobs").strip() or None,
+            )
+        return True
+
+    def _own_report(self, r: Route, path: str, who: U.Ident) -> bool:
+        if who.role == "admin":
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        pid = _report_text(body, "project", "项目", 128)
+        hid = _report_text(body, "host", "主机", 128)
+        if pid:
+            U.need_project(who, pid)
+        if hid:
             if is_entry(hid):
                 try:
                     p = resolve_pool(hid, who=who)
                 except ConfigError as e:
                     raise U.Denied(400, str(e)) from e
-                U.need_host(who, p["host_id"] if p else hid)
-            else:
-                U.need_host(who, hid)
-        elif r.own == "wait":                          # 等的任务（项目/任务）也只许他自己项目的
-            U.need_project(who, s("project"))
-            for j in _strings(body, "jobs"):
-                U.need_project(who, WT.job_key(j, s("project"))[0])
-        elif r.own == "override":                      # 暂停与优先（#16、#27、#535、#902）：项目归这人所有，--host 只许用有权主机（pause/resume 支持退池与孤儿池收尾展开）；暂停与恢复另核是否由这人所下（users.need_pause）
-            verb = path.rsplit("/", 1)[-1]
-            pid, pause, hosts = s("target"), verb in ("pause", "resume"), _strings(body, "hosts")
-            draining_hosts: set[str] = set()
-            if hosts:
-                try:
-                    hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, pid, hosts, verb=verb)
-                except QCTL.QueueError as e:
-                    raise U.Denied(e.code, e.msg) from e
-            for h in hosts:
-                if h not in draining_hosts:
-                    U.need_host(who, h)
+                if p is None:
+                    raise U.Denied(403, "只能报告你可见的主机")
+            elif hid not in U.access(who).hosts:
+                raise U.Denied(403, "只能报告你可见的主机")
+        return True
 
-            def guard(host=None):
-                U.need_project(who, pid)
-                if pause:
-                    U.need_pause(who, pid, host)
-            self._guard(guard, hosts)
-        elif r.own == "worker":
-            sub = path.rsplit("/", 1)[-1]
-            args = _worker_args(sub, body)
-            hid = s("host")
-            p, rm_checked = None, False
-            if sub == "reset-hist" and hid == "all":
-                pass
-            elif hid == DOMAIN:                         # 域（#671 B4）不是主机：add 核项目与清单，rm 核这条域登记归他的项目（下面）
-                pass
-            elif is_entry(hid):
-                res_err = None
-                try:
-                    p = resolve_pool(hid, who=who)
-                except ConfigError as e:
-                    res_err = e
-                if sub == "rm" and p is None and len(args) == 2:
-                    # 命名池已被强制删除时，允许普通用户经 need_reg 撤回自己项目在该池的残留登记
-                    target_h = PO.locate(*args, pid=pool_id_of(hid))
-                    if PO.reg_home(target_h, *args) or not is_pool_id(target_h):
-                        body["project"] = U.need_reg(who, target_h, *args)
-                        rm_checked = True
-                    elif res_err is not None:
-                        raise U.Denied(400, str(res_err)) from res_err
-                    else:
-                        U.need_host(who, hid)
-                else:
-                    if res_err is not None:
-                        raise U.Denied(400, str(res_err)) from res_err
-                    U.need_host(who, p["host_id"] if p else hid)
-            else:
+    def _own_body(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 调度卡、项目「管理」：暂停与恢复另核是不是本人所下（项目级的，#16）
+        if who.role == "admin":
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        pid, pause = _str_field(body, "project"), path in ("/sched/pause", "/sched/resume")
+
+        def guard(host=None):
+            U.need_project(who, pid)
+            if pause:
+                U.need_pause(who, pid)
+        self._guard(guard)
+        return True
+
+    def _own_init(self, r: Route, path: str, who: U.Ident) -> bool:
+        body = self._body()
+        if body is None:
+            return False
+        hid = _str_field(body, "host")
+        if who.role == "admin":
+            if hid:
                 U.need_host(who, hid)
-            if sub == "add":
-                U.need_project(who, s("project"))
-                U.need_list(who, *args, s("project"))
-            elif sub == "rm":                          # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
-                if not rm_checked:
-                    target_h = PO.locate(*args, pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
+            return True
+        if is_entry(hid):
+            try:
+                p = resolve_pool(hid, who=who)
+            except ConfigError as e:
+                raise U.Denied(400, str(e)) from e
+            U.need_host(who, p["host_id"] if p else hid)
+        else:
+            U.need_host(who, hid)
+        return True
+
+    def _own_wait(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 等的任务（项目/任务）也只许本人自己项目的
+        if who.role == "admin":
+            return True
+        body = self._body()
+        if body is None:
+            return False
+        pid = _str_field(body, "project")
+        U.need_project(who, pid)
+        for j in _strings(body, "jobs"):
+            U.need_project(who, WT.job_key(j, pid)[0])
+        return True
+
+    def _own_admin_override(self, who: U.Ident) -> bool:
+        body = self._body()
+        if body is None:
+            return False
+        ctx = _AdminOwnCtx(who)
+        target = _str_field(body, "target")
+        for h in _strings(body, "hosts"):
+            U.need_host(who, h)
+            U.need_host_project(who, h, target, host_cfg=ctx.hcfg(h), own_projs=ctx.own_projs())
+        return True
+
+    def _own_override(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 暂停与优先（#16、#27、#535、#902）：项目归这人所有，--host 只许用有权主机（pause/resume 支持退池与孤儿池收尾展开）；暂停与恢复另核是否由这人所下（users.need_pause）
+        if who.role == "admin":
+            return self._own_admin_override(who)
+        body = self._body()
+        if body is None:
+            return False
+        verb = path.rsplit("/", 1)[-1]
+        pid, pause, hosts = _str_field(body, "target"), verb in ("pause", "resume"), _strings(body, "hosts")
+        draining_hosts: set[str] = set()
+        if hosts:
+            try:
+                hosts, draining_hosts, _ = QCTL.expand_override_hosts(who, pid, hosts, verb=verb)
+            except QCTL.QueueError as e:
+                raise U.Denied(e.code, e.msg) from e
+        for h in hosts:
+            if h not in draining_hosts:
+                U.need_host(who, h)
+
+        def guard(host=None):
+            U.need_project(who, pid)
+            if pause:
+                U.need_pause(who, pid, host)
+        self._guard(guard, hosts)
+        return True
+
+    def _own_admin_worker(self, path: str, who: U.Ident) -> bool:
+        body = self._body()
+        if body is None:
+            return False
+        sub = path.rsplit("/", 1)[-1]
+        hid = _str_field(body, "host")
+        if not hid or (sub == "reset-hist" and hid == "all") or is_entry(hid):
+            return True
+        U.need_host(who, hid)
+        ctx = _AdminOwnCtx(who)
+        hc = ctx.hcfg(hid)
+        if not U.is_non_owner_personal(who, hc):
+            return True
+        args = _worker_args(sub, body)
+        if sub == "clean":
+            pid_c = _str_field(body, "project").strip()
+            if not pid_c:
+                raise U.Denied(403, "在他人共享的个人主机上运行 worker clean 必须通过 --project 指定自己的项目")
+            U.need_host_project(who, hid, pid_c, host_cfg=hc, own_projs=ctx.own_projs())
+        elif sub == "fit":
+            pid_f = _str_field(body, "project").strip()
+            if not pid_f:
+                raise U.Denied(403, "在他人共享的个人主机上运行 worker fit 必须通过 --project 指定自己的项目")
+            U.need_host_project(who, hid, pid_f, host_cfg=hc, own_projs=ctx.own_projs())
+            if body.get("list") and len(args) == 2:
+                ctx.check_cross_in_scope(hid, args[0], args[1], pid_f, snapshot(), conflict_code=403)
+        elif sub == "add":
+            pid_a = _str_field(body, "project").strip()
+            if not pid_a:
+                raise U.Denied(403, "在他人共享的个人主机上运行 worker add 必须通过 --project 指定自己的项目")
+            U.need_host_project(who, hid, pid_a, host_cfg=hc, own_projs=ctx.own_projs())
+            if len(args) == 2:
+                ctx.check_cross_in_scope(hid, args[0], args[1], pid_a, snapshot(), conflict_code=409)
+        elif sub == "rm":
+            if len(args) == 2:
+                ps = U.reg_projects(snapshot(), args[0], args[1], hid)
+                if not ps or len(ps) != 1 or not U.can_host_project(who, hc, next(iter(ps)), own_projs=ctx.own_projs()):
+                    raise U.Denied(403, f"在他人共享的个人主机 {hid} 上只能移除你自己项目的队列登记")
+                body["project"] = next(iter(ps))
+        elif sub == "reset-hist":
+            U.need_host_project(who, hid, _str_field(body, "project"), host_cfg=hc, own_projs=ctx.own_projs())
+        return True
+
+    def _own_worker(self, r: Route, path: str, who: U.Ident) -> bool:
+        if who.role == "admin":
+            return self._own_admin_worker(path, who)
+        body = self._body()
+        if body is None:
+            return False
+        sub = path.rsplit("/", 1)[-1]
+        args = _worker_args(sub, body)
+        hid = _str_field(body, "host")
+        p, rm_checked = None, False
+        if sub == "reset-hist" and hid == "all":
+            pass
+        elif hid == DOMAIN:                             # 域（#671 B4）不是主机：add 核项目与清单，rm 核这条域登记归本人项目（下面）
+            pass
+        elif is_entry(hid):
+            res_err = None
+            try:
+                p = resolve_pool(hid, who=who)
+            except ConfigError as e:
+                res_err = e
+            if sub == "rm" and p is None and len(args) == 2:
+                # 命名池已被强制删除时，允许普通用户经 need_reg 撤回自己项目在该池的残留登记
+                target_h = PO.locate(*args, pid=pool_id_of(hid))
+                if PO.reg_home(target_h, *args) or not is_pool_id(target_h):
                     body["project"] = U.need_reg(who, target_h, *args)
-            elif sub == "clean":
-                pid_c = s("project").strip()
-                if not pid_c:
-                    raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
-                U.need_project(who, pid_c)
-            elif sub == "fit":
-                pid = s("project").strip()
-                if not pid:
-                    raise U.Denied(403, "普通用户运行 worker fit 必须通过 --project 指定自己的项目")
-                U.need_project(who, pid)
-                if body.get("list"):     # fit --list 读这条清单：别的项目名下的清单不给看
-                    U.need_list(who, *args, pid)
-            elif sub == "reset-hist":
-                U.need_project(who, s("project"))
-            elif body.get("project"):
-                U.need_project(who, s("project"))
-        elif r.own == "reg":                           # 页面上搬、移除登记：逐条核
-            snap = snapshot()
-            items = _reg_items(body, move=path.endswith("/move"))
-            if path.endswith("/move"):
-                to_h = s("to")
-                if is_entry(to_h):
-                    try:
-                        p = resolve_pool(to_h, who=who)
-                    except ConfigError as e:
-                        raise U.Denied(400, str(e)) from e
-                    U.need_host(who, p["host_id"] if p else to_h)
+                    rm_checked = True
+                elif res_err is not None:
+                    raise U.Denied(400, str(res_err)) from res_err
                 else:
-                    U.need_host(who, to_h)
-                for it in items:
-                    pid, root, jobs, host = (it[k] for k in ("project", "root", "jobs", "host"))
-                    U.need_project(who, pid)
-                    U.need_reg(who, host, root, jobs, pid, snap)
-                    U.need_list(who, root, jobs, pid, snap)
+                    U.need_host(who, hid)
             else:
-                U.need_project(who, s("project"))
-                U.need_host(who, s("host"))
+                if res_err is not None:
+                    raise U.Denied(400, str(res_err)) from res_err
+                U.need_host(who, p["host_id"] if p else hid)
+        else:
+            U.need_host(who, hid)
+        if sub == "add":
+            pid_a = _str_field(body, "project")
+            U.need_project(who, pid_a)
+            U.need_list(who, *args, pid_a)
+        elif sub == "rm":                              # 共有池（#24、#212）：按清单此刻登记在哪核（池的共享队列或池入口；api.worker 同经 pool.locate）
+            if not rm_checked:
+                target_h = PO.locate(*args, pid=p["id"] if p else None) if (is_pool_id(hid) and len(args) == 2) else hid
+                body["project"] = U.need_reg(who, target_h, *args)
+        elif sub == "clean":
+            pid_c = _str_field(body, "project").strip()
+            if not pid_c:
+                raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
+            U.need_project(who, pid_c)
+        elif sub == "fit":
+            pid_f = _str_field(body, "project").strip()
+            if not pid_f:
+                raise U.Denied(403, "普通用户运行 worker fit 必须通过 --project 指定自己的项目")
+            U.need_project(who, pid_f)
+            if body.get("list"):         # fit --list 读这条清单：别的项目名下的清单不给看
+                U.need_list(who, *args, pid_f)
+        elif sub == "reset-hist":
+            U.need_project(who, _str_field(body, "project"))
+        elif body.get("project"):
+            U.need_project(who, _str_field(body, "project"))
+        return True
+
+    def _own_admin_reg(self, path: str, who: U.Ident) -> bool:
+        body = self._body()
+        if body is None:
+            return False
+        ctx = _AdminOwnCtx(who)
+        items = _reg_items(body, move=path.endswith("/move"))
+        snap_r = snapshot()
+        if path.endswith("/move"):
+            to_h = _str_field(body, "to")
+            to_cfg = None
+            if to_h and not is_entry(to_h):
+                U.need_host(who, to_h)
+                to_cfg = ctx.hcfg(to_h)
+            for it in items:
+                fh = it.get("host") or ""
+                fh_cfg = None
+                if fh and not is_entry(fh):
+                    U.need_host(who, fh)
+                    fh_cfg = ctx.hcfg(fh)
+                if U.is_non_owner_personal(who, to_cfg) or U.is_non_owner_personal(who, fh_cfg):
+                    pid_r = str(it.get("project") or "")
+                    if U.is_non_owner_personal(who, to_cfg):
+                        U.need_host_project(who, to_h, pid_r, host_cfg=to_cfg, own_projs=ctx.own_projs())
+                    if U.is_non_owner_personal(who, fh_cfg):
+                        U.need_host_project(who, fh, pid_r, host_cfg=fh_cfg, own_projs=ctx.own_projs())
+                    root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
+                    if fh and root_r and jobs_r:
+                        ps = U.reg_projects(snap_r, root_r, jobs_r, fh)
+                        if not ps or ps != {pid_r}:
+                            raise U.Denied(403, f"在他人共享的个人主机上只能搬移你自己项目的真实登记（{jobs_r}）")
+                    if to_h and root_r and jobs_r:
+                        ctx.check_cross_in_scope(to_h, root_r, jobs_r, pid_r, snap_r, conflict_code=409)
+        else:
+            hid_r = _str_field(body, "host")
+            hc_r = None
+            if hid_r and not is_entry(hid_r):
+                U.need_host(who, hid_r)
+                hc_r = ctx.hcfg(hid_r)
+            if U.is_non_owner_personal(who, hc_r):
+                pid_r = _str_field(body, "project").strip()
+                U.need_host_project(who, hid_r, pid_r, host_cfg=hc_r, own_projs=ctx.own_projs())
                 for it in items:
-                    U.need_reg(who, s("host"), it["root"], it["jobs"], s("project"), snap)
-                body["home"] = None   # 代办目录由这台主机的现行清单决定（域按项目的域盘，reg_rm 里定）
+                    root_r, jobs_r = str(it.get("root") or ""), str(it.get("jobs") or "")
+                    ps = U.reg_projects(snap_r, root_r, jobs_r, hid_r) if (root_r and jobs_r) else set()
+                    if not ps or ps != {pid_r}:
+                        raise U.Denied(403, f"在他人共享的个人主机 {hid_r} 上只能移除你自己项目的真实登记")
+        return True
+
+    def _own_reg(self, r: Route, path: str, who: U.Ident) -> bool:
+        # 页面上搬、移除登记：逐条核
+        if who.role == "admin":
+            return self._own_admin_reg(path, who)
+        body = self._body()
+        if body is None:
+            return False
+        snap = snapshot()
+        items = _reg_items(body, move=path.endswith("/move"))
+        if path.endswith("/move"):
+            to_h = _str_field(body, "to")
+            if is_entry(to_h):
+                try:
+                    p = resolve_pool(to_h, who=who)
+                except ConfigError as e:
+                    raise U.Denied(400, str(e)) from e
+                U.need_host(who, p["host_id"] if p else to_h)
+            else:
+                U.need_host(who, to_h)
+            for it in items:
+                pid, root, jobs, host = (it[k] for k in ("project", "root", "jobs", "host"))
+                U.need_project(who, pid)
+                U.need_reg(who, host, root, jobs, pid, snap)
+                U.need_list(who, root, jobs, pid, snap)
+        else:
+            pid_r, hid_r = _str_field(body, "project"), _str_field(body, "host")
+            U.need_project(who, pid_r)
+            U.need_host(who, hid_r)
+            for it in items:
+                U.need_reg(who, hid_r, it["root"], it["jobs"], pid_r, snap)
+            body["home"] = None   # 代办目录由这台主机的现行清单决定（域按项目的域盘，reg_rm 里定）
         return True
 
     def _guard(self, fn, hosts=()) -> None:
@@ -2504,51 +2572,52 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._gate():
             return
-        path, proj, rest = self._route()
+        path = urlsplit(self.path).path
         who = self._allow(path)
         if who is False:
             return
         # 通过入口、权限与主备检查后统一读完 POST 请求体，避免关连接时截断响应（#206、#209）。
         if self._body() is None:
             return
+        r = self._matched_route
+        if r is not None and r.handler:
+            if r.handler.startswith("_api_"):
+                return self._api(path[len("/api/"):], who)
+            return getattr(self, r.handler)(path, who)
         if path.startswith("/api/"):
-            return self._api(path[len("/api/"):], who)
-        if path.startswith("/renew/"):
-            return self._renew(path)
-        if path.startswith("/fleet/probe/"):
-            return self._probe(path[len("/fleet/probe/"):])
-        if path == "/fleet/pools/refresh":
-            return self._fleet_pools_refresh(who)
-        if path.startswith("/fleet/op/"):
-            return self._fleet_op(path[len("/fleet/op/"):], who)
-        if path.startswith("/sched/"):
-            return self._sched(path[len("/sched/"):], who)
-        if path.startswith("/project/"):
-            return self._project(path[len("/project/"):], who)
-        if path.startswith("/reg/"):
-            return self._reg(path[len("/reg/"):], who)
-        if path != "/collect" and (proj is None or rest != "collect"):
-            return self._send(404, "{}", "application/json")
+            return self._json(404, {"error": f"不认识的动作 {path[len('/api/'):]}"})
+        return self._send(404, "{}", "application/json")
+
+    def _collect_wait_args(self) -> tuple[bool, int]:
         try:
             self.connection.settimeout(None)           # 立即采集等待期间取消 15s 空闲读超时，避免写回时误杀（#518）
         except OSError:
             pass
         is_fresh = "fresh" in parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         wait_s = COLLECT_FRESH_LAN_TIMEOUT if (is_fresh and self.entry == "lan") else COLLECT_HTTP_TIMEOUT
-        if path == "/collect":
-            done = self.board.overview.collect_now(timeout=wait_s, fresh=is_fresh)
-            if not done:
+        return is_fresh, wait_s
+
+    def _post_collect(self, path: str, who: U.Ident):
+        is_fresh, wait_s = self._collect_wait_args()
+        done = self.board.overview.collect_now(timeout=wait_s, fresh=is_fresh)
+        if not done:
+            return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
+        if done == "cached":                               # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
+            snap = live_snapshot() or None
+            if snap is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-            if done == "cached":                               # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
-                snap = live_snapshot() or None
-                if snap is None:
-                    return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-                return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
-            packed = _overview_packed(who)
-            if packed is None:
-                return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
-            use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
-            return self._send(200, b"" if use_gz else _packed_raw(packed), "application/json", cache="no-store", gz_body=packed[1])
+            return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
+        packed = _overview_packed(who)
+        if packed is None:
+            return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
+        use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        return self._send(200, b"" if use_gz else _packed_raw(packed), "application/json", cache="no-store", gz_body=packed[1])
+
+    def _post_project_collect(self, path: str, who: U.Ident):
+        _, proj, _ = self._route()
+        if proj is None:
+            return self._send(404, "{}", "application/json")
+        is_fresh, wait_s = self._collect_wait_args()
         done = proj.collect_now(timeout=wait_s, fresh=is_fresh)
         snap = proj.snapshot()
         if not done or snap is None:
@@ -2556,6 +2625,27 @@ class Handler(BaseHTTPRequestHandler):
         if done == "cached":                                   # 离上一轮不到 MIN_GAP 秒：没采，回的是现有快照，页面据此提示
             snap = {**snap, "cached": True}
         return self._json(200, snap)
+
+    def _post_renew(self, path: str, who: U.Ident):
+        return self._renew(path)
+
+    def _post_fleet_probe(self, path: str, who: U.Ident):
+        return self._probe(path[len("/fleet/probe/"):])
+
+    def _post_fleet_pools_refresh(self, path: str, who: U.Ident):
+        return self._fleet_pools_refresh(who)
+
+    def _post_fleet_op(self, path: str, who: U.Ident):
+        return self._fleet_op(path[len("/fleet/op/"):], who)
+
+    def _post_sched(self, path: str, who: U.Ident):
+        return self._sched(path[len("/sched/"):], who)
+
+    def _post_project(self, path: str, who: U.Ident):
+        return self._project(path[len("/project/"):], who)
+
+    def _post_reg(self, path: str, who: U.Ident):
+        return self._reg(path[len("/reg/"):], who)
 
     def _req_base_url(self) -> str | None:
         host = (self.headers.get("Host") or "").strip()
@@ -2586,28 +2676,37 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, out)
         return True
 
-    def do_PATCH(self):
-        """局部修改外部主机配置与共享成员（PATCH /api/hosts/external/<id>）。"""
+    def _dispatch_matched(self):
         if not self._gate():
             return
         path = urlsplit(self.path).path
         who = self._allow(path)
         if who is False:
             return
-        if self._edit_external_req(path, who):
-            return
+        r = self._matched_route
+        if r is not None and r.handler:
+            return getattr(self, r.handler)(path, who)
         return self._json(404, {"error": "没有这个接口"})
+
+    def do_PATCH(self):
+        """局部修改外部主机配置与共享成员（PATCH /api/hosts/external/<id>）。"""
+        return self._dispatch_matched()
 
     def do_PUT(self):
         """推项目配置（PUT /api/project/<id>/config）与修改外部主机（PUT /api/hosts/external/<id>）。"""
-        if not self._gate():
-            return
-        path = urlsplit(self.path).path
-        who = self._allow(path)
-        if who is False:
-            return
-        if self._edit_external_req(path, who):
-            return
+        return self._dispatch_matched()
+
+    def do_DELETE(self):
+        """删除外部主机（DELETE /api/hosts/external/<id>）或清除本人自定义头像（DELETE /api/account/avatar）。"""
+        return self._dispatch_matched()
+
+    def _put_external_host(self, path: str, who: U.Ident):
+        self._edit_external_req(path, who)
+
+    def _patch_external_host(self, path: str, who: U.Ident):
+        self._edit_external_req(path, who)
+
+    def _put_project_config(self, path: str, who: U.Ident):
         m = PROJECT_CONFIG_PATH.fullmatch(path)
         if not m:
             return self._json(404, {"error": "没有这个接口"})
@@ -2634,24 +2733,18 @@ class Handler(BaseHTTPRequestHandler):
             log(f"项目：{msg}（{who.name}）")
         return self._send(200, json.dumps({**r, "msg": msg}, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{r["ver"]}"'})
 
-    def do_DELETE(self):
-        """删除外部主机（DELETE /api/hosts/external/<id>）或清除本人自定义头像（DELETE /api/account/avatar）。"""
-        if not self._gate():
+    def _delete_account_avatar(self, path: str, who: U.Ident):
+        if self._body() is None:
             return
-        path = urlsplit(self.path).path
-        who = self._allow(path)
-        if who is False:
-            return
-        if path == "/api/account/avatar":
-            if self._body() is None:
-                return
-            try:
-                out = U.clear_avatar(who.name)
-            except U.Denied as x:
-                return self._json(x.code, {"error": x.msg})
-            except ConfigError as x:
-                return self._json(409, {"error": str(x)})
-            return self._json(200, out)
+        try:
+            out = U.clear_avatar(who.name)
+        except U.Denied as x:
+            return self._json(x.code, {"error": x.msg})
+        except ConfigError as x:
+            return self._json(409, {"error": str(x)})
+        return self._json(200, out)
+
+    def _delete_external_host(self, path: str, who: U.Ident):
         em = EXT_HOST_PATH.fullmatch(path)
         if not em:
             return self._json(404, {"error": "没有这个接口"})
@@ -3977,10 +4070,45 @@ def standby_ok(path: str) -> bool:
     return bool(STANDBY_OK.fullmatch(path))
 
 
+class _AdminOwnCtx:
+    """管理员对象鉴权请求内惰性缓存（#479、#481、#897 7c）：避免单次请求重复读取 hosts.toml 与 admin_projects。"""
+    __slots__ = ("who", "_projs", "_hosts")
+
+    def __init__(self, who: U.Ident):
+        self.who = who
+        self._projs: set[str] | None = None
+        self._hosts: dict[str, dict] | None = None
+
+    def hcfg(self, hid_chk: str) -> dict | None:
+        if not hid_chk or is_entry(hid_chk):
+            return None
+        if self._hosts is None:
+            self._hosts = {str(h.get("id")): h for h in user_hosts() if h.get("id")}
+        return self._hosts.get(hid_chk) or EP.active_agent_host(hid_chk)
+
+    def own_projs(self) -> set[str]:
+        if self._projs is None:
+            self._projs = U.admin_projects(self.who)
+        return self._projs
+
+    def check_cross_in_scope(self, hid_t: str, root_t: str, jobs_t: str, pid_t: str, snap_t: dict, conflict_code: int = 409) -> None:
+        tp = QCTL.pool_for_target(hid_t, who=self.who)
+        if tp and is_entry(hid_t):
+            t_home, t_sa = tp.get("worker_home"), False
+        else:
+            hc_t = self.hcfg(hid_t)
+            t_home = hc_t.get("worker_home") if hc_t else None
+            t_sa = bool(hc_t and CP.host_caps(hc_t).home[0] != "shared")
+        try:
+            QCTL.check_cross_project(root_t, jobs_t, pid_t, snap_t, home=t_home, host=hid_t, standalone=t_sa)
+        except QCTL.QueueError as e:
+            raise U.Denied(conflict_code if e.code == 409 else e.code, e.msg) from e
+
+
 class Route(NamedTuple):
     """路由表的一行：方法、路径（整段匹配）、要的作用域（users.SCOPES 里的一个，几个里有一个就行的元组；OPEN 不要登录）、
-    只给管理员、只在内网入口（公网入口上回 404，视同没注册）、平台操作许可 ops、普通用户按什么核对象（own，#167，OWN 里的一个，由 Handler._own 核；
-    普通用户走到没写 own 的写路由一律 403：新写路由忘了写时从严）、以及可选的分派方法名 handler（Handler 上的方法名，#897 7a）。"""
+    只给管理员、只在内网入口（公网入口上回 404，视同没注册）、平台操作许可 ops、普通用户按什么核对象（own，#167，OWN_HANDLERS 的键，由 Handler._own 查表核；
+    普通用户走到没写 own 的写路由一律 403：新写路由忘了写时从严）、以及分派方法名 handler（Handler 上的方法名，#897 7a/7b/7c）。"""
     method: str
     path: re.Pattern
     scope: str | tuple
@@ -3993,11 +4121,34 @@ class Route(NamedTuple):
 
 OPEN = ""
 AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.auth，绑定单台 host_id，与用户会话/令牌彻底隔离
-# own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
-# body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
-OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "drain", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
+# own（#167、#897 7c，Handler._own）：对象鉴权单源分派表（键即 Route.own 的合法值，值即 Handler._own_* 方法名）。
+# path 地址里的项目归本人名下；new 同 path，还没登记的也放（第一次推就登记）；body 请求体的 project；
+# worker、override、init、wait、reg 见对应 _own_*；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；
+# fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
+OWN_HANDLERS: dict[str, str] = {
+    "path": "_own_path",
+    "new": "_own_path",
+    "body": "_own_body",
+    "report": "_own_report",
+    "worker": "_own_worker",
+    "worker_ctrl": "_own_worker_ctrl",
+    "drain": "_own_drain",
+    "override": "_own_override",
+    "init": "_own_init",
+    "wait": "_own_wait",
+    "reg": "_own_reg",
+    "self": "_own_self",
+    "fleet_srv": "_own_fleet_srv",
+    "fleet_manage": "_own_fleet_manage",
+    "ext_host": "_own_ext_host",
+    "ephemeral_stop": "_own_ephemeral_stop",
+    "ephemeral_cleanup": "_own_ephemeral_cleanup",
+    "queue": "_own_queue",
+}
+OWN = tuple(OWN_HANDLERS)
 _R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False, handler=None: Route(m, re.compile(p), scope, admin, lan, own, ops, handler)   # noqa: E731
-# 看板服务的路由表（#160、#897 7a/7b）：每条路由的权限与分派方法单源声明；Handler._allow 按它调 users.check，do_GET 与 _api 复用同一次匹配结果的 handler。
+# 看板服务的路由表（#160、#897 7a/7b/7c）：每条路由的权限、对象鉴权策略（own -> OWN_HANDLERS）与分派方法（handler）全量单源声明；
+# Handler._allow 按它调 users.check 与 _own，do_GET/do_POST/_api/do_PUT/do_PATCH/do_DELETE 统一复用同一次匹配结果的 handler。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
 ROUTES = [
     _R("GET", r"/login", OPEN, handler="_get_login"),
@@ -4045,9 +4196,9 @@ ROUTES = [
     _R("POST", r"/api/queue/retry", "project", own="queue", handler="_api_queue_retry"),
     _R("GET", r"/api/hosts/external/candidates", "read", handler="_get_external_candidates"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
     _R("POST", r"/api/hosts/external", "project", own="ext_host", handler="_api_hosts_external_add"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
-    _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
-    _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host"),
-    _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host"),
+    _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_put_external_host"),
+    _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_patch_external_host"),
+    _R("DELETE", EXT_HOST_PATH.pattern, "project", own="ext_host", handler="_delete_external_host"),
     _R("POST", EXT_HOST_ACT.pattern, "project", own="ext_host", handler="_api_hosts_external_act"),
     _R("POST", r"/api/override/(pause|resume|focus|unfocus)", "project", own="override", handler="_api_override"),   # 暂停与优先（#16、#535）：项目主人可操作自己项目（focus 仅同人名下排前）
     _R("POST", r"/api/override/(drain|undrain)", ("admin", "project", U.ACCOUNT), own="drain", handler="_api_override"),
@@ -4064,7 +4215,7 @@ ROUTES = [
     _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
     _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
     _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
-    _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
+    _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new", handler="_put_project_config"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
     _R("POST", r"/api/password", U.ACCOUNT, own="self", handler="_api_password"),
     _R("POST", r"/api/tokens/add", U.ACCOUNT, own="self", handler="_api_tokens_add"),
@@ -4072,7 +4223,7 @@ ROUTES = [
     _R("POST", r"/api/push", U.ACCOUNT, own="self", handler="_api_push"),
     _R("POST", r"/api/push/test", U.ACCOUNT, own="self", handler="_api_push_test"),
     _R("POST", r"/api/account/avatar", U.ACCOUNT, own="self", handler="_api_account_avatar"),
-    _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
+    _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self", handler="_delete_account_avatar"),       # 清除本人自定义头像（#458）：只认浏览器会话
     _R("GET", AVATAR_PATH.pattern, "read", handler="_get_avatar"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
     _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read", handler="_get_client"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
     _R("GET", r"/api/users", "admin", admin=True, lan=True, handler="_get_api_users"),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
@@ -4101,14 +4252,17 @@ ROUTES = [
     _R("GET", r"/fleet/person/.*\.json", "read", admin=True, handler="_get_fleet_person"),         # 人员详情只给管理员
     _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv", handler="_get_fleet_detail"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
     _R("GET", r"/fleet/.*", "read", admin=True, handler="_get_fleet_fallback"),                       # 兜底：其余组内路由只给管理员
-    _R("POST", r"/fleet/pools/refresh", "read", admin=True),          # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
-    _R("POST", r"/(fleet/op|fleet/probe|renew)/.*", "admin", admin=True, ops=True),
-    _R("POST", r"/sched/weight", "project", admin=True),   # 调度权重（#157 E 节的表）只给管理员；focus/unfocus/pause/resume 归 own="body"（#535）
-    _R("POST", r"/project/(owner|delete)", "admin", admin=True),                # 换项目主人（#167）：只给管理员
-    _R("POST", r"/(sched|project)/[^/]+", "project", own="body"),
-    _R("POST", r"/reg/(move|rm)", "project", own="reg"),
-    _R("POST", r"/p/[^/]+/collect", "project", own="path"),
-    _R("POST", r"/collect", ("project", "deploy"), admin=True),         # 部署核对也要立即采集（tools/deploy.py 用 deploy 令牌）
+    _R("POST", r"/fleet/pools/refresh", "read", admin=True, handler="_post_fleet_pools_refresh"),     # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
+    _R("POST", r"/fleet/op/.*", "admin", admin=True, ops=True, handler="_post_fleet_op"),
+    _R("POST", r"/fleet/probe/.*", "admin", admin=True, ops=True, handler="_post_fleet_probe"),
+    _R("POST", r"/renew/.*", "admin", admin=True, ops=True, handler="_post_renew"),
+    _R("POST", r"/sched/weight", "project", admin=True, handler="_post_sched"),   # 调度权重（#157 E 节的表）只给管理员；focus/unfocus/pause/resume 归 own="body"（#535）
+    _R("POST", r"/project/(owner|delete)", "admin", admin=True, handler="_post_project"),          # 换项目主人（#167）：只给管理员
+    _R("POST", r"/sched/[^/]+", "project", own="body", handler="_post_sched"),
+    _R("POST", r"/project/[^/]+", "project", own="body", handler="_post_project"),
+    _R("POST", r"/reg/(move|rm)", "project", own="reg", handler="_post_reg"),
+    _R("POST", r"/p/[^/]+/collect", "project", own="path", handler="_post_project_collect"),
+    _R("POST", r"/collect", ("project", "deploy"), admin=True, handler="_post_collect"),         # 部署核对也要立即采集（tools/deploy.py 用 deploy 令牌）
 ]
 
 
