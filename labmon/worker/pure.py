@@ -2464,3 +2464,14 @@ def merge_eta_reasons(groups, limit=3):
         if isinstance(g, (list, tuple)):
             flat.extend(g)
     return clean_eta_reasons(flat, limit=limit)
+
+
+def clean_eta_hi(v, base_ts=None):
+    """校验推演保守上界 eta_hi（#920）：正有限数转整且严格晚于 base_ts。"""
+    ok = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if not ok(v) or v <= 0:
+        return None
+    hi = int(round(v))
+    if hi < 1 or (base_ts is not None and (not ok(base_ts) or hi <= int(round(base_ts)))):
+        return None
+    return hi

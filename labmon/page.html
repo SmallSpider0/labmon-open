@@ -52,7 +52,9 @@ body { margin: 0; padding: 14px 20px 30px; background: var(--bg); color: var(--f
 .kpi .k .kt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi .k .kh { flex: none; font-size: 10.5px; color: var(--faint); transition: color .15s; }
 .kpi[data-kpi]:hover .k .kh, .kpi[data-kpi].on .k .kh { color: var(--accent); }
-.kpi .v { font-size: 20px; font-weight: 650; line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.kpi .v { font-size: 20px; font-weight: 650; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.kpi .v .kpi-eta { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 2px; max-width: 100%; white-space: normal; }
+.kpi .v .kpi-hi { font-size: 12.5px; font-weight: 500; color: var(--muted); white-space: nowrap; }
 .kpi .v small { font-size: 12px; font-weight: 400; color: var(--muted); }
 .kpi .s { font-size: 11.5px; color: var(--muted); line-height: 1.4; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .meter { height: 6px; background: var(--soft); border-radius: 3px; position: relative; margin: 5px 0 4px; display: flex; }
@@ -744,21 +746,28 @@ const kpiSecHtml = (title, itemsHtml, count = null) =>
 const kpiItemHtml = ({main, val = "", valCls = "", sub = "", cmd = "", level = "", meter = ""}) =>
   `<div class="kpop-item${level ? " " + level : ""}"><div class="kpop-row"><span class="kpop-main">${main}</span>${val ? `<span class="kpop-val"${valCls ? ` style="color:var(--${valCls})"` : ""}>${val}</span>` : ""}</div>${meter}${sub ? `<div class="kpop-sub">${sub}</div>` : ""}${cmd ? `<div class="kpop-cmd">${cmd}</div>` : ""}</div>`;
 
+const laneEtaHi = l => (!l || l.paused || l.prep || !l.unfinished) ? null : l.eta_hi;
+
 function kpis() {
   const out = [], map = {}, since = NOW - 6 * 3600;
   // 1) 全部完成与里程碑余量
   const next = (D.markers || []).filter(m => m.ts > NOW).sort((a, b) => a.ts - b.ts)[0];
   const end = D.all_done_ts;
   const prepping = D.lanes.some(l => l.prep && l.unfinished && !l.paused);   // 临时主机还在准备（#576）：完成时刻未知
-  let meter = "", sub = end ? `剩余约 ${dur(end - NOW)}` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
+  const busy = D.lanes.filter(l => l.unfinished && l.eta_ts).sort((a, b) => b.eta_ts - a.eta_ts);
+  const endHi = prepping || !end ? null
+    : (etaHiValid(end, D.eta_hi) ?? busy.reduce((mx, l) => { const h = etaHiValid(end, laneEtaHi(l)); return h != null && (mx == null || h > mx) ? h : mx; }, null));
+  const endParts = end ? etaRangeParts(end, endHi) : {base: "—", hi: ""};
+  const endDur = end ? etaDurRangeText(end, endHi, NOW) : "";
+  let meter = "", sub = end ? esc(endDur) : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? `<span ${tip(noWorkTip(D.no_work_since))}>${NO_WORK}</span>` : "没有未完成的任务";
   let mileNote = "";
   if (next && end) {
     const f = (end - NOW) / (next.ts - NOW), late = f > 1;
-    meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${ts(end)} → ${next.label} ${ts(next.ts)}`});
+    meter = segBar([{w: Math.min(100, f * 100), bg: late ? "var(--bad)" : "var(--accent)"}], {cls: "meter", tip: `现在 → 全部完成 ${etaRangeText(end, endHi)} → ${next.label} ${ts(next.ts)}`});
     sub = late ? `<span style="color:var(--bad)">晚于${esc(next.label)} ${dur(end - next.ts)}</span>` : `距${esc(next.label)}余 ${dur(next.ts - end)}`;
-    mileNote = late ? `晚于 ${next.label}（${ts(next.ts)}）${dur(end - next.ts)}` : `距 ${next.label}（${ts(next.ts)}）余 ${dur(next.ts - end)}`;
+    if (endParts.hi) sub += ` · 保守约 ${esc(endParts.hi)}`;
+    mileNote = (late ? `晚于 ${next.label}（${ts(next.ts)}）${dur(end - next.ts)}` : `距 ${next.label}（${ts(next.ts)}）余 ${dur(next.ts - end)}`) + (endParts.hi ? `（保守估计约 ${ts(endHi)}）` : "");
   }
-  const busy = D.lanes.filter(l => l.unfinished && l.eta_ts).sort((a, b) => b.eta_ts - a.eta_ts);
   const paused = D.lanes.filter(l => l.paused), holding = D.lanes.some(l => l.has_hold && l.unfinished);
   const over = busy.filter(l => l.overrun);
   if (over.length) sub += ` · <span style="color:var(--warn)">有任务超估时</span>`;
@@ -770,9 +779,10 @@ function kpis() {
       : (Array.isArray(busy[0]?.eta_reasons) ? busy[0].eta_reasons : []));
   const projReasons = rawProjReasons.map(r => ({r, text: etaReasonText(r)})).filter(x => x.text);
   const doneNotes = [
-    end ? `预计全部完成：${ts(end)}（剩余约 ${dur(end - NOW)}）` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? noWorkTip(D.no_work_since) : "当前没有未完成的任务",
+    end ? `预计全部完成：${etaRangeText(end, endHi)}${endDur ? `（${endDur}）` : ""}` : prepping ? "临时主机准备中，暂不推演" : D.no_work_since ? noWorkTip(D.no_work_since) : "当前没有未完成的任务",
+    endParts.hi ? "区间右端为外部占用滞留或未知时长任务偏久时的保守估计" : "",
     mileNote,
-    busy.length ? `未完成车道 ${busy.length} 条${busy.length > 1 ? `，最晚 ${laneName(busy[0], D.hosts)}（${ts(busy[0].eta_ts)}）` : ""}` : "",
+    busy.length ? `未完成车道 ${busy.length} 条${busy.length > 1 ? `，最晚 ${laneName(busy[0], D.hosts)}（${etaRangeText(busy[0].eta_ts, prepping ? null : laneEtaHi(busy[0]))}）` : ""}` : "",
     projReasons.length ? `主要影响因素：${projReasons.map(x => x.text).join("；")}` : "",
     paused.length ? `已暂停（不计入）：${paused.length} 条` : "",
     holdNote,
@@ -789,6 +799,7 @@ function kpis() {
   }
   if (busy.length) {
     doneSections.push(kpiSecHtml("各车道预计完成", busy.map(l => {
+      const lHi = prepping ? null : laneEtaHi(l);
       const topWhy = Array.isArray(l.eta_reasons) ? (l.eta_reasons.map(etaReasonShort).find(Boolean) || "") : "";
       const tags = [
         l.started === false ? "未启动，按现在开跑估" : "",
@@ -798,9 +809,9 @@ function kpis() {
       ].filter(Boolean);
       return kpiItemHtml({
         main: esc(laneName(l, D.hosts)),
-        val: esc(ts(l.eta_ts)),
+        val: esc(etaRangeText(l.eta_ts, lHi)),
         valCls: l.overrun ? "warn" : "",
-        sub: esc([l.eta_ts > NOW ? `剩余约 ${dur(l.eta_ts - NOW)}` : "即将完成", ...tags].join(" · ")),
+        sub: esc([etaDurRangeText(l.eta_ts, lHi, NOW), ...tags].filter(Boolean).join(" · ")),
         level: l.overrun ? "warn" : "",
       });
     }).join(""), busy.length));
@@ -819,8 +830,9 @@ function kpis() {
     title: `全部完成${busy.length > 1 ? ` · 最晚 ${laneName(busy[0], D.hosts)}` : ""}`,
     body: `<div class="kpop-note">${esc(doneNotes.join("\n"))}</div>${doneSections.join("")}`,
   };
+  const endValHtml = endParts.hi ? `<span class="kpi-eta"><span>${esc(endParts.base)}</span><span class="kpi-hi"> ~ ${esc(endParts.hi)}</span></span>` : esc(endParts.base);
   out.push(kpiCardHtml("done", `全部完成${busy.length > 1 ? ` · 最晚 ${esc(laneName(busy[0], D.hosts))}` : ""}`,
-    end ? ts(end) : "—", meter, sub, doneHover));
+    endValHtml, meter, sub, doneHover));
 
   // 2) GPU 与 3) 显存：≤ 3 卡逐卡显示，≥ 4 卡自动切换多机摘要模式（#259）；使用顶层唯一调色板 CC，同台主机三卡同色
   // 保留每张卡在所属主机 h.gpus 内的位置下标 _gi，修复非连续卡号下按物理编号索引错位取值的 Bug（#889）
@@ -1927,8 +1939,8 @@ function laneLab(l, gs, y, h, c, pk) {
         const rn = js.filter(j => j.status === "running").length, dn = js.filter(j => j.status === "done").length, fn = js.filter(j => j.status === "failed").length;
         return `${laneName(l, D.hosts)}（${sharedWhat(l.shared).name}，由 ${hostOf(l.away).label || l.away} 认领）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n本机认领：在跑 ${rn} · 完成 ${dn}${fn ? " · 失败 " + fn : ""}\n全清单合计完成 ${l.done}/${l.total}，${sharedWhat(l.shared).all}同时最多 ${l.par || 1} 行`;
       })()
-    : isSharedWait(l) ? `${laneName(l, D.hosts)}（待认领排队）\n尚未被物理机认领的排队任务：${js.length} 个（预计时刻取积压推演机推演）\n已认领的任务已按实际执行物理机展开到对应主机行\n${laneState(l)}${l.eta_ts ? "\n全清单预计完成 " + ts(l.eta_ts) : ""}${laneWhy ? "\n主要影响因素：" + laneWhy : ""}`
-    : l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完` : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `${sharedWhat(l.shared).name}：${sharedWhat(l.shared).who}逐行认领，${sharedWhat(l.shared).all}同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行${runHosts.length ? "\n在跑分布：" + runHosts.map(([hid, cnt]) => `${hostShort(hostOf(hid))} ${cnt}`).join("、") : ""}；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + ts(l.eta_ts) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${laneWhy ? "\n主要影响因素：" + laneWhy : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
+    : isSharedWait(l) ? `${laneName(l, D.hosts)}（待认领排队）\n尚未被物理机认领的排队任务：${js.length} 个（预计时刻取积压推演机推演）\n已认领的任务已按实际执行物理机展开到对应主机行\n${laneState(l)}${l.eta_ts ? "\n全清单预计完成 " + etaRangeText(l.eta_ts, laneEtaHi(l)) : ""}${laneWhy ? "\n主要影响因素：" + laneWhy : ""}`
+    : l.away ? `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n` + `清单已登记到 ${hostOf(l.host).label || l.host}，之后的任务在那台跑；这一格是登记搬走前 ${hostOf(l.away).label || l.away} 放行的，在这台跑完` : `${laneName(l, D.hosts)}（队列 ${l.id}${l.queue ? " · " + l.queue : ""}）\n计划项：${laneGroups(js).map(g => GROUPS[g]?.label || g).join("、") || "—"}\n完成 ${l.done}/${l.total} · 排队 ${js.filter(j => j.status === "queued").length}${l.failed ? " · 失败 " + l.failed : ""}\n${l.shared ? `${sharedWhat(l.shared).name}：${sharedWhat(l.shared).who}逐行认领，${sharedWhat(l.shared).all}同时最多 ${l.par || 1} 行，此刻在跑 ${l.running_n || 0} 行${runHosts.length ? "\n在跑分布：" + runHosts.map(([hid, cnt]) => `${hostShort(hostOf(hid))} ${cnt}`).join("、") : ""}；行序只是领取先后，排队行的预计时刻取积压推演机的推演\n` : l.par > 1 ? `并行清单：同时最多 ${l.par} 行，此刻在跑 ${l.running_n || 0} 行（卡吃满、在限流时 worker 不再加行）\n` : ""}${laneState(l)}${l.eta_ts ? "\n本车道完成 " + etaRangeText(l.eta_ts, laneEtaHi(l)) + (l.has_hold ? holdGuess(js) ? "（含暂停，时长是猜的）" : "（含暂停，按它等的任务算）" : "") + (l.overrun ? "（当前任务已超估时，会更晚）" : "") : ""}${laneWhy ? "\n主要影响因素：" + laneWhy : ""}${l.fs_skew ? `\n共享盘时钟${l.fs_skew > 0 ? "快" : "慢"} ${f1(Math.abs(l.fs_skew) / 60)} 分（已校正）` : ""}`;
   const hasRun = (l.running_n || 0) > 0 || js.some(j => j.status === "running" && !j.hold);
   const dc = l.shared && l.away ? (js.some(j => j.status === "running") ? "var(--ok)" : "var(--faint)") : l.away ? "var(--ok)" : l.eph_spec || l.returned ? "var(--faint)" : l.paused || l.holding ? "var(--warn)" : hasRun ? "var(--ok)" : l.waiting ? "var(--warn)" : l.alive || l.managed && l.unfinished ? "var(--ok)" : l.unfinished && l.started !== false ? "var(--bad)" : "var(--faint)";
   // 车道名缩进挂在主机表头下面，一行；跑的计划项是标签栏右端的小圆点（各车道对齐，最多 4 个），名字见悬停。

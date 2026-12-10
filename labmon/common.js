@@ -2426,3 +2426,35 @@ function etaReasonShort(r) {
   if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_SHORT[r.sub]) || "资源封顶";
   return "";
 }
+// 推演完成时间区间唯一格式化（#920，与 worker/pure.py clean_eta_hi 同口径；无有效 etaHi 或同精度/已过期时退回单值）
+function _etaValidTs(v) {
+  const x = finiteNum(v);
+  return x != null && x > 0 && Number.isFinite(new Date(x * 1000).getTime()) ? x : null;
+}
+function etaHiValid(etaTs, etaHi) {
+  const a = _etaValidTs(etaTs), b = _etaValidTs(etaHi);
+  return a != null && b != null && b > a && ts(a) !== ts(b) ? Math.round(b) : null;
+}
+function etaRangeParts(etaTs, etaHi) {
+  const a = _etaValidTs(etaTs);
+  if (a == null) return {base: "—", hi: ""};
+  const b = etaHiValid(a, etaHi);
+  if (b == null) return {base: ts(a), hi: ""};
+  const da = new Date(a * 1000), db = new Date(b * 1000);
+  const sameDay = da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate();
+  return {base: ts(a), hi: sameDay ? tsHM(b) : ts(b)};
+}
+function etaRangeText(etaTs, etaHi) {
+  const p = etaRangeParts(etaTs, etaHi);
+  return p.hi ? `${p.base} ~ ${p.hi}` : p.base;
+}
+function etaDurRangeText(etaTs, etaHi, now) {
+  const a = _etaValidTs(etaTs), t = finiteNum(now);
+  if (a == null || t == null) return "";
+  const base = a > t ? `剩余约 ${dur(a - t)}` : "即将完成";
+  const b = etaHiValid(a, etaHi);
+  if (b == null || b <= t) return base;
+  const dHi = dur(b - t);
+  if (a > t && dur(a - t) === dHi) return base;
+  return `${base} ~ ${dHi}`;
+}

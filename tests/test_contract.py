@@ -325,6 +325,27 @@ class ContractTest(unittest.TestCase):
         }
         self.assertEqual(text_times(st), [])
 
+class P2aEtaContractTest(unittest.TestCase):
+    """#920 P2a 跨平台契约校验（无 POSIX 子进程依赖，Windows 与 Linux 均执行）。"""
+
+    def test_p2a_ext_reg_and_eta_hi_contract_no_text_times(self):
+        """#920 P2a 契约校验：press.jsonl ext、shared_room.ext_reg、plan.lanes[].eta_hi 与项目快照 eta_hi 均无文字时刻且符合纯数字白名单。"""
+        from labmon.worker.pure import clean_eta_hi
+        t0 = 1793800000
+        payload = {
+            "press": {"t": t0, "thr": 0.0, "ext": {"v": {"0": 16384}, "b": [0], "r": 8.0, "c": 2.0, "w": 1}},
+            "status": {
+                "t": t0,
+                "shared_room": {"cards": [[0, 48000.0, 10000.0, "u"]], "ext_reg": [t0 + 1800, [[0, 48000.0, 38000.0, 1]], 6.0, 1.5, 1]},
+                "plan": {"t": t0, "lanes": [{"project": "pa", "jobs": [{"name": "j1", "t0": t0, "t1": t0 + 3600}], "eta_hi": t0 + 7200}]},
+            },
+            "snapshot": {"all_done_ts": t0 + 3600, "eta_hi": t0 + 7200, "lanes": [{"id": "l1", "eta_ts": t0 + 3600, "eta_hi": t0 + 7200}]},
+        }
+        self.assertEqual(text_times(payload), [])
+        self.assertEqual(clean_eta_hi(t0 + 7200.4, t0 + 3600), t0 + 7200)
+        for bad in (None, True, "1793807200", float("nan"), float("inf"), -1, t0 + 3600, t0 + 1800):
+            self.assertIsNone(clean_eta_hi(bad, t0 + 3600))
+
 
 if __name__ == "__main__":
     unittest.main()

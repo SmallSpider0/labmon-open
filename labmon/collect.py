@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -317,6 +317,9 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
     ers = None if lane["paused"] else clean_eta_reasons(wk.get("eta_reasons"))
     if ers:
         lane["eta_reasons"] = ers
+    eh = None if lane["paused"] else clean_eta_hi(wk.get("eta_hi"))
+    if eh is not None:
+        lane["eta_hi"] = eh
     return lane, jobs
 
 
@@ -1279,6 +1282,11 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
         proj_ers = merge_eta_reasons(dom)
         if proj_ers:
             snap["eta_reasons"] = proj_ers
+        if all_end is not None and any(not ln.get("paused") and ln.get("eta_hi") for ln in busy):
+            hi_cand = max((ln.get("eta_hi") or ln["eta_ts"] for ln in busy if not ln.get("paused") and ln.get("eta_ts") is not None), default=None)
+            proj_hi = clean_eta_hi(hi_cand, all_end)
+            if proj_hi is not None:
+                snap["eta_hi"] = proj_hi
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
@@ -1557,6 +1565,10 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
             lane["eta_reasons"] = sv["eta_reasons"]
         else:
             lane.pop("eta_reasons", None)
+        if not paused and sv.get("eta_hi") is not None:
+            lane["eta_hi"] = sv["eta_hi"]
+        else:
+            lane.pop("eta_hi", None)
         if not paused and sv["cycles"]:
             lane["cycles"] = sv["cycles"]
         else:
@@ -1661,6 +1673,11 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
                 eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
     if lane.get("paused") or not unfinished:
         lane.pop("eta_reasons", None)
+    eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
+    if eh is not None:
+        lane["eta_hi"] = eh
+    else:
+        lane.pop("eta_hi", None)
     snap["lanes"].append(lane)
     if returned:
         if unfinished:
@@ -2057,7 +2074,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     wait_items: list[dict] = []
     out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
            "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False,
-           "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": []}
+           "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": [], "eta_hi": None}
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
@@ -2075,6 +2092,10 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
                 out["stuck"] = ln["stuck"]
             if ln.get("eta_reasons") and sl.get("fc"):
                 out["eta_reasons"] = clean_eta_reasons(ln["eta_reasons"])
+            if ln.get("eta_hi") is not None and sl.get("fc"):
+                eh_s = clean_eta_hi(ln.get("eta_hi"))
+                if eh_s is not None:
+                    out["eta_hi"] = eh_s
             for j in ln.get("jobs") or []:
                 o = plans.get(j["name"])
                 if o is None or (j.get("run") and not o.get("run")) or (not o.get("run") and not j.get("run") and j["t0"] < o["t0"]):

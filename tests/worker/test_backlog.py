@@ -2607,3 +2607,54 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
                 "run_hosts": ["h0"], "hosts": ["h0"], "jobs": [row("j3", 20, vram=10.0)]}]
         o_1, _ = self.m.backlog_sched(now, q_1, {"h0": v_1})
         self.assertEqual(round((o_1[0]["t0"] - now) / 60, 1), 60.0)
+
+    def test_p2a_shared_room_ext_reg_backlog_and_gw_recovery(self):
+        # P2a：shared_room.ext_reg 透传、room_key 10 分防抖、旧 worker 兼容、_RoomHost 回归与 g_whole 恢复且真预约保守
+        now = T
+        snap = {
+            "cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 10000.0, "keep": 0.0, "other": 38000.0, "ka": False, "unacct_busy": True, "unacct_mb": 38000.0}],
+            "ngpus": 1, "os": "Linux", "room": 64.0, "margin": 8.0, "limit": 64.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+            "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": {"G0"}, "unacct_info": {"G0": {"busy": True}},
+        }
+        er1 = self.m._build_ext_reg(snap, now, {"dwell": 1800, "v": {"0": 0}}, g_whole=True, cut=(now + 7200, False))
+        er2 = [er1[0] + 60] + er1[1:]      # 同一 10 分钟分桶内微抖
+        er3 = [er1[0] + 1200] + er1[1:]    # 跨 10 分钟分桶
+        s_sim = self.m.sim_snapshot(snap, (now + 7200, False))
+        v1 = self.m.shared_room(s_sim, [], now, cut=(now + 7200, False), nrun=0, ext_reg=er1)
+        v2 = self.m.shared_room(s_sim, [], now, cut=(now + 7200, False), nrun=0, ext_reg=er2)
+        v3 = self.m.shared_room(s_sim, [], now, cut=(now + 7200, False), nrun=0, ext_reg=er3)
+        v_old = {k: v for k, v in v1.items() if k != "ext_reg"}
+        self.assertEqual(self.m.room_key(v1), self.m.room_key(v2))
+        self.assertNotEqual(self.m.room_key(v1), self.m.room_key(v3))
+        self.assertNotEqual(self.m.room_key(v1), self.m.room_key(v_old))
+        # 1) 旧 worker 缺 ext_reg 向后兼容：排不上
+        q = [{"key": "qs", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("j1", 30, vram=30.0)]}]
+        o_old, st_old = self.m.backlog_sched(now, q, {"h0": v_old})
+        self.assertEqual((o_old, "qs" in st_old), ([], True))
+        # 2) 新 worker 带 ext_reg(gw=1)：短期阻塞，到达 t_reg=now+1800s 一次性解冻并解封 G0 放行（30.0m 开跑）
+        o_new, st_new = self.m.backlog_sched(now, q, {"h0": v1})
+        self.assertEqual((st_new, round((o_new[0]["t0"] - now) / 60, 1)), ({}, 30.0))
+        # 3) 真预约 room_run_snap / host_ready_wait 100% 保持保守，绝不受 ext_reg 影响
+        s_run = self.m.room_run_snap({"shared_room": v1}, now)
+        self.assertIsNone(self.m.host_ready_wait(s_run, dict(row("j1", 30, vram=30.0), key="q", project="pa", allowed=None), now))
+
+    def test_p2a_1600_jobs_with_ext_reg_performance_budget(self):
+        # P2a：4 机 1600 任务叠加外部回归 + 保守重推，验证不退化且远低于 FORECAST_BUDGET_S=30s
+        now = T
+        views = {}
+        for i in range(4):
+            v = view((0, 48), (1, 48))
+            if i == 0:
+                v["cards"][0] = [0, 48000.0, 10000.0, "u"]
+                v["ext_reg"] = [int(now + 1800), [[0, 48000.0, 38000.0, 1]], 0.0, 0.0, 0]
+            views[f"h{i}"] = v
+        lists = [{"key": f"q{k}", "project": f"p{k % 2}", "par": 8, "since": now + k, "run": [],
+                  "hosts": list(views), "jobs": [row(f"j{k}_{j}", 15, vram=20.0) for j in range(400)]} for k in range(4)]
+        t0 = time.monotonic()
+        o_base, st_base = self.m.backlog_sched(now, lists, views)
+        views_hi = {h: ({k: val for k, val in v.items() if k != "ext_reg"} if h == "h0" else v) for h, v in views.items()}
+        o_hi, st_hi = self.m.backlog_sched(now, lists, views_hi)
+        dt = time.monotonic() - t0
+        self.assertEqual((len(o_base), len(o_hi), st_base, st_hi), (1600, 1600, {}, {}))
+        self.assertGreater(max(e["t1"] for e in o_hi), max(e["t1"] for e in o_base))
+        self.assertLess(dt, 10.0, f"1600 任务双遍基准+保守推演耗时过慢：{dt:.2f}s")

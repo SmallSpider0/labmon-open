@@ -2865,8 +2865,11 @@ class SchedMixin:
                           "unacct_busy": u in unacct_busy,
                           "unacct_why": (unacct.get(u) or {}).get("why") or ""})
         mem_room, mem_margin = self._mem_bounds()
+        mq = getattr(self, "_mem_quota_gb", None)
+        mem_cap = float(mq) if (mq is not None and mq > 0 and m.get("limit") and float(mq) < float(m["limit"])) else None
         snap_gp = [g for g in gp if not (can_reclaim and g.get("owner") == "keepalive" and self.ka_card_reclaimable(u2i.get(g.get("uuid")), ks))]
         return {"cards": cards, "ngpus": max(len(info), len(cards)), "os": self.info.get("os"), "limit": m.get("limit"), "mem_anon": m.get("anon"),
+                **({"mem_cap": mem_cap} if mem_cap is not None else {}),
                 "oom_kill": m.get("oom_kill"), "ram_oom_cool": (getattr(self, "ram_oom_until", 0.0) or 0.0) > now,
                 "ram_shrink_off": self.ram_shrink_off_reason(now), "room": mem_room, "margin": mem_margin,
                 "cpu_cap": _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")), "cpu_room": self.cpu_room(),
