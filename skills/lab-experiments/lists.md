@@ -36,17 +36,19 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
 | 类别 | 共享盘（默认无盘标签：集群机 / 共有算力池） | 本机盘（标签 `本机盘`：独立 SSH / Agent / 个人机） | 临时盘（标签 `临时盘`：Colab 等临时实例） |
 |---|---|---|---|
 | 代码、队列与长期产物 | 共享盘 `projects/<项目>/`（池配 `user_root_prefix` 时统一落 `<个人根>/projects/<项目>/`，不散放或直接挂在个人根目录） | `<data_root>/projects/<项目>/`（多人机隔离在 `users/<账号>/projects/<项目>/`；私有本机开 `allow_outside_root` 可原地直跑且状态日志自动外置） | 热盘 `/content/work/` 运行，持久产物回写 Drive `projects/<项目>/runs/` 或宽限期拉回 |
-| 共用环境、数据集、权重 | 共享盘公共 `envs/`、`datasets/`、`weights/`（已有只读共用，查重无副本可原子建独立子目录；不跨人硬依赖他人个人目录） | `<data_root>/{envs,datasets,weights}`（已有只读共用，查重无副本可原子建独立子目录） | Drive 共享层 `{datasets,weights,envs}`（已有只读，查重无副本可新增），加载前拷到热盘 `/content/work/` |
+| 共用环境、数据集、权重 | 共享盘公共 `envs/`、`datasets/`、`weights/`（已有只读共用；`datasets/`·`weights/` 查重无副本可 `.tmp` 防嵌套原子改名，`envs/` 须直接按最终路径新建；不跨人硬依赖他人个人目录） | `<data_root>/{envs,datasets,weights}`（已有只读共用；`datasets/`·`weights/` 可 `.tmp` 安全改名，`envs/` 直接按最终路径新建） | Drive 共享层 `{datasets,weights,envs}`（已有只读，查重无副本可新增），加载前拷到热盘 `/content/work/` |
 | 跨任务可重算缓存 | `$LABMON_CACHE`（容器 `/tmp`，续租清空，下游必写 `needs=`） | `$LABMON_CACHE`（`<data_root>/.tmp/cache`，本机持久） | `/content/work/` 热盘（随实例销毁） |
 | 单任务临时文件 | `$LABMON_SCRATCH`（`/tmp/labmon/jobs`） | `$LABMON_SCRATCH`（`<data_root>/.tmp/jobs`） | `/tmp`（随实例销毁） |
 | 统一只读环境变量 | `$LABMON_PROJ` = 共享盘项目目录<br>`$LABMON_SHARED` = 共享盘根 | `$LABMON_PROJ` = 本机项目目录<br>`$LABMON_SHARED` = `""` | `$LABMON_PROJ` = 工作目录<br>`$LABMON_SHARED` = `--drive-root`（未传为 `""`） |
 
 - **一套脚本跨所有算力**：所有统一 worker 执行端（共享盘、独立机与 Colab `launch worker`）启动任务时统一注入只读环境变量 `$LABMON_PROJ` 与 `$LABMON_SHARED`（无共享盘时为空字符串 `""`，兼容 `set -u` 下 `[ -n "$LABMON_SHARED" ]`）。脚本与清单优先写 `--out "$LABMON_PROJ/runs/exp1"`、按 `${LABMON_SHARED:-$LABMON_PROJ}` 定位数据集/权重，不硬编码绝对路径。
 - **共享盘防 IO 抖动原则（重要）**：最终产物与日志落共享盘；**高频随机读写、单任务临时和大数据集/权重预热优先落容器本地盘（`$LABMON_SCRATCH` / `$LABMON_CACHE` + `needs=` 复用）**，不把高吞吐随机读直接压在共享盘上，避免拖慢整组共享盘引发 `nfs` / `io_suspect` 抖动。
-- **本机盘隔离与环境速装**：`labmon project init <主机> <项目>` 自动建好对应隔离目录（不写脏源码开发仓；WSL2 须放 Linux ext4 禁 `/mnt/c`）。环境优先复用 `envs/`，新建首选 `uv venv` + `uv pip install`，缓存指到 `$LABMON_CACHE`。
+- **本机盘隔离与环境速装**：`labmon project init <主机> <项目>` 自动建好对应隔离目录（不写脏源码开发仓；WSL2 须放 Linux ext4 禁 `/mnt/c`）。环境优先复用 `envs/` 已有环境，新建须先 `mkdir envs/<名称>` 占位后直接在最终路径用 `uv venv` + `uv pip install` 创建（禁先建 `.tmp` 再改名），缓存指到 `$LABMON_CACHE`。
 - **共享盘共用、去重与目录隔离**：
   - **禁止跨人硬依赖他人个人目录**：优先复用 `labmon project init` 列出的公共 `envs/`、`datasets/`、`weights/`，不要直接硬编码引用他人个人目录下的 conda 环境、脚本或权重（避免原主人整理清理时炸掉实验）；新建队列与产物统一落在 `<个人根>/projects/<项目>/`（`--root` 不挂个人根目录，避免代码/清单/结果混堆）。
-  - **公共目录「已有只读、新增可原子建独立子目录」**：`envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**，禁止普通用户与实验会话原地修改、覆盖或删除他人或已有公共内容；下载主流大模型权重、公开数据集或建公共环境前先查重（`labmon project init` 或检查对应公共目录），确认公共区尚无副本时，允许在 `envs/`、`datasets/`、`weights/` 下**新建独立子目录**供全组复用——先写入同级临时名（如 `<名称>.tmp`），校验完整后再同盘原子改名（如 `mv foo.tmp foo`，取带来源/版本等标识的清晰规范名，绝不覆盖已有目录；不要重复下载到个人目录挤占共享盘；如遇共享盘 OS 层被锁只读再联系管理员）。
+  - **公共目录「已有只读、新增可安全建独立子目录」**：`envs/`、`datasets/`、`weights/` 中**已有子目录只读共用**，禁止普通用户与实验会话原地修改、覆盖或删除他人或已有公共内容；下载公开资源或新建环境前先查重（`labmon project init` 或检查对应公共目录），确认公共区尚无副本时按两类资源分别安全新增（不要重复下载到个人目录挤占共享盘；如遇共享盘 OS 层被锁只读再联系管理员）：
+    - **`datasets/`、`weights/`（可搬移静态资源）**：先写入同级临时目录（如 `<名称>.tmp`），校验完整后再以**目标已存在即拒绝、绝不嵌套移入已有目录**的方式同盘原子改名为带来源/版本等标识的规范名——Linux 服务器用 `mv -Tn <名称>.tmp <名称> && test ! -e <名称>.tmp`（`-T` 禁止把已存在目标当作容器目录嵌套移入，`-n` 禁止覆盖已有目标含空目录，紧接 `test ! -e <名称>.tmp` 确保即便 GNU coreutils ≥9.3 下 `-n` 静默返回 0 也能立刻暴露冲突并失败退出；遇目标已存在即中止并保留 `.tmp` 待排查/清理，绝不覆盖已有目录；macOS 无 `-T` 时先确认目标不存在再改名，绝不嵌套移入已有目录）。
+    - **`envs/`（含绝对安装前缀的 Python/conda 环境）**：**禁止**先建在 `.tmp` 后直接改名（venv/pip/console script 的 shebang 与绝对前缀会写死 `.tmp` 路径致改名后失效）；查重后先原子占位 `mkdir envs/<名称>`（若目录已存在立刻报错退出，保证绝不覆盖已有目录），直接在该**最终路径**创建并安装（如 `python3 -m venv envs/<名称>`、`uv venv envs/<名称>` 或在占位目录内初始化），完成后实测关键入口可用（如 `<env>/bin/python -m pip --version` 与核心包导入）；若安装中途失败须整目录清理 `rm -rf envs/<名称>`（使用 `conda-pack` 等打包迁移时，解压至最终路径后执行 `conda-unpack` 并验证）。
 - **压缩包与大体量共享盘中转用完即删**：任何传到共享盘的 `.tar`/`.zip` 包在解压并校验通过后立即删除原包（不限于大文件）；> 20 GiB 暂存投前用 `labmon disk` 核对余量，优先流式或逐格消费，确需暂存共享盘时在同一清单补一条收尾行（`after=<下游>`，`gpus=0`）用完即删，避免触发 `disk:` / `bigwrite:`。
 
 > **重要提醒（共享清单天然跨容器盘，本地依赖勿漏守卫）**：

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -312,26 +313,37 @@ class DiskPublicDirsTest(unittest.TestCase):
 
 
 class PublicDirsPolicyTest(SmallTest):
-    """共享盘与独立机公共目录规范（#955）：已有只读共用、新增可原子建独立子目录，与 skill 保持口径一致。"""
+    """共享盘与独立机公共目录规范（#955）：区分静态资源防嵌套改名与环境最终路径新建，与 skill 保持一致。"""
 
     def test_readme_and_skill_public_dirs_append_policy(self):
         repo = Path(__file__).resolve().parent.parent
-        files = {
+        core_files = {
             "readme": repo / "labmon" / "data_root_readme.md",
             "standalone_readme": repo / "labmon" / "data_root_standalone_readme.md",
             "skill": repo / "skills" / "lab-experiments" / "SKILL.md",
             "lists": repo / "skills" / "lab-experiments" / "lists.md",
+            "worker_doc": repo / "docs" / "worker.md",
         }
-        for label, path in files.items():
+        bare_mv_re = re.compile(r"\bmv\s+(?!-Tn\b)\S+\.tmp\s+\S+")
+        for label, path in core_files.items():
             text = path.read_text(encoding="utf-8")
             with self.subTest(file=label):
                 for d in DK.PUBLIC_RES_DIRS:
                     self.assertIn(f"{d}/", text)
-                self.assertIn("已有子目录只读共用", text)
-                self.assertIn(".tmp", text)
-                self.assertIn("独立子目录", text)
-                self.assertIn("绝不覆盖已有目录", text)
+                for token in ("已有子目录只读共用", ".tmp", "mv -Tn", "test ! -e", "mkdir envs/<名称>", "最终路径", "rm -rf envs/<名称>", "绝不覆盖已有目录"):
+                    self.assertIn(token, text)
                 self.assertNotIn("公共只读", text)
+        all_files = {
+            **core_files,
+            "colab": repo / "skills" / "lab-experiments" / "colab.md",
+            "workbench_doc": repo / "docs" / "workbench.md",
+        }
+        for label, path in all_files.items():
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(no_bare_mv=label):
+                self.assertNotIn("mv foo.tmp foo", text)
+                self.assertNotIn("mv <名称>.tmp <名称>", text)
+                self.assertIsNone(bare_mv_re.search(text))
 
 
 if __name__ == "__main__":
