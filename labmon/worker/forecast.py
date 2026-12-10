@@ -250,7 +250,7 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
     return set(_DP.dead_dep_closure(dep_idx, lanes_in, dep_where=active))
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_ends=None):
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None):
     """单机离散事件推演：按 admit / place 规则从 now 推进至排完或 now+horizon（含 PS 拼卡动态加减速、UTIL_FULL 吃满门控与 cpu_warm/ram_acct/vram_release 稳态回收，详述见 docs/scheduler.md）。
     返回 (排上列表, 排不上原因字典)。"""
     horizon, pol, use0, ends, gangs = _C.FORECAST_S if horizon is None else horizon, pol or _C.POLICY, use or {}, dict(ends or {}), gangs or {}
@@ -320,6 +320,24 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                 d0_eff = y["_ps"][1] * y["_ps"][2]
                 if _fin(d0_eff) and d0_eff > 0:
                     live_out[y["_live_i"]]["_ps_d0"] = float(d0_eff)
+    if _ext_adj:
+        for ri, y in enumerate(S["jobs"]):
+            adj = _ext_adj.get((y["key"], y["name"]))
+            if not adj or adj[0] is None or adj[0] <= now:
+                continue
+            if y.get("t1") is not None:
+                y["t1"] = adj[0]
+            elif y.get("est_t1") is not None:
+                y["est_t1"] = adj[0]
+            rows[ri][3] = adj[0]
+            if y.get("t1") is not None and y.get("project") and not y.get("hold"):
+                ends[(y["project"], y["name"])] = adj[0]
+            if adj[1] is not None and y.get("reclaim"):
+                for ev in y["reclaim"]:
+                    if ev[1] == "vram":
+                        ev[0] = adj[1]
+                        break
+            y.pop("_ps", None)
     sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     t = now
     prev_t = [now]
@@ -378,10 +396,6 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
 
     def _sync_ps_sim(y, new_t1, new_vrel_t):
         _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=rows, ends_at=ends_at, live_out=live_out)
-        if _ext_ends:
-            for k_ex, v_ex in _ext_ends.items():
-                if k_ex in ends:
-                    ends[k_ex] = v_ex
         smemo.clear()
         if push_box[0] is not None:
             for ts_p in (new_t1, new_vrel_t):
@@ -393,8 +407,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         e = {"key": r["key"], "lane": r["lane"], "_i": r["_i"], "name": r["name"], "project": r["project"], "t0": t, "gpus": [c["uuid"] for c in cs],
              "t1": _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if r["hold"] and _DP.dep_keys(r) else t + d * 60 if d is not None else None,
              "after": [f for f in freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
-        dk_e = (r["project"], r["name"])
-        ends[dk_e] = _ext_ends[dk_e] if (_ext_ends and dk_e in _ext_ends) else e["t1"]
+        ends[(r["project"], r["name"])] = e["t1"]
         yj = dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
                   **({"cap_new": True} if r.get("cap_new") else {}),
                   **({"durk": r["durk"]} if r.get("durk") is not None else {}),
@@ -415,8 +428,17 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, ps_cache, _sync_ps_sim)
         if book is not None and yj.get("_ps"):
             yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
+        adj = _ext_adj.get((r["key"], r["name"])) if _ext_adj else None
+        if adj and adj[0] is not None and adj[0] > t and not r["hold"]:
+            e["t1"] = yj["t1"] = rows[yj["_row_i"]][3] = ends_at[yj["_ea_i"]] = ends[(r["project"], r["name"])] = adj[0]
+            if adj[1] is not None and yj.get("reclaim"):
+                for ev in yj["reclaim"]:
+                    if ev[1] == "vram":
+                        ev[0] = adj[1]
+                        break
+            yj.pop("_ps", None)
         if push_box[0] is not None:
-            for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in rc]:
+            for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in (yj.get("reclaim") or ())]:
                 push_box[0](ts_p)
 
     rest_box = [()]
@@ -2815,9 +2837,11 @@ class ForecastMixin:
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
         gangs = self.gsim
-        local_ends, run_ends, bl_ends = {}, None, {}
-        # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）
-        max_pass = 6 if (waits or any(e is None for g in gangs.values() for e in g["local"].values())) else 1
+        local_ends, run_ends, bl_ext = {}, None, {}
+        # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）；
+        # 若共享积压 PS 调整了本机在跑/计划行结束时刻，同样重跑本机 simulate 重排串行窗口与资源占用（无调整时不额外重跑）
+        need_iter = bool(waits or any(e is None for g in gangs.values() for e in g["local"].values()))
+        max_pass = 6 if (need_iter or (shl and qs)) else 1
         t_go = _time.monotonic()
         over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与调 par 提示先不做
         self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
@@ -2840,9 +2864,9 @@ class ForecastMixin:
             out, stuck = simulate(now, sim_base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
                                   gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book, live_out=live_sim,
                                   cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd, starve_runs=peer_starve,
-                                  live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, _ext_ends=bl_ends or None)
+                                  live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, _ext_adj=bl_ext or None)
             sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
-            next_bl_ends = {}
+            next_bl_ext = {}
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
                 ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
@@ -2865,10 +2889,11 @@ class ForecastMixin:
                             if new_vt is not None and ly.get("reclaim"):
                                 ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
                             s_jobs[pos_i] = ly
+                            next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt)
                         elif pos_i - n_run < len(out):
                             eo = out[pos_i - n_run]
                             eo["t1"] = new_t1
-                            next_bl_ends[(eo["project"], eo["name"])] = new_t1
+                            next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
                     sim_run = dict(sim_run, jobs=s_jobs)
                 out = out + bo
                 stuck.update(bstuck)
@@ -2880,12 +2905,12 @@ class ForecastMixin:
             self.ends = ends_out
             # 本机成员还不知道何时放得下的（上一轮推演没有它、不在队首）：下一遍按这一遍里它最早何时放得下算，同组的才留得住
             unk = any(e is None for g in gangs.values() for e in g["local"].values())
-            if i + 1 >= max_pass or (not unk and new_local == local_ends and new_run == run_ends and next_bl_ends == bl_ends):
+            if i + 1 >= max_pass or (not unk and not need_iter and next_bl_ext == bl_ext) or (not unk and new_local == local_ends and new_run == run_ends and next_bl_ext == bl_ext):
                 break
             over = _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
             if over:
                 break
-            local_ends, run_ends, bl_ends = new_local, new_run, next_bl_ends
+            local_ends, run_ends, bl_ext = new_local, new_run, next_bl_ext
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits, now=now)
             sim_base = self._sim_base(base, now, pol)

@@ -2035,6 +2035,40 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
               for ln in w.plan["lanes"] for j in ln["jobs"]}
         self.assertEqual((pm["loc60"], pm["j_dep"][0], pm["sh30"], pm["big_v"][0]), ((0.0, 66.0), 66.0, (0.0, 36.0), 66.0))
 
+    def test_round6_backlog_ps_reschedules_serial_window_and_vram(self):
+        # Round 6 P2（4866963763）：无 after= 的 par=1 串行第二行与本机大显存任务，必须随共享积压拖慢首行重排至 66.0m（绝非 60.0m）
+        w, t0, rt = self.w, self.hosts.now(), self.d / "p_r6"
+        (rt / "jobs").mkdir(parents=True)
+        (rt / "jobs" / "loc.txt").write_text("loc60|true   # vram=10 est_min=60\nloc_next|true   # vram=4 est_min=20\n", encoding="utf-8")
+        (rt / "jobs" / "big.txt").write_text("loc_big|true   # vram=40 est_min=10\n", encoding="utf-8")
+        (rt / "jobs" / "sh.txt").write_text("sh30|true   # vram=10 est_min=30\n", encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "ql", "root": str(rt), "jobs": "jobs/loc.txt", "project": "pa"})
+        q_big = self.m.load_queue({"_slug": "qb", "root": str(rt), "jobs": "jobs/big.txt", "project": "pc"})
+        q_sh = dict(self.m.load_queue({"_slug": "qs", "root": str(rt), "jobs": "jobs/sh.txt", "project": "pb"}), shared="pool1")
+        for qx in (q_loc, q_big, q_sh):
+            os.makedirs(qx["state"], exist_ok=True)
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "total": 49140.0, "used": 0.0, "free": 49140.0, "util": 0.0}],
+                  "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w.hist = [usage_row("loc60", "pa", t0 - 9000, t0 - 5400, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"]),
+                  usage_row("sh30", "pb", t0 - 5000, t0 - 3200, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"])]
+        w.queue_durs([q_loc, q_big, q_sh])
+        reqs = [self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="loc60", cmd="true")),
+                self.m.queue_req(q_big, dict(w.qlists[q_big["key"]][1][0][1], name="loc_big", cmd="true"))]
+        for rq in reqs:
+            w.prep(rq, t0, {})
+        w.shared_peers = lambda q: {"t": {"take": True}}
+        pol = dict(self.m.POLICY, pool="pool1")
+        w.forecast([q_loc, q_big, q_sh], reqs, {}, t0, pol)
+        pm = {j["name"]: (round((j["t0"] - t0) / 60, 1), round((j["t1"] - t0) / 60, 1))
+              for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual((pm["loc60"], pm["loc_next"][0], pm["loc_big"][0], pm["sh30"]), ((0.0, 66.0), 66.0, 66.0, (0.0, 36.0)))
+        # 幂等复验：清空 plan_key 重跑绝无二次缩放
+        w.plan_key = None
+        w.forecast([q_loc, q_big, q_sh], reqs, {}, t0, pol)
+        pm2 = {j["name"]: (round((j["t0"] - t0) / 60, 1), round((j["t1"] - t0) / 60, 1))
+               for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual(pm2, pm)
+
 
 if __name__ == "__main__":
     unittest.main()
