@@ -2467,15 +2467,11 @@ def merge_eta_reasons(groups, limit=3):
 
 
 def clean_eta_hi(v, base_ts=None):
-    """校验推演保守上界 eta_hi（worker/collect/users 共用，#920）：正有限数转整且严格晚于 base_ts。"""
-    if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0:
+    """校验推演保守上界 eta_hi（#920）：正有限数转整且严格晚于 base_ts。"""
+    ok = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if not ok(v) or v <= 0:
         return None
     hi = int(round(v))
-    if hi < 1:
+    if hi < 1 or (base_ts is not None and (not ok(base_ts) or hi <= int(round(base_ts)))):
         return None
-    if base_ts is not None:
-        if not isinstance(base_ts, (int, float)) or isinstance(base_ts, bool) or not math.isfinite(base_ts):
-            return None
-        if hi <= int(round(base_ts)):
-            return None
     return hi

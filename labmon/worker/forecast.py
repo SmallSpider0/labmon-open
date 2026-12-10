@@ -74,19 +74,16 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
 
 
 def _norm_ext_reg(er, keep_gw=True):
-    """校验紧凑外部占用回归补丁 [t, cards, dr, dc, gw]（#920）。"""
     if not isinstance(er, (list, tuple)) or len(er) < 5 or not _fin(er[0]):
         return None
     cs = [[r[0], max(0.0, float(r[1])), max(0.0, float(r[2])), int(bool(r[3]))] for r in er[1] or ()
           if isinstance(r, (list, tuple)) and len(r) >= 4 and type(r[0]) is int and _fin(r[1]) and _fin(r[2])]
-    dr = round(float(er[2]), 2) if (_fin(er[2]) and float(er[2]) >= 0.2) else 0.0
-    dc = round(float(er[3]), 2) if (_fin(er[3]) and float(er[3]) >= 0.2) else 0.0
-    gw = 1 if (keep_gw and er[4]) else 0
+    dr, dc = (round(float(x), 2) if (_fin(x) and float(x) >= 0.2) else 0.0 for x in (er[2], er[3]))
+    gw = int(bool(keep_gw and er[4]))
     return [int(round(float(er[0]))), cs, dr, dc, gw] if (cs or dr or dc or gw) else None
 
 
 def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=None, owner_extra=None):
-    """由 press.jsonl 画像与当前快照构造 [t, cards, dr, dc, gw] 回归补丁（#920）。"""
     if not isinstance(prof, dict) or not _fin(prof.get("dwell")):
         return None
     tr = float(now) + max(_C.EXT_DWELL_MIN_S, min(_C.EXT_DWELL_MAX_S, float(prof["dwell"])))
@@ -101,21 +98,25 @@ def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=No
             continue
         ci, u, hw, km, vq, co = c["i"], c["uuid"], float(c.get("hw_total") or c.get("total") or 0.0), float(c.get("keep") or 0.0), c.get("vram_cap"), float(c.get("other") or 0.0)
         ov_u = min(co, float(ov.get(u, 0.0))) if ov is not None else co
-        stuck_ka, base_v = max(0.0, co - ov_u), min(ov_u, max(0.0, float(sv.get(str(ci), 0.0))))
-        kv_base = kv_mb if (kv_mb > 0.0 and (nc <= 1 or ci == 0 or base_v > 0.0)) else 0.0
-        c0, c1 = max(0.0, hw - co - km), max(0.0, hw - stuck_ka - max(base_v, kv_base))
+        bv = min(ov_u, max(0.0, float(sv.get(str(ci), 0.0))))
+        kv_b = kv_mb if (kv_mb > 0.0 and (nc <= 1 or ci == 0 or bv > 0.0)) else 0.0
+        c0, c1 = max(0.0, hw - co - km), max(0.0, hw - max(0.0, co - ov_u) - max(bv, kv_b))
         if vq and vq > 0:
             c0, c1 = min(c0, float(vq)), min(c1, float(vq))
         df, unb = max(0.0, c1 - c0), int(ci not in kb and (u in bl or bool(c.get("unacct_busy"))))
         if df >= 64.0 or unb:
             rc.append([ci, round(c1, 1), round(df, 1), unb])
     vals = []
-    for sk, pk, ok, ek in (("room", "r", "ram", "ext_ram"), ("cpu_room", "c", "cpu", "cpu")):
+    for sk, pk, ok, ek, lks in (("room", "r", "ram", "ext_ram", ("limit", "mem_cap")), ("cpu_room", "c", "cpu", "cpu", ("cpu_cap",))):
         v = 0.0
         if S.get(sk) is not None:
             kv = float((keep or {}).get(ok) or 0.0) if kept else 0.0
-            cv = float((other or {}).get(ok) or 0.0) if isinstance(other, dict) else float(S.get(ek) or 0.0)
-            v = max(0.0, max(0.0, cv - kv) - max(0.0, float(prof.get(pk) or 0.0) - kv))
+            cv = (float(S["cpu"]) if S.get("cpu") is not None else 0.0) if ok == "cpu" else (
+                float((other or {}).get(ok) or 0.0) if isinstance(other, dict) else float(S.get(ek) or 0.0))
+            v = max(0.0, max(0.0, cv - kv) - max(0.0, min(cv, max(0.0, float(prof.get(pk) or 0.0))) - kv))
+            ls = [float(S[k]) for k in lks if _fin(S.get(k)) and float(S[k]) > 0]
+            if ls:
+                v = max(0.0, min(min(ls), float(S[sk]) + v) - float(S[sk]))
         vals.append(round(v, 2) if v >= 0.2 else 0.0)
     gw = int(bool(g_whole))
     return [int(round(tr)), rc, vals[0], vals[1], gw] if (rc or vals[0] or vals[1] or gw) else None
@@ -137,14 +138,17 @@ def _apply_ext_reg(S, reg):
                     S[k].discard(u)
             (S.get("unacct_info") or {}).pop(u, None)
             c["unacct_busy"], c["unacct_mb"] = False, 0.0
+        vq = c.get("vram_cap")
+        nt_c = min(float(nt), float(vq)) if (_fin(vq) and float(vq) > 0) else float(nt)
         if u not in S["unacct"]:
-            c["total"] = float(nt) if was_u else max(float(c.get("total") or 0.0), float(nt))
+            c["total"] = nt_c if was_u else max(float(c.get("total") or 0.0), nt_c)
         if df > 0:
-            c["free"] = min(float(c.get("total") or nt), float(c.get("free") or 0.0) + float(df))
-    for dv, sk, lk in ((reg[2], "room", "limit"), (reg[3], "cpu_room", "cpu_cap")):
+            c["free"] = min(float(c.get("total") or nt_c), float(c.get("free") or 0.0) + float(df))
+    for dv, sk, lks in ((reg[2], "room", ("limit", "mem_cap")), (reg[3], "cpu_room", ("cpu_cap",))):
         if dv > 0 and S.get(sk) is not None:
-            nv, lv = float(S[sk]) + dv, S.get(lk)
-            S[sk] = min(float(lv), nv) if (_fin(lv) and float(lv) > 0) else nv
+            nv = float(S[sk]) + dv
+            ls = [float(S[k]) for k in lks if _fin(S.get(k)) and float(S[k]) > 0]
+            S[sk] = min(min(ls), nv) if ls else nv
     S["ext_n"] = sum(1 for c in S.get("cards") or () if c["uuid"] in S["owner"] or c["uuid"] in S["unacct"])
     S.pop("_ext_reg", None)
     return True
@@ -3136,7 +3140,7 @@ class ForecastMixin:
             if any(L["key"] in pars for L in lists):
                 o2 += backlog_sched(now, [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
             return o2
-        eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, ends_in, gangs, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
+        eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, base_ends, waits, self.gsim, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
         if over and self.noted.get("_fc_budget") != self.plan_key:
@@ -3149,10 +3153,10 @@ class ForecastMixin:
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first
 
-    def _calc_eta_hi(self, now, t_go, over, qs, focus, ends_in, gangs, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes):
+    def _calc_eta_hi(self, now, t_go, over, qs, focus, base_ends, waits, gangs, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes):
         if over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S * 0.5:
             return {}
-        bl_l, bl_v, bl_e, bl_kw = self.blin
+        bl_l, bl_v, _, bl_kw = self.blin
         has_lu = any(not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now for y in sim_base["jobs"])
         if not (ext_reg or has_lu or any(isinstance(v, dict) and (v.get("ext_reg") or v.get("est_t1")) for v in bl_v.values())
                 or any(any(len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now for x in L.get("run") or ()) for L in bl_l)):
@@ -3164,43 +3168,85 @@ class ForecastMixin:
             for e in ojs:
                 mp.setdefault(e.get("lane") or e["key"], []).append(e.get("t1"))
             return mp
-        base_mp = _col(sim_run["jobs"], out)
+        bm = _col(sim_run["jobs"], out)
         for L in bl_l:
-            base_mp.setdefault(L["key"], []).extend(x[2] for x in L.get("run") or ())
-        base_end = {k: max(float(x) for x in ts) for k, ts in base_mp.items() if k not in stuck and ts and all(_fin(x) for x in ts)}
+            bm.setdefault(L["key"], []).extend(x[2] for x in L.get("run") or ())
+        base_end = {k: max(float(x) for x in ts) for k, ts in bm.items() if k not in stuck and ts and all(_fin(x) for x in ts)}
         if not base_end:
             return {}
         sc, cut = (lambda et: min(now + _C.FORECAST_S, now + max(0.0, float(et) - now) * _C.EXT_UNK_HI_MULT)), self.cutoff()
-        sb_j = [dict(y, est_t1=sc(y["est_t1"])) if (not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now) else y for y in sim_base["jobs"]]
+        sh = lambda rcs, d, ri=0: [[(int(round(max(now, float(e[0]) + d))) if ri else max(now, float(e[0]) + d))] + list(e[1:]) if len(e) >= 3 and e[1] == "vram" else list(e) for e in rcs]
+        sb_j = []
+        for y in sim_base["jobs"]:
+            if not y.get("hold") and y.get("est_end") and _fin(y.get("est_t1")) and y["est_t1"] > now:
+                e0, e1 = float(y["est_t1"]), sc(y["est_t1"])
+                yj = dict(y, est_t1=e1)
+                if _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
+                    yj["_ps_d0"] = float(y["_ps_d0"]) * (e1 - now) / (e0 - now)
+                if y.get("reclaim") and e1 > e0:
+                    yj["reclaim"] = sh(y["reclaim"], e1 - e0)
+                sb_j.append(yj)
+            else:
+                sb_j.append(y)
         sb_hi, er_hi = dict(sim_base, jobs=sb_j), (_hi_ext_reg(sim_base, ext_reg, now, cut) if ext_reg else None)
-        out_hi, stuck_hi, book_hi, live_hi = [], {}, [], []
-        if qs or (bl_l and (ext_reg or has_lu)):
-            out_hi, stuck_hi = simulate(now, sb_hi, qs, focus, cut, ends=dict(ends_in), gangs=gangs, book=book_hi, live_out=live_hi, ext_reg=er_hi, **sim_kw)
-        hi_by = _col(live_hi or sb_j, out_hi)
-        if bl_l and _time.monotonic() - t_go < _C.FORECAST_BUDGET_S * 0.75:
-            vh = {}
-            for h, v in bl_v.items():
-                if not isinstance(v, dict):
-                    continue
-                if h == self.host:
-                    vh[h] = self._make_room(dict(sb_hi, jobs=live_hi or sb_j), book_hi, now, cut, sim_kw["owner_extra"], getattr(self, "_bl_wait", None), _norm_ext_reg(er_hi, bool(reg_lanes)))
-                else:
-                    v2 = dict(v)
-                    if isinstance(v2.get("est_t1"), dict):
-                        v2["est_t1"] = {k: int(round(sc(val))) for k, val in v2["est_t1"].items() if _fin(val)}
-                    if v2.get("ext_reg"):
-                        ep = _hi_ext_reg(v2, _norm_ext_reg(v2["ext_reg"]), now, tuple(v2["cut"]) if v2.get("cut") else None, is_view=True)
-                        v2["ext_reg"] = ep
-                        if not ep:
-                            v2.pop("ext_reg", None)
-                    vh[h] = v2
-            lhi = [dict(L, run=[(x[0], x[1], sc(x[2]), x[3], x[4]) if (len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now) else x for x in L.get("run") or ()]) for L in bl_l]
-            bo_hi, bs_hi = backlog_sched(now, lhi, vh, dict(bl_e), self.dead, **bl_kw)
-            for L in lhi:
-                hi_by.setdefault(L["key"], []).extend(x[2] for x in L["run"])
-            _col((), bo_hi, hi_by)
-            stuck_hi.update(bs_hi)
-        dw = max((d for d in ([float(ext_reg[0]) - now] if ext_reg else []) + [float(v["ext_reg"][0]) - now for v in bl_v.values() if isinstance(v, dict) and isinstance(v.get("ext_reg"), list) and _fin(v["ext_reg"][0])] if d > 0), default=0.0)
+        hi_base = dict(base_ends)
+        hi_base.update(((y["project"], y["name"]), y["t1"]) for y in sb_j)
+        vh_p = {}
+        for h, v in (bl_v.items() if bl_l else ()):
+            if h == self.host or not isinstance(v, dict):
+                continue
+            v2 = dict(v)
+            if isinstance(v2.get("est_t1"), dict):
+                em, pm, rm = {}, dict(v2["ps_d0"]) if isinstance(v2.get("ps_d0"), dict) else None, dict(v2["reclaim"]) if isinstance(v2.get("reclaim"), dict) else None
+                for k, val in v2["est_t1"].items():
+                    if _fin(val):
+                        v0, v1 = float(val), sc(val)
+                        em[k] = int(round(v1))
+                        if v0 > now:
+                            if pm and k in pm and _fin(pm[k]) and float(pm[k]) > 0:
+                                pm[k] = int(round(float(pm[k]) * (v1 - now) / (v0 - now)))
+                            if rm and k in rm and v1 > v0 and isinstance(rm[k], list):
+                                rm[k] = sh(rm[k], v1 - v0, 1)
+                v2["est_t1"] = em
+                if pm is not None:
+                    v2["ps_d0"] = pm
+                if rm is not None:
+                    v2["reclaim"] = rm
+            if v2.get("ext_reg"):
+                ep = _hi_ext_reg(v2, _norm_ext_reg(v2["ext_reg"]), now, tuple(v2["cut"]) if v2.get("cut") else None, is_view=True)
+                v2["ext_reg"] = ep
+                if not ep:
+                    v2.pop("ext_reg", None)
+            vh_p[h] = v2
+        lhi = [dict(L, run=[(x[0], x[1], sc(x[2]), x[3], x[4]) if (len(x) >= 5 and x[4] and _fin(x[2]) and x[2] > now) else x for x in L.get("run") or ()]) for L in bl_l]
+        hi_loc, hi_n, hi_by, stuck_hi = {}, (3 if waits else 1), {}, {}
+        for pi in range(hi_n):
+            hi_e = dict(hi_base)
+            hi_e.update(hi_loc)
+            out_hi, stuck_hi, book_hi, live_hi, bo_hi = [], {}, [], [], []
+            if qs or (bl_l and (ext_reg or has_lu)):
+                out_hi, stuck_hi = simulate(now, sb_hi, qs, focus, cut, ends=hi_e, gangs=gangs, book=book_hi, live_out=live_hi, ext_reg=er_hi, **sim_kw)
+            hi_by = _col(live_hi or sb_j, out_hi)
+            if bl_l and _time.monotonic() - t_go < _C.FORECAST_BUDGET_S * 0.75:
+                vh = dict(vh_p)
+                if self.host in bl_v and isinstance(bl_v[self.host], dict):
+                    vh[self.host] = self._make_room(dict(sb_hi, jobs=live_hi or sb_j), book_hi, now, cut, sim_kw["owner_extra"], getattr(self, "_bl_wait", None), _norm_ext_reg(er_hi, bool(reg_lanes)))
+                hi_be = dict(hi_e)
+                hi_be.update(((y["project"], y["name"]), y["t1"]) for y in (live_hi or sb_j) if y.get("t1") is not None)
+                hi_be.update(((e["project"], e["name"]), e["t1"]) for e in out_hi)
+                bo_hi, bs_hi = backlog_sched(now, lhi, vh, hi_be, self.dead, **bl_kw)
+                for L in lhi:
+                    hi_by.setdefault(L["key"], []).extend(x[2] for x in L["run"])
+                _col((), bo_hi, hi_by)
+                stuck_hi.update(bs_hi)
+            if pi + 1 >= hi_n or _time.monotonic() - t_go >= _C.FORECAST_BUDGET_S * 0.75:
+                break
+            nxt = {(e["project"], e["name"]): e["t1"] for e in out_hi + bo_hi}
+            if nxt == hi_loc:
+                break
+            hi_loc = nxt
+        ers = ([ext_reg] if ext_reg else []) + [v.get("ext_reg") for v in bl_v.values() if isinstance(v, dict)]
+        dw = max((float(e[0]) - now for e in ers if isinstance(e, list) and e and _fin(e[0]) and float(e[0]) > now), default=0.0)
         res = {}
         for k, bt in base_end.items():
             ts = hi_by.get(k) or []

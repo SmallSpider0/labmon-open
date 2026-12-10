@@ -2294,17 +2294,102 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         w = self.w
         w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0}]}
         sb = self.m.sim_snapshot(w.snapshot({}, now=now), None)
-        bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [("r_peer", 1, now + 7200, None)],
+        bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [("h_peer", "r_peer", now + 7200, 1.0)],
                  "hosts": ["h_peer"], "jobs": [self._job("j1", 30.0, vram=10.0)]}]
         v_peer = self.m.shared_room(sb, [], now, nrun=0, ext_reg=[int(now + 1800), [[0, 48000.0, 10000.0, 0]], 0.0, 0.0, 0])
         w.blin = (bl_l, {"h_peer": v_peer}, {}, {})
         out_sh = [{"key": "q_sh", "lane": "q_sh", "project": "pa", "name": "j1", "t0": now, "t1": now + 1800, "gpus": ["G0"]}]
         sim_kw = {"share": {}, "pol": self.m.POLICY, "owner_extra": None}
-        self.assertEqual(w._calc_eta_hi(now, 0.0, False, [], set(), {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+        t_go = self.m.forecast._time.monotonic()
+        self.assertEqual(w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
         # 同伴无估时 t1=None 也不误落 bt + dw 兜底
-        bl_unk = [dict(bl_l[0], run=[("r_unk", 1, None, None)])]
+        bl_unk = [dict(bl_l[0], run=[("h_peer", "r_unk", None, 1.0)])]
         w.blin = (bl_unk, {"h_peer": v_peer}, {}, {})
-        self.assertEqual(w._calc_eta_hi(now, 0.0, False, [], set(), {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+        self.assertEqual(w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+
+    def test_p2a_ext_reg_soft_quotas_ram_cpu_vram_and_dep_hi_recalc(self):
+        # P2a 首轮审查回归（4868236401 + 4868236412）：三维软配额上限守卫 + 保守重推剥离待排旧 ends 正确传播跨车道/多跳依赖
+        w, now, rt = self.w, self.hosts.now(), self.d / "p_p2a_r1"
+        # 1) 真实 Worker.snapshot() + mem_quota_gb=16（物理 128G，外部占 20G，基线 0）：回归绝不突破 16G 软配额；cpu_n<2 不凭空加核
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0},
+                                          {"i": 1, "uuid": "G1", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0}],
+                  "mem": {"limit": 128.0, "anon": 20.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w._mem_quota_gb, w.cpu_n = 16.0, 1
+        w.other["ram"], w.other["cpu"] = 20.0, 8.0
+        s0 = w.snapshot({}, now=now)
+        self.assertEqual((s0["room"], s0["mem_cap"]), (16.0, 16.0))
+        self.assertIsNone(self.m._build_ext_reg(s0, now, {"dwell": 1800, "r": 0.0, "c": 0.0}, other=w.other))
+        s_chk = dict(s0, cards=[dict(c) for c in s0["cards"]], owner=set(), unacct=set())
+        self.m._apply_ext_reg(s_chk, [int(now + 1800), [], 20.0, 0.0, 0])
+        self.assertEqual(s_chk["room"], 16.0)
+        # 物理紧缩（limit=40, anon=28, mq=16）回归回升精准止于 16G 软配额
+        w.info["mem"] = {"limit": 40.0, "anon": 28.0}
+        w.other["ram"] = 28.0
+        s_tight = w.snapshot({}, now=now)
+        reg_t = self.m._build_ext_reg(s_tight, now, {"dwell": 1800, "r": 0.0}, other=w.other)
+        self.assertAlmostEqual(s_tight["room"] + reg_t[2], 16.0, places=2)
+        # 2) 双卡均被外部占卡（基准 +30m 解冻，保守 +60m 解冻），跨车道多跳依赖 C after A after B（各 10m）-> A 应 80m、C 应 90m
+        w._mem_quota_gb = None
+        w.info["mem"], w.other["ram"], w.other["cpu"] = {"limit": 128.0, "anon": 4.0}, 0.0, 0.0
+        for g in w.info["gpus"]:
+            g["used"], g["free"] = 30000.0, 18000.0
+            w.other["vram"][g["uuid"]] = 30000.0
+        (rt / "jobs").mkdir(parents=True, exist_ok=True)
+        (rt / "jobs" / "b.txt").write_text("B|true   # vram=30 est_min=10\n", encoding="utf-8")
+        (rt / "jobs" / "a.txt").write_text("A|true   # vram=30 est_min=10 after=B\n", encoding="utf-8")
+        (rt / "jobs" / "c.txt").write_text("C|true   # vram=30 est_min=10 after=A\n", encoding="utf-8")
+        qs = [self.m.load_queue({"_slug": f"q{n}", "root": str(rt), "jobs": f"jobs/{n}.txt", "project": "pa"}) for n in ("a", "b", "c")]
+        for qx in qs:
+            os.makedirs(qx["state"], exist_ok=True)
+        Path(w.p.press).parent.mkdir(parents=True, exist_ok=True)
+        prows = [{"t": now - (12 - i) * 300, "ext": {"v": {"0": 30000, "1": 30000}, "b": [0, 1]} if 2 <= i < 6 else {}} for i in range(12)]
+        Path(w.p.press).write_text("\n".join(json.dumps(r) for r in prows) + "\n", encoding="utf-8")
+        w.queue_durs(qs)
+        reqs = [self.m.queue_req(qx, dict(w.qlists[qx["key"]][1][0][1], name=nm, cmd="true")) for qx, nm in zip(qs, ("A", "B", "C"))]
+        for rq in reqs:
+            w.prep(rq, now, {})
+        w.plan_key = None
+        w.forecast(qs, reqs, {}, now, self.m.POLICY)
+        by_q = {ln["queue"]: ln for ln in w.plan["lanes"]}
+        self.assertEqual((by_q["jobs/b.txt"]["eta_hi"], by_q["jobs/a.txt"]["eta_hi"], by_q["jobs/c.txt"]["eta_hi"]),
+                         (round(now + 4200), round(now + 4800), round(now + 5400)))
+
+    def test_p2a_unknown_run_ps_d0_scaled_peer_and_local_eta_hi(self):
+        # P2a 首轮审查回归（4868236417）：保守放大同伴与本机未知时长在跑任务时同步缩放 ps_d0/_ps_d0 与 vram reclaim
+        w, now = self.w, self.hosts.now()
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0}],
+                  "mem": {"limit": 128.0, "anon": 4.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        # 1) 同伴机真实 simulate() -> shared_room() 产出带 est_t1 + ps_d0 + util=60% 的 peer_v
+        r_unk = dict(self._run("r_unk", now - 600, None, gpu="G0", vram_mb=10000.0, util=60.0, project="px"),
+                     est_t1=now + 3600, est_end=True, reclaim=[[now + 3300, "vram", 0.0]], _vtail_s=300.0)
+        s_peer = self.m.sim_snapshot(self._snap(now, [r_unk]), None)
+        live_p = []
+        self.m.simulate(now, s_peer, [], set(), live_out=live_p)
+        peer_v = self.m.shared_room(s_peer, live_p, now, nrun=len(live_p))
+        self.assertEqual((peer_v["est_t1"]["0"], peer_v["ps_d0"]["0"]), (round(now + 3600), 3600))
+        # 共享队列 q_sh：10m 拼卡短任务(util=60%, 10G) + 10m 大显存任务(40G)；基准拼卡后大任务约 +82m，保守放大 ps_d0 后约 +142m
+        j_sh = dict(self._job("s10", 10.0, vram=10.0), util=60.0)
+        j_big = self._job("big10", 10.0, vram=40.0)
+        bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [], "hosts": ["h_peer"], "jobs": [j_sh, j_big]}]
+        bo, _ = self.m.backlog_sched(now, bl_l, {"h_peer": peer_v})
+        base_end = max(e["t1"] for e in bo)
+        sb_loc = self.m.sim_snapshot(w.snapshot({}, now=now), None)
+        w.blin = (bl_l, {"h_peer": peer_v}, {}, {})
+        sim_kw = {"pol": self.m.POLICY, "use": {}, "dead": set(), "card_cap": None, "owner_extra": None, "cuse": None,
+                  "peer_runs": (), "peer_wait": set(), "dead_deps": set(), "starve_runs": (), "live_ram": None, "card_cap_until": None}
+        t_go = self.m.forecast._time.monotonic()
+        eh_peer = w._calc_eta_hi(now, t_go, False, [], set(), {}, {}, {}, sim_kw, sb_loc, sb_loc, bo, {}, None, set())
+        self.assertIn("q_sh", eh_peer)
+        self.assertGreaterEqual(eh_peer["q_sh"] - base_end, 3500)
+        self.assertEqual(peer_v["ps_d0"]["0"], 3600)                      # 不原地修改共享快照
+        # 2) 本机对照：本机 sim_base 含未知时长在跑 r_unk(_ps_d0=3600) + 拼卡短任务 + 大显存任务 -> 本机保守同样联动放大
+        sb_hi_in = dict(s_peer, jobs=[dict(live_p[0])])
+        qs_loc = [{"key": "q_loc", "kind": "queue", "project": "pa", "allowed": None, "par": 2, "since": now, "jobs": [j_sh, j_big]}]
+        o_loc, _ = self.m.simulate(now, sb_hi_in, qs_loc, set())
+        w.blin = ([], {}, {}, {})
+        eh_loc = w._calc_eta_hi(now, t_go, False, qs_loc, set(), {}, {}, {}, sim_kw, sb_hi_in, sb_hi_in, o_loc, {}, None, set())
+        self.assertIn("q_loc", eh_loc)
+        self.assertGreaterEqual(eh_loc["q_loc"] - max(e["t1"] for e in o_loc), 3500)
 
 
 if __name__ == "__main__":
