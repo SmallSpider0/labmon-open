@@ -2109,6 +2109,40 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         m_sh = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_sh}
         self.assertEqual((m_sh["big"], m_sh["fill"]), (2.0, 22.0))
 
+    def test_round8_shared_room_ps_k_curve_and_unknown_t1_ps_recalc(self):
+        # Round 8 P2（4867290556 + 4867290569）：shared_room 保留非平坦 durk 并发曲线 + 无估时(t1=None)占卡拼卡仍重算既有 PS
+        now = 1_700_000_000.0
+        dk2 = lambda k: {"min": 60.0 if k <= 1.5 else 120.0}
+        # 1) 空卡本机任务 durk(1)=60, durk(2)=120 (util=20%) + 共享 30m 任务 (util=20%) -> 单机与 shared_room->backlog_sched 均 75.0m
+        s0 = self._snap(now, [])
+        j_loc = dict(self._job("loc60", 60.0, vram=10.0, durk=dk2), util=20.0)
+        j_sh = dict(self._job("sh30", 30.0, vram=10.0), util=20.0)
+        o_sim, _ = self.m.simulate(now, s0, [
+            {"key": "ql", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [j_loc]},
+            {"key": "qs", "kind": "queue", "project": "pb", "allowed": None, "since": now, "jobs": [j_sh]},
+        ], set())
+        self.assertEqual(round(({e["name"]: e["t1"] for e in o_sim}["loc60"] - now) / 60, 1), 75.0)
+        bk = []
+        self.m.simulate(now, s0, [{"key": "ql", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [j_loc]}], set(), book=bk)
+        sr = self.m.shared_room(self.m.sim_snapshot(s0, None), bk, now, nrun=0)
+        self.assertEqual(sr.get("ps_k", {}).get("0", {}).get("2"), 2.0)
+        self.assertNotEqual(self.m.room_key(sr), self.m.room_key({k: v for k, v in sr.items() if k != "ps_k"}))
+        adj = {}
+        o_bl, _ = self.m.backlog_sched(now, [
+            {"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [j_sh]},
+            {"key": "qb", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [self._job("big", 10.0, vram=40.0)]},
+        ], {"h0": sr}, live_out=adj)
+        self.assertEqual((round((adj[("h0", 0)][0] - now) / 60, 1), round(({e["name"]: e["t0"] for e in o_bl}["big"] - now) / 60, 1)), (75.0, 75.0))
+        # 2) 无估时(dur=None, t1=None)但有 util=60% 拼入既有 60m util=60% 任务 -> 既有任务延至 72.0m 且依赖同步等到 72.0m
+        r_live = self._run("r60", now, now + 3600, gpu="G0", vram_mb=10000.0, util=60.0, project="pa")
+        j_unk = dict(self._job("unk", None, vram=10.0), util=60.0)
+        live_out = []
+        o_u, _ = self.m.simulate(now, self._snap(now, [r_live]), [
+            {"key": "qu", "kind": "queue", "project": "pb", "allowed": None, "since": now, "jobs": [j_unk]},
+            {"key": "qd", "kind": "queue", "project": "pa", "allowed": None, "since": now, "jobs": [self._job("dep", 10.0, vram=10.0, deps=["pa/r60"])]},
+        ], set(), ends={("pa", "r60"): now + 3600}, live_out=live_out)
+        self.assertEqual((round((live_out[0]["t1"] - now) / 60, 1), round(({e["name"]: e["t0"] for e in o_u}["dep"] - now) / 60, 1)), (72.0, 72.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -832,7 +832,7 @@ def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
         if y.get("_ps"):
             lt, rem, d0, of = y["_ps"]
             y["_ps"] = [float(now), max(0.0, rem - (now - lt) / (d0 * of)) if now > lt else rem, d0, of]
-        elif y.get("durk") is not None or y.get("util") is not None:
+        elif y.get("durk") is not None or y.get("_ps_k") or y.get("util") is not None:
             f0 = _ps_factor(y, all_j, model, cache)
             d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - now) / f0
             _ps_init_job(y, now, d0, f0)
@@ -849,7 +849,7 @@ def _ps_needs_clock(jobs, cur_t, peers=None):
             continue
         is_fut = t0_y is not None and t0_y > cur_t
         if is_fut:
-            if peers is None or (y.get("durk") is None and y.get("util") is None):
+            if peers is None or (y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None):
                 continue
         elif not y.get("_ps"):
             continue
@@ -873,11 +873,12 @@ def _ps_needs_clock(jobs, cur_t, peers=None):
 
 
 def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
-    if r["hold"] or not cs or t1 is None:
+    if r["hold"] or not cs:
         return
-    d1 = _ps_base_dur(r, model=model, cache=cache)
-    if d1 is not None and d1 > 0 and (r.get("durk") is not None or yj.get("util") is not None):
-        _ps_init_job(yj, t, d1 * 60.0, _ps_factor(yj, active_jobs, model=model, cache=cache))
+    if t1 is not None:
+        d1 = _ps_base_dur(r, model=model, cache=cache)
+        if d1 is not None and d1 > 0 and (r.get("durk") is not None or yj.get("util") is not None):
+            _ps_init_job(yj, t, d1 * 60.0, _ps_factor(yj, active_jobs, model=model, cache=cache))
     _ps_recalc(active_jobs, t, {c["uuid"] for c in cs}, model=model, cache=cache, skip=yj, on_update=on_update)
 
 
@@ -948,6 +949,11 @@ def _ps_factor(y, jobs, model=None, cache=None):
         dk = _ps_dur_cached(dk_fn, k, model, y.get("_dur1"), None, cache)[0]
         if _fin(d1) and _fin(dk) and d1 > 0 and dk > 0 and abs(float(dk) - float(d1)) > 1e-6:
             return max(0.25, min(12.0, float(dk) / float(d1)))
+    pk = y.get("_ps_k")
+    if pk:
+        fv = pk.get(_S.conc_key(k))
+        if _fin(fv) and fv > 0 and abs(float(fv) - 1.0) > 1e-6:
+            return max(0.25, min(12.0, float(fv)))
     u_val = y.get("util")
     if _fin(u_val) and u_val > 0:
         return max(1.0, min(12.0, sum(max(1.0, _S.card_util_load(jobs, u) / 100.0) for u in gs) / len(gs)))
@@ -1047,7 +1053,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
                       + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
-    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, proj_map = [], 0, {}, {}, {}, {}, [], {}, {}
+    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, proj_map, dk_cache = [], 0, {}, {}, {}, {}, [], {}, {}, {}, {}
     for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -1076,6 +1082,16 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
                 ram_hint[str(jidx)] = [rsrc, max(float(u_j.get("ram_peak") or 0.0), float(u_j.get("ram") or 0.0))]
         if not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
             ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
+        if not y.get("hold") and not y.get("vrel") and g and y.get("durk") is not None:
+            d1_k = _ps_dur_cached(y["durk"], 1, model, y.get("_dur1"), None, dk_cache)[0]
+            if _fin(d1_k) and d1_k > 0:
+                km = {}
+                for kk in range(2, _C.CONC_MAX + 1):
+                    dk_v = _ps_dur_cached(y["durk"], kk, model, y.get("_dur1"), None, dk_cache)[0]
+                    if _fin(dk_v) and dk_v > 0 and abs(float(dk_v) - float(d1_k)) > 1e-6:
+                        km[str(kk)] = round(max(0.25, min(12.0, float(dk_v) / float(d1_k))), 4)
+                if km:
+                    ps_k_map[str(jidx)] = km
         if isinstance(y.get("project"), str) and y["project"]:
             proj_map[str(jidx)] = y["project"]
         if _live_map is not None:
@@ -1103,6 +1119,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"reclaim": rec_map} if rec_map else {}),
             **({"vrel": vrel_idx} if vrel_idx else {}),
             **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
+            **({"ps_k": ps_k_map} if ps_k_map else {}),
             **({"proj": proj_map} if proj_map else {}),
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run,
             **({"plan_runs": plan_runs} if plan_runs else {}), **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
@@ -1173,6 +1190,7 @@ class _RoomHost:
         rc_map = v.get("reclaim") if isinstance(v.get("reclaim"), dict) else {}
         vr_set = set(v.get("vrel") or ()) if isinstance(v.get("vrel"), list) else set()
         d0_map = v.get("ps_d0") if isinstance(v.get("ps_d0"), dict) else {}
+        pk_map = v.get("ps_k") if isinstance(v.get("ps_k"), dict) else {}
         pr_map = v.get("proj") if isinstance(v.get("proj"), dict) else {}
         self.unk_n = 0
         for n, r in enumerate(v.get("jobs") or ()):
@@ -1207,6 +1225,11 @@ class _RoomHost:
             d0_v = d0_map.get(str(n))
             if _fin(d0_v) and float(d0_v) > 0:
                 extra_y["_ps_d0"] = float(d0_v)
+            pk_v = pk_map.get(str(n))
+            if isinstance(pk_v, dict):
+                km = {int(k): float(fv) for k, fv in pk_v.items() if str(k).isdigit() and _fin(fv) and float(fv) > 0}
+                if km:
+                    extra_y["_ps_k"] = km
             if self.ufull_init and (self.nrun is None or n < self.nrun) and (set(gs) & self.ufull_init) and n not in vr_set:
                 extra_y["_uf_init"] = True
             pr_y = pr_map.get(str(n))
@@ -1963,7 +1986,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                         t0_y, rt1 = y.get("t0"), _rel_t1(y)
                         if t0_y is None or not (pt < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
                             continue
-                        if y.get("durk") is None and y.get("util") is None:
+                        if y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None:
                             continue
                         f_own = _ps_factor(y, own_act, V.model, ps_cache)
                         d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - t0_y) / f_own
@@ -2156,7 +2179,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     if cu is not None and cur_contended:
                         cu[L["project"]] = cu.get(L["project"], 0.0) + ch
                     tot = None
-            if not r["hold"] and cs and t1 is not None:
+            if not r["hold"] and cs:
                 _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, ps_cache, _make_ps_updater(h_id, V, push))
             ckeys = None
             if t1 is not None and t1 <= t:

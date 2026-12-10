@@ -2570,3 +2570,20 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         m_bk = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in o_bk}
         self.assertEqual((m_bk["sh60"], m_bk["big_v"][0]), ((0.0, 66.0), 96.0))
         self.assertEqual(round((live_adj[("h0", 0)][0] - now) / 60, 1), 96.0)
+
+    def test_round8_backlog_unknown_t1_ps_recalc_and_ps_k_compat(self):
+        # Round 8 P2（4867290569 + 4867290556）：跨机无估时(t1=None)任务拼卡重算既有 PS 至 72.0m + 旧同伴缺 ps_k 平滑回退
+        now = T
+        v_live = {"cards": [[0, 48000.0, 38000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0],
+                  "tags": {}, "os": "Linux", "nrun": 1, "job_util": {"0": 60}, "proj": {"0": "pa"},
+                  "jobs": [[now, now + 3600, "r60", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]}
+        live_adj = {}
+        o_u, _ = self.m.backlog_sched(now, [
+            {"key": "qu", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+             "jobs": [dict(row("unk", None, vram=10.0), util=60.0)]},
+            {"key": "qd", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+             "jobs": [row("dep", 10, vram=10.0, deps=["pa/r60"])]},
+        ], {"h0": v_live}, ends={("pa", "r60"): now + 3600}, live_out=live_adj)
+        m_u = {e["name"]: e for e in o_u}
+        self.assertIsNone(m_u["unk"]["t1"])
+        self.assertEqual((round((live_adj[("h0", 0)][0] - now) / 60, 1), round((m_u["dep"]["t0"] - now) / 60, 1)), (72.0, 72.0))
