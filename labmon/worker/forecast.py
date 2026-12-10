@@ -14,6 +14,9 @@ from . import sched as _S
 RESERVE_REUSE = True    # 推演里屏障的预约在只有回填时沿用（simulate 的 shadow，#598）；测试关掉它与每步重推的结果比
 
 
+_SIM_EPHEMERAL_KEYS = ("_out", "_book", "_row_i", "_ea_i", "_run_ref", "_asim", "_agpu", "_cc_init", "_live_i")
+
+
 def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
     """推演用的快照：从真放行的快照（Worker.snapshot）换成推演口径。与真放行不同、且本来就该不同的只有这几处：
     - 卡的上限与空闲都按 总显存 − labmon 之外的占用 − 给对方留的 算：推演不模拟对方、外来进程何时退出，当它们一直占着；
@@ -25,7 +28,16 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
       成组的组（gangs，同 Worker.gsim；不给为没有）照真放行的给，成员最早何时放得下记进 first（gfirst，place 写）；
     - 截止（cut）按时刻在时间轴上判断（真放行由 override_hit 在排队前挡住）；原因只要短的。"""
     unacct = set(S.get("unacct") or ())
-    jobs = [dict(j) for j in S["jobs"]]
+    jobs = []
+    for j in S["jobs"]:
+        jd = {k: v for k, v in j.items() if k not in _SIM_EPHEMERAL_KEYS}
+        if j.get("vram"):
+            jd["vram"] = dict(j["vram"])
+        if j.get("reclaim"):
+            jd["reclaim"] = [list(ev) for ev in j["reclaim"]]
+        if j.get("_ps"):
+            jd["_ps"] = list(j["_ps"])
+        jobs.append(jd)
     cards = []
     for c in S["cards"]:
         cap = max(0.0, c["total"] - c["other"] - c["keep"])
@@ -68,6 +80,38 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
                 cut=cut, brief=True, gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
 
 
+def _init_ufull(S, jobs, uf_cards, limit=None):
+    """记录 t0 实测满载卡的初始占卡任务数并标记初始任务（simulate 与 _RoomHost 共用，#920）。"""
+    uf_set, cnt = set(uf_cards or ()), {}
+    if not uf_set:
+        S["ufull_init"] = {}
+        return
+    for j in (jobs if limit is None else jobs[:limit]):
+        if j.get("hold") or j.get("vrel"):
+            continue
+        hit = uf_set & set(j.get("gpus") or ())
+        if hit:
+            j["_uf_init"] = True
+            for u in hit:
+                cnt[u] = cnt.get(u, 0) + 1
+    S["ufull_init"] = cnt
+
+
+def _util_gate_mode(r, jobs):
+    """与真放行 par_gate 同口径的推演 UTIL_FULL 门控模式：仅并行加行或 cap_new 启卡满拦截（#920）。"""
+    if r.get("hold") or (r.get("ngpu") or 0) <= 0:
+        return False
+    if r.get("cap_new"):
+        return True
+    if (r.get("par") or 1) <= 1:
+        return False
+    lk = r.get("lane") or r.get("key")
+    n = sum(1 for y in jobs if not y.get("hold") and not y.get("vrel") and (y.get("lane") or y.get("key")) == lk and y.get("gpus"))
+    if n <= 0:
+        return False
+    return "prefer" if n < (r.get("par_lvl") or 0) else True
+
+
 def _fin(v):
     """严格判断有限非布尔数值。"""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
@@ -97,6 +141,8 @@ def _cap_sub(code):
         return "vram"
     if code == "tag":
         return "tag"
+    if code == "card_cap":
+        return "card_cap"
     return None
 
 
@@ -143,14 +189,14 @@ def card_cap_allowed(r, S, card_cap, *, cap_lanes=None):
         eff_cap = card_cap
     if not eff_cap:
         return r["allowed"], True
-    cap_new_gpus = {u for y in S["jobs"] if not y["hold"] and y.get("cap_new") for u in y["gpus"]}
-    lane_gpu_n = sum(1 for y in S["jobs"] if not y["hold"] and (y.get("lane") or y["key"]) == lane and y["gpus"])
+    cap_new_gpus = {u for y in S["jobs"] if not y["hold"] and not y.get("vrel") and y.get("cap_new") for u in y["gpus"]}
+    lane_gpu_n = sum(1 for y in S["jobs"] if not y["hold"] and not y.get("vrel") and (y.get("lane") or y["key"]) == lane and y["gpus"])
     is_par_add = (r.get("par") or 1) > 1 and lane_gpu_n > 0
     if not new_lane and not is_par_add and not cap_new_gpus:
         return r["allowed"], True
     card_n = {}
     for y in S["jobs"]:
-        if not y["hold"]:
+        if not y["hold"] and not y.get("vrel"):
             for u in y["gpus"]:
                 card_n[u] = card_n.get(u, 0) + 1
     if new_lane or is_par_add:
@@ -221,44 +267,24 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
     return set(_DP.dead_dep_closure(dep_idx, lanes_in, dep_where=active))
 
 
-def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, card_cap_until=None, reasons=None):
-    """推演：从 now 起按 admit 的规则一轮轮放行（place，与真放行同一份），在跑的到预计结束时腾出资源、队列接着取下一个，直到排完或超出 horizon（秒）。
-    只模拟显存（各卡按估计值记账；借来的主机上有停不了的保活的卡不放，同真放行）、内存、CPU（按估计核数记账）、独占（留卡与回填）、tag 上限、截止前的准入与公平份额；
-    缺本地文件、拷本地依赖（含共享盘慢时推迟）、内存闸门、对方超出预留这类此刻才有的原因不模拟。
-    - snap：资源快照（Worker.snapshot；sim_snapshot 换成推演口径）；
-    - queues：[{key, kind, project, allowed（能用的卡序号，None 不限）, since（队首开始等的时刻）, jobs [job_spec…], par（同时最多几行，缺省 1）,
-      ext（算力池共享清单别的主机认领着的行各自的预计结束 [时刻或 None]，#581：par 是全池合计，它们跑完之前占着窗口，None 一直占着）, gpar（要卡的行只在这条在跑的少于它时排：兼容显式/瞬态门槛；None 不限）, gpar_until（瞬态 wpar / gpar 的恢复时刻：模拟时钟 t < gpar_until 时生效并在 gpar_until 唤醒，t >= gpar_until 自动解除恢复按 par 排；None 持久生效，#297）, par_lvl（该车道近 PAR_REFILL_S 达到过的并行行数，配合 card_cap 保留补位语义，#176、#308）}]，jobs 不含正在跑的；
-      每条队列按清单顺序取窗口（同 next_jobs：还没排上的前 par − 在跑数 行），各行的请求 key 按 run_key（并行清单逐行一个，#147），车道按队列 key（快照 jobs 的 lane）；
-    - card_cap：{gpu_uuid: 满载时的在跑非占位 GPU 任务基线数}（#308）：此刻因 UTIL_FULL 等非限流原因吃满的卡按容量动态约束并行清单要卡加行；
-      同卡其他车道任务跑完使在跑数低于基线时自动恢复并行度与多卡解禁；None 不启用；
-    - cut：(截止时刻, 没估时的放不放)：续租截止、约定归还前跑不完的不放（同 override_hit 的 deadline）；
-    - pol：调度设置（缺省 POLICY）；use：开始时各项目的全量 GPU 用量（卡·时，不含本机在跑的），往后按半衰期衰减，再加上推演里跑的；
-    - cuse / peer_runs / peer_wait（#797，可选）：人层竞争期起点用量（已含历史与 <= now 的本机/别机 c_spans，不含未来段）、别机在跑列表与此刻别机排队项目集合；
-      给了 cuse 时与真放行零分叉：在每个离散事件区间动态判定全池竞争态，仅竞争期记人层账并在决策时刻预记未来段；未给时兼容单层 use 语义；
-    - ends、dead：依赖查的各任务预计结束 {(项目, 任务): 时刻} 与跑失败了的（dep_end；forecast 汇的）。写了依赖的任务等依赖都满足才排，
-      满足不了的（等的失败了、不知道何时跑完）那条队列停在它这里；占位任务排上后结束取 dep_end（依赖满足它就放行）；
-    - gangs：成组的组（Worker.gsim）：成员放得下时先留资源（place），本机的成员都留好了、别的主机上的成员预计都到点（at）就一起开跑，
-      还没到点的到点再看（同真放行的 gang_commit）；别的主机上有成员说不出何时能放行（at 为 None）的不留、排不上。first：成员最早何时放得下（{(请求 key, 任务): 时刻}，place 写）。
-    - book（list，给了才记）：排上的各行的记账行（快照 jobs 的形状，acct_job 的结果加上 key、lane、name、project、t0、t1：excl、tag、hold、cpu、vram 都在），
-      依次追加；共享清单积压推演的容量快照（shared_room）原样报这些行，不从展示用的结果拼字段。
-    时长不明的任务（没估时也没有同类历史；占位任务等的条件不知道何时满足）排上后不知道何时结束（t1 为 None）：它那条队列停在它这里，
-    要等它腾出资源的任务也排不上（不能当它 0 分钟就跑完，否则后面的全挤在同一刻）。
-    - on_dep（forecast 给，dict）：排不上的队列里停在依赖上的记进去 {队列 key: 那一行的任务名}：写了依赖的行依赖满足不了或不知道何时满足，
-      或前面的占位任务不知道何时放行（它的结束就是依赖何时满足），或成组的行同组还排不上（凑不齐、成环、别的主机上的成员说不出何时能放行：
-      等的是同伴）。写成车道的 stuck_dep（plan_lanes），积压推演也按它认等着积压的本机行（shared_backlog，#183、#180）。
-    返回 (排上的 [{key, lane（队列 key）, name, project, t0, t1, gpus, after（等到谁跑完才轮到它 [[项目, 任务]]）, gang（成组的组名）}], 排不上的 {队列 key: 原因})。"""
+def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=None, ends=None, dead=(), on_dep=None, gangs=None, first=None, card_cap=None, owner_extra=None, book=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, card_cap_until=None, reasons=None, live_out=None, _ext_adj=None):
+    """单机离散事件推演：按 admit / place 规则从 now 推进至排完或 now+horizon（含 PS 拼卡动态加减速、UTIL_FULL 吃满门控与 cpu_warm/ram_acct/vram_release 稳态回收，详述见 docs/scheduler.md）。
+    返回 (排上列表, 排不上原因字典)。"""
     horizon, pol, use0, ends, gangs = _C.FORECAST_S if horizon is None else horizon, pol or _C.POLICY, use or {}, dict(ends or {}), gangs or {}
     cuse0 = None if cuse is None else dict(cuse)
     pruns = list(peer_runs or ())
     sruns = list(starve_runs or ())
     pwait = set(peer_wait or ())
     S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
+    S["sim_util_gate"] = True
+    if not isinstance(S.get("ufull_init"), dict):
+        _init_ufull(S, S["jobs"], S.get("ufull") or S.get("ufull_init"))
     cap_init_lanes = {}
     cap_until = dict(card_cap_until or {})
     if card_cap:
         cap_init_seen = set()
         for ci, y in enumerate(S["jobs"]):
-            if y["hold"]:
+            if y["hold"] or y.get("vrel"):
                 continue
             yl = y.get("lane") or y["key"]
             hit = False
@@ -289,7 +315,48 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     init_ext_n = int(S.get("ext_n") or 0)
     r_wait = set()
     r_caps, r_fair, r_cut = {}, {}, set()
-    rows = [(y["project"], y["cards"], y["t0"], _rel_t1(y)) for y in S["jobs"]]     # 推演里跑过的（含开始时在跑的，按释放时刻截断）：算项目层全量用量
+    rows = [[y["project"], y["cards"], y["t0"], _rel_t1(y)] for y in S["jobs"]]
+    ps_cache = {}
+    for ri, y in enumerate(S["jobs"]):
+        y["_row_i"] = ri
+        if "reclaim" not in y:
+            rc = _S.job_reclaim_events(y, now, S, vrel_ok=bool(y.get("vrel_ok")), tail_min=y.get("v_tail"), end_t=_rel_t1(y))
+            if rc:
+                y["reclaim"] = rc
+    if live_out is not None:
+        for src, y in zip(snap["jobs"], S["jobs"]):
+            ly = {k: v for k, v in src.items() if k not in _SIM_EPHEMERAL_KEYS}
+            if y.get("reclaim"):
+                ly["reclaim"] = [list(ev) for ev in y["reclaim"]]
+            if y.get("_vtail_s"):
+                ly["_vtail_s"] = y["_vtail_s"]
+            y["_live_i"] = len(live_out)
+            live_out.append(ly)
+    _ps_init_live(S["jobs"], now, cache=ps_cache)
+    if live_out is not None:
+        for y in S["jobs"]:
+            if y.get("_ps") and y.get("_live_i") is not None:
+                d0_eff = y["_ps"][1] * y["_ps"][2]
+                if _fin(d0_eff) and d0_eff > 0:
+                    live_out[y["_live_i"]]["_ps_d0"] = float(d0_eff)
+    if _ext_adj:
+        for ri, y in enumerate(S["jobs"]):
+            adj = _ext_adj.get((y["key"], y["name"]))
+            if not adj or adj[0] is None or adj[0] <= now:
+                continue
+            if y.get("t1") is not None:
+                y["t1"] = adj[0]
+            elif y.get("est_t1") is not None:
+                y["est_t1"] = adj[0]
+            rows[ri][3] = adj[0]
+            if y.get("t1") is not None and y.get("project") and not y.get("hold"):
+                ends[(y["project"], y["name"])] = adj[0]
+            if adj[1] is not None and y.get("reclaim"):
+                for ev in y["reclaim"]:
+                    if ev[1] == "vram":
+                        ev[0] = adj[1]
+                        break
+            y.pop("_ps", None)
     sim_cacc = _S.DecayAcc(pol["hl"], now) if cuse0 is not None else None
     t = now
     prev_t = [now]
@@ -346,22 +413,52 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
 
     push_box = [None]
 
+    def _sync_ps_sim(y, new_t1, new_vrel_t):
+        _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=rows, ends_at=ends_at, live_out=live_out)
+        smemo.clear()
+        if push_box[0] is not None:
+            for ts_p in (new_t1, new_vrel_t):
+                if ts_p is not None and ts_p > t:
+                    push_box[0](ts_p)
+
     def launch(r, cs):
-        d = dur_on(r, S, cs)                      # 按开跑时那几张卡上的 labmon 任务数（含自己）取时长（#67）
+        d = dur_on(r, S, cs, cache=ps_cache)
         e = {"key": r["key"], "lane": r["lane"], "_i": r["_i"], "name": r["name"], "project": r["project"], "t0": t, "gpus": [c["uuid"] for c in cs],
              "t1": _DP.dep_end(_DP.dep_keys(r), t, ends, dead) if r["hold"] and _DP.dep_keys(r) else t + d * 60 if d is not None else None,
              "after": [f for f in freed][:3] if t > r["since"] else [], **({"gang": r["gang"]} if r.get("gang") else {})}
-        ends[(r["project"], r["name"])] = e["t1"]       # 同一遍里排在它后面、等它的任务就能看到
-        S["jobs"].append(dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
-                              **({"cap_new": True} if r.get("cap_new") else {})))
+        ends[(r["project"], r["name"])] = e["t1"]
+        yj = dict(e, **_S.acct_job(r, cs, t, e["t1"], S["cpu_cap"], _S.snap_ngpus(S)),
+                  **({"cap_new": True} if r.get("cap_new") else {}),
+                  **({"durk": r["durk"]} if r.get("durk") is not None else {}),
+                  **({"_dur1": r["dur"]} if r.get("dur") is not None else {}))
+        rc = _S.job_reclaim_events(yj, t, S, live_ram=sim_live_ram, tail_min=r.get("v_tail"), end_t=e["t1"], is_new=True)
+        if rc:
+            yj["reclaim"] = rc
+        yj["_out"], yj["_row_i"], yj["_ea_i"] = e, len(rows), len(ends_at)
         if book is not None:
-            book.append(S["jobs"][-1])
-        rows.append((r["project"], r["cards"], t, e["t1"]))
+            bk = dict(yj, **({"vram": dict(yj["vram"])} if yj.get("vram") else {}), **({"reclaim": [list(ev) for ev in rc]} if rc else {}))
+            yj["_book"] = bk
+            book.append(bk)
+        S["jobs"].append(yj)
+        rows.append([r["project"], r["cards"], t, e["t1"]])
         out.append(e)
         ends_at.append(e["t1"])
         put[r["lane"]].add(r["_i"])
-        if push_box[0] is not None and e["t1"] is not None:
-            push_box[0](e["t1"])
+        _ps_launch_hook(yj, r, cs, S["jobs"], t, e["t1"], None, ps_cache, _sync_ps_sim)
+        if book is not None and yj.get("_ps"):
+            yj["_book"]["_ps_d0"] = float(yj["_ps"][2])
+        adj = _ext_adj.get((r["key"], r["name"])) if _ext_adj else None
+        if adj and adj[0] is not None and adj[0] > t and not r["hold"]:
+            e["t1"] = yj["t1"] = rows[yj["_row_i"]][3] = ends_at[yj["_ea_i"]] = ends[(r["project"], r["name"])] = adj[0]
+            if adj[1] is not None and yj.get("reclaim"):
+                for ev in yj["reclaim"]:
+                    if ev[1] == "vram":
+                        ev[0] = adj[1]
+                        break
+            yj.pop("_ps", None)
+        if push_box[0] is not None:
+            for ts_p in ([e["t1"]] if e["t1"] is not None else []) + [ev[0] for ev in (yj.get("reclaim") or ())]:
+                push_box[0](ts_p)
 
     rest_box = [()]
 
@@ -370,7 +467,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             return None, None
         live_u = set()
         for y in S_probe["jobs"]:
-            if "_cc_init" in y:
+            if "_cc_init" in y and not y.get("vrel"):
                 for u in y["gpus"]:
                     if u in card_cap:
                         live_u.add(u)
@@ -421,7 +518,9 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
         eff_allowed, ok = card_cap_allowed(cand_w, S_probe, ec, cap_lanes=cl)
         if not ok:
             return None
-        return dict(cand_w, allowed=eff_allowed) if eff_allowed != cand_w["allowed"] else cand_w
+        cand_u = dict(cand_w, allowed=eff_allowed) if eff_allowed != cand_w["allowed"] else cand_w
+        ug = _util_gate_mode(cand_u, S_probe["jobs"])
+        return dict(cand_u, _util_gate=ug) if ug else cand_u
 
     def place_(r):
         lk = r["lane"]
@@ -449,17 +548,41 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             return ("各卡已吃满，暂不新建并发车道" if r.get("cap_new") or (r.get("par") or 1) <= 1
                     else "并行清单的门槛此刻不给加要卡的行（卡吃满）"), False
         rx = dict(rw, allowed=eff_allowed) if eff_allowed != rw["allowed"] else rw
+        ug = _util_gate_mode(rx, S["jobs"])
+        if ug:
+            rx = dict(rx, _util_gate=ug)
         S["gpu_cpu_dyn"] = _S.gpu_dyn_reserve(S, rest_box[0], t, check=check_dyn) if _S.job_ngpu(r) == 0 else 0.0
         try:
             cs, why, res = _S.place(rx, S, t)
-            if cs is not None and S.get("cut") and rx.get("durk") and not rx["hold"]:
-                _, c_new = _dur_cut_on(rx, S, cs)
-                cur_c = rx.get("cut")
-                if (c_new is None and cur_c is not None) or (c_new is not None and (cur_c is None or c_new > cur_c + 1e-9)):
-                    cut_u = S["cut"]
-                    if (c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1)):
-                        S["gholds"].pop(rx["key"], None)
-                        cs, why, res = _S.place(dict(rx, cut=c_new), S, t)
+            cut_u, bar_u = S.get("cut"), r.get("_bar_until")
+            if cs is not None and (cut_u or bar_u is not None) and not rx["hold"]:
+                rx_t, hit_bar = rx, False
+                while cs is not None:
+                    d_t, c_t = _dur_cut_on(rx_t, S, cs, cache=ps_cache)
+                    bad_cut = bool(cut_u and (
+                        (c_t is None and not cut_u[1])
+                        or (c_t is not None and not _S.fits_before(t, c_t, cut_u[0], 1))
+                        or _ps_would_exceed(rx_t, cs, S["jobs"], t, cut_u[0], cache=ps_cache)
+                    ))
+                    bad_bar = bool(not bad_cut and bar_u is not None and (
+                        not _S.fits_before(t, d_t, bar_u)
+                        or _ps_would_exceed(rx_t, cs, S["jobs"], t, bar_u, cache=ps_cache)
+                    ))
+                    if not bad_cut and not bad_bar:
+                        break
+                    hit_bar = hit_bar or bad_bar
+                    S["gholds"].pop(rx["key"], None)
+                    rem_al = _exclude_cards(rx_t, S, cs) if cs else []
+                    if not cs or len(rem_al) < rx_t["ngpu"]:
+                        if hit_bar:
+                            cs, why, res = None, "让位：同卡拼入会拖过预约屏障", False
+                            S["code"] = "bar_ps"
+                        else:
+                            cs, why, res = None, _S.why_of(S, "cut"), False
+                            S["code"] = "cut"
+                        break
+                    rx_t = dict(rx_t, allowed=rem_al)
+                    cs, why, res = _S.place(rx_t, S, t)
         finally:
             S["gpu_cpu_dyn"] = 0.0
         r["code"] = S["code"]                     # admit 按它认成组留下的（同 Worker.place）
@@ -484,9 +607,21 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
 
     def release_done(cur_t):
         nonlocal freed
-        done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
-        S["jobs"] = [y for y in S["jobs"] if not (_rel_t1(y) is not None and _rel_t1(y) <= cur_t)]
-        freed = [[y["project"], y["name"]] for y in done if not y["hold"]]
+        freed = []
+        ch_r, vrel_u = _S.apply_reclaims(S["jobs"], cur_t)
+        if ch_r:
+            smemo.clear()
+        dirty = set(vrel_u)
+        while True:
+            done = [y for y in S["jobs"] if _rel_t1(y) is not None and _rel_t1(y) <= cur_t]
+            if done:
+                S["jobs"] = [y for y in S["jobs"] if not (_rel_t1(y) is not None and _rel_t1(y) <= cur_t)]
+                freed.extend([y["project"], y["name"]] for y in done if not y["hold"])
+                dirty |= {u for y in done if not y["hold"] for u in y["gpus"]}
+            if not dirty:
+                break
+            d_now, dirty = dirty, set()
+            _ps_recalc(S["jobs"], cur_t, d_now, cache=ps_cache, on_update=_sync_ps_sim)
 
     first_tick = [True]
 
@@ -608,7 +743,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                         launch(h["x"], h["cards"])
                 else:
                     push(g["at"])
-            if not any(len(put[q["key"]]) + len(dead_idx[q["key"]]) < len(q["jobs"]) for q in queues):
+            if not any(len(put[q["key"]]) + len(dead_idx[q["key"]]) < len(q["jobs"]) for q in queues) and not _ps_needs_clock(S["jobs"], t):
                 return False
             if cap_until:
                 for cu in cap_until.values():
@@ -622,6 +757,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
             release_done(t)
 
     ev0 = [_rel_t1(y) for y in S["jobs"] if _rel_t1(y) is not None]
+    ev0 += [ev[0] for y in S["jobs"] for ev in (y.get("reclaim") or ()) if now < ev[0] < now + horizon]
     if pruns:
         ev0 += [row[3] for row in pruns if len(row) >= 4 and row[3] is not None and now < row[3] < now + horizon]
     if sruns:
@@ -699,35 +835,244 @@ def _resolve_model_dur(durk, k, model, fallback_dur=None, fallback_cut=None):
     return None, None
 
 
-def _dur_cut_on(r, S, cs, model=None):
-    """一行开跑时按选中那几张卡上 labmon 任务数 k（含自己）与目标机型号取 (dur, cut)（#67/#920）；
+def _exclude_cards(rx, S, cs):
+    bad = {c["i"] for c in cs}
+    return [c["i"] for c in S["cards"] if (rx["allowed"] is None or c["i"] in rx["allowed"]) and c["i"] not in bad]
+
+
+def _ps_init_live(jobs, now, model=None, cache=None, active=None, limit=None):
+    all_j = jobs if active is None else active
+    for i, y in enumerate(jobs):
+        if limit is not None and i >= limit:
+            break
+        t0_y, rt1 = y.get("t0"), _rel_t1(y)
+        if (t0_y is not None and t0_y > now) or rt1 is None or rt1 <= now or y.get("hold") or not y.get("gpus") or y.get("vrel"):
+            continue
+        if y.get("_ps"):
+            lt, rem, d0, of = y["_ps"]
+            y["_ps"] = [float(now), max(0.0, rem - (now - lt) / (d0 * of)) if now > lt else rem, d0, of]
+        elif y.get("durk") is not None or y.get("_ps_k") or y.get("util") is not None:
+            f0 = _ps_factor(y, all_j, model, cache)
+            d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - now) / f0
+            _ps_init_job(y, now, d0, f0)
+
+
+def _ps_needs_clock(jobs, cur_t, peers=None):
+    """是否存在活跃（或待入卡）PS 任务在完工前还可能因同卡任务退出/离卡/未来入卡改变速率（simulate 与 backlog_sched 共用，#920）。"""
+    all_j = jobs if peers is None else (jobs + peers)
+    for y in jobs:
+        if y.get("hold") or y.get("vrel") or not y.get("gpus"):
+            continue
+        t0_y, t1_y = y.get("t0"), _rel_t1(y)
+        if t1_y is not None and t1_y <= cur_t:
+            continue
+        is_fut = t0_y is not None and t0_y > cur_t
+        if is_fut:
+            if peers is None or (y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None):
+                continue
+        elif not y.get("_ps"):
+            continue
+        ys = set(y["gpus"])
+        for o in (peers if is_fut else all_j):
+            if o is y or o.get("hold") or o.get("vrel") or not o.get("gpus") or not (ys & set(o["gpus"])):
+                continue
+            t0_o, t1_o = o.get("t0"), _rel_t1(o)
+            if is_fut:
+                if (t0_o is None or t0_o <= t0_y) and (t1_o is None or t1_o > t0_y):
+                    return True
+                continue
+            if t0_o is not None and cur_t < t0_o and (t1_y is None or t0_o < t1_y):
+                return True
+            if t1_o is not None and cur_t < t1_o and (t1_y is None or t1_o < t1_y):
+                return True
+            for ev in o.get("reclaim") or ():
+                if ev[1] == "vram" and cur_t < ev[0] and (t1_y is None or ev[0] < t1_y):
+                    return True
+    return False
+
+
+def _ps_launch_hook(yj, r, cs, active_jobs, t, t1, model, cache, on_update):
+    if r["hold"] or not cs:
+        return
+    if t1 is not None:
+        d1 = _ps_base_dur(r, model=model, cache=cache)
+        if d1 is not None and d1 > 0 and (r.get("durk") is not None or yj.get("util") is not None):
+            _ps_init_job(yj, t, d1 * 60.0, _ps_factor(yj, active_jobs, model=model, cache=cache))
+    _ps_recalc(active_jobs, t, {c["uuid"] for c in cs}, model=model, cache=cache, skip=yj, on_update=on_update)
+
+
+def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=None):
+    """PS 速率重算后同步写回任务结束时刻及关联索引（simulate 与 backlog_sched 共用，#920）。"""
+    has_real = y.get("t1") is not None
+    if has_real:
+        y["t1"] = new_t1
+    elif y.get("est_t1") is not None:
+        y["est_t1"] = new_t1
+    eo = y.get("_out")
+    if eo is not None:
+        eo["t1"] = new_t1
+    ly = live_out[y["_live_i"]] if (live_out is not None and y.get("_live_i") is not None) else None
+    for dst in (y.get("_book"), ly):
+        if dst is None:
+            continue
+        if has_real:
+            dst["t1"] = new_t1
+        elif dst.get("est_t1") is not None:
+            dst["est_t1"] = new_t1
+        if new_vrel_t is not None and dst.get("reclaim"):
+            for ev in dst["reclaim"]:
+                if ev[1] == "vram":
+                    ev[0] = new_vrel_t
+                    break
+    if y.get("_run_ref") is not None:
+        y["_run_ref"][2] = new_t1
+    pr = eo["project"] if eo is not None else (y.get("project") or (y["_run_ref"][0] if y.get("_run_ref") is not None else None))
+    nm = eo["name"] if eo is not None else y.get("name")
+    if has_real and pr and nm and not y.get("hold"):
+        ends[(pr, nm)] = new_t1
+    if rows is not None and y.get("_row_i") is not None:
+        rows[y["_row_i"]][3] = new_t1
+    if ends_at is not None and y.get("_ea_i") is not None:
+        ends_at[y["_ea_i"]] = new_t1
+    if y.get("_asim") is not None:
+        y["_asim"][3] = new_t1
+    if y.get("_agpu") is not None:
+        y["_agpu"][2] = new_t1
+
+
+def _ps_dur_cached(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None):
+    kk = _S.conc_key(k)
+    if cache is None:
+        return _resolve_model_dur(durk, kk, model, fallback_dur, fallback_cut)
+    ck = (id(durk), kk, model, fallback_dur, fallback_cut)
+    if ck not in cache:
+        cache[ck] = _resolve_model_dur(durk, kk, model, fallback_dur, fallback_cut)
+    return cache[ck]
+
+
+def _ps_base_dur(r, model=None, cache=None):
+    return _ps_dur_cached(r["durk"], 1, model, r.get("dur"), r.get("cut"), cache)[0] if (r.get("durk") and not r.get("hold")) else r.get("dur")
+
+
+def _ps_factor(y, jobs, model=None, cache=None):
+    """Processor-Sharing 相对时长倍率（优先 durk(k)/durk(1)，否则 solo util 饱和分摊，#920）。"""
+    gs = y.get("gpus") or ()
+    if y.get("hold") or y.get("vrel") or not gs:
+        return 1.0
+    k = sum(sum(1 for o in jobs if not o.get("hold") and not o.get("vrel") and u in (o.get("gpus") or ())) for u in gs) / len(gs)
+    if k <= 1.0 + 1e-9:
+        return 1.0
+    dk_fn = y.get("durk")
+    if dk_fn is not None:
+        d1 = _ps_dur_cached(dk_fn, 1, model, y.get("_dur1"), None, cache)[0]
+        dk = _ps_dur_cached(dk_fn, k, model, y.get("_dur1"), None, cache)[0]
+        if _fin(d1) and _fin(dk) and d1 > 0 and dk > 0 and abs(float(dk) - float(d1)) > 1e-6:
+            return max(0.25, min(12.0, float(dk) / float(d1)))
+    pk = y.get("_ps_k")
+    if pk:
+        fv = pk.get(_S.conc_key(k))
+        if _fin(fv) and fv > 0 and abs(float(fv) - 1.0) > 1e-6:
+            return max(0.25, min(12.0, float(fv)))
+    u_val = y.get("util")
+    if _fin(u_val) and u_val > 0:
+        return max(1.0, min(12.0, sum(max(1.0, _S.card_util_load(jobs, u) / 100.0) for u in gs) / len(gs)))
+    return 1.0
+
+
+def _ps_init_job(y, t, d0_s, cur_f):
+    if _fin(d0_s) and d0_s > 0 and _fin(cur_f) and cur_f > 0:
+        y["_ps"] = [float(t), 1.0, float(d0_s), float(cur_f)]
+
+
+def _ps_recalc(jobs, t, dirty_cards, model=None, cache=None, skip=None, on_update=None):
+    """离散事件点推进剩余工作量并重算同卡在跑任务 t1（#920）。"""
+    if not dirty_cards:
+        return
+    for y in jobs:
+        if y is skip or y.get("vrel") or not y.get("_ps") or not (dirty_cards & set(y.get("gpus") or ())):
+            continue
+        lt, rem, d0, old_f = y["_ps"]
+        if t > lt:
+            rem = max(0.0, rem - (t - lt) / (d0 * old_f))
+        new_f = _ps_factor(y, jobs, model, cache)
+        if abs(new_f - old_f) <= 1e-9:
+            y["_ps"][0], y["_ps"][1] = float(t), rem
+            continue
+        y["_ps"] = [float(t), rem, d0, new_f]
+        new_t1 = float(t) if rem <= 1e-9 else float(t) + rem * d0 * new_f
+        new_vt = None
+        if y.get("_vtail_s") and y.get("reclaim"):
+            for ev in y["reclaim"]:
+                if ev[1] == "vram":
+                    ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
+                    break
+        if on_update is not None:
+            on_update(y, new_t1, new_vt)
+
+
+def _ps_would_exceed(x, cs, jobs, t, lim_t, model=None, cache=None):
+    """预测 x 拼入 cs 是否会把同卡 PS 任务拖慢超 lim_t（#920）。"""
+    if lim_t is None or x.get("hold") or not cs:
+        return False
+    cset = {c["uuid"] for c in cs}
+    peers = [y for y in jobs if y.get("_ps") and not y.get("vrel") and (cset & set(y.get("gpus") or ()))
+             and _rel_t1(y) is not None and _rel_t1(y) <= lim_t + 1e-6]
+    if not peers:
+        return False
+    probe = list(jobs) + [{"hold": False, "vrel": None, "gpus": list(cset),
+                           **({"util": float(x["util"])} if _fin(x.get("util")) and x["util"] > 0 else {})}]
+    for y in peers:
+        lt, rem, d0, old_f = y["_ps"]
+        rem_t = max(0.0, rem - (t - lt) / (d0 * old_f)) if t > lt else rem
+        nf = _ps_factor(y, probe, model, cache)
+        if nf > old_f + 1e-9 and (float(t) + rem_t * d0 * nf) > lim_t + 1e-6:
+            return True
+    return False
+
+
+def _dur_cut_on(r, S, cs, model=None, cache=None):
+    """一行开跑时按选中那几张卡上活跃 labmon 任务数 k（含自己，排除已 vrel 离卡）与 PS 饱和度取 (dur, cut)（#67/#920）；
     复用 _resolve_model_dur，与 spec_for 保持完全一致的跨卡型回退与余量契约。"""
-    d, c = r["dur"], r.get("cut")
-    if r.get("durk") and cs and not r["hold"]:
-        k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and c0["uuid"] in y["gpus"]) for c0 in cs) / len(cs)
-        return _resolve_model_dur(r["durk"], k, model, d, c)
+    d, c = r["dur"], _S.cut_min(r)
+    if not cs or r["hold"]:
+        return d, c
+    k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and not y.get("vrel") and c0["uuid"] in y["gpus"]) for c0 in cs) / len(cs)
+    has_dk_diff = False
+    if r.get("durk"):
+        d1, _ = _ps_dur_cached(r["durk"], 1, model, d, c, cache)
+        d, c = _ps_dur_cached(r["durk"], k, model, d, c, cache)
+        has_dk_diff = _fin(d1) and _fin(d) and d1 > 0 and abs(float(d) - float(d1)) > 1e-6
+    u_val = r.get("util")
+    if not has_dk_diff and k > 1.0 + 1e-9 and _fin(u_val) and u_val > 0 and _fin(d):
+        fac = sum(max(1.0, (_S.card_util_load(S["jobs"], c0["uuid"]) + float(u_val)) / 100.0) for c0 in cs) / len(cs)
+        if fac > 1.0 + 1e-9:
+            fac = min(12.0, fac)
+            d = float(d) * fac
+            if _fin(c):
+                c = float(c) * fac
     return d, c
 
 
-def dur_on(r, S, cs, model=None):
+def dur_on(r, S, cs, model=None, cache=None):
     """一行开跑时的预计时长（分钟，不知道为 None）：复用 _dur_cut_on（#67/#920）。
     simulate 的 launch 与积压推演（backlog_sched）共用。"""
-    return _dur_cut_on(r, S, cs, model=model)[0]
+    return _dur_cut_on(r, S, cs, model=model, cache=cache)[0]
 
 
 ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
 
 
-def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
+def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None):
     """这台给算力池共享清单积压推演的容量快照（#671 PR2/#920 补 model 与 est_t1）：准入核心 place 要读的快照字段原样报，
     本机 plan 的记账行逐行报、不合并；jobs[i][1] 保持真实 t1（保护 #798 单点预约保守契约），
     推演统计释放时刻另记 est_t1 {行下标: epoch 秒}。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
-    owner, unacct, busy = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ())
+    owner, unacct, busy, ufull = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ()), set(S.get("ufull") or ())
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
-                      + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else ""))
+                      + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
+                      + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
-    jobs, kept_run, ram_hint, est_t1 = [], 0, {}, {}
+    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, proj_map, dk_cache = [], 0, {}, {}, {}, {}, [], {}, {}, {}, {}
     for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -740,11 +1085,36 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
                      (wait or {}).get((y.get("project"), y["name"])) or []])
         if y.get("t1") is None and _fin(y.get("est_t1")):
             est_t1[str(jidx)] = int(round(float(y["est_t1"])))
+        if y.get("vrel"):
+            vrel_idx.append(jidx)
+        if not y.get("hold") and not y.get("vrel") and _fin(y.get("util")) and float(y["util"]) > 0:
+            job_util[str(jidx)] = round(float(y["util"]))
+        vt_s = int(round(float(y["_vtail_s"]))) if (_fin(y.get("_vtail_s")) and float(y["_vtail_s"]) > 0) else None
+        recs = [[int(round(float(ev[0]))), ev[1], round(float(ev[2]), 2)] + ([vt_s] if ev[1] == "vram" and vt_s else [])
+                for ev in (y.get("reclaim") or ()) if len(ev) >= 3 and _fin(ev[0]) and float(ev[0]) > now]
+        if recs:
+            rec_map[str(jidx)] = recs
         if not y.get("ram_shrunk") and _S.ram_job_can_shrink(y, mem_s):
             rsrc = y.get("ram_src") if "ram_src" in y else (y.get("est") or {}).get("ram_src")
             u_j = y.get("use") or {}
             if u_j.get("ram_peak") is not None or u_j.get("ram") is not None:
                 ram_hint[str(jidx)] = [rsrc, max(float(u_j.get("ram_peak") or 0.0), float(u_j.get("ram") or 0.0))]
+        if not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
+            ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
+        if not y.get("hold") and not y.get("vrel") and g and y.get("durk") is not None:
+            d1_k = _ps_dur_cached(y["durk"], 1, model, y.get("_dur1"), None, dk_cache)[0]
+            if _fin(d1_k) and d1_k > 0:
+                km = {}
+                for kk in range(2, _C.CONC_MAX + 1):
+                    dk_v = _ps_dur_cached(y["durk"], kk, model, y.get("_dur1"), None, dk_cache)[0]
+                    if _fin(dk_v) and dk_v > 0 and abs(float(dk_v) - float(d1_k)) > 1e-6:
+                        km[str(kk)] = round(max(0.25, min(12.0, float(dk_v) / float(d1_k))), 4)
+                if km:
+                    ps_k_map[str(jidx)] = km
+        if isinstance(y.get("project"), str) and y["project"]:
+            proj_map[str(jidx)] = y["project"]
+        if _live_map is not None:
+            _live_map.append(pos_i)
         if nrun is None or pos_i < nrun:
             kept_run += 1
     hw_vram = (min((c.get("hw_total") or c.get("total") or 0.0) for c in S["cards"]) / 1024.0) if S["cards"] else None
@@ -761,8 +1131,15 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
             **({"mem_anon": S["mem_anon"]} if S.get("mem_anon") is not None else {}),
             **({"ram_shrink_off": S["ram_shrink_off"]} if S.get("ram_shrink_off") else {}),
+            **({"kept": True} if S.get("kept") or S.get("guest") else {}),
             **({"ram_hint": ram_hint} if ram_hint else {}),
             **({"est_t1": est_t1} if est_t1 else {}),
+            **({"job_util": job_util} if job_util else {}),
+            **({"reclaim": rec_map} if rec_map else {}),
+            **({"vrel": vrel_idx} if vrel_idx else {}),
+            **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
+            **({"ps_k": ps_k_map} if ps_k_map else {}),
+            **({"proj": proj_map} if proj_map else {}),
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run,
             **({"plan_runs": plan_runs} if plan_runs else {}), **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
@@ -776,12 +1153,20 @@ def room_key(v):
     rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
-    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards")}
+    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0")}
     extra = {}
     if "plan_runs" in v:
         extra["plan_runs"] = pr
     if isinstance(v.get("est_t1"), dict):
         extra["est_t1"] = {k: m(val) for k, val in v["est_t1"].items() if _fin(val)}
+    if isinstance(v.get("ps_d0"), dict):
+        extra["ps_d0"] = {k: m(val) for k, val in v["ps_d0"].items() if _fin(val)}
+    if isinstance(v.get("job_util"), dict):
+        extra["job_util"] = {k: round(float(val) / 5) for k, val in v["job_util"].items() if _fin(val)}
+    if isinstance(v.get("reclaim"), dict):
+        extra["reclaim"] = {k: [[m(e[0]), e[1], round(float(e[2]))] + ([m(e[3])] if len(e) >= 4 and _fin(e[3]) else [])
+                                for e in evs if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2])]
+                            for k, evs in v["reclaim"].items()}
     mem = v.get("mem")
     anon = v.get("mem_anon")
     lim = mem[2] if isinstance(mem, (list, tuple)) and len(mem) >= 3 else None
@@ -800,14 +1185,18 @@ class _RoomHost:
         cards = v.get("cards") or ()
         mem = v.get("mem")
         self.S = {"cards": [{"i": i, "uuid": "c%d" % i, "total": float(tot), "free": float(fr), "keep": 0.0, "other": 0.0, "ka": "k" in f,
-                             "backend": "mps" if "m" in f else None} for i, tot, fr, f in cards],
+                             "backend": "mps" if "m" in f else None, "unacct_busy": "x" in f,
+                             "unacct_mb": _C.UNACCT_VRAM_MB if "v" in f else 0.0} for i, tot, fr, f in cards],
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": dict(v.get("tags") or {}),
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
-                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方", "kept": False,
+                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方",
+                  "kept": bool(v.get("kept")), "guest": bool(v.get("kept") or v.get("guest")),
+                  "ufull_init": {}, "sim_util_gate": True,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
         self.model = v.get("model")
+        uf_cards = {"c%d" % i for i, _, _, f in cards if "f" in f}
         self.ext_n = int(v.get("ext_n") or 0) or len(self.S["owner"] | self.S["unacct"])
         self.own, self.waiters = [], {}      # waiters {(项目, 积压任务): (在等它的本机行下标…)}
         hw = v.get("hw_vram")
@@ -816,6 +1205,12 @@ class _RoomHost:
         self.nrun = v.get("nrun") if isinstance(v.get("nrun"), int) and not isinstance(v.get("nrun"), bool) and v.get("nrun") >= 0 else None
         rh_map = v.get("ram_hint") if isinstance(v.get("ram_hint"), dict) else {}
         et_map = v.get("est_t1") if isinstance(v.get("est_t1"), dict) else {}
+        ju_map = v.get("job_util") if isinstance(v.get("job_util"), dict) else {}
+        rc_map = v.get("reclaim") if isinstance(v.get("reclaim"), dict) else {}
+        vr_set = set(v.get("vrel") or ()) if isinstance(v.get("vrel"), list) else set()
+        d0_map = v.get("ps_d0") if isinstance(v.get("ps_d0"), dict) else {}
+        pk_map = v.get("ps_k") if isinstance(v.get("ps_k"), dict) else {}
+        pr_map = v.get("proj") if isinstance(v.get("proj"), dict) else {}
         self.unk_n = 0
         for n, r in enumerate(v.get("jobs") or ()):
             y = dict(zip(ROOM_JOB, r))
@@ -828,83 +1223,119 @@ class _RoomHost:
             et = et_map.get(str(n))
             extra_y = {}
             if y["t1"] is None and _fin(et):
-                extra_y = {"est_t1": float(et), "est_end": True}
+                extra_y["est_t1"], extra_y["est_end"] = float(et), True
                 if not y["hold"]:
                     self.unk_n += 1
-            self.own.append(dict(y, key="_room%d" % n, lane=None, project=None, gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
+            jv = ju_map.get(str(n))
+            if _fin(jv) and float(jv) > 0:
+                extra_y["util"] = float(jv)
+            rvs = rc_map.get(str(n))
+            if isinstance(rvs, list):
+                cleaned_r = []
+                for e in rvs:
+                    if isinstance(e, (list, tuple)) and len(e) >= 3 and _fin(e[0]) and _fin(e[2]):
+                        cleaned_r.append([float(e[0]), e[1], float(e[2])])
+                        if e[1] == "vram" and len(e) >= 4 and _fin(e[3]) and float(e[3]) > 0:
+                            extra_y["_vtail_s"] = float(e[3])
+                if cleaned_r:
+                    extra_y["reclaim"] = cleaned_r
+            if n in vr_set:
+                extra_y["vrel"] = True
+            d0_v = d0_map.get(str(n))
+            if _fin(d0_v) and float(d0_v) > 0:
+                extra_y["_ps_d0"] = float(d0_v)
+            pk_v = pk_map.get(str(n))
+            if isinstance(pk_v, dict):
+                km = {int(k): float(fv) for k, fv in pk_v.items() if str(k).isdigit() and _fin(fv) and float(fv) > 0}
+                if km:
+                    extra_y["_ps_k"] = km
+            pr_y = pr_map.get(str(n))
+            self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
+                                 gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=0.0, **extra_y))
             for p, w in y.get("wait") or ():
                 self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
+        _init_ufull(self.S, self.own, uf_cards, limit=self.nrun)
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
 
     def times(self):
-        """本机 plan 的各行何时跑完：积压推演的事件（这台此后只在这些时刻腾出资源）。"""
-        return [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
+        """本机 plan 的各行释放与稳态回收事件时刻：积压推演的事件。"""
+        ts = [_rel_t1(y) for y in self.own if _rel_t1(y) is not None]
+        ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
+        return ts
 
     def skip(self, x):
         """放积压行 x 时不算占用的本机 plan 行（下标）：它们（直接或隔几层 after=）在等 x，本来就要 x 跑完才开跑；
         算进去就成了依赖反馈，几遍推演越推越晚（Codex 审查 P2）。对别的积压行它们照常占着（第四次复盘）。"""
         return self.waiters.get((x.get("project"), x.get("name")), ())
 
+    def active_at(self, t):
+        return [_S.reclaimed_job(y, t) for y in self.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
+
     def at(self, t, end=None, x=None):
-        """t 起跑、end 前跑完（None 为不知道何时跑完）的一行（积压行 x）眼里的快照：与这段时间有重叠的行都当在跑的（本机 plan 的与积压已排上的），
-        在等 x 的本机行除外（skip）。本机 plan 里还没开跑、在 end 之前开跑的行同样占着（同 Slurm 回填：插空的不能挡住已排的行开跑）。"""
+        """t 起跑、end 前跑完的一行眼里的快照（#920/#921）。"""
         S, sk = self.S, set(self.skip(x)) if x is not None else ()
-        S["jobs"] = [y for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
+        S["jobs"] = [_S.reclaimed_job(y, t) for y in [y for n, y in enumerate(self.own) if n not in sk] + self.jobs
                      if (_rel_t1(y) is None or _rel_t1(y) > t) and (end is None or y["t0"] is None or y["t0"] < end)]
-        S["holds"], S["gholds"] = {}, {}     # 单点预约与回填由 backlog_sched 统一仲裁（#921）
+        S["holds"], S["gholds"] = {}, {}
         return S
 
-    def spec_for(self, x):
-        """按目标物理机型号 self.model 适配任务 x 的 dur / cut（#920）：复用唯一实现 _resolve_model_dur，
-        不改原 dict，仅在值变化时浅拷贝；目标型号无历史且无速度比时绝不用纯清单兜底覆盖推演机真实历史。"""
+    def spec_for(self, x, cache=None):
+        """按目标物理机型号 self.model 适配任务 x 的 dur / cut（#920）。"""
         if not x.get("hold") and self.model and x.get("durk") and getattr(x["durk"], "_has_model", False):
-            dm, dc = _resolve_model_dur(x["durk"], 1, self.model, x.get("dur"), x.get("cut"))
+            dm, dc = _ps_dur_cached(x["durk"], 1, self.model, x.get("dur"), x.get("cut"), cache)
             if dm != x.get("dur") or dc != x.get("cut"):
                 return dict(x, dur=dm, cut=dc)
         return x
 
-    def place(self, x, t, end=None, _spec_done=False):
-        """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。end 是已定的结束（写了依赖的占位任务）；
-        否则按目标机型号 self.model 与 dur_on 取时长，跑的这段与本机 plan 的哪几行重叠就看哪几行（#920）。"""
-        xh = x if _spec_done else self.spec_for(x)
+    def place(self, x, t, end=None, _spec_done=False, cache=None):
+        """x 此刻在这台放不放得下（准入核心 place 判）：返回 (快照, 卡, 预计结束) 或 None（原因记在 why）。"""
+        xh = x if _spec_done else self.spec_for(x, cache=cache)
         e = end if end is not None else None if xh["dur"] is None else t + xh["dur"] * 60
         self.firm = True
         while True:
             S = self.at(t, e, xh)
-            cs, why, res = _S.place(xh, S, t)
+            ug = _util_gate_mode(xh, S["jobs"])
+            cs, why, res = _S.place(dict(xh, _util_gate=ug) if ug else xh, S, t)
             if cs is None:
                 self.why, self.code, self.res = why, S.get("code"), bool(res)
                 return None
             self.firm, self.res = False, False
             if end is not None:
                 return S, cs, end
-            d, c_new = _dur_cut_on(xh, S, cs, model=self.model)
+            d, c_new = _dur_cut_on(xh, S, cs, model=self.model, cache=cache)
             t1 = None if d is None else t + d * 60
             cut_u = S.get("cut")
-            if cut_u and ((c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1))):
-                xh = dict(xh, cut=c_new)
-                if e is not None and (t1 is None or t1 > e):
-                    e = t1
-                continue
+            if cut_u:
+                bad_self = (c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1))
+                if bad_self or _ps_would_exceed(xh, cs, S["jobs"], t, cut_u[0], model=self.model, cache=cache):
+                    rem_al = _exclude_cards(xh, S, cs) if cs else []
+                    if cs and len(rem_al) >= xh["ngpu"]:
+                        xh = dict(xh, allowed=rem_al)
+                        e = None if xh["dur"] is None else t + xh["dur"] * 60
+                        continue
+                    self.why, self.code, self.res = _S.why_of(S, "cut"), "cut", False
+                    return None
             if e is None or (t1 is not None and t1 <= e):
                 return S, cs, t1
             e = t1
 
-    def ready_at(self, x, t, end_lim):
-        """沿本机未结束任务释放点前瞻最早可满足等待，返回 (0, wait_s)/(1, unk_n)/None（#921）。"""
+    def ready_at(self, x, t, end_lim, cache=None):
+        """沿本机未结束任务释放点与稳态回收事件前瞻最早可满足等待，返回 (0, wait_s)/(1, unk_n)/None（#920/#921）。"""
         sv = (self.why, self.code, self.firm, self.res)
         try:
-            xh = self.spec_for(x)
+            xh = self.spec_for(x, cache=cache)
             sk = set(self.skip(xh))
             live = [y for n, y in enumerate(self.own) if n not in sk and (_rel_t1(y) is None or _rel_t1(y) > t)]
             live += [y for y in self.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
-            evs = sorted({_rel_t1(y) for y in live if _rel_t1(y) is not None and t < _rel_t1(y) <= end_lim})
+            evs_set = {_rel_t1(y) for y in live if _rel_t1(y) is not None and t < _rel_t1(y) <= end_lim}
+            evs_set.update(ev[0] for y in live for ev in (y.get("reclaim") or ()) if t < ev[0] <= end_lim)
+            evs = sorted(evs_set)
             cut_u = self.S.get("cut")
             for ev_t in evs:
                 if cut_u and ev_t >= cut_u[0]:
                     break
-                if self.place(xh, ev_t, _spec_done=True) is not None:
+                if self.place(xh, ev_t, _spec_done=True, cache=cache) is not None:
                     return (0, float(ev_t - t))
             unk = [y for y in live if _rel_t1(y) is None and not y.get("hold") and not _C.idle_job(y)]
             if unk:
@@ -916,20 +1347,24 @@ class _RoomHost:
                     xh_u = xh
                     e = None if xh_u["dur"] is None else ev_t + xh_u["dur"] * 60
                     while True:
-                        S0["jobs"] = [y for y in known if _rel_t1(y) > ev_t and (e is None or y["t0"] is None or y["t0"] < e)]
+                        S0["jobs"] = [_S.reclaimed_job(y, ev_t) for y in known if _rel_t1(y) > ev_t and (e is None or y["t0"] is None or y["t0"] < e)]
                         S0["holds"], S0["gholds"] = {}, {}
-                        cs_u = _S.place(xh_u, S0, ev_t)[0]
+                        ug_u = _util_gate_mode(xh_u, S0["jobs"])
+                        cs_u = _S.place(dict(xh_u, _util_gate=ug_u) if ug_u else xh_u, S0, ev_t)[0]
                         if cs_u is None:
                             break
                         if not cut_u:
                             return (1, len(unk))
-                        d_u, c_u = _dur_cut_on(xh_u, S0, cs_u, model=self.model)
+                        d_u, c_u = _dur_cut_on(xh_u, S0, cs_u, model=self.model, cache=cache)
                         t1_u = None if d_u is None else ev_t + d_u * 60
-                        if (c_u is None and not cut_u[1]) or (c_u is not None and not _S.fits_before(ev_t, c_u, cut_u[0], 1)):
-                            xh_u = dict(xh_u, cut=c_u)
-                            if e is not None and (t1_u is None or t1_u > e):
-                                e = t1_u
-                            continue
+                        bad_u = (c_u is None and not cut_u[1]) or (c_u is not None and not _S.fits_before(ev_t, c_u, cut_u[0], 1))
+                        if bad_u or _ps_would_exceed(xh_u, cs_u, S0["jobs"], ev_t, cut_u[0], model=self.model, cache=cache):
+                            rem_u = _exclude_cards(xh_u, S0, cs_u) if cs_u else []
+                            if cs_u and len(rem_u) >= xh_u["ngpu"]:
+                                xh_u = dict(xh_u, allowed=rem_u)
+                                e = None if xh_u["dur"] is None else ev_t + xh_u["dur"] * 60
+                                continue
+                            break
                         if e is None or (t1_u is not None and t1_u <= e):
                             return (1, len(unk))
                         e = t1_u
@@ -938,8 +1373,10 @@ class _RoomHost:
             self.why, self.code, self.firm, self.res = sv
 
     def until(self, t):
-        """t 之后这台第一次腾出资源的时刻（没有为无穷）：放不下的行到那时再试。"""
-        return min((u for u in self.times() + [_rel_t1(y) for y in self.jobs if _rel_t1(y) is not None] if u > t), default=float("inf"))
+        """t 之后这台第一次腾出资源或触发稳态回收的时刻（没有为无穷）：放不下的行到那时再试。"""
+        ts = self.times() + [_rel_t1(y) for y in self.jobs if _rel_t1(y) is not None]
+        ts += [ev[0] for y in self.jobs for ev in (y.get("reclaim") or ())]
+        return min((u for u in ts if u > t), default=float("inf"))
 
 
 _UNSET = object()
@@ -1041,7 +1478,7 @@ def room_run_snap(st, t_ref):
             continue
         ext.append(dict(e, gpus=[uid_to_c.get(u, u) for u in (e.get("gpus") or ())], hold=bool(e.get("hold"))))
     other_cpu = (st.get("room") or {}).get("other_cpu")
-    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True)
+    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
 
 def host_ready_wait(S_run, x, t_ref):
@@ -1122,28 +1559,9 @@ def spec_key(r):
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None):
-    """算力池共享清单还没认领的行（积压，#671 PR2；#799 接入公平份额与人员权重）在各消费者上何时开跑、何时跑完：积压推演机（pure.backlog_host 挑的那台）调，
-    结果进它的 plan（项目页排队行的预计时刻、别的主机 after= 它们的依赖），只是展示与依赖用的估计，不驱动任何挪动。
-    多消费者的列表调度（Graham list scheduling），按离散事件推进（pure.event_clock，同 simulate）：在哪台、哪几张卡放得下由准入核心 place 判
-    （各台 shared_room 报的快照与本机 plan 的记账行原样拼回，_RoomHost），不另写放行规则；最早能放下的那台领下一行，到这一行预计跑完再空出来；
-    同 Slurm 的分区队列与回填：行不预先绑到哪台，谁先空出谁领，回填只用来估时刻，不搬已排的行。
-    同一时刻多条清单竞争时严格复用 sched.admit_key / sched.is_starving / sched.starve_active_owners / sched.fair_key / pure.person_use / sched.contended_from / sched.usage_cuse / sched.charge_hours / sched.starve_s：
-    按人合并（pol["own"]）并按人员权重（pol["pw"]）与竞争期人层用量（cuse，传入时启用，未传退化为单层 use）排序，防止同人提交多条清单在推演里拿多倍槽位；
-    同人项目间按 focus 与项目层全量用量 ÷ 项目权重排，全池零在跑且等满 starve_s(pol) 的非占位行至多获 1 条防饿死保底排前（#876）。
-    - lists：[{key（队列 key）, project, par（全池合计）, since（队首开始等的时刻）, jobs [job_spec…，清单顺序，只含还没认领的],
-      run [(项目, 任务, 预计结束或 None)…：全池已认领在跑的，本机的与别处认领着的；None 不知道何时跑完，一直占着 par], hosts [领这条清单的主机]}]；
-      views {主机: shared_room}（各消费者状态 shared_room，本机取这一轮的）：几条清单在同一台上的行与那台本机 plan 的行记进同一份快照，
-      显存、内存、CPU（含 GPU 保底核）、GPU 与整机独占、MPS、tag 都照 place 按行记账；一行跑的这段与本机 plan 的哪几行重叠就看哪几行（_RoomHost.at）；
-    - pol / focus / use / cuse / peer_runs / peer_wait（#799，可选，口径与 simulate 完全一致）：
-      pol 为调度设置（缺省 POLICY）；use 为 now 时刻历史已结束的项目层全量 GPU 用量（不含 peer_runs，peer_runs 随推演时钟精确积分并在结束时归档）；
-      cuse 为 now 时刻人层竞争期过去段用量（不含未来段）；peer_runs 为 now 时刻全池已知在跑非占位 GPU 任务列表；peer_wait 为此刻别机排队要卡项目集合；
-    - 窗口同 simulate 与认领：清单顺序里还没排上的前 par − 在跑数 行；写了依赖的等依赖满足（ends、dead 同 simulate，排上的随时记进 ends），
-      依赖还没满足的占着窗口的那一格；占位任务同样要有领它的台（经 place，不占卡），结束取依赖满足的时刻；
-    - 时长按推演机自己的估计，开跑时按同卡的任务数取（dur_on，同 simulate）；
-    - 成组的行（gang=，交给算力池的清单本来不收，pool_refuse）不排：同组凑不齐时真放行也不放，占着窗口、写原因。
-    on_dep（同 simulate）：排不上的停在依赖上的记 {队列 key: 那一行}。
-    返回 (排上的 [{key, lane, name, project, t0, t1, gpus [], after}], 排不上的 {队列 key: 原因})。"""
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None, live_out=None):
+    """算力池共享清单积压多机离散事件推演：复用 admit_key / place / pool_hold_pick、PS 动态拼卡速率、UTIL_FULL 吃满门控与稳态资源回收（详述见 docs/scheduler.md）。
+    返回 (排上列表, 排不上原因字典)。"""
     horizon = _C.FORECAST_S if horizon is None else horizon
     pol = pol or _C.POLICY
     focus = set(focus or ())
@@ -1200,6 +1618,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     dset = _sim_dead_deps(lists, ends, dead, dead_deps)
     H = {h: _RoomHost(v) for h, v in views.items() if v}
     ev = [u for x in H.values() for u in x.times()]
+    ev += [y["t0"] for x in H.values() for y in x.own if y.get("t0") is not None and now < y["t0"] < now + horizon]
     ev += [row[2] for row in active_peer if row[2] is not None and now < row[2] < now + horizon]
     ev += [row[3] for row in active_peer if row[3] is not None and now < row[3] < now + horizon]
     ev += [row[1] for row in active_starve_ext if row[1] is not None and now < row[1] < now + horizon]
@@ -1216,13 +1635,16 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         )
         run = []
         vuse0 = 0.0
-        for x in L.get("run") or ():
+        r_hosts = L.get("run_hosts") or ()
+        for ri, x in enumerate(L.get("run") or ()):
             if len(x) >= 4 and isinstance(x[3], (int, float)) and not isinstance(x[3], bool):
                 rc = float(x[3])
             else:
                 rc = 0.0 if _C.is_hold(x[1]) else def_cards
             est_f = bool(len(x) >= 5 and x[4])
-            run.append([x[0], x[1], x[2], rc, est_f])
+            hr0 = r_hosts[ri] if ri < len(r_hosts) else (x[5] if len(x) >= 6 else None)
+            h_r = hr0 if isinstance(hr0, str) and hr0 else None
+            run.append([x[0], x[1], x[2], rc, est_f, h_r])
             if not _C.is_hold(x[1]) and (x[2] is None or x[2] > now):
                 dm = _C.DEFAULT_CHARGE_MIN if x[2] is None else max(0.0, (x[2] - now) / 60.0)
                 vuse0 += _S.charge_hours(rc, dm) if rc > 0 else (dm / 60.0)
@@ -1254,7 +1676,67 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 hs0 = init_holds.get((pk, rj["name"]))
                 if hs0:
                     prev_hold[(s["L"]["key"], idx_j)] = list(hs0)
-    rmemo = {}
+    rmemo, ps_cache = {}, {}
+    run_host_id, run_host_nm, run_any_id, run_any_nm, ends_by_name = {}, {}, {}, {}, {}
+    def _put_u(mp, k, val):
+        mp[k] = val if k not in mp else (val if mp[k] and mp[k][0] == val[0] and mp[k][1] is val[1] else None)
+    for s in st:
+        lk_s, pr_s = s["L"]["key"], s["L"]["project"]
+        for rn in s["run"]:
+            nm, ent, h_r = rn[1], (lk_s, rn), rn[5]
+            if h_r:
+                _put_u(run_host_id, (h_r, pr_s, nm), ent)
+                _put_u(run_host_nm, (h_r, nm), ent)
+            else:
+                _put_u(run_any_id, (pr_s, nm), ent)
+                _put_u(run_any_nm, nm, ent)
+    for pk_e, nm_e in ends:
+        if pk_e and nm_e:
+            ends_by_name[nm_e] = pk_e if nm_e not in ends_by_name else (pk_e if ends_by_name[nm_e] == pk_e else None)
+    all_nm_cnt, host_nm_cnt = {}, {}
+    for h_id, V in H.items():
+        hc = host_nm_cnt[h_id] = {}
+        for y in (V.own if V.nrun is None else V.own[:V.nrun]):
+            nm = y.get("name")
+            if nm:
+                hc[nm] = hc.get(nm, 0) + 1
+                all_nm_cnt[nm] = all_nm_cnt.get(nm, 0) + 1
+    for h_id, V in H.items():
+        hc = host_nm_cnt[h_id]
+        for jidx, y in enumerate(V.own):
+            y["_own_i"] = (h_id, jidx)
+            if V.nrun is not None and jidx >= V.nrun:
+                continue
+            pr_y, nm = y.get("project"), y.get("name")
+            if pr_y is not None:
+                ent = run_host_id.get((h_id, pr_y, nm)) or run_any_id.get((pr_y, nm))
+            else:
+                ent = ((run_host_nm.get((h_id, nm)) if hc.get(nm) == 1 else None)
+                       or (run_any_nm.get(nm) if all_nm_cnt.get(nm) == 1 else None))
+            if ent:
+                y["lane"], y["_run_ref"] = ent
+                if pr_y is None:
+                    y["project"] = ent[1][0]
+            elif pr_y is None and all_nm_cnt.get(nm) == 1:
+                ep = ends_by_name.get(nm)
+                if ep:
+                    y["project"] = ep
+        _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)
+        _ps_init_live(V.own, now, model=V.model, cache=ps_cache, active=V.active_at(now))
+
+    def _make_ps_updater(h_id, V, push):
+        def _upd(y, new_t1, new_vrel_t):
+            _ps_apply_t1(y, new_t1, new_vrel_t, ends, ends_at=V.ends_at)
+            if live_out is not None and y.get("_own_i") is not None:
+                prev_l = live_out.get(y["_own_i"])
+                live_out[y["_own_i"]] = (new_t1, new_vrel_t if new_vrel_t is not None else (prev_l[1] if prev_l else None))
+            V.ver += 1
+            for rk in [rk for rk in rmemo if rk[0] == h_id]:
+                del rmemo[rk]
+            for ts_p in (new_t1, new_vrel_t):
+                if ts_p is not None and ts_p > prev_t[0]:
+                    push(ts_p)
+        return _upd
 
     def cur_active_runs(cur_t):
         return ([(p, n) for p, n, a, b in active_sim if a <= cur_t and (b is None or b > cur_t)]
@@ -1286,11 +1768,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         try_caps = {}
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         chk_bar = barriers and not x.get("hold")
+        ug_k = x.get("lane") if (x.get("par") or 1) > 1 else None
         for h in hosts:
             V = H[h]
-            xh = V.spec_for(x) if (V.model and has_md) else x
+            xh = V.spec_for(x, cache=ps_cache) if (V.model and has_md) else x
             b = barriers.get(h) if chk_bar else None
-            mk = (k, V.skip(x)) if xh is x else (k, V.skip(x), xh.get("dur"), xh.get("cut"))
+            mk = (k, V.skip(x), ug_k) if xh is x else (k, V.skip(x), ug_k, xh.get("dur"), xh.get("cut"))
             m = V.memo.get(mk)
             memo_hit = bool(m and m[0] == V.ver and t < m[1])
             if b is not None and not _S.fits_before(t, xh["dur"], b[0]):
@@ -1299,7 +1782,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                         res_hosts.append(h)
                     continue
                 if bar_hits is not None and b[1] and bar_own is not None and _S.starve_owner(pol, b[1]) != bar_own:
-                    if V.place(xh, t, end, _spec_done=True) is not None:
+                    if V.place(xh, t, end, _spec_done=True, cache=ps_cache) is not None:
                         bar_hits.add(b[1])
                         if res_hosts is not None:
                             res_hosts.append(h)
@@ -1323,11 +1806,21 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if res_hosts is not None and (m[2] or m[3] == "tag"):
                     res_hosts.append(h)
                 continue
-            got = V.place(xh, t, end, _spec_done=True)
+            got = V.place(xh, t, end, _spec_done=True, cache=ps_cache)
             if got is not None:
                 if b is not None:
-                    d_real = None if got[2] is None else (got[2] - t) / 60.0
-                    if not _S.fits_before(t, d_real, b[0]):
+                    xh_b = xh
+                    while got is not None:
+                        d_real = None if got[2] is None else (got[2] - t) / 60.0
+                        if _S.fits_before(t, d_real, b[0]) and not _ps_would_exceed(xh_b, got[1], got[0]["jobs"], t, b[0], model=V.model, cache=ps_cache):
+                            break
+                        rem_al = _exclude_cards(xh_b, got[0], got[1])
+                        if len(rem_al) < xh_b["ngpu"]:
+                            got = None
+                            break
+                        xh_b = dict(xh_b, allowed=rem_al)
+                        got = V.place(xh_b, t, end, _spec_done=True, cache=ps_cache)
+                    if got is None:
                         if bar_hits is not None:
                             bar_hits.add(b[1])
                         if res_hosts is not None:
@@ -1356,17 +1849,18 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         """单点预约屏障选举（复用 pool_hold_pick + RESERVE_REUSE，每机至多承接最高优屏障，#921）。"""
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         dk_id = id(x["durk"]) if x.get("durk") else None
+        ug_k = x.get("lane") if (x.get("par") or 1) > 1 else None
         cands_h = {}
         for h in res_hosts:
             V = H[h]
-            xh = V.spec_for(x) if (V.model and has_md) else x
-            rk = (h, sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id)
+            xh = V.spec_for(x, cache=ps_cache) if (V.model and has_md) else x
+            rk = (h, sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id, ug_k)
             c = rmemo.get(rk) if RESERVE_REUSE else None
             hit, rt = False, None
             if c is not None:
-                v0, abs_u, rt0, t_lim, t0_c = c
+                v0, ea0, abs_u, rt0, t_lim, t0_c = c
                 if abs_u is not None:
-                    if t < abs_u and all(e is not None and e <= abs_u for e in V.ends_at[v0:]):
+                    if t < abs_u and (V.ver - v0 == len(V.ends_at) - ea0) and all(e is not None and e <= abs_u for e in V.ends_at[ea0:]):
                         rt, hit = (0, float(abs_u - t)), True
                 elif rt0 is None:
                     if V.ver == v0 and t < t_lim:
@@ -1374,10 +1868,10 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 elif t == t0_c and V.ver == v0:
                     rt, hit = rt0, True
             if not hit:
-                rt = V.ready_at(xh, t, now + horizon)
+                rt = V.ready_at(xh, t, now + horizon, cache=ps_cache)
                 abs_u = (t + rt[1]) if (rt is not None and rt[0] == 0) else None
                 if RESERVE_REUSE:
-                    rmemo[rk] = (V.ver, abs_u, rt, V.until(t), t)
+                    rmemo[rk] = (V.ver, len(V.ends_at), abs_u, rt, V.until(t), t)
             if rt is not None:
                 cands_h[h] = rt
         if not cands_h:
@@ -1449,6 +1943,11 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         init_done[0] = True
         return cands
 
+    def _bl_keep_going(cur_t):
+        if any(any(i not in s["dead_i"] for i in s["left"]) for s in st):
+            return True
+        return any(_ps_needs_clock(V.jobs, cur_t, V.own) or _ps_needs_clock(V.own, cur_t, V.jobs) for V in H.values())
+
     def tick(t, push):
         if first_tick[0]:
             first_tick[0] = False
@@ -1487,15 +1986,66 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             if t > pt:
                 for s in st:
                     s["run"] = [x for x in s["run"] if x[2] is None or x[2] >= t]
-                for V in H.values():
+                for h_id, V in H.items():
+                    done_v = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
                     V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+                    dirty = {u for y in done_v if not y.get("hold") for u in (y.get("gpus") or ())}
+                    ch_j, vr_j = _S.apply_reclaims(V.jobs, t)
+                    own_act = [y for y in V.own if (y["t0"] is None or y["t0"] <= t) and (_rel_t1(y) is None or _rel_t1(y) > t)]
+                    ch_o, vr_o = _S.apply_reclaims(own_act, t)
+                    dirty |= vr_j | vr_o
+                    own_ch = ch_j or ch_o
+                    for y in V.own:
+                        rt1, t0_y = _rel_t1(y), y.get("t0")
+                        if not y.get("hold") and ((rt1 is not None and pt < rt1 <= t) or (t0_y is not None and pt < t0_y <= t and (rt1 is None or rt1 > t))):
+                            dirty.update(y.get("gpus") or ())
+                    act_all = own_act + V.jobs
+                    for y in own_act:
+                        t0_y, rt1 = y.get("t0"), _rel_t1(y)
+                        if t0_y is None or not (pt < t0_y <= t) or y.get("_ps") or y.get("hold") or y.get("vrel") or not y.get("gpus") or rt1 is None:
+                            continue
+                        if y.get("durk") is None and not y.get("_ps_k") and y.get("util") is None:
+                            continue
+                        f_own = _ps_factor(y, own_act, V.model, ps_cache)
+                        d0 = float(y["_ps_d0"]) if (_fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0) else (rt1 - t0_y) / f_own
+                        f_now = _ps_factor(y, act_all, V.model, ps_cache)
+                        _ps_init_job(y, t0_y, d0, f_now)
+                        if t > t0_y:
+                            y["_ps"][0], y["_ps"][1] = float(t), max(0.0, 1.0 - (t - t0_y) / (d0 * f_now))
+                        new_t1 = float(t0_y) + d0 * f_now
+                        if abs(new_t1 - rt1) > 1e-6:
+                            prev_t[0] = t
+                            new_vt = None
+                            if y.get("_vtail_s") and y.get("reclaim"):
+                                for ev in y["reclaim"]:
+                                    if ev[1] == "vram":
+                                        ev[0] = new_vt = max(float(t) + 1e-3, new_t1 - y["_vtail_s"])
+                                        break
+                            _make_ps_updater(h_id, V, push)(y, new_t1, new_vt)
+                    if own_ch:
+                        V.ver += 1
+                        for rk in [rk for rk in rmemo if rk[0] == h_id]:
+                            del rmemo[rk]
+                    while dirty:
+                        prev_t[0] = t
+                        d_now, dirty = dirty, set()
+                        _ps_recalc(V.active_at(t) + V.jobs, t, d_now, model=V.model, cache=ps_cache, on_update=_make_ps_updater(h_id, V, push))
+                        done_e = [y for y in V.jobs if _rel_t1(y) is not None and _rel_t1(y) <= t]
+                        if done_e:
+                            V.jobs = [y for y in V.jobs if _rel_t1(y) is None or _rel_t1(y) > t]
+                            dirty |= {u for y in done_e if not y.get("hold") for u in (y.get("gpus") or ())}
+                        for y in own_act:
+                            rt1 = _rel_t1(y)
+                            if rt1 is not None and rt1 <= t and not y.get("hold"):
+                                dirty.update(y.get("gpus") or ())
+                        own_act = [y for y in own_act if _rel_t1(y) is None or _rel_t1(y) > t]
             prev_t[0] = t
 
         cands = collect_cands(t, push)
         if not cands:
             if cuse0 is not None:
                 prev_contended[0] = is_contended_at(t, ())
-            return any(any(i not in s["dead_i"] for i in s["left"]) for s in st)
+            return _bl_keep_going(t)
 
         d_fac = 0.5 ** ((t - now) / pol["hl"])
         u = {p: v * d_fac for p, v in use0.items()}
@@ -1568,7 +2118,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
-            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None)
+            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=None, par=L.get("par") or 1, par_lvl=L.get("par_lvl") or 0)
             can_bar = not r["hold"] and (t - best["since"] >= pol["cap"] or x.get("excl") in ("gpu", "host"))
             res_hs = [] if can_bar else None
             own_c = _S.starve_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
@@ -1595,17 +2145,29 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                         placed_owners.add(own_p)
                         cont_placed = True
             cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S))
-            V.jobs.append(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)))
+            yj = dict(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)),
+                      **({"durk": r["durk"]} if r.get("durk") is not None else {}),
+                      **({"_dur1": r["dur"]} if r.get("dur") is not None else {}))
+            rc = _S.job_reclaim_events(yj, t, S, live_ram=live_ram, tail_min=r.get("v_tail"), end_t=t1, is_new=True)
+            if rc:
+                yj["reclaim"] = rc
+            yj["_ea_i"] = len(V.ends_at)
+            V.jobs.append(yj)
             V.ends_at.append(t1)
             V.ver += 1
-            push(t1)
+            for ts_p in [t1] + [ev[0] for ev in rc]:
+                push(ts_p)
             gone = [[x[0], x[1]] for x in s["run"] if x[2] == t] if t > L["since"] else []
-            out.append({"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1,
-                        "gpus": [], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]})
+            eo = {"key": x["key"], "lane": L["key"], "name": r["name"], "project": L["project"], "t0": t, "t1": t1,
+                  "gpus": [], "host": h_id, "gpu_n": 0 if r["hold"] else r["ngpu"], "excl": r["excl"], "after": gone[:3]}
+            yj["_out"] = eo
+            out.append(eo)
             ends[(L["project"], r["name"])] = t1
             if t1 is None and s["never"] is None:
                 s["never"] = r
-            s["run"].append([L["project"], r["name"], t1, 0.0 if r["hold"] else cards_on, False])
+            rref = [L["project"], r["name"], t1, 0.0 if r["hold"] else cards_on, False, h_id]
+            yj["_run_ref"] = rref
+            s["run"].append(rref)
             if not r["hold"]:
                 if t1 is None or t1 > t:
                     ll_cur = act_load[L["key"]]
@@ -1622,17 +2184,21 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 elif best_starve:
                     act_cpu_owners.add(ok)
             if is_gpu_row and L["project"] and cards_on <= 0 and (t1 is None or t1 > t):
-                active_sim_gpu.append((L["project"], t, t1))
+                yj["_agpu"] = [L["project"], t, t1]
+                active_sim_gpu.append(yj["_agpu"])
             if not r["hold"] and L["project"] and cards_on > 0:
                 d_min = None if t1 is None else max(0.0, (t1 - t) / 60.0)
                 ch = _S.charge_hours(cards_on, d_min)
                 if t1 is None or t1 > t:
-                    active_sim.append((L["project"], cards_on, t, t1))
+                    yj["_asim"] = [L["project"], cards_on, t, t1]
+                    active_sim.append(yj["_asim"])
                 if ch > 0:
                     u[L["project"]] = u.get(L["project"], 0.0) + ch
                     if cu is not None and cur_contended:
                         cu[L["project"]] = cu.get(L["project"], 0.0) + ch
                     tot = None
+            if not r["hold"] and cs:
+                _ps_launch_hook(yj, r, cs, V.active_at(t) + V.jobs, t, t1, V.model, ps_cache, _make_ps_updater(h_id, V, push))
             ckeys = None
             if t1 is not None and t1 <= t:
                 tried.clear()
@@ -1658,7 +2224,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                     bumped.add(c["lkey"])
         if cuse0 is not None:
             prev_contended[0] = is_contended_at(t, cands)
-        return any(any(i not in s["dead_i"] for i in s["left"]) for s in st)
+        return _bl_keep_going(t)
 
     _P.event_clock(now, tick, ev, now + horizon)
     stuck = {}
@@ -1762,9 +2328,9 @@ def pool_cands(sts, pid, project=None):
 class ForecastMixin:
 
     # ---- 推演 ----
-    def job_spec(self, n, h, est, dur, durk=None, cut=None):
+    def job_spec(self, n, h, est, dur, durk=None, cut=None, v_tail=None):
         """一个任务在准入核心 place 眼里的样子（真放行经 as_job，推演里清单上的每个任务都这么拼）：h 资源提示（ngpu、excl、tag），
-        est 资源估计（estimate：vram 每张卡 GiB 与来源 src、ram GiB 与来源 ram_src，cpus 核、cpu_src 来源），dur 预计时长（分钟，不知道为 None）。占位任务不独占、不占卡、不记 CPU，
+        est 资源估计（estimate：vram 每张卡 GiB 与来源 src、ram GiB 与来源 ram_src，cpus 核、cpu_src 来源，util 单跑利用率），dur 预计时长（分钟，不知道为 None）。占位任务不独占、不占卡、不记 CPU，
         依赖（deps、deps_any）带着：推演里等它们满足才排，占位任务的结束取 dep_end。
         durk（推演给）：开跑时卡上有 k 条 labmon 任务（含自己）时的预计时长 durk(k)（duration 的结果，Worker.dur_k）；不给时用 dur。
         cut：截止前的准入用的时长（duration 的 cut，已含余量，#139）；不给时按 dur × DUR_MARGIN。
@@ -1772,9 +2338,12 @@ class ForecastMixin:
         hold = _C.is_hold(n)
         share_gpu = False if hold else bool(h.get("share_gpu") or h.get("excl") == "none")
         excl = None if hold else _P.effective_excl(h["ngpu"], h.get("excl"), share_gpu)
+        u_val = None if (hold or h["ngpu"] <= 0) else est.get("util")
         return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
                 "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
                 "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * _C.DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": None if hold else h.get("gang"),
+                **({"util": u_val} if _fin(u_val) and u_val > 0 else {}),
+                **({"v_tail": v_tail} if (not hold and not excl and h["ngpu"] == 1 and _fin(v_tail)) else {}),
                 "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], excl)}
 
     def as_job(self, r):
@@ -1813,19 +2382,30 @@ class ForecastMixin:
         out[self.host] = (getattr(self, "shq", None) or {}).get(q["key"]) or {}
         return out
 
+    def _vtail_info(self, r):
+        if self.guest() or str((getattr(self, "info", None) or {}).get("os") or "").lower() == "windows":
+            return False, None
+        vb = getattr(self, "vback_keys", ()) or ()
+        vok = not any(_C.hist_key(r, fk) in vb for fk in _S.vram_kinds(r)) and _S.vram_tail_ok(self.hist, r)
+        return vok, (_S.vram_tail_min(self.hist, r) if vok else None)
+
     def _sim_base(self, base, now, pol):
-        """构造推演释放层快照副本（#920）：仅为本机 t1 is None 的非占位在跑任务补充统计释放时刻 est_t1 与 est_end=True，
-        不修改 base['jobs'] 原始 t1，保证真准入 run_end、依赖 ends 与续租 eta_of 保守契约零变化。"""
-        mod = self.model()
-        sjobs = []
+        """构造推演释放层快照副本（补 est_t1 与稳态回收事件，零改 base['jobs'] 真准入契约，#920）。"""
+        mod, sjobs = self.model(), []
         for y in base["jobs"]:
-            if y.get("t1") is None and not y.get("hold") and not _C.is_hold(y.get("name")):
-                jraw = self.running.get(y["key"]) or y
-                sus = _M.job_sus(jraw, now)
-                et = _S.fallback_run_end(y, now, self.hist, host=self.host, model=mod, pol=pol, sus=sus)
-                sjobs.append(dict(y, est_t1=et, est_end=True) if et is not None else dict(y))
-            else:
-                sjobs.append(dict(y))
+            yj, jraw = dict(y), self.running.get(y["key"]) or y
+            if not yj.get("hold") and not _C.is_hold(yj.get("name")):
+                if yj.get("t1") is None:
+                    et = _S.fallback_run_end(yj, now, self.hist, host=self.host, model=mod, pol=pol, sus=_M.job_sus(jraw, now))
+                    if et is not None:
+                        yj["est_t1"], yj["est_end"] = et, True
+                vok, tmin = self._vtail_info(yj)
+                rc = _S.job_reclaim_events(yj, now, base, vrel_ok=vok, tail_min=tmin, end_t=_rel_t1(yj))
+                if rc:
+                    yj["reclaim"] = rc
+                if yj.get("gpus") and not yj.get("vrel") and jraw.get("kind", "queue") == "queue":
+                    yj["durk"] = self.dur_k(jraw)
+            sjobs.append(yj)
         return dict(base, jobs=sjobs)
 
     def _peer_room_fallback(self, h, v, now, pol):
@@ -1848,10 +2428,12 @@ class ForecastMixin:
         return dict(v, est_t1=et, **({"model": pm} if pm and not v.get("model") else {}))
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
-                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None):
+                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, live_out=None):
         """算力池共享清单（#671 PR2/#920）：本机容量快照（补 model 与 est_t1）+ 积压推演（按目标机型号估时 + 瓶颈归因）。"""
         cut = self.cutoff()
         S = sim_snapshot(base, cut, owner_extra=owner_extra)
+        if getattr(self, "ufull", None):
+            S["ufull"] = set(self.ufull)
         blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
         up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(x, q["project"])} for q in shl.values() for x in q["jobs"]}
         up.update({(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book})
@@ -1865,7 +2447,8 @@ class ForecastMixin:
                     wait[k] |= more
                     grow = True
         wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
-        self.shv = view = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model())
+        own_map = []
+        self.shv = view = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model(), _live_map=own_map)
         views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
                       for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         init_holds = {}
@@ -1882,12 +2465,22 @@ class ForecastMixin:
             if not (v["fc"] and x["jobs"]):
                 continue
             hosts = [h for h, p in speers[k].items() if h != self.host and p.get("take")] + ([self.host] if v["take"] else [])
+            own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
             run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end")))
-                   for y in base["jobs"] if (y.get("lane") or y["key"]) == k] + list(x["ext"] or ())
-            lists.append(dict(x, hosts=hosts, run=run, pk=v["pk"]))
+                   for y in own_run] + list(x["ext"] or ())
+            run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
+            lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
         bl_kw = {"pol": pol, "focus": focus, "use": use, "cuse": cuse, "peer_runs": peer_runs, "peer_wait": peer_wait, "dead_deps": dead_deps, "starve_runs": starve_runs, "live_ram": live_ram, "init_holds": init_holds or None}
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
-        return backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, **bl_kw) if lists else ([], {})
+        if not lists:
+            return [], {}
+        bl_live = {} if live_out is not None else None
+        res = backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, live_out=bl_live, **bl_kw)
+        if bl_live:
+            for (h_k, jidx), adj in bl_live.items():
+                if h_k == self.host and 0 <= jidx < len(own_map):
+                    live_out[own_map[jidx]] = adj
+        return res
 
     def spare_cards(self, cards, now):
         """此刻还能再放一行的卡（调 par 提示，#671 PR3）：并行清单加行门槛认的卡（local_cards 的 cards：容器限流、吃满了（util_full 滞回）、
@@ -2020,7 +2613,8 @@ class ForecastMixin:
         mem_now = self.info.get("mem")
         key = (tuple(sorted((r["key"], r["name"], bool(r["held"]), r.get("dur") and round(r["dur"], 1),
                              tuple((r.get("est") or {}).get(x) for x in ("vram", "ram", "cpus"))) for r in wait)),
-               tuple(sorted((k, j["name"], round(self.acct(j, now=now)["ram"]), bool(_S.ram_job_oom_locked(j, mem_now)))
+               tuple(sorted((k, j["name"], round(self.acct(j, now=now)["ram"]), bool(_S.ram_job_oom_locked(j, mem_now)),
+                             bool(j.get("vrel")), (j.get("use") or {}).get("v_off") is not None)
                             for k, j in self.running.items())),
                tuple(sorted((k, round(v * 2)) for k, v in live_ram.items())),
                ram_off,
@@ -2088,7 +2682,7 @@ class ForecastMixin:
         stale_cap_cards = (frozenset(
             u for u in self.ufull
             if uwin_stale_card_cap(self.uwin.get(u),
-                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or ())],
+                                   [j for j in self.running.values() if not _C.is_hold(j["name"]) and not j.get("vrel") and u in (j.get("gpus") or ())],
                                    now, recent_end=recent_gpu_ends.get(u))
         ) if (not (shut and throttled) and self.ufull) else frozenset())
         key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
@@ -2116,7 +2710,7 @@ class ForecastMixin:
             if full_cards:
                 card_n = {}
                 for y in base["jobs"]:
-                    if not y["hold"]:
+                    if not y["hold"] and not y.get("vrel"):
                         for u in y["gpus"]:
                             card_n[u] = card_n.get(u, 0) + 1
                 card_cap = {c["uuid"]: max(1, card_n.get(c["uuid"], 0)) for c in full_cards}
@@ -2147,9 +2741,9 @@ class ForecastMixin:
                 continue
             if "paused" in marks or q.get("drain"):   # 清单暂停着（状态目录的 paused）、共享清单的认领来源已撤（drain，#671）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
                 pend = []
-            ext = None
+            ext, ext_hosts = None, None
             if q.get("shared") and not q.get("drain"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
-                ext = []
+                ext, ext_hosts = [], []
                 for c in cl:
                     if c[3] == self.host:
                         continue
@@ -2178,13 +2772,16 @@ class ForecastMixin:
                                 if pend_c is None:
                                     pr_rm = pst.get("shared_room") or {}
                                     pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
+                                    pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
                                     pr_jobs = pr_rm.get("jobs") or ()
                                     pr_nrun = pr_rm.get("nrun") if (isinstance(pr_rm.get("nrun"), int) and not isinstance(pr_rm.get("nrun"), bool) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
-                                    # 仅限在跑段且结合 t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
+                                    # 仅限在跑段且结合 proj/t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
                                     cand_et = []
                                     pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
                                     for jidx, rj in enumerate(pr_jobs[:pr_nrun]):
                                         if len(rj) >= 3 and rj[2] == c[0] and rj[1] is None and str(jidx) in pr_et:
+                                            if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
+                                                continue
                                             ev_raw = pr_et[str(jidx)]
                                             if not _fin(ev_raw):
                                                 continue
@@ -2199,6 +2796,7 @@ class ForecastMixin:
                                     if pend_c is not None:
                                         est_c = True
                     ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
+                    ext_hosts.append(c[3])
                 fch = fchs.get(backlog_group(q["shared"], q["project"]))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
@@ -2219,8 +2817,17 @@ class ForecastMixin:
                     guest_stuck_lanes[k] = g_whole
                     info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue"}
                     continue
+            vt_memo = {}
+            def _vtail_for(n, h):
+                if _C.is_hold(n) or h["ngpu"] != 1 or h.get("excl"):
+                    return None
+                rk = (q["project"], h["tag"], _C.base_name(n))
+                if rk not in vt_memo:
+                    vt_memo[rk] = self._vtail_info({"project": q["project"], "tag": h["tag"], "name": n})[1]
+                return vt_memo[rk]
             jobs = [self.job_spec(n, h, self.qest.get(k, {}).get(n) or _S.estimate(self.hist, dict(h, name=n, project=q["project"]), live=self.live_cpu(), resets=getattr(self, "hist_resets", None)),
-                                  self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True))
+                                  self.req_dur(x), self.dur_k(dict(h, name=n, project=q["project"], root=q["root"], queue=q["jobs"])), self.req_dur(x, cut=True),
+                                  v_tail=_vtail_for(n, h))
                     for n, h in pend for x in [{"key": k, "name": n, "project": q["project"], "gang": None if _C.is_hold(n) else h["gang"]}]]
             par, wpar, allowed, gpar, gpar_until, gpar_empty, par_lvl = q.get("par") or 1, None, q["gpus"], None, None, False, 0
             if par > 1:                           # 并行清单加行门槛：CFS 限流走恢复窗（#297），仅明确归因于其他任务超核时允许在模拟时刻动态消耗纯空卡（#889），卡吃满走 card_cap 并保留 par_lvl 补位（#176、#308）
@@ -2240,7 +2847,7 @@ class ForecastMixin:
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue", **({"shared": q["shared"]} if q.get("shared") else {})}
             if k in shq:                          # 共享清单：在跑的认领行在快照里照常推，还没认领的行另由积压推演机推（backlog_sched）
                 shq[k]["take"] = take and bool(pend)
-                shl[k] = dict(qe, ext=ext)
+                shl[k] = dict(qe, ext=ext, ext_hosts=ext_hosts)
             else:
                 qs.append(qe)
             if jobs and len(cur) + len(cl) >= par:
@@ -2273,9 +2880,11 @@ class ForecastMixin:
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
         gangs = self.gsim
-        local_ends, run_ends = {}, None
-        # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）
-        max_pass = 6 if (waits or any(e is None for g in gangs.values() for e in g["local"].values())) else 1
+        local_ends, run_ends, bl_ext = {}, None, {}
+        # 有依赖或成组未知成员时从干净的 base_ends 迭代至收敛（最多 6 遍，防多跳链或资源反馈导致 self.ends 与 starts 不自洽，#166）；
+        # 若共享积压 PS 调整了本机在跑/计划行结束时刻，同样重跑本机 simulate 重排串行窗口与资源占用（无调整时不额外重跑）
+        need_iter = bool(waits or any(e is None for g in gangs.values() for e in g["local"].values()))
+        max_pass = 6 if (need_iter or (shl and qs)) else 1
         t_go = _time.monotonic()
         over = False                              # 超了时间预算（FORECAST_BUDGET_S，兜底）：后几遍与调 par 提示先不做
         self.shv = None                          # 本机的容量快照（shared_room）：这一轮没有要领的共享清单时不报
@@ -2283,48 +2892,71 @@ class ForecastMixin:
         local_wait = [r for r in wait if not r.get("held") and not r.get("dep")]
         sim_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) in shl])
         bl_peer_wait = peer_wait | _S.wait_gpu_projs([r for r in local_wait if _C.lane_key(r) not in shl])
-        bl_runs = list(peer_runs) + own_past
-        bl_starve = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_base["jobs"] if _S._is_gpu_req(y)]
         reasons = {}
+        sim_run = sim_base
         for i in range(max_pass):
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
+            if run_ends:
+                ends_in.update(run_ends)
             on_dep = {}
             reasons = {}
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
-            book = []                             # 这一遍排上的各行的记账行（共享清单的容量快照原样报它们）
+            book, live_sim = [], []               # 本遍排上的记账行与在跑行 PS 调整副本（共享快照与 plan 共用）
             out, stuck = simulate(now, sim_base, qs, focus, self.cutoff(), pol=pol, use=use, ends=ends_in, dead=self.dead, on_dep=on_dep,
-                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book,
+                                  gangs=gangs, first=first, card_cap=card_cap, owner_extra=g_gpus, book=book, live_out=live_sim,
                                   cuse=cuse, peer_runs=peer_runs, peer_wait=sim_peer_wait, dead_deps=dd, starve_runs=peer_starve,
-                                  live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons)
+                                  live_ram=live_ram, card_cap_until=card_cap_until, reasons=reasons, _ext_adj=bl_ext or None)
+            sim_run = dict(sim_base, jobs=live_sim) if live_sim else sim_base
+            next_bl_ext = {}
             if shl:                               # 共享清单的积压：本机的容量快照取这一遍推演的，积压推演机合上别的消费者的再推（只多一遍事件堆，不另跑 simulate）
+                ends_in.update(((y["project"], y["name"]), y["t1"]) for y in sim_run["jobs"] if y.get("t1") is not None)
                 ends_in.update(((e["project"], e["name"]), e["t1"]) for e in out)
-                bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_base, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve, live_ram=live_ram, reasons=reasons)
+                own_r = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
+                         for y in sim_run["jobs"] if not y["hold"] and y["cards"] > 0]
+                bl_runs_r = list(peer_runs) + own_r
+                bl_starve_r = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_run["jobs"] if _S._is_gpu_req(y)]
+                bl_adj = {}
+                bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj)
+                if bl_adj:
+                    s_jobs, n_run = list(sim_run["jobs"]), len(sim_run["jobs"])
+                    for pos_i, (new_t1, new_vt) in bl_adj.items():
+                        if pos_i < n_run:
+                            ly = dict(s_jobs[pos_i])
+                            if ly.get("t1") is not None:
+                                ly["t1"] = new_t1
+                            elif ly.get("est_t1") is not None:
+                                ly["est_t1"] = new_t1
+                            if new_vt is not None and ly.get("reclaim"):
+                                ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
+                            s_jobs[pos_i] = ly
+                            next_bl_ext[(ly["key"], ly["name"])] = (new_t1, new_vt)
+                        elif pos_i - n_run < len(out):
+                            eo = out[pos_i - n_run]
+                            eo["t1"] = new_t1
+                            next_bl_ext[(eo["key"], eo["name"])] = (new_t1, new_vt)
+                    sim_run = dict(sim_run, jobs=s_jobs)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}
-            new_run = {(y["project"], y["name"]): y["t1"] for y in base["jobs"]}
+            new_run = {(y["project"], y["name"]): y["t1"] for y in sim_run["jobs"]}
             ends_out = dict(base_ends)
             ends_out.update(new_run)
             ends_out.update(new_local)
             self.ends = ends_out
             # 本机成员还不知道何时放得下的（上一轮推演没有它、不在队首）：下一遍按这一遍里它最早何时放得下算，同组的才留得住
             unk = any(e is None for g in gangs.values() for e in g["local"].values())
-            if i + 1 >= max_pass or (not unk and new_local == local_ends and new_run == run_ends):
+            if i + 1 >= max_pass or (not unk and not need_iter and next_bl_ext == bl_ext) or (not unk and new_local == local_ends and new_run == run_ends and next_bl_ext == bl_ext):
                 break
             over = _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
             if over:
                 break
-            local_ends, run_ends = new_local, new_run
+            local_ends, run_ends, bl_ext = new_local, new_run, next_bl_ext
             gangs = {gk: dict(g, local={x: first.get(x) if e is None else e for x, e in g["local"].items()}) for gk, g in gangs.items()}
             base = self.snapshot(limits, now=now)
             sim_base = self._sim_base(base, now, pol)
-            own_past = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
-                        for y in sim_base["jobs"] if not y["hold"] and y["cards"] > 0]
-            bl_runs = list(peer_runs) + own_past
-            bl_starve = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_base["jobs"] if _S._is_gpu_req(y)]
         for k, why in guest_stuck_lanes.items():
             stuck.setdefault(k, why)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
@@ -2339,7 +2971,7 @@ class ForecastMixin:
                                  live_ram=live_ram, card_cap_until=card_cap_until)
             lists, views, ends, bl_kw = self.blin
             if any(L["key"] in pars for L in lists):
-                o2 += backlog_sched(now, [dict(L, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
+                o2 += backlog_sched(now, [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
             return o2
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
@@ -2348,7 +2980,7 @@ class ForecastMixin:
                 _time.monotonic() - t_go, _C.FORECAST_BUDGET_S, i + 1))
             self.noted["_fc_budget"] = self.plan_key
         self.shq = shq
-        self.plan = {"t": now, "lanes": self.plan_lanes(sim_base["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons),
+        self.plan = {"t": now, "lanes": self.plan_lanes(sim_run["jobs"], out, stuck, info, waits, on_dep, more=hints, reasons=reasons),
                      **({"over": round(_time.monotonic() - t_go)} if over else {})}   # 超了时间预算：这份没做完依赖收敛等后几步（秒数），看得出“没算完”
         self.starts = {(e["key"], e["name"]): round(e["t0"]) for e in out}
         self.gang_eta = first

@@ -188,9 +188,15 @@ def acct_job(x, cs, t, t1, cap, cards=()):
     """开跑的（推演里）或留着资源的（成组成员，place）任务在快照 jobs 里的记账：显存按估计值记在选中的卡 cs 上（MB）、内存（GiB）、核数（cpu_give 封顶到该任务的上限）。
     t、t1 是开始与预计结束（不知道为 None）。simulate 的 launch、place 的成组留资源、fit 与调 par 提示（forecast.par_more）共用。"""
     excl = _P.effective_excl(x["ngpu"], x.get("excl"), x.get("share_gpu"))
-    return {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
-            "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
-            "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
+    d = {"key": x["key"], "lane": x.get("lane") or x["key"], "name": x["name"], "project": x["project"], "t0": t, "t1": t1, "gpus": [c["uuid"] for c in cs],
+         "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
+         "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
+    u = x.get("util")
+    if not x["hold"] and x["ngpu"] > 0 and isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) and u > 0:
+        d["util"] = float(u)
+    if not x["hold"] and is_hint_src(x.get("ram_src")):
+        d["ram_src"] = x["ram_src"]
+    return d
 
 
 def vram_kinds(r):
@@ -198,18 +204,141 @@ def vram_kinds(r):
     return (["tag_name", "tag"] if r.get("tag") else []) + ["name"]
 
 
-def vram_tail_ok(hist, r):
-    """运行中任务 r 用卡的进程退出后能不能把显存让出（#582，Worker.vram_release 用）：同类历史证明 GPU 段结束后不会再回卡。
-    取 vram_kinds 第一档里带 v_back 的用量行（新字段之前的旧行与没用过卡的不算）最近 VRAM_REL_HIST 条：其中任何一条回过卡都不让出；
-    没回卡的证据只认完整跑完的（rc "0"、没有重排）：停下重排、人工终止、中途失败的没回卡可能只是后面的 GPU 段没跑到，不算数；够 VRAM_REL_N 条才让出。
-    第一档没有记录才看下一档；第一档有记录但不够时不让出（不往粗的档借，宁可晚让）。"""
+def _vram_tail_done(hist, r):
     ix = hist_index(hist)
     for kind in vram_kinds(r):
         rows = [h for h in ix.rows(_C.hist_key(r, kind)) if h.get("v_back") is not None][-_C.VRAM_REL_HIST:]
         if rows:
             done = [h for h in rows if h.get("rc") == "0" and not h.get("requeued")]
-            return len(done) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)
-    return False
+            return done if (len(done) >= _C.VRAM_REL_N and not any(h["v_back"] for h in rows)) else None
+    return None
+
+
+def vram_tail_ok(hist, r):
+    """运行中任务 r 离卡后能否让出显存（#582，Worker.vram_release 用）。"""
+    return _vram_tail_done(hist, r) is not None
+
+
+def vram_tail_min(hist, r):
+    """满足 vram_tail_ok 时的保守纯 CPU 尾段下界（分钟，#920）。"""
+    done = _vram_tail_done(hist, r)
+    if not done:
+        return None
+    ts = [float(h["v_tail"]) for h in done if isinstance(h.get("v_tail"), (int, float)) and not isinstance(h.get("v_tail"), bool) and math.isfinite(h["v_tail"])]
+    return min(ts) if len(ts) == len(done) and ts and min(ts) > _C.VRAM_REL_S / 60.0 + 1e-6 else None
+
+
+_UTIL_UNSET = object()
+
+
+def _num_ok(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def card_util_load(jobs, u):
+    """卡 u 上当前活跃非占位 GPU 任务（未 vrel 离卡）的单跑利用率之和（%，#920）。"""
+    return sum(float(j["util"]) for j in jobs if not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) and _num_ok(j.get("util")) and j["util"] > 0)
+
+
+def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False, init_n=0):
+    """卡 u 算力吃满（UTIL_FULL）唯一判定（local_cards 与推演共用，#920）：
+    init_n > 0 时仅当 t0 实测满载的初始占卡集合尚未缩减（全员仍在卡未 vrel）维持初始满载保护，
+    一旦有任一初始任务退出或离卡立即回落到活跃任务单跑利用率之和统一重判。"""
+    if live_util is not _UTIL_UNSET:
+        return _M.util_full(was_full, live_util)
+    if init_n > 0 and sum(1 for j in jobs if not j.get("hold") and not j.get("vrel") and j.get("_uf_init") and u in (j.get("gpus") or ())) >= init_n:
+        return True
+    return any(not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) for j in jobs) and _M.util_full(False, card_util_load(jobs, u))
+
+
+def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None, end_t=None, is_new=False):
+    """推演稳态回收事件 [[ev_t, kind, val], ...]（复用 cpu_warm/ram_acct/vram_release，#920）。"""
+    if not isinstance(j, dict) or j.get("hold") or _C.is_hold(j.get("name")):
+        return []
+    evs, u = [], j.get("use") or {}
+    ok_t = lambda et: et > now + 1e-9 and (end_t is None or et < end_t - 1e-6)
+    if not is_new and float(j.get("cpu") or 0.0) > 1.0 and not cpu_warm(u) and u.get("pks") and _num_ok(u.get("pk0")):
+        t_c = float(u["pk0"]) + _C.CPU_WARM_S
+        pks = [float(x[1]) for x in u["pks"] if isinstance(x, (list, tuple)) and len(x) >= 2 and _num_ok(x[1])]
+        if pks and ok_t(t_c):
+            nc = max(1.0, round(max(pks + ([float(u["cores"])] if _num_ok(u.get("cores")) else [])), 2))
+            if float(j["cpu"]) - nc >= 0.5:
+                evs.append([t_c, "cpu", nc])
+    mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
+    lim, anon = S.get("limit"), S.get("mem_anon")
+    if (not S.get("ram_shrink_off") and not S.get("ram_oom_cool") and not S.get("kept") and not S.get("guest") and not ram_in_oom_cool(S, now)
+            and _num_ok(lim) and float(lim) > 0 and _num_ok(anon) and float(anon) / float(lim) < _C.RAM_SHRINK_STOP - 1e-9
+            and not j.get("ram_shrunk") and ram_job_can_shrink(j, mem_s)):
+        jram = float(j.get("ram") or 0.0)
+        if not is_new and not u.get("sus_on") and _num_ok(u.get("ram_peak")) and _num_ok(u.get("ram_pk0")) and _num_ok(u.get("ram_peak_t")):
+            cur_r = float(u.get("ram") or 0.0)
+            tgt = ram_shrink_target(jram, max(float(u["ram_peak"]), cur_r))
+            sus = max(0.0, float(u.get("sus_s") or 0.0)) if _num_ok(u.get("sus_s")) else 0.0
+            if _num_ok(j.get("t0")):
+                sus = min(max(0.0, now - float(j["t0"])), sus)
+            t_r = max(float(u["ram_pk0"]) + sus + _C.RAM_SHRINK_WARM_S, float(u["ram_peak_t"]) + _C.RAM_STABLE_S)
+            if jram - tgt >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9 and tgt >= cur_r and ok_t(t_r):
+                evs.append([t_r, "ram", tgt])
+        elif is_new and live_ram and j.get("project") and j.get("name"):
+            pk = live_ram.get(_C.hist_key(j, "tag_name" if j.get("tag") else "name"))
+            if _num_ok(pk):
+                tgt, t_r = ram_shrink_target(jram, float(pk)), float(now) + _C.RAM_SHRINK_WARM_S
+                if jram - tgt >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9 and ok_t(t_r):
+                    evs.append([t_r, "ram", tgt])
+    gs = j.get("gpus") or ()
+    if (not j.get("vrel") and not j.get("excl") and not S.get("kept") and not S.get("guest") and str(S.get("os") or "").lower() != "windows"
+            and len(gs) == 1 and float((j.get("vram") or {}).get(gs[0], 0.0)) > 0.0):
+        c0 = next((c for c in S.get("cards") or () if c["uuid"] == gs[0]), None)
+        if (c0 is not None and c0.get("backend") != "mps" and gs[0] not in (S.get("unacct") or ())
+                and not c0.get("unacct_busy") and float(c0.get("unacct_mb") or 0.0) < _C.UNACCT_VRAM_MB):
+            if not is_new and _num_ok(u.get("v_off")):
+                if vrel_ok and ok_t(float(u["v_off"]) + _C.VRAM_REL_S):
+                    evs.append([float(u["v_off"]) + _C.VRAM_REL_S, "vram", 0.0])
+            elif _num_ok(tail_min) and float(tail_min) > _C.VRAM_REL_S / 60.0 + 1e-6 and _num_ok(end_t):
+                vs = float(tail_min) * 60.0 - _C.VRAM_REL_S
+                if ok_t(float(end_t) - vs):
+                    evs.append([float(end_t) - vs, "vram", 0.0])
+                    j["_vtail_s"] = vs
+    evs.sort(key=lambda x: x[0])
+    return evs
+
+
+def apply_reclaims(jobs, t):
+    """原地应用 <= t 的稳态回收事件，返回 (有变动, 释放显存卡集)（#920）。"""
+    ch, vrs = False, set()
+    for y in jobs:
+        recs = y.get("reclaim")
+        if not recs:
+            continue
+        left = []
+        for ev in recs:
+            et, kd, val = ev[0], ev[1], ev[2]
+            if et <= t + 1e-9:
+                ch = True
+                if kd == "cpu" and float(y.get("cpu") or 0.0) > val:
+                    y["cpu"] = float(val)
+                elif kd == "ram" and float(y.get("ram") or 0.0) > val:
+                    y["ram"], y["ram_shrunk"] = float(val), True
+                elif kd == "vram":
+                    if y.get("vram"):
+                        y["vram"] = {u: 0.0 for u in y["vram"]}
+                    y["vrel"] = float(et)
+                    vrs.update(y.get("gpus") or ())
+            else:
+                left.append(ev)
+        if len(left) != len(recs):
+            y["reclaim"] = left
+    return ch, vrs
+
+
+def reclaimed_job(y, t):
+    """时刻 t 应用稳态回收后的只读视图（无到期事件零拷贝，#920）。"""
+    recs = y.get("reclaim")
+    if not recs or not any(ev[0] <= t + 1e-9 for ev in recs):
+        return y
+    y2 = dict(y, vram=dict(y["vram"])) if y.get("vram") else dict(y)
+    apply_reclaims([y2], t)
+    return y2
 
 
 def need_mb(vram_gib):
@@ -257,33 +386,25 @@ def ram_warm(u, now=None, *, t0=None):
 
 
 def ram_in_oom_cool(room, now=None):
-    """主机是否正处于容器 OOM 6 小时禁缩冷却期的唯一判定（#873，live_ram_peaks / fit_snapshot / FitHost / simulate 共用）：
-    避免仅用 room.ram_shrink_off 中文比对在借用机（优先报“借来的主机禁缩”）上被遮蔽。"""
+    """主机是否正处于容器 OOM 6 小时禁缩冷却期的唯一判定（#873）。"""
     if not isinstance(room, dict):
         return False
     if room.get("ram_shrink_off") == "近期容器 OOM 冷却中":
         return True
     ou = room.get("ram_oom_until")
-    if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou):
-        if now is None:
-            return ou > 0
-        if isinstance(now, (int, float)) and not isinstance(now, bool) and math.isfinite(now):
-            return float(ou) > float(now)
+    if _num_ok(ou):
+        return ou > 0 if now is None else (_num_ok(now) and float(ou) > float(now))
     return False
 
 
 def ram_job_oom_locked(j, mem=None):
-    """单任务是否因本次运行期间容器发生 OOM 杀进程而永久禁缩（#873，ram_job_can_shrink/snapshot/fit_snapshot/live_ram_peaks/ram_fit 共用）：
-    已显式标 ram_no_shrink 或容器当前有效 oom_kill > 任务启动基线 oom0 时返回 True。"""
+    """单任务是否因本次运行期间容器 OOM 永久禁缩（#873）。"""
     if not isinstance(j, dict):
         return False
     if j.get("ram_no_shrink"):
         return True
-    oom_now = mem.get("oom_kill") if isinstance(mem, dict) else None
-    oom0 = j.get("oom0")
-    return (isinstance(oom_now, (int, float)) and not isinstance(oom_now, bool) and math.isfinite(oom_now)
-            and isinstance(oom0, (int, float)) and not isinstance(oom0, bool) and math.isfinite(oom0)
-            and oom_now > oom0)
+    oom_now, oom0 = (mem.get("oom_kill") if isinstance(mem, dict) else None), j.get("oom0")
+    return _num_ok(oom_now) and _num_ok(oom0) and oom_now > oom0
 
 
 def ram_job_can_shrink(j, mem=None):
@@ -317,10 +438,7 @@ def ram_acct(j, mem=None, now=None, *, allow_shrink=True):
     if not isinstance(mem, dict):
         return base, None
     lim, anon = mem.get("limit"), mem.get("anon")
-    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
-            and isinstance(anon, (int, float)) and not isinstance(anon, bool)):
-        return base, None
-    if float(anon) / float(lim) >= _C.RAM_SHRINK_STOP - 1e-9:
+    if not (_num_ok(lim) and lim > 0 and _num_ok(anon)) or float(anon) / float(lim) >= _C.RAM_SHRINK_STOP - 1e-9:
         return base, None
     if not ram_warm(u, now, t0=j.get("t0")):
         return base, None
@@ -337,9 +455,7 @@ def ram_held(S, room_gib, req_gib):
     if S.get("ram_shrink_off"):
         return "ram", ""
     lim, anon = S.get("limit"), S.get("mem_anon")
-    if not (isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0
-            and isinstance(anon, (int, float)) and not isinstance(anon, bool)
-            and float(anon) / float(lim) < _C.RAM_SHRINK_STOP - 1e-9):
+    if not (_num_ok(lim) and lim > 0 and _num_ok(anon) and float(anon) / float(lim) < _C.RAM_SHRINK_STOP - 1e-9):
         return "ram", ""
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
     over, spare = [], 0.0
@@ -834,6 +950,7 @@ WHY = {
                   "成组 %(gang)s：资源已留好，等同组的一起开跑（预计 %(at)s）；这之前跑得完的任务照样用这份资源"),
     "gang_unk": ("成组 %(gang)s：同组有成员不知道何时能放行", "成组 %(gang)s：放得下，但同组有成员说不出何时能放行，先不留资源"),
     "pool_hold_other": ("由主机 %(host)s 预约排空", "由主机 %(host)s 预约排空%(eta)s，本机不陪等、照常运行其他任务"),
+    "card_cap": ("卡算力已吃满", f"各卡算力利用率已达吃满门槛（>= {_C.UTIL_FULL}%%），暂不继续拼卡"),
     "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(held)s%(ka)s%(owner)s%(note)s"),
 }
 
@@ -1099,10 +1216,23 @@ def _place(x, S, t, pre=None):
     if x["ngpu"] == 0:
         return [], None, False
     free = card_free(S)                                      # MB
-    ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
+    ufull_u = set()
+    ug = x.get("_util_gate") if S.get("sim_util_gate") else False
+    if ug:
+        init_uf = S.get("ufull_init") or {}
+        for c in mine:
+            cu = c["uuid"]
+            in_n = init_uf.get(cu, 0) if isinstance(init_uf, dict) else (1 if cu in init_uf else 0)
+            if card_util_full(jobs, cu, init_n=in_n):
+                ufull_u.add(cu)
+    ok = [c for c in mine if c["uuid"] not in ufull_u and free[c["uuid"]] >= card_need(x, c)]
+    if len(ok) < x["ngpu"] and ug == "prefer":
+        ok = [c for c in mine if free[c["uuid"]] >= card_need(x, c)]
     if len(ok) >= x["ngpu"]:
         S["flex"] = flex_note
         return pick_cards(ok, x["ngpu"], lambda c: (-free[c["uuid"]],)), None, False
+    if ufull_u and ug != "prefer" and sum(1 for c in mine if free[c["uuid"]] >= card_need(x, c)) >= x["ngpu"]:
+        return None, w("card_cap"), True
     if not S["cards"]:                        # 不是资源等待，不成屏障：不然 30 分钟后连不用卡的任务也让位
         return None, w("no_gpu_darwin" if S.get("os") == "darwin" else "no_gpu"), False
     mps_hit = [c for c in allowed_cards if c["uuid"] in mps_busy]
@@ -1488,7 +1618,8 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
             pos["starve"] = round(sv / 60)
         elif r_sh_why:
             pos["starve_hold"] = r_sh_why
-        if barrier and not hold(r):
+        bar_act = bool(barrier and not hold(r))
+        if bar_act:
             if until is False:
                 until = shadow(barrier)            # 后面有请求才推（推演里只排屏障一个时不再往下推）
                 bpos["until"] = until and round(until)
@@ -1499,9 +1630,17 @@ def admit(reqs, focus, pol, use, now, place, shadow=lambda r: None, before=None,
                     "；它预计 %s 能放行，这之前跑得完的才放" % _C.now_str(until)[5:16] if until else ""),
                     dict(pos, behind=[barrier["project"], barrier["name"]])))
                 continue
+            r["_bar_until"] = until
         if before is not None:
             before(r, left)
-        res = place(r)
+        try:
+            res = place(r)
+        finally:
+            if bar_act:
+                r.pop("_bar_until", None)
+        if bar_act and res is not None and r.get("code") == "bar_ps":
+            out.append((r, res[0], dict(pos, behind=[barrier["project"], barrier["name"]])))
+            continue
         if res is SKIP or res is SKIP_ACTIVE:
             # 仅在锁内确认存在同口径活跃非占位 GPU 认领（SKIP_ACTIVE）时更新活跃主体；行已删/刚标完/无 GPU 认领（SKIP）绝不误扣防饿死名额（#876）
             if res is SKIP_ACTIVE:
@@ -2480,7 +2619,7 @@ class SchedMixin:
         now = _C.time.time()
         u10, gs = self.util10(now), self.info.get("gpus") or []
         cards = [{"i": g["i"], "uuid": g["uuid"], "util": u10.get(g["uuid"]), "backend": g.get("backend")} for g in gs]
-        self.ufull = {c["uuid"] for c in cards if _M.util_full(c["uuid"] in self.ufull, c["util"])}
+        self.ufull = {c["uuid"] for c in cards if card_util_full((), c["uuid"], live_util=c["util"], was_full=c["uuid"] in self.ufull)}
         sl = gpu_slack(cards, list(self.running.values()), self.throttle(now), _M.cpu_cap(self.info.get("cpu_quota"), self.info.get("cpu_quota_src")),
                           hist=self.hist, env_of=self.qenv, resets=getattr(self, "hist_resets", None))
         if sl["throttle"] is not None:
@@ -2669,12 +2808,18 @@ class SchedMixin:
             a, vb = self.acct(j, detail=True, now=now), (j.get("use") or {}).get("vram_by") or {}
             for g in j["gpus"]:
                 seen[g] = seen.get(g, 0.0) + vb.get(g, 0.0)
+            ju = j.get("use") or {}
+            j_util = (j.get("est") or {}).get("util")
+            if j_util is None and (ju.get("conc") or 1.0) <= 1.05:
+                j_util = ju.get("util_mean")
             jobs.append({"key": j["key"], "lane": _C.lane_key(j), "project": j.get("project"), "name": j["name"], "t0": j["t0"], "t1": self.run_end(j, now),
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
-                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": j.get("use") or {}, "cards": self.job_cards(j), "gang": j.get("gang"),
-                         "c_spans": [list(s) for s in ((j.get("use") or {}).get("c_spans") or ())]})
+                         **({"util": float(j_util)} if isinstance(j_util, (int, float)) and not isinstance(j_util, bool) and math.isfinite(j_util) and j_util > 0 else {}),
+                         **({"vrel": j["vrel"]} if j.get("vrel") else {}),
+                         "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": self.job_cards(j), "gang": j.get("gang"),
+                         "c_spans": [list(s) for s in (ju.get("c_spans") or ())]})
         ks = self.ka_stuck()
         u2i = {u: g["i"] for u, g in info.items() if g.get("i") is not None}
         can_reclaim = bool(reclaim_ka and self.ka_reg)
@@ -2729,7 +2874,7 @@ class SchedMixin:
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
-                "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "cut": None, "brief": False,
+                "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "guest": bool(self.guest()), "cut": None, "brief": False,
                 # 成组（#180）：gholds 就是 gang_hold 本身（place 在里面留、放、让）；gangs 组里何时能一起开跑（gang_sync 的 gsim）；gfirst 这一轮最早放得下的时刻（推演里用）
                 "gholds": self.gang_hold, "gangs": self.gsim, "gfirst": {}}
 
