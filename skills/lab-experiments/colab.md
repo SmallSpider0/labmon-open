@@ -70,7 +70,7 @@
 
 ## 2. Drive 目录、单包中转与 rclone 免交互同步
 
-- **Drive 规范目录（`labmon/`）**：共享只读层 `datasets/`（单包 `.tar`/`.parquet`）、`weights/`、`envs/`（wheel/脚本，不放解开的 venv）、`cache/`、`tmp-transfer/`（用完即删）；项目隔离层 `projects/<project_id>/runs/<job_id>/`（含原子替换的 `ckpt.pt`、`metrics.jsonl`、`DONE`）。拉公开数据/权重前先 `rclone lsf` 查重，公开资产在云端直下不绕本机。
+- **Drive 规范目录（`labmon/`）**：共享资源层 `datasets/`（单包 `.tar`/`.parquet`）、`weights/`、`envs/`（仅放 wheel/安装脚本，不放解开的 venv——避免绝对前缀与碎文件失效；已有内容只读共用，查重无副本后可新增独立文件/子目录，绝不覆盖已有目录）、`cache/`、`tmp-transfer/`（用完即删）；项目隔离层 `projects/<project_id>/runs/<job_id>/`（含原子替换的 `ckpt.pt`、`metrics.jsonl`、`DONE`）。拉公开数据/权重前先 `rclone lsf` 查重，公开资产在云端直下不绕本机。
 - **Drive 单包中转**：Drive 按单文件限速（约 2–3 次/秒），多小文件按批次 `tar cf` 打一个包传 `tmp-transfer/<proj>/`，实例拉到 `/content/work/` 解包，算第 k 包时后台预取第 k+1 包，用完删本地解包目录并 `rclone deletefile` 删整包。
 - **rclone 免交互注入（0 弹窗）**：本机 `rclone authorize "drive"` 拿到 token 存 `chmod 600` 文件；实例只在内存环境变量注入 `RCLONE_CONFIG_GDRIVE_TYPE=drive`、`RCLONE_CONFIG_GDRIVE_SCOPE=drive`、`RCLONE_CONFIG_GDRIVE_TOKEN='...'`（可选 `RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID` 缩权；S3 对象存储同理用 `RCLONE_CONFIG_STORE_*`）。始终「热盘训练 + `rclone copy` 阶段/结束回传」，不对 `rclone mount` 做随机 I/O。
 - **原子回写 checkpoint**：写 `.tmp` 后 `os.replace(tmp, path)` 同挂载点原子替换，避免断连留下半截坏文件。
