@@ -131,27 +131,28 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 按发起派工的环境选下面对应的列，分档、分工和检查点共用。GitHub 上的 Codex PR 审查单独触发，不走子 agent 选型。
 
-| 角色 | Antigravity 模型 / 强度（默认 Gemini 池） | Claude 模型 / 强度 | Codex 模型 / 推理强度（默认选择） |
-|---|---|---|---|
-| Swarm `monitor`（防卡顿） | `gemini-3.8-flash-low` | — | — |
-| 分诊子代理（Triage，按需只读，单条或整批审完即回收） | `gemini-3.8-flash-medium`（复杂查重/边界用 `gemini-4-neon-medium`） | Sonnet medium | `gpt-6.1-sol` medium |
-| 机械活、查状态、纯文档（第 1 档文档小修） | `gemini-3.8-flash-medium` | Sonnet medium | `gpt-6.1-sol` medium |
-| 部署（每批一个） | `gemini-3.8-flash-medium` 跑[部署脚本](#部署到本机看板完整步骤)；手工走七步用 `gemini-4-neon-medium` | Sonnet low 跑[部署脚本](#部署到本机看板完整步骤)；脚本跑不了时 Sonnet medium 手工走七步 | `gpt-6.1-sol` low 跑脚本；手工走七步用 `gpt-6.1-sol` medium |
-| 总控（`coordinator`） | `gemini-4-neon-medium` | Sonnet medium / Opus medium | `gpt-6.1-sol` medium |
-| 修小阻塞（审查已给出修法，1–2 处明确改动） | 原实现者热缓存当场修；停后新开 `gemini-4-neon-medium`（或 `gemini-3.8-flash-high`） | 新的 Sonnet medium，只带审查意见与 PR 号 | 新的 `gpt-6.1-sol` medium，同样只带审查意见与 PR 号 |
-| 第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现 | `gemini-4-neon-medium`（备选 `claude-sonnet-5-5-medium`） | Opus medium（第 1 档只改文档的用 Sonnet medium） | `gpt-6.1-sol` medium |
-| 复杂第 3 档、第 4 档设计与实现、原因不明的 bug | `gemini-4-neon-high`（备选 `claude-opus-5-5-high`） | Opus high | `gpt-6.1-sol` high |
-| 第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试 | `gemini-4-neon-xhigh`（备选 `claude-opus-5-5-high`） | Opus xhigh（最高一档，2026-11-08 维护者定） | `gpt-6-astra` xhigh |
-| 主审（含只改文档的 PR，Issue #73） | GitHub Codex 审查 | GitHub Codex 审查 | GitHub Codex 审查 |
-| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high`（难项或跨家族可用 `claude-opus-5-5-high`） | 第 2 档（含只改文档的 PR）Opus medium、第 3 档 Opus high、第 4 档 Opus xhigh | 第 2 档（含只改文档的 PR）`gpt-6.1-sol` medium、第 3 档 `gpt-6-astra` high、第 4 档 `gpt-6-astra` xhigh |
+| 角色 | Antigravity 模型 / 强度（默认 Gemini 池） | Codex 模型 / 推理强度（默认选择） |
+|---|---|---|
+| Swarm `monitor`（防卡顿） | `gemini-3.8-flash-low` | — |
+| 分诊子代理（Triage，按需只读，单条或整批审完即回收） | `gemini-3.8-flash-medium`（复杂查重/边界用 `gemini-4-neon-medium`） | `gpt-6.1-sol` medium |
+| 机械活、查状态、纯文档（第 1 档文档小修） | `gemini-3.8-flash-medium` | `gpt-6.1-sol` medium |
+| 部署（每批一个） | `gemini-3.8-flash-medium` 跑[部署脚本](#部署到本机看板完整步骤)；手工走七步用 `gemini-4-neon-medium` | `gpt-6.1-sol` low 跑脚本；手工走七步用 `gpt-6.1-sol` medium |
+| 总控（`coordinator`） | `gemini-4-neon-medium` | `gpt-6.1-sol` medium |
+| 修小阻塞（审查已给出修法，1–2 处明确改动） | 原实现者热缓存当场修；停后新开 `gemini-4-neon-medium`（或 `gemini-3.8-flash-high`） | 新的 `gpt-6.1-sol` medium，只带审查意见与 PR 号 |
+| 第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现 | `gemini-4-neon-medium` | `gpt-6.1-sol` medium |
+| 复杂第 3 档、第 4 档设计与实现、原因不明的 bug | `gemini-4-neon-high` | `gpt-6.1-sol` high |
+| 第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试 | `gemini-4-neon-xhigh` | `gpt-6-astra` xhigh |
+| 主审（含只改文档的 PR，Issue #73） | GitHub Codex 审查 | GitHub Codex 审查 |
+| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high` | 第 2 档（含只改文档的 PR）`gpt-6.1-sol` medium、第 3 档 `gpt-6-astra` high、第 4 档 `gpt-6-astra` xhigh |
 
-**Claude 独立池用完后的三级备选策略（2026-11-26 维护者定，#186）**：
+**Gemini 池配额降档与收口策略（不使用 Claude 子代理）**：
 
-1. **平时优先 Gemini 池**：不拿 Claude 跑 `monitor`/部署/总控/机械活，把少量 Claude 池留给 Gemini 池见底时的第 4 档或跨家族兜底审查。
-2. **Claude 池用完、Gemini 池尚有余量**：全线回退 Gemini 池内降档控耗——`monitor`/部署/机械活锁 `gemini-3.8-flash-low|medium`；总控降 `gemini-4-neon-low`（或 `gemini-3.8-flash-high`）；第 1–2 档用 `gemini-4-neon-low` / `gemini-3.8-flash-high`；第 3 档用 `gemini-4-neon-medium`；第 4 档优先保 `gemini-4-neon-high`（或配外部 GitHub Codex 主审用 `gemini-4-neon-medium`，极难项延后到 Gemini 5 小时重置窗口）。
-3. **Gemini 与 Claude 双池均见底**：若 `gpt-oss-120b-medium` 有余量，仅用于纯文档、整理、总控或低风险第 1 档（不做第 4 档核心调度/平台操作，防返工）；暂停新开第 3–4 档并行写手，已有 PR 留单人等外部 GitHub Codex 主审合并，待配额重置后再开新批。
+工作流子代理全程不使用 Claude 子代理，仅在 Gemini 池（或 Codex 派工）内按配额余量降档控耗与收口：
 
-**第 4 档模型守线**：第 4 档高档模型（`high` / `xhigh`）遇瞬时错误优先重试，不静默降级为中档模型；确因配额见底无法使用时按上述三级策略显式延后或汇报总控。
+1. **Gemini 池偏紧时池内降档控耗**：`monitor`/部署/机械活锁 `gemini-3.8-flash-low|medium`；总控降 `gemini-4-neon-low`（或 `gemini-3.8-flash-high`）；第 1–2 档用 `gemini-4-neon-low` / `gemini-3.8-flash-high`；第 3 档用 `gemini-4-neon-medium`；第 4 档优先保 `gemini-4-neon-high`（或配外部 GitHub Codex 主审用 `gemini-4-neon-medium`，极难项延后到 Gemini 5 小时重置窗口）。
+2. **Gemini 池见底收口**：若 `gpt-oss-120b-medium` 有余量，仅用于纯文档、整理、总控或低风险第 1 档（不做第 4 档核心调度/平台操作，防返工）；暂停新开第 3–4 档并行写手，已有 PR 留单人等外部 GitHub Codex 主审合并，待配额重置后再开新批。
+
+**第 4 档模型守线**：第 4 档高档模型（`high` / `xhigh`）遇瞬时错误优先重试，不静默降级为中档模型；确因配额见底无法使用时按上述降档策略显式延后或汇报总控。
 
 **流程省额配合**：
 
@@ -181,8 +182,8 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - 其余照 `AGENTS.md`（已自动加载）与 Issue 原文：brief 不复述 Issue 内容、不加实现方案。
 - **负责部署的 agent 不在 worktree 里派**（派工工具不启用独立 worktree 隔离，如 Agent 工具不加 `isolation: worktree`，直接在主 checkout 派工）：worktree 里的 agent 对主 checkout 执行不了 git，拉不了代码、重启不了看板（11-08 介绍页与 #28 措辞两次卡在这里）。直接提交 main 的改动同理：在 worktree 里改完推到 `origin main`，由在主 checkout 的部署 agent 收尾（2026-11-08 维护者定）。
 - **兜底审查用全新的子 agent**，只给 PR 号与档位（PR 正文里有 Issue 与影响清单），不给实现者的结论，免得被带着走。
-- **交接**：一个子 agent 停在检查点（设计写完、实现与测试过了、PR 开了），交接写在 Issue 评论里，按「沟通与主动推进」附当前目标、最新决定、已验证证据与剩余工作。各客户端交接预算：Claude 按强度档（medium 约 20 万 token，high、xhigh 约 40 万）；Antigravity / Codex 按会话上下文预算与窗口上限判断。需要交接时做到下一个检查点，不在调试或比较方案做到一半时交接。
-- **接着用同一个 agent，只有不停顿时才省**（Issue #73 的 Claude 实测）：停了几分钟以上再接着用，要把整段上下文重写一遍缓存（设计后接着实现 17–31 万、修阻塞 35 万），比新开一个（开工底子 7 万多，加上要读的代码）还贵。所以：
+- **交接**：一个子 agent 停在检查点（设计写完、实现与测试过了、PR 开了），交接写在 Issue 评论里，按「沟通与主动推进」附当前目标、最新决定、已验证证据与剩余工作。交接预算按当前会话的上下文预算与窗口上限判断；需要交接时做到下一个检查点，不在调试或比较方案做到一半时交接。
+- **接着用同一个 agent，只有不停顿时才省**（Issue #73 实测）：停了几分钟以上再接着用，要把整段上下文重写一遍缓存（设计后接着实现 17–31 万、修阻塞 35 万），比新开一个（开工底子 7 万多，加上要读的代码）还贵。所以：
   - 第 3 档由同一个实现者从设计做到实现，没有“必须等”的问题就不停；第 4 档的设计者定了以后接着实现，也不换人。
   - Codex 的意见由还在前台等审查的实现者当场修（它没停，上下文还在缓存里）。
   - 已经停下来以后要修阻塞：审查已给出修法、只是一两处改动的，按角色表派一个新的小修 agent，只带审查意见与 PR 号；要重新理解逻辑的，才让原实现者接着修。

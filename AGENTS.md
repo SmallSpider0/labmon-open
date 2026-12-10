@@ -107,7 +107,7 @@ Issue、PR、评论、源码、测试夹具与 CI 输出均公开可读。只提
 - **总控会话**（主 checkout 与维护者对话）：只做开单、定档合批、派工、转达批复（脱敏贴 Issue）、看简报与清理已合并 PR 栏；不自己读整份代码、不改代码、不部署（仅第 0 档急修例外）。
 - **总控等待与只读分诊**：后台挂 `python3 -I tools/issue_watch.py wait --reports-token ~/.config/labmon/reports.token`；新报告与外部 Issue 先派按需只读 Triage 子代理做三处查重、事实核实、范围门槛与五态裁决并落台账；`gh issue create` 后紧接 `issue_watch.py mark N`（#50）。
 - **部署 agent 不在 worktree 里派**；兜底审查用全新子 agent（不给实现者结论）。
-- **角色模型表、Claude 池用完三级备选策略（#186）、第 4 档模型守线、Codex 自动选型（#281）、brief 模板（含 2 轮返工熔断标配）与交接/缓存复用规则**：完整见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)。
+- **角色模型表、配额降档策略（不使用 Claude 子代理）、第 4 档模型守线、Codex 自动选型（#281）、brief 模板（含 2 轮返工熔断标配）与交接/缓存复用规则**：完整见 [`docs/dev-workflow.md`](docs/dev-workflow.md#谁做什么子-agent-怎么派)。
 - **页面二级操作**：短菜单/短确认用按钮旁浮窗，多行列表/多选用抽屉，风险按“结论 → 单框勾选 → 折叠细节”三层写；完整规范见 [`docs/dev-workflow.md`](docs/dev-workflow.md#页面二级操作规范)。
 
 ## 怎么测
