@@ -447,7 +447,7 @@ def path_under(path, base):
 
 
 def on_shared_disk(root, shared, data_root):
-    """清单（目录 root、登记的共享来源 shared）是不是同盘几台读到的同一份物理文件（唯一实现，#870：worker._dedup_dep_lanes 与 waits.board_deps_snapshot
+    """清单（目录 root、登记的共享来源 shared）是不是同盘几台读到的同一份物理文件（唯一实现，#870：pure.lane_file_key / dedup_lane_replicas
     跨机去重同一清单的多份 todo 只认它）：算力池/域共享清单（shared 有值）一定是；其余要在共享盘工作根 data_root 之下——
     同共享盘 HOME 的几台各自登记的容器本地盘私有清单路径相同也各是各的；data_root 为空（独立主机）的都不算。"""
     return bool(shared) or bool(data_root and root and path_under(root, data_root))
@@ -1282,6 +1282,119 @@ def pick_newer_pending(cur, cand):
         return cur if cur[0] is None else cand
     ca, na = _num(cur[1]), _num(cand[1])
     return cur if (na is None or (ca is not None and na >= ca)) else cand
+
+
+def lane_file_key(ln, data_root="", *, home=None, project=None, root=None, queue=None, shared=None):
+    """同盘共享物理清单的规范文件键（唯一实现，worker 与看板共用）：
+    未传 home 返回 (project, path_key(list_path(root, queue)))；
+    传 home 仅在 home[0] == 'shared' 时生效，缺省 data_root 由 home[1] 父目录派生并返回 (tuple(home), project, pk)；
+    缺字段或 on_shared_disk 为假返回 None，各台副本互不合并。"""
+    d = ln if isinstance(ln, dict) else {}
+    proj = d.get("project") if project is None else project
+    r = d.get("root") if root is None else root
+    q = d.get("queue") if queue is None else queue
+    sh = d.get("shared") if shared is None else shared
+    if not (proj and r and q) or isinstance(proj, bool) or isinstance(r, bool) or isinstance(q, bool):
+        return None
+    proj_s, r_s, q_s = str(proj), str(r), str(q)
+    if home is not None:
+        if not (isinstance(home, (list, tuple)) and len(home) >= 2 and home[0] == "shared"):
+            return None
+        if not data_root:
+            hn = norm_path(str(home[1] or ""))
+            dr = hn.rsplit("/", 1)[0] if "/" in hn else ""
+        else:
+            dr = data_root
+        if not on_shared_disk(r_s, sh, dr):
+            return None
+        return (tuple(home), proj_s, path_key(list_path(r_s, q_s)))
+    if not on_shared_disk(r_s, sh, data_root):
+        return None
+    return (proj_s, path_key(list_path(r_s, q_s)))
+
+
+def lane_authority_rank(host, age, deps_typed=True, *, prefer_local=True):
+    """同盘多主机 todo 副本选权威的确定性排序键（唯一实现）：
+    prefer_local=True 为 (本机优先, age, deps_typed, host)；False 省略本机维度。"""
+    a = _num(age)
+    av = float("inf") if a is None else a
+    dt = 0 if deps_typed else 1
+    hs = "" if host is None else str(host)
+    return (0 if host is None else 1, av, dt, hs) if prefer_local else (av, dt, hs)
+
+
+def _strip_lane_deps(ln, drop_jobs=None):
+    if drop_jobs is None:
+        out = dict(ln, deps={})
+        out.pop("deps_any", None)
+        return out
+    out = dict(ln, deps={n: ds for n, ds in (ln.get("deps") or {}).items() if n not in drop_jobs})
+    if "deps_any" in out:
+        da = {n: ds for n, ds in (out.get("deps_any") or {}).items() if n not in drop_jobs}
+        if da:
+            out["deps_any"] = da
+        else:
+            out.pop("deps_any")
+    return out
+
+
+def dedup_lane_replicas(
+    replicas,
+    *,
+    prefer_local=True,
+    require_topology=False,
+    local_qkeys=(),
+    merge_gang=False,
+):
+    """同盘同一物理清单多主机 todo 副本选权威的唯一纯函数（worker 与看板共用）。
+    replicas 项：(fk, host, age, deps_typed, ln, has_topo, extra)；返回 [(host, age, extra, out_ln), ...]。
+    - worker 侧：prefer_local=True, require_topology=False, local_qkeys=..., merge_gang=True；
+    - 看板侧：prefer_local=False, require_topology=True（跳过无拓扑单行副本并剥离更“新鲜”副本已覆盖行的旧依赖）。"""
+    loc_set = set(local_qkeys or ())
+    slots, grouped = [], {}
+    for fk, host, age, deps_typed, ln, has_topo, extra in (replicas or ()):
+        if fk is None:
+            if not require_topology or has_topo:
+                slots.append((False, (host, age, extra, ln)))
+            continue
+        rk = lane_authority_rank(host, age, deps_typed, prefer_local=prefer_local)
+        if fk not in grouped:
+            grouped[fk] = []
+            slots.append((True, fk))
+        grouped[fk].append((rk, host, age, ln, bool(has_topo), extra))
+    out = []
+    for is_grp, item in slots:
+        if not is_grp:
+            out.append(item)
+            continue
+        items = grouped[item]
+        items.sort(key=lambda x: x[0])
+        if require_topology:
+            pick = next((i for i, x in enumerate(items) if x[4]), None)
+            if pick is None:
+                continue
+            _, bh, ba, bln, _, bex = items[pick]
+            fresher = {n for x in items[:pick] for n in (x[3].get("jobs") or ())}
+            if fresher:
+                bln = _strip_lane_deps(bln, fresher)
+        else:
+            _, bh, ba, bln, _, bex = items[0]
+            if bh is not None and item in loc_set:
+                bln = _strip_lane_deps(bln, None)
+            elif merge_gang and len(items) > 1:
+                base_g, extra_g = bln.get("gang") or {}, {}
+                for x in items[1:]:
+                    pln = x[3]
+                    pdeps = pln.get("deps") or {}
+                    for gn, gv in (pln.get("gang") or {}).items():
+                        if gn not in base_g and gn not in pdeps and gn not in extra_g:
+                            extra_g[gn] = gv
+                if extra_g:
+                    mg = dict(base_g)
+                    mg.update(extra_g)
+                    bln = dict(bln, gang=mg)
+        out.append((bh, ba, bex, bln))
+    return out
 
 
 def merge_dep_state(
