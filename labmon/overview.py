@@ -55,8 +55,8 @@ from .records import EVENT_CATS, EVENT_KINDS, log_events, told
 from .state import _lock as _state_lock, append_row, load_json, parse_rows, read_rows_since, save_json, snapshot, state_dir, write_atomic
 from .store import USAGE_KEEP_S
 from .service import log
-from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, filter_todo_lanes, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
+from .worker import RATIO_N, base_name, normalize_hist_resets
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DEP_STALE_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, encode_deps_board, is_hold, list_path, merge_pool_shares, path_key, peer_dep_view, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -1018,23 +1018,16 @@ def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
         e["clock_skew"] = prev["clock_skew"]
     if e.get("status") is not None or e.get("stopped") or prev.get("stopped"):
         return
-    pst = prev.get("status") if isinstance(prev.get("status"), dict) else None
-    if pst is not None and pst.get("t"):
-        pskew = prev.get("clock_skew")
-        if not isinstance(pskew, (int, float)) or isinstance(pskew, bool):
-            pskew = _CLOCK.get(e["id"], 0.0)
-        st_t = float(pst["t"]) - float(pskew)
-        todo = filter_todo_lanes(pst.get("todo"))
-        if todo and t - st_t <= DEP_STALE_S:
-            dl_entry: dict = {"st_t": st_t, "todo": todo}
-            if pst.get("caps"):
-                dl_entry["caps"] = list(pst["caps"])
-            e["dep_last"] = dl_entry
-            return
-    dl = prev.get("dep_last")
-    if isinstance(dl, dict) and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
-        if t - float(dl["st_t"]) <= DEP_STALE_S:
-            e["dep_last"] = dl
+    pskew = prev.get("clock_skew")
+    if not isinstance(pskew, (int, float)) or isinstance(pskew, bool):
+        pskew = _CLOCK.get(e["id"], 0.0)
+    view = peer_dep_view(prev.get("status"), t, dep_last=prev.get("dep_last"), skew_s=pskew, dep_stale_s=DEP_STALE_S)
+    if view is None or not view["todo"]:
+        return
+    dl_entry: dict = {"st_t": view["st_t"], "todo": view["todo"]}
+    if view["caps"]:
+        dl_entry["caps"] = sorted(view["caps"])
+    e["dep_last"] = dl_entry
 
 
 def _host_entry(h: dict, raw: str | dict | None, err: str | None, lan_off: bool, prev: dict | None, sd: Path, t: float,

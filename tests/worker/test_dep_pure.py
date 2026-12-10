@@ -1,4 +1,4 @@
-"""跨主机依赖纯函数收敛（概念 A/B/C/D/H）、probe.py 镜像等价与 deps_board v:1 编解码往返测试（Part of #897 5①/5②）。"""
+"""跨主机依赖纯函数收敛（概念 A/B/C/D/E/F/G/H）、probe.py 镜像等价与 deps_board v:1 编解码往返测试（Part of #897 5①/5②/5③）。"""
 from __future__ import annotations
 
 import ast
@@ -45,6 +45,11 @@ class DepPureConvergeTest(SmallTest):
         self.assertIs(worker.clean_dep_pairs, P.clean_dep_pairs)
         self.assertIs(worker.clean_dep_lane, P.clean_dep_lane)
         self.assertIs(worker.filter_todo_lanes, P.filter_todo_lanes)
+        self.assertIs(worker.peer_dep_view, P.peer_dep_view)
+        self.assertIs(worker.terminal_supersedes, P.terminal_supersedes)
+        self.assertIs(worker.pick_newer_pending, P.pick_newer_pending)
+        self.assertEqual(worker.DEP_STALE_S, P.DEP_STALE_S)
+        self.assertEqual(WC.DEP_STALE_S, P.DEP_STALE_S)
         self.assertIs(worker.encode_deps_board, P.encode_deps_board)
         self.assertIs(worker.DEPS_BOARD_ST_ENCODE, P.DEPS_BOARD_ST_ENCODE)
         self.assertIs(worker.DEPS_BOARD_ST_DECODE, P.DEPS_BOARD_ST_DECODE)
@@ -420,3 +425,169 @@ class DepsBoardWireRegressionTest(SmallTest):
         parsed = P.parse_deps_board(wire, now)
         lane_keys = ("project", "host", "jobs", "deps", "deps_any", "par", "held", "deps_typed")
         self.assertEqual({k: bd["lanes"][0][k] for k in lane_keys}, {k: parsed["lanes"][0][k] for k in lane_keys})
+
+
+class DepPureEFGTest(SmallTest):
+    """概念 E/F/G 纯函数全边界与跨模块集成等价测试（Part of #897 5③）。"""
+
+    def test_peer_dep_view_table(self):
+        now = 1700000000.0
+        todo_raw = [{"project": "pa", "jobs": ["a"]}, {"project": "", "jobs": ["bad"]}, "bad"]
+        plan_raw = {"lanes": [{"project": "pa", "jobs": [{"name": "a", "t1": now + 120}, {"name": "b", "t1": None}, {"name": ""}]}]}
+        st = lambda dt, **kw: {"t": now - dt, "todo": todo_raw, "caps": ["deps2", 1], "plan": plan_raw, **kw}
+        cases = [
+            ("fresh_with_skew", (st(10.0), now, {"skew_s": 20.0}),
+             (30.0, now - 30.0, True, False, True, {("pa", "a"): now + 100.0, ("pa", "b"): None}, {"deps2"})),
+            ("exact_stale_boundary_fresh", (st(P.STALE_S), now, {}),
+             (float(P.STALE_S), now - P.STALE_S, True, False, True, {("pa", "a"): now + 120.0, ("pa", "b"): None}, {"deps2"})),
+            ("just_over_stale_drops_plan", (st(P.STALE_S + 0.5), now, {}),
+             (P.STALE_S + 0.5, now - P.STALE_S - 0.5, False, True, True, {}, {"deps2"})),
+            ("exact_dep_stale_kept", (st(P.DEP_STALE_S), now, {}),
+             (float(P.DEP_STALE_S), now - P.DEP_STALE_S, False, True, True, {}, {"deps2"})),
+            ("over_dep_stale_none", (st(P.DEP_STALE_S + 0.5), now, {}), None),
+            ("stopped_returns_none", (st(5.0), now, {"stopped": True}), None),
+            ("future_clock_clamped_zero", (st(-15.0), now, {}),
+             (0.0, now + 15.0, True, False, True, {("pa", "a"): now + 120.0, ("pa", "b"): None}, {"deps2"})),
+            ("explicit_age_override", (st(50.0), now, {"age": 120.0, "skew_s": 10.0}),
+             (120.0, now - 120.0, True, False, True, {("pa", "a"): now + 110.0, ("pa", "b"): None}, {"deps2"})),
+            ("dep_last_fresh_no_plan", (None, now, {"dep_last": {"st_t": now - 40.0, "todo": todo_raw, "caps": ["deps2"]}}),
+             (40.0, now - 40.0, True, False, False, {}, {"deps2"})),
+            ("dep_last_stale_within_grace", (None, now, {"dep_last": {"st_t": now - 600.0, "todo": todo_raw}}),
+             (600.0, now - 600.0, False, True, False, {}, set())),
+            ("dep_last_expired_none", (None, now, {"dep_last": {"st_t": now - P.DEP_STALE_S - 1.0, "todo": todo_raw}}), None),
+            ("dep_last_empty_todo_none", (None, now, {"dep_last": {"st_t": now - 10.0, "todo": [{"project": "", "jobs": ["x"]}]}}), None),
+            ("invalid_t_bool_or_zero", ({"t": True, "todo": todo_raw}, now, {}), None),
+            ("invalid_t_zero", ({"t": 0, "todo": todo_raw}, now, {}), None),
+        ]
+        for label, (s_in, t_in, kw), want in cases:
+            with self.subTest(label):
+                got = P.peer_dep_view(s_in, t_in, **kw)
+                if want is None:
+                    self.assertIsNone(got)
+                else:
+                    age_w, st_w, fresh_w, stale_w, from_w, plan_w, caps_w = want
+                    self.assertAlmostEqual(got["age"], age_w)
+                    self.assertAlmostEqual(got["st_t"], st_w)
+                    self.assertEqual((got["fresh"], got["stale"], got["from_status"]), (fresh_w, stale_w, from_w))
+                    self.assertEqual(got["plan_ends"], plan_w)
+                    self.assertEqual(got["caps"], caps_w)
+                    self.assertEqual(got["todo"], [{"project": "pa", "jobs": ["a"]}])
+
+    def test_terminal_supersedes_table(self):
+        pt = 1700000100.0
+        cases = [
+            ("slack0_eq_false", (pt, pt, 0.0, False), False),
+            ("slack0_gt_true", (pt + 0.001, pt, 0.0, False), True),
+            ("slack0_lt_false", (pt - 0.001, pt, 0.0, False), False),
+            ("slack5_eq_false", (pt + 5.0, pt, 5.0, False), False),
+            ("slack5_gt_true", (pt + 5.001, pt, 5.0, False), True),
+            ("slack5_lt_false", (pt + 4.999, pt, 5.0, False), False),
+            ("slack5_zero_pend_t_true", (pt, 0.0, 5.0, False), True),
+            ("slack_m60_incl_eq_true", (pt - 60.0, pt, -60.0, True), True),
+            ("slack_m60_incl_lt_false", (pt - 60.001, pt, -60.0, True), False),
+            ("slack_m60_incl_gt_true", (pt, pt, -60.0, True), True),
+            ("slack_m60_strict_eq_false", (pt - 60.0, pt, -60.0, False), False),
+            ("slack_m60_strict_gt_true", (pt - 59.999, pt, -60.0, False), True),
+            ("none_t1", (None, pt, 0.0, False), False),
+            ("zero_t1", (0.0, 0.0, -60.0, True), False),
+            ("neg_t1", (-1.0, -100.0, 0.0, False), False),
+            ("bool_t1", (True, 0.0, -60.0, True), False),
+            ("nan_t1", (float("nan"), pt, 0.0, False), False),
+            ("none_pend_t", (pt, None, 5.0, False), False),
+            ("bool_pend_t", (pt, False, 0.0, False), False),
+            ("nan_pend_t", (pt, float("nan"), 0.0, False), False),
+        ]
+        for label, (t1, pend_t, slack, incl), want in cases:
+            with self.subTest(label):
+                self.assertEqual(P.terminal_supersedes(t1, pend_t, slack, inclusive=incl), want)
+
+    def test_pick_newer_pending_table(self):
+        cases = [
+            ("none_cur_takes_cand", None, ("h1", 30.0, None), ("h1", 30.0, None)),
+            ("none_cand_keeps_cur", ("h1", 30.0, None), None, ("h1", 30.0, None)),
+            ("local_beats_peer_even_older", (None, 5.0, "a"), ("h1", 0.0, "b"), (None, 5.0, "a")),
+            ("local_cand_beats_peer_cur", ("h1", 0.0, "b"), (None, 5.0, "a"), (None, 5.0, "a")),
+            ("fresher_peer_wins", ("h1", 20.0, "a"), ("h2", 10.0, "b"), ("h2", 10.0, "b")),
+            ("older_peer_loses", ("h1", 10.0, "a"), ("h2", 20.0, "b"), ("h1", 10.0, "a")),
+            ("equal_age_keeps_cur_tiebreak", ("h2", 10.0, "a"), ("h1", 10.0, "b"), ("h2", 10.0, "a")),
+            ("nan_cand_keeps_cur", ("h1", 10.0), ("h2", float("nan")), ("h1", 10.0)),
+            ("nan_cur_takes_cand", ("h1", float("nan")), ("h2", 10.0), ("h2", 10.0)),
+        ]
+        for label, cur, cand, want in cases:
+            with self.subTest(label):
+                self.assertEqual(P.pick_newer_pending(cur, cand), want)
+
+    def test_efg_board_and_overview_integration(self):
+        now = 1700001000.0
+        # 1) _carry_dep_last 严守 DEP_STALE_S 边界
+        e_ok, e_exp = {"id": "h1", "status": None, "stopped": False}, {"id": "h1", "status": None, "stopped": False}
+        prev_ok = {"id": "h1", "stopped": False, "clock_skew": 0.0, "status": {"t": now - P.DEP_STALE_S, "todo": [{"project": "pa", "jobs": ["j1"]}]}}
+        prev_exp = {"id": "h1", "stopped": False, "clock_skew": 0.0, "status": {"t": now - P.DEP_STALE_S - 1, "todo": [{"project": "pa", "jobs": ["j1"]}]}}
+        overview._carry_dep_last(e_ok, prev_ok, now)
+        overview._carry_dep_last(e_exp, prev_exp, now)
+        self.assertIn("dep_last", e_ok)
+        self.assertNotIn("dep_last", e_exp)
+        # 2) board_deps_snapshot：5s 容差临界、多机 pending 选最新并补全缺失 eta
+        snap = {
+            "generated": now,
+            "hosts": [
+                {"id": "h_old", "host": "10.0.0.1", "standalone": True, "data_root": "/w", "clock_skew": 0.0,
+                 "status": {"t": now - 60, "caps": [WC.DEPS_ANY_CAP],
+                            "todo": [{"project": "pa", "jobs": ["shared_p", "tol_eq", "tol_gt"]}],
+                            "plan": {"lanes": [{"project": "pa", "jobs": [{"name": "shared_p", "t1": now + 300}]}]}}},
+                {"id": "h_new", "host": "10.0.0.2", "standalone": True, "data_root": "/w", "clock_skew": 0.0,
+                 "status": {"t": now - 10, "caps": [WC.DEPS_ANY_CAP],
+                            "todo": [{"project": "pa", "jobs": ["shared_p"]}], "plan": {"lanes": []}}},
+            ],
+        }
+        usage = [
+            ("h_old", {"p": "pa", "n": "tol_eq", "st": "done", "t": now - 55.0}),   # == st_t + 5 -> 不覆盖 pending
+            ("h_old", {"p": "pa", "n": "tol_gt", "st": "done", "t": now - 54.5}),   # > st_t + 5 -> 终态胜出
+        ]
+        with mock.patch.object(waits.DB, "query_usage", return_value=usage), mock.patch.object(waits.PJ, "registered", return_value=[]):
+            bd = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=now)
+        self.assertEqual(bd["jobs"][("pa", "shared_p")]["host"], "h_new")
+        self.assertEqual(bd["jobs"][("pa", "shared_p")]["eta"], now + 300.0)
+        self.assertEqual(bd["jobs"][("pa", "tol_eq")]["st"], "pending")
+        self.assertEqual(bd["jobs"][("pa", "tol_gt")]["st"], "done")
+
+    def test_efg_slack_boundaries_integration(self):
+        now = 1700002000.0
+        # 1) merge_dep_state 0s 容差临界：== board_t 被外部 pending 覆盖，> board_t 保留本机终态
+        bj = {("pa", "eq0"): {"st": "pending", "host": "ext1"}, ("pa", "gt0"): {"st": "pending", "host": "ext1"}}
+        idx = P.merge_dep_state(
+            None, None, None, [("pa", "eq0"), ("pa", "gt0")], [], [],
+            board_jobs=bj, board_t=now - 10.0, board_stale=False,
+            local_ts={("pa", "eq0"): now - 10.0, ("pa", "gt0"): now - 9.9},
+        )
+        self.assertEqual(idx[("pa", "eq0")], "pending")
+        self.assertEqual(idx[("pa", "gt0")], "done")
+        # 2) board_deps_snapshot：ephemeral 5s 容差 & 项目快照滞后 -60s (>=) 容差临界
+        snap = {"generated": now, "hosts": [{"id": "h1", "host": "10.0.0.1", "standalone": True, "data_root": "/w",
+                                             "clock_skew": 0.0, "status": {"t": now - 5, "todo": []}}]}
+        psnap = {
+            "id": "pa", "generated": now - 20.0,
+            "hosts": [{"id": "h1", "label": "h1"}],
+            "lanes": [{"id": "l1", "host": "h1", "par": 1}],
+            "jobs": [
+                {"id": "m60_eq", "lane": "l1", "status": "queued"},
+                {"id": "m60_lt", "lane": "l1", "status": "queued"},
+            ],
+        }
+        eph = [{"host_id": "eph1", "project": "pa", "state": "online", "last_seen": now - 30.0,
+                "jobs": [{"id": "eph_eq", "status": "running"}, {"id": "eph_gt", "status": "running"}]}]
+        usage = [
+            ("h1", {"p": "pa", "n": "m60_eq", "st": "done", "t": now - 80.0}),   # == psnap_gen - 60 -> 终态胜出
+            ("h1", {"p": "pa", "n": "m60_lt", "st": "done", "t": now - 80.1}),   # < psnap_gen - 60 -> 维持 pending
+            ("h1", {"p": "pa", "n": "eph_eq", "st": "done", "t": now - 25.0}),   # == last_seen + 5 -> pending 胜出
+            ("h1", {"p": "pa", "n": "eph_gt", "st": "done", "t": now - 24.9}),   # > last_seen + 5 -> 终态胜出
+        ]
+        with mock.patch.object(waits.DB, "query_usage", return_value=usage), \
+             mock.patch.object(waits.PJ, "registered", return_value=["pa"]), \
+             mock.patch.object(waits.PJ, "out_dir", return_value=Path("/fake")), \
+             mock.patch.object(waits, "cached_json", return_value=psnap):
+            bd = waits.board_deps_snapshot(snap, ephemeral_recs=eph, projects={"pa"}, t=now)
+        self.assertEqual(bd["jobs"][("pa", "m60_eq")]["st"], "done")
+        self.assertEqual(bd["jobs"][("pa", "m60_lt")]["st"], "pending")
+        self.assertEqual(bd["jobs"][("pa", "eph_eq")]["st"], "pending")
+        self.assertEqual(bd["jobs"][("pa", "eph_gt")]["st"], "done")

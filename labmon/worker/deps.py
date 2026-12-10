@@ -507,10 +507,10 @@ class DepsMixin:
         for host, age, t, ln in raw_lanes:
             for n in ln["jobs"]:
                 k = (ln["project"], n)
-                if host is not None and last.get(k, ("", 0))[1] > t:    # 那台写状态之后才跑完的：用量记录说了算
+                # 同盘时钟口径，容差 0s：用量记录终态严格晚于同伴写状态时刻则不被旧 todo 覆盖
+                if host is not None and _P.terminal_supersedes((last.get(k) or (None, None))[1], t, 0.0):
                     continue
-                if k not in where or age < where[k][1]:                 # 几处都有的取本机的、再取状态最新的
-                    where[k] = (host, age, ln.get("held"))
+                where[k] = _P.pick_newer_pending(where.get(k), (host, age, ln.get("held")))
         # 同盘同一物理清单按本机权威与快照新鲜度选定唯一拓扑，避免共享清单修改后被同伴旧 todo 的强边/旧依赖覆盖（#870）
         data_root = self.shared_root()
         local_qkeys = {
@@ -947,7 +947,8 @@ class DepsMixin:
             for n, (g, gn) in (ln.get("gang") or {}).items():
                 ms = mem.setdefault((ln.get("project"), g), {})
                 old = ms.get((ln.get("project"), n))
-                if old is None or (old["host"] is not None and (host is None or age < old["age"])):
+                cand = (host, age, gn)
+                if _P.pick_newer_pending(None if old is None else (old["host"], old["age"]), cand) is cand:
                     ms[(ln.get("project"), n)] = {"host": host, "age": age, "n": gn}
         mine = [gk for gk, ms in sorted(mem.items()) if any(v["host"] is None for v in ms.values())]
         # 近 GANG_LATE_S 内见过的同组别的主机上的成员在哪台（它跑完、失败后就不在 todo 里了，gang_doomed 还要读它的结果）
