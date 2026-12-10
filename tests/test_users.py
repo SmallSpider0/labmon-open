@@ -18,6 +18,7 @@ import fixtures  # noqa: E402,F401  （设好测试环境：不发通知、不�
 
 from labmon import users as U  # noqa: E402
 from labmon.records import records  # noqa: E402
+from tests.sizes import SmallTest  # noqa: E402
 
 T0 = 1_800_000_000.0
 
@@ -3074,6 +3075,10 @@ worker_home = "/data/w"
             self.assertEqual([(l.get("eta_hi")) for l in lns], [int(T0 + 5400), None])
             self.assertNotIn("bob-p", json.dumps(vu, ensure_ascii=False))
         self.assertEqual([len(v["hosts"][0]["status"]["plan"]["lanes"]) for v in (va1, va2)], [3, 3])
+
+
+class P2bPrivacyIsolationTest(UsersBase, SmallTest):
+    """Issue #920 P2b 私有队列摘要与跨池代理车道隐私隔离回归（SmallTest）。"""
 
     def test_p2b_priv_and_proxy_lane_privacy_isolation(self):
         """P2b：shared_room.priv 剥离、跨池 proxy 车道隐私过滤、probe/other_load/active_projects 隔离。"""

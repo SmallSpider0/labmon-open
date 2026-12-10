@@ -3694,14 +3694,30 @@ class ForecastMixin:
         over = over or _time.monotonic() - t_go > _C.FORECAST_BUDGET_S
 
         def rerun(pars):
-            """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（本机清单 simulate，共享清单 backlog_sched），返回排上的。"""
-            o2 = []
+            """调 par 提示：把这几条清单的 par 换掉、别的输入照最后一遍原样再推一次（私有+共享同入统一堆），返回排上的。"""
+            o2, s2, b2, l2 = [], {}, [], []
+            priv_chg = any(q["key"] in pars for q in qs)
             q2 = [dict({x: v for x, v in q.items() if x not in ("wpar", "gpar_until", "gpar_empty", "par_lvl")}, par=pars[q["key"]]) if q["key"] in pars else q for q in qs]
-            if any(k in pars for k in (q["key"] for q in qs)):
-                o2, _ = simulate(now, sim_base, q2, focus, self.cutoff(), ends=ends_in, gangs=gangs, ext_reg=ext_reg, **sim_kw)
+            if priv_chg:
+                o2, s2 = simulate(now, sim_base, q2, focus, self.cutoff(), ends=ends_in, gangs=gangs, book=b2, live_out=l2, _ext_adj=bl_ext or None, ext_reg=ext_reg, **sim_kw)
             lists, views, ends, bl_kw = self.blin
-            if any(L["key"] in pars for L in lists):
-                o2 += backlog_sched(now, [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists], views, ends, self.dead, **bl_kw)[0]
+            sh_chg = any(L["key"] in pars for L in lists)
+            if lists and (sh_chg or (priv_chg and self.host in views)):
+                l2_sh = [dict({k: v for k, v in L.items() if k != "par_lvl"}, par=pars[L["key"]]) if L["key"] in pars else L for L in lists] if sh_chg else lists
+                v2, e2 = views, ends
+                if priv_chg and self.host in views:
+                    sb2 = dict(sim_base, jobs=l2) if l2 else sim_base
+                    v2 = dict(views)
+                    v2[self.host] = self._make_room(sb2, b2, now, self.cutoff(), g_gpus, getattr(self, "_bl_wait", None), _norm_ext_reg(ext_reg, bool(reg_lanes)), priv_qs=q2, priv_refs=getattr(self, "_bl_priv_refs", None), card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
+                    e2 = dict(ends)
+                    e2.update(((y["project"], y["name"]), y["t1"]) for y in sb2["jobs"] if y.get("t1") is not None)
+                    e2.update(((e["project"], e["name"]), e["t1"]) for e in o2)
+                po2 = {}
+                bo2, _ = backlog_sched(now, l2_sh, v2, e2, self.dead, priv_out=po2 if priv_chg else None, priv_host=self.host if priv_chg else None, **bl_kw)
+                if priv_chg and po2:
+                    o2 = _apply_priv_out(o2, s2, q2, po2, {g["i"]: g["uuid"] for g in self.info.get("gpus") or ()})
+                if sh_chg:
+                    o2 = o2 + bo2
             return o2
         eta_hi = self._calc_eta_hi(now, t_go, over, qs, focus, base_ends, waits, self.gsim, sim_kw, sim_base, sim_run, out, stuck, ext_reg, reg_lanes)
         hints = {} if over or not full else self.par_hints(now, full, more, shq, speers, out, rerun)

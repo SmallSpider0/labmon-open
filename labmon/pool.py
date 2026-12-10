@@ -826,15 +826,8 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     lane_stuck: dict[tuple[str, str], str] = {}
     ordered_consumers = sorted(consumers, key=lambda x: (0 if x[0] in fc_hosts else 1, x[0]))
     if not fc_hosts:
-        def _ehome(entry: dict) -> str | None:
-            c = entry.get("caps")
-            if isinstance(c, dict) and isinstance(c.get("home"), (list, tuple)) and len(c["home"]) >= 2 and c["home"][0] == "shared" and c["home"][1]:
-                return str(c["home"][1])
-            wh = entry.get("worker_home")
-            return str(wh) if wh else None
-
         cons_ids = {hid for hid, _ in consumers}
-        cons_homes = {eh for hid in cons_ids for eh in (_ehome(by_host.get(hid) or {}),) if eh}
+        cons_homes = {eh for hid in cons_ids for eh in (CP.shared_home_of_entry(by_host.get(hid)),) if eh}
         proxies: list[tuple[str, dict]] = []
         for hid in sorted(by_host):
             if hid in cons_ids:
@@ -843,7 +836,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             st = e.get("status")
             if e.get("error") or not e.get("worker_up") or not isinstance(st, dict):
                 continue
-            eh = _ehome(e)
+            eh = CP.shared_home_of_entry(e)
             if cons_homes and eh not in cons_homes:
                 continue
             if any(isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("shared") == pid

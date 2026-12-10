@@ -2067,21 +2067,15 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
            "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": [], "eta_hi": None}
     seen_hids: set[str] = set()
-    cons_homes: set[str] = {str(q["reg_home"])} if q.get("reg_home") else set()
+    reg_h = CP.norm_shared_home_path(q.get("reg_home"))
+    cons_homes: set[str] = {reg_h} if reg_h else set()
     has_fc = False
-
-    def _ehome(entry: dict) -> str | None:
-        c = entry.get("caps")
-        if isinstance(c, dict) and isinstance(c.get("home"), (list, tuple)) and len(c["home"]) >= 2 and c["home"][0] == "shared" and c["home"][1]:
-            return str(c["home"][1])
-        wh = entry.get("worker_home")
-        return str(wh) if wh else None
 
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
-        eh = _ehome(e)
+        eh = CP.shared_home_of_entry(e)
         if eh:
             cons_homes.add(eh)
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
@@ -2115,7 +2109,7 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         for hid, e in sorted(wst.items()):
             if hid in seen_hids or not worker_on(e) or not e.get("worker_up") or e.get("error"):
                 continue
-            eh = _ehome(e)
+            eh = CP.shared_home_of_entry(e)
             if cons_homes and eh not in cons_homes:
                 continue
             st = e.get("status") or {}
