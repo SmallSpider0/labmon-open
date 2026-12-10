@@ -1,0 +1,265 @@
+"""CI 按尺寸并行汇总门控脚本（tools/ci_summary.py）与 checks.yml 契约单测（Part of #897 T6）。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import tools.ci_summary as CS
+from tests.sizes import SmallTest
+
+REPO = Path(__file__).resolve().parent.parent
+CHECKS_YML = REPO / ".github" / "workflows" / "checks.yml"
+
+
+def _make_report(
+    *,
+    ok: bool = True,
+    size_spec: str = "small,medium",
+    filtered_out: int = 2,
+    records: list[dict] | None = None,
+    duration_s: float = 1.5,
+) -> dict:
+    recs = list(records) if records is not None else [
+        {"id": "tests.test_a.A.test_1", "size": "small", "duration_s": 0.2, "status": "passed"},
+        {"id": "tests.test_b.B.test_2", "size": "medium", "duration_s": 1.1, "status": "passed"},
+    ]
+    sizes = {b: {"count": 0, "duration_s": 0.0} for b in CS.ALL_SIZE_BUCKETS}
+    passed = failed = errors = skipped = 0
+    for r in recs:
+        b = r["size"] if r["size"] in sizes else "unclassified"
+        sizes[b]["count"] += 1
+        sizes[b]["duration_s"] = round(sizes[b]["duration_s"] + float(r["duration_s"]), 4)
+        st = r["status"]
+        if st == "passed":
+            passed += 1
+        elif st == "failed":
+            failed += 1
+        elif st == "error":
+            errors += 1
+        elif st == "skipped":
+            skipped += 1
+    return {
+        "size_spec": size_spec,
+        "ok": ok,
+        "total": len(recs),
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "filtered_out": filtered_out,
+        "duration_s": duration_s,
+        "sizes": sizes,
+        "slowest": sorted(recs, key=lambda x: (-float(x["duration_s"]), x["id"])),
+        "tests": recs,
+    }
+
+
+def _write_json(path: Path, data: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+class CiSummarySmallTest(SmallTest):
+    """验证 tools/ci_summary.py 的门控标记、合并摘要、失败拦截、零漏跑断言与测试/源码比统计。"""
+
+    def test_write_fast_gate_strict_outcomes(self) -> None:
+        cases = [
+            ("all_ok", "success", "success", "success", {"flake8_ok": True, "tests_ok": True, "sim_ok": True}),
+            ("flake8_fail", "failure", "skipped", "skipped", {"flake8_ok": False, "tests_ok": False, "sim_ok": False}),
+            ("tests_fail", "success", "failure", "skipped", {"flake8_ok": True, "tests_ok": False, "sim_ok": False}),
+            ("sim_fail", "success", "success", "failure", {"flake8_ok": True, "tests_ok": True, "sim_ok": False}),
+            ("cancelled", "success", "cancelled", "skipped", {"flake8_ok": True, "tests_ok": False, "sim_ok": False}),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, flk, tst, sim, expected in cases:
+                with self.subTest(case=name):
+                    out = Path(td) / f"{name}.json"
+                    got = CS.write_fast_gate(out, flake8_outcome=flk, tests_outcome=tst, sim_outcome=sim)
+                    self.assertEqual(got, expected)
+                    raw = out.read_bytes()
+                    self.assertNotIn(b"\r\n", raw)
+                    self.assertEqual(json.loads(raw.decode("utf-8")), expected)
+
+    def test_merge_and_summary_happy_path_and_matrix_isolation(self) -> None:
+        fast_recs = [
+            {"id": "tests.t1.T.test_s", "size": "small", "duration_s": 0.15, "status": "passed"},
+            {"id": "tests.t2.T.test_m", "size": "medium", "duration_s": 2.40, "status": "passed"},
+        ]
+        large_recs = [
+            {"id": "tests.t3.T.test_l", "size": "large", "duration_s": 4.80, "status": "passed"},
+            {"id": "tests.t4.T.test_u", "size": "unclassified", "duration_s": 0.60, "status": "skipped"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_rep = _write_json(root / "fast.json", _make_report(filtered_out=2, records=fast_recs, duration_s=2.6))
+            f_gate = _write_json(root / "gate.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+            l_rep = _write_json(root / "large.json", _make_report(size_spec="large", filtered_out=2, records=large_recs, duration_s=5.5))
+            summary_out = root / "summary.md"
+
+            # 即使其它 Python 版本在 matrix 中失败导致 fast_result='failure'，本版本自身产物全绿仍应通过
+            rc, md, errs = CS.evaluate_and_summarize(
+                python_version="3.11",
+                fast_result="failure",
+                large_result="success",
+                fast_report_path=f_rep,
+                fast_gate_path=f_gate,
+                large_report_path=l_rep,
+                summary_out=summary_out,
+                slowest_n=3,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(errs, [])
+            self.assertIn("Python 3.11 | PASS", md)
+            self.assertIn("| 总用例数（fast + large） | 4 |", md)
+            self.assertIn("| `small` | 1 | 0.150 |", md)
+            self.assertIn("| `medium` | 1 | 2.400 |", md)
+            self.assertIn("| `large` | 1 | 4.800 |", md)
+            self.assertIn("| `unclassified` | 1 | 0.600 |", md)
+            self.assertIn("全局最慢的 3 项用例", md)
+            self.assertLess(md.index("test_l"), md.index("test_m"))
+            self.assertLess(md.index("test_m"), md.index("test_u"))
+            self.assertNotIn("test_s", md)
+            self.assertEqual(summary_out.read_text(encoding="utf-8"), md)
+
+    def test_gate_failures_return_nonzero(self) -> None:
+        base_fast = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
+        base_large = _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.5, "status": "passed"}])
+        base_gate = {"flake8_ok": True, "tests_ok": True, "sim_ok": True}
+        cases = [
+            ("fast_cancelled", "cancelled", "success", base_fast, base_gate, base_large, "tests-fast 状态异常"),
+            ("large_cancelled", "success", "cancelled", base_fast, base_gate, base_large, "tests-large 状态异常"),
+            ("fast_not_ok", "failure", "success", {**base_fast, "ok": False, "failed": 1}, base_gate, base_large, "tests-fast 单测未通过"),
+            ("large_not_ok", "success", "failure", base_fast, base_gate, {**base_large, "ok": False, "errors": 1}, "tests-large 单测未通过"),
+            ("missing_fast_report", "failure", "success", None, base_gate, base_large, "缺少 tests-fast 报告"),
+            ("missing_large_report", "success", "failure", base_fast, base_gate, None, "缺少 tests-large 报告"),
+            ("missing_gate", "failure", "success", base_fast, None, base_large, "缺少 tests-fast 门控标记"),
+            ("flake8_failed", "failure", "success", base_fast, {**base_gate, "flake8_ok": False}, base_large, "flake8 检查未通过"),
+            ("sim_failed", "failure", "success", base_fast, {**base_gate, "sim_ok": False}, base_large, "sim（20 种子不变量模拟）未通过"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, fr, lr, frep, fgate, lrep, expect_err in cases:
+                with self.subTest(case=name):
+                    sub = Path(td) / name
+                    p_f = _write_json(sub / "f.json", frep) if frep is not None else sub / "missing_f.json"
+                    p_g = _write_json(sub / "g.json", fgate) if fgate is not None else sub / "missing_g.json"
+                    p_l = _write_json(sub / "l.json", lrep) if lrep is not None else sub / "missing_l.json"
+                    rc, md, errs = CS.evaluate_and_summarize(
+                        python_version="3.12",
+                        fast_result=fr,
+                        large_result=lr,
+                        fast_report_path=p_f,
+                        fast_gate_path=p_g,
+                        large_report_path=p_l,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("FAIL", md)
+                    self.assertTrue(any(expect_err in e for e in errs), f"未命中期望错误 {expect_err!r}：{errs}")
+
+    def test_zero_miss_and_zero_overlap_assertions(self) -> None:
+        r1 = {"id": "t.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}
+        r2 = {"id": "t.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}
+        r3 = {"id": "t.test_3", "size": "unclassified", "duration_s": 0.3, "status": "passed"}
+        cases = [
+            ("missed_unclassified", _make_report(filtered_out=2, records=[r1]), _make_report(filtered_out=2, records=[r2]), "零漏跑/零重叠断言失败"),
+            ("double_counted", _make_report(filtered_out=1, records=[r1, r2]), _make_report(filtered_out=1, records=[r2, r3]), "零漏跑/零重叠断言失败"),
+            ("discovered_mismatch", _make_report(filtered_out=1, records=[r1]), _make_report(filtered_out=2, records=[r2]), "两路用例发现总数不一致"),
+            ("overlapping_ids", _make_report(filtered_out=1, records=[r1]), _make_report(filtered_out=1, records=[r1]), "重复执行的用例"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, frep, lrep, expect_err in cases:
+                with self.subTest(case=name):
+                    sub = Path(td) / name
+                    p_f = _write_json(sub / "f.json", frep)
+                    p_g = _write_json(sub / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+                    p_l = _write_json(sub / "l.json", lrep)
+                    rc, _md, errs = CS.evaluate_and_summarize(
+                        python_version="3.13",
+                        fast_result="success",
+                        large_result="success",
+                        fast_report_path=p_f,
+                        fast_gate_path=p_g,
+                        large_report_path=p_l,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(any(expect_err in e for e in errs), f"未命中 {expect_err!r}：{errs}")
+
+    def test_compute_numstat_ratio_and_nonblocking_summary(self) -> None:
+        numstat_cases = [
+            ("normal", "120\t10\tlabmon/a.py\n30\t5\ttools/b.py\n150\t20\ttests/test_a.py\n50\t0\tdocs/x.md\n", 150, 150, 1.0, False),
+            ("warn_gt_2", "40\t2\tlabmon/a.py\n81\t0\ttests/test_a.py\n-\t-\ttests/bin.dat\n", 81, 40, 2.02, True),
+            ("rename_paths", "20\t5\tlabmon/{old.py => new.py}\n50\t0\told_t.py => tests/new_t.py\n", 50, 20, 2.5, True),
+            ("pure_tests", "95\t0\ttests/test_only.py\n", 95, 0, None, False),
+            ("docs_only", "60\t10\tdocs/dev-workflow.md\n", 0, 0, None, False),
+        ]
+        for label, text, exp_t, exp_s, exp_r, exp_w in numstat_cases:
+            with self.subTest(case=label):
+                info = CS.compute_numstat_ratio(text)
+                self.assertEqual(info["test_added"], exp_t)
+                self.assertEqual(info["source_added"], exp_s)
+                self.assertEqual(info["ratio"], exp_r)
+                self.assertEqual(info["warn"], exp_w)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_f = _write_json(root / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
+            p_g = _write_json(root / "g.json", {"flake8_ok": True, "tests_ok": True, "sim_ok": True})
+            p_l = _write_json(root / "l.json", _make_report(filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
+            # 1) 比值 > 2 提示但不阻断 CI（rc == 0）
+            with mock.patch.object(CS, "_run_git_numstat", return_value=("10\t0\tlabmon/x.py\n35\t0\ttests/test_x.py\n", None)):
+                rc, md, errs = CS.evaluate_and_summarize(
+                    python_version="3.11", fast_result="success", large_result="success",
+                    fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(errs, [])
+            self.assertIn("3.50x", md)
+            self.assertIn("比值超过 2x", md)
+            # 2) git diff 失败也不阻断 CI
+            with mock.patch.object(CS, "_run_git_numstat", return_value=(None, "bad revision")):
+                rc2, md2, errs2 = CS.evaluate_and_summarize(
+                    python_version="3.11", fast_result="success", large_result="success",
+                    fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l, diff_base="abc123",
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(errs2, [])
+            self.assertIn("跳过统计", md2)
+
+    def test_cli_entrypoints_and_checks_yml_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gate_p = root / "gate.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = CS.main([
+                    "write-fast-gate", "--output", str(gate_p),
+                    "--flake8-outcome", "success", "--tests-outcome", "success", "--sim-outcome", "success",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(gate_p.read_text(encoding="utf-8"))["sim_ok"])
+
+        text = CHECKS_YML.read_text(encoding="utf-8")
+        for needle in (
+            "name: checks",
+            "tests-fast:",
+            "tests-large:",
+            "  tests:",
+            "  worker-py38:",
+            'python-version: ["3.11", "3.12", "3.13"]',
+            "--size small,medium",
+            "tests/run.py sim --seeds 20 --steps 8",
+            "--size large --include-unclassified",
+            "include-hidden-files: true",
+            "needs: [tests-fast, tests-large]",
+            "tools/ci_summary.py summarize",
+        ):
+            self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
+
+
+if __name__ == "__main__":
+    unittest.main()
