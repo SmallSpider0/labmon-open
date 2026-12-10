@@ -1,4 +1,4 @@
-"""跨主机依赖纯函数收敛（概念 A/C/D）、probe.py 镜像等价与 deps_board v:1 线上格式回归测试（Part of #897 5①）。"""
+"""跨主机依赖纯函数收敛（概念 A/B/C/D/H）、probe.py 镜像等价与 deps_board v:1 编解码往返测试（Part of #897 5①/5②）。"""
 from __future__ import annotations
 
 import ast
@@ -43,10 +43,38 @@ class DepPureConvergeTest(SmallTest):
         self.assertIs(worker.dep_keys, P.dep_keys)
         self.assertIs(WD.dep_keys, P.dep_keys)
         self.assertIs(worker.clean_dep_pairs, P.clean_dep_pairs)
+        self.assertIs(worker.clean_dep_lane, P.clean_dep_lane)
         self.assertIs(worker.filter_todo_lanes, P.filter_todo_lanes)
+        self.assertIs(worker.encode_deps_board, P.encode_deps_board)
+        self.assertIs(worker.DEPS_BOARD_ST_ENCODE, P.DEPS_BOARD_ST_ENCODE)
+        self.assertIs(worker.DEPS_BOARD_ST_DECODE, P.DEPS_BOARD_ST_DECODE)
+        self.assertEqual(P.DEPS_BOARD_ST_ENCODE, {"done": "d", "failed": "f", "pending": "p"})
+        for st, short in P.DEPS_BOARD_ST_ENCODE.items():
+            self.assertEqual(P.DEPS_BOARD_ST_DECODE[short], st)
+            self.assertEqual(P.DEPS_BOARD_ST_DECODE[st], st)
         self.assertFalse(hasattr(WOPS, "dep_keys_full"))
         self.assertFalse(hasattr(worker, "dep_keys_full"))
         self.assertFalse(hasattr(collect, "_cmd_deps"))
+
+    def test_clean_dep_lane_table(self):
+        cases = [
+            ("wire_short_keys", ({"p": "pa", "h": "h1", "jobs": ["a", "", 1, "b"], "deps": {"b": [["pa", "a"], ["", "x"]], "": [["pa", "a"]], "bad": "xy"}, "deps_any": {"b": [["pb", "z"], None]}, "par": 3, "held": "drain", "da": 1}, {}),
+             {"project": "pa", "host": "h1", "jobs": ["a", "b"], "deps": {"b": [["pa", "a"]]}, "deps_any": {"b": [["pb", "z"]]}, "par": 3, "held": "drain", "deps_typed": True}),
+            ("long_keys_and_overrides", ({"project": "old", "jobs": ("j1",), "deps": {"j1": [("pb", "u")]}, "par": True, "held": ""}, {"project": "pa", "host": "h2", "home": ("local", "h2"), "deps_typed": False}),
+             {"project": "pa", "host": "h2", "home": ("local", "h2"), "jobs": ["j1"], "deps": {"j1": [["pb", "u"]]}, "par": 1, "held": None, "deps_typed": False}),
+            ("deps_any_key_implies_typed", ({"p": "pa", "jobs": ["j1"], "deps_any": {}, "par": 0, "held": 99}, {}),
+             {"project": "pa", "host": "", "jobs": ["j1"], "deps": {}, "par": 1, "held": None, "deps_typed": True}),
+            ("invalid_non_dict", (None, {}), None),
+            ("invalid_empty_proj", ({"p": "", "jobs": ["a"]}, {}), None),
+            ("invalid_str_jobs", ({"p": "pa", "jobs": "ab"}, {}), None),
+            ("invalid_empty_clean_jobs", ({"p": "pa", "jobs": ["", None, 42]}, {}), None),
+        ]
+        for label, (raw, kw), want in cases:
+            with self.subTest(label):
+                got = P.clean_dep_lane(raw, **kw)
+                self.assertEqual(got, want)
+                if got is not None and not kw:
+                    self.assertEqual(P.clean_dep_lane(got), got)
 
     def test_clean_dep_pairs_table(self):
         cases = [
@@ -276,3 +304,119 @@ class DepsBoardWireRegressionTest(SmallTest):
         self.assertEqual(parsed["lanes"][0]["deps"], {"j_next": [["pa", "j_pend"], ["pa", "j_fail"]]})
         self.assertEqual(parsed["lanes"][0]["deps_any"], {"j_next": [["pa", "j_fail"]]})
         self.assertTrue(parsed["lanes"][0]["deps_typed"])
+
+    def test_encode_parse_roundtrip_statuses_timestamps_and_invalid(self):
+        now = 1700000400.0
+        jobs = {
+            ("pa", "j_done_ts"): {"st": "done", "host": "h1", "t1": now - 120},
+            ("pa", "j_done_nots"): {"st": "done", "host": "h1", "t1": None},
+            ("pa", "j_fail_ts"): {"st": "failed", "host": "h2", "t1": now - 60},
+            ("pa", "j_fail_nots"): {"st": "failed", "host": "", "t1": True},
+            ("pa", "j_pend_full"): {"st": "pending", "host": "h1", "eta": now + 180, "held": "paused", "st_t": now - 30},
+            ("pa", "j_pend_min"): {"st": "pending", "host": "h2", "eta": None, "held": "", "st_t": None},
+            ("pa", "j_pend_round"): {"st": "pending", "host": "h1", "eta": now + 145},
+            ("pa", "drop_ok"): {"st": "ok", "host": "h1"},
+            ("pa", "drop_fail"): {"st": "fail", "host": "h1"},
+            ("pa", "drop_dead"): {"st": "dead", "host": "h1"},
+            ("pa", "drop_wait"): {"st": "wait", "host": "h1"},
+            ("pa", "drop_run"): {"st": "run", "host": "h1"},
+            ("pa", "drop_nan"): {"st": "done", "host": "h1", "t1": float("nan")},
+        }
+        wire = P.encode_deps_board(jobs, [], now, skew_s=120, refresh_bucket=42)
+        self.assertEqual(wire["t"], round(now + 120))
+        self.assertEqual(wire["r"], 42)
+        self.assertEqual(wire["jobs"]["pa"]["j_done_ts"]["s"], "d")
+        self.assertEqual(wire["jobs"]["pa"]["j_fail_ts"]["s"], "f")
+        self.assertEqual(wire["jobs"]["pa"]["j_pend_full"]["s"], "p")
+        self.assertEqual(wire["jobs"]["pa"]["j_pend_round"]["e"], round((now + 145 + 120) / 60) * 60)
+        self.assertNotIn("t1", wire["jobs"]["pa"]["drop_nan"])
+        for bad in ("drop_ok", "drop_fail", "drop_dead", "drop_wait", "drop_run"):
+            self.assertNotIn(bad, wire["jobs"]["pa"])
+        parsed = P.parse_deps_board(json.loads(json.dumps(wire)), now + 130)
+        self.assertTrue(parsed["valid"])
+        self.assertEqual(parsed["jobs"][("pa", "j_done_ts")], {"st": "done", "host": "h1", "t1": now, "eta": None, "held": None, "st_t": None})
+        self.assertEqual(parsed["jobs"][("pa", "j_done_nots")], {"st": "done", "host": "h1", "t1": None, "eta": None, "held": None, "st_t": None})
+        self.assertEqual(parsed["jobs"][("pa", "j_fail_ts")], {"st": "failed", "host": "h2", "t1": now + 60, "eta": None, "held": None, "st_t": None})
+        self.assertEqual(parsed["jobs"][("pa", "j_fail_nots")], {"st": "failed", "host": "", "t1": None, "eta": None, "held": None, "st_t": None})
+        self.assertEqual(parsed["jobs"][("pa", "j_pend_full")], {"st": "pending", "host": "h1", "t1": None, "eta": now + 300, "held": "paused", "st_t": now + 90})
+        self.assertEqual(parsed["jobs"][("pa", "j_pend_min")], {"st": "pending", "host": "h2", "t1": None, "eta": None, "held": None, "st_t": None})
+        # 解码器同时兼容全名状态码
+        long_raw = {"v": 1, "t": now, "jobs": {"pa": {"d1": {"s": "done"}, "f1": {"s": "failed"}, "p1": {"s": "pending"}, "x1": {"s": "run"}}}}
+        long_p = P.parse_deps_board(long_raw, now)
+        self.assertEqual({k[1]: v["st"] for k, v in long_p["jobs"].items()}, {"d1": "done", "f1": "failed", "p1": "pending"})
+
+    def test_encode_deps_board_truncation_order_and_multi_lanes(self):
+        now = 1700001000.0
+        jobs = {
+            ("pa", "p1"): {"st": "pending", "host": "h1"},
+            ("pb", "p2"): {"st": "pending", "host": "h2"},
+            ("pa", "ref_old"): {"st": "done", "host": "h1", "t1": 10.0, "from_snap": False},
+            ("pa", "snap_new"): {"st": "done", "host": "h1", "t1": 500.0, "from_snap": True},
+            ("pa", "snap_old"): {"st": "failed", "host": "h1", "t1": 100.0, "from_snap": True},
+            ("pa", "nosnap_newer"): {"st": "done", "host": "h1", "t1": 900.0, "from_snap": False},
+        }
+        lanes = [
+            {"project": "pb", "host": "h2", "jobs": ["p2", "p3"], "deps": {"p3": [["pb", "p2"]]}, "par": 1, "held": None, "deps_typed": False},
+            {"project": "pa", "host": "h1", "jobs": ["p1", "p4"], "deps": {"p4": [["pa", "p1"]]}, "deps_any": {"p4": [["pa", "p1"]]}, "par": 4, "held": "drain", "deps_typed": True},
+            {"project": "pa", "host": "h3", "jobs": ["p1"], "deps_any": {}},
+            {"project": "pa", "host": "h1", "jobs": ["only_done"], "deps": {"only_done": [["pa", "p1"]]}, "deps_typed": True},
+        ]
+        wire = P.encode_deps_board(jobs, lanes, now, ref_keys={("pa", "ref_old")}, max_jobs=4)
+        kept = {(p, n) for p, pm in wire["jobs"].items() for n in pm}
+        self.assertEqual(kept, {("pa", "p1"), ("pb", "p2"), ("pa", "ref_old"), ("pa", "snap_new")})
+        self.assertEqual([(ln["p"], ln["h"]) for ln in wire["lanes"]], [("pa", "h1"), ("pa", "h3"), ("pb", "h2")])
+        self.assertEqual(wire["lanes"][0]["da"], 1)
+        self.assertEqual(wire["lanes"][1]["da"], 1)
+        self.assertNotIn("da", wire["lanes"][2])
+        self.assertNotIn("par", wire["lanes"][2])
+        parsed = P.parse_deps_board(json.loads(json.dumps(wire)), now)
+        self.assertEqual(parsed["lanes"], [
+            {"project": "pa", "host": "h1", "jobs": ["p1", "p4"], "deps": {"p4": [["pa", "p1"]]}, "deps_any": {"p4": [["pa", "p1"]]}, "par": 4, "held": "drain", "deps_typed": True},
+            {"project": "pa", "host": "h3", "jobs": ["p1"], "deps": {}, "par": 1, "held": None, "deps_typed": True},
+            {"project": "pb", "host": "h2", "jobs": ["p2", "p3"], "deps": {"p3": [["pb", "p2"]]}, "par": 1, "held": None, "deps_typed": False},
+        ])
+
+    def test_encode_parse_empty_and_overview_permission_boundary(self):
+        now = 1700002000.0
+        empty_wire = P.encode_deps_board({}, [], now, skew_s=-60, refresh_bucket=99)
+        self.assertEqual(empty_wire, {"v": 1, "t": round(now - 60), "jobs": {}, "lanes": []})
+        self.assertNotIn("r", empty_wire)
+        parsed = P.parse_deps_board(empty_wire, now)
+        self.assertTrue(parsed["valid"])
+        self.assertEqual(parsed["jobs"], {})
+        self.assertEqual(parsed["lanes"], [])
+
+        target = {"id": "ext1", "host": "10.0.0.2", "standalone": True, "data_root": "/work", "allowed_projects": ["pa"]}
+        bd = {
+            "t": now,
+            "jobs": {
+                ("pa", "ok"): {"st": "done", "host": "h1", "home": ("shared", "/s/h"), "t1": now - 10, "from_snap": True},
+                ("secret", "x"): {"st": "done", "host": "h1", "home": ("shared", "/s/h"), "t1": now - 10, "from_snap": True},
+                ("pa", "same_home"): {"st": "done", "host": "ext1", "home": ("local", "ext1"), "t1": now - 10, "from_snap": True},
+            },
+            "lanes": [],
+        }
+        with mock.patch.object(overview, "_host_allowed_projects", return_value={"pa"}):
+            p1 = overview._deps_board_payload(target, bd, [{"id": "pa", "lanes": []}, {"id": "secret", "lanes": []}], now, {"hosts": [], "regs": []})
+            self.assertEqual(list(p1["jobs"].keys()), ["pa"])
+            self.assertEqual(list(p1["jobs"]["pa"].keys()), ["ok"])
+            self.assertEqual(p1["r"], int(now // P.DEPS_BOARD_REFRESH_S))
+            p_none = overview._deps_board_payload(target, {"t": now, "jobs": {}, "lanes": []}, [{"id": "pa", "lanes": []}], now, {"hosts": [], "regs": []})
+            self.assertIsNone(p_none)
+
+    def test_waits_and_parse_deps_board_lane_cleaning_equivalence(self):
+        now = 1700003000.0
+        todo_lane = {
+            "project": "pa", "root": "/work/pa", "queue": "q.txt",
+            "jobs": ["j1", "", "j2"],
+            "deps": {"j2": [["pa", "j1"], ["", "bad"], ["pb", "u", "extra"]], "drop": "bad"},
+            "deps_any": {"j2": [["pb", "u"], [None, "z"]]},
+            "par": 3, "held": "drain",
+        }
+        snap = {"generated": now, "hosts": [{"id": "h1", "host": "10.0.0.1", "standalone": True, "data_root": "/work", "clock_skew": 0.0, "status": {"t": now - 5, "caps": [WC.DEPS_ANY_CAP], "todo": [todo_lane]}}]}
+        with mock.patch.object(waits.DB, "query_usage", return_value=[]), mock.patch.object(waits.PJ, "registered", return_value=[]):
+            bd = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=now)
+        wire = P.encode_deps_board(bd["jobs"], bd["lanes"], now)
+        parsed = P.parse_deps_board(wire, now)
+        lane_keys = ("project", "host", "jobs", "deps", "deps_any", "par", "held", "deps_typed")
+        self.assertEqual({k: bd["lanes"][0][k] for k in lane_keys}, {k: parsed["lanes"][0][k] for k in lane_keys})

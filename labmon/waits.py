@@ -26,7 +26,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
-from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, clean_dep_pairs, cycle_wake_key, filter_todo_lanes, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, filter_todo_lanes, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -699,45 +699,18 @@ def board_deps_snapshot(
             pid = str(ln["project"])
             if proj_filter is not None and pid not in proj_filter:
                 continue
-            jnames = [str(n) for n in (ln.get("jobs") or []) if isinstance(n, str) and n]
-            if not jnames:
+            cleaned = clean_dep_lane(ln, project=pid, host=hid, home=lw["home"], deps_typed=bool(lw.get("deps_typed")))
+            if cleaned is None:
                 continue
-            held = ln.get("held") if isinstance(ln.get("held"), str) and ln.get("held") else None
+            jnames = cleaned["jobs"]
+            held = cleaned["held"]
             raw_deps = ln.get("deps") if isinstance(ln.get("deps"), dict) else {}
-            par = ln.get("par") if isinstance(ln.get("par"), int) and not isinstance(ln.get("par"), bool) and ln.get("par") > 1 else 1
             lroot, lqueue = ln.get("root"), ln.get("queue")
             home = lw["home"]
             lkey = None
             if lroot and lqueue and home[0] == "shared" and on_shared_disk(str(lroot), ln.get("shared"), str(home[1]).rsplit("/", 1)[0]):
                 lkey = (home, pid, path_key(list_path(str(lroot), str(lqueue))))
-            lane_row = None
-            if raw_deps or len(jnames) > 1 or ln.get("gang"):
-                clean_deps = {}
-                for dn, ds in raw_deps.items():
-                    if isinstance(dn, str) and isinstance(ds, list):
-                        cds = clean_dep_pairs(ds)
-                        if cds:
-                            clean_deps[dn] = cds
-                raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
-                clean_any = {}
-                for dn, ds in raw_any.items():
-                    if isinstance(dn, str) and isinstance(ds, list):
-                        cds = clean_dep_pairs(ds)
-                        if cds:
-                            clean_any[dn] = cds
-                lane_row = {
-                    "project": pid,
-                    "host": hid,
-                    "home": lw["home"],
-                    "jobs": jnames,
-                    "deps": clean_deps,
-                    "par": par,
-                    "held": held,
-                }
-                if clean_any:
-                    lane_row["deps_any"] = clean_any
-                if lw.get("deps_typed") or ("deps_any" in ln):
-                    lane_row["deps_typed"] = True
+            lane_row = cleaned if (raw_deps or cleaned.get("deps_any") or len(jnames) > 1 or ln.get("gang")) else None
             if lkey is None:
                 if lane_row is not None:
                     lanes_out.append(lane_row)
