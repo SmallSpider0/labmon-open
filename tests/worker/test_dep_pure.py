@@ -726,3 +726,112 @@ class DepPureITest(SmallTest):
         with mock.patch.object(waits.DB, "query_usage", return_value=[]), mock.patch.object(waits.PJ, "registered", return_value=[]):
             bd_diff = waits.board_deps_snapshot(snap, ephemeral_recs=[], projects={"pa"}, t=w.now, host_homes={"m1": home, "m2": home})
         self.assertEqual([(ln["host"], ln["deps"]) for ln in bd_diff["lanes"] if ln["jobs"] == ["s1", "s2"]], [("m2", {})])
+
+
+class DepStateSplitTest(SmallTest):
+    """Worker.dep_state 就地拆分后 5 个私有子方法与空快路径单元边界测试（Part of #897 6b）。"""
+
+    def test_dep_disk_state_and_reach_closure(self):
+        w = World(self)
+        t = w.host("t").shared()
+        now = w.now
+        wk = t.worker
+        wk.hist = [
+            {"project": "pa", "name": "amb_ok", "rc": "0", "t1": now - 20},
+            {"project": "pa", "name": "sup_gt", "rc": "0", "t1": now - 9.5},
+            {"project": "pa", "name": "sup_eq", "rc": "0", "t1": now - 10.0},
+        ]
+        wk.marks = {("pa", "amb_ok"): "?", ("pa", "amb_miss"): "?"}
+        wk.todo = [{"project": "pa", "root": "/loc", "queue": "q.txt", "jobs": ["a"], "deps": {"a": [["pa", "mid"]]}, "gang": {}, "held": None}]
+        wk.peer_todo = [("m1", 10.0, now - 10.0, {"project": "pa", "root": "/p1", "queue": "q.txt", "jobs": ["mid", "sup_gt", "sup_eq"], "deps": {"mid": [["pb", "far1"]]}, "gang": {}, "held": "drain"})]
+        wk.peer_caps = {"m1": {WC.DEPS_ANY_CAP}}
+        last, loc_idx, where, lanes = wk._dep_disk_state([], now)
+        self.assertEqual((loc_idx[("pa", "amb_ok")], loc_idx[("pa", "amb_miss")]), ("done", "failed"))
+        self.assertNotIn(("pa", "sup_gt"), where)
+        self.assertEqual(where[("pa", "sup_eq")], ("m1", 10.0, "drain"))
+        self.assertIn(("pa", "amb_ok"), last)
+
+        bd_fresh = {
+            "valid": True, "expired": False, "stale": False, "age": 5.0, "t": now - 5.0, "jobs": {},
+            "lanes": [
+                {"project": "pa", "host": "t", "jobs": ["skip_self"], "deps": {}},
+                {"project": "pa", "host": "m1", "jobs": ["skip_peer"], "deps": {}},
+                {"project": "pb", "host": "ext1", "jobs": ["far1"], "deps": {"far1": [["pc", "leaf"]]}},
+            ],
+        }
+        reqs = [{"kind": "slot", "project": "pa", "name": "s0", "deps": ["pd/slot_up"]}]
+        want, closure, want_p, blns = wk._dep_reach_closure(lanes, bd_fresh, reqs, {"m1"})
+        self.assertEqual(want, {("pa", "mid"), ("pd", "slot_up")})
+        self.assertEqual(closure, {("pa", "mid"), ("pb", "far1"), ("pc", "leaf"), ("pd", "slot_up")})
+        self.assertEqual(want_p, {"pa", "pb", "pc", "pd"})
+        self.assertEqual([ln["host"] for ln in blns], ["ext1"])
+        # 陈旧看板 fail-closed：保留 board_lanes，但不沿跨盘边展开闭包
+        _, closure_st, want_p_st, blns_st = wk._dep_reach_closure(lanes, dict(bd_fresh, stale=True), reqs, {"m1"})
+        self.assertNotIn(("pc", "leaf"), closure_st)
+        self.assertNotIn("pc", want_p_st)
+        self.assertEqual([ln["host"] for ln in blns_st], ["ext1"])
+
+    def test_load_sleep_dep_marks_and_merge_board_deps(self):
+        w = World(self)
+        t = w.host("t").shared()
+        now = w.now
+        wk = t.worker
+        q_sl = w.queue("ps", "sl", ["s1|true # gpus=0", "s2|true # gpus=0"], on=t, register=False).done("s1").done("s2")
+        q_sleep = dict(q_sl.q, sleeping=True, _reg={"_slug": "sl", "root": str(q_sl.root), "jobs": "jobs/q.txt", "project": "ps"})
+        wk.sleep_marks, wk.marks = {}, {("ps", "s2"): "failed"}
+        loc_idx, where = {}, {("ps", "s2"): (None, 0.0, None)}
+        with mock.patch.object(wk, "_mark_snapshot", return_value=None):
+            wk._load_sleep_dep_marks([q_sleep], {"ps"}, {}, where, loc_idx)
+        self.assertNotIn(q_sleep["key"], wk.sleep_marks)
+        wk._load_sleep_dep_marks([q_sleep], {"ps"}, {}, where, loc_idx)
+        self.assertEqual(wk.sleep_marks[q_sleep["key"]], {"s1": "done", "s2": "done"})
+        self.assertEqual((wk.marks[("ps", "s1")], wk.marks[("ps", "s2")]), ("done", "?"))
+        self.assertEqual(loc_idx.get(("ps", "s1")), "done")
+        self.assertNotIn(("ps", "s2"), loc_idx)
+
+        bd = {
+            "valid": True, "expired": False, "stale": False, "age": 30.0, "t": now - 30.0,
+            "jobs": {("pb", "p1"): {"st": "pending", "host": "ext1", "eta": now + 120, "held": "pause", "st_t": now - 15}},
+            "lanes": [],
+        }
+        bln = {"project": "pb", "host": "ext1", "jobs": ["p1"], "deps": {}}
+        lanes_ok, where_ok = [], {}
+        idx_ok, ends_ok, stale_ok = wk._merge_board_deps(loc_idx, {}, where_ok, lanes_ok, bd, [bln], set(), now)
+        self.assertEqual((idx_ok[("pb", "p1")], ends_ok[("pb", "p1")], stale_ok), ("pending", now + 120, {}))
+        self.assertEqual(where_ok[("pb", "p1")], ("ext1", 15.0, "pause"))
+        self.assertEqual(len(lanes_ok), 1)
+        bd_st = dict(bd, stale=True, age=1000.0, jobs={
+            ("pb", "p1"): {"st": "pending", "host": "ext1", "eta": now + 120, "held": None, "st_t": None},
+            ("pb", "f1"): {"st": "failed", "host": "ext1", "t1": now - 50},
+            ("pb", "d1"): {"st": "done", "host": "ext1", "t1": now - 50},
+        })
+        idx_st, ends_st, stale_st = wk._merge_board_deps({}, {}, {}, [], bd_st, [], set(), now)
+        self.assertEqual(ends_st, {})
+        self.assertEqual((idx_st[("pb", "d1")], idx_st[("pb", "f1")]), ("stale", "failed"))
+        self.assertEqual(set(stale_st), {("pb", "p1"), ("pb", "f1"), ("pb", "d1")})
+
+    def test_update_dep_miss_and_empty_fast_path(self):
+        w = World(self)
+        t = w.host("t").shared()
+        now = w.now
+        wk = t.worker
+        wk.peer_st = {"m1": {"t": now - 10, "dep_miss": [["pa", "loc_m", now - 210], ["pa", "far_m", now - 110]]}}
+        wk.dep_miss = {("pa", "loc_m"): now - 50, ("pa", "gone_ok"): now - 100}
+        bd_ok = {"valid": True, "stale": False}
+        wk._update_dep_miss({("pa", "loc_m")}, {("pa", "loc_m"), ("pa", "far_m"), ("pa", "far_none"), ("pa", "done_k")}, {("pa", "done_k"): "done"}, bd_ok, now)
+        self.assertAlmostEqual(wk.dep_miss[("pa", "loc_m")], now - 200.0)
+        self.assertAlmostEqual(wk.dep_miss[("pa", "far_m")], now - 100.0)
+        self.assertEqual(wk.dep_miss_far, {("pa", "far_m")})
+        self.assertNotIn(("pa", "gone_ok"), wk.dep_miss)
+        self.assertNotIn(("pa", "far_none"), wk.dep_miss)
+        # 陈旧看板时不采纳同伴加速计时，也不合入远端多跳缺失
+        wk.dep_miss = {("pa", "loc_m"): now - 50}
+        wk._update_dep_miss({("pa", "loc_m")}, {("pa", "loc_m"), ("pa", "far_m")}, {}, {"valid": True, "stale": True}, now)
+        self.assertAlmostEqual(wk.dep_miss[("pa", "loc_m")], now - 50.0)
+        self.assertEqual(wk.dep_miss_far, set())
+        # 空依赖与无成组快路径：直接清空 14 项状态，不进入 _dep_disk_state
+        wk.dep_idx, wk.dead, wk.dep_board_stale = {("pa", "x"): "done"}, {("pa", "y")}, {("pa", "z"): 99.0}
+        with mock.patch.object(wk, "_dep_disk_state", side_effect=AssertionError("should short-circuit")):
+            wk.dep_state([], now)
+        self.assertEqual((wk.dep_idx, wk.dead, wk.dep_where, wk.dep_lanes, wk.dep_miss, wk.dep_miss_far), ({}, set(), {}, [], {}, set()))
+        self.assertEqual((wk.dep_board_ends, wk.dep_board_stale, wk.dep_board_lanes, wk.dead_deps, wk._dead_deps_now), ({}, {}, [], {}, now))
