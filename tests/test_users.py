@@ -3052,6 +3052,62 @@ worker_home = "/data/w"
             self.assertEqual(len(st_a["plan"]["lanes"]), 2)
             self.assertEqual(len(st_a["running"]), 2)
 
+    def test_p2a_eta_hi_dual_order_privacy_and_collect_aggregation(self):
+        """P2a：eta_hi 透传汇总（probe -> collect._shared_view/_lane/_lanes）与 users._clean_plan_lane 双序隐私隔离。"""
+        import copy, time
+        from labmon import collect as CL, config as CF, overview as O, probe as PR
+        T0 = float(int(time.time()))
+        # 1) probe.worker_view 与 collect.parse_gpu_queue / _shared_view 透传校验（含非数字/倒挂过滤）
+        st_f = Path(self.tmp.name) / "st.json"
+        st_f.write_text(json.dumps({
+            "t": T0, "queues": [{"root": "/d/a", "jobs": "q.txt", "par": 1}],
+            "plan": {"t": T0, "lanes": [{"root": "/d/a", "queue": "q.txt", "jobs": [{"name": "j1", "t0": T0, "t1": T0 + 1800}], "eta_hi": T0 + 5400}]},
+        }), encoding="utf-8")
+        wv = PR.worker_view(str(st_f), 600)
+        wk = next(iter(wv.values()))
+        self.assertEqual(wk["eta_hi"], int(T0 + 5400))
+        ln_p, _ = CL.parse_gpu_queue({"jobs": [{"name": "j1"}], "marks": {}, "log_tail": [], "lock_alive": False, "current": [], "worker": wk}, T0)
+        self.assertEqual(ln_p["eta_hi"], int(T0 + 5400))
+        # 2) 项目级 snap["eta_hi"] 取主导口径 max(eta_hi or eta_ts)，且仅 > all_done_ts 时写入；paused 屏蔽
+        cfg = {"id": "p1", "title": "P1", "interval": 60, "refresh": 60, "groups": [], "auto_groups": False,
+               "alerts": {"gpu_idle_util": 5, "gpu_idle_min": 15, "stale_min": 10, "log_silent_min": 30},
+               "hosts": [{"id": "h1", "label": "H1", "ssh": "h1", "returned": None}], "queues": [
+                   {"id": "l1", "label": "L1", "host": "h1", "type": "gpu_queue", "root": "/d/a", "jobs": "q1.txt", "discover": False, "hide_done_hours": 24},
+                   {"id": "l2", "label": "L2", "host": "h1", "type": "gpu_queue", "root": "/d/a", "jobs": "q2.txt", "discover": False, "hide_done_hours": 24}]}
+        base_q = {"marks": {}, "log_tail": [], "lock_alive": False, "current": []}
+        raw = {"h1": {"ok": True, "queues": {
+            "l1": {**base_q, "jobs": [{"name": "a1"}], "worker": {"plan": {"a1": {"t0": T0, "t1": T0 + 3600}}, "eta_hi": T0 + 7200}},
+            "l2": {**base_q, "jobs": [{"name": "b1"}], "worker": {"plan": {"b1": {"t0": T0, "t1": T0 + 5400}}, "eta_hi": T0 + 5000}}}}}
+        snap_c = {"hosts": [{"id": "h1", "ok": True, "gpus": []}], "lanes": [], "jobs": [], "alerts": []}
+        CL._lanes(cfg, snap_c, {}, raw, T0)
+        by_l = {x["id"]: x for x in snap_c["lanes"]}
+        self.assertEqual((by_l["l1"].get("eta_hi"), by_l["l2"].get("eta_hi"), snap_c.get("eta_hi")), (int(T0 + 7200), None, int(T0 + 7200)))
+        # 3) users._clean_plan_lane 双序隐私隔离 + 零原地修改（非法/倒挂/stuck 剥离，他人车道过滤）
+        (Path(self.tmp.name) / "hosts.toml").write_text('[pools.shared]\nlabel="池"\nhosts=["h1"]\nmembers=["alice","bob"]\n\n[[hosts]]\nid="h1"\nlabel="H1"\nssh="h1"\nworker_home="/data/w"\n', encoding="utf-8")
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        st_u = {"t": T0, "host": "h1", "info": {"gpus": []}, "running": [], "waiting": [], "queues": [], "todo": [],
+                "plan": {"t": T0, "lanes": [
+                    {"project": "alice-p", "jobs": [{"name": "a1", "t0": T0, "t1": T0 + 1800}], "stuck": None, "eta_hi": T0 + 5400},
+                    {"project": "alice-p", "jobs": [{"name": "a2", "t0": T0, "t1": T0 + 1800}], "stuck": None, "eta_hi": "<script>bob</script>"},
+                    {"project": "bob-p", "jobs": [{"name": "b1", "t0": T0, "t1": T0 + 1800}], "stuck": None, "eta_hi": T0 + 9000}]}}
+        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-p" else None)), \
+             mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-p": {}}):
+            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, Path(self.tmp.name), T0)
+            entry["status"] = st_u
+            ov = {"generated": T0, "hosts": [entry], "projects": [{"id": "alice-p", "owner": "alice"}, {"id": "bob-p", "owner": "bob"}],
+                  "archived": [], "colors": {}, "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [], "lan": {"ok": True}}
+            orig = copy.deepcopy(ov)
+            va1, vu1 = U.view(boss, ov), U.view(alice, ov)
+            vu2, va2 = U.view(alice, ov), U.view(boss, ov)
+        self.assertEqual(ov, orig)
+        for vu in (vu1, vu2):
+            lns = vu["hosts"][0]["status"]["plan"]["lanes"]
+            self.assertEqual([(l.get("eta_hi")) for l in lns], [int(T0 + 5400), None])
+            self.assertNotIn("bob-p", json.dumps(vu, ensure_ascii=False))
+        self.assertEqual([len(v["hosts"][0]["status"]["plan"]["lanes"]) for v in (va1, va2)], [3, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

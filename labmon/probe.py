@@ -782,6 +782,9 @@ def worker_view(path, stale):
             upd = {"plan": {j["name"]: j for j in ln["jobs"]}, "stuck": ln.get("stuck")}
             if ln.get("eta_reasons"):
                 upd["eta_reasons"] = ln["eta_reasons"]
+            eh = ln.get("eta_hi")
+            if isinstance(eh, (int, float)) and not isinstance(eh, bool) and eh > 0 and eh < 1e13:
+                upd["eta_hi"] = int(round(eh))
             out[k].update(upd)
     by_q = {}
     for w in st.get("waiting", []):

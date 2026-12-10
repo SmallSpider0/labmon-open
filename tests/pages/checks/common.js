@@ -1153,5 +1153,22 @@ module.exports = function register(ctx) {
     ok(boolExt === "存在外部占卡，可用算力减少" && arrExt === "存在外部占卡，可用算力减少", `布尔/数组 n 不得穿透：${boolExt} / ${arrExt}`);
     ok(boolCut === "临期/借用主机退场，后半程算力减少", `布尔 n/at 不得穿透：${boolCut}`);
     ok(bigCut === "有 1 台临期/借用主机退场，后半程算力减少" && !bigCut.includes("NaN"), `越界 at 不得吐出 NaN：${bigCut}`);
+    // P2a 完成时间区间唯一格式化（etaHiValid / etaRangeText / etaDurRangeText）
+    once("etaHiValid");
+    once("etaRangeText");
+    once("etaDurRangeText");
+    const tBase = 1793800000;
+    const sameDay = run(P, `etaRangeText(${tBase}, ${tBase + 3600})`);
+    const crossDay = run(P, `etaRangeText(${tBase}, ${tBase + 30 * 3600})`);
+    const single = run(P, `etaRangeText(${tBase}, null)`);
+    const inverted = run(P, `etaRangeText(${tBase}, ${tBase - 600})`);
+    const badHi = run(P, `etaRangeText(${tBase}, "bad")`);
+    const bigHi = run(P, `etaRangeText(${tBase}, 1e15)`);
+    ok(sameDay.includes(" ~ ") && sameDay.split(" ~ ")[1].length === 5, `同日区间应省略月日：${sameDay}`);
+    ok(crossDay.includes(" ~ ") && crossDay.split(" ~ ")[1].length > 5, `跨日区间应保留月日：${crossDay}`);
+    ok(!single.includes(" ~ ") && inverted === single && badHi === single && bigHi === single, `无效/倒挂/越界 eta_hi 应退回单值：${inverted} / ${badHi} / ${bigHi}`);
+    const dRange = run(P, `etaDurRangeText(${tBase + 3600}, ${tBase + 10800}, ${tBase})`);
+    const dSingle = run(P, `etaDurRangeText(${tBase + 3600}, null, ${tBase})`);
+    ok(dRange.includes("剩余约 ") && dRange.includes(" ~ ") && !dSingle.includes(" ~ "), `时长区间格式化异常：${dRange} / ${dSingle}`);
   });
 };

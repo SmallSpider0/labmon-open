@@ -137,6 +137,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.cpu_block = {}                   # 请求 key → (任务, 开始一直因 CPU 被挡的时刻)：满 CPU_ALERT_S 才在等待项写 cpu_wait
         self.peer_box = []                    # 同一物理机（共享盘 clientaddr 相同）的别的主机在跑的任务 [(主机, 项目, 任务)]（peers 一起读）
         self.prows = [r for r in _C.load_jsonl(self.p.press) if (r.get("t") or 0) >= _C.time.time() - _C.PRESS_KEEP_S]   # 本机近 14 天的压力历史（io_base）
+        self._press_sig, self._ext_prof_cache = _P.file_sig(self.p.press), None
         self.ka_stop_by, self._ka_stop_t, self.ka_hits, self.fight = {}, 0.0, [], None   # 要卡的这段里逐卡停着的保活 {gpu_idx: 停时刻}、上次停时刻、近 FIGHT_S 秒被重开的时刻、最近一次被重开（load_prev 找回，#124/#889）
         self.ka_mine_by = {}                  # worker 自己用 ka.sh start 拉起、此刻还在的逐卡保活：{gpu_idx: {g 进程组, born 组长出生时钟, t 启动时刻}}（ka_mark；状态的 keepalive.mine，#102/#889）
         self.ka_fails = {}                    # 逐卡停保活没停成：{gpu_idx: {t0, n, why, said}}（#102/#889）

@@ -343,6 +343,8 @@ PRESS_EVERY = 300        # 多久往 press.jsonl 记一行这段时间的聚合�
 
 
 PRESS_KEEP_S = 14 * 86400   # press.jsonl 留多久，也是基线看的范围
+EXT_REG_MIN_N, EXT_DWELL_MIN_S, EXT_DWELL_MAX_S, EXT_DWELL_DEFAULT_S = 6, 1800, 21600, 3600
+EXT_BUSY_KEEP_FRAC, EXT_UNK_HI_MULT, ETA_HI_MIN_DIFF_S, ETA_HI_MIN_FRAC = 0.85, 2.0, 600, 0.1
 
 
 THR_HOT = 25.0           # 近 1 分钟被配额限流的周期占比（%）不低于它，算这台在限流（thr_step；状态的 throttle，#39）

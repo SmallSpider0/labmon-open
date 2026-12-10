@@ -43,7 +43,7 @@ from . import projects as PJ
 from .config import CLIENT_HEADER, COMMIT_RE, ConfigError, active_hosts, all_hosts, host_owner, host_users, is_entry, is_other_private_host, is_personal_host, member_owner, pause_by, pools, remove_pool_member, resolve_pool, sched, set_host_users, share_host, user_hosts
 from .records import EVENT_CATS, RAW_DETAIL_KINDS, cat_of, log_events, schedule_project
 from .state import file_sig, snapshot, state_root, write_atomic
-from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_reasons, is_hold, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DOMAIN, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, is_hold, list_path, other_load, path_key, same_list, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 from .worker.queue import qslug  # noqa: F401 — 与 worker 共用队列 slug 唯一实现
 
 CLIENT_RECENT_S = 30 * 86400
@@ -1894,7 +1894,7 @@ def _clean_after(after: list | None, own: set) -> list:
 
 
 def _clean_plan_lane(ln: dict, own: set) -> dict:
-    """本人项目推演车道清洗每条 job 的 after 字段与 eta_reasons，防止泄露同机他人任务名或非白名单字段。"""
+    """本人项目推演车道清洗每条 job 的 after 字段、eta_reasons 与 eta_hi，防止泄露同机他人任务名或非白名单字段。"""
     out = dict(ln)
     jobs = ln.get("jobs")
     if isinstance(jobs, list):
@@ -1905,6 +1905,14 @@ def _clean_plan_lane(ln: dict, own: set) -> dict:
             out["eta_reasons"] = ers
         else:
             out.pop("eta_reasons", None)
+    if "eta_hi" in out:
+        t1s = [j.get("t1") for j in (jobs if isinstance(jobs, list) else ())
+               if isinstance(j, dict) and isinstance(j.get("t1"), (int, float)) and not isinstance(j.get("t1"), bool) and math.isfinite(j["t1"])]
+        eh = None if out.get("stuck") else clean_eta_hi(out.get("eta_hi"), max(t1s) if t1s else None)
+        if eh is not None:
+            out["eta_hi"] = eh
+        else:
+            out.pop("eta_hi", None)
     return out
 
 

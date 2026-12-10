@@ -10,7 +10,7 @@ import sys
 from . import common as _C
 from . import osutil as _OS
 from . import queue as _Q
-from .pure import mem_unevictable, proc_tree
+from .pure import file_sig, mem_unevictable, proc_tree
 
 _PROC_RSS = {}   # 无 /proc 时 scan_procs 顺带缓存的 {pid: rss_bytes}，供 mem_of 回退读取（不二次起 ps）
 _RANK_OOM_RE = re.compile(
@@ -619,6 +619,57 @@ def nfs_slow(nfs):
     return bool(nfs and nfs.get("ms") is not None and (nfs.get("ops") or 0) >= _C.IO_MIN_OPS and nfs["ms"] > nfs["base"])
 
 
+_PRESS_UNSET = object()
+
+
+def _mfin(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def ext_profile(rows, now):
+    """press.jsonl 外部占用回归画像（#920）。"""
+    cut, stp = now - _C.PRESS_KEEP_S, _C.PRESS_EVERY
+    xs = sorted((r for r in rows or () if isinstance(r, dict) and isinstance(r.get("ext"), dict) and _mfin(r.get("t")) and r["t"] >= cut), key=lambda r: r["t"])
+    n = len(xs)
+    if n < _C.EXT_REG_MIN_N:
+        return None
+    vs, bc, rc, wc, eps, e0, e1 = {}, {}, [0.0, 0.0], 0, [], None, None
+    for r in xs:
+        t, ex, act = float(r["t"]), r["ext"], False
+        for ci, mb in (ex.get("v") if isinstance(ex.get("v"), dict) else {}).items():
+            if _mfin(mb) and mb > 0:
+                vs[str(ci)], act = vs.get(str(ci), 0.0) + float(mb), act or mb >= 1024.0
+        for ci in (ex.get("b") if isinstance(ex.get("b"), (list, tuple)) else ()):
+            if type(ci) is int:
+                bc[ci], act = bc.get(ci, 0) + 1, True
+        for i, k in ((0, "r"), (1, "c")):
+            if _mfin(ex.get(k)) and ex[k] > 0:
+                rc[i], act = rc[i] + float(ex[k]), act or ex[k] >= 2.0
+        if ex.get("w"):
+            wc, act = wc + 1, True
+        if act:
+            if e0 is not None and t - e1 > 3 * stp:
+                eps.append(e1 - e0 + stp)
+                e0 = None
+            e0, e1 = (t if e0 is None else e0), t
+        elif e0 is not None:
+            eps.append(e1 - e0 + stp)
+            e0 = None
+    if eps:
+        eps.sort()
+        m = len(eps) // 2
+        rd = eps[m] if len(eps) % 2 else 0.5 * (eps[m - 1] + eps[m])
+    else:
+        cd = (e1 - e0 + stp) if e0 is not None else 0.0
+        rd = _C.EXT_DWELL_MAX_S if (e0 is not None and cd >= n * stp * _C.EXT_BUSY_KEEP_FRAC) else max(_C.EXT_DWELL_DEFAULT_S, cd)
+    vv = {k: int(round(v / n)) for k, v in vs.items() if v / n >= 64.0}
+    bb = sorted(ci for ci, c in bc.items() if c / n >= _C.EXT_BUSY_KEEP_FRAC)
+    return {"dwell": int(round(max(_C.EXT_DWELL_MIN_S, min(_C.EXT_DWELL_MAX_S, rd)))),
+            **({"v": vv} if vv else {}), **({"b": bb} if bb else {}),
+            **{k: round(s / n, 2) for k, s in (("r", rc[0]), ("c", rc[1])) if s / n >= 0.2},
+            **({"w": 1} if wc / n >= _C.EXT_BUSY_KEEP_FRAC else {})}
+
+
 def alloc_master_port(used=()):
     """为多卡分布式任务预分配一个本地空闲 TCP 端口（避开已分配端口与常见默认 29500，#889）；失败返回 None。"""
     busy = {int(p) for p in (used or ()) if isinstance(p, (int, float)) or (isinstance(p, str) and p.isdigit())} | {29500}
@@ -933,10 +984,33 @@ def ram_shrink_gate_step(was, mem):
 
 class MeasureMixin:
 
+    def _ext_sample(self):
+        oth = getattr(self, "other", None) or {}
+        if not oth:
+            return {}
+        u2i = {g["uuid"]: g["i"] for g in (getattr(self, "info", None) or {}).get("gpus") or () if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
+        ka, bl, un = set(oth.get("ka") or ()), getattr(self, "back_last", None) or {}, oth.get("unacct") or {}
+        vv = {str(u2i[u]): int(round(mb)) for u, mb in (oth.get("vram") or {}).items() if u not in ka and u in u2i and _mfin(mb) and mb >= 64.0}
+        bs = sorted({u2i[u] for u in ({u for u, v in un.items() if isinstance(v, dict) and v.get("busy")} | {k for k in bl if k not in ("ram", "cpu")}) if u in u2i and u not in ka})
+        return {**({"v": vv} if vv else {}), **({"b": bs} if bs else {}),
+                **{d: round(float(oth[s]), 1) for s, d in (("ram", "r"), ("cpu", "c")) if _mfin(oth.get(s)) and oth[s] >= 0.2},
+                **({"w": 1} if callable(getattr(self, "guest", None)) and self.guest() and any(k in bl for k in ("ram", "cpu")) else {})}
+
+    def ext_reg_profile(self, now):
+        psig = file_sig(self.p.press)
+        if psig != getattr(self, "_press_sig", _PRESS_UNSET):
+            self._press_sig, self._ext_prof_cache = psig, None
+            if psig is not None:
+                self.prows = [r for r in _C.load_jsonl(self.p.press) if (r.get("t") or 0) >= now - _C.PRESS_KEEP_S]
+        c = getattr(self, "_ext_prof_cache", None)
+        if c is not None and c[0] == len(self.prows) and now - c[1] < _C.PRESS_EVERY:
+            return c[2]
+        p = ext_profile(self.prows, now)
+        self._ext_prof_cache = (len(self.prows), now, p)
+        return p
+
     def press(self, t):
-        """主机的 CPU 与 IO 压力（状态的 info.press）：近 PRESS_WIN 秒的计数差（press_rates）、PSI、共享盘延迟的基线（io_base）。
-        每 PRESS_EVERY 秒往 press.jsonl 记一行这段时间的聚合值（共享盘上本机的状态目录，容器重启不丢，留 14 天）。
-        worker 刚启动的第一轮没有上一份计数，速率为空。准入与推演不看它；共享盘慢（nfs 的 slow）时让路与读写拥塞嫌疑用它。"""
+        """主机 CPU/IO 压力与每 PRESS_EVERY 写 press.jsonl（含外部占用 ext 供推演统计回归，真放行不看它）。"""
         if self.pdev is None and t - self.pdev_t >= _C.PRESS_EVERY:
             self.pdev, self.pdev_t = local_dev(), t
         raw = press_raw(self.pdev, t)
@@ -946,11 +1020,13 @@ class MeasureMixin:
         if self.plast is None:
             self.plast = raw
         elif t - self.plast["t"] >= _C.PRESS_EVERY:
-            row = dict(press_rates(self.plast, raw), t=round(t))
+            row = dict(press_rates(self.plast, raw), t=round(t), ext=self._ext_sample())
             self.prows = [r for r in self.prows if r["t"] >= t - _C.PRESS_KEEP_S] + [row]
+            self._ext_prof_cache = None
             self.plast = raw
             try:              # 写不进只少一行历史（基线照用内存里的），不拖垮这一轮采样；下个 PRESS_EVERY 再试，连续失败只记一次日志
                 _C.append_jsonl(self.p.press, row, _C.PRESS_KEEP_S)
+                self._press_sig = file_sig(self.p.press)
                 self.pfail = False
             except OSError as e:
                 if not self.pfail:

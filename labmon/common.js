@@ -2426,3 +2426,25 @@ function etaReasonShort(r) {
   if (r.k === "static_cap") return (typeof r.sub === "string" && _ETA_CAP_SHORT[r.sub]) || "资源封顶";
   return "";
 }
+// 推演完成时间区间唯一格式化（#920，与 worker/pure.py clean_eta_hi 同口径；无有效 etaHi 时退回单值）
+function etaHiValid(etaTs, etaHi) {
+  const a = finiteNum(etaTs), b = finiteNum(etaHi);
+  if (a == null || b == null || !(a > 0) || !(b > a)) return null;
+  if (!Number.isFinite(new Date(a * 1000).getTime()) || !Number.isFinite(new Date(b * 1000).getTime())) return null;
+  return Math.round(b);
+}
+function etaRangeText(etaTs, etaHi) {
+  const a = finiteNum(etaTs);
+  if (a == null || !(a > 0) || !Number.isFinite(new Date(a * 1000).getTime())) return "—";
+  const b = etaHiValid(a, etaHi);
+  if (b == null) return ts(a);
+  return `${ts(a)} ~ ${tsMD(a) === tsMD(b) ? tsHM(b) : ts(b)}`;
+}
+function etaDurRangeText(etaTs, etaHi, now) {
+  const a = finiteNum(etaTs), t = finiteNum(now);
+  if (a == null || t == null) return "";
+  const b = etaHiValid(a, etaHi);
+  const base = a > t ? `剩余约 ${dur(a - t)}` : "即将完成";
+  if (b == null) return base;
+  return a > t ? `剩余约 ${dur(a - t)} ~ ${dur(b - t)}` : `即将完成 ~ ${dur(b - t)}`;
+}
