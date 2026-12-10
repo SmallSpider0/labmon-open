@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+import types
 import unittest
 from unittest import mock
 
 from labmon import util as U
 from tests import fixtures as FX
 from tests.golden import UPDATE_GOLDEN_ENV, assert_golden
-from tests.scenario import World
+from tests.scenario import World, _NoBashShutil
 from tests.sizes import MediumTest, SmallTest
 from tests.worker.helpers import gpu_info, running_entry
 
@@ -106,6 +107,26 @@ class ScenarioWorldTest(MediumTest):
         self.assertEqual((len(info["gpus"]), info["gpus"][1]["uuid"], info["gpus"][0]["used"]), (2, "GPU-h9-1", 10960.0))
         ent = running_entry("j1", "pa", ["GPU-h9-0"], t0=T0, est_min=15.0, vram=12.0, excl="gpu")
         self.assertEqual((ent["name"], ent["ngpu"], ent["excl"], ent["est"]["vram"]), ("j1", 1, "gpu", 12.0))
+
+    def test_offline_worker_blocks_bash_and_posix_fallback_zero_subprocess(self):
+        """离线 worker 模块屏蔽 bash .env 展开与 POSIX 外部命令回退，qenv 与 tick 在 MediumTest 守卫下全程零子进程。"""
+        proxy = _NoBashShutil(types.SimpleNamespace(which=lambda c: f"/usr/bin/{c}", extra="ok"))
+        self.assertIsNone(proxy.which("bash"))
+        self.assertEqual(proxy.which("python3"), "/usr/bin/python3")
+        self.assertEqual(proxy.extra, "ok")
+
+        w = World(self, fixed_t=T0)
+        h = w.host("srv-p").shared().gpus(1, total_mb=40960.0)
+        q = w.queue("pa", "qp", ["j1|echo ok   # gpus=0 est_min=5"], on=h)
+        env_p = q.jobs_path.with_suffix(".env")
+        env_p.write_text(env_p.read_text(encoding="utf-8") + "OMP_NUM_THREADS=4\n", encoding="utf-8")
+        self.assertIsNone(h.m.queue.shutil.which("bash"))
+        self.assertFalse(h.m.posix_fallback_ok())
+        self.assertFalse(h.m.common.posix_fallback_ok())
+        env = h.worker.qenv(q.q)
+        self.assertEqual(env.get("OMP_NUM_THREADS"), "4")
+        self.assertEqual(env.get("QUEUE_STATE"), str(q.state))
+        self.assertEqual(w.tick(h, queues=[q]), ["j1"])
 
 
 if __name__ == "__main__":

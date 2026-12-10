@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 from pathlib import Path
 from typing import Any, Sequence
@@ -37,6 +38,39 @@ def _pool_dir_name(pool: str) -> str:
 
 def _pool_id_of(pool: str) -> str:
     return pool[5:] if pool.startswith("pool:") else pool
+
+
+class _NoBashShutil:
+    """离线 worker 模块内屏蔽 queue.env_of 的 bash 子进程展开，使其直接走产品代码自带的 parse_dotenv 唯一实现。"""
+
+    def __init__(self, real: Any):
+        self._real = real
+
+    def which(self, cmd: str, *args: Any, **kwargs: Any) -> str | None:
+        if cmd == "bash":
+            return None
+        return self._real.which(cmd, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _load_offline_worker(home_dir: Path, data_dir: Path, clock: FX.Clock, *, standalone: bool) -> Any:
+    """加载离线隔离 worker 模块（唯一入口）：绑定冻结时钟、屏蔽 bash .env 子进程与 POSIX 外部命令回退。"""
+    home_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    loc = data_dir / ".tmp"
+    loc.mkdir(parents=True, exist_ok=True)
+    mod = FX.worker_module(
+        home_dir,
+        LABMON_LOCAL=str(loc),
+        LABMON_DATA_ROOT=str(data_dir),
+        LABMON_STANDALONE="1" if standalone else "0",
+    )
+    mod.time = clock
+    mod.queue.shutil = _NoBashShutil(shutil)
+    mod.posix_fallback_ok = lambda: False
+    return mod
 
 
 def _fake_launch_for(worker: Any, clock: FX.Clock, launched: list[str], *, live_pid: bool = True):
@@ -294,32 +328,13 @@ class HostHandle:
     @property
     def m(self) -> Any:
         if self._m is None:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            self.home_dir.mkdir(parents=True, exist_ok=True)
             if self.is_standalone:
-                loc = self.data_dir / ".tmp"
-                loc.mkdir(parents=True, exist_ok=True)
-                mod = FX.worker_module(
-                    self.home_dir,
-                    LABMON_LOCAL=str(loc),
-                    LABMON_DATA_ROOT=str(self.data_dir),
-                    LABMON_STANDALONE="1",
-                )
-                mod.time = self.world.clock
-                self._m = mod
+                self._m = _load_offline_worker(self.home_dir, self.data_dir, self.world.clock, standalone=True)
             else:
                 key = self.home_dir.resolve()
                 mod = self.world._shared_mods.get(key)
                 if mod is None:
-                    loc = self.data_dir / ".tmp"
-                    loc.mkdir(parents=True, exist_ok=True)
-                    mod = FX.worker_module(
-                        self.home_dir,
-                        LABMON_LOCAL=str(loc),
-                        LABMON_DATA_ROOT=str(self.data_dir),
-                        LABMON_STANDALONE="0",
-                    )
-                    mod.time = self.world.clock
+                    mod = _load_offline_worker(self.home_dir, self.data_dir, self.world.clock, standalone=False)
                     self.world._shared_mods[key] = mod
                 self._m = mod
         return self._m
@@ -458,15 +473,7 @@ class World:
         key = self.default_shared_home.resolve()
         mod = self._shared_mods.get(key)
         if mod is None:
-            self.default_shared_home.mkdir(parents=True, exist_ok=True)
-            self.default_shared_data.mkdir(parents=True, exist_ok=True)
-            mod = FX.worker_module(
-                self.default_shared_home,
-                LABMON_LOCAL=str(self.default_shared_data / ".tmp"),
-                LABMON_DATA_ROOT=str(self.default_shared_data),
-                LABMON_STANDALONE="0",
-            )
-            mod.time = self.clock
+            mod = _load_offline_worker(self.default_shared_home, self.default_shared_data, self.clock, standalone=False)
             self._shared_mods[key] = mod
         return mod
 
