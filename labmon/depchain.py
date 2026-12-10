@@ -10,7 +10,7 @@ from . import caps as CP
 from .config import ConfigError, active_hosts, is_admin_private_host, is_other_private_host, is_personal_host, pool_host_id, pools
 from . import projects as PJ
 from .worker.common import GUEST_STUCK_S
-from .worker.pure import DOMAIN, barrier_of, is_hold
+from .worker.pure import DOMAIN, barrier_of, clean_dep_pairs, is_hold
 
 
 def _pool_maps(hosts: list[dict], pool_map: dict[str, dict] | None = None) -> tuple[dict[str, dict], dict[str, str], set[str], dict[str, str]]:
@@ -140,9 +140,8 @@ def dep_chain_wakes(hosts: list[dict], t: float, *,
                 for n, ds in (ln.get("deps") or {}).items():
                     if (root, queue, n) in run_set:
                         continue
-                    for d in ds or ():
-                        if isinstance(d, (list, tuple)) and len(d) >= 2:
-                            direct_deps.setdefault((d[0], d[1]), set()).add((proj, n))
+                    for dp, dn in clean_dep_pairs(ds):
+                        direct_deps.setdefault((dp, dn), set()).add((proj, n))
                 if (ln.get("par") or 1) <= 1 and len(pend) > 1:
                     for prev_n, cur_n in zip(pend, pend[1:]):
                         serial_next.setdefault((proj, prev_n), set()).add((proj, cur_n))

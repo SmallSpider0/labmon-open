@@ -64,9 +64,7 @@ def gang_until(S, x, t):
     return None if None in ts else max(ts)
 
 
-def dep_keys(r):
-    """一行的依赖（hints 的 deps、deps_any，可带 项目/ 前缀）→ [(项目, 任务, 失败也算)]：不带前缀的是这一行自己的项目（r["project"]）。"""
-    return [_P.job_key(a, r["project"]) + (False,) for a in r.get("deps") or []] + [_P.job_key(a, r["project"]) + (True,) for a in r.get("deps_any") or []]
+dep_keys = _P.dep_keys
 
 
 def dep_end(keys, t0, ends, dead=()):
@@ -156,8 +154,9 @@ def _add_edges(edge_map, ln):
     """把车道 ln 的显式依赖边并进 edge_map {(项目, 任务): [(项目, 任务)…]}（dep_state 展开可达闭包用）。"""
     proj = ln.get("project")
     for n, ds in (ln.get("deps") or {}).items():
-        if ds:
-            edge_map.setdefault((proj, n), []).extend((d[0], d[1]) for d in ds if isinstance(d, (list, tuple)) and len(d) >= 2)
+        pairs = _P.clean_dep_pairs(ds)
+        if pairs:
+            edge_map.setdefault((proj, n), []).extend((dp, dn) for dp, dn in pairs)
 
 
 def _lane_file_key(ln, data_root):
@@ -283,7 +282,7 @@ def dead_dep_closure(
             ds = dmap.get(n)
             if not ds:
                 continue
-            any_set = {(d[0], d[1]) for d in (any_map.get(n) or ()) if isinstance(d, (list, tuple)) and len(d) >= 2}
+            any_set = {(dp, dn) for dp, dn in _P.clean_dep_pairs(any_map.get(n))}
             cur_edges = node_edges.setdefault(k, {})
             for d in ds:
                 if not isinstance(d, (list, tuple)) or len(d) < 2:
@@ -423,7 +422,7 @@ class DepsMixin:
             for n, h in [(j["name"], j) for j in run] + left:
                 if n not in cur:
                     ln["jobs"].append(n)
-                    d = dep_keys(dict(h, project=q["project"]))
+                    d = dep_keys(h, q["project"])
                     if d:
                         ln["deps"][n] = [[p, x] for p, x, _ in d]
                         hard_set = {(p, x) for p, x, a in d if not a}
@@ -589,16 +588,14 @@ class DepsMixin:
         board_ends = {}
         board_stale_map = {}
         if bd["valid"]:
+            # merge_dep_state 已跳过 self_host 与 peer_hosts，进入 board_used 的条目必为外部来源
             for k, bj in bd["jobs"].items():
                 if k not in board_used:
-                    continue
-                bh = bj.get("host") or ""
-                if bh and bh in skip_hosts:
                     continue
                 cur_st = idx.get(k)
                 if cur_st == "pending" and k not in where and bj.get("st") == "pending":
                     age = max(0.0, now - bj["st_t"]) if bj.get("st_t") is not None else (bd["age"] if bd["stale"] else 0.0)
-                    where[k] = (bh or "board", age, bj.get("held"))
+                    where[k] = (bj.get("host") or "board", age, bj.get("held"))
                     if not bd["stale"] and bj.get("eta") is not None:
                         board_ends[k] = bj["eta"]
                     if bd["stale"]:
@@ -671,12 +668,11 @@ class DepsMixin:
             for n in ln["jobs"]:
                 k = (proj, n)
                 in_lanes.add(k)
-                ds = dmap.get(n)
-                if ds:
+                pairs = _P.clean_dep_pairs(dmap.get(n))
+                if pairs:
                     eset = edge_map.setdefault(k, set())
-                    for d in ds:
-                        if isinstance(d, (list, tuple)) and len(d) >= 2:
-                            eset.add((d[0], d[1]))
+                    for dp, dn in pairs:
+                        eset.add((dp, dn))
             for n, (g, _) in (ln.get("gang") or {}).items():
                 grp.setdefault((proj, g), set()).add((proj, n))
         mate = {k: ks for ks in grp.values() for k in ks}
@@ -749,7 +745,7 @@ class DepsMixin:
 
     def dep_waiting(self, project, h):
         """只读判断清单行（hints h）此刻是否有未满足的依赖（查 dep_idx，不改 dep_miss）：调 par 提示挑窗口外能放的行用（forecast.par_rows）。"""
-        return bool(h) and any(not self.dep_met(k) for k in dep_keys(dict(h, project=project)))
+        return bool(h) and any(not self.dep_met(k) for k in dep_keys(h, project))
 
     def dep_met(self, k):
         """一条依赖（dep_keys 的 (项目, 任务, afterany)）此刻满没满足（查 dep_idx）：after= 等的跑成功了，afterany= 等的跑完了（成功或失败）。

@@ -209,7 +209,7 @@ def _sim_dead_deps(queues, ends, dead, dead_deps):
             k = (proj, nm)
             active.add(k)
             dep_idx[k] = "pending"
-            dk = _DP.dep_keys(dict(x, project=proj))
+            dk = _DP.dep_keys(x, proj)
             if dk:
                 dmap[nm] = [[p, n] for p, n, _ in dk]
                 hard_set = {(p, n) for p, n, a in dk if not a}
@@ -1236,7 +1236,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                    "base_rs": dict(L["row_since"]) if isinstance(L.get("row_since"), dict) else None,
                    "blocked": None, "gang": None, "never": None, "why": None,
                    "r_wait": False, "r_caps": {}, "r_cut": set(), "r_fair": 0, "r_est": sum(1 for x in run if x[4]),
-                   "dk": [_DP.dep_keys(dict(x, project=L["project"])) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
+                   "dk": [_DP.dep_keys(x, L["project"]) for x in L["jobs"]], "sk": [spec_key(x) for x in L["jobs"]]})
 
     active_sim = []
     active_sim_gpu = []     # 额外记录 vram=0 但占卡的非占位 GPU 行 (project, t0, t1)，供防饿死零在跑判定零遗漏（#876）
@@ -1853,7 +1853,7 @@ class ForecastMixin:
         cut = self.cutoff()
         S = sim_snapshot(base, cut, owner_extra=owner_extra)
         blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
-        up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(dict(x, project=q["project"]))} for q in shl.values() for x in q["jobs"]}
+        up = {(q["project"], x["name"]): {(p, n) for p, n, _ in _DP.dep_keys(x, q["project"])} for q in shl.values() for x in q["jobs"]}
         up.update({(e["project"], e["name"]): {(p, n) for p, n, _ in waits.get((e["key"], e["name"])) or ()} for e in book})
         wait = {k: ds & blog for k, ds in up.items()}
         grow = True
@@ -2269,7 +2269,7 @@ class ForecastMixin:
         own_past = [(y["project"], y["cards"], y["t0"], _rel_t1(y), y.get("c_spans") or [])
                     for y in sim_base["jobs"] if not y["hold"] and y["cards"] > 0]
         cuse = _S.usage_cuse(list(peer_runs) + own_past, now, pol["hl"], hist_cuse, contended=False)
-        waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(dict(x, project=q["project"])) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}     # 写了依赖的任务（积压只在推演机上排）
+        waits = {(_Q.run_key(q, x["name"]), x["name"]): _DP.dep_keys(x, q["project"]) for q in qs + [x for k, x in shl.items() if shq[k]["fc"]] for x in q["jobs"]}     # 写了依赖的任务（积压只在推演机上排）
         waits.update({(k, j["name"]): _DP.dep_keys(j) for k, j in self.running.items()})
         waits = {k: v for k, v in waits.items() if v}
         gangs = self.gsim

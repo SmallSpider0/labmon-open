@@ -56,7 +56,7 @@ from .state import _lock as _state_lock, append_row, load_json, parse_rows, read
 from .store import USAGE_KEEP_S
 from .service import log
 from .worker import DEP_STALE_S, RATIO_N, base_name, normalize_hist_resets
-from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, cycle_wake_key, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
+from .worker.pure import DEPS_BOARD_MAX, DEPS_BOARD_REFRESH_S, DOMAIN, SHARED_SUB, WAIT_STATE_MAP, clean_dep_pairs, cycle_wake_key, filter_todo_lanes, is_hold, list_path, merge_pool_shares, path_key, person_use, pool_backlog, shared_host_of, source_host, source_of, wait_state, waiting_gpu_n
 from .workerctl import run_out, ssh
 
 KEEP_S = 7 * 86400
@@ -808,11 +808,9 @@ def _deps_board_payload(
             if ln.get("project"):
                 reg_pids.add(str(ln["project"]))
             for ds in (ln.get("deps") or {}).values():
-                for d in ds or ():
-                    if isinstance(d, (list, tuple)) and len(d) >= 2 and d[0] and d[1]:
-                        dp, dn = str(d[0]), str(d[1])
-                        dep_pids.add(dp)
-                        dep_keys.add((dp, dn))
+                for dp, dn in clean_dep_pairs(ds):
+                    dep_pids.add(dp)
+                    dep_keys.add((dp, dn))
     reg_pids.update(str(p["id"]) for p in projects if any(str(ln.get("host") or "") == hid for ln in p.get("lanes") or []))
 
     target_pids = (reg_pids | dep_pids) or {str(p["id"]) for p in projects if p.get("id")}
@@ -823,14 +821,12 @@ def _deps_board_payload(
             lp = ln.get("project")
             if lp in target_pids:
                 for ds in (ln.get("deps") or {}).values():
-                    for d in ds or ():
-                        if isinstance(d, (list, tuple)) and len(d) >= 2 and d[0]:
-                            dp = str(d[0])
-                            if dp not in target_pids:
-                                added.add(dp)
+                    for dp, _ in clean_dep_pairs(ds):
+                        if dp not in target_pids:
+                            added.add(dp)
             elif lp and lp not in target_pids:
                 for ds in (ln.get("deps") or {}).values():
-                    if any(isinstance(d, (list, tuple)) and len(d) >= 2 and str(d[0]) in target_pids for d in (ds or ())):
+                    if any(dp in target_pids for dp, _ in clean_dep_pairs(ds)):
                         added.add(str(lp))
                         break
         if not added:
@@ -1083,7 +1079,7 @@ def _carry_dep_last(e: dict, prev: dict | None, t: float) -> None:
         if not isinstance(pskew, (int, float)) or isinstance(pskew, bool):
             pskew = _CLOCK.get(e["id"], 0.0)
         st_t = float(pst["t"]) - float(pskew)
-        todo = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+        todo = filter_todo_lanes(pst.get("todo"))
         if todo and t - st_t <= DEP_STALE_S:
             dl_entry: dict = {"st_t": st_t, "todo": todo}
             if pst.get("caps"):

@@ -690,11 +690,48 @@ def is_hold(name):
 
 def job_key(name, project):
     """任务名（可带 项目/ 前缀）→ (项目, 任务)；不带前缀的是 project。
-    清单 after= / afterany=（worker 的 dep_keys）与看板 labmon wait --job 共用。"""
+    清单 after= / afterany=（dep_keys）与看板 labmon wait --job 共用。"""
     if "/" in name:
         p, n = name.split("/", 1)
         return p, n
     return project, name
+
+
+def dep_keys(src, project=None):
+    """提取任务依赖键 [(项目, 任务, 是否 afterany)]（唯一实现，去重保序）：支持含 deps/deps_any 的 dict 或原始清单命令 str。"""
+    if isinstance(src, str):
+        h = job_hints(src)
+        deps, deps_any = h["deps"], h["deps_any"]
+        proj = project
+    elif isinstance(src, dict):
+        deps = src.get("deps") or ()
+        deps_any = src.get("deps_any") or ()
+        proj = src.get("project") if project is None else project
+    else:
+        return []
+    out, seen = [], set()
+    for items, any_ok in ((deps, False), (deps_any, True)):
+        for a in items:
+            p, n = job_key(a, proj)
+            k = (p, n, any_ok)
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+
+def clean_dep_pairs(ds):
+    """清洗单个任务的依赖对列表为 [[str(p), str(n)], ...]（唯一实现，忽略非法或空项）。"""
+    if not isinstance(ds, (list, tuple)):
+        return []
+    return [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+
+
+def filter_todo_lanes(todo):
+    """过滤 worker status / dep_last 中同时带非空 project 与 jobs 的有效 todo 车道（唯一实现）。"""
+    if not isinstance(todo, (list, tuple)):
+        return []
+    return [ln for ln in todo if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
 
 
 # 清单声明的并行数 `# labmon: par=N`（list_par，#147）与 worker 单条清单并行上限
@@ -1025,11 +1062,9 @@ def after_closure(parsed, project, roots, done=()):
         if nm not in seen:
             seen.add(nm)
             order.append(nm)
-        h = job_hints(cmd)
         ds = deps_of.setdefault(nm, set())
-        for a in h["deps"]:
-            dp, dn = job_key(a, proj)
-            if dp == proj:
+        for dp, dn, anyok in dep_keys(cmd, proj):
+            if not anyok and dp == proj:
                 ds.add(dn)
     closure = set(root_set)
     changed = True
@@ -1120,14 +1155,14 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
             deps_out = {}
             for dn, ds in raw_deps.items():
                 if isinstance(dn, str) and isinstance(ds, list):
-                    clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                    clean_ds = clean_dep_pairs(ds)
                     if clean_ds:
                         deps_out[dn] = clean_ds
             raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
             deps_any_out = {}
             for dn, ds in raw_any.items():
                 if isinstance(dn, str) and isinstance(ds, list):
-                    clean_ds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                    clean_ds = clean_dep_pairs(ds)
                     if clean_ds:
                         deps_any_out[dn] = clean_ds
             par = ln.get("par")
