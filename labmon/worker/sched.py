@@ -3232,18 +3232,18 @@ class SchedMixin:
                         st = json.loads(_C.read(f, "{}") or "{}")
                         if isinstance(st, dict):
                             fcache[f] = (sig, st)
-                    d, age = os.path.dirname(f), now - (st.get("t") or 0)
+                    d = os.path.dirname(f)
                     h = os.path.basename(d)
                     stopped = os.path.exists(os.path.join(d, "stopped"))
-                    if age <= _C.DEP_STALE_S and not stopped:
-                        self.peer_todo += [(h, age, st["t"], ln) for ln in st.get("todo") or []]
-                        self.peer_caps[h] = set(st.get("caps") or ())
-                    if age > _C.STATUS_STALE_S:
+                    view = _P.peer_dep_view(st, now, stopped=stopped, stale_s=_C.STATUS_STALE_S, dep_stale_s=_C.DEP_STALE_S)
+                    if view is not None:
+                        self.peer_todo += [(h, view["age"], view["st_t"], ln) for ln in view["todo"]]
+                        self.peer_caps[h] = view["caps"]
+                        if view["fresh"]:
+                            self.peer_st[h] = st
+                            self.peer_ends[h] = view["plan_ends"]
+                    if now - (st.get("t") or 0) > _C.STATUS_STALE_S:
                         continue
-                    if not stopped:
-                        self.peer_st[h] = st
-                        self.peer_ends[h] = {(ln.get("project"), j["name"]): j.get("t1")
-                                             for ln in (st.get("plan") or {}).get("lanes") or [] for j in ln.get("jobs") or []}
                     run = [tuple(x) for x in (st.get("share") or {}).get("run") or []]
                     self.peer += run
                     if run:

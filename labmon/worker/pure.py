@@ -16,6 +16,7 @@ import time
 # ---------- 共用常量 ----------
 GIB = 2 ** 30                  # 容量单位（字节 → GiB）
 STALE_S = 180                  # status.json 这么久没更新（按里面的 t）就算那台 worker 不在
+DEP_STALE_S = 86400            # 别的主机 worker 不在（状态没更新、也没 worker stop）这么久以内，它清单里没跑完的照样算还会跑：续租、重启时等它的不误报找不到
 DEPS_BOARD_STALE_S = 900       # 看板中转依赖状态 deps_board.json 超过 15 分钟未刷新即判陈旧（fail-closed 不放行跨主机依赖，#731）
 DEPS_BOARD_REFRESH_S = 300     # 看板对非空 deps_board.json 的保活刷新周期（5 分钟，随既有轮询顺带刷新、零额外连接，#731）
 DEPS_BOARD_MAX = 2000          # 单台主机 deps_board.json 最大任务条目数（优先保留全部 pending 与本机显式依赖，#731）
@@ -1188,7 +1189,7 @@ def encode_deps_board(jobs, lanes, t, *, skew_s=0, ref_keys=(), refresh_bucket=N
     return out
 
 
-def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400):
+def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=DEP_STALE_S):
     """解析 deps_board.json v:1 跨主机依赖快照（唯一实现，与 encode_deps_board 成对，#731）。"""
     empty = {"valid": False, "t": 0.0, "age": 0.0, "stale": False, "expired": False, "jobs": {}, "lanes": []}
     if not isinstance(raw, dict) or raw.get("v") not in (None, 1):
@@ -1219,6 +1220,68 @@ def parse_deps_board(raw, now, *, stale_s=DEPS_BOARD_STALE_S, max_stale_s=86400)
                 }
     lanes_out = [r for ln in raw["lanes"] for r in (clean_dep_lane(ln),) if r is not None] if (not expired and isinstance(raw.get("lanes"), list)) else []
     return {"valid": True, "t": bt, "age": age, "stale": stale, "expired": expired, "jobs": jobs_out, "lanes": lanes_out}
+
+
+def peer_dep_view(status, now, *, dep_last=None, stopped=False, skew_s=0.0, age=None, stale_s=STALE_S, dep_stale_s=DEP_STALE_S):
+    """提取单机跨主机依赖视图（todo 宽限与 plan 新鲜度唯一实现）。"""
+    now_v = None if stopped else _num(now)
+    if now_v is None:
+        return None
+    skew = _num(skew_s) or 0.0
+    st = status if isinstance(status, dict) else None
+    raw_t = _num(st.get("t")) if st else None
+    from_st = bool(raw_t and raw_t > 0.0)
+    src = st if from_st else (dep_last if isinstance(dep_last, dict) else None)
+    if src is None:
+        return None
+    if from_st and age is not None:
+        age_v = _num(age)
+        if age_v is None:
+            return None
+        age_v = max(0.0, age_v)
+        st_t = now_v - age_v
+    else:
+        st_t = (raw_t - skew) if from_st else _num(src.get("st_t"))
+        if st_t is None:
+            return None
+        age_v = max(0.0, now_v - st_t)
+    todo = filter_todo_lanes(src.get("todo"))
+    if age_v > float(dep_stale_s) or (not from_st and not todo):
+        return None
+    fresh = age_v <= float(stale_s)
+    plan_ends = {}
+    if from_st and fresh and isinstance(st.get("plan"), dict):
+        for ln in st["plan"].get("lanes") or ():
+            pp = _ne_str(ln.get("project")) if isinstance(ln, dict) else None
+            for pj in (ln.get("jobs") or ()) if pp else ():
+                nm = _ne_str(pj.get("name")) if isinstance(pj, dict) else None
+                if nm:
+                    t1_v = _num(pj.get("t1"))
+                    plan_ends[(pp, nm)] = (t1_v - skew) if t1_v is not None else None
+    return {
+        "age": age_v, "st_t": st_t, "fresh": fresh, "stale": not fresh, "todo": todo,
+        "caps": {x for x in (src.get("caps") or ()) if isinstance(x, str)},
+        "plan_ends": plan_ends, "from_status": from_st,
+    }
+
+
+def terminal_supersedes(t1, pend_t, slack=0.0, *, inclusive=False):
+    """判定终态时刻 t1 是否胜过 pending 观测时刻 pend_t（显式保留容差 slack 秒）。"""
+    t1_v, pt_v = _num(t1), _num(pend_t)
+    if t1_v is None or t1_v <= 0.0 or pt_v is None:
+        return False
+    lim = pt_v + float(slack)
+    return t1_v >= lim if inclusive else t1_v > lim
+
+
+def pick_newer_pending(cur, cand):
+    """多处 pending 取状态最新（本机 host is None 优先，同侧取 age 更小，同龄留 cur）。"""
+    if cur is None or cand is None:
+        return cand if cur is None else cur
+    if (cur[0] is None) != (cand[0] is None):
+        return cur if cur[0] is None else cand
+    ca, na = _num(cur[1]), _num(cand[1])
+    return cur if (na is None or (ca is not None and na >= ca)) else cand
 
 
 def merge_dep_state(
@@ -1299,8 +1362,8 @@ def merge_dep_state(
             continue
         cur = idx.get(k)
         if bst == "pending":
-            lt = lts.get(k)
-            if cur in ("done", "failed") and lt is not None and bt > 0.0 and lt > bt:
+            # 看板已按目标机时钟换算 board_t，容差 0s：本机终态严格晚于 board_t 时不被旧外部 pending 覆盖
+            if cur in ("done", "failed") and bt > 0.0 and terminal_supersedes(lts.get(k), bt, 0.0):
                 continue
             _set_from_board(k, "pending")
             continue

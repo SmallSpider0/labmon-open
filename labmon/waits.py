@@ -25,8 +25,8 @@ from .config import ConfigError, STALE_S, fmt_dur, fmt_time, stale_limit
 from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
-from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
-from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, filter_todo_lanes, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.common import DEPS_ANY_CAP
+from .worker.pure import DEAD_DEPS, DEP_STALE_S, PAR_WIN_DEADLOCK_MARK, clean_dep_lane, cycle_wake_key, job_key, list_path, on_shared_disk, path_key, peer_dep_view, pick_newer_pending, terminal_supersedes  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -498,28 +498,17 @@ def board_deps_snapshot(
         if hid in ret_ids or e.get("stopped"):
             continue
         st = e.get("status") if isinstance(e.get("status"), dict) else None
-        host_age: float | None = None
-        host_st_t: float | None = None
+        dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
         host_skew = skews.get(hid, 0.0)
-        todo_list: list[dict] = []
-        plan_ends: dict[tuple[str, str], float | None] = {}
-        host_caps: set[str] = set()
-        if st is not None and st.get("t"):
-            host_st_t = float(st["t"]) - host_skew
-            host_age = max(0.0, t - host_st_t)
-            todo_list = filter_todo_lanes(st.get("todo"))
-            host_caps = {str(x) for x in (st.get("caps") or []) if isinstance(x, str)}
-        else:
-            dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
-            if dl and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
-                host_st_t = float(dl["st_t"])
-                host_age = max(0.0, t - host_st_t)
-                todo_list = filter_todo_lanes(dl.get("todo"))
-                host_caps = {str(x) for x in (dl.get("caps") or []) if isinstance(x, str)}
-            elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
-                pe = prev_hosts_map[hid]
+        view = peer_dep_view(st, t, dep_last=dl, skew_s=host_skew, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
+        has_cur_src = (
+            (st is not None and isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) and st["t"] > 0)
+            or (dl is not None and bool(dl.get("todo")) and isinstance(dl.get("st_t"), (int, float)) and not isinstance(dl.get("st_t"), bool))
+        )
+        if view is None and not has_cur_src:
+            pe = prev_hosts_map.get(hid)
+            if pe and not pe.get("stopped"):
                 pst = pe.get("status") if isinstance(pe.get("status"), dict) else None
-                pdl = pe.get("dep_last") if isinstance(pe.get("dep_last"), dict) else None
                 if pst is not None and pst.get("t"):
                     if pe.get("age") is not None:
                         base_age = float(pe["age"])
@@ -527,39 +516,23 @@ def board_deps_snapshot(
                         base_clk = float(pe.get("clock") or prev_gen or t)
                         base_age = max(0.0, base_clk - float(pst["t"]))
                     delta = max(0.0, t - prev_gen) if prev_gen > 0 else 0.0
-                    host_age = max(0.0, base_age + delta)
-                    host_st_t = t - host_age
-                    st = pst
-                    todo_list = filter_todo_lanes(pst.get("todo"))
-                    host_caps = {str(x) for x in (pst.get("caps") or []) if isinstance(x, str)}
-                elif pdl and pdl.get("todo") and isinstance(pdl.get("st_t"), (int, float)):
-                    host_st_t = float(pdl["st_t"])
-                    host_age = max(0.0, t - host_st_t)
-                    todo_list = filter_todo_lanes(pdl.get("todo"))
-                    host_caps = {str(x) for x in (pdl.get("caps") or []) if isinstance(x, str)}
-        if host_age is None or host_age > DEP_STALE_S or (st is None and not todo_list):
+                    view = peer_dep_view(pst, t, skew_s=host_skew, age=base_age + delta, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
+                else:
+                    view = peer_dep_view(None, t, dep_last=pe.get("dep_last"), skew_s=host_skew, stale_s=STALE_S, dep_stale_s=DEP_STALE_S)
+        if view is None:
             continue
-        if st is not None and host_age <= STALE_S:
-            for pln in (st.get("plan") or {}).get("lanes") or []:
-                if not isinstance(pln, dict):
-                    continue
-                pp = pln.get("project")
-                for pj in pln.get("jobs") or []:
-                    if isinstance(pj, dict) and pp and pj.get("name"):
-                        t1_v = pj.get("t1")
-                        plan_ends[(str(pp), str(pj["name"]))] = (float(t1_v) - host_skew) if isinstance(t1_v, (int, float)) else None
         live_worker[hid] = {
-            "age": host_age,
-            "st_t": host_st_t,
-            "stale": host_age > STALE_S,
-            "plan_ends": plan_ends,
-            "todo": todo_list,
+            "age": view["age"],
+            "st_t": view["st_t"],
+            "stale": view["stale"],
+            "plan_ends": view["plan_ends"],
+            "todo": view["todo"],
             "home": _home_of(hid),
-            "deps_typed": DEPS_ANY_CAP in host_caps,
+            "deps_typed": DEPS_ANY_CAP in view["caps"],
         }
-        if host_age <= STALE_S and host_st_t is not None:
-            tkeys = {(str(ln["project"]), str(n)) for ln in todo_list for n in ln.get("jobs") or [] if n}
-            fresh_worker_todos[hid] = (host_st_t, tkeys)
+        if view["fresh"]:
+            tkeys = {(str(ln["project"]), str(n)) for ln in view["todo"] for n in ln.get("jobs") or [] if n}
+            fresh_worker_todos[hid] = (view["st_t"], tkeys)
 
     # 3. 查询 SQLite usage（单次按项目索引查询，并将结束时刻 t 统一归一化到看板时钟），按 _job_state_core 汇总项目快照 + usage 基线
     usage_by_proj: dict[str, dict[str, list[tuple[str, dict]]]] = {}
@@ -610,7 +583,8 @@ def board_deps_snapshot(
                 # 若该主机已有比项目快照更新的新鲜 status 且 todo 已无此任务，且 SQLite usage 已落终态，采用最新终态防滞留
                 fw = fresh_worker_todos.get(hid)
                 if fw is not None and psnap_gen > 0 and fw[0] > psnap_gen and (pid, nm) not in fw[1]:
-                    done_rows = [(rh, r) for rh, r in rlist if r.get("st") in ("done", "failed") and (r.get("t") or 0) >= psnap_gen - 60]
+                    # 项目快照 generated 为整轮采集结束时刻，容差 -60s（含边界 >=）：允许稍早落盘的终态覆盖陈旧快照 pending 防滞留
+                    done_rows = [(rh, r) for rh, r in rlist if r.get("st") in ("done", "failed") and terminal_supersedes(r.get("t"), psnap_gen, -60.0, inclusive=True)]
                     if done_rows:
                         rh, rr = max(done_rows, key=lambda x: x[1].get("t") or 0)
                         jobs_out[(pid, nm)] = {
@@ -659,7 +633,8 @@ def board_deps_snapshot(
             k = (pid, jid)
             cur = jobs_out.get(k)
             if is_online and jst in ("running", "queued"):
-                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and cur["t1"] > last_seen + 5:
+                # 临时实例心跳 last_seen 与看板终态之间留 5s 容差，吸收心跳上报与终态落盘秒级抖动
+                if cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), last_seen, 5.0):
                     continue
                 eta_v = None
                 if jst == "running":
@@ -690,6 +665,7 @@ def board_deps_snapshot(
     # 循环后按新鲜度裁决唯一拓扑（同 worker.deps._dedup_dep_lanes）；容器本地盘私有清单与独立主机的各台各列，互不合并（#870）
     lanes_out: list = []
     lane_groups: dict[tuple, list[tuple[list[str], dict | None]]] = {}
+    worker_pending: dict[tuple[str, str], tuple[str, float]] = {}
     # 按新鲜度排序：更新鲜的主机优先占据同任务 pending 归属及同盘共享清单唯一拓扑（#870）
     for hid, lw in sorted(live_worker.items(), key=lambda item: (item[1]["age"], 0 if item[1].get("deps_typed") else 1, item[0])):
         st_t = lw["st_t"]
@@ -722,8 +698,8 @@ def board_deps_snapshot(
             for nm in jnames:
                 k = (pid, nm)
                 cur = jobs_out.get(k)
-                # 若 SQLite/快照已有严格晚于该主机状态时刻的终态完成记录，则不被稍旧的 todo 覆盖（同 Worker.dep_state）
-                if cur and cur["st"] in ("done", "failed") and cur.get("t1") and st_t is not None and cur["t1"] > st_t + 5:
+                # 跨主机 clock_skew 归一化后的 st_t 与终态 t1 之间留 5s 容差，避免微小偏差误覆盖未完成 todo（同 Worker.dep_state）
+                if cur and cur["st"] in ("done", "failed") and terminal_supersedes(cur.get("t1"), st_t, 5.0):
                     continue
                 eta_v = None
                 pj = prog.get(k)
@@ -731,11 +707,13 @@ def board_deps_snapshot(
                     eta_v = float(pj["eta_ts"])
                 elif k in plan_ends and plan_ends[k] is not None:
                     eta_v = float(plan_ends[k])
-                # 若同任务已在另一台更新鲜的 worker 上 pending，保留更新鲜者的归属，只补全缺失的 eta/held
-                if cur and cur["st"] == "pending" and cur.get("host") in live_worker and cur.get("host") != hid:
-                    if cur.get("eta") is None and eta_v is not None:
+                # 若同任务已在另一台更新鲜的 worker 上 pending，保留更新鲜者的归属，只补全缺失的 eta
+                cand_p = (hid, lw["age"])
+                if pick_newer_pending(worker_pending.get(k), cand_p) is not cand_p:
+                    if cur and cur["st"] == "pending" and cur.get("eta") is None and eta_v is not None:
                         cur["eta"] = eta_v
                     continue
+                worker_pending[k] = cand_p
                 jobs_out[k] = {
                     "st": "pending",
                     "host": hid,
