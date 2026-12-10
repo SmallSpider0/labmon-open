@@ -3027,7 +3027,7 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         self.assertEqual((len(o_h), st_h), (1, {}))
 
     def test_p2b_pre6_dead_dep_stuck_syn_name_restore_and_zero_dur_fold_guard(self):
-        # 独立预审 @rev-pre-6 3 项回归：1) par>1 死依赖本机私有车道不丢 stuck 且还原真实任务名（零 _p0_1 泄露、含 after 还原）；2) 零时长 10^8 折叠块 O(1) 不卡死且不偏移下游
+        # 回归：1) par>1 死依赖本机私有车道不丢 stuck 且还原真实任务名（零 _p0_1 泄露、含 after 还原）；2) 零时长 10^8 折叠块 O(1) 不卡死且不偏移下游
         now = T
         pne = [{"key": "qd", "project": "pa", "par": 2, "since": now,
                 "jobs": [row("d_dead", 20.0, vram=10.0, deps=["pa/failed_up"]), row("p_good", 20.0, vram=10.0)]},
@@ -3172,3 +3172,48 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         g1_e, gn_e = next(e for e in o_ps if e["name"] == "g1"), next(e for e in o_ps if e["name"] == "g_next")
         self.assertEqual((g1_e["t1"], gn_e["t1"]), (bl_l[("h0", 0)][0], bl_l[("h0", 1)][0]))
         self.assertGreater(g1_e["t1"], o_sim2[lmap[0]]["t1"])
+
+    def test_p2b_review_4870091896_priv_card_cap_until_vrel_and_room_key(self):
+        # Round 3 P2 (4870091896)：无 ufull 仅 card_cap={'G0': 1} 时，私有 par=2 在统一堆与写回延至 30m 且下游共享依赖 50m；
+        # 支持 card_cap_until (+10m) 到点解除、vrel (+2m) 离卡提前解除及 room_key 感知 cc/cu
+        now = T
+        run0 = {"key": "qp|r0", "lane": "qp", "name": "r0", "project": "pa", "t0": now, "t1": now + 1800, "gpus": ["G0"],
+                "vram": {"G0": 10 * 1024.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "use": {}, "cards": 0.25}
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 38 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 14.0,
+              "jobs": [run0], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2, "par_lvl": 0, "jobs": [row("p2", 20.0, vram=10.0)]}
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/p2"])]}]
+        pv = self.m.forecast._pack_priv([qp], run_by_lane={"qp": [0]}, ref_names={("pa", "p2")})
+        # 1) 仅 card_cap={"G0": 1}（无 ufull）：simulate 与 unified backlog_sched + _apply_priv_out 均将 p2 排至 +30m、下游 s_dep 排至 +50m
+        o_sim, _ = self.m.simulate(now, S0, [qp], set(), card_cap={"G0": 1})
+        sr_cc = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv, card_cap={"G0": 1})
+        po1 = {}
+        o_bl1, _ = self.m.backlog_sched(now, sh, {"h0": sr_cc}, priv_out=po1, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qp], po1, {0: "G0"})
+        self.assertEqual((round((o_sim[0]["t0"] - now) / 60, 1), round((o_wb[0]["t0"] - now) / 60, 1), round((o_bl1[0]["t0"] - now) / 60, 1)), (30.0, 30.0, 50.0))
+        # 2) card_cap_until=+10m 到点提前解除（p2 10m、s_dep 30m）
+        sr_cu = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv, card_cap={"G0": 1}, card_cap_until={"G0": now + 600})
+        po2 = {}
+        o_bl2, _ = self.m.backlog_sched(now, sh, {"h0": sr_cu}, priv_out=po2, priv_host="h0")
+        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o_bl2[0]["t0"] - now) / 60, 1)), (10.0, 30.0))
+        # 3) 中途 vrel (+2m) 离卡提前解除 card_cap（p2 2m、s_dep 22m），且 room_key 感知 cc 与 cu 变化
+        run_vr = dict(run0, reclaim=[[now + 120, "vram", 0.0]])
+        sr_vr = self.m.shared_room(self.m.sim_snapshot(dict(S0, jobs=[run_vr]), None), [run_vr], now, nrun=1, priv=pv, card_cap={"G0": 1})
+        po3 = {}
+        o_bl3, _ = self.m.backlog_sched(now, sh, {"h0": sr_vr}, priv_out=po3, priv_host="h0")
+        self.assertEqual((round((po3[(0, 0)]["t0"] - now) / 60, 1), round((o_bl3[0]["t0"] - now) / 60, 1)), (2.0, 22.0))
+        sr_plain = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv)
+        self.assertNotEqual(self.m.room_key(sr_plain), self.m.room_key(sr_cc))
+        self.assertNotEqual(self.m.room_key(sr_cc), self.m.room_key(sr_cu))
+        # 4) 回归：par=1 单车道自锁 qa 遇 cap_new 任务被拦时，绝不因 V.memo(ug_k=None) 串台误拦同规格无关 par=1 车道 qb
+        r10 = dict(run0, key="qa|r0", lane="qa", t1=now + 600)
+        q_a = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1, "jobs": [row("a1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        q_b = {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "since": now + 1, "par": 1, "jobs": [row("b1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        q_c = {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "since": now - 10, "par": 1, "cap_new": True, "jobs": [row("c1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        pv4 = self.m.forecast._pack_priv([q_c, q_a, q_b], run_by_lane={"qa": [0]})
+        sr4 = self.m.shared_room(self.m.sim_snapshot(dict(S0, jobs=[r10]), None), [r10], now, nrun=1, priv=pv4, card_cap={"G0": 1})
+        po4 = {}
+        self.m.backlog_sched(now, [{"key": "q_d", "project": "pd", "par": 1, "since": now + 999, "run": [], "hosts": ["h0"], "jobs": [row("d1", 10.0, vram=10.0)]}],
+                             {"h0": sr4}, ends={("pa", "r0"): now + 600}, priv_out=po4, priv_host="h0")
+        self.assertEqual((round((po4[(0, 0)]["t0"] - now) / 60, 1), round((po4[(2, 0)]["t0"] - now) / 60, 1), round((po4[(1, 0)]["t0"] - now) / 60, 1)), (10.0, 10.0, 30.0))

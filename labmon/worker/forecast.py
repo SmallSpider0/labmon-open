@@ -282,6 +282,50 @@ def uwin_stale_card_cap(uwin_samples, init_jobs, now, recent_end=None):
     return len(after) < 3 or (sum(after) / len(after)) < _C.UTIL_FULL_CLEAR
 
 
+def _init_card_cap(jobs, card_cap, card_cap_until, now, limit=None):
+    """初始化 card_cap 初始在跑标记与单车道归属（simulate 与 _RoomHost 唯一实现，#877/#920）。"""
+    lanes, until = {}, dict(card_cap_until or {})
+    if not card_cap:
+        return lanes, until
+    seen = set()
+    for ci, y in enumerate(jobs if limit is None else jobs[:limit]):
+        if y.get("hold") or y.get("vrel"):
+            continue
+        yl, hit = y.get("lane") or y["key"], False
+        for u in y.get("gpus") or ():
+            if u in card_cap:
+                hit = True
+                seen.add(u)
+                lanes.setdefault(u, set()).add(yl)
+        if hit:
+            y["_cc_init"] = ci
+    for u in card_cap:
+        if u not in seen and u not in until:
+            until[u] = now + _C.GPAR_TRANSIENT_S
+    return lanes, until
+
+
+def _eff_card_cap(jobs, card_cap, cap_until, cap_init_lanes, cur_t):
+    """计算时刻 cur_t 生效的 card_cap 与单车道归属（simulate 与 _RoomHost 唯一实现，#877/#920）。"""
+    if not card_cap:
+        return None, None
+    live_u = {u for y in jobs if "_cc_init" in y and not y.get("vrel") for u in (y.get("gpus") or ()) if u in card_cap}
+    eff, clanes = {}, {}
+    for u, v in card_cap.items():
+        cu = cap_until.get(u)
+        if cu is not None:
+            if cur_t < cu:
+                eff[u], clanes[u] = v, None
+            continue
+        if u in live_u:
+            eff[u], clanes[u] = v, None
+        else:
+            il = cap_init_lanes.get(u)
+            if il and len(il) == 1:
+                eff[u], clanes[u] = v, il
+    return (eff or None), (clanes or None)
+
+
 def card_cap_allowed(r, S, card_cap, *, cap_lanes=None):
     """推演里按卡级满载并发容量（card_cap：{gpu_uuid: 满载基线任务数}）校验并行清单要卡加行与跨机新建独立车道请求 r（#308/#569/#877）。
     cap_lanes（可选，{gpu_uuid: 受限车道集合或 None}）：某张满载卡上初始吃满任务全部清空后，
@@ -394,25 +438,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     S["sim_util_gate"] = True
     if not isinstance(S.get("ufull_init"), dict):
         _init_ufull(S, S["jobs"], S.get("ufull") or S.get("ufull_init"))
-    cap_init_lanes = {}
-    cap_until = dict(card_cap_until or {})
-    if card_cap:
-        cap_init_seen = set()
-        for ci, y in enumerate(S["jobs"]):
-            if y["hold"] or y.get("vrel"):
-                continue
-            yl = y.get("lane") or y["key"]
-            hit = False
-            for u in y["gpus"]:
-                if u in card_cap:
-                    hit = True
-                    cap_init_seen.add(u)
-                    cap_init_lanes.setdefault(u, set()).add(yl)
-            if hit:
-                y["_cc_init"] = ci
-        for u in card_cap:
-            if u not in cap_init_seen and u not in cap_until:
-                cap_until[u] = now + _C.GPAR_TRANSIENT_S
+    cap_init_lanes, cap_until = _init_card_cap(S["jobs"], card_cap, card_cap_until, now)
     sim_live_ram = (dict(live_ram) if live_ram is not None
                     else _S.live_ram_peaks(S["jobs"], now=now,
                                            mem={"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None,
@@ -578,31 +604,7 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     rest_box = [()]
 
     def eff_card_cap(S_probe, cur_t):
-        if not card_cap:
-            return None, None
-        live_u = set()
-        for y in S_probe["jobs"]:
-            if "_cc_init" in y and not y.get("vrel"):
-                for u in y["gpus"]:
-                    if u in card_cap:
-                        live_u.add(u)
-        eff, clanes = {}, {}
-        for u, v in card_cap.items():
-            cu = cap_until.get(u)
-            if cu is not None:
-                if cur_t < cu:
-                    eff[u] = v
-                    clanes[u] = None
-                continue
-            if u in live_u:
-                eff[u] = v
-                clanes[u] = None
-            else:
-                il = cap_init_lanes.get(u)
-                if il and len(il) == 1:
-                    eff[u] = v
-                    clanes[u] = il
-        return (eff or None), (clanes or None)
+        return _eff_card_cap(S_probe["jobs"], card_cap, cap_until, cap_init_lanes, cur_t)
 
     def check_dyn(cand, S_probe):
         rp = S_probe.get("_ext_reg")
@@ -1365,7 +1367,7 @@ def _apply_priv_out(out, stuck, pne, po, i_to_u):
     return kept
 
 
-def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None, ext_reg=None, priv=None, keep_lanes=None):
+def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None, ext_reg=None, priv=None, keep_lanes=None, card_cap=None, card_cap_until=None):
     """本机供积压推演的容量快照（#671/#920）。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
     owner, unacct, busy, ufull = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ()), set(S.get("ufull") or ())
@@ -1429,11 +1431,15 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
                  if nrun is not None else [])
     er_pub = _norm_ext_reg(ext_reg)
     ext_n = max(int(S.get("ext_n") or 0), 1 if (er_pub and er_pub[4]) else 0)
+    cc_map = {str(idx[u]): int(v) for u, v in (card_cap or {}).items() if u in idx and _iint(v) and v > 0}
+    cu_map = {str(idx[u]): float(v) for u, v in (card_cap_until or {}).items() if u in idx and _fin(v)}
     return {"cards": [[c["i"], _S._card_cap(c), c["free"], flag(c)] for c in S["cards"]], "ng": _S.snap_ngpus(S),
             **({"hw_vram": hw_vram} if hw_vram else {}),
             **({"model": model} if model else {}),
             **({"ext_n": ext_n} if ext_n else {}),
             **({"ext_reg": er_pub} if er_pub else {}),
+            **({"cc": cc_map} if cc_map else {}),
+            **({"cu": cu_map} if cu_map else {}),
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
             **({"mem_anon": S["mem_anon"]} if S.get("mem_anon") is not None else {}),
             **({"ram_shrink_off": S["ram_shrink_off"]} if S.get("ram_shrink_off") else {}),
@@ -1460,8 +1466,10 @@ def room_key(v):
     rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
-    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ext_reg", "priv")}
+    base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ext_reg", "priv", "cu")}
     extra = {}
+    if isinstance(v.get("cu"), dict):
+        extra["cu"] = {k: m(val) for k, val in v["cu"].items() if _fin(val)}
     if isinstance(v.get("priv"), list):
         extra["priv"] = [
             [pl.get("p"), pl.get("par") or 1, m(pl.get("s")), pl.get("al"), pl.get("ri"),
@@ -1584,7 +1592,15 @@ class _RoomHost:
             for p, w in y.get("wait") or ():
                 self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
         _init_ufull(self.S, self.own, uf_cards, limit=self.nrun)
+        self.card_cap = {"c%s" % k: int(val) for k, val in v["cc"].items() if str(k).isdigit() and _iint(val) and val > 0} if isinstance(v.get("cc"), dict) else None
+        self._cu_raw = {"c%s" % k: float(val) for k, val in v["cu"].items() if str(k).isdigit() and _fin(val)} if isinstance(v.get("cu"), dict) else {}
+        self.cap_init_lanes, self.cap_until, self.cap_self_lanes, self._cc_ready = {}, dict(self._cu_raw), set(), False
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
+
+    def init_cc(self, now):
+        self.cap_init_lanes, self.cap_until = _init_card_cap(self.own, self.card_cap, self._cu_raw, now, limit=self.nrun)
+        self.cap_self_lanes = {next(iter(ls)) for ls in self.cap_init_lanes.values() if len(ls) == 1}
+        self._cc_ready = True
 
     def _base_snap(self, t):
         if self.ext_reg and t >= self.ext_t:
@@ -1614,6 +1630,7 @@ class _RoomHost:
         ts += [ev[0] for y in self.own for ev in (y.get("reclaim") or ())]
         if self.ext_t is not None:
             ts.append(self.ext_t)
+        ts += [u for u in self.cap_until.values() if _fin(u)]
         return ts
 
     def skip(self, x):
@@ -1648,25 +1665,38 @@ class _RoomHost:
         xh = x if _spec_done else self.spec_for(x, cache=cache)
         e = end if end is not None else None if xh["dur"] is None else t + xh["dur"] * 60
         self.firm = True
+        if self.card_cap and not self._cc_ready:
+            self.init_cc(t)
         while True:
             S = self.at(t, e, xh)
-            ug = _util_gate_mode(xh, S["jobs"])
-            cs, why, res = _S.place(dict(xh, _util_gate=ug) if ug else xh, S, t)
+            xh_c = xh
+            if self.card_cap:
+                ec, cl = _eff_card_cap(S["jobs"], self.card_cap, self.cap_until, self.cap_init_lanes, t)
+                eff_al, ok = card_cap_allowed(xh_c, S, ec, cap_lanes=cl)
+                if not ok:
+                    self.why = ("各卡已吃满，暂不新建并发车道" if xh_c.get("cap_new") or (xh_c.get("par") or 1) <= 1
+                                else "并行清单的门槛此刻不给加要卡的行（卡吃满）")
+                    self.code, self.res = "card_cap", False
+                    return None
+                if eff_al != xh_c.get("allowed"):
+                    xh_c = dict(xh_c, allowed=eff_al)
+            ug = _util_gate_mode(xh_c, S["jobs"])
+            cs, why, res = _S.place(dict(xh_c, _util_gate=ug) if ug else xh_c, S, t)
             if cs is None:
                 self.why, self.code, self.res = why, S.get("code"), bool(res)
                 return None
             self.firm, self.res = False, False
             if end is not None:
                 return S, cs, end
-            d, c_new = _dur_cut_on(xh, S, cs, model=self.model, cache=cache)
+            d, c_new = _dur_cut_on(xh_c, S, cs, model=self.model, cache=cache)
             t1 = None if d is None else t + d * 60
             cut_u = S.get("cut")
             if cut_u:
                 bad_self = (c_new is None and not cut_u[1]) or (c_new is not None and not _S.fits_before(t, c_new, cut_u[0], 1))
-                if bad_self or _ps_would_exceed(xh, cs, S["jobs"], t, cut_u[0], model=self.model, cache=cache):
-                    rem_al = _exclude_cards(xh, S, cs) if cs else []
-                    if cs and len(rem_al) >= xh["ngpu"]:
-                        xh = dict(xh, allowed=rem_al)
+                if bad_self or _ps_would_exceed(xh_c, cs, S["jobs"], t, cut_u[0], model=self.model, cache=cache):
+                    rem_al = _exclude_cards(xh_c, S, cs) if cs else []
+                    if cs and len(rem_al) >= xh_c["ngpu"]:
+                        xh = dict(xh_c, allowed=rem_al)
                         e = None if xh["dur"] is None else t + xh["dur"] * 60
                         continue
                     self.why, self.code, self.res = _S.why_of(S, "cut"), "cut", False
@@ -1687,6 +1717,7 @@ class _RoomHost:
             evs_set.update(ev[0] for y in live for ev in (y.get("reclaim") or ()) if t < ev[0] <= end_lim)
             if self.ext_t is not None and t < self.ext_t <= end_lim:
                 evs_set.add(self.ext_t)
+            evs_set.update(u for u in self.cap_until.values() if _fin(u) and t < u <= end_lim)
             evs = sorted(evs_set)
             cut_u = self.S.get("cut")
             for ev_t in evs:
@@ -2121,6 +2152,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 ep = ends_by_name.get(nm)
                 if ep:
                     y["project"] = ep
+        if V.card_cap:
+            V.init_cc(now)
+            ev += [u for u in V.cap_until.values() if _fin(u) and now < u < now + horizon]
         _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)
         _ps_init_live(V.own, now, model=V.model, cache=ps_cache, active=V.active_at(now))
 
@@ -2190,7 +2224,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if w_al != xh.get("allowed"):
                     xh, al_h = dict(xh, allowed=w_al), tuple(w_al)
             b = barriers.get(h) if chk_bar else None
-            mk = (k, V.skip(x), ug_k, al_h) if xh is x else (k, V.skip(x), ug_k, al_h, xh.get("dur"), xh.get("cut"))
+            ug_h = ug_k or (x.get("lane") if x.get("lane") in V.cap_self_lanes else None)
+            mk = (k, V.skip(x), ug_h, al_h) if xh is x else (k, V.skip(x), ug_h, al_h, xh.get("dur"), xh.get("cut"))
             m = V.memo.get(mk)
             memo_hit = bool(m and m[0] == V.ver and t < m[1])
             if b is not None and not _S.fits_before(t, xh["dur"], b[0]):
@@ -2272,7 +2307,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         for h in res_hosts:
             V = H[h]
             xh = V.spec_for(x, cache=ps_cache) if (V.model and has_md) else x
-            rk = (h, sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id, ug_k, al_k)
+            ug_h = ug_k or (x.get("lane") if x.get("lane") in V.cap_self_lanes else None)
+            rk = (h, sk_i, V.skip(x), xh.get("dur"), xh.get("cut"), dk_id, ug_h, al_k)
             c = rmemo.get(rk) if RESERVE_REUSE else None
             hit, rt = False, None
             if c is not None:
@@ -2619,6 +2655,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                         cont_placed = True
             cards_on = 0.0 if r["hold"] else _S.card_share(r["ngpu"], r["vram"], r["excl"], V.hw_vram, _S.snap_ngpus(S))
             yj = dict(_S.acct_job(dict(x, cards=cards_on), cs, t, t1, S["cpu_cap"], _S.snap_ngpus(S)),
+                      **({"cap_new": True} if x.get("cap_new") else {}),
                       **({"durk": r["durk"]} if r.get("durk") is not None else {}),
                       **({"_dur1": r["dur"]} if r.get("dur") is not None else {}))
             rc = _S.job_reclaim_events(yj, t, S, live_ram=live_ram, tail_min=r.get("v_tail"), end_t=t1, is_new=True)
@@ -2950,13 +2987,13 @@ class ForecastMixin:
                                      or (o.get("kind") == "guest" and o.get("target") and proj not in o["target"].split(",")))
             for o in st.get("overrides") or ()))
 
-    def _make_room(self, sb, book, now, cut, oe, wait, er, lmap=None, priv_qs=None, priv_refs=None):
+    def _make_room(self, sb, book, now, cut, oe, wait, er, lmap=None, priv_qs=None, priv_refs=None, card_cap=None, card_cap_until=None):
         S = sim_snapshot(sb, cut, owner_extra=oe)
         if getattr(self, "ufull", None):
-            S["ufull"] = set(self.ufull)
+            S["ufull"] = set(self.ufull) - set(card_cap_until or ())
         lm = [] if lmap is None else lmap
         kl = {q["key"] for q in (priv_qs or ()) if q.get("jobs") and any(x.get("gang") for x in q["jobs"])}
-        v = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model(), _live_map=lm, ext_reg=er, keep_lanes=kl or None)
+        v = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model(), _live_map=lm, ext_reg=er, keep_lanes=kl or None, card_cap=card_cap, card_cap_until=card_cap_until)
         if priv_qs:
             rbl = {}
             for jidx, pos_i in enumerate(lm[:v["nrun"]]):
@@ -2968,7 +3005,7 @@ class ForecastMixin:
         return v
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
-                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, live_out=None, ext_reg=None, reg_lanes=(), priv_qs=None, priv_out=None):
+                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, live_out=None, ext_reg=None, reg_lanes=(), priv_qs=None, priv_out=None, card_cap=None, card_cap_until=None):
         """算力池共享清单积压快照与推演（#671/#920）。"""
         cut = self.cutoff()
         blog = {(q["project"], x["name"]) for q in shl.values() for x in q["jobs"]}
@@ -2998,7 +3035,7 @@ class ForecastMixin:
                         if len(d) >= 2:
                             priv_refs.add((d[0], d[1]))
         own_map = []
-        self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs)
+        self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until)
         views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
                       for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         init_holds = {}
@@ -3503,7 +3540,7 @@ class ForecastMixin:
                 bl_starve_r = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_run["jobs"] if _S._is_gpu_req(y)]
                 bl_adj, bl_priv = {}, {}
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj, ext_reg=ext_reg, reg_lanes=reg_lanes, priv_qs=qs, priv_out=bl_priv, card_cap=card_cap, card_cap_until=card_cap_until)
                 if bl_adj:
                     s_jobs, n_run = list(sim_run["jobs"]), len(sim_run["jobs"])
                     for pos_i, (new_t1, new_vt) in bl_adj.items():
@@ -3647,7 +3684,7 @@ class ForecastMixin:
             if bl_l and _time.monotonic() - t_go < _C.FORECAST_BUDGET_S * 0.75:
                 vh = dict(vh_p)
                 if self.host in bl_v and isinstance(bl_v[self.host], dict):
-                    vh[self.host] = self._make_room(dict(sb_hi, jobs=live_hi or sb_j), book_hi, now, cut, sim_kw["owner_extra"], getattr(self, "_bl_wait", None), _norm_ext_reg(er_hi, bool(reg_lanes)), priv_qs=qs, priv_refs=getattr(self, "_bl_priv_refs", None))
+                    vh[self.host] = self._make_room(dict(sb_hi, jobs=live_hi or sb_j), book_hi, now, cut, sim_kw["owner_extra"], getattr(self, "_bl_wait", None), _norm_ext_reg(er_hi, bool(reg_lanes)), priv_qs=qs, priv_refs=getattr(self, "_bl_priv_refs", None), card_cap=sim_kw.get("card_cap"), card_cap_until=sim_kw.get("card_cap_until"))
                 hi_be = dict(hi_e)
                 hi_be.update(((y["project"], y["name"]), y["t1"]) for y in (live_hi or sb_j) if y.get("t1") is not None)
                 hi_be.update(((e["project"], e["name"]), e["t1"]) for e in out_hi)
