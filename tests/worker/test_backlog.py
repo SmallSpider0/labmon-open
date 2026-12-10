@@ -3123,3 +3123,52 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
                                               "run": [["pb", "r0", now + 1800, 1.0]], "hosts": ["h0", "h1"], "jobs": [row("s_peer", 10.0, vram=10.0)]}],
                                        {"h0": view((30, 48)), "h1": view((0, 48))})
         self.assertEqual((o_sh[0]["host"], round((o_sh[0]["t0"] - now) / 60, 1)), ("h1", 0.0))
+
+    def test_p2b_review_6276469018_priv_gang_book_preserved_and_coexist(self):
+        # Round 2 评审正文 P2 (6276469018)：含 gang 的私有车道不入 priv，经 nkeep 保留 simulate() 预约防共享排期重叠，
+        # 同时保持 nrun 不变（#798 room_run_snap 零回归）、重排后按行下标映射对齐且与普通私有车道共存零错位
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qg = {"key": "qg", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1,
+              "jobs": [dict(row("g1", 60.0, vram=30.0), gang="ga", util=80.0), dict(row("g_next", 20.0, vram=30.0), util=70.0)]}
+        gangs = {("pa", "ga"): {"at": now, "local": {("qg", "g1"): now}}}
+        # 1) 真实 simulate -> shared_room -> backlog_sched：单成组私有车道（30G 0-60m + 20m）+ 共享任务（30G）→ 共享延至 80m（绝非 0m）
+        bk1 = []
+        o_sim1, _ = self.m.simulate(now, S0, [qg], set(), gangs=gangs, book=bk1)
+        pv1 = self.m.forecast._pack_priv([qg])
+        self.assertEqual(pv1, [])
+        sr1 = self.m.shared_room(self.m.sim_snapshot(S0, None), bk1, now, nrun=0, priv=pv1)
+        o_bl1, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                               "jobs": [row("s1", 30.0, vram=30.0)]}], {"h0": sr1})
+        self.assertEqual((round((o_sim1[0]["t0"] - now) / 60, 1), round((o_bl1[0]["t0"] - now) / 60, 1)), (0.0, 80.0))
+        # 2) 成组车道 qg 与普通私有车道 qn 共存（且 qn 在 done 中排在 qg 之前，验证 nkeep/job_util/proj/_live_map 与 _apply_priv_out 零错位）
+        qn = {"key": "qn", "kind": "queue", "project": "pc", "allowed": None, "since": now - 60, "par": 1,
+              "jobs": [dict(row("n1", 20.0, vram=30.0), util=25.0)]}
+        bk2, lmap = [], []
+        o_sim2, _ = self.m.simulate(now, S0, [qn, qg], set(), gangs=gangs, book=bk2)
+        pv2 = self.m.forecast._pack_priv([qg, qn])
+        sr2 = self.m.shared_room(self.m.sim_snapshot(S0, None), bk2, now, nrun=0, _live_map=lmap, priv=pv2, keep_lanes={"qg"})
+        self.assertEqual((sr2["nrun"], sr2.get("nkeep"), sr2["job_util"]["0"]), (0, 2, 80))
+        po2 = {}
+        o_bl2, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                               "jobs": [row("s1", 20.0, vram=30.0)]}], {"h0": sr2}, priv_out=po2, priv_host="h0")
+        o_fin = self.m.forecast._apply_priv_out(o_sim2, {}, [qg, qn], po2, {0: "G0"})
+        by_nm = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in o_fin + o_bl2}
+        # qg 保持 simulate 原排期，s1 与 n1 均严禁与 qg 预约段重叠
+        g_span = (by_nm["g1"][0], by_nm["g_next"][1])
+        for nm in ("s1", "n1"):
+            a, b = by_nm[nm]
+            self.assertTrue(b <= g_span[0] or a >= g_span[1], (nm, by_nm))
+        # 3) bl_adj 先于 bl_priv 回写：即便普通私有车道 qn 被 _apply_priv_out 缩减行数，仍按原 pos_i 精准更新 g1 PS 延后 t1（不串写到 g_next）
+        bl_l, po3 = {}, {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                    "jobs": [dict(row("s_ps", 40.0, vram=10.0), util=50.0)]}], {"h0": sr2}, live_out=bl_l, priv_out=po3, priv_host="h0")
+        o_ps = [dict(e) for e in o_sim2]
+        for (_, jidx), (nt1, _) in bl_l.items():
+            o_ps[lmap[jidx]]["t1"] = nt1
+        o_ps = self.m.forecast._apply_priv_out(o_ps, {}, [qg, qn], {("stuck", 0): "cut"}, {0: "G0"})
+        g1_e, gn_e = next(e for e in o_ps if e["name"] == "g1"), next(e for e in o_ps if e["name"] == "g_next")
+        self.assertEqual((g1_e["t1"], gn_e["t1"]), (bl_l[("h0", 0)][0], bl_l[("h0", 1)][0]))
+        self.assertGreater(g1_e["t1"], o_sim2[lmap[0]]["t1"])
