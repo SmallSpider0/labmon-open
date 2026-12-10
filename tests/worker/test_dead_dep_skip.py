@@ -365,8 +365,8 @@ class DeadDepParallelWindowTest(MediumTest):
     def test_shared_list_edit_after_to_afterany_stale_peer_does_not_override(self):
         w = World(self)
         use_pool = os.name != "nt"
-        sid = "demo" if use_pool else "domain"
-        host_id = f"pool:{sid}" if use_pool else "domain"
+        sid = "demo" if use_pool else WP.DOMAIN
+        host_id = WP.source_host(sid)
         w1, w2, w3 = w.host("t").shared(), w.host("m2").shared(), w.host("m3").shared()
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["pa"]}], **({"pool": sid} if use_pool else {})}
         w1.sched(sched_cfg)

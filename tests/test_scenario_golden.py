@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from labmon import util as U
+from labmon.worker import pure as WP
 from tests import fixtures as FX
 from tests.golden import UPDATE_GOLDEN_ENV, assert_golden
 from tests.scenario import World, _NoBashShutil
@@ -127,6 +128,33 @@ class ScenarioWorldTest(MediumTest):
         self.assertEqual(env.get("OMP_NUM_THREADS"), "4")
         self.assertEqual(env.get("QUEUE_STATE"), str(q.state))
         self.assertEqual(w.tick(h, queues=[q]), ["j1"])
+
+    def test_shared_target_delegates_to_worker_pure_and_rejects_invalid_ids(self):
+        """共享队列目标规范化严格委托给 worker.pure（pool_host_id/is_pool_id/pool_id_of），非法池 ID 必拒。"""
+        cases = [
+            (WP.DOMAIN, (WP.DOMAIN, WP.DOMAIN)),
+            (WP.POOL, (WP.POOL, WP.POOL)),
+            ("a100", (WP.pool_host_id("a100"), "a100")),
+            ("pool:a100", (WP.pool_host_id("a100"), WP.pool_id_of("pool:a100"))),
+            ("pool:pool", (WP.POOL, WP.POOL)),
+        ]
+        for raw, expect in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(FX.resolve_shared_target(raw), expect)
+
+        w = World(self, fixed_t=T0)
+        h = w.host("srv-v").shared()
+        hosts = FX.Hosts(w.root / "hosts_share")
+        self.addCleanup(hosts.close)
+        for bad in ("", "   ", "pool:", "pool:123bad", "123bad", "../escape", "pool:a/b"):
+            with self.subTest(bad=bad):
+                self.assertFalse(WP.is_pool_id(bad))
+                with self.assertRaises(ValueError):
+                    FX.resolve_shared_target(bad)
+                with self.assertRaises(ValueError):
+                    w.queue("pa", "qbad", ["j1|echo ok"], on=h, pool=bad, register=False)
+                with self.assertRaises(ValueError):
+                    hosts.share(bad, "qbad", ["j1|echo ok"])
 
 
 if __name__ == "__main__":

@@ -381,6 +381,23 @@ def host_entry(
     return _ov._host_entry(h, raw, err, lan_off, prev, st_dir, t_now)
 
 
+def resolve_shared_target(target: str) -> tuple[str, str]:
+    """将共享清单目标（'domain' / 'pool' / 'pool:<id>' / 原始池 id）委托给 worker.pure 唯一实现规范化为 (host_dir, source_id)。
+    对非法池 id 严格透传 worker.pure.pool_host_id 的 ValueError，不绕过唯一校验（#897 T3）。"""
+    from labmon.worker import pure as _wp
+
+    raw = str(target or "").strip()
+    if raw == _wp.DOMAIN:
+        return _wp.DOMAIN, _wp.DOMAIN
+    if _wp.is_pool_id(raw):
+        pid = _wp.pool_id_of(raw)
+        return _wp.pool_host_id(pid), pid
+    if raw.startswith(_wp.POOL_PREFIX):
+        _wp.pool_host_id(raw[len(_wp.POOL_PREFIX):])
+    host_id = _wp.pool_host_id(raw)
+    return host_id, _wp.pool_id_of(host_id)
+
+
 # ---------- 假进程 ----------
 def queue_procs() -> tuple[subprocess.Popen, subprocess.Popen]:
     """假的队列进程（命令行含 gpu_queue，探针按它认锁活着）与当前任务进程；用完 kill_procs。"""
@@ -1015,14 +1032,15 @@ class Hosts:
         return touch_changed(f, json.dumps(cfg, ensure_ascii=False))
 
     def share(self, pool: str, name: str, lines: list[str], project: str | None = None) -> dict:
-        """建清单并原子登记到共享目录（支持 pool:<id> / pool / domain，#897 T3）。"""
+        """建清单并原子登记到共享目录（支持 pool:<id> / pool / domain，委托给 worker.pure 唯一实现，#897 T3）。"""
+        from labmon.worker import pure as _wp
+
         proj = project or name
         q, = self.queues({name: lines}, proj)
         os.makedirs(q["state"], exist_ok=True)
         os.makedirs(q["logs"], exist_ok=True)
-        host_dir = pool if (pool in ("pool", "domain") or pool.startswith("pool:")) else f"pool:{pool}"
-        pid = pool[5:] if pool.startswith("pool:") else pool
-        sd = self.home / "hosts" / host_dir / "shared"
+        host_dir, pid = resolve_shared_target(pool)
+        sd = self.home / "hosts" / host_dir / _wp.SHARED_SUB
         touch_changed(
             sd / (self.m.qslug(q["root"], "jobs/q.txt") + ".json"),
             json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": proj}, ensure_ascii=False),

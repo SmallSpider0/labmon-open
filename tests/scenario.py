@@ -26,18 +26,9 @@ from labmon import overview as OV
 from labmon import projects as PJ
 from labmon import state as ST
 from labmon import waits as WA
+from labmon.worker import pure as WP
 from tests import fixtures as FX
 from tests.worker.helpers import gpu_info, running_entry
-
-
-def _pool_dir_name(pool: str) -> str:
-    if pool in ("pool", "domain") or pool.startswith("pool:"):
-        return pool
-    return f"pool:{pool}"
-
-
-def _pool_id_of(pool: str) -> str:
-    return pool[5:] if pool.startswith("pool:") else pool
 
 
 class _NoBashShutil:
@@ -546,14 +537,15 @@ class World:
         m = host_h.m if host_h is not None else self._default_worker_mod()
         slug = m.qslug(str(qroot), jobs)
         q_dict = m.load_queue({"_slug": slug, "root": str(qroot), "jobs": jobs, "project": proj})
+        host_dir: str | None = None
         if pool is not None:
-            pid = _pool_id_of(pool)
+            host_dir, pid = FX.resolve_shared_target(pool)
             q_dict = dict(q_dict, shared=pid, pool=pid)
 
         if register:
-            if pool is not None:
+            if host_dir is not None:
                 home = host_h.worker_home if host_h is not None else Path(m.HOME)
-                sd = home / "hosts" / _pool_dir_name(pool) / "shared"
+                sd = home / "hosts" / host_dir / WP.SHARED_SUB
                 FX.touch_changed(sd / f"{slug}.json", json.dumps({"root": str(qroot), "jobs": jobs, "project": proj}, ensure_ascii=False))
             elif host_h is not None:
                 qd = Path(host_h.worker.p.queues)

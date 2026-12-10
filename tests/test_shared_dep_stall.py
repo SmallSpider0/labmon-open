@@ -133,7 +133,7 @@ def _build_shared_snap(
     lane_id: str = "pool_lane",
 ) -> dict:
     """单共享车道快捷封装（兼容 pool:<id> 与同盘域 domain）。"""
-    host_id = f"pool:{pid}" if use_pool else "domain"
+    host_id = WP.pool_host_id(pid) if use_pool else WP.DOMAIN
     hosts_toml = (
         '[[hosts]]\nid = "m1"\nlabel = "m1（A100）"\nworker_home = "/shared/wh"\n'
         '[[hosts]]\nid = "m2"\nlabel = "m2（A100）"\nworker_home = "/shared/wh"\n'
@@ -416,8 +416,8 @@ class SharedDepStallIntegrationTest(MediumTest):
     def _setup_shared_world(self, lines_by_q: dict[str, list[str]], *, pool_qs: set[str], host_qs: dict[str, list[str]] | None = None):
         w = World(self, fixed_t=T0)
         use_pool = os.name != "nt"
-        sid = "demo" if use_pool else "domain"
-        host_id = f"pool:{sid}" if use_pool else "domain"
+        sid = "demo" if use_pool else WP.DOMAIN
+        host_id = WP.source_host(sid)
         m1 = w.host("m1").shared(pool=sid if use_pool else None, label="m1（A100）")
         m2 = w.host("m2").shared(pool=sid if use_pool else None, label="m2（A100）")
         sched_cfg = {"claim": [{"pool": sid, "projects": None if use_pool else ["p1"]}], **({"pool": sid} if use_pool else {})}
