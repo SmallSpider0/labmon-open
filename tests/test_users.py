@@ -3075,6 +3075,55 @@ worker_home = "/data/w"
             self.assertNotIn("bob-p", json.dumps(vu, ensure_ascii=False))
         self.assertEqual([len(v["hosts"][0]["status"]["plan"]["lanes"]) for v in (va1, va2)], [3, 3])
 
+    def test_p2b_priv_and_proxy_lane_privacy_isolation(self):
+        """P2b：shared_room.priv 剥离、跨池 proxy 车道隐私过滤、probe/other_load/active_projects 隔离。"""
+        import copy, time
+        from labmon import config as CF, overview as O, probe as PR
+        from labmon.worker import pure as WP
+        T0 = float(int(time.time()))
+        (Path(self.tmp.name) / "hosts.toml").write_text(
+            '[pools.p1]\nlabel="池1"\nhosts=["h1"]\nmembers=["alice","bob"]\n\n'
+            '[[hosts]]\nid="h1"\nlabel="H1"\nssh="h1"\nworker_home="/data/w"\n', encoding="utf-8")
+        boss = U.Ident("boss", "admin", frozenset({"read", "project", "admin"}), "session", "kb")
+        alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "ka")
+        st_u = {
+            "t": T0, "host": "h1", "info": {"gpus": []}, "running": [], "waiting": [], "queues": [], "todo": [],
+            "shared_room": {"cards": [[0, 48000, 48000, ""]], "ng": 1, "jobs": [], "nrun": 0,
+                            "priv": [{"p": "bob-secret-priv", "s": int(T0), "j": [[3, 1, 20.0, 4.0, 2.0, None, None, 30.0, 36.0, "", {"nm": "secret_priv_job"}]]}]},
+            "plan": {"t": T0, "lanes": [
+                {"project": "alice-p", "root": "/d/a", "queue": "q.txt", "shared": "domain", "fc": True, "proxy": True,
+                 "jobs": [{"name": "a1", "t0": T0, "t1": T0 + 1800, "after": [["bob-secret-priv", "secret_priv_job"]]}], "stuck": None},
+                {"project": "bob-secret-priv", "root": "/d/b", "queue": "secret.txt", "shared": "domain", "fc": True, "proxy": True,
+                 "jobs": [{"name": "b1", "t0": T0, "t1": T0 + 1800}], "stuck": None},
+            ]},
+        }
+        # probe.worker_view / overview.status_active_projects / pure.other_load 均不泄露或误归属
+        st_f = Path(self.tmp.name) / "st_p2b.json"
+        st_f.write_text(json.dumps(st_u), encoding="utf-8")
+        self.assertNotIn("secret_priv_job", json.dumps(PR.worker_view(str(st_f), 600), ensure_ascii=False))
+        self.assertEqual(O.status_active_projects(st_u), set())
+        self.assertEqual(WP.other_load(st_u, "alice-p"), {"running": 0, "queued": 0, "until": None})
+        with mock.patch("labmon.users._read", return_value={"users": {"boss": {"role": "admin"}, "alice": {"role": "user"}}}), \
+             mock.patch("labmon.users.owner_of", side_effect=lambda p, *_: "alice" if p == "alice-p" else ("bob" if p == "bob-secret-priv" else None)), \
+             mock.patch("labmon.projects.registered", return_value={"alice-p": {}, "bob-secret-priv": {}}):
+            entry = O._host_entry(CF.active_hosts()[0], {"t": T0, "worker": st_u}, None, False, None, Path(self.tmp.name), T0)
+            entry["status"] = st_u
+            ov = {"generated": T0, "hosts": [entry], "projects": [{"id": "alice-p", "owner": "alice"}, {"id": "bob-secret-priv", "owner": "bob"}],
+                  "archived": [], "colors": {}, "regs": [], "occ": {}, "sched": None, "disk": None, "fleet": None, "pool": None, "notices": [], "wake": [], "lan": {"ok": True}}
+            orig = copy.deepcopy(ov)
+            va1, vu1 = U.view(boss, ov), U.view(alice, ov)
+            vu2, va2 = U.view(alice, ov), U.view(boss, ov)
+        self.assertEqual(ov, orig)
+        for v in (va1, va2, vu1, vu2):
+            self.assertNotIn("shared_room", v["hosts"][0]["status"])
+        for vu in (vu1, vu2):
+            dump = json.dumps(vu, ensure_ascii=False)
+            self.assertNotIn("bob-secret-priv", dump)
+            self.assertNotIn("secret_priv_job", dump)
+            lns = vu["hosts"][0]["status"]["plan"]["lanes"]
+            self.assertEqual(len(lns), 1)
+            self.assertEqual(lns[0]["jobs"][0]["after"], [[None, "他人任务"]])
+
 
 if __name__ == "__main__":
     unittest.main()

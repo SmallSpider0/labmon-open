@@ -1675,7 +1675,7 @@ def status_active_projects(st: dict | None) -> set[str]:
         if isinstance(q, dict) and q.get("project") and not q.get("empty") and not q.get("sleeping"):
             pids.add(str(q["project"]))
     for ln in (st.get("plan") or {}).get("lanes") or []:
-        if isinstance(ln, dict) and ln.get("project") and ln.get("jobs"):
+        if isinstance(ln, dict) and ln.get("project") and ln.get("jobs") and not ln.get("proxy"):
             pids.add(str(ln["project"]))
     return pids
 
