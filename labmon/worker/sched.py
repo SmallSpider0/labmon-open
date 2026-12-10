@@ -262,7 +262,7 @@ def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None
                 evs.append([t_c, "cpu", nc])
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
     lim, anon = S.get("limit"), S.get("mem_anon")
-    if (not S.get("ram_shrink_off") and not S.get("ram_oom_cool") and not S.get("kept") and not ram_in_oom_cool(S, now)
+    if (not S.get("ram_shrink_off") and not S.get("ram_oom_cool") and not S.get("kept") and not S.get("guest") and not ram_in_oom_cool(S, now)
             and _num_ok(lim) and float(lim) > 0 and _num_ok(anon) and float(anon) / float(lim) < _C.RAM_SHRINK_STOP - 1e-9
             and not j.get("ram_shrunk") and ram_job_can_shrink(j, mem_s)):
         jram = float(j.get("ram") or 0.0)
@@ -282,7 +282,7 @@ def job_reclaim_events(j, now, S, *, live_ram=None, vrel_ok=False, tail_min=None
                 if jram - tgt >= _C.RAM_SHRINK_MIN_DROP_GB - 1e-9 and ok_t(t_r):
                     evs.append([t_r, "ram", tgt])
     gs = j.get("gpus") or ()
-    if (not j.get("vrel") and not j.get("excl") and not S.get("kept") and str(S.get("os") or "").lower() != "windows"
+    if (not j.get("vrel") and not j.get("excl") and not S.get("kept") and not S.get("guest") and str(S.get("os") or "").lower() != "windows"
             and len(gs) == 1 and float((j.get("vram") or {}).get(gs[0], 0.0)) > 0.0):
         c0 = next((c for c in S.get("cards") or () if c["uuid"] == gs[0]), None)
         if (c0 is not None and c0.get("backend") != "mps" and gs[0] not in (S.get("unacct") or ())
@@ -2869,7 +2869,7 @@ class SchedMixin:
                 "cpu": self.other["cpu"] if self.cpu_n >= 2 else None,
                 "holds": self.excl_hold, "tags": limits.get("tags") or {}, "owner": {u for u in self.back_last if u not in ("ram", "cpu")},
                 "unacct": block_unacct, "unacct_info": {u: unacct[u] for u in unacct_busy},
-                "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "cut": None, "brief": False,
+                "who": "对方" if self.guest() else "labmon 之外的进程", "kept": self.held(), "guest": bool(self.guest()), "cut": None, "brief": False,
                 # 成组（#180）：gholds 就是 gang_hold 本身（place 在里面留、放、让）；gangs 组里何时能一起开跑（gang_sync 的 gsim）；gfirst 这一轮最早放得下的时刻（推演里用）
                 "gholds": self.gang_hold, "gangs": self.gsim, "gfirst": {}}
 

@@ -1952,6 +1952,54 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         self.assertEqual(out, [])
         self.assertTrue(any(r["k"] == "host_cut" for r in rs.get("q") or ()))
 
+    def test_round4_live_out_sync_and_borrow_kept_reclaim_guard(self):
+        # Round 4 P2（4866544558 + 4866544564）：共享积压 PS 调整回传本机 plan/ends/依赖收敛 + 借用机显存禁回收跨机对齐
+        w, t0, rt = self.w, self.hosts.now(), self.d / "p_r4"
+        (rt / "jobs").mkdir(parents=True)
+        (rt / "jobs" / "loc.txt").write_text("j_dep|true   # vram=10 est_min=20 after=r_run\n", encoding="utf-8")
+        (rt / "jobs" / "sh.txt").write_text("sh_co|true   # vram=10 est_min=30\n", encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "ql", "root": str(rt), "jobs": "jobs/loc.txt", "project": "pa"})
+        q_sh = dict(self.m.load_queue({"_slug": "qs", "root": str(rt), "jobs": "jobs/sh.txt", "project": "pb"}), shared="pool1")
+        for qx in (q_loc, q_sh):
+            os.makedirs(qx["state"], exist_ok=True)
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "total": 49140.0, "used": 10000.0, "free": 39140.0, "util": 60.0}],
+                  "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w.hist = [usage_row("sh_co", "pb", t0 - 5000, t0 - 3200, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"])]
+        w.running["r0"] = {"key": "r0", "kind": "queue", "project": "pa", "name": "r_run", "t0": t0, "gpus": ["G0"], "ngpu": 1,
+                           "est": {"vram": 10.0, "ram": 4.0, "cpus": 2, "src": "实测", "ram_src": "实测", "cpu_src": "实测", "util": 60.0},
+                           "use": {"vram_by": {"G0": 10000.0}, "t": t0}}
+        w.run_end = lambda j, t: t0 + 3600.0
+        w.queue_durs([q_loc, q_sh])
+        req_dep = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="j_dep", cmd="true"))
+        w.prep(req_dep, t0, {})
+        w.shared_peers = lambda q: {"t": {"take": True}}
+        pol = dict(self.m.POLICY, pool="pool1")
+        w.forecast([q_loc, q_sh], [req_dep], {}, t0, pol)
+        # 1) P2-4866544558：共享 sh_co 拼入本机 r_run -> plan/ends/本机依赖 j_dep 同步收敛至 66.0m（无二次缩放）
+        self.assertEqual(round((w.ends[("pa", "r_run")] - t0) / 60, 1), 66.0)
+        plan_j = {j["name"]: (round((j["t0"] - t0) / 60, 1), round((j["t1"] - t0) / 60, 1))
+                  for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual((plan_j["r_run"][1], plan_j["j_dep"][0], plan_j["sh_co"]), (66.0, 66.0, (0.0, 36.0)))
+        self.assertEqual(w.shv.get("proj"), {"0": "pa"})
+        # 2) P2-4866544564：借用机（含 held=True 与 away 时 held=False/guest=True）snapshot->shared_room 透传 kept=True 禁显存回收
+        w.running.clear()
+        w.info["gpus"][0]["used"], w.info["gpus"][0]["free"] = 0.0, 49140.0
+        sr_own = self.m.shared_room(self.m.sim_snapshot(w.snapshot({}, now=t0), None), [], t0, nrun=0)
+        self.assertNotIn("kept", sr_own)
+        j_vt = [dict(self._job("v1", 60.0, vram=40.0), v_tail=20.0), self._job("v2", 20.0, vram=40.0)]
+        o_own, _ = self.m.backlog_sched(t0, [{"key": "q", "project": "pa", "par": 2, "since": t0, "run": [], "hosts": ["g"], "jobs": j_vt}], {"g": sr_own})
+        self.assertEqual(round((o_own[1]["t0"] - t0) / 60, 1), 43.0)
+        for keep_cfg in ({"vram": 0, "ram": 0, "cpu": 0, "hold": True}, {"vram": 0, "ram": 0, "cpu": 0, "hold": False}):
+            w.ovr = [{"kind": "guest", "keep": keep_cfg}]
+            snap_g = w.snapshot({}, now=t0)
+            sim_g = self.m.sim_snapshot(snap_g, None)
+            sr_g = self.m.shared_room(sim_g, [], t0, nrun=0)
+            self.assertTrue(sr_g.get("kept"))
+            self.assertNotEqual(self.m.room_key(sr_g), self.m.room_key(sr_own))
+            o_sim, _ = self.m.simulate(t0, sim_g, [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": t0, "par": 2, "jobs": j_vt}], set())
+            o_bl, _ = self.m.backlog_sched(t0, [{"key": "q", "project": "pa", "par": 2, "since": t0, "run": [], "hosts": ["g"], "jobs": j_vt}], {"g": sr_g})
+            self.assertEqual((round((o_sim[1]["t0"] - t0) / 60, 1), round((o_bl[1]["t0"] - t0) / 60, 1)), (60.0, 60.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -977,16 +977,17 @@ def dur_on(r, S, cs, model=None, cache=None):
 ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
 
 
-def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
+def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None):
     """这台给算力池共享清单积压推演的容量快照（#671 PR2/#920 补 model 与 est_t1）：准入核心 place 要读的快照字段原样报，
     本机 plan 的记账行逐行报、不合并；jobs[i][1] 保持真实 t1（保护 #798 单点预约保守契约），
     推演统计释放时刻另记 est_t1 {行下标: epoch 秒}。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
     owner, unacct, busy, ufull = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ()), set(S.get("ufull") or ())
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
-                      + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else ""))
+                      + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
+                      + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
-    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map = [], 0, {}, {}, {}, {}, [], {}
+    jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, proj_map = [], 0, {}, {}, {}, {}, [], {}, {}
     for pos_i, y in enumerate(done):
         g = [u for u in y.get("gpus") or () if u in idx]
         vr = [(y.get("vram") or {}).get(u, 0.0) for u in g]
@@ -1013,9 +1014,13 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             u_j = y.get("use") or {}
             if u_j.get("ram_peak") is not None or u_j.get("ram") is not None:
                 ram_hint[str(jidx)] = [rsrc, max(float(u_j.get("ram_peak") or 0.0), float(u_j.get("ram") or 0.0))]
-        if (nrun is None or pos_i < nrun) and not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
-            ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
         if nrun is None or pos_i < nrun:
+            if not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
+                ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
+            if isinstance(y.get("project"), str) and y["project"]:
+                proj_map[str(jidx)] = y["project"]
+            if _live_map is not None:
+                _live_map.append(pos_i)
             kept_run += 1
     hw_vram = (min((c.get("hw_total") or c.get("total") or 0.0) for c in S["cards"]) / 1024.0) if S["cards"] else None
     plan_runs = ([[y["project"], float(y["cards"]), y.get("t0"), y.get("t1")]
@@ -1031,12 +1036,14 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None):
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
             **({"mem_anon": S["mem_anon"]} if S.get("mem_anon") is not None else {}),
             **({"ram_shrink_off": S["ram_shrink_off"]} if S.get("ram_shrink_off") else {}),
+            **({"kept": True} if S.get("kept") or S.get("guest") else {}),
             **({"ram_hint": ram_hint} if ram_hint else {}),
             **({"est_t1": est_t1} if est_t1 else {}),
             **({"job_util": job_util} if job_util else {}),
             **({"reclaim": rec_map} if rec_map else {}),
             **({"vrel": vrel_idx} if vrel_idx else {}),
             **({"ps_d0": ps_d0_map} if ps_d0_map else {}),
+            **({"proj": proj_map} if proj_map else {}),
             "tags": dict(S.get("tags") or {}), "os": S.get("os"), "jobs": jobs, "nrun": kept_run,
             **({"plan_runs": plan_runs} if plan_runs else {}), **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
@@ -1082,12 +1089,14 @@ class _RoomHost:
         cards = v.get("cards") or ()
         mem = v.get("mem")
         self.S = {"cards": [{"i": i, "uuid": "c%d" % i, "total": float(tot), "free": float(fr), "keep": 0.0, "other": 0.0, "ka": "k" in f,
-                             "backend": "mps" if "m" in f else None} for i, tot, fr, f in cards],
+                             "backend": "mps" if "m" in f else None, "unacct_busy": "x" in f,
+                             "unacct_mb": _C.UNACCT_VRAM_MB if "v" in f else 0.0} for i, tot, fr, f in cards],
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": dict(v.get("tags") or {}),
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
-                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方", "kept": False,
+                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方",
+                  "kept": bool(v.get("kept")), "guest": bool(v.get("kept") or v.get("guest")),
                   "ufull_init": {"c%d" % i for i, _, _, f in cards if "f" in f}, "sim_util_gate": True,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
         self.model = v.get("model")
@@ -1104,6 +1113,7 @@ class _RoomHost:
         rc_map = v.get("reclaim") if isinstance(v.get("reclaim"), dict) else {}
         vr_set = set(v.get("vrel") or ()) if isinstance(v.get("vrel"), list) else set()
         d0_map = v.get("ps_d0") if isinstance(v.get("ps_d0"), dict) else {}
+        pr_map = v.get("proj") if isinstance(v.get("proj"), dict) else {}
         self.unk_n = 0
         for n, r in enumerate(v.get("jobs") or ()):
             y = dict(zip(ROOM_JOB, r))
@@ -1139,7 +1149,9 @@ class _RoomHost:
                 extra_y["_ps_d0"] = float(d0_v)
             if self.ufull_init and (self.nrun is None or n < self.nrun) and (set(gs) & self.ufull_init) and n not in vr_set:
                 extra_y["_uf_init"] = True
-            self.own.append(dict(y, key="_room%d" % n, lane=None, project=None, gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
+            pr_y = pr_map.get(str(n))
+            self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
+                                 gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=0.0, **extra_y))
             for p, w in y.get("wait") or ():
                 self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
@@ -1446,7 +1458,7 @@ def spec_key(r):
 
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
-                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None):
+                  pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None, live_out=None):
     """算力池共享清单积压多机离散事件推演：复用 admit_key / place / pool_hold_pick、PS 动态拼卡速率、UTIL_FULL 吃满门控与稳态资源回收（详述见 docs/scheduler.md）。
     返回 (排上列表, 排不上原因字典)。"""
     horizon = _C.FORECAST_S if horizon is None else horizon
@@ -1522,13 +1534,16 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         )
         run = []
         vuse0 = 0.0
-        for x in L.get("run") or ():
+        r_hosts = L.get("run_hosts") or ()
+        for ri, x in enumerate(L.get("run") or ()):
             if len(x) >= 4 and isinstance(x[3], (int, float)) and not isinstance(x[3], bool):
                 rc = float(x[3])
             else:
                 rc = 0.0 if _C.is_hold(x[1]) else def_cards
             est_f = bool(len(x) >= 5 and x[4])
-            run.append([x[0], x[1], x[2], rc, est_f])
+            hr0 = r_hosts[ri] if ri < len(r_hosts) else (x[5] if len(x) >= 6 else None)
+            h_r = hr0 if isinstance(hr0, str) and hr0 else None
+            run.append([x[0], x[1], x[2], rc, est_f, h_r])
             if not _C.is_hold(x[1]) and (x[2] is None or x[2] > now):
                 dm = _C.DEFAULT_CHARGE_MIN if x[2] is None else max(0.0, (x[2] - now) / 60.0)
                 vuse0 += _S.charge_hours(rc, dm) if rc > 0 else (dm / 60.0)
@@ -1561,25 +1576,46 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 if hs0:
                     prev_hold[(s["L"]["key"], idx_j)] = list(hs0)
     rmemo, ps_cache = {}, {}
-    run_lane, run_by_name, ends_by_name = {}, {}, {}
+    run_host_id, run_host_nm, run_any_id, run_any_nm, ends_by_name = {}, {}, {}, {}, {}
+    def _put_u(mp, k, val):
+        mp[k] = val if k not in mp else (val if mp[k] and mp[k][0] == val[0] and mp[k][1] is val[1] else None)
     for s in st:
         lk_s, pr_s = s["L"]["key"], s["L"]["project"]
         for rn in s["run"]:
-            nm, ent = rn[1], (lk_s, rn)
-            run_lane[(pr_s, nm)] = ent
-            run_by_name[nm] = ent if nm not in run_by_name else (ent if run_by_name[nm] and run_by_name[nm][0] == lk_s and run_by_name[nm][1] is rn else None)
+            nm, ent, h_r = rn[1], (lk_s, rn), rn[5]
+            if h_r:
+                _put_u(run_host_id, (h_r, pr_s, nm), ent)
+                _put_u(run_host_nm, (h_r, nm), ent)
+            else:
+                _put_u(run_any_id, (pr_s, nm), ent)
+                _put_u(run_any_nm, nm, ent)
     for pk_e, nm_e in ends:
         if pk_e and nm_e:
             ends_by_name[nm_e] = pk_e if nm_e not in ends_by_name else (pk_e if ends_by_name[nm_e] == pk_e else None)
-    for V in H.values():
+    all_nm_cnt, host_nm_cnt = {}, {}
+    for h_id, V in H.items():
+        hc = host_nm_cnt[h_id] = {}
         for y in (V.own if V.nrun is None else V.own[:V.nrun]):
-            ent = run_lane.get((y.get("project"), y.get("name"))) or (run_by_name.get(y.get("name")) if y.get("project") is None else None)
+            nm = y.get("name")
+            if nm:
+                hc[nm] = hc.get(nm, 0) + 1
+                all_nm_cnt[nm] = all_nm_cnt.get(nm, 0) + 1
+    for h_id, V in H.items():
+        hc = host_nm_cnt[h_id]
+        for jidx, y in enumerate(V.own if V.nrun is None else V.own[:V.nrun]):
+            y["_own_i"] = (h_id, jidx)
+            pr_y, nm = y.get("project"), y.get("name")
+            if pr_y is not None:
+                ent = run_host_id.get((h_id, pr_y, nm)) or run_any_id.get((pr_y, nm))
+            else:
+                ent = ((run_host_nm.get((h_id, nm)) if hc.get(nm) == 1 else None)
+                       or (run_any_nm.get(nm) if all_nm_cnt.get(nm) == 1 else None))
             if ent:
                 y["lane"], y["_run_ref"] = ent
-                if y.get("project") is None:
+                if pr_y is None:
                     y["project"] = ent[1][0]
-            elif y.get("project") is None:
-                ep = ends_by_name.get(y.get("name"))
+            elif pr_y is None and all_nm_cnt.get(nm) == 1:
+                ep = ends_by_name.get(nm)
                 if ep:
                     y["project"] = ep
         _S.apply_reclaims([y for y in V.own if (y["t0"] is None or y["t0"] <= now) and (_rel_t1(y) is None or _rel_t1(y) > now)], now)
@@ -1588,6 +1624,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     def _make_ps_updater(h_id, V, push):
         def _upd(y, new_t1, new_vrel_t):
             _ps_apply_t1(y, new_t1, new_vrel_t, ends, ends_at=V.ends_at)
+            if live_out is not None and y.get("_own_i") is not None:
+                prev_l = live_out.get(y["_own_i"])
+                live_out[y["_own_i"]] = (new_t1, new_vrel_t if new_vrel_t is not None else (prev_l[1] if prev_l else None))
             V.ver += 1
             for rk in [rk for rk in rmemo if rk[0] == h_id]:
                 del rmemo[rk]
@@ -2013,7 +2052,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             ends[(L["project"], r["name"])] = t1
             if t1 is None and s["never"] is None:
                 s["never"] = r
-            rref = [L["project"], r["name"], t1, 0.0 if r["hold"] else cards_on, False]
+            rref = [L["project"], r["name"], t1, 0.0 if r["hold"] else cards_on, False, h_id]
             yj["_run_ref"] = rref
             s["run"].append(rref)
             if not r["hold"]:
@@ -2276,7 +2315,7 @@ class ForecastMixin:
         return dict(v, est_t1=et, **({"model": pm} if pm and not v.get("model") else {}))
 
     def shared_backlog(self, now, shl, shq, speers, base, book, owner_extra, ends, on_dep, waits,
-                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None):
+                       pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, live_out=None):
         """算力池共享清单（#671 PR2/#920）：本机容量快照（补 model 与 est_t1）+ 积压推演（按目标机型号估时 + 瓶颈归因）。"""
         cut = self.cutoff()
         S = sim_snapshot(base, cut, owner_extra=owner_extra)
@@ -2295,7 +2334,8 @@ class ForecastMixin:
                     wait[k] |= more
                     grow = True
         wait = {k: sorted([p, n] for p, n in v) for k, v in wait.items() if v and k not in blog}
-        self.shv = view = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model())
+        own_map = []
+        self.shv = view = shared_room(S, S["jobs"] + list(book), now, cut, wait, nrun=len(S["jobs"]), model=self.model(), _live_map=own_map)
         views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
                       for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
         init_holds = {}
@@ -2312,12 +2352,22 @@ class ForecastMixin:
             if not (v["fc"] and x["jobs"]):
                 continue
             hosts = [h for h, p in speers[k].items() if h != self.host and p.get("take")] + ([self.host] if v["take"] else [])
+            own_run = [y for y in base["jobs"] if (y.get("lane") or y["key"]) == k]
             run = [(y["project"], y["name"], _rel_t1(y), 0.0 if y.get("hold") else float(y.get("cards") or 0.0), bool(y.get("est_end")))
-                   for y in base["jobs"] if (y.get("lane") or y["key"]) == k] + list(x["ext"] or ())
-            lists.append(dict(x, hosts=hosts, run=run, pk=v["pk"]))
+                   for y in own_run] + list(x["ext"] or ())
+            run_hosts = [self.host] * len(own_run) + list(x.get("ext_hosts") or ())
+            lists.append(dict(x, hosts=hosts, run=run, run_hosts=run_hosts, pk=v["pk"]))
         bl_kw = {"pol": pol, "focus": focus, "use": use, "cuse": cuse, "peer_runs": peer_runs, "peer_wait": peer_wait, "dead_deps": dead_deps, "starve_runs": starve_runs, "live_ram": live_ram, "init_holds": init_holds or None}
         self.blin = (lists, views, dict(ends), bl_kw)   # 这一遍积压推演的输入：调 par 提示照原样换掉 par 再推一次（par_hints）
-        return backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, **bl_kw) if lists else ([], {})
+        if not lists:
+            return [], {}
+        bl_live = {} if live_out is not None else None
+        res = backlog_sched(now, lists, views, ends, self.dead, on_dep=on_dep, reasons=reasons, live_out=bl_live, **bl_kw)
+        if bl_live:
+            for (h_k, jidx), adj in bl_live.items():
+                if h_k == self.host and 0 <= jidx < len(own_map):
+                    live_out[own_map[jidx]] = adj
+        return res
 
     def spare_cards(self, cards, now):
         """此刻还能再放一行的卡（调 par 提示，#671 PR3）：并行清单加行门槛认的卡（local_cards 的 cards：容器限流、吃满了（util_full 滞回）、
@@ -2578,9 +2628,9 @@ class ForecastMixin:
                 continue
             if "paused" in marks or q.get("drain"):   # 清单暂停着（状态目录的 paused）、共享清单的认领来源已撤（drain，#671）：不放行未开跑的行，推演也不排它们，在跑的照推（共享清单没有请求也会走到这里，#581）
                 pend = []
-            ext = None
+            ext, ext_hosts = None, None
             if q.get("shared") and not q.get("drain"):                   # 别处认领着的行按它所在那台 plan 的预计结束占住全池 par；所在主机失联的不知道何时跑完（None）
-                ext = []
+                ext, ext_hosts = [], []
                 for c in cl:
                     if c[3] == self.host:
                         continue
@@ -2609,13 +2659,16 @@ class ForecastMixin:
                                 if pend_c is None:
                                     pr_rm = pst.get("shared_room") or {}
                                     pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
+                                    pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
                                     pr_jobs = pr_rm.get("jobs") or ()
                                     pr_nrun = pr_rm.get("nrun") if (isinstance(pr_rm.get("nrun"), int) and not isinstance(pr_rm.get("nrun"), bool) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
-                                    # 仅限在跑段且结合 t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
+                                    # 仅限在跑段且结合 proj/t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
                                     cand_et = []
                                     pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
                                     for jidx, rj in enumerate(pr_jobs[:pr_nrun]):
                                         if len(rj) >= 3 and rj[2] == c[0] and rj[1] is None and str(jidx) in pr_et:
+                                            if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
+                                                continue
                                             ev_raw = pr_et[str(jidx)]
                                             if not _fin(ev_raw):
                                                 continue
@@ -2630,6 +2683,7 @@ class ForecastMixin:
                                     if pend_c is not None:
                                         est_c = True
                     ext.append((q["project"], c[0], pend_c, ec, est_c) if est_c else ((q["project"], c[0], pend_c) if ec is None else (q["project"], c[0], pend_c, ec)))
+                    ext_hosts.append(c[3])
                 fch = fchs.get(backlog_group(q["shared"], q["project"]))
                 shq[k] = {"next": None, "take": False, "fc": fch == self.host, "fch": fch, "pool": q["shared"], "project": q["project"],
                           "pk": _P.path_key(_P.list_path(q["root"], q["jobs"]))}
@@ -2680,7 +2734,7 @@ class ForecastMixin:
             info[k] = {"root": q["root"], "queue": q["jobs"], "project": q["project"], "kind": "queue", **({"shared": q["shared"]} if q.get("shared") else {})}
             if k in shq:                          # 共享清单：在跑的认领行在快照里照常推，还没认领的行另由积压推演机推（backlog_sched）
                 shq[k]["take"] = take and bool(pend)
-                shl[k] = dict(qe, ext=ext)
+                shl[k] = dict(qe, ext=ext, ext_hosts=ext_hosts)
             else:
                 qs.append(qe)
             if jobs and len(cur) + len(cl) >= par:
@@ -2729,6 +2783,8 @@ class ForecastMixin:
             ends_in = dict(base_ends)
             ends_in.update(local_ends)
             ends_in.update(((y["project"], y["name"]), y["t1"]) for y in base["jobs"])
+            if run_ends:
+                ends_in.update(run_ends)
             on_dep = {}
             reasons = {}
             first = {}                            # 成组成员最早何时放得下（place 记）：写进 gang.json 给同伴，只看本机，几台互相引用也不会越推越晚
@@ -2745,8 +2801,21 @@ class ForecastMixin:
                          for y in sim_run["jobs"] if not y["hold"] and y["cards"] > 0]
                 bl_runs_r = list(peer_runs) + own_r
                 bl_starve_r = list(peer_starve) + [dict(y, t1=_rel_t1(y)) for y in sim_run["jobs"] if _S._is_gpu_req(y)]
+                bl_adj = {}
                 bo, bstuck = self.shared_backlog(now, shl, shq, speers, sim_run, book, g_gpus, ends_in, on_dep, waits,
-                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons)
+                                                 pol=pol, focus=focus, use=hist_use, cuse=cuse, peer_runs=bl_runs_r, peer_wait=bl_peer_wait, dead_deps=dd, starve_runs=bl_starve_r, live_ram=live_ram, reasons=reasons, live_out=bl_adj)
+                if bl_adj:
+                    s_jobs = list(sim_run["jobs"])
+                    for pos_i, (new_t1, new_vt) in bl_adj.items():
+                        ly = dict(s_jobs[pos_i])
+                        if ly.get("t1") is not None:
+                            ly["t1"] = new_t1
+                        elif ly.get("est_t1") is not None:
+                            ly["est_t1"] = new_t1
+                        if new_vt is not None and ly.get("reclaim"):
+                            ly["reclaim"] = [[new_vt, ev[1], ev[2]] if ev[1] == "vram" else list(ev) for ev in ly["reclaim"]]
+                        s_jobs[pos_i] = ly
+                    sim_run = dict(sim_run, jobs=s_jobs)
                 out = out + bo
                 stuck.update(bstuck)
             new_local = {(e["project"], e["name"]): e["t1"] for e in out}

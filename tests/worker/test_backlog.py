@@ -2519,3 +2519,30 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         o_fut, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
                                                "jobs": [dict(row("solo60", 60, vram=10.0), util=60.0)]}], {"h0": v_fut})
         self.assertEqual((round((o_fut[0]["t0"] - now) / 60, 1), round((o_fut[0]["t1"] - now) / 60, 1)), (0.0, 66.0))
+
+    def test_round4_full_identity_run_binding_no_cross_host_clobber(self):
+        # Round 4 P2（4866544571）：跨主机/跨项目同名任务按 (host, project, name) 完整身份绑定，绝不篡改他机共享并行窗口
+        now = T
+        snap = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 38000.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                "ngpus": 1, "os": "Linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16, "cpu_room": 16,
+                "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}}
+        ja = {"key": "ra", "lane": "ra", "name": "train", "project": "priv", "t0": now, "t1": now + 3600, "gpus": ["G0"],
+              "vram": {"G0": 10000.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "util": 60.0, "use": {}, "cards": 0.25}
+        jb = dict(ja, key="rb", lane="rb", project="pa", t1=now + 7200)
+        va = self.m.shared_room(snap, [ja], now, nrun=1)
+        vb = self.m.shared_room(snap, [jb], now, nrun=1)
+        self.assertEqual((va.get("proj"), vb.get("proj")), ({"0": "priv"}, {"0": "pa"}))
+        self.assertNotEqual(self.m.room_key(va), self.m.room_key(vb))
+        self.assertEqual(self.m._RoomHost(va).own[0]["project"], "priv")
+        # 1) 带 proj 与第 6 项 host="B"、2) 旧版同伴机 A 缺 proj 但 run 带 host="B"：A 拼入 30m 60% 任务绝不把 B 的 pa/train 从 120m 改成 66m
+        for tag, va_in in (("with_proj", va), ("legacy_no_proj", {k: v for k, v in va.items() if k != "proj"})):
+            with self.subTest(case=tag):
+                lists = [
+                    {"key": "q_co", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["A"],
+                     "jobs": [dict(row("co30", 30, vram=10.0), util=60.0)]},
+                    {"key": "q_sh", "project": "pa", "par": 1, "since": now, "run": [("pa", "train", now + 7200, 0.25)],
+                     "run_hosts": ["B"], "hosts": ["A", "B"], "jobs": [row("next_pa", 20, vram=10.0)]},
+                ]
+                out, _ = self.m.backlog_sched(now, lists, {"A": va_in, "B": vb})
+                m_out = {e["name"]: round((e["t0"] - now) / 60, 1) for e in out}
+                self.assertEqual((m_out["co30"], m_out["next_pa"]), (0.0, 120.0))
