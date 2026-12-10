@@ -1,0 +1,62 @@
+{
+  "cross_lane_failed": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep 跑失败了；请按需执行 labmon queue retry h_prep jobs/prepare.txt --project p1 --root <ROOT_UP_0> --job prep、labmon queue rm pool:demo jobs/train.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "cross_project_failed": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 other_p/ext_prep 跑失败了；请按需执行 labmon queue retry <上游主机|pool> <上游清单> --project other_p --job ext_prep、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "cycle_stall_rm_guidance": {
+    "key": "dep:dn_l:c1:stall:cycle",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行依赖死锁占满（0/2 整条车道停摆）：依赖成环：c1 -> c2 -> c1；请先用 labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job c1 --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包），或修改清单中的 after= 与任务顺序"
+  },
+  "four_failed_upstreams_skips_done": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆）：等的 prep1、prep2 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep1 --job prep2 --job prep3 --job prep4、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "mixed_cap_ephemeral_newer": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep 跑失败了；上游 prep 位于 colab-prep（临时实例未运行 worker 清单队列，不支持受控重跑），请重新拉起实例或重新提交该上游任务；或按需执行 labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） / 修改清单中的 after="
+  },
+  "mixed_cap_worker_newer": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "mixed_failed_and_cross_proj_missing": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep_bad 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep_bad、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after=；另请核对 b2 所等缺失上游的清单是否已登记"
+  },
+  "mixed_worker_and_ephemeral": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep_w 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep_w，且上游 prep_eph 位于 colab-prep（临时实例未运行 worker 清单队列，不支持受控重跑），请重新拉起实例或重新提交该上游任务；或按需执行 labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） / 修改清单中的 after="
+  },
+  "multi_root_ambiguous_dup": {
+    "key": "dep:dn_l:d1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 dup_up 跑失败了；请按需执行 labmon queue retry <上游主机|pool> <上游清单> --project p1 --job dup_up、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "multi_root_two_jobs": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep1 跑失败了；请按需执行 labmon queue retry h1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep1 --job prep2、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "push_ephemeral_only": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep_eph 跑失败了；上游 prep_eph 位于 colab-prep（临时实例未运行 worker 清单队列，不支持受控重跑），请重新拉起实例或重新提交该上游任务；或按需执行 labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） / 修改清单中的 after="
+  },
+  "returned_and_live_host": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_1> --job prep、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "returned_host_only": {
+    "key": "dep:dn_l:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep 跑失败了；请按需执行 labmon queue retry <上游主机|pool> <上游清单> --project p1 --job prep、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "same_lane_failed": {
+    "key": "dep:pool_lane:b1:stall:failed",
+    "msg": "pool:demo 车道 1 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 2 行无法放行）：等的 prep 跑失败了；请按需执行 labmon queue retry pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job prep、labmon queue rm pool:demo jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after="
+  },
+  "single_host_quiet_usage_and_missing": {
+    "key": "dep:qs:b1:stall:failed",
+    "msg": "m1（A100） 车道 2 并行窗口已被 2 行不可自愈依赖占满（0/2 整条车道停摆，连带堵死后段 1 行无法放行）：等的 prep_bad、quiet_fail 跑失败了；请按需执行 labmon queue retry m1 jobs/q.txt --project p1 --root <ROOT_UP_0> --job prep_bad、labmon queue retry <上游主机|pool> <上游清单> --project p1 --job quiet_fail、labmon queue rm m1 jobs/q.txt --project p1 --root <ROOT_DN> --job <阻塞任务> --cascade-after --dry-run（确认预览后去掉 --dry-run 执行移除，或用多个 --job 指定完整待删依赖闭包） 或修改清单中的 after=；另请核对 b2 所等缺失上游的清单是否已登记"
+  }
+}

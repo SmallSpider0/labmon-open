@@ -304,6 +304,100 @@ def mkdtemp(case, prefix: str = "labmon-test-", *, procs: bool = False) -> Path:
     return tmp
 
 
+def isolated(
+    case,
+    *,
+    lan: str = "off",
+    close_db: bool = True,
+    primary: bool | None = None,
+    reset_overview: bool = False,
+    hosts_toml: Path | str | None = None,
+    fake_gpus: str | None = None,
+) -> Path:
+    """隔离临时 LABMON_STATE / LABMON_HOSTS 并注册 LIFO 自动清理（#897 T3 唯一隔离入口）。
+    返回临时根目录 tmp（其中 tmp/'state' 为 LABMON_STATE，tmp/'hosts.toml' 为默认 LABMON_HOSTS）。"""
+    from unittest import mock
+    from labmon import lease as _lease
+    from labmon import overview as _ov
+    from labmon import store as _store
+
+    tmp = mkdtemp(case, prefix="labmon-iso-")
+    state_dir = tmp / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    env: dict[str, str] = {
+        "LABMON_STATE": str(state_dir),
+        "LABMON_HOSTS": str(hosts_toml) if hosts_toml is not None else str(tmp / "hosts.toml"),
+        "LABMON_NO_NOTIFY": "1",
+        "LABMON_NO_KEYCHAIN": "1",
+        "LABMON_LAN": str(lan),
+        "LABMON_NO_HOSTCHECK": "1",
+    }
+    if fake_gpus is not None:
+        env["LABMON_GPUS"] = str(fake_gpus)
+    p = mock.patch.dict(os.environ, env)
+    p.start()
+    case.addCleanup(p.stop)
+    if close_db:
+        _store.close_all()
+        case.addCleanup(_store.close_all)
+    if reset_overview:
+        _ov._SENT.clear()
+        _ov._CLOCK.clear()
+        case.addCleanup(_ov._CLOCK.clear)
+        case.addCleanup(_ov._SENT.clear)
+    if primary is not None:
+        _lease.set_marker(bool(primary), "test-primary" if primary else "test-standby")
+    return tmp
+
+
+def host_entry(
+    h: dict,
+    status: dict | None = None,
+    *,
+    err: str | None = None,
+    lan_off: bool = False,
+    prev: dict | None = None,
+    sd: Path | None = None,
+    now: float | None = None,
+    usage: list[dict] | None = None,
+    clock: int | None = None,
+    pool_map: dict | None = None,
+) -> dict:
+    """通过真实上游 overview._host_entry 从主机配置与 worker 状态构造快照条目（#897 T3）。"""
+    from labmon import overview as _ov
+    from labmon import state as _st
+    from labmon import util as _util
+
+    t_now = _util.now() if now is None else float(now)
+    st_dir = _st.state_dir() if sd is None else Path(sd)
+    if status is not None:
+        raw: dict | None = {"status": status, "events": [], "usage": list(usage or []), "host_time": t_now}
+        if clock is not None:
+            raw["clock"] = int(clock)
+    else:
+        raw = None
+    if pool_map is not None:
+        return _ov._host_entry(h, raw, err, lan_off, prev, st_dir, t_now, pool_map=pool_map)
+    return _ov._host_entry(h, raw, err, lan_off, prev, st_dir, t_now)
+
+
+def resolve_shared_target(target: str) -> tuple[str, str]:
+    """将共享清单目标（'domain' / 'pool' / 'pool:<id>' / 原始池 id）委托给 worker.pure 唯一实现规范化为 (host_dir, source_id)。
+    对非法池 id 严格透传 worker.pure.pool_host_id 的 ValueError，不绕过唯一校验（#897 T3）。"""
+    from labmon.worker import pure as _wp
+
+    raw = str(target or "").strip()
+    if raw == _wp.DOMAIN:
+        return _wp.DOMAIN, _wp.DOMAIN
+    if _wp.is_pool_id(raw):
+        pid = _wp.pool_id_of(raw)
+        return _wp.pool_host_id(pid), pid
+    if raw.startswith(_wp.POOL_PREFIX):
+        _wp.pool_host_id(raw[len(_wp.POOL_PREFIX):])
+    host_id = _wp.pool_host_id(raw)
+    return host_id, _wp.pool_id_of(host_id)
+
+
 # ---------- 假进程 ----------
 def queue_procs() -> tuple[subprocess.Popen, subprocess.Popen]:
     """假的队列进程（命令行含 gpu_queue，探针按它认锁活着）与当前任务进程；用完 kill_procs。"""
@@ -931,6 +1025,27 @@ class Hosts:
         f = d / (name + ".json")
         touch_changed(f, json.dumps({"root": str(self.d / name), "jobs": "jobs/q.txt", "project": project or name}))
         return f
+
+    def sched(self, host: str, cfg: dict) -> Path:
+        """经 touch_changed 原子写入某台主机的 sched.json（#897 T3）。"""
+        f = self.home / "hosts" / host / "sched.json"
+        return touch_changed(f, json.dumps(cfg, ensure_ascii=False))
+
+    def share(self, pool: str, name: str, lines: list[str], project: str | None = None) -> dict:
+        """建清单并原子登记到共享目录（支持 pool:<id> / pool / domain，委托给 worker.pure 唯一实现，#897 T3）。"""
+        from labmon.worker import pure as _wp
+
+        proj = project or name
+        q, = self.queues({name: lines}, proj)
+        os.makedirs(q["state"], exist_ok=True)
+        os.makedirs(q["logs"], exist_ok=True)
+        host_dir, pid = resolve_shared_target(pool)
+        sd = self.home / "hosts" / host_dir / _wp.SHARED_SUB
+        touch_changed(
+            sd / (self.m.qslug(q["root"], "jobs/q.txt") + ".json"),
+            json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": proj}, ensure_ascii=False),
+        )
+        return dict(q, shared=pid, pool=pid)
 
 
 # ---------- 组内服务器探针样例 ----------
