@@ -2931,3 +2931,28 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         bl_kw = w1.blin[3]
         self.assertIn("h3", bl_kw["pol"]["pool_hosts"])
         self.assertEqual(bl_kw["peer_runs"], h3_run)
+
+    def test_p2b_priv_since_precision_and_same_project_tie_break(self):
+        # CI 回归（#920 P2b）：_pack_priv 保留精确浮点 since/rs（防小数>=0.5 进位翻转）；
+        # 同项目同负载同 since 平局时，单机限定私有车道优先落宿主机、可流动共享清单落他机，且绝不跨项目翻转公平份额
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa1": "alice", "pb": "bob"}, "pw": {"alice": 1.0, "bob": 1.0}}
+        for frac in (0.0, 0.25, 0.49, 0.50, 0.75, 0.99):
+            now = T + frac
+            priv = self.m.forecast._pack_priv([{"key": "ar2", "project": "pa1", "par": 1, "since": now,
+                                                "row_since": {"a_run2": now + 1.6}, "jobs": [row("a_run2", 60, vram=30.0)]}])
+            self.assertEqual(priv[0]["s"], now)
+            self.assertEqual(priv[0]["j"][0][-1]["rs"], now + 1.6)
+            priv_eq = self.m.forecast._pack_priv([{"key": "ar2", "project": "pa1", "par": 1, "since": now, "jobs": [row("a_run2", 60, vram=30.0)]}])
+            va, vb = dict(view((60, 40), (60, 40)), nrun=2, priv=priv_eq), dict(view((70, 40)), nrun=1)
+            pr = [("pa1", 0.75, now, T + 3600, [[now, now]]), ("pb", 0.75, now, T + 3600, [[now, now]]),
+                  ("pa1", 0.75, now, T + 4200, [[now, now]])]
+            for sa_k in ("000_sa_bl", "zzz_sa_bl"):
+                lists = [
+                    {"key": sa_k, "project": "pa1", "par": 1, "since": now, "run": [], "hosts": ["a", "b"], "jobs": [row("a_bl", 60, vram=30.0)]},
+                    {"key": "sb_bl", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["a", "b"],
+                     "jobs": [row("b_bl", 60, vram=30.0, deps=["pa1/a_run1"])]},
+                ]
+                out, st = self.m.backlog_sched(now, lists, {"a": va, "b": vb}, ends={("pa1", "a_run1"): T + 3600},
+                                               pol=pol, use={}, cuse={}, peer_runs=pr, peer_wait={"pa1"})
+                m = {e["name"]: (e["host"], round((e["t0"] - now) / 60)) for e in out}
+                self.assertEqual((st, m), ({}, {"b_bl": ("a", 60), "a_bl": ("b", 70)}), (frac, sa_k, m))

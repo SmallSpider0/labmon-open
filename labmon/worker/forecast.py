@@ -1199,7 +1199,7 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
         js = q.get("jobs") or ()
         if not js:
             continue
-        p, rsm, rows, s0 = q.get("project"), q.get("row_since") or {}, [], int(round(float(q.get("since") or 0)))
+        p, rsm, rows, s0 = q.get("project"), q.get("row_since") or {}, [], float(q.get("since") or 0)
         for x in js:
             hd, opt = bool(x.get("hold")), {}
             fl = (("h" if hd else "") + ("s" if x.get("share_gpu") else "") + ("V" if _S.is_hint_src(x.get("src")) else "")
@@ -1226,7 +1226,7 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
             if nm and (p, nm) in refs:
                 opt["nm"] = nm
             if nm and nm in rsm and _fin(rsm[nm]) and abs(float(rsm[nm]) - s0) >= 1.0:
-                opt["rs"] = int(round(float(rsm[nm])))
+                opt["rs"] = float(rsm[nm])
             core = [int(x.get("ngpu") or 0), round(float(x.get("vram") or 0.0), 2), round(float(x.get("ram") or 0.0), 2),
                     round(float(x.get("cpus") or 0.0), 2), x.get("excl"), x.get("tag"),
                     None if x.get("dur") is None else round(float(x["dur"]), 1),
@@ -2417,7 +2417,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 same_p = [c for c in avail if c["project"] == win_proj and ckeys[(c["lkey"], c["i"])][0][:2] == win_tier]
                 best = min(same_p, key=lambda c: (
                     (round(act_load[c["lkey"]][0], 4), act_load[c["lkey"]][1], round(c["s"]["vuse"], 4)),
-                    ckeys[(c["lkey"], c["i"])][0][5], c["lkey"], c["i"],
+                    ckeys[(c["lkey"], c["i"])][0][5], 0 if c["s"]["L"].get("_priv") else len(c["s"]["hosts"]), c["lkey"], c["i"],
                 ))
             else:
                 best = w0
