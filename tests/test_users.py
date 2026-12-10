@@ -625,46 +625,13 @@ class AdminTest(UsersBase):
 
 
 class PeopleTest(UsersBase):
-    """#19：账号对应的组内人员只认账号库的显式绑定（fleet_person）；#70 之前的账号由 migrate_people 一次迁过来。项目主人只经 owner_of 判。"""
+    """#19：账号对应的组内人员只认账号库的显式绑定（fleet_person）。项目主人只经 owner_of 判。"""
 
     def legacy(self, *names, role="user"):
-        """直接写几条 #70 之前的账号（没有 fleet_person 键）。"""
+        """直接写几条无 fleet_person 键的账号。"""
         with U._edit() as d:
             for n in names:
                 d["users"][n] = {"role": role, "pw": None, "setup": None, "t": T0, "by": "旧版"}
-
-    def test_migrate_legacy_accounts_once(self):
-        from labmon import fleetboot as FB
-        from labmon.state import file_sig, save_json, state_dir
-        self.admin()                                                 # 已有绑定的：不动
-        for p in ("ALICE", "Bob", "Eve"):
-            FB.set_person(p, create=True, roster_only=True)
-        hosts = Path(os.environ["LABMON_HOSTS"])
-        hosts.write_text('[fleet]\n\n[fleet.account_people]\n"admin.a" = "ALICE"\ne2 = "Eve"\n')
-        save_json(state_dir() / "snapshot.json", {"fleet": {"holders": [{"holder": "Carol"}]}})
-        self.legacy("admin.a", role="admin")
-        self.legacy("bob", "carol", "dave", "eve", "e2")
-        notes = U.migrate_people()
-        got = {n: u.get("fleet_person", "没有") for n, u in U._read()["users"].items()}
-        self.assertEqual(got, {"boss": "boss", "admin.a": "ALICE",        # 主机清单里写了对应
-                               "bob": "Bob", "carol": "Carol",             # 与组内人员、快照历史同名（沿用那边的拼写）
-                               "dave": None,                               # 只能落到账号名本身：不关联，留给 labmon user bind
-                               "eve": None, "e2": None})                   # 两个账号对上同一人：都不关联
-        self.assertEqual(len(notes), 7)                                    # 迁了的 6 个各一句，外加主机清单那段可以手删
-        self.assertTrue(any("labmon user bind dave" in n for n in notes))
-        self.assertIn("[fleet.account_people]", notes[-1])
-        self.assertEqual(len([r for r in records() if r.get("kind") == "account" and "迁移（#19）" in r["msg"]]), 6)
-        # 迁完不再读主机清单的对应与快照历史：拿掉它们，结果不变
-        hosts.write_text('[fleet]\n')
-        save_json(state_dir() / "snapshot.json", {})
-        self.assertEqual({n: U.person_of(n) for n in ("admin.a", "bob", "carol", "dave", "eve")},
-                         {"admin.a": ("ALICE", None), "bob": ("Bob", None), "carol": ("Carol", None), "dave": (None, None), "eve": (None, None)})
-        sig = file_sig(U.path())
-        self.assertEqual(U.migrate_people(), [])                           # 第二次：什么都不做、不写文件
-        self.assertEqual(file_sig(U.path()), sig)
-        FB.set_person("Dave", create=True, roster_only=True)
-        U.bind_person("dave", "Dave", "本机命令行")                          # 迁成不关联的照样能补绑定
-        self.assertEqual(U.person_of("dave"), ("Dave", None))
 
     def test_unbound_account_not_guessed_by_name(self):
         """迁完之后没有绑定的账号（手改过账号库的）不再按同名猜：与组内人员同名也不关联。"""

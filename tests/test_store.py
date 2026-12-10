@@ -469,10 +469,8 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
             self.assertEqual(cm.exception.code, 400)
             self.assertIn("未完成", cm.exception.msg)
 
-    def test_gpu_mine_no_u_overrides_running_and_adopt_cleans_existing_local(self):
-        """P3-1 与 P3-2 回归：
-        1) gpu_mine 中无 u 字段的已落盘用量行仍须盖过同运行 running 项（恢复 #54 语义）；
-        2) projects.adopt 在 SQLite 已有该项目 __local__ 行且存在旧 history.jsonl 时仍须彻底清除所有 __local__ 行。"""
+    def test_gpu_mine_no_u_overrides_running(self):
+        """P3-1 回归：gpu_mine 中无 u 字段的已落盘用量行仍须盖过同运行 running 项（恢复 #54 语义）。"""
         now = 1_750_055_000.0
         # P3-1：running 带 util_mean=90，但同一次运行已落盘无 u 字段的 usage 行
         glob_snap = {
@@ -496,27 +494,6 @@ class StoreQueryAndMultiUserCacheTest(_IsolatedStoreCase):
             C.gpu_mine("p1", ["h1"], glob_snap, now),
             "无 u 字段的用量行应盖过同运行的 running 项而非被 require_util 漏掉导致重复计入 running",
         )
-
-        # P3-2：库里已有 pa_adopt 的 __local__ 与 h1 行，同时旧 out_dir 也有含 __local__ 与 h2 的 history.jsonl
-        DB.append_history("pa_adopt", [
-            {"t": now - 300, "host": "__local__", "ok": True},
-            {"t": now - 200, "host": "h1", "ok": True},
-        ], keep_s=86400, t=now)
-        proj_dir = self.d / "proj_adopt"
-        old_out = proj_dir / "old_out"
-        _write_jsonl(old_out / ".labmon" / "history.jsonl", [
-            {"t": now - 250, "host": "__local__", "ok": True},
-            {"t": now - 100, "host": "h2", "ok": True},
-        ])
-        cfg_p = proj_dir / "monitor.toml"
-        cfg_p.write_text(
-            f'id = "pa_adopt"\ntitle = "迁移项目"\nout_dir = "{old_out.as_posix()}"\n[[hosts]]\nid = "h1"\n',
-            encoding="utf-8",
-        )
-        msg = PJ.adopt(str(cfg_p))
-        self.assertIsNotNone(msg)
-        hosts_left = [r["host"] for r in DB.read_history("pa_adopt")]
-        self.assertEqual(hosts_left, ["h1", "h2"])
 
     def test_sqlite_min_version_check_and_restore_refuses_existing_target(self):
         """P3-3 与 P3-5 回归：SQLite < 3.24 明确报错；restore_from 拒绝覆盖已存在活库。"""

@@ -3,7 +3,7 @@
     labmon serve [--port 8765] [--public-port P]
 
 - 项目从登记加载（<状态根>/projects/<id>/，projects.py，#161）：labmon project push 登记、archive 收起；运行中每轮全局采集前对齐（Server.sync），
-  经接口推上来的当场加上。以前 launchd plist 里的 -c 只在升级那次迁移用（projects.adopt）。
+  经接口推上来的当场加上。
 
 - 两个入口（#160），都只绑 127.0.0.1：内网入口（--port，Server，持有项目、采集线程与组内服务器这些状态）；
   给了 --public-port 另起公网入口（Listener，给隧道接，共用内网入口的状态）。平台操作按账号许可，部署等纯内网路由用 ROUTES 的 lan，公网入口回 404。
@@ -4296,12 +4296,10 @@ def safe_next(nxt: str) -> str:
 SCHED_ACTS = {"focus": ("focus", True), "unfocus": ("focus", False), "pause": ("pause", True), "resume": ("pause", False)}    # POST /sched/<动作>
 
 
-def serve(port: int, interval: int | None = None, public_port: int | None = None, legacy: list[str] = ()) -> int:
+def serve(port: int, interval: int | None = None, public_port: int | None = None) -> int:
     """起看板服务：内网入口绑 [server] 的 lan_bind（缺省 127.0.0.1）:port，配了证书就是 HTTPS；给了 public_port 另起公网入口，只绑 127.0.0.1（给隧道接）。
     两个端口都只由命令行给（labmon service 写进托管配置），哪台机器用哪个端口按那台的情况定（#165：dashboard-host 上 8765 被别的程序占着）。
-    都要登录（users.py）。项目按登记加载（Server.sync，#161）。[server] 写错、证书读不了、端口占着：记一行日志、退出码 2，不退回明文、不只开一半。
-    legacy：可删（#161 迁移）。部署时 launchctl kickstart -k 沿用 launchd 已加载的旧参数，服务带着以前的 -c 起来：没登记的先登记进来（projects.adopt），
-    之后 labmon service install 去掉 -c；那次部署做完就删这个参数（连同 __main__ 里传它的那行）。"""
+    都要登录（users.py）。项目按登记加载（Server.sync，#161）。[server] 写错、证书读不了、端口占着：记一行日志、退出码 2，不退回明文、不只开一半。"""
     try:
         conf = server_conf()
         DP.mark_start()
@@ -4311,19 +4309,6 @@ def serve(port: int, interval: int | None = None, public_port: int | None = None
     except (ConfigError, DI.Unavailable) as e:
         log(f"看板服务没起来：{e}")
         return 2
-    for c in legacy:
-        try:
-            note = PJ.adopt(c)
-        except Exception as e:  # noqa: BLE001 — 迁移出错只记下，别的项目照常
-            note = f"以前用 -c 加的 {c} 没登记进来：{e!r}"
-            log_events([{"kind": "project", "msg": note}])
-        if note:
-            log(note)
-    try:                                              # 可删（#19 迁移，users.migrate_people）：部署后主与备用各启动过一次就删这几行
-        for note in U.migrate_people():
-            log(note)
-    except Exception as e:  # noqa: BLE001 — 迁移出错只记下，服务照常起，下次启动再迁
-        log(f"账号的人员对应这次没迁（#19，下次启动再迁）：{e!r}")
     try:
         srv = Server((conf["lan_bind"], port), interval=interval, conf=conf)
         pub = Listener(("127.0.0.1", public_port), srv, conf["public_hosts"]) if public_port else None

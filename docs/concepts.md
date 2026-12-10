@@ -233,8 +233,6 @@
 
 [AGENTS.md「一个概念只有一处实现」第 3 条](../AGENTS.md#一个概念只有一处实现硬约束)允许暂留、到期就删的兼容代码（旧数据补不出来的留到期；能一次迁完的迁完就删）。删了的从这里一并去掉，新留的补进来：
 
-- #19 部署那次的迁移（`users.migrate_people` 与它用的旧对应规则 `users._legacy_people`、`serve.serve` 里调它的那几行：#70 之前的账号按主机清单 `[fleet.account_people]`、同名、快照历史认出的人写进账号库）：主与备用的看板服务各启动过一次就删。
-- #161 部署那次的迁移（把 launchd plist 里旧的 `-c` 登记进来：`projects.adopt`（连同 `OUT_NAMES`）、`serve.serve` 的 `legacy`、`service._read` 的 `legacy` 与 `service.install` 里迁移的几行、`__main__` 传 `legacy` 的那处）：部署后跑过一次 `labmon service install` 就删。
 - 2026-12-27 项目页旧快照缺 `hosts[].cpu` 的回退（`page.html` `cpuView` 回退读 `h.cpu_pct` / `cgroup.cpu_quota`）与旧状态缺 `cpu_h` 的回填（`collect._long_term`）：#208（2026-11-27）部署后活跃项目采过一轮即不再产生，2026-12-27 后可删。
 - 2026-12-28 人员页 30 天用量汇总跳过旧算力池借用方（`fleetview._by_person` 跳过 `POOL_LABEL`）：#212 阶段 1（2026-11-27）部署后 `hours/*.jsonl` 不再产生 `bw["算力池"]`，30 天统计窗口滑出即 2026-12-28 后可删。
 - 2026-12-28 `relaunch.json` 兼容读旧版纯浮点时间戳（`overview.relaunch`）：#236（2026-11-27）起写入 `{t, rc, err}`，下次拉起或清冷却即覆盖，2026-12-28 后可删。

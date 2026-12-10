@@ -1649,7 +1649,7 @@ def replace_history(project: str, rows: list[dict]) -> int:
 
 
 def delete_history(project: str, *, host: str | None = None) -> int:
-    """删除指定项目（或该项目下指定主机）的 history 行（供 projects.delete 与 adopt 清理使用）。"""
+    """删除指定项目（或该项目下指定主机）的 history 行（供 projects.delete 使用）。"""
     path = db_path()
     if not path.is_file():
         return 0
