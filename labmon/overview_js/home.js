@@ -1465,11 +1465,8 @@ const ioText = x => [x.cores_peak != null ? `CPU 峰值 ${g1(x.cores_peak)} 核`
 // 清单的 cpus=、io= 提示（运行中、等待中的任务带着）
 const hintText = x => [x.cpus != null ? `cpus=${x.cpus}` : null, x.io ? `io=${x.io}` : null].filter(Boolean).join(" ");
 const HINT_NOTE = "cpus= 进 CPU 记账，io= 只记录";
-// 内存估计的来源（#61 起 src 只指显存）。worker 接管的运行中任务沿用放行时的 est，#61 之前放行的没有 ram_src（那时内存与显存同一来源），
-// 跑完就没了：11-23 后可删回退，直接取 e.ram_src
-const ramSrc = e => e.ram_src || e.src;
-// 任务的资源估计一句（等待项与运行中任务的 est；旧 worker 没有 cpus）：内存与显存来源相同时只写一次
-const estText = e => `${ramSrc(e) === e.src ? `内存 ${g1(e.ram)} GiB、每卡显存 ${g1(e.vram)} GiB（${e.src}）` : `内存 ${g1(e.ram)} GiB（${ramSrc(e)}）、每卡显存 ${g1(e.vram)} GiB（${e.src}）`}${e.cpus != null ? `、CPU ${e.cpus} 核（${e.cpu_src}）` : ""}`;
+// 任务的资源估计一句（等待项与运行中任务的 est；旧 worker 没有 cpus）：内存（ram_src）与显存（src）来源相同时只写一次
+const estText = e => `${e.ram_src === e.src ? `内存 ${g1(e.ram)} GiB、每卡显存 ${g1(e.vram)} GiB（${e.src}）` : `内存 ${g1(e.ram)} GiB（${e.ram_src || ""}）、每卡显存 ${g1(e.vram)} GiB（${e.src}）`}${e.cpus != null ? `、CPU ${e.cpus} 核（${e.cpu_src}）` : ""}`;
 
 function jobDetail(j) {
   const u = j.use || {}, p = j.prog || {}, wg = u.with_gpu || [], wh = u.with_host || [], e = etaOf(j);
@@ -1859,7 +1856,7 @@ function memSegs(h) {
     if (resv > 0.2) {
       resvSum += resv;
       resvLines.push(anon ? `他人占用：记账还没占上的 ${g1(resv)} GiB`
-        : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est ? ramSrc(j.est) : ""}）`);
+        : `${j.name}：记账还没占上的 ${g1(resv)} GiB（按估计值预留：${j.est?.ram_src || ""}）`);
     }
   }
   const mp = memParts(m, jobs.reduce((a, j) => a + (j.use.ram || 0), 0)), anon = mp.anon;

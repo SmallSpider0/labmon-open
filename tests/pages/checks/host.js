@@ -220,10 +220,11 @@ module.exports = function register(ctx) {
     }
     const w = run(O, "waitingTable(D.hosts[0].status.waiting.map(x => ({...x, h: D.hosts[0]})), false)");
     has(tips(w), "CPU 8 核（同名 近 3 次峰值 ×1.1）"); has(w, "CPU 不够：要 8 核");
-    // #61：内存与显存的估计来源不同时分开写，相同时只写一次；没有 ram_src 的（#61 之前放行、被接管的）按同一来源
+    // #61：内存（ram_src）与显存（src）的估计来源不同时分开写，相同时只写一次
     has(tips(w), "内存 5.8 GiB（同队列 近 2 次峰值 ×1.1）、每卡显存 20.9 GiB（提示值）"); has(d, "估计 内存 5.8 GiB、每卡显存 20.9 GiB（同 tag 近 5 次峰值 ×1.1）");
     const rb = OV.hosts.flatMap(h => (h.status?.running || []).map(j => ({...j, h}))).find(j => j.name === "beta_eval_s7");
     has(run(O, `jobDetail(${JSON.stringify(rb)})`), "估计 内存 3.0 GiB、每卡显存 7.0 GiB（提示值）");
+    ok(run(O, 'estText({ram: 3, vram: 7, src: "提示值"})') === "内存 3.0 GiB（）、每卡显存 7.0 GiB（提示值）", "缺 ram_src 不应再回退读 src");
     const al = run(O, "alertsOf(D.hosts[0]).map(a => a.msg)").join("\n"); has(al, `beta_eval_s1 因 CPU 被挡 ${run(O, "dur(900)")}：CPU 不够`);
     ok(!al.includes("alpha_train_s2 因 CPU"), "没被 CPU 挡的也报了");
     ok(JSON.stringify(run(O, 'evk("io_suspect")')) === JSON.stringify(["读写拥塞嫌疑", "warn", "disk"]), "io_suspect 的名字与分类");
