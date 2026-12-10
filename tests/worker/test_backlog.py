@@ -2546,3 +2546,27 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
                 out, _ = self.m.backlog_sched(now, lists, {"A": va_in, "B": vb})
                 m_out = {e["name"]: round((e["t0"] - now) / 60, 1) for e in out}
                 self.assertEqual((m_out["co30"], m_out["next_pa"]), (0.0, 120.0))
+
+    def test_round5_future_book_row_ps_activation_and_nonmono_exit(self):
+        # Round 5 P2（4866799348 + 4866799345）：跨机非单调 durk(1/2/3)=60/120/60 退出换档 + 未来入卡 book 行激活 PS 结算与回传
+        now = T
+        # 1) 非单调 durk(1/2/3)=60/120/60：无其他无关队列时，同卡 10m/90m 既有任务在 10m 退出触发 k=3->2 减速 -> 100.0m
+        dk_nm = lambda k: {"min": 120.0 if 1.5 < k < 2.5 else 60.0}
+        v_nm = view((0, 48))
+        v_nm["jobs"] = [[now, now + 600, "e10", [0], [8000.0], 2.0, 1.0, 1, None, None, 0, 0, []],
+                        [now, now + 5400, "e90", [0], [8000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]
+        o_nm, _ = self.m.backlog_sched(now, [{"key": "q", "project": "pa", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("j_nm", 60, vram=8.0, durk=dk_nm)]}], {"h0": v_nm})
+        self.assertEqual(round((o_nm[0]["t1"] - now) / 60, 1), 100.0)
+        # 2) 未来本机计划行 plan30（t0=+30m, 独跑 60m, util=60%）入卡时与在跑共享任务 sh60(util=60%) 拼卡 -> sh60 66m 完工，plan30 96m 完工并回传 live_out
+        v_bk = {"cards": [[0, 48000.0, 48000.0, ""]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0], "tags": {}, "os": "Linux", "nrun": 0,
+                "jobs": [[now + 1800, now + 5400, "plan30", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]],
+                "job_util": {"0": 60}, "ps_d0": {"0": 3600}, "proj": {"0": "pa"}}
+        live_adj = {}
+        o_bk, _ = self.m.backlog_sched(now, [
+            {"key": "q1", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [dict(row("sh60", 60, vram=10.0), util=60.0)]},
+            {"key": "q2", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("big_v", 10, vram=40.0)]},
+        ], {"h0": v_bk}, live_out=live_adj)
+        m_bk = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in o_bk}
+        self.assertEqual((m_bk["sh60"], m_bk["big_v"][0]), ((0.0, 66.0), 96.0))
+        self.assertEqual(round((live_adj[("h0", 0)][0] - now) / 60, 1), 96.0)

@@ -1914,7 +1914,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         w.prep(req_co, t0, {})
         w.shared_peers = lambda q: {"t": {"take": True}}
         w.forecast([q_loc, q_sh], [req_co], {}, t0, self.m.POLICY)
-        self.assertEqual(w.shv.get("ps_d0"), {"0": 3600})
+        self.assertEqual(w.shv.get("ps_d0"), {"0": 3600, "1": 1800})
         # 1) 真实 w.shv 喂入 backlog_sched：co_s2 于 36m 退出后，r_s3 保持 66.0m、vram 回收保持 49.0m（绝非二次缩放为 61.0m / 44.0m）
         o_bl1, _ = self.m.backlog_sched(t0, [
             {"key": "q_dep", "project": "pc", "par": 1, "since": t0, "run": [], "hosts": ["t"], "jobs": [self._job("dep_r", 10.0, vram=10.0, deps=["pa/r_s3"])]},
@@ -1980,7 +1980,7 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         plan_j = {j["name"]: (round((j["t0"] - t0) / 60, 1), round((j["t1"] - t0) / 60, 1))
                   for ln in w.plan["lanes"] for j in ln["jobs"]}
         self.assertEqual((plan_j["r_run"][1], plan_j["j_dep"][0], plan_j["sh_co"]), (66.0, 66.0, (0.0, 36.0)))
-        self.assertEqual(w.shv.get("proj"), {"0": "pa"})
+        self.assertEqual(w.shv.get("proj"), {"0": "pa", "1": "pa"})
         # 2) P2-4866544564：借用机（含 held=True 与 away 时 held=False/guest=True）snapshot->shared_room 透传 kept=True 禁显存回收
         w.running.clear()
         w.info["gpus"][0]["used"], w.info["gpus"][0]["free"] = 0.0, 49140.0
@@ -1999,6 +1999,41 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
             o_sim, _ = self.m.simulate(t0, sim_g, [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": t0, "par": 2, "jobs": j_vt}], set())
             o_bl, _ = self.m.backlog_sched(t0, [{"key": "q", "project": "pa", "par": 2, "since": t0, "run": [], "hosts": ["g"], "jobs": j_vt}], {"g": sr_g})
             self.assertEqual((round((o_sim[1]["t0"] - t0) / 60, 1), round((o_bl[1]["t0"] - t0) / 60, 1)), (60.0, 60.0))
+
+    def test_round5_nonmono_exit_clock_and_book_row_ps_sync(self):
+        # Round 5 P2（4866799348 + 4866799345）：非单调 durk(1/2/3)=60/120/60 退出换档 + 空卡本机计划行 book PS 结算回传
+        now = 1_700_000_000.0
+        dk_nm = lambda k: {"min": 120.0 if 1.5 < k < 2.5 else 60.0}
+        init_j = [self._run("e10", now, now + 600, gpu="G0", vram_mb=8000.0),
+                  self._run("e90", now, now + 5400, gpu="G0", vram_mb=8000.0)]
+        o_nm, _ = self.m.simulate(now, self._snap(now, init_j),
+                                  [{"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now,
+                                    "jobs": [self._job("j_nm", 60.0, vram=8.0, durk=dk_nm)]}], set())
+        self.assertEqual(round((o_nm[0]["t1"] - now) / 60, 1), 100.0)
+        # 2) 空卡本机 60m 计划行 loc60(60%) + 本机依赖 j_dep(after=loc60) + 共享 sh30(60%) + 共享大显存 big_v(40G)
+        w, t0, rt = self.w, self.hosts.now(), self.d / "p_r5"
+        (rt / "jobs").mkdir(parents=True)
+        (rt / "jobs" / "loc.txt").write_text("loc60|true   # vram=10 est_min=60\nj_dep|true   # vram=4 est_min=20 after=loc60\n", encoding="utf-8")
+        (rt / "jobs" / "sh1.txt").write_text("sh30|true   # vram=10 est_min=30\n", encoding="utf-8")
+        (rt / "jobs" / "sh2.txt").write_text("big_v|true   # vram=40 est_min=10\n", encoding="utf-8")
+        q_loc = self.m.load_queue({"_slug": "ql", "root": str(rt), "jobs": "jobs/loc.txt", "project": "pa"})
+        q_s1 = dict(self.m.load_queue({"_slug": "qs1", "root": str(rt), "jobs": "jobs/sh1.txt", "project": "pb"}), shared="pool1")
+        q_s2 = dict(self.m.load_queue({"_slug": "qs2", "root": str(rt), "jobs": "jobs/sh2.txt", "project": "pc"}), shared="pool1")
+        for qx in (q_loc, q_s1, q_s2):
+            os.makedirs(qx["state"], exist_ok=True)
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A6000", "total": 49140.0, "used": 0.0, "free": 49140.0, "util": 0.0}],
+                  "mem": {"limit": 128.0, "anon": 16.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs"}
+        w.hist = [usage_row("loc60", "pa", t0 - 9000, t0 - 5400, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"]),
+                  usage_row("sh30", "pb", t0 - 5000, t0 - 3200, vram_peak=10240.0, ram_peak=4.0, gpu_util=60.0, gpus=["G0"])]
+        w.queue_durs([q_loc, q_s1, q_s2])
+        req_l = self.m.queue_req(q_loc, dict(w.qlists[q_loc["key"]][1][0][1], name="loc60", cmd="true"))
+        w.prep(req_l, t0, {})
+        w.shared_peers = lambda q: {"t": {"take": True}}
+        w.forecast([q_loc, q_s1, q_s2], [req_l], {}, t0, dict(self.m.POLICY, pool="pool1"))
+        self.assertEqual(round((w.ends[("pa", "loc60")] - t0) / 60, 1), 66.0)
+        pm = {j["name"]: (round((j["t0"] - t0) / 60, 1), round((j["t1"] - t0) / 60, 1))
+              for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual((pm["loc60"], pm["j_dep"][0], pm["sh30"], pm["big_v"][0]), ((0.0, 66.0), 66.0, (0.0, 36.0), 66.0))
 
 
 if __name__ == "__main__":
