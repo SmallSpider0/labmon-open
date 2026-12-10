@@ -677,8 +677,9 @@ function syncLine() {
   let sessHtml = "";
   if (canOps()) {
     if (rl === "tripped") sessHtml = ` · <span style="color:var(--bad)" ${tip(ss.tripped_why || "自动续登失败")}>自动续登已熔断</span> <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
+    else if (rl === "backoff") sessHtml = ` · <span style="color:var(--warn)" ${tip(reloginBackoffText(ss))}>${esc(reloginBackoffText(ss, {short: true}))}</span> <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
     else if (rl === "cooldown") sessHtml = ` · <span style="color:var(--warn)" ${tip(ss.cooldown_why || "防异地互踢冷却中")}>自动续登冷却中</span> <button class="lnk" data-fop="reconnect" ${dis}>立即重连</button>`;
-    else if (ss.logged_in) sessHtml = ` · 已登录平台 <button class="lnk" data-fop="logout" ${tip("忘掉看板手里的平台令牌（钥匙串里存的也删掉，并暂停后台自动抢登直到重连）")}>退出</button>`;
+    else if (ss.logged_in) sessHtml = ` · 已登录平台 <button class="lnk" data-fop="reconnect" ${dis} ${tip("强制刷新一次平台登录令牌（无验证码，不触发续租或关机）")}>${RCONN_BUSY ? "重连中…" : "重新连接"}</button> · <button class="lnk" data-fop="logout" ${tip("忘掉看板手里的平台令牌（钥匙串里存的也删掉，并暂停后台自动抢登直到重连）")}>退出</button>`;
     else if (rl === "manual_logout") sessHtml = ` · 已退出平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
     else sessHtml = ` · 未登录平台 <button class="lnk" data-fop="reconnect" ${dis}>重新连接</button>`;
   }
@@ -876,8 +877,8 @@ function autoOpsLink() {
   const cur = autoCur(), ss = fops().session || {}, onCnt = (cur.auto_relogin ? 1 : 0) + (cur.pool_auto_renew ? 1 : 0) + (cur.auto_renew ? 1 : 0) + (cur.auto_recover ? 1 : 0);
   const gdOn = (D.fleet.servers || []).filter(x => x.guard?.on).length;
   const rl = reloginState(ss, cur.auto_relogin);
-  const dotClr = rl === "tripped" ? "var(--bad)" : rl === "cooldown" ? "var(--warn)" : "var(--ok)";
-  const showDot = onCnt > 0 || rl === "tripped" || rl === "cooldown";
+  const dotClr = rl === "tripped" ? "var(--bad)" : (rl === "backoff" || rl === "cooldown") ? "var(--warn)" : "var(--ok)";
+  const showDot = onCnt > 0 || rl === "tripped" || rl === "backoff" || rl === "cooldown";
   return `<button class="btn" id="auto-ops-fleet" data-drw="${DH.auto()}" ${tip("打开「自动运维」抽屉：统一管理平台自动续登、保活守护、自动续租与平台异常停机自动拉起")}>${icon("shield")}自动运维 <span class="mut">${gdOn}</span>${showDot ? `<span class="cdot" style="background:${dotClr}"></span>` : ""}</button>`;
 }
 function autoOpsDrawer() {
@@ -899,9 +900,13 @@ function autoOpsDrawer() {
   const acSw = (k, title, sub) => `<div class="ao-sec-hd"><div><b>${title}</b><div class="sm mut">${sub}</div></div>
     <label class="sw"><input type="checkbox" role="switch" data-acsw="${k}" ${dr[k] ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""} aria-label="${title}"><i></i></label></div>`;
   const rlState = reloginState(ss, cur.auto_relogin);
-  const rlTripped = rlState === "tripped", rlCool = rlState === "cooldown", rlManualOut = rlState === "manual_logout";
-  const rlBadgeCls = rlTripped ? "b-bad" : rlCool || rlManualOut ? "b-warn" : cur.auto_relogin ? "b-ok" : "b-mute";
-  const rlBadgeTxt = rlTripped ? "自动续登 已熔断" : rlCool ? "自动续登 冷却中" : rlManualOut ? "平台已手动退出" : cur.auto_relogin ? "自动续登 已开" : "自动续登 已关";
+  const rlTripped = rlState === "tripped", rlBackoff = rlState === "backoff", rlCool = rlState === "cooldown", rlManualOut = rlState === "manual_logout";
+  const bo = rlBackoff ? reloginBackoffInfo(ss) : null;
+  const rlOnline = !!(ss.logged_in && ss.state !== "expired" && !rlTripped && !rlBackoff && !rlCool && !rlManualOut);
+  const rlBadgeCls = rlTripped ? "b-bad" : rlBackoff || rlCool || rlManualOut ? "b-warn" : cur.auto_relogin ? "b-ok" : "b-mute";
+  const rlBadgeTxt = rlTripped ? "自动续登 已熔断"
+    : rlBackoff ? (bo ? `自动续登 退避中 ${bo.attempts}/${bo.max}` : "自动续登 退避中")
+    : rlCool ? "自动续登 冷却中" : rlManualOut ? "平台已手动退出" : cur.auto_relogin ? "自动续登 已开" : "自动续登 已关";
   const untilN = finiteNum(ss.until), untilTs = safeTs(untilN);
   const reloginTs = safeTs(ss.relogin_at), probeTs = safeTs(ss.probe_t), coolTs = safeTs(ss.cooldown_until);
   const rTxt = reloginReasonText(ss.relogin_reason);
@@ -909,16 +914,23 @@ function autoOpsDrawer() {
     ["当前登录态", ss.logged_in && ss.state !== "expired"
       ? `在线${untilTs ? ` · ${untilTs} 到期（约剩 ${dur(Math.max(0, untilN - D.generated))}）` : ""}`
       : rlManualOut ? "已手动退出" : ss.state === "expired" ? `已失效${ss.lost_why ? `（${esc(ss.lost_why)}）` : ""}` : "未登录"],
+    ...(rlBackoff ? [["退避进度", esc(reloginBackoffText(ss))]] : []),
     ...(reloginTs ? [["最近续登", `${reloginTs}${rTxt ? ` · ${esc(rTxt)}` : ""}`]] : []),
     ...(probeTs ? [["最近探活", `${probeTs}${ss.probe_err ? ` · 异常：${esc(ss.probe_err)}` : " · 正常"}`]] : []),
   ];
   const rlAlert = rlTripped
-    ? `<div class="rn-err" role="alert">自动续登已熔断：${esc(ss.tripped_why || "自动登录失败")}（绝不自动重试，排查后点击「重新连接」恢复）</div>`
+    ? `<div class="rn-err" role="alert">自动续登已熔断：${esc(ss.tripped_why || "自动登录失败")}（确定性错误或退避耗尽，排查后点击「重新连接」恢复）</div>`
+    : rlBackoff
+    ? `<div class="rn-state warn" role="status">自动续登退避自愈中（${esc(reloginBackoffText(ss))}）；平台恢复后将自动重试，也可点击下方「立即重连」</div>`
     : rlCool
     ? `<div class="rn-state" role="status">防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${esc(ss.cooldown_why || "短时间内再次被踢下线")}</div>`
     : "";
-  const rlAct = ops && (rlTripped || rlCool || rlManualOut || !ss.logged_in)
-    ? `<div class="rn">${reconnectBtn(rlTripped ? "清除熔断并重连" : "立即重连", {pri: rlTripped, id: "ao-reconnect"})}</div>` : "";
+  const rlAct = ops
+    ? `<div class="rn">${reconnectBtn(rlTripped ? "清除熔断并重连" : rlOnline ? "重新连接" : "立即重连", {
+      pri: rlTripped,
+      id: "ao-reconnect",
+      hint: rlOnline ? "强制刷新一次平台登录令牌（无验证码，不触发续租或关机）" : "清熔断/退避/冷却并单次无感重连平台，不触发续租或关机",
+    })}</div>` : "";
   const rlErr = FERR ? `<div class="rn-err" role="alert">${esc(FERR)}</div>` : "";
   const flow = `<ol class="gd-flow">
       <li><b>GPU 连着空 ${esc(fops().guard?.idle_min ?? "—")} 分钟</b><span class="sm mut">没有实验也没有保活才算空。约 ${iv} 分钟探一次，有一次没探到就重新计时</span></li>
@@ -938,7 +950,7 @@ function autoOpsDrawer() {
     + `<div class="db ao-body" id="fleet-auto-ops">
       <div class="ao-tags"><span class="badge ${rlBadgeCls}">${rlBadgeTxt}</span><span class="chip">保活守护 ${gdOn} 台</span><span class="badge ${cur.pool_auto_renew ? "b-ok" : "b-mute"}">池自动续租 ${cur.pool_auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_renew ? "b-ok" : "b-mute"}">组内自动续租 ${cur.auto_renew ? "已开" : "已关"}</span><span class="badge ${cur.auto_recover ? "b-ok" : "b-mute"}">异常拉起 ${cur.auto_recover ? "已开" : "已关"}</span></div>
       <section class="ao-sec" id="ao-relogin">
-        ${acSw("auto_relogin", "平台自动续登（默认开启）", "复用已存平台密码定期探活并在临期或掉线时自动无感续登；单次失败即熔断绝不重试，短时间异地互踢自动冷却并熔断")}
+        ${acSw("auto_relogin", "平台自动续登（默认开启）", "复用已存平台密码定期探活并在临期或掉线时自动无感续登；确定性认证错误立即熔断，瞬态网络/5xx 故障按 1h → 2h → 4h 最多自动重试 3 次，短时间异地互踢自动冷却并熔断")}
         <div class="ao-grid">${acNum("auto_relogin_lead_h")}${acNum("auto_relogin_cool_min")}</div>
         ${kvHtml(rlKv)}${rlAlert}${rlAct}${rlErr}
       </section>
@@ -1032,7 +1044,9 @@ function poolsPop() {
   const btn = `<button class="btn" id="fleet-pools" data-fop="pools" aria-expanded="${open}" aria-haspopup="dialog" ${tip("查看平台各资源池规格与实时可用余量，支持只读刷新（无会话时自动无感登录）")}>${icon("server")}池余量</button>`;
   const body = !open ? "" : `<div class="pools-pop">
     <div class="sm mut">${safeTs(o.pools_t) ? `更新时间：${esc(safeTs(o.pools_t))}` : "尚未查询过平台余量"}</div>
-    ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已熔断（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>` : !logged ? `<div class="sm mut">当前无热登录态，点「刷新余量」将自动无感登录并刷新。</div>` : ""}
+    ${reloginState(ss) === "tripped" ? `<div class="pop-w sm">平台自动续登已熔断（${esc(ss.tripped_why || "登录失败")}），点「刷新余量」将尝试单次重连并刷新。</div>`
+      : reloginState(ss) === "backoff" ? `<div class="pop-w sm">平台自动续登退避中（${esc(reloginBackoffText(ss))}），点「刷新余量」将尝试单次重连并刷新。</div>`
+      : !logged ? `<div class="sm mut">当前无热登录态，点「刷新余量」将自动无感登录并刷新。</div>` : ""}
     ${POP.note ? `<div class="sm mut" role="status">${esc(POP.note)}</div>` : ""}
     ${POP.err ? `<div class="rn-err" role="alert">${esc(POP.err)}</div>` : ""}
     ${entries.length ? entries.map(poolCard).join("") : `<div class="sm mut">暂无资源池记录，请先点「刷新余量」或「与平台核对」。</div>`}

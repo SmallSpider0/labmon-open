@@ -4,20 +4,7 @@ const lanBar = () => LANOFF() ? `<div class="lanbar"><b>本机不在内网</b><s
   + `这期间不探测、不报掉线，统计里算没有数据；续租、换人等平台操作要回到内网再做。回到内网后下一轮采集自动恢复。</span></div>` : "";
 // 这台看板服务是备用（服务租约，#163）：各页顶上一条，说主是谁、何时能接管；数据停在当主时的最后一轮，写操作回 409
 const standbyBar = () => D.server?.role === "standby" ? `<div class="lanbar"><b>备用</b><span>${esc(D.server.say || "")}</span></div>` : "";
-// 首页平台登录态与自动续登状态唯一判定（#319、#750、#917）：#sessbar、顶栏胶囊、syncLine 与自动运维抽屉共用，全页任意时刻至多渲染 1 处 #home-reconnect
-const RELOGIN_REASONS = Object.assign(Object.create(null), {expiring: "临期续登", expired: "掉线续登", init: "启动登录", manual: "手动重连", op: "操作按需登录"});
-const reloginReasonText = k => (typeof k === "string" && k) ? (RELOGIN_REASONS[k] || k) : "";
-function reloginState(ss, autoOn = undefined) {
-  const s = ss || {};
-  const enabled = autoOn !== undefined ? !!autoOn : s.auto_relogin !== false;
-  if (s.tripped || s.relogin_state === "tripped") return "tripped";
-  const coolN = finiteNum(s.cooldown_until);
-  const coolTs = safeTs(coolN);
-  const inCool = !!(coolTs && coolN > D.generated);
-  if (inCool || (s.relogin_state === "cooldown" && coolN == null)) return "cooldown";
-  if (s.manual_logout || s.relogin_state === "manual_logout") return "manual_logout";
-  return enabled ? "ok" : "off";
-}
+// 首页平台登录态与自动续登状态汇总（#319、#750、#917、#934）：复用 common.js 唯一 reloginState / reloginBackoffText，全页任意时刻至多渲染 1 处 #home-reconnect
 function sessionMeta() {
   if (!canOps() || !D.fleet?.ops?.session) return null;
   const o = fops(), s = o.session || {}, ar = o.auto_renew || {}, rec = o.auto_recover || {}, st = s.state;
@@ -32,25 +19,27 @@ function sessionMeta() {
   const autoLabel = renewOn && rec.enabled ? "自动续租与自动拉起" : rec.enabled ? "自动拉起" : "自动续租";
   const autoReloginOn = s.auto_relogin !== false;
   const rlState = reloginState(s, autoReloginOn);
-  const tripped = rlState === "tripped", cool = rlState === "cooldown", manualOut = rlState === "manual_logout";
+  const tripped = rlState === "tripped", backoff = rlState === "backoff", cool = rlState === "cooldown", manualOut = rlState === "manual_logout";
   const expiring = st === "expiring";
   const lost = st === "expired" || (st === "none" && autoOn);
-  const barOn = tripped || cool || ((!autoReloginOn || manualOut) && (expiring || lost));
-  return {o, s, st, rlState, autoReloginOn, tripped, cool, manualOut, autoOn, autoLabel, expiring, lost, barOn};
+  const barOn = tripped || backoff || cool || ((!autoReloginOn || manualOut) && (expiring || lost));
+  return {o, s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, autoOn, autoLabel, expiring, lost, barOn};
 }
-function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect"} = {}) {
+function reconnectBtn(label = "重新连接", {pri = false, id = "home-reconnect", hint = "清熔断/退避/冷却并单次无感重连平台，不触发续租或关机"} = {}) {
   const o = fops(), dis = o.op?.active || RCONN_BUSY ? "disabled" : "";
-  return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip("清熔断/冷却并单次无感重连平台，不触发续租或关机")}>${esc(RCONN_BUSY ? "重连中…" : label)}</button>`;
+  return `<button type="button" class="btn mini-btn${pri ? " pri" : ""}"${id ? ` id="${esc(id)}"` : ""} data-fop="reconnect" ${dis} ${tip(hint)}>${esc(RCONN_BUSY ? "重连中…" : label)}</button>`;
 }
-// 首页与主机页顶部平台异常/熔断紧凑提示条（#319/#917）：仅在熔断、防互踢冷却或关闭自动续登/手动退出且需关注时展示；正常不占版面
+// 首页与主机页顶部平台异常/退避/熔断紧凑提示条（#319/#917/#934）：仅在熔断、瞬态退避、防互踢冷却或关闭自动续登/手动退出且需关注时展示；正常不占版面
 function sessionBar() {
   const m = sessionMeta();
   if (!m || !m.barOn) return "";
-  const {s, tripped, cool, manualOut, autoOn, autoLabel, expiring, lost} = m;
-  let cls = "lanbar", msg = "", act = reconnectBtn("重新连接", {pri: tripped || lost});
+  const {s, tripped, backoff, cool, manualOut, autoOn, autoLabel, expiring, lost} = m;
+  let cls = "lanbar", msg = "", act = reconnectBtn("重新连接", {pri: tripped || (!backoff && !cool && lost)});
   if (tripped) {
     cls = "lanbar bad";
     msg = `<b>平台自动续登已熔断</b><span>${esc(s.tripped_why || "自动登录失败")}；排查后点右侧重新连接恢复</span>`;
+  } else if (backoff) {
+    msg = `<b>平台自动续登退避中</b><span>${esc(reloginBackoffText(s))}；平台恢复后自动重试，也可点右侧重新连接</span>`;
   } else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
     const untilTxt = coolTs ? `（至 ${coolTs}）` : "";
@@ -67,16 +56,18 @@ function sessionBar() {
   }
   return `<div class="${cls}" id="sessbar">${msg}<span class="sp"></span>${act}${FERR ? `<div class="rn-err" role="alert" style="flex-basis:100%">${esc(FERR)}</div>` : ""}</div>`;
 }
-// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917）：正常在线静默展示，异常且顶部条未展开时提供一键无感重连
+// 总览顶栏与全部主机页标题行常驻平台登录态与自动续登胶囊（#750/#917/#934）：正常在线静默展示，退避态标黄，异常且顶部条未展开时提供一键无感重连
 function homeSessionPill() {
   const m = sessionMeta();
   if (!m) return "";
-  const {s, st, rlState, autoReloginOn, tripped, cool, manualOut, barOn} = m;
+  const {s, st, rlState, autoReloginOn, tripped, backoff, cool, manualOut, barOn} = m;
+  const bo = backoff ? reloginBackoffInfo(s) : null;
   const untilN = finiteNum(s.until), untilTs = safeTs(untilN);
   const rem = untilTs ? Math.max(0, untilN - D.generated) : null;
-  const cls = tripped || st === "expired" || (st === "none" && !manualOut && !cool) ? " bad"
-    : cool || manualOut || st === "expiring" ? " warn" : "";
+  const cls = tripped || (!backoff && (st === "expired" || (st === "none" && !manualOut && !cool))) ? " bad"
+    : backoff || cool || manualOut || st === "expiring" ? " warn" : "";
   const txt = tripped ? "平台续登 · 已熔断"
+    : backoff ? (bo ? `平台续登 · 退避中 ${bo.attempts}/${bo.max}` : "平台续登 · 退避中")
     : cool ? "平台续登 · 冷却中"
     : manualOut ? "平台登录 · 已退出"
     : st === "ok" ? `平台登录 · 剩 ${rem != null ? dur(rem) : "有效"}`
@@ -85,6 +76,7 @@ function homeSessionPill() {
     : "平台未登录";
   const tips = [];
   if (tripped) tips.push(`自动续登已熔断：${s.tripped_why || "自动登录失败"}`);
+  else if (backoff) tips.push(`自动续登退避自愈中：${reloginBackoffText(s)}`);
   else if (cool) {
     const coolTs = safeTs(s.cooldown_until);
     tips.push(`防异地互踢冷却中${coolTs ? `（至 ${coolTs}）` : ""}：${s.cooldown_why || "短时间内再次掉线"}`);
@@ -100,7 +92,7 @@ function homeSessionPill() {
   tips.push(`自动续登：${autoReloginOn ? `已开启（提前 ${s.lead_h ?? 12} 小时）` : "已关闭"}`);
   const rTxt = reloginReasonText(s.relogin_reason);
   if (reloginTs) tips.push(`最近续登：${reloginTs}${rTxt ? `（${rTxt}）` : ""}`);
-  const needAct = !barOn && (tripped || cool || manualOut || (!autoReloginOn && st !== "ok") || (st === "none" && rlState === "off"));
+  const needAct = !barOn && (tripped || backoff || cool || manualOut || (!autoReloginOn && st !== "ok") || (st === "none" && rlState === "off"));
   const act = needAct ? reconnectBtn("重连") : "";
   const errHtml = !barOn && FERR ? `<span class="rn-err" role="alert">${esc(FERR)}</span>` : "";
   return `<span class="psess${cls}" id="home-psess"><span class="psess-txt" ${tip(tips.join("\n"))}>${esc(txt)}</span>${act}${errHtml}</span>`;

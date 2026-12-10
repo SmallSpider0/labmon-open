@@ -3,7 +3,7 @@
 - 平台密码与登录令牌是“秘密”（secret，#164）：macOS 放钥匙串，Linux 放 600 权限的文件（~/.config/labmon/secrets/）。
   密码由维护者在看板服务那台机器上放一次：labmon secret set platform（不回显、不进命令行参数）。
   登录时取出后按页面同样的方式 RSA 加密（PKCS#1 v1.5，公钥取自平台前端 js/app.*.js），只发给平台；原文不打印、不写日志。
-- 平台会话由主看板低频探活并在临期、掉线或平台操作按需时自动取码完成无感续登；单次失败即熔断、不自动重试，防异地登录高频互踢。
+- 平台会话由主看板低频探活并在临期、掉线或平台操作按需时自动取码完成无感续登；按失败类型区分确定性错误立即硬熔断与瞬态故障长间隔（1h → 2h → 4h，最多 3 次）退避自愈，防异地登录高频互踢。
 - 共用账号下有别人的作业：动手前核对作业名、资源池、端口（与主机清单一致）才会停止或提交。
 - 别让平台当成脚本封号：请求头与网页一致（浏览器 UA、Origin、Referer），一次续租只登录一次，
   步骤之间像人点按钮一样隔几秒，等待时 20 秒查一次列表，出错不自动重试。
@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import getpass
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -22,6 +23,7 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -49,6 +51,10 @@ class AuthError(PlatformError):
 
 class Refused(PlatformError):
     """平台明确拒绝了这次请求（code 不是 0）：请求到了、没生效，不同于网络出错时不知道生效没有。"""
+
+
+class TransientError(PlatformError):
+    """瞬态平台或网络故障（网络超时/连接重置/DNS、HTTP 5xx、维护页非 JSON、偶发验证码空值等），自动续登可按长间隔有限次退避自愈。"""
 
 
 # ---------- RSA（只用标准库） ----------
@@ -374,8 +380,15 @@ class Client:
         self.http.addheaders = [("User-Agent", UA), ("Accept-Language", "zh-CN,zh;q=0.9")]
 
     def _get(self, url: str) -> str:
-        with self.http.open(url, timeout=self.timeout) as r:
-            return r.read().decode("utf-8", "replace")
+        try:
+            with self.http.open(url, timeout=self.timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if 500 <= int(getattr(e, "code", 0) or 0) <= 599:
+                raise TransientError(f"{url} 请求失败：{e}") from None
+            raise PlatformError(f"{url} 请求失败：{e}") from None
+        except (OSError, http.client.HTTPException) as e:
+            raise TransientError(f"{url} 请求失败：{e}") from None
 
     def call(self, method: str, path: str, body=None):
         hdr = {"Content-Type": "application/json;charset=UTF-8", "Accept": "application/json, text/plain, */*",
@@ -387,10 +400,14 @@ class Client:
         try:
             with self.http.open(req, timeout=self.timeout) as r:
                 d = json.loads(r.read())
-        except OSError as e:
+        except urllib.error.HTTPError as e:
+            if 500 <= int(getattr(e, "code", 0) or 0) <= 599:
+                raise TransientError(f"{path} 请求失败：{e}") from None
             raise PlatformError(f"{path} 请求失败：{e}") from None
+        except (OSError, http.client.HTTPException) as e:
+            raise TransientError(f"{path} 请求失败：{e}") from None
         except ValueError:
-            raise PlatformError(f"{path} 返回的不是 JSON") from None
+            raise TransientError(f"{path} 返回的不是 JSON") from None
         if str(d.get("code")) == "-2":
             raise AuthError(f"平台登录已失效（{d.get('msg') or '令牌失效'}）：可能有人在网页上登录了这个账号")
         if str(d.get("code")) != "0":
@@ -401,18 +418,18 @@ class Client:
         html = self._get(self.base + "/")
         m = re.search(r'src="?(/?js/app[.\w]*\.js)', html)
         if not m:
-            raise PlatformError("平台首页里找不到 js/app.*.js")
+            raise TransientError("平台首页里找不到 js/app.*.js")
         js = self._get(self.base + "/" + m.group(1).lstrip("/"))
         k = re.search(r"MI[A-Za-z0-9+/]{100,}={0,2}", js)        # SubjectPublicKeyInfo 的 base64
         if not k:
-            raise PlatformError("平台前端里找不到 RSA 公钥")
+            raise TransientError("平台前端里找不到 RSA 公钥")
         return rsa_public_key(k.group(0))
 
     def captcha(self) -> str:
         d = self.call("GET", "/user/captchaImage")
         code = d.get("verifyCode") if isinstance(d, dict) else d
         if not code:
-            raise PlatformError("没取到验证码")
+            raise TransientError("没取到验证码")
         return str(code)
 
     def login(self, user: str, password: str, code: str) -> None:

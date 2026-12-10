@@ -2458,3 +2458,44 @@ function etaDurRangeText(etaTs, etaHi, now) {
   if (a > t && dur(a - t) === dHi) return base;
   return `${base} ~ ${dHi}`;
 }
+
+// 平台自动续登状态与退避自愈唯一判定与文案（#917、#934）：顶栏胶囊、首页提示条、syncLine、池余量弹窗与自动运维抽屉共用
+const RELOGIN_REASONS = Object.assign(Object.create(null), {expiring: "临期续登", expired: "掉线续登", init: "启动登录", manual: "手动重连", op: "操作按需登录"});
+const reloginReasonText = k => (typeof k === "string" && k) ? (RELOGIN_REASONS[k] || k) : "";
+function reloginBackoffInfo(ss) {
+  const s = ss && typeof ss === "object" ? ss : {};
+  const b = s.backoff && typeof s.backoff === "object" ? s.backoff : null;
+  if (!b) return null;
+  const attN = finiteNum(b.attempts), maxN = finiteNum(b.max_attempts);
+  const attempts = attN != null && attN > 0 ? Math.round(attN) : 0;
+  if (!attempts) return null;
+  const max = maxN != null && maxN > 0 ? Math.round(maxN) : 3;
+  const nextN = finiteNum(b.next_retry_at);
+  const nextTs = safeTs(nextN);
+  const atTs = safeTs(b.at);
+  const err = typeof b.last_error === "string" ? b.last_error.trim() : "";
+  return {attempts, max, nextAt: nextN, nextTs, atTs, err};
+}
+function reloginState(ss, autoOn = undefined, now = undefined) {
+  const s = ss && typeof ss === "object" ? ss : {};
+  const enabled = autoOn !== undefined ? !!autoOn : s.auto_relogin !== false;
+  const curT = finiteNum(now) ?? (typeof D !== "undefined" ? finiteNum(D?.generated) : null) ?? 0;
+  if (s.tripped || s.relogin_state === "tripped") return "tripped";
+  const coolN = finiteNum(s.cooldown_until);
+  const coolTs = safeTs(coolN);
+  const inCool = !!(coolTs && coolN > curT);
+  if (inCool || (s.relogin_state === "cooldown" && coolN == null)) return "cooldown";
+  if (s.manual_logout || s.relogin_state === "manual_logout") return "manual_logout";
+  const bo = reloginBackoffInfo(s);
+  if (enabled && (s.relogin_state === "backoff" || bo)) return "backoff";
+  return enabled ? "ok" : "off";
+}
+function reloginBackoffText(ss, {short = false} = {}) {
+  const bo = reloginBackoffInfo(ss);
+  const cnt = bo ? `${bo.attempts}/${bo.max}` : "";
+  if (short) return cnt ? `自动续登退避中（${cnt}）` : "自动续登退避中";
+  const head = cnt ? `已尝试 ${cnt} 次，` : "";
+  const nextPart = bo?.nextTs ? `下次自动重试 ${bo.nextTs}` : "即将自动重试";
+  const errPart = bo?.err ? `：${bo.err}` : "";
+  return `${head}${nextPart}${errPart}`;
+}

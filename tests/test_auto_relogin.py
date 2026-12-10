@@ -1,16 +1,19 @@
-"""Issue #917 平台自动续登（定期探活、临期无感续登、单飞锁、防互踢冷却与单次失败熔断、移除手动补登/验证码）离线测试。
+"""Issue #917/#934 平台自动续登（定期探活、临期无感续登、单飞锁、防互踢冷却、按失败类型二分退避自愈与硬熔断）离线测试。
 
     LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 python3.11 -m unittest tests.test_auto_relogin -v
 """
 from __future__ import annotations
 
 import base64
+import http.client
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -183,8 +186,9 @@ class AutoReloginTest(MediumTest):
         now = 1_800_000_000.0
         cases = [
             ("no_password", None, None, "no_password", 0),
-            ("login_fail", "pw", "login_fail", "error", 2),
-            ("network", "pw", "net_err", "error", 0),
+            ("login_fail", "pw", "login_fail", "auth_refused", 2),
+            ("auth_err", "pw", "auth_err", "auth_error", 0),
+            ("http_403", "pw", "http_403", "error", 0),
             ("short_token", "pw", "short_jwt", "short_token", 2),
         ]
         for name, pw, mode, exp_kind, exp_calls in cases:
@@ -196,30 +200,15 @@ class AutoReloginTest(MediumTest):
                 cfg = self._cfg(auto_relogin=True, auto_renew=True)
                 if pw:
                     P.set_secret("platform", "u", pw)
-                factory = None
-                if mode == "login_fail":
-                    self.plat.fail["/user/login"] = "密码错误或账号锁定"
-                elif mode == "net_err":
-                    def factory(url):
-                        c = P.Client(url)
-                        c.captcha = mock.Mock(side_effect=OSError("connection refused"))
-                        return c
-                elif mode == "short_jwt":
-                    def factory(url):
-                        c = P.Client(url)
-                        orig_login = c.login
-                        def _short_login(u, p, code):
-                            orig_login(u, p, code)
-                            c.token = _jwt_with_exp(now + 120)
-                        c.login = _short_login
-                        return c
+                factory = self._deterministic_fail_factory(mode, now)
                 r1 = FO.auto_relogin_tick(cfg, t=now, client_factory=factory)
                 self.assertEqual(r1["action"], "failed")
                 self.assertEqual(len(self._login_calls()), exp_calls)
                 sess = FO.session(now, cfg)
                 self.assertEqual((sess["tripped"], sess["relogin_state"], sess["tripped_kind"]), (True, "tripped", exp_kind))
+                self.assertIsNone(sess["backoff"])
                 mark2 = len(self.plat.calls)
-                for step in (60, 600, 3600):
+                for step in (60, 3600, 7200):
                     self.assertEqual(FO.auto_relogin_tick(cfg, t=now + step, client_factory=factory), {"action": "skip", "reason": "tripped"})
                 self.assertEqual(self._login_calls(mark2), [])
                 m1 = FO.session_notices(cfg, hosts=[], t=now + 60)
@@ -227,6 +216,34 @@ class AutoReloginTest(MediumTest):
                 self.assertIn("已熔断", m1[0])
                 self.assertNotIn("q7Wz", m1[0])
                 self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 600), [])
+
+    def _deterministic_fail_factory(self, mode: str | None, now: float):
+        if mode == "login_fail":
+            self.plat.fail["/user/login"] = "密码错误或账号锁定"
+            return None
+        if mode == "auth_err":
+            def factory(url):
+                c = P.Client(url)
+                c.captcha = mock.Mock(side_effect=P.AuthError("认证拒绝"))
+                return c
+            return factory
+        if mode == "http_403":
+            def factory(url):
+                c = P.Client(url)
+                c.captcha = mock.Mock(side_effect=urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"")))
+                return c
+            return factory
+        if mode == "short_jwt":
+            def factory(url):
+                c = P.Client(url)
+                orig_login = c.login
+                def _short_login(u, p, code):
+                    orig_login(u, p, code)
+                    c.token = _jwt_with_exp(now + 120)
+                c.login = _short_login
+                return c
+            return factory
+        return None
 
     def test_kick_storm_cooldown_then_trip(self):
         now = 1_800_000_000.0
@@ -711,6 +728,321 @@ class AutoReloginTest(MediumTest):
         self.assertIn("已熔断", str(cm.exception))
         self.assertEqual(self._login_calls(mark2), [])
         self.assertTrue(FO.session(now + 75, cfg)["tripped"])
+
+
+class ReloginBackoffTest(MediumTest):
+    """Issue #934：B 类瞬态故障 1h→2h→4h 退避自愈、推送降噪、并发 CAS 与在线态重连。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self.plat = FleetPlat(lag=0)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.plat.srv.server_close)
+        self.addCleanup(self.plat.srv.shutdown)
+        self.env = mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_SECRETS": str(self.d / "secrets"),
+            "LABMON_HOSTS": NO_HOSTS,
+            "LABMON_LAN": "on",
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False, manual_out_dir=None))
+
+    def _cfg(self, **extra) -> dict:
+        c = plat_fleet_cfg(self.plat.url)
+        c.update(extra)
+        return c
+
+    def _transient_factory(self, mode: str):
+        def factory(url):
+            c = P.Client(url)
+            if mode == "network":
+                c.captcha = mock.Mock(side_effect=TimeoutError("timed out"))
+            elif mode == "http_502":
+                err = urllib.error.HTTPError(url + "/api/user/captchaImage", 502, "Bad Gateway", {}, io.BytesIO(b""))
+                c.http.open = mock.Mock(side_effect=err)
+            elif mode == "html_maint":
+                class _Resp(io.BytesIO):
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+                c.http.open = mock.Mock(side_effect=lambda *a, **kw: _Resp(b"<html>maintenance</html>"))
+            elif mode == "captcha_empty":
+                c.call = mock.Mock(return_value={"verifyCode": ""})
+            elif mode == "captcha_expired":
+                c.captcha = mock.Mock(return_value="ab12")
+                c.login = mock.Mock(side_effect=P.Refused("/user/login：验证码已过期"))
+            return c
+        return factory
+
+    def test_b_class_transient_types_enter_backoff(self):
+        now = 1_800_000_000.0
+        for mode in ("network", "http_502", "html_maint", "captcha_empty", "captcha_expired"):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, {
+                "LABMON_STATE": str(self.d / f"st_{mode}"),
+                "LABMON_SECRETS": str(self.d / f"sec_{mode}"),
+            }):
+                FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
+                P.set_secret("platform", "u", "pw")
+                cfg = self._cfg(auto_relogin=True)
+                res = FO.auto_relogin_tick(cfg, t=now, client_factory=self._transient_factory(mode))
+                self.assertEqual(res["action"], "backoff")
+                self.assertEqual((res["attempts"], res["next_retry_at"]), (1, round(now + 3600)))
+                sess = FO.session(now, cfg)
+                self.assertEqual((sess["relogin_state"], sess["tripped"]), ("backoff", False))
+                self.assertEqual(sess["backoff"]["attempts"], 1)
+                self.assertEqual(sess["backoff"]["max_attempts"], 3)
+                # 退避窗口内不重复尝试
+                skip = FO.auto_relogin_tick(cfg, t=now + 1800, client_factory=self._transient_factory(mode))
+                self.assertEqual((skip["action"], skip["reason"]), ("skip", "backoff"))
+
+    def test_backoff_1h_2h_4h_schedule_and_escalate_to_tripped(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        fac = self._transient_factory("http_502")
+        # 初败 → 1h；第 1 次重试败 → +2h；第 2 次重试败 → +4h；第 3 次重试败 → 升级永久硬熔断
+        r0 = FO.auto_relogin_tick(cfg, t=now, client_factory=fac)
+        self.assertEqual((r0["action"], r0["attempts"], r0["next_retry_at"]), ("backoff", 1, round(now + 3600)))
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3599, client_factory=fac)["reason"], "backoff")
+        r1 = FO.auto_relogin_tick(cfg, t=now + 3600, client_factory=fac)
+        self.assertEqual((r1["action"], r1["attempts"], r1["next_retry_at"]), ("backoff", 2, round(now + 10800)))
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 10799, client_factory=fac)["reason"], "backoff")
+        r2 = FO.auto_relogin_tick(cfg, t=now + 10800, client_factory=fac)
+        self.assertEqual((r2["action"], r2["attempts"], r2["next_retry_at"]), ("backoff", 3, round(now + 25200)))
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 25199, client_factory=fac)["reason"], "backoff")
+        r3 = FO.auto_relogin_tick(cfg, t=now + 25200, client_factory=fac)
+        self.assertEqual(r3["action"], "failed")
+        sess = FO.session(now + 25200, cfg)
+        self.assertEqual((sess["relogin_state"], sess["tripped"], sess["tripped_kind"]), ("tripped", True, "backoff_exhausted"))
+        self.assertIsNone(sess["backoff"])
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 50000, client_factory=fac), {"action": "skip", "reason": "tripped"})
+        msgs = FO.session_notices(cfg, hosts=[], t=now + 25210)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("已熔断", msgs[0])
+
+    def test_backoff_second_retry_succeeds_and_clears_state(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        fac = self._transient_factory("network")
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now, client_factory=fac)["attempts"], 1)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3600, client_factory=fac)["attempts"], 2)
+        # 第 2 次重试（+3h）平台恢复：静默清零退避回到 ok
+        ok = FO.auto_relogin_tick(cfg, t=now + 10800)
+        self.assertEqual(ok, {"action": "ok", "reason": "init"})
+        sess = FO.session(now + 10800, cfg)
+        self.assertEqual((sess["logged_in"], sess["state"], sess["relogin_state"], sess["backoff"]), (True, "ok", "ok", None))
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 10810), [])
+
+    def test_backoff_escalates_immediately_on_deterministic_error(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now, client_factory=self._transient_factory("http_502"))["attempts"], 1)
+        self.plat.fail["/user/login"] = "账号已被锁定"
+        r1 = FO.auto_relogin_tick(cfg, t=now + 3600)
+        self.assertEqual(r1["action"], "failed")
+        sess = FO.session(now + 3600, cfg)
+        self.assertEqual((sess["relogin_state"], sess["tripped"], sess["tripped_kind"], sess["backoff"]), ("tripped", True, "auth_refused", None))
+
+    def test_backoff_push_noise_reduction_first_due_and_second(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        fac = self._transient_factory("http_502")
+        FO.auto_relogin_tick(cfg, t=now, client_factory=fac)
+        # 首败无 24h 临期主机：静默不推
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 60), [])
+        # 首败存在 24h 内临期主机：立即推 1 次并去重
+        F.edit_state("state.json", lambda d: d.__setitem__("a", {"started": round(now - 6.5 * 86400), "fails": 0, "down": False}))
+        m_due = FO.session_notices(cfg, hosts=[], t=now + 120)
+        self.assertEqual(len(m_due), 1)
+        self.assertIn("瞬态故障", m_due[0])
+        self.assertIn("临期主机", m_due[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 600), [])
+        # 清临期主机后第 2 次瞬态失败：立即推送且同轮去重
+        F.edit_state("state.json", lambda d: d.clear())
+        FO.auto_relogin_tick(cfg, t=now + 3600, client_factory=fac)
+        m2 = FO.session_notices(cfg, hosts=[], t=now + 3610)
+        self.assertEqual(len(m2), 1)
+        self.assertIn("第 2/3 次", m2[0])
+        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 4000), [])
+
+    def test_lock_busy_and_active_op_never_burn_backoff_attempts(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        FO.auto_relogin_tick(cfg, t=now, client_factory=self._transient_factory("network"))
+        self.assertEqual(FO.session(now, cfg)["backoff"]["attempts"], 1)
+        # 退避到期遇 _RELOGIN_LOCK 忙：不白烧重试次数
+        self.assertTrue(FO._RELOGIN_LOCK.acquire(blocking=False))
+        try:
+            self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3600), {"action": "skip", "reason": "busy"})
+            with self.assertRaises(FO.TransientBusyError):
+                FO._auto_login(cfg, reason="init", trigger="auto", t=now + 3600)
+        finally:
+            FO._RELOGIN_LOCK.release()
+        self.assertEqual(FO.session(now + 3600, cfg)["backoff"]["attempts"], 1)
+        # 退避到期遇在途平台操作：同样不白烧次数
+        with mock.patch.object(FO, "op", return_value={"active": True}):
+            self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3610), {"action": "skip", "reason": "op_active"})
+        self.assertEqual(FO.session(now + 3610, cfg)["backoff"]["attempts"], 1)
+
+    def test_inflight_transient_fail_respects_manual_logout_gen_cas(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        entered, release = threading.Event(), threading.Event()
+        def slow_fail_factory(url):
+            c = P.Client(url)
+            def _slow_cap():
+                entered.set()
+                release.wait(timeout=5)
+                raise TimeoutError("slow timeout")
+            c.captcha = _slow_cap
+            return c
+        out = {}
+        th = threading.Thread(target=lambda: out.update(FO.auto_relogin_tick(cfg, t=now, client_factory=slow_fail_factory)))
+        th.start()
+        self.assertTrue(entered.wait(timeout=5))
+        self.assertTrue(FO.logout("手动退出", manual=True, account="boss", t=now + 5))
+        release.set()
+        th.join(timeout=5)
+        self.assertEqual(out, {"action": "skip", "reason": "manual_logout"})
+        sess = FO.session(now + 10, cfg)
+        self.assertEqual((sess["relogin_state"], sess["manual_logout"], sess["backoff"], sess["tripped"]), ("manual_logout", True, None, False))
+
+    def test_standby_never_retries_and_expiring_preserves_live_cli(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True, auto_relogin_lead_h=12)
+        cli = P.Client(self.plat.url)
+        cli.token = _jwt_with_exp(now + 6 * 3600)
+        FO.SESS.update(cli=cli, at=round(now - 42 * 3600), user="u", tried=True, manual_out_dir=None)
+        r = FO.auto_relogin_tick(cfg, t=now, client_factory=self._transient_factory("http_502"))
+        self.assertEqual((r["action"], r["attempts"]), ("backoff", 1))
+        sess = FO.session(now + 60, cfg)
+        self.assertEqual((sess["logged_in"], sess["state"], sess["relogin_state"]), (True, "expiring", "backoff"))
+        self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 600)["reason"], "backoff")
+        # 备节点在退避到期时绝不自动重试也不推送
+        with mock.patch.object(LS, "primary", return_value=False):
+            self.assertEqual(FO.auto_relogin_tick(cfg, t=now + 3700), {"action": "skip", "reason": "standby"})
+            self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 3700), [])
+        self.assertEqual(FO.session(now + 3700, cfg)["backoff"]["attempts"], 1)
+
+    def test_online_and_backoff_reconnect_and_dual_order_view_isolation(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        # 1. backoff 态管理员点 reconnect 立即清零回到 ok
+        FO.auto_relogin_tick(cfg, t=now, client_factory=self._transient_factory("http_502"))
+        v1 = FO.reconnect(cfg, account="boss", t=now + 60)
+        self.assertEqual((v1["session"]["logged_in"], v1["session"]["relogin_state"], v1["session"]["backoff"]), (True, "ok", None))
+        tok1 = FO.SESS["cli"].token
+        # 2. 在线 ok 态点 reconnect 遇瞬态 502 不破坏健康会话；平台恢复后点 reconnect 强制换新令牌
+        with self.assertRaises(P.TransientError):
+            FO.reconnect(cfg, client_factory=self._transient_factory("http_502"), account="boss", t=now + 120)
+        self.assertEqual((FO.session(now + 120, cfg)["relogin_state"], FO.SESS["cli"].token), ("ok", tok1))
+        v2 = FO.reconnect(cfg, account="boss", t=now + 180)
+        self.assertEqual((v2["session"]["logged_in"], v2["session"]["relogin_state"]), (True, "ok"))
+        # 3. 真实上游 FO.view() 含 backoff 时，管理员↔普通用户双序隔离零泄露零污染
+        FO.logout("清会话", t=now + 200)
+        FO.auto_relogin_tick(cfg, t=now + 2100, client_factory=self._transient_factory("network"))
+        ov = {"generated": round(now + 2100), "hosts": [], "projects": [], "fleet": {"ops": FO.view(cfg, t=now + 2100), "servers": []}}
+        adm = U.Ident(name="boss", role="admin", scopes=frozenset(("admin", "read", "project")), via="token", key="k-a")
+        usr = U.Ident(name="amy", role="user", scopes=frozenset(("read", "project")), via="token", key="k-u")
+        u_first = U.view(usr, ov)
+        a_view = U.view(adm, ov)
+        u_second = U.view(usr, ov)
+        self.assertNotIn("ops", u_first.get("fleet") or {})
+        self.assertNotIn("ops", u_second.get("fleet") or {})
+        self.assertEqual(a_view["fleet"]["ops"]["session"]["relogin_state"], "backoff")
+        self.assertEqual(a_view["fleet"]["ops"]["session"]["backoff"]["attempts"], 1)
+
+    def test_manual_and_op_transient_fail_preserves_tripped_logout_cooldown(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True, auto_relogin_cool_min=120)
+        fac502 = self._transient_factory("http_502")
+        # 1. tripped（auth_refused）下 reconnect 与 refresh_pools 遇 502 绝不解熔断为 backoff
+        self.plat.fail["/user/login"] = "密码错误"
+        FO.auto_relogin_tick(cfg, t=now)
+        self.plat.fail.pop("/user/login", None)
+        with self.assertRaises(P.TransientError):
+            FO.reconnect(cfg, client_factory=fac502, account="boss", t=now + 60)
+        FO.refresh_pools(cfg, t=now + 120, client_factory=fac502, human=lambda: None)
+        s_trip = FO.session(now + 120, cfg)
+        self.assertEqual((s_trip["relogin_state"], s_trip["tripped"], s_trip["backoff"]), ("tripped", True, None))
+        # 2. manual_logout 下 reconnect/refresh_pools 遇 502 不篡改磁盘，重启清空内存后仍为 manual_logout
+        FO.logout("主动退出", manual=True, account="boss", t=now + 200)
+        with self.assertRaises(P.TransientError):
+            FO.reconnect(cfg, client_factory=fac502, account="boss", t=now + 260)
+        FO.refresh_pools(cfg, t=now + 320, client_factory=fac502, human=lambda: None)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
+        s_out = FO.session(now + 330, cfg)
+        self.assertEqual((s_out["relogin_state"], s_out["manual_logout"], s_out["backoff"]), ("manual_logout", True, None))
+        # 3. cooldown（120m）下 reconnect 遇 502 不缩短/覆写冷却
+        FO.logout("被踢1", mark_expired=True, lost_why="k1", t=now + 400)
+        FO.auto_relogin_tick(cfg, t=now + 410)
+        FO.logout("被踢2", mark_expired=True, lost_why="k2", t=now + 500)
+        rc = FO.auto_relogin_tick(cfg, t=now + 510)
+        self.assertEqual(rc["action"], "cooldown")
+        with self.assertRaises(P.TransientError):
+            FO.reconnect(cfg, client_factory=fac502, account="boss", t=now + 600)
+        s_cool = FO.session(now + 610, cfg)
+        self.assertEqual((s_cool["relogin_state"], s_cool["cooldown_until"], s_cool["backoff"]), ("cooldown", rc["until"], None))
+
+    def test_http_exception_bad_status_line_and_incomplete_read_enter_backoff(self):
+        now = 1_800_000_000.0
+        cases = [
+            ("call_bad_status", "open", http.client.BadStatusLine("HTTP/1.1")),
+            ("call_incomplete", "open", http.client.IncompleteRead(b"part")),
+            ("direct_bad_status", "captcha", http.client.BadStatusLine("eof")),
+        ]
+        for name, where, exc in cases:
+            with self.subTest(case=name), mock.patch.dict(os.environ, {
+                "LABMON_STATE": str(self.d / f"st_http_{name}"),
+                "LABMON_SECRETS": str(self.d / f"sec_http_{name}"),
+            }):
+                FO.SESS.update(cli=None, at=None, user=None, tried=True, manual_out_dir=None)
+                P.set_secret("platform", "u", "pw")
+                cfg = self._cfg(auto_relogin=True)
+                def factory(url, where=where, exc=exc):
+                    c = P.Client(url)
+                    if where == "open":
+                        c.http.open = mock.Mock(side_effect=exc)
+                    else:
+                        c.captcha = mock.Mock(side_effect=exc)
+                    return c
+                res = FO.auto_relogin_tick(cfg, t=now, client_factory=factory)
+                self.assertEqual((res["action"], res["attempts"]), ("backoff", 1))
+                self.assertEqual(FO.session(now, cfg)["relogin_state"], "backoff")
+
+    def test_auto_login_session_to_gen0_toctou_never_overwrites_manual_logout(self):
+        now = 1_800_000_000.0
+        P.set_secret("platform", "u", "pw")
+        cfg = self._cfg(auto_relogin=True)
+        orig_session = FO.session
+        fired = [False]
+        def _logout_after_first_session(t_now=None, c=None):
+            res = orig_session(t_now, c)
+            if not fired[0]:
+                fired[0] = True
+                FO.logout("窗口内手动退出", manual=True, account="boss", t=now + 1)
+            return res
+        with mock.patch.object(FO, "session", side_effect=_logout_after_first_session):
+            out = FO.auto_relogin_tick(cfg, t=now)
+        self.assertEqual(out, {"action": "skip", "reason": "manual_logout"})
+        sess = FO.session(now + 2, cfg)
+        self.assertEqual((sess["logged_in"], sess["manual_logout"], sess["relogin_state"]), (False, True, "manual_logout"))
+        self.assertIsNone(P.secret("platform-token", "u"))
 
 
 if __name__ == "__main__":
