@@ -24,7 +24,6 @@ from . import workerctl as W
 from .records import log_events
 from .state import snapshot
 from .worker import common as WC
-from .worker import deps as WD
 from .worker import ops as WOPS
 from .worker import pure as WP
 from .worker import queue as WQ
@@ -1599,7 +1598,7 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
     if before_name:
         if before_name in clean_names:
             raise QueueError(400, f"插前目标 {before_name} 不能与被迁任务同名")
-        item_deps = [(it["name"], WD.dep_keys(dict(it["job"], project=project))) for it in parsed_items]
+        item_deps = [(it["name"], WP.dep_keys(it["job"], project)) for it in parsed_items]
         dep_projs = {p for _, keys in item_deps for p, _, _ in keys}
         if dep_projs:
             dep_ctx = _dep_status_context(src, snap, projects=dep_projs)

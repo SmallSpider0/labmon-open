@@ -203,19 +203,6 @@ def _locked_state(st_dir):
         raise _OpError(503, "读不了清单的状态目录（%s），这次不改" % e)
 
 
-def dep_keys_full(cmd, project):
-    """从清单命令提取 [(依赖项目, 依赖任务, 是否 afterany)]（唯一复用 worker.pure.job_hints / job_key）。"""
-    h = _P.job_hints(cmd)
-    out = []
-    for a in h["deps"]:
-        p, n = _P.job_key(a, project)
-        out.append((p, n, False))
-    for a in h["deps_any"]:
-        p, n = _P.job_key(a, project)
-        out.append((p, n, True))
-    return out
-
-
 def _collect_disk_deps(project, root, jobs, parsed, cur, done, failed, peer_queues):
     """收集本清单及同域其他已登记清单的实盘依赖状态（复用 worker.pure.list_dep_marks）。"""
     m_done, m_failed, m_pending = _P.list_dep_marks([nm for _, nm, _, _ in parsed], done, failed, cur)
@@ -257,7 +244,7 @@ def rewrite_par_header(text, par):
 def check_cycle(text, project, done=(), failed=(), running=()):
     """检查单份清单内未完成任务的 after=/afterany= 依赖是否成环或并行窗口占满死锁（唯一实现）。
 
-    复用 worker.pure.parse_job_lines / list_par / job_hints / job_key / par_window_blocks；
+    复用 worker.pure.parse_job_lines / list_par / dep_keys / par_window_blocks；
     看板写前校验（queuectl.check_local_cycle）、SSH 远端执行与 Agent 本地执行统一调用本函数。
     """
     par = _P.list_par(text or "")
@@ -278,7 +265,7 @@ def check_cycle(text, project, done=(), failed=(), running=()):
     adj = {n: [] for n in order}
     deps_map = {}
     for n in wait_order:
-        for p, dn, _ in dep_keys_full(cmds[n], project):
+        for p, dn, _ in _P.dep_keys(cmds[n], project):
             if p == project and dn == n:
                 return "%s → %s（自依赖成环）" % (n, n)
             if p == project and dn in active and dn not in adj[n]:
@@ -767,7 +754,7 @@ def op_queue_reorder(cfg, **_ctx):
             )
             dep_blocked = []
             for n in names:
-                for dp, dn, anyok in dep_keys_full(first_row[n][1], project):
+                for dp, dn, anyok in _P.dep_keys(first_row[n][1], project):
                     st = dep_idx.get((dp, dn))
                     satisfied = (st == "done") or (anyok and st == "failed")
                     if not satisfied:

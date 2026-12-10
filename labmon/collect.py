@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_reasons, consumes, is_hold, job_hints, job_key, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -253,19 +253,6 @@ def _parse_queue_log(lines: list[str], tz_offset: int | float | None = None) -> 
     return jobs
 
 
-def _cmd_deps(deps: list[str], deps_any: list[str], pid: str) -> list[list[str]]:
-    """把 job_hints 解出的 deps/deps_any 经唯一 job_key 规范为与 plan['deps'] 一致的 [[项目, 任务(, 'any')]] 并去重保序。"""
-    out, seen = [], set()
-    for items, any_ok in ((deps, False), (deps_any, True)):
-        for a in items:
-            p, n = job_key(a, pid)
-            k = (p, n, any_ok)
-            if k not in seen:
-                seen.add(k)
-                out.append([p, n, "any"] if any_ok else [p, n])
-    return out
-
-
 def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None) -> tuple[dict, list[dict]]:
     eff_tz = tz_offset if tz_offset is not None else raw.get("tz_offset")
     log = _parse_queue_log(raw.get("log_tail", []), tz_offset=eff_tz)
@@ -284,7 +271,7 @@ def parse_gpu_queue(raw: dict, t: float, *, tz_offset: int | float | None = None
             ngpu = h["ngpu"]
         row = {"id": name, "est_min": j.get("est_min"), "dur": durs.get(name), "plan": plan.get(name), "ngpu": ngpu}
         if h and (h["deps"] or h["deps_any"]):
-            row["_raw_deps"] = (h["deps"], h["deps_any"])
+            row["_raw_deps"] = {"deps": h["deps"], "deps_any": h["deps_any"]}
         if f"{name}.done" in marks or f"{name}.failed" in marks:
             row["status"] = "done" if f"{name}.done" in marks else "failed"
             row["end_ts"] = lj.get("end") or marks.get(f"{name}.done") or marks.get(f"{name}.failed")
@@ -1919,8 +1906,8 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             j["dur_src"] = "等 %s 跑完" % "、".join(d[1] if d[0] == pid else f"{d[0]} 的 {d[1]}" for d in pl["deps"])
     elif raw_deps:
         # 无推演结果（已完成/失败、暂停/卡住/待核验、共享清单非推演态或不归 worker 管的队列）：
-        # 经唯一 job_hints + job_key 静态解析 deps，只用于时间线依赖连线与悬停说明，不写 wait、不改占位任务时长推演
-        j["deps"] = _cmd_deps(raw_deps[0], raw_deps[1], pid)
+        # 经唯一 worker.pure.dep_keys 静态解析 deps，只用于时间线依赖连线与悬停说明，不写 wait、不改占位任务时长推演
+        j["deps"] = [[p, n, "any"] if a else [p, n] for p, n, a in dep_keys(raw_deps, pid)]
     if d.get("k") is not None:                 # 各类任务的 实际/估时 汇到计划项（页面只看计划项的 ratios）
         x = work["ratios"].setdefault(j["group"], {}).setdefault(d["cls"], {"cls": d["cls"], "k": d["k"], "src": j["dur_src"], "open": False})
         x["open"] |= j["status"] in ("running", "queued")

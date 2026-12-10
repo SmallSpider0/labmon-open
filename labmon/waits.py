@@ -26,7 +26,7 @@ from .probe import par_dead_dep_stall
 from .state import cached_json, file_sig, load_json, save_json, snapshot, state_dir
 from .store import USAGE_KEEP_S
 from .worker.common import DEPS_ANY_CAP, DEP_STALE_S
-from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, cycle_wake_key, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, PAR_WIN_DEADLOCK_MARK, clean_dep_pairs, cycle_wake_key, filter_todo_lanes, job_key, list_path, on_shared_disk, path_key  # noqa: F401 — 与 worker 共用唯一实现
 
 JOB_CONFIRM = 2       # wait --job：没见过它在跑、排队就已结束、找不到、不会再跑的，要连着这么多份开始等之后写出的快照都这样才报（#135）
 LIVE_SLACK_S = 600    # wait --job 见过它在跑或排队后，早于那份快照这么久以上结束的用量记录才算以前跑的（#614）：generated 是整轮采集结束时刻，记录的 t 是那台容器的时钟，留一轮采集与几分钟时钟差
@@ -507,14 +507,14 @@ def board_deps_snapshot(
         if st is not None and st.get("t"):
             host_st_t = float(st["t"]) - host_skew
             host_age = max(0.0, t - host_st_t)
-            todo_list = [ln for ln in (st.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+            todo_list = filter_todo_lanes(st.get("todo"))
             host_caps = {str(x) for x in (st.get("caps") or []) if isinstance(x, str)}
         else:
             dl = e.get("dep_last") if isinstance(e.get("dep_last"), dict) else None
             if dl and dl.get("todo") and isinstance(dl.get("st_t"), (int, float)):
                 host_st_t = float(dl["st_t"])
                 host_age = max(0.0, t - host_st_t)
-                todo_list = [ln for ln in dl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                todo_list = filter_todo_lanes(dl.get("todo"))
                 host_caps = {str(x) for x in (dl.get("caps") or []) if isinstance(x, str)}
             elif hid in prev_hosts_map and not prev_hosts_map[hid].get("stopped"):
                 pe = prev_hosts_map[hid]
@@ -530,12 +530,12 @@ def board_deps_snapshot(
                     host_age = max(0.0, base_age + delta)
                     host_st_t = t - host_age
                     st = pst
-                    todo_list = [ln for ln in (pst.get("todo") or []) if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    todo_list = filter_todo_lanes(pst.get("todo"))
                     host_caps = {str(x) for x in (pst.get("caps") or []) if isinstance(x, str)}
                 elif pdl and pdl.get("todo") and isinstance(pdl.get("st_t"), (int, float)):
                     host_st_t = float(pdl["st_t"])
                     host_age = max(0.0, t - host_st_t)
-                    todo_list = [ln for ln in pdl["todo"] if isinstance(ln, dict) and ln.get("project") and ln.get("jobs")]
+                    todo_list = filter_todo_lanes(pdl.get("todo"))
                     host_caps = {str(x) for x in (pdl.get("caps") or []) if isinstance(x, str)}
         if host_age is None or host_age > DEP_STALE_S or (st is None and not todo_list):
             continue
@@ -715,14 +715,14 @@ def board_deps_snapshot(
                 clean_deps = {}
                 for dn, ds in raw_deps.items():
                     if isinstance(dn, str) and isinstance(ds, list):
-                        cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                        cds = clean_dep_pairs(ds)
                         if cds:
                             clean_deps[dn] = cds
                 raw_any = ln.get("deps_any") if isinstance(ln.get("deps_any"), dict) else {}
                 clean_any = {}
                 for dn, ds in raw_any.items():
                     if isinstance(dn, str) and isinstance(ds, list):
-                        cds = [[str(x[0]), str(x[1])] for x in ds if isinstance(x, (list, tuple)) and len(x) >= 2 and x[0] and x[1]]
+                        cds = clean_dep_pairs(ds)
                         if cds:
                             clean_any[dn] = cds
                 lane_row = {
