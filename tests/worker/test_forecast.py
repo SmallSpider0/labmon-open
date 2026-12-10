@@ -18,6 +18,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 
 from fixtures import Hosts, load_worker, usage_row, worker_module  # noqa: E402
 from helpers import UnitBase  # noqa: E402
+from tests.sizes import SmallTest  # noqa: E402
 
 
 class ForecastTest(UnitBase):
@@ -2393,6 +2394,315 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         eh_loc = w._calc_eta_hi(now, t_go, False, qs_loc, set(), {}, {}, {}, sim_kw, sb_hi_in, sb_hi_in, o_loc, {}, None, set())
         self.assertIn("q_loc", eh_loc)
         self.assertGreaterEqual(eh_loc["q_loc"] - max(e["t1"] for e in o_loc), 3500)
+
+
+class EtaP2cSimulateFluidTest(UnitBase, SmallTest):
+    """Issue #920 P2c 单机 simulate 混合流体推演 + Worker.forecast 协同 eta_hi / par_hints 验收。"""
+
+    def _sim_snap(self, ncards=4, *, cut=None):
+        return {"cards": [{"i": i, "uuid": f"G{i}", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False} for i in range(ncards)],
+                "ngpus": ncards, "os": "linux", "room": 256.0, "margin": 8.0, "limit": 256.0, "cpu_cap": 64.0, "cpu_room": 64.0,
+                "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(),
+                "unacct_info": {}, "kept": False, "guest": False, "who": "对方", "cut": cut}
+
+    def _j(self, name, dur=10.0, vram=20.0):
+        return {"name": name, "ngpu": 1, "vram": vram, "src": "提示值", "ram": 2.0, "ram_src": "提示值", "excl": None,
+                "tag": None, "dur": dur, "cut": dur * 1.2, "hold": False, "cpus": 1.0, "cpu_src": "提示值",
+                "deps": [], "deps_any": [], "gang": None, "cards": vram / 48.0}
+
+    def test_simulate_near_exact_and_far_fluid_accuracy_with_cut_and_book(self):
+        now = 1_000_000.0
+        F = self.m.forecast
+        # 1) 小队列与近景：与关闭流体纯 DES 逐秒等价
+        q_small = {"key": "qs", "kind": "queue", "project": "pa", "allowed": None, "par": 4, "since": now,
+                   "jobs": [self._j(f"s{i}", 10.0) for i in range(24)]}
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_s0, st_s0 = self.m.simulate(now, self._sim_snap(2), [q_small], set())
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_s1, st_s1 = self.m.simulate(now, self._sim_snap(2), [q_small], set())
+        self.assertEqual((o_s1, st_s1), (o_s0, st_s0))
+        # 2) 单机 4 卡 2000 任务大队列（含 book 与 cut 校验）：远快于预算且与纯 DES 误差 <= 5%
+        q_big = lambda: [{"key": "qb", "kind": "queue", "project": "pa", "allowed": None, "par": 8, "since": now,
+                          "jobs": [self._j(f"b{i}", 10.0) for i in range(2000)]}]
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_r, _ = self.m.simulate(now, self._sim_snap(4), q_big(), set())
+        bk = []
+        t0 = time.monotonic()
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_h, st_h = self.m.simulate(now, self._sim_snap(4), q_big(), set(), book=bk)
+        dt = time.monotonic() - t0
+        self.assertEqual((len(o_h), len(bk), st_h), (2000, 2000, {}))
+        self.assertLess(dt, 1.0)
+        er, eh = max(e["t1"] for e in o_r) - now, max(e["t1"] for e in o_h) - now
+        self.assertLessEqual(abs(eh - er) / max(1.0, er), 0.05)
+        # 3) 带 cut=4h：零任务越过 cut 且触发 stuck
+        cut_t = now + 4 * 3600.0
+        o_c, st_c = self.m.simulate(now, self._sim_snap(2), [{"key": "qc", "kind": "queue", "project": "pa", "allowed": None, "par": 4,
+                                                              "since": now, "jobs": [self._j(f"c{i}", 10.0) for i in range(200)]}], set(), cut=(cut_t, True))
+        self.assertTrue(o_c and "qc" in st_c)
+        self.assertTrue(all(e["t1"] <= cut_t + 1e-3 for e in o_c))
+
+    def test_forecast_fluid_with_eta_hi_and_par_hints_e2e(self):
+        # 真实 Worker.forecast 端到端：4 卡大队列（240 行）+ 外部占卡回归 -> 流体加速下 eta_hi 与 par_hints 同时准确生效
+        w, now = self.w, self.hosts.now()
+        w.info = {"os": "linux", "gpus": [
+            {"i": i, "uuid": f"G{i}", "name": "A100", "total": 48 * 1024.0, "used": 48 * 1024.0 if i >= 2 else 0.0,
+             "free": 0.0 if i >= 2 else 48 * 1024.0} for i in range(4)],
+            "mem": {"limit": 256.0, "anon": 4.0}, "cpu_quota": 64.0, "cpu_quota_src": "cfs"}
+        w.other["vram"] = {"G2": 48 * 1024.0, "G3": 48 * 1024.0}
+        w.other["unacct"] = {"G2": {"busy": True, "deduct": 48 * 1024.0}, "G3": {"busy": True, "deduct": 48 * 1024.0}}
+        rt = self.d / "proj_fluid"
+        (rt / "jobs").mkdir(parents=True, exist_ok=True)
+        lines = ["# labmon: par=4"] + [f"j{i}|true   # vram=30 est_min=15" for i in range(240)]
+        (rt / "jobs" / "q.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        q = self.m.load_queue({"_slug": "qf", "root": str(rt), "jobs": "jobs/q.txt", "project": "pa"})
+        os.makedirs(q["state"], exist_ok=True)
+        Path(w.p.press).parent.mkdir(parents=True, exist_ok=True)
+        prows = [{"t": now - (12 - i) * 300, "ext": {"v": {"2": 48000, "3": 48000}, "b": [2, 3]} if 2 <= i < 6 else {}} for i in range(12)]
+        Path(w.p.press).write_text("\n".join(json.dumps(r) for r in prows) + "\n", encoding="utf-8")
+        w.queue_durs([q])
+        w.running = {"qf|r0": {"key": "qf|r0", "lane": q["key"], "kind": "queue", "project": "pa", "name": "r0", "t0": now - 600,
+                               "gpus": ["G0"], "ngpu": 1, "est": {"vram": 30.0, "ram": 2.0, "cpus": 2.0, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值"},
+                               "est_min": 15.0, "use": {}, "q": q, "excl": None, "tag": None, "hold": False},
+                     "qf|r1": {"key": "qf|r1", "lane": q["key"], "kind": "queue", "project": "pa", "name": "r1", "t0": now - 600,
+                               "gpus": ["G1"], "ngpu": 1, "est": {"vram": 30.0, "ram": 2.0, "cpus": 2.0, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值"},
+                               "est_min": 15.0, "use": {}, "q": q, "excl": None, "tag": None, "hold": False}}
+        w.plan_key = None
+        fp_mod = w.forecast.__globals__["_P"]
+        orig_fp = fp_mod.fluid_plan
+        fl_hits = [0]
+        def spy_fp(*a, **kw):
+            fl_hits[0] += 1
+            return orig_fp(*a, **kw)
+        with mock.patch.object(fp_mod, "fluid_plan", side_effect=spy_fp):
+            w.forecast([q], [], {}, now, self.m.POLICY)
+        self.assertGreaterEqual(fl_hits[0], 1)
+        ln = next(x for x in w.plan["lanes"] if x.get("queue") == "jobs/q.txt")
+        self.assertEqual(len([j for j in ln["jobs"] if not j.get("run")]), 240)
+        self.assertIsNone(ln["stuck"])
+        self.assertIn("eta_hi", ln)
+        self.assertGreater(ln["eta_hi"], max(j["t1"] for j in ln["jobs"]))
+        # 同队列 4 卡全空且 par=2 时，流体协同 par_hints 正确给出提并发提速建议
+        w.other["vram"], w.other["unacct"] = {}, {}
+        for g in w.info["gpus"]:
+            g["used"], g["free"] = 0.0, 48 * 1024.0
+        (rt / "jobs" / "q.txt").write_text("\n".join(["# labmon: par=2"] + lines[1:]) + "\n", encoding="utf-8")
+        q2 = self.m.load_queue({"_slug": "qf", "root": str(rt), "jobs": "jobs/q.txt", "project": "pa"})
+        w.queue_durs([q2])
+        w.plan_key = None
+        w.forecast([q2], [], {}, now + 1, self.m.POLICY)
+        ln2 = next(x for x in w.plan["lanes"] if x.get("queue") == "jobs/q.txt")
+        ph = ln2.get("more")
+        self.assertIsNotNone(ph)
+        self.assertGreater(ph["n"], 2)
+        self.assertLess(ph["to"], ph["from"])
+
+    def test_simulate_par1_retiring_init_pq_zero_overlap_and_book_cards(self):
+        # 预审回归：单机双卡 par=1 + 初始 3m 错峰任务 -> 流体继承 init_pq 严守 max_conc <= 1 且 book.cards 对齐
+        now = 1_000_000.0
+        snap = self._sim_snap(2)
+        snap["jobs"] = [{"key": "init", "lane": "init", "name": "init0", "project": "px", "t0": now, "t1": now + 180.0,
+                         "gpus": ["G0"], "vram": {"G0": 30 * 1024.0}, "ram": 2.0, "cpu": 1.0, "excl": None, "tag": None, "hold": False, "cards": 1.0}]
+        qs = [{"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": now, "jobs": [self._j(f"a{i}", 10.0, 30.0) for i in range(80)]},
+              {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": now, "jobs": [self._j(f"b{i}", 10.0, 30.0) for i in range(80)]}]
+        bk = []
+        out, st = self.m.simulate(now, snap, qs, set(), book=bk)
+        self.assertEqual((len(out), len(bk), st), (160, 160, {}))
+        for lk in ("qa", "qb"):
+            evs = sorted([(e["t0"], 1) for e in out if e["lane"] == lk] + [(e["t1"], -1) for e in out if e["lane"] == lk])
+            cur = peak = 0
+            for _, d in evs:
+                cur += d
+                peak = max(peak, cur)
+            self.assertLessEqual(peak, 1)
+        self.assertTrue(all(abs(b["cards"] - 30.0 / 48.0) < 1e-4 for b in bk))
+
+    def test_fluid_durk_ck_zero_extra_base_name_calls(self):
+        # CI SharedScaleTest 回归：dur_k/_make_pk_durk 走 O(1) _fluid_ck 零额外 base_name 调用；同质队列命中流体且调用更少
+        w, now = self.w, self.hosts.now()
+        w.info = {"os": "linux", "gpus": [{"i": i, "uuid": f"G{i}", "name": "A100", "total": 48 * 1024.0, "used": 0.0, "free": 48 * 1024.0} for i in range(4)],
+                  "mem": {"limit": 256.0, "anon": 4.0}, "cpu_quota": 64.0, "cpu_quota_src": "cfs"}
+        ls_q = [self.hosts.queues({f"s{i}": [f"s{i}_j{k}_s0|true   # vram=16 est_min={40 + 7 * k}" for k in range(8)]}, f"p{i % 3}")[0] for i in range(10)]
+        for q in ls_q:
+            os.makedirs(q["state"], exist_ok=True)
+        self.hosts.usage("t", [usage_row(f"s{i}_j{k}_s0", f"p{i % 3}", now - 7200, now - 3600, root=str(ls_q[i]["root"]),
+                                         gpus=["G0"], vram_peak=16000.0, ram_peak=2.0, cores_peak=1.0, conc=1.0, est_min=40 + 7 * k)
+                               for i in range(10) for k in range(8)])
+        w.reload_hist()
+        w.queue_durs(ls_q)
+        views = {f"h{i}": {"cards": [[0, 48 * 1024.0, 48 * 1024.0, ""]], "ng": 1, "cap": 64.0, "cpu": 64.0,
+                           "mem": [256.0, 8.0, 256.0], "tags": {}, "os": "linux", "jobs": [], "nrun": 0, "model": "A100"} for i in range(2)}
+        fmod = w.forecast.__globals__
+        cmod, orig_bn, orig_fp = fmod["_C"], fmod["_C"].base_name, fmod["_P"].fluid_plan
+
+        def run_hetero(en):
+            w.durk.clear()
+            ls = []
+            for q in ls_q:
+                jbs = []
+                for nm, b in self.m.list_jobs(q):
+                    j = self.m.job_of(nm, b)
+                    dk = w.dur_k(dict(j, project=q["project"], q=q))
+                    d1 = dk(1)
+                    jbs.append(dict(j, dur=d1["min"], cut=d1["cut"], durk=dk, vram=16.0, src="历史", ram=2.0, ram_src="历史", cpus=1.0, cpu_src="历史", hold=False, cards=16.0 / 48.0))
+                ls.append({"key": q["key"], "project": q["project"], "par": 1, "since": now - 18000, "run": [], "hosts": ["h0", "h1"], "jobs": jbs})
+            cnt = [0]
+            with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), mock.patch.dict(fmod, {"FLUID_ENABLED": en}):
+                fmod["backlog_sched"](now, ls, views, pol=self.m.POLICY, use={}, cuse={})
+            return cnt[0]
+
+        self.assertLessEqual(run_hetero(True), run_hetero(False))
+        qh, = self.hosts.queues({"hom": ["# labmon: par=4"] + [f"exp_s{i}|true   # vram=30 est_min=15" for i in range(200)]}, "pa")
+        os.makedirs(qh["state"], exist_ok=True)
+        w.queue_durs([qh])
+        reqs = [self.m.queue_req(qh, self.m.job_of(nm, b)) for nm, b in self.m.list_jobs(qh)[:4]]
+        for rx in reqs:
+            w.prep(rx, now, {})
+
+        def run_hom(en):
+            w.durk.clear()
+            w.plan_key = None
+            cnt, fh = [0], [0]
+            with mock.patch.object(cmod, "base_name", side_effect=lambda x: (cnt.__setitem__(0, cnt[0] + 1), orig_bn(x))[1]), \
+                    mock.patch.object(fmod["_P"], "fluid_plan", side_effect=lambda *a, **kw: (fh.__setitem__(0, fh[0] + 1), orig_fp(*a, **kw))[1]), \
+                    mock.patch.dict(fmod, {"FLUID_ENABLED": en}):
+                w.forecast([qh], reqs, {}, now, self.m.POLICY)
+            return cnt[0], fh[0]
+
+        n_off, _ = run_hom(False)
+        n_on, fh_on = run_hom(True)
+        self.assertGreaterEqual(fh_on, 1)
+        self.assertLess(n_on, n_off)
+        dk_pk = fmod["_make_pk_durk"](15.0, 18.0, {"2": 1.5})
+        self.assertEqual(fmod["_fluid_dk_sig"]({"durk": dk_pk}), getattr(dk_pk, "_fluid_ck"))
+
+    def test_simulate_single_host_starve_wake_at_4h_matches_des(self):
+        # 复审回归（4872810312）：单机双卡 2 用户×400×10m par=8，use/cuse 0 vs 100 -> 流体在 14400s 精确唤醒用户 2
+        now = 1_000_000.0
+        F = self.m.forecast
+        pol = dict(self.m.POLICY, own={"p1": "u1", "p2": "u2"}, pw={"u1": 1.0, "u2": 1.0}, w={"p1": 1.0, "p2": 1.0})
+        mk_qs = lambda: [
+            {"key": "q1", "kind": "queue", "project": "p1", "allowed": None, "par": 8, "since": now,
+             "jobs": [self._j(f"a{i}", 10.0, 30.0) for i in range(400)]},
+            {"key": "q2", "kind": "queue", "project": "p2", "allowed": None, "par": 8, "since": now,
+             "jobs": [self._j(f"b{i}", 10.0, 30.0) for i in range(400)]},
+        ]
+        u0 = {"p1": 0.0, "p2": 100.0}
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_des, _ = self.m.simulate(now, self._sim_snap(2), mk_qs(), set(), pol=pol, use=u0, cuse=u0, horizon=86400 * 5)
+        fl_hits, orig_fp = [0], self.m.pure.fluid_plan
+        with mock.patch.object(F, "FLUID_ENABLED", True), \
+                mock.patch.object(self.m.pure, "fluid_plan", side_effect=lambda *a, **kw: (fl_hits.__setitem__(0, fl_hits[0] + 1), orig_fp(*a, **kw))[1]):
+            o_flu, st = self.m.simulate(now, self._sim_snap(2), mk_qs(), set(), pol=pol, use=u0, cuse=u0, horizon=86400 * 5)
+        self.assertEqual((len(o_flu), st), (800, {}))
+        self.assertGreaterEqual(fl_hits[0], 1)
+        p2_des = min(e["t0"] for e in o_des if e["project"] == "p2") - now
+        p2_flu = min(e["t0"] for e in o_flu if e["project"] == "p2") - now
+        self.assertEqual((p2_des, p2_flu), (14400.0, 14400.0))
+        for p in ("p1", "p2"):
+            ed = max(e["t1"] for e in o_des if e["project"] == p) - now
+            ef = max(e["t1"] for e in o_flu if e["project"] == p) - now
+            self.assertLessEqual(abs(ef - ed) / ed, 0.03)
+
+    def test_simulate_ortho_gpu_cpu_parallel_and_coupled_des_fallback(self):
+        # 复审回归（4872810330）：宽裕主机 GPU + 纯 CPU 拆正交虚拟域独立并行（<2% 误差）；紧 CPU/RAM 耦合安全退回精确 DES
+        now = 1_000_000.0
+        F = self.m.forecast
+        pol = dict(self.m.POLICY, own={"pg": "ug", "pc": "uc"}, pw={"ug": 1.0, "uc": 1.0}, w={"pg": 1.0, "pc": 1.0})
+        mk_qs = lambda n=400: [
+            {"key": "qg", "kind": "queue", "project": "pg", "allowed": None, "par": 8, "since": now,
+             "jobs": [dict(self._j(f"g{i}", 10.0, 20.0), ram=8.0, cpus=4.0) for i in range(n)]},
+            {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "par": 8, "since": now,
+             "jobs": [dict(self._j(f"c{i}", 10.0, 0.0), ngpu=0, ram=4.0, cpus=2.0, cards=0.0) for i in range(n)]},
+        ]
+        # 1) 宽裕主机（2 卡 64 核 256G RAM）：GPU 与纯 CPU 独立并行，绝不串行拖慢 GPU
+        s_wide = self._sim_snap(2)
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_d1, _ = self.m.simulate(now, s_wide, mk_qs(400), set(), pol=pol, horizon=86400 * 5)
+        fl_hits, orig_fp = [0], self.m.pure.fluid_plan
+        with mock.patch.object(F, "FLUID_ENABLED", True), \
+                mock.patch.object(self.m.pure, "fluid_plan", side_effect=lambda *a, **kw: (fl_hits.__setitem__(0, fl_hits[0] + 1), orig_fp(*a, **kw))[1]):
+            o_f1, st1 = self.m.simulate(now, s_wide, mk_qs(400), set(), pol=pol, horizon=86400 * 5)
+        self.assertEqual((len(o_f1), st1), (800, {}))
+        self.assertGreaterEqual(fl_hits[0], 1)
+        for p in ("pg", "pc"):
+            ed = max(e["t1"] for e in o_d1 if e["project"] == p) - now
+            ef = max(e["t1"] for e in o_f1 if e["project"] == p) - now
+            self.assertLessEqual(abs(ef - ed) / ed, 0.02)
+        # 2) 紧 CPU/RAM 主机（2 卡 16 核 48G RAM）：双向探针检出耦合，共存期安全回退精确 DES（GPU 完工严格逐秒等价）
+        s_tight = dict(self._sim_snap(2), room=48.0, limit=48.0, cpu_cap=16.0, cpu_room=16.0)
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_d2, _ = self.m.simulate(now, s_tight, mk_qs(160), set(), pol=pol, horizon=86400 * 5)
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_f2, st2 = self.m.simulate(now, s_tight, mk_qs(160), set(), pol=pol, horizon=86400 * 5)
+        self.assertEqual((len(o_f2), st2), (320, {}))
+        self.assertEqual(max(e["t1"] for e in o_f2 if e["project"] == "pg"), max(e["t1"] for e in o_d2 if e["project"] == "pg"))
+        # 3) 同主机双异构 GPU 规格共存也安全退回精确 DES
+        qs_2g = [
+            {"key": "q1", "kind": "queue", "project": "pg", "allowed": None, "par": 4, "since": now,
+             "jobs": [self._j(f"a{i}", 10.0, 20.0) for i in range(90)]},
+            {"key": "q2", "kind": "queue", "project": "pc", "allowed": None, "par": 4, "since": now,
+             "jobs": [self._j(f"b{i}", 15.0, 30.0) for i in range(90)]},
+        ]
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_d3, _ = self.m.simulate(now, s_wide, qs_2g, set(), pol=pol, horizon=86400 * 5)
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_f3, _ = self.m.simulate(now, s_wide, qs_2g, set(), pol=pol, horizon=86400 * 5)
+        self.assertEqual(max(e["t1"] for e in o_f3), max(e["t1"] for e in o_d3))
+
+    def test_simulate_starve_wake_no_own_and_same_owner_two_cpu_lanes(self):
+        # 复审回归（#715 #2/#3）：pol["own"]={} 与同人双纯 CPU 车道均须在 14400s 精确触发防饿死唤醒
+        now = 1_000_000.0
+        F = self.m.forecast
+        u0 = {"p1": 0.0, "p2": 100.0}
+        # 1) own={} 时各项目独立防饿死（不共用 None 桶）
+        pol_no = dict(self.m.POLICY, own={})
+        qs_no = lambda: [
+            {"key": "q1", "kind": "queue", "project": "p1", "allowed": None, "par": 8, "since": now, "jobs": [self._j(f"a{i}", 10.0, 30.0) for i in range(200)]},
+            {"key": "q2", "kind": "queue", "project": "p2", "allowed": None, "par": 8, "since": now, "jobs": [self._j(f"b{i}", 10.0, 30.0) for i in range(200)]},
+        ]
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_no, st_no = self.m.simulate(now, self._sim_snap(2), qs_no(), set(), pol=pol_no, use=u0, cuse=u0, horizon=86400 * 5)
+        self.assertEqual((len(o_no), st_no), (400, {}))
+        self.assertEqual(min(e["t0"] for e in o_no if e["project"] == "p2") - now, 14400.0)
+        # 2) 同人双纯 CPU 车道（无活跃 GPU，跨 tick 不互相抑制防饿死）
+        pol_c = dict(self.m.POLICY, own={"p1": "u1", "p2": "u1"})
+        qs_c = lambda: [
+            {"key": "q1", "kind": "queue", "project": "p1", "allowed": None, "par": 8, "since": now,
+             "jobs": [dict(self._j(f"c{i}", 10.0, 0.0), ngpu=0, ram=4.0, cpus=8.0, cards=0.0) for i in range(180)]},
+            {"key": "q2", "kind": "queue", "project": "p2", "allowed": None, "par": 8, "since": now,
+             "jobs": [dict(self._j(f"d{i}", 10.0, 0.0), ngpu=0, ram=4.0, cpus=8.0, cards=0.0) for i in range(180)]},
+        ]
+        s_c = dict(self._sim_snap(2), cpu_cap=16.0, cpu_room=16.0)
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_c, st_c = self.m.simulate(now, s_c, qs_c(), set(), pol=pol_c, use=u0, cuse=u0, horizon=86400 * 5)
+        self.assertEqual((len(o_c), st_c), (360, {}))
+        self.assertEqual(min(e["t0"] for e in o_c if e["project"] == "p2") - now, 14400.0)
+
+    def test_simulate_ortho_retiring_big_ram_never_exceeds_ram_cap(self):
+        # 复审回归（#715 #5）：高 RAM 退休 GPU 任务存活期间，正交纯 CPU 域必须退回等待该任务退休、严守物理 RAM 上限
+        now = 1_000_000.0
+        pol = dict(self.m.POLICY, own={"pg": "ug", "pc": "uc"})
+        g_jobs = ([dict(self._j(f"g{i}", 10.0, 30.0), ram=4.0, cpus=2.0) for i in range(12)]
+                  + [dict(self._j("big_ram", 20.0, 30.0), ram=56.0, cpus=2.0)]
+                  + [dict(self._j(f"g2_{i}", 10.0, 30.0), ram=4.0, cpus=2.0) for i in range(200)])
+        qs = [
+            {"key": "qg", "kind": "queue", "project": "pg", "allowed": None, "par": 8, "since": now, "jobs": g_jobs},
+            {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "par": 8, "since": now,
+             "jobs": [dict(self._j(f"c{i}", 10.0, 0.0), ngpu=0, ram=4.0, cpus=2.0, cards=0.0) for i in range(200)]},
+        ]
+        s_64 = dict(self._sim_snap(2), room=64.0, margin=0.0, limit=64.0, cpu_cap=64.0, cpu_room=64.0)
+        bk, fl_hits, orig_fp = [], [0], self.m.pure.fluid_plan
+        with mock.patch.object(self.m.pure, "fluid_plan", side_effect=lambda *a, **kw: (fl_hits.__setitem__(0, fl_hits[0] + 1), orig_fp(*a, **kw))[1]):
+            out, st = self.m.simulate(now, s_64, qs, set(), pol=pol, book=bk, horizon=86400 * 5)
+        self.assertEqual((len(out), st), (413, {}))
+        self.assertGreaterEqual(fl_hits[0], 1)
+        evs = sorted([(b["t0"], b["ram"]) for b in bk] + [(b["t1"], -b["ram"]) for b in bk])
+        cur = peak = 0.0
+        for _, dr in evs:
+            cur += dr
+            peak = max(peak, cur)
+        self.assertLessEqual(peak, 64.0 + 1e-6)
 
 
 if __name__ == "__main__":

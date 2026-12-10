@@ -129,8 +129,9 @@ class TestZipappBundle(unittest.TestCase):
         raw = W.worker_zipapp_bytes()
         dt = time.monotonic() - t0
         # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py + ka.sh（ZIP_DEFLATED level=9），
-        # #958 打包期无损剥离注释与 docstring 后降至约 309 KiB（<= 320 KiB），仍保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 < 2 秒
-        self.assertLessEqual(len(raw), 320 * 1024, f"zipapp 剥离注释与 docstring 后仍超过 320 KiB：{len(raw)} 字节")
+        # #958 打包期无损剥离注释与 docstring 后降至 ~309 KiB；合入 #920 P2a/P2b（#954）后 main 基线达 317.87 KiB（仅余 2.13 KiB），
+        # 合入 #920 P2c 双层混合流体推演后实测 ~330.7 KiB（阶段基线上调至 <= 360 KiB），仍严格保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 < 2 秒
+        self.assertLessEqual(len(raw), 360 * 1024, f"zipapp 剥离注释与 docstring 后仍超过 360 KiB：{len(raw)} 字节")
         self.assertLess(len(raw), 512 * 1024, f"zipapp 过大：{len(raw)} 字节")
         self.assertLess(dt, 2.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
@@ -235,7 +236,7 @@ class TestZipappBundleFullAudit(MediumTest):
     def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
         W._ZIPAPP_CACHE.clear()
         raw_fs = W.worker_zipapp_bytes(from_committed=False)
-        self.assertLessEqual(len(raw_fs), 320 * 1024, f"zipapp 超 320 KiB：{len(raw_fs)}")
+        self.assertLessEqual(len(raw_fs), 360 * 1024, f"zipapp 超 360 KiB：{len(raw_fs)}")
         self.assertLess(len(raw_fs), 512 * 1024)
         # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
         pkg_files = sorted(f"worker/{p.name}" for p in (W.HERE / "worker").glob("*.py") if p.is_file())

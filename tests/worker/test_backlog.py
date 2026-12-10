@@ -3396,3 +3396,289 @@ class EtaP2bPerfTest(UnitBase, MediumTest):
         dt = time.monotonic() - t0
         self.assertEqual((len(out), st), (800, {}))
         self.assertLess(dt, 5.0, f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
+
+
+class EtaP2cHybridFluidTest(UnitBase, SmallTest):
+    """Issue #920 P2c 双层混合推演（近景精确 DES + 远景批聚合/流体）正确性、拐点回切与精度验证。"""
+
+    def _bl_view(self, ncards, *, vram_gb=48.0, cut=None, model=None, ext_reg=None, blocked=()):
+        cards = [[i, vram_gb * 1024, 0.0 if i in blocked else vram_gb * 1024, "u" if i in blocked else ""] for i in range(ncards)]
+        return {"cards": cards, "ng": ncards, "cap": 64.0, "cpu": 64.0, "mem": [256.0, 8.0, 256.0], "tags": {}, "os": "linux",
+                "jobs": [], "nrun": 0, **({"cut": list(cut)} if cut else {}), **({"model": model} if model else {}),
+                **({"ext_reg": ext_reg} if ext_reg else {})}
+
+    def _cmp(self, lists_fn, views_fn, *, tol=0.05, **kw):
+        F = self.m.forecast
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_ref, s_ref = self.m.backlog_sched(T, lists_fn(), views_fn(), **kw)
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_hyb, s_hyb = self.m.backlog_sched(T, lists_fn(), views_fn(), **kw)
+        self.assertEqual((len(o_hyb), set(s_hyb)), (len(o_ref), set(s_ref)))
+        vs = views_fn()
+        er, eh = {}, {}
+        for e in o_ref:
+            er[e["lane"]] = max(er.get(e["lane"], 0.0), e["t1"] or 0.0)
+        for e in o_hyb:
+            self.assertTrue(e["t1"] is None or e["t1"] >= e["t0"])
+            cu = vs[e["host"]].get("cut")
+            if cu and e["t1"] is not None:
+                self.assertLessEqual(e["t1"], cu[0] + 1e-3)
+            eh[e["lane"]] = max(eh.get(e["lane"], 0.0), e["t1"] or 0.0)
+        for k in er:
+            err = abs((eh[k] - T) - (er[k] - T)) / max(1.0, er[k] - T)
+            self.assertLessEqual(err, tol, (k, err, er[k] - T, eh[k] - T))
+        return o_ref, o_hyb
+
+    def test_event_clock_forward_jump_and_fluid_core_invariants(self):
+        seen = []
+
+        def tk(t_now, push):
+            seen.append(t_now)
+            if t_now == T:
+                push(T + 100)
+                push(T + 500)
+                return T + 300.0
+            return False if t_now >= T + 500 else True
+
+        self.assertFalse(self.m.event_clock(T, tk, [T + 50, T + 200], end=T + 1000))
+        self.assertEqual(seen, [T, T + 300.0, T + 500])
+        self.assertTrue(self.m.event_clock(T, lambda tn, _p: T + 2000.0, (), end=T + 1000))
+        # fluid_plan：跨机 par=3 许可总和不超 3 + 欠账追平 t_catch
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {"ua": 1.0, "ub": 1.0}}
+        lanes = [
+            {"id": "qa", "project": "pa", "par": 3, "avail": 500, "hosts": {"h0": (4, 600.0, 1.0), "h1": (4, 600.0, 1.0)}, "since": T},
+            {"id": "qb", "project": "pb", "par": 8, "avail": 500, "hosts": {"h0": (4, 600.0, 1.0), "h1": (4, 600.0, 1.0)}, "since": T},
+        ]
+        pl = self.m.fluid_plan(lanes, {"h0": T, "h1": T}, T, T + 86400.0, pol, {"pa": 0.0, "pb": 20.0}, {"pa": 0.0, "pb": 20.0})
+        self.assertIsNotNone(pl)
+        self.assertLessEqual(sum(pl["permits"]["qa"].values()), 3)
+        self.assertLess(pl["t_jump"], T + 86400.0)
+        # fluid_emit_host：正交多规格独立并行发射（各规格同时从 T 起跑、单规格内零重叠）+ 远端 10^6 折叠块 O(M) 跳过
+        slots_sp = {"s1": [(T, 600.0, [{"i": 0}]), (T, 600.0, [{"i": 1}])], "s2": [(T, 900.0, [])]}
+        di, bi, _, em = self.m.fluid_emit_host(T + 7200.0, slots_sp, {"l1": ("s1", 600.0), "l2": ("s2", 900.0)}, {"l1": 8, "l2": 4}, {"l1": 2, "l2": 1})
+        self.assertEqual((em.get("l1"), em.get("l2")), (8, 4))
+        s1_ts = [(a, b) for lid, a, b, _ in di + bi if lid == "l1"]
+        s2_ts = sorted((a, b) for lid, a, b, _ in di + bi if lid == "l2")
+        self.assertEqual((min(a for a, _ in s1_ts), max(b for _, b in s1_ts)), (T, T + 2400.0))
+        self.assertEqual((s2_ts[0][0], s2_ts[-1][1]), (T, T + 3600.0))
+        self.assertTrue(all(s2_ts[i][1] <= s2_ts[i + 1][0] + 1e-6 for i in range(len(s2_ts) - 1)))
+        _, _, sk, em_big = self.m.fluid_emit_host(T + 100000.0, {"s1": [(T, 1.0, [{"i": 0}])]}, {"r": ("s1", 1.0)}, {"r": 10**6}, {"r": 1}, skip_done_lanes={"r"})
+        self.assertEqual((em_big["r"], sk["r"][0]), (100000, 100000))
+
+    def test_near_window_and_small_queue_exact_parity(self):
+        # 小队列（< FLUID_MIN_ROWS）与近景窗口（<= 30m）与纯 DES 逐秒完全等价
+        lists_fn = lambda: [
+            {"key": "q1", "project": "pa", "par": 4, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"a{i}", 10.0, vram=20.0) for i in range(30)]},
+            {"key": "q2", "project": "pb", "par": 2, "since": T + 5, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"b{i}", 12.0, vram=20.0) for i in range(15)]},
+        ]
+        views_fn = lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2)}
+        F = self.m.forecast
+        with mock.patch.object(F, "FLUID_ENABLED", False):
+            o_ref, s_ref = self.m.backlog_sched(T, lists_fn(), views_fn())
+        with mock.patch.object(F, "FLUID_ENABLED", True):
+            o_hyb, s_hyb = self.m.backlog_sched(T, lists_fn(), views_fn())
+        self.assertEqual((o_hyb, s_hyb), (o_ref, s_ref))
+
+    def test_fluid_milestones_drain_cut_ext_reg_and_deps(self):
+        # 1) 短车道清空提速；2) 借用机 cut 退场降速且零越界；3) 外部占用回归解锁提速；4) 下游 after= 精准唤醒
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {}}
+        self._cmp(
+            lambda: [{"key": "qs", "project": "pa", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"s{i}", 15.0, vram=20.0) for i in range(120)]},
+                     {"key": "ql", "project": "pb", "par": 8, "since": T + 1, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"l{i}", 15.0, vram=20.0) for i in range(420)]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2)}, pol=pol, cuse={},
+        )
+        self._cmp(
+            lambda: [{"key": "qc", "project": "pa", "par": 12, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"c{i}", 15.0, vram=20.0) for i in range(360)]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2, cut=(T + 5 * 3600, True))},
+        )
+        er = [int(T + 3 * 3600), [[0, 48 * 1024, 48 * 1024, 1], [1, 48 * 1024, 48 * 1024, 1]], 0.0, 0.0, 0]
+        self._cmp(
+            lambda: [{"key": "qe", "project": "pa", "par": 12, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"e{i}", 15.0, vram=20.0) for i in range(360)]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2, blocked=(0, 1), ext_reg=er)},
+        )
+        o_ref, o_hyb = self._cmp(
+            lambda: [{"key": "qa", "project": "pa", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"],
+                      "jobs": [row(f"a{i}", 15.0, vram=20.0) for i in range(320)] + [row("gate_end", 15.0, vram=20.0)]},
+                     {"key": "qb", "project": "pb", "par": 4, "since": T, "run": [], "hosts": ["h0", "h1"],
+                      "jobs": [row("down1", 30.0, vram=20.0, deps=["pa/gate_end"])]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2)},
+        )
+        d_ref = next(e for e in o_ref if e["name"] == "down1")
+        d_hyb = next(e for e in o_hyb if e["name"] == "down1")
+        g_hyb = next(e for e in o_hyb if e["name"] == "gate_end")
+        self.assertGreaterEqual(d_hyb["t0"], g_hyb["t1"] - 1e-6)
+        self.assertLessEqual(abs(d_hyb["t1"] - d_ref["t1"]) / max(1.0, d_ref["t1"] - T), 0.05)
+
+    def test_fluid_hetero_fair_weights_ps_and_priv_writeback(self):
+        # 异构型号 + 人员权重/欠账追平 + PS util=60 + 混合私有统一堆（含本机 priv_out 完整写回）
+        def dk_het(k, model=None):
+            b = 10.0 if model == "A100" else 20.0
+            return {"min": b, "cut": b * 1.2}
+        dk_het._has_model = True
+        self._cmp(
+            lambda: [{"key": "qh", "project": "pa", "par": 12, "since": T, "run": [], "hosts": ["hf", "hs"],
+                      "jobs": [row(f"h{i}", 15.0, vram=20.0, durk=dk_het) for i in range(360)]}],
+            lambda: {"hf": self._bl_view(2, model="A100"), "hs": self._bl_view(2, model="3090")},
+        )
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {"ua": 2.0, "ub": 1.0}}
+        self._cmp(
+            lambda: [{"key": "qa", "project": "pa", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"a{i}", 15.0, vram=20.0) for i in range(280)]},
+                     {"key": "qb", "project": "pb", "par": 8, "since": T + 1, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"b{i}", 15.0, vram=20.0) for i in range(280)]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2)},
+            pol=pol, use={"pa": 12.0, "pb": 0.0}, cuse={"pa": 12.0, "pb": 0.0},
+        )
+        self._cmp(
+            lambda: [{"key": "qp", "project": "pa", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"],
+                      "jobs": [dict(row(f"u{i}", 15.0, vram=20.0), util=60.0) for i in range(300)]}],
+            lambda: {"h0": self._bl_view(2), "h1": self._bl_view(2)},
+        )
+        pv0 = self.m.forecast._pack_priv([{"key": "qp0", "project": "priv0", "par": 4, "since": T, "jobs": [row(f"p_s{i}", 15.0, vram=20.0) for i in range(180)]}])
+        pv1 = self.m.forecast._pack_priv([{"key": "qp1", "project": "priv1", "par": 4, "since": T + 1, "jobs": [row(f"q_s{i}", 15.0, vram=20.0) for i in range(180)]}])
+        po_ref, po_hyb = {}, {}
+        pol_m = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "priv0": "uc", "priv1": "ud"}, "pw": {}}
+        v_fn = lambda: {"h0": dict(self._bl_view(2), priv=pv0), "h1": dict(self._bl_view(2), priv=pv1)}
+        l_fn = lambda: [{"key": "qs", "project": "pa", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"s{i}", 15.0, vram=20.0) for i in range(240)]}]
+        with mock.patch.object(self.m.forecast, "FLUID_ENABLED", False):
+            self.m.backlog_sched(T, l_fn(), v_fn(), pol=pol_m, cuse={}, priv_out=po_ref, priv_host="h0")
+        with mock.patch.object(self.m.forecast, "FLUID_ENABLED", True):
+            self.m.backlog_sched(T, l_fn(), v_fn(), pol=pol_m, cuse={}, priv_out=po_hyb, priv_host="h0")
+        self.assertEqual(len(po_hyb), 180)
+        pe_ref, pe_hyb = max(v["t1"] for v in po_ref.values()), max(v["t1"] for v in po_hyb.values())
+        self.assertLessEqual(abs(pe_hyb - pe_ref) / max(1.0, pe_ref - T), 0.05)
+
+    def test_fluid_gpar_and_card_cap_until_milestone_handoff(self):
+        # gpar_until 与 card_cap_until 解除拐点回切：到点解除限流/吃满后准确提速
+        pv = self.m.forecast._pack_priv([{"key": "qp", "project": "priv0", "par": 4, "wpar": 1, "gpar_until": T + 7200.0, "since": T,
+                                          "jobs": [row(f"g_s{i}", 15.0, vram=20.0) for i in range(180)]}])
+        v_fn = lambda: {"h0": dict(self._bl_view(2), priv=pv, cc={"0": 1, "1": 1}, cu={"0": T + 5400.0, "1": T + 5400.0})}
+        l_fn = lambda: [{"key": "qs", "project": "pa", "par": 4, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"s{i}", 15.0, vram=20.0) for i in range(200)]}]
+        self._cmp(l_fn, v_fn)
+
+    def test_fluid_init_pq_par1_cross_host_vrel_landing_and_unsorted_skip(self):
+        # 预审回归：1) 双机 par=1 跨机零超发；2) 着陆 t_jump 触发 V.own vrel 回收并加速 bound_it PS；3) skip_done_lanes 乱序槽位 + init_pq
+        views2 = {h: self._bl_view(1) for h in ("h0", "h1")}
+        ls2 = [{"key": "qa", "project": "pa", "par": 1, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"a{i}", 17.0, vram=30.0) for i in range(80)]},
+               {"key": "qb", "project": "pb", "par": 1, "since": T, "run": [], "hosts": ["h0", "h1"], "jobs": [row(f"b{i}", 13.0, vram=30.0) for i in range(80)]}]
+        o2, st2 = self.m.backlog_sched(T, ls2, views2)
+        self.assertEqual((len(o2), st2), (160, {}))
+        for lk in ("qa", "qb"):
+            evs = sorted([(e["t0"], 1) for e in o2 if e["lane"] == lk] + [(e["t1"], -1) for e in o2 if e["lane"] == lk])
+            cur = peak = 0
+            for _, d in evs:
+                cur += d
+                peak = max(peak, cur)
+            self.assertLessEqual(peak, 1)
+        # 2) 着陆 t_jump 触发 V.own vrel 回收并加速跨边界任务
+        snap_v = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+                  "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 32.0, "cpu_room": 32.0,
+                  "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方", "cut": None}
+        own0 = {"key": "own0", "lane": "own0", "name": "own0", "project": "px", "t0": T, "t1": T + 2000 * 60.0,
+                "gpus": ["G0"], "vram": {"G0": 20 * 1024.0}, "ram": 2.0, "cpu": 1.0, "excl": None, "tag": None,
+                "hold": False, "cards": 0.4, "util": 60.0, "reclaim": [[T + 805 * 60.0, "vram", 0.0]]}
+        v_vr = self.m.shared_room(snap_v, [own0], T, nrun=1, model="A100")
+        l_vr = lambda: [{"key": "qvr", "project": "pa", "par": 1, "since": T, "run": [], "hosts": ["h0"],
+                         "jobs": [dict(row(f"r{i}", 15.0, vram=25.0), util=60.0) for i in range(120)]}]
+        o_r, o_h = self._cmp(l_vr, lambda: {"h0": v_vr}, tol=0.01)
+        cross = [e for e in o_h if e["t0"] < T + 805 * 60.0 < e["t1"]]
+        self.assertTrue(cross and all((e["t1"] - e["t0"]) / 60.0 < 17.5 for e in cross))
+        # 3) skip_done_lanes 乱序槽位 + init_pq
+        sl = [(T + 1000.0, 60.0, [{"uuid": "c0", "i": 0}]), (T + 0.0, 60.0, [{"uuid": "c1", "i": 1}])]
+        _di, _bi, _sk, em1 = self.m.fluid_emit_host(T + 600.0, {"s": sl}, {"q": ("s", 60.0)}, {"q": 50}, {"q": 1}, skip_done_lanes={"q"})
+        self.assertEqual(em1, {"q": 10})
+        _di2, _bi2, sk2, em2 = self.m.fluid_emit_host(T + 600.0, {"s": sl}, {"q": ("s", 60.0)}, {"q": 50}, {"q": 1}, skip_done_lanes={"q"}, init_pq={"q": [T + 180.0]})
+        self.assertEqual((em2, sk2["q"][2]), ({"q": 7}, T + 180.0))
+
+    def test_backlog_ortho_gpu_cpu_parallel_and_coupled_des_fallback(self):
+        # 复审回归（4872810330）：多机 backlog_sched 正交 GPU + 纯 CPU 独立并行（<2% 误差）与紧 CPU/RAM 耦合退回精确 DES
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pg": "ug", "pc": "uc"}, "pw": {}}
+        mk_l = lambda n: [
+            {"key": "qg", "project": "pg", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"],
+             "jobs": [dict(row(f"g{i}", 10.0, vram=20.0), ram=8.0, cpus=4.0) for i in range(n)]},
+            {"key": "qc", "project": "pc", "par": 8, "since": T, "run": [], "hosts": ["h0", "h1"],
+             "jobs": [dict(row(f"c{i}", 10.0, vram=0.0), ngpu=0, ram=4.0, cpus=2.0, cards=0.0) for i in range(n)]},
+        ]
+        mk_v = lambda cpu, mem: {f"h{i}": {"cards": [[c, 48 * 1024.0, 48 * 1024.0, ""] for c in range(2)], "ng": 2,
+                                           "cap": cpu, "cpu": cpu, "mem": [mem, 8.0, mem], "tags": {}, "os": "linux", "jobs": [], "nrun": 0}
+                                 for i in range(2)}
+        o_r1, o_h1 = self._cmp(lambda: mk_l(240), lambda: mk_v(64.0, 256.0), tol=0.02, pol=pol, cuse={})
+        self.assertEqual((len(o_r1), len(o_h1)), (480, 480))
+        o_r2, o_h2 = self._cmp(lambda: mk_l(140), lambda: mk_v(16.0, 48.0), tol=0.01, pol=pol, cuse={})
+        self.assertEqual(max(e["t1"] for e in o_h2 if e["project"] == "pg"),
+                         max(e["t1"] for e in o_r2 if e["project"] == "pg"))
+
+    def test_backlog_init_pq_no_over_par_permit_rebalance_and_no_own_starve(self):
+        # 复审回归（#715 #1/#2/#4）：init_pq 不误弹守 par<=5、permits 整数规整同步重算 raw_h（<=2%）与 own={} 14400s 唤醒
+        views = {f"h{i}": self._bl_view(2) for i in range(2)}
+        mk_l = lambda: [
+            {"key": "lg", "project": "pg", "par": 3, "since": T, "run": [], "hosts": ["h0", "h1"],
+             "jobs": [dict(row(f"g{i}", 10.0, vram=30.0), ram=4.0, cpus=2.0) for i in range(250)]},
+            {"key": "lc", "project": "pc", "par": 5, "since": T, "run": [], "hosts": ["h0", "h1"],
+             "jobs": [dict(row(f"c{i}", 10.0, vram=0.0), ngpu=0, ram=4.0, cpus=2.0, cards=0.0) for i in range(250)]},
+        ]
+        pol1 = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pg": "ug", "pc": "uc"}, "pw": {}}
+        _, o_h = self._cmp(mk_l, lambda: views, tol=0.02, pol=pol1, cuse={})
+        for lk, plim in (("lg", 3), ("lc", 5)):
+            evs = sorted([(e["t0"], 1) for e in o_h if e["lane"] == lk] + [(e["t1"], -1) for e in o_h if e["lane"] == lk])
+            cur = peak = 0
+            for _, d in evs:
+                cur += d
+                peak = max(peak, cur)
+            self.assertLessEqual(peak, plim)
+        pol_no = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {}, "pw": {}}
+        l_no = [{"key": "q1", "project": "p1", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"a{i}", 10.0, vram=30.0) for i in range(200)]},
+                {"key": "q2", "project": "p2", "par": 8, "since": T, "run": [], "hosts": ["h0"], "jobs": [row(f"b{i}", 10.0, vram=30.0) for i in range(200)]}]
+        u0 = {"p1": 0.0, "p2": 100.0}
+        o_no, st_no = self.m.backlog_sched(T, l_no, {"h0": views["h0"]}, pol=pol_no, use=u0, cuse=u0, horizon=86400 * 5)
+        self.assertEqual((len(o_no), st_no), (400, {}))
+        self.assertEqual(min(e["t0"] for e in o_no if e["project"] == "p2") - T, 14400.0)
+
+
+class EtaP2cFluidPerfTest(UnitBase, MediumTest):
+    """Issue #920 P2c 大队列性能回归基准（4 机×12 卡 1600 / 5000 / 10000 任务，MediumTest）。"""
+
+    def _mk_cluster(self, nh, nc, nlanes, per_lane, dur, *, util=None):
+        views = {f"h{i}": {"cards": [[c, 48 * 1024.0, 48 * 1024.0, ""] for c in range(nc)], "ng": nc,
+                           "cap": 128.0, "cpu": 128.0, "mem": [512.0, 8.0, 512.0], "tags": {}, "os": "linux", "jobs": [], "nrun": 0}
+                 for i in range(nh)}
+        hs = sorted(views)
+        lists = [{"key": f"q{l}", "project": f"p{l}", "par": nc * nh, "since": T + l, "run": [], "hosts": hs,
+                  "jobs": [dict(row(f"j{l}_{k}", dur, vram=20.0), **({"util": util} if util else {})) for k in range(per_lane)]}
+                 for l in range(nlanes)]
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {f"p{l}": f"u{l % 4}" for l in range(nlanes)}, "pw": {}}
+        return lists, views, pol
+
+    def test_p2c_1600_and_5000_jobs_perf_and_tick_reduction(self):
+        # 4 机×12 卡（48 卡）1600 与 5000 任务（8 车道×4 人竞争 + PS util=50）：耗时远低于预算且事件步数缩减 >= 5 倍
+        for per_l, max_s in ((200, 4.0), (625, 5.0)):
+            lists, views, pol = self._mk_cluster(4, 12, 8, per_l, 15.0, util=50.0)
+            ticks = [0]
+            orig_ec = self.m.pure.event_clock
+
+            def count_ec(now_c, tk, ev=(), end=None):
+                def wrap(tc, push):
+                    ticks[0] += 1
+                    return tk(tc, push)
+                return orig_ec(now_c, wrap, ev, end)
+
+            t0 = time.monotonic()
+            with mock.patch.object(self.m.pure, "event_clock", count_ec):
+                out, st = self.m.backlog_sched(T, lists, views, pol=pol, cuse={})
+            dt = time.monotonic() - t0
+            tot_n = 8 * per_l
+            self.assertEqual((len(out), st), (tot_n, {}))
+            self.assertLess(dt, max_s, f"P2c {tot_n} 任务耗时超标：{dt:.2f}s")
+            # 纯 DES 至少需 tot_n / 96 波次（1600 约 17 波，5000 约 53 波），混合流体应压至 <= 12 步
+            if tot_n >= 5000:
+                self.assertLessEqual(ticks[0], 12, f"5000 任务事件步数未显著缩减：{ticks[0]}")
+
+    def test_p2c_10000_jobs_homogeneous_sweep_sub_budget(self):
+        # 4 机×12 卡（48 卡）10000 任务同质扫参大队列：耗时远低于 FORECAST_BUDGET_S=30s，零卡滞且完工时间准确
+        lists, views, pol = self._mk_cluster(4, 12, 4, 2500, 10.0)
+        t0 = time.monotonic()
+        out, st = self.m.backlog_sched(T, lists, views, pol=pol, cuse={})
+        dt = time.monotonic() - t0
+        self.assertEqual((len(out), st), (10000, {}))
+        self.assertLess(dt, 5.0, f"P2c 10000 任务耗时过慢：{dt:.2f}s")
+        # 48 卡 × 2 并发/卡 = 96 槽位，10000 任务 × 10m / 96 ≈ 1041.7m ≈ 17.36h..17.50h
+        span_min = (max(e["t1"] for e in out) - T) / 60.0
+        self.assertTrue(1030.0 <= span_min <= 1080.0, span_min)
