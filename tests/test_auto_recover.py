@@ -85,8 +85,8 @@ class AutoRecoverTest(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=True)
-        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=False))
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
     def _cfg(self, **extra) -> dict:
         c = plat_fleet_cfg(self.plat.url)
@@ -203,7 +203,7 @@ class AutoRecoverTest(unittest.TestCase):
         U.add("boss", "admin", "init", person="BB")
         U.add("alice", "user", by="boss", person="AA")
         called = []
-        FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda kind, c, code, **kw: called.append((kind, kw)))
+        FO.auto_recover_tick(cfg, hosts=[], t=now, start_fn=lambda kind, c, **kw: called.append((kind, kw)))
         self.assertEqual(len(called), 1)
         self.assertEqual(called[0][0], "recover")
         self.assertEqual(called[0][1]["ids"], ["a"])
@@ -215,7 +215,7 @@ class AutoRecoverTest(unittest.TestCase):
         ka_called = []
         with mock.patch.object(FO, "notify", side_effect=lambda msgs, **kw: notified.append((msgs, kw))), \
              mock.patch.object(F, "ka_start", side_effect=lambda s, c, who, fn: (ka_called.append(s["id"]), ("ok", "started"))[1]):
-            FO.run_recover(cfg, cli, None, ["a"], pace=0, poll=0.01, ssh_poll=0.01,
+            FO.run_recover(cfg, cli, ["a"], pace=0, poll=0.01, ssh_poll=0.01,
                            probe=lambda sid: ("keepalive", ""), ssh_fn=lambda s, cmd, timeout=60: (0, "", ""),
                            forget_fn=lambda s: None, t=now, down_since=round(now - 300))
         op = FO.op()
@@ -266,7 +266,7 @@ auto_recover_cool_min = 30
                     j["runningCount"] = 0
             hosts = [{"id": "29", "health": {"state": "down", "fails": 3, "since": now - 300}}]
             called = []
-            FO.auto_recover_tick(cfg, hosts=hosts, t=now, start_fn=lambda kind, c, code, **kw: called.append((kind, kw)))
+            FO.auto_recover_tick(cfg, hosts=hosts, t=now, start_fn=lambda kind, c, **kw: called.append((kind, kw)))
             self.assertEqual(len(called), 1)
             self.assertEqual(called[0][1]["ids"], ["29"])
 
@@ -276,7 +276,7 @@ auto_recover_cool_min = 30
             with mock.patch.object(FO, "notify"), \
                  mock.patch.object(FO.R, "begin"), \
                  mock.patch.object(FO.R, "after", side_effect=lambda hid, label, end, **kw: (worker_started.append(hid), "worker 已拉起")[1]):
-                FO.run_recover(cfg, cli, None, ["29"], pace=0, poll=0.01, ssh_poll=0.01,
+                FO.run_recover(cfg, cli, ["29"], pace=0, poll=0.01, ssh_poll=0.01,
                                ssh_fn=lambda s, cmd, timeout=60: (0, "", ""), forget_fn=lambda s: None,
                                t=now, down_since=round(now - 300))
             self.assertEqual(worker_started, ["29"])
@@ -327,7 +327,7 @@ auto_recover_cool_min = 30
         msgs1 = FO.auto_recover_tick(cfg, hosts=[], t=now)
         self.assertEqual(self.plat.calls, [])
         self.assertEqual(len(msgs1), 1)
-        self.assertIn("补登", msgs1[0])
+        self.assertIn("自动续登", msgs1[0])
 
         # 同次掉线再次 tick：去重不再刷屏
         msgs2 = FO.auto_recover_tick(cfg, hosts=[], t=now + 120)
@@ -470,8 +470,8 @@ pool = "{PRIV}"
             self.assertEqual(len(msgs), 3)
             self.assertEqual([to for _, to in sent_to], [["bb_user"]])
             self.assertIn("联系管理员处理", sent_to[0][0][0])
-            self.assertNotIn("去首页补登", sent_to[0][0][0])
-            self.assertTrue(any("去首页补登" in m for m in msgs))
+            self.assertNotIn("自动续登", sent_to[0][0][0])
+            self.assertTrue(any("自动续登" in m for m in msgs))
 
     def test_probe_suppress_up_keeps_other_host_lease_and_fleet_ops(self):
         """#808：_probe(suppress_up=True) 仅抑制当前主机的恢复连接推送，仍记 fleet_up 并清 down，且不吞掉其他主机的租期提醒与保活异常。"""

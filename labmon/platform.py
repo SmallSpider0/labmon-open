@@ -1,9 +1,9 @@
 """SCM 平台（思腾合力）客户端：无头续租与恢复用。接口记录见 docs/platform_scm.md。
 
-- 验证码由用户在看板上输入，这里只取回来给页面显示，不自动填。
 - 平台密码与登录令牌是“秘密”（secret，#164）：macOS 放钥匙串，Linux 放 600 权限的文件（~/.config/labmon/secrets/）。
   密码由维护者在看板服务那台机器上放一次：labmon secret set platform（不回显、不进命令行参数）。
   登录时取出后按页面同样的方式 RSA 加密（PKCS#1 v1.5，公钥取自平台前端 js/app.*.js），只发给平台；原文不打印、不写日志。
+- 平台会话由主看板低频探活并在临期、掉线或平台操作按需时自动取码完成无感续登；单次失败即熔断、不自动重试，防异地登录高频互踢。
 - 共用账号下有别人的作业：动手前核对作业名、资源池、端口（与主机清单一致）才会停止或提交。
 - 别让平台当成脚本封号：请求头与网页一致（浏览器 UA、Origin、Referer），一次续租只登录一次，
   步骤之间像人点按钮一样隔几秒，等待时 20 秒查一次列表，出错不自动重试。
@@ -32,7 +32,7 @@ from .state import write_atomic
 SECRETS = {"platform": "labmon-platform", "platform-token": "labmon-platform-token"}   # 种类 → 钥匙串的服务名（已有条目接着用）
 SECRET_NAMES = {"platform": "平台密码", "platform-token": "平台登录令牌"}
 SSH_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")   # ssh_keys/<owner>/<host_id> 的合法目录与文件名段
-TOKEN_TTL = 48 * 3600                            # 登录令牌（JWT）的有效期：存成秘密，看板服务重启后接着用，免得再输验证码
+TOKEN_TTL = 48 * 3600                            # 登录令牌（JWT）的有效期：存成秘密，看板服务重启后接着用，免得重复登录
 PORTS = (10000, 20000)                           # 平台前端对主机端口的校验范围
 NAME_RE = re.compile(r"^[0-9A-Za-z_~-]{1,32}$")   # 平台前端对作业名的校验（^[0-9a-zA-Z-_\\~]*$，去掉反斜杠，限长）
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
@@ -341,7 +341,7 @@ def token_exp(token: str | None, at: float | None = None) -> float | None:
 
 
 def save_session(cli: "Client", user: str, at: float) -> None:
-    """登录令牌存成秘密（与密码同一处），看板服务重启后接着用；同一账号只保留一个登录，失效了照旧要重新输验证码。"""
+    """登录令牌存成秘密（与密码同一处），看板服务重启后接着用；同一账号只保留一个登录。"""
     set_secret("platform-token", user, json.dumps({"base": cli.base, "token": cli.token, "user_id": cli.user_id, "at": round(at)}))
 
 
@@ -392,7 +392,7 @@ class Client:
         except ValueError:
             raise PlatformError(f"{path} 返回的不是 JSON") from None
         if str(d.get("code")) == "-2":
-            raise AuthError(f"平台登录已失效（{d.get('msg') or '令牌失效'}）：可能有人在网页上登录了这个账号，重新输验证码再试")
+            raise AuthError(f"平台登录已失效（{d.get('msg') or '令牌失效'}）：可能有人在网页上登录了这个账号")
         if str(d.get("code")) != "0":
             raise Refused(f"{path}：{d.get('msg') or d.get('code')}")
         return d.get("data")

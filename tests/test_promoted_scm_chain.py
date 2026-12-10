@@ -420,7 +420,7 @@ pool = "{PUB}"
         self._promote_new_into_pool()
         fcfg = F.conf()
         cli = P.Client(self.plat.url)
-        code = cli.captcha()
+        cli.login("u", "pw", cli.captcha())
         now = time.time()
         drains: list[tuple[str, str, str]] = []
         started_workers: list[str] = []
@@ -449,7 +449,7 @@ pool = "{PUB}"
         init_op("renew", ["fsrv_new"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
             FO.run_renew(
-                fcfg, cli, code, ["fsrv_new"], password=lambda u: "pw",
+                fcfg, cli, ["fsrv_new"], password=lambda u: "pw",
                 pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
                 probe_mine=lambda hid, **kw: ("idle", ""),
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),
@@ -484,7 +484,7 @@ pool = "{PUB}"
         init_op("renew", ["fsrv_addr"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
             FO.run_renew(
-                fcfg, cli, None, ["fsrv_addr"], password=lambda u: "pw",
+                fcfg, cli, ["fsrv_addr"], password=lambda u: "pw",
                 pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
                 probe_mine=lambda hid, **kw: ("idle", ""),
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),
@@ -505,7 +505,7 @@ pool = "{PUB}"
         init_op("ka", ["fsrv_old"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
             FO.run_ka(
-                fcfg, cli, None, ["fsrv_old"], ssh_poll=0, ssh_wait_s=5,
+                fcfg, cli, ["fsrv_old"], ssh_poll=0, ssh_wait_s=5,
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),
                 forget_fn=lambda s: None,
                 start_worker=fake_start_worker,
@@ -520,7 +520,7 @@ pool = "{PUB}"
         init_op("recover", ["fsrv_new"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
             FO.run_recover(
-                fcfg, cli, None, ["fsrv_new"], password=lambda u: "pw",
+                fcfg, cli, ["fsrv_new"], password=lambda u: "pw",
                 pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),
                 forget_fn=lambda s: None,
@@ -540,7 +540,7 @@ pool = "{PUB}"
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka), \
              mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
             FO.run_renew(
-                fcfg, cli, None, ["fsrv_plain"], password=lambda u: "pw",
+                fcfg, cli, ["fsrv_plain"], password=lambda u: "pw",
                 pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
                 probe=lambda sid: ("idle", ""),
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),
@@ -561,7 +561,7 @@ pool = "{PUB}"
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka), \
              mock.patch.object(R, "begin", wraps=R.begin) as m_begin:
             FO.run_renew(
-                fcfg, cli, None, ["fsrv_br"], password=lambda u: "pw",
+                fcfg, cli, ["fsrv_br"], password=lambda u: "pw",
                 pace=0, poll=0, wait_s=5, ssh_poll=0, ssh_wait_s=5,
                 probe_mine=lambda hid, **kw: ("idle", ""),
                 ssh_fn=lambda s, cmd, timeout=60: (0, ""),

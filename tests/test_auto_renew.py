@@ -1,4 +1,4 @@
-"""Issue #319 两段式自动续租、平台登录态低频探活与纯补登、续租完成唤醒实验会话的离线测试。
+"""Issue #319/#917 自动续租、平台登录态低频探活与无验证码重连、续租完成唤醒实验会话的离线测试。
 
     LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 python3.11 -m unittest tests.test_auto_renew -v
 """
@@ -73,23 +73,24 @@ class AutoRenewTest(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
-        FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=True)
-        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, pending=None, captcha_at=0.0, tried=False))
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
+        self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
     def _cfg(self, **extra) -> dict:
         c = plat_fleet_cfg(self.plat.url)
         c.update(extra)
         return c
 
-    def _login_sess(self, now: float, ttl_s: float = 40 * 3600) -> P.Client:
+    def _login_sess(self, now: float, ttl_s: float = 40 * 3600, life_s: float = 48 * 3600) -> P.Client:
         cli = P.Client(self.plat.url)
         code = cli.captcha()
         cli.login("u", "pw", code)
         tok = _jwt_with_exp(now + ttl_s)
         self.plat.tokens.add(tok)
         cli.token = tok
-        FO.SESS.update(cli=cli, at=round(now), user="u", pending=None, tried=True)
-        P.save_session(cli, "u", now)
+        issued = min(now, now + ttl_s - life_s)
+        FO.SESS.update(cli=cli, at=round(issued), user="u", tried=True)
+        P.save_session(cli, "u", issued)
         FO._mark_session_ok(now)
         return cli
 
@@ -175,49 +176,50 @@ class AutoRenewTest(unittest.TestCase):
         self.assertEqual(r2["action"], "skip")
         self.assertEqual(self.plat.calls, [])
 
-        # 无 ≤ 24h 临期主机：处于 expiring 时仍应按 until 去重推送一次（#748）
-        msgs0 = FO.session_notices(cfg, hosts=[], t=now + 2000)
+        # 无 ≤ 24h 临期主机：关闭自动续登且处于 expiring 时仍应按 until 去重推送一次（#748）
+        cfg_off = {**cfg, "auto_relogin": False}
+        msgs0 = FO.session_notices(cfg_off, hosts=[], t=now + 2000)
         self.assertEqual(len(msgs0), 1)
-        self.assertIn("续登", msgs0[0])
+        self.assertIn("重新连接", msgs0[0])
         self.assertIn("自动续租", msgs0[0])
         self.assertNotIn("临期主机", msgs0[0])
-        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2100), [])
+        self.assertEqual(FO.session_notices(cfg_off, hosts=[], t=now + 2100), [])
 
         # 新会话且改为 ≤ 24h 临期主机：推送一次并附带临期主机明细，二次调用去重
         self._login_sess(now + 2200, ttl_s=10 * 3600)
         self._set_fleet_state("a", lease_end=now + 12 * 3600)
-        msgs = FO.session_notices(cfg, hosts=[], t=now + 2300)
+        msgs = FO.session_notices(cfg_off, hosts=[], t=now + 2300)
         self.assertEqual(len(msgs), 1)
-        self.assertIn("续登", msgs[0])
+        self.assertIn("重新连接", msgs[0])
         self.assertIn("临期主机：", msgs[0])
-        self.assertEqual(FO.session_notices(cfg, hosts=[], t=now + 2400), [])
+        self.assertEqual(FO.session_notices(cfg_off, hosts=[], t=now + 2400), [])
 
     def test_session_notices_without_due_and_auto_modes(self):
-        """Issue #748：expiring 无须临期主机即推；auto_renew/auto_recover 下 expired/none 无须临期主机即推；未开自动化且无临期主机保持静默。"""
+        """Issue #748/#917：关闭自动续登时 expiring 无须临期主机即推；auto_renew/auto_recover 下 expired/none 无须临期主机即推；未开自动化且无临期主机保持静默。"""
         now = 1_800_000_000.0
         # 所有主机距到期 > 24h（无临期主机）
         self._set_fleet_state("a", lease_end=now + 48 * 3600)
 
-        # 1. 未开启任何自动运维 + expiring + 无临期主机：照样推送且同 until 去重
+        # 1. 未开启任何自动运维 + expiring + 无临期主机（关闭自动续登）：照样推送且同 until 去重
         self._login_sess(now, ttl_s=8 * 3600)
-        cfg_plain = self._cfg(auto_renew=False, auto_recover=False)
+        cfg_plain = self._cfg(auto_relogin=False, auto_renew=False, auto_recover=False)
         m1 = FO.session_notices(cfg_plain, hosts=[], t=now + 60)
         self.assertEqual(len(m1), 1)
-        self.assertIn("续登", m1[0])
+        self.assertIn("重新连接", m1[0])
         self.assertIn("免中断平台操作", m1[0])
         self.assertNotIn("临期主机", m1[0])
         self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 120), [])
 
         # 2. 同时开启 auto_renew + auto_recover + expiring + 无临期主机：文案覆盖两者
         self._login_sess(now + 200, ttl_s=8 * 3600)
-        cfg_both = self._cfg(auto_renew=True, auto_recover=True)
+        cfg_both = self._cfg(auto_relogin=False, auto_renew=True, auto_recover=True)
         m2 = FO.session_notices(cfg_both, hosts=[], t=now + 260)
         self.assertEqual(len(m2), 1)
         self.assertIn("免中断自动续租与自动拉起", m2[0])
 
         # 3. 仅开启 auto_recover + expiring + 无临期主机：文案写自动拉起
         self._login_sess(now + 400, ttl_s=8 * 3600)
-        cfg_rec = self._cfg(auto_renew=False, auto_recover=True)
+        cfg_rec = self._cfg(auto_relogin=False, auto_renew=False, auto_recover=True)
         m3 = FO.session_notices(cfg_rec, hosts=[], t=now + 460)
         self.assertEqual(len(m3), 1)
         self.assertIn("免中断自动拉起", m3[0])
@@ -228,7 +230,7 @@ class AutoRenewTest(unittest.TestCase):
         m4 = FO.session_notices(cfg_rec, hosts=[], t=now + 560)
         self.assertEqual(len(m4), 1)
         self.assertIn("自动拉起已暂停", m4[0])
-        self.assertIn("立即登录", m4[0])
+        self.assertIn("重新连接", m4[0])
         self.assertNotIn("临期主机", m4[0])
         self.assertEqual(FO.session_notices(cfg_rec, hosts=[], t=now + 620), [])
 
@@ -238,10 +240,10 @@ class AutoRenewTest(unittest.TestCase):
         m5 = FO.session_notices(cfg_plain, hosts=[], t=now + 660)
         self.assertEqual(len(m5), 1)
         self.assertIn("临期主机：", m5[0])
-        self.assertIn("立即登录", m5[0])
+        self.assertIn("重新连接", m5[0])
 
         # 6. none（从未登录）：未开自动化即使有临期主机仍静默；开 auto_recover 无临期主机即推并去重
-        FO.SESS.update(cli=None, at=None, user=None, pending=None, tried=True)
+        FO.SESS.update(cli=None, at=None, user=None, tried=True)
         F.edit_state("session_probe.json", lambda d: d.clear())
         self.assertEqual(FO.session_notices(cfg_plain, hosts=[], t=now + 700), [])
         self._set_fleet_state("a", lease_end=now + 48 * 3600)
@@ -249,7 +251,7 @@ class AutoRenewTest(unittest.TestCase):
         m6 = FO.session_notices(cfg_rec, hosts=[], t=now + 700)
         self.assertEqual(len(m6), 1)
         self.assertIn("自动拉起已暂停", m6[0])
-        self.assertIn("立即登录", m6[0])
+        self.assertIn("重新连接", m6[0])
         self.assertNotIn("临期主机", m6[0])
         self.assertEqual(FO.session_notices(cfg_rec, hosts=[], t=now + 760), [])
 
@@ -259,14 +261,15 @@ class AutoRenewTest(unittest.TestCase):
         m7 = FO.session_notices(cfg_rec, hosts=[], t=now + 800)
         self.assertEqual(len(m7), 1)
         self.assertIn("临期主机：", m7[0])
-        self.assertIn("立即登录", m7[0])
+        self.assertIn("重新连接", m7[0])
 
     def test_pure_login_and_skip_renew_routes_and_permissions(self):
         hosts_toml = self.d / "hosts.toml"
         hosts_toml.write_text(
             f'[fleet]\nplatform = "{self.plat.url}"\nplatform_user = "u"\n'
             f'private_pools = ["{PRIV}"]\nauto_renew = true\n'
-            f'[[fleet.servers]]\nid = "s1"\nholder = "AA"\nssh = "root@192.0.2.29"\nport = 15001\npool = "{PRIV}"\n'
+            f'[[fleet.servers]]\nid = "s1"\nholder = "AA"\nssh = "root@192.0.2.29"\nport = 15001\npool = "{PRIV}"\n',
+            encoding="utf-8",
         )
         with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(hosts_toml)}):
             P.set_secret("platform", "u", "pw")
@@ -280,30 +283,33 @@ class AutoRenewTest(unittest.TestCase):
             lan_url = f"http://127.0.0.1:{srv.server_address[1]}"
             pub_url = f"http://127.0.0.1:{pub.server_address[1]}"
             admin_tok = os.environ["LABMON_TOKEN"]
-            # 1. 普通用户调用纯补登 / 本期不续一律 403
+            # 1. 普通用户调用重连 / 本期不续一律 403
             u_bearer = make_token("amy", "user", ("read", "project"))
-            st, _ = _post(lan_url + "/fleet/op/login", {"code": "1234"}, u_bearer)
+            st, _ = _post(lan_url + "/fleet/op/reconnect", {}, u_bearer)
             self.assertEqual(st, 403)
             st, _ = _post(lan_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, u_bearer)
             self.assertEqual(st, 403)
 
             # 2. 公网入口未开 public_ops 的管理员 403
-            st, _ = _post(pub_url + "/fleet/op/login", {"code": "1234"}, admin_tok)
+            st, _ = _post(pub_url + "/fleet/op/reconnect", {}, admin_tok)
             self.assertEqual(st, 403)
             st, _ = _post(pub_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, admin_tok)
             self.assertEqual(st, 403)
 
-            # 3. 管理员内网取验证码并纯补登：不产生后台 op，只刷新登录态
-            st, cap = _post(lan_url + "/fleet/op/captcha", {}, admin_tok)
-            self.assertEqual(st, 200)
-            st, res = _post(lan_url + "/fleet/op/login", {"code": cap["code"], "tok": cap["tok"]}, admin_tok)
+            # 3. 已删除的手动验证码与手动补登路由返回 404
+            for dead_act in ("captcha", "login"):
+                st, _ = _post(lan_url + f"/fleet/op/{dead_act}", {}, admin_tok)
+                self.assertEqual(st, 404)
+
+            # 4. 管理员内网无验证码一键重连：不产生后台 op，只刷新登录态
+            st, res = _post(lan_url + "/fleet/op/reconnect", {}, admin_tok)
             self.assertEqual(st, 200)
             self.assertTrue(res["session"]["logged_in"])
             self.assertEqual(res["session"]["state"], "ok")
             self.assertIsNone(res["op"])
             self.assertIsNotNone(P.secret("platform-token", "u"))
 
-            # 4. 管理员内网设置并取消「本期不续」
+            # 5. 管理员内网设置并取消「本期不续」
             st, res = _post(lan_url + "/fleet/op/skip_renew", {"id": "s1", "skip": True}, admin_tok)
             self.assertEqual(st, 200)
             self.assertIn("s1", res["auto_renew"]["skip"])
@@ -757,7 +763,7 @@ class AutoRenewTest(unittest.TestCase):
             def run_force(sid):
                 pushed.clear()
                 with mock.patch.object(FO, "notify", side_effect=fake_notify):
-                    FO.start("renew", cfg, None, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
+                    FO.start("renew", cfg, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
                              ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None),
                              probe_mine=lambda x, **k: ("idle", ""),
                              ssh_fn=lambda *a, **k: (0, "ok", ""),
