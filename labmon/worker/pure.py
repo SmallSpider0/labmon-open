@@ -549,6 +549,33 @@ def backlog_host(cands, hyst):
     return best if best is not None else min(cands)
 
 
+def shared_components(edges):
+    """(共享组 ↔ 物理机) 二分图连通分量（#920）。"""
+    g2h = {g: sorted(set(hs)) for g, hs in (edges or {}).items() if g}
+    h2g = {}
+    for g, hs in g2h.items():
+        for h in hs:
+            h2g.setdefault(h, []).append(g)
+    seen, out = set(), []
+    for g0 in sorted(g2h):
+        if g0 in seen:
+            continue
+        cg, ch, qg = [], set(), [g0]
+        seen.add(g0)
+        while qg:
+            g = qg.pop()
+            cg.append(g)
+            for h in g2h.get(g) or ():
+                if h not in ch:
+                    ch.add(h)
+                    for g2 in h2g.get(h) or ():
+                        if g2 not in seen:
+                            seen.add(g2)
+                            qg.append(g2)
+        out.append((sorted(cg), sorted(ch)))
+    return sorted(out, key=lambda x: (x[0][0], x[1][0] if x[1] else ""))
+
+
 def pool_hold_key(q, name):
     """共享清单单条任务的跨主机规范预约键 [list_pk, name]（#798）：按清单规整路径键 + 任务名认，不受各机 qslug 差异影响。"""
     if not isinstance(q, dict) or not q.get("root") or not q.get("jobs") or not name:

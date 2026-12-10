@@ -835,3 +835,23 @@ class DepStateSplitTest(SmallTest):
             wk.dep_state([], now)
         self.assertEqual((wk.dep_idx, wk.dead, wk.dep_where, wk.dep_lanes, wk.dep_miss, wk.dep_miss_far), ({}, set(), {}, [], {}, set()))
         self.assertEqual((wk.dep_board_ends, wk.dep_board_stale, wk.dep_board_lanes, wk.dead_deps, wk._dead_deps_now), ({}, {}, [], {}, now))
+
+
+class SharedComponentsPureTest(SmallTest):
+    """Issue #920 P2b：worker.pure.shared_components 物理机-共享来源二分图确定性连通分量测试。"""
+
+    def test_shared_components_disjoint_chain_cycle_and_order_invariance(self):
+        self.assertEqual(P.shared_components({}), [])
+        self.assertEqual(P.shared_components({"pool": ["h2", "h1", "h1"]}), [(["pool"], ["h1", "h2"])])
+        # 不重叠两组严格分离；空主机集组保持独立不误合并
+        disjoint = P.shared_components({"b": ["h3", "h4"], "a": ["h1", "h2"], "empty": []})
+        self.assertEqual(disjoint, [(["a"], ["h1", "h2"]), (["b"], ["h3", "h4"]), (["empty"], [])])
+        # 链式重叠：a={h1,h2}, b={h2,h3}, c={h3,h4} 合为单分量；d={h5} 独立
+        e1 = {"c": ["h4", "h3"], "d": ["h5"], "a": ["h2", "h1"], "b": ["h3", "h2"]}
+        e2 = {"a": ["h1", "h2"], "b": ["h2", "h3"], "c": ["h3", "h4"], "d": ["h5"]}
+        want = [(["a", "b", "c"], ["h1", "h2", "h3", "h4"]), (["d"], ["h5"])]
+        self.assertEqual(P.shared_components(e1), want)
+        self.assertEqual(P.shared_components(e2), want)
+        # 环状重叠与混合 pool/domain 分组键
+        cyc = P.shared_components({"domain/p1": ["h2", "h1"], "pool:x": ["h3", "h2"], "domain/p2": ["h1", "h3"]})
+        self.assertEqual(cyc, [(["domain/p1", "domain/p2", "pool:x"], ["h1", "h2", "h3"])])

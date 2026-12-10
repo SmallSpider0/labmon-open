@@ -143,13 +143,20 @@ def caps_from_dict(d: dict) -> HostCaps:
     )
 
 
+def norm_shared_home_path(path: str | None) -> str | None:
+    """将共享盘路径规整为与 caps.home[1] / config.home_key 一致的格式（空串返回 None）。"""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    return CF._norm_win_path(path.strip()).rstrip("/")
+
+
 def _norm_shared_home(h: dict) -> str:
-    wh = h.get("worker_home")
-    if isinstance(wh, str) and wh.strip():
-        return CF._norm_win_path(wh.strip()).rstrip("/")
-    dr = h.get("data_root")
-    if isinstance(dr, str) and dr.strip():
-        return CF._norm_win_path(dr.strip()).rstrip("/") + "/labmon"
+    wh = norm_shared_home_path(h.get("worker_home"))
+    if wh:
+        return wh
+    dr = norm_shared_home_path(h.get("data_root"))
+    if dr:
+        return dr + "/labmon"
     return "/data/labmon/labmon"
 
 
@@ -279,6 +286,26 @@ def caps_of_entry(entry: dict | None, *, pool_map: dict[str, dict] | None = None
         if pid is None or raw_caps.get("pool") == pid:
             return caps_from_dict(raw_caps)
     return _derive_caps(entry, from_entry=True, pool_map=pool_map)
+
+
+def shared_home_of_entry(entry: dict | None) -> str | None:
+    """从主机快照条目提取共享盘域路径（非共享盘或无共享盘元数据返回 None，唯一实现）。
+    优先复用 caps_of_entry(entry).home；若快照仅含精简 caps.home 同样按共享盘口径规整，
+    不向缺少 caps/worker_home/data_root 的空条目伪造默认路径。"""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    raw_caps = entry.get("caps")
+    if isinstance(raw_caps, dict):
+        if _CAPS_DICT_KEYS.issubset(raw_caps):
+            home = caps_of_entry(entry).home
+            return home[1] if home[0] == "shared" and home[1] else None
+        raw_home = raw_caps.get("home")
+        if isinstance(raw_home, (list, tuple)) and len(raw_home) >= 2:
+            return norm_shared_home_path(str(raw_home[1])) if raw_home[0] == "shared" else None
+    if not any(entry.get(k) for k in ("worker_home", "data_root")):
+        return None
+    home = caps_of_entry(entry).home
+    return home[1] if home[0] == "shared" and home[1] else None
 
 
 # ---------------- 主机配置 → worker 环境变量（唯一实现，#690 U5a / #714） ----------------

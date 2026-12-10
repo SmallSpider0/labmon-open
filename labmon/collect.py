@@ -2023,7 +2023,10 @@ def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: s
     st = lambda e: (e.get("status") or {}) if e.get("worker_up") and not e.get("error") else {}       # worker 不在、读失败的不算
     srcs = [st(work["wst"].get(q["host"]) or {})] if not pid else [
         st(e) for _, e in sorted(work["wst"].items())
-        if any(x.get("fc") and x.get("pool") == pid and x.get("project") == cfg["id"] and same_list(x, root, jobs) for x in st(e).get("shared_lists") or ())]
+        if any(x.get("fc") and x.get("pool") == pid and x.get("project") == cfg["id"] and same_list(x, root, jobs) for x in st(e).get("shared_lists") or ())
+        or any(ln.get("fc") and ln.get("shared") == pid and ln.get("project") == cfg["id"] and ln.get("root")
+               and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)
+               for ln in (st(e).get("plan") or {}).get("lanes") or ())]
     h = next((ln["more"] for s in srcs for ln in (s.get("plan") or {}).get("lanes") or []
               if ln.get("more") and ln.get("project") == cfg["id"] and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, root, jobs)), None)
     if not h:
@@ -2063,16 +2066,27 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
     out = {"plans": plans, "waiting": None, "dep": None, "head": None, "bad": {}, "cycles": [], "bad_deps": {},
            "win_deadlock": False, "active_wait": False, "cpu_wait": None, "stuck": None, "par": None, "up": False,
            "consumers": consumers, "consumer_spans": consumer_spans, "eta_reasons": [], "eta_hi": None}
+    seen_hids: set[str] = set()
+    reg_h = CP.norm_shared_home_path(q.get("reg_home"))
+    cons_homes: set[str] = {reg_h} if reg_h else set()
+    has_fc = False
+
     for hid, e in sorted(wst.items()):
         st = e.get("status") or {}
         if not worker_on(e) or e.get("error") or not consumes(st, pid):
             continue
+        eh = CP.shared_home_of_entry(e)
+        if eh:
+            cons_homes.add(eh)
         sl = next((x for x in st.get("shared_lists") or [] if same_list(x, q.get("root"), q.get("jobs"))), None)
         if consumes(st, pid, q.get("project")):   # 会读这个项目的共享登记才算在管：借来只领别的项目的、来源已撤只收尾的不算（#671）
             out["up"] = True
         if sl is None or not e.get("worker_up"):
             continue
+        seen_hids.add(hid)
         out["par"] = out["par"] or sl.get("par")
+        if sl.get("fc"):
+            has_fc = True
         for ln in (st.get("plan") or {}).get("lanes") or []:
             if not (ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
                 continue
@@ -2091,6 +2105,32 @@ def _shared_view(q: dict, wst: dict, t: float, *, regs: list[dict] | None = None
         for w in st.get("waiting") or []:
             if w.get("root") and same_list({"root": w["root"], "jobs": w.get("queue")}, q.get("root"), q.get("jobs")):
                 wait_items.append(w)
+    if not has_fc:
+        for hid, e in sorted(wst.items()):
+            if hid in seen_hids or not worker_on(e) or not e.get("worker_up") or e.get("error"):
+                continue
+            eh = CP.shared_home_of_entry(e)
+            if cons_homes and eh not in cons_homes:
+                continue
+            st = e.get("status") or {}
+            for ln in (st.get("plan") or {}).get("lanes") or []:
+                if not (ln.get("fc") and ln.get("shared") == pid and q.get("project") in (None, ln.get("project"))
+                        and ln.get("root") and same_list({"root": ln["root"], "jobs": ln.get("queue")}, q.get("root"), q.get("jobs"))):
+                    continue
+                if ln.get("stuck"):
+                    out["stuck"] = ln["stuck"]
+                if ln.get("eta_reasons"):
+                    out["eta_reasons"] = clean_eta_reasons(ln["eta_reasons"])
+                if ln.get("eta_hi") is not None:
+                    eh_s = clean_eta_hi(ln.get("eta_hi"))
+                    if eh_s is not None:
+                        out["eta_hi"] = eh_s
+                for j in ln.get("jobs") or []:
+                    if j.get("run"):
+                        continue
+                    o = plans.get(j["name"])
+                    if o is None or (not o.get("run") and j["t0"] < o["t0"]):
+                        plans[j["name"]] = j
     agg = aggregate_lane_waiting(wait_items, shared=True)
     out.update(waiting=agg["wait"], dep=agg["dep"], head=agg["head"], bad=agg["bad"], cycles=agg["cycles"],
                bad_deps=agg["bad_deps"], win_deadlock=agg["win_deadlock"], active_wait=agg["active_wait"], cpu_wait=agg["cpu"])

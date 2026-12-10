@@ -20,6 +20,7 @@ for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
 from fixtures import Hosts, gate, release, usage_row  # noqa: E402
 from helpers import UnitBase  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
 
 POOL = {"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}
 T = 1_000_000.0
@@ -2658,3 +2659,740 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         self.assertEqual((len(o_base), len(o_hi), st_base, st_hi), (1600, 1600, {}, {}))
         self.assertGreater(max(e["t1"] for e in o_hi), max(e["t1"] for e in o_base))
         self.assertLess(dt, 10.0, f"1600 任务双遍基准+保守推演耗时过慢：{dt:.2f}s")
+
+
+class EtaP2bUnifiedHeapAndComponentsTest(UnitBase, SmallTest):
+    """Issue #920 P2b：私有队列统一事件堆竞争 + 跨池/同盘域物理机连通分量联合推演测试。"""
+
+    def _snap_1g(self, free=48000.0, unacct=False):
+        c = {"i": 0, "uuid": "G0", "total": 48000.0, "free": free, "keep": 0.0, "other": 48000.0 - free, "ka": False}
+        if unacct:
+            c.update(unacct_busy=True, unacct_mb=48000.0 - free)
+        return {"cards": [c], "ngpus": 1, "os": "Linux", "room": 64.0, "margin": 8.0, "limit": 64.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+                "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(),
+                "unacct": {"G0"} if unacct else set(), "unacct_info": {"G0": {"busy": True}} if unacct else {}}
+
+    def test_p2b_priv_unified_heap_fair_share_both_directions(self):
+        # 机制一：高 cuse 私有队列不再 7 天锁死低 cuse 共享队列；反之低 cuse 私有队列先于高 cuse 共享队列
+        now = T
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {}}
+        p_jobs = [row(f"pa_{i}", 60, vram=30.0) for i in range(5)]
+        p_book = [{"name": f"pa_{i}", "project": "pa", "t0": now + i * 3600, "t1": now + (i + 1) * 3600, "gpus": ["G0"],
+                   "vram": {"G0": 30720.0}, "ram": 2.0, "cpu": 1.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "cards": 0.64} for i in range(5)]
+        priv = self.m.forecast._pack_priv([{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": p_jobs}])
+        v_new = self.m.shared_room(self.m.sim_snapshot(self._snap_1g(), None), p_book, now, nrun=0, priv=priv)
+        v_old = {k: v for k, v in v_new.items() if k != "priv"}
+        sh_q = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("pb_0", 30, vram=30.0)]}]
+        # 1) 旧同伴无 priv：沿用 book 不可抢占屏障 -> pb_0 被挡到 300m 后
+        o_old, _ = self.m.backlog_sched(now, sh_q, {"h0": v_old}, pol=pol, use={"pa": 50.0, "pb": 0.0}, cuse={"pa": 50.0, "pb": 0.0})
+        self.assertEqual(round((o_old[0]["t0"] - now) / 60, 1), 300.0)
+        # 2) 新同伴有 priv 且 pa 高 cuse：pb_0 在统一堆中立即抢先在 0m 开跑，且不输出 _priv 车道
+        o_hi, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 50.0, "pb": 0.0}, cuse={"pa": 50.0, "pb": 0.0})
+        self.assertEqual((len(o_hi), round((o_hi[0]["t0"] - now) / 60, 1)), (1, 0.0))
+        # 3) 反向：pa 低 cuse、pb 略高 cuse -> pa 私有队列先排 1 格（60m），pa 充电超 pb 后 pb_0 在 60m 开跑；
+        #    pb 极高 cuse 时 pa 连续排满 4 格直到 pb 等满 4 小时（240m）触发零在跑防饿死反超
+        o_lo, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 0.0, "pb": 0.5}, cuse={"pa": 0.0, "pb": 0.5})
+        self.assertEqual(round((o_lo[0]["t0"] - now) / 60, 1), 60.0)
+        o_st, _ = self.m.backlog_sched(now, sh_q, {"h0": v_new}, pol=pol, use={"pa": 0.0, "pb": 50.0}, cuse={"pa": 0.0, "pb": 50.0})
+        self.assertEqual(round((o_st[0]["t0"] - now) / 60, 1), 240.0)
+
+    def test_p2b_priv_folding_deps_allowed_room_key_and_798_compat(self):
+        # 同质行 count 折叠 + after= / ref_names 不误折叠 + 过期 ends 剥离 + allowed 保留 + room_key 粗化 + #798 零回归
+        now = T
+        q_priv = {"key": "qp", "project": "pa", "par": 1, "since": now, "allowed": [1], "jobs": (
+            [row(f"h_{i}", 20, vram=10.0) for i in range(120)]
+            + [row("dep_target", 30, vram=10.0)]
+            + [row("with_dep", 20, vram=10.0, deps=["pa/dep_target"])]
+            + [row("diff_dur", 45, vram=10.0)]
+        )}
+        pv = self.m.forecast._pack_priv([q_priv], ref_names={("pa", "dep_target")})
+        self.assertEqual([r[0] for r in pv[0]["j"]], [120, 1, 1, 1])
+        self.assertEqual(pv[0]["al"], [1])
+        self.assertEqual(pv[0]["j"][1][-1].get("nm"), "dep_target")
+        self.assertEqual(pv[0]["j"][2][-1].get("d"), [["pa", "dep_target"]])
+        # 2 卡快照（卡 0 被占 60m，卡 1 空闲）+ allowed=[0] 强制 p_up 等卡 0 到 60m（90m 完工），同时剥离过期 ends(+10m)
+        v2 = dict(view((60, 48), (0, 48)), nrun=1, priv=self.m.forecast._pack_priv(
+            [{"key": "qp", "project": "pa", "par": 1, "since": now, "allowed": [0], "jobs": [row("p_up", 30, vram=30.0)]}],
+            ref_names={("pa", "p_up")}))
+        sh_dep = [{"key": "qs", "project": "pb", "par": 2, "since": now, "run": [], "hosts": ["h0"],
+                   "jobs": [row("sh_down", 15, vram=30.0, deps=["pa/p_up"]), row("sh_c1", 15, vram=30.0)]}]
+        out, st = self.m.backlog_sched(now, sh_dep, {"h0": v2}, ends={("pa", "p_up"): now + 600})
+        by_n = {e["name"]: round((e["t0"] - now) / 60, 1) for e in out}
+        self.assertEqual((st, by_n["sh_c1"], by_n["sh_down"]), ({}, 0.0, 90.0))
+        # room_key 纳入粗粒度 priv：同 1 分钟分桶稳定，跨桶/改行数必失效
+        v_a = dict(v2, priv=[{"p": "pa", "s": int(now + 5), "j": [[5, 1, 10.0, 2.0, 1.0, None, None, 20.0, 24.0, ""]]}])
+        v_b = dict(v2, priv=[{"p": "pa", "s": int(now + 10), "j": [[5, 1, 10.0, 2.0, 1.0, None, None, 20.0, 24.0, ""]]}])
+        v_c = dict(v2, priv=[{"p": "pa", "s": int(now + 5), "j": [[6, 1, 10.0, 2.0, 1.0, None, None, 20.0, 24.0, ""]]}])
+        self.assertEqual(self.m.room_key(v_a), self.m.room_key(v_b))
+        self.assertNotEqual(self.m.room_key(v_a), self.m.room_key(v_c))
+        # #798 契约：room_run_snap 仅认 jobs[:nrun]，不受 priv 影响
+        s_run = self.m.room_run_snap({"shared_room": v_a}, now)
+        self.assertEqual(self.m.host_ready_wait(s_run, dict(row("ex", 20, vram=30.0, excl="gpu"), key="q", project="pb", allowed=None), now), (0, 0))
+
+    def test_p2b_priv_with_eta_hi_linkage(self):
+        # 含外部占卡回归 ext_reg + 私有队列 priv 的 Worker.forecast 端到端联动（含 _calc_eta_hi）
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w1 = hs.worker("h1")
+        Path(w1.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(w1.p.sched).write_text(json.dumps({"pool": "pool", "pool_hosts": ["h1"], "claim": [{"pool": "pool", "projects": None}]}), encoding="utf-8")
+        w1.info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 38000.0, "free": 10000.0, "util": 0}],
+                   "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        w1.other["vram"] = {"G0": 38000.0}
+        w1.other["unacct"] = {"G0": {"mb": 38000.0, "deduct": 38000.0, "busy": True}}
+        q_priv = hs.queues({"qp": ["p1|true # vram=30 est_min=30"]}, project="pa")[0]
+        q_sh = dict(hs.queues({"qs": ["s1|true # vram=30 est_min=30"]}, project="pb")[0], shared="pool")
+        for q, nm in ((q_priv, "p1"), (q_sh, "s1")):
+            Path(q["state"]).mkdir(parents=True, exist_ok=True)
+            w1.qlists[q["key"]] = ((1, 1, 1), [(nm, hs.m.hints("true # vram=30 est_min=30"))])
+            w1.durs[q["key"]] = {nm: {"min": 30.0, "cut": 36.0, "src": "清单估时", "cut_src": "30 × 1.2"}}
+            w1.qest[q["key"]] = {nm: {"vram": 30.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}}
+        pol = dict(w1.policy(), own={"pa": "ua", "pb": "ub"})
+        with mock.patch.object(w1, "ext_reg_profile", return_value={"dwell": 1800, "v": {"0": 0}}):
+            w1.forecast([q_priv, q_sh], [self.req(key=q_priv["key"], project="pa", name="p1", vram=30.0, est_min=30, q=q_priv),
+                                         self.req(key=q_sh["key"], project="pb", name="s1", vram=30.0, est_min=30, q=q_sh)], {}, now, pol)
+        self.assertTrue(w1.shv.get("priv"))
+        ln_sh = next(ln for ln in w1.plan["lanes"] if ln.get("shared") == "pool")
+        self.assertFalse(any(ln.get("project") == "_priv" for ln in w1.plan["lanes"]))
+        self.assertIsNone(ln_sh["stuck"])
+        self.assertGreater(ln_sh.get("eta_hi", 0), ln_sh["jobs"][-1]["t1"])
+
+    def test_p2b_comp_fc_overlap_disjoint_and_hysteresis(self):
+        # 机制二选主 comp_fc：不重叠退化原行为；有重叠 Tier 1 交集合选 1 台；交集为空 Tier 2 合选 1 台 + 滞回
+        caps = list(self.m.CAPS)
+        mk = lambda sp, sc, sl=(): {"caps": caps, "shared_pools": list(sp), "shared_scope": sc, "shared_lists": list(sl)}
+        # 1) 不重叠两池：各独立选主
+        sts_d = {
+            "h1": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 200, "fc": False}]),
+            "h2": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 100, "fc": False}]),
+            "h3": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 50, "fc": False}]),
+            "h4": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 90, "fc": False}]),
+        }
+        fc_d, _, comps_d = self.m.comp_fc(sts_d)
+        self.assertEqual((fc_d["a"], fc_d["b"], len(comps_d)), ("h2", "h3", 2))
+        # 2) 链式重叠（h2 同属 a 与 b）：合为单分量，Tier 1 选交集唯一主机 h2
+        sts_o = {
+            "h1": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 10, "fc": False}]),
+            "h2": mk(["a", "b"], {"a": None, "b": None}, [{"pool": "a", "project": "p1", "next": 80, "fc": False}, {"pool": "b", "project": "p2", "next": 80, "fc": False}]),
+            "h3": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 20, "fc": False}]),
+        }
+        fc_o, _, comps_o = self.m.comp_fc(sts_o)
+        self.assertEqual((fc_o["a"], fc_o["b"], len(comps_o)), ("h2", "h2", 1))
+        # 3) 交集为空（h2 只是借用机，pool_cands 各自仅选 whole 成员 h1/h3）：Tier 2 选并集最快者，且守滞回
+        sts_t2 = {
+            "h1": mk(["a"], {"a": None}, [{"pool": "a", "project": "p1", "next": 100, "fc": False}]),
+            "h2": mk(["a", "b"], {"a": ["p1"], "b": ["p2"]}, [{"pool": "a", "project": "p1", "next": 50, "fc": False}, {"pool": "b", "project": "p2", "next": 50, "fc": False}]),
+            "h3": mk(["b"], {"b": None}, [{"pool": "b", "project": "p2", "next": 120, "fc": True}]),
+        }
+        fc_t2, _, _ = self.m.comp_fc(sts_t2, hyst=60)
+        self.assertEqual((fc_t2["a"], fc_t2["b"]), ("h3", "h3"))  # 120 - 100 < 60 -> 滞回稳住 h3
+        fc_t2_sw, _, _ = self.m.comp_fc(sts_t2, hyst=10)
+        self.assertEqual((fc_t2_sw["a"], fc_t2_sw["b"]), ("h1", "h1"))  # 120 - 100 >= 10 -> 切到更快 h1
+
+    def test_p2b_multihost_domain_pool_component_joint_forecast_and_collect(self):
+        # 多主机集成（无冒号路径 pool + domain，原生 Windows/Linux 全跑）：重叠分量零重复预约 + 跨池 proxy collect 消费 + 零误归属
+        from labmon import collect as CL, overview as O
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        ws = {h: hs.worker(h) for h in ("h1", "h2", "h3")}
+        claims = {"h1": [{"pool": "pool", "projects": None}], "h2": [{"pool": "pool", "projects": None}, {"pool": "domain", "projects": ["pb"]}],
+                  "h3": [{"pool": "domain", "projects": ["pb"]}]}
+        for h, w in ws.items():
+            Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+            Path(w.p.sched).write_text(json.dumps({"pool": "pool" if h != "h3" else None, "pool_hosts": ["h1", "h2"] if h != "h3" else None, "claim": claims[h]}), encoding="utf-8")
+            w.info = {"gpus": [{"i": 0, "uuid": f"G-{h}", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                      "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        # 共享清单写到共享盘注册目录，确保跨池代理推演机 h1 经 shared_dir 可读
+        qa = dict(hs.queues({"qa": ["a1|true # vram=30 est_min=30", "a2|true # vram=30 est_min=30"]}, project="pa")[0], shared="pool")
+        qb = dict(hs.queues({"qb": ["b1|true # vram=30 est_min=30", "b2|true # vram=30 est_min=30"]}, project="pb")[0], shared="domain")
+        for q, sid in ((qa, "pool"), (qb, "domain")):
+            Path(q["state"]).mkdir(parents=True, exist_ok=True)
+            rf = Path(hs.m.HOME) / "hosts" / sid / "shared" / (q["key"] + ".json")
+            rf.parent.mkdir(parents=True, exist_ok=True)
+            rf.write_text(json.dumps({"root": q["root"], "jobs": q["jobs"], "project": q["project"], "stop": "boundary"}), encoding="utf-8")
+        # 1) 正常分量选主：h2 同时属 pool 与 domain/pb -> h2 独任两源主推演机，联合推演 h2 零重复预约
+        for h, qlist in (("h1", [qa]), ("h2", [qa, qb]), ("h3", [qb])):
+            ws[h].shq = {q["key"]: {"next": int(now), "take": True, "fc": h == "h2", "pool": q["shared"], "project": q["project"]} for q in qlist}
+            ws[h].shv = self.m.shared_room(self.m.sim_snapshot(ws[h].snapshot({}, now=now), None), [], now, nrun=0)
+        st_snap = {h: {"t": now, "caps": list(self.m.CAPS), "shared_pools": ws[h].shared_pools(ws[h].policy()),
+                       "shared_scope": ws[h].shared_scope(ws[h].policy()), "shared_lists": [dict(v, root=(qa if k == qa["key"] else qb)["root"], jobs=(qa if k == qa["key"] else qb)["jobs"]) for k, v in ws[h].shq.items()],
+                       "shared_room": ws[h].shv} for h in ws}
+        ws["h2"].peer_st = {h: st_snap[h] for h in ("h1", "h3")}
+        self.assertEqual(ws["h2"].pool_fc([qa, qb], ws["h2"].policy()), {"pool": "h2", "domain/pb": "h2"})
+        # 2) 代理场景：令 h1 任分量主推演机（h2 仅作 pool 借用方不入 whole 且 h2/h3 较慢），h1 代理推演 domain/pb，collect._shared_view 正确消费且零误归属
+        st_snap["h2"]["shared_scope"] = {"pool": ["pa"], "domain": ["pb"]}
+        for x in st_snap["h2"]["shared_lists"]:
+            x.update(next=int(now + 600), fc=False)
+        ws["h1"].shq[qa["key"]].update(next=int(now), fc=True)
+        st_snap["h3"]["shared_lists"][0].update(next=int(now + 600), fc=False)
+        ws["h1"].peer_st = {"h2": st_snap["h2"], "h3": st_snap["h3"]}
+        ws["h1"].qlists[qa["key"]] = ((1, 1, 1), [(n, hs.m.hints(c)) for n, c in self.m.queue.list_jobs(qa)])
+        ws["h1"].durs[qa["key"]] = {n: {"min": 30.0, "cut": 36.0, "src": "清单估时", "cut_src": "30 × 1.2"} for n in ("a1", "a2")}
+        ws["h1"].qest[qa["key"]] = {n: {"vram": 30.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"} for n in ("a1", "a2")}
+        ws["h1"].forecast([qa], [], {}, now, ws["h1"].policy())
+        self.assertNotIn(qb["key"], ws["h1"].shq)
+        prx = next(ln for ln in ws["h1"].plan["lanes"] if ln.get("proxy"))
+        self.assertEqual((prx["shared"], prx["fc"], len(prx["jobs"])), ("domain", True, 2))
+        st_h1 = dict(st_snap["h1"], plan=ws["h1"].plan, shared_lists=[dict(st_snap["h1"]["shared_lists"][0], fc=True)])
+        self.assertNotIn("pb", O.status_active_projects(st_h1))
+        wst = {"h1": {"worker_up": True, "worker_home": str(hs.m.HOME), "status": st_h1},
+               "h2": {"worker_up": True, "worker_home": str(hs.m.HOME), "status": dict(st_snap["h2"], plan={"lanes": []})},
+               "h3": {"worker_up": True, "worker_home": str(hs.m.HOME), "status": dict(st_snap["h3"], plan={"lanes": []})}}
+        sv = CL._shared_view({"reg_shared": "domain", "project": "pb", "root": qb["root"], "jobs": qb["jobs"], "reg_home": str(hs.m.HOME)}, wst, now)
+        self.assertEqual((sv["up"], set(sv["plans"]), sv["consumers"]), (True, {"b1", "b2"}, ["h2", "h3"]))
+
+    def test_p2b_same_domain_proxy_collect_pool_and_deps_backlog_hosts(self):
+        # 预审 P1 #1/#2 + 4871261957：统一 caps.shared_home_of_entry 提取共享盘身份，collect/pool/deps 消费代理 fc
+        from labmon import caps as CP, collect as CL, pool as PL
+        now = T
+        home = "/shared/labmon"
+        prx_ln = {"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "domain", "fc": True, "proxy": True,
+                  "eta_reasons": [{"k": "static_cap", "sub": "vram", "n": 1}], "eta_hi": int(now + 7200),
+                  "jobs": [{"name": "b1", "t0": int(now + 600), "t1": int(now + 2400), "host": "h3"}]}
+        st_h1 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pa"]},
+                 "shared_lists": [{"root": "/d/pa", "jobs": "qa.txt", "project": "pa", "pool": "domain", "fc": True, "par": 1}],
+                 "plan": {"t": now, "lanes": [prx_ln]}}
+        st_h2 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pa", "pb"]},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "domain", "fc": False, "par": 2}],
+                 "plan": {"t": now, "lanes": []}}
+        st_h3 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["domain"], "shared_scope": {"domain": ["pb"]},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "domain", "fc": False, "par": 2}],
+                 "plan": {"t": now, "lanes": []}, "todo": [{"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "domain", "jobs": ["b1"]}]}
+        mk_ent = lambda h, st: {"id": h, "worker_up": True, "worker_home": home + "/", "caps": CP.caps_to_dict(CP.host_caps({"id": h, "worker_home": home + "/"})), "status": st}
+        self.assertEqual(CP.shared_home_of_entry(mk_ent("h1", st_h1)), home)
+        self.assertIsNone(CP.shared_home_of_entry({"id": "sa", "standalone": True, "worker_home": home}))
+        self.assertIsNone(CP.shared_home_of_entry({"id": "ep", "ephemeral": True, "worker_home": home}))
+        wst = {h: mk_ent(h, st) for h, st in (("h1", st_h1), ("h2", st_h2), ("h3", st_h3))}
+        # 1) collect._shared_view：h1 虽 consumes(st_h1, "domain") 为真，但仍能在代理回退中命中 domain/pb 计划
+        sv = CL._shared_view({"reg_shared": "domain", "project": "pb", "root": "/d/pb", "jobs": "qb.txt", "reg_home": home + "/"}, wst, now)
+        self.assertEqual((sv["up"], set(sv["plans"]), sv["eta_hi"], sv["consumers"]), (True, {"b1"}, int(now + 7200), ["h2", "h3"]))
+        self.assertEqual(sv["eta_reasons"], [{"k": "static_cap", "sub": "vram", "n": 1}])
+        # 2) pool._pool_queue_items：池 b 无直接 fc 时消费同盘代理主机 h1 的 proxy 计划
+        st_p1 = dict(st_h1, shared_pools=["pa_pool"], shared_scope={"pa_pool": None},
+                     plan={"t": now, "lanes": [dict(prx_ln, shared="pb_pool")]})
+        st_p3 = {"t": now, "caps": list(self.m.CAPS), "shared_pools": ["pb_pool"], "shared_scope": {"pb_pool": None},
+                 "shared_lists": [{"root": "/d/pb", "jobs": "qb.txt", "project": "pb", "pool": "pb_pool", "fc": False, "par": 1}],
+                 "todo": [{"project": "pb", "root": "/d/pb", "queue": "qb.txt", "shared": "pb_pool", "jobs": ["b1"]}],
+                 "waiting": [], "running": [], "plan": {"t": now, "lanes": []}}
+        by_h = {"h1": mk_ent("h1", st_p1), "h3": mk_ent("h3", st_p3)}
+        items, total = PL._pool_queue_items("pb_pool", {"hosts": ["h3"]}, by_h, [], now=now)
+        self.assertEqual((total, items[0]["name"], items[0]["est_host"], items[0]["start"]), (1, "b1", "h3", int(now + 600)))
+        # 3) deps.backlog_hosts + dep_base_ends：池外主机 h4 识别代理 fc h1 并取到 b1 预计结束
+        w4 = self.w
+        w4.shq = {}
+        w4.peer_st = {"h1": st_h1, "h2": st_h2, "h3": st_h3}
+        w4.peer_todo = [("h3", 1.0, now, st_h3["todo"][0])]
+        w4.peer_ends = {"h1": {("pb", "b1"): now + 2400}}
+        pk = self.m.pure.path_key(self.m.pure.list_path("/d/pb", "qb.txt"))
+        self.assertEqual(w4.backlog_hosts().get(pk), ["h1"])
+        self.assertEqual(w4.dep_base_ends().get(("pb", "b1")), now + 2400)
+
+    def test_p2b_cross_host_priv_refs_and_single_group_cross_pool_share(self):
+        # 预审 P1 #3 + P2 #4：dep_lanes 跨机依赖进入 priv_refs 保留私有任务名；单代理组仍扩展 bl_pol['pool_hosts'] 与 bl_pr
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w1 = hs.worker("h1")
+        w1.info = {"gpus": [{"i": 0, "uuid": "G1", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                   "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        # 1) dep_lanes 中跨机任务依赖本机私有队列第 2 行 p_1 -> shared_backlog 将其加入 priv_refs，不误折叠且保留 nm
+        w1.dep_lanes = [("h3", 1.0, now, {"project": "pb", "jobs": ["down"], "deps": {"down": [["pa", "p_1"]]}})]
+        p_qs = [{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": [row(f"p_{i}", 30, vram=20.0) for i in range(3)]}]
+        shl = {"q_prx": {"key": "q_prx", "project": "pb", "par": 1, "since": now, "jobs": [row("b1", 30, vram=20.0)], "ext": [], "ext_hosts": []}}
+        shq = {"q_prx": {"next": None, "take": False, "fc": True, "fch": "h1", "pool": "domain", "project": "pb", "pk": "pk_prx", "_proxy": True}}
+        # 2) h1 原 pool_hosts 仅含 h1/h2，此刻仅代理的 domain/pb 有积压（len(fc_grps)==1），h3 属跨池消费机且正在跑 pb 任务
+        h3_run = [["pb", 1.0, now - 600, now + 3600, []]]
+        w1.peer_st = {"h3": {"t": now, "caps": list(self.m.CAPS), "shared_room": view((0, 48)), "share": {"run": h3_run}}}
+        speers = {"q_prx": {"h1": shq["q_prx"], "h3": {"take": True, "fc": False}}}
+        pol = dict(hs.m.POLICY, pool="pool", pool_hosts=["h1", "h2"], own={"pa": "ua", "pb": "ub"})
+        w1.shared_backlog(now, shl, shq, speers, w1.snapshot({}, now=now), [], set(), {}, {}, {}, pol=pol, focus=set(), use={}, cuse={}, peer_runs=[], priv_qs=p_qs)
+        priv_rows = w1.shv["priv"][0]["j"]
+        self.assertEqual([r[0] for r in priv_rows], [1, 1, 1])
+        self.assertEqual(priv_rows[1][-1].get("nm"), "p_1")
+        bl_kw = w1.blin[3]
+        self.assertIn("h3", bl_kw["pol"]["pool_hosts"])
+        self.assertEqual(bl_kw["peer_runs"], h3_run)
+
+    def test_p2b_priv_since_precision_and_same_project_tie_break(self):
+        # CI 回归（#920 P2b）：_pack_priv 保留精确浮点 since/rs（防小数>=0.5 进位翻转）；
+        # 同项目同负载同 since 平局时，单机限定私有车道优先落宿主机、可流动共享清单落他机，且绝不跨项目翻转公平份额
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa1": "alice", "pb": "bob"}, "pw": {"alice": 1.0, "bob": 1.0}}
+        for frac in (0.0, 0.25, 0.49, 0.50, 0.75, 0.99):
+            now = T + frac
+            priv = self.m.forecast._pack_priv([{"key": "ar2", "project": "pa1", "par": 1, "since": now,
+                                                "row_since": {"a_run2": now + 1.6}, "jobs": [row("a_run2", 60, vram=30.0)]}])
+            self.assertEqual(priv[0]["s"], now)
+            self.assertEqual(priv[0]["j"][0][-1]["rs"], now + 1.6)
+            priv_eq = self.m.forecast._pack_priv([{"key": "ar2", "project": "pa1", "par": 1, "since": now, "jobs": [row("a_run2", 60, vram=30.0)]}])
+            va, vb = dict(view((60, 40), (60, 40)), nrun=2, priv=priv_eq), dict(view((70, 40)), nrun=1)
+            pr = [("pa1", 0.75, now, T + 3600, [[now, now]]), ("pb", 0.75, now, T + 3600, [[now, now]]),
+                  ("pa1", 0.75, now, T + 4200, [[now, now]])]
+            for sa_k in ("000_sa_bl", "zzz_sa_bl"):
+                lists = [
+                    {"key": sa_k, "project": "pa1", "par": 1, "since": now, "run": [], "hosts": ["a", "b"], "jobs": [row("a_bl", 60, vram=30.0)]},
+                    {"key": "sb_bl", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["a", "b"],
+                     "jobs": [row("b_bl", 60, vram=30.0, deps=["pa1/a_run1"])]},
+                ]
+                out, st = self.m.backlog_sched(now, lists, {"a": va, "b": vb}, ends={("pa1", "a_run1"): T + 3600},
+                                               pol=pol, use={}, cuse={}, peer_runs=pr, peer_wait={"pa1"})
+                m = {e["name"]: (e["host"], round((e["t0"] - now) / 60)) for e in out}
+                self.assertEqual((st, m), ({}, {"b_bl": ("a", 60), "a_bl": ("b", 70)}), (frac, sa_k, m))
+
+    def test_p2b_review_4869270140_priv_plan_writeback_no_overlap_and_eta_hi(self):
+        # 首轮审查 4869270140（P1）：共享高优任务（focus=pb）抢先占单卡时，本机私有任务新 (t0, t1, gpus) 完整回写 plan.lanes / ends / eta_hi，零资源重叠
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w = hs.worker("h1")
+        Path(w.p.sched).parent.mkdir(parents=True, exist_ok=True)
+        Path(w.p.sched).write_text(json.dumps({"pool": "pool", "pool_hosts": ["h1"], "claim": [{"pool": "pool", "projects": None}]}), encoding="utf-8")
+        w.info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                  "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        w.ovr = [{"kind": "focus", "target": "pb"}]
+        qp = hs.queues({"qp": ["p1|true # vram=30 est_min=30"]}, project="pa")[0]
+        qd = hs.queues({"qd": ["d1|true # vram=30 est_min=15 after=pa/p1"]}, project="pc")[0]
+        qs = dict(hs.queues({"qs": ["s1|true # vram=30 est_min=30"]}, project="pb")[0], shared="pool")
+        for q, nm, dm, c in ((qp, "p1", 30.0, "true # vram=30 est_min=30"),
+                             (qd, "d1", 15.0, "true # vram=30 est_min=15 after=pa/p1"),
+                             (qs, "s1", 30.0, "true # vram=30 est_min=30")):
+            Path(q["state"]).mkdir(parents=True, exist_ok=True)
+            w.qlists[q["key"]] = ((1, 1, 1), [(nm, hs.m.hints(c))])
+            w.durs[q["key"]] = {nm: {"min": dm, "cut": dm * 1.2, "src": "清单估时", "cut_src": "估时"}}
+            w.qest[q["key"]] = {nm: {"vram": 30.0, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"}}
+        w.dep_idx = {("pa", "p1"): "pending"}
+        mk_r = lambda q, nm, dm, ds=(): {"key": q["key"], "kind": "queue", "name": nm, "project": q["project"], "q": q, "since": now, "held": False,
+                                         "dep": None, "ngpu": 1, "vram": 30.0, "ram": 4.0, "cpus": 2, "excl": None, "tag": None, "deps": list(ds),
+                                         "deps_any": [], "est": w.qest[q["key"]][nm], "dur": dm, "cut": dm * 1.2}
+        reqs = [mk_r(qp, "p1", 30.0), mk_r(qd, "d1", 15.0, ["pa/p1"]), mk_r(qs, "s1", 30.0)]
+        w.forecast([qp, qd, qs], reqs, {}, now, w.policy())
+        jobs = {j["name"]: (round((j["t0"] - now) / 60), round((j["t1"] - now) / 60), j["gpus"]) for ln in w.plan["lanes"] for j in ln["jobs"]}
+        self.assertEqual((jobs["s1"], jobs["p1"], jobs["d1"]), ((0, 30, []), (30, 60, [0]), (60, 75, [0])))
+        self.assertEqual(round((w.ends[("pa", "p1")] - now) / 60), 60)
+        # 叠加外部占卡回归：保守重推 _calc_eta_hi 同步回写私有车道 eta_hi（严格晚于基准）
+        w.info["gpus"][0].update(used=38000.0, free=10000.0)
+        w.other["vram"] = {"G0": 38000.0}
+        w.other["unacct"] = {"G0": {"mb": 38000.0, "deduct": 38000.0, "busy": True}}
+        w.plan_key = None
+        with mock.patch.object(w, "ext_reg_profile", return_value={"dwell": 1800, "v": {"0": 0}}):
+            w.forecast([qp, qd, qs], reqs, {}, now, w.policy())
+        ln_p = next(ln for ln in w.plan["lanes"] if ln["project"] == "pa")
+        self.assertEqual(round((ln_p["jobs"][0]["t0"] - now) / 60), 60)
+        self.assertGreater(ln_p.get("eta_hi", 0), ln_p["jobs"][-1]["t1"])
+
+    def test_p2b_review_4869270149_late_priv_arrival_ps_slowdown_on_shared(self):
+        # 首轮审查 4869270149（P2）：共享行全排完后仍有未来入卡的私有行，事件堆须继续推进至共享完工，精确结算 PS 降速（60m -> 66.0m）
+        now = T
+        p_row = dict(row("p60", 60, vram=10.0, deps=["px/gate30"]), util=60.0)
+        pv = self.m.forecast._pack_priv([{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": [p_row]}])
+        v0 = dict(view((0, 48)), nrun=0, priv=pv)
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [dict(row("s60", 60, vram=10.0), util=60.0)]}]
+        out, st = self.m.backlog_sched(now, sh, {"h0": v0}, ends={("px", "gate30"): now + 1800})
+        self.assertEqual((st, round((out[0]["t0"] - now) / 60, 1), round((out[0]["t1"] - now) / 60, 1)), ({}, 0.0, 66.0))
+
+    def test_p2b_pre6_dead_dep_stuck_syn_name_restore_and_zero_dur_fold_guard(self):
+        # 回归：1) par>1 死依赖本机私有车道不丢 stuck 且还原真实任务名（零 _p0_1 泄露、含 after 还原）；2) 零时长 10^8 折叠块 O(1) 不卡死且不偏移下游
+        now = T
+        pne = [{"key": "qd", "project": "pa", "par": 2, "since": now,
+                "jobs": [row("d_dead", 20.0, vram=10.0, deps=["pa/failed_up"]), row("p_good", 20.0, vram=10.0)]},
+               {"key": "q2", "project": "pa", "par": 1, "since": now, "jobs": [row("p_follow", 10.0, vram=40.0)]}]
+        pv = self.m.forecast._pack_priv(pne)
+        po = {}
+        on_dep = {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                    "jobs": [row("s1", 10.0, vram=10.0)]}],
+                             {"h0": dict(view((0, 48)), nrun=0, priv=pv)}, dead={("pa", "failed_up")}, on_dep=on_dep, priv_out=po, priv_host="h0")
+        self.assertIn(("stuck", 0), po)
+        self.assertFalse(any(k.startswith("_priv:") for k in on_dep))
+        stuck = {"qd": "old"}
+        out_in = [{"key": "qd|p_good", "lane": "qd", "name": "p_good", "project": "pa", "t0": now, "t1": now + 1200, "gpus": ["G0"]},
+                  {"key": "q2", "lane": "q2", "name": "p_follow", "project": "pa", "t0": now, "t1": now + 600, "gpus": ["G0"]}]
+        out_new = self.m.forecast._apply_priv_out(out_in, stuck, pne, po, {0: "G0"})
+        self.assertIn("d_dead", stuck["qd"])
+        self.assertNotIn("_p0_", stuck["qd"])
+        pf = next(e for e in out_new if e["name"] == "p_follow")
+        self.assertFalse(any("_p" in str(a[1]) for a in pf.get("after") or ()))
+        # 2) 零时长 10^8 折叠块后接真任务：毫秒级完成、零卡死且后续行 orig_i 精准对齐
+        t0 = time.monotonic()
+        pv_z = [{"p": "pa", "s": now, "j": [[10**8, 1, 10.0, 1.0, 1.0, None, None, 0.0, 0.0, ""],
+                                            [1, 1, 10.0, 1.0, 1.0, None, None, 30.0, 36.0, "", {"nm": "after_z"}]]}]
+        oz, stz = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("down", 10.0, vram=10.0, deps=["pa/after_z"])]}],
+                                       {"h0": dict(view((0, 48)), nrun=0, priv=pv_z)})
+        self.assertEqual((stz, round((oz[0]["t0"] - now) / 60, 1)), ({}, 30.0))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_p2b_review_4869640865_priv_wpar_gpar_until_and_row_since_parity(self):
+        # Round 2 P2 (4869640865) + 熔断清盘：私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
+        # 下游共享依赖延至 +31m，且 wpar 放行后 row_since 原等待起点不丢失（5h 饿死仍抢先新共享任务）
+        now = T
+        v0 = view((30, 48))
+        v0["nrun"] = 1
+        v0["jobs"][0][4] = [10 * 1024]  # 卡 0 剩余 38G，若绕过 wpar=1 会在 t=0 提前放行
+        pne = [{"key": "qp", "project": "pa", "par": 2, "wpar": 1, "gpar_until": now + 60, "since": now - 5 * 3600,
+                "row_since": {"p2": now - 5 * 3600}, "jobs": [row("p2", 30.0, vram=10.0)]}]
+        pv = self.m.forecast._pack_priv(pne, run_by_lane={"qp": [0]}, ref_names={("pa", "p2")})
+        v0["priv"] = pv
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/p2"])]}]
+        po = {}
+        o, st = self.m.backlog_sched(now, sh, {"h0": v0}, priv_out=po, priv_host="h0")
+        self.assertEqual((st, round((po[(0, 0)]["t0"] - now) / 60, 1), round((o[0]["t0"] - now) / 60, 1)), ({}, 1.0, 31.0))
+        out_loc = self.m.forecast._apply_priv_out([{"key": "qp|p2", "lane": "qp", "name": "p2", "project": "pa", "t0": now + 60, "t1": now + 1860, "gpus": ["G0"]}], {}, pne, po, {0: "G0"})
+        self.assertEqual(round((out_loc[0]["t0"] - now) / 60, 1), 1.0)
+        # wpar=1 在 t=0 令 win=[] 后，+1m 恢复时 row_since 5h 饿死仍优先于高权重低用量共享行
+        v1 = dict(view((1, 48)), nrun=1, priv=pv)
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {"ub": 4.0, "ua": 1.0}}
+        po2 = {}
+        o2, _ = self.m.backlog_sched(now, [{"key": "qnew", "project": "pb", "par": 1, "since": now + 30, "run": [], "hosts": ["h0"],
+                                            "jobs": [row("s_hi", 30.0, vram=40.0)]}], {"h0": v1}, pol=pol, use={"pa": 20.0}, cuse={"pa": 20.0}, priv_out=po2, priv_host="h0")
+        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o2[0]["t0"] - now) / 60, 1)), (1.0, 31.0))
+
+    def test_p2b_priv_gpar_empty_ext_busy_gpar_par_lvl_cap_new_and_room_key(self):
+        # 熔断全字段清盘：1) gpar_empty 动态纯空卡豁免（CPU 行与被 ext_busy/在跑占用的非纯空卡均拦至 gpar_until，纯空卡 0m 放行且不留陈旧 memo）；
+        # 2) gpar/par_lvl/cap_new 口径对齐 simulate() + room_key 敏感 + 非 _priv 多机共享队列不受单机 wpar 误限
+        now = T
+        v2 = view((60, 48), (0, 48))
+        v2["nrun"] = 1
+        v2["jobs"][0][4] = [10 * 1024]
+        p_ge = [{"key": "qge", "project": "pa", "par": 3, "wpar": 1, "gpar_until": now + 60, "gpar_empty": True, "since": now,
+                 "jobs": [row("cpu0", 10.0, ngpu=0, vram=0.0), row("gpu1", 20.0, vram=10.0)]}]
+        pv_ge = self.m.forecast._pack_priv(p_ge, run_by_lane={"qge": [0]})
+        po_a, po_b = {}, {}
+        sh_idle = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("s0", 10.0, vram=5.0)]}]
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v2, priv=pv_ge)}, priv_out=po_a, priv_host="h0")
+        self.assertEqual((round((po_a[(0, 0)]["t0"] - now) / 60, 1), round((po_a[(0, 1)]["t0"] - now) / 60, 1), po_a[(0, 1)]["gpus"]), (1.0, 0.0, [1]))
+        v2_eb = dict(v2, cards=[list(v2["cards"][0]), [1, 48 * 1024, 48 * 1024, "e"]], priv=pv_ge)
+        self.m.backlog_sched(now, sh_idle, {"h0": v2_eb}, priv_out=po_b, priv_host="h0")
+        self.assertEqual((round((po_b[(0, 0)]["t0"] - now) / 60, 1), round((po_b[(0, 1)]["t0"] - now) / 60, 1)), (1.0, 1.0))
+        # 2) gpar=1 仅拦 GPU 行至 +1m（CPU 行 0m 照跑）；par_lvl=2 允许 ufull("f") 卡补位 2 行后拦第 3 行；cap_new 在 ufull 卡拦至在跑完工
+        v_gp = dict(view((30, 48)), nrun=1)
+        v_gp["jobs"][0][4] = [10 * 1024]
+        p_gp = [{"key": "qg", "project": "pa", "par": 3, "gpar": 1, "gpar_until": now + 60, "since": now,
+                 "jobs": [row("g_cpu", 5.0, ngpu=0, vram=0.0), row("g_gpu", 10.0, vram=10.0)]}]
+        po_g = {}
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v_gp, priv=self.m.forecast._pack_priv(p_gp, run_by_lane={"qg": [0]}))}, priv_out=po_g, priv_host="h0")
+        self.assertEqual((round((po_g[(0, 0)]["t0"] - now) / 60, 1), round((po_g[(0, 1)]["t0"] - now) / 60, 1)), (0.0, 1.0))
+        v_uf = dict(v_gp, cards=[[0, 48 * 1024, 48 * 1024, "f"]])
+        p_uf = [{"key": "qpl", "project": "pc", "par": 3, "par_lvl": 2, "since": now, "jobs": [row("pl1", 10.0, vram=10.0), row("pl2", 10.0, vram=10.0)]},
+                {"key": "qcn", "project": "pd", "par": 1, "cap_new": True, "since": now, "jobs": [row("cn1", 10.0, vram=10.0)]}]
+        po_u = {}
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v_uf, priv=self.m.forecast._pack_priv(p_uf, run_by_lane={"qpl": [0]}))}, priv_out=po_u, priv_host="h0")
+        self.assertEqual((round((po_u[(0, 0)]["t0"] - now) / 60, 1), round((po_u[(0, 1)]["t0"] - now) / 60, 1), round((po_u[(1, 0)]["t0"] - now) / 60, 1)), (0.0, 10.0, 30.0))
+        # 3) room_key 感知门控字段变化，且非 _priv 多机共享队列不因单机 wpar 阻断同伴机 h1
+        rk1 = self.m.room_key(dict(v2, priv=pv_ge))
+        rk2 = self.m.room_key(dict(v2, priv=self.m.forecast._pack_priv([dict(p_ge[0], wpar=None, gpar_until=None, gpar_empty=False)], run_by_lane={"qge": [0]})))
+        self.assertNotEqual(rk1, rk2)
+        o_sh, _ = self.m.backlog_sched(now, [{"key": "qs2", "project": "pb", "par": 2, "wpar": 1, "gpar_until": now + 60, "since": now,
+                                              "run": [["pb", "r0", now + 1800, 1.0]], "hosts": ["h0", "h1"], "jobs": [row("s_peer", 10.0, vram=10.0)]}],
+                                       {"h0": view((30, 48)), "h1": view((0, 48))})
+        self.assertEqual((o_sh[0]["host"], round((o_sh[0]["t0"] - now) / 60, 1)), ("h1", 0.0))
+
+    def test_p2b_review_6276469018_priv_gang_book_preserved_and_coexist(self):
+        # Round 2 评审正文 P2 (6276469018)：含 gang 的私有车道不入 priv，经 nkeep 保留 simulate() 预约防共享排期重叠，
+        # 同时保持 nrun 不变（#798 room_run_snap 零回归）、重排后按行下标映射对齐且与普通私有车道共存零错位
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qg = {"key": "qg", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1,
+              "jobs": [dict(row("g1", 60.0, vram=30.0), gang="ga", util=80.0), dict(row("g_next", 20.0, vram=30.0), util=70.0)]}
+        gangs = {("pa", "ga"): {"at": now, "local": {("qg", "g1"): now}}}
+        # 1) 真实 simulate -> shared_room -> backlog_sched：单成组私有车道（30G 0-60m + 20m）+ 共享任务（30G）→ 共享延至 80m（绝非 0m）
+        bk1 = []
+        o_sim1, _ = self.m.simulate(now, S0, [qg], set(), gangs=gangs, book=bk1)
+        pv1 = self.m.forecast._pack_priv([qg])
+        self.assertEqual(pv1, [])
+        sr1 = self.m.shared_room(self.m.sim_snapshot(S0, None), bk1, now, nrun=0, priv=pv1)
+        o_bl1, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                               "jobs": [row("s1", 30.0, vram=30.0)]}], {"h0": sr1})
+        self.assertEqual((round((o_sim1[0]["t0"] - now) / 60, 1), round((o_bl1[0]["t0"] - now) / 60, 1)), (0.0, 80.0))
+        # 2) 成组车道 qg 与普通私有车道 qn 共存（且 qn 在 done 中排在 qg 之前，验证 nkeep/job_util/proj/_live_map 与 _apply_priv_out 零错位）
+        qn = {"key": "qn", "kind": "queue", "project": "pc", "allowed": None, "since": now - 60, "par": 1,
+              "jobs": [dict(row("n1", 20.0, vram=30.0), util=25.0)]}
+        bk2, lmap = [], []
+        o_sim2, _ = self.m.simulate(now, S0, [qn, qg], set(), gangs=gangs, book=bk2)
+        pv2 = self.m.forecast._pack_priv([qg, qn])
+        sr2 = self.m.shared_room(self.m.sim_snapshot(S0, None), bk2, now, nrun=0, _live_map=lmap, priv=pv2, keep_lanes={"qg"})
+        self.assertEqual((sr2["nrun"], sr2.get("nkeep"), sr2["job_util"]["0"]), (0, 2, 80))
+        po2 = {}
+        o_bl2, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                               "jobs": [row("s1", 20.0, vram=30.0)]}], {"h0": sr2}, priv_out=po2, priv_host="h0")
+        o_fin = self.m.forecast._apply_priv_out(o_sim2, {}, [qg, qn], po2, {0: "G0"})
+        by_nm = {e["name"]: (round((e["t0"] - now) / 60, 1), round((e["t1"] - now) / 60, 1)) for e in o_fin + o_bl2}
+        # qg 保持 simulate 原排期，s1 与 n1 均严禁与 qg 预约段重叠
+        g_span = (by_nm["g1"][0], by_nm["g_next"][1])
+        for nm in ("s1", "n1"):
+            a, b = by_nm[nm]
+            self.assertTrue(b <= g_span[0] or a >= g_span[1], (nm, by_nm))
+        # 3) bl_adj 先于 bl_priv 回写：即便普通私有车道 qn 被 _apply_priv_out 缩减行数，仍按原 pos_i 精准更新 g1 PS 延后 t1（不串写到 g_next）
+        bl_l, po3 = {}, {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                    "jobs": [dict(row("s_ps", 40.0, vram=10.0), util=50.0)]}], {"h0": sr2}, live_out=bl_l, priv_out=po3, priv_host="h0")
+        o_ps = [dict(e) for e in o_sim2]
+        for (_, jidx), (nt1, _) in bl_l.items():
+            o_ps[lmap[jidx]]["t1"] = nt1
+        o_ps = self.m.forecast._apply_priv_out(o_ps, {}, [qg, qn], {("stuck", 0): "cut"}, {0: "G0"})
+        g1_e, gn_e = next(e for e in o_ps if e["name"] == "g1"), next(e for e in o_ps if e["name"] == "g_next")
+        self.assertEqual((g1_e["t1"], gn_e["t1"]), (bl_l[("h0", 0)][0], bl_l[("h0", 1)][0]))
+        self.assertGreater(g1_e["t1"], o_sim2[lmap[0]]["t1"])
+
+    def test_p2b_review_4870091896_priv_card_cap_until_vrel_and_room_key(self):
+        # Round 3 P2 (4870091896)：无 ufull 仅 card_cap={'G0': 1} 时，私有 par=2 在统一堆与写回延至 30m 且下游共享依赖 50m；
+        # 支持 card_cap_until (+10m) 到点解除、vrel (+2m) 离卡提前解除及 room_key 感知 cc/cu
+        now = T
+        run0 = {"key": "qp|r0", "lane": "qp", "name": "r0", "project": "pa", "t0": now, "t1": now + 1800, "gpus": ["G0"],
+                "vram": {"G0": 10 * 1024.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "use": {}, "cards": 0.25}
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 38 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 14.0,
+              "jobs": [run0], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2, "par_lvl": 0, "jobs": [row("p2", 20.0, vram=10.0)]}
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/p2"])]}]
+        pv = self.m.forecast._pack_priv([qp], run_by_lane={"qp": [0]}, ref_names={("pa", "p2")})
+        # 1) 仅 card_cap={"G0": 1}（无 ufull）：simulate 与 unified backlog_sched + _apply_priv_out 均将 p2 排至 +30m、下游 s_dep 排至 +50m
+        o_sim, _ = self.m.simulate(now, S0, [qp], set(), card_cap={"G0": 1})
+        sr_cc = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv, card_cap={"G0": 1})
+        po1 = {}
+        o_bl1, _ = self.m.backlog_sched(now, sh, {"h0": sr_cc}, priv_out=po1, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qp], po1, {0: "G0"})
+        self.assertEqual((round((o_sim[0]["t0"] - now) / 60, 1), round((o_wb[0]["t0"] - now) / 60, 1), round((o_bl1[0]["t0"] - now) / 60, 1)), (30.0, 30.0, 50.0))
+        # 2) card_cap_until=+10m 到点提前解除（p2 10m、s_dep 30m）
+        sr_cu = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv, card_cap={"G0": 1}, card_cap_until={"G0": now + 600})
+        po2 = {}
+        o_bl2, _ = self.m.backlog_sched(now, sh, {"h0": sr_cu}, priv_out=po2, priv_host="h0")
+        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o_bl2[0]["t0"] - now) / 60, 1)), (10.0, 30.0))
+        # 3) 中途 vrel (+2m) 离卡提前解除 card_cap（p2 2m、s_dep 22m），且 room_key 感知 cc 与 cu 变化
+        run_vr = dict(run0, reclaim=[[now + 120, "vram", 0.0]])
+        sr_vr = self.m.shared_room(self.m.sim_snapshot(dict(S0, jobs=[run_vr]), None), [run_vr], now, nrun=1, priv=pv, card_cap={"G0": 1})
+        po3 = {}
+        o_bl3, _ = self.m.backlog_sched(now, sh, {"h0": sr_vr}, priv_out=po3, priv_host="h0")
+        self.assertEqual((round((po3[(0, 0)]["t0"] - now) / 60, 1), round((o_bl3[0]["t0"] - now) / 60, 1)), (2.0, 22.0))
+        sr_plain = self.m.shared_room(self.m.sim_snapshot(S0, None), [run0], now, nrun=1, priv=pv)
+        self.assertNotEqual(self.m.room_key(sr_plain), self.m.room_key(sr_cc))
+        self.assertNotEqual(self.m.room_key(sr_cc), self.m.room_key(sr_cu))
+        # 4) 回归：par=1 单车道自锁 qa 遇 cap_new 任务被拦时，绝不因 V.memo(ug_k=None) 串台误拦同规格无关 par=1 车道 qb
+        r10 = dict(run0, key="qa|r0", lane="qa", t1=now + 600)
+        q_a = {"key": "qa", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1, "jobs": [row("a1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        q_b = {"key": "qb", "kind": "queue", "project": "pb", "allowed": None, "since": now + 1, "par": 1, "jobs": [row("b1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        q_c = {"key": "qc", "kind": "queue", "project": "pc", "allowed": None, "since": now - 10, "par": 1, "cap_new": True, "jobs": [row("c1", 20.0, vram=10.0, deps=["pa/r0"])]}
+        pv4 = self.m.forecast._pack_priv([q_c, q_a, q_b], run_by_lane={"qa": [0]})
+        sr4 = self.m.shared_room(self.m.sim_snapshot(dict(S0, jobs=[r10]), None), [r10], now, nrun=1, priv=pv4, card_cap={"G0": 1})
+        po4 = {}
+        self.m.backlog_sched(now, [{"key": "q_d", "project": "pd", "par": 1, "since": now + 999, "run": [], "hosts": ["h0"], "jobs": [row("d1", 10.0, vram=10.0)]}],
+                             {"h0": sr4}, ends={("pa", "r0"): now + 600}, priv_out=po4, priv_host="h0")
+        self.assertEqual((round((po4[(0, 0)]["t0"] - now) / 60, 1), round((po4[(2, 0)]["t0"] - now) / 60, 1), round((po4[(1, 0)]["t0"] - now) / 60, 1)), (10.0, 10.0, 30.0))
+
+    def test_p2b_review_4870254523_priv_dead_deps_real_name_skip(self):
+        # P2 (4870254523)：私有 par>1 死依赖行在 _pack_priv 保留真实名与 dead_deps 匹配，窗口跳过两行死依赖后 good 0m 启动且写回不抹排期
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2,
+              "jobs": [row("d1", 10.0, vram=10.0, deps=["pa/failed_up"]), row("d2", 10.0, vram=10.0, deps=["pa/failed_up"]), row("good", 20.0, vram=10.0)]}
+        dd = {("pa", "d1"): ("failed", "failed_up"), ("pa", "d2"): ("failed", "failed_up")}
+        o_sim, st_sim = self.m.simulate(now, S0, [qp], set(), dead_deps=dd)
+        pv = self.m.forecast._pack_priv([qp], ref_names={("pa", "good")})
+        self.assertEqual((pv[0]["j"][0][-1].get("nm"), pv[0]["j"][1][-1].get("nm")), ("d1", "d2"))
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0, priv=pv)
+        po = {}
+        o_bl, st_bl = self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                                  "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/good"])]}],
+                                           {"h0": sr}, dead_deps=dd, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, dict(st_sim), [qp], po, {0: "G0"})
+        self.assertEqual((st_bl, round((o_sim[0]["t0"] - now) / 60, 1), round((o_wb[0]["t0"] - now) / 60, 1), round((o_bl[0]["t0"] - now) / 60, 1)), ({}, 0.0, 0.0, 20.0))
+        pv_dd = self.m.forecast._pack_priv([{"key": "q2", "project": "pa", "par": 2, "since": now, "jobs": [row("x_dead", 10.0, vram=10.0)]}], dead_deps={("pa", "x_dead")})
+        self.assertEqual(pv_dd[0]["j"][0][-1].get("nm"), "x_dead")
+
+    def test_p2b_review_4870254530_priv_cpu_gpu_dyn_reserve_and_memo(self):
+        # P2 (4870254530)：统一堆放行纯 CPU 时复用 gpu_dyn_reserve（16 核单卡：优先 12 核纯 CPU 60m 让核给 8 核 GPU 30m → GPU 0m、CPU 30m、下游共享 30m），
+        # 且双机下 GPU 落 h0 后 h1 dyn 归零，纯 CPU 不命中旧 V.memo 缓存于 0m 立即落 h1
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        qc = {"key": "qc", "kind": "queue", "project": "pa", "allowed": None, "since": now - 100, "par": 1, "jobs": [row("c_big", 60.0, ngpu=0, vram=0.0, cpus=12.0)]}
+        qg = {"key": "qg", "kind": "queue", "project": "pb", "allowed": None, "since": now, "par": 1, "jobs": [row("g_priv", 30.0, ngpu=1, vram=10.0, cpus=8.0)]}
+        o_sim, _ = self.m.simulate(now, S0, [qc, qg], set())
+        pv = self.m.forecast._pack_priv([qc, qg], ref_names={("pb", "g_priv")})
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0, priv=pv)
+        po = {}
+        o_bl, _ = self.m.backlog_sched(now, [{"key": "qs", "project": "pc", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("s_after", 10.0, vram=10.0, deps=["pb/g_priv"])]}],
+                                       {"h0": sr}, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qc, qg], po, {0: "G0"})
+        m_sim = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_sim}
+        m_wb = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_wb}
+        self.assertEqual((m_sim, m_wb, round((o_bl[0]["t0"] - now) / 60, 1)),
+                         ({"g_priv": 0.0, "c_big": 30.0}, {"g_priv": 0.0, "c_big": 30.0}, 30.0))
+        # 双机 memo 隔离：共享纯 CPU(12c) 先让核给共享 GPU(8c)，GPU 落 h0 后 h1 dyn 归零，纯 CPU 0m 立即落 h1
+        sr0 = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0)
+        o2, _ = self.m.backlog_sched(now, [
+            {"key": "q_cpu", "project": "pa", "par": 1, "since": now - 100, "run": [], "hosts": ["h0", "h1"], "jobs": [row("c_sh", 60.0, ngpu=0, vram=0.0, cpus=12.0)]},
+            {"key": "q_gpu", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0", "h1"], "jobs": [row("g_sh", 30.0, ngpu=1, vram=10.0, cpus=8.0)]},
+        ], {"h0": sr0, "h1": dict(sr0)})
+        by2 = {e["name"]: (e["host"], round((e["t0"] - now) / 60, 1)) for e in o2}
+        self.assertEqual((by2["g_sh"], by2["c_sh"]), (("h0", 0.0), ("h1", 0.0)))
+
+    def test_p2b_review_4870875742_priv_live_ram_base_name_and_fold(self):
+        # P2 (4870875742)：私有手写 ram= 行按 base_name 保住 bn 供 live_ram 命中（30m 内存收缩启第 2 行），且 train_s1/s2 同类仍按 count 折叠
+        now = T
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 48 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 64.0, "margin": 8.0, "limit": 64.0, "mem_anon": 4.0, "cpu_cap": 16.0, "cpu_room": 16.0,
+              "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        r1 = dict(row("train_s1", 60.0, vram=10.0), ram=40.0, ram_src="提示值")
+        r2 = dict(row("train_s2", 60.0, vram=10.0), ram=40.0, ram_src="提示值")
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 2, "jobs": [r1, r2]}
+        lram = {("name", "pa", "train"): 2.0}
+        o_sim, _ = self.m.simulate(now, S0, [qp], set(), live_ram=lram)
+        pv = self.m.forecast._pack_priv([qp])
+        self.assertEqual((len(pv[0]["j"]), pv[0]["j"][0][0], pv[0]["j"][0][-1].get("bn")), (1, 2, "train"))
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [], now, nrun=0, priv=pv)
+        po = {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now + 9999, "run": [], "hosts": ["h0"], "jobs": [row("s0", 5.0, vram=5.0)]}],
+                             {"h0": sr}, live_ram=lram, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qp], po, {0: "G0"})
+        self.assertEqual(([round((e["t0"] - now) / 60, 1) for e in o_sim], [round((e["t0"] - now) / 60, 1) for e in o_wb]), ([0.0, 30.0], [0.0, 30.0]))
+
+    def test_p2b_review_4870875761_priv_durk_single_run_baseline_no_double_scale(self):
+        # P2 (4870875761)：k_now=2 时 x['dur'] 已含并发降速 120m，_pack_priv 必须以 durk(1)=60m 作基准，避免统一堆双重降速（75m 而非 135m，空卡 60m）
+        now = T
+        bg = {"key": "bg|b0", "lane": "bg", "name": "b0", "project": "p0", "t0": now, "t1": now + 1800, "gpus": ["G0"],
+              "vram": {"G0": 10 * 1024.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None, "hold": False, "use": {}, "cards": 0.25, "util": 20.0}
+        S0 = {"cards": [{"i": 0, "uuid": "G0", "total": 48 * 1024.0, "free": 38 * 1024.0, "keep": 0.0, "other": 0.0, "ka": False}],
+              "ngpus": 1, "os": "linux", "room": 128.0, "margin": 8.0, "limit": 128.0, "cpu_cap": 16.0, "cpu_room": 14.0,
+              "jobs": [bg], "ext": [], "gp": [], "cpu": None, "tags": {}, "holds": {}, "owner": set(), "unacct": set(), "unacct_info": {}, "kept": False, "guest": False, "who": "对方"}
+        dk = lambda k: {"min": 60.0 if k <= 1 else 120.0, "cut": 72.0 if k <= 1 else 144.0}
+        qp = {"key": "qp", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 1,
+              "jobs": [dict(row("p_slow", 120.0, vram=10.0), cut=144.0, durk=dk, util=20.0)]}
+        o_sim, _ = self.m.simulate(now, S0, [qp], set())
+        pv = self.m.forecast._pack_priv([qp])
+        self.assertEqual((pv[0]["j"][0][7], (pv[0]["j"][0][-1].get("pk") or {}).get("2")), (60.0, 2.0))
+        sr = self.m.shared_room(self.m.sim_snapshot(S0, None), [bg], now, nrun=1, priv=pv)
+        po = {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now + 9999, "run": [], "hosts": ["h0"], "jobs": [row("s0", 5.0, vram=5.0)]}],
+                             {"h0": sr}, priv_out=po, priv_host="h0")
+        o_wb = self.m.forecast._apply_priv_out(o_sim, {}, [qp], po, {0: "G0"})
+        self.assertEqual((round((o_sim[0]["t1"] - now) / 60, 1), round((o_wb[0]["t1"] - now) / 60, 1)), (75.0, 75.0))
+        sr_e = self.m.shared_room(self.m.sim_snapshot(dict(S0, jobs=[]), None), [], now, nrun=0, priv=pv)
+        po_e = {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now + 9999, "run": [], "hosts": ["h0"], "jobs": [row("s0", 5.0, vram=45.0)]}],
+                             {"h0": sr_e}, priv_out=po_e, priv_host="h0")
+        self.assertEqual(round((po_e[(0, 0)]["t1"] - now) / 60, 1), 60.0)
+
+    def test_p2b_review_4870875773_comp_expanded_pool_hosts_hist_share(self):
+        # P2 (4870875773)：连通分量从 [t, h2] 扩展纳入 h3 时，复用唯一 share_parts() 重算含 h3 历史账（pb ~8.69 卡·时）让 pa 先跑且不污染主池 hacc
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        wt = hs.worker("t")
+        wt.info = {"gpus": [{"i": 0, "uuid": "Gt", "name": "A100", "total": 48000.0, "free": 48000.0, "util": 0}],
+                   "mem": {"limit": 64.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        wt.hist = [{"host": "h3", "project": "pb", "name": "old_b", "cards": 1.0, "t0": now - 36000, "t1": now - 3600, "rc": "0"}]
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pool_hosts": ["t", "h2"]}
+        pr0, hu0, hc0 = wt.share_parts(now, pol)
+        self.assertEqual((hu0.get("pb", 0.0), getattr(wt, "hacc_hosts", None)), (0.0, ("t", "h2")))
+        wt.peer_st = {"h2": {"t": now, "caps": list(self.m.CAPS), "shared_room": view((0, 48))},
+                      "h3": {"t": now, "caps": list(self.m.CAPS), "shared_room": view((0, 48))}}
+        shl = {"qa": {"key": "qa", "project": "pa", "par": 1, "since": now, "jobs": [row("a1", 30.0, vram=30.0)], "ext": [], "ext_hosts": []},
+               "qb": {"key": "qb", "project": "pb", "par": 1, "since": now - 60, "jobs": [row("b1", 30.0, vram=30.0)], "ext": [], "ext_hosts": []}}
+        shq = {"qa": {"next": None, "take": False, "fc": True, "fch": "t", "pool": "pool_a", "project": "pa", "pk": "pka"},
+               "qb": {"next": None, "take": False, "fc": True, "fch": "t", "pool": "pool_b", "project": "pb", "pk": "pkb", "_proxy": True}}
+        speers = {"qa": {"t": shq["qa"], "h2": {"take": True, "fc": False}},
+                  "qb": {"t": shq["qb"], "h2": {"take": True, "fc": False}, "h3": {"take": False, "fc": False}}}
+        base = wt.snapshot({}, now=now)
+        o_bl, _ = wt.shared_backlog(now, shl, shq, speers, base, [], set(), {}, {}, {},
+                                    pol=pol, focus=set(), use=hu0, cuse=hc0, peer_runs=pr0, peer_wait=set(), starve_runs=[])
+        by_nm = {e["name"]: round((e["t0"] - now) / 60, 1) for e in o_bl}
+        self.assertEqual((by_nm["a1"], by_nm["b1"]), (0.0, 30.0))
+        self.assertEqual(wt.blin[3]["pol"]["pool_hosts"], ["h2", "h3", "t"])
+        self.assertGreater(wt.blin[3]["use"].get("pb", 0.0), 7.0)
+        self.assertGreater(wt.blin[3]["cuse"].get("pb", 0.0), 7.0)
+        self.assertEqual(getattr(wt, "hacc_hosts", None), ("t", "h2"))
+
+    def test_p2b_review_4871261967_par_hints_priv_unified_heap_rerun(self):
+        # P2 (4871261967)：双 48G 卡，私有 par=1（1 行余 30m + 待排 30m）与优先共享 60m 同入统一堆时，
+        # par=1/2 对照均 60m 完工，绝不发无效加并行提示；当私有优先（focus）真有 30m 收益时正常给建议
+        now = T
+        hs = Hosts(self.d)
+        self.addCleanup(hs.close)
+        w = hs.worker("h1")
+        w.info = {"gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 49152.0, "free": 18432.0, "util": 0},
+                           {"i": 1, "uuid": "G1", "name": "A100", "total": 49152.0, "free": 49152.0, "util": 0}],
+                  "mem": {"limit": 128.0, "anon": 4.0, "used": 4.0}, "cpu_quota": 16.0, "os": "Linux"}
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pool": "a100",
+               "pool_hosts": ["h1"], "claim": [{"pool": "a100", "projects": None}]}
+        hs.sched("h1", pol)
+        qp_r, qs_r = self.d / "pa", self.d / "pb"
+        for rt, fn, lines in ((qp_r, "qp.txt", ["p_run | echo 1 # vram=30 min=60", "p_wait | echo 2 # vram=30 min=30"]),
+                              (qs_r, "qs.txt", ["s1 | echo 3 # vram=30 min=60"])):
+            rt.mkdir(parents=True, exist_ok=True)
+            (rt / fn).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (rt / "st").mkdir(exist_ok=True)
+        qp = {"key": "qp", "root": str(qp_r), "jobs": "qp.txt", "jobs_path": str(qp_r / "qp.txt"), "state": str(qp_r / "st"), "logs": str(qp_r / "lg"), "stop": "boundary", "gpus": None, "project": "pa", "par": 1}
+        qs = {"key": "qs", "root": str(qs_r), "jobs": "qs.txt", "jobs_path": str(qs_r / "qs.txt"), "state": str(qs_r / "st"), "logs": str(qs_r / "lg"), "stop": "boundary", "gpus": None, "project": "pb", "par": 1, "shared": "a100"}
+        for q, ds, es in ((qp, {"p_run": 60.0, "p_wait": 30.0}, {"p_run": 30.0, "p_wait": 30.0}),
+                          (qs, {"s1": 60.0}, {"s1": 30.0})):
+            w.qlists[q["key"]] = ((1, 1, 1), [(n, hs.m.hints(c)) for n, c in self.m.queue.list_jobs(q)])
+            w.durs[q["key"]] = {n: {"min": d, "cut": d * 1.2, "src": "清单估时", "cut_src": "x1.2"} for n, d in ds.items()}
+            w.qest[q["key"]] = {n: {"vram": v, "src": "提示值", "ram": 4.0, "ram_src": "提示值", "cpus": 2, "cpu_src": "提示值"} for n, v in es.items()}
+        w.running = {"qp": {"key": "qp", "lane": "qp", "kind": "queue", "project": "pa", "name": "p_run", "pid": 1001,
+                            "t0": now - 1800, "gpus": ["G0"], "ngpu": 1, "vram": 30.0, "excl": None, "hold": False,
+                            "est": {"vram": 30.0, "ram": 4.0, "cpus": 2, "src": "提示值", "ram_src": "提示值", "cpu_src": "提示值"},
+                            "est_min": 60.0, "use": {}, "q": qp}}
+        reqs = [{"key": "qp:w", "lane": "qp", "kind": "queue", "project": "pa", "name": "p_wait", "q": qp, "since": now - 60, "held": False, "dep": None},
+                {"key": "qs:w", "lane": "qs", "kind": "queue", "project": "pb", "name": "s1", "q": qs, "since": now - 120, "held": False, "dep": None}]
+        w.forecast([qp, qs], reqs, {}, now, pol)
+        ln_p = next(ln for ln in w.plan["lanes"] if ln.get("queue") == "qp.txt")
+        self.assertEqual([j["t1"] for j in ln_p["jobs"] if not j.get("run")], [int(now + 3600)])
+        self.assertNotIn("more", ln_p)
+        # 对照正向：共享项目 pb 24h 历史用量高 -> 私有项目 pa 胜出竞争，par=1 仍 60m 而 par=2 抢占空卡 30m -> 正常输出调 par 建议
+        w.hist = [{"host": "h1", "project": "pb", "name": "old_b", "cards": 1.0, "t0": now - 36000, "t1": now - 3600, "rc": "0"}]
+        w.hacc = w.hcacc = w.hacc_at = w.hacc_hosts = w.plan_key = None
+        w.forecast([qp, qs], reqs, {}, now, pol)
+        ln_p2 = next(ln for ln in w.plan["lanes"] if ln.get("queue") == "qp.txt")
+        self.assertEqual((ln_p2.get("more") or {}).get("n"), 2)
+        self.assertEqual((ln_p2["more"]["from"], ln_p2["more"]["to"]), (int(now + 3600), int(now + 1800)))
+
+
+class EtaP2bPerfTest(UnitBase, MediumTest):
+    """Issue #920 P2b 大规模/高行数私有+跨池推演性能回归（MediumTest 尺寸，避免慢 CI 触发 SmallTest 2s 截止）。"""
+
+    def test_p2b_review_4869270160_priv_fold_over_5000_no_truncation(self):
+        # 首轮审查 4869270160（P2）：超 5000 行同质私有任务惰性按块展开零截断；6000×1m + last(10m) 使共享下游准确在 6010m 开跑，且超大计数零 OOM
+        now = T
+        p_jobs = [row(f"p{i}", 1.0, vram=20.0) for i in range(6000)] + [row("last", 10.0, vram=20.0)]
+        pv = self.m.forecast._pack_priv([{"key": "qp", "project": "pa", "par": 1, "since": now, "jobs": p_jobs}], ref_names={("pa", "last")})
+        self.assertEqual([r[0] for r in pv[0]["j"]], [6000, 1])
+        v0 = dict(view((0, 48)), nrun=0, priv=pv)
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [row("down", 10.0, vram=20.0, deps=["pa/last"])]}]
+        out, st = self.m.backlog_sched(now, sh, {"h0": v0})
+        self.assertEqual((st, round((out[0]["t0"] - now) / 60, 1)), ({}, 6010.0))
+        # 防 OOM：超大折叠计数（10^8）按块惰性弹出并在 horizon=7 天自然停表，不分配巨型列表
+        pv_huge = [{"p": "pa", "s": now, "j": [[10**8, 1, 20.0, 2.0, 1.0, None, None, 60.0, 72.0, ""]]}]
+        o_h, st_h = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                                "jobs": [row("s1", 30.0, vram=20.0)]}], {"h0": dict(view((0, 48)), nrun=0, priv=pv_huge)})
+        self.assertEqual((len(o_h), st_h), (1, {}))
+
+    def test_p2b_1600_jobs_mixed_priv_shared_performance_budget(self):
+        # P2b 性能基准：4 机重叠双池 + 每机 200 行私有队列（同质折叠）+ 800 行共享队列 = 1600 任务，远低于 30s 预算
+        now = T
+        views = {}
+        for i in range(4):
+            p_jobs = [row(f"p{i}_{j}", 15, vram=20.0) for j in range(200)]
+            pv = self.m.forecast._pack_priv([{"key": f"qp{i}", "project": f"priv{i % 2}", "par": 4, "since": now + i, "jobs": p_jobs}])
+            self.assertEqual(len(pv[0]["j"]), 1)  # 200 同质行压缩为 1 条
+            views[f"h{i}"] = dict(view((0, 48), (1, 48)), nrun=0, priv=pv)
+        lists = [
+            {"key": "qa0", "project": "pa", "par": 8, "since": now, "run": [], "hosts": ["h0", "h1", "h2"], "jobs": [row(f"a0_{j}", 15, vram=20.0) for j in range(400)]},
+            {"key": "qb0", "project": "pb", "par": 8, "since": now + 1, "run": [], "hosts": ["h1", "h2", "h3"], "jobs": [row(f"b0_{j}", 15, vram=20.0) for j in range(400)]},
+        ]
+        pol = {"hl": 86400.0, "cap": 1800.0, "w": {}, "own": {"pa": "ua", "pb": "ub", "priv0": "uc", "priv1": "ud"}, "pw": {}}
+        t0 = time.monotonic()
+        out, st = self.m.backlog_sched(now, lists, views, pol=pol)
+        dt = time.monotonic() - t0
+        self.assertEqual((len(out), st), (800, {}))
+        self.assertLess(dt, 5.0, f"P2b 1600 任务混合私有+跨池推演耗时过慢：{dt:.2f}s")
