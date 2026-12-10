@@ -35,15 +35,21 @@ Closes #
 - [ ] 共有算力池与多主机形态：
 - [ ] 性能（最坏规模下单轮/单次耗时与余量、重复重算、缓存键、参考的成熟算法、前端渲染耗时与载荷、改前改后基准）：
 
-**测试**（写结果；没跑的写原因）
-- [ ] `python -m unittest discover -s tests`（带 `LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off`，`LABMON_STATE` 指到临时目录）
+**测试**（写结果；没跑的写原因；Windows 原生环境写明已跑 `flake8` 与改动模块单测，Linux 全量由 CI 兜底）
+- [ ] `python3.11 tests/run.py --size all`（或日常快跑 `--size small,medium`，自动隔离 `LABMON_STATE` / `LABMON_HOSTS` 并禁通知与钥匙串）
+- [ ] `python3.11 tests/run.py sim --seeds 20 --steps 8`
 - [ ] `flake8 --select=F --max-line-length=200 labmon tools`
 - [ ] 新用例在旧代码上会失败
 - [ ] 跨模块消费上游结构（如 `_host_entry()`、`collect()`）：已补真实上游构造器集成断言（含配置态与快照态分类等价性），不只用手写简化 mock dict；无关写“无关”
-- [ ] 跨主机的逻辑：多主机用例（`tests/fixtures.Hosts`）
+- [ ] 跨主机的逻辑：多主机用例（`tests/scenario.py` 的 `World` 或 `tests/fixtures.Hosts`）
 - [ ] 涉及热路径或推演：按真实最坏规模的性能回归用例（断言调用次数或耗时上限），并写出同一输入改前、改后的基准耗时（达不到余量不合并）；无关写“无关”
 - [ ] 改了页面：首屏与轮询的渲染耗时或载荷大小的改前、改后数字（`tests.test_pages` 的 node DOM 桩里计时，载荷按 JSON 字节数）；无关写“无关”
 - [ ] 改了页面：`tests/pages` 补了快照与断言，在内置浏览器里用离线预览（`tests/pages/preview.py`，见 AGENTS.md「怎么测」与 tests/pages/README.md）逐个路由核对，`read_console_messages` 没有报错；看过桌面与窄屏（`resize_window` 的 mobile，375 宽）两档：写明路由、结果及本任务开的标签与预览服务是否已清理（`gh` 传不了图片，不把截图提交进分支；只允许提交合成离线预览截图，提交前核对画面不含私人信息）
+
+**测试增量与重构红线**（#897；不涉及写“无关”）
+- [ ] 新测试继承 `SmallTest` / `MediumTest` / `LargeTest`，单个 `def test_*` ≤ 60 行，已通过 `tests/test_suite_ratchet.py`（7 项棘轮只降不升），并优先复用 `World` / `golden` / `sim` 与表驱动 `subTest`
+- [ ] 若本 PR 测试/源码新增行数比 > 2 或存在 > 60 行的测试方法，理由说明（否则写“未超线”）：
+- [ ] 触及 >150 行旧函数已先做纯拆分提交再改功能（#897 第 8 项）；未触及写“无关”
 
 **唯一实现表与判定清盘**
 - [ ] 对照 docs/concepts.md 的唯一实现表搜过，没有第二份；新增或扩展了表里哪一项：

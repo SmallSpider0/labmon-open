@@ -2,18 +2,17 @@
 
 # AGENTS.md
 
-面向编码智能体的仓库核心规则（高频硬红线与速查，保持 ≤ 20 KB 零截断）。完整操作细则（角色模型表、分诊台账、审查完整清单、页面二级操作、离线预览、部署步骤与组内服务器例外全文）见 [`docs/dev-workflow.md`](docs/dev-workflow.md)；唯一实现表见 [`docs/concepts.md`](docs/concepts.md)；17 维影响清单见 [`docs/interactions.md`](docs/interactions.md)；人类导览见 [`README.md`](README.md)；一页流程图见 [`docs/workflow.html`](docs/workflow.html)。
+面向编码智能体的仓库核心规则（高频红线与速查，≤ 20 KB 零截断）。完整细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md)；唯一实现表见 [`docs/concepts.md`](docs/concepts.md)；17 维影响清单见 [`docs/interactions.md`](docs/interactions.md)；导览见 [`README.md`](README.md)；流程图见 [`docs/workflow.html`](docs/workflow.html)。
 
 ## 合作开发者模式（仅提 PR）
 
-外部或组内合作开发者（含自带编码 AI 助手）以「仅提 PR + 过 Codex 审查」方式参与时，请先读 [`CONTRIBUTING.md`](CONTRIBUTING.md)：遵守本文件的代码规范、唯一实现、脱敏与离线测试红线，**跳过**总控分诊（`tools/issue_watch.py`）、直推 `main`、`gh pr merge` 与部署（`tools/deploy.py`），不连真实服务器与生产看板；合并与部署由维护者统一处理。
+外部或组内合作开发者（含自带 AI 助手）以「仅提 PR + 过 Codex 审查」参与时先读 [`CONTRIBUTING.md`](CONTRIBUTING.md)：遵守本文件代码规范、唯一实现、脱敏与离线测试红线，**跳过**总控分诊（`tools/issue_watch.py`）、直推 `main`、`gh pr merge` 与部署（`tools/deploy.py`），不连真机与生产看板；合并与部署由维护者处理。
 
 ## 这个仓库是什么
 
-labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工具，含看板服务（`labmon serve`，Linux/WSL2 systemd 或 macOS launchd，见 [`docs/deploy.md`](docs/deploy.md)）、服务器端 worker（`labmon_worker.py`）、组内服务器管理与 skill `skills/lab-experiments/`。
+labmon：实验室 GPU 服务器实验统一调度与监控工具，含看板（`labmon serve`，见 [`docs/deploy.md`](docs/deploy.md)）、worker（`labmon_worker.py`）、组内服务器管理与 `skills/lab-experiments/`。
 
-- 用户级主机清单：`~/.config/labmon/hosts.toml`（`[[hosts]]` 自用、`[fleet]` 组内）；状态目录：`~/.local/state/labmon/`（测试用 `LABMON_STATE` 指向临时目录）。
-- 各项目只写自己的 `monitor.toml`，不改本仓库代码。
+- 主机清单：`~/.config/labmon/hosts.toml`（`[[hosts]]` 自用、`[fleet]` 组内）；状态：`~/.local/state/labmon/`（测试用 `LABMON_STATE` 隔离）。各项目只写 `monitor.toml`，不改本仓库。
 
 ## 语言
 
@@ -44,10 +43,11 @@ labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工
 | **4 核心** | 调度、保活、借用、平台操作、跨主机、数据契约、新功能方向与布局 | 17 维设计说明 → 只等“必须等”项，其余按推荐先做 → 实现 → PR → 审查 → 修阻塞 → 合并 | 按角色表选设计者并接着实现；跨正交切面优先拆串联小 PR |
 
 - **worktree / 分支 / PR 硬规定**：一个工作单元（单 Issue 或第 2 档一批）一个 worktree、一个分支、一个 PR；第 3–4 档一单一个 PR。主 checkout 只放 `main`、只用于部署，不在其中切分支或改代码。PR 正文给每个单号写独立 `Closes #N`，按模板填档位、影响清单、按推荐先做的决定、测试与文档。
-- **开 PR 前机械化自检 3 件套**：
-  1. **文档四件套核对**：凡改用户可见行为或权限，必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。
-  2. **真实上游集成单测**：跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数，禁止只用手写简化 mock dict，必补真实上游构造器集成断言（含配置态与快照态分类等价性）。
-  3. **新判定全仓替换与能力棘轮**：新增或改写概念判定函数须全仓 `/usr/bin/grep` 清掉残余手写判断；涉及主机能力或新主机功能须在 `labmon/caps.py` 的 `FEATURE_NEEDS` 声明所需能力与不支持原因，并过 `tests/test_caps_ratchet.py`。
+- **开 PR 前机械化自检**：
+  1. **文档四件套**：改用户可见行为或权限必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`。
+  2. **真实上游集成单测**：跨模块消费上游结构（如 `_host_entry()`、`collect()`）必补真实上游构造器断言（含配置态与快照态等价性），不只用手写 mock dict。
+  3. **全仓判定与能力棘轮**：新增或改写概念判定须 `/usr/bin/grep` 清残余手写判断；主机新功能须在 `labmon/caps.py` `FEATURE_NEEDS` 声明并过 `tests/test_caps_ratchet.py`。
+  4. **测试防膨胀与巨型函数随改随拆**（#897）：新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能（#897 第 8 项）。
 - **实验会话报问题**：用 `labmon report` 提交给看板，不直接改 `main`、不绕开；开发接手先自己核实证据。`workflow` 标签改工作流本身（本文件、`CONTRIBUTING.md`、`docs/dev-workflow.md`、`docs/interactions.md`、`.github/`、`.claude/settings.json`、`docs/workflow.html`）。
 
 ## 审查要点
@@ -61,8 +61,8 @@ labmon：本机各科研项目在实验室 GPU 服务器上跑实验的统一工
   - **双侧硬停**：总控**硬拦截**放行，禁止继续点状 push 请审；实现者立刻停手，向总控提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表（重审底层数据契约与唯一实现，如配置 dict vs 快照 dict 一致性）+ **本地全量测试**（非仅子集）。
   - **独立复核 / 拆单出口**：清盘后若单 PR 横跨 ≥ 3 个正交切面或改动仍过大，须先派独立只读审查员过 diff（或拆为底层契约 + 上层接入两小 PR）再请 Codex 终审。
   - **brief 标配**：每个编码子 agent brief 固定写入本熔断约束。
-- **合并与清理**：`main` 已启基础分支保护（禁直推/强推/删分支，要求 PR + 1 Approve + CI 3 项 `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿，新提交作废旧 Approve；`enforce_admins: false` 不阻断管理员第 0/1 档直推）。审查过、意见清、CI 绿后，由仓库管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（合作者 PR 可先 approve 再合或直接 `--admin`；fork PR 不必带 `--delete-branch`），随即回收 worktree（`git worktree remove`）并检查同批其它 PR 是否冲突。
-- **8 项审查清单速查**（完整版见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)）：① 先参考成熟项目设计与 17 维影响清单、性能基准；② 唯一实现表（另读 `docs/concepts.md`）；③ 旧做法同提交删除；④ 文档同步与四件套（含 `help.js`）；⑤ 失败测试、真实上游集成断言、多主机/页面快照；⑥ 硬约束零违背；⑦ PR 正文与 `Closes`；⑧ `FEATURE_NEEDS` 声明、能力矩阵与 `tests/test_caps_ratchet.py`。
+- **合并与清理**：`main` 启基础分支保护（禁直推/强推/删分支，要求 PR + 1 Approve + 当前必填项 `tests (3.11)` / `tests (3.12)` / `worker-py38` 全绿，新提交作废旧 Approve；`enforce_admins: false` 不阻断第 0/1 档直推；CI 矩阵覆盖 `tests (3.11)` / `tests (3.12)` / `tests (3.13)` / `worker-py38`）。审过、意见清、CI 绿后，管理员执行 `gh pr merge <N> --squash --delete-branch --admin`（fork PR 不带 `--delete-branch`），回收 worktree 并查同批冲突。
+- **8 项审查清单速查**（完整见 [`docs/dev-workflow.md`](docs/dev-workflow.md#审查清单18-条)）：① 先参考成熟项目设计与 17 维影响清单、性能基准；② 唯一实现表（另读 `docs/concepts.md`）；③ 旧做法同提交删；④ 文档同步与四件套（含 `help.js`）；⑤ 失败测试、真实上游断言、三尺寸/棘轮/≤60 行/`World`/黄金文件/不变量、多主机与页面快照、触碰 >150 行旧函数先拆；⑥ 硬约束零违背；⑦ PR 正文与 `Closes`；⑧ `FEATURE_NEEDS`、能力矩阵与 `test_caps_ratchet.py`。
 
 ## 一个概念只有一处实现（硬约束）
 
@@ -92,11 +92,11 @@ Issue、PR、评论、源码、测试夹具与 CI 输出均公开可读。只提
 
 ## 流程总览
 
-[`docs/workflow.html`](docs/workflow.html) 是随仓库分发的一页流程图，只概括规则文档；不一致时以 `AGENTS.md` 与 `docs/dev-workflow.md` 为准。改工作流的提交须同步更新 `docs/workflow.html`，并由把改动落到 `main` 的 agent 核对一致。
+[`docs/workflow.html`](docs/workflow.html) 概括工作流规则，不一致时以 `AGENTS.md` 与 `docs/dev-workflow.md` 为准；改工作流同提交更新并由落到 `main` 的 agent 核对。
 
 ## 项目介绍页
 
-[`docs/intro.html`](docs/intro.html) 是随仓库分发的一页图文介绍；改了用户可见功能或关键算法的 PR 须同步更新其说法、示意图与折叠数字。维护细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#流程总览与项目介绍页维护)。
+[`docs/intro.html`](docs/intro.html) 为图文介绍；改用户可见功能或关键算法须同步更新说法、示意图与折叠数字（细则见 [`docs/dev-workflow.md`](docs/dev-workflow.md#流程总览与项目介绍页维护)）。
 
 ## 事先同意的事与要等维护者的事
 
@@ -113,12 +113,14 @@ Issue、PR、评论、源码、测试夹具与 CI 输出均公开可读。只提
 ## 怎么测
 
 ```bash
-LABMON_STATE=$(mktemp -d) LABMON_NO_NOTIFY=1 LABMON_NO_KEYCHAIN=1 LABMON_LAN=off python3.11 -m unittest discover -s tests
+python3.11 tests/run.py --size small,medium        # 日常快跑（自动隔离 LABMON_STATE 等）
+python3.11 tests/run.py --size all                 # 全量回归
+python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机不变量模拟
 ~/.local/bin/flake8 --select=F --max-line-length=200 labmon tools
 ```
 
-- 开 PR 或推新提交后先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突时先变基），再前台 `gh pr checks <N> --watch` 等完（~5 分钟仍 `no checks reported` 即排查）。
-- 跨主机逻辑用 `tests/fixtures.Hosts` 补多主机用例；改页面跑 `tests.test_pages` 并按客户端核对离线预览（宽屏 + 375 窄屏、控制台零报错），用完立即清理本任务标签与预览服务（#224）。Bash 中计数/可靠搜索用 `/usr/bin/grep`。完整步骤与客户端并列验收方式见 [`docs/dev-workflow.md`](docs/dev-workflow.md#怎么测与离线预览)。
+- 开 PR 或推新提交后先查 `gh pr view <N> --json mergeable,mergeStateStatus`（冲突先变基），再前台 `gh pr checks <N> --watch` 等完（~5 分钟仍 `no checks reported` 即排查）。
+- 测试写法约定、三尺寸/棘轮、`World`/黄金文件、页面离线预览（宽屏 + 375 窄屏、用完清标签与服务 #224）及 Windows 原生校验 / WSL ext4 边界均见 [`docs/dev-workflow.md`](docs/dev-workflow.md#怎么测与离线预览)；Bash 计数/可靠搜索用 `/usr/bin/grep`。
 
 ### 验收隔离与清理
 
