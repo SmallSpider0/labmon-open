@@ -550,7 +550,7 @@ def backlog_host(cands, hyst):
 
 
 def shared_components(edges):
-    """(共享来源组 ↔ 物理机) 二分图确定性连通分量（#920）：{组: 物理机集合} → [(有序组, 有序物理机)]。"""
+    """(共享组 ↔ 物理机) 二分图连通分量（#920）。"""
     g2h = {g: sorted(set(hs)) for g, hs in (edges or {}).items() if g}
     h2g = {}
     for g, hs in g2h.items():

@@ -186,6 +186,22 @@ def _init_ufull(S, jobs, uf_cards, limit=None):
     S["ufull_init"] = cnt
 
 
+def _dyn_wpar_allowed(cand, S_probe, cur_n=None):
+    """CFS 限流空卡豁免核验（#889/#920）。"""
+    wl = cand.get("wpar_lim")
+    if wl is None:
+        return cand["allowed"], True
+    if cur_n is None:
+        lane = cand.get("lane") or cand["key"]
+        cur_n = sum(1 for y in S_probe["jobs"] if (y.get("lane") or y["key"]) == lane)
+    if cur_n < wl:
+        return cand["allowed"], True
+    if not cand.get("gpar_empty") or cand.get("hold") or cand["ngpu"] <= 0:
+        return None, False
+    em = _P.idle_gpu_cards(S_probe, cand["allowed"], min_cards=2)
+    return (em, True) if len(em) >= cand["ngpu"] else (None, False)
+
+
 def _util_gate_mode(r, jobs):
     """与真放行 par_gate 同口径的推演 UTIL_FULL 门控模式：仅并行加行或 cap_new 启卡满拦截（#920）。"""
     if r.get("hold") or (r.get("ngpu") or 0) <= 0:
@@ -199,6 +215,10 @@ def _util_gate_mode(r, jobs):
     if n <= 0:
         return False
     return "prefer" if n < (r.get("par_lvl") or 0) else True
+
+
+def _iint(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def _fin(v):
@@ -583,24 +603,6 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
                     eff[u] = v
                     clanes[u] = il
         return (eff or None), (clanes or None)
-
-    def _dyn_wpar_allowed(cand, S_probe):
-        """瞬态 CFS 限流期动态空卡豁免核验（与真放行 par_gate 同口径，#889）：
-        车道在跑数已达限流封顶 wpar_lim 时，仅当已豁免且待排需卡（ngpu > 0）并按此刻 S_probe 实时存在足够纯空卡时，
-        才允许借这些动态纯空卡放行；首条清单占卡写入 S["jobs"] 后，竞争同卡的下一条清单立即见空卡耗尽而被拦截至 gpar_until。"""
-        wl = cand.get("wpar_lim")
-        if wl is None:
-            return cand["allowed"], True
-        lane = cand.get("lane") or cand["key"]
-        cur_n = sum(1 for y in S_probe["jobs"] if (y.get("lane") or y["key"]) == lane)
-        if cur_n < wl:
-            return cand["allowed"], True
-        if not cand.get("gpar_empty") or cand.get("hold") or cand["ngpu"] <= 0:
-            return None, False
-        em = _P.idle_gpu_cards(S_probe, cand["allowed"], min_cards=2)
-        if len(em) >= cand["ngpu"]:
-            return em, True
-        return None, False
 
     def check_dyn(cand, S_probe):
         rp = S_probe.get("_ext_reg")
@@ -1194,7 +1196,7 @@ _PRIV_NOFOLD = frozenset(("d", "da", "nm", "rs", "g"))
 
 
 def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
-    """本机非共享待排队列压缩为 shared_room['priv']（同质连续行按 count 折叠，#920）。"""
+    """压缩本机私有队列为 shared_room['priv']（#920）。"""
     out, dkc, refs = [], ({} if dkc is None else dkc), set(ref_names or ())
     for q in qs or ():
         js = q.get("jobs") or ()
@@ -1207,10 +1209,9 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
                   + ("G" if _S.is_ram_hint_guard(x.get("ram_src")) else "R" if _S.is_hint_src(x.get("ram_src")) else "")
                   + ("C" if _S.is_hint_src(x.get("cpu_src")) else ""))
             if not hd:
-                if _fin(x.get("util")) and float(x["util"]) > 0:
-                    opt["u"] = round(float(x["util"]))
-                if _fin(x.get("v_tail")) and float(x["v_tail"]) > 0:
-                    opt["vt"] = round(float(x["v_tail"]), 1)
+                for ok, xk, rd in (("u", "util", 0), ("vt", "v_tail", 1)):
+                    if _fin(x.get(xk)) and float(x[xk]) > 0:
+                        opt[ok] = round(float(x[xk]), rd) if rd else round(float(x[xk]))
                 if (x.get("ngpu") or 0) > 0 and x.get("durk") is not None:
                     km = _ps_k_of(x["durk"], x.get("dur"), model, dkc)
                     if km:
@@ -1226,19 +1227,27 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
             nm = x.get("name")
             if nm and (p, nm) in refs:
                 opt["nm"] = nm
-            if nm and nm in rsm and _fin(rsm[nm]) and abs(float(rsm[nm]) - s0) >= 1.0:
+            if nm and nm in rsm and _fin(rsm[nm]):
                 opt["rs"] = float(rsm[nm])
             core = [int(x.get("ngpu") or 0), round(float(x.get("vram") or 0.0), 2), round(float(x.get("ram") or 0.0), 2),
                     round(float(x.get("cpus") or 0.0), 2), x.get("excl"), x.get("tag"),
                     None if x.get("dur") is None else round(float(x["dur"]), 1),
                     None if x.get("cut") is None else round(float(x["cut"]), 1), fl]
-            if not (opt.keys() & _PRIV_NOFOLD) and rows and not ((rows[-1][10] if len(rows[-1]) > 10 else {}).keys() & _PRIV_NOFOLD) and rows[-1][1:10] == core and (rows[-1][10] if len(rows[-1]) > 10 else {}) == opt:
+            po = rows[-1][10] if rows and len(rows[-1]) > 10 else {}
+            if rows and not ((opt.keys() | po.keys()) & _PRIV_NOFOLD) and rows[-1][1:10] == core and po == opt:
                 rows[-1][0] += 1
             else:
                 rows.append([1] + core + ([opt] if opt else []))
         item = {"p": p, "s": s0, "j": rows}
-        if (q.get("par") or 1) > 1:
-            item["par"] = int(q["par"])
+        for fk, qk in (("par", "par"), ("wp", "wpar"), ("gp", "gpar"), ("pl", "par_lvl")):
+            v_i = q.get(qk)
+            if _iint(v_i) and v_i > (1 if fk == "par" else 0):
+                item[fk] = v_i
+        if _fin(q.get("gpar_until")):
+            item["gu"] = float(q["gpar_until"])
+        for fk, qk in (("ge", "gpar_empty"), ("cn", "cap_new")):
+            if q.get(qk):
+                item[fk] = 1
         if q.get("allowed") is not None:
             item["al"] = list(q["allowed"])
         ri = (run_by_lane or {}).get(q.get("key"))
@@ -1249,15 +1258,15 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None):
 
 
 def _unpack_priv(h_id, priv, V, now):
-    """将 shared_room['priv'] 解析为按块惰性展开的 hosts=[h_id] 私有车道（零截断，#920）。"""
+    """解析 shared_room['priv'] 为惰性私有车道（#920）。"""
     out, ng_h = [], _S.snap_ngpus(V.S)
+    pi_ok = lambda v, lo=0: int(v) if _iint(v) and v > lo else None
     for pi, pl in enumerate(priv or ()):
         if not isinstance(pl, dict) or not isinstance(pl.get("j"), list):
             continue
-        proj = pl.get("p")
-        par = int(pl["par"]) if isinstance(pl.get("par"), int) and not isinstance(pl.get("par"), bool) and pl["par"] > 1 else 1
+        proj, par = pl.get("p"), pi_ok(pl.get("par"), 1) or 1
         since = float(pl["s"]) if _fin(pl.get("s")) else float(now)
-        al = [int(c) for c in pl["al"] if isinstance(c, int) and not isinstance(c, bool)] if isinstance(pl.get("al"), list) else None
+        al = [int(c) for c in pl["al"] if _iint(c)] if isinstance(pl.get("al"), list) else None
         chunks, p_nms, p_deps, oi0 = [], [], [], 0
         for r in pl["j"]:
             if not isinstance(r, (list, tuple)) or len(r) < 10 or not _fin(r[0]):
@@ -1293,14 +1302,16 @@ def _unpack_priv(h_id, priv, V, now):
             continue
         run, rip = [], []
         for jidx in pl.get("ri") or ():
-            if isinstance(jidx, int) and not isinstance(jidx, bool) and 0 <= jidx < len(V.own):
+            if _iint(jidx) and 0 <= jidx < len(V.own):
                 y = V.own[jidx]
                 gs = y.get("gpus") or ()
                 rc = 0.0 if y.get("hold") else _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), V.hw_vram, ng_h)
                 rip.append((jidx, len(run)))
                 run.append((proj, y["name"], _rel_t1(y), rc, bool(y.get("est_end")), h_id))
         out.append({"key": "_priv:%s:%d" % (h_id, pi), "project": proj, "par": par, "since": since, "hosts": [h_id],
-                    "allowed": al, "jobs": [], "_chunks": chunks, "_priv_nms": p_nms, "_priv_dep_rows": p_deps,
+                    "allowed": al, "wpar": pi_ok(pl.get("wp")), "gpar": pi_ok(pl.get("gp")), "par_lvl": pi_ok(pl.get("pl")) or 0,
+                    "gpar_until": float(pl["gu"]) if _fin(pl.get("gu")) else None, "gpar_empty": bool(pl.get("ge")), "cap_new": bool(pl.get("cn")),
+                    "jobs": [], "_chunks": chunks, "_priv_nms": p_nms, "_priv_dep_rows": p_deps,
                     "run": run, "run_hosts": [h_id] * len(run), "_priv": True, "_priv_pi": pi, "_priv_ri": rip})
     return out
 
@@ -1309,55 +1320,56 @@ _PRIV_SYN_RE = re.compile(r"(?<![A-Za-z0-9_])_p(\d+)_(\d+)(?![A-Za-z0-9_])")
 
 
 def _apply_priv_out(out, stuck, pne, po, i_to_u):
-    """将统一堆回传的本机私有任务排期覆盖写回 out 与 stuck（#920）。"""
-    lanes_pi = {qp["key"]: (pi, qp) for pi, qp in enumerate(pne) if not any(x.get("gang") for x in qp["jobs"])} if (po and pne) else {}
-    if not lanes_pi:
+    """将统一堆本机私有排期写回 out 与 stuck（#920）。"""
+    lpi = {qp["key"]: (pi, qp) for pi, qp in enumerate(pne) if not any(x.get("gang") for x in qp["jobs"])} if (po and pne) else {}
+    if not lpi:
         return out
-    real_nm = lambda s: _PRIV_SYN_RE.sub(lambda m: pne[int(m.group(1))]["jobs"][int(m.group(2)) - 1]["name"]
-                                         if int(m.group(1)) < len(pne) and 1 <= int(m.group(2)) <= len(pne[int(m.group(1))]["jobs"]) else m.group(0), s)
-    zspans = [(k[1], k[2], k[3], v) for k, v in po.items() if isinstance(k, tuple) and len(k) == 4 and k[0] == "z"]
-    get_pe = lambda pi, oi: po.get((pi, oi)) or next((v for p0, o0, sp, v in zspans if p0 == pi and o0 <= oi < o0 + sp), None)
+    rnm = lambda s: _PRIV_SYN_RE.sub(lambda m: pne[int(m.group(1))]["jobs"][int(m.group(2)) - 1]["name"]
+                                     if int(m.group(1)) < len(pne) and 1 <= int(m.group(2)) <= len(pne[int(m.group(1))]["jobs"]) else m.group(0), s)
+    zsp = [(k[1], k[2], k[3], v) for k, v in po.items() if isinstance(k, tuple) and len(k) == 4 and k[0] == "z"]
+    gpe = lambda pi, oi: po.get((pi, oi)) or next((v for p0, o0, sp, v in zsp if p0 == pi and o0 <= oi < o0 + sp), None)
     kept, seen = [], set()
     gu = lambda pe: [i_to_u[gi] for gi in pe["gpus"] if gi in i_to_u]
-    fix_af = lambda af: [[p, real_nm(n) if isinstance(n, str) else n] for p, n in af]
+    faf = lambda af: [[p, rnm(n) if isinstance(n, str) else n] for p, n in af]
     for e in out:
         lk = e.get("lane") or e["key"]
-        if lk not in lanes_pi:
+        if lk not in lpi:
             kept.append(e)
             continue
-        pi, qp = lanes_pi[lk]
+        pi, qp = lpi[lk]
         oi = next((k for k, r in enumerate(qp["jobs"]) if r["name"] == e["name"] and (pi, k) not in seen), None)
-        pe = None if oi is None else get_pe(pi, oi)
+        pe = None if oi is None else gpe(pi, oi)
         if pe is None:
             continue
         seen.add((pi, oi))
         ne = dict(e, t0=pe["t0"], t1=pe["t1"], gpus=gu(pe))
         if pe.get("after"):
-            ne["after"] = fix_af(pe["after"])
+            ne["after"] = faf(pe["after"])
         elif pe["t0"] > e["t0"]:
             ne.pop("after", None)
         kept.append(ne)
-    for lk, (pi, qp) in lanes_pi.items():
+    for lk, (pi, qp) in lpi.items():
         for oi, r in enumerate(qp["jobs"]):
             if (pi, oi) not in seen:
-                pe = get_pe(pi, oi)
+                pe = gpe(pi, oi)
                 if pe is not None:
                     kept.append({"key": _Q.run_key(qp, r["name"]), "lane": lk, "name": r["name"], "project": qp["project"],
-                                 "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), **({"after": fix_af(pe["after"])} if pe.get("after") else {})})
+                                 "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), **({"after": faf(pe["after"])} if pe.get("after") else {})})
         if ("stuck", pi) in po:
-            stuck[lk] = real_nm(po[("stuck", pi)])
+            stuck[lk] = rnm(po[("stuck", pi)])
         else:
             stuck.pop(lk, None)
     return kept
 
 
 def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_map=None, ext_reg=None, priv=None):
-    """本机供共享清单积压推演的容量快照（#671/#920：含 model、est_t1、reclaim、ps、ext_reg 与可选私有队列摘要 priv）。"""
+    """本机供积压推演的容量快照（#671/#920）。"""
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
     owner, unacct, busy, ufull = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ()), set(S.get("ufull") or ())
+    ext_b = set(S.get("ext_busy") or ()) - owner - unacct - busy
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
-                      + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else ""))
+                      + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else "") + ("e" if c["uuid"] in ext_b else ""))
     mem_s = {"oom_kill": S.get("oom_kill")} if S.get("oom_kill") is not None else None
     jobs, kept_run, ram_hint, est_t1, job_util, rec_map, vrel_idx, ps_d0_map, ps_k_map, proj_map, dk_cache = [], 0, {}, {}, {}, {}, [], {}, {}, {}, {}
     for pos_i, y in enumerate(done):
@@ -1441,6 +1453,7 @@ def room_key(v):
     if isinstance(v.get("priv"), list):
         extra["priv"] = [
             [pl.get("p"), pl.get("par") or 1, m(pl.get("s")), pl.get("al"), pl.get("ri"),
+             pl.get("wp"), m(pl.get("gu")), bool(pl.get("ge")), pl.get("gp"), pl.get("pl") or 0, bool(pl.get("cn")),
              [[r[0], r[1], round(r[2]), round(r[3]), round(r[4]), r[5], r[6], None if r[7] is None else round(r[7]),
                None if r[8] is None else round(r[8]), r[9],
                ({ok: (round(ov / 5) if ok == "u" and _fin(ov) else m(ov) if ok == "rs" and _fin(ov) else ov)
@@ -1486,7 +1499,8 @@ class _RoomHost:
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
                   "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": [], "gp": [], "cpu": None, "tags": dict(v.get("tags") or {}),
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
-                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方",
+                  "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f},
+                  "ext_busy": {"c%d" % i for i, _, _, f in cards if "e" in f}, "who": "对方",
                   "kept": bool(v.get("kept")), "guest": bool(v.get("kept") or v.get("guest")),
                   "ufull_init": {}, "sim_util_gate": True,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
@@ -1500,7 +1514,7 @@ class _RoomHost:
         hw = v.get("hw_vram")
         self.hw_vram = (float(hw) if isinstance(hw, (int, float)) and not isinstance(hw, bool) and hw > 0
                         else (min((c.get("total") or 0.0) for c in self.S["cards"]) / 1024.0 if self.S["cards"] else None))
-        self.nrun = v.get("nrun") if isinstance(v.get("nrun"), int) and not isinstance(v.get("nrun"), bool) and v.get("nrun") >= 0 else None
+        self.nrun = v.get("nrun") if _iint(v.get("nrun")) and v.get("nrun") >= 0 else None
         rh_map = v.get("ram_hint") if isinstance(v.get("ram_hint"), dict) else {}
         et_map = v.get("est_t1") if isinstance(v.get("est_t1"), dict) else {}
         ju_map = v.get("job_util") if isinstance(v.get("job_util"), dict) else {}
@@ -1892,8 +1906,7 @@ def spec_key(r):
 
 def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=None,
                   pol=None, focus=None, use=None, cuse=None, peer_runs=None, peer_wait=None, dead_deps=None, starve_runs=None, live_ram=None, reasons=None, init_holds=None, live_out=None, use_priv=True, priv_out=None, priv_host=None):
-    """算力池共享清单积压多机离散事件推演：复用 admit_key / place / pool_hold_pick、私有队列统一堆竞争、PS 动态拼卡速率、UTIL_FULL 吃满门控与稳态资源回收（详述见 docs/scheduler.md）。
-    返回 (排上列表, 排不上原因字典)。"""
+    """算力池共享清单与私有队列统一堆多机推演（详述见 docs/scheduler.md）。"""
     horizon = _C.FORECAST_S if horizon is None else horizon
     pol = pol or _C.POLICY
     focus = set(focus or ())
@@ -1966,6 +1979,14 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     ev += [row[3] for row in active_peer if row[3] is not None and now < row[3] < now + horizon]
     ev += [row[1] for row in active_starve_ext if row[1] is not None and now < row[1] < now + horizon]
     ev += [row[2] for row in active_starve_ext if row[2] is not None and now < row[2] < now + horizon]
+    def _pgate(L, cur_t):
+        if not L.get("_priv"):
+            return None, None, None, False
+        gu = L.get("gpar_until")
+        if gu is not None and cur_t >= gu:
+            return gu, None, None, False
+        return gu, L.get("wpar"), L.get("gpar"), bool(L.get("gpar_empty"))
+
     st = []
     for L in sorted(all_lists, key=lambda L: (L["since"], L["key"])):
         j_sample = L["jobs"] or [b[1] for b in (L.get("_chunks") or ())]
@@ -1993,6 +2014,9 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 dm = _C.DEFAULT_CHARGE_MIN if x[2] is None else max(0.0, (x[2] - now) / 60.0)
                 vuse0 += _S.charge_hours(rc, dm) if rc > 0 else (dm / 60.0)
         ev += [x[2] for x in run]
+        gu0, ew0, eg0, ege0 = _pgate(L, now)
+        if gu0 is not None and now < gu0 < now + horizon and (ew0 or eg0 or ege0):
+            ev.append(gu0)
         par_l = L.get("par") or 1
         dead_i = {i for i, x in enumerate(L["jobs"]) if par_l > 1 and (L["project"], x["name"]) in dset}
         st.append({"L": L, "hosts": [h for h in sorted(L.get("hosts") or ()) if h in H], "run": run, "left": list(range(len(L["jobs"]))),
@@ -2120,13 +2144,28 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         try_caps = {}
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         chk_bar = barriers and not x.get("hold")
-        ug_k = x.get("lane") if (x.get("par") or 1) > 1 else None
+        ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") else None
         al_k = None if x.get("allowed") is None else tuple(x["allowed"])
+        nrun_l = sum(1 for rx in s["run"] if rx[2] is None or rx[2] > t) if (x.get("gpar") or x.get("wpar_lim") is not None) else 0
+        if x.get("gpar") and ng_need > 0 and nrun_l >= x["gpar"]:
+            s["why"] = "并行清单的门槛此刻不给加要卡的行（卡吃满）"
+            if reasons is not None:
+                s["r_caps"]["card_cap"] = s["r_caps"].get("card_cap", 0) + 1
+            return None
         for h in hosts:
             V = H[h]
-            xh = V.spec_for(x, cache=ps_cache) if (V.model and has_md) else x
+            xh, al_h = (V.spec_for(x, cache=ps_cache) if (V.model and has_md) else x), al_k
+            if x.get("wpar_lim") is not None:
+                w_al, w_ok = _dyn_wpar_allowed(xh, V.at(t, None, xh), nrun_l)
+                if not w_ok:
+                    s["why"] = "容器在限流：先减线程，不在这台多开车道"
+                    if reasons is not None:
+                        try_caps["cpu"] = try_caps.get("cpu", 0) + 1
+                    continue
+                if w_al != xh.get("allowed"):
+                    xh, al_h = dict(xh, allowed=w_al), tuple(w_al)
             b = barriers.get(h) if chk_bar else None
-            mk = (k, V.skip(x), ug_k, al_k) if xh is x else (k, V.skip(x), ug_k, al_k, xh.get("dur"), xh.get("cut"))
+            mk = (k, V.skip(x), ug_k, al_h) if xh is x else (k, V.skip(x), ug_k, al_h, xh.get("dur"), xh.get("cut"))
             m = V.memo.get(mk)
             memo_hit = bool(m and m[0] == V.ver and t < m[1])
             if b is not None and not _S.fits_before(t, xh["dur"], b[0]):
@@ -2202,7 +2241,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         """单点预约屏障选举（复用 pool_hold_pick + RESERVE_REUSE，每机至多承接最高优屏障，#921）。"""
         has_md = bool(x.get("durk") and getattr(x["durk"], "_has_model", False))
         dk_id = id(x["durk"]) if x.get("durk") else None
-        ug_k = x.get("lane") if (x.get("par") or 1) > 1 else None
+        ug_k = x.get("lane") if (x.get("par") or 1) > 1 or x.get("cap_new") else None
         al_k = None if x.get("allowed") is None else tuple(x["allowed"])
         cands_h = {}
         for h in res_hosts:
@@ -2280,8 +2319,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 _refill_priv(s, par_l)
             if not s["left"] or not s["hosts"]:
                 continue
+            gu, ew, eg, ege = _pgate(L, t)
+            if gu is not None and t < gu and (ew or eg or ege) and _hl(s):
+                push(gu)
+            win_par = par_l if (ege and ew is not None) else (ew or par_l)
             nrun = sum(1 for x in s["run"] if x[2] is None or x[2] > t)
-            win, first_dead = _Q.pick_window_indices(s["left"], L["jobs"], L["project"], par_l, par_l - nrun, dset)
+            win, first_dead = _Q.pick_window_indices(s["left"], L["jobs"], L["project"], par_l, win_par - nrun, dset)
             if first_dead is not None and s["dead_blocked"] is None:
                 s["dead_blocked"] = first_dead
             if win:
@@ -2518,7 +2561,12 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
             best_starve = ckeys[(best["lkey"], best["i"])][2]
             s, i, r, d, dk = best["s"], best["i"], best["r"], best["d"], best["dk"]
             L = s["L"]
-            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=L.get("allowed"), par=L.get("par") or 1, par_lvl=L.get("par_lvl") or 0)
+            _, ew, eg, ege = _pgate(L, t)
+            x = dict(r, key=_Q.run_key(L, r["name"]), lane=L["key"], project=L["project"], allowed=L.get("allowed"),
+                     par=L.get("par") or 1, par_lvl=L.get("par_lvl") or 0,
+                     **({"cap_new": True} if L.get("cap_new") else {}),
+                     **({"gpar": eg} if eg else {}),
+                     **({"wpar_lim": ew, "gpar_empty": True} if (ege and ew is not None) else {}))
             can_bar = not r["hold"] and (t - best["since"] >= pol["cap"] or x.get("excl") in ("gpu", "host"))
             res_hs = [] if can_bar else None
             own_c = _S.starve_owner(pol, L["project"]) if (reasons is not None and L["project"]) else None
@@ -2736,7 +2784,7 @@ def pool_cands(sts, pid, project=None):
 
 
 def comp_fc(sts, grp=None, hyst=_C.SHQ_FC_HYST_S):
-    """跨池/同盘域物理机-共享来源连通分量联合选主（#920）：无重叠退化为 backlog_host(pool_cands)。"""
+    """跨池/域连通分量选主（#920）。"""
     all_grp, edges = dict(grp or {}), {g: set() for g in (grp or ())}
     def _add(pid, proj, h):
         if _P.is_source(pid) and (pid != _P.DOMAIN or proj):
@@ -2857,7 +2905,7 @@ class ForecastMixin:
             return v
         nrun = v.get("nrun")
         jobs = v.get("jobs") or ()
-        if not isinstance(nrun, int) or isinstance(nrun, bool) or nrun <= 0:
+        if not _iint(nrun) or nrun <= 0:
             return v
         et = {}
         pm = v.get("model") or ((((self.peer_st.get(h) or {}).get("info") or {}).get("gpus") or [{}])[0]).get("name")
@@ -3084,7 +3132,7 @@ class ForecastMixin:
         return out
 
     def pool_fc(self, queues, pol):
-        """各池（域按项目）与重叠物理机连通分量的积压推演机 {backlog_group: 主机}（#671/#920）。"""
+        """各来源组积压推演机 {group: 主机}（#671/#920）。"""
         return self._comp_fc_info(queues, pol)[0]
 
     def forecast(self, queues, reqs, limits, now, pol):
@@ -3271,7 +3319,7 @@ class ForecastMixin:
                                     pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
                                     pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
                                     pr_jobs = pr_rm.get("jobs") or ()
-                                    pr_nrun = pr_rm.get("nrun") if (isinstance(pr_rm.get("nrun"), int) and not isinstance(pr_rm.get("nrun"), bool) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
+                                    pr_nrun = pr_rm.get("nrun") if (_iint(pr_rm.get("nrun")) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
                                     # 仅限在跑段且结合 proj/t0 对齐唯一匹配，防止跨项目同名串台；不唯一时回落至精确 pj 的 fallback_run_end
                                     cand_et = []
                                     pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None

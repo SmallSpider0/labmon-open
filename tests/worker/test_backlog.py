@@ -3057,3 +3057,69 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
                                        {"h0": dict(view((0, 48)), nrun=0, priv=pv_z)})
         self.assertEqual((stz, round((oz[0]["t0"] - now) / 60, 1)), ({}, 30.0))
         self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_p2b_review_4869640865_priv_wpar_gpar_until_and_row_since_parity(self):
+        # Round 2 P2 (4869640865) + 熔断清盘：私有并行清单 CFS 限流 wpar=1 / gpar_until=now+60 精准延至 +1m，
+        # 下游共享依赖延至 +31m，且 wpar 放行后 row_since 原等待起点不丢失（5h 饿死仍抢先新共享任务）
+        now = T
+        v0 = view((30, 48))
+        v0["nrun"] = 1
+        v0["jobs"][0][4] = [10 * 1024]  # 卡 0 剩余 38G，若绕过 wpar=1 会在 t=0 提前放行
+        pne = [{"key": "qp", "project": "pa", "par": 2, "wpar": 1, "gpar_until": now + 60, "since": now - 5 * 3600,
+                "row_since": {"p2": now - 5 * 3600}, "jobs": [row("p2", 30.0, vram=10.0)]}]
+        pv = self.m.forecast._pack_priv(pne, run_by_lane={"qp": [0]}, ref_names={("pa", "p2")})
+        v0["priv"] = pv
+        sh = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+               "jobs": [row("s_dep", 10.0, vram=10.0, deps=["pa/p2"])]}]
+        po = {}
+        o, st = self.m.backlog_sched(now, sh, {"h0": v0}, priv_out=po, priv_host="h0")
+        self.assertEqual((st, round((po[(0, 0)]["t0"] - now) / 60, 1), round((o[0]["t0"] - now) / 60, 1)), ({}, 1.0, 31.0))
+        out_loc = self.m.forecast._apply_priv_out([{"key": "qp|p2", "lane": "qp", "name": "p2", "project": "pa", "t0": now + 60, "t1": now + 1860, "gpus": ["G0"]}], {}, pne, po, {0: "G0"})
+        self.assertEqual(round((out_loc[0]["t0"] - now) / 60, 1), 1.0)
+        # wpar=1 在 t=0 令 win=[] 后，+1m 恢复时 row_since 5h 饿死仍优先于高权重低用量共享行
+        v1 = dict(view((1, 48)), nrun=1, priv=pv)
+        pol = {"cap": 1800, "hl": 86400, "w": {}, "own": {"pa": "ua", "pb": "ub"}, "pw": {"ub": 4.0, "ua": 1.0}}
+        po2 = {}
+        o2, _ = self.m.backlog_sched(now, [{"key": "qnew", "project": "pb", "par": 1, "since": now + 30, "run": [], "hosts": ["h0"],
+                                            "jobs": [row("s_hi", 30.0, vram=40.0)]}], {"h0": v1}, pol=pol, use={"pa": 20.0}, cuse={"pa": 20.0}, priv_out=po2, priv_host="h0")
+        self.assertEqual((round((po2[(0, 0)]["t0"] - now) / 60, 1), round((o2[0]["t0"] - now) / 60, 1)), (1.0, 31.0))
+
+    def test_p2b_priv_gpar_empty_ext_busy_gpar_par_lvl_cap_new_and_room_key(self):
+        # 熔断全字段清盘：1) gpar_empty 动态纯空卡豁免（CPU 行与被 ext_busy/在跑占用的非纯空卡均拦至 gpar_until，纯空卡 0m 放行且不留陈旧 memo）；
+        # 2) gpar/par_lvl/cap_new 口径对齐 simulate() + room_key 敏感 + 非 _priv 多机共享队列不受单机 wpar 误限
+        now = T
+        v2 = view((60, 48), (0, 48))
+        v2["nrun"] = 1
+        v2["jobs"][0][4] = [10 * 1024]
+        p_ge = [{"key": "qge", "project": "pa", "par": 3, "wpar": 1, "gpar_until": now + 60, "gpar_empty": True, "since": now,
+                 "jobs": [row("cpu0", 10.0, ngpu=0, vram=0.0), row("gpu1", 20.0, vram=10.0)]}]
+        pv_ge = self.m.forecast._pack_priv(p_ge, run_by_lane={"qge": [0]})
+        po_a, po_b = {}, {}
+        sh_idle = [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"], "jobs": [row("s0", 10.0, vram=5.0)]}]
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v2, priv=pv_ge)}, priv_out=po_a, priv_host="h0")
+        self.assertEqual((round((po_a[(0, 0)]["t0"] - now) / 60, 1), round((po_a[(0, 1)]["t0"] - now) / 60, 1), po_a[(0, 1)]["gpus"]), (1.0, 0.0, [1]))
+        v2_eb = dict(v2, cards=[list(v2["cards"][0]), [1, 48 * 1024, 48 * 1024, "e"]], priv=pv_ge)
+        self.m.backlog_sched(now, sh_idle, {"h0": v2_eb}, priv_out=po_b, priv_host="h0")
+        self.assertEqual((round((po_b[(0, 0)]["t0"] - now) / 60, 1), round((po_b[(0, 1)]["t0"] - now) / 60, 1)), (1.0, 1.0))
+        # 2) gpar=1 仅拦 GPU 行至 +1m（CPU 行 0m 照跑）；par_lvl=2 允许 ufull("f") 卡补位 2 行后拦第 3 行；cap_new 在 ufull 卡拦至在跑完工
+        v_gp = dict(view((30, 48)), nrun=1)
+        v_gp["jobs"][0][4] = [10 * 1024]
+        p_gp = [{"key": "qg", "project": "pa", "par": 3, "gpar": 1, "gpar_until": now + 60, "since": now,
+                 "jobs": [row("g_cpu", 5.0, ngpu=0, vram=0.0), row("g_gpu", 10.0, vram=10.0)]}]
+        po_g = {}
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v_gp, priv=self.m.forecast._pack_priv(p_gp, run_by_lane={"qg": [0]}))}, priv_out=po_g, priv_host="h0")
+        self.assertEqual((round((po_g[(0, 0)]["t0"] - now) / 60, 1), round((po_g[(0, 1)]["t0"] - now) / 60, 1)), (0.0, 1.0))
+        v_uf = dict(v_gp, cards=[[0, 48 * 1024, 48 * 1024, "f"]])
+        p_uf = [{"key": "qpl", "project": "pc", "par": 3, "par_lvl": 2, "since": now, "jobs": [row("pl1", 10.0, vram=10.0), row("pl2", 10.0, vram=10.0)]},
+                {"key": "qcn", "project": "pd", "par": 1, "cap_new": True, "since": now, "jobs": [row("cn1", 10.0, vram=10.0)]}]
+        po_u = {}
+        self.m.backlog_sched(now, sh_idle, {"h0": dict(v_uf, priv=self.m.forecast._pack_priv(p_uf, run_by_lane={"qpl": [0]}))}, priv_out=po_u, priv_host="h0")
+        self.assertEqual((round((po_u[(0, 0)]["t0"] - now) / 60, 1), round((po_u[(0, 1)]["t0"] - now) / 60, 1), round((po_u[(1, 0)]["t0"] - now) / 60, 1)), (0.0, 10.0, 30.0))
+        # 3) room_key 感知门控字段变化，且非 _priv 多机共享队列不因单机 wpar 阻断同伴机 h1
+        rk1 = self.m.room_key(dict(v2, priv=pv_ge))
+        rk2 = self.m.room_key(dict(v2, priv=self.m.forecast._pack_priv([dict(p_ge[0], wpar=None, gpar_until=None, gpar_empty=False)], run_by_lane={"qge": [0]})))
+        self.assertNotEqual(rk1, rk2)
+        o_sh, _ = self.m.backlog_sched(now, [{"key": "qs2", "project": "pb", "par": 2, "wpar": 1, "gpar_until": now + 60, "since": now,
+                                              "run": [["pb", "r0", now + 1800, 1.0]], "hosts": ["h0", "h1"], "jobs": [row("s_peer", 10.0, vram=10.0)]}],
+                                       {"h0": view((30, 48)), "h1": view((0, 48))})
+        self.assertEqual((o_sh[0]["host"], round((o_sh[0]["t0"] - now) / 60, 1)), ("h1", 0.0))
