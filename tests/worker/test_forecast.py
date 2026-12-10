@@ -2270,6 +2270,42 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
             w.forecast([q1], reqs, {}, now, self.m.POLICY)
         self.assertNotIn("eta_hi", w.plan["lanes"][0])
 
+    def test_p2a_ext_reg_keep_contract_unacct_total_and_peer_run_eta_hi(self):
+        # P2a 回归：借用机合同显存预留 keep["vram"]、unacct 解封后 total 收敛、共享同伴已知/未知在跑行对称进 base_end
+        now = 1_700_000_000.0
+        prof = {"dwell": 1800, "v": {"0": 0}}
+        # 1) 单卡借用机 kept=True, keep={"vram": 16.0}（16384 MB）：超预留 30000 -> c1=31616, df=13616；未超 10000 -> None（不误标 unb=1）
+        s_over = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 18000.0, "keep": 0.0, "other": 30000.0, "ka": False}],
+                  "owner": {"G0"}, "unacct": set(), "kept": True}
+        r_over = self.m._build_ext_reg(s_over, now, prof, keep={"vram": 16.0}, other={"vram": {"G0": 30000.0}})
+        self.assertEqual(r_over[1], [[0, 31616.0, 13616.0, 1]])
+        s_in = {"cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 31616.0, "keep": 6384.0, "other": 10000.0, "ka": False}],
+                "owner": set(), "unacct": set(), "kept": True}
+        self.assertIsNone(self.m._build_ext_reg(s_in, now, prof, keep={"vram": 16.0}, other={"vram": {"G0": 10000.0}}))
+        # 2) unacct 封卡解封后 c["total"] 必须收回到 nt=38000（绝不残留硬件全显存 48000）
+        s_un = self.m.sim_snapshot({
+            "cards": [{"i": 0, "uuid": "G0", "total": 48000.0, "free": 18000.0, "keep": 0.0, "other": 30000.0, "ka": False, "unacct_busy": True}],
+            "jobs": [], "ext": [], "gp": [], "owner": set(), "unacct": {"G0"}, "unacct_info": {"G0": {"busy": True}},
+        }, None)
+        self.assertEqual(s_un["cards"][0]["total"], 48000.0)
+        self.assertTrue(self.m._apply_ext_reg(s_un, [int(now + 1800), [[0, 38000.0, 20000.0, 1]], 0.0, 0.0, 0]))
+        self.assertEqual((s_un["cards"][0]["total"], s_un["cards"][0]["free"], "G0" in s_un["unacct"]), (38000.0, 38000.0, False))
+        # 3) _calc_eta_hi：共享队列同伴已知时长在跑行 t1=now+7200（无 est_end）+ 积压行 now+1800 -> 零不确定性不误报 eta_hi
+        w = self.w
+        w.info = {"os": "linux", "gpus": [{"i": 0, "uuid": "G0", "name": "A100", "total": 48000.0, "used": 0.0, "free": 48000.0}]}
+        sb = self.m.sim_snapshot(w.snapshot({}, now=now), None)
+        bl_l = [{"key": "q_sh", "project": "pa", "par": 2, "since": now, "run": [("r_peer", 1, now + 7200, None)],
+                 "hosts": ["h_peer"], "jobs": [self._job("j1", 30.0, vram=10.0)]}]
+        v_peer = self.m.shared_room(sb, [], now, nrun=0, ext_reg=[int(now + 1800), [[0, 48000.0, 10000.0, 0]], 0.0, 0.0, 0])
+        w.blin = (bl_l, {"h_peer": v_peer}, {}, {})
+        out_sh = [{"key": "q_sh", "lane": "q_sh", "project": "pa", "name": "j1", "t0": now, "t1": now + 1800, "gpus": ["G0"]}]
+        sim_kw = {"share": {}, "pol": self.m.POLICY, "owner_extra": None}
+        self.assertEqual(w._calc_eta_hi(now, 0.0, False, [], set(), {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+        # 同伴无估时 t1=None 也不误落 bt + dw 兜底
+        bl_unk = [dict(bl_l[0], run=[("r_unk", 1, None, None)])]
+        w.blin = (bl_unk, {"h_peer": v_peer}, {}, {})
+        self.assertEqual(w._calc_eta_hi(now, 0.0, False, [], set(), {}, {}, sim_kw, sb, sb, out_sh, {}, None, set()), {})
+
 
 if __name__ == "__main__":
     unittest.main()

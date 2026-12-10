@@ -77,7 +77,7 @@ def _norm_ext_reg(er, keep_gw=True):
     """校验紧凑外部占用回归补丁 [t, cards, dr, dc, gw]（#920）。"""
     if not isinstance(er, (list, tuple)) or len(er) < 5 or not _fin(er[0]):
         return None
-    cs = [[r[0], float(r[1]), max(0.0, float(r[2])), int(bool(r[3]))] for r in er[1] or ()
+    cs = [[r[0], max(0.0, float(r[1])), max(0.0, float(r[2])), int(bool(r[3]))] for r in er[1] or ()
           if isinstance(r, (list, tuple)) and len(r) >= 4 and type(r[0]) is int and _fin(r[1]) and _fin(r[2])]
     dr = round(float(er[2]), 2) if (_fin(er[2]) and float(er[2]) >= 0.2) else 0.0
     dc = round(float(er[3]), 2) if (_fin(er[3]) and float(er[3]) >= 0.2) else 0.0
@@ -93,14 +93,17 @@ def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=No
     if (cut and cut[0] is not None and tr >= float(cut[0])) or (g_whole and prof.get("w")):
         return None
     kb, sv = set(prof.get("b") or ()), prof.get("v") or {}
-    bl = set(S.get("unacct") or ()) | set(S.get("owner") or ()) | set(owner_extra or ()) | _P.ext_busy_cards(S)
-    ov, kept, rc = ((other or {}).get("vram") if isinstance(other, dict) else None), bool(S.get("kept")), []
-    for c in S.get("cards") or ():
+    bl = set(S.get("unacct") or ()) | set(S.get("owner") or ()) | set(owner_extra or ())
+    cards, ov, kept, rc = S.get("cards") or (), ((other or {}).get("vram") if isinstance(other, dict) else None), bool(S.get("kept")), []
+    nc, kv_mb = len(cards), (float((keep or {}).get("vram") or 0.0) * 1024.0 if kept else 0.0)
+    for c in cards:
         if c.get("ka"):
             continue
         ci, u, hw, km, vq, co = c["i"], c["uuid"], float(c.get("hw_total") or c.get("total") or 0.0), float(c.get("keep") or 0.0), c.get("vram_cap"), float(c.get("other") or 0.0)
-        dv = max(0.0, (min(co, float(ov.get(u, 0.0))) if ov is not None else co) - float(sv.get(str(ci), 0.0)))
-        c0, c1 = max(0.0, hw - co - km), max(0.0, hw - co + dv - km)
+        ov_u = min(co, float(ov.get(u, 0.0))) if ov is not None else co
+        stuck_ka, base_v = max(0.0, co - ov_u), min(ov_u, max(0.0, float(sv.get(str(ci), 0.0))))
+        kv_base = kv_mb if (kv_mb > 0.0 and (nc <= 1 or ci == 0 or base_v > 0.0)) else 0.0
+        c0, c1 = max(0.0, hw - co - km), max(0.0, hw - stuck_ka - max(base_v, kv_base))
         if vq and vq > 0:
             c0, c1 = min(c0, float(vq)), min(c1, float(vq))
         df, unb = max(0.0, c1 - c0), int(ci not in kb and (u in bl or bool(c.get("unacct_busy"))))
@@ -127,6 +130,7 @@ def _apply_ext_reg(S, reg):
         if c is None or c.get("ka"):
             continue
         u = c["uuid"]
+        was_u = u in (S.get("unacct") or ())
         if unb:
             for k in ("owner", "unacct", "ext_busy"):
                 if isinstance(S.get(k), set):
@@ -134,7 +138,7 @@ def _apply_ext_reg(S, reg):
             (S.get("unacct_info") or {}).pop(u, None)
             c["unacct_busy"], c["unacct_mb"] = False, 0.0
         if u not in S["unacct"]:
-            c["total"] = max(float(c.get("total") or 0.0), float(nt))
+            c["total"] = float(nt) if was_u else max(float(c.get("total") or 0.0), float(nt))
         if df > 0:
             c["free"] = min(float(c.get("total") or nt), float(c.get("free") or 0.0) + float(df))
     for dv, sk, lk in ((reg[2], "room", "limit"), (reg[3], "cpu_room", "cpu_cap")):
@@ -3160,7 +3164,10 @@ class ForecastMixin:
             for e in ojs:
                 mp.setdefault(e.get("lane") or e["key"], []).append(e.get("t1"))
             return mp
-        base_end = {k: max(float(x) for x in ts) for k, ts in _col(sim_run["jobs"], out).items() if k not in stuck and ts and all(_fin(x) for x in ts)}
+        base_mp = _col(sim_run["jobs"], out)
+        for L in bl_l:
+            base_mp.setdefault(L["key"], []).extend(x[2] for x in L.get("run") or ())
+        base_end = {k: max(float(x) for x in ts) for k, ts in base_mp.items() if k not in stuck and ts and all(_fin(x) for x in ts)}
         if not base_end:
             return {}
         sc, cut = (lambda et: min(now + _C.FORECAST_S, now + max(0.0, float(et) - now) * _C.EXT_UNK_HI_MULT)), self.cutoff()
