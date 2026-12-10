@@ -36,6 +36,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
+from sizes import MediumTest, SmallTest  # noqa: E402
 
 from labmon import agent as AG  # noqa: E402
 from labmon import api as A  # noqa: E402
@@ -128,7 +129,8 @@ class TestZipappBundle(unittest.TestCase):
         raw = W.worker_zipapp_bytes()
         dt = time.monotonic() - t0
         # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py + ka.sh（ZIP_DEFLATED level=9），
-        # main 基线约 443.1 KiB（453.7 KB），叠加 #889 PR1 逐卡保活约 +5.4 KiB（实测 448.4 KiB），防膨胀上限设为 512 KiB（0.5 MiB），单次打包 < 2 秒
+        # #958 打包期无损剥离注释与 docstring 后降至约 309 KiB（<= 320 KiB），仍保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 < 2 秒
+        self.assertLessEqual(len(raw), 320 * 1024, f"zipapp 剥离注释与 docstring 后仍超过 320 KiB：{len(raw)} 字节")
         self.assertLess(len(raw), 512 * 1024, f"zipapp 过大：{len(raw)} 字节")
         self.assertLess(dt, 2.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
@@ -162,6 +164,116 @@ class TestZipappBundle(unittest.TestCase):
             self.assertTrue((wh / "labmon_worker.py").is_file())
             self.assertTrue((wh / "worker" / "ops.py").is_file())
             self.assertTrue((wh / "probe.py").is_file())
+
+
+class TestZipappStripSource(SmallTest):
+    """1b. 打包期无损去注释与 docstring（workerctl._strip_py_source）边界语法与行号保真单测（#958）。"""
+
+    def test_strip_py_source_syntax_and_preservation_table(self):
+        cases = [
+            ("shebang_and_coding_l2", "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n'''mod\ndoc'''\nx = 1  # drop\n",
+             ["#!/usr/bin/env python3", "# -*- coding: utf-8 -*-", "x = 1"], ["mod", "drop"]),
+            ("coding_l1_only", "# coding=utf-8\n# normal\nx = '# keep'\n",
+             ["# coding=utf-8", "'# keep'"], ["normal"]),
+            ("sole_class_func_async", "class C:\n    '''only'''\ndef f():\n    '''a\nb'''\nasync def g():\n    ('c'\n     'd')\n",
+             ["pass"], ["only"]),
+            ("single_line_suite_and_semi", "'mdoc'; x = 1\ndef f(): 'd1'\ndef g(): 'd2'; return 2\ndef h():\n    '''m1\n    m2'''; return 3\n",
+             ["pass; x = 1", "def f(): pass", "def g(): pass; return 2", "pass; return 3"], ["mdoc", "d1", "d2", "m1"]),
+            ("future_after_semi", "'mdoc'; from __future__ import annotations\nx: int = 1\n",
+             ["from __future__ import annotations", "x: int = 1"], ["mdoc"]),
+            ("future_after_bslash_doc", "'''mod1\nmod2''' \\\n\nfrom __future__ import annotations\nx: int = 1\n",
+             ["from __future__ import annotations", "x: int = 1"], ["mod1", "mod2", "pass", "\\"]),
+            ("future_after_double_bslash_doc", "'''mod1''' \\\n\\\n\nfrom __future__ import annotations\n",
+             ["from __future__ import annotations"], ["mod1", "pass", "\\"]),
+            ("paren_and_backslash_doc", "def f():\n    (\n        'p1'  # in\n        'p2'\n    )  # out\n    return 1\ndef g():\n    'b1' \\\n    'b2'\n    return 2\ndef h(): \\\n    '''c1\n    c2'''; return 3\n",
+             ["return 1", "return 2", "return 3"], ["p1", "p2", "b1", "c1", "# in", "# out"]),
+            ("non_ascii_and_preserve_literals", "def 中文(): '删我'; return '保留 # 注释'\nS = '''keep   \n# keep'''  # cut\ndef k():\n    f'''fstr # {1}'''\n    'expr2'\n    return {'a': '# b'}\n",
+             ["'保留 # 注释'", "keep   \n# keep", "f'''fstr # {1}'''", "'expr2'", "'# b'"], ["删我", "# cut"]),
+        ]
+        for label, src, must_in, must_out in cases:
+            with self.subTest(case=label):
+                out = W._strip_py_source(src)
+                ast.parse(out, filename=label, feature_version=(3, 8))
+                compile(out, label, "exec")
+                self.assertEqual(src.count("\n"), out.count("\n"))
+                for s in must_in:
+                    self.assertIn(s, out)
+                for s in must_out:
+                    self.assertNotIn(s, out)
+
+    def test_strip_py_source_preserves_runtime_traceback_lineno(self):
+        src = (
+            "#!/usr/bin/env python3\n"
+            "'''模块说明\n第二行'''\n"
+            "def boom(v):\n"
+            "    '''函数说明\n    跨行\n    '''\n"
+            "    # 注释行\n"
+            "    if v < 0:  # 行内注释\n"
+            "        raise ValueError('bad')\n"
+            "    return v\n"
+        )
+        stripped = W._strip_py_source(src)
+        ns_orig, ns_new = {}, {}
+        exec(compile(src, "<orig>", "exec"), ns_orig)
+        exec(compile(stripped, "<stripped>", "exec"), ns_new)
+        ln_orig = ln_new = None
+        try:
+            ns_orig["boom"](-1)
+        except ValueError as e:
+            ln_orig = e.__traceback__.tb_next.tb_lineno
+        try:
+            ns_new["boom"](-1)
+        except ValueError as e:
+            ln_new = e.__traceback__.tb_next.tb_lineno
+        self.assertIsNotNone(ln_orig)
+        self.assertEqual(ln_orig, ln_new)
+
+
+class TestZipappBundleFullAudit(MediumTest):
+    """1c. 全包 20 文件校验：from_committed=False/True 一致性、py38 语法、定义与实测 Traceback 行号 100% 一致（#958）。"""
+
+    def test_zipapp_all_entries_lineno_traceback_and_committed_path(self):
+        W._ZIPAPP_CACHE.clear()
+        raw_fs = W.worker_zipapp_bytes(from_committed=False)
+        self.assertLessEqual(len(raw_fs), 320 * 1024, f"zipapp 超 320 KiB：{len(raw_fs)}")
+        self.assertLess(len(raw_fs), 512 * 1024)
+        # from_committed=True 路径走同一剥离入口，同源码应产出逐字节一致的确定性 zipapp
+        pkg_files = sorted(f"worker/{p.name}" for p in (W.HERE / "worker").glob("*.py") if p.is_file())
+        with mock.patch.object(W, "committed_tree", return_value=pkg_files), \
+                mock.patch.object(W, "committed", side_effect=lambda nm: (W.HERE / nm).read_text(encoding="utf-8")):
+            raw_cm = W.worker_zipapp_bytes(from_committed=True)
+        self.assertEqual(raw_fs, raw_cm)
+
+        with zipfile.ZipFile(io.BytesIO(raw_fs), "r") as zf:
+            names = [nm for nm in zf.namelist() if nm.endswith(".py")]
+            self.assertGreaterEqual(len(names), 19)
+            for nm in names:
+                stripped = zf.read(nm).decode("utf-8")
+                t_new = ast.parse(stripped, filename=nm, feature_version=(3, 8))
+                self.assertIsNone(re.search(r"\b(__doc__|getdoc|cleandoc)\b", stripped), f"{nm} 不应存在运行时 docstring 依赖")
+                orig = W._ZIPAPP_MAIN if nm == "__main__.py" else (W.HERE / nm).read_text(encoding="utf-8")
+                self.assertEqual(orig.count("\n"), stripped.count("\n"), f"{nm} 换行数不一致")
+                t_orig = ast.parse(orig, filename=nm, feature_version=(3, 8))
+                defs_o = [(type(n).__name__, n.name, n.lineno) for n in ast.walk(t_orig) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+                defs_n = [(type(n).__name__, n.name, n.lineno) for n in ast.walk(t_new) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+                self.assertEqual(defs_o, defs_n, f"{nm} 函数/类定义行号偏移")
+            # 实测 worker/pure.py 约第 1970 行抛错的 Traceback 行号与仓库原源码 100% 一致
+            pure_orig = (W.HERE / "worker" / "pure.py").read_text(encoding="utf-8")
+            pure_zip = zf.read("worker/pure.py").decode("utf-8")
+        ns_o, ns_z = {}, {}
+        exec(compile(pure_orig, "pure_orig.py", "exec"), ns_o)
+        exec(compile(pure_zip, "pure_zip.py", "exec"), ns_z)
+        tb_o = tb_z = None
+        try:
+            ns_o["normalize_phase"]("bogus_phase_958")
+        except ValueError as e:
+            tb_o = e.__traceback__.tb_next.tb_lineno
+        try:
+            ns_z["normalize_phase"]("bogus_phase_958")
+        except ValueError as e:
+            tb_z = e.__traceback__.tb_next.tb_lineno
+        self.assertGreater(tb_o or 0, 1000)
+        self.assertEqual(tb_o, tb_z)
 
 
 class TestColabWorkerEndToEnd(unittest.TestCase):

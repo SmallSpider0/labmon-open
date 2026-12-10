@@ -20,7 +20,9 @@ worker 装在 worker_home（缺省 <data_root>/labmon，共享盘上一份供各
 """
 from __future__ import annotations
 
+import ast
 import base64
+import bisect
 import io
 import json
 import re
@@ -29,6 +31,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import tokenize
 import zipfile
 from pathlib import Path
 
@@ -134,12 +137,12 @@ START_WAIT_S = 60       # 有旧 worker 时最多等多久让它交接（新 wor
 def committed(name: str) -> str:
     """本包里一个文件在 main 上已提交的版本：部署到服务器上的只取它，改了要先合进 main（本地的 main，合并后先 pull）。
     路径相对本包目录（./），仓库根在哪都一样。"""
-    return subprocess.run(["git", "-C", str(HERE), "show", f"{DEPLOY_REF}:./{name}"], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", "-C", str(HERE), "show", f"{DEPLOY_REF}:./{name}"], capture_output=True, text=True, encoding="utf-8", check=True).stdout
 
 
 def committed_tree(subdir: str) -> list[str]:
     """本包里一个子目录在 main 上已提交的所有 .py 文件路径（相对本包目录，按字母序）。目录在 DEPLOY_REF 上还不存在时返回空表。"""
-    r = subprocess.run(["git", "-C", str(HERE), "ls-tree", "-r", "--name-only", DEPLOY_REF, "--", subdir], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", str(HERE), "ls-tree", "-r", "--name-only", DEPLOY_REF, "--", subdir], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0 or not isinstance(r.stdout, str):
         return []
     return sorted(p for p in r.stdout.splitlines() if p.endswith(".py"))
@@ -283,14 +286,219 @@ if __name__ == "__main__":
 
 _ZIPAPP_LOCK = threading.Lock()
 _ZIPAPP_CACHE: dict[bool, tuple[tuple, bytes]] = {}
+_CODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)")
+_DOC_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _iter_doc_stmts(root: ast.AST):
+    """仅遍历语句树，枚举 Module / ClassDef / FunctionDef / AsyncFunctionDef 体中真正的 docstring 语句。"""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        body = getattr(node, "body", None)
+        if isinstance(node, _DOC_OWNERS) and body:
+            first = body[0]
+            if (isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)):
+                yield node, first
+        if body:
+            stack.extend(body)
+        for attr in ("orelse", "finalbody", "handlers", "cases"):
+            sub = getattr(node, attr, None)
+            if sub:
+                stack.extend(sub)
+
+
+def _doc_strip_edits(
+    lines: list[str],
+    line_starts: list[int],
+    tokens: list[tokenize.TokenInfo],
+    doc_nodes: list[tuple[ast.AST, ast.Expr]],
+) -> tuple[list[tuple[int, int, str]], list[tuple[int, int]]]:
+    """为每个真正的 docstring 计算精确字符替换跨度（向外吸收包裹括号，按语法上下文决定替空或替 pass）。"""
+    tok_starts = [t.start for t in tokens]
+    n_tok = len(tokens)
+    skip_types = (tokenize.NL, tokenize.COMMENT)
+
+    def _byte_to_char(lineno: int, byte_col: int) -> int:
+        line = lines[lineno - 1]
+        return byte_col if line.isascii() else len(line.encode("utf-8")[:byte_col].decode("utf-8"))
+
+    def _prev_sig(idx: int) -> int:
+        j = idx - 1
+        while j >= 0 and tokens[j].type in skip_types:
+            j -= 1
+        return j
+
+    def _next_sig(idx: int) -> int:
+        j = idx + 1
+        while j < n_tok and tokens[j].type in skip_types:
+            j += 1
+        return j
+
+    edits: list[tuple[int, int, str]] = []
+    doc_ranges: list[tuple[int, int]] = []
+    for owner, stmt in doc_nodes:
+        s_pos = (stmt.lineno, _byte_to_char(stmt.lineno, stmt.col_offset))
+        e_pos = (stmt.end_lineno, _byte_to_char(stmt.end_lineno, stmt.end_col_offset))
+        i = bisect.bisect_left(tok_starts, s_pos)
+        first_i = last_i = None
+        while i < n_tok and tokens[i].start < e_pos:
+            if tokens[i].type == tokenize.STRING and tokens[i].end <= e_pos:
+                first_i = i if first_i is None else first_i
+                last_i = i
+            i += 1
+        if first_i is None or last_i is None:
+            continue
+        # 向外吸收完整包裹括号（如 (("a"\n "b"))），避免残留空括号或 `(pass)` 语法错
+        while True:
+            pi, ni = _prev_sig(first_i), _next_sig(last_i)
+            if (pi >= 0 and ni < n_tok
+                    and tokens[pi].type == tokenize.OP and tokens[pi].string == "("
+                    and tokens[ni].type == tokenize.OP and tokens[ni].string == ")"):
+                first_i, last_i = pi, ni
+            else:
+                break
+        pi, ni = _prev_sig(first_i), _next_sig(last_i)
+        prev_tok = tokens[pi] if pi >= 0 else None
+        next_tok = tokens[ni] if ni < n_tok else None
+        after_colon = bool(prev_tok and prev_tok.type == tokenize.OP and prev_tok.string == ":")
+        before_semi = bool(next_tok and next_tok.type == tokenize.OP and next_tok.string == ";")
+        sole_stmt = (not isinstance(owner, ast.Module)) and (len(owner.body) == 1)
+
+        s_line, s_col = tokens[first_i].start
+        e_line, e_col = tokens[last_i].end
+        s_off, e_off = line_starts[s_line] + s_col, line_starts[e_line] + e_col
+        end_line_str = lines[e_line - 1]
+        has_bslash = "\\" in end_line_str[e_col:].split("#", 1)[0]
+        is_future_semi = (
+            isinstance(owner, ast.Module) and before_semi and len(owner.body) > 1
+            and isinstance(owner.body[1], ast.ImportFrom) and owner.body[1].module == "__future__"
+        )
+        if is_future_semi and next_tok is not None:
+            se_line, se_col = next_tok.end
+            se_str = lines[se_line - 1]
+            while se_col < len(se_str) and se_str[se_col] in (" ", "\t"):
+                se_col += 1
+            e_off = line_starts[se_line] + se_col
+            repl = "\n" * (se_line - s_line)
+            if not lines[s_line - 1][:s_col].strip():
+                s_off = line_starts[s_line]
+        else:
+            need_pass = sole_stmt or after_colon or before_semi
+            nl_cnt = e_line - s_line
+            if need_pass and nl_cnt > 0 and (before_semi or has_bslash):
+                if after_colon:
+                    repl = "\\\n" * nl_cnt + "pass"
+                else:
+                    lead = lines[s_line - 1][:s_col]
+                    repl = "\n" * nl_cnt + lead + "pass"
+                    if not lead.strip():
+                        s_off = line_starts[s_line]
+            elif need_pass:
+                repl = "pass" + ("\n" * nl_cnt)
+            else:
+                if has_bslash and next_tok is not None and 1 <= next_tok.start[0] <= len(lines):
+                    e_line, e_col = next_tok.start
+                    e_off = line_starts[e_line] + e_col
+                    end_line_str = lines[e_line - 1]
+                    nl_cnt = e_line - s_line
+                repl = "\n" * nl_cnt
+                if not lines[s_line - 1][:s_col].strip():
+                    s_off = line_starts[s_line]
+            if not (before_semi or (need_pass and has_bslash)):
+                m = e_col
+                while m < len(end_line_str) and end_line_str[m] in (" ", "\t"):
+                    m += 1
+                if m == len(end_line_str) or end_line_str[m] in ("\n", "\r"):
+                    e_off = line_starts[e_line] + m
+        edits.append((s_off, e_off, repl))
+        doc_ranges.append((s_off, e_off))
+    return edits, doc_ranges
+
+
+def _comment_strip_edits(
+    lines: list[str],
+    line_starts: list[int],
+    tokens: list[tokenize.TokenInfo],
+    doc_ranges: list[tuple[int, int]],
+) -> list[tuple[int, int, str]]:
+    """为非保留的 `#` 注释计算删除跨度（保留首行 shebang、1–2 行 PEP 263 编码声明与字符串内 `#`）。"""
+    doc_ranges.sort()
+    doc_starts = [r[0] for r in doc_ranges]
+
+    def _enclosing_doc_end(off: int) -> int:
+        idx = bisect.bisect_right(doc_starts, off) - 1
+        return doc_ranges[idx][1] if (idx >= 0 and doc_ranges[idx][0] <= off < doc_ranges[idx][1]) else -1
+
+    line1_comment_or_blank = (not lines[0].strip()) or lines[0].lstrip(" \t\f").startswith("#")
+    edits: list[tuple[int, int, str]] = []
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT:
+            continue
+        c_line, c_col = tok.start
+        c_off = line_starts[c_line] + c_col
+        if _enclosing_doc_end(c_off) >= 0:
+            continue
+        if c_line == 1 and c_col == 0 and tok.string.startswith("#!"):
+            continue
+        if (c_line == 1 or (c_line == 2 and line1_comment_or_blank)) and _CODING_COOKIE_RE.match(lines[c_line - 1]):
+            continue
+        line_str = lines[c_line - 1]
+        k = c_col
+        while k > 0 and line_str[k - 1] in (" ", "\t"):
+            k -= 1
+        start_del = line_starts[c_line] + k
+        enc_end = _enclosing_doc_end(start_del)
+        if enc_end >= 0:
+            start_del = enc_end
+        edits.append((start_del, line_starts[tok.end[0]] + tok.end[1], ""))
+    return edits
+
+
+def _strip_py_source(src: str) -> str:
+    """打包期无损剥离 Python 源码中的 `#` 注释与 docstring（唯一实现，纯标准库 ast + tokenize，#958）：
+    - 仅剥离 Module/ClassDef/FunctionDef/AsyncFunctionDef 首个独立字符串常量 docstring（含括号包裹与隐式拼接），
+      不误伤普通表达式字符串、赋值或 f-string；
+    - 类/函数唯一语句、单行 suite（`:` 后）或与同行 `;` / 续行符 `\\` 共行时替换为 `pass`（模块 docstring 后紧跟 `; from __future__`
+      时连同分号一并移除），彻底避免 SyntaxError；
+    - 仅剔除 `tokenize.COMMENT`，严格保留第 1 行 shebang（`#!`）与第 1–2 行 PEP 263 编码声明注释，且不改动字符串字面量内部空白；
+    - 严格保留等量 `\\n` 换行符，确保全包每个 `.py` 的定义与异常 Traceback 行号与仓库源码 100% 一致。"""
+    tree = ast.parse(src)
+    lines = src.splitlines(keepends=True)
+    if not lines:
+        return src
+    line_starts = [0]
+    acc = 0
+    for ln in lines:
+        line_starts.append(acc)
+        acc += len(ln)
+    tokens = list(tokenize.generate_tokens(iter(lines).__next__))
+    edits, doc_ranges = _doc_strip_edits(lines, line_starts, tokens, list(_iter_doc_stmts(tree)))
+    edits.extend(_comment_strip_edits(lines, line_starts, tokens, doc_ranges))
+    if not edits:
+        return src
+    edits.sort(key=lambda x: (x[0], x[1]))
+    out: list[str] = []
+    pos = 0
+    for s_off, e_off, repl in edits:
+        if s_off < pos:
+            continue
+        out.append(src[pos:s_off])
+        out.append(repl)
+        pos = e_off
+    out.append(src[pos:])
+    return "".join(out)
 
 
 def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     """将统一 worker 包（labmon_worker.py、worker/*.py、probe.py、labmon_agent.py、ka.sh）
-    打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739）。
+    打包为纯标准库零依赖轻量 zipapp（唯一实现，#690 C4 / #739 / #958）。
 
     - 缺省读取本包当前安装版本（与 labmon colab launch 一致，无需目标机或本机有 git）；
     - from_committed=True 时走 committed() / committed_tree() 仅取 DEPLOY_REF 上已提交版本；
+    - 两条路径均在打包期对 `.py` 条目统一经 `_strip_py_source` 无损剥离 `#` 注释与 docstring 并严格保真行号，不改动仓库源码；
     - 产物可直接 `python3 <bundle.pyz> ephemeral ...` 或 `python3 <bundle.pyz> worker ...` 运行，
       启动时自动原子解包到容器本地盘 <worker_home>（绝不依赖 Drive FUSE 锁）。"""
     from .worker import pure as _WP
@@ -319,6 +527,8 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         def _add(arcname: str, data: bytes, mode: int = 0o644) -> None:
+            if arcname.endswith(".py"):
+                data = _strip_py_source(data.decode("utf-8")).encode("utf-8")
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = (mode & 0xFFFF) << 16

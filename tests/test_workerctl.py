@@ -227,13 +227,13 @@ class CommittedTest(unittest.TestCase):
             git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],   # noqa: E731
                                             capture_output=True, text=True, check=True)
             git("init", "-q", "-b", "main")
-            (pkg / "labmon_worker.py").write_text("main 上的\n")
+            (pkg / "labmon_worker.py").write_text("main 上的\n", encoding="utf-8")
             git("add", "-A")
             git("commit", "-q", "-m", "main")
             git("checkout", "-q", "-b", "feat")
-            (pkg / "labmon_worker.py").write_text("分支上提交的\n")
+            (pkg / "labmon_worker.py").write_text("分支上提交的\n", encoding="utf-8")
             git("commit", "-q", "-am", "feat")
-            (pkg / "labmon_worker.py").write_text("工作区改了一半的\n")
+            (pkg / "labmon_worker.py").write_text("工作区改了一半的\n", encoding="utf-8")
             with mock.patch.object(workerctl, "HERE", pkg):
                 self.assertEqual(workerctl.committed("labmon_worker.py"), "main 上的\n")
 

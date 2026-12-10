@@ -8,7 +8,7 @@
 | # | 概念 | 唯一实现 |
 |---|---|---|
 | 1 | ssh 参数与执行；按主机隔离长连接与专用密钥 | `lan.ssh_argv`（`ctl_path`、`ext_known_hosts`）、`lan.host_ssh_argv`、`lan.close_host_ssh`、`lan.ssh_run` |
-| 2 | 传到服务器上留着用的文件只取 main 上已提交的版本；零依赖轻量 zipapp 打包 | `workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（纯标准库 `zipfile` 打包 `labmon_worker.py`/`worker/*.py`/`probe.py`/`labmon_agent.py`/`ka.sh` 为可执行 zipapp，供 `labmon colab launch worker` 下发到容器本地盘 `/tmp/labmon`，#739） |
+| 2 | 传到服务器上留着用的文件只取 main 上已提交的版本；零依赖轻量 zipapp 打包 | `workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（纯标准库 `zipfile` 打包 `labmon_worker.py`/`worker/*.py`/`probe.py`/`labmon_agent.py`/`ka.sh` 为可执行 zipapp，打包期统一经 `workerctl._strip_py_source` 无损剥离 `.py` 注释与 docstring 并严格保真行号，供 `labmon colab launch worker` 下发到容器本地盘 `/tmp/labmon`，#739、#958） |
 | 3 | 本机在不在内网；主机是否需要内网；按主机并行探测 | `lan.check`、`lan.gather`；按主机内网判定收口在 `link.needs_lan` / `link.ensure_lan`（`Link.needs_lan`） |
 | 4 | 整文件覆盖写 | `state.write_atomic`（支持 `str \| bytes`）；`save_json`、`collect.write_page`、`users.json`、自定义头像落盘都经它 |
 | 5 | 本机状态根目录与其下的状态目录 `overview/` | `state.state_root`、`state.state_dir` |
@@ -256,8 +256,8 @@
 
 1. **ssh 参数与执行**：ssh 参数与执行（共用 ControlMaster 长连接）
    实现：`lan.ssh_argv`、`lan.ssh_run`
-2. **传到服务器上留着用的文件只取 main 上已提交的版本**：传到服务器上留着用的文件（`labmon_worker.py`、`worker/*.py` 与随它发的 `ka.sh`、共享盘 README）只取 main 上已提交的版本（分支上没合并的、工作区没提交的都不带）
-   实现：`workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）
+2. **传到服务器上留着用的文件只取 main 上已提交的版本；零依赖轻量 zipapp 打包**：传到服务器上留着用的文件（`labmon_worker.py`、`worker/*.py` 与随它发的 `ka.sh`、共享盘 README）只取 main 上已提交的版本（分支上没合并的、工作区没提交的都不带）；Colab 临时 Agent 统一经 `workerctl.worker_zipapp_bytes` 打成纯标准库可执行 zipapp（`from_committed=False/True` 两条路径均在打包期经 `workerctl._strip_py_source` 无损剥离 `.py` 注释与 docstring 并保留等量换行确保 Traceback 行号与源码一致，不改仓库源码，#739、#958）
+   实现：`workerctl.committed`（`DEPLOY_REF`、`committed_tree`、`worker_bundle`）、`workerctl.worker_zipapp_bytes`（`workerctl._strip_py_source`）
 3. **本机在不在内网；主机是否需要内网；按主机并行探测**：本机在不在内网；主机是否需要内网统一经 `link.needs_lan(h)` / `link.ensure_lan(h)`（`SSHLink` 按是否配了 `ssh` 目标、`AgentLink`/`PushLink` 恒不需要，不再各处手判 `is_agent`/`is_standalone`）；按主机并行探测（一键一台，各走自己的长连接；有远程连不上时再查一次是不是刚离开内网）
    实现：`lan.check`、`lan.gather`、`link.needs_lan`、`link.ensure_lan`
 4. **整文件覆盖写**：整文件覆盖写（写临时文件再改名；要 600 的传 `mode`，临时文件一建出来就是这个权限）
