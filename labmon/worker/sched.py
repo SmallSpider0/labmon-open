@@ -240,10 +240,14 @@ def card_util_load(jobs, u):
     return sum(float(j["util"]) for j in jobs if not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) and _num_ok(j.get("util")) and j["util"] > 0)
 
 
-def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False):
-    """卡 u 算力吃满（UTIL_FULL）唯一判定（local_cards 与推演共用，#920）。"""
+def card_util_full(jobs, u, *, live_util=_UTIL_UNSET, was_full=False, init_n=0):
+    """卡 u 算力吃满（UTIL_FULL）唯一判定（local_cards 与推演共用，#920）：
+    init_n > 0 时仅当 t0 实测满载的初始占卡集合尚未缩减（全员仍在卡未 vrel）维持初始满载保护，
+    一旦有任一初始任务退出或离卡立即回落到活跃任务单跑利用率之和统一重判。"""
     if live_util is not _UTIL_UNSET:
         return _M.util_full(was_full, live_util)
+    if init_n > 0 and sum(1 for j in jobs if not j.get("hold") and not j.get("vrel") and j.get("_uf_init") and u in (j.get("gpus") or ())) >= init_n:
+        return True
     return any(not j.get("hold") and not j.get("vrel") and u in (j.get("gpus") or ()) for j in jobs) and _M.util_full(False, card_util_load(jobs, u))
 
 
@@ -1215,10 +1219,11 @@ def _place(x, S, t, pre=None):
     ufull_u = set()
     ug = x.get("_util_gate") if S.get("sim_util_gate") else False
     if ug:
-        init_uf = S.get("ufull_init") or ()
+        init_uf = S.get("ufull_init") or {}
         for c in mine:
             cu = c["uuid"]
-            if (cu in init_uf and any(cu in j["gpus"] and j.get("_uf_init") and not j.get("vrel") for j in jobs)) or card_util_full(jobs, cu):
+            in_n = init_uf.get(cu, 0) if isinstance(init_uf, dict) else (1 if cu in init_uf else 0)
+            if card_util_full(jobs, cu, init_n=in_n):
                 ufull_u.add(cu)
     ok = [c for c in mine if c["uuid"] not in ufull_u and free[c["uuid"]] >= card_need(x, c)]
     if len(ok) < x["ngpu"] and ug == "prefer":

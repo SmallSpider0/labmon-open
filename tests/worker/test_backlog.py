@@ -2587,3 +2587,23 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         m_u = {e["name"]: e for e in o_u}
         self.assertIsNone(m_u["unk"]["t1"])
         self.assertEqual((round((live_adj[("h0", 0)][0] - now) / 60, 1), round((m_u["dep"]["t0"] - now) / 60, 1)), (72.0, 72.0))
+
+    def test_round9_backlog_ufull_init_reevaluates_on_peer_exit(self):
+        # Round 9 P2（4867495268）：共享快照带 f 标记 + 两 60% 运行任务(10m/60m) + par=3 -> 第 3 行在 10.0m 正确补入（绝非 51.7m）
+        now = T
+        v_f = {"cards": [[0, 48000.0, 28000.0, "f"]], "ng": 1, "cap": 16, "cpu": 16, "mem": [128.0, 8.0, 128.0],
+               "tags": {}, "os": "Linux", "nrun": 2, "job_util": {"0": 60, "1": 60}, "proj": {"0": "pa", "1": "pa"},
+               "jobs": [[now, now + 600, "r10", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []],
+                        [now, now + 3600, "r60", [0], [10000.0], 2.0, 1.0, 1, None, None, 0, 0, []]]}
+        q_in = [{"key": "q", "project": "pa", "par": 3, "since": now,
+                 "run": [("pa", "r10", now + 600, 0.25), ("pa", "r60", now + 3600, 0.25)], "run_hosts": ["h0", "h0"],
+                 "hosts": ["h0"], "jobs": [row("j3", 20, vram=10.0)]}]
+        o_f, _ = self.m.backlog_sched(now, q_in, {"h0": v_f})
+        o_nf, _ = self.m.backlog_sched(now, q_in, {"h0": dict(v_f, cards=[[0, 48000.0, 28000.0, ""]])})
+        self.assertEqual((round((o_f[0]["t0"] - now) / 60, 1), round((o_nf[0]["t0"] - now) / 60, 1)), (10.0, 10.0))
+        # 对照保护：单任务带 f 未退出前仍拦至 60.0m
+        v_1 = dict(v_f, nrun=1, job_util={"0": 20}, proj={"0": "pa"}, jobs=[v_f["jobs"][1]])
+        q_1 = [{"key": "q", "project": "pa", "par": 3, "since": now, "run": [("pa", "r60", now + 3600, 0.25)],
+                "run_hosts": ["h0"], "hosts": ["h0"], "jobs": [row("j3", 20, vram=10.0)]}]
+        o_1, _ = self.m.backlog_sched(now, q_1, {"h0": v_1})
+        self.assertEqual(round((o_1[0]["t0"] - now) / 60, 1), 60.0)

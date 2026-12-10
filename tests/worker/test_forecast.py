@@ -2143,6 +2143,31 @@ class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
         ], set(), ends={("pa", "r60"): now + 3600}, live_out=live_out)
         self.assertEqual((round((live_out[0]["t1"] - now) / 60, 1), round(({e["name"]: e["t0"] for e in o_u}["dep"] - now) / 60, 1)), (72.0, 72.0))
 
+    def test_round9_ufull_init_reevaluates_on_exit_or_vrel_and_guards(self):
+        # Round 9 P2（4867495268）：初始满载 ufull 绑定整组初始占卡集合；任一退出或 vrel 即回落 card_util_full 重判
+        now = 1_700_000_000.0
+        q_p3 = {"key": "q", "kind": "queue", "project": "pa", "allowed": None, "since": now, "par": 3, "par_lvl": 0,
+                "jobs": [self._job("j3", 20.0, vram=10.0)]}
+        # 1) 单机两 60% 任务(10m/60m) + 初始 ufull={"G0"}：10m 短任务退出后余 60% < 90%，j3 于 10.0m 补入（非 51.7m）
+        r1 = dict(self._run("r1", now, now + 600, gpu="G0", vram_mb=10000.0, util=60.0, project="pa"), lane="q")
+        r2 = dict(self._run("r2", now, now + 3600, gpu="G0", vram_mb=10000.0, util=60.0, project="pa"), lane="q")
+        o_ex, _ = self.m.simulate(now, dict(self._snap(now, [r1, r2]), ufull={"G0"}), [q_p3], set())
+        self.assertEqual(round((o_ex[0]["t0"] - now) / 60, 1), 10.0)
+        # 2) 单机同场景：r1 于 +2m 触发 vram_release 离卡 -> 立即解除初始满载并由 card_util_full 放行 j3 于 2.0m
+        r1_v = dict(r1, t1=now + 3600, reclaim=[[now + 120, "vram", 0.0]])
+        o_vr, _ = self.m.simulate(now, dict(self._snap(now, [r1_v, r2]), ufull={"G0"}), [q_p3], set())
+        self.assertEqual(round((o_vr[0]["t0"] - now) / 60, 1), 2.0)
+        # 3) 对照保护 A（集合未缩减）：单任务 util=20% 但带 ufull={"G0"}，仍拦住 j3 至 60.0m；
+        #    对照保护 B（退出后余下仍满载）：20%(10m)+50%(60m)+50%(60m)，10m 后余 100% >= 90% 仍由 card_util_full 拦住直至 PS 加速完工(51.7m)
+        r_low = dict(self._run("rl", now, now + 3600, gpu="G0", vram_mb=10000.0, util=20.0, project="pa"), lane="q")
+        o_keep, _ = self.m.simulate(now, dict(self._snap(now, [r_low]), ufull={"G0"}), [q_p3], set())
+        r_a = dict(self._run("ra", now, now + 600, gpu="G0", vram_mb=8000.0, util=20.0, project="pa"), lane="q")
+        r_b = dict(self._run("rb", now, now + 3600, gpu="G0", vram_mb=8000.0, util=50.0, project="pa"), lane="q")
+        r_c = dict(self._run("rc", now, now + 3600, gpu="G0", vram_mb=8000.0, util=50.0, project="pa"), lane="q")
+        q_p4 = dict(q_p3, par=4)
+        o_still, _ = self.m.simulate(now, dict(self._snap(now, [r_a, r_b, r_c]), ufull={"G0"}), [q_p4], set())
+        self.assertEqual((round((o_keep[0]["t0"] - now) / 60, 1), round((o_still[0]["t0"] - now) / 60, 1)), (60.0, 51.7))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,6 +80,23 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None):
                 cut=cut, brief=True, gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
 
 
+def _init_ufull(S, jobs, uf_cards, limit=None):
+    """记录 t0 实测满载卡的初始占卡任务数并标记初始任务（simulate 与 _RoomHost 共用，#920）。"""
+    uf_set, cnt = set(uf_cards or ()), {}
+    if not uf_set:
+        S["ufull_init"] = {}
+        return
+    for j in (jobs if limit is None else jobs[:limit]):
+        if j.get("hold") or j.get("vrel"):
+            continue
+        hit = uf_set & set(j.get("gpus") or ())
+        if hit:
+            j["_uf_init"] = True
+            for u in hit:
+                cnt[u] = cnt.get(u, 0) + 1
+    S["ufull_init"] = cnt
+
+
 def _util_gate_mode(r, jobs):
     """与真放行 par_gate 同口径的推演 UTIL_FULL 门控模式：仅并行加行或 cap_new 启卡满拦截（#920）。"""
     if r.get("hold") or (r.get("ngpu") or 0) <= 0:
@@ -260,6 +277,8 @@ def simulate(now, snap, queues, focus, cut=None, horizon=None, pol=None, use=Non
     pwait = set(peer_wait or ())
     S = sim_snapshot(snap, cut, gangs, first, owner_extra=owner_extra)
     S["sim_util_gate"] = True
+    if not isinstance(S.get("ufull_init"), dict):
+        _init_ufull(S, S["jobs"], S.get("ufull") or S.get("ufull_init"))
     cap_init_lanes = {}
     cap_until = dict(card_cap_until or {})
     if card_cap:
@@ -1174,10 +1193,10 @@ class _RoomHost:
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
                   "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f}, "who": "对方",
                   "kept": bool(v.get("kept")), "guest": bool(v.get("kept") or v.get("guest")),
-                  "ufull_init": {"c%d" % i for i, _, _, f in cards if "f" in f}, "sim_util_gate": True,
+                  "ufull_init": {}, "sim_util_gate": True,
                   "cut": tuple(v["cut"]) if v.get("cut") else None, "brief": True, "gangs": {}, "gfirst": {}, "gholds": {}}
         self.model = v.get("model")
-        self.ufull_init = set(self.S["ufull_init"])
+        uf_cards = {"c%d" % i for i, _, _, f in cards if "f" in f}
         self.ext_n = int(v.get("ext_n") or 0) or len(self.S["owner"] | self.S["unacct"])
         self.own, self.waiters = [], {}      # waiters {(项目, 积压任务): (在等它的本机行下标…)}
         hw = v.get("hw_vram")
@@ -1230,14 +1249,13 @@ class _RoomHost:
                 km = {int(k): float(fv) for k, fv in pk_v.items() if str(k).isdigit() and _fin(fv) and float(fv) > 0}
                 if km:
                     extra_y["_ps_k"] = km
-            if self.ufull_init and (self.nrun is None or n < self.nrun) and (set(gs) & self.ufull_init) and n not in vr_set:
-                extra_y["_uf_init"] = True
             pr_y = pr_map.get(str(n))
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=0.0, **extra_y))
             for p, w in y.get("wait") or ():
                 self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
+        _init_ufull(self.S, self.own, uf_cards, limit=self.nrun)
         self.jobs, self.ends_at, self.ver, self.memo, self.why, self.code, self.firm, self.res = [], [], 0, {}, None, None, True, False
 
     def times(self):
@@ -1460,7 +1478,7 @@ def room_run_snap(st, t_ref):
             continue
         ext.append(dict(e, gpus=[uid_to_c.get(u, u) for u in (e.get("gpus") or ())], hold=bool(e.get("hold"))))
     other_cpu = (st.get("room") or {}).get("other_cpu")
-    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True, sim_util_gate=False, ufull_init=set())
+    return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
 
 def host_ready_wait(S_run, x, t_ref):
