@@ -1273,6 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
         self.cookies: list[str] = []         # 这次回话要带的 Set-Cookie（登录、退出、会话续期）
         self._b, self._got = None, False     # 请求体只读一遍（_body）：_own 核对象时先读，路由里再用同一份
         self._authed = False                 # 仅 _allow 鉴权与对象校验通过后置 True，防连接复用串态与未鉴权泄露提交号（#432）
+        self._matched_route: Route | None = None   # 鉴权阶段命中的 Route，供分派复用同一次匹配结果（#897 7a）
         h = self.headers.get("Host") or ""
         if not host_ok(h, self.server.dport, self.server.hosts):
             ok = "、".join(sorted(_host_text(x, self.server.dport) for x in self.server.hosts))
@@ -1295,6 +1296,7 @@ class Handler(BaseHTTPRequestHandler):
         只在内网入口的路由在公网入口上回 404（视同没注册）；没登录的页面 302 到登录页，别的回 401；没权限 403。"""
         m = "GET" if self.command == "HEAD" else self.command
         r = route_of(m, path)
+        self._matched_route = r
         self.guard = _NO_GUARD                           # 这个请求的对象检查（_own 定）；同一连接上的上一个请求留下的不算
         if r.lan and self.entry != "lan":
             self._json(404, {"error": "这项操作要在内网入口做"})
@@ -2005,328 +2007,443 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._gate():
             return
-        path, proj, rest = self._route()
+        path = urlsplit(self.path).path
         who = self._allow(path)
         if who is False:
             return
-        if path == "/login":
-            return self._login_page()
-        if path == "/favicon.ico":                     # 页面自带图标；浏览器照样来要，回个空的，不进日志
-            return self._send(204, b"", "image/x-icon")
-        if path.startswith("/assets/"):                # 带内容哈希的静态资源（#460/#518）：只查内存白名单，直接复用文件名 12 位哈希作 ETag 免重算 sha256
-            name = path[len("/assets/"):]
-            if "/" in name:
-                asset = None
-            else:
-                with _ASSETS_LOCK:
-                    asset = C.static_assets().get(name)
-            if asset is None:
-                return self._send(404, "not found", "text/plain; charset=utf-8")
-            raw, gz, ctype = asset
-            hm = _ASSET_HASH_RE.search(name)
-            if hm:
-                h12 = hm.group(1)
-                packed = (raw, gz if len(raw) >= GZIP_MIN_BYTES else None, f'"{h12}"', f'"{h12}-gzip"' if len(raw) >= GZIP_MIN_BYTES else None)
-                return self._send_packed(packed, ctype, cache="private, max-age=31536000, immutable")
-            return self._send(200, raw, ctype, cache="private, max-age=31536000, immutable", etag=True, gz_body=gz)
-        if path == "/healthz":
-            return self._json(200, health())
-        if path == "/api/reports":
-            return self._json(200, {"reports": report_headers()})
-        if path == "/api/me":
-            return self._json(200, self._me(who))
-        am = AVATAR_PATH.fullmatch(path)
-        if am:
-            # 先按内存 users._read() 的 avatar_v 判 304，未命中再 read_bytes() 避免多余读盘（#518）
-            meta = U.avatar_meta(unquote(am[1]))
-            if not meta:
-                return self._json(404, {"error": "头像不存在"})
-            _, mime, ver, fpath = meta
-            tag = f'"{ver}"'
-            av_extra = {"Content-Security-Policy": "default-src 'none'; sandbox", "ETag": tag}
-            if self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag) and fpath.is_file():
-                return self._send(200, b"", mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
-            try:
-                data = fpath.read_bytes()
-            except OSError:
-                return self._json(404, {"error": "头像不存在"})
-            return self._send(200, data, mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
-        if path == "/api/ephemeral/colab":
-            return self._json(200, EP.get_colab(who.name))
-        if path == "/api/ephemeral/usage":
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            raw_days = (qs.get("days") or "7").strip()
-            try:
-                days = int(raw_days)
-            except ValueError:
-                return self._json(400, {"error": "days 只接受 7 或 30"})
-            try:
-                return self._json(200, EP.usage_summary(who, days=days))
-            except EP.EphemeralError as x:
-                return self._json(x.code, {"error": x.msg})
-        if path == "/api/users":
-            got = U.listing(directory=True)
-            for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
-                self._client_tokens(u["tokens"])
-                u["push"] = S.push_view(u["name"], include_quota=False).get("set", False)
-            try:
-                got["board"] = board_urls(server_conf(), lan_secure=self.board.secure)
-            except ConfigError:
-                got["board"] = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
-            return self._json(200, got)
-        if path == "/api/pools/options":
-            try:
-                return self._json(200, PO.manage_data(snapshot(), who=who))
-            except ConfigError as x:
-                return self._json(409, {"error": str(x)})
-        if path == "/api/admin/deploy":
-            qs = parse_qs(urlsplit(self.path).query)
-            out = DP.status()
-            if (qs.get("diag") or [""])[0].strip() == "1":
-                out = {**out, "diag": DP.diag()}
-            return self._json(200, out)
-        if path == "/api/agent/poll":
-            if self.board.shutdown_ev.is_set():
-                return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
-            try:
-                self.connection.settimeout(None)       # 长轮询期间取消空闲连接读超时，防止误杀（#518）
-            except OSError:
-                pass
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            try:
-                timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
-            except ValueError:
-                timeout = float(AG.POLL_MAX_S)
-            try:
-                out = AG.poll(
-                    who.host_id,
-                    timeout=timeout,
-                    since_put_sig=(qs.get("put_sig") or "").strip(),
-                    stop_ev=self.board.shutdown_ev,
-                    instance_id=who.instance_id,
-                )
-            except U.Denied as x:
-                return self._json(x.code, {"error": x.msg})
-            except ConfigError as x:
-                return self._json(409, {"error": str(x), "standby": True})
-            if out.get("shutting_down") or self.board.shutdown_ev.is_set():
-                return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
-            return self._json(200, out)
-        if path == "/api/agent/bundle":
-            try:
-                out = AG.bundle()
-            except Exception as x:  # noqa: BLE001
-                return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
-            return self._json(200, out)
-        if path in ("/api/client/install.sh", "/api/client/ca.crt", "/api/client/wheel", "/api/client/ephemeral.py", "/api/client/agent.py"):
-            return self._client(path.rsplit("/", 1)[-1])
-        if path == "/api/hosts/external/candidates":
-            return self._json(200, U.share_candidates())
-        if path == "/api/hosts":
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            pid = (qs.get("project") or "").strip() or None
-            if pid:
-                try:
-                    PJ.require(pid)
-                    if who.role != "admin":
-                        U.need_project(who, pid)
-                except (U.Denied, PJ.Refused) as x:
-                    return self._json(x.code, {"error": x.msg})
-                if bad := A.unknown_project(pid, require=True):
-                    return self._json(409, {"error": bad})
-            got = A.hosts(who=who, project=pid)
-            if who.role != "admin":                    # 普通用户只列开给他的主机与所属共有池（#167、#212）
-                acc = U.access(who)
-                ok = acc.allowed | PO.user_pool_hosts(who)
-                my_pids = set(PO.user_pools(who))
-                got["hosts"] = [dict(h, home_with=[x for x in h["home_with"] if x in ok]) for h in got["hosts"] if str(h.get("id")) in ok]
-                got["pools"] = [p for p in got.get("pools") or [] if p.get("id") in my_pids]
-            return self._json(200, got, cache="private, no-cache", etag=True)
-        if path == "/api/disk":
-            return self._json(200, A.my_disk(who, snapshot()))
-        if path == "/api/disk/detail.json":
-            f = state_dir() / "snapshot.json"
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                return self._send(503, "{}", "application/json")
-            lkey, ver = _vis_cache_parts(who, snap_sig)
-            packed = _ver_cache_get(_DISK_DETAIL_CACHE, lkey, ver)
-            if packed is None:
-                snap = snapshot()
-                data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
-                raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
-                if file_sig(f) == snap_sig:
-                    _ver_cache_put(_DISK_DETAIL_CACHE, lkey, ver, packed, _DISK_DETAIL_CACHE_MAX)
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        if path == "/api/overview/occ.json":
-            f = state_dir() / "snapshot.json"
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                return self._send(503, "{}", "application/json")
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            days: float = 7.0
-            if "days" in q:
-                try:
-                    d = float(q["days"])
-                    if math.isfinite(d):
-                        days = max(1.0, min(7.0, d))
-                except (ValueError, TypeError):
-                    pass
-            vis_lkey, ver = _vis_cache_parts(who, snap_sig)
-            lkey = (vis_lkey, round(days, 3))
-            packed = _ver_cache_get(_OVERVIEW_OCC_CACHE, lkey, ver)
-            if packed is None:
-                raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
-                if file_sig(f) == snap_sig:
-                    _ver_cache_put(_OVERVIEW_OCC_CACHE, lkey, ver, packed, _OVERVIEW_OCC_CACHE_MAX)
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        hm = HOST_SERIES_PATH.fullmatch(path)
+        r = self._matched_route
+        if r is not None and r.handler:
+            return getattr(self, r.handler)(who, path)
+        return self._get_not_found(path)
+
+    def _get_not_found(self, path: str):
+        return self._send(404, f"<meta charset=utf-8><p>没有这个项目。<a href='{root_rel(path)}'>返回</a>")
+
+    def _get_login(self, who: U.Ident | None, path: str):
+        return self._login_page()
+
+    def _get_favicon(self, who: U.Ident | None, path: str):
+        # 页面自带图标；浏览器照样来要，回个空的，不进日志
+        return self._send(204, b"", "image/x-icon")
+
+    def _get_healthz(self, who: U.Ident | None, path: str):
+        return self._json(200, health())
+
+    def _get_asset(self, who: U.Ident, path: str):
+        # 带内容哈希的静态资源（#460/#518）：只查内存白名单，直接复用文件名 12 位哈希作 ETag 免重算 sha256
+        name = path[len("/assets/"):]
+        if "/" in name:
+            asset = None
+        else:
+            with _ASSETS_LOCK:
+                asset = C.static_assets().get(name)
+        if asset is None:
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        raw, gz, ctype = asset
+        hm = _ASSET_HASH_RE.search(name)
         if hm:
-            f = state_dir() / "snapshot.json"
-            snap_sig = file_sig(f)
-            if snap_sig is None:
-                return self._send(503, "{}", "application/json")
-            hid = unquote(hm[1])
-            vis_lkey, ver = _vis_cache_parts(who, snap_sig)
-            lkey = (vis_lkey, hid)
-            packed = _ver_cache_get(_HOST_SERIES_CACHE, lkey, ver)
-            if packed is None:
-                data = U.view_host_series(who, snapshot(), hid)
-                if data is None:
-                    return self._json(404, {"error": "没有这台主机或无权查看"})
-                raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
-                if file_sig(f) == snap_sig:
-                    _ver_cache_put(_HOST_SERIES_CACHE, lkey, ver, packed, _HOST_SERIES_CACHE_MAX)
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        if path == "/api/queue/ls":
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            h12 = hm.group(1)
+            packed = (raw, gz if len(raw) >= GZIP_MIN_BYTES else None, f'"{h12}"', f'"{h12}-gzip"' if len(raw) >= GZIP_MIN_BYTES else None)
+            return self._send_packed(packed, ctype, cache="private, max-age=31536000, immutable")
+        return self._send(200, raw, ctype, cache="private, max-age=31536000, immutable", etag=True, gz_body=gz)
+
+    def _get_api_reports(self, who: U.Ident, path: str):
+        return self._json(200, {"reports": report_headers()})
+
+    def _get_api_me(self, who: U.Ident, path: str):
+        return self._json(200, self._me(who))
+
+    def _get_avatar(self, who: U.Ident, path: str):
+        am = AVATAR_PATH.fullmatch(path)
+        if not am:
+            return self._get_not_found(path)
+        # 先按内存 users._read() 的 avatar_v 判 304，未命中再 read_bytes() 避免多余读盘（#518）
+        meta = U.avatar_meta(unquote(am[1]))
+        if not meta:
+            return self._json(404, {"error": "头像不存在"})
+        _, mime, ver, fpath = meta
+        tag = f'"{ver}"'
+        av_extra = {"Content-Security-Policy": "default-src 'none'; sandbox", "ETag": tag}
+        if self.command in ("GET", "HEAD") and _etag_matches(self.headers.get("If-None-Match"), tag) and fpath.is_file():
+            return self._send(200, b"", mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
+        try:
+            data = fpath.read_bytes()
+        except OSError:
+            return self._json(404, {"error": "头像不存在"})
+        return self._send(200, data, mime, cache="private, max-age=86400", extra=av_extra, etag=True, etag_val=tag)
+
+    def _get_ephemeral_colab(self, who: U.Ident, path: str):
+        return self._json(200, EP.get_colab(who.name))
+
+    def _get_ephemeral_usage(self, who: U.Ident, path: str):
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        raw_days = (qs.get("days") or "7").strip()
+        try:
+            days = int(raw_days)
+        except ValueError:
+            return self._json(400, {"error": "days 只接受 7 或 30"})
+        try:
+            return self._json(200, EP.usage_summary(who, days=days))
+        except EP.EphemeralError as x:
+            return self._json(x.code, {"error": x.msg})
+
+    def _get_api_users(self, who: U.Ident, path: str):
+        got = U.listing(directory=True)
+        for u in got["users"]:                     # 各人填没填推送（#167；目标不给管理员看）
+            self._client_tokens(u["tokens"])
+            u["push"] = S.push_view(u["name"], include_quota=False).get("set", False)
+        try:
+            got["board"] = board_urls(server_conf(), lan_secure=self.board.secure)
+        except ConfigError:
+            got["board"] = {"lan": None, "public": None, "public_exact": False, "has_ca": False}
+        return self._json(200, got)
+
+    def _get_pools_options(self, who: U.Ident, path: str):
+        try:
+            return self._json(200, PO.manage_data(snapshot(), who=who))
+        except ConfigError as x:
+            return self._json(409, {"error": str(x)})
+
+    def _get_admin_deploy(self, who: U.Ident, path: str):
+        qs = parse_qs(urlsplit(self.path).query)
+        out = DP.status()
+        if (qs.get("diag") or [""])[0].strip() == "1":
+            out = {**out, "diag": DP.diag()}
+        return self._json(200, out)
+
+    def _get_admin_backup(self, who: U.Ident, path: str):
+        # 冷备（#163）：状态根与主机清单打一个包，不含秘密（backup.make）
+        name, data = BK.make_bytes()
+        log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
+        return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    def _get_agent_poll(self, who, path: str):
+        if self.board.shutdown_ev.is_set():
+            return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
+        try:
+            self.connection.settimeout(None)       # 长轮询期间取消空闲连接读超时，防止误杀（#518）
+        except OSError:
+            pass
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            timeout = float(qs.get("timeout") or AG.POLL_MAX_S)
+        except ValueError:
+            timeout = float(AG.POLL_MAX_S)
+        try:
+            out = AG.poll(
+                who.host_id,
+                timeout=timeout,
+                since_put_sig=(qs.get("put_sig") or "").strip(),
+                stop_ev=self.board.shutdown_ev,
+                instance_id=who.instance_id,
+            )
+        except U.Denied as x:
+            return self._json(x.code, {"error": x.msg})
+        except ConfigError as x:
+            return self._json(409, {"error": str(x), "standby": True})
+        if out.get("shutting_down") or self.board.shutdown_ev.is_set():
+            return self._json(503, {"error": "看板服务正在重启，请稍后重试", "shutting_down": True})
+        return self._json(200, out)
+
+    def _get_agent_bundle(self, who, path: str):
+        try:
+            out = AG.bundle()
+        except Exception as x:  # noqa: BLE001
+            return self._json(503, {"error": f"打包 worker 代码失败：{x}"})
+        return self._json(200, out)
+
+    def _get_client(self, who: U.Ident, path: str):
+        return self._client(path.rsplit("/", 1)[-1])
+
+    def _get_external_candidates(self, who: U.Ident, path: str):
+        return self._json(200, U.share_candidates())
+
+    def _get_api_hosts(self, who: U.Ident, path: str):
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        pid = (qs.get("project") or "").strip() or None
+        if pid:
             try:
-                out = QCTL.ls_queues(
-                    who, (qs.get("project") or "").strip(),
-                    host=(qs.get("host") or "").strip() or None,
-                    jobs=(qs.get("jobs") or "").strip() or None,
-                    root=(qs.get("root") or "").strip() or None,
-                    snap=snapshot(),
-                )
-            except QCTL.QueueError as x:
+                PJ.require(pid)
+                if who.role != "admin":
+                    U.need_project(who, pid)
+            except (U.Denied, PJ.Refused) as x:
                 return self._json(x.code, {"error": x.msg})
-            return self._json(200, out)
-        if path == "/api/queue/log":
-            qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            raw_lines = (qs.get("lines") or "200").strip()
+            if bad := A.unknown_project(pid, require=True):
+                return self._json(409, {"error": bad})
+        got = A.hosts(who=who, project=pid)
+        if who.role != "admin":                    # 普通用户只列开给他的主机与所属共有池（#167、#212）
+            acc = U.access(who)
+            ok = acc.allowed | PO.user_pool_hosts(who)
+            my_pids = set(PO.user_pools(who))
+            got["hosts"] = [dict(h, home_with=[x for x in h["home_with"] if x in ok]) for h in got["hosts"] if str(h.get("id")) in ok]
+            got["pools"] = [p for p in got.get("pools") or [] if p.get("id") in my_pids]
+        return self._json(200, got, cache="private, no-cache", etag=True)
+
+    def _get_api_disk(self, who: U.Ident, path: str):
+        return self._json(200, A.my_disk(who, snapshot()))
+
+    def _get_disk_detail(self, who: U.Ident, path: str):
+        f = state_dir() / "snapshot.json"
+        snap_sig = file_sig(f)
+        if snap_sig is None:
+            return self._send(503, "{}", "application/json")
+        lkey, ver = _vis_cache_parts(who, snap_sig)
+        packed = _ver_cache_get(_DISK_DETAIL_CACHE, lkey, ver)
+        if packed is None:
+            snap = snapshot()
+            data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            packed = _pack_response(raw)
+            if file_sig(f) == snap_sig:
+                _ver_cache_put(_DISK_DETAIL_CACHE, lkey, ver, packed, _DISK_DETAIL_CACHE_MAX)
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_overview_occ(self, who: U.Ident, path: str):
+        f = state_dir() / "snapshot.json"
+        snap_sig = file_sig(f)
+        if snap_sig is None:
+            return self._send(503, "{}", "application/json")
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        days: float = 7.0
+        if "days" in q:
             try:
-                lines_n = int(raw_lines)
-            except ValueError:
-                return self._json(400, {"error": "lines 必须是整数"})
-            try:
-                out = QCTL.read_job_log(
-                    who, (qs.get("project") or "").strip(),
-                    (qs.get("host") or "").strip(),
-                    (qs.get("jobs") or "").strip(),
-                    (qs.get("job") or "").strip(),
-                    root=(qs.get("root") or "").strip() or None,
-                    lines=lines_n,
-                    snap=snapshot(),
-                )
-            except QCTL.QueueError as x:
-                return self._json(x.code, {"error": x.msg})
-            return self._json(200, out)
+                d = float(q["days"])
+                if math.isfinite(d):
+                    days = max(1.0, min(7.0, d))
+            except (ValueError, TypeError):
+                pass
+        vis_lkey, ver = _vis_cache_parts(who, snap_sig)
+        lkey = (vis_lkey, round(days, 3))
+        packed = _ver_cache_get(_OVERVIEW_OCC_CACHE, lkey, ver)
+        if packed is None:
+            raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            packed = _pack_response(raw)
+            if file_sig(f) == snap_sig:
+                _ver_cache_put(_OVERVIEW_OCC_CACHE, lkey, ver, packed, _OVERVIEW_OCC_CACHE_MAX)
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_host_series(self, who: U.Ident, path: str):
+        hm = HOST_SERIES_PATH.fullmatch(path)
+        if not hm:
+            return self._get_not_found(path)
+        f = state_dir() / "snapshot.json"
+        snap_sig = file_sig(f)
+        if snap_sig is None:
+            return self._send(503, "{}", "application/json")
+        hid = unquote(hm[1])
+        vis_lkey, ver = _vis_cache_parts(who, snap_sig)
+        lkey = (vis_lkey, hid)
+        packed = _ver_cache_get(_HOST_SERIES_CACHE, lkey, ver)
+        if packed is None:
+            data = U.view_host_series(who, snapshot(), hid)
+            if data is None:
+                return self._json(404, {"error": "没有这台主机或无权查看"})
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            packed = _pack_response(raw)
+            if file_sig(f) == snap_sig:
+                _ver_cache_put(_HOST_SERIES_CACHE, lkey, ver, packed, _HOST_SERIES_CACHE_MAX)
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_queue_ls(self, who: U.Ident, path: str):
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            out = QCTL.ls_queues(
+                who, (qs.get("project") or "").strip(),
+                host=(qs.get("host") or "").strip() or None,
+                jobs=(qs.get("jobs") or "").strip() or None,
+                root=(qs.get("root") or "").strip() or None,
+                snap=snapshot(),
+            )
+        except QCTL.QueueError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, out)
+
+    def _get_queue_log(self, who: U.Ident, path: str):
+        qs = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        raw_lines = (qs.get("lines") or "200").strip()
+        try:
+            lines_n = int(raw_lines)
+        except ValueError:
+            return self._json(400, {"error": "lines 必须是整数"})
+        try:
+            out = QCTL.read_job_log(
+                who, (qs.get("project") or "").strip(),
+                (qs.get("host") or "").strip(),
+                (qs.get("jobs") or "").strip(),
+                (qs.get("job") or "").strip(),
+                root=(qs.get("root") or "").strip() or None,
+                lines=lines_n,
+                snap=snapshot(),
+            )
+        except QCTL.QueueError as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._json(200, out)
+
+    def _get_project_config(self, who: U.Ident, path: str):
         m = PROJECT_CONFIG_PATH.fullmatch(path)
-        if m:
-            try:
-                got = PJ.get_config(unquote(m[1]))
-            except PJ.Refused as x:
-                return self._json(x.code, {"error": x.msg})
-            return self._send(200, json.dumps(got, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
+        if not m:
+            return self._get_not_found(path)
+        try:
+            got = PJ.get_config(unquote(m[1]))
+        except PJ.Refused as x:
+            return self._json(x.code, {"error": x.msg})
+        return self._send(200, json.dumps(got, ensure_ascii=False, separators=(",", ":")), "application/json", extra={"ETag": f'"{got["ver"]}"'})
+
+    def _get_project_read(self, who: U.Ident, path: str):
         m = PROJECT_READ_PATH.fullmatch(path)
-        if m:
-            return self._project_read(unquote(m[1]), m[2], who)
-        if path == "/api/admin/backup":                # 冷备（#163）：状态根与主机清单打一个包，不含秘密（backup.make）
-            name, data = BK.make_bytes()
-            log(f"备份由 {who.name} 取走：{name}，{len(data) // 1024} KiB")
-            return self._send(200, data, "application/gzip", extra={"Content-Disposition": f'attachment; filename="{name}"'})
-        if path == "/intro.html":
-            packed = _intro_html_packed()
-            if packed is None:
-                return self._send(404, "not found", "text/plain; charset=utf-8")
-            return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
-        if path in ("/", "/index.html"):
-            packed = _overview_packed(who)
-            if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
-                return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
-            me_json, me_sig = self._me_packed(who)
-            shell_sig = C.asset_sig()
-            hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry)
-            hver = (packed[2], me_sig, shell_sig)
-            hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
-            if hpacked is None:
-                html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
-                hpacked = _pack_response(html.encode("utf-8"))
-                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
-            bust = self._is_ui_bust()
-            return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
-        if path == "/records.json":
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            try:
-                n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
-            except ValueError:
-                return self._json(400, {"error": "limit、before 要写数字"})
-            host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
-            to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
-            rec_sig = records_sig()
-            vis_lkey, vis_ver = _vis_cache_parts(who)
-            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats, to_q, ncat_q, nres_q)
-            rver = (rec_sig, vis_ver)
-            packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
-            if packed is None:
-                f = dict(host=host_q, who=who_q, q=q_str, to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
-                cats = Counter() if has_cats else None
-                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
-                ev_v = U.event_view(who)
-                raw = json.dumps({"rows": [ev_v(e) for e in rows[:n]], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
-                if records_sig() == rec_sig:
-                    _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        if path == "/overview.json":
-            packed = _overview_packed(who)
-            if packed is None:
-                return self._send(503, "{}", "application/json")
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
-        if path == "/fleet/op.json":
-            return self._json(200, FO.view())
-        if path == "/fleet/pools.json":
-            return self._json(200, FO.pools_view())
-        if path == "/fleet/plan.json":
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            try:
-                cfg = F.conf()
-                if not cfg:
-                    return self._send(404, "{}", "application/json")
-                out = FB.preview(cfg, q.get("kind", "open"), q.get("sid") or None, q.get("person"), q.get("pool"),
-                                 account=who.name, spec=q.get("spec") or None, gpus=q.get("gpus") or None)
-            except (ConfigError, PF.PlatformError) as x:
-                return self._json(409, {"error": str(x)})
-            return self._json(200, out)
-        if path.startswith("/fleet/person/") and path.endswith(".json"):
-            name = unquote(path[len("/fleet/person/"):-len(".json")])
-            if not PF.NAME_RE.match(name):
+        if not m:
+            return self._get_not_found(path)
+        return self._project_read(unquote(m[1]), m[2], who)
+
+    def _get_intro_html(self, who: U.Ident, path: str):
+        packed = _intro_html_packed()
+        if packed is None:
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
+
+    def _get_overview_page(self, who: U.Ident, path: str):
+        packed = _overview_packed(who)
+        if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
+            return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
+        me_json, me_sig = self._me_packed(who)
+        shell_sig = C.asset_sig()
+        hkey = ("overview", str(state_dir()), str(hosts_file()), who.name, who.role, self.entry)
+        hver = (packed[2], me_sig, shell_sig)
+        hpacked = _ver_cache_get(_HTML_CACHE, hkey, hver)
+        if hpacked is None:
+            html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
+            hpacked = _pack_response(html.encode("utf-8"))
+            _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+        bust = self._is_ui_bust()
+        return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
+
+    def _get_records_json(self, who: U.Ident, path: str):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
+        except ValueError:
+            return self._json(400, {"error": "limit、before 要写数字"})
+        host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
+        to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
+        rec_sig = records_sig()
+        vis_lkey, vis_ver = _vis_cache_parts(who)
+        rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats, to_q, ncat_q, nres_q)
+        rver = (rec_sig, vis_ver)
+        packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
+        if packed is None:
+            f = dict(host=host_q, who=who_q, q=q_str, to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
+            cats = Counter() if has_cats else None
+            rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
+            ev_v = U.event_view(who)
+            raw = json.dumps({"rows": [ev_v(e) for e in rows[:n]], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            packed = _pack_response(raw)
+            if records_sig() == rec_sig:
+                _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_overview_json(self, who: U.Ident, path: str):
+        packed = _overview_packed(who)
+        if packed is None:
+            return self._send(503, "{}", "application/json")
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_fleet_op(self, who: U.Ident, path: str):
+        return self._json(200, FO.view())
+
+    def _get_fleet_pools(self, who: U.Ident, path: str):
+        return self._json(200, FO.pools_view())
+
+    def _get_fleet_plan(self, who: U.Ident, path: str):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            cfg = F.conf()
+            if not cfg:
                 return self._send(404, "{}", "application/json")
-            return self._json(200, FV.person(name), cache="private, no-cache", etag=True)
-        if path.startswith("/fleet/") and path.endswith(".json"):
-            sid = unquote(path[len("/fleet/"):-len(".json")])
+            out = FB.preview(cfg, q.get("kind", "open"), q.get("sid") or None, q.get("person"), q.get("pool"),
+                             account=who.name, spec=q.get("spec") or None, gpus=q.get("gpus") or None)
+        except (ConfigError, PF.PlatformError) as x:
+            return self._json(409, {"error": str(x)})
+        return self._json(200, out)
+
+    def _get_fleet_person(self, who: U.Ident, path: str):
+        name = unquote(path[len("/fleet/person/"):-len(".json")])
+        if not PF.NAME_RE.match(name):
+            return self._send(404, "{}", "application/json")
+        return self._json(200, FV.person(name), cache="private, no-cache", etag=True)
+
+    def _get_fleet_detail(self, who: U.Ident, path: str):
+        sid = unquote(path[len("/fleet/"):-len(".json")])
+        try:
+            ok = FV.known(sid, F.conf())
+        except ConfigError:
+            ok = False
+        if not ok:
+            return self._send(404, "{}", "application/json")
+        return self._json(200, FV.detail(sid), cache="private, no-cache", etag=True)
+
+    def _get_fleet_fallback(self, who: U.Ident, path: str):
+        if path.endswith(".json"):
+            return self._get_fleet_detail(who, path)
+        return self._get_not_found(path)
+
+    def _get_project_events(self, who: U.Ident, proj: Project):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        days: int | float = 30
+        if "days" in q:
             try:
-                ok = FV.known(sid, F.conf())
-            except ConfigError:
-                ok = False
-            if not ok:
-                return self._send(404, "{}", "application/json")
-            return self._json(200, FV.detail(sid), cache="private, no-cache", etag=True)
+                d = float(q["days"])
+                if math.isfinite(d):
+                    days = max(1, min(30, d))
+            except (ValueError, TypeError):
+                pass
+        entry = _proj_snap_entry(proj)
+        ps_sig = entry[0] if entry is not None else None
+        sd = state_dir()
+        ov_sig = file_sig(sd / "snapshot.json")
+        rec_sig = records_sig()
+        us_sigs = usage_sig() if days > 7 else ()
+        vis_lkey, vis_ver = _vis_cache_parts(who, ov_sig)
+        ekey = (vis_lkey, proj.id, str(proj.out / "snapshot.json"), round(float(days), 3))
+        ever = (ps_sig, rec_sig, us_sigs, vis_ver)
+        packed = _ver_cache_get(_EVENTS_RESP_CACHE, ekey, ever)
+        if packed is None:
+            ev = proj_events(proj, days=days)
+            is_admin = who.role == "admin"
+            if is_admin:
+                snap_cur = snapshot()
+                own_projs, vis_hosts, _, _, _ = U._view_scope(who, snap_cur)
+                keep_occ: bool | set[str] = U._admin_detail_hosts(who, snap_cur, vis_hosts)
+                see = U.visible(who)
+            else:
+                acc = U.access(who)
+                own_projs = acc.projects
+                keep_occ = False
+                see = U.visible(who, acc)
+            out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
+            ev_v = U.event_view(who)
+            color_projs = set(own_projs)
+            if is_admin:
+                for rows in out_occ.values():
+                    if isinstance(rows, list):
+                        for r in rows:
+                            if isinstance(r, dict) and r.get("p"):
+                                color_projs.add(str(r["p"]))
+            out_ev = {
+                "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
+                "occ": out_occ,
+                "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
+            }
+            raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            packed = _pack_response(raw)
+            us_now = usage_sig() if days > 7 else ()
+            if records_sig() == rec_sig and us_now == us_sigs and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
+                _ver_cache_put(_EVENTS_RESP_CACHE, ekey, ever, packed, _EVENTS_RESP_CACHE_MAX)
+        return self._send_packed(packed, "application/json", cache="private, no-cache")
+
+    def _get_project_page(self, who: U.Ident, path: str):
+        _, proj, rest = self._route()
         if proj is None:
-            return self._send(404, f"<meta charset=utf-8><p>没有这个项目。<a href='{root_rel(path)}'>返回</a>")
+            return self._get_not_found(path)
         if not path.endswith("/") and rest == "":
             return self._redirect(path.rsplit("/", 1)[-1] + "/")        # /p/<id> → <id>/：相对地址，反代加了前缀也对（#165）
         if rest in ("", "index.html"):
@@ -2354,58 +2471,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(503, "{}", "application/json")
             return self._send_packed(entry[1], "application/json", cache="private, no-cache")
         if rest == "events.json":
-            q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
-            days: int | float = 30
-            if "days" in q:
-                try:
-                    d = float(q["days"])
-                    if math.isfinite(d):
-                        days = max(1, min(30, d))
-                except (ValueError, TypeError):
-                    pass
-            entry = _proj_snap_entry(proj)
-            ps_sig = entry[0] if entry is not None else None
-            sd = state_dir()
-            ov_sig = file_sig(sd / "snapshot.json")
-            rec_sig = records_sig()
-            us_sigs = usage_sig() if days > 7 else ()
-            vis_lkey, vis_ver = _vis_cache_parts(who, ov_sig)
-            ekey = (vis_lkey, proj.id, str(proj.out / "snapshot.json"), round(float(days), 3))
-            ever = (ps_sig, rec_sig, us_sigs, vis_ver)
-            packed = _ver_cache_get(_EVENTS_RESP_CACHE, ekey, ever)
-            if packed is None:
-                ev = proj_events(proj, days=days)
-                is_admin = who.role == "admin"
-                if is_admin:
-                    snap_cur = snapshot()
-                    own_projs, vis_hosts, _, _, _ = U._view_scope(who, snap_cur)
-                    keep_occ: bool | set[str] = U._admin_detail_hosts(who, snap_cur, vis_hosts)
-                    see = U.visible(who)
-                else:
-                    acc = U.access(who)
-                    own_projs = acc.projects
-                    keep_occ = False
-                    see = U.visible(who, acc)
-                out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
-                ev_v = U.event_view(who)
-                color_projs = set(own_projs)
-                if is_admin:
-                    for rows in out_occ.values():
-                        if isinstance(rows, list):
-                            for r in rows:
-                                if isinstance(r, dict) and r.get("p"):
-                                    color_projs.add(str(r["p"]))
-                out_ev = {
-                    "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
-                    "occ": out_occ,
-                    "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
-                }
-                raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
-                us_now = usage_sig() if days > 7 else ()
-                if records_sig() == rec_sig and us_now == us_sigs and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
-                    _ver_cache_put(_EVENTS_RESP_CACHE, ekey, ever, packed, _EVENTS_RESP_CACHE_MAX)
-            return self._send_packed(packed, "application/json", cache="private, no-cache")
+            return self._get_project_events(who, proj)
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def _project_read(self, pid: str, what: str, who: U.Ident):
@@ -3829,7 +3895,7 @@ def standby_ok(path: str) -> bool:
 class Route(NamedTuple):
     """路由表的一行：方法、路径（整段匹配）、要的作用域（users.SCOPES 里的一个，几个里有一个就行的元组；OPEN 不要登录）、
     只给管理员、只在内网入口（公网入口上回 404，视同没注册）、平台操作许可 ops、普通用户按什么核对象（own，#167，OWN 里的一个，由 Handler._own 核；
-    普通用户走到没写 own 的写路由一律 403：新写路由忘了写时从严）。"""
+    普通用户走到没写 own 的写路由一律 403：新写路由忘了写时从严）、以及可选的分派方法名 handler（Handler 上的方法名，#897 7a）。"""
     method: str
     path: re.Pattern
     scope: str | tuple
@@ -3837,6 +3903,7 @@ class Route(NamedTuple):
     lan: bool = False
     own: str | None = None
     ops: bool = False
+    handler: str | None = None
 
 
 OPEN = ""
@@ -3844,15 +3911,17 @@ AGENT = "__agent__"   # 出站 HTTPS Agent 专用鉴权（#402）：走 agent.au
 # own（#167，Handler._own）：普通用户的这个请求按什么核。path 地址里的项目要是他的；new 同 path，还没登记的也放（第一次推就登记）；
 # body 请求体的 project；worker、override、init、wait、reg 见 _own；self 只动自己的账号；fleet_srv 本人持有服务器的曲线（#211）；fleet_manage 切换本人服务器接入（#224）；ext_host 外部主机（#114）。
 OWN = ("path", "new", "body", "report", "worker", "worker_ctrl", "drain", "override", "init", "wait", "reg", "self", "fleet_srv", "fleet_manage", "ext_host", "ephemeral_stop", "ephemeral_cleanup", "queue")
-_R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False: Route(m, re.compile(p), scope, admin, lan, own, ops)   # noqa: E731
-# 看板服务的路由表（#160）：每条路由要什么权限只在这里写；Handler._allow 按它调 users.check。
+_R = lambda m, p, scope, admin=False, lan=False, own=None, ops=False, handler=None: Route(m, re.compile(p), scope, admin, lan, own, ops, handler)   # noqa: E731
+# 看板服务的路由表（#160、#897 7a）：每条路由的权限与 GET 分派方法单源声明；Handler._allow 按它调 users.check，do_GET 复用同一次匹配结果的 handler。
 # 没登记的路径 GET 按 read、POST 与 PUT 按管理员的 admin（新写路由忘了登记时从严）。平台操作由 ops 核对账号入口许可；部署等纯内网路由用 lan。
 ROUTES = [
-    _R("GET", r"/login|/favicon\.ico|/healthz", OPEN),                 # /healthz：TX 的看门狗探活，只回四项（health，#165）
+    _R("GET", r"/login", OPEN, handler="_get_login"),
+    _R("GET", r"/favicon\.ico", OPEN, handler="_get_favicon"),
+    _R("GET", r"/healthz", OPEN, handler="_get_healthz"),               # /healthz：TX 的看门狗探活，只回四项（health，#165）
     _R("POST", r"/api/(login|setup|logout)", OPEN),
-    _R("GET", r"/api/me", "read"),
+    _R("GET", r"/api/me", "read", handler="_get_api_me"),
     _R("POST", r"/api/users/public-ops", "admin", admin=True, lan=True),
-    _R("GET", r"/api/reports", "reports", admin=True),
+    _R("GET", r"/api/reports", "reports", admin=True, handler="_get_api_reports"),
     _R("POST", r"/api/report", "project", own="report"),
     _R("POST", r"/api/report/triage", "reports", admin=True),            # 问题报告分诊回执：管理员的 reports 作用域（admin 令牌与页面会话兼容，#782）
     _R("POST", r"/api/report/fixed", "reports", admin=True),             # 总控等待按已关闭的公开单号把回执推进为已修复（#657）
@@ -3860,13 +3929,13 @@ ROUTES = [
     _R("POST", r"/api/notify/send", "project", own="body"),             # 实验会话主动推送（#370）：project 作用域、核项目归属、仅主服务可发
     _R("POST", r"/api/ephemeral/push", "project", own="body"),          # 推模式临时主机心跳上报（#213，ephemeral.py）
     _R("POST", r"/api/ephemeral/register", ("project", U.ACCOUNT), own="body"),  # 临时 Agent 统一 worker 实例注册与受限令牌颁发（#690 C4 / #739）
-    _R("GET", r"/api/ephemeral/colab", "read"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
-    _R("GET", r"/api/ephemeral/usage", "read"),                         # 临时主机近期用量汇总（#395，严格按项目权限过滤）
+    _R("GET", r"/api/ephemeral/colab", "read", handler="_get_ephemeral_colab"),                         # 个人 Colab 额度摘要读取（#281，仅本人）
+    _R("GET", r"/api/ephemeral/usage", "read", handler="_get_ephemeral_usage"),                         # 临时主机近期用量汇总（#395，严格按项目权限过滤）
     _R("POST", r"/api/ephemeral/colab", ("project", U.ACCOUNT), own="self"),   # 个人 Colab 额度开关/到期日/CLI 上报（#281）
     _R("POST", r"/api/ephemeral/cleanup", ("project", U.ACCOUNT), own="ephemeral_cleanup"),  # 清理已结束临时主机记录（#366）
     _R("POST", EPHEMERAL_STOP_PATH.pattern, ("project", U.ACCOUNT), own="ephemeral_stop"),  # 临时主机单向远程停机（#288）
-    _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True),   # 部署与按需只读自诊（#164、#536）：只在内网入口
-    _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
+    _R("GET", r"/api/admin/deploy", "deploy", admin=True, lan=True, handler="_get_admin_deploy"),   # 部署与按需只读自诊（#164、#536）：只在内网入口
+    _R("GET", r"/api/admin/backup", "backup", admin=True, lan=True, handler="_get_admin_backup"),   # 冷备（#163）：笔记本每天经内网入口来取一份（backup pull），不含秘密；公网入口不给（#17）
     _R("POST", r"/api/admin/deploy", "deploy", admin=True, lan=True),  # 收 git bundle 快进、重启：等于在这台上跑新代码，只在内网入口
     _R("POST", r"/api/deploy/tell", "deploy", admin=True, lan=True),   # 部署验收通过后经 records.tell 通知活跃实验会话（#275）
     _R("POST", r"/api/worker/start", ("deploy", "project", U.ACCOUNT), own="worker_ctrl"),  # 拉起 worker（#483）：管理员限内网+deploy，普通用户限本人名下外部主机（不限入口）
@@ -3874,10 +3943,12 @@ ROUTES = [
     _R("POST", r"/api/worker/(stop|limit)", ("admin", "project", U.ACCOUNT), own="worker_ctrl"),
     _R("POST", r"/api/worker/(add|rm|status|fit|clean|reset-hist)", "project", own="worker"),
     _R("POST", r"/api/agent/(sync|ack)", AGENT),                       # 出站 HTTPS Agent 周期同步与指令回执（#402，绑定单台 host_id）
-    _R("GET", r"/api/agent/(poll|bundle)", AGENT),                     # 出站 HTTPS Agent 长轮询与 worker 代码包拉取（#402）
-    _R("GET", r"/api/queue/(ls|log)", "read", own="queue"),            # 受控队列查询与受限任务日志读取（#304、#402）：普通用户仅看本人项目与可用主机/池
+    _R("GET", r"/api/agent/poll", AGENT, handler="_get_agent_poll"),   # 出站 HTTPS Agent 长轮询（#402）
+    _R("GET", r"/api/agent/bundle", AGENT, handler="_get_agent_bundle"),  # 出站 HTTPS Agent worker 代码包拉取（#402）
+    _R("GET", r"/api/queue/ls", "read", own="queue", handler="_get_queue_ls"),            # 受控队列查询（#304、#402）：普通用户仅看本人项目与可用主机/池
+    _R("GET", r"/api/queue/log", "read", own="queue", handler="_get_queue_log"),          # 受限任务日志读取（#304、#402）
     _R("POST", r"/api/queue/(add|rm|move|par|new|kill|retry)", "project", own="queue"),   # 受控队列增删挪行、调并行度、新建登记、终止与重跑失败任务（#304、#336、#340、#409）：严格权限隔离、路径围栏与 flock 原子写
-    _R("GET", r"/api/hosts/external/candidates", "read"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
+    _R("GET", r"/api/hosts/external/candidates", "read", handler="_get_external_candidates"),              # 外部主机共享/授权候选账号只读脱敏列表（#481，普通用户与管理员共用）
     _R("POST", r"/api/hosts/external", "project", own="ext_host"),     # 外部主机双入口（#114）：管理员走 can_ops，普通用户限本人私有（上限 3 台）
     _R("PUT", EXT_HOST_PATH.pattern, "project", own="ext_host"),
     _R("PATCH", EXT_HOST_PATH.pattern, "project", own="ext_host"),
@@ -3889,33 +3960,37 @@ ROUTES = [
     _R("POST", r"/api/wait", "project", own="wait"),                   # labmon wait 的长轮询（waits.wait）
     _R("POST", r"/api/project/init", "project", own="init"),
     _R("POST", r"/api/project/[^/]+/check", "project", own="new"),
-    _R("GET", r"/api/hosts", "read"),                                  # 普通用户只列他能用的（Handler.do_GET）
+    _R("GET", r"/api/hosts", "read", handler="_get_api_hosts"),                                  # 普通用户只列这人能用的（Handler._get_api_hosts）
     _R("POST", r"/api/fleet/manage", "project", own="fleet_manage"),   # 组员服务器一键切换接入调度 / 仅监控（#224）
-    _R("GET", r"/api/disk", "read"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
-    _R("GET", r"/api/disk/detail\.json", "read"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
-    _R("GET", r"/api/overview/occ\.json", "read"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
-    _R("GET", HOST_SERIES_PATH.pattern, "read"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
-    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
-    _R("GET", PROJECT_READ_PATH.pattern, "read", own="path"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
+    _R("GET", r"/api/disk", "read", handler="_get_api_disk"),                                   # 本人共享盘用量汇总与总盘余量（#211，api.my_disk）
+    _R("GET", r"/api/disk/detail\.json", "read", handler="_get_disk_detail"),                      # 共享盘目录明细与 30 天趋势按需只读接口（#528，复走 users.view_disk）
+    _R("GET", r"/api/overview/occ\.json", "read", handler="_get_overview_occ"),                     # 总览时间线 1..7 天占用按需只读接口（#528，复走 users.view_occ）
+    _R("GET", HOST_SERIES_PATH.pattern, "read", handler="_get_host_series"),                       # 单机 24h 资源曲线按需只读接口（#528，复走 users.view_host_series）
+    _R("GET", PROJECT_CONFIG_PATH.pattern, "read", own="new", handler="_get_project_config"),         # 取项目配置（#161、#819）：未登记新项目放行到 handler 回 404，他人已登记仍 403
+    _R("GET", PROJECT_READ_PATH.pattern, "read", own="path", handler="_get_project_read"),         # labmon status|disk|records（#52）：只读，普通用户只看自己的项目
     _R("PUT", PROJECT_CONFIG_PATH.pattern, "project", own="new"),     # 推项目配置（#161）：第一次推的人是主人（#167）
     _R("POST", r"/api/(password|tokens/add|revoke|push|push/test|account/avatar)", U.ACCOUNT, own="self"),   # 自己的口令、令牌、推送、头像（#167、#458）：只认浏览器会话
     _R("DELETE", r"/api/account/avatar", U.ACCOUNT, own="self"),       # 清除本人自定义头像（#458）：只认浏览器会话
-    _R("GET", AVATAR_PATH.pattern, "read"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
-    _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
-    _R("GET", r"/api/users", "admin", admin=True, lan=True),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
+    _R("GET", AVATAR_PATH.pattern, "read", handler="_get_avatar"),                            # 读取自定义头像（#458、#487）：必须已登录，所有已登录用户共享，未设或不存在统一 404
+    _R("GET", r"/api/client/(install\.sh|ca\.crt|wheel|ephemeral\.py|agent\.py)", "read", handler="_get_client"),   # 由看板发客户端（#167、#477，dist.py）、临时主机上报脚本（#213）与出站 Agent 客户端（#402）
+    _R("GET", r"/api/users", "admin", admin=True, lan=True, handler="_get_api_users"),          # 账号管理只在内网入口（#17）；自己的口令、令牌照常
     _R("POST", r"/api/users/(add|role|reset|revoke|remove|hosts|ssh-setup)", "admin", admin=True, lan=True),
-    _R("GET", r"/api/pools/options", "admin", admin=True, lan=True),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
+    _R("GET", r"/api/pools/options", "admin", admin=True, lan=True, handler="_get_pools_options"),  # 共有算力池管理只在内网入口（#240），不随公网平台许可开放
     _R("POST", r"/api/pools/(save|remove)", "admin", admin=True, lan=True),
     _R("POST", r"/api/fleet/(promote|demote)", "admin", admin=True, lan=True),  # 组内服务器一键登记/撤回常驻主机（#434），仅内网管理员
     _R("POST", r"/api/fleet/adopt", "admin", admin=True, lan=True),            # 一键纳管自有未登记运行中 SCM 作业（#890），仅内网管理员
-    _R("GET", r"/assets/[A-Za-z0-9._-]+", "read"),                     # 带内容哈希的静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露
-    _R("GET", r"/intro\.html", "read"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
-    _R("GET", r"/|/index\.html|/overview\.json|/records\.json", "read"),   # 普通用户只看到自己的（users.view、users.visible）
-    _R("GET", r"/p/.*", "read", own="path"),                           # 项目页：普通用户只看自己的项目（#167）
-    _R("GET", r"/fleet/(op|plan|pools)\.json", "read", admin=True),   # 平台操作进度、向导预览与资源池余量只给管理员
-    _R("GET", r"/fleet/person/.*\.json", "read", admin=True),         # 人员详情只给管理员
-    _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
-    _R("GET", r"/fleet/.*", "read", admin=True),                       # 兜底：其余组内路由只给管理员
+    _R("GET", r"/assets/.*", "read", handler="_get_asset"),                     # 静态 JS/CSS 白名单资源（#460）：须登录，不匿名暴露；非法或未知路径由 _get_asset 回 404
+    _R("GET", r"/intro\.html", "read", handler="_get_intro_html"),                                 # 按需图文版架构与算法介绍（#757，复用 docs/intro.html，须登录）
+    _R("GET", r"/|/index\.html", "read", handler="_get_overview_page"),        # 工作台首页：普通用户只看到自己的（users.view）
+    _R("GET", r"/overview\.json", "read", handler="_get_overview_json"),       # 工作台快照：普通用户只看到自己的（users.view）
+    _R("GET", r"/records\.json", "read", handler="_get_records_json"),         # 记录流：普通用户只看到自己的（users.visible）
+    _R("GET", r"/p/.*", "read", own="path", handler="_get_project_page"),                           # 项目页：普通用户只看自己的项目（#167）
+    _R("GET", r"/fleet/op\.json", "read", admin=True, handler="_get_fleet_op"),   # 平台操作进度只给管理员
+    _R("GET", r"/fleet/pools\.json", "read", admin=True, handler="_get_fleet_pools"),   # 平台资源池余量只给管理员
+    _R("GET", r"/fleet/plan\.json", "read", admin=True, handler="_get_fleet_plan"),   # 开机/换人/换节点向导预览只给管理员
+    _R("GET", r"/fleet/person/.*\.json", "read", admin=True, handler="_get_fleet_person"),         # 人员详情只给管理员
+    _R("GET", r"/fleet/[^/]+\.json", "read", own="fleet_srv", handler="_get_fleet_detail"),        # 服务器曲线：管理员全看，普通用户只看本人持有（#211）
+    _R("GET", r"/fleet/.*", "read", admin=True, handler="_get_fleet_fallback"),                       # 兜底：其余组内路由只给管理员
     _R("POST", r"/fleet/pools/refresh", "read", admin=True),          # 只读刷新平台资源池余量（#328）：内网管理员含 read 令牌可调，公网另核 can_ops
     _R("POST", r"/(fleet/op|fleet/probe|renew)/.*", "admin", admin=True, ops=True),
     _R("POST", r"/sched/weight", "project", admin=True),   # 调度权重（#157 E 节的表）只给管理员；focus/unfocus/pause/resume 归 own="body"（#535）
