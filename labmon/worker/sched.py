@@ -3018,7 +3018,8 @@ class SchedMixin:
         q = r.get("q") or {}
         x = {"name": r["name"], "project": r.get("project"), "est_min": r.get("est_min"), "tag": r.get("tag"),
              "ngpu": r.get("ngpu", 1), "root": r.get("root") or q.get("root"), "queue": r.get("queue") or q.get("jobs")}
-        run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], _C.base_name(x["name"])), []) if n != x["name"]]
+        bn = _C.base_name(x["name"])
+        run = [(m, rm) for n, m, rm in self.run_tot(with_model=True).get((x["project"], bn), []) if n != x["name"]]
         ck = (x["project"], x["name"], x["est_min"], x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))
 
         ix = hist_index(self.hist)
@@ -3035,6 +3036,10 @@ class SchedMixin:
                 deps.update(c[1])
             return c[3]
         f._has_model = True
+        pre = (_C.GROUP_RE.match(x["name"] or "") or [None])[0]
+        cls_k = bn if ((x["project"], bn) in ix.ok_cls or run) else None
+        est_k = None if x["est_min"] is None else round(float(x["est_min"]), 4)
+        f._fluid_ck = ("dk", ix.uid, ix.v, x["project"], cls_k, pre, est_k, x["tag"], x["ngpu"], x["root"], x["queue"], tuple(run))
         return f
 
     def load_eta(self):

@@ -494,7 +494,8 @@ def event_clock(now, tick, ev=(), end=None):
     """离散事件时钟推进的唯一纯核心（Python 3.8）：按最小堆只停在事件时刻（同一时刻只停一次）。
     - now：起始时刻；ev：初始已知未来事件时刻（忽略 None 与 <= now）；end：截止时刻（None 不限）；
     - tick(t, push)：在时刻 t 执行一轮调度，可通过 push(e) 登记后续事件时刻（仅接受 > t）；
-      返回 False 表示全部待排工作已完成、提前结束，返回 True 表示继续推进到下一事件。
+      返回 False 表示全部待排工作已完成、提前结束；返回 True 表示推进到下一事件；
+      返回数值 t_jump（> t，且非 bool）表示远景批聚合/流体步进已直接推进至 t_jump，时钟将清理 <= t_jump 的旧事件并在 t_jump 处切回精确离散事件推演（#920）。
     返回值：True 表示因下一事件超过 end 而截断（horizon 截断），False 表示已排完或无后续事件。"""
     heap = [e for e in set(ev) if e is not None and e > now]
     heapq.heapify(heap)
@@ -505,8 +506,17 @@ def event_clock(now, tick, ev=(), end=None):
             heapq.heappush(heap, e)
 
     while True:
-        if not tick(t, push):
+        res = tick(t, push)
+        if res is False or not res:
             return False
+        if not isinstance(res, bool) and res > t:
+            t_jump = float(res)
+            while heap and heap[0] <= t_jump:
+                heapq.heappop(heap)
+            if end is not None and t_jump > end:
+                return True
+            t = t_jump
+            continue
         while heap and heap[0] <= t:
             heapq.heappop(heap)
         if not heap:
@@ -514,6 +524,446 @@ def event_clock(now, tick, ev=(), end=None):
         if end is not None and heap[0] > end:
             return True
         t = heapq.heappop(heap)
+
+
+def _fluid_round_ints(raw_map, cap_total):
+    """按最大余数法将浮点份额 {k: val} 规整为非负整数映射，总和不超过 cap_total（#920）。"""
+    if cap_total <= 0 or not raw_map:
+        return {}
+    tot_f = sum(v for v in raw_map.values() if v > 0.0)
+    if tot_f <= 0.0:
+        return {}
+    scale = min(1.0, float(cap_total) / tot_f)
+    out, frac = {}, []
+    for k, v in raw_map.items():
+        if v <= 0.0:
+            continue
+        sv = v * scale
+        iv = int(math.floor(sv))
+        out[k] = iv
+        frac.append((sv - iv, str(k), k))
+    target = min(int(cap_total), int(round(tot_f * scale)))
+    rem = target - sum(out.values())
+    if rem > 0:
+        frac.sort(key=lambda x: (-x[0], x[1]))
+        for _, _sk, k in frac[:rem]:
+            out[k] = out.get(k, 0) + 1
+    return {k: v for k, v in out.items() if v > 0}
+
+
+def _fluid_buckets(meta, eq_band):
+    """按 admit_key 口径将流体车道按 (owner_prio, 人员) 与同人项目分桶（#920）。"""
+    by_ow = {}
+    for m in meta:
+        by_ow.setdefault((m["op"], m["ow"]), []).append(m)
+    proj_bkt = {}
+    for key, ms in by_ow.items():
+        qps = sorted(set((m["fc"], m["qp"], m["p"]) for m in ms))
+        for fc_v in (0, 1):
+            ps = [x for x in qps if x[0] == fc_v]
+            if not ps:
+                continue
+            b_idx, b_base = 0, ps[0][1]
+            for _, qv, pv in ps:
+                if qv > b_base + eq_band:
+                    b_idx += 1
+                    b_base = qv
+                proj_bkt[(key[0], key[1], fc_v, pv)] = b_idx
+    ow_order = sorted({(m["op"], m["ow"]): m["qo"] for m in meta}.items(),
+                      key=lambda kv: (kv[0][0], kv[1], str(kv[0][1])))
+    ow_buckets = []
+    for (op_v, ow_v), qv in ow_order:
+        if not ow_buckets or ow_buckets[-1][0] != op_v or qv > ow_buckets[-1][1] + eq_band:
+            ow_buckets.append([op_v, qv, [(op_v, ow_v)]])
+        else:
+            ow_buckets[-1][2].append((op_v, ow_v))
+    return by_ow, proj_bkt, ow_buckets
+
+
+def _fluid_waterfill(meta, by_ow, proj_bkt, ow_buckets, rem_h, host_deg, steps):
+    """按资源域（gpu / cpu 互不干扰）与人员桶顺序执行加权注水，返回 {lid: {vh: share}}（#920）。"""
+    alloc = {m["id"]: {} for m in meta}
+    used_slots = {m["id"]: 0.0 for m in meta}
+    dq_base = 1.0 / float(max(8, int(steps)))
+    doms = sorted({m["dom"] for m in meta}, key=lambda d: (0 if d == "gpu" else 1, d))
+    for dom in doms:
+        d_hosts = {h for m in meta if m["dom"] == dom for h in m["L"]["hosts"]}
+        if not d_hosts:
+            continue
+        ow_metric, proj_metric = {}, {}
+        max_iters = max(32, int(steps) * len(d_hosts) * 2)
+        for _, _, bk_ows in ow_buckets:
+            if not any(rem_h.get(h, 0.0) > 1e-6 for h in d_hosts):
+                break
+            by_k = {k: [m for m in by_ow[k] if m["dom"] == dom] for k in bk_ows}
+            for _ in range(max_iters):
+                cand_ows = []
+                for k in bk_ows:
+                    ms = [m for m in by_k[k] if used_slots[m["id"]] < m["par"] - 1e-6
+                          and any(rem_h[h] > 1e-6 for h in m["L"]["hosts"])]
+                    if ms:
+                        cand_ows.append((ow_metric.get(k, 0.0) / ms[0]["pw"], str(k[1]), k, ms))
+                if not cand_ows:
+                    break
+                _, _, best_k, ms = min(cand_ows, key=lambda x: (x[0], x[1]))
+                best_m = min(ms, key=lambda m: (
+                    m["fc"],
+                    proj_bkt.get((m["op"], m["ow"], m["fc"], m["p"]), 0),
+                    proj_metric.get((best_k, m["p"]), 0.0) / m["w"],
+                    used_slots[m["id"]],
+                    m["i"],
+                ))
+                lid, hmap = best_m["id"], best_m["L"]["hosts"]
+                hs_ok = [h for h in hmap if rem_h[h] > 1e-6]
+                if not hs_ok:
+                    break
+                best_h = max(hs_ok, key=lambda h: (round(rem_h[h], 6), -host_deg.get(h, 0), -hmap[h][1], str(h)))
+                sl_n, _dur, c_job = hmap[best_h]
+                dq = min(rem_h[best_h], dq_base, (best_m["par"] - used_slots[lid]) / float(sl_n))
+                if dq <= 1e-9:
+                    used_slots[lid] = float(best_m["par"])
+                    continue
+                alloc[lid][best_h] = alloc[lid].get(best_h, 0.0) + dq
+                rem_h[best_h] -= dq
+                d_slots = dq * float(sl_n)
+                used_slots[lid] += d_slots
+                dm = d_slots * (c_job if c_job > 0.0 else 1.0)
+                ow_metric[best_k] = ow_metric.get(best_k, 0.0) + dm
+                proj_metric[(best_k, best_m["p"])] = proj_metric.get((best_k, best_m["p"]), 0.0) + dm
+    return alloc
+
+
+def _fluid_catchup_t(t, t_jump, pol, eq_band, ow_buckets, by_ow, ow_cr, proj_cr):
+    """计算人员层与同人项目层的公平份额追平拐点 t_catch（24h 指数衰减，#920）。"""
+    k_hl = math.log(2.0) / float(pol.get("hl") or 86400.0)
+    if len(ow_buckets) >= 2 and ow_buckets[0][0] == ow_buckets[1][0]:
+        lead_rates = [ow_cr.get(k, 0.0) / by_ow[k][0]["pw"] for k in ow_buckets[0][2] if ow_cr.get(k, 0.0) > 1e-9]
+        if lead_rates:
+            r_lead = sum(lead_rates) / len(lead_rates)
+            for k2 in ow_buckets[1][2]:
+                r2 = ow_cr.get(k2, 0.0) / by_ow[k2][0]["pw"]
+                delta = by_ow[k2][0]["qo"] - ow_buckets[0][1]
+                if delta > 1e-9 and r_lead > r2 + 1e-9:
+                    tc = t + math.log(1.0 + 3600.0 * k_hl * delta / (r_lead - r2)) / k_hl
+                    if t < tc < t_jump:
+                        t_jump = tc
+    for k_ow, ms in by_ow.items():
+        for fc_v in (0, 1):
+            p_map = {}
+            for m in ms:
+                if m["fc"] == fc_v:
+                    p_map[m["p"]] = (m["qp"], m["w"], proj_cr.get((k_ow, m["p"]), 0.0))
+            if len(p_map) < 2:
+                continue
+            ps = sorted(p_map.items(), key=lambda kv: (kv[1][0], str(kv[0])))
+            q0 = ps[0][1][0]
+            l_rs = [v[2] / v[1] for _, v in ps if v[0] <= q0 + eq_band and v[2] > 1e-9]
+            if not l_rs:
+                continue
+            r_pl = sum(l_rs) / len(l_rs)
+            for _, (qv, wv, crv) in ps:
+                if qv > q0 + eq_band and r_pl > (crv / wv) + 1e-9:
+                    tc = t + math.log(1.0 + 3600.0 * k_hl * (qv - q0) / (r_pl - crv / wv)) / k_hl
+                    if t < tc < t_jump:
+                        t_jump = tc
+                    break
+    return t_jump
+
+
+def fluid_plan(lanes, host_t0, t, t_mile, pol, use, cuse=None, *, starve_s=14400.0, min_jobs=16, steps=32):
+    """远景批聚合/流体混合推演速率与步长规划的唯一纯核心（Python 3.8，simulate 与 backlog_sched 共用，#920）。
+
+    按 admit_key 同口径（机主优先 › 人员竞争期 cuse/pw 领先组 › 同人 focus 与项目 use/w）按资源域独立加权注水，
+    在外部里程碑 t_mile、最短车道排空、公平份额追平拐点 t_catch 与 4h 防饿死唤醒点（starve_at / starve_free）中取最小步长 t_jump，
+    输出各车道在各虚拟资源域上的目标推进任务数与跨机 par 并发许可（sum(permit) <= par）。不满足最小推进收益或已触及防饿死门槛时返回 None。"""
+    if not lanes or t_mile is None or t_mile <= t + 60.0:
+        return None
+    own_map, pw_map, w_map = (pol.get("own") or {}), (pol.get("pw") or {}), (pol.get("w") or {})
+    u_per = person_use(pol, cuse if cuse is not None else use)
+    chs = [c * d / 3600.0 for L in lanes for _sl, d, c in L["hosts"].values() if c > 0.0 and d > 0.0]
+    eq_band = max(0.25, 2.0 * (sum(chs) / len(chs))) if chs else 0.25
+
+    meta, rem_h, host_deg = [], {}, {}
+    for idx, L in enumerate(lanes):
+        p = L.get("project")
+        ow = own_map.get(p) if p else None
+        pw = float(pw_map.get(ow, 1.0)) if ow is not None else 1.0
+        w = float(w_map.get(p, 1.0)) if p else 1.0
+        dom = L.get("domain") or ("gpu" if any(c > 0.0 for _sl, _d, c in L["hosts"].values()) else "cpu")
+        for h in L["hosts"]:
+            rem_h[h] = 1.0
+            host_deg[h] = host_deg.get(h, 0) + 1
+        meta.append({"i": idx, "L": L, "id": L["id"], "p": p, "ow": ow, "pw": pw if pw > 0.0 else 1.0,
+                     "w": w if w > 0.0 else 1.0, "qo": float(u_per.get(ow, 0.0)) / (pw if pw > 0.0 else 1.0),
+                     "qp": (float(use.get(p, 0.0)) / (w if w > 0.0 else 1.0)) if p else 0.0, "dom": dom,
+                     "op": 0 if L.get("owner_prio") else 1, "fc": 0 if L.get("focus") else 1,
+                     "par": max(1, int(L.get("par") or 1)), "avail": int(L.get("avail") or 0)})
+    if not rem_h:
+        return None
+
+    by_ow, proj_bkt, ow_buckets = _fluid_buckets(meta, eq_band)
+    alloc = _fluid_waterfill(meta, by_ow, proj_bkt, ow_buckets, rem_h, host_deg, steps)
+
+    rates, card_rates, ow_cr, proj_cr, ow_gpu_r = {}, {}, {}, {}, {}
+    t_jump = float(t_mile)
+    for m in meta:
+        lid, hmap, al_h = m["id"], m["L"]["hosts"], alloc[m["id"]]
+        r_tot, c_tot, wt_t0 = 0.0, 0.0, 0.0
+        for h, a in al_h.items():
+            if a <= 1e-9:
+                continue
+            sl_n, dur_s, c_job = hmap[h]
+            rh = a * float(sl_n) / float(dur_s)
+            r_tot += rh
+            c_tot += a * float(sl_n) * float(c_job)
+            wt_t0 += rh * float(host_t0.get(h, t))
+        rates[lid], card_rates[lid] = r_tot, c_tot
+        k_ow = (m["op"], m["ow"])
+        ow_cr[k_ow] = ow_cr.get(k_ow, 0.0) + c_tot
+        proj_cr[(k_ow, m["p"])] = proj_cr.get((k_ow, m["p"]), 0.0) + c_tot
+        st_ow = ("p", m["ow"]) if m["ow"] else (("j", m["p"]) if m["p"] else None)
+        if m["dom"] == "gpu" and st_ow is not None:
+            ow_gpu_r[st_ow] = ow_gpu_r.get(st_ow, 0.0) + r_tot
+        if r_tot > 1e-9:
+            t_drain = (wt_t0 / r_tot) + float(m["avail"]) / r_tot
+            if t_drain < t_jump:
+                t_jump = t_drain
+
+    # 防饿死唤醒拐点（与 sched.is_starving 同口径：跨 tick 仅认活跃 GPU 主体，无 pol["own"] 时按项目独立）
+    if starve_s and float(starve_s) > 0.0:
+        for m in meta:
+            st_ow = ("p", m["ow"]) if m["ow"] else (("j", m["p"]) if m["p"] else None)
+            if rates[m["id"]] > 1e-9 or (st_ow is not None and ow_gpu_r.get(st_ow, 0.0) > 1e-9):
+                continue
+            sa = m["L"].get("starve_at")
+            if sa is None and m["L"].get("starve_free"):
+                sa = t
+            if sa is not None:
+                t_st = max(float(sa), float(m["L"].get("since", t)) + float(starve_s))
+                if t_st <= t + 1e-6:
+                    return None
+                if t_st < t_jump:
+                    t_jump = t_st
+
+    t_jump = _fluid_catchup_t(t, t_jump, pol, eq_band, ow_buckets, by_ow, ow_cr, proj_cr)
+    if t_jump <= t + 60.0:
+        return None
+
+    counts, permits, tot_jobs = {}, {}, 0
+    for m in meta:
+        lid, hmap, al_h = m["id"], m["L"]["hosts"], alloc[m["id"]]
+        if not al_h:
+            continue
+        raw_h, slot_w = {}, {}
+        for h, a in al_h.items():
+            if a <= 1e-9:
+                continue
+            sl_n, dur_s, _ = hmap[h]
+            dt_h = max(0.0, t_jump - float(host_t0.get(h, t)))
+            rn = a * (float(sl_n) / float(dur_s)) * dt_h
+            if rn > 0.0:
+                raw_h[h], slot_w[h] = rn, a * float(sl_n)
+        if not raw_h:
+            continue
+        par_l = m["par"]
+        if sum(hmap[h][0] for h in raw_h) > par_l:
+            pm = _fluid_round_ints(slot_w, par_l) or {max(raw_h, key=lambda h: (raw_h[h], str(h))): 1}
+            tot_raw = sum(raw_h.values())
+            cap_h = {h: float(pm[h]) * max(0.0, t_jump - float(host_t0.get(h, t))) / float(hmap[h][1]) for h in pm}
+            cap_h = {h: v for h, v in cap_h.items() if v > 0.0}
+            if cap_h:
+                cap_tot = sum(cap_h.values())
+                want = min(tot_raw, cap_tot)
+                raw_h = {h: v * (want / cap_tot) for h, v in cap_h.items()}
+            else:
+                raw_h = {}
+            permits[lid] = pm
+        else:
+            permits[lid] = {h: int(hmap[h][0]) for h in raw_h}
+        cnt_h = _fluid_round_ints(raw_h, m["avail"])
+        if cnt_h:
+            counts[lid] = cnt_h
+            tot_jobs += sum(cnt_h.values())
+
+    if tot_jobs < int(min_jobs):
+        return None
+    return {"t_jump": t_jump, "alloc": alloc, "counts": counts, "permits": permits, "rates": rates, "card_rates": card_rates}
+
+
+def fluid_assign_init_pq(permits_l, fl_par, ret_pairs):
+    """把车道在 t 时刻尚未结束的退休任务 [(vh, rt1), ...] 分配到许可虚拟域 init_pq（唯一实现，#920）。
+
+    数学不变量：设 sum(permits_l) <= fl_par，则任意时刻全集群活跃并发（旧在跑 + 新发射）严格 <= fl_par。"""
+    out = {}
+    if not permits_l or not ret_pairs or fl_par <= 0:
+        return out
+    p_sum = sum(v for v in permits_l.values() if v > 0)
+    if p_sum <= 0:
+        return out
+    free_now = max(0, int(fl_par) - len(ret_pairs))
+    need = max(0, p_sum - free_now)
+    if need <= 0:
+        return out
+    ordered = sorted(ret_pairs, key=lambda x: (float(x[1]), "" if x[0] is None else str(x[0])))
+    start_idx = max(0, len(ordered) - int(fl_par))
+    wait_pairs = ordered[start_idx:start_idx + need]
+    rem_cap = {h: int(v) for h, v in permits_l.items() if v > 0}
+    leftover = []
+    for h_r, rt1 in wait_pairs:
+        if h_r in rem_cap and rem_cap[h_r] > 0:
+            out.setdefault(h_r, []).append(float(rt1))
+            rem_cap[h_r] -= 1
+        else:
+            leftover.append(float(rt1))
+    if leftover:
+        h_order = sorted(rem_cap, key=str)
+        for rt1 in leftover:
+            for h_p in h_order:
+                if rem_cap[h_p] > 0:
+                    out.setdefault(h_p, []).append(rt1)
+                    rem_cap[h_p] -= 1
+                    break
+    return out
+
+
+def _fluid_skip_add(skip_stats, lid, n_add, tot_ds, ta, tb):
+    ss = skip_stats.get(lid)
+    if ss is None:
+        skip_stats[lid] = [n_add, tot_ds, ta, tb]
+    else:
+        ss[0] += n_add
+        ss[1] += tot_ds
+        if ta < ss[2]:
+            ss[2] = ta
+        if tb > ss[3]:
+            ss[3] = tb
+
+
+def _fluid_emit_skip(lid, slots, dur_s, left, pm, pq0, c_dur, t_jump, cut_h, no_cross_t, skip_stats, bound_items, emitted):
+    """单一 skip_done 车道的 O(M) 解析聚合落盘（按就绪时刻排序槽位并遵守 init_pq，#920）。"""
+    use_slots = sorted(slots, key=lambda x: x[0])[:min(len(slots), pm)]
+    for idx_s, (r_t, _d, cs) in enumerate(use_slots):
+        if left <= 0:
+            break
+        st0 = float(r_t)
+        j_pq = idx_s - (pm - len(pq0))
+        if 0 <= j_pq < len(pq0) and pq0[j_pq] > st0:
+            st0 = pq0[j_pq]
+        if st0 >= t_jump - 1e-6:
+            continue
+        upper = t_jump
+        if no_cross_t is not None and no_cross_t < upper:
+            upper = no_cross_t
+        if cut_h is not None:
+            c_lim = cut_h - c_dur + dur_s
+            if c_lim < upper:
+                upper = c_lim
+        n_full = int(math.floor((upper - st0 + 1e-6) / dur_s)) if upper > st0 else 0
+        n_take = min(left, max(0, n_full))
+        if n_take > 0:
+            t_end = st0 + n_take * dur_s
+            _fluid_skip_add(skip_stats, lid, n_take, n_take * dur_s, st0, t_end)
+            left -= n_take
+            emitted[lid] = emitted.get(lid, 0) + n_take
+            st0 = t_end
+        if left > 0 and st0 < t_jump - 1e-6:
+            t1_b = st0 + dur_s
+            ok_cut = (cut_h is None) or (st0 + c_dur <= cut_h + 1e-6)
+            ok_nc = (no_cross_t is None) or (t1_b <= no_cross_t + 1e-6)
+            if ok_cut and ok_nc:
+                if t1_b <= t_jump + 1e-6:
+                    _fluid_skip_add(skip_stats, lid, 1, dur_s, st0, t1_b)
+                else:
+                    bound_items.append((lid, st0, t1_b, cs))
+                left -= 1
+                emitted[lid] = emitted.get(lid, 0) + 1
+
+
+def fluid_emit_host(t_jump, slots_by_spec, lane_meta, counts_h, permits_h, *, cut_h=None, cut_s_map=None, no_cross_t=None, skip_done_lanes=(), init_pq=None):
+    """单台主机（或主机内独立正交资源域）远景流体波次离散落盘的唯一纯实现（Python 3.8，simulate 与 backlog_sched 共用，#920）。
+
+    严格守住物理槽位零重叠、单车道并发（含 init_pq 继承旧在跑占位）<= permits_h[lid]、cut_h 截止与 no_cross_t 不越界；
+    多规格仅允许在调用方已验证严格正交零资源竞争（如 GPU 域与纯 CPU 域）时按各自独立时间线并行发射，绝不串行拖慢另一资源域。
+    返回 (done_items, bound_items, skip_stats, emitted_by_lane)。"""
+    skip_set = set(skip_done_lanes or ())
+    by_sp = {}
+    for lid, cnt in counts_h.items():
+        if cnt <= 0 or lid not in lane_meta:
+            continue
+        sp = lane_meta[lid][0]
+        if slots_by_spec.get(sp):
+            by_sp.setdefault(sp, []).append(lid)
+    if not by_sp:
+        return [], [], {}, {}
+
+    done_items, bound_items, skip_stats, emitted = [], [], {}, {}
+    lane_pq = {lid: sorted(float(x) for x in ((init_pq or {}).get(lid) or ())) for lids in by_sp.values() for lid in lids}
+    for pq in lane_pq.values():
+        heapq.heapify(pq)
+
+    for sp in sorted(by_sp, key=str):
+        lids = sorted(by_sp[sp])
+        slots = slots_by_spec[sp]
+        if len(lids) == 1 and lids[0] in skip_set:
+            lid = lids[0]
+            dur_s = float(lane_meta[lid][1])
+            pm = max(1, int(permits_h.get(lid, len(slots))))
+            c_dur = float((cut_s_map or {}).get(lid, dur_s * 1.2))
+            _fluid_emit_skip(lid, slots, dur_s, int(counts_h[lid]), pm, sorted(lane_pq.get(lid) or ()),
+                             c_dur, t_jump, cut_h, no_cross_t, skip_stats, bound_items, emitted)
+            continue
+
+        sq = [(float(r_t), si, float(sd), cs) for si, (r_t, sd, cs) in enumerate(slots)]
+        heapq.heapify(sq)
+        st = {lid: [int(counts_h[lid]), max(1, int(counts_h[lid])), 0, lane_pq[lid],
+                    max(1, int(permits_h.get(lid, len(slots))))] for lid in lids if int(counts_h[lid]) > 0}
+        while st and sq:
+            s_t, si, sd, cs = heapq.heappop(sq)
+            if s_t >= t_jump - 1e-6:
+                break
+            best_lid, best_t0, best_key = None, None, None
+            for lid, info in st.items():
+                pq = info[3]
+                while pq and pq[0] <= s_t + 1e-9:
+                    heapq.heappop(pq)
+                t0_c = s_t if len(pq) < info[4] else max(s_t, sorted(pq)[len(pq) - info[4]])
+                if t0_c >= t_jump - 1e-6:
+                    continue
+                ck = (0 if len(pq) < info[4] else 1, t0_c if len(pq) >= info[4] else 0.0, float(info[2]) / float(info[1]), lid)
+                if best_key is None or ck < best_key:
+                    best_key, best_lid, best_t0 = ck, lid, t0_c
+            if best_lid is None:
+                break
+            dur_s = sd if sd > 0.0 else float(lane_meta[best_lid][1])
+            t1 = best_t0 + dur_s
+            if cut_h is not None:
+                c_dur = float((cut_s_map or {}).get(best_lid, dur_s * 1.2))
+                if best_t0 + c_dur > cut_h + 1e-6:
+                    del st[best_lid]
+                    heapq.heappush(sq, (s_t, si, sd, cs))
+                    continue
+            if no_cross_t is not None and t1 > no_cross_t + 1e-6:
+                del st[best_lid]
+                heapq.heappush(sq, (s_t, si, sd, cs))
+                continue
+            if t1 <= t_jump + 1e-6:
+                if best_lid in skip_set:
+                    _fluid_skip_add(skip_stats, best_lid, 1, dur_s, best_t0, t1)
+                else:
+                    done_items.append((best_lid, best_t0, t1, cs))
+            else:
+                bound_items.append((best_lid, best_t0, t1, cs))
+            info = st[best_lid]
+            info[0] -= 1
+            info[2] += 1
+            emitted[best_lid] = emitted.get(best_lid, 0) + 1
+            while len(info[3]) >= info[4]:
+                heapq.heappop(info[3])
+            heapq.heappush(info[3], t1)
+            if info[0] <= 0:
+                del st[best_lid]
+            heapq.heappush(sq, (t1, si, sd, cs))
+    return done_items, bound_items, skip_stats, emitted
 
 
 def event_sched(now, lists, step, ev=(), end=None):
