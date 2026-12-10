@@ -1,6 +1,7 @@
 """worker 推演（sim_snapshot / simulate / forecast；算力池共享清单的积压 shared_room / backlog_sched）。"""
 import json
 import math
+import re
 import time as _time
 
 from . import common as _C
@@ -1285,7 +1286,8 @@ def _unpack_priv(h_id, priv, V, now):
                 p_nms.append(nm_o)
             if base["deps"] or base["deps_any"]:
                 p_deps.append(dict(base, name=nm_o or "_p%d_%d" % (pi, oi0 + 1)))
-            chunks.append([cnt, base, oi0, nm_o, rs_o])
+            z_span = cnt if (cnt > 1 and du_f is not None and du_f <= 0.0) else 1
+            chunks.append([1 if z_span > 1 else cnt, base, oi0, nm_o, rs_o, z_span])
             oi0 += cnt
         if not chunks:
             continue
@@ -1303,13 +1305,21 @@ def _unpack_priv(h_id, priv, V, now):
     return out
 
 
+_PRIV_SYN_RE = re.compile(r"(?<![A-Za-z0-9_])_p(\d+)_(\d+)(?![A-Za-z0-9_])")
+
+
 def _apply_priv_out(out, stuck, pne, po, i_to_u):
     """将统一堆回传的本机私有任务排期覆盖写回 out 与 stuck（#920）。"""
     lanes_pi = {qp["key"]: (pi, qp) for pi, qp in enumerate(pne) if not any(x.get("gang") for x in qp["jobs"])} if (po and pne) else {}
     if not lanes_pi:
         return out
+    real_nm = lambda s: _PRIV_SYN_RE.sub(lambda m: pne[int(m.group(1))]["jobs"][int(m.group(2)) - 1]["name"]
+                                         if int(m.group(1)) < len(pne) and 1 <= int(m.group(2)) <= len(pne[int(m.group(1))]["jobs"]) else m.group(0), s)
+    zspans = [(k[1], k[2], k[3], v) for k, v in po.items() if isinstance(k, tuple) and len(k) == 4 and k[0] == "z"]
+    get_pe = lambda pi, oi: po.get((pi, oi)) or next((v for p0, o0, sp, v in zspans if p0 == pi and o0 <= oi < o0 + sp), None)
     kept, seen = [], set()
     gu = lambda pe: [i_to_u[gi] for gi in pe["gpus"] if gi in i_to_u]
+    fix_af = lambda af: [[p, real_nm(n) if isinstance(n, str) else n] for p, n in af]
     for e in out:
         lk = e.get("lane") or e["key"]
         if lk not in lanes_pi:
@@ -1317,24 +1327,25 @@ def _apply_priv_out(out, stuck, pne, po, i_to_u):
             continue
         pi, qp = lanes_pi[lk]
         oi = next((k for k, r in enumerate(qp["jobs"]) if r["name"] == e["name"] and (pi, k) not in seen), None)
-        pe = None if oi is None else po.get((pi, oi))
+        pe = None if oi is None else get_pe(pi, oi)
         if pe is None:
             continue
         seen.add((pi, oi))
         ne = dict(e, t0=pe["t0"], t1=pe["t1"], gpus=gu(pe))
         if pe.get("after"):
-            ne["after"] = pe["after"]
+            ne["after"] = fix_af(pe["after"])
         elif pe["t0"] > e["t0"]:
             ne.pop("after", None)
         kept.append(ne)
     for lk, (pi, qp) in lanes_pi.items():
         for oi, r in enumerate(qp["jobs"]):
-            if (pi, oi) not in seen and (pi, oi) in po:
-                pe = po[(pi, oi)]
-                kept.append({"key": _Q.run_key(qp, r["name"]), "lane": lk, "name": r["name"], "project": qp["project"],
-                             "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), **({"after": pe["after"]} if pe.get("after") else {})})
+            if (pi, oi) not in seen:
+                pe = get_pe(pi, oi)
+                if pe is not None:
+                    kept.append({"key": _Q.run_key(qp, r["name"]), "lane": lk, "name": r["name"], "project": qp["project"],
+                                 "t0": pe["t0"], "t1": pe["t1"], "gpus": gu(pe), **({"after": fix_af(pe["after"])} if pe.get("after") else {})})
         if ("stuck", pi) in po:
-            stuck[lk] = po[("stuck", pi)]
+            stuck[lk] = real_nm(po[("stuck", pi)])
         else:
             stuck.pop(lk, None)
     return kept
@@ -2234,10 +2245,10 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         L, cpos, par_l = s["L"], s["cpos"], s["L"].get("par") or 1
         while len(s["left"]) < need and cpos < len(ch):
             blk = ch[cpos]
-            rem, base, oi, nm_o, rs_o = blk
+            rem, base, oi, nm_o, rs_o, zsp = blk
             idx = len(L["jobs"])
             nm = nm_o if nm_o else "_p%d_%d" % (L["_priv_pi"], oi + 1)
-            r = dict(base, name=nm, _orig_i=oi)
+            r = dict(base, name=nm, _orig_i=oi, **({"_zsp": zsp} if zsp > 1 else {}))
             L["jobs"].append(r)
             s["dk"].append(_DP.dep_keys(r, L["project"]))
             s["sk"].append(spec_key(r))
@@ -2556,7 +2567,8 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
                 gone = [[y["project"], y["name"]] for y in V.jobs + V.own if y.get("project") and not y.get("hold") and _rel_t1(y) == t] if t > best["since"] else []
                 pe = {"project": L["project"], "name": r["name"], "t0": t, "t1": t1, "gpus": [c["i"] for c in cs], "after": gone[:3]}
                 yj["_out"] = pe
-                priv_out[(L["_priv_pi"], r.get("_orig_i", i))] = pe
+                oi_p = r.get("_orig_i", i)
+                priv_out[("z", L["_priv_pi"], oi_p, r["_zsp"]) if r.get("_zsp", 1) > 1 else (L["_priv_pi"], oi_p)] = pe
             ends[(L["project"], r["name"])] = t1
             if t1 is None and s["never"] is None:
                 s["never"] = r
@@ -2626,7 +2638,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
     for s in st:
         is_p = bool(s["L"].get("_priv"))
         if is_p:
-            if not (priv_out is not None and priv_host and s["L"]["hosts"] == [priv_host] and _hl(s)):
+            if not (priv_out is not None and priv_host and s["L"]["hosts"] == [priv_host] and (_hl(s) or s["dead_blocked"] is not None)):
                 continue
             _refill_priv(s, 1)
         elif not s["left"]:
@@ -2638,7 +2650,7 @@ def backlog_sched(now, lists, views, ends=None, dead=(), horizon=None, on_dep=No
         g_why = ("%s 是成组 %s 的：共享清单的积压不排成组的行（交给算力池的清单不收 gang=，成组的放到固定主机上跑）" % (g["name"], g["gang"])) if g else None
         fallback = ("领这条共享清单的主机都没报能接多少（还是旧版 worker，或都被临时指令挡住）" if not s["hosts"]
                     else "推演到 %d 天后还没轮到%s" % (horizon / 86400, "（最后一次：%s）" % s["why"] if s["why"] else ""))
-        sw = _stuck_reason(k, never, b, g, on_dep, L["project"], s["dk"][bi] if b else (),
+        sw = _stuck_reason(k, never, b, g, None if is_p else on_dep, L["project"], s["dk"][bi] if b else (),
                            ext_unk=(not is_p and any(x[2] is None for x in s["run"]) and len(s["left"]) == len(L["jobs"])),
                            gang_why=g_why, fallback=fallback)
         if is_p:

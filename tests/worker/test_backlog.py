@@ -3025,3 +3025,35 @@ class EtaP2bUnifiedHeapAndComponentsTest(UnitBase):
         o_h, st_h = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
                                                 "jobs": [row("s1", 30.0, vram=20.0)]}], {"h0": dict(view((0, 48)), nrun=0, priv=pv_huge)})
         self.assertEqual((len(o_h), st_h), (1, {}))
+
+    def test_p2b_pre6_dead_dep_stuck_syn_name_restore_and_zero_dur_fold_guard(self):
+        # 独立预审 @rev-pre-6 3 项回归：1) par>1 死依赖本机私有车道不丢 stuck 且还原真实任务名（零 _p0_1 泄露、含 after 还原）；2) 零时长 10^8 折叠块 O(1) 不卡死且不偏移下游
+        now = T
+        pne = [{"key": "qd", "project": "pa", "par": 2, "since": now,
+                "jobs": [row("d_dead", 20.0, vram=10.0, deps=["pa/failed_up"]), row("p_good", 20.0, vram=10.0)]},
+               {"key": "q2", "project": "pa", "par": 1, "since": now, "jobs": [row("p_follow", 10.0, vram=40.0)]}]
+        pv = self.m.forecast._pack_priv(pne)
+        po = {}
+        on_dep = {}
+        self.m.backlog_sched(now, [{"key": "qs", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                    "jobs": [row("s1", 10.0, vram=10.0)]}],
+                             {"h0": dict(view((0, 48)), nrun=0, priv=pv)}, dead={("pa", "failed_up")}, on_dep=on_dep, priv_out=po, priv_host="h0")
+        self.assertIn(("stuck", 0), po)
+        self.assertFalse(any(k.startswith("_priv:") for k in on_dep))
+        stuck = {"qd": "old"}
+        out_in = [{"key": "qd|p_good", "lane": "qd", "name": "p_good", "project": "pa", "t0": now, "t1": now + 1200, "gpus": ["G0"]},
+                  {"key": "q2", "lane": "q2", "name": "p_follow", "project": "pa", "t0": now, "t1": now + 600, "gpus": ["G0"]}]
+        out_new = self.m.forecast._apply_priv_out(out_in, stuck, pne, po, {0: "G0"})
+        self.assertIn("d_dead", stuck["qd"])
+        self.assertNotIn("_p0_", stuck["qd"])
+        pf = next(e for e in out_new if e["name"] == "p_follow")
+        self.assertFalse(any("_p" in str(a[1]) for a in pf.get("after") or ()))
+        # 2) 零时长 10^8 折叠块后接真任务：毫秒级完成、零卡死且后续行 orig_i 精准对齐
+        t0 = time.monotonic()
+        pv_z = [{"p": "pa", "s": now, "j": [[10**8, 1, 10.0, 1.0, 1.0, None, None, 0.0, 0.0, ""],
+                                            [1, 1, 10.0, 1.0, 1.0, None, None, 30.0, 36.0, "", {"nm": "after_z"}]]}]
+        oz, stz = self.m.backlog_sched(now, [{"key": "q", "project": "pb", "par": 1, "since": now, "run": [], "hosts": ["h0"],
+                                              "jobs": [row("down", 10.0, vram=10.0, deps=["pa/after_z"])]}],
+                                       {"h0": dict(view((0, 48)), nrun=0, priv=pv_z)})
+        self.assertEqual((stz, round((oz[0]["t0"] - now) / 60, 1)), ({}, 30.0))
+        self.assertLess(time.monotonic() - t0, 1.0)
