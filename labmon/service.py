@@ -506,14 +506,11 @@ def _args() -> list[str]:
 
 
 def _read() -> dict:
-    """读出现有服务的参数：port、public_port（公网入口，None 为没开）、interval（None 为按各项目配置）；
-    legacy 是以前托管配置里的 -c（可删：#161 迁移用，部署后跑过一次 labmon service install 就没有了，连同 install 里迁移的几行一起删）。"""
-    st = {"legacy": [], "port": PORT, "public_port": None, "interval": None}
+    """读出现有服务的参数：port、public_port（公网入口，None 为没开）、interval（None 为按各项目配置）。"""
+    st = {"port": PORT, "public_port": None, "interval": None}
     args = _args()
     for i, a in enumerate(args):
-        if a == "-c":
-            st["legacy"].append(args[i + 1])
-        elif a == "--port":
+        if a == "--port":
             st["port"] = int(args[i + 1])
         elif a == "--interval":
             st["interval"] = int(args[i + 1])
@@ -653,16 +650,8 @@ def _write_and_restart(st: dict) -> None:
 
 def install(port: int | None, interval: int | None = None, public_port: int | None = None) -> int:
     """装上服务（或改端口、公网入口、采集间隔后重装）并重启。项目不在参数里：看板服务按登记加载（projects.py）。"""
-    from .projects import Refused, adopt, project_ids
+    from .projects import project_ids
     st = _read()
-    for c in st.pop("legacy"):                        # 可删（#161 迁移）：以前托管配置里 -c 的项目先登记进来，再去掉 -c，免得重装后一个项目都没有
-        try:
-            note = adopt(c)
-        except (ConfigError, OSError, Refused) as e:
-            print(f"[labmon] {c} 没登记进来，服务没动（修好后再跑一次）：{e}", file=sys.stderr)
-            return 3
-        if note:
-            print(f"[labmon] {note}")
     if port:
         st["port"] = port
     if public_port is not None:
@@ -743,8 +732,6 @@ def status() -> int:
     gone = archived()
     for pid in registered():
         print(f"  项目 {pid}：{cfg_file(pid)}" + ("（已归档：看板不采集，labmon project restore 加回）" if pid in gone else ""))
-    if st["legacy"]:                                  # 可删（#161 迁移）
-        print("  托管配置里还带着以前的 -c：跑一次 labmon service install 去掉（那几个项目看板服务启动时已登记进来）")
     if MANAGER == "systemd" and not _unit_has_arena_limit():
         print("  托管单元未设置 MALLOC_ARENA_MAX：跑一次 labmon service install 更新配置，防止长跑后 glibc 内存碎片膨胀")
     print(f"  本机打开 http://127.0.0.1:{st['port']}/（要登录；还没有账号先 labmon user person <人员名>，再 labmon user add <账号> --person <人员名> --admin）")

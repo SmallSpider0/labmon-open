@@ -1,5 +1,5 @@
 """项目登记与配置推拉的离线测试（#161）：projects.put_config / get_config / set_config、projsync、labmon wait 的同步、
-GET/PUT /api/project/<id>/config、从 launchd 的 -c 迁来（projects.adopt、service.install）。
+GET/PUT /api/project/<id>/config。
 projsync 经看板接口取、推（#162）：_Base 起一个临时看板服务（fixtures.board），令牌是管理员 boss 的 admin 令牌（能推 [[hosts]]）。
 
     python -m unittest discover -s tests -v
@@ -10,8 +10,6 @@ import contextlib
 import io
 import json
 import os
-import plistlib
-import subprocess
 import sys
 import tempfile
 import threading
@@ -30,9 +28,8 @@ from labmon import __main__ as M  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import projsync as PS  # noqa: E402
-from labmon import service as S  # noqa: E402
 from labmon.config import done_key  # noqa: E402
-from labmon.state import load_rows, save_json, state_dir  # noqa: E402
+from labmon.state import save_json, state_dir  # noqa: E402
 
 CFG = r"""id = "pz"
 title = "推拉测试"
@@ -492,75 +489,6 @@ class ApiTest(_Base):
         self.assertEqual(PJ.registered(), [])
         code, body, _ = self.call("PUT", boss, {"text": text})
         self.assertEqual((code, body["created"]), (200, True))
-
-
-class AdoptTest(_Base):
-    """可删（#161 迁移）：以前用 -c 加进看板服务的项目登记进来。"""
-
-    def old_out(self) -> Path:
-        old = self.d / "oldout"
-        (old / ".labmon").mkdir(parents=True)
-        (old / "index.html").write_text("页面")
-        now = time.time()
-        (old / ".labmon" / "history.jsonl").write_text(json.dumps({"t": now, "host": "__local__", "ok": True}) + "\n"
-                                                       + json.dumps({"t": now, "host": "here", "ok": True}) + "\n")
-        self.cfg.write_text(CFG.replace("[[groups]]", f'out_dir = "{old}"\n[[groups]]', 1))
-        return old
-
-    def test_adopt(self):
-        old = self.old_out()
-        msg = PJ.adopt(str(self.cfg))
-        self.assertIn(f"输出目录从 {old} 搬到 {PJ.out_dir('pz')}（2 项）", msg)
-        self.assertEqual(((PJ.out_dir("pz") / "index.html").read_text(), old.exists()), ("页面", False))
-        from labmon import store as DB
-        self.assertEqual([r["host"] for r in DB.read_history("pz")], ["here"])
-        self.assertEqual((PJ.files_dir("pz") / "notes" / "done.md").read_text(), "- [ ] A\n")
-        self.assertEqual((PJ.meta("pz")["by"], PS.status(self.cfg)["state"]), ("看板升级时从 launchd 的 -c 迁来", "same"))
-        told = load_rows(state_dir() / "tell.jsonl")
-        self.assertEqual((told[0]["project"], told[0]["what"]), ("pz", "upgrade"))
-        self.assertIn("看板升级（#161）", told[0]["msg"])
-        self.assertIsNone(PJ.adopt(str(self.cfg)))                         # 已登记的不动
-
-    def test_adopt_only_moves_labmon_output(self):
-        # out_dir 就是项目目录（或混着别的东西）：只搬 labmon 写的（页面、快照、.labmon/），源码、.git、monitor.toml 留在原处
-        self.cfg.write_text(CFG.replace("[[groups]]", 'out_dir = "."\n[[groups]]', 1))
-        (self.proj / "train.py").write_text("print(1)\n")
-        (self.proj / ".git").mkdir()
-        (self.proj / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
-        (self.proj / "index.html").write_text("页面")
-        (self.proj / "snapshot.json").write_text("{}")
-        (self.proj / ".labmon").mkdir()
-        (self.proj / ".labmon" / "state.json").write_text("{}")
-        self.assertIn("（3 项）", PJ.adopt(str(self.cfg)))
-        self.assertEqual(sorted(x.name for x in self.proj.iterdir()), [".git", ".labmon", "monitor.toml", "notes", "train.py"])
-        self.assertEqual(sorted(x.name for x in (self.proj / ".labmon").iterdir()), [".gitignore", "monitor.toml.sync.json"])
-        self.assertEqual(((PJ.out_dir("pz") / "index.html").read_text(), (PJ.out_dir("pz") / ".labmon" / "state.json").is_file()), ("页面", True))
-        self.assertEqual(PS.status(self.cfg)["state"], "same")
-
-    def test_service_install(self):
-        # labmon service install：plist 里旧的 -c 先登记进来，再重写 plist 去掉 -c（端口等照旧）；登记不进来的不动 plist、退出 3
-        self.old_out()
-        pl = self.d / "x.plist"
-        old = ["py", "-m", "labmon", "serve", "-c", str(self.cfg), "--port", "8799"]
-        pl.write_bytes(plistlib.dumps({"ProgramArguments": old}))
-        calls = []
-        fake = lambda *a, check=False: calls.append(a) or subprocess.CompletedProcess(a, 0, "", "")   # noqa: E731
-        with mock.patch.object(S, "MANAGER", "launchd"), mock.patch.object(S, "PLIST", pl), mock.patch.object(S, "LOG", self.d / "x.log"), \
-                mock.patch.object(S, "_launchctl", fake):
-            bad = self.d / "bad.toml"
-            bad.write_text("alerts = [")
-            pl.write_bytes(plistlib.dumps({"ProgramArguments": old + ["-c", str(bad)]}))
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(S.install(None), 3)
-            self.assertIn("没登记进来，服务没动", err.getvalue())
-            self.assertEqual((plistlib.loads(pl.read_bytes())["ProgramArguments"][-1], calls), (str(bad), []))
-            pl.write_bytes(plistlib.dumps({"ProgramArguments": old}))
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(S.install(None), 0)
-        args = plistlib.loads(pl.read_bytes())["ProgramArguments"]
-        self.assertEqual(("-c" in args, args[args.index("--port") + 1]), (False, "8799"))
-        self.assertEqual(PJ.registered(), ["pz"])
-        self.assertIn("1 个项目", out.getvalue())
 
 
 if __name__ == "__main__":

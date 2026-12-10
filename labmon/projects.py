@@ -34,7 +34,7 @@ from . import caps as CP
 from . import lan as L
 from . import store as DB
 from . import workerctl as W
-from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _expand, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
+from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_checked, active_hosts, done_files, done_key, fmt_dur, fmt_time,
                      host_owner, host_users, is_admin_private_host, is_entry, is_other_private_host, load, pool_host_id, pool_id_of, pools, resolve_pool, sched,
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
@@ -130,7 +130,6 @@ def _save(a: dict) -> None:
 # ---------- 登记（#161） ----------
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")   # 项目 id 是看板地址与登记目录名
 FILE_MAX = 1 << 20            # done_when 的文件每个最多这么大（字节）
-OUT_NAMES = ("index.html", "snapshot.json", ".labmon")   # 可删（#161 迁移）：labmon 在以前的 out_dir 里写的（页面、快照、状态与记忆），迁移只搬这几样
 GUARDED = ("hosts", "queues")   # 配置里连主机、在主机或本机上跑命令（[[hosts.checks]]、python_local）、读主机上文件（队列的路径）的部分：
                               # 经接口改它要平台操作的权限（users.can_ops），project 作用域的令牌不能借推配置执行命令
 _REG = threading.Lock()
@@ -788,47 +787,6 @@ def set_config(pid: str, changes: dict, check_owner=None) -> list[str]:
         if not cfg_file(pid).is_file():
             raise ConfigError(f"看板上没有项目 {pid}")
         return set_project(cfg_file(pid), changes)
-
-
-def adopt(config: str) -> str | None:
-    """可删（#161 迁移，只为当时 plist 里 -c 的项目跑一次）：部署后跑过一次 labmon service install（plist 去掉 -c）就删，连同 serve 的 legacy 参数与 service 里读旧 -c 的那几行。
-    把以前用 -c 加进看板服务的项目登记进来：配置与 done_when 的文件推进登记目录、原 out_dir 里 labmon 写的（OUT_NAMES：页面、快照、.labmon/ 的记忆；
-    out_dir 是项目目录或混着别的东西时，源码、.git 等原样不动）搬到登记的 out/、
-    历史里「本机」一栏的 __local__ 行去掉、项目目录写同步记录（projsync.mark）、告诉那个项目的实验会话。已登记的不动，返回 None；做了返回说明。"""
-    from .projsync import mark                         # projsync 在顶层 import 本模块
-    c = Path(config).expanduser().resolve()
-    text = c.read_text(encoding="utf-8")
-    cfg = load(c)
-    pid = cfg["id"]
-    _valid(pid)
-    if cfg_file(pid).is_file():
-        return None
-    local = {s: Path(_expand(s, c.parent)) for s in done_files(cfg)}
-    files = {s: (f.read_text(encoding="utf-8") if f.is_file() else None) for s, f in local.items()}
-    with _reg_locked():
-        _store(pid, text, files, check_config(pid, text, files), None, "看板升级时从 launchd 的 -c 迁来")
-    old = Path(_expand(str(tomllib.loads(text).get("out_dir") or f"~/labmon_out/{pid}"), c.parent))
-    moved = []
-    if old.is_dir() and old.resolve() != out_dir(pid).resolve():
-        for f in [old / n for n in OUT_NAMES if (old / n).exists()]:
-            dst = out_dir(pid) / f.name
-            if not dst.exists():
-                shutil.move(str(f), str(dst))
-                moved.append(f.name)
-        if not any(old.iterdir()):
-            old.rmdir()
-    h = out_dir(pid) / ".labmon" / "history.jsonl"
-    if h.is_file():
-        DB.migrate_history(pid, legacy_path=h, drop_host="__local__")
-    DB.delete_history(pid, host="__local__")
-    mark(c, pid, ver_of(text))
-    msg = (f"项目 {pid} 登记进看板（{cfg_file(pid).parent}）：配置以看板上那份为准，{c} 是工作副本；"
-           f"输出目录从 {old} 搬到 {out_dir(pid)}（{len(moved)} 项）")
-    tell(pid, "upgrade", "看板升级（#161）：monitor.toml 以看板上登记的那份为准，项目目录里这份是工作副本。重挂 labmon wait（它每轮同步：本地改了推上去、页面上改了拉回来；"
-         "两边都改了会提示先 labmon project pull）；没挂 wait 时改了配置用 labmon project push。接入新项目用 labmon project push，不再用 labmon service add；"
-         "out_dir 与 [local] 不再生效，不用改。项目目录多了 .labmon/（自带 .gitignore，不用提交）", src="看板升级")
-    log_events([{"kind": "project", "msg": msg}])
-    return msg
 
 
 def archive_block(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, t: float | None = None) -> str | None:

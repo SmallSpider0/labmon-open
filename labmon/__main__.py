@@ -1656,8 +1656,10 @@ def main(argv: list[str] | None = None) -> int:
                                                            **({"list": True} if a.list else {}),
                                                            **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},
                           admin=use_admin, ap=ap)
-    if a.cmd == "serve":                              # -c 只给迁移用（可删：#161 部署后 labmon service install 去掉了 plist 里的 -c 就删）
-        return serve(a.port or PORT, a.interval, a.public_port or None, legacy=a.config or [])
+    if a.cmd == "serve":
+        if a.config:
+            ap.error("serve 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
+        return serve(a.port or PORT, a.interval, a.public_port or None)
     if a.cmd == "service":
         if a.config:
             ap.error("service 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")

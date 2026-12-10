@@ -99,7 +99,7 @@ class SystemdTest(unittest.TestCase):
 
     def test_unit_round_trip(self):
         """端口不写死：--port 8443 与公网端口写进 ExecStart= 再读回；项目不在参数里（#161）。
-        以前的单元带着 -c：带空格、%、$ 的配置路径原样读回成 legacy（可删，#161 迁移）。"""
+        ExecStart= 里含空格、%、$ 的参数按 systemd 规则转义并原样读回。"""
         S._write_and_restart({"port": 8443, "public_port": 18443, "interval": 45})
         self.assertEqual(self.calls, [["daemon-reload"], ["enable", S.UNIT], ["restart", S.UNIT]])
         text = S.UNIT_FILE.read_text()
@@ -107,11 +107,12 @@ class SystemdTest(unittest.TestCase):
         self.assertIn(f"StandardOutput=append:{S.LOG}", text)
         self.assertNotIn(" -c ", text)
         self.assertTrue(S.installed())
-        self.assertEqual(S._read(), {"legacy": [], "port": 8443, "public_port": 18443, "interval": 45})
-        cfgs = ["/home/a b/研究/monitor.toml", "/x/100%/$HOME/m.toml"]
-        S.UNIT_FILE.write_text(S.unit_text(["py", "-m", "labmon", "serve", "--port", "8443", "-c", cfgs[0], "-c", cfgs[1]]))
+        self.assertEqual(S._read(), {"port": 8443, "public_port": 18443, "interval": 45})
+        py = "/x/100%/$HOME/a b/py"
+        S.UNIT_FILE.write_text(S.unit_text([py, "-m", "labmon", "serve", "--port", "8443"]))
         self.assertIn("100%%/$$HOME", S.UNIT_FILE.read_text())
-        self.assertEqual(S._read(), {"legacy": cfgs, "port": 8443, "public_port": None, "interval": None})
+        self.assertEqual(S._args()[0], py)
+        self.assertEqual(S._read(), {"port": 8443, "public_port": None, "interval": None})
 
     def test_quote_refused(self):
         with self.assertRaises(SystemExit):
@@ -192,6 +193,22 @@ class SystemdTest(unittest.TestCase):
         S._write_and_restart({"port": 8443})
         self.assertTrue(S._unit_has_arena_limit())
         self.assertNotIn("MALLOC_ARENA_MAX", _run_status())
+
+    def test_install_updates_port_and_serve_rejects_config_flag(self):
+        """#161 迁移已清理：service.install 直接按登记加载并更新端口；labmon serve -c 明确报错。"""
+        import io
+        from labmon import __main__ as M
+        S._write_and_restart({"port": 8765, "public_port": 18765, "interval": 30})
+        buf = io.StringIO()
+        with mock.patch("labmon.projects.project_ids", return_value=["p1"]), mock.patch("sys.stdout", buf):
+            self.assertEqual(S.install(8443, None, 0), 0)
+        self.assertEqual(S._read(), {"port": 8443, "public_port": None, "interval": 30})
+        self.assertIn("1 个项目", buf.getvalue())
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.assertRaises(SystemExit) as cm:
+            M.main(["serve", "-c", "monitor.toml"])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("serve 不再带 -c", err.getvalue())
 
 
 class RestartLaterLaunchdTest(unittest.TestCase):
