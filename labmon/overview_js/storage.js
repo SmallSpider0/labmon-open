@@ -87,6 +87,13 @@ const diskPubDirsText = (dirs, max = 4) => {
   return xs.length > max ? `${xs.slice(0, max).join("、")} 等 ${xs.length} 项` : xs.join("、");
 };
 const diskOf = (n, K = diskDetailData()) => (K?.owners || []).find(o => o.name === n);
+const diskSelfOwners = K => {
+  const os = Array.isArray(K?.owners) ? K.owners : [];
+  return {
+    me: os.find(o => o && !o.public) || null,
+    pub: os.find(o => o && o.public) || null,
+  };
+};
 const ago = t => t ? dur(D.generated - t) + "前" : "—";
 // 共享盘增长的关注档（#108，按人表、人员卡、抽屉里的各目录共用）：照近 24 小时与近 7 天里快的那个速度，多少天占满剩余；
 // HEAT_HI 天内或这人的暴涨告警在（burst:）记「暴涨」，HEAT_MID 天内且每天至少涨 1 GiB 记「在涨」，其余不标。配色用 --heat，不借告警红
@@ -279,14 +286,37 @@ function diskBar(K) {
     ...(K.unscanned > GIB ? [["var(--muted)", `未统计 ${GB(K.unscanned)}`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
   return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
 }
-function diskBarSelf(K, me) {
-  const T = K.df.total, myB = me?.b || 0, other = Math.max(0, K.df.used - myB);
+function diskBarSelf(K, me, pub = undefined) {
+  if (pub === undefined) pub = diskSelfOwners(K).pub;
+  const T = K.df.total, myB = me?.b || 0, pubB = pub?.b || 0, other = Math.max(0, K.df.used - myB - pubB);
   const segs = [];
   if (myB > 0) segs.push(seg(100 * myB / T, DKC(me.name), `${me.name}：${GB(myB)} GiB（${(me.dirs || []).map(diskDirName).join("、")}）`, me.name));
-  if (other > 0) segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − 本人已统计目录）`, "其他已用", "hatch"));
-  const legend = [...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
-    ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []), ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""]];
+  if (pubB > 0) segs.push(seg(100 * pubB / T, "var(--pub)", `公共资源：${GB(pubB)} GiB（${(pub.dirs || []).map(diskDirName).join("、")}）`, "公共资源"));
+  if (other > 0) {
+    const deduct = myB > 0 && pubB > 0 ? "本人与公共资源" : pubB > 0 ? "公共资源" : "本人已统计目录";
+    segs.push(seg(100 * other / T, "var(--muted)", `其他已用：${GB(other)} GiB（总已用 − ${deduct}）`, "其他已用", "hatch"));
+  }
+  const legend = [
+    ...(myB > 0 ? [[DKC(me.name), `${me.name} ${GB(myB)} GiB`, ""]] : []),
+    ...(pubB > 0 ? [["var(--pub)", `公共资源 ${GB(pubB)} GiB`, ""]] : []),
+    ...(other > 0 ? [["var(--muted)", `其他已用 ${GB(other)} GiB`, "hatch"]] : []),
+    ["var(--bad)", `剩 ${K.warn_gb} GiB 告警线`, ""],
+  ];
   return storageBar(segs, {warnPct: 100 - 100 * K.warn_gb * GIB / T, warnTip: `剩余低于 ${K.warn_gb} GiB 告警`, legend});
+}
+function diskPublicCard(K, pub) {
+  if (!pub) return "";
+  const open = !!ST.get("cardOpen", {}).diskPublic;
+  const dirsAll = (pub.dirs || []).map(diskDirName).join("、");
+  const dirSub = diskPubDirsText(pub.dirs, 5);
+  const heat = pub.t0 == null ? null : diskHeat(pub, false);
+  const stats = pub.t0 == null
+    ? `<span class="sm mut">待扫描${pub.pending ? `（还有 ${pub.pending} 个目录排着）` : ""}</span>`
+    : `<span class="sm num dk-pub-stats">占 <b>${GB(pub.b)} GiB</b>（全盘 ${Math.round(100 * pub.b / K.df.total)}%）· 24 小时 ${heatNum(heat, dGB(pub.d24))} · 7 天 ${heatNum(heat, dGB(pub.d7))} · 90 天没改过 ${GB(pub.cold)} GiB</span>${heatTag(heat)}`;
+  return `<details class="card fold dk-pub-fold" data-fold="diskPublic"${open ? " open" : ""}>
+    <summary class="chd wrap dk-pub-sum">${icon("chev")}<i class="dot" style="background:var(--pub)"></i><b>公共资源</b><span class="badge b-pub nw">公共资源</span><span class="sm mut">只读</span>${dirSub ? `<span class="sm mut dk-pub-dirs" ${tip(dirsAll)}>${esc(dirSub)}</span>` : ""}<span class="sp"></span>${stats}<span class="sm mut dk-pub-tgl" aria-hidden="true"></span></summary>
+    <div class="dk-pub-body"><div class="sm mut" style="margin-bottom:6px">共享盘公共资源目录汇总（只读）；悬停目录名看里面最大的几项，系统运行目录仅展示聚合体积</div>${diskOwner(pub.name, false, {compactSummary: true})}</div>
+  </details>`;
 }
 
 // Colab 页「Google Drive」存储块（#690 U3b / Q17，消费 D1 my_colab.drive，复用唯一 storageOverviewCard / storageBar / storageTrendSvg）
@@ -549,11 +579,11 @@ function diskTab() {
   const df = K.df, eta = K.eta ?? K.eta7;
   const al = [...(K.alerts || []), ...(K.error ? [{msg: K.error}] : [])];
   if (LIVE && ME && !ME.admin) {
-    const me = (K.owners || [])[0] || null;
+    const {me, pub} = diskSelfOwners(K);
     const s = storageOverviewCard({
       title: "共享盘",
       help: helpTip("disk_overview"),
-      sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量与本人目录用量`,
+      sub: `${esc(K.root)} · 组里各服务器挂的同一块盘；以下为总盘余量、本人目录与公共资源用量`,
       card: true,
       kpis: [
         {k: "总盘已用", v: `${GB(df.used)}<small> / ${GB(df.total)} GiB</small>`, sub: `剩 ${GB(df.free)} GiB${eta != null ? `，按近 ${K.eta != null ? "24 小时" : "7 天"}的速度约 ${eta} 天满` : "，最近没在涨"}`, bad: df.free < K.warn_gb * GIB || (K.eta != null && K.eta < K.soon_days)},
@@ -561,12 +591,14 @@ function diskTab() {
         {k: "本人近 24 小时", v: me && me.t0 != null ? `${dGB(me.d24)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `近 7 天 ${dGB(me.d7)} GiB` : "—", bad: !!(me && burstOf(me.name))},
         {k: "本人 90 天没改过", v: me && me.t0 != null ? `${GB(me.cold)}<small> GiB</small>` : "—", sub: me && me.t0 != null ? `${me.n.toLocaleString()} 个文件` : "—"},
       ],
-      barHtml: diskBarSelf(K, me),
+      barHtml: diskBarSelf(K, me, pub),
       banners: al.length ? [{kind: "alerts", html: al.map(a => `<div>⚠ ${esc(a.msg)}</div>`).join("")}] : [],
       footHtml: esc(diskProg(K)),
     });
-    return s + (me ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">按归属汇总的本人共享盘目录（只读）；悬停目录名看里面最大的几项</span></div>${diskOwner(me.name, false)}</div>`
-      : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`);
+    const myCard = me
+      ? `<div class="card"><div class="chd wrap"><b>本人目录</b><span class="sm mut">按归属汇总的本人共享盘目录（只读）；悬停目录名看里面最大的几项</span></div>${diskOwner(me.name, false)}</div>`
+      : `<div class="card empty">${K.person ? `共享盘上暂无归属 ${esc(K.person)} 的目录。` : "共享盘上暂无本人目录。"}</div>`;
+    return s + myCard + diskPublicCard(K, pub);
   }
   const top = (k, n = 2) => K.owners.filter(o => o[k] > GIB / 20).sort((a, b) => b[k] - a[k]).slice(0, n).map(o => `${esc(o.name)} ${dGB(o[k])}`).join(" · ") || "没有明显增长";
   let s = storageOverviewCard({
@@ -617,9 +649,9 @@ function personDiskLine(n) {
   return `<div class="sm mut people-disk" ${tip(title)}>${alert ? alert + " · " : ""}共享盘 ${total}</div>`;
 }
 // 人员抽屉里的「共享盘」：各目录（占用、增量、最近修改、多久重扫），一级目录归给谁，提醒线
-function diskOwner(n, manage = true) {
+function diskOwner(n, manage = true, opts = {}) {
   if (D.disk?.detail_omitted && LIVE) ensureDiskDetail();
-  const K = diskDetailData(), o = diskOf(n, K), edit = manage && canOps();
+  const K = diskDetailData(), o = diskOf(n, K), edit = manage && canOps(), compactSummary = !!opts.compactSummary;
   if (!K?.df) return `<div class="empty">还没有共享盘数据。</div>`;
   const lim = edit ? `<div class="row" style="gap:6px;margin-top:8px"><span class="sm mut">提醒线</span><input id="dklim" class="fld-in" style="width:80px" value="${esc(FDK.limit ?? o?.limit ?? "")}" placeholder="不设" inputmode="decimal" autocomplete="off">
       <span class="sm mut">GiB</span>${fopBtn("dklim", "保存")}<span class="sm mut">超过只在页面上标红、记事件，不弹通知</span></div>` : o?.limit ? `<div class="sm mut">提醒线 ${o.limit} GiB</div>` : "";
@@ -653,6 +685,10 @@ function diskOwner(n, manage = true) {
     ? `<div class="scroll" style="margin-top:6px"><table class="dku"><tr><th>目录</th><th class="r">占用</th><th class="r">24 小时</th><th class="r">90 天没改</th><th class="r">最近修改</th><th class="r">统计于</th></tr>${units}</table></div>
       <div class="sm mut" style="margin-top:4px">单位 GiB；悬停目录名看全名与它里面最大的几项，悬停「暴涨」「在涨」看怎么算的</div>`
     : `<div class="empty">${D.disk?.detail_omitted && LIVE ? (DISK_DET.err ? "目录明细取不到：" + esc(DISK_DET.err) : "目录明细加载中…") : "暂无目录明细。"}</div>`;
+  if (compactSummary) {
+    const pendLine = pendNote ? `<div class="sm" style="margin-bottom:4px">${pendNote}</div>` : "";
+    return `${pendLine}${body}`;
+  }
   return `<div class="sm" style="margin-bottom:8px">占 <b>${GB(o.b)} GiB</b>（全盘的 ${Math.round(100 * o.b / K.df.total)}%）· 24 小时 ${dGB(o.d24)} · 7 天 ${dGB(o.d7)} · 90 天没改过 ${GB(o.cold)} GiB · ${o.n.toLocaleString()} 个文件${pendNote}${heatTag(diskHeat(o, burstOf(n)))}</div>
     ${o.dirs.map(d => `<div class="row sm" style="gap:6px;margin-bottom:4px"><code>${esc(d === "." ? "（根目录下的文件）" : d + "/")}</code>${d === "." || !edit ? "" : `<span class="mut">归给</span>${own(d)}`}</div>`).join("")}
     ${body}${lim}${fErr()}`;

@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures  # noqa: E402
 from fixtures import NO_HOSTS, ROOT, bearer_opener, fake_host, fake_status, kill_procs, login, make_queue, make_token, post_req, queue_procs, register, running_job, usage_row, waiting_job, write_config  # noqa: E402
+from sizes import MediumTest  # noqa: E402
 os.environ["LABMON_LAN"] = "on"                       # 假服务器连不上：别判成本机不在内网
 os.environ["LABMON_HOSTS"] = NO_HOSTS                 # 不受本机用户级主机清单影响
 
@@ -6069,8 +6070,8 @@ class ServeLazyOverview528Test(unittest.TestCase):
                 self.assertNotIn("hist", real_lite_adm)
                 self.assertTrue(all("units" not in o for o in real_lite_adm["owners"]))
                 real_lite_u = U.view(alice, real_snap, lite=True)["disk"]
-                self.assertEqual([o["name"] for o in real_lite_u["owners"]], ["ALICE"])
-                self.assertNotIn("units", real_lite_u["owners"][0])
+                self.assertEqual([o["name"] for o in real_lite_u["owners"]], ["ALICE", DK.PUBLIC])
+                self.assertTrue(all("units" not in o for o in real_lite_u["owners"]))
                 self.assertTrue(real_lite_u["detail_omitted"])
 
     def test_lazy_endpoints_permissions_etag_invalidation_and_collect_lite(self):
@@ -7175,5 +7176,89 @@ class UiVersionHeader559Test(unittest.TestCase):
                 finally:
                     pub.shutdown()
                     pub.server_close()
+                    srv.shutdown()
+                    srv.server_close()
+
+
+class DiskPublicReadonlyCacheTest(MediumTest):
+    """#938 双序防串缓存集成单测：管理员 ↔ 普通用户互访 /overview.json 与 /api/disk/detail.json 零串缓存、零泄漏，POST /fleet/disk 保持 403。"""
+
+    def _req(self, base: str, path: str, *, tok: str, method: str = "GET", body: bytes | None = None):
+        hdrs = {"Authorization": f"Bearer {tok}"}
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(base + path, data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", errors="replace")
+
+    def _make_env(self, td: str):
+        from labmon import disk as DK
+        from labmon import fleetboot as FB
+        from labmon import users as U
+        from labmon.config import GIB
+        now = time.time()
+        hf = Path(td) / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\nusers = ["alice"]\n',
+            encoding="utf-8",
+        )
+        return DK, FB, U, GIB, now, hf
+
+    def _assert_views(self, base: str, tok_boss: str, tok_alice: str, *, admin_first: bool):
+        order = [("boss", tok_boss), ("alice", tok_alice)] if admin_first else [("alice", tok_alice), ("boss", tok_boss)]
+        res = {}
+        for who, tok in order:
+            st_ov, raw_ov = self._req(base, "/overview.json", tok=tok)
+            st_dt, raw_dt = self._req(base, "/api/disk/detail.json", tok=tok)
+            self.assertEqual((st_ov, st_dt), (200, 200))
+            res[who] = (json.loads(raw_ov)["disk"], json.loads(raw_dt)["disk"], raw_ov, raw_dt)
+        dk_a_ov, dk_a_dt, _, raw_a_dt = res["boss"]
+        self.assertEqual({o["name"] for o in dk_a_dt["owners"]}, {"ALICE", "BOB", "stray_dir", "公共"})
+        self.assertIn("secret-gpu-9", raw_a_dt)
+        self.assertIn("names", dk_a_ov)
+        dk_u_ov, dk_u_dt, raw_u_ov, raw_u_dt = res["alice"]
+        self.assertTrue(dk_u_ov["detail_omitted"])
+        self.assertEqual([o["name"] for o in dk_u_ov["owners"]], ["ALICE", "公共"])
+        self.assertTrue(all("units" not in o for o in dk_u_ov["owners"]))
+        self.assertEqual([o["name"] for o in dk_u_dt["owners"]], ["ALICE", "公共"])
+        pub_u = next(o for o in dk_u_dt["owners"] if o.get("public"))
+        self.assertEqual([u["u"] for u in pub_u["units"]], ["datasets/coco", "labmon"])
+        for leak in ("BOB", "stray_dir", "secret-gpu-9", "bob_priv", "names", "owners_set"):
+            self.assertNotIn(leak, raw_u_ov)
+            self.assertNotIn(leak, raw_u_dt)
+
+    def test_dual_order_admin_user_cache_isolation_and_write_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            DK, FB, U, GIB, now, hf = self._make_env(td)
+            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
+                for p in ("OWNER", "ALICE", "BOB"):
+                    FB.set_person(p, create=True, roster_only=True)
+                U.add("boss", "admin", "test", person="OWNER")
+                U.add("alice", "user", "test", person="ALICE")
+                tok_boss, _ = U.token_add("boss", "tb", ["admin"])
+                tok_alice, _ = U.token_add("alice", "ta", ["read", "project"])
+                u = lambda gb, top=None: {"b": int(gb * GIB), "n": 3, "m": now - 60, "age": [int(gb * GIB), 0, 0, 0, 0], "t": now - 30, "s": 1, "top": top or []}
+                ix = {"root": "/r", "host": "pub-1", "t": now, "listed": now, "split": [], "units": {
+                    "/r/alice/p1": u(20), "/r/bob/bob_priv": u(60), "/r/stray_dir/x": u(5),
+                    "/r/datasets/coco": u(30, [["t.tar", 20 * GIB, now]]),
+                    "/r/labmon/hosts": u(4, [["secret-gpu-9", 3 * GIB, now]]),
+                }}
+                DK.absorb("1\n" + json.dumps(ix), now)
+                dk, _ = DK.update([{"id": "pub-1", "status": {"t": now, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}], now, {"servers": [], "disk": {}})
+                save_json(S.state_dir() / "snapshot.json", {"generated": now, "lan": {"ok": True}, "hosts": [], "projects": [], "disk": dk})
+                srv = S.Server(("127.0.0.1", 0), [], S.Overview([]))
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    self._assert_views(base, tok_boss, tok_alice, admin_first=True)
+                    S._OVERVIEW_CACHE.clear()
+                    S._DISK_DETAIL_CACHE.clear()
+                    self._assert_views(base, tok_boss, tok_alice, admin_first=False)
+                    st_w, _ = self._req(base, "/fleet/disk", tok=tok_alice, method="POST", body=b'{"top":"datasets","owner":"ALICE"}')
+                    self.assertEqual(st_w, 403)
+                finally:
                     srv.shutdown()
                     srv.server_close()

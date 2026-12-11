@@ -87,6 +87,41 @@ module.exports = function register(ctx) {
     clean(page(CX, "#/disk"), "#912 共享盘页目录名 XSS");
     clean(drw(CX, "#/people/%E5%85%AC%E5%85%B1"), "#912 公共抽屉目录名 XSS");
   });
+  t("overview", "普通用户共享盘：公共资源独立柔和色分段、其他已用扣减、可展开只读卡且无管理入口（#938）", () => {
+    const SU = JSON.parse(JSON.stringify(OVU));
+    const G = 2 ** 30;
+    SU.disk.df = {total: 1000 * G, used: 500 * G, free: 500 * G};
+    SU.disk.owners = [
+      {name: "OWNER", person: true, public: false, dirs: ["owner"], b: 120 * G, n: 20, m: NOW - 600, cold: 10 * G, d24: 5 * G, d7: 12 * G, t0: NOW - 300, pending: 0, units: [{u: "owner/proj", b: 120 * G, n: 20, m: NOW - 600, cold: 10 * G, d24: 5 * G, d7: 12 * G, t: NOW - 300, top: []}]},
+      {name: "公共", person: false, public: true, dirs: ["datasets", "labmon", "weights"], b: 80 * G, n: 50, m: NOW - 1200, cold: 30 * G, d24: 2 * G, d7: 6 * G, t0: NOW - 300, pending: 0, limit: null, over: false, units: [
+        {u: "datasets/coco", b: 50 * G, n: 30, m: NOW - 1200, cold: 20 * G, d24: 2 * G, d7: 6 * G, t: NOW - 300, top: [["train.tar", 40 * G]]},
+        {u: "weights/m1", b: 25 * G, n: 15, m: NOW - 1200, cold: 10 * G, d24: 0, d7: 0, t: NOW - 300, top: []},
+        {u: "labmon", b: 5 * G, n: 5, m: NOW - 1200, cold: 0, d24: 0, d7: 0, t: NOW - 300, top: []},
+      ]},
+    ];
+    const U = accCtx(SU, OWNER_ME);
+    const dh = page(U, "#/disk");
+    clean(dh, "#938 普通用户共享盘页");
+    has(dh, 'background:var(--pub)', "进度条与图例应使用 var(--pub)");
+    has(dh, "公共资源 80.0 GiB", "图例应展示公共资源体积");
+    has(dh, "其他已用 300 GiB", "匿名其他已用应扣减本人与公共（500 - 120 - 80 = 300）");
+    has(dh, 'data-fold="diskPublic"', "应渲染可展开公共资源折叠卡");
+    has(dh, 'class="badge b-pub nw">公共资源</span>', "应带公共资源徽章");
+    has(dh, "datasets/<wbr>coco", "折叠卡明细应包含公共目录");
+    has(dh, "<code>labmon</code>", "系统 worker_home 应以聚合一级目录展示");
+    ok(!/data-dkown|id="dklim"|data-fop=/.test(dh), "普通用户公共资源区块严禁出现管理写入口");
+    // 仅公共无本人目录时，绝不把 owners[0] 误当本人
+    const SNoMe = JSON.parse(JSON.stringify(SU));
+    SNoMe.disk.owners = [SNoMe.disk.owners[1]];
+    const U0 = accCtx(SNoMe, OWNER_ME);
+    const dh0 = page(U0, "#/disk");
+    clean(dh0, "#938 无本人目录仅公共");
+    has(dh0, "名下暂无目录", "仅公共时本人 KPI 应显示名下暂无目录");
+    has(dh0, "公共资源 80.0 GiB", "仅公共时进度条仍展示公共资源分段");
+    has(dh0, "其他已用 420 GiB", "仅公共时其他已用扣减公共（500 - 80 = 420）");
+    ok(!dh0.includes("<b>本人目录</b>"), "仅公共时不应把公共渲染成本人目录卡片");
+    has(dh0, "共享盘上暂无", "仅公共时应渲染无本人目录空态卡");
+  });
   // #632：关机即删掉登记，页面上不再有“已关机”的卡、收起折叠与按 id 的「开机」；要用只在池里「+ 开新的」
   t("overview", "关机删登记：没有已关机的卡与收起，开机只剩「+ 开新的」，关机确认说清删登记（#632）", () => {
     const O = ovCtx(OV, RR);

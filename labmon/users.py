@@ -3101,9 +3101,9 @@ def _view_scope(who: Ident, snap: dict | None, acc: Access | None = None) -> tup
 
 def _view_disk(who: Ident, snap: dict | None, own_projs: set[str], *, acc: Access | None = None,
                person: str | None = None, lite: bool = False) -> dict | None:
-    """共享盘视图投影的唯一内部实现（#528，view 与 view_disk 共用）：
-    管理员保留完整共享盘（ours 按 own_projs 过滤）；普通用户经 disk.person_storage 仅留本人部分与可见 scanner/ours；
-    lite=True 且存在 hist 或 owners[].units 时剥离重型明细并标 detail_omitted=True。"""
+    """共享盘视图投影的唯一内部实现（#528、#938，view 与 view_disk 共用）：
+    管理员保留完整共享盘（ours 按 own_projs 过滤）；普通用户经 disk.person_storage 仅留本人部分、只读脱敏公共资源分组与可见 scanner/ours；
+    lite=True 且存在 hist 或 owners[].units 时剥离全部条目（含本人与公共分组）的重型明细并标 detail_omitted=True。"""
     if not snap:
         return None
     dk = snap.get("disk")

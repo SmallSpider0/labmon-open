@@ -1,6 +1,7 @@
 """共享盘默认公共资源与系统目录归属、显式覆盖、whose 与成员目录围栏单测（#912）。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -153,9 +154,9 @@ class DiskPublicDirsTest(unittest.TestCase):
         self.assertFalse(by["stray_dir"]["public"])
         self.assertIn("sys_wk", v["public_dirs"])
 
-        # 普通用户投影严格屏蔽公共目录与 public_dirs
+        # 普通用户投影返回本人与脱敏公共分组（屏蔽 public_dirs / stray_dir / 他人目录）
         priv = DK.person_storage("ALICE", {"disk": v}, user="alice")
-        self.assertEqual([o["name"] for o in priv["owners"]], ["ALICE"])
+        self.assertEqual([o["name"] for o in priv["owners"]], ["ALICE", DK.PUBLIC])
         self.assertNotIn("public_dirs", priv)
 
         # 2. 管理员显式覆盖：weights 归给 ALICE，datasets 单独拆出不归公共
@@ -310,6 +311,120 @@ class DiskPublicDirsTest(unittest.TestCase):
         pubs_none = DK.default_public_dirs(None, [{"id": "hx", "worker_home": "/r/wk_from_arg"}])
         self.assertIn("wk_from_arg", pubs_none)
         self.assertNotIn("loc_wk", pubs_none)
+
+
+class DiskPublicReadonlyProjectionTest(SmallTest):
+    """#938 普通用户共享盘公共资源白名单只读投影、worker_home 折叠脱敏与 lite/CLI 兼容单测。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.hf = self.td / "hosts.toml"
+        self.hf.write_text("", encoding="utf-8")
+        self._env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.td), "LABMON_HOSTS": str(self.hf)})
+        self._env.start()
+        (self.td / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+        DK._VIEW_CACHE.clear()
+
+    def tearDown(self):
+        DK._VIEW_CACHE.clear()
+        self._env.stop()
+        self._td.cleanup()
+
+    def _build_public_privacy_snap(self, t0: int) -> tuple[list[dict], dict, dict]:
+        save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}, "BOB": {}})
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/sys_wk"\n',
+            encoding="utf-8",
+        )
+        u = lambda gb, top=None, err=None: {
+            "b": int(gb * GIB), "n": 4, "m": t0 - 600, "age": [int(gb * GIB), 0, 0, 0, 0],
+            "t": t0 - 300, "s": 2, "top": top or [], **({"err": err} if err else {}),
+        }
+        ix = {
+            "root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+            "units": {
+                "/r/alice/exp": u(40, [["ckpt.pt", 20 * GIB, t0]]),
+                "/r/bob/secret_proj": u(80, [["secret_w.pt", 50 * GIB, t0]]),
+                "/r/datasets/coco": u(30, [["train.tar", 25 * GIB, t0]]),
+                "/r/weights/llama": u(20, [["model.bin", 18 * GIB, t0]]),
+                "/r/envs/pt24": u(10, [["lib", 8 * GIB, t0]]),
+                "/r/labmon/hosts": u(3, [["secret-h99", 2 * GIB, t0], ["bob-queue", GIB, t0]]),
+                "/r/labmon/hosts/secret-h99": u(2, [["bob_job.log", GIB, t0]], err="PermissionError('/r/labmon/hosts/secret-h99')"),
+                "/r/sys_wk/hosts": u(4, [["priv-node-07", 3 * GIB, t0]]),
+                "/r/.": u(1, [["stray_root_file.bin", GIB, t0]]),
+                "/r/stray_dir/x": u(6, [["leak.dat", 5 * GIB, t0]]),
+            },
+        }
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        DK.set_limit("BOB", 10)
+        DK.set_limit(DK.PUBLIC, 20)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+        cfg = {"servers": [], "disk": {}}
+        v, _ = DK.update(hosts, t0, cfg)
+        return hosts, cfg, {"disk": v}
+
+    def test_person_storage_public_whitelist_and_worker_home_sanitize(self):
+        """#938 真实上游集成断言：公共白名单投影、worker_home 折叠剥离 top、根目录剥离 top、拆出/未认领/他人告警排除与旧快照滞后防御。"""
+        t0 = 1_800_000_000
+        hosts, cfg, snap = self._build_public_privacy_snap(t0)
+        orig_snap = copy.deepcopy(snap)
+        priv = DK.person_storage("ALICE", snap, user="alice")
+        self.assertEqual(snap, orig_snap)
+        self.assertEqual([o["name"] for o in priv["owners"]], ["ALICE", DK.PUBLIC])
+        pub = next(o for o in priv["owners"] if o.get("public"))
+        self.assertIsNone(pub["limit"])
+        self.assertFalse(pub["over"])
+        by_u = {x["u"]: x for x in pub["units"]}
+        self.assertIn("datasets/coco", by_u)
+        self.assertEqual(by_u["datasets/coco"]["top"], [["train.tar", 25 * GIB, t0]])
+        self.assertEqual(round(by_u["labmon"]["b"] / GIB), 5)
+        self.assertEqual(by_u["labmon"]["top"], [])
+        self.assertEqual(by_u["labmon"]["err"], "部分子目录扫描出错")
+        self.assertEqual(round(by_u["sys_wk"]["b"] / GIB), 4)
+        self.assertEqual(by_u["sys_wk"]["top"], [])
+        self.assertEqual(by_u["."]["top"], [])
+        raw = json.dumps(priv, ensure_ascii=False)
+        for secret in ("secret-h99", "priv-node-07", "bob-queue", "bob_job.log", "stray_root_file", "stray_dir", "BOB", "secret_proj", "over:BOB", "over:公共"):
+            self.assertNotIn(secret, raw)
+        for forbidden in ("names", "owners_set", "public_dirs", "now"):
+            self.assertNotIn(forbidden, priv)
+        # 管理员拆出 datasets（_is_split_public）后重新计算视图与滞后快照均不得向普通用户暴露 datasets
+        DK.set_owner("datasets", "datasets")
+        DK.set_owner("weights", "BOB")
+        priv_stale = DK.person_storage("ALICE", snap, user="alice")
+        pub_stale = next(o for o in priv_stale["owners"] if o.get("public"))
+        self.assertNotIn("datasets", pub_stale["dirs"])
+        self.assertNotIn("weights", pub_stale["dirs"])
+        self.assertEqual(round(pub_stale["b"] / GIB), 20)
+        v2 = DK.view(hosts, t0 + 10, cfg)
+        priv2 = DK.person_storage("ALICE", {"disk": v2}, user="alice")
+        self.assertEqual([o["name"] for o in priv2["owners"]], ["ALICE", DK.PUBLIC])
+        self.assertNotIn("datasets", json.dumps(priv2, ensure_ascii=False))
+
+    def test_person_storage_lite_strips_public_units_and_api_my_disk(self):
+        """#938：lite=True 同步剥离公共分组 units（含仅公共无本人场景），api.my_disk 按 public 区分不误将公共当作本人。"""
+        from labmon import api as API
+        t0 = 1_800_000_000
+        _, _, snap = self._build_public_privacy_snap(t0)
+        carol = U.Ident("carol", "user", frozenset({"read"}), "token", "k")
+        with mock.patch.object(U, "person_of", return_value=(None, None)), \
+                mock.patch.object(U, "access", return_value=U.Access(set(), set(), set())):
+            lite_c = U.view_disk(carol, snap, lite=True)
+            full_c = U.view_disk(carol, snap, lite=False)
+            cli_c = API.my_disk(carol, snap)
+        self.assertTrue(lite_c["detail_omitted"])
+        self.assertEqual([o["name"] for o in lite_c["owners"]], [DK.PUBLIC])
+        self.assertNotIn("units", lite_c["owners"][0])
+        self.assertNotIn("hist", lite_c)
+        self.assertNotIn("detail_omitted", full_c)
+        self.assertEqual([o["name"] for o in full_c["owners"]], [DK.PUBLIC])
+        self.assertTrue(any(u["u"] == "datasets/coco" for u in full_c["owners"][0]["units"]))
+        self.assertIn("暂无与账号 carol 匹配的目录", cli_c["out"])
+        self.assertNotIn("本人（公共）", cli_c["out"])
+        self.assertIn("公共资源（只读）", cli_c["out"])
+        self.assertIn("datasets/coco", cli_c["out"])
+        self.assertNotIn("secret-h99", cli_c["out"])
 
 
 class PublicDirsPolicyTest(SmallTest):
