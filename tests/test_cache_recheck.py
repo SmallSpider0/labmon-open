@@ -171,6 +171,82 @@ class TestOverviewCacheRecheck(SmallTest):
                 self.assertEqual(len(keys), 1)
                 self.assertEqual(keys[0][3], "user")
 
+    def test_second_round_demote_after_lease_change_never_leaks_admin_host(self):
+        """首轮租约变化触发重算、第二轮管理员降权：绝不返回 adm-only 主机，只返回最新普通用户视图。"""
+        with tempfile.TemporaryDirectory() as td:
+            _, _, env = _init_state(td)
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
+                fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
+                tok = U.token_add("boss", "t", ["read", "admin"])[0]
+                who = U.ident({"Authorization": f"Bearer {tok}"})
+                _clear_all_resp_caches()
+                calls = {"n": 0}
+                orig_view = U.view
+
+                def hook(u, s, **kw):
+                    calls["n"] += 1
+                    res = orig_view(u, s, **kw)
+                    if calls["n"] == 1:
+                        LS._file().write_text('{"t":1}\n', encoding="utf-8")
+                    elif calls["n"] == 2:
+                        U.set_role("boss", "user", "boss2")
+                    return res
+
+                with mock.patch.object(U, "view", side_effect=hook):
+                    packed, final_who = SV._overview_packed_with_ident(who)
+                self.assertIsNotNone(packed)
+                self.assertEqual(final_who.role, "user")
+                self.assertEqual(calls["n"], 3)
+                hids = {h["id"] for h in json.loads(SV._packed_raw(packed).decode("utf-8")).get("hosts", [])}
+                self.assertNotIn("pub-1", hids)
+                self.assertEqual([k[3] for k in SV._OVERVIEW_CACHE.keys()], ["user"])
+
+    def test_persistent_perm_churn_exhausting_retries_rejects_503_no_stale_bytes(self):
+        """连续 3 轮均发生权限变化时抛 Denied(503) 且零缓存写回；仅非权限变化则安全返回且不写缓存。"""
+        with tempfile.TemporaryDirectory() as td:
+            _, hf, env = _init_state(td)
+            with mock.patch.dict(os.environ, env):
+                fixtures.add_account("boss", "admin", "test", t=1700000000, person="Boss")
+                fixtures.add_account("boss2", "admin", "test", t=1700000001, person="Boss2")
+                tok = U.token_add("boss", "t", ["read", "admin"])[0]
+                who = U.ident({"Authorization": f"Bearer {tok}"})
+                _clear_all_resp_caches()
+                orig_view = U.view
+                step = {"n": 0}
+
+                def perm_churn(u, s, **kw):
+                    step["n"] += 1
+                    res = orig_view(u, s, **kw)
+                    if step["n"] < 3:
+                        hf.write_text(hf.read_text() + f"\n# r{step['n']}\n", encoding="utf-8")
+                    else:
+                        U.set_role("boss", "user", "boss2")
+                    return res
+
+                with mock.patch.object(U, "view", side_effect=perm_churn):
+                    with self.assertRaises(U.Denied) as ctx:
+                        SV._overview_packed(who)
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(len(SV._OVERVIEW_CACHE), 0)
+
+                # 仅非权限维度（lease）连续 3 轮变化：不误抛 503，返回最新结果且不写回缓存
+                tok2 = U.token_add("boss2", "t2", ["read", "admin"])[0]
+                who2 = U.ident({"Authorization": f"Bearer {tok2}"})
+                n_lease = {"n": 0}
+
+                def lease_churn(u, s, **kw):
+                    n_lease["n"] += 1
+                    res = orig_view(u, s, **kw)
+                    LS._file().write_text(f'{{"n":{n_lease["n"]}}}\n', encoding="utf-8")
+                    return res
+
+                with mock.patch.object(U, "view", side_effect=lease_churn):
+                    packed2 = SV._overview_packed(who2)
+                self.assertIsNotNone(packed2)
+                self.assertEqual(n_lease["n"], 3)
+                self.assertEqual(len(SV._OVERVIEW_CACHE), 0)
+
 
 class TestOverviewCacheDualOrderHTTP(MediumTest):
     """真实本地 HTTP 服务下的双序权限隔离与中途撤权回归验证。"""

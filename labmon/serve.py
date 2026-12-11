@@ -306,6 +306,18 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
+def _perm_sig(hf: Path | None = None) -> tuple:
+    """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
+    hfile = hosts_file() if hf is None else hf
+    return (
+        file_sig(hfile),
+        file_sig(U.path()),
+        file_sig(PJ._file()),
+        PJ.registry_sig(),
+        DK.owners_sig(),
+    )
+
+
 def _ver_cache_load(
     cache: OrderedDict,
     limit: int,
@@ -320,10 +332,11 @@ def _ver_cache_load(
 
     - 读缓存与写回前使用同一份 parts_fn 生成的完整签名元组复核，杜绝部分维度漏检导致陈旧投影写回；
     - 计算中途若任意签名变化，绝不写回旧结果；若 users.json 同步变化，立即调用 users.recheck()
-      校验账号/凭据/角色与路由权限（已撤权/降权失去权限直接抛 Denied 拒绝），否则按最新身份与状态
-      最多重算一次，仅当重算后完整签名仍一致才写回缓存。"""
+      校验账号/凭据/角色与路由权限（已撤权/降权失去权限直接抛 Denied 拒绝）；
+    - 最多执行 3 轮计算：若最后一轮仍签名变化且涉及权限/可见性维度（_perm_sig 变化），绝不返回
+      复核前构建的旧投影字节，直接抛 Denied(503) 拒绝；仅非权限数据高频变化时不写缓存返回最新投影。"""
     cur = who
-    for attempt in range(2):
+    for attempt in range(3):
         parts = parts_fn(cur)
         if parts is None:
             return None, cur
@@ -331,7 +344,7 @@ def _ver_cache_load(
         packed = _ver_cache_get(cache, lkey, ver)
         if packed is not None:
             return packed, cur
-        users_sig = file_sig(U.path())
+        perm_before = _perm_sig()
         packed = build_fn(cur)
         if packed is None:
             return None, cur
@@ -339,9 +352,13 @@ def _ver_cache_load(
         if parts_after is not None and parts_after == (lkey, ver):
             _ver_cache_put(cache, lkey, ver, packed, limit)
             return packed, cur
-        if file_sig(U.path()) != users_sig:
+        perm_after = _perm_sig()
+        perm_changed = perm_after != perm_before
+        if perm_after[1] != perm_before[1]:
             cur = U.recheck(cur, need=need, admin=admin)
-        if attempt == 1:
+        if attempt == 2:
+            if perm_changed:
+                raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
             return packed, cur
     return None, cur
 
