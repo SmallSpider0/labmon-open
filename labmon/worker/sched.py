@@ -1150,41 +1150,16 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
                    names="、".join(sorted({n for u in keep for n in occ[u][0]})) or "刚启动的任务"), True
 
 
-def _card_hw_free(c, acct_mb, jobs):
-    """卡 c 扣除 keep 与软配额、计入可回收保活后的硬件实测空闲显存（MB）：优先取快照写入的 hw_free；
-    手拼快照未写 hw_free 时，回退叠加卡上在跑任务（带实测 vram_by）的峰值预留差额，无实测则视同等于账面余量。"""
-    if c.get("hw_free") is not None:
-        return max(0.0, float(c["hw_free"]))
-    u = c["uuid"]
-    extra = 0.0
-    for j in jobs:
-        if u in j["vram"]:
-            vb = (j.get("use") or {}).get("vram_by")
-            if isinstance(vb, dict):
-                extra += max(0.0, float(j["vram"][u]) - float(vb.get(u, 0.0)))
-    return max(0.0, float(acct_mb) + extra)
-
-
-def _vram_free_note(x, mine, free, jobs):
-    """生成 vram 阻塞原因中的可用余量补充说明（唯一实现，#979）：
-    存在显著峰值预留记账扣减（硬件实测空闲 − 账面可用余量 >= 0.5 GiB）时明确区分按峰值预留记账后余量与硬件实测空闲；
-    无显著差额时保持简洁。候选卡不足 ngpu 或为空时返回空串，由 held/ka/owner/note 说明。"""
+def _vram_free_note(x, mine, free):
     ng = int(x.get("ngpu") or 1)
-    if not mine or len(mine) < ng:
+    if len(mine) < ng:
         return ""
-    ranked = sorted(mine, key=lambda c: free[c["uuid"]], reverse=True)
-    ref = ranked[ng - 1]
-    need_gb = card_need(x, ref) / 1024.0
-    acct_mb = max(0.0, float(free[ref["uuid"]]))
-    hw_mb = sorted((_card_hw_free(c, free[c["uuid"]], jobs) for c in mine), reverse=True)[ng - 1]
-    has_reserve = (hw_mb - acct_mb) >= 512.0
-    if ng == 1:
-        if has_reserve:
-            return "，需 %.1f GiB，各卡按峰值预留记账后最多剩 %.1f GiB（硬件实测空 %.1f GiB）" % (need_gb, acct_mb / 1024.0, hw_mb / 1024.0)
-        return "，需 %.1f GiB，各卡最多剩 %.1f GiB" % (need_gb, acct_mb / 1024.0)
-    if has_reserve:
-        return "，每卡需 %.1f GiB（共 %d 卡），第 %d 张卡按峰值预留记账后仅剩 %.1f GiB（硬件实测空 %.1f GiB）" % (need_gb, ng, ng, acct_mb / 1024.0, hw_mb / 1024.0)
-    return "，每卡需 %.1f GiB（共 %d 卡），第 %d 张卡仅剩 %.1f GiB" % (need_gb, ng, ng, acct_mb / 1024.0)
+    ref = sorted(mine, key=lambda c: free[c["uuid"]], reverse=True)[ng - 1]
+    need, acct = card_need(x, ref) / 1024, max(0.0, free[ref["uuid"]])
+    hw = sorted((max(0.0, c["hw_free"] if c.get("hw_free") is not None else free[c["uuid"]]) for c in mine), reverse=True)[ng - 1]
+    tag, tail = ("按峰值预留记账后", "（硬件实测空 %.1f GiB）" % (hw / 1024)) if hw - acct >= 512 else ("", "")
+    head = "，需 %.1f GiB，各卡" % need if ng == 1 else "，每卡需 %.1f GiB（共 %d 卡），第 %d 张卡" % (need, ng, ng)
+    return "%s%s%s %.1f GiB%s" % (head, tag, "最多剩" if ng == 1 else "仅剩", acct / 1024, tail)
 
 
 def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w):
@@ -1216,7 +1191,7 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
     ka = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and c["ka"])        # 停不了的保活不是对方在用，分开说
     owner = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and not c["ka"])
     ext_s = "；卡 %s 有外部（如宿主机）占卡暂停放行" % ",".join(str(c["i"]) for c in ext_cards) if ext_cards else ""
-    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left=_vram_free_note(x, mine, free, jobs),
+    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left=_vram_free_note(x, mine, free),
                    held="；有卡留给独占任务" if blocked - S["owner"] - unacct_set else "",
                    ka="；卡 %s 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）" % ka if ka else "", ka_s="（卡 %s 有停不了的保活）" % ka if ka else "",
                    owner="；对方在用卡 %s（超出预留或刚回落，%d 分钟内不放）" % (owner, _C.GUEST_QUIET_S / 60) if owner else "", note=ext_s), True
