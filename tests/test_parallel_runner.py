@@ -39,9 +39,10 @@ class ParallelPartitionSmallTest(SmallTest):
         s2 = runner.partition_cases(list(reversed(cases)), 2, timings=timings)
         self.assertEqual(s1, s2)
         self.assertEqual(len(s1), 2)
-        # _A(10s) 独占一桶，_B(6s)+_C(4s) 同桶
+        # _A(10s) 独占一桶，_B(6s)+_C(4s) 同桶，且每桶内部按稳定 ID 字典序排列
         self.assertEqual(len(s1[0]), 2)
         self.assertEqual(len(s1[1]), 2)
+        self.assertTrue(all(sh == sorted(sh) for sh in s1))
         a_ids = {runner._safe_test_id(_A("test_1")), runner._safe_test_id(_A("test_2"))}
         self.assertIn(a_ids, [set(s1[0]), set(s1[1])])
 

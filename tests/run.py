@@ -590,6 +590,9 @@ def partition_cases(
         shards[target].extend(ids)
         loads[target] += weight
         counts[target] += cnt
+    # 每个分片内部按稳定测试 ID 字典序排列，保持与串行 discover 相同的相对顺序子序列
+    for sh in shards:
+        sh.sort()
     return shards
 
 
