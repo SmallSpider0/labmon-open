@@ -159,7 +159,8 @@ jobs:
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          python tests/run.py --size large --include-unclassified --workers 3 --slowest 20 \
+          # GitHub ubuntu-latest 为 2 物理核（4 逻辑核）：用 2 workers 匹配物理核数，避免超线程争抢导致微基准抖动
+          python tests/run.py --size large --include-unclassified --workers 2 --slowest 20 \
             --report tests/.report-large.json \
             --summary-md tests/.summary-large.md
       - name: 上传 large 报告产物

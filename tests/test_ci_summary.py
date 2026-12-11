@@ -317,7 +317,7 @@ class CiSummarySmallTest(SmallTest):
             'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright -p pyrightconfig.json", "tools/py38_smoke.py",
-            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified --workers 3",
+            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified --workers 2",
             "include-hidden-files: true", "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
