@@ -103,6 +103,7 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
                 jobs=jobs, ext=ext_jobs, gp=[], cpu=S.get("cpu"), holds={}, owner=owner,
                 unacct=unacct, unacct_info=dict(S.get("unacct_info") or {}),
                 ext_busy=ext_busy, ext_theirs=ext_theirs,
+                **({"_ka_stuck_u": set(S["_ka_stuck_u"])} if S.get("_ka_stuck_u") else {}),
                 ext_n=S.get("ext_n", ext_n),
                 **({"_ext_reg": list(S["_ext_reg"])} if isinstance(S.get("_ext_reg"), list) else {}),
                 cut=cut, brief=True, gholds={}, gangs=gangs or {}, gfirst={} if first is None else first)
@@ -111,8 +112,15 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
 def _norm_ext_reg(er, keep_gw=True):
     if not isinstance(er, (list, tuple)) or len(er) < 5 or not _fin(er[0]):
         return None
-    cs = [[r[0], max(0.0, float(r[1])), max(0.0, float(r[2])), int(bool(r[3]))] for r in er[1] or ()
-          if isinstance(r, (list, tuple)) and len(r) >= 4 and type(r[0]) is int and _fin(r[1]) and _fin(r[2])]
+    cs = []
+    for r in er[1] or ():
+        if isinstance(r, (list, tuple)) and len(r) >= 4 and type(r[0]) is int and _fin(r[1]) and _fin(r[2]):
+            u = int(bool(r[3]))
+            ct = int(bool(r[4])) if len(r) >= 5 else u
+            row = [r[0], max(0.0, float(r[1])), max(0.0, float(r[2])), u]
+            if ct != u:
+                row.append(ct)
+            cs.append(row)
     dr, dc = (round(float(x), 2) if (_fin(x) and float(x) >= 0.2) else 0.0 for x in (er[2], er[3]))
     gw = int(bool(keep_gw and er[4]))
     oc = round(max(0.0, float(er[5])), 2) if (len(er) >= 6 and _fin(er[5])) else None
@@ -133,20 +141,33 @@ def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=No
     kb, sv = set(prof.get("b") or ()), prof.get("v") or {}
     bl = set(S.get("unacct") or ()) | set(S.get("owner") or ()) | set(owner_extra or ())
     cards, ov, kept, rc = S.get("cards") or (), ((other or {}).get("vram") if isinstance(other, dict) else None), bool(S.get("kept")), []
+    ka_st = set(S.get("_ka_stuck_u") or ()) | {c["uuid"] for c in cards if float(c.get("ka_stuck_mb") or 0.0) > 0.0}
+    ext_th_u = (
+        set(S.get("ext_theirs") or ())
+        | {g["uuid"] for g in S.get("gp") or () if isinstance(g, dict) and g.get("uuid") and g.get("owner") == "other"}
+    ) - ka_st
     nc, kv_mb = len(cards), (float((keep or {}).get("vram") or 0.0) * 1024.0 if kept else 0.0)
     for c in cards:
         if c.get("ka"):
             continue
         ci, u, hw, km, vq, co = c["i"], c["uuid"], float(c.get("hw_total") or c.get("total") or 0.0), float(c.get("keep") or 0.0), c.get("vram_cap"), float(c.get("other") or 0.0)
-        ov_u = min(co, float(ov.get(u, 0.0))) if ov is not None else co
-        bv = min(ov_u, max(0.0, float(sv.get(str(ci), 0.0))))
+        ov_cap = max(0.0, co - max(0.0, float(c.get("ka_stuck_mb") or 0.0)))
+        ov_u = min(ov_cap, float(ov.get(u, 0.0))) if ov is not None else ov_cap
+        sv_ci = max(0.0, float(sv.get(str(ci), 0.0)))
+        bv = min(ov_u, sv_ci)
         kv_b = kv_mb if (kv_mb > 0.0 and (nc <= 1 or ci == 0 or bv > 0.0)) else 0.0
         c0, c1 = max(0.0, hw - co - km), max(0.0, hw - max(0.0, co - ov_u) - max(bv, kv_b))
         if vq and vq > 0:
             c0, c1 = min(c0, float(vq)), min(c1, float(vq))
-        df, unb = max(0.0, c1 - c0), int(ci not in kb and (u in bl or bool(c.get("unacct_busy"))))
-        if df >= 64.0 or unb:
-            rc.append([ci, round(c1, 1), round(df, 1), unb])
+        df = max(0.0, c1 - c0)
+        unb = int(ci not in kb and (u in bl or bool(c.get("unacct_busy"))))
+        # 独立判定是否清除可见外部占卡（ext_theirs/ext_busy）：须非常驻封卡、非停不了的保活且历史基线为零，避免部分回落误清或自用机残留（#922）
+        clr_th = int(ci not in kb and u not in ka_st and sv_ci <= 0.0 and (u in ext_th_u or bool(unb) or df >= 64.0))
+        if df >= 64.0 or unb or clr_th:
+            row = [ci, round(c1, 1), round(df, 1), unb]
+            if clr_th != unb:
+                row.append(clr_th)
+            rc.append(row)
     vals = []
     for sk, pk, ok, ek, lks in (("room", "r", "ram", "ext_ram", ("limit", "mem_cap")), ("cpu_room", "c", "cpu", "cpu", ("cpu_cap",))):
         v = 0.0
@@ -178,18 +199,26 @@ def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=No
 def _apply_ext_reg(S, reg):
     if not reg:
         return False
-    cm = {c["i"]: c for c in S.get("cards") or ()}
-    for ci, nt, df, unb in reg[1]:
+    cards = S.get("cards") or ()
+    cm = {c["i"]: c for c in cards}
+    ka_st = set(S.get("_ka_stuck_u") or ()) | {c["uuid"] for c in cards if float(c.get("ka_stuck_mb") or 0.0) > 0.0}
+    for row in reg[1]:
+        ci, nt, df, unb = row[0], row[1], row[2], row[3]
+        cth = int(bool(row[4])) if len(row) >= 5 else int(bool(unb))
         c = cm.get(ci)
         if c is None or c.get("ka"):
             continue
         u = c["uuid"]
         if unb:
-            for k in ("owner", "unacct", "ext_busy", "ext_theirs"):
+            for k in ("owner", "unacct"):
                 if isinstance(S.get(k), set):
                     S[k].discard(u)
             (S.get("unacct_info") or {}).pop(u, None)
             c["unacct_busy"], c["unacct_mb"] = False, 0.0
+        if cth and u not in ka_st:
+            for k in ("ext_busy", "ext_theirs"):
+                if isinstance(S.get(k), set):
+                    S[k].discard(u)
         vq = c.get("vram_cap")
         nt_c = min(float(nt), float(vq)) if (_fin(vq) and float(vq) > 0) else float(nt)
         hw = float(c.get("hw_total") if c.get("hw_total") is not None else (c.get("total") or 0.0))
@@ -2235,7 +2264,7 @@ def room_key(v):
             for pl in v["priv"] if isinstance(pl, dict)]
     er = _norm_ext_reg(v.get("ext_reg"))
     if er:
-        extra["ext_reg"] = ([round(er[0] / 600), [[c[0], round(c[1] / 256), round(c[2] / 256), c[3]] for c in er[1]], round(er[2]), round(er[3]), er[4]]
+        extra["ext_reg"] = ([round(er[0] / 600), [[c[0], round(c[1] / 256), round(c[2] / 256), c[3]] + ([c[4]] if len(c) >= 5 else []) for c in er[1]], round(er[2]), round(er[3]), er[4]]
                             + ([er[5] <= _C.VOID_CPU] if len(er) >= 6 else []))
     if "plan_runs" in v:
         extra["plan_runs"] = pr

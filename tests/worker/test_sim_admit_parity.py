@@ -484,6 +484,77 @@ class SimAdmitParityMatrixTest(SmallTest):
         self.assertTrue(self.m._apply_ext_reg(s_old5, [int(NOW + 1800), [], 0.0, 2.0, 0]))
         self.assertEqual((s_old5["cpu"], s_old5["cpu_room"]), (2.0, 14.0))
 
+    def test_ext_reg_clears_visible_ext_theirs_on_full_recede(self):
+        # 自用机 24 GiB 单卡、可见外部 GPU 进程占 4 GiB（无 owner/unacct）、历史基线为 0：退潮后清除 ext_theirs 解锁 excl=gpu/host
+        gp4 = [{"uuid": "G0", "owner": "other", "job": None, "mb": 4096.0, "hpid": 4321, "comm": "ext", "ka": False, "_j": None}]
+        s_vis = _snap([_card(0, total=24576, other=4096, free=20480)], gp=gp4)
+        reg = self.m._build_ext_reg(s_vis, NOW, {"dwell": 1800})
+        self.assertIsNotNone(reg)
+        self.assertEqual(reg[1], [[0, 24576.0, 4096.0, 0, 1]])
+        s_sim = self.m.sim_snapshot(copy.deepcopy(s_vis), None)
+        self.assertEqual(s_sim["ext_theirs"], {"G0"})
+        self.assertTrue(self.m._apply_ext_reg(s_sim, reg))
+        self.assertEqual((s_sim["cards"][0]["free"], s_sim["ext_theirs"], s_sim["ext_busy"]), (24576.0, set(), set()))
+        for ex_mode in ("gpu", "host"):
+            req = _spec(f"x_{ex_mode}", project="pa", excl=ex_mode, vram=4.0, dur=20.0)
+            q = {"key": f"q_{ex_mode}", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW, "jobs": [dict(req)]}
+            out_s, st_s = self.m.simulate(NOW, copy.deepcopy(s_vis), [q], set(), None, pol=self.m.POLICY, ext_reg=reg)
+            self.assertEqual((st_s, len(out_s), out_s[0]["t0"]), ({}, 1, NOW + 1800))
+            view = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_vis), None), [], NOW, nrun=0, ext_reg=reg)
+            out_b, st_b = self.m.backlog_sched(NOW, [{"key": f"l_{ex_mode}", "project": "pa", "par": 1, "since": NOW, "hosts": ["h0"], "run": [], "jobs": [dict(req)]}],
+                                               {"h0": view}, {}, set(), pol=self.m.POLICY)
+            self.assertEqual((st_b, len(out_b), out_b[0]["t0"]), ({}, 1, NOW + 1800))
+        # 微显存（10 MB < 64 MB）可见外部 GPU 进程在历史基线为 0 时同样产出解锁事件并在 NOW+1800 放行独占
+        gp_tiny = [{"uuid": "G0", "owner": "other", "job": None, "mb": 10.0, "hpid": 4322, "comm": "ext", "ka": False, "_j": None}]
+        s_tiny = _snap([_card(0, total=24576, other=10, free=24566)], gp=gp_tiny)
+        reg_tiny = self.m._build_ext_reg(s_tiny, NOW, {"dwell": 1800})
+        self.assertIsNotNone(reg_tiny)
+        self.assertEqual(reg_tiny[1], [[0, 24576.0, 10.0, 0, 1]])
+        out_t, _ = self.m.simulate(NOW, copy.deepcopy(s_tiny), [{"key": "qt", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW,
+                                                                 "jobs": [_spec("xt", project="pa", excl="gpu", vram=4.0, dur=20.0)]}], set(), None, pol=self.m.POLICY, ext_reg=reg_tiny)
+        self.assertEqual((len(out_t), out_t[0]["t0"]), (1, NOW + 1800))
+
+    def test_ext_reg_keeps_ext_theirs_on_partial_recede_kb_and_ka_stuck(self):
+        # 1) 自用机可见外部进程部分回落（12G -> 历史基线 4G）：恢复 8G 显存供共享任务，但保留 ext_theirs 仍拦独占
+        gp12 = [{"uuid": "G0", "owner": "other", "job": None, "mb": 12288.0, "hpid": 5001, "comm": "ext", "ka": False, "_j": None}]
+        s_part = _snap([_card(0, total=24576, other=12288, free=12288)], gp=gp12)
+        reg_p = self.m._build_ext_reg(s_part, NOW, {"dwell": 1800, "v": {"0": 4096}})
+        self.assertEqual(reg_p[1], [[0, 20480.0, 8192.0, 0]])
+        out_sh, _ = self.m.simulate(NOW, copy.deepcopy(s_part), [{"key": "qs", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW,
+                                                                  "jobs": [_spec("sh16", project="pa", excl=None, vram=16.0, dur=20.0)]}], set(), None, pol=self.m.POLICY, ext_reg=reg_p)
+        self.assertEqual((len(out_sh), out_sh[0]["t0"]), (1, NOW + 1800))
+        out_ex, st_ex = self.m.simulate(NOW, copy.deepcopy(s_part), [{"key": "qx", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW,
+                                                                      "jobs": [_spec("ex4", project="pa", excl="gpu", vram=4.0, dur=20.0)]}], set(), None, pol=self.m.POLICY, ext_reg=reg_p)
+        self.assertEqual((out_ex, "qx" in st_ex), ([], True))
+        # 2) 借用机 owner + 可见外部进程部分回落（30G -> 4G）：解封 owner，但保留 ext_theirs；kb=[0] 两者皆不解
+        s_ow = _snap([_card(0, total=48000, other=30000, free=18000)], gp=[dict(gp12[0], mb=30000.0)], owner={"G0"}, kept=True)
+        reg_ow = self.m._build_ext_reg(s_ow, NOW, {"dwell": 1800, "v": {"0": 4096}}, keep={"vram": 16.0}, other={"vram": {"G0": 30000.0}})
+        self.assertEqual(reg_ow[1], [[0, 31616.0, 13616.0, 1, 0]])
+        s_ow_sim = self.m.sim_snapshot(copy.deepcopy(s_ow), None, keep_owner=True)
+        self.m._apply_ext_reg(s_ow_sim, reg_ow)
+        self.assertEqual((s_ow_sim["owner"], s_ow_sim["ext_theirs"]), (set(), {"G0"}))
+        reg_kb = self.m._build_ext_reg(s_part, NOW, {"dwell": 1800, "b": [0]})
+        self.assertEqual(reg_kb[1], [[0, 24576.0, 12288.0, 0]])
+        # 3) _ka_stuck_u 与外部进程/unacct 共存：仅退外部显存与解 unacct，单机与跨机 _RoomHost 均保留 ext_theirs 且不误释 ka_stuck_mb
+        c_ks = dict(_card(0, total=24576, other=6096, free=18480, unacct_busy=True), ka_stuck_mb=2000.0)
+        s_ks = dict(_snap([c_ks], gp=[dict(gp12[0], mb=4096.0)], unacct={"G0"}, unacct_info={"G0": {"busy": True}}), _ka_stuck_u={"G0"})
+        reg_ks = self.m._build_ext_reg(s_ks, NOW, {"dwell": 1800}, other={"vram": {"G0": 4096.0}})
+        self.assertEqual(reg_ks[1], [[0, 22576.0, 4096.0, 1, 0]])
+        s_ks_sim = self.m.sim_snapshot(copy.deepcopy(s_ks), None)
+        self.m._apply_ext_reg(s_ks_sim, reg_ks)
+        self.assertEqual((s_ks_sim["cards"][0]["free"], s_ks_sim["unacct"], s_ks_sim["ext_theirs"]), (22576.0, set(), {"G0"}))
+        v_ks = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_ks), None), [], NOW, nrun=0, ext_reg=reg_ks)
+        rh_ks = self.m._RoomHost(v_ks)
+        rh_ks.apply_ext_reg(NOW + 1800)
+        self.assertEqual((rh_ks.S["unacct"], rh_ks.S["ext_theirs"]), (set(), {"c0"}))
+        # 旧 4 元组遇本机 _ka_stuck_u 亦不误清；room_key 区分第 5 项 clr_th
+        s_ks_old4 = self.m.sim_snapshot(copy.deepcopy(s_ks), None)
+        self.m._apply_ext_reg(s_ks_old4, [int(NOW + 1800), [[0, 22576.0, 4096.0, 1]], 0.0, 0.0, 0])
+        self.assertEqual(s_ks_old4["ext_theirs"], {"G0"})
+        v_a = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_part), None), [], NOW, nrun=0, ext_reg=[int(NOW + 1800), [[0, 20480.0, 8192.0, 0]], 0.0, 0.0, 0])
+        v_b = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_part), None), [], NOW, nrun=0, ext_reg=[int(NOW + 1800), [[0, 20480.0, 8192.0, 0, 1]], 0.0, 0.0, 0])
+        self.assertNotEqual(self.m.room_key(v_a), self.m.room_key(v_b))
+
 
 class SimAdmitMultiHostParityTest(MediumTest):
     """基于真实 Worker 与多主机 fixtures.Hosts 夹具的端到端一致性验证。"""
