@@ -253,6 +253,28 @@ class Issue962ColdStartRatioTest(SmallTest, UnitBase):
         self.assertEqual((d["min"], d["src"]), (240.0, "清单估时"))
         self.assertAlmostEqual(d["cut"], 360.0, places=3)
 
+    def test_scale_jump_skipped_when_fine_tier_has_same_direction_sample(self):
+        # 复审回归（4883535653）：新清单已有 1 条同向低估样本（240m→480m）或同向多条样本时，绝不误触发 0 样本尺度跳变回退
+        old_hist = [_rec(f"old_s{i}", 60.0, 25.0, conc=1.0, root="/p", queue="q_old.txt") for i in range(5)]
+        req = {"name": "layer1_run", "project": "bp", "est_min": 240.0, "root": "/p", "queue": "q_new.txt"}
+        # 1) 细粒度 1 条同向低估样本（240m→480m）：保留项目级低估纠偏（×2.4 → 576m，cut=691.2m）
+        one_under = _rec("layer0_run", 480.0, 240.0, conc=1.0, root="/p", queue="q_new.txt")
+        d1 = self.m.duration(old_hist + [one_under], req, "A100")
+        self.assertAlmostEqual(d1["min"], 576.0, places=3)
+        self.assertGreaterEqual(d1["cut"], 480.0)
+        # 2) 同前缀 1 条同向低估样本同样抑制尺度跳变误回退
+        req_pre = {"name": "big_b", "project": "bp", "est_min": 240.0}
+        d_pre = self.m.duration(old_hist + [_rec("big_a", 420.0, 240.0, conc=1.0)], req_pre, "A100")
+        self.assertAlmostEqual(d_pre["min"], 576.0, places=3)
+        # 3) 细粒度 2 条同类极端低估被 borrowable 过滤（240m→800m）时亦非 0 样本，保留项目级纠偏
+        two_ext = [_rec("layer0_s1", 800.0, 240.0, conc=1.0, root="/p", queue="q_new.txt"),
+                   _rec("layer0_s2", 820.0, 240.0, conc=1.0, root="/p", queue="q_new.txt")]
+        d2 = self.m.duration(old_hist + two_ext, req, "A100")
+        self.assertAlmostEqual(d2["min"], 576.0, places=3)
+        # 4) 真正 0 样本新清单（仅保留旧清单历史）仍按尺度跳变退回清单估时
+        d0 = self.m.duration(old_hist, req, "A100")
+        self.assertEqual((d0["min"], d0["src"]), (240.0, "清单估时"))
+
     def test_same_scale_underestimation_keeps_full_correction(self):
         # 正常低估任务 100% 保留项目级纠偏能力（未达 120m、未达 3x、或未超过历史实测中位数）
         hist = [_rec(f"old_s{i}", 60.0, 25.0) for i in range(5)]
@@ -314,6 +336,55 @@ class Issue962CrossHostCrefTest(MediumTest, UnitBase):
         F = self.m.forecast
         self.assertNotEqual(F._fluid_spec_id(_job_row("a", 50.0, util=95.0, c_ref=4.0)),
                             F._fluid_spec_id(_job_row("a", 50.0, util=95.0, c_ref=1.0)))
+
+    def test_equal_dur_multi_conc_c_ref_preserved_across_pack_priv_and_shared_room(self):
+        # 复审回归（4883535666）：conc=2 与 conc=4 实测等时长（均 30m）+ 单跑 util=95%，
+        # 经真实 duration() -> _pack_priv/_unpack_priv 与 shared_room/_RoomHost 往返后，k=4/k=2/k=1 均与本机完全一致
+        now = 1_000_000.0
+        F = self.m.forecast
+        hist = [_rec("eq_s1", 30.0, 30.0, conc=2.0, vram=8.0), _rec("eq_s2", 30.0, 30.0, conc=4.0, vram=8.0)]
+        r_req = {"name": "eq_s9", "project": "bp", "est_min": 30.0}
+        dk = lambda k, model=None: self.m.duration(hist, r_req, model or "A100", k)
+        dk._has_model = True
+        S = _sim_snap(1)
+        cs = [S["cards"][0]]
+        local_row = _job_row("eq_s9", 30.0, util=95.0, c_ref=2.0, durk=dk)
+        # 1) _pack_priv -> _unpack_priv 往返：k=4 与本机一致均为 (30.0, 36.0)，绝不回退为 (60.0, 72.0)
+        priv = F._pack_priv([{"key": f"q{i}", "project": "bp", "par": 1, "since": now, "jobs": [local_row]} for i in range(4)], model="A100")
+        H = self.m._RoomHost(self.m.shared_room(S, [], now, nrun=0, model="A100"), drop_book=True)
+        unp = F._unpack_priv("h0", priv, H, now)
+        unp_row = unp[0]["_chunks"][0][1]
+        for peers_n in (0, 1, 3, 4):
+            S["jobs"] = [{"hold": False, "vrel": None, "gpus": ["G0"], "util": 95.0} for _ in range(peers_n)]
+            d_loc, c_loc = F._dur_cut_on(local_row, S, cs, model="A100")
+            d_rem, c_rem = F._dur_cut_on(unp_row, S, cs, model="A100")
+            self.assertAlmostEqual(d_rem, d_loc, places=3)
+            self.assertAlmostEqual(c_rem, c_loc, places=3)
+        self.assertAlmostEqual(d_loc, 37.5, places=3)
+        # 2) shared_room -> _RoomHost 往返：在跑任务经 _ps_factor 在 k=4 严格 1.0，不双重惩罚
+        live = {"key": "r0", "lane": "r0", "project": "bp", "name": "eq_s9", "t0": now, "t1": now + 1800.0,
+                "gpus": ["G0"], "vram": {"G0": 8192.0}, "ram": 4.0, "cpu": 2.0, "excl": None, "tag": None,
+                "hold": False, "ngpu": 1, "use": {}, "cards": 0.2, "util": 95.0, "durk": dk, "_dur1": 30.0}
+        view = self.m.shared_room(S, [live], now, nrun=1, model="A100")
+        H2 = self.m._RoomHost(view, drop_book=True)
+        peers4 = [H2.own[0]] + [{"hold": False, "vrel": None, "gpus": ["c0"], "util": 95.0} for _ in range(3)]
+        self.assertAlmostEqual(F._ps_factor(H2.own[0], peers4, model="A100"), 1.0, places=3)
+        # 3) conc=1 (30m) + conc=4 (30m) 组合（cr1=1.0, cr4=4.0）同样跨机保留，且 _fluid_dk_sig 区分不同 c_ref 曲线
+        hist14 = [_rec("e14_s1", 30.0, 30.0, conc=1.0), _rec("e14_s2", 30.0, 30.0, conc=4.0)]
+        dk14 = lambda k, model=None: self.m.duration(hist14, {"name": "e14_s9", "project": "bp", "est_min": 30.0}, model or "A100", k)
+        dk14._has_model = True
+        dk1_only = lambda k, model=None: self.m.duration(hist14[:1], {"name": "e14_s9", "project": "bp", "est_min": 30.0}, model or "A100", k)
+        dk1_only._has_model = True
+        self.assertNotEqual(F._fluid_dk_sig({"durk": dk14, "dur": 30.0, "cut": 36.0}),
+                            F._fluid_dk_sig({"durk": dk1_only, "dur": 30.0, "cut": 36.0}))
+        priv14 = F._pack_priv([{"key": "q14", "project": "bp", "par": 1, "since": now,
+                                "jobs": [_job_row("e14_s9", 30.0, util=95.0, durk=dk14)]}], model="A100")
+        self.assertIsInstance(priv14[0]["j"][0][10].get("cr"), dict)
+        self.assertNotEqual(self.m.room_key(dict(view, priv=priv)), self.m.room_key(dict(view, ps_cr={"0": 2.0}, priv=priv)))
+        po = {}
+        self.m.backlog_sched(now, [], {"h0": dict(self.m.shared_room(S, [], now, nrun=0, model="A100"), priv=priv)}, priv_out=po, priv_host="h0")
+        for pe in po.values():
+            self.assertAlmostEqual((pe["t1"] - pe["t0"]) / 60.0, 30.0, delta=0.5)
 
 
 if __name__ == "__main__":

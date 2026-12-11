@@ -2300,7 +2300,7 @@ def ratio_dur(hs, r, e, k, ix, other=False):
         + ([("同前缀 %s " % pre(r["name"]), ("pre", pre(r["name"])))] if pre(r["name"]) else []) \
         + ([("同一清单", ("q", r["root"], r["queue"]))] if r.get("root") and r.get("queue") else []) \
         + [("本项目", None)]
-    sub = None
+    sub, fine_seen = None, False
     for label, tk in tiers:
         raw = near((rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:], k, _C.RATIO_N, 2)
         pr = borrowable(raw)
@@ -2317,7 +2317,7 @@ def ratio_dur(hs, r, e, k, ix, other=False):
                          "k": round(q_eff, 3), "cls": _C.base_name(r["name"]), "same": False},
                         hi=e, why="冷启动保守下界（清单估时）", m=_C.CUT_EST_MARGIN, c_ref=_sample_c_ref(s_rows),
                     )
-            if tk is None and q > 1.0 + 1e-6 and e >= _C.RATIO_SCALE_MIN_EST:
+            if tk is None and sub is None and not fine_seen and q > 1.0 + 1e-6 and e >= _C.RATIO_SCALE_MIN_EST:
                 est_med = statistics.median(h["est_min"] for h in pr)
                 act_med = statistics.median(h["min"] for h in pr)
                 if e >= est_med * _C.RATIO_SCALE_JUMP and e > act_med:
@@ -2326,10 +2326,19 @@ def ratio_dur(hs, r, e, k, ix, other=False):
             return with_cut({"min": e * q, "src": "%s%s近 %d 个 实际/估时 ×%.2f" % ("别的型号 %s 上" % gpus_of(pr) if other else "", label, len(pr), q),
                              "k": round(q, 3), "cls": _C.base_name(r["name"]), "same": False},
                             m=_C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=_sample_c_ref(pr))
-        if sub is None and tk is not None and raw:
-            qs_raw = [h["min"] / h["est_min"] for h in raw]
-            if len(raw) == 1 or all(x < 1.0 for x in qs_raw):
-                sub = (label, raw, statistics.median(qs_raw))
+        if tk is not None and raw:
+            if len(pr) == 1:
+                if sub is None:
+                    sub = (label, pr, pr[0]["min"] / pr[0]["est_min"])
+                fine_seen = True
+            else:
+                qs_raw = [h["min"] / h["est_min"] for h in raw]
+                if len(raw) == 1 or all(x < 1.0 for x in qs_raw):
+                    if sub is None:
+                        sub = (label, raw, statistics.median(qs_raw))
+                    fine_seen = True
+                elif any(h["min"] >= e for h in raw):
+                    fine_seen = True
     return None
 
 

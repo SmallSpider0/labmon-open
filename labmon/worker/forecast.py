@@ -48,6 +48,8 @@ def sim_snapshot(S, cut, gangs=None, first=None, owner_extra=None, *, keep_owner
             jd["reclaim"] = [list(ev) for ev in j["reclaim"]]
         if j.get("_ps"):
             jd["_ps"] = list(j["_ps"])
+        if isinstance(j.get("_ps_cr"), dict):
+            jd["_ps_cr"] = dict(j["_ps_cr"])
         jobs.append(jd)
     cards = []
     for c in S["cards"]:
@@ -554,11 +556,12 @@ def _fluid_dk_sig(r, models=(), cache=None, sig_memo=None):
     cr_fb = r.get("c_ref", 1.0)
     rows = []
     for m in ms:
-        d1, c1, cr1 = _ps_dur_info(dk, 1, m, dur1, cut1, cache, fallback_cr=cr_fb)
+        d1, c1, _ = _ps_dur_info(dk, 1, m, dur1, cut1, cache, fallback_cr=cr_fb)
         km = _ps_k_of(dk, dur1, m, cache)
+        crm = _ps_cr_of(dk, dur1, m, cache, fallback_cr=cr_fb)
         rows.append((m, None if d1 is None else round(float(d1), 4),
                      None if c1 is None else round(float(c1), 4),
-                     round(float(cr1), 2) if cr1 > 1.05 else 1.0,
+                     _cr_sig(crm),
                      tuple(sorted(km.items())) if km else None))
     sig = (has_m, tuple(rows))
     if sig_memo is not None:
@@ -569,7 +572,7 @@ def _fluid_dk_sig(r, models=(), cache=None, sig_memo=None):
 def _fluid_spec_id(r, allowed=None, par_gate=False, models=(), cache=None, sig_memo=None):
     """流体同质规格键（资源/时长/语义 durk 曲线/c_ref/限卡/吃满门控口径，忽略 _orig_i/_bn 元字段，#920/#962）。"""
     al = None if allowed is None else tuple(allowed)
-    cr_r = round(float(r["c_ref"]), 2) if (_fin(r.get("c_ref")) and float(r["c_ref"]) > 1.05) else 1.0
+    cr_r = _cr_sig(r.get("c_ref"))
     return (
         int(r.get("ngpu") or 0), round(float(r.get("vram") or 0.0), 3), r.get("src"),
         round(float(r.get("ram") or 0.0), 3), r.get("ram_src"),
@@ -1686,7 +1689,7 @@ def _resolve_model_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None
     if d_tgt is not None and d_tgt.get("min") is not None:
         dm = d_tgt["min"]
         return dm, d_tgt.get("cut", dm * _C.DUR_MARGIN), _S.dur_c_ref(d_tgt)
-    cr_fb = min(float(_C.CONC_MAX), float(fallback_cr)) if (_fin(fallback_cr) and float(fallback_cr) > 1.05) else 1.0
+    cr_fb = _cr_at(fallback_cr, k)
     if fallback_dur is not None:
         if model is None:
             return fallback_dur, fallback_cut, cr_fb
@@ -1817,10 +1820,76 @@ def _ps_apply_t1(y, new_t1, new_vrel_t, ends, rows=None, ends_at=None, live_out=
         y["_agpu"][2] = new_t1
 
 
+def _norm_cr_spec(raw):
+    """规范化参考并发度规格（唯一实现，支持标量或按并发档映射，#962）：
+    全档为 1.0 返回 None；全档恒定 >1.05 返回标量 float；各档存在差异返回紧凑 {int_k: float}（缺失档按键 1 或 1.0）。"""
+    if isinstance(raw, dict):
+        v1 = raw.get(1) if 1 in raw else raw.get("1", 1.0)
+        cr1 = round(min(float(_C.CONC_MAX), float(v1)), 2) if (_fin(v1) and float(v1) > 1.05) else 1.0
+        out = {}
+        for rk, rv in raw.items():
+            if not (isinstance(rk, int) and not isinstance(rk, bool) or (isinstance(rk, str) and rk.isdigit())):
+                continue
+            ki = int(rk)
+            if not (2 <= ki <= _C.CONC_MAX) or not _fin(rv):
+                continue
+            vf = round(min(float(_C.CONC_MAX), float(rv)), 2) if float(rv) > 1.05 else 1.0
+            if abs(vf - cr1) > 1e-6:
+                out[ki] = vf
+        if not out:
+            return cr1 if cr1 > 1.05 else None
+        if cr1 > 1.05:
+            out[1] = cr1
+        return out
+    return round(min(float(_C.CONC_MAX), float(raw)), 2) if (_fin(raw) and float(raw) > 1.05) else None
+
+
+def _cr_wire(cr_spec):
+    """将规范化 c_ref 规格编码为 JSON 线格式（None / float / {str_k: float}，#962）。"""
+    ns = _norm_cr_spec(cr_spec)
+    if isinstance(ns, dict):
+        return {str(k): v for k, v in sorted(ns.items())}
+    return ns
+
+
+def _cr_at(cr_spec, k=1):
+    """按并发度 k 从标量或分档 c_ref 规格取参考并发度（唯一实现，缺省或 <=1.05 按 1.0，#962）。"""
+    if isinstance(cr_spec, dict):
+        kk = _S.conc_key(k)
+        v = cr_spec.get(kk)
+        if v is None:
+            v = cr_spec.get(str(kk))
+        if v is None:
+            v = cr_spec.get(1)
+            if v is None:
+                v = cr_spec.get("1", 1.0)
+    else:
+        v = cr_spec
+    return min(float(_C.CONC_MAX), float(v)) if (_fin(v) and float(v) > 1.05) else 1.0
+
+
+def _cr_sig(cr_spec):
+    """可哈希的规范 c_ref 签名（供 spec_key / _fluid_spec_id / _fluid_dk_sig 共用，#962）。"""
+    ns = _norm_cr_spec(cr_spec)
+    if ns is None:
+        return 1.0
+    if isinstance(ns, dict):
+        return tuple(sorted(ns.items()))
+    return ns
+
+
+def _cr_coarse(val):
+    """room_key 粗化 c_ref 规格（按 0.1 取粗防抖，兼容标量与分档 dict，#962）。"""
+    if isinstance(val, dict):
+        out = {str(ck): round(float(cv), 1) for ck, cv in val.items() if _fin(cv)}
+        return out or None
+    return round(float(val), 1) if (_fin(val) and float(val) > 1.05) else None
+
+
 def _ps_dur_info(durk, k, model, fallback_dur=None, fallback_cut=None, cache=None, fallback_cr=1.0):
     """按目标型号与并发数查表并缓存 (dur, cut, c_ref)（唯一实现，#920/#962）。"""
     kk = _S.conc_key(k)
-    cr_fb = round(min(float(_C.CONC_MAX), float(fallback_cr)), 2) if (_fin(fallback_cr) and float(fallback_cr) > 1.05) else 1.0
+    cr_fb = round(_cr_at(fallback_cr, kk), 2)
     if cache is None:
         return _resolve_model_dur_info(durk, kk, model, fallback_dur, fallback_cut, cr_fb)
     ck = (id(durk), kk, model, fallback_dur, fallback_cut, cr_fb)
@@ -1845,9 +1914,9 @@ def _ps_job_meta(r, *, c_ref=None):
         out["durk"] = r["durk"]
     if r.get("dur") is not None:
         out["_dur1"] = r["dur"]
-    cr = c_ref if c_ref is not None else r.get("c_ref")
-    if _fin(cr) and float(cr) > 1.05:
-        out["_ps_cr"] = round(min(float(_C.CONC_MAX), float(cr)), 2)
+    cr = _norm_cr_spec(c_ref if c_ref is not None else r.get("c_ref"))
+    if cr is not None:
+        out["_ps_cr"] = cr
     return out
 
 
@@ -1878,11 +1947,12 @@ def _ps_factor(y, jobs, model=None, cache=None):
     if y.get("hold") or y.get("vrel") or not gs:
         return 1.0
     k = sum(sum(1 for o in jobs if not o.get("hold") and not o.get("vrel") and u in (o.get("gpus") or ())) for u in gs) / len(gs)
-    c_ref = float(y["_ps_cr"]) if (_fin(y.get("_ps_cr")) and float(y["_ps_cr"]) > 1.05) else 1.0
+    cr_raw = y.get("_ps_cr")
+    c_ref = _cr_at(cr_raw, k)
     dk_fn = y.get("durk")
     if dk_fn is not None:
-        d1, _, cr1 = _ps_dur_info(dk_fn, 1, model, y.get("_dur1"), None, cache, fallback_cr=c_ref)
-        dk, _, crk = _ps_dur_info(dk_fn, k, model, y.get("_dur1"), None, cache, fallback_cr=c_ref)
+        d1, _, cr1 = _ps_dur_info(dk_fn, 1, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
+        dk, _, crk = _ps_dur_info(dk_fn, k, model, y.get("_dur1"), None, cache, fallback_cr=cr_raw)
         if k > 1.0 + 1e-9 and _fin(d1) and _fin(dk) and d1 > 0 and dk > 0 and abs(float(dk) - float(d1)) > 1e-6:
             return max(0.25, min(12.0, float(dk) / float(d1)))
         c_ref = crk if crk > 1.05 else cr1
@@ -1963,11 +2033,12 @@ def _dur_cut_on(r, S, cs, model=None, cache=None):
         return d, c
     gs = [c0["uuid"] for c0 in cs]
     k = sum(1 + sum(1 for y in S["jobs"] if not y["hold"] and not y.get("vrel") and u in y["gpus"]) for u in gs) / len(gs)
-    c_ref = float(r["c_ref"]) if (_fin(r.get("c_ref")) and float(r["c_ref"]) > 1.05) else 1.0
+    cr_raw = r.get("c_ref")
+    c_ref = _cr_at(cr_raw, k)
     has_dk_diff = False
     if r.get("durk"):
-        d1, _, cr1 = _ps_dur_info(r["durk"], 1, model, d, c, cache, fallback_cr=c_ref)
-        d, c, crk = _ps_dur_info(r["durk"], k, model, d, c, cache, fallback_cr=c_ref)
+        d1, _, cr1 = _ps_dur_info(r["durk"], 1, model, d, c, cache, fallback_cr=cr_raw)
+        d, c, crk = _ps_dur_info(r["durk"], k, model, d, c, cache, fallback_cr=cr_raw)
         has_dk_diff = k > 1.0 + 1e-9 and _fin(d1) and _fin(d) and d1 > 0 and abs(float(d) - float(d1)) > 1e-6
         c_ref = crk if crk > 1.05 else cr1
     u_val = r.get("util")
@@ -2001,13 +2072,26 @@ def _ps_k_of(durk, dur1, model, dkc):
     return km or None
 
 
+def _ps_cr_of(durk, dur1, model, dkc, fallback_cr=1.0):
+    """提取 durk 全并发档（1..CONC_MAX）的规范化参考并发度规格（复用 dkc 缓存，#962）：
+    全档 1.0 返回 None；全档恒定 >1.05 返回标量；存在分档差异（如 conc=2 与 conc=4 等时长）返回紧凑 {int_k: float}。"""
+    cr_map = {kk: _ps_dur_info(durk, kk, model, dur1, None, dkc, fallback_cr=fallback_cr)[2]
+              for kk in range(1, _C.CONC_MAX + 1)}
+    return _norm_cr_spec(cr_map)
+
+
 def _make_pk_durk(du, cu, pk, c_ref=1.0):
     km = {int(k): float(v) for k, v in pk.items() if str(k).isdigit() and _fin(v) and float(v) > 0}
-    cr = round(min(float(_C.CONC_MAX), float(c_ref)), 2) if (_fin(c_ref) and float(c_ref) > 1.05) else 1.0
-    extra = {"c_ref": cr} if cr > 1.05 else {}
-    f = lambda k: dict({"min": du * km.get(_S.conc_key(k), 1.0),
-                        "cut": (cu if cu is not None else du * _C.DUR_MARGIN) * km.get(_S.conc_key(k), 1.0)}, **extra)
-    f._fluid_ck = ("pk", round(float(du), 4), None if cu is None else round(float(cu), 4), cr, tuple(sorted(km.items())))
+    cr_n = _norm_cr_spec(c_ref)
+    def f(k):
+        kk = _S.conc_key(k)
+        mv = km.get(kk, 1.0)
+        cr_k = _cr_at(cr_n, kk)
+        out = {"min": du * mv, "cut": (cu if cu is not None else du * _C.DUR_MARGIN) * mv}
+        if cr_k > 1.05:
+            out["c_ref"] = cr_k
+        return out
+    f._fluid_ck = ("pk", round(float(du), 4), None if cu is None else round(float(cu), 4), _cr_sig(cr_n), tuple(sorted(km.items())))
     return f
 
 
@@ -2034,19 +2118,21 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
                 for ok, xk, rd in (("u", "util", 0), ("vt", "v_tail", 1)):
                     if _fin(x.get(xk)) and float(x[xk]) > 0:
                         opt[ok] = round(float(x[xk]), rd) if rd else round(float(x[xk]))
-                cr_s = float(x["c_ref"]) if (_fin(x.get("c_ref")) and float(x["c_ref"]) > 1.05) else 1.0
+                cr_s = _norm_cr_spec(x.get("c_ref"))
                 if (x.get("ngpu") or 0) > 0 and x.get("durk") is not None:
-                    d1, c1, cr1 = _ps_dur_info(x["durk"], 1, model, du_s, cu_s, dkc, fallback_cr=cr_s)
+                    d1, c1, _ = _ps_dur_info(x["durk"], 1, model, du_s, cu_s, dkc, fallback_cr=cr_s)
                     if _fin(d1) and d1 > 0:
                         du_s = float(d1)
                         if _fin(c1) and c1 > 0:
                             cu_s = float(c1)
-                    cr_s = cr1
                     km = _ps_k_of(x["durk"], du_s, model, dkc)
                     if km:
                         opt["pk"] = km
-                if (x.get("ngpu") or 0) > 0 and cr_s > 1.05:
-                    opt["cr"] = round(min(float(_C.CONC_MAX), cr_s), 2)
+                    cr_s = _ps_cr_of(x["durk"], du_s, model, dkc, fallback_cr=cr_s)
+                if (x.get("ngpu") or 0) > 0:
+                    cr_w = _cr_wire(cr_s)
+                    if cr_w is not None:
+                        opt["cr"] = cr_w
             if x.get("gang"):
                 opt["g"] = str(x["gang"])
             ds = _DP.dep_keys(x, p)
@@ -2116,7 +2202,7 @@ def _unpack_priv(h_id, priv, V, now):
             du_f = float(du) if _fin(du) else None
             cu_f = float(cu) if _fin(cu) else (du_f * _C.DUR_MARGIN if du_f is not None else None)
             fd = lambda ds: [("%s/%s" % (x[0], x[1]) if x[0] != proj else str(x[1])) for x in (ds or ()) if isinstance(x, (list, tuple)) and len(x) >= 2]
-            cr_f = min(float(_C.CONC_MAX), float(opt["cr"])) if (not hd and ng > 0 and _fin(opt.get("cr")) and float(opt["cr"]) > 1.05) else 1.0
+            cr_f = _norm_cr_spec(opt.get("cr")) if (not hd and ng > 0) else None
             base = {"ngpu": 0 if hd else ng, "vram": vr, "src": "提示值" if "V" in fl else "历史",
                     "ram": rm, "ram_src": "提示值（保守）" if "G" in fl else ("提示值" if "R" in fl else "历史"),
                     "excl": None if hd else ex, "share_gpu": "s" in fl, "cpus": 0.0 if hd else cp,
@@ -2125,7 +2211,7 @@ def _unpack_priv(h_id, priv, V, now):
                     "cut": cu_f, "hold": hd, "deps": fd(opt.get("d")), "deps_any": fd(opt.get("da")), "gang": opt.get("g"),
                     "cards": 0.0 if hd else _S.card_share(ng, vr, ex, V.hw_vram, ng_h),
                     **({"util": float(opt["u"])} if _fin(opt.get("u")) and float(opt["u"]) > 0 else {}),
-                    **({"c_ref": cr_f} if cr_f > 1.05 else {}),
+                    **({"c_ref": cr_f} if cr_f is not None else {}),
                     **({"v_tail": float(opt["vt"])} if _fin(opt.get("vt")) and float(opt["vt"]) > 0 else {}),
                     **({"_bn": str(opt["bn"])} if opt.get("bn") else {})}
             nm_o = str(opt["nm"]) if (cnt == 1 and opt.get("nm")) else None
@@ -2256,16 +2342,15 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         if not y.get("hold") and not y.get("vrel") and _fin(y.get("_ps_d0")) and float(y["_ps_d0"]) > 0:
             ps_d0_map[str(jidx)] = int(round(float(y["_ps_d0"])))
         if not y.get("hold") and not y.get("vrel") and g:
-            cr_y = float(y["_ps_cr"]) if (_fin(y.get("_ps_cr")) and float(y["_ps_cr"]) > 1.05) else 1.0
+            cr_y = _norm_cr_spec(y.get("_ps_cr"))
             if y.get("durk") is not None:
                 km = _ps_k_of(y["durk"], y.get("_dur1"), model, dk_cache)
                 if km:
                     ps_k_map[str(jidx)] = km
-                cr_dk = _ps_dur_info(y["durk"], 1, model, y.get("_dur1"), None, dk_cache, fallback_cr=cr_y)[2]
-                if cr_dk > 1.05:
-                    cr_y = cr_dk
-            if cr_y > 1.05:
-                ps_cr_map[str(jidx)] = round(min(float(_C.CONC_MAX), cr_y), 2)
+                cr_y = _ps_cr_of(y["durk"], y.get("_dur1"), model, dk_cache, fallback_cr=cr_y)
+            cr_w = _cr_wire(cr_y)
+            if cr_w is not None:
+                ps_cr_map[str(jidx)] = cr_w
         if isinstance(y.get("project"), str) and y["project"]:
             proj_map[str(jidx)] = y["project"]
         if _live_map is not None:
@@ -2343,7 +2428,7 @@ def room_key(v):
              pl.get("wp"), m(pl.get("gu")), bool(pl.get("ge")), pl.get("gp"), pl.get("pl") or 0, bool(pl.get("cn")),
              [[r[0], r[1], round(r[2]), round(r[3]), round(r[4]), r[5], r[6], None if r[7] is None else round(r[7]),
                None if r[8] is None else round(r[8]), r[9],
-               ({ok: (round(ov / 5) if ok == "u" and _fin(ov) else round(float(ov), 1) if ok == "cr" and _fin(ov) else m(ov) if ok == "rs" and _fin(ov) else ov)
+               ({ok: (round(ov / 5) if ok == "u" and _fin(ov) else _cr_coarse(ov) if ok == "cr" else m(ov) if ok == "rs" and _fin(ov) else ov)
                  for ok, ov in r[10].items()} if len(r) > 10 and isinstance(r[10], dict) else None)]
               for r in pl.get("j") or () if isinstance(r, (list, tuple)) and len(r) >= 10]]
             for pl in v["priv"] if isinstance(pl, dict)]
@@ -2358,7 +2443,9 @@ def room_key(v):
     if isinstance(v.get("ps_d0"), dict):
         extra["ps_d0"] = {k: m(val) for k, val in v["ps_d0"].items() if _fin(val)}
     if isinstance(v.get("ps_cr"), dict):
-        extra["ps_cr"] = {k: round(float(val), 1) for k, val in v["ps_cr"].items() if _fin(val) and float(val) > 1.05}
+        pcr = {k: cv for k, val in v["ps_cr"].items() for cv in [_cr_coarse(val)] if cv is not None}
+        if pcr:
+            extra["ps_cr"] = pcr
     if isinstance(v.get("job_util"), dict):
         extra["job_util"] = {k: round(float(val) / 5) for k, val in v["job_util"].items() if _fin(val)}
     if isinstance(v.get("reclaim"), dict):
@@ -2477,9 +2564,9 @@ class _RoomHost:
                 km = {int(k): float(fv) for k, fv in pk_v.items() if str(k).isdigit() and _fin(fv) and float(fv) > 0}
                 if km:
                     extra_y["_ps_k"] = km
-            cr_v = cr_map.get(str(n))
-            if _fin(cr_v) and float(cr_v) > 1.05:
-                extra_y["_ps_cr"] = min(float(_C.CONC_MAX), float(cr_v))
+            cr_n = _norm_cr_spec(cr_map.get(str(n)))
+            if cr_n is not None:
+                extra_y["_ps_cr"] = cr_n
             pr_y = pr_map.get(str(n))
             self.own.append(dict(y, key="_room%d" % n, lane=None, project=pr_y if isinstance(pr_y, str) and pr_y else None,
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
@@ -2548,11 +2635,11 @@ class _RoomHost:
     def spec_for(self, x, cache=None):
         """按目标物理机型号 self.model 适配任务 x 的 dur / cut / c_ref（#920/#962）。"""
         if not x.get("hold") and self.model and x.get("durk") and getattr(x["durk"], "_has_model", False):
-            dm, dc, cr = _ps_dur_info(x["durk"], 1, self.model, x.get("dur"), x.get("cut"), cache, fallback_cr=x.get("c_ref", 1.0))
-            old_cr = float(x["c_ref"]) if (_fin(x.get("c_ref")) and float(x["c_ref"]) > 1.05) else 1.0
-            if dm != x.get("dur") or dc != x.get("cut") or abs(cr - old_cr) > 1e-6:
+            dm, dc, _ = _ps_dur_info(x["durk"], 1, self.model, x.get("dur"), x.get("cut"), cache, fallback_cr=x.get("c_ref", 1.0))
+            cr = _ps_cr_of(x["durk"], dm, self.model, cache, fallback_cr=x.get("c_ref", 1.0))
+            if dm != x.get("dur") or dc != x.get("cut") or _cr_sig(cr) != _cr_sig(x.get("c_ref")):
                 nx = dict(x, dur=dm, cut=dc)
-                if cr > 1.05:
+                if cr is not None:
                     nx["c_ref"] = cr
                 else:
                     nx.pop("c_ref", None)
@@ -2848,7 +2935,8 @@ SPEC_ID = ("name", "deps", "deps_any", "durk")   # job_spec 里不进 spec_key �
 def spec_key(r):
     """积压推演里“同一类行”的键（job_spec 的一行）：除 SPEC_ID 外 job_spec 的全部字段，job_spec 加了字段自动跟上，不手列 place 看哪些。
     backlog_sched 的放不下缓存（同一类的在一台放不下，到那台下一次变之前不再问 place）与 backlog_next 的去重都按它。"""
-    return tuple((f, tuple(v) if isinstance(v, list) else v) for f, v in sorted(r.items()) if f not in SPEC_ID)
+    return tuple((f, tuple(sorted(v.items())) if isinstance(v, dict) else tuple(v) if isinstance(v, list) else v)
+                 for f, v in sorted(r.items()) if f not in SPEC_ID)
 
 
 class _BacklogRunner:
@@ -4344,12 +4432,12 @@ class ForecastMixin:
         share_gpu = False if hold else bool(h.get("share_gpu") or h.get("excl") == "none")
         excl = None if hold else _P.effective_excl(h["ngpu"], h.get("excl"), share_gpu)
         u_val = None if (hold or h["ngpu"] <= 0) else est.get("util")
-        cr_val = round(min(float(_C.CONC_MAX), float(c_ref)), 2) if (not hold and h["ngpu"] > 0 and _fin(c_ref) and float(c_ref) > 1.05) else 1.0
+        cr_val = _norm_cr_spec(c_ref) if (not hold and h["ngpu"] > 0) else None
         return {"name": n, "ngpu": h["ngpu"], "vram": est["vram"], "src": est["src"], "ram": est["ram"], "ram_src": est["ram_src"], "excl": excl,
                 "share_gpu": share_gpu, "cpus": 0 if hold else est["cpus"], "cpu_src": est["cpu_src"],
                 "tag": h["tag"], "dur": dur, "durk": durk, "cut": dur and dur * _C.DUR_MARGIN if cut is None else cut, "hold": hold, "deps": h["deps"], "deps_any": h["deps_any"], "gang": None if hold else h.get("gang"),
                 **({"util": u_val} if _fin(u_val) and u_val > 0 else {}),
-                **({"c_ref": cr_val} if cr_val > 1.05 else {}),
+                **({"c_ref": cr_val} if cr_val is not None else {}),
                 **({"v_tail": v_tail} if (not hold and not excl and h["ngpu"] == 1 and _fin(v_tail)) else {}),
                 "cards": 0.0 if hold else self.cards(h["ngpu"], est["vram"], excl)}
 
@@ -4424,8 +4512,8 @@ class ForecastMixin:
                     if jraw.get("kind", "queue") == "queue":
                         yj["durk"] = self.dur_k(jraw)
                     else:
-                        cr_sl = _S.dur_c_ref(_S.duration(self.hist, jraw, mod, 1))
-                        if cr_sl > 1.05:
+                        cr_sl = _ps_cr_of(lambda kk: _S.duration(self.hist, jraw, mod, kk), None, mod, {})
+                        if cr_sl is not None:
                             yj["_ps_cr"] = cr_sl
             sjobs.append(yj)
         return dict(base, jobs=sjobs)
