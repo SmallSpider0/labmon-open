@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -3366,29 +3366,6 @@ def _host_gpus_info(work: dict, cur_host: str | None) -> tuple[dict, list[dict]]
     return st, gs
 
 
-def _job_gpu_models(gs: list[dict], j: dict | None) -> list[str] | None:
-    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 映射任务已就绪的 j['gpus']；非法或未命中时返回 None。"""
-    jg = (j or {}).get("gpus")
-    if not isinstance(jg, list) or not jg:
-        return None
-    by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
-    by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
-    out: list[str] = []
-    for x in jg:
-        if x is None or isinstance(x, bool):
-            return None
-        if isinstance(x, int):
-            m = by_i.get(x)
-        elif isinstance(x, str):
-            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
-        else:
-            m = None
-        if not m:
-            return None
-        out.append(m)
-    return out
-
-
 def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict,
                       j: dict | None = None) -> bool:
     """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
@@ -3398,23 +3375,13 @@ def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: d
         return False
     hh, hg = d.get("hist_host"), d.get("hist_gpu")
     _, gs = _host_gpus_info(work, cur_host)
-    mods = {g["name"] for g in gs}
     if hh:
-        if hh != cur_host:
-            return False
-        if len(mods) > 1:
-            # 混型号主机走 hist_host 仅允许原始 gpus 为空且显式占卡为 0 的纯 CPU 任务 + 纯 CPU 历史（与 worker 等价）
-            return bool(d.get("hist_cpu") and (j or {}).get("gpu_n") == 0 and not (j or {}).get("gpus"))
-        return True
+        return hh == cur_host and mixed_gpu_clamp_ok(gs, (j or {}).get("gpus"), (j or {}).get("gpu_n"), None, bool(d.get("hist_cpu")))
     if hg:
         if not gs:
             return cur_host == lane_h
-        if len(mods) == 1:
-            return next(iter(mods)) == hg
-        # 混型号主机（如 [H100, T4]）：须严格按 'i'/'uuid' 唯一确认所用卡全部等于 hist_gpu，否则禁止夹逼
-        ms = _job_gpu_models(gs, j)
-        return bool(ms and all(m == hg for m in ms))
-    return cur_host == lane_h and len(mods) <= 1
+        return mixed_gpu_clamp_ok(gs, (j or {}).get("gpus"), (j or {}).get("gpu_n"), hg, False)
+    return cur_host == lane_h and len({g["name"] for g in gs}) <= 1
 
 
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,

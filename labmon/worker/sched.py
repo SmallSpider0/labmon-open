@@ -3193,29 +3193,7 @@ class SchedMixin:
             self.eta_t, self.eta_m = d.get("t") or 0, m
 
     def _gpu_ok(self, j, di):
-        gs = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
-        if len({g["name"] for g in gs}) <= 1:
-            return True
-        hg = di.get("hist_gpu")
-        if not hg:
-            return bool(di.get("hist_cpu") and j.get("ngpu") == 0 and not j.get("gpus"))
-        jg = j.get("gpus")
-        if not isinstance(jg, list) or not jg:
-            return False
-        by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
-        by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
-        for x in jg:
-            if x is None or isinstance(x, bool):
-                return False
-            if isinstance(x, int):
-                m = by_i.get(x)
-            elif isinstance(x, str):
-                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
-            else:
-                m = None
-            if m != hg:
-                return False
-        return True
+        return _C.mixed_gpu_clamp_ok(self.info.get("gpus"), j.get("gpus"), j.get("ngpu"), di.get("hist_gpu"), bool(di.get("hist_cpu")))
 
     def run_end(self, j, now):
         """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""

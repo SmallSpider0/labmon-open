@@ -829,3 +829,16 @@ class ProgressSkewIntegrationTest(SmallTest):
             eh = C._enrich_job_gpu(j_col, ng_in, {"host": "h1"}, {}, "p1", work)
             self.assertFalse(C._dur_matches_host(d_ok, eh, "h1", work, j_col))
             self.assertFalse(w._gpu_ok({"name": "cc_seed3", **row_extra}, d_ok))
+
+    def test_pure_shared_job_gpu_models_and_mixed_gpu_clamp_ok(self):
+        gs = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        self.assertEqual(P.job_gpu_models(gs, [0, "1", "U1"]), ["T4", "H100", "H100"])
+        for bad in ([], [None], [True], ["²"], ["9" * 5000], [99]):
+            self.assertIsNone(P.job_gpu_models(gs, bad))
+        self.assertTrue(P.mixed_gpu_clamp_ok(gs, [1], 1, hist_gpu="H100"))
+        self.assertFalse(P.mixed_gpu_clamp_ok(gs, [0], 1, hist_gpu="H100"))
+        self.assertTrue(P.mixed_gpu_clamp_ok(gs, [], 0, hist_gpu=None, hist_cpu=True))
+        self.assertFalse(P.mixed_gpu_clamp_ok(gs, ["²"], 0, hist_gpu=None, hist_cpu=True))
+        self.assertFalse(P.mixed_gpu_clamp_ok(gs, [], True, hist_gpu=None, hist_cpu=True))
+        self.assertTrue(P.mixed_gpu_clamp_ok([{"i": 0, "name": "H100"}], None, 1, hist_gpu="H100"))
+        self.assertFalse(P.mixed_gpu_clamp_ok([{"i": 0, "name": "T4"}], None, 1, hist_gpu="H100"))

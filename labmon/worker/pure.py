@@ -2984,3 +2984,41 @@ def clamp_progress_eta(el_s, rem_s, hist_med_s, hist_max_s, hist_n, *, skew_conf
         t = max(60.0, max(hmax, hmed * SKEW_FALLBACK_MULT) - el_s)
         return (t, True) if t < rem_s else (rem_s, False)
     return rem_s, False
+
+
+def job_gpu_models(host_gpus, raw_gpus):
+    """按主机 info['gpus'] 的整卡号 'i' 与 'uuid' 映射任务所用 GPU 型号（唯一实现，看板与 worker 共用，#980）。
+    任一元素为 None/bool/非法或超长数字串/未命中映射表时返回 None。"""
+    if not isinstance(raw_gpus, list) or not raw_gpus:
+        return None
+    gs = [g for g in (host_gpus or ()) if isinstance(g, dict) and g.get("name")]
+    by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
+    by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
+    out = []
+    for x in raw_gpus:
+        if x is None or isinstance(x, bool):
+            return None
+        if isinstance(x, int):
+            m = by_i.get(x)
+        elif isinstance(x, str):
+            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
+        else:
+            m = None
+        if not m:
+            return None
+        out.append(m)
+    return out
+
+
+def mixed_gpu_clamp_ok(host_gpus, raw_gpus, gpu_n, hist_gpu=None, hist_cpu=False):
+    """核对混型号主机上的任务是否允许按 hist_gpu 或 hist_host(hist_cpu) 夹逼（唯一实现，看板与 worker 共用，#980）。
+    同构单型号主机直接放行（若指定 hist_gpu 须等于唯一型号）；混型号主机有 hist_gpu 时须严格逐卡等于 hist_gpu，
+    无 hist_gpu 时仅允许原始 raw_gpus 为空、显式占卡 gpu_n == 0 且 hist_cpu 为真的纯 CPU 任务。"""
+    gs = [g for g in (host_gpus or ()) if isinstance(g, dict) and g.get("name")]
+    mods = {g["name"] for g in gs}
+    if len(mods) <= 1:
+        return True if (not hist_gpu or not mods) else (next(iter(mods)) == hist_gpu)
+    if not hist_gpu:
+        return bool(hist_cpu and gpu_n == 0 and not isinstance(gpu_n, bool) and not raw_gpus)
+    ms = job_gpu_models(gs, raw_gpus)
+    return bool(ms and all(m == hist_gpu for m in ms))
