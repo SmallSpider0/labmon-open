@@ -970,6 +970,13 @@ pre.tail { background: var(--soft); border-radius: 6px; padding: 6px 8px; margin
 .dkp td:first-child b { overflow-wrap: anywhere; }
 .dkp td.dkb { min-width: 150px; }
 .dk-pub-dirs { margin-top: 2px; line-height: 1.35; overflow-wrap: anywhere; }
+details.card.fold.dk-pub-fold { width: 100%; align-self: stretch; }
+.dk-pub-fold > summary.dk-pub-sum { cursor: pointer; margin-bottom: 0; user-select: none; width: 100%; }
+.dk-pub-fold > summary.dk-pub-sum > .dk-pub-dirs { margin-top: 0; }
+.dk-pub-fold[open] > .dk-pub-body { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.dk-pub-fold .dk-pub-tgl::after { content: "展开明细"; }
+.dk-pub-fold[open] .dk-pub-tgl::after { content: "收起"; }
+.dk-pub-stats { overflow-wrap: anywhere; }
 /* 共享盘增长的关注档（diskHeat）：紫色一系，不借告警红、提醒琥珀与状态绿；带文字与箭头，不只靠颜色 */
 .heat { display: inline-block; white-space: nowrap; font-size: 11px; font-weight: 600; line-height: 1.5; padding: 0 6px; border-radius: 9px;
         color: var(--heat); background: color-mix(in srgb, var(--heat) 14%, transparent); }

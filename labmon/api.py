@@ -1322,8 +1322,8 @@ def disk(pid: str, psnap: dict | None = None) -> dict:
 
 
 def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
-    """GET /api/disk（#211、#549，labmon disk --me 及无 monitor.toml 回退）：复用 disk.person_storage 排版输出
-    总盘剩余/预计满盘/告警 + 本人名下目录（含安全匹配的账号同名目录）占用、24h/7d 增量、90 天冷数据与各目录明细，不泄露他人目录。"""
+    """GET /api/disk（#211、#549、#938，labmon disk --me 及无 monitor.toml 回退）：复用 disk.person_storage 排版输出
+    总盘剩余/预计满盘/告警 + 本人名下目录（含安全匹配的账号同名目录）与只读脱敏公共资源分组的占用、24h/7d 增量、90 天冷数据与各目录明细，不泄露他人目录。"""
     o = Out()
     person, _ = U.person_of(who.name)
     d = DK.person_storage(person, snap, user=who.name)
@@ -1340,30 +1340,41 @@ def my_disk(who: U.Ident, snap: dict | None = None) -> dict:
         o.p("[labmon] 共享盘的总量与剩余还没读到")
     for a in d.get("alerts") or []:
         o.p(f"  告警：{a['msg']}")
+
+    def _print_units(units: list[dict]) -> None:
+        for u in units:
+            if u.get("b") is None:
+                o.p(f"  {u.get('u')}  还没扫")
+                continue
+            g = "，".join(f"近 {w} {_delta(u.get(k))}" for w, k in (("24 小时", "d24"), ("7 天", "d7")) if u.get(k))
+            cold = f"90 天未改 {_gib(u['cold'])}" if (u.get("cold") or 0) >= GIB / 20 else ""
+            meta = "，".join(x for x in (g, cold) if x)
+            o.p(f"  {u.get('u')}  {_gib(u.get('b'))}" + (f"（{meta}）" if meta else "") + (f"  {u['n']} 个文件" if u.get("n") else "")
+                + (f"  扫描 {fmt_time(u['t'])}" if u.get("t") else ""))
+            for x in (u.get("top") or [])[:5]:
+                o.p(f"      {x[0]}  {_gib(x[1])}")
+
     owners = d.get("owners") or []
-    if not owners:
+    me = next((x for x in owners if isinstance(x, dict) and not x.get("public")), None)
+    pub = next((x for x in owners if isinstance(x, dict) and x.get("public")), None)
+    if me is None:
         if not person:
             o.p(f"共享盘上暂无与账号 {who.name} 匹配的目录（账号尚未关联组内人员）。")
         else:
             o.p(f"共享盘上暂无归属 {person} 的目录。")
-        return o.done(0, data=d)
-    me = owners[0]
-    grow = "，".join(f"近 {w} {_delta(x) or '没变'}" for w, x in (("24 小时", me.get("d24")), ("7 天", me.get("d7"))) if x is not None)
-    lim = f"；提醒线 {me['limit']:g} GiB" + ("（已超线）" if me.get("over") else "") if me.get("limit") else ""
-    o.p(f"本人（{me['name']}）在共享盘上：合计 {_gib(me.get('b'))}" + (f"（{grow}）" if grow else "") + f"；90 天未改 {_gib(me.get('cold'))}{lim}")
-    if me.get("pending"):
-        o.p(f"  还有 {me['pending']} 个目录没扫到，合计只算扫过的")
-    for u in me.get("units") or []:
-        if u.get("b") is None:
-            o.p(f"  {u.get('u')}  还没扫")
-            continue
-        g = "，".join(f"近 {w} {_delta(u.get(k))}" for w, k in (("24 小时", "d24"), ("7 天", "d7")) if u.get(k))
-        cold = f"90 天未改 {_gib(u['cold'])}" if (u.get("cold") or 0) >= GIB / 20 else ""
-        meta = "，".join(x for x in (g, cold) if x)
-        o.p(f"  {u.get('u')}  {_gib(u.get('b'))}" + (f"（{meta}）" if meta else "") + (f"  {u['n']} 个文件" if u.get("n") else "")
-            + (f"  扫描 {fmt_time(u['t'])}" if u.get("t") else ""))
-        for x in (u.get("top") or [])[:5]:
-            o.p(f"      {x[0]}  {_gib(x[1])}")
+    else:
+        grow = "，".join(f"近 {w} {_delta(x) or '没变'}" for w, x in (("24 小时", me.get("d24")), ("7 天", me.get("d7"))) if x is not None)
+        lim = f"；提醒线 {me['limit']:g} GiB" + ("（已超线）" if me.get("over") else "") if me.get("limit") else ""
+        o.p(f"本人（{me['name']}）在共享盘上：合计 {_gib(me.get('b'))}" + (f"（{grow}）" if grow else "") + f"；90 天未改 {_gib(me.get('cold'))}{lim}")
+        if me.get("pending"):
+            o.p(f"  还有 {me['pending']} 个目录没扫到，合计只算扫过的")
+        _print_units(me.get("units") or [])
+    if pub is not None:
+        pgrow = "，".join(f"近 {w} {_delta(x) or '没变'}" for w, x in (("24 小时", pub.get("d24")), ("7 天", pub.get("d7"))) if x is not None)
+        o.p(f"公共资源（只读）：合计 {_gib(pub.get('b'))}" + (f"（{pgrow}）" if pgrow else "") + f"；90 天未改 {_gib(pub.get('cold'))}")
+        if pub.get("pending"):
+            o.p(f"  还有 {pub['pending']} 个目录没扫到，合计只算扫过的")
+        _print_units(pub.get("units") or [])
     return o.done(0, data=d)
 
 

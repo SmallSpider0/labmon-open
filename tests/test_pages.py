@@ -669,6 +669,57 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
         for k, val in res.items():
             self.assertTrue(val, f"{k} 失败：{res}")
 
+    def test_disk_public_readonly_user_upstream_to_frontend_e2e(self):
+        """#938 真实上游集成断言：disk.update -> users.view(普通用户) -> overview.html 渲染本人+公共+其他已用分段条与只读公共资源折叠卡（无管理按钮、无敏感子路径）。"""
+        from labmon import collect, disk as DK, users as U
+        from labmon.state import save_json
+        from tests.pages import snapshots as SN
+        gib = 2 ** 30
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "hosts.toml"
+            hf.write_text('[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf)}):
+                (Path(td) / "overview" / "fleet").mkdir(parents=True, exist_ok=True)
+                save_json(Path(td) / "overview" / "fleet" / "people.json", {"ALICE": {}, "BOB": {}})
+                u = lambda gb, top=None: {"b": int(gb * gib), "n": 5, "m": SN.NOW - 600, "age": [int(gb * gib), 0, 0, 0, 0], "t": SN.NOW - 300, "s": 2, "top": top or []}
+                ix = {"root": "/r", "host": "h1", "t": SN.NOW, "listed": SN.NOW, "split": [], "units": {
+                    "/r/alice/exp": u(100), "/r/bob/secret": u(200), "/r/stray/x": u(20),
+                    "/r/datasets/coco": u(60, [["train.tar", 50 * gib, SN.NOW]]),
+                    "/r/labmon/hosts": u(10, [["secret-h9", 8 * gib, SN.NOW]]),
+                }}
+                DK.absorb("1\n" + json.dumps(ix), SN.NOW)
+                dv, _ = DK.update([{"id": "h1", "status": {"t": SN.NOW, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}], SN.NOW, {"servers": [], "disk": {}})
+                alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k")
+                carol = U.Ident("carol", "user", frozenset({"read", "project"}), "session", "k")
+                with mock.patch.object(U, "person_of", side_effect=lambda n: ("ALICE", None) if n == "alice" else (None, None)):
+                    ov_u = U.view(alice, {**SN.overview(), "disk": dv}, U.Access(set(), set(), set()), lite=False)
+                    ov_no_me = U.view(carol, {**SN.overview(), "disk": dv}, U.Access(set(), set(), set()), lite=False)
+        src = collect.render_page("overview.html", ov_u)
+        me_u = {"name": "alice", "role": "user", "admin": False, "ops": False, "write": True, "own": [], "hosts": [], "entry": "lan"}
+        js = (
+            "const fs=require('fs'), {mkCtx}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w1=mkCtx(m[1], p.ov_u, {hash:'#/disk', filename:'overview.js', me:p.me});\n"
+            "const h1=w1.document.getElementById('view').innerHTML;\n"
+            "const w2=mkCtx(m[1], p.ov_no_me, {hash:'#/disk', filename:'overview.js', me:{...p.me, name:'carol'}});\n"
+            "const h2=w2.document.getElementById('view').innerHTML;\n"
+            "console.log(JSON.stringify({\n"
+            "  hasPubSeg: h1.includes('background:var(--pub)') && h1.includes('公共资源 70.0 GiB'),\n"
+            "  hasOtherDeduct: h1.includes('其他已用 330 GiB'),\n"
+            "  hasPubCard: h1.includes('data-fold=\"diskPublic\"') && h1.includes('class=\"badge b-pub nw\"'),\n"
+            "  hasPubUnits: h1.includes('datasets/<wbr>coco') && h1.includes('<code>labmon</code>'),\n"
+            "  noManage: !h1.includes('data-dkown') && !h1.includes('id=\"dklim\"') && !h1.includes('data-fop'),\n"
+            "  noLeak: !h1.includes('secret-h9') && !h1.includes('BOB') && !h1.includes('stray'),\n"
+            "  noMeStillPub: h2.includes('共享盘上暂无本人目录') && h2.includes('公共资源 70.0 GiB') && h2.includes('其他已用 430 GiB') && !h2.includes('本人（公共）'),\n"
+            "}));\n"
+        )
+        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov_u": ov_u, "ov_no_me": ov_no_me, "me": me_u}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, val in res.items():
+            self.assertTrue(val, f"{k} 失败：{res}")
+
     def test_shared_claimers_upstream_returned_host_e2e(self):
         """#906 真实上游集成断言：collect._hosts 产出的 pool 伪主机、池成员、已归还 rhd 与池外借用机喂给 page.html 后，
         表头仅计现役池外借用机、绝不把已归还/不在 D.hosts 的历史机计入 +N外部，悬停弹窗精准区分三类标签。"""
@@ -1186,7 +1237,7 @@ class PreviewTest(unittest.TestCase):
                     elif who == "user":
                         self.assertEqual(ov["fleet"]["scope"], "self")
                         self.assertEqual([s["id"] for s in ov["fleet"]["servers"]], ["srv-b"])
-                        self.assertEqual([o["name"] for o in ov["disk"]["owners"]], ["OWNER"])
+                        self.assertEqual([o["name"] for o in ov["disk"]["owners"]], ["OWNER", "公共"])
                         self.assertTrue(Path(out, "fleet", "srv-b.json").is_file())
                     else:
                         self.assertIsNotNone(ov["fleet"])

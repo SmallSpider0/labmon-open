@@ -54,9 +54,12 @@ PUBLIC_RES_DIRS = ("envs", "datasets", "weights")      # 共享盘公共资源�
 DEFAULT_WORKER_HOME_DIR = "labmon"                     # 共享盘根下默认 worker_home 一级目录名
 
 
-def _worker_home_top_dir(worker_home: str | None, root: str | None) -> str | None:
-    """若 worker_home 直接位于共享盘 root 一级目录下（<root>/<dir>），返回该一级目录名；
-    若位于个人子目录（如 <root>/<person>/labmon）或其它路径下，返回 None，避免误把个人目录归为公共。"""
+def _worker_home_top_dir(worker_home: str | None, root: str | None, *, allow_nested: bool = False) -> str | None:
+    """提取 worker_home 在共享盘 root 下的首级目录名：
+    - allow_nested=False（缺省，供 default_public_dirs 使用）：仅匹配直接位于根下一级的 <root>/<dir>，
+      排除 <root>/<person>/labmon 等个人子目录，避免误把个人目录归为公共；
+    - allow_nested=True（供 _worker_home_dirs 脱敏使用）：同时匹配多级路径 <root>/<dir>/... 对应的共享盘一级根，
+      防止 worker_home 置于公共目录子路径（如 <root>/weights/sys_wk）下时泄露内部路径或 top。"""
     if not isinstance(worker_home, str) or not isinstance(root, str):
         return None
     wh = worker_home.strip().rstrip("/")
@@ -64,9 +67,60 @@ def _worker_home_top_dir(worker_home: str | None, root: str | None) -> str | Non
     if not wh or not rt or not wh.startswith(rt + "/"):
         return None
     rel = wh[len(rt) + 1:].strip("/")
-    if not rel or "/" in rel or rel in (".", ".."):
+    if not rel:
         return None
-    return rel
+    if not allow_nested and "/" in rel:
+        return None
+    top = rel.split("/", 1)[0].strip()
+    if not top or top in (".", ".."):
+        return None
+    return top
+
+
+def _shared_roots_and_worker_homes(root: str | None = None,
+                                   hosts: list[dict] | None = None) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+    """汇齐共享盘根目录集合，以及配置态/快照态共享盘主机与算力池的实际 worker_home（唯一实现，排除独立机与遍历顺序依赖）。"""
+    fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
+    roots: list[str] = [fixed_root] if fixed_root else []
+    cfg_hosts: list[dict] = []
+    try:
+        cfg_hosts = list(all_hosts())
+    except Exception:
+        cfg_hosts = []
+    cfg_by_id = {str(h.get("id")): h for h in cfg_hosts if isinstance(h, dict) and h.get("id") is not None}
+
+    wh_items: list[tuple[str, list[str]]] = []
+    for h in [*(hosts or []), *cfg_hosts]:
+        if not isinstance(h, dict):
+            continue
+        is_entry = "status" in h
+        hcfg = cfg_by_id.get(str(h.get("id"))) if is_entry and h.get("id") is not None else (None if is_entry else h)
+        if not _is_shared_host(h if is_entry else None, hcfg):
+            continue
+        sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
+        h_roots: list[str] = []
+        if isinstance(sh, (list, tuple)):
+            h_roots = [str(s).strip().rstrip("/") for s in sh if isinstance(s, str) and s.strip()]
+        elif isinstance(sh, str) and sh.strip():
+            h_roots = [sh.strip().rstrip("/")]
+        if not fixed_root:
+            for r in h_roots:
+                if r not in roots:
+                    roots.append(r)
+        wh = h.get("worker_home") if h.get("worker_home") is not None else (hcfg.get("worker_home") if hcfg else None)
+        if wh:
+            wh_items.append((wh, h_roots))
+
+    pool_whs: list[str] = []
+    try:
+        from .config import pools
+        for p in pools().values():
+            wh = p.get("worker_home")
+            if wh:
+                pool_whs.append(wh)
+    except Exception:
+        pass
+    return roots, wh_items, pool_whs
 
 
 def _is_split_public(top: str, owner: str | None, pub_cf: set[str], known_names: set[str] | None = None) -> bool:
@@ -95,55 +149,158 @@ def default_public_dirs(root: str | None = None, hosts: list[dict] | None = None
             dirs.append(seg)
 
     fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-    roots: list[str] = [fixed_root] if fixed_root else []
-
-    cfg_hosts: list[dict] = []
-    try:
-        cfg_hosts = list(all_hosts())
-    except Exception:
-        cfg_hosts = []
-    cfg_by_id = {str(h.get("id")): h for h in cfg_hosts if isinstance(h, dict) and h.get("id") is not None}
-
-    # 第一趟：合并配置态与快照态筛出共享盘主机，汇齐共享盘根与候选 worker_home（消除独立机快照串台与遍历顺序依赖）
-    wh_items: list[tuple[str, list[str]]] = []
-    for h in [*(hosts or []), *cfg_hosts]:
-        if not isinstance(h, dict):
-            continue
-        is_entry = "status" in h
-        hcfg = cfg_by_id.get(str(h.get("id"))) if is_entry and h.get("id") is not None else (None if is_entry else h)
-        if not _is_shared_host(h if is_entry else None, hcfg):
-            continue
-        sh = h.get("shared") if h.get("shared") is not None else (hcfg.get("shared") if hcfg else None)
-        h_roots: list[str] = []
-        if isinstance(sh, (list, tuple)):
-            h_roots = [str(s).strip().rstrip("/") for s in sh if isinstance(s, str) and s.strip()]
-        elif isinstance(sh, str) and sh.strip():
-            h_roots = [sh.strip().rstrip("/")]
-        if not fixed_root:
-            for r in h_roots:
-                if r not in roots:
-                    roots.append(r)
-        wh = h.get("worker_home")
-        if wh:
-            wh_items.append((wh, h_roots))
-
-    # 第二趟：基于已汇齐的共享盘根提取直接位于根下一级的 worker_home 目录名
+    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts)
     for wh, h_roots in wh_items:
         match_roots = [fixed_root] if fixed_root else (h_roots or roots)
         for r in match_roots:
-            _add(_worker_home_top_dir(wh, r))
-
-    try:
-        from .config import pools
-        for p in pools().values():
-            wh = p.get("worker_home")
-            if wh:
-                for r in roots:
-                    _add(_worker_home_top_dir(wh, r))
-    except Exception:
-        pass
-
+            _add(_worker_home_top_dir(wh, r, allow_nested=False))
+    for wh in pool_whs:
+        for r in roots:
+            _add(_worker_home_top_dir(wh, r, allow_nested=False))
     return tuple(dirs)
+
+
+def _worker_home_dirs(root: str | None = None, hosts: list[dict] | None = None, *,
+                      snap_wh_dirs: tuple[str, ...] | list[str] | set[str] | None = None,
+                      public_dirs: tuple[str, ...] | list[str] | set[str] | None = None) -> set[str]:
+    """提取需要折叠脱敏的系统 worker_home 一级目录根集合（小写，唯一实现，#938）：
+    1. 始终包含 DEFAULT_WORKER_HOME_DIR（labmon）；
+    2. 直接从共享盘主机与算力池的实际 worker_home 路径（含一级与多级子路径）提取共享盘一级根，
+       与 PUBLIC_RES_DIRS（envs/datasets/weights）重名时仍优先脱敏；
+    3. 合并快照内部字段 worker_home_dirs（覆写/离线态一致）；
+    4. 仅当历史旧快照不含 worker_home_dirs 时，按 public_dirs - PUBLIC_RES_DIRS 兜底兼容自定义一级 worker_home。"""
+    out = {DEFAULT_WORKER_HOME_DIR.casefold()}
+    fixed_root = root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
+    roots, wh_items, pool_whs = _shared_roots_and_worker_homes(root, hosts)
+    for wh, h_roots in wh_items:
+        match_roots = [fixed_root] if fixed_root else (h_roots or roots)
+        for r in match_roots:
+            seg = _worker_home_top_dir(wh, r, allow_nested=True)
+            if seg:
+                out.add(seg.casefold())
+    for wh in pool_whs:
+        for r in roots:
+            seg = _worker_home_top_dir(wh, r, allow_nested=True)
+            if seg:
+                out.add(seg.casefold())
+    if isinstance(snap_wh_dirs, (list, tuple, set)):
+        for d in snap_wh_dirs:
+            if isinstance(d, str) and d.strip():
+                out.add(d.strip().casefold())
+    elif public_dirs is not None:
+        res_cf = {d.casefold() for d in PUBLIC_RES_DIRS}
+        for d in public_dirs:
+            if isinstance(d, str):
+                s = d.strip().casefold()
+                if s and s not in res_cf:
+                    out.add(s)
+    return out
+
+
+def _sanitize_public_owner(entry: dict, wh_dirs_cf: set[str],
+                           explicit_owners: dict[str, str] | None = None) -> dict | None:
+    """将共享盘「公共」分组裁剪脱敏为普通用户只读投影（唯一实现，绝不原地修改共享快照，#938）：
+    1. 排除 owners.json 在快照刷新前已改归他人或单独拆出的非公共目录；
+    2. 系统 worker_home（labmon 及配置的一级 worker_home）折叠为单条一级汇总单位并剥离全部子路径与 top，防泄露主机名或他人项目标识；
+    3. 根目录散文件（.）强制剥离 top，各 unit 错误信息脱敏为通用短文；
+    4. 剥离管理员提醒线/超线管理态（limit=None, over=False）。"""
+    removed_dirs = {
+        seg for seg, own in (explicit_owners or {}).items()
+        if seg and seg != "." and own != PUBLIC
+    }
+    raw_dirs = [d.strip() for d in (entry.get("dirs") or []) if isinstance(d, str) and d.strip()]
+    dirs = [d for d in raw_dirs if d not in removed_dirs]
+    if raw_dirs and not dirs:
+        return None
+    had_removed = any(d in removed_dirs for d in raw_dirs)
+
+    out = {
+        "name": PUBLIC,
+        "person": False,
+        "public": True,
+        "dirs": dirs,
+        "b": entry.get("b") or 0,
+        "n": entry.get("n") or 0,
+        "m": entry.get("m"),
+        "cold": entry.get("cold") or 0,
+        "d24": entry.get("d24") or 0,
+        "d7": entry.get("d7") or 0,
+        "t0": entry.get("t0"),
+        "pending": entry.get("pending") or 0,
+        "limit": None,
+        "over": False,
+        "spark": [list(pt) for pt in (entry.get("spark") or []) if isinstance(pt, (list, tuple)) and len(pt) == 2],
+    }
+
+    if isinstance(entry.get("units"), list):
+        kept_units: list[dict] = []
+        wh_groups: dict[str, list[dict]] = {}
+        raw_pending = 0
+        raw_done_units: list[dict] = []
+        raw_all_units: list[dict] = []
+        for u in entry["units"]:
+            if not isinstance(u, dict):
+                continue
+            u_str = str(u.get("u") or "").strip()
+            top = u_str.split("/", 1)[0] if u_str else "."
+            if top in removed_dirs:
+                continue
+            raw_all_units.append(u)
+            if u.get("b") is None:
+                raw_pending += 1
+            else:
+                raw_done_units.append(u)
+            if top.casefold() in wh_dirs_cf:
+                wh_groups.setdefault(top, []).append(u)
+                continue
+            kept_units.append({
+                "u": u_str or ".",
+                "b": u.get("b"),
+                "n": u.get("n"),
+                "m": u.get("m"),
+                "cold": u.get("cold") or 0,
+                "d24": u.get("d24") or 0,
+                "d7": u.get("d7") or 0,
+                "t": u.get("t"),
+                "s": u.get("s"),
+                "due": u.get("due"),
+                "err": "扫描出错" if u.get("err") else None,
+                "top": [] if top == "." else [list(x) for x in (u.get("top") or [])[:5] if isinstance(x, (list, tuple))],
+            })
+        for wh_top, items in wh_groups.items():
+            done = [x for x in items if x.get("b") is not None]
+            t_vals = [x["t"] for x in done if x.get("t") is not None]
+            m_vals = [x["m"] for x in done if x.get("m") is not None]
+            kept_units.append({
+                "u": wh_top,
+                "b": sum(x["b"] for x in done) if done else None,
+                "n": sum(x.get("n") or 0 for x in done) if done else None,
+                "m": max(m_vals) if m_vals else None,
+                "cold": sum(x.get("cold") or 0 for x in done),
+                "d24": sum(x.get("d24") or 0 for x in items),
+                "d7": sum(x.get("d7") or 0 for x in items),
+                "t": min(t_vals) if t_vals else None,
+                "s": None,
+                "due": None,
+                "err": "部分子目录扫描出错" if any(x.get("err") for x in items) else None,
+                "top": [],
+            })
+        kept_units.sort(key=lambda x: -(x["b"] if x.get("b") is not None else -1))
+        out["units"] = kept_units
+        if had_removed:
+            if not kept_units and not dirs:
+                return None
+            out["b"] = sum(x["b"] for x in raw_done_units)
+            out["n"] = sum(x.get("n") or 0 for x in raw_done_units)
+            m_all = [x["m"] for x in raw_done_units if x.get("m") is not None]
+            out["m"] = max(m_all) if m_all else None
+            out["cold"] = sum(x.get("cold") or 0 for x in raw_done_units)
+            out["d24"] = sum(x.get("d24") or 0 for x in raw_all_units)
+            out["d7"] = sum(x.get("d7") or 0 for x in raw_all_units)
+            t_all = [x["t"] for x in raw_done_units if x.get("t") is not None]
+            out["t0"] = min(t_all) if t_all else None
+            out["pending"] = raw_pending
+    return out
 
 
 def _f(name: str):
@@ -216,6 +373,11 @@ def _series() -> dict:
     for r in iter_rows(_f("scans.jsonl")):
         by.setdefault(r["u"], []).append((r["t"], r["b"]))
     return {u: sorted(v) for u, v in by.items()}
+
+
+def owners_sig() -> tuple[int, int, int] | None:
+    """共享盘归属与提醒线配置文件（owners.json）的文件签名（唯一出口，供 disk._view_sig 与 serve 响应缓存键共用，#938）。"""
+    return file_sig(_f("owners.json"))
 
 
 def settings() -> dict:
@@ -452,7 +614,7 @@ def _view_sig(hosts: list[dict], t: float, cfg: dict, df: dict) -> tuple:
         file_sig(_f("index.json")),
         file_sig(_f("scans.jsonl")),
         file_sig(_f("hours.jsonl")),
-        file_sig(_f("owners.json")),
+        owners_sig(),
         file_sig(_f("state.json")),
         file_sig(F.state_file("people.json")),
         file_sig(hosts_file()),
@@ -467,6 +629,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
     """共享盘聚合视图唯一计算实现（view 与 update 共用）：流式读取 scans.jsonl / hours.jsonl 并经 SQLite usage 索引查询，不钉死 _ROWS_CACHE（#530/#511）。"""
     root, units, sets, names = ix.get("root") or "", ix.get("units") or {}, settings(), _names(cfg)
     pub_dirs = default_public_dirs(root, hosts)
+    wh_dirs = sorted(_worker_home_dirs(root, hosts))
     ser, now = _series(), t
     by: dict = {}
     grow: dict = {}                                # 各单位近 24 小时、7 天的增量（按人与按项目共用）
@@ -519,7 +682,7 @@ def _compute_view(hosts: list[dict], t: float, cfg: dict, *, ix: dict, df: dict,
          "hist": [[r["t"], r["used"]] for r in hrs if r["t"] >= t - 30 * 86400],
          "warn_gb": dc.get("warn_gb", WARN_GB), "soon_days": dc.get("soon_days", SOON_D), "burst_gb": dc.get("burst_gb", BURST_GB),
          "bigwrite_gb": dc.get("bigwrite_gb", BIGWRITE_GB), "names": names, "owners_set": sets["owners"],
-         "public_dirs": sorted(pub_dirs),
+         "public_dirs": sorted(pub_dirs), "worker_home_dirs": wh_dirs,
          "now": scan.get("now"), "yield": scan.get("yield")}       # 正在扫的单位；共享盘慢、推迟中的说明
     v["ours"] = _ours(hosts, units, ser, grow, dead, t, v)
     return v
@@ -874,9 +1037,14 @@ VIEW_DISK_ALERTS = ("low", "soon")
 
 
 def _merge_owner_entries(entries: list[dict], display_name: str) -> dict:
-    """将归属同一用户的多个 owners 条目（如 fleet_person 目录与账号同名目录）合并为单条汇总，兼容下游 owners[0] 消费。"""
+    """将归属同一用户的多个 owners 条目（如 fleet_person 目录与账号同名目录）合并为单条汇总（返回新对象，绝不原地修改共享快照）。"""
     if len(entries) == 1:
-        return entries[0]
+        e0 = dict(entries[0])
+        if isinstance(e0.get("dirs"), list):
+            e0["dirs"] = list(e0["dirs"])
+        if isinstance(e0.get("units"), list):
+            e0["units"] = [dict(u) for u in e0["units"]]
+        return e0
     dirs = sorted({d for o in entries for d in (o.get("dirs") or []) if isinstance(d, str)})
     b = sum(o.get("b") or 0 for o in entries)
     n = sum(o.get("n") or 0 for o in entries)
@@ -919,11 +1087,13 @@ def _merge_owner_entries(entries: list[dict], display_name: str) -> dict:
 
 
 def person_storage(person: str | None, snap: dict | None = None, *, user: str | None = None) -> dict | None:
-    """共享盘按人投影（#211、#549，users.view / users.view_disk 与 api.my_disk 共用唯一实现）：
-    保留总盘白名单字段（VIEW_DISK）与总盘告警（low、soon），以及 person 名下 owners 条目、本人颜色与本人告警（burst:<人>、over:<人>）；
+    """共享盘按人投影（#211、#549、#938，users.view / users.view_disk 与 api.my_disk 共用唯一实现）：
+    保留总盘白名单字段（VIEW_DISK）与总盘告警（low、soon），本人名下 owners 条目、本人颜色与本人告警（burst:<人>、over:<人>），
+    并按严格白名单额外投影唯一公共分组（o.get("public") is True 且归属 PUBLIC，经 _sanitize_public_owner 脱敏：
+    系统 worker_home 折叠为一级汇总且剥离 top，根目录散文件剥离 top，无管理员提醒线）；
     若传入登录账号名 user，除匹配 person 外，在严格防撞名越权前提下兼顾匹配未被归属给他人或「公共」的一级账号同名目录
     （非 public、非已登记人员 o["person"]/snap["disk"]["names"]、不是其他账号的 fleet_person、且未被 owners.json 显式归属给他人或公共）；
-    屏蔽他人目录、公共目录明细、全组名单 names、归属表 owners_set 与正在扫描的路径 now。"""
+    严格屏蔽他人目录、未认领非公共目录、管理员拆出目录、全组名单 names、归属表 owners_set、public_dirs 与正在扫描的路径 now。"""
     snap = snapshot() if snap is None else snap
     dk = (snap or {}).get("disk")
     if not isinstance(dk, dict):
@@ -978,10 +1148,17 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
 
     by_person: list[dict] = []
     by_user: list[dict] = []
+    pub_entry: dict | None = None
     for o in dk.get("owners") or []:
-        if not isinstance(o, dict) or o.get("public") or not isinstance(o.get("name"), str):
+        if not isinstance(o, dict) or not isinstance(o.get("name"), str):
             continue
         oname = o["name"].strip()
+        if o.get("public") is True:
+            if pub_entry is None and oname == PUBLIC:
+                pub_entry = o
+            continue
+        if o.get("public"):
+            continue
         oname_cf = oname.casefold()
         dirs = [seg.strip() for seg in (o.get("dirs") or []) if isinstance(seg, str) and seg.strip()]
         # 非人员条目若属于默认公共目录（含管理员显式设 owner==dir 拆出的独立公共目录），绝不允许被成员或同名普通账号认领
@@ -1007,14 +1184,21 @@ def person_storage(person: str | None, snap: dict | None = None, *, user: str | 
     names = {o["name"] for o in mine}
     if p_clean:
         names.add(p_clean)
+    owners_out: list[dict] = []
     if mine:
         display = by_person[0]["name"] if by_person else mine[0]["name"]
         d["person"] = display
-        d["owners"] = [_merge_owner_entries(mine, display)]
-    else:
-        if p_clean:
-            d["person"] = p_clean
-        d["owners"] = []
+        owners_out.append(_merge_owner_entries(mine, display))
+    elif p_clean:
+        d["person"] = p_clean
+    if pub_entry is not None:
+        snap_hosts = snap.get("hosts") if isinstance(snap, dict) and isinstance(snap.get("hosts"), list) else None
+        snap_wh = dk.get("worker_home_dirs") if isinstance(dk.get("worker_home_dirs"), (list, tuple)) else None
+        wh_dirs_cf = _worker_home_dirs(dk.get("root"), snap_hosts, snap_wh_dirs=snap_wh, public_dirs=pub_raw)
+        sanitized_pub = _sanitize_public_owner(pub_entry, wh_dirs_cf, explicit_owners)
+        if sanitized_pub is not None:
+            owners_out.append(sanitized_pub)
+    d["owners"] = owners_out
     cols = {k: v for k, v in (dk.get("colors") or {}).items() if any(k.casefold() == n.casefold() for n in names)}
     if cols:
         d["colors"] = cols
