@@ -141,9 +141,9 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 | 修小阻塞（审查已给出修法，1–2 处明确改动） | 原实现者热缓存当场修；停后新开 `gemini-4-neon-medium`（或 `gemini-3.8-flash-high`） | 新的 `gpt-6.1-sol` medium，只带审查意见与 PR 号 |
 | 第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现 | `gemini-4-neon-medium` | `gpt-6.1-sol` medium |
 | 复杂第 3 档、第 4 档设计与实现、原因不明的 bug | `gemini-4-neon-high` | `gpt-6.1-sol` high |
-| 第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试 | `gemini-4-neon-xhigh` | `gpt-6-astra` xhigh |
+| 第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试 | `gemini-4-neon-xhigh` | `gpt-6.3-astra` xhigh |
 | 主审（含只改文档的 PR，Issue #73） | GitHub Codex 审查 | GitHub Codex 审查 |
-| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high` | 第 2 档（含只改文档的 PR）`gpt-6.1-sol` medium、第 3 档 `gpt-6-astra` high、第 4 档 `gpt-6-astra` xhigh |
+| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high` | 第 2 档（含只改文档的 PR）`gpt-6.1-sol` medium、第 3 档 `gpt-6.3-astra` high、第 4 档 `gpt-6.3-astra` xhigh |
 
 **Gemini 池配额降档与收口策略（不使用 Claude 子代理）**：
 
