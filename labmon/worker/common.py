@@ -24,7 +24,11 @@ from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     PAR_MAX,
     PAR_RE,
     POOL,
+    SKEW_MIN_SAMPLES,
     STALE_S as STATUS_STALE_S,
+    analyze_progress_skew,
+    base_name,
+    clamp_progress_eta,
     fmt_tz_time,
     is_hold,
     local_tz_offset,
@@ -722,11 +726,6 @@ def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
     if scope == "host" and cpu is not None and cpu > VOID_CPU:
         theirs.add("labmon 之外的进程占 %.1f 核" % cpu)
     return sorted(ours), sorted(theirs)
-
-
-def base_name(name):
-    """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4_s146）。"""
-    return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
 
 
 def parse_lstart(text):

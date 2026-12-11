@@ -2952,3 +2952,112 @@ def clean_eta_hi(v, base_ts=None):
     if hi < 1 or (base_ts is not None and (not ok(base_ts) or hi <= int(round(base_ts)))):
         return None
     return hi
+
+
+# ---------- 进度刻度偏斜校验与 ETA 夹逼（#980，看板 collect 与 worker sched 共用唯一实现） ----------
+SKEW_MIN_SAMPLES = 3            # 触发偏斜判定或历史夹逼的最小近期已完成样本数（避免冷启动/偶发波动误触发）
+SKEW_WINDOW = 6                 # 偏斜判定观察窗口（取最近 6 条已完成样本）
+SKEW_END_FRAC = 0.75            # 正常退出时最终进度 k/N < 0.75 视为「未满即退」偏斜样本
+SKEW_PROJ_RATIO = 1.4           # 运行期线性外推总时长 / 实际耗时 > 1.4 视为「尾部瞬跳/非线性偏斜」；亦作稳定历史下的偏离门槛
+SKEW_STABLE_SPREAD = 1.35       # 无进度档案兜底时的稳定历史分布判据：max(hist) / median(hist) <= 1.35
+SKEW_ELAPSED_GUARD = 0.90       # 无进度档案兜底时的慢任务护栏：已跑 >= 0.90 * hist_med 时不盲目压低
+SKEW_CAP_MULT = 1.15            # 已证实刻度偏斜时的历史总时长上界倍数
+SKEW_FALLBACK_MULT = 1.25       # 无进度档案兜底时的温和总时长上界倍数
+SKEW_ALERT_COOLDOWN_S = 24 * 3600  # 仅因历史完成记录（无活跃在跑/排队）保留 progress_skew 提醒的窗口
+
+
+def base_name(name):
+    """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4_s146）。"""
+    return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
+
+
+def _num_median(xs):
+    """纯标准库中位数（Py3.8 兼容，供 pure 内部使用）。"""
+    s = sorted(xs)
+    n = len(s)
+    if not n:
+        return None
+    mid = n // 2
+    return float(s[mid]) if n % 2 else 0.5 * (float(s[mid - 1]) + float(s[mid]))
+
+
+def _is_skew_sample(rec):
+    """单条已完成进度样本是否呈现刻度偏斜（未满即退或运行期线性外推严重高估）。"""
+    end = rec.get("end")
+    pr = rec.get("proj_r")
+    if isinstance(end, (int, float)) and not isinstance(end, bool) and end < SKEW_END_FRAC:
+        return True
+    if isinstance(pr, (int, float)) and not isinstance(pr, bool) and pr > SKEW_PROJ_RATIO:
+        return True
+    return False
+
+
+def analyze_progress_skew(samples):
+    """分析某类任务近期已完成进度样本（collect.state['prog_hist'][cls]），返回统计与偏斜判定。
+
+    每条样本形如 {"run": start_ts, "min": actual_min, "end": k/N 或 None, "proj_r": proj_min/actual_min 或 None}。
+    - 至少 SKEW_MIN_SAMPLES 条带进度观测样本且半数以上（且 >=2 条）偏斜，且最新连续 2 条未恢复正常时，skew_confirmed=True；
+    - 带进度观测样本 >= SKEW_MIN_SAMPLES 且几乎全正常（偏斜占比 < 1/3 且未证实偏斜）时，clean=True（用于保护真实慢任务不被误压低）。"""
+    valid = [s for s in (samples or ()) if isinstance(s, dict)
+             and isinstance(s.get("min"), (int, float)) and not isinstance(s.get("min"), bool)
+             and math.isfinite(s["min"]) and s["min"] > 0][-SKEW_WINDOW:]
+    if not valid:
+        return {"n": 0, "med_s": None, "max_s": None, "prog_n": 0, "skew_n": 0,
+                "skew_confirmed": False, "clean": False, "med_end": None, "med_proj_r": None}
+    mins = [float(s["min"]) for s in valid]
+    med_s = _num_median(mins) * 60.0
+    max_s = max(mins) * 60.0
+    prog_rows = [s for s in valid if s.get("end") is not None or s.get("proj_r") is not None]
+    skew_rows = [s for s in prog_rows if _is_skew_sample(s)]
+    recovered = len(prog_rows) >= 2 and not _is_skew_sample(prog_rows[-1]) and not _is_skew_sample(prog_rows[-2])
+    skew_confirmed = (not recovered and len(prog_rows) >= SKEW_MIN_SAMPLES
+                      and len(skew_rows) >= 2 and len(skew_rows) * 2 >= len(prog_rows))
+    clean = (not skew_confirmed and len(prog_rows) >= SKEW_MIN_SAMPLES
+             and (len(skew_rows) == 0 or (len(prog_rows) >= 4 and len(skew_rows) * 3 < len(prog_rows))))
+    low_ends = [float(s["end"]) for s in skew_rows if isinstance(s.get("end"), (int, float)) and s["end"] < SKEW_END_FRAC]
+    high_projs = [float(s["proj_r"]) for s in skew_rows if isinstance(s.get("proj_r"), (int, float)) and s["proj_r"] > SKEW_PROJ_RATIO]
+    return {
+        "n": len(valid),
+        "med_s": med_s,
+        "max_s": max_s,
+        "prog_n": len(prog_rows),
+        "skew_n": len(skew_rows),
+        "skew_confirmed": skew_confirmed,
+        "clean": clean,
+        "med_end": _num_median(low_ends) if low_ends else None,
+        "med_proj_r": _num_median(high_projs) if high_projs else None,
+    }
+
+
+def clamp_progress_eta(el_s, rem_s, hist_med_s, hist_max_s, hist_n, *, skew_confirmed=False, clean_progress_hist=False):
+    """基于历史已完成实测分布校验线性进度外推剩余时长，返回 (调整后剩余秒数, 是否被夹逼)（#980）。
+
+    严防误伤真实慢任务：
+    - 样本不足（hist_n < SKEW_MIN_SAMPLES）直接原样放行；
+    - 历史进度已证实均匀同权（clean_progress_hist=True）直接原样放行；
+    - 仅在已证实刻度偏斜（skew_confirmed=True）或无进度档案但历史分布高度稳定且未近中位、外推显著偏高（>1.4x）时夹逼。"""
+    if (not isinstance(hist_n, int) or hist_n < SKEW_MIN_SAMPLES
+            or hist_med_s is None or hist_med_s <= 0
+            or rem_s is None or rem_s <= 0 or el_s is None or el_s < 0):
+        return rem_s, False
+    hmax = float(hist_max_s) if (hist_max_s is not None and hist_max_s >= hist_med_s) else float(hist_med_s)
+    hmed = float(hist_med_s)
+    proj_s = float(el_s) + float(rem_s)
+    if skew_confirmed:
+        cap_s = max(hmax, hmed * SKEW_CAP_MULT)
+        if proj_s <= cap_s:
+            return rem_s, False
+        if el_s < cap_s:
+            target = max(60.0, cap_s - el_s)
+            return (target, True) if target < rem_s else (rem_s, False)
+        ov = overrun_left(el_s)
+        return (ov, True) if rem_s > ov * 1.1 else (rem_s, False)
+    if clean_progress_hist:
+        return rem_s, False
+    if (hmax <= hmed * SKEW_STABLE_SPREAD
+            and el_s < hmed * SKEW_ELAPSED_GUARD
+            and proj_s > hmed * SKEW_PROJ_RATIO):
+        cap_s = max(hmax, hmed * SKEW_FALLBACK_MULT)
+        target = max(60.0, cap_s - el_s)
+        return (target, True) if target < rem_s else (rem_s, False)
+    return rem_s, False

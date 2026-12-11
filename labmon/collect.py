@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_ALERT_COOLDOWN_S, SKEW_MIN_SAMPLES, WAIT_STATE_MAP, analyze_progress_skew, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -1235,6 +1235,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     work = {"prog": state.setdefault("progress", {}),                # 运行中任务的进度采样
             "segs": state.setdefault("segments", {}),                # 多段任务：各运行中任务当前这一段从何时、第几步开始
             "multi": set(state.get("multiseg", [])),                 # 见过分段（进度回退或总步数变）的分组与任务名
+            "prog_hist": state.setdefault("prog_hist", {}),          # 同类任务近期已完成进度档案（#980：偏斜识别与历史校验夹逼）
+            "skew_alerts": {},                                       # (lane_id, cls) -> (where, sk) 本轮待发 progress_skew 提醒
             "susp": state.setdefault("suspended", {}),               # 各任务被挂起的累计秒数：从耗时与速度里扣掉
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
@@ -1249,6 +1251,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
+    _emit_skew_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
         if k not in work["running"]:
             del work["prog"][k]
@@ -1278,6 +1281,9 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
+    if len(work["prog_hist"]) > 200:
+        keep_cls = sorted(work["prog_hist"], key=lambda c: max((r.get("t", 0) for r in work["prog_hist"][c] or ()), default=0))[-200:]
+        state["prog_hist"] = {c: work["prog_hist"][c] for c in keep_cls}
     return work["ratios"], quiet
 
 
@@ -1921,6 +1927,13 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         sr = work["susp"].get(key)
         if sr and sr.get("start") == j["start_ts"] and sr["s"] > 0:
             j["actual_min"] = max(0.0, j["actual_min"] - sr["s"] / 60)   # 实际耗时不含挂起
+        if j["status"] == "done" and not j.get("hold"):
+            _record_prog_hist(j, key, lane_id, where, work, t, fresh)
+    elif j["status"] == "queued" and fresh and not j.get("hold"):
+        cls = base_name(j["id"])
+        sk = analyze_progress_skew(work["prog_hist"].get(cls))
+        if sk["skew_confirmed"]:
+            work["skew_alerts"].setdefault((lane_id, cls), (where, sk))
     elif j["status"] == "running":
         in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
         sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
@@ -1955,6 +1968,8 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
             floor = j["dur_min"]                   # 整个任务的时长兜底
             est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
+            if not j["hold"]:
+                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh)
             if est:
                 rem, j["eta_source"], rate = est
                 if rate is not None:
@@ -3200,8 +3215,84 @@ def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = Non
 def eta_by_progress(src: str | None) -> bool:
     """运行中任务的预计结束是不是真正按日志进度外推出来的（近期速度、进度、进度（停了一阵））：
     overview._to_worker 据此写进 eta.json 的 prog，worker 的 run_tot 只把这些算作“按进度估”，
-    避免把没有进度行时看板回写的估时（开始 + 预计时长）当成按进度估的回声（#149）。"""
+    避免把没有进度行时看板回写的估时（开始 + 预计时长）当成按进度估的回声（#149）；
+    被历史校验夹逼后的“进度（按历史校验）”不计入，避免失衡进度污染 run_tot 与拼卡 _eta_live（#980）。"""
     return src in ("近期速度", "进度", "进度（停了一阵）")
+
+
+def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t: float, fresh: bool) -> None:
+    """记录正常完成任务（done）的进度档案供后续偏斜识别与历史校验夹逼（#980）。"""
+    actual_min = j.get("actual_min")
+    start_ts = j.get("start_ts")
+    if actual_min is None or actual_min <= 0 or not start_ts:
+        return
+    cls = base_name(j["id"])
+    rows = work["prog_hist"].setdefault(cls, [])
+    run = int(start_ts)
+    if not any(isinstance(r, dict) and r.get("run") == run for r in rows):
+        seg = work["segs"].get(key)
+        same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 60.0)
+        end_frac, proj_r = None, None
+        if not same_run or seg.get("k", 1) <= 1:
+            pr = j.get("progress") or (seg.get("last") if same_run else None)
+            if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
+                end_frac = round(float(pr[0]) / float(pr[1]), 4)
+            pms = seg.get("proj_mins") if same_run else None
+            if pms:
+                proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
+        rows.append({"run": run, "min": round(float(actual_min), 2), "end": end_frac, "proj_r": proj_r, "t": int(j.get("end_ts") or t)})
+        del rows[:-12]
+    if fresh and t - float(j.get("end_ts") or t) <= SKEW_ALERT_COOLDOWN_S:
+        sk = analyze_progress_skew(rows)
+        if sk["skew_confirmed"]:
+            work["skew_alerts"].setdefault((lane_id, cls), (where, sk))
+
+
+def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
+                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool) -> tuple[float, str, float | None] | None:
+    """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
+    cls = base_name(j["id"])
+    sk = analyze_progress_skew(work["prog_hist"].get(cls))
+    if fresh and sk["skew_confirmed"]:
+        work["skew_alerts"].setdefault((lane_id, cls), (where, sk))
+    if not est or not eta_by_progress(est[1]):
+        return est
+    pr = j.get("progress")
+    if seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and pr[0] / pr[1] <= 0.85 and el >= 60.0:
+        pms = seg.setdefault("proj_mins", [])
+        pms.append(round((el + est[0]) / 60.0, 2))
+        del pms[:-30]
+    if sk["n"] >= SKEW_MIN_SAMPLES:
+        h_med, h_max, h_n, skew_c, clean_h = sk["med_s"], sk["max_s"], sk["n"], sk["skew_confirmed"], sk["clean"]
+    elif d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
+        h_med = float(d["min"]) * 60.0
+        h_max = float(d.get("hist_max") or d["min"]) * 60.0
+        h_n, skew_c, clean_h = int(d["hist_n"]), False, False
+    else:
+        return est
+    clamped_rem, hit = clamp_progress_eta(el, est[0], h_med, h_max, h_n, skew_confirmed=skew_c, clean_progress_hist=clean_h)
+    if hit:
+        return (clamped_rem, "进度（按历史校验）", est[2])
+    if clean_h:
+        j["eta_verified"] = True
+    return est
+
+
+def _emit_skew_alerts(snap: dict, work: dict) -> None:
+    """将本轮汇总去重后的 progress_skew:<车道>:<类> 轻量诊断提醒写入快照（#980）。"""
+    for (lane_id, cls), (where, sk) in sorted(work.get("skew_alerts", {}).items()):
+        me, mp = sk.get("med_end"), sk.get("med_proj_r")
+        if me is not None and mp is not None:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次存在进度刻度偏斜（常见在 {me:.0%} 即正常退出，且线性外推偏大约 {mp:.1f}×）"
+        elif me is not None:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次在进度仅约 {me:.0%} 时即正常退出"
+        else:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次出现尾部非线性瞬跳（运行期线性外推偏大约 {mp:.1f}×）"
+        snap["alerts"].append(alert(
+            f"progress_skew:{lane_id}:{cls}", "agent",
+            f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"
+            "请调整脚本的 PROGRESS k/N 刻度使其与真实墙钟耗时大致同权，轻收尾/验证/导出折叠为 1–2 步"
+            "（见 skills/lab-experiments/lists.md「进度行」）；连续跑完 2 条正常样本后本提醒自动解除"))
 
 
 def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,

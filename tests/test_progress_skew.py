@@ -1,0 +1,224 @@
+"""#980：多阶段 PROGRESS 刻度与耗时失衡导致的线性 ETA 偏斜治理回归测试。"""
+from __future__ import annotations
+
+import datetime
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from labmon import collect as C  # noqa: E402
+from labmon import overview as OV  # noqa: E402
+from labmon import waits as WA  # noqa: E402
+from labmon import worker as W  # noqa: E402
+from labmon.worker import pure as P  # noqa: E402
+from tests.sizes import SmallTest  # noqa: E402
+
+
+class ProgressSkewPureTest(SmallTest):
+    """pure.analyze_progress_skew 与 pure.clamp_progress_eta 唯一实现边界测试。"""
+
+    def test_cold_start_under_min_samples_never_clamps_or_flags(self):
+        rows = [
+            {"run": 1, "min": 80.0, "end": 0.4945, "proj_r": 2.0},
+            {"run": 2, "min": 81.0, "end": 0.4945, "proj_r": 1.98},
+        ]
+        sk = P.analyze_progress_skew(rows)
+        self.assertFalse(sk["skew_confirmed"])
+        self.assertFalse(sk["clean"])
+        rem, hit = P.clamp_progress_eta(75 * 60, 85 * 60, 80 * 60, 81 * 60, 2, skew_confirmed=False)
+        self.assertFalse(hit)
+        self.assertEqual(rem, 85 * 60)
+
+    def test_confirmed_skew_clamps_90_of_182_into_hist_range(self):
+        rows = [
+            {"run": 1, "min": 78.0, "end": 0.4945, "proj_r": None},
+            {"run": 2, "min": 80.0, "end": 0.4945, "proj_r": None},
+            {"run": 3, "min": 82.0, "end": 0.4945, "proj_r": None},
+        ]
+        sk = P.analyze_progress_skew(rows)
+        self.assertTrue(sk["skew_confirmed"])
+        self.assertFalse(sk["clean"])
+        rem, hit = P.clamp_progress_eta(75 * 60, 85 * 60, sk["med_s"], sk["max_s"], sk["n"], skew_confirmed=True)
+        self.assertTrue(hit)
+        self.assertLessEqual(rem, 18 * 60)
+        self.assertGreaterEqual(rem, 5 * 60)
+
+    def test_tail_jump_confirmed_and_recovers_after_two_normal_runs(self):
+        rows = [
+            {"run": 1, "min": 79.0, "end": 1.0, "proj_r": 1.95},
+            {"run": 2, "min": 80.0, "end": 1.0, "proj_r": 1.98},
+            {"run": 3, "min": 81.0, "end": 1.0, "proj_r": 2.02},
+        ]
+        self.assertTrue(P.analyze_progress_skew(rows)["skew_confirmed"])
+        rows.append({"run": 4, "min": 80.0, "end": 1.0, "proj_r": 1.02})
+        self.assertTrue(P.analyze_progress_skew(rows)["skew_confirmed"])
+        rows.append({"run": 5, "min": 80.0, "end": 1.0, "proj_r": 1.01})
+        self.assertFalse(P.analyze_progress_skew(rows)["skew_confirmed"])
+
+    def test_clean_uniform_slow_task_is_never_clamped(self):
+        rows = [
+            {"run": 1, "min": 78.0, "end": 1.0, "proj_r": 1.01},
+            {"run": 2, "min": 80.0, "end": 1.0, "proj_r": 0.99},
+            {"run": 3, "min": 82.0, "end": 1.0, "proj_r": 1.02},
+        ]
+        sk = P.analyze_progress_skew(rows)
+        self.assertFalse(sk["skew_confirmed"])
+        self.assertTrue(sk["clean"])
+        rem, hit = P.clamp_progress_eta(
+            40 * 60, 120 * 60, sk["med_s"], sk["max_s"], sk["n"],
+            skew_confirmed=sk["skew_confirmed"], clean_progress_hist=sk["clean"],
+        )
+        self.assertFalse(hit)
+        self.assertEqual(rem, 120 * 60)
+
+    def test_fallback_without_prog_hist_respects_elapsed_guard(self):
+        rem_early, hit_early = P.clamp_progress_eta(40 * 60, 120 * 60, 80 * 60, 84 * 60, 4)
+        self.assertTrue(hit_early)
+        self.assertLessEqual(rem_early, 65 * 60)
+        rem_late, hit_late = P.clamp_progress_eta(76 * 60, 60 * 60, 80 * 60, 84 * 60, 4)
+        self.assertFalse(hit_late)
+        self.assertEqual(rem_late, 60 * 60)
+
+
+class ProgressSkewIntegrationTest(SmallTest):
+    """看板 collect.build + overview._to_worker + worker.run_end + waits 端到端测试。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self._env = mock.patch.dict("os.environ", {
+            "LABMON_STATE": str(self.d / "state"),
+            "LABMON_HOSTS": str(self.d / "hosts.toml"),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        })
+        self._env.start()
+        (self.d / "hosts.toml").write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def _cfg(self) -> dict:
+        return {
+            "id": "p-skew", "title": "Skew Test", "interval": 60, "refresh": 60,
+            "history_hours": 24, "hide_done_hours": 24,
+            "hosts": [{"id": "h1", "label": "S1", "ssh": "u@192.0.2.1", "transport": "ssh",
+                       "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"}],
+            "queues": [{"id": "q1", "name": "车道 1", "host": "h1", "type": "gpu_queue",
+                        "discover": False, "root": "/data/p", "jobs": "jobs.txt"}],
+            "groups": [], "auto_groups": False, "markers": [],
+            "alerts": {"stale_min": 5, "log_silent_min": 60, "gpu_idle_util": 5, "gpu_idle_min": 30},
+        }
+
+    def _ts_str(self, ts: float) -> str:
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S+0000")
+
+    def _probe(self, t: float, jobs: list[str], marks: dict, cur: list[dict], log_tail: list[str]) -> dict:
+        return {"h1": ({
+            "t": t, "gpus": [{"i": 0, "util": 80, "mem_used": 4000, "mem_total": 24000}],
+            "mem": {"used": 8, "total": 64}, "disk": {}, "checks": {},
+            "queues": {"q1": {
+                "jobs": [{"name": n, "est_min": 80} for n in jobs],
+                "marks": marks, "current": cur, "log_tail": log_tail,
+                "lock_alive": True, "paused": None, "worker": None,
+            }},
+        }, None)}
+
+    def _run_finished_batch(self, cfg: dict, out: Path, now: float, names: list[str], end_prog: str) -> tuple[dict, list[str]]:
+        marks, log_tail = {}, []
+        for i, n in enumerate(names):
+            t0 = now - 30000 + i * 5000
+            t1 = t0 + 80 * 60
+            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": end_prog, "log_mtime": t1 - 60}]
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t1
+            log_tail.append(f"{self._ts_str(t1)} 完成 {n}")
+            C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        return marks, log_tail
+
+    def test_collect_clamps_90_182_skew_and_emits_throttled_alert(self):
+        cfg, out = self._cfg(), self.d / "out_skew"
+        now = time.time()
+        done_jobs = ["train_seed0", "train_seed1", "train_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, done_jobs, "PROGRESS 90/182")
+        run_t0 = now - 75 * 60
+        all_jobs = done_jobs + ["train_seed3"]
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 train_seed3")
+        c1 = [{"name": "train_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 45/182", "log_mtime": now - 35 * 60}]
+        c2 = [{"name": "train_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 85/182", "log_mtime": now}]
+        C.build(cfg, self._probe(now, all_jobs, marks, c1, log_tail), out, {"ok": True})
+        snap = C.build(cfg, self._probe(now, all_jobs, marks, c2, log_tail), out, {"ok": True})
+        j3 = next(j for j in snap["jobs"] if j["id"] == "train_seed3")
+        self.assertEqual(j3["eta_source"], "进度（按历史校验）")
+        self.assertFalse(C.eta_by_progress(j3["eta_source"]))
+        self.assertLessEqual(j3["remaining_min"], 18.0)
+        al = [a for a in snap["alerts"] if a["key"] == "progress_skew:q1:train"]
+        self.assertEqual(len(al), 1)
+        self.assertEqual(al[0]["to"], "agent")
+        sf = self.d / "wait_state.json"
+        self.assertEqual(WA._new_alerts(sf, {al[0]["key"]: al[0]["msg"]}, now), ["progress_skew:q1:train"])
+        self.assertEqual(WA._new_alerts(sf, {al[0]["key"]: al[0]["msg"]}, now + 300), [])
+
+    def test_collect_and_worker_preserve_uniform_slow_task(self):
+        cfg, out = self._cfg(), self.d / "out_slow"
+        now = time.time()
+        done_jobs = ["eval_seed0", "eval_seed1", "eval_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, done_jobs, "PROGRESS 100/100")
+        run_t0 = now - 40 * 60
+        all_jobs = done_jobs + ["eval_seed3"]
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 eval_seed3")
+        c1 = [{"name": "eval_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 12/100", "log_mtime": now - 20 * 60}]
+        c2 = [{"name": "eval_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 25/100", "log_mtime": now}]
+        C.build(cfg, self._probe(now, all_jobs, marks, c1, log_tail), out, {"ok": True})
+        snap = C.build(cfg, self._probe(now, all_jobs, marks, c2, log_tail), out, {"ok": True})
+        j3 = next(j for j in snap["jobs"] if j["id"] == "eval_seed3")
+        self.assertTrue(C.eta_by_progress(j3["eta_source"]))
+        self.assertTrue(j3.get("eta_verified"))
+        self.assertGreater(j3["remaining_min"], 100.0)
+        self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))
+
+    def test_worker_same_dur_and_run_end_clamp_vs_verified(self):
+        hist = [
+            {"project": "p1", "name": "run_seed0", "gpu": "A100", "rc": "0", "min": 78.0, "est_min": 80, "t": 1000, "conc": 1},
+            {"project": "p1", "name": "run_seed1", "gpu": "A100", "rc": "0", "min": 80.0, "est_min": 80, "t": 2000, "conc": 1},
+            {"project": "p1", "name": "run_seed2", "gpu": "A100", "rc": "0", "min": 82.0, "est_min": 80, "t": 3000, "conc": 1},
+        ]
+        d = W.same_dur(hist, {"name": "run_seed3", "project": "p1"}, 80, 1)
+        self.assertEqual(d["hist_n"], 3)
+        self.assertEqual(d["hist_max"], 82.0)
+        with mock.patch.object(W, "HOME", str(self.d / "wh")):
+            w = W.Worker("h1", str(self.d / "wh"))
+            w.hist = hist
+            w.info = {"gpus": [{"uuid": "GPU-0", "name": "A100"}]}
+            j = {"name": "run_seed3", "project": "p1", "kind": "slot", "t0": 10000.0, "gpus": ["GPU-0"], "est_min": 80}
+            now = 10000.0 + 40 * 60
+            Path(w.p.eta).parent.mkdir(parents=True, exist_ok=True)
+            Path(w.p.eta).write_text(json.dumps({"t": now, "jobs": {"p1|run_seed3": 10000.0 + 160 * 60}, "prog": ["p1|run_seed3"]}), encoding="utf-8")
+            w.load_eta()
+            end_clamped = w.run_end(j, now)
+            self.assertLessEqual(end_clamped, 10000.0 + 105 * 60)
+            Path(w.p.eta).write_text(json.dumps({"t": now + 1, "jobs": {"p1|run_seed3": 10000.0 + 160 * 60}, "prog": ["p1|run_seed3"], "verified": ["p1|run_seed3"]}), encoding="utf-8")
+            w.eta_m = None
+            w.load_eta()
+            self.assertEqual(w.run_end(j, now), 10000.0 + 160 * 60)
+
+    def test_overview_to_worker_propagates_verified_flag(self):
+        projects = [{"id": "p1", "running": [
+            {"id": "eval_seed3", "eta_ts": 10000.0 + 160 * 60, "eta_source": "近期速度", "eta_verified": True},
+            {"id": "train_seed3", "eta_ts": 10000.0 + 90 * 60, "eta_source": "进度（按历史校验）"},
+        ]}]
+        _, for_host = OV._to_worker(projects, 10000.0, {}, {}, pool_map={})
+        out = for_host({"id": "h1", "transport": "ssh", "ssh": "u@192.0.2.1"})
+        eta_doc = out["eta.json"]
+        self.assertIn("p1|eval_seed3", eta_doc["prog"])
+        self.assertEqual(eta_doc["verified"], ["p1|eval_seed3"])
+        self.assertNotIn("p1|train_seed3", eta_doc["prog"])

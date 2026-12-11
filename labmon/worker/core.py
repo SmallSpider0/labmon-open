@@ -105,7 +105,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.dep_miss_far = set()             # dep_miss 里只经远端多跳到达、按同伴上报计时的键（dep_state，#870）：参与判定但不写进状态
         self.dep_board_ends, self.dep_board_stale, self.dep_board_lanes = {}, {}, []   # 看板中转依赖的预计结束、陈旧任务过期秒数与外部车道（#731）
         self.deps_board_m, self.deps_board_raw, self.deps_board_ok = None, None, False  # deps_board.json 的 fsig 缓存与最近原始字典
-        self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推的（load_eta）
+        self.eta, self.eta_prog, self.eta_verified, self.eta_t, self.eta_m = {}, set(), set(), 0, None   # 看板写来的运行中任务预计结束与其中按进度外推/历史进度已校验均匀的（load_eta）
         self._lease_dl = None                 # 上一轮 sched.json 生效的外租机租期截止时刻（变了才记 override 事件，供项目页时间线画租期截止带，#421）
         self.hacc, self.hcacc, self.hacc_at = None, None, None  # 跑完的任务两层衰减用量的累加（hist_share 的项目层/人层 DecayAcc）与跟到的历史 (对象, (v, base))
         self.hlast, self.hlast_at = {}, None  # 各任务最近一次跑完的结果（hist_last）与跟到的历史位置

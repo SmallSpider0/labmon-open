@@ -2281,7 +2281,8 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
                                  "k": round(m / e, 3), "cls": cls, "same": False},
                                 e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN, c_ref=cr_used)
             pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
-            return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other},
+            meta = {"hist_n": len(used), "hist_max": round(e * max(qs), 1)} if (not other and len(used) >= _C.SKEW_MIN_SAMPLES) else {}
+            return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other, **meta},
                             e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
     if other:
@@ -2295,8 +2296,9 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
                          "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
                         max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN, c_ref=cr_same)
     m = statistics.median(ms)
+    meta = {"hist_n": len(same), "hist_max": round(max(ms), 1)} if len(same) >= _C.SKEW_MIN_SAMPLES else {}
     return with_cut({"min": m, "src": "同类近 %d 次%s实际用时%s" % (len(same), par, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
-                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
+                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True, **meta}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
 
 
 def ratio_dur(hs, r, e, k, ix, other=False):
@@ -3150,11 +3152,12 @@ class SchedMixin:
         return f
 
     def load_eta(self):
-        """看板写来的运行中任务预计结束 {"t": 写的时刻, "jobs": {"项目|任务": 时刻}, "prog": ["项目|任务", …]}（项目看板算的；prog 是其中真正按日志进度外推的，#149）；文件变了才重读。"""
+        """看板写来的运行中任务预计结束 {"t": 写的时刻, "jobs": {"项目|任务": 时刻}, "prog": ["项目|任务", …], "verified": ["项目|任务", …]}（项目看板算的；
+        prog 是其中真正按日志进度外推的，#149；verified 是看板已凭历史进度档案确认刻度均匀的，豁免 worker 侧兜底夹逼，#980）；文件变了才重读。"""
         try:
             m = _C.fsig(self.p.eta)
         except OSError:
-            self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None
+            self.eta, self.eta_prog, self.eta_verified, self.eta_t, self.eta_m = {}, set(), set(), 0, None
             return
         if m != self.eta_m:
             try:
@@ -3162,17 +3165,35 @@ class SchedMixin:
             except ValueError:
                 d = {}
             p = d.get("prog")
-            self.eta, self.eta_prog, self.eta_t, self.eta_m = d.get("jobs") or {}, set(p) if isinstance(p, list) else set(), d.get("t") or 0, m
+            v = d.get("verified")
+            self.eta = d.get("jobs") or {}
+            self.eta_prog = set(p) if isinstance(p, list) else set()
+            self.eta_verified = set(v) if isinstance(v, list) else set()
+            self.eta_t, self.eta_m = d.get("t") or 0, m
 
     def run_end(self, j, now):
-        """运行中任务的预计结束：看板写来的（任务开始后写的才算这一次）、否则 开始 + 累计挂起 + 预计时长；超了预计的剩余按 overrun_left 估（已跑不含挂起的 20%、至少 10 分钟，#149），
-        不当“马上结束”。时长不明的（没估时也没有同类历史）为 None。
+        """运行中任务的预计结束：看板写来的（任务开始后写的才算这一次；未由看板证实进度均匀时按同类稳定历史经 pure.clamp_progress_eta 兜底夹逼，#980）、
+        否则 开始 + 累计挂起 + 预计时长；超了预计的剩余按 overrun_left 估（已跑不含挂起的 20%、至少 10 分钟，#149），不当“马上结束”。
+        时长不明的（没估时也没有同类历史）为 None。
         占位任务不看看板写来的（它没有日志进度，看板的就是推演的回声）；写了 after= 的等的都已结束时算现在（它下一次检查就放行）。"""
         hold = _C.is_hold(j["name"])
-        e = None if hold else self.eta.get("%s|%s" % (j.get("project"), j["name"]))
-        d = self.req_dur(j, self.k_of(j))
+        ek = "%s|%s" % (j.get("project"), j["name"])
+        e = None if hold else self.eta.get(ek)
+        k_val = self.k_of(j)
+        d = self.req_dur(j, k_val)
         sus = _M.job_sus(j, now)
-        end = e if e and self.eta_t >= j["t0"] else j["t0"] + sus + d * 60 if d is not None else None
+        if e and self.eta_t >= j["t0"]:
+            if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
+                d_info = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val)
+                if d_info and d_info.get("same") and (d_info.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES:
+                    clamped, hit = _C.clamp_progress_eta(
+                        max(0.0, now - j["t0"] - sus), e - now,
+                        d_info["min"] * 60.0, (d_info.get("hist_max") or d_info["min"]) * 60.0, d_info["hist_n"])
+                    if hit:
+                        e = now + clamped
+            end = e
+        else:
+            end = j["t0"] + sus + d * 60 if d is not None else None
         if end is None or end > now:
             return end
         return now if hold and _DP.dep_keys(j) else now + _C.overrun_left(max(0.0, now - j["t0"] - sus))

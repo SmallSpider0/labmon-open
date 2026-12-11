@@ -89,6 +89,9 @@ labmon worker rm <pool[:<池id>]|主机> <目录> <清单>            # 摘除�
   - PyTorch Lightning：在 `Callback.on_train_epoch_end`（或长 epoch 的 `on_train_batch_end`）打印 `PROGRESS {trainer.current_epoch + 1}/{trainer.max_epochs}`；
   - HuggingFace `Trainer`：在 `TrainerCallback` 仅主进程（`state.is_world_process_zero`）打印 `PROGRESS {state.global_step}/{state.max_steps}`。
 - **多折 / 多阶段**：优先拆成多行并用 `after=` 串联；单任务串联时采用贯穿全程、只增不减的累计进度（如 `PROGRESS 120/196 [fold=3]`），不得每阶段归 1。
+- **多阶段刻度须与墙钟耗时大致同权**：看板按线性速度外推到总分母 `N`，若把耗时极短的轻量收尾/验证/导出/打包阶段按步数 1:1 计入总分母，会在重训练尾声把仅剩几分钟的任务错误外推成还剩 ~1 小时并拖偏整条队列排期（且连续触发 `progress_skew:` 提醒）。轻量收尾/验证/导出阶段应折叠为 **1–2 个刻度**，禁止与重训练 1:1 等权拼接：
+  - 正例：90 epoch 重训练（占 ~97% 墙钟）+ 90 个文件轻量导出/验证（占 ~1% 墙钟）→ 设 `tot = 92`，训练打印 `PROGRESS 1/92` … `90/92`，验证完打印 `91/92`，导出完打印 `92/92`；
+  - 反例：直接把 90 步训练与 90 步轻量导出等权拼成 `tot = 182`（训练跑完 78 分钟才到 `90/182`，或直接停在 `90/182` 退出、尾部 2 分钟瞬跳到 `182/182`）。
 
 ## 估计：会话自行设定
 
