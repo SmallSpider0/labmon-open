@@ -37,11 +37,44 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: flake8（只查 F 类）
+      - name: flake8（只查 F 类，试行期与 ruff 并跑防退化）
         id: flake8
         run: |
           python -m pip install --quiet flake8
           python -m flake8 --select=F --max-line-length=200 labmon tools
+      - name: ruff（全仓 Py3.11 + 远端/脚本集 Py3.8，覆盖 F 类规则）
+        id: ruff
+        run: |
+          python -m pip install --quiet ruff
+          ruff check labmon tools
+          ruff check --target-version py38 --select F \
+            labmon/worker \
+            labmon/labmon_worker.py \
+            labmon/labmon_ephemeral.py \
+            labmon/labmon_agent.py \
+            labmon/probe.py \
+            labmon/state.py \
+            tools/issue_watch.py \
+            tools/py38_smoke.py
+      - name: 安装包构建与隔离导入校验（pyproject.toml 子包与静态资产）
+        id: pkg-install
+        run: |
+          TMP_VENV="$(mktemp -d)"
+          trap 'rm -rf "$TMP_VENV"' EXIT
+          python -m venv "$TMP_VENV"
+          "$TMP_VENV/bin/pip" install --quiet --no-deps .
+          (
+            cd /tmp
+            "$TMP_VENV/bin/python" -I "$GITHUB_WORKSPACE/tools/check_installed_pkg.py" --repo-root "$GITHUB_WORKSPACE"
+            "$TMP_VENV/bin/labmon" --help >/dev/null
+          )
+      - name: pyright 三边界试跑观测（权限投影 / 协议解码 / 调度准入，非阻塞）
+        id: pyright-trial
+        if: matrix.python-version == '3.11'
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet pyright
+          pyright -p pyrightconfig.json
       - name: 离线快测（small,medium）
         id: fast-tests
         env:
@@ -70,12 +103,18 @@ jobs:
         if: always()
         env:
           FLAKE8_OUTCOME: ${{ steps.flake8.outcome }}
+          RUFF_OUTCOME: ${{ steps.ruff.outcome }}
+          PKG_OUTCOME: ${{ steps.pkg-install.outcome }}
+          PYRIGHT_OUTCOME: ${{ steps.pyright-trial.outcome }}
           TESTS_OUTCOME: ${{ steps.fast-tests.outcome }}
           SIM_OUTCOME: ${{ steps.sim.outcome }}
         run: |
           python3 -I tools/ci_summary.py write-fast-gate \
             --output tests/.fast-gate.json \
             --flake8-outcome "$FLAKE8_OUTCOME" \
+            --ruff-outcome "$RUFF_OUTCOME" \
+            --pkg-outcome "$PKG_OUTCOME" \
+            --pyright-outcome "$PYRIGHT_OUTCOME" \
             --tests-outcome "$TESTS_OUTCOME" \
             --sim-outcome "$SIM_OUTCOME"
       - name: 上传 fast 报告产物
@@ -205,5 +244,7 @@ jobs:
       # 总控后台挂的 tools/issue_watch.py 在本机的系统 Python（3.8）上跑，经 labmon.state（复用 worker.pure）读写状态
       - name: Python 3.8 编译并跑 tools/issue_watch.py
         run: |
-          python -m py_compile tools/issue_watch.py labmon/state.py labmon/worker/pure.py
+          python -m py_compile tools/issue_watch.py tools/py38_smoke.py labmon/state.py labmon/worker/pure.py
           LABMON_STATE="$(mktemp -d)" python -I tools/issue_watch.py seen
+      - name: Python 3.8 真实入口无副作用冒烟（worker / probe / agent / ephemeral）
+        run: python tools/py38_smoke.py

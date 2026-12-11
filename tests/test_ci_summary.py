@@ -203,6 +203,8 @@ class CiSummarySmallTest(SmallTest):
             ("missing_large_report", "success", "failure", base_fast, base_gate, None, "缺少 tests-large 报告"),
             ("missing_gate", "failure", "success", base_fast, None, base_large, "缺少 tests-fast 门控标记"),
             ("flake8_failed", "failure", "success", base_fast, {**base_gate, "flake8_ok": False}, base_large, "flake8 检查未通过"),
+            ("ruff_failed", "failure", "success", base_fast, {**base_gate, "ruff_ok": False}, base_large, "ruff 检查未通过"),
+            ("pkg_failed", "failure", "success", base_fast, {**base_gate, "pkg_ok": False}, base_large, "安装包导入校验未通过"),
             ("sim_failed", "failure", "success", base_fast, {**base_gate, "sim_ok": False}, base_large, "sim（20 种子不变量模拟）未通过"),
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -288,15 +290,33 @@ class CiSummarySmallTest(SmallTest):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = CS.main([
                     "write-fast-gate", "--output", str(gate_p),
-                    "--flake8-outcome", "success", "--tests-outcome", "success", "--sim-outcome", "success",
+                    "--flake8-outcome", "success", "--ruff-outcome", "success",
+                    "--pkg-outcome", "success", "--pyright-outcome", "failure",
+                    "--tests-outcome", "success", "--sim-outcome", "success",
                 ])
             self.assertEqual(rc, 0)
-            self.assertTrue(json.loads(gate_p.read_text(encoding="utf-8"))["sim_ok"])
+            gate_data = json.loads(gate_p.read_text(encoding="utf-8"))
+            self.assertTrue(gate_data["sim_ok"])
+            self.assertTrue(gate_data["ruff_ok"])
+            self.assertTrue(gate_data["pkg_ok"])
+            self.assertEqual(gate_data["pyright_trial"], "failure")
+
+            # pyright 试跑失败不阻断门控，仅展示观测状态
+            p_f = _write_json(Path(td) / "f.json", _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}]))
+            p_l = _write_json(Path(td) / "l.json", _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.2, "status": "passed"}]))
+            rc_s, md_s, errs_s = CS.evaluate_and_summarize(
+                python_version="3.11", fast_result="success", large_result="success",
+                fast_report_path=p_f, fast_gate_path=gate_p, large_report_path=p_l,
+            )
+            self.assertEqual((rc_s, errs_s), (0, []))
+            self.assertIn("试跑观测（非阻塞）：`pyright` 三边界", md_s)
 
         text = CHECKS_YML.read_text(encoding="utf-8")
         for needle in (
             "name: checks", "tests-fast:", "tests-large:", "  tests:", "  worker-py38:",
             'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
+            "ruff check labmon tools", "ruff check --target-version py38 --select F",
+            "tools/check_installed_pkg.py", "pyright -p pyrightconfig.json", "tools/py38_smoke.py",
             "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified",
             "include-hidden-files: true", "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):

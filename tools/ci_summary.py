@@ -36,13 +36,22 @@ def write_fast_gate(
     flake8_outcome: str,
     tests_outcome: str,
     sim_outcome: str,
-) -> dict[str, bool]:
+    ruff_outcome: str | None = None,
+    pkg_outcome: str | None = None,
+    pyright_outcome: str | None = None,
+) -> dict[str, Any]:
     """按各步骤真实 outcome 写出 fast 门控标记，绝不在失败/跳过时置 true。"""
-    payload = {
+    payload: dict[str, Any] = {
         "flake8_ok": str(flake8_outcome).strip().lower() == "success",
         "tests_ok": str(tests_outcome).strip().lower() == "success",
         "sim_ok": str(sim_outcome).strip().lower() == "success",
     }
+    if ruff_outcome is not None and str(ruff_outcome).strip() != "":
+        payload["ruff_ok"] = str(ruff_outcome).strip().lower() == "success"
+    if pkg_outcome is not None and str(pkg_outcome).strip() != "":
+        payload["pkg_ok"] = str(pkg_outcome).strip().lower() == "success"
+    if pyright_outcome is not None and str(pyright_outcome).strip() != "":
+        payload["pyright_trial"] = str(pyright_outcome).strip().lower()
     _write_utf8_lf(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return payload
 
@@ -316,13 +325,23 @@ def format_ci_summary_md(
 
     gate_flake8 = "PASS" if (fast_gate and fast_gate.get("flake8_ok") is True) else "FAIL"
     gate_sim = "PASS" if (fast_gate and fast_gate.get("sim_ok") is True) else "FAIL"
+    gate_parts = [f"flake8={gate_flake8}"]
+    if fast_gate and "ruff_ok" in fast_gate:
+        gate_parts.append(f"ruff={'PASS' if fast_gate.get('ruff_ok') is True else 'FAIL'}")
+    if fast_gate and "pkg_ok" in fast_gate:
+        gate_parts.append(f"pkg={'PASS' if fast_gate.get('pkg_ok') is True else 'FAIL'}")
+    gate_parts.append(f"sim={gate_sim}")
     lines.extend([
         "| 指标 | 数值 |",
         "|---|---|",
         f"| 发现并选中用例数（fast + large） | {merged['selected_total']} / {merged['discovered_total']}（{merged['fast_selected']} + {merged['large_selected']}） |",
         f"| 执行结果记录数（通过 / 跳过 / 失败 / 错误） | {merged['total']}（{merged['passed']} / {merged['skipped']} / {merged['failed']} / {merged['errors']}） |",
-        f"| 门控：`flake8` / `sim (20 seeds)` | {gate_flake8} / {gate_sim} |",
+        f"| 门控：`{' / '.join(gate_parts)}` | {' / '.join(p.split('=', 1)[1] for p in gate_parts)} |",
         f"| 累计耗时 / 并行估算墙钟 | {merged['sum_duration_s']:.2f}s / {merged['wall_duration_s']:.2f}s |",
+    ])
+    if fast_gate and fast_gate.get("pyright_trial"):
+        lines.append(f"| 试跑观测（非阻塞）：`pyright` 三边界 | `{fast_gate['pyright_trial']}` |")
+    lines.extend([
         "",
         "### 按尺寸耗时汇总（按结果记录）",
         "",
@@ -422,6 +441,10 @@ def evaluate_and_summarize(
     if fast_gate is not None:
         if fast_gate.get("flake8_ok") is not True:
             errors.append("tests-fast 的 flake8 检查未通过")
+        if "ruff_ok" in fast_gate and fast_gate.get("ruff_ok") is not True:
+            errors.append("tests-fast 的 ruff 检查未通过")
+        if "pkg_ok" in fast_gate and fast_gate.get("pkg_ok") is not True:
+            errors.append("tests-fast 的安装包导入校验未通过")
         if "tests_ok" in fast_gate and fast_gate.get("tests_ok") is not True:
             errors.append("tests-fast 的 small,medium 测试步骤未通过")
         if fast_gate.get("sim_ok") is not True:
@@ -468,6 +491,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--flake8-outcome", required=True, help="flake8 步骤 outcome")
     p_gate.add_argument("--tests-outcome", required=True, help="small,medium 测试步骤 outcome")
     p_gate.add_argument("--sim-outcome", required=True, help="sim 模拟步骤 outcome")
+    p_gate.add_argument("--ruff-outcome", default="", help="可选：ruff 步骤 outcome")
+    p_gate.add_argument("--pkg-outcome", default="", help="可选：安装包导入校验步骤 outcome")
+    p_gate.add_argument("--pyright-outcome", default="", help="可选：pyright 三边界试跑观测 outcome（非阻塞）")
 
     p_sum = sub.add_parser("summarize", help="合并 fast/large 报告并执行门控断言")
     p_sum.add_argument("--python-version", required=True, help="Python 版本标签，如 3.11")
@@ -490,6 +516,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             flake8_outcome=args.flake8_outcome,
             tests_outcome=args.tests_outcome,
             sim_outcome=args.sim_outcome,
+            ruff_outcome=args.ruff_outcome or None,
+            pkg_outcome=args.pkg_outcome or None,
+            pyright_outcome=args.pyright_outcome or None,
         )
         print(f"已写入 fast 门控标记：{json.dumps(payload, ensure_ascii=False)}")
         return 0
