@@ -513,6 +513,34 @@ module.exports = function register(ctx) {
     ok(grp.length === 3 && grp[0].rows.length === 2 && grp[1].rows.length === 1 && grp[2].rows[0].kind === "dep",
       "同日同主机同项目 wait 跨多机交错聚合且不打乱高价值事件：" + JSON.stringify(grp.map(g => g.rows.length)));
   });
+  ta("overview", "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录", async () => {
+    const ctx = ovCtx(OV, []);
+    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    // 1. 从默认关键动态（无显式 view）选队列分类，显式保留 view=key；清分类回到简洁 #/log
+    run(ctx, 'location.hash = "#/log"; logSet({cat: "queue"})');
+    let h1 = run(ctx, "location.hash");
+    ok(h1.includes("cat=queue") && h1.includes("view=key"), "默认关键动态选细分分类应保留 view=key：" + h1);
+    run(ctx, 'logSet({cat: ""})');
+    ok(run(ctx, "location.hash") === "#/log", "清除分类后回到简洁 #/log：" + run(ctx, "location.hash"));
+    // 2. 从旧链接 #/log?cat=queue 改主机筛选不强塞 view=key，保留旧链接 all 语义
+    run(ctx, 'location.hash = "#/log?cat=queue"; logSet({host: "srv-a"})');
+    let h2 = run(ctx, "location.hash");
+    ok(h2.includes("cat=queue") && h2.includes("host=srv-a") && !h2.includes("view=key"), "旧 cat 链接加筛选应保留 all 语义：" + h2);
+    // 3. 时间窗增量刷新（mode="new"）剔除已滑出窗口下界的旧行，同时保留仍在窗口内的更早分页行
+    const winStart = NOW - 86400;
+    run(ctx, `location.hash = "#/log?days=1"; LOG = {key: "days=1", rows: [
+      {t: ${winStart + 600}, kind: "host_down", host: "srv-a", msg: "窗口内分页行"},
+      {t: ${winStart - 120}, kind: "host_down", host: "srv-a", msg: "已滑出窗口旧行"},
+    ], cats: {link: 2}, views: {key: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated - 1};`);
+    run(ctx, `etagFetch = async () => ({notModified: false, body: {
+      rows: [{t: ${NOW - 10}, kind: "op_done", host: "srv-a", msg: "刚来的新行"}],
+      since: ${winStart}, more: false, view: "key", cats: {link: 1, op: 1}, views: {key: 2, all: 2}
+    }});`);
+    await run(ctx, 'logLoad({days: "1"}, "new")');
+    const msgs = run(ctx, "LOG.rows.map(r => r.msg)");
+    ok(msgs.includes("刚来的新行") && msgs.includes("窗口内分页行") && !msgs.includes("已滑出窗口旧行"),
+      "时间窗增量刷新应剔除过期行并保留窗口内分页行：" + JSON.stringify(msgs));
+  });
   t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
     const nRows = [
       {t: NOW - 10, kind: "notify", category: "host_lease", channel: "bark", result: "sent", sent: true, suppressed: false, code: "ok",

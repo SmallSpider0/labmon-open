@@ -489,7 +489,7 @@ document.addEventListener("click", e => {
   if (lg) {                                      // 记录页：切换视图、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
-    if (k === "view") { const v = lg.dataset.v; return logSet({view: v === "key" ? "" : v}); }
+    if (k === "view") return logSet({view: lg.dataset.v});
     if (k === "rm") {
       const rmK = lg.dataset.k;
       return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
@@ -505,7 +505,7 @@ document.addEventListener("click", e => {
   const rf = e.target.closest?.("[data-rf]");
   if (rf) return route().kind === "log" ? logSet({host: rf.dataset.rf}) : nav(logHref({host: rf.dataset.rf}));   // 记录里的服务器小签：只看它的
   const rto = e.target.closest?.("[data-rto]");
-  if (rto) return route().kind === "log" ? logSet({cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
+  if (rto) return route().kind === "log" ? logSet({view: "", cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
   const dn = e.target.closest?.("[data-dnav]");
   if (dn) return stepDrw(+dn.dataset.dnav);
   const rt = e.target.closest?.("[data-rtab]");

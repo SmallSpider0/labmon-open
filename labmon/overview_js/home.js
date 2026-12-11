@@ -5,7 +5,12 @@ const LOGN = 200, LOG_CATS_TTL_MS = 60000;
 const LOG_VIEWS = [["key", "关键动态"], ["alerts", "异常与提醒"], ["ops", "运维与变更"], ["all", "全部原始"]];
 const LOG_DAYS = [["1", "近 24 小时"], ["7", "近 7 天"], ["30", "近 30 天"]];
 const logEffView = f => f.view || (f.cat ? "all" : "key");
-let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
+const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
+  ? j.since
+  : f.since ? (+f.since || 0)
+  : f.days ? Math.max(0, Math.floor(Date.now() / 60000) * 60 - (+f.days || 0) * 86400)
+  : 0;
+let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
@@ -21,12 +26,20 @@ async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是�
   try {
     const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
     if (res.notModified) {
-      unchanged = true;
+      const minT = logSince(f);
+      if (minT && L.rows?.some(e => e.t < minT)) {
+        L.rows = L.rows.filter(e => e.t >= minT);
+        L.since = minT;
+      } else {
+        unchanged = true;
+      }
       if (q.cats) L.catsAt = Date.now();
       L.err = null;
     } else {
-      const j = res.body, seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
-      L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      const j = res.body, minT = logSince(f, j), seen = new Set();
+      const all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
+      L.rows = all.filter(e => (!minT || e.t >= minT) && !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      L.since = minT;
       if (mode !== "new") L.more = j.more;
       if (j.view) L.view = j.view;
       if (j.cats) { L.cats = j.cats; L.catsAt = Date.now(); }
@@ -43,7 +56,13 @@ function logSet(ch) {
   if (!("q" in ch) || ch.q !== (LGQ ?? "").trim()) LGQ = null;       // 打字触发的保留原样（含末尾空格），别处改的以地址为准
   if (document.activeElement?.id === "lgq") FFOCUS = "lgq";
   clearTimeout(LGT);
-  nav(logHref({...route().f, ...ch}));
+  const cur = route().f || {}, nxt = {...cur, ...ch};
+  if (nxt.cat && !("view" in ch) && !nxt.view) {
+    const eff = logEffView(cur);                                     // 从默认关键动态选细分分类时显式保留当前有效主视图，避免隐式退回 all（#939）
+    if (eff && eff !== "all") nxt.view = eff;
+  }
+  if (!nxt.cat && nxt.view === "key") delete nxt.view;               // 无 cat 时默认即 key，保持 #/log 地址简洁
+  nav(logHref(nxt));
 }
 // 顶栏主视图选项卡：收敛为 4 个高频视角（默认关键动态，全部原始保留全量，#939），条数是同样筛选（服务器、人、时间窗、关键字）下各主视图可见条数
 function logTabs(f) {

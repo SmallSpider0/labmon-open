@@ -2430,6 +2430,19 @@ class Handler(BaseHTTPRequestHandler):
         rver = (rec_sig, vis_ver)
         packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
         if packed is None:
+            def _build_body(cur_who: U.Ident, cur_rows: list[dict], cur_cats, cur_views) -> bytes:
+                ev_v = U.event_view(cur_who)
+                payload: dict = {
+                    "rows": [ev_v(e) for e in cur_rows[:n]],
+                    "more": len(cur_rows) > n,
+                    "view": eff_view,
+                    "cats": cur_cats,
+                    "views": cur_views,
+                }
+                if since_ts > 0:
+                    payload["since"] = since_ts
+                return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
             for _attempt in range(2):
                 f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
                          to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
@@ -2448,28 +2461,21 @@ class Handler(BaseHTTPRequestHandler):
                     rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
                     rver = (rec_sig, vis_ver)
                     continue
-                ev_v = U.event_view(who)
-                raw = json.dumps({
-                    "rows": [ev_v(e) for e in rows[:n]],
-                    "more": len(rows) > n,
-                    "view": eff_view,
-                    "cats": cats,
-                    "views": views,
-                }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
+                packed = _pack_response(_build_body(who, rows, cats, views))
                 if records_sig() == rec_sig and _vis_cache_parts(who)[1] == vis_ver:
                     _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
                 break
             else:
-                ev_v = U.event_view(who)
-                raw = json.dumps({
-                    "rows": [ev_v(e) for e in rows[:n]],
-                    "more": len(rows) > n,
-                    "view": eff_view,
-                    "cats": cats,
-                    "views": views,
-                }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                packed = _pack_response(raw)
+                try:
+                    who = U.check(self.headers, "read")
+                except U.Denied as x:
+                    return self._json(x.code, {"error": x.msg})
+                f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
+                         to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
+                cats = Counter() if has_cats else None
+                views = Counter() if has_cats else None
+                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+                packed = _pack_response(_build_body(who, rows, cats, views))
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_overview_json(self, who: U.Ident, path: str):

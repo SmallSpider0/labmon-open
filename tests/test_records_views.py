@@ -154,6 +154,9 @@ class RecordsHttpPrivacyAndCacheTest(MediumTest):
         st, _, d_qcat = _http_json("127.0.0.1", self.port, "/records.json?cat=queue", self.tok_amy)
         self.assertEqual((st, d_qcat["view"]), (200, "all"))
         self.assertEqual(len([r for r in d_qcat["rows"] if r["kind"] == "wait"]), 2)
+        st, _, d_days = _http_json("127.0.0.1", self.port, "/records.json?days=1", self.tok_amy)
+        self.assertEqual(st, 200)
+        self.assertGreater(d_days.get("since", 0), 0)
         for bad in ("/records.json?view=bad", "/records.json?days=0", "/records.json?days=999", "/records.json?since=-1"):
             self.assertEqual(_http_json("127.0.0.1", self.port, bad, self.tok_amy)[0], 400)
 
