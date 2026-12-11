@@ -2195,11 +2195,32 @@ def run_tot(running, eta, eta_t, prog=()):
     return out
 
 
-def with_cut(d, hi=None, why=None, m=_C.DUR_MARGIN):
+def _sample_c_ref(rows):
+    """命中样本实际同卡并发度基准（中位数，夹紧至 [1.0, CONC_MAX]；无 conc 或 <= 1.05 按 1.0，#962）。"""
+    cs = [c for c in map(rec_conc, rows or ()) if c is not None]
+    if not cs:
+        return 1.0
+    m = max(1.0, min(float(_C.CONC_MAX), float(statistics.median(cs))))
+    return round(m, 2) if m > 1.05 else 1.0
+
+
+def dur_c_ref(d):
+    """提取 duration() 返回字典中的参考并发度 c_ref（唯一实现，缺省或无效按 1.0，#962）。"""
+    if isinstance(d, dict):
+        v = d.get("c_ref")
+        if _num_ok(v) and float(v) > 1.05:
+            return min(float(_C.CONC_MAX), float(v))
+    return 1.0
+
+
+def with_cut(d, hi=None, why=None, m=_C.DUR_MARGIN, c_ref=1.0):
     """给 duration 的结果补上截止前的准入用的时长（分钟，已含余量）cut 与说明 cut_src（#139）：中间值 × 余量 m；
-    同类历史给的再与 hi（同类挑出的那几次里最长的，why 是它的说法）取大——同类波动大时中间值 × 1.2 盖不住慢的那几次。返回 d。"""
+    同类历史给的再与 hi（同类挑出的那几次里最长的，why 是它的说法）取大——同类波动大时中间值 × 1.2 盖不住慢的那几次。
+    若命中样本测自同卡并发度 c_ref > 1.05，附带可选键 c_ref 供 Processor-Sharing 相对倍率归一化（#962）。返回 d。"""
     c = d["min"] * m
     d["cut"], d["cut_src"] = (hi, "%s（中间值 %.0f）" % (why, d["min"])) if hi is not None and hi > c + 1e-9 else (c, "%.0f × 余量 %g" % (d["min"], m))
+    if _num_ok(c_ref) and float(c_ref) > 1.05:
+        d["c_ref"] = round(min(float(_C.CONC_MAX), float(c_ref)), 2)
     return d
 
 
@@ -2231,53 +2252,84 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
         return None
     cs = [c for c in map(rec_conc, same) if c is not None]
     par = "（同卡并行约 %g 条）" % round(statistics.median(cs), 1) if cs and max(cs) > 1.05 else ""
-    ks = [(h["est_min"], h["min"] / h["est_min"]) for h in same if h.get("est_min")]
+    ks = [(h, h["est_min"], h["min"] / h["est_min"]) for h in same if h.get("est_min")]
     off = None
     if e and ks:
-        cur = [q for x, q in ks if abs(x - e) < 1e-6]     # 估时与现在一样的优先：改过估时后跑过一次就以新的为准
-        qs = cur or [q for _, q in ks]
+        cur = [(h, q) for h, x, q in ks if abs(x - e) < 1e-6]     # 估时与现在一样的优先：改过估时后跑过一次就以新的为准
+        used = cur or [(h, q) for h, _, q in ks]
+        qs = [q for _, q in used]
         q = statistics.median(qs)
         if cur or trusted(q):
+            cr_used = _sample_c_ref([h for h, _ in used])
             if scale is not None:
                 sm = src_model or gpus_of(same)
                 m = e * q * scale
                 return with_cut({"min": m, "src": "由 %s 同类近 %d 次%s实际/估时 ×%.2f 按速度比 ×%.2f 换算" % (sm, len(qs), par, q, scale),
                                  "k": round(m / e, 3), "cls": cls, "same": False},
-                                e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN)
+                                e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN, c_ref=cr_used)
             pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
             return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other},
-                            e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN)
+                            e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
     if other:
         return None
     ms = [h["min"] for h in same]
+    cr_same = _sample_c_ref(same)
     if scale is not None:
         sm = src_model or gpus_of(same)
         m = statistics.median(ms) * scale
         return with_cut({"min": m, "src": "由 %s 同类近 %d 次%s按速度比 ×%.2f 换算%s" % (sm, len(same), par, scale, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
                          "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
-                        max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN)
+                        max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN, c_ref=cr_same)
     m = statistics.median(ms)
     return with_cut({"min": m, "src": "同类近 %d 次%s实际用时%s" % (len(same), par, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
-                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same))
+                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
 
 
 def ratio_dur(hs, r, e, k, ix, other=False):
-    """duration 借别的名字的 实际/估时 那一支（#113）：同 tag › 同名字前缀（GROUP_RE，同看板自动归组）› 同一清单 › 本项目，
+    """duration 借别的名字的 实际/估时 那一支（#113/#962）：同 tag › 同名字前缀（GROUP_RE，同看板自动归组）› 同一清单 › 本项目，
     各档取这一档最近 2×RATIO_N 个里按并行数挑的 RATIO_N 个（near 至少给 2 个），其中能借的（borrowable）至少 2 个才用；
-    比值取各条的中位数（不按时长加权：几条要跑几小时的不主导）。other：hs 是别的型号的记录（#139），截止余量按 CUT_EST_MARGIN。没有为 None。"""
+    比值取各条的中位数（不按时长加权：几条要跑几小时的不主导）。
+    冷启动反方向冲突抑制（#962）：细粒度档已有 1 条完赛样本（或 >=2 条且全部 <1.0 被过滤）且与回退到的粗粒度比值方向冲突时，
+    停用反向粗粒度倍率，将细粒度观测夹紧至 RATIO_OK 后向先验 1.0 等权收缩，同时 cut 守住不低于清单估时 e；
+    0 样本新清单回退「本项目」且比值 >1 时，若 e 显著跳变（>= RATIO_SCALE_MIN_EST、>= 3× 历史估时中位数且 > 历史实测中位数），
+    抑制盲目放大并退回清单估时。other：hs 是别的型号的记录（#139），截止余量按 CUT_EST_MARGIN。没有为 None。"""
     pre = lambda n: (_C.GROUP_RE.match(n or "") or [None])[0]   # noqa: E731 — 名字前缀，没有 _ 或 - 的为 None
     rated, by = ix.tiers(hs)                      # hs 里有估时的行与按 tag、名字前缀、清单分好的组（HistIndex，#598）
     tiers = ([("同 tag %s " % r["tag"], ("tag", r["tag"]))] if r.get("tag") else []) \
         + ([("同前缀 %s " % pre(r["name"]), ("pre", pre(r["name"])))] if pre(r["name"]) else []) \
         + ([("同一清单", ("q", r["root"], r["queue"]))] if r.get("root") and r.get("queue") else []) \
         + [("本项目", None)]
+    sub = None
     for label, tk in tiers:
-        pr = borrowable(near((rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:], k, _C.RATIO_N, 2))
+        raw = near((rated if tk is None else by.get(tk, []))[-2 * _C.RATIO_N:], k, _C.RATIO_N, 2)
+        pr = borrowable(raw)
         if len(pr) >= 2:
             q = statistics.median(h["min"] / h["est_min"] for h in pr)
+            if sub is not None:
+                s_lab, s_rows, q_sub = sub
+                if (q > 1.0 + 1e-6 and q_sub <= 1.0 + 1e-6) or (q < 1.0 - 1e-6 and q_sub >= 1.0 - 1e-6):
+                    q_obs = max(_C.RATIO_OK[0], min(_C.RATIO_OK[1], q_sub))
+                    q_eff = 0.5 * (1.0 + q_obs)
+                    pfx = "别的型号 %s 上" % gpus_of(s_rows) if other else ""
+                    return with_cut(
+                        {"min": e * q_eff, "src": "%s%s冷启动 %d 个样本与%s反向，收缩 实际/估时 ×%.2f" % (pfx, s_lab, len(s_rows), label, q_eff),
+                         "k": round(q_eff, 3), "cls": _C.base_name(r["name"]), "same": False},
+                        hi=e, why="冷启动保守下界（清单估时）", m=_C.CUT_EST_MARGIN, c_ref=_sample_c_ref(s_rows),
+                    )
+            if tk is None and q > 1.0 + 1e-6 and e >= _C.RATIO_SCALE_MIN_EST:
+                est_med = statistics.median(h["est_min"] for h in pr)
+                act_med = statistics.median(h["min"] for h in pr)
+                if e >= est_med * _C.RATIO_SCALE_JUMP and e > act_med:
+                    return with_cut({"min": e, "src": "清单估时", "k": None, "cls": _C.base_name(r["name"]), "same": False},
+                                    m=_C.CUT_EST_MARGIN)
             return with_cut({"min": e * q, "src": "%s%s近 %d 个 实际/估时 ×%.2f" % ("别的型号 %s 上" % gpus_of(pr) if other else "", label, len(pr), q),
-                             "k": round(q, 3), "cls": _C.base_name(r["name"]), "same": False}, m=_C.CUT_EST_MARGIN if other else _C.DUR_MARGIN)
+                             "k": round(q, 3), "cls": _C.base_name(r["name"]), "same": False},
+                            m=_C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=_sample_c_ref(pr))
+        if sub is None and tk is not None and raw:
+            qs_raw = [h["min"] / h["est_min"] for h in raw]
+            if len(raw) == 1 or all(x < 1.0 for x in qs_raw):
+                sub = (label, raw, statistics.median(qs_raw))
     return None
 
 

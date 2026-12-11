@@ -149,7 +149,7 @@ class FitHost:
         # 时长同真放行（queue_durs）：按此刻放一个新任务会遇到的同卡并行数（最空的那张卡，同 k_now；这次假设开的也算）与在跑同类的进度挑记录
         kn = min((1 + sum(1 for j in self.S["jobs"] if not j["hold"] and c["uuid"] in j["gpus"]) for c in self.S["cards"]), default=1)
         d = _S.duration(self.hist, r, self.model(), kn, self.runs(r))
-        x = dict(self.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"]), key="fit:%s" % n, project=r["project"], cut_src=d and "%s；%s" % (d["cut_src"], d["src"]),
+        x = dict(self.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d)), key="fit:%s" % n, project=r["project"], cut_src=d and "%s；%s" % (d["cut_src"], d["src"]),
                  allowed=q["gpus"] if q.get("_host") == self.host else None)
         return r, e, x
 
@@ -427,7 +427,7 @@ def fit(p, names, project=None):
             r = _Q.new_req("queue", None, proj, n)
             e = _S.estimate(hist, r, live=fh.live_cpu(), resets=resets)
             d = _S.duration(hist, r, fh.model())
-            x = dict(fh.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"]), key="fit:%s" % n, project=proj, cut_src=d and "%s；%s" % (d["cut_src"], d["src"]), allowed=None)
+            x = dict(fh.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d)), key="fit:%s" % n, project=proj, cut_src=d and "%s；%s" % (d["cut_src"], d["src"]), allowed=None)
         say, why = fh.open(r, e, x, now, bool(row))
         print("%s：%s%s" % (n, "可以开车道并行：" + say if say else why if "→" in why else why + " → 排在已有车道后面", where))
     return 0
