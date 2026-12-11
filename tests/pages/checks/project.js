@@ -2243,6 +2243,31 @@ function registerProjectBottleneck920(ctx) {
   });
 }
 
+function registerProjectPlanCols(ctx) {
+  const {ok, t, clean, has, PJ, EVN, pjCtx, app} = ctx;
+  t("project", "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）", () => {
+    const big = JSON.parse(JSON.stringify(PJ));
+    const etaCrossDay = big.now + 3 * 86400;
+    big.groups = [
+      {id: "g_small", label: "小任务", color: "#2f6fdd", done: 12, total: 20, running: 2, queued: 6, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_4d", label: "四位任务", color: "#1a7f4b", done: 1927, total: 2785, running: 4, queued: 854, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_5d", label: "五位任务", color: "#a86400", done: 10000, total: 20000, running: 8, queued: 9992, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_done", label: "已完成项", color: "#6b7280", done: 5000, total: 5000, running: 0, queued: 0, failed: 0, status: "完成", eta_ts: null, ratios: []},
+    ];
+    if (big.jobs.some(j => j.status === "running")) {
+      big.jobs.find(j => j.status === "running").progress = [120000, 250000];
+    }
+    const A = pjCtx(big, EVN), h = app(A); clean(h, "大任务数项目页");
+    const gc = cardOf(h, "计划项");
+    has(gc, "--gcnt-w:max(46px, calc(11ch + 4px))", "应按最大完成数 10000/20000（11 字符）设置 --gcnt-w");
+    has(gc, '<span class="mono num nw" style="text-align:right">10000/20000</span><span class="nw" style="text-align:right">', "第 3/4 列应带 .nw 防折行");
+    has(gc, '<span class="mono num nw" style="text-align:right">1927/2785</span><span class="nw" style="text-align:right">', "四位数行应带 .nw");
+    const rc = cardOf(h, "运行中");
+    ok(!rc.includes('style="width:92px;'), "运行中进度文本不应再写死 width:92px");
+    has(rc, "min-width:92px;flex:none;text-align:right", "运行中进度文本应使用 min-width:92px;flex:none 自适应大步数");
+  });
+}
+
 module.exports = function register(ctx) {
   P = undefined;
   registerProjectOverview(ctx);
@@ -2252,6 +2277,7 @@ module.exports = function register(ctx) {
   registerProjectTimelineLayout(ctx);
   registerProjectHostBands(ctx);
   registerProjectCompact(ctx);
+  registerProjectPlanCols(ctx);
   registerProjectStorageAndPools(ctx);
   registerProjectMultiHost259(ctx);
   registerProjectScaleAndDetails(ctx);

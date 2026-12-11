@@ -1129,6 +1129,24 @@ pool = "pool-pub"
                 for k, v in out.items():
                     self.assertTrue(v, f"#908 端到端断言失败 {k}: {out}")
 
+    def test_plan_cols_adaptive_contract(self):
+        """#937 静态结构契约：计划项 .grow 与运行中数字列自适应不写死窄像素列。"""
+        src = Path(ROOT, "labmon", "page.html").read_text(encoding="utf-8")
+        self.assertNotIn("minmax(0, 1fr) 46px 74px", src)
+        self.assertIn(
+            ".grow { display: grid; grid-template-columns: minmax(80px, 10em) minmax(48px, 1fr) var(--gcnt-w, minmax(56px, max-content)) minmax(74px, max-content);",
+            src,
+        )
+        self.assertIn(
+            ".grow { grid-template-columns: minmax(56px, 8.5em) minmax(28px, 1fr) var(--gcnt-w, auto) auto;",
+            src,
+        )
+        self.assertIn("--gcnt-w:max(46px, calc(${maxCnt}ch + 4px))", src)
+        self.assertNotIn('style="width:92px;text-align:right"', src)
+        self.assertIn('style="min-width:92px;flex:none;text-align:right"', src)
+        self.assertIn("64px minmax(140px, max-content)", src)
+        self.assertIn("64px minmax(136px, max-content)", src)
+
     def test_zz_report_elapsed(self):
         """记录整组用时（渲染 + node 进程）：只打印耗时，不把墙钟阈值当正确性断言（#897 1d）。"""
         self.assertGreaterEqual(self.elapsed, 0.0)
