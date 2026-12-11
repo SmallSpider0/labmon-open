@@ -2,10 +2,11 @@
 
 验证 labmon_worker.py、worker/*、probe.py、labmon_agent.py、labmon_ephemeral.py
 与 tools/issue_watch.py 在真实 Python 3.8 解释器下不仅能编译与导入，还能真正执行
-无副作用核心入口路径（标准库 API 在 3.8 实际可用）。
+无副作用核心入口路径并产出预期结果（标准库 API 在 3.8 实际可用）。
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -37,34 +38,60 @@ def _run_cmd(argv: List[str], *, stdin_text: str = "", env: Optional[Dict[str, s
     return proc.stdout
 
 
-def _check_cli_entrypoints(py: str, tmpdir: Path) -> None:
-    """真实子进程运行独立脚本的无副作用 CLI 入口与 probe.py JSON 管线。"""
-    for rel in (
-        "labmon/labmon_worker.py",
-        "labmon/labmon_agent.py",
-        "labmon/labmon_ephemeral.py",
+def _check_cli_entrypoints(py: str, tmpdir: Path) -> Path:
+    """真实子进程运行独立脚本的无副作用 CLI 入口与 probe.py base64 位置参数协议。"""
+    for rel, expected_kw in (
+        ("labmon/labmon_worker.py", "--host"),
+        ("labmon/labmon_agent.py", "install"),
+        ("labmon/labmon_ephemeral.py", "attach"),
     ):
         out = _run_cmd([py, str(REPO / rel), "--help"])
-        if "usage" not in out.lower() and "labmon" not in out.lower():
-            raise RuntimeError("{} --help 输出异常".format(rel))
+        low = out.lower()
+        if "usage" not in low or expected_kw not in low:
+            raise RuntimeError("{} --help 输出缺少关键参数 {}".format(rel, expected_kw))
 
-    # 合成最小队列与挂载检查，真实跑完 probe.py 主流程
-    qfile = tmpdir / "demo.queue"
-    qfile.write_text("# comment\njob1 | echo ok\n", encoding="utf-8")
-    spec = {"mounts": [str(tmpdir)], "queues": [{"name": "demo", "path": str(qfile)}]}
-    probe_out = _run_cmd([py, str(LABMON_DIR / "probe.py")], stdin_text=json.dumps(spec))
+    # 合成真实 gpu_queue 目录、清单与完成标记，按 probe.main() 实际协议通过 sys.argv[1] 传 base64 JSON
+    qroot = tmpdir / "proj_demo"
+    qstate = qroot / "results" / "_queue"
+    qstate.mkdir(parents=True)
+    (qroot / "jobs.txt").write_text("# comment\njob1|echo ok\njob2|echo ok2\n", encoding="utf-8")
+    (qstate / "job1.done").write_text("0\n", encoding="utf-8")
+    mount_path = str(tmpdir)
+    spec = {
+        "host": "smoke-h1",
+        "mounts": [mount_path],
+        "queues": [
+            {"id": "demo", "type": "gpu_queue", "root": str(qroot), "jobs": "jobs.txt"},
+        ],
+    }
+    spec_b64 = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+    probe_out = _run_cmd([py, str(LABMON_DIR / "probe.py"), spec_b64])
     data = json.loads(probe_out)
     for key in ("t", "host", "mounts", "queues", "errors"):
         if key not in data:
             raise RuntimeError("probe.py 输出缺少字段：{}".format(key))
+    if data["errors"]:
+        raise RuntimeError("probe.py 采集返回错误：{}".format(data["errors"]))
+    mnt = data["mounts"].get(mount_path)
+    if not isinstance(mnt, dict) or not mnt.get("total"):
+        raise RuntimeError("probe.py 未采集到合成挂载目录：{}".format(data["mounts"]))
+    qres = data["queues"].get("demo")
+    if not isinstance(qres, dict):
+        raise RuntimeError("probe.py 未采集到合成队列 demo：{}".format(data["queues"]))
+    job_names = [j.get("name") for j in qres.get("jobs", [])]
+    if job_names != ["job1", "job2"] or "job1.done" not in qres.get("marks", {}):
+        raise RuntimeError("probe.py 合成队列采集结果异常：{}".format(qres))
 
     env = dict(os.environ)
     env["LABMON_STATE"] = str(tmpdir / "watch_state")
-    _run_cmd([py, "-I", str(REPO / "tools" / "issue_watch.py"), "seen"], env=env)
+    watch_out = _run_cmd([py, "-I", str(REPO / "tools" / "issue_watch.py"), "seen"], env=env)
+    if not isinstance(watch_out, str):
+        raise RuntimeError("tools/issue_watch.py seen 输出异常")
+    return qroot
 
 
-def _check_inproc_core_apis(tmpdir: Path) -> None:
-    """在当前解释器中以独立脚本方式导入并执行无副作用核心函数。"""
+def _check_inproc_core_apis(tmpdir: Path, qroot: Path) -> None:
+    """在当前解释器中以独立脚本方式导入并执行无副作用核心函数，校验实质输出。"""
     if str(LABMON_DIR) not in sys.path:
         sys.path.insert(0, str(LABMON_DIR))
 
@@ -78,17 +105,20 @@ def _check_inproc_core_apis(tmpdir: Path) -> None:
     jpath = tmpdir / "events.jsonl"
     jpath.write_text('{"k":"ok","n":1}\n{"k":"ok","n":2}\n', encoding="utf-8")
     sig, off, rows, stable = wpure.scan_jsonl(str(jpath), offset=0)
-    if sig is None or off <= 0 or not stable or rows is None or len(rows) != 2:
+    if sig is None or off <= 0 or not stable or rows is None:
         raise RuntimeError("worker.pure.scan_jsonl 返回异常")
+    parsed_rows = [row for _at, row in rows]
+    if parsed_rows != [{"k": "ok", "n": 1}, {"k": "ok", "n": 2}]:
+        raise RuntimeError("worker.pure.scan_jsonl 行内容异常：{}".format(parsed_rows))
     seen_t: List[float] = []
     wpure.event_clock(100.0, lambda t, _push: (seen_t.append(t), True)[1], ev=(105.0, 115.0), end=120.0)
     if seen_t != [100.0, 105.0, 115.0]:
         raise RuntimeError("worker.pure.event_clock 返回异常：{}".format(seen_t))
 
-    # worker.cli：状态格式化
-    status_text = wcli.format_status({})
-    if not isinstance(status_text, str):
-        raise RuntimeError("worker.cli.format_status 返回非字符串")
+    # worker.cli：状态格式化（校验实质非空输出）
+    status_text = wcli.format_status({"queues": []}, up=False)
+    if not isinstance(status_text, str) or not status_text.strip():
+        raise RuntimeError("worker.cli.format_status 返回空输出")
 
     # labmon_ephemeral：主机 ID、进度/阶段解析、剩余时长与存储采集
     hid = labmon_ephemeral.default_host_id([])
@@ -99,23 +129,27 @@ def _check_inproc_core_apis(tmpdir: Path) -> None:
     if not hid or prog != [12, 100] or phase != "running" or rem != 3000.0 or not isinstance(stor, list):
         raise RuntimeError("labmon_ephemeral 核心函数返回异常")
 
-    # labmon_agent：令牌解析与启动器源码生成
+    # labmon_agent：令牌解析与启动器源码编译校验
     tok = labmon_agent._resolve_token("demo-token", None, "h1")
-    if tok != "demo-token":
-        raise RuntimeError("labmon_agent._resolve_token 返回异常")
+    launcher_src = labmon_agent._build_win_launcher_source("/tmp/bin", "/tmp/agent.py")
+    compile(launcher_src, "<win_launcher>", "exec")
+    if tok != "demo-token" or not launcher_src.strip():
+        raise RuntimeError("labmon_agent 核心函数返回异常")
 
     # probe：队列展开与等待聚合
-    exp = probe.expand_queues([])
-    agg = probe.aggregate_lane_waiting([])
-    if exp != [] or not isinstance(agg, dict):
-        raise RuntimeError("probe 核心函数返回异常")
+    exp = probe.expand_queues([{"id": "demo", "type": "gpu_queue", "root": str(qroot), "jobs": "jobs.txt"}])
+    if len(exp) != 1 or exp[0].get("id") != "demo":
+        raise RuntimeError("probe.expand_queues 返回异常：{}".format(exp))
+    agg = probe.aggregate_lane_waiting([{"wait": "gpu_busy", "hosts": ["h1"]}])
+    if not isinstance(agg, dict):
+        raise RuntimeError("probe.aggregate_lane_waiting 返回异常")
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="labmon-py38-smoke-") as td:
         tmpdir = Path(td)
-        _check_cli_entrypoints(sys.executable, tmpdir)
-        _check_inproc_core_apis(tmpdir)
+        qroot = _check_cli_entrypoints(sys.executable, tmpdir)
+        _check_inproc_core_apis(tmpdir, qroot)
     print("py38_smoke OK (Python {}.{}.{})".format(*sys.version_info[:3]))
     return 0
 

@@ -93,17 +93,17 @@ def _resolve_import_node(
             base_mod = node.module or ""
         if not base_mod.startswith("labmon"):
             return targets
-        matched_child = False
         for alias in node.names:
             if alias.name == "*":
+                if base_mod in known_mods and base_mod != mod:
+                    targets.add(base_mod)
                 continue
             cand = f"{base_mod}.{alias.name}" if base_mod else alias.name
             if cand in known_mods:
                 if cand != mod:
                     targets.add(cand)
-                matched_child = True
-        if not matched_child and base_mod in known_mods and base_mod != mod:
-            targets.add(base_mod)
+            elif base_mod in known_mods and base_mod != mod:
+                targets.add(base_mod)
     return targets
 
 
@@ -249,6 +249,36 @@ class ArchRatchetTest(SmallTest):
             self.assertEqual(viol["worker_sub_to_facade"]["top_level"], set())
             self.assertEqual(viol["infra_to_upper"]["top_level"], set())
             self.assertEqual(viol["infra_to_upper"]["in_function"], {("labmon.caps", "labmon.overview")})
+
+    def test_mixed_import_retains_package_facade_dependency(self) -> None:
+        """混合导入（子模块 + 包门面符号）与星号导入须逐项保留包门面依赖并触发 worker_sub_to_facade。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "labmon"
+            wdir = pkg / "worker"
+            wdir.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (wdir / "__init__.py").write_text("PAR_MAX = 4\nSYM = 1\n", encoding="utf-8")
+            (wdir / "pure.py").write_text("X = 1\n", encoding="utf-8")
+            (wdir / "rel_mix.py").write_text("from . import pure, PAR_MAX\n", encoding="utf-8")
+            (wdir / "abs_mix.py").write_text("from labmon.worker import pure, SYM\n", encoding="utf-8")
+            (wdir / "star_imp.py").write_text("from . import *\n", encoding="utf-8")
+
+            top_e, _func_e = scan_import_graphs(root)
+            for mod_name in ("labmon.worker.rel_mix", "labmon.worker.abs_mix"):
+                self.assertIn((mod_name, "labmon.worker.pure"), top_e)
+                self.assertIn((mod_name, "labmon.worker"), top_e)
+            self.assertIn(("labmon.worker.star_imp", "labmon.worker"), top_e)
+
+            viol = collect_layer_violations(top_e, set())
+            self.assertEqual(
+                viol["worker_sub_to_facade"]["top_level"],
+                {
+                    ("labmon.worker.rel_mix", "labmon.worker"),
+                    ("labmon.worker.abs_mix", "labmon.worker"),
+                    ("labmon.worker.star_imp", "labmon.worker"),
+                },
+            )
 
     def test_pyproject_packages_and_pyright_config_consistent(self) -> None:
         """验证 pyproject.toml 子包清单、package-data 与 pyrightconfig.json 三边界文件全部真实存在。"""
