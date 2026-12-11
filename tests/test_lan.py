@@ -122,14 +122,17 @@ class LanTest(unittest.TestCase):
         os.environ["LABMON_LAN"] = "on"
         seen = set()
 
+        both_in = threading.Barrier(2)
+
         def fetch(h):
             seen.add(threading.get_ident())
-            tm.sleep(h["slow"])
+            if h["slow"]:
+                both_in.wait(timeout=3.0)
             return (None, "超时") if h["slow"] else ("ok", None)
-        items = {"a": {"slow": 0.5}, "b": {"slow": 0}, "c": {"slow": 0.5}, "d": {"slow": 0}}
+        items = {"a": {"slow": True}, "b": {"slow": False}, "c": {"slow": True}, "d": {"slow": False}}
         t0 = tm.monotonic()
         lan, got = L.gather(items, fetch, lambda k: True, T0)
-        self.assertLess(tm.monotonic() - t0, 0.9)                        # 串行要 1 秒
+        self.assertLess(tm.monotonic() - t0, 2.0)                        # 真并行：a/c 在屏障汇合，串行会卡超时失败
         self.assertGreater(len(seen), 1)
         self.assertEqual((lan["ok"], got["a"], got["b"]), (True, (None, "超时"), ("ok", None)))
         os.environ["LABMON_LAN"] = "off"                                 # 探完发现刚离开内网：这轮都不算连不上

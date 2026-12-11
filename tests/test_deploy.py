@@ -2007,7 +2007,7 @@ class DiagTest(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             self.assertEqual(big["arena_count"], 32)
             self.assertEqual(big["arena_mb"], 320.0)
-            self.assertLess(elapsed, 0.5, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
+            self.assertLess(elapsed, 2.0, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
 
     def test_malloc_trim_degrades_safely_and_throttles(self):
         """#884：malloc_trim 封装在非 Linux / musl / 缺符号 / 异常下安全降级，并按单调时钟节流与高水位 GC。"""

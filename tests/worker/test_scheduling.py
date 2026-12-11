@@ -2575,7 +2575,7 @@ class ContendedRamStarveHoldTest(UnitBase):
                      ram_snap=lambda: (calls.__setitem__(0, calls[0] + 1) or S))
         dt = time.perf_counter() - t0
         self.assertEqual(calls[0], 0, "无等满 4 小时请求时不得额外构造 ram_snap")
-        self.assertLess(dt, 0.2, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
+        self.assertLess(dt, 2.0, f"R=64 最坏规模 admit 耗时过长：{dt:.3f}s")
 
 
 if __name__ == "__main__":

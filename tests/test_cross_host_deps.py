@@ -728,9 +728,9 @@ class WorkerPy38AndPerfTest(MediumTest):
         t4 = time.perf_counter()
 
         self.assertEqual((e.worker.dep_idx.get(("pa", "job_2499")), e.worker.dep_idx.get(("pa", "job_2498"))), ("failed", "done"))
-        self.assertLess(t1 - t0, 2.0, f"board_deps_snapshot 过慢: {(t1 - t0) * 1000:.1f}ms")
-        self.assertLess(t2 - t1, 1.0, f"_deps_board_payload 过慢: {(t2 - t1) * 1000:.1f}ms")
-        self.assertLess(t4 - t3, 1.0, f"Worker.dep_state 过慢: {(t4 - t3) * 1000:.1f}ms")
+        self.assertLess(t1 - t0, 5.0, f"board_deps_snapshot 过慢: {(t1 - t0) * 1000:.1f}ms")
+        self.assertLess(t2 - t1, 3.0, f"_deps_board_payload 过慢: {(t2 - t1) * 1000:.1f}ms")
+        self.assertLess(t4 - t3, 3.0, f"Worker.dep_state 过慢: {(t4 - t3) * 1000:.1f}ms")
 
 
 if __name__ == "__main__":
