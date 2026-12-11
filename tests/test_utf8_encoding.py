@@ -15,6 +15,7 @@ import labmon.__main__ as M
 import labmon.collect as CL
 import labmon.config as K
 import labmon.projsync as PS
+from tests import _repo_scan as SCAN
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -79,9 +80,8 @@ class TestUtf8EncodingGuard(unittest.TestCase):
     def test_labmon_no_unencoded_text_io(self) -> None:
         violations: list[str] = []
         used_whitelist: set[tuple[str, str]] = set()
-        for py_file in sorted(LABMON_DIR.rglob("*.py")):
-            rel = py_file.relative_to(REPO).as_posix()
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for _py_file, rel in SCAN.iter_files(REPO, "labmon", (".py",)):
+            tree = SCAN.parse_ast(REPO, rel)
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue

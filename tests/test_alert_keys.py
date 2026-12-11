@@ -31,7 +31,7 @@ from labmon import overview as O  # noqa: E402
 from labmon import serve as SV  # noqa: E402
 from labmon.health import DOWN_S  # noqa: E402
 from labmon.state import save_json, state_dir  # noqa: E402
-from test_caps_ratchet import _py_code_lines, _strip_js_html_comments  # noqa: E402
+from tests import _repo_scan as SCAN  # noqa: E402
 
 
 class AlertKeysUnificationTest(unittest.TestCase):
@@ -328,13 +328,8 @@ class AlertKeysUnificationTest(unittest.TestCase):
             r"\b(?:ssh_fail|ephemeral_down|ephemeral_ttl_warn|ephemeral_disk_low|borrow_cut)\b|borrow_due:"
         )
         hits: list[str] = []
-        for p in sorted((ROOT / "labmon").rglob("*")):
-            if not p.is_file() or p.suffix not in (".py", ".js", ".html"):
-                continue
-            src = p.read_text(encoding="utf-8")
-            lines = _py_code_lines(src) if p.suffix == ".py" else _strip_js_html_comments(src, is_html=(p.suffix == ".html")).splitlines()
-            rel = p.relative_to(ROOT).as_posix()
-            for ln in lines:
+        for _p, rel in SCAN.iter_files(ROOT, "labmon", (".py", ".js", ".html")):
+            for ln in SCAN.code_lines(ROOT, rel):
                 if legacy_rx.search(ln):
                     hits.append(f"{rel}: {ln.strip()}")
         self.assertEqual(hits, [], "检测到残留旧告警键代码行（违反 #690 Q12 / #715）：\n  - " + "\n  - ".join(hits))

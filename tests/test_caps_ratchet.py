@@ -8,16 +8,22 @@
 """
 from __future__ import annotations
 
-import ast
-import io
 import json
 import re
-import tokenize
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = Path(__file__).resolve().parent / "caps_ratchet.json"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests import _repo_scan as SCAN  # noqa: E402
+from tests._repo_scan import (  # noqa: E402
+    py_code_lines as _py_code_lines,
+    strip_js_html_comments as _strip_js_html_comments,
+)
 
 WHITELIST: frozenset[str] = frozenset({
     "labmon/config.py",
@@ -35,82 +41,20 @@ PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
-def _py_code_lines(src: str) -> list[str]:
-    """剥离 Python 注释与模块/类/函数 docstring，保留真实代码行（供棘轮统计）。"""
-    doc_lines: set[int] = set()
-    try:
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.body and isinstance(node.body[0], ast.Expr):
-                    val = node.body[0].value
-                    if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                        end = getattr(node.body[0], "end_lineno", node.body[0].lineno)
-                        doc_lines.update(range(node.body[0].lineno, end + 1))
-    except SyntaxError:
-        pass
-
-    comment_col: dict[int, int] = {}
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type == tokenize.COMMENT:
-                lineno, col = tok.start
-                if lineno not in comment_col or col < comment_col[lineno]:
-                    comment_col[lineno] = col
-    except tokenize.TokenError:
-        pass
-
-    out: list[str] = []
-    for idx, line in enumerate(src.splitlines(), start=1):
-        if idx in doc_lines:
-            continue
-        if idx in comment_col:
-            line = line[:comment_col[idx]]
-        if line.strip():
-            out.append(line)
-    return out
+_ANY_PATTERN_RE = re.compile("|".join(f"(?:{rx.pattern})" for rx in PATTERNS.values()))
 
 
-def _strip_js_html_comments(src: str, *, is_html: bool = False) -> str:
-    """剥离 JS/HTML 注释（保留字符串字面量与换行），避免注释里的示例文本误报。"""
-    if is_html:
-        src = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
-    out: list[str] = []
-    i, n = 0, len(src)
-    quote: str | None = None
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if quote is not None:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(nxt)
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
+def count_in_lines(lines: list[str] | tuple[str, ...]) -> dict[str, int]:
+    """统计已剥离注释的代码行中各旧谓词模式的出现次数。"""
+    counts: dict[str, int] = {}
+    for ln in lines:
+        if not _ANY_PATTERN_RE.search(ln):
             continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            while i < n and src[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+        for key, rx in PATTERNS.items():
+            hits = len(rx.findall(ln))
+            if hits:
+                counts[key] = counts.get(key, 0) + hits
+    return counts
 
 
 def count_in_text(src: str, suffix: str) -> dict[str, int]:
@@ -120,26 +64,16 @@ def count_in_text(src: str, suffix: str) -> dict[str, int]:
     else:
         cleaned = _strip_js_html_comments(src, is_html=(suffix == ".html"))
         lines = [ln for ln in cleaned.splitlines() if ln.strip()]
-    counts: dict[str, int] = {}
-    for ln in lines:
-        for key, rx in PATTERNS.items():
-            hits = len(rx.findall(ln))
-            if hits:
-                counts[key] = counts.get(key, 0) + hits
-    return counts
+    return count_in_lines(lines)
 
 
 def scan_repo(root: Path = ROOT) -> dict[str, dict[str, int]]:
     """扫描 labmon/ 下所有非白名单 .py / .js / .html 文件的旧谓词计数。"""
-    pkg = root / "labmon"
     result: dict[str, dict[str, int]] = {}
-    for p in sorted(pkg.rglob("*")):
-        if not p.is_file() or p.suffix not in (".py", ".js", ".html"):
-            continue
-        rel = p.relative_to(root).as_posix()
+    for _p, rel in SCAN.iter_files(root, "labmon", (".py", ".js", ".html")):
         if rel in WHITELIST:
             continue
-        counts = count_in_text(p.read_text(encoding="utf-8"), p.suffix)
+        counts = count_in_lines(SCAN.code_lines(root, rel))
         if counts:
             result[rel] = {k: counts[k] for k in sorted(counts)}
     return result
