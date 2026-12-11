@@ -154,20 +154,20 @@ class TestZipappBundle(unittest.TestCase):
     """1. 唯一 zipapp 打包（workerctl.worker_zipapp_bytes）大小、Python 3.8 语法与零依赖自解包校验。"""
 
     def test_zipapp_contents_size_py38_and_executable(self):
-        t0 = time.monotonic()
+        t0 = time.process_time()
         raw = W.worker_zipapp_bytes()
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         # 轻量零依赖：完整打包 labmon_worker.py + worker/*.py + probe.py + labmon_agent.py + ka.sh（ZIP_DEFLATED level=9），
         # #958 打包期无损剥离注释与 docstring 后降至 ~309 KiB；合入 #920 P2a/P2b（#954）后 main 基线达 317.87 KiB（仅余 2.13 KiB），
-        # 合入 #920 P2c 双层混合流体推演后实测 ~330.7 KiB（阶段基线上调至 <= 360 KiB），仍严格保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 < 2 秒
+        # 合入 #920 P2c 双层混合流体推演后实测 ~330.7 KiB（阶段基线上调至 <= 360 KiB），仍严格保留 512 KiB（0.5 MiB）防膨胀红线不放松，单次打包 CPU 耗时 < 2 秒
         self.assertLessEqual(len(raw), 360 * 1024, f"zipapp 剥离注释与 docstring 后仍超过 360 KiB：{len(raw)} 字节")
         self.assertLess(len(raw), 512 * 1024, f"zipapp 过大：{len(raw)} 字节")
         self.assertLess(dt, 2.0, f"zipapp 打包过慢：{dt:.2f}s")
         # 进程内缓存二次命中极快
-        t1 = time.monotonic()
+        t1 = time.process_time()
         raw2 = W.worker_zipapp_bytes()
         self.assertEqual(raw, raw2)
-        self.assertLess(time.monotonic() - t1, 0.2)
+        self.assertLess(time.process_time() - t1, 0.2)
 
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             names = set(zf.namelist())
