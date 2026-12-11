@@ -226,6 +226,75 @@ class ParallelRunnerLargeTest(LargeTest):
             self.assertFalse(rep_t["ok"])
             self.assertTrue(any("超时" in e for e in rep_t["parallel"]["shard_errors"]))
 
+    def test_parallel_kills_sigterm_ignoring_descendant_process(self) -> None:
+        if os.name != "posix":
+            self.skipTest("进程组 SIGTERM/SIGKILL 清理仅适用于 POSIX")
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pid_file = root / "bg.pid"
+            mod_file = root / "test_sigterm_ign.py"
+            mod_file.write_text(
+                "import pathlib, subprocess, sys\n"
+                "from tests.sizes import LargeTest\n"
+                "class Bg(LargeTest):\n"
+                "    def test_spawn_stubborn(self):\n"
+                "        code = (\n"
+                "            'import os, pathlib, signal, sys, time; '\n"
+                "            'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+                "            'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); '\n"
+                "            'time.sleep(30)'\n"
+                "        )\n"
+                f"        p = pathlib.Path({str(pid_file)!r})\n"
+                "        subprocess.Popen([sys.executable, '-c', code, str(p)])\n"
+                "        deadline = __import__('time').monotonic() + 3.0\n"
+                "        while not p.is_file() and __import__('time').monotonic() < deadline:\n"
+                "            __import__('threading').Event().wait(0.02)\n"
+                "        self.assertTrue(p.is_file())\n",
+                encoding="utf-8",
+            )
+            rc, rep = runner.run_tests(targets=[str(mod_file)], workers=2, slowest=0, verbosity=0, stream=io.StringIO())
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep["ok"])
+            bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 2.0
+            ev = threading.Event()
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(bg_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                ev.wait(0.02)
+            self.assertFalse(alive, f"忽略 SIGTERM 的后代进程 {bg_pid} 在分片退出后仍存活")
+
+    def test_parallel_relative_target_from_outside_repo_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "test_rel_cwd.py").write_text(
+                "from tests.sizes import SmallTest\n"
+                "class R1(SmallTest):\n    def test_a(self): self.assertEqual(1, 1)\n"
+                "class R2(SmallTest):\n    def test_b(self): self.assertEqual(2, 2)\n",
+                encoding="utf-8",
+            )
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                rc, rep = runner.run_tests(
+                    targets=["sub/test_rel_cwd.py"], workers=2, slowest=0, verbosity=0, stream=io.StringIO(),
+                )
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(rc, 0)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["passed"], 2)
+            self.assertTrue(rep["parallel"]["conservation_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

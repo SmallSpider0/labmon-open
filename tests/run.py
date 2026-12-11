@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.util as _unittest_util
@@ -75,16 +76,32 @@ def _discover_dir(loader: unittest.TestLoader, target_dir: Path) -> unittest.Tes
     return loader.discover(start_dir=str(resolved), top_level_dir=str(resolved))
 
 
-def _target_to_suite(loader: unittest.TestLoader, target: str) -> unittest.TestSuite:
-    """将文件路径、目录路径或点分模块/用例名统一加载为 TestSuite。"""
+def _resolve_target_path(target: str) -> Path | None:
+    """按当前工作目录优先、仓库根目录兜底解析文件系统测试目标；非路径目标返回 None。"""
     norm = target.replace("\\", "/").strip()
     cand = Path(target)
+    if cand.exists():
+        return cand.resolve()
     if not cand.is_absolute():
         rel_cand = ROOT / norm
         if rel_cand.exists():
-            cand = rel_cand
-    if cand.exists():
-        resolved = cand.resolve()
+            return rel_cand.resolve()
+    return None
+
+
+def _normalize_targets_for_manifest(targets: Sequence[str]) -> list[str]:
+    """将文件系统相对路径按调用者当前工作目录规范化为绝对路径，避免子进程 cwd=ROOT 找不到目标。"""
+    resolved_list: list[str] = []
+    for target in targets:
+        p = _resolve_target_path(target)
+        resolved_list.append(str(p) if p is not None else str(target))
+    return resolved_list
+
+
+def _target_to_suite(loader: unittest.TestLoader, target: str) -> unittest.TestSuite:
+    """将文件路径、目录路径或点分模块/用例名统一加载为 TestSuite。"""
+    resolved = _resolve_target_path(target)
+    if resolved is not None:
         if resolved.is_dir():
             return _discover_dir(loader, resolved)
         if resolved.is_file() and resolved.suffix == ".py":
@@ -312,6 +329,13 @@ class TimedTestResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
+def _merge_disabled_resources(existing_raw: str, extra: Sequence[str]) -> str:
+    """合并既有与新增的资源禁用标签（唯一实现，供单进程隔离与分片子进程共用）。"""
+    existing = [x.strip() for x in existing_raw.split(",") if x.strip()]
+    merged = list(dict.fromkeys([*existing, *[x.strip() for x in extra if x.strip()]]))
+    return ",".join(merged)
+
+
 @contextlib.contextmanager
 def isolated_test_env(
     disable_resources: Sequence[str] = (),
@@ -362,9 +386,10 @@ def isolated_test_env(
         os.environ["LABMON_NO_HOSTCHECK"] = "1"
         os.environ.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
         if disable_resources:
-            existing = [x.strip() for x in os.environ.get(DISABLE_RESOURCES_ENV, "").split(",") if x.strip()]
-            merged = list(dict.fromkeys([*existing, *[x.strip() for x in disable_resources if x.strip()]]))
-            os.environ[DISABLE_RESOURCES_ENV] = ",".join(merged)
+            os.environ[DISABLE_RESOURCES_ENV] = _merge_disabled_resources(
+                os.environ.get(DISABLE_RESOURCES_ENV, ""),
+                disable_resources,
+            )
         yield state_path
     finally:
         store_mod = sys.modules.get("labmon.store")
@@ -392,21 +417,25 @@ def build_report(
     slowest_n: int,
     size_spec: str,
     filtered_out: int,
-    result: unittest.TestResult,
+    result: unittest.TestResult | None = None,
+    ok: bool | None = None,
+    subtest_failures: int | None = None,
+    subtest_errors: int | None = None,
+    parallel: dict[str, Any] | None = None,
     selected_ids: Sequence[str] | None = None,
     selected_total: int | None = None,
     discovered_total: int | None = None,
 ) -> dict[str, Any]:
-    """根据运行记录与筛选前后发现用例汇总尺寸分布、状态统计与最慢用例报告。"""
+    """根据运行记录与筛选前后发现用例汇总尺寸分布、状态统计与最慢用例报告（串/并行唯一实现）。"""
     sizes_summary: dict[str, dict[str, Any]] = {
         b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
     }
     passed = failed = errors = skipped = 0
     for rec in records:
-        bucket = rec["size"] if rec["size"] in sizes_summary else "unclassified"
+        bucket = rec["size"] if rec.get("size") in sizes_summary else "unclassified"
         sizes_summary[bucket]["count"] += 1
-        sizes_summary[bucket]["duration_s"] += float(rec["duration_s"])
-        st = rec["status"]
+        sizes_summary[bucket]["duration_s"] += float(rec.get("duration_s", 0.0))
+        st = rec.get("status")
         if st in ("passed", "xfail"):
             passed += 1
         elif st in ("failed", "xpass"):
@@ -417,7 +446,7 @@ def build_report(
             skipped += 1
     for bucket in sizes_summary.values():
         bucket["duration_s"] = round(bucket["duration_s"], 4)
-    ranked = sorted(records, key=lambda r: (-float(r["duration_s"]), r["id"]))
+    ranked = sorted(records, key=lambda r: (-float(r.get("duration_s", 0.0)), str(r.get("id", ""))))
     slowest = ranked[: max(0, slowest_n)] if slowest_n > 0 else []
     sel_ids = (
         [str(tid) for tid in selected_ids]
@@ -428,9 +457,24 @@ def build_report(
         len(sel_ids) if selected_ids is not None else len(records)
     )
     disc_total = int(discovered_total) if discovered_total is not None else (sel_total + int(filtered_out))
-    return {
+    resolved_ok = (
+        bool(ok)
+        if ok is not None
+        else (result.wasSuccessful() if result is not None else (failed == 0 and errors == 0))
+    )
+    resolved_st_fail = (
+        int(subtest_failures)
+        if subtest_failures is not None
+        else int(getattr(result, "subtest_failures", 0))
+    )
+    resolved_st_err = (
+        int(subtest_errors)
+        if subtest_errors is not None
+        else int(getattr(result, "subtest_errors", 0))
+    )
+    report: dict[str, Any] = {
         "size_spec": size_spec,
-        "ok": result.wasSuccessful(),
+        "ok": resolved_ok,
         # 发现口径（筛选前/后测试方法数与 ID，不受 setUpClass/setUpModule 整类跳过压缩影响）
         "discovered_total": disc_total,
         "selected_total": sel_total,
@@ -441,14 +485,17 @@ def build_report(
         "failed": failed,
         "errors": errors,
         "skipped": skipped,
-        "subtest_failures": int(getattr(result, "subtest_failures", 0)),
-        "subtest_errors": int(getattr(result, "subtest_errors", 0)),
-        "filtered_out": filtered_out,
+        "subtest_failures": resolved_st_fail,
+        "subtest_errors": resolved_st_err,
+        "filtered_out": int(filtered_out),
         "duration_s": round(duration_s, 4),
         "sizes": sizes_summary,
         "slowest": slowest,
         "tests": list(records),
     }
+    if parallel is not None:
+        report["parallel"] = parallel
+    return report
 
 
 def format_slowest_text(report: dict[str, Any]) -> str:
@@ -712,21 +759,60 @@ def verify_shard_conservation(
     return (len(errors) == 0), errors
 
 
-def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
-    """尽量终止子进程及其所属进程组内残留的后台子进程，避免孤儿进程与文件句柄泄漏。"""
-    if os.name == "posix":
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+def _pgid_alive(pgid: int) -> bool:
+    """检查 POSIX 进程组是否仍有存活成员（含忽略 SIGTERM 的孤儿后代）。"""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) -> bool:
+    """在截止时间内等待主进程回收且整个进程组清空，返回是否已彻底清空。"""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    ev = threading.Event()
+    while True:
+        if proc.poll() is None:
+            rem = max(0.0, deadline - time.monotonic())
             try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                return
-            except OSError:
-                break
-            try:
-                proc.wait(timeout=1.0 if sig == signal.SIGTERM else 0.5)
-                return
+                proc.wait(timeout=min(0.05, rem))
             except subprocess.TimeoutExpired:
-                continue
+                pass
+        if proc.poll() is not None and not _pgid_alive(pgid):
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        ev.wait(min(0.02, rem))
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], *, grace_s: float = 0.5) -> None:
+    """彻底终止子进程及其所属进程组内残留后代（含忽略 SIGTERM 的孤儿后台进程）。"""
+    if os.name == "posix":
+        pgid = proc.pid
+        if proc.poll() is not None and not _pgid_alive(pgid):
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+        if _wait_pgid_gone(proc, pgid, grace_s):
+            return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+        _wait_pgid_gone(proc, pgid, 0.5)
+        return
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -760,9 +846,10 @@ def _build_shard_env(
     env["TMP"] = str(tmp_dir)
     env["PYTHONUNBUFFERED"] = "1"
     if disable_resources:
-        existing = [x.strip() for x in env.get(DISABLE_RESOURCES_ENV, "").split(",") if x.strip()]
-        merged = list(dict.fromkeys([*existing, *[x.strip() for x in disable_resources if x.strip()]]))
-        env[DISABLE_RESOURCES_ENV] = ",".join(merged)
+        env[DISABLE_RESOURCES_ENV] = _merge_disabled_resources(
+            env.get(DISABLE_RESOURCES_ENV, ""),
+            disable_resources,
+        )
     return env
 
 
@@ -934,12 +1021,8 @@ def _aggregate_parallel_report(
     conservation_ok: bool,
     shard_errors: Sequence[str],
 ) -> dict[str, Any]:
-    """汇总各分片结果生成与串行结构完全一致的报告并附加 parallel 审计信息。"""
-    sizes_summary: dict[str, dict[str, Any]] = {
-        b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
-    }
+    """汇总各分片记录并复用唯一 build_report() 生成最终报告，叠加 parallel 审计信息。"""
     all_records: list[dict[str, Any]] = []
-    passed = failed = errors = skipped = 0
     subtest_failures = subtest_errors = 0
     shards_meta: list[dict[str, Any]] = []
     shards_ok = 0
@@ -965,61 +1048,38 @@ def _aggregate_parallel_report(
         if isinstance(rep, dict):
             subtest_failures += int(rep.get("subtest_failures", 0))
             subtest_errors += int(rep.get("subtest_errors", 0))
-            for rec in rep.get("tests") or ():
-                if not isinstance(rec, dict):
-                    continue
-                all_records.append(rec)
-                bucket = rec["size"] if rec.get("size") in sizes_summary else "unclassified"
-                sizes_summary[bucket]["count"] += 1
-                sizes_summary[bucket]["duration_s"] += float(rec.get("duration_s", 0.0))
-                st = rec.get("status")
-                if st in ("passed", "xfail"):
-                    passed += 1
-                elif st in ("failed", "xpass"):
-                    failed += 1
-                elif st == "error":
-                    errors += 1
-                elif st == "skipped":
-                    skipped += 1
+            all_records.extend(rec for rec in (rep.get("tests") or ()) if isinstance(rec, dict))
 
-    for bucket in sizes_summary.values():
-        bucket["duration_s"] = round(bucket["duration_s"], 4)
-    ranked = sorted(all_records, key=lambda r: (-float(r["duration_s"]), r["id"]))
-    slowest = ranked[: max(0, slowest_n)] if slowest_n > 0 else []
-    overall_ok = bool(
+    parallel_meta: dict[str, Any] = {
+        "workers": int(workers),
+        "shards_total": len(shard_results),
+        "shards_ok": shards_ok,
+        "conservation_ok": bool(conservation_ok),
+        "shard_errors": list(shard_errors),
+        "shards": shards_meta,
+    }
+    report = build_report(
+        all_records,
+        duration_s=duration_s,
+        slowest_n=slowest_n,
+        size_spec=size_spec,
+        filtered_out=filtered_out,
+        ok=True,
+        subtest_failures=subtest_failures,
+        subtest_errors=subtest_errors,
+        parallel=parallel_meta,
+        selected_ids=selected_ids,
+        selected_total=len(selected_ids),
+        discovered_total=discovered_total,
+    )
+    report["ok"] = bool(
         conservation_ok
         and shards_ok == len(shard_results)
-        and failed == 0
-        and errors == 0
+        and report["failed"] == 0
+        and report["errors"] == 0
         and not shard_errors
     )
-    return {
-        "size_spec": size_spec,
-        "ok": overall_ok,
-        "discovered_total": int(discovered_total),
-        "selected_total": len(selected_ids),
-        "selected_ids": [str(x) for x in selected_ids],
-        "total": len(all_records),
-        "passed": passed,
-        "failed": failed,
-        "errors": errors,
-        "skipped": skipped,
-        "subtest_failures": subtest_failures,
-        "subtest_errors": subtest_errors,
-        "filtered_out": int(filtered_out),
-        "duration_s": round(duration_s, 4),
-        "sizes": sizes_summary,
-        "slowest": slowest,
-        "tests": all_records,
-        "parallel": {
-            "workers": int(workers),
-            "shards_total": len(shard_results),
-            "shards_ok": shards_ok,
-            "conservation_ok": bool(conservation_ok),
-            "shard_errors": list(shard_errors),
-            "shards": shards_meta,
-        },
-    }
+    return report
 
 
 def _run_parallel_tests(
@@ -1042,8 +1102,9 @@ def _run_parallel_tests(
     from concurrent.futures import ThreadPoolExecutor
 
     t0 = time.monotonic()
+    manifest_targets = _normalize_targets_for_manifest(targets)
     with isolated_test_env(disable_resources=denied):
-        full_suite = discover_tests(targets)
+        full_suite = discover_tests(manifest_targets)
         filtered, filtered_out = filter_suite(
             full_suite,
             is_all=is_all,
@@ -1066,7 +1127,7 @@ def _run_parallel_tests(
                 for idx, allowed in enumerate(shards):
                     manifest = {
                         "shard_index": idx,
-                        "targets": list(targets),
+                        "targets": manifest_targets,
                         "size": size,
                         "include_unclassified": include_unclassified,
                         "disable_resources": list(denied),
