@@ -1059,10 +1059,7 @@ raise SystemExit(main(["host", "list"]))
             self.assertIn(f"重读 {entry / 'SKILL.md'}", h_bad)
             self.assertNotIn("escape.md", h_bad.split("重读 ", 1)[1])
 
-    @skip_on_windows("依赖 POSIX bash 客户端安装脚本")
-    def test_ca_cert_validation_and_root_install_scripts(self):
-        """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
-        repo_root = Path(__file__).resolve().parent.parent
+    def _check_root_install_scripts_contract(self, repo_root: Path) -> Path:
         sh_path = repo_root / "install.sh"
         ps_path = repo_root / "install.ps1"
         self.assertTrue(sh_path.is_file(), "缺少根目录 install.sh")
@@ -1089,6 +1086,9 @@ raise SystemExit(main(["host", "list"]))
             self.assertIn("[scriptblock]::Create((irm ", txt, rel)
             self.assertIn(".TrimStart([char]0xFEFF)))", txt, rel)
             self.assertNotIn("install.ps1)))", txt, f"{rel} 存在未剥离 BOM 的旧版一键安装命令")
+        return sh_path
+
+    def _check_install_sh_e2e(self, sh_path: Path) -> dict[str, str]:
         # 端到端执行 install.sh：验证复用 dist.wheel + dist.install_wheel 后 installed() == True、version() == commit、skill sync 成功、已有 client.toml 不被覆盖
         home = self.root / "sh_home"
         (home / ".claude").mkdir(parents=True)
@@ -1142,6 +1142,9 @@ raise SystemExit(main(["host", "list"]))
         self.assertEqual(len(merged["servers"]), 2)
         self.assertEqual(merged["servers"][0]["cert"], "/tmp/my.crt")
         self.assertEqual(merged["servers"][1]["url"], "https://board.example/pfx")
+        return env
+
+    def _check_win_entry_and_skill_fallback(self, repo_root: Path, env: dict[str, str]) -> None:
         # 模拟 Windows 无 fcntl 环境：labmon.__main__ 可导入且 --version 正常返回 0
         win_probe = subprocess.run(
             [sys.executable, "-c",
@@ -1264,6 +1267,8 @@ raise SystemExit(main(["host", "list"]))
         from labmon import client as CL
         with patch.dict(os.environ, {"LABMON_CLIENT": str(win_conf)}):
             self.assertEqual([s["url"] for s in CL.servers()], ["https://board.example/pfx"])
+
+    def _check_ca_cert_and_rel_ca_file(self, sh_path: Path, env: dict[str, str]) -> None:
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
@@ -1286,6 +1291,15 @@ raise SystemExit(main(["host", "list"]))
             )
             rel_conf = tomllib.loads((rel_home / ".config/labmon/client.toml").read_text(encoding="utf-8"))
             self.assertTrue(Path(rel_conf["servers"][0]["ca"]).is_file())
+
+    @skip_on_windows("依赖 POSIX bash 客户端安装脚本")
+    def test_ca_cert_validation_and_root_install_scripts(self):
+        """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
+        repo_root = Path(__file__).resolve().parent.parent
+        sh_path = self._check_root_install_scripts_contract(repo_root)
+        env = self._check_install_sh_e2e(sh_path)
+        self._check_win_entry_and_skill_fallback(repo_root, env)
+        self._check_ca_cert_and_rel_ca_file(sh_path, env)
 
     def test_skill_probe_handles_untrusted_mount_oserror(self):
         """#499：Windows 下遇到不受信任装入点（如 WinError 448）或 EACCES OSError 时，skill 体检与同步不中断主命令。"""

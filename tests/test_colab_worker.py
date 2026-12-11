@@ -294,16 +294,7 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         self.alice = U.Ident("alice", "user", frozenset({"read", "project"}), "session", "k-ali")
         self.bob = U.Ident("bob", "user", frozenset({"read", "project"}), "session", "k-bob")
 
-    def test_full_e2e_worker_queue_ops_drain_kill_retry_and_auto_unassign(self):
-        work_dir = self.tmp / "colab-vm"
-        wh = work_dir / "labmon"
-        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
-
-        proj_dir = self.tmp / "proj-a-dir"
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        out_env_file = proj_dir / "env_check.txt"
-        order_file = proj_dir / "order.log"
-
+    def _e2e_register_and_start_agent(self, work_dir: Path, wh: Path):
         unassign_called: list[bool] = []
         ag = LA.EphemeralAgent(
             urls=[self.base_url],
@@ -346,7 +337,9 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         # 等长轮询就绪并刷新一次全局快照
         self.assertTrue(_wait_until(lambda: AG.is_online("colab-e2e-1"), timeout=10))
         O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+        return ag, t_ag, temp_tok, unassign_called
 
+    def _e2e_push_queue_and_wait_slow(self, proj_dir: Path, out_env_file: Path, order_file: Path) -> dict:
         # 3. 经看板 queuectl.new_queue（AgentLink + worker/ops.py）推送含 par=2、after=、$LABMON_PROJ 的队列
         py = sys.executable
         cmd_j1 = (
@@ -411,7 +404,16 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         hc = CP.caps_of_entry(he)
         self.assertEqual((hc.source, hc.link, hc.runner, hc.billing), ("ephemeral", "agent", "worker", "hourly"))
         self.assertTrue(any(r.get("host") == "colab-e2e-1" for r in snap["regs"]))
+        return snap
 
+    def _e2e_verify_ops_kill_and_remote_stop(
+        self,
+        t_ag: threading.Thread,
+        temp_tok: str,
+        proj_dir: Path,
+        snap: dict,
+        unassign_called: list[bool],
+    ) -> None:
         # 4. 经 AgentLink + worker/ops.py 查队列与读任务日志
         ls_res = QCTL.ls_queues(self.alice, "proj-a", host="colab-e2e-1", snap=snap)
         self.assertTrue(ls_res["ok"])
@@ -469,6 +471,20 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         rec_after = json.loads(EP._file("colab-e2e-1").read_text(encoding="utf-8"))
         self.assertEqual(rec_after["state"], "down")
         self.assertTrue(rec_after["released"])
+
+    def test_full_e2e_worker_queue_ops_drain_kill_retry_and_auto_unassign(self):
+        work_dir = self.tmp / "colab-vm"
+        wh = work_dir / "labmon"
+        _unpack_zipapp_to(W.worker_zipapp_bytes(), wh)
+
+        proj_dir = self.tmp / "proj-a-dir"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        out_env_file = proj_dir / "env_check.txt"
+        order_file = proj_dir / "order.log"
+
+        _ag, t_ag, temp_tok, unassign_called = self._e2e_register_and_start_agent(work_dir, wh)
+        snap = self._e2e_push_queue_and_wait_slow(proj_dir, out_env_file, order_file)
+        self._e2e_verify_ops_kill_and_remote_stop(t_ag, temp_tok, proj_dir, snap, unassign_called)
 
 
 class TestColabLifecycleAndRemoteStop(unittest.TestCase):
