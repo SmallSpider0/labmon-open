@@ -323,7 +323,7 @@ class TestOverviewCacheDualOrderHTTP(MediumTest):
                     srv.server_close()
 
 
-class TestZipappDeflate9AndColabB64(SmallTest):
+class TestZipappDeflate9AndColabB64(MediumTest):
     """验证 worker zipapp 显式 DEFLATE 9 体积达标且 colab_launch 去冗余二次 zlib.compress 自洽。"""
 
     def test_worker_zipapp_deflate9_size_and_b64_roundtrip(self):
