@@ -201,6 +201,43 @@ class SharedQendUnitTest(SmallTest):
         self.assertNotIn(sq["key"], self.w.active)
         self.assertEqual(_read_events(self.w, "qend"), [])
 
+    def test_adopt_rc_eio_with_done_mark_blocks_qend_in_shared_and_regular(self):
+        # 复现首审 P2：.done 已写但 current 残留且接管读 .rc 遇 EIO，共享清单与普通清单均不得提前发 qend
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "j1.done").write_text("")
+        Path(q["state"], "current").write_text("j1 999991 %s t a1\n" % self.m.now_str())
+        Path(q["state"], "j1.a1.rc").write_text("0")
+        sq0 = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        self.w.active.add(sq0["key"])
+        with mock.patch.object(self.m.measure, "gpu_table", return_value=[]), \
+                mock.patch.object(self.m.common, "proc_env", return_value=""), \
+                mock.patch.object(self.m.common, "pstart", return_value=None):
+            with read_eio("j1.a1.rc"):
+                sq_err = self._round(self.w, q)
+            self.assertFalse(sq_err.get("empty"))
+            self.assertIn(sq0["key"], self.w.active)
+            self.assertEqual(_read_events(self.w, "qend"), [])
+            # 普通清单同模式：current 读 EIO 或 adopt 读 .rc 遇 EIO 均不提前发 qend
+            q2, = self.hosts.queues({"r": ["r1|true   # gpus=0"]}, "pa")
+            d = self.hosts.home / "hosts" / "t" / "queues"
+            d.mkdir(parents=True, exist_ok=True)
+            write_atomic(d / (self.m.qslug(q2["root"], "jobs/q.txt") + ".json"), json.dumps({"root": q2["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+            os.makedirs(q2["state"], exist_ok=True)
+            Path(q2["state"], "r1.done").write_text("")
+            Path(q2["state"], "current").write_text("r1 999992 %s t\n" % self.m.now_str())
+            Path(q2["state"], "r1.rc").write_text("0")
+            rq = next(x for x in self.w.registry() if not x.get("shared") and x["root"] == q2["root"])
+            self.w.active.add(rq["key"])
+            with read_eio("r1.rc"):
+                self.w.requests([rq], False)
+            self.assertFalse(rq.get("empty"))
+            self.assertIn(rq["key"], self.w.active)
+            self.assertEqual(_read_events(self.w, "qend"), [])
+            with read_eio("current"):
+                self.w.requests([rq], False)
+            self.assertFalse(rq.get("empty"))
+            self.assertEqual(_read_events(self.w, "qend"), [])
+
 
 class SharedQendE2ETest(LargeTest):
     """端到端归因链路：真 worker 共享清单跑空 -> overview._keep_log -> serve.project_host_events -> page.html gapWhy()。"""

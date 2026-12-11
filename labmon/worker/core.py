@@ -1445,7 +1445,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         shared = _Q.shared_row(q, att)
         uk = (q["key"], name, att or pid)
         if uk in self.unsettled:                  # 这一格本 worker 已收过尾、只是结果还没提交：由 drain_unsettled 补写，不再接管、不再收尾一遍
-            return
+            return False
         local = not who or who == self.host       # 别的主机放的（那台已归还，run_elsewhere 才放过来）：PID 是另一个容器的，这里同号的进程不是它
         old = self.prev.get((q["root"], q["jobs"], name, pid), {})
         cmd = _Q.job_cmd(q, name) or old.get("cmd") or ""
@@ -1487,7 +1487,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             rc = None if gone else _C.read(_Q.rc_path(q["state"], name, att), None, True)
         except OSError as e:
             self.wlog("%s 的退出码读不了，这一轮不接管：%s" % (name, e))
-            return
+            return False
         k = job["key"] = self.free_key(q, name)
         if local and (_C.alive(pid, ("labmon-job:" + name,)) or (job.get("killing") and self._pgrp_alive(job))):
             self.running[k] = job
@@ -1510,7 +1510,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.running[k] = job
             self.finish(k)
         elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
-            pass                                  # 旧 gpu_queue.sh 还在管这条队列
+            return False                          # 旧 gpu_queue.sh 还在管这条队列：尚未收尾，不判空
         elif not gone and shared:                 # 共享清单（#581 契约 ③）：进程已不在、没有本次退出码，结果未知：记待核验，不自动重跑
             why = "启动握手没做完（worker 在起进程前后退出）" if not pid else "进程已不在、没有留下退出码（多半是容器重启或续租）"
             try:
@@ -1524,12 +1524,17 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 self.qlog(q, "中断 %s（%s），记待核验，等项目方 labmon queue retry" % (name, why))
                 self.event("interrupt", "中断 %s（%s），记待核验，不自动重跑" % (name, why), name=name, project=q["project"])
         elif not gone:
-            with _Q.cur_lock(q):
-                _Q.drop_current(q["state"], name, pid)
+            try:
+                with _Q.cur_lock(q):
+                    _Q.drop_current(q["state"], name, pid)
+            except OSError as e:
+                self.wlog("清单锁不上，%s 的中断清理留到下一轮：%s" % (name, e))
+                return False
             if job.get("gang"):                   # 同伴按它停下重排
                 self.gang_end(job, "stop")
             self.qlog(q, "中断 %s（进程已不在，未留退出码：多半是服务器重启），重新排队" % name)
             self.event("interrupt", "中断 %s（进程已不在，多半是服务器重启），重新排队" % name, name=name, project=q["project"])
+        return True
 
     def free_key(self, q, name):
         """接管、改记名下时给在跑的 name 用的 key：照 run_key；那个 key 已被这条清单另一个在跑的占着（运行中把 par 调小、删掉了声明，
@@ -2456,7 +2461,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 reqs += rq
                 continue
             mine = {(j["name"], j.get("pid")) for j in self.lane(q["key"])}
-            curs = [c for c in _Q.read_current(q["state"]) if c[:2] not in mine]   # 不是本机在盯的行
+            try:
+                raw_cur = _Q.read_current(q["state"], strict=True)
+                cur_ok = True
+            except OSError:
+                raw_cur, cur_ok = [], False
+            curs = [c for c in raw_cur if c[:2] not in mine]   # 不是本机在盯的行
             cur, other = next(((c, h) for c in curs for h in [_Q.run_elsewhere(self.host, q, c, self.gone)] if h), (None, None))
             if other:
                 self.reg_idle.pop(q["key"], None)
@@ -2468,9 +2478,11 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 waiting.append({"key": q["key"], "q": q, "name": None, "elsewhere": [other, cur[0]],
                                 "why": "主机 %s 放行的 %s 还没收尾（这条清单也登记在那台），等那台跑完；那台已不在、任务确定没了，删掉状态目录里的 current 这台就接着跑" % (other, cur[0])})
                 continue
+            pending_adopt = False
             if curs:
                 for c in curs:
-                    self.adopt(q, c)
+                    if self.adopt(q, c) is False:
+                        pending_adopt = True
             run = self.lane(q["key"])
             if not run:
                 lock = _C.read_pid(os.path.join(q["state"], "lock"))
@@ -2497,7 +2509,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 reqs += [_Q.queue_req(q, job) for job in all_jobs]
                 continue
             if not all_jobs:
-                if not q.get("_jobs_ok") or not q.get("_state_ok", True):   # 清单正文或状态目录临时读取失败：不能当成跑空，更不能把当前文件签名缓存进休眠（#164、#943）
+                if not cur_ok or pending_adopt or not q.get("_jobs_ok") or not q.get("_state_ok", True):   # current/清单/状态目录临时读取失败或接管未收尾：不能当成跑空，更不能进休眠（#164、#943）
                     continue
                 q["empty"] = True                 # 空着：清单里没有待办（项目暂时没实验），状态里标出来，别的项目不当它在抢卡
                 was_active = self._emit_qend(q)
