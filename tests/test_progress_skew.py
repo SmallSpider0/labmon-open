@@ -821,7 +821,7 @@ class ProgressSkewIntegrationTest(SmallTest):
         gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
         w = W.Worker.__new__(W.Worker)
         w.info = {"gpus": gpus_info}
-        for row_extra, ng_in in (({"ngpu": 0, "gpus": [None]}, 0), ({"ngpu": 1, "gpus": []}, 1)):
+        for row_extra, ng_in in (({"ngpu": 0, "gpus": [None]}, 0), ({"ngpu": 1, "gpus": []}, 1), ({"ngpu": 1, "gpus": [], "gpu_n": 0}, 1)):
             work = {"wst": {"h1": {"status": {"info": {"gpus": gpus_info}, "running": [
                 {"project": "p1", "name": "cc_seed3", "t0": 1000.0, **row_extra},
             ]}}}}

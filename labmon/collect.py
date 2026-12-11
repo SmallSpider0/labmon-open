@@ -1455,7 +1455,7 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             if not (isinstance(orig_ng, int) and not isinstance(orig_ng, bool) and orig_ng >= 0):
                 orig_ng = ng if (isinstance(ng, int) and not isinstance(ng, bool) and ng >= 0) else None
             if isinstance(gn, int) and not isinstance(gn, bool) and gn >= 0:
-                j["gpu_n"] = max(gn, len(raw_gpus_val)) if isinstance(raw_gpus_val, list) else gn
+                j["gpu_n"] = max(gn, len(raw_gpus_val) if isinstance(raw_gpus_val, list) else 0, orig_ng or 0)
             elif isinstance(raw_gpus_val, list):
                 j["gpu_n"] = max(len(raw_gpus_val), orig_ng or 0)
             u = matched_j.get("use") if isinstance(matched_j.get("use"), dict) else {}
