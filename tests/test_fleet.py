@@ -2021,6 +2021,8 @@ class ConfTest(unittest.TestCase):
 
 class ServeTest(unittest.TestCase):
     def setUp(self):
+        self._old_lan = os.environ.get("LABMON_LAN")
+        os.environ["LABMON_LAN"] = "on"
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name)
         os.environ["LABMON_STATE"] = str(d / "state")
@@ -2036,6 +2038,10 @@ class ServeTest(unittest.TestCase):
     def tearDown(self):
         F.fetch = self.fetch
         os.environ["LABMON_HOSTS"] = NO_HOSTS
+        if self._old_lan is None:
+            os.environ.pop("LABMON_LAN", None)
+        else:
+            os.environ["LABMON_LAN"] = self._old_lan
         self.srv.shutdown()
         self.srv.server_close()
         self.tmp.cleanup()
