@@ -323,22 +323,34 @@ class CiSummarySmallTest(SmallTest):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
 
     def test_parallel_shard_failures_block_ci_summary_gate(self) -> None:
-        base_fast = _make_report(filtered_out=1, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
-        base_large = _make_report(size_spec="large", filtered_out=1, records=[{"id": "b.test_2", "size": "large", "duration_s": 0.5, "status": "passed"}])
+        base_fast = _make_report(filtered_out=2, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
         base_gate = {"flake8_ok": True, "tests_ok": True, "sim_ok": True}
-        good_par = {
-            "workers": 4, "shards_total": 2, "shards_ok": 2, "conservation_ok": True, "shard_errors": [],
-            "shards": [
-                {"index": 0, "ok": True, "returncode": 0, "timed_out": False, "selected": 1, "duration_s": 0.3},
-                {"index": 1, "ok": True, "returncode": 0, "timed_out": False, "selected": 0, "duration_s": 0.2},
-            ],
-        }
+        # 使用真实上游 _aggregate_parallel_report 产出健康并行报告，再逐字段破坏验证
+        shard_res = [
+            test_runner._make_shard_result(
+                0, ["b.test_2"], returncode=0, duration_s=0.3,
+                report={"ok": True, "tests": [{"id": "b.test_2", "size": "large", "duration_s": 0.25, "status": "passed"}]},
+            ),
+            test_runner._make_shard_result(
+                1, ["b.test_3"], returncode=0, duration_s=0.2,
+                report={"ok": True, "tests": [{"id": "b.test_3", "size": "large", "duration_s": 0.15, "status": "passed"}]},
+            ),
+        ]
+        good_large = test_runner._aggregate_parallel_report(
+            shard_results=shard_res, duration_s=0.4, slowest_n=5, size_spec="large",
+            filtered_out=1, selected_ids=["b.test_2", "b.test_3"], discovered_total=3,
+            workers=2, conservation_ok=True, shard_errors=[],
+        )
+        par = good_large["parallel"]
         cases = [
-            ("ok_parallel", {**base_large, "parallel": good_par}, 0, "并行分片"),
-            ("conservation_fail", {**base_large, "parallel": {**good_par, "conservation_ok": False}}, 1, "守恒校验未通过"),
-            ("shard_error_list", {**base_large, "parallel": {**good_par, "shard_errors": ["漏跑 1 项"]}}, 1, "分片错误"),
-            ("shard_timeout", {**base_large, "parallel": {**good_par, "shards_ok": 1, "shards": [good_par["shards"][0], {"index": 1, "ok": False, "returncode": -9, "timed_out": True}]}}, 1, "分片 #1 失败"),
-            ("fake_green_failed", {**base_large, "ok": True, "failed": 1}, 1, "tests-large 单测未通过"),
+            ("ok_parallel", good_large, 0, "并行分片"),
+            ("missing_shards", {**good_large, "parallel": {**par, "shards": None}}, 1, "缺少有效的 parallel.shards"),
+            ("dup_shard_idx", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "index": 0}]}}, 1, "重复片号"),
+            ("cancelled_shard", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "cancelled": True}]}}, 1, "分片 #1 失败"),
+            ("conservation_fail", {**good_large, "parallel": {**par, "conservation_ok": False}}, 1, "守恒校验未通过"),
+            ("shard_error_list", {**good_large, "parallel": {**par, "shard_errors": ["漏跑 1 项"]}}, 1, "分片错误"),
+            ("shard_timeout", {**good_large, "parallel": {**par, "shards_ok": 1, "shards": [par["shards"][0], {**par["shards"][1], "ok": False, "returncode": -9, "timed_out": True}]}}, 1, "分片 #1 失败"),
+            ("fake_green_failed", {**good_large, "ok": True, "failed": 1}, 1, "tests-large 单测未通过"),
         ]
         with tempfile.TemporaryDirectory() as td:
             for name, lrep, exp_rc, needle in cases:

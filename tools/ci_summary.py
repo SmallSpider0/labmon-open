@@ -227,22 +227,41 @@ def _check_parallel_health(
         except (TypeError, ValueError):
             errors.append(f"{label} 的 parallel 分片计数字段非法")
         else:
+            if st_int < 0 or ok_int < 0:
+                errors.append(f"{label} 的 parallel 分片计数不能为负数")
             if ok_int != st_int:
                 errors.append(f"{label} 存在未通过分片：shards_ok({ok_int}) != shards_total({st_int})")
-            if isinstance(shards, list):
+            if not isinstance(shards, list):
+                errors.append(f"{label} 缺少有效的 parallel.shards 分片明细列表")
+            else:
                 if len(shards) != st_int:
                     errors.append(f"{label} 的 parallel.shards 长度({len(shards)}) != shards_total({st_int})")
+                seen_idx: set[int] = set()
                 for sh in shards:
                     if not isinstance(sh, dict):
                         errors.append(f"{label} 的 parallel.shards 含非对象条目")
                         continue
-                    if sh.get("ok") is not True or sh.get("timed_out") is True or sh.get("returncode") != 0:
+                    raw_idx = sh.get("index")
+                    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                        errors.append(f"{label} 的 parallel.shards 含非法片号：{raw_idx!r}")
+                    elif raw_idx in seen_idx:
+                        errors.append(f"{label} 的 parallel.shards 存在重复片号：#{raw_idx}")
+                    else:
+                        seen_idx.add(raw_idx)
+                    raw_sel = sh.get("selected")
+                    if isinstance(raw_sel, bool) or not isinstance(raw_sel, int) or raw_sel < 0:
+                        errors.append(f"{label} 分片 #{raw_idx} 的 selected 计数非法：{raw_sel!r}")
+                    if (
+                        sh.get("ok") is not True
+                        or sh.get("timed_out") is not False
+                        or sh.get("cancelled") is True
+                        or sh.get("returncode") != 0
+                    ):
                         errors.append(
-                            f"{label} 分片 #{sh.get('index')} 失败"
-                            f"（ok={sh.get('ok')!r}, rc={sh.get('returncode')!r}, timed_out={sh.get('timed_out')!r}）"
+                            f"{label} 分片 #{raw_idx} 失败"
+                            f"（ok={sh.get('ok')!r}, rc={sh.get('returncode')!r}, "
+                            f"timed_out={sh.get('timed_out')!r}, cancelled={sh.get('cancelled')!r}）"
                         )
-            elif shards is not None:
-                errors.append(f"{label} 的 parallel.shards 格式非法")
 
     return {
         "workers": workers,

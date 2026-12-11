@@ -35,6 +35,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from labmon.worker import osutil as _osutil  # noqa: E402
 from tests.sizes import DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa: E402
 
 NO_HOSTS_PATH = str(TESTS_DIR / "_no_user_hosts.toml")
@@ -174,6 +175,9 @@ def _safe_test_id(test: Any) -> str:
 
 
 _HOLDER_TARGET_RE = re.compile(r"\(([^()]+)\)\s*$")
+_SETUP_CLASS_RE = re.compile(r"^setUpClass \(([^()]+)\)$")
+_SETUP_MODULE_RE = re.compile(r"^setUpModule \(([^()]+)\)$")
+_TEARDOWN_FIXTURE_RE = re.compile(r"^(?:tearDownClass|tearDownModule) \(([^()]+)\)$")
 
 
 def _collect_class_sizes(suite: unittest.TestSuite) -> dict[str, str]:
@@ -684,9 +688,18 @@ def verify_shard_conservation(
         rc = sh.get("returncode")
         timed_out = bool(sh.get("timed_out"))
         cancelled = bool(sh.get("cancelled"))
+        cleanup_error = sh.get("cleanup_error")
+        spawn_error = sh.get("spawn_error")
         rep = sh.get("report")
         allowed_set = set(sh.get("allowed_ids") or ())
 
+        if cleanup_error:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 进程清理失败：{cleanup_error}")
+        if spawn_error:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 启动或执行异常：{spawn_error}")
+            continue
         if cancelled:
             if not failfast:
                 any_shard_failed = True
@@ -724,23 +737,43 @@ def verify_shard_conservation(
                 matched_dups.add(s_tid)
             matched_seen.add(s_tid)
 
+        unexpected_in_shard: list[str] = []
         for rec in rep.get("tests") or ():
             if not isinstance(rec, dict):
                 continue
             rtid = str(rec.get("id", ""))
-            if rtid in expected_set:
+            if rtid in allowed_set:
                 if rtid in direct_seen:
                     direct_dups.add(rtid)
                 direct_seen.add(rtid)
                 covered_ids.add(rtid)
                 continue
-            m = _HOLDER_TARGET_RE.search(rtid)
-            if m:
-                target = m.group(1).strip()
-                if target in class_to_ids:
-                    covered_ids.update(x for x in class_to_ids[target] if x in allowed_set)
-                elif target in module_to_ids:
-                    covered_ids.update(x for x in module_to_ids[target] if x in allowed_set)
+            m_sc = _SETUP_CLASS_RE.match(rtid)
+            if m_sc:
+                target = m_sc.group(1).strip()
+                cls_ids = [x for x in class_to_ids.get(target, ()) if x in allowed_set]
+                if cls_ids:
+                    covered_ids.update(cls_ids)
+                    continue
+            m_sm = _SETUP_MODULE_RE.match(rtid)
+            if m_sm:
+                target = m_sm.group(1).strip()
+                mod_ids = [x for x in module_to_ids.get(target, ()) if x in allowed_set]
+                if mod_ids:
+                    covered_ids.update(mod_ids)
+                    continue
+            m_td = _TEARDOWN_FIXTURE_RE.match(rtid)
+            if m_td:
+                target = m_td.group(1).strip()
+                if any(x in allowed_set for x in class_to_ids.get(target, ())) or any(
+                    x in allowed_set for x in module_to_ids.get(target, ())
+                ):
+                    # tearDown* 异常属于合法清理记录，但绝不顶替未执行的测试方法
+                    continue
+            unexpected_in_shard.append(rtid)
+        if unexpected_in_shard:
+            sample = ", ".join(unexpected_in_shard[:5])
+            errors.append(f"分片 #{idx} 包含未预期或越界执行记录（共 {len(unexpected_in_shard)} 项，示例：{sample}）")
 
     if matched_dups:
         sample = ", ".join(sorted(matched_dups)[:5])
@@ -780,72 +813,41 @@ def _parse_proc_stat_state_and_pgrp(stat_text: str) -> tuple[str, int] | None:
 
 
 def _is_pid_running(pid: int) -> bool:
-    """检查 POSIX 进程是否处于非僵尸运行态（唯一实现，兼容容器 PID 1 不回收孤儿僵尸态 Z）。"""
-    if os.name != "posix":
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    except OSError:
-        return False
-
-    proc_root = Path("/proc")
-    if proc_root.is_dir():
-        try:
-            raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return False
-        parsed = _parse_proc_stat_state_and_pgrp(raw)
-        if parsed is not None:
-            return parsed[0] != "Z"
-        return True
-
-    try:
-        r = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return True
-    stat = (r.stdout or "").strip()
-    if not stat:
-        return False
-    return not stat.startswith("Z")
+    """检查单个 PID 是否处于非僵尸运行态（复用 labmon.worker.osutil 跨平台唯一实现）。"""
+    return bool(_osutil.is_pid_alive(pid, treat_zombie_dead=True))
 
 
-def _pgid_alive(pgid: int) -> bool:
-    """检查 POSIX 进程组是否仍有非僵尸存活成员（含忽略 SIGTERM 的孤儿后代，排除僵尸态 Z）。"""
+def _pgid_state(pgid: int) -> str:
+    """三态查询 POSIX 进程组状态：'gone'（已消失或仅剩 Z/X 终态）、'alive'（仍有活跃成员）、'unknown'（无法确认）。"""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
-        pass
+        return "unknown"
     except OSError:
-        return False
+        return "unknown"
 
-    proc_root = Path("/proc")
-    if proc_root.is_dir():
+    if os.path.isdir("/proc"):
+        unreadable = False
         try:
-            for entry in proc_root.iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                parsed = _parse_proc_stat_state_and_pgrp(raw)
-                if parsed is not None and parsed[1] == pgid and parsed[0] != "Z":
-                    return True
-            return False
+            entries = list(os.scandir("/proc"))
         except OSError:
-            return True
+            return "unknown"
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = Path(entry.path, "stat").read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable = True
+                continue
+            parsed = _parse_proc_stat_state_and_pgrp(raw)
+            if parsed is not None and parsed[1] == pgid and not _osutil.is_dead_proc_stat(parsed[0]):
+                return "alive"
+        return "unknown" if unreadable else "gone"
 
     try:
         r = subprocess.run(
@@ -856,20 +858,32 @@ def _pgid_alive(pgid: int) -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return True
-    if r.returncode != 0 and not (r.stdout or "").strip():
-        return False
-    for line in (r.stdout or "").splitlines():
-        st = line.strip()
-        if st and not st.startswith("Z"):
-            return True
-    return False
+        return "unknown"
+    out_lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    if out_lines:
+        for st in out_lines:
+            if not _osutil.is_dead_proc_stat(st):
+                return "alive"
+        return "gone"
+    if r.returncode != 0:
+        # macOS/BSD ps 对已无成员的进程组通常回 1 且无 stderr；若有 stderr 说明查询异常
+        if (r.stderr or "").strip():
+            return "unknown"
+        try:
+            os.killpg(pgid, 0)
+            return "unknown"
+        except ProcessLookupError:
+            return "gone"
+        except OSError:
+            return "unknown"
+    return "gone"
 
 
-def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) -> bool:
-    """在截止时间内等待主进程回收且整个进程组清空，返回是否已彻底清空。"""
+def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) -> str:
+    """在截止时间内等待主进程回收且整个进程组清空，返回最终状态（'gone' / 'alive' / 'unknown'）。"""
     deadline = time.monotonic() + max(0.0, timeout_s)
     ev = threading.Event()
+    state = "alive"
     while True:
         if proc.poll() is None:
             rem = max(0.0, deadline - time.monotonic())
@@ -877,36 +891,55 @@ def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) ->
                 proc.wait(timeout=min(0.05, rem))
             except subprocess.TimeoutExpired:
                 pass
-        if proc.poll() is not None and not _pgid_alive(pgid):
-            return True
+        state = _pgid_state(pgid)
+        if proc.poll() is not None and state == "gone":
+            return "gone"
         rem = deadline - time.monotonic()
         if rem <= 0:
-            return False
+            return state if proc.poll() is not None else "alive"
         ev.wait(min(0.02, rem))
 
 
-def _terminate_process_group(proc: subprocess.Popen[Any], *, grace_s: float = 0.5) -> None:
-    """彻底终止子进程及其所属进程组内残留后代（含忽略 SIGTERM 的孤儿后台进程）。"""
+def _terminate_process_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_s: float = 0.5,
+    win_job: Any = None,
+    graceful_main_first: bool = False,
+) -> str | None:
+    """彻底终止子进程及其进程组/Windows Job 树；清理彻底返回 None，残留或不可确认返回错误消息。"""
     if os.name == "posix":
         pgid = proc.pid
-        if proc.poll() is not None and not _pgid_alive(pgid):
-            return
+        if proc.poll() is not None and _pgid_state(pgid) == "gone":
+            return None
+        if graceful_main_first and proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
+            if _wait_pgid_gone(proc, pgid, grace_s) == "gone":
+                return None
         try:
             os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, OSError):
             pass
-        except OSError:
-            pass
-        if _wait_pgid_gone(proc, pgid, grace_s):
-            return
+        if _wait_pgid_gone(proc, pgid, min(0.3, grace_s) if graceful_main_first else grace_s) == "gone":
+            return None
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, OSError):
             pass
-        except OSError:
+        final_state = _wait_pgid_gone(proc, pgid, 0.5)
+        if final_state != "gone":
+            return f"POSIX 进程组 {pgid} 在 SIGKILL 后仍未确认清空（state={final_state}）"
+        return None
+
+    # Windows / 非 POSIX：优先复用 osutil.WinJob 原子清理整棵子进程树
+    if win_job is not None:
+        try:
+            win_job.terminate(exit_code=1)
+        except Exception:
             pass
-        _wait_pgid_gone(proc, pgid, 0.5)
-        return
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -917,6 +950,9 @@ def _terminate_process_group(proc: subprocess.Popen[Any], *, grace_s: float = 0.
                 proc.wait(timeout=0.5)
             except Exception:
                 pass
+    if proc.poll() is None:
+        return f"子进程 {proc.pid} 清理后仍未退出"
+    return None
 
 
 def _build_shard_env(
@@ -947,6 +983,10 @@ def _build_shard_env(
     return env
 
 
+class _ShardCancelled(Exception):
+    """分片收到父进程 SIGTERM 时抛出的受控异常（继承 Exception 以确保 unittest 执行 tearDown/addCleanup）。"""
+
+
 def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
     """分片子进程入口：按父进程下发的 manifest 独立隔离运行指定用例并写出 JSON 报告。"""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -960,41 +1000,67 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
     verbosity = int(manifest.get("verbosity", 1))
     is_all, sizes = parse_size_spec(size)
 
-    with isolated_test_env(disable_resources=disable_resources, respect_shard_env=True):
-        full_suite = discover_tests(targets)
-        filtered, filtered_out = filter_suite(
-            full_suite,
-            is_all=is_all,
-            sizes=sizes,
-            include_unclassified=include_unclassified,
-        )
-        case_by_id: dict[str, unittest.TestCase] = {}
-        for case in _iter_cases(filtered):
-            tid = _safe_test_id(case)
-            if tid not in case_by_id:
-                case_by_id[tid] = case
+    in_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    active_result: list[TimedTestResult] = []
+    cancelled_by_sigterm = [False]
+    if in_main and hasattr(signal, "SIGTERM"):
+        def _on_worker_sigterm(_signum: int, _frame: Any) -> None:
+            cancelled_by_sigterm[0] = True
+            if active_result:
+                active_result[0].stop()
+            raise _ShardCancelled("shard cancelled by SIGTERM")
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_worker_sigterm)
 
-        shard_suite = unittest.TestSuite()
-        matched_ids: list[str] = []
-        missing_ids: list[str] = []
-        for tid in allowed_ids:
-            case = case_by_id.get(tid)
-            if case is None:
-                missing_ids.append(tid)
-            else:
-                shard_suite.addTest(case)
-                matched_ids.append(tid)
+    try:
+        with isolated_test_env(disable_resources=disable_resources, respect_shard_env=True):
+            full_suite = discover_tests(targets)
+            filtered, filtered_out = filter_suite(
+                full_suite,
+                is_all=is_all,
+                sizes=sizes,
+                include_unclassified=include_unclassified,
+            )
+            case_by_id: dict[str, unittest.TestCase] = {}
+            for case in _iter_cases(filtered):
+                tid = _safe_test_id(case)
+                if tid not in case_by_id:
+                    case_by_id[tid] = case
 
-        class_sizes = _collect_class_sizes(shard_suite)
-        t0 = time.monotonic()
-        runner = unittest.TextTestRunner(
-            stream=sys.stderr,
-            verbosity=verbosity,
-            failfast=failfast,
-            resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
-        )
-        result = runner.run(shard_suite)
-        elapsed = time.monotonic() - t0
+            shard_suite = unittest.TestSuite()
+            matched_ids: list[str] = []
+            missing_ids: list[str] = []
+            for tid in allowed_ids:
+                case = case_by_id.get(tid)
+                if case is None:
+                    missing_ids.append(tid)
+                else:
+                    shard_suite.addTest(case)
+                    matched_ids.append(tid)
+
+            class_sizes = _collect_class_sizes(shard_suite)
+            t0 = time.monotonic()
+
+            def _make_result(s: Any, d: bool, v: int) -> TimedTestResult:
+                res = TimedTestResult(s, d, v, class_sizes=class_sizes)
+                active_result.append(res)
+                return res
+
+            runner = unittest.TextTestRunner(
+                stream=sys.stderr,
+                verbosity=verbosity,
+                failfast=failfast,
+                resultclass=_make_result,
+            )
+            result = runner.run(shard_suite)
+            elapsed = time.monotonic() - t0
+    except _ShardCancelled:
+        return 128 + signal.SIGTERM
+    finally:
+        if in_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+    if cancelled_by_sigterm[0]:
+        return 128 + signal.SIGTERM
 
     assert isinstance(result, TimedTestResult)
     rep = build_report(
@@ -1018,6 +1084,36 @@ def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
     return 0 if rep["ok"] else 1
 
 
+def _make_shard_result(
+    shard_index: int,
+    allowed_ids: Sequence[str],
+    *,
+    returncode: int | None = None,
+    timed_out: bool = False,
+    cancelled: bool = False,
+    duration_s: float = 0.0,
+    report: dict[str, Any] | None = None,
+    output: str = "",
+    cleanup_error: str | None = None,
+    spawn_error: str | None = None,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "index": shard_index,
+        "allowed_ids": list(allowed_ids),
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "duration_s": round(duration_s, 4),
+        "report": report,
+        "output": output,
+    }
+    if cleanup_error:
+        res["cleanup_error"] = cleanup_error
+    if spawn_error:
+        res["spawn_error"] = spawn_error
+    return res
+
+
 def _run_shard_subprocess(
     *,
     shard_index: int,
@@ -1027,80 +1123,107 @@ def _run_shard_subprocess(
     worker_timeout: float,
     cancel_event: threading.Event | None = None,
     procs_lock: threading.Lock | None = None,
-    active_procs: set[subprocess.Popen[Any]] | None = None,
+    active_procs: dict[int, tuple[subprocess.Popen[Any], Any]] | None = None,
+    cancelled_shards: set[int] | None = None,
 ) -> dict[str, Any]:
-    """在独立临时目录与独立进程组中执行单个分片并回收结果。"""
+    """在独立临时目录与独立进程组/WinJob 中执行单个分片并回收结果（保留调用者 cwd）。"""
+    allowed_ids = list(manifest["allowed_ids"])
     if cancel_event is not None and cancel_event.is_set():
-        return {
-            "index": shard_index,
-            "allowed_ids": list(manifest["allowed_ids"]),
-            "returncode": None,
-            "timed_out": False,
-            "cancelled": True,
-            "duration_s": 0.0,
-            "report": None,
-            "output": "",
-        }
-    state_dir = shard_dir / "state"
-    tmp_dir = shard_dir / "tmp"
-    hosts_file = shard_dir / "hosts.toml"
-    manifest_path = shard_dir / "manifest.json"
-    report_path = shard_dir / "report.json"
-    log_path = shard_dir / "output.log"
-
-    state_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    hosts_file.write_text("", encoding="utf-8")
-    _write_utf8_lf(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-
-    env = _build_shard_env(
-        state_dir=state_dir,
-        hosts_file=hosts_file,
-        tmp_dir=tmp_dir,
-        disable_resources=disable_resources,
-    )
-    cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "--_worker-manifest",
-        str(manifest_path),
-        "--_worker-report",
-        str(report_path),
-    ]
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(ROOT),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-    }
-    if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
+        if procs_lock is not None and cancelled_shards is not None:
+            with procs_lock:
+                cancelled_shards.add(shard_index)
+        return _make_shard_result(shard_index, allowed_ids, cancelled=True)
 
     t0 = time.monotonic()
     timed_out = False
     returncode: int | None = None
-    with open(log_path, "wb") as log_fh:
-        proc: subprocess.Popen[Any] | None = None
-        if procs_lock is not None and active_procs is not None:
-            with procs_lock:
-                if cancel_event is None or not cancel_event.is_set():
-                    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
-                    active_procs.add(proc)
-        else:
-            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+    cleanup_error: str | None = None
+    report_path = shard_dir / "report.json"
+    log_path = shard_dir / "output.log"
+    win_job: Any = None
+    try:
+        state_dir = shard_dir / "state"
+        tmp_dir = shard_dir / "tmp"
+        hosts_file = shard_dir / "hosts.toml"
+        manifest_path = shard_dir / "manifest.json"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        hosts_file.write_text("", encoding="utf-8")
+        _write_utf8_lf(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
-        if proc is not None:
+        env = _build_shard_env(
+            state_dir=state_dir,
+            hosts_file=hosts_file,
+            tmp_dir=tmp_dir,
+            disable_resources=disable_resources,
+        )
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--_worker-manifest",
+            str(manifest_path),
+            "--_worker-report",
+            str(report_path),
+        ]
+        popen_kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        with open(log_path, "wb") as log_fh:
+            proc: subprocess.Popen[Any] | None = None
+            if procs_lock is not None and active_procs is not None:
+                with procs_lock:
+                    if cancel_event is not None and cancel_event.is_set():
+                        if cancelled_shards is not None:
+                            cancelled_shards.add(shard_index)
+                        return _make_shard_result(shard_index, allowed_ids, cancelled=True)
+                    if _osutil.is_windows():
+                        try:
+                            win_job = _osutil.WinJob()
+                        except OSError:
+                            win_job = None
+                    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+                    if win_job is not None:
+                        win_job.assign(proc_handle=getattr(proc, "_handle", None), pid=proc.pid)
+                    active_procs[shard_index] = (proc, win_job)
+            else:
+                if _osutil.is_windows():
+                    try:
+                        win_job = _osutil.WinJob()
+                    except OSError:
+                        win_job = None
+                proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+                if win_job is not None:
+                    win_job.assign(proc_handle=getattr(proc, "_handle", None), pid=proc.pid)
+
             try:
                 timeout = worker_timeout if worker_timeout > 0 else None
                 returncode = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_process_group(proc)
+                cleanup_error = _terminate_process_group(proc, win_job=win_job, graceful_main_first=True)
                 returncode = proc.poll()
             finally:
                 if procs_lock is not None and active_procs is not None:
                     with procs_lock:
-                        active_procs.discard(proc)
-                _terminate_process_group(proc)
+                        active_procs.pop(shard_index, None)
+                err2 = _terminate_process_group(proc, win_job=win_job)
+                if cleanup_error is None and err2 is not None:
+                    cleanup_error = err2
+                if win_job is not None:
+                    win_job.close()
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        if win_job is not None:
+            win_job.close()
+        return _make_shard_result(
+            shard_index,
+            allowed_ids,
+            duration_s=time.monotonic() - t0,
+            spawn_error=str(exc),
+        )
     elapsed = time.monotonic() - t0
 
     report: dict[str, Any] | None = None
@@ -1117,21 +1240,28 @@ def _run_shard_subprocess(
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             log_text = ""
+
+    was_targeted = False
+    if procs_lock is not None and cancelled_shards is not None:
+        with procs_lock:
+            was_targeted = shard_index in cancelled_shards
+    # 仅按本分片是否实际被父进程取消判定 cancelled，绝不掩盖自身超时或独立崩溃
     was_cancelled = bool(
-        cancel_event is not None
-        and cancel_event.is_set()
+        was_targeted
+        and not timed_out
         and (report is None or (isinstance(returncode, int) and returncode < 0))
     )
-    return {
-        "index": shard_index,
-        "allowed_ids": list(manifest["allowed_ids"]),
-        "returncode": returncode,
-        "timed_out": timed_out,
-        "cancelled": was_cancelled,
-        "duration_s": round(elapsed, 4),
-        "report": report,
-        "output": log_text,
-    }
+    return _make_shard_result(
+        shard_index,
+        allowed_ids,
+        returncode=returncode,
+        timed_out=timed_out,
+        cancelled=was_cancelled,
+        duration_s=elapsed,
+        report=report,
+        output=log_text,
+        cleanup_error=cleanup_error,
+    )
 
 
 def _aggregate_parallel_report(
@@ -1213,29 +1343,37 @@ def _aggregate_parallel_report(
 def _cancel_active_shards(
     cancel_event: threading.Event,
     procs_lock: threading.Lock,
-    active_procs: set[subprocess.Popen[Any]],
+    active_procs: dict[int, tuple[subprocess.Popen[Any], Any]],
+    cancelled_shards: set[int],
 ) -> None:
-    """父进程中断时阻止启动新分片，并并发终止所有活动分片及其独立进程组。"""
+    """父进程中断或 failfast 时阻止启动新分片，先优雅 SIGTERM 触发 addCleanup 再清杀进程组。"""
     cancel_event.set()
     with procs_lock:
-        procs = list(active_procs)
+        items = list(active_procs.items())
+        for idx, (proc, _wj) in items:
+            # 仅对仍存活的活动分片登记被父进程取消，避免掩盖已提前退出/崩溃的分片
+            if proc.poll() is None:
+                cancelled_shards.add(idx)
     if os.name == "posix":
-        for p in procs:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-    for p in procs:
-        _terminate_process_group(p, grace_s=0.3)
+        for _idx, (p, _wj) in items:
+            if p.poll() is None:
+                try:
+                    os.kill(p.pid, signal.SIGTERM)
+                except (ProcessLookupError, OSError):
+                    pass
+    for _idx, (p, wj) in items:
+        _terminate_process_group(p, grace_s=0.5, win_job=wj, graceful_main_first=True)
 
 
 def _is_shard_failed(sh: dict[str, Any]) -> bool:
-    """判定单个分片是否出现失败、错误、超时或异常退出（被 failfast 主动取消的不算首因失败）。"""
+    """判定单个分片是否出现失败、错误、超时、启动/清理异常或异常退出（被主动取消的不算首因失败）。"""
     if sh.get("cancelled"):
         return False
     rep = sh.get("report")
     return bool(
         sh.get("timed_out")
+        or sh.get("spawn_error")
+        or sh.get("cleanup_error")
         or sh.get("returncode") != 0
         or not isinstance(rep, dict)
         or rep.get("ok") is not True
@@ -1253,17 +1391,18 @@ def _execute_parallel_shards(
     verbosity: int,
     worker_timeout: float,
 ) -> list[dict[str, Any]]:
-    """在独立临时协调目录中并发运行全部分片，支持 failfast 立即取消与 SIGINT/SIGTERM 清理。"""
+    """在独立临时协调目录中并发运行全部分片，支持 failfast 立即取消与无锁 SIGINT/SIGTERM 清理。"""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     cancel_event = threading.Event()
     procs_lock = threading.Lock()
-    active_procs: set[subprocess.Popen[Any]] = set()
+    active_procs: dict[int, tuple[subprocess.Popen[Any], Any]] = {}
+    cancelled_shards: set[int] = set()
     in_main = threading.current_thread() is threading.main_thread()
     prev_sigterm = None
     if in_main and hasattr(signal, "SIGTERM"):
         def _on_sigterm(_signum: int, _frame: Any) -> None:
-            cancel_event.set()
+            # 信号处理器严禁获取任何锁（包括 Event 内部锁），直接抛 SystemExit 交由外层清理路径处理
             raise SystemExit(128 + signal.SIGTERM)
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
@@ -1271,6 +1410,7 @@ def _execute_parallel_shards(
         with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
             coord_root = Path(coord_tmp)
             pool = ThreadPoolExecutor(max_workers=len(shards))
+            cancel_on_shutdown = False
             try:
                 fut_to_meta: dict[Any, tuple[int, list[str]]] = {}
                 for idx, allowed in enumerate(shards):
@@ -1294,6 +1434,7 @@ def _execute_parallel_shards(
                         cancel_event=cancel_event,
                         procs_lock=procs_lock,
                         active_procs=active_procs,
+                        cancelled_shards=cancelled_shards,
                     )
                     fut_to_meta[fut] = (idx, allowed)
 
@@ -1301,31 +1442,30 @@ def _execute_parallel_shards(
                 for fut in as_completed(fut_to_meta):
                     idx, allowed = fut_to_meta[fut]
                     if fut.cancelled():
-                        collected[idx] = {
-                            "index": idx,
-                            "allowed_ids": allowed,
-                            "returncode": None,
-                            "timed_out": False,
-                            "cancelled": True,
-                            "duration_s": 0.0,
-                            "report": None,
-                            "output": "",
-                        }
+                        with procs_lock:
+                            cancelled_shards.add(idx)
+                        collected[idx] = _make_shard_result(idx, allowed, cancelled=True)
                         continue
-                    res = fut.result()
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        res = _make_shard_result(idx, allowed, spawn_error=str(exc))
                     collected[idx] = res
                     if failfast and not cancel_event.is_set() and _is_shard_failed(res):
-                        _cancel_active_shards(cancel_event, procs_lock, active_procs)
+                        cancel_on_shutdown = True
+                        _cancel_active_shards(cancel_event, procs_lock, active_procs, cancelled_shards)
                         for pending_fut in fut_to_meta:
                             if pending_fut is not fut:
                                 pending_fut.cancel()
                 return [collected[i] for i in sorted(collected)]
             except BaseException:
-                _cancel_active_shards(cancel_event, procs_lock, active_procs)
-                pool.shutdown(wait=True, cancel_futures=True)
+                cancel_on_shutdown = True
+                if in_main and prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                _cancel_active_shards(cancel_event, procs_lock, active_procs, cancelled_shards)
                 raise
-            else:
-                pool.shutdown(wait=True)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=cancel_on_shutdown)
     finally:
         if in_main and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
