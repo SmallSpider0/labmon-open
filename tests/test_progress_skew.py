@@ -222,3 +222,66 @@ class ProgressSkewIntegrationTest(SmallTest):
         self.assertIn("p1|eval_seed3", eta_doc["prog"])
         self.assertEqual(eta_doc["verified"], ["p1|eval_seed3"])
         self.assertNotIn("p1|train_seed3", eta_doc["prog"])
+
+    def test_window_eviction_never_reingests_old_done_or_wipes_skew(self):
+        cfg, out = self._cfg(), self.d / "out_win"
+        now = time.time()
+        names = [f"win_seed{i}" for i in range(15)]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, names, "PROGRESS 90/182")
+        for _ in range(3):
+            snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        st = C.load_json(out / ".labmon" / "state.json", {})
+        rows = st["prog_hist"]["win"]
+        self.assertEqual(len(rows), C.PROG_HIST_KEEP)
+        self.assertTrue(all(r.get("end") is not None and r["end"] < 0.75 for r in rows))
+        self.assertIn("progress_skew:q1:win", [a["key"] for a in snap["alerts"]])
+
+    def test_heterogeneous_fast_host_history_never_clamps_slow_host(self):
+        cfg, out, now = self._cfg(), self.d / "out_het", time.time()
+        done_fast = ["het_seed0", "het_seed1", "het_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, done_fast, "PROGRESS 90/182")
+        cfg["hosts"].append({"id": "h2", "label": "S2", "ssh": "u@192.0.2.2", "transport": "ssh",
+                             "returned": None, "mounts": [], "checks": [], "shared": [], "worker_home": "/data/labmon"})
+        cfg["queues"].append({"id": "q2", "name": "车道 2", "host": "h2", "type": "gpu_queue",
+                              "discover": False, "root": "/data/p", "jobs": "jobs2.txt"})
+        run_t0 = now - 80 * 60
+        slow_log = [f"{self._ts_str(run_t0)} 开始 het_seed3"]
+        def _two_probe(cur_slow: list[dict]) -> dict:
+            p = self._probe(now, done_fast, marks, [], log_tail)
+            p["h2"] = ({"t": now, "gpus": [{"i": 0, "util": 80, "mem_used": 4000, "mem_total": 16000}],
+                        "mem": {"used": 8, "total": 64}, "disk": {}, "checks": {},
+                        "queues": {"q2": {"jobs": [{"name": "het_seed3", "est_min": 160}], "marks": {},
+                                          "current": cur_slow, "log_tail": slow_log, "lock_alive": True,
+                                          "paused": None, "worker": {"dur": {"het_seed3": {"min": 160.0, "src": "换算", "same": False}}}}}}, None)
+            return p
+        C.build(cfg, _two_probe([{"name": "het_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 25/100", "log_mtime": now - 40 * 60}]), out, {"ok": True})
+        snap = C.build(cfg, _two_probe([{"name": "het_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": now}]), out, {"ok": True})
+        j3 = next(j for j in snap["jobs"] if j["id"] == "het_seed3")
+        self.assertTrue(C.eta_by_progress(j3["eta_source"]))
+        self.assertGreater(j3["remaining_min"], 70.0)
+
+    def test_same_second_parallel_jobs_all_kept_and_recovery_clears_skew(self):
+        cfg, out = self._cfg(), self.d / "out_par"
+        now = time.time()
+        all_names = [f"par_seed{i}" for i in range(5)]
+        t_skew = now - 10000
+        marks, log_tail = {}, []
+        cur_s = [{"name": n, "t0": t_skew, "alive": True, "progress_line": "PROGRESS 90/182", "log_mtime": t_skew + 4700} for n in all_names[:3]]
+        log_tail.extend(f"{self._ts_str(t_skew)} 开始 {n}" for n in all_names[:3])
+        C.build(cfg, self._probe(now, all_names, dict(marks), cur_s, list(log_tail)), out, {"ok": True})
+        for n in all_names[:3]:
+            marks[f"{n}.done"] = t_skew + 4800
+            log_tail.append(f"{self._ts_str(t_skew + 4800)} 完成 {n}")
+        snap1 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        self.assertIn("progress_skew:q1:par", [a["key"] for a in snap1["alerts"]])
+        t_ok = now - 5000
+        cur_ok = [{"name": n, "t0": t_ok, "alive": True, "progress_line": "PROGRESS 100/100", "log_mtime": t_ok + 4700} for n in all_names[3:]]
+        log_tail.extend(f"{self._ts_str(t_ok)} 开始 {n}" for n in all_names[3:])
+        C.build(cfg, self._probe(now, all_names, dict(marks), cur_ok, list(log_tail)), out, {"ok": True})
+        for n in all_names[3:]:
+            marks[f"{n}.done"] = t_ok + 4800
+            log_tail.append(f"{self._ts_str(t_ok + 4800)} 完成 {n}")
+        snap2 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        st = C.load_json(out / ".labmon" / "state.json", {})
+        self.assertEqual(len(st["prog_hist"]["par"]), 5)
+        self.assertFalse(any(a["key"] == "progress_skew:q1:par" for a in snap2["alerts"]))

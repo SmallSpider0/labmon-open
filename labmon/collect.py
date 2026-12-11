@@ -1236,7 +1236,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "segs": state.setdefault("segments", {}),                # 多段任务：各运行中任务当前这一段从何时、第几步开始
             "multi": set(state.get("multiseg", [])),                 # 见过分段（进度回退或总步数变）的分组与任务名
             "prog_hist": state.setdefault("prog_hist", {}),          # 同类任务近期已完成进度档案（#980：偏斜识别与历史校验夹逼）
-            "skew_alerts": {},                                       # (lane_id, cls) -> (where, sk) 本轮待发 progress_skew 提醒
+            "skew_alerts": {},                                       # (lane_id, cls) -> where 本轮待校验 progress_skew 候选
             "susp": state.setdefault("suspended", {}),               # 各任务被挂起的累计秒数：从耗时与速度里扣掉
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
@@ -1246,6 +1246,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "all_hosts": all_hs,
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
+    work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
     _lane_dep_alerts(cfg, snap, work)
@@ -1931,9 +1932,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             _record_prog_hist(j, key, lane_id, where, work, t, fresh)
     elif j["status"] == "queued" and fresh and not j.get("hold"):
         cls = base_name(j["id"])
-        sk = analyze_progress_skew(work.get("prog_hist", {}).get(cls))
-        if sk["skew_confirmed"]:
-            work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), (where, sk))
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
     elif j["status"] == "running":
         in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
         sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
@@ -3221,8 +3220,14 @@ def eta_by_progress(src: str | None) -> bool:
 
 
 SKEW_WINDOW = 6                # 偏斜判定观察窗口（取最近 6 条已完成样本，#980）
+PROG_HIST_KEEP = 12            # 每类任务在 state.json["prog_hist"] 中保留的近期已完成样本上限（#980）
 SKEW_END_FRAC = 0.75           # 正常退出时最终进度 k/N < 0.75 视为「未满即退」偏斜样本（#980）
 SKEW_ALERT_COOLDOWN_S = 24 * 3600  # 仅因已完成样本保留 progress_skew 提醒的窗口（#980）
+
+
+def _prog_hist_sort_key(r: dict) -> tuple[int, int, str]:
+    """已完成进度档案的稳定时间序键（按结束时刻、开跑时刻、唯一运行标识升序，#980）。"""
+    return (int(r.get("t") or 0), int(r.get("run") or 0), str(r.get("id") or ""))
 
 
 def _is_skew_sample(rec: dict) -> bool:
@@ -3269,32 +3274,55 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
     cls = base_name(j["id"])
     rows = work.setdefault("prog_hist", {}).setdefault(cls, [])
     run = int(start_ts)
-    if not any(isinstance(r, dict) and r.get("run") == run for r in rows):
-        seg = work["segs"].get(key)
-        same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 60.0)
-        end_frac, proj_r = None, None
-        if not same_run or seg.get("k", 1) <= 1:
-            pr = j.get("progress") or (seg.get("last") if same_run else None)
-            if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
-                end_frac = round(float(pr[0]) / float(pr[1]), 4)
-            pms = seg.get("proj_mins") if same_run else None
-            if pms:
-                proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
-        rows.append({"run": run, "min": round(float(actual_min), 2), "end": end_frac, "proj_r": proj_r, "t": int(j.get("end_ts") or t)})
-        del rows[:-12]
+    end_t = int(j.get("end_ts") or t)
+    cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
+    host_val = cur_host if (cur_host and not is_shared_host(cur_host)) else None
+    rec_id = f"{lane_id}/{j['id']}@{run}"
+    seg = work["segs"].get(key)
+    same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 60.0)
+    end_frac, proj_r = None, None
+    if not same_run or seg.get("k", 1) <= 1:
+        pr = j.get("progress") or (seg.get("last") if same_run else None)
+        if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
+            end_frac = round(float(pr[0]) / float(pr[1]), 4)
+        pms = seg.get("proj_mins") if same_run else None
+        if pms:
+            proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
+    existing = next(
+        (r for r in rows if isinstance(r, dict) and (
+            r.get("id") == rec_id or (not r.get("id") and r.get("run") == run)
+        )),
+        None,
+    )
+    if existing is not None:
+        if end_frac is not None and existing.get("end") is None:
+            existing["end"] = end_frac
+        if proj_r is not None and existing.get("proj_r") is None:
+            existing["proj_r"] = proj_r
+        if host_val and not existing.get("host"):
+            existing["host"] = host_val
+    else:
+        rows[:] = sorted((r for r in rows if isinstance(r, dict)), key=_prog_hist_sort_key)[-PROG_HIST_KEEP:]
+        new_key = (end_t, run, rec_id)
+        if len(rows) < PROG_HIST_KEEP or new_key > _prog_hist_sort_key(rows[0]):
+            rec = {"id": rec_id, "run": run, "min": round(float(actual_min), 2), "end": end_frac, "proj_r": proj_r, "t": end_t}
+            if host_val:
+                rec["host"] = host_val
+            rows.append(rec)
+            rows.sort(key=_prog_hist_sort_key)
+            del rows[:-PROG_HIST_KEEP]
     if fresh and t - float(j.get("end_ts") or t) <= SKEW_ALERT_COOLDOWN_S:
-        sk = analyze_progress_skew(rows)
-        if sk["skew_confirmed"]:
-            work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), (where, sk))
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 
 
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
                          d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool) -> tuple[float, str, float | None] | None:
     """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
     cls = base_name(j["id"])
-    sk = analyze_progress_skew(work.get("prog_hist", {}).get(cls))
-    if fresh and sk["skew_confirmed"]:
-        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), (where, sk))
+    rows = work.get("prog_hist", {}).get(cls) or []
+    sk = analyze_progress_skew(rows)
+    if fresh:
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
     if not est or not eta_by_progress(est[1]):
         return est
     pr = j.get("progress")
@@ -3302,14 +3330,30 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
         pms = seg.setdefault("proj_mins", [])
         pms.append(round((el + est[0]) / 60.0, 2))
         del pms[:-30]
-    if sk["n"] >= SKEW_MIN_SAMPLES:
-        h_med, h_max, h_n, skew_c, clean_h = sk["med_s"], sk["max_s"], sk["n"], sk["skew_confirmed"], sk["clean"]
-    elif d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
+    skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
+    if d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
-        h_n, skew_c, clean_h = int(d["hist_n"]), False, False
+        h_n = int(d["hist_n"])
     else:
-        return est
+        cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
+        same_host = [
+            float(r["min"]) for r in rows
+            if isinstance(r, dict) and cur_host and not is_shared_host(cur_host) and r.get("host") == cur_host
+            and isinstance(r.get("min"), (int, float)) and not isinstance(r.get("min"), bool)
+            and math.isfinite(r["min"]) and r["min"] > 0
+        ]
+        if len(same_host) >= SKEW_MIN_SAMPLES:
+            h_med = statistics.median(same_host) * 60.0
+            h_max = max(same_host) * 60.0
+            h_n = len(same_host)
+            if d.get("min") and float(d["min"]) * 60.0 > h_med:
+                h_med = float(d["min"]) * 60.0
+                h_max = max(h_max, h_med)
+        else:
+            if clean_h:
+                j["eta_verified"] = True
+            return est
     clamped_rem, hit = clamp_progress_eta(el, est[0], h_med, h_max, h_n, skew_confirmed=skew_c, clean_progress_hist=clean_h)
     if hit:
         return (clamped_rem, "进度（按历史校验）", est[2])
@@ -3319,8 +3363,12 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
 
 
 def _emit_skew_alerts(snap: dict, work: dict) -> None:
-    """将本轮汇总去重后的 progress_skew:<车道>:<类> 轻量诊断提醒写入快照（#980）。"""
-    for (lane_id, cls), (where, sk) in sorted(work.get("skew_alerts", {}).items()):
+    """在本轮全部任务入账后，按最新 prog_hist 统一判定并发出 progress_skew:<车道>:<类> 诊断提醒（#980）。"""
+    ph = work.get("prog_hist") or {}
+    for (lane_id, cls), where in sorted(work.get("skew_alerts", {}).items()):
+        sk = analyze_progress_skew(ph.get(cls))
+        if not sk["skew_confirmed"]:
+            continue
         me, mp = sk.get("med_end"), sk.get("med_proj_r")
         if me is not None and mp is not None:
             why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次存在进度刻度偏斜（常见在 {me:.0%} 即正常退出，且线性外推偏大约 {mp:.1f}×）"
