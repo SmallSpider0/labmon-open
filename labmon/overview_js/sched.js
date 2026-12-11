@@ -2105,12 +2105,23 @@ function recGroup(rows) {
       if (mine) { inOp.set(e, o); o.rows.push(e); }
     }
   });
+  const waitDay = new Map();                                          // 同日同主机同项目的 wait 允许跨多机交错合并（#939），不打乱高价值事件时序
   for (const e of rows) {
     const o = inOp.get(e);
     if (o) { if (e === (o.end || o.start)) out.push({op: o}); continue; }
     const isNotify = e.kind === "notify" || e.kind === "session_notify";
+    const dayStr = new Date(e.t * 1000).toDateString();
+    if (e.kind === "wait") {
+      const wk = `wait|${dayStr}|${hostsOf(e).join(",")}|${e.project || ""}`;
+      const prev = waitDay.get(wk);
+      if (prev) { prev.rows.push(e); continue; }
+      const item = {k: wk, rows: [e]};
+      waitDay.set(wk, item);
+      out.push(item);
+      continue;
+    }
     const p = out.at(-1), k = isNotify ? `notify|${out.length}|${rowKey(e)}` : e.report_id ? `${e.kind}|${e.report_id}` : e.kind + "|" + hostsOf(e).join(",");
-    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === new Date(e.t * 1000).toDateString()) p.rows.push(e);
+    if (!isNotify && p?.k === k && new Date(p.rows[0].t * 1000).toDateString() === dayStr) p.rows.push(e);
     else out.push({k, rows: [e]});
   }
   return out;

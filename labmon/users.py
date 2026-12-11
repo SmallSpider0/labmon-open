@@ -1635,7 +1635,8 @@ def event_view(who: Ident):
     return lambda e: {k: v for k, v in e.items() if k != "detail"} if e.get("kind") in RAW_DETAIL_KINDS else e
 
 
-_ADMIN_OPS_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "disk", "notify", "session_notify"})
+_ADMIN_AUDIT_KINDS = frozenset({"report", "report_triage", "account", "hostcheck", "maint", "server", "notify", "session_notify"})
+_ADMIN_HOST_OPS_KINDS = frozenset({"disk"})
 _ADMIN_OPS_CATS = frozenset({"op", "keepalive", "borrow"})
 
 
@@ -1644,23 +1645,25 @@ SEE_FIELDS = ("kind", "host", "hosts", "project", "projects", "okind", "target",
 
 
 def visible(who: Ident, acc: Access | None = None):
-    """给 records(see=…) 的筛选（#167、#379、#479、#812）：
+    """给 records(see=…) 的筛选（#167、#379、#479、#812、#939）：
     - 普通用户看不到平台操作、保活、借用、共享盘、账号、hostcheck/maint/server/report_triage、组内服务器掉线恢复及带 who 的记录；
       问题报告（report）仅看本人提交；推送审计（notify / session_notify）严格仅看推给本人（to == who.name，大小写不敏感）；
       其余仅留与本人主机或项目有关的（_related）。
-    - 管理员保留运维/系统/组内/平台/账号/报告/共享盘/全部成员推送审计类事件；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects，
-      他人个人私有主机与他人临时主机的事件一律过滤。"""
+    - 管理员保留问题报告、账号、看板服务与全员推送审计类事件；他人个人私有主机与他人临时主机的任何主机事件一律先过滤（含 disk/keepalive/op/borrow），
+      其余运维/组内/平台/共享盘事件放行；凡带项目归属的队列/调度/池/配置事件仅放行 admin_projects。"""
     if who.role == "admin":
         adm_projs = admin_projects(who)
         hidden = _admin_hidden_hosts(who, snapshot(), adm_projs)
 
         def _see_admin(e: dict) -> bool:
             k = e.get("kind")
-            if k in _ADMIN_OPS_KINDS or cat_of(k) in _ADMIN_OPS_CATS or str(k or "").startswith("fleet_"):
+            if k in _ADMIN_AUDIT_KINDS:
                 return True
             hs = [str(h) for h in [e.get("host"), *(e.get("hosts") or [])] if h]
             if any(h in hidden for h in hs):
                 return False
+            if k in _ADMIN_HOST_OPS_KINDS or cat_of(k) in _ADMIN_OPS_CATS or str(k or "").startswith("fleet_"):
+                return True
             if k == "pool":
                 return e.get("project") in adm_projs
             ps = _event_projects(e)

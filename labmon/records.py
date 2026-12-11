@@ -38,6 +38,11 @@ NOTIFY_RESULTS = frozenset({"sent", "suppressed", "failed"})
 # 记录里每种事件的中文名、色调与分类（页面上的标签与筛选都按这张表）
 EVENT_CATS = [("link", "连接"), ("op", "平台操作"), ("config", "配置改动"), ("lease", "租期"), ("borrow", "借用"), ("keepalive", "保活"), ("disk", "共享盘"),
               ("queue", "队列"), ("sched", "调度"), ("notify", "推送"), ("board", "看板"), ("report", "问题报告")]
+# 记录页主视图（#939，唯一实现）：key 默认排除高频常规 wait 噪音，保留全部故障/异常/运维/高价值队列事件；all 保留全部原始记录
+RECORD_VIEWS = ("key", "alerts", "ops", "all")
+NOISE_KINDS = frozenset({"wait"})
+_OPS_CATS = frozenset({"op", "config", "lease", "borrow", "board"})
+_OPS_EXTRA_KINDS = frozenset({"override", "queue_edit", "kill", "relaunch", "pool"})
 EVENT_KINDS = {
     "report": ("问题报告", "mute", "report"),
     "host_down": ("掉线", "bad", "link"), "host_up": ("恢复", "ok", "link"), "container_new": ("新容器", "warn", "link"),
@@ -484,6 +489,28 @@ def cat_of(kind: str | None) -> str:
     return EVENT_KINDS.get(kind, ("", "", "queue"))[2]
 
 
+def tone_of(kind: str | None) -> str:
+    """记录的色调（ok / warn / bad / mute）；不认识的 kind 算 mute。"""
+    return EVENT_KINDS.get(kind, ("", "mute", "queue"))[1]
+
+
+def view_matches(kind: str | None, view: str | None) -> bool:
+    """记录主视图判定（唯一实现，与 store._view_kind_filter 严格等价，#939）：
+    - all / None / ""：全部原始记录；
+    - key：排除 NOISE_KINDS（高频常规 wait），保留故障/异常/运维/租期/借用/告警/高价值队列事件；
+    - alerts：仅保留 bad / warn 级别；
+    - ops：平台操作、配置改动、租期、借用、看板与人工队列干预事件。"""
+    if not view or view == "all":
+        return True
+    if view == "key":
+        return kind not in NOISE_KINDS
+    if view == "alerts":
+        return tone_of(kind) in ("bad", "warn")
+    if view == "ops":
+        return cat_of(kind) in _OPS_CATS or kind in _OPS_EXTRA_KINDS
+    raise ValueError(f"view 只能是 {'、'.join(RECORD_VIEWS)}")
+
+
 _CARRY_KINDS = frozenset({"host_down", "host_up", "ephemeral_closed", "override", "borrow_return", "borrow"})
 
 
@@ -630,13 +657,15 @@ _CAT_ACC_MAX = 8
 _CAT_LOCK = threading.Lock()
 
 
-def _cat_counts(host: str | None, who: str | None, name, since: float, see) -> Counter:
-    """records(out_cats=…) 不带 q 时的分类计数（#639）：结果与逐行扫一遍相同（rows 里 since/host/who/see 都满足的行按 cat_of 计数），
-    但只解析上次之后的新行和行数变了的那几天，其余按投影计数、看的人的筛选每个不同投影只算一次。
-    see 要声明它读哪些字段（see.fields，users.visible 声明），没声明的调用方走逐行的老路。"""
+def _cat_counts(host: str | None, who: str | None, name, since: float, see,
+                view: str | None = None) -> tuple[Counter, Counter]:
+    """records(out_cats=… / out_views=…) 不带 q 时的分类与主视图增量计数（#639、#939）：
+    结果与逐行扫一遍完全相同，且分类与主视图计数共用同一可见性函数 see(e)，严禁泄露不可见主机或项目条数。
+    返回 (cats_counter, views_counter)：cats 按当前 view 统计各分类条数，views 统计各主视图总条数。"""
     keys = tuple(dict.fromkeys(("kind", *see.fields))) if see is not None else ("kind",)
     akey = (host, who, since, keys)
-    out: Counter = Counter()
+    out_c: Counter = Counter()
+    out_v: Counter = Counter()
     with _CAT_LOCK:                                       # 取库里各天行数与更新累加在同一把锁里：两个请求不会拿新旧两份快照交叉改同一份累加
         ident, tabs = DB.record_days(since=since, host=host, who=who)
         acc = _CAT_ACC.pop(akey, None)
@@ -685,21 +714,28 @@ def _cat_counts(host: str | None, who: str | None, name, since: float, see) -> C
         for sig, n in acc.total.items():
             e = acc.proj[sig]
             if see is None or see(e):
-                out[cat_of(e.get("kind"))] += n
-    return out
+                k = e.get("kind")
+                for v in RECORD_VIEWS:
+                    if view_matches(k, v):
+                        out_v[v] += n
+                if view_matches(k, view):
+                    out_c[cat_of(k)] += n
+    return out_c, out_v
 
 
 def records(host: str | None = None, who: str | None = None, cat: str | None = None, q: str | None = None,
             since: float = 0, before: float | None = None, limit: int | None = None, see=None,
             out_cats: Counter | None = None, *, to: str | None = None, ncat: str | None = None,
-            nres: str | None = None) -> list[dict]:
+            nres: str | None = None, view: str | None = None, out_views: Counter | None = None) -> list[dict]:
     """记录：SQLite events 表与各主机 worker 的 hostlog 表（补上 host）按时间严格倒序流式归并，新的在前。
     host 按 host 或 hosts；who 按 who，老记录没有 who 的按正文里有没有这个名字；cat 见 EVENT_CATS；
-    to / ncat / nres 为推送分类（cat=notify）可选子筛选（目标账号、推送类别 tag、发送结果 sent/suppressed/failed），不影响 out_cats 顶栏分类计数；
+    view 见 RECORD_VIEWS（None/all 查全部原始记录；key 排除高频 wait 噪音；alerts 仅 bad/warn；ops 仅运维与变更，#939）；
+    to / ncat / nres 为推送分类（cat=notify）可选子筛选（目标账号、推送类别 tag、发送结果 sent/suppressed/failed），不影响 out_cats/out_views 计数；
     q 按空格分词，每个词都要在正文、细节、项目或指令目标里出现（不分大小写；worker 的事件正文里常没有项目名，搜项目 id 靠后两项）；
-    see：看的人能看哪些（users.visible 绑好看的人，#160），在截 limit 之前筛；
-    out_cats：可选 Counter，提供时统计不限 cat / before / limit / 推送子筛选、相同 host/who/q/since/see 条件下的各分类条数（#518）：
-    不带 q、see 声明了所读字段（users.visible）时由 _cat_counts 增量算，这里只取这一页；否则在同一遍扫描中顺带统计。"""
+    see：看的人能看哪些（users.visible 绑好看的人，#160），行与 Facet 计数共用同一可见性函数；
+    out_cats / out_views：可选 Counter，分别统计当前 view 下各分类条数与各主视图总条数（相同 host/who/q/since/see 条件下，不限 cat/before/limit）。"""
+    if view and view not in RECORD_VIEWS:
+        raise ValueError(f"view 只能是 {'、'.join(RECORD_VIEWS)}")
     name = who and re.compile(rf"(?<![0-9A-Za-z]){re.escape(who)}(?![0-9A-Za-z])")
     words = (q or "").lower().split()
     to_low = to.strip().lower() if isinstance(to, str) and to.strip() else None
@@ -731,17 +767,25 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
             n_extra = f" {e.get('to') or ''} {nc} {P.CAT_LABELS.get(nc, '')} {e.get('channel') or ''} {e.get('reason') or ''} {e.get('error') or ''}"
         return f"{e.get('msg') or ''} {det} {e.get('project') or ''} {e.get('target') or ''}{extra}{n_extra}".lower()
 
-    if out_cats is not None and not words and (see is None or getattr(see, "fields", None)):
-        out_cats.update(_cat_counts(host, who, name, since, see))   # 分类计数增量算，下面只取这一页（#639）
-        out_cats = None
-    include_hl = not (cat in ("report", "notify") and out_cats is None)
+    need_facets = out_cats is not None or out_views is not None
+    if need_facets and not words and (see is None or getattr(see, "fields", None)):
+        c_cnt, v_cnt = _cat_counts(host, who, name, since, see, view=view)   # 分类与主视图计数增量算，下面只取这一页（#639、#939）
+        if out_cats is not None:
+            out_cats.update(c_cnt)
+            out_cats = None
+        if out_views is not None:
+            out_views.update(v_cnt)
+            out_views = None
+        need_facets = False
+    include_hl = not (cat in ("report", "notify") and not need_facets)
     stream = DB.iter_records_merged(
         since=since,
-        before=before if out_cats is None else None,
+        before=before if not need_facets else None,
         host=host,
-        cat=cat if out_cats is None else None,
+        cat=cat if not need_facets else None,
+        view=view if not need_facets else None,
         who=who,
-        to=to_low if (out_cats is None and cat == "notify") else None,
+        to=to_low if (not need_facets and cat == "notify") else None,
         include_hostlog=include_hl,
     )
     out: list[dict] = []
@@ -749,10 +793,13 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
         for et, stem, e in stream:
             if not et or et < since:
                 continue
-            if out_cats is None:
+            ev_kind = e.get("kind")
+            if not need_facets:
                 if before is not None and et >= before:
                     continue
-                if cat and cat_of(e.get("kind")) != cat:
+                if view and not view_matches(ev_kind, view):
+                    continue
+                if cat and cat_of(ev_kind) != cat:
                     continue
             if who and e.get("who") != who and (e.get("who") or not name.search(e.get("msg") or "")):
                 continue
@@ -764,32 +811,39 @@ def records(host: str | None = None, who: str | None = None, cat: str | None = N
                 ev_chk = e if (stem is None or e.get("host") == stem) else {**e, "host": stem}
                 if not see(ev_chk):
                     continue
-            ev_cat = cat_of(e.get("kind"))
-            if out_cats is not None:
-                out_cats[ev_cat] += 1
+            ev_cat = cat_of(ev_kind)
+            if need_facets:
+                if out_views is not None:
+                    for v in RECORD_VIEWS:
+                        if view_matches(ev_kind, v):
+                            out_views[v] += 1
+                if out_cats is not None and view_matches(ev_kind, view):
+                    out_cats[ev_cat] += 1
                 if before is not None and et >= before:
+                    continue
+                if view and not view_matches(ev_kind, view):
                     continue
                 if cat and ev_cat != cat:
                     continue
             if to_low and str(e.get("to") or "").lower() != to_low:
                 continue
-            if ncat_v and (e.get("kind") not in NOTIFY_KINDS or notify_category(e) != ncat_v):
+            if ncat_v and (ev_kind not in NOTIFY_KINDS or notify_category(e) != ncat_v):
                 continue
-            if nres_v and (e.get("kind") not in NOTIFY_KINDS or notify_result(e) != nres_v):
+            if nres_v and (ev_kind not in NOTIFY_KINDS or notify_result(e) != nres_v):
                 continue
             if lim and len(out) >= lim:
-                if out_cats is None:
+                if not need_facets:
                     break
                 continue
             ev = _copy_event(e)
             if stem is not None:
                 ev["host"] = stem
-            elif e.get("kind") == "report":
+            elif ev_kind == "report":
                 tr = _triage_of(e, None)
                 if tr is not None:
                     ev["triage"] = dict(tr)
             out.append(ev)
-            if lim and out_cats is None and len(out) >= lim:
+            if lim and not need_facets and len(out) >= lim:
                 break
     finally:
         stream.close()

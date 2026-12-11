@@ -144,6 +144,24 @@ def _cat_kind_filter(cat: str, col: str) -> tuple[str | None, list[str], bool]:
     return f"{col} IN ({qs})", kinds, True
 
 
+def _view_kind_filter(view: str, col: str) -> tuple[str | None, list[str], bool]:
+    """按当前 records.view_matches / NOISE_KINDS 动态将主视图 view 翻译为 kind 的 SQL 过滤条件（#939，与 view_matches 严格等价）。"""
+    from .records import EVENT_KINDS, NOISE_KINDS, view_matches
+    if not view or view == "all":
+        return None, [], True
+    if view == "key":
+        noise = sorted(NOISE_KINDS)
+        if not noise:
+            return None, [], True
+        qs = ",".join("?" for _ in noise)
+        return f"({col} IS NULL OR {col} NOT IN ({qs}))", noise, True
+    kinds = sorted(k for k in EVENT_KINDS if view_matches(k, view))
+    if not kinds:
+        return None, [], False
+    qs = ",".join("?" for _ in kinds)
+    return f"{col} IN ({qs})", kinds, True
+
+
 def _num_ts(val, default: float = 0.0) -> float:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
@@ -945,10 +963,11 @@ def query_session_notify(to_user: str, since: float) -> list[dict]:
 
 
 def _rec_from(table: str, *, since: float, before: float | None = None, host: str | None = None,
-              cat: str | None = None, who: str | None = None, to: str | None = None) -> tuple[str, list] | None:
+              cat: str | None = None, view: str | None = None, who: str | None = None,
+              to: str | None = None) -> tuple[str, list] | None:
     """记录两张表（events、hostlog，别名 e）按条件取行的 FROM … WHERE … 与参数（iter_records_merged 与分类计数 record_days / record_rows 共用）：
-    时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat 按当前 EVENT_KINDS 译成 kind 条件；
-    who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）；to 对 events 按 to_user 索引预筛。events 上 cat 当前没有 kind 归入时返回 None（两张表都不用查）。"""
+    时刻 > 0 且 >= since、< before；host 对 events 经 event_hosts 认 host 与 hosts；cat / view 按当前 EVENT_KINDS 译成 kind 条件；
+    who 只预筛（带 who 的只留这个人，不带的留给调用方按正文认）；to 对 events 按 to_user 索引预筛。events 上当前无匹配 kind 时返回 None。"""
     clauses = ["e.t > 0", "e.t >= ?"]
     params: list = [since]
     if before is not None:
@@ -961,6 +980,13 @@ def _rec_from(table: str, *, since: float, before: float | None = None, host: st
         if cat_sql:
             clauses.append(cat_sql)
             params.extend(cat_params)
+    if view and view != "all":
+        view_sql, view_params, possible = _view_kind_filter(view, "e.kind")
+        if not possible:
+            return None
+        if view_sql:
+            clauses.append(view_sql)
+            params.extend(view_params)
     if who:
         clauses.append("(e.who = ? OR e.who IS NULL OR e.who = '')")
         params.append(who)
@@ -987,6 +1013,7 @@ def iter_records_merged(
     before: float | None = None,
     host: str | None = None,
     cat: str | None = None,
+    view: str | None = None,
     who: str | None = None,
     to: str | None = None,
     include_hostlog: bool = True,
@@ -1002,7 +1029,7 @@ def iter_records_merged(
     if not path.is_file():
         return
 
-    ev = _rec_from("events", since=since, before=before, host=host, cat=cat, who=who, to=to)
+    ev = _rec_from("events", since=since, before=before, host=host, cat=cat, view=view, who=who, to=to)
     if ev is None:
         return
     ev_sql = f"SELECT e.t, e.id, e.payload {ev[0]} ORDER BY e.t DESC, e.id DESC"
@@ -1010,9 +1037,12 @@ def iter_records_merged(
     hl_sql = ""
     hl_params: list = []
     if include_hostlog:
-        hl = _rec_from("hostlog", since=since, before=before, host=host, cat=cat, who=who)
-        hl_sql = f"SELECT e.t, e.host, e.id, e.payload {hl[0]} ORDER BY e.t DESC, e.host DESC, e.id DESC"
-        hl_params = hl[1]
+        hl = _rec_from("hostlog", since=since, before=before, host=host, cat=cat, view=view, who=who)
+        if hl is None:
+            include_hostlog = False
+        else:
+            hl_sql = f"SELECT e.t, e.host, e.id, e.payload {hl[0]} ORDER BY e.t DESC, e.host DESC, e.id DESC"
+            hl_params = hl[1]
 
     def _chunk_iter(cur: sqlite3.Cursor):
         while True:
