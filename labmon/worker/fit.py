@@ -64,11 +64,18 @@ def fit_snapshot(st):
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
                    for g in info.get("gpus") or [] if g.get("unacct_busy") or g.get("uuid") in unacct_set}
     vram_caps = room.get("vram_cap") or {}
+    def _fit_hw_free(g):
+        if g.get("free") is None:
+            return None
+        hf = float(g["free"]) - float((room.get("keep") or {}).get(g["uuid"], 0.0)) + float(ka.get(g["uuid"], 0.0))
+        vc = vram_caps.get(g["uuid"])
+        return max(0.0, min(hf, float(vc)) if vc else hf)
     cards = [{"i": g["i"], "uuid": g["uuid"], "total": g.get("total") or 0.0, "keep": (room.get("keep") or {}).get(g["uuid"], 0.0),
               "other": g.get("unacct_mb") or 0.0, "ka": False, "backend": g.get("backend"),
               "unacct_mb": g.get("unacct_mb") or 0.0, "unacct_busy": bool(g.get("unacct_busy") or g.get("uuid") in unacct_set),
               "unacct_why": g.get("unacct_why") or "",
               **({"vram_cap": float(vram_caps[g["uuid"]])} if vram_caps.get(g["uuid"]) else {}),
+              **({"hw_free": _fit_hw_free(g)} if g.get("free") is not None else {}),
               "free": (room.get("gpus") or {}).get(g["uuid"], g.get("free") or 0.0) + ka.get(g["uuid"], 0.0)} for g in info.get("gpus") or []]
     return {"cards": cards, "ngpus": len(cards), "os": info.get("os"), "limit": mem_info.get("limit"),
             "mem_anon": mem_info.get("anon"), "oom_kill": mem_info.get("oom_kill"),
