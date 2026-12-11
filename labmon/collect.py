@@ -1249,6 +1249,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
+    work["lane_q"] = {q["id"]: q for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
     _lane_dep_alerts(cfg, snap, work)
@@ -1377,6 +1378,50 @@ def _row_gpu_count(r: dict) -> int | None:
     return None
 
 
+def _pick_best_job_row(rows: list[dict], lroot: str | None, lqueue: str | None, *, t_key: str = "t0") -> dict | None:
+    """在同项目同名候选记录中按 (root, queue) 精确过滤并取最新一条（唯一实现，#889/#980）。"""
+    if not rows:
+        return None
+    if lroot and lqueue:
+        exact: list[dict] = []
+        unscoped: list[dict] = []
+        for r in rows:
+            rr, rq = r.get("root"), r.get("queue")
+            if rr and rq:
+                if same_list({"root": rr, "jobs": rq}, lroot, lqueue):
+                    exact.append(r)
+            else:
+                unscoped.append(r)
+        if exact:
+            rows = exact
+        elif unscoped:
+            rows = unscoped
+        else:
+            return None
+    return max(rows, key=lambda r: float(r.get(t_key) or r.get("t1") or r.get("t") or 0))
+
+
+def _find_running_worker_job(j: dict, pid: str, work: dict, cand_hids: list[str],
+                             lroot: str | None, lqueue: str | None) -> tuple[dict | None, dict | None]:
+    """按候选主机顺序与 (root, queue) 从 work['wst'] 定位运行中 worker 记录（唯一实现，#889/#980）。"""
+    wst = work.get("wst") or {}
+    for hid in cand_hids:
+        we = wst.get(hid)
+        if not isinstance(we, dict):
+            continue
+        st = we.get("status")
+        if not isinstance(st, dict):
+            continue
+        cands = [
+            r for r in list(st.get("running") or ()) + list(st.get("external") or ())
+            if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
+        ]
+        hit = _pick_best_job_row(cands, lroot, lqueue, t_key="t0")
+        if hit is not None:
+            return we, hit
+    return None, None
+
+
 def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work: dict,
                     plan: dict | None = None) -> None:
     """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）：
@@ -1392,44 +1437,8 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
         if hid and str(hid) not in cand_hids:
             cand_hids.append(str(hid))
 
-    def _pick_best(rows: list[dict], *, t_key: str = "t0") -> dict | None:
-        if not rows:
-            return None
-        if lroot and lqueue:
-            exact: list[dict] = []
-            unscoped: list[dict] = []
-            for r in rows:
-                rr, rq = r.get("root"), r.get("queue")
-                if rr and rq:
-                    if same_list({"root": rr, "jobs": rq}, lroot, lqueue):
-                        exact.append(r)
-                else:
-                    unscoped.append(r)
-            if exact:
-                rows = exact
-            elif unscoped:
-                rows = unscoped
-            else:
-                return None
-        return max(rows, key=lambda r: float(r.get(t_key) or r.get("t1") or r.get("t") or 0))
-
     if j.get("status") == "running":
-        matched_e, matched_j = None, None
-        for hid in cand_hids:
-            we = wst.get(hid)
-            if not isinstance(we, dict):
-                continue
-            st = we.get("status")
-            if not isinstance(st, dict):
-                continue
-            cands = [
-                r for r in list(st.get("running") or ()) + list(st.get("external") or ())
-                if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
-            ]
-            hit = _pick_best(cands, t_key="t0")
-            if hit is not None:
-                matched_e, matched_j = we, hit
-                break
+        matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
         if matched_j is not None:
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
             uuid_to_i = {
@@ -1474,7 +1483,7 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             for r in we.get("done") or []:
                 if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id"):
                     done_cands.append(r)
-        hit = _pick_best(done_cands, t_key="t1")
+        hit = _pick_best_job_row(done_cands, lroot, lqueue, t_key="t1")
         if hit is None:
             uc = work.get("usage_done")
             if uc is None:
@@ -1491,9 +1500,9 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             if urows:
                 cand_set = set(cand_hids)
                 pref_rows = [r for uh, r in urows if uh in cand_set]
-                hit = _pick_best(pref_rows, t_key="t") if pref_rows else None
+                hit = _pick_best_job_row(pref_rows, lroot, lqueue, t_key="t") if pref_rows else None
                 if hit is None:
-                    hit = _pick_best([r for _, r in urows], t_key="t")
+                    hit = _pick_best_job_row([r for _, r in urows], lroot, lqueue, t_key="t")
         if hit is not None:
             if isinstance(hit.get("vram_peak"), (int, float)) and not isinstance(hit.get("vram_peak"), bool):
                 j["vram_peak"] = hit["vram_peak"]
@@ -3349,57 +3358,72 @@ def _host_gpus_info(work: dict, cur_host: str | None) -> tuple[dict, list[dict]]
     return st, gs
 
 
-def _job_gpu_models(st: dict, gs: list[dict], j: dict | None, pid: str | None = None) -> list[str] | None:
-    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 解析任务所用 GPU 型号；任一元素无法确定时返回 None。"""
+def _job_gpu_models(cur_host: str | None, gs: list[dict], j: dict | None, pid: str | None = None,
+                    lane_id: str | None = None, work: dict | None = None) -> tuple[list[str] | None, dict | None]:
+    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 解析任务所用 GPU 型号；任一元素无法确定时返回 (None, matched_j)。"""
+    matched_j = None
     jg = (j or {}).get("gpus")
-    if not (isinstance(jg, list) and jg) and j and pid:
-        cands = [
-            r for r in list(st.get("running") or ()) + list(st.get("external") or ())
-            if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
-        ]
-        if cands:
-            hit = max(cands, key=lambda r: float(r.get("t0") or 0))
-            jg = hit.get("gpus")
+    if not (isinstance(jg, list) and jg) and j and pid and work is not None:
+        q = (work.get("lane_q") or {}).get(lane_id) or {}
+        cand_hids: list[str] = []
+        for hid in (cur_host, j.get("host"), q.get("host")):
+            if hid and str(hid) not in cand_hids:
+                cand_hids.append(str(hid))
+        _, matched_j = _find_running_worker_job(j, pid, work, cand_hids, q.get("root"), q.get("jobs"))
+        if matched_j is not None:
+            jg = matched_j.get("gpus")
     if not isinstance(jg, list) or not jg:
-        return None
+        return None, matched_j
     by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
     by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
     out: list[str] = []
     for x in jg:
         if x is None or isinstance(x, bool):
-            return None
+            return None, matched_j
         if isinstance(x, int):
             m = by_i.get(x)
         elif isinstance(x, str):
-            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isdigit() else None)
+            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isascii() and x.isdigit() else None)
         else:
             m = None
         if not m:
-            return None
+            return None, matched_j
         out.append(m)
-    return out
+    return out, matched_j
 
 
-def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict, j: dict | None = None, pid: str | None = None) -> bool:
+def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict,
+                      j: dict | None = None, pid: str | None = None, lane_id: str | None = None) -> bool:
     """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
     if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
         return False
     if not cur_host or is_shared_host(cur_host):
         return False
     hh, hg = d.get("hist_host"), d.get("hist_gpu")
+    st, gs = _host_gpus_info(work, cur_host)
+    mods = {g["name"] for g in gs}
     if hh:
-        return hh == cur_host
+        if hh != cur_host:
+            return False
+        if len(mods) > 1:
+            # 混型号主机走 hist_host 仅允许明确纯 CPU 任务 + 纯 CPU 历史，严禁跨卡型夹逼 GPU 任务
+            ms, mj = _job_gpu_models(cur_host, gs, j, pid, lane_id, work)
+            if ms or not d.get("hist_cpu"):
+                return False
+            gn = (mj or {}).get("gpu_n") if mj is not None else (j or {}).get("gpu_n")
+            if gn is None and mj is not None:
+                gn = mj.get("ngpu")
+            return gn == 0
+        return True
     if hg:
-        st, gs = _host_gpus_info(work, cur_host)
         if not gs:
             return cur_host == lane_h
-        mods = {g["name"] for g in gs}
         if len(mods) == 1:
             return next(iter(mods)) == hg
         # 混型号主机（如 [H100, T4]）：须严格按 'i'/'uuid' 唯一确认所用卡全部等于 hist_gpu，否则禁止夹逼
-        ms = _job_gpu_models(st, gs, j, pid)
+        ms, _ = _job_gpu_models(cur_host, gs, j, pid, lane_id, work)
         return bool(ms and all(m == hg for m in ms))
-    return cur_host == lane_h
+    return cur_host == lane_h and len(mods) <= 1
 
 
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
@@ -3431,7 +3455,7 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             del pms[:-30]
             seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
-    if _dur_matches_host(d, cur_host, lane_h, work, j, pid):
+    if _dur_matches_host(d, cur_host, lane_h, work, j, pid, lane_id):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
         h_n = int(d["hist_n"])

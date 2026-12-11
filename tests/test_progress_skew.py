@@ -688,3 +688,52 @@ class ProgressSkewIntegrationTest(SmallTest):
         j = {"id": "lsus_seed0", "start_ts": 100.0, "log_mtime": 130.0, "suspended": True}
         sr = C._suspend_track(susp, "q1/lsus_seed0", j, 460.0)
         self.assertAlmostEqual(sr["s"], 320.0, delta=0.1)
+
+    def test_sol_final3_p1_same_host_different_queues_same_job_name_scoped(self):
+        cfg, out, now = self._cfg(), self.d / "out_scope", time.time()
+        cfg["queues"][0]["jobs"] = "jobs_b.txt"
+        done_jobs = ["dup_seed0", "dup_seed1", "dup_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, done_jobs, "PROGRESS 90/182")
+        all_jobs, run_t0 = done_jobs + ["dup_seed3"], now - 60 * 60
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 dup_seed3")
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        d_h100 = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        gs = {"ok": True, "hosts": [{"id": "h1", "status": {
+            "info": {"gpus": gpus_info},
+            "running": [
+                {"project": "p-skew", "name": "dup_seed3", "root": "/data/p", "queue": "jobs_a.txt", "t0": run_t0 + 10, "gpus": ["U1"]},
+                {"project": "p-skew", "name": "dup_seed3", "root": "/data/p", "queue": "jobs_b.txt", "t0": run_t0, "gpus": ["U0"]},
+            ],
+        }}]}
+        for dt, pr in ((30 * 60, "PROGRESS 45/182"), (0, "PROGRESS 90/182")):
+            p = self._probe(now, all_jobs, marks, [{"name": "dup_seed3", "t0": run_t0, "alive": True, "progress_line": pr, "log_mtime": now - dt}], log_tail)
+            p["h1"][0]["queues"]["q1"]["worker"] = {"dur": {"dup_seed3": d_h100}}
+            snap = C.build(cfg, p, out, {"ok": True}, gs)
+        j_b = next(j for j in snap["jobs"] if j["id"] == "dup_seed3")
+        self.assertTrue(C.eta_by_progress(j_b["eta_source"]))
+        self.assertNotIn("按历史校验", j_b["eta_source"])
+        self.assertGreater(j_b["remaining_min"], 55.0)
+
+    def test_sol_final3_p1_mixed_host_hist_host_and_unicode_digit_safe(self):
+        t0 = 1_800_000_000.0
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        work = {"wst": {"h1": {"status": {"info": {"gpus": gpus_info}}}}, "lane_q": {}}
+        d_host = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_host": "h1"}
+        d_cpu = {**d_host, "hist_cpu": True}
+        d_gpu = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        self.assertFalse(C._dur_matches_host(d_host, "h1", "h1", work, {"id": "x", "gpus": ["U0"], "gpu_n": 1}))
+        self.assertFalse(C._dur_matches_host(d_cpu, "h1", "h1", work, {"id": "x", "gpus": ["U0"], "gpu_n": 1}))
+        self.assertFalse(C._dur_matches_host(d_cpu, "h1", "h1", work, {"id": "x"}))
+        self.assertTrue(C._dur_matches_host(d_cpu, "h1", "h1", work, {"id": "x", "gpu_n": 0}))
+        self.assertFalse(C._dur_matches_host(d_gpu, "h1", "h1", work, {"id": "x", "gpus": ["²"]}))
+        # worker 侧同步校验 hist_host 与 Unicode 卡号 "²"
+        w = W.Worker.__new__(W.Worker)
+        w.host, w.durk, w.running, w.eta_prog, w.eta_verified, w.eta_t = "h1", {}, {}, set(), set(), t0 + 2400
+        w.info, w.k_of, w.durs = {"gpus": gpus_info}, (lambda j: 1), {}
+        w.hist = [{"project": "p1", "name": f"hh_seed{i}", "host": "h1", "gpu": None, "rc": "0",
+                   "min": 50.0, "est_min": 50, "t": 1000 + i, "conc": 1} for i in range(3)]
+        w.eta = {"p1|hh_seed3": t0 + 2400 + 61 * 60}
+        j_gpu = {"project": "p1", "name": "hh_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["U0"]}
+        j_uni = {"project": "p1", "name": "hh_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["²"]}
+        self.assertAlmostEqual(w.run_end(j_gpu, t0 + 2400) - (t0 + 2400), 61 * 60, delta=5.0)
+        self.assertFalse(w._gpu_ok(j_uni, d_gpu))

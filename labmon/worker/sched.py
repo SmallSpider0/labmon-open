@@ -2269,7 +2269,10 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
         if model and all(h.get("gpu") == model for h in rows):
             return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_gpu": model}
         if host and all(h.get("host") == host for h in rows):
-            return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_host": host}
+            meta = {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_host": host}
+            if all(not h.get("gpu") for h in rows):
+                meta["hist_cpu"] = True
+            return meta
         return {}
     cs = [c for c in map(rec_conc, same) if c is not None]
     par = "（同卡并行约 %g 条）" % round(statistics.median(cs), 1) if cs and max(cs) > 1.05 else ""
@@ -3178,12 +3181,13 @@ class SchedMixin:
             self.eta_verified = set(v) if isinstance(v, list) else set()
             self.eta_t, self.eta_m = d.get("t") or 0, m
 
-    def _gpu_ok(self, j, hg):
-        if not hg:
-            return True
+    def _gpu_ok(self, j, di):
         gs = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
         if len({g["name"] for g in gs}) <= 1:
             return True
+        hg = di.get("hist_gpu")
+        if not hg:
+            return bool(di.get("hist_cpu") and j.get("ngpu") == 0 and not j.get("gpus"))
         jg = j.get("gpus")
         if not isinstance(jg, list) or not jg:
             return False
@@ -3195,7 +3199,7 @@ class SchedMixin:
             if isinstance(x, int):
                 m = by_i.get(x)
             elif isinstance(x, str):
-                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isdigit() else None)
+                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isascii() and x.isdigit() else None)
             else:
                 m = None
             if m != hg:
@@ -3213,7 +3217,7 @@ class SchedMixin:
         if e and self.eta_t >= j["t0"]:
             if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
                 di = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val, host=self.host)
-                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di.get("hist_gpu")):
+                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di):
                     cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
                     if hit:
                         e = now + cr
