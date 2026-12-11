@@ -17,3 +17,11 @@ packages = ["labmon", "labmon.worker"]
 
 [tool.setuptools.package-data]
 labmon = ["page.html", "overview.html", "login.html", "common.js", "overview_js/*.js", "data_root_readme.md", "labmon_worker.py", "fleet_probe.sh", "fleet_guard.sh", "ka.sh"]
+
+[tool.ruff]
+line-length = 200
+target-version = "py311"
+
+[tool.ruff.lint]
+# 等价覆盖原 flake8 --select=F（Pyflakes 全量规则）；Py3.8 契约文件在 CI 中额外以 --target-version py38 校验
+select = ["F"]

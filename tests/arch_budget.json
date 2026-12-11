@@ -1,0 +1,55 @@
+{
+  "_comment": "跨层反向依赖精确违规边基线（Issue #971，按 top_level 与 in_function 两张图严格分列，只减不增；严禁删旧边换新边）",
+  "rules": {
+    "remote_to_board": {
+      "top_level": [],
+      "in_function": []
+    },
+    "worker_sub_to_facade": {
+      "top_level": [],
+      "in_function": []
+    },
+    "non_entry_to_entry": {
+      "top_level": [],
+      "in_function": [
+        ["labmon.deploy", "labmon.serve"]
+      ]
+    },
+    "domain_to_overview": {
+      "top_level": [],
+      "in_function": [
+        ["labmon.agent", "labmon.overview"],
+        ["labmon.api", "labmon.overview"],
+        ["labmon.borrow", "labmon.overview"],
+        ["labmon.ephemeral", "labmon.overview"],
+        ["labmon.exthost", "labmon.overview"],
+        ["labmon.fleet", "labmon.overview"],
+        ["labmon.fleetops", "labmon.overview"],
+        ["labmon.link", "labmon.overview"],
+        ["labmon.pool", "labmon.overview"],
+        ["labmon.projects", "labmon.overview"],
+        ["labmon.queuectl", "labmon.overview"],
+        ["labmon.users", "labmon.overview"]
+      ]
+    },
+    "infra_to_upper": {
+      "top_level": [
+        ["labmon.config", "labmon.records"],
+        ["labmon.lease", "labmon.lan"],
+        ["labmon.lease", "labmon.records"],
+        ["labmon.link", "labmon.lan"]
+      ],
+      "in_function": [
+        ["labmon.config", "labmon.fleet"],
+        ["labmon.config", "labmon.pool"],
+        ["labmon.config", "labmon.users"],
+        ["labmon.lease", "labmon.service"],
+        ["labmon.link", "labmon.agent"],
+        ["labmon.link", "labmon.ephemeral"],
+        ["labmon.link", "labmon.overview"],
+        ["labmon.link", "labmon.workerctl"],
+        ["labmon.store", "labmon.records"]
+      ]
+    }
+  }
+}

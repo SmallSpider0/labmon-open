@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/pyright/main/packages/vscode-pyright/schemas/pyrightconfig.schema.json",
+  "pythonVersion": "3.11",
+  "pythonPlatform": "All",
+  "typeCheckingMode": "basic",
+  "include": [
+    "labmon/caps.py",
+    "labmon/users.py",
+    "labmon/worker/pure.py",
+    "labmon/worker/forecast.py",
+    "labmon/worker/sched.py",
+    "labmon/worker/fit.py"
+  ],
+  "reportMissingImports": "error",
+  "reportMissingTypeStubs": "none"
+}
