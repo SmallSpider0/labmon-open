@@ -1975,7 +1975,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             floor = j["dur_min"]                   # 整个任务的时长兜底
             est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
             if not j["hold"]:
-                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample)
+                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample, pid=pid)
             if est:
                 rem, j["eta_source"], rate = est
                 if rate is not None:
@@ -3310,13 +3310,12 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
                     proj_r = round((last_el / frac / 60.0) / float(actual_min), 3)
     existing = next((r for r in rows if isinstance(r, dict) and r.get("id") == rec_id), None)
     if existing is None:
-        # 匿名旧盘记录迁移：严格精确核对启动/结束/耗时/终态，且仅在唯一命中时认领（#980 P2）
+        # 匿名旧盘记录迁移：按落盘值严格精确相等，且仅在唯一命中时认领（#980 P2）
         am_r = round(float(actual_min), 2)
         cands = [
             r for r in rows if isinstance(r, dict) and not r.get("id")
             and r.get("run") == run and r.get("t") == end_t
-            and abs(float(r.get("min") or 0.0) - am_r) <= 0.02
-            and (end_frac is None or r.get("end") is None or abs(float(r["end"]) - float(end_frac)) <= 1e-4)
+            and r.get("min") == am_r and r.get("end") == end_frac
         ]
         if len(cands) == 1:
             existing = cands[0]
@@ -3343,7 +3342,45 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 
 
-def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict, j: dict | None = None) -> bool:
+def _host_gpus_info(work: dict, cur_host: str | None) -> tuple[dict, list[dict]]:
+    """取出物理机最新 worker status 与含型号的 GPU 列表（供夹逼型号校验共用，#980 P1）。"""
+    st = ((work.get("wst") or {}).get(cur_host) or {}).get("status") or {}
+    gs = [g for g in ((st.get("info") or {}).get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
+    return st, gs
+
+
+def _job_gpu_models(st: dict, gs: list[dict], j: dict | None, pid: str | None = None) -> list[str] | None:
+    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 解析任务所用 GPU 型号；任一元素无法确定时返回 None。"""
+    jg = (j or {}).get("gpus")
+    if not (isinstance(jg, list) and jg) and j and pid:
+        cands = [
+            r for r in list(st.get("running") or ()) + list(st.get("external") or ())
+            if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
+        ]
+        if cands:
+            hit = max(cands, key=lambda r: float(r.get("t0") or 0))
+            jg = hit.get("gpus")
+    if not isinstance(jg, list) or not jg:
+        return None
+    by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
+    by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
+    out: list[str] = []
+    for x in jg:
+        if x is None or isinstance(x, bool):
+            return None
+        if isinstance(x, int):
+            m = by_i.get(x)
+        elif isinstance(x, str):
+            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isdigit() else None)
+        else:
+            m = None
+        if not m:
+            return None
+        out.append(m)
+    return out
+
+
+def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict, j: dict | None = None, pid: str | None = None) -> bool:
     """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
     if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
         return False
@@ -3353,32 +3390,20 @@ def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: d
     if hh:
         return hh == cur_host
     if hg:
-        st = ((work.get("wst") or {}).get(cur_host) or {}).get("status") or {}
-        gs = [g for g in ((st.get("info") or {}).get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
+        st, gs = _host_gpus_info(work, cur_host)
         if not gs:
             return cur_host == lane_h
         mods = {g["name"] for g in gs}
         if len(mods) == 1:
             return next(iter(mods)) == hg
-        # 混型号主机（如 [H100, T4]）：须由任务绑定的具体 GPU 唯一确认全部等于 hist_gpu，否则禁止夹逼
-        jg = (j or {}).get("gpus") or ()
-        if not jg:
-            return False
-        by_u = {g.get("uuid"): g["name"] for g in gs if g.get("uuid")}
-        by_i = {g.get("index"): g["name"] for g in gs if g.get("index") is not None}
-        for x in jg:
-            m = by_u.get(x) if isinstance(x, str) and x in by_u else None
-            if m is None and (isinstance(x, int) or (isinstance(x, str) and x.isdigit())):
-                ix = int(x)
-                m = by_i.get(ix) if ix in by_i else (gs[ix]["name"] if 0 <= ix < len(gs) else None)
-            if m != hg:
-                return False
-        return True
+        # 混型号主机（如 [H100, T4]）：须严格按 'i'/'uuid' 唯一确认所用卡全部等于 hist_gpu，否则禁止夹逼
+        ms = _job_gpu_models(st, gs, j, pid)
+        return bool(ms and all(m == hg for m in ms))
     return cur_host == lane_h
 
 
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
-                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False) -> tuple[float, str, float | None] | None:
+                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False, pid: str | None = None) -> tuple[float, str, float | None] | None:
     """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
     cls = base_name(j["id"])
     rows = work.get("prog_hist", {}).get(cls) or []
@@ -3406,12 +3431,14 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             del pms[:-30]
             seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
-    if _dur_matches_host(d, cur_host, lane_h, work, j):
+    if _dur_matches_host(d, cur_host, lane_h, work, j, pid):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
         h_n = int(d["hist_n"])
     else:
-        same_host = [
+        _, gs = _host_gpus_info(work, cur_host)
+        mixed_host = len({g["name"] for g in gs}) > 1
+        same_host = [] if mixed_host else [
             float(r["min"]) for r in rows
             if isinstance(r, dict) and cur_host and not is_shared_host(cur_host) and r.get("host") == cur_host
             and isinstance(r.get("min"), (int, float)) and not isinstance(r.get("min"), bool)
@@ -3602,7 +3629,10 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
             if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
                 add(j["start_ts"])
         elif mt and j["start_ts"] < mt < t:
-            t0_sus = max(mt, float(sr.get("resume_t") or 0.0))
+            resume_floor = sr.get("resume_t")
+            if resume_floor is None and sr.get("s", 0.0) > 0:
+                resume_floor = sr.get("t")
+            t0_sus = max(mt, float(resume_floor or 0.0))
             if t0_sus < t:
                 sr["s"] += t - t0_sus
         sr["last"] = t

@@ -3184,12 +3184,20 @@ class SchedMixin:
         gs = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
         if len({g["name"] for g in gs}) <= 1:
             return True
-        jg = j.get("gpus") or ()
-        if not jg:
+        jg = j.get("gpus")
+        if not isinstance(jg, list) or not jg:
             return False
-        by_u = {g.get("uuid"): g["name"] for g in gs if g.get("uuid")}
+        by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
+        by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
         for x in jg:
-            m = by_u.get(x) if isinstance(x, str) and x in by_u else (gs[int(x)]["name"] if str(x).isdigit() and 0 <= int(x) < len(gs) else None)
+            if x is None or isinstance(x, bool):
+                return False
+            if isinstance(x, int):
+                m = by_i.get(x)
+            elif isinstance(x, str):
+                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isdigit() else None)
+            else:
+                m = None
             if m != hg:
                 return False
         return True

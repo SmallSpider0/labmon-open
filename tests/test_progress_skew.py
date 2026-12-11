@@ -575,32 +575,35 @@ class ProgressSkewIntegrationTest(SmallTest):
     def test_sol_final_p1_mixed_gpu_host_never_clamps_t4_or_unknown_with_h100_hist(self):
         t0 = 1_800_000_000.0
         hist = [{"run": 100 + i, "host": "h1", "min": 120.0, "end": 0.4945, "proj_r": 2.0, "t": 200 + i} for i in range(3)]
-        wst = {"h1": {"status": {"info": {"gpus": [{"index": 0, "name": "H100"}, {"index": 1, "name": "T4"}]}}}}
+        # 乱序 info['gpus']：i=1(H100) 在前、i=0(T4) 在后，严禁按列表下标猜卡型
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        wst = {"h1": {"status": {"info": {"gpus": gpus_info}}}}
         d_h100 = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
-        def _run_gpus(jgpus):
+        def _run_gpus(jgpus, d_in=d_h100):
             work = {"prog": {}, "segs": {}, "multi": set(), "susp": {}, "ratios": {}, "prog_hist": {"mix": list(hist)},
                     "skew_alerts": {}, "lane_host": {"q1": "h1"}, "wst": wst}
             for dt, pr in ((1800, [45, 182]), (3600, [90, 182])):
                 j = {"id": "mix_seed3", "lane": "q1", "host": "h1", "gpus": jgpus, "status": "running", "start_ts": t0,
-                     "est_min": 120, "hold": False, "group": None, "dur": d_h100, "plan": None, "progress": pr, "log_mtime": t0 + dt}
+                     "est_min": 120, "hold": False, "group": None, "dur": d_in, "plan": None, "progress": pr, "log_mtime": t0 + dt}
                 C._job_times(j, "q1", "p1", {"log_silent_min": 60}, work, [], t0 + dt, "S1 车道 1")
             return j
-        self.assertEqual(_run_gpus([1])["eta_source"], "近期速度")
-        self.assertGreater(_run_gpus([1])["remaining_min"], 55.0)
+        self.assertEqual(_run_gpus([0])["eta_source"], "近期速度")
+        self.assertGreater(_run_gpus([0])["remaining_min"], 55.0)
+        self.assertEqual(_run_gpus([None])["eta_source"], "近期速度")
         self.assertEqual(_run_gpus([])["eta_source"], "近期速度")
-        self.assertIn("按历史校验", _run_gpus([0])["eta_source"])
-        self.assertLessEqual(_run_gpus([0])["remaining_min"], 12.0)
-        # worker 侧 run_end 同步核对混型号主机
+        self.assertEqual(_run_gpus([0], d_in=None)["eta_source"], "近期速度")  # 混型号主机同机兜底也禁用
+        self.assertIn("按历史校验", _run_gpus([1])["eta_source"])
+        self.assertLessEqual(_run_gpus([1])["remaining_min"], 12.0)
+        # worker 侧 run_end 同步按 'i'/'uuid' 核对乱序混型号主机
         w = W.Worker.__new__(W.Worker)
         w.host, w.durk, w.running, w.eta_prog, w.eta_verified, w.eta_t = "h1", {}, {}, set(), set(), t0 + 2400
-        w.info = {"gpus": [{"index": 0, "name": "H100", "uuid": "U0"}, {"index": 1, "name": "T4", "uuid": "U1"}]}
+        w.info = {"gpus": gpus_info}
         w.hist = [{"project": "p1", "name": f"mix_seed{i}", "host": "h1", "gpu": "H100", "rc": "0",
                    "min": 50.0, "est_min": 50, "t": 1000 + i, "conc": 1} for i in range(3)]
         w.eta = {"p1|mix_seed3": t0 + 2400 + 61 * 60}
-        w.k_of = lambda j: 1
-        w.durs = {}
-        j_t4 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["U1"]}
-        j_h100 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["U0"]}
+        w.k_of, w.durs = (lambda j: 1), {}
+        j_t4 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": [0]}
+        j_h100 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": [1]}
         self.assertAlmostEqual(w.run_end(j_t4, t0 + 2400) - (t0 + 2400), 61 * 60, delta=5.0)
         self.assertLessEqual(w.run_end(j_h100, t0 + 2400) - (t0 + 2400), 25 * 60)
 
@@ -635,3 +638,53 @@ class ProgressSkewIntegrationTest(SmallTest):
         rows = work["prog_hist"].get("rsus") or []
         self.assertEqual(len(rows), 1)
         self.assertAlmostEqual(rows[0]["min"], 100.0 / 60.0, delta=0.1)
+
+    def test_sol_final2_p1_build_pipeline_mixed_gpu_resolves_before_enrich(self):
+        cfg, out, now = self._cfg(), self.d / "out_mix_pipe", time.time()
+        done_jobs = ["mixp_seed0", "mixp_seed1", "mixp_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, done_jobs, "PROGRESS 90/182")
+        all_jobs = done_jobs + ["mixp_seed3"]
+        run_t0 = now - 60 * 60
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 mixp_seed3")
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        d_h100 = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        def _probe_and_glob(gpu_uuid: str, cur: list[dict]) -> tuple[dict, dict]:
+            p = self._probe(now, all_jobs, marks, cur, log_tail)
+            p["h1"][0]["queues"]["q1"]["worker"] = {"dur": {"mixp_seed3": d_h100}}
+            gs = {"ok": True, "hosts": [{"id": "h1", "status": {
+                "info": {"gpus": gpus_info},
+                "running": [{"project": "p-skew", "name": "mixp_seed3", "t0": run_t0, "gpus": [gpu_uuid]}],
+            }}]}
+            return p, gs
+        c1 = [{"name": "mixp_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 45/182", "log_mtime": now - 30 * 60}]
+        c2 = [{"name": "mixp_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 90/182", "log_mtime": now}]
+        p1, g1 = _probe_and_glob("U0", c1)
+        C.build(cfg, p1, out, {"ok": True}, g1)
+        p2, g2 = _probe_and_glob("U0", c2)
+        snap_t4 = C.build(cfg, p2, out, {"ok": True}, g2)
+        j_t4 = next(j for j in snap_t4["jobs"] if j["id"] == "mixp_seed3")
+        self.assertTrue(C.eta_by_progress(j_t4["eta_source"]))
+        self.assertNotIn("按历史校验", j_t4["eta_source"])
+        self.assertGreater(j_t4["remaining_min"], 55.0)
+        p3, g3 = _probe_and_glob("U1", c2)
+        snap_h100 = C.build(cfg, p3, out, {"ok": True}, g3)
+        j_h100 = next(j for j in snap_h100["jobs"] if j["id"] == "mixp_seed3")
+        self.assertIn("按历史校验", j_h100["eta_source"])
+        self.assertLessEqual(j_h100["remaining_min"], 12.5)
+
+    def test_sol_final2_p2_anonymous_legacy_strict_equality_no_end_wildcard(self):
+        work = {"segs": {}, "prog_hist": {"leg4": [{"run": 2000, "min": 80.0, "end": None, "proj_r": 1.0, "t": 6800}]},
+                "skew_alerts": {}, "lane_host": {"q1": "h1"}}
+        j_with_end = {"id": "leg4_seed0", "status": "done", "start_ts": 2000.0, "end_ts": 6800.0, "actual_min": 80.0, "progress": [50, 100]}
+        j_diff_min = {"id": "leg4_seed1", "status": "done", "start_ts": 2000.0, "end_ts": 6800.0, "actual_min": 80.01}
+        C._record_prog_hist(j_with_end, "q1/leg4_seed0", "q1", "S1", work, 6800.0, True)
+        C._record_prog_hist(j_diff_min, "q1/leg4_seed1", "q1", "S1", work, 6800.0, True)
+        rows = work["prog_hist"]["leg4"]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(any(not r.get("id") for r in rows))
+
+    def test_sol_final2_p2_legacy_susp_without_resume_t_uses_t_floor(self):
+        susp = {"q1/lsus_seed0": {"start": 100.0, "s": 300.0, "last": None, "t": 440.0, "log_t": 130.0, "log_s": 0.0}}
+        j = {"id": "lsus_seed0", "start_ts": 100.0, "log_mtime": 130.0, "suspended": True}
+        sr = C._suspend_track(susp, "q1/lsus_seed0", j, 460.0)
+        self.assertAlmostEqual(sr["s"], 320.0, delta=0.1)
