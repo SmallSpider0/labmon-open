@@ -128,6 +128,19 @@ class ParallelPartitionSmallTest(SmallTest):
             # 外部拥有的分片目录不由 isolated_test_env 擅自删除
             self.assertTrue(shard_state.is_dir())
 
+    def test_is_pid_running_treats_zombie_as_not_running(self) -> None:
+        self.assertEqual(runner._parse_proc_stat_state_and_pgrp("123 (py (sub)) Z 1 123 123 0"), ("Z", 123))
+        self.assertEqual(runner._parse_proc_stat_state_and_pgrp("456 (python3) S 1 456 456 0"), ("S", 456))
+        with mock.patch.object(runner.os, "name", "posix"), \
+             mock.patch.object(runner.os, "kill", return_value=None), \
+             mock.patch.object(runner.Path, "is_dir", return_value=False):
+            fake_z = mock.Mock(returncode=0, stdout="Z+\n")
+            fake_s = mock.Mock(returncode=0, stdout="S+\n")
+            with mock.patch.object(runner.subprocess, "run", return_value=fake_z):
+                self.assertFalse(runner._is_pid_running(99999))
+            with mock.patch.object(runner.subprocess, "run", return_value=fake_s):
+                self.assertTrue(runner._is_pid_running(99999))
+
 
 class ParallelRunnerLargeTest(LargeTest):
     """端到端真实子进程验证并行分片守恒、环境隔离、loader error、subTest、崩溃与超时拦截。"""
@@ -263,9 +276,7 @@ class ParallelRunnerLargeTest(LargeTest):
             ev = threading.Event()
             alive = True
             while time.monotonic() < deadline:
-                try:
-                    os.kill(bg_pid, 0)
-                except ProcessLookupError:
+                if not runner._is_pid_running(bg_pid):
                     alive = False
                     break
                 ev.wait(0.02)
@@ -336,8 +347,36 @@ class ParallelRunnerLargeTest(LargeTest):
             self.assertNotEqual(rc, 0)
             self.assertLess(dt, 2.0, f"父进程收到 SIGINT 后退出过慢：{dt:.2f}s")
             for spid in shard_pids:
-                with self.assertRaises(ProcessLookupError, msg=f"分片进程 {spid} 成为孤儿未清理"):
-                    os.kill(spid, 0)
+                self.assertFalse(runner._is_pid_running(spid), f"分片进程 {spid} 成为孤儿未清理")
+
+    def test_parallel_failfast_cancels_remaining_shards_promptly(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            slow_pid_file = root / "slow.pid"
+            mod_file = root / "test_ff_demo.py"
+            mod_file.write_text(
+                "import os, pathlib, time\n"
+                "from tests.sizes import LargeTest\n"
+                "class FastFail(LargeTest):\n"
+                "    def test_boom(self): self.fail('first failure')\n"
+                "class SlowPeer(LargeTest):\n"
+                f"    def test_slow(self): pathlib.Path({str(slow_pid_file)!r}).write_text(str(os.getpid())); time.sleep(5)\n",
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            rc, rep = runner.run_tests(
+                targets=[str(mod_file)], workers=2, failfast=True, slowest=0, verbosity=0, stream=io.StringIO(),
+            )
+            dt = time.monotonic() - t0
+            self.assertEqual(rc, 1)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["failed"], 1)
+            self.assertLess(dt, 2.5, f"--failfast 未及时取消其余分片：耗时 {dt:.2f}s")
+            if slow_pid_file.is_file():
+                spid = int(slow_pid_file.read_text(encoding="utf-8").strip())
+                self.assertFalse(runner._is_pid_running(spid), f"慢分片进程 {spid} 未被 failfast 终止")
 
 
 if __name__ == "__main__":

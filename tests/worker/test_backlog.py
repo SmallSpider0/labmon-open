@@ -2407,11 +2407,11 @@ class EtaP1BacklogPsReclaimAndPerfTest(UnitBase):
         mk_r = lambda nm, d: dict(row(nm, d, vram=20.0, cpus=2, durk=dk_perf), ram=8.0, util=40.0)
         lists = [{"key": "q%d" % q, "project": "p%d" % q, "par": 10 if q < 2 else 6, "since": now + q, "run": [], "hosts": sorted(views),
                   "jobs": [mk_r("j%d_%d" % (q, i), 20 + q * 5) for i in range(600 if q < 2 else 400)]} for q in range(3)]
-        t0 = time.process_time()
+        t0 = time.perf_counter()
         out_p, st_p = self.m.backlog_sched(now, lists, views, pol=dict(self.m.POLICY, own={"p0": "u1", "p1": "u2", "p2": "u3"}, pw={}), use={}, cuse={})
-        dt = time.process_time() - t0
+        dt = time.perf_counter() - t0
         self.assertEqual((len(out_p), st_p), (1600, {}))
-        self.assertLess(dt, 1.0, "1600 任务含 PS 异构池 CPU 耗时 %.3fs 超 1s" % dt)
+        self.assertLess(dt, 1.0, "1600 任务含 PS 异构池耗时 %.3fs 超 1s" % dt)
         self.assertLess(calls[0], 1600 * 6, "PS 缓存未生效：calls=%d" % calls[0])
 
     def test_rmemo_ver_ea_split_and_own_reclaim_ps_persistence(self):

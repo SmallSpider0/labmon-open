@@ -683,9 +683,15 @@ def verify_shard_conservation(
         idx = int(sh.get("index", -1))
         rc = sh.get("returncode")
         timed_out = bool(sh.get("timed_out"))
+        cancelled = bool(sh.get("cancelled"))
         rep = sh.get("report")
         allowed_set = set(sh.get("allowed_ids") or ())
 
+        if cancelled:
+            if not failfast:
+                any_shard_failed = True
+                errors.append(f"分片 #{idx} 被意外取消")
+            continue
         if timed_out:
             any_shard_failed = True
             errors.append(f"分片 #{idx} 执行超时并被终止")
@@ -745,13 +751,13 @@ def verify_shard_conservation(
 
     unmatched = sorted(expected_set - matched_seen)
     extra_matched = sorted(matched_seen - expected_set)
-    if unmatched:
+    enforce_full = (not failfast) or (not any_shard_failed)
+    if enforce_full and unmatched:
         errors.append(f"分片发现集合漏掉 {len(unmatched)} 项用例（示例：{', '.join(unmatched[:5])}）")
     if extra_matched:
         errors.append(f"分片发现集合多出 {len(extra_matched)} 项未预期用例（示例：{', '.join(extra_matched[:5])}）")
 
-    enforce_coverage = (not failfast) or (not any_shard_failed)
-    if enforce_coverage:
+    if enforce_full:
         uncovered = sorted(expected_set - covered_ids)
         if uncovered:
             errors.append(f"执行结果集合漏跑 {len(uncovered)} 项用例（示例：{', '.join(uncovered[:5])}）")
@@ -759,17 +765,105 @@ def verify_shard_conservation(
     return (len(errors) == 0), errors
 
 
-def _pgid_alive(pgid: int) -> bool:
-    """检查 POSIX 进程组是否仍有存活成员（含忽略 SIGTERM 的孤儿后代）。"""
+def _parse_proc_stat_state_and_pgrp(stat_text: str) -> tuple[str, int] | None:
+    """解析 Linux /proc/<pid>/stat（兼容含空格与括号的 comm），返回 (state, pgrp)。"""
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1 :].strip().split()
+    if len(fields) < 3:
+        return None
     try:
-        os.killpg(pgid, 0)
-        return True
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _is_pid_running(pid: int) -> bool:
+    """检查 POSIX 进程是否处于非僵尸运行态（唯一实现，兼容容器 PID 1 不回收孤儿僵尸态 Z）。"""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        parsed = _parse_proc_stat_state_and_pgrp(raw)
+        if parsed is not None:
+            return parsed[0] != "Z"
+        return True
+
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    stat = (r.stdout or "").strip()
+    if not stat:
+        return False
+    return not stat.startswith("Z")
+
+
+def _pgid_alive(pgid: int) -> bool:
+    """检查 POSIX 进程组是否仍有非僵尸存活成员（含忽略 SIGTERM 的孤儿后代，排除僵尸态 Z）。"""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                parsed = _parse_proc_stat_state_and_pgrp(raw)
+                if parsed is not None and parsed[1] == pgid and parsed[0] != "Z":
+                    return True
+            return False
+        except OSError:
+            return True
+
+    try:
+        r = subprocess.run(
+            ["ps", "-o", "stat=", "-g", str(pgid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode != 0 and not (r.stdout or "").strip():
+        return False
+    for line in (r.stdout or "").splitlines():
+        st = line.strip()
+        if st and not st.startswith("Z"):
+            return True
+    return False
 
 
 def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) -> bool:
@@ -942,6 +1036,7 @@ def _run_shard_subprocess(
             "allowed_ids": list(manifest["allowed_ids"]),
             "returncode": None,
             "timed_out": False,
+            "cancelled": True,
             "duration_s": 0.0,
             "report": None,
             "output": "",
@@ -1022,11 +1117,17 @@ def _run_shard_subprocess(
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             log_text = ""
+    was_cancelled = bool(
+        cancel_event is not None
+        and cancel_event.is_set()
+        and (report is None or (isinstance(returncode, int) and returncode < 0))
+    )
     return {
         "index": shard_index,
         "allowed_ids": list(manifest["allowed_ids"]),
         "returncode": returncode,
         "timed_out": timed_out,
+        "cancelled": was_cancelled,
         "duration_s": round(elapsed, 4),
         "report": report,
         "output": log_text,
@@ -1056,6 +1157,7 @@ def _aggregate_parallel_report(
         rep = sh.get("report")
         sh_ok = bool(
             not sh.get("timed_out")
+            and not sh.get("cancelled")
             and sh.get("returncode") == 0
             and isinstance(rep, dict)
             and rep.get("ok") is True
@@ -1067,6 +1169,7 @@ def _aggregate_parallel_report(
             "ok": sh_ok,
             "returncode": sh.get("returncode"),
             "timed_out": bool(sh.get("timed_out")),
+            "cancelled": bool(sh.get("cancelled")),
             "selected": len(sh.get("allowed_ids") or ()),
             "duration_s": float(sh.get("duration_s", 0.0)),
         })
@@ -1126,6 +1229,108 @@ def _cancel_active_shards(
         _terminate_process_group(p, grace_s=0.3)
 
 
+def _is_shard_failed(sh: dict[str, Any]) -> bool:
+    """判定单个分片是否出现失败、错误、超时或异常退出（被 failfast 主动取消的不算首因失败）。"""
+    if sh.get("cancelled"):
+        return False
+    rep = sh.get("report")
+    return bool(
+        sh.get("timed_out")
+        or sh.get("returncode") != 0
+        or not isinstance(rep, dict)
+        or rep.get("ok") is not True
+    )
+
+
+def _execute_parallel_shards(
+    shards: Sequence[list[str]],
+    *,
+    manifest_targets: list[str],
+    size: str,
+    include_unclassified: bool,
+    denied: Sequence[str],
+    failfast: bool,
+    verbosity: int,
+    worker_timeout: float,
+) -> list[dict[str, Any]]:
+    """在独立临时协调目录中并发运行全部分片，支持 failfast 立即取消与 SIGINT/SIGTERM 清理。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    cancel_event = threading.Event()
+    procs_lock = threading.Lock()
+    active_procs: set[subprocess.Popen[Any]] = set()
+    in_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    if in_main and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            cancel_event.set()
+            raise SystemExit(128 + signal.SIGTERM)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
+            coord_root = Path(coord_tmp)
+            pool = ThreadPoolExecutor(max_workers=len(shards))
+            try:
+                fut_to_meta: dict[Any, tuple[int, list[str]]] = {}
+                for idx, allowed in enumerate(shards):
+                    manifest = {
+                        "shard_index": idx,
+                        "targets": manifest_targets,
+                        "size": size,
+                        "include_unclassified": include_unclassified,
+                        "disable_resources": list(denied),
+                        "allowed_ids": allowed,
+                        "failfast": failfast,
+                        "verbosity": verbosity,
+                    }
+                    fut = pool.submit(
+                        _run_shard_subprocess,
+                        shard_index=idx,
+                        shard_dir=coord_root / f"shard-{idx}",
+                        manifest=manifest,
+                        disable_resources=denied,
+                        worker_timeout=worker_timeout,
+                        cancel_event=cancel_event,
+                        procs_lock=procs_lock,
+                        active_procs=active_procs,
+                    )
+                    fut_to_meta[fut] = (idx, allowed)
+
+                collected: dict[int, dict[str, Any]] = {}
+                for fut in as_completed(fut_to_meta):
+                    idx, allowed = fut_to_meta[fut]
+                    if fut.cancelled():
+                        collected[idx] = {
+                            "index": idx,
+                            "allowed_ids": allowed,
+                            "returncode": None,
+                            "timed_out": False,
+                            "cancelled": True,
+                            "duration_s": 0.0,
+                            "report": None,
+                            "output": "",
+                        }
+                        continue
+                    res = fut.result()
+                    collected[idx] = res
+                    if failfast and not cancel_event.is_set() and _is_shard_failed(res):
+                        _cancel_active_shards(cancel_event, procs_lock, active_procs)
+                        for pending_fut in fut_to_meta:
+                            if pending_fut is not fut:
+                                pending_fut.cancel()
+                return [collected[i] for i in sorted(collected)]
+            except BaseException:
+                _cancel_active_shards(cancel_event, procs_lock, active_procs)
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+    finally:
+        if in_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def _run_parallel_tests(
     targets: Sequence[str],
     *,
@@ -1143,8 +1348,6 @@ def _run_parallel_tests(
     out: Any,
 ) -> tuple[int, dict[str, Any]]:
     """父进程多进程分片协调器：发现 -> 稳定分片 -> 并发独立隔离执行 -> 严格守恒校验。"""
-    from concurrent.futures import ThreadPoolExecutor
-
     t0 = time.monotonic()
     manifest_targets = _normalize_targets_for_manifest(targets)
     with isolated_test_env(disable_resources=denied):
@@ -1162,59 +1365,20 @@ def _run_parallel_tests(
         timings = load_timings(timings_path)
         shards = partition_cases(cases, workers, timings=timings)
 
-    shard_results: list[dict[str, Any]] = []
-    if shards:
-        cancel_event = threading.Event()
-        procs_lock = threading.Lock()
-        active_procs: set[subprocess.Popen[Any]] = set()
-        in_main = threading.current_thread() is threading.main_thread()
-        prev_sigterm = None
-        if in_main and hasattr(signal, "SIGTERM"):
-            def _on_sigterm(_signum: int, _frame: Any) -> None:
-                cancel_event.set()
-                raise SystemExit(128 + signal.SIGTERM)
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
-
-        try:
-            with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
-                coord_root = Path(coord_tmp)
-                pool = ThreadPoolExecutor(max_workers=len(shards))
-                try:
-                    futs = []
-                    for idx, allowed in enumerate(shards):
-                        manifest = {
-                            "shard_index": idx,
-                            "targets": manifest_targets,
-                            "size": size,
-                            "include_unclassified": include_unclassified,
-                            "disable_resources": list(denied),
-                            "allowed_ids": allowed,
-                            "failfast": failfast,
-                            "verbosity": verbosity,
-                        }
-                        futs.append(
-                            pool.submit(
-                                _run_shard_subprocess,
-                                shard_index=idx,
-                                shard_dir=coord_root / f"shard-{idx}",
-                                manifest=manifest,
-                                disable_resources=denied,
-                                worker_timeout=worker_timeout,
-                                cancel_event=cancel_event,
-                                procs_lock=procs_lock,
-                                active_procs=active_procs,
-                            )
-                        )
-                    shard_results = [f.result() for f in futs]
-                except BaseException:
-                    _cancel_active_shards(cancel_event, procs_lock, active_procs)
-                    pool.shutdown(wait=True, cancel_futures=True)
-                    raise
-                else:
-                    pool.shutdown(wait=True)
-        finally:
-            if in_main and prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
+    shard_results = (
+        _execute_parallel_shards(
+            shards,
+            manifest_targets=manifest_targets,
+            size=size,
+            include_unclassified=include_unclassified,
+            denied=denied,
+            failfast=failfast,
+            verbosity=verbosity,
+            worker_timeout=worker_timeout,
+        )
+        if shards
+        else []
+    )
 
     elapsed = time.monotonic() - t0
     conservation_ok, shard_errors = verify_shard_conservation(
@@ -1238,14 +1402,7 @@ def _run_parallel_tests(
     )
 
     for sh in shard_results:
-        sh_rep = sh.get("report")
-        sh_failed = (
-            sh.get("timed_out")
-            or sh.get("returncode") != 0
-            or not isinstance(sh_rep, dict)
-            or sh_rep.get("ok") is not True
-        )
-        if sh_failed or verbosity >= 2:
+        if _is_shard_failed(sh) or verbosity >= 2:
             if sh.get("output"):
                 out.write(f"\n--- shard #{sh['index']} (rc={sh['returncode']}, {sh['duration_s']:.2f}s) ---\n")
                 out.write(sh["output"])
