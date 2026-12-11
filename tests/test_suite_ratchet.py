@@ -9,7 +9,7 @@
 4. manual_env_state: tests/ 中手动读写 os.environ 的 LABMON_STATE/LABMON_HOSTS（只降不升）；
 5. long_test_methods: tests/ 中超过 60 行的 def test_* 方法（新方法硬上限 ≤ 60 行，存量只降不升）；
 6. unclassified_test_files: 未声明 TEST_SIZE（未继承 SmallTest/MediumTest/LargeTest）的存量测试文件（新文件必声明）；
-7. board_time_time: 看板侧 labmon/*.py（不含 worker 与独立客户端）直接调用 time.time() 次数（只降不升）。
+7. board_time_time: 看板侧 labmon/**/*.py（不含 worker 子包与独立客户端）直接调用 time.time() 次数（只降不升）。
 
 刷新基线（仅在主动收紧/清理存量后执行，提交前核对 diff 确认只降不升）：
     python tests/test_suite_ratchet.py --update
@@ -33,6 +33,7 @@ BASELINE_PATH = TESTS_DIR / "suite_budget.json"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests import _repo_scan as SCAN  # noqa: E402
 from tests.sizes import SmallTest, VALID_SIZES  # noqa: E402
 
 MAX_TEST_METHOD_LINES = 60
@@ -50,6 +51,9 @@ BOARD_EXCLUDE_FILES: frozenset[str] = frozenset({
     "labmon/labmon_ephemeral.py",
     "labmon/probe.py",
 })
+BOARD_EXCLUDE_DIRS: tuple[str, ...] = (
+    "labmon/worker/",
+)
 
 # 看板侧唯一取时刻接缝自身允许调用 time.time()（Part of #897 T2）
 BOARD_TIME_EXEMPT: frozenset[str] = frozenset({
@@ -502,11 +506,9 @@ def scan_suite_metrics(root: Path = ROOT) -> dict[str, Any]:
     unclassified_test_files: list[str] = []
     board_time_time: dict[str, int] = {}
 
-    tests_dir = root / "tests"
-    for p in sorted(tests_dir.rglob("*.py")):
-        rel = p.relative_to(root).as_posix()
-        src = p.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=rel)
+    for p, rel in SCAN.iter_files(root, "tests", (".py",)):
+        src = SCAN.read_text(root, rel)
+        tree = SCAN.parse_ast(root, rel)
 
         if "sleep" in src:
             c_sleep = count_time_sleep(tree)
@@ -533,15 +535,13 @@ def scan_suite_metrics(root: Path = ROOT) -> dict[str, Any]:
         if p.name.startswith("test_") and find_unclassified_classes(tree):
             unclassified_test_files.append(rel)
 
-    labmon_dir = root / "labmon"
-    for p in sorted(labmon_dir.glob("*.py")):
-        rel = p.relative_to(root).as_posix()
-        if rel in BOARD_EXCLUDE_FILES or rel in BOARD_TIME_EXEMPT:
+    for _p, rel in SCAN.iter_files(root, "labmon", (".py",)):
+        if rel in BOARD_EXCLUDE_FILES or rel in BOARD_TIME_EXEMPT or rel.startswith(BOARD_EXCLUDE_DIRS):
             continue
-        src = p.read_text(encoding="utf-8")
+        src = SCAN.read_text(root, rel)
         if "time" not in src:
             continue
-        tree = ast.parse(src, filename=rel)
+        tree = SCAN.parse_ast(root, rel)
         c_bt = count_board_time_time(tree)
         if c_bt:
             board_time_time[rel] = c_bt
@@ -607,7 +607,7 @@ def check_suite_ratchet(actual: dict[str, Any], baseline: dict[str, Any]) -> lis
             )
     errors.extend(_check_count_map(
         actual["board_time_time"], baseline["board_time_time"],
-        label="board_time_time", hint="看板侧 labmon/*.py 直接 time.time() 只降不升",
+        label="board_time_time", hint="看板侧 labmon/**/*.py 直接 time.time() 只降不升",
     ))
     return errors
 
@@ -623,6 +623,7 @@ def build_baseline_payload(metrics: dict[str, Any]) -> dict[str, Any]:
         "exempt": {
             "manual_env_state": sorted(MANUAL_ENV_EXEMPT),
             "board_time_time_excluded": sorted(BOARD_EXCLUDE_FILES),
+            "board_time_time_excluded_dirs": sorted(BOARD_EXCLUDE_DIRS),
             "board_time_time_exempt": sorted(BOARD_TIME_EXEMPT),
         },
         "metrics": metrics,
@@ -684,6 +685,30 @@ class SuiteRatchetTest(SmallTest):
             [],
             "检测到测试套件防膨胀棘轮回退（#897 T1）：\n  - " + "\n  - ".join(errors),
         )
+
+    def test_scan_suite_metrics_scans_labmon_subpackages_recursively(self) -> None:
+        """#969：看板侧 board_time_time 必须递归扫描 labmon/**/*.py 子包，仅排除 worker 子包与独立客户端。"""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tests").mkdir()
+            (root / "labmon" / "projection").mkdir(parents=True)
+            (root / "labmon" / "worker").mkdir(parents=True)
+            (root / "labmon" / "projection" / "views.py").write_text(
+                "import time\ndef now():\n    return time.time()\n",
+                encoding="utf-8",
+            )
+            (root / "labmon" / "worker" / "pure.py").write_text(
+                "import time\ndef now():\n    return time.time()\n",
+                encoding="utf-8",
+            )
+            (root / "labmon" / "util.py").write_text(
+                "import time\ndef now():\n    return time.time()\n",
+                encoding="utf-8",
+            )
+            metrics = scan_suite_metrics(root)
+            self.assertEqual(metrics["board_time_time"], {"labmon/projection/views.py": 1})
 
 
 if __name__ == "__main__":

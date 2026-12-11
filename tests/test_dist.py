@@ -58,45 +58,182 @@ class GitEnvTest(unittest.TestCase):
                     case.doCleanups()
             self.assertEqual(before, ((decoy / ".git/config").read_text(), git("rev-parse", "HEAD"), git("status", "--porcelain")))
 
+    def test_setup_class_ignores_inherited_git_env(self):
+        """带着 GIT_DIR、GIT_WORK_TREE 执行 ClientDistTest.setUpClass() 同样不能失败或污染外部仓库（#969 复审回归）。"""
+        with tempfile.TemporaryDirectory() as td:
+            decoy = Path(td) / "decoy"
+            decoy.mkdir()
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            git = lambda *a: subprocess.run(["git", "-C", str(decoy), "-c", "user.name=d", "-c", "user.email=d@x", *a],  # noqa: E731
+                                            env=clean, capture_output=True, text=True, check=True).stdout.strip()
+            git("init", "-q", "-b", "main")
+            (decoy / "a.txt").write_text("诱饵\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "诱饵")
+            before = ((decoy / ".git/config").read_text(encoding="utf-8"), git("rev-parse", "HEAD"), git("status", "--porcelain"))
+            saved = (
+                ClientDistTest._tpl_tmp, ClientDistTest._tpl_root, ClientDistTest._tpl_repo,
+                ClientDistTest._tpl_commit, ClientDistTest._tpl_certs, ClientDistTest._tpl_venv,
+            )
+            ClientDistTest._tpl_tmp = ClientDistTest._tpl_root = ClientDistTest._tpl_repo = None
+            ClientDistTest._tpl_commit = ClientDistTest._tpl_certs = ClientDistTest._tpl_venv = None
+            try:
+                with patch.dict(os.environ, {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(decoy)}):
+                    with patch.object(dist, "install_wheel") as m_inst:
+                        ClientDistTest.setUpClass()
+                        try:
+                            self.assertTrue(ClientDistTest._tpl_commit)
+                            m_inst.assert_called_once()
+                            log = subprocess.run(["git", "-C", str(ClientDistTest._tpl_repo), "log", "--format=%s"],
+                                                 env=clean, capture_output=True, text=True, check=True).stdout
+                            self.assertEqual(log.strip(), "初版")
+                        finally:
+                            ClientDistTest.tearDownClass()
+            finally:
+                (
+                    ClientDistTest._tpl_tmp, ClientDistTest._tpl_root, ClientDistTest._tpl_repo,
+                    ClientDistTest._tpl_commit, ClientDistTest._tpl_certs, ClientDistTest._tpl_venv,
+                ) = saved
+            self.assertEqual(before, ((decoy / ".git/config").read_text(encoding="utf-8"), git("rev-parse", "HEAD"), git("status", "--porcelain")))
+
 
 class ClientDistTest(unittest.TestCase):
+    _tpl_tmp: tempfile.TemporaryDirectory | None = None
+    _tpl_root: Path | None = None
+    _tpl_repo: Path | None = None
+    _tpl_commit: str | None = None
+    _tpl_certs: Path | None = None
+    _tpl_venv: Path | None = None
+
+    @classmethod
+    def _build_repo_at(cls, repo: Path) -> str:
+        repo.mkdir(parents=True, exist_ok=True)
+        package = repo / "labmon"
+        package.mkdir()
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        def git(*args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), *args], env=clean_env, text=True).strip()
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "测试")
+        git("config", "user.email", "test@example.invalid")
+        (repo / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+        source = dist.HERE
+        for p in (*source.glob("*.py"), *source.glob("*.html"), *source.glob("*.js")):
+            shutil.copy(p, package / p.name)
+        shutil.copytree(source / "worker", package / "worker", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(source / "overview_js", package / "overview_js")
+        skill = repo / "skills/lab-experiments"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
+        (repo / "docs/sub").mkdir(parents=True)
+        (repo / "docs/api.md").write_text("# 接口\n", encoding="utf-8")
+        (repo / "docs/intro.html").write_text("<p>页面</p>", encoding="utf-8")
+        (repo / "docs/sub/deep.md").write_text("# 子目录\n", encoding="utf-8")
+        (repo / "README.md").write_text("# labmon\n", encoding="utf-8")
+        (repo / "examples").mkdir()
+        (repo / "examples/monitor.toml").write_text('title = "例子"\n', encoding="utf-8")
+        (repo / "skills/other").mkdir()
+        (repo / "skills/other/SKILL.md").write_text("别的 skill\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "初版")
+        return git("rev-parse", "HEAD")
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with patch.dict(os.environ, clean_env, clear=True):
+            cls._tpl_tmp = tempfile.TemporaryDirectory()
+            cls._tpl_root = Path(cls._tpl_tmp.name).resolve()
+            cls._tpl_repo = cls._tpl_root / "repo"
+            cls._tpl_commit = cls._build_repo_at(cls._tpl_repo)
+            # 预建一次性只读 CA/TLS 证书夹具与单份初始 venv 夹具，供不修改它们的用例安全复用
+            if shutil.which("openssl"):
+                certs = cls._tpl_root / "certs"
+                certs.mkdir()
+                def openssl(*args: str) -> None:
+                    subprocess.run(["openssl", *args], cwd=certs, check=True, capture_output=True)
+                for ca in ("ca", "other"):
+                    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", f"/CN={ca}", "-keyout", f"{ca}.key", "-out", f"{ca}.crt",
+                            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                            "-addext", "subjectKeyIdentifier=hash")
+                openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+                        "-keyout", "board.key", "-out", "board.csr")
+                (certs / "board.ext").write_text(
+                    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                    "authorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+                    encoding="utf-8",
+                )
+                openssl("x509", "-req", "-in", "board.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+                        "-CAcreateserial", "-days", "1", "-extfile", "board.ext", "-out", "board.crt")
+                cls._tpl_certs = certs
+            else:
+                cls._tpl_certs = None
+            cls._tpl_venv = None
+            with patch.object(dist, "HERE", cls._tpl_repo / "labmon"), patch.object(dist, "_CACHE", {}):
+                wname, wdata, _ = dist.wheel(cls._tpl_commit)
+                wpath = cls._tpl_root / wname
+                wpath.write_bytes(wdata)
+                tpl_home = cls._tpl_root / "tpl_home"
+                tpl_home.mkdir()
+                tpl_data = cls._tpl_root / "tpl_data"
+                with patch.dict(os.environ, {"HOME": str(tpl_home), "XDG_DATA_HOME": str(tpl_data)}):
+                    dist.install_wheel(wpath, cls._tpl_commit)
+                cls._tpl_venv = tpl_data / "labmon/versions" / cls._tpl_commit
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._tpl_tmp is not None:
+            cls._tpl_tmp.cleanup()
+        cls._tpl_tmp = cls._tpl_root = cls._tpl_repo = cls._tpl_commit = cls._tpl_certs = cls._tpl_venv = None
+        super().tearDownClass()
+
     def setUp(self):
         no_git_env(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
-        self.package = self.repo / "labmon"
-        self.package.mkdir()
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "测试")
-        self.git("config", "user.email", "test@example.invalid")
-        (self.repo / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n')
-        source = dist.HERE
-        for p in (*source.glob("*.py"), *source.glob("*.html"), *source.glob("*.js")):
-            shutil.copy(p, self.package / p.name)
-        shutil.copytree(source / "worker", self.package / "worker", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(source / "overview_js", self.package / "overview_js")
-        self.skill = self.repo / "skills/lab-experiments"
-        self.skill.mkdir(parents=True)
-        (self.skill / "SKILL.md").write_text(SKILL_MD)
-        (self.repo / "docs/sub").mkdir(parents=True)
-        (self.repo / "docs/api.md").write_text("# 接口\n")
-        (self.repo / "docs/intro.html").write_text("<p>页面</p>")
-        (self.repo / "docs/sub/deep.md").write_text("# 子目录\n")
-        (self.repo / "README.md").write_text("# labmon\n")
-        (self.repo / "examples").mkdir()
-        (self.repo / "examples/monitor.toml").write_text('title = "例子"\n')
-        (self.repo / "skills/other").mkdir()
-        (self.repo / "skills/other/SKILL.md").write_text("别的 skill\n")
-        self.commit = self.save("初版")
-        loc = patch.object(dist, "HERE", self.package)
-        loc.start()
-        self.addCleanup(loc.stop)
+        if self._tpl_repo is None or self._tpl_commit is None:
+            # 供 GitEnvTest 直接调用 setUp() 独立验证忽略继承的 GIT_* 变量
+            self.repo = self.root / "repo"
+            self.package = self.repo / "labmon"
+            self.skill = self.repo / "skills/lab-experiments"
+            self.commit = self._build_repo_at(self.repo)
+        else:
+            self.repo = self._tpl_repo
+            self.package = self.repo / "labmon"
+            self.skill = self.repo / "skills/lab-experiments"
+            self.commit = self._tpl_commit
+        self._loc_patch = patch.object(dist, "HERE", self.package)
+        self._loc_patch.start()
+        self.addCleanup(self._loc_patch.stop)
         cache = patch.object(dist, "_CACHE", {})
         cache.start()
         self.addCleanup(cache.stop)
+
+    def _use_writable_repo(self) -> None:
+        """需要向测试仓库新增提交或切分支的用例，按需拷贝只读模板仓库。"""
+        if self.repo != self._tpl_repo:
+            return
+        self._loc_patch.stop()
+        dst = self.root / "repo"
+        shutil.copytree(self._tpl_repo, dst)
+        self.repo = dst
+        self.package = dst / "labmon"
+        self.skill = dst / "skills/lab-experiments"
+        self._loc_patch = patch.object(dist, "HERE", self.package)
+        self._loc_patch.start()
+        self.addCleanup(self._loc_patch.stop)
+
+    def _seed_readonly_venv(self, xdg_data_home: Path) -> None:
+        """软链类级只读初始 venv 至目标 versions/<commit>，跳过重复建 venv 开销。"""
+        if self._tpl_venv is None or not self._tpl_venv.is_dir():
+            return
+        dst = xdg_data_home / "labmon/versions" / self.commit
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not dst.exists() and not dst.is_symlink():
+            dst.symlink_to(self._tpl_venv)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
@@ -107,6 +244,7 @@ class ClientDistTest(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_builds_running_commit_even_after_main_moves(self):
+        self._use_writable_repo()
         (self.package / "later.txt").write_text("新提交")
         later = self.save("更新")
         (self.package / "uncommitted.txt").write_text("未提交")
@@ -133,6 +271,7 @@ class ClientDistTest(unittest.TestCase):
             dist.wheel(branch)
 
     def test_client_status_uses_history(self):
+        self._use_writable_repo()
         (self.package / "middle.txt").touch()
         minimum = self.save("最低版")
         (self.package / "latest.txt").touch()
@@ -144,13 +283,13 @@ class ClientDistTest(unittest.TestCase):
         self.assertEqual(dist.client_status("0" * 40, current, minimum), "unknown")
 
     def test_install_update_and_failed_install(self):
+        self._use_writable_repo()
         home = self.root / "home with spaces"
         config = home / ".config/labmon"
         config.mkdir(parents=True)
         (config / "client.toml").write_text("# 保留\n")
         env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), PYTHON=sys.executable)
-        fixed = home / "data/labmon/bin/labmon"
-        old = home / ".local/bin/labmon"
+        fixed, old = home / "data/labmon/bin/labmon", home / ".local/bin/labmon"
         old.parent.mkdir(parents=True)
         old.write_text("旧安装")
         (home / ".claude").mkdir()                     # 装了 Claude Code：建 skill 入口
@@ -738,6 +877,7 @@ class ClientDistTest(unittest.TestCase):
 
     def test_skill_diff_commits_and_drift_hint(self):
         """#335：服务端按 commit 比对 skill 变更（复用 skill_changes），客户端 stale_hint / wait 给出防刷屏提醒。"""
+        self._use_writable_repo()
         from labmon import __main__ as M, client
 
         # 仅改普通文件：skill_diff_commits 返回空
@@ -792,21 +932,8 @@ class ClientDistTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("openssl"), "要 openssl 生成测试 CA 和入口证书")
     def test_lan_install_first_connection(self):
-        def openssl(*args):
-            subprocess.run(["openssl", *args], cwd=self.root, check=True, capture_output=True)
-
-        for ca in ("ca", "other"):
-            openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", f"/CN={ca}", "-keyout", f"{ca}.key", "-out", f"{ca}.crt",
-                    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                    "-addext", "subjectKeyIdentifier=hash")
-        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
-                "-keyout", "board.key", "-out", "board.csr")
-        (self.root / "board.ext").write_text(
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-            "authorityKeyIdentifier=keyid:always\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
-        openssl("x509", "-req", "-in", "board.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-                "-CAcreateserial", "-days", "1", "-extfile", "board.ext", "-out", "board.crt")
+        certs = self._tpl_certs
+        assert certs is not None
 
         requests = []
 
@@ -824,13 +951,14 @@ class ClientDistTest(unittest.TestCase):
 
         home = self.root / "home"
         home.mkdir()
+        self._seed_readonly_venv(home / "data")
         env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), PYTHON=sys.executable)
         env.pop("LABMON_TOKEN", None)
         env.pop("LABMON_CLIENT", None)
         config = home / ".config/labmon/client.toml"
         cli = home / ".local/bin/labmon"
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(self.root / "board.crt", self.root / "board.key")
+        ctx.load_cert_chain(certs / "board.crt", certs / "board.key")
         with ThreadingHTTPServer(("127.0.0.1", 0), Board) as server:
             server.socket = ctx.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
@@ -844,8 +972,12 @@ class ClientDistTest(unittest.TestCase):
                     installer.write_text(script)
                     return subprocess.run(["sh", str(installer)], env=env, capture_output=True, text=True, check=True).stdout
 
-                def connect():
-                    return subprocess.run([str(cli), "host", "list"], env=env, capture_output=True, text=True, timeout=25)
+                def connect(fast_fail: bool = False):
+                    if not fast_fail:
+                        return subprocess.run([str(cli), "host", "list"], env=env, capture_output=True, text=True, timeout=25)
+                    python = cli.resolve().with_name("python")
+                    cmd = "import functools; from labmon import client; client.call = functools.partial(client.call, patience=0); from labmon.__main__ import main; raise SystemExit(main(['host', 'list']))"
+                    return subprocess.run([str(python), "-Ic", cmd], env=env, capture_output=True, text=True, timeout=25)
 
                 def strict_connect():
                     python = cli.resolve().with_name("python")
@@ -866,7 +998,7 @@ raise SystemExit(main(["host", "list"]))
                 self.assertIn("向看板管理员领取", hint)
                 self.assertIn(str(config), hint)
                 self.assertNotIn("ca", tomllib.loads(config.read_text())["servers"][0])
-                failed = connect()
+                failed = connect(fast_fail=True)
                 self.assertEqual(2, failed.returncode, failed.stderr)
                 self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
                 self.assertIn("向看板管理员要签发内网入口证书的 CA 公钥", failed.stderr)    # 装好以后连不上时也说清向谁要哪张、写到哪（#96）
@@ -877,7 +1009,7 @@ raise SystemExit(main(["host", "list"]))
                 self.assertIn(str(config.with_suffix(".toml.new")), hint)
                 self.assertIn("合并", hint)
                 config.unlink()
-                pem = (self.root / "ca.crt").read_bytes()
+                pem = (certs / "ca.crt").read_bytes()
                 self.assertNotIn("未附 CA", install(pem))
                 cert = tomllib.loads(config.read_text())["servers"][0]["ca"]
                 saved = home / cert.removeprefix("~/")
@@ -891,8 +1023,8 @@ raise SystemExit(main(["host", "list"]))
                 self.assertEqual(0, authenticated.returncode, authenticated.stderr)
                 self.assertEqual(["/api/hosts"] * 2, requests)
 
-                saved.write_bytes((self.root / "other.crt").read_bytes())
-                failed = connect()
+                saved.write_bytes((certs / "other.crt").read_bytes())
+                failed = connect(fast_fail=True)
                 self.assertEqual(2, failed.returncode, failed.stderr)
                 self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
                 self.assertEqual(["/api/hosts"] * 2, requests)
@@ -902,13 +1034,8 @@ raise SystemExit(main(["host", "list"]))
 
     @unittest.skipUnless(shutil.which("openssl"), "要 openssl 生成测试 CA")
     def test_dual_entry_order_ca_and_validation(self):
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=dual-ca", "-keyout", "dual.key", "-out", "dual.crt",
-             "-addext", "basicConstraints=critical,CA:TRUE"],
-            cwd=self.root, check=True, capture_output=True,
-        )
-        pem = (self.root / "dual.crt").read_bytes()
+        assert self._tpl_certs is not None
+        pem = (self._tpl_certs / "ca.crt").read_bytes()
 
         def extract_toml(script: str) -> str:
             head = "cat > \"$D/client.toml\" <<'LABMON_TOML'\n"
@@ -1093,6 +1220,7 @@ raise SystemExit(main(["host", "list"]))
         home = self.root / "sh_home"
         (home / ".claude").mkdir(parents=True)
         (home / ".cursor").mkdir(parents=True)
+        self._seed_readonly_venv(home / ".local/share")
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update({"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
                     "SHELL": "/bin/zsh", "PATH": "/usr/bin:/bin",
@@ -1272,18 +1400,14 @@ raise SystemExit(main(["host", "list"]))
         # dist.ca_cert 拒绝私钥与非法内容
         with self.assertRaises(dist.Unavailable):
             dist.ca_cert(b"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
-        if shutil.which("openssl"):
+        if shutil.which("openssl") and self._tpl_certs is not None:
             ca_crt = self.root / "ca_only.crt"
-            ca_key = self.root / "ca_only.key"
-            subprocess.run(
-                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                 "-subj", "/CN=test-ca", "-keyout", str(ca_key), "-out", str(ca_crt)],
-                check=True, capture_output=True,
-            )
+            shutil.copy2(self._tpl_certs / "ca.crt", ca_crt)
             pem = ca_crt.read_bytes()
             self.assertEqual(dist.ca_cert(pem), pem)
             # 相对路径 --ca-file ./ca_only.crt 在切换目录前正确解析
             rel_home = self.root / "rel_ca_home"
+            self._seed_readonly_venv(rel_home / ".local/share")
             rel_env = {**env, "HOME": str(rel_home), "XDG_DATA_HOME": str(rel_home / ".local/share")}
             subprocess.run(
                 ["bash", str(sh_path), "--repo", str(self.repo), "--url", "https://192.0.2.10:8443/", "--ca-file", "./ca_only.crt"],

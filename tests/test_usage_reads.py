@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -81,13 +82,13 @@ def all_rows() -> list[tuple[str, dict]]:
         conn.close()
 
 
-def full_query(**kw) -> list[tuple[str, dict]]:
+def full_query(rows: list[tuple[str, dict]] | None = None, **kw) -> list[tuple[str, dict]]:
     """改前的读法：整张逐行读再在 Python 里筛（occupancy、sched_view 用到的几个条件）。"""
     hosts, since_t, since_s, skip = kw.get("hosts"), kw.get("since_t"), kw.get("since_s"), kw.get("exclude_project")
     if kw.get("host") is not None:
         hosts = [kw["host"]]
     out = []
-    for h, r in all_rows():
+    for h, r in (all_rows() if rows is None else rows):
         if hosts is not None and h not in hosts:
             continue
         if since_t is not None and r["t"] < since_t:
@@ -102,9 +103,9 @@ def full_query(**kw) -> list[tuple[str, dict]]:
     return out
 
 
-def ref_pick(hid: str, target: set, t: float) -> list[tuple[str, dict]]:
+def ref_pick(hid: str, target: set, t: float, rows: list[tuple[str, dict]] | None = None) -> list[tuple[str, dict]]:
     """改前 _hist_payload 的挑法：别的主机整份逐行读，按结束时刻从新到旧、每类最近 RATIO_N 条、合计封顶。"""
-    cands = [(s, r) for s, r in all_rows() if s != hid
+    cands = [(s, r) for s, r in (all_rows() if rows is None else rows) if s != hid
              if r.get("p") in target and (r.get("t") or 0) >= t - O.USAGE_KEEP_S and any(r.get(k) is not None for k in O.HIST_ROW_KEYS)]
     cands.sort(key=lambda x: (-(x[1].get("t") or 0), x[0]))
     counts, out = {}, []
@@ -122,26 +123,63 @@ def ref_pick(hid: str, target: set, t: float) -> list[tuple[str, dict]]:
 class UsageReadsTest(unittest.TestCase):
     NC, NS, NR = 9, 3, 1500
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._tpl_td = tempfile.TemporaryDirectory()
+        d = Path(cls._tpl_td.name)
+        cls._tpl_hids = [f"c{i:02d}" for i in range(cls.NC)] + [f"s{i:02d}" for i in range(cls.NS)]
+        cls._tpl_hosts = d / "hosts.toml"
+        cls._tpl_hosts.write_text("\n".join(
+            f'[[hosts]]\nid = "{h}"\nssh = "u@192.0.2.{i + 1}"\n' + ('standalone = true\nplatform_kind = "other"\n' if h[0] == "s" else "")
+            for i, h in enumerate(cls._tpl_hids)), encoding="utf-8")
+        cls._tpl_state = d / "state"
+        with mock.patch.dict(os.environ, {
+            "LABMON_STATE": str(cls._tpl_state),
+            "LABMON_HOSTS": str(cls._tpl_hosts),
+            "LABMON_NO_NOTIFY": "1",
+            "LABMON_NO_KEYCHAIN": "1",
+        }):
+            DB.close_all()
+            rnd = random.Random(7)
+            cls._tpl_w = {}
+            for h in cls._tpl_hids:             # 经真实 _keep_usage 一次性落盘 30 天只读模板库
+                idx = {f"GPU-{h}-{g}": g for g in range(4)}
+                cls._tpl_w[h] = [wrow(h, k, NOW - 30 * 86400 + (k + 1) * (30 * 86400 - 3600) / cls.NR, rnd) for k in range(cls.NR)]
+                O._keep_usage(ST.state_dir(), h, cls._tpl_w[h], NOW, idx)
+            cls._tpl_rnd_state = rnd.getstate()
+            DB.close_all()
+            # 合并 WAL 至主库文件，保证每例只读拷贝单文件 labmon.db 即可完整隔离
+            conn = sqlite3.connect(str(DB.db_path()))
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            cls._tpl_cfg = {h["id"]: h for h in CF.all_hosts()}
+
+    @classmethod
+    def tearDownClass(cls):
+        DB.close_all()
+        cls._tpl_td.cleanup()
+        super().tearDownClass()
+
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         d = Path(self.td.name)
-        self.hids = [f"c{i:02d}" for i in range(self.NC)] + [f"s{i:02d}" for i in range(self.NS)]
-        (d / "hosts.toml").write_text("\n".join(
-            f'[[hosts]]\nid = "{h}"\nssh = "u@192.0.2.{i + 1}"\n' + ('standalone = true\nplatform_kind = "other"\n' if h[0] == "s" else "")
-            for i, h in enumerate(self.hids)))
+        self.hids = list(self._tpl_hids)
+        shutil.copy2(self._tpl_hosts, d / "hosts.toml")
+        (d / "state").mkdir()
+        shutil.copy2(self._tpl_state / "labmon.db", d / "state" / "labmon.db")
         env = mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state"), "LABMON_HOSTS": str(d / "hosts.toml")})
         env.start()
         self.addCleanup(env.stop)
         self.addCleanup(self.td.cleanup)
-        DB.close_all()
+        DB.close_all()                          # 当作看板刚启动（清空连接与内存索引）
         self.addCleanup(DB.close_all)
         self.rnd = random.Random(7)
-        self.w = {}
-        for h in self.hids:                     # 经真实 _keep_usage 落盘 30 天
-            self.w[h] = [wrow(h, k, NOW - 30 * 86400 + (k + 1) * (30 * 86400 - 3600) / self.NR, self.rnd) for k in range(self.NR)]
-            O._keep_usage(ST.state_dir(), h, self.w[h], NOW, self.idx(h))
-        DB.close_all()                          # 当作看板刚启动
-        self.cfg = {h["id"]: h for h in CF.all_hosts()}
+        self.rnd.setstate(self._tpl_rnd_state)
+        self.w = {h: list(rows) for h, rows in self._tpl_w.items()}
+        self.cfg = {hid: dict(c) for hid, c in self._tpl_cfg.items()}
         self.hosts = [{"id": h, "standalone": h[0] == "s", "status": {
             "t": NOW, "info": {"gpus": [{"uuid": f"GPU-{h}-{g}", "i": g} for g in range(4)]}, "running": [], "waiting": [], "plan": {"lanes": []},
             "share": {"use": {p: 1.0 for p in PIDS}, "weight": {}, "run": [], "wait_cap_min": 60, "half_life_h": 24}}} for h in self.hids]
@@ -163,11 +201,12 @@ class UsageReadsTest(unittest.TestCase):
 
     def check_same(self, t: float, got: tuple) -> None:
         occ, sv, hp = got
-        with mock.patch.object(DB, "query_usage", full_query):
+        rows = all_rows()
+        with mock.patch.object(DB, "query_usage", lambda **kw: full_query(rows=rows, **kw)):
             self.assertEqual(occ, O.occupancy(self.hosts, self.projects, t - O.KEEP_S))
             self.assertEqual(sv, O.sched_view(self.hosts, self.projects, t, {"weight": {}}, {p: None for p in PIDS}, pool_map={}, fcfg={}))
         for h, pay in hp.items():
-            ref = ref_pick(h, set(PIDS), t)
+            ref = ref_pick(h, set(PIDS), t, rows=rows)
             self.assertEqual([(r["host"], r["t1"], r["name"]) for r in pay["rows"]],
                              sorted(((s, r["t"], r["n"]) for s, r in ref), key=lambda x: (x[1], x[0], x[2])))
             self.assertEqual(len(pay["rows"]), O.HIST_SHARED_MAX)
