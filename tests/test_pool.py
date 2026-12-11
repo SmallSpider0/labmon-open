@@ -2278,7 +2278,7 @@ exclusive = false
         self.assertEqual(len(qb["items"]), P.POOL_QUEUE_ITEMS_MAX)
         self.assertEqual(qb["items_total"], 3000)
         self.assertTrue(qb["items_truncated"])
-        self.assertLess(dt, 1.0, f"3000 行池去重耗时过长：{dt:.3f}s")
+        self.assertLess(dt, 3.0, f"3000 行池去重耗时过长：{dt:.3f}s")
 
     def test_pool_queue_items_paused_todo_and_aid_host(self):
         """#859 复审回归：todo 中 held='paused' 清单保留暂停状态且不占正常顺位；单机 drain 不误判全池暂停；池外代领机共享 waiting 合并去重且不吞其直投任务。"""

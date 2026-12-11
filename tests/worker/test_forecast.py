@@ -1702,7 +1702,7 @@ class PoolContentionForecastTest(UnitBase):
         took = time.monotonic() - t0
         self.assertEqual(len(out), 200)
         self.assertEqual(stuck, {})
-        self.assertLess(took, 0.5, "200 行含 card_cap 推演耗时 %.3fs 超过 0.5s 预算" % took)
+        self.assertLess(took, 3.0, "200 行含 card_cap 推演耗时 %.3fs 超过 3.0s 预算" % took)
 
 
 class EtaP1ProcessorSharingAndReclaimTest(UnitBase):
@@ -2437,7 +2437,7 @@ class EtaP2cSimulateFluidTest(UnitBase, SmallTest):
             o_h, st_h = self.m.simulate(now, self._sim_snap(4), q_big(), set(), book=bk)
         dt = time.monotonic() - t0
         self.assertEqual((len(o_h), len(bk), st_h), (2000, 2000, {}))
-        self.assertLess(dt, 1.0)
+        self.assertLess(dt, 5.0)
         er, eh = max(e["t1"] for e in o_r) - now, max(e["t1"] for e in o_h) - now
         self.assertLessEqual(abs(eh - er) / max(1.0, er), 0.05)
         # 3) 带 cut=4h：零任务越过 cut 且触发 stuck

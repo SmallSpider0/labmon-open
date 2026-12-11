@@ -404,8 +404,13 @@ class TestHeartbeatEntry(unittest.TestCase):
 
     def test_lock_wait_still_counts_against_caller_budget(self):
         """heartbeat(within=剩余时间)：等在途心跳释放锁的时间仍从预算里扣（失败保修期、交棒确认的截止时间不被拉长）。"""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        timeouts_seen: list[float] = []
+
         def slow_poster(url, token, payload, timeout=8.0):
-            time.sleep(2.0)
+            timeouts_seen.append(timeout)
+            release.wait(5.0)
             return 200, {"ok": True}
 
         tr = self._tracker(["http://a"], slow_poster)
@@ -415,7 +420,9 @@ class TestHeartbeatEntry(unittest.TestCase):
         code, _ = tr.heartbeat(within=0.5)
         elapsed = time.monotonic() - t0
         self.assertEqual(code, 0)
-        self.assertLess(elapsed, 0.75, "等锁时间没算进预算：调用方剩余时间上限失效")
+        for t in timeouts_seen:
+            self.assertLess(t, 0.3, f"等锁时间未从请求超时预算扣除：{timeouts_seen}")
+        self.assertLess(elapsed, 1.5, "等锁时间没算进预算：调用方剩余时间上限失效")
 
     @staticmethod
     def _slow_sampler(delay, calls=None):
@@ -424,13 +431,15 @@ class TestHeartbeatEntry(unittest.TestCase):
         slow.gpus.side_effect = lambda: ((calls.append(1) if calls is not None else None), time.sleep(delay), [])[2]
         return slow
 
-    def _blocking_tracker(self, sampler, posted=None, **kw):
+    def _blocking_tracker(self, sampler, posted=None, *, timeouts=None, **kw):
         release = threading.Event()
         self.addCleanup(release.set)
 
         def poster(url, token, payload, timeout=8.0):
             if posted is not None:
                 posted.append((time.monotonic(), payload.get("closing")))
+            if timeouts is not None:
+                timeouts.append((timeout, payload.get("closing")))
             release.wait(5.0)
             return 200, {"ok": True}
 
@@ -441,22 +450,26 @@ class TestHeartbeatEntry(unittest.TestCase):
 
     def test_explicit_within_counts_sampling_time(self):
         """within 是从调用开始算的绝对截止：同步采样用掉的时间也从里面扣，不补回（7f10b99 补回了，约 0.6 秒才返回）。"""
-        tr = self._blocking_tracker(self._slow_sampler(0.25), push_timeout=2.0)
+        timeouts: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.25), timeouts=timeouts, push_timeout=2.0)
         t0 = time.monotonic()
         code, _ = tr.heartbeat(within=0.35)
         elapsed = time.monotonic() - t0
         self.assertEqual(code, 0)
-        self.assertLess(elapsed, 0.5, "显式剩余时间没扣同步采样：越过调用方截止时间还在等网络")
+        self.assertTrue(all(t <= 0.2 for t, _ in timeouts), f"同步采样耗时未从 within 预算扣除：{timeouts}")
+        self.assertLess(elapsed, 1.5, "显式剩余时间没扣同步采样：越过调用方截止时间还在等网络")
 
     def test_within_longer_than_send_budget_keeps_send_after_sampling(self):
         """within 比发送预算宽时：采样不吃发送预算（采完照样发），但整次调用仍不越过 within。"""
         posted: list = []
-        tr = self._blocking_tracker(self._slow_sampler(0.4), posted, push_timeout=0.4)
+        timeouts: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.4), posted, timeouts=timeouts, push_timeout=0.4)
         t0 = time.monotonic()
         tr.heartbeat(within=0.6)
         elapsed = time.monotonic() - t0
         self.assertEqual(len(posted), 1, "采样后剩余的调用方时间里没发这一跳")
-        self.assertLess(elapsed, 0.72, "采样耗时补回后越过了调用方截止")
+        self.assertLess(timeouts[0][0], 0.28, f"采样耗时补回后越过了 within 封顶：{timeouts}")
+        self.assertLess(elapsed, 1.5, "采样耗时补回后越过了调用方截止")
 
     def test_lock_wait_exhausting_within_skips_sampling(self):
         """等在途心跳释放锁已用完调用方剩余时间：不再同步采样（采样会把调用拖过截止），也不发。"""
@@ -470,19 +483,21 @@ class TestHeartbeatEntry(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(code, 0)
         self.assertEqual(calls, [], "截止已到还在同步采样")
-        self.assertLess(elapsed, 0.6)
+        self.assertLess(elapsed, 1.5)
 
     def test_fail_grace_releases_on_time_with_slow_sampling(self):
         """失败保修期（fail_grace=0.3）：采样与看板都慢时，保修期的心跳不越过截止，到点就发终态（7f10b99 约 0.53 秒）。"""
         posted: list = []
-        tr = self._blocking_tracker(self._slow_sampler(0.22), posted, fail_grace=0.3, finish_budget=0.2,
+        timeouts: list = []
+        tr = self._blocking_tracker(self._slow_sampler(0.22), posted, timeouts=timeouts, fail_grace=0.3, finish_budget=0.2,
                                     degraded_budget=0.2, finish_lock_wait=0.2, degraded_lock_wait=0.2)
         t0 = time.monotonic()
         with mock.patch("sys.stderr"):
             tr.finish(ok=False, rc=1)
         closing_at = [t for t, c in posted if c]
         self.assertTrue(closing_at, "保修期满没发终态")
-        self.assertLess(closing_at[0] - t0, 0.45, "保修期心跳越过了保修截止，实例晚放")
+        self.assertTrue(all(t <= 0.15 for t, c in timeouts if not c), f"保修期心跳预算越过 fail_grace 封顶：{timeouts}")
+        self.assertLess(closing_at[0] - t0, 1.5, "保修期心跳越过了保修截止，实例晚放")
 
 
     def test_slow_board_inflight_threads_bounded_by_entries(self):

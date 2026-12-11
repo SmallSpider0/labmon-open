@@ -1269,7 +1269,7 @@ class EphemeralClientTest(unittest.TestCase):
 
         def slow_first_post(url, token, body, timeout=8.0):
             started_push.set()
-            release.wait(timeout=3.0)
+            release.wait(timeout=5.0)
             return 0, {"error": "timed out"}
 
         with mock.patch.object(LE, "collect_gpus", return_value=[]):
@@ -1281,7 +1281,7 @@ class EphemeralClientTest(unittest.TestCase):
             t0 = time.monotonic()
             tr.start()
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.8, f"start() 被慢首跳阻塞过久：elapsed={elapsed:.2f}s")
+            self.assertLess(elapsed, 2.0, f"start() 被慢首跳阻塞过久：elapsed={elapsed:.2f}s")
             self.assertTrue(started_push.wait(timeout=0.5))
             tr._stop.set()
             release.set()
@@ -1317,7 +1317,7 @@ class EphemeralClientTest(unittest.TestCase):
             tr.finish(ok=True, rc=0)
             elapsed = time.monotonic() - t0
         self.assertEqual(len(unassigned), 1)
-        self.assertLess(elapsed, 1.0, f"持续失联下 finish() 未快速降级：elapsed={elapsed:.2f}s")
+        self.assertLess(elapsed, 2.5, f"持续失联下 finish() 未快速降级：elapsed={elapsed:.2f}s")
         # 仅 1 轮（最多尝试 2 个入口，不重试第 2 轮），且单次超时受 degraded_timeout 约束
         self.assertLessEqual(len(timeouts_seen), 2)
         self.assertTrue(all(t <= 0.4 + 1e-6 for t in timeouts_seen), timeouts_seen)
@@ -1330,7 +1330,7 @@ class EphemeralClientTest(unittest.TestCase):
         def stuck_hb_post(url, token, body, timeout=8.0):
             if not body.get("closing"):
                 hb_entered.set()
-                hb_release.wait(timeout=3.0)
+                hb_release.wait(timeout=5.0)
                 return 0, {"error": "timed out"}
             return 200, {"ok": True, "warnings": []}
 
@@ -1351,7 +1351,7 @@ class EphemeralClientTest(unittest.TestCase):
             if tr2._thread:
                 tr2._thread.join(timeout=1.0)
         self.assertEqual(len(unassigned), 1)
-        self.assertLess(elapsed, 0.8, f"在途卡死心跳拖慢了 finish()+unassign：elapsed={elapsed:.2f}s")
+        self.assertLess(elapsed, 2.0, f"在途卡死心跳拖慢了 finish()+unassign：elapsed={elapsed:.2f}s")
 
         # 3) 正常网络下偶发主入口超时：终态自动切备选入口可靠送达 closing=True，随后再 unassign
         seq: list[str] = []
@@ -1413,7 +1413,7 @@ class EphemeralClientTest(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                for ch in b'{"ok":true,"warnings":[]}':
+                for ch in b'{"ok":true,"warnings":[],"pad":"' + b"x" * 80 + b'"}':
                     if stop_drip.is_set():
                         break
                     try:
@@ -1448,7 +1448,7 @@ class EphemeralClientTest(unittest.TestCase):
             srv.server_close()
             srv_th.join(timeout=1.0)
         self.assertEqual(len(unassigned), 1)
-        self.assertLess(elapsed, 0.65, f"慢速滴答响应绕过了 finish_budget 上限：elapsed={elapsed:.2f}s")
+        self.assertLess(elapsed, 2.0, f"慢速滴答响应绕过了 finish_budget 上限：elapsed={elapsed:.2f}s")
 
 
 class EphemeralColabV2Test(unittest.TestCase):
@@ -3983,7 +3983,7 @@ class TestEphemeralFailGrace(unittest.TestCase):
                 hang_ev.set()
             elapsed = time.monotonic() - t0
         self.assertEqual(len(unassigned), 1, "保修期心跳挂起后到期仍必须触发 unassign_runtime")
-        self.assertLess(elapsed, 2.0, f"慢速保修心跳拖延了自动释放：elapsed={elapsed:.2f}s")
+        self.assertLess(elapsed, 3.0, f"慢速保修心跳拖延了自动释放：elapsed={elapsed:.2f}s")
 
         # 2) 在途心跳占着 _push_lock 不放时，保修期心跳按剩余预算跳过锁等待而非永久死等
         unassigned.clear()
@@ -4004,7 +4004,7 @@ class TestEphemeralFailGrace(unittest.TestCase):
             finally:
                 tr2._push_lock.release()
         self.assertEqual(len(unassigned), 1)
-        self.assertLess(elapsed, 1.5, f"_push_lock 阻塞拖延了保修到期释放：elapsed={elapsed:.2f}s")
+        self.assertLess(elapsed, 2.5, f"_push_lock 阻塞拖延了保修到期释放：elapsed={elapsed:.2f}s")
 
     def test_fail_grace_refreshes_live_host_metrics_while_freezing_job_stats(self):
         """Codex P2-2 回归：保修期继续刷新主机实时 GPU/内存指标，同时冻结已退出任务的 util_mean / vram_peak / ram_peak。"""

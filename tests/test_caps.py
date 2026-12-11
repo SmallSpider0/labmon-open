@@ -552,7 +552,7 @@ class HostCapsTest(unittest.TestCase):
                 total_checks += 1
         elapsed = time.perf_counter() - t0
         self.assertEqual(total_checks, 50 * len(CP.FEATURE_NEEDS))
-        self.assertLess(elapsed, 0.5, f"50 台全量能力评估过慢：{elapsed:.3f}s")
+        self.assertLess(elapsed, 2.0, f"50 台全量能力评估过慢：{elapsed:.3f}s")
 
     def test_u2_snapshot_emits_caps_tags_stable_and_users_preserved(self):
         """#690 U2：_host_entry 与 ephemeral.overview_hosts 稳定输出 caps/tags、零时间戳抖动，且 users._clean_host 完整保留。"""

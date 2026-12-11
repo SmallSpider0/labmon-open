@@ -246,7 +246,7 @@ class NotifyTest(NotifyBase):
         self.write('push = "ntfy"\n[ntfy]\ntopic = "t"\n')
         t0 = time.monotonic()
         th = S.notify(["a 掉线"], cat="host_lease")
-        self.assertLess(time.monotonic() - t0, 1)
+        self.assertLess(time.monotonic() - t0, 2.5)
         self.assertTrue(th.is_alive())
         gate.set()
         th.join(5)

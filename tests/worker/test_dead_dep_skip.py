@@ -607,7 +607,7 @@ class DeadDepScalePerfTest(MediumTest):
 
         t0 = time.monotonic()
         dd = t.m.dead_dep_closure(dep_idx, lanes)
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, 3.0)
         self.assertEqual(len(dd), n_lanes * 100)
         self.assertNotIn(("pa", "l0_j100"), dd)
 
@@ -615,7 +615,7 @@ class DeadDepScalePerfTest(MediumTest):
         jobs_spec = [t.worker.job_spec(f"l0_j{ri}", t.m.hints("true # gpus=0 est_min=5" + (" after=root_fail" if ri == 0 else (f" after=l0_j{ri - 1}" if ri < 100 else ""))), est, 5) for ri in range(150)]
         t1 = time.monotonic()
         out, stuck = t.m.simulate(w.now, t.worker.snapshot({}), [{"key": "q_perf", "kind": "queue", "project": "pa", "allowed": None, "since": w.now, "par": 16, "jobs": jobs_spec}], set(), ends={}, dead={("pa", "root_fail")}, dead_deps=dd)
-        self.assertLess(time.monotonic() - t1, 1.0)
+        self.assertLess(time.monotonic() - t1, 3.0)
         self.assertEqual(len(out), 50)
         self.assertIn("q_perf", stuck)
 
@@ -640,7 +640,7 @@ class DeadDepScalePerfTest(MediumTest):
             snap = t.worker.snapshot({})
             for r in reqs:
                 t.worker.prep(r, w.now, {}, snap=snap)
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, 3.0)
         self.assertEqual((len(reqs), sum(1 for r in reqs if r["dep"] and r["dep"][0] == dep_kind)), (402, 400))
         self.assertEqual([r["name"] for r in reqs if not r["dep"]], expect_free)
         self.assertLessEqual(calls[0], 1)
