@@ -426,6 +426,45 @@ class DiskPublicReadonlyProjectionTest(SmallTest):
         self.assertIn("datasets/coco", cli_c["out"])
         self.assertNotIn("secret-h99", cli_c["out"])
 
+    def test_worker_home_colliding_with_public_res_or_nested_is_sanitized(self):
+        """#938 审查回归（4883480304）：worker_home 与 PUBLIC_RES_DIRS 重名（/r/datasets）或位于公共目录多级子路径（/r/weights/sys_wk）时仍优先折叠脱敏。"""
+        t0 = 1_800_000_000
+        save_json(self.td / "overview" / "fleet" / "people.json", {"ALICE": {}})
+        self.hf.write_text(
+            '[[hosts]]\nid = "h1"\nssh = "u@192.0.2.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/datasets"\n\n'
+            '[[hosts]]\nid = "h2"\nssh = "u@192.0.2.11"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/weights/sys_wk"\n\n'
+            '[[hosts]]\nid = "loc1"\nssh = "u@192.0.2.12"\nstandalone = true\ndata_root = "/r/loc"\nworker_home = "/r/envs"\n',
+            encoding="utf-8",
+        )
+        u = lambda gb, top=None: {"b": int(gb * GIB), "n": 2, "m": t0 - 60, "age": [int(gb * GIB), 0, 0, 0, 0], "t": t0 - 30, "s": 1, "top": top or []}
+        ix = {
+            "root": "/r", "host": "h1", "t": t0, "listed": t0, "split": [],
+            "units": {
+                "/r/alice/p1": u(10),
+                "/r/datasets/hosts": u(3, [["secret-node-1", 2 * GIB, t0]]),
+                "/r/datasets/hosts/secret-node-1": u(2, [["bob_q.txt", GIB, t0]]),
+                "/r/weights/sys_wk/hosts": u(4, [["secret-pool-node", 3 * GIB, t0]]),
+                "/r/envs/pt24": u(12, [["bin", 8 * GIB, t0]]),
+            },
+        }
+        DK.absorb("1\n" + json.dumps(ix), t0)
+        hosts = [{"id": "h1", "status": {"t": t0, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}]
+        v, _ = DK.update(hosts, t0, {"servers": [], "disk": {}})
+        priv = DK.person_storage("ALICE", {"disk": v, "hosts": hosts}, user="alice")
+        self.assertNotIn("worker_home_dirs", priv)
+        pub = next(o for o in priv["owners"] if o.get("public"))
+        by_u = {x["u"]: x for x in pub["units"]}
+        self.assertEqual(round(by_u["datasets"]["b"] / GIB), 5)
+        self.assertEqual(by_u["datasets"]["top"], [])
+        self.assertEqual(round(by_u["weights"]["b"] / GIB), 4)
+        self.assertEqual(by_u["weights"]["top"], [])
+        # 独立机 worker_home=/r/envs 不误伤共享盘公共 envs/
+        self.assertIn("envs/pt24", by_u)
+        self.assertEqual(by_u["envs/pt24"]["top"], [["bin", 8 * GIB, t0]])
+        raw = json.dumps(priv, ensure_ascii=False)
+        for secret in ("secret-node-1", "bob_q.txt", "secret-pool-node", "datasets/hosts", "sys_wk/hosts"):
+            self.assertNotIn(secret, raw)
+
 
 class PublicDirsPolicyTest(SmallTest):
     """共享盘与独立机公共目录规范（#955）：区分静态资源防嵌套改名与环境最终路径新建，与 skill 保持一致。"""

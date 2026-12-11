@@ -7183,16 +7183,16 @@ class UiVersionHeader559Test(unittest.TestCase):
 class DiskPublicReadonlyCacheTest(MediumTest):
     """#938 双序防串缓存集成单测：管理员 ↔ 普通用户互访 /overview.json 与 /api/disk/detail.json 零串缓存、零泄漏，POST /fleet/disk 保持 403。"""
 
-    def _req(self, base: str, path: str, *, tok: str, method: str = "GET", body: bytes | None = None):
-        hdrs = {"Authorization": f"Bearer {tok}"}
+    def _req(self, base: str, path: str, *, tok: str, method: str = "GET", body: bytes | None = None, headers: dict | None = None):
+        hdrs = {"Authorization": f"Bearer {tok}", **(headers or {})}
         if body is not None:
             hdrs["Content-Type"] = "application/json"
         req = urllib.request.Request(base + path, data=body, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
-                return r.status, r.read().decode("utf-8")
+                return r.status, r.read().decode("utf-8"), dict(r.headers.items())
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", errors="replace")
+            return e.code, e.read().decode("utf-8", errors="replace"), dict(e.headers.items())
 
     def _make_env(self, td: str):
         from labmon import disk as DK
@@ -7202,6 +7202,7 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         now = time.time()
         hf = Path(td) / "hosts.toml"
         hf.write_text(
+            '[fleet]\nme = "OWNER"\n\n'
             '[[hosts]]\nid = "pub-1"\nssh = "u@203.0.113.10"\ndata_root = "/r/alice"\nshared = ["/r"]\nworker_home = "/r/labmon"\nusers = ["alice"]\n',
             encoding="utf-8",
         )
@@ -7211,8 +7212,8 @@ class DiskPublicReadonlyCacheTest(MediumTest):
         order = [("boss", tok_boss), ("alice", tok_alice)] if admin_first else [("alice", tok_alice), ("boss", tok_boss)]
         res = {}
         for who, tok in order:
-            st_ov, raw_ov = self._req(base, "/overview.json", tok=tok)
-            st_dt, raw_dt = self._req(base, "/api/disk/detail.json", tok=tok)
+            st_ov, raw_ov, _ = self._req(base, "/overview.json", tok=tok)
+            st_dt, raw_dt, _ = self._req(base, "/api/disk/detail.json", tok=tok)
             self.assertEqual((st_ov, st_dt), (200, 200))
             res[who] = (json.loads(raw_ov)["disk"], json.loads(raw_dt)["disk"], raw_ov, raw_dt)
         dk_a_ov, dk_a_dt, _, raw_a_dt = res["boss"]
@@ -7257,8 +7258,65 @@ class DiskPublicReadonlyCacheTest(MediumTest):
                     S._OVERVIEW_CACHE.clear()
                     S._DISK_DETAIL_CACHE.clear()
                     self._assert_views(base, tok_boss, tok_alice, admin_first=False)
-                    st_w, _ = self._req(base, "/fleet/disk", tok=tok_alice, method="POST", body=b'{"top":"datasets","owner":"ALICE"}')
+                    st_w, _, _ = self._req(base, "/fleet/op/disk", tok=tok_alice, method="POST", body=b'{"dir":"datasets","owner":"ALICE"}')
                     self.assertEqual(st_w, 403)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_owners_change_invalidates_overview_and_disk_detail_caches(self):
+        """#938 审查回归（4883480318）：普通用户命中缓存后，管理员经 POST /fleet/disk 改归他人或拆出，未刷新快照下 /overview.json 与 /api/disk/detail.json 必须立即失效。"""
+        with tempfile.TemporaryDirectory() as td:
+            DK, FB, U, GIB, now, hf = self._make_env(td)
+            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
+                for p in ("OWNER", "ALICE", "BOB"):
+                    FB.set_person(p, create=True, roster_only=True)
+                U.add("boss", "admin", "test", person="OWNER")
+                U.add("alice", "user", "test", person="ALICE")
+                tok_boss, _ = U.token_add("boss", "tb", ["admin"])
+                tok_alice, _ = U.token_add("alice", "ta", ["read", "project"])
+                u = lambda gb: {"b": int(gb * GIB), "n": 2, "m": now - 60, "age": [int(gb * GIB), 0, 0, 0, 0], "t": now - 30, "s": 1, "top": []}
+                ix = {"root": "/r", "host": "pub-1", "t": now, "listed": now, "split": [], "units": {
+                    "/r/alice/p1": u(20), "/r/datasets/coco": u(30), "/r/weights/m1": u(25), "/r/envs/pt": u(10),
+                }}
+                DK.absorb("1\n" + json.dumps(ix), now)
+                dk, _ = DK.update([{"id": "pub-1", "status": {"t": now, "info": {"disk": [{"path": "/r/alice", "free": 500, "total": 1000}]}}}], now, {"servers": [], "disk": {}})
+                save_json(S.state_dir() / "snapshot.json", {"generated": now, "lan": {"ok": True}, "hosts": [], "projects": [], "disk": dk})
+                srv = S.Server(("127.0.0.1", 0), [], S.Overview([]))
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    # 预热 boss 与 alice 令牌 seen 落盘，稳定 users.json 签名，避免首次鉴权误打散缓存
+                    self.assertEqual(self._req(base, "/overview.json", tok=tok_boss)[0], 200)
+                    st1, raw_ov1, hd_ov1 = self._req(base, "/overview.json", tok=tok_alice)
+                    st2, raw_dt1, hd_dt1 = self._req(base, "/api/disk/detail.json", tok=tok_alice)
+                    self.assertEqual((st1, st2), (200, 200))
+                    # 确认缓存已命中（同 ETag 返回 304）
+                    self.assertEqual(self._req(base, "/overview.json", tok=tok_alice, headers={"If-None-Match": hd_ov1.get("ETag", "")})[0], 304)
+                    self.assertEqual(self._req(base, "/api/disk/detail.json", tok=tok_alice, headers={"If-None-Match": hd_dt1.get("ETag", "")})[0], 304)
+                    self.assertIn("datasets", raw_ov1)
+                    self.assertIn("weights/m1", raw_dt1)
+                    # 管理员不刷新 snapshot.json，仅经 POST /fleet/op/disk 将 datasets 改归 BOB、weights 单独拆出
+                    for payload in (b'{"dir":"datasets","owner":"BOB"}', b'{"dir":"weights","owner":"weights"}'):
+                        st_p, _, _ = self._req(base, "/fleet/op/disk", tok=tok_boss, method="POST", body=payload)
+                        self.assertEqual(st_p, 200)
+                    # 即使携带旧 ETag 也不得回 304，必须立刻剔除已撤销可见性的目录
+                    st3, raw_ov2, hd_ov2 = self._req(base, "/overview.json", tok=tok_alice, headers={"If-None-Match": hd_ov1.get("ETag", "")})
+                    st4, raw_dt2, hd_dt2 = self._req(base, "/api/disk/detail.json", tok=tok_alice, headers={"If-None-Match": hd_dt1.get("ETag", "")})
+                    self.assertEqual((st3, st4), (200, 200))
+                    for raw in (raw_ov2, raw_dt2):
+                        self.assertNotIn("datasets", raw)
+                        self.assertNotIn("weights", raw)
+                        self.assertIn("envs", raw)
+                    pub2 = next(o for o in json.loads(raw_dt2)["disk"]["owners"] if o.get("public"))
+                    self.assertEqual((round(pub2["b"] / GIB), [x["u"] for x in pub2["units"]]), (10, ["envs/pt"]))
+                    # 绕过 HTTP 直接写盘改归属（不触发 _clear_disk_view_caches），仅凭 DK.owners_sig() 同样自动失效
+                    DK.set_owner("envs", "BOB")
+                    st5, raw_ov3, _ = self._req(base, "/overview.json", tok=tok_alice, headers={"If-None-Match": hd_ov2.get("ETag", "")})
+                    st6, raw_dt3, _ = self._req(base, "/api/disk/detail.json", tok=tok_alice, headers={"If-None-Match": hd_dt2.get("ETag", "")})
+                    self.assertEqual((st5, st6), (200, 200))
+                    self.assertNotIn("envs", raw_ov3)
+                    self.assertNotIn("envs", raw_dt3)
                 finally:
                     srv.shutdown()
                     srv.server_close()

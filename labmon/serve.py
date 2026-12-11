@@ -273,12 +273,13 @@ def _overview_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int]) -> tuple
         PJ.registry_sig(),
         EP.colab_sig(who.name),
         file_sig(LS._file()),
+        DK.owners_sig(),
     )
     return lkey, ver
 
 
 def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None) -> tuple[tuple, tuple]:
-    """构造用户可见性的 (稳定逻辑键, 易变版本签名)（供 /records.json、/p/<id>/events.json 与总览按需只读接口共用，#524/#528/#530）。"""
+    """构造用户可见性的 (稳定逻辑键, 易变版本签名)（供 /records.json、/p/<id>/events.json 与总览按需只读接口共用，#524/#528/#530/#938）。"""
     sd = state_dir()
     hf = hosts_file()
     ss = file_sig(sd / "snapshot.json") if snap_sig is None else snap_sig
@@ -289,8 +290,17 @@ def _vis_cache_parts(who: U.Ident, snap_sig: tuple[int, int, int] | None = None)
         file_sig(U.path()),
         file_sig(PJ._file()),
         PJ.registry_sig(),
+        DK.owners_sig(),
     )
     return lkey, ver
+
+
+def _clear_disk_view_caches() -> None:
+    """共享盘归属或提醒线变更后同步清空总览/明细/页面响应缓存（配合 DK.owners_sig() 双重防陈旧，#938）。"""
+    with _RESP_CACHE_LOCK:
+        _OVERVIEW_CACHE.clear()
+        _DISK_DETAIL_CACHE.clear()
+        _HTML_CACHE.clear()
 
 
 def _overview_packed(who: U.Ident) -> _Packed | None:
@@ -304,7 +314,7 @@ def _overview_packed(who: U.Ident) -> _Packed | None:
     if packed is None:
         raw = json.dumps(U.view(who, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         packed = _pack_response(raw)
-        if file_sig(f) == snap_sig:
+        if file_sig(f) == snap_sig and DK.owners_sig() == ver[-1]:
             _ver_cache_put(_OVERVIEW_CACHE, lkey, ver, packed, _OVERVIEW_CACHE_MAX)
     return packed
 
@@ -2262,7 +2272,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             packed = _pack_response(raw)
-            if file_sig(f) == snap_sig:
+            if file_sig(f) == snap_sig and DK.owners_sig() == ver[-1]:
                 _ver_cache_put(_DISK_DETAIL_CACHE, lkey, ver, packed, _DISK_DETAIL_CACHE_MAX)
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
@@ -3532,6 +3542,7 @@ class Handler(BaseHTTPRequestHandler):
                         DK.set_owner(str(body["dir"]), body.get("owner"))
                     else:
                         DK.set_limit(str(body.get("name") or ""), body.get("limit"))
+                    _clear_disk_view_caches()
                 except ValueError as x:
                     return self._json(409, {"error": str(x)})
             elif act == "guard":                           # 保活守护：一台的开关，或空闲多久开、开后盯多久
