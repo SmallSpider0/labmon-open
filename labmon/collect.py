@@ -1957,7 +1957,12 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             j["eta_ts"] = None
         else:
             pr = j.get("progress")
-            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
+            prev_seg = work["segs"].get(key)
+            prev_last_ts = prev_seg.get("last_ts") if (prev_seg and prev_seg.get("run") == j.get("start_ts")) else None
+            # 采样点累计挂起量取 log_mtime 对应时刻的 log_s（不含采样后才发生的挂起，#980 P1-B）
+            sample_sus = sr["log_s"] if (j.get("log_mtime") and sr.get("log_t") == j.get("log_mtime") and sr.get("log_s") is not None) else sr["s"]
+            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sample_sus)
+            new_sample = bool(seg and seg.get("last_ts") is not None and seg.get("last_ts") != prev_last_ts)
             if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
                 # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
                 prev = samples[-1][1:3] if samples else seg.get("last")
@@ -1970,7 +1975,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             floor = j["dur_min"]                   # 整个任务的时长兜底
             est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
             if not j["hold"]:
-                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh)
+                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample)
             if est:
                 rem, j["eta_source"], rate = est
                 if rate is not None:
@@ -3305,7 +3310,11 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
                     proj_r = round((last_el / frac / 60.0) / float(actual_min), 3)
     existing = next(
         (r for r in rows if isinstance(r, dict) and (
-            r.get("id") == rec_id or (not r.get("id") and r.get("run") == run)
+            r.get("id") == rec_id or (
+                not r.get("id") and r.get("run") == run
+                and abs(int(r.get("t") or 0) - end_t) <= 5
+                and abs(float(r.get("min") or 0.0) - float(actual_min)) <= 0.5
+            )
         )),
         None,
     )
@@ -3332,18 +3341,37 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 
 
+def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict) -> bool:
+    """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1-A）。"""
+    if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
+        return False
+    if not cur_host or is_shared_host(cur_host):
+        return False
+    hh, hg = d.get("hist_host"), d.get("hist_gpu")
+    if hh:
+        return hh == cur_host
+    if hg:
+        if cur_host == lane_h:
+            return True
+        st = ((work.get("wst") or {}).get(cur_host) or {}).get("status") or {}
+        gpus = (st.get("info") or {}).get("gpus") or ()
+        cur_mod = gpus[0].get("name") if gpus and isinstance(gpus[0], dict) else None
+        return bool(cur_mod and cur_mod == hg)
+    return cur_host == lane_h
+
+
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
-                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool) -> tuple[float, str, float | None] | None:
+                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False) -> tuple[float, str, float | None] | None:
     """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
     cls = base_name(j["id"])
     rows = work.get("prog_hist", {}).get(cls) or []
     sk = analyze_progress_skew(rows)
     if fresh:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
-    cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
+    lane_h = (work.get("lane_host") or {}).get(lane_id)
+    cur_host = j.get("host") or (seg.get("host") if seg else None) or lane_h
     if seg is not None and cur_host and not is_shared_host(cur_host) and not seg.get("host"):
         seg["host"] = cur_host
-    new_sample = bool(seg.pop("_new_sample", False)) if seg is not None else False
     if not est or not eta_by_progress(est[1]):
         return est
     pr = j.get("progress")
@@ -3361,12 +3389,11 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             del pms[:-30]
             seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
-    if d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
+    if _dur_matches_host(d, cur_host, lane_h, work):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
         h_n = int(d["hist_n"])
     else:
-        cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
         same_host = [
             float(r["min"]) for r in rows
             if isinstance(r, dict) and cur_host and not is_shared_host(cur_host) and r.get("host") == cur_host
@@ -3377,7 +3404,7 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             h_med = statistics.median(same_host) * 60.0
             h_max = max(same_host) * 60.0
             h_n = len(same_host)
-            if d.get("min") and float(d["min"]) * 60.0 > h_med:
+            if cur_host == lane_h and d.get("min") and float(d["min"]) * 60.0 > h_med:
                 h_med = float(d["min"]) * 60.0
                 h_max = max(h_max, h_med)
         else:
@@ -3510,14 +3537,12 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
                 ss.append([ts, pr_pair[0], pr_pair[1]])
                 seg["sus0"] = sus
                 seg["last_ts"] = ts
-                seg["_new_sample"] = True
                 if sus_r > 0:
                     seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         elif seg.get("last") != pr_pair:                          # 采样修剪空后若仍是同一旧进度（如仅 \r 刷新 mtime），不伪造新采样
             ss.append([ts, pr_pair[0], pr_pair[1]])
             seg["sus0"] = sus
             seg["last_ts"] = ts
-            seg["_new_sample"] = True
             if sus_r > 0:
                 seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         seg["last"] = pr_pair

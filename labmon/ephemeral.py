@@ -607,8 +607,6 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             if progress is None and prev.get("progress") is not None:
                 progress = list(prev["progress"])
                 prog_backfilled = True
-            elif progress is not None and prev.get("progress_backfilled") and progress == prev.get("progress"):
-                prog_backfilled = True
             if last_line is None and prev.get("last_line") is not None:
                 last_line = prev["last_line"]
                 if log_mtime is None and prev.get("log_mtime") is not None:

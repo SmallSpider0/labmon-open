@@ -2263,12 +2263,14 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
     same = near([h for h in hs if _C.base_name(h.get("name") or "") == cls][-_C.RATIO_N:], k, _C.HIST_N)
     if not same:
         return None
-    def _clamp_ok(rows):
+    def _clamp_meta(rows, hmax):
         if other or scale is not None or len(rows) < _C.SKEW_MIN_SAMPLES:
-            return False
+            return {}
         if model and all(h.get("gpu") == model for h in rows):
-            return True
-        return bool(host and all(h.get("host") == host for h in rows))
+            return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_gpu": model}
+        if host and all(h.get("host") == host for h in rows):
+            return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_host": host}
+        return {}
     cs = [c for c in map(rec_conc, same) if c is not None]
     par = "（同卡并行约 %g 条）" % round(statistics.median(cs), 1) if cs and max(cs) > 1.05 else ""
     ks = [(h, h["est_min"], h["min"] / h["est_min"]) for h in same if h.get("est_min")]
@@ -2287,7 +2289,7 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
                                  "k": round(m / e, 3), "cls": cls, "same": False},
                                 e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN, c_ref=cr_used)
             pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
-            meta = {"hist_n": len(used), "hist_max": round(e * max(qs), 1)} if _clamp_ok([h for h, _ in used]) else {}
+            meta = _clamp_meta([h for h, _ in used], e * max(qs))
             return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other, **meta},
                             e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
@@ -2302,7 +2304,7 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
                          "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
                         max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN, c_ref=cr_same)
     m = statistics.median(ms)
-    meta = {"hist_n": len(same), "hist_max": round(max(ms), 1)} if _clamp_ok(same) else {}
+    meta = _clamp_meta(same, max(ms))
     return with_cut({"min": m, "src": "同类近 %d 次%s实际用时%s" % (len(same), par, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
                      "k": round(m / e, 3) if e else None, "cls": cls, "same": True, **meta}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
 
@@ -3142,11 +3144,12 @@ class SchedMixin:
         def f(k, model=None):
             k = conc_key(k)
             m_eff = self.model() if model is None else model
-            c = self.durk.get(ck + (k, m_eff))
+            h_eff = self.host if model is None else None
+            c = self.durk.get(ck + (k, m_eff, h_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=self.host if model is None else None)
-                c = self.durk[ck + (k, m_eff)] = (ix.uid, dp, ix.ver(dp), d)
+                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff)
+                c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
             return c[3]
