@@ -135,12 +135,19 @@ class ProgressSkewIntegrationTest(SmallTest):
 
     def _run_finished_batch(self, cfg: dict, out: Path, now: float, names: list[str], end_prog: str) -> tuple[dict, list[str]]:
         marks, log_tail = {}, []
+        k_s, n_s = end_prog.split()[-1].split("/")
+        k_end, n_tot = int(k_s), int(n_s)
+        k2 = min(k_end, max(2, int(n_tot * 0.80)))
+        k1 = max(1, k2 // 2)
+        t_k2 = int(80 * 60 * (k2 / k_end)) if k_end > 0 else 75 * 60
+        t_k1 = max(60, t_k2 // 2)
         for i, n in enumerate(names):
-            t0 = now - (len(names) - i + 1) * 5000
+            t0 = now - 80 * 60 + i * 5
             t1 = t0 + 80 * 60
-            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": end_prog, "log_mtime": t1 - 60}]
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
-            C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            for dt, kv in ((t_k1, k1), (min(t_k2, 79 * 60), k2)):
+                cur = [{"name": n, "t0": t0, "alive": True, "progress_line": f"PROGRESS {kv}/{n_tot}", "log_mtime": t0 + dt}]
+                C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
             marks[f"{n}.done"] = t1
             log_tail.append(f"{self._ts_str(t1)} 完成 {n}")
             C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
@@ -265,23 +272,25 @@ class ProgressSkewIntegrationTest(SmallTest):
         cfg, out = self._cfg(), self.d / "out_par"
         now = time.time()
         all_names = [f"par_seed{i}" for i in range(5)]
-        t_skew = now - 10000
+        t_skew = now - 4800
         marks, log_tail = {}, []
-        cur_s = [{"name": n, "t0": t_skew, "alive": True, "progress_line": "PROGRESS 90/182", "log_mtime": t_skew + 4700} for n in all_names[:3]]
         log_tail.extend(f"{self._ts_str(t_skew)} 开始 {n}" for n in all_names[:3])
-        C.build(cfg, self._probe(now, all_names, dict(marks), cur_s, list(log_tail)), out, {"ok": True})
+        for dt, pr in ((2400, "PROGRESS 45/182"), (4700, "PROGRESS 90/182")):
+            cur_s = [{"name": n, "t0": t_skew, "alive": True, "progress_line": pr, "log_mtime": t_skew + dt} for n in all_names[:3]]
+            C.build(cfg, self._probe(now, all_names, dict(marks), cur_s, list(log_tail)), out, {"ok": True})
         for n in all_names[:3]:
             marks[f"{n}.done"] = t_skew + 4800
             log_tail.append(f"{self._ts_str(t_skew + 4800)} 完成 {n}")
         snap1 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
         self.assertIn("progress_skew:q1:par", [a["key"] for a in snap1["alerts"]])
-        t_ok = now - 5000
-        cur_ok = [{"name": n, "t0": t_ok, "alive": True, "progress_line": "PROGRESS 100/100", "log_mtime": t_ok + 4700} for n in all_names[3:]]
+        t_ok = now - 100
         log_tail.extend(f"{self._ts_str(t_ok)} 开始 {n}" for n in all_names[3:])
-        C.build(cfg, self._probe(now, all_names, dict(marks), cur_ok, list(log_tail)), out, {"ok": True})
+        for dt, pr in ((30, "PROGRESS 25/100"), (60, "PROGRESS 50/100")):
+            cur_ok = [{"name": n, "t0": t_ok, "alive": True, "progress_line": pr, "log_mtime": t_ok + dt} for n in all_names[3:]]
+            C.build(cfg, self._probe(now, all_names, dict(marks), cur_ok, list(log_tail)), out, {"ok": True})
         for n in all_names[3:]:
-            marks[f"{n}.done"] = t_ok + 4800
-            log_tail.append(f"{self._ts_str(t_ok + 4800)} 完成 {n}")
+            marks[f"{n}.done"] = t_ok + 120
+            log_tail.append(f"{self._ts_str(t_ok + 120)} 完成 {n}")
         snap2 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
         st = C.load_json(out / ".labmon" / "state.json", {})
         self.assertEqual(len(st["prog_hist"]["par"]), 5)
@@ -292,10 +301,11 @@ class ProgressSkewIntegrationTest(SmallTest):
         names = ["linear_seed0", "linear_seed1", "linear_seed2"]
         marks, log_tail = {}, []
         for i, n in enumerate(names):
-            t0 = now - 3000 + i * 300
+            t0 = now - 120 + i * 2
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
-            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
-            C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            for dt, pr in ((30, "PROGRESS 25/100"), (60, "PROGRESS 50/100")):
+                cur = [{"name": n, "t0": t0, "alive": True, "progress_line": pr, "log_mtime": t0 + dt}]
+                C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
             marks[f"{n}.done"] = t0 + 120
             log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
             snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
@@ -316,10 +326,11 @@ class ProgressSkewIntegrationTest(SmallTest):
         snap1 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
         self.assertIn("progress_skew:q1:rec", [a["key"] for a in snap1["alerts"]])
         for i, n in enumerate(["rec_seed3", "rec_seed4"]):
-            t0 = now - 600 + i * 200
+            t0 = now - 100 + i * 5
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
-            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
-            C.build(cfg, self._probe(now, all_names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            for dt, pr in ((30, "PROGRESS 25/100"), (60, "PROGRESS 50/100")):
+                cur = [{"name": n, "t0": t0, "alive": True, "progress_line": pr, "log_mtime": t0 + dt}]
+                C.build(cfg, self._probe(now, all_names, dict(marks), cur, list(log_tail)), out, {"ok": True})
             marks[f"{n}.done"] = t0 + 120
             log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
             snap2 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
@@ -330,7 +341,7 @@ class ProgressSkewIntegrationTest(SmallTest):
         done_jobs = ["jump_seed0", "jump_seed1", "jump_seed2"]
         marks, log_tail = {}, []
         for i, n in enumerate(done_jobs):
-            t0 = now - 30000 + i * 6000
+            t0 = now - 80 * 60 + i * 5
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
             c1 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 45/182", "log_mtime": t0 + 40 * 60}]
             c2 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 85/182", "log_mtime": t0 + 75 * 60}]
@@ -354,12 +365,11 @@ class ProgressSkewIntegrationTest(SmallTest):
         names = ["logonly_seed0", "logonly_seed1", "logonly_seed2"]
         marks, log_tail = {}, []
         for i, n in enumerate(names):
-            t0 = now - 3000 + i * 300
+            t0 = now - 120 + i * 2
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
-            c1 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
-            c2 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 110}]
-            C.build(cfg, self._probe(now, names, dict(marks), c1, list(log_tail)), out, {"ok": True})
-            C.build(cfg, self._probe(now, names, dict(marks), c2, list(log_tail)), out, {"ok": True})
+            for dt, pr in ((30, "PROGRESS 25/100"), (60, "PROGRESS 50/100"), (110, "PROGRESS 50/100")):
+                cur = [{"name": n, "t0": t0, "alive": True, "progress_line": pr, "log_mtime": t0 + dt}]
+                C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
             marks[f"{n}.done"] = t0 + 120
             log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
             snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
@@ -440,7 +450,7 @@ class ProgressSkewIntegrationTest(SmallTest):
         C._job_times(j_done, "q1", "p1", {"log_silent_min": 60}, work, [], t0 + 105, "S1 车道 1")
         row = work["prog_hist"]["p14"][0]
         self.assertIsNone(row["end"])
-        self.assertAlmostEqual(row["proj_r"], 100.0 / 105.0, delta=0.05)
+        self.assertIsNone(row["proj_r"])
 
     def test_p2_1_tight_same_run_never_inherits_failed_rerun_projection(self):
         work = {"segs": {"q1/rr_seed0": {"run": 1000.8, "k": 1, "last": [90, 182], "last_ts": 1040.0, "proj_mins": [160.0]}},
@@ -842,3 +852,22 @@ class ProgressSkewIntegrationTest(SmallTest):
         self.assertFalse(P.mixed_gpu_clamp_ok(gs, [], True, hist_gpu=None, hist_cpu=True))
         self.assertTrue(P.mixed_gpu_clamp_ok([{"i": 0, "name": "H100"}], None, 1, hist_gpu="H100"))
         self.assertFalse(P.mixed_gpu_clamp_ok([{"i": 0, "name": "T4"}], None, 1, hist_gpu="H100"))
+
+    def test_warmup_single_sample_never_inflates_proj_r_or_alerts(self):
+        # 预热 10m + 匀速 2m，仅在第 11m 采到单点 50/100、第 12m 完成：严禁拿含预热的单点比例误判偏斜
+        cfg, out, now = self._cfg(), self.d / "out_warmup", time.time()
+        names = ["warm_seed0", "warm_seed1", "warm_seed2"]
+        marks, log_tail = {}, []
+        for i, n in enumerate(names):
+            t0 = now - 12 * 60 + i * 2
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 11 * 60}]
+            C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t0 + 12 * 60
+            log_tail.append(f"{self._ts_str(t0 + 12 * 60)} 完成 {n}")
+            snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        rows = C.load_json(out / ".labmon" / "state.json", {})["prog_hist"]["warm"]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["end"] is None and r["proj_r"] is None for r in rows))
+        self.assertFalse(C.analyze_progress_skew(rows)["skew_confirmed"])
+        self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))

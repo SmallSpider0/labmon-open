@@ -3314,17 +3314,6 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         pms = seg.get("proj_mins") if same_run else None
         if pms:
             proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
-        elif same_run:
-            last, last_ts = seg.get("last"), seg.get("last_ts")
-            run_t0 = float(seg["run"]) if seg.get("run") is not None else float(start_ts)
-            sus0 = float(seg.get("sus0") or 0.0)
-            last_el = (float(last_ts) - run_t0 - sus0) if isinstance(last_ts, (int, float)) else None
-            if (last and len(last) >= 2 and last[1] > 0 and 0 < last[0] <= last[1]
-                    and last_el is not None and last_el >= 30.0
-                    and last_el <= float(actual_min) * 60.0 * 1.05):
-                frac = float(last[0]) / float(last[1])
-                if frac >= 0.20:
-                    proj_r = round((last_el / frac / 60.0) / float(actual_min), 3)
     existing = next((r for r in rows if isinstance(r, dict) and r.get("id") == rec_id), None)
     if existing is None:
         # 匿名旧盘记录迁移：按落盘值严格精确相等，且仅在唯一命中时认领（#980 P2）
