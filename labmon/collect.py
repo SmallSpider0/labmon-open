@@ -1521,6 +1521,52 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             j["gpu_n"] = len(plan["gpus"])
 
 
+def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list,
+              t: float, where: str, host_ok: bool, hp: dict | None, plans: dict,
+              host_art: str | None, host_is_eph: bool, host_storage: dict | None) -> None:
+    """单条任务归组、耗时/进度推演、用卡与显存补全及失败告警（从 _lane 纯拆分，#897/#980）。"""
+    j["lane"] = q["id"]
+    if host_art and not j.get("artifact_dir"):
+        j["artifact_dir"] = host_art
+    away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
+    if j["status"] == "running" and away and away != q["host"]:
+        j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
+    j["hold"] = is_hold(j["id"])
+    j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
+    _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
+    _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
+    if j["status"] == "failed":
+        art = j.get("artifact_dir")
+        lane_hc = work["hcfg"].get(q["host"])
+        can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
+        if q["type"] == "ephemeral" or not can_retry:
+            why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
+            grace_until = (hp or {}).get("grace_until") if host_ok else None
+            grace_s = ""
+            if grace_until is not None and float(grace_until) > t:
+                grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
+            hp_storage = (hp or {}).get("storage")
+            vol = EP.artifact_vol(art, hp_storage) if art else None
+            art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
+            if art_text and not grace_s and vol and vol["persistent"]:
+                tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
+            elif art_text:
+                tail = f"；产物目录 {art_text}"
+            else:
+                tail = ""
+            alerts.append(alert(f"failed:{j['id']}", "agent",
+                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
+                                else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
+        else:
+            q_host = lane.get("host") or q.get("host") or "<主机|pool>"
+            q_file = lane.get("queue") or q.get("jobs") or "<清单>"
+            redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
+            art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
+            alerts.append(alert(f"failed:{j['id']}", "agent",
+                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
+                                else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
+
+
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
     """一条队列：按它的类型解析成车道与任务（QUEUE_PARSERS），各任务的归组与时间（_job_times），车道的汇总（总数、完成、未完成、预计完成）；
     已归还主机的队列由别的主机代读或冻在归还前；失败、队列进程不在、借用约定或外租到期截止挡住不会再放（host_cut）、归还后还有任务没跑完的告警。"""
@@ -1613,46 +1659,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     host_is_eph = bool(work["hcfg"].get(q["host"]) and host_caps(work["hcfg"][q["host"]]).source == "ephemeral")
     host_storage = (work["hcfg"].get(q["host"]) or {}).get("storage") or (hp or {}).get("storage")
     for j, ng in zip(jobs, ngpu_by_idx):
-        j["lane"] = q["id"]
-        if host_art and not j.get("artifact_dir"):
-            j["artifact_dir"] = host_art
-        away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
-        if j["status"] == "running" and away and away != q["host"]:
-            j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
-        j["hold"] = is_hold(j["id"])
-        j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
-        _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
-        _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
-        if j["status"] == "failed":
-            art = j.get("artifact_dir")
-            lane_hc = work["hcfg"].get(q["host"])
-            can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
-            if q["type"] == "ephemeral" or not can_retry:
-                why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
-                grace_until = (hp or {}).get("grace_until") if host_ok else None
-                grace_s = ""
-                if grace_until is not None and float(grace_until) > t:
-                    grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
-                hp_storage = (hp or {}).get("storage")
-                vol = EP.artifact_vol(art, hp_storage) if art else None
-                art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
-                if art_text and not grace_s and vol and vol["persistent"]:
-                    tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
-                elif art_text:
-                    tail = f"；产物目录 {art_text}"
-                else:
-                    tail = ""
-                alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
-            else:
-                q_host = lane.get("host") or q.get("host") or "<主机|pool>"
-                q_file = lane.get("queue") or q.get("jobs") or "<清单>"
-                redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
-                art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
-                alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
+        _lane_job(j, ng, q, lane, cfg, work, alerts, t, where, host_ok, hp, plans, host_art, host_is_eph, host_storage)
     for j in jobs if sv is not None else ():
         if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
