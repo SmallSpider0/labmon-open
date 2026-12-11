@@ -3271,7 +3271,7 @@ def analyze_progress_skew(samples: list | None) -> dict:
         return {"n": 0, "med_s": None, "max_s": None, "prog_n": 0, "skew_n": 0,
                 "skew_confirmed": False, "clean": False, "med_end": None, "med_proj_r": None}
     mins = [float(s["min"]) for s in valid]
-    prog_rows = [s for s in valid if s.get("end") is not None or s.get("proj_r") is not None]
+    prog_rows = [s for s in valid if not s.get("multi") and (s.get("end") is not None or s.get("proj_r") is not None)]
     skew_rows = [s for s in prog_rows if _is_skew_sample(s)]
     recovered = len(prog_rows) >= 2 and not _is_skew_sample(prog_rows[-1]) and not _is_skew_sample(prog_rows[-2])
     skew_confirmed = (not recovered and len(prog_rows) >= SKEW_MIN_SAMPLES
@@ -3305,8 +3305,9 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
     raw_host = j.get("host") or (seg.get("host") if same_run else None)
     host_val = raw_host if (raw_host and not is_shared_host(raw_host)) else None
     rec_id = f"{lane_id}/{j['id']}@{run}"
+    is_multi = bool(same_run and seg.get("k", 1) > 1)
     end_frac, proj_r = None, None
-    if not same_run or seg.get("k", 1) <= 1:
+    if not is_multi:
         # 仅消费非回填的真实终态进度；绝不把运行中快照 seg["last"] 或 _norm_jobs 回填进度冒充终态（#980 P1-2）
         pr = None if j.get("progress_backfilled") else j.get("progress")
         if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
@@ -3328,10 +3329,15 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
     if existing is not None:
         if not existing.get("id"):
             existing["id"] = rec_id
-        if end_frac is not None and existing.get("end") is None:
-            existing["end"] = end_frac
-        if proj_r is not None and existing.get("proj_r") is None:
-            existing["proj_r"] = proj_r
+        if is_multi:
+            existing["multi"] = True
+            existing["end"] = None
+            existing["proj_r"] = None
+        elif not existing.get("multi"):
+            if end_frac is not None and existing.get("end") is None:
+                existing["end"] = end_frac
+            if proj_r is not None and existing.get("proj_r") is None:
+                existing["proj_r"] = proj_r
         if host_val and not existing.get("host"):
             existing["host"] = host_val
     else:
@@ -3339,6 +3345,8 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         new_key = (end_t, run, rec_id)
         if len(rows) < PROG_HIST_KEEP or new_key > _prog_hist_sort_key(rows[0]):
             rec = {"id": rec_id, "run": run, "min": round(float(actual_min), 2), "end": end_frac, "proj_r": proj_r, "t": end_t}
+            if is_multi:
+                rec["multi"] = True
             if host_val:
                 rec["host"] = host_val
             rows.append(rec)

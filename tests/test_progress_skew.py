@@ -871,3 +871,30 @@ class ProgressSkewIntegrationTest(SmallTest):
         self.assertTrue(all(r["end"] is None and r["proj_r"] is None for r in rows))
         self.assertFalse(C.analyze_progress_skew(rows)["skew_confirmed"])
         self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))
+
+    def test_multistage_done_persists_multi_flag_across_segs_cleanup(self):
+        # 3 条多段任务（k=2）终态持续显式上报 1/2：清理 segs + JSON 往返后再次采集不得补写 end 或误报偏斜
+        t0 = 1_800_000_000.0
+        work = {"segs": {}, "prog_hist": {}, "skew_alerts": {}, "lane_host": {"q1": "h1"}}
+        done_jobs = []
+        for i in range(3):
+            jid = f"ms_seed{i}"
+            key = f"q1/{jid}"
+            run_ts = t0 + i * 100
+            work["segs"][key] = {"run": run_ts, "k": 2, "last": [1, 2], "last_ts": run_ts + 50}
+            jd = {"id": jid, "status": "done", "start_ts": run_ts, "end_ts": run_ts + 60, "actual_min": 1.0, "progress": [1, 2]}
+            done_jobs.append((jd, key, run_ts + 60))
+            C._record_prog_hist(jd, key, "q1", "Colab", work, run_ts + 60, True)
+        rows1 = work["prog_hist"]["ms"]
+        self.assertTrue(all(r.get("multi") is True and r["end"] is None and r["proj_r"] is None for r in rows1))
+        # 模拟 _lanes() 清理非运行任务 segs 并经 state.json 往返落盘，下一轮再次收到终态显式 1/2
+        work["segs"].clear()
+        work["prog_hist"] = json.loads(json.dumps(work["prog_hist"]))
+        for jd, key, ts_end in done_jobs:
+            C._record_prog_hist(jd, key, "q1", "Colab", work, ts_end + 60, True)
+        rows2 = work["prog_hist"]["ms"]
+        self.assertTrue(all(r.get("multi") is True and r["end"] is None and r["proj_r"] is None for r in rows2))
+        self.assertFalse(C.analyze_progress_skew(rows2)["skew_confirmed"])
+        snap = {"alerts": []}
+        C._emit_skew_alerts(snap, work)
+        self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))
