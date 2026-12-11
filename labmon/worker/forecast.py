@@ -115,7 +115,13 @@ def _norm_ext_reg(er, keep_gw=True):
           if isinstance(r, (list, tuple)) and len(r) >= 4 and type(r[0]) is int and _fin(r[1]) and _fin(r[2])]
     dr, dc = (round(float(x), 2) if (_fin(x) and float(x) >= 0.2) else 0.0 for x in (er[2], er[3]))
     gw = int(bool(keep_gw and er[4]))
-    return [int(round(float(er[0]))), cs, dr, dc, gw] if (cs or dr or dc or gw) else None
+    oc = round(max(0.0, float(er[5])), 2) if (len(er) >= 6 and _fin(er[5])) else None
+    if not (cs or dr or dc or gw or oc is not None):
+        return None
+    res = [int(round(float(er[0]))), cs, dr, dc, gw]
+    if oc is not None:
+        res.append(oc)
+    return res
 
 
 def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=None, owner_extra=None):
@@ -153,8 +159,20 @@ def _build_ext_reg(S, now, prof, *, g_whole=False, cut=None, keep=None, other=No
             if ls:
                 v = max(0.0, min(min(ls), float(S[sk]) + v) - float(S[sk]))
         vals.append(round(v, 2) if v >= 0.2 else 0.0)
+    # 独立记录外部 CPU 实际稳态目标（reg[5]），与按 keep["cpu"] 封底的 cpu_room 增量（reg[3]）解耦，防残留虚假 S["cpu"] 永久拦死 excl="host"（#922）
+    ocpu_tgt = None
+    if _fin(S.get("cpu")):
+        cv_c = max(0.0, float(S["cpu"]))
+        c_tgt = min(cv_c, max(0.0, float(prof.get("c") or 0.0)))
+        if cv_c - c_tgt >= 0.05 and (vals[1] > 0.0 or (cv_c > _C.VOID_CPU and c_tgt <= _C.VOID_CPU + 1e-6)):
+            ocpu_tgt = round(c_tgt, 2)
     gw = int(bool(g_whole))
-    return [int(round(tr)), rc, vals[0], vals[1], gw] if (rc or vals[0] or vals[1] or gw) else None
+    if not (rc or vals[0] or vals[1] or gw or ocpu_tgt is not None):
+        return None
+    res = [int(round(tr)), rc, vals[0], vals[1], gw]
+    if ocpu_tgt is not None:
+        res.append(ocpu_tgt)
+    return res
 
 
 def _apply_ext_reg(S, reg):
@@ -186,8 +204,11 @@ def _apply_ext_reg(S, reg):
             nv = float(S[sk]) + dv
             ls = [float(S[k]) for k in lks if _fin(S.get(k)) and float(S[k]) > 0]
             S[sk] = min(min(ls), nv) if ls else nv
-    if reg[3] > 0 and S.get("cpu") is not None:
-        S["cpu"] = max(0.0, float(S["cpu"]) - float(reg[3]))
+    if S.get("cpu") is not None:
+        if len(reg) >= 6 and _fin(reg[5]):
+            S["cpu"] = min(float(S["cpu"]), max(0.0, float(reg[5])))
+        elif reg[3] > 0:
+            S["cpu"] = max(0.0, float(S["cpu"]) - float(reg[3]))
     S["ext_n"] = sum(1 for c in S.get("cards") or () if c["uuid"] in S["owner"] or c["uuid"] in S["unacct"])
     S.pop("_ext_reg", None)
     return True
@@ -563,8 +584,8 @@ def _apply_sim_gates(x, S, t, *, lane_n=None, card_cap=None, cap_until=None, cap
 def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=None, clear_ghold=False):
     """推演选卡后 cut / 预约屏障的同卡拼入 PS 复核与逐卡剔除重放唯一实现（#922）：
     供 _SimRunner._place、_RoomHost.place 与 _RoomHost.ready_at 共用。
-    返回 (cs, d_t, c_t, fail_code, fail_why)；满足约束时 fail_code 为 None。"""
-    rx_t, hit_bar = rx, False
+    返回 (cs, d_t, c_t, fail_code, fail_why, fail_res)；满足约束时 fail_code 为 None，失败时 fail_why 永不为 None。"""
+    rx_t, hit_bar, last_why, last_res = rx, False, None, False
     while cs is not None:
         d_t, c_t = _dur_cut_on(rx_t, S, cs, model=model, cache=cache)
         bad_cut = bool(cut_u and (
@@ -577,7 +598,7 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
             or _ps_would_exceed(rx_t, cs, S["jobs"], t, bar_u, model=model, cache=cache)
         ))
         if not bad_cut and not bad_bar:
-            return cs, d_t, c_t, None, None
+            return cs, d_t, c_t, None, None, False
         hit_bar = hit_bar or bad_bar
         if clear_ghold:
             S["gholds"].pop(rx["key"], None)
@@ -585,13 +606,15 @@ def _cut_bar_retry(rx, S, t, cs, *, cut_u=None, bar_u=None, model=None, cache=No
         if not cs or len(rem_al) < rx_t["ngpu"]:
             if hit_bar:
                 S["code"] = "bar_ps"
-                return None, None, None, "bar_ps", "让位：同卡拼入会拖过预约屏障"
+                return None, None, None, "bar_ps", "让位：同卡拼入会拖过预约屏障", False
             why = _S.why_of(S, "cut")
             S["code"] = "cut"
-            return None, None, None, "cut", why
+            return None, None, None, "cut", why, False
         rx_t = dict(rx_t, allowed=rem_al)
-        cs, _, _ = _S.place(rx_t, S, t)
-    return None, None, None, S.get("code"), None
+        cs, last_why, last_res = _S.place(rx_t, S, t)
+    fcode = S.get("code")
+    fwhy = last_why or (_S.why_of(S, fcode) if fcode else "原因不明")
+    return None, None, None, fcode, fwhy, bool(last_res)
 
 
 def _fluid_probe_host(S_base, persist_jobs, sample_x, t, max_par, *, model=None, card_cap=None,
@@ -1071,10 +1094,10 @@ class _SimRunner:
             cs, why, res = _S.place(rx, S, t)
             cut_u, bar_u = S.get("cut"), r.get("_bar_until")
             if cs is not None and (cut_u or bar_u is not None) and not rx["hold"]:
-                cs, _, _, fcode, fwhy = _cut_bar_retry(rx, S, t, cs, cut_u=cut_u, bar_u=bar_u,
-                                                       cache=self.ps_cache, clear_ghold=True)
+                cs, _, _, fcode, fwhy, fres = _cut_bar_retry(rx, S, t, cs, cut_u=cut_u, bar_u=bar_u,
+                                                             cache=self.ps_cache, clear_ghold=True)
                 if cs is None:
-                    why, res = fwhy, False
+                    why, res = fwhy, fres
                     if fcode:
                         S["code"] = fcode
         finally:
@@ -1575,7 +1598,7 @@ class _SimRunner:
             y, b, g = never.get(k), self.blocked.get(k) or self.dead_blocked.get(k), self.gstuck.get(k)
             fallback = ("等 %s 腾出资源，它不知道要跑多久" % unknown if unknown and self.stuck_res.get(k)
                         else "推演到 %d 天后还没轮到" % (self.horizon / 86400) if hit_end
-                        else "一直排不上，" + self.last.get(k, "原因不明"))
+                        else "一直排不上，" + (self.last.get(k) or "原因不明"))
             stuck[k] = _stuck_reason(k, y, b, g, self.on_dep, b["project"] if b else q["project"], _DP.dep_keys(b) if b else (),
                                      ext_unk=(None in (q.get("ext") or ()) and not self.put[k]), fallback=fallback)
         if self.reasons is not None:
@@ -2078,11 +2101,14 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
     idx = {c["uuid"]: c["i"] for c in S["cards"]}
     owner, unacct, busy, ufull = set(S.get("owner") or ()), set(S.get("unacct") or ()), set(S.get("unacct_info") or ()), set(S.get("ufull") or ())
     ext_b = set(S.get("ext_busy") or ()) - owner - unacct - busy
-    ext_th = set(S.get("ext_theirs") or ()) | {
-        u for ex in S.get("ext") or ()
-        if isinstance(ex, dict) and not (ex["hold"] if "hold" in ex else _P.is_hold(ex.get("name")))
-        for u in (ex.get("gpus") or ())
-    }
+    ext_th = set(S.get("ext_theirs") or ())
+    ext_ours = [
+        [str(ex.get("name") or "旧任务"), [idx[u] for u in (ex.get("gpus") or ()) if u in idx]]
+        for ex in S.get("ext") or ()
+        if isinstance(ex, dict)
+        and not (ex["hold"] if "hold" in ex else _C.is_hold(ex.get("name") or ""))
+        and not _C.idle_job(ex)
+    ]
     flag = lambda c: (("m" if c.get("backend") == "mps" else "") + ("o" if c["uuid"] in owner else "") + ("k" if c["uuid"] in owner and c.get("ka") else "")
                       + ("u" if c["uuid"] in unacct else "") + ("x" if c["uuid"] in busy else "") + ("f" if c["uuid"] in ufull else "")
                       + ("v" if float(c.get("unacct_mb") or 0.0) >= _C.UNACCT_VRAM_MB else "") + ("e" if c["uuid"] in ext_b else "")
@@ -2160,6 +2186,7 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"keep": keep_map} if keep_map else {}),
             **({"hw": hw_map} if hw_map else {}),
             **({"ocpu": round(ocpu, 2)} if ocpu is not None else {}),
+            **({"ext_ours": ext_ours} if ext_ours else {}),
             "cap": S.get("cpu_cap"), "cpu": S.get("cpu_room"), "mem": None if S.get("room") is None else [S["room"], S["margin"], S.get("limit")],
             **({"mem_anon": S["mem_anon"]} if S.get("mem_anon") is not None else {}),
             **({"ram_shrink_off": S["ram_shrink_off"]} if S.get("ram_shrink_off") else {}),
@@ -2208,7 +2235,8 @@ def room_key(v):
             for pl in v["priv"] if isinstance(pl, dict)]
     er = _norm_ext_reg(v.get("ext_reg"))
     if er:
-        extra["ext_reg"] = [round(er[0] / 600), [[c[0], round(c[1] / 256), round(c[2] / 256), c[3]] for c in er[1]], round(er[2]), round(er[3]), er[4]]
+        extra["ext_reg"] = ([round(er[0] / 600), [[c[0], round(c[1] / 256), round(c[2] / 256), c[3]] for c in er[1]], round(er[2]), round(er[3]), er[4]]
+                            + ([er[5] <= _C.VOID_CPU] if len(er) >= 6 else []))
     if "plan_runs" in v:
         extra["plan_runs"] = pr
     if isinstance(v.get("est_t1"), dict):
@@ -2255,10 +2283,15 @@ class _RoomHost:
                 "backend": "mps" if "m" in f else None, "unacct_busy": "x" in f,
                 "unacct_mb": _C.UNACCT_VRAM_MB if "v" in f else 0.0,
             })
+        ext_ours = [
+            {"name": str(ex[0] or "旧任务"), "gpus": ["c%d" % i for i in ex[1] if _iint(i)], "hold": False}
+            for ex in v.get("ext_ours") or ()
+            if isinstance(ex, (list, tuple)) and len(ex) >= 2 and isinstance(ex[1], (list, tuple))
+        ]
         self.S = {"cards": card_rows,
                   "ngpus": v.get("ng"), "os": v.get("os"), "room": mem and mem[0], "margin": mem[1] if mem else 0.0, "limit": mem and mem[2],
                   "mem_anon": v.get("mem_anon"), "ram_shrink_off": v.get("ram_shrink_off"),
-                  "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": [], "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
+                  "cpu_cap": v.get("cap"), "cpu_room": v.get("cpu"), "jobs": [], "ext": ext_ours, "gp": [], "cpu": ocpu_v, "tags": dict(v.get("tags") or {}),
                   "holds": {}, "owner": {"c%d" % i for i, _, _, f in cards if "o" in f}, "unacct": {"c%d" % i for i, _, _, f in cards if "u" in f},
                   "unacct_info": {"c%d" % i: {"busy": True} for i, _, _, f in cards if "x" in f},
                   "ext_busy": {"c%d" % i for i, _, _, f in cards if "e" in f},
@@ -2430,9 +2463,9 @@ class _RoomHost:
                 return S, cs, end
             cut_u = S.get("cut")
             if cut_u:
-                cs, d, _, fcode, fwhy = _cut_bar_retry(xh_c, S, t, cs, cut_u=cut_u, model=self.model, cache=cache)
+                cs, d, _, fcode, fwhy, fres = _cut_bar_retry(xh_c, S, t, cs, cut_u=cut_u, model=self.model, cache=cache)
                 if cs is None:
-                    self.why, self.code, self.res = fwhy, fcode or "cut", False
+                    self.why, self.code, self.res = fwhy, fcode or "cut", bool(fres)
                     return None
                 t1 = None if d is None else t + d * 60
                 if e is None or (t1 is not None and t1 <= e):
@@ -2466,14 +2499,17 @@ class _RoomHost:
                 if self.place(xh, ev_t, _spec_done=True, cache=cache) is not None:
                     return (0, float(ev_t - t))
             unk = [y for y in live if _rel_t1(y) is None and not y.get("hold") and not _C.idle_job(y)]
-            if unk:
+            unk_ext = [ex for ex in (self.S.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]
+            if unk or unk_ext:
                 known = [y for y in live if _rel_t1(y) is not None]
+                hold_ext = [ex for ex in (self.S.get("ext") or ()) if not (isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex))]
+                unk_n = len(unk) + len(unk_ext)
                 for ev_t in [t] + evs:
                     if cut_u and ev_t >= cut_u[0]:
                         break
                     if self.ext_reg and self.ext_reg[4] and ev_t < self.ext_t:
                         continue
-                    S0 = self._base_snap(ev_t)
+                    S0 = dict(self._base_snap(ev_t), ext=hold_ext)
                     xh_u = xh
                     e = None if xh_u["dur"] is None else ev_t + xh_u["dur"] * 60
                     while True:
@@ -2484,14 +2520,14 @@ class _RoomHost:
                         if cs_u is None:
                             break
                         if not cut_u:
-                            return (1, len(unk))
-                        cs_u, d_u, _, _, _ = _cut_bar_retry(dict(xh_u, _util_gate=ug_u) if ug_u else xh_u, S0, ev_t, cs_u,
-                                                            cut_u=cut_u, model=self.model, cache=cache)
+                            return (1, unk_n)
+                        cs_u, d_u, _, _, _, _ = _cut_bar_retry(dict(xh_u, _util_gate=ug_u) if ug_u else xh_u, S0, ev_t, cs_u,
+                                                               cut_u=cut_u, model=self.model, cache=cache)
                         if cs_u is None:
                             break
                         t1_u = None if d_u is None else ev_t + d_u * 60
                         if e is None or (t1_u is not None and t1_u <= e):
-                            return (1, len(unk))
+                            return (1, unk_n)
                         e = t1_u
             return None
         finally:
@@ -2597,11 +2633,14 @@ def room_run_snap(st, t_ref):
         ow = g.get("owner")
         if ow == "other" or (ow == "keepalive" and _K.ka_card_stuck(ka_stuck, uid_to_i.get(g.get("uuid")))):
             gp.append(dict(g, uuid=uid_to_c.get(g.get("uuid"), g.get("uuid")), _j=None))
-    ext = []
-    for e in st.get("external") or ():
-        if not isinstance(e, dict):
-            continue
-        ext.append(dict(e, gpus=[uid_to_c.get(u, u) for u in (e.get("gpus") or ())], hold=bool(e.get("hold"))))
+    if "external" in st:
+        ext = []
+        for e in st.get("external") or ():
+            if not isinstance(e, dict):
+                continue
+            ext.append(dict(e, gpus=[uid_to_c.get(u, u) for u in (e.get("gpus") or ())], hold=bool(e.get("hold"))))
+    else:
+        ext = list(H.S.get("ext") or ())
     other_cpu = (st.get("room") or {}).get("other_cpu")
     return dict(H.S, jobs=jobs, ext=ext, gp=gp, cpu=other_cpu, holds={}, gholds={}, brief=True, sim_util_gate=False, ufull_init={})
 
@@ -2624,15 +2663,18 @@ def host_ready_wait(S_run, x, t_ref):
     if not res and S0.get("code") != "tag":
         return None
     unk = [y for y in cur_jobs if y["t1"] is None and not y.get("hold") and not _C.idle_job(y)]
+    unk_ext = [ex for ex in (S_run.get("ext") or ()) if isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex)]
+    hold_ext = [ex for ex in (S_run.get("ext") or ()) if not (isinstance(ex, dict) and not ex.get("hold") and not _C.idle_job(ex))]
+    unk_n = len(unk) + len(unk_ext)
     if x_probe.get("excl") == "host":
         active = [y for y in cur_jobs if not y.get("hold") and not _C.idle_job(y)]
-        if active:
+        if active or unk_ext:
             t_known = max((y["t1"] for y in active if y["t1"] is not None), default=t_ref)
             if t_known < t_ref:
                 t_known = t_ref
             if t_known - t_ref > _C.FORECAST_S:
                 return None
-            if not unk:
+            if not unk_n:
                 rem = [y for y in cur_jobs if y["t1"] is None or y["t1"] > t_known]
                 Si = dict(S_run, jobs=rem, holds={}, gholds={}, brief=True)
                 cs, _, _ = _S.place(x_probe, Si, t_known)
@@ -2641,12 +2683,12 @@ def host_ready_wait(S_run, x, t_ref):
                 if Si.get("code") == "cut" or not rem:
                     return None
             else:
-                # 未知与已知混跑：保留已知活跃任务最早腾空时刻 t_known 校验截止与外部约束，避免过截止主机误入未知档
+                # 未知与已知混跑（含未知时长旧队列 S_run["ext"]）：保留已知活跃任务最早腾空时刻 t_known 校验截止与外部约束，避免过截止主机误入未知档
                 rem_k = [y for y in cur_jobs if y["t1"] is not None and y["t1"] > t_known]
-                Se = dict(S_run, jobs=rem_k, holds={}, gholds={}, brief=True)
+                Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds={}, gholds={}, brief=True)
                 cs, _, _ = _S.place(x_probe, Se, t_known)
                 if cs is not None:
-                    return (1, len(unk))
+                    return (1, unk_n)
                 if Se.get("code") == "cut" or not rem_k:
                     return None
     times = sorted({y["t1"] for y in cur_jobs if y["t1"] is not None and y["t1"] > t_ref})
@@ -2660,15 +2702,15 @@ def host_ready_wait(S_run, x, t_ref):
             return (0, float(ev_t - t_ref))
         if Si.get("code") == "cut":
             break
-    if unk:
-        # 乐观假设未知时长任务先结束，但保留全部已知在跑任务及其最早腾空时刻与截止约束（cut）
+    if unk_n:
+        # 乐观假设未知时长任务（含本方旧队列 S_run["ext"]）先结束，但保留全部已知在跑任务及其最早腾空时刻与截止约束（cut）
         known_only = [y for y in cur_jobs if y["t1"] is not None]
         for ev_t in [t_ref] + [u for u in times if u - t_ref <= _C.FORECAST_S]:
             rem_k = [y for y in known_only if y["t1"] > ev_t]
-            Se = dict(S_run, jobs=rem_k, holds={}, gholds={}, brief=True)
+            Se = dict(S_run, jobs=rem_k, ext=hold_ext, holds={}, gholds={}, brief=True)
             cs, _, _ = _S.place(x_probe, Se, ev_t)
             if cs is not None:
-                return (1, len(unk))
+                return (1, unk_n)
             if Se.get("code") == "cut":
                 break
     return None

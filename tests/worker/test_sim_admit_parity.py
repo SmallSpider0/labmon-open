@@ -407,6 +407,83 @@ class SimAdmitParityMatrixTest(SmallTest):
         out_s, _ = self.m.simulate(NOW, copy.deepcopy(s_ext), qs, set(), None, pol=self.m.POLICY)
         self.assertFalse(any(e["name"] == "n2" and e["t0"] <= NOW + 1e-6 for e in out_s))
 
+    def test_cut_bar_retry_preserves_place_why_and_never_crashes_sim(self):
+        # 48000/8000 异构双卡：大卡跑未知时长任务，新任务 10 GiB 单跑 10m 拼卡 40m，20m 后截止
+        # 剔除大卡后在小卡上 place 返回 nofit_vram，_cut_bar_retry 必须保留非空 fail_why 而非 None，simulate 不得抛 TypeError
+        j_unk = {"key": "q0:u1", "lane": "q0", "project": "pa", "name": "u1", "gpus": ["G0"],
+                 "vram": {"G0": 4096.0}, "ram": 4.0, "cpu": 2.0, "ngpu": 1, "excl": None, "tag": None,
+                 "hold": False, "t0": NOW - 600, "t1": None, "cards": 1.0}
+        s_het = _snap([_card(0, total=48000, free=48000), _card(1, total=8000, free=8000)], jobs=[j_unk])
+        durk = lambda k: {"min": 10.0 if k <= 1 else 40.0, "cut": 10.0 if k <= 1 else 40.0}
+        r_cut = dict(_spec("j_cut", project="pb", vram=10.0, dur=10.0, cut=10.0, src="提示值"), durk=durk)
+        q = {"key": "q1", "kind": "queue", "project": "pb", "allowed": None, "par": 1, "since": NOW, "jobs": [r_cut]}
+        out, stuck = self.m.simulate(NOW, copy.deepcopy(s_het), [q], set(), (NOW + 1200, False), pol=self.m.POLICY)
+        self.assertEqual(out, [])
+        self.assertIn("q1", stuck)
+        self.assertIsInstance(stuck["q1"], str)
+        self.assertIn("显存", stuck["q1"])
+        # _RoomHost.place 同路径保留非空 why 与 code
+        view = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_het), (NOW + 1200, False)), [j_unk], NOW, cut=(NOW + 1200, False), nrun=1)
+        rh = self.m._RoomHost(view)
+        self.assertIsNone(rh.place(dict(r_cut, key="q1:j_cut", lane="q1"), NOW))
+        self.assertTrue(isinstance(rh.why, str) and "显存" in rh.why)
+
+    def test_shared_room_preserves_ext_ours_and_blocks_following_row_in_backlog(self):
+        # 24 GiB 单卡有 4 GiB 旧队列任务：shared_room 用 ext_ours 保留 ours 语义（不混入 t 标记）
+        # 真放行、simulate、shared_room->backlog_sched 三侧均在 t=now 拦住队二普通任务，host_ready_wait 返 (1, 1)
+        s_ext = _snap([_card(0, total=24576, other=4096, free=20480)], ext=[{"name": "legacy1", "gpus": ["G0"], "hold": False}])
+        x1 = _spec("x1", project="pa", excl="gpu", vram=4.0, dur=20.0)
+        n2 = _spec("n2", project="pb", excl=None, vram=4.0, dur=20.0, src="同类历史")
+        s_real = copy.deepcopy(s_ext)
+        self.assertIsNone(self.m.place(dict(x1), s_real, NOW)[0])
+        self.assertIsNone(self.m.place(dict(n2), s_real, NOW)[0])
+        sim_s = self.m.sim_snapshot(copy.deepcopy(s_ext), None)
+        view = self.m.shared_room(sim_s, [], NOW, nrun=0)
+        self.assertNotIn("t", view["cards"][0][3])
+        self.assertEqual(view.get("ext_ours"), [["legacy1", [0]]])
+        rh = self.m._RoomHost(view)
+        self.assertIsNone(rh.place(dict(x1, key="l1:x1", lane="l1"), NOW))
+        self.assertTrue(rh.res)
+        self.assertEqual(rh.ready_at(dict(x1, key="l1:x1", lane="l1"), NOW, NOW + 7200), (1, 1))
+        self.assertEqual(self.m.host_ready_wait(self.m.room_run_snap({"shared_room": view}, NOW), dict(x1, key="p"), NOW), (1, 1))
+        bl_ls = [
+            {"key": "l1", "project": "pa", "par": 1, "since": NOW - 60, "hosts": ["h0"], "run": [], "jobs": [dict(x1)]},
+            {"key": "l2", "project": "pb", "par": 1, "since": NOW, "hosts": ["h0"], "run": [], "jobs": [dict(n2)]},
+        ]
+        out_bl, _ = self.m.backlog_sched(NOW, bl_ls, {"h0": view}, {}, set(), pol=self.m.POLICY)
+        self.assertFalse(any(e["name"] == "n2" and e["t0"] <= NOW + 1e-6 for e in out_bl))
+
+    def test_ext_reg_decouples_other_cpu_target_from_keep_cpu_room(self):
+        # 16 核借用机 keep.cpu=2、当前外部占 4 核（cpu_room=12）、稳态外部 0 核：
+        # reg[5] 独立记录外部 CPU 目标 0.0，与 cpu_room 增量 reg[3]=2.0（封底保留 2 核至 14）解耦
+        s_br = _snap([_card(0)], cpu_cap=16, cpu_room=12.0, cpu=4.0, kept=True)
+        reg = self.m._build_ext_reg(s_br, NOW, {"dwell": 1800, "c": 0.0}, keep={"cpu": 2.0})
+        self.assertIsNotNone(reg)
+        self.assertEqual((len(reg), reg[3], reg[5]), (6, 2.0, 0.0))
+        s_sim = self.m.sim_snapshot(copy.deepcopy(s_br), None)
+        self.assertTrue(self.m._apply_ext_reg(s_sim, reg))
+        self.assertEqual((s_sim["cpu"], s_sim["cpu_room"]), (0.0, 14.0))
+        # 14 核整机独占在稳态真放行可跑，在 simulate 与 shared_room->backlog_sched 均于 NOW+1800 启动；15 核仍因 keep.cpu=2 被拦
+        xh14 = _spec("xh14", project="pa", excl="host", vram=4.0, cpus=14, dur=20.0, cpu_src="提示值")
+        xh15 = _spec("xh15", project="pb", excl="host", vram=4.0, cpus=15, dur=20.0, cpu_src="提示值")
+        s_steady = _snap([_card(0)], cpu_cap=16, cpu_room=14.0, cpu=0.0, kept=True)
+        self.assertIsNotNone(self.m.place(dict(xh14), copy.deepcopy(s_steady), NOW + 1800)[0])
+        self.assertIsNone(self.m.place(dict(xh15), copy.deepcopy(s_steady), NOW + 1800)[0])
+        out_s, _ = self.m.simulate(NOW, copy.deepcopy(s_br), [{"key": "q1", "kind": "queue", "project": "pa", "allowed": None, "par": 1, "since": NOW, "jobs": [dict(xh14)]}], set(), None, pol=self.m.POLICY, ext_reg=reg)
+        self.assertEqual((len(out_s), out_s[0]["t0"]), (1, NOW + 1800))
+        view = self.m.shared_room(self.m.sim_snapshot(copy.deepcopy(s_br), None), [], NOW, nrun=0, ext_reg=reg)
+        out_b, _ = self.m.backlog_sched(NOW, [{"key": "l1", "project": "pa", "par": 1, "since": NOW, "hosts": ["h0"], "run": [], "jobs": [dict(xh14)]}], {"h0": view}, {}, set(), pol=self.m.POLICY)
+        self.assertEqual((len(out_b), out_b[0]["t0"]), (1, NOW + 1800))
+        # 外部 CPU=1.5（未超 keep.cpu=2、dc=0）回落到 0 同样产出 reg[5]=0.0 解锁 excl="host"；旧 5 元组平滑兼容
+        s_lo = _snap([_card(0)], cpu_cap=16, cpu_room=14.0, cpu=1.5, kept=True)
+        reg_lo = self.m._build_ext_reg(s_lo, NOW, {"dwell": 1800, "c": 0.0}, keep={"cpu": 2.0})
+        self.assertEqual((reg_lo[3], reg_lo[5]), (0.0, 0.0))
+        self.assertTrue(self.m._apply_ext_reg(s_lo, reg_lo))
+        self.assertEqual((s_lo["cpu"], s_lo["cpu_room"]), (0.0, 14.0))
+        s_old5 = _snap([_card(0)], cpu_cap=16, cpu_room=12.0, cpu=4.0)
+        self.assertTrue(self.m._apply_ext_reg(s_old5, [int(NOW + 1800), [], 0.0, 2.0, 0]))
+        self.assertEqual((s_old5["cpu"], s_old5["cpu_room"]), (2.0, 14.0))
+
 
 class SimAdmitMultiHostParityTest(MediumTest):
     """基于真实 Worker 与多主机 fixtures.Hosts 夹具的端到端一致性验证。"""
@@ -525,13 +602,34 @@ class SimAdmitMultiHostParityTest(MediumTest):
         w.forecast([q_sh], reqs, {"tags": {}}, NOW + 2, pol)
         self.assertNotEqual(w.plan_key, k1)
         self.assertIn("t", w.shv["cards"][0][3])
-        # 3) 清 gp，注入旧 gpu_queue.sh 任务：同样当轮失效且 shared_room 带 t 标记
+        # 3) 清 gp，注入旧 gpu_queue.sh 任务：同样当轮失效且 shared_room 用 ext_ours（不混入 t 标记）保留 ours 语义
         w.gp = []
         w.ext = {"leg1": {"name": "legacy1", "gpus": ["GPU-h1-0"], "hold": False}}
         k2 = w.plan_key
         w.forecast([q_sh], reqs, {"tags": {}}, NOW + 3, pol)
         self.assertNotEqual(w.plan_key, k2)
-        self.assertIn("t", w.shv["cards"][0][3])
+        self.assertNotIn("t", w.shv["cards"][0][3])
+        self.assertEqual(w.shv.get("ext_ours"), [["legacy1", [0]]])
+
+    def test_shadow_cut_bar_retry_heterogeneous_cards_no_crash(self):
+        # 端到端验证 Worker.shadow 在异构 48G/8G 双卡 + 大卡未知时长在跑 + cut 换卡失败时不抛 TypeError
+        w = self.hosts.worker("h1")
+        w.info = {"os": "linux", "mem": {"limit": 128.0, "anon": 4.0}, "cpu_quota": 16.0, "cpu_quota_src": "cfs",
+                  "gpus": [{"i": 0, "uuid": "GPU-h1-0", "name": "A100", "total": 48000.0, "used": 4096.0, "free": 43904.0, "util": 20.0},
+                           {"i": 1, "uuid": "GPU-h1-1", "name": "T4", "total": 8000.0, "used": 0.0, "free": 8000.0, "util": 0.0}]}
+        w.running["run:u1"] = {"key": "run:u1", "project": "pa", "name": "u1", "gpus": ["GPU-h1-0"], "t0": NOW - 600,
+                               "est": {"vram": 4.0, "ram": 4.0, "cpus": 2, "dur": None, "util": 95.0},
+                               "acct": {"vram": {"GPU-h1-0": 4096.0}, "ram": 4.0, "cpu": 2.0},
+                               "ngpu": 1, "excl": None, "tag": None, "hold": False, "use": {"vram_by": {"GPU-h1-0": 4096.0}}}
+        w.ovr = [{"kind": "deadline", "at": NOW + 1200, "target": ""}]
+        q = self.hosts.share("domain", "q_het", ["j_cut|echo 1   # vram=10 est_min=15"], "pb")
+        pol = dict(self.m.POLICY, claim=[{"pool": "domain", "projects": ["pb"]}])
+        self.hosts.sched("h1", pol)
+        _, reqs = w.requests([q], False, pol=pol)
+        r = reqs[0]
+        w.prep(r, NOW, {"tags": {}})
+        r["est"]["util"] = 95.0
+        self.assertIsNone(w.shadow(r, NOW, pol, set(), {"tags": {}}))
 
 
 class SimplificationWhitelistRatchetTest(SmallTest):
