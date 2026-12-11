@@ -571,3 +571,67 @@ class ProgressSkewIntegrationTest(SmallTest):
         self.assertTrue(work["segs"])
         for seg in work["segs"].values():
             self.assertNotIn("_new_sample", seg)
+
+    def test_sol_final_p1_mixed_gpu_host_never_clamps_t4_or_unknown_with_h100_hist(self):
+        t0 = 1_800_000_000.0
+        hist = [{"run": 100 + i, "host": "h1", "min": 120.0, "end": 0.4945, "proj_r": 2.0, "t": 200 + i} for i in range(3)]
+        wst = {"h1": {"status": {"info": {"gpus": [{"index": 0, "name": "H100"}, {"index": 1, "name": "T4"}]}}}}
+        d_h100 = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        def _run_gpus(jgpus):
+            work = {"prog": {}, "segs": {}, "multi": set(), "susp": {}, "ratios": {}, "prog_hist": {"mix": list(hist)},
+                    "skew_alerts": {}, "lane_host": {"q1": "h1"}, "wst": wst}
+            for dt, pr in ((1800, [45, 182]), (3600, [90, 182])):
+                j = {"id": "mix_seed3", "lane": "q1", "host": "h1", "gpus": jgpus, "status": "running", "start_ts": t0,
+                     "est_min": 120, "hold": False, "group": None, "dur": d_h100, "plan": None, "progress": pr, "log_mtime": t0 + dt}
+                C._job_times(j, "q1", "p1", {"log_silent_min": 60}, work, [], t0 + dt, "S1 车道 1")
+            return j
+        self.assertEqual(_run_gpus([1])["eta_source"], "近期速度")
+        self.assertGreater(_run_gpus([1])["remaining_min"], 55.0)
+        self.assertEqual(_run_gpus([])["eta_source"], "近期速度")
+        self.assertIn("按历史校验", _run_gpus([0])["eta_source"])
+        self.assertLessEqual(_run_gpus([0])["remaining_min"], 12.0)
+        # worker 侧 run_end 同步核对混型号主机
+        w = W.Worker.__new__(W.Worker)
+        w.host, w.durk, w.running, w.eta_prog, w.eta_verified, w.eta_t = "h1", {}, {}, set(), set(), t0 + 2400
+        w.info = {"gpus": [{"index": 0, "name": "H100", "uuid": "U0"}, {"index": 1, "name": "T4", "uuid": "U1"}]}
+        w.hist = [{"project": "p1", "name": f"mix_seed{i}", "host": "h1", "gpu": "H100", "rc": "0",
+                   "min": 50.0, "est_min": 50, "t": 1000 + i, "conc": 1} for i in range(3)]
+        w.eta = {"p1|mix_seed3": t0 + 2400 + 61 * 60}
+        w.k_of = lambda j: 1
+        w.durs = {}
+        j_t4 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["U1"]}
+        j_h100 = {"project": "p1", "name": "mix_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["U0"]}
+        self.assertAlmostEqual(w.run_end(j_t4, t0 + 2400) - (t0 + 2400), 61 * 60, delta=5.0)
+        self.assertLessEqual(w.run_end(j_h100, t0 + 2400) - (t0 + 2400), 25 * 60)
+
+    def test_sol_final_p2_anonymous_legacy_strict_match_never_misclaims_close_end_t(self):
+        work = {"segs": {}, "prog_hist": {"leg3": [{"run": 2000, "min": 80.07, "end": 0.5, "proj_r": 2.0, "t": 6804}]},
+                "skew_alerts": {}, "lane_host": {"q1": "h1"}}
+        j_a = {"id": "leg3_seed0", "status": "done", "start_ts": 2000.0, "end_ts": 6800.0, "actual_min": 80.0, "progress": [100, 100]}
+        j_b = {"id": "leg3_seed1", "status": "done", "start_ts": 2000.0, "end_ts": 6804.0, "actual_min": 80.07, "progress": [50, 100]}
+        C._record_prog_hist(j_a, "q1/leg3_seed0", "q1", "S1", work, 6800.0, True)
+        C._record_prog_hist(j_b, "q1/leg3_seed1", "q1", "S1", work, 6804.0, True)
+        by_id = {r["id"]: (r["t"], r["end"]) for r in work["prog_hist"]["leg3"]}
+        self.assertEqual(by_id, {"q1/leg3_seed0@2000": (6800, 1.0), "q1/leg3_seed1@2000": (6804, 0.5)})
+
+    def test_sol_final_p2_repeated_suspend_without_log_never_double_counts(self):
+        t0 = 1_800_000_000.0
+        work = {"prog": {}, "segs": {}, "multi": set(), "susp": {}, "ratios": {}, "prog_hist": {}, "skew_alerts": {}, "lane_host": {"q1": "h1"}}
+        def _step(ts: float, pr: list[int], mt: float, sus: bool):
+            j = {"id": "rsus_seed0", "lane": "q1", "status": "running", "start_ts": t0, "est_min": 2,
+                 "hold": False, "group": None, "dur": None, "plan": None, "progress": pr, "log_mtime": mt, "suspended": sus}
+            C._job_times(j, "q1", "p1", {"log_silent_min": 60}, work, [], ts, "S1 车道 1")
+        _step(t0 + 30, [25, 100], t0 + 30, False)
+        _step(t0 + 330, [25, 100], t0 + 30, True)
+        _step(t0 + 340, [25, 100], t0 + 30, False)
+        _step(t0 + 360, [25, 100], t0 + 30, True)
+        _step(t0 + 660, [25, 100], t0 + 30, True)
+        _step(t0 + 690, [75, 100], t0 + 690, False)
+        sr = work["susp"]["q1/rsus_seed0"]
+        self.assertAlmostEqual(sr["s"], 620.0, delta=1.0)
+        j_done = {"id": "rsus_seed0", "lane": "q1", "status": "done", "start_ts": t0, "end_ts": t0 + 720,
+                  "est_min": 2, "hold": False, "group": None, "dur": None, "plan": None}
+        C._job_times(j_done, "q1", "p1", {"log_silent_min": 60}, work, [], t0 + 720, "S1 车道 1")
+        rows = work["prog_hist"].get("rsus") or []
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["min"], 100.0 / 60.0, delta=0.1)

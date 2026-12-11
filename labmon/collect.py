@@ -3308,16 +3308,18 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
                 frac = float(last[0]) / float(last[1])
                 if frac >= 0.20:
                     proj_r = round((last_el / frac / 60.0) / float(actual_min), 3)
-    existing = next(
-        (r for r in rows if isinstance(r, dict) and (
-            r.get("id") == rec_id or (
-                not r.get("id") and r.get("run") == run
-                and abs(int(r.get("t") or 0) - end_t) <= 5
-                and abs(float(r.get("min") or 0.0) - float(actual_min)) <= 0.5
-            )
-        )),
-        None,
-    )
+    existing = next((r for r in rows if isinstance(r, dict) and r.get("id") == rec_id), None)
+    if existing is None:
+        # 匿名旧盘记录迁移：严格精确核对启动/结束/耗时/终态，且仅在唯一命中时认领（#980 P2）
+        am_r = round(float(actual_min), 2)
+        cands = [
+            r for r in rows if isinstance(r, dict) and not r.get("id")
+            and r.get("run") == run and r.get("t") == end_t
+            and abs(float(r.get("min") or 0.0) - am_r) <= 0.02
+            and (end_frac is None or r.get("end") is None or abs(float(r["end"]) - float(end_frac)) <= 1e-4)
+        ]
+        if len(cands) == 1:
+            existing = cands[0]
     if existing is not None:
         if not existing.get("id"):
             existing["id"] = rec_id
@@ -3341,8 +3343,8 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
 
 
-def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict) -> bool:
-    """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1-A）。"""
+def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict, j: dict | None = None) -> bool:
+    """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
     if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
         return False
     if not cur_host or is_shared_host(cur_host):
@@ -3351,12 +3353,27 @@ def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: d
     if hh:
         return hh == cur_host
     if hg:
-        if cur_host == lane_h:
-            return True
         st = ((work.get("wst") or {}).get(cur_host) or {}).get("status") or {}
-        gpus = (st.get("info") or {}).get("gpus") or ()
-        cur_mod = gpus[0].get("name") if gpus and isinstance(gpus[0], dict) else None
-        return bool(cur_mod and cur_mod == hg)
+        gs = [g for g in ((st.get("info") or {}).get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
+        if not gs:
+            return cur_host == lane_h
+        mods = {g["name"] for g in gs}
+        if len(mods) == 1:
+            return next(iter(mods)) == hg
+        # 混型号主机（如 [H100, T4]）：须由任务绑定的具体 GPU 唯一确认全部等于 hist_gpu，否则禁止夹逼
+        jg = (j or {}).get("gpus") or ()
+        if not jg:
+            return False
+        by_u = {g.get("uuid"): g["name"] for g in gs if g.get("uuid")}
+        by_i = {g.get("index"): g["name"] for g in gs if g.get("index") is not None}
+        for x in jg:
+            m = by_u.get(x) if isinstance(x, str) and x in by_u else None
+            if m is None and (isinstance(x, int) or (isinstance(x, str) and x.isdigit())):
+                ix = int(x)
+                m = by_i.get(ix) if ix in by_i else (gs[ix]["name"] if 0 <= ix < len(gs) else None)
+            if m != hg:
+                return False
+        return True
     return cur_host == lane_h
 
 
@@ -3389,7 +3406,7 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             del pms[:-30]
             seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
-    if _dur_matches_host(d, cur_host, lane_h, work):
+    if _dur_matches_host(d, cur_host, lane_h, work, j):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
         h_n = int(d["hist_n"])
@@ -3585,9 +3602,13 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
             if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
                 add(j["start_ts"])
         elif mt and j["start_ts"] < mt < t:
-            sr["s"] += t - mt
+            t0_sus = max(mt, float(sr.get("resume_t") or 0.0))
+            if t0_sus < t:
+                sr["s"] += t - t0_sus
         sr["last"] = t
     else:
+        if sr["last"] is not None:
+            sr["resume_t"] = t
         sr["last"] = None
     sr["t"] = t
     return sr

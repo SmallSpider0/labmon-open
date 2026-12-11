@@ -3178,6 +3178,22 @@ class SchedMixin:
             self.eta_verified = set(v) if isinstance(v, list) else set()
             self.eta_t, self.eta_m = d.get("t") or 0, m
 
+    def _gpu_ok(self, j, hg):
+        if not hg:
+            return True
+        gs = [g for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
+        if len({g["name"] for g in gs}) <= 1:
+            return True
+        jg = j.get("gpus") or ()
+        if not jg:
+            return False
+        by_u = {g.get("uuid"): g["name"] for g in gs if g.get("uuid")}
+        for x in jg:
+            m = by_u.get(x) if isinstance(x, str) and x in by_u else (gs[int(x)]["name"] if str(x).isdigit() and 0 <= int(x) < len(gs) else None)
+            if m != hg:
+                return False
+        return True
+
     def run_end(self, j, now):
         """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""
         hold = _C.is_hold(j["name"])
@@ -3189,7 +3205,7 @@ class SchedMixin:
         if e and self.eta_t >= j["t0"]:
             if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
                 di = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val, host=self.host)
-                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES:
+                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di.get("hist_gpu")):
                     cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
                     if hit:
                         e = now + cr
