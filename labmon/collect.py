@@ -3282,12 +3282,21 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
     same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 60.0)
     end_frac, proj_r = None, None
     if not same_run or seg.get("k", 1) <= 1:
-        pr = j.get("progress") or (seg.get("last") if same_run else None)
+        # 仅消费已完成任务自身上报的真实终态进度；绝不把运行中快照 seg["last"] 冒充为退出终态（#980 复审）
+        pr = j.get("progress")
         if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
             end_frac = round(float(pr[0]) / float(pr[1]), 4)
         pms = seg.get("proj_mins") if same_run else None
         if pms:
             proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
+        elif same_run:
+            last, last_el = seg.get("last"), seg.get("last_el")
+            if (last and len(last) >= 2 and last[1] > 0 and 0 < last[0] <= last[1]
+                    and isinstance(last_el, (int, float)) and last_el >= 30.0
+                    and last_el <= float(actual_min) * 60.0 * 1.05):
+                frac = float(last[0]) / float(last[1])
+                if frac >= 0.20:
+                    proj_r = round((float(last_el) / frac / 60.0) / float(actual_min), 3)
     existing = next(
         (r for r in rows if isinstance(r, dict) and (
             r.get("id") == rec_id or (not r.get("id") and r.get("run") == run)
@@ -3323,9 +3332,16 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
     sk = analyze_progress_skew(rows)
     if fresh:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
+    pr = j.get("progress")
+    if seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and 0 < pr[0] <= pr[1]:
+        # 记录最新有效进度点对应的已用秒数（扣挂起），供仅采到单点即完成的任务计算采集间隔无关的 proj_r
+        mt = j.get("log_mtime")
+        sr = work.get("susp", {}).get(f"{lane_id}/{j['id']}") or {}
+        sus_at = float(sr.get("log_s", sr.get("s", 0.0))) if mt else float(sr.get("s", 0.0))
+        el_at = max(0.0, float(mt) - float(j["start_ts"]) - sus_at) if (mt and j.get("start_ts") and float(mt) >= float(j["start_ts"])) else el
+        seg["last_el"] = round(min(el, el_at) if el_at > 0 else el, 1)
     if not est or not eta_by_progress(est[1]):
         return est
-    pr = j.get("progress")
     if seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and pr[0] / pr[1] <= 0.85 and el >= 60.0:
         pms = seg.setdefault("proj_mins", [])
         pms.append(round((el + est[0]) / 60.0, 2))
@@ -3375,7 +3391,7 @@ def _emit_skew_alerts(snap: dict, work: dict) -> None:
         elif me is not None:
             why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次在进度仅约 {me:.0%} 时即正常退出"
         else:
-            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次出现尾部非线性瞬跳（运行期线性外推偏大约 {mp:.1f}×）"
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次出现进度刻度失衡或尾部瞬跳（运行期线性外推偏大约 {mp:.1f}×）"
         snap["alerts"].append(alert(
             f"progress_skew:{lane_id}:{cls}", "agent",
             f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"

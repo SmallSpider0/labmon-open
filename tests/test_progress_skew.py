@@ -135,7 +135,7 @@ class ProgressSkewIntegrationTest(SmallTest):
     def _run_finished_batch(self, cfg: dict, out: Path, now: float, names: list[str], end_prog: str) -> tuple[dict, list[str]]:
         marks, log_tail = {}, []
         for i, n in enumerate(names):
-            t0 = now - 30000 + i * 5000
+            t0 = now - (len(names) - i + 1) * 5000
             t1 = t0 + 80 * 60
             cur = [{"name": n, "t0": t0, "alive": True, "progress_line": end_prog, "log_mtime": t1 - 60}]
             log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
@@ -233,7 +233,7 @@ class ProgressSkewIntegrationTest(SmallTest):
         st = C.load_json(out / ".labmon" / "state.json", {})
         rows = st["prog_hist"]["win"]
         self.assertEqual(len(rows), C.PROG_HIST_KEEP)
-        self.assertTrue(all(r.get("end") is not None and r["end"] < 0.75 for r in rows))
+        self.assertTrue(all(r.get("end") is None and (r.get("proj_r") or 0) > 1.4 for r in rows))
         self.assertIn("progress_skew:q1:win", [a["key"] for a in snap["alerts"]])
 
     def test_heterogeneous_fast_host_history_never_clamps_slow_host(self):
@@ -285,3 +285,65 @@ class ProgressSkewIntegrationTest(SmallTest):
         st = C.load_json(out / ".labmon" / "state.json", {})
         self.assertEqual(len(st["prog_hist"]["par"]), 5)
         self.assertFalse(any(a["key"] == "progress_skew:q1:par" for a in snap2["alerts"]))
+
+    def test_interval_sampling_linear_task_50_of_100_never_false_skews(self):
+        cfg, out, now = self._cfg(), self.d / "out_lin", time.time()
+        names = ["linear_seed0", "linear_seed1", "linear_seed2"]
+        marks, log_tail = {}, []
+        for i, n in enumerate(names):
+            t0 = now - 3000 + i * 300
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
+            C.build(cfg, self._probe(now, names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t0 + 120
+            log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
+            snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        st = C.load_json(out / ".labmon" / "state.json", {})
+        rows = st["prog_hist"]["linear"]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["end"] is None and 0.9 <= r["proj_r"] <= 1.1 for r in rows))
+        sk = C.analyze_progress_skew(rows)
+        self.assertFalse(sk["skew_confirmed"])
+        self.assertTrue(sk["clean"])
+        self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))
+
+    def test_interval_sampling_linear_recovery_clears_existing_skew(self):
+        cfg, out, now = self._cfg(), self.d / "out_rec", time.time()
+        skew_names = ["rec_seed0", "rec_seed1", "rec_seed2"]
+        marks, log_tail = self._run_finished_batch(cfg, out, now, skew_names, "PROGRESS 90/182")
+        all_names = skew_names + ["rec_seed3", "rec_seed4"]
+        snap1 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        self.assertIn("progress_skew:q1:rec", [a["key"] for a in snap1["alerts"]])
+        for i, n in enumerate(["rec_seed3", "rec_seed4"]):
+            t0 = now - 600 + i * 200
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            cur = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
+            C.build(cfg, self._probe(now, all_names, dict(marks), cur, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t0 + 120
+            log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
+            snap2 = C.build(cfg, self._probe(now, all_names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        self.assertFalse(any(a["key"] == "progress_skew:q1:rec" for a in snap2["alerts"]))
+
+    def test_multistage_heavy_head_tail_jump_detected_and_clamped(self):
+        cfg, out, now = self._cfg(), self.d / "out_jump", time.time()
+        done_jobs = ["jump_seed0", "jump_seed1", "jump_seed2"]
+        marks, log_tail = {}, []
+        for i, n in enumerate(done_jobs):
+            t0 = now - 30000 + i * 6000
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            c1 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 45/182", "log_mtime": t0 + 40 * 60}]
+            c2 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 85/182", "log_mtime": t0 + 75 * 60}]
+            C.build(cfg, self._probe(now, done_jobs, dict(marks), c1, list(log_tail)), out, {"ok": True})
+            C.build(cfg, self._probe(now, done_jobs, dict(marks), c2, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t0 + 80 * 60
+            log_tail.append(f"{self._ts_str(t0 + 80 * 60)} 完成 {n}")
+            C.build(cfg, self._probe(now, done_jobs, dict(marks), [], list(log_tail)), out, {"ok": True})
+        rows = C.load_json(out / ".labmon" / "state.json", {})["prog_hist"]["jump"]
+        self.assertTrue(all(r["end"] is None and r["proj_r"] >= 1.8 for r in rows))
+        run_t0, all_jobs = now - 75 * 60, done_jobs + ["jump_seed3"]
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 jump_seed3")
+        C.build(cfg, self._probe(now, all_jobs, marks, [{"name": "jump_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 45/182", "log_mtime": now - 35 * 60}], log_tail), out, {"ok": True})
+        snap = C.build(cfg, self._probe(now, all_jobs, marks, [{"name": "jump_seed3", "t0": run_t0, "alive": True, "progress_line": "PROGRESS 85/182", "log_mtime": now}], log_tail), out, {"ok": True})
+        j3 = next(j for j in snap["jobs"] if j["id"] == "jump_seed3")
+        self.assertEqual(j3["eta_source"], "进度（按历史校验）")
+        self.assertLessEqual(j3["remaining_min"], 18.0)
