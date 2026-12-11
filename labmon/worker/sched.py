@@ -961,7 +961,7 @@ WHY = {
     "gang_unk": ("成组 %(gang)s：同组有成员不知道何时能放行", "成组 %(gang)s：放得下，但同组有成员说不出何时能放行，先不留资源"),
     "pool_hold_other": ("由主机 %(host)s 预约排空", "由主机 %(host)s 预约排空%(eta)s，本机不陪等、照常运行其他任务"),
     "card_cap": ("卡算力已吃满", f"各卡算力利用率已达吃满门槛（>= {_C.UTIL_FULL}%%），暂不继续拼卡"),
-    "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(held)s%(ka)s%(owner)s%(note)s"),
+    "vram": ("显存不够%(ka_s)s", "没有可用显存够 %(vram).0f GiB 的卡（%(src)s，另留 1 GiB%(kept)s）%(left)s%(held)s%(ka)s%(owner)s%(note)s"),
 }
 
 SKIP = object()         # 共享清单多机并发跳过哨兵（行已删/刚标完/无同口径活跃 GPU 认领）：静默跳过，不充电、不写入 waiting、不消耗防饿死名额（#798/#876）
@@ -1150,6 +1150,18 @@ def _place_pick_excl_gpu(x, S, t, mine, all_jobs, unacct_info, flex_note, kept, 
                    names="、".join(sorted({n for u in keep for n in occ[u][0]})) or "刚启动的任务"), True
 
 
+def _vram_free_note(x, mine, free):
+    ng = int(x.get("ngpu") or 1)
+    if len(mine) < ng:
+        return ""
+    ref = sorted(mine, key=lambda c: free[c["uuid"]], reverse=True)[ng - 1]
+    need, acct = card_need(x, ref) / 1024, max(0.0, free[ref["uuid"]])
+    hw = sorted((max(0.0, c["hw_free"] if c.get("hw_free") is not None else free[c["uuid"]]) for c in mine), reverse=True)[ng - 1]
+    tag, tail = ("按峰值预留记账后", "（硬件实测空 %.1f GiB）" % (hw / 1024)) if hw - acct >= 512 else ("", "")
+    head = "，需 %.1f GiB，各卡" % need if ng == 1 else "，每卡需 %.1f GiB（共 %d 卡），第 %d 张卡" % (need, ng, ng)
+    return "%s%s%s %.1f GiB%s" % (head, tag, "最多剩" if ng == 1 else "仅剩", acct / 1024, tail)
+
+
 def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, ext_cards, unacct_set, flex_note, kept, w):
     """非独占 GPU 请求选卡、利用率门控与显存不足归因。"""
     free = card_free(S)                                      # MB
@@ -1179,7 +1191,8 @@ def _place_pick_shared_gpu(x, S, mine, jobs, allowed_cards, blocked, mps_busy, e
     ka = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and c["ka"])        # 停不了的保活不是对方在用，分开说
     owner = ",".join(str(c["i"]) for c in S["cards"] if c["uuid"] in S["owner"] and not c["ka"])
     ext_s = "；卡 %s 有外部（如宿主机）占卡暂停放行" % ",".join(str(c["i"]) for c in ext_cards) if ext_cards else ""
-    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, held="；有卡留给独占任务" if blocked - S["owner"] - unacct_set else "",
+    return None, w("vram", vram=x["vram"], src=x["src"], kept=kept, left=_vram_free_note(x, mine, free),
+                   held="；有卡留给独占任务" if blocked - S["owner"] - unacct_set else "",
                    ka="；卡 %s 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）" % ka if ka else "", ka_s="（卡 %s 有停不了的保活）" % ka if ka else "",
                    owner="；对方在用卡 %s（超出预留或刚回落，%d 分钟内不放）" % (owner, _C.GUEST_QUIET_S / 60) if owner else "", note=ext_s), True
 
@@ -2944,9 +2957,10 @@ class SchedMixin:
                 ef = f - kl + b
                 return min(ef, vq_mb) if vq_mb is not None else ef
             eff_free = _eff(seen.get(u, 0.0) + (kr_eff if can_reclaim else 0.0))
+            hw_free = max(0.0, _eff(kr_eff if can_reclaim else 0.0))
             sim_f = _eff(seen.get(u, 0.0) + kr_eff) if (not can_reclaim and kr_eff > 0.0) else None
             cards.append({"i": i, "uuid": u, "total": tot, "keep": kl,
-                          "other": ov + stuck.get(u, 0.0), "free": eff_free,
+                          "other": ov + stuck.get(u, 0.0), "free": eff_free, "hw_free": hw_free,
                           **({"ka_stuck_mb": stuck[u]} if stuck.get(u) else {}),
                           **({"sim_free": sim_f} if sim_f is not None else {}),
                           **({"drv_res": drv_res} if drv_res > 0.0 else {}),

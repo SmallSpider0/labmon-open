@@ -642,11 +642,11 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual([c["uuid"] for c in cards], ["GPU-b"])
         self.assertEqual(self.m.card_free(S), {"GPU-a": 10000.0, "GPU-b": 15000.0})
         cards, why, res = self.both(self.job(vram=19.0), S)
-        self.assertEqual((cards, why, res), (None, "没有可用显存够 19 GiB 的卡（提示值，另留 1 GiB）", True))
+        self.assertEqual((cards, why, res), (None, "没有可用显存够 19 GiB 的卡（提示值，另留 1 GiB），需 20.0 GiB，各卡最多剩 14.6 GiB", True))
         self.assertEqual(self.m.place(self.job(vram=19.0), self.m.sim_snapshot(S, None), self.NOW)[1], "显存不够")
         self.assertEqual(self.both(self.job(ngpu=0), S)[0], [])
         self.assertEqual(self.both(self.job(name="hold_x", hold=True, ngpu=0, excl="gpu"), S)[0], [])
-        self.assertEqual(self.both(self.job(vram=9.0, allowed=[0]), S)[1:], ("没有可用显存够 9 GiB 的卡（提示值，另留 1 GiB）", True))
+        self.assertEqual(self.both(self.job(vram=9.0, allowed=[0]), S)[1:], ("没有可用显存够 9 GiB 的卡（提示值，另留 1 GiB），需 10.0 GiB，各卡最多剩 9.8 GiB", True))
 
     def test_unstoppable_keepalive_card_same_in_forecast(self):
         # #45：借来的主机上对方另起、ka.sh 停不了的保活所在的卡（快照卡的 ka；真放行经 guest_scan 记进 owner）不会自己走，推演与真放行一样不放；
@@ -655,7 +655,7 @@ class PlaceTest(unittest.TestCase):
                       owner={"GPU-b"}, who="对方", kept=True)
         cards, why, res = self.both(self.job(vram=9.0), S)
         self.assertEqual((cards, res), (None, True))
-        self.assertEqual(why, "没有可用显存够 9 GiB 的卡（提示值，另留 1 GiB，已扣给对方的预留）；卡 1 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）")
+        self.assertEqual(why, "没有可用显存够 9 GiB 的卡（提示值，另留 1 GiB，已扣给对方的预留），需 10.0 GiB，各卡最多剩 9.8 GiB；卡 1 上有对方另起、ka.sh 停不了的保活，不放（要停请对方停）")
         sim = self.m.sim_snapshot(S, None)
         self.assertEqual(sim["owner"], {"GPU-b"})
         self.assertEqual(self.m.sim_snapshot(sim, None), sim)                              # shadow 在推演里再换一次：不变
@@ -705,7 +705,7 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(self.both(self.job(vram=40.0, src=hist, excl="gpu"), S)[0][0]["uuid"], "GPU-a")
         S = self.snap([self.card(0, free=39500.0)], [self.ran("r", ["GPU-a"], 2048.0)])
         self.assertEqual(self.both(self.job(vram=40.0, src=hist), S)[1:],
-                         ("没有可用显存够 40 GiB 的卡（同名 近 1 次峰值 ×1.1，超过整卡按整卡算，另留 1 GiB）", True))
+                         ("没有可用显存够 40 GiB 的卡（同名 近 1 次峰值 ×1.1，超过整卡按整卡算，另留 1 GiB），需 38.1 GiB，各卡最多剩 36.6 GiB", True))
         S = self.snap([self.card(0, free=39500.0)], [self.ran("w", ["GPU-a"], 40.82 * 1024)])   # 整卡任务在跑：记账超过卡，别的放不进来
         self.assertIsNone(self.both(self.job(vram=0.0), S)[0])
 
@@ -737,7 +737,7 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(self.both(self.job("s", dur=5.0), S)[0][0]["uuid"], "GPU-a")          # 20 分钟内跑得完：回填进留着的卡（可用最多的）
         self.assertEqual(self.both(self.job("l", dur=30.0), S)[0][0]["uuid"], "GPU-b")         # 回填不了：只剩没留的卡
         S["cards"][1]["free"] = 5000.0                                                           # 没留的卡也放不下：原因写明有卡留着
-        self.assertEqual(self.m.place(self.job("l", dur=30.0), S, self.NOW)[1:], ("没有可用显存够 10 GiB 的卡（提示值，另留 1 GiB）；有卡留给独占任务", True))
+        self.assertEqual(self.m.place(self.job("l", dur=30.0), S, self.NOW)[1:], ("没有可用显存够 10 GiB 的卡（提示值，另留 1 GiB），需 11.0 GiB，各卡最多剩 2.9 GiB；有卡留给独占任务", True))
         S["jobs"].append(self.ran("r4", ["GPU-a"]))                                             # 上面的任务变了：仍留着原来那张卡
         self.assertEqual(self.both(x, S)[1], "独占：等卡 0 腾空（还在跑：r1、r4）")
         self.assertEqual(S["holds"]["e"]["cards"], ["GPU-a"])
@@ -789,7 +789,7 @@ class PlaceTest(unittest.TestCase):
         # 借来的主机：给对方留的从卡的 free 与 total 里扣（多卡先挑没给对方留的）；对方超出预留（或刚回落）的卡不给，原因写明
         S = self.snap([self.card(0, free=30000.0, keep=8000.0, other=2000.0), self.card(1)], kept=True, who="对方", owner={"GPU-b"})
         self.assertEqual(self.m.place(self.job(vram=30.0), S, self.NOW)[1:],
-                         ("没有可用显存够 30 GiB 的卡（提示值，另留 1 GiB，已扣给对方的预留）；对方在用卡 1（超出预留或刚回落，10 分钟内不放）", True))
+                         ("没有可用显存够 30 GiB 的卡（提示值，另留 1 GiB，已扣给对方的预留），需 31.0 GiB，各卡最多剩 29.3 GiB；对方在用卡 1（超出预留或刚回落，10 分钟内不放）", True))
         S["owner"] = set()
         self.assertEqual([c["uuid"] for c in self.both(self.job(vram=30.0), S)[0]], ["GPU-b"])
         self.assertEqual([c["uuid"] for c in self.both(self.job("e", excl="gpu", vram=1.0), S)[0]], ["GPU-b"])      # 独占：先挑没给对方留的
