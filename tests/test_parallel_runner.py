@@ -295,6 +295,50 @@ class ParallelRunnerLargeTest(LargeTest):
             self.assertEqual(rep["passed"], 2)
             self.assertTrue(rep["parallel"]["conservation_ok"])
 
+    def test_parallel_sigint_terminates_all_shards_promptly(self) -> None:
+        if os.name != "posix":
+            self.skipTest("SIGINT 进程组中断测试仅适用于 POSIX")
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1, p2 = root / "s1.pid", root / "s2.pid"
+            mod_file = root / "test_sigint_slow.py"
+            mod_file.write_text(
+                "import os, pathlib, time\n"
+                "from tests.sizes import LargeTest\n"
+                "class S1(LargeTest):\n"
+                f"    def test_a(self): pathlib.Path({str(p1)!r}).write_text(str(os.getpid())); time.sleep(4)\n"
+                "class S2(LargeTest):\n"
+                f"    def test_b(self): pathlib.Path({str(p2)!r}).write_text(str(os.getpid())); time.sleep(4)\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(runner.__file__).resolve()), str(mod_file), "--workers", "2", "--slowest", "0", "-q"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=2)) if proc.poll() is None else None)
+            ev = threading.Event()
+            ready_deadline = time.monotonic() + 5.0
+            while not (p1.is_file() and p2.is_file()) and time.monotonic() < ready_deadline:
+                ev.wait(0.02)
+            self.assertTrue(p1.is_file() and p2.is_file(), "分片子进程未在预期时间内启动")
+            shard_pids = [int(p1.read_text().strip()), int(p2.read_text().strip())]
+
+            t_sig = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            rc = proc.wait(timeout=3.0)
+            dt = time.monotonic() - t_sig
+            self.assertNotEqual(rc, 0)
+            self.assertLess(dt, 2.0, f"父进程收到 SIGINT 后退出过慢：{dt:.2f}s")
+            for spid in shard_pids:
+                with self.assertRaises(ProcessLookupError, msg=f"分片进程 {spid} 成为孤儿未清理"):
+                    os.kill(spid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -931,8 +931,21 @@ def _run_shard_subprocess(
     manifest: dict[str, Any],
     disable_resources: Sequence[str],
     worker_timeout: float,
+    cancel_event: threading.Event | None = None,
+    procs_lock: threading.Lock | None = None,
+    active_procs: set[subprocess.Popen[Any]] | None = None,
 ) -> dict[str, Any]:
     """在独立临时目录与独立进程组中执行单个分片并回收结果。"""
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "index": shard_index,
+            "allowed_ids": list(manifest["allowed_ids"]),
+            "returncode": None,
+            "timed_out": False,
+            "duration_s": 0.0,
+            "report": None,
+            "output": "",
+        }
     state_dir = shard_dir / "state"
     tmp_dir = shard_dir / "tmp"
     hosts_file = shard_dir / "hosts.toml"
@@ -971,16 +984,28 @@ def _run_shard_subprocess(
     timed_out = False
     returncode: int | None = None
     with open(log_path, "wb") as log_fh:
-        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
-        try:
-            timeout = worker_timeout if worker_timeout > 0 else None
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process_group(proc)
-            returncode = proc.poll()
-        finally:
-            _terminate_process_group(proc)
+        proc: subprocess.Popen[Any] | None = None
+        if procs_lock is not None and active_procs is not None:
+            with procs_lock:
+                if cancel_event is None or not cancel_event.is_set():
+                    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+                    active_procs.add(proc)
+        else:
+            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+
+        if proc is not None:
+            try:
+                timeout = worker_timeout if worker_timeout > 0 else None
+                returncode = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(proc)
+                returncode = proc.poll()
+            finally:
+                if procs_lock is not None and active_procs is not None:
+                    with procs_lock:
+                        active_procs.discard(proc)
+                _terminate_process_group(proc)
     elapsed = time.monotonic() - t0
 
     report: dict[str, Any] | None = None
@@ -1082,6 +1107,25 @@ def _aggregate_parallel_report(
     return report
 
 
+def _cancel_active_shards(
+    cancel_event: threading.Event,
+    procs_lock: threading.Lock,
+    active_procs: set[subprocess.Popen[Any]],
+) -> None:
+    """父进程中断时阻止启动新分片，并并发终止所有活动分片及其独立进程组。"""
+    cancel_event.set()
+    with procs_lock:
+        procs = list(active_procs)
+    if os.name == "posix":
+        for p in procs:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
+    for p in procs:
+        _terminate_process_group(p, grace_s=0.3)
+
+
 def _run_parallel_tests(
     targets: Sequence[str],
     *,
@@ -1120,32 +1164,57 @@ def _run_parallel_tests(
 
     shard_results: list[dict[str, Any]] = []
     if shards:
-        with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
-            coord_root = Path(coord_tmp)
-            with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-                futs = []
-                for idx, allowed in enumerate(shards):
-                    manifest = {
-                        "shard_index": idx,
-                        "targets": manifest_targets,
-                        "size": size,
-                        "include_unclassified": include_unclassified,
-                        "disable_resources": list(denied),
-                        "allowed_ids": allowed,
-                        "failfast": failfast,
-                        "verbosity": verbosity,
-                    }
-                    futs.append(
-                        pool.submit(
-                            _run_shard_subprocess,
-                            shard_index=idx,
-                            shard_dir=coord_root / f"shard-{idx}",
-                            manifest=manifest,
-                            disable_resources=denied,
-                            worker_timeout=worker_timeout,
+        cancel_event = threading.Event()
+        procs_lock = threading.Lock()
+        active_procs: set[subprocess.Popen[Any]] = set()
+        in_main = threading.current_thread() is threading.main_thread()
+        prev_sigterm = None
+        if in_main and hasattr(signal, "SIGTERM"):
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                cancel_event.set()
+                raise SystemExit(128 + signal.SIGTERM)
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
+                coord_root = Path(coord_tmp)
+                pool = ThreadPoolExecutor(max_workers=len(shards))
+                try:
+                    futs = []
+                    for idx, allowed in enumerate(shards):
+                        manifest = {
+                            "shard_index": idx,
+                            "targets": manifest_targets,
+                            "size": size,
+                            "include_unclassified": include_unclassified,
+                            "disable_resources": list(denied),
+                            "allowed_ids": allowed,
+                            "failfast": failfast,
+                            "verbosity": verbosity,
+                        }
+                        futs.append(
+                            pool.submit(
+                                _run_shard_subprocess,
+                                shard_index=idx,
+                                shard_dir=coord_root / f"shard-{idx}",
+                                manifest=manifest,
+                                disable_resources=denied,
+                                worker_timeout=worker_timeout,
+                                cancel_event=cancel_event,
+                                procs_lock=procs_lock,
+                                active_procs=active_procs,
+                            )
                         )
-                    )
-                shard_results = [f.result() for f in futs]
+                    shard_results = [f.result() for f in futs]
+                except BaseException:
+                    _cancel_active_shards(cancel_event, procs_lock, active_procs)
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+        finally:
+            if in_main and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     elapsed = time.monotonic() - t0
     conservation_ok, shard_errors = verify_shard_conservation(
