@@ -29,7 +29,7 @@ class ProgressSkewPureTest(SmallTest):
             {"run": 1, "min": 80.0, "end": 0.4945, "proj_r": 2.0},
             {"run": 2, "min": 81.0, "end": 0.4945, "proj_r": 1.98},
         ]
-        sk = P.analyze_progress_skew(rows)
+        sk = C.analyze_progress_skew(rows)
         self.assertFalse(sk["skew_confirmed"])
         self.assertFalse(sk["clean"])
         rem, hit = P.clamp_progress_eta(75 * 60, 85 * 60, 80 * 60, 81 * 60, 2, skew_confirmed=False)
@@ -42,7 +42,7 @@ class ProgressSkewPureTest(SmallTest):
             {"run": 2, "min": 80.0, "end": 0.4945, "proj_r": None},
             {"run": 3, "min": 82.0, "end": 0.4945, "proj_r": None},
         ]
-        sk = P.analyze_progress_skew(rows)
+        sk = C.analyze_progress_skew(rows)
         self.assertTrue(sk["skew_confirmed"])
         self.assertFalse(sk["clean"])
         rem, hit = P.clamp_progress_eta(75 * 60, 85 * 60, sk["med_s"], sk["max_s"], sk["n"], skew_confirmed=True)
@@ -56,11 +56,11 @@ class ProgressSkewPureTest(SmallTest):
             {"run": 2, "min": 80.0, "end": 1.0, "proj_r": 1.98},
             {"run": 3, "min": 81.0, "end": 1.0, "proj_r": 2.02},
         ]
-        self.assertTrue(P.analyze_progress_skew(rows)["skew_confirmed"])
+        self.assertTrue(C.analyze_progress_skew(rows)["skew_confirmed"])
         rows.append({"run": 4, "min": 80.0, "end": 1.0, "proj_r": 1.02})
-        self.assertTrue(P.analyze_progress_skew(rows)["skew_confirmed"])
+        self.assertTrue(C.analyze_progress_skew(rows)["skew_confirmed"])
         rows.append({"run": 5, "min": 80.0, "end": 1.0, "proj_r": 1.01})
-        self.assertFalse(P.analyze_progress_skew(rows)["skew_confirmed"])
+        self.assertFalse(C.analyze_progress_skew(rows)["skew_confirmed"])
 
     def test_clean_uniform_slow_task_is_never_clamped(self):
         rows = [
@@ -68,7 +68,7 @@ class ProgressSkewPureTest(SmallTest):
             {"run": 2, "min": 80.0, "end": 1.0, "proj_r": 0.99},
             {"run": 3, "min": 82.0, "end": 1.0, "proj_r": 1.02},
         ]
-        sk = P.analyze_progress_skew(rows)
+        sk = C.analyze_progress_skew(rows)
         self.assertFalse(sk["skew_confirmed"])
         self.assertTrue(sk["clean"])
         rem, hit = P.clamp_progress_eta(

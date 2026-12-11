@@ -26,7 +26,6 @@ from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
     POOL,
     SKEW_MIN_SAMPLES,
     STALE_S as STATUS_STALE_S,
-    analyze_progress_skew,
     base_name,
     clamp_progress_eta,
     fmt_tz_time,

@@ -3152,8 +3152,7 @@ class SchedMixin:
         return f
 
     def load_eta(self):
-        """看板写来的运行中任务预计结束 {"t": 写的时刻, "jobs": {"项目|任务": 时刻}, "prog": ["项目|任务", …], "verified": ["项目|任务", …]}（项目看板算的；
-        prog 是其中真正按日志进度外推的，#149；verified 是看板已凭历史进度档案确认刻度均匀的，豁免 worker 侧兜底夹逼，#980）；文件变了才重读。"""
+        """看板写来的运行中任务预计结束（含 prog 与 verified，#149/#980）；文件变了才重读。"""
         try:
             m = _C.fsig(self.p.eta)
         except OSError:
@@ -3164,18 +3163,14 @@ class SchedMixin:
                 d = json.loads(_C.read(self.p.eta, "{}") or "{}")
             except ValueError:
                 d = {}
-            p = d.get("prog")
-            v = d.get("verified")
+            p, v = d.get("prog"), d.get("verified")
             self.eta = d.get("jobs") or {}
             self.eta_prog = set(p) if isinstance(p, list) else set()
             self.eta_verified = set(v) if isinstance(v, list) else set()
             self.eta_t, self.eta_m = d.get("t") or 0, m
 
     def run_end(self, j, now):
-        """运行中任务的预计结束：看板写来的（任务开始后写的才算这一次；未由看板证实进度均匀时按同类稳定历史经 pure.clamp_progress_eta 兜底夹逼，#980）、
-        否则 开始 + 累计挂起 + 预计时长；超了预计的剩余按 overrun_left 估（已跑不含挂起的 20%、至少 10 分钟，#149），不当“马上结束”。
-        时长不明的（没估时也没有同类历史）为 None。
-        占位任务不看看板写来的（它没有日志进度，看板的就是推演的回声）；写了 after= 的等的都已结束时算现在（它下一次检查就放行）。"""
+        """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""
         hold = _C.is_hold(j["name"])
         ek = "%s|%s" % (j.get("project"), j["name"])
         e = None if hold else self.eta.get(ek)
@@ -3184,13 +3179,11 @@ class SchedMixin:
         sus = _M.job_sus(j, now)
         if e and self.eta_t >= j["t0"]:
             if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
-                d_info = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val)
-                if d_info and d_info.get("same") and (d_info.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES:
-                    clamped, hit = _C.clamp_progress_eta(
-                        max(0.0, now - j["t0"] - sus), e - now,
-                        d_info["min"] * 60.0, (d_info.get("hist_max") or d_info["min"]) * 60.0, d_info["hist_n"])
+                di = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val)
+                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES:
+                    cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
                     if hit:
-                        e = now + clamped
+                        e = now + cr
             end = e
         else:
             end = j["t0"] + sus + d * 60 if d is not None else None
