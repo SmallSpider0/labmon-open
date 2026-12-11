@@ -177,10 +177,10 @@ class ParallelPartitionSmallTest(SmallTest):
                     self.assertTrue(nested_state.is_dir())
             self.assertTrue(shard_state.is_dir())
 
-    def test_winjob_spawn_cleanup_guards_and_exited_shard_not_cancelled(self) -> None:
+    def test_winjob_spawn_cleanup_guards_and_cancel_atomicity(self) -> None:
         import threading
 
-        # 1. Windows WinJob 创建失败或 assign 返回 False 必须终止子进程并抛 OSError
+        # 1. Windows WinJob assign 失败必须终止子进程并抛 OSError
         fake_proc = mock.Mock(pid=1234, _handle=99)
         bad_job = mock.Mock(assign=mock.Mock(return_value=False))
         with mock.patch.object(runner._osutil, "is_windows", return_value=True), \
@@ -191,21 +191,57 @@ class ParallelPartitionSmallTest(SmallTest):
         fake_proc.kill.assert_called_once()
         bad_job.close.assert_called_once()
 
-        # 2. WinJob.terminate 返回 False 时即使主进程已退出也返回 cleanup_error；二次调用由守卫去重
+        # 2. _WinJobGuard 缓存首次终止错误且不重复调底层；Windows 取消失败时不入 cancelled_shards
         fail_job = mock.Mock(terminate=mock.Mock(return_value=False))
         guard = runner._WinJobGuard(fail_job)
-        done_proc = mock.Mock(pid=55, poll=mock.Mock(return_value=0))
-        with mock.patch.object(runner.os, "name", "nt"):
-            err1 = runner._terminate_process_group(done_proc, win_job=guard)
-            err2 = runner._terminate_process_group(done_proc, win_job=guard)
-        self.assertIsNotNone(err1)
-        self.assertIsNone(err2)
-
-        # 3. 已以非零码 42 退出的分片绝不被 _cancel_active_shards 记入 cancelled_shards
         ev, lock, cancelled = threading.Event(), threading.Lock(), set()
-        exited_proc = mock.Mock(pid=777, poll=mock.Mock(return_value=42))
-        runner._cancel_active_shards(ev, lock, {1: (exited_proc, None)}, cancelled)
+        win_proc = mock.Mock(pid=55, poll=mock.Mock(side_effect=[None, 42, 42]), wait=mock.Mock(return_value=42))
+        with mock.patch.object(runner.os, "name", "nt"):
+            runner._cancel_active_shards(ev, lock, {1: {"proc": win_proc, "win_job": guard, "sigterm_sent": False}}, cancelled)
+            err2 = runner._terminate_process_group(win_proc, win_job=guard)
         self.assertNotIn(1, cancelled)
+        self.assertIsNotNone(err2)
+        self.assertEqual(fail_job.terminate.call_count, 1)
+
+        # 3. 共享 sigterm_sent 阻止重复发 SIGTERM；已以 rc=42 退出分片不入 cancelled_shards
+        ev2, cancelled2 = threading.Event(), set()
+        exited = mock.Mock(pid=777, poll=mock.Mock(return_value=42))
+        already_sent = mock.Mock(pid=888, poll=mock.Mock(return_value=None))
+        entries = {
+            1: {"proc": exited, "win_job": None, "sigterm_sent": False},
+            2: {"proc": already_sent, "win_job": None, "sigterm_sent": True},
+        }
+        with mock.patch.object(runner.os, "name", "posix"), mock.patch.object(runner.os, "kill") as mkill:
+            runner._cancel_active_shards(ev2, lock, entries, cancelled2)
+        self.assertEqual(cancelled2, set())
+        mkill.assert_not_called()
+
+    def test_shard_log_read_oserror_records_io_error_and_preserves_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="labmon-ioerr-") as td:
+            sdir = Path(td)
+            fake_proc = mock.Mock(pid=999, wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0))
+            real_read_text = Path.read_text
+
+            def _fake_spawn(_cmd, _fh, _kw):
+                (sdir / "report.json").write_text(runner.json.dumps({"ok": True, "tests": [{"id": "m.A.t1", "status": "passed"}]}), encoding="utf-8")
+                return fake_proc, None
+
+            def _boom_on_log(self_p: Path, *a, **kw) -> str:
+                if self_p.name == "output.log":
+                    raise PermissionError("log unreadable")
+                return real_read_text(self_p, *a, **kw)
+
+            with mock.patch.object(runner, "_spawn_shard_process", side_effect=_fake_spawn), \
+                 mock.patch.object(runner, "_terminate_process_group", return_value=None), \
+                 mock.patch.object(Path, "read_text", _boom_on_log):
+                res = runner._run_shard_subprocess(
+                    shard_index=0, shard_dir=sdir, manifest={"allowed_ids": ["m.A.t1"]},
+                    disable_resources=(), worker_timeout=10.0,
+                )
+            self.assertIsNotNone(res["io_error"])
+            self.assertIn("log unreadable", res["io_error"])
+            self.assertIsInstance(res["report"], dict)
+            self.assertTrue(runner._is_shard_failed(res))
 
 
 class ParallelRunnerLargeTest(LargeTest):

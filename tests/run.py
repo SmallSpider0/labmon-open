@@ -913,25 +913,31 @@ def _wait_pgid_gone(proc: subprocess.Popen[Any], pgid: int, timeout_s: float) ->
 
 
 class _WinJobGuard:
-    """线程安全的 WinJob 一次性终止/关闭守卫，防止取消线程与执行线程双关误报。"""
+    """线程安全的 WinJob 一次性终止/关闭守卫，缓存首次终止错误并防双关误报。"""
 
     def __init__(self, job: Any) -> None:
         self._job = job
         self._lock = threading.Lock()
         self._closed = False
+        self._terminated = False
+        self._term_error: str | None = None
 
     def terminate(self, exit_code: int = 1) -> str | None:
         with self._lock:
+            if self._terminated:
+                return self._term_error
             if self._closed or self._job is None:
                 return None
+            self._terminated = True
             self._closed = True
             try:
                 ok = bool(self._job.terminate(exit_code=exit_code))
             except Exception as exc:
-                return f"WinJob.terminate 异常：{exc}"
-            if not ok:
-                return "WinJob.terminate 返回 False"
-            return None
+                self._term_error = f"WinJob.terminate 异常：{exc}"
+            else:
+                if not ok:
+                    self._term_error = "WinJob.terminate 返回 False"
+            return self._term_error
 
     def close(self) -> None:
         with self._lock:
@@ -942,6 +948,20 @@ class _WinJobGuard:
                 self._job.close()
             except Exception:
                 pass
+
+
+def _claim_sigterm(procs_lock: threading.Lock | None, entry: dict[str, Any]) -> bool:
+    """原子认领单个分片的首次优雅 SIGTERM 发送权，确保全生命周期最多发送一次。"""
+    if procs_lock is not None:
+        with procs_lock:
+            if entry["sigterm_sent"]:
+                return False
+            entry["sigterm_sent"] = True
+            return True
+    if entry["sigterm_sent"]:
+        return False
+    entry["sigterm_sent"] = True
+    return True
 
 
 def _terminate_process_group(
@@ -1199,7 +1219,7 @@ def _run_shard_subprocess(
     worker_timeout: float,
     cancel_event: threading.Event | None = None,
     procs_lock: threading.Lock | None = None,
-    active_procs: dict[int, tuple[subprocess.Popen[Any], _WinJobGuard | None]] | None = None,
+    active_procs: dict[int, dict[str, Any]] | None = None,
     cancelled_shards: set[int] | None = None,
 ) -> dict[str, Any]:
     """在独立临时目录与独立进程组/WinJob 中执行单个分片并回收结果（保留调用者 cwd）。"""
@@ -1240,21 +1260,29 @@ def _run_shard_subprocess(
                             cancelled_shards.add(shard_index)
                         return _make_shard_result(shard_index, allowed_ids, cancelled=True)
                     proc, win_job = _spawn_shard_process(cmd, log_fh, popen_kwargs)
-                    active_procs[shard_index] = (proc, win_job)
+                    proc_entry: dict[str, Any] = {"proc": proc, "win_job": win_job, "sigterm_sent": False}
+                    active_procs[shard_index] = proc_entry
             else:
                 proc, win_job = _spawn_shard_process(cmd, log_fh, popen_kwargs)
+                proc_entry = {"proc": proc, "win_job": win_job, "sigterm_sent": False}
 
             try:
                 returncode = proc.wait(timeout=worker_timeout if worker_timeout > 0 else None)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                cleanup_error = _terminate_process_group(proc, win_job=win_job, graceful_main_first=True)
+                claimed = _claim_sigterm(procs_lock, proc_entry)
+                cleanup_error = _terminate_process_group(
+                    proc, win_job=win_job, graceful_main_first=True, skip_initial_sigterm=not claimed,
+                )
                 returncode = proc.poll()
             finally:
                 if procs_lock is not None and active_procs is not None:
                     with procs_lock:
                         active_procs.pop(shard_index, None)
-                err2 = _terminate_process_group(proc, win_job=win_job)
+                        already_sigtermed = bool(proc_entry["sigterm_sent"])
+                else:
+                    already_sigtermed = bool(proc_entry["sigterm_sent"])
+                err2 = _terminate_process_group(proc, win_job=win_job, skip_initial_sigterm=already_sigtermed)
                 if cleanup_error is None and err2 is not None:
                     cleanup_error = err2
                 if win_job is not None:
@@ -1275,11 +1303,10 @@ def _run_shard_subprocess(
             report = None
     log_text = ""
     io_error: str | None = None
-    if log_path.is_file():
-        try:
-            log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            io_error = f"读取分片输出日志失败：{exc}"
+    try:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        io_error = f"读取分片输出日志失败：{exc}"
 
     was_targeted = False
     if procs_lock is not None and cancelled_shards is not None:
@@ -1378,17 +1405,20 @@ def _aggregate_parallel_report(
 def _cancel_active_shards(
     cancel_event: threading.Event,
     procs_lock: threading.Lock,
-    active_procs: dict[int, tuple[subprocess.Popen[Any], _WinJobGuard | None]],
+    active_procs: dict[int, dict[str, Any]],
     cancelled_shards: set[int],
 ) -> None:
-    """父进程中断或 failfast 时阻止启动新分片，仅发一次优雅 SIGTERM 后再按截止时间升级强杀。"""
+    """父进程中断或 failfast 时阻止启动新分片，共享 sigterm_sent 状态仅发一次优雅 SIGTERM 后再升级强杀。"""
     cancel_event.set()
     with procs_lock:
         items = list(active_procs.items())
     signaled: list[tuple[int, subprocess.Popen[Any], _WinJobGuard | None]] = []
     if os.name == "posix":
-        for idx, (p, wj) in items:
+        for idx, entry in items:
+            p, wj = entry["proc"], entry["win_job"]
             if p.poll() is not None:
+                continue
+            if not _claim_sigterm(procs_lock, entry):
                 continue
             try:
                 os.kill(p.pid, signal.SIGTERM)
@@ -1400,11 +1430,22 @@ def _cancel_active_shards(
         for _idx, p, wj in signaled:
             _terminate_process_group(p, grace_s=0.5, win_job=wj, skip_initial_sigterm=True)
         return
-    for idx, (p, wj) in items:
+    for idx, entry in items:
+        p, wj = entry["proc"], entry["win_job"]
         if p.poll() is not None:
             continue
-        with procs_lock:
-            cancelled_shards.add(idx)
+        cancel_ok = False
+        if wj is not None:
+            cancel_ok = wj.terminate(exit_code=1) is None
+        else:
+            try:
+                p.terminate()
+                cancel_ok = True
+            except OSError:
+                cancel_ok = False
+        if cancel_ok:
+            with procs_lock:
+                cancelled_shards.add(idx)
         _terminate_process_group(p, grace_s=0.5, win_job=wj)
 
 
@@ -1440,7 +1481,7 @@ def _execute_parallel_shards(
 
     cancel_event = threading.Event()
     procs_lock = threading.Lock()
-    active_procs: dict[int, tuple[subprocess.Popen[Any], Any]] = {}
+    active_procs: dict[int, dict[str, Any]] = {}
     cancelled_shards: set[int] = set()
     in_main = threading.current_thread() is threading.main_thread()
     prev_sigterm = None
