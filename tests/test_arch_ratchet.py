@@ -195,6 +195,9 @@ def check_arch_budget(actual: RuleViolations, budget: RuleViolations) -> list[st
 class ArchRatchetTest(SmallTest):
     """AST 模块分层守卫、防换边棘轮与打包配置一致性测试。"""
 
+    # 首次运行需冷解析全仓 60+ 个 labmon/*.py AST，适当放宽单测截止时间以兼容慢机 CI
+    TEST_DEADLINE_S = 15.0
+
     def test_repo_arch_ratchet(self) -> None:
         top_edges, func_edges = scan_import_graphs(ROOT)
         actual = collect_layer_violations(top_edges, func_edges)
