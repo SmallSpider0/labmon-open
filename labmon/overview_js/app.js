@@ -306,7 +306,13 @@ document.addEventListener("change", e => {               // 批量续租的勾�
   if ("cf" in d) return cfgInput(t, "change");                      // 项目配置表单：开关、取色选定、日期框
   if ("gd" in d) return gdSet({id: d.gd, on: t.checked});
   if ("acsw" in d && canOps()) { autoEnsureDraft(); ACFG.draft[d.acsw] = t.checked; return autoSyncSave(); }
-  if (["host", "who", "to", "ncat", "nres"].includes(d.lg)) return logSet({[d.lg]: t.value});
+  if (d.lg === "cat") {
+    const ch = {cat: t.value};
+    if (t.value === "notify") { ch.host = ""; ch.who = ""; }
+    else { ch.to = ""; ch.ncat = ""; ch.nres = ""; }
+    return logSet(ch);
+  }
+  if (["days", "host", "who", "to", "ncat", "nres"].includes(d.lg)) return logSet({[d.lg]: t.value});
   if ("pack" in d && POP) { POP.ack = t.checked; return render(false); }
   if ("wack" in d && FWIZ) { FWIZ.ack = t.checked; return render(false); }
   if (t.id === "fwgpus" && FWIZ) {
@@ -480,11 +486,15 @@ document.addEventListener("click", e => {
   const wq = e.target.closest?.("[data-when]");
   if (wq) { if (POP) { whenTap(wq.dataset); render(false); } return; }     // 时刻的小签
   const lg = e.target.closest?.("button[data-lg]");
-  if (lg) {                                      // 记录页：去掉一个筛选、全部清除、加载更早
+  if (lg) {                                      // 记录页：切换视图、去掉一个筛选、全部清除、加载更早
     if (lg.disabled) return;
     const k = lg.dataset.lg;
-    if (k === "rm") return logSet({[lg.dataset.k]: ""});
-    if (k === "clear") { LGQ = null; const cur = route().f || {}; return nav(cur.cat === "notify" ? "#/log?cat=notify" : "#/log"); }
+    if (k === "view") return logSet({view: lg.dataset.v});
+    if (k === "rm") {
+      const rmK = lg.dataset.k;
+      return logSet(rmK === "cat" ? {cat: "", to: "", ncat: "", nres: ""} : {[rmK]: ""});
+    }
+    if (k === "clear") { LGQ = null; const cur = route().f || {}; return nav(cur.view && cur.view !== "key" ? logHref({view: cur.view}) : "#/log"); }
     if (k === "more" && LOG?.rows?.length && !LOG.busy) { lg.disabled = true; return logLoad(route().f, "old"); }
     return;
   }
@@ -495,7 +505,7 @@ document.addEventListener("click", e => {
   const rf = e.target.closest?.("[data-rf]");
   if (rf) return route().kind === "log" ? logSet({host: rf.dataset.rf}) : nav(logHref({host: rf.dataset.rf}));   // 记录里的服务器小签：只看它的
   const rto = e.target.closest?.("[data-rto]");
-  if (rto) return route().kind === "log" ? logSet({cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
+  if (rto) return route().kind === "log" ? logSet({view: "", cat: "notify", to: rto.dataset.rto, host: "", who: ""}) : nav(logHref({cat: "notify", to: rto.dataset.rto}));   // 推送记录里的目标成员小签：只看发给这人的
   const dn = e.target.closest?.("[data-dnav]");
   if (dn) return stepDrw(+dn.dataset.dnav);
   const rt = e.target.closest?.("[data-rtab]");

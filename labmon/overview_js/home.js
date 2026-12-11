@@ -1,8 +1,16 @@
 /* ---------- 记录 ---------- */
-// 筛选（分类、服务器、人、关键字）都在地址里，刷新、分享照样打开；改筛选只换地址、不记历史。
-// 分类是顶栏的选项卡（带条数），搜索边打边筛；按天分组，先取 LOGN 条，往下「加载更早」再取
+// 筛选（主视图、分类、时间窗、服务器、人、关键字）都在地址里，刷新、分享照样打开；改筛选只换地址、不记历史。
+// 顶栏收敛为 4 个高频主视图（默认关键动态，排除高频 wait 噪音；全部原始可查全量），细分分类收进下拉（带当前视图下条数），#939
 const LOGN = 200, LOG_CATS_TTL_MS = 60000;
-let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
+const LOG_VIEWS = [["key", "关键动态"], ["alerts", "异常与提醒"], ["ops", "运维与变更"], ["all", "全部原始"]];
+const LOG_DAYS = [["1", "近 24 小时"], ["7", "近 7 天"], ["30", "近 30 天"]];
+const logEffView = f => f.view || (f.cat ? "all" : "key");
+const logSince = (f, j) => (j && typeof j.since === "number" && j.since > 0)
+  ? j.since
+  : f.since ? (+f.since || 0)
+  : f.days ? Math.max(0, Math.floor(Date.now() / 60000) * 60 - (+f.days || 0) * 86400)
+  : 0;
+let LOG = null, LGQ = null, LGT = null; // LOG：当前筛选取到的记录 {key, rows, cats, views, view, since, catsAt, more, busy, gen, err, stale}；LGQ：搜索框里的字；LGT：停手再筛的计时
 const rowKey = e => e.nid
   ? `${e.t}|${e.kind}|${e.nid}`
   : `${e.t}|${e.kind}|${e.host || ""}|${e.to || ""}|${e.category || ""}|${e.result || ""}|${e.code || ""}|${e.msg}|${e.detail || ""}|${e.reason || e.error || ""}`;
@@ -10,7 +18,7 @@ const logHref = f => { const q = new URLSearchParams(Object.entries(f).filter(([
 async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是采集了新的一轮（新的接在前面），"old" 是加载更早
   const L = LOG, q = {...f, limit: LOGN};
   if (mode === "old") q.before = L.rows.at(-1).t + 1;          // 同一秒的可能跨页：含上这一秒、去重
-  else if (mode !== "new" || !L.cats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)) q.cats = 1;  // 换筛选或每 60s 限频刷新分类统计，避免每 15s 全扫（#519）
+  else if (mode !== "new" || !L.cats || (Date.now() - (L.catsAt || 0) >= LOG_CATS_TTL_MS)) q.cats = 1;  // 换筛选或每 60s 限频刷新计数，避免每 15s 全扫（#519）
   const qs = new URLSearchParams(q).toString();
   if (!mode) etagClear("log:" + qs);                           // 换筛选时 L.rows 仍是旧筛选的淡显数据，清旧 ETag 确保 A→B→A 不因 304 误留 B 的列表
   L.busy = true; L.gen = D.generated;
@@ -18,14 +26,24 @@ async function logLoad(f, mode) {      // mode：空是换了筛选，"new" 是�
   try {
     const res = await etagFetch("records.json?" + qs, "log:" + qs, {retry: true});
     if (res.notModified) {
-      unchanged = true;
+      const minT = logSince(f);
+      if (minT && L.rows?.some(e => e.t < minT)) {
+        L.rows = L.rows.filter(e => e.t >= minT);
+        L.since = minT;
+      } else {
+        unchanged = true;
+      }
       if (q.cats) L.catsAt = Date.now();
       L.err = null;
     } else {
-      const j = res.body, seen = new Set(), all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
-      L.rows = all.filter(e => !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      const j = res.body, minT = logSince(f, j), seen = new Set();
+      const all = mode === "old" ? [...L.rows, ...j.rows] : mode === "new" ? [...j.rows, ...L.rows] : j.rows;
+      L.rows = all.filter(e => (!minT || e.t >= minT) && !seen.has(rowKey(e)) && seen.add(rowKey(e))).sort((a, b) => b.t - a.t);
+      L.since = minT;
       if (mode !== "new") L.more = j.more;
+      if (j.view) L.view = j.view;
       if (j.cats) { L.cats = j.cats; L.catsAt = Date.now(); }
+      if (j.views) L.views = j.views;
       L.err = null;
     }
   } catch (e) { L.err = "记录读不了：" + (e.message || e); L.rows ||= []; }
@@ -38,19 +56,29 @@ function logSet(ch) {
   if (!("q" in ch) || ch.q !== (LGQ ?? "").trim()) LGQ = null;       // 打字触发的保留原样（含末尾空格），别处改的以地址为准
   if (document.activeElement?.id === "lgq") FFOCUS = "lgq";
   clearTimeout(LGT);
-  nav(logHref({...route().f, ...ch}));
+  const cur = route().f || {}, nxt = {...cur, ...ch};
+  if (nxt.cat && !("view" in ch) && !nxt.view) {
+    const eff = logEffView(cur);                                     // 从默认关键动态选细分分类时显式保留当前有效主视图，避免隐式退回 all（#939）
+    if (eff && eff !== "all") nxt.view = eff;
+  }
+  if (!nxt.cat && nxt.view === "key") delete nxt.view;               // 无 cat 时默认即 key，保持 #/log 地址简洁
+  nav(logHref(nxt));
 }
-// 顶栏的分类选项卡：条数是同样筛选（服务器、人、关键字）下各分类的，没有记录的分类不列
+// 顶栏主视图选项卡：收敛为 4 个高频视角（默认关键动态，全部原始保留全量，#939），条数是同样筛选（服务器、人、时间窗、关键字）下各主视图可见条数
 function logTabs(f) {
-  const c = LOG?.cats, all = c && Object.values(c).reduce((a, b) => a + b, 0);
-  const tabs = [["", "全部", all], ...(D.event_cats || []).map(([k, n]) => [k, n, c?.[k] || 0])].filter(([k, , n]) => !k || !c || n || k === f.cat);
-  const tabF = k => {
-    const nxt = {...f, cat: k};
-    if (k !== "notify") { delete nxt.to; delete nxt.ncat; delete nxt.nres; }
-    else { delete nxt.host; delete nxt.who; }
+  const vs = LOG?.views, eff = logEffView(f);
+  const tabF = v => {
+    const nxt = {...f};
+    if (v === "key") delete nxt.view;
+    else nxt.view = v;
+    delete nxt.cat; delete nxt.to; delete nxt.ncat; delete nxt.nres;
     return nxt;
   };
-  return `<nav class="ftabs lgtabs">${tabs.map(([k, n, ct]) => `<a class="ftab${(f.cat || "") === k ? " on" : ""}" href="${esc(logHref(tabF(k)))}">${esc(n)}${c ? `<span class="ct">${ct}</span>` : ""}</a>`).join("")}</nav>`;
+  return `<nav class="ftabs lgtabs">${LOG_VIEWS.map(([v, n]) => {
+    const on = !f.cat && eff === v;
+    const ct = vs ? (vs[v] || 0) : null;
+    return `<a class="ftab${on ? " on" : ""}" href="${esc(logHref(tabF(v)))}">${esc(n)}${ct != null ? `<span class="ct">${ct}</span>` : ""}</a>`;
+  }).join("")}</nav>`;
 }
 const dayName = t => { const d = new Date(t * 1000), n = new Date(); return (d.toDateString() === n.toDateString() ? "今天 · " : "") + `${tsMD(t)} 周${"日一二三四五六"[d.getDay()]}`; };
 const LOGKEEP = "问题报告、掉线与恢复、平台操作、登录退出、主机清单与人员的改动、租期、保活守护、共享盘告警、看板自身的采集出错保留一年；队列、worker 与推送审计记录保留 30 天。";
@@ -99,12 +127,19 @@ function logSync(f) {
 function logPage(f) {
   if (!LIVE) return `<div class="card"><div class="empty">记录要经看板服务（labmon serve）打开才看得到。</div></div>`;
   const key = new URLSearchParams(f).toString();
-  if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
+  if (LOG?.key !== key) { LOG = {key, rows: LOG?.rows || null, cats: LOG?.cats, views: LOG?.views, stale: !!LOG?.rows}; logLoad(f); }    // 换筛选时先淡显旧的，不闪「读取中」
   else if (LOG.gen !== D.generated && !LOG.busy) logLoad(f, "new");
-  const L = LOG, F = D.fleet, isNotify = f.cat === "notify";
+  const L = LOG, F = D.fleet, isNotify = f.cat === "notify", effView = logEffView(f);
   const opt = (v, name, on) => `<option value="${esc(v)}"${on ? " selected" : ""}>${esc(name)}</option>`;
   const sel = (k, ico, all, opts) => `<label class="lgsel${f[k] ? " on" : ""}">${icon(ico)}<select data-lg="${k}" aria-label="${all}">${opt("", all)}${opts}</select>${icon("chev")}</label>`;
   const chip = (k, ico, text) => `<button class="lgchip" data-lg="rm" data-k="${k}" aria-label="去掉筛选：${esc(text)}">${icon(ico)}${esc(text)}${icon("x")}</button>`;
+  const catList = (D.event_cats || []).filter(([k]) => !L.cats || (L.cats[k] || 0) > 0 || k === f.cat);
+  const catLabel = k => (D.event_cats || []).find(x => x[0] === k)?.[1] || k;
+  const catSel = sel("cat", "list", "全部分类", catList.map(([k, nm]) => opt(k, L.cats ? `${nm}（${L.cats[k] || 0}）` : nm, f.cat === k)).join(""));
+  const daysOpts = [...LOG_DAYS];
+  if (f.days && !daysOpts.some(x => x[0] === f.days)) daysOpts.push([f.days, `近 ${f.days} 天`]);
+  const daysSel = sel("days", "clock", "全部时间", daysOpts.map(([v, nm]) => opt(v, nm, f.days === v)).join(""));
+  const daysLabel = v => daysOpts.find(x => x[0] === v)?.[1] || `近 ${v} 天`;
   let filtersHtml = "", on = [];
   if (isNotify) {
     const rawAccs = (D.accounts || (ACC?.users?.users || []).map(u => ({name: u.name, person: u.fleet_person})))
@@ -115,10 +150,13 @@ function logPage(f) {
     const ncats = pushCatsFor(!!ME?.admin, {includeExtra: true}).map(c => [c.id, c.label]);
     if (f.ncat && !ncats.some(x => x[0] === f.ncat)) ncats.push([f.ncat, pushCatLabel(f.ncat)]);
     const nresOpts = Object.entries(NOTIFY_RES_LABELS);
-    filtersHtml = (ME?.admin && accs.length ? sel("to", "users", "全部成员", accs.map(([id, nm]) => opt(id, nm, f.to === id)).join("")) : "")
+    filtersHtml = catSel + daysSel
+      + (ME?.admin && accs.length ? sel("to", "users", "全部成员", accs.map(([id, nm]) => opt(id, nm, f.to === id)).join("")) : "")
       + sel("ncat", "bell", "全部推送类别", ncats.map(([id, nm]) => opt(id, nm, f.ncat === id)).join(""))
       + sel("nres", "sliders", "全部状态", nresOpts.map(([id, nm]) => opt(id, nm, f.nres === id)).join(""));
     on = [
+      f.cat && chip("cat", "list", catLabel(f.cat)),
+      f.days && chip("days", "clock", daysLabel(f.days)),
       f.to && chip("to", "users", accMap.get(f.to) || f.to),
       f.ncat && chip("ncat", "bell", pushCatLabel(f.ncat)),
       f.nres && chip("nres", "sliders", NOTIFY_RES_LABELS[f.nres] || f.nres),
@@ -130,21 +168,40 @@ function logPage(f) {
     if (f.host && !hosts.some(x => x[0] === f.host)) hosts.push([f.host, f.host]);         // 已不在清单里的服务器
     const people = Object.keys(fops().people || {}).sort(byName);
     if (f.who && !people.includes(f.who)) people.push(f.who);
-    filtersHtml = sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))
+    filtersHtml = catSel + daysSel
+      + sel("host", "server", "全部服务器", hosts.map(([id, nm]) => opt(id, nm, f.host === id)).join(""))
       + (people.length ? sel("who", "users", "全部的人", people.map(x => opt(x, x, f.who === x)).join("")) : "");
-    on = [f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]), f.who && chip("who", "users", f.who), f.q && chip("q", "search", `“${f.q}”`)].filter(Boolean);
+    on = [
+      f.cat && chip("cat", "list", catLabel(f.cat)),
+      f.days && chip("days", "clock", daysLabel(f.days)),
+      f.host && chip("host", "server", hosts.find(x => x[0] === f.host)[1]),
+      f.who && chip("who", "users", f.who),
+      f.q && chip("q", "search", `“${f.q}”`),
+    ].filter(Boolean);
   }
   const hasNotifySub = isNotify && !!(f.to || f.ncat || f.nres);
   const n = hasNotifySub ? (L.rows ? (L.more ? `${L.rows.length}+` : L.rows.length) : null)
-    : L.cats && (f.cat ? L.cats[f.cat] || 0 : Object.values(L.cats).reduce((a, b) => a + b, 0));
+    : f.cat ? (L.cats ? L.cats[f.cat] || 0 : null)
+    : (L.views ? L.views[effView] || 0 : (L.cats ? Object.values(L.cats).reduce((a, b) => a + b, 0) : null));
+  const hiddenWaits = !f.cat && L.views ? Math.max(0, (L.views.all || 0) - (L.views.key || 0)) : 0;
   let s = `<div class="lgbar">
     <label class="lgq">${icon("search")}<input id="lgq" type="search" placeholder="${isNotify ? "搜索推送正文、类别或原因" : "搜索记录里的文字"}" value="${esc(LGQ ?? f.q ?? "")}" aria-label="搜索记录" autocomplete="off"></label>
     ${filtersHtml}
     <span class="sp"></span><span class="sm mut nw">${n != null && !L.stale ? `共 ${n} 条 ` : ""}${helpTip("log_keep")}</span></div>`;
   if (on.length) s += `<div class="lgon"><span class="sm mut">筛选</span>${on.join("")}<button class="lglink" data-lg="clear">全部清除</button></div>`;
+  if (hiddenWaits > 0 && !L.stale && (effView === "key" || effView === "all")) {
+    s += effView === "key"
+      ? `<div class="lgnote"><span class="sm mut">默认关键动态已隐藏 ${hiddenWaits} 条高频队列等待</span><button class="lglink" data-lg="view" data-v="all">查看全部原始</button></div>`
+      : `<div class="lgnote"><span class="sm mut">当前包含 ${hiddenWaits} 条高频队列等待</span><button class="lglink" data-lg="view" data-v="key">回到关键动态</button></div>`;
+  }
   s += `<div class="card rlog${L.stale ? " stale" : ""}">`;
   if (!L.rows) return s + `<div class="empty">读取中…</div></div>`;
-  if (!L.rows.length) s += `<div class="empty" style="padding:14px 0">${key ? "没有符合筛选的记录。" : "还没有记录。"}</div>`;
+  if (!L.rows.length) {
+    const emptyHint = hiddenWaits > 0 && effView === "key"
+      ? `没有关键记录（另有 ${hiddenWaits} 条队列等待，可点上方「查看全部原始」查看）。`
+      : (key ? "没有符合筛选的记录。" : "还没有记录。");
+    s += `<div class="empty" style="padding:14px 0">${emptyHint}</div>`;
+  }
   s += `<div id="lglist" data-own>${MORPH_OK ? "" : logDays(f).map(d => logBlock(d, f)).join("")}</div>`;   // 列表由 render 之后的 logSync 填；DOM 桩里没有真 DOM，直接内联
   if (L.more) s += `<div class="lgmore"><button class="btn" data-lg="more" ${L.busy ? "disabled" : ""}>${L.busy ? "读取中…" : "加载更早"}</button></div>`;
   if (L.err) s += `<div class="rn-err">${esc(L.err)}</div>`;

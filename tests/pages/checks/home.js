@@ -457,7 +457,8 @@ module.exports = function register(ctx) {
     const popHtml = el(adm, "view").innerHTML;
     has(popHtml, "处置回执 · R-a", "管理员可打开处置弹窗");
     has(popHtml, 'data-rtriage="save" data-rid="R-a"', "弹窗含保存按钮");
-    const optOrder = [...popHtml.matchAll(/<option value="([a-z_]+)"/g)].map(m => m[1]).join(",");
+    const rtSel = (popHtml.match(/<select data-pop-field="status">([\s\S]*?)<\/select>/) || [])[1] || "";
+    const optOrder = [...rtSel.matchAll(/<option value="([a-z_]+)"/g)].map(m => m[1]).join(",");
     ok(optOrder === "accepted,fixed,deployed,closed,duplicate,out_of_scope,wontfix,need_info", "下拉按生命周期列全部 8 种：" + optOrder);
     has(popHtml, "已修复、已部署随合并与部署自动推进", "弹窗说明自动推进的两种");
     // 全部记录中 report_triage 审计行与同 report_id 的原报告相邻时，不得合并为同一行导致分类/回执/改处置按钮丢失
@@ -481,6 +482,64 @@ module.exports = function register(ctx) {
     has(uout, "#379", "普通用户可见关联单号");
     has(uout, ">待处理</span>", "普通用户可见待处理");
     ok(!uout.includes("data-rtriage="), "普通用户不得出现处置按钮");
+  });
+  t("overview", "#939 记录页默认关键动态、四主视图顶栏、分类/时间窗下拉与跨交错 wait 聚合", () => {
+    const keyRows = [
+      {t: NOW - 10, kind: "host_down", host: "srv-a", msg: "srv-a 掉线"},
+      {t: NOW - 20, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
+    ];
+    const ctx = ovCtx(OV, keyRows);
+    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    const tabsHtml = run(ctx, 'LOG = {key: "", rows: ' + JSON.stringify(keyRows) + ', cats: {link: 1, queue: 1}, views: {key: 2, alerts: 2, ops: 0, all: 52}, view: "key", gen: D.generated}; logTabs({})');
+    has(tabsHtml, "关键动态", "顶栏含关键动态");
+    has(tabsHtml, "异常与提醒", "顶栏含异常与提醒");
+    has(tabsHtml, "运维与变更", "顶栏含运维与变更");
+    has(tabsHtml, "全部原始", "顶栏含全部原始");
+    ok((tabsHtml.match(/<a class="ftab/g) || []).length === 4, "顶栏收敛为 4 个主视图");
+    const out = run(ctx, 'logPage({})');
+    clean(out, "#939 默认关键动态");
+    has(out, 'data-lg="cat"', "工具栏含分类下拉");
+    has(out, 'data-lg="days"', "工具栏含时间窗下拉");
+    has(out, "已隐藏 50 条高频队列等待", "展示被过滤的高频等待数");
+    has(out, 'data-lg="view" data-v="all"', "一键切换全部原始入口");
+    const allOut = run(ctx, 'LOG.key = "view=all"; LOG.view = "all"; logPage({view: "all"})');
+    has(allOut, 'data-lg="view" data-v="key"', "全部原始视图可一键回到关键动态");
+    const grp = run(ctx, `recGroup([
+      {t: ${NOW - 10}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡1"},
+      {t: ${NOW - 20}, kind: "wait", host: "srv-b", project: "proj-a", msg: "等卡2"},
+      {t: ${NOW - 30}, kind: "wait", host: "srv-a", project: "proj-a", msg: "等卡3"},
+      {t: ${NOW - 40}, kind: "dep", host: "srv-a", project: "proj-a", msg: "依赖死锁"},
+    ])`);
+    ok(grp.length === 3 && grp[0].rows.length === 2 && grp[1].rows.length === 1 && grp[2].rows[0].kind === "dep",
+      "同日同主机同项目 wait 跨多机交错聚合且不打乱高价值事件：" + JSON.stringify(grp.map(g => g.rows.length)));
+  });
+  ta("overview", "#939 切换细分分类保留有效主视图与时间窗增量刷新裁剪过期记录", async () => {
+    const ctx = ovCtx(OV, []);
+    run(ctx, 'ME = {name: "boss", admin: true, write: true, ops: true, own: [], hosts: [], entry: "lan"}');
+    // 1. 从默认关键动态（无显式 view）选队列分类，显式保留 view=key；清分类回到简洁 #/log
+    run(ctx, 'location.hash = "#/log"; logSet({cat: "queue"})');
+    let h1 = run(ctx, "location.hash");
+    ok(h1.includes("cat=queue") && h1.includes("view=key"), "默认关键动态选细分分类应保留 view=key：" + h1);
+    run(ctx, 'logSet({cat: ""})');
+    ok(run(ctx, "location.hash") === "#/log", "清除分类后回到简洁 #/log：" + run(ctx, "location.hash"));
+    // 2. 从旧链接 #/log?cat=queue 改主机筛选不强塞 view=key，保留旧链接 all 语义
+    run(ctx, 'location.hash = "#/log?cat=queue"; logSet({host: "srv-a"})');
+    let h2 = run(ctx, "location.hash");
+    ok(h2.includes("cat=queue") && h2.includes("host=srv-a") && !h2.includes("view=key"), "旧 cat 链接加筛选应保留 all 语义：" + h2);
+    // 3. 时间窗增量刷新（mode="new"）剔除已滑出窗口下界的旧行，同时保留仍在窗口内的更早分页行
+    const winStart = NOW - 86400;
+    run(ctx, `location.hash = "#/log?days=1"; LOG = {key: "days=1", rows: [
+      {t: ${winStart + 600}, kind: "host_down", host: "srv-a", msg: "窗口内分页行"},
+      {t: ${winStart - 120}, kind: "host_down", host: "srv-a", msg: "已滑出窗口旧行"},
+    ], cats: {link: 2}, views: {key: 2, all: 2}, catsAt: Date.now(), more: true, gen: D.generated - 1};`);
+    run(ctx, `etagFetch = async () => ({notModified: false, body: {
+      rows: [{t: ${NOW - 10}, kind: "op_done", host: "srv-a", msg: "刚来的新行"}],
+      since: ${winStart}, more: false, view: "key", cats: {link: 1, op: 1}, views: {key: 2, all: 2}
+    }});`);
+    await run(ctx, 'logLoad({days: "1"}, "new")');
+    const msgs = run(ctx, "LOG.rows.map(r => r.msg)");
+    ok(msgs.includes("刚来的新行") && msgs.includes("窗口内分页行") && !msgs.includes("已滑出窗口旧行"),
+      "时间窗增量刷新应剔除过期行并保留窗口内分页行：" + JSON.stringify(msgs));
   });
   t("overview", "#812 记录页独立「推送」分类色标、中文类别 tag 徽标、筛选栏与角色可见性", () => {
     const nRows = [

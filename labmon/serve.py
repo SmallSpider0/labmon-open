@@ -50,7 +50,7 @@
     /p/<id>/                看板（id 是登记的项目 id）
     /p/<id>/snapshot.json   快照，页面每 15 秒取一次、原地更新
     /p/<id>/events.json     项目所用主机 30 天内的事件（时间线解释空档）与本项目的存储用量
-    /records.json?cat=&host=&who=&q=&before=&limit=&cats=   记录（overview.records）：新的在前，before 往前翻页；返回 {"rows", "more", "cats"}
+    /records.json?view=&cat=&host=&who=&q=&days=&since=&before=&limit=&cats=   记录（overview.records）：新的在前，无 view/cat 时默认 view=key 过滤高频 wait 噪音，view=all 查全部原始记录，before 往前翻页；返回 {"rows", "more", "view", "cats", "views"}
                                                        （带 cats 时 cats 是不分类、同样筛选下各分类的条数，记录页的选项卡用）
     POST /p/<id>/collect    立即采集一次，返回新快照；离上一轮不到 MIN_GAP 秒时不采，返回现有快照并带 "cached": true
     POST /renew/<主机>/<动作>  预备续租（见 renew.py；管理员、内网入口）：reserve、cancel（取消预备、恢复放行）。
@@ -144,12 +144,13 @@ from . import dist as DI
 from . import service as S
 from .config import ALERT_KEYS, HOSTS_LOCK, ConfigError, active_hosts, all_hosts, cfg_spec, check_future, home_key, host_owner, host_pair, host_shared_users, hosts_file, is_entry, is_other_private_host, is_personal_host, is_pool_id, pool_home, pool_id_of, pools as list_pools, remove_pool, resolve_pool, save_pool, sched_ovr_text, set_fleet_auto, set_host_users, set_sched_ovr, set_weight, sources, \
     stale_limit, user_hosts, STALE_PAD_S, STALE_RUNS
-from .records import (NotifyQuota, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
+from .records import (NotifyQuota, RECORD_VIEWS, REPORT_BATCH, REPORT_KINDS, REPORT_TRIAGE_LABELS, REPORT_TRIAGE_STATUSES, ReportQuota, advance_reports,
                       log_events, project_host_events, records, records_sig, report, report_headers, tell, triage_report)
 from .service import log, notify, rotate_log
 from .state import cached_json, file_sig, snapshot, state_dir
 from . import store as DB
 from .store import usage_sig
+from .util import now as _now
 
 OFFLINE = "本机不在内网：平台与各服务器都连不上，回到内网再操作"
 MIN_GAP = 10                   # 两次“立即采集”至少相隔这么多秒，更频繁的请求直接返回现有快照（页面改了配置后的那次除外）
@@ -2399,24 +2400,82 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         try:
             n, before = min(int(q.get("limit") or 200), 1000), float(q["before"]) if q.get("before") else None
+            since_q = float(q["since"]) if q.get("since") else None
+            days_q = float(q["days"]) if q.get("days") else None
         except ValueError:
-            return self._json(400, {"error": "limit、before 要写数字"})
+            return self._json(400, {"error": "limit、before、since、days 要写数字"})
+        if since_q is not None and since_q < 0:
+            return self._json(400, {"error": "since 不能为负数"})
+        if days_q is not None and not (0 < days_q <= 365):
+            return self._json(400, {"error": "days 要在 0 到 365 之间"})
+        raw_view = q.get("view") or None
+        if raw_view and raw_view not in RECORD_VIEWS:
+            return self._json(400, {"error": f"view 只能是 {'、'.join(RECORD_VIEWS)}"})
         host_q, who_q, q_str, cat, has_cats = q.get("host") or None, q.get("who") or None, q.get("q") or None, q.get("cat") or None, "cats" in q
         to_q, ncat_q, nres_q = q.get("to") or None, q.get("ncat") or None, q.get("nres") or None
+        eff_view = raw_view or ("all" if cat else "key")
+        if since_q is not None:
+            since_ts = since_q
+            since_key: tuple = ("s", since_q)
+        elif days_q is not None:
+            now_min = (int(_now()) // 60) * 60
+            since_ts = max(0.0, now_min - days_q * 86400)
+            since_key = ("d", days_q, now_min)
+        else:
+            since_ts = 0.0
+            since_key = ("all",)
         rec_sig = records_sig()
         vis_lkey, vis_ver = _vis_cache_parts(who)
-        rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, has_cats, to_q, ncat_q, nres_q)
+        rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
         rver = (rec_sig, vis_ver)
         packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
         if packed is None:
-            f = dict(host=host_q, who=who_q, q=q_str, to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
-            cats = Counter() if has_cats else None
-            rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats)
-            ev_v = U.event_view(who)
-            raw = json.dumps({"rows": [ev_v(e) for e in rows[:n]], "more": len(rows) > n, "cats": cats}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            packed = _pack_response(raw)
-            if records_sig() == rec_sig:
-                _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
+            def _build_body(cur_who: U.Ident, cur_rows: list[dict], cur_cats, cur_views) -> bytes:
+                ev_v = U.event_view(cur_who)
+                payload: dict = {
+                    "rows": [ev_v(e) for e in cur_rows[:n]],
+                    "more": len(cur_rows) > n,
+                    "view": eff_view,
+                    "cats": cur_cats,
+                    "views": cur_views,
+                }
+                if since_ts > 0:
+                    payload["since"] = since_ts
+                return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+            for _attempt in range(2):
+                f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
+                         to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
+                cats = Counter() if has_cats else None
+                views = Counter() if has_cats else None
+                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+                cur_vis_ver = _vis_cache_parts(who)[1]
+                if cur_vis_ver != vis_ver:
+                    if cur_vis_ver[2] != vis_ver[2]:
+                        try:
+                            who = U.check(self.headers, "read")
+                        except U.Denied as x:
+                            return self._json(x.code, {"error": x.msg})
+                    rec_sig = records_sig()
+                    vis_lkey, vis_ver = _vis_cache_parts(who)
+                    rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
+                    rver = (rec_sig, vis_ver)
+                    continue
+                packed = _pack_response(_build_body(who, rows, cats, views))
+                if records_sig() == rec_sig and _vis_cache_parts(who)[1] == vis_ver:
+                    _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
+                break
+            else:
+                try:
+                    who = U.check(self.headers, "read")
+                except U.Denied as x:
+                    return self._json(x.code, {"error": x.msg})
+                f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
+                         to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
+                cats = Counter() if has_cats else None
+                views = Counter() if has_cats else None
+                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+                packed = _pack_response(_build_body(who, rows, cats, views))
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_overview_json(self, who: U.Ident, path: str):
