@@ -1451,10 +1451,13 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             if mapped:
                 j["gpus"] = mapped
             gn = matched_j.get("gpu_n")
+            orig_ng = matched_j.get("ngpu")
+            if not (isinstance(orig_ng, int) and not isinstance(orig_ng, bool) and orig_ng >= 0):
+                orig_ng = ng if (isinstance(ng, int) and not isinstance(ng, bool) and ng >= 0) else None
             if isinstance(gn, int) and not isinstance(gn, bool) and gn >= 0:
-                j["gpu_n"] = gn
+                j["gpu_n"] = max(gn, len(raw_gpus_val)) if isinstance(raw_gpus_val, list) else gn
             elif isinstance(raw_gpus_val, list):
-                j["gpu_n"] = len(mapped)
+                j["gpu_n"] = max(len(raw_gpus_val), orig_ng or 0)
             u = matched_j.get("use") if isinstance(matched_j.get("use"), dict) else {}
             if isinstance(u.get("vram"), (int, float)) and not isinstance(u.get("vram"), bool):
                 j["vram"] = u["vram"]

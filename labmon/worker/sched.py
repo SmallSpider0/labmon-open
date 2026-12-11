@@ -2273,10 +2273,14 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
             def _is_cpu_row(h):
                 if h.get("gpu"):
                     return False
-                ng = h.get("ngpu")
-                if isinstance(ng, int) and not isinstance(ng, bool) and ng == 0:
-                    return True
-                return isinstance(h.get("gpus"), list) and len(h["gpus"]) == 0
+                ng, gs = h.get("ngpu"), h.get("gpus")
+                if ng is None and gs is None:
+                    return False
+                if ng is not None and not (isinstance(ng, int) and not isinstance(ng, bool) and ng == 0):
+                    return False
+                if gs is not None and not (isinstance(gs, list) and len(gs) == 0):
+                    return False
+                return True
             if all(_is_cpu_row(h) for h in rows):
                 meta["hist_cpu"] = True
             return meta

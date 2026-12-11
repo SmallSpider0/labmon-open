@@ -807,3 +807,25 @@ class ProgressSkewIntegrationTest(SmallTest):
         j_long = {"id": "x", "gpus": ["9" * 5000]}
         self.assertFalse(C._dur_matches_host(d_gpu, "h1", "h1", work, j_long))
         self.assertFalse(w._gpu_ok(j_long, d_gpu))
+
+    def test_sol_final5_p1_contradictory_cpu_hist_and_p2_enrich_parity(self):
+        base = [{"project": "p1", "name": f"cc_seed{i}", "host": "h1", "gpu": None, "rc": "0",
+                 "min": 50.0, "est_min": 50, "t": 1000 + i, "conc": 1} for i in range(3)]
+        req = {"name": "cc_seed3", "project": "p1", "est_min": 50, "ngpu": 0}
+        for bad_fields in ({"ngpu": 0, "gpus": ["U0"]}, {"ngpu": 1, "gpus": []}, {"ngpu": 0, "gpus": [None]}):
+            d_bad = W.duration([{**r, **bad_fields} for r in base], req, model=None, k=1, host="h1")
+            self.assertNotIn("hist_cpu", d_bad)
+        d_ok = W.duration([{**r, "ngpu": 0, "gpus": []} for r in base], req, model=None, k=1, host="h1")
+        self.assertTrue(d_ok.get("hist_cpu"))
+        # 看板经 _enrich_job_gpu 后与 worker 对畸形/矛盾行保持一致拒绝
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        w = W.Worker.__new__(W.Worker)
+        w.info = {"gpus": gpus_info}
+        for row_extra, ng_in in (({"ngpu": 0, "gpus": [None]}, 0), ({"ngpu": 1, "gpus": []}, 1)):
+            work = {"wst": {"h1": {"status": {"info": {"gpus": gpus_info}, "running": [
+                {"project": "p1", "name": "cc_seed3", "t0": 1000.0, **row_extra},
+            ]}}}}
+            j_col = {"id": "cc_seed3", "status": "running"}
+            eh = C._enrich_job_gpu(j_col, ng_in, {"host": "h1"}, {}, "p1", work)
+            self.assertFalse(C._dur_matches_host(d_ok, eh, "h1", work, j_col))
+            self.assertFalse(w._gpu_ok({"name": "cc_seed3", **row_extra}, d_ok))
