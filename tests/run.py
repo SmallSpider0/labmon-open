@@ -19,13 +19,15 @@ import contextlib
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import unittest.util as _unittest_util
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = Path(__file__).resolve().parent
@@ -36,6 +38,7 @@ from tests.sizes import DISABLE_RESOURCES_ENV, VALID_SIZES, test_size_of  # noqa
 
 NO_HOSTS_PATH = str(TESTS_DIR / "_no_user_hosts.toml")
 ALL_SIZE_BUCKETS: tuple[str, ...] = (*VALID_SIZES, "unclassified")
+SHARD_ISOLATED_ENV = "LABMON_TEST_SHARD_ISOLATED"
 
 
 def parse_size_spec(spec: str) -> tuple[bool, frozenset[str]]:
@@ -310,8 +313,18 @@ class TimedTestResult(unittest.TextTestResult):
 
 
 @contextlib.contextmanager
-def isolated_test_env(disable_resources: Sequence[str] = ()) -> Iterator[Path]:
-    """为单次测试运行注入离线隔离环境变量，结束时释放 SQLite 连接并恢复环境。"""
+def isolated_test_env(
+    disable_resources: Sequence[str] = (),
+    *,
+    state_dir: str | Path | None = None,
+    hosts_path: str | Path | None = None,
+    respect_shard_env: bool = False,
+) -> Iterator[Path]:
+    """为单次测试运行注入离线隔离环境变量，结束时释放 SQLite 连接并恢复环境。
+
+    当显式传入 state_dir 或处于并行分片子进程（LABMON_TEST_SHARD_ISOLATED=1）时，
+    尊重父进程指定的隔离状态目录与 hosts 路径，不再覆写为新的临时目录。
+    """
     managed_keys = (
         "LABMON_STATE",
         "LABMON_HOSTS",
@@ -323,11 +336,26 @@ def isolated_test_env(disable_resources: Sequence[str] = ()) -> Iterator[Path]:
         DISABLE_RESOURCES_ENV,
     )
     saved = {k: os.environ.get(k) for k in managed_keys}
-    tmp_dir = tempfile.TemporaryDirectory(prefix="labmon-test-state-")
-    state_path = Path(tmp_dir.name)
+    in_shard = bool(respect_shard_env and os.environ.get(SHARD_ISOLATED_ENV) == "1")
+    external_state = state_dir if state_dir is not None else (os.environ.get("LABMON_STATE") if in_shard else None)
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if external_state:
+        state_path = Path(external_state)
+        state_path.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="labmon-test-state-")
+        state_path = Path(tmp_dir.name)
+
+    if hosts_path is not None:
+        resolved_hosts = str(hosts_path)
+    elif in_shard and os.environ.get("LABMON_HOSTS"):
+        resolved_hosts = str(os.environ["LABMON_HOSTS"])
+    else:
+        resolved_hosts = NO_HOSTS_PATH
+
     try:
         os.environ["LABMON_STATE"] = str(state_path)
-        os.environ["LABMON_HOSTS"] = NO_HOSTS_PATH
+        os.environ["LABMON_HOSTS"] = resolved_hosts
         os.environ["LABMON_NO_NOTIFY"] = "1"
         os.environ["LABMON_NO_KEYCHAIN"] = "1"
         os.environ["LABMON_LAN"] = "off"
@@ -345,10 +373,11 @@ def isolated_test_env(disable_resources: Sequence[str] = ()) -> Iterator[Path]:
                 store_mod.close_all()
             except Exception:
                 pass
-        try:
-            tmp_dir.cleanup()
-        except OSError:
-            pass
+        if tmp_dir is not None:
+            try:
+                tmp_dir.cleanup()
+            except OSError:
+                pass
         for k, prev in saved.items():
             if prev is None:
                 os.environ.pop(k, None)
@@ -469,7 +498,638 @@ def format_summary_md(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {item['duration_s']:.3f} | `{item['size']}` | {item['status']} | `{item['id']}` |"
             )
+    if report.get("parallel"):
+        par = report["parallel"]
+        cons = "PASS" if par.get("conservation_ok") else "FAIL"
+        lines.insert(
+            7,
+            f"| 并行分片 | {par.get('workers', 1)} workers（完成 {par.get('shards_ok', 0)}/{par.get('shards_total', 0)}，守恒校验 {cons}） |",
+        )
     return "\n".join(lines) + "\n"
+
+
+def _shard_group_key(case: unittest.TestCase) -> str:
+    """为用例生成稳定分片归组键（类级；含模块级 fixture 时归为模块级；loader error 独立）。"""
+    if _is_loader_error(case):
+        return f"__loader_error__:{_safe_test_id(case)}"
+    cls = case.__class__
+    mod_name = cls.__module__
+    mod = sys.modules.get(mod_name)
+    if mod is not None and (
+        callable(getattr(mod, "setUpModule", None))
+        or callable(getattr(mod, "tearDownModule", None))
+    ):
+        return f"mod:{mod_name}"
+    return f"cls:{mod_name}.{cls.__qualname__}"
+
+
+def load_timings(path: str | Path | None) -> dict[str, float]:
+    """从前次测试报告 JSON 或 id->seconds 映射文件加载历史耗时提示。"""
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    timings: dict[str, float] = {}
+    if isinstance(raw, dict):
+        items = raw.get("tests")
+        if isinstance(items, list):
+            for rec in items:
+                if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+                    try:
+                        timings[rec["id"]] = max(0.0, float(rec.get("duration_s", 0.0)))
+                    except (TypeError, ValueError):
+                        pass
+        else:
+            for k, v in raw.items():
+                if isinstance(k, str):
+                    try:
+                        timings[k] = max(0.0, float(v))
+                    except (TypeError, ValueError):
+                        pass
+    return timings
+
+
+def partition_cases(
+    cases: Sequence[unittest.TestCase],
+    workers: int,
+    *,
+    timings: Mapping[str, float] | None = None,
+) -> list[list[str]]:
+    """按稳定测试 ID 与类/模块归组 + LPT 贪心均衡，将用例确定性切分为 <= workers 个分片。"""
+    if not cases:
+        return []
+    n_workers = max(1, int(workers))
+    groups: dict[str, list[str]] = {}
+    for case in cases:
+        gk = _shard_group_key(case)
+        groups.setdefault(gk, []).append(_safe_test_id(case))
+
+    timing_map = timings or {}
+    weighted: list[tuple[float, int, str, list[str]]] = []
+    for gk in sorted(groups):
+        ids = sorted(groups[gk])
+        if timing_map:
+            weight = sum(max(0.01, float(timing_map.get(tid, timing_map.get(gk, 0.05)))) for tid in ids)
+        else:
+            weight = float(len(ids))
+        weighted.append((weight, len(ids), gk, ids))
+
+    weighted.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    bucket_count = min(n_workers, len(weighted))
+    loads = [0.0] * bucket_count
+    counts = [0] * bucket_count
+    shards: list[list[str]] = [[] for _ in range(bucket_count)]
+
+    for weight, cnt, _gk, ids in weighted:
+        target = min(range(bucket_count), key=lambda i: (loads[i], counts[i], i))
+        shards[target].extend(ids)
+        loads[target] += weight
+        counts[target] += cnt
+    return shards
+
+
+def _collect_scope_maps(cases: Sequence[unittest.TestCase]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """收集 strclass -> 用例 ID 列表与 module -> 用例 ID 列表，供类/模块级 skip/error 守恒核对。"""
+    class_to_ids: dict[str, list[str]] = {}
+    module_to_ids: dict[str, list[str]] = {}
+    for case in cases:
+        tid = _safe_test_id(case)
+        if _is_loader_error(case):
+            continue
+        cls = case.__class__
+        class_to_ids.setdefault(_unittest_util.strclass(cls), []).append(tid)
+        module_to_ids.setdefault(cls.__module__, []).append(tid)
+    return class_to_ids, module_to_ids
+
+
+def verify_shard_conservation(
+    expected_ids: Sequence[str],
+    class_to_ids: Mapping[str, Sequence[str]],
+    module_to_ids: Mapping[str, Sequence[str]],
+    shard_results: Sequence[dict[str, Any]],
+    *,
+    failfast: bool = False,
+) -> tuple[bool, list[str]]:
+    """严格校验多进程分片的发现分配、执行覆盖与子进程退出状态 100% 无漏无重。"""
+    errors: list[str] = []
+    expected_list = list(expected_ids)
+    expected_set = set(expected_list)
+    if len(expected_set) != len(expected_list):
+        errors.append(f"父进程发现集合内部存在重复测试 ID（总计 {len(expected_list)}，去重 {len(expected_set)}）")
+
+    matched_seen: set[str] = set()
+    matched_dups: set[str] = set()
+    direct_seen: set[str] = set()
+    direct_dups: set[str] = set()
+    covered_ids: set[str] = set()
+    any_shard_failed = False
+
+    for sh in shard_results:
+        idx = int(sh.get("index", -1))
+        rc = sh.get("returncode")
+        timed_out = bool(sh.get("timed_out"))
+        rep = sh.get("report")
+        allowed_set = set(sh.get("allowed_ids") or ())
+
+        if timed_out:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 执行超时并被终止")
+            continue
+        if not isinstance(rep, dict):
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 缺少有效 JSON 报告（returncode={rc}）")
+            continue
+        if isinstance(rc, int) and rc < 0:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 被信号异常终止（signal={-rc}）")
+        rep_ok = rep.get("ok") is True
+        if rc != 0 and rep_ok:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 退出码非零（returncode={rc}）但报告声称 ok=True")
+        if rc == 0 and not rep_ok:
+            any_shard_failed = True
+            errors.append(f"分片 #{idx} 退出码为 0 但报告 ok={rep.get('ok')!r}")
+        if not rep_ok or rc != 0:
+            any_shard_failed = True
+
+        missing_in_shard = [str(x) for x in (rep.get("missing_ids") or ()) if x]
+        if missing_in_shard:
+            errors.append(
+                f"分片 #{idx} 未发现 {len(missing_in_shard)} 项已分配用例（示例：{', '.join(missing_in_shard[:5])}）"
+            )
+        for tid in rep.get("matched_ids") or ():
+            s_tid = str(tid)
+            if s_tid in matched_seen:
+                matched_dups.add(s_tid)
+            matched_seen.add(s_tid)
+
+        for rec in rep.get("tests") or ():
+            if not isinstance(rec, dict):
+                continue
+            rtid = str(rec.get("id", ""))
+            if rtid in expected_set:
+                if rtid in direct_seen:
+                    direct_dups.add(rtid)
+                direct_seen.add(rtid)
+                covered_ids.add(rtid)
+                continue
+            m = _HOLDER_TARGET_RE.search(rtid)
+            if m:
+                target = m.group(1).strip()
+                if target in class_to_ids:
+                    covered_ids.update(x for x in class_to_ids[target] if x in allowed_set)
+                elif target in module_to_ids:
+                    covered_ids.update(x for x in module_to_ids[target] if x in allowed_set)
+
+    if matched_dups:
+        sample = ", ".join(sorted(matched_dups)[:5])
+        errors.append(f"分片间存在重复匹配用例（共 {len(matched_dups)} 项，示例：{sample}）")
+    if direct_dups:
+        sample = ", ".join(sorted(direct_dups)[:5])
+        errors.append(f"分片间存在重复执行用例（共 {len(direct_dups)} 项，示例：{sample}）")
+
+    unmatched = sorted(expected_set - matched_seen)
+    extra_matched = sorted(matched_seen - expected_set)
+    if unmatched:
+        errors.append(f"分片发现集合漏掉 {len(unmatched)} 项用例（示例：{', '.join(unmatched[:5])}）")
+    if extra_matched:
+        errors.append(f"分片发现集合多出 {len(extra_matched)} 项未预期用例（示例：{', '.join(extra_matched[:5])}）")
+
+    enforce_coverage = (not failfast) or (not any_shard_failed)
+    if enforce_coverage:
+        uncovered = sorted(expected_set - covered_ids)
+        if uncovered:
+            errors.append(f"执行结果集合漏跑 {len(uncovered)} 项用例（示例：{', '.join(uncovered[:5])}）")
+
+    return (len(errors) == 0), errors
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """尽量终止子进程及其所属进程组内残留的后台子进程，避免孤儿进程与文件句柄泄漏。"""
+    if os.name == "posix":
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                return
+            except OSError:
+                break
+            try:
+                proc.wait(timeout=1.0 if sig == signal.SIGTERM else 0.5)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
+
+def _build_shard_env(
+    *,
+    state_dir: Path,
+    hosts_file: Path,
+    tmp_dir: Path,
+    disable_resources: Sequence[str],
+) -> dict[str, str]:
+    env = dict(os.environ)
+    env[SHARD_ISOLATED_ENV] = "1"
+    env["LABMON_STATE"] = str(state_dir)
+    env["LABMON_HOSTS"] = str(hosts_file)
+    env["LABMON_NO_NOTIFY"] = "1"
+    env["LABMON_NO_KEYCHAIN"] = "1"
+    env["LABMON_LAN"] = "off"
+    env["LABMON_NO_HOSTCHECK"] = "1"
+    env.setdefault("LABMON_FAKE_DISK_FREE_GB", "200")
+    env["TMPDIR"] = str(tmp_dir)
+    env["TEMP"] = str(tmp_dir)
+    env["TMP"] = str(tmp_dir)
+    env["PYTHONUNBUFFERED"] = "1"
+    if disable_resources:
+        existing = [x.strip() for x in env.get(DISABLE_RESOURCES_ENV, "").split(",") if x.strip()]
+        merged = list(dict.fromkeys([*existing, *[x.strip() for x in disable_resources if x.strip()]]))
+        env[DISABLE_RESOURCES_ENV] = ",".join(merged)
+    return env
+
+
+def _run_worker_manifest(manifest_path: Path, report_path: Path) -> int:
+    """分片子进程入口：按父进程下发的 manifest 独立隔离运行指定用例并写出 JSON 报告。"""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    shard_index = int(manifest["shard_index"])
+    targets = list(manifest.get("targets") or ())
+    size = str(manifest.get("size", "all"))
+    include_unclassified = bool(manifest.get("include_unclassified", False))
+    disable_resources = list(manifest.get("disable_resources") or ())
+    allowed_ids = [str(x) for x in (manifest.get("allowed_ids") or ())]
+    failfast = bool(manifest.get("failfast", False))
+    verbosity = int(manifest.get("verbosity", 1))
+    is_all, sizes = parse_size_spec(size)
+
+    with isolated_test_env(disable_resources=disable_resources, respect_shard_env=True):
+        full_suite = discover_tests(targets)
+        filtered, filtered_out = filter_suite(
+            full_suite,
+            is_all=is_all,
+            sizes=sizes,
+            include_unclassified=include_unclassified,
+        )
+        case_by_id: dict[str, unittest.TestCase] = {}
+        for case in _iter_cases(filtered):
+            tid = _safe_test_id(case)
+            if tid not in case_by_id:
+                case_by_id[tid] = case
+
+        shard_suite = unittest.TestSuite()
+        matched_ids: list[str] = []
+        missing_ids: list[str] = []
+        for tid in allowed_ids:
+            case = case_by_id.get(tid)
+            if case is None:
+                missing_ids.append(tid)
+            else:
+                shard_suite.addTest(case)
+                matched_ids.append(tid)
+
+        class_sizes = _collect_class_sizes(shard_suite)
+        t0 = time.monotonic()
+        runner = unittest.TextTestRunner(
+            stream=sys.stderr,
+            verbosity=verbosity,
+            failfast=failfast,
+            resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
+        )
+        result = runner.run(shard_suite)
+        elapsed = time.monotonic() - t0
+
+    assert isinstance(result, TimedTestResult)
+    rep = build_report(
+        result.records,
+        duration_s=elapsed,
+        slowest_n=0,
+        size_spec=size,
+        filtered_out=filtered_out,
+        result=result,
+        selected_ids=matched_ids,
+        selected_total=len(matched_ids),
+        discovered_total=len(case_by_id) + filtered_out,
+    )
+    rep["shard_index"] = shard_index
+    rep["expected_ids"] = allowed_ids
+    rep["matched_ids"] = matched_ids
+    rep["missing_ids"] = missing_ids
+    if missing_ids:
+        rep["ok"] = False
+    _write_utf8_lf(report_path, json.dumps(rep, ensure_ascii=False, indent=2) + "\n")
+    return 0 if rep["ok"] else 1
+
+
+def _run_shard_subprocess(
+    *,
+    shard_index: int,
+    shard_dir: Path,
+    manifest: dict[str, Any],
+    disable_resources: Sequence[str],
+    worker_timeout: float,
+) -> dict[str, Any]:
+    """在独立临时目录与独立进程组中执行单个分片并回收结果。"""
+    state_dir = shard_dir / "state"
+    tmp_dir = shard_dir / "tmp"
+    hosts_file = shard_dir / "hosts.toml"
+    manifest_path = shard_dir / "manifest.json"
+    report_path = shard_dir / "report.json"
+    log_path = shard_dir / "output.log"
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    hosts_file.write_text("", encoding="utf-8")
+    _write_utf8_lf(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+
+    env = _build_shard_env(
+        state_dir=state_dir,
+        hosts_file=hosts_file,
+        tmp_dir=tmp_dir,
+        disable_resources=disable_resources,
+    )
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--_worker-manifest",
+        str(manifest_path),
+        "--_worker-report",
+        str(report_path),
+    ]
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(ROOT),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    t0 = time.monotonic()
+    timed_out = False
+    returncode: int | None = None
+    with open(log_path, "wb") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, **popen_kwargs)
+        try:
+            timeout = worker_timeout if worker_timeout > 0 else None
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_group(proc)
+            returncode = proc.poll()
+        finally:
+            _terminate_process_group(proc)
+    elapsed = time.monotonic() - t0
+
+    report: dict[str, Any] | None = None
+    if report_path.is_file():
+        try:
+            loaded = json.loads(report_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                report = loaded
+        except (OSError, ValueError):
+            report = None
+    log_text = ""
+    if log_path.is_file():
+        try:
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+    return {
+        "index": shard_index,
+        "allowed_ids": list(manifest["allowed_ids"]),
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "duration_s": round(elapsed, 4),
+        "report": report,
+        "output": log_text,
+    }
+
+
+def _aggregate_parallel_report(
+    *,
+    shard_results: Sequence[dict[str, Any]],
+    duration_s: float,
+    slowest_n: int,
+    size_spec: str,
+    filtered_out: int,
+    selected_ids: Sequence[str],
+    discovered_total: int,
+    workers: int,
+    conservation_ok: bool,
+    shard_errors: Sequence[str],
+) -> dict[str, Any]:
+    """汇总各分片结果生成与串行结构完全一致的报告并附加 parallel 审计信息。"""
+    sizes_summary: dict[str, dict[str, Any]] = {
+        b: {"count": 0, "duration_s": 0.0} for b in ALL_SIZE_BUCKETS
+    }
+    all_records: list[dict[str, Any]] = []
+    passed = failed = errors = skipped = 0
+    subtest_failures = subtest_errors = 0
+    shards_meta: list[dict[str, Any]] = []
+    shards_ok = 0
+
+    for sh in shard_results:
+        rep = sh.get("report")
+        sh_ok = bool(
+            not sh.get("timed_out")
+            and sh.get("returncode") == 0
+            and isinstance(rep, dict)
+            and rep.get("ok") is True
+        )
+        if sh_ok:
+            shards_ok += 1
+        shards_meta.append({
+            "index": int(sh["index"]),
+            "ok": sh_ok,
+            "returncode": sh.get("returncode"),
+            "timed_out": bool(sh.get("timed_out")),
+            "selected": len(sh.get("allowed_ids") or ()),
+            "duration_s": float(sh.get("duration_s", 0.0)),
+        })
+        if isinstance(rep, dict):
+            subtest_failures += int(rep.get("subtest_failures", 0))
+            subtest_errors += int(rep.get("subtest_errors", 0))
+            for rec in rep.get("tests") or ():
+                if not isinstance(rec, dict):
+                    continue
+                all_records.append(rec)
+                bucket = rec["size"] if rec.get("size") in sizes_summary else "unclassified"
+                sizes_summary[bucket]["count"] += 1
+                sizes_summary[bucket]["duration_s"] += float(rec.get("duration_s", 0.0))
+                st = rec.get("status")
+                if st in ("passed", "xfail"):
+                    passed += 1
+                elif st in ("failed", "xpass"):
+                    failed += 1
+                elif st == "error":
+                    errors += 1
+                elif st == "skipped":
+                    skipped += 1
+
+    for bucket in sizes_summary.values():
+        bucket["duration_s"] = round(bucket["duration_s"], 4)
+    ranked = sorted(all_records, key=lambda r: (-float(r["duration_s"]), r["id"]))
+    slowest = ranked[: max(0, slowest_n)] if slowest_n > 0 else []
+    overall_ok = bool(
+        conservation_ok
+        and shards_ok == len(shard_results)
+        and failed == 0
+        and errors == 0
+        and not shard_errors
+    )
+    return {
+        "size_spec": size_spec,
+        "ok": overall_ok,
+        "discovered_total": int(discovered_total),
+        "selected_total": len(selected_ids),
+        "selected_ids": [str(x) for x in selected_ids],
+        "total": len(all_records),
+        "passed": passed,
+        "failed": failed,
+        "errors": errors,
+        "skipped": skipped,
+        "subtest_failures": subtest_failures,
+        "subtest_errors": subtest_errors,
+        "filtered_out": int(filtered_out),
+        "duration_s": round(duration_s, 4),
+        "sizes": sizes_summary,
+        "slowest": slowest,
+        "tests": all_records,
+        "parallel": {
+            "workers": int(workers),
+            "shards_total": len(shard_results),
+            "shards_ok": shards_ok,
+            "conservation_ok": bool(conservation_ok),
+            "shard_errors": list(shard_errors),
+            "shards": shards_meta,
+        },
+    }
+
+
+def _run_parallel_tests(
+    targets: Sequence[str],
+    *,
+    size: str,
+    is_all: bool,
+    sizes: frozenset[str],
+    include_unclassified: bool,
+    slowest: int,
+    denied: Sequence[str],
+    verbosity: int,
+    failfast: bool,
+    workers: int,
+    timings_path: str | Path | None,
+    worker_timeout: float,
+    out: Any,
+) -> tuple[int, dict[str, Any]]:
+    """父进程多进程分片协调器：发现 -> 稳定分片 -> 并发独立隔离执行 -> 严格守恒校验。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    t0 = time.monotonic()
+    with isolated_test_env(disable_resources=denied):
+        full_suite = discover_tests(targets)
+        filtered, filtered_out = filter_suite(
+            full_suite,
+            is_all=is_all,
+            sizes=sizes,
+            include_unclassified=include_unclassified,
+        )
+        cases = list(_iter_cases(filtered))
+        selected_ids = [_safe_test_id(case) for case in cases]
+        class_to_ids, module_to_ids = _collect_scope_maps(cases)
+        discovered_total = len(selected_ids) + filtered_out
+        timings = load_timings(timings_path)
+        shards = partition_cases(cases, workers, timings=timings)
+
+    shard_results: list[dict[str, Any]] = []
+    if shards:
+        with tempfile.TemporaryDirectory(prefix="labmon-test-parallel-") as coord_tmp:
+            coord_root = Path(coord_tmp)
+            with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+                futs = []
+                for idx, allowed in enumerate(shards):
+                    manifest = {
+                        "shard_index": idx,
+                        "targets": list(targets),
+                        "size": size,
+                        "include_unclassified": include_unclassified,
+                        "disable_resources": list(denied),
+                        "allowed_ids": allowed,
+                        "failfast": failfast,
+                        "verbosity": verbosity,
+                    }
+                    futs.append(
+                        pool.submit(
+                            _run_shard_subprocess,
+                            shard_index=idx,
+                            shard_dir=coord_root / f"shard-{idx}",
+                            manifest=manifest,
+                            disable_resources=denied,
+                            worker_timeout=worker_timeout,
+                        )
+                    )
+                shard_results = [f.result() for f in futs]
+
+    elapsed = time.monotonic() - t0
+    conservation_ok, shard_errors = verify_shard_conservation(
+        selected_ids,
+        class_to_ids,
+        module_to_ids,
+        shard_results,
+        failfast=failfast,
+    )
+    report = _aggregate_parallel_report(
+        shard_results=shard_results,
+        duration_s=elapsed,
+        slowest_n=max(0, slowest),
+        size_spec=size,
+        filtered_out=filtered_out,
+        selected_ids=selected_ids,
+        discovered_total=discovered_total,
+        workers=workers,
+        conservation_ok=conservation_ok,
+        shard_errors=shard_errors,
+    )
+
+    for sh in shard_results:
+        sh_rep = sh.get("report")
+        sh_failed = (
+            sh.get("timed_out")
+            or sh.get("returncode") != 0
+            or not isinstance(sh_rep, dict)
+            or sh_rep.get("ok") is not True
+        )
+        if sh_failed or verbosity >= 2:
+            if sh.get("output"):
+                out.write(f"\n--- shard #{sh['index']} (rc={sh['returncode']}, {sh['duration_s']:.2f}s) ---\n")
+                out.write(sh["output"])
+                if not sh["output"].endswith("\n"):
+                    out.write("\n")
+    if verbosity >= 1 or not report["ok"]:
+        status_word = "OK" if report["ok"] else "FAILED"
+        out.write(
+            f"\n[parallel] {status_word}: {report['total']} records "
+            f"(selected={report['selected_total']}, passed={report['passed']}, "
+            f"skipped={report['skipped']}, failed={report['failed']}, errors={report['errors']}) "
+            f"across {len(shard_results)} shards in {elapsed:.2f}s\n"
+        )
+    for err in shard_errors:
+        out.write(f"[parallel-error] {err}\n")
+    out.flush()
+    return (0 if report["ok"] else 1), report
 
 
 def _write_utf8_lf(path: Path, text: str) -> None:
@@ -523,6 +1183,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="count", default=0, help="提高输出详细度")
     parser.add_argument("-q", "--quiet", action="store_true", help="静默模式（verbosity=0）")
     parser.add_argument("--failfast", action="store_true", help="首个失败/错误后立即停止")
+    parser.add_argument(
+        "-j",
+        "--workers",
+        type=int,
+        default=1,
+        help="并行分片 worker 进程数（默认 1 串行，>1 按稳定测试 ID 独立隔离并发）",
+    )
+    parser.add_argument(
+        "--timings",
+        default="",
+        help="可选：前次 --report JSON 或耗时映射路径，用于 LPT 负载均衡分片",
+    )
+    parser.add_argument(
+        "--worker-timeout",
+        type=float,
+        default=0.0,
+        help="可选：并行模式下单个分片的最大等待秒数（默认 0 不限制）",
+    )
+    parser.add_argument("--_worker-manifest", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-report", default="", help=argparse.SUPPRESS)
     return parser
 
 
@@ -537,49 +1217,73 @@ def run_tests(
     disable_resources: Sequence[str] = (),
     verbosity: int = 1,
     failfast: bool = False,
+    workers: int = 1,
+    timings_path: str | Path | None = None,
+    worker_timeout: float = 0.0,
     stream: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """编程式运行测试并返回 (exit_code, report_dict)。"""
+    if int(workers) <= 0:
+        raise ValueError(f"--workers 必须为正整数：{workers!r}")
     is_all, sizes = parse_size_spec(size)
     out = sys.stderr if stream is None else stream
     denied: list[str] = []
     for item in disable_resources:
         denied.extend(tok.strip() for tok in str(item).split(",") if tok.strip())
 
-    with isolated_test_env(disable_resources=denied):
-        full_suite = discover_tests(targets)
-        filtered, filtered_out = filter_suite(
-            full_suite,
+    if int(workers) > 1:
+        rc, report = _run_parallel_tests(
+            targets,
+            size=size,
             is_all=is_all,
             sizes=sizes,
             include_unclassified=include_unclassified,
-        )
-        selected_ids = [_safe_test_id(case) for case in _iter_cases(filtered)]
-        selected_total = len(selected_ids)
-        discovered_total = selected_total + filtered_out
-        class_sizes = _collect_class_sizes(filtered)
-        t0 = time.monotonic()
-        runner = unittest.TextTestRunner(
-            stream=out,
+            slowest=slowest,
+            denied=denied,
             verbosity=verbosity,
             failfast=failfast,
-            resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
+            workers=int(workers),
+            timings_path=timings_path,
+            worker_timeout=float(worker_timeout),
+            out=out,
         )
-        result = runner.run(filtered)
-        elapsed = time.monotonic() - t0
+    else:
+        with isolated_test_env(disable_resources=denied):
+            full_suite = discover_tests(targets)
+            filtered, filtered_out = filter_suite(
+                full_suite,
+                is_all=is_all,
+                sizes=sizes,
+                include_unclassified=include_unclassified,
+            )
+            selected_ids = [_safe_test_id(case) for case in _iter_cases(filtered)]
+            selected_total = len(selected_ids)
+            discovered_total = selected_total + filtered_out
+            class_sizes = _collect_class_sizes(filtered)
+            t0 = time.monotonic()
+            runner = unittest.TextTestRunner(
+                stream=out,
+                verbosity=verbosity,
+                failfast=failfast,
+                resultclass=lambda s, d, v: TimedTestResult(s, d, v, class_sizes=class_sizes),
+            )
+            result = runner.run(filtered)
+            elapsed = time.monotonic() - t0
 
-    assert isinstance(result, TimedTestResult)
-    report = build_report(
-        result.records,
-        duration_s=elapsed,
-        slowest_n=max(0, slowest),
-        size_spec=size,
-        filtered_out=filtered_out,
-        result=result,
-        selected_ids=selected_ids,
-        selected_total=selected_total,
-        discovered_total=discovered_total,
-    )
+        assert isinstance(result, TimedTestResult)
+        report = build_report(
+            result.records,
+            duration_s=elapsed,
+            slowest_n=max(0, slowest),
+            size_spec=size,
+            filtered_out=filtered_out,
+            result=result,
+            selected_ids=selected_ids,
+            selected_total=selected_total,
+            discovered_total=discovered_total,
+        )
+        rc = 0 if result.wasSuccessful() else 1
+
     if slowest > 0:
         text = format_slowest_text(report)
         if text:
@@ -589,7 +1293,7 @@ def run_tests(
         _write_utf8_lf(Path(report_path), json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     if summary_md_path:
         _write_utf8_lf(Path(summary_md_path), format_summary_md(report))
-    return (0 if result.wasSuccessful() else 1), report
+    return rc, report
 
 
 def build_sim_arg_parser() -> argparse.ArgumentParser:
@@ -667,6 +1371,12 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         return run_sim_cli(raw_argv[1:], stream=stream)
     parser = build_arg_parser()
     args = parser.parse_args(raw_argv)
+    if args._worker_manifest:
+        if not args._worker_report:
+            parser.error("--_worker-manifest 必须同时提供 --_worker-report")
+        return _run_worker_manifest(Path(args._worker_manifest), Path(args._worker_report))
+    if args.workers <= 0:
+        parser.error("--workers 必须为正整数")
     try:
         parse_size_spec(args.size)
     except ValueError as exc:
@@ -682,6 +1392,9 @@ def main(argv: Sequence[str] | None = None, *, stream: Any = None) -> int:
         disable_resources=args.disable_resource,
         verbosity=verbosity,
         failfast=args.failfast,
+        workers=args.workers,
+        timings_path=args.timings or None,
+        worker_timeout=args.worker_timeout,
         stream=stream,
     )
     return rc

@@ -159,7 +159,7 @@ jobs:
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
           : > "$LABMON_HOSTS"
-          python tests/run.py --size large --include-unclassified --slowest 20 \
+          python tests/run.py --size large --include-unclassified --workers 4 --slowest 20 \
             --report tests/.report-large.json \
             --summary-md tests/.summary-large.md
       - name: 上传 large 报告产物

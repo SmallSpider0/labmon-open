@@ -1,0 +1,230 @@
+"""测试 tests/run.py 多进程稳定分片、环境隔离与父进程守恒校验（Issue #970）。"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests import run as runner
+from tests.sizes import LargeTest, SmallTest
+
+
+class ParallelPartitionSmallTest(SmallTest):
+    """验证分片归组确定性、LPT 负载均衡、守恒校验异常拦截与分片环境尊重。"""
+
+    def test_partition_cases_stable_and_lpt_balanced(self) -> None:
+        class _A(SmallTest):
+            def test_1(self) -> None: ...
+            def test_2(self) -> None: ...
+
+        class _B(SmallTest):
+            def test_1(self) -> None: ...
+
+        class _C(SmallTest):
+            def test_1(self) -> None: ...
+
+        cases = [_B("test_1"), _A("test_2"), _C("test_1"), _A("test_1")]
+        timings = {
+            runner._safe_test_id(_A("test_1")): 5.0,
+            runner._safe_test_id(_A("test_2")): 5.0,
+            runner._safe_test_id(_B("test_1")): 6.0,
+            runner._safe_test_id(_C("test_1")): 4.0,
+        }
+        s1 = runner.partition_cases(cases, 2, timings=timings)
+        s2 = runner.partition_cases(list(reversed(cases)), 2, timings=timings)
+        self.assertEqual(s1, s2)
+        self.assertEqual(len(s1), 2)
+        # _A(10s) 独占一桶，_B(6s)+_C(4s) 同桶
+        self.assertEqual(len(s1[0]), 2)
+        self.assertEqual(len(s1[1]), 2)
+        a_ids = {runner._safe_test_id(_A("test_1")), runner._safe_test_id(_A("test_2"))}
+        self.assertIn(a_ids, [set(s1[0]), set(s1[1])])
+
+    def test_partition_keeps_module_fixture_together(self) -> None:
+        fake_mod = types.ModuleType("_fake_mod_with_fixture")
+        fake_mod.setUpModule = lambda: None  # type: ignore[attr-defined]
+
+        class _M1(SmallTest):
+            def test_a(self) -> None: ...
+
+        class _M2(SmallTest):
+            def test_b(self) -> None: ...
+
+        _M1.__module__ = fake_mod.__name__
+        _M2.__module__ = fake_mod.__name__
+        with mock.patch.dict(runner.sys.modules, {fake_mod.__name__: fake_mod}):
+            shards = runner.partition_cases([_M1("test_a"), _M2("test_b")], 2)
+        self.assertEqual(len(shards), 1)
+        self.assertEqual(len(shards[0]), 2)
+
+    def test_verify_shard_conservation_normal_and_class_skip(self) -> None:
+        expected = ["m.A.test_1", "m.B.test_1", "m.B.test_2"]
+        cls_map = {"m.A": ["m.A.test_1"], "m.B": ["m.B.test_1", "m.B.test_2"]}
+        shards = [
+            {
+                "index": 0, "returncode": 0, "timed_out": False, "allowed_ids": ["m.A.test_1"],
+                "report": {"ok": True, "matched_ids": ["m.A.test_1"], "missing_ids": [], "tests": [{"id": "m.A.test_1"}]},
+            },
+            {
+                "index": 1, "returncode": 0, "timed_out": False, "allowed_ids": ["m.B.test_1", "m.B.test_2"],
+                "report": {
+                    "ok": True, "matched_ids": ["m.B.test_1", "m.B.test_2"], "missing_ids": [],
+                    "tests": [{"id": "setUpClass (m.B)"}],
+                },
+            },
+        ]
+        ok, errs = runner.verify_shard_conservation(expected, cls_map, {}, shards)
+        self.assertTrue(ok, f"类级 setUpClass 跳过应通过守恒校验：{errs}")
+
+    def test_verify_shard_conservation_catches_anomalies(self) -> None:
+        expected = ["m.A.test_1", "m.B.test_2"]
+        base_s0 = {
+            "index": 0, "returncode": 0, "timed_out": False, "allowed_ids": ["m.A.test_1"],
+            "report": {"ok": True, "matched_ids": ["m.A.test_1"], "missing_ids": [], "tests": [{"id": "m.A.test_1"}]},
+        }
+        cases = [
+            ("missing_report", [base_s0, {"index": 1, "returncode": 1, "timed_out": False, "allowed_ids": ["m.B.test_2"], "report": None}], "缺少有效 JSON 报告"),
+            ("timeout", [base_s0, {"index": 1, "returncode": -9, "timed_out": True, "allowed_ids": ["m.B.test_2"], "report": None}], "执行超时"),
+            ("signal_kill", [base_s0, {"index": 1, "returncode": -9, "timed_out": False, "allowed_ids": ["m.B.test_2"], "report": {"ok": False, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": []}}], "信号异常终止"),
+            ("rc_ok_mismatch", [base_s0, {"index": 1, "returncode": 2, "timed_out": False, "allowed_ids": ["m.B.test_2"], "report": {"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": [{"id": "m.B.test_2"}]}}], "退出码非零"),
+            ("dup_exec", [base_s0, {"index": 1, "returncode": 0, "timed_out": False, "allowed_ids": ["m.B.test_2"], "report": {"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": [{"id": "m.A.test_1"}, {"id": "m.B.test_2"}]}}], "重复执行"),
+            ("uncovered", [base_s0, {"index": 1, "returncode": 0, "timed_out": False, "allowed_ids": ["m.B.test_2"], "report": {"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": []}}], "漏跑"),
+        ]
+        for label, shards, needle in cases:
+            with self.subTest(case=label):
+                ok, errs = runner.verify_shard_conservation(expected, {}, {}, shards)
+                self.assertFalse(ok)
+                self.assertTrue(any(needle in e for e in errs), f"未命中 {needle!r}：{errs}")
+
+    def test_isolated_env_respects_shard_env_and_explicit_paths(self) -> None:
+        state_key = "LABMON_" + "STATE"
+        hosts_key = "LABMON_" + "HOSTS"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shard_state = root / "shard_state"
+            shard_hosts = root / "shard_hosts.toml"
+            shard_hosts.write_text("", encoding="utf-8")
+
+            env_patch = {
+                runner.SHARD_ISOLATED_ENV: "1",
+                state_key: str(shard_state),
+                hosts_key: str(shard_hosts),
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                with runner.isolated_test_env(respect_shard_env=True) as got_state:
+                    self.assertEqual(got_state, shard_state)
+                    self.assertEqual(os.environ.get(state_key), str(shard_state))
+                    self.assertEqual(os.environ.get(hosts_key), str(shard_hosts))
+                # 嵌套默认调用仍创建独立临时目录，不破坏测试内部自隔离
+                with runner.isolated_test_env() as nested_state:
+                    self.assertNotEqual(nested_state, shard_state)
+                    self.assertTrue(nested_state.is_dir())
+            # 外部拥有的分片目录不由 isolated_test_env 擅自删除
+            self.assertTrue(shard_state.is_dir())
+
+
+class ParallelRunnerLargeTest(LargeTest):
+    """端到端真实子进程验证并行分片守恒、环境隔离、loader error、subTest、崩溃与超时拦截。"""
+
+    def test_parallel_workers_conservation_skip_subtest_and_isolation(self) -> None:
+        mod_src = (
+            "import os, pathlib, unittest\n"
+            "from tests.sizes import SmallTest, LargeTest\n"
+            "def _rec(tag):\n"
+            "    out = os.environ.get('LABMON_TEST_PROBE_OUT')\n"
+            "    if out:\n"
+            "        with open(out, 'a', encoding='utf-8') as f:\n"
+            "            f.write(f\"{tag}|{os.getpid()}|{os.environ['LABMON_STATE']}|{os.environ['LABMON_HOSTS']}\\n\")\n"
+            "class C1(SmallTest):\n"
+            "    def test_a(self): _rec('c1a'); self.assertTrue(pathlib.Path(os.environ['LABMON_STATE']).is_dir())\n"
+            "    def test_b(self):\n"
+            "        for i in (1, 2):\n"
+            "            with self.subTest(i=i): self.assertGreater(i, 0)\n"
+            "class C2(SmallTest):\n"
+            "    def test_c(self): _rec('c2c'); self.assertEqual(os.environ.get('LABMON_LAN'), 'off')\n"
+            "    def test_d(self): self.assertTrue(True)\n"
+            "class C3Skip(LargeTest):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls): raise unittest.SkipTest('类级跳过验证')\n"
+            "    def test_s1(self): self.fail('no')\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_file = root / "test_par_demo.py"
+            mod_file.write_text(mod_src, encoding="utf-8")
+            probe_log = root / "probe.log"
+            with mock.patch.dict(os.environ, {"LABMON_TEST_PROBE_OUT": str(probe_log)}):
+                rc1, r1 = runner.run_tests(targets=[str(mod_file)], workers=1, slowest=0, verbosity=0, stream=io.StringIO())
+                probe_log.unlink(missing_ok=True)
+                rc2, r2 = runner.run_tests(targets=[str(mod_file)], workers=2, slowest=0, verbosity=0, stream=io.StringIO())
+            self.assertEqual((rc1, rc2), (0, 0))
+            self.assertEqual(set(r1["selected_ids"]), set(r2["selected_ids"]))
+            self.assertEqual({x["id"] for x in r1["tests"]}, {x["id"] for x in r2["tests"]})
+            self.assertEqual((r2["skipped"], r2["passed"]), (1, 4))
+            self.assertTrue(r2["parallel"]["conservation_ok"])
+            rows = [line.split("|") for line in probe_log.read_text(encoding="utf-8").splitlines() if line]
+            states = {r[2] for r in rows}
+            hosts = {r[3] for r in rows}
+            self.assertGreaterEqual(len(states), 2, f"不同分片必须拥有独立 LABMON_STATE：{rows}")
+            self.assertGreaterEqual(len(hosts), 2, f"不同分片必须拥有独立 LABMON_HOSTS：{rows}")
+
+    def test_parallel_preserves_loader_error_and_subtest_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "test_good_sub.py").write_text(
+                "from tests.sizes import SmallTest\n"
+                "class SubFail(SmallTest):\n"
+                "    def test_sub(self):\n"
+                "        with self.subTest(k=1): self.assertEqual(1, 1)\n"
+                "        with self.subTest(k=2): self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            (root / "test_broken_import.py").write_text(
+                "import nonexistent_pkg_for_loader_error_970\n",
+                encoding="utf-8",
+            )
+            rc, rep = runner.run_tests(targets=[str(root)], workers=2, slowest=0, verbosity=0, stream=io.StringIO())
+            self.assertEqual(rc, 1)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["failed"], 1)
+            self.assertEqual(rep["errors"], 1)
+            self.assertEqual(rep["subtest_failures"], 1)
+            self.assertEqual(rep["selected_total"], 2)
+
+    def test_parallel_subprocess_crash_and_timeout_force_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            crash_mod = root / "test_crash_mod.py"
+            crash_mod.write_text(
+                "import os\nfrom tests.sizes import LargeTest\n"
+                "class C1(LargeTest):\n    def test_ok(self): self.assertTrue(True)\n"
+                "class C2(LargeTest):\n    def test_die(self): os._exit(2)\n",
+                encoding="utf-8",
+            )
+            rc_c, rep_c = runner.run_tests(targets=[str(crash_mod)], workers=2, slowest=0, verbosity=0, stream=io.StringIO())
+            self.assertEqual(rc_c, 1)
+            self.assertFalse(rep_c["ok"])
+            self.assertFalse(rep_c["parallel"]["conservation_ok"])
+            self.assertTrue(any("缺少有效 JSON 报告" in e for e in rep_c["parallel"]["shard_errors"]))
+
+            slow_mod = root / "test_hang_mod.py"
+            slow_mod.write_text(
+                "import time\nfrom tests.sizes import LargeTest\n"
+                "class H(LargeTest):\n    def test_hang(self): time.sleep(5)\n",
+                encoding="utf-8",
+            )
+            rc_t, rep_t = runner.run_tests(
+                targets=[str(slow_mod)], workers=2, worker_timeout=0.5, slowest=0, verbosity=0, stream=io.StringIO(),
+            )
+            self.assertEqual(rc_t, 1)
+            self.assertFalse(rep_t["ok"])
+            self.assertTrue(any("超时" in e for e in rep_t["parallel"]["shard_errors"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
