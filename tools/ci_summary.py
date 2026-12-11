@@ -190,6 +190,87 @@ def _parse_discovery_slice(report: dict[str, Any], label: str, errors: list[str]
     return discovered, selected, filtered_out, raw_ids
 
 
+def _check_parallel_health(
+    report: dict[str, Any],
+    label: str,
+    errors: list[str],
+) -> dict[str, Any] | None:
+    """校验多进程分片报告中的并发元信息，任一分片异常或守恒失败均阻断汇总门。"""
+    if "parallel" not in report or report["parallel"] is None:
+        return None
+    par = report["parallel"]
+    if not isinstance(par, dict):
+        errors.append(f"{label} 的 parallel 字段格式错误：必须为 JSON 对象")
+        return None
+
+    workers = par.get("workers")
+    shards_total = par.get("shards_total")
+    shards_ok = par.get("shards_ok")
+    conservation_ok = par.get("conservation_ok")
+    shard_errors = par.get("shard_errors")
+    shards = par.get("shards")
+
+    if conservation_ok is not True:
+        errors.append(f"{label} 并行分片守恒校验未通过（conservation_ok={conservation_ok!r}）")
+    if isinstance(shard_errors, list):
+        for se in shard_errors:
+            errors.append(f"{label} 分片错误：{se}")
+    elif shard_errors not in (None, []):
+        errors.append(f"{label} 的 parallel.shard_errors 格式非法")
+
+    if isinstance(shards_total, bool) or isinstance(shards_ok, bool):
+        errors.append(f"{label} 的 parallel 分片计数字段不能为布尔值")
+    else:
+        try:
+            st_int = int(shards_total)
+            ok_int = int(shards_ok)
+        except (TypeError, ValueError):
+            errors.append(f"{label} 的 parallel 分片计数字段非法")
+        else:
+            if st_int < 0 or ok_int < 0:
+                errors.append(f"{label} 的 parallel 分片计数不能为负数")
+            if ok_int != st_int:
+                errors.append(f"{label} 存在未通过分片：shards_ok({ok_int}) != shards_total({st_int})")
+            if not isinstance(shards, list):
+                errors.append(f"{label} 缺少有效的 parallel.shards 分片明细列表")
+            else:
+                if len(shards) != st_int:
+                    errors.append(f"{label} 的 parallel.shards 长度({len(shards)}) != shards_total({st_int})")
+                seen_idx: set[int] = set()
+                for sh in shards:
+                    if not isinstance(sh, dict):
+                        errors.append(f"{label} 的 parallel.shards 含非对象条目")
+                        continue
+                    raw_idx = sh.get("index")
+                    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                        errors.append(f"{label} 的 parallel.shards 含非法片号：{raw_idx!r}")
+                    elif raw_idx in seen_idx:
+                        errors.append(f"{label} 的 parallel.shards 存在重复片号：#{raw_idx}")
+                    else:
+                        seen_idx.add(raw_idx)
+                    raw_sel = sh.get("selected")
+                    if isinstance(raw_sel, bool) or not isinstance(raw_sel, int) or raw_sel < 0:
+                        errors.append(f"{label} 分片 #{raw_idx} 的 selected 计数非法：{raw_sel!r}")
+                    if (
+                        sh.get("ok") is not True
+                        or sh.get("timed_out") is not False
+                        or sh.get("cancelled") is not False
+                        or sh.get("returncode") != 0
+                    ):
+                        errors.append(
+                            f"{label} 分片 #{raw_idx} 失败"
+                            f"（ok={sh.get('ok')!r}, rc={sh.get('returncode')!r}, "
+                            f"timed_out={sh.get('timed_out')!r}, cancelled={sh.get('cancelled')!r}）"
+                        )
+
+    return {
+        "workers": workers,
+        "shards_total": shards_total,
+        "shards_ok": shards_ok,
+        "conservation_ok": conservation_ok is True,
+    }
+
+
 def _check_zero_miss_zero_overlap(
     fast: dict[str, Any],
     large: dict[str, Any],
@@ -307,6 +388,8 @@ def format_ci_summary_md(
     errors: Sequence[str],
     merged: dict[str, Any],
     fast_gate: dict[str, Any] | None,
+    fast_parallel: dict[str, Any] | None = None,
+    large_parallel: dict[str, Any] | None = None,
     ratio_info: dict[str, Any] | None = None,
     ratio_error: str | None = None,
 ) -> str:
@@ -331,6 +414,13 @@ def format_ci_summary_md(
     if fast_gate and "pkg_ok" in fast_gate:
         gate_parts.append(f"pkg={'PASS' if fast_gate.get('pkg_ok') is True else 'FAIL'}")
     gate_parts.append(f"sim={gate_sim}")
+    parallel_parts: list[str] = []
+    for pname, pinfo in (("fast", fast_parallel), ("large", large_parallel)):
+        if pinfo is not None:
+            cons = "PASS" if pinfo.get("conservation_ok") else "FAIL"
+            parallel_parts.append(
+                f"{pname}={pinfo.get('workers')}w ({pinfo.get('shards_ok')}/{pinfo.get('shards_total')}, 守恒 {cons})"
+            )
     lines.extend([
         "| 指标 | 数值 |",
         "|---|---|",
@@ -341,6 +431,8 @@ def format_ci_summary_md(
     ])
     if fast_gate and fast_gate.get("pyright_trial"):
         lines.append(f"| 试跑观测（非阻塞）：`pyright` 三边界 | `{fast_gate['pyright_trial']}` |")
+    if parallel_parts:
+        lines.append(f"| 并行分片 | {'；'.join(parallel_parts)} |")
     lines.extend([
         "",
         "### 按尺寸耗时汇总（按结果记录）",
@@ -429,14 +521,25 @@ def evaluate_and_summarize(
     fast_gate = _load_json_dict(fast_gate_path, "tests-fast 门控标记", errors)
     large_report = _load_json_dict(large_report_path, "tests-large 报告", errors)
 
-    if fast_report is not None and fast_report.get("ok") is not True:
+    if fast_report is not None and (
+        fast_report.get("ok") is not True
+        or int(fast_report.get("failed", 0)) > 0
+        or int(fast_report.get("errors", 0)) > 0
+    ):
         errors.append(
             f"tests-fast 单测未通过：failed={fast_report.get('failed')}, errors={fast_report.get('errors')}"
         )
-    if large_report is not None and large_report.get("ok") is not True:
+    if large_report is not None and (
+        large_report.get("ok") is not True
+        or int(large_report.get("failed", 0)) > 0
+        or int(large_report.get("errors", 0)) > 0
+    ):
         errors.append(
             f"tests-large 单测未通过：failed={large_report.get('failed')}, errors={large_report.get('errors')}"
         )
+
+    fast_parallel = _check_parallel_health(fast_report, "tests-fast 报告", errors) if fast_report is not None else None
+    large_parallel = _check_parallel_health(large_report, "tests-large 报告", errors) if large_report is not None else None
 
     if fast_gate is not None:
         if fast_gate.get("flake8_ok") is not True:
@@ -471,6 +574,8 @@ def evaluate_and_summarize(
         errors=errors,
         merged=merged,
         fast_gate=fast_gate,
+        fast_parallel=fast_parallel,
+        large_parallel=large_parallel,
         ratio_info=ratio_info,
         ratio_error=ratio_error,
     )

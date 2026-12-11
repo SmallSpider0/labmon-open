@@ -418,6 +418,7 @@ class ApiTest(_Base):
 
     def setUp(self):
         super().setUp()
+        self._pre_threads = set(threading.enumerate())
         from labmon import serve as SV
         self.srv = SV.Server(("127.0.0.1", 0), interval=3600)
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
@@ -427,7 +428,7 @@ class ApiTest(_Base):
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
-        ts = [t for t in threading.enumerate() if t.name.startswith("collect-")]
+        ts = [t for t in threading.enumerate() if t.name.startswith("collect-") and t not in self._pre_threads]
         for p in self.srv.projects.values():
             p.stop = True
             p.wake.set()

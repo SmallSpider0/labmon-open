@@ -317,10 +317,56 @@ class CiSummarySmallTest(SmallTest):
             'python-version: ["3.11", "3.12", "3.13"]', "--size small,medium",
             "ruff check labmon tools", "ruff check --target-version py38 --select F",
             "tools/check_installed_pkg.py", "pyright -p pyrightconfig.json", "tools/py38_smoke.py",
-            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified",
+            "tests/run.py sim --seeds 20 --steps 8", "--size large --include-unclassified --workers 2",
             "include-hidden-files: true", "needs: [tests-fast, tests-large]", "tools/ci_summary.py summarize",
         ):
             self.assertIn(needle, text, f"checks.yml 缺少关键配置：{needle}")
+
+    def test_parallel_shard_failures_block_ci_summary_gate(self) -> None:
+        base_fast = _make_report(filtered_out=2, records=[{"id": "a.test_1", "size": "small", "duration_s": 0.1, "status": "passed"}])
+        base_gate = {"flake8_ok": True, "tests_ok": True, "sim_ok": True}
+        # 使用真实上游 _aggregate_parallel_report 产出健康并行报告，再逐字段破坏验证
+        shard_res = [
+            test_runner._make_shard_result(
+                0, ["b.test_2"], returncode=0, duration_s=0.3,
+                report={"ok": True, "tests": [{"id": "b.test_2", "size": "large", "duration_s": 0.25, "status": "passed"}]},
+            ),
+            test_runner._make_shard_result(
+                1, ["b.test_3"], returncode=0, duration_s=0.2,
+                report={"ok": True, "tests": [{"id": "b.test_3", "size": "large", "duration_s": 0.15, "status": "passed"}]},
+            ),
+        ]
+        good_large = test_runner._aggregate_parallel_report(
+            shard_results=shard_res, duration_s=0.4, slowest_n=5, size_spec="large",
+            filtered_out=1, selected_ids=["b.test_2", "b.test_3"], discovered_total=3,
+            workers=2, conservation_ok=True, shard_errors=[],
+        )
+        par = good_large["parallel"]
+        cases = [
+            ("ok_parallel", good_large, 0, "并行分片"),
+            ("missing_shards", {**good_large, "parallel": {**par, "shards": None}}, 1, "缺少有效的 parallel.shards"),
+            ("dup_shard_idx", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "index": 0}]}}, 1, "重复片号"),
+            ("cancelled_shard", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "cancelled": True}]}}, 1, "分片 #1 失败"),
+            ("cancelled_missing", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {k: v for k, v in par["shards"][1].items() if k != "cancelled"}]}}, 1, "分片 #1 失败"),
+            ("cancelled_bad_type", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "cancelled": "false"}]}}, 1, "分片 #1 失败"),
+            ("conservation_fail", {**good_large, "parallel": {**par, "conservation_ok": False}}, 1, "守恒校验未通过"),
+            ("shard_error_list", {**good_large, "parallel": {**par, "shard_errors": ["漏跑 1 项"]}}, 1, "分片错误"),
+            ("shard_timeout", {**good_large, "parallel": {**par, "shards_ok": 1, "shards": [par["shards"][0], {**par["shards"][1], "ok": False, "returncode": -9, "timed_out": True}]}}, 1, "分片 #1 失败"),
+            ("fake_green_failed", {**good_large, "ok": True, "failed": 1}, 1, "tests-large 单测未通过"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for name, lrep, exp_rc, needle in cases:
+                with self.subTest(case=name):
+                    sub = Path(td) / name
+                    p_f = _write_json(sub / "f.json", base_fast)
+                    p_g = _write_json(sub / "g.json", base_gate)
+                    p_l = _write_json(sub / "l.json", lrep)
+                    rc, md, errs = CS.evaluate_and_summarize(
+                        python_version="3.11", fast_result="success", large_result="success",
+                        fast_report_path=p_f, fast_gate_path=p_g, large_report_path=p_l,
+                    )
+                    self.assertEqual(rc, exp_rc, f"case={name} errs={errs}")
+                    self.assertIn(needle, md if exp_rc == 0 else "\n".join(errs))
 
 
 if __name__ == "__main__":

@@ -347,6 +347,7 @@ class TestRelayHeartbeatBudget(unittest.TestCase):
 
         relay = CR.ColabRelay(colab_bin="colab", colab_config=None, server=None, pid=proc.pid, log_path=None, drive_root=None,
                               interval=5.0, grace_s=1.0, probe_timeout=20.0, max_probe_fails=10, runner=_local_kernel([]))
+        CR.remote_source(("relay_probe",))  # 独立分片冷跑时先缓存真函数源码，避免落入下方 LE.collect_gpus mock 上下文
         with mock.patch("sys.stderr"), mock.patch.object(LE, "collect_gpus", return_value=[]):
             rc = relay.run(url="http://127.0.0.1:9", token="", poster=slow_poster, project="proj-a", job="j1",
                            host_id="colab-slow", push_timeout=0.5)
