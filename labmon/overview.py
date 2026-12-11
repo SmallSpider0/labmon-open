@@ -883,6 +883,7 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
     prog = {(p["id"], j["id"]): j for p in projects for j in p.get("running") or []}
     jobs = {f"{p}|{j}": round(x["eta_ts"] / 60) * 60 for (p, j), x in prog.items() if x.get("eta_ts")}
     by_prog = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and eta_by_progress(x.get("eta_source")))
+    by_ver = sorted(f"{p}|{j}" for (p, j), x in prog.items() if x.get("eta_ts") and x.get("eta_verified"))
     all_h = user_hosts()
     gone_ids = sorted({str(h["id"]) for h in all_h if h.get("returned")})
     gone = {"hosts": gone_ids}
@@ -997,7 +998,11 @@ def _to_worker(projects: list[dict], t: float, sw: dict, snap: dict | None = Non
             if dl is not None:
                 skew = _CLOCK.get(h["id"], 0)
                 sh["lease_deadline"] = dl + (round(skew / 60) * 60 if abs(skew) >= 60 else 0)
-        out = {"eta.json": {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog},
+        h_ver = [k for k in by_ver if k in h_jobs]
+        eta_doc = {"t": round(t + _CLOCK.get(h["id"], 0)), "jobs": h_jobs, "prog": h_prog}
+        if h_ver:
+            eta_doc["verified"] = h_ver
+        out = {"eta.json": eta_doc,
                "sched.json": sh, "returned.json": {"hosts": []} if standalone else gone}
         hp = _hist_payload(h, projects, t, snap)
         if hp is not None:

@@ -704,7 +704,7 @@ class Overview(_Collector):
                         "generated": s.get("generated"),
                         "no_work_since": s.get("no_work_since"),
                         # 运行中任务的进度与预计结束（项目看板按日志算好的），工作台按任务名对上
-                        "running": [{k: j.get(k) for k in ("id", "progress", "eta_ts", "eta_source", "rate_per_min", "dur_min")}
+                        "running": [{k: j.get(k) for k in ("id", "progress", "eta_ts", "eta_source", "rate_per_min", "dur_min", "eta_verified")}
                                     for j in s.get("jobs", []) if j.get("status") == "running"],
                         # 车道名（项目看板定的）与里程碑：工作台的时间线按主机、目录、清单认出 worker 推演里的任务属于哪条车道
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；

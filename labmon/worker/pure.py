@@ -2952,3 +2952,73 @@ def clean_eta_hi(v, base_ts=None):
     if hi < 1 or (base_ts is not None and (not ok(base_ts) or hi <= int(round(base_ts)))):
         return None
     return hi
+
+
+# 进度偏斜历史校验与 ETA 夹逼（#980，collect 与 worker.sched 共用唯一实现）
+SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, SKEW_STABLE_SPREAD, SKEW_ELAPSED_GUARD, SKEW_CAP_MULT, SKEW_FALLBACK_MULT = 3, 1.4, 1.35, 0.90, 1.15, 1.25
+
+
+def base_name(name):
+    """同类任务：去掉末尾的种子、重复编号（x4_s146_seed0 → x4_s146）。"""
+    return re.sub(r"([_-](s|seed|rep)\d+)+$", "", name)
+
+
+def clamp_progress_eta(el_s, rem_s, hist_med_s, hist_max_s, hist_n, *, skew_confirmed=False, clean_progress_hist=False):
+    """基于历史已完成实测分布校验线性进度外推剩余秒数，返回 (调整后剩余秒数, 是否夹逼)（#980）。"""
+    if (not isinstance(hist_n, int) or hist_n < SKEW_MIN_SAMPLES or not hist_med_s or hist_med_s <= 0
+            or not rem_s or rem_s <= 0 or el_s is None or el_s < 0):
+        return rem_s, False
+    hmed = float(hist_med_s)
+    hmax = float(hist_max_s) if (hist_max_s is not None and hist_max_s >= hmed) else hmed
+    proj = float(el_s) + float(rem_s)
+    if skew_confirmed:
+        cap = max(hmax, hmed * SKEW_CAP_MULT)
+        if proj <= cap:
+            return rem_s, False
+        if el_s < cap:
+            t = max(60.0, cap - el_s)
+            return (t, True) if t < rem_s else (rem_s, False)
+        ov = overrun_left(el_s)
+        return (ov, True) if rem_s > ov * 1.1 else (rem_s, False)
+    if not clean_progress_hist and hmax <= hmed * SKEW_STABLE_SPREAD and el_s < hmed * SKEW_ELAPSED_GUARD and proj > hmed * SKEW_PROJ_RATIO:
+        t = max(60.0, max(hmax, hmed * SKEW_FALLBACK_MULT) - el_s)
+        return (t, True) if t < rem_s else (rem_s, False)
+    return rem_s, False
+
+
+def job_gpu_models(host_gpus, raw_gpus):
+    """按主机 info['gpus'] 的整卡号 'i' 与 'uuid' 映射任务所用 GPU 型号（唯一实现，看板与 worker 共用，#980）。
+    任一元素为 None/bool/非法或超长数字串/未命中映射表时返回 None。"""
+    if not isinstance(raw_gpus, list) or not raw_gpus:
+        return None
+    gs = [g for g in (host_gpus or ()) if isinstance(g, dict) and g.get("name")]
+    by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
+    by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
+    out = []
+    for x in raw_gpus:
+        if x is None or isinstance(x, bool):
+            return None
+        if isinstance(x, int):
+            m = by_i.get(x)
+        elif isinstance(x, str):
+            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
+        else:
+            m = None
+        if not m:
+            return None
+        out.append(m)
+    return out
+
+
+def mixed_gpu_clamp_ok(host_gpus, raw_gpus, gpu_n, hist_gpu=None, hist_cpu=False):
+    """核对混型号主机上的任务是否允许按 hist_gpu 或 hist_host(hist_cpu) 夹逼（唯一实现，看板与 worker 共用，#980）。
+    同构单型号主机直接放行（若指定 hist_gpu 须等于唯一型号）；混型号主机有 hist_gpu 时须严格逐卡等于 hist_gpu，
+    无 hist_gpu 时仅允许原始 raw_gpus 为空、显式占卡 gpu_n == 0 且 hist_cpu 为真的纯 CPU 任务。"""
+    gs = [g for g in (host_gpus or ()) if isinstance(g, dict) and g.get("name")]
+    mods = {g["name"] for g in gs}
+    if len(mods) <= 1:
+        return True if (not hist_gpu or not mods) else (next(iter(mods)) == hist_gpu)
+    if not hist_gpu:
+        return bool(hist_cpu and gpu_n == 0 and not isinstance(gpu_n, bool) and not raw_gpus)
+    ms = job_gpu_models(gs, raw_gpus)
+    return bool(ms and all(m == hist_gpu for m in ms))

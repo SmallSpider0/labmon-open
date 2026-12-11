@@ -44,7 +44,7 @@ from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
-from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, WAIT_STATE_MAP, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -344,6 +344,8 @@ def parse_ephemeral_queue(raw: dict, t: float, *, tz_offset: int | float | None 
             row["phase"] = EP.job_phase(j, phase)
         if j.get("progress"):
             row["progress"] = j["progress"]
+            if j.get("progress_backfilled"):
+                row["progress_backfilled"] = True
         if j.get("artifact_dir"):
             row["artifact_dir"] = j["artifact_dir"]
         if j.get("fail_reason"):
@@ -1235,6 +1237,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     work = {"prog": state.setdefault("progress", {}),                # 运行中任务的进度采样
             "segs": state.setdefault("segments", {}),                # 多段任务：各运行中任务当前这一段从何时、第几步开始
             "multi": set(state.get("multiseg", [])),                 # 见过分段（进度回退或总步数变）的分组与任务名
+            "prog_hist": state.setdefault("prog_hist", {}),          # 同类任务近期已完成进度档案（#980：偏斜识别与历史校验夹逼）
+            "skew_alerts": {},                                       # (lane_id, cls) -> where 本轮待校验 progress_skew 候选
             "susp": state.setdefault("suspended", {}),               # 各任务被挂起的累计秒数：从耗时与速度里扣掉
             "ratios": {},                                            # 计划项 → {同类名: 实际/估时}，任务里汇，计划项里取
             "running": set(),                                        # 运行中任务的 车道/任务 键
@@ -1244,11 +1248,13 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "all_hosts": all_hs,
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
+    work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
     _lane_dep_alerts(cfg, snap, work)
     _backfill_ephemeral_done(cfg, snap, work, t)
     _state_dir_dup_alerts(snap, work)
+    _emit_skew_alerts(snap, work)
     for k in list(work["prog"]):                       # 只为运行中的任务保留进度采样
         if k not in work["running"]:
             del work["prog"][k]
@@ -1278,6 +1284,9 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     eph_hids = {hid for hid, hc in work["hcfg"].items() if host_caps(hc).source == "ephemeral"}
     snap["attempts"] = _attempts(snap, cfg["id"], t, eph_hids=eph_hids)
     state["multiseg"] = sorted(work["multi"])[-200:]
+    if len(work["prog_hist"]) > 200:
+        keep_cls = sorted(work["prog_hist"], key=lambda c: max((r.get("t", 0) for r in work["prog_hist"][c] or ()), default=0))[-200:]
+        state["prog_hist"] = {c: work["prog_hist"][c] for c in keep_cls}
     return work["ratios"], quiet
 
 
@@ -1368,14 +1377,54 @@ def _row_gpu_count(r: dict) -> int | None:
     return None
 
 
+def _pick_best_job_row(rows: list[dict], lroot: str | None, lqueue: str | None, *, t_key: str = "t0") -> dict | None:
+    """在同项目同名候选记录中按 (root, queue) 精确过滤并取最新一条（唯一实现，#889/#980）。"""
+    if not rows:
+        return None
+    if lroot and lqueue:
+        exact: list[dict] = []
+        unscoped: list[dict] = []
+        for r in rows:
+            rr, rq = r.get("root"), r.get("queue")
+            if rr and rq:
+                if same_list({"root": rr, "jobs": rq}, lroot, lqueue):
+                    exact.append(r)
+            else:
+                unscoped.append(r)
+        if exact:
+            rows = exact
+        elif unscoped:
+            rows = unscoped
+        else:
+            return None
+    return max(rows, key=lambda r: float(r.get(t_key) or r.get("t1") or r.get("t") or 0))
+
+
+def _find_running_worker_job(j: dict, pid: str, work: dict, cand_hids: list[str],
+                             lroot: str | None, lqueue: str | None) -> tuple[str | None, dict | None, dict | None]:
+    """按候选主机顺序与 (root, queue) 从 work['wst'] 定位运行中 worker 记录（唯一实现，#889/#980）。"""
+    wst = work.get("wst") or {}
+    for hid in cand_hids:
+        we = wst.get(hid)
+        if not isinstance(we, dict):
+            continue
+        st = we.get("status")
+        if not isinstance(st, dict):
+            continue
+        cands = [
+            r for r in list(st.get("running") or ()) + list(st.get("external") or ())
+            if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
+        ]
+        hit = _pick_best_job_row(cands, lroot, lqueue, t_key="t0")
+        if hit is not None:
+            return hid, we, hit
+    return None, None, None
+
+
 def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work: dict,
-                    plan: dict | None = None) -> None:
-    """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）：
-    - 运行中任务：从全局快照 work['wst'] 对应主机 status.running/external 匹配同项目同清单同名任务，
-      合入 gpus（按主机 info.gpus 映射为卡号列表）、gpu_n、vram、vram_by（按卡号键）、vram_peak、vram_card_peak；
-    - 已结束任务（done/failed）：优先从 work['wst'][h]['done']、兜底懒加载一次项目级 DB.query_usage，
-      合入 vram_peak、vram_card_peak 与真实 gpu_n（兼容 usage_rec 的 gpus/ngpu/g，不误把字符串 gpu 当整数）；
-    - 同项目多清单同名任务严格按 (root, queue) 过滤防串台；单卡或旧快照缺字段时向后兼容，不写空噪声字段。"""
+                    plan: dict | None = None) -> str | None:
+    """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）；
+    运行中任务若命中工作台主机，返回命中的真实执行主机 ID 供 _job_times 核对混型号 GPU。"""
     wst = work.get("wst") or {}
     lroot, lqueue = lane.get("root") or q.get("root"), lane.get("queue") or q.get("jobs")
     cand_hids: list[str] = []
@@ -1383,45 +1432,11 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
         if hid and str(hid) not in cand_hids:
             cand_hids.append(str(hid))
 
-    def _pick_best(rows: list[dict], *, t_key: str = "t0") -> dict | None:
-        if not rows:
-            return None
-        if lroot and lqueue:
-            exact: list[dict] = []
-            unscoped: list[dict] = []
-            for r in rows:
-                rr, rq = r.get("root"), r.get("queue")
-                if rr and rq:
-                    if same_list({"root": rr, "jobs": rq}, lroot, lqueue):
-                        exact.append(r)
-                else:
-                    unscoped.append(r)
-            if exact:
-                rows = exact
-            elif unscoped:
-                rows = unscoped
-            else:
-                return None
-        return max(rows, key=lambda r: float(r.get(t_key) or r.get("t1") or r.get("t") or 0))
-
+    exec_host: str | None = None
     if j.get("status") == "running":
-        matched_e, matched_j = None, None
-        for hid in cand_hids:
-            we = wst.get(hid)
-            if not isinstance(we, dict):
-                continue
-            st = we.get("status")
-            if not isinstance(st, dict):
-                continue
-            cands = [
-                r for r in list(st.get("running") or ()) + list(st.get("external") or ())
-                if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id")
-            ]
-            hit = _pick_best(cands, t_key="t0")
-            if hit is not None:
-                matched_e, matched_j = we, hit
-                break
+        matched_hid, matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
         if matched_j is not None:
+            exec_host = matched_hid
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
             uuid_to_i = {
                 str(g["uuid"]): g["i"]
@@ -1436,10 +1451,13 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             if mapped:
                 j["gpus"] = mapped
             gn = matched_j.get("gpu_n")
+            orig_ng = matched_j.get("ngpu")
+            if not (isinstance(orig_ng, int) and not isinstance(orig_ng, bool) and orig_ng >= 0):
+                orig_ng = ng if (isinstance(ng, int) and not isinstance(ng, bool) and ng >= 0) else None
             if isinstance(gn, int) and not isinstance(gn, bool) and gn >= 0:
-                j["gpu_n"] = gn
+                j["gpu_n"] = max(gn, len(raw_gpus_val) if isinstance(raw_gpus_val, list) else 0, orig_ng or 0)
             elif isinstance(raw_gpus_val, list):
-                j["gpu_n"] = len(mapped)
+                j["gpu_n"] = max(len(raw_gpus_val), orig_ng or 0)
             u = matched_j.get("use") if isinstance(matched_j.get("use"), dict) else {}
             if isinstance(u.get("vram"), (int, float)) and not isinstance(u.get("vram"), bool):
                 j["vram"] = u["vram"]
@@ -1465,7 +1483,7 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             for r in we.get("done") or []:
                 if isinstance(r, dict) and r.get("project") == pid and r.get("name") == j.get("id"):
                     done_cands.append(r)
-        hit = _pick_best(done_cands, t_key="t1")
+        hit = _pick_best_job_row(done_cands, lroot, lqueue, t_key="t1")
         if hit is None:
             uc = work.get("usage_done")
             if uc is None:
@@ -1482,9 +1500,9 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             if urows:
                 cand_set = set(cand_hids)
                 pref_rows = [r for uh, r in urows if uh in cand_set]
-                hit = _pick_best(pref_rows, t_key="t") if pref_rows else None
+                hit = _pick_best_job_row(pref_rows, lroot, lqueue, t_key="t") if pref_rows else None
                 if hit is None:
-                    hit = _pick_best([r for _, r in urows], t_key="t")
+                    hit = _pick_best_job_row([r for _, r in urows], lroot, lqueue, t_key="t")
         if hit is not None:
             if isinstance(hit.get("vram_peak"), (int, float)) and not isinstance(hit.get("vram_peak"), bool):
                 j["vram_peak"] = hit["vram_peak"]
@@ -1501,6 +1519,53 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             j["gpu_n"] = len(j["gpus"])
         elif isinstance(plan, dict) and isinstance(plan.get("gpus"), list):
             j["gpu_n"] = len(plan["gpus"])
+    return exec_host
+
+
+def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list,
+              t: float, where: str, host_ok: bool, hp: dict | None, plans: dict,
+              host_art: str | None, host_is_eph: bool, host_storage: dict | None) -> None:
+    """单条任务归组、耗时/进度推演、用卡与显存补全及失败告警（从 _lane 纯拆分，#897/#980）。"""
+    j["lane"] = q["id"]
+    if host_art and not j.get("artifact_dir"):
+        j["artifact_dir"] = host_art
+    away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
+    if j["status"] == "running" and away and away != q["host"]:
+        j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
+    j["hold"] = is_hold(j["id"])
+    j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
+    exec_host = _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
+    _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok, exec_host=exec_host)
+    if j["status"] == "failed":
+        art = j.get("artifact_dir")
+        lane_hc = work["hcfg"].get(q["host"])
+        can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
+        if q["type"] == "ephemeral" or not can_retry:
+            why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
+            grace_until = (hp or {}).get("grace_until") if host_ok else None
+            grace_s = ""
+            if grace_until is not None and float(grace_until) > t:
+                grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
+            hp_storage = (hp or {}).get("storage")
+            vol = EP.artifact_vol(art, hp_storage) if art else None
+            art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
+            if art_text and not grace_s and vol and vol["persistent"]:
+                tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
+            elif art_text:
+                tail = f"；产物目录 {art_text}"
+            else:
+                tail = ""
+            alerts.append(alert(f"failed:{j['id']}", "agent",
+                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
+                                else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
+        else:
+            q_host = lane.get("host") or q.get("host") or "<主机|pool>"
+            q_file = lane.get("queue") or q.get("jobs") or "<清单>"
+            redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
+            art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
+            alerts.append(alert(f"failed:{j['id']}", "agent",
+                                f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
+                                else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
 
 
 def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: float) -> None:
@@ -1595,46 +1660,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     host_is_eph = bool(work["hcfg"].get(q["host"]) and host_caps(work["hcfg"][q["host"]]).source == "ephemeral")
     host_storage = (work["hcfg"].get(q["host"]) or {}).get("storage") or (hp or {}).get("storage")
     for j, ng in zip(jobs, ngpu_by_idx):
-        j["lane"] = q["id"]
-        if host_art and not j.get("artifact_dir"):
-            j["artifact_dir"] = host_art
-        away = j.pop("where", None)                    # current 里放行的主机（#95）：清单搬走前那台放的，那台接着跑完手上这几格
-        if j["status"] == "running" and away and away != q["host"]:
-            j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
-        j["hold"] = is_hold(j["id"])
-        j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
-        _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
-        _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
-        if j["status"] == "failed":
-            art = j.get("artifact_dir")
-            lane_hc = work["hcfg"].get(q["host"])
-            can_retry = supports(host_caps(lane_hc), "job_retry")[0] if lane_hc is not None else (q["type"] != "ephemeral")
-            if q["type"] == "ephemeral" or not can_retry:
-                why = f"：{j['fail_reason']}" if j.get("fail_reason") else ""
-                grace_until = (hp or {}).get("grace_until") if host_ok else None
-                grace_s = ""
-                if grace_until is not None and float(grace_until) > t:
-                    grace_s = f"；实例正处于失败保修窗（剩余约 {fmt_dur(float(grace_until) - t)}，可原地接管修 bug 或点「停止实例」提前止损）"
-                hp_storage = (hp or {}).get("storage")
-                vol = EP.artifact_vol(art, hp_storage) if art else None
-                art_text = EP.artifact_vol_text(art, hp_storage) if art else ""
-                if art_text and not grace_s and vol and vol["persistent"]:
-                    tail = f"；产物目录 {art_text}（确认旧实例已离线后可在新实例从 ckpt/latest.pt 续跑）"
-                elif art_text:
-                    tail = f"；产物目录 {art_text}"
-                else:
-                    tail = ""
-                alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）{why}{grace_s}{tail}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）{why}{grace_s}{tail}"))
-            else:
-                q_host = lane.get("host") or q.get("host") or "<主机|pool>"
-                q_file = lane.get("queue") or q.get("jobs") or "<清单>"
-                redo = f"要重跑请执行 labmon queue retry {q_host} {q_file} --project {cfg['id']} --job {j['id']}"
-                art_tail = f"；产物目录 {EP.artifact_vol_text(art, host_storage)}" if (host_is_eph and art) else ""
-                alerts.append(alert(f"failed:{j['id']}", "agent",
-                                    f"任务被终止（退出码 {j['killed']}）：{j['id']}（{where}）；{redo}{art_tail}" if j.get("killed")
-                                    else f"任务失败：{j['id']}（{where}）；{redo}{art_tail}"))
+        _lane_job(j, ng, q, lane, cfg, work, alerts, t, where, host_ok, hp, plans, host_art, host_is_eph, host_storage)
     for j in jobs if sv is not None else ():
         if j.get("verify"):                           # 待核验（#581）：只给实验会话，不进红色告警计数；同一行几台都看见也只有这一个 key
             alerts.append(alert(f"verify:{cfg['id']}:{q['id']}:{j['id']}", "agent",
@@ -1889,7 +1915,7 @@ def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
     return tier
 
 
-def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True) -> None:
+def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True, *, exec_host: str | None = None) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
     写了依赖（after=、afterany=）的带上推演里的 deps（[[项目, 任务(, "any")]]，时间线画连线）与其中还没满足的 wait（页面写“等 X 跑完”）；
@@ -1921,6 +1947,11 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         sr = work["susp"].get(key)
         if sr and sr.get("start") == j["start_ts"] and sr["s"] > 0:
             j["actual_min"] = max(0.0, j["actual_min"] - sr["s"] / 60)   # 实际耗时不含挂起
+        if j["status"] == "done" and not j.get("hold"):
+            _record_prog_hist(j, key, lane_id, where, work, t, fresh)
+    elif j["status"] == "queued" and fresh and not j.get("hold"):
+        cls = base_name(j["id"])
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
     elif j["status"] == "running":
         in_prep = bool(j.get("phase") and not EP.is_running_phase(j.get("phase")))
         sr = _suspend_track(work["susp"], key, j, t, paused=bool(j.get("suspended") or in_prep), prep=in_prep)
@@ -1937,24 +1968,31 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             work["prog"].pop(pkey, None)
             pseg = work["segs"].get(pkey)
             if pseg and pseg.get("run") == j.get("start_ts"):
-                pseg["t0"], pseg["i0"] = t, int((pseg.get("last") or [0, 0])[0])
+                pseg["t0"], pseg["i0"], pseg["s0"] = t, int((pseg.get("last") or [0, 0])[0]), round(float(sr["s"]), 1)
             j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
             j["remaining_min"] = None
             j["eta_ts"] = None
         else:
             pr = j.get("progress")
-            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sr["s"])
+            prev_seg = work["segs"].get(key)
+            prev_last_ts = prev_seg.get("last_ts") if (prev_seg and prev_seg.get("run") == j.get("start_ts")) else None
+            # 采样点累计挂起量取 log_mtime 对应时刻的 log_s（不含采样后才发生的挂起，#980 P1-B）
+            sample_sus = sr["log_s"] if (j.get("log_mtime") and sr.get("log_t") == j.get("log_mtime") and sr.get("log_s") is not None) else sr["s"]
+            samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sample_sus)
+            new_sample = bool(seg and seg.get("last_ts") is not None and seg.get("last_ts") != prev_last_ts)
             if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
                 # 本轮进度行被高频 \r 进度条刷出日志尾部窗口时，沿用同次运行上次真实采到的进度；不追加伪造采样或刷新时间戳
                 prev = samples[-1][1:3] if samples else seg.get("last")
                 if prev:
                     pr = j["progress"] = [int(prev[0]), int(prev[1])]
-            j["speed"] = _speeds(samples)
+            j["speed"] = _speeds(samples, seg)
             if seg and seg["k"] > 1:
                 work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
             is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
             floor = j["dur_min"]                   # 整个任务的时长兜底
             est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
+            if not j["hold"]:
+                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample, exec_host=exec_host)
             if est:
                 rem, j["eta_source"], rate = est
                 if rate is not None:
@@ -3200,8 +3238,229 @@ def _attempts(snap: dict, pid: str, t: float, *, eph_hids: set[str] | None = Non
 def eta_by_progress(src: str | None) -> bool:
     """运行中任务的预计结束是不是真正按日志进度外推出来的（近期速度、进度、进度（停了一阵））：
     overview._to_worker 据此写进 eta.json 的 prog，worker 的 run_tot 只把这些算作“按进度估”，
-    避免把没有进度行时看板回写的估时（开始 + 预计时长）当成按进度估的回声（#149）。"""
+    避免把没有进度行时看板回写的估时（开始 + 预计时长）当成按进度估的回声（#149）；
+    被历史校验夹逼后的“进度（按历史校验）”不计入，避免失衡进度污染 run_tot 与拼卡 _eta_live（#980）。"""
     return src in ("近期速度", "进度", "进度（停了一阵）")
+
+
+SKEW_WINDOW = 6                # 偏斜判定观察窗口（取最近 6 条已完成样本，#980）
+PROG_HIST_KEEP = 12            # 每类任务在 state.json["prog_hist"] 中保留的近期已完成样本上限（#980）
+SKEW_END_FRAC = 0.75           # 正常退出时最终进度 k/N < 0.75 视为「未满即退」偏斜样本（#980）
+SKEW_ALERT_COOLDOWN_S = 24 * 3600  # 仅因已完成样本保留 progress_skew 提醒的窗口（#980）
+
+
+def _prog_hist_sort_key(r: dict) -> tuple[int, int, str]:
+    """已完成进度档案的稳定时间序键（按结束时刻、开跑时刻、唯一运行标识升序，#980）。"""
+    return (int(r.get("t") or 0), int(r.get("run") or 0), str(r.get("id") or ""))
+
+
+def _is_skew_sample(rec: dict) -> bool:
+    """单条已完成进度样本是否呈现刻度偏斜（未满即退或运行期线性外推严重高估，#980）。"""
+    end, pr = rec.get("end"), rec.get("proj_r")
+    return (isinstance(end, (int, float)) and not isinstance(end, bool) and end < SKEW_END_FRAC) or (
+        isinstance(pr, (int, float)) and not isinstance(pr, bool) and pr > SKEW_PROJ_RATIO
+    )
+
+
+def analyze_progress_skew(samples: list | None) -> dict:
+    """分析某类任务近期已完成进度样本（state['prog_hist'][cls]），返回统计与偏斜判定（#980）。"""
+    valid = [s for s in (samples or ()) if isinstance(s, dict)
+             and isinstance(s.get("min"), (int, float)) and not isinstance(s.get("min"), bool)
+             and math.isfinite(s["min"]) and s["min"] > 0][-SKEW_WINDOW:]
+    if not valid:
+        return {"n": 0, "med_s": None, "max_s": None, "prog_n": 0, "skew_n": 0,
+                "skew_confirmed": False, "clean": False, "med_end": None, "med_proj_r": None}
+    mins = [float(s["min"]) for s in valid]
+    prog_rows = [s for s in valid if not s.get("multi") and (s.get("end") is not None or s.get("proj_r") is not None)]
+    skew_rows = [s for s in prog_rows if _is_skew_sample(s)]
+    recovered = len(prog_rows) >= 2 and not _is_skew_sample(prog_rows[-1]) and not _is_skew_sample(prog_rows[-2])
+    skew_confirmed = (not recovered and len(prog_rows) >= SKEW_MIN_SAMPLES
+                      and len(skew_rows) >= 2 and len(skew_rows) * 2 >= len(prog_rows))
+    clean = (not skew_confirmed and len(prog_rows) >= SKEW_MIN_SAMPLES
+             and (len(skew_rows) == 0 or (len(prog_rows) >= 4 and len(skew_rows) * 3 < len(prog_rows))))
+    low_ends = [float(s["end"]) for s in skew_rows if isinstance(s.get("end"), (int, float)) and s["end"] < SKEW_END_FRAC]
+    high_projs = [float(s["proj_r"]) for s in skew_rows if isinstance(s.get("proj_r"), (int, float)) and s["proj_r"] > SKEW_PROJ_RATIO]
+    return {
+        "n": len(valid), "med_s": statistics.median(mins) * 60.0, "max_s": max(mins) * 60.0,
+        "prog_n": len(prog_rows), "skew_n": len(skew_rows),
+        "skew_confirmed": skew_confirmed, "clean": clean,
+        "med_end": statistics.median(low_ends) if low_ends else None,
+        "med_proj_r": statistics.median(high_projs) if high_projs else None,
+    }
+
+
+def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t: float, fresh: bool) -> None:
+    """记录正常完成任务（done）的进度档案供后续偏斜识别与历史校验夹逼（#980）。"""
+    actual_min = j.get("actual_min")
+    start_ts = j.get("start_ts")
+    if actual_min is None or actual_min <= 0 or not start_ts:
+        return
+    cls = base_name(j["id"])
+    rows = work.setdefault("prog_hist", {}).setdefault(cls, [])
+    run = int(start_ts)
+    end_t = int(j.get("end_ts") or t)
+    seg = work["segs"].get(key)
+    same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 2.0)
+    # 归档执行主机只认任务实跑物理机或同次运行 seg["host"]，绝不用搬迁后车道当前登记主机（#980 P1-1）
+    raw_host = j.get("host") or (seg.get("host") if same_run else None)
+    host_val = raw_host if (raw_host and not is_shared_host(raw_host)) else None
+    rec_id = f"{lane_id}/{j['id']}@{run}"
+    is_multi = bool(same_run and seg.get("k", 1) > 1)
+    end_frac, proj_r = None, None
+    if not is_multi:
+        # 仅消费非回填的真实终态进度；绝不把运行中快照 seg["last"] 或 _norm_jobs 回填进度冒充终态（#980 P1-2）
+        pr = None if j.get("progress_backfilled") else j.get("progress")
+        if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
+            end_frac = round(float(pr[0]) / float(pr[1]), 4)
+        pms = seg.get("proj_mins") if same_run else None
+        if pms:
+            proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
+    existing = next((r for r in rows if isinstance(r, dict) and r.get("id") == rec_id), None)
+    if existing is None:
+        # 匿名旧盘记录迁移：按落盘值严格精确相等，且仅在唯一命中时认领（#980 P2）
+        am_r = round(float(actual_min), 2)
+        cands = [
+            r for r in rows if isinstance(r, dict) and not r.get("id")
+            and r.get("run") == run and r.get("t") == end_t
+            and r.get("min") == am_r and r.get("end") == end_frac
+        ]
+        if len(cands) == 1:
+            existing = cands[0]
+    if existing is not None:
+        if not existing.get("id"):
+            existing["id"] = rec_id
+        if is_multi:
+            existing["multi"] = True
+            existing["end"] = None
+            existing["proj_r"] = None
+        elif not existing.get("multi"):
+            if end_frac is not None and existing.get("end") is None:
+                existing["end"] = end_frac
+            if proj_r is not None and existing.get("proj_r") is None:
+                existing["proj_r"] = proj_r
+        if host_val and not existing.get("host"):
+            existing["host"] = host_val
+    else:
+        rows[:] = sorted((r for r in rows if isinstance(r, dict)), key=_prog_hist_sort_key)[-PROG_HIST_KEEP:]
+        new_key = (end_t, run, rec_id)
+        if len(rows) < PROG_HIST_KEEP or new_key > _prog_hist_sort_key(rows[0]):
+            rec = {"id": rec_id, "run": run, "min": round(float(actual_min), 2), "end": end_frac, "proj_r": proj_r, "t": end_t}
+            if is_multi:
+                rec["multi"] = True
+            if host_val:
+                rec["host"] = host_val
+            rows.append(rec)
+            rows.sort(key=_prog_hist_sort_key)
+            del rows[:-PROG_HIST_KEEP]
+    if fresh and t - float(j.get("end_ts") or t) <= SKEW_ALERT_COOLDOWN_S:
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
+
+
+def _host_gpus_info(work: dict, cur_host: str | None) -> tuple[dict, list[dict]]:
+    """取出物理机最新 worker status 与含型号的 GPU 列表（供夹逼型号校验共用，#980 P1）。"""
+    st = ((work.get("wst") or {}).get(cur_host) or {}).get("status") or {}
+    gs = [g for g in ((st.get("info") or {}).get("gpus") or ()) if isinstance(g, dict) and g.get("name")]
+    return st, gs
+
+
+def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict,
+                      j: dict | None = None) -> bool:
+    """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
+    if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
+        return False
+    if not cur_host or is_shared_host(cur_host):
+        return False
+    hh, hg = d.get("hist_host"), d.get("hist_gpu")
+    _, gs = _host_gpus_info(work, cur_host)
+    if hh:
+        return hh == cur_host and mixed_gpu_clamp_ok(gs, (j or {}).get("gpus"), (j or {}).get("gpu_n"), None, bool(d.get("hist_cpu")))
+    if hg:
+        if not gs:
+            return cur_host == lane_h
+        return mixed_gpu_clamp_ok(gs, (j or {}).get("gpus"), (j or {}).get("gpu_n"), hg, False)
+    return cur_host == lane_h and len({g["name"] for g in gs}) <= 1
+
+
+def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
+                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False, exec_host: str | None = None) -> tuple[float, str, float | None] | None:
+    """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
+    cls = base_name(j["id"])
+    rows = work.get("prog_hist", {}).get(cls) or []
+    sk = analyze_progress_skew(rows)
+    if fresh:
+        work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
+    lane_h = (work.get("lane_host") or {}).get(lane_id)
+    cur_host = exec_host or j.get("host") or (seg.get("host") if seg else None) or lane_h
+    if seg is not None and cur_host and not is_shared_host(cur_host) and not seg.get("host"):
+        seg["host"] = cur_host
+    if not est or not eta_by_progress(est[1]):
+        return est
+    pr = j.get("progress")
+    last_ts = seg.get("last_ts") if seg is not None else None
+    if (new_sample and seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0
+            and pr[0] / pr[1] <= 0.85 and last_ts is not None and est[2] and est[2] > 0
+            and seg.get("proj_ts") != last_ts):
+        # 历史投影严格锚定新采样时刻的有效已用时长与速度，不受下轮重采或 left(r) 防归零重锚定污染（#980 P1-4）
+        run_t0 = float(seg["run"]) if seg.get("run") is not None else float(j.get("start_ts") or last_ts)
+        sample_el = float(last_ts) - run_t0 - float(seg.get("sus0") or 0.0)
+        if sample_el >= 60.0:
+            rem_at_sample = (float(pr[1]) - float(pr[0])) / (float(est[2]) / 60.0)
+            pms = seg.setdefault("proj_mins", [])
+            pms.append(round((sample_el + rem_at_sample) / 60.0, 2))
+            del pms[:-30]
+            seg["proj_ts"] = last_ts
+    skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
+    if _dur_matches_host(d, cur_host, lane_h, work, j):
+        h_med = float(d["min"]) * 60.0
+        h_max = float(d.get("hist_max") or d["min"]) * 60.0
+        h_n = int(d["hist_n"])
+    else:
+        _, gs = _host_gpus_info(work, cur_host)
+        mixed_host = len({g["name"] for g in gs}) > 1
+        same_host = [] if mixed_host else [
+            float(r["min"]) for r in rows
+            if isinstance(r, dict) and cur_host and not is_shared_host(cur_host) and r.get("host") == cur_host
+            and isinstance(r.get("min"), (int, float)) and not isinstance(r.get("min"), bool)
+            and math.isfinite(r["min"]) and r["min"] > 0
+        ]
+        if len(same_host) >= SKEW_MIN_SAMPLES:
+            h_med = statistics.median(same_host) * 60.0
+            h_max = max(same_host) * 60.0
+            h_n = len(same_host)
+            if cur_host == lane_h and d.get("min") and float(d["min"]) * 60.0 > h_med:
+                h_med = float(d["min"]) * 60.0
+                h_max = max(h_max, h_med)
+        else:
+            if clean_h:
+                j["eta_verified"] = True
+            return est
+    clamped_rem, hit = clamp_progress_eta(el, est[0], h_med, h_max, h_n, skew_confirmed=skew_c, clean_progress_hist=clean_h)
+    if hit:
+        return (clamped_rem, "进度（按历史校验）", est[2])
+    if clean_h:
+        j["eta_verified"] = True
+    return est
+
+
+def _emit_skew_alerts(snap: dict, work: dict) -> None:
+    """在本轮全部任务入账后，按最新 prog_hist 统一判定并发出 progress_skew:<车道>:<类> 诊断提醒（#980）。"""
+    ph = work.get("prog_hist") or {}
+    for (lane_id, cls), where in sorted(work.get("skew_alerts", {}).items()):
+        sk = analyze_progress_skew(ph.get(cls))
+        if not sk["skew_confirmed"]:
+            continue
+        me, mp = sk.get("med_end"), sk.get("med_proj_r")
+        if me is not None and mp is not None:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次存在进度刻度偏斜（常见在 {me:.0%} 即正常退出，且线性外推偏大约 {mp:.1f}×）"
+        elif me is not None:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次在进度仅约 {me:.0%} 时即正常退出"
+        else:
+            why = f"近 {sk['prog_n']} 次已完成样本中 {sk['skew_n']} 次出现进度刻度失衡或尾部瞬跳（运行期线性外推偏大约 {mp:.1f}×）"
+        snap["alerts"].append(alert(
+            f"progress_skew:{lane_id}:{cls}", "agent",
+            f"{where} 的同类任务 {cls} {why}，导致线性 ETA 显著高估（看板已按历史实测自动夹逼）。"
+            "请调整脚本的 PROGRESS k/N 刻度使其与真实墙钟耗时大致同权，轻收尾/验证/导出折叠为 1–2 步"
+            "（见 skills/lab-experiments/lists.md「进度行」）；连续跑完 2 条正常样本后本提醒自动解除"))
 
 
 def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,
@@ -3220,9 +3479,15 @@ def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | 
     first = not seg or (seg["k"] == 1 and seg["i0"] == 0)
     gap = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
     stale = (len(samples) >= 2 or not first) and bool(samples) and t - samples[-1][0] > max(600, 3 * (statistics.median(gap) if gap else 0))
-    recent = None if stale else _recent_rate(samples, t)
+    recent = None if stale else _recent_rate(samples, t, seg)
     a = next((x for x in samples if x[1] > 0), None) if first else [seg["t0"], seg["i0"]]   # 平均速度的起点
-    d = samples[-1][0] - a[0] if pr and a and samples and pr[0] > a[1] and samples[-1][0] > a[0] else None   # 平均速度的跨度（秒）
+    d = None
+    if pr and a and samples and pr[0] > a[1] and samples[-1][0] > a[0]:
+        raw_d = samples[-1][0] - a[0]
+        a_sus = _samp_sus(seg, a[0]) if first else float((seg or {}).get("s0") or 0.0)
+        sus_d = max(0.0, _samp_sus(seg, samples[-1][0]) - a_sus)
+        eff_d = raw_d - sus_d
+        d = eff_d if eff_d > 0 else None   # 平均速度的有效运行跨度（秒，扣除采样间挂起，#980 P1-3）
     # 第一段只有一个步数 > 0 的采样。采样修剪空了（日志 PROG_KEEP 以上没更新、进度还在）不算：那不是进度刚开始，交给估时等后备
     single = first and bool(pr) and pr[0] > 0 and d is None and bool(samples)
     over = (overrun_left(el), f"剩余按已用的 {OVER_FRAC:.0%}（进度刚开始）", None)   # 它又没有估时或已超估时
@@ -3283,20 +3548,31 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     if pr:
         pr_pair = [int(pr[0]), int(pr[1])]
         ts = j.get("log_mtime") or t
+        sus_r = round(float(sus), 1)
         prev = ss[-1][1:3] if ss else seg.get("last")
         if prev and (prev[1] != pr_pair[1] or pr_pair[0] < prev[0]):  # 总步数变了或进度回退：换了一段，重新采
             ss.clear()
-            seg.update(t0=ts, i0=pr_pair[0], k=seg["k"] + 1)
-            seg.pop("last", None)
+            seg.update(t0=ts, i0=pr_pair[0], s0=sus_r, k=seg["k"] + 1)
+            for dk in ("last", "last_ts", "proj_mins", "proj_ts", "sus_by_t"):
+                seg.pop(dk, None)
         if ss:
             if ss[-1][1] != pr_pair[0] and ts > ss[-1][0]:
                 ss.append([ts, pr_pair[0], pr_pair[1]])
                 seg["sus0"] = sus
+                seg["last_ts"] = ts
+                if sus_r > 0:
+                    seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         elif seg.get("last") != pr_pair:                          # 采样修剪空后若仍是同一旧进度（如仅 \r 刷新 mtime），不伪造新采样
             ss.append([ts, pr_pair[0], pr_pair[1]])
             seg["sus0"] = sus
+            seg["last_ts"] = ts
+            if sus_r > 0:
+                seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         seg["last"] = pr_pair
     ss[:] = [x for x in ss if t - x[0] <= PROG_KEEP][-300:]
+    if seg.get("sus_by_t"):
+        keep_ts = {str(round(x[0], 3)) for x in ss}
+        seg["sus_by_t"] = {k: v for k, v in seg["sus_by_t"].items() if k in keep_ts}
     return ss, seg
 
 
@@ -3332,24 +3608,43 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
             if created and j.get("start_ts") and t > j["start_ts"] and not (pr0 and pr0[0] > 0):
                 add(j["start_ts"])
         elif mt and j["start_ts"] < mt < t:
-            sr["s"] += t - mt
+            resume_floor = sr.get("resume_t")
+            if resume_floor is None and sr.get("s", 0.0) > 0:
+                resume_floor = sr.get("t")
+            t0_sus = max(mt, float(resume_floor or 0.0))
+            if t0_sus < t:
+                sr["s"] += t - t0_sus
         sr["last"] = t
     else:
+        if sr["last"] is not None:
+            sr["resume_t"] = t
         sr["last"] = None
     sr["t"] = t
     return sr
 
 
-def _speeds(ss: list) -> list:
-    """相邻两次采样之间的速度（步 / 分钟），供页面画速度曲线。"""
-    return [[b[0], round((b[1] - a[1]) / (b[0] - a[0]) * 60, 3)] for a, b in zip(ss, ss[1:]) if b[0] - a[0] > 20]
+def _samp_sus(seg: dict | None, ts: float) -> float:
+    """采样时刻 ts 对应的累计挂起秒数（存于 seg['sus_by_t']，不改变 work['prog'] 3 元组契约，#980 P1-3）。"""
+    return float(((seg or {}).get("sus_by_t") or {}).get(str(round(ts, 3)), 0.0))
 
 
-def _recent_rate(ss: list, t: float) -> float | None:
-    """最近 RECENT 秒内的平均速度（步 / 秒）；跨度不足 5 分钟或没有前进时返回 None。"""
+def _speeds(ss: list, seg: dict | None = None) -> list:
+    """相邻两次采样之间的速度（步 / 分钟，扣除区间挂起），供页面画速度曲线。"""
+    out = []
+    for a, b in zip(ss, ss[1:]):
+        dt = (b[0] - a[0]) - max(0.0, _samp_sus(seg, b[0]) - _samp_sus(seg, a[0]))
+        if dt > 20:
+            out.append([b[0], round((b[1] - a[1]) / dt * 60, 3)])
+    return out
+
+
+def _recent_rate(ss: list, t: float, seg: dict | None = None) -> float | None:
+    """最近 RECENT 秒内的平均速度（步 / 秒，扣除区间挂起）；有效跨度不足 5 分钟或没有前进时返回 None。"""
     rs = [x for x in ss if t - x[0] <= RECENT]
-    if len(rs) >= 2 and rs[-1][0] - rs[0][0] >= 300 and rs[-1][1] > rs[0][1]:
-        return (rs[-1][1] - rs[0][1]) / (rs[-1][0] - rs[0][0])
+    if len(rs) >= 2 and rs[-1][1] > rs[0][1]:
+        dt = (rs[-1][0] - rs[0][0]) - max(0.0, _samp_sus(seg, rs[-1][0]) - _samp_sus(seg, rs[0][0]))
+        if dt >= 300:
+            return (rs[-1][1] - rs[0][1]) / dt
     return None
 
 

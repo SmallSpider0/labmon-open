@@ -2254,7 +2254,7 @@ def gpus_of(hs):
     return "、".join(sorted({h["gpu"] for h in hs if h.get("gpu")}))
 
 
-def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
+def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, host=None):
     """duration 的同类那一支（hs 是可用的记录）：同类近 HIST_N 次（按并行数挑）。这一个与记录都有估时就按 实际/估时 的中位数折算
     （估时与现在相同的优先），否则取实际用时的中位数；估时改过、旧比值又不在 RATIO_OK 里时也取实际用时（#134）。
     other：hs 是别的型号的记录（#139）——速度不同，只借比值（要这一个有估时）、不用实际用时，截止余量按 CUT_EST_MARGIN。
@@ -2263,6 +2263,28 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
     same = near([h for h in hs if _C.base_name(h.get("name") or "") == cls][-_C.RATIO_N:], k, _C.HIST_N)
     if not same:
         return None
+    def _clamp_meta(rows, hmax):
+        if other or scale is not None or len(rows) < _C.SKEW_MIN_SAMPLES:
+            return {}
+        if model and all(h.get("gpu") == model for h in rows):
+            return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_gpu": model}
+        if host and all(h.get("host") == host for h in rows):
+            meta = {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_host": host}
+            def _is_cpu_row(h):
+                if h.get("gpu"):
+                    return False
+                ng, gs = h.get("ngpu"), h.get("gpus")
+                if ng is None and gs is None:
+                    return False
+                if ng is not None and not (isinstance(ng, int) and not isinstance(ng, bool) and ng == 0):
+                    return False
+                if gs is not None and not (isinstance(gs, list) and len(gs) == 0):
+                    return False
+                return True
+            if all(_is_cpu_row(h) for h in rows):
+                meta["hist_cpu"] = True
+            return meta
+        return {}
     cs = [c for c in map(rec_conc, same) if c is not None]
     par = "（同卡并行约 %g 条）" % round(statistics.median(cs), 1) if cs and max(cs) > 1.05 else ""
     ks = [(h, h["est_min"], h["min"] / h["est_min"]) for h in same if h.get("est_min")]
@@ -2281,7 +2303,8 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
                                  "k": round(m / e, 3), "cls": cls, "same": False},
                                 e * max(qs) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(qs)), _C.CUT_EST_MARGIN, c_ref=cr_used)
             pfx = "别的型号 %s 上" % gpus_of(same) if other else ""
-            return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other},
+            meta = _clamp_meta([h for h, _ in used], e * max(qs))
+            return with_cut({"min": e * q, "src": "%s同类近 %d 次%s 实际/估时 ×%.2f" % (pfx, len(qs), par, q), "k": round(q, 3), "cls": cls, "same": not other, **meta},
                             e * max(qs), "%s同类近 %d 次里最长的" % (pfx, len(qs)), _C.CUT_EST_MARGIN if other else _C.DUR_MARGIN, c_ref=cr_used)
         off = q                                              # 当时的估时与实际差 3 倍以上（写错了）：不拿比值放大改过的估时，按实际用时（#134）
     if other:
@@ -2295,8 +2318,9 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None):
                          "k": round(m / e, 3) if e else None, "cls": cls, "same": False},
                         max(ms) * scale, "%s 同类近 %d 次里最长按速度比换算" % (sm, len(same)), _C.CUT_EST_MARGIN, c_ref=cr_same)
     m = statistics.median(ms)
+    meta = _clamp_meta(same, max(ms))
     return with_cut({"min": m, "src": "同类近 %d 次%s实际用时%s" % (len(same), par, "（当时估时与实际差 ×%.1f，不按比值折算）" % off if off else ""),
-                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
+                     "k": round(m / e, 3) if e else None, "cls": cls, "same": True, **meta}, max(ms), "同类近 %d 次里最长的" % len(same), c_ref=cr_same)
 
 
 def ratio_dur(hs, r, e, k, ix, other=False):
@@ -2427,7 +2451,7 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
     return now + _C.overrun_left(max(0.0, now - float(t0) - sus_v))
 
 
-def duration(hist, r, model=None, k=1, run=None, deps=None):
+def duration(hist, r, model=None, k=1, run=None, deps=None, host=None):
     """任务要跑多久（分钟，中间值）：看板的预计时间与截止前的准入共用这一处。r 是请求（项目、名字、est_min，有的再带 tag、清单 root + queue）。依次看：
     - 同型号的同类（项目 + 去掉种子编号的名字）跑成功过的（same_dur）；
     - 同型号（含全池汇聚）同类在跑按日志进度估的总时长（run）；
@@ -2441,7 +2465,7 @@ def duration(hist, r, model=None, k=1, run=None, deps=None):
     ix = hist_index(hist)
     if deps is not None:
         deps.add(("cls", proj, cls))
-    d = same_dur(ix.cls(proj, cls, model), r, e, k)
+    d = same_dur(ix.cls(proj, cls, model), r, e, k, model=model, host=host)
     if d:
         return d
     run_same, run_other = [], []
@@ -3005,7 +3029,7 @@ class SchedMixin:
             d = self.gang_dur(r, f)
             return (d, "成组 %s 里最长的成员" % r["gang"]) if src else d
         if r.get("kind", "queue") != "queue":
-            d = duration(self.hist, r, self.model(), 1 if k is None else k)
+            d = duration(self.hist, r, self.model(), 1 if k is None else k, host=self.host)
         elif k is None:
             d = self.durs.get(_C.lane_key(r), {}).get(r["name"])
         else:
@@ -3134,11 +3158,12 @@ class SchedMixin:
         def f(k, model=None):
             k = conc_key(k)
             m_eff = self.model() if model is None else model
-            c = self.durk.get(ck + (k, m_eff))
+            h_eff = self.host if model is None else None
+            c = self.durk.get(ck + (k, m_eff, h_eff))
             if c is None or c[0] != ix.uid or ix.ver(c[1]) != c[2]:   # 用到的组有了新行才重算（#612）
                 dp = set()
-                d = duration(self.hist, x, m_eff, k, run, deps=dp)
-                c = self.durk[ck + (k, m_eff)] = (ix.uid, dp, ix.ver(dp), d)
+                d = duration(self.hist, x, m_eff, k, run, deps=dp, host=h_eff)
+                c = self.durk[ck + (k, m_eff, h_eff)] = (ix.uid, dp, ix.ver(dp), d)
             if deps is not None:
                 deps.update(c[1])
             return c[3]
@@ -3150,29 +3175,44 @@ class SchedMixin:
         return f
 
     def load_eta(self):
-        """看板写来的运行中任务预计结束 {"t": 写的时刻, "jobs": {"项目|任务": 时刻}, "prog": ["项目|任务", …]}（项目看板算的；prog 是其中真正按日志进度外推的，#149）；文件变了才重读。"""
+        """看板写来的运行中任务预计结束（含 prog 与 verified，#149/#980）；文件变了才重读。"""
         try:
             m = _C.fsig(self.p.eta)
         except OSError:
-            self.eta, self.eta_prog, self.eta_t, self.eta_m = {}, set(), 0, None
+            self.eta, self.eta_prog, self.eta_verified, self.eta_t, self.eta_m = {}, set(), set(), 0, None
             return
         if m != self.eta_m:
             try:
                 d = json.loads(_C.read(self.p.eta, "{}") or "{}")
             except ValueError:
                 d = {}
-            p = d.get("prog")
-            self.eta, self.eta_prog, self.eta_t, self.eta_m = d.get("jobs") or {}, set(p) if isinstance(p, list) else set(), d.get("t") or 0, m
+            p, v = d.get("prog"), d.get("verified")
+            self.eta = d.get("jobs") or {}
+            self.eta_prog = set(p) if isinstance(p, list) else set()
+            self.eta_verified = set(v) if isinstance(v, list) else set()
+            self.eta_t, self.eta_m = d.get("t") or 0, m
+
+    def _gpu_ok(self, j, di):
+        return _C.mixed_gpu_clamp_ok(self.info.get("gpus"), j.get("gpus"), j.get("ngpu"), di.get("hist_gpu"), bool(di.get("hist_cpu")))
 
     def run_end(self, j, now):
-        """运行中任务的预计结束：看板写来的（任务开始后写的才算这一次）、否则 开始 + 累计挂起 + 预计时长；超了预计的剩余按 overrun_left 估（已跑不含挂起的 20%、至少 10 分钟，#149），
-        不当“马上结束”。时长不明的（没估时也没有同类历史）为 None。
-        占位任务不看看板写来的（它没有日志进度，看板的就是推演的回声）；写了 after= 的等的都已结束时算现在（它下一次检查就放行）。"""
+        """运行中任务的预计结束：优先看板 eta.json（未标 verified 时经 pure.clamp_progress_eta 按同类稳定历史兜底夹逼，#980），否则开始+挂起+估时。"""
         hold = _C.is_hold(j["name"])
-        e = None if hold else self.eta.get("%s|%s" % (j.get("project"), j["name"]))
-        d = self.req_dur(j, self.k_of(j))
+        ek = "%s|%s" % (j.get("project"), j["name"])
+        e = None if hold else self.eta.get(ek)
+        k_val = self.k_of(j)
+        d = self.req_dur(j, k_val)
         sus = _M.job_sus(j, now)
-        end = e if e and self.eta_t >= j["t0"] else j["t0"] + sus + d * 60 if d is not None else None
+        if e and self.eta_t >= j["t0"]:
+            if ek not in (getattr(self, "eta_verified", None) or ()) and e > now:
+                di = self.dur_k(j)(k_val) if j.get("kind", "queue") == "queue" else duration(self.hist, j, self.model(), k_val, host=self.host)
+                if di and di.get("same") and (di.get("hist_n") or 0) >= _C.SKEW_MIN_SAMPLES and self._gpu_ok(j, di):
+                    cr, hit = _C.clamp_progress_eta(max(0.0, now - j["t0"] - sus), e - now, di["min"] * 60.0, (di.get("hist_max") or di["min"]) * 60.0, di["hist_n"])
+                    if hit:
+                        e = now + cr
+            end = e
+        else:
+            end = j["t0"] + sus + d * 60 if d is not None else None
         if end is None or end > now:
             return end
         return now if hold and _DP.dep_keys(j) else now + _C.overrun_left(max(0.0, now - j["t0"] - sus))
