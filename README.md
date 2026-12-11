@@ -38,7 +38,7 @@
 
 本机需要 Python ≥ 3.11（用到内置的 `tomllib`），没有第三方依赖。服务器端只需要系统自带的 `python3`（≥ 3.8）。
 
-在一台只用命令行的新机器上，先向管理员要齐三样：看板网址、登录名和一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录（把自己的 SSH 公钥发给管理员，换回 SSH 地址）。拿设置码在登录页「用设置码设口令」登录。浏览器使用内网 HTTPS 入口时要信任看板的 CA 证书，使用 TX 公网入口时还要导入维护者签发的客户端证书。
+在一台只用命令行的新机器上，先向管理员要齐三样：看板网址、登录名和一次性设置码；能用的服务器或共有算力池；上传代码用的 SSH 登录（尚未配好本机 SSH 时，由管理员开启「配本机 SSH」并私下发固定私钥；已配好直接沿用即可）。拿设置码在登录页「用设置码激活」设个人口令并登录。浏览器使用内网自签 HTTPS 入口时按需信任看板 CA 证书；公网入口经随机路径前缀 + HTTPS + 账号登录直连，无需客户端证书（见 [docs/onboarding.md](docs/onboarding.md)）。
 
 1. 打开「我的 → 账号与安装」，点「复制给 AI 的上手指令」粘贴给 AI 助手，由它安装（推荐，见 [新组员接入与 AI 一键上手指南](docs/onboarding.md)）；或选操作系统，复制一键安装命令到终端运行。没有 GitHub 的环境展开「无 GitHub / 离线环境备用」，下载 `labmon-install.sh` 后运行：
 
@@ -46,7 +46,7 @@
    sh ~/Downloads/labmon-install.sh
    ```
 
-   脚本用下载包离线创建命令行的虚拟环境，并生成 `~/.config/labmon/client.toml`。当服务端 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论从内网还是公网下载，都会自动把内网入口排前、公网入口排后写入两条 `[[servers]]`（内网 HTTPS 配有 `[server].ca_cert` 时自动附带并绑定 CA 公钥，公网项不钉内网自签 CA）；仅配单入口时只写当前入口。已有配置时另存为 `client.toml.new`。内网使用私有 CA 而包里未附时，按脚本提示向看板管理员领取 CA 公钥，保存后启用该入口的 `ca`，再登录。从公网访问时，按 [docs/deploy.md「给新用户签客户端证书」](docs/deploy.md#给新用户签客户端证书) 填好 `cert` 和 `key`。
+   脚本用下载包离线创建命令行的虚拟环境，并生成 `~/.config/labmon/client.toml`。当服务端 `[server]` 同时配置了 `lan_hosts` 与 `public_hosts` 时，无论从内网还是公网下载，都会自动把内网入口排前、公网入口排后写入两条 `[[servers]]`（内网 HTTPS 配有 `[server].ca_cert` 时自动附带并绑定 CA 公钥，公网项不钉内网自签 CA）；仅配单入口时只写当前入口。已有配置时另存为 `client.toml.new`。内网使用私有 CA 而包里未附时，按脚本提示向看板管理员领取 CA 公钥，保存后启用该入口的 `ca`，再登录。公网入口零客户端证书直连，无需另配 `cert` 和 `key`。
 2. 本人在终端跑 `labmon login`（用 AI 安装时也由自己跑，口令、设置码、令牌不发给 AI），输入看板账号和口令，给这台机器创建一个 `project` 令牌。随后用 `labmon host list` 检查能否连接。普通用户的列表由管理员给这人开放的主机决定。
 3. 看到版本提示时跑 `labmon update`，从看板取新版。
 
@@ -138,7 +138,7 @@ labmon/page.html        项目页的单文件页面模板，只读快照
 labmon/overview.py      工作台的数据：读各主机 worker 的状态、连通与租期（health）、调度卡 sched_view、各卡被谁占着 occupancy；
                         写给各主机 worker 的 eta.json、sched.json 与 returned.json；渲染 overview.html
 labmon/overview.html    工作台的单文件页面模板（HTML、样式与脚本内联壳，渲染时内联 common.js 与 overview_js/*.js）
-labmon/overview_js/     工作台脚本模块（渲染时按序内联进 overview.html）：core（路由/告警/租期/导航）/ account（我的账号）/ home（记录/总览/表格/主机资源卡）/ sched（临时指令/调度卡/记录卡/自用续租）/ storage（共享盘/本地盘/主机页）/ fleet（组内卡片墙/借用/弹窗与时刻选择）/ fleetops（平台操作/批量续租/人员）/ project（项目管理抽屉/登记搬移/项目配置/归档）/ app（顶层渲染/保活守护抽屉/抽屉分发/全局事件与轮询）
+labmon/overview_js/     工作台脚本模块（渲染时按序内联进 overview.html）：core（路由/告警/租期/导航）/ account（我的账号）/ home（记录/总览/表格/主机资源卡）/ sched（临时指令/调度卡/记录卡/自用续租）/ storage（共享盘/本地盘/主机页）/ fleet（组内卡片墙/借用/弹窗与时刻选择）/ fleetops（平台操作/批量续租/人员）/ project（项目管理抽屉/登记搬移/项目配置/归档）/ help（问号微提示/角色感知 #/help 抽屉/原地按需图文展开）/ app（顶层渲染/保活守护抽屉/抽屉分发/全局事件与轮询）
 labmon/common.js        页面共用的脚本（转义、悬停提示、本机存的设置、时刻与时长的文字、借用的说明与小标签、主机短名与车道名、时间线引擎与占用条），渲染时内联进页面
 labmon/serve.py         看板服务：各项目、工作台、组内服务器的采集线程与 HTTP（路由全表见文件头部注释）；内网与公网两个入口，路由表 ROUTES 定每条要的权限（docs/api.md）；
                         只认 JSON 类型与同源的 POST、校验 Host（防跨站，docs/workbench.md「防跨站请求」）
@@ -157,6 +157,12 @@ labmon/lease.py         服务租约：每个 worker_home 下一份，只有主�
 labmon/backup.py        冷备与恢复：打包状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出）与主机清单（不含秘密），笔记本经 API 取、留 14 份，labmon server restore 验库后恢复并兼容旧纯 JSONL 冷备自动迁移
 labmon/hostcheck.py     看板服务跑在 WSL 里时体检所在的 Windows 机（待装更新、待重启、开机时长、内存、隧道），到时推提醒；总览的「看板服务」小卡（labmon hostcheck）
 labmon/labmon_worker.py 服务器端队列执行器的入口脚本（调用同目录的 worker/ 包，见 docs/worker.md）
+labmon/labmon_agent.py  出站 HTTPS Agent 单文件客户端（零第三方依赖、兼容 Python 3.8+）：免开 SSH 穿透 NAT，承载个人电脑/外部机与 Colab 临时 Agent 双向长轮询
+labmon/labmon_ephemeral.py  Colab / 临时实例最薄 HTTPS Push 客户端（零第三方依赖）：用于 attach 补挂单进程、Notebook track() 与纯内网 colab relay 采样
+labmon/agent.py         服务端出站 Agent 管理（单台受限令牌签发/轮换、心跳与长轮询动作分发、安装命令生成）
+labmon/exthost.py       外部独立主机管理（零私钥 Ed25519 SSH / Agent 接入、共享与撤回、防卡顿上限与外租机截止保护）
+labmon/ephemeral.py     Colab 与临时实例服务端汇聚（临时 Agent 注册、Push 心跳、180s TTL 结转、个人 CU 订阅推算与 Drive 摘要）
+labmon/queuectl.py      统一队列 CLI（labmon queue new/ls/add/rm/move/par/kill/retry/log）与项目目录围栏校验
 labmon/worker/          服务器端队列执行器子包（只用 Python 3.8 标准库、不 import 本包）：pure（看板与 worker 共用的纯函数与常量）/ osutil（跨平台薄 OS 适配）/ ops（SSH 与 Agent 共用的唯一远端队列操作）/ common / queue / disk / measure / keepalive / deps / sched / forecast / core / fit / cli
 labmon/workerctl.py     在看板服务那台上部署、拉起、停止 worker，登记队列，下临时指令（每条命令一次 ssh，复用看板的连接）
 labmon/renew.py         自用主机的预备续租，以及续租后拉起 worker、放行；运行中任务的预计结束 eta_of（续租与借用的截止判断共用）
