@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import io
 import os
 import subprocess
@@ -280,7 +281,11 @@ class TestLaunchEndToEnd(LaunchBoardBase):
             rc, _, _ = self._launch(["worker", "--project", "proj-a", "--host-id", "colab-w32", "--par", "32"], _kernel([]))
         self.assertEqual(rc, 3)
         ex.assert_called_once()
-        self.assertIn("zipapp_z", ex.call_args.args[3])
+        payload = ex.call_args.args[3]
+        self.assertIn("zipapp_b64", payload)
+        self.assertNotIn("zipapp_z", payload)
+        raw_zip = base64.b64decode(payload["zipapp_b64"])
+        self.assertEqual(raw_zip[:2], b"PK")
 
     def test_url_falls_back_to_labmon_url_info(self):
         calls: list = []

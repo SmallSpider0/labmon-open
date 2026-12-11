@@ -638,10 +638,36 @@ def cookie_of(headers) -> str | None:
     return m.value if m and m.value else None
 
 
+def _resolve_ident(d: dict, via: str, key: str, t: float | None = None) -> tuple[Ident, float]:
+    """按账号库快照与凭据哈希解析 Ident（ident 与 recheck 共用的唯一实现，#968）。"""
+    now = time.time() if t is None else t
+    rec = d["sessions" if via == "session" else "tokens"].get(key)
+    u = d["users"].get(rec.get("user")) if rec else None
+    if not u or (rec.get("until") and rec["until"] < now):
+        raise Denied(401, "登录已过期或已退出，请重新登录" if via == "session" else "令牌无效、已过期或已吊销")
+    role = u.get("role") if u.get("role") in ROLES else "user"
+    if via == "session":
+        scopes = ROLE_SCOPES[role] | {ACCOUNT}
+    else:
+        scopes = frozenset(set().union(*(IMPLIES.get(s, set()) for s in rec.get("scopes") or [])) & ROLE_SCOPES[role])
+    return Ident(rec["user"], role, frozenset(scopes), via, key), now
+
+
+def _require_scope(who: Ident, need, admin: bool = False) -> Ident:
+    """按路由要求的 admin/need 校验 Ident（check 与 recheck 共用的唯一实现，#968）。"""
+    if admin and who.role != "admin":
+        raise Denied(403, "只有管理员能做")
+    needs = (need,) if isinstance(need, str) else need or ()
+    if needs and not who.scopes & set(needs):
+        names = "或".join(f"「{SCOPES.get(n, '账号')}」" for n in needs)
+        raise Denied(403, f"这个令牌没有{names}权限" if who.via == "token" else
+                     "要在浏览器里登录后做" if needs == (ACCOUNT,) else f"这个账号没有{names}权限")
+    return who
+
+
 def ident(headers, t: float | None = None) -> Ident:
     """这次请求是谁：Authorization: Bearer <令牌>，或 Cookie 里的会话。没带、无效、过期、吊销都抛 Denied(401)。
     会话用满 TOUCH_S 续期一次（Ident.cookie 要重发），令牌记最后用。"""
-    t = time.time() if t is None else t
     auth = (headers.get("Authorization") or "").strip()
     if auth:
         kind, _, raw = auth.partition(" ")
@@ -653,30 +679,22 @@ def ident(headers, t: float | None = None) -> Ident:
         if not raw:
             raise Denied(401, "要先登录")
     d, k = _read(), _h(raw)
-    rec = d["sessions" if via == "session" else "tokens"].get(k)
-    u = d["users"].get(rec.get("user")) if rec else None
-    if not u or (rec.get("until") and rec["until"] < t):
-        raise Denied(401, "登录已过期或已退出，请重新登录" if via == "session" else "令牌无效、已过期或已吊销")
-    role = u.get("role") if u.get("role") in ROLES else "user"
-    if via == "session":
-        scopes = ROLE_SCOPES[role] | {ACCOUNT}
-    else:
-        scopes = frozenset(set().union(*(IMPLIES.get(s, set()) for s in rec.get("scopes") or [])) & ROLE_SCOPES[role])
-    who = Ident(rec["user"], role, frozenset(scopes), via, k)
+    who, now = _resolve_ident(d, via, k, t)
+    rec = d["sessions" if via == "session" else "tokens"][k]
     version = headers.get(CLIENT_HEADER, "") if via == "token" else ""
     version = version if COMMIT_RE.fullmatch(version) else None
-    touch = t - (rec.get("seen") or 0) >= TOUCH_S
-    if touch or _observe(rec, version, t):
+    touch = now - (rec.get("seen") or 0) >= TOUCH_S
+    if touch or _observe(rec, version, now):
         with _edit() as d:
             r = d["sessions" if via == "session" else "tokens"].get(k)
             if r:
-                if t - (r.get("seen") or 0) >= TOUCH_S:
-                    r["seen"] = round(t)
+                if now - (r.get("seen") or 0) >= TOUCH_S:
+                    r["seen"] = round(now)
                     if via == "session":
-                        r["until"] = round(t + SESSION_S)
+                        r["until"] = round(now + SESSION_S)
                         who.cookie = raw
-                if _observe(r, version, t):
-                    r.update(client_commit=version, client_seen=round(t))
+                if _observe(r, version, now):
+                    r.update(client_commit=version, client_seen=round(now))
     return who
 
 
@@ -690,15 +708,17 @@ def _observe(r: dict, version: str | None, t: float) -> bool:
 def check(headers, need, admin: bool = False, t: float | None = None) -> Ident:
     """看板的唯一鉴权入口（serve.Handler._allow 按路由表调）：need 是要的作用域（字符串，或几个里有一个就行的元组；None 只要登录），
     admin 只给管理员。不过时抛 Denied（401 没登录或凭据失效、403 没权限）。入口的限制由路由表和 can_ops 管。"""
-    who = ident(headers, t)
-    if admin and who.role != "admin":
-        raise Denied(403, "只有管理员能做")
-    needs = (need,) if isinstance(need, str) else need or ()
-    if needs and not who.scopes & set(needs):
-        names = "或".join(f"「{SCOPES.get(n, '账号')}」" for n in needs)
-        raise Denied(403, f"这个令牌没有{names}权限" if who.via == "token" else
-                     "要在浏览器里登录后做" if needs == (ACCOUNT,) else f"这个账号没有{names}权限")
-    return who
+    return _require_scope(ident(headers, t), need, admin=admin)
+
+
+def recheck(who: Ident, need=None, admin: bool = False, t: float | None = None) -> Ident:
+    """只读复核已鉴权 Ident 在当前 users.json 下是否仍有效（用于响应计算中途发生撤权/降权/改权限时的即时保护，#968）。
+    不写 users.json；账号被删、凭据吊销/过期抛 Denied(401)，角色或作用域不再满足要求抛 Denied(403)，否则返回最新 Ident。"""
+    fresh, _ = _resolve_ident(_read(), who.via, who.key, t)
+    if fresh.name != who.name:
+        raise Denied(401, "登录已过期或已退出，请重新登录" if who.via == "session" else "令牌无效、已过期或已吊销")
+    fresh.cookie = who.cookie
+    return _require_scope(fresh, need, admin=admin)
 
 
 def can_ops(who: Ident, entry: str) -> bool:

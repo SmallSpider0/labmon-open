@@ -104,6 +104,7 @@ import time
 import traceback
 import zlib
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
@@ -205,7 +206,8 @@ def _intro_html_packed() -> _Packed | None:
     except OSError:
         return None
     packed = _pack_response(raw)
-    _ver_cache_put(_HTML_CACHE, key, sig, packed, _HTML_CACHE_MAX)
+    if file_sig(path) == sig:
+        _ver_cache_put(_HTML_CACHE, key, sig, packed, _HTML_CACHE_MAX)
     return packed
 
 
@@ -304,20 +306,81 @@ def _clear_disk_view_caches() -> None:
         _HTML_CACHE.clear()
 
 
-def _overview_packed(who: U.Ident) -> _Packed | None:
-    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530）。"""
+def _perm_sig(hf: Path | None = None) -> tuple:
+    """所有影响身份、角色与主机/项目/共享盘可见边界的状态签名（唯一实现，#968）。"""
+    hfile = hosts_file() if hf is None else hf
+    return (
+        file_sig(hfile),
+        file_sig(U.path()),
+        file_sig(PJ._file()),
+        PJ.registry_sig(),
+        DK.owners_sig(),
+    )
+
+
+def _ver_cache_load(
+    cache: OrderedDict,
+    limit: int,
+    who: U.Ident,
+    parts_fn: Callable[[U.Ident], tuple[tuple, tuple] | None],
+    build_fn: Callable[[U.Ident], _Packed | None],
+    *,
+    need=None,
+    admin: bool = False,
+) -> tuple[_Packed | None, U.Ident]:
+    """带完整版本签名写回复核与请求中途撤权保护的响应缓存加载器（唯一实现，#968）。
+
+    - 读缓存与写回前使用同一份 parts_fn 生成的完整签名元组复核，杜绝部分维度漏检导致陈旧投影写回；
+    - 计算中途若任意签名变化，绝不写回旧结果；若 users.json 同步变化，立即调用 users.recheck()
+      校验账号/凭据/角色与路由权限（已撤权/降权失去权限直接抛 Denied 拒绝）；
+    - 最多执行 3 轮计算：若最后一轮仍签名变化且涉及权限/可见性维度（_perm_sig 变化），绝不返回
+      复核前构建的旧投影字节，直接抛 Denied(503) 拒绝；仅非权限数据高频变化时不写缓存返回最新投影。"""
+    cur = who
+    for attempt in range(3):
+        parts = parts_fn(cur)
+        if parts is None:
+            return None, cur
+        lkey, ver = parts
+        packed = _ver_cache_get(cache, lkey, ver)
+        if packed is not None:
+            return packed, cur
+        perm_before = _perm_sig()
+        packed = build_fn(cur)
+        if packed is None:
+            return None, cur
+        parts_after = parts_fn(cur)
+        if parts_after is not None and parts_after == (lkey, ver):
+            _ver_cache_put(cache, lkey, ver, packed, limit)
+            return packed, cur
+        perm_after = _perm_sig()
+        perm_changed = perm_after != perm_before
+        if perm_after[1] != perm_before[1]:
+            cur = U.recheck(cur, need=need, admin=admin)
+        if attempt == 2:
+            if perm_changed:
+                raise U.Denied(503, "权限或配置正在并发变更，请稍后重试")
+            return packed, cur
+    return None, cur
+
+
+def _overview_packed_with_ident(who: U.Ident, *, need="read", admin: bool = False) -> tuple[_Packed | None, U.Ident]:
+    """获取 /overview.json 轻量化预计算响应缓存及复核后的最新身份（供 _overview_packed 与首屏 / 复用，#968）。"""
     f = state_dir() / "snapshot.json"
-    snap_sig = file_sig(f)
-    if snap_sig is None:
-        return None
-    lkey, ver = _overview_cache_parts(who, snap_sig)
-    packed = _ver_cache_get(_OVERVIEW_CACHE, lkey, ver)
-    if packed is None:
-        raw = json.dumps(U.view(who, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        packed = _pack_response(raw)
-        if file_sig(f) == snap_sig and DK.owners_sig() == ver[-1]:
-            _ver_cache_put(_OVERVIEW_CACHE, lkey, ver, packed, _OVERVIEW_CACHE_MAX)
-    return packed
+
+    def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+        snap_sig = file_sig(f)
+        return None if snap_sig is None else _overview_cache_parts(u, snap_sig)
+
+    def _build(u: U.Ident) -> _Packed:
+        raw = json.dumps(U.view(u, live_snapshot(), lite=True), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return _pack_response(raw)
+
+    return _ver_cache_load(_OVERVIEW_CACHE, _OVERVIEW_CACHE_MAX, who, _parts, _build, need=need, admin=admin)
+
+
+def _overview_packed(who: U.Ident, *, need="read", admin: bool = False) -> _Packed | None:
+    """获取 /overview.json 轻量化预计算响应缓存（供 /overview.json、首屏 /、POST /collect 复用，#524/#528/#530/#968）。"""
+    return _overview_packed_with_ident(who, need=need, admin=admin)[0]
 
 
 def _proj_snap_entry(proj: "Project") -> tuple[tuple[int, int, int], _Packed, str | None, tuple[str, ...]] | None:
@@ -1301,6 +1364,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _send_denied(self, x: U.Denied, path: str, method: str) -> None:
+        """统一输出鉴权/中途撤权拒绝响应（_allow 与 handler 异常出口共用，#968）。"""
+        if x.code == 401 and method == "GET" and not path.endswith(".json") and not path.startswith(("/api/", "/assets/")):
+            self._redirect(login_url(path))
+        else:
+            self._json(x.code, {"error": x.msg})
+
     # ---------- 鉴权（#160） ----------
     def _allow(self, path: str) -> U.Ident | None | bool:
         """按路由表 ROUTES 鉴权：返回 Ident（登录了、有权限）、None（不要登录的路由）或 False（已回了错，请求不进路由）。
@@ -1338,10 +1408,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             who = U.check(self.headers, r.scope, admin=r.admin)
         except U.Denied as x:
-            if x.code == 401 and m == "GET" and not path.endswith(".json") and not path.startswith(("/api/", "/assets/")):
-                self._redirect(login_url(path))
-            else:
-                self._json(x.code, {"error": x.msg})
+            self._send_denied(x, path, m)
             return False
         if r.ops and not U.can_ops(who, self.entry):
             self._json(403, {"error": "此账号尚未开启公网平台操作，请从内网入口设置"})
@@ -2092,7 +2159,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         r = self._matched_route
         if r is not None and r.handler:
-            return getattr(self, r.handler)(who, path)
+            try:
+                return getattr(self, r.handler)(who, path)
+            except U.Denied as x:
+                return self._send_denied(x, path, "GET")
         return self._get_not_found(path)
 
     def _get_not_found(self, path: str):
@@ -2263,25 +2333,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def _get_disk_detail(self, who: U.Ident, path: str):
         f = state_dir() / "snapshot.json"
-        snap_sig = file_sig(f)
-        if snap_sig is None:
-            return self._send(503, "{}", "application/json")
-        lkey, ver = _vis_cache_parts(who, snap_sig)
-        packed = _ver_cache_get(_DISK_DETAIL_CACHE, lkey, ver)
-        if packed is None:
+        r = self._matched_route
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+            snap_sig = file_sig(f)
+            return None if snap_sig is None else _vis_cache_parts(u, snap_sig)
+
+        def _build(u: U.Ident) -> _Packed:
             snap = snapshot()
-            data = {"disk": U.view_disk(who, snap, lite=False), "generated": (snap or {}).get("generated")}
+            data = {"disk": U.view_disk(u, snap, lite=False), "generated": (snap or {}).get("generated")}
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            packed = _pack_response(raw)
-            if file_sig(f) == snap_sig and DK.owners_sig() == ver[-1]:
-                _ver_cache_put(_DISK_DETAIL_CACHE, lkey, ver, packed, _DISK_DETAIL_CACHE_MAX)
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _DISK_DETAIL_CACHE, _DISK_DETAIL_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        if packed is None:
+            return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_overview_occ(self, who: U.Ident, path: str):
         f = state_dir() / "snapshot.json"
-        snap_sig = file_sig(f)
-        if snap_sig is None:
-            return self._send(503, "{}", "application/json")
+        r = self._matched_route
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         days: float = 7.0
         if "days" in q:
@@ -2291,14 +2365,25 @@ class Handler(BaseHTTPRequestHandler):
                     days = max(1.0, min(7.0, d))
             except (ValueError, TypeError):
                 pass
-        vis_lkey, ver = _vis_cache_parts(who, snap_sig)
-        lkey = (vis_lkey, round(days, 3))
-        packed = _ver_cache_get(_OVERVIEW_OCC_CACHE, lkey, ver)
+        days_key = round(days, 3)
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                return None
+            vis_lkey, ver = _vis_cache_parts(u, snap_sig)
+            return (vis_lkey, days_key), ver
+
+        def _build(u: U.Ident) -> _Packed:
+            raw = json.dumps(U.view_occ(u, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _OVERVIEW_OCC_CACHE, _OVERVIEW_OCC_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
         if packed is None:
-            raw = json.dumps(U.view_occ(who, snapshot(), days=days), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            packed = _pack_response(raw)
-            if file_sig(f) == snap_sig:
-                _ver_cache_put(_OVERVIEW_OCC_CACHE, lkey, ver, packed, _OVERVIEW_OCC_CACHE_MAX)
+            return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_host_series(self, who: U.Ident, path: str):
@@ -2306,21 +2391,36 @@ class Handler(BaseHTTPRequestHandler):
         if not hm:
             return self._get_not_found(path)
         f = state_dir() / "snapshot.json"
-        snap_sig = file_sig(f)
-        if snap_sig is None:
+        if file_sig(f) is None:
             return self._send(503, "{}", "application/json")
+        r = self._matched_route
         hid = unquote(hm[1])
-        vis_lkey, ver = _vis_cache_parts(who, snap_sig)
-        lkey = (vis_lkey, hid)
-        packed = _ver_cache_get(_HOST_SERIES_CACHE, lkey, ver)
-        if packed is None:
-            data = U.view_host_series(who, snapshot(), hid)
+        missing_snap = False
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple] | None:
+            nonlocal missing_snap
+            snap_sig = file_sig(f)
+            if snap_sig is None:
+                missing_snap = True
+                return None
+            vis_lkey, ver = _vis_cache_parts(u, snap_sig)
+            return (vis_lkey, hid), ver
+
+        def _build(u: U.Ident) -> _Packed | None:
+            data = U.view_host_series(u, snapshot(), hid)
             if data is None:
-                return self._json(404, {"error": "没有这台主机或无权查看"})
+                return None
             raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            packed = _pack_response(raw)
-            if file_sig(f) == snap_sig:
-                _ver_cache_put(_HOST_SERIES_CACHE, lkey, ver, packed, _HOST_SERIES_CACHE_MAX)
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _HOST_SERIES_CACHE, _HOST_SERIES_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        if packed is None:
+            if missing_snap:
+                return self._send(503, "{}", "application/json")
+            return self._json(404, {"error": "没有这台主机或无权查看"})
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_queue_ls(self, who: U.Ident, path: str):
@@ -2381,7 +2481,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_packed(packed, "text/html; charset=utf-8", cache="private, no-cache")
 
     def _get_overview_page(self, who: U.Ident, path: str):
-        packed = _overview_packed(who)
+        r = self._matched_route
+        packed, who = _overview_packed_with_ident(who, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None or (packed[0] is not None and packed[0] in (b"{}", b"null", b"")):
             return self._send(503, "<meta charset=utf-8><meta http-equiv=refresh content=5><p>第一次采集还没完成，稍候自动刷新。")
         me_json, me_sig = self._me_packed(who)
@@ -2392,7 +2493,8 @@ class Handler(BaseHTTPRequestHandler):
         if hpacked is None:
             html = C.fill_raw(C.render_page_raw("overview.html", _packed_raw(packed).decode("utf-8"), asset_prefix="assets/"), "ME", me_json)
             hpacked = _pack_response(html.encode("utf-8"))
-            _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+            if C.asset_sig() == shell_sig:
+                _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
         bust = self._is_ui_bust()
         return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
 
@@ -2424,62 +2526,42 @@ class Handler(BaseHTTPRequestHandler):
         else:
             since_ts = 0.0
             since_key = ("all",)
-        rec_sig = records_sig()
-        vis_lkey, vis_ver = _vis_cache_parts(who)
-        rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
-        rver = (rec_sig, vis_ver)
-        packed = _ver_cache_get(_RECORDS_CACHE, rkey, rver)
-        if packed is None:
-            def _build_body(cur_who: U.Ident, cur_rows: list[dict], cur_cats, cur_views) -> bytes:
-                ev_v = U.event_view(cur_who)
-                payload: dict = {
-                    "rows": [ev_v(e) for e in cur_rows[:n]],
-                    "more": len(cur_rows) > n,
-                    "view": eff_view,
-                    "cats": cur_cats,
-                    "views": cur_views,
-                }
-                if since_ts > 0:
-                    payload["since"] = since_ts
-                return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        r = self._matched_route
 
-            for _attempt in range(2):
-                f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                         to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
-                cats = Counter() if has_cats else None
-                views = Counter() if has_cats else None
-                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
-                cur_vis_ver = _vis_cache_parts(who)[1]
-                if cur_vis_ver != vis_ver:
-                    if cur_vis_ver[2] != vis_ver[2]:
-                        try:
-                            who = U.check(self.headers, "read")
-                        except U.Denied as x:
-                            return self._json(x.code, {"error": x.msg})
-                    rec_sig = records_sig()
-                    vis_lkey, vis_ver = _vis_cache_parts(who)
-                    rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
-                    rver = (rec_sig, vis_ver)
-                    continue
-                packed = _pack_response(_build_body(who, rows, cats, views))
-                if records_sig() == rec_sig and _vis_cache_parts(who)[1] == vis_ver:
-                    _ver_cache_put(_RECORDS_CACHE, rkey, rver, packed, _RECORDS_CACHE_MAX)
-                break
-            else:
-                try:
-                    who = U.check(self.headers, "read")
-                except U.Denied as x:
-                    return self._json(x.code, {"error": x.msg})
-                f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
-                         to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(who))
-                cats = Counter() if has_cats else None
-                views = Counter() if has_cats else None
-                rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
-                packed = _pack_response(_build_body(who, rows, cats, views))
+        def _parts(u: U.Ident) -> tuple[tuple, tuple]:
+            vis_lkey, vis_ver = _vis_cache_parts(u)
+            rkey = (vis_lkey, n, before, host_q, who_q, q_str, cat, eff_view, since_key, has_cats, to_q, ncat_q, nres_q)
+            return rkey, (records_sig(), vis_ver)
+
+        def _build(u: U.Ident) -> _Packed:
+            f = dict(host=host_q, who=who_q, q=q_str, since=since_ts, view=eff_view,
+                     to=to_q, ncat=ncat_q, nres=nres_q, see=U.visible(u))
+            cats = Counter() if has_cats else None
+            views = Counter() if has_cats else None
+            rows = records(**f, cat=cat, before=before, limit=n + 1, out_cats=cats, out_views=views)
+            ev_v = U.event_view(u)
+            payload: dict = {
+                "rows": [ev_v(e) for e in rows[:n]],
+                "more": len(rows) > n,
+                "view": eff_view,
+                "cats": cats,
+                "views": views,
+            }
+            if since_ts > 0:
+                payload["since"] = since_ts
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _RECORDS_CACHE, _RECORDS_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        assert packed is not None
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_overview_json(self, who: U.Ident, path: str):
-        packed = _overview_packed(who)
+        r = self._matched_route
+        packed = _overview_packed(who, need=r.scope if r else "read", admin=bool(r and r.admin))
         if packed is None:
             return self._send(503, "{}", "application/json")
         return self._send_packed(packed, "application/json", cache="private, no-cache")
@@ -2533,48 +2615,57 @@ class Handler(BaseHTTPRequestHandler):
                     days = max(1, min(30, d))
             except (ValueError, TypeError):
                 pass
-        entry = _proj_snap_entry(proj)
-        ps_sig = entry[0] if entry is not None else None
         sd = state_dir()
-        ov_sig = file_sig(sd / "snapshot.json")
-        rec_sig = records_sig()
-        us_sigs = usage_sig() if days > 7 else ()
-        vis_lkey, vis_ver = _vis_cache_parts(who, ov_sig)
-        ekey = (vis_lkey, proj.id, str(proj.out / "snapshot.json"), round(float(days), 3))
-        ever = (ps_sig, rec_sig, us_sigs, vis_ver)
-        packed = _ver_cache_get(_EVENTS_RESP_CACHE, ekey, ever)
-        if packed is None:
+        proj_snap_path = proj.out / "snapshot.json"
+        days_key = round(float(days), 3)
+        r = self._matched_route
+
+        def _parts(u: U.Ident) -> tuple[tuple, tuple]:
+            ps_sig = file_sig(proj_snap_path)
+            ov_sig = file_sig(sd / "snapshot.json")
+            rec_sig = records_sig()
+            us_sigs = usage_sig() if days > 7 else ()
+            vis_lkey, vis_ver = _vis_cache_parts(u, ov_sig)
+            ekey = (vis_lkey, proj.id, str(proj_snap_path), days_key)
+            return ekey, (ps_sig, rec_sig, us_sigs, vis_ver)
+
+        def _build(u: U.Ident) -> _Packed:
+            if u.role != "admin" and not U.owns(u, proj.id):
+                raise U.Denied(403, f"项目 {proj.id} 不是你的")
             ev = proj_events(proj, days=days)
-            is_admin = who.role == "admin"
+            is_admin = u.role == "admin"
             if is_admin:
                 snap_cur = snapshot()
-                own_projs, vis_hosts, _, _, _ = U._view_scope(who, snap_cur)
-                keep_occ: bool | set[str] = U._admin_detail_hosts(who, snap_cur, vis_hosts)
-                see = U.visible(who)
+                own_projs, vis_hosts, _, _, _ = U._view_scope(u, snap_cur)
+                keep_occ: bool | set[str] = U._admin_detail_hosts(u, snap_cur, vis_hosts)
+                see = U.visible(u)
             else:
-                acc = U.access(who)
+                acc = U.access(u)
                 own_projs = acc.projects
                 keep_occ = False
-                see = U.visible(who, acc)
+                see = U.visible(u, acc)
             out_occ = U.clean_occ(ev.get("occ"), own_projs, keep_others=keep_occ)
-            ev_v = U.event_view(who)
+            ev_v = U.event_view(u)
             color_projs = set(own_projs)
             if is_admin:
                 for rows in out_occ.values():
                     if isinstance(rows, list):
-                        for r in rows:
-                            if isinstance(r, dict) and r.get("p"):
-                                color_projs.add(str(r["p"]))
+                        for row in rows:
+                            if isinstance(row, dict) and row.get("p"):
+                                color_projs.add(str(row["p"]))
             out_ev = {
                 "events": {h: [ev_v(e) for e in es if see(e)] for h, es in ev["events"].items()},
                 "occ": out_occ,
                 "colors": {k: v for k, v in (ev.get("colors") or {}).items() if k in color_projs},
             }
             raw = json.dumps(out_ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            packed = _pack_response(raw)
-            us_now = usage_sig() if days > 7 else ()
-            if records_sig() == rec_sig and us_now == us_sigs and file_sig(proj.out / "snapshot.json") == ps_sig and file_sig(sd / "snapshot.json") == ov_sig:
-                _ver_cache_put(_EVENTS_RESP_CACHE, ekey, ever, packed, _EVENTS_RESP_CACHE_MAX)
+            return _pack_response(raw)
+
+        packed, _ = _ver_cache_load(
+            _EVENTS_RESP_CACHE, _EVENTS_RESP_CACHE_MAX, who, _parts, _build,
+            need=r.scope if r else "read", admin=bool(r and r.admin),
+        )
+        assert packed is not None
         return self._send_packed(packed, "application/json", cache="private, no-cache")
 
     def _get_project_page(self, who: U.Ident, path: str):
@@ -2596,7 +2687,8 @@ class Handler(BaseHTTPRequestHandler):
                 if hpacked is None:
                     html = C.fill_raw(C.render_page_raw("page.html", _packed_raw(packed).decode("utf-8"), title=title, asset_prefix="../../assets/"), "ME", me_json)
                     hpacked = _pack_response(html.encode("utf-8"))
-                    _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
+                    if C.asset_sig() == shell_sig:
+                        _ver_cache_put(_HTML_CACHE, hkey, hver, hpacked, _HTML_CACHE_MAX)
                 bust = self._is_ui_bust()
                 return self._send_packed(hpacked, "text/html; charset=utf-8", cache="no-store" if bust else "private, no-cache", etag=not bust)
             if (f := proj.out / "index.html").exists():
@@ -2650,9 +2742,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         r = self._matched_route
         if r is not None and r.handler:
-            if r.handler.startswith("_api_"):
-                return self._api(path[len("/api/"):], who)
-            return getattr(self, r.handler)(path, who)
+            try:
+                if r.handler.startswith("_api_"):
+                    return self._api(path[len("/api/"):], who)
+                return getattr(self, r.handler)(path, who)
+            except U.Denied as x:
+                return self._send_denied(x, path, "POST")
         if path.startswith("/api/"):
             return self._json(404, {"error": f"不认识的动作 {path[len('/api/'):]}"})
         return self._send(404, "{}", "application/json")
@@ -2676,7 +2771,8 @@ class Handler(BaseHTTPRequestHandler):
             if snap is None:
                 return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
             return self._json(200, {**U.view(who, snap, lite=True), "cached": True})
-        packed = _overview_packed(who)
+        r = self._matched_route
+        packed = _overview_packed(who, need=r.scope if r else ("project", "deploy"), admin=bool(r and r.admin))
         if packed is None:
             return self._json(504, {"error": "采集超时：后台仍在采集中，稍候自动刷新"})
         use_gz = packed[1] is not None and _accepts_gzip(self.headers.get("Accept-Encoding"))

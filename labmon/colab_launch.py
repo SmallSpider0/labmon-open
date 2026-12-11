@@ -111,8 +111,9 @@ def _pure_blob() -> str:
 
 
 def _worker_zipapp_blob() -> str:
-    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739），压缩后 base64。"""
-    return base64.b64encode(zlib.compress(W.worker_zipapp_bytes(), 9)).decode("ascii")
+    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739 / #968）；
+    zipapp 内部已显式启用 DEFLATE 9 压缩，直接 base64 传输，不再冗余二次 zlib.compress。"""
+    return base64.b64encode(W.worker_zipapp_bytes()).decode("ascii")
 
 
 def _print_tail(tail: str, log: str) -> None:
@@ -335,6 +336,69 @@ def _rollback_pre_reg(pre_reg: Optional[Dict[str, Any]], *, reason: str, cancel_
     return True
 
 
+def _wait_launch_online(
+    *,
+    run: CR.Runner,
+    exe: str,
+    ns: argparse.Namespace,
+    pid: int,
+    st: Any,
+    log: str,
+    wait_s: float,
+    pre_reg: Optional[Dict[str, Any]],
+    hint: str,
+    kw: Dict[str, Any],
+    sleep: Sleep,
+) -> bool:
+    """轮询远端 `launch_check` 直到进程上线、提前退出或超时；上线返回 True，失败已打印提示并视情回滚预注册后返回 False。"""
+    check: Dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True}
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    gap, res, last_err = FIRST_CHECK_S, {}, None
+    while True:
+        sleep(min(gap, max(0.0, deadline - time.monotonic())))
+        gap = CHECK_EVERY_S
+        try:
+            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, **kw)
+            last_err = None
+            check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
+        except CR.ProbeError as e:
+            last_err = str(e)
+            print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
+        if last_err is None and res.get("online"):
+            return True
+        if last_err is None and not res.get("alive"):
+            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
+            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
+            print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
+            _print_tail(res.get("tail") or "", log)
+            print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
+            return False
+        if time.monotonic() >= deadline:
+            print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(wait_s)), file=sys.stderr)
+            if last_err:
+                print("[labmon] 最后一次核对连不上远端：{}".format(last_err), file=sys.stderr)
+            rolled = False
+            if pre_reg:
+                if pre_reg.get("cancel_unsynced"):
+                    # 服务端支持原子 cancel_if_unsynced：仅当远端从未完成首次同步（绝未启 worker）时吊销清理，
+                    # 若远端已同步过并可能已启动 worker 则服务端回 409 保留令牌供继续重试上报（#851）
+                    reason = "等待上线超时且核对连不上远端，已撤销预注册" if last_err else "等待上线超时未收到远端同步，已撤销预注册"
+                    rolled = _rollback_pre_reg(pre_reg, reason=reason, cancel_if_unsynced=True)
+                else:
+                    # 兼容旧版看板（不支持 cancel_if_unsynced）：进程可能仍在运行时绝不盲目吊销令牌
+                    print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能仍在运行，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project), file=sys.stderr)
+            if not last_err and res.get("alive"):
+                if rolled:
+                    print("[labmon] 远端进程虽仍在运行但始终未连上看板，已吊销本次临时令牌（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）".format(ns.project), file=sys.stderr)
+                else:
+                    print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
+                          "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
+            _print_tail(res.get("tail") or "", log)
+            print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
+            return False
+
+
 def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sleep = time.sleep) -> int:
     """`labmon colab launch`。退出码：0 已上线（裸启动：已拉起）；2 参数不对；3 远端起不来、没上线或连不上远端。"""
     own, sub, rest = split_launch_argv(list(argv))
@@ -374,7 +438,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             return 2
         if sub == "worker":
             clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
-            zipapp_z = None if a.client else _worker_zipapp_blob()
+            zipapp_b64 = None if a.client else _worker_zipapp_blob()
             local_tok = None
             if not env.get("LABMON_AGENT_TOKEN") and not env.get("LABMON_TOKEN"):
                 local_tok = client.token()
@@ -395,7 +459,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
                 env=env,
                 log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                 zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
-                zipapp_z=zipapp_z,
+                zipapp_b64=zipapp_b64,
             )
         else:
             clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
@@ -433,52 +497,11 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
         print("[labmon] 纯内网看板接着在本机后台跑中继（它每轮的短 exec 同时保活）：labmon colab relay{} --pid {} --log <训练日志> "
               "--project <项目ID> --job <任务ID> --host-id <主机>".format(flags, pid))
         return 0
-    check: Dict[str, Any] = {"pid": pid, "starttime": st, "log": log, "inode": None, "offset": 0, "tail": True}
-    deadline = time.monotonic() + max(0.0, float(a.wait))
-    gap, res, last_err = FIRST_CHECK_S, {}, None
-    while True:
-        sleep(min(gap, max(0.0, deadline - time.monotonic())))
-        gap = CHECK_EVERY_S
-        try:
-            res = CR.exec_remote(run, exe, "launch_check", check, timeout=CHECK_TIMEOUT_S, **kw)
-            last_err = None
-            check.update(inode=res.get("inode"), offset=res.get("offset") or 0)
-        except CR.ProbeError as e:
-            last_err = str(e)
-            print("[labmon] 这次核对没连上远端：{}".format(e), file=sys.stderr)
-        if last_err is None and res.get("online"):
-            break
-        if last_err is None and not res.get("alive"):
-            # 已确证远端进程退出、绝无进程持令牌继续上报：传 cancel_if_unsynced=False 兜底 SIGKILL/OOM/启动崩溃场景彻底吊销并清理
-            _rollback_pre_reg(pre_reg, reason="远端进程在上线前退出，已撤销预注册", cancel_if_unsynced=False)
-            print("[labmon] {} 没在看板上线：远端 labmon 进程已退出".format(ns.host_id), file=sys.stderr)
-            _print_tail(res.get("tail") or "", log)
-            print("[labmon] 改好参数可在同一实例重新 launch；不用了就止损：{}".format(hint), file=sys.stderr)
-            return 3
-        if time.monotonic() >= deadline:
-            print("[labmon] {} 等了 {:g} 秒还没在看板上线".format(ns.host_id, float(a.wait)), file=sys.stderr)
-            if last_err:
-                print("[labmon] 最后一次核对连不上远端：{}".format(last_err), file=sys.stderr)
-            rolled = False
-            if pre_reg:
-                if pre_reg.get("cancel_unsynced"):
-                    # 服务端支持原子 cancel_if_unsynced：仅当远端从未完成首次同步（绝未启 worker）时吊销清理，
-                    # 若远端已同步过并可能已启动 worker 则服务端回 409 保留令牌供继续重试上报（#851）
-                    reason = "等待上线超时且核对连不上远端，已撤销预注册" if last_err else "等待上线超时未收到远端同步，已撤销预注册"
-                    rolled = _rollback_pre_reg(pre_reg, reason=reason, cancel_if_unsynced=True)
-                else:
-                    # 兼容旧版看板（不支持 cancel_if_unsynced）：进程可能仍在运行时绝不盲目吊销令牌
-                    print("[labmon] 看板版本不支持未同步原子撤销，远端进程可能仍在运行，已保留本次临时令牌；请用 `labmon status --project {}` 核对".format(ns.project), file=sys.stderr)
-            if not last_err and res.get("alive"):
-                if rolled:
-                    print("[labmon] 远端进程虽仍在运行但始终未连上看板，已吊销本次临时令牌（核对 LABMON_URL，见 labmon url {}；"
-                          "纯内网看板改用裸启动加 labmon colab relay）".format(ns.project), file=sys.stderr)
-                else:
-                    print("[labmon] 远端进程还在跑、会继续重试上报：多半是实例连不到看板（核对 LABMON_URL，见 labmon url {}；"
-                          "纯内网看板改用裸启动加 labmon colab relay）。先别重复 launch 同一台".format(ns.project), file=sys.stderr)
-            _print_tail(res.get("tail") or "", log)
-            print("[labmon] 实例还在计费；不用了就止损：{}".format(hint), file=sys.stderr)
-            return 3
+    if not _wait_launch_online(
+        run=run, exe=exe, ns=ns, pid=pid, st=st, log=log, wait_s=a.wait,
+        pre_reg=pre_reg, hint=hint, kw=kw, sleep=sleep,
+    ):
+        return 3
     if pre_reg is not None:
         print("[labmon] {} 已在看板上线（远端 PID {}，日志 {}；本机已自动预换单实例临时令牌，长期令牌未离开本机）".format(ns.host_id, pid, log))
     else:
