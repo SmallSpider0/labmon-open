@@ -1,0 +1,297 @@
+"""共享池清单跑空结束边沿 qend 回归与端到端归因测试（Issue #943 上半 / Stage 1.1）。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE, _HERE.parent, _HERE.parent.parent):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from fixtures import Hosts  # noqa: E402
+from labmon.state import write_atomic  # noqa: E402
+from sizes import LargeTest, SmallTest  # noqa: E402
+
+
+def read_eio(*suffixes):
+    """只让读路径以这几段结尾的文件时抛 EIO（共享盘一时读不了；写照常）。"""
+    real = open
+
+    def fake(f, *a, **kw):
+        mode = a[0] if a else kw.get("mode", "r")
+        if str(f).endswith(suffixes) and not any(c in mode for c in "wax+"):
+            raise OSError(5, "Input/output error")
+        return real(f, *a, **kw)
+    return mock.patch("builtins.open", side_effect=fake)
+
+ROOT = _HERE.parent.parent
+NODE = shutil.which("node")
+SCRIPT_RE = re.compile(r"<script>(.*?)</script>", re.S)
+
+
+def _make_shared_list(hosts, m, lines, par=None):
+    q, = hosts.queues({"s": (["# labmon: par=%d" % par] if par else []) + lines}, "pa")
+    d = hosts.home / "hosts" / "pool:a100" / "shared"
+    d.mkdir(parents=True, exist_ok=True)
+    slug = m.qslug(q["root"], "jobs/q.txt")
+    write_atomic(d / (slug + ".json"), json.dumps({"root": q["root"], "jobs": "jobs/q.txt", "project": "pa"}))
+    os.makedirs(q["state"], exist_ok=True)
+    return q
+
+
+def _read_events(w, kind=None):
+    p = Path(w.p.events)
+    if not p.exists():
+        return []
+    rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    return [r for r in rows if r.get("kind") == kind] if kind else rows
+
+
+class SharedQendUnitTest(SmallTest):
+    """共享清单跑空结束边沿核心边界（无子进程、无 sleep）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.hosts = Hosts(Path(self.tmp.name))
+        self.m = self.hosts.m
+        self.w = self.hosts.worker("t")
+        self.o = self.hosts.worker("o")
+        for w in (self.w, self.o):
+            write_atomic(Path(w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def _round(self, w, q, *, gone=None):
+        sq = next(x for x in w.registry() if x.get("shared") and x["root"] == q["root"])
+        if gone is not None:
+            w.gone = set(gone)
+        rows = self.m.queue.list_jobs(sq)
+        w.shared_round(sq, rows)
+        return sq
+
+    def test_shared_empty_emits_once_and_only_clears_own_lock(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "j1.done").write_text("")
+        sq = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        lock_f = Path(q["state"], "lock")
+        lock_f.write_text(str(os.getpid()))
+        self.w.active.add(sq["key"])
+        res_q = self._round(self.w, q)
+        self.assertTrue(res_q.get("empty"))
+        self.assertNotIn(sq["key"], self.w.active)
+        self.assertFalse(lock_f.exists())
+        evs = _read_events(self.w, "qend")
+        self.assertEqual(len(evs), 1)
+        self.assertEqual((evs[0]["project"], evs[0]["root"], evs[0]["queue"]), ("pa", q["root"], "jobs/q.txt"))
+        self._round(self.w, q)
+        self.assertEqual(len(_read_events(self.w, "qend")), 1)
+        lock_f.write_text("999999")
+        self.w.active.add(sq["key"])
+        self._round(self.w, q)
+        self.assertTrue(lock_f.exists())
+        self.assertEqual(lock_f.read_text().strip(), "999999")
+
+    def test_idle_member_never_active_does_not_emit_qend(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "j1.done").write_text("")
+        sq = self._round(self.o, q)
+        self.assertTrue(sq.get("empty"))
+        self.assertEqual(_read_events(self.o, "qend"), [])
+
+    def test_other_host_claim_blocks_qend(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0", "j2|true   # gpus=0"], par=2)
+        Path(q["state"], "j1.done").write_text("")
+        Path(q["state"], "current").write_text("j2 %d %s o a1\n" % (os.getpid(), self.m.now_str()))
+        sq0 = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        self.w.active.add(sq0["key"])
+        sq1 = self._round(self.w, q)
+        self.assertFalse(sq1.get("empty"))
+        self.assertIn(sq0["key"], self.w.active)
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        Path(q["state"], "current").unlink()
+        Path(q["state"], "j2.done").write_text("")
+        sq2 = self._round(self.w, q)
+        self.assertTrue(sq2.get("empty"))
+        self.assertEqual(len(_read_events(self.w, "qend")), 1)
+
+    def test_settle_gone_does_not_emit_when_other_host_still_holds_claim(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0", "j2|true   # gpus=0"], par=2)
+        now_s = self.m.now_str()
+        Path(q["state"], "current").write_text("j1 999991 %s gone1 a1\nj2 %d %s o a1\n" % (now_s, os.getpid(), now_s))
+        Path(q["state"], "j1.a1.rc").write_text("0")
+        Path(q["state"], "lock").write_text("888888")
+        sq1 = self._round(self.w, q, gone={"gone1"})
+        self.assertTrue(Path(q["state"], "j1.done").exists())
+        self.assertFalse(sq1.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        self.assertTrue(Path(q["state"], "lock").exists())
+        Path(q["state"], "current").unlink()
+        Path(q["state"], "j2.done").write_text("")
+        sq2 = self._round(self.w, q, gone={"gone1"})
+        self.assertTrue(sq2.get("empty"))
+        self.assertEqual(len(_read_events(self.w, "qend")), 1)
+        self.assertEqual(Path(q["state"], "lock").read_text().strip(), "888888")
+
+    def test_settle_gone_last_claim_and_retry_or_raced_boundaries(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "current").write_text("j1 999991 %s gone1 a1\n" % self.m.now_str())
+        Path(q["state"], "j1.a1.rc").write_text("0")
+        with read_eio("j1.a1.rc"):
+            sq_retry = self._round(self.w, q, gone={"gone1"})
+        self.assertFalse(sq_retry.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        sq_done = self._round(self.w, q, gone={"gone1"})
+        self.assertTrue(sq_done.get("empty"))
+        self.assertEqual(len(_read_events(self.w, "qend")), 1)
+        # 已被别机抢先代收（settle 返回 False）：不加入 active、不发 qend
+        self.o.gone = {"gone1"}
+        sq_o = next(x for x in self.o.registry() if x.get("shared") and x["root"] == q["root"])
+        with mock.patch.object(self.m.queue, "settle", return_value=False):
+            st = self.o.settle_gone(sq_o, ("j1", 999991, time.time(), "gone1", 1))
+        self.assertEqual(st, "gone")
+        self.assertNotIn(sq_o["key"], self.o.active)
+
+    def test_read_failures_and_unsettled_do_not_emit_qend(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "j1.done").write_text("")
+        sq0 = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        self.w.active.add(sq0["key"])
+        with read_eio("q.txt"):
+            sq_jobs_err = self._round(self.w, q)
+        self.assertFalse(sq_jobs_err.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        Path(q["state"], "current").write_text("")
+        with read_eio("current"):
+            sq_cur_err = self._round(self.w, q)
+        self.assertFalse(sq_cur_err.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        with mock.patch("os.listdir", side_effect=OSError(5, "Input/output error")):
+            sq_st_err = self._round(self.w, q)
+        self.assertFalse(sq_st_err.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        self.w.unsettled[(sq0["key"], "j1", 1)] = {"j": {}}
+        sq_uns = self._round(self.w, q)
+        self.assertFalse(sq_uns.get("empty"))
+        self.assertEqual(_read_events(self.w, "qend"), [])
+        self.w.unsettled.clear()
+        sq_ok = self._round(self.w, q)
+        self.assertTrue(sq_ok.get("empty"))
+        self.assertEqual(len(_read_events(self.w, "qend")), 1)
+
+    def test_drain_clears_active_without_emitting_qend(self):
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        Path(q["state"], "j1.done").write_text("")
+        sq = next(x for x in self.w.registry() if x.get("shared") and x["root"] == q["root"])
+        sq["drain"] = True
+        self.w.active.add(sq["key"])
+        rows = self.m.queue.list_jobs(sq)
+        self.w.shared_round(sq, rows)
+        self.assertNotIn(sq["key"], self.w.active)
+        self.assertEqual(_read_events(self.w, "qend"), [])
+
+
+class SharedQendE2ETest(LargeTest):
+    """端到端归因链路：真 worker 共享清单跑空 -> overview._keep_log -> serve.project_host_events -> page.html gapWhy()。"""
+
+    REQUIRES = ("bash", "node")
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name).resolve()
+        self.hosts = Hosts(self.d / "share")
+        self.m = self.hosts.m
+        self.w = self.hosts.worker("t")
+        write_atomic(Path(self.w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def _wait_gone(self, pid):
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+    def _eval_gap_why(self, root_dir, queue_rel, qend_events, t_batch1_end, t_batch2_start):
+        from labmon import collect as C
+        page_html = C.render_page("page.html", {"id": "pa", "hosts": [], "lanes": [], "jobs": []})
+        script = SCRIPT_RE.findall(page_html)[0]
+        js_path = self.d / "page_e2e.js"
+        js_path.write_text(script, encoding="utf-8")
+        payload = {
+            "js": str(js_path),
+            "dom": str(ROOT / "tests" / "pages" / "dom.js"),
+            "root": root_dir,
+            "queue": queue_rel,
+            "events": qend_events,
+            "a": t_batch1_end,
+            "b": t_batch2_start,
+        }
+        runner = r"""
+const fs = require("fs");
+const cfg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const {mkCtx, run} = require(cfg.dom);
+const snap = {
+  id: "pa", generated: cfg.b + 60, alerts: [], history: [], deps: [], groups: [],
+  hosts: [{id: "pool:a100", name: "a100", is_pool: true}, {id: "t", name: "srv-t"}, {id: "o", name: "srv-o"}],
+  lanes: [{host: "pool:a100", shared: "a100", consumers: ["t", "o"], root: cfg.root, queue: cfg.queue, unfinished: 0}],
+  jobs: []
+};
+const src = fs.readFileSync(cfg.js, "utf8");
+const C = mkCtx(src, snap, {filename: "page.js"});
+C.EV0 = {events: cfg.events, occ: {}, colors: {}};
+run(C, "EV = EV0;");
+const why = run(C, `gapWhy(D.lanes[0], ${cfg.a}, ${cfg.b}, {iv: [], ticks: []}, new Map())`);
+process.stdout.write(JSON.stringify(why));
+"""
+        cfg_path = self.d / "e2e_cfg.json"
+        cfg_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        res = subprocess.run([NODE, "-e", runner, str(cfg_path)], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
+        return json.loads(res.stdout)
+
+    def test_worker_shared_qend_flows_to_page_gapwhy(self):
+        from labmon import overview as O
+        from labmon import serve as SV
+        from labmon import store as ST
+
+        q = _make_shared_list(self.hosts, self.m, ["j1|true   # gpus=0"])
+        self.w.tick(self.w.registry(), True)
+        self.assertEqual(len(self.w.running), 1)
+        pid = next(iter(self.w.running.values()))["pid"]
+        self._wait_gone(pid)
+        self.w.tick(self.w.registry(), False)
+        evs = _read_events(self.w, "qend")
+        self.assertEqual(len(evs), 1)
+        t_qend = evs[0]["t"]
+        sd = self.d / "board_state"
+        sd.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, {"LABMON_STATE": str(sd)}):
+            ST.close_all()
+            try:
+                O._keep_log(sd, "t", _read_events(self.w), t_qend + 5)
+                ev_map = SV.project_host_events("pa", ["pool:a100", "t", "o"], t_qend - 3600)
+            finally:
+                ST.close_all()
+        self.assertTrue(any(e.get("kind") == "qend" for e in ev_map.get("t", [])))
+        why = self._eval_gap_why(q["root"], "jobs/q.txt", ev_map, t_qend - 5, t_qend + 1200)
+        self.assertTrue(any(x.get("short") == "队列空" and "t确认" in (x.get("text") or "") for x in why), f"实际归因：{why}")
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

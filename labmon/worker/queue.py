@@ -290,9 +290,12 @@ def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
     rows 是已经读好的 list_jobs(q)（q["par"] 已记下），不给就现读。"""
     try:
         ms = set(os.listdir(q["state"]))
+        q["_state_ok"] = True
     except FileNotFoundError:
         ms = set()
-    except OSError:                              # 状态目录读不了（不是没有）：不知道哪些行已标完，这一轮窗口为空（不把跑完的行再放一遍）
+        q["_state_ok"] = True
+    except OSError:                              # 状态目录读不了（不是没有）：不知道哪些行已标完，这一轮窗口为空（不把跑完的行再放一遍，也不当成跑空发 qend）
+        q["_state_ok"] = False
         return ([], []) if return_dead else []
     rows = list_jobs(q) if rows is None else rows
     par = q.get("par") or 1

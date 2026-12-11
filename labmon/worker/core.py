@@ -1506,6 +1506,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 _C.write(os.path.join(q["state"], "lock"), str(os.getpid()))   # lock 改指本进程，看板才认得队列还在
             self.wlog("接管运行中的 %s（PID %d%s）" % (name, pid, "，状态目录已删除" if gone else ""))
         elif rc is not None:
+            self.active.add(q["key"])
             self.running[k] = job
             self.finish(k)
         elif local and _C.alive(pid, ("gpu_queue",)) or (not gone and _C.alive(_C.read_pid(os.path.join(q["state"], "lock")), ("gpu_queue",))):
@@ -1516,7 +1517,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 hit = _Q.settle(q, name, pid, who or self.host, att, [_Q.verify_mark(att, who or self.host, why)])
             except OSError as e:
                 self.wlog("清单锁不上，%s 的待核验留到下一轮：%s" % (name, e))
-                return
+                return False
             if job.get("gang"):                   # 同伴按它停下重排（同整条清单的中断；已被收回的同样按停下算）
                 self.gang_end(job, "stop")
             if hit:
@@ -2407,6 +2408,23 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         out.update({n: "failed" for n in m_failed})
         return out
 
+    def _emit_qend(self, q):
+        """队列确认跑空时的唯一结束边沿（普通队列 requests 与共享清单 shared_round 共用，#943）：
+        仅对本机曾经历过活动的队列（q["key"] in self.active）写 qlog、发 qend 事件、移出 self.active，
+        并仅在状态目录 lock 内容等于本进程 PID 时清理 lock（完整保留只清自己锁的条件）。返回 was_active。"""
+        was_active = q["key"] in self.active
+        if was_active:
+            self.qlog(q, "队列结束（清单中已无待办任务）")
+            self.event("qend", "队列结束：%s 清单中已无待办任务" % q["jobs"], project=q["project"], root=q["root"], queue=q["jobs"])
+            self.active.discard(q["key"])
+            lock_path = os.path.join(q["state"], "lock")
+            if _C.read(lock_path) == str(os.getpid()):
+                try:
+                    os.remove(lock_path)
+                except FileNotFoundError:
+                    pass
+        return was_active
+
     def requests(self, queues, first, pol=None):
         """各队列这一轮的请求：休眠中的跳过；目录不在、旧 gpu_queue.sh 还在跑、已暂停的直接进等待表；清单跑空的标 empty（项目暂时没实验）、收掉 lock，
         空满 IDLE_REG_S（2 天，#164）转休眠；其余取队首拼请求（new_req），加上单元申请（slot_reqs）。状态目录里有不是本机在盯的 current 时：
@@ -2479,16 +2497,10 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 reqs += [_Q.queue_req(q, job) for job in all_jobs]
                 continue
             if not all_jobs:
-                if not q.get("_jobs_ok"):         # 清单正文临时读取失败：不能当成跑空，更不能把当前文件签名缓存进休眠（#164）
+                if not q.get("_jobs_ok") or not q.get("_state_ok", True):   # 清单正文或状态目录临时读取失败：不能当成跑空，更不能把当前文件签名缓存进休眠（#164、#943）
                     continue
                 q["empty"] = True                 # 空着：清单里没有待办（项目暂时没实验），状态里标出来，别的项目不当它在抢卡
-                was_active = q["key"] in self.active
-                if was_active:
-                    self.qlog(q, "队列结束（清单中已无待办任务）")
-                    self.event("qend", "队列结束：%s 清单中已无待办任务" % q["jobs"], project=q["project"], root=q["root"], queue=q["jobs"])
-                    self.active.discard(q["key"])
-                    if _C.read(os.path.join(q["state"], "lock")) == str(os.getpid()):
-                        os.remove(os.path.join(q["state"], "lock"))
+                was_active = self._emit_qend(q)
                 ent = self.reg_idle.get(q["key"])
                 if ent is None:
                     ent = self.reg_idle[q["key"]] = {"since": self._idle_start(q, now, was_active), "sig": None, "rsig": q.get("_rsig"), "sleep": False}
@@ -2538,8 +2550,14 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         放它的主机看板已标归还（gone）的由这台在清单锁内代为收尾（settle_gone），别的主机正认领着的只排出窗口、不挡整条清单。
         窗口是前 par − 全池已认领行数 行没认领、没标完、没待核验的（next_jobs 的 busy 给全池在跑的行名）。返回 (等待项或 None, 请求)。
         别的成员认领着行在跑、本机领不到（剩下的行都已被认领，或全池已跑满 par）是这条清单在正常跑，同整条清单跑满窗口一样不报等待（#635）；
-        只有暂停这种整条清单真被挡住的才回等待项。"""
-        cur = _Q.read_current(q["state"])
+        只有暂停这种整条清单真被挡住的才回等待项。
+        仅当全池无待办且无任何主机认领、且清单/状态目录/current 均读成功时，与普通队列共用 _emit_qend 发出结束边沿（#943）；
+        共享清单几台逐行认领、刻意不走单机 reg_idle 休眠（见 shared_regs 注释）。"""
+        try:
+            cur = _Q.read_current(q["state"], strict=True)
+            cur_ok = True
+        except OSError:
+            cur, cur_ok = [], False
         lane = self.lane(q["key"])
         for j in lane:                            # 车道里的清单换成这一轮的共享这份（原地转来的行 settle 开头的 shared_bind 已换过）
             j["q"] = q
@@ -2551,21 +2569,27 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                 except OSError:
                     pass
         others = []
+        pending_settle = False
         for c in cur:
             if any(_Q.is_claim(c, j["name"], j["pid"], self.host, j.get("attempt")) for j in lane):
                 continue
             if c[3] and c[3] != self.host and c[3] in self.gone:
-                self.settle_gone(q, c)
+                if self.settle_gone(q, c) == "retry":
+                    pending_settle = True
             elif self.orphan_claim(q, c):
-                self.settle_gone(q, c, "认领它的主机 %s 已不再领这条共享清单" % c[3])
+                if self.settle_gone(q, c, "认领它的主机 %s 已不再领这条共享清单" % c[3]) == "retry":
+                    pending_settle = True
             elif _Q.run_elsewhere(self.host, q, c, self.gone):
                 others.append(c)
             else:
-                self.adopt(q, c)
+                if self.adopt(q, c) is False:
+                    pending_settle = True
         if others:
             self.shared_claims_active.extend(_Q.active_shared_claims(q, rows, others, self.host, gone=self.gone))
         run = self.lane(q["key"])
         if q.get("drain"):                        # 认领来源已撤（#671）：手上在跑的照常核对、收尾，不再认领新行
+            if not run:
+                self.active.discard(q["key"])
             return None, []
         if os.path.exists(os.path.join(q["state"], "paused")):
             return (None if run else {"key": q["key"], "q": q, "name": None, "why": "已暂停（状态目录有 paused）"}), []
@@ -2575,10 +2599,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         all_jobs = dead_jobs + jobs
         if (q.get("par") or 1) > 1 and (all_jobs or run or others):
             self._par_ctx[q["key"]] = (q, rows, busy_names)
-        if all_jobs or run or others:
+        has_unsettled = any(uk[0] == q["key"] for uk in self.unsettled)
+        if all_jobs or run or others or pending_settle or has_unsettled:
             return None, [_Q.queue_req(q, job) for job in all_jobs]
-        if q.get("_jobs_ok"):
+        if cur_ok and q.get("_jobs_ok") and q.get("_state_ok", True):
             q["empty"] = True
+            self._emit_qend(q)
         return None, []
 
     def fence_stop(self, j):
@@ -2601,29 +2627,33 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
     def settle_gone(self, q, c, why=None):
         """共享清单里放它的主机已归还（容器没了）的一格（#581），或那台已不再领这个池、没人管的一格（orphan_claim，why 写原因，#671）：
         领这个池的任一台在清单锁内代为收尾，有本 attempt 的退出码按它记 .done / .failed，
-        没有的记 .verify 等项目方重试；锁内重核这一行还在，几台同时做也只做一次。记下了结果的另补一行结果记录（proxy_usage），池外主机的依赖据此认它。"""
+        没有的记 .verify 等项目方重试；锁内重核这一行还在，几台同时做也只做一次。记下了结果的另补一行结果记录（proxy_usage），池外主机的依赖据此认它。
+        返回 "done"（本次代收成功并记入 self.active）、"gone"（已被别机代收或已不在 current）或 "retry"（临时 I/O/锁失败，留待下轮）。"""
         name, pid, _t0, who, att = c
         try:                                      # 退出码与原主机的用量记录在提交之前读：读不了（不是没有）的这一轮不代收，不当成没留退出码记待核验
             rc = _C.read(_Q.rc_path(q["state"], name, att), None, True)
             px = self.proxy_usage(q, c, rc) if rc is not None else None
         except OSError as e:
             self.wlog("读不了 %s 的退出码或原主机的用量记录，这轮不代收：%s" % (name, e))
-            return
+            return "retry"
         why = why or "放它的主机 %s 已归还" % who
         marks = _Q.outcome_marks(rc, "%s，退出码 %s（由 %s 代为收尾）" % (why, rc, self.host)) if rc is not None else [_Q.verify_mark(att, who, why + "，没有留下退出码")]
         try:
             done = _Q.settle(q, name, pid, who, att, marks)
         except OSError as e:
             self.wlog("清单锁不上，这轮不代收 %s：%s" % (name, e))
-            return
+            return "retry"
         if done and px:
             with _C.flock(px[0]):
                 _C.append_jsonl(*px)
         if done:
+            self.active.add(q["key"])
             res = ("完成" if rc == "0" else "失败（退出码 %s）" % rc) if rc is not None else "待核验（没有退出码，等项目方 queue retry）"
             self.qlog(q, "代收 %s：%s，记%s" % (name, why, res))
             self.event("interrupt" if rc is None else ("done" if rc == "0" else "failed"),
                        "代收共享清单的 %s：%s，记%s" % (name, why, res), name=name, project=q["project"], root=q["root"], queue=q["jobs"])
+            return "done"
+        return "gone"
 
     def proxy_usage(self, q, c, rc):
         """代收要记下结果的一格（settle_gone，提交之前调）：放它的主机已归还，多半没来得及记用量行。按本次退出码拼一行结果记录，返回 (那台的 usage.jsonl, 这一行)，
