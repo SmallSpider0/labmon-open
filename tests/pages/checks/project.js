@@ -1,11 +1,16 @@
 // 项目页主视图（project）、大量并行紧凑视图（compact）、收起行小方块（gsq）及项目页恶意/缺省快照检查。
 "use strict";
 
-module.exports = function register(ctx) {
-  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
+// 模块内共享的默认项目页渲染上下文（由 registerProjectOverview 首条用例初始化并挂到 ctx.P）
+let P;
+const depOf = html => [...html.matchAll(/<g class="dl([^"]*)" data-a="([^"]*)" data-b="([^"]*)"/g)].map(m => [m[2], m[3], m[1].trim().split(" ").filter(Boolean)]);
+const cardOf = (h, hd) => h.split('<div class="card"').find(x => x.includes(`<span class="hd">${hd}</span>`)) || "";
+const sqOf = h => { const f = cardOf(h, "计划项").split('<details class="gdone"')[1] || "", [sm, list] = f.split("</summary>");
+  return {sm, list, ids: [...sm.matchAll(/data-gsq="([^"]*)"/g)].map(m => m[1]), rows: [...list.matchAll(/data-gid="([^"]*)"/g)].map(m => m[1])}; };
+const finOf = (snap, g) => Math.max(0, ...snap.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
 
-  /* ---------- 项目页 ---------- */
-  let P;
+function registerProjectOverview(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "正常快照渲染不报错、不漏 NaN/undefined，各块都在", () => {
     P = ctx.P = pjCtx(PJ, EVN); const h = app(P); clean(h, "项目页");
     for (const s of ["全部完成", "车道 1", "车道 2", "借 OWNER", "任务明细（12）", "alpha_*", "评估", "投稿截止", "<svg"]) has(h, s);
@@ -105,6 +110,10 @@ module.exports = function register(ctx) {
     has(h, "被终止"); has(h, "暂停中");
     has(h, `<td class="r">—</td>`, "没有估时");
   });
+}
+
+function registerProjectDetails(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "任务明细计划项筛选条多类别自动换行（#337）：使用 .gfilt 标签组、保留色点与点击筛选、转义标签", () => {
     ok(/\.gfilt\s*\{[^}]*flex-wrap:\s*wrap[^}]*max-width:\s*100%/s.test(pgHtml), "page.html 应定义可换行的 .gfilt 样式");
     ok(/\.gfilt\s+button\s*\{[^}]*max-width:\s*100%[^}]*overflow-wrap:\s*anywhere/s.test(pgHtml), ".gfilt button 应限制最大宽度并允许超长词断行");
@@ -169,7 +178,10 @@ module.exports = function register(ctx) {
     has(app(A), '<details class="dlane-more" open', "点击已跑完任务条应展开外层 dlane-more");
   });
   // 时间线上的依赖连线（depLines）：[[等的, 等它的, 类名]]
-  const depOf = html => [...html.matchAll(/<g class="dl([^"]*)" data-a="([^"]*)" data-b="([^"]*)"/g)].map(m => [m[2], m[3], m[1].trim().split(" ").filter(Boolean)]);
+}
+
+function registerProjectDepLines(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "依赖：时间线从本项目等的任务结束连一条线到它开始，悬停写等谁（别的项目的只写在悬停里），图例有依赖", () => {
     const A = pjCtx(PJ, EVN); app(A); run(A, "drawTimeline()");
     const tl = el(A, "tlbox").innerHTML, ds = depOf(tl);
@@ -261,6 +273,10 @@ module.exports = function register(ctx) {
     ok(res.r2[0] < 400 && res.r2[1] < 300, `右侧上下都被挡应切到左上，实际 ${JSON.stringify(res.r2)}`);
     ok(res.r3[0] >= 4 && res.r3[0] + 220 <= 1196 && res.r3[1] >= 4 && res.r3[1] + 80 <= 796, `贴边时应不越界，实际 ${JSON.stringify(res.r3)}`);
   });
+}
+
+function registerProjectDepTips(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "时间线依赖悬停在移出文档/窗口失焦时清除，且平移后 depAvoid 含 TL.dx 偏移（#752）", () => {
     const A = pjCtx(J("project_deps.json"), EVN); app(A);
     run(A, `TL.v = {a: ${-10 * H}, b: ${8 * H}}; drawTimeline()`);
@@ -325,6 +341,10 @@ module.exports = function register(ctx) {
       ok(/#tip\.pin\s*\{[^}]*pointer-events:\s*auto/.test(html), what + " 缺少 #tip.pin 交互可滚动样式");
     }
   });
+}
+
+function registerProjectTimelineLayout(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "占位任务写了 after=：卡片写预计放行、提示写等谁，时间线与 KPI 不再说按估时猜；没写的照旧", () => {
     const A = pjCtx(PJ, EVN), h = app(A), tp = tips(h), who = "等 alpha_train_s1、proj-b 的 beta_eval_s7 跑完";
     has(h, `已等 <b>${run(A, "dur(30 * 60)")}</b> · 预计 ${run(A, `tsNear(${NOW + H})`)} 放行`, "运行中卡片");
@@ -423,6 +443,10 @@ module.exports = function register(ctx) {
     ok(run(P, 'fit("短", 120, true)') === "短" && run(P, 'fit("abc", 100, "proj-b ")') === "proj-b abc");
     ok(run(P, 'fit("beta_eval_s8_long_name", 60, "proj-b ")') === "proj-b b…e");
   });
+}
+
+function registerProjectHostBands(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "hostBands：换容器只按带 started 的事件画，掉线区间、drain 与约定归还的区间", () => {
     const a = run(P, 'hostBands("srv-a")'), b = run(P, 'hostBands("srv-b")');
     const rs = a.ticks.filter(x => x.k === "restart"); ok(rs.length === 1 && rs[0].t === NOW - 9.45 * H, JSON.stringify(rs));
@@ -520,9 +544,11 @@ module.exports = function register(ctx) {
     const r2 = run(P, "tlRange()"); ok(Number.isFinite(r2.t0) && r2.t1 > r2.t0, JSON.stringify(r2));
     run(P, "render()"); clean(app(P), "没有任务时");
   });
-  /* ---------- 大量小规模并行：计划项与运行中的紧凑视图（Issue #69） ---------- */
+}
+
+function registerProjectCompact(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   const PJM = J("project_many.json");
-  const cardOf = (h, hd) => h.split('<div class="card"').find(x => x.includes(`<span class="hd">${hd}</span>`)) || "";
   t("compact", "计划项多：完成的全收进一行（项数、任务数、配色小方块），只列未完成的", () => {
     const A = pjCtx(PJM, EVN), h = app(A); clean(h, "大量并行");
     const g = cardOf(h, "计划项"), [top, fold] = g.split('<details class="gdone"');
@@ -534,9 +560,6 @@ module.exports = function register(ctx) {
     has(gb, "已完成 1 项 · 3 个任务（一天前就跑完的）");
   });
   /* ---------- 收起行的小方块（#115）：每格自己的悬停、按跑完时刻排、点一格定位 ---------- */
-  const sqOf = h => { const f = cardOf(h, "计划项").split('<details class="gdone"')[1] || "", [sm, list] = f.split("</summary>");
-    return {sm, list, ids: [...sm.matchAll(/data-gsq="([^"]*)"/g)].map(m => m[1]), rows: [...list.matchAll(/data-gid="([^"]*)"/g)].map(m => m[1])}; };
-  const finOf = (snap, g) => Math.max(0, ...snap.jobs.filter(j => j.group === g.id).map(j => j.end_ts || 0));
   t("gsq", "每格一个悬停（名字、完成数、几点跑完）；整行只一句话；配色重复也认得出", () => {
     const A = pjCtx(PJM, EVN), {sm} = sqOf(app(A));
     const sqTips = [...sm.matchAll(/class="gsq"[^>]*data-tip="([^"]*)"/g)].map(m => m[1]);
@@ -664,6 +687,10 @@ module.exports = function register(ctx) {
     const NoL = pjCtx({...PJ, lanes: [], jobs: []}, EVN);
     has(app(NoL), '<div class="cols stack">', "无车道仅计划项时应全宽 .cols.stack");
   });
+}
+
+function registerProjectStorageAndPools(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("escape", "恶意项目快照与事件：转义", () => {
     const E = pjCtx(PJE, EVE); run(E, 'LS.get = (k, d) => k === "filter" ? "all" : d; render()');
     const h = app(E); ok(!raw(h), "项目页没转义"); has(h, BADESC);
@@ -779,6 +806,10 @@ module.exports = function register(ctx) {
     const oldSnap = {...PJ, cpu_hourly: undefined, hosts: PJ.hosts.map(x => { const y = {...x}; delete y.cpu; return y; })};
     const O2 = pjCtx(oldSnap, EVN); clean(app(O2), "旧快照项目页");
   });
+}
+
+function registerProjectMultiHost259(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "多主机（8 台/16 卡）承载力优化（#259）：摘要模式、异常前置、悬停收敛、顶栏按池聚合、时间线筛选、HIST_MAP 与资源卡折叠", () => {
     // 构造 8 台虚拟双卡主机（16 卡）：前 6 台属 pool-alpha（其中 node-1 正常、node-2..6 正常，node-7 限流告警、node-8 高占用；另加 1 台同池离线、1 台同池借用）
     const mkHost = (i, extra = {}) => ({
@@ -936,6 +967,10 @@ module.exports = function register(ctx) {
     has(h, "3 台有告警（node-7、node-8、node-off）", "折叠摘要应标出告警台数与主机名");
     ok(!h2.includes('<details class="res"'), "独立页 < 4 台主机资源卡保持默认展开");
   });
+}
+
+function registerProjectScaleAndDetails(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "项目页可用算力收口与范围外活跃主机标记（#417）：范围外活跃主机展示「范围外」徽章且不随池折叠、移除旧「已还 N 台」尾巴、空范围显示友好空态", () => {
     const oosHost = {...PJ.hosts[0], id: "srv-oos", label: "srv-oos（范围外）", out_of_scope: true, pool_id: "shared", pool_label: "A6000 共有池"};
     const deadRet = {id: "srv-dead", label: "srv-dead", ok: false, returned: NOW - 86400, error: "已归还"};
@@ -1037,6 +1072,10 @@ module.exports = function register(ctx) {
     const gpuCard = kpiHtml.split('<div class="kpi"').slice(1).map(s => '<div class="kpi"' + s).find(c => c.includes("GPU 利用率 · 5 卡"));
     has(gpuCard, "高 win-34 61% · 低 pool-2·1 0%", "GPU 极值副标题应精简为「高/低」");
   });
+}
+
+function registerProjectJobTable473(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "项目页任务明细优化（#473）：空车道隐藏、状态计数与关键词搜索、排障信息、分批展开/收起", () => {
     const lanes = [
       {id: "lane-a", label: "车道 A", host: "srv-a", type: "gpu_queue", alive: true, pid: 1234, managed: true, total: 68, done: 64, failed: 2, unfinished: 4},
@@ -1132,6 +1171,10 @@ module.exports = function register(ctx) {
     ok(lazyJobs.removed && lazyJobs.body.innerHTML.includes('id="jdet-body"'), "details.jobs 首次展开 toggle 应按需补渲染内部 DOM");
   });
 
+}
+
+function registerProjectHistoryAndOps(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "降采样快照带 history_step 时，chart/summaryChart/hostSeries 按 history_step 计算断档门槛不误断且真实掉线仍断开（#504）", () => {
     const t0 = NOW - 3600;
     // interval=30 但 history_step=240：相邻点间隔 240s（远大于 30*3.5=105s，但小于 240*3.5=840s）应连续不断；间隔 1000s 应断开
@@ -1248,6 +1291,10 @@ module.exports = function register(ctx) {
     has(tips(h), "维护中", "具体原因「维护中」应保留在悬停提示中");
     ok(!h.includes('style="color:var(--bad)">（显示 '), "操作中旧数据提示不应标红");
   });
+}
+
+function registerProjectSharedPool(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "#581 算力池共享清单：一条稳定的逻辑车道画在池那一组下，在跑的行写认领它的那台，失联的标冻结，待核验的不排", () => {
     const A = pjCtx(J("project_shared.json"), EVN), h = app(A); clean(h, "项目页");
     has(h, "算力池共享清单 1 条"); has(tips(h), "合计同时最多 2 行"); ok(!h.includes("等迁进"), "顶栏只写共享清单");
@@ -1388,6 +1435,10 @@ module.exports = function register(ctx) {
     run(A, `D.hosts.push({id: "srv-ext2", label: "srv-ext2", ok: true, gpus: [], caps: {source: "hosts", link: "ssh", ops: [], runner: "worker", home: ["shared", ""], disk_scan: "shared", claim: true, lifetime: "owned", deadline: false, billing: "none", platform_ops: "none", tenancy: "public", keepalive: "none", pool: null}}); D.jobs.push({id: "sh_ext2", lane: "${sl}", group: D.groups[0]?.id || "g1", status: "done", start_ts: NOW - ${2 * H}, end_ts: NOW - ${H}, host: "srv-ext2"}); indexJobs(D); LS.set("tlmode", "lane"); drawTimeline()`);
     has(el(A, "tlbox").innerHTML, "算力池 +2外部", "多台池外主机认领时表头紧凑显示 +N外部");
   });
+}
+
+function registerProjectSharedPool906(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "#906 共享池表头与弹窗区分现役池外机与已归还/已下线历史主机，不误计入 +N外部", () => {
     const d = J("project_shared.json"), sl = "ps/jobs/s.txt";
     const mkCaps = (pool, extras = {}) => ({
@@ -1481,6 +1532,10 @@ module.exports = function register(ctx) {
     has(tipDom, "srv-old-gone1（历史主机）：完成 2", "同盘域弹窗区分不在 D.hosts 的历史机");
     ok(!tipDom.includes("（池外"), "同盘域弹窗不出现池外标签");
   });
+}
+
+function registerProjectSharedPool760(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "#760 项目页时间线按车道/按主机 5 项细节：满载绿灯、按主机折起已跑完、尾注保护与待认领副标签、按车道分摊台数", () => {
     // 1. laneFit 保护尾注不被截断：只截正文、完整保留 tail
     const P0 = pjCtx(PJ, EVN);
@@ -1565,6 +1620,10 @@ module.exports = function register(ctx) {
     const tlSingle = el(A, "tlbox").innerHTML;
     has(tlSingle, "（待认领 1）", "单行窄高待认领时应完整保留尾注（待认领 1）");
   });
+}
+
+function registerProjectKpiDrawer(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "顶部 KPI 卡片点击打开完整可滚动详情弹层：6 类卡片超 12 项零截断、关闭重开、嵌入视口定位与刷新选区保护（#733）", () => {
     const longCmd = "python -m train.runner --config configs/very_long_experiment_name_for_copy_verification_0123456789.yaml --seed 42";
     const mkHost = i => ({
@@ -1735,6 +1794,10 @@ module.exports = function register(ctx) {
     ok(run(C, 'KPI_OPEN === null && document.getElementById("kpi-modal").hidden'), "按 Esc 应关闭弹层");
   });
 
+}
+
+function registerProjectPoolGap875(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "#875 算力池共享车道时间线空档归因：聚合去重成员机 qend/wait、整池停摆交集与 rowAtt 口径", () => {
     const d = J("project_shared.json"), sl = "ps/jobs/s.txt", dl = "pd/jobs/d.txt";
     // 给 srv-a / srv-b 标注共有算力池归属，验证池成员与认领主机解析
@@ -1916,6 +1979,10 @@ module.exports = function register(ctx) {
       "不在 D.hosts 中的已归还借用机经 consumer_spans 应精准在归还前不误标、归还后标全池掉线：" + JSON.stringify(whySp));
   });
 
+}
+
+function registerProjectMultiGpuAndDepBtn(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "#889 PR3 项目页多卡显存分布、单卡峰值、8卡标题芯片折叠、非零物理卡号 busy 下标回归与 XSS 转义", () => {
     const {PJMG} = ctx;
     const A = pjCtx(PJMG, EVN);
@@ -2042,6 +2109,10 @@ module.exports = function register(ctx) {
     run(Ax, "TL.d = {x: 0, r: tlRange(), moved: true}; tlLock(); drawTimeline()");
     ok(!el(Ax, "tlbar").innerHTML.includes("data-tldep"), "仅跨项目依赖时拖动过画态也不应显示「依赖线」按钮");
   });
+}
+
+function registerProjectBottleneck920(ctx) {
+  const {path, J, ok, t, ta, BAD, BADESC, raw, text, tips, clean, has, clone, pgSrc, ovHtml, pgHtml, OV, PJ, PJE, PJS, EVN, EVE, NOW, H, mkCtx, run, fire, leak, ADMIN_ME, pjCtx, el, app, page, accCtx} = ctx;
   t("project", "推演 Top 瓶颈归因（#920）：全部完成悬停/明细弹窗与车道提示清晰展示，异常输入不漏 XSS/NaN", () => {
     const h = app(P);
     clean(h, "项目页归因");
@@ -2170,4 +2241,53 @@ module.exports = function register(ctx) {
     ok(pshCard && !pshCard[0].includes(" ~ "), "暂停车道残留 eta_hi 不得污染回退聚合 endHi");
     ok(/\.kpi\s+\.v\s+\.kpi-eta\s*\{[^}]*flex-wrap:\s*wrap/.test(pgHtml), "项目页缺少 .kpi-eta 防破框换行样式");
   });
+}
+
+function registerProjectPlanCols(ctx) {
+  const {ok, t, clean, has, PJ, EVN, pjCtx, app} = ctx;
+  t("project", "计划项大任务数与运行中大步数：自适应 --gcnt-w 且防折行不写死窄列（#937）", () => {
+    const big = JSON.parse(JSON.stringify(PJ));
+    const etaCrossDay = big.now + 3 * 86400;
+    big.groups = [
+      {id: "g_small", label: "小任务", color: "#2f6fdd", done: 12, total: 20, running: 2, queued: 6, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_4d", label: "四位任务", color: "#1a7f4b", done: 1927, total: 2785, running: 4, queued: 854, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_5d", label: "五位任务", color: "#a86400", done: 10000, total: 20000, running: 8, queued: 9992, failed: 0, status: "运行中", eta_ts: etaCrossDay, ratios: []},
+      {id: "g_done", label: "已完成项", color: "#6b7280", done: 5000, total: 5000, running: 0, queued: 0, failed: 0, status: "完成", eta_ts: null, ratios: []},
+    ];
+    if (big.jobs.some(j => j.status === "running")) {
+      big.jobs.find(j => j.status === "running").progress = [120000, 250000];
+    }
+    const A = pjCtx(big, EVN), h = app(A); clean(h, "大任务数项目页");
+    const gc = cardOf(h, "计划项");
+    has(gc, "--gcnt-w:max(46px, calc(11ch + 4px))", "应按最大完成数 10000/20000（11 字符）设置 --gcnt-w");
+    has(gc, '<span class="mono num nw" style="text-align:right">10000/20000</span><span class="nw" style="text-align:right">', "第 3/4 列应带 .nw 防折行");
+    has(gc, '<span class="mono num nw" style="text-align:right">1927/2785</span><span class="nw" style="text-align:right">', "四位数行应带 .nw");
+    const rc = cardOf(h, "运行中");
+    ok(!rc.includes('style="width:92px;'), "运行中进度文本不应再写死 width:92px");
+    has(rc, "min-width:92px;flex:none;text-align:right", "运行中进度文本应使用 min-width:92px;flex:none 自适应大步数");
+  });
+}
+
+module.exports = function register(ctx) {
+  P = undefined;
+  registerProjectOverview(ctx);
+  registerProjectDetails(ctx);
+  registerProjectDepLines(ctx);
+  registerProjectDepTips(ctx);
+  registerProjectTimelineLayout(ctx);
+  registerProjectHostBands(ctx);
+  registerProjectCompact(ctx);
+  registerProjectPlanCols(ctx);
+  registerProjectStorageAndPools(ctx);
+  registerProjectMultiHost259(ctx);
+  registerProjectScaleAndDetails(ctx);
+  registerProjectJobTable473(ctx);
+  registerProjectHistoryAndOps(ctx);
+  registerProjectSharedPool(ctx);
+  registerProjectSharedPool906(ctx);
+  registerProjectSharedPool760(ctx);
+  registerProjectKpiDrawer(ctx);
+  registerProjectPoolGap875(ctx);
+  registerProjectMultiGpuAndDepBtn(ctx);
+  registerProjectBottleneck920(ctx);
 };
