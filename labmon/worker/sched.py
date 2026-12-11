@@ -2270,7 +2270,14 @@ def same_dur(hs, r, e, k, other=False, scale=None, src_model=None, model=None, h
             return {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_gpu": model}
         if host and all(h.get("host") == host for h in rows):
             meta = {"hist_n": len(rows), "hist_max": round(hmax, 1), "hist_host": host}
-            if all(not h.get("gpu") for h in rows):
+            def _is_cpu_row(h):
+                if h.get("gpu"):
+                    return False
+                ng = h.get("ngpu")
+                if isinstance(ng, int) and not isinstance(ng, bool) and ng == 0:
+                    return True
+                return isinstance(h.get("gpus"), list) and len(h["gpus"]) == 0
+            if all(_is_cpu_row(h) for h in rows):
                 meta["hist_cpu"] = True
             return meta
         return {}
@@ -3199,7 +3206,7 @@ class SchedMixin:
             if isinstance(x, int):
                 m = by_i.get(x)
             elif isinstance(x, str):
-                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isascii() and x.isdigit() else None)
+                m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
             else:
                 m = None
             if m != hg:

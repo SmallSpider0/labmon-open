@@ -1249,7 +1249,6 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
     specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
-    work["lane_q"] = {q["id"]: q for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)
     _lane_dep_alerts(cfg, snap, work)
@@ -1402,7 +1401,7 @@ def _pick_best_job_row(rows: list[dict], lroot: str | None, lqueue: str | None, 
 
 
 def _find_running_worker_job(j: dict, pid: str, work: dict, cand_hids: list[str],
-                             lroot: str | None, lqueue: str | None) -> tuple[dict | None, dict | None]:
+                             lroot: str | None, lqueue: str | None) -> tuple[str | None, dict | None, dict | None]:
     """按候选主机顺序与 (root, queue) 从 work['wst'] 定位运行中 worker 记录（唯一实现，#889/#980）。"""
     wst = work.get("wst") or {}
     for hid in cand_hids:
@@ -1418,18 +1417,14 @@ def _find_running_worker_job(j: dict, pid: str, work: dict, cand_hids: list[str]
         ]
         hit = _pick_best_job_row(cands, lroot, lqueue, t_key="t0")
         if hit is not None:
-            return we, hit
-    return None, None
+            return hid, we, hit
+    return None, None, None
 
 
 def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work: dict,
-                    plan: dict | None = None) -> None:
-    """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）：
-    - 运行中任务：从全局快照 work['wst'] 对应主机 status.running/external 匹配同项目同清单同名任务，
-      合入 gpus（按主机 info.gpus 映射为卡号列表）、gpu_n、vram、vram_by（按卡号键）、vram_peak、vram_card_peak；
-    - 已结束任务（done/failed）：优先从 work['wst'][h]['done']、兜底懒加载一次项目级 DB.query_usage，
-      合入 vram_peak、vram_card_peak 与真实 gpu_n（兼容 usage_rec 的 gpus/ngpu/g，不误把字符串 gpu 当整数）；
-    - 同项目多清单同名任务严格按 (root, queue) 过滤防串台；单卡或旧快照缺字段时向后兼容，不写空噪声字段。"""
+                    plan: dict | None = None) -> str | None:
+    """将运行中与历史任务的多卡占用及逐卡显存字段合入项目页 snap['jobs']（唯一实现，#889）；
+    运行中任务若命中工作台主机，返回命中的真实执行主机 ID 供 _job_times 核对混型号 GPU。"""
     wst = work.get("wst") or {}
     lroot, lqueue = lane.get("root") or q.get("root"), lane.get("queue") or q.get("jobs")
     cand_hids: list[str] = []
@@ -1437,9 +1432,11 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
         if hid and str(hid) not in cand_hids:
             cand_hids.append(str(hid))
 
+    exec_host: str | None = None
     if j.get("status") == "running":
-        matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
+        matched_hid, matched_e, matched_j = _find_running_worker_job(j, pid, work, cand_hids, lroot, lqueue)
         if matched_j is not None:
+            exec_host = matched_hid
             info_gpus = (((matched_e or {}).get("status") or {}).get("info") or {}).get("gpus") or []
             uuid_to_i = {
                 str(g["uuid"]): g["i"]
@@ -1519,6 +1516,7 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
             j["gpu_n"] = len(j["gpus"])
         elif isinstance(plan, dict) and isinstance(plan.get("gpus"), list):
             j["gpu_n"] = len(plan["gpus"])
+    return exec_host
 
 
 def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list,
@@ -1533,8 +1531,8 @@ def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dic
         j["host"] = away                           # 运行中的这一格在哪台跑（#100）：车道仍按登记，项目页把它画到那台、标「在 X 上跑完」
     j["hold"] = is_hold(j["id"])
     j["group"] = None if j["hold"] else _group_of(j["id"], cfg["groups"], cfg["auto_groups"])
-    _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok)
-    _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
+    exec_host = _enrich_job_gpu(j, ng, q, lane, cfg["id"], work, plan=plans.get(j["id"]))
+    _job_times(j, q["id"], cfg["id"], cfg["alerts"], work, alerts, t, where, fresh=host_ok, exec_host=exec_host)
     if j["status"] == "failed":
         art = j.get("artifact_dir")
         lane_hc = work["hcfg"].get(q["host"])
@@ -1914,7 +1912,7 @@ def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
     return tier
 
 
-def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True) -> None:
+def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True, *, exec_host: str | None = None) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
     写了依赖（after=、afterany=）的带上推演里的 deps（[[项目, 任务(, "any")]]，时间线画连线）与其中还没满足的 wait（页面写“等 X 跑完”）；
@@ -1991,7 +1989,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             floor = j["dur_min"]                   # 整个任务的时长兜底
             est = _segment_eta(pr, samples, seg, el, floor, is_multi, t, hold=j["hold"], paused=sr["s"] - (seg or {}).get("sus0", sr["s"]))
             if not j["hold"]:
-                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample, pid=pid)
+                est = _apply_progress_skew(j, seg, el, est, d, work, lane_id, where, t, fresh, new_sample=new_sample, exec_host=exec_host)
             if est:
                 rem, j["eta_source"], rate = est
                 if rate is not None:
@@ -3365,62 +3363,45 @@ def _host_gpus_info(work: dict, cur_host: str | None) -> tuple[dict, list[dict]]
     return st, gs
 
 
-def _job_gpu_models(cur_host: str | None, gs: list[dict], j: dict | None, pid: str | None = None,
-                    lane_id: str | None = None, work: dict | None = None) -> tuple[list[str] | None, dict | None]:
-    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 解析任务所用 GPU 型号；任一元素无法确定时返回 (None, matched_j)。"""
-    matched_j = None
+def _job_gpu_models(gs: list[dict], j: dict | None) -> list[str] | None:
+    """严格按上游 info['gpus'] 的 'i'（整卡号）与 'uuid' 映射任务已就绪的 j['gpus']；非法或未命中时返回 None。"""
     jg = (j or {}).get("gpus")
-    if not (isinstance(jg, list) and jg) and j and pid and work is not None:
-        q = (work.get("lane_q") or {}).get(lane_id) or {}
-        cand_hids: list[str] = []
-        for hid in (cur_host, j.get("host"), q.get("host")):
-            if hid and str(hid) not in cand_hids:
-                cand_hids.append(str(hid))
-        _, matched_j = _find_running_worker_job(j, pid, work, cand_hids, q.get("root"), q.get("jobs"))
-        if matched_j is not None:
-            jg = matched_j.get("gpus")
     if not isinstance(jg, list) or not jg:
-        return None, matched_j
+        return None
     by_u = {str(g["uuid"]): g["name"] for g in gs if g.get("uuid")}
     by_i = {g["i"]: g["name"] for g in gs if isinstance(g.get("i"), int) and not isinstance(g.get("i"), bool)}
     out: list[str] = []
     for x in jg:
         if x is None or isinstance(x, bool):
-            return None, matched_j
+            return None
         if isinstance(x, int):
             m = by_i.get(x)
         elif isinstance(x, str):
-            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if x.isascii() and x.isdigit() else None)
+            m = by_u.get(x) if x in by_u else (by_i.get(int(x)) if len(x) <= 6 and x.isascii() and x.isdigit() else None)
         else:
             m = None
         if not m:
-            return None, matched_j
+            return None
         out.append(m)
-    return out, matched_j
+    return out
 
 
 def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: dict,
-                      j: dict | None = None, pid: str | None = None, lane_id: str | None = None) -> bool:
+                      j: dict | None = None) -> bool:
     """核对 worker duration 夹逼摘要（hist_n/hist_max）是否匹配当前任务真实执行物理机/GPU 型号（#980 P1）。"""
     if not (d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min")):
         return False
     if not cur_host or is_shared_host(cur_host):
         return False
     hh, hg = d.get("hist_host"), d.get("hist_gpu")
-    st, gs = _host_gpus_info(work, cur_host)
+    _, gs = _host_gpus_info(work, cur_host)
     mods = {g["name"] for g in gs}
     if hh:
         if hh != cur_host:
             return False
         if len(mods) > 1:
-            # 混型号主机走 hist_host 仅允许明确纯 CPU 任务 + 纯 CPU 历史，严禁跨卡型夹逼 GPU 任务
-            ms, mj = _job_gpu_models(cur_host, gs, j, pid, lane_id, work)
-            if ms or not d.get("hist_cpu"):
-                return False
-            gn = (mj or {}).get("gpu_n") if mj is not None else (j or {}).get("gpu_n")
-            if gn is None and mj is not None:
-                gn = mj.get("ngpu")
-            return gn == 0
+            # 混型号主机走 hist_host 仅允许原始 gpus 为空且显式占卡为 0 的纯 CPU 任务 + 纯 CPU 历史（与 worker 等价）
+            return bool(d.get("hist_cpu") and (j or {}).get("gpu_n") == 0 and not (j or {}).get("gpus"))
         return True
     if hg:
         if not gs:
@@ -3428,13 +3409,13 @@ def _dur_matches_host(d: dict, cur_host: str | None, lane_h: str | None, work: d
         if len(mods) == 1:
             return next(iter(mods)) == hg
         # 混型号主机（如 [H100, T4]）：须严格按 'i'/'uuid' 唯一确认所用卡全部等于 hist_gpu，否则禁止夹逼
-        ms, _ = _job_gpu_models(cur_host, gs, j, pid, lane_id, work)
+        ms = _job_gpu_models(gs, j)
         return bool(ms and all(m == hg for m in ms))
     return cur_host == lane_h and len(mods) <= 1
 
 
 def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float, str, float | None] | None,
-                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False, pid: str | None = None) -> tuple[float, str, float | None] | None:
+                         d: dict, work: dict, lane_id: str, where: str, t: float, fresh: bool, *, new_sample: bool = False, exec_host: str | None = None) -> tuple[float, str, float | None] | None:
     """对线性进度外推做历史耗时校验/夹逼，并登记偏斜诊断提醒与运行期线性外推跟踪（#980）。"""
     cls = base_name(j["id"])
     rows = work.get("prog_hist", {}).get(cls) or []
@@ -3442,7 +3423,7 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
     if fresh:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
     lane_h = (work.get("lane_host") or {}).get(lane_id)
-    cur_host = j.get("host") or (seg.get("host") if seg else None) or lane_h
+    cur_host = exec_host or j.get("host") or (seg.get("host") if seg else None) or lane_h
     if seg is not None and cur_host and not is_shared_host(cur_host) and not seg.get("host"):
         seg["host"] = cur_host
     if not est or not eta_by_progress(est[1]):
@@ -3462,7 +3443,7 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
             del pms[:-30]
             seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
-    if _dur_matches_host(d, cur_host, lane_h, work, j, pid, lane_id):
+    if _dur_matches_host(d, cur_host, lane_h, work, j):
         h_med = float(d["min"]) * 60.0
         h_max = float(d.get("hist_max") or d["min"]) * 60.0
         h_n = int(d["hist_n"])

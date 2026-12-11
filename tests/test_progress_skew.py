@@ -737,3 +737,73 @@ class ProgressSkewIntegrationTest(SmallTest):
         j_uni = {"project": "p1", "name": "hh_seed3", "t0": t0, "est_min": 50, "ngpu": 1, "gpus": ["²"]}
         self.assertAlmostEqual(w.run_end(j_gpu, t0 + 2400) - (t0 + 2400), 61 * 60, delta=5.0)
         self.assertFalse(w._gpu_ok(j_uni, d_gpu))
+
+    def test_sol_final4_p1_discover_lane_and_consumers_resolved_via_enrich(self):
+        cfg, out, now = self._cfg(), self.d / "out_disc_cons", time.time()
+        cfg["queues"] = [{"id": "q1", "name": "自动发现", "host": "h1", "type": "gpu_queue", "discover": True}]
+        done_jobs = ["disc_seed0", "disc_seed1", "disc_seed2"]
+        marks, log_tail = {}, []
+        def _disc_probe(jobs_list, m, cur, lt, d_map=None):
+            p = self._probe(now, jobs_list, m, cur, lt)
+            qraw = p["h1"][0]["queues"].pop("q1")
+            qraw["discovered"] = {"root": "/data/auto", "jobs": "jobs_auto.txt"}
+            if d_map:
+                qraw["worker"] = {"dur": d_map}
+            p["h1"][0]["queues"]["q1:auto"] = qraw
+            return p
+        for i, n in enumerate(done_jobs):
+            t0 = now - (len(done_jobs) - i + 1) * 5000
+            t1 = t0 + 80 * 60
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            C.build(cfg, _disc_probe(done_jobs, dict(marks), [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 90/182", "log_mtime": t1 - 60}], list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t1
+            log_tail.append(f"{self._ts_str(t1)} 完成 {n}")
+            C.build(cfg, _disc_probe(done_jobs, dict(marks), [], list(log_tail)), out, {"ok": True})
+        all_jobs, run_t0 = done_jobs + ["disc_seed3"], now - 60 * 60
+        log_tail.append(f"{self._ts_str(run_t0)} 开始 disc_seed3")
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        d_h100 = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        gs = {"ok": True, "hosts": [{"id": "h1", "status": {
+            "info": {"gpus": gpus_info},
+            "running": [
+                {"project": "p-skew", "name": "disc_seed3", "root": "/data/other", "queue": "jobs_other.txt", "t0": run_t0 + 10, "gpus": ["U1"]},
+                {"project": "p-skew", "name": "disc_seed3", "root": "/data/auto", "queue": "jobs_auto.txt", "t0": run_t0, "gpus": ["U0"]},
+            ],
+        }}]}
+        for dt, pr in ((30 * 60, "PROGRESS 45/182"), (0, "PROGRESS 90/182")):
+            p = _disc_probe(all_jobs, marks, [{"name": "disc_seed3", "t0": run_t0, "alive": True, "progress_line": pr, "log_mtime": now - dt}], log_tail, {"disc_seed3": d_h100})
+            snap = C.build(cfg, p, out, {"ok": True}, gs)
+        j3 = next(j for j in snap["jobs"] if j["id"] == "disc_seed3")
+        self.assertTrue(C.eta_by_progress(j3["eta_source"]))
+        self.assertNotIn("按历史校验", j3["eta_source"])
+        self.assertGreater(j3["remaining_min"], 55.0)
+        # consumers 命中真实执行主机 h2（h2 混型号且绑 T4 不被夹逼）
+        work = {"wst": {"h2": {"status": {"info": {"gpus": gpus_info}, "running": [
+            {"project": "p-skew", "name": "cons_seed3", "root": "/data/auto", "queue": "jobs_auto.txt", "t0": run_t0, "gpus": ["U0"]},
+        ]}}}, "lane_host": {"q1": "h1"}}
+        jc = {"id": "cons_seed3", "status": "running"}
+        eh = C._enrich_job_gpu(jc, 1, {"host": "h1", "root": "/data/auto", "jobs": "jobs_auto.txt"}, {"consumers": ["h2"]}, "p-skew", work)
+        self.assertEqual(eh, "h2")
+        self.assertEqual(jc["gpus"], [0])
+        self.assertFalse(C._dur_matches_host(d_h100, eh, "h1", work, jc))
+
+    def test_sol_final4_p1_strict_hist_cpu_and_p2_parity_and_long_digits(self):
+        legacy_hist = [{"project": "p1", "name": f"legc_seed{i}", "host": "h1", "gpu": None, "rc": "0",
+                        "min": 50.0, "est_min": 50, "t": 1000 + i, "conc": 1} for i in range(3)]
+        cpu_hist = [{**r, "ngpu": 0} for r in legacy_hist]
+        d_leg = W.duration(legacy_hist, {"name": "legc_seed3", "project": "p1", "est_min": 50, "ngpu": 0}, model=None, k=1, host="h1")
+        d_cpu = W.duration(cpu_hist, {"name": "legc_seed3", "project": "p1", "est_min": 50, "ngpu": 0}, model=None, k=1, host="h1")
+        self.assertEqual(d_leg.get("hist_host"), "h1")
+        self.assertNotIn("hist_cpu", d_leg)
+        self.assertTrue(d_cpu.get("hist_cpu"))
+        gpus_info = [{"i": 1, "name": "H100", "uuid": "U1"}, {"i": 0, "name": "T4", "uuid": "U0"}]
+        work = {"wst": {"h1": {"status": {"info": {"gpus": gpus_info}}}}}
+        w = W.Worker.__new__(W.Worker)
+        w.info = {"gpus": gpus_info}
+        d_gpu = {"same": True, "min": 50.0, "hist_n": 3, "hist_max": 52.0, "hist_gpu": "H100"}
+        j_bad_cpu = {"id": "x", "gpu_n": 0, "ngpu": 0, "gpus": ["²"]}
+        self.assertFalse(C._dur_matches_host(d_cpu, "h1", "h1", work, j_bad_cpu))
+        self.assertFalse(w._gpu_ok(j_bad_cpu, d_cpu))
+        j_long = {"id": "x", "gpus": ["9" * 5000]}
+        self.assertFalse(C._dur_matches_host(d_gpu, "h1", "h1", work, j_long))
+        self.assertFalse(w._gpu_ok(j_long, d_gpu))
