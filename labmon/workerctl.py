@@ -532,7 +532,7 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
             zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = (mode & 0xFFFF) << 16
-            zf.writestr(zi, data)
+            zf.writestr(zi, data, compresslevel=9)
 
         _add("__main__.py", _ZIPAPP_MAIN.encode("utf-8"), 0o755)
         for nm, data in entries:

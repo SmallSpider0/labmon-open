@@ -111,8 +111,9 @@ def _pure_blob() -> str:
 
 
 def _worker_zipapp_blob() -> str:
-    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739），压缩后 base64。"""
-    return base64.b64encode(zlib.compress(W.worker_zipapp_bytes(), 9)).decode("ascii")
+    """统一 worker/agent 轻量零依赖 zipapp（唯一实现 workerctl.worker_zipapp_bytes，#690 C4 / #739 / #968）；
+    zipapp 内部已显式启用 DEFLATE 9 压缩，直接 base64 传输，不再冗余二次 zlib.compress。"""
+    return base64.b64encode(W.worker_zipapp_bytes()).decode("ascii")
 
 
 def _print_tail(tail: str, log: str) -> None:
@@ -437,7 +438,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
             return 2
         if sub == "worker":
             clean_rest = _strip_secret_opts(rest, ("--agent-token", "--token"), parser=sub_parser)
-            zipapp_z = None if a.client else _worker_zipapp_blob()
+            zipapp_b64 = None if a.client else _worker_zipapp_blob()
             local_tok = None
             if not env.get("LABMON_AGENT_TOKEN") and not env.get("LABMON_TOKEN"):
                 local_tok = client.token()
@@ -458,7 +459,7 @@ def launch_cli(argv: List[str], *, runner: Optional[CR.Runner] = None, sleep: Sl
                 env=env,
                 log=a.log or "{}/{}-{}.log".format(LE.LAUNCH_DIR, ns.host_id, time.strftime("%Y%m%d-%H%M%S")),
                 zipapp_path=a.client or "{}/labmon_colab.pyz".format(LE.LAUNCH_DIR),
-                zipapp_z=zipapp_z,
+                zipapp_b64=zipapp_b64,
             )
         else:
             clean_rest = _strip_secret_opts(rest, ("--token",), parser=sub_parser)
