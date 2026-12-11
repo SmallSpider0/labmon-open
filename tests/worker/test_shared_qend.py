@@ -5,9 +5,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -254,14 +256,45 @@ class SharedQendE2ETest(LargeTest):
         write_atomic(Path(self.w.p.sched), json.dumps({"pool": "a100", "claim": [{"pool": "a100", "projects": None}]}))
 
     def tearDown(self):
+        for j in list(getattr(self.w, "running", {}).values()):
+            pid = j.get("pid")
+            if pid:
+                self._kill_and_reap(pid)
         self.tmp.cleanup()
         super().tearDown()
 
-    def _wait_gone(self, pid):
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
+    def _reap_until(self, pid, timeout):
+        waiter = threading.Event()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid != 0:
+                    return True
+            except ChildProcessError:
+                return True
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            waiter.wait(min(0.02, rem))
+
+    def _kill_and_reap(self, pid):
+        for sig, grace in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
+            try:
+                os.killpg(pid, sig)
+            except OSError:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+            if self._reap_until(pid, grace):
+                return
+
+    def _wait_gone(self, pid, timeout=10.0):
+        if self._reap_until(pid, timeout):
+            return
+        self._kill_and_reap(pid)
+        self.fail("任务进程 %d 在 %.1fs 内未退出，已终止并回收" % (pid, timeout))
 
     def _eval_gap_why(self, root_dir, queue_rel, qend_events, t_batch1_end, t_batch2_start):
         from labmon import collect as C
