@@ -254,7 +254,7 @@ def _check_parallel_health(
                     if (
                         sh.get("ok") is not True
                         or sh.get("timed_out") is not False
-                        or sh.get("cancelled") is True
+                        or sh.get("cancelled") is not False
                         or sh.get("returncode") != 0
                     ):
                         errors.append(

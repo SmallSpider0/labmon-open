@@ -347,6 +347,8 @@ class CiSummarySmallTest(SmallTest):
             ("missing_shards", {**good_large, "parallel": {**par, "shards": None}}, 1, "缺少有效的 parallel.shards"),
             ("dup_shard_idx", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "index": 0}]}}, 1, "重复片号"),
             ("cancelled_shard", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "cancelled": True}]}}, 1, "分片 #1 失败"),
+            ("cancelled_missing", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {k: v for k, v in par["shards"][1].items() if k != "cancelled"}]}}, 1, "分片 #1 失败"),
+            ("cancelled_bad_type", {**good_large, "parallel": {**par, "shards": [par["shards"][0], {**par["shards"][1], "cancelled": "false"}]}}, 1, "分片 #1 失败"),
             ("conservation_fail", {**good_large, "parallel": {**par, "conservation_ok": False}}, 1, "守恒校验未通过"),
             ("shard_error_list", {**good_large, "parallel": {**par, "shard_errors": ["漏跑 1 项"]}}, 1, "分片错误"),
             ("shard_timeout", {**good_large, "parallel": {**par, "shards_ok": 1, "shards": [par["shards"][0], {**par["shards"][1], "ok": False, "returncode": -9, "timed_out": True}]}}, 1, "分片 #1 失败"),

@@ -78,30 +78,32 @@ class ParallelPartitionSmallTest(SmallTest):
             ),
             runner._make_shard_result(
                 1, ["m.B.test_1", "m.B.test_2"], returncode=0,
-                report={"ok": True, "matched_ids": ["m.B.test_1", "m.B.test_2"], "missing_ids": [], "tests": [{"id": "setUpClass (m.B)"}]},
+                report={"ok": True, "matched_ids": ["m.B.test_1", "m.B.test_2"], "missing_ids": [], "tests": [{"id": "setUpClass (m.B)", "status": "skipped"}]},
             ),
         ]
         ok, errs = runner.verify_shard_conservation(expected, cls_map, {}, shards)
         self.assertTrue(ok, f"类级 setUpClass 跳过应通过守恒校验：{errs}")
 
     def test_verify_conservation_rejects_extra_cross_shard_and_fake_fixtures(self) -> None:
-        expected = ["m.A.test_1", "m.B.test_2"]
-        cls_map = {"m.A": ["m.A.test_1"], "m.B": ["m.B.test_2"]}
+        expected = ["m.A.test_1", "m.B.test_1", "m.B.test_2"]
+        cls_map = {"m.A": ["m.A.test_1"], "m.B": ["m.B.test_1", "m.B.test_2"]}
         s0 = runner._make_shard_result(
             0, ["m.A.test_1"], returncode=0,
-            report={"ok": True, "matched_ids": ["m.A.test_1"], "missing_ids": [], "tests": [{"id": "m.A.test_1"}]},
+            report={"ok": True, "matched_ids": ["m.A.test_1"], "missing_ids": [], "tests": [{"id": "m.A.test_1", "status": "passed"}]},
         )
         cases = [
-            ("unknown_extra", [{"id": "m.B.test_2"}, {"id": "m.Ghost.test_x"}], "未预期或越界"),
-            ("cross_shard_exec", [{"id": "m.A.test_1"}, {"id": "m.B.test_2"}], "未预期或越界"),
-            ("fake_nonfixture", [{"id": "nonfixture (m.B)"}], "未预期或越界"),
-            ("teardown_cannot_cover", [{"id": "tearDownClass (m.B)"}], "漏跑"),
+            ("unknown_extra", [{"id": "m.B.test_1", "status": "passed"}, {"id": "m.B.test_2", "status": "passed"}, {"id": "m.Ghost.test_x", "status": "passed"}], "未预期或越界"),
+            ("cross_shard_exec", [{"id": "m.A.test_1", "status": "passed"}, {"id": "m.B.test_1", "status": "passed"}, {"id": "m.B.test_2", "status": "passed"}], "未预期或越界"),
+            ("fake_nonfixture", [{"id": "nonfixture (m.B)", "status": "skipped"}], "未预期或越界"),
+            ("teardown_cannot_cover", [{"id": "tearDownClass (m.B)", "status": "error"}], "漏跑"),
+            ("setup_passed_rejected", [{"id": "setUpClass (m.B)", "status": "passed"}], "未预期或越界"),
+            ("setup_overlap_direct", [{"id": "m.B.test_1", "status": "passed"}, {"id": "setUpClass (m.B)", "status": "error"}], "未预期或越界"),
         ]
         for label, s1_tests, needle in cases:
             with self.subTest(case=label):
                 s1 = runner._make_shard_result(
-                    1, ["m.B.test_2"], returncode=0,
-                    report={"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": s1_tests},
+                    1, ["m.B.test_1", "m.B.test_2"], returncode=0,
+                    report={"ok": True, "matched_ids": ["m.B.test_1", "m.B.test_2"], "missing_ids": [], "tests": s1_tests},
                 )
                 ok, errs = runner.verify_shard_conservation(expected, cls_map, {}, [s0, s1])
                 self.assertFalse(ok)
@@ -120,6 +122,7 @@ class ParallelPartitionSmallTest(SmallTest):
             ("rc_ok_mismatch", runner._make_shard_result(1, ["m.B.test_2"], returncode=2, report={"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": [{"id": "m.B.test_2"}]}), "退出码非零"),
             ("cleanup_error", runner._make_shard_result(1, ["m.B.test_2"], returncode=0, cleanup_error="state=unknown", report={"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": [{"id": "m.B.test_2"}]}), "进程清理失败"),
             ("spawn_error", runner._make_shard_result(1, ["m.B.test_2"], spawn_error="EACCES"), "启动或执行异常"),
+            ("io_error", runner._make_shard_result(1, ["m.B.test_2"], returncode=0, io_error="log read failed", report={"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": [{"id": "m.B.test_2"}]}), "产物读取失败"),
             ("uncovered", runner._make_shard_result(1, ["m.B.test_2"], returncode=0, report={"ok": True, "matched_ids": ["m.B.test_2"], "missing_ids": [], "tests": []}), "漏跑"),
         ]
         for label, s1, needle in cases:
@@ -173,6 +176,36 @@ class ParallelPartitionSmallTest(SmallTest):
                     self.assertNotEqual(nested_state, shard_state)
                     self.assertTrue(nested_state.is_dir())
             self.assertTrue(shard_state.is_dir())
+
+    def test_winjob_spawn_cleanup_guards_and_exited_shard_not_cancelled(self) -> None:
+        import threading
+
+        # 1. Windows WinJob 创建失败或 assign 返回 False 必须终止子进程并抛 OSError
+        fake_proc = mock.Mock(pid=1234, _handle=99)
+        bad_job = mock.Mock(assign=mock.Mock(return_value=False))
+        with mock.patch.object(runner._osutil, "is_windows", return_value=True), \
+             mock.patch.object(runner._osutil, "WinJob", return_value=bad_job), \
+             mock.patch.object(runner.subprocess, "Popen", return_value=fake_proc):
+            with self.assertRaisesRegex(OSError, "WinJob.assign"):
+                runner._spawn_shard_process(["py"], io.BytesIO(), {})
+        fake_proc.kill.assert_called_once()
+        bad_job.close.assert_called_once()
+
+        # 2. WinJob.terminate 返回 False 时即使主进程已退出也返回 cleanup_error；二次调用由守卫去重
+        fail_job = mock.Mock(terminate=mock.Mock(return_value=False))
+        guard = runner._WinJobGuard(fail_job)
+        done_proc = mock.Mock(pid=55, poll=mock.Mock(return_value=0))
+        with mock.patch.object(runner.os, "name", "nt"):
+            err1 = runner._terminate_process_group(done_proc, win_job=guard)
+            err2 = runner._terminate_process_group(done_proc, win_job=guard)
+        self.assertIsNotNone(err1)
+        self.assertIsNone(err2)
+
+        # 3. 已以非零码 42 退出的分片绝不被 _cancel_active_shards 记入 cancelled_shards
+        ev, lock, cancelled = threading.Event(), threading.Lock(), set()
+        exited_proc = mock.Mock(pid=777, poll=mock.Mock(return_value=42))
+        runner._cancel_active_shards(ev, lock, {1: (exited_proc, None)}, cancelled)
+        self.assertNotIn(1, cancelled)
 
 
 class ParallelRunnerLargeTest(LargeTest):
