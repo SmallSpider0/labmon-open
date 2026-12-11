@@ -687,22 +687,32 @@ def gp_label(g):
                         "PID %d（%s）" % (g["hpid"], g["comm"] or "labmon 之外"))
 
 
-def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None):
+def intruders(scope, cards, jobs, gp, cpu, me=None, unacct=None, ext_busy=None):
     """独占任务会被谁打扰（scope 为 gpu 看 cards 这几张卡，host 看整台主机），分两类返回：
     labmon 的（别的任务、GPU 保活：会跑完或由 worker 停下，等腾空时值得留卡）与 labmon 之外的（借来的主机上多半是对方，留卡也不会走）。
     放行前（等腾空）与运行中（作废）共用：同卡（整机：同机）别的任务与 GPU 进程，未归因外部活跃占卡（unacct，#114），
-    整机另算 labmon 之外的进程占 VOID_CPU 核以上（cpu）。
+    推演快照保留的外部占卡集合（ext_busy，#922），整机另算 labmon 之外的进程占 VOID_CPU 核以上（cpu）。
     gp 是 sample 认过归属的 GPU 进程，me 是这个任务自己。"""
     on = set(cards)
     ours = {o["name"] for o in jobs if o is not me and not is_hold(o["name"]) and not idle_job(o)
             and (scope == "host" or on & set(o["gpus"]))}
     theirs = set()
+    seen_theirs = set()
     for g in gp:
         if (me is None or g["_j"] is not me) and (scope == "host" or g["uuid"] in on):
-            (theirs if g["owner"] == "other" else ours).add(gp_label(g))
+            if g["owner"] == "other":
+                theirs.add(gp_label(g))
+                if g.get("uuid"):
+                    seen_theirs.add(g["uuid"])
+            else:
+                ours.add(gp_label(g))
     for uu, u in (unacct or {}).items():
         if u and u.get("busy") and (scope == "host" or uu in on):
             theirs.add(u.get("why") or "外部（如宿主机）占卡")
+            seen_theirs.add(uu)
+    for uu in ext_busy or ():
+        if uu and uu not in seen_theirs and (scope == "host" or uu in on):
+            theirs.add("外部进程占卡")
     if scope == "host" and cpu is not None and cpu > VOID_CPU:
         theirs.add("labmon 之外的进程占 %.1f 核" % cpu)
     return sorted(ours), sorted(theirs)

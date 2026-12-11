@@ -2164,20 +2164,15 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         被选主机中途掉线、满盘（disk_gate）、开内存闸门、drain/pause 或遇外部进程时自动切到次快主机。"""
         cands_reqs = [r for r in admit_reqs
                       if r.get("kind") == "queue" and (r.get("q") or {}).get("shared") and not r.get("stall")
-                      and (r.get("excl") in ("gpu", "host") or now - r["since"] >= pol["cap"] or r["key"] in self.excl_hold)]
+                      and (_P.effective_excl(r.get("ngpu"), r.get("excl"), r.get("share_gpu")) in ("gpu", "host")
+                           or now - r["since"] >= pol["cap"] or r["key"] in self.excl_hold)]
         if not cands_reqs:
             return
         me_ok = not (self.disk_gate or {}).get("on") and not self.gate
         S_me = None
         if me_ok:
-            base = self.snapshot(limits)
-            S_me = _FC.sim_snapshot(base, self.cutoff())
-            ks = self.ka_stuck()
-            u2i_me = self._ka_uuid_map()
-            S_me["ext"] = list(self.ext.values())
-            S_me["gp"] = [g for g in self.gp if g.get("owner") == "other"
-                          or (g.get("owner") == "keepalive" and _K.ka_card_stuck(ks, u2i_me.get(g.get("uuid"))))]
-            S_me["cpu"] = self.other["cpu"] if self.cpu_n >= 2 else None
+            base = self.snapshot(limits, gp=self.gp, reclaim_ka=True)
+            S_me = _FC.sim_snapshot(base, self.cutoff(), keep_owner=True)
         peer_snaps = {}
         peer_holds_map = {}
         wait_cache = {}
@@ -2289,7 +2284,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self._tick_ka_buf = (gpus, apps)
         try:
             admit_out = _S.admit(admit_reqs, focus, pol, use, now,
-                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits, gpus=gpus),
+                                 place_tick, lambda r: self.shadow(r, now, pol, focus, limits, gpus=gpus, gp=apps),
                                  before=lambda r, rest: rest_box.__setitem__(0, rest),
                                  cuse=cuse, contended=contended,
                                  active_runs=self.active_gpu_runs(now, pol),
