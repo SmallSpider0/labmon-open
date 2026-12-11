@@ -601,10 +601,14 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             raise EphemeralError(400, f"任务 {jid} 的 {e.msg}") from e
         last_line = _clean_text(j.get("last_line"), "last_line", LAST_LINE_MAX, truncate=True)
         log_mtime = _cal_ts(j.get("log_mtime"), offset, t)
+        prog_backfilled = False
         if same_run and st in ("done", "failed"):
             # 只给终态归档回填末行与进度；运行中缺省按客户端本轮为准（切回 running 时客户端会显式清掉准备期进度，#576/#578 审查）
             if progress is None and prev.get("progress") is not None:
                 progress = list(prev["progress"])
+                prog_backfilled = True
+            elif progress is not None and prev.get("progress_backfilled") and progress == prev.get("progress"):
+                prog_backfilled = True
             if last_line is None and prev.get("last_line") is not None:
                 last_line = prev["last_line"]
                 if log_mtime is None and prev.get("log_mtime") is not None:
@@ -645,6 +649,8 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
             row["with_host"] = True
         if same_run and prev.get("with_gpu"):
             row["with_gpu"] = True
+        if prog_backfilled:
+            row["progress_backfilled"] = True
         out.append(row)
     return out
 

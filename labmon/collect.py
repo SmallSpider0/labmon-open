@@ -344,6 +344,8 @@ def parse_ephemeral_queue(raw: dict, t: float, *, tz_offset: int | float | None 
             row["phase"] = EP.job_phase(j, phase)
         if j.get("progress"):
             row["progress"] = j["progress"]
+            if j.get("progress_backfilled"):
+                row["progress_backfilled"] = True
         if j.get("artifact_dir"):
             row["artifact_dir"] = j["artifact_dir"]
         if j.get("fail_reason"):
@@ -1949,7 +1951,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             work["prog"].pop(pkey, None)
             pseg = work["segs"].get(pkey)
             if pseg and pseg.get("run") == j.get("start_ts"):
-                pseg["t0"], pseg["i0"] = t, int((pseg.get("last") or [0, 0])[0])
+                pseg["t0"], pseg["i0"], pseg["s0"] = t, int((pseg.get("last") or [0, 0])[0]), round(float(sr["s"]), 1)
             j["eta_source"] = f"阶段：{EP.phase_label(j['phase'])}（暂不推演 ETA）"
             j["remaining_min"] = None
             j["eta_ts"] = None
@@ -1961,7 +1963,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
                 prev = samples[-1][1:3] if samples else seg.get("last")
                 if prev:
                     pr = j["progress"] = [int(prev[0]), int(prev[1])]
-            j["speed"] = _speeds(samples)
+            j["speed"] = _speeds(samples, seg)
             if seg and seg["k"] > 1:
                 work["multi"] |= {j["id"]} | ({j["group"]} if j["group"] else set())
             is_multi = j["id"] in work["multi"] or (j["group"] in work["multi"] if j["group"] else False) or bool(pr and pr[0] >= pr[1])
@@ -3275,15 +3277,16 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
     rows = work.setdefault("prog_hist", {}).setdefault(cls, [])
     run = int(start_ts)
     end_t = int(j.get("end_ts") or t)
-    cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
-    host_val = cur_host if (cur_host and not is_shared_host(cur_host)) else None
-    rec_id = f"{lane_id}/{j['id']}@{run}"
     seg = work["segs"].get(key)
-    same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 60.0)
+    same_run = bool(seg and seg.get("run") is not None and abs(float(seg["run"]) - float(start_ts)) <= 2.0)
+    # 归档执行主机只认任务实跑物理机或同次运行 seg["host"]，绝不用搬迁后车道当前登记主机（#980 P1-1）
+    raw_host = j.get("host") or (seg.get("host") if same_run else None)
+    host_val = raw_host if (raw_host and not is_shared_host(raw_host)) else None
+    rec_id = f"{lane_id}/{j['id']}@{run}"
     end_frac, proj_r = None, None
     if not same_run or seg.get("k", 1) <= 1:
-        # 仅消费已完成任务自身上报的真实终态进度；绝不把运行中快照 seg["last"] 冒充为退出终态（#980 复审）
-        pr = j.get("progress")
+        # 仅消费非回填的真实终态进度；绝不把运行中快照 seg["last"] 或 _norm_jobs 回填进度冒充终态（#980 P1-2）
+        pr = None if j.get("progress_backfilled") else j.get("progress")
         if pr and len(pr) >= 2 and pr[1] > 0 and 0 < pr[0] <= pr[1]:
             end_frac = round(float(pr[0]) / float(pr[1]), 4)
         pms = seg.get("proj_mins") if same_run else None
@@ -3307,6 +3310,8 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         None,
     )
     if existing is not None:
+        if not existing.get("id"):
+            existing["id"] = rec_id
         if end_frac is not None and existing.get("end") is None:
             existing["end"] = end_frac
         if proj_r is not None and existing.get("proj_r") is None:
@@ -3335,16 +3340,26 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
     sk = analyze_progress_skew(rows)
     if fresh:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
+    cur_host = j.get("host") or (work.get("lane_host") or {}).get(lane_id)
+    if seg is not None and cur_host and not is_shared_host(cur_host) and not seg.get("host"):
+        seg["host"] = cur_host
+    new_sample = bool(seg.pop("_new_sample", False)) if seg is not None else False
     if not est or not eta_by_progress(est[1]):
         return est
     pr = j.get("progress")
     last_ts = seg.get("last_ts") if seg is not None else None
-    if (seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and pr[0] / pr[1] <= 0.85
-            and el >= 60.0 and last_ts is not None and seg.get("proj_ts") != last_ts):
-        pms = seg.setdefault("proj_mins", [])
-        pms.append(round((el + est[0]) / 60.0, 2))
-        del pms[:-30]
-        seg["proj_ts"] = last_ts
+    if (new_sample and seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0
+            and pr[0] / pr[1] <= 0.85 and last_ts is not None and est[2] and est[2] > 0
+            and seg.get("proj_ts") != last_ts):
+        # 历史投影严格锚定新采样时刻的有效已用时长与速度，不受下轮重采或 left(r) 防归零重锚定污染（#980 P1-4）
+        run_t0 = float(seg["run"]) if seg.get("run") is not None else float(j.get("start_ts") or last_ts)
+        sample_el = float(last_ts) - run_t0 - float(seg.get("sus0") or 0.0)
+        if sample_el >= 60.0:
+            rem_at_sample = (float(pr[1]) - float(pr[0])) / (float(est[2]) / 60.0)
+            pms = seg.setdefault("proj_mins", [])
+            pms.append(round((sample_el + rem_at_sample) / 60.0, 2))
+            del pms[:-30]
+            seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
     if d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
         h_med = float(d["min"]) * 60.0
@@ -3414,9 +3429,15 @@ def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | 
     first = not seg or (seg["k"] == 1 and seg["i0"] == 0)
     gap = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
     stale = (len(samples) >= 2 or not first) and bool(samples) and t - samples[-1][0] > max(600, 3 * (statistics.median(gap) if gap else 0))
-    recent = None if stale else _recent_rate(samples, t)
+    recent = None if stale else _recent_rate(samples, t, seg)
     a = next((x for x in samples if x[1] > 0), None) if first else [seg["t0"], seg["i0"]]   # 平均速度的起点
-    d = samples[-1][0] - a[0] if pr and a and samples and pr[0] > a[1] and samples[-1][0] > a[0] else None   # 平均速度的跨度（秒）
+    d = None
+    if pr and a and samples and pr[0] > a[1] and samples[-1][0] > a[0]:
+        raw_d = samples[-1][0] - a[0]
+        a_sus = _samp_sus(seg, a[0]) if first else float((seg or {}).get("s0") or 0.0)
+        sus_d = max(0.0, _samp_sus(seg, samples[-1][0]) - a_sus)
+        eff_d = raw_d - sus_d
+        d = eff_d if eff_d > 0 else None   # 平均速度的有效运行跨度（秒，扣除采样间挂起，#980 P1-3）
     # 第一段只有一个步数 > 0 的采样。采样修剪空了（日志 PROG_KEEP 以上没更新、进度还在）不算：那不是进度刚开始，交给估时等后备
     single = first and bool(pr) and pr[0] > 0 and d is None and bool(samples)
     over = (overrun_left(el), f"剩余按已用的 {OVER_FRAC:.0%}（进度刚开始）", None)   # 它又没有估时或已超估时
@@ -3477,23 +3498,33 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     if pr:
         pr_pair = [int(pr[0]), int(pr[1])]
         ts = j.get("log_mtime") or t
+        sus_r = round(float(sus), 1)
         prev = ss[-1][1:3] if ss else seg.get("last")
         if prev and (prev[1] != pr_pair[1] or pr_pair[0] < prev[0]):  # 总步数变了或进度回退：换了一段，重新采
             ss.clear()
-            seg.update(t0=ts, i0=pr_pair[0], k=seg["k"] + 1)
-            for dk in ("last", "last_ts", "proj_mins", "proj_ts"):
+            seg.update(t0=ts, i0=pr_pair[0], s0=sus_r, k=seg["k"] + 1)
+            for dk in ("last", "last_ts", "proj_mins", "proj_ts", "sus_by_t"):
                 seg.pop(dk, None)
         if ss:
             if ss[-1][1] != pr_pair[0] and ts > ss[-1][0]:
                 ss.append([ts, pr_pair[0], pr_pair[1]])
                 seg["sus0"] = sus
                 seg["last_ts"] = ts
+                seg["_new_sample"] = True
+                if sus_r > 0:
+                    seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         elif seg.get("last") != pr_pair:                          # 采样修剪空后若仍是同一旧进度（如仅 \r 刷新 mtime），不伪造新采样
             ss.append([ts, pr_pair[0], pr_pair[1]])
             seg["sus0"] = sus
             seg["last_ts"] = ts
+            seg["_new_sample"] = True
+            if sus_r > 0:
+                seg.setdefault("sus_by_t", {})[str(round(ts, 3))] = sus_r
         seg["last"] = pr_pair
     ss[:] = [x for x in ss if t - x[0] <= PROG_KEEP][-300:]
+    if seg.get("sus_by_t"):
+        keep_ts = {str(round(x[0], 3)) for x in ss}
+        seg["sus_by_t"] = {k: v for k, v in seg["sus_by_t"].items() if k in keep_ts}
     return ss, seg
 
 
@@ -3537,16 +3568,28 @@ def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | No
     return sr
 
 
-def _speeds(ss: list) -> list:
-    """相邻两次采样之间的速度（步 / 分钟），供页面画速度曲线。"""
-    return [[b[0], round((b[1] - a[1]) / (b[0] - a[0]) * 60, 3)] for a, b in zip(ss, ss[1:]) if b[0] - a[0] > 20]
+def _samp_sus(seg: dict | None, ts: float) -> float:
+    """采样时刻 ts 对应的累计挂起秒数（存于 seg['sus_by_t']，不改变 work['prog'] 3 元组契约，#980 P1-3）。"""
+    return float(((seg or {}).get("sus_by_t") or {}).get(str(round(ts, 3)), 0.0))
 
 
-def _recent_rate(ss: list, t: float) -> float | None:
-    """最近 RECENT 秒内的平均速度（步 / 秒）；跨度不足 5 分钟或没有前进时返回 None。"""
+def _speeds(ss: list, seg: dict | None = None) -> list:
+    """相邻两次采样之间的速度（步 / 分钟，扣除区间挂起），供页面画速度曲线。"""
+    out = []
+    for a, b in zip(ss, ss[1:]):
+        dt = (b[0] - a[0]) - max(0.0, _samp_sus(seg, b[0]) - _samp_sus(seg, a[0]))
+        if dt > 20:
+            out.append([b[0], round((b[1] - a[1]) / dt * 60, 3)])
+    return out
+
+
+def _recent_rate(ss: list, t: float, seg: dict | None = None) -> float | None:
+    """最近 RECENT 秒内的平均速度（步 / 秒，扣除区间挂起）；有效跨度不足 5 分钟或没有前进时返回 None。"""
     rs = [x for x in ss if t - x[0] <= RECENT]
-    if len(rs) >= 2 and rs[-1][0] - rs[0][0] >= 300 and rs[-1][1] > rs[0][1]:
-        return (rs[-1][1] - rs[0][1]) / (rs[-1][0] - rs[0][0])
+    if len(rs) >= 2 and rs[-1][1] > rs[0][1]:
+        dt = (rs[-1][0] - rs[0][0]) - max(0.0, _samp_sus(seg, rs[-1][0]) - _samp_sus(seg, rs[0][0]))
+        if dt >= 300:
+            return (rs[-1][1] - rs[0][1]) / dt
     return None
 
 
