@@ -3290,13 +3290,16 @@ def _record_prog_hist(j: dict, key: str, lane_id: str, where: str, work: dict, t
         if pms:
             proj_r = round(float(statistics.median(pms)) / float(actual_min), 3)
         elif same_run:
-            last, last_el = seg.get("last"), seg.get("last_el")
+            last, last_ts = seg.get("last"), seg.get("last_ts")
+            run_t0 = float(seg["run"]) if seg.get("run") is not None else float(start_ts)
+            sus0 = float(seg.get("sus0") or 0.0)
+            last_el = (float(last_ts) - run_t0 - sus0) if isinstance(last_ts, (int, float)) else None
             if (last and len(last) >= 2 and last[1] > 0 and 0 < last[0] <= last[1]
-                    and isinstance(last_el, (int, float)) and last_el >= 30.0
+                    and last_el is not None and last_el >= 30.0
                     and last_el <= float(actual_min) * 60.0 * 1.05):
                 frac = float(last[0]) / float(last[1])
                 if frac >= 0.20:
-                    proj_r = round((float(last_el) / frac / 60.0) / float(actual_min), 3)
+                    proj_r = round((last_el / frac / 60.0) / float(actual_min), 3)
     existing = next(
         (r for r in rows if isinstance(r, dict) and (
             r.get("id") == rec_id or (not r.get("id") and r.get("run") == run)
@@ -3332,20 +3335,16 @@ def _apply_progress_skew(j: dict, seg: dict | None, el: float, est: tuple[float,
     sk = analyze_progress_skew(rows)
     if fresh:
         work.setdefault("skew_alerts", {}).setdefault((lane_id, cls), where)
-    pr = j.get("progress")
-    if seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and 0 < pr[0] <= pr[1]:
-        # 记录最新有效进度点对应的已用秒数（扣挂起），供仅采到单点即完成的任务计算采集间隔无关的 proj_r
-        mt = j.get("log_mtime")
-        sr = work.get("susp", {}).get(f"{lane_id}/{j['id']}") or {}
-        sus_at = float(sr.get("log_s", sr.get("s", 0.0))) if mt else float(sr.get("s", 0.0))
-        el_at = max(0.0, float(mt) - float(j["start_ts"]) - sus_at) if (mt and j.get("start_ts") and float(mt) >= float(j["start_ts"])) else el
-        seg["last_el"] = round(min(el, el_at) if el_at > 0 else el, 1)
     if not est or not eta_by_progress(est[1]):
         return est
-    if seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and pr[0] / pr[1] <= 0.85 and el >= 60.0:
+    pr = j.get("progress")
+    last_ts = seg.get("last_ts") if seg is not None else None
+    if (seg is not None and seg.get("k", 1) <= 1 and pr and pr[1] > 0 and pr[0] / pr[1] <= 0.85
+            and el >= 60.0 and last_ts is not None and seg.get("proj_ts") != last_ts):
         pms = seg.setdefault("proj_mins", [])
         pms.append(round((el + est[0]) / 60.0, 2))
         del pms[:-30]
+        seg["proj_ts"] = last_ts
     skew_c, clean_h = sk["skew_confirmed"], sk["clean"]
     if d.get("same") and (d.get("hist_n") or 0) >= SKEW_MIN_SAMPLES and d.get("min"):
         h_med = float(d["min"]) * 60.0
@@ -3482,14 +3481,17 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
         if prev and (prev[1] != pr_pair[1] or pr_pair[0] < prev[0]):  # 总步数变了或进度回退：换了一段，重新采
             ss.clear()
             seg.update(t0=ts, i0=pr_pair[0], k=seg["k"] + 1)
-            seg.pop("last", None)
+            for dk in ("last", "last_ts", "proj_mins", "proj_ts"):
+                seg.pop(dk, None)
         if ss:
             if ss[-1][1] != pr_pair[0] and ts > ss[-1][0]:
                 ss.append([ts, pr_pair[0], pr_pair[1]])
                 seg["sus0"] = sus
+                seg["last_ts"] = ts
         elif seg.get("last") != pr_pair:                          # 采样修剪空后若仍是同一旧进度（如仅 \r 刷新 mtime），不伪造新采样
             ss.append([ts, pr_pair[0], pr_pair[1]])
             seg["sus0"] = sus
+            seg["last_ts"] = ts
         seg["last"] = pr_pair
     ss[:] = [x for x in ss if t - x[0] <= PROG_KEEP][-300:]
     return ss, seg

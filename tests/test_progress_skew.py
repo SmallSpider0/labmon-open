@@ -347,3 +347,22 @@ class ProgressSkewIntegrationTest(SmallTest):
         j3 = next(j for j in snap["jobs"] if j["id"] == "jump_seed3")
         self.assertEqual(j3["eta_source"], "进度（按历史校验）")
         self.assertLessEqual(j3["remaining_min"], 18.0)
+
+    def test_ordinary_log_output_without_progress_change_never_inflates_proj_r(self):
+        cfg, out, now = self._cfg(), self.d / "out_log_only", time.time()
+        names = ["logonly_seed0", "logonly_seed1", "logonly_seed2"]
+        marks, log_tail = {}, []
+        for i, n in enumerate(names):
+            t0 = now - 3000 + i * 300
+            log_tail.append(f"{self._ts_str(t0)} 开始 {n}")
+            c1 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 60}]
+            c2 = [{"name": n, "t0": t0, "alive": True, "progress_line": "PROGRESS 50/100", "log_mtime": t0 + 110}]
+            C.build(cfg, self._probe(now, names, dict(marks), c1, list(log_tail)), out, {"ok": True})
+            C.build(cfg, self._probe(now, names, dict(marks), c2, list(log_tail)), out, {"ok": True})
+            marks[f"{n}.done"] = t0 + 120
+            log_tail.append(f"{self._ts_str(t0 + 120)} 完成 {n}")
+            snap = C.build(cfg, self._probe(now, names, dict(marks), [], list(log_tail)), out, {"ok": True})
+        rows = C.load_json(out / ".labmon" / "state.json", {})["prog_hist"]["logonly"]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["end"] is None and 0.95 <= r["proj_r"] <= 1.05 for r in rows))
+        self.assertFalse(any(a["key"].startswith("progress_skew:") for a in snap["alerts"]))
