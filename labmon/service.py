@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Mapping, NotRequired, Protocol, TypedDict, cast
 
 from . import push as P
 from .config import PORT, ConfigError, fmt_time, server
@@ -47,6 +48,26 @@ LOG_MAX = 1 << 20
 DEFAULT_MALLOC_ARENA_MAX = 2    # Linux systemd 默认限制 glibc ptmalloc2 arena 数量，防长跑多线程碎片膨胀（#884）
 _ARENA_ENV_RE = re.compile(r'(?:^|[\s"\'])MALLOC_ARENA_MAX=[^\s"\']+')
 _ROT = [0.0]
+
+
+if TYPE_CHECKING:
+    class _Sender(Protocol):
+        @property
+        def name(self) -> str: ...
+
+    class _SessionPush(TypedDict):
+        rc: Literal[0, 1]
+        sent: bool
+        suppressed: bool
+        code: str
+        to: str
+        project: str
+        reason: NotRequired[str]
+        next_window: NotRequired[float | None]
+        next_window_text: NotRequired[str | None]
+        out: NotRequired[str]
+        error: NotRequired[str]
+        err: NotRequired[str]
 
 
 def log(msg: str) -> None:
@@ -105,7 +126,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
         names = users.admins()
     else:
         names = list(to)
-    confs = []
+    confs: list[tuple[str, P.PushConfig | None]] = []
     seen_names: set[str] = set()
     for raw_n in names:
         if not isinstance(raw_n, str) or not raw_n.strip():
@@ -123,7 +144,7 @@ def notify(msgs: list[str], force: bool = False, to: list[str] | None = None, *,
             for m in msgs:
                 title, content = P.split_notice(m)
                 _audit_notify(canon, cat, result="failed", code="bad_config", reason=str(e), title=title, text=content)
-    by_key: dict[tuple, tuple[list[str], dict]] = {}
+    by_key: dict[tuple[str, str, str], tuple[list[str], P.PushConfig]] = {}
     for n, c in confs:
         if not c:
             if to is not None:
@@ -192,7 +213,7 @@ def _audit_notify(to_user: str, category: str, *, result: str, channel: str | No
         log(f"推送审计入库失败（{category}，{to_user}）：{e}")
 
 
-def _push_all(targets: list[tuple[str | tuple[str, ...], dict]], msgs: list[str], cat: str) -> None:
+def _push_all(targets: list[tuple[str | tuple[str, ...], P.PushConfig]], msgs: list[str], cat: str) -> None:
     """推送线程：逐个唯一端点（单账号或共用端点的账号元组, 配置）逐条推，不重试；
     同一端点只发一次网络请求，但为该端点对应的每个接收账号分别写入轻量推送审计（成功、静音跳过与失败均留痕，不带密钥，#702/#812）。"""
     cat = P.require_cat(cat)
@@ -243,7 +264,7 @@ def _trusted_servers(kind: str) -> set[str]:
     return out
 
 
-def user_push(name: str) -> dict | None:
+def user_push(name: str) -> P.PushConfig | None:
     """这人填的推送（push.load）：没填返回 None；写坏了抛 ConfigError。"""
     try:
         c = P.load(user_push_file(name))
@@ -252,7 +273,7 @@ def user_push(name: str) -> dict | None:
         raise ConfigError(str(e)) from None
 
 
-def _personal_push(conf: dict) -> dict:
+def _personal_push(conf: P.PushConfig) -> P.PushConfig:
     return P.personal(conf, _trusted_servers(conf["push"]))
 
 
@@ -307,7 +328,7 @@ def set_user_push(name: str, form: dict | None) -> str:
         except P.ConfError as e:
             raise ConfigError(str(e)) from None
         f.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(f, P.dump(c), mode=0o600)
+        write_atomic(f, P.dump(cast(P.PushConfig, c)), mode=0o600)
         if "session" in form and "mute" not in form:
             return "已保存实验会话主动推送规则"
         return "已更新推送类别偏好；点「测试推送」看手机收不收得到"
@@ -323,20 +344,21 @@ def set_user_push(name: str, form: dict | None) -> str:
             need = "key" if kind == "bark" else "topic"
             opt = "encrypt_key" if kind == "bark" else "token"
             if not (isinstance(sec.get(need), str) and sec[need].strip()):
-                sec[need] = prev_cur[need]
+                sec[need] = cast(Mapping[str, object], prev_cur)[need]
             if not sec.get("server") and prev_cur.get("server"):
                 sec["server"] = prev_cur["server"]
             if form.get("clear_secret"):
                 sec.pop(opt, None)
             elif not sec.get(opt) and prev_cur.get(opt):
-                sec[opt] = prev_cur[opt]
+                sec[opt] = cast(Mapping[str, object], prev_cur)[opt]
             merged[kind] = sec
     if "mute" not in form and prev_cur and prev_cur.get("mute"):
         merged["mute"] = list(prev_cur["mute"])
     if "session" not in form and prev_cur and prev_cur.get("session") is not None:
-        merged["session"] = prev_cur["session"]
+        merged["session"] = cast(Mapping[str, object], prev_cur)["session"]
     try:
-        c = _personal_push(P.parse(merged, "推送"))
+        # 存量调用未处理缺少 push 的非常规表单，parse 此时可返回 None。
+        c = _personal_push(P.parse(merged, "推送"))  # pyright: ignore[reportGeneralTypeIssues]
     except P.ConfError as e:
         raise ConfigError(str(e)) from None
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -344,7 +366,7 @@ def set_user_push(name: str, form: dict | None) -> str:
     return f"存好了：推到 {P.target(c)}；点「测试推送」看手机收不收得到"
 
 
-def send_session_push(who, project: str, message: str, *, title: str | None = None, now: float | None = None) -> dict:
+def send_session_push(who: _Sender, project: str, message: str, *, title: str | None = None, now: float | None = None) -> _SessionPush:
     """POST /api/notify/send（#370）：实验会话主动推送唯一入口。
     仅主节点发送（lease.need）；普通用户项目推给项目主人，管理员项目推给触发者本人（不群发全体管理员）；
     经 push.allow_session 判定：策略拦截回 {rc:0, sent:False, suppressed:True, reason} 不耗配额；
@@ -388,7 +410,7 @@ def send_session_push(who, project: str, message: str, *, title: str | None = No
                                  title=push_title, text=message, now=now)
         raise
     try:
-        P.one(conf, message, title=push_title)
+        P.one(cast(P.PushConfig, conf), message, title=push_title)
     except P.ERRORS as e:
         err_msg = P.personal_error(e)
         log(f"会话推送失败（{target_user} / {project}）：{err_msg}")
@@ -519,11 +541,11 @@ def _read() -> dict:
     return st
 
 
-def _launchctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+def _launchctl(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=check)
 
 
-def _systemctl(*args: str) -> subprocess.CompletedProcess:
+def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
 
 
@@ -644,7 +666,7 @@ def _write_and_restart(st: dict) -> None:
         if r.returncode == 0:
             return
         time.sleep(1 + i)
-    raise SystemExit(f"[labmon] launchctl bootstrap 失败：{r.stderr.strip()}（服务未加载，"
+    raise SystemExit(f"[labmon] launchctl bootstrap 失败：{r.stderr.strip()}（服务未加载，"  # pyright: ignore[reportUnboundVariable]  上面固定重试十次
                      f"可手动 launchctl bootstrap {_domain()} {PLIST}）")
 
 
@@ -713,7 +735,7 @@ def _state() -> tuple[str, str, str, bool]:
                 info[k] = v
         return info.get("state", "未加载"), info.get("pid", "—"), info.get("last exit code", "—"), info.get("state") == "running"
     out = _systemctl("show", UNIT, "-p", "ActiveState", "-p", "SubState", "-p", "MainPID", "-p", "ExecMainStatus").stdout
-    info = dict(x.partition("=")[::2] for x in out.splitlines())
+    info = dict(cast(tuple[str, str], x.partition("=")[::2]) for x in out.splitlines())
     act = info.get("ActiveState") or "未加载"
     return f"{act}（{info.get('SubState') or '—'}）", info.get("MainPID") or "—", info.get("ExecMainStatus") or "—", act == "active"
 

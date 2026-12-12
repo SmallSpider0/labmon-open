@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any, Callable
 
 from .config import fmt_time, host_ssh_key
 from .state import write_atomic
@@ -163,7 +164,7 @@ def password(user: str) -> str:
     return pw
 
 
-def prompt_secret(kind: str, user: str, ask=None) -> str:
+def prompt_secret(kind: str, user: str, ask: Callable[[str], str] | None = None) -> str:
     """labmon secret set：在终端输入一份秘密存起来，不回显、不进命令行参数与日志；返回存在哪的一句话。
     钥匙串交给 security 自己提示输入（-w 不带值）；文件后端用 getpass 输两遍、对上了才写。"""
     name = SECRET_NAMES[kind]
@@ -250,7 +251,7 @@ def _ssh_fingerprint(pub_path: Path) -> str | None:
     return None
 
 
-def ssh_key_info(owner: str | None, host_id: str) -> dict | None:
+def ssh_key_info(owner: str | None, host_id: str) -> dict[str, str | None] | None:
     """读取已有外部机专用公钥与 SHA256 指纹（只读公钥，绝不返回私钥内容或路径）；不存在返回 None。"""
     if _off():
         return None
@@ -264,7 +265,7 @@ def ssh_key_info(owner: str | None, host_id: str) -> dict | None:
     return {"pubkey": pubkey, "fingerprint": _ssh_fingerprint(pub), "auth_cmd": ssh_auth_cmd(pubkey)}
 
 
-def ensure_ssh_key(owner: str | None, host_id: str, *, rotate: bool = False) -> dict:
+def ensure_ssh_key(owner: str | None, host_id: str, *, rotate: bool = False) -> dict[str, str | None]:
     """在隔离秘密目录下按 (owner, host_id) 生成或读取专用 Ed25519 密钥对（目录 0700、私钥 0600）。
     零私钥上传：私钥永不离开看板机、不回显、不进日志与冷备；返回 {pubkey, fingerprint, auth_cmd}。"""
     if _off():
@@ -337,7 +338,7 @@ def ssh_identity(h: dict | None) -> str | None:
 def token_exp(token: str | None, at: float | None = None) -> float | None:
     """JWT 的到期时刻（payload 的 exp）；解不出来就按登录时刻加 48 小时。"""
     try:
-        seg = token.split(".")[1]
+        seg = token.split(".")[1]  # pyright: ignore[reportOptionalMemberAccess]  缺失时由下方 AttributeError 分支回退
         exp = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4))).get("exp")
         if exp:
             return float(exp)
@@ -371,11 +372,11 @@ def drop_session(user: str) -> None:
 
 
 class Client:
-    def __init__(self, base: str, timeout: float = 30):
+    def __init__(self, base: str, timeout: float = 30) -> None:
         self.base = base.rstrip("/")
         self.timeout = timeout
         self.token: str | None = None
-        self.user_id = None
+        self.user_id: str | int | None = None
         self.http = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.http.addheaders = [("User-Agent", UA), ("Accept-Language", "zh-CN,zh;q=0.9")]
 
@@ -390,7 +391,7 @@ class Client:
         except (OSError, http.client.HTTPException) as e:
             raise TransientError(f"{url} 请求失败：{e}") from None
 
-    def call(self, method: str, path: str, body=None):
+    def call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         hdr = {"Content-Type": "application/json;charset=UTF-8", "Accept": "application/json, text/plain, */*",
                "Origin": self.base, "Referer": self.base + (PAGE if self.token else "/login")}
         if self.token:
@@ -445,13 +446,13 @@ class Client:
         d = self.call("POST", "/workManage/list", {"adminFlag": 1, "pageReq": {"pageNum": 1, "pageSize": 50}, "poolName": "", "taskName": task_name})
         return (d or {}).get("workManageVOList") or []
 
-    def roles(self, jid) -> list[dict]:
+    def roles(self, jid: str | int) -> list[dict]:
         return (self.call("GET", f"/workManage/getWorkTaskInfo/{jid}") or {}).get("workTaskRoleVOList") or []
 
-    def stop(self, jid) -> None:
+    def stop(self, jid: str | int) -> None:
         self.call("POST", f"/workManage/stop?id={jid}")
 
-    def clone(self, jid) -> dict:
+    def clone(self, jid: str | int) -> dict:
         return self.call("POST", f"/workManage/clone?id={jid}")
 
     def submit(self, clone: dict) -> None:
@@ -462,7 +463,7 @@ class Client:
         """各资源池（每行 poolId、poolName、host、specificationId、specificationName、quantityAvailable）。"""
         return self.call("GET", "/submitWork/getResourcePool/1") or []
 
-    def specs(self, pool_id) -> list[dict]:
+    def specs(self, pool_id: str | int) -> list[dict]:
         """池里的规格：specificationId、specificationName、quantityAvailable、specificationAmount、isSchedule、queueNum。"""
         return self.call("GET", f"/submitWork/getResourceSpecification/{urllib.parse.quote(str(pool_id))}") or []
 
@@ -476,13 +477,13 @@ class Client:
         """镜像仓库（id、depositoryName）第一页。"""
         return (self.call("POST", "/imageManage/queryArtifactsAndTags", {"page": {"pageNum": 1, "pageSize": size}}) or {}).get("rows") or []
 
-    def image_tags(self, repo_id, size: int = 50) -> list[dict]:
+    def image_tags(self, repo_id: str | int, size: int = 50) -> list[dict]:
         """一个仓库的标签（fullPath、tagName）第一页。"""
         body = {"repositoriesId": repo_id, "page": {"pageNum": 1, "pageSize": size}}
         return (self.call("POST", "/imageManage/queryArtifactsAndTags", body) or {}).get("rows") or []
 
 
-def submit_body(c: dict) -> dict:
+def submit_body(c: dict[str, Any]) -> dict[str, Any]:
     """克隆结果 → 提交向导最后一步发出的请求体（字段对应见 docs/platform_scm.md）。"""
     body = {k: v for k, v in c.items() if k not in ("minFail", "minSuccess", "cloneStorageVolumeVOList", "cloneTaskRoleVOList")}
     body["storageVolumeAddDTOList"] = c.get("cloneStorageVolumeVOList") or []
@@ -494,13 +495,13 @@ def submit_body(c: dict) -> dict:
     return body
 
 
-def clone_port_ok(c: dict, port) -> bool:
+def clone_port_ok(c: dict, port: str | int) -> bool:
     return any(str(p.get("containerPort")) == "22" and str(p.get("hostPort")) == str(port)
                for r in c.get("cloneTaskRoleVOList") or [] for p in r.get("cloneTaskHostPortDTOList") or [])
 
 
-def roles_port_ok(roles: list[dict], port) -> bool:
-    def pm(r):
+def roles_port_ok(roles: list[dict], port: str | int) -> bool:
+    def pm(r: dict[str, Any]) -> dict[str, str | int]:
         m = r.get("portMap") or {}
         if isinstance(m, str):
             try:

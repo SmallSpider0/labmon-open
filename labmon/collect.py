@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, NotRequired, Sequence, TypedDict, cast, overload
 
 from . import agent as AG
 from . import caps as CP
@@ -45,6 +46,50 @@ from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
 from .state import _lock as _state_lock, file_sig, load_json, save_json, snapshot, write_atomic
 from .worker.pure import DEAD_DEPS, DOMAIN, IDLE_REG_S, OVER_FRAC, OVER_MIN_S, SKEW_MIN_SAMPLES, SKEW_PROJ_RATIO, WAIT_STATE_MAP, base_name, clamp_progress_eta, clean_eta_hi, clean_eta_reasons, consumes, dep_keys, is_hold, job_hints, list_path, merge_eta_reasons, mixed_gpu_clamp_ok, overrun_left, same_list, shm_small_warn, wait_state, waiting_gpu_n  # noqa: F401 — 与 worker 共用唯一实现
+
+if TYPE_CHECKING:
+    class _AgentHost(CP.HostConfig, total=False):
+        """采集时附加临时主机的生命周期字段。"""
+        grace_until: float | None
+        phase: str | None
+        handover_until: float | None
+        want_stop: bool
+
+    class _Suspension(TypedDict):
+        start: float | None
+        s: float
+        last: float | None
+        t: float
+        log_t: NotRequired[float]
+        log_s: NotRequired[float]
+        resume_t: NotRequired[float]
+
+    class _ProgressSkew(TypedDict):
+        n: int
+        med_s: float | None
+        max_s: float | None
+        prog_n: int
+        skew_n: int
+        skew_confirmed: bool
+        clean: bool
+        med_end: float | None
+        med_proj_r: float | None
+
+    class _CpuFit(TypedDict):
+        avg: float
+        peak: float
+        give: float
+        sug: int
+        room: NotRequired[dict]
+
+    class _RamFit(TypedDict):
+        peak: float
+        ram: float
+        sug: float
+
+    _CpuFits = dict[tuple[str, str, str], list[tuple[dict, _CpuFit, str, str]]]
+    _RamFits = dict[tuple[str, str], list[tuple[dict, _RamFit, str, str]]]
+
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = 2
@@ -89,7 +134,7 @@ def _reg_rank_ts(q: dict) -> float:
     return float(ts) if ts is not None else 0.0
 
 
-def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | frozenset = frozenset()) -> tuple[list[dict], dict]:
+def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict], dict]:
     """项目的车道从哪来（#94）：monitor.toml 的 [[queues]] 加上本项目在各主机上的 worker 登记（全局快照的 regs，overview._regs 读的），返回 (队列, 新的 mem)。
     同一条清单（目录 + 清单）以登记为准：主机取登记所在的那台，id 与 label 沿用 monitor.toml 的；只在登记里有的成为新车道，
     id 是「目录末级名/清单」（撞了接目录的短哈希），排在 monitor.toml 的后面，按看板第一次见到的先后（同时见到的按清单路径）编号。
@@ -127,7 +172,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
     new.update({k: m for k, m in mem.items() if k not in new and t - m.get("seen", 0) <= REG_KEEP_S})
     # 登记视图里一项按 config.reg_key 认（域每块盘一项）：同一个 host 的几项不互相顶
-    unread = {reg_key(x.get("host"), x.get("home")) for x in regs or [] if x.get("queues") is None}
+    unread = {reg_key(cast(str, x.get("host")), x.get("home")) for x in regs or [] if x.get("queues") is None}
     home = {reg_key(x["host"], x["home"]): home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
             for x in regs or [] if x.get("host") and x.get("home")}
     lag = {home[h] for h in slow if h in home}           # 有 worker 慢的主机的共享域（home_key：独立主机各自一个）：那台的登记取自旧状态，这里看不全
@@ -135,7 +180,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     dom_now = PO.domain_reg_homes(cfg["id"], {"regs": regs}) if regs is not None else {}
     dom_home = next(iter(dom_now.values())) if len(dom_now) == 1 else None
 
-    def live_of(k: str, m: dict) -> bool:
+    def live_of(k: str | None, m: dict) -> bool:
         """这一轮登记还在，或暂时看不到（全局快照缺 regs、那台没读到、刚不见不满 REG_GONE_S、同一共享域有 worker 慢的主机）。"""
         rk = reg_key(m["host"], m.get("reg_home"))
         return (k in found or regs is None or rk in unread or t - (m.get("seen") or 0) < REG_GONE_S
@@ -171,7 +216,7 @@ def reg_queues(cfg: dict, regs: list | None, mem: dict, t: float, slow: set | fr
     return out, new
 
 
-def reg_sig(regs: list | None) -> dict[str, frozenset]:
+def reg_sig(regs: list[dict] | None) -> dict[str, frozenset[tuple[str, str]]]:
     """各项目的登记此刻在哪（全局快照的 regs，reg_queues 认的那几项）：{项目: {(主机, 清单路径)}}。看板每轮全局采集后比上一轮，
     变了的项目（搬了、登记了、撤了，含算力池放到某台，#78）当场叫醒它的采集线程（serve.Overview.once），车道不用再等一个项目采集间隔才跟过去。"""
     out: dict = {}
@@ -555,7 +600,7 @@ def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float) -> None:
 KEEP_LONG_S = 30 * 86400
 
 
-def _long_term(state: dict, snap: dict, hist: list, cfg: dict, t: float) -> None:
+def _long_term(state: dict, snap: dict, hist: list[dict], cfg: dict, t: float) -> None:
     """时间线看长期要的几样（存 30 天）：采集在跑的区间（没采的时段页面标灰，不当成主机空闲），
     各主机每小时的平均 GPU 利用率（逐次采样只留 history_hours）：吃满程度，即逐次采样的 busy（worker 的近 10 分钟平均，只有保活时按 0，#51）
     再按小时平均；worker 不在、没有 busy 的那几次不记。11-17 之前的小时行是探针瞬时值、含保活，存满 30 天自然滚出。
@@ -607,13 +652,13 @@ def _add_hourly(store: dict, host: str | None, val: float | None, t: float) -> N
         rows.append([hr, val, 1])
 
 
-def _add_util(uh: dict, host: str | None, util: list | None, t: float) -> None:
+def _add_util(uh: dict, host: str | None, util: list[float | None] | None, t: float) -> None:
     u = [v for v in util or [] if v is not None]
     if u:
         _add_hourly(uh, host, sum(u) / len(u), t)
 
 
-def build(cfg: dict, probes: dict, out_dir: Path, lan: dict | None = None, glob_snap: dict | None = None) -> dict:
+def build(cfg: dict, probes: dict, out_dir: Path, lan: Mapping[str, object] | None = None, glob_snap: dict | None = None) -> dict:
     """项目快照。probes：各主机的 (探针结果, 错误)；lan：lan.gather 给的内网状态，不在内网时远程主机这轮没探（沿用上次的数据，不计连不上）；
     glob_snap：工作台的全局快照（collect 读好的，不给就读一次）。
     步骤：主机（_hosts）→ 采样历史（_history）→ 队列到车道与任务（_lanes）→ 计划项（_groups）→ 主机级告警（_host_alerts）→ 暂时没实验（_no_work）。
@@ -654,7 +699,7 @@ def _host_cpu(cg: dict, prev: dict | None, t: float, w_entry: dict | None) -> di
     优先复用工作台全局快照里新鲜的 worker 状态（fleet.worker_fresh：内网、未掉线且 worker_up，读 info.cpu_used / cpu_quota / nproc / press.thr 与 throttle），
     没有 worker 或状态不新鲜时退回探针 cgroup 的 cpu_usage_ns 差分与 cpu_quota。
     占用百分比统一按 0–100% 封顶：有容器配额时 min(100, used / quota * 100)，无配额时按可用核数（nproc）换算。"""
-    st = w_entry["status"] if worker_fresh(w_entry) else None
+    st = cast(dict, w_entry)["status"] if worker_fresh(w_entry) else None
     info = (st or {}).get("info") or {}
     used = info.get("cpu_used")
     if used is None and prev and cg.get("cpu_usage_ns") and t > prev["t"]:
@@ -698,7 +743,7 @@ def _owner_is_admin(pid: str) -> bool:
     return ((U._read()["users"].get(owner) or {}).get("role") or "user") == "admin"
 
 
-def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list, sd: Path, t: float, new_rows: list[dict] | None = None) -> dict:
+def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, state: dict, hist: list[dict], sd: Path, t: float, new_rows: list[dict] | None = None) -> dict:
     """各主机：探针结果到 snap["hosts"]（GPU、cgroup、挂载点、自定义检查），连不上的沿用上次存的 last_probe_*.json 并标过期，
     已归还的只留一张标注卡片；这一轮的采样追加到 hist；连通状态（link_step）与磁盘余量的告警。返回各主机的探针原始结果（车道按它读队列）。"""
     hstate, alerts = state.setdefault("hosts", {}), snap["alerts"]
@@ -798,12 +843,12 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
     return raw_by_host
 
 
-def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, busy: dict, alerts: list,
+def _push_host_sample(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, busy: dict, alerts: list[dict],
                       raw_by_host: dict, t: float) -> tuple[dict, dict, bool]:
     # 推模式临时主机（#213、#366）：数据来自服务端状态文件，不走 SSH/link_step，掉线与云盘统一归并到 host_down / disk_low（#715）
     online = bool(p and p.get("online"))
     released = (not online) and bool(p and p.get("released"))
-    release_reason = p.get("release_reason") if released else None
+    release_reason = cast(dict, p).get("release_reason") if released else None
     grace_until = p.get("grace_until") if (p and online) else None
     hd = {"id": h["id"], "label": h["label"], "ephemeral": True, "ok": online,
           "released": released, "release_reason": release_reason,
@@ -905,7 +950,7 @@ def _probe_host_card(h: dict, hcaps: HostCaps, p: dict | None, err: str | None, 
     return hd, le
 
 
-def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy: dict, hist: list, t: float) -> None:
+def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy: dict, hist: list[dict], t: float) -> None:
     """用 worker 补齐探针的 GPU 信息，仅将本轮有效的资源采样写入历史记录。"""
     gp = [dict(g) for g in (p.get("gpu") or [])]
     we = w_hosts.get(h["id"])
@@ -958,7 +1003,7 @@ def _probe_resources(h: dict, p: dict, hd: dict, rec: dict, w_hosts: dict, busy:
     hd["cpu_pct"] = rec.get("cpu_pct")
 
 
-def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts: list) -> None:
+def _probe_mounts(h: dict, hcaps: HostCaps, p: dict, hd: dict, rec: dict, alerts: list[dict]) -> None:
     """汇总探针挂载点和临时主机补报的存储，记录可用空间并检查余量。"""
     hd["mounts"] = []
     for m in h["mounts"]:
@@ -1031,7 +1076,7 @@ def _downsample_history(rows: list[dict], t: float, *, window_s: int = HISTORY_W
       仅含 ok==False 的掉线桶保留 1 条 ok=False 断档点；每台主机始终保留最新 1 条原始采样。"""
     recent = [{k: x[k] for k in HISTORY_KEYS if x.get(k) is not None}
               for x in rows if x.get("t") is not None and t - x["t"] <= window_s]
-    by_host: dict[str, list[dict]] = {}
+    by_host: dict[str | None, list[dict]] = {}
     for x in recent:
         by_host.setdefault(x.get("host"), []).append(x)
     if not any(len(pts) > max_pts for pts in by_host.values()):
@@ -1233,7 +1278,7 @@ def _maybe_compact_history(cfg: dict, hist: list[dict], project_key: str, t: flo
     return True
 
 
-def _history(cfg: dict, snap: dict, state: dict, hist: list, hist_path: Path | None, t: float, new_rows: list[dict] | None = None) -> None:
+def _history(cfg: dict, snap: dict, state: dict, hist: list[dict], hist_path: Path | None, t: float, new_rows: list[dict] | None = None) -> None:
     """采样历史：写入内置 SQLite history 表（超密历史自动保真压实，否则增量追加并按 history_hours 索引裁剪，零全文件重写），
     长期的区间与每小时利用率（_long_term），快照里带近 24 小时的（超限时保真降采样）。"""
     project_key = str(cfg.get("id") or "") or (f"__path__:{hist_path.parent}" if hist_path is not None else "__anon__")
@@ -1295,7 +1340,7 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
     prep = any(ln.get("prep") and not ln.get("paused") for ln in busy)
     snap["all_done_ts"] = None if prep else max((ln["eta_ts"] for ln in busy if ln.get("eta_ts")), default=None)
     if not prep:
-        all_end = snap["all_done_ts"]
+        all_end = cast(float | None, snap["all_done_ts"])
         dom = [ln.get("eta_reasons") for ln in busy if not ln.get("paused") and ln.get("eta_reasons") and (
             all_end is None or (ln.get("eta_ts") is not None and (ln["eta_ts"] - t) >= 0.85 * max(0.0, all_end - t))
         )]
@@ -1484,7 +1529,7 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
                 j["gpu_n"] = max(gn, len(raw_gpus_val) if isinstance(raw_gpus_val, list) else 0, orig_ng or 0)
             elif isinstance(raw_gpus_val, list):
                 j["gpu_n"] = max(len(raw_gpus_val), orig_ng or 0)
-            u = matched_j.get("use") if isinstance(matched_j.get("use"), dict) else {}
+            u = cast(dict, matched_j.get("use")) if isinstance(matched_j.get("use"), dict) else {}
             if isinstance(u.get("vram"), (int, float)) and not isinstance(u.get("vram"), bool):
                 j["vram"] = u["vram"]
             if isinstance(u.get("vram_peak"), (int, float)) and not isinstance(u.get("vram_peak"), bool):
@@ -1548,9 +1593,9 @@ def _enrich_job_gpu(j: dict, ng: int | None, q: dict, lane: dict, pid: str, work
     return exec_host
 
 
-def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list,
+def _lane_job(j: dict, ng: int | None, q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict],
               t: float, where: str, host_ok: bool, hp: dict | None, plans: dict,
-              host_art: str | None, host_is_eph: bool, host_storage: dict | None) -> None:
+              host_art: str | None, host_is_eph: bool, host_storage: list[dict] | None) -> None:
     """单条任务归组、耗时/进度推演、用卡与显存补全及失败告警（从 _lane 纯拆分，#897/#980）。"""
     j["lane"] = q["id"]
     if host_art and not j.get("artifact_dir"):
@@ -1600,7 +1645,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     alerts, hcfg = snap["alerts"], work["hcfg"]
     src = q.get("read_via") or q["host"]                 # 实际读数据的主机（已归还的经共享盘由别的主机代读）
     hp = raw_by_host.get(src)
-    raw = ((hp or {}).get("queues") or {}).get(q["id"])
+    raw: DB.JsonRow | None = ((hp or {}).get("queues") or {}).get(q["id"])
     host_ok = next((x["ok"] for x in snap["hosts"] if x["id"] in (src, q["host"])), False)     # 只替池代读的主机不在快照里：看池那张卡
     returned = hcfg[q["host"]]["returned"]
     where = f"{hcfg[q['host']]['label']} {q['name']}"     # 告警里指明车道：主机名 + 车道名
@@ -1675,7 +1720,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
     lane["prep"] = any(j["status"] == "running" and not EP.is_running_phase(j.get("phase")) for j in jobs)
     lane.update(total=len(jobs), done=sum(j["status"] == "done" for j in jobs),
                 failed=sum(j["status"] == "failed" for j in jobs), unfinished=unfinished, no_gpu=no_gpu,
-                eta_ts=max(ends) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
+                eta_ts=max(cast(list[float], ends)) if unfinished and None not in ends and not lane.get("paused") else None)   # 有推演不出的（stuck）就不写
     if lane.get("paused") or not unfinished:
         lane.pop("eta_reasons", None)
     eh = None if (lane.get("paused") or not unfinished or lane.get("prep") or lane.get("eta_ts") is None) else clean_eta_hi(lane.get("eta_hi"), lane["eta_ts"])
@@ -1698,7 +1743,7 @@ def _lane(q: dict, cfg: dict, snap: dict, raw_by_host: dict, work: dict, t: floa
         alerts.append(alert(f"lock_dead:{q['id']}" + (f":{lane['pid']}" if lane.get("pid") else ""), "agent", f"{where} 的队列进程不在（PID {lane.get('pid')}），还有 {unfinished} 个任务没跑"))
 
 
-def _apply_shared_view(q: dict, lane: dict, jobs: list, sv: dict, cfg: dict, work: dict) -> None:
+def _apply_shared_view(q: dict, lane: dict, jobs: list[dict], sv: dict, cfg: dict, work: dict) -> None:
     """把池内合并的等待与推演结果写回共享车道和各任务。"""
     paused = bool(lane.get("paused"))
     lane.update(pool=True, shared=q["reg_shared"], managed=sv["up"], alive=False, par=sv["par"] or lane.get("par") or 1,
@@ -1952,7 +1997,7 @@ def _silent_tier(silent_s: float, min_s: float = 0.0) -> str | None:
     return tier
 
 
-def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list, t: float, where: str, fresh: bool = True, *, exec_host: str | None = None) -> None:
+def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts: list[dict], t: float, where: str, fresh: bool = True, *, exec_host: str | None = None) -> None:
     """一个任务的时间：预计时长（worker 的 duration，没有就清单估时）与同类的 实际/估时（汇到计划项）；跑完的实际耗时（不含挂起）；
     运行中的已用、进度与速度、预计结束（_segment_eta，退路是估时）、日志不更新与一直没有进度行（noprogress，where 是告警里的车道）的告警；排队的预计开始与结束按车道另算（_queued_times）。
     写了依赖（after=、afterany=）的带上推演里的 deps（[[项目, 任务(, "any")]]，时间线画连线）与其中还没满足的 wait（页面写“等 X 跑完”）；
@@ -2014,7 +2059,7 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
             prev_seg = work["segs"].get(key)
             prev_last_ts = prev_seg.get("last_ts") if (prev_seg and prev_seg.get("run") == j.get("start_ts")) else None
             # 采样点累计挂起量取 log_mtime 对应时刻的 log_s（不含采样后才发生的挂起，#980 P1-B）
-            sample_sus = sr["log_s"] if (j.get("log_mtime") and sr.get("log_t") == j.get("log_mtime") and sr.get("log_s") is not None) else sr["s"]
+            sample_sus = cast(Mapping[str, float], sr)["log_s"] if (j.get("log_mtime") and sr.get("log_t") == j.get("log_mtime") and sr.get("log_s") is not None) else sr["s"]
             samples, seg = _progress_samples(work["prog"], work["segs"], j, t, sample_sus)
             new_sample = bool(seg and seg.get("last_ts") is not None and seg.get("last_ts") != prev_last_ts)
             if pr is None and seg and j.get("start_ts") is not None and j["start_ts"] != t and seg.get("run") == j["start_ts"]:
@@ -2055,8 +2100,8 @@ def _job_times(j: dict, lane_id: str, pid: str, al_cfg: dict, work: dict, alerts
         _job_progress_alerts(j, al_cfg, alerts, t, where, fresh, in_prep, sr, el, seg)
 
 
-def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list, t: float, where: str, fresh: bool,
-                         in_prep: bool, sr: dict, el: float, seg: dict | None) -> None:
+def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list[dict], t: float, where: str, fresh: bool,
+                         in_prep: bool, sr: _Suspension, el: float, seg: dict | None) -> None:
     """按本轮采样和挂起时长判断无进度与日志静默告警。"""
     # key 带这一次的开跑时刻（#129）：重跑后又卡住是新的一件；开跑时刻只是这一轮的现在（日志与 current 都没有）时不带，免得每轮变
     run = f":{int(j['start_ts'])}" if j.get("start_ts") and j["start_ts"] != t else ""
@@ -2092,7 +2137,7 @@ def _job_progress_alerts(j: dict, al_cfg: dict, alerts: list, t: float, where: s
         alerts.append(alert(key, "agent", f"任务 {j['id']} 的日志已 {raw_silent / 60:.0f} 分钟没更新{extra_hint}"))
 
 
-def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list, where: str) -> None:
+def _par_hint(q: dict, lane: dict, cfg: dict, work: dict, alerts: list[dict], where: str) -> None:
     """调 par 提示（#671 PR3）：清单的并行窗口占满、还有行没开跑，领它的台此刻还能再放行时出 par:<项目>:<车道>:<现在的 par> 只给实验会话。
     数据是 worker 推演写在 plan 车道上的 more（forecast.par_hints：本机清单由所在那台出，共享清单由这个池的积压推演机合各台的出），这里只从出它的那台找出来写成一句；
     key 带现在的 par：同一个 par 一直可调只叫醒一次，调过以后还能再加是新的一件。早多少按推演比，只是估计，真放行照样过加行门槛。"""
@@ -2300,11 +2345,11 @@ def _groups(cfg: dict, snap: dict, state: dict, ratios: dict) -> None:
                                "eta_ts": max(ends) if unfinished and None not in ends else None})   # 与车道同一口径：有推演不出的就不写
 
 
-def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict, t: float) -> None:
+def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list[dict], glob_snap: dict, t: float) -> None:
     """主机级告警：GPU 空转（还有任务未完成、利用率却一直低，写明各车道在做什么）、CPU 持续被限流且本项目有超核的任务、开跑核数给少给多（只给会话）、drain 挡住本项目的任务、空闲关机风险（when_idle 检查）。"""
     al_cfg, alerts, hstate = cfg["alerts"], snap["alerts"], state.setdefault("hosts", {})
-    fits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
-    ram_fits = {}                                 # (类按什么认, 类) → [(运行中任务, ram_fit, 在哪, 哪台)]：ram_high: 跨主机合并（_ram_fit_alerts，#873）
+    fits: _CpuFits = {}                                     # (how, 类按什么认, 类) → [(运行中任务, cpu_fit, 在哪, 哪台)]：cpu_low:、cpu_high: 跨主机合并（_cpu_fit_alerts）
+    ram_fits: _RamFits = {}                                 # (类按什么认, 类) → [(运行中任务, ram_fit, 在哪, 哪台)]：ram_high: 跨主机合并（_ram_fit_alerts，#873）
     spec_rates: dict[str, float] | None = None    # 仅在按时计费临时主机缺 cu_rate 时惰性查询近 30 天规格速率（S7，#726）
     lane_host_map = {ln["id"]: ln["host"] for ln in snap["lanes"]}
     shared_lanes = [ln for ln in snap["lanes"] if (ln.get("shared") or ln.get("pool")) and not ln.get("stale") and ln.get("root") and ln.get("queue")]
@@ -2362,9 +2407,9 @@ def _host_alerts(cfg: dict, snap: dict, state: dict, hist: list, glob_snap: dict
     alerts.extend(_ram_fit_alerts(ram_fits))
 
 
-def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list, hstate: dict, t: float, hd: dict,
-                     lanes: list, lane_host_map: dict, tight_idle: bool, spec_rates: dict | None,
-                     al_cfg: dict, alerts: list) -> tuple[dict | None, dict, dict | None, list]:
+def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list[dict], hstate: dict, t: float, hd: dict,
+                     lanes: list[dict], lane_host_map: dict, tight_idle: bool, spec_rates: dict | None,
+                     al_cfg: dict, alerts: list[dict]) -> tuple[dict | None, dict, dict | None, list[dict]]:
     """判断一台主机的 GPU 空转，返回本轮复用的规格速率、主机状态、worker 状态和本项目用卡任务。"""
     # 占位、暂停、队首在等依赖的车道不算：卡空着是在等别的任务（依赖等不来另有 dep 告警）；不用卡的任务（车道的 no_gpu，#73）不算：卡本来就不用
     gpu_left = {ln["id"]: ln.get("unfinished", 0) - ln.get("no_gpu", 0) for ln in lanes}
@@ -2451,7 +2496,7 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list, hstate:
     # 多卡常驻主机有本项目在跑 GPU 任务时：按每个任务的绑定卡集合整体判活（任 1 张卡活跃即整任务活跃，PP 气泡不误报；
     # 仅当该任务全部绑定卡持续低载满 gpu_idle_min 且任务已运行满 win 才报警；不同任务彼此独立，1 卡机零回归，#889）
     if proj_run_gpu:
-        _multi_gpu_idle_alerts(hd, hs, st, hd_gpus, hd_busy, proj_run_gpu, snap, lane_host_map,
+        _multi_gpu_idle_alerts(hd, hs, cast(dict, st), hd_gpus, hd_busy, proj_run_gpu, snap, lane_host_map,
                                in_prep_phase, recent, win, t, al_cfg, alerts)
     else:
         hs.pop("gpu_idle_jobs", None)
@@ -2464,7 +2509,7 @@ def _gpu_idle_alerts(cfg: dict, snap: dict, glob_snap: dict, hist: list, hstate:
     return spec_rates, hs, st, all_proj_run_gpu
 
 
-def _idle_phase(hd: dict, hs: dict, tight_idle: bool, unfinished: int, running_gpu_jobs: list,
+def _idle_phase(hd: dict, hs: dict, tight_idle: bool, unfinished: int, running_gpu_jobs: list[dict],
                 phase_mode: str, t: float) -> tuple[float, bool, bool, float]:
     """更新实例和收尾计时，返回历史起点、阶段豁免、收尾是否超时与已用秒数。"""
     # 同 host_id 更换 instance_id 时重置空转段、切入时刻、收尾计时与历史起点，避免旧实例去重键吞掉新实例空转告警或旧历史误顶锅（#726、#786）
@@ -2483,7 +2528,7 @@ def _idle_phase(hd: dict, hs: dict, tight_idle: bool, unfinished: int, running_g
     # 有效豁免期内免报 gpu_idle；任一收尾任务超时后立即解除豁免且不再追加 work_since 宽限，当轮即可恢复 gpu_idle 告警。
     hs.pop("postprocess_since", None)
     hs.pop("postprocess_key", None)
-    old_pp = hs.get("postprocess_jobs") if isinstance(hs.get("postprocess_jobs"), dict) else {}
+    old_pp = cast(dict[str, int], hs.get("postprocess_jobs")) if isinstance(hs.get("postprocess_jobs"), dict) else {}
     was_pp_exempt = bool(hs.get("postprocess_exempt"))
     postprocess_expired = False
     postprocess_elapsed_s = 0.0
@@ -2520,7 +2565,7 @@ def _idle_phase(hd: dict, hs: dict, tight_idle: bool, unfinished: int, running_g
     return inst_since, in_prep_phase, postprocess_expired, postprocess_elapsed_s
 
 
-def _gpu_positions(hd_gpus: list, st: dict) -> tuple[dict, dict]:
+def _gpu_positions(hd_gpus: list[dict], st: dict) -> tuple[dict[str, int], dict[str, int]]:
     """按 UUID 对齐历史采样中的卡位置和告警展示的卡号。"""
     idx2pos = {g.get("index"): pos for pos, g in enumerate(hd_gpus) if g.get("index") is not None}
     u2pos: dict[str, int] = {}
@@ -2539,7 +2584,9 @@ def _gpu_positions(hd_gpus: list, st: dict) -> tuple[dict, dict]:
     return u2pos, u2idx
 
 
-def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: list) -> tuple[dict, dict, dict, dict, dict]:
+def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: list[dict]) -> tuple[
+    dict[str, dict], dict[str, str], dict[tuple[str, str], dict], dict[str, list[dict]], dict[str, int],
+]:
     # 关联 snap["jobs"] 中的运行中行：同步识别 SIGSTOP 挂起态（suspended）与显式阶段（phase=prep/postprocess），
     # 严格按清单路径隔离同名任务，杜绝同机不同清单同名任务状态/挂起/收尾与告警键互串（#889）
     lane_by_id = {ln["id"]: ln for ln in snap["lanes"]}
@@ -2547,7 +2594,7 @@ def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: l
     for ln in snap["lanes"]:
         if ln.get("root") and ln.get("queue"):
             lane_id_by_lp.setdefault(list_path(ln["root"], ln["queue"]), str(ln["id"]))
-    snap_run_by: dict[tuple, dict] = {}
+    snap_run_by: dict[tuple[str, str], dict] = {}
     snap_run_by_name_list: dict[str, list[dict]] = {}
     for sj in snap["jobs"]:
         if sj.get("status") != "running":
@@ -2571,16 +2618,16 @@ def _idle_job_indexes(snap: dict, hd: dict, lane_host_map: dict, proj_run_gpu: l
     return lane_by_id, lane_id_by_lp, snap_run_by, snap_run_by_name_list, run_name_cnt
 
 
-def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list, hd_busy: list, proj_run_gpu: list,
-                           snap: dict, lane_host_map: dict, in_prep_phase: bool, recent: list, win: float,
-                           t: float, al_cfg: dict, alerts: list) -> None:
+def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list[dict], hd_busy: list[dict], proj_run_gpu: list[dict],
+                           snap: dict, lane_host_map: dict, in_prep_phase: bool, recent: list[dict], win: float,
+                           t: float, al_cfg: dict, alerts: list[dict]) -> None:
     """逐任务检查所有绑定卡，保留仍在运行的任务的空转计时。"""
     u2pos, u2idx = _gpu_positions(hd_gpus, st)
     lane_by_id, lane_id_by_lp, snap_run_by, snap_run_by_name_list, run_name_cnt = _idle_job_indexes(
         snap, hd, lane_host_map, proj_run_gpu,
     )
     st_t = float(st["t"]) if isinstance(st.get("t"), (int, float)) and not isinstance(st.get("t"), bool) else None
-    job_states = hs.get("gpu_idle_jobs") if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
+    job_states = cast(dict[str, dict], hs.get("gpu_idle_jobs")) if isinstance(hs.get("gpu_idle_jobs"), dict) else {}
     live_jkeys: set[str] = set()
     busy_by_i = {b.get("i"): b for b in hd_busy if isinstance(b, dict) and b.get("i") is not None}
     for j in proj_run_gpu:
@@ -2659,10 +2706,10 @@ def _multi_gpu_idle_alerts(hd: dict, hs: dict, st: dict, hd_gpus: list, hd_busy:
     hs["gpu_idle"] = None
 
 
-def _append_gpu_idle_alert(hd: dict, lanes: list, gpu_left: dict, snap: dict, t: float,
+def _append_gpu_idle_alert(hd: dict, lanes: list[dict], gpu_left: dict, snap: dict, t: float,
                            postprocess_expired: bool, postprocess_elapsed_s: float, tight_idle: bool,
                            rate_desc: str, eff_min: float, unfinished: int, al_cfg: dict, since: int | None,
-                           alerts: list) -> None:
+                           alerts: list[dict]) -> None:
     # 写明各车道当前在做什么，便于判断是有意让出 GPU 还是卡住了
     why = []
     for ln in lanes:
@@ -2702,8 +2749,8 @@ def _append_gpu_idle_alert(hd: dict, lanes: list, gpu_left: dict, snap: dict, t:
                             + (f"（{'；'.join(why)}）" if why else "")))
 
 
-def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, lanes: list,
-                   all_proj_run_gpu: list, t: float, alerts: list, _collect_fits) -> None:
+def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, lanes: list[dict],
+                   all_proj_run_gpu: list[dict], t: float, alerts: list[dict], _collect_fits: Callable[[dict | None, str, dict], None]) -> None:
     """检查共享内存、CPU 限流、排空与空闲关机风险，收集跨主机合并的资源建议。"""
     shm_w = shm_small_warn((st.get("info") or {}).get("rootfs"), running=all_proj_run_gpu) if isinstance(st, dict) else None
     if shm_w:
@@ -2713,9 +2760,9 @@ def _worker_alerts(cfg: dict, snap: dict, hd: dict, hs: dict, st: dict | None, l
     over = [o for o in (th or {}).get("over") or [] if o.get("project") == cfg["id"]] if (th or {}).get("alert") else []
     if over:
         who = "、".join(f"{o['name']} 实测 {o['cores']:g} 核（给 {o['give']} 核）" for o in over)
-        thr = "" if th.get("thr") is None else f" {th['thr']:g}%"
-        say = f"{hd['label']}：容器 CPU 被配额限流{thr}（已持续 {fmt_dur(th['for'])}），本项目超核的任务：{who}"
-        alerts.append(alert(f"throttle:{hd['id']}:{th['since']}", "both",
+        thr = "" if cast(dict, th).get("thr") is None else f" {cast(dict, th)['thr']:g}%"
+        say = f"{hd['label']}：容器 CPU 被配额限流{thr}（已持续 {fmt_dur(cast(dict, th)['for'])}），本项目超核的任务：{who}"
+        alerts.append(alert(f"throttle:{hd['id']}:{cast(dict, th)['since']}", "both",
                             f"{say}。没设的 OMP/MKL/OPENBLAS 线程数 worker 已缺省成 $LABMON_CPUS，仍超核的是别处写死了：查代码、.env 与清单行前缀里的线程数与进程数"
                             "（OMP_NUM_THREADS 等、torch.set_num_threads、DataLoader num_workers、进程池；按 nproc 取的是宿主机的核数），改成按 $LABMON_CPUS；"
                             "确实要更多核就在清单那一行写 cpus=，下次放行按它记账", say))
@@ -2795,7 +2842,7 @@ def _idle_stretch(hs: dict, idle: bool, used: bool, gap: float, t: float) -> int
     return gi.get("since") if idle else None
 
 
-def _cpu_fit_alerts(fits: dict) -> list:
+def _cpu_fit_alerts(fits: _CpuFits) -> list[dict]:
     """开跑核数给少、给多的告警（只给会话，#46）：同一个项目同一类（tag，否则去种子号同名）的合成一条，跨主机（#91）。
     key cpu_low:<来源>:<类>、cpu_high:<来源>:<类>（来源 tag 或 name，旧 worker 没给类的是 job:<任务名>）不带任务名：同类后面的任务接着被判出来时
     key 不变，消失后 6 小时内再出现不再叫醒（waits._new_alerts，#88）；带来源，tag 恰好等于另一类的名字时两类不共用去冗余记录（#99）。
@@ -2810,7 +2857,7 @@ def _cpu_fit_alerts(fits: dict) -> list:
             who = "；".join(f"{w}：{'、'.join(x[0]['name'] for x in xs if x[2] == w)}" for w in dict.fromkeys(x[2] for x in xs))
             subj = f"{'同 tag' if by == 'tag' else '同类'} {cls} 的 {len(xs)} 个任务（{who}）"
 
-        def rng(k):                               # 几个任务的平均核数、峰值：一样的写一个，否则写范围
+        def rng(k: Literal["avg", "peak"]) -> str:                               # 几个任务的平均核数、峰值：一样的写一个，否则写范围
             a, b = min(x[1][k] for x in xs), max(x[1][k] for x in xs)
             return f"{a:.1f}" if round(a, 1) == round(b, 1) else f"{a:.1f}–{b:.1f}"
         give = "、".join(f"{g:g}" for g in sorted({x[1]["give"] for x in xs}))
@@ -2836,7 +2883,7 @@ def _cpu_fit_alerts(fits: dict) -> list:
     return out
 
 
-def _ram_fit_alerts(ram_fits: dict) -> list:
+def _ram_fit_alerts(ram_fits: _RamFits) -> list[dict]:
     """运行中手写 ram= 提示远高于实测峰值的告警（只给实验会话 to=agent，#873）：同项目同类跨主机合并，不进工作台红点与系统通知。"""
     out = []
     for (by, cls), xs in ram_fits.items():
@@ -3023,7 +3070,7 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
     if st["burst"] and st["d24"]:
         top = max(st["dirs"], key=lambda d: d["d24"] or 0, default=None)
         head = (f"共享盘上本项目近 24 小时 +{gb(st['d24'])} GiB" + (f"（{dir_name(top['name'])} +{gb(top['d24'])} GiB）" if top and top["d24"] > 0 else "")
-                + (f"，共享盘剩 {gb(st['free'])} GiB，按这个速度约 {st['free'] / st['d24']:.1f} 天占满" if st.get("free") else ""))
+                + (f"，共享盘剩 {gb(cast(float, st['free']))} GiB，按这个速度约 {cast(float, st['free']) / st['d24']:.1f} 天占满" if st.get("free") else ""))
         snap["alerts"].append(alert(f"disk:{cfg['id']}", "both",
                                     head + "：能重算的缓存放 $LABMON_CACHE（用 needs= 声明），不再用的中间结果清掉；删结果、旧 checkpoint 前先问用户", head))
     for key, js in write_groups([j for j in st["jobs"] if j["big"] and t - j["t1"] < 86400]):
@@ -3046,7 +3093,7 @@ def _storage(cfg: dict, snap: dict, glob_snap: dict, t: float) -> None:
             short = f"{sw.get('label') or hid} 本地工作盘已占 {gb(wb)} / {quota_gb:g} GiB（达 85% 预警）"
             full = f"{short}：请运行 labmon disk 查看各目录与可回收项，先清理缓存（labmon worker clean {hid} --project {cfg['id']}），删旧产物前先问用户"
         else:
-            short = f"{sw.get('label') or hid} 本地工作盘只剩 {gb(free)} GiB（低于 {warn_gb:g} GiB）"
+            short = f"{sw.get('label') or hid} 本地工作盘只剩 {gb(cast(float, free))} GiB（低于 {warn_gb:g} GiB）"
             full = f"{short}：请运行 labmon disk 查看占用并清理缓存（labmon worker clean {hid} --project {cfg['id']}），低于停止线将暂停放新任务"
         snap["alerts"].append(alert(ak, "both", full, short))
         seen_keys.add(ak)
@@ -3072,7 +3119,7 @@ def write_text(js: list[dict]) -> str:
     """一组任务（write_groups 的一项）的写入量一句：谁跑的这段时间本项目在共享盘上净增多少、大头、同期还有几个本项目任务（bigwrite: 与 labmon disk 共用）。"""
     j, top = js[0], (js[0]["top"] or [None])[0]
     names = "、".join(x["name"] for x in js[:3]) + (f" 等 {len(js)} 个任务" if len(js) > 3 else "")
-    more = max(x["with"] for x in js) - (len(js) - 1)
+    more = max(cast(int, x["with"]) for x in js) - (len(js) - 1)
     return (f"{names} 跑的这段时间本项目在共享盘上净{'增' if j['b'] >= 0 else '减'} {gb(abs(j['b']))} GiB"
             + (f"，大头 {dir_name(top[0])} +{gb(top[1])} GiB" if top and top[1] > 0 else "")
             + (f"（同期还有 {more} 个本项目任务，一起算在内）" if more > 0 else ""))
@@ -3086,7 +3133,7 @@ def _wait_gone(cfg: dict, snap: dict, out_dir: Path, t: float) -> None:
     r = WT.dup_refused(out_dir, t)
     if r:                                         # 一个项目只让一个会话等（#142）：别的会话想挂 wait 被拦下了，告诉用户
         snap["alerts"].append(alert(f"wait_dup:{cfg['id']}", "user",
-                                    f"另一会话（{'账号 ' + r['a'] + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
+                                    f"另一会话（{'账号 ' + cast(str, r['a']) + '，' if r.get('a') else ''}{fmt_time(r['t'])}）尝试挂 labmon wait 被拦，"
                                     "要切过去就在那边跑 labmon wait --take"))
     last = WT.gone_since(out_dir, t)
     if last is None or snap.get("no_work_since"):
@@ -3186,7 +3233,15 @@ def alert(key: str, to: str, msg: str, page: str | None = None) -> dict:
     return {"key": key, "to": to, "msg": msg} | ({"page": page} if page is not None else {})
 
 
-def user_alerts(alerts: list[dict], keys: bool = False) -> list:
+if TYPE_CHECKING:
+    @overload
+    def user_alerts(alerts: list[dict], keys: Literal[False] = False) -> list[str]: ...
+
+    @overload
+    def user_alerts(alerts: list[dict], keys: Literal[True]) -> list[tuple[str, str]]: ...
+
+
+def user_alerts(alerts: list[dict], keys: bool = False) -> Sequence[str | tuple[str, str]]:
     """页面上显眼列的告警文字（算告警数、进红框）：给用户的（to 不是 agent），文字取 page，没有就是 msg。
     只给实验会话的不列，页面上收在折叠的「给实验会话的提示」里（common.js 的 alertBox）。
     工作台的项目摘要（serve.proj_info）用它，页面上的 forUser（common.js）同一口径。keys：返回 (key, 文字)（推给项目主人按 key 去重，#167）。"""
@@ -3196,7 +3251,7 @@ def user_alerts(alerts: list[dict], keys: bool = False) -> list:
 MINE_WIN_S = 86400
 
 
-def gpu_mine(pid: str, hids: list, glob_snap: dict, t: float) -> dict | None:
+def gpu_mine(pid: str, hids: list[str], glob_snap: dict, t: float) -> dict | None:
     """这个项目近 MINE_WIN_S 秒的平均 GPU 利用率（#51）：各任务所用卡的平均利用率（worker 的 util_mean：跑完的取工作台存的用量记录的 u，
     在跑的取全局快照 running[].use，worker 不在时只算到状态最后写的时刻），按 卡数 × 落在窗口里的秒数 加权。同卡有别的任务时 util_mean 是整卡合计。
     返回 {util 平均 %, card_s 卡·秒, n 任务数}；窗口里没有用卡的任务为 None。"""
@@ -3360,7 +3415,7 @@ def _is_skew_sample(rec: dict) -> bool:
     )
 
 
-def analyze_progress_skew(samples: list | None) -> dict:
+def analyze_progress_skew(samples: list[dict] | None) -> _ProgressSkew:
     """分析某类任务近期已完成进度样本（state['prog_hist'][cls]），返回统计与偏斜判定（#980）。"""
     valid = [s for s in (samples or ()) if isinstance(s, dict)
              and isinstance(s.get("min"), (int, float)) and not isinstance(s.get("min"), bool)
@@ -3561,7 +3616,7 @@ def _emit_skew_alerts(snap: dict, work: dict) -> None:
             "（见 skills/lab-experiments/lists.md「进度行」）；连续跑完 2 条正常样本后本提醒自动解除"))
 
 
-def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,
+def _segment_eta(pr: Sequence[int] | None, samples: Sequence[Sequence[float]], seg: dict | None, el: float, floor: float | None, is_multi: bool, t: float,
                  hold: bool = False, paused: float = 0.0) -> tuple[float, str, float | None] | None:
     """运行中任务的剩余秒数：返回 (剩余, 来源, 速度 步/分钟) 或 None（交给估时、无估时等后备）。
 
@@ -3578,7 +3633,7 @@ def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | 
     gap = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
     stale = (len(samples) >= 2 or not first) and bool(samples) and t - samples[-1][0] > max(600, 3 * (statistics.median(gap) if gap else 0))
     recent = None if stale else _recent_rate(samples, t, seg)
-    a = next((x for x in samples if x[1] > 0), None) if first else [seg["t0"], seg["i0"]]   # 平均速度的起点
+    a = next((x for x in samples if x[1] > 0), None) if first else [cast(dict, seg)["t0"], cast(dict, seg)["i0"]]   # 平均速度的起点
     d = None
     if pr and a and samples and pr[0] > a[1] and samples[-1][0] > a[0]:
         raw_d = samples[-1][0] - a[0]
@@ -3587,19 +3642,19 @@ def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | 
         eff_d = raw_d - sus_d
         d = eff_d if eff_d > 0 else None   # 平均速度的有效运行跨度（秒，扣除采样间挂起，#980 P1-3）
     # 第一段只有一个步数 > 0 的采样。采样修剪空了（日志 PROG_KEEP 以上没更新、进度还在）不算：那不是进度刚开始，交给估时等后备
-    single = first and bool(pr) and pr[0] > 0 and d is None and bool(samples)
+    single = first and bool(pr) and cast("Sequence[int]", pr)[0] > 0 and d is None and bool(samples)
     over = (overrun_left(el), f"剩余按已用的 {OVER_FRAC:.0%}（进度刚开始）", None)   # 它又没有估时或已超估时
     out = None
     # 剩余步数是最后一个采样时的：按速度外推的从那时起算，换成从现在起的剩余（#140：不随轮次往后漂）；其间挂起的不算在跑。
     # 外推的结束已过、任务还在跑（最后一次进度之后变慢了）时不写 0（同 #138：预计结束总是“现在”，后面的任务每轮往后滑），
     # 剩下的步数按这个速度从现在起算
     since = max(0.0, t - samples[-1][0] - paused) if samples else 0.0
-    left = lambda r: r - since if r > since else r   # noqa: E731
+    left: Callable[[float], float] = lambda r: r - since if r > since else r   # noqa: E731
     if pr and recent:
         out = (left((pr[1] - pr[0]) / recent), "近期速度", recent * 60)
     elif pr and not stale:
         if d:
-            out = (left(d * (pr[1] - pr[0]) / (pr[0] - a[1])), "进度", (pr[0] - a[1]) / d * 60)
+            out = (left(d * (pr[1] - pr[0]) / (pr[0] - cast("Sequence[float]", a)[1])), "进度", (pr[0] - cast("Sequence[float]", a)[1]) / d * 60)
         elif single:
             out = (floor * 60 - el, "估时（进度刚开始）", None) if floor and floor * 60 > el else over
     if out and is_multi and floor and floor * 60 - el > out[0]:
@@ -3609,13 +3664,13 @@ def _segment_eta(pr, samples: list, seg: dict | None, el: float, floor: float | 
             # 超了估时：剩余按 overrun_left，不写 0（否则预计结束总是“现在”，后面的任务每轮往后滑，#138）
             out = (floor * 60 - el, "估时（这段不打进度）" if stale else "估时（刚换段）", None) if floor * 60 >= el else (overrun_left(el), "已超估时", None)
         elif d:
-            out = (d * (pr[1] - pr[0]) / (pr[0] - a[1]), "进度（停了一阵）", None)
+            out = (d * (pr[1] - pr[0]) / (pr[0] - cast("Sequence[float]", a)[1]), "进度（停了一阵）", None)
         elif single:
             out = over
     return out
 
 
-def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.0) -> tuple[list, dict | None]:
+def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.0) -> tuple[list[list[float]], dict | None]:
     """记下运行中任务这一次的进度（时刻取日志最后修改时间），返回 (这一段的全部采样 [[t, i, n], ...], 这一段的起点)。
 
     一个任务可以分几段各打各的 PROGRESS（如先训练一组、核对，再训练另一组）。进度回退或总步数变了就算换了一段：
@@ -3674,16 +3729,16 @@ def _progress_samples(prog: dict, segs: dict, j: dict, t: float, sus: float = 0.
     return ss, seg
 
 
-def _suspend_track(susp: dict, key: str, j: dict, t: float, *, paused: bool | None = None, prep: bool = False) -> dict:
+def _suspend_track(susp: dict[str, _Suspension], key: str, j: dict, t: float, *, paused: bool | None = None, prep: bool = False) -> _Suspension:
     """累计运行中任务被挂起或处于临时主机非 running 准备阶段的时长。刚发现挂起时，从日志最后更新算起（挂起后日志不再写，最多多算一个日志间隔）；
     刚发现处于准备阶段且尚未有进度时，从 start_ts 起算的准备时长一并扣除，防止进入 running 后把准备期混入已用时长与速度推演（#576）；
     之后相邻两次采集都看到挂起/准备，就把这段间隔记上。同时记下最近一次看到的 log_mtime 与当时累计挂起秒数（log_t / log_s），
     供 _job_times 扣除日志最后更新之后的挂起区间（#339）；记上的一段跨过日志最后更新时，之前那部分同步记进 log_s，
     静默时长只扣日志之后的部分（如首次采到即在准备阶段、准备期里还写过日志，#576 审查）。"""
-    sr = susp.get(key)
+    sr = cast("_Suspension", susp.get(key))  # 缺失或重跑时由下方 created 分支先补齐
     created = not sr or sr.get("start") != j["start_ts"]
     if created:                                              # 新的一次运行（如失败后重跑）：重新计
-        sr = susp[key] = {"start": j["start_ts"], "s": 0.0, "last": None, "t": t}
+        sr = susp[key] = cast("_Suspension", {"start": j["start_ts"], "s": 0.0, "last": None, "t": t})
     mt = j.get("log_mtime")
     if mt and sr.get("log_t") != mt:                        # 必须在累加本轮挂起前记 log_s，使首次发现挂起的那段也算在 log_mtime 之后
         sr["log_t"] = mt
@@ -3726,7 +3781,7 @@ def _samp_sus(seg: dict | None, ts: float) -> float:
     return float(((seg or {}).get("sus_by_t") or {}).get(str(round(ts, 3)), 0.0))
 
 
-def _speeds(ss: list, seg: dict | None = None) -> list:
+def _speeds(ss: Sequence[Sequence[float]], seg: dict | None = None) -> list[list[float]]:
     """相邻两次采样之间的速度（步 / 分钟，扣除区间挂起），供页面画速度曲线。"""
     out = []
     for a, b in zip(ss, ss[1:]):
@@ -3736,7 +3791,7 @@ def _speeds(ss: list, seg: dict | None = None) -> list:
     return out
 
 
-def _recent_rate(ss: list, t: float, seg: dict | None = None) -> float | None:
+def _recent_rate(ss: Sequence[Sequence[float]], t: float, seg: dict | None = None) -> float | None:
     """最近 RECENT 秒内的平均速度（步 / 秒，扣除区间挂起）；有效跨度不足 5 分钟或没有前进时返回 None。"""
     rs = [x for x in ss if t - x[0] <= RECENT]
     if len(rs) >= 2 and rs[-1][1] > rs[0][1]:
@@ -3869,7 +3924,7 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
     return assets, shells, ui_ver
 
 
-def asset_sig() -> tuple:
+def asset_sig() -> tuple[tuple[int, int, int] | None, ...]:
     """前端静态资源与模板源文件的签名（唯一实现），用于静态资源与首屏 HTML 缓存失效（#524）。"""
     return tuple(file_sig(p) for p in _asset_sources())
 
@@ -3921,7 +3976,7 @@ def fill_raw(html: str, slot: str, raw_json: str) -> str:
     return html.replace(f"/*__{slot}__*/null", raw_json.replace("<", "\\u003c"), 1)
 
 
-def fill(html: str, slot: str, data, *, compact: bool = False) -> str:
+def fill(html: str, slot: str, data: Any, *, compact: bool = False) -> str:
     """把页面里的 /*__<slot>__*/null 换成数据（第一处）：数据里的 < 一律写成 \\u003c，任务名、日志里的 </script>、<!-- 都不能让浏览器提前结束脚本。
     DATA 在渲染时填（render_page，HTTP 拆分模式传 compact=True 省去冗余空格）；ME（看板账号，#160）由看板服务发页面时按请求填（serve.Handler._page）。"""
     dump = json.dumps(data, ensure_ascii=False, separators=(",", ":")) if compact else json.dumps(data, ensure_ascii=False)
@@ -3936,7 +3991,7 @@ def render_page_raw(tpl: str, raw_json: str, title: str | None = None, asset_pre
     return html
 
 
-def _normalize_waiting_rows(rows: list) -> list:
+def _normalize_waiting_rows(rows: list[Any]) -> list[Any]:
     """离线导出/渲染 overview.html 时对未规范化的旧快照等待行按唯一实现补齐 state 与 gpu_n（不原地修改入参，#859）。"""
     if not any(isinstance(w, dict) and (w.get("state") not in WAIT_STATE_MAP or w.get("gpu_n") is None) for w in rows):
         return rows
@@ -3956,7 +4011,7 @@ def _normalize_waiting_rows(rows: list) -> list:
     return out
 
 
-def _normalize_run_rows(rows: list) -> list:
+def _normalize_run_rows(rows: list[Any]) -> list[Any]:
     """按唯一实现 users.norm_job_hold 补齐离线快照中 running / external 的布尔 hold 字段，不原地修改输入。"""
     out = None
     for i, j in enumerate(rows):
@@ -4013,7 +4068,7 @@ def _normalize_overview_waiting(data: dict) -> dict:
                 if nitems is not items:
                     if npools is None:
                         npools = list(pool_d["pools"])
-                    npools[i] = {**p, "queue": {**q, "items": nitems}}
+                    npools[i] = {**p, "queue": {**cast(dict, q), "items": nitems}}
         if npools is not None:
             out = {**(out if changed else data), "pool": {**pool_d, "pools": npools}}
     return out
@@ -4062,7 +4117,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
             if not (EP._is_agent_rec(rec) and rec.get("state") == "online"):
                 continue
             hid = rec["host_id"]
-            eph_cfg = EP._agent_host_cfg(rec)
+            eph_cfg = cast("_AgentHost", EP._agent_host_cfg(rec))
             eph_cfg.update({
                 "grace_until": rec.get("grace_until"),
                 "phase": EP.effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until")),
@@ -4107,7 +4162,7 @@ def collect(cfg: dict, out_dir: Path | None = None, use_ssh: bool = True, *, wri
                 continue
             seen_h.add(hid)
             if is_ag_online:
-                eph_cfg = EP._agent_host_cfg(rec)
+                eph_cfg = cast("_AgentHost", EP._agent_host_cfg(rec))
                 eph_cfg.update({
                     "grace_until": rec.get("grace_until"),
                     "phase": EP.effective_phase(rec.get("phase"), online=True, grace_until=rec.get("grace_until")),
