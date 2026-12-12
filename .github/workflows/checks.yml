@@ -68,7 +68,7 @@ jobs:
             "$TMP_VENV/bin/python" -I "$GITHUB_WORKSPACE/tools/check_installed_pkg.py" --repo-root "$GITHUB_WORKSPACE"
             "$TMP_VENV/bin/labmon" --help >/dev/null
           )
-      - name: pyright 三边界试跑观测（权限投影 / 协议解码 / 调度准入，非阻塞）
+      - name: pyright 全仓 48 模块静态类型观测（非阻塞）
         id: pyright-trial
         if: matrix.python-version == '3.11'
         continue-on-error: true
@@ -81,6 +81,8 @@ jobs:
           LABMON_NO_NOTIFY: "1"
           LABMON_NO_KEYCHAIN: "1"
           LABMON_LAN: "off"
+          # 共享 Runner 2 物理核偶发瞬时抢占会导致毫秒级 SmallTest 撞 2s 线，CI 放宽至 2.5 倍（本地仍保持 1.0x 严卡）
+          LABMON_DEADLINE_SCALE: "2.5"
         run: |
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
@@ -155,6 +157,8 @@ jobs:
           LABMON_NO_NOTIFY: "1"
           LABMON_NO_KEYCHAIN: "1"
           LABMON_LAN: "off"
+          # 同步放宽共享 Runner 单例截止时间倍率，降低 CPU 抖动引起的假红
+          LABMON_DEADLINE_SCALE: "2.5"
         run: |
           export LABMON_STATE="$(mktemp -d)"
           export LABMON_HOSTS="$LABMON_STATE/hosts.toml"
