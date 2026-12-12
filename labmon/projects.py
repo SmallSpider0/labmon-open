@@ -43,6 +43,7 @@ from .state import file_sig, load_json, save_json, snapshot, state_dir, state_ro
 
 if TYPE_CHECKING:
     from .config import Actor
+    from .users import Ident
 
     ProjectFiles = dict[str, str | None]
 
@@ -896,7 +897,7 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         for r in regs:
             name = f"{r['host']} {r['root'].rstrip('/')}/{r['jobs']}"
             try:
-                rc, out = W.run_out("rm", r["host"], [r["root"], r["jobs"]], home=r.get("home"),
+                rc, out = W.run_out("rm", r["host"], [r["root"], r["jobs"]], home=r.get("home"), who=cast("Ident | None", who),
                                     **({"expect_project": pid} if own else {}))
             except ConfigError as e:
                 skip.append(f"{name}（{e}）")

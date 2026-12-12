@@ -104,7 +104,7 @@ IDLE_GRACE_S = 5 * 60         # 保活与任务都不在要连续这么久才报
 # user 要用户处理（只有用户能做，或机器出了要人看的事）；agent 只给实验会话（会话自己能处理）；both 两边都要（page 给用户写人话，msg 给会话写操作）
 AUDIENCE = ("user", "agent", "both")
 REG_GONE_S = 2 * STALE_S      # 登记“暂时看不到”不算没了（#614）：在用主机的登记取自它的 worker 状态，比共享盘上的登记文件最多晚 STALE_S，全局快照再晚至多一轮
-REG_KEEP_S = 24 * 3600        # 登记没了（worker rm、快照里这轮没有）的车道再按上次见到的主机留这么久（有活跃队列进程或在跑任务的防闪丢，monitor.toml 写的到期回原主机；无活跃进程与在跑任务的已摘登记（不见满 REG_GONE_S）收起并淘汰，#164、#431、#463）
+REG_KEEP_S = 24 * 3600        # 从快照消失的登记，按上次见到的主机保留车道记忆的常规时限
 
 
 # ---------------- 探针 ----------------
@@ -134,7 +134,8 @@ def _reg_rank_ts(q: dict) -> float:
     return float(ts) if ts is not None else 0.0
 
 
-def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict], dict]:
+def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: set[str] | frozenset[str] = frozenset(),
+               removed: set[tuple[str, str, str]] | frozenset[tuple[str, str, str]] = frozenset()) -> tuple[list[dict], dict]:
     """项目的车道从哪来（#94）：monitor.toml 的 [[queues]] 加上本项目在各主机上的 worker 登记（全局快照的 regs，overview._regs 读的），返回 (队列, 新的 mem)。
     同一条清单（目录 + 清单）以登记为准：主机取登记所在的那台，id 与 label 沿用 monitor.toml 的；只在登记里有的成为新车道，
     id 是「目录末级名/清单」（撞了接目录的短哈希），排在 monitor.toml 的后面，按看板第一次见到的先后（同时见到的按清单路径）编号。
@@ -170,7 +171,17 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
                   **({"reg_home": xhome} if hid == DOMAIN else {}),   # 域每个 worker_home 一份（#671 B4）：config.with_queues 按它补域的合成主机
                   "sleeping": bool(q.get("sleeping")),
                   **({"done_sig": om["done_sig"], "done_act": om.get("done_act")} if keep_done else {})}
-    new.update({k: m for k, m in mem.items() if k not in new and t - m.get("seen", 0) <= REG_KEEP_S})
+    from .queuectl import removed_reg_key
+    active_homes = {x["host"]: x["home"] for x in regs or [] if x.get("state") == "active" and x.get("home") and not x.get("standalone")}
+    static_paths = {list_path(q.get("root"), q.get("jobs")) for q in cfg["queues"] if not q["discover"]}
+    for k, m in mem.items():
+        if k in new:
+            continue
+        hid = m["host"]
+        marker = removed_reg_key(hid, active_homes.get(hid), k)
+        removed_home = marker[1] if hid in active_homes and (marker in removed or m.get("removed_home") == marker[1]) else None
+        if (removed_home and k not in static_paths) or t - m.get("seen", 0) <= REG_KEEP_S:
+            new[k] = {**m, "removed_home": removed_home}
     # 登记视图里一项按 config.reg_key 认（域每块盘一项）：同一个 host 的几项不互相顶
     unread = {reg_key(cast(str, x.get("host")), x.get("home")) for x in regs or [] if x.get("queues") is None}
     home = {reg_key(x["host"], x["home"]): home_key({"id": x["host"], "worker_home": x["home"], "standalone": bool(x.get("standalone"))})
@@ -183,8 +194,8 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
     def live_of(k: str | None, m: dict) -> bool:
         """这一轮登记还在，或暂时看不到（全局快照缺 regs、那台没读到、刚不见不满 REG_GONE_S、同一共享域有 worker 慢的主机）。"""
         rk = reg_key(m["host"], m.get("reg_home"))
-        return (k in found or regs is None or rk in unread or t - (m.get("seen") or 0) < REG_GONE_S
-                or home.get(rk) in lag)
+        return not m.get("removed_home") and (k in found or regs is None or rk in unread
+                or t - (m.get("seen") or 0) < REG_GONE_S or home.get(rk) in lag)
 
     def rh(m: dict) -> dict:
         """车道带的 reg_home（只有域的车道带）：项目这一轮的域盘，没看到时沿用车道自己记的。"""
@@ -207,7 +218,7 @@ def reg_queues(cfg: dict, regs: list[dict] | None, mem: dict, t: float, slow: se
                 lid += "@" + hashlib.sha1(os.path.normpath(m["root"]).encode()).hexdigest()[:6]
             ids.add(lid)
             new[k] = m = dict(m, id=lid)
-        # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（登记没了、已 worker rm 满 REG_GONE_S 为 False，无活跃进程与在跑任务时收起并淘汰，#164、#431、#463；
+        # reg：只在登记里有的车道，收起由 _quiet 判；reg_live：这一轮登记还在（确认撤登记或登记消失满 REG_GONE_S 为 False，收起见 _quiet，#164、#431、#463；
         # 暂时看不到的不误标为已摘，live_of）；reg_sleeping：worker 已将该登记转休眠
         live = live_of(k, m)
         out.append({"id": m["id"], "host": m["host"], "root": m["root"], "jobs": m["jobs"], "reg": True, "reg_t": m.get("reg_t"), "reg_live": live,
@@ -233,9 +244,12 @@ def lanes_cfg(cfg: dict, glob_snap: dict, sd: Path, t: float, save: bool = True,
     """这一轮采集用的配置：按全局快照的登记拼好车道（reg_queues），并统一按项目级可用算力范围（projects.compute_scope，#417）收口主机列表（config.with_queues）。
     sd：项目状态目录（.labmon/，reg_lanes.json 在这里）；save=False 只看不记（labmon check）；apply_scope=False 保留 monitor.toml 原写主机供 labmon check 校验权限。"""
     f = sd / "reg_lanes.json"
+    from .queuectl import removed_regs
+    regs = glob_snap.get("regs")
+    filtered, removed = removed_regs(regs or [], t, grace=REG_GONE_S)
     with _state_lock(f):
         slow = {str(e["id"]) for e in glob_snap.get("hosts") or [] if e.get("id") and e.get("worker_slow")}
-        qs, mem = reg_queues(cfg, glob_snap.get("regs"), load_json(f, {}) or {}, t, slow)
+        qs, mem = reg_queues(cfg, filtered if regs is not None else None, load_json(f, {}) or {}, t, slow, removed)
         if save:
             save_json(f, mem)
     scope_hosts: list[str] | None = None
@@ -439,13 +453,14 @@ def _sleeping_of(q: dict, raw: dict | None) -> bool:
     return bool(q.get("reg_sleeping"))
 
 
-def _quiet(q: dict, raw: dict | None, returned: bool, t: float) -> bool:
+def _quiet(q: dict, raw: dict | None, returned: bool, t: float, *, stale: bool = False) -> bool:
     """不是 monitor.toml 写明的车道（只在登记里有的、通配符自动发现的）收不收起（#117、#164、#431、#463）：
     - 这一轮没有这条清单的数据（刚登记、探针还没读到）：不收；
     - 探针已确认休眠短路（raw.sleeping）或已归还且确认全跑完短路（readonly_done）：立即收起；
+    - 已摘登记且仅有失联缓存：立即收起；
     - 队列进程还在跑（已归还无代读除外）：不收；
     - 清单里还有在跑的任务：不收；
-    - 已摘登记（worker rm，不见满 REG_GONE_S，reg_live 为 False）且无锁、无在跑任务（即便磁盘残留废弃清单仍有 queued/failed 行或目录已删导致 jobs_err）：立即收起；
+    - 已摘登记（reg_live 为 False）且无锁、无在跑任务（即便磁盘残留废弃清单仍有 queued/failed 行或目录已删导致 jobs_err）：立即收起；
     - 清单里还有排队的任务（现场读到的待办优先于任何旧休眠标记）：不收；
     - 其余情况下若已休眠（含算力池休眠）：立即收起；
     - 探针正文读取失败（jobs_err）：对在管清单与自动发现队列不误判为空清单或已跑完而收起；
@@ -454,14 +469,15 @@ def _quiet(q: dict, raw: dict | None, returned: bool, t: float) -> bool:
     - 其余（在用主机上登记还在、有任务的，或有失败任务的，或自动发现的）：最后一次活动早于 hide_done_hours 的收起。"""
     if raw is None:
         return False
-    if raw.get("sleeping") or raw.get("readonly_done"):
+    removed = q.get("reg") and not q.get("reg_live", True)
+    if raw.get("sleeping") or raw.get("readonly_done") or (removed and stale):
         return True
     if raw.get("lock_alive") and not (returned and not q.get("read_via")):
         return False
     jobs = QUEUE_PARSERS[q["type"]](raw, t)[1]
     if any(j["status"] == "running" for j in jobs):
         return False
-    if q.get("reg") and not q.get("reg_live", True):
+    if removed:
         return True
     if any(j["status"] == "queued" for j in jobs):
         return False
@@ -487,7 +503,7 @@ def _is_done_lane(q: dict, raw: dict | None, returned: bool, t: float) -> bool:
     return bool(jobs) and all(j["status"] == "done" for j in jobs)
 
 
-def _lane_specs(cfg: dict, raw_by_host: dict, t: float) -> tuple[list[dict], float, list[dict]]:
+def _lane_specs(cfg: dict, raw_by_host: dict, t: float, *, stale_hosts: set[str] | frozenset[str] = frozenset()) -> tuple[list[dict], float, list[dict]]:
     """配置里的队列 → 车道规格、收起的车道里最晚的一次活动（_no_work 用；没有收起的为 0）、收起的只在登记里有的车道 [{host, root, queue, last, sleeping}]
     （快照的 quiet：项目「管理」抽屉逐条清单里不列这些，#121、#164；last 是最后一次活动，没有为 0；sleeping：worker 已转休眠）。
     通配符队列按探针发现的清单展开；展开出的与只在登记里有的车道按 _quiet 收起，monitor.toml 写明的一直显示。
@@ -499,7 +515,7 @@ def _lane_specs(cfg: dict, raw_by_host: dict, t: float) -> tuple[list[dict], flo
     def keep(q: dict, raw: dict | None) -> None:
         nonlocal last
         ret = bool(returned[q["host"]])
-        if _quiet(q, raw, ret, t):
+        if _quiet(q, raw, ret, t, stale=(q.get("read_via") or q["host"]) in stale_hosts):
             act = _last_act(q, raw) if raw else 0.0
             last = max(last, act)
             if q.get("reg"):
@@ -565,7 +581,8 @@ def _sync_returned_done(cfg: dict, raw_by_host: dict, sd: Path, t: float) -> Non
 
 def _prune_dead_reg_lanes(cfg: dict, probes: dict, sd: Path, t: float) -> None:
     """采集收尾及时淘汰 reg_lanes.json（#431）：对本轮已确认 reg=True、reg_live=False、
-    本轮实时探针（probes[src][0]）读到结果且被 _quiet() 收起的条目直接移除，使其下一轮彻底退出 queues/explicit_jobs 与范围外主机探测。"""
+    本轮实时探针读到结果且被 _quiet() 收起的条目直接移除，使其下一轮退出 queues/explicit_jobs 与范围外主机探测。
+    失联期间收起的车道先留登记记忆，主机恢复时仍能探测并展示确实在跑的任务。"""
     f = sd / "reg_lanes.json"
     if not f.exists():
         return
@@ -1318,7 +1335,8 @@ def _lanes(cfg: dict, snap: dict, state: dict, raw_by_host: dict, t: float, glob
             "pool_map": all_pm,
             "all_hosts": all_hs,
             "wst": {e["id"]: e for e in (glob_snap or {}).get("hosts") or [] if e.get("id")}}   # 工作台快照里各台（共享车道按池内各台的状态合，_shared_view）
-    specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t)
+    stale_hosts = {h["id"] for h in snap["hosts"] if h.get("stale")}
+    specs, quiet, snap["quiet"] = _lane_specs(cfg, raw_by_host, t, stale_hosts=stale_hosts)
     work["lane_host"] = {q["id"]: q.get("host") for q in specs}
     for q in specs:
         _lane(q, cfg, snap, raw_by_host, work, t)

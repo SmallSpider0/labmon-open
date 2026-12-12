@@ -51,7 +51,7 @@ from . import users as U
 from . import waits as WA
 from .caps import caps_of_entry, host_caps
 from .projects import archived_rows, registered
-from .collect import eta_by_progress, write_page
+from .collect import REG_GONE_S, eta_by_progress, write_page
 from .config import DOMAIN_LABEL, POOL, POOL_LABEL, STALE_S, ConfigError, reg_key, active_hosts, all_hosts, expire_sched, fleet_server_for_host, fmt_time, home_host, home_key, host_kind, host_owner, host_platform, host_pool, host_share, host_shared_users, host_transport, host_users, is_personal_host, is_pool_id, is_public_standalone, is_scm_managed_host, member_owner, parse_time, pause_by, pick_color, pool_id_of, pools, relaunch_state, sched, shell_path, stopped_blocks_relaunch, user_hosts
 from .health import container_step, host_down_event_msg, host_down_why, lease_deadline, lease_due, lease_end, link_step
 from .records import EVENT_CATS, EVENT_KINDS, log_events, told
@@ -1563,6 +1563,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
         _regs(hosts, {k: v for k, v in by.items() if k in hcfg}, got, old, t, fleet_cfg) + eph_regs,
         t,
     )
+    regs, _ = QCTL.removed_regs(regs, t, grace=REG_GONE_S, confirm=True)
     pm: dict = {}
     try:
         pm = pools()
@@ -1604,6 +1605,7 @@ def collect(projects: list[dict] | None = None, use_ssh: bool = True, *, write_h
     snap_path = sd / "snapshot.json"
     with _state_lock(snap_path):
         QCTL.merge_recent_regs(snap["regs"], t, prune=False)
+        snap["regs"], _ = QCTL.removed_regs(snap["regs"], t, grace=REG_GONE_S)
         save_json(snap_path, snap)
     if write_html:
         write_page("overview.html", snap, sd / "index.html")
