@@ -1452,7 +1452,7 @@ function tlTick() {
     const {t0, t1} = tlRange(), span = t1 - t0, sh = t0 - pb.t0;
     if (Math.abs(span - pb.span) <= span * 1e-9 && Math.abs(sh) <= pb.k * span * TL_OV_USE) {
       tlPan(box, -TL.g.PW * sh / span);
-      const rg = document.querySelector?.("#tlbar .tl-rng"); if (rg) rg.textContent = `${ts(t0)} – ${ts(t1)}`;
+      const rg = document.querySelector?.("#tlbar .tl-rng"); if (rg) { rg.textContent = `${ts(t0)} – ${ts(t1)}`; rg.parentElement._tlh = null; }
       return;
     }
   }
@@ -1649,13 +1649,13 @@ const TL_DEFS = `<defs><pattern id="hatch" width="6" height="6" patternUnits="us
   <pattern id="hatchw" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--warn)" fill-opacity=".12"/><line x1="0" y1="0" x2="0" y2="5" stroke="var(--warn)" stroke-width="2" stroke-opacity=".6"/></pattern></defs>`;
 // 画一张时间线：rows [{h 行高, draw(y, h, c) → 绘图区里的 SVG, lab(y, h, c) → 左栏行名与右边距的 SVG（可省）, sep 一组的开头（上面画一条贯通的分隔线，第一行不画）}]，
 // c 是坐标换算 {t0, t1, vt0, vt1, W, L, R, PW, narrow, X, cl, win, vwin, seen}；o.markers [{label, ts}] 里程碑（视图之外的在右上角提示），o.seen 收集图上出现了哪些画法（图例只列这些，按可视窗口 vt0/vt1 与 vwin 判定，避免过画缓冲污染），
-// o.under(c) 画完各行后调、结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
+// 可选的 measure(y, h, c, visible) 先按锁定后的行高计算几何，返回值交给本行 draw。o.under(c, band) 的结果压在各行下面。TL.g 记下布局给拖动、缩放换算。
 // 多画（#650）：o.ov = k 时绘图区左右各多画 k 个窗口宽，给 draw、under 的 c 换成多画的范围（t0、t1、L、PW、cl、win 都按它，X 不变；vt0、vt1 仍是看的窗口），
 // lab 拿看的窗口。绘图区的东西（刻度、行的 draw、under、里程碑与现在线）各包在裁到绘图区的 <g class="tl-pan"> 里，之后只挪不画时改它们的平移（tlPan）。
 // 图分成几块，各包一层 <g data-tp>：裁剪框 cp、刻度线 ax 与刻度字 al、压在下面的 un、每行的 l<序号>（lab）与 r<序号>（draw）、里程碑与现在线 mk、视图外的提示 ms；
 // 行的纵向位置、分隔线与组底色是骨架，只随结构签名（总高、左栏宽、各行的键、高与分组）变。o.out 给了就填 {sig, W, H, parts: [[块, 串或 null]], part}：
-// o.band（[上, 下]，图内坐标）给了时只画与它相交的行，别的行为 null：o.prev 等于这次的签名时（part 为真）留着页面上的、返回 null；
-// 签名变了照样返回整张，只是带外的行先空着（tlShow 记成没画，之后进了带或松手再补）。项目页有 o.under（依赖连线要各行的条位置）时不分带
+// o.band（[上, 下]，图内坐标）给了时只画与它相交的行，别的行为 null：带外留着页面上的。o.prev 等于这次的签名时（part 为真）只填各块、返回 null；
+// 签名变了照样返回整张，只是带外的行先空着（tlShow 记成没画，之后进了带或松手再补）
 function tlSvg(box, rows, o = {}) {
   const {t0, t1} = o.range || tlRange(), now = TL.cfg.now(), seen = o.seen || new Set();
   for (const r of rows) if (r.key) r.h = tlLockRow(r.key, r.h);
@@ -1677,8 +1677,7 @@ function tlSvg(box, rows, o = {}) {
   const ys = [];
   let y = top, sig = `${H}|${L}|${o.grpBar ? 1 : 0}`;
   rows.forEach((r, i) => { const g = rowGap(r, i); y += g; ys.push(y); y += r.h; sig += `|${r.key ?? i}:${r.h}:${g}:${r.sep ? 1 : 0}:${r.grp ?? ""}:${r.grpCls ?? ""}`; });
-  // 只画看得见的行：项目页的依赖连线（o.under）要各行的条位置，照旧各行都画
-  const bd = !!(o.band && !o.under), part = bd && o.prev === sig, [b0, b1] = o.band || [];
+  const bd = !!o.band, part = o.prev === sig, [b0, b1] = o.band || [];
   const tickLab = (x, y, lab, sty, pos) => `<text class="tl-tick tl-tick-${pos}" x="${x}" y="${y}" text-anchor="middle" style="${sty}">${lab}</text>`;
   let ax = "", al = "";
   for (const t of tk.out) {
@@ -1689,9 +1688,11 @@ function tlSvg(box, rows, o = {}) {
     al += (dual ? tickLab(X(t), top - 6, lab, sty, "top") : "") + tickLab(X(t), H - 3, lab, sty, "bot");
   }
   const vis = (r, i) => !bd || (ys[i] + r.h >= b0 && ys[i] <= b1);
-  const rs = rows.map((r, i) => vis(r, i) ? r.draw(ys[i], r.h, cb) : null);
+  // 带外也要量端点，跨带的线与传递边判定都依赖整张图。行名和绘图区只拼带内的。
+  const measures = rows.map((r, i) => r.measure?.(ys[i], r.h, cb, vis(r, i)));
+  const rs = rows.map((r, i) => vis(r, i) ? r.draw(ys[i], r.h, cb, measures[i]) : null);
   const ls = rows.map((r, i) => vis(r, i) ? (r.lab ? r.lab(ys[i], r.h, c) : "") : null);
-  const un = o.under ? o.under(cb) : "";     // 压在各行下面的（项目页的依赖连线：行里把条的位置记进 c，画完各行再连，插到各行前面，条盖住线）
+  const un = o.under ? o.under(cb, o.band) : "";
   const ms = o.markers || [], off = ms.filter(m => m.ts > t1);
   let mk = "", mo = "";
   if (ms.some(m => m.ts >= t0 && m.ts <= t1)) seen.add("marker");
@@ -1738,12 +1739,25 @@ function tlShow(box, rows, o = {}) {
   const busy = tlBusy(), seen = new Set(busy && TL.seen || []), more = o.more || "", out = {}, B = tlBuf(), range = {t0: B.t0, t1: B.t1}, span = B.t1 - B.t0, ov = B.k;
   const ok = !!box._tle && box._tlm === more;
   const html = tlSvg(box, rows, {markers: o.markers, seen, under: o.under, lw: o.lw, sepGap: o.sepGap, grpBar: o.grpBar, range, ov,
-    band: busy && ok ? tlBand(box) : null, prev: ok ? box._tls : null, out});
+    band: busy ? tlBand(box) : null, prev: ok ? box._tls : null, out});
   if (ok && box._tls === out.sig) {
     if (box._tlW !== out.W) { const sv = box._tle.get(""); sv.setAttribute("viewBox", `0 0 ${out.W} ${out.H}`); sv.setAttribute("width", out.W); box._tlW = out.W; }
     for (const [k, s] of out.parts) if (s != null && box._tlp.get(k) !== s) { box._tle.get(k).innerHTML = s; box._tlp.set(k, s); }
   } else if (box._tlh !== html + more) {          // 图没变（开关抽屉、点浮窗）就不动它（#602）；box 换了新的（换页、整块重画）照画
-    box.innerHTML = html + more;
+    // 行增减或图下注记变化时也保留 SVG 根，重建内部骨架后重新索引各块。
+    const root = box._tle?.get("");
+    if (root && root.parentNode === box && MORPH_OK && html) {
+      const t = document.createElement("template");
+      t.innerHTML = html + more;
+      const next = t.content.firstElementChild;
+      if (next && next.nodeName.toLowerCase() === "svg") {
+        for (const attr of ["viewBox", "width", "height"]) root.setAttribute(attr, next.getAttribute(attr));
+        root.replaceChildren(...next.childNodes);
+        next.remove();
+        while (root.nextSibling) root.nextSibling.remove();
+        box.appendChild(t.content);
+      } else box.innerHTML = html + more;
+    } else box.innerHTML = html + more;
     const sv = box.querySelector?.("svg"), els = [...(box.querySelectorAll?.("[data-tp]") || [])];
     box._tls = out.sig; box._tlm = more; box._tlW = out.W; box._tlp = new Map(out.parts);
     box._tle = sv && els.length === out.parts.length ? new Map([["", sv], ...els.map(e => [e.dataset.tp, e])]) : null;
@@ -1764,7 +1778,11 @@ function tlShow(box, rows, o = {}) {
     if (key._tlh !== h) key.innerHTML = key._tlh = h;     // 拖着时每帧都调：没变不写
     key.classList.toggle("open", TL.key);
   }
-  const bar = document.getElementById("tlbar"); if (bar) bar.innerHTML = tlBar();     // 项目页随后在前面接筛选按钮，照旧每次整写
+  const bar = document.getElementById("tlbar");
+  if (bar) {
+    const h = (o.pre || "") + tlBar();
+    if (bar._tlh !== h) { morphHtml(bar, h); bar._tlh = h; }
+  }
   return seen;
 }
 const tlSw = (svg, w = 22) => `<svg width="${w}" height="12" viewBox="0 0 ${w} 12">${svg}</svg>`;     // 图例里的小样例

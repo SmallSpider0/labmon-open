@@ -21,6 +21,7 @@ const MODULES = [
   "./checks/manage.js",
   "./checks/project.js",
   "./checks/timeline.js",
+  "./checks/ui_perf.js",
   "./checks/common.js",
   "./checks/account.js",
   "./checks/ephemeral.js",
