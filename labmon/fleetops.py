@@ -249,8 +249,9 @@ def busy() -> dict[str, str]:
 
 
 def _created(j: dict) -> str:
-    """平台作业的创建时间给人看：createTime 文字 → 时刻 → 与别处一致的 MM-DD HH:MM。"""
-    return fmt_time(parse_time(j["createTime"]))  # pyright: ignore[reportGeneralTypeIssues]  存量调用未处理创建时间解析失败返回的 None
+    """平台作业的 createTime 或开机记录的 created 按 MM-DD HH:MM 展示，无法解析时显示破折号。"""
+    ts = parse_time(j.get("createTime", j.get("created")))
+    return fmt_time(ts) if ts is not None else "—"
 
 
 def _op_event(ev: str, st: dict, tail: str) -> None:
@@ -1091,11 +1092,17 @@ def _find_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], None
         cs = cands(cli.jobs(s["job"]))
     if not cs:
         return None, [], f"平台上没有运行中的 {s['job']}（{s['pool']}）", True
+    missing_id = False
     for j in cs:
+        if j.get("id") in (None, ""):
+            missing_id = True
+            continue
         human()
         roles = cli.roles(j["id"])
         if P.roles_port_ok(roles, s["port"]):
             return j, roles, None, False
+    if missing_id:
+        return None, [], f"运行中的 {s['job']} 缺少作业 id，没法核对端口", False
     return None, [], f"运行中的 {s['job']} 端口映射都不是 22→{s['port']}", False
 
 
@@ -1290,7 +1297,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
         cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None))
         for j in running:
             jid = j.get("id")
-            if jid in found_ids or j.get("taskName") in own:
+            if jid is None or jid == "" or jid in found_ids or j.get("taskName") in own:
                 continue
             row_user = FB.job_platform_user(j)
             row_uid = FB.job_platform_user_id(j)
@@ -1316,7 +1323,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 meta["platform_user_id"] = row_uid
             try:
                 r.human()
-                roles = cli.roles(jid)  # pyright: ignore[reportGeneralTypeIssues]  平台作业行可能缺少 id，原逻辑直接请求角色
+                roles = cli.roles(jid)
                 d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
                 ip = d.get("ip")
                 p22 = (d.get("ports") or {}).get("22")
@@ -1725,7 +1732,16 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
         return j, why, False
     if not js:
         return None, f"平台上没有 {s['job']}（{s['pool']}）的作业", False
-    return max(js, key=lambda j: parse_time(j["createTime"])), None, True  # pyright: ignore[reportGeneralTypeIssues]  存量排序未处理创建时间解析失败返回的 None
+    if len(js) == 1:
+        latest = js[0]
+    else:
+        dated = [(ts, j) for j in js if (ts := parse_time(j.get("createTime"))) is not None]
+        if not dated:
+            return None, f"同名作业 {s['job']} 的创建时间都无法识别，没法确定最近一次作业", False
+        latest = max(dated, key=lambda pair: pair[0])[1]
+    if latest.get("id") in (None, ""):
+        return None, f"{s['job']} 缺少作业 id，没法克隆", False
+    return latest, None, True
 
 
 def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float) -> None:
@@ -1806,6 +1822,8 @@ def submit_job(r: _Run, cli: P.Client, key: str, c: dict, name: str, pool: str, 
         cands = [x for x in cli.jobs(name) if x.get("id") not in before and x.get("taskName") == name and x.get("poolName") == pool]
         for x in cands:
             if _running(x):
+                if x.get("id") in (None, ""):
+                    raise P.PlatformError(f"运行中的 {name} 缺少作业 id，没法确认新作业")
                 return x
         for x in cands:
             if _job_active(x):
@@ -2279,12 +2297,14 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human: Callable[
     """平台上运行中、看板没登记的作业占的端口（各取一次详情，每次隔几秒）：挑端口时避开。note(文字)：进度写给页面看。
     gpus_out：可选 dict，顺带写入各未登记作业从 roles 读到的 GPU 卡数汇总（零额外平台请求，供 _new_job 复核多卡配额）；
     probed_out：可选 set，记录已调用过 cli.roles 的作业 ID，避免配额复核阶段重复查询同一作业。"""
-    known = {e.get("job_id") for e in boot().values()}
+    known = {e["job_id"] for e in boot().values() if e.get("job_id") not in (None, "")}
     own = {h.get("platform_job") for h in active_hosts() if h.get("platform_job")}
     todo = [j for j in jobs if _running(j) and j.get("id") not in known and j.get("taskName") not in own]
     out = []
     for k, j in enumerate(todo, 1):
-        note(f"读第 {k}/{len(todo)} 个未登记作业（{j.get('taskName')}）的端口")
+        if j.get("id") in (None, ""):
+            raise P.PlatformError("运行中的未登记作业缺少 id，没法核对已占用的端口")
+        note(f"读第 {k}/{len(todo)} 个未登记作业（{j.get('taskName') or j['id']}）的端口")
         human()
         roles = cli.roles(j["id"])
         for role in roles:
@@ -2358,8 +2378,8 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
     after = max(0, n - (old_gpus if old else 0)) + final_gpus
     if lim is not None and after > lim:
         raise P.PlatformError(f"{'专用' if priv else '公用'}池运行中 {n} 卡（上限 {lim} 卡），再开 {final_gpus} 卡会超（开完 {after} 卡）；什么都没动")
-    job = FB.job_name(name, FB.taken_jobs(cfg, old["job"] if old else None,
-                                          [j.get("taskName") for j in jobs if _running(j) and (not oj or j.get("id") != oj.get("id"))]))  # pyright: ignore[reportGeneralTypeIssues]  平台作业缺少 taskName 时列表可能含 None
+    running = [j["taskName"] for j in jobs if j.get("taskName") and _running(j) and (not oj or j.get("id") != oj.get("id"))]
+    job = FB.job_name(name, FB.taken_jobs(cfg, old["job"] if old else None, running))
     nodes = FB.pool_nodes(cfg, pl)
     unlisted_gpus: dict[str, int] = {}
     probed_ids: set[str] = set()
@@ -4196,7 +4216,7 @@ def show_boot(sid: str | None = None) -> int:
         role = (c.get("cloneTaskRoleVOList") or [{}])[0]
         print(f"{e.get('holder', '?'):<5} {k:<12} {e.get('pool', '—')}  镜像 {e.get('image', '—')}  端口 {e.get('ports', {})}"
               f"  {e.get('cpu', '—')} 核 / {e.get('memory', '—')} GB / {e.get('disk', '—')} GB / {e.get('gpu', '—')} 卡"
-              f"  作业 {fmt_time(parse_time(e['created'])) if e.get('created') else '—'} 创建  来源 {e.get('src')} {fmt_time(e.get('t', 0))}")  # pyright: ignore[reportGeneralTypeIssues]  存量调用未处理非空创建时间解析失败的情况
+              f"  作业 {_created(e)} 创建  来源 {e.get('src')} {fmt_time(e.get('t', 0))}")
         if sid:
             print(json.dumps({k2: v for k2, v in e.items() if k2 != "clone"}, ensure_ascii=False, indent=2))
             if c:

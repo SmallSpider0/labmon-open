@@ -34,7 +34,7 @@ import time
 import tokenize
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, cast
 
 from . import agent as AG
 from . import caps as CP
@@ -49,16 +49,9 @@ from .state import snapshot
 from .worker import queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]
 
 if TYPE_CHECKING:
-    from .config import SshRunner
-
     _DocOwner = ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
 
-    class _TimedSSH(Protocol):
-        def __call__(self, h: dict, cmd: str, /, *, timeout: float | None) -> tuple[int, str]: ...
-
     _RunSSH = Callable[[dict, str], tuple[int, str]]
-    # link.op 还会转交声明了必填 stdin 的回调，清理和重置的原调用只传主机和命令。
-    _CleanupSSH = _RunSSH | SshRunner
     _HomeKey = tuple[Literal["shared"], str] | tuple[Literal["host"], str, str]
     # 沿用 agent 已导入的身份类型，保持 users 的延迟导入。
     _Ident = AG.U.Ident
@@ -880,8 +873,7 @@ def stop_managed_worker(h: dict, reason: str, *, ssh_fn: _RunSSH | None = None, 
     hd = shell_path(f"{hc['worker_home'].rstrip('/')}/hosts/{hid}")
     tag = f"auto:{reason}"
     cmd = f"{w} stop --host {shlex.quote(hid)}; rc=$?; mkdir -p {hd} && printf '%s %s\\n' {shlex.quote(tag)} \"$(date '+%F %T')\" > {sf}; exit $rc"
-    run = ssh_fn or ssh
-    return cast("_TimedSSH", run)(hc, cmd, timeout=timeout) if ssh_fn is None else run(hc, cmd)
+    return ssh(hc, cmd, timeout=timeout) if ssh_fn is None else ssh_fn(hc, cmd)
 
 
 def _cleanup_candidates(hid: str, *, home: str | None = None, skip: Iterable[str] = (), target: dict | None = None) -> tuple[list[dict], str | None, str | None]:
@@ -923,14 +915,13 @@ def _cleanup_candidates(hid: str, *, home: str | None = None, skip: Iterable[str
     return cands, home, None
 
 
-def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = (), ssh_fn: _CleanupSSH | None = None, target: dict | None = None,
+def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = (), ssh_fn: _RunSSH | None = None, target: dict | None = None,
                   timeout: float | None = 15) -> tuple[bool, str]:
     """清除远端/共享盘上 hosts/<hid>/stopped 停用标记（#236，切换接入调度/恢复拉起时调用）：
     - 绝不推送或替换 worker 代码，仅执行单条轻量 rm -f；
     - 代办候选统一经 _cleanup_candidates 选择（目标主机优先，连不上时共享盘主机回退同 worker_home 在用主机，独立机严格只连自身）；
     - 返回 (是否清理成功, 说明或原因)，不抛错阻塞开启。"""
     LS.need("清除停用标记")
-    run = ssh_fn or ssh
     cands, home, err = _cleanup_candidates(hid, home=home, skip=skip, target=target)
     if err or not home:
         return False, err or f"不知道 {hid} 的 worker 目录"
@@ -945,7 +936,7 @@ def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = ()
             last_err = msg
             continue
         try:
-            rc, out = cast("_TimedSSH", run)(cand, cmd, timeout=timeout) if ssh_fn is None else run(cand, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
+            rc, out = ssh(cand, cmd, timeout=timeout) if ssh_fn is None else ssh_fn(cand, cmd)
         except (OSError, subprocess.TimeoutExpired) as e:
             last_err = f"{cand['id']}：{e}"
             continue
@@ -958,7 +949,7 @@ def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = ()
 
 
 def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = False, skip: Iterable[str] = (),
-                    ssh_fn: _CleanupSSH | None = None, target: dict | None = None, clear_queues: dict | None = None) -> tuple[bool, str]:
+                    ssh_fn: _RunSSH | None = None, target: dict | None = None, clear_queues: dict | None = None) -> tuple[bool, str]:
     """清理共享盘上 hosts/<hid>/overrides.json：借用归还连不上目标机时删整份（borrow_only=False）；
     换人或开机接成自用主机时只清遗留借用指令 guest 与 target=borrow 的 deadline（borrow_only=True，保留其它主机级指令）。
     clear_queues 非空时在同一条 ssh 中顺带清理 hosts/<hid>/queues 遗留登记与旧 sched.json（#224，一条连接不加额外 ssh）。
@@ -989,7 +980,7 @@ def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = Fa
         cmd = f"{shlex.quote(c['python'])} -c {_clear_borrow_cmd(ovr)}" if borrow_only else f"rm -f {shell_path(ovr)}"
         if q_extra:
             cmd = f"{cmd} && {shlex.quote(c['python'])} -c {q_extra}"
-        rc, out = run(c, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
+        rc, out = run(c, cmd)
         if rc == 0:
             if borrow_only:
                 m = re.search(r"ok (\d+)", out or "")
@@ -1076,7 +1067,7 @@ def _reset_hist_cmd(home: str, project: str, tag: str | None = None, name: str |
 
 
 def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name: str | None = None,
-               all_tags: bool = False, ssh_fn: _CleanupSSH | None = None) -> list[dict]:
+               all_tags: bool = False, ssh_fn: _RunSSH | None = None) -> list[dict]:
     """向目标主机所在的 worker_home 原子写入历史峰值水印（#300/#784）：
     - 按 config.home_key 分组去重，同一共享盘只写一次；独立主机各自独立写入；
     - 组内优先挑全局快照里在线且 worker 运行中的主机，SSH 不可达（rc == 255）顺延试下一台；
@@ -1115,7 +1106,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
                     break
                 continue
             cmd = f"{shlex.quote(cand['python'])} -c {_reset_hist_cmd(cand['worker_home'], project, tg, nm, all_tags=all_tags)}"
-            rc, out = run(cand, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
+            rc, out = run(cand, cmd)
             if rc == 0:
                 for ln in reversed((out or "").splitlines()):
                     ln = ln.strip()
