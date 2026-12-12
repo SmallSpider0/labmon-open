@@ -648,10 +648,12 @@ class BoardTest(_Base):
         # 连不上看板：退避重试；过了门槛（config.stale_limit，测试换成 0.5 秒）只往 stderr 提示一次、不退出（#154）；
         # 连着满 WAIT_OFFLINE_MAX_S（测试换成 1.5 秒）才以 server_unreachable 告警退出 1，写着马上重挂
         self.servers(f"http://127.0.0.1:{closed_port()}")
-        out, err, slept = io.StringIO(), io.StringIO(), []
-        real = time.sleep
+        out, err, slept, clock = io.StringIO(), io.StringIO(), [], [1000.0]
+        fake = mock.Mock(wraps=time)
+        fake.time.side_effect = lambda: clock[0]
+        fake.sleep.side_effect = lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + 0.35))
         with mock.patch.object(M, "stale_limit", lambda *a: 0.5), mock.patch.object(M, "WAIT_OFFLINE_MAX_S", 1.5), \
-                mock.patch.object(M.time, "sleep", lambda s: (slept.append(s), real(0.3))), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                mock.patch.object(M, "time", fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(M.cmd_wait(str(self.cfg)), 1)
         self.assertIn("[server_unreachable] 连不上看板服务已", out.getvalue())
         self.assertIn("马上重挂 labmon wait", out.getvalue())
