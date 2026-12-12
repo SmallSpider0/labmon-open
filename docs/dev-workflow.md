@@ -57,7 +57,16 @@
 ### 流程总览与项目介绍页维护
 
 - **[`docs/workflow.html`](workflow.html)** 是给人看的一页流程图，随仓库分发，可在本地浏览器打开。它只概括「怎么开发」到「部署到本机看板」几节、`docs/interactions.md`、`.github/` 模板与 SKILL，和它们不一致时以规则文档为准。改工作流的提交（PR 或直接提交 main）同步改 `docs/workflow.html`，走 PR 的审查一并核对；把改动落到 main 的 agent 核对同一提交的 HTML 与文档一致；HTML 随源码分发，无需外部发布。
-- **[`docs/intro.html`](intro.html)** 是给人（维护者与组里用 labmon 的人）看的一页图文介绍，随仓库分发，可在本地浏览器打开。正文写 labmon 是什么、各部分怎么配合、看板上各块的意思、告警该怎么办、日常怎么用；关键算法（准入、放行顺序（公平份额、屏障与回填）、推演、依赖、估计与时长、按进度估结束、CPU 与读写、借用、拉取与外援（共享清单）、保活、续租、掉线判定）每节一张示意图，细节折叠。它只概括 `docs/` 与 SKILL，和它们或代码不一致时以它们为准；页头写“内容随当前源码版本维护”，不写提交号。改了用户看得到的功能或关键算法的 PR（含改行为的修复）同步改 `docs/intro.html`：说法、示意图、折叠里的数字；PR 模板有一项勾选，审查一并核对；只改内部实现、页面上看不出差别的不用改。交付方式同 `workflow.html`：HTML 随源码分发。
+
+**帮助文档分三层**。同一规则只在规格书写全，其他层按读者需要概括并指向原文。
+
+- [`labmon/overview_js/help.js`](../labmon/overview_js/help.js) 供 30 秒就地上手，说明当前能做什么、从哪里操作。
+- [`docs/intro.html`](intro.html) 是随源码分发的用户图文导览。用短要点解释架构、看板、日常操作和告警处理，关键算法每节一张示意图，必要数字折叠。页头写“内容随当前源码版本维护”，不写提交号。不要塞入 `#NNN` 单号、像素值或补丁括号。
+- `docs/*.md` 是完整权威规格书，按主题写清行为、权限、算法、阈值和例外。发现帮助与实现不一致时，先对照规格核实原因。
+
+改用户可见功能或关键算法（含修复）时，同 PR 按[审查清单第 4 条](#审查清单18-条)核对介绍页。纯内部重构不影响使用时无需改帮助。改动落到 main 的 agent 核对随源码分发的 HTML。
+
+**定期图文巡检**。按里程碑或每季度随[兼容代码到期清理](concepts.md#现有的兼容代码)通读整页介绍，对照当前入口、规格与实现逐节核对 SVG 图元、图注、短要点、折叠数字和链接，删掉过期说明并修正旧图。
 
 ### 事先同意的事与要等维护者的事
 
@@ -129,21 +138,21 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
 
 ### 角色与模型强度表
 
-按发起派工的环境选下面对应的列，分档、分工和检查点共用。GitHub 上的 Codex PR 审查单独触发，不走子 agent 选型。
+按发起派工的环境选下面对应的列，分档、分工和检查点共用。GitHub 上的 Codex PR 审查单独触发，不走子 agent 选型。为节省额度，Codex 派工默认用 `gpt-6.2-sol`，仅极难的第 4 档架构设计或独立红队按需用 `gpt-6.3-astra`。
 
 | 角色 | Antigravity 模型 / 强度（默认 Gemini 池） | Codex 模型 / 推理强度（默认选择） |
 |---|---|---|
 | Swarm `monitor`（防卡顿） | `gemini-3.8-flash-low` | — |
-| 分诊子代理（Triage，按需只读，单条或整批审完即回收） | `gemini-3.8-flash-medium`（复杂查重/边界用 `gemini-4-neon-medium`） | `gpt-6.1-sol` medium |
-| 机械活、查状态、纯文档（第 1 档文档小修） | `gemini-3.8-flash-medium` | `gpt-6.1-sol` medium |
-| 部署（每批一个） | `gemini-3.8-flash-medium` 跑[部署脚本](#部署到本机看板完整步骤)；手工走七步用 `gemini-4-neon-medium` | `gpt-6.1-sol` low 跑脚本；手工走七步用 `gpt-6.1-sol` medium |
-| 总控（`coordinator`） | `gemini-4-neon-medium` | `gpt-6.1-sol` medium |
-| 修小阻塞（审查已给出修法，1–2 处明确改动） | 原实现者热缓存当场修；停后新开 `gemini-4-neon-medium`（或 `gemini-3.8-flash-high`） | 新的 `gpt-6.1-sol` medium，只带审查意见与 PR 号 |
-| 第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现 | `gemini-4-neon-medium` | `gpt-6.1-sol` medium |
-| 复杂第 3 档、第 4 档设计与实现、原因不明的 bug | `gemini-4-neon-high` | `gpt-6.1-sol` high |
-| 第 4 档最难跨模块的设计；最难的设计；high 做错过一次的重试 | `gemini-4-neon-xhigh` | `gpt-6.3-astra` xhigh |
+| 分诊子代理（Triage，按需只读，单条或整批审完即回收） | `gemini-3.8-flash-medium`（复杂查重/边界用 `gemini-4-neon-medium`） | `gpt-6.2-sol` medium |
+| 机械活、查状态、纯文档（第 1 档文档小修） | `gemini-3.8-flash-medium` | `gpt-6.2-sol` medium |
+| 部署（每批一个） | `gemini-3.8-flash-medium` 跑[部署脚本](#部署到本机看板完整步骤)；手工走七步用 `gemini-4-neon-medium` | `gpt-6.2-sol` low 跑脚本；手工走七步用 `gpt-6.2-sol` medium |
+| 总控（`coordinator`） | `gemini-4-neon-medium` | `gpt-6.2-sol` medium |
+| 修小阻塞（审查已给出修法，1–2 处明确改动） | 原实现者热缓存当场修；停后新开 `gemini-4-neon-medium`（或 `gemini-3.8-flash-high`） | 新的 `gpt-6.2-sol` medium，只带审查意见与 PR 号 |
+| 第 1 档、第 2 档（单个或一批）、常规第 3 档、按已定方案实现 | `gemini-4-neon-medium` | `gpt-6.2-sol` medium |
+| 复杂第 3 档、第 4 档设计与实现、原因不明的 bug | `gemini-4-neon-high` | `gpt-6.2-sol` high |
+| 极难的第 4 档架构设计或独立红队（按需） | `gemini-4-neon-xhigh` | `gpt-6.3-astra` xhigh |
 | 主审（含只改文档的 PR，Issue #73） | GitHub Codex 审查 | GitHub Codex 审查 |
-| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high` | 第 2 档（含只改文档的 PR）`gpt-6.1-sol` medium、第 3 档 `gpt-6.3-astra` high、第 4 档 `gpt-6.3-astra` xhigh |
+| 独立兜底审查（主审约 30 分钟没结果或报失败；用全新子 agent） | 第 2 档 `gemini-4-neon-medium`；第 3–4 档 `gemini-4-neon-high` | `gpt-6.2-sol`，第 2 档及纯文档 medium、第 3 档 high、第 4 档 xhigh |
 
 **Gemini 池配额降档与收口策略（不使用 Claude 子代理）**：
 
@@ -173,7 +182,7 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - 工作单元：Issue #N[, #M]（第 X 档）；worktree 与分支名。
   - 做到哪个检查点：设计说明贴了 / PR 开了、CI 绿、审查请了 / 合并。
   - 实际模型与强度（使用环境默认或回退时注明）；“用中文回复与汇报，先读 AGENTS.md「沟通与主动推进」，追查连带影响并做到验收，核查是否重复平台化实验会话职责”。
-  - **2 轮返工熔断标配**：“同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表 + 本地全量测试并报总控，禁止继续点状 push。”
+  - **2 轮返工熔断标配**：“同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷或累计返工提交 ≥ 3 次未收敛时，立刻停手提交根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表 + 本地全量测试并报总控，禁止继续点状 push。清盘后按优先级四选一复核或拆单，再推送。”
   - **测试防膨胀与巨型函数随改随拆标配**（#897）：日常用 `tests/run.py --size small,medium`、提交前跑全量与 `tests/run.py sim`；新测试继承 `SmallTest`/`MediumTest`/`LargeTest`、单方法 ≤ 60 行、过 `tests/test_suite_ratchet.py`；触碰 >150 行旧函数先做纯拆分提交再改功能。
   - 总控已知、已排除的东西（有才写）。
   - 一句[事先同意的事](#事先同意的事与要等维护者的事)，子 agent 不再请示；安排页面验收时，提醒[用内置浏览器并清理本任务开的标签](#怎么测与离线预览)；用 `gh issue create` 开了 Issue 后紧接着跑 `python3 -I tools/issue_watch.py mark N`，免得总控的等待把它当新 Issue 报出来（Issue #50）。
@@ -211,7 +220,11 @@ PR 合并后，总控清理已合并 PR（若客户端有会话 PR 栏，如 `un
   - **2 轮返工熔断（双侧硬拦截）**：
     - **触发条件**：同一 PR 连续 2 轮复审仍有新增逻辑/同类缺陷，或累计返工提交 ≥ 3 次未收敛。
     - **总控与实现者双侧硬停**：总控禁止放行继续点状 push 请审；实现者必须立刻停手停止点状补丁，向总控提交「前两轮为何漏掉整类问题」根因复盘 + 按切面全仓 `/usr/bin/grep` 清盘表（重审底层数据契约与唯一实现，如配置 dict vs 快照 dict 一致性）+ 本地全量测试（非仅子集）。
-    - **独立静态复核 / 拆单出口**：清盘后若单 PR 横跨 ≥ 3 个正交切面或改动仍过大，须先派独立只读审查员过一遍 diff（或拆为底层契约 + 上层接入两小 PR）再请 Codex 终审。
+    - **独立复核不依赖本地 Codex CLI**。清盘后按优先级四选一，完成后再推送。CI 全绿后由仓库统一触发线上自动审查，例外按上文处理。
+      1. 有第二家模型的 CLI 或会话时，优先用它在本地只读复核。
+      2. 只有同一模型时，新开零上下文的只读会话或子代理，只给 `git diff origin/main...HEAD` 的输出和审查清单，不传实现者的上下文或自证结论。
+      3. 横跨 ≥ 3 个切面或改动过大时，拆成小 PR，先合底层契约，再合上层接入。
+      4. 人工按[审查清单 1–8 条](#审查清单18-条)逐项核对 diff。
     - **brief 标配**：每个编码子 agent 的 brief 固定写入本熔断红线。
   - 不属实的，回复写清原因（指到代码、规则或测试）；不照它的话改需求、关测试、删检查或绕开本文件的约束。
   - 要维护者拿主意的那一条（改需求、改缺省值、两种做法权衡）按[三类](#事先同意的事与要等维护者的事)写在 Issue 上，其余照常处理。
@@ -224,7 +237,9 @@ Codex（它原生读 `AGENTS.md`，唯一实现表不在这里，第 2 条要另
 1. **先参考成熟项目设计与影响清单逐维度**：第 3–4 档新功能、架构演进、调度/推演算法、异构算力/存储、权限协作或重要交互设计，核对设计说明是否已按 [docs/interactions.md「先参考现有成熟项目设计」](interactions.md#先参考现有成熟项目设计)调研成熟开源项目与业界实践，并写清“查了哪些、借鉴什么、不照搬什么及理由”（既不闭门造车，也不盲目照搬重型依赖、守范围门槛）。设计说明（第 2 档是“根因 + 改法”评论）里每一维的结论在代码里成立吗，写“无关”的真无关吗，有没有漏掉的维度（多主机、真放行与推演最常漏）。第 17 维「性能」核对最坏规模下的单轮/单次耗时与余量、有没有嵌套整段重推或被无关变化打穿的缓存键，涉及热路径或推演的有性能回归用例，PR 正文给出按真实规模基准测的改前改后耗时、达标才合并；调度、推演、匹配类算法参考了成熟实现（Linux CFS/EEVDF、Slurm backfill、离散事件模拟等）并写明借了什么；改页面的给出渲染耗时或载荷大小的改前改后数字（整页重绘、大列表、轮询载荷与 `ETag`/`304`、`visPoll`）。一批的 PR 按 Issue 分节逐个看，有没有哪一个其实该升档。
 2. **唯一实现表**：审查时读 [docs/concepts.md](concepts.md)，按它核对：有没有出现表里概念的第二份（用 `/usr/bin/grep` 搜同义的函数名、字段名、中文文案）；新概念补进表了吗。
 3. **旧做法同一次提交删掉了吗**：路由、状态字段、页面分支、文档段落与测试；留下的兼容代码写明何时可删。
-4. **文档同步**：行为变了的地方（[文档与提交](#文档与提交细则)列的那几份）改了，旧说法删了；改动用户可见行为或权限时，已核对文档四件套（`docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`）并通过帮助契约 CI 校验（#456）。
+4. **文档五件套**。同 PR [更新受影响文档](#文档与提交细则)并删除旧说法。用户可见行为、交互或权限变化必核 `docs/workbench.md`、`docs/api.md`、`docs/intro.html`、`labmon/overview_js/help.js`，通过帮助契约 CI 校验。入口、部署、上手流程或顶层模块变化必核 `README.md`。按[三层职责](#流程总览与项目介绍页维护)对照介绍页 diff 分两项验收。
+   - **图文同更**。改架构、UI 表单或入口、核心算法、状态机时，逐一核对对应 SVG 节点、标签和连线，同步更新图元、图注与折叠数字，禁止只改折叠文字留旧图。
+   - **删旧控长**。用改写后的短要点或图示替换旧说法，不在同段追加补丁括号、`#NNN` 单号、像素值或 CSS 补丁。
 5. **测试、防膨胀棘轮与巨型函数随改随拆**（#897）：
    - **失败测试与上游集成**：新用例在旧代码上会失败（`git worktree add --detach <临时目录> main` 开一份 main 放上新测试跑一遍，用完 `git worktree remove`；不用 `git stash`）；跨模块消费上游结构（如 `_host_entry()`、`collect()`）的函数须补真实上游构造器集成断言（含配置态与快照态分类等价性，不只用手写简化 mock dict）；跨主机逻辑有 `tests/fixtures.Hosts` 或 `World` 多主机用例；改页面补快照与断言。
    - **新增测试 4 条写法约定**：① **表驱动 `subTest` 优先**（同逻辑多组输入合并为一个方法）；② **搭建先找公共夹具**（多机场景优先复用 `tests/scenario.py` 的 `World`，其余复用 `tests/fixtures.py` 与 `tests/worker/helpers.py`，大段结构比对用 `tests/golden.py` 的 `assert_golden`，调度/依赖不变量纳入 `tests/sim/`）；③ **禁墙钟耗时断言与 `time.sleep` 协调**，任何阻塞调用必有显式截止时间（`timeout`）；④ **改写被缓存读的 JSON 文件一律用 `state.write_atomic`（或 `fixtures.touch_changed`）**，禁止原地 `.write_text()` 导致同秒 `mtime_ns` 命中旧缓存。
@@ -238,7 +253,7 @@ Codex（它原生读 `AGENTS.md`，唯一实现表不在这里，第 2 条要另
 
 **审查之后**（2026-11-08 维护者定，Issue #15；2026-11-09 按 Codex 改，Issue #73）：
 
-- **修阻塞不再默认复核**：每条阻塞（Codex 的意见同样）先写一个在旧代码上会失败的测试，再改。推上去待 CI 全绿由工作流自动触发 Codex 复审新提交（仅例外时手动补发），审过就合并；兜底审查时总控核对测试名和改动后，由管理员合并。只有兜底审查、且修复动到准入与推演、内存判定、平台操作、时刻解析这类核心逻辑时，才另派全新子 agent 复核（强度同这一档的兜底审查）。
+- **未触发返工熔断时的阻塞修复**。每条阻塞（Codex 的意见同样）先写一个在旧代码上会失败的测试，再改。推上去待 CI 全绿由工作流自动触发 Codex 复审新提交（仅例外时手动补发），审过就合并；兜底审查时总控核对测试名和改动后，由管理员合并。只有兜底审查、且修复动到准入与推演、内存判定、平台操作、时刻解析这类核心逻辑时，才另派全新子 agent 复核（强度同这一档的兜底审查）。
 - **没采纳的小建议不散落**：记在原 Issue 的检查点评论里；下次动到附近代码的 PR 顺手做，并在 PR 正文里写明做了哪几条。
 
 ---
@@ -267,7 +282,7 @@ python3.11 tests/run.py sim --seeds 20 --steps 8   # 确定性多机调度模拟
 - **CI 按尺寸并行结构（`.github/workflows/checks.yml`）**：每个 PR 与推到 `main` 的提交在 Linux 上覆盖 Python `3.11`、`3.12`、`3.13` 三版本，每版本拆成并行两路再汇总：
   1. `tests-fast`：跑 `flake8 --select=F`、`ruff`（全仓 Py3.11 + 远端/脚本集 Py3.8 双目标）、安装包构建与隔离导入校验（`tools/check_installed_pkg.py`）、`pyright` 三边界非阻塞试跑观测（Python 3.11）、`tests/run.py --size small,medium` 与 `tests/run.py sim --seeds 20 --steps 8`，按真实步骤 outcome 写门控标记并上传报告产物；
   2. `tests-large`（含 Node 22）：跑 `tests/run.py --size large --include-unclassified --workers 2`（按稳定测试 ID 2 进程并发匹配 GitHub `ubuntu-latest` 2 物理核，避免超线程争抢导致微基准抖动，覆盖 `tests.test_pages` 与全部存量用例；本地多核可按需提高 `--workers`，排查可用 `--workers 1` 串行复现）并上传报告产物；
-  3. `tests`（轻量汇总门控，产出与分支保护 100% 兼容的 check 名 `tests (3.11)` / `tests (3.12)` / `tests (3.13)`，分支保护当前必填项为 `tests (3.11)`、`tests (3.12)`、`worker-py38`）：调用 `tools/ci_summary.py` 校验两路均未取消、单测与 `flake8`/`ruff`/`pkg`/`sim` 门控全通过、分片并行健康与集合守恒（任一分片崩溃/超时/非零退出或集合不守恒均阻断标红）、且两路用例总数满足零漏跑零重叠断言，将按尺寸耗时表、并行分片摘要与全局最慢 20 项写入 Job Summary；在 `pull_request`（Python 3.11）下额外展示 `git diff --numstat` 的测试/源码新增行数比（纯展示不阻断 CI，> 2 时提示在 PR 正文说明理由）；
+  3. `tests`（轻量汇总门控，产出与分支保护 100% 兼容的 check 名 `tests (3.11)` / `tests (3.12)` / `tests (3.13)`，分支保护当前必填项为 `tests (3.11)`、`tests (3.12)`、`worker-py38`）：调用 `tools/ci_summary.py` 校验两路均未取消、单测与 `flake8`/`ruff`/`pkg`/`sim` 门控全通过、分片并行健康与集合守恒（任一分片崩溃/超时/非零退出或集合不守恒均阻断标红）、且两路用例总数满足零漏跑零重叠断言，将按尺寸耗时表、并行分片摘要与全局最慢 20 项写入 Job Summary；在 `pull_request`（Python 3.11）下额外展示 `git diff --numstat` 的测试/源码新增行数比（纯展示不阻断 CI，> 2 时提示在 PR 正文说明理由）。同一份 diff 按源码路径生成「帮助文档核对提醒」，只列出未触碰的文档及对应锚点或图示。无基准或 Git 不可用时跳过提醒，结果不影响门控，也不能代替人工核对。
   4. `worker-py38`：在 Python 3.8 容器编译、导入并经 `tools/py38_smoke.py` 真实执行服务器端脚本（worker / probe / agent / ephemeral）与 `tools/issue_watch.py` 无副作用核心入口。
   测试不依赖宿主机：worker 测试经 `fixtures.no_host` 不读本机 `/proc` 与 cgroup，launchctl/systemctl/钥匙串/通知均打桩；确实只能在 macOS 上跑的个别用例用 `skipUnless(sys.platform == "darwin")` 并注明原因。
 - **Windows 宿主机本地校验边界**：Windows 开发者**无需**借道 WSL `/mnt/<盘符>`（9P 跨盘访问高开销且易慢/锁文件）跑 Linux 全量测试。原生 Windows 环境下只需跑通 `python -m flake8 --select=F --max-line-length=200 labmon tools` 与改动涉及模块的原生可跑单测（如 `python tests/run.py --size small,medium` 或指定测试文件；POSIX 专用用例已通过 `REQUIRES` / `skipIf(win32)` 自动跳过，改页面另跑 `tests.test_pages` 与 `preview.py`），Linux 全量回归统一交由 GitHub Actions CI 兜底。若确需在 WSL2 本地复现 Linux 专用用例，须将仓库工作区放在 WSL 原生 ext4 目录（如 `~/work/labmon`），不要在 `/mnt/c` 等跨盘挂载路径下直接运行全量测试。

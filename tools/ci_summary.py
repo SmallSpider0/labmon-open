@@ -4,7 +4,7 @@
 1. `write-fast-gate`：在 tests-fast 结尾按步骤真实 outcome 写入门控标记（仅全部 success 时为 true）；
 2. `summarize`：在轻量汇总 job `tests` 中校验 fast/large 作业未取消、报告与门控全部通过、
    两路用例总数满足零漏跑零重叠断言，合并尺寸耗时表与全局最慢 20 项写入 `$GITHUB_STEP_SUMMARY`，
-   并在 pull_request（Python 3.11）下展示 `git diff --numstat` 的测试/源码新增行数比（不阻断 CI）。
+   并在 pull_request（Python 3.11）下展示测试/源码新增行数比与帮助文档核对提醒（不阻断 CI）。
 """
 from __future__ import annotations
 
@@ -21,6 +21,21 @@ _RENAME_BRACE_RE = re.compile(r"\{[^{}]*=>\s*([^{}]*)\}")
 _SOURCE_PREFIXES: tuple[str, ...] = ("labmon/", "tools/")
 _TEST_PREFIX: str = "tests/"
 _RATIO_WARN_THRESHOLD: float = 2.0
+_HELP_JS = "labmon/overview_js/help.js"
+_BOARD_SOURCES = ("labmon/overview_js/", "labmon/overview.html")
+# 以 / 结尾的规则匹配目录，其余精确匹配。摘要只显示表内固定文案。
+_HELP_RULES = (
+    (_BOARD_SOURCES, "docs/intro.html#board", "看板示意图与操作入口"),
+    (_BOARD_SOURCES, _HELP_JS, "就地帮助与操作入口"),
+    (("labmon/push.py",), "docs/intro.html#push-guide", "手机推送配置图"),
+    (("labmon/colab.py", "labmon/colab_launch.py", "labmon/colab_relay.py", "labmon/ephemeral.py"),
+     "docs/intro.html#a-ephemeral", "临时主机接入图"),
+    (("labmon/worker/", "labmon/labmon_worker.py"), "docs/intro.html#a-sim", "调度推演图"),
+    (("labmon/renew.py", "labmon/fleetops.py"), "docs/intro.html#a-renew", "续租流程图"),
+    (("labmon/disk.py",), "docs/intro.html#board", "共享盘入口与用量"),
+    (("labmon/users.py",), "docs/intro.html#parts", "账号与权限"),
+    (("labmon/disk.py", "labmon/users.py", "labmon/deploy.py", "tools/deploy.py"), "README.md", "部署、上手流程与模块列表"),
+)
 
 
 def _write_utf8_lf(path: Path, text: str, *, append: bool = False) -> None:
@@ -86,7 +101,8 @@ def _normalize_numstat_path(raw_path: str) -> str:
 
 
 def compute_numstat_ratio(numstat_text: str) -> dict[str, Any]:
-    """解析 `git diff --numstat` 文本，计算 tests/ 与 labmon/·tools/ 的新增行数比。"""
+    """从同一份 git diff --numstat 提取改动路径和测试/源码新增行数比。"""
+    changed_paths: set[str] = set()
     test_added = 0
     source_added = 0
     test_files = 0
@@ -98,13 +114,14 @@ def compute_numstat_ratio(numstat_text: str) -> dict[str, Any]:
         if len(parts) < 3:
             continue
         added_str, _deleted_str, raw_path = parts
+        norm = _normalize_numstat_path(raw_path)
+        changed_paths.add(norm)
         if added_str == "-":
             continue
         try:
             added = int(added_str)
         except ValueError:
             continue
-        norm = _normalize_numstat_path(raw_path)
         if norm.startswith(_TEST_PREFIX):
             test_added += added
             test_files += 1
@@ -115,6 +132,7 @@ def compute_numstat_ratio(numstat_text: str) -> dict[str, Any]:
     ratio: float | None = (test_added / source_added) if source_added > 0 else None
     warn = bool(ratio is not None and ratio > _RATIO_WARN_THRESHOLD)
     return {
+        "changed_paths": sorted(changed_paths),
         "test_added": test_added,
         "source_added": source_added,
         "test_files": test_files,
@@ -122,6 +140,31 @@ def compute_numstat_ratio(numstat_text: str) -> dict[str, Any]:
         "ratio": round(ratio, 2) if ratio is not None else None,
         "warn": warn,
     }
+
+
+def _help_reminders(changed_paths: Sequence[str]) -> list[str]:
+    """逐份排除已改文档，同一目录下多个源码文件只提示一次。"""
+    paths = set(changed_paths)
+    sources = paths - {_HELP_JS}
+
+    def matches(pattern: str) -> bool:
+        if pattern.endswith("/"):
+            return any(path.startswith(pattern) for path in sources)
+        return pattern in sources
+
+    rows: list[str] = []
+    for patterns, target, topic in _HELP_RULES:
+        if target.partition("#")[0] in paths:
+            continue
+        hits = [f"`{pattern}`" for pattern in patterns if matches(pattern)]
+        if hits:
+            rows.append(f"| {'、'.join(hits)} | `{target}` | {topic} |")
+    if not rows:
+        return []
+    return [
+        "", "### 帮助文档核对提醒（不阻断 CI）", "",
+        "| 改动范围 | 建议核对 | 核对内容 |", "|---|---|---|", *rows,
+    ]
 
 
 def _run_git_numstat(diff_base: str, cwd: Path | None = None) -> tuple[str | None, str | None]:
@@ -462,6 +505,7 @@ def format_ci_summary_md(
             )
 
     if ratio_info is not None:
+        lines.extend(_help_reminders(ratio_info.get("changed_paths", [])))
         lines.extend([
             "",
             "### PR 测试/源码新增行数比（仅展示，不阻断 CI）",
@@ -608,7 +652,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--fast-gate", required=True, help="tests-fast 门控标记 JSON 路径")
     p_sum.add_argument("--large-report", required=True, help="tests-large 报告 JSON 路径")
     p_sum.add_argument("--summary-out", default="", help="可选：追加写入 Markdown 摘要路径（如 $GITHUB_STEP_SUMMARY）")
-    p_sum.add_argument("--diff-base", default="", help="可选：PR base SHA，用于统计测试/源码新增行数比")
+    p_sum.add_argument("--diff-base", default="", help="可选：PR base SHA，用于统计新增行数比与提示核对帮助文档")
     p_sum.add_argument("--slowest", type=int, default=20, help="全局最慢列表条数（默认 20）")
     return parser
 
