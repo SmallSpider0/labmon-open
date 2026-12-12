@@ -1,3 +1,7 @@
+// @ts-check
+/** @typedef {import("./types/api").HostEntry} HostEntry */
+/** @typedef {import("./types/api").LaneSnap} LaneSnap */
+/** @typedef {import("./types/api").AsyncCollectResp} AsyncCollectResp */
 /* 项目页（page.html）与看板（overview.html）共用：渲染时内联进页面（file:// 打开也能用）。 */
 // 经 labmon serve（http）打开时原地取新快照；file:// 打开时整页重载
 const LIVE = location.protocol.startsWith("http");
@@ -26,7 +30,7 @@ function editing(...ids) {
 // Safari 点按钮、勾选框不挪焦点，焦点留在输入框里 editing 就一直为真，点完的 render(false) 只记 PENDING 就返回、整页停住（#129、#131）。
 // 捕获阶段：在页面自己的点击处理与勾选框的 change 之前；输入的字都已由 input 事件记进草稿，失焦不丢东西。点 label 的控件能打字时不动（浏览器自己把焦点给它）
 document.addEventListener("click", e => {
-  const a = typingEl(document.activeElement), t = e.target;
+  const a = typingEl(document.activeElement), t = /** @type {Element} */ (e.target);
   if (a && !typingEl(t) && !typingEl(t?.closest?.("label")?.control)) a.blur();
 }, true);
 
@@ -101,7 +105,7 @@ const SORT_MIN = 4, SORT_OUT = 48, SORT_EDGE = 40;
 document.addEventListener("pointerdown", e => {
   if (SORT || e.button > 0) return;
   for (const o of SORTS) {
-    const h = e.target?.closest?.(o.handle), row = h?.closest?.(o.row), list = row?.parentElement;
+    const h = /** @type {Element} */ (e.target)?.closest?.(o.handle), row = h?.closest?.(o.row), list = row?.parentElement;
     if (!row || !list) continue;
     e.preventDefault();                                  // 不选字、不挪焦点；触屏不滚动靠把手的 touch-action: none
     const rows = [...list.children].filter(x => x.matches?.(o.row)), lr = list.getBoundingClientRect(), r = rows.map(x => x.getBoundingClientRect());
@@ -203,6 +207,30 @@ const NET_SAY = {down: "", poll: "，几秒后自动重试", write: "：这一�
 const netText = (how = "down") => "看板服务连不上，可能正在重启" + NET_SAY[how];
 let UI_WRITES = 0;                         // 在途非 GET/HEAD 写请求计数（防自动刷新打断写提交，#559）
 const apiDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
+/**
+ * @typedef {{retry?: boolean, onWait?: (i: number) => void, signal?: AbortSignal,
+ *   delay?: (ms: number) => Promise<unknown>}} ApiOptions
+ * @typedef {{ok: boolean, status: number, body: unknown}} JsonResult
+ */
+/**
+ * @overload
+ * @param {string} url
+ * @param {RequestInit} [opt]
+ * @param {ApiOptions & {json?: false}} [how]
+ * @returns {Promise<Response>}
+ */
+/**
+ * @overload
+ * @param {string} url
+ * @param {RequestInit} opt
+ * @param {ApiOptions & {json: true}} how
+ * @returns {Promise<JsonResult>}
+ */
+/**
+ * @param {string} url
+ * @param {RequestInit} [opt]
+ * @param {ApiOptions & {json?: boolean}} [how]
+ */
 async function api(url, opt = {}, {retry = false, onWait, json = false, signal, delay = apiDelay} = {}) {
   const isWrite = !!opt?.method && !/^(GET|HEAD)$/i.test(opt.method);
   if (isWrite) UI_WRITES++;
@@ -325,6 +353,11 @@ function collectDelay(ctl) {
   };
 }
 
+/**
+ * @param {boolean | undefined} fresh
+ * @param {() => void} repaint
+ * @param {(signal: AbortSignal) => Promise<unknown>} refresh
+ */
 async function triggerAsyncCollect(fresh, repaint, refresh) {
   if (!LIVE || (BUSY && fresh === undefined)) return;
   stopAsyncCollect();
@@ -344,6 +377,7 @@ async function triggerAsyncCollect(fresh, repaint, refresh) {
       const {status} = res;
       if (status === 401) throw new Error("登录已过期，请刷新重新登录");
       if (status === 403) throw new Error("无权采集，请检查账号和项目权限");
+      /** @type {AsyncCollectResp | null} */
       const body = await res.json().catch(() => null);
       if (signal.aborted) return;
       if (status === 409 && body?.standby) throw new Error("已切换为备用，请到主看板采集");
@@ -354,7 +388,7 @@ async function triggerAsyncCollect(fresh, repaint, refresh) {
       if (body?.state !== "collecting") throw new Error("无法确认采集状态，请刷新页面");
       if (OFFLINE) { OFFLINE = null; repaint(); }
       if (body?.target_run == null || !body?.generation) throw new Error("无法确认采集状态，请刷新页面");
-      const query = new URLSearchParams({target_run: body.target_run, generation: body.generation});
+      const query = new URLSearchParams({target_run: String(body.target_run), generation: body.generation});
       await delay(1500);
       res = await api("collect/status.json?" + query, {cache: "no-store"}, how);
     }
@@ -381,6 +415,7 @@ const DEFAULT_HOST_CAPS = Object.freeze({
   lifetime: "owned", deadline: false, billing: "none", platform_ops: "none",
   tenancy: "public", keepalive: "none", pool: null,
 });
+/** @param {Pick<HostEntry, "caps"> | null} h */
 function hostCaps(h) {
   const c = h && typeof h === "object" ? h.caps : null;
   if (c && typeof c === "object" && typeof c.source === "string" && typeof c.link === "string") return c;
@@ -391,8 +426,10 @@ const isLocalDiskHost = h => hostCaps(h).home?.[0] === "local";
 const isAgentHost = h => hostCaps(h).link === "agent";
 const isMemberHost = h => hostCaps(h).source === "member";
 // 主机能力功能元数据由 labmon/caps.py FEATURE_NEEDS 经 collect._read_pkg_js 单源注入（#690 U4）
-const FEATURE_META = /*__PY:feature_meta__*/null || [];
+/** @type {{k: string, label: string, desc: string}[]} */
+const FEATURE_META = /*__PY:feature_meta__*/[];
 const FEATURE_META_MAP = Object.fromEntries(FEATURE_META.map(x => [x.k, x]));
+/** @param {Pick<HostEntry, "unsupported">} h @param {string} feature */
 function hostSupports(h, feature) {
   const meta = FEATURE_META_MAP[feature] || {k: feature, label: feature, desc: ""};
   const un = h && typeof h === "object" && h.unsupported && typeof h.unsupported === "object" ? h.unsupported : null;
@@ -431,6 +468,7 @@ const canUseHost = id => LIVE && (!!ME?.admin || id === DOMAIN_ID || !!ME?.hosts
 const OPS_NOTE = "请从内网入口操作，或为此管理员开启公网平台操作";
 const opsNote = (cls = "sm mut") => LIVE && ME?.admin && !ME.ops ? `<span class="${cls} opsn">${OPS_NOTE}</span>` : "";
 function toLogin() {
+  /** @type {Window} */
   let w = window;
   try { if (window.top !== window && window.top.location.pathname) w = window.top; } catch (e) { /* 嵌在别处：只跳自己 */ }
   const p = w.location.pathname, m = /(?:^|\/)(p\/[^/]+\/)(?:index\.html)?$/.exec(p);       // 项目页在 p/<id>/ 下，登录页在看板根
@@ -478,7 +516,7 @@ function uiElVisible(el) {
   return !!el && !el.hidden && !el.closest?.('[hidden],[aria-hidden="true"]');
 }
 function uiFocusBusy() {
-  const ae = document.activeElement;
+  const ae = /** @type {HTMLElement} */ (document.activeElement);
   if (!ae || ae === document.body || ae === document.documentElement) return false;
   if (ae.isContentEditable || ae.closest?.('[contenteditable]:not([contenteditable="false"])')) return true;
   return /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || "");
@@ -523,7 +561,8 @@ function uiReloadBar() {
     UI_BAR_BTN = UI_BAR.querySelector?.("[data-ui-reload]") || null;
     UI_BAR_TXT = msg;
     UI_BAR.addEventListener("click", e => {
-      if (!e.target?.closest?.("[data-ui-reload]")) return;
+      const target = /** @type {Element} */ (e.target);
+      if (!target?.closest?.("[data-ui-reload]")) return;
       e.preventDefault();
       e.stopPropagation();
       uiReloadDo(true);
@@ -637,10 +676,10 @@ function uiProbeVersion() {
 if (LIVE && ME) {
   if (typeof fetch === "function") {
     const fetch0 = fetch;
-    fetch = async (...a) => { const r = await fetch0(...a); if (r.status === 401) toLogin(); else checkUiVersion(r); return r; };      // eslint-disable-line no-global-assign
+    window.fetch = async (...a) => { const r = await fetch0(...a); if (r.status === 401) toLogin(); else checkUiVersion(r); return r; };
   }
   document.addEventListener("click", e => {
-    if (e.target?.closest?.("[data-ui-reload]")) { e.preventDefault(); e.stopPropagation(); uiReloadDo(true); return; }
+    if (/** @type {Element} */ (e.target)?.closest?.("[data-ui-reload]")) { e.preventDefault(); e.stopPropagation(); uiReloadDo(true); return; }
     if (UI_PENDING) uiReloadSchedule();
   });
   for (const ev of ["focusout", "keydown", "pointerup"]) document.addEventListener(ev, () => { if (UI_PENDING) uiReloadSchedule(); });
@@ -740,20 +779,21 @@ function tipBind(o = {}) {
     TIPS.ev = e;
     if (!TIPS.raf) TIPS.raf = requestAnimationFrame(flushMove);
   });
-  document.addEventListener("mouseout", e => { if (!TIPS.pin && (!e.relatedTarget || e.relatedTarget.tagName === "IFRAME")) hideTip(); });
+  document.addEventListener("mouseout", e => { if (!TIPS.pin && (!e.relatedTarget || /** @type {Element} */ (e.relatedTarget).tagName === "IFRAME")) hideTip(); });
   document.documentElement.addEventListener("mouseleave", () => { if (!TIPS.pin) hideTip(); });
   window.addEventListener("blur", hideTip);
   document.addEventListener("visibilitychange", hideTip);
-  document.addEventListener("scroll", e => { if (TIPS.pin && (e.target === TIP || TIP.contains?.(e.target))) return; hideTip(); }, true);
+  document.addEventListener("scroll", e => { if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return; hideTip(); }, true);
   document.addEventListener("keydown", e => { if (e.key === "Escape" && TIP.style.display === "block") hideTip(); });
   document.addEventListener("click", e => {
-    if (TIPS.pin && (e.target === TIP || TIP.contains?.(e.target))) return;
+    if (TIPS.pin && (e.target === TIP || TIP.contains?.(/** @type {Node} */ (e.target)))) return;
     if (!(noHover || (typeof matchMedia === "function" && matchMedia("(hover: none)").matches))) {
       if (TIPS.pin) hideTip();
       return;
     }
-    if (e.target.closest?.("[data-kpi], button, a")) return hideTip();
-    const t = e.target.closest?.("[data-tip]");
+    const target = /** @type {Element} */ (e.target);
+    if (target.closest?.("[data-kpi], button, a")) return hideTip();
+    const t = /** @type {HTMLElement} */ (target.closest?.("[data-tip]"));
     if (!t) return hideTip();
     if (TIPS.pin && TIPS.el === t) return hideTip();
     pinTip(e, t.dataset.tip, t);
@@ -1174,6 +1214,7 @@ const leaseLeft = (end, now) => end - _leaseNow(now);
 const leaseSoon = (end, now, soonS) => !!end && (soonS != null ? leaseLeft(end, now) < soonS : leaseLeft(end, now) < 86400);
 const leaseRem = (end, now) => leaseLeft(end, now) > 0 ? `剩 ${dur(leaseLeft(end, now))}` : "已过";
 const leaseText = (h, now) => !h?.lease_end ? "" : "租期" + leaseRem(h.lease_end, now);
+/** @param {number} end @param {string} [pre] @param {{now?: number, soonS?: number, warnS?: number}} [options] */
 const leaseHtml = (end, pre = "", {now, soonS, warnS = 0} = {}) => { const rem = leaseLeft(end, now); return rem > 0 ? `${esc(pre)}剩 <b style="${leaseSoon(end, now, soonS) ? (warnS && rem > warnS ? "color:var(--warn)" : "color:var(--bad)") : ""}">${esc(dur(rem))}</b>` : `<b style="color:var(--bad)">${esc(pre)}已过</b>`; };
 // 统一到期原语（#690 U3a）：租期、外平台、借用约定与临时实例 24h 上限一处计算并复用唯一 leaseLeft/leaseSoon/leaseRem/leaseHtml，时间线只画一种到期线
 function expiryOf(h, now) {
@@ -1369,7 +1410,9 @@ function colabStatItems(c, nowSec) {
 // 车道名：车道的 label（采集时按主机编号的“车道 N”，接可选的用途），后面接清单名（清单文件名去掉扩展名，#47：登记多了好认），
 // 页面上有几台真主机时前面加主机短名。lane {host: 主机 id, label, queue?: 清单路径}，hosts 是页面上的主机表；laneLabel 不带主机（时间线行挂在主机表头下面）。
 // 算力池（#89）不是主机、不算进“几台”：池里的共享车道总写「算力池」在前，免得和真主机的“车道 1”混在一起
+/** @param {Pick<LaneSnap, "queue">} lane */
 const laneQ = lane => lane.queue ? lane.queue.replace(/^.*\//, "").replace(/(.)\.[^.]*$/, "$1") : "";
+/** @param {Pick<LaneSnap, "label" | "queue">} lane */
 const laneLabel = lane => lane.label + (lane.queue ? " · " + laneQ(lane) : "");
 // laneLabel 截到 px 宽（时间线左栏，#108、#760）：「车道 N · 」原样留着，清单名省略中间，头上的 gpu_/cpu_ 与尾上区分清单的序号都看得到；
 // 前缀占了一大半时（窄屏）只留「车道 N」与清单名的末段。可用宽度足够时始终完整保留 tail（如“（待认领 150）”），只截断清单名正文
@@ -1394,6 +1437,7 @@ const laneName = (lane, hosts) => {
 // mid 是字符串时它是原样留着的前缀（如“⏸ ”、项目名），后面的再省略中间
 const charW = c => c.charCodeAt(0) > 0x2e80 ? 12 : 6.6;
 const textW = s => [...String(s)].reduce((w, c) => w + charW(c), 0);     // 按同一估计算的整串宽度（px）
+/** @param {string} s @param {number} px @param {boolean | string} [mid] */
 function fit(s, px, mid = false) {
   const cw = charW;
   if (typeof mid === "string") return mid + fit(s, px - textW(mid), true);
@@ -1760,7 +1804,7 @@ function tlShow(box, rows, o = {}) {
     } else box.innerHTML = html + more;
     const sv = box.querySelector?.("svg"), els = [...(box.querySelectorAll?.("[data-tp]") || [])];
     box._tls = out.sig; box._tlm = more; box._tlW = out.W; box._tlp = new Map(out.parts);
-    box._tle = sv && els.length === out.parts.length ? new Map([["", sv], ...els.map(e => [e.dataset.tp, e])]) : null;
+    box._tle = sv && els.length === out.parts.length ? new Map([["", sv], ...els.map(e => /** @type {[string, Element]} */ ([e.dataset.tp, e]))]) : null;
     box._tlpan = box._tle ? [...box.querySelectorAll(".tl-pan")] : null;
     box._tlh = box._tle ? null : html + more;     // 找得到各块时以后逐块比，不再留整串
     TL.dx = 0;
@@ -2078,14 +2122,18 @@ function helpTipToggle(btn) {
 }
 function helpTipBind() {
   document.addEventListener("click", e => {
-    const hb = e.target?.closest?.("[data-help]");
+    const target = /** @type {Element} */ (e.target);
+    const hb = target?.closest?.("[data-help]");
     if (hb) { e.preventDefault(); e.stopPropagation(); return helpTipToggle(hb); }
-    if (e.target?.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
-    if (HTIP && !e.target?.closest?.("#htip")) helpTipClose();
+    if (target?.closest?.("[data-help-close]")) { e.preventDefault(); return helpTipClose(); }
+    if (HTIP && !target?.closest?.("#htip")) helpTipClose();
   });
   document.addEventListener("keydown", e => { if (e.key === "Escape" && HTIP) { e.preventDefault(); helpTipClose(); } });
   window.addEventListener("resize", () => { if (HTIP) helpTipPlace(); });
-  document.addEventListener("scroll", e => { if (HTIP && e.target?.id !== "htip" && !e.target?.closest?.("#htip")) helpTipClose(); }, true);
+  document.addEventListener("scroll", e => {
+    const target = /** @type {Element} */ (e.target);
+    if (HTIP && target?.id !== "htip" && !target?.closest?.("#htip")) helpTipClose();
+  }, true);
 }
 
 /* ---------- 多卡主机与模型并行任务共用纯函数（#889，唯一实现，overview.html 与 page.html 共用） ---------- */

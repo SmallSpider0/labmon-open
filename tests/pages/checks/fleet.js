@@ -1,6 +1,19 @@
 // 组内服务器、人员与共享盘、保活守护、批量续租、选规格/池余量/共有池 GUI 与自动运维检查。
 "use strict";
 
+function checkAutoOpsCss(ok, has, fs, path) {
+  // 5. 移动端响应式排版样式断言（@media (max-width: 720px)）
+  const ovHtml = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
+  const m720 = ovHtml.slice(ovHtml.indexOf("@media (max-width: 720px)"));
+  has(m720, ".ao-grid { grid-template-columns: minmax(0, 1fr);", "窄屏下自动运维表单网格应为单列纵向布局");
+  has(m720, "text-align: left;", "窄屏下数字输入框应左对齐");
+  has(m720, "width: 100%;", "窄屏下数字输入框应全宽自适应");
+  has(m720, ".ao-body .sw { width: 44px; height: 26px; }", "窄屏下开关应增大触控点击区");
+  has(m720, ".ao-foot-acts .btn { min-height: 40px;", "窄屏下底部操作栏按钮应具备足够触控区");
+  ok(!ovHtml.includes(".auto-ops > summary.ao-sum"), "旧页内折叠卡片样式应已清理");
+  ok(!ovHtml.includes(".pop:has(> .auto-form)"), "旧 autoCfgPop 浮层样式应已清理");
+}
+
 module.exports = function register(ctx) {
   const {fs, path, ok, t, ta, BAD, text, tips, clean, has, ovHtml, ovSrc, mkCtx, OV, OVE, RR, OVU, OVUP, NOW, H, run, fire, clickOn, leak, ADMIN_ME, ovCtx, el, side, drw, focusText, page, OWNER_ME, accCtx, O, J} = ctx;
 
@@ -1144,16 +1157,7 @@ module.exports = function register(ctx) {
     ok(!dNoOps.includes("data-acsave") && !dNoOps.includes("data-gdsave"), "无 ops 权限管理员不应看到保存按钮");
     ok(run(OA, "autoPayload() === null && gdPayload() === null"), "无 ops 权限管理员不能产出保存 payload");
 
-    // 5. 移动端响应式排版样式断言（@media (max-width: 720px)）
-    const ovHtml = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.html"), "utf8");
-    const m720 = ovHtml.slice(ovHtml.indexOf("@media (max-width: 720px)"));
-    has(m720, ".ao-grid { grid-template-columns: minmax(0, 1fr);", "窄屏下自动运维表单网格应为单列纵向布局");
-    has(m720, "text-align: left;", "窄屏下数字输入框应左对齐");
-    has(m720, "width: 100%;", "窄屏下数字输入框应全宽自适应");
-    has(m720, ".ao-body .sw { width: 44px; height: 26px; }", "窄屏下开关应增大触控点击区");
-    has(m720, ".ao-foot-acts .btn { min-height: 40px;", "窄屏下底部操作栏按钮应具备足够触控区");
-    ok(!ovHtml.includes(".auto-ops > summary.ao-sum"), "旧页内折叠卡片样式应已清理");
-    ok(!ovHtml.includes(".pop:has(> .auto-form)"), "旧 autoCfgPop 浮层样式应已清理");
+    checkAutoOpsCss(ok, has, fs, path);
   });
 
   t("overview", "#326 窗口内暂未自动续租原因卡片与主机概况条展示", () => {

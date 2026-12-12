@@ -61,7 +61,7 @@ def is_worker(f: str) -> bool:
 
 
 def is_page(f: str) -> bool:
-    return f.startswith("labmon/") and f.endswith((".html", ".js"))
+    return f.startswith("labmon/") and f.endswith((".html", ".js", ".css"))
 
 
 def has_worker(files: list[str]) -> bool:

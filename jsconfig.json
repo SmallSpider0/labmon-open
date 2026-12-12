@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "types": []
+  },
+  "include": ["labmon/common.js", "labmon/types/*.d.ts"]
+}
