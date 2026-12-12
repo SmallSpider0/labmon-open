@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import inspect
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
+from sizes import LargeTest, MediumTest  # noqa: E402
 
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import client  # noqa: E402
@@ -65,9 +67,9 @@ def _local_kernel(calls: list, *, secret: str | None = None, tc: unittest.TestCa
     return run
 
 
-def _spawn(code: str) -> subprocess.Popen:
+def _spawn(code: str, *, stdin=None, stdout=None) -> subprocess.Popen:
     """远端训练进程的替身：独立会话启动（同 colab.md 要求的 setsid 脱离 kernel）。"""
-    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, stdin=stdin, stdout=stdout)
     if not os.path.isdir("/proc"):
         # 无 /proc 的平台（如 macOS）下 _is_target_alive 退化为 os.kill(pid, 0)，直接子进程退出后若未回收会保持 zombie 被误判存活
         threading.Thread(target=proc.wait, daemon=True).start()
@@ -80,7 +82,7 @@ def _reap(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-class TestRemoteSourceReuse(unittest.TestCase):
+class TestRemoteSourceReuse(LargeTest):
     def test_remote_source_is_labmon_ephemeral_code_not_a_copy(self):
         """远端只送 labmon_ephemeral 现成函数（按引用自动收齐）；colab_relay 里不再有采样、/proc、信号的平行实现。"""
         src = CR.remote_source()
@@ -171,6 +173,7 @@ class TestRemoteSourceReuse(unittest.TestCase):
     def test_probe_mono_taken_next_to_cpu_counter(self):
         """远端单调时钟紧挨 CPU 累计值读取：nvidia-smi 慢的那一轮不会把差分时间段拉长、把 CPU% 算低。"""
         def slow_gpus():
+            # 这里测量真实采样耗时与 CPU 计数的先后关系，不等待后台状态。
             time.sleep(0.4)
             return []
 
@@ -234,7 +237,7 @@ class TestRemoteSourceReuse(unittest.TestCase):
             self.assertEqual(len(lines), 5002)
 
 
-class TestAttachRelayLoopParity(unittest.TestCase):
+class TestAttachRelayLoopParity(LargeTest):
     def test_attach_local_interrupt_beats_target_exit_in_same_round(self):
         """attach 与 relay 同序：同一轮里本机 Ctrl+C 与目标退出碰在一起时只脱离，不报终态、不释放（--unassign 也不）。"""
         proc = _spawn("import time; time.sleep(0.3)")
@@ -268,7 +271,7 @@ class TestAttachRelayLoopParity(unittest.TestCase):
         self.assertFalse(any(b.get("closing") for b in sent))
 
 
-class TestTruncatedReadKeepsStateLines(unittest.TestCase):
+class TestTruncatedReadKeepsStateLines(MediumTest):
     """截头读取（relay 一轮超过 64 KiB、attach/relay 首轮只取末尾）不丢只出现一次的 PHASE 行与跳过段里的最后进度。"""
 
     @staticmethod
@@ -328,21 +331,22 @@ class TestTruncatedReadKeepsStateLines(unittest.TestCase):
         self.assertEqual(LE._state_lines(iter([b"no state here\n"])), b"")
 
 
-class TestRelayHeartbeatBudget(unittest.TestCase):
+class TestRelayHeartbeatBudget(LargeTest):
     def test_slow_board_does_not_block_relay_loop_or_ctrl_c(self):
         """看板慢响应：中继主循环的同步心跳与 attach 等同走 EphemeralTracker.heartbeat 的墙钟上限，Ctrl+C 不用等整个响应读完。"""
         proc = _spawn("import time; time.sleep(30)")
         self.addCleanup(_reap, proc)
         posted: list = []
-
         timers: list = []
+        release = threading.Event()
+        self.addCleanup(release.set)
 
         def slow_poster(url, token, payload, timeout=8.0):
             posted.append(time.monotonic())
             if len(posted) == 1:                                   # 第一跳发出后不久本机按 Ctrl+C
                 timers.append(threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)))
                 timers[-1].start()
-            time.sleep(3.0)                                        # 慢速流式响应：socket 超时管不住整段
+            release.wait(timeout=3.0)                              # 慢速流式响应，测试结束即释放
             return 200, {"ok": True}
 
         relay = CR.ColabRelay(colab_bin="colab", colab_config=None, server=None, pid=proc.pid, log_path=None, drive_root=None,
@@ -359,7 +363,7 @@ class TestRelayHeartbeatBudget(unittest.TestCase):
         self.assertLess(done - posted[0], 2.0, "同步心跳没有墙钟上限，Ctrl+C 要等慢响应读完")
 
 
-class TestHeartbeatEntry(unittest.TestCase):
+class TestHeartbeatEntry(MediumTest):
     """EphemeralTracker.heartbeat 是 run / batch / attach / relay 共用的在线心跳入口。"""
 
     @staticmethod
@@ -391,9 +395,7 @@ class TestHeartbeatEntry(unittest.TestCase):
     def test_slow_sampling_does_not_eat_send_budget(self):
         """心跳前的同步采样（nvidia-smi 走满超时）不吃掉发送预算：单入口照样发出这一跳。"""
         posted: list = []
-        slow = mock.Mock(**{"cpu_pct.return_value": None, "mem.return_value": None, "storage.return_value": [],
-                            "cpu_count.return_value": 2.0})
-        slow.gpus.side_effect = lambda: (time.sleep(0.6), [])[1]
+        slow = self._slow_sampler(0.6)
         tr = self._tracker(["http://a"], lambda u, t, b, timeout=8.0: (posted.append(u), (200, {"ok": True}))[1],
                            sampler=slow, push_timeout=0.3)
         with tr._lock:
@@ -428,7 +430,15 @@ class TestHeartbeatEntry(unittest.TestCase):
     def _slow_sampler(delay, calls=None):
         slow = mock.Mock(**{"cpu_pct.return_value": None, "mem.return_value": None, "storage.return_value": [],
                             "cpu_count.return_value": 2.0})
-        slow.gpus.side_effect = lambda: ((calls.append(1) if calls is not None else None), time.sleep(delay), [])[2]
+
+        def sample():
+            if calls is not None:
+                calls.append(1)
+            # 被测预算使用单调时钟，保留真实采样耗时以覆盖同步采样占用的时间。
+            time.sleep(delay)
+            return []
+
+        slow.gpus.side_effect = sample
         return slow
 
     def _blocking_tracker(self, sampler, posted=None, *, timeouts=None, **kw):
@@ -540,17 +550,16 @@ class TestHeartbeatEntry(unittest.TestCase):
             self.assertEqual(tr.heartbeat()[0], 200)                # a 仍在途：跳过，不再发给 a
             self.assertEqual(hits, ["http://a", "http://b", "http://b"])
             release.set()
-            for _ in range(50):
-                th = tr._inflight.get("http://a")
-                if th is None or not th.is_alive():
-                    break
-                time.sleep(0.02)
+            th = tr._inflight.get("http://a")
+            if th is not None:
+                th.join(timeout=1.0)
+                self.assertFalse(th.is_alive(), "已放行的心跳仍未完成")
             tr._url_idx = 0
             self.assertEqual(tr.heartbeat()[0], 200)                # a 已返回、回收：照常用
         self.assertEqual(hits[-1], "http://a")
 
 
-class TestTrackerInjection(unittest.TestCase):
+class TestTrackerInjection(MediumTest):
     def test_tracker_uses_injected_sampler_and_releaser(self):
         """EphemeralTracker 的采样与释放可注入：payload 全取注入的采样，远程 stop 收尾调注入的释放，不碰本机 collect_* 与 unassign。"""
         data = {"mono": 100.0, "gpus": [{"index": 0, "uuid": "GPU-a", "name": "NVIDIA L4", "util": 80.0, "mem_used": 9000.0, "mem_total": 23034.0}],
@@ -589,7 +598,7 @@ class TestTrackerInjection(unittest.TestCase):
         self.assertEqual(released, [1])
 
 
-class TestCli(unittest.TestCase):
+class TestCli(LargeTest):
     def test_build_colab_argv_and_parse(self):
         argv = CR.build_colab_argv("/usr/local/bin/colab", "exec", colab_config="/tmp/c.json", server="s1", extra_args=["--timeout", "20"])
         self.assertEqual(argv, ["/usr/local/bin/colab", "--config", "/tmp/c.json", "exec", "-s", "s1", "--timeout", "20"])
@@ -729,7 +738,7 @@ class TestCli(unittest.TestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "依赖 POSIX 信号与 /proc 进程探测")
-class TestRelayEndToEndBoard(unittest.TestCase):
+class TestRelayEndToEndBoard(LargeTest):
     """真实临时看板（FX.board）+ 本机 python 充当远端 kernel：中继经 client.call 上报、收尾与远程 stop。"""
 
     def setUp(self):
@@ -841,10 +850,20 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         rec = EP.load_json(EP._file("colab-standby"), None)
         self.assertEqual((rec["state"], rec["jobs"][0]["status"]), ("down", "done"))
 
-    def test_board_remote_stop_terms_then_kills_and_releases(self):
-        proc = _spawn("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)")
+    def _signal_target(self, setup):
+        # 信号处理器装好后才通知父进程，避免启动慢时误发 SIGTERM。
+        proc = _spawn(setup + "\nprint('ready', flush=True)\ntime.sleep(60)", stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
         self.addCleanup(_reap, proc)
-        time.sleep(0.2)
+        self._expect_marker(proc, b"ready")
+        return proc
+
+    def _expect_marker(self, proc, marker):
+        self.assertTrue(select.select([proc.stdout], [], [], 5)[0], f"未收到子进程标记 {marker!r}")
+        self.assertEqual(proc.stdout.readline().strip(), marker)
+
+    def test_board_remote_stop_terms_then_kills_and_releases(self):
+        proc = self._signal_target("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)")
         n = [0]
 
         def on_probe():
@@ -889,11 +908,12 @@ class TestRelayEndToEndBoard(unittest.TestCase):
 
     def test_remote_stop_with_zero_grace_pulls_final_log_before_finish(self):
         logp = self.td / "stop.log"
-        proc = _spawn(f"import signal, sys, time\nlog = open({str(logp)!r}, 'a')\nlog.write('PROGRESS 1/100\\n'); log.flush()\n"
-                      "def h(*_):\n    log.write('PROGRESS 99/100 checkpoint saved\\n'); log.flush()\n"
-                      "signal.signal(signal.SIGTERM, h)\ntime.sleep(60)")
-        self.addCleanup(_reap, proc)
-        time.sleep(0.3)
+        proc = self._signal_target(
+            f"import signal, time\nlog = open({str(logp)!r}, 'a')\nlog.write('PROGRESS 1/100\\n'); log.flush()\n"
+            "def h(*_):\n    log.write('PROGRESS 99/100 checkpoint saved\\n'); log.flush()\n"
+            "    print('checkpoint', flush=True)\n"
+            "signal.signal(signal.SIGTERM, h)"
+        )
         real = _local_kernel([])
         n = [0]
 
@@ -904,7 +924,7 @@ class TestRelayEndToEndBoard(unittest.TestCase):
                     client.call("POST", "/api/ephemeral/colab-stop-log/stop", {})
             out = real(argv, timeout, stdin_text)
             if stdin_text and "'relay_signal'" in stdin_text and '"sig": "TERM"' in stdin_text:
-                time.sleep(0.3)                                    # 让目标的 SIGTERM 处理写完 checkpoint 行
+                self._expect_marker(proc, b"checkpoint")
             return out
 
         rc = self._relay(runner, pid=proc.pid, log_path=str(logp), host_id="colab-stop-log", grace_s=0.0)
@@ -962,28 +982,7 @@ class TestRelayEndToEndBoard(unittest.TestCase):
     def test_boot_id_derivation_and_first_probe_only(self):
         """#817：detect_boot_id / boot_instance_id 规范化校验；仅首轮探测带回 boot_id；
         仅当同时具备 (boot_id, pid, starttime) 时派生稳定 instance_id，缺失任一项回退随机，显式 --instance-id 优先。"""
-        with tempfile.TemporaryDirectory() as td:
-            bp = Path(td) / "boot_id"
-            bp.write_text("550E8400-E29B-41D4-A716-446655440000\n", encoding="utf-8")
-            raw = LE.detect_boot_id(str(bp))
-            self.assertEqual(raw, "550E8400-E29B-41D4-A716-446655440000")
-            iid = LE.boot_instance_id(raw, pid=12345, starttime=98765)
-            self.assertEqual(iid, "boot-550e8400-e29b-41d4-a716-446655440000-p12345-98765")
-            self.assertRegex(iid, EP.INSTANCE_ID_RE)
-            self.assertIsNone(LE.detect_boot_id(str(Path(td) / "missing")))
-            self.assertIsNone(LE.boot_instance_id("   ", pid=1, starttime=1))
-            self.assertIsNone(LE.boot_instance_id(None, pid=1, starttime=1))
-            # 缺 pid 或 starttime（或非法类型）一律返回 None，绝不退化为仅 boot-<boot_id>
-            self.assertIsNone(LE.boot_instance_id(raw))
-            self.assertIsNone(LE.boot_instance_id(raw, pid=12345))
-            self.assertIsNone(LE.boot_instance_id(raw, pid=0, starttime=10))
-            self.assertIsNone(LE.boot_instance_id(raw, pid=12345, starttime=-1))
-            # 超长 boot_id 折叠头部但完整保留 suffix，总长 <= 64 且不同 pid/starttime 必不同
-            long_a = LE.boot_instance_id("___" + "a" * 80, pid=101, starttime=500)
-            long_b = LE.boot_instance_id("___" + "a" * 80, pid=101, starttime=501)
-            self.assertLessEqual(len(long_a), 64)
-            self.assertRegex(long_a, EP.INSTANCE_ID_RE)
-            self.assertNotEqual(long_a, long_b)
+        self._assert_boot_id_format()
 
         with mock.patch.object(LE, "collect_gpus", return_value=[]), \
                 mock.patch.object(LE, "detect_boot_id", return_value="11111111-2222-3333-4444-555555555555") as mb:
@@ -1021,46 +1020,78 @@ class TestRelayEndToEndBoard(unittest.TestCase):
                                    url="http://127.0.0.1:9", token="", project="proj-a", job="j1", host_id="colab-b1")
         self.assertTrue(tr_noboot.instance_id.startswith("run-"))
 
+    def _assert_boot_id_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "boot_id"
+            bp.write_text("550E8400-E29B-41D4-A716-446655440000\n", encoding="utf-8")
+            raw = LE.detect_boot_id(str(bp))
+            self.assertEqual(raw, "550E8400-E29B-41D4-A716-446655440000")
+            iid = LE.boot_instance_id(raw, pid=12345, starttime=98765)
+            self.assertEqual(iid, "boot-550e8400-e29b-41d4-a716-446655440000-p12345-98765")
+            self.assertRegex(iid, EP.INSTANCE_ID_RE)
+            self.assertIsNone(LE.detect_boot_id(str(Path(td) / "missing")))
+            self.assertIsNone(LE.boot_instance_id("   ", pid=1, starttime=1))
+            self.assertIsNone(LE.boot_instance_id(None, pid=1, starttime=1))
+            # 缺 pid 或 starttime（或非法类型）一律返回 None，绝不退化为仅 boot-<boot_id>
+            self.assertIsNone(LE.boot_instance_id(raw))
+            self.assertIsNone(LE.boot_instance_id(raw, pid=12345))
+            self.assertIsNone(LE.boot_instance_id(raw, pid=0, starttime=10))
+            self.assertIsNone(LE.boot_instance_id(raw, pid=12345, starttime=-1))
+            # 超长 boot_id 折叠头部但完整保留 suffix，总长 <= 64 且不同 pid/starttime 必不同
+            long_a = LE.boot_instance_id("___" + "a" * 80, pid=101, starttime=500)
+            long_b = LE.boot_instance_id("___" + "a" * 80, pid=101, starttime=501)
+            self.assertLessEqual(len(long_a), 64)
+            self.assertRegex(long_a, EP.INSTANCE_ID_RE)
+            self.assertNotEqual(long_a, long_b)
+
     def test_same_vm_reconnect_reuses_boot_id_without_false_failure(self):
         """#817 端到端回归：同台未重启 VM 重连同一在跑进程 (boot_id, pid, starttime) 复用稳定 instance_id 不误判 failed；
         超时后重连撤销误结转行；同 VM 切换新进程 / 重跑同名短任务 / 重启换 boot_id 均自然获得新 instance_id。"""
+        boot_a = "550e8400-e29b-41d4-a716-446655440000"
+        self._assert_reconnect_and_rerun(boot_a)
+        self._assert_timeout_recovery(boot_a)
+        self._assert_switch_settles_previous_job(boot_a)
+        self._assert_reboot_settles_previous_job(boot_a)
+        self._assert_explicit_instance_id(boot_a)
+
+    @staticmethod
+    def _runner_with_boot(boot_val: str, *, starttime_fallback: int = 1001, detach_on_probe: int = 0,
+                          on_first_probe=None):
+        real = _local_kernel([])
+        n = [0]
+
+        def run(argv, timeout, stdin_text=None):
+            if stdin_text and "'relay_probe'" in stdin_text:
+                n[0] += 1
+                if detach_on_probe and n[0] == detach_on_probe:
+                    os.kill(os.getpid(), signal.SIGINT)
+            rc, out, err = real(argv, timeout, stdin_text)
+            if rc == 0 and stdin_text and "'relay_probe'" in stdin_text and CR._BEGIN_MARK in out:
+                obj = CR.parse_marked_json(out)
+                if "started_at" in obj:
+                    obj["boot_id"] = boot_val
+                    if obj.get("starttime") is None:
+                        obj["starttime"] = starttime_fallback
+                    if on_first_probe is not None:
+                        on_first_probe()
+                    out = _wrap_json(obj)
+            return rc, out, err
+
+        return run
+
+    def _spawn_until_eof(self):
+        # 首次探测完成后关闭写端，让任务自然退出，不再轮询标记文件。
+        proc = _spawn("import sys; sys.stdin.buffer.read()", stdin=subprocess.PIPE)
+        self.addCleanup(_reap, proc)
+        self.addCleanup(proc.stdin.close)
+        return proc
+
+    def _assert_reconnect_and_rerun(self, boot_a):
         from labmon import store as DB
 
-        def _runner_with_boot(boot_val: str, *, starttime_fallback: int = 1001, detach_on_probe: int = 0,
-                              on_first_probe=None):
-            real = _local_kernel([])
-            n = [0]
-
-            def run(argv, timeout, stdin_text=None):
-                if stdin_text and "'relay_probe'" in stdin_text:
-                    n[0] += 1
-                    if detach_on_probe and n[0] == detach_on_probe:
-                        os.kill(os.getpid(), signal.SIGINT)
-                rc, out, err = real(argv, timeout, stdin_text)
-                if rc == 0 and stdin_text and "'relay_probe'" in stdin_text and CR._BEGIN_MARK in out:
-                    obj = CR.parse_marked_json(out)
-                    if "started_at" in obj:
-                        obj["boot_id"] = boot_val
-                        if obj.get("starttime") is None:
-                            obj["starttime"] = starttime_fallback
-                        if on_first_probe is not None:
-                            on_first_probe()
-                        out = _wrap_json(obj)
-                return rc, out, err
-
-            return run
-
-        boot_a = "550e8400-e29b-41d4-a716-446655440000"
-
-        def _spawn_until(flag: Path):
-            p = _spawn(f"import os, time\nwhile not os.path.exists({str(flag)!r}):\n    time.sleep(0.05)\n")
-            self.addCleanup(_reap, p)
-            return p
-
         # 1) 同 VM 脱离后重连同一个在跑进程：复用同一 (boot_id, pid, starttime)，不写 rc=-1 failed，最终仅一条 done
-        flag1 = self.td / "done1"
-        proc1 = _spawn_until(flag1)
-        rc1 = self._relay(_runner_with_boot(boot_a, starttime_fallback=1001, detach_on_probe=2),
+        proc1 = self._spawn_until_eof()
+        rc1 = self._relay(self._runner_with_boot(boot_a, starttime_fallback=1001, detach_on_probe=2),
                           pid=proc1.pid, host_id="colab-reconn", job="exp-keep")
         self.assertEqual(rc1, 128 + signal.SIGINT)
         rec1 = EP.load_json(EP._file("colab-reconn"), None)
@@ -1073,7 +1104,7 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         rec1["last_push_t"] = time.time() - 10.0
         EP.save_json(EP._file("colab-reconn"), rec1)
         rc2 = self._relay(
-            _runner_with_boot(boot_a, starttime_fallback=1001, on_first_probe=lambda: flag1.write_text("ok")),
+            self._runner_with_boot(boot_a, starttime_fallback=1001, on_first_probe=proc1.stdin.close),
             pid=proc1.pid, host_id="colab-reconn", job="exp-keep",
         )
         self.assertEqual(rc2, 0)
@@ -1086,12 +1117,11 @@ class TestRelayEndToEndBoard(unittest.TestCase):
 
         # 2) 同 VM 在上一个任务正常 closing=True 后立刻重跑同名短任务（新进程不同 pid/starttime）：自然换新 instance_id，不撞 closing / 10s 幂等窗口
         # 确定性拨快墙钟 +3s（仍在 10s 幂等窗口内，但严格跨过上一轮整秒桶，避免亚秒碰撞且零 wall-clock sleep，#897 1d）
-        flag2 = self.td / "done2"
-        proc_rerun = _spawn_until(flag2)
+        proc_rerun = self._spawn_until_eof()
         real_time = time.time
         with mock.patch.object(time, "time", lambda: real_time() + 3.0):
             rc_rerun = self._relay(
-                _runner_with_boot(boot_a, starttime_fallback=1002, on_first_probe=lambda: flag2.write_text("ok")),
+                self._runner_with_boot(boot_a, starttime_fallback=1002, on_first_probe=proc_rerun.stdin.close),
                 pid=proc_rerun.pid, host_id="colab-reconn", job="exp-keep",
             )
         self.assertEqual(rc_rerun, 0)
@@ -1100,11 +1130,13 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         usage_after_rerun = [r for _, r in DB.query_usage(host="colab-reconn", project="proj-a")]
         self.assertEqual([r["st"] for r in usage_after_rerun], ["done", "done"])
 
+    def _assert_timeout_recovery(self, boot_a):
+        from labmon import store as DB
+
         # 3) 同 VM 脱离后超过 ttl_s 被误结转为 failed，再重连同一个进程并完成：撤销超时失败行，仅留唯一 done
-        flag3 = self.td / "done3"
-        proc_to = _spawn_until(flag3)
+        proc_to = self._spawn_until_eof()
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=2001, detach_on_probe=2),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=2001, detach_on_probe=2),
                         pid=proc_to.pid, host_id="colab-reconn-to", job="exp-to"),
             128 + signal.SIGINT,
         )
@@ -1112,25 +1144,27 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         to_rows = [r for _, r in DB.query_usage(host="colab-reconn-to", project="proj-a")]
         self.assertEqual([(r["n"], r["st"]) for r in to_rows], [("exp-to", "failed")])
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=2001, on_first_probe=lambda: flag3.write_text("ok")),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=2001, on_first_probe=proc_to.stdin.close),
                         pid=proc_to.pid, host_id="colab-reconn-to", job="exp-to"),
             0,
         )
         final_to_rows = [r for _, r in DB.query_usage(host="colab-reconn-to", project="proj-a")]
         self.assertEqual([(r["n"], r["st"]) for r in final_to_rows], [("exp-to", "done")])
 
+    def _assert_switch_settles_previous_job(self, boot_a):
+        from labmon import store as DB
+
         # 4) 同 VM 脱离后在 TTL 内切换去监控另一个新任务（新进程）：自然派生新 instance_id，旧 running 自动按 rc=-1 结转进 usage
         proc_sw1 = _spawn("import time; time.sleep(60)")
         self.addCleanup(_reap, proc_sw1)
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=3001, detach_on_probe=2),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=3001, detach_on_probe=2),
                         pid=proc_sw1.pid, host_id="colab-switch", job="exp-sw-old"),
             128 + signal.SIGINT,
         )
-        flag4 = self.td / "done4"
-        proc_sw2 = _spawn_until(flag4)
+        proc_sw2 = self._spawn_until_eof()
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=3002, on_first_probe=lambda: flag4.write_text("ok")),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=3002, on_first_probe=proc_sw2.stdin.close),
                         pid=proc_sw2.pid, host_id="colab-switch", job="exp-sw-new"),
             0,
         )
@@ -1138,19 +1172,21 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual({r["n"]: (r["st"], r.get("rc")) for r in sw_rows},
                          {"exp-sw-old": ("failed", "-1"), "exp-sw-new": ("done", "0")})
 
+    def _assert_reboot_settles_previous_job(self, boot_a):
+        from labmon import store as DB
+
         # 5) 真正重启/新开 VM（boot_id 变更）：自然派生新 instance_id，旧实例残留 running 按 rc=-1 结转为 failed
         boot_b = "660e8400-e29b-41d4-a716-446655440001"
         proc_old = _spawn("import time; time.sleep(60)")
         self.addCleanup(_reap, proc_old)
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=4001, detach_on_probe=2),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=4001, detach_on_probe=2),
                         pid=proc_old.pid, host_id="colab-reboot", job="exp-old"),
             128 + signal.SIGINT,
         )
-        flag5 = self.td / "done5"
-        proc_new = _spawn_until(flag5)
+        proc_new = self._spawn_until_eof()
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_b, starttime_fallback=4001, on_first_probe=lambda: flag5.write_text("ok")),
+            self._relay(self._runner_with_boot(boot_b, starttime_fallback=4001, on_first_probe=proc_new.stdin.close),
                         pid=proc_new.pid, host_id="colab-reboot", job="exp-new"),
             0,
         )
@@ -1160,11 +1196,11 @@ class TestRelayEndToEndBoard(unittest.TestCase):
         self.assertEqual({r["n"]: (r["st"], r.get("rc")) for r in reboot_rows},
                          {"exp-old": ("failed", "-1"), "exp-new": ("done", "0")})
 
+    def _assert_explicit_instance_id(self, boot_a):
         # 6) 显式 --instance-id 覆盖远端 boot_id
-        flag6 = self.td / "done6"
-        proc_exp = _spawn_until(flag6)
+        proc_exp = self._spawn_until_eof()
         self.assertEqual(
-            self._relay(_runner_with_boot(boot_a, starttime_fallback=5001, on_first_probe=lambda: flag6.write_text("ok")),
+            self._relay(self._runner_with_boot(boot_a, starttime_fallback=5001, on_first_probe=proc_exp.stdin.close),
                         pid=proc_exp.pid, host_id="colab-override", job="exp-ovr", instance_id="manual-id-99"),
             0,
         )

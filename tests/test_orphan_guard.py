@@ -20,12 +20,14 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import labmon_agent as LA  # noqa: E402
 from labmon.worker import osutil as WOS  # noqa: E402
 
 
 def _wait_until(pred, timeout: float = 10.0, step: float = 0.05) -> bool:
+    # pid 文件与未回收的僵尸态没有跨平台通知接口，仅在截止时间内短轮询。
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if pred():
@@ -34,7 +36,7 @@ def _wait_until(pred, timeout: float = 10.0, step: float = 0.05) -> bool:
     return bool(pred())
 
 
-class ParentGuardUnitTest(unittest.TestCase):
+class ParentGuardUnitTest(SmallTest):
     """验证 worker.osutil 父进程守卫唯一实现与 labmon_agent 薄兜底口径一致。"""
 
     def test_unset_and_invalid_env_returns_none(self):
@@ -131,7 +133,7 @@ class ParentGuardUnitTest(unittest.TestCase):
         self.assertIn("0.15s", why or "")
 
 
-class DetachedWorkerParentGuardTest(unittest.TestCase):
+class DetachedWorkerParentGuardTest(LargeTest):
     """端到端验证真实 detached labmon_worker.py 的父进程存活守卫与生产零影响。"""
 
     def _spawn_detached_worker(self, tmp: Path, host: str, extra_env: dict[str, str]) -> tuple[subprocess.Popen, Path]:
@@ -191,7 +193,7 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
         parent.kill()
         parent.wait(timeout=5)
 
-        self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0), "父进程死亡后 detached worker 未自动退出")
+        self.assertTrue(wk.wait(timeout=8.0) is not None, "父进程死亡后 detached worker 未自动退出")
         self.assertEqual(wk.returncode, 0)
         self.assertFalse(pid_file.exists(), "优雅退出后应清理 worker.pid")
         wlog = (hdir / "worker.log").read_text(encoding="utf-8", errors="replace")
@@ -215,7 +217,7 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
         # 故意只 kill 不 wait，使 parent 维持 zombie 状态
         parent.kill()
         self.assertTrue(_wait_until(lambda: WOS.is_pid_zombie(parent.pid), timeout=5.0), "被杀子进程未进入 zombie 态")
-        self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0), "父进程为未回收 zombie 时 detached worker 未自动退出")
+        self.assertTrue(wk.wait(timeout=8.0) is not None, "父进程为未回收 zombie 时 detached worker 未自动退出")
         self.assertEqual(wk.returncode, 0)
         self.assertFalse(pid_file.exists(), "优雅退出后应清理 worker.pid")
 
@@ -226,7 +228,7 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
             tmp, "guard-life",
             {"LABMON_PARENT_PID": str(os.getpid()), "LABMON_MAX_LIFE_S": "0.6"},
         )
-        self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0), "超过 LABMON_MAX_LIFE_S 后 worker 未退出")
+        self.assertTrue(wk.wait(timeout=8.0) is not None, "超过 LABMON_MAX_LIFE_S 后 worker 未退出")
         self.assertEqual(wk.returncode, 0)
         wlog = (hdir / "worker.log").read_text(encoding="utf-8", errors="replace")
         self.assertIn("LABMON_MAX_LIFE_S", wlog)
@@ -237,7 +239,8 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
         wk, hdir = self._spawn_detached_worker(tmp, "guard-none", {})
         pid_file = hdir / "worker.pid"
         self.assertTrue(_wait_until(lambda: pid_file.is_file(), timeout=10.0), "worker 未按预期启动")
-        time.sleep(0.9)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            wk.wait(timeout=0.9)
         self.assertIsNone(wk.poll(), "未设置守卫环境变量时 worker 不应自行退出")
         # 正常停掉
         class _P:
@@ -245,11 +248,28 @@ class DetachedWorkerParentGuardTest(unittest.TestCase):
             stop_req = str(hdir / "stop.req")
             stopped = str(hdir / "stopped")
         WOS.stop_worker_process(_P(), wk.pid)
-        self.assertTrue(_wait_until(lambda: wk.poll() is not None, timeout=8.0))
+        self.assertTrue(wk.wait(timeout=8.0) is not None)
 
 
-class AgentParentGuardTest(unittest.TestCase):
+class AgentParentGuardTest(MediumTest):
     """验证 LabmonAgent.run_forever() 复用同一守卫口径并在触发后优雅退出，且严格隔离用户级状态目录。"""
+
+    def _late_guard(self):
+        """模拟共享模块在启动 0.16 秒后就绪，并核对补建沿用首次启动时刻。"""
+        guard = LA._parent_guard_from_env
+        reason = LA._parent_guard_reason
+        starts = []
+
+        def load_guard(worker_home, env=None, now=None):
+            starts.append(now)
+            return guard(worker_home, env=env, now=now)
+
+        def check_guard(guard, worker_home=None, now=None):
+            return reason(guard, worker_home, now=starts[0] + 0.16)
+
+        self.enterContext(mock.patch.object(LA, "_parent_guard_from_env", side_effect=load_guard))
+        self.enterContext(mock.patch.object(LA, "_parent_guard_reason", side_effect=check_guard))
+        return starts
 
     def test_agent_run_forever_exits_on_max_life_guard(self):
         tmp = FX.mkdtemp(self, prefix="labmon-agent-guard-")
@@ -291,13 +311,13 @@ class AgentParentGuardTest(unittest.TestCase):
             data_root=str(tmp / "data"),
             interval=30.0,
         )
+        starts = self._late_guard()
         ready = {"on": False}
 
         def fake_load(_wh=None):
             return WOS if ready["on"] else None
 
         def fake_sync():
-            time.sleep(0.16)
             ready["on"] = True
             return True, 200
 
@@ -312,6 +332,8 @@ class AgentParentGuardTest(unittest.TestCase):
             t0 = time.monotonic()
             rc = ag.run_forever()
             elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual(starts[-1], starts[0])
         self.assertEqual(rc, 0)
         self.assertLess(elapsed, 2.0, f"共享模块就绪后未以启动时刻补建守卫及时退出：elapsed={elapsed:.2f}s")
 
@@ -326,6 +348,7 @@ class AgentParentGuardTest(unittest.TestCase):
             worker_dir=str(tmp / "wdir"),
             interval=30.0,
         )
+        starts = self._late_guard()
         ready = {"on": False}
         shutdown_called = []
 
@@ -333,7 +356,6 @@ class AgentParentGuardTest(unittest.TestCase):
             return WOS if ready["on"] else None
 
         def fake_start():
-            time.sleep(0.16)
             ready["on"] = True
 
         with mock.patch.dict(os.environ, {"LABMON_MAX_LIFE_S": "0.15"}, clear=False), \
@@ -347,12 +369,14 @@ class AgentParentGuardTest(unittest.TestCase):
             t0 = time.monotonic()
             rc = FX.run_with_timeout(self, ag.run_ephemeral, timeout=15.0, on_timeout=ag.stop, label="orphan_guard run_ephemeral")
             elapsed = time.monotonic() - t0
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual(starts[-1], starts[0])
         self.assertEqual(rc, 0)
         self.assertLess(elapsed, 2.0, f"临时 Agent 共享模块就绪后未补建守卫及时退出：elapsed={elapsed:.2f}s")
         self.assertEqual(len(shutdown_called), 1)
 
 
-class FixturesCleanupHelperTest(unittest.TestCase):
+class FixturesCleanupHelperTest(MediumTest):
     """验证 tests/fixtures.py 唯一清理辅助：ps -axww 防截断、严格路径边界绝不误伤宿主进程、mkdtemp 自动清理。"""
 
     def test_path_in_cmdline_strict_boundary(self):
@@ -375,12 +399,12 @@ class FixturesCleanupHelperTest(unittest.TestCase):
 
         long_pad = "x" * 240
         fake_ps = "\n".join([
-            f"  1   1 /sbin/init",
+            "  1   1 /sbin/init",
             f"  {os.getpid()}   {os.getpid()} python3 -m unittest {tmp}",
             f"  22222 22222 python3 --pad {long_pad} {tmp}/labmon_worker.py run --host t1",
             f"  33333 33333 python3 {tmp}2/labmon_worker.py run --host t2",
-            f"  44444 44444 python3 /root/labmon/labmon_worker.py run --host real-host",
-            f"  55555 55555 python3 -m labmon wait -c /home/u/proj/monitor.toml",
+            "  44444 44444 python3 /root/labmon/labmon_worker.py run --host real-host",
+            "  55555 55555 python3 -m labmon wait -c /home/u/proj/monitor.toml",
         ]) + "\n"
         res = subprocess.CompletedProcess(["ps"], 0, stdout=fake_ps, stderr="")
         with mock.patch.object(FX.os, "name", "posix"), \
@@ -394,7 +418,7 @@ class FixturesCleanupHelperTest(unittest.TestCase):
     def test_mkdtemp_registers_cleanup(self):
         created: list[Path] = []
 
-        class _Dummy(unittest.TestCase):
+        class _Dummy(MediumTest):
             def runTest(self):
                 d = FX.mkdtemp(self, prefix="labmon-mkdtemp-check-")
                 created.append(d)
@@ -415,7 +439,7 @@ class FixturesCleanupHelperTest(unittest.TestCase):
 
         events: list[str] = []
 
-        class _Pair(unittest.TestCase):
+        class _Pair(SmallTest):
             def test_first(self):
                 self.addCleanup(events.append, "cleanup1")
                 events.append("run1")

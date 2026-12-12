@@ -27,6 +27,7 @@ DP = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(DP)
 sys.path.insert(0, str(ROOT / "tests"))
 from fixtures import no_git_env  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 
 def setUpModule():
@@ -40,7 +41,7 @@ def real_env():
     return mock.patch.dict(os.environ, env, clear=True)
 
 
-class PythonTest(unittest.TestCase):
+class PythonTest(SmallTest):
     def test_wrong_interpreter(self):
         import io
         err = io.StringIO()
@@ -170,7 +171,7 @@ class Rig:
                 return 2, [f"没部署：{e}"]
 
 
-class DeployTest(unittest.TestCase):
+class DeployTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
@@ -680,7 +681,7 @@ class DeployTest(unittest.TestCase):
         self.assertIn("另 19 个", text)
 
 
-class HttpTest(unittest.TestCase):
+class HttpTest(MediumTest):
     def test_collect_retries_incomplete_response_once(self):
         """响应体不足 Content-Length 时重试一次，第二次也断了就交给部署核对。"""
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -799,7 +800,7 @@ def commit(repo: Path, path: str, text: str, msg: str) -> str:
     return sh_git(repo, "rev-parse", "HEAD")
 
 
-class RemoteTest(unittest.TestCase):
+class RemoteTest(LargeTest):
     """远端模式（#164）：本地主 checkout 打 bundle、经 POST /api/admin/deploy 传给看板服务，服务端快进它那份 checkout、要重启的交给 restart_later。
     看板服务真起（端口 0，内网入口；公网入口另起 Listener），服务端 checkout、本地主 checkout、GitHub 都是临时 git 仓库。"""
 
@@ -808,6 +809,7 @@ class RemoteTest(unittest.TestCase):
         from labmon import serve as SV
         from fixtures import make_token
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         d = Path(self.tmp.name)
         self.up, self.cli, self.srv = d / "up.git", d / "cli", d / "srv"
         sh_git(d, "init", "-q", "--bare", str(self.up))
@@ -828,24 +830,27 @@ class RemoteTest(unittest.TestCase):
             from labmon.state import save_json, state_dir
             save_json(state_dir() / "snapshot.json", {"generated": time.time(), "hosts": [], "projects": []})
             return True
-        self.ps = [mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}), mock.patch.dict(LD.RUNNING), mock.patch.dict(LD.RESTART),
+        patches = [mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")}), mock.patch.dict(LD.RUNNING), mock.patch.dict(LD.RESTART),
                    mock.patch.object(LD, "ROOT", self.srv), mock.patch.object(LD.S, "LOG", log),
                    mock.patch.object(LD.S, "restart_later", restart_later),
                    mock.patch.object(DP, "ROOT", self.cli), mock.patch.object(DP, "TEST_ENV", ()), mock.patch.dict(DP.TARGET),
                    mock.patch.object(DP, "say", lambda m: None), mock.patch.object(DP, "page_check", lambda snap: (True, "页面过了")),
                    mock.patch.object(DP, "SKEW", [0.0]), mock.patch.object(DP, "PENDING_FILE", d / "deploy_pending.json")]
-        for p in self.ps:
-            p.start()
+        # 绑定回环端口也可能失败，setUp 中每个已生效的替身都要独立回收。
+        for patcher in patches:
+            self.enterContext(patcher)
         LD.mark_start()
         collect_now()                          # 已有一份快照（/overview.json 有得读）
         self.tok = make_token(scopes=("deploy",))
         os.environ["LABMON_TOKEN"] = self.tok
         self.server = SV.Server(("127.0.0.1", 0), [])
+        self.addCleanup(self.server.server_close)
         self.pub = SV.Listener(("127.0.0.1", 0), self.server)
-        self.ps.append(mock.patch.object(self.server.overview, "collect_now", collect_now))
-        self.ps[-1].start()
+        self.addCleanup(self.pub.server_close)
+        self.enterContext(mock.patch.object(self.server.overview, "collect_now", collect_now))
         for s in (self.server, self.pub):
             threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(s.shutdown)
         DP.TARGET.update(url=f"http://127.0.0.1:{self.server.server_address[1]}/", ca=None)
 
     def run_deploy(self):
@@ -853,14 +858,6 @@ class RemoteTest(unittest.TestCase):
             return DP.deploy(1)
         except DP.Stop as e:
             return 2, [f"没部署：{e}"]
-
-    def tearDown(self):
-        for s in (self.server, self.pub):
-            s.shutdown()
-            s.server_close()
-        for p in reversed(self.ps):
-            p.stop()
-        self.tmp.cleanup()
 
     def test_bundle_fast_forwards_and_restarts(self):
         """两个提交（代码与文档）推到 GitHub 后部署：服务端 checkout 快进到同一个提交、重启一次，/api/me 报出新提交，核对全过。"""
@@ -1020,8 +1017,8 @@ class RemoteTest(unittest.TestCase):
 
     def test_deploy_tell_route_and_wait_delivery(self):
         """#275：POST /api/deploy/tell 鉴权（公网 404、非 deploy 令牌 403、备用看板 409）、仅发未归档活跃项目、--tell 过滤及 labmon wait 接收。"""
-        from fixtures import make_token, register
-        from labmon import lease as LS, projects as PJ, records as RC, waits as WT
+        from fixtures import register
+        from labmon import projects as PJ
 
         lan, pub = self.server.server_address[1], self.pub.server_address[1]
         payload = {
@@ -1031,19 +1028,7 @@ class RemoteTest(unittest.TestCase):
             "restart": True,
             "worker": True,
         }
-        # 权限校验：公网 404，普通用户/非 deploy 令牌 403，非法参数 400
-        self.assertEqual(self.post(pub, "/api/deploy/tell", self.tok, payload)[0], 404)
-        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("ann", "user", scopes=("project",)), payload)[0], 403)
-        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("bob", scopes=("read",)), payload)[0], 403)
-        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("bob", scopes=("project",)), payload)[0], 403)
-        self.assertEqual(self.post(lan, "/api/deploy/tell", self.tok, {"commit": ""})[0], 400)
-        self.assertEqual(self.post(lan, "/api/deploy/tell", self.tok, {"commit": "abc1234", "worker": "yes"})[0], 400)
-
-        # 备用看板拒绝（409 standby）
-        with mock.patch.object(LS, "primary", return_value=False):
-            code, d = self.post(lan, "/api/deploy/tell", self.tok, payload)
-        self.assertEqual(code, 409)
-        self.assertTrue(d.get("standby"))
+        self._assert_tell_access(lan, pub, payload)
 
         # 登记两个活跃项目和一个已归档项目
         tmp_dir = Path(self.tmp.name)
@@ -1068,6 +1053,42 @@ class RemoteTest(unittest.TestCase):
         self.assertNotIn("c6 提交标题 6", d["text"])
         self.assertIn("等共 6 条", d["text"])
 
+        self._assert_tell_delivered_once(tmp_dir)
+
+        # 2. 指定 projects 定向过滤：只发指定活跃项目，已归档/不存在的进 skipped
+        code, d = self.post(lan, "/api/deploy/tell", self.tok, {
+            "commit": "fedcba9",
+            "commits": ["fedcba9 fix: 定向通知"],
+            "files": ["labmon/serve.py"],
+            "projects": ["p-active-2", "p-archived", "no-such"],
+        })
+        self.assertEqual(code, 200, d)
+        self.assertEqual(d["notified"], ["p-active-2"])
+        self.assertEqual(d["skipped"], ["p-archived", "no-such"])
+        self.assertEqual(d["text"], "看板已部署到 fedcba9（已重启看板）：fedcba9 fix: 定向通知")
+        self.assertNotIn("请重读对应文件", d["text"])
+
+    def _assert_tell_access(self, lan, pub, payload):
+        from fixtures import make_token
+        from labmon import lease as LS
+
+        # 权限校验：公网 404，普通用户/非 deploy 令牌 403，非法参数 400
+        self.assertEqual(self.post(pub, "/api/deploy/tell", self.tok, payload)[0], 404)
+        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("ann", "user", scopes=("project",)), payload)[0], 403)
+        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("bob", scopes=("read",)), payload)[0], 403)
+        self.assertEqual(self.post(lan, "/api/deploy/tell", make_token("bob", scopes=("project",)), payload)[0], 403)
+        self.assertEqual(self.post(lan, "/api/deploy/tell", self.tok, {"commit": ""})[0], 400)
+        self.assertEqual(self.post(lan, "/api/deploy/tell", self.tok, {"commit": "abc1234", "worker": "yes"})[0], 400)
+
+        # 备用看板拒绝（409 standby）
+        with mock.patch.object(LS, "primary", return_value=False):
+            code, d = self.post(lan, "/api/deploy/tell", self.tok, payload)
+        self.assertEqual(code, 409)
+        self.assertTrue(d.get("standby"))
+
+    def _assert_tell_delivered_once(self, tmp_dir):
+        from labmon import projects as PJ, records as RC, waits as WT
+
         # 验证 records.told() 与 waits.wait_check() 天然接收且只报一次
         wakes = RC.told()
         self.assertEqual({w["projects"][0] for w in wakes}, {"p-active-1", "p-active-2"})
@@ -1086,19 +1107,6 @@ class RemoteTest(unittest.TestCase):
         self.assertIn("skill 已更新（改了 SKILL.md），请重读对应文件", got1[deploy_keys[0]])
         # 第二轮不重报
         self.assertEqual(WT.wait_check(cfg1, out1, sf1, overview=ov), {})
-
-        # 2. 指定 projects 定向过滤：只发指定活跃项目，已归档/不存在的进 skipped
-        code, d = self.post(lan, "/api/deploy/tell", self.tok, {
-            "commit": "fedcba9",
-            "commits": ["fedcba9 fix: 定向通知"],
-            "files": ["labmon/serve.py"],
-            "projects": ["p-active-2", "p-archived", "no-such"],
-        })
-        self.assertEqual(code, 200, d)
-        self.assertEqual(d["notified"], ["p-active-2"])
-        self.assertEqual(d["skipped"], ["p-archived", "no-such"])
-        self.assertEqual(d["text"], "看板已部署到 fedcba9（已重启看板）：fedcba9 fix: 定向通知")
-        self.assertNotIn("请重读对应文件", d["text"])
 
     def test_worker_start_route(self):
         """部署后拉起 worker 经 POST /api/worker/start（服务端 workerctl.run_out）。"""
@@ -1168,7 +1176,7 @@ def base64_of(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
-class LogTest(unittest.TestCase):
+class LogTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = Path(self.tmp.name) / "labmon.log"
@@ -1208,7 +1216,7 @@ class LogTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "没有 node，页面冒烟检查跳过")
-class SmokeTest(unittest.TestCase):
+class SmokeTest(LargeTest):
     """tests/pages/smoke.js：对 preview.build 渲染出的目录（布局同看板服务）全过；漏了 NaN、页面脚本出错都抓得到。"""
 
     @classmethod
@@ -1280,7 +1288,7 @@ class SmokeTest(unittest.TestCase):
         self.assertTrue(any(p.startswith("/assets/page.") for p in seen), seen)
 
 
-class AutoCleanBranchesTest(unittest.TestCase):
+class AutoCleanBranchesTest(SmallTest):
     """自动清理已合并/已失效分支与过期 worktree 纯函数及清理流程测试（Issue #246）。"""
 
     def test_parse_worktree_branches(self):
@@ -1440,7 +1448,7 @@ feature/untracked|
         self.assertEqual(candidates, ["feat/squashed", "fix/gone", "fix/merged"])
 
 
-class AutoCleanBranchesRepoTest(unittest.TestCase):
+class AutoCleanBranchesRepoTest(LargeTest):
     """Issue #874：在隔离临时 git 仓库中验证单分支 refspec 悬空远端引用清理、squash merge 识别、防误删护栏与离线降级。"""
 
     def setUp(self):
@@ -1471,42 +1479,7 @@ class AutoCleanBranchesRepoTest(unittest.TestCase):
 
     def test_single_branch_refspec_squash_and_safety_guards(self):
         """单分支 refspec 下：清理悬空 refs/remotes/origin/*、普通 merge、有/无 upstream 的 squash 分支；严格保留未合并/活跃 worktree/远端仍存在/main。"""
-        # 1. 普通 merge 分支（合并后删远端）
-        sh_git(self.cli, "checkout", "-q", "-b", "feat/merged-normal", "main")
-        commit(self.cli, "merged.txt", "m1\n", "normal merge commit")
-        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/merged-normal")
-        sh_git(self.cli, "checkout", "-q", "main")
-        sh_git(self.cli, "merge", "-q", "--no-ff", "feat/merged-normal", "-m", "merge normal")
-        sh_git(self.cli, "push", "-q", "origin", "main")
-        sh_git(self.cli, "push", "-q", "origin", "--delete", "feat/merged-normal")
-
-        # 2. 有 upstream 的 squash-merged 分支（模拟单分支 refspec 残留悬空 refs/remotes/origin/*）
-        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-tracked", "main")
-        commit(self.cli, "sq1.txt", "a\n", "sq1 part 1")
-        commit(self.cli, "sq1.txt", "a\nb\n", "sq1 part 2")
-        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/squashed-tracked")
-        sh_git(self.cli, "checkout", "-q", "main")
-        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-tracked")
-        sh_git(self.cli, "commit", "-q", "-m", "squash tracked")
-        sh_git(self.cli, "push", "-q", "origin", "main")
-        # 模拟外部（如 GitHub PR 合并）直接从远端删掉分支，本地仍留着 refs/remotes/origin/feat/squashed-tracked
-        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/squashed-tracked")
-
-        # 3. 仅有悬空远端跟踪引用（本地分支已不存在）
-        sh_git(self.cli, "checkout", "-q", "-b", "feat/stale-ref-only", "main")
-        commit(self.cli, "stale.txt", "s\n", "stale ref")
-        sh_git(self.cli, "push", "-q", "origin", "feat/stale-ref-only")
-        sh_git(self.cli, "checkout", "-q", "main")
-        sh_git(self.cli, "branch", "-D", "feat/stale-ref-only")
-        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/stale-ref-only")
-
-        # 4. 无 upstream 的 squash-merged 分支
-        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-no-upstream", "main")
-        commit(self.cli, "sq2.txt", "x\n", "sq2 commit")
-        sh_git(self.cli, "checkout", "-q", "main")
-        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-no-upstream")
-        sh_git(self.cli, "commit", "-q", "-m", "squash no-upstream")
-        sh_git(self.cli, "push", "-q", "origin", "main")
+        self._create_merged_and_stale_branches()
 
         # 5. 活跃 worktree 检出的分支（即便已被 squash-merged 也严禁删除）
         sh_git(self.cli, "worktree", "add", "-q", "-b", "feat/active-wt", str(self.wt_dir), "main")
@@ -1545,6 +1518,44 @@ class AutoCleanBranchesRepoTest(unittest.TestCase):
             {"refs/remotes/origin/main", "refs/remotes/origin/feat/remote-alive"},
         )
         self.assertTrue(any("悬空远端跟踪引用" in msg for msg in logs), logs)
+
+    def _create_merged_and_stale_branches(self):
+        # 1. 普通 merge 分支（合并后删远端）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/merged-normal", "main")
+        commit(self.cli, "merged.txt", "m1\n", "normal merge commit")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/merged-normal")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--no-ff", "feat/merged-normal", "-m", "merge normal")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+        sh_git(self.cli, "push", "-q", "origin", "--delete", "feat/merged-normal")
+
+        # 2. 有 upstream 的 squash-merged 分支（模拟单分支 refspec 残留悬空 refs/remotes/origin/*）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-tracked", "main")
+        commit(self.cli, "sq1.txt", "a\n", "sq1 part 1")
+        commit(self.cli, "sq1.txt", "a\nb\n", "sq1 part 2")
+        sh_git(self.cli, "push", "-q", "-u", "origin", "feat/squashed-tracked")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-tracked")
+        sh_git(self.cli, "commit", "-q", "-m", "squash tracked")
+        sh_git(self.cli, "push", "-q", "origin", "main")
+        # 模拟外部（如 GitHub PR 合并）直接从远端删掉分支，本地仍留着 refs/remotes/origin/feat/squashed-tracked
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/squashed-tracked")
+
+        # 3. 仅有悬空远端跟踪引用（本地分支已不存在）
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/stale-ref-only", "main")
+        commit(self.cli, "stale.txt", "s\n", "stale ref")
+        sh_git(self.cli, "push", "-q", "origin", "feat/stale-ref-only")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "branch", "-D", "feat/stale-ref-only")
+        sh_git(self.cli, "--git-dir", str(self.up), "update-ref", "-d", "refs/heads/feat/stale-ref-only")
+
+        # 4. 无 upstream 的 squash-merged 分支
+        sh_git(self.cli, "checkout", "-q", "-b", "feat/squashed-no-upstream", "main")
+        commit(self.cli, "sq2.txt", "x\n", "sq2 commit")
+        sh_git(self.cli, "checkout", "-q", "main")
+        sh_git(self.cli, "merge", "-q", "--squash", "feat/squashed-no-upstream")
+        sh_git(self.cli, "commit", "-q", "-m", "squash no-upstream")
+        sh_git(self.cli, "push", "-q", "origin", "main")
 
     def test_squash_branch_with_extra_local_commit_is_kept(self):
         """分支在 squash merge 后又新增了未合入的本地提交时，必须保留不误删。"""
@@ -1697,7 +1708,7 @@ class AutoCleanBranchesRepoTest(unittest.TestCase):
         self.assertTrue(any("离线降级" in msg for msg in logs), logs)
 
 
-class TellSkillTest(unittest.TestCase):
+class TellSkillTest(SmallTest):
     """#373：deploy/tell 含 skills/lab-experiments/ 改动时列出具体变更文件并提醒重读，不含时保持原样。"""
 
     def test_tell_text_with_skill_files(self):
@@ -1745,7 +1756,7 @@ class TellSkillTest(unittest.TestCase):
         self.assertNotIn("请重读对应文件", other)
 
 
-class DiagTest(unittest.TestCase):
+class DiagTest(MediumTest):
     """#536：deploy.diag() 与 /proc 解析、缓存汇总、大文件扫描及脱敏边界单测。"""
 
     def test_rss_and_thread_stat_parsing(self):
@@ -1777,39 +1788,44 @@ class DiagTest(unittest.TestCase):
             self.assertIsNone(LD._thread_cpu_s(999, task_dir=task_dir, clk_tck=100))
             self.assertIsNone(LD._thread_cpu_s(None, task_dir=task_dir, clk_tck=100))
 
-            # 验证 _diag_threads 按 cpu_s 降序，且栈帧不含局部变量值
-            ev_ready = threading.Event()
-            ev_stop = threading.Event()
+            self._assert_thread_diagnostics(task_dir)
 
-            def _holder_worker():
-                secret_local = "TOP_SECRET_LOCAL_VALUE_999"  # noqa: F841
-                ev_ready.set()
-                ev_stop.wait(5)
+    def _assert_thread_diagnostics(self, task_dir):
+        from labmon import deploy as LD
 
-            t = threading.Thread(target=_holder_worker, name="diag-secret-thread", daemon=True)
-            t.start()
-            self.assertTrue(ev_ready.wait(2))
-            try:
-                cur_nid = getattr(threading.current_thread(), "native_id", None)
-                t_nid = getattr(t, "native_id", None)
-                if cur_nid is not None and t_nid is not None:
-                    for nid, ut, st_v in ((cur_nid, 30, 10), (t_nid, 500, 100)):
-                        (task_dir / str(nid)).mkdir(parents=True, exist_ok=True)
-                        (task_dir / str(nid) / "stat").write_text(
-                            f"{nid} (py (t)) R 1 2 3 4 5 6 7 8 9 10 {ut} {st_v} 0 0 20 0 1 0 999\n",
-                            encoding="utf-8",
-                        )
-                rows = LD._diag_threads(task_dir=task_dir, clk_tck=100)
-                if cur_nid is not None and t_nid is not None:
-                    self.assertEqual(rows[0]["name"], "diag-secret-thread")
-                    self.assertEqual(rows[0]["cpu_s"], 6.0)
-                target = next(r for r in rows if r["name"] == "diag-secret-thread")
-                self.assertLessEqual(len(target["stack"]), LD.DIAG_STACK_DEPTH)
-                self.assertNotIn("TOP_SECRET_LOCAL_VALUE_999", json.dumps(target, ensure_ascii=False))
-                self.assertTrue(any("_holder_worker" in f for f in target["stack"]))
-            finally:
-                ev_stop.set()
-                t.join(timeout=2)
+        # 验证 _diag_threads 按 cpu_s 降序，且栈帧不含局部变量值
+        ev_ready = threading.Event()
+        ev_stop = threading.Event()
+
+        def _holder_worker():
+            secret_local = "TOP_SECRET_LOCAL_VALUE_999"  # noqa: F841
+            ev_ready.set()
+            ev_stop.wait(5)
+
+        t = threading.Thread(target=_holder_worker, name="diag-secret-thread", daemon=True)
+        t.start()
+        self.assertTrue(ev_ready.wait(2))
+        try:
+            cur_nid = getattr(threading.current_thread(), "native_id", None)
+            t_nid = getattr(t, "native_id", None)
+            if cur_nid is not None and t_nid is not None:
+                for nid, ut, st_v in ((cur_nid, 30, 10), (t_nid, 500, 100)):
+                    (task_dir / str(nid)).mkdir(parents=True, exist_ok=True)
+                    (task_dir / str(nid) / "stat").write_text(
+                        f"{nid} (py (t)) R 1 2 3 4 5 6 7 8 9 10 {ut} {st_v} 0 0 20 0 1 0 999\n",
+                        encoding="utf-8",
+                    )
+            rows = LD._diag_threads(task_dir=task_dir, clk_tck=100)
+            if cur_nid is not None and t_nid is not None:
+                self.assertEqual(rows[0]["name"], "diag-secret-thread")
+                self.assertEqual(rows[0]["cpu_s"], 6.0)
+            target = next(r for r in rows if r["name"] == "diag-secret-thread")
+            self.assertLessEqual(len(target["stack"]), LD.DIAG_STACK_DEPTH)
+            self.assertNotIn("TOP_SECRET_LOCAL_VALUE_999", json.dumps(target, ensure_ascii=False))
+            self.assertTrue(any("_holder_worker" in f for f in target["stack"]))
+        finally:
+            ev_stop.set()
+            t.join(timeout=2)
 
     def test_caches_and_top_files(self):
         from labmon import deploy as LD, disk as DK, records as RC, serve as SV, state as ST
@@ -1818,24 +1834,7 @@ class DiagTest(unittest.TestCase):
             root = Path(td) / "state"
             ov = root / "overview"
             ov.mkdir(parents=True)
-            ext = Path(td) / "outside_huge.bin"
-            ext.write_bytes(b"X" * (4 * 1024 * 1024))
-
-            # 创建 18 个常规文件 + 1 个超大 .lock + 1 个指向外部大文件的符号链接 + 含密钥内容的 users.json
-            for i in range(18):
-                (ov / f"f{i:02d}.dat").write_bytes(b"a" * ((i + 1) * 100 * 1024))
-            (ov / "huge.lock").write_bytes(b"L" * (5 * 1024 * 1024))
-            (ov / "link_outside.bin").symlink_to(ext)
-            (root / "users.json").write_text('{"secret": "SUPER_SECRET_CRED_123"}', encoding="utf-8")
-
-            top = LD._top_files(root)
-            self.assertEqual(len(top), LD.DIAG_TOP_FILES)
-            self.assertEqual(top[0]["path"], "overview/f17.dat")
-            self.assertGreaterEqual(top[0]["mb"], top[-1]["mb"])
-            paths = {it["path"] for it in top}
-            self.assertNotIn("overview/huge.lock", paths)
-            self.assertNotIn("overview/link_outside.bin", paths)
-            self.assertNotIn("SUPER_SECRET_CRED_123", json.dumps(top, ensure_ascii=False))
+            self._assert_top_files(root, ov, td)
 
             # 真实写入各进程内缓存与 SQLite，核对 _diag_caches 汇总与路径脱敏
             with mock.patch.dict(os.environ, {"LABMON_STATE": str(root)}):
@@ -1849,19 +1848,7 @@ class DiagTest(unittest.TestCase):
                 snap_path = ov / "snapshot.json"
                 snap_path.write_text('{"generated":1,"hosts":[]}', encoding="utf-8")
 
-                def _clear_all():
-                    with ST._ROWS_CACHE_LOCK:
-                        ST._ROWS_CACHE.clear()
-                    with ST._SNAP_CACHE_LOCK:
-                        ST._SNAP_CACHE.clear()
-                    with DK._VIEW_CACHE_LOCK:
-                        DK._VIEW_CACHE.clear()
-                    with SV._RESP_CACHE_LOCK:
-                        for attr in ("_OVERVIEW_CACHE", "_PROJ_SNAP_CACHE", "_HTML_CACHE", "_RECORDS_CACHE",
-                                     "_EVENTS_RESP_CACHE", "_HOST_SERIES_CACHE", "_OVERVIEW_OCC_CACHE", "_DISK_DETAIL_CACHE"):
-                            getattr(SV, attr).clear()
-
-                _clear_all()
+                self._clear_diag_caches()
                 try:
                     with DK._VIEW_CACHE_LOCK:
                         DK._VIEW_CACHE[str(ov / "fleet/disk")] = ((1,), {"ok": True})
@@ -1890,7 +1877,43 @@ class DiagTest(unittest.TestCase):
                     self.assertEqual(c["serve"]["proj_snap"], {"count": 1, "bytes": expected_ps})
                     self.assertEqual(c["serve"]["total_bytes"], expected_ov + expected_ps)
                 finally:
-                    _clear_all()
+                    self._clear_diag_caches()
+
+    def _clear_diag_caches(self):
+        from labmon import disk as DK, serve as SV, state as ST
+
+        with ST._ROWS_CACHE_LOCK:
+            ST._ROWS_CACHE.clear()
+        with ST._SNAP_CACHE_LOCK:
+            ST._SNAP_CACHE.clear()
+        with DK._VIEW_CACHE_LOCK:
+            DK._VIEW_CACHE.clear()
+        with SV._RESP_CACHE_LOCK:
+            for attr in ("_OVERVIEW_CACHE", "_PROJ_SNAP_CACHE", "_HTML_CACHE", "_RECORDS_CACHE",
+                         "_EVENTS_RESP_CACHE", "_HOST_SERIES_CACHE", "_OVERVIEW_OCC_CACHE", "_DISK_DETAIL_CACHE"):
+                getattr(SV, attr).clear()
+
+    def _assert_top_files(self, root, ov, td):
+        from labmon import deploy as LD
+
+        ext = Path(td) / "outside_huge.bin"
+        ext.write_bytes(b"X" * (4 * 1024 * 1024))
+
+        # 创建 18 个常规文件 + 1 个超大 .lock + 1 个指向外部大文件的符号链接 + 含密钥内容的 users.json
+        for i in range(18):
+            (ov / f"f{i:02d}.dat").write_bytes(b"a" * ((i + 1) * 100 * 1024))
+        (ov / "huge.lock").write_bytes(b"L" * (5 * 1024 * 1024))
+        (ov / "link_outside.bin").symlink_to(ext)
+        (root / "users.json").write_text('{"secret": "SUPER_SECRET_CRED_123"}', encoding="utf-8")
+
+        top = LD._top_files(root)
+        self.assertEqual(len(top), LD.DIAG_TOP_FILES)
+        self.assertEqual(top[0]["path"], "overview/f17.dat")
+        self.assertGreaterEqual(top[0]["mb"], top[-1]["mb"])
+        paths = {it["path"] for it in top}
+        self.assertNotIn("overview/huge.lock", paths)
+        self.assertNotIn("overview/link_outside.bin", paths)
+        self.assertNotIn("SUPER_SECRET_CRED_123", json.dumps(top, ensure_ascii=False))
 
     def test_proc_status_and_smaps_arenas_parsing(self):
         """#884：合成 /proc/self/status 与 /proc/self/smaps 解析匿名内存、主堆与 64 MiB arena，绝不泄露路径/地址。"""
@@ -1912,66 +1935,7 @@ class DiagTest(unittest.TestCase):
             self.assertEqual(LD._proc_status_mem(st), {"rss_mb": 10.0, "rss_anon_mb": None, "rss_file_mb": None})
             self.assertEqual(LD._proc_status_mem(d / "missing"), {"rss_mb": None, "rss_anon_mb": None, "rss_file_mb": None})
 
-            # 合成 smaps：主堆 + 2 个标准 64 MiB (rw-p + ---p) arena + 1 个 128 MiB 双满合并 arena + 干扰项
-            smaps = d / "smaps"
-            smaps.write_text(
-                "\n".join([
-                    # 主堆 [heap]：40 MiB
-                    "55a000000000-55a002800000 rw-p 00000000 00:00 0                          [heap]",
-                    "Size:              40960 kB",
-                    "Rss:               40960 kB",
-                    "Private_Dirty:     40960 kB",
-                    # Arena 1：标准 64 MiB 对齐槽（32 MiB rw-p + 32 MiB ---p），无 pathname
-                    "7f0004000000-7f0006000000 rw-p 00000000 00:00 0 ",
-                    "Rss:               32768 kB",
-                    "Private_Dirty:     30720 kB",
-                    "7f0006000000-7f0008000000 ---p 00000000 00:00 0 ",
-                    "Rss:                   0 kB",
-                    "Private_Dirty:         0 kB",
-                    # Arena 2：标准 64 MiB 对齐槽（带 [anon:glibc] 标注 + 畸形行容错）
-                    "7f0008000000-7f0009000000 rw-p 00000000 00:00 0                          [anon:glibc]",
-                    "Rss:               16384 kB",
-                    "Private_Dirty:     15360 kB",
-                    "Rss:               not-an-int kB",
-                    "7f0009000000-7f000c000000 ---p 00000000 00:00 0                          [anon:glibc]",
-                    "Rss:                   0 kB",
-                    # Arena 3 & 4：内核合并的 128 MiB 双满匿名 rw-p 段（精确 64 MiB 对齐）
-                    "7f0010000000-7f0018000000 rw-p 00000000 00:00 0 ",
-                    "Rss:              102400 kB",
-                    "Private_Dirty:     98304 kB",
-                    # Arena 5 & 6：相邻满 64 MiB arena + 半满 16 MiB arena 被内核合并为 80 MiB rw-p + 48 MiB ---p
-                    "7f0060000000-7f0065000000 rw-p 00000000 00:00 0 ",
-                    "Rss:               61440 kB",
-                    "Private_Dirty:     51200 kB",
-                    "7f0065000000-7f0068000000 ---p 00000000 00:00 0 ",
-                    "Rss:                   0 kB",
-                    # 干扰项 1：8 MiB 线程栈 + 4 KiB 保护页（不占满 64 MiB 槽，不得误计）
-                    "7f0020000000-7f0020001000 ---p 00000000 00:00 0 ",
-                    "Rss:                   0 kB",
-                    "7f0020001000-7f0020801000 rw-p 00000000 00:00 0 ",
-                    "Rss:                 512 kB",
-                    "Private_Dirty:       512 kB",
-                    # 干扰项 2：64 MiB 文件映射（非匿名，不得误计且不得泄露路径）
-                    "7f0030000000-7f0034000000 rw-p 00000000 fd:01 12345                      /secret/private/libfoo.so",
-                    "Rss:               65536 kB",
-                    "Private_Dirty:     65536 kB",
-                    # 干扰项 3：纯 ---p 64 MiB 保留槽（无 rw-p，不得误计）
-                    "7f0040000000-7f0044000000 ---p 00000000 00:00 0 ",
-                    "Rss:                   0 kB",
-                    # 干扰项 4：跨 64 MiB 边界但未对齐的 64 MiB 匿名映射（非 glibc 对齐 arena，不得误计）
-                    "7f0052000000-7f0056000000 rw-p 00000000 00:00 0 ",
-                    "Rss:               10240 kB",
-                ]) + "\n",
-                encoding="utf-8",
-            )
-            info = LD._proc_smaps_arenas(smaps)
-            self.assertEqual(info["heap_mb"], 40.0)
-            self.assertEqual(info["arena_count"], 6)
-            self.assertEqual(info["arena_mb"], 208.0)          # 32 + 16 + 100 + 60
-            self.assertEqual(info["arena_dirty_mb"], 191.0)    # 30 + 15 + 96 + 50
-            dumped = json.dumps(info, ensure_ascii=False)
-            self.assertNotIn("/secret/private/libfoo.so", dumped)
-            self.assertNotIn("7f00", dumped)
+            self._assert_smaps_arenas(d)
 
             # 文件缺失安全降级为 None
             self.assertEqual(
@@ -2009,6 +1973,70 @@ class DiagTest(unittest.TestCase):
             self.assertEqual(big["arena_mb"], 320.0)
             self.assertLess(elapsed, 2.0, f"500 VMA smaps 扫描过慢：{elapsed:.3f}s")
 
+    def _assert_smaps_arenas(self, d):
+        from labmon import deploy as LD
+
+        # 合成 smaps：主堆 + 2 个标准 64 MiB (rw-p + ---p) arena + 1 个 128 MiB 双满合并 arena + 干扰项
+        smaps = d / "smaps"
+        smaps.write_text(
+            "\n".join([
+                # 主堆 [heap]：40 MiB
+                "55a000000000-55a002800000 rw-p 00000000 00:00 0                          [heap]",
+                "Size:              40960 kB",
+                "Rss:               40960 kB",
+                "Private_Dirty:     40960 kB",
+                # Arena 1：标准 64 MiB 对齐槽（32 MiB rw-p + 32 MiB ---p），无 pathname
+                "7f0004000000-7f0006000000 rw-p 00000000 00:00 0 ",
+                "Rss:               32768 kB",
+                "Private_Dirty:     30720 kB",
+                "7f0006000000-7f0008000000 ---p 00000000 00:00 0 ",
+                "Rss:                   0 kB",
+                "Private_Dirty:         0 kB",
+                # Arena 2：标准 64 MiB 对齐槽（带 [anon:glibc] 标注 + 畸形行容错）
+                "7f0008000000-7f0009000000 rw-p 00000000 00:00 0                          [anon:glibc]",
+                "Rss:               16384 kB",
+                "Private_Dirty:     15360 kB",
+                "Rss:               not-an-int kB",
+                "7f0009000000-7f000c000000 ---p 00000000 00:00 0                          [anon:glibc]",
+                "Rss:                   0 kB",
+                # Arena 3 & 4：内核合并的 128 MiB 双满匿名 rw-p 段（精确 64 MiB 对齐）
+                "7f0010000000-7f0018000000 rw-p 00000000 00:00 0 ",
+                "Rss:              102400 kB",
+                "Private_Dirty:     98304 kB",
+                # Arena 5 & 6：相邻满 64 MiB arena + 半满 16 MiB arena 被内核合并为 80 MiB rw-p + 48 MiB ---p
+                "7f0060000000-7f0065000000 rw-p 00000000 00:00 0 ",
+                "Rss:               61440 kB",
+                "Private_Dirty:     51200 kB",
+                "7f0065000000-7f0068000000 ---p 00000000 00:00 0 ",
+                "Rss:                   0 kB",
+                # 干扰项 1：8 MiB 线程栈 + 4 KiB 保护页（不占满 64 MiB 槽，不得误计）
+                "7f0020000000-7f0020001000 ---p 00000000 00:00 0 ",
+                "Rss:                   0 kB",
+                "7f0020001000-7f0020801000 rw-p 00000000 00:00 0 ",
+                "Rss:                 512 kB",
+                "Private_Dirty:       512 kB",
+                # 干扰项 2：64 MiB 文件映射（非匿名，不得误计且不得泄露路径）
+                "7f0030000000-7f0034000000 rw-p 00000000 fd:01 12345                      /secret/private/libfoo.so",
+                "Rss:               65536 kB",
+                "Private_Dirty:     65536 kB",
+                # 干扰项 3：纯 ---p 64 MiB 保留槽（无 rw-p，不得误计）
+                "7f0040000000-7f0044000000 ---p 00000000 00:00 0 ",
+                "Rss:                   0 kB",
+                # 干扰项 4：跨 64 MiB 边界但未对齐的 64 MiB 匿名映射（非 glibc 对齐 arena，不得误计）
+                "7f0052000000-7f0056000000 rw-p 00000000 00:00 0 ",
+                "Rss:               10240 kB",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        info = LD._proc_smaps_arenas(smaps)
+        self.assertEqual(info["heap_mb"], 40.0)
+        self.assertEqual(info["arena_count"], 6)
+        self.assertEqual(info["arena_mb"], 208.0)          # 32 + 16 + 100 + 60
+        self.assertEqual(info["arena_dirty_mb"], 191.0)    # 30 + 15 + 96 + 50
+        dumped = json.dumps(info, ensure_ascii=False)
+        self.assertNotIn("/secret/private/libfoo.so", dumped)
+        self.assertNotIn("7f00", dumped)
+
     def test_malloc_trim_degrades_safely_and_throttles(self):
         """#884：malloc_trim 封装在非 Linux / musl / 缺符号 / 异常下安全降级，并按单调时钟节流与高水位 GC。"""
         from labmon import deploy as LD
@@ -2045,6 +2073,13 @@ class DiagTest(unittest.TestCase):
                 mock.patch.object(LD.ctypes, "CDLL", return_value=object()):
             self.assertFalse(LD.malloc_trim())
             self.assertFalse(LD.maybe_trim_memory(now=1000.0))
+
+        self._assert_trim_gc_and_throttling(_fresh_state)
+
+        self._assert_trim_failure_throttled(_fresh_state)
+
+    def _assert_trim_gc_and_throttling(self, _fresh_state):
+        from labmon import deploy as LD
 
         # 4. Linux 正常加载、返回 1 / 0、节流与高水位 GC 顺序
         events: list[str] = []
@@ -2093,6 +2128,9 @@ class DiagTest(unittest.TestCase):
             td = LD._trim_diag()
             self.assertTrue(td["supported"])
             self.assertEqual((td["calls"], td["trimmed"], td["gc_runs"], td["last_released"]), (3, 2, 1, True))
+
+    def _assert_trim_failure_throttled(self, _fresh_state):
+        from labmon import deploy as LD
 
         # 5. 底层 malloc_trim 调用抛异常：静默返回 False，且节流防止高频重试
         boom_calls = [0]

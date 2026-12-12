@@ -19,7 +19,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -37,7 +36,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
-from sizes import MediumTest, SmallTest  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import agent as AG  # noqa: E402
 from labmon import api as A  # noqa: E402
@@ -150,7 +149,7 @@ def _unpack_zipapp_to(zip_bytes: bytes, target_home: Path) -> Path:
     return pyz
 
 
-class TestZipappBundle(unittest.TestCase):
+class TestZipappBundle(LargeTest):
     """1. 唯一 zipapp 打包（workerctl.worker_zipapp_bytes）大小、Python 3.8 语法与零依赖自解包校验。"""
 
     def test_zipapp_contents_size_py38_and_executable(self):
@@ -306,7 +305,7 @@ class TestZipappBundleFullAudit(MediumTest):
         self.assertEqual(tb_o, tb_z)
 
 
-class TestColabWorkerEndToEnd(unittest.TestCase):
+class TestColabWorkerEndToEnd(LargeTest):
     """2. 完整端到端本地闭环：注册 → 统一 worker → par=/after=/$LABMON_PROJ → AgentLink+ops → 自动释放与吊销令牌。"""
 
     def setUp(self):
@@ -516,7 +515,7 @@ class TestColabWorkerEndToEnd(unittest.TestCase):
         self._e2e_verify_ops_kill_and_remote_stop(t_ag, temp_tok, proj_dir, snap, unassign_called)
 
 
-class TestColabLifecycleAndRemoteStop(unittest.TestCase):
+class TestColabLifecycleAndRemoteStop(LargeTest):
     """3. 临时实例防烧卡生命周期：--unassign 自动释放、--fail-grace 保修与 --keep-vm 交棒。"""
 
     def setUp(self):
@@ -640,7 +639,7 @@ class TestColabLifecycleAndRemoteStop(unittest.TestCase):
         self.assertTrue(unassigned)
 
 
-class TestColabLaunchWorkerCLI(unittest.TestCase):
+class TestColabLaunchWorkerCLI(LargeTest):
     """4. labmon colab launch worker 离线 kernel 端到端下发 zipapp、核对 LABMON_ONLINE 与 S8 落盘提示。"""
 
     def setUp(self):
@@ -692,7 +691,7 @@ class TestColabLaunchWorkerCLI(unittest.TestCase):
         ))
 
 
-class TestColabWorkerPermissionsAndUpstream(unittest.TestCase):
+class TestColabWorkerPermissionsAndUpstream(LargeTest):
     """5. 多用户隔离、双序视图防串缓存、主备租约 409、S7 gpu_idle 收紧、24h deadline 与跨主机 deps_board。"""
 
     def setUp(self):
@@ -734,6 +733,31 @@ class TestColabWorkerPermissionsAndUpstream(unittest.TestCase):
         }, token=self.alice_tok)
         self.assertEqual(st_ok, 200, reg)
 
+        self._assert_host_access_and_view_order()
+
+        # 7. 验证项目采集 collect.collect 保留临时 Agent 主机元数据、S7 gpu_idle_tight 与 24h host_expiring 告警
+        now = time.time()
+        AG.sync("colab-perm-1", {
+            "clock": int(now),
+            "status": {
+                "t": now, "host": "colab-perm-1", "pid": 999,
+                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+                "running": [], "waiting": [], "queues": [], "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+            },
+            "probe": {"t": now, "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960}],
+                      "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {}},
+        }, t=now)
+        cfg_a = PJ.load_cfg("proj-a")
+        psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
+        ph = next(x for x in psnap["hosts"] if x["id"] == "colab-perm-1")
+        self.assertEqual(CP.caps_of_entry(ph).link, "agent")
+        self.assertEqual(CP.caps_of_entry(ph).source, "ephemeral")
+        self.assertTrue(CP.supports(CP.caps_of_entry(ph), "gpu_idle_tight")[0])
+        self.assertTrue(any(a["key"].startswith("host_expiring:colab-perm-1:") for a in psnap["alerts"]))
+
+        self._assert_dependency_and_capability_scope(now)
+
+    def _assert_host_access_and_view_order(self):
         # 4. 权限矩阵：alice 可用，bob 全部 403，管理员也禁止把 proj-b 放进 proj-a 的临时实例
         self.assertTrue(U.may_host(self.alice, "colab-perm-1"))
         self.assertFalse(U.may_host(self.bob, "colab-perm-1"))
@@ -765,26 +789,7 @@ class TestColabWorkerPermissionsAndUpstream(unittest.TestCase):
         self.assertTrue(put_files["sched.json"].get("standalone"))
         self.assertIsNotNone(put_files["sched.json"].get("lease_deadline"))
 
-        # 7. 验证项目采集 collect.collect 保留临时 Agent 主机元数据、S7 gpu_idle_tight 与 24h host_expiring 告警
-        now = time.time()
-        AG.sync("colab-perm-1", {
-            "clock": int(now),
-            "status": {
-                "t": now, "host": "colab-perm-1", "pid": 999,
-                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-CA", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
-                "running": [], "waiting": [], "queues": [], "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
-            },
-            "probe": {"t": now, "gpu": [{"index": 0, "name": "NVIDIA A100", "util": 0, "mem_used": 100, "mem_total": 40960}],
-                      "gpu_procs": [], "cgroup": {}, "mounts": {}, "checks": [], "queues": {}},
-        }, t=now)
-        cfg_a = PJ.load_cfg("proj-a")
-        psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
-        ph = next(x for x in psnap["hosts"] if x["id"] == "colab-perm-1")
-        self.assertEqual(CP.caps_of_entry(ph).link, "agent")
-        self.assertEqual(CP.caps_of_entry(ph).source, "ephemeral")
-        self.assertTrue(CP.supports(CP.caps_of_entry(ph), "gpu_idle_tight")[0])
-        self.assertTrue(any(a["key"].startswith("host_expiring:colab-perm-1:") for a in psnap["alerts"]))
-
+    def _assert_dependency_and_capability_scope(self, now):
         # 8. U9 / U3a / X1 对齐验证：
         # - 写入另一台主机上的 proj-a 与 proj-b 已完成任务，验证 overview.collect() 下发 deps_board.json 且仅含 proj-a；
         # - 刷新全局快照后，GET /api/hosts 的 ephemeral_hosts 正确展示给 alice 且隔离 bob；
@@ -842,7 +847,7 @@ class TestColabWorkerPermissionsAndUpstream(unittest.TestCase):
         self.assertEqual(CP.caps_of_entry(ended).runner, "worker")
 
 
-class _ColabBoardTestBase(unittest.TestCase):
+class _ColabBoardTestBase(LargeTest):
     """临时 Agent 回归测试公共隔离看板基类（提供单项目 proj-a 与 alice 用户会话）。"""
 
     def setUp(self):
@@ -1166,6 +1171,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(rc, 0, f"stdout={out_buf.getvalue()}\nstderr={err_buf.getvalue()}")
         self.assertIn("已在看板上线", out_buf.getvalue())
         self.assertIn("长期令牌未离开本机", out_buf.getvalue())
+        self._assert_preregistered_worker_release(seen_payloads, log_f)
+
+    def _assert_preregistered_worker_release(self, seen_payloads, log_f):
         self.assertTrue(seen_payloads)
         env_sent = seen_payloads[0]["env"]
         argv_sent = seen_payloads[0]["argv"]
@@ -1240,6 +1248,10 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         st_b, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=captured_toks[-1])
         self.assertEqual(st_b, 401)
 
+        self._assert_late_start_rejected(clean_env, captured_toks)
+        self._assert_rollback_spares_replacement(clean_env)
+
+    def _assert_late_start_rejected(self, clean_env, captured_toks):
         # 场景 C：等满 --wait 超时未上线 -> 回滚吊销，且远端滞后用该已吊销令牌启动时收到 401 绝不拉起本地 worker
         def _timeout_alive(run, exe, fn_name, payload, **kw):
             if fn_name == "launch_detached":
@@ -1268,6 +1280,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
                 2,
             )
 
+    def _assert_rollback_spares_replacement(self, clean_env):
         # 场景 D：并发新实例接替同名主机后，旧实例回滚绝不误删新实例记录或吊销新令牌
         st1, r1 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-rb-race", "instance_id": "inst-old",
@@ -1391,6 +1404,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(calls1["start_at_sync"], [3], f"必须等第 3 次同步成功后才启动 worker：{calls1}")
         self.assertFalse(marker.exists(), "同步恢复并落盘 pause 后任务绝不可抢跑")
 
+        self._assert_revocation_blocks_start()
+
+    def _assert_revocation_blocks_start(self):
         # 场景 2：启动前同步先遇 503，随后本机回滚吊销令牌变成 401 -> 立即退出码 2，绝不拉起 worker
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-pre-5xx-401", "instance_id": "inst-pre-5xx-401",
@@ -1451,6 +1467,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         st_retry, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={"clock": int(time.time())}, token=tok_holder[0])
         self.assertEqual(st_retry, 200)
 
+        self._assert_legacy_board_keeps_token(clean_env)
+
+    def _assert_legacy_board_keeps_token(self, clean_env):
         # 场景 2：旧版看板（register 响应无 cancel_unsynced）超时且远端仍存活 -> 绝不发 closing 盲吊销
         st_old, r_old = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-rb-oldboard", "instance_id": "inst-oldb",
@@ -1715,17 +1734,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         }, token=ag_tok)
         self.assertEqual(st1, 200)
 
-        # 2. 模拟断连超 TTL，tick() 将 job_mid 误结转为带 timeout_inst 的 failed 合成行
-        rp = EP._file("colab-rec-dedup")
-        rec = json.loads(rp.read_text("utf-8"))
-        rec["last_seen"] = now - 500
-        rec["last_push_t"] = now - 500
-        rp.write_text(json.dumps(rec), encoding="utf-8")
-        EP.tick(t=now - 10)
-        rows_after_tick = ST.query_usage(host="colab-rec-dedup")
-        self.assertEqual(len(rows_after_tick), 1)
-        self.assertEqual(rows_after_tick[0][1].get("timeout_inst"), "inst-dedup-1")
-        self.assertEqual(rows_after_tick[0][1].get("st"), "failed")
+        self._assert_timeout_settlement(now)
 
         # 3. 同一实例恢复同步并上报 job_mid 在断连期间已跑完的真实 queue="jobs.txt" 终态行
         st2, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
@@ -1753,6 +1762,21 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(summ["jobs_done"], 1)
         self.assertEqual(summ["jobs_failed"], 0)
         self.assertAlmostEqual(summ["total_gpu_hours"], 1.0, delta=0.05)
+
+    def _assert_timeout_settlement(self, now):
+        from labmon import store as ST
+
+        # 2. 模拟断连超 TTL，tick() 将 job_mid 误结转为带 timeout_inst 的 failed 合成行
+        rp = EP._file("colab-rec-dedup")
+        rec = json.loads(rp.read_text("utf-8"))
+        rec["last_seen"] = now - 500
+        rec["last_push_t"] = now - 500
+        rp.write_text(json.dumps(rec), encoding="utf-8")
+        EP.tick(t=now - 10)
+        rows_after_tick = ST.query_usage(host="colab-rec-dedup")
+        self.assertEqual(len(rows_after_tick), 1)
+        self.assertEqual(rows_after_tick[0][1].get("timeout_inst"), "inst-dedup-1")
+        self.assertEqual(rows_after_tick[0][1].get("st"), "failed")
 
     def test_prereview_p2_hardening_all_five_items(self):
         """预审回归（#4–#8）：runner 剔除 LABMON_AGENT_TOKEN、events.p/override target 403、closing 撤销 timeout_inst、disk 排除与 .env 补全。"""
@@ -1783,6 +1807,23 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
             st_bad, resp_bad = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body=bad_body, token=tok)
             self.assertEqual(st_bad, 403, (bad_body, resp_bad))
 
+        self._assert_closing_reverses_timeout(now, tok)
+
+        # #7: disk._shared_hosts 排除 colab_agent（不混入集群共享盘列表），且 host_work_disk 返回 None
+        st_d, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a", "host_id": "colab-disk-1", "instance_id": "inst-disk-1",
+        }, token=self.alice_tok)
+        self.assertEqual(st_d, 200)
+        h_disk = EP.active_agent_host("colab-disk-1")
+        e_disk = {"id": "colab-disk-1", "ephemeral": True, "transport": "agent", "mode": "agent",
+                  "caps": CP.caps_to_dict(CP.host_caps(h_disk))}
+        self.assertFalse(DK._is_shared_host(e_disk, h_disk))
+        self.assertEqual(DK._shared_hosts([e_disk], {"colab-disk-1": h_disk}), [])
+        self.assertIsNone(DK.host_work_disk(e_disk, h_disk))
+
+        self._assert_custom_env_preserved()
+
+    def _assert_closing_reverses_timeout(self, now, tok):
         # #6: 超时转 down 写 timeout_inst 合成失败行后，同实例直接发 closing=True, released=True 也必须撤销该合成行
         st_run, _ = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
             "clock": now,
@@ -1807,18 +1848,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(st_cls, 200)
         self.assertEqual(list(DB.query_usage(host="colab-p2-1", project="proj-a", queue=EP.EPHEMERAL_QUEUE, timeout_inst="inst-p2-1")), [])
 
-        # #7: disk._shared_hosts 排除 colab_agent（不混入集群共享盘列表），且 host_work_disk 返回 None
-        st_d, _ = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a", "host_id": "colab-disk-1", "instance_id": "inst-disk-1",
-        }, token=self.alice_tok)
-        self.assertEqual(st_d, 200)
-        h_disk = EP.active_agent_host("colab-disk-1")
-        e_disk = {"id": "colab-disk-1", "ephemeral": True, "transport": "agent", "mode": "agent",
-                  "caps": CP.caps_to_dict(CP.host_caps(h_disk))}
-        self.assertFalse(DK._is_shared_host(e_disk, h_disk))
-        self.assertEqual(DK._shared_hosts([e_disk], {"colab-disk-1": h_disk}), [])
-        self.assertIsNone(DK.host_work_disk(e_disk, h_disk))
-
+    def _assert_custom_env_preserved(self):
         # #8: 已有自定义 .env（仅含 LR=1e-4，缺 QUEUE_STATE/QUEUE_LOGS）时自动补齐指向容器本地盘并保留 LR=1e-4
         drive_proj = self.tmp / "drive-custom-env"
         drive_proj.mkdir(parents=True, exist_ok=True)
@@ -1940,6 +1970,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         finally:
             ag._shutdown(remote_stop=True, auth_failed=False)
 
+        self._assert_preissued_worker_paused(proj_dir, jfile, marker)
+
+    def _assert_preissued_worker_paused(self, proj_dir, jfile, marker):
         # 2. 预颁发 --agent-token 路径（跳过 register）：run_ephemeral 在启动 worker 前先同步一次以拿到服务端最新 sched.json
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-paused-2", "instance_id": "inst-paused-2",
@@ -1995,6 +2028,34 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(st, 200, reg)
         tok = reg["agent_token"]
 
+        self._sync_done_and_requeued_usage(now, tok)
+
+        # 2. 正常关闭释放（会清空 AG.clear_host 并进入 ephemeral_ended）
+        st_c, resp_c = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
+            "clock": int(now) + 5,
+            "ephemeral_meta": {"closing": True, "released": True, "release_reason": "队列任务已全部完成，自动释放"},
+        }, token=tok)
+        self.assertEqual(st_c, 200, resp_c)
+
+        # 3. 核对 overview_hosts 输出的 ephemeral_ended[].done 仍完整保留 train_final 且不含 requeued 行
+        live, ended = EP.overview_hosts([{"id": "proj-a", "title": "A"}], {}, {}, now + 10)
+        self.assertFalse(any(h.get("id") == "colab-done-1" for h in live))
+        me_ended = next((e for e in ended if e.get("id") == "colab-done-1"), None)
+        self.assertIsNotNone(me_ended, f"应进入 ephemeral_ended，实际 ended={ended}")
+        done_rows = me_ended.get("done") or []
+        self.assertEqual([d["name"] for d in done_rows], ["train_final"])
+        d0 = done_rows[0]
+        self.assertEqual(d0["project"], "proj-a")
+        self.assertEqual(d0["rc"], "0")
+        self.assertEqual(d0["root"], "/content/work")
+        self.assertEqual(d0["queue"], "jobs.txt")
+        self.assertEqual(d0["artifact_dir"], "/content/drive/MyDrive/out-done")
+        self.assertAlmostEqual(float(d0["min"]), 2.0, places=1)
+        self.assertEqual(d0["gpus"], ["GPU-DONE-0"])
+        saved_rec = json.loads(EP._file("colab-done-1").read_text("utf-8"))
+        self.assertEqual(saved_rec["jobs"][0]["vram_peak"], 12.4)
+
+    def _sync_done_and_requeued_usage(self, now, tok):
         # 1. 上报一条终态 usage 记录（含 GPU UUID、显存峰值、root/queue）以及一条 requeued 临时行（应忽略）
         st_u, resp_u = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
             "clock": int(now),
@@ -2037,31 +2098,6 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         }, token=tok)
         self.assertEqual(st_u, 200, resp_u)
 
-        # 2. 正常关闭释放（会清空 AG.clear_host 并进入 ephemeral_ended）
-        st_c, resp_c = _http_json(f"{self.base_url}/api/agent/sync", method="POST", body={
-            "clock": int(now) + 5,
-            "ephemeral_meta": {"closing": True, "released": True, "release_reason": "队列任务已全部完成，自动释放"},
-        }, token=tok)
-        self.assertEqual(st_c, 200, resp_c)
-
-        # 3. 核对 overview_hosts 输出的 ephemeral_ended[].done 仍完整保留 train_final 且不含 requeued 行
-        live, ended = EP.overview_hosts([{"id": "proj-a", "title": "A"}], {}, {}, now + 10)
-        self.assertFalse(any(h.get("id") == "colab-done-1" for h in live))
-        me_ended = next((e for e in ended if e.get("id") == "colab-done-1"), None)
-        self.assertIsNotNone(me_ended, f"应进入 ephemeral_ended，实际 ended={ended}")
-        done_rows = me_ended.get("done") or []
-        self.assertEqual([d["name"] for d in done_rows], ["train_final"])
-        d0 = done_rows[0]
-        self.assertEqual(d0["project"], "proj-a")
-        self.assertEqual(d0["rc"], "0")
-        self.assertEqual(d0["root"], "/content/work")
-        self.assertEqual(d0["queue"], "jobs.txt")
-        self.assertEqual(d0["artifact_dir"], "/content/drive/MyDrive/out-done")
-        self.assertAlmostEqual(float(d0["min"]), 2.0, places=1)
-        self.assertEqual(d0["gpus"], ["GPU-DONE-0"])
-        saved_rec = json.loads(EP._file("colab-done-1").read_text("utf-8"))
-        self.assertEqual(saved_rec["jobs"][0]["vram_peak"], 12.4)
-
     def test_preissued_token_with_custom_worker_dir_syncs_and_controls_actual_dir(self):
         """审查回归（P2 · 6211289912）：预颁发 --agent-token 搭配不同 --worker-dir/--worker-home 时，
         服务端实例记录与远端控制（override / worker_stop / queue_kill）双端统一指向实际目录，旧预注册目录零误写。"""
@@ -2070,17 +2106,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         custom_dir = self.tmp / "actual-custom-dir"
         custom_wh = custom_dir / "custom-wh"
 
-        # 1. 预注册时填写 old_dir / old_wh，换取预颁发 agent_token
-        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
-            "project": "proj-a",
-            "host_id": "colab-dir-1",
-            "instance_id": "inst-dir-1",
-            "data_root": str(old_dir),
-            "worker_home": str(old_wh),
-            "local_dir": str(old_dir / "local"),
-        }, token=self.alice_tok)
-        self.assertEqual(st, 200, reg)
-        tok = reg["agent_token"]
+        tok = self._preregister_original_worker_dir(old_dir, old_wh)
 
         # 2. 客户端用 --agent-token + 不同的 custom_dir / custom_wh 启动真实 worker 与轮询线程
         _unpack_zipapp_to(W.worker_zipapp_bytes(), custom_wh)
@@ -2128,6 +2154,20 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
             ag._stop.set()
             ag._shutdown(remote_stop=True, auth_failed=False)
             poll_thr.join(timeout=3.0)
+
+    def _preregister_original_worker_dir(self, old_dir, old_wh):
+        # 1. 预注册时填写 old_dir / old_wh，换取预颁发 agent_token
+        st, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
+            "project": "proj-a",
+            "host_id": "colab-dir-1",
+            "instance_id": "inst-dir-1",
+            "data_root": str(old_dir),
+            "worker_home": str(old_wh),
+            "local_dir": str(old_dir / "local"),
+        }, token=self.alice_tok)
+        self.assertEqual(st, 200, reg)
+        tok = reg["agent_token"]
+        return tok
 
     def test_project_level_pause_now_and_reset_hist_all_include_ephemeral_agent(self):
         """审查回归（P2 · 6211387196）：不带 --host 的项目级 pause --now（含 HTTP/CLI 普通用户与管理员）
@@ -2187,8 +2227,6 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
     def test_c4_worker_phase_postprocess_log_passthrough_and_gpu_idle_cap(self):
         """#786 真实上游集成：C4 统一 worker（EphemeralAgent）解析任务日志 PHASE postprocess 透传至 probe 与 ephemeral_meta，
         collect.collect 端到端在 20 分钟硬上限内豁免 gpu_idle、超过 20 分钟恢复告警，且多路混排含 running 路绝不误豁免。"""
-        from labmon import labmon_agent as LA
-
         reg_t0 = float(int(time.time())) - 60
         st_reg, reg = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={
             "project": "proj-a", "host_id": "colab-c4-pp", "instance_id": "inst-c4-pp",
@@ -2199,6 +2237,52 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         }, token=self.alice_tok)
         self.assertEqual(st_reg, 200, reg)
 
+        probe_single, q_root = self._assert_log_phases(reg, reg_t0)
+
+        # 2. 走真实 AG.sync + collect.collect：单任务 postprocess 在 20 分钟内不报 gpu_idle，满 20 分钟立即恢复告警
+        cfg_a = PJ.load_cfg("proj-a")
+        base_t = reg_t0 + 60
+        for dt in range(0, 1200, 120):
+            now = base_t + dt
+            psnap = self._collect_postprocess(cfg_a, probe_single, q_root, reg_t0, now)
+            j_row = next(j for j in psnap["jobs"] if j["id"] == "j1")
+            self.assertEqual(j_row.get("phase"), "postprocess")
+            self.assertFalse(
+                any(a["key"].startswith("gpu_idle:colab-c4-pp:") for a in psnap["alerts"]),
+                f"C4 worker 收尾期 dt={dt}s 不应误报 gpu_idle：{psnap['alerts']}",
+            )
+
+        # dt=1200（满 20 分钟硬上限）：立刻恢复常规 gpu_idle 告警
+        over_t = base_t + 1200
+        psnap_over = self._collect_postprocess(cfg_a, probe_single, q_root, reg_t0, over_t)
+        gi = [a for a in psnap_over["alerts"] if a["key"].startswith("gpu_idle:colab-c4-pp:")]
+        self.assertEqual(len(gi), 1, f"C4 worker 收尾超 20 分钟应恢复 gpu_idle：{psnap_over['alerts']}")
+        self.assertIn("收尾阶段（postprocess）已持续", gi[0]["msg"])
+
+    def _collect_postprocess(self, cfg_a, probe_single, q_root, reg_t0, now):
+        pr = json.loads(json.dumps(probe_single))
+        pr["t"] = now
+        pr["queues"]["q_pp"]["current"][0]["log_mtime"] = now - 5
+        st_doc = {
+            "t": now, "host": "colab-c4-pp", "pid": 999,
+            "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C4", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
+            "running": [{"name": "j1", "project": "proj-a", "root": q_root, "queue": "jobs.txt", "gpus": [0]}],
+            "waiting": [],
+            "queues": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
+            "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
+        }
+        AG.sync("colab-c4-pp", {
+            "clock": int(now), "status": st_doc, "probe": pr,
+            "regs": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
+            "ephemeral_meta": {"phase": "postprocess", "started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
+        }, t=now)
+        with mock.patch("labmon.overview.time.time", return_value=now), \
+             mock.patch("labmon.collect.time.time", return_value=now):
+            O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
+            psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
+        return psnap
+
+    def _assert_log_phases(self, reg, reg_t0):
         logs_dir = self.tmp / "dr_pp" / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / "j1.log").write_text(
@@ -2250,64 +2334,7 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertEqual(probe_mixed["queues"]["q_pp"]["current"][1].get("phase"), "running")
         extra_mixed = ea._extra_sync_fields(probe=probe_mixed)
         self.assertEqual(extra_mixed["ephemeral_meta"]["phase"], "running")
-
-        # 2. 走真实 AG.sync + collect.collect：单任务 postprocess 在 20 分钟内不报 gpu_idle，满 20 分钟立即恢复告警
-        cfg_a = PJ.load_cfg("proj-a")
-        base_t = reg_t0 + 60
-        for dt in range(0, 1200, 120):
-            now = base_t + dt
-            pr = json.loads(json.dumps(probe_single))
-            pr["t"] = now
-            pr["queues"]["q_pp"]["current"][0]["log_mtime"] = now - 5
-            st_doc = {
-                "t": now, "host": "colab-c4-pp", "pid": 999,
-                "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C4", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
-                "running": [{"name": "j1", "project": "proj-a", "root": q_root, "queue": "jobs.txt", "gpus": [0]}],
-                "waiting": [],
-                "queues": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
-                "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": now, "lanes": []},
-            }
-            AG.sync("colab-c4-pp", {
-                "clock": int(now), "status": st_doc, "probe": pr,
-                "regs": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
-                "ephemeral_meta": {"phase": "postprocess", "started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
-            }, t=now)
-            with mock.patch("labmon.overview.time.time", return_value=now), \
-                 mock.patch("labmon.collect.time.time", return_value=now):
-                O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
-                psnap = C.collect(cfg_a, use_ssh=False, write_html=False)
-            j_row = next(j for j in psnap["jobs"] if j["id"] == "j1")
-            self.assertEqual(j_row.get("phase"), "postprocess")
-            self.assertFalse(
-                any(a["key"].startswith("gpu_idle:colab-c4-pp:") for a in psnap["alerts"]),
-                f"C4 worker 收尾期 dt={dt}s 不应误报 gpu_idle：{psnap['alerts']}",
-            )
-
-        # dt=1200（满 20 分钟硬上限）：立刻恢复常规 gpu_idle 告警
-        over_t = base_t + 1200
-        pr_over = json.loads(json.dumps(probe_single))
-        pr_over["t"] = over_t
-        pr_over["queues"]["q_pp"]["current"][0]["log_mtime"] = over_t - 5
-        st_over = {
-            "t": over_t, "host": "colab-c4-pp", "pid": 999,
-            "info": {"os": "linux", "nproc": 12, "gpus": [{"i": 0, "uuid": "GPU-C4", "name": "NVIDIA A100", "total": 40960, "used": 100, "free": 40860, "util": 0}]},
-            "running": [{"name": "j1", "project": "proj-a", "root": q_root, "queue": "jobs.txt", "gpus": [0]}],
-            "waiting": [],
-            "queues": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt", "empty": False}],
-            "overrides": [], "gpu_procs": [], "external": [], "plan": {"t": over_t, "lanes": []},
-        }
-        AG.sync("colab-c4-pp", {
-            "clock": int(over_t), "status": st_over, "probe": pr_over,
-            "regs": [{"file": "q_pp.json", "project": "proj-a", "root": q_root, "jobs": "jobs.txt"}],
-            "ephemeral_meta": {"phase": "postprocess", "started_at": reg_t0, "accel": "A100", "cu_rate": 11.8},
-        }, t=over_t)
-        with mock.patch("labmon.overview.time.time", return_value=over_t), \
-             mock.patch("labmon.collect.time.time", return_value=over_t):
-            O.collect([{"id": "proj-a", "title": "A"}], use_ssh=False, write_html=False)
-            psnap_over = C.collect(cfg_a, use_ssh=False, write_html=False)
-        gi = [a for a in psnap_over["alerts"] if a["key"].startswith("gpu_idle:colab-c4-pp:")]
-        self.assertEqual(len(gi), 1, f"C4 worker 收尾超 20 分钟应恢复 gpu_idle：{psnap_over['alerts']}")
-        self.assertIn("收尾阶段（postprocess）已持续", gi[0]["msg"])
+        return probe_single, q_root
 
     def test_cleanup_isolated_reaps_detached_tmp_worker_and_removes_dir(self):
         """回归测试：detached 孤儿进程持续往专属 tmp 目录写日志时，_cleanup_isolated 必须可靠终止并删空目录，且不误伤无关目录进程。"""
@@ -2397,6 +2424,9 @@ class TestColabWorkerCodexRegressions(_ColabBoardTestBase):
         self.assertFalse(rows2[0].get("stale"))
         self.assertNotEqual(rows2[0].get("state"), "unlisted")
 
+        self._assert_stale_and_recent_regs_pruned(reg_t0, q_root)
+
+    def _assert_stale_and_recent_regs_pruned(self, reg_t0, q_root):
         # 2. 模拟历史 snapshot.json 已残留僵尸项（无 ephemeral 标志但 host 为临时主机）：下一轮自然清掉
         from labmon import state as ST
         snap_path = ST.state_dir() / "snapshot.json"
@@ -2716,7 +2746,14 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
         """回归（#739 第 4 轮 P2）：两不同实例并发注册同一 host_id 时，落盘记录与有效令牌的 instance_id 严格一致。"""
         entered = threading.Event()
         release = threading.Event()
+        second_attempt = threading.Event()
+        locked = EP._locked
         orig_issue = AG.issue_ephemeral_token
+
+        def observe_lock():
+            if threading.current_thread() is t2:
+                second_attempt.set()
+            return locked()
 
         def slow_issue(hid, *args, **kwargs):
             if kwargs.get("instance_id") == "inst-first":
@@ -2737,16 +2774,20 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
-        with mock.patch.object(AG, "issue_ephemeral_token", side_effect=slow_issue):
+        with mock.patch.object(EP, "_locked", side_effect=observe_lock), \
+             mock.patch.object(AG, "issue_ephemeral_token", side_effect=slow_issue):
             t1 = threading.Thread(target=worker_reg, args=("inst-first",), daemon=True)
             t2 = threading.Thread(target=worker_reg, args=("inst-second",), daemon=True)
             t1.start()
             self.assertTrue(entered.wait(timeout=5.0), "inst-first 应已进入令牌颁发临界区")
             t2.start()
-            time.sleep(0.08)   # 让 t2 尝试并发进入 register_agent，验证被同一把锁串行化
-            release.set()
-            t1.join(timeout=5.0)
-            t2.join(timeout=5.0)
+            try:
+                self.assertTrue(second_attempt.wait(timeout=3.0), "第二个实例未进入注册锁竞争")
+                self.assertTrue(EP._LOCK.locked())
+            finally:
+                release.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
 
         self.assertEqual(errors, [])
         self.assertEqual(set(results.keys()), {"inst-first", "inst-second"})
@@ -2976,18 +3017,24 @@ class TestColabTakeoverAndLifecycle(_ColabBoardTestBase):
 
         poll_err: list[BaseException] = []
         poll_started = threading.Event()
+        cond = AG._chan("colab-poll-race").cond
+        wait = cond.wait
+
+        def observe_wait(timeout):
+            # 此时旧实例仍持有条件锁，接替操作只能在 wait 释放锁之后唤醒它。
+            poll_started.set()
+            return wait(timeout=timeout)
 
         def run_old_poll():
-            poll_started.set()
             try:
                 AG.poll("colab-poll-race", timeout=5.0, instance_id="inst-old")
             except BaseException as exc:  # noqa: BLE001
                 poll_err.append(exc)
 
         tp = threading.Thread(target=run_old_poll, daemon=True)
-        tp.start()
-        self.assertTrue(poll_started.wait(timeout=3.0))
-        time.sleep(0.05)
+        with mock.patch.object(cond, "wait", side_effect=observe_wait):
+            tp.start()
+            self.assertTrue(poll_started.wait(timeout=3.0))
 
         # 新实例接替同一 host_id：必须立刻唤醒并终止旧实例的 poll，且旧实例对新通道的 poll/ack 均 401
         st2, reg2 = _http_json(f"{self.base_url}/api/ephemeral/register", method="POST", body={

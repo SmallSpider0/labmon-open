@@ -17,10 +17,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+
 from labmon import platform as P  # noqa: E402
 
 
-class FileStoreTest(unittest.TestCase):
+class FileStoreTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name) / "secrets"
@@ -96,7 +98,7 @@ class FileStoreTest(unittest.TestCase):
         self.assertIsNone(P.secret("platform-token", "demo-tag"))
 
 
-class OffTest(unittest.TestCase):
+class OffTest(SmallTest):
     def test_no_keychain_touches_nothing(self):
         """LABMON_NO_KEYCHAIN（测试）且没给 LABMON_SECRETS：钥匙串与 ~/.config/labmon/secrets 都不碰。"""
         env = {k: v for k, v in os.environ.items() if k != "LABMON_SECRETS"} | {"LABMON_NO_KEYCHAIN": "1"}
@@ -111,7 +113,7 @@ class OffTest(unittest.TestCase):
         wa.assert_not_called()
 
 
-class KeychainTest(unittest.TestCase):
+class KeychainTest(SmallTest):
     def test_keychain_service_names(self):
         """macOS：沿用已有的钥匙串条目（服务名 labmon-platform、labmon-platform-token）；放密码交给 security 自己提示输入（-w 不带值）。"""
         env = {k: v for k, v in os.environ.items() if k not in ("LABMON_SECRETS", "LABMON_NO_KEYCHAIN")}
@@ -128,7 +130,7 @@ class KeychainTest(unittest.TestCase):
         self.assertEqual(calls[1], ["security", "add-generic-password", "-U", "-s", "labmon-platform", "-a", "demo-tag", "-w"])
 
 
-class PurePythonSshFingerprintTest(unittest.TestCase):
+class PurePythonSshFingerprintTest(LargeTest):
     """#518：platform._ssh_fingerprint() 纯 Python Base64+SHA256 与真实 ssh-keygen -lf 100% 一致，零子进程 fork。"""
 
     def test_matches_ssh_keygen_without_subprocess(self):

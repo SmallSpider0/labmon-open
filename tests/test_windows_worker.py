@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures as FX  # noqa: E402
+from sizes import MediumTest  # noqa: E402
 from labmon import worker as W  # noqa: E402
 from labmon.state import write_atomic  # noqa: E402
 from labmon.worker import osutil as OS  # noqa: E402
@@ -301,7 +302,7 @@ class _FakeKernel32:
         return 1
 
 
-class NoTopLevelFcntlTest(unittest.TestCase):
+class NoTopLevelFcntlTest(MediumTest):
     def test_worker_package_has_no_top_level_fcntl_import(self):
         """确保 labmon/worker/*.py 不再在模块顶层硬 import fcntl（Windows 导入不抛 ModuleNotFoundError）。"""
         for py in sorted((REPO_ROOT / "labmon" / "worker").glob("*.py")):
@@ -314,7 +315,7 @@ class NoTopLevelFcntlTest(unittest.TestCase):
                     self.assertNotEqual(node.module, "fcntl", f"{py.name} 顶层不应硬 from fcntl import")
 
 
-class PathNormalizationTest(unittest.TestCase):
+class PathNormalizationTest(MediumTest):
     def test_norm_path_and_list_path_windows_and_posix(self):
         # Windows 盘符与反斜杠路径规整一致
         self.assertEqual(P.norm_path("c:\\work\\proj\\sub\\..\\"), "C:/work/proj")
@@ -381,7 +382,7 @@ class PathNormalizationTest(unittest.TestCase):
             self.assertEqual(loc["proj-1"]["cache"], 2048)
 
 
-class WindowsFileLockTest(unittest.TestCase):
+class WindowsFileLockTest(MediumTest):
     def test_win32_lockfileex_and_unlock(self):
         k32 = _FakeKernel32()
         fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: 777)
@@ -420,7 +421,7 @@ class WindowsFileLockTest(unittest.TestCase):
         self.assertEqual(calls, [(1, 1), (0, 1)])
 
 
-class WindowsJobObjectAndProcessTest(unittest.TestCase):
+class WindowsJobObjectAndProcessTest(MediumTest):
     def test_winjob_lifecycle_terminate_and_detach(self):
         k32 = _FakeKernel32()
         wj = OS.WinJob(k32=k32)
@@ -508,7 +509,7 @@ class WindowsJobObjectAndProcessTest(unittest.TestCase):
             self.assertEqual(OS.no_window_kwargs(), {})
 
 
-class DotenvAndCommandWrapTest(unittest.TestCase):
+class DotenvAndCommandWrapTest(MediumTest):
     def test_parse_dotenv_variants(self):
         txt = (
             "\ufeff# 注释行\r\n"
@@ -602,18 +603,21 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
             self.assertFalse(os.path.exists(outer_ps1))
             self.assertFalse(os.path.exists(inner_ps1))
 
-            # cmd 模式：不用 rem 吞掉整行 `&`，剥离行尾 `#` 提示并经独立子 cmd.exe（LABMON_CMD）隔离 exit /b 0
-            with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
-                argv_cmd, env_cmd, _ = OS.build_job_command(
-                    "j1", "python train.py & exit /b 0   # gpus=0 cpus=2", str(ef), r"C:\work\j1.rc", env={}
-                )
-            self.assertIn("/v:on", argv_cmd)
-            self.assertNotIn("rem labmon-job:", argv_cmd[-1])
-            self.assertIn('set "LABMON_JOB=labmon-job:j1"', argv_cmd[-1])
-            self.assertIn('/d /s /c "!LABMON_CMD!"', argv_cmd[-1])
-            self.assertEqual(env_cmd["LABMON_CMD"], "python train.py & exit /b 0")
-            self.assertNotIn("# gpus=0", env_cmd["LABMON_CMD"])
-            self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
+            self._assert_cmd_wrapper(ef)
+
+    def _assert_cmd_wrapper(self, ef):
+        # cmd 模式：不用 rem 吞掉整行 `&`，剥离行尾 `#` 提示并经独立子 cmd.exe（LABMON_CMD）隔离 exit /b 0
+        with mock.patch.dict(os.environ, {"LABMON_OS": "windows", "LABMON_WIN_SHELL": "cmd"}, clear=False):
+            argv_cmd, env_cmd, _ = OS.build_job_command(
+                "j1", "python train.py & exit /b 0   # gpus=0 cpus=2", str(ef), r"C:\work\j1.rc", env={}
+            )
+        self.assertIn("/v:on", argv_cmd)
+        self.assertNotIn("rem labmon-job:", argv_cmd[-1])
+        self.assertIn('set "LABMON_JOB=labmon-job:j1"', argv_cmd[-1])
+        self.assertIn('/d /s /c "!LABMON_CMD!"', argv_cmd[-1])
+        self.assertEqual(env_cmd["LABMON_CMD"], "python train.py & exit /b 0")
+        self.assertNotIn("# gpus=0", env_cmd["LABMON_CMD"])
+        self.assertIn("!ERRORLEVEL!", argv_cmd[-1])
 
     def test_build_job_command_long_powershell_avoids_winerror_206(self):
         """Windows PowerShell 超长命令（>25 KB，含中文与行尾注释）改走临时 .ps1 后 argv 长度远小于 32,767。"""
@@ -641,7 +645,8 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.dict(os.environ, {"LABMON_OS": "windows"}, clear=False), \
                 mock.patch.object(OS, "_win_dll", return_value=k32):
-            root = Path(td) / "proj"
+            # 打桩 lstat 前先解析 macOS 的 /var 软链接，确保 Win32 桩与被测路径一致。
+            root = Path(td).resolve() / "proj"
             (root / "sub").mkdir(parents=True)
             W.write_queue_stop(str(root), "file:sub/stop.flag", "stop now\n")
             self.assertEqual((root / "sub" / "stop.flag").read_text(encoding="utf-8"), "stop now\n")
@@ -659,7 +664,7 @@ class DotenvAndCommandWrapTest(unittest.TestCase):
                     W.write_queue_stop(str(root), "file:sub/stop2.flag", "nope\n")
 
 
-class Win32SamplingAndWorkerTest(unittest.TestCase):
+class Win32SamplingAndWorkerTest(MediumTest):
     def test_win32_host_info_procs_cpu_and_no_ka_bypass(self):
         k32 = _FakeKernel32()
         with tempfile.TemporaryDirectory() as td, \
@@ -772,20 +777,7 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
                  mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
                 ret = w.start(q, job, [])
             self.assertIsNone(ret)
-            self.assertEqual(len(popen_seen), 1)
-            argv, kw = popen_seen[0]
-            self.assertNotIn("start_new_session", kw)
-            self.assertTrue(kw["creationflags"] & OS.CREATE_NEW_PROCESS_GROUP)
-            self.assertTrue(kw["creationflags"] & OS.CREATE_SUSPENDED)
-            self.assertTrue(kw["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
-            self.assertEqual(order, ["popen", "assign", ("resume", 4567)])
-            self.assertEqual(kw["env"]["FOO"], "bar")
-            self.assertIn("labmon-job:cpu1", argv)
-            self.assertIn("-File", argv)
-            self.assertIn(4567, w._win_jobs)
-            jh = w._win_jobs[4567].handle
-            self.assertEqual(k32.job_flags[jh], OS.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-            self.assertEqual(k32.job_assigned[jh], [7654])
+            jh = self._assert_suspended_job_binding(popen_seen, order, w, k32)
 
             # 退出前解绑：清零 LimitFlags 后关闭句柄，不强杀任务
             w._detach_win_jobs()
@@ -793,6 +785,23 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertEqual(k32.job_flags[jh], 0)
             self.assertIn(jh, k32.closed)
             self.assertEqual(k32.terminated_jobs, [])
+
+    def _assert_suspended_job_binding(self, popen_seen, order, w, k32):
+        self.assertEqual(len(popen_seen), 1)
+        argv, kw = popen_seen[0]
+        self.assertNotIn("start_new_session", kw)
+        self.assertTrue(kw["creationflags"] & OS.CREATE_NEW_PROCESS_GROUP)
+        self.assertTrue(kw["creationflags"] & OS.CREATE_SUSPENDED)
+        self.assertTrue(kw["creationflags"] & OS.BELOW_NORMAL_PRIORITY_CLASS)
+        self.assertEqual(order, ["popen", "assign", ("resume", 4567)])
+        self.assertEqual(kw["env"]["FOO"], "bar")
+        self.assertIn("labmon-job:cpu1", argv)
+        self.assertIn("-File", argv)
+        self.assertIn(4567, w._win_jobs)
+        jh = w._win_jobs[4567].handle
+        self.assertEqual(k32.job_flags[jh], OS.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        self.assertEqual(k32.job_assigned[jh], [7654])
+        return jh
 
     def test_start_isolates_popen_oserror_and_continues_queue(self):
         """单条任务在 Popen 阶段抛 OSError（如 WinError 206）时记 .failed、清理临时脚本与 WinJob，不拖垮 worker 且继续放行下一条。"""
@@ -834,21 +843,7 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             with mock.patch.object(OS, "resume_process_threads", return_value=1), \
                  mock.patch.object(W.core.subprocess, "Popen", side_effect=fake_popen):
                 ret1 = w.start(q, job_bad, [])
-                # 第一条失败被隔离：返回 None，写 .failed、任务日志、events、usage，不留 current/running/WinJob/临时脚本
-                self.assertIsNone(ret1)
-                self.assertTrue((st / "bad1.failed").exists())
-                self.assertFalse((st / "current").exists())
-                self.assertEqual(w.running, {})
-                self.assertEqual(w._win_jobs, {})
-                self.assertEqual(len(k32.closed), 1)
-                self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
-                log_txt = (lg / "bad1.log").read_text(encoding="utf-8")
-                self.assertIn("labmon 启动失败", log_txt)
-                self.assertIn("文件名或扩展名太长", log_txt)
-                ev_rows = [json.loads(l) for l in Path(w.p.events).read_text(encoding="utf-8").splitlines() if l.strip()]
-                self.assertTrue(any(e.get("kind") == "failed" and e.get("name") == "bad1" for e in ev_rows))
-                usage_rows = [json.loads(l) for l in Path(w.p.usage).read_text(encoding="utf-8").splitlines() if l.strip()]
-                self.assertTrue(any(u.get("name") == "bad1" and u.get("rc") is None for u in usage_rows))
+                self._assert_failed_start_cleanup(ret1, st, lg, w, k32)
 
                 # worker 仍存活，继续正常放行下一条任务
                 ret2 = w.start(q, job_ok, [])
@@ -862,6 +857,23 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
                 w.finish("k1")
                 self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
                 self.assertEqual(w._win_jobs, {})
+
+    def _assert_failed_start_cleanup(self, ret1, st, lg, w, k32):
+        # 第一条失败被隔离：返回 None，写 .failed、任务日志、events、usage，不留 current/running/WinJob/临时脚本
+        self.assertIsNone(ret1)
+        self.assertTrue((st / "bad1.failed").exists())
+        self.assertFalse((st / "current").exists())
+        self.assertEqual(w.running, {})
+        self.assertEqual(w._win_jobs, {})
+        self.assertEqual(len(k32.closed), 1)
+        self.assertEqual(list(st.glob(".labmon-ps-*.ps1")), [])
+        log_txt = (lg / "bad1.log").read_text(encoding="utf-8")
+        self.assertIn("labmon 启动失败", log_txt)
+        self.assertIn("文件名或扩展名太长", log_txt)
+        ev_rows = [json.loads(l) for l in Path(w.p.events).read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(e.get("kind") == "failed" and e.get("name") == "bad1" for e in ev_rows))
+        usage_rows = [json.loads(l) for l in Path(w.p.usage).read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(u.get("name") == "bad1" and u.get("rc") is None for u in usage_rows))
 
     def test_gang_commit_stops_remaining_members_when_first_start_fails(self):
         """同机双成员成组任务首成员 Popen 抛 OSError 时，阻断次成员放行并复用 fail_unstarted 双双记 .failed。"""
@@ -925,7 +937,7 @@ class Win32SamplingAndWorkerTest(unittest.TestCase):
             self.assertFalse(OS.win_probe_ok("/proc"))
 
 
-class Utf8EncodingConsistencyTest(unittest.TestCase):
+class Utf8EncodingConsistencyTest(MediumTest):
     def test_state_files_read_write_utf8_under_non_utf8_default_locale(self):
         """模拟非 UTF-8 默认编码（如 Windows cp1252/ascii）：验证状态/事件/登记/日志读写全链路统一 UTF-8 无乱码不抛错。"""
         import builtins
@@ -970,7 +982,7 @@ class Utf8EncodingConsistencyTest(unittest.TestCase):
             w.wlog("中文日志行")
 
 
-class WindowsReviewRegressionTest(unittest.TestCase):
+class WindowsReviewRegressionTest(MediumTest):
     def test_replace_waits_for_old_worker_without_force_terminate(self):
         """Windows run --replace 超过 15 秒也不得 TerminateProcess 强杀旧 worker，防止未 detach 误杀在跑任务。"""
         with tempfile.TemporaryDirectory() as td:
@@ -1219,7 +1231,7 @@ class WindowsReviewRegressionTest(unittest.TestCase):
         self.assertEqual(resumed_tids, [1001, 1003])
 
 
-class WindowsTaskScriptContractTest(unittest.TestCase):
+class WindowsTaskScriptContractTest(MediumTest):
     def test_install_and_uninstall_scripts_exist_and_cover_security_and_modes(self):
         inst = (REPO_ROOT / "tools" / "win" / "install-worker-task.ps1").read_text(encoding="utf-8")
         uninst = (REPO_ROOT / "tools" / "win" / "uninstall-worker-task.ps1").read_text(encoding="utf-8")
@@ -1288,7 +1300,7 @@ class WindowsTaskScriptContractTest(unittest.TestCase):
         self.assertIn("docs/deploy.md#原生-windows-worker-常驻计划任务", intro)
 
 
-class WindowsDotenvCaseAndPyPathTest(unittest.TestCase):
+class WindowsDotenvCaseAndPyPathTest(MediumTest):
     """Issue #420：原生 Windows .env 大小写规范合并与 PY 所属环境 Path 自动注入回归测试。"""
 
     def test_windows_case_insensitive_merge_and_expand(self):
@@ -1392,7 +1404,7 @@ class WindowsDotenvCaseAndPyPathTest(unittest.TestCase):
                 self.assertEqual(out["Path"], r"C:\Windows\System32")
 
 
-class WindowsNoWindowPopupTest(unittest.TestCase):
+class WindowsNoWindowPopupTest(MediumTest):
     """Issue #480：原生 Windows UserLogon 消除每 15s 终端黑框回归测试。"""
 
     def test_measure_smi_passes_create_no_window_on_windows(self):
@@ -1537,7 +1549,7 @@ class _StrictWin32PidDll:
         return int(self.last_error)
 
 
-class WindowsPidAliveConsolidationTest(unittest.TestCase):
+class WindowsPidAliveConsolidationTest(MediumTest):
     """Issue #923：Windows 下全仓进程探活收口回归测试（严禁调用 os.kill(pid, 0)）。"""
 
     def _forbid_kill(self, *args, **kwargs):
@@ -1666,6 +1678,9 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
             self.assertFalse(LA._pid_alive(2345))
             self.assertFalse(LA._pid_alive(True))
 
+        self._assert_standalone_pid_fallback(LA, LE, PR)
+
+    def _assert_standalone_pid_fallback(self, LA, LE, PR):
         # 2. 单文件脱离 worker/osutil.py 独立运行（或 osutil 加载返回 None / 抛错）时走薄 Win32 兜底，绝不跌落 os.kill
         strict = _StrictWin32PidDll(alive={3000}, access_denied={4}, exited={3001: 0, 3002: 2})
         windll_calls = []
@@ -1742,7 +1757,7 @@ class WindowsPidAliveConsolidationTest(unittest.TestCase):
             self.assertFalse(ns["_pid_alive_kill"](True))
 
 
-class TestCrossPlatformLocksAndT0Regressions(unittest.TestCase):
+class TestCrossPlatformLocksAndT0Regressions(MediumTest):
     """#897 PR1 回归：跨平台文件锁唯一收口、原子写防 fsig 同尺寸同 tick 缓存陈旧、冻结时钟与本地盘余量打桩。"""
 
     def test_board_modules_no_bare_fcntl_and_osutil_lock_modes(self):
@@ -1799,6 +1814,9 @@ class TestCrossPlatformLocksAndT0Regressions(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     OS.lock_file(fh, nonblocking=True)
 
+        self._assert_prune_respects_ready_lock(dist)
+
+    def _assert_prune_respects_ready_lock(self, dist):
         # 5. dist._prune 回归：未持锁旧版本目录须彻底删净（含 Windows 关闭 ready 句柄防残留），持共享锁目录须保留
         with tempfile.TemporaryDirectory() as td:
             vers = Path(td) / "versions"
