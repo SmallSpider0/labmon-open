@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import posixpath
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Collection, cast
 
 from . import caps as CP
 from . import config as CF
@@ -24,6 +25,17 @@ from .state import load_json, save_json, snapshot, state_dir
 from .worker.common import CLAIM_CAP, DOMAIN_CAP
 from .worker.keepalive import ka_card_stuck
 from .worker.pure import DEAD_DEPS, DOMAIN, POOL, consumes, is_hold, is_pool_id, list_path, norm_path, other_load, other_load_text, path_key, pool_host_id, same_list, shared_wait_tier, wait_state, waiting_gpu_n  # noqa: F401
+
+if TYPE_CHECKING:
+    _Scope = Callable[[str], dict]
+    _Stop = Callable[[dict, str], tuple[int, str]]
+    _Hosts = dict[str, dict]
+    _Rows = list[tuple[str, dict]]
+    _JobKey = tuple[str, str, str]  # 项目、清单路径、任务名
+    _Tie = tuple[str, str, str]  # 项目、任务名、主机
+    _Plan = dict[_JobKey, dict]
+    _Stuck = dict[tuple[str, str], str]
+    _Classifier = Callable[[int | None, str | None], tuple[str | None, str | None]]
 
 POOL_DOWN_S = 10 * 60          # 可能认领共享清单的主机（池内、借来的、领域的自用主机，may_claim）连续掉线或 worker 失联满 10 分钟：它认领着的共享清单行冻结（claim_view）
 POOL_QUEUE_ITEMS_MAX = 120     # 单池快照 queue.items 最多保留的排队明细行数（兜底防止万行积压撑爆 HTTP 载荷，超限时附 items_total 与 items_truncated，#859）
@@ -63,8 +75,8 @@ def frozen_claim(hid: str | None, view: dict[str, set[str]] | None = None) -> bo
     return hid not in v["live"] and hid not in v["returned"]
 
 
-def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = None, *, caps=(), returning: bool = False,
-                  scope=None) -> list[dict]:
+def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = None, *, caps: Collection[str] | None = (), returning: bool = False,
+                  scope: _Scope | None = None) -> list[dict]:
     """一台主机从哪几处共享清单逐行认领（#581、#671，唯一实现；overview._to_worker 写进它的 sched.json 的 claim，worker 的 shared_sources 读）：
     [{pool: 来源 id（池 id 或域 DOMAIN）, projects: 只领这些项目的行（排好序）或 None 不限}]。
     - 池内成员（config.host_pool，不是独立主机、不是自动接入的组员服务器）：领自己池的共享清单，项目主人已不是池成员的除外（_member_projects）；
@@ -96,7 +108,7 @@ def claim_sources(h: dict, pool_map: dict[str, dict], regs: list[dict] | None = 
     return out
 
 
-def _ts_or_none(v) -> float | None:
+def _ts_or_none(v: object) -> float | None:
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         return float(v)
     if isinstance(v, str) and v.strip():
@@ -112,7 +124,7 @@ def _returned_matches_shared(h: dict, pid: str, project: str | None, pool_map: d
     hid = str(h.get("id") or "")
     if not hid or not may_claim(h):
         return False
-    bw = h.get("borrow") if isinstance(h.get("borrow"), dict) else {}
+    bw = cast(dict, h.get("borrow")) if isinstance(h.get("borrow"), dict) else {}
     if _ts_or_none(h.get("returned")) is None and _ts_or_none(bw.get("returned")) is None:
         return False
     hp = CF.host_pool(hid, pool_map)
@@ -296,7 +308,7 @@ def domain_home(project: str, *, new: bool = False, root: str | None = None, job
     return next(iter(homes.values()))
 
 
-def _borrow_sources(hid: str, bfor: set | None, hk: tuple, pool_map: dict[str, dict], regs: list[dict] | None, scope) -> list[dict]:
+def _borrow_sources(hid: str, bfor: set | None, hk: tuple, pool_map: dict[str, dict], regs: list[dict] | None, scope: _Scope) -> list[dict]:
     """直接借来的主机领哪几个池里的哪些项目（claim_sources 的借用那条）。"""
     out = []
     for pid, pcfg in pool_map.items():
@@ -333,7 +345,7 @@ def member_block(pid: str, project: str, pool_map: dict[str, dict] | None = None
 
 
 # ---------- 成员、池主机与权限查询 ----------
-def member(who: U.Ident, pid: str | None = None, pool_map: dict[str, dict] | None = None) -> bool:
+def member(who: CF.Actor, pid: str | None = None, pool_map: dict[str, dict] | None = None) -> bool:
     """who 是否为共有池成员：pid 给定时核指定池，未给时核是否属于至少一个共有池。管理员对已配置的任意池为真。"""
     pm = CF.pools() if pool_map is None else pool_map
     if pid is not None:
@@ -350,7 +362,7 @@ def member(who: U.Ident, pid: str | None = None, pool_map: dict[str, dict] | Non
     return any("*" in p["members"] or low in p["members"] for p in pm.values())
 
 
-def user_pools(who: U.Ident, pool_map: dict[str, dict] | None = None) -> dict[str, dict]:
+def user_pools(who: CF.Actor, pool_map: dict[str, dict] | None = None) -> dict[str, dict]:
     """who 有权使用的所有共有池 {pid: cfg}（管理员为全部，普通用户为自己是成员的池）。"""
     pm = CF.pools() if pool_map is None else pool_map
     if who.role == "admin":
@@ -471,13 +483,13 @@ def _free_gpu_count(st: dict) -> int:
     gs = (st.get("info") or {}).get("gpus") or []
     if not gs:
         return 0
-    room = st.get("room") if isinstance(st.get("room"), dict) else {}
+    room = cast(dict, st.get("room")) if isinstance(st.get("room"), dict) else {}
     owner_raw = room.get("owner")
     owner_vals = owner_raw.keys() if isinstance(owner_raw, dict) else (owner_raw or ())
     owner_set = {str(x) for x in owner_vals if x is not None}
     unacct_set = {str(x) for x in (room.get("unacct") or ()) if x is not None}
     ka_stuck = (st.get("keepalive") or {}).get("stuck") if isinstance(st.get("keepalive"), dict) else None
-    gpu_busy = st.get("gpu_busy") if isinstance(st.get("gpu_busy"), dict) else {}
+    gpu_busy = cast(dict, st.get("gpu_busy")) if isinstance(st.get("gpu_busy"), dict) else {}
     u2i = {str(g.get("uuid")): (g.get("i") if g.get("i") is not None else pos)
            for pos, g in enumerate(gs) if isinstance(g, dict) and g.get("uuid") is not None}
     held_u: set[str] = set()
@@ -579,7 +591,7 @@ def _list_pk(root: str | None, queue: str | None) -> str:
     return path_key(list_path(root, queue)) if root and queue else ""
 
 
-def _num_or_none(v) -> float | None:
+def _num_or_none(v: object) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
@@ -642,7 +654,7 @@ def _pool_known_links(by_host: dict) -> set[str]:
 class _PoolQueueIndex:
     """单次汇总使用的共享清单、活跃消费者与任务状态索引。"""
 
-    def __init__(self, pid, pcfg, regs, by_host):
+    def __init__(self, pid: str, pcfg: dict, regs: list[dict], by_host: _Hosts) -> None:
         self.pid = pid
         self.pool_hosts = [str(h) for h in pcfg.get("hosts") or []]
         self.known_links = _pool_known_links(by_host)
@@ -661,7 +673,7 @@ class _PoolQueueIndex:
         self.pool_host_set = set(self.pool_hosts)
         self._scan_hosts(pid, by_host)
 
-    def _registrations(self, pid, pcfg, regs):
+    def _registrations(self, pid: str, pcfg: dict, regs: list[dict]) -> None:
         for x in regs or []:
             is_this_pool = x.get("host") == pcfg["host_id"]
             for q in x.get("queues") or []:
@@ -674,7 +686,7 @@ class _PoolQueueIndex:
                     else:
                         self.other_shared_pks.add(pk)
 
-    def _scan_hosts(self, pid, by_host):
+    def _scan_hosts(self, pid: str, by_host: _Hosts) -> None:
         for hid in sorted(by_host):
             e = by_host.get(hid) or {}
             st = e.get("status")
@@ -761,7 +773,7 @@ def _held_why(held_v: str) -> str:
     return "池内节点均已暂停放行，恢复后继续认领"
 
 
-def _pool_gpu_classifier(index: _PoolQueueIndex, by_host, hviews, now):
+def _pool_gpu_classifier(index: _PoolQueueIndex, by_host: _Hosts, hviews: list[dict] | None, now: float | None) -> _Classifier:
     pid = index.pid
     # 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）；
     # 池外借用代领机与带受限 shared_scope 的主机按任务所属 project 经唯一 consumes(st, pid, project) 过滤，防跨项目能力误算
@@ -832,7 +844,7 @@ def _pool_gpu_classifier(index: _PoolQueueIndex, by_host, hviews, now):
     return _classify_gpu_nofit
 
 
-def _pool_queue_plan(index: _PoolQueueIndex, by_host):
+def _pool_queue_plan(index: _PoolQueueIndex, by_host: _Hosts) -> tuple[_Rows, _Plan, _Stuck, int]:
     # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次跨池/同盘域代理 fc，最后其余消费者）
     plan_shared: dict[tuple[str, str, str], dict] = {}
     lane_stuck: dict[tuple[str, str], str] = {}
@@ -885,7 +897,7 @@ def _pool_queue_plan(index: _PoolQueueIndex, by_host):
     return ordered_consumers, plan_shared, lane_stuck, plan_seq
 
 
-def _pool_waiting(index: _PoolQueueIndex, by_host, ordered_consumers):
+def _pool_waiting(index: _PoolQueueIndex, by_host: _Hosts, ordered_consumers: _Rows) -> tuple[dict[_JobKey, _Rows], list[dict]]:
     # 3. 扫描池内成员主机与池外共享消费者（aid 借来代领机）的 waiting：
     #    - 正式成员机：在线时拆分 A 类（池共享清单，跨机去重）与 B 类（直投单机）；
     #      状态过期/异常（worker_up=False）但仍保留最后已知 status 时，不参与在线共享队列竞争，
@@ -947,10 +959,11 @@ def _pool_waiting(index: _PoolQueueIndex, by_host, ordered_consumers):
     return shared_cands, direct_items
 
 
-def _shared_wait_item(index: _PoolQueueIndex, dk, cands, plan_shared, lane_stuck, _classify_gpu_nofit):
+def _shared_wait_item(index: _PoolQueueIndex, dk: _JobKey, cands: _Rows, plan_shared: _Plan,
+                      lane_stuck: _Stuck, _classify_gpu_nofit: _Classifier) -> dict:
     p, pk, n = dk
 
-    def _cand_key(pair: tuple[str, dict]):
+    def _cand_key(pair: tuple[str, dict]) -> tuple[int, int, int, int, int, int, float, str]:
         ch, cw = pair
         pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
         st_t = _num_or_none(cw.get("start"))
@@ -1044,7 +1057,8 @@ def _shared_wait_item(index: _PoolQueueIndex, dk, cands, plan_shared, lane_stuck
     }
 
 
-def _append_planned_jobs(index: _PoolQueueIndex, items, seen_shared, plan_shared, lane_stuck, _classify_gpu_nofit):
+def _append_planned_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: set[_JobKey],
+                         plan_shared: _Plan, lane_stuck: _Stuck, _classify_gpu_nofit: _Classifier) -> None:
     for dk, pinfo in plan_shared.items():
         p, pk, n = dk
         if dk in seen_shared or index._is_skipped(p, pk, n):
@@ -1095,7 +1109,8 @@ def _append_planned_jobs(index: _PoolQueueIndex, items, seen_shared, plan_shared
         })
 
 
-def _append_todo_jobs(index: _PoolQueueIndex, items, seen_shared, ordered_consumers, lane_stuck, plan_seq):
+def _append_todo_jobs(index: _PoolQueueIndex, items: list[dict], seen_shared: set[_JobKey],
+                      ordered_consumers: _Rows, lane_stuck: _Stuck, plan_seq: int) -> None:
     todo_seq = plan_seq
     for _, st in ordered_consumers:
         for ln in st.get("todo") or []:
@@ -1146,7 +1161,7 @@ def _append_todo_jobs(index: _PoolQueueIndex, items, seen_shared, ordered_consum
 
 def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
     # 6. 统一 4 档稳定排序：已排位（屏障优先 → pos.n）→ 积压有推演时刻 → 其余积压/等待 → 阻塞/异常/暂停
-    def _sort_key(x: dict):
+    def _sort_key(x: dict) -> tuple[float, float, float, _Tie] | tuple[int, int, float, float, _Tie] | tuple[int, int, int, float, float, _Tie]:
         stc = x.get("state") or "other"
         pos = x.get("pos") if isinstance(x.get("pos"), dict) else None
         st_t = x["start"] if isinstance(x.get("start"), (int, float)) else 1e18
@@ -1306,7 +1321,7 @@ def tick(hosts: list[dict], regs: list[dict], t: float, *, lan_ok: bool = True,
             continue
         hs = down_state.setdefault(hid, {})
         ok = None if not lan_ok else bool(not e.get("error") and e.get("worker_up"))
-        if HL.link_step(hs, ok, t, down_s=POOL_DOWN_S) == "down":
+        if HL.link_step(cast(HL.LinkState, hs), ok, t, down_s=POOL_DOWN_S) == "down":
             hs["down"] = f"主机离线/worker 失联满 {POOL_DOWN_S // 60} 分钟"
     down_state = {hid: st for hid, st in down_state.items()
                   if hid in all_pool_hids and (st.get("fails") or st.get("down"))}
@@ -1405,7 +1420,7 @@ def _host_busy_why(hid: str, snap: dict | None) -> str:
     return ""
 
 
-def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn=None, strict: bool = False) -> str:
+def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn: _Stop | None = None, strict: bool = False) -> str:
     """在 member_auto 与常驻 [[hosts]] 之间切换权限/保活模式时，停止旧模式 worker（写 auto:<reason>，不中断在跑任务），
     交由下一轮 overview.relaunch 按新模式自动重新拉起或恢复仅监控（#434）。
     strict=True（旧 worker 在跑或状态不可读时）若不在内网或停止失败直接抛 ConfigError 中止操作，防旧模式进程遗留。"""
@@ -1433,7 +1448,7 @@ def _stop_worker_for_mode_switch(h: dict, reason: str, *, stop_fn=None, strict: 
         return f"（切换旧 worker 进程未完成：{x}）"
 
 
-def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | None = None, stop_fn=None) -> dict:
+def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | None = None, stop_fn: _Stop | None = None) -> dict:
     """将 [[fleet.servers]] 中在线、未借用、尚未登记为 [[hosts]] 的组内服务器一键登记为常驻主机（#434，POST /api/fleet/promote 唯一实现）：
     - 严格过 lease.need 与 HOSTS_LOCK；
     - 要求显式 confirmed=True（遵守组内他人服务器“已说好”规则）；
@@ -1454,7 +1469,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
     snap_cur = snapshot() if snap is None else snap
     snap_e = next((x for x in ((snap_cur or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
 
-    def _validate_locked():
+    def _validate_locked() -> tuple[dict | None, dict, str]:
         hf = CF.hosts_file()
         if not hf.exists():
             raise CF.ConfigError("主机清单不存在")
@@ -1477,7 +1492,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
         old_member_h = None
         if ms.get("on") and ms.get("account"):
             # 所有 member_auto 启动时均带 LABMON_NO_KA=1（普通账号另带 LABMON_RESTRICT_PROJECTS=1），升格常驻前需停止旧 worker 切换运行模式
-            old_member_h = CF.member_host(s, raw_hosts, ms["account"], fcfg)
+            old_member_h = CF.member_host(s, raw_hosts, cast(str, ms["account"]), fcfg)
         tpl = CF._guest_tpl(raw_hosts)
         entry: dict = {}
         inherit_keys = ("python", "data_root", "worker_home", "ka_bin", "shared", "lease_days")
@@ -1537,7 +1552,7 @@ def promote_fleet_server(sid: str, *, confirmed: bool, by: str, snap: dict | Non
     }
 
 
-def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=None) -> dict:
+def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn: _Stop | None = None) -> dict:
     """将源自 [[fleet.servers]]、已不在任何共有算力池且无活跃任务的常驻 [[hosts]] 一键撤回（#434，POST /api/fleet/demote 唯一实现）：
     - 严格过 lease.need 与 HOSTS_LOCK；
     - 校验目标同时属于 [[fleet.servers]] 与 [[hosts]]、不在任何共有算力池中、无在途平台操作、且无在跑/排队任务或未完成队列（状态/队列不可读时拒撤回）；
@@ -1554,7 +1569,7 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     snap_e = next((x for x in ((snap or {}).get("hosts") or []) if isinstance(x, dict) and str(x.get("id") or "") == sid), None)
     worker_up = bool(snap_e is not None and snap_e.get("worker_up"))
 
-    def _validate_locked():
+    def _validate_locked() -> tuple[dict, dict]:
         hf = CF.hosts_file()
         if not hf.exists():
             raise CF.ConfigError("主机清单不存在")
@@ -1606,7 +1621,8 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     }
 
 
-def _manage_hosts(raw_hosts, who, host_to_pool, fleet_by_id, snap, snap_by_id) -> list[dict]:
+def _manage_hosts(raw_hosts: list[dict], who: U.Ident | None, host_to_pool: _Hosts,
+                  fleet_by_id: _Hosts, snap: dict, snap_by_id: _Hosts) -> list[dict]:
     hosts_out: list[dict] = []
     for raw_h in raw_hosts:
         h = dict(raw_h)

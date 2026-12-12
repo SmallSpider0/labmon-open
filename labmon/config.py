@@ -21,12 +21,51 @@ import threading
 import time
 import tomllib
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, ParamSpec, Protocol, TypeGuard, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
 from .records import log_events
 from .state import file_sig, state_root, write_atomic
 from .worker.pure import DOMAIN, GIB, GROUP_RE as AUTO_GROUP_RE, HOLD_RE, POOL, POOL_ID_RE, POOL_PREFIX, STALE_S, WIN_DRIVE_RE, is_abs_path, is_pool_id, is_shared_host, norm_path, parse_iso_time, parse_tz_offset, path_parts, pool_host_id, pool_id_of, tz_from_offset  # noqa: F401 — 与 worker 共用唯一实现
+
+if TYPE_CHECKING:
+    _P = ParamSpec("_P")
+    _R = TypeVar("_R")
+    _T = TypeVar("_T")
+    _Host = TypeVar("_Host", bound=Mapping[str, Any])
+
+    class SshRunner(Protocol):
+        """队列操作与外部主机回收流程共用的远端命令回调。"""
+        def __call__(self, host: dict, cmd: str, /, *, stdin: str) -> tuple[int, str]: ...
+
+    class ProjectBrief(TypedDict):
+        id: str
+        interval: float
+        stale_min: float
+        done: dict[str, str]
+
+    class Actor(Protocol):
+        """主机与算力池权限判定只读取身份中的账号与角色。"""
+        name: str
+        role: str
+
+    class _MemberState(TypedDict):
+        on: bool
+        auto: bool
+        opt_out: bool
+        hosted: bool
+        account: str | None
+        can_toggle: bool
+        worker_up: bool
+        state: str
+        blocked: bool
+        why: str
+
+    class _RelaunchState(TypedDict):
+        can_relaunch: bool
+        blocked: bool
+        code: str
+        why: str
 
 # 计划项（分组）、项目、共享盘上各人的配色顺序；配置里写 color 可覆盖
 PALETTE = ["#7F77DD", "#1D9E75", "#D85A30", "#378ADD", "#D4537E", "#BA7517", "#639922", "#888780"]
@@ -42,7 +81,7 @@ DISK_WARN_GB = 20                                  # 独立主机本地盘预警
 DISK_STOP_GB = 10                                  # 独立主机本地盘准入停止线（GiB，0 关闭）
 
 
-def pick_color(colors: dict, key: str, taken=()) -> str:
+def pick_color(colors: dict[str, str], key: str, taken: Iterable[str] = ()) -> str:
     """给 key 定一个颜色并记进 colors（调用方存盘），以后不随排序变：先挑调色板里还没人用的，用完了按个数轮。"""
     if key not in colors:
         used = set(colors.values()) | set(taken)
@@ -69,7 +108,8 @@ _DAYS = {None: 0, "今天": 0, "明天": 1, "后天": 2}
 NEXT_YEAR_S = 182 * 86400        # 不带年份的到期早于现在超过这么久才算明年（12 月底写 01-05）；近半年内的当作写错，由调用方报“已经过去”
 
 
-def parse_time(s, t: float | None = None, future: bool = False, rel: bool = False, tz_offset: int | float | None = None, day_end: bool = True) -> float | None:
+def parse_time(s: object, t: float | None = None, future: bool = False, rel: bool = False,
+               tz_offset: int | float | None = None, day_end: bool = True) -> float | None:
     """文字 → 时刻（epoch 秒），认不出返回 None。认 YYYY-MM-DD[ HH:MM[:SS][.ffffff][Z|±HH:MM|±HHMM]] 与不带年份的 MM-DD[ HH:MM[:SS][Z|±HH:MM|±HHMM]]
     （日期与时刻之间写 T 也行；TOML 原生日期时间 str() 出来的也认）；只写日期时缺省取当天结束（23:59:59，面向到期日），day_end=False 取当天零点（00:00:00，面向过去发生时刻如 report --at）。
     底层 ISO/时区偏移换算全部委托 worker.pure.parse_iso_time / tz_from_offset（唯一实现，#843）；本函数只叠加相对时间、缺省年份与到期语义。
@@ -144,7 +184,7 @@ def shell_path(p: str) -> str:
     return shlex.quote(s)
 
 
-def _is_member_host(h: Mapping[str, Any] | None) -> bool:
+def _is_member_host(h: _Host | None) -> TypeGuard[_Host]:
     """统一识别组员自动接入机。旧快照缺少能力来源时，仍保留组员归属字段。"""
     if not h:
         return False
@@ -266,7 +306,7 @@ def reg_key(hid: str, home: str | None) -> str:
     return f"{hid}\t{str(home or '').rstrip('/')}" if hid == DOMAIN else hid
 
 
-def _check_num(hid: str, key: str, v, *, positive: bool = False) -> None:
+def _check_num(hid: str, key: str, v: object, *, positive: bool = False) -> None:
     if v is None:
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or (v <= 0 if positive else v < 0):
@@ -274,7 +314,7 @@ def _check_num(hid: str, key: str, v, *, positive: bool = False) -> None:
         raise ConfigError(f"主机 {hid} 的 {key} 要写{want}，写的是 {v!r}")
 
 
-def check_user_root_prefix(urp, ctx: str, *, allow_tilde: bool = False) -> str | None:
+def check_user_root_prefix(urp: object, ctx: str, *, allow_tilde: bool = False) -> str | None:
     """校验用户目录围栏 user_root_prefix（[pools.<id>] 与公共固定独立主机 [[hosts]] 共用唯一实现）。"""
     if urp is None:
         return None
@@ -339,13 +379,13 @@ class _HostsLock:
     进程之间（看板服务与本机命令行，#18）状态根 hosts.lock 上的 flock。可重入：同一线程只在最外层拿、放文件锁（_depth 只由持着 RLock 的线程改）。
     锁文件放状态根、不放主机清单旁边：测试的 LABMON_HOSTS 指着仓库里不存在的文件；冷备跳过 *.lock。"""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._r = threading.RLock()
         self._depth = 0
         self._fh = None
         self._tok = None
 
-    def __enter__(self):
+    def __enter__(self) -> _HostsLock:
         self._r.acquire()
         if self._depth == 0:
             try:
@@ -364,7 +404,7 @@ class _HostsLock:
         self._depth += 1
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, *exc: object) -> None:
         self._depth -= 1
         if self._depth == 0:
             fh, self._fh = self._fh, None
@@ -380,11 +420,11 @@ class _HostsLock:
 HOSTS_LOCK = _HostsLock()
 
 
-def _hosts_edit(fn):
+def _hosts_edit(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     """装饰改配置文件的函数（主机清单，以及页面上改项目配置的 set_project）：整个函数（含读文件）都在 HOSTS_LOCK 里，
     两个线程不会各读一份旧文本、后写的覆盖先写的。"""
     @functools.wraps(fn)
-    def wrapped(*a, **kw):
+    def wrapped(*a: _P.args, **kw: _P.kwargs) -> _R:
         with HOSTS_LOCK:
             return fn(*a, **kw)
     return wrapped
@@ -393,7 +433,7 @@ def _hosts_edit(fn):
 class ConfigError(ValueError):
     """配置不对。field：页面上改项目配置时出错的那一项（set_project 填 PROJ_KEYS、ALERT_KEYS 的键或 groups、markers），POST /project/config 回给页面标到那一行。"""
 
-    def __init__(self, msg: str = "", field: str | None = None):
+    def __init__(self, msg: str = "", field: str | None = None) -> None:
         super().__init__(msg)
         self.field = field
 
@@ -419,12 +459,12 @@ _POOLS_CACHE_MAX = 16
 _POOLS_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict[str, dict]]] = OrderedDict()
 
 
-def _clone_toml(v):
+def _clone_toml(v: _T) -> _T:
     """递归克隆 dict/list，彻底防止调用方原地修改污染 TOML/pools 进程内缓存（#518）。"""
     if isinstance(v, dict):
-        return {k: _clone_toml(x) for k, x in v.items()}
+        return cast("_T", {k: _clone_toml(x) for k, x in v.items()})
     if isinstance(v, list):
-        return [_clone_toml(x) for x in v]
+        return cast("_T", [_clone_toml(x) for x in v])
     return v
 
 
@@ -654,7 +694,7 @@ def member_owner(h: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def is_other_member_auto(h: Mapping[str, Any] | None, who=None) -> bool:
+def is_other_member_auto(h: Mapping[str, Any] | None, who: str | Actor | None = None) -> bool:
     """判断主机 h 是否属于他人（非 who 本人）的自动接入组员服务器（唯一实现，#236）：
     - 非 member_auto 主机一律返回 False；
     - who 为 None 时（不针对特定本人，即全局管理员自用视角），所有 member_auto 均视为他人私有返回 True；
@@ -663,7 +703,7 @@ def is_other_member_auto(h: Mapping[str, Any] | None, who=None) -> bool:
         return False
     if who is None:
         return True
-    name = (who.name if hasattr(who, "name") else str(who)).strip().lower()
+    name = (cast("Actor", who).name if hasattr(who, "name") else str(who)).strip().lower()
     owner = member_owner(h)
     return not owner or owner != name
 
@@ -683,7 +723,7 @@ def host_owner(h: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def is_personal_host(h: Mapping[str, Any] | None) -> bool:
+def is_personal_host(h: _Host | None) -> TypeGuard[_Host]:
     """判断主机 h 是否属于个人主机（所有权与管理权的唯一判定，#481）：
     自动接入组员服务器（member_auto）或填了 owner 的非借用独立主机（不含临时主机 ephemeral）。
     配置态与 overview._host_entry() 快照态 100% 等价（不依赖 users 或 user_root_prefix）。"""
@@ -722,7 +762,7 @@ def host_kind(h: Mapping[str, Any] | None) -> str:
     return "personal"
 
 
-def is_other_private_host(h: Mapping[str, Any] | None, who=None) -> bool:
+def is_other_private_host(h: Mapping[str, Any] | None, who: str | Actor | None = None) -> bool:
     """判断主机 h 对 who 而言是否属于他人不可见的个人私有主机（唯一实现，#479/#481）：
     - who 为 None（全局/非本人视角）：等价于 is_personal_host(h)；
     - 给了 who 时：
@@ -738,7 +778,7 @@ def is_other_private_host(h: Mapping[str, Any] | None, who=None) -> bool:
     if not is_personal_host(h):
         return False
     owner = host_owner(h)
-    name = (who.name if hasattr(who, "name") else str(who)).strip().lower()
+    name = (cast("Actor", who).name if hasattr(who, "name") else str(who)).strip().lower()
     return name != owner and name not in host_users(h)
 
 
@@ -754,7 +794,7 @@ def is_admin_private_host(h: dict) -> bool:
     return any((acc := _account(u)) is not None and acc.get("role") == "admin" for u in accts)
 
 
-def own_hosts(who=None, *, hosts: list[dict] | None = None) -> list[dict]:
+def own_hosts(who: str | Actor | None = None, *, hosts: list[dict] | None = None) -> list[dict]:
     """在用主机中排除他人个人私有主机（唯一实现，#236/#479）：管理员总览/CLI 默认主机列表共用。"""
     src = active_hosts() if hosts is None else hosts
     return [h for h in src if not is_other_private_host(h, who)]
@@ -763,17 +803,17 @@ def own_hosts(who=None, *, hosts: list[dict] | None = None) -> list[dict]:
 _UNSET = object()
 
 
-def _project_owner(pid: str | None, owner=_UNSET):
+def _project_owner(pid: str | None, owner: object = _UNSET) -> str | None:
     """解析项目配置/采集应核对的项目主人：调用方显式传了 owner（含 None）直接用，未传时按项目 id 查 users.owner_of。"""
     if owner is not _UNSET:
-        return owner
+        return cast(str | None, owner)
     if not pid:
         return None
     from .users import owner_of
     return owner_of(str(pid))
 
 
-def project_host_for_owner(h: dict, owner=None) -> dict:
+def project_host_for_owner(h: dict, owner: str | None = None) -> dict:
     """将用户级主机清单里的主机适配为某项目（主人为 owner）视角的主机条目（唯一实现，#244/#479）：
     - 非他人个人私有主机原样返回；历史无主项目（owner is None）归管理员使用，同步放行管理员名下的个人私有主机；
     - 属于他人的个人私有主机（含 member_auto 与他人私有独立机）一律降级为已归还态，
@@ -812,7 +852,7 @@ def worker_on(h: dict | None) -> bool:
     return bool(h and (h.get("worker_up") or h.get("worker_slow")))
 
 
-def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_rec=None) -> dict:
+def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_rec: dict[str, Any] | None = None) -> _RelaunchState:
     """单台主机此刻自动拉起 worker 的唯一状态判定（overview.relaunch 与 config.member_manage_state 共用，#236）。
     返回 {can_relaunch, blocked, code, why}：
     - running：worker 正常运行中；
@@ -857,7 +897,7 @@ def relaunch_state(h: dict | None, *, member_auto: bool | None = None, relaunch_
 
 
 def member_manage_state(s: dict, hosts: list[dict], *, links: dict | None = None,
-                        snap_e: dict | None = None, relaunch_rec=None) -> dict:
+                        snap_e: dict | None = None, relaunch_rec: dict[str, Any] | None = None) -> _MemberState:
     """单台 [[fleet.servers]] 自动接入本人调度的状态唯一判定（#224/#236）：
     user_hosts()、fleetview.view()、fleet.set_member_manage() 共用；开启后的拉起状态统一复用 relaunch_state()。"""
     if links is None:
@@ -984,7 +1024,7 @@ def user_hosts() -> list[dict]:
     return hosts + extra
 
 
-def _until(v) -> dict:
+def _until(v: object) -> dict:
     """主机清单里约定还的时刻 borrow_until → {until: epoch 秒, until_bad: 认不出的原文}（labmon 自己写的带年份，手写的可能写错）。"""
     t = parse_time(v)
     return {"until": t, "until_bad": None if t or not v else str(v)}
@@ -1206,7 +1246,7 @@ SERVER_KEYS = ("lan_bind", "tls_cert", "tls_key", "lan_hosts", "public_hosts", "
 _PUBLIC_URL_PATH_RE = re.compile(r"(?:/[a-zA-Z0-9_.~/-]*)?")
 
 
-def _check_public_url(hf: Path, raw) -> str | None:
+def _check_public_url(hf: Path, raw: object) -> str | None:
     """校验 [server].public_url（#852）：可选完整公网入口 https:// URL（允许反向代理子路径前缀），
     禁止空白、控制字符、逗号、凭据、query/fragment、非安全路径字符与 ./.. 路径段，规范去除尾斜杠。"""
     if raw is None:
@@ -1236,7 +1276,7 @@ def _check_public_url(hf: Path, raw) -> str | None:
     return raw.rstrip("/")
 
 
-def _check_ephemeral_urls(hf: Path, raw) -> list[str]:
+def _check_ephemeral_urls(hf: Path, raw: object) -> list[str]:
     """校验 [server].ephemeral_urls（#435）：可选字符串列表，每项须为合法 https:// URL（拒绝凭据、query/fragment、控制字符、空白与逗号），去尾斜杠并保序去重。"""
     if raw is None:
         return []
@@ -1349,7 +1389,7 @@ def _sched_ovr(d: dict, kind: str) -> list[tuple[str, float | None | bool]]:
     return [(str(p), None if u is True else parse_time(u) or False) for p, u in (v.items() if isinstance(v, dict) else [])]
 
 
-def _sched_rows(lines: list[str], sec: str, key: str, val) -> list[str] | None:
+def _sched_rows(lines: list[str], sec: str, key: str, val: float | str | None) -> list[str] | None:
     """主机清单 [sched.<sec>] 里 key 这一行改成 val（None 删掉；没有这一段就加在文件末尾）后的各行；没变返回 None。"""
     b = _blocks(lines, f"[sched.{sec}]")
     if not b and any(re.match(r"\s*%s\s*=" % sec, l) for s, end, _ in _blocks(lines, "[sched]") for l in lines[s + 1:end]):
@@ -1364,7 +1404,7 @@ def _sched_rows(lines: list[str], sec: str, key: str, val) -> list[str] | None:
     return ("".join(lines) + ("\n" if lines and not lines[-1].endswith("\n") else "") + f"\n[sched.{sec}]\n{v}").splitlines(keepends=True)
 
 
-def _sched_set(sec: str, project: str, val, why: str, ev: dict | None = None, also: dict | None = None) -> bool:
+def _sched_set(sec: str, project: str, val: float | str | None, why: str, ev: dict | None = None, also: dict | None = None) -> bool:
     """改主机清单 [sched.<sec>] 里这个项目的一行（val 为 None 删掉；没有这一段就加在文件末尾）。权重、项目级暂停与优先共用。
     also：同一次写入里一起改的别的段 {段: 值}（暂停是谁下的 [sched.pause_by]，#16）。
     sec 那行改了返回 True；要删的本来就没有返回 False（also 的行变了照样写）。ev：记录里替换的字段（暂停、优先记成 override 种类，时间线据此画区间）。"""
@@ -1381,7 +1421,7 @@ def _sched_set(sec: str, project: str, val, why: str, ev: dict | None = None, al
     return main
 
 
-def _norm_weight_val(w, what: str = "权重") -> int | float | None:
+def _norm_weight_val(w: object, what: str = "权重") -> int | float | None:
     """校验并规整调度权重（set_weight 与 check_member_weights 共用唯一实现，#455）：
     允许 (0, 1000] 的有限正数；等于 1 返回 None（默认均分，省略落盘），其余整数去小数点、小数保留 3 位。"""
     if w is None:
@@ -1394,7 +1434,7 @@ def _norm_weight_val(w, what: str = "权重") -> int | float | None:
     return int(round(fw)) if abs(fw - round(fw)) < 1e-9 else round(fw, 3)
 
 
-def check_member_weights(raw, where: str) -> dict[str, int | float]:
+def check_member_weights(raw: object, where: str) -> dict[str, int | float]:
     """校验并归一化共有算力池的 member_weights = { user = weight }（pools 与 save_pool 共用唯一实现，#455）：
     - None 返回 {}；否则须为映射，键为非空、非 "*" 的账号名（转小写，拒绝大小写重名）；
     - 值经 _norm_weight_val 校验（0 < w <= 1000），等于 1 的默认项自动省略。"""
@@ -1514,7 +1554,7 @@ def _last_pool_end(lines: list[str]) -> int:
 
 @_hosts_edit
 def save_pool(pid: str, *, label: str | None = None, hosts: list[str], members: list[str] | None = None,
-              exclusive: bool = True, user_root_prefix=_UNSET, member_weights=_UNSET, auto_renew=_UNSET,
+              exclusive: bool = True, user_root_prefix: object = _UNSET, member_weights: object = _UNSET, auto_renew: object = _UNSET,
               create: bool = False, by: str = "看板", snap: dict | None = None) -> dict:
     """管理员新建或编辑共有型算力池 [pools.<id>]（#240/#330/#455，唯一落盘入口）：
     走 HOSTS_LOCK 原子改写 hosts.toml，复用 pools() 同套强校验（合法 id、非保留名、同 worker_home、
@@ -1750,7 +1790,7 @@ def pools(data: dict | None = None) -> dict[str, dict]:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 不能叫 {DOMAIN}：它是域共享清单的保留名")
         if not isinstance(sec, dict):
             raise ConfigError(f"{hf} 的 [pools.{pid}] 要是一节表")
-        bad = sorted(set(sec) - set(POOL_KEYS))
+        bad = sorted(set(cast(dict[str, object], sec)) - set(POOL_KEYS))
         if bad:
             raise ConfigError(f"{hf} 的 [pools.{pid}] 不认识 {'、'.join(bad)}（能写的：{'、'.join(POOL_KEYS)}）")
         raw_h = sec.get("hosts")
@@ -1824,13 +1864,13 @@ def pools(data: dict | None = None) -> dict[str, dict]:
     return out
 
 
-def is_entry(hid) -> bool:
+def is_entry(hid: object) -> bool:
     """命令行与接口里写的 host 是不是共享清单入口而不是某一台主机（唯一实现，#671 B4）：算力池 pool、pool:<id>（写错的 pool:… 也算，由 resolve_pool 报错）
     或域 domain。路由鉴权、queue 各命令、worker add/rm 据它分开走：入口不按主机鉴权，池按成员（resolve_pool），域按项目（pool.domain_home 定在哪块盘）。"""
     return isinstance(hid, str) and (is_shared_host(hid) or hid.startswith(POOL_PREFIX))
 
 
-def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who=None) -> dict | None:
+def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who: Actor | None = None) -> dict | None:
     """将命令行/接口中的池入口（pool 或 pool:<id>）解析为共有池配置 dict；非池入口返回 None。
     全配置仅 1 个池时，默认入口 pool 自动指向该池；多池且未配 [pools.pool] 时报错提示显式写 pool:<id>。
     传入普通用户 who（role != "admin"）时先经 pool.user_pools(who, pm) 筛出该用户有权使用的池集合再解析：
@@ -1844,7 +1884,7 @@ def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who=None)
     scoped = who is not None and getattr(who, "role", None) != "admin"
     if scoped:
         from . import pool as _PO
-        pm = _PO.user_pools(who, pm)
+        pm = _PO.user_pools(cast("Actor", who), pm)
     if hid == POOL:
         if POOL in pm:
             return pm[POOL]
@@ -1863,7 +1903,7 @@ def resolve_pool(hid: str, pool_map: dict[str, dict] | None = None, *, who=None)
     return pm[pid]
 
 
-def expand_pool_hosts(host_ids: list[str], *, who=None) -> list[str]:
+def expand_pool_hosts(host_ids: list[str], *, who: Actor | None = None) -> list[str]:
     """将主机列表中的共有池入口（pool / pool:<id>）经 resolve_pool(..., who=who) 展开为该池 active_hosts（去重保序，唯一实现）。
     普通用户无权或未配置该池时保留原串交调用方鉴权（403）；池有效但当前无在用主机时抛 ConfigError 提示。"""
     out: list[str] = []
@@ -1964,7 +2004,7 @@ def _merge_host(base: dict, proj: dict) -> dict:
     return h
 
 
-def _resolve_hosts(cfg: dict, owner=_UNSET) -> None:
+def _resolve_hosts(cfg: dict, owner: object = _UNSET) -> None:
     """项目的 [[hosts]] 与用户级主机清单合并；队列引用了但项目没列的主机直接取用户级的。
     对非本项目主人归属的他人 member_auto 主机统一经 project_host_for_owner 降级为已归还态（#244）。"""
     eff_owner = _project_owner(cfg.get("id"), owner)
@@ -2110,7 +2150,7 @@ def keep_section(new: str, old: str, head: str = "[server]") -> str:
     return out
 
 
-def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None = None, check=None) -> Path:
+def _write_checked(p: Path, text: str, why: str | None = None, ev: dict | None = None, check: Callable[[str], object] | None = None) -> Path:
     """改完先校验再写；改了哪些行记进记录：why 是正文（为什么改），改动的行放 detail，动到的主机或服务器放 host / hosts；
     ev 替换记录里的字段（缺省 kind 为 config；项目级暂停、优先记成 override 种类，带 act、okind、target、until）。
     check(text)：缺省只看 TOML 解析得了；项目配置传整套 load 的校验（set_project），抛 ConfigError 就不写。"""
@@ -2133,7 +2173,7 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
     """配置文件改了哪些行（给记录看）：每处写所在块的 id（或段名）与旧行 → 新行，空行与注释不算；另返回动到的块 id（不含段名）。
     变动本身以表头 [ 开头（新增/删除/替换整段）时不向前借用上一块的 id，避免新增独立段误挂到相邻无关主机（#535）。"""
     a, b, out, ids = old.splitlines(), new.splitlines(), [], []
-    def where(lines):
+    def where(lines: list[str]) -> str | None:
         found_id = None
         for l in reversed(lines):
             mh = re.match(r"\s*(\[\[?[^\]]+\]\]?)", l)
@@ -2145,13 +2185,13 @@ def _diff_note(old: str, new: str) -> tuple[str, list[str]]:
                 if mi:
                     found_id = mi.group(1)
         return found_id
-    def is_hdr(ls):
+    def is_hdr(ls: list[str]) -> bool:
         for l in ls:
             s = l.strip()
             if s and not s.startswith("#"):
                 return bool(re.match(r"\[\[?[^\]]+\]\]?\s*(?:#.*)?$", s))
         return False
-    def txt(ls):
+    def txt(ls: list[str]) -> str:
         return " / ".join(x.strip() for x in ls if x.strip() and not x.strip().startswith("#"))[:160]
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         x, y = txt(a[i1:i2]), txt(b[j1:j2])
@@ -2265,7 +2305,7 @@ def _toml_key(k: str) -> str:
     return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
 
 
-def _toml_val(v) -> str | None:
+def _toml_val(v: object) -> str | None:
     """一个值写成 TOML（_set_keys 与 _append_blocks 共用）：布尔、数、单行数组、单行扁平内联表（空 dict 为 None）；字符串按 JSON 转义写成基本字符串；None 为 None。"""
     if v is None:
         return None
@@ -2304,7 +2344,7 @@ def _set_keys(block: list[str], keys: dict, path: Path | None = None) -> list[st
             elif re.match(r"\s*%s\s*=\s*(\{|\[[^\]]*$)" % re.escape(k), head[i]):      # 内联表、跨行的数组：这里只改单行的值
                 raise ConfigError(f"{path or hosts_file()} 里 {k} 写成了内联表或多行数组，改成单行再试：{head[i].strip()}")
             # 旧值按整个 TOML 值认：基本字符串里的转义（\" 等）不算结尾，中间有空格的原生日期时间与单行内联表整个算（Codex 审查 #128）
-            m = re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{[^}]*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n"))
+            m = cast(re.Match[str], re.match(r"""(\s*%s\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|\[[^\]]*\]|\{[^}]*\}|%s|[^\s#]+)(.*)$""" % (re.escape(k), TOML_DT), head[i].rstrip("\n")))
             head[i] = f"{m.group(1)}{val}{m.group(3)}\n"
     return head + rest
 
@@ -2376,7 +2416,7 @@ def set_fleet_auto(vals: dict, why: str | None = None, by: str | None = None) ->
     raw = _read_toml(p) if p.exists() else {}
     raw_fleet = raw.get("fleet") or {}
     cur = {**FLEET_AUTO_DEFAULTS, **{k: v for k, v in raw_fleet.items() if k in FLEET_AUTO_KEYS}}
-    merged = {**cur, **clean}
+    merged: dict[str, float] = {**cur, **clean}
     win_min = merged["auto_renew_h"] * 60
     # 兼容历史未显式写 grace_stop_min / auto_renew_drain_h 的旧 hosts.toml：仅改动其它项时不因默认值与历史小窗口冲突而报错
     if "grace_stop_min" not in clean and "grace_stop_min" not in raw_fleet:
@@ -2449,7 +2489,7 @@ def add_mine_host(hid: str, job: str, ssh: str, port: int, pool: str, label: str
                 if original := legacy_person(fleet):
                     start, end, _ = _blocks(updated, "[fleet]")[0]
                     updated[start + 1:end] = _set_keys(updated[start + 1:end], {"me": original})
-            return _write_checked(p, "".join(updated), f"{bid} 换给自己，恢复成自用主机"), bid
+            return _write_checked(p, "".join(updated), f"{bid} 换给自己，恢复成自用主机"), cast(str, bid)
     if hid in fleet_server_ids:
         raise ConfigError(f"{p} 里主机 id {hid} 已被组内服务器占用")
     if any(str(x.get("id")) == hid for x in hosts):
@@ -2499,7 +2539,7 @@ def cfg_spec() -> dict:
     return spec
 
 
-def _proj_val(k: str, v, spec: tuple):
+def _proj_val(k: str, v: str | float, spec: tuple) -> str | bool | int | float:
     """页面提交的一项换成要写的值，不对抛 ConfigError。"""
     name, unit, lo, hi = spec[:4]
     if k == "title":
@@ -2715,7 +2755,8 @@ def _norm_queue(q: dict, hosts: list[dict], hide: float = 24) -> dict:
     return q
 
 
-def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[str] | None = None, extra_hosts: set[str] | None = None) -> dict:
+def with_queues(cfg: dict, queues: list[dict], owner: object = _UNSET,
+                scope_hosts: list[str] | None = None, extra_hosts: set[str] | None = None) -> dict:
     """项目配置换一组队列（collect.reg_queues 按 worker 登记拼的），返回新配置、不改原来的：队列用到、项目里还没有的主机
     从用户级主机清单取（同 _resolve_hosts，他人 member_auto 按项目主人降级为已归还态，#244），已在的主机不动；队列在已归还的主机上、项目里又没有能代读它的在用主机时，
     也从清单里补一台（_reader 的规则）；队列补全同 load（主机换了，代读的主机跟着重算）。用户级主机清单里也没有的主机，它的队列丢掉。
@@ -2759,7 +2800,7 @@ def with_queues(cfg: dict, queues: list[dict], owner=_UNSET, scope_hosts: list[s
         if phid == DOMAIN:
             # 一个项目的域登记只在一块盘上（pool.domain_home 在 queue new、worker add、搬进域时守住，#699）：collect.reg_queues 按本轮看到的登记
             # 把项目的域车道都标成这块盘（换盘后留着的旧车道不决定）。分在几块盘上只会是快照没跟上时两次新建撞在一起，各项操作都报 409；这里取排在前面的那块，不随车道顺序变
-            home = min((q["reg_home"] for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), default=None)
+            home = min((cast(str, q["reg_home"]) for q in queues if q.get("host") == DOMAIN and q.get("reg_home")), default=None)
             if not home:
                 continue
             hosts.append(_norm_host({"id": DOMAIN, "label": DOMAIN_LABEL, "pool": True, "pool_id": DOMAIN, "worker_home": home}))
@@ -2833,7 +2874,7 @@ def _proj_id(cfg: dict, base: Path) -> str:
     return str(cfg.get("id") or (Path(_expand(str(od), base)).name if od else "default"))
 
 
-def brief(path: str | Path, text: str | None = None) -> dict:
+def brief(path: str | Path, text: str | None = None) -> ProjectBrief:
     """命令行在项目目录里读本地这份 monitor.toml（#162）：只做 TOML 解析，取项目 id、采集间隔、stale_min（wait 连不上看板多久提示一次、连回来报 server_back，
     与 collector_stale 同一门槛）与 done_when 的文件 {monitor.toml 里写的路径: 本地路径}。不做整套校验：那要用户级主机清单，只在看板服务那边（load）；
     推上去由服务端校验。语法不对抛 ConfigError；类型不对的取缺省、不抛（id 照样 str 一下）。"""
@@ -2842,10 +2883,10 @@ def brief(path: str | Path, text: str | None = None) -> dict:
         d = _read_toml(path) if text is None else tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"读不了配置 {path}：{e}") from e
-    al = d.get("alerts") if isinstance(d.get("alerts"), dict) else {}
+    al = cast(dict, d.get("alerts")) if isinstance(d.get("alerts"), dict) else {}
     num = lambda v, k: v if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else k[4]   # noqa: E731
     done = {}
-    for g in d.get("groups") if isinstance(d.get("groups"), list) else []:     # 类型不对的不在这里抛：推上去由看板校验（400，wait 当一条推不上报）
+    for g in cast(list, d.get("groups")) if isinstance(d.get("groups"), list) else []:     # 类型不对的不在这里抛：推上去由看板校验（400，wait 当一条推不上报）
         dw = g.get("done_when") if isinstance(g, dict) else None
         if isinstance(dw, dict) and dw.get("file"):
             done[str(dw["file"])] = _expand(str(dw["file"]), path.parent)
@@ -2853,7 +2894,7 @@ def brief(path: str | Path, text: str | None = None) -> dict:
             "stale_min": num(al.get("stale_min"), ALERT_KEYS["stale_min"]), "done": done}
 
 
-def load(path: str | Path, text: str | None = None, files: Path | None = None, owner=_UNSET) -> dict:
+def load(path: str | Path, text: str | None = None, files: Path | None = None, owner: object = _UNSET) -> dict:
     """读项目配置并补全缺省值、校验（不对抛 ConfigError）。text 给了就按它、不读文件（页面上改配置、推上来的配置先校验文本）。
     files：看板上登记的项目（projects.load_cfg）给 files/ 目录，done_when 的文件取那里的（done_key）；不给按配置文件所在目录找（项目目录里的工作副本）。
     owner：项目主人（缺省按项目 id 查 users.owner_of，供 _resolve_hosts 隔离他人 member_auto 主机）。
@@ -2942,7 +2983,7 @@ _CAPS_EXPORTS = frozenset({
 })
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> object:
     """转发 labmon.caps 唯一能力模型导出，避免 caps.py 导入 config.py 时循环依赖（#690 U1 / #704）。"""
     if name in _CAPS_EXPORTS:
         from . import caps as _caps

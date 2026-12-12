@@ -25,7 +25,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, cast, overload
 
 from . import caps as CP
 from .caps import is_ephemeral_agent as _is_agent_rec
@@ -38,6 +38,28 @@ from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root
 from .worker import pure as WP
 from .worker.pure import overrun_left
+
+if TYPE_CHECKING:
+    from .config import Actor
+
+    _Buckets = list[tuple[float, float, str, str]]
+    _Span = tuple[float, float, int, float | None, str, str, str, float | None, str]
+    _UnionSpans = dict[tuple[str, str, str], list[tuple[float, float, float | None]]]
+
+    class _Channel(Protocol):
+        cond: threading.Condition
+        instance_id: str | None
+        closed: bool
+        stop_requested: bool
+
+    class _AgentAPI(Protocol):
+        """注册流程接收延迟加载的 Agent 模块，只依赖下列操作。"""
+        def token_info(self, hid: str) -> dict | None: ...
+        def revoke_token(self, hid: str) -> bool: ...
+        def clear_host(self, hid: str) -> None: ...
+        def issue_ephemeral_token(self, hid: str, *, project: str, instance_id: str, by: str, t: float) -> tuple[str, dict]: ...
+        def _chan(self, hid: str) -> _Channel: ...
+        def set_put(self, hid: str, put_files: dict) -> bool: ...
 
 EPHEMERAL_QUEUE = "ephemeral"
 HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -126,7 +148,7 @@ _COLAB_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = Ordered
 class EphemeralError(Exception):
     """临时主机上报校验或状态异常，带 HTTP 状态码。"""
 
-    def __init__(self, code: int, msg: str):
+    def __init__(self, code: int, msg: str) -> None:
         super().__init__(msg)
         self.code = code
         self.msg = msg
@@ -145,14 +167,14 @@ def _root_for(hid: str) -> str:
 
 
 @contextmanager
-def _locked():
+def _locked() -> Iterator[None]:
     """ephemeral 状态目录读改写的进程内与跨进程互斥锁。"""
     with _LOCK:
         with file_lock(_dir() / ".lock"):
             yield
 
 
-def normalize_phase(raw, *, allow_none: bool = True) -> str | None:
+def normalize_phase(raw: object, *, allow_none: bool = True) -> str | None:
     """校验并规范化临时主机心跳 phase（唯一实现位于 worker.pure.normalize_phase，#576、#786）：
     允许 provisioning/staging/running/postprocess/grace，大小写不敏感。"""
     try:
@@ -191,7 +213,7 @@ def phase_label(phase: str | None) -> str:
     return PHASE_LABELS.get(phase or "running", str(phase or "运行中"))
 
 
-def phase_gpu_idle_mode(host_phase: str | None, running_gpu_jobs=()) -> str:
+def phase_gpu_idle_mode(host_phase: str | None, running_gpu_jobs: Iterable[dict] | None = ()) -> str:
     """统一判定一台主机此刻对 gpu_idle 的阶段豁免模式（唯一实现，#786）：
     - "prep"：处于 provisioning / staging / grace 准备或保修阶段，豁免 gpu_idle；
     - "postprocess"：处于显式收尾阶段，仅在 POSTPROCESS_MAX_S 硬时长上限内豁免 gpu_idle，超时恢复告警；
@@ -365,7 +387,7 @@ def rec_mem_gb(rec: Mapping[str, Any]) -> float | None:
     return round(float(lim), 2)
 
 
-def spec_of(accel, mem_gb=None) -> str:
+def spec_of(accel: str | None, mem_gb: float | None = None) -> str:
     """临时实例的规格名（唯一实现，#677）：抢卡随机分配、关掉开不回来，历史与分组按规格不按实例名。
     规格 = 客户端上报的 accel（L4、2xT4、TPU v5e-1、CPU…，去掉 NVIDIA / Tesla 前缀、空白合一，空为“未知规格”），内存上限 ≥ HIGH_RAM_GB 时加“ 高内存”。"""
     a = _SPEC_VENDOR.sub("", " ".join(str(accel or "").split())) or SPEC_UNKNOWN
@@ -389,7 +411,15 @@ def rec_spec(rec: Mapping[str, Any]) -> str:
     return spec_of(rec_accel(rec), rec_mem_gb(rec))
 
 
-def _clean_text(raw, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
+if TYPE_CHECKING:
+    @overload
+    def _clean_text(raw: object, label: str, limit: int, *, required: Literal[True], truncate: bool = False) -> str: ...
+
+    @overload
+    def _clean_text(raw: object, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None: ...
+
+
+def _clean_text(raw: object, label: str, limit: int, *, required: bool = False, truncate: bool = False) -> str | None:
     if raw is None:
         if required:
             raise EphemeralError(400, f"缺少 {label}")
@@ -409,7 +439,15 @@ def _clean_text(raw, label: str, limit: int, *, required: bool = False, truncate
     return text or None
 
 
-def _num(val, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None:
+if TYPE_CHECKING:
+    @overload
+    def _num(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: Literal[False]) -> float: ...
+
+    @overload
+    def _num(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None: ...
+
+
+def _num(val: object, label: str, *, lo: float | None = None, hi: float | None = None, allow_none: bool = True) -> float | None:
     if val is None:
         if allow_none:
             return None
@@ -426,7 +464,7 @@ def _num(val, label: str, *, lo: float | None = None, hi: float | None = None, a
     return x
 
 
-def _norm_gpus(raw, hid: str) -> list[dict]:
+def _norm_gpus(raw: object, hid: str) -> list[dict]:
     if raw is None:
         return []
     if not isinstance(raw, list) or len(raw) > GPUS_MAX:
@@ -464,7 +502,7 @@ def _norm_gpus(raw, hid: str) -> list[dict]:
     return out
 
 
-def _norm_mem(raw) -> dict | None:
+def _norm_mem(raw: object) -> dict | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -476,7 +514,7 @@ def _norm_mem(raw) -> dict | None:
     return {"used_gb": round(used or 0.0, 2), "limit_gb": round(limit or 0.0, 2)}
 
 
-def _norm_storage(raw) -> list[dict]:
+def _norm_storage(raw: object) -> list[dict]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -505,7 +543,7 @@ def _norm_storage(raw) -> list[dict]:
     return out
 
 
-def _cal_ts(val, offset: float, t: float) -> float | None:
+def _cal_ts(val: object, offset: float, t: float) -> float | None:
     x = _num(val, "时间戳")
     if x is None:
         return None
@@ -513,11 +551,11 @@ def _cal_ts(val, offset: float, t: float) -> float | None:
     return min(cal, t + 5.0)
 
 
-def _job_run_times(j, prev, st, offset, t):
+def _job_run_times(j: dict, prev: dict, st: str, offset: float, t: float) -> tuple[bool, float | None, float | None]:
     raw_start_ts = _cal_ts(j.get("start_ts"), offset, t)
     if raw_start_ts is None and j.get("elapsed_s") is not None:
         el = _num(j.get("elapsed_s"), "elapsed_s", lo=0.0)
-        raw_start_ts = t - el
+        raw_start_ts = t - cast(float, el)
     # 同一 instance_id 的同一任务：仅在延续同一次运行（原非终态、超时误结转后重连、或同终态幂等重试）
     # 时锚定已落盘的 start_ts 与峰值；若原已正常终态而本次重新进入 running/queued，或同终态携带明显晚于上次 end_ts（加 10s 网络/时钟抖动容差）的 start_ts（未及报 running 的极短重跑），视为新一轮运行。
     prev_end = prev.get("end_ts")
@@ -561,7 +599,7 @@ def _job_run_times(j, prev, st, offset, t):
     return same_run, start_ts, end_ts
 
 
-def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list[dict]:
+def _norm_jobs(raw: object, prev_jobs: dict[str, dict], offset: float, t: float) -> list[dict]:
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -588,7 +626,7 @@ def _norm_jobs(raw, prev_jobs: dict[str, dict], offset: float, t: float) -> list
         else:
             raise EphemeralError(400, f"任务 {jid} 的 gpus 须为非负整数列表")
         prev = prev_jobs.get(jid) or {}
-        same_run, start_ts, end_ts = _job_run_times(j, prev, st, offset, t)
+        same_run, start_ts, end_ts = _job_run_times(j, prev, cast(str, st), offset, t)
         rc = j.get("rc")
         if rc is not None and (isinstance(rc, bool) or not isinstance(rc, int)):
             raise EphemeralError(400, f"任务 {jid} 的 rc 须为整数或 null")
@@ -948,7 +986,7 @@ def auth_agent_host(hid: str, *, instance_id: str | None = None) -> dict | None:
     return dict(_agent_host_cfg(rec))
 
 
-def _clean_abs_dir(raw, label: str, default: str) -> str:
+def _clean_abs_dir(raw: object, label: str, default: str) -> str:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     val = _clean_text(raw, label, 256, required=True)
@@ -991,7 +1029,7 @@ def _agent_registration_ids(body: dict, who_role: str) -> tuple[str, str, str]:
 
 
 def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str,
-                                     t: float, AG) -> tuple[dict | None, bool]:
+                                     t: float, AG: _AgentAPI) -> tuple[dict | None, bool]:
     """检查重名和配额，处理旧实例接替，返回同项目旧记录与是否重连。"""
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
@@ -1035,7 +1073,7 @@ def _prepare_agent_instance_unlocked(hid: str, pid: str, iid: str, who: str | No
     return old, same_inst
 
 
-def _init_agent_channel_unlocked(hid: str, pid: str, iid: str, who: str | None, t: float, AG) -> tuple[str, dict]:
+def _init_agent_channel_unlocked(hid: str, pid: str, iid: str, who: str | None, t: float, AG: _AgentAPI) -> tuple[str, dict]:
     """为注册的实例颁发令牌并重置通道。"""
     raw_tok, tok_sum = AG.issue_ephemeral_token(
         hid, project=pid, instance_id=iid, by=who or "ephemeral", t=t,
@@ -1048,7 +1086,8 @@ def _init_agent_channel_unlocked(hid: str, pid: str, iid: str, who: str | None, 
     return raw_tok, tok_sum
 
 
-def _registration_channel_unlocked(hid, pid, iid, who, t, AG, eff_started_at, rec):
+def _registration_channel_unlocked(hid: str, pid: str, iid: str, who: str | None, t: float, AG: _AgentAPI,
+                                   eff_started_at: float | None, rec: dict) -> tuple[str, dict, float | None, dict]:
     # 令牌颁发、通道停止标志重置与初始 sched.json 置于同一 ephemeral 锁临界区内，
     # 防止并发注册同一 host_id 时旧请求在锁外覆盖新实例的令牌与通道配置（#739）
     raw_tok, tok_sum = _init_agent_channel_unlocked(hid, pid, iid, who, t, AG)
@@ -1103,11 +1142,12 @@ def register_agent(
     with _locked():
         old, same_inst = _prepare_agent_instance_unlocked(hid, pid, iid, who, who_role, t, AG)
 
-        first_seen = old.get("first_seen", round(t, 3)) if same_inst else round(t, 3)
-        if same_inst and old.get("started_at") is not None:
-            eff_started_at = float(old["started_at"])
-        eff_accel = raw_accel if raw_accel is not None else (old.get("accel") if same_inst else None)
-        eff_cu_rate = round(raw_cu_rate, 2) if raw_cu_rate is not None else (old.get("cu_rate") if same_inst else None)
+        # same_inst 成立时，旧记录必定存在且实例编号一致。
+        first_seen = cast(dict, old).get("first_seen", round(t, 3)) if same_inst else round(t, 3)
+        if same_inst and cast(dict, old).get("started_at") is not None:
+            eff_started_at = float(cast(dict, old)["started_at"])
+        eff_accel = raw_accel if raw_accel is not None else (cast(dict, old).get("accel") if same_inst else None)
+        eff_cu_rate = round(raw_cu_rate, 2) if raw_cu_rate is not None else (cast(dict, old).get("cu_rate") if same_inst else None)
 
         rec = {
             "host_id": hid,
@@ -1122,7 +1162,7 @@ def register_agent(
             "python": py_bin,
             "ttl_s": ttl_s,
             "state": "online",
-            "synced_once": bool(old.get("synced_once")) if same_inst else False,
+            "synced_once": bool(cast(dict, old).get("synced_once")) if same_inst else False,
             "phase": effective_phase(raw_phase, online=True),
             "closing": False,
             "released": False,
@@ -1148,7 +1188,7 @@ def register_agent(
             "mem": mem,
             "storage": storage,
             "artifact_dir": artifact_dir,
-            "jobs": list(old.get("jobs") or []) if same_inst else [],
+            "jobs": list(cast(dict, old).get("jobs") or []) if same_inst else [],
             "pushed_by": who,
         }
         save_json(_file(hid), rec)
@@ -1185,7 +1225,8 @@ def register_agent(
     return resp, True
 
 
-def _agent_worker_status(hid, pid, rec, status, meta, offset, t):
+def _agent_worker_status(hid: str, pid: str, rec: dict, status: dict | None, meta: dict, offset: float,
+                         t: float) -> tuple[list[dict], dict | None, int | None, float | None, list[dict]]:
     # 从真实 worker status.json 同步 GPU / 内存 / CPU 与在跑任务摘要，供 running_for_project / duplicate_jobs / colab_budget / 超时结转共用
     gpus = list(rec.get("gpus") or [])
     mem = rec.get("mem")
@@ -1193,7 +1234,7 @@ def _agent_worker_status(hid, pid, rec, status, meta, offset, t):
     cpu_pct = rec.get("cpu_pct")
     jobs = list(rec.get("jobs") or [])
     if isinstance(status, dict):
-        info = status.get("info") if isinstance(status.get("info"), dict) else {}
+        info = cast(dict, status.get("info")) if isinstance(status.get("info"), dict) else {}
         raw_gs = info.get("gpus") if isinstance(info.get("gpus"), list) else None
         if raw_gs is not None:
             gpus = [{
@@ -1252,7 +1293,7 @@ def _agent_worker_status(hid, pid, rec, status, meta, offset, t):
     return gpus, mem, cpu_count, cpu_pct, jobs
 
 
-def _merge_agent_usage(pid, rec, jobs, gpus, usage, meta, offset):
+def _merge_agent_usage(pid: str, rec: dict, jobs: list[dict], gpus: list[dict], usage: list[dict], meta: dict, offset: float) -> list[dict]:
     uuid_to_idx = {g["uuid"]: g["index"] for g in gpus}
     art_def = meta.get("artifact_dir") or rec.get("artifact_dir")
     done_map: dict[tuple[str, int], dict] = {}
@@ -1302,7 +1343,7 @@ def _merge_agent_usage(pid, rec, jobs, gpus, usage, meta, offset):
     return jobs
 
 
-def _agent_resources(rec, meta, gpus):
+def _agent_resources(rec: dict, meta: dict, gpus: list[dict]) -> tuple[list[dict], str | None, float | None, str | None]:
     storage = rec.get("storage") or []
     if "storage" in meta and isinstance(meta["storage"], list):
         try:
@@ -1328,7 +1369,7 @@ def _agent_resources(rec, meta, gpus):
     return storage, accel, cu_rate, artifact_dir
 
 
-def _agent_runtime_paths(hid, rec, meta):
+def _agent_runtime_paths(hid: str, rec: dict, meta: dict) -> tuple[str, str, str, str]:
     # 预颁发 --agent-token 场景下，客户端启动时可能指定自定义 --worker-dir/--worker-home：
     # 同步回服务端实例记录，确保后续 worker_run_out / override_one / queue_kill / stop 始终指向实际目录（#739）
     data_root = str(rec.get("data_root") or f"/tmp/labmon/{hid}")
@@ -1361,7 +1402,7 @@ def _agent_runtime_paths(hid, rec, meta):
 class _AgentTiming:
     """按客户端时差校准实例时间，判断阶段变化和离线恢复是否需要立即刷新。"""
 
-    def __init__(self, rec, meta, closing, offset, t):
+    def __init__(self, rec: dict, meta: dict, closing: bool, offset: float, t: float) -> None:
         raw_grace = meta.get("grace_until")
         self.grace_until: float | None = None
         if not closing and isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) and float(raw_grace) > 0:
@@ -1404,7 +1445,7 @@ class _AgentTiming:
         )
 
 
-def _undo_agent_timeout(hid, pid, rec, jobs):
+def _undo_agent_timeout(hid: str, pid: str, rec: dict, jobs: list[dict]) -> list[dict]:
     iid = str(rec.get("instance_id") or "")
     root = _root_for(hid)
     settled_to_drop: set[tuple[int, str, str, str]] = set()
@@ -1421,7 +1462,7 @@ def _undo_agent_timeout(hid, pid, rec, jobs):
     return jobs
 
 
-def _log_agent_sync(hid, pid, rec, timing, t):
+def _log_agent_sync(hid: str, pid: str, rec: dict, timing: _AgentTiming, t: float) -> None:
     down_at, released = rec["down_at"], rec["released"]
     lost_jobs, release_reason = rec["lost_jobs"], rec["release_reason"]
     closing = rec["closing"]
@@ -1745,7 +1786,7 @@ def _push_ids(body: dict, who_role: str) -> tuple[str, str, str]:
 class _PushReport:
     """单次推送的心跳数据。先校验上报字段，取锁后再与旧实例比对。"""
 
-    def __init__(self, body, hid, t):
+    def __init__(self, body: dict, hid: str, t: float) -> None:
         self.label = _clean_text(body.get("label"), "label", LABEL_MAX, truncate=True) or hid
         ttl_raw = _num(body.get("ttl_s"), "ttl_s")
         self.ttl_s = int(max(TTL_MIN, min(TTL_MAX, round(ttl_raw)))) if ttl_raw is not None else TTL_DEFAULT
@@ -1774,10 +1815,10 @@ class _PushReport:
         self.raw_accel = _clean_text(body.get("accel"), "accel", ACCEL_MAX, truncate=True)
         self.raw_cu_rate = _num(body.get("cu_rate"), "cu_rate", lo=0.0, hi=10_000.0)
 
-    def _check_transition(self, body, old, same_inst, t):
+    def _check_transition(self, body: dict, old: dict | None, same_inst: bool, t: float) -> bool:
         # 若为同一已关闭实例的 closing 重试，复用原 client_offset 保持时间戳完全幂等
-        self.eff_offset = float(old["client_offset"]) if (same_inst and old.get("closing") and self.closing and old.get("client_offset") is not None) else self.offset
-        self.prev_jobs = {j["id"]: j for j in (old.get("jobs") or [])} if same_inst else {}
+        self.eff_offset = float(cast(dict, old)["client_offset"]) if (same_inst and cast(dict, old).get("closing") and self.closing and cast(dict, old).get("client_offset") is not None) else self.offset
+        self.prev_jobs = {j["id"]: j for j in (cast(dict, old).get("jobs") or [])} if same_inst else {}
         self.jobs = _norm_jobs(body.get("jobs"), self.prev_jobs, self.eff_offset, t)
         self.incoming_ids = {j["id"] for j in self.jobs}
 
@@ -1788,9 +1829,9 @@ class _PushReport:
             self.grace_until = round(min(self.raw_grace_until + self.eff_offset, t + MAX_RUN_S), 3)
         self.eff_phase = effective_phase(self.raw_phase, online=(not self.closing), grace_until=self.grace_until)
         old_phase = effective_phase(
-            old.get("phase"),
-            online=(old.get("state") == "online"),
-            grace_until=old.get("grace_until") if old.get("state") == "online" else None,
+            cast(dict, old).get("phase"),
+            online=(cast(dict, old).get("state") == "online"),
+            grace_until=cast(dict, old).get("grace_until") if cast(dict, old).get("state") == "online" else None,
         ) if same_inst else None
 
         # 检查任务状态是否发生关键跃迁（终态跃迁、running 切换、阶段切换、保修进入或退出与 closing 均放行 5s 节流）
@@ -1801,19 +1842,20 @@ class _PushReport:
         running_changed = {(j["id"], j.get("phase")) for j in self.jobs if j["status"] == "running"} != {
             (jid, pj.get("phase")) for jid, pj in self.prev_jobs.items() if pj.get("status") == "running"
         }
-        prev_grace_on = (old.get("grace_until") is not None) if same_inst else False
+        prev_grace_on = (cast(dict, old).get("grace_until") is not None) if same_inst else False
         state_changed = (
             terminal_changed
             or running_changed
             or ((self.grace_until is not None) != prev_grace_on)
             or bool(same_inst and self.eff_phase != old_phase)
         )
-        if same_inst and old.get("state") == "online" and not self.closing and not state_changed:
-            if t - float(old.get("last_push_t") or 0) < MIN_PUSH_GAP_S:
+        if same_inst and cast(dict, old).get("state") == "online" and not self.closing and not state_changed:
+            if t - float(cast(dict, old).get("last_push_t") or 0) < MIN_PUSH_GAP_S:
                 raise EphemeralError(429, f"上报过于频繁：单台临时主机最短间隔 {int(MIN_PUSH_GAP_S)} 秒")
         return state_changed
 
-    def _recover(self, hid, pid, iid, old, same_inst, t, wake):
+    def _recover(self, hid: str, pid: str, iid: str, old: dict | None, same_inst: bool,
+                 t: float, wake: bool) -> tuple[bool, set[tuple[int, str, str, str]]]:
         # 超时转 down 后重连或新实例复用同名 host_id 上线：允许在未 closing 时恢复 online；
         # 同 instance_id 重连时撤销此前超时误结转的 usage 记录；若超时后曾被清理（old is None），
         # 后续同任务重连或上报终态时亦从 usage.jsonl 识别同起点 rc=-1 误结转行并替换。
@@ -1852,7 +1894,7 @@ class _PushReport:
             }], t)
         return wake, settled_to_drop
 
-    def _record(self, hid, pid, iid, who, old, same_inst, t):
+    def _record(self, hid: str, pid: str, iid: str, who: str | None, old: dict | None, same_inst: bool, t: float) -> dict:
         jobs = self.jobs
         down_at = None
         down_reason = None
@@ -1862,7 +1904,7 @@ class _PushReport:
         release_reason = None
         if self.closing:
             state = "down"
-            down_at = old.get("down_at") if (same_inst and old.get("closing") and old.get("down_at")) else round(t, 3)
+            down_at = cast(dict, old).get("down_at") if (same_inst and cast(dict, old).get("closing") and cast(dict, old).get("down_at")) else round(t, 3)
             still_running = [j for j in jobs if j["status"] == "running"]
             if still_running:
                 down_reason = "临时主机退出时仍有任务未完成"
@@ -1878,22 +1920,23 @@ class _PushReport:
             else:
                 released = self.released_raw is not False
                 if released:
-                    prev_reason = old.get("release_reason") if (same_inst and old.get("closing")) else None
+                    prev_reason = cast(dict, old).get("release_reason") if (same_inst and cast(dict, old).get("closing")) else None
                     release_reason = self.release_reason_raw or prev_reason or "已正常释放"
 
-        first_seen = old.get("first_seen", round(t, 3)) if same_inst else round(t, 3)
-        if same_inst and old.get("started_at") is not None:
-            eff_started_at = float(old["started_at"])
+        # same_inst 成立时，旧记录必定存在且实例编号一致。
+        first_seen = cast(dict, old).get("first_seen", round(t, 3)) if same_inst else round(t, 3)
+        if same_inst and cast(dict, old).get("started_at") is not None:
+            eff_started_at = float(cast(dict, old)["started_at"])
         elif self.raw_started_at is not None:
             eff_started_at = self.raw_started_at
         else:
             eff_started_at = float(first_seen)
-        eff_accel = self.raw_accel if self.raw_accel is not None else (old.get("accel") if same_inst else None)
-        eff_cu_rate = round(self.raw_cu_rate, 2) if self.raw_cu_rate is not None else (old.get("cu_rate") if same_inst else None)
+        eff_accel = self.raw_accel if self.raw_accel is not None else (cast(dict, old).get("accel") if same_inst else None)
+        eff_cu_rate = round(self.raw_cu_rate, 2) if self.raw_cu_rate is not None else (cast(dict, old).get("cu_rate") if same_inst else None)
         # 远程停止指令仅对同一在线 instance_id 生效；closing=True 或换新 instance_id 时自动清除
-        want_stop = bool(old.get("want_stop")) if (same_inst and not self.closing) else False
-        stop_by = old.get("stop_by") if want_stop else None
-        stop_at = old.get("stop_at") if want_stop else None
+        want_stop = bool(cast(dict, old).get("want_stop")) if (same_inst and not self.closing) else False
+        stop_by = cast(dict, old).get("stop_by") if want_stop else None
+        stop_at = cast(dict, old).get("stop_at") if want_stop else None
 
         rec = {
             "host_id": hid,
@@ -1932,7 +1975,8 @@ class _PushReport:
         return rec
 
 
-def _push_instance_unlocked(hid, pid, iid, who, who_role, t, closing):
+def _push_instance_unlocked(hid: str, pid: str, iid: str, who: str | None, who_role: str, t: float,
+                            closing: bool) -> tuple[list[dict], dict | None, dict | None, bool]:
     recs = _expire_unlocked(t)
     old = next((r for r in recs if r["host_id"].lower() == hid.lower()), None)
     # 按大小写不敏感语义检查标识冲突（兼容 macOS 大小写不敏感状态卷，防跨项目覆盖）
@@ -1966,7 +2010,7 @@ def _push_instance_unlocked(hid, pid, iid, who, who_role, t, closing):
     return recs, raw_old, old, same_inst
 
 
-def _retire_push_predecessor(hid, old, same_inst, raw_old, t):
+def _retire_push_predecessor(hid: str, old: dict | None, same_inst: bool, raw_old: dict | None, t: float) -> None:
     if old and not same_inst:
         old_running = [j for j in old.get("jobs") or [] if j.get("status") == "running"]
         if old_running:
@@ -1989,7 +2033,7 @@ def push(body: dict, *, who: str | None = None, who_role: str = "admin", t: floa
     with _locked():
         recs, raw_old, old, same_inst = _push_instance_unlocked(hid, pid, iid, who, who_role, t, closing)
         # 已优雅 closing=True 关闭的同一实例：忽略乱序迟到的非 closing 心跳，防止把已结束任务翻活
-        if same_inst and old.get("closing") and not closing:
+        if same_inst and cast(dict, old).get("closing") and not closing:
             return {
                 "ok": True,
                 "server_t": round(t, 3),
@@ -2119,8 +2163,8 @@ def _single_job_use(
     j: dict,
     *,
     gpus: list[dict],
-    cpu_used,
-    mem,
+    cpu_used: float | None,
+    mem: dict | None,
     t: float,
     shared_host: bool = False,
     shared_gpu: bool = False,
@@ -2215,7 +2259,8 @@ def _push_status(rec: dict, hid: str, pid: str, started_at: float | None, eff_ph
     return st
 
 
-def _append_agent_regs(out_regs, hid, pid, h_cfg, entry, raw_ag):
+def _append_agent_regs(out_regs: list[dict], hid: str, pid: str, h_cfg: Mapping[str, Any],
+                       entry: Mapping[str, Any], raw_ag: dict | None) -> None:
     q_rows: list[dict] = []
     st_cur = entry.get("status") or {}
     for q in st_cur.get("queues") or []:
@@ -2256,7 +2301,7 @@ def overview_hosts(
     colors: dict,
     t: float,
     *,
-    put_fn=None,
+    put_fn: Callable[[dict], dict] | None = None,
     out_regs: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """为 overview.collect 构造临时主机：返回 (在线实例的主机条目, 刚结束实例的记录)。
@@ -2518,7 +2563,7 @@ def _is_colab_rec(rec: Mapping[str, Any]) -> bool:
 DRIVE_KEYS = ("total_gb", "used_gb", "trash_gb", "free_gb")
 
 
-def _norm_drive_scan(raw, *, max_at: float | None = None) -> dict | None:
+def _norm_drive_scan(raw: object, *, max_at: float | None = None) -> dict | None:
     """校验脱敏后的 Google Drive 占用分布汇总（唯一实现，#712）：严格白名单，绝不接收非白名单目录或私有文件名。"""
     if raw is None:
         return None
@@ -2570,7 +2615,7 @@ def _norm_drive_scan(raw, *, max_at: float | None = None) -> dict | None:
     }
 
 
-def _norm_drive_history(raw) -> list[dict]:
+def _norm_drive_history(raw: object) -> list[dict]:
     """宽容校验落盘的 Drive 历史走势点列表（丢弃损坏项，按时刻升序，最多保留 DRIVE_HISTORY_MAX 项，#712）。"""
     if not isinstance(raw, list):
         return []
@@ -2628,7 +2673,7 @@ def _append_drive_history(prev_hist: list[dict], dr: dict, t: float) -> list[dic
     return hist[-DRIVE_HISTORY_MAX:]
 
 
-def _norm_drive(raw, *, at, prev: dict | None = None, keep_history: bool = False) -> dict | None:
+def _norm_drive(raw: object, *, at: float | None, prev: dict | None = None, keep_history: bool = False) -> dict | None:
     """个人 Drive 额度与脱敏占用分布（labmon colab sync 经本机 rclone 推来，#700、#712）：
     {remote, total_gb, used_gb, trash_gb, free_gb, at, scan?, history?}，GiB；null 清掉。
     prev：同远端旧记录，本次未带 scan 时沿用旧 scan；keep_history：读落盘文件时保留已存的 history。"""
@@ -2659,11 +2704,11 @@ def _norm_drive(raw, *, at, prev: dict | None = None, keep_history: bool = False
     return out
 
 
-def _fnum(v) -> float | None:
+def _fnum(v: object) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
 
 
-def _norm_ledger(raw) -> dict | None:
+def _norm_ledger(raw: object) -> dict | None:
     """落盘的 CU 批次账（_ledger_apply 写的）读回来时校验：{since, bal, at, lots: [{t, cu, pre}]}，坏了当没开始记账。"""
     if not isinstance(raw, dict) or _fnum(raw.get("since")) is None or _fnum(raw.get("bal")) is None or _fnum(raw.get("at")) is None:
         return None
@@ -2866,7 +2911,7 @@ def colab_lots(d: dict, t: float) -> list[dict]:
     return sorted(live, key=lambda x: (0, 0.0) if x["exp"] is None else (1, x["exp"]))
 
 
-def _norm_date_str(raw, field: str) -> str | None:
+def _norm_date_str(raw: object, field: str) -> str | None:
     """严格校验可选 YYYY-MM-DD 日期字符串（None 或空串返回 None）。"""
     if raw is None:
         return None
@@ -2884,7 +2929,7 @@ def _norm_date_str(raw, field: str) -> str | None:
     return s
 
 
-def _norm_subscription(raw) -> dict | None:
+def _norm_subscription(raw: object) -> dict | None:
     """校验个人 Colab 月度订阅配置（唯一实现，#742）：{grant_day: 1–31, monthly_cu: >0, start_date?: YYYY-MM-DD} 或 null。"""
     if raw is None:
         return None
@@ -2900,7 +2945,7 @@ def _norm_subscription(raw) -> dict | None:
     return {"grant_day": gd, "monthly_cu": round(mcu, 2), "start_date": sd}
 
 
-def _norm_expire_at(raw) -> str | None:
+def _norm_expire_at(raw: object) -> str | None:
     """规范化用户填写的到期日/刷新日：接受 None、空串、YYYY-MM-DD 或 Unix 时间戳，统一存为 YYYY-MM-DD。"""
     if raw is None:
         return None
@@ -3147,7 +3192,7 @@ def spec_cu_rates(t: float, days: int = SPEC_RATE_DAYS) -> dict[str, float]:
     return {sp: v[1] for sp, v in best.items()}
 
 
-def _day_end(date_s) -> float | None:
+def _day_end(date_s: str | None) -> float | None:
     """YYYY-MM-DD 当天本地 23:59:59 的时刻（到期日当天还能用，与页面 colabExpireInfo 同口径）。"""
     try:
         d = datetime.datetime.strptime(str(date_s), "%Y-%m-%d")
@@ -3203,7 +3248,7 @@ def colab_budget(pid: str, snap: dict, t: float, *, rates: bool = True) -> dict 
         h = hosts.get(hid)
         if h is None or not h.get("ok"):
             continue
-        ph = per_host.setdefault(hid, {"run": t, "end": None, "unk": []})
+        ph = per_host.setdefault(cast(str, hid), {"run": t, "end": None, "unk": []})
         if j.get("status") == "running":
             if j.get("eta_ts") is not None and j.get("eta_source") != "无估时":
                 run_end = max(run_end or 0.0, float(j["eta_ts"]))
@@ -3278,7 +3323,7 @@ def drive_text(dr: dict | None) -> str | None:
     return s
 
 
-def _user_online(acc: dict, recs) -> list[dict]:
+def _user_online(acc: dict, recs: Iterable[dict]) -> list[dict]:
     """当前账号在线的临时主机记录（唯一实现：save_colab 回的 online_count 与 ephemeral_unmonitored 告警共用，#676）。"""
     return [r for r in recs if r.get("state") == "online" and _belongs_to_user(r, acc)]
 
@@ -3296,7 +3341,7 @@ def _own_projects(acc: dict) -> list[str]:
     return sorted(p for p in PJ.project_ids() if U.owner_of(p) == acc["name"] or (U.owner_of(p) is None and acc.get("role") == "admin"))
 
 
-def _home_project(acc: dict, recs) -> str | None:
+def _home_project(acc: dict, recs: Iterable[dict]) -> str | None:
     """ephemeral_unmonitored 挂在这人的哪个项目（#676）：Colab 实例记录里最近活动的那个；没有记录时取名下项目 id 最小的（管理员含无主项目）。
     save_colab 在一段偏高开始时算一次存进 over_project，这段期间不随心跳换项目。"""
     own = _own_projects(acc)
@@ -3405,7 +3450,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
             dr = _norm_drive(body["drive"], at=t, prev=prev_dr)
             if dr is not None:
                 same_remote = isinstance(prev_dr, dict) and prev_dr.get("remote") == dr.get("remote")
-                prev_hist = _norm_drive_history(prev_dr.get("history")) if same_remote else []
+                prev_hist = _norm_drive_history(cast(dict, prev_dr).get("history")) if same_remote else []
                 dr["history"] = _append_drive_history(prev_hist, dr, t)
             cur["drive"] = dr
         if "updated" in body:
@@ -3429,7 +3474,8 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
             if acc is not None and cur["active"] is not None and cur["active"] > len(mine_online):
                 if cur.get("over_since") is None or prev_home not in _own_projects(acc):
                     cur["over_since"] = cur.get("over_since") or seen
-                    cur["over_project"] = _home_project(acc, recs)
+                    # 两处都以 acc 非空为前提，其间未重新赋值，recs 已在上面加载。
+                    cur["over_project"] = _home_project(acc, recs)  # pyright: ignore[reportPossiblyUnboundVariable, reportUnboundVariable]
             else:
                 cur["over_since"] = cur["over_project"] = None
             if wake is not None:
@@ -3441,7 +3487,7 @@ def save_colab(user: str, body: dict, *, t: float | None = None, wake: list[str]
         if acc is not None:
             if "active" in body and "rate" in body and cur["active"] == 1 and cur["rate"] is not None and cur["rate"] > 0:
                 if len(mine_online) == 1 and mine_online[0].get("cu_rate") is None:
-                    rec = dict(mine_online[0], cu_rate=cur["rate"])
+                    rec: dict[str, Any] = dict(mine_online[0], cu_rate=cur["rate"])
                     save_json(_file(rec["host_id"]), rec)
                     if wake is not None and rec.get("project"):
                         wake.append(rec["project"])
@@ -3771,7 +3817,7 @@ def _drive_remotes(exe: str, *, env: dict[str, str] | None = None) -> list[str]:
     return out
 
 
-def _nonneg_bytes(val) -> int | None:
+def _nonneg_bytes(val: object) -> int | None:
     """将 rclone 返回的非负字节数字段转为 int；非法、bool 或负数返回 None。"""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
@@ -4295,7 +4341,7 @@ class PeriodicSync:
     距上次满 COLAB_SYNC_EVERY_S 就跑一次 sync_colab_usage（不打 Drive 的提示），实例在烧 CU 时看板上的余额与速率不过时；失败只打提示。
     首次在启动后一个间隔（launch 上线时已同步过一次）。"""
 
-    def __init__(self, colab_bin: str | None, *, every: float = COLAB_SYNC_EVERY_S, clock=time.monotonic):
+    def __init__(self, colab_bin: str | None, *, every: float = COLAB_SYNC_EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
         self.colab_bin, self.every, self.clock = colab_bin, float(every), clock
         self.next = clock() + self.every
 
@@ -4335,7 +4381,7 @@ def cleanup_cli(*, host_id: str | None = None, project: str | None = None, all_e
 USAGE_DAYS_ALLOWED = frozenset({7, 30})
 
 
-def _valid_cu_rate(val) -> float | None:
+def _valid_cu_rate(val: object) -> float | None:
     if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     x = float(val)
@@ -4363,10 +4409,10 @@ def _merge_instance_cu_spans(spans: list[tuple[float, float, float | None]]) -> 
     return out
 
 
-def _usage_days(t: float, days: int):
+def _usage_days(t: float, days: int) -> tuple[_Buckets, list[dict]]:
     today = datetime.datetime.fromtimestamp(t).date()
     start_day = today - datetime.timedelta(days=days - 1)
-    buckets: list[tuple[float, float, str, str]] = []
+    buckets: _Buckets = []
     daily: list[dict] = []
     for i in range(days):
         d = start_day + datetime.timedelta(days=i)
@@ -4381,9 +4427,9 @@ def _usage_days(t: float, days: int):
     return buckets, daily
 
 
-def _usage_spans(allowed_projects, win_start, win_end):
+def _usage_spans(allowed_projects: set[str] | None, win_start: float, win_end: float) -> tuple[list[_Span], dict[str, tuple[int, str]]]:
     # 1) 收齐窗口内的任务区间：(s0, e1, 卡数, cu_rate, 状态, 实例名, accel, 内存上限, 项目)
-    spans: list[tuple[float, float, int, float | None, str, str, str, float | None, str]] = []
+    spans: list[_Span] = []
     for hid, r in DB.query_usage(ephemeral_only=True, ephemeral_queue=EPHEMERAL_QUEUE, projects=allowed_projects, since_t=win_start):
         pid = str(r.get("p") or "").strip()
         if not pid or (allowed_projects is not None and pid not in allowed_projects):
@@ -4430,7 +4476,8 @@ def _usage_project(item: dict, pid: str) -> dict:
     return pj
 
 
-def _usage_by_spec(spans, win_start, win_end, days, buckets, daily):
+def _usage_by_spec(spans: list[_Span], win_start: float, win_end: float, days: int, buckets: _Buckets,
+                   daily: list[dict]) -> tuple[dict[str, dict], _UnionSpans, float, int, int, int]:
     # 2) 缺内存的行归到哪组：同一 accel 报了内存的全是高内存才并入高内存
     tiers: dict[str, set[bool]] = {}
     for x in spans:
@@ -4445,7 +4492,7 @@ def _usage_by_spec(spans, win_start, win_end, days, buckets, daily):
     total_gpu_h = 0.0
     jobs_done = jobs_failed = jobs_running = 0
     by_spec: dict[str, dict] = {}
-    union_spans: dict[tuple[str, str, str], list[tuple[float, float, float | None]]] = {}
+    union_spans: _UnionSpans = {}
     st_key = {"done": "jobs_done", "failed": "jobs_failed", "running": "jobs_running"}
 
     for s0, e1, cards, cu_rate, st, hid, accel, mem_gb, pid in spans:
@@ -4489,7 +4536,7 @@ def _usage_by_spec(spans, win_start, win_end, days, buckets, daily):
     return by_spec, union_spans, total_gpu_h, jobs_done, jobs_failed, jobs_running
 
 
-def _usage_costs(by_spec, union_spans, buckets, daily):
+def _usage_costs(by_spec: dict[str, dict], union_spans: _UnionSpans, buckets: _Buckets, daily: list[dict]) -> tuple[float, float]:
     total_cu = 0.0
     unrated_h = 0.0
     # 3) 时长与 CU：同一实例同一项目的运行区间取并集（并发任务不重复计），再记到规格、项目与每日
@@ -4519,7 +4566,7 @@ def _usage_costs(by_spec, union_spans, buckets, daily):
     return total_cu, unrated_h
 
 
-def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
+def usage_summary(who: Actor, *, days: int = 7, now: float | None = None) -> dict:
     """聚合近 days（7 或 30）天临时实例用量（#395、#677）：合并 SQLite usage 表中 queue == EPHEMERAL_QUEUE 的历史行与在线实时任务，
     严格按登录用户有权查看的项目过滤。明细按规格（spec_of）分组，不按实例名：抢卡随机分配、关掉的开不回来，实例名没有回看价值；
     每个规格给出被哪些项目用了多久、花了多少。纯 CPU 任务卡时为 0、时长照计；时长与 CU 按同一实例同一项目的运行区间并集算，
@@ -4531,7 +4578,7 @@ def usage_summary(who, *, days: int = 7, now: float | None = None) -> dict:
         raise EphemeralError(400, "days 只接受 7 或 30")
     t = float(time.time() if now is None else now)
     is_admin = getattr(who, "role", None) == "admin"
-    allowed_projects = U.admin_projects(who) if is_admin else set(U.access(who).projects)
+    allowed_projects = U.admin_projects(cast(U.Ident, who)) if is_admin else set(U.access(cast(U.Ident, who)).projects)
 
     buckets, daily = _usage_days(t, days)
     win_start = buckets[0][0]

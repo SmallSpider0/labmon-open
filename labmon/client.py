@@ -33,11 +33,20 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, TypedDict, cast
 from urllib.parse import quote, urlsplit
 
 from . import config
 from . import dist
 from .state import write_atomic
+
+if TYPE_CHECKING:
+    from argparse import ArgumentParser
+    from email.message import Message
+
+    class _Server(TypedDict):
+        url: str
+        ctx: ssl.SSLContext | None
 
 PATIENCE = 15        # 一次性命令连不上最多再试这么久（秒），之后退出码 2
 BACKOFF_MAX = 15     # 退避最长一次
@@ -108,7 +117,7 @@ def login_hint(admin: bool = False) -> str:
 class Unreachable(Exception):
     """几个地址都连不上（或会改东西的请求回话断在半路：lost 为真，不知道做成没有）。"""
 
-    def __init__(self, msg: str, lost: bool = False):
+    def __init__(self, msg: str, lost: bool = False) -> None:
         super().__init__(msg)
         self.lost = lost
 
@@ -116,12 +125,12 @@ class Unreachable(Exception):
 class Failed(Exception):
     """看板回了错（4xx、别的 5xx）：code 是状态码，msg 是它说的原因，data 是回话的 JSON。"""
 
-    def __init__(self, code: int, msg: str, data: dict | None = None):
+    def __init__(self, code: int, msg: str, data: dict | None = None) -> None:
         super().__init__(msg)
         self.code, self.msg, self.data = code, msg, data or {}
 
 
-def ca_hint(reasons) -> str:
+def ca_hint(reasons: Iterable[object]) -> str:
     """连不上的原因里有证书校验没过（CERTIFICATE_VERIFY_FAILED）时接在后面的那句（#96）：向谁要哪张证书、写到哪。call、login、取更新包共用；别的原因回空串。"""
     if not any("CERTIFICATE_VERIFY_FAILED" in str(r) for r in reasons):
         return ""
@@ -188,7 +197,7 @@ def has_valid_admin_token(now: float | None = None) -> bool:
     return admin_expired_hint(now) is None
 
 
-def servers() -> list[dict]:
+def servers() -> list[_Server]:
     """要试的地址 [{url, ctx}]，按 client.toml 的顺序；没有 client.toml 时是本机的内网入口。写错抛 config.ConfigError。"""
     f = conf_file()
     if not f.is_file():
@@ -198,7 +207,7 @@ def servers() -> list[dict]:
         d = tomllib.loads(f.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as e:
         raise config.ConfigError(f"读不了 {f}：{e}") from e
-    out = []
+    out: list[_Server] = []
     for s in d.get("servers") or []:
         if not isinstance(s, dict) or not str(s.get("url") or "").startswith(("http://", "https://")):
             raise config.ConfigError(f"{f} 的 [[servers]] 每项要有 url（http:// 或 https:// 开头），写的是 {s!r}")
@@ -227,14 +236,15 @@ def token(admin: bool = False) -> str | None:
     return None
 
 
-def opener(ctx: ssl.SSLContext | None = None, *handlers) -> urllib.request.OpenerDirector:
+def opener(ctx: ssl.SSLContext | None = None, *handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
     """连看板服务的 opener（命令行、tools/deploy.py、冷备 backup pull 共用，#195）：一律直连，不走环境变量（HTTPS_PROXY、HTTP_PROXY、ALL_PROXY）
     与 macOS 系统设置里的代理。看板的地址是内网入口或 TX 上的公网入口，都不该经本机的代理（Claude 应用里 HTTPS_PROXY 指向 Clash、NO_PROXY 没有
     10.x 时，连内网入口握手被代理断掉）。ctx：HTTPS 用的证书上下文（None 按系统的 CA）；handlers 另加的（登录时的 Cookie）。"""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), *([urllib.request.HTTPSHandler(context=ctx)] if ctx else []), *handlers)
 
 
-def _once(srv: dict, method: str, path: str, body, headers: dict, timeout: float, op=None):
+def _once(srv: _Server, method: str, path: str, body: dict[str, Any] | None, headers: dict[str, str], timeout: float,
+          op: urllib.request.OpenerDirector | None = None) -> tuple[int, dict[str, Any] | None, Message | dict[str, str]]:
     """发一次：返回 (状态码, JSON 或 None, 响应头)；请求没送到抛 _Down(sent=False)，发出去之后回话断了、超时了抛 _Down(sent=True)。"""
     hd = {"Accept": "application/json", HEADER: dist.version(), **headers}
     data = None
@@ -263,7 +273,7 @@ def _once(srv: dict, method: str, path: str, body, headers: dict, timeout: float
 
 
 @contextlib.contextmanager
-def suppress_stale_hint():
+def suppress_stale_hint() -> Iterator[None]:
     """在已显式处理更新提示的入口（wait / check / update）内抑制 call() 的自动 stderr 提示，避免重复打印两遍（#432）。"""
     global _SUPPRESS_STALE
     _SUPPRESS_STALE += 1
@@ -273,7 +283,7 @@ def suppress_stale_hint():
         _SUPPRESS_STALE -= 1
 
 
-def _maybe_stale_hint(headers) -> None:
+def _maybe_stale_hint(headers: Message | Mapping[str, str]) -> None:
     """从服务端统一响应头检测版本与 skill 落后，复用 stale_hint() 仅在 stderr 打印一次（绝不污染 stdout）。"""
     global _STALE_HINTED
     if _STALE_HINTED or _SUPPRESS_STALE > 0 or not headers:
@@ -288,12 +298,12 @@ def _maybe_stale_hint(headers) -> None:
 
 
 class _Down(Exception):
-    def __init__(self, sent: bool, why: str):
+    def __init__(self, sent: bool, why: str) -> None:
         super().__init__(why)
         self.sent, self.why = sent, why
 
 
-def call(method: str, path: str, body=None, *, admin: bool = False, timeout: float = 60, patience: float = PATIENCE, idem: bool | None = None,
+def call(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bool = False, timeout: float = 60, patience: float = PATIENCE, idem: bool | None = None,
          headers: dict | None = None, token_path: Path | None = None, only: str | None = None, auth_token: str | None = None) -> dict:
     """发到看板接口，回 JSON。几个地址依次试；连不上按模块说明退避重试到 patience 秒（0 是各试一遍就算）。
     idem：做两遍也没事（缺省 GET 是）；4xx 与别的 5xx 抛 Failed，都不通抛 Unreachable。
@@ -345,7 +355,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
                 _LAST_SERVER = s["url"]
                 _maybe_stale_hint(rh)
                 return js if isinstance(js, dict) else {}
-            msg = js.get("error") if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
+            msg = cast(str, js.get("error")) if isinstance(js, dict) and js.get("error") else f"HTTP {code}"
             if code == 401 and token_path is None and auth_token is None:
                 msg += "；" + login_hint(admin)
             raise Failed(code, msg, js if isinstance(js, dict) else None)
@@ -357,7 +367,7 @@ def call(method: str, path: str, body=None, *, admin: bool = False, timeout: flo
         wait = min(wait * 2, BACKOFF_MAX)
 
 
-def run(method: str, path: str, body=None, *, admin: bool = False, ap=None, timeout: float = 600, as_json: bool = False,
+def run(method: str, path: str, body: dict[str, Any] | None = None, *, admin: bool = False, ap: ArgumentParser | None = None, timeout: float = 600, as_json: bool = False,
         token_path: Path | None = None) -> int:
     """命令行一条命令走接口：回话 {rc, out, err} 原样打出、按 rc 退出；usage 是参数错（ap.error，退出码 2）。
     as_json：标准输出改打回话的 data（只读命令的 --json，#52），err 照打。看板回了错打它的原因、退出 3（要管理员的命令未指定 token_path 且 403 时加一句该怎么办）；连不上退出 2。"""
@@ -426,9 +436,10 @@ def login(name: str | None = None, admin: bool = False) -> int:
                 print(f"[labmon] 建令牌没成：{(js or {}).get('error') or f'HTTP {code}'}", file=sys.stderr)
                 return 3
             f = token_file(admin)
-            write_atomic(f, js["token"] + "\n", mode=0o600)
+            # 成功回执由 /api/tokens/add 提供，_once 本身也能返回空响应。
+            write_atomic(f, cast(dict, js)["token"] + "\n", mode=0o600)
             if admin:
-                _save_admin_meta(f, js.get("until"))
+                _save_admin_meta(f, cast(dict, js).get("until"))
         except _Down as d:
             print(f"[labmon] 建令牌时连接断了（{d.why}）：再跑一次 labmon login", file=sys.stderr)
             return 2
@@ -436,9 +447,9 @@ def login(name: str | None = None, admin: bool = False) -> int:
             _once(s, "POST", "/api/logout", {}, {}, 5, op)
         except _Down:
             pass
-        until = f"，{config.fmt_time(js['until'])} 过期" if js.get("until") else ""
-        print(f"[labmon] 已在 {s['url']} 登录 {name}，建了令牌「{js['name']}」（{'、'.join(js['scopes'])}{until}），原文写在 {f}（权限 600）；在看板「我的账号」里能吊销")
-        hint = stale_hint(js.get("commit"))
+        until = f"，{config.fmt_time(cast(dict, js)['until'])} 过期" if cast(dict, js).get("until") else ""
+        print(f"[labmon] 已在 {s['url']} 登录 {name}，建了令牌「{cast(dict, js)['name']}」（{'、'.join(cast(dict, js)['scopes'])}{until}），原文写在 {f}（权限 600）；在看板「我的账号」里能吊销")
+        hint = stale_hint(cast(dict, js).get("commit"))
         if hint:
             print(f"[labmon] {hint}")
         return 0
@@ -470,7 +481,7 @@ def stale_hint(server_commit: str | None, skill_changes: list[str] | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: object, code: int, msg: str, headers: Message, newurl: str) -> None:
         return None
 
 
@@ -694,7 +705,7 @@ def sync_public_server_from_board(*, timeout: float = 3, path: Path | None = Non
     return sync_public_server(me.get("board_urls") if isinstance(me, dict) else None, path=f)
 
 
-def urls(pid: str | None = None, *, srvs: list[dict] | None = None) -> list[str]:
+def urls(pid: str | None = None, *, srvs: list[_Server] | None = None) -> list[str]:
     """看板入口链接的唯一生成实现（每个入口一个，按 client.toml 顺序）：传入 pid 返回项目页链接，省略则返回看板根地址。"""
     items = servers() if srvs is None else srvs
     return [f"{s['url']}/p/{pid}/" for s in items] if pid else [f"{s['url']}/" for s in items]

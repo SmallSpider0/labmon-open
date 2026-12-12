@@ -9,6 +9,7 @@ import re
 import threading
 import time
 import uuid
+from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
 
 from . import agent as AG
 from . import caps as CP
@@ -28,6 +29,11 @@ from .worker import ops as WOPS
 from .worker import pure as WP
 from .worker import queue as WQ
 
+if TYPE_CHECKING:
+    class _Worker(Protocol):
+        def __call__(self, sub: str, hid: str, rest: list[str], /, *, project: str, stop: str | None,
+                     own: bool, who: U.Ident | None) -> dict: ...
+
 QUEUE_MAX_BYTES = 256 * 1024   # POST /api/queue/{add,rm,move,par,new,kill,retry} 请求体上限（256 KiB）
 MAX_BATCH_LINES = 500          # 单次批量追加/移除/挪行上限
 MAX_NAME_LEN = 128             # 单个任务名长度上限
@@ -37,7 +43,7 @@ _QUEUE_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 class QueueError(Exception):
     """队列受控操作拒绝或失败：code 为 HTTP 状态码（400/403/404/409/502），msg 为中文说明。"""
 
-    def __init__(self, code: int, msg: str, *, maybe: bool = False):
+    def __init__(self, code: int, msg: str, *, maybe: bool = False) -> None:
         super().__init__(msg)
         self.code = code
         self.msg = msg
@@ -114,7 +120,7 @@ def raise_add_conflict(out: str) -> None:
         raise QueueError(409, msg)
 
 
-def pool_for_target(hid: str, *, who=None) -> dict | None:
+def pool_for_target(hid: str, *, who: U.Ident | None = None) -> dict | None:
     """返回主机或池入口所属的共有池配置 dict；不属于共有池返回 None。"""
     if not hid:
         return None
@@ -299,7 +305,7 @@ def validate_line(line: str, *, is_pool: bool = False) -> dict:
     return {"name": name, "cmd": cmd, "line": clean, "job": job}
 
 
-def validate_par(par) -> int:
+def validate_par(par: str | float) -> int:
     """校验清单并行数 par：必须为 1..worker.common.PAR_MAX 的正整数。"""
     if isinstance(par, bool):
         raise QueueError(400, f"并行数 par 必须是 1..{WC.PAR_MAX} 的正整数")
@@ -813,7 +819,8 @@ def _entry_target(who: U.Ident | None, project: str, hid: str, *, new: bool = Fa
     return pt["pcfg"], None
 
 
-def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None, dom_home: str | None = None, reg_home: str | None = None) -> bool:
+def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
+                  dom_home: str | None = None, reg_home: str | None = None) -> bool:
     if reg_host == WP.DOMAIN or want_host == WP.DOMAIN:   # 域每个 worker_home 一份，一个项目只在一块盘上（_entry_target 定的 dom_home）：只认那块盘上的
         return reg_host == want_host and bool(dom_home) and str(reg_home or "").rstrip("/") == str(dom_home).rstrip("/")
     if reg_host == want_host:
@@ -828,6 +835,18 @@ def _host_matches(reg_host: str, reg_q: dict, want_host: str, pcfg: dict | None,
         if pid and (reg_host == WP.pool_host_id(pid) or (pid == WP.POOL and reg_host == WP.POOL)):
             return True
     return False
+
+
+if TYPE_CHECKING:
+    @overload
+    def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
+                     root: str | None = None, snap: dict | None = None,
+                     allow_missing: Literal[False] = False, allow_orphan: bool = False) -> dict: ...
+
+    @overload
+    def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
+                     root: str | None = None, snap: dict | None = None,
+                     allow_missing: bool, allow_orphan: bool = False) -> dict | None: ...
 
 
 def _resolve_reg(who: U.Ident | None, project: str, hid: str, jobs: str, *,
@@ -994,7 +1013,7 @@ def _peer_queues(src: dict, snap: dict | None) -> list[list[str]]:
     """收集与 src 处于同一文件系统域的其他已登记清单列表，供远端抽取或重排扫描同域磁盘依赖状态。"""
     src_host = str(src.get("host") or "")
     src_sa = bool(src.get("standalone"))
-    src_home = src.get("home").rstrip("/") if isinstance(src.get("home"), str) and src.get("home") else None
+    src_home = cast(str, src.get("home")).rstrip("/") if isinstance(src.get("home"), str) and src.get("home") else None
     src_r, src_j = WP.norm_path(str(src["root"])), WP.norm_path(str(src["jobs"]))
 
     peer_queues: list[list[str]] = []
@@ -1068,7 +1087,7 @@ def _dep_status_context(
     }
 
 
-def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn=None, who=None) -> dict:
+def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn: CF.SshRunner | None = None, who: U.Ident | None = None) -> dict:
     """经统一传输适配层 link_for(cand).op(...) 执行远端受控队列原子操作（唯一实现 worker/ops.py，#690 U6 / #725）。"""
     try:
         cands = W.via_candidates(hid, home, fallback_peers=True, who=who)
@@ -1094,7 +1113,7 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn=None,
 
 
 # ---------- 四个受控队列操作 ----------
-def _read_queue_groups(who, project, found, snap, ssh_fn) -> list[dict]:
+def _read_queue_groups(who: U.Ident | None, project: str, found: list[dict], snap: dict | None, ssh_fn: CF.SshRunner | None) -> list[dict]:
     # 按共享域/主机分组批量读，减少 SSH 次数
     groups: dict[tuple[str, str], list[dict]] = {}
     for it in found:
@@ -1131,7 +1150,7 @@ def _read_queue_groups(who, project, found, snap, ssh_fn) -> list[dict]:
 
 
 def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, jobs: str | None = None,
-              root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+              root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """列出项目已登记队列及任务行状态（按共享域合并单条 SSH 读取）。"""
     if not project or not PJ.ID_RE.fullmatch(project):
         raise QueueError(400, "缺少或非法的项目 id")
@@ -1225,7 +1244,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
 
 
 def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: list[str], *,
-             root: str | None = None, before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+             root: str | None = None, before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """向已登记队列原子追加（或 --before 插前）任务行：语法/重名/成环全校验 + flock 原子替换 + 审计日志。"""
     try:
         LS.need("修改队列清单")
@@ -1278,7 +1297,7 @@ def add_jobs(who: U.Ident | None, project: str, host: str, jobs: str, lines: lis
 
 def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: list[str], *,
             cascade_after: bool = False, dry_run: bool = False,
-            root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+            root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """从已登记队列原子移除尚未运行的任务行（运行中硬拒 409），可选 --cascade-after 级联移除 after= 下游、--dry-run 预览并同步清理 .failed/.verify/.rc + 审计日志（#871）。"""
     if not dry_run:
         try:
@@ -1346,7 +1365,7 @@ def rm_jobs(who: U.Ident | None, project: str, host: str, jobs: str, job_names: 
 
 def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
                job_names: list[str] | None = None, *, all_failed: bool = False, force: bool = False,
-               root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+               root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """受控重跑已登记队列中的失败任务（#409）：
     - 在远端清单 flock 内校验任务在清单中、未运行、未 .done 且存在 .failed 或待核验 .verify（all_failed=True 时只扫全表 .failed）；
     - force=True（只配具体任务名，#581）：算力池共享清单里所在主机失联满 POOL_DOWN_S 或已归还（不在 pool.live_hosts）的认领行，
@@ -1420,7 +1439,8 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
     }
 
 
-def _reorder_jobs(who, project, src, dst, clean_names, before_name, snap, ssh_fn) -> dict:
+def _reorder_jobs(who: U.Ident | None, project: str, src: dict, dst: dict, clean_names: list[str],
+                  before_name: str | None, snap: dict | None, ssh_fn: CF.SshRunner | None) -> dict:
     if before_name and before_name in clean_names:
         raise QueueError(400, f"插前目标 {before_name} 不能与被重排任务同名")
     snap_run = _snap_running_names(
@@ -1466,7 +1486,8 @@ def _reorder_jobs(who, project, src, dst, clean_names, before_name, snap, ssh_fn
 class _QueueMove:
     """一次跨清单挪行。预检、幂等核对和回滚都使用同一批源清单原行。"""
 
-    def __init__(self, who, project, src, dst, clean_names, before_name, ssh_fn):
+    def __init__(self, who: U.Ident | None, project: str, src: dict, dst: dict, clean_names: list[str],
+                 before_name: str | None, ssh_fn: CF.SshRunner | None) -> None:
         self.who = who
         self.project = project
         self.src = src
@@ -1475,7 +1496,7 @@ class _QueueMove:
         self.before_name = before_name
         self.ssh_fn = ssh_fn
 
-    def _preflight(self, snap):
+    def _preflight(self, snap: dict | None) -> list[dict]:
         snap_run = _snap_running_names(
             snap, self.src["root"], self.src["jobs"],
             host=self.src["host"], home=self.src["home"], standalone=self.src.get("standalone", False),
@@ -1535,7 +1556,7 @@ class _QueueMove:
         self._check_destination()
         return parsed_items
 
-    def _check_destination(self):
+    def _check_destination(self) -> None:
         # 步骤 1a：只读预检目标清单，动源之前把目标会拒的先拒掉：清单在不在、同名行（整行一字不差且还没跑的算上次已挪过，
         # 写入时不重写；内容不同、在跑、已结束的拒绝）、插前锚点。成环等只有写入时才知道的，写入拒了共享清单源照样写回
         rows = self._rows(self.dst)
@@ -1619,17 +1640,18 @@ class _QueueMove:
         return self._unresolved(f"{why}；剪下的行写回源清单 {self.where_src} 时也出错（{e.msg if e else '结果确定不了'}）：请核对源清单，"
                                 "没有这几行就按原位置补回：" + " | ".join(self.raw_lines))
 
-    def _transfer(self, parsed_items):
+    def _transfer(self, parsed_items: list[dict]) -> None:
+        # _apply 仅在成功时可能没有异常，解包后需在失败分支显式收窄 e。
         # 步骤 1b：共享清单的源在清单锁内再核一遍（没被认领、没标完、没待核验，行文本还是预读的原样）后剪掉。
         # 远端明确拒了的没剪；回包丢了先原样再发、按内容核，还确定不了就按预读的原行写回（整行原样已在的不重写）
         if self.cut:
             st, e, _ = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
-            if st == "refused" and e.code == 502:
-                raise QueueError(502, f"从源清单剪下这几行时出错（{e.msg}）；按整行核对过，源清单没动，没有挪") from e
+            if st == "refused" and cast(QueueError, e).code == 502:
+                raise QueueError(502, f"从源清单剪下这几行时出错（{cast(QueueError, e).msg}）；按整行核对过，源清单没动，没有挪") from e
             if st == "refused":
-                raise e
+                raise cast(QueueError, e)
             if st == "unknown":
-                raise self._restore(f"从源清单剪下这几行时出错（{e.msg}）", maybe=True) from e
+                raise self._restore(f"从源清单剪下这几行时出错（{cast(QueueError, e).msg}）", maybe=True) from e
 
         # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
         # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
@@ -1640,10 +1662,10 @@ class _QueueMove:
         }, "add")
         if st == "refused":
             if self.cut:
-                raise self._restore(f"写入目标清单 {self.where_dst} 失败（{e.msg}）") from e
-            raise e
+                raise self._restore(f"写入目标清单 {self.where_dst} 失败（{cast(QueueError, e).msg}）") from e
+            raise cast(QueueError, e)
         if st == "unknown":
-            raise self._unresolved(f"写入目标清单 {self.where_dst} 时回包丢了（{e.msg}），再发一次、按整行核对也确定不了写进去没有：" + (
+            raise self._unresolved(f"写入目标清单 {self.where_dst} 时回包丢了（{cast(QueueError, e).msg}），再发一次、按整行核对也确定不了写进去没有：" + (
                 f"源清单 {self.where_src} 里这几行已剪下。请先核对目标清单：有这几行就不用管；没有就把它们补回源清单：" + " | ".join(self.raw_lines)
                 if self.cut else "源清单没动。请先核对目标清单：有这几行就从源清单删掉它们（labmon queue rm），免得两边都跑；没有就重试")) from e
 
@@ -1655,11 +1677,11 @@ class _QueueMove:
             }, "rm")
             if st != "done":
                 raise self._unresolved(
-                    f"任务已写入目标清单 {self.where_dst}，但从源清单 {self.where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{e.msg}）；"
+                    f"任务已写入目标清单 {self.where_dst}，但从源清单 {self.where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{cast(QueueError, e).msg}）；"
                     f"请检查两份清单并清理重复行（任务：{'、'.join(self.clean_names)}）",
-                    e.code if st == "refused" and e.code < 500 else 502) from e
+                    cast(QueueError, e).code if st == "refused" and cast(QueueError, e).code < 500 else 502) from e
 
-    def _run(self, snap):
+    def _run(self, snap: dict | None) -> dict:
         parsed_items = self._preflight(snap)
         self._transfer(parsed_items)
         # 步骤 4：审计日志
@@ -1683,7 +1705,7 @@ class _QueueMove:
 
 def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str, to_host: str, to_jobs: str,
               job_names: list[str], *, from_root: str | None = None, to_root: str | None = None,
-              before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+              before: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """同项目跨清单安全挪行（如把被挡住的行挪进共享清单）与同清单内原子重排（#400）：
     - 当源/目标指向同一清单（或同共享盘文件）时，走单次远端 flock 原子重排（worker.ops queue_reorder）：
       核对未运行/未结束、--before 锚点与未完成依赖护栏、过 _check_cycle（含 par_window_blocks）后原子落盘并记审计；
@@ -1746,8 +1768,8 @@ def parse_queue_target(spec: str) -> tuple[str, str]:
     return host.strip(), jobs.strip()
 
 
-def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par, *,
-            root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
+def set_par(who: U.Ident | None, project: str, host: str, jobs: str, par: str | float, *,
+            root: str | None = None, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """原子更新已登记清单头部 `# labmon: par=N`（走同一套死锁/并行窗口校验 + flock 原子替换 + 审计）。"""
     try:
         LS.need("修改队列清单")
@@ -1810,7 +1832,7 @@ def _resolve_queue_target(
         if who is not None and who.role != "admin" and not PO.member(who, pcfg["id"]):
             raise QueueError(403, f"你没有使用算力池 {hid} 的权限")
         if not pcfg.get("active_hosts"):
-            raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+            raise QueueError(409, f"算力池「{cast(dict, pcfg)['label']}」（{cast(dict, pcfg)['host_id']}）目前没有在用主机")
         target_hid = pcfg["host_id"]
         target_home = pcfg.get("worker_home")
         standalone = False
@@ -2145,7 +2167,7 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
 class _NewQueueTarget:
     """保留目标解析时的主机、共享盘和围栏信息，供新建、登记和回滚共用。"""
 
-    def __init__(self, tctx: dict):
+    def __init__(self, tctx: dict) -> None:
         self.hid = tctx["target_hid"]
         self.home = tctx["target_home"]
         self.standalone = tctx["standalone"]
@@ -2159,7 +2181,8 @@ class _NewQueueTarget:
         self.host_urp = tctx["host_urp"]
 
 
-def _new_queue_root(who, project, root, src_reg, snap, target: _NewQueueTarget):
+def _new_queue_root(who: U.Ident | None, project: str, root: str | None, src_reg: dict | None,
+                    snap: dict | None, target: _NewQueueTarget) -> tuple[str, bool, str | None]:
     eff_root = root.strip() if isinstance(root, str) and root.strip() else None
     auto_inferred = False
     inferred_root: str | None = None
@@ -2189,7 +2212,7 @@ def _new_queue_root(who, project, root, src_reg, snap, target: _NewQueueTarget):
     return eff_root, auto_inferred, inferred_root
 
 
-def _read_new_queue_env(who, src_reg, ssh_fn) -> str | None:
+def _read_new_queue_env(who: U.Ident | None, src_reg: dict | None, ssh_fn: CF.SshRunner | None) -> str | None:
     base_env: str | None = None
     if src_reg:
         env_spec: dict = {"root": src_reg["root"], "jobs": src_reg["jobs"]}
@@ -2219,7 +2242,7 @@ def _read_new_queue_env(who, src_reg, ssh_fn) -> str | None:
     return base_env
 
 
-def _build_new_queue_env(project, nr, nj, base_env, target: _NewQueueTarget):
+def _build_new_queue_env(project: str, nr: str, nj: str, base_env: str | None, target: _NewQueueTarget) -> tuple[str, str, str, dict | None]:
     external_runs: dict | None = None
     if target.standalone and target.allow_outside and target.host_data_root:
         fb_env, fb_st, fb_lg = build_env_text(nj, base_env)
@@ -2239,8 +2262,9 @@ def _build_new_queue_env(project, nr, nj, base_env, target: _NewQueueTarget):
     return env_text, state_rel, logs_rel, external_runs
 
 
-def _register_new_queue(who, project, hid, nr, nj, stop, target: _NewQueueTarget, ssh_fn, wfn):
-    def _rollback():
+def _register_new_queue(who: U.Ident | None, project: str, hid: str, nr: str, nj: str, stop: str | None,
+                        target: _NewQueueTarget, ssh_fn: CF.SshRunner | None, wfn: _Worker) -> None:
+    def _rollback() -> None:
         try:
             _run_remote(target.hid, target.home, "queue_rollback_new", {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, who=who)
         except Exception:
@@ -2263,7 +2287,7 @@ def _register_new_queue(who, project, hid, nr, nj, stop, target: _NewQueueTarget
 def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
               root: str | None = None, par: int = 1, env_from: str | None = None,
               stop: str | None = None, snap: dict | None = None,
-              ssh_fn=None, worker_fn=None) -> dict:
+              ssh_fn: CF.SshRunner | None = None, worker_fn: _Worker | None = None) -> dict:
     """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
     from . import api as API
     try:
@@ -2365,7 +2389,8 @@ def _kill_down(hid: str, e: dict) -> str:
     return f"主机 {hid} 当前离线或 worker 未运行"
 
 
-def _kill_targets(who, project, hid, snap, want_pool):
+def _kill_targets(who: U.Ident | None, project: str, hid: str, snap: dict | None,
+                  want_pool: bool) -> tuple[dict | None, str | None, str | None, set[str], list[str], str]:
     pcfg: dict | None = None
     pool_id: str | None = None
     pool_host: str | None = None
@@ -2390,7 +2415,7 @@ def _kill_targets(who, project, hid, snap, want_pool):
         active_set = set(pt["active_hosts"])
         target_hosts = pt["target_hosts"]
         if not target_hosts:
-            raise QueueError(409, f"算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机")
+            raise QueueError(409, f"算力池「{cast(dict, pcfg)['label']}」（{cast(dict, pcfg)['host_id']}）目前没有在用主机")
         target_label = f"算力池「{pcfg['label']}」（{pcfg['host_id']}）" if pcfg else f"算力池 {pool_host}"
     else:
         target_hosts = [hid]
@@ -2409,7 +2434,8 @@ def _kill_targets(who, project, hid, snap, want_pool):
     return pcfg, pool_id, pool_host, active_set, target_hosts, target_label
 
 
-def _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r):
+def _locate_kill_job(who: U.Ident | None, project: str, hid: str, snap: dict | None, want_pool: bool,
+                     job_name: str, norm_r: str | None) -> tuple[dict, int, str, dict | None, str | None]:
     pcfg, pool_id, pool_host, active_set, target_hosts, target_label = _kill_targets(who, project, hid, snap, want_pool)
     snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
     matches: list[dict] = []
@@ -2479,7 +2505,7 @@ def _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r):
 
 def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
              requeue: bool = False, root: str | None = None,
-             snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
+             snap: dict | None = None, ssh_fn: CF.SshRunner | None = None, actor_override: str | None = None) -> dict:
     """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
     向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
     try:
@@ -2557,7 +2583,7 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
 
 
 def graceful_stop_job(hid: str, job: dict, *, actor: str = "auto_renew", home: str | None = None,
-                      caps: list[str] | tuple[str, ...] | set[str] | None = None, ssh_fn=None) -> dict:
+                      caps: list[str] | tuple[str, ...] | set[str] | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """续租前受控优雅停单个在跑任务（#908，复用 kills.json 通道与 worker 既有 stop_job）：
     - 强制过主租约 LS.need()；
     - 严格仅允许显式声明 --stop term 或 --stop file:<path> 的任务，boundary 一律拒绝；
@@ -2610,7 +2636,7 @@ JOB_LOG_MAX_BYTES = WOPS.JOB_LOG_MAX_BYTES  # 读取受限任务日志单次字�
 
 
 def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: str, *,
-                 root: str | None = None, lines: int = 200, snap: dict | None = None, ssh_fn=None) -> dict:
+                 root: str | None = None, lines: int = 200, snap: dict | None = None, ssh_fn: CF.SshRunner | None = None) -> dict:
     """读取已登记队列下指定任务的受限日志尾部（经 link.py 与 worker/ops.py 唯一实现，严守队列归属与日志目录围栏，#402/#725）。"""
     job_name = validate_job_name(job)
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 1 or lines > 1000:
@@ -2628,7 +2654,7 @@ def read_job_log(who: U.Ident | None, project: str, host: str, jobs: str, job: s
         log_spec["data_root"] = str(hc["data_root"])
         log_spec["ext_run_rel"] = f"runs/{project}/{slug}"
     res = _run_remote(target["host"], target["home"], "job_log", log_spec, ssh_fn=ssh_fn, who=who)
-    out_lines = res.get("lines") if isinstance(res.get("lines"), list) else []
+    out_lines = cast(list[str], res.get("lines")) if isinstance(res.get("lines"), list) else []
     return {
         "ok": True,
         "project": project,

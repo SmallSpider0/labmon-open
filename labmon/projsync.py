@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 from urllib.parse import quote
 
 from . import client
@@ -22,27 +22,41 @@ from . import projects as PJ
 from .config import ConfigError, brief, done_key
 from .state import load_json, save_json, write_atomic
 
+if TYPE_CHECKING:
+    from .config import ProjectBrief
+
+    class _Status(TypedDict):
+        state: Literal["same", "files", "push", "pull", "conflict", "unregistered", "archived"]
+        id: str
+        local: str
+        server: str | None
+        base: str | None
+        cfg: ProjectBrief
+        text: str
+        srv: PJ.RemoteConfig | None
+
 
 def _refused(e: client.Failed) -> PJ.Refused:
     return PJ.Refused(e.code, e.msg, e.data.get("ver"))
 
 
-def _get(pid: str, patience: float = client.PATIENCE) -> dict | None:
+def _get(pid: str, patience: float = client.PATIENCE) -> PJ.RemoteConfig | None:
     """看板上的配置（projects.get_config 的样子）；没登记返回 None。看板回了别的错抛 projects.Refused，连不上抛 client.Unreachable。"""
     try:
-        return client.call("GET", f"/api/project/{quote(pid, safe='')}/config", patience=patience)
+        return cast("PJ.RemoteConfig", client.call("GET", f"/api/project/{quote(pid, safe='')}/config", patience=patience))
     except client.Failed as e:
         if e.code == 404:
             return None
         raise _refused(e) from e
 
 
-def _put(pid: str, text: str, files: dict, base: str | None, patience: float = client.PATIENCE, admin: bool = False) -> dict:
+def _put(pid: str, text: str, files: PJ.ProjectFiles, base: str | None,
+         patience: float = client.PATIENCE, admin: bool = False) -> PJ.PushResult:
     """推上去（PUT，If-Match 带上次同步的版本）：看板回了错抛 projects.Refused（400 配置不对、412 看板上改过……）。
     admin：用管理员令牌（client.token(admin=True)：admin.token 优先；labmon project push --admin，改 [[hosts]]、[[queues]] 要）。"""
     try:
-        return client.call("PUT", f"/api/project/{quote(pid, safe='')}/config", {"text": text, "files": files},
-                           headers={"If-Match": f'"{base}"'} if base else None, patience=patience, admin=admin)
+        return cast("PJ.PushResult", client.call("PUT", f"/api/project/{quote(pid, safe='')}/config", {"text": text, "files": files},
+                           headers={"If-Match": f'"{base}"'} if base else None, patience=patience, admin=admin))
     except client.Failed as e:
         raise _refused(e) from e
 
@@ -53,7 +67,7 @@ def _sf(cfg_path: str | Path) -> Path:
     return p.parent / ".labmon" / f"{p.name}.sync.json"
 
 
-def _rec(cfg_path: str | Path) -> dict:
+def _rec(cfg_path: str | Path) -> dict[str, Any]:
     """这个配置文件的同步记录 {id, ver, t}（没有是空的）。"""
     r = load_json(_sf(cfg_path), {})
     return r if isinstance(r, dict) else {}
@@ -80,21 +94,21 @@ def base_of(cfg_path: str | Path, pid: str) -> str | None:
     return r.get("ver") if r.get("id") == pid else None
 
 
-def _local(cfg: dict) -> dict:
+def _local(cfg: ProjectBrief) -> PJ.ProjectFiles:
     """本地 done_when 用到的文件 {monitor.toml 里写的路径: 内容（没有为 None）}。cfg 是 config.brief 读的（done 是 {写的路径: 本地路径}）。"""
     return {src: (Path(f).read_text(encoding="utf-8") if Path(f).is_file() else None) for src, f in cfg["done"].items()}
 
 
-def _load(p: Path, text: str) -> dict:
+def _load(p: Path, text: str) -> ProjectBrief:
     """读本地这份（status、push、pull 共用）：只做 TOML 解析（config.brief），语法不对抛 ConfigError（wait 第一轮、命令行退出 3）。"""
     return brief(p, text)
 
 
-def _files_differ(local: dict, server: dict) -> bool:
+def _files_differ(local: PJ.ProjectFiles, server: dict[str, str]) -> bool:
     return {done_key(s): PJ.ver_of(t) for s, t in local.items() if t is not None} != server
 
 
-def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
+def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> _Status:
     """{state, id, local, server, base}。state：same 一样、files 只有 done_when 的文件要推、push 只本地改了、pull 只看板上改了、
     conflict 两边都改了（或项目目录里没有同步记录、两边又不一样）、unregistered 看板上没登记、archived 已归档。读不了本地配置抛 ConfigError。"""
     p = Path(cfg_path).expanduser().resolve()
@@ -106,9 +120,9 @@ def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
     srv, base = _get(pid, patience), base_of(p, pid)
     r = {"id": pid, "local": lv, "server": srv and srv["ver"], "base": base, "cfg": cfg, "text": text, "srv": srv}
     if srv is None:
-        return dict(r, state="unregistered")
+        return cast("_Status", dict(r, state="unregistered"))
     if srv["archived"]:
-        return dict(r, state="archived")
+        return cast("_Status", dict(r, state="archived"))
     sv = srv["ver"]
     if lv == sv:
         st = "files" if _files_differ(_local(cfg), srv["files"]) else "same"
@@ -118,7 +132,7 @@ def status(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
         st = "push"
     else:
         st = "conflict"
-    return dict(r, state=st)
+    return cast("_Status", dict(r, state=st))
 
 
 def push(cfg_path: str | Path, admin: bool = False) -> str:
@@ -174,26 +188,26 @@ def pull(cfg_path: str | Path) -> str:
     return f"拉下了看板上 {pid} 的配置，覆盖了 {p}{kept}"
 
 
-def sync(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
+def sync(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict[str, str | int | None]:
     """labmon wait 每轮的同步：{act, id, msg, key}。act：same 没事、push 推了、pull 拉了、conflict 两边都改了（不动）、error 推不上（code 是看板回的状态码，400 是配置不对）、
     unregistered 看板上没登记、archived 已归档（wait 自己报）。key 是冲突与推不上那条告警的键（同一对版本只报一次）。
     patience：连不上看板时重试多久（client.call；wait 传 0，由它自己退避、按门槛提示与报 server_back）。"""
     st = status(cfg_path, patience)
     pid, s = st["id"], st["state"]
-    out = {"act": s, "id": pid, "msg": None, "key": None}
+    out: dict[str, str | int | None] = {"act": s, "id": pid, "msg": None, "key": None}
     if s in ("unregistered", "archived"):
         out["msg"] = f"看板上没有项目 {pid}：在项目目录里 labmon project push -c {cfg_path} 登记" if s == "unregistered" else None
         return out
     if s == "same":
         if st["base"] != st["server"]:
-            mark(cfg_path, pid, st["server"])
+            mark(cfg_path, pid, cast(str, st["server"]))
         return out
     if s == "pull":
         p = Path(cfg_path).expanduser().resolve()
         if (p.read_text(encoding="utf-8") if p.is_file() else None) != st["text"]:     # 比过之后本地又存了一版：照它重比，不覆盖
             return sync(cfg_path, patience)
-        write_atomic(p, st["srv"]["text"])
-        mark(cfg_path, pid, st["server"])
+        write_atomic(p, cast("PJ.RemoteConfig", st["srv"])["text"])
+        mark(cfg_path, pid, cast(str, st["server"]))
         return dict(out, msg=f"看板上改了 {pid} 的 monitor.toml（页面上改的），已拉回 {cfg_path}：随项目一起提交，别当成误改回滚")
     if s == "conflict":
         return dict(out, key=f"sync_conflict:{st['local']}:{st['server']}",
@@ -207,7 +221,7 @@ def sync(cfg_path: str | Path, patience: float = client.PATIENCE) -> dict:
     return dict(out, act="push", msg=f"推上去了 {pid}：" + ("、".join(r["changed"]) or "没有改动"))
 
 
-def say(st: dict, cfg_path: str | Path) -> str:
+def say(st: _Status, cfg_path: str | Path) -> str:
     """labmon check 那一行：与看板上那份的同步状态与该怎么办。"""
     pid = st["id"]
     return {"same": f"与看板上的 {pid} 配置一样",
