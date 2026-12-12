@@ -21,6 +21,10 @@ import shlex
 import socket
 import subprocess
 import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
+
 from . import caps as CP
 from . import lan as L
 from . import util
@@ -84,12 +88,45 @@ sys.exit(0 if d is not None and d["holder"] == me else 3)
 '''
 
 
+_Role = Literal["primary", "standby"]
+_Host = dict[str, Any]
+
+
+class _Lease(TypedDict):
+    holder: str
+    renew: float
+    ttl: float
+
+
+class LeaseReading(TypedDict):
+    """远端读数。租约缺失或损坏时 lease 为空，主动读取时另记本机时刻。"""
+    lease: _Lease | None
+    bad: str | None
+    now: float
+
+
+class _TimedReading(LeaseReading):
+    at: float
+
+
+class LeaseView(TypedDict):
+    role: _Role
+    id: str | None
+    since: float | None
+    home: str | None
+    bad: str | None
+    holder: str | None
+    renew: float | None
+    until: float | None
+    say: NotRequired[str]
+
+
 # ---------------- 本机的身份与标记 ----------------
-def _file():
+def _file() -> Path:
     return state_root() / "server.json"
 
 
-def _load() -> dict:
+def _load() -> dict[str, Any]:
     return load_json(_file(), {}) or {}
 
 
@@ -129,13 +166,13 @@ def flag() -> bool | None:
     return st["role"] == "primary" if st.get("role") else None
 
 
-def view(t: float | None = None) -> dict | None:
+def view(t: float | None = None) -> LeaseView | None:
     """页面与 /api 用的主备情况（全局快照的 server）：role（primary / standby）、id（这台）、holder（主是谁）、renew（最后续约）、
     until（最晚何时这台能接管）、bad（租约文件写坏了的原因）、home（哪个 worker_home）、say（备用时页面横幅那句，text）；时刻都换成本机时钟。没跑过租约是 None。"""
     st = _load()
     if not st.get("role"):
         return None
-    out = {"role": st["role"], "id": st.get("id"), "since": st.get("since"), "holder": None, "renew": None, "until": None, "bad": None, "home": None}
+    out: LeaseView = {"role": st["role"], "id": st.get("id"), "since": st.get("since"), "holder": None, "renew": None, "until": None, "bad": None, "home": None}
     for home, r in sorted((st.get("homes") or {}).items()):
         if r.get("bad") or (r.get("holder") and r["holder"] != st.get("id")):
             skew = (r.get("at") or 0) - (r.get("now") or 0)          # 本机时钟 − 共享盘的时钟
@@ -147,7 +184,7 @@ def view(t: float | None = None) -> dict | None:
     return out
 
 
-def text(v: dict | None = None) -> str:
+def text(v: LeaseView | None = None) -> str:
     """备用时的那句话（页面横幅、写请求的 409、命令行的拒绝同一句）。"""
     v = view() if v is None else v
     if not v or v["role"] != "standby":
@@ -156,6 +193,9 @@ def text(v: dict | None = None) -> str:
         return (f"这台看板服务是备用：{v['home']} 下的租约文件写坏了（{v['bad']}），两边都不自动抢；"
                 "确认没有别的看板服务在跑后，在这台上 labmon server lease --take")
     if v.get("holder"):
+        if TYPE_CHECKING:
+            # 租约有效且有持有人时，view 同时给出续约和接管时刻。
+            assert v["renew"] is not None and v["until"] is not None
         return (f"这台看板服务是备用：主是 {v['holder']}，最后续约 {fmt_time(v['renew'])}；"
                 f"它停了的话最晚 {fmt_time(v['until'])} 起这台自动接管。要动东西到主那台做")
     return "这台看板服务是备用（租约不在这台手里）：要动东西到主那台做；确认没有别的看板服务在跑时 labmon server lease --take"
@@ -172,16 +212,16 @@ def path(home: str) -> str:
     return home.rstrip("/") + "/" + FILE
 
 
-def _cmd(h: dict, mode: str, me: str) -> str:
+def _cmd(h: _Host, mode: str, me: str) -> str:
     return f"{shlex.quote(h['python'])} -c {shlex.quote(REMOTE_PY)} {shell_path(path(h['worker_home']))} {shlex.quote(me)} {mode} {TTL}"
 
 
-def remote_sh(h: dict, mode: str = "renew") -> str:
+def remote_sh(h: _Host, mode: str = "renew") -> str:
     """overview.fetch 那条命令开头的一段：跑租约，读回的那行存进 $lease，$lok 为 0 是“现在是我的”（后面写 put 前看它）。"""
     return f"lease=$({_cmd(h, mode, ident())} 2>&1); lok=$?; "
 
 
-def parse(raw: str | None) -> dict | None:
+def parse(raw: str | None) -> LeaseReading | None:
     """远端那行 → {"lease", "bad", "now"}；没跑成（python 不在、共享盘写不了）是 None（当这一轮读不到）。"""
     for line in reversed((raw or "").strip().splitlines()):
         try:
@@ -189,11 +229,11 @@ def parse(raw: str | None) -> dict | None:
         except ValueError:
             continue
         if isinstance(r, dict) and "now" in r:
-            return r
+            return cast(LeaseReading, r)
     return None
 
 
-def _run(h: dict, mode: str, me: str, timeout: float = TIMEOUT) -> dict | None:
+def _run(h: _Host, mode: str, me: str, timeout: float = TIMEOUT) -> LeaseReading | None:
     """在一台主机上单独跑一次租约（备用时读、释放、强制拿）：走它的长连接；没有 ssh 的（测试）在本机跑。"""
     remote = _cmd(h, mode, me)
     try:
@@ -207,7 +247,7 @@ def _run(h: dict, mode: str, me: str, timeout: float = TIMEOUT) -> dict | None:
     return parse(r.stdout)
 
 
-def homes(hosts: list[dict] | None = None) -> dict[str, list[dict]]:
+def homes(hosts: list[_Host] | None = None) -> dict[str, list[_Host]]:
     """参与主备服务租约仲裁的在用主机按共享域分组（照主机清单顺序）：
     出站 HTTPS Agent 主机（is_agent，#402）不走入站 SSH 租约仲裁，直接排除；
     存在非独立（共享盘）主机时，仅以共享盘为仲裁点，排除独立主机（避免笔记本休眠或外租机断连导致主看板误降备）；
@@ -218,7 +258,7 @@ def homes(hosts: list[dict] | None = None) -> dict[str, list[dict]]:
     fixed = [h for h in shared if CP.host_caps(h).source != "member"]
     if fixed:
         shared = fixed
-    out: dict = {}
+    out: dict[str, list[_Host]] = {}
     if shared:
         for h in shared:
             out.setdefault(h["worker_home"].rstrip("/"), []).append(h)
@@ -228,13 +268,13 @@ def homes(hosts: list[dict] | None = None) -> dict[str, list[dict]]:
     return out
 
 
-def op(mode: str, hosts: list[dict] | None = None, me: str | None = None, timeout: float = TIMEOUT) -> dict[str, dict | None]:
+def op(mode: str, hosts: list[_Host] | None = None, me: str | None = None, timeout: float = TIMEOUT) -> dict[str, _TimedReading | None]:
     """每个 worker_home 挑一台连得上的在用主机跑一次 mode：{worker_home: 读回的（读不到 None）}。本机不在内网时远程的不连。"""
     me = me or ident()
     hs = homes(hosts)
     far = any(h.get("ssh") for g in hs.values() for h in g)
     lan = not far or L.check()["ok"]
-    out = {}
+    out: dict[str, _TimedReading | None] = {}
     for home, group in hs.items():
         out[home] = None
         for h in group:
@@ -248,11 +288,11 @@ def op(mode: str, hosts: list[dict] | None = None, me: str | None = None, timeou
 
 
 # ---------------- 谁算主 ----------------
-def _mine(r: dict, me: str) -> bool:
-    return bool(r.get("lease")) and r["lease"].get("holder") == me
+def _mine(r: LeaseReading, me: str) -> bool:
+    return bool(r.get("lease")) and cast(_Lease, r["lease"]).get("holder") == me
 
 
-def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = None) -> str:
+def decide(readings: Mapping[str, Sequence[LeaseReading | None]], hs: list[str], t: float | None = None) -> _Role:
     """按这一轮读到的定主备，记进 server.json；返回 "primary" 或 "standby"。
     readings：{worker_home: [各台读回的]}（同一个 worker_home 下几台都续，哪台读到都算）；hs：这一轮在用主机的 worker_home。
     角色变了记一条；从主变成备用、或发现租约文件写坏了，推一条通知（这时另一台是主，不会重复）。"""
@@ -272,7 +312,7 @@ def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = Non
             pick = next((r for r in rs if r.get("bad")), None) or next((r for r in rs if not _mine(r, me)), None) or rs[-1]
             ls = pick.get("lease") or {}
             seen[home] = {"holder": ls.get("holder"), "renew": ls.get("renew"), "ttl": ls.get("ttl"), "now": pick.get("now"),
-                          "at": round(pick.get("at") or t), "bad": pick.get("bad")}
+                          "at": round(cast(float | None, pick.get("at")) or t), "bad": pick.get("bad")}
             if pick.get("bad"):
                 bad = bad or (home, pick["bad"])
                 lost = True
@@ -285,7 +325,7 @@ def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = Non
             on = True
         else:                                       # 有的读不到、读到的都是自己的：照本机标记
             on = st.get("primary", True)
-        role = "primary" if on else "standby"
+        role: _Role = "primary" if on else "standby"
         st.update(id=me, primary=on, role=role, t=round(t), homes=seen, since=st.get("since") if was == role else round(t))
         save_json(_file(), st)
     if was != role and (was or role == "standby"):     # 第一次跑租约就是主（升级后、新装）不算一件事
@@ -299,26 +339,26 @@ def decide(readings: dict[str, list[dict]], hs: list[str], t: float | None = Non
     return role
 
 
-def tick(hosts: list[dict] | None = None, t: float | None = None) -> str:
+def tick(hosts: list[_Host] | None = None, t: float | None = None) -> _Role:
     """备用时每轮做的：每个 worker_home 读一次、能拿就拿；几个 worker_home 分在两台手里时 id 大的放掉手上的。返回定下的角色。"""
     me = ident()
     hs = homes(hosts)
     got = op("renew", hosts, me)
-    others = [r["lease"]["holder"] for r in got.values() if r and r.get("lease") and r["lease"].get("holder") not in ("", me)]
+    others = [cast(_Lease, r["lease"])["holder"] for r in got.values() if r and r.get("lease") and cast(_Lease, r["lease"]).get("holder") not in ("", me)]
     if others and any(o < me for o in others) and any(r and _mine(r, me) for r in got.values()):
-        rel = op("release", [h for home, g in hs.items() if got.get(home) and _mine(got[home], me) for h in g], me)
+        rel = op("release", [h for home, g in hs.items() if got.get(home) and _mine(cast(LeaseReading, got[home]), me) for h in g], me)
         got.update({k: v for k, v in rel.items() if v})
     return decide({home: [r] for home, r in got.items() if r}, list(hs), t)
 
 
-def release(timeout: float = RELEASE_S) -> dict[str, dict | None]:
+def release(timeout: float = RELEASE_S) -> dict[str, _TimedReading | None]:
     """停服务时：是自己的租约清空 holder（下一台立即能拿），本机标记不动（重启后照旧是主）。"""
     if not known():
         return {}
     return op("release", timeout=timeout)
 
 
-def take() -> dict[str, dict | None]:
+def take() -> dict[str, _TimedReading | None]:
     """labmon server lease --take：各 worker_home 强制写成自己（坏文件、确认没有别的服务在跑时），本机标记置真。"""
     got = op("take")
     set_marker(True, "labmon server lease --take")

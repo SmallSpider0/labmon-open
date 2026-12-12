@@ -29,6 +29,7 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import IO, Any, NotRequired, TypedDict, cast
 
 from . import deploy as DP
 from . import lease as LS
@@ -69,15 +70,26 @@ def _skip(p: Path, rel: str) -> bool:
     )
 
 
-def _manifest(t: float, files: int, *, has_db: bool = False) -> dict:
-    m = {"t": round(t), "host": socket.gethostname(), "id": LS.ident(), "commit": DP.RUNNING.get("commit") or DP.head(),
+class _Manifest(TypedDict):
+    t: int
+    host: str
+    id: str
+    commit: str | None
+    files: int
+    state_root: str
+    hosts_file: str
+    storage: NotRequired[str]
+
+
+def _manifest(t: float, files: int, *, has_db: bool = False) -> _Manifest:
+    m: _Manifest = {"t": round(t), "host": socket.gethostname(), "id": LS.ident(), "commit": DP.RUNNING.get("commit") or DP.head(),
          "files": files, "state_root": str(state_root()), "hosts_file": str(hosts_file())}
     if has_db:
         m["storage"] = "sqlite-wal"
     return m
 
 
-def _write(fh, t: float) -> int:
+def _write(fh: IO[bytes], t: float) -> int:
     """把包写进 fh：state/… 是状态根（SQLite 数据库经 sqlite3.backup() 在线一致导出为 state/labmon.db），hosts.toml 是主机清单，最后 manifest.json。返回进了几个文件。
     主节点打包前先把还没迁的旧 JSONL 迁进库（DB.migrate_all），备用遇到待迁文件时拒绝打包。一份历史在包里只有库这一种表示，
     不会先打进旧文件、库里又带着刚迁进去的同一批行（恢复后旧文件 inode 变了会再迁一遍，#625）。"""
@@ -117,7 +129,7 @@ def _write(fh, t: float) -> int:
     return n
 
 
-def _create(path: Path, mode: int = 0o600):
+def _create(path: Path, mode: int = 0o600) -> IO[bytes]:
     """新建（或截断）一个文件写二进制，一建出来就是 mode（不先以 umask 的缺省权限落盘再改）：备份包里有账号库的哈希，只给自己读。"""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     if hasattr(os, "fchmod"):
@@ -165,7 +177,7 @@ def make(out: str | None = None, t: float | None = None) -> Path:
     return dest
 
 
-def check(path: Path) -> dict:
+def check(path: Path) -> dict[str, Any]:
     """是不是一份能用的备份：返回 manifest；不是就报 ConfigError。"""
     try:
         with tarfile.open(path, "r:gz") as tf:
@@ -258,7 +270,7 @@ def schedule(to: str | None, ca: str | None, at: str = "12:30", off: bool = Fals
         PLIST.parent.mkdir(parents=True, exist_ok=True)
         log.parent.mkdir(parents=True, exist_ok=True)
         PLIST.write_bytes(plistlib.dumps({
-            "Label": LABEL, "ProgramArguments": _pull_args(to, ca), "WorkingDirectory": str(Path.home()),
+            "Label": LABEL, "ProgramArguments": _pull_args(cast(str, to), ca), "WorkingDirectory": str(Path.home()),
             "StartCalendarInterval": {"Hour": hh, "Minute": mm},
             "StandardOutPath": str(log), "StandardErrorPath": str(log),
             "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONUNBUFFERED": "1"}}))
@@ -275,7 +287,7 @@ def schedule(to: str | None, ca: str | None, at: str = "12:30", off: bool = Fals
         return "去掉了每天的备份"
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
-    svc.write_text(f"[Unit]\nDescription=labmon 冷备\n\n[Service]\nType=oneshot\nExecStart={' '.join(map(_sd_arg, _pull_args(to, ca)))}\n"
+    svc.write_text(f"[Unit]\nDescription=labmon 冷备\n\n[Service]\nType=oneshot\nExecStart={' '.join(map(_sd_arg, _pull_args(cast(str, to), ca)))}\n"
                    f"StandardOutput=append:{log}\nStandardError=append:{log}\n", encoding="utf-8")
     tmr.write_text(f"[Unit]\nDescription=labmon 冷备（每天）\n\n[Timer]\nOnCalendar=*-*-* {hh:02d}:{mm:02d}:00\nPersistent=true\n\n"
                    "[Install]\nWantedBy=timers.target\n", encoding="utf-8")
@@ -307,11 +319,12 @@ def restore(archive: str, t: float | None = None) -> str:
         staged_db: Path | None = None
         with tarfile.open(src, "r:gz") as tf:        # 主机清单与 SQLite 备份均在挪动旧状态前先完成校验
             m = next((m for m in tf.getmembers() if m.isfile() and m.name == "hosts.toml"), None)
-            hosts = tf.extractfile(m).read().decode() if m else None
+            # 上面及解包循环均只取普通文件，extractfile 对这类成员返回字节流。
+            hosts = cast(IO[bytes], tf.extractfile(m)).read().decode() if m else None
             db_m = next((m for m in tf.getmembers() if m.isfile() and m.name == f"state/{DB.DB_NAME}"), None)
             if db_m is not None:
                 staged_db = Path(stage_td) / DB.DB_NAME
-                with tf.extractfile(db_m) as dbf, _create(staged_db, 0o600) as out:
+                with cast(IO[bytes], tf.extractfile(db_m)) as dbf, _create(staged_db, 0o600) as out:
                     shutil.copyfileobj(dbf, out)
                 try:
                     DB.check_db_file(staged_db)
@@ -342,9 +355,9 @@ def restore(archive: str, t: float | None = None) -> str:
                 else:
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                with tf.extractfile(m) as fh, _create(dest, (m.mode & 0o777) or 0o600) as out:
+                with cast(IO[bytes], tf.extractfile(m)) as fh, _create(dest, (m.mode & 0o777) or 0o600) as out:
                     if dest == hf:
-                        out.write(hosts.encode())
+                        out.write(cast(str, hosts).encode())
                     else:
                         shutil.copyfileobj(fh, out)
                 os.utime(dest, (m.mtime, m.mtime))

@@ -9,7 +9,17 @@
     "labmon/worker/pure.py",
     "labmon/worker/forecast.py",
     "labmon/worker/sched.py",
-    "labmon/worker/fit.py"
+    "labmon/worker/fit.py",
+    "labmon/backup.py",
+    "labmon/disk.py",
+    "labmon/health.py",
+    "labmon/lease.py",
+    "labmon/push.py",
+    "labmon/records.py",
+    "labmon/state.py",
+    "labmon/store.py",
+    "labmon/util.py",
+    "labmon/waits.py"
   ],
   "reportMissingImports": "error",
   "reportMissingTypeStubs": "none"

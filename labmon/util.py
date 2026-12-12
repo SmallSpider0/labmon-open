@@ -56,7 +56,7 @@ class FrozenClock:
 
 def now() -> float:
     """看板侧唯一取当前 Unix 时间戳入口（秒）。未注入时直接调用真实 ``time.time()``。"""
-    local = getattr(_LOCAL, "stack", None)
+    local: list[tuple[int, Callable[[], float]]] | None = getattr(_LOCAL, "stack", None)
     if local:
         fn = local[-1][1]
         return float(fn())
@@ -74,7 +74,7 @@ def set_clock(fn: Callable[[], float] | None, *, thread_local: bool = False) -> 
     cb = _real_time if fn is None else fn
     tok = _next_token()
     if thread_local:
-        stack = getattr(_LOCAL, "stack", None)
+        stack: list[tuple[int, Callable[[], float]]] | None = getattr(_LOCAL, "stack", None)
         if stack is None:
             stack = []
             _LOCAL.stack = stack
@@ -104,7 +104,7 @@ def set_clock(fn: Callable[[], float] | None, *, thread_local: bool = False) -> 
 def reset_clock(*, thread_local: bool = False) -> None:
     """清空指定作用域的注入时钟栈（仅测试异常兜底清理使用）。"""
     if thread_local:
-        stack = getattr(_LOCAL, "stack", None)
+        stack: list[tuple[int, Callable[[], float]]] | None = getattr(_LOCAL, "stack", None)
         if stack:
             stack.clear()
         return

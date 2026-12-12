@@ -5,7 +5,7 @@ TX 上不装 labmon，只把它拷过去。所以出错抛自己的 ConfError（
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import json
 import re
 import secrets
@@ -16,10 +16,67 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from http.client import HTTPMessage
 from pathlib import Path
+from typing import TYPE_CHECKING, IO, Literal, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TIMEOUT_S = 10
+class _Window(TypedDict):
+    days: list[int]
+    start: str
+    end: str
+
+
+class Session(TypedDict):
+    projects: list[str]
+    tz: str
+    cn_holidays: bool
+    windows: list[_Window]
+
+
+class _PushBase(TypedDict):
+    server: str
+    mute: list[str]
+    session: NotRequired[Session]
+    personal: NotRequired[bool]
+
+
+class _Bark(_PushBase):
+    push: Literal["bark"]
+    key: str
+    encrypt_key: str | None
+
+
+class _Ntfy(_PushBase):
+    push: Literal["ntfy"]
+    topic: str
+    token: str | None
+
+
+PushConfig = _Bark | _Ntfy
+
+
+class _HolidayStatus(TypedDict):
+    year: int
+    covered: bool
+    years: list[int]
+    max_year: int | None
+    source: Literal["override", "builtin", "expired"]
+    expired: bool
+    warning: str | None
+
+
+class SessionDecision(TypedDict):
+    allowed: bool
+    code: str
+    reason: str
+    next_window: float | None
+    next_window_text: str | None
+    day_kind: str
+    holiday_status: _HolidayStatus
+
+
 KINDS = {"bark": "Bark", "ntfy": "ntfy"}
 _SERVERS = {"bark": "https://api.day.app", "ntfy": "https://ntfy.sh"}
 _CIPHERS = {16: "aes-128-cbc", 24: "aes-192-cbc", 32: "aes-256-cbc"}
@@ -108,7 +165,7 @@ def _parse_iso_date(s: str) -> date:
     return date(int(m[1]), int(m[2]), int(m[3]))
 
 
-def _expand_dates(items, year: int | None = None) -> frozenset[str]:
+def _expand_dates(items: object, year: int | None = None) -> frozenset[str]:
     """展开单日 YYYY-MM-DD 或区间 YYYY-MM-DD..YYYY-MM-DD 为标准日期集合。"""
     if not isinstance(items, (list, tuple)):
         raise ValueError("节假日/调休日期列表要是数组")
@@ -186,7 +243,7 @@ def _tzinfo(tz: str) -> tzinfo:
         raise ConfError(f"不认识的时区：{name}") from None
 
 
-def _hhmm_to_min(val, label: str, *, allow_24: bool = False, src: str = "推送配置") -> tuple[str, int]:
+def _hhmm_to_min(val: object, label: str, *, allow_24: bool = False, src: str = "推送配置") -> tuple[str, int]:
     if not isinstance(val, str):
         raise ConfError(f"{src} 的 {label} 要是 HH:MM 字符串")
     s = val.strip()
@@ -201,12 +258,12 @@ def _hhmm_to_min(val, label: str, *, allow_24: bool = False, src: str = "推送�
     return f"{hh:02d}:{mm:02d}", hh * 60 + mm
 
 
-def default_session() -> dict:
+def default_session() -> Session:
     """实验会话主动推送默认规则（默认关闭：projects 为空）。"""
     return {"projects": [], "tz": SESSION_DEFAULT_TZ, "cn_holidays": True, "windows": []}
 
 
-def parse_session(val, src: str = "推送配置") -> dict | None:
+def parse_session(val: object, src: str = "推送配置") -> Session | None:
     """校验并归一化 [session] 节；未提供返回 None（不写入配置文件，向后兼容）。"""
     if val is None:
         return None
@@ -237,7 +294,7 @@ def parse_session(val, src: str = "推送配置") -> dict | None:
         raise ConfError(f"{src} 的 [session].cn_holidays 要是布尔值")
     raw_wins = val.get("windows")
     if raw_wins is None:
-        windows: list[dict] = []
+        windows: list[_Window] = []
     elif not isinstance(raw_wins, list):
         raise ConfError(f"{src} 的 [session].windows 要是列表")
     elif len(raw_wins) > SESSION_MAX_WINDOWS:
@@ -282,7 +339,7 @@ def _day_matches_window(day_kind: str, d: date, days: list[int]) -> bool:
     return d.isoweekday() in days
 
 
-def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_years: set[int], err_msg: str | None) -> dict:
+def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_years: set[int], err_msg: str | None) -> _HolidayStatus:
     years = sorted(table)
     covered = year in table
     warning = None
@@ -301,7 +358,7 @@ def _holiday_status(year: int, table: dict[int, dict[str, frozenset[str]]], ov_y
     }
 
 
-def holiday_table_status(now: float | None = None, *, tz: str = SESSION_DEFAULT_TZ, holiday_file: Path | None = None) -> dict:
+def holiday_table_status(now: float | None = None, *, tz: str = SESSION_DEFAULT_TZ, holiday_file: Path | None = None) -> _HolidayStatus:
     """返回当前年份的中国法定节假日表覆盖状态，超期时给出温和退化提示。"""
     t = time.time() if now is None else now
     tzobj = _tzinfo(tz)
@@ -310,7 +367,7 @@ def holiday_table_status(now: float | None = None, *, tz: str = SESSION_DEFAULT_
     return _holiday_status(y, table, ov_years, err_msg)
 
 
-def _day_segments(d: date, windows: list[dict], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> list[tuple[int, int]]:
+def _day_segments(d: date, windows: list[_Window], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> list[tuple[int, int]]:
     """计算自然日 d 上所有允许推送的分钟区间 [start, end)（0..1440），跨午夜次日段按前一天日类型。"""
     dk = cn_day_kind(d, cn_holidays=cn_holidays, table=table)
     if dk == "holiday":
@@ -332,7 +389,7 @@ def _day_segments(d: date, windows: list[dict], *, cn_holidays: bool, table: dic
     return sorted(segs)
 
 
-def _next_window(dt: datetime, windows: list[dict], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> tuple[float | None, str | None]:
+def _next_window(dt: datetime, windows: list[_Window], *, cn_holidays: bool, table: dict[int, dict[str, frozenset[str]]]) -> tuple[float | None, str | None]:
     """从 dt 之后向前扫描最多 14 天，找到最早的下一个允许窗口起始时刻。"""
     cur_min = dt.hour * 60 + dt.minute
     base_d = dt.date()
@@ -353,11 +410,11 @@ def _next_window(dt: datetime, windows: list[dict], *, cn_holidays: bool, table:
     return None, None
 
 
-def allow_session(conf: dict | None, project: str | None = None, now: float | None = None, *, holiday_file: Path | None = None) -> dict:
+def allow_session(conf: PushConfig | None, project: str | None = None, now: float | None = None, *, holiday_file: Path | None = None) -> SessionDecision:
     """实验会话主动推送唯一判定函数（#370）：统一处理通道、session_action 类别、项目白名单、跨午夜时段与中国法定节假日/调休。
     project=None 时仅校验全局开关与当前时段（供 push_view 实时状态条复用）。"""
     t = time.time() if now is None else now
-    sess = conf.get("session") if (conf and conf.get("session") is not None) else default_session()
+    sess = cast(Session, conf.get("session")) if (conf and conf.get("session") is not None) else default_session()
     tz = sess.get("tz") or SESSION_DEFAULT_TZ
     tzobj = _tzinfo(tz)
     dt = datetime.fromtimestamp(t, tz=tzobj)
@@ -366,7 +423,7 @@ def allow_session(conf: dict | None, project: str | None = None, now: float | No
     cn_hol = bool(sess.get("cn_holidays", True))
     day_kind = cn_day_kind(dt.date(), cn_holidays=cn_hol, table=table)
 
-    def _res(allowed: bool, code: str, reason: str, nxt: float | None = None, nxt_text: str | None = None) -> dict:
+    def _res(allowed: bool, code: str, reason: str, nxt: float | None = None, nxt_text: str | None = None) -> SessionDecision:
         return {
             "allowed": allowed,
             "code": code,
@@ -399,12 +456,12 @@ def allow_session(conf: dict | None, project: str | None = None, now: float | No
     return _res(False, "outside_window", "当前不在允许推送时段内" + (f"（下次窗口：{nxt_text}）" if nxt_text else ""), nxt, nxt_text)
 
 
-def event_cats(*, admin: bool = False) -> list[dict]:
+def event_cats(*, admin: bool = False) -> list[dict[str, str]]:
     """返回可选推送类别元数据（普通用户只看与自己有关的类别，管理员额外见组内运维与服务类）。"""
     return [{"id": cid, "label": label, "desc": desc} for cid, label, desc, adm in EVENT_CATS if admin or not adm]
 
 
-def all_cats_meta() -> list[dict]:
+def all_cats_meta() -> list[dict[str, str | bool]]:
     """返回全部已登记推送类别元数据（含可静音类别与 test 特殊类别），供 collect._py_consts 一次性注入前端 common.js（#812）。"""
     return [
         {"id": cid, "label": label, "desc": desc, "admin": adm, "configurable": cid in EVENT_CAT_IDS}
@@ -421,7 +478,7 @@ def require_cat(cat: str | None, *, allow_extra: bool = False) -> str:
     return cat
 
 
-def parse_mute(val, src: str = "推送配置") -> list[str]:
+def parse_mute(val: object, src: str = "推送配置") -> list[str]:
     """校验并归一化静音类别列表：缺省为空（全部开启）；未知类别或非列表抛 ConfError。"""
     if val is None:
         return []
@@ -434,7 +491,7 @@ def parse_mute(val, src: str = "推送配置") -> list[str]:
     return [cid for cid, *_ in EVENT_CATS if cid in picked]
 
 
-def enabled(conf: dict | None, cat: str) -> bool:
+def enabled(conf: PushConfig | None, cat: str) -> bool:
     """这份推送配置是否接收 cat 类别的事件：先强制校验 cat 合法性；test 不受 mute 影响；其余按 mute 列表过滤。"""
     require_cat(cat, allow_extra=True)
     if not conf:
@@ -448,7 +505,7 @@ class ConfError(ValueError):
     """notify.toml 写错、读不了。"""
 
 
-def load(path: Path) -> dict | None:
+def load(path: Path) -> PushConfig | None:
     """读推送配置：没有文件、没写 push 返回 None（只弹窗）；写错抛 ConfError。调用方每次发都重读，改了不用重启。
     返回 {push, server, key, encrypt_key}（bark）或 {push, server, topic, token}（ntfy）。"""
     try:
@@ -495,7 +552,7 @@ def normalize_bark_key(raw: str, server: str, src: str = "推送配置") -> str:
     return val
 
 
-def parse(d: dict, src: str = "推送配置") -> dict | None:
+def parse(d: Mapping[str, object], src: str = "推送配置") -> PushConfig | None:
     """一份推送配置（notify.toml 解析出的表，或页面上填的同形的表，#167）的校验：写法同 load；src 是报错里说的来源。"""
     kind = d.get("push")
     if kind is None or kind == "":
@@ -513,7 +570,7 @@ def parse(d: dict, src: str = "推送配置") -> dict | None:
         raise ConfError(f"{src} 的 [{kind}] server 要是 http(s):// 开头的地址")
     srv_norm = str(srv or _SERVERS[kind]).strip().rstrip("/")
     need_val = normalize_bark_key(sec[need], srv_norm, src) if kind == "bark" else sec[need].strip()
-    out = {"push": kind, "server": srv_norm, need: need_val}
+    out: dict[str, object] = {"push": kind, "server": srv_norm, need: need_val}
     if kind == "bark":
         ek = sec.get("encrypt_key") or None
         if ek is not None and (not isinstance(ek, str) or len(ek.encode()) not in _CIPHERS):
@@ -527,17 +584,19 @@ def parse(d: dict, src: str = "推送配置") -> dict | None:
     out["mute"] = parse_mute(d.get("mute"), src)
     if "session" in d and d.get("session") is not None:
         out["session"] = parse_session(d.get("session"), src)
-    return out
+    return cast(PushConfig, out)
 
 
-def dump(conf: dict) -> str:
+def dump(conf: PushConfig) -> str:
     """parse 的结果写回成 notify.toml 的写法（页面上填的存成每人一份，#167）；字符串照 JSON 转义写（TOML 的基本字符串认同样的转义）。"""
     mute = parse_mute(conf.get("mute"), "推送配置")
     head = f"push = {json.dumps(conf['push'])}\n" + (f"mute = {json.dumps(mute, ensure_ascii=False)}\n" if mute else "")
     sec = {k: v for k, v in conf.items() if k not in ("push", "personal", "mute", "session") and v}
     body = f"{head}\n[{conf['push']}]\n" + "".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in sec.items())
     if conf.get("session") is not None:
-        sess = parse_session(conf["session"], "推送配置")
+        if TYPE_CHECKING:
+            assert "session" in conf
+        sess = cast(Session, parse_session(conf["session"], "推送配置"))
         body += (f"\n[session]\n"
                  f"projects = {json.dumps(sess['projects'], ensure_ascii=False)}\n"
                  f"tz = {json.dumps(sess['tz'], ensure_ascii=False)}\n"
@@ -550,13 +609,14 @@ def dump(conf: dict) -> str:
     return body
 
 
-def identity(conf: dict) -> tuple:
+def identity(conf: PushConfig) -> tuple[str, str, str]:
     """推送目标的去重键，配置端点不同则各推一次。"""
     key = "key" if conf["push"] == "bark" else "topic"
-    return conf["push"], conf["server"], conf[key]
+    # key 随通道选择，目标标识已由 parse 验证为字符串。
+    return conf["push"], conf["server"], cast(Mapping[Literal["key", "topic"], str], conf)[key]
 
 
-def target(conf: dict) -> str:
+def target(conf: PushConfig) -> str:
     """推到哪（命令行打印用，密钥打码）。"""
     if conf["push"] == "bark":
         k = conf["key"]
@@ -565,11 +625,11 @@ def target(conf: dict) -> str:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str) -> None:
         return None
 
 
-def personal(conf: dict, trusted: Iterable[str] | None = None) -> dict:
+def personal(conf: PushConfig, trusted: Iterable[str] | None = None) -> PushConfig:
     """个人推送只能推给官方服务或宿主机管理员配置中声明的同渠道端点。"""
     kind = conf["push"]
     allowed = {_SERVERS[kind]}
@@ -577,14 +637,14 @@ def personal(conf: dict, trusted: Iterable[str] | None = None) -> dict:
         allowed.update(s.strip().rstrip("/") for s in trusted if isinstance(s, str) and s.strip())
     if conf["server"] not in allowed:
         raise ConfError("个人推送只能使用该渠道的官方地址或管理员配置的地址")
-    return {**conf, "personal": True}
+    return cast(PushConfig, {**conf, "personal": True})
 
 
 def _json_len(s: str) -> int:
     return len(json.dumps(s, ensure_ascii=False).encode(errors="replace")) - 2
 
 
-def body(msg) -> str:
+def body(msg: object) -> str:
     """推出去的正文（#702，唯一实现）：去掉首尾空白，空的回空串（不发）；转成 JSON 超过 BODY_MAX 字节的截短，末尾注明 MORE。截过的再过一遍不变。"""
     s = msg.strip() if isinstance(msg, str) else ""
     if _json_len(s) <= BODY_MAX:
@@ -612,7 +672,7 @@ def split_notice(msg: str, default_title: str = "labmon") -> tuple[str, str]:
     return default_title, s
 
 
-def one(conf: dict, msg: str, title: str = "labmon") -> None:
+def one(conf: PushConfig, msg: str, title: str = "labmon") -> None:
     """推一条（同步，超时 TIMEOUT_S）；正文经 body 处理，空的抛 ValueError、不发。
     失败抛 OSError、ValueError 或 subprocess.SubprocessError，由调用方记下（err 给一句短的）。"""
     msg = body(msg)
@@ -622,7 +682,7 @@ def one(conf: dict, msg: str, title: str = "labmon") -> None:
         fields = {"title": title, "body": msg, "group": "labmon"}
         if conf.get("encrypt_key"):           # 推送加密：参数 JSON 用 AES-CBC 加密、base64，以表单 ciphertext + iv 发到 /<设备 key>（Bark 文档）
             iv = secrets.token_hex(8)         # 16 位，每条随机，随请求带上
-            ct = _aes_cbc(conf["encrypt_key"], iv, json.dumps(fields, ensure_ascii=False).encode())
+            ct = _aes_cbc(cast(str, conf["encrypt_key"]), iv, json.dumps(fields, ensure_ascii=False).encode())
             req = urllib.request.Request(f"{conf['server']}/{urllib.parse.quote(conf['key'], safe='')}",
                                          urllib.parse.urlencode({"ciphertext": ct, "iv": iv, "title": "labmon", "body": SEALED}).encode(),
                                          {"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
