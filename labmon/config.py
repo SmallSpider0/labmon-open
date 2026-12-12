@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
     class SshRunner(Protocol):
         """队列操作与外部主机回收流程共用的远端命令回调。"""
-        def __call__(self, host: dict, cmd: str, /, *, stdin: str) -> tuple[int, str]: ...
+        def __call__(self, host: dict, cmd: str, /, *, stdin: str = "") -> tuple[int, str]: ...
 
     class ProjectBrief(TypedDict):
         id: str
@@ -2521,7 +2521,7 @@ INT_KEYS = {"interval", "refresh", "gpu_idle_min", "stale_min", "log_silent_min"
 STALE_RUNS, STALE_PAD_S = 3, 60        # 数据过期至少等这么多次采集，再加这么多秒余量（stale_limit）
 
 
-def stale_limit(interval: int, stale_min: int) -> int:
+def stale_limit(interval: float, stale_min: float) -> float:
     """项目快照多久没更新算过期（秒）：max(3×采集间隔, stale_min 分钟) + 1 分钟。labmon wait 的 collector_stale、项目页顶栏标红、
     「项目配置」那一行的说法都按它（项目快照的 thresholds.stale_s、serve.cfg_info 的 stale）；interval 取 monitor.toml 的。"""
     return max(STALE_RUNS * interval, stale_min * 60) + STALE_PAD_S

@@ -1087,11 +1087,19 @@ def board_urls(conf: dict | None, *, lan_secure: bool = False) -> dict:
     return {"lan": lan_url, "public": pub_url, "public_exact": pub_exact, "has_ca": bool(conf.get("ca_cert"))}
 
 
-class Server(ThreadingHTTPServer):
-    """内网入口（#160）：持有项目、采集线程与组内服务器这些状态（board 是自己），平台操作由账号和入口许可控制。
-    conf：主机清单的 [server]（config.server，#165）：配了证书就只说 HTTPS（tls_wrap），lan_hosts 是另认的 Host；绑哪由调用方按 lan_bind 给 addr。"""
+class _BoardHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
+
+    def handle_error(self, request: _RequestType, client_address: _RetAddress) -> None:
+        """浏览器关页面、刷新时断开连接不算出错，不往日志里写 traceback；TLS 入口上用 http 打来的、握手失败与超时的同样不写（#165）；别的照常写。"""
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ssl.SSLError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+class Server(_BoardHTTPServer):
+    """内网入口（#160）：持有项目、采集线程与组内服务器这些状态（board 是自己），平台操作由账号和入口许可控制。
+    conf：主机清单的 [server]（config.server，#165）：配了证书就只说 HTTPS（tls_wrap），lan_hosts 是另认的 Host；绑哪由调用方按 lan_bind 给 addr。"""
     entry = "lan"
 
     def __init__(self, addr: tuple[str, int], projects: Sequence[Project] = (), interval: int | None = None, conf: dict | None = None) -> None:
@@ -1200,18 +1208,11 @@ class Server(ThreadingHTTPServer):
         self.overview.wake.set()
         return msg
 
-    def handle_error(self, request: _RequestType, client_address: _RetAddress) -> None:
-        """浏览器关页面、刷新时断开连接不算出错，不往日志里写 traceback；TLS 入口上用 http 打来的、握手失败与超时的同样不写（#165）；别的照常写。"""
-        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ssl.SSLError, TimeoutError)):
-            super().handle_error(request, client_address)
 
-
-class Listener(ThreadingHTTPServer):
+class Listener(_BoardHTTPServer):
     """公网入口（#160）：只绑 127.0.0.1，给隧道接；状态与内网入口共用（board）。路由表里只在内网入口的（平台操作）在这里回 404，
     会话 Cookie 加 Secure（它只经 HTTPS 反代用）。hosts：另认的 Host（[server] 的 public_hosts，#165：nginx 用 Host $host 传进来的，
     不带端口的按 443）；127.0.0.1、localhost 加这个端口照旧认（TX 上的看门狗经隧道直接探 /healthz）。"""
-    daemon_threads = True
-    request_queue_size = 64
     entry = "public"
     secure = True
     dport = 443
@@ -1220,9 +1221,6 @@ class Listener(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.board = board
         self.hosts = allowed_hosts(self.server_address[1], hosts, self.dport)
-
-    # 存量问题：Listener 并非 Server 子类，进入该方法的 super() 分支时接收者不匹配。
-    handle_error = Server.handle_error  # pyright: ignore[reportGeneralTypeIssues]
 
 
 _GZIP_MAX_MEMBERS = 4

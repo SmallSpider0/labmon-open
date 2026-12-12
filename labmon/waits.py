@@ -726,6 +726,7 @@ def _overlay_ephemeral(
         if EP._is_agent_rec(rec) and hid in live_worker:
             continue
         is_online = rec.get("state") == "online"
+        phase = EP.effective_phase(rec.get("phase"), online=is_online, grace_until=rec.get("grace_until"))
         last_seen = float(rec.get("last_seen") or 0.0)
         for j in rec.get("jobs") or []:
             if not isinstance(j, dict) or not j.get("id"):
@@ -740,8 +741,7 @@ def _overlay_ephemeral(
                     continue
                 eta_v = None
                 if jst == "running":
-                    # #1018 仅补注解，保留既有调用。上游第二参要求实例阶段，此处实传作业字典，需另修 ETA。
-                    ph = EP.job_phase(rec, j)  # pyright: ignore[reportArgumentType]
+                    ph = EP.job_phase(j, phase)
                     if EP.is_running_phase(ph):
                         eta_v = EP._job_eta(j, prog, pid, t, phase=ph)
                 elif cur and cur["st"] == "pending" and cur.get("host") == hid:

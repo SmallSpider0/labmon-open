@@ -977,8 +977,11 @@ def find_image(cli: P.Client, image: str, human: Callable[[], None] = lambda: No
                 or str(r.get("depositoryName", "")).endswith("/" + repo)), None)
     if hit is None:
         return False, f"仓库里没有 {repo}"
+    repo_id = hit.get("id")
+    if repo_id is None or repo_id == "":
+        return None, f"仓库 {repo} 缺少 id，没核对 {tag}"
     human()
-    tags = cli.image_tags(hit.get("id"))  # pyright: ignore[reportGeneralTypeIssues]  存量逻辑未排除仓库行缺少 id 的情况
+    tags = cli.image_tags(repo_id)
     if not tags or not any("fullPath" in x or "tagName" in x for x in tags):
         return None, f"{repo} 的标签列表格式认不出，没核对 {tag}"
     if any(x.get("fullPath") == image or x.get("tagName") == tag for x in tags):
@@ -1014,19 +1017,24 @@ def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, free
         req_gpus = 1
     else:
         req_gpus = s["gpus"]
-    human()
     pool_id = c.get("poolId")
-    specs = cli.specs(pool_id)  # pyright: ignore[reportGeneralTypeIssues]  存量逻辑在检查 pool_id 前就查询规格
-    if pool_id and not _has_spec_id(specs):
+    if pool_id is None or pool_id == "":
+        ok, note = False, "克隆配置缺少资源池 poolId"
+    else:
         human()
-        specs = specs_from_pools(cli.pools(), pool_id) or specs
-    ok, note = check_spec(specs, s["spec"], freed=freed, gpus=req_gpus, freed_gpus=freed_gpus)
+        specs = cli.specs(pool_id)
+        if not _has_spec_id(specs):
+            human()
+            specs = specs_from_pools(cli.pools(), pool_id) or specs
+        ok, note = check_spec(specs, s["spec"], freed=freed, gpus=req_gpus, freed_gpus=freed_gpus)
     out.append({"item": "规格", "ok": ok, "note": note})
     human()
     vols = cli.volumes()
     paths = {v.get("fullPath") for v in vols}
     want = [v.get("storagePath") for v in c.get("cloneStorageVolumeVOList") or []]
-    if not vols or not any("fullPath" in v for v in vols):
+    if any(not w for w in want):
+        out.append({"item": "挂载卷", "ok": False, "note": "克隆配置缺少挂载卷 storagePath"})
+    elif not vols or not any("fullPath" in v for v in vols):
         out.append({"item": "挂载卷", "ok": None, "note": "存储卷列表格式认不出，没核对"})
     else:
         miss = [w for w in want if w not in paths]
@@ -1130,10 +1138,12 @@ def read_pools(cli: P.Client, cfg: dict, human: Callable[[], None], t: float) ->
     want = {_repo_of(p["image"])[0] for p in people(cfg).values() if p.get("image")}
     images = {}
     for r in repos:
-        if r.get("depositoryName") in want or any(str(r.get("depositoryName", "")).endswith("/" + w) or w.endswith("/" + str(r.get("depositoryName")))
-                                                  for w in want):
+        repo_id, name = r.get("id"), r.get("depositoryName")
+        if repo_id is None or repo_id == "" or not isinstance(name, str) or not name:
+            continue
+        if name in want or any(name.endswith("/" + w) or w.endswith("/" + name) for w in want):
             human()
-            images[r["depositoryName"]] = [x.get("fullPath") or x.get("tagName") for x in cli.image_tags(r.get("id"))]  # pyright: ignore[reportGeneralTypeIssues]  同 find_image，仓库行可能缺少 id
+            images[name] = [x.get("fullPath") or x.get("tagName") for x in cli.image_tags(repo_id)]
     res = _merge_pools(pools_info(), rows, t, extra_specs=extra_specs, extra_ids=extra_ids)
     res.update(volumes=vols, images=images,
                sample={"pool": list((rows or [])[:1]), "repo": list((repos or [])[:1])})     # 头一行原样留着，接口格式与文档对照用

@@ -568,8 +568,9 @@ def cmd_server(argv: list[str]) -> int:
         else:
             w = a.until.strip()
             end = parse_until("+" + w if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", w) else w)     # 30m、2h 不带 + 也认
-            # 仅含空白的参数经 strip 后会让 parse_until 返回 None，保留原调用。
-            print(f"[labmon] {MT.start(end, '本机命令行')}")  # pyright: ignore[reportGeneralTypeIssues]
+            if end is None:
+                raise ConfigError("计划维护的到期时间不能为空，例如 30m 或 18:30")
+            print(f"[labmon] {MT.start(end, '本机命令行')}")
     except ConfigError as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
@@ -785,7 +786,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     except ConfigError as e:
         print(f"[labmon] 配置错误：{e}", file=sys.stderr)
         return 3
-    limit = stale_limit(b["interval"], b["stale_min"])  # pyright: ignore[reportGeneralTypeIssues]  brief 允许小数，stale_limit 声明为整数
+    limit = stale_limit(b["interval"], b["stale_min"])
     jobs = jobs or []
     saved = _wait_resume(cfg_path, jobs)
     if saved:
@@ -831,7 +832,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limi
                 if r["act"] in ("push", "pull"):
                     print(f"[labmon] {fmt_time(time.time())} {r['msg']}", flush=True)
                     b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
-                    limit = stale_limit(b["interval"], b["stale_min"])  # pyright: ignore[reportGeneralTypeIssues]  brief 允许小数，stale_limit 声明为整数
+                    limit = stale_limit(b["interval"], b["stale_min"])
                 extra = {r["key"]: r["msg"]} if r.get("key") else {}
                 client._LAST_SERVER = None
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,

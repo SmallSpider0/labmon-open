@@ -357,8 +357,10 @@ def set_user_push(name: str, form: dict | None) -> str:
     if "session" not in form and prev_cur and prev_cur.get("session") is not None:
         merged["session"] = cast(Mapping[str, object], prev_cur)["session"]
     try:
-        # 存量调用未处理缺少 push 的非常规表单，parse 此时可返回 None。
-        c = _personal_push(P.parse(merged, "推送"))  # pyright: ignore[reportGeneralTypeIssues]
+        parsed = P.parse(merged, "推送")
+        if parsed is None:
+            raise ConfigError("推送缺少 push，请选择推送方式")
+        c = _personal_push(parsed)
     except P.ConfError as e:
         raise ConfigError(str(e)) from None
     f.parent.mkdir(parents=True, exist_ok=True)
