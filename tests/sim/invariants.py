@@ -1,11 +1,14 @@
-"""确定性模拟 5 条核心调度不变量校验（Part of #897 T4，零第三方依赖）。
+"""确定性多机模拟的调度不变量校验（Part of #897 T4，零第三方依赖）。
 
 校验范围（每一步模拟事件后执行 assert_invariants(sim)）：
 1. shared_claim_exclusive：共享认领互斥（同一共享清单同一行不被多台主机同时认领/运行，且不超 par）；
 2. dep_order_guard：依赖先后守卫（after= 未 .done 或 afterany= 未到终态时绝不进入运行/放行集合）；
 3. plan_dep_block_consistent：推演与阻断一致（死依赖绝不被推演排上，wait/stale 不于当前时刻立刻排上，放行项不误标死依赖）；
 4. queue_row_conservation：清单行守恒（每条清单每行精确处于单一合法状态，无丢失、无重叠、无重复记账）；
-5. alert_key_unique：告警键唯一（活跃告警键全局唯一、单车道至多一条 dep: 告警、成环与失败/缺失键不混用）。
+5. alert_key_unique：告警键唯一（活跃告警键全局唯一、单车道至多一条 dep: 告警、成环与失败/缺失键不混用）；
+6. clock_skew：跨机依赖的时间只换算一次；
+7. stale_peer：陈旧状态只保留待办，不贡献排期、份额或认领资格；
+8. borrow_reclaim：机主回卡时保留在跑任务，冷却期不再放入新任务。
 """
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from labmon.caps import host_caps
 from labmon.worker import pure as WP
 
 DEAD_DEP_SET: frozenset[str] = frozenset(WP.DEAD_DEPS)
@@ -125,7 +129,7 @@ def check_shared_claim_exclusive(sim: Any) -> list[tuple[str, str]]:
         return violations
 
     # 1) 汇总全集群所有主机 running 中属于共享清单的行
-    owners_by_row: dict[tuple[tuple[str, str], str], list[tuple[str, Any]]] = {}
+    owners_by_row: dict[tuple[tuple[str, str], str], list[tuple[str, Any, Any]]] = {}
     running_by_fk: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for h in _iter_hosts(sim):
         for j in _running_entries(h):
@@ -134,7 +138,7 @@ def check_shared_claim_exclusive(sim: Any) -> list[tuple[str, str]]:
             if fk not in shared_by_fk:
                 continue
             name = str(j.get("name") or "")
-            owners_by_row.setdefault((fk, name), []).append((h.id, j.get("attempt")))
+            owners_by_row.setdefault((fk, name), []).append((h.id, j.get("attempt"), j.get("pid")))
             running_by_fk.setdefault(fk, []).append((h.id, name))
 
     for (fk, name), holders in sorted(owners_by_row.items()):
@@ -149,16 +153,18 @@ def check_shared_claim_exclusive(sim: Any) -> list[tuple[str, str]]:
         _, par = _queue_names_and_par(qh)
         m = qh.host.m if qh.host is not None else qh.world._default_worker_mod()
         cur_rows = m.queue.read_current(str(qh.state))
-        seen_cur: dict[str, list[tuple[str, Any]]] = {}
+        seen_cur: dict[str, list[tuple[str, Any, Any]]] = {}
         for c in cur_rows:
             cname, chost, catt = c[0], c[3], c[4]
-            seen_cur.setdefault(cname, []).append((str(chost), catt))
+            seen_cur.setdefault(cname, []).append((str(chost), catt, c[1]))
         for cname, recs in sorted(seen_cur.items()):
             if len(recs) > 1:
                 violations.append((
                     "shared_claim_exclusive",
                     f"共享清单 {fk[0]}:{cname} 在 current 中出现重复认领行：{recs}",
                 ))
+            if (fk, cname) not in owners_by_row:
+                violations.append(("shared_claim_exclusive", f"共享清单 {fk[0]}:{cname} 有认领但无运行者：{recs}"))
         if len(cur_rows) > par:
             violations.append((
                 "shared_claim_exclusive",
@@ -173,12 +179,12 @@ def check_shared_claim_exclusive(sim: Any) -> list[tuple[str, str]]:
         for (rfk, rname), holders in sorted(owners_by_row.items()):
             if rfk != fk or len(holders) != 1:
                 continue
-            hid, att = holders[0]
+            hid, att, pid = holders[0]
             cur_list = seen_cur.get(rname) or []
-            if len(cur_list) != 1 or cur_list[0][0] != hid or (att is not None and cur_list[0][1] != att):
+            if cur_list != holders or not att or not pid:
                 violations.append((
                     "shared_claim_exclusive",
-                    f"共享清单 {fk[0]}:{rname} 主机 {hid}(att={att}) 与 current={cur_list} 不一致",
+                    f"共享清单 {fk[0]}:{rname} 主机 {hid}(att={att}, pid={pid}) 与 current={cur_list} 不一致",
                 ))
     return violations
 
@@ -219,7 +225,6 @@ def check_dep_order_guard(sim: Any) -> list[tuple[str, str]]:
 def check_plan_dep_block_consistent(sim: Any) -> list[tuple[str, str]]:
     """不变量 3：推演可排上时刻（plan）与真实 dep_block / dead_deps 判定严格一致。"""
     violations: list[tuple[str, str]] = []
-    now_round = round(float(sim.world.now))
 
     for h in _iter_hosts(sim):
         if h._offline_err:
@@ -227,6 +232,8 @@ def check_plan_dep_block_consistent(sim: Any) -> list[tuple[str, str]]:
         w = getattr(h, "_w", None)
         if w is None:
             continue
+        now = sim.world.now + (h._clock_skew or 0)
+        now_round = round(now)
         blocks = (getattr(sim, "last_blocks", None) or {}).get(h.id) or {}
         if not blocks:
             continue
@@ -297,7 +304,7 @@ def check_plan_dep_block_consistent(sim: Any) -> list[tuple[str, str]]:
                         ))
                     continue
                 earliest_dep = max((float(e) for e in dep_ends if e is not None), default=0.0)
-                if earliest_dep > float(sim.world.now):
+                if earliest_dep > now:
                     need_t0 = round(earliest_dep)
                     for pe in p_entries:
                         t0 = pe.get("t0")
@@ -451,17 +458,89 @@ def check_alert_key_unique(sim: Any) -> list[tuple[str, str]]:
     return violations
 
 
+def check_clock_skew(sim: Any) -> list[tuple[str, str]]:
+    """对照看板归一化后的时间，检查目标机收到的状态时间、预计结束与终态时刻。"""
+    errors = []
+    for h in sim.standalone_hosts:
+        if sim.board_sent is None or h._offline_err:
+            continue
+        offset = h._clock_skew or 0
+        now = sim.world.now + offset
+        payload = sim.board_sent.get(h.id) or {}
+        if (h.status_dict() or {}).get("t") != now or payload.get("t") != now:
+            errors.append(("clock_skew", f"{h.id} 状态或下发时间未对齐本机时钟 {now}"))
+        # 模拟只有一个已登记项目，任务数远低于裁剪上限。按源表核对，整批丢失也能发现。
+        home = host_caps(h.cfg).home
+        jobs = payload.get("jobs") or {}
+        for (project, name), src in sim.world.last_board_deps["jobs"].items():
+            if src.get("host") == h.id or src.get("home") == home:
+                continue
+            entry = jobs.get(project, {}).get(name)
+            if entry is None:
+                errors.append(("clock_skew", f"{h.id} 缺少跨机任务 {project}/{name}"))
+                continue
+            for field, wire in (("eta", "e"), ("st_t", "st"), ("t1", "t1")):
+                value = src.get(field)
+                if value is None:
+                    continue
+                got = entry.get(wire)
+                if got is None or abs(got - offset - value) > (30 if wire == "e" else 0.5):
+                    errors.append(("clock_skew", f"{h.id} {project}/{name} {field}={value} 偏移 {offset}，收到 {got}"))
+    return errors
+
+
+def check_stale_peer(sim: Any) -> list[tuple[str, str]]:
+    """模拟首行已认领、状态过期但待办还在宽限期的竞争窗口。"""
+    if not sim.stale_peer:
+        return []
+    reader, owner, name, att, raced = sim.stale_peer
+    w, hid = reader.worker, owner.id
+    q = sim.queues[0].q
+    errors = []
+    if any(hid in table for table in (w.peer_st, w.peer_by, w.peer_ends, w.shared_peers(q))):
+        errors.append(("stale_peer", f"{reader.id} 仍使用过期的 {hid} 容量、用量或结束时刻"))
+    if not any(h == hid and name in lane["jobs"] for h, _, _, lane in w.peer_todo):
+        errors.append(("stale_peer", f"{hid} 的 {name} 在待办宽限期内丢失"))
+    if any(j.get("host") == hid or j["name"] == name for lane in w.plan["lanes"] for j in lane["jobs"]):
+        errors.append(("stale_peer", f"{reader.id} 向陈旧主机排期或重排了在跑的 {name}"))
+    if att is not None or not raced or not any(host == hid and n == name for _, host, _, n in w.shared_claims_active):
+        errors.append(("shared_claim_exclusive", f"{reader.id} 未认出 {hid} 对 {name} 的在跑认领"))
+    return errors
+
+
+def check_borrow_reclaim(sim: Any) -> list[tuple[str, str]]:
+    """机主回到卡 0，逐卡检查退让、冷却和恢复；虚拟进程表独立记录自然退出。"""
+    if sim.reclaim_at is None:
+        return []
+    h = sim.borrower
+    card = f"GPU-{h.id}-0"
+    blocked = sim.world.now - sim.reclaim_at < h.m.GUEST_QUIET_S
+    owners = h.status_dict()["room"]["owner"]
+    errors = []
+    if set(owners) != ({card} if blocked else set()):
+        errors.append(("borrow_reclaim", f"{h.id} 退让卡 {owners} 与机主回卡时间 {sim.reclaim_at} 不符"))
+    if blocked and any(j["host"] == h.id and card in j["gpus"] for j in sim.last_launched):
+        errors.append(("borrow_reclaim", f"{h.id} 回抢或冷却期仍向 {card} 放行新任务"))
+    alive = {pid for pid, job in sim._live_pids.items() if job["host"] == h.id}
+    if alive != {j["pid"] for j in _running_entries(h) if not j.get("killing")}:
+        errors.append(("borrow_reclaim", f"{h.id} 机主回卡打断了仍存活的任务"))
+    return errors
+
+
 ALL_CHECKS = (
     check_shared_claim_exclusive,
     check_dep_order_guard,
     check_plan_dep_block_consistent,
     check_queue_row_conservation,
     check_alert_key_unique,
+    check_clock_skew,
+    check_stale_peer,
+    check_borrow_reclaim,
 )
 
 
 def check_invariants(sim: Any) -> list[tuple[str, str]]:
-    """执行全部 5 条调度不变量检查，返回 [(invariant_name, detail), ...]。"""
+    """执行全部调度不变量检查，返回 [(invariant_name, detail), ...]。"""
     found: list[tuple[str, str]] = []
     for fn in ALL_CHECKS:
         found.extend(fn(sim))
@@ -469,7 +548,7 @@ def check_invariants(sim: Any) -> list[tuple[str, str]]:
 
 
 def assert_invariants(sim: Any) -> None:
-    """校验当前模拟状态满足全部 5 条调度不变量；违例时抛出带种子、步号与最小场景摘要的 InvariantViolation。"""
+    """校验当前模拟状态满足全部调度不变量；违例时抛出带种子、步号与最小场景摘要的 InvariantViolation。"""
     found = check_invariants(sim)
     if not found:
         return

@@ -1,4 +1,4 @@
-"""确定性模拟与 5 条调度不变量回归测试（Part of #897 T4）。
+"""确定性模拟与调度不变量回归测试（Part of #897 T4）。
 
 包含：
 1. SimInvariantsUnitTest（SmallTest）：故意注入违例状态，验证 assert_invariants() 精准拦截并打印 seed 与违例详情；
@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import io
+import json
+from pathlib import Path
 import unittest
 
 from labmon.worker import pure as WP
 from tests import run as runner
+from tests.fixtures import touch_changed
 from tests.sim import (
     CI_FIXED_SEEDS,
     InvariantViolation,
@@ -52,7 +55,7 @@ def _minimal_sim(case: unittest.TestCase, seed: int = 77) -> tuple[SimContext, o
 
 
 class SimInvariantsUnitTest(SmallTest):
-    """验证 5 条核心调度不变量对违例状态的精准拦截与种子/摘要报告。"""
+    """验证核心调度不变量对违例状态的精准拦截与种子/摘要报告。"""
 
     def test_catches_shared_claim_double_owner_violation(self) -> None:
         sim, s1, s2, qh = _minimal_sim(self, seed=101)
@@ -138,6 +141,100 @@ class SimInvariantsUnitTest(SmallTest):
         with self.assertRaises(InvariantViolation) as cm2:
             assert_invariants(sim)
         self.assertIn("重复键", str(cm2.exception))
+
+
+    def test_claim_pid_and_orphan_current(self):
+        sim, h, _, qh = _minimal_sim(self)
+        qh.running("a", host=h.id, pid=91001, attempt=1)
+        with self.assertRaisesRegex(InvariantViolation, "有认领但无运行者"):
+            assert_invariants(sim)
+        h.worker.running["k"] = dict(q=qh.q, project="p1", name="a", attempt=1, pid=91002)
+        with self.assertRaisesRegex(InvariantViolation, "shared_claim_exclusive"):
+            assert_invariants(sim)
+
+
+class SimFaultTest(MediumTest):
+    """从固定种子的真实 tick 结果逐项破坏时序与认领，避免故障注入空跑。"""
+
+    def _scenario(self):
+        sim = SimContext(12, case=self)
+        sim.build_random_scenario()
+        sim.run_step(1)
+        return sim
+
+    def test_clock_converted_twice(self):
+        sim = self._scenario()
+        target, = sim.standalone_hosts
+        eta = sim.board_sent[target.id]["jobs"]["p1"]["j1"]
+        eta["e"] += target._clock_skew
+        with self.assertRaisesRegex(InvariantViolation, "clock_skew"):
+            assert_invariants(sim)
+
+    def test_clock_missing_remote_jobs(self):
+        sim = self._scenario()
+        target, = sim.standalone_hosts
+        sim.board_sent[target.id]["jobs"].clear()
+        with self.assertRaisesRegex(InvariantViolation, "缺少跨机任务"):
+            assert_invariants(sim)
+
+    def test_clock_pending_observation(self):
+        sim = self._scenario()
+        target, = sim.standalone_hosts
+        # 同盘两台都过了新鲜期，待办仍有效，看板须下发最后观测时刻。
+        for h in sim.shared_hosts:
+            st = h.status_dict()
+            st["t"] -= WP.STALE_S + 1
+            touch_changed(Path(h.worker.p.status), json.dumps(st))
+        _, sim.board_sent = sim.world.board_round()
+        assert_invariants(sim)
+        pending = sim.board_sent[target.id]["jobs"]["p1"]["j1"]
+        pending["st"] -= target._clock_skew
+        with self.assertRaisesRegex(InvariantViolation, "st_t"):
+            assert_invariants(sim)
+
+    def test_stale_capacity_and_active_claim(self):
+        sim = self._scenario()
+        reader, owner, *_ = sim.stale_peer
+        stale = owner.status_dict()
+        self.assertTrue(stale["shared_room"])
+        reader.worker.peer_st[owner.id] = stale
+        with self.assertRaisesRegex(InvariantViolation, "stale_peer"):
+            assert_invariants(sim)
+        del reader.worker.peer_st[owner.id]
+        reader.worker.shared_claims_active.clear()
+        with self.assertRaisesRegex(InvariantViolation, "shared_claim_exclusive"):
+            assert_invariants(sim)
+
+    def test_reclaim_does_not_preempt_running_and_releases_after_quiet(self):
+        sim = self._scenario()
+        h = sim.borrower
+        job = next(j for j in h.worker.running.values() if j["name"] == "j1")
+        # 私有清单只许用卡 0，卡 1 即使先空出来也不能误算恢复。
+        qh = sim.world.queue("p1", "resume", ["resume|echo x # gpus=1 vram=4 est_min=3"], on=h)
+        sim.queues.append(qh)
+        reg = Path(h.worker.p.queues, qh.q["key"] + ".json")
+        touch_changed(reg, json.dumps(dict(json.loads(reg.read_text(encoding="utf-8")), gpus=[0])))
+        sim.run_step(2)
+        self.assertIs(h.worker.running[job["key"]], job)
+        self.assertIn("resume", [r["name"] for r in h.status_dict()["waiting"]])
+        job["killing"] = {"kind": "term"}
+        with self.assertRaisesRegex(InvariantViolation, "borrow_reclaim"):
+            assert_invariants(sim)
+        del job["killing"]
+        sim.run_step(3)
+        self.assertIn(job["gpus"][0], h.status_dict()["room"]["owner"])
+        sim.last_launched.append(dict(host=h.id, gpus=job["gpus"]))
+        with self.assertRaisesRegex(InvariantViolation, "冷却期"):
+            assert_invariants(sim)
+        for step in range(4, 9):
+            sim.run_step(step)
+            if sim.world.now - sim.reclaim_at >= h.m.GUEST_QUIET_S:
+                break
+            self.assertIn("resume", [r["name"] for r in h.status_dict()["waiting"]])
+        self.assertGreaterEqual(sim.world.now - sim.reclaim_at, h.m.GUEST_QUIET_S)
+        self.assertFalse(h.status_dict()["room"]["owner"])
+        resumed, = [j for j in sim.last_launched if j["name"] == "resume"]
+        self.assertEqual((resumed["host"], resumed["gpus"]), (h.id, job["gpus"]))
 
 
 class SimFixedSeedsTest(MediumTest):

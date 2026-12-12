@@ -15,17 +15,8 @@ from . import keepalive as _K
 from . import deps as _DP
 from . import osutil as _OS
 from . import pure as _P
-from .pure import person_use
-
-def card_share(ngpu, vram, excl, card, ncards):
-    """一个任务占几张卡（公平份额按它记 GPU 用量）：独占卡算整卡，独占整机算这台全部的卡，同卡并行的按显存估计值（GiB）
-    占卡总显存（card，GiB；不知道卡显存或未写 vram= 导致 vram<=0 时算整卡，#889）的比例；不用卡的为 0。"""
-    if excl == "host":
-        return float(max(ngpu, ncards))
-    if not ngpu:
-        return 0.0
-    return float(ngpu) if excl == "gpu" or not card or not vram or vram <= 0 else ngpu * min(1.0, vram / card)
-
+from .pure import _fin as _num_ok, fits_before, person_use
+from .pure import card_share  # noqa: F401 — 供推演和包入口复用
 
 def wait_gpu_projs(reqs):
     """提取待调度请求/等待项中参与 GPU 竞争的项目集合（非占位、未被 held/dep 挡住且 ngpu > 0 或 excl == "host"，#797）。
@@ -173,12 +164,6 @@ class DecayAcc:
         return usage(self.late, t, self.hl, {p: v * f for p, v in self.s.items()})
 
 
-def fits_before(t, dur_min, until, m=_C.DUR_MARGIN):
-    """回填与截止：从 t 起跑、预计 dur_min 分钟（再乘 m）能在 until 前跑完。不知道时长或 until 的不算。
-    回填按预计时长 × DUR_MARGIN；截止前的准入传已含余量的 cut（duration 的 cut，cut_min）、m=1（#139）。"""
-    return until is not None and dur_min is not None and t + dur_min * m * 60 <= until
-
-
 def cut_min(x):
     """place 认的任务 x 截止前的准入用的时长（分钟，已含余量；job_spec 的 cut）：不知道为 None。"""
     return x["cut"] if "cut" in x else x["dur"] and x["dur"] * _C.DUR_MARGIN
@@ -192,7 +177,7 @@ def acct_job(x, cs, t, t1, cap, cards=()):
          "vram": {c["uuid"]: x["vram"] * 1024 for c in cs}, "ram": x["ram"], "cpu": float(cpu_give(x["cpus"], cap, x["ngpu"], cards)),
          "excl": excl, "tag": x["tag"], "hold": x["hold"], "ngpu": x["ngpu"], "use": {}, "cards": x["cards"]}
     u = x.get("util")
-    if not x["hold"] and x["ngpu"] > 0 and isinstance(u, (int, float)) and not isinstance(u, bool) and math.isfinite(u) and u > 0:
+    if not x["hold"] and x["ngpu"] > 0 and _num_ok(u) and u > 0:
         d["util"] = float(u)
     if not x["hold"] and is_hint_src(x.get("ram_src")):
         d["ram_src"] = x["ram_src"]
@@ -224,15 +209,11 @@ def vram_tail_min(hist, r):
     done = _vram_tail_done(hist, r)
     if not done:
         return None
-    ts = [float(h["v_tail"]) for h in done if isinstance(h.get("v_tail"), (int, float)) and not isinstance(h.get("v_tail"), bool) and math.isfinite(h["v_tail"])]
+    ts = [float(h["v_tail"]) for h in done if _num_ok(h.get("v_tail"))]
     return min(ts) if len(ts) == len(done) and ts and min(ts) > _C.VRAM_REL_S / 60.0 + 1e-6 else None
 
 
 _UTIL_UNSET = object()
-
-
-def _num_ok(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def card_util_load(jobs, u):
@@ -1219,7 +1200,7 @@ def _place(x, S, t, pre=None):
     w = lambda code, **kw: why_of(S, code, **kw)
     S["code"] = None
     S["flex"] = None
-    if x["hold"] and not x["ngpu"]:
+    if x["hold"]:
         return [], None, False
     eff_excl = _P.effective_excl(x.get("ngpu"), x.get("excl"), x.get("share_gpu"))
     if eff_excl != x.get("excl"):
@@ -1228,8 +1209,7 @@ def _place(x, S, t, pre=None):
         x = dict(x, src=x["src"] + "，超过整卡按整卡算")          # 原因里写明
     cut = S["cut"]
     why = (x.get("miss") or nofit(x, S)
-           or (w("cut") if cut and (t >= cut[0] or (cut_min(x) is None and not cut[1]) or (cut_min(x) is not None and not fits_before(t, cut_min(x), cut[0], 1)))
-               else None)
+           or (w("cut") if cut and _P.cut_block(t, cut, cut_min(x)) else None)
            or tag_full(x, S) or (pre() if pre else None))
     if why:                                   # 缺文件、放不下、截止前跑不完、tag 到上限、在拷本地依赖、内存闸门：走不到留卡这一步，留着的也放掉
         S["holds"].pop(x["key"], None)
@@ -1295,7 +1275,7 @@ def _person_weight(pol, pk):
     if pk is None:
         return 1.0
     v = (pol.get("pw") or {}).get(pk, 1.0)
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+    if _num_ok(v) and v > 0:
         return float(v)
     return 1.0
 
@@ -2167,7 +2147,7 @@ def peak_rows(rows, f, full=None):
 def rec_conc(h):
     """一条用量记录跑的时候同卡平均有几条 labmon 任务（含自己，measure 记的 conc，#67；不用卡或未记录时为 None）。"""
     c = h.get("conc")
-    if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) and c > 0:
+    if _num_ok(c) and c > 0:
         return float(c)
     return None
 
@@ -2442,9 +2422,9 @@ def fallback_run_end(j, now, hist, host=None, model=None, pol=None, sus=0.0):
         return None
     d_min = fallback_run_dur(hist, j.get("project"), host=host, model=model, pol=pol)
     t0 = j.get("t0")
-    if not isinstance(t0, (int, float)) or isinstance(t0, bool) or not math.isfinite(t0):
+    if not _num_ok(t0):
         return now + d_min * 60.0
-    sus_v = float(sus) if (isinstance(sus, (int, float)) and not isinstance(sus, bool) and math.isfinite(sus)) else 0.0
+    sus_v = float(sus) if _num_ok(sus) else 0.0
     end = float(t0) + sus_v + d_min * 60.0
     if end > now:
         return end
@@ -2736,7 +2716,46 @@ def gpu_slack(cards, jobs, th, cap, hist=None, env_of=None, resets=None):
         "近 1 分钟 %.0f%% 的周期被限流" % thr if thr is not None else "近 1 分钟被限流的周期过了门槛", th.get("for", 0) // 60), "bound": bound}
 
 
+def cut_source(d):
+    return d and "%s；%s" % (d["cut_src"], d["src"])
+
+
+def override_reason(overrides, r, now, kinds, dur=(None, None), block=None):
+    """给纯判定命中的指令补上说明；真放行与 fit 只在时长、时钟和瞬态退让的来源上有别。"""
+    d, why = dur
+    project = r.get("project")
+    o = _P.override_hit(overrides, project, None if _C.is_hold(r.get("name")) else now, d, kinds=kinds, guest_block=block)
+    if not o:
+        return None
+    k = o["kind"]
+    if k == "drain":
+        return k, "主机 drain 中（%s）" % _C.ovr_text(o)
+    if k == "pause":
+        return k, "项目 %s 暂停中（%s）" % (project, _C.ovr_text(o))
+    if k == "guest":
+        ps = _P.guest_projects(o)
+        return k, "借来的主机只给 %s 用" % "、".join(ps) if ps and project not in ps else block
+    lab, at = _C.deadline_name(o), _C.now_str(o["at"])[5:16]
+    if now >= o["at"]:
+        return k, "%s %s 已到，不再放行" % (lab, at)
+    if d is None:
+        return k, "%s %s 前：没有估时，不放行" % (lab, at)
+    return k, "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
+
+
 class SchedMixin:
+    def local_home(self):
+        """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
+        return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
+
+    def shared_root(self):
+        """当前主机对任务可见的共享盘根路径（唯一口径，#721/#739）：
+        显式指定 LABMON_SHARED_ROOT（如 Colab 临时 Agent 的 --drive-root）时优先返回，保留本地盘 worker 状态隔离；
+        否则独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
+        explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
+        if explicit:
+            return explicit
+        return "" if self.local_home() else _C.DATA_ROOT
 
     def local_cards(self):
         """并行清单往上加行能往哪几张卡放（#43）：(卡号列表, None)，或 (None, 不加的原因)。与 fit 同一条规则（gpu_slack）：容器在限流不加；
@@ -2944,7 +2963,7 @@ class SchedMixin:
                          "gpus": j["gpus"], "vram": a["vram"], "ram": a["ram"], "cpu": a["cpu"], "excl": j.get("excl"), "tag": j.get("tag"),
                          "ram_src": (j.get("est") or {}).get("ram_src"), "ram_shrunk": a["ram_shrunk"],
                          **({"ram_no_shrink": True} if ram_job_oom_locked(j, m) else {}),
-                         **({"util": float(j_util)} if isinstance(j_util, (int, float)) and not isinstance(j_util, bool) and math.isfinite(j_util) and j_util > 0 else {}),
+                         **({"util": float(j_util)} if _num_ok(j_util) and j_util > 0 else {}),
                          **({"vrel": j["vrel"]} if j.get("vrel") else {}),
                          "hold": _C.is_hold(j["name"]), "ngpu": j.get("ngpu", 1), "use": ju, "cards": self.job_cards(j), "gang": j.get("gang"),
                          "c_spans": [list(s) for s in (ju.get("c_spans") or ())]})
@@ -3014,7 +3033,7 @@ class SchedMixin:
 
     def model(self):
         """这台的 GPU 型号（时长只认同型号的记录）；看不到卡为 None。"""
-        return ((self.info.get("gpus") or [{}])[0]).get("name")
+        return _P.gpu_model(self.info)
 
     def req_dur(self, r, k=None, src=False, cut=False):
         """请求或运行中任务的预计时长（分钟，duration；估不出为 None）：清单任务取 queue_durs 算好的（按 k_now），单元现算（k 为 1）；
@@ -3034,7 +3053,7 @@ class SchedMixin:
             d = self.durs.get(_C.lane_key(r), {}).get(r["name"])
         else:
             d = self.dur_k(r)(k)
-        why = d and ("%s；%s" % (d["cut_src"], d["src"]) if cut else d.get("src"))
+        why = cut_source(d) if cut else d and d.get("src")
         d = d and d[f]
         if _C.is_hold(r["name"]) and r.get("project") and _DP.dep_keys(r):
             t0 = r.get("t0") or _C.time.time()
@@ -3065,7 +3084,7 @@ class SchedMixin:
             except OSError:
                 continue
             c = self.qlists.get(q["key"])
-            lists[q["key"]] = c if c and c[0] == m else (m, [(n, _Q.hints(cmd)) for n, cmd in _Q.list_jobs(q)])
+            lists[q["key"]] = c if c and c[0] == m else (m, [(n, _Q.row_hints(n, cmd)) for n, cmd in _Q.list_jobs(q)])
         self.qlists = lists
         for j in self.running.values():
             k = _C.lane_key(j)
@@ -3111,8 +3130,7 @@ class SchedMixin:
     def k_now(self):
         """此刻放一个新任务会遇到几条同卡的 labmon 任务（含自己）：最空的那张卡上在跑的（占位任务不算）+ 1；没有卡为 1。
         清单任务写进状态的预计时长、截止前的准入（req_dur）按它挑同类记录（duration 的 k，#67；准入在选卡前判截止，按最空的卡）。"""
-        cards = [g["uuid"] for g in self.info.get("gpus") or []]
-        return min((1 + sum(1 for j in self.running.values() if not _C.is_hold(j["name"]) and u in (j.get("gpus") or [])) for u in cards), default=1)
+        return _P.k_now(self.info.get("gpus") or (), self.running.values())
 
     def k_of(self, j):
         """运行中任务自己的同卡并行数（含自己）：measure 记的 use.conc（按时间加权，与用量行的 conc 同口径，duration 挑记录比的就是它）；
@@ -3133,12 +3151,12 @@ class SchedMixin:
         for h, st in sorted((getattr(self, "peer_st", None) or {}).items()):
             if not isinstance(st, dict):
                 continue
-            pm = (((st.get("info") or {}).get("gpus") or [{}])[0]).get("name")
+            pm = _P.gpu_model(st.get("info") or {})
             for j in st.get("running") or ():
                 if not isinstance(j, dict) or not j.get("name") or _C.is_hold(j["name"]):
                     continue
                 pv = j.get("prog_min")
-                if isinstance(pv, (int, float)) and not isinstance(pv, bool) and math.isfinite(pv) and pv > 0:
+                if _num_ok(pv) and pv > 0:
                     m = round(float(pv))
                     if m >= 1:
                         out.setdefault((j.get("project"), _C.base_name(j["name"])), []).append((j["name"], m, pm) if with_model else (j["name"], m))
@@ -3235,7 +3253,7 @@ class SchedMixin:
         pw_raw = d.get("person_weight") if isinstance(d.get("person_weight"), dict) else {}
         pw = {}
         for k, v in pw_raw.items():
-            if k and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 0 < v <= 1000:
+            if k and _num_ok(v) and 0 < v <= 1000:
                 fv = float(v)
                 if abs(fv - 1.0) >= 1e-9:
                     pw[str(k)] = fv
@@ -3321,8 +3339,7 @@ class SchedMixin:
 
     def cards(self, ngpu, vram_gib, excl):
         """这台主机上一个任务占几张卡（card_share；卡的总显存取这台最小的那张）。"""
-        gs = self.info.get("gpus") or []
-        return card_share(ngpu, vram_gib, excl, min((g.get("total") or 0) for g in gs) / 1024 if gs else None, len(gs))
+        return _P.host_cards(self.info, ngpu, vram_gib, excl)
 
     def job_cards(self, j):
         """运行中任务占几张卡（cards）：按所用的卡数、显存估计值与独占算。份额、快照与用量记录共用。"""

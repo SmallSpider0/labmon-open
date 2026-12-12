@@ -176,35 +176,12 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             self.ka_why = "不接管保活（Windows 独立主机）" if _OS.is_windows() else "不接管保活（自动接入的组员服务器）"
         self.ka_ev = os.path.join(keepalive_demo, "keepalive", "events.log") if keepalive_demo else None   # ka.sh 记的停启与调用者
 
-    def local_home(self):
-        """当前 worker 是否运行在本机独立盘模式（环境变量 LABMON_STANDALONE=1、构造参数或 sched.json 下发）。"""
-        return bool(getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False))
-
-    def shared_root(self):
-        """当前主机对任务可见的共享盘根路径（唯一口径，#721/#739）：
-        显式指定 LABMON_SHARED_ROOT（如 Colab 临时 Agent 的 --drive-root）时优先返回，保留本地盘 worker 状态隔离；
-        否则独立本机盘主机返回空串，共享盘主机返回 DATA_ROOT。"""
-        explicit = (os.environ.get("LABMON_SHARED_ROOT") or "").strip()
-        if explicit:
-            return explicit
-        return "" if (getattr(self, "standalone", False) or getattr(self, "_sched_standalone", False)) else _C.DATA_ROOT
-
     def allow_shared_gpu(self):
         """是否允许外部活跃占卡时按剩余显存共享放行（缺省 False：默认整卡暂停放新任务，#114）。"""
         return bool(getattr(self, "_allow_shared_gpu", False))
 
     def allowed_projects(self, pol=None):
-        """自动接入的组员服务器项目白名单硬隔离（#224）：
-        - sched.json 下发了 allowed_projects 列表时仅放行列表内项目；显式下发 None（管理员持有人）时不限；
-        - 启动带 LABMON_RESTRICT_PROJECTS=1 但尚未收到带 allowed_projects 的 sched.json 时 fail-closed（返回空集），
-          防止借用归还/换人后的空窗期偷跑前任遗留队列。"""
-        p = self.policy() if pol is None else pol
-        if "allowed_projects" in p:
-            ap = p.get("allowed_projects")
-            return set(ap) if isinstance(ap, list) else None
-        if getattr(self, "restrict_projects", False):
-            return set()
-        return None
+        return _P.allowed_projects(self.policy() if pol is None else pol, self.restrict_projects)
 
     # ---- 日志与事件 ----
     def wlog(self, msg):
@@ -281,39 +258,16 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         lasting：只看持久的挡法（截止、drain、pause、借来的主机只给别的项目用），跳过对方此刻超出预留（guest_block）：
         推演（forecast 排除哪些队列）用它，此刻才有的原因推演不模拟（#25）；真放行看全部。"""
         if not kinds:
-            allowed = self.allowed_projects()
-            if allowed is not None and r.get("project") not in allowed:
-                return "owner", "项目 %s 不在当前持有人允许范围内，拒绝放行" % (r.get("project") or "?")
-        deadlines = sorted((o for o in self.ovr if o["kind"] == "deadline" and o.get("at")),
-                           key=lambda o: (o["at"], o.get("target") in ("borrow", "lease")))
-        dl_idx = 0
-        for o in self.ovr:
-            if kinds and o["kind"] not in kinds:
-                continue
-            if o["kind"] == "drain":
-                return "drain", "主机 drain 中（%s）" % _C.ovr_text(o)
-            if o["kind"] == "guest":
-                ps = [x for x in (o.get("target") or "").split(",") if x]
-                if ps and r["project"] not in ps:
-                    return "guest", "借来的主机只给 %s 用" % "、".join(ps)
-                why = None if lasting else self.guest_block()
-                if why:
-                    return "guest", why
-            if o["kind"] == "deadline" and o.get("at") and not _C.is_hold(r.get("name")):
-                o = deadlines[dl_idx]
-                dl_idx += 1
-                (d, why), lab, at = self.req_dur(r, src=True, cut=True), _C.deadline_name(o), _C.now_str(o["at"])[5:16]
-                if _C.time.time() >= o["at"]:
-                    return "deadline", "%s %s 已到，不再放行" % (lab, at)
-                if d is None:
-                    if o.get("target") in ("borrow", "lease"):   # 约定归还与外租短租机到点前没估时的照常放，到点后一律不放（续租会重启容器，不放）
-                        continue
-                    return "deadline", "%s %s 前：没有估时，不放行" % (lab, at)
-                if not _S.fits_before(_C.time.time(), d, o["at"], 1):
-                    return "deadline", "%s %s 前跑不完（估 %.0f 分钟 = %s）" % (lab, at, d, why)
-            if o["kind"] == "pause" and o.get("target") == r["project"]:
-                return "pause", "项目 %s 暂停中（%s）" % (r["project"], _C.ovr_text(o))
-        return None
+            hit = _P.project_hit(self.allowed_projects(), r.get("project"))
+            if hit:
+                return hit
+        if not self.ovr:
+            return None
+        dur = (None, None)
+        if (not kinds or "deadline" in kinds) and not _C.is_hold(r.get("name")) and any(o["kind"] == "deadline" and o.get("at") for o in self.ovr):
+            dur = self.req_dur(r, src=True, cut=True)
+        block = self.guest_block() if not lasting and (not kinds or "guest" in kinds) and self.guest() else None
+        return _S.override_reason(self.ovr, r, _C.time.time(), kinds, dur, block)
 
     def _arm_kill(self, j, requeue, actor, now, kind):
         """登记终止/清理宽限状态（全仓唯一构造入口，stop_job/void_job/begin_kill 共用），供 poll_kills 在 KILL_GRACE_S 后自动升级 SIGKILL（#889）。"""
@@ -982,10 +936,6 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         self.event("grant", "放行 %s 的单元 %s（%s）%s" % (r["project"], r["name"], "，".join("GPU %d" % c["i"] for c in gpus) or "不用 GPU", extra),
                    name=r["name"], project=r["project"])
 
-    def lane(self, k):
-        """这条清单（队列 key）此刻在跑的任务（并行清单有几个，#147），按开跑先后。"""
-        return sorted((j for j in self.running.values() if _C.lane_key(j) == k), key=lambda j: j["t0"])
-
     def par_level(self, k, now):
         """这条清单（队列 key）近 PAR_REFILL_S 同时跑到过的行数（#176）：在跑的少于它时再放一行是补位（跑完空出的格），不是往上加；过期了为 0。"""
         n, t = self.par_hi.get(k, (0, 0))
@@ -1400,19 +1350,19 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             old_info = old.get("info") if isinstance(old.get("info"), dict) else {}
             old_st = old_info.get("started")
             self._prev_started = (float(old_st)
-                                  if isinstance(old_st, (int, float)) and not isinstance(old_st, bool) and math.isfinite(old_st) and old_st > 0 else None)
+                                  if _P._fin(old_st) and old_st > 0 else None)
             old_mem = old_info.get("mem") if isinstance(old_info.get("mem"), dict) else {}
             old_oom = old_mem.get("oom_kill")
             # 独立于短期 fresh 恢复上次 oom_kill 计数基线：重启首轮即可检出停机期间或导致 worker 被杀的容器 OOM（#873）
             self.failcnt_oom = (int(old_oom)
-                                if isinstance(old_oom, (int, float)) and not isinstance(old_oom, bool) and math.isfinite(old_oom) and old_oom >= 0 else None)
+                                if _P._fin(old_oom) and old_oom >= 0 else None)
             rm_all = old.get("room") if isinstance(old.get("room"), dict) else {}
             rm_old = rm_all if fresh else {}
             self.ram_shrink_hi = bool(rm_old.get("ram_shrink_hi")) or (rm_old.get("ram_shrink_off") == "物理内存水位偏高")
             # 容器 OOM 禁缩冷却长达 RAM_OOM_COOL_S（6h），独立按截止时间恢复且封顶至 now + RAM_OOM_COOL_S，不受短期 STATUS_STALE_S 门控（#873）
             ou = rm_all.get("ram_oom_until")
             self.ram_oom_until = (min(float(ou), now_t + _C.RAM_OOM_COOL_S)
-                                  if isinstance(ou, (int, float)) and not isinstance(ou, bool) and math.isfinite(ou) and ou > now_t else 0.0)
+                                  if _P._fin(ou) and ou > now_t else 0.0)
             if fresh:
                 for g in (old.get("info") or {}).get("gpus") or []:
                     if isinstance(g, dict) and g.get("uuid") and g.get("unacct_busy"):
@@ -1477,6 +1427,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
         if gone:
             job["state_gone"] = True
         job["excl"] = old.get("excl", job["excl"])
+        job = _P.normalize_hold(name, job)
         if job.get("excl") is None and (job.get("ngpu") or 0) >= 2:
             job["share_gpu"] = True
         # 停止/人工终止/作废请求已发时收尾照原规则记；但 orphan 孤儿清理绝不置 stopping=True，避免重启后把正常完赛任务误重排（#889）
@@ -1623,28 +1574,24 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
                     if os.path.exists(base + ext):
                         os.remove(base + ext)
                 continue
-            if ok:                                # 上一个 worker 放行过：接着盯并严格保留原独占模式（防升级接管旧版多卡单元被新默认误作废，#889）
+            if ok:                                # 上一个 worker 放行过：接着盯，非占位单元保留原独占模式（防升级接管旧版多卡单元被新默认误作废，#889）
                 try:
                     ok_d = json.loads(ok)
                     gpus = ok_d.get("gpus", [])
                 except ValueError:
                     ok_d, gpus = {}, []
-                if "excl" in old:
-                    excl_eff = old["excl"]
-                elif isinstance(ok_d, dict) and "excl" in ok_d:
-                    excl_eff = ok_d["excl"]
-                else:
-                    raw_excl = r.get("excl")
-                    excl_eff = raw_excl if raw_excl in ("gpu", "host") else None
+                raw_excl = r.get("excl")
+                excl_eff = old.get("excl", ok_d.get("excl", raw_excl if raw_excl in ("gpu", "host") else None))
                 share_eff = bool(req.get("share_gpu") or (excl_eff is None and req["ngpu"] >= 2))
                 use = dict(old.get("use") or {})
                 use.pop("sus_on", None)
                 mport = ok_d.get("master_port") or old.get("master_port")
-                self.running[key] = dict(req, excl=excl_eff, share_gpu=share_eff, t0=os.path.getmtime(base + ".ok"), gpus=gpus, use=use,
-                                         est=old.get("est") or _S.estimate(self.hist, req, resets=getattr(self, "hist_resets", None)),
-                                         pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
-                                         io_sus=old.get("io_sus"), oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"),
-                                         killing=old.get("killing"), **({"master_port": mport} if mport else {}))
+                job = dict(req, excl=excl_eff, share_gpu=share_eff, t0=os.path.getmtime(base + ".ok"), gpus=gpus, use=use,
+                           est=old.get("est") or _S.estimate(self.hist, req, resets=getattr(self, "hist_resets", None)),
+                           pstart=old.get("pstart") if old.get("pstart") is not None else _C.pstart(pid),
+                           io_sus=old.get("io_sus"), oom0=old.get("oom0"), cpu_fit=old.get("cpu_fit"), ram_fit=old.get("ram_fit"),
+                           killing=old.get("killing"), **({"master_port": mport} if mport else {}))
+                self.running[key] = _P.normalize_hold(req["name"], job)
                 if old.get("killing") and old["killing"].get("kind") != "orphan":
                     self.running[key]["stopping"] = True
                 continue
@@ -1823,7 +1770,7 @@ class Worker(_K.KeepaliveMixin, _DP.DepsMixin, _S.SchedMixin, _FC.ForecastMixin,
             except (KeyError, TypeError, AttributeError) as e:
                 bad.append((f, e))
                 continue
-            if allowed is not None and proj not in allowed:
+            if _P.project_hit(allowed, proj):
                 seen_foreign.add(f)
                 if f not in self.foreign_reg:
                     self.foreign_reg.add(f)

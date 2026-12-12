@@ -12,6 +12,8 @@ from pathlib import PurePosixPath
 from . import osutil as _OS
 from . import pure as _P
 from .pure import (  # noqa: F401 — 经 common 与包顶层兼容导出
+    DUR_MARGIN,
+    CONC_MAX,
     DEPS_BOARD_STALE_S,
     DEP_STALE_S,
     GIB,
@@ -292,8 +294,6 @@ RATIO_SCALE_MIN_EST = 120.0  # 0 样本新清单回退「本项目」>1 放大�
 RATIO_SCALE_JUMP = 3.0   # 0 样本新清单手写估时相对项目历史估时中位数的跳变倍率门槛（且须超过项目历史实测中位数，#962）
 
 
-DUR_MARGIN = 1.2         # 回填与截止前（续租、约定归还）的准入：预计时长再乘这么多（估时偏一点是常事，跑不完这一格就白跑）；截止另与同类最长的一次取大（with_cut）
-
 
 CUT_EST_MARGIN = 1.5     # 截止前的准入：时长只来自清单估时或别的型号的记录时乘这么多（更没把握，#139）
 
@@ -329,8 +329,6 @@ PAR_GAIN_MIN_S = 900     # 调 par 提示（forecast.par_hints，#671 PR3）：�
 
 NEAR_TOL = 0.25          # 按同卡并行数挑记录（near）：与 k 按比例的差 |c − k| / k 在最接近的那条再多这么多以内算同一档（#138：1 条与 2 条并行分开）
 
-
-CONC_MAX = 12           # 按同卡并行数挑同类记录（duration 的 k）时封顶到这么多（推演里查表、缓存用）
 
 
 FORECAST_S = 7 * 86400   # 推演（simulate）往后排多远

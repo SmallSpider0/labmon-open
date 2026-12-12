@@ -3,14 +3,15 @@ import glob
 import json
 import math
 import os
-import types
+from copy import copy
 
 from . import common as _C
 from . import keepalive as _K
 from . import pure as _P
 from . import queue as _Q
 from . import sched as _S
-from . import core as _W
+from . import deps as _DP
+
 
 def known_lists(p):
     """fit 用：登记过的清单 [(主机, 队列, 清单行 list_jobs)]：本机（p）的在前，别的主机（共享 HOME 下的 hosts/*/queues）按主机名排在后面，
@@ -45,10 +46,6 @@ def fit_snapshot(st):
     ka_stuck = ka_st.get("stuck")
     ka_ctl = ka_st.get("ctl", True)
     u2i = {g["uuid"]: g["i"] for g in info.get("gpus") or [] if isinstance(g, dict) and g.get("uuid") and g.get("i") is not None}
-    ka = {}                                   # worker 放任务前先停的保活占的（加回卡的空闲）；停不了的（keepalive.stuck，#102/#889 逐卡判）不加回
-    for g in st.get("gpu_procs") or []:
-        if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
-            ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
     acct = lambda j, k: (j.get("acct") or {}).get(k) or 0.0
     mem_info = info.get("mem") if isinstance(info.get("mem"), dict) else {}
     jobs = [{"key": "run:%d" % i, "project": j.get("project"), "name": j["name"], "t0": j.get("t0"), "t1": None, "gpus": j.get("gpus") or [],
@@ -57,8 +54,13 @@ def fit_snapshot(st):
              **({"ram_no_shrink": True} if _S.ram_job_oom_locked(j, mem_info) else {}),
              "ngpu": len(j.get("gpus") or []), "use": j.get("use") or {}, "cards": 0.0} for i, j in enumerate(st.get("running") or [])]
     by = {j["name"]: j for j in jobs}
-    gp = [dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None) for g in st.get("gpu_procs") or []   # 独占的判断（intruders）要看卡上有谁；
-          if g.get("owner") != "keepalive" or ka_ctl is False or _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid")))]  # worker 停得了的保活放任务前先停，停不了的照算
+    ka, gp = {}, []
+    for g in st.get("gpu_procs") or []:
+        # 可停保活加回空闲显存，其余进程保留给独占判定。
+        if g.get("owner") == "keepalive" and ka_ctl is not False and not _K.ka_card_stuck(ka_stuck, u2i.get(g.get("uuid"))):
+            ka[g["uuid"]] = ka.get(g["uuid"], 0.0) + g["mb"]
+        else:
+            gp.append(dict(g, _j=by.get(g.get("job")) if g.get("owner") == "job" else None))
     unacct_set = set(room.get("unacct") or ())
     unacct_info = {g["uuid"]: {"mb": g.get("unacct_mb") or 0.0, "util": g.get("util"), "busy": True,
                                "why": g.get("unacct_why") or "外部（如宿主机）占卡"}
@@ -81,20 +83,28 @@ def fit_snapshot(st):
             "holds": {k: {"cards": list(v.get("cards") or []), "until": v.get("until")} for k, v in (room.get("holds") or {}).items() if isinstance(v, dict)},
             "owner": set(room.get("owner") or []), "unacct": unacct_set, "unacct_info": unacct_info,
             "who": "对方" if st.get("guest") else "labmon 之外的进程",
-            "kept": bool((st.get("guest") or {}).get("keep")), "cut": None, "brief": False, "gangs": {}, "gfirst": {},
+            "guest": bool(st.get("guest")), "kept": bool((st.get("guest") or {}).get("keep")), "cut": None, "brief": False, "gangs": {}, "gfirst": {},
             "gholds": {k: {"key": k, "gang": tuple(h["gang"]), "name": h.get("name"), "until": h.get("until"), "job": h["job"]}
                        for k, h in (room.get("gholds") or {}).items() if isinstance(h, dict) and h.get("gang") and isinstance(h.get("job"), dict)}}
 
 
+class _FitView(_S.SchedMixin):
+    """单次查询的只读视图。只读策略、同盘同行和依赖，不启动 Worker 或采样。"""
+
+    def __init__(self, p, info, standalone=False):
+        self.p, self.host, self.info = p, p.host, info
+        self.standalone, self.peer_t = standalone, -math.inf
+
+
 class FitHost:
-    """fit 眼里的一台主机：它的状态（status.json）拼成的快照（fit_snapshot），这次 fit 假设开的车道按 acct_job 记进快照再判下一行（与推演同一做法）。
-    请求拼法与临时指令借 Worker 的 job_spec、override_hit（只填它们要的 info、ovr、host），不另写。"""
+    """从状态还原资源，假设开的车道按 acct_job 记入快照后再判下一行。"""
 
     def __init__(self, host, st, hist, eta, resets=None, lists=None):
         self.host, self.st, self.hist, self.eta, self.resets, self.lists = host, st, hist, eta, resets, lists
-        self.w = object.__new__(_W.Worker)
-        self.w.host, self.w.info, self.w.ovr = host, st.get("info") or {}, st.get("overrides") or []
-        self.w.req_dur = lambda r, src=False, cut=False: ((r.get("cut"), r.get("cut_src")) if src else r.get("cut")) if cut else r.get("dur")   # override_hit 判截止前跑不跑得完要的时长与依据：fit 拼的请求里已有
+        self.info, self.ovr = st.get("info") or {}, st.get("overrides") or []
+        self.view = _FitView(_C.Paths(host), self.info, bool(st.get("standalone")))
+        self.pol = self.view.policy()
+        self.allowed = _P.allowed_projects(self.pol, os.environ.get("LABMON_RESTRICT_PROJECTS") == "1")
         self.S = fit_snapshot(st)
         u10 = st.get("util10") or {}
         self.cards = [dict(c, util=u10.get(c["uuid"])) for c in self.S["cards"]]
@@ -139,8 +149,7 @@ class FitHost:
 
     def live_cpu(self):
         """这台在跑满 CPU_LIVE_SHRINK_S 的实测峰值轨迹（供 estimate 的 cpu_shrink，与 worker 同口径）。"""
-        info = self.w.info or {}
-        return _S.live_cpu_rows(self.st.get("running") or (), self.S["cpu_cap"], info.get("gpus") or ())
+        return _S.live_cpu_rows(self.st.get("running") or (), self.S["cpu_cap"], self.info.get("gpus") or ())
 
     def req(self, q, n, cmd, project):
         """清单 q 里叫 n 的一行（命令 cmd）在这台上的样子：(请求 r, 资源估计 e, place 认的 x)。q 是别的主机上登记的，--gpus 限卡只在那台上算。"""
@@ -149,14 +158,16 @@ class FitHost:
             r["project"] = project
         e = _S.estimate(self.hist, r, live=self.live_cpu(), resets=self.resets)
         # 时长同真放行（queue_durs）：按此刻放一个新任务会遇到的同卡并行数（最空的那张卡，同 k_now；这次假设开的也算）与在跑同类的进度挑记录
-        kn = min((1 + sum(1 for j in self.S["jobs"] if not j["hold"] and c["uuid"] in j["gpus"]) for c in self.S["cards"]), default=1)
+        kn = _P.k_now(self.S["cards"], self.S["jobs"])
         d = _S.duration(self.hist, r, self.model(), kn, self.runs(r))
-        x = dict(self.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d)), key="fit:%s" % n, project=r["project"], cut_src=d and "%s；%s" % (d["cut_src"], d["src"]),
-                 allowed=q["gpus"] if q.get("_host") == self.host else None)
-        return r, e, x
+        return r, e, self.spec(r, e, d, q["gpus"] if q.get("_host") == self.host else None)
+
+    def spec(self, r, e, d, allowed):
+        x = _P.job_spec(self.info, r["name"], r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d))
+        return dict(x, key="fit:%s" % r["name"], project=r["project"], allowed=allowed, cut_src=_S.cut_source(d))
 
     def model(self):
-        return ((self.w.info.get("gpus") or [{}])[0]).get("name")
+        return _P.gpu_model(self.info)
 
     def runs(self, r):
         """这台在跑的同类（项目 + 去掉种子编号的名字）按进度估的总长（模块级 run_tot，与 worker 同口径；看板写来的 eta.json），不含它自己。"""
@@ -165,11 +176,14 @@ class FitHost:
         return [m for y, m in _S.run_tot(self.st.get("running") or [], self.eta.get("jobs") or {}, self.eta.get("t") or 0, prog).get((r["project"], _C.base_name(r["name"])), [])
                 if y != r["name"]]
 
+    def project_hit(self, project):
+        return _P.project_hit(self.allowed, project) or _S.override_reason(self.ovr, {"project": project}, None, ("drain", "guest", "pause"))
+
     def blocked(self, project):
-        """这台此刻不开新车道的整台原因：持久的临时指令挡住这个项目（drain、只给别的项目用、暂停，override_hit 的 lasting）、
+        """这台此刻不开新车道的整台原因：持有人限制项目、持久的临时指令挡住这个项目（drain、只给别的项目用、暂停，override_hit 的 lasting）、
         借来的主机上对方的内存或 CPU 超出预留、刚回落（真放行的 guest_block，状态的 guest.block）、容器在限流，
         以及真放行 place 的 pre 里挡整台的内存闸门与本地盘闸门（状态的 gate.on、disk_gate.on，#592）；没有为 None。"""
-        hit = self.w.override_hit({"project": project, "name": ""}, ("drain", "guest", "pause"), lasting=True)
+        hit = self.project_hit(project)
         if hit:
             return hit[1]
         if (self.st.get("gate") or {}).get("on"):
@@ -215,12 +229,7 @@ class FitHost:
                          **({"no_hold": pos["hold_host"]} if pos.get("hold_host") else {}),
                          "_why": wt.get("why") or "", "_bar": bool(pos.get("barrier")),
                          "_until": float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None})
-        w = object.__new__(_W.Worker)                     # 只为读这台的 sched.json 与同盘同行状态，不动 self.w
-        w.host, w.p, w.info = self.host, _C.Paths(self.host), self.w.info
-        w.standalone = bool(self.st.get("standalone"))
-        w.peer, w.peer_by, w.peer_st, w.peer_ends, w.peer_t = [], {}, {}, {}, -1e18
-        w.peer_fcache, w.peer_ret_cache, w.peer_reg_cache = {}, {}, {}
-        pol = w.policy()
+        w, pol = self.view, self.pol
         sh = self.st.get("share") or {}
         use = {k: float(v) for k, v in (sh.get("use") or {}).items() if isinstance(v, (int, float))}
         cuse = {k: float(v) for k, v in sh["cuse"].items() if isinstance(v, (int, float))} if isinstance(sh.get("cuse"), dict) else None
@@ -249,9 +258,8 @@ class FitHost:
                 if fut_runs:
                     cuse = _S.usage_cuse(fut_runs, t, pol["hl"], base=cuse, contended=True, default_min=_C.DEFAULT_CHARGE_MIN)
             contended = new_contended
-        focus = {o.get("target") for o in self.w.ovr if o.get("kind") == "focus"}
-        raw_st_t = self.st.get("t")
-        st_t = float(raw_st_t) if isinstance(raw_st_t, (int, float)) and not isinstance(raw_st_t, bool) and math.isfinite(raw_st_t) else None
+        focus = {o.get("target") for o in self.ovr if o.get("kind") == "focus"}
+        st_t = _P._num(self.st.get("t"))
         live_ram = _S.live_ram_peaks(
             self.st.get("running") or (), w.peer_st, pol, now=st_t,
             mem=(self.st.get("info") or {}).get("mem") if isinstance(self.st.get("info"), dict) else None,
@@ -284,7 +292,7 @@ class FitHost:
         利用率低的卡上在跑的任务被 CPU 卡住时不在那张卡上开（gpu_slack）。"""
         self.last_nofit = False
         why = self.blocked(x["project"])
-        hit = None if why else self.w.override_hit(x, ("deadline",), lasting=True)    # 续租、约定归还的截止前跑不完的不放（同真放行，按这一行的预计时长）
+        hit = None if why else _S.override_reason(self.ovr, x, t, ("deadline",), (x.get("cut"), x.get("cut_src")))    # 续租、约定归还的截止前跑不完的不放（同真放行，按这一行的预计时长）
         if why or hit:
             return None, why or hit[1]
         if "" in self.solo:
@@ -341,7 +349,7 @@ class FitHost:
         need, csrc = _S.cpu_need(x, S)
         if gpu:
             c = cs[0]
-            k = sum(c["uuid"] in j["gpus"] for j in S["jobs"] if not j["hold"]) + 1     # 与 worker 同口径：这台的型号、在跑同类按进度估的（eta.json）
+            k = _P.k_now([c], S["jobs"])     # 与 worker 同口径：这台的型号、在跑同类按进度估的（eta.json）
             d = _S.duration(self.hist, r, self.model(), k, self.runs(r))
             util = next(y["util"] for y in self.cards if y["uuid"] == c["uuid"])
             say = "卡 %s 可用 %.1f GiB，要 %.1f GiB（%s，含另留的 1 GiB）；近 10 分钟利用率 %s%s%s" % (
@@ -356,20 +364,26 @@ class FitHost:
         return say, None
 
 
+class _FitDeps(_DP.DepsMixin, _FitView):
+    """把本机也当作同行，读取它的其它清单；不改变调用方的路径。"""
+
+    def __init__(self, p, q, rows, hist, dep_miss):
+        super().__init__(copy(p), {})
+        self.p.status = None
+        self.ovr, self.running, self.hist = [], {}, hist
+        self.qlists = {q["key"]: (None, [(n, _Q.row_hints(n, c)) for n, c in rows])}
+        self.dep_miss, self.dead_deps, self._dead_deps_now, self._slot_deps = dep_miss, {}, None, {}
+
+
 def fit_deps(p, q, rows, hist, now):
-    """fit --list 判清单 q（行 rows：list_jobs）里写了依赖的行用的 Worker：与真放行同一份 dep_state（本机这条清单的标记、各主机状态的 todo、
-    算力池、用量记录与固有不可自愈死依赖传递闭包），之后 dep_block 判前置满没满足、dep_waiters 看谁在等哪一行（#144、#870）。只填这几处要的字段，不另写一套依赖判断；
-    状态文件都按别的主机读（这台自己的 status.json 也读：它的 todo 里有别的清单还会跑的行），并从本机新鲜状态还原 dep_miss 使 missing 判定与真放行一致。"""
-    w = object.__new__(_W.Worker)
-    w.host, w.p, w.info, w.ovr, w.running, w.hist = p.host, types.SimpleNamespace(status=None, returned=p.returned, deps_board=p.deps_board), {}, [], {}, hist
+    """从本机新鲜状态还原 dep_miss，按真放行的依赖闭包和推演的基础结束表判断。"""
     dep_miss = {}
     st, _ = fit_status(p, p.host, now)
     if st:
         for item in st.get("dep_miss") or ():
             if isinstance(item, (list, tuple)) and len(item) >= 3 and item[0] and item[1] and isinstance(item[2], (int, float)):
                 dep_miss[(item[0], item[1])] = float(item[2])
-    w.qlists, w.dep_miss, w.peer_t = {q["key"]: (None, [(n, _Q.hints(c)) for n, c in rows])}, dep_miss, -math.inf
-    w.dead_deps, w._dead_deps_now, w._slot_deps = {}, None, {}
+    w = _FitDeps(p, q, rows, hist, dep_miss)
     w.dep_state([q], now)
     w.ends = w.dep_base_ends()                # 与推演共用同一份基础依赖结束表：等待原因写“预计几点”（#166）
     return w
@@ -429,7 +443,7 @@ def fit(p, names, project=None):
             r = _Q.new_req("queue", None, proj, n)
             e = _S.estimate(hist, r, live=fh.live_cpu(), resets=resets)
             d = _S.duration(hist, r, fh.model())
-            x = dict(fh.w.job_spec(n, r, e, d and d["min"], cut=d and d["cut"], c_ref=_S.dur_c_ref(d)), key="fit:%s" % n, project=proj, cut_src=d and "%s；%s" % (d["cut_src"], d["src"]), allowed=None)
+            x = fh.spec(r, e, d, None)
         say, why = fh.open(r, e, x, now, bool(row))
         print("%s：%s%s" % (n, "可以开车道并行：" + say if say else why if "→" in why else why + " → 排在已有车道后面", where))
     return 0
@@ -479,7 +493,7 @@ def fit_list(p, root, jobs, project, hosts):
             continue
         running |= {j["name"] for j in st.get("running") or [] if os.path.normpath(os.path.join(j.get("root") or "", j.get("queue") or "")) == path}
         fh = FitHost(h, st, hist, fit_eta(hp), resets=resets, lists=lists)
-        hit = fh.w.override_hit({"project": q["project"], "name": ""}, ("drain", "guest", "pause"), lasting=True)
+        hit = fh.project_hit(q["project"])
         if hit or not fh.cards:
             skip[h] = "%s：%s" % (h, hit[1] if hit else "看不到 GPU")
         else:

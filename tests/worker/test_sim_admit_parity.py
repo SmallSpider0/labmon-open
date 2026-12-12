@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+from unittest import mock
 from pathlib import Path
 import re
 import tempfile
@@ -407,6 +410,17 @@ class SimAdmitParityMatrixTest(SmallTest):
         out_s, _ = self.m.simulate(NOW, copy.deepcopy(s_ext), qs, set(), None, pol=self.m.POLICY)
         self.assertFalse(any(e["name"] == "n2" and e["t0"] <= NOW + 1e-6 for e in out_s))
 
+    def test_room_wait_for_guest_recovery_past_deadline(self):
+        cut = (NOW + 60, False)
+        snap = self.m.sim_snapshot(_snap([_card(0)]), cut)
+        # 借用整机退让结束时已过截止，仍可恢复只等条件的占位任务。
+        room = self.m.shared_room(snap, [], NOW, cut, ext_reg=[int(NOW + 120), [], 0.0, 0.0, 1])
+        host = self.m._RoomHost(room)
+        hold = _spec("hold_1", hold=True, ngpu=0, dur=None)
+        self.assertIsNone(host.place(hold, NOW))
+        self.assertEqual(host.ready_at(hold, NOW, NOW + 300), (0, 120))
+        self.assertIsNone(host.ready_at(_spec("job", dur=None), NOW, NOW + 300))
+
     def test_cut_bar_retry_preserves_place_why_and_never_crashes_sim(self):
         # 48000/8000 异构双卡：大卡跑未知时长任务，新任务 10 GiB 单跑 10m 拼卡 40m，20m 后截止
         # 剔除大卡后在小卡上 place 返回 nofit_vram，_cut_bar_retry 必须保留非空 fail_why 而非 None，simulate 不得抛 TypeError
@@ -566,6 +580,198 @@ class SimAdmitMultiHostParityTest(MediumTest):
         self.hosts = Hosts(Path(self._td.name), fixed=NOW, case=self)
         self.addCleanup(self.hosts.close)
         self.m = self.hosts.m
+
+    def _fit_status(self, w, limits):
+        w.write_status([], [], limits, w.policy(), {}, NOW)
+        st, why = self.m.fit_status(w.p, w.host, NOW)
+        self.assertIsNone(why)
+        return self.m.FitHost(w.host, st, w.hist, {})
+
+    def test_status_fit_sim_and_live_admission(self):
+        """由真状态还原可用量，按每种任务的真实入口核对当前选卡。"""
+        m, w = self.m, self.hosts.worker("h1")
+        w.info = _host_info("h1", 2)
+        self.hosts.sched(w.host, {"vram_quota_gb": 18})
+        w.ovr = [{"kind": "guest", "target": "pa"}]
+        w.back_last = {"GPU-h1-1": NOW}
+        limits = {"tags": {"train": 2}}
+        fh = self._fit_status(w, limits)
+        live = w.snapshot(limits, now=NOW)
+        sim = m.sim_snapshot(live, w.cutoff(), keep_owner=True)
+        for snap in (sim, fh.S):
+            for k in ("ngpus", "limit", "margin", "cpu_cap", "tags", "guest", "owner", "unacct", "ram_oom_cool"):
+                self.assertEqual(snap[k], live[k], k)
+            for f in (m.card_free, m.ram_free, m.cpu_free):
+                self.assertEqual(f(snap), f(live))
+        self.assertEqual(live["owner"], {"GPU-h1-1"})
+        self.assertEqual(m.card_free(live)["GPU-h1-0"], 18 * 1024)
+        for name, hint, want in (
+            ("hold_1", "exclusive=host gpus=1", []),
+            ("exclusive", "exclusive=gpu vram=4", [0]),
+            ("multi", "gpus=2 vram=6", None),
+            ("parallel", "gpus=1 tag=train vram=5", [0]),
+            ("local", "needs=weights gpus=0 cpus=2", []),
+            ("slot", "", [0]),
+        ):
+            with self.subTest(name=name):
+                if name == "slot":
+                    slots = Path(self._td.name, "slots")
+                    slots.mkdir(exist_ok=True)
+                    req = dict(project="pa", name=name, t=NOW, pid=91001, cpus=2, vram=4)
+                    (slots / "1.req").write_text(json.dumps(req), encoding="utf-8")
+                    with mock.patch.object(m.common, "SLOTS", str(slots)), mock.patch.object(m.common, "cmdline", return_value="slot"):
+                        r, = w.slot_reqs()
+                    w.prep(r, NOW, limits)
+                    x = w.as_job(r)
+                else:
+                    x = self._compare_queue_spec(w, fh, name, hint, limits)
+                for snap in (live, sim, fh.S):
+                    cs, _, _ = m.place(dict(x), copy.deepcopy(snap), NOW)
+                    self.assertEqual(None if cs is None else [c["i"] for c in cs], want)
+
+    def _compare_queue_spec(self, w, fh, name, hint, limits):
+        m = self.m
+        weights = Path(self._td.name, "weights")
+        cmd = "echo x # ram=2 est_min=10 " + hint.replace("needs=weights", f"needs={weights}")
+        lines = [name + "|" + cmd]
+        if name == "parallel":
+            lines = ["# labmon: par=2", *lines, "second|echo y # gpus=0"]
+        q, = self.hosts.queues({name: lines}, project="pa")
+        w.queue_durs([q])
+        jobs = m.next_jobs(q)
+        if name == "parallel":
+            self.assertEqual([j["name"] for j in jobs], ["parallel", "second"])
+        r = w.prep(m.queue_req(q, jobs[0]), NOW, limits)
+        fr, _, fx = fh.req(dict(q, _host=w.host), name, cmd, None)
+        if name == "local":
+            self.assertIn("缺本地文件", r["stall"])
+            weights.touch()
+            self.assertIsNone(w.missing(r))
+            self.assertEqual(fr["needs"], r["needs"])
+        x = w.as_job(r)
+        # 推演从 queue_durs 缓存直接取提示，不能漏掉 job_of 对占位行的规格归一化。
+        hints = dict(w.qlists[q["key"]][1])[name]
+        planned = w.job_spec(name, hints, w.qest[q["key"]][name], r["dur"], cut=r["cut"])
+        self.assertEqual(planned, {k: v for k, v in x.items() if k not in ("key", "project", "allowed")})
+        self.assertEqual(fx, dict(x, key="fit:" + name, cut_src=w.req_dur(r, src=True, cut=True)[1]))
+        return x
+
+    def test_hold_slot_never_grants_cards_after_deadline(self):
+        m, w = self.m, self.hosts.worker("h1")
+        w.info = _host_info("h1", 2)
+        w.ovr = [dict(kind="deadline", at=NOW - 1)]
+        cases = ((), ("--gpus", "2"), ("--exclusive", "host"), ("--gpus", "2", "--exclusive", "gpu"), ("--exclusive", "none"))
+        for i, opts in enumerate(cases):
+            slots = Path(self._td.name, f"slots{i}")
+            name = "hold_1" if i % 2 == 0 else "pause-2"
+            with self.subTest(opts=opts), mock.patch.object(m.common, "SLOTS", str(slots)), \
+                    mock.patch.object(m.common, "cmdline", lambda pid: "slot" if pid == os.getpid() else None), \
+                    mock.patch.object(w, "ka_stop_for_launch") as stop:
+                # 命令行写出申请后，首次读取回执时把控制权交给本轮 worker。
+                with mock.patch.object(m.cli.signal, "signal"), mock.patch.object(m.common, "read", side_effect=StopIteration), \
+                        self.assertRaises(StopIteration):
+                    m.slot_main(["--host", w.host, "--project", "pa", "--name", name, "--vram", "4", *opts, "--", "echo"])
+                r, = w.slot_reqs()
+                w.prep(r, NOW, {})
+                self.assertIsNone(r["held"])
+                self.assertEqual((r["ngpu"], r["excl"], r["share_gpu"]), (0, None, False))
+                self.assertIsNone(w.place(r, w.snapshot({}, now=NOW)))
+                stop.assert_not_called()
+                receipt = slots / (r["id"] + ".ok")
+                ok = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual((ok["ngpu"], ok["gpus"], ok["excl"]), (0, [], None))
+                w.running.pop(r["key"])
+                # 模拟升级前已经放行的旧单元，接管时不能从旧回执恢复占卡。
+                receipt.write_text(json.dumps(dict(ok, gpus=["GPU-h1-0"], excl="host")), encoding="utf-8")
+                self.assertEqual(w.slot_reqs(), [])
+                j = w.running.pop(r["key"])
+                self.assertEqual((j["ngpu"], j["gpus"], j["excl"], j["share_gpu"]), (0, [], None, False))
+
+    def test_adopt_hold_queue_ignores_prior_resources(self):
+        w = self.hosts.worker("h1")
+        q, = self.hosts.queues({"q": ["hold_1|echo x # gpus=2 exclusive=host gang=g:2"]})
+        w.prev[q["root"], q["jobs"], "hold_1", 91001] = dict(gpus=["GPU-h1-0"], excl="gpu")
+        with mock.patch.object(self.m.common, "alive", lambda pid, match: pid == 91001 and "labmon-job:hold_1" in match):
+            w.adopt(q, ("hold_1", 91001, NOW, w.host))
+        j, = w.running.values()
+        self.assertEqual((j["ngpu"], j["gpus"], j["excl"], j["gang"], j["gn"]), (0, [], None, None, None))
+
+    def test_override_cutoff_and_exact_finish(self):
+        m, w = self.m, self.hosts.worker("h1")
+        w.info = _host_info("h1")
+        limits = {"tags": {}}
+        q, = self.hosts.queues({"q": ["job|echo x # est_min=10 vram=3", "unknown|echo y", "hold_1|echo z"]})
+        w.queue_durs([q])
+        for n, cmd in m.list_jobs(q):
+            r = w.prep(m.queue_req(q, m.job_of(n, cmd)), NOW, limits)
+            end = NOW + 60 * (r["cut"] or 10)
+            for target, delta, strict in (("borrow", 0, False), ("lease", -1, False), ("lease", 0, True), ("", 0, False)):
+                with self.subTest(name=n, target=target, delta=delta, strict=strict):
+                    w.ovr = [dict(kind="deadline", at=end + delta, target=target)]
+                    if strict:
+                        w.ovr.append(dict(kind="deadline", at=end + 600))
+                    fh = self._fit_status(w, limits)
+                    fr, fe, fx = fh.req(q, n, cmd, None)
+                    allow_unknown = bool(target) and not strict
+                    self.assertEqual(w.cutoff(), (end + delta, allow_unknown))
+                    hit = w.override_hit(r)
+                    ok = n == "hold_1" or (allow_unknown if n == "unknown" else delta == 0)
+                    self.assertEqual(hit is None, ok)
+                    if n == "job":
+                        self.assertEqual(m.fits_before(NOW, r["cut"], end + delta, 1), ok)
+                    snap = m.sim_snapshot(w.snapshot(limits), w.cutoff())
+                    _assert_t_now_parity(self, m, snap, w.as_job(r), expect_real_ok=ok, note=n)
+                    self.assertEqual(fh.open(fr, fe, fx, NOW)[1], hit and hit[1])
+
+    def test_fit_checks_deadline_at_requested_time(self):
+        m, w = self.m, self.hosts.worker("h1")
+        w.info = _host_info("h1")
+        w.ovr = [dict(kind="deadline", at=NOW + 60, target="borrow")]
+        fh = self._fit_status(w, {})
+        q, = self.hosts.queues({"q": ["unknown|echo x"]})
+        r, e, x = fh.req(q, "unknown", "echo x", None)
+        self.assertIn("已到", fh.open(r, e, x, NOW + 60)[1] or "")
+        self.assertEqual(fh.lanes, [])
+
+    def test_project_and_guest_override_boundaries(self):
+        w = self.hosts.worker("h1")
+        w.info = _host_info("h1")
+        r = self.m.new_req("slot", "slot:1", "pa", "job", t=NOW)
+        for rule in (dict(kind="drain"), dict(kind="pause", target="pa"), dict(kind="guest", target="pb")):
+            with self.subTest(rule=rule):
+                w.ovr = [rule]
+                fh = self._fit_status(w, {})
+                self.assertEqual(w.override_hit(r), fh.project_hit("pa"))
+                self.assertEqual(w.override_hit(r)[0], rule["kind"])
+        w.ovr = [dict(kind="guest", target="pa")]
+        w.back_last = {"ram": NOW}
+        fh = self._fit_status(w, {})
+        self.assertEqual(w.override_hit(r)[0], "guest")
+        self.assertIn(w.override_hit(r)[1], fh.blocked("pa"))
+        self.assertIsNone(w.override_hit(r, lasting=True))
+        self.hosts.sched(w.host, {"allowed_projects": ["pb"]})
+        self.assertEqual(w.override_hit(r)[0], "owner")
+
+    def test_fit_project_policy_matches_worker_and_is_cached_per_host(self):
+        q, = self.hosts.queues({"q": ["job|echo x # vram=4"]}, project="pa")
+        cases = ((None, True), ({}, True), ({"allowed_projects": []}, True), ({"allowed_projects": ["pb"]}, True),
+                 ({"allowed_projects": ["pa"]}, False), ({"allowed_projects": None}, False))
+        with mock.patch.dict(os.environ, LABMON_RESTRICT_PROJECTS="1"):
+            for i, (cfg, denied) in enumerate(cases):
+                with self.subTest(cfg=cfg):
+                    w = self.hosts.worker(f"h{i}")
+                    w.info = _host_info(w.host)
+                    if cfg is not None:
+                        self.hosts.sched(w.host, cfg)
+                    fh = self._fit_status(w, {})
+                    r, e, x = fh.req(q, "job", "echo x # vram=4", None)
+                    hit = w.override_hit(r)
+                    self.assertEqual(hit and hit[0], "owner" if denied else None)
+                    # 同一次评估的各行都沿用初始化时读到的策略。
+                    self.hosts.sched(w.host, {"allowed_projects": None if denied else []})
+                    self.assertEqual(fh.blocked("pa"), hit and hit[1])
+                    self.assertEqual(fh.open(r, e, x, NOW)[1], hit and hit[1])
+                    self.assertEqual(len(fh.lanes), int(not denied))
 
     def test_worker_shadow_and_assign_pool_holds_match_real_snapshot(self):
         # 构造共享域两台主机 h1（本机，有外部 GPU 进程 + 借用退让 owner）与 h2（空闲健康 peer）

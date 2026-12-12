@@ -139,7 +139,8 @@ class DeadDepParallelWindowTest(MediumTest):
         self.assertEqual({x["name"] for x in t.status_dict()["waiting"] if x["dep"] == "failed"}, {"w1", "w2", "w3"})
 
         del t.worker.running[next(k for k, j in t.worker.running.items() if j["name"] == "u1")]
-        q_mix.done("u1").running("u2", host="t")
+        # 保持与 World.tick 写入的进程身份一致，避免误走接管分支探测系统进程。
+        q_mix.done("u1").running("u2", host="t", pid=next(j["pid"] for j in t.worker.running.values() if j["name"] == "u2"))
         w.advance(10)
         self.assertEqual(w.tick(t, queues=qs, first=False), ["u3"])
 

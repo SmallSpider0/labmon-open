@@ -17,9 +17,11 @@ from typing import Any, Sequence
 from unittest import mock
 
 from labmon import collect as CO
+from labmon import overview as OV
 from labmon import probe as PR
 from labmon import state as ST
 from labmon.worker import pure as WP
+from tests.fixtures import Clock, touch_changed
 from tests.scenario import HostHandle, QueueHandle, World
 from tests.sim.invariants import InvariantViolation, assert_invariants
 
@@ -88,6 +90,10 @@ class SimContext:
         self.fail_jobs: set[tuple[str, str]] = set()
         self.events: list[str] = []
 
+        self.borrower = None
+        self.reclaim_at = None
+        self.stale_peer = None
+        self.board_sent = None
         self._next_pid = 91000
         self._live_pids: dict[int, dict[str, Any]] = {}
         self._usage_offsets: dict[str, int] = {}
@@ -154,7 +160,7 @@ class SimContext:
             q = r["q"]
             st = q["state"]
             os.makedirs(st, exist_ok=True)
-            now = self.world.now
+            now = m.common.time.time()
             att = None
             with m.queue.reg_lock():
                 if q.get("shared"):
@@ -218,12 +224,13 @@ class SimContext:
                 "name": r["name"],
                 "project": q["project"],
                 "attempt": att,
-                "end_t": now + dur_s,
+                "end_t": self.world.now + dur_s,
                 "rc": rc_str,
             }
             self.launched_total += 1
             self.last_launched.append({
                 "host": h.id,
+                "gpus": job_rec["gpus"],
                 "project": q["project"],
                 "name": r["name"],
                 "deps": list(r.get("deps") or ()),
@@ -255,6 +262,9 @@ class SimContext:
 
         if use_standalone:
             e1 = self.world.host("ext-1").standalone().gpus(1, total_mb=24576.0)
+            e1.clock_offset(120 if self.seed % 2 else -120)
+            e1.m.time = Clock(fixed=self.world.now + e1._clock_skew)
+            self._log(f"独立机时钟偏移 {e1._clock_skew:+g}s")
             self.hosts["ext-1"] = e1
             self.standalone_hosts = [e1]
 
@@ -293,6 +303,11 @@ class SimContext:
             f"{r2}|echo {r2}  # {_res_hint()}",
             f"{r3}|echo {r3}  # {_res_hint()} after={r1}",
         ]
+        # 偶数种子：第一台先领 GPU 行，另一台只读到过期状态；下轮机主回卡。
+        if self.seed % 2 == 0:
+            self.borrower = s1
+            s1.overrides([{"kind": "guest", "target": proj}])
+            s_lines[0] = f"{r1}|echo {r1}  # gpus=1 vram=8 ram=2 cpus=1 est_min=3"
         # 约一半场景再给共享清单补一条 afterany= 或链式下游
         r4 = _next_job()
         dep_kw = "afterany" if self.rng.random() < 0.45 else "after"
@@ -383,7 +398,7 @@ class SimContext:
     def _capture_host_blocks(self, h: HostHandle, qs: list[dict[str, Any]]) -> None:
         """按本步 tick 结束时的真实 worker 状态采集每个窗口请求的 dep_block 结果，供不变量 3 核对。"""
         w, m = h.worker, h.m
-        now = self.world.now
+        now = m.common.time.time()
         entry_map: dict[tuple[str, str], dict[str, Any]] = {}
         dd = getattr(w, "dead_deps", None) or None
         for q in qs:
@@ -478,7 +493,7 @@ class SimContext:
         if self.step >= 2 and not self._offline_until and self.rng.random() < 0.25:
             cands = [
                 h for h in self.hosts.values()
-                if not h._offline_err and (h.is_standalone or not (getattr(h, "_w", None) and h.worker.running))
+                if h is not self.borrower and not h._offline_err and (h.is_standalone or not (getattr(h, "_w", None) and h.worker.running))
             ]
             online_cnt = sum(1 for h in self.hosts.values() if not h._offline_err)
             if cands and online_cnt >= 2:
@@ -487,6 +502,42 @@ class SimContext:
                 pick.offline("sim brief offline")
                 self._offline_until[pick.id] = now + dur
                 self._log(f"主机短暂下线 {pick.id}({int(dur)}s)")
+
+    def _tick_host(self, h: HostHandle) -> None:
+        """按主机时间跑一轮；虚拟进程生存期仍以统一经过时间计。"""
+        w = h.worker
+        apps = ""
+        if h is self.borrower and self.step == 2:
+            self.reclaim_at = self.world.now
+            apps = f"98001:4096:GPU-{h.id}-0"
+            self._log(f"{h.id} 机主重新使用卡 0")
+        env = {"LABMON_GPUS": h.gpu_env_str(), "LABMON_GPU_APPS": apps}
+        if h.is_standalone:
+            h.m.time.set(self.world.now + h._clock_skew)
+        with mock.patch.dict(os.environ, env):
+            w.peer_t = -1e9
+            qs = w.registry()
+            w.tick(qs, self.step == 1)
+            self._capture_host_blocks(h, qs)
+        self._sync_usage_to_board(h)
+
+    def _tick_stale_peer(self, reader: HostHandle) -> None:
+        """只让竞争者读到过期状态，保留真实 shared_room、todo 与在跑认领。"""
+        owner = self.borrower
+        path = Path(owner.worker.p.status)
+        raw = path.read_text(encoding="utf-8")
+        status = json.loads(raw)
+        status["t"] -= WP.STALE_S + 1
+        self._log(f"{reader.id} 读取过期的 {owner.id}，同时争抢首行")
+        touch_changed(path, json.dumps(status))
+        try:
+            self._tick_host(reader)
+            q = self.queues[0].q
+            name = reader.m.list_jobs(q)[0][0]
+            att, _, raced = reader.m.claim_try(q, name, reader.id, self.world.now)
+            self.stale_peer = (reader, owner, name, att, raced)
+        finally:
+            touch_changed(path, raw)
 
     def run_step(self, step_idx: int) -> None:
         """执行单步确定性模拟事件，并在步末调用 assert_invariants(self)。"""
@@ -504,6 +555,8 @@ class SimContext:
             dt = 950.0
             self._stale_skip_left -= 1
             self._log("注入看板陈旧跳变 dt=950s（跳过本步 board_round）")
+        elif self.borrower and step_idx == 2:
+            dt = 60.0
         elif step_idx == 1:
             dt = 0.0
         else:
@@ -519,27 +572,22 @@ class SimContext:
         # 3) 对所有在线主机按随机顺序执行真实 Worker.tick（共享主机交叉竞争）
         online_hosts = [h for h in self.hosts.values() if not h._offline_err]
         self.rng.shuffle(online_hosts)
-        first = step_idx == 1
+        self.stale_peer = None
+        if self.borrower and step_idx == 1:
+            online_hosts.sort(key=lambda h: h is not self.borrower)
         for h in online_hosts:
-            w = h.worker
-            qs = w.registry()
-            w.peer_t = -1e9
-            with mock.patch.dict(os.environ, {"LABMON_GPUS": h.gpu_env_str(), "LABMON_GPU_APPS": ""}):
-                w.tick(qs, first)
-            self._capture_host_blocks(h, qs)
-            self._sync_usage_to_board(h)
+            if self.borrower and step_idx == 1 and h is self.shared_hosts[1]:
+                self._tick_stale_peer(h)
+            else:
+                self._tick_host(h)
 
-        # 4) 经真实聚合链路生成当前活跃依赖告警
         self._collect_dep_alerts()
-
-        # 5) 严格执行 5 条核心调度不变量校验
-        assert_invariants(self)
-
-        # 6) 看板中转一轮（陈旧跳变步故意跳过以验证下一步 fail-closed，其余步正常刷新）
+        self.board_sent = None
         if not do_stale_jump:
-            snap, _ = self.world.board_round(prev_snap=self._prev_snap)
-            self._prev_snap = snap
+            with mock.patch.dict(OV._CLOCK):
+                self._prev_snap, self.board_sent = self.world.board_round(prev_snap=self._prev_snap)
             self.board_rounds += 1
+        assert_invariants(self)
 
     def run(self) -> SimResult:
         t0 = time.monotonic()

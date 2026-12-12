@@ -272,12 +272,13 @@ def run_key(q, name):
 parse_jobs = _P.parse_jobs
 
 
+def row_hints(name, cmd):
+    """带任务名的清单提示，真放行、推演缓存、跨机代理和 fit 共用。"""
+    return _P.normalize_hold(name, hints(cmd))
+
+
 def job_of(name, cmd):
-    """清单里的一行 → 任务（资源提示加名字与命令）：next_job 与 fit 共用。"""
-    h = hints(cmd)
-    if _C.is_hold(name):                             # 占位任务只等条件、不算：不独占、不要卡（漏写 gpus=0 时也不占卡、不为它停保活），也不成组
-        h["excl"], h["share_gpu"], h["ngpu"], h["gang"], h["gn"] = None, False, 0, None, None
-    return dict(h, name=name, cmd=cmd.strip())
+    return dict(row_hints(name, cmd), name=name, cmd=cmd.strip())
 
 
 def next_jobs(q, busy=(), rows=None, skip_dead=None, return_dead=False):
@@ -372,7 +373,7 @@ def new_req(kind, key, project, name, **kw):
     if r.get("excl") == "none":
         r["share_gpu"] = True
     r["excl"] = _P.effective_excl(r["ngpu"], r.get("excl"), r.get("share_gpu"))
-    return r
+    return _P.normalize_hold(name, r)
 
 
 def marked(ms, name):
