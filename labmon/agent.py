@@ -26,6 +26,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
 
 from . import caps as CP
 from . import lease as LS
@@ -36,6 +37,9 @@ from .config import (
 from .records import log_events
 from .state import file_sig, load_json, save_json, state_dir, state_root, write_atomic
 from .worker.pure import merge_probe_delta, probe_hashes, sync_content_hash
+
+if TYPE_CHECKING:
+    from email.message import Message
 
 TOKEN_PREFIX = "lma_"
 AGENT_STALE_S = 90                 # Agent 超过此时长未 sync 视为离线（进入 health.link_step）
@@ -130,7 +134,7 @@ def _read_tokens() -> dict:
 
 
 @contextmanager
-def _edit_tokens():
+def _edit_tokens() -> Iterator[dict]:
     with _TOK_LOCK:
         p = token_path()
         with file_lock(p.with_suffix(".lock")):
@@ -283,7 +287,7 @@ def _active_agent_host(hid: str, *, allow_offline_ephemeral: bool = False, insta
     return EP.active_agent_host(hid)
 
 
-def auth(headers, *, t: float | None = None) -> AgentIdent:
+def auth(headers: Message | Mapping[str, str], *, t: float | None = None) -> AgentIdent:
     """校验 Agent 请求的 Authorization: Bearer lma_... 令牌并绑定单台在用 Agent 主机（含临时 Agent 主机）。"""
     t = time.time() if t is None else t
     raw_auth = (headers.get("Authorization") or "").strip()
@@ -519,7 +523,7 @@ def require_current_bundle(hid: str, feature: str) -> str | None:
     if not want:
         return None
     st = _load_state(hid) or {}
-    meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+    meta = cast(dict, st.get("meta")) if isinstance(st.get("meta"), dict) else {}
     got = meta.get("worker_sha")
     if got == want:
         return None
@@ -593,7 +597,7 @@ def _load_put(hid: str) -> tuple[dict, str]:
     raw = load_json(_put_file(hid), None)
     if not isinstance(raw, dict):
         return {}, ""
-    files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
+    files = cast(dict, raw.get("files")) if isinstance(raw.get("files"), dict) else {}
     return files, str(raw.get("sig") or "")
 
 
@@ -755,7 +759,7 @@ def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
         for c in (qv.get("current") or [])
         if isinstance(c, dict) and c.get("name")
     ))
-    marks = qv.get("marks") if isinstance(qv.get("marks"), dict) else {}
+    marks = cast(dict, qv.get("marks")) if isinstance(qv.get("marks"), dict) else {}
     done_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".done")))
     failed_keys = tuple(sorted(k for k in marks if isinstance(k, str) and k.endswith(".failed")))
     jobs = tuple(
@@ -763,7 +767,7 @@ def _probe_queue_state_sig(qv: dict | None) -> tuple | None:
         for j in (qv.get("jobs") or [])
         if isinstance(j, dict) and j.get("name") is not None
     )
-    wk = qv.get("worker") if isinstance(qv.get("worker"), dict) else {}
+    wk = cast(dict, qv.get("worker")) if isinstance(qv.get("worker"), dict) else {}
     wk_sig = (
         wk.get("held"),
         wk.get("dep"),
@@ -788,7 +792,7 @@ def _project_probe_sig(probe: dict | None, spec: dict) -> tuple:
     """提取单个项目在探针结果中关心的队列与检查非指标状态签名。"""
     if not isinstance(probe, dict) or not isinstance(spec, dict):
         return ((), ())
-    p_qs = probe.get("queues") if isinstance(probe.get("queues"), dict) else {}
+    p_qs = cast(dict, probe.get("queues")) if isinstance(probe.get("queues"), dict) else {}
     p_cs = _probe_checks_map(probe)
     q_sigs: list[tuple] = []
     for q in spec.get("queues") or []:
@@ -957,14 +961,14 @@ def _host_cfg_payload(h: dict) -> dict:
 
 
 # ---------------- 协议端点核心逻辑：sync / poll / ack ----------------
-def _clean_rows(raw, limit: int) -> list[dict]:
+def _clean_rows(raw: object, limit: int) -> list[dict]:
     if not isinstance(raw, list):
         return []
     out = [r for r in raw[-limit:] if isinstance(r, dict)]
     return out
 
 
-def _clean_lines(raw, limit: int) -> list[str]:
+def _clean_lines(raw: object, limit: int) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(x)[:1000] for x in raw[-limit:] if isinstance(x, str) and x.strip()]
@@ -1042,7 +1046,7 @@ def _validate_ephemeral_payload(
 class _AgentSync:
     """单次同步的上报内容与校验结果。通道锁由 sync 统一持有。"""
 
-    def __init__(self, hid: str, body: dict, instance_id: str | None, t: float):
+    def __init__(self, hid: str, body: dict, instance_id: str | None, t: float) -> None:
         self.hid = hid
         self.instance_id = instance_id
         self.t = t
@@ -1072,21 +1076,21 @@ class _AgentSync:
         self.events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
         self.usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
         self.regs = _clean_rows(body.get("regs"), 500)
-        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        meta = cast(dict, body.get("meta")) if isinstance(body.get("meta"), dict) else {}
         self.clean_meta = {
             k: meta.get(k)
             for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "agent_ver")
             if k in meta
         }
 
-    def _merge_status(self, ch, prev_disk, trusted):
+    def _merge_status(self, ch: _HostChan, prev_disk: dict | None, trusted: bool) -> None:
         # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
         prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
         self.status_reused = False
         if self.status_unchanged_req:
             base_st_sha = None
             if prev_st is not None:
-                cached = prev_disk.get("status_sha") if trusted else None
+                cached = cast(dict, prev_disk).get("status_sha") if trusted else None
                 base_st_sha = cached if isinstance(cached, str) and cached else sync_content_hash(prev_st)
             self.status, self.status_sha = prev_st, base_st_sha
             if base_st_sha is not None and self.client_status_sha == base_st_sha:
@@ -1101,14 +1105,14 @@ class _AgentSync:
             self.need_full_status = False
             ch.status_verified = True
 
-    def _merge_probe(self, ch, body, prev_disk, prev, trusted):
+    def _merge_probe(self, ch: _HostChan, body: dict, prev_disk: dict | None, prev: dict | None, trusted: bool) -> None:
         # 2. probe：Level 1 整份跳过 / Level 2 清单级增量合并 / 全量覆盖（兼容旧 Agent）；
         #    哈希经 probe_hashes 每条清单只序列化一次，复用落盘里已核对过的 probe_sha / probe_queue_shas，不重复整份重算（#572 审查）
         self.prev_pr = prev_disk.get("probe") if (prev_disk is not None and isinstance(prev_disk.get("probe"), dict)) else None
         if self.prev_pr is None:
             self.prev_pr_sha, self.prev_q_shas = None, {}
-        elif trusted and isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
-            self.prev_pr_sha, self.prev_q_shas = prev_disk["probe_sha"], prev_disk["probe_queue_shas"]
+        elif trusted and isinstance(cast(dict, prev_disk).get("probe_sha"), str) and cast(dict, prev_disk).get("probe_sha") and isinstance(cast(dict, prev_disk).get("probe_queue_shas"), dict):
+            self.prev_pr_sha, self.prev_q_shas = cast(dict, prev_disk)["probe_sha"], cast(dict, prev_disk)["probe_queue_shas"]
         else:
             self.prev_pr_sha, self.prev_q_shas = probe_hashes(self.prev_pr)
         self.probe_reused = self.probe_merged = False
@@ -1119,9 +1123,9 @@ class _AgentSync:
                 if self.prev_pr_sha is not None and self.client_probe_sha == self.prev_pr_sha:
                     pt = body.get("probe_t")
                     if isinstance(pt, (int, float)) and not isinstance(pt, bool):
-                        self.probe = dict(self.prev_pr, t=pt)
+                        self.probe = dict(cast(dict, self.prev_pr), t=pt)
                     elif isinstance(prev, dict) and isinstance(prev.get("probe"), dict) and prev["probe"].get("t") is not None:
-                        self.probe = dict(self.prev_pr, t=prev["probe"]["t"])
+                        self.probe = dict(cast(dict, self.prev_pr), t=prev["probe"]["t"])
                     self.probe_reused = ok = True
             elif self.client_probe_sha is not None:
                 raw_unchanged_qs = body.get("probe_unchanged_queues")
@@ -1144,7 +1148,7 @@ class _AgentSync:
             self.need_full_probe = False
             ch.probe_verified = True
 
-    def _save_history(self, h, body, prev):
+    def _save_history(self, h: dict, body: dict, prev: dict | None) -> tuple[dict, bool, dict | None, list[dict]]:
         hid, instance_id, t = self.hid, self.instance_id, self.t
         # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
         # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
@@ -1214,11 +1218,12 @@ class _AgentSync:
                     OV._keep_usage(sd, hid, self.usage, t, gpu_idx)
         return h, is_eph, eph_res, saved_usage
 
-    def _persist(self, ch, sf, prev_disk, disk_sig, was_offline, saved_usage, is_eph, eph_res):
+    def _persist(self, ch: _HostChan, sf: Path, prev_disk: dict | None, disk_sig: tuple[int, int, int] | None,
+                 was_offline: bool, saved_usage: list[dict], is_eph: bool, eph_res: dict | None) -> None:
         hid, instance_id, t = self.hid, self.instance_id, self.t
         # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
-        prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
-        prev_usage = prev_disk.get("usage") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
+        prev_events = cast(list[dict], prev_disk.get("events")) if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
+        prev_usage = cast(list[dict], prev_disk.get("usage")) if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
         recent_events = (prev_events + self.events)[-60:] if self.events else prev_events[-60:]
         recent_usage = (prev_usage + saved_usage)[-60:] if saved_usage else prev_usage[-60:]
         if not self.log_lines and isinstance(prev_disk, dict) and isinstance(prev_disk.get("log"), list):
@@ -1469,7 +1474,7 @@ def ack(hid: str, body: dict, *, instance_id: str | None = None) -> dict:
         raise U.Denied(400, "缺少 cmd_id")
     res = {
         "ok": bool(body.get("ok")),
-        "rc": int(body.get("rc")) if isinstance(body.get("rc"), int) and not isinstance(body.get("rc"), bool) else (0 if body.get("ok") else 1),
+        "rc": int(cast(int, body.get("rc"))) if isinstance(body.get("rc"), int) and not isinstance(body.get("rc"), bool) else (0 if body.get("ok") else 1),
         "out": str(body.get("out") or ""),
         "data": body.get("data") if isinstance(body.get("data"), (dict, list)) else None,
         "error": str(body.get("error") or "") or None,
@@ -1519,7 +1524,7 @@ def host_runtime_view(hid: str, t: float | None = None) -> dict:
     ti = token_info(hid)
     last_sync = st.get("last_sync")
     online = is_online(hid, t)
-    meta = st.get("meta") if isinstance(st.get("meta"), dict) else {}
+    meta = cast(dict, st.get("meta")) if isinstance(st.get("meta"), dict) else {}
     return {
         "online": online,
         "last_sync": last_sync,
@@ -1615,7 +1620,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
             return None, res.get("error") or "Agent 暂未上报探针数据"
 
     # 只回映当前项目 spec 声明的队列与检查，按本项目自己的 id 索引，不混入其他项目的结果
-    out = dict(probe)
+    out = dict(cast(dict, probe))
     mapped_q: dict = {}
     for q in spec.get("queues") or []:
         qid = q.get("id")
@@ -1641,7 +1646,7 @@ def probe_for_project(cfg: dict, host: dict, now: float | None = None) -> tuple[
     return out, None
 
 
-def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, **opts) -> tuple[int, str]:
+def worker_run_out(h: dict, sub: str, args: list[str], gpus: str | None = None, **opts: Any) -> tuple[int, str]:
     """供 workerctl.run_out 分发到 Agent 主机的统一实现。"""
     hid = str(h["id"])
     caps = CP.host_caps(h)
@@ -1721,7 +1726,7 @@ def reset_hist(h: dict, project: str, *, tag: str | None = None, name: str | Non
     if all_tags:
         payload["all_tags"] = True
     res = dispatch(hid, "reset_hist", payload, timeout=CMD_TIMEOUT_S)
-    d = res.get("data") if isinstance(res.get("data"), dict) else {}
+    d = cast(dict, res.get("data")) if isinstance(res.get("data"), dict) else {}
     return {
         "hosts": [hid], "via": hid, "home": h["worker_home"],
         "rc": int(res.get("rc", 0 if res.get("ok") else 1)),

@@ -20,12 +20,37 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable, IO, Literal, NotRequired, TypedDict, TypeVar, Unpack, overload
 from urllib.parse import urlparse
 
 from . import caps as CP
 from .config import ConfigError, active_hosts, host_ssh_key
 from .records import log_events
 from .state import load_json, save_json, state_dir
+
+if TYPE_CHECKING:
+    _Key = TypeVar("_Key")
+    _Item = TypeVar("_Item")
+    _Raw = TypeVar("_Raw")
+
+    class _RunCommon(TypedDict, total=False):
+        capture_output: bool
+        timeout: float | None
+        check: bool
+        encoding: str
+        errors: str
+        stdin: int | IO[str] | IO[bytes]
+        stdout: int | IO[str] | IO[bytes]
+        stderr: int | IO[str] | IO[bytes]
+
+    class _RunOptions(_RunCommon, total=False):
+        input: str | bytes | None
+        text: bool
+
+    class _LanState(TypedDict):
+        ok: bool
+        since: float | None
+        checked: NotRequired[int]
 
 TTL = 20
 FRESH = 180
@@ -54,7 +79,7 @@ def ext_known_hosts(host_id: str) -> Path:
     return state_dir() / "known_hosts_ext" / s
 
 
-def ssh_argv(target: str, port, *extra: str, known_hosts=None, identity: str | None = None, ctl_tag: str | None = None,
+def ssh_argv(target: str, port: int | str, *extra: str, known_hosts: str | Path | None = None, identity: str | None = None, ctl_tag: str | None = None,
              isolated: bool = False) -> list[str]:
     """连一台服务器的 ssh 命令（不含远端命令）：每个 sshd 只保持一条长连接，15 分钟不用才断，30 秒心跳（断网后约 90 秒失效）。
     主机密钥 accept-new：第一次连（续租后 fleet.forget 删掉旧条目，新容器就算第一次）自动记下，变了照样拒连。
@@ -111,7 +136,16 @@ def close_host_ssh(h: dict, *, drop_known_hosts: bool = False) -> None:
             pass
 
 
-def ssh_run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+if TYPE_CHECKING:
+    @overload
+    def ssh_run(cmd: list[str], *, text: Literal[True], input: str | None = None,
+                **kw: Unpack[_RunCommon]) -> subprocess.CompletedProcess[str]: ...
+
+    @overload
+    def ssh_run(cmd: list[str], **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]: ...
+
+
+def ssh_run(cmd: list[str], **kw: Unpack[_RunOptions]) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """跑一条 ssh（参数同 subprocess.run），顺手记下连上没有（退出码 255 或超时算连不上）。超时照样抛 TimeoutExpired。"""
     try:
         r = subprocess.run(cmd, **kw)
@@ -167,7 +201,7 @@ def _probe() -> bool:
         return any(ex.map(_reach, ts))
 
 
-def check(t: float | None = None, force: bool = False) -> dict:
+def check(t: float | None = None, force: bool = False) -> _LanState:
     """{"ok": 在不在内网, "since": 离线起点, "checked": 这次查的时间}。没有要连的目标就算在。
     force：不用 TTL 内的缓存（平台操作前），最近 ssh 连上过照样不连网络。"""
     t = time.time() if t is None else t
@@ -185,7 +219,7 @@ def check(t: float | None = None, force: bool = False) -> dict:
         f = state_dir() / "lan.json"
         old = load_json(f, {})
         since = None if ok else ((old.get("since") or t) if old.get("ok") is False else t)    # 接着上次离线的起点
-        v = {"ok": ok, "since": since and round(since), "checked": round(t)}
+        v: _LanState = {"ok": ok, "since": since and round(since), "checked": round(t)}
         if old.get("ok") != ok or old.get("since") != v["since"]:
             state_dir().mkdir(parents=True, exist_ok=True)
             save_json(f, v)
@@ -196,12 +230,13 @@ def check(t: float | None = None, force: bool = False) -> dict:
         return v
 
 
-def gather(items: dict, fetch, remote, t: float | None = None) -> tuple[dict, dict]:
+def gather(items: dict[_Key, _Item], fetch: Callable[[_Item], tuple[_Raw | None, str | None]], remote: Callable[[_Key], bool],
+           t: float | None = None) -> tuple[_LanState, dict[_Key, tuple[_Raw | None, str | None]]]:
     """并行探测 items（{主机: 参数}，一键一台，各台走自己那条 ControlMaster 长连接，不多开连接；一台超时不拖慢别的），
     remote(键) 表示要连远程。本机不在内网时远程的不连，记 (None, ERR)；
     有远程的连不上，再查一次是不是刚离开内网，是就都记成 ERR（不算连不上）。返回 (内网状态, {键: (raw, err)})。"""
     far = [k for k in items if remote(k)]
-    lan = check(t) if far else {"ok": True, "since": None}
+    lan: _LanState = check(t) if far else {"ok": True, "since": None}
     with ThreadPoolExecutor(max_workers=max(1, len(items))) as ex:
         got = dict(zip(items, ex.map(lambda k: fetch(items[k]) if lan["ok"] or k not in far else (None, ERR), items)))
     if lan["ok"] and any(got[k][0] is None for k in far) and not check(t)["ok"]:
@@ -210,6 +245,6 @@ def gather(items: dict, fetch, remote, t: float | None = None) -> tuple[dict, di
     return lan, got
 
 
-def state() -> dict:
+def state() -> _LanState:
     """上次查的结果（不连网络）：页面用。"""
     return _cache["v"] or load_json(state_dir() / "lan.json", {"ok": True, "since": None})

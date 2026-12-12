@@ -19,7 +19,17 @@
     "labmon/state.py",
     "labmon/store.py",
     "labmon/util.py",
-    "labmon/waits.py"
+    "labmon/waits.py",
+    "labmon/config.py",
+    "labmon/projects.py",
+    "labmon/projsync.py",
+    "labmon/pool.py",
+    "labmon/queuectl.py",
+    "labmon/exthost.py",
+    "labmon/agent.py",
+    "labmon/ephemeral.py",
+    "labmon/client.py",
+    "labmon/lan.py"
   ],
   "reportMissingImports": "error",
   "reportMissingTypeStubs": "none"

@@ -28,6 +28,7 @@ import tomllib
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Iterator, TypedDict, TypeVar, cast
 from stat import S_ISDIR
 
 from . import caps as CP
@@ -39,6 +40,32 @@ from .config import (DOMAIN, HOSTS_LOCK, POOL, POOL_PREFIX, ConfigError, _write_
                      set_project, set_sched_ovr, set_weight)
 from .records import log_events, tell
 from .state import file_sig, load_json, save_json, snapshot, state_dir, state_root, write_atomic
+
+if TYPE_CHECKING:
+    from .config import Actor
+
+    ProjectFiles = dict[str, str | None]
+
+    class RemoteConfig(TypedDict):
+        id: str
+        ver: str
+        text: str
+        files: dict[str, str]
+        archived: bool
+
+    class _Stored(TypedDict):
+        id: str
+        ver: str
+        created: bool
+        changed: list[str]
+
+    class PushResult(_Stored):
+        archived: bool
+
+    _Check = Callable[[], object]
+    _T = TypeVar("_T")
+    _Sig = tuple[int, int, int]
+    _RegistrySig = tuple[_Sig, tuple[tuple[str, _Sig | None, _Sig | None], ...]]
 
 FRESH_S = 600                 # 项目看板与工作台的快照超过这么久（且超过 3 个采集间隔）没更新，不让归档：说不准还有没有实验
 _LOCK = threading.Lock()
@@ -54,21 +81,21 @@ _META_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 _REG_CACHE: OrderedDict[str, tuple[tuple[int, int, int], tuple[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None], ...], tuple[str, ...]]] = OrderedDict()
 
 
-def _clone_json(v):
+def _clone_json(v: _T) -> _T:
     """递归克隆 JSON 容器（dict/list），防止调用方原地修改污染进程内缓存（#518）。"""
     if isinstance(v, dict):
-        return {k: _clone_json(x) for k, x in v.items()}
+        return cast("_T", {k: _clone_json(x) for k, x in v.items()})
     if isinstance(v, list):
-        return [_clone_json(x) for x in v]
+        return cast("_T", [_clone_json(x) for x in v])
     return v
 
 
-def _file():
+def _file() -> Path:
     return state_dir() / "projects.json"
 
 
 @contextmanager
-def _locked():
+def _locked() -> Iterator[None]:
     """projects.json 读 → 改 → 写的整段互斥：同一进程里的线程（两个页面同时点）用 _LOCK，看板服务与命令行、两个命令行之间用旁边 .lock 上的 flock。
     不锁的话两边各读一份、各删自己的条目，后写的把先写的那条又写回去。"""
     with _LOCK:
@@ -138,7 +165,7 @@ _REG = threading.Lock()
 class Refused(Exception):
     """推、取配置不成：code 是 HTTP 状态码（400 配置不对、403 改了 GUARDED 又没有平台操作的权限、404 没登记、409 已归档、412 版本对不上、428 没带版本），msg 给人看，ver 是看板上现在的版本（412、428 时带）。"""
 
-    def __init__(self, code: int, msg: str, ver: str | None = None):
+    def __init__(self, code: int, msg: str, ver: str | None = None) -> None:
         super().__init__(msg)
         self.code, self.msg, self.ver = code, msg, ver
 
@@ -171,7 +198,7 @@ def ver_of(data: str | bytes) -> str:
 
 
 @contextmanager
-def _reg_locked():
+def _reg_locked() -> Iterator[None]:
     """登记目录读 → 改 → 写的整段互斥：页面上改配置（看板服务的线程）与命令行推（另一个进程）不会各读一份旧版本、后写的盖掉先写的。
     线程之间 _REG，进程之间 projects/registry.lock 上的 flock。也要锁归档记录时，先锁登记。"""
     with _REG:
@@ -215,7 +242,7 @@ def set_owner(pid: str, who: str | None, by: str, *, previous: str | None = None
         return _set_owner(pid, who, by, previous=previous)
 
 
-def _set_owner(pid, who, by, *, previous=None):
+def _set_owner(pid: str, who: str | None, by: str, *, previous: str | None = None) -> str:
     """调用方持有登记锁；账号删除与池领取按同一事务核对。"""
     _valid(pid)
     f = root() / pid / "meta.json"
@@ -244,7 +271,7 @@ def _is_pool_ref(item: str) -> bool:
     return is_entry(item)
 
 
-def _scope_actor(pid: str, who=None):
+def _scope_actor(pid: str, who: Actor | None = None) -> Actor | None:
     """解析 compute_scope 的有效权限主体：显式传入 who 时用 who，后台未传时按项目主人构造虚拟主体。"""
     if who is not None:
         return who
@@ -257,7 +284,7 @@ def _scope_actor(pid: str, who=None):
     return U.Ident(own, role if role in ("admin", "user") else "admin", frozenset(), "scope", "")
 
 
-def _actor_can_host(h: dict, actor) -> bool:
+def _actor_can_host(h: dict, actor: Actor | None) -> bool:
     if actor is None:
         return not is_other_private_host(h, None) or is_admin_private_host(h)
     if actor.role == "admin":
@@ -265,7 +292,7 @@ def _actor_can_host(h: dict, actor) -> bool:
     return actor.name.lower() in host_users(h)
 
 
-def _actor_can_pool(pool_id: str, actor, pm: dict[str, dict]) -> bool:
+def _actor_can_pool(pool_id: str, actor: Actor | None, pm: dict[str, dict]) -> bool:
     p = pm.get(pool_id)
     if not p:
         return False
@@ -289,7 +316,7 @@ def compute(pid: str) -> list[str] | None:
     return out
 
 
-def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
+def compute_scope(pid: str, *, who: Actor | None = None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """项目可用算力范围唯一三层动态求值（#357）：
     1. 静态自用/外部主机层：与当前在用主机（非直接借用、非独占池单机）及账号权限取交集；已归还/下线项收集进 stale 不报错；
     2. 共有算力池层：按逻辑引用 pool:<id> 实时展开 config.pools() 并校验 pool.member，自动跟随扩缩容、换机与 drain；
@@ -383,7 +410,7 @@ def compute_scope(pid: str, *, who=None, hosts: list[dict] | None = None, pool_m
     }
 
 
-def compute_view(pid: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
+def compute_view(pid: str, *, who: Actor | None = None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None) -> dict:
     """供全局快照 projects[].compute 与接口 JSON 返回的序列化视图（唯一口径，复用 compute_scope）。
     当传入普通用户 who 时，configured 仅保留其有权或已失效的项，绝不暴露管理员私有主机 ID。"""
     sc = compute_scope(pid, who=who, hosts=hosts, pool_map=pool_map)
@@ -411,7 +438,7 @@ def compute_view(pid: str, *, who=None, hosts: list[dict] | None = None, pool_ma
     }
 
 
-def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
+def check_compute_target(pid: str, target: str, *, who: Actor | None = None, hosts: list[dict] | None = None, pool_map: dict[str, dict] | None = None,
                          snap: dict | None = None) -> str | None:
     """登记/搬移目标（物理主机 id、pool / pool:<id> 或域 domain）是否满足项目可用算力硬约束（唯一判定，#357）：
     允许返回 None，拒绝返回清晰提示引导去项目抽屉「管理 → 主机与队列 → 可用算力」开启。snap：全局快照（域按它看项目已有的域登记在哪块盘，缺省现读）。"""
@@ -476,7 +503,7 @@ def check_compute_target(pid: str, target: str, *, who=None, hosts: list[dict] |
     return None
 
 
-def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_owner=None) -> str:
+def set_compute(pid: str, items: list[str] | None, by: str, *, who: Actor | None = None, check_owner: _Check | None = None) -> str:
     """设置项目可用算力范围（POST /project/compute，#357）：
     items 为 None 表示切回「不限」（移除 meta.json 的 compute 键）；为 list[str] 表示显式范围（仅存静态主机 id 与 pool:<id>）。
     仅主服务可写（lease.need）；持 HOSTS_LOCK 与 _reg_locked() 校验并写盘，记 config 事件并经 records.tell 通知实验会话。"""
@@ -599,7 +626,7 @@ def set_compute(pid: str, items: list[str] | None, by: str, *, who=None, check_o
         return msg
 
 
-def _registered_cached() -> tuple[tuple | None, tuple[str, ...]]:
+def _registered_cached() -> tuple[_RegistrySig | None, tuple[str, ...]]:
     """按登记根目录、各子目录与 meta.json 的 file_sig 缓存已登记项目 id 列表，返回 (registry_sig, sorted_ids)（#518）。"""
     r = root()
     key = str(r)
@@ -645,7 +672,7 @@ def _registered_cached() -> tuple[tuple | None, tuple[str, ...]]:
     return (rsig, sub_t), sorted_ids
 
 
-def registry_sig():
+def registry_sig() -> _RegistrySig | None:
     """项目登记目录与各项目 meta.json 的轻量签名（供 /overview.json 响应缓存键判定项目增删与 owner 变更，#518）。"""
     return _registered_cached()[0]
 
@@ -667,7 +694,7 @@ def load_cfg(pid: str) -> dict:
     return load(cfg_file(pid), files=files_dir(pid), owner=owner_of(pid))
 
 
-def _files(pid: str) -> dict:
+def _files(pid: str) -> dict[str, str]:
     d = files_dir(pid)
     return {str(f.relative_to(d)): ver_of(f.read_bytes()) for f in sorted(d.rglob("*")) if f.is_file()} if d.is_dir() else {}
 
@@ -678,14 +705,14 @@ def require(pid: str) -> None:
         raise Refused(404, f"看板上没有项目 {pid}：在项目目录里 labmon project push 登记")
 
 
-def get_config(pid: str) -> dict:
+def get_config(pid: str) -> RemoteConfig:
     """看板上的配置：{id, ver, text, files {files/ 下的位置: 版本}, archived}。没登记抛 Refused(404)。"""
     require(pid)
     text = cfg_file(pid).read_text(encoding="utf-8")
     return {"id": pid, "ver": ver_of(text), "text": text, "files": _files(pid), "archived": pid in archived()}
 
 
-def check_config(pid: str, text: str, files: dict) -> dict:
+def check_config(pid: str, text: str, files: ProjectFiles) -> dict:
     """推上来的配置与文件（labmon check 经 api.check 也用它校验项目目录里那份）：校验不过抛 Refused(400)，返回校验好的配置。"""
     _valid(pid)
     try:
@@ -712,7 +739,7 @@ def _guarded(text: str) -> dict:
     return {k: d.get(k) for k in GUARDED}
 
 
-def _store(pid: str, text: str, files: dict, cfg: dict, owner: str | None, by: str) -> dict:
+def _store(pid: str, text: str, files: ProjectFiles, cfg: dict, owner: str | None, by: str) -> _Stored:
     """写进登记目录（调用方已持 _reg_locked、已校验）：先删掉不再用到的 done_when 文件与空了的目录（路径从 a 换成 a/b 或反过来时让开），
     再照推上来的写用到的（空值删掉、没带的不动）；文本变了才写、记一条配置改动。"""
     p, new = cfg_file(pid), not cfg_file(pid).is_file()
@@ -734,7 +761,7 @@ def _store(pid: str, text: str, files: dict, cfg: dict, owner: str | None, by: s
                 f.unlink()
                 did.append(f"删了 {src}（本地没有）")
         elif not f.is_file() or f.read_text(encoding="utf-8") != files[src]:
-            write_atomic(f, files[src])
+            write_atomic(f, cast(str, files[src]))
             did.append(f"更新了 {src}")
     if new:
         write_atomic(p, text)
@@ -747,8 +774,8 @@ def _store(pid: str, text: str, files: dict, cfg: dict, owner: str | None, by: s
     return {"id": pid, "ver": ver_of(text), "created": new, "changed": did}
 
 
-def put_config(pid: str, text: str, files: dict | None = None, base: str | None = None, owner: str | None = None, by: str = "用命令行",
-               ops: bool = True, check_owner=None) -> dict:
+def put_config(pid: str, text: str, files: ProjectFiles | None = None, base: str | None = None, owner: str | None = None, by: str = "用命令行",
+               ops: bool = True, check_owner: _Check | None = None) -> PushResult:
     """推配置（labmon project push、labmon wait 的同步、PUT /api/project/<id>/config 同用）。files：done_when 用到的文件 {monitor.toml 里写的路径: 内容（本地没有为 None）}。
     base：上次同步时的版本。还没登记而且没带 base 的就是第一次推；带了 base 但项目不存在返回 412；已登记的 base 要等于现在的版本，没带回 428、对不上回 412（先拉）；已登记又已归档的 409
     （归档了、看板上却没有配置的照样能推进来，推完再 restore）。整套 config.load 校验、id 要与 pid 相同，不过就不写。
@@ -775,10 +802,10 @@ def put_config(pid: str, text: str, files: dict | None = None, base: str | None 
             raise Refused(403, "这次推改了 [[hosts]] 或 [[queues]]（连哪台主机、在主机上跑什么检查、读哪些文件）：普通用户无需在 monitor.toml 里写主机与队列，"
                                "删除 [[hosts]] / [[queues]] 后重推即可，看板会自动关联可用主机与算力池；管理员经接口改这两段需用 admin 令牌从内网入口推"
                                "（labmon login --admin 后 labmon project push --admin）；别的项照常能推")
-        return dict(_store(pid, text, files, cfg, owner, by), archived=gone)
+        return cast("PushResult", dict(_store(pid, text, files, cfg, owner, by), archived=gone))
 
 
-def set_config(pid: str, changes: dict, check_owner=None) -> list[str]:
+def set_config(pid: str, changes: dict, check_owner: _Check | None = None) -> list[str]:
     """页面上改看板上这份配置（config.set_project）：与推在同一把锁里，谁也不盖掉谁；推的一方随后按版本对不上处理。"""
     # 和删账号同序：先主机配置锁，再项目登记锁。
     with HOSTS_LOCK, _reg_locked():
@@ -838,8 +865,8 @@ def _last(out: str) -> str:
     return (out.strip().splitlines() or [""])[-1][:160]
 
 
-def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, by: str = "用命令行", check_owner=None, own: bool = False,
-            who=None) -> str:
+def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 60, by: str = "用命令行", check_owner: _Check | None = None, own: bool = False,
+            who: Actor | None = None) -> str:
     """归档一个项目（见模块说明）。移除登记、撤按主机的指令有一处失败就停在那里：不撤调度、不记归档，报回已移除的与失败的（worker rm 重做无害，再来一次接着做）；
     不停的话调度撤了、看板摘了，那台的登记却还在，那台 worker 往后照样放它的清单。没有能代办的那几台（已归还、又没有共用 worker_home 的在用主机）跳过，写进结果。
     by：谁做的（「看板页面上」「用命令行」），记进条目，labmon wait 报“已归档”时写上（archived_msg）。返回说明；不能归档或没做完报 ConfigError。
@@ -850,8 +877,8 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
     pause_ok, may_host = None, None
     if who is not None and who.role != "admin":
         from . import users                             # users 在模块级 import 本模块
-        pause_ok = lambda h: users.pause_ok(who, pid, h, glob)  # noqa: E731
-        may_host = lambda h: users.may_host(who, h)             # noqa: E731
+        pause_ok = lambda h: users.pause_ok(cast(users.Ident, who), pid, h, glob)  # noqa: E731
+        may_host = lambda h: users.may_host(cast(users.Ident, who), h)             # noqa: E731
     with HOSTS_LOCK, _reg_locked(), _locked():
         if check_owner is not None:
             check_owner()
@@ -859,9 +886,9 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         if why:
             raise ConfigError(f"{pid} 现在不能归档：{why}")
         regs, unread = _regs_of(pid, glob)
-        mine = None if pause_ok is None else who.name
+        mine = None if pause_ok is None else cast("Actor", who).name
         hovr = host_ovr(pid, glob)
-        ovr = [(h, k) for h, k, _ in hovr if pause_ok is None or (k == "pause" and pause_ok(h)) or (k == "focus" and may_host(h))]
+        ovr = [(h, k) for h, k, _ in hovr if pause_ok is None or (k == "pause" and pause_ok(h)) or (k == "focus" and cast(Callable[[str], bool], may_host)(h))]
         left = [f"{h} 上的{'暂停' if k == 'pause' else '优先'}" for h, k, _ in hovr if (h, k) not in ovr]
         if (regs or ovr) and not L.check(force=True)["ok"]:
             raise ConfigError("本机不在内网：移除登记要连服务器，回到内网再归档")
@@ -911,7 +938,7 @@ def archive(pid: str, psnap: dict | None, glob: dict | None, interval: float = 6
         return msg + ("。没动：" + "；".join(a[pid]["skipped"]) if a[pid]["skipped"] else "")
 
 
-def restore(pid: str, check_owner=None) -> str:
+def restore(pid: str, check_owner: _Check | None = None) -> str:
     """恢复一个归档的项目：从 projects.json 去掉，看板服务下一次对齐时（页面上点的当场）加回采集。登记不自动恢复。
     看板上的配置没了或读不了时拒绝（ConfigError），条目留着。"""
     with _reg_locked(), _locked():
@@ -934,7 +961,7 @@ def restore(pid: str, check_owner=None) -> str:
         return msg
 
 
-def delete(pid: str, revision: str, by: str, check_collector) -> str:
+def delete(pid: str, revision: str, by: str, check_collector: _Check) -> str:
     """永久删除看板上的归档项目。持登记与归档锁核对状态；清理失败时保留归档条目供重试。"""
     _valid(pid)
     from . import overview

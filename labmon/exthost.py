@@ -19,6 +19,7 @@ import re
 import shlex
 import socket
 import subprocess
+from typing import TYPE_CHECKING, cast
 
 from . import agent as AG
 from . import caps as CP
@@ -37,6 +38,9 @@ from .config import (
 )
 from .state import snapshot
 from .worker.pure import is_wsl_mnt, norm_path, path_parts, wsl_mnt_warn
+
+if TYPE_CHECKING:
+    from .config import SshRunner
 
 HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED_IDS = frozenset({"pool", "new", "all", "local-reserved", "candidates"})
@@ -73,7 +77,7 @@ _TEST_PY = (
 )
 
 
-def _reject_private_key_upload(data: dict) -> None:
+def _reject_private_key_upload(data: dict[str, object]) -> None:
     """零私钥上传红线：拒绝请求体携带任何私钥内容或宿主机私钥路径字段。"""
     hit = sorted(k for k in data if k in FORBIDDEN_KEY_FIELDS and data.get(k) not in (None, "", False))
     if hit:
@@ -144,7 +148,7 @@ def _existing_endpoints(exclude_id: str | None = None) -> set[tuple[str, int]]:
     return out
 
 
-def validate_target(ssh: str | None, port, *, is_admin: bool, exclude_id: str | None = None) -> tuple[str, int]:
+def validate_target(ssh: str | None, port: str | int | None, *, is_admin: bool, exclude_id: str | None = None) -> tuple[str, int]:
     """校验外部机 SSH 目标与端口（防 SSRF / 选项注入 / 撞机接管）：
     - port 须为 1..65535 的整数（ssh="" 本机直连时固定 22）；
     - 普通用户严禁 ssh=""（本机直连）、回环/链路本地/未指定/组播地址（含 DNS 解析结果）；
@@ -195,7 +199,7 @@ def validate_target(ssh: str | None, port, *, is_admin: bool, exclude_id: str | 
     return norm_ssh, p
 
 
-def _norm_num(data: dict, key: str, what: str, *, lo: float = 0.0, hi: float = 1e6, allow_zero: bool = False):
+def _norm_num(data: dict, key: str, what: str, *, lo: float = 0.0, hi: float = 1e6, allow_zero: bool = False) -> int | float | None:
     v = data.get(key)
     if v is None or v == "":
         return None
@@ -210,7 +214,7 @@ def _norm_num(data: dict, key: str, what: str, *, lo: float = 0.0, hi: float = 1
     return int(x) if x.is_integer() else round(x, 2)
 
 
-def _norm_path(raw, what: str, *, allow_win: bool = False) -> str | None:
+def _norm_path(raw: object, what: str, *, allow_win: bool = False) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
     s = str(raw).strip()
@@ -232,7 +236,7 @@ def _norm_path(raw, what: str, *, allow_win: bool = False) -> str | None:
     return norm_path(s)
 
 
-def _norm_python(raw, *, allow_win: bool = False) -> str | None:
+def _norm_python(raw: object, *, allow_win: bool = False) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
     s = str(raw).strip()
@@ -245,7 +249,7 @@ def _norm_python(raw, *, allow_win: bool = False) -> str | None:
     raise U.Denied(400, f"python 路径格式不对：{raw!r}")
 
 
-def _norm_lease(raw) -> str | None:
+def _norm_lease(raw: object) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
     ts = parse_time(str(raw).strip(), future=True, rel=True)
@@ -265,7 +269,7 @@ def _norm_bool_flag(data: dict, key: str, *, default: bool = False) -> bool:
     raise U.Denied(400, f"{key} 必须是布尔值（true 或 false）")
 
 
-def _norm_users_field(raw_u, owner: str | None) -> list[str] | None:
+def _norm_users_field(raw_u: object, owner: str | None) -> list[str] | None:
     """校验并规范化外部主机 users 字段（机主共享与管理员公共固定机共用，唯一实现，#481）：
     - 支持 None、逗号分隔字符串（兼容中文逗号）或账号名列表；
     - 每个候选账号须存在于账号库并规范化为账号库大小写（允许管理员与普通用户作为共享对象）；
@@ -615,7 +619,7 @@ def _host_projects_snapshot(hid: str, snap: dict | None = None) -> dict[str, dic
     if not isinstance(s, dict):
         return {}
     he = next((x for x in s.get("hosts") or [] if isinstance(x, dict) and str(x.get("id")) == str(hid)), None)
-    st = (he or {}).get("status") if isinstance((he or {}).get("status"), dict) else {}
+    st = cast(dict, (he or {}).get("status")) if isinstance((he or {}).get("status"), dict) else {}
     by_proj: dict[str, dict] = {}
 
     def _slot(pid: str) -> dict:
@@ -680,7 +684,7 @@ def host_user_activity(hid: str, snap: dict | None = None) -> dict[str, dict[str
 
 
 def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
-                          force_stop: bool = False, snap: dict | None = None, ssh_fn=None,
+                          force_stop: bool = False, snap: dict | None = None, ssh_fn: SshRunner | None = None,
                           sched_synced: bool = True, sched_err: str = "") -> dict:
     """撤回共享/授权后的收尾处理（唯一实现，#481）：
     - 调用前须先经 overview.push_host_sched 将最新 sched.json（更新后的 allowed_projects）落盘到目标机；
@@ -784,7 +788,7 @@ def _handle_revoked_users(hid: str, revoked: list[str], who: U.Ident, *,
 
 
 def edit_external(hid: str, data: dict, who: U.Ident, *, base_url: str | None = None,
-                  snap: dict | None = None, ssh_fn=None) -> dict:
+                  snap: dict | None = None, ssh_fn: SshRunner | None = None) -> dict:
     """修改外部主机配置；改 ssh/port 自动断开旧 ControlMaster 并清旧 known_hosts；切换 transport 同步处理 SSH 密钥与 Agent 令牌；
     变更共享/授权名单时立即刷新 sched.json，撤回共享默认温和收尾并经 records.tell 通知受影响项目，显式 force_stop_revoked 时受控终止被撤回者在跑任务。"""
     LS.need()
