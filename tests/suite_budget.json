@@ -25,8 +25,7 @@
       "tests/test_colab_launch.py": 1,
       "tests/test_colab_relay.py": 2,
       "tests/test_macos_posix_mps.py": 1,
-      "tests/test_orphan_guard.py": 1,
-      "tests/test_serve.py": 8
+      "tests/test_orphan_guard.py": 1
     },
     "cached_write_text": {},
     "time_patch": {
@@ -55,50 +54,10 @@
       "tests/pages/preview.py": 2,
       "tests/test_client.py": 2,
       "tests/test_member_onboard.py": 9,
-      "tests/test_queue_api.py": 13,
-      "tests/test_serve.py": 34
+      "tests/test_queue_api.py": 13
     },
-    "long_test_methods": {
-      "tests/test_serve.py::AuthTest.test_cli_version_response_headers_and_hint": 136,
-      "tests/test_serve.py::AuthTest.test_issue444_cli_echo_and_fit_isolation": 101,
-      "tests/test_serve.py::AuthTest.test_issue535_diff_no_leak_and_pool_worker_clean": 90,
-      "tests/test_serve.py::AuthTest.test_member_portal_routes_and_isolation": 71,
-      "tests/test_serve.py::AuthTest.test_project_compute_permissions_and_removed_host_assign": 63,
-      "tests/test_serve.py::AuthTest.test_report_kind_and_triage_isolation": 98,
-      "tests/test_serve.py::AuthTest.test_report_lifecycle_batch_and_auto_advance": 62,
-      "tests/test_serve.py::AuthTest.test_user_events_records_and_hosts_borrow_isolation": 92,
-      "tests/test_serve.py::AuthTest.test_worker_add_pool_immediate_queue_ls_and_wake_dirty": 75,
-      "tests/test_serve.py::AvatarServeTest.test_avatar_http_flow_security_and_isolation": 103,
-      "tests/test_serve.py::CacheGzipEtagTest.test_assets_etag_304_gzip_and_sensitive_no_store": 182,
-      "tests/test_serve.py::DiskTest.test_project_dirs_growth_and_job_writes": 63,
-      "tests/test_serve.py::DiskTest.test_project_writes_split_history_slots_and_scan_sets": 85,
-      "tests/test_serve.py::OverviewTest.test_reads_worker_status": 97,
-      "tests/test_serve.py::PoolChangeTellTest.test_pool_save_and_remove_tell_scoped_to_members_and_admins": 155,
-      "tests/test_serve.py::RelaunchTest.test_slow_worker_alive_not_replaced": 61,
-      "tests/test_serve.py::ResetHistApiTest.test_reset_hist_all_tags_validation_multi_host_pool_link_and_cli": 123,
-      "tests/test_serve.py::ResetHistApiTest.test_reset_hist_api_auth_validation_dedup_and_cli": 104,
-      "tests/test_serve.py::ServeLazyOverview528Test.test_admin_user_no_cache_cross_contamination_550": 128,
-      "tests/test_serve.py::ServeLazyOverview528Test.test_lazy_endpoints_permissions_etag_invalidation_and_collect_lite": 200,
-      "tests/test_serve.py::ServeLazyOverview528Test.test_lite_view_cropping_and_full_offline_compatibility": 110,
-      "tests/test_serve.py::ServeMemCache530Test.test_response_caches_overwrite_in_place_and_gz_zero_decompress": 143,
-      "tests/test_serve.py::ServePerf518Test.test_304_short_circuit_caches_etag_and_occ_reuse": 164,
-      "tests/test_serve.py::ServePerf518Test.test_http11_keep_alive_pipeline_and_long_poll": 76,
-      "tests/test_serve.py::ServePerf524Test.test_collect_fresh_timeout_lan_vs_public_and_cache_reuse": 63,
-      "tests/test_serve.py::ServePerf524Test.test_html_cache_304_and_isolation": 95,
-      "tests/test_serve.py::ServePerf524Test.test_records_and_events_exact_sig_cache_304": 79,
-      "tests/test_serve.py::ServePerf526Test.test_hot_paths_reuse_cached_rows_without_mutation": 77,
-      "tests/test_serve.py::ServePerf526Test.test_project_html_throttle_and_snapshot_cache": 68,
-      "tests/test_serve.py::ServePerf526Test.test_shutdown_ev_wakes_long_polls_immediately": 79,
-      "tests/test_serve.py::ServeTest.test_sched_weight_and_view": 73,
-      "tests/test_serve.py::StateFilesTest.test_occupancy_prefers_live_running_and_fallbacks": 80,
-      "tests/test_serve.py::UiVersionHeader559Test.test_intro_html_route_auth_cache_404_and_not_inlined": 66,
-      "tests/test_serve.py::UiVersionHeader559Test.test_onboard_guide_dual_urls_and_users_summary": 195,
-      "tests/test_serve.py::UiVersionHeader559Test.test_public_url_prefix_and_unauth_boundary": 71,
-      "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80
-    },
-    "unclassified_test_files": [
-      "tests/test_serve.py"
-    ],
+    "long_test_methods": {},
+    "unclassified_test_files": [],
     "board_time_time": {
       "labmon/__main__.py": 10,
       "labmon/agent.py": 16,
