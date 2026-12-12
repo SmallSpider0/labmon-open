@@ -1117,6 +1117,126 @@ class LabmonAgent:
             target = os.path.join(hdir, name)
             _write_atomic(target, json.dumps(val, ensure_ascii=False, separators=(",", ":")) + "\n")
 
+    def _send_sync(self, base_body: dict, status: Any, probe: Any, degraded: bool) -> Tuple[int, dict]:
+        body: Dict[str, Any] = dict(base_body, status=status, probe=probe)
+        is_inc_body = False
+        # 413 降级保心跳轮次、服务端从没确认过哈希（旧服务端）或本机还没有 worker/pure.py 时都发全量；
+        # 哈希只用 worker/pure.py 的唯一实现，不在本文件另留一份（#572 审查）
+        wp = None if (degraded or not self._ack_url) else _load_worker_pure(self.worker_home, require="probe_hashes")
+        if wp is not None:
+            # Level 1：status 整份内容哈希不变跳过（含 t，保证 STALE_S 判定不漂移）
+            if isinstance(status, dict) and self._ack_status_sha:
+                st_sha = wp.sync_content_hash(status)
+                if st_sha == self._ack_status_sha:
+                    del body["status"]
+                    body.update(status_unchanged=True, status_sha=st_sha)
+                    is_inc_body = True
+            # Level 1 整份 probe（不含顶层 t）跳过 / Level 2 清单级增量；每条清单只序列化一次
+            if isinstance(probe, dict) and (self._ack_probe_sha or self._ack_probe_q_shas):
+                pr_sha, q_shas = wp.probe_hashes(probe)
+                if pr_sha == self._ack_probe_sha:
+                    del body["probe"]
+                    body.update(probe_unchanged=True, probe_sha=pr_sha)
+                    if probe.get("t") is not None:
+                        body["probe_t"] = probe.get("t")
+                    is_inc_body = True
+                else:
+                    delta_probe, unchanged_qs, is_delta = wp.build_probe_delta(probe, self._ack_probe_q_shas, q_shas)
+                    if is_delta:
+                        body.update(probe_delta=True, probe=delta_probe, probe_unchanged_queues=unchanged_qs, probe_sha=pr_sha)
+                        is_inc_body = True
+
+        code, resp = 0, {}
+        if is_inc_body:
+            # 增量体只发给确认过这份基线的入口（不随 Poll 线程轮转）；那边没回 200（409 standby、网络错误等）就清掉基线、照常轮转发全量，
+            # 免得部署交接或主备切换时把省略正文的增量体发给没确认过基线（或不认这些字段）的看板
+            try:
+                code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0, base_url=self._ack_url)
+            except (urllib.error.URLError, OSError, ValueError):
+                code = 0
+            if code != 200:
+                if (
+                    code == 0
+                    or code in _ROTATE_HTTP_CODES
+                    or (code == 409 and resp.get("standby"))
+                ):
+                    self.http._rotate(self._ack_url)   # 那个入口不可用：原子 CAS 推进，全量直接从下一个入口发起，不再先撞它一次
+                self._clear_sync_ack()
+        if code != 200:
+            code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=30.0)
+        return code, resp
+
+    def _apply_sync_response(self, resp: dict, degraded: bool) -> bool:
+        """应用下发内容，返回本轮是否切换了 worker_home。"""
+        if isinstance(resp.get("sync_interval"), (int, float)) and resp["sync_interval"] >= 5:
+            self.interval = int(resp["sync_interval"])
+        wh_changed = False
+        if isinstance(resp.get("host_cfg"), dict):
+            wh_changed = self._apply_host_cfg(resp["host_cfg"])
+
+        # 按服务端 200 响应更新两级哈希确认基线（413 降级轮或目录切换轮不缓存旧基线；服务端要求补发时立即清基线并唤醒）
+        if degraded or wh_changed:
+            self._clear_sync_ack()
+        else:
+            ack_url = self.http.last_base()   # 实际回这份响应的入口（本线程记的），不用会被 Poll 线程改的 current_url
+            if resp.get("need_full_status"):
+                self._ack_status_sha = None
+                self._wake_sync.set()
+            elif "status_sha" in resp:
+                s_ack = resp.get("status_sha")
+                self._ack_status_sha = str(s_ack) if isinstance(s_ack, str) and s_ack else None
+            else:
+                self._ack_status_sha = None
+
+            if resp.get("need_full_probe"):
+                self._ack_probe_sha = None
+                self._ack_probe_q_shas = {}
+                self._wake_sync.set()
+            elif "probe_sha" in resp:
+                p_ack = resp.get("probe_sha")
+                self._ack_probe_sha = str(p_ack) if isinstance(p_ack, str) and p_ack else None
+                q_ack = resp.get("probe_queue_shas")
+                if isinstance(q_ack, dict):
+                    self._ack_probe_q_shas = {
+                        str(k): str(v)
+                        for k, v in q_ack.items()
+                        if isinstance(k, str) and isinstance(v, str) and v
+                    }
+                else:
+                    self._ack_probe_q_shas = {}
+            else:
+                self._ack_probe_sha = None
+                self._ack_probe_q_shas = {}
+
+            if self._ack_status_sha or self._ack_probe_sha or self._ack_probe_q_shas:
+                self._ack_url = ack_url
+            else:
+                self._ack_url = None
+        if isinstance(resp.get("probe_spec"), dict):
+            with self._cfg_lock:
+                self._probe_spec = resp["probe_spec"]
+        if isinstance(resp.get("put"), dict):
+            self._write_put_files(resp["put"])
+            self._put_sig = str(resp.get("put_sig") or "")
+            self._poll_seen_put_sig = self._put_sig
+        elif resp.get("put_sig") and not wh_changed:
+            # 目录切换时绝不确认旧目录的 put_sig，等新目录拿到完整 put 后再记签名
+            self._put_sig = str(resp["put_sig"])
+            self._poll_seen_put_sig = self._put_sig
+
+        # 按需拉取最新 worker/probe 代码包（仅在需要时；临时 zipapp 模式自带完整包时仅缺文件拉取）
+        want_sha = resp.get("worker_bundle_sha")
+        if self._auto_update_bundle and want_sha and want_sha != self._bundle_sha:
+            ok, msg = self.ensure_bundle(expected_sha=want_sha)
+            if not ok:
+                _log(msg)
+
+        for cmd in resp.get("commands") or []:
+            self._handle_and_ack(cmd)
+
+        self._on_sync_response(resp)
+        return wh_changed
+
     def sync_once(self, _retry_wh: bool = True) -> Tuple[bool, int]:
         """执行一轮 sync 上报并处理响应。返回 (是否成功, HTTP 状态码)。"""
         hdir = self._host_dir()
@@ -1208,52 +1328,8 @@ class LabmonAgent:
         extra = self._extra_sync_fields(status=status, probe=probe)
         if extra:
             base_body.update(extra)
-        body: Dict[str, Any] = dict(base_body, status=status, probe=probe)
-        is_inc_body = False
-        # 413 降级保心跳轮次、服务端从没确认过哈希（旧服务端）或本机还没有 worker/pure.py 时都发全量；
-        # 哈希只用 worker/pure.py 的唯一实现，不在本文件另留一份（#572 审查）
-        wp = None if (skip_probe or minimal or not self._ack_url) else _load_worker_pure(self.worker_home, require="probe_hashes")
-        if wp is not None:
-            # Level 1：status 整份内容哈希不变跳过（含 t，保证 STALE_S 判定不漂移）
-            if isinstance(status, dict) and self._ack_status_sha:
-                st_sha = wp.sync_content_hash(status)
-                if st_sha == self._ack_status_sha:
-                    del body["status"]
-                    body.update(status_unchanged=True, status_sha=st_sha)
-                    is_inc_body = True
-            # Level 1 整份 probe（不含顶层 t）跳过 / Level 2 清单级增量；每条清单只序列化一次
-            if isinstance(probe, dict) and (self._ack_probe_sha or self._ack_probe_q_shas):
-                pr_sha, q_shas = wp.probe_hashes(probe)
-                if pr_sha == self._ack_probe_sha:
-                    del body["probe"]
-                    body.update(probe_unchanged=True, probe_sha=pr_sha)
-                    if probe.get("t") is not None:
-                        body["probe_t"] = probe.get("t")
-                    is_inc_body = True
-                else:
-                    delta_probe, unchanged_qs, is_delta = wp.build_probe_delta(probe, self._ack_probe_q_shas, q_shas)
-                    if is_delta:
-                        body.update(probe_delta=True, probe=delta_probe, probe_unchanged_queues=unchanged_qs, probe_sha=pr_sha)
-                        is_inc_body = True
-
-        code, resp = 0, {}
-        if is_inc_body:
-            # 增量体只发给确认过这份基线的入口（不随 Poll 线程轮转）；那边没回 200（409 standby、网络错误等）就清掉基线、照常轮转发全量，
-            # 免得部署交接或主备切换时把省略正文的增量体发给没确认过基线（或不认这些字段）的看板
-            try:
-                code, resp = self.http.request("POST", "/api/agent/sync", body=body, timeout=30.0, base_url=self._ack_url)
-            except (urllib.error.URLError, OSError, ValueError):
-                code = 0
-            if code != 200:
-                if (
-                    code == 0
-                    or code in _ROTATE_HTTP_CODES
-                    or (code == 409 and resp.get("standby"))
-                ):
-                    self.http._rotate(self._ack_url)   # 那个入口不可用：原子 CAS 推进，全量直接从下一个入口发起，不再先撞它一次
-                self._clear_sync_ack()
-        if code != 200:
-            code, resp = self.http.request("POST", "/api/agent/sync", body=dict(base_body, status=status, probe=probe), timeout=30.0)
+        degraded = skip_probe or minimal
+        code, resp = self._send_sync(base_body, status, probe, degraded)
         if code != 200 or not isinstance(resp, dict):
             if code == 413:
                 if self._batch_bytes > SYNC_MIN_BATCH_BYTES:
@@ -1285,74 +1361,7 @@ class LabmonAgent:
         if more_ev or more_usage:
             self._wake_sync.set()
 
-        if isinstance(resp.get("sync_interval"), (int, float)) and resp["sync_interval"] >= 5:
-            self.interval = int(resp["sync_interval"])
-        wh_changed = False
-        if isinstance(resp.get("host_cfg"), dict):
-            wh_changed = self._apply_host_cfg(resp["host_cfg"])
-
-        # 按服务端 200 响应更新两级哈希确认基线（413 降级轮或目录切换轮不缓存旧基线；服务端要求补发时立即清基线并唤醒）
-        if skip_probe or minimal or wh_changed:
-            self._clear_sync_ack()
-        else:
-            ack_url = self.http.last_base()   # 实际回这份响应的入口（本线程记的），不用会被 Poll 线程改的 current_url
-            if resp.get("need_full_status"):
-                self._ack_status_sha = None
-                self._wake_sync.set()
-            elif "status_sha" in resp:
-                s_ack = resp.get("status_sha")
-                self._ack_status_sha = str(s_ack) if isinstance(s_ack, str) and s_ack else None
-            else:
-                self._ack_status_sha = None
-
-            if resp.get("need_full_probe"):
-                self._ack_probe_sha = None
-                self._ack_probe_q_shas = {}
-                self._wake_sync.set()
-            elif "probe_sha" in resp:
-                p_ack = resp.get("probe_sha")
-                self._ack_probe_sha = str(p_ack) if isinstance(p_ack, str) and p_ack else None
-                q_ack = resp.get("probe_queue_shas")
-                if isinstance(q_ack, dict):
-                    self._ack_probe_q_shas = {
-                        str(k): str(v)
-                        for k, v in q_ack.items()
-                        if isinstance(k, str) and isinstance(v, str) and v
-                    }
-                else:
-                    self._ack_probe_q_shas = {}
-            else:
-                self._ack_probe_sha = None
-                self._ack_probe_q_shas = {}
-
-            if self._ack_status_sha or self._ack_probe_sha or self._ack_probe_q_shas:
-                self._ack_url = ack_url
-            else:
-                self._ack_url = None
-        if isinstance(resp.get("probe_spec"), dict):
-            with self._cfg_lock:
-                self._probe_spec = resp["probe_spec"]
-        if isinstance(resp.get("put"), dict):
-            self._write_put_files(resp["put"])
-            self._put_sig = str(resp.get("put_sig") or "")
-            self._poll_seen_put_sig = self._put_sig
-        elif resp.get("put_sig") and not wh_changed:
-            # 目录切换时绝不确认旧目录的 put_sig，等新目录拿到完整 put 后再记签名
-            self._put_sig = str(resp["put_sig"])
-            self._poll_seen_put_sig = self._put_sig
-
-        # 按需拉取最新 worker/probe 代码包（仅在需要时；临时 zipapp 模式自带完整包时仅缺文件拉取）
-        want_sha = resp.get("worker_bundle_sha")
-        if self._auto_update_bundle and want_sha and want_sha != self._bundle_sha:
-            ok, msg = self.ensure_bundle(expected_sha=want_sha)
-            if not ok:
-                _log(msg)
-
-        for cmd in resp.get("commands") or []:
-            self._handle_and_ack(cmd)
-
-        self._on_sync_response(resp)
-
+        wh_changed = self._apply_sync_response(resp, degraded)
         # 若本轮切换了 worker_home 且响应未携带 put，立即以空 put_sig 补发一轮，确保新目录立刻落盘 sched.json 等配置
         if wh_changed and not isinstance(resp.get("put"), dict) and _retry_wh:
             return self.sync_once(_retry_wh=False)

@@ -2272,6 +2272,27 @@ def _finish_attached_exit(tracker: EphemeralTracker, pid: int, *, kind: str = "�
     return 0
 
 
+def _detach_monitor(tracker: EphemeralTracker, pid: int) -> None:
+    tracker._stop.set()
+    if tracker._thread and tracker._thread.is_alive():
+        tracker._thread.join(timeout=0.2)
+    print(
+        "[labmon-ephemeral] 收到中断信号，已脱离对 PID {} 的监控（未终止目标进程）".format(pid),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _attached_alive(pid: int, expected_starttime: Optional[int], active_pgid: Optional[int], proot: str) -> bool:
+    if active_pgid is not None:
+        return (
+            _is_target_alive(pid, expected_starttime, proc_root=proot)
+            or _is_pgroup_alive(active_pgid, expected_starttime=expected_starttime, proc_root=proot)
+        )
+    else:
+        return _is_target_alive(pid, expected_starttime, proc_root=proot)
+
+
 def attach_process(
     pid: int,
     tracker: EphemeralTracker,
@@ -2357,13 +2378,7 @@ def attach_process(
             with stop_lock:
                 sent_at = stop_sent_at[0]
                 active_pgid = stop_pgid[0]
-            if active_pgid is not None:
-                still_alive = (
-                    _is_target_alive(pid, expected_starttime, proc_root=proot)
-                    or _is_pgroup_alive(active_pgid, expected_starttime=expected_starttime, proc_root=proot)
-                )
-            else:
-                still_alive = _is_target_alive(pid, expected_starttime, proc_root=proot)
+            still_alive = _attached_alive(pid, expected_starttime, active_pgid, proot)
             if local_sig[0]:                         # 本机中断先于退出判定：同一轮目标恰好退出也只脱离，不收尾、不释放（同 relay）
                 with stop_lock:
                     if stop_sent_at[0] is None:
@@ -2403,14 +2418,7 @@ def attach_process(
             wake.clear()
 
         if detached:
-            tracker._stop.set()
-            if tracker._thread and tracker._thread.is_alive():
-                tracker._thread.join(timeout=0.2)
-            print(
-                "[labmon-ephemeral] 收到中断信号，已脱离对 PID {} 的监控（未终止目标进程）".format(pid),
-                file=sys.stderr,
-                flush=True,
-            )
+            _detach_monitor(tracker, pid)
             return 128 + abs(local_sig[0])
 
         if tailer is not None:
