@@ -623,6 +623,153 @@ def _say_cool(st: dict, cat: str, t: float, kind: str, hid: str, who: str | None
         msgs.append(msg)
 
 
+def _borrow_signals(ws: dict, st: dict, swap: bool):
+    """读本轮用量与截止受阻情况，缺少 worker 状态时沿用上次结果。"""
+    late = late_jobs(ws)                         # 截止前跑不完、不会在这台放的（到期提醒附上，看板的 host_cut 告警按它认）
+    g = ws.get("guest") or {}                    # worker 量的对方用量、超出预留的几项、内核杀了对方进程的时刻
+    back = g.get("back") or ([f"PID {p.get('hpid')}（{p.get('comm') or 'labmon 之外'}）" for p in ws.get("gpu_procs") or [] if p.get("owner") == "other"]
+                             if swap else [])    # 换给自己的没有 guest 指令：别人的 GPU 进程就算
+    back_kinds = g.get("back_kinds")
+    tight = g.get("tight")                       # 快撞上限：不停正在跑的，提醒用户线下和对方商量
+    if ws:
+        st["last"] = {"late": late, "back": back, "back_kinds": back_kinds, "tight": tight}
+    else:                                        # 这一轮没拿到 worker 状态（读这台失败、状态读不出、worker 不在）：沿用上次的，
+        late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 host_cut、borrow_back 消失再出现、labmon wait 重复叫醒
+        late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 host_cut
+    return late, g, back, back_kinds, tight
+
+
+def _check_borrow_due(hid: str, st: dict, t: float, cut: float | None, why: str | None, *,
+                      name: str, who: str, swap: bool, run: list, late: list, say, ovr) -> None:
+    if cut and cut - DUE_WARN_S <= t < cut:
+        say(f"soon:{round(cut)}", "borrow_due", f"{name} 借用将到期：剩 {(cut - t) / 3600:.1f} 小时（{fmt_time(cut)} 还给 {who}，{why}），"
+            + ("到时在组内页换回" if swap else "到点停放新任务" + (f"，在跑 {_jobs(run)}" if run else "")) + _late_text(late, why, user=True))
+    if cut and t >= cut:
+        if not swap and not st.get("returning"):
+            st["returning"] = round(t)
+            ovr("add", "drain", hid)
+        say(f"due:{round(cut)}", "borrow_due", f"{name} 借用到期：{fmt_time(cut)} 到点，停放新任务，" + (
+            (f"{_jobs(run)} 跑完后" if run else "现在可") + f"在组内页「换人」换回给 {who}" if swap else
+            f"{_jobs(run)} 跑完就还给 {who}" if run else f"现在还给 {who}") + _late_text(late, why, user=True))
+        if run and t >= cut + OVER_S:
+            say(f"over:{round(cut)}", "borrow_due", f"{name} 借用超时：已超 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
+                + (f"跑完换回给 {who}" if swap else "要马上还去看板点「现在停」"))
+
+
+def _mark_returned(e: dict, st: dict, t: float, done: str, msgs: list, out: list) -> None:
+    msgs.append(done)
+    st.update(returning=None, done=round(t))
+    out += msgs
+    e["borrow"] = None
+    CP.attach_caps(e)
+
+
+def _check_borrowed_host(e: dict, b: dict, hid: str, t: float, lease: float | None, sts: dict, *,
+                         swap: bool, finish_fn, ovr, evs: list, out: list, wake: list) -> bool:
+    """检查一台借用机，写入快照与唤醒消息，返回本轮是否已归还。"""
+    cut, why = cutoff(b, lease)
+    st = sts.setdefault(hid, {})
+    st.setdefault("warned", [])
+    ws = (e.get("status") or {}) if e.get("worker_up") else {}      # worker 不在时不算“跑完了”
+    run = [j for j in ws.get("running", []) if not j.get("hold")]
+    busy = bool(run or any(ln.get("jobs") for ln in ws.get("todo") or []))   # 我们在这台有任务在跑或在排：对方回来用才影响到用户（#646）
+    late, g, back, back_kinds, tight = _borrow_signals(ws, st, swap)
+    who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
+    say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
+    hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还
+    if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
+        try:
+            done = finish_fn(hid, gone="stopped")
+            _mark_returned(e, st, t, done, msgs, out)
+            return True
+        except ConfigError as x:
+            say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", f"{name} 作业已停但没还成：{x}")
+    if b.get("until_bad"):                       # 手写的 borrow_until 认不出（config._until）：说一次，不然静默当成没约定
+        say(f"badts:{b['until_bad']}", "borrow", f"{name} 的 borrow_until「{b['until_bad']}」认不出，当作没约定时间：要写成 "
+            f"{fmt_time(t, year=True)} 这样（YYYY-MM-DD HH:MM），改 ~/.config/labmon/hosts.toml 或 labmon borrow {hid} --until …")
+    aw = g.get("away") or {}                     # 对方说好不用、却回来了（worker 判的）：清掉主机清单的 borrow_away，下面重下指令时就不带了
+    if aw.get("end") and b.get("away") and abs(b["away"] - aw["until"]) < 60 and not swap:   # 作废的是现在这一次（刚重新勾的不清）
+        set_fleet_keys({"borrow_away": None}, f"{name}：{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了，恢复按预留借卡", sid=hid)
+        b = {**b, "away": None}
+        st["away_back"] = {"t": aw["end"], "msg": f"{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）：{hid} 恢复按预留借卡，超出的部分不再放新任务"}
+        if back:                                 # 同一件事只提醒一次（下面的“用得比预留多”不再另说）
+            st["back"] = round(t)
+            st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
+        who_s = "" if who in name else f" {who}"
+        say(f"away:{aw['end']}", "borrow_back", f"{name}{who_s} 提前回来：{aw.get('why') or '在用'}（原定 {fmt_time(aw['until'])} 前不用），"
+            "恢复按预留借卡，超出部分停放新任务" + ("，在跑任务照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
+    away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
+    if ws and not st.get("returning"):
+        _sync(hid, ovr, ws.get("overrides") or [], lease)
+    _check_borrow_due(hid, st, t, cut, why, name=name, who=who, swap=swap, run=run, late=late, say=say, ovr=ovr)
+    if back and not away_on:
+        if not st.get("back"):
+            st["back"] = round(t)
+        has_gpu = _back_has_gpu(back_kinds, back, swap)
+        cat = "gpu" if has_gpu else "cpu_ram"
+        who_s = "" if who in name else f" {who}"
+        _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name}" + (
+            f" 出现他人 GPU 进程：{'、'.join(back[:3])}，停放新任务" if swap else
+            f"{who_s} 超出预留：{'；'.join(back[:3])}，这部分停放新任务") + (
+            "，在跑任务照常跑完" if run else ""),
+            evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
+    elif ws and not back:
+        st["back"] = None
+    if tight:
+        if not st.get("tight"):
+            st["tight"] = round(t)
+        _say_cool(st, "tight", t, "borrow_back", hid, b.get("holder"),
+                  f"{name} 资源逼近上限：{tight}，在跑{(' ' + _jobs(run)) if run else ''}照常跑完、停放新任务；"
+                  + f"要停和 {who} 商量后去看板点「现在停」",
+                  evs, msgs, push=True)
+    elif ws and not tight:
+        st["tight"] = None
+    seen = st.get("seen") or 0                   # 对方被挤到：我们的任务被 OOM 挤掉、内核杀了 labmon 之外的进程。这次借用的预留调高
+    hits = [f"{v['name']} {v['why']}" for v in ws.get("voided") or [] if v.get("how") == "squeeze" and v["t"] > seen] \
+        + ([f"内核杀了 labmon 之外的进程（多半是 {who} 的）"] if (g.get("hit") or 0) > seen else [])
+    if hits and not swap:
+        st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
+        st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
+        say(f"hit:{st['seen']}", "borrow_hit", f"{name} 挤到了 {who}：{'；'.join(hits[:3])}，本次借用预留调到 ×{st['bump']:g}")
+    if st.get("returning") and ws and not run and not swap:
+        try:
+            done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),
+                             mine=(ws.get("keepalive") or {}).get("mine"),
+                             kill=[j["pid"] for j in ws.get("running", []) if j.get("hold") and j.get("pid")])
+            _mark_returned(e, st, t, done, msgs, out)
+            return True
+        except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
+            say(f"nofin:{st['returning']}", "borrow_return", f"{name} 没还成：{x}；连上了会自动再还")
+    out += msgs
+    ps = b.get("for")
+    ep = f"{hid}:{round(b['since'])}" if b.get("since") else hid      # wake 的 key 带这一次借用（#109）：还了又借是新的一次，6 小时内也叫醒；换给自己的没有起点
+    kp = None if swap else _keep(hid, t)
+    e["borrow"] = {**b, "cutoff": cut, "why": why, "returning": st.get("returning"), "now": bool(st.get("returning") and st.get("now")), "back": back, "back_since": st.get("back"), "tight": tight,
+                   "overdue": bool(cut and t >= cut and run), "keep": kp, "other": g.get("other"),
+                   "late": late, "late_do": late_do(why) if late else None, "late_say": late_do(why, user=True) if late else None}
+    CP.attach_caps(e)
+    if st.get("returning") or (cut and t >= cut):           # 要还的原因照实写：到点、用户点了跑完就还、现在停
+        due = f"到了约定时间（{fmt_time(cut)}）" if cut and t >= cut else "正在停下，停完就还" if st.get("now") else "要还了（用户点了跑完就还）"
+        # key 归并到统一事件键 host_expiring（#690 U8 / #715），仍带要还的时刻（#129）：点了跑完就还、撤销、再点是新的一次；换给自己的没有 returning，取约定时刻
+        wake.append({"key": f"host_expiring:{ep}:{st.get('returning') or round(cut)}", "projects": ps, "host": hid,
+                     "msg": f"{hid} {due}，不再放新任务" + ("" if swap or st.get("now") else "，跑完就还") + "：别再往它上面加任务，给已有清单追加行也不要" + _late_text(late, why)})
+    else:
+        gpus = (ws.get("info") or {}).get("gpus") or []
+        wake.append({"key": f"borrow:{ep}", "projects": ps,
+                     "msg": f"借到 {who} 的 {hid}" + (f"（{len(gpus)} 张 {gpus[0].get('name')}）" if gpus else "")
+                     + (f"，到 {fmt_time(cut)}：之前跑得完的任务才放行（按预计时长估：同类跑过的实际耗时，或按 实际/估时 折算的 est_min）" if cut else "")
+                     + (f"，只给 {'、'.join(ps)} 用" if ps else "")
+                     + (f"；{keep_text(kp)}" + ("" if kp.get("away") else "，对方超出的部分不放新任务，正在跑的照常跑完") if kp else "")
+                     + "。同一共享盘上算力池里这些项目的共享清单，它下一轮起自动逐行认领（不用挪行；要还了、对方用回就停领，剩下的池接着领）"
+                     + f"；只在它上面跑的清单另登记：labmon worker add {hid} ROOT JOBS --project <项目>；独占的等对方用完才跑，被对方打扰会作废重排"})
+    if back and not away_on:                     # key 带这一次借用（#129）；不带对方开始超出的时刻：back 一轮为空就清掉重记，门槛上下来回会反复叫醒
+        wake.append({"key": f"borrow_back:{ep}", "projects": ps, "host": hid, "msg": f"{who} 在用 {hid}（{'；'.join(back[:3])}）：这部分不再放新任务"})
+    ab = st.get("away_back")                     # 说好不用被对方作废：一小时内 wait 都报（back 可能为空：hold 为真且在预留以内、因 OOM 作废）
+    if ab and t - ab["t"] < OVER_S:
+        wake.append({"key": f"borrow_back:{ep}:away:{ab['t']}", "projects": ps, "host": hid, "msg": ab["msg"]})
+    return False
+
+
 def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish, ovr=_ovr) -> tuple[list[str], list[dict]]:
     """每轮全局采集后调用：补齐指令、到点提醒、对方在用时提醒、要还且跑完了就归还；给借来的主机填 e["borrow"]。
     返回 (要弹的通知, wake 条目 [{key, msg, projects}]，projects 为 None 是各项目都报)。"""
@@ -639,138 +786,9 @@ def check(hosts: list[dict], t: float, cfg: dict | None = None, finish_fn=finish
             continue
         e, swap = by[hid], bool(b.get("swap"))
         lease = None if swap else F.lease_end(fst.get(hid) or {}, cfg, host=e, boot_rec=boots.get(hid))
-        cut, why = cutoff(b, lease)
-        st = sts.setdefault(hid, {})
-        st.setdefault("warned", [])
-        ws = (e.get("status") or {}) if e.get("worker_up") else {}      # worker 不在时不算“跑完了”
-        run = [j for j in ws.get("running", []) if not j.get("hold")]
-        busy = bool(run or any(ln.get("jobs") for ln in ws.get("todo") or []))   # 我们在这台有任务在跑或在排：对方回来用才影响到用户（#646）
-        late = late_jobs(ws)                         # 截止前跑不完、不会在这台放的（到期提醒附上，看板的 host_cut 告警按它认）
-        g = ws.get("guest") or {}                    # worker 量的对方用量、超出预留的几项、内核杀了对方进程的时刻
-        back = g.get("back") or ([f"PID {p.get('hpid')}（{p.get('comm') or 'labmon 之外'}）" for p in ws.get("gpu_procs") or [] if p.get("owner") == "other"]
-                                 if swap else [])    # 换给自己的没有 guest 指令：别人的 GPU 进程就算
-        back_kinds = g.get("back_kinds")
-        tight = g.get("tight")                       # 快撞上限：不停正在跑的，提醒用户线下和对方商量
-        if ws:
-            st["last"] = {"late": late, "back": back, "back_kinds": back_kinds, "tight": tight}
-        else:                                        # 这一轮没拿到 worker 状态（读这台失败、状态读不出、worker 不在）：沿用上次的，
-            late, back, back_kinds, tight = ((st.get("last") or {}).get(k) for k in ("late", "back", "back_kinds", "tight"))   # 免得 host_cut、borrow_back 消失再出现、labmon wait 重复叫醒
-            late, back = late or [], back or []      # worker 不在时项目探针那边车道没有 held，沿用的 late 不会报出 host_cut
-        who, name, msgs = b.get("holder") or "原使用人", e.get("label", hid), []
-        say = lambda key, kind, msg, push=True: _say(st, key, kind, hid, b.get("holder"), msg, evs, msgs, push=push)   # noqa: E731
-        hl = e.get("health") or {}                   # #171：掉线判定（health.link_step）+ 平台核对作业不在运行 → 按已停归还
-        if not swap and hl.get("state") == "down" and FO.job_stopped(hid, after=b.get("since"), down_since=hl.get("since"))[0]:
-            try:
-                done = finish_fn(hid, gone="stopped")
-                msgs.append(done)
-                st.update(returning=None, done=round(t))
-                out += msgs
-                e["borrow"] = None
-                CP.attach_caps(e)
-                returned_any = True
-                continue
-            except ConfigError as x:
-                say(f"nofin:stopped:{round(hl.get('since') or t)}", "borrow_return", f"{name} 作业已停但没还成：{x}")
-        if b.get("until_bad"):                       # 手写的 borrow_until 认不出（config._until）：说一次，不然静默当成没约定
-            say(f"badts:{b['until_bad']}", "borrow", f"{name} 的 borrow_until「{b['until_bad']}」认不出，当作没约定时间：要写成 "
-                f"{fmt_time(t, year=True)} 这样（YYYY-MM-DD HH:MM），改 ~/.config/labmon/hosts.toml 或 labmon borrow {hid} --until …")
-        aw = g.get("away") or {}                     # 对方说好不用、却回来了（worker 判的）：清掉主机清单的 borrow_away，下面重下指令时就不带了
-        if aw.get("end") and b.get("away") and abs(b["away"] - aw["until"]) < 60 and not swap:   # 作废的是现在这一次（刚重新勾的不清）
-            set_fleet_keys({"borrow_away": None}, f"{name}：{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了，恢复按预留借卡", sid=hid)
-            b = {**b, "away": None}
-            st["away_back"] = {"t": aw["end"], "msg": f"{who} 说好 {fmt_time(aw['until'])} 前不用，现在回来了（{aw.get('why') or '在用'}）：{hid} 恢复按预留借卡，超出的部分不再放新任务"}
-            if back:                                 # 同一件事只提醒一次（下面的“用得比预留多”不再另说）
-                st["back"] = round(t)
-                st.setdefault("notify_at", {})["gpu" if _back_has_gpu(back_kinds, back, swap) else "cpu_ram"] = round(t)
-            who_s = "" if who in name else f" {who}"
-            say(f"away:{aw['end']}", "borrow_back", f"{name}{who_s} 提前回来：{aw.get('why') or '在用'}（原定 {fmt_time(aw['until'])} 前不用），"
-                "恢复按预留借卡，超出部分停放新任务" + ("，在跑任务照常跑完" if run else ""), push=busy)   # 我们闲着：只进记录（#646）
-        away_on = bool(b.get("away") and t < b["away"])   # 说好不用还有效：新出现的对方 GPU 进程连着两轮才算回来（worker），一轮的不提醒
-        if ws and not st.get("returning"):
-            _sync(hid, ovr, ws.get("overrides") or [], lease)
-        if cut and cut - DUE_WARN_S <= t < cut:
-            say(f"soon:{round(cut)}", "borrow_due", f"{name} 借用将到期：剩 {(cut - t) / 3600:.1f} 小时（{fmt_time(cut)} 还给 {who}，{why}），"
-                + ("到时在组内页换回" if swap else "到点停放新任务" + (f"，在跑 {_jobs(run)}" if run else "")) + _late_text(late, why, user=True))
-        if cut and t >= cut:
-            if not swap and not st.get("returning"):
-                st["returning"] = round(t)
-                ovr("add", "drain", hid)
-            say(f"due:{round(cut)}", "borrow_due", f"{name} 借用到期：{fmt_time(cut)} 到点，停放新任务，" + (
-                (f"{_jobs(run)} 跑完后" if run else "现在可") + f"在组内页「换人」换回给 {who}" if swap else
-                f"{_jobs(run)} 跑完就还给 {who}" if run else f"现在还给 {who}") + _late_text(late, why, user=True))
-            if run and t >= cut + OVER_S:
-                say(f"over:{round(cut)}", "borrow_due", f"{name} 借用超时：已超 {(t - cut) / 3600:.0f} 小时，{_jobs(run)} 还在跑；"
-                    + (f"跑完换回给 {who}" if swap else "要马上还去看板点「现在停」"))
-        if back and not away_on:
-            if not st.get("back"):
-                st["back"] = round(t)
-            has_gpu = _back_has_gpu(back_kinds, back, swap)
-            cat = "gpu" if has_gpu else "cpu_ram"
-            who_s = "" if who in name else f" {who}"
-            _say_cool(st, cat, t, "borrow_back", hid, b.get("holder"), f"{name}" + (
-                f" 出现他人 GPU 进程：{'、'.join(back[:3])}，停放新任务" if swap else
-                f"{who_s} 超出预留：{'；'.join(back[:3])}，这部分停放新任务") + (
-                "，在跑任务照常跑完" if run else ""),
-                evs, msgs, push=has_gpu and busy)   # 我们在这台没任务在跑也没在排：只进记录，不推（#646）
-        elif ws and not back:
-            st["back"] = None
-        if tight:
-            if not st.get("tight"):
-                st["tight"] = round(t)
-            _say_cool(st, "tight", t, "borrow_back", hid, b.get("holder"),
-                      f"{name} 资源逼近上限：{tight}，在跑{(' ' + _jobs(run)) if run else ''}照常跑完、停放新任务；"
-                      + f"要停和 {who} 商量后去看板点「现在停」",
-                      evs, msgs, push=True)
-        elif ws and not tight:
-            st["tight"] = None
-        seen = st.get("seen") or 0                   # 对方被挤到：我们的任务被 OOM 挤掉、内核杀了 labmon 之外的进程。这次借用的预留调高
-        hits = [f"{v['name']} {v['why']}" for v in ws.get("voided") or [] if v.get("how") == "squeeze" and v["t"] > seen] \
-            + ([f"内核杀了 labmon 之外的进程（多半是 {who} 的）"] if (g.get("hit") or 0) > seen else [])
-        if hits and not swap:
-            st["seen"] = max([v["t"] for v in ws.get("voided") or [] if v.get("how") == "squeeze"] + [g.get("hit") or 0])
-            st["bump"] = min(BUMP_MAX, round((st.get("bump") or 1.0) * BUMP_X ** len(hits), 2))
-            say(f"hit:{st['seen']}", "borrow_hit", f"{name} 挤到了 {who}：{'；'.join(hits[:3])}，本次借用预留调到 ×{st['bump']:g}")
-        if st.get("returning") and ws and not run and not swap:
-            try:
-                done = finish_fn(hid, wrote=(ws.get("storage") or {}).get("wrote"), stuck=(ws.get("keepalive") or {}).get("stuck"),
-                                 mine=(ws.get("keepalive") or {}).get("mine"),
-                                 kill=[j["pid"] for j in ws.get("running", []) if j.get("hold") and j.get("pid")])
-                msgs.append(done)
-                st.update(returning=None, done=round(t))
-                out += msgs
-                e["borrow"] = None
-                CP.attach_caps(e)
-                returned_any = True
-                continue
-            except ConfigError as x:                 # 多半是连不上：这一次要还只说一次，连上还掉了再报结果
-                say(f"nofin:{st['returning']}", "borrow_return", f"{name} 没还成：{x}；连上了会自动再还")
-        out += msgs
-        ps = b.get("for")
-        ep = f"{hid}:{round(b['since'])}" if b.get("since") else hid      # wake 的 key 带这一次借用（#109）：还了又借是新的一次，6 小时内也叫醒；换给自己的没有起点
-        kp = None if swap else _keep(hid, t)
-        e["borrow"] = {**b, "cutoff": cut, "why": why, "returning": st.get("returning"), "now": bool(st.get("returning") and st.get("now")), "back": back, "back_since": st.get("back"), "tight": tight,
-                       "overdue": bool(cut and t >= cut and run), "keep": kp, "other": g.get("other"),
-                       "late": late, "late_do": late_do(why) if late else None, "late_say": late_do(why, user=True) if late else None}
-        CP.attach_caps(e)
-        if st.get("returning") or (cut and t >= cut):           # 要还的原因照实写：到点、用户点了跑完就还、现在停
-            due = f"到了约定时间（{fmt_time(cut)}）" if cut and t >= cut else "正在停下，停完就还" if st.get("now") else "要还了（用户点了跑完就还）"
-            # key 归并到统一事件键 host_expiring（#690 U8 / #715），仍带要还的时刻（#129）：点了跑完就还、撤销、再点是新的一次；换给自己的没有 returning，取约定时刻
-            wake.append({"key": f"host_expiring:{ep}:{st.get('returning') or round(cut)}", "projects": ps, "host": hid,
-                         "msg": f"{hid} {due}，不再放新任务" + ("" if swap or st.get("now") else "，跑完就还") + "：别再往它上面加任务，给已有清单追加行也不要" + _late_text(late, why)})
-        else:
-            gpus = (ws.get("info") or {}).get("gpus") or []
-            wake.append({"key": f"borrow:{ep}", "projects": ps,
-                         "msg": f"借到 {who} 的 {hid}" + (f"（{len(gpus)} 张 {gpus[0].get('name')}）" if gpus else "")
-                         + (f"，到 {fmt_time(cut)}：之前跑得完的任务才放行（按预计时长估：同类跑过的实际耗时，或按 实际/估时 折算的 est_min）" if cut else "")
-                         + (f"，只给 {'、'.join(ps)} 用" if ps else "")
-                         + (f"；{keep_text(kp)}" + ("" if kp.get("away") else "，对方超出的部分不放新任务，正在跑的照常跑完") if kp else "")
-                         + "。同一共享盘上算力池里这些项目的共享清单，它下一轮起自动逐行认领（不用挪行；要还了、对方用回就停领，剩下的池接着领）"
-                         + f"；只在它上面跑的清单另登记：labmon worker add {hid} ROOT JOBS --project <项目>；独占的等对方用完才跑，被对方打扰会作废重排"})
-        if back and not away_on:                     # key 带这一次借用（#129）；不带对方开始超出的时刻：back 一轮为空就清掉重记，门槛上下来回会反复叫醒
-            wake.append({"key": f"borrow_back:{ep}", "projects": ps, "host": hid, "msg": f"{who} 在用 {hid}（{'；'.join(back[:3])}）：这部分不再放新任务"})
-        ab = st.get("away_back")                     # 说好不用被对方作废：一小时内 wait 都报（back 可能为空：hold 为真且在预留以内、因 OOM 作废）
-        if ab and t - ab["t"] < OVER_S:
-            wake.append({"key": f"borrow_back:{ep}:away:{ab['t']}", "projects": ps, "host": hid, "msg": ab["msg"]})
+        if _check_borrowed_host(e, b, hid, t, lease, sts, swap=swap, finish_fn=finish_fn, ovr=ovr,
+                                evs=evs, out=out, wake=wake):
+            returned_any = True
     cfg_after = (F.conf() or {}) if (returned_any and cfg_arg is None) else cfg
     for s in cfg_after.get("servers", []):           # 还了的：一天内 wait 还报，登记在上面的队列要换主机
         rt = parse_time(s.get("borrow_returned"))
