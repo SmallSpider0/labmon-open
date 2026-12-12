@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures as FX  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import api, collect, overview, worker as W, workerctl  # noqa: E402
 
 
@@ -57,7 +58,7 @@ SAMPLE_PS = """  1     0     1 Ss   20960 377:39.90 /sbin/launchd
 """
 
 
-class PosixParseTest(unittest.TestCase):
+class PosixParseTest(SmallTest):
     def test_parse_ps_time_formats(self):
         self.assertAlmostEqual(W.parse_ps_time("0:01.50"), 1.5, places=3)
         self.assertAlmostEqual(W.parse_ps_time("377:39.90"), 377 * 60 + 39.9, places=2)
@@ -128,7 +129,7 @@ class PosixParseTest(unittest.TestCase):
             self.assertFalse(W.posix_fallback_ok())
 
 
-class MpsAndDarwinQuotaTest(unittest.TestCase):
+class MpsCapacityTest(SmallTest):
     def test_mps_gpu_conservative_capacity_and_override(self):
         # 8 GiB -> min(5.2, 4.0) = 4.0 GiB
         g8 = W.mps_gpu(mem={"limit": 8.0, "anon": 2.0}, chip="Apple M2")
@@ -157,6 +158,24 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
         g = W.mps_gpu(mem={"limit": 16.0, "anon": 11.0}, chip="Apple M4")
         self.assertEqual(W.unacct_vram([g], []), {})
 
+    def test_darwin_no_gpu_reason_without_nvidia_smi_error(self):
+        """Intel Mac 或禁用 MPS（无 GPU）请求 gpus=1 报 no_gpu_darwin，不误报 nvidia-smi。"""
+        S = {"cards": [], "ngpus": 0, "os": "darwin", "limit": 16.0, "room": 12.0, "margin": 2.0,
+             "cpu_cap": 6, "cpu_room": 6.0, "jobs": [], "ext": [], "gp": [], "cpu": None,
+             "holds": {}, "tags": {}, "owner": set(), "unacct": set(), "unacct_info": {},
+             "who": "labmon 之外的进程", "kept": False, "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {}}
+        x = {"key": "q1", "lane": "q1", "name": "g1", "project": "p1", "ngpu": 1, "vram": 1.0, "src": "提示值",
+             "ram": 1.0, "ram_src": "提示值", "cpus": 1, "cpu_src": "提示值", "excl": None, "tag": None, "hold": False,
+             "dur": 5.0, "allowed": None, "cards": 1.0}
+        cs, why, res = W.place(x, S, 1000.0)
+        self.assertIsNone(cs)
+        self.assertEqual(S["code"], "no_gpu_darwin")
+        self.assertIn("gpus=0", why)
+        self.assertNotIn("nvidia-smi", why)
+        self.assertFalse(res)
+
+
+class MpsAndDarwinQuotaTest(MediumTest):
     def test_darwin_cpu_quota_and_override(self):
         self.assertEqual(W.darwin_cpu_quota(10), 8.0)
         self.assertEqual(W.darwin_cpu_quota(8), 6.0)
@@ -223,17 +242,7 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             self.assertEqual(S["code"], "nofit_gpu_count")
             self.assertFalse(res_2g)
 
-            # 推演：两个 MPS 任务必须串行排开
-            S0 = w.snapshot({})
-            qs = [
-                {"key": "q1", "kind": "queue", "project": "p1", "allowed": None, "since": 1000.0, "jobs": [dict(x1, deps=[], deps_any=[])]},
-                {"key": "q2", "kind": "queue", "project": "p1", "allowed": None, "since": 1001.0, "jobs": [dict(x2, deps=[], deps_any=[])]},
-            ]
-            out, stuck = W.simulate(1000.0, S0, qs, set())
-            self.assertEqual(stuck, {})
-            self.assertEqual(len(out), 2)
-            self.assertEqual(out[0]["t0"], 1000.0)
-            self.assertEqual(out[1]["t0"], out[0]["t1"])
+            self._check_mps_serial_schedule(w, x1, x2)
 
             # local_cards 不把 MPS 逻辑卡算作能加行的卡（并行清单加行门槛与调 par 提示共用）
             cards_ok, why_lc = w.local_cards()
@@ -250,22 +259,21 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             self.assertIn("—（MPS）", lines)
             self.assertIn("默认留 2 核给桌面", lines)
 
-    def test_darwin_no_gpu_reason_without_nvidia_smi_error(self):
-        """Intel Mac 或禁用 MPS（无 GPU）请求 gpus=1 报 no_gpu_darwin，不误报 nvidia-smi。"""
-        S = {"cards": [], "ngpus": 0, "os": "darwin", "limit": 16.0, "room": 12.0, "margin": 2.0,
-             "cpu_cap": 6, "cpu_room": 6.0, "jobs": [], "ext": [], "gp": [], "cpu": None,
-             "holds": {}, "tags": {}, "owner": set(), "unacct": set(), "unacct_info": {},
-             "who": "labmon 之外的进程", "kept": False, "cut": None, "brief": False, "gholds": {}, "gangs": {}, "gfirst": {}}
-        x = {"key": "q1", "lane": "q1", "name": "g1", "project": "p1", "ngpu": 1, "vram": 1.0, "src": "提示值",
-             "ram": 1.0, "ram_src": "提示值", "cpus": 1, "cpu_src": "提示值", "excl": None, "tag": None, "hold": False,
-             "dur": 5.0, "allowed": None, "cards": 1.0}
-        cs, why, res = W.place(x, S, 1000.0)
-        self.assertIsNone(cs)
-        self.assertEqual(S["code"], "no_gpu_darwin")
-        self.assertIn("gpus=0", why)
-        self.assertNotIn("nvidia-smi", why)
-        self.assertFalse(res)
+    def _check_mps_serial_schedule(self, w, x1, x2):
+        # 推演：两个 MPS 任务必须串行排开
+        S0 = w.snapshot({})
+        qs = [
+            {"key": "q1", "kind": "queue", "project": "p1", "allowed": None, "since": 1000.0, "jobs": [dict(x1, deps=[], deps_any=[])]},
+            {"key": "q2", "kind": "queue", "project": "p1", "allowed": None, "since": 1001.0, "jobs": [dict(x2, deps=[], deps_any=[])]},
+        ]
+        out, stuck = W.simulate(1000.0, S0, qs, set())
+        self.assertEqual(stuck, {})
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["t0"], 1000.0)
+        self.assertEqual(out[1]["t0"], out[0]["t1"])
 
+
+class MpsLaunchTest(LargeTest):
     def test_accel_env_and_mps_oom_and_queue_start_and_slot(self):
         # accel_env 唯一实现
         e_mps = W.accel_env({}, [{"i": 0, "uuid": "mps-0", "backend": "mps"}])
@@ -295,12 +303,10 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
                    "ngpu": 1, "vram": 1.0, "ram": 1.0, "cpus": 12, "excl": None, "tag": None, "est": {"cpus": 12, "ram": 1.0, "vram": 1.0}}
             res = w.start(q, job, [g])
             self.assertIsNone(res)
-            deadline = time.time() + 5.0
-            while time.time() < deadline and not (proj / "state" / "j1.rc").exists():
-                time.sleep(0.05)
+            # 直接回收清单任务，进程退出时日志和环境文件均已写完。
             try:
-                os.waitpid(w.running[next(iter(w.running))]["pid"], 0)
-            except OSError:
+                os.waitpid(next(iter(w.running.values()))["pid"], 0)
+            except ChildProcessError:
                 pass
             self.assertTrue(out_env.exists())
             # cpus=12 应被 macOS 默认留 2 核（10-2=8）封顶到 8
@@ -309,48 +315,7 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             self.assertIn("GPU 0 (MPS)", log_txt)
             self.assertIsNotNone(W.START_RE.search(log_txt))
 
-            # 单元 grant 写 .ok 含 accel="mps"，且 slot_main 按 .ok 导出 CUDA_VISIBLE_DEVICES="" 与 LABMON_ACCEL=mps
-            slot_req = {"id": "s1", "key": "slot:s1", "project": "p1", "name": "u1", "pid": os.getpid(),
-                        "ngpu": 1, "est": {"cpus": 2, "ram": 1.0, "vram": 1.0}}
-            os.makedirs(W.SLOTS, exist_ok=True)
-            w.grant(slot_req, [g])
-            ok_data = json.loads((Path(W.SLOTS) / "s1.ok").read_text())
-            self.assertEqual(ok_data["gpus"], ["mps-0"])
-            self.assertEqual(ok_data["accel"], "mps")
-            slot_env_out = proj / "slot_env.txt"
-            script = str(Path(__file__).resolve().parent.parent / "labmon" / "labmon_worker.py")
-            senv = dict(os.environ, LABMON_HOME=W.HOME, LABMON_DATA_ROOT=W.DATA_ROOT,
-                        LABMON_LOCAL=W.LOCAL, LABMON_SLOTS=W.SLOTS)
-            sp = subprocess.Popen(
-                [sys.executable, script, "slot", "--host", "mac", "--project", "p1", "--name", "s_mps",
-                 "--gpus", "1", "--timeout", "5", "--", "sh", "-c",
-                 f'echo "C=$CUDA_VISIBLE_DEVICES A=$LABMON_ACCEL" > {slot_env_out}'],
-                env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            try:
-                req_f = None
-                dl = time.time() + 4.0
-                while time.time() < dl and not req_f:
-                    reqs = list(Path(W.SLOTS).glob("*.req"))
-                    if reqs:
-                        req_f = reqs[0]
-                    else:
-                        time.sleep(0.05)
-                self.assertIsNotNone(req_f)
-                rid = req_f.stem
-                w.grant({"id": rid, "key": "slot:" + rid, "project": "p1", "name": "s_mps",
-                         "pid": sp.pid, "ngpu": 1, "est": {"cpus": 2, "ram": 1.0, "vram": 1.0}}, [g])
-                sp.wait(timeout=5)
-                self.assertEqual(sp.returncode, 0)
-                self.assertEqual(slot_env_out.read_text().strip(), "C= A=mps")
-            finally:
-                if sp.poll() is None:
-                    sp.kill()
-                    sp.wait(timeout=2)
-                if sp.stdout:
-                    sp.stdout.close()
-                if sp.stderr:
-                    sp.stderr.close()
+            self._check_mps_slot(w, g, proj)
 
             # 无旧状态时 adopt 找回单逻辑 MPS 卡
             w2 = W.Worker("mac", standalone=True)
@@ -361,6 +326,56 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             adopted = next(iter(w2.running.values()))
             self.assertEqual(adopted["gpus"], ["mps-0"])
 
+    def _check_mps_slot(self, w, g, proj):
+        # 单元 grant 写 .ok 含 accel="mps"，且 slot_main 按 .ok 导出 CUDA_VISIBLE_DEVICES="" 与 LABMON_ACCEL=mps
+        slot_req = {"id": "s1", "key": "slot:s1", "project": "p1", "name": "u1", "pid": os.getpid(),
+                    "ngpu": 1, "est": {"cpus": 2, "ram": 1.0, "vram": 1.0}}
+        os.makedirs(W.SLOTS, exist_ok=True)
+        w.grant(slot_req, [g])
+        ok_data = json.loads((Path(W.SLOTS) / "s1.ok").read_text())
+        self.assertEqual(ok_data["gpus"], ["mps-0"])
+        self.assertEqual(ok_data["accel"], "mps")
+        slot_env_out = proj / "slot_env.txt"
+        script = str(Path(__file__).resolve().parent.parent / "labmon" / "labmon_worker.py")
+        senv = dict(os.environ, LABMON_HOME=W.HOME, LABMON_DATA_ROOT=W.DATA_ROOT,
+                    LABMON_LOCAL=W.LOCAL, LABMON_SLOTS=W.SLOTS)
+        sp = subprocess.Popen(
+            [sys.executable, script, "slot", "--host", "mac", "--project", "p1", "--name", "s_mps",
+             "--gpus", "1", "--timeout", "5", "--", "sh", "-c",
+             f'echo "C=$CUDA_VISIBLE_DEVICES A=$LABMON_ACCEL" > {slot_env_out}'],
+            env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # slot 通过文件发请求。等待期间若子进程提前退出，立即结束轮询。
+            dl = time.monotonic() + 4.0
+            req_f = None
+            while time.monotonic() < dl:
+                req_f = next(Path(W.SLOTS).glob(f"{sp.pid}-*.req"), None)
+                if req_f:
+                    break
+                try:
+                    sp.wait(timeout=0.05)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            self.assertIsNotNone(req_f)
+            rid = req_f.stem
+            w.grant({"id": rid, "key": "slot:" + rid, "project": "p1", "name": "s_mps",
+                     "pid": sp.pid, "ngpu": 1, "est": {"cpus": 2, "ram": 1.0, "vram": 1.0}}, [g])
+            sp.wait(timeout=5)
+            self.assertEqual(sp.returncode, 0)
+            self.assertEqual(slot_env_out.read_text().strip(), "C= A=mps")
+        finally:
+            if sp.poll() is None:
+                sp.kill()
+                sp.wait(timeout=2)
+            if sp.stdout:
+                sp.stdout.close()
+            if sp.stderr:
+                sp.stderr.close()
+
+
+class WorkerSampleTest(MediumTest):
     def test_sample_cpu_used_from_ps_ticks_diff_and_mps_vram_policy(self):
         with tempfile.TemporaryDirectory() as td, _iso_worker(td):
             w = W.Worker("mac", standalone=True)
@@ -463,7 +478,7 @@ class MpsAndDarwinQuotaTest(unittest.TestCase):
             self.assertFalse(res)
 
 
-class BoardAndWorkerctlMacosTest(unittest.TestCase):
+class BoardAndWorkerctlMacosTest(SmallTest):
     def test_workerctl_env_and_portable_daemon_start(self):
         h = {"worker_home": "/Users/u/work/labmon", "data_root": "/Users/u/work", "python": "python3",
              "shared": [], "standalone": True, "mps_vram_gb": 10.5, "cpu_quota": 6}
@@ -489,6 +504,8 @@ class BoardAndWorkerctlMacosTest(unittest.TestCase):
         self.assertEqual(payload["sched.json"]["mps_vram_gb"], 9.5)
         self.assertEqual(payload["sched.json"]["cpu_quota"], 6)
 
+
+class BoardMpsCollectTest(MediumTest):
     def test_collect_synthesizes_mps_gpu_and_skips_gpu_idle_alert(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -515,8 +532,45 @@ class BoardAndWorkerctlMacosTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "仅在 macOS 上运行原生命令实测")
-class RealDarwinIntegrationTest(unittest.TestCase):
+class RealDarwinIntegrationTest(LargeTest):
     def test_real_darwin_probes_and_daemon_lifecycle(self):
+        self._check_darwin_probes()
+
+        # 隔离临时目录实跑 --daemon 启动与 stop 清理（无 setsid）
+        with tempfile.TemporaryDirectory(prefix="labmon_mac_test_") as td:
+            d = Path(td).resolve()
+            env = dict(os.environ, LABMON_HOME=str(d / "labmon"), LABMON_DATA_ROOT=str(d),
+                       LABMON_LOCAL=str(d / "local"), LABMON_TICK="1",
+                       LABMON_NO_NOTIFY="1", LABMON_NO_KEYCHAIN="1")
+            script = str(Path(__file__).resolve().parent.parent / "labmon" / "labmon_worker.py")
+            r = subprocess.run([sys.executable, script, "run", "--host", "mac_it", "--standalone", "--daemon"],
+                               env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            pid_file = d / "labmon" / "hosts" / "mac_it" / "worker.pid"
+            st_file = d / "labmon" / "hosts" / "mac_it" / "status.json"
+            try:
+                self._wait_daemon(st_file.exists, 10.0)
+                self.assertTrue(pid_file.exists(), "daemon 未写出 worker.pid")
+                self.assertTrue(st_file.exists(), "daemon 未写出 status.json")
+                st = json.loads(st_file.read_text())
+                self.assertEqual(st["info"]["os"], "darwin")
+                self.assertEqual(st["info"]["mem"]["src"], "vm_stat")
+                self.assertEqual(st["info"]["cpu_quota"], float(max(1, (os.cpu_count() or 1) - 2)))
+                if W.is_apple_silicon():
+                    self.assertEqual(len(st["info"]["gpus"]), 1)
+                    self.assertEqual(st["info"]["gpus"][0]["backend"], "mps")
+            finally:
+                subprocess.run([sys.executable, script, "stop", "--host", "mac_it"],
+                               env=env, capture_output=True, text=True, timeout=10)
+                pid = pid_file.read_text().strip() if pid_file.exists() else ""
+                wpid = int(pid) if pid.isdigit() else 0
+                if wpid and not self._wait_daemon(lambda: not W.is_pid_alive(wpid, treat_zombie_dead=True), 8.0):
+                    try:
+                        os.kill(wpid, 9)
+                    except OSError:
+                        pass
+
+    def _check_darwin_probes(self):
         with mock.patch.object(W, "PROC", "/proc"), \
                 mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LABMON_NO_POSIX", None)
@@ -541,45 +595,16 @@ class RealDarwinIntegrationTest(unittest.TestCase):
                 self.assertGreaterEqual(g["free"], 0)
                 self.assertLessEqual(g["free"], g["total"])
 
-        # 隔离临时目录实跑 --daemon 启动与 stop 清理（无 setsid）
-        with tempfile.TemporaryDirectory(prefix="labmon_mac_test_") as td:
-            d = Path(td).resolve()
-            env = dict(os.environ, LABMON_HOME=str(d / "labmon"), LABMON_DATA_ROOT=str(d),
-                       LABMON_LOCAL=str(d / "local"), LABMON_TICK="1",
-                       LABMON_NO_NOTIFY="1", LABMON_NO_KEYCHAIN="1")
-            script = str(Path(__file__).resolve().parent.parent / "labmon" / "labmon_worker.py")
-            r = subprocess.run([sys.executable, script, "run", "--host", "mac_it", "--standalone", "--daemon"],
-                               env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            pid_file = d / "labmon" / "hosts" / "mac_it" / "worker.pid"
-            st_file = d / "labmon" / "hosts" / "mac_it" / "status.json"
-            deadline = time.time() + 10.0
-            try:
-                while time.time() < deadline and not st_file.exists():
-                    time.sleep(0.2)
-                self.assertTrue(pid_file.exists(), "daemon 未写出 worker.pid")
-                self.assertTrue(st_file.exists(), "daemon 未写出 status.json")
-                st = json.loads(st_file.read_text())
-                self.assertEqual(st["info"]["os"], "darwin")
-                self.assertEqual(st["info"]["mem"]["src"], "vm_stat")
-                self.assertEqual(st["info"]["cpu_quota"], float(max(1, (os.cpu_count() or 1) - 2)))
-                if W.is_apple_silicon():
-                    self.assertEqual(len(st["info"]["gpus"]), 1)
-                    self.assertEqual(st["info"]["gpus"][0]["backend"], "mps")
-            finally:
-                subprocess.run([sys.executable, script, "stop", "--host", "mac_it"],
-                               env=env, capture_output=True, text=True, timeout=10)
-                end_t = time.time() + 8.0
-                wpid = int(pid_file.read_text().strip()) if pid_file.exists() and pid_file.read_text().strip().isdigit() else 0
-                while wpid and time.time() < end_t:
-                    if not W.is_pid_alive(wpid):
-                        break
-                    time.sleep(0.1)
-                if wpid:
-                    try:
-                        os.kill(wpid, 9)
-                    except OSError:
-                        pass
+    @staticmethod
+    def _wait_daemon(ready, timeout):
+        # --daemon 脱离启动进程后没有可等待的子进程句柄，只能限时检查状态文件或存活标志。
+        deadline = time.monotonic() + timeout
+        while not ready():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.1, remaining))
+        return True
 
 
 if __name__ == "__main__":

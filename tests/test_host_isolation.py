@@ -15,13 +15,13 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import fake_host, fake_status, make_token  # noqa: E402
+from fixtures import fake_host, fake_status, isolated, make_token  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import backup as BK  # noqa: E402
 from labmon import borrow as B  # noqa: E402
@@ -40,7 +40,7 @@ from labmon import worker as WMOD  # noqa: E402
 from labmon import workerctl as W  # noqa: E402
 
 
-class HostClassificationTest(unittest.TestCase):
+class HostClassificationTest(SmallTest):
     def test_defaults_and_backward_compat(self):
         # 1) 旧 SCM 集群主机零改写
         scm = C.host_defaults({"id": "29", "ssh": "root@198.51.100.29", "platform_job": "ALICE"})
@@ -102,22 +102,20 @@ class HostClassificationTest(unittest.TestCase):
         self.assertEqual(C.shell_path("/data/labmon"), "/data/labmon")
 
 
-class DomainIsolationTest(unittest.TestCase):
+class _WorkerPaths:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
+        self.d = isolated(self).resolve()
         self.hf = self.d / "hosts.toml"
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_SECRETS": str(self.d / "secrets"),
-        })
-        self.env.start()
 
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
+class _SshKeyPaths(_WorkerPaths):
+    def setUp(self):
+        super().setUp()
+        self.secrets = self.d / "secrets"
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_SECRETS": str(self.secrets)}))
+
+
+class DomainIsolationTest(_SshKeyPaths, MediumTest):
     def test_home_key_prevents_standalone_collision(self):
         # 两台独立机共用完全相同的默认 worker_home 字符串，与共享集群机严格隔离
         self.hf.write_text(
@@ -152,30 +150,6 @@ class DomainIsolationTest(unittest.TestCase):
         only = LS.homes([e1, e2])
         self.assertEqual(len(only), 2)
         self.assertEqual({g[0]["id"] for g in only.values()}, {"e1", "e2"})
-
-    def test_collect_does_not_write_standalone_put_when_shared_lease_lost(self):
-        """共享盘与独立机并存：旧主本机仍标 primary=True，但共享盘租约已被另一台接管时，
-        collect 须先确认共享盘租约，绝不能在降为备用前先向独立主机下发 sched.json 等输入。"""
-        wh_shared = self.d / "shared_wh"
-        wh_ext = self.d / "ext_wh"
-        (wh_shared / "hosts" / "c1").mkdir(parents=True)
-        (wh_ext / "hosts" / "e1").mkdir(parents=True)
-        self.hf.write_text(
-            f'[[hosts]]\nid = "c1"\nplatform_job = "A"\nworker_home = "{wh_shared}"\npython = "{sys.executable}"\n\n'
-            f'[[hosts]]\nid = "e1"\nplatform_kind = "none"\nworker_home = "{wh_ext}"\npython = "{sys.executable}"\n'
-        )
-        # 本机曾是主（primary=True），但共享盘租约当前在另一台活跃实例手里
-        LS.set_marker(True, "测试原主")
-        now = int(os.stat(wh_shared).st_mtime) + 10
-        (wh_shared / LS.FILE).write_text(json.dumps({"holder": "other-primary-1", "renew": now, "ttl": LS.TTL}))
-        O.reset_sent()
-        res = O.collect([], use_ssh=False)
-        self.assertIsNone(res)
-        self.assertFalse(LS.primary())
-        # 独立主机目录下不得被旧主写入任何输入文件
-        self.assertFalse((wh_ext / "hosts" / "e1" / "sched.json").exists())
-        self.assertFalse((wh_ext / "hosts" / "e1" / "eta.json").exists())
-        self.assertFalse((wh_ext / "hosts" / "e1" / "returned.json").exists())
 
     def test_sched_view_prefers_cluster_over_newer_standalone(self):
         t = 1_790_000_000.0
@@ -280,23 +254,7 @@ class DomainIsolationTest(unittest.TestCase):
         from labmon import fleet as F, records as RC
         t0 = C.parse_time("2026-12-01 12:00")
         started = t0 - 6 * 86400 - 6 * 3600  # 7 天租期剩 18 小时（命中 24h 档）
-        self.hf.write_text(
-            '[fleet]\ninterval = 600\nlease_days = 7\n\n'
-            '[[hosts]]\nid = "s_pool"\nlabel = "入池组员机"\nssh = "root@192.0.2.11"\nport = 15011\n'
-            'lease_days = 7\nusers = ["alice"]\n\n'
-            '[[hosts]]\nid = "ext_other"\nlabel = "纯外租机"\nssh = "u@203.0.113.9"\n'
-            'lease_until = "2026-12-02 06:00"\n\n'
-            '[[fleet.servers]]\nid = "s_pool"\nholder = "AA"\nssh = "root@192.0.2.11"\nport = 15011\npool = "P"\n\n'
-            '[[fleet.servers]]\nid = "s_bor"\nholder = "BB"\nssh = "root@192.0.2.12"\nport = 15012\npool = "P"\n'
-            'borrow_since = "2026-12-01 10:00"\n\n'
-            '[pools.pool]\nlabel = "共有池"\nhosts = ["s_pool"]\n'
-        )
-        uh = {h["id"]: h for h in C.user_hosts()}
-        self.assertEqual(C.host_platform(uh["s_pool"]), "scm")
-        self.assertEqual(C.host_platform(uh["s_bor"]), "scm")
-        self.assertEqual(C.host_platform(uh["ext_other"]), "other")
-        # 即使绕过 user_hosts 传入裸配置，带 fleet_ids 也应推断为 scm
-        self.assertEqual(C.host_platform({"id": "s_pool", "lease_days": 7}, fleet_ids={"s_pool"}), "scm")
+        self._check_fleet_platforms()
 
         hcfg = {h["id"]: C.host_defaults(h) for h in C.user_hosts()}
         hcfg["s_bor"]["lease_days"] = 7
@@ -344,6 +302,25 @@ class DomainIsolationTest(unittest.TestCase):
         self.assertIn("host_down", link_kinds)
         self.assertIn("host_up", link_kinds)
 
+    def _check_fleet_platforms(self):
+        self.hf.write_text(
+            '[fleet]\ninterval = 600\nlease_days = 7\n\n'
+            '[[hosts]]\nid = "s_pool"\nlabel = "入池组员机"\nssh = "root@192.0.2.11"\nport = 15011\n'
+            'lease_days = 7\nusers = ["alice"]\n\n'
+            '[[hosts]]\nid = "ext_other"\nlabel = "纯外租机"\nssh = "u@203.0.113.9"\n'
+            'lease_until = "2026-12-02 06:00"\n\n'
+            '[[fleet.servers]]\nid = "s_pool"\nholder = "AA"\nssh = "root@192.0.2.11"\nport = 15011\npool = "P"\n\n'
+            '[[fleet.servers]]\nid = "s_bor"\nholder = "BB"\nssh = "root@192.0.2.12"\nport = 15012\npool = "P"\n'
+            'borrow_since = "2026-12-01 10:00"\n\n'
+            '[pools.pool]\nlabel = "共有池"\nhosts = ["s_pool"]\n'
+        )
+        uh = {h["id"]: h for h in C.user_hosts()}
+        self.assertEqual(C.host_platform(uh["s_pool"]), "scm")
+        self.assertEqual(C.host_platform(uh["s_bor"]), "scm")
+        self.assertEqual(C.host_platform(uh["ext_other"]), "other")
+        # 即使绕过 user_hosts 传入裸配置，带 fleet_ids 也应推断为 scm
+        self.assertEqual(C.host_platform({"id": "s_pool", "lease_days": 7}, fleet_ids={"s_pool"}), "scm")
+
     def test_borrow_respects_share_classification(self):
         self.hf.write_text(
             '[fleet]\ninterval = 600\n\n'
@@ -361,21 +338,33 @@ class DomainIsolationTest(unittest.TestCase):
         self.assertIn("share", str(e2.exception))
 
 
-class WorkerPathAndInitTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.hf = self.d / "hosts.toml"
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_STATE": str(self.d / "state"),
-        })
-        self.env.start()
+class DomainLeaseCollectTest(_SshKeyPaths, LargeTest):
+    def test_collect_does_not_write_standalone_put_when_shared_lease_lost(self):
+        """共享盘与独立机并存：旧主本机仍标 primary=True，但共享盘租约已被另一台接管时，
+        collect 须先确认共享盘租约，绝不能在降为备用前先向独立主机下发 sched.json 等输入。"""
+        wh_shared = self.d / "shared_wh"
+        wh_ext = self.d / "ext_wh"
+        (wh_shared / "hosts" / "c1").mkdir(parents=True)
+        (wh_ext / "hosts" / "e1").mkdir(parents=True)
+        self.hf.write_text(
+            f'[[hosts]]\nid = "c1"\nplatform_job = "A"\nworker_home = "{wh_shared}"\npython = "{sys.executable}"\n\n'
+            f'[[hosts]]\nid = "e1"\nplatform_kind = "none"\nworker_home = "{wh_ext}"\npython = "{sys.executable}"\n'
+        )
+        # 本机曾是主（primary=True），但共享盘租约当前在另一台活跃实例手里
+        LS.set_marker(True, "测试原主")
+        now = int(os.stat(wh_shared).st_mtime) + 10
+        (wh_shared / LS.FILE).write_text(json.dumps({"holder": "other-primary-1", "renew": now, "ttl": LS.TTL}))
+        O.reset_sent()
+        res = O.collect([], use_ssh=False)
+        self.assertIsNone(res)
+        self.assertFalse(LS.primary())
+        # 独立主机目录下不得被旧主写入任何输入文件
+        self.assertFalse((wh_ext / "hosts" / "e1" / "sched.json").exists())
+        self.assertFalse((wh_ext / "hosts" / "e1" / "eta.json").exists())
+        self.assertFalse((wh_ext / "hosts" / "e1" / "returned.json").exists())
 
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
+class WorkerPathAndInitTest(_WorkerPaths, LargeTest):
     def test_worker_env_and_standalone_project_init(self):
         dr = self.d / "work"
         self.hf.write_text(f'[[hosts]]\nid = "mac1"\nplatform_kind = "none"\ndata_root = "{dr}"\n')
@@ -487,6 +476,8 @@ class WorkerPathAndInitTest(unittest.TestCase):
         self.assertEqual(r_sym.returncode, 2)
         self.assertIn("敏感系统目录", r_sym.stderr)
 
+
+class WorkerDiskAndRoutingTest(_WorkerPaths, MediumTest):
     def test_workdisk_attributes_external_runs_to_project(self):
         """#422：独立主机 WorkDisk 将 <data_root>/runs/<project> 外置运行目录归属到对应项目，不漏入 common.other。"""
         from labmon.worker import disk as WDK
@@ -522,23 +513,7 @@ class WorkerPathAndInitTest(unittest.TestCase):
             self.assertIn("独立主机", str(e.exception))
 
 
-class SshKeyIsolationTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.hf = self.d / "hosts.toml"
-        self.secrets = self.d / "secrets"
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_HOSTS": str(self.hf),
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_SECRETS": str(self.secrets),
-        })
-        self.env.start()
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
-
+class SshKeyIsolationTest(_SshKeyPaths, LargeTest):
     def test_key_lifecycle_permissions_and_isolation(self):
         # 生成专用 Ed25519 密钥对：目录 0700、私钥 0600，仅返回公钥/指纹/授权命令
         info = P.ensure_ssh_key("Alice", "ext-1")
@@ -626,7 +601,6 @@ class SshKeyIsolationTest(unittest.TestCase):
         self.assertFalse(kh1.exists())
 
     def test_private_key_never_enters_backup_or_api_hosts(self):
-        from labmon import users as U
         info = P.ensure_ssh_key("alice", "ext-1")
         self.hf.write_text(
             '[[hosts]]\nid = "ext-1"\nssh = "u@203.0.113.1"\nplatform_kind = "other"\n'
@@ -654,6 +628,8 @@ class SshKeyIsolationTest(unittest.TestCase):
                     body = tf.extractfile(m).read()
                     self.assertNotIn(b"OPENSSH PRIVATE KEY", body, m.name)
 
+
+class NoKeychainTest(_SshKeyPaths, MediumTest):
     def test_no_keychain_without_secrets_dir_touches_nothing(self):
         env = {k: v for k, v in os.environ.items() if k != "LABMON_SECRETS"} | {"LABMON_NO_KEYCHAIN": "1"}
         with mock.patch.dict(os.environ, env, clear=True):
