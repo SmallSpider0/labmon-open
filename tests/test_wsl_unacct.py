@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -25,11 +26,8 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-os.environ.setdefault("LABMON_NO_NOTIFY", "1")
-os.environ.setdefault("LABMON_NO_KEYCHAIN", "1")
-os.environ.setdefault("LABMON_LAN", "off")
-
 from fixtures import add_account, worker_module  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import api as A  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import exthost as EH  # noqa: E402
@@ -47,7 +45,7 @@ def _gpu(i: int, used: float, total: float = 24576.0, util: float = 0.0, uuid: s
     }
 
 
-class UnacctVramPureTest(unittest.TestCase):
+class UnacctVramPureTest(SmallTest):
     """unacct_vram 核心计算、WDDM [N/A] 保护、底噪过滤与滞回边界测试。"""
 
     def setUp(self):
@@ -139,7 +137,7 @@ class UnacctVramPureTest(unittest.TestCase):
             self.assertFalse(m_wsl.is_wsl())
 
 
-class Wsl2SchedulingE2ETest(unittest.TestCase):
+class Wsl2SchedulingE2ETest(SmallTest):
     """端到端 WSL2 外部占卡调度：默认整卡暂停、allow_shared_gpu 切换、多卡隔离、推演/fit、独占与保活让路。"""
 
     def _mk_worker(self, d: Path, **env):
@@ -193,29 +191,7 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 self.assertIn("keep-run", w.running)
                 self.assertFalse(w.running["keep-run"].get("void_n"))
 
-                # 推演与 fit 对齐
-                sim_s = m.sim_snapshot(S, None)
-                self.assertIn("GPU-wsl-0", sim_s["unacct"])
-                spick, swhy, sbar = m.place(req_gpu, sim_s, now)
-                self.assertIsNone(spick)
-                self.assertFalse(sbar)
-                self.assertIn("外部（如宿主机）占卡暂停放行", swhy)
-
-                # 写入 status.json 后检验 room.unacct 与 fit_snapshot / unacct_lines
-                w.write_status([], {}, {}, m.POLICY, {}, now)
-                st = json.loads(Path(w.p.status).read_text(encoding="utf-8"))
-                self.assertEqual(st["room"]["unacct"], ["GPU-wsl-0"])
-                self.assertTrue(any("默认整卡暂停放新任务" in ln for ln in m.unacct_lines(st)))
-
-                fs = m.fit_snapshot(st)
-                self.assertIn("GPU-wsl-0", fs["unacct"])
-                fpick, fwhy, _ = m.place(req_gpu, fs, now)
-                self.assertIsNone(fpick)
-                self.assertIn("外部（如宿主机）占卡", fwhy)
-
-                ok_cards, owhy = w.local_cards()
-                self.assertIsNone(ok_cards)
-                self.assertIn("外部（如宿主机）占卡", owhy)
+                self._check_paused_sim_and_fit(m, w, S, req_gpu, now)
 
                 # 宿主机释放后下一轮自动恢复可放行
                 os.environ["LABMON_GPUS"] = "GPU-wsl-0:22528:24576:2"
@@ -226,6 +202,31 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 pick2, why2, _ = m.place(req_gpu, S2, now + 10)
                 self.assertEqual([c["uuid"] for c in pick2], ["GPU-wsl-0"])
                 self.assertIsNone(why2)
+
+    def _check_paused_sim_and_fit(self, m, w, S, req_gpu, now):
+        # 推演与 fit 对齐
+        sim_s = m.sim_snapshot(S, None)
+        self.assertIn("GPU-wsl-0", sim_s["unacct"])
+        spick, swhy, sbar = m.place(req_gpu, sim_s, now)
+        self.assertIsNone(spick)
+        self.assertFalse(sbar)
+        self.assertIn("外部（如宿主机）占卡暂停放行", swhy)
+
+        # 写入 status.json 后检验 room.unacct 与 fit_snapshot / unacct_lines
+        w.write_status([], {}, {}, m.POLICY, {}, now)
+        st = json.loads(Path(w.p.status).read_text(encoding="utf-8"))
+        self.assertEqual(st["room"]["unacct"], ["GPU-wsl-0"])
+        self.assertTrue(any("默认整卡暂停放新任务" in ln for ln in m.unacct_lines(st)))
+
+        fs = m.fit_snapshot(st)
+        self.assertIn("GPU-wsl-0", fs["unacct"])
+        fpick, fwhy, _ = m.place(req_gpu, fs, now)
+        self.assertIsNone(fpick)
+        self.assertIn("外部（如宿主机）占卡", fwhy)
+
+        ok_cards, owhy = w.local_cards()
+        self.assertIsNone(ok_cards)
+        self.assertIn("外部（如宿主机）占卡", owhy)
 
     def test_allow_shared_gpu_via_sched_json_and_sim_alignment(self):
         """allow_shared_gpu = true 经 sched.json 免重启即时生效：按剩余显存共享，真放行与推演一致。"""
@@ -318,30 +319,7 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                     vj.assert_called_once()
                 w.running.pop("ex1", None)
 
-                # 逐卡保活让路（#889）：GPU 0 有外部占卡、GPU 1 空闲时，未分卡保活在跑则停保活让路；
-                # 未在跑时仅替空闲卡 1 拉起保活（绝不拉起被外占的卡 0）并在 ka_why 写明卡 0 外部占卡；
-                # 若全卡都被外部占卡，则整机均不拉起保活。
-                w.ka_reg = str(d / "ka_reg")
-                w.ka_checked = 0
-                with mock.patch.object(w, "ka_groups", return_value=[123]), mock.patch.object(w, "ka_stop", return_value=None) as ks:
-                    w.keepalive(False)
-                    ks.assert_called_once()
-                w.ka_checked = 0
-                w.ka_idle = 5
-                with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
-                        mock.patch.object(w, "ka", return_value=mock.Mock(returncode=0)) as ka_start, mock.patch.object(w, "ka_mark"):
-                    w.keepalive(False)
-                    ka_start.assert_called_once_with("start", [1])
-                    self.assertIn("外部", w.ka_why or "")
-                w.ka_checked = 0
-                w.ka_idle = 5
-                w.other["unacct"]["GPU-wsl-1"] = {"mb": 6144.0, "deduct": 6144.0, "util": 30.0, "busy": True, "why": "外部（如宿主机）占卡"}
-                with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
-                        mock.patch.object(w, "ka") as ka_start2:
-                    w.keepalive(False)
-                    ka_start2.assert_not_called()
-                    self.assertIn("外部", w.ka_why or "")
-                w.other["unacct"].pop("GPU-wsl-1", None)
+                self._check_keepalive_on_free_card(w, d)
 
                 # 重启接管 load_prev 保留 unacct_busy 滞回状态
                 w.write_status([], {}, {}, m.POLICY, {}, now)
@@ -351,6 +329,32 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 os.environ["LABMON_GPUS"] = "GPU-wsl-0:23376:24576:0,GPU-wsl-1:24576:24576:0"
                 w2.sample([])
                 self.assertTrue(w2.info["gpus"][0]["unacct_busy"])
+
+    def _check_keepalive_on_free_card(self, w, d):
+        # 逐卡保活让路（#889）：GPU 0 有外部占卡、GPU 1 空闲时，未分卡保活在跑则停保活让路；
+        # 未在跑时仅替空闲卡 1 拉起保活（绝不拉起被外占的卡 0）并在 ka_why 写明卡 0 外部占卡；
+        # 若全卡都被外部占卡，则整机均不拉起保活。
+        w.ka_reg = str(d / "ka_reg")
+        w.ka_checked = 0
+        with mock.patch.object(w, "ka_groups", return_value=[123]), mock.patch.object(w, "ka_stop", return_value=None) as ks:
+            w.keepalive(False)
+            ks.assert_called_once()
+        w.ka_checked = 0
+        w.ka_idle = 5
+        with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
+                mock.patch.object(w, "ka", return_value=mock.Mock(returncode=0)) as ka_start, mock.patch.object(w, "ka_mark"):
+            w.keepalive(False)
+            ka_start.assert_called_once_with("start", [1])
+            self.assertIn("外部", w.ka_why or "")
+        w.ka_checked = 0
+        w.ka_idle = 5
+        w.other["unacct"]["GPU-wsl-1"] = {"mb": 6144.0, "deduct": 6144.0, "util": 30.0, "busy": True, "why": "外部（如宿主机）占卡"}
+        with mock.patch.object(w, "ka_groups", return_value=None), mock.patch.object(w, "ka_others", return_value=[]), \
+                mock.patch.object(w, "ka") as ka_start2:
+            w.keepalive(False)
+            ka_start2.assert_not_called()
+            self.assertIn("外部", w.ka_why or "")
+        w.other["unacct"].pop("GPU-wsl-1", None)
 
     def test_gpu_procs_query_failure_does_not_trigger_unacct_or_void(self):
         """回归（Codex 审查）：compute-apps 查询超时/失败时，绝不把我方在跑任务显存误判为外部占卡，也不作废独占实验。"""
@@ -437,7 +441,7 @@ class Wsl2SchedulingE2ETest(unittest.TestCase):
                 self.assertFalse((waits[0][2] or {}).get("barrier"))
 
 
-class Wsl2BackendIntegrationTest(unittest.TestCase):
+class Wsl2BackendIntegrationTest(SmallTest):
     """看板后端集成：worker_env、_to_worker、exthost、api.check/status、collect._hosts 与 gpu_idle 豁免。"""
 
     def test_worker_env_and_to_worker_allow_shared_gpu(self):
@@ -459,49 +463,6 @@ class Wsl2BackendIntegrationTest(unittest.TestCase):
                 # 非独立主机未显式配置时不平白追加 allow_shared_gpu 键
                 out_cluster = for_host({"id": "srv-a", "ssh": "u@192.0.2.1"})
                 self.assertNotIn("allow_shared_gpu", out_cluster["sched.json"])
-
-    def test_exthost_allow_shared_gpu_and_wsl_mnt_warnings(self):
-        with tempfile.TemporaryDirectory() as td:
-            st_root = Path(td) / "state"
-            sec_root = Path(td) / "secrets"
-            hosts_f = Path(td) / "hosts.toml"
-            hosts_f.write_text("", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(st_root), "LABMON_SECRETS": str(sec_root), "LABMON_HOSTS": str(hosts_f)}):
-                add_account("boss", "admin", "init")
-                who = U.Ident(name="boss", role="admin", scopes=frozenset({"admin"}), via="session", key="k")
-                # 校验非法布尔值被拒
-                with self.assertRaises(U.Denied):
-                    EH.add_external({"id": "wsl-bad", "ssh": "u@203.0.113.21", "allow_shared_gpu": "yes"}, who)
-
-                # 新增外部机带 allow_shared_gpu = True 及 /mnt/c 路径
-                res = EH.add_external({
-                    "id": "wsl-home", "label": "WSL2 本机", "ssh": "u@203.0.113.22",
-                    "platform_kind": "none", "data_root": "/mnt/c/labmon/work", "allow_shared_gpu": True,
-                }, who)
-                self.assertTrue(res["host"]["allow_shared_gpu"])
-
-                # api.hosts 透出 allow_shared_gpu
-                hl = A.hosts()["hosts"]
-                self.assertTrue(next(x for x in hl if x["id"] == "wsl-home")["allow_shared_gpu"])
-
-                # test_external 在 WSL2 + /mnt/c 下返回 9p 性能提醒但不阻断 ok
-                fake_info = {"os": "Linux", "release": "5.15-microsoft-standard-WSL2", "arch": "x86_64",
-                             "is_wsl": True, "py": "3.11.0", "gpus": ["RTX 4090, 24576 MiB"],
-                             "data_root": "/mnt/c/labmon/work", "free_gb": 120.0, "writable": True}
-                fake_run = mock.Mock(returncode=0, stdout=json.dumps(fake_info) + "\n", stderr="")
-                with mock.patch.object(EH.lan, "ssh_run", return_value=fake_run):
-                    tr = EH.test_external("wsl-home", who)
-                self.assertTrue(tr["ok"])
-                self.assertIn("ext4", tr["msg"])
-                self.assertIn("warn", tr)
-
-                # labmon check 对独立机 /mnt/c 发出 9p 警告
-                chk = A.check("proj-w", 'id = "proj-w"\ntitle = "W"\n[[hosts]]\nid = "wsl-home"\n')
-                self.assertTrue(any("9p" in ln or "ext4" in ln for ln in chk["after"]))
-
-                # edit_external 关闭 allow_shared_gpu
-                res2 = EH.edit_external("wsl-home", {"allow_shared_gpu": False}, who)
-                self.assertFalse(res2["host"]["allow_shared_gpu"])
 
     def test_collect_unacct_passthrough_and_gpu_idle_exemption(self):
         """collect._hosts 将 worker 的 unacct_mb/unacct_paused 合并到项目快照，且全卡外部占卡暂停不触发 gpu_idle。"""
@@ -571,6 +532,55 @@ class Wsl2BackendIntegrationTest(unittest.TestCase):
                 r = A.status("proj-w", glob=glob, now=now)
                 self.assertEqual(r["rc"], 0)
                 self.assertIn("默认整卡暂停放新任务", r["out"])
+
+
+class WslExternalHostTest(LargeTest):
+    REQUIRES = frozenset({"ssh-keygen"})
+
+    def test_exthost_allow_shared_gpu_and_wsl_mnt_warnings(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("新增外部主机需要 ssh-keygen")
+        with tempfile.TemporaryDirectory() as td:
+            st_root = Path(td) / "state"
+            sec_root = Path(td) / "secrets"
+            hosts_f = Path(td) / "hosts.toml"
+            hosts_f.write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LABMON_STATE": str(st_root), "LABMON_SECRETS": str(sec_root), "LABMON_HOSTS": str(hosts_f)}):
+                add_account("boss", "admin", "init")
+                who = U.Ident(name="boss", role="admin", scopes=frozenset({"admin"}), via="session", key="k")
+                # 校验非法布尔值被拒
+                with self.assertRaises(U.Denied):
+                    EH.add_external({"id": "wsl-bad", "ssh": "u@203.0.113.21", "allow_shared_gpu": "yes"}, who)
+
+                # 新增外部机带 allow_shared_gpu = True 及 /mnt/c 路径
+                res = EH.add_external({
+                    "id": "wsl-home", "label": "WSL2 本机", "ssh": "u@203.0.113.22",
+                    "platform_kind": "none", "data_root": "/mnt/c/labmon/work", "allow_shared_gpu": True,
+                }, who)
+                self.assertTrue(res["host"]["allow_shared_gpu"])
+
+                # api.hosts 透出 allow_shared_gpu
+                hl = A.hosts()["hosts"]
+                self.assertTrue(next(x for x in hl if x["id"] == "wsl-home")["allow_shared_gpu"])
+
+                # test_external 在 WSL2 + /mnt/c 下返回 9p 性能提醒但不阻断 ok
+                fake_info = {"os": "Linux", "release": "5.15-microsoft-standard-WSL2", "arch": "x86_64",
+                             "is_wsl": True, "py": "3.11.0", "gpus": ["RTX 4090, 24576 MiB"],
+                             "data_root": "/mnt/c/labmon/work", "free_gb": 120.0, "writable": True}
+                fake_run = mock.Mock(returncode=0, stdout=json.dumps(fake_info) + "\n", stderr="")
+                with mock.patch.object(EH.lan, "ssh_run", return_value=fake_run):
+                    tr = EH.test_external("wsl-home", who)
+                self.assertTrue(tr["ok"])
+                self.assertIn("ext4", tr["msg"])
+                self.assertIn("warn", tr)
+
+                # labmon check 对独立机 /mnt/c 发出 9p 警告
+                chk = A.check("proj-w", 'id = "proj-w"\ntitle = "W"\n[[hosts]]\nid = "wsl-home"\n')
+                self.assertTrue(any("9p" in ln or "ext4" in ln for ln in chk["after"]))
+
+                # edit_external 关闭 allow_shared_gpu
+                res2 = EH.edit_external("wsl-home", {"allow_shared_gpu": False}, who)
+                self.assertFalse(res2["host"]["allow_shared_gpu"])
 
 
 if __name__ == "__main__":

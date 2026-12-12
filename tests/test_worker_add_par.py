@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures as FX  # noqa: E402
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import agent as AG  # noqa: E402
 from labmon import api as A  # noqa: E402
@@ -49,10 +50,11 @@ def _register_project(pid: str, root: Path) -> None:
     PJ.put_config(pid, cfg, {}, None, "boss", ops=False)
 
 
-class WorkerAddParBoardTest(unittest.TestCase):
+class _BoardFixture:
     """端到端走真实看板服务（fixtures.board）+ 真实 worker/ops.py::op_queue_par。"""
 
     def setUp(self):
+        self.enterContext(mock.patch("labmon.dist.version", return_value="dev"))
         self.td = Path(tempfile.mkdtemp(prefix="labmon-addpar-")).resolve()
         self.addCleanup(shutil.rmtree, self.td, True)
         self.state_dir = self.td / "state"
@@ -111,6 +113,10 @@ class WorkerAddParBoardTest(unittest.TestCase):
             return []
         return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(qdir.glob("*.json"))]
 
+
+class WorkerAddParBoardTest(_BoardFixture, LargeTest):
+    REQUIRES = frozenset({"bash", "posix", "python"})
+
     def test_without_par_keeps_list_unchanged_and_ignores_env_par(self):
         """未传 --par 时保持清单原样，且绝不读取 .env 中的 PAR，登记 JSON 无 par 字段。"""
         jobs = self.proj_dir / "q_nopar.txt"
@@ -167,6 +173,25 @@ class WorkerAddParBoardTest(unittest.TestCase):
         self.assertEqual(par_ev[0].get("par"), 4)
         self.assertEqual(par_ev[0].get("old_par"), 3)
 
+    def test_window_deadlock_rejected_without_modifying_list(self):
+        """缩窄并行数触发窗口死锁时，op_queue_par 拒绝落盘、原清单无损且返回非 0 退出码。"""
+        jobs = self.proj_dir / "q_deadlock.txt"
+        orig = "# labmon: par=2\nj2|echo 2 # after=j1\nj1|echo 1\n"
+        jobs.write_text(orig, encoding="utf-8")
+
+        rc, out, err = self._run_cli([
+            "worker", "add", "h1", str(self.proj_dir), "q_deadlock.txt", "--project", "pa", "--par", "1",
+        ])
+        self.assertEqual(rc, 2, msg=f"out={out!r} err={err!r}")
+        self.assertIn("已登记", out)
+        self.assertIn("原清单未修改", err)
+        self.assertIn("死锁", err)
+        # 清单原文保持未修改
+        self.assertEqual(jobs.read_text(encoding="utf-8"), orig)
+        self.assertEqual(WP.list_par(jobs.read_text(encoding="utf-8")), 2)
+
+
+class WorkerInvalidParTest(_BoardFixture, MediumTest):
     def test_invalid_par_rejected_before_registration(self):
         """非法 --par 在 CLI 与 API 登记前即被拦截，绝不落盘登记 JSON。"""
         jobs = self.proj_dir / "q_bad.txt"
@@ -192,22 +217,9 @@ class WorkerAddParBoardTest(unittest.TestCase):
         # 全部被前置拦截，没有产生登记文件
         self.assertEqual(self._reg_jsons("h1/queues"), [])
 
-    def test_window_deadlock_rejected_without_modifying_list(self):
-        """缩窄并行数触发窗口死锁时，op_queue_par 拒绝落盘、原清单无损且返回非 0 退出码。"""
-        jobs = self.proj_dir / "q_deadlock.txt"
-        orig = "# labmon: par=2\nj2|echo 2 # after=j1\nj1|echo 1\n"
-        jobs.write_text(orig, encoding="utf-8")
 
-        rc, out, err = self._run_cli([
-            "worker", "add", "h1", str(self.proj_dir), "q_deadlock.txt", "--project", "pa", "--par", "1",
-        ])
-        self.assertEqual(rc, 2, msg=f"out={out!r} err={err!r}")
-        self.assertIn("已登记", out)
-        self.assertIn("原清单未修改", err)
-        self.assertIn("死锁", err)
-        # 清单原文保持未修改
-        self.assertEqual(jobs.read_text(encoding="utf-8"), orig)
-        self.assertEqual(WP.list_par(jobs.read_text(encoding="utf-8")), 2)
+class WorkerPoolParTest(_BoardFixture, LargeTest):
+    REQUIRES = frozenset({"posix", "python"})
 
     def test_pool_entry_worker_add_with_par(self):
         """共有算力池入口（pool:gpu）worker add --par N：经远端 SSH 登记到 shared 目录并经 op_queue_par 写入清单头。"""
@@ -235,6 +247,10 @@ class WorkerAddParBoardTest(unittest.TestCase):
         regs = self._reg_jsons("pool:gpu/shared")
         self.assertEqual(len(regs), 1)
         self.assertNotIn("par", regs[0])
+
+
+class WorkerAgentParTest(_BoardFixture, LargeTest):
+    REQUIRES = frozenset({"python"})
 
     def test_agent_host_worker_add_with_par_uses_op_queue_par(self):
         """出站 Agent 主机：worker_cmd 不传 --par，登记后经 AgentLink.op('queue_par') 调用唯一 op_queue_par。"""
@@ -293,8 +309,10 @@ class WorkerAddParBoardTest(unittest.TestCase):
         self.assertNotIn("par", json.loads(reg_files[0].read_text(encoding="utf-8")))
 
 
-class WorkerCliDirectParTest(unittest.TestCase):
+class WorkerCliDirectParTest(LargeTest):
     """直接调用本机 labmon/worker/cli.py（labmon_worker.py add --par N）的回归测试。"""
+
+    REQUIRES = frozenset({"python"})
 
     def setUp(self):
         self.td = Path(tempfile.mkdtemp(prefix="labmon-wcli-par-")).resolve()

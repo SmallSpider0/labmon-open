@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import Hosts, dead_pid, fake_status  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from labmon import lease as LS  # noqa: E402
 from labmon import overview as OV  # noqa: E402
@@ -30,7 +31,9 @@ from labmon.config import load  # noqa: E402
 from labmon.state import load_json, write_atomic  # noqa: E402
 
 
-class PoolFluxTest(unittest.TestCase):
+class PoolFluxTest(LargeTest):
+    REQUIRES = frozenset({"bash", "posix", "python"})
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()

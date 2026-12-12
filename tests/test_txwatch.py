@@ -14,6 +14,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tests.sizes import LargeTest, MediumTest  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("labmon_watch", ROOT / "tools" / "tx" / "labmon-watch.py")
 W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
@@ -25,7 +28,7 @@ def ok(t, **kw):
     return {"ok": True, "primary": None, "last_collect": t - 60, "maint_until": None, **kw}
 
 
-class WatchTest(unittest.TestCase):
+class WatchTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = str(Path(self.tmp.name) / "state.json")
@@ -141,7 +144,6 @@ class WatchTest(unittest.TestCase):
 
     def test_templates_agree(self):
         """模板之间对得上：隧道单元的名字是体检看的那个；各模板只用约定的占位，端口不写死（dashboard-host 上 8765 被别的程序占着，#168）。"""
-        sys.path.insert(0, str(ROOT))
         from labmon import hostcheck as HC
         self.assertTrue((ROOT / "tools" / "wsl" / HC.TUNNEL_UNIT).exists())
         for f in ["tools/wsl/labmon-tunnel.service", *(str(p.relative_to(ROOT)) for p in (ROOT / "tools" / "tx").iterdir() if p.suffix in (".service", ".timer", ".conf"))]:
@@ -298,12 +300,95 @@ class WatchTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     W.main(bad_argv, now=T0, fetch=lambda url: ok(T0), send=self.send)
 
+
+class WatchTlsTest(LargeTest):
+    REQUIRES = frozenset({"openssl"})
+
+    def _issue_certificate(self, d, openssl):
+        import subprocess
+
+        ca_key, ca_crt = d / "ca.key", d / "ca.crt"
+        srv_key, srv_csr, srv_crt = d / "srv.key", d / "srv.csr", d / "srv.crt"
+        ca_cnf = d / "ca.cnf"
+        ca_cnf.write_text(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "x509_extensions=v3_ca\n"
+            "prompt=no\n"
+            "[dn]\n"
+            "CN=watch-test-ca\n"
+            "[v3_ca]\n"
+            "basicConstraints=critical,CA:TRUE\n"
+            "keyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n",
+            encoding="utf-8",
+        )
+        ext = d / "ext.cnf"
+        ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:198.51.100.10\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "6",
+             "-config", str(ca_cnf), "-extensions", "v3_ca"],
+            check=True, capture_output=True,
+        )
+        srv_cnf = d / "srv.cnf"
+        srv_cnf.write_text(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "prompt=no\n"
+            "[dn]\n"
+            "CN=198.51.100.10\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [openssl, "req", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(srv_crt), "-days", "6", "-extfile", str(ext)],
+            check=True, capture_output=True,
+        )
+        return ca_crt, srv_crt, srv_key
+
+    @staticmethod
+    def _serve(srv_sock, sctx, stop):
+        import socket
+
+        while not stop.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with sctx.wrap_socket(conn, server_side=True) as ss:
+                    ss.settimeout(0.5)
+                    try:
+                        ss.recv(1)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
     def test_probe_tls_real_local_handshake_and_sni(self):
         """#863：本地临时自签 CA + IP SAN 真实 TLS socket 离线握手测试（验证 not_after 解析、SNI 校验与失败归因）。"""
         import shutil
         import socket
         import ssl
-        import subprocess
         import threading
         import time
 
@@ -313,90 +398,17 @@ class WatchTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            ca_key, ca_crt = d / "ca.key", d / "ca.crt"
-            srv_key, srv_csr, srv_crt = d / "srv.key", d / "srv.csr", d / "srv.crt"
-            ca_cnf = d / "ca.cnf"
-            ca_cnf.write_text(
-                "[req]\n"
-                "distinguished_name=dn\n"
-                "x509_extensions=v3_ca\n"
-                "prompt=no\n"
-                "[dn]\n"
-                "CN=watch-test-ca\n"
-                "[v3_ca]\n"
-                "basicConstraints=critical,CA:TRUE\n"
-                "keyUsage=critical,keyCertSign,cRLSign\n"
-                "subjectKeyIdentifier=hash\n",
-                encoding="utf-8",
-            )
-            ext = d / "ext.cnf"
-            ext.write_text(
-                "basicConstraints=CA:FALSE\n"
-                "keyUsage=digitalSignature,keyEncipherment\n"
-                "extendedKeyUsage=serverAuth\n"
-                "subjectAltName=IP:198.51.100.10\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "6",
-                 "-config", str(ca_cnf), "-extensions", "v3_ca"],
-                check=True, capture_output=True,
-            )
-            srv_cnf = d / "srv.cnf"
-            srv_cnf.write_text(
-                "[req]\n"
-                "distinguished_name=dn\n"
-                "prompt=no\n"
-                "[dn]\n"
-                "CN=198.51.100.10\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [openssl, "req", "-newkey", "rsa:2048", "-nodes",
-                 "-keyout", str(srv_key), "-out", str(srv_csr), "-config", str(srv_cnf)],
-                check=True, capture_output=True,
-            )
-            subprocess.run(
-                [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
-                 "-CAcreateserial", "-out", str(srv_crt), "-days", "6", "-extfile", str(ext)],
-                check=True, capture_output=True,
-            )
-
+            ca_crt, srv_crt, srv_key = self._issue_certificate(d, openssl)
             sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             sctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
-            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock = self.enterContext(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
             srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv_sock.bind(("127.0.0.1", 0))
             srv_sock.listen(8)
             srv_sock.settimeout(0.2)
             port = srv_sock.getsockname()[1]
             stop = threading.Event()
-
-            def _serve():
-                while not stop.is_set():
-                    try:
-                        conn, _ = srv_sock.accept()
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        break
-                    try:
-                        with sctx.wrap_socket(conn, server_side=True) as ss:
-                            ss.settimeout(0.5)
-                            try:
-                                ss.recv(1)
-                            except OSError:
-                                pass
-                    except OSError:
-                        pass
-                    finally:
-                        try:
-                            conn.close()
-                        except OSError:
-                            pass
-
-            th = threading.Thread(target=_serve, daemon=True)
+            th = threading.Thread(target=self._serve, args=(srv_sock, sctx, stop), daemon=True)
             th.start()
             try:
                 now = time.time()

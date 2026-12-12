@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import fixtures  # noqa: F401  （测试环境：不发通知、不碰钥匙串）
+from tests.sizes import SmallTest  # noqa: E402
 from labmon import config as CF
 from labmon import projects as PJ
 from labmon import users as U
@@ -69,7 +70,7 @@ def nbytes(x) -> int:
     return len(json.dumps(x, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-class LitePlanTest(unittest.TestCase):
+class LitePlanTest(SmallTest):
     @classmethod
     def setUpClass(cls):
         cls.td = tempfile.TemporaryDirectory()

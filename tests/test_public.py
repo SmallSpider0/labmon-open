@@ -8,11 +8,12 @@ import http.client
 import io
 import json
 import os
+import queue
+import shutil
 import socket
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -24,9 +25,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixtures  # noqa: E402
-from fixtures import NO_HOSTS, make_token  # noqa: E402
-os.environ["LABMON_LAN"] = "off"
-os.environ["LABMON_HOSTS"] = NO_HOSTS
+from fixtures import isolated, make_token  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import config as K  # noqa: E402
 from labmon import dist as DI  # noqa: E402
@@ -40,22 +40,17 @@ from labmon.serve import Listener, Server, allowed_hosts, host_ok, root_rel, ser
 from labmon.state import save_json, state_dir  # noqa: E402
 
 
-class _Env(unittest.TestCase):
+class _Env:
     """每个用例一个临时状态目录与主机清单（hosts.toml 只写这个用例要的 [server]）。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name)
-        self.env = mock.patch.dict(os.environ, {"LABMON_STATE": str(self.d / "state"), "LABMON_HOSTS": str(self.d / "hosts.toml")})
-        self.env.start()
+        self.d = isolated(self)
         self.servers = []
 
     def tearDown(self):
         for s in self.servers:
             s.shutdown()
             s.server_close()
-        self.env.stop()
-        self.tmp.cleanup()
 
     def hosts(self, text: str):
         (self.d / "hosts.toml").write_text(text, encoding="utf-8")
@@ -66,7 +61,7 @@ class _Env(unittest.TestCase):
         return s.server_address[1]
 
 
-class ServerConfTest(_Env):
+class ServerConfTest(_Env, MediumTest):
     def test_defaults_without_section(self):
         self.assertEqual(K.server(), {"lan_bind": "127.0.0.1", "tls_cert": None, "tls_key": None, "ca_cert": None, "min_client_commit": None, "public_url": None, "ephemeral_urls": [], "lan_hosts": [], "public_hosts": []})
 
@@ -132,6 +127,8 @@ class ServerConfTest(_Env):
                 K.server()
 
     def test_serve_refuses_bad_section(self):
+        # 校验失败路径也会记录服务版本与启动时刻，避免查询本地 Git 或改写全局启动记录。
+        self.enterContext(mock.patch("labmon.deploy.mark_start"))
         self.hosts('[server]\nlan_bind = "0.0.0.0"\n')
         lines = []
         with mock.patch("labmon.serve.log", lines.append):
@@ -143,7 +140,7 @@ class ServerConfTest(_Env):
         self.assertIn("证书", lines[-1])
 
 
-class HostTest(_Env):
+class HostTest(_Env, MediumTest):
     def test_allowed_and_default_port(self):
         a = allowed_hosts(80, [], 80)                                               # 没 TLS 的 serve --port 80：浏览器省掉端口（Codex 审查 #172）
         self.assertTrue(host_ok("127.0.0.1", 80, a))
@@ -185,7 +182,7 @@ class HostTest(_Env):
             c.close()
 
 
-class HealthTest(_Env):
+class HealthTest(_Env, MediumTest):
     def get(self, port, path="/healthz"):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", path)
@@ -234,10 +231,13 @@ class HealthTest(_Env):
         c.close()
 
 
-@unittest.skipUnless(subprocess.run(["openssl", "version"], capture_output=True).returncode == 0, "要 openssl 生成自签证书")
-class TlsTest(_Env):
+class TlsTest(_Env, LargeTest):
+    REQUIRES = frozenset({"openssl"})
+
     def setUp(self):
         super().setUp()
+        if not shutil.which("openssl"):
+            self.skipTest("需要 openssl 生成自签证书")
         self.crt, self.key = self.d / "c.pem", self.d / "k.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(self.key), "-out", str(self.crt), "-days", "1",
                         "-subj", "/CN=localhost"], check=True, capture_output=True)
@@ -257,23 +257,39 @@ class TlsTest(_Env):
         c.close()
         return out
 
+    def _check_stray_connections(self, srv, port):
+        # 三个请求线程都退出处理流程后再结束日志捕获，避免握手失败的日志迟到。
+        finished = queue.Queue()
+        process = srv.process_request_thread
+
+        def tracked(request, address):
+            try:
+                process(request, address)
+            finally:
+                finished.put(None)
+
+        err = io.StringIO()
+        with mock.patch.object(srv, "process_request_thread", tracked), mock.patch("sys.stderr", err):
+            with socket.create_connection(("127.0.0.1", port), timeout=10):
+                # 首条连接不发数据，后续明文请求和正常 HTTPS 握手仍能完成。
+                plain = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    plain.request("GET", "/healthz")
+                    plain.getresponse().read()
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    plain.close()
+                self.assertEqual(self.https(port, "GET", "/healthz")[0], 200)
+            for _ in range(3):
+                finished.get(timeout=10)
+        self.assertNotIn("Traceback", err.getvalue())
+
     def test_https_secure_cookie_and_stray_connections(self):
         srv = Server(("127.0.0.1", 0), [], conf={"tls_cert": str(self.crt), "tls_key": str(self.key), "lan_hosts": []})
         port = self.run_srv(srv)
         self.assertTrue(srv.secure)
-        err = io.StringIO()
-        with mock.patch("sys.stderr", err):
-            idle = socket.create_connection(("127.0.0.1", port), timeout=10)        # 连上不说话的：不挡别人（握手在处理线程里、限时）
-            plain = http.client.HTTPConnection("127.0.0.1", port, timeout=10)      # 用 http 打到 HTTPS 端口：断开，不记 traceback
-            try:
-                plain.request("GET", "/healthz")
-                plain.getresponse().read()
-            except (OSError, http.client.HTTPException):
-                pass
-            plain.close()
-            self.assertEqual(self.https(port, "GET", "/healthz")[0], 200)
-            idle.close()
-            time.sleep(0.2)
+        self._check_stray_connections(srv, port)
         code = fixtures.add_account("boss", "admin", "本机命令行")
         st, ck, body = self.https(port, "POST", "/api/setup", {"name": "boss", "code": code, "password": "correct horse"})
         self.assertEqual(st, 200, body)
@@ -289,7 +305,6 @@ class TlsTest(_Env):
                         "-subj", "/CN=localhost"], check=True, capture_output=True)
         with self.assertRaises(urllib.error.URLError):                               # 换了一张证书的不信
             urllib.request.urlopen(base + "/healthz", timeout=10, context=K.lan_url(port, {"lan_bind": "127.0.0.1", "tls_cert": str(other)})[1])
-        self.assertNotIn("Traceback", err.getvalue())                                 # 握手失败、断开的不往日志里写 traceback
 
     def test_install_download_reads_ca_without_restart(self):
         port = self.run_srv(Server(("127.0.0.1", 0), [], conf={
@@ -368,7 +383,7 @@ class TlsTest(_Env):
             self.assertEqual(400, err.exception.code)
 
 
-class MaintTest(_Env):
+class MaintTest(_Env, SmallTest):
     def test_start_stop_limits_and_record(self):
         now = time.time()
         self.assertIsNone(MT.until())
