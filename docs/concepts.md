@@ -389,7 +389,7 @@
 66. **保活看门狗**：保活看门狗（认定：确定的、可能的，下面在跑程序的不算确定；借来的主机上平时只列出来，保活真被拉起才暂停、还卡时恢复；它正持着平时不持的文件锁时这一轮不暂停、不停保活）
    实现：worker 的 `watchdogs`（`script_of`、`refs`、`ours`）、`freeze`（`ka_restarted` 调）、`thaw`、`Worker.watch`；进程持着的文件锁 `held_locks`，平时持的锁 `Worker.note_seen`（`frozen.json` 的 `seen[].locks`、`locks_t`，读 `lock_base`），要不要推迟 `Worker.lock_busy`（推迟中 `Worker.ka_wait`）；`borrow.finish` 调 `thaw`；页面上借用抽屉 `borrowSec` 的看门狗一行
 67. **平台操作在不在做；哪些服务器正在做**：平台操作在不在做；哪些服务器正在做（探测、保活守护、借用、掉线判定、自动预备续租都问它）
-   实现：`fleetops._live`；`fleetops.busy_ops()`、`fleetops.busy()`、`fleetops.op_view()`；页面上 `hostOpLabel`、`hostOpTip`、`hostOpBadge`（common.js）
+   实现：`fleetops._platform_slot` 串行使用共用账号，`fleetops.start` 在 `op.json` 的文件锁内占位，`fleetops._live` 将 `_STARTING` 中尚未启动的线程也计为在途；`fleetops.busy_ops()`、`fleetops.busy()`、`fleetops.op_view()`；页面上 `hostOpLabel`、`hostOpTip`、`hostOpBadge`（common.js）
 68. **自用主机当成组内的一台**：自用主机当成组内的一台（换人、关机、续租、配额与组内页列表；字段与 `fleetview.view` 的 servers 同名，组内页的卡片与抽屉同一套模板，差别只在按钮 `srvBtns` 与操作确认的文字；平台操作口径的 `state`、`work` 与样本 `sample` 分开）
    实现：`fleetboot.mine`；自用主机的「worker」节 `workerSec`（overview_js/fleet.js）
 69. **服务器的池类型文字**：服务器的池类型文字（自用 / 公用 / 专用）
