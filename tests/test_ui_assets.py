@@ -1,0 +1,172 @@
+"""页面源文件、交付字节与后端 JSON 在两页共用的边界。"""
+import gzip
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import tarfile
+import tomllib
+import zipfile
+from http.client import parse_headers
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest import mock
+
+from labmon import caps, collect as C, deploy, dist, fleetview, overview, records, serve, users
+from tests import fixtures
+from tests.sizes import LargeTest, MediumTest, SmallTest
+
+
+def _get(path, token):
+    """内存流走真实 GET 路由与响应头，不监听端口。"""
+    req = object.__new__(serve.Handler)
+    board = SimpleNamespace(shutdown_ev=Event(), min_client_commit=None, ephemeral_urls=[], secure=False)
+    req.server = SimpleNamespace(entry="lan", dport=80, hosts={("localhost", 80)}, board=board)
+    req.command, req.path, req.request_version = "GET", path, "HTTP/1.1"
+    req.headers = {"Host": "localhost", "Authorization": "Bearer " + token}
+    req.requestline = f"GET {path} HTTP/1.1"
+    req.wfile = io.BytesIO()
+    req.do_GET()
+    req.wfile.seek(0)
+    code = int(req.wfile.readline().split()[1])
+    return code, parse_headers(req.wfile), req.wfile.read()
+
+
+class PageAssetsTest(SmallTest):
+    def test_http_and_single_file_bytes(self):
+        assets = C.static_assets()
+        self.assertEqual(len(assets), 5)
+        for stem, prefix in (("overview", "assets/"), ("page", "../../assets/")):
+            tpl = stem + ".html"
+            data = {"text": "/*__JS:page.js__*//*__CSS__*/</script>"}
+            inline = C.render_page(tpl, data)
+            http = C.render_page(tpl, data, asset_prefix=prefix)
+            self.assertIn(r"/*__JS:page.js__*//*__CSS__*/\u003c/script>", inline)
+            self.assertNotIn("<style>", http)
+            self.assertNotIn("<script src=", inline)
+            self.assertNotIn('rel="stylesheet"', inline)
+            for src in ("common.js", stem + ".css", stem + ".js"):
+                base, ext = src.split(".")
+                name, = [n for n in assets if n.startswith(base + ".") and n.endswith("." + ext)]
+                raw, packed, _ = assets[name]
+                self.assertEqual(gzip.decompress(packed), raw)
+                self.assertEqual(name, f"{base}.{hashlib.sha256(raw).hexdigest()[:12]}.{ext}")
+                self.assertIn(prefix + name, http)
+                self.assertIn(raw.decode(), inline)
+                if ext == "css" or src == "page.js":
+                    self.assertEqual(raw.decode(), (C.HERE / src).read_text(encoding="utf-8"))
+                    self.assertTrue(deploy.is_page("labmon/" + src))
+            self.assertIn("<style>" + (C.HERE / (stem + ".css")).read_text(encoding="utf-8") + "</style>", inline)
+
+    def test_package_data_and_wheel(self):
+        """用工作树包目录的 tar 替代 Git 读取，走真实 wheel 编码，不创建提交。"""
+        manifest = (C.HERE.parent / "pyproject.toml").read_text(encoding="utf-8")
+        patterns = tomllib.loads(manifest)["tool"]["setuptools"]["package-data"]["labmon"]
+        packaged = {p for pattern in patterns for p in C.HERE.glob(pattern)}
+        required = {*C._asset_sources(), C.HERE / "types/api.d.ts", C.HERE / "types/pages.d.ts"}
+        self.assertLessEqual(required, packaged)
+        self.assertNotIn(C.HERE / "types/api.d.ts", C._asset_sources())
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for p in packaged:
+                tar.add(p, arcname=p.relative_to(C.HERE))
+
+        def git(command, *args, **kwargs):
+            return {"merge-base": "", "rev-parse": ".", "archive": buf.getvalue(), "show": manifest, "ls-tree": ""}[command]
+
+        with mock.patch.object(dist, "_CACHE", {}), mock.patch.object(dist, "_git", git):
+            _, data, _ = dist.wheel("a" * 40)
+        expected = set(C.static_assets())
+        with TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(data)) as z:
+            for src in required:
+                member = "labmon/" + src.relative_to(C.HERE).as_posix()
+                self.assertEqual(z.read(member), src.read_bytes())
+                z.extract(member, tmp)
+            with mock.patch.object(C, "HERE", (Path(tmp) / "labmon").resolve()):
+                self.assertEqual(set(C._build_static_assets()[0]), expected)
+
+
+class PageVersionTest(MediumTest):
+    def test_changed_sources_refresh_both_caches_and_header(self):
+        root = fixtures.isolated(self, primary=True)
+        tok = fixtures.make_token()
+        for src in C._asset_sources():
+            dest = root / src.relative_to(C.HERE)
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copyfile(src, dest)
+        with mock.patch.object(C, "HERE", root.resolve()), mock.patch.object(C, "_ASSET_CACHE", None), \
+                mock.patch.object(C, "_INLINE_CACHE", {}):
+            for src in ("overview.css", "page.css", "page.js"):
+                stem, ext = src.split(".")
+                tpl = stem + ".html"
+                before = C.ui_version()
+                old = set(C.static_assets())
+                marker = f"/* 测试 {src} */"
+                self.assertNotIn(marker, C.render_page(tpl, {}))
+                with (root / src).open("a", encoding="utf-8") as f:
+                    f.write(marker)
+                code, headers, _ = _get("/api/me", tok)
+                self.assertEqual(code, 200)
+                version = headers["x-labmon-ui-version"]
+                self.assertNotEqual(version, before)
+                self.assertIn(f'name="labmon-ui-version" content="{version}"', C.render_page(tpl, {}, asset_prefix="assets/"))
+                self.assertIn(marker, C.render_page(tpl, {}))
+                new, = set(C.static_assets()) - old
+                self.assertRegex(new, rf"^{stem}\.[0-9a-f]{{12}}\.{ext}$")
+                code, headers, raw = _get("/assets/" + new, tok)
+                self.assertEqual(code, 200)
+                self.assertEqual(headers["X-Labmon-UI-Version"], version)
+                self.assertIn(marker.encode(), raw)
+
+
+class PageContractTest(LargeTest):
+    def test_backend_snapshots_match_declarations(self):
+        """真实项目与脱敏工作台快照必须可赋给声明类型，不能只验证空数组或手写样例。"""
+        root = fixtures.isolated(self, primary=True, reset_overview=True)
+        proj = serve.Project(fixtures.register(fixtures.write_config(root, root / "demo", root / "out")))
+        collector = serve.Overview([proj])
+        probe = {"queues": {"q": {"jobs": [{"name": "a_demo", "ngpu": 1}]}}}
+        project = C.build(proj.cfg, {"here": (probe, None)}, proj.out, glob_snap={})
+        with mock.patch.object(proj, "snapshot", return_value=project):
+            snap = overview.collect(collector.proj_info(), use_ssh=False, write_html=False)
+        host = {"id": "demo"}
+        snap["hosts"] = [fixtures.host_entry(host, fixtures.fake_status())]
+        snap["fleet"] = fleetview.view(cfg=fixtures.fleet_cfg())
+        who = users.Ident("demo", "admin", frozenset({"read"}), "token", "")
+        view = users.view(who, snap, lite=True)
+        self.assertNotIn("worker_home", view["hosts"][0])
+        self.assertEqual(caps.host_caps(host), caps.caps_of_entry(view["hosts"][0]))
+        self.assertTrue(view["projects"][0]["lanes"])
+        token = fixtures.make_token()
+        records.log_events([{"kind": "config", "msg": "示例变更"}])
+
+        def get(path):
+            code, _, raw = _get(path, token)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        samples = {
+            "ProjectSnap": project, "LaneSnap": project["lanes"][0], "JobSnap": project["jobs"][0],
+            "OverviewSnap": view, "HostEntry": view["hosts"][0], "FleetView": view["fleet"],
+            "MeResp": get("/api/me"), "RecordsResp": get("/records.json?view=all&cats=1"),
+            "AsyncCollectResp": collector.collect_async(False),
+        }
+        self.assertTrue(samples["RecordsResp"]["rows"])
+        self.assertTrue(samples["FleetView"]["servers"])
+        self.check_types(root, samples)
+
+    def check_types(self, root, samples):
+        shutil.copyfile(C.HERE / "types/api.d.ts", root / "api.d.ts")
+        lines = ['import type * as Api from "./api";']
+        for name, data in samples.items():
+            lines.append(f"const sample{name} = {json.dumps(data, ensure_ascii=False)} as const;")
+            lines.append(f"const checked{name}: Api.{name} = sample{name};")
+        (root / "check.ts").write_text("\n".join(lines), encoding="utf-8")
+        if not shutil.which("tsc"):
+            self.skipTest("没有 tsc，跳过 TypeScript 结构赋值检查")
+        result = subprocess.run(["tsc", "--strict", "--noEmit", "--target", "ES2022", "check.ts"],
+                                cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

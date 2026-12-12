@@ -93,9 +93,7 @@ class PagesTest(unittest.TestCase):
 
     # ---- 渲染（Python 侧） ----
     def _page_sources(self):
-        pkg = Path(ROOT, "labmon")
-        js = sorted(p.relative_to(pkg).as_posix() for p in (pkg / "overview_js").glob("*.js"))
-        return ["overview.html", "page.html", "login.html", "common.js", *js]
+        return [p.relative_to(C.HERE).as_posix() for p in C._asset_sources() if p.suffix in (".js", ".html")]
 
     def test_write_page_escapes_data_and_title(self):
         """数据里的 < 转成 \\u003c、标题转义：恶意字符串进不了页面结构。"""
@@ -328,14 +326,14 @@ class PagesTest(unittest.TestCase):
         self.assertNotIn("helpIntroLink", help_src, "help.js 不得再保留跳出独立页面的 helpIntroLink")
         self.assertNotRegex(help_src, r'href="[^"]*intro\.html', "help.js 不得再生成跳去 intro.html 的外链")
 
-        # 校验项目页 page.html 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
-        page_html = (pkg / "page.html").read_text(encoding="utf-8")
-        pm = re.search(r"const PAGE_HELP_TIPS\s*=\s*\{(.*?)\n\};", page_html, re.S)
-        self.assertIsNotNone(pm, "page.html 缺少 PAGE_HELP_TIPS 定义")
+        # 校验项目页 page.js 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
+        page_js = (pkg / "page.js").read_text(encoding="utf-8")
+        pm = re.search(r"const PAGE_HELP_TIPS\s*=\s*\{(.*?)\n\};", page_js, re.S)
+        self.assertIsNotNone(pm, "page.js 缺少 PAGE_HELP_TIPS 定义")
         p_defined = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", pm.group(1), re.M))
-        p_used = set(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", page_html))
-        self.assertEqual(sorted(p_used - p_defined), [], f"page.html 引用了未定义的微提示 key：{sorted(p_used - p_defined)}")
-        self.assertEqual(sorted(p_defined - p_used), [], f"page.html 存在未引用的孤儿微提示 key：{sorted(p_defined - p_used)}")
+        p_used = set(re.findall(r"""\bhelpTip\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", page_js))
+        self.assertEqual(sorted(p_used - p_defined), [], f"page.js 引用了未定义的微提示 key：{sorted(p_used - p_defined)}")
+        self.assertEqual(sorted(p_defined - p_used), [], f"page.js 存在未引用的孤儿微提示 key：{sorted(p_defined - p_used)}")
 
         # 校验全仓所有 DH.help("...") 均命中 HELP_SECTIONS 有效章节（#757）
         sec_ids = set(re.findall(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', help_src, re.M))
@@ -1183,7 +1181,7 @@ pool = "pool-pub"
 
     def test_plan_cols_adaptive_contract(self):
         """#937 静态结构契约：计划项 .grow 与运行中数字列自适应不写死窄像素列。"""
-        src = Path(ROOT, "labmon", "page.html").read_text(encoding="utf-8")
+        src = self.html["page"]
         self.assertNotIn("minmax(0, 1fr) 46px 74px", src)
         self.assertIn(
             ".grow { display: grid; grid-template-columns: minmax(80px, 10em) minmax(48px, 1fr) var(--gcnt-w, minmax(56px, max-content)) minmax(74px, max-content);",

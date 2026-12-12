@@ -2911,7 +2911,7 @@ def _no_work(cfg: dict, snap: dict, glob_snap: dict, quiet: float, t: float) -> 
 
 
 def dir_name(name: str) -> str:
-    """项目根下一个目录在文字里的叫法（disk.project_storage 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录。页面上 dirName（page.html）同一口径。"""
+    """项目根下一个目录在文字里的叫法（disk.project_storage 的 name）：「.」是项目根本层的文件，空串是还没拆开时的整个项目目录。页面上 dirName（page.js）同一口径。"""
     return "项目根下的文件" if name == "." else "整个项目目录" if not name else name
 
 
@@ -3649,7 +3649,8 @@ def _recent_rate(ss: list, t: float, seg: dict | None = None) -> float | None:
 
 
 _JS_SLOT = re.compile(r"/\*__JS:([A-Za-z0-9_./-]+\.js)__\*/")
-_STYLE_RE = re.compile(r"<style>([\s\S]*?)</style>")
+_PAGE_TEMPLATES = ("overview.html", "page.html")
+_STYLE_SLOT = "<style>/*__CSS__*/</style>"
 _SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
 _ASSET_PREFIX_SLOT = "__LABMON_ASSET_PREFIX__"
 _ASSET_LOCK = threading.Lock()
@@ -3657,11 +3658,11 @@ _ASSET_CACHE: tuple[tuple, dict[str, tuple[bytes, bytes, str]], dict[str, str], 
 _INLINE_CACHE: dict[str, tuple[tuple, str]] = {}
 
 
-_PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/null")
+_PY_SLOT = re.compile(r"/\*__PY:([a-z_]+)__\*/(?:null|\[\])")
 
 
 def _py_consts() -> dict[str, str]:
-    """页面脚本里 /*__PY:<名>__*/null 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4、#812、#859）。"""
+    """页面脚本里 /*__PY:<名>__*/ 后的 null 或 [] 换成的 Python 常量（JSON）：后端唯一定义的取值表，页面不另写一份（#657、#690 U4、#812、#859）。"""
     from .caps import feature_meta
     from .push import all_cats_meta
     from .records import REPORT_PENDING_LABEL, REPORT_TRIAGE
@@ -3688,7 +3689,13 @@ def _inline_js(html: str) -> str:
 
 
 def _asset_sources() -> list[Path]:
-    return [HERE / "overview.html", HERE / "page.html", HERE / "login.html", HERE / "common.js", *sorted((HERE / "overview_js").glob("*.js"))]
+    """版本指纹、静态资源与两种页面缓存共用的运行期源文件。"""
+    pages = [(HERE / tpl).with_suffix(ext) for tpl in _PAGE_TEMPLATES for ext in (".html", ".css")]
+    return [*pages, HERE / "login.html", HERE / "common.js", HERE / "page.js", *sorted((HERE / "overview_js").glob("*.js"))]
+
+
+def _page_css(tpl: str) -> str:
+    return (HERE / tpl).with_suffix(".css").read_text(encoding="utf-8")
 
 
 def _data_init_scripts(head_js: str) -> str:
@@ -3717,7 +3724,7 @@ def _compute_ui_version(sources: list[Path] | None = None) -> str:
 
 
 def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[str, str], str]:
-    """把 overview.html / page.html / login.html 的静态 CSS 与 JS 拆成带内容哈希的内存白名单资源（#460、#519、#559）。
+    """把工作台与项目页的静态 CSS 与 JS 合并成带内容哈希的内存白名单资源（#460、#519、#559）。
     返回 (assets, shells, ui_ver)：
     - assets：{文件名: (原始字节, gzip 预压缩字节, Content-Type)}，供 serve.py 的 /assets/<name> 查表服务；
     - shells：{模板名: 带 __LABMON_ASSET_PREFIX__ 占位与 ui_version meta 的轻量 HTML 壳}，CSS 与 defer JS 置入 <head> 首包即并发拉取，不触碰数据内容；
@@ -3741,33 +3748,23 @@ def _build_static_assets() -> tuple[dict[str, tuple[bytes, bytes, str]], dict[st
             f'<script src="{_ASSET_PREFIX_SLOT}{common_name}" defer></script>\n'
             f'<script src="{_ASSET_PREFIX_SLOT}{js_name}" defer></script>'
         )
-        shell = _STYLE_RE.sub(lambda _: head_tags, raw_html, count=1)
+        shell = raw_html.replace(_STYLE_SLOT, head_tags, 1)
         return _SCRIPT_RE.sub(lambda _: _data_init_scripts(head_js), shell, count=1)
 
     common_name = put("common", "js", _read_pkg_js("common.js"), "application/javascript; charset=utf-8")
     shells: dict[str, str] = {}
 
-    # 1. overview.html：拆 <style> + common.js + overview_js/*.js
-    ov_raw = (HERE / "overview.html").read_text(encoding="utf-8")
-    sm = _STYLE_RE.search(ov_raw)
-    jm = _SCRIPT_RE.search(ov_raw)
-    if sm and jm:
-        ov_css = put("overview", "css", sm.group(1), "text/css; charset=utf-8")
-        slots = _JS_SLOT.findall(jm.group(1))
-        ov_parts = [_read_pkg_js(rel) for rel in slots if rel != "common.js"]
-        ov_js = put("overview", "js", "\n".join(ov_parts), "application/javascript; charset=utf-8")
-        head_js = _JS_SLOT.sub("", jm.group(1)).strip()
-        shells["overview.html"] = make_shell(ov_raw, ov_css, ov_js, head_js)
-
-    # 2. page.html：拆 <style> + common.js + 模板内联脚本主体
-    pg_raw = (HERE / "page.html").read_text(encoding="utf-8")
-    sm = _STYLE_RE.search(pg_raw)
-    jm = _SCRIPT_RE.search(pg_raw)
-    if sm and jm and "/*__JS:common.js__*/" in jm.group(1):
-        pg_css = put("page", "css", sm.group(1), "text/css; charset=utf-8")
-        before, after = jm.group(1).split("/*__JS:common.js__*/", 1)
-        pg_js = put("page", "js", after.lstrip("\n"), "application/javascript; charset=utf-8")
-        shells["page.html"] = make_shell(pg_raw, pg_css, pg_js, before.strip())
+    for tpl in _PAGE_TEMPLATES:
+        stem = Path(tpl).stem
+        raw = (HERE / tpl).read_text(encoding="utf-8")
+        script = _SCRIPT_RE.search(raw)
+        if not script or _STYLE_SLOT not in raw:
+            raise ValueError(f"{tpl} 缺少页面脚本或样式占位符")
+        body = script.group(1)
+        parts = [_read_pkg_js(rel) for rel in _JS_SLOT.findall(body) if rel != "common.js"]
+        css = put(stem, "css", _page_css(tpl), "text/css; charset=utf-8")
+        js = put(stem, "js", "\n".join(parts), "application/javascript; charset=utf-8")
+        shells[tpl] = make_shell(raw, css, js, _JS_SLOT.sub("", body).strip())
 
     # 注：login.html 保持单文件内联（/assets/* 需要登录态，/login 为未登录入口且保持 no-store，#199、#519），经 _inline_template 走内存模板缓存
 
@@ -3800,23 +3797,24 @@ def ui_version() -> str:
 
 
 def _inline_template(tpl: str) -> str:
-    """按源文件签名缓存离线单文件内联模板，避免 write_page 每次重复读盘 12 个前端源文件（#519）。"""
+    """按源文件签名缓存离线单文件内联模板，避免 write_page 每次重复读取前端源文件（#519）。"""
     with _ASSET_LOCK:
         sig = asset_sig()
         cached = _INLINE_CACHE.get(tpl)
         if cached is not None and cached[0] == sig:
             return cached[1]
-        rendered = _inline_js((HERE / tpl).read_text(encoding="utf-8"))
+        raw = (HERE / tpl).read_text(encoding="utf-8")
+        rendered = _inline_js(raw)
+        if _STYLE_SLOT in raw:
+            rendered = rendered.replace(_STYLE_SLOT, f"<style>{_page_css(tpl)}</style>", 1)
         _INLINE_CACHE[tpl] = (sig, rendered)
         return rendered
 
 
 def _page_shell(tpl: str, asset_prefix: str | None) -> str:
-    if asset_prefix is not None and tpl in ("overview.html", "page.html"):
+    if asset_prefix is not None and tpl in _PAGE_TEMPLATES:
         _, shells, _ = _asset_bundle()
-        shell = shells.get(tpl)
-        if shell is not None:
-            return shell.replace(_ASSET_PREFIX_SLOT, asset_prefix)
+        return shells[tpl].replace(_ASSET_PREFIX_SLOT, asset_prefix)
     return _inline_template(tpl)
 
 

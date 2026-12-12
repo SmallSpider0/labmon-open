@@ -1,0 +1,190 @@
+// 页面消费的 JSON 字段。工作台摘要与项目详情、worker 任务与项目任务分别建模。
+// 时间戳以秒计。只读数组既可接收 JSON 数组，也可校验测试生成的字面量快照。
+export interface HostCaps {
+  source: "hosts" | "member" | "guest" | "ephemeral";
+  link: "ssh" | "agent" | "push";
+  ops: readonly string[];
+  runner: "worker" | "external";
+  home: readonly ["shared" | "local" | "ephemeral", string];
+  disk_scan: "shared" | "work" | "none";
+  claim: boolean;
+  lifetime: "owned" | "leased" | "ttl";
+  deadline: boolean;
+  billing: "none" | "hourly";
+  platform_ops: "scm" | "remind" | "none";
+  tenancy: "public" | "personal" | "owner_shared" | "member_auto" | "borrowed" | "ephemeral";
+  keepalive: "own" | "none";
+  pool: string | null;
+}
+
+interface HostDisplay {
+  id: string;
+  label: string;
+  pool_id?: string | null;
+  pool_label?: string | null;
+  caps?: HostCaps;
+  unsupported?: Readonly<Record<string, string>>;
+  tags?: readonly {k: string; text: string; tip?: string}[];
+}
+
+interface WorkerJob {
+  name?: string | null;
+  project?: string | null;
+  hold?: boolean;
+  gpu_n?: number | null;
+  gpus?: readonly number[];
+}
+
+export interface HostEntry extends HostDisplay {
+  error?: string | null;
+  lan_off?: boolean;
+  worker_alive?: boolean | null;
+  series_omitted?: boolean;
+  status?: {
+    t?: number;
+    running?: readonly WorkerJob[];
+    external?: readonly WorkerJob[];
+    waiting?: readonly (WorkerJob & {state?: string; why?: string})[];
+  } | null;
+}
+
+export interface OverviewSnap {
+  generated: number;
+  hosts: readonly HostEntry[];
+  projects: readonly {
+    id: string;
+    title: string;
+    owner?: string | null;
+    generated: number | null;
+    alerts: number;
+    lanes: readonly Pick<LaneSnap, "host" | "label" | "queue">[];
+  }[];
+  colors: Readonly<Record<string, string>>;
+  notices: readonly string[];
+  regs: readonly {host: string; queues: readonly {project?: string | null}[] | null}[];
+  lan: {ok: boolean; since: number | null};
+  fleet: FleetView | null;
+}
+
+export interface ProjectSnap {
+  schema: number;
+  id: string;
+  title: string;
+  generated: number;
+  refresh: number;
+  interval: number;
+  hosts: readonly (HostDisplay & {ok: boolean; error?: string | null; pool?: boolean})[];
+  lanes: readonly LaneSnap[];
+  jobs: readonly JobSnap[];
+  groups: readonly {id: string; label: string; total: number; done: number; running: number; queued: number; failed: number}[];
+  alerts: readonly {key: string; to: string; msg: string; page?: string}[];
+  thresholds: {stale_s: number};
+}
+
+export interface LaneSnap {
+  id: string;
+  host: string;
+  label: string;
+  type: "gpu_queue" | "ephemeral";
+  queue?: string | null;
+  stale: boolean;
+  alive: boolean;
+  missing?: boolean;
+  managed?: boolean;
+  pool?: boolean;
+  shared?: string;
+  total: number;
+  done: number;
+  failed?: number;
+  unfinished: number;
+  running_n?: number;
+  eta_ts?: number | null;
+  eta_hi?: number | null;
+}
+
+export interface JobSnap {
+  id: string;
+  lane: string;
+  host?: string;
+  group: string | null;
+  hold: boolean;
+  status: "queued" | "running" | "done" | "failed";
+  progress?: readonly [number, number];
+  gpu_n?: number;
+  gpus?: readonly number[];
+  start_ts?: number | null;
+  end_ts?: number | null;
+  dur_min?: number | null;
+  eta_ts?: number | null;
+  eta_hi?: number | null;
+}
+
+export interface MeResp {
+  name: string;
+  role: "admin" | "user";
+  role_name: string;
+  via: "session" | "token";
+  entry: "lan" | "public";
+  entry_name: string;
+  scopes: readonly ("read" | "project" | "deploy" | "backup" | "reports" | "admin")[];
+  admin: boolean;
+  ops: boolean;
+  write: boolean;
+  account: boolean;
+  own?: readonly string[];
+  hosts?: readonly string[];
+  pools: readonly string[];
+  pool_member: boolean;
+  avatar_v: string | null;
+  ssh_setup: boolean;
+  fleet_person: string | null;
+  commit: string | null;
+  started: number | null;
+}
+
+// 提交和轮询共享轮次。实例更换、过期及备用节点响应没有完整轮次。
+interface CollectRun {
+  generation: string;
+  target_run: number;
+  done_run: number;
+  accepted?: true;
+  cached?: boolean;
+}
+type CollectStatus =
+  | (CollectRun & {state: "collecting"; collecting: true})
+  | (CollectRun & {state: "done"; collecting: false; finished_at: number})
+  | (CollectRun & {state: "error"; collecting: false; finished_at: number; error: string})
+  | {state: "error"; collecting: false; error: string}
+  | {state: "removed"; error: string};
+
+export type AsyncCollectResp =
+  | (CollectStatus & {standby?: never; error?: string})
+  | {state?: never; standby?: true; error: string};
+
+interface FleetServer {
+  id: string;
+  holder: string;
+  label?: string | null;
+  state?: string | null;
+  gpus?: number;
+  lease_end?: number | null;
+}
+export type FleetView =
+  | {error: string; servers: readonly []; mine: readonly []}
+  | {
+      scope?: "self";
+      servers: readonly FleetServer[];
+      mine: readonly FleetServer[];
+      holders: readonly {holder: string; servers: readonly string[]}[];
+      interval: number;
+      quota: {private: number; private_max: number; public: number; public_max: number} | null;
+    };
+
+export interface RecordsResp {
+  rows: readonly {t: number; kind: string; msg: string; host?: string | null; project?: string | null}[];
+  more: boolean;
+  view: "all" | "key" | "alerts" | "ops";
+  cats: Readonly<Record<string, number>> | null;
+  views: Readonly<Record<string, number>> | null;
+  since?: number;
+}

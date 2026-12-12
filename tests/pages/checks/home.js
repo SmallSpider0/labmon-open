@@ -2,7 +2,7 @@
 "use strict";
 
 function checkHostRowCss(ok) {
-  const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.html"), "utf8");
+  const ovCss = require("fs").readFileSync(require("path").join(__dirname, "../../../labmon/overview.css"), "utf8");
   ok(/\.hrow-main\s*\{[^}]*font-variant-numeric:\s*tabular-nums/.test(ovCss), ".hrow-main 须启用 tabular-nums 等宽数字对齐");
   const medCss = ovCss.match(/@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*861px\)\s*\{([\s\S]*?)\n\}/);
   ok(!!medCss && /grid-template-columns:\s*minmax\(120px,\s*1\.2fr\)\s+206px\s+minmax\(54px,\s*0\.45fr\)\s+138px/.test(medCss[1]), "861–1120px 中等桌面轨道最小总宽须适配 861px 侧栏展开净宽（≤ 567px）");

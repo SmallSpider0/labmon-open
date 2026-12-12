@@ -3,7 +3,7 @@
 
 function checkAutoOpsCss(ok, has, fs, path) {
   // 5. 移动端响应式排版样式断言（@media (max-width: 720px)）
-  const ovHtml = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.html"), "utf8");
+  const ovHtml = fs.readFileSync(path.join(__dirname, "../../../labmon/overview.css"), "utf8");
   const m720 = ovHtml.slice(ovHtml.indexOf("@media (max-width: 720px)"));
   has(m720, ".ao-grid { grid-template-columns: minmax(0, 1fr);", "窄屏下自动运维表单网格应为单列纵向布局");
   has(m720, "text-align: left;", "窄屏下数字输入框应左对齐");
