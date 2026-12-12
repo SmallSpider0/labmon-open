@@ -298,15 +298,8 @@ def _norm_users_field(raw_u, owner: str | None) -> list[str] | None:
     return out or None
 
 
-def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> dict:
-    """校验并规范化外部主机字段（新增与修改共用）。"""
-    _reject_private_key_upload(data)
-    is_admin = who.role == "admin"
-    hid = str(existing["id"]) if existing else str(data.get("id") or "").strip().lower()
-    if not existing:
-        if not HOST_ID_RE.fullmatch(hid) or hid in RESERVED_IDS:
-            raise U.Denied(400, "主机 id 要由小写字母、数字、- 或 _ 组成（1–32 位，字母或数字开头，不能用保留词）")
-
+def _norm_connection(data: dict, existing: dict | None, hid: str, is_admin: bool) -> tuple[str, str, int, str, str, str | None]:
+    """按接入方式校验目标、平台分类、共享模式和密钥权限。"""
     tr_in = data.get("transport") if "transport" in data else (host_transport(existing) if existing else "ssh")
     tr = str(tr_in or "ssh").strip().lower()
     if tr not in TRANSPORT_MODES:
@@ -357,7 +350,10 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
                 raise U.Denied(403, "普通用户只能使用看板生成的专用密钥（managed），不能修改使用宿主机默认密钥（system）的主机")
         if sh != "private":
             raise U.Denied(403, "普通用户外部主机强制为私有模式（private）")
+    return tr, ssh, port, pk, sh, ssh_key
 
+
+def _norm_owner_users(data: dict, existing: dict | None, who: U.Ident, is_admin: bool) -> tuple[str | None, list[str] | None]:
     if not is_admin:
         owner = who.name
         if "users" in data:
@@ -391,6 +387,65 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
                 users = existing.get("users")
         else:
             users = [owner] if owner else None
+    return owner, users
+
+
+def _norm_root_policy(data: dict, existing: dict | None, hid: str, owner: str | None, is_admin: bool) -> tuple[bool, str | None]:
+    is_personal = is_personal_host({"standalone": True, "owner": owner})
+    if "allow_outside_root" in data:
+        allow_outside_root = _norm_bool_flag(data, "allow_outside_root")
+    elif existing:
+        was_personal = is_personal_host(existing)
+        # 管理员将原个人独立主机改为公共固定独立主机（清空 owner）且未显式开启时，自动复位为关闭
+        allow_outside_root = False if (was_personal and not is_personal) else bool(existing.get("allow_outside_root"))
+    else:
+        allow_outside_root = False
+    if allow_outside_root and not is_admin and not is_personal:
+        raise U.Denied(403, "公共固定独立主机默认关闭 allow_outside_root，仅管理员可配置")
+
+    if is_admin and "user_root_prefix" in data:
+        raw_urp = data.get("user_root_prefix")
+        if raw_urp is None or (isinstance(raw_urp, str) and not raw_urp.strip()):
+            user_root_prefix = None
+        else:
+            try:
+                user_root_prefix = check_user_root_prefix(raw_urp, f"主机 {hid} 的", allow_tilde=True)
+            except ConfigError as e:
+                raise U.Denied(400, str(e)) from e
+    else:
+        user_root_prefix = existing.get("user_root_prefix") if existing else None
+    return allow_outside_root, user_root_prefix
+
+
+def _norm_worker_mode(data: dict, existing: dict | None, tr: str) -> str | None:
+    if "worker" in data:
+        raw_wk = data.get("worker")
+        if raw_wk is None or str(raw_wk).strip() == "":
+            worker_mode = "auto" if tr == "agent" else None
+        else:
+            worker_mode = str(raw_wk).strip().lower()
+            if worker_mode not in ("auto", "manual"):
+                raise U.Denied(400, f"worker 只能写 auto 或 manual，写的是 {raw_wk!r}")
+    elif existing and existing.get("worker"):
+        worker_mode = existing.get("worker")
+    elif tr == "agent":
+        worker_mode = "auto"
+    else:
+        worker_mode = None
+    return worker_mode
+
+
+def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> dict:
+    """校验并规范化外部主机字段（新增与修改共用）。"""
+    _reject_private_key_upload(data)
+    is_admin = who.role == "admin"
+    hid = str(existing["id"]) if existing else str(data.get("id") or "").strip().lower()
+    if not existing:
+        if not HOST_ID_RE.fullmatch(hid) or hid in RESERVED_IDS:
+            raise U.Denied(400, "主机 id 要由小写字母、数字、- 或 _ 组成（1–32 位，字母或数字开头，不能用保留词）")
+
+    tr, ssh, port, pk, sh, ssh_key = _norm_connection(data, existing, hid, is_admin)
+    owner, users = _norm_owner_users(data, existing, who, is_admin)
 
     label_in = data["label"] if "label" in data else (existing.get("label") if existing else hid)
     label = str(label_in or "").strip() or hid
@@ -415,49 +470,14 @@ def _norm_fields(data: dict, who: U.Ident, *, existing: dict | None = None) -> d
         data, "allow_shared_gpu",
         default=bool(existing.get("allow_shared_gpu")) if existing else False,
     )
-    is_personal = is_personal_host({"standalone": True, "owner": owner})
-    if "allow_outside_root" in data:
-        allow_outside_root = _norm_bool_flag(data, "allow_outside_root")
-    elif existing:
-        was_personal = is_personal_host(existing)
-        # 管理员将原个人独立主机改为公共固定独立主机（清空 owner）且未显式开启时，自动复位为关闭
-        allow_outside_root = False if (was_personal and not is_personal) else bool(existing.get("allow_outside_root"))
-    else:
-        allow_outside_root = False
-    if allow_outside_root and not is_admin and not is_personal:
-        raise U.Denied(403, "公共固定独立主机默认关闭 allow_outside_root，仅管理员可配置")
-
-    if is_admin and "user_root_prefix" in data:
-        raw_urp = data.get("user_root_prefix")
-        if raw_urp is None or (isinstance(raw_urp, str) and not raw_urp.strip()):
-            user_root_prefix = None
-        else:
-            try:
-                user_root_prefix = check_user_root_prefix(raw_urp, f"主机 {hid} 的", allow_tilde=True)
-            except ConfigError as e:
-                raise U.Denied(400, str(e)) from e
-    else:
-        user_root_prefix = existing.get("user_root_prefix") if existing else None
+    allow_outside_root, user_root_prefix = _norm_root_policy(data, existing, hid, owner, is_admin)
 
     eff_warn = DISK_WARN_GB if warn_gb is None else warn_gb
     eff_stop = DISK_STOP_GB if stop_gb is None else stop_gb
     if eff_stop > 0 and eff_warn > 0 and eff_stop >= eff_warn:
         raise U.Denied(400, f"磁盘停止线（{eff_stop} GiB）要小于预警线（{eff_warn} GiB）")
 
-    if "worker" in data:
-        raw_wk = data.get("worker")
-        if raw_wk is None or str(raw_wk).strip() == "":
-            worker_mode = "auto" if tr == "agent" else None
-        else:
-            worker_mode = str(raw_wk).strip().lower()
-            if worker_mode not in ("auto", "manual"):
-                raise U.Denied(400, f"worker 只能写 auto 或 manual，写的是 {raw_wk!r}")
-    elif existing and existing.get("worker"):
-        worker_mode = existing.get("worker")
-    elif tr == "agent":
-        worker_mode = "auto"
-    else:
-        worker_mode = None
+    worker_mode = _norm_worker_mode(data, existing, tr)
 
     return {
         "id": hid,

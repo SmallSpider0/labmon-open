@@ -2288,6 +2288,154 @@ def _num_ts(v) -> int | float | None:
     return None
 
 
+def _append_exclusive_holds(out: list[dict], raw_holds: dict, all_indices: list, uuid_to_i: dict,
+                            pool_holds: set, wait_idx: dict, visible) -> None:
+    hold_count = len(raw_holds)
+    slot_hold_count = sum(1 for k in raw_holds if str(k).startswith("slot:"))
+    for k, v in raw_holds.items():
+        if not isinstance(v, dict):
+            continue
+        cards = [str(c) for c in (v.get("cards") or []) if c]
+        w, matched_proj = _match_hold_wait(str(k), wait_idx, hold_count, slot_hold_count=slot_hold_count)
+        proj = matched_proj or (str(v["project"]) if v.get("project") else None)
+        name = str(w["name"]) if (w and w.get("name")) else (str(v["name"]) if v.get("name") else None)
+        excl = "host" if "*" in cards else (
+            str(w["excl"]) if (w and w.get("excl") in ("gpu", "host")) else (
+                str(v["excl"]) if v.get("excl") in ("gpu", "host") else "gpu"
+            )
+        )
+        all_cards = ("*" in cards) or (excl == "host")
+        if not cards and not all_cards:
+            continue
+        card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
+        gpu_n = waiting_gpu_n(w) if w else None
+        if gpu_n is None and isinstance(v.get("gpu_n"), int) and not isinstance(v.get("gpu_n"), bool) and v["gpu_n"] > 0:
+            gpu_n = v["gpu_n"]
+        if gpu_n is None and all_cards and all_indices:
+            gpu_n = len(all_indices)
+        w_q = _queue_path_str(w) if w else None
+        pk = path_key(list_path(w["root"], w_q)) if (w and isinstance(w.get("root"), str) and w["root"] and w_q) else ""
+        is_pool = bool((w and w.get("shared")) or (pk and name and (pk, name) in pool_holds))
+        can_see = visible(proj)
+        item: dict = {
+            "kind": "excl",
+            "cards": ["*"] if all_cards else cards,
+            "card_indices": card_indices,
+            "all_cards": all_cards,
+            "until": _num_ts(v.get("until")),
+            "gpu_n": gpu_n,
+            "excl": excl,
+            "pool": is_pool,
+            "other": not can_see,
+            "label": _hold_label("excl", gpu_n, excl, all_cards, proj=proj, name=name, can_see=can_see),
+        }
+        if can_see:
+            if proj:
+                item["project"] = proj
+            if name:
+                item["name"] = name
+        out.append(item)
+
+
+def _append_gang_holds(out: list[dict], raw_gholds: dict, all_indices: list, uuid_to_i: dict, visible) -> None:
+    for k, h in raw_gholds.items():
+        if not isinstance(h, dict):
+            continue
+        job = h.get("job") if isinstance(h.get("job"), dict) else {}
+        if job.get("hold") is True:
+            continue
+        cards = [str(c) for c in (job.get("gpus") or []) if c]
+        for c in h.get("cards") or ():
+            if isinstance(c, dict) and c.get("uuid"):
+                u = str(c["uuid"])
+                if u not in cards:
+                    cards.append(u)
+            elif isinstance(c, str) and c and c not in cards:
+                cards.append(c)
+        excl = "host" if ("*" in cards or job.get("excl") == "host" or h.get("excl") == "host") else (
+            str(job["excl"]) if job.get("excl") in ("gpu", "host") else (
+                str(h["excl"]) if h.get("excl") in ("gpu", "host") else None
+            )
+        )
+        all_cards = ("*" in cards) or (excl == "host")
+        card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
+        gang_pair = h.get("gang") if isinstance(h.get("gang"), (list, tuple)) else ()
+        proj = str(gang_pair[0]) if (len(gang_pair) >= 1 and gang_pair[0]) else (str(job["project"]) if job.get("project") else None)
+        gang_name = str(gang_pair[1]) if (len(gang_pair) >= 2 and gang_pair[1]) else None
+        name = str(h["name"]) if h.get("name") else (str(job["name"]) if job.get("name") else None)
+        raw_g_n = job.get("ngpu") if job.get("ngpu") is not None else job.get("gpu_n")
+        non_star = [c for c in cards if c != "*"]
+        gpu_n = (
+            raw_g_n if isinstance(raw_g_n, int) and not isinstance(raw_g_n, bool) and raw_g_n > 0
+            else (len(non_star) if non_star else (len(all_indices) if all_cards and all_indices else None))
+        )
+        can_see = visible(proj)
+        item = {
+            "kind": "gang",
+            "cards": ["*"] if all_cards else cards,
+            "card_indices": card_indices,
+            "all_cards": all_cards,
+            "until": _num_ts(h.get("until")),
+            "gpu_n": gpu_n,
+            "excl": excl,
+            "pool": False,
+            "other": not can_see,
+            "label": _hold_label("gang", gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
+        }
+        if can_see:
+            if proj:
+                item["project"] = proj
+            if name:
+                item["name"] = name
+            if gang_name:
+                item["gang"] = gang_name
+        out.append(item)
+
+
+def _append_saved_holds(out: list[dict], raw_pre: list, all_indices: list, uuid_to_i: dict, visible) -> None:
+    for pre in raw_pre:
+        if not isinstance(pre, dict):
+            continue
+        cards = [str(c) for c in (pre.get("cards") or []) if c]
+        excl = pre.get("excl") if pre.get("excl") in ("gpu", "host") else ("host" if (bool(pre.get("all_cards")) or "*" in cards) else None)
+        all_cards = bool(pre.get("all_cards")) or ("*" in cards) or (excl == "host")
+        card_indices = (
+            list(all_indices) if all_cards
+            else ([int(i) for i in pre["card_indices"] if isinstance(i, int) and not isinstance(i, bool)]
+                  if isinstance(pre.get("card_indices"), list)
+                  else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
+        )
+        kind = "gang" if pre.get("kind") == "gang" else "excl"
+        gpu_n = pre.get("gpu_n") if isinstance(pre.get("gpu_n"), int) and not isinstance(pre.get("gpu_n"), bool) and pre["gpu_n"] > 0 else None
+        proj = str(pre["project"]) if pre.get("project") else None
+        name = str(pre["name"]) if pre.get("name") else None
+        gang_name = str(pre["gang"]) if pre.get("gang") else None
+        if pre.get("other"):
+            can_see = False
+        else:
+            can_see = visible(proj)
+        item = {
+            "kind": kind,
+            "cards": ["*"] if all_cards else cards,
+            "card_indices": card_indices,
+            "all_cards": all_cards,
+            "until": _num_ts(pre.get("until")),
+            "gpu_n": gpu_n,
+            "excl": excl,
+            "pool": bool(pre.get("pool")),
+            "other": not can_see,
+            "label": _hold_label(kind, gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
+        }
+        if can_see:
+            if proj:
+                item["project"] = proj
+            if name:
+                item["name"] = name
+            if gang_name:
+                item["gang"] = gang_name
+        out.append(item)
+
+
 def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = frozenset(), *,
                       show_others: bool = False, exclude_projs: set[str] | None = None) -> list[dict]:
     """从主机原始 worker status 提取留卡排空摘要（唯一实现，#889）：
@@ -2318,156 +2466,17 @@ def room_hold_summary(st: dict | None, own_set: set[str] | frozenset[str] = froz
     }
     wait_idx = _index_hold_waits(st)
 
+    def _visible(proj: str | None) -> bool:
+        if proj:
+            return (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
+        return bool(show_others) and not bool(exclude_projs)
+
     out: list[dict] = []
     if raw_holds or raw_gholds:
-        hold_count = len(raw_holds)
-        slot_hold_count = sum(1 for k in raw_holds if str(k).startswith("slot:"))
-        for k, v in raw_holds.items():
-            if not isinstance(v, dict):
-                continue
-            cards = [str(c) for c in (v.get("cards") or []) if c]
-            w, matched_proj = _match_hold_wait(str(k), wait_idx, hold_count, slot_hold_count=slot_hold_count)
-            proj = matched_proj or (str(v["project"]) if v.get("project") else None)
-            name = str(w["name"]) if (w and w.get("name")) else (str(v["name"]) if v.get("name") else None)
-            excl = "host" if "*" in cards else (
-                str(w["excl"]) if (w and w.get("excl") in ("gpu", "host")) else (
-                    str(v["excl"]) if v.get("excl") in ("gpu", "host") else "gpu"
-                )
-            )
-            all_cards = ("*" in cards) or (excl == "host")
-            if not cards and not all_cards:
-                continue
-            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
-            gpu_n = waiting_gpu_n(w) if w else None
-            if gpu_n is None and isinstance(v.get("gpu_n"), int) and not isinstance(v.get("gpu_n"), bool) and v["gpu_n"] > 0:
-                gpu_n = v["gpu_n"]
-            if gpu_n is None and all_cards and all_indices:
-                gpu_n = len(all_indices)
-            w_q = _queue_path_str(w) if w else None
-            pk = path_key(list_path(w["root"], w_q)) if (w and isinstance(w.get("root"), str) and w["root"] and w_q) else ""
-            is_pool = bool((w and w.get("shared")) or (pk and name and (pk, name) in pool_holds))
-            if proj:
-                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
-            else:
-                can_see = bool(show_others) and not bool(exclude_projs)
-            item: dict = {
-                "kind": "excl",
-                "cards": ["*"] if all_cards else cards,
-                "card_indices": card_indices,
-                "all_cards": all_cards,
-                "until": _num_ts(v.get("until")),
-                "gpu_n": gpu_n,
-                "excl": excl,
-                "pool": is_pool,
-                "other": not can_see,
-                "label": _hold_label("excl", gpu_n, excl, all_cards, proj=proj, name=name, can_see=can_see),
-            }
-            if can_see:
-                if proj:
-                    item["project"] = proj
-                if name:
-                    item["name"] = name
-            out.append(item)
-
-        for k, h in raw_gholds.items():
-            if not isinstance(h, dict):
-                continue
-            job = h.get("job") if isinstance(h.get("job"), dict) else {}
-            if job.get("hold") is True:
-                continue
-            cards = [str(c) for c in (job.get("gpus") or []) if c]
-            for c in h.get("cards") or ():
-                if isinstance(c, dict) and c.get("uuid"):
-                    u = str(c["uuid"])
-                    if u not in cards:
-                        cards.append(u)
-                elif isinstance(c, str) and c and c not in cards:
-                    cards.append(c)
-            excl = "host" if ("*" in cards or job.get("excl") == "host" or h.get("excl") == "host") else (
-                str(job["excl"]) if job.get("excl") in ("gpu", "host") else (
-                    str(h["excl"]) if h.get("excl") in ("gpu", "host") else None
-                )
-            )
-            all_cards = ("*" in cards) or (excl == "host")
-            card_indices = list(all_indices) if all_cards else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i})
-            gang_pair = h.get("gang") if isinstance(h.get("gang"), (list, tuple)) else ()
-            proj = str(gang_pair[0]) if (len(gang_pair) >= 1 and gang_pair[0]) else (str(job["project"]) if job.get("project") else None)
-            gang_name = str(gang_pair[1]) if (len(gang_pair) >= 2 and gang_pair[1]) else None
-            name = str(h["name"]) if h.get("name") else (str(job["name"]) if job.get("name") else None)
-            raw_g_n = job.get("ngpu") if job.get("ngpu") is not None else job.get("gpu_n")
-            non_star = [c for c in cards if c != "*"]
-            gpu_n = (
-                raw_g_n if isinstance(raw_g_n, int) and not isinstance(raw_g_n, bool) and raw_g_n > 0
-                else (len(non_star) if non_star else (len(all_indices) if all_cards and all_indices else None))
-            )
-            if proj:
-                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
-            else:
-                can_see = bool(show_others) and not bool(exclude_projs)
-            item = {
-                "kind": "gang",
-                "cards": ["*"] if all_cards else cards,
-                "card_indices": card_indices,
-                "all_cards": all_cards,
-                "until": _num_ts(h.get("until")),
-                "gpu_n": gpu_n,
-                "excl": excl,
-                "pool": False,
-                "other": not can_see,
-                "label": _hold_label("gang", gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
-            }
-            if can_see:
-                if proj:
-                    item["project"] = proj
-                if name:
-                    item["name"] = name
-                if gang_name:
-                    item["gang"] = gang_name
-            out.append(item)
+        _append_exclusive_holds(out, raw_holds, all_indices, uuid_to_i, pool_holds, wait_idx, _visible)
+        _append_gang_holds(out, raw_gholds, all_indices, uuid_to_i, _visible)
     else:
-        for pre in raw_pre:
-            if not isinstance(pre, dict):
-                continue
-            cards = [str(c) for c in (pre.get("cards") or []) if c]
-            excl = pre.get("excl") if pre.get("excl") in ("gpu", "host") else ("host" if (bool(pre.get("all_cards")) or "*" in cards) else None)
-            all_cards = bool(pre.get("all_cards")) or ("*" in cards) or (excl == "host")
-            card_indices = (
-                list(all_indices) if all_cards
-                else ([int(i) for i in pre["card_indices"] if isinstance(i, int) and not isinstance(i, bool)]
-                      if isinstance(pre.get("card_indices"), list)
-                      else sorted({uuid_to_i[c] for c in cards if c in uuid_to_i}))
-            )
-            kind = "gang" if pre.get("kind") == "gang" else "excl"
-            gpu_n = pre.get("gpu_n") if isinstance(pre.get("gpu_n"), int) and not isinstance(pre.get("gpu_n"), bool) and pre["gpu_n"] > 0 else None
-            proj = str(pre["project"]) if pre.get("project") else None
-            name = str(pre["name"]) if pre.get("name") else None
-            gang_name = str(pre["gang"]) if pre.get("gang") else None
-            if pre.get("other"):
-                can_see = False
-            elif proj:
-                can_see = (not (exclude_projs and proj in exclude_projs)) if show_others else (proj in own_set)
-            else:
-                can_see = bool(show_others) and not bool(exclude_projs)
-            item = {
-                "kind": kind,
-                "cards": ["*"] if all_cards else cards,
-                "card_indices": card_indices,
-                "all_cards": all_cards,
-                "until": _num_ts(pre.get("until")),
-                "gpu_n": gpu_n,
-                "excl": excl,
-                "pool": bool(pre.get("pool")),
-                "other": not can_see,
-                "label": _hold_label(kind, gpu_n, excl, all_cards, proj=proj, name=name, gang=gang_name, can_see=can_see),
-            }
-            if can_see:
-                if proj:
-                    item["project"] = proj
-                if name:
-                    item["name"] = name
-                if gang_name:
-                    item["gang"] = gang_name
-            out.append(item)
+        _append_saved_holds(out, raw_pre, all_indices, uuid_to_i, _visible)
 
     out.sort(key=lambda x: (0 if x["kind"] == "excl" else 1, 0 if x["all_cards"] else 1, x["card_indices"], x["until"] or 0))
     return out
@@ -2675,6 +2684,51 @@ def _clean_restricted_resources(nst: dict, st: dict, own_set: set) -> None:
         nst["disk"] = {**st["disk"], "now": None}
 
 
+def _clean_admin_status(nst: dict, st: dict, own_set: set, raw_run: list, raw_ext: list, exclude_projs: set[str] | None) -> None:
+    """投影可查看明细的主机状态，从跨主机记账中排除私有项目。"""
+    all_run_names = {j["name"] for j in raw_run + raw_ext if j.get("name")}
+    if isinstance(st.get("running"), list):
+        nst["running"] = [norm_job_hold(j) for j in raw_run]
+    if isinstance(st.get("external"), list):
+        nst["external"] = [norm_job_hold(j) for j in raw_ext]
+    if isinstance(st.get("waiting"), list):
+        sp_map = _shared_pool_map(st)
+        nst["waiting"] = [_enrich_waiting_row(_with_shared_pool(w, sp_map)) for w in st["waiting"] if isinstance(w, dict)]
+    if isinstance(st.get("queues"), list):
+        all_qs = []
+        for q in st["queues"]:
+            if not isinstance(q, dict):
+                continue
+            if isinstance(q.get("dur"), dict):
+                all_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in all_run_names}})
+            else:
+                all_qs.append(q)
+        nst["queues"] = all_qs
+    if isinstance(st.get("todo"), list):
+        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict)]
+    if isinstance(st.get("plan"), dict):
+        nst["plan"] = dict(st["plan"])
+    if isinstance(st.get("voided"), list):
+        nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
+    if isinstance(st.get("room"), dict):
+        nst["room"] = _clean_room(st, own_set, show_others=True, exclude_projs=exclude_projs)
+    if isinstance(st.get("disk"), dict):
+        nst["disk"] = {**st["disk"], "now": None}
+    if exclude_projs and isinstance(st.get("share"), dict):
+        sh = st["share"]
+        nsh = dict(sh)
+        for dk in ("weight", "use", "cuse", "owner"):
+            if isinstance(sh.get(dk), dict):
+                nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
+        if isinstance(sh.get("wait"), list):
+            nsh["wait"] = [p for p in sh["wait"] if str(p) not in exclude_projs]
+        if isinstance(sh.get("run"), list):
+            nsh["run"] = [r for r in sh["run"] if not (isinstance(r, (list, tuple)) and r and str(r[0]) in exclude_projs)]
+        elif isinstance(sh.get("run"), dict):
+            nsh["run"] = {k: v for k, v in sh["run"].items() if str(k) not in exclude_projs}
+        nst["share"] = nsh
+
+
 def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = False,
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
@@ -2726,47 +2780,7 @@ def _clean_host(h: Mapping[str, Any], own, *, admin: bool = False, lite: bool = 
             nh["renew"] = dict(nh["renew"])
         if not isinstance(st, dict):
             return cast(HostView, nh)
-        all_run_names = {j["name"] for j in raw_run + raw_ext if j.get("name")}
-        if isinstance(st.get("running"), list):
-            nst["running"] = [norm_job_hold(j) for j in raw_run]
-        if isinstance(st.get("external"), list):
-            nst["external"] = [norm_job_hold(j) for j in raw_ext]
-        if isinstance(st.get("waiting"), list):
-            sp_map = _shared_pool_map(st)
-            nst["waiting"] = [_enrich_waiting_row(_with_shared_pool(w, sp_map)) for w in st["waiting"] if isinstance(w, dict)]
-        if isinstance(st.get("queues"), list):
-            all_qs = []
-            for q in st["queues"]:
-                if not isinstance(q, dict):
-                    continue
-                if isinstance(q.get("dur"), dict):
-                    all_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in all_run_names}})
-                else:
-                    all_qs.append(q)
-            nst["queues"] = all_qs
-        if isinstance(st.get("todo"), list):
-            nst["todo"] = [t for t in st["todo"] if isinstance(t, dict)]
-        if isinstance(st.get("plan"), dict):
-            nst["plan"] = dict(st["plan"])
-        if isinstance(st.get("voided"), list):
-            nst["voided"] = [v for v in st["voided"] if isinstance(v, dict)]
-        if isinstance(st.get("room"), dict):
-            nst["room"] = _clean_room(st, own_set, show_others=True, exclude_projs=exclude_projs)
-        if isinstance(st.get("disk"), dict):
-            nst["disk"] = {**st["disk"], "now": None}
-        if exclude_projs and isinstance(st.get("share"), dict):
-            sh = st["share"]
-            nsh = dict(sh)
-            for dk in ("weight", "use", "cuse", "owner"):
-                if isinstance(sh.get(dk), dict):
-                    nsh[dk] = {k: v for k, v in sh[dk].items() if str(k) not in exclude_projs}
-            if isinstance(sh.get("wait"), list):
-                nsh["wait"] = [p for p in sh["wait"] if str(p) not in exclude_projs]
-            if isinstance(sh.get("run"), list):
-                nsh["run"] = [r for r in sh["run"] if not (isinstance(r, (list, tuple)) and r and str(r[0]) in exclude_projs)]
-            elif isinstance(sh.get("run"), dict):
-                nsh["run"] = {k: v for k, v in sh["run"].items() if str(k) not in exclude_projs}
-            nst["share"] = nsh
+        _clean_admin_status(nst, st, own_set, raw_run, raw_ext, exclude_projs)
         if "watchdogs" in nst and not is_admin_borrow:
             nst["watchdogs"] = None
         if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
@@ -3403,6 +3417,93 @@ def _ended_view(snap: dict, projects) -> list[dict]:
             if isinstance(e, dict) and e.get("project") in projects]
 
 
+def _view_admin(who: Ident, snap: dict, av_map, my_colab, occ_since, *, lite: bool, pool_module) -> dict:
+    """按管理员的项目范围和各主机的明细权限投影全局快照。"""
+    adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
+    detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
+    exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
+    pool_view = pool_module.summary(snap.get("pool"), who)
+
+    out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
+    if av_map:
+        out["avatars"] = av_map
+    if my_colab is not None:
+        out["my_colab"] = my_colab
+    out["hosts"] = [
+        _clean_host(h, adm_projs, admin=True, lite=lite,
+                    keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
+                    vis_hosts=vis_hosts)
+        for h in snap.get("hosts") or []
+        if isinstance(h, dict) and str(h.get("id")) in vis_hosts
+    ]
+    if isinstance(snap.get("projects"), list):
+        out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
+                           if isinstance(p, dict) and p.get("id") in adm_projs]
+    if isinstance(snap.get("archived"), list):
+        out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
+    out["ephemeral_ended"] = _ended_view(snap, adm_projs)
+    if isinstance(snap.get("regs"), list):
+        out["regs"] = [
+            {
+                **x,
+                "queues": None if x.get("queues") is None else (
+                    list(x["queues"]) if str(x.get("host")) in detail_hosts
+                    else [q for q in x["queues"] if q.get("project") in adm_projs]
+                ),
+            }
+            for x in snap["regs"]
+            if isinstance(x, dict) and str(x.get("host")) not in hidden
+        ]
+    raw_detail_occ: dict | None = None
+    if isinstance(snap.get("occ"), dict):
+        raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts}
+        out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs,
+                               since=occ_since, keep_others=detail_hosts)
+        if lite:
+            out["occ_days"] = VIEW_LITE_OCC_DAYS
+            _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
+    if "sched" in snap:
+        out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
+                                    detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
+                                    exclude_projs=exclude_projs)
+    if "pool" in snap:
+        out["pool"] = pool_view
+    vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ)
+    if isinstance(snap.get("colors"), dict):
+        out["colors"] = {k: v for k, v in snap["colors"].items() if k in vis_projs}
+    out["proj_meta"] = _admin_proj_meta(snap, vis_projs)
+    users_dict = _read()["users"]
+    if users_dict:
+        links = people_of(users_dict)
+        out["accounts"] = [
+            {"name": k, "person": p if (p and not err) else None}
+            for k in sorted(users_dict, key=str.lower)
+            for p, err in (links.get(k, (None, None)),)
+        ]
+    if "disk" in snap:
+        out["disk"] = _view_disk(who, snap, adm_projs, lite=lite)
+    hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()
+                   if str(hid) in hidden for m in (ms or [])}
+    # 过滤可见公共/算力池主机上属于他人项目的缺文件任务告警，避免在 notices/notice_groups 泄露他人任务名与路径（#479）
+    for h in (snap.get("hosts") or []):
+        if not isinstance(h, dict):
+            continue
+        hlbl = h.get("label") or h.get("id") or ""
+        for w in ((h.get("status") or {}).get("waiting") or []):
+            if isinstance(w, dict) and w.get("miss") and w.get("name") and w.get("project") and w.get("project") not in adm_projs:
+                hidden_msgs.add(f"{hlbl} 的 {w['name']} {w.get('why') or ''}")
+    if isinstance(snap.get("notices"), list):
+        out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
+    out.pop("notice_groups", None)
+    out.pop("host_notices", None)
+    out.pop("host_active_projects", None)
+    out.pop("user_notices", None)
+    out.pop("user_notice_groups", None)
+    if isinstance(snap.get("wake"), list):
+        out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
+    return out
+
+
 def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = False) -> dict:
     """看的人能看到的全局快照（#17、#211、#236、#442、#479、#528）：
     - lite=False（缺省）：返回完整权限投影（兼容既有单测、file:// 离线导出与 CLI）；
@@ -3424,89 +3525,7 @@ def view(who: Ident, snap: dict, acc: Access | None = None, *, lite: bool = Fals
     av_map = avatars_map(who)
     occ_since = _occ_since(snap, VIEW_LITE_OCC_DAYS) if lite else None
     if who.role == "admin":
-        adm_projs, vis_hosts, _, _, hidden = _view_scope(who, snap)
-        detail_hosts = _admin_detail_hosts(who, snap, vis_hosts)
-        exclude_projs = _admin_private_projects(snap, adm_projs, detail_hosts)
-        pool_view = PO.summary(snap.get("pool"), who)
-
-        out = {k: v for k, v in snap.items() if k not in ("access", "host_notices", "notice_groups")}
-        if av_map:
-            out["avatars"] = av_map
-        if my_colab is not None:
-            out["my_colab"] = my_colab
-        out["hosts"] = [
-            _clean_host(h, adm_projs, admin=True, lite=lite,
-                        keep_others=(str(h.get("id")) in detail_hosts), exclude_projs=exclude_projs,
-                        vis_hosts=vis_hosts)
-            for h in snap.get("hosts") or []
-            if isinstance(h, dict) and str(h.get("id")) in vis_hosts
-        ]
-        if isinstance(snap.get("projects"), list):
-            out["projects"] = [_clean_proj_compute(p, hidden=hidden) for p in snap["projects"]
-                               if isinstance(p, dict) and p.get("id") in adm_projs]
-        if isinstance(snap.get("archived"), list):
-            out["archived"] = [a for a in snap["archived"] if isinstance(a, dict) and a.get("id") in adm_projs]
-        out["ephemeral_ended"] = _ended_view(snap, adm_projs)
-        if isinstance(snap.get("regs"), list):
-            out["regs"] = [
-                {
-                    **x,
-                    "queues": None if x.get("queues") is None else (
-                        list(x["queues"]) if str(x.get("host")) in detail_hosts
-                        else [q for q in x["queues"] if q.get("project") in adm_projs]
-                    ),
-                }
-                for x in snap["regs"]
-                if isinstance(x, dict) and str(x.get("host")) not in hidden
-            ]
-        raw_detail_occ: dict | None = None
-        if isinstance(snap.get("occ"), dict):
-            raw_detail_occ = {k: v for k, v in snap["occ"].items() if str(k) in detail_hosts}
-            out["occ"] = clean_occ({k: v for k, v in snap["occ"].items() if str(k) in vis_hosts}, adm_projs,
-                                   since=occ_since, keep_others=detail_hosts)
-            if lite:
-                out["occ_days"] = VIEW_LITE_OCC_DAYS
-                _mark_omitted_cpu_occ(out["hosts"], snap["occ"], out["occ"])
-        if "sched" in snap:
-            out["sched"] = _clean_sched(snap.get("sched"), adm_projs, keep_others=True,
-                                        detail_hosts=detail_hosts, vis_hosts=vis_hosts, snap=snap,
-                                        exclude_projs=exclude_projs)
-        if "pool" in snap:
-            out["pool"] = pool_view
-        vis_projs = _collect_view_projects(out, adm_projs, raw_occ=raw_detail_occ)
-        if isinstance(snap.get("colors"), dict):
-            out["colors"] = {k: v for k, v in snap["colors"].items() if k in vis_projs}
-        out["proj_meta"] = _admin_proj_meta(snap, vis_projs)
-        users_dict = _read()["users"]
-        if users_dict:
-            links = people_of(users_dict)
-            out["accounts"] = [
-                {"name": k, "person": p if (p and not err) else None}
-                for k in sorted(users_dict, key=str.lower)
-                for p, err in (links.get(k, (None, None)),)
-            ]
-        if "disk" in snap:
-            out["disk"] = _view_disk(who, snap, adm_projs, lite=lite)
-        hidden_msgs = {m for hid, ms in (snap.get("host_notices") or {}).items()
-                       if str(hid) in hidden for m in (ms or [])}
-        # 过滤可见公共/算力池主机上属于他人项目的缺文件任务告警，避免在 notices/notice_groups 泄露他人任务名与路径（#479）
-        for h in (snap.get("hosts") or []):
-            if not isinstance(h, dict):
-                continue
-            hlbl = h.get("label") or h.get("id") or ""
-            for w in ((h.get("status") or {}).get("waiting") or []):
-                if isinstance(w, dict) and w.get("miss") and w.get("name") and w.get("project") and w.get("project") not in adm_projs:
-                    hidden_msgs.add(f"{hlbl} 的 {w['name']} {w.get('why') or ''}")
-        if isinstance(snap.get("notices"), list):
-            out["notices"] = [m for m in snap["notices"] if m not in hidden_msgs]
-        out.pop("notice_groups", None)
-        out.pop("host_notices", None)
-        out.pop("host_active_projects", None)
-        out.pop("user_notices", None)
-        out.pop("user_notice_groups", None)
-        if isinstance(snap.get("wake"), list):
-            out["wake"] = _clean_admin_wake(snap["wake"], adm_projs, hidden)
-        return out
+        return _view_admin(who, snap, av_map, my_colab, occ_since, lite=lite, pool_module=PO)
     _, vis_hosts, _, acc, hidden = _view_scope(who, snap, acc)
     assert acc is not None
     person, _ = person_of(who.name)

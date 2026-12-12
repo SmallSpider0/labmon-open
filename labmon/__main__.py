@@ -152,6 +152,256 @@ def _render_host_table(rows: list[tuple[str, str, str, str]]) -> list[str]:
     return out
 
 
+def _cmd_host_list(rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon host list", description="查看可用算力统一单表（含固定/个人/借用/独立主机、共有算力池与在线临时实例）")
+    ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池、借用机与在线临时实例")
+    a = ap.parse_args(rest)
+    path = f"/api/hosts?project={quote(a.project, safe='')}" if a.project else "/api/hosts"
+    r = _call("GET", path)
+    if isinstance(r, int):
+        return r
+    pools_list = r.get("pools") or []
+    hosts_list = r.get("hosts") or []
+    eph_list = r.get("ephemeral_hosts") or []
+    if r.get("missing") and not eph_list:
+        print(f"[labmon] 没有用户级主机清单 {r['missing']}")
+        return 1
+    cs = r.get("compute_scope") if a.project else None
+    if isinstance(cs, dict):
+        mode_s = "指定范围" if cs.get("restricted") else "不限"
+        print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(hosts_list)} 台，共有算力池 {len(pools_list)} 个"
+              + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else "")
+              + (f"，在线临时实例 {len(eph_list)} 台" if eph_list else ""))
+        if cs.get("stale"):
+            print(f"[labmon] 注意：已自动忽略失效项 {'、'.join(cs['stale'])}（可在看板项目「管理 → 主机与队列 → 可用算力」清理）")
+    table_rows: list[tuple[str, str, str, str]] = []
+    for p in pools_list:
+        act_hs = "、".join(p.get("active_hosts") or [])
+        st_p = p.get("state_text") or (f"{len(p.get('active_hosts') or [])} 台在用" if act_hs else "暂无在用主机")
+        if act_hs:
+            st_p = f"{st_p}（{act_hs}）"
+        p_tags = _tags_text(p.get("tags"))
+        if p_tags == "-":
+            p_tags = "共有池·独占" if p.get("exclusive", True) else "共有池·开放"
+        if p.get("label") and p["label"] != p.get("id"):
+            p_tags = f"{p_tags} · {p['label']}"
+        table_rows.append((str(p["host_id"]), st_p, str(p.get("gpus_text") or "-"), p_tags))
+    for h in hosts_list:
+        st_parts = [str(h.get("state_text") or (f"已归还 {h['returned']}" if h.get("returned") else "在用"))]
+        if not h.get("returned"):
+            bt = borrow_text(h.get("borrow"))
+            if bt:
+                st_parts.append(bt)
+            if h.get("lease_end"):
+                st_parts.append(f"租期到 {fmt_time(h['lease_end'])}")
+        table_rows.append((
+            str(h["id"]),
+            " · ".join(st_parts),
+            str(h.get("gpus_text") or "-"),
+            _tags_text(h.get("tags")),
+        ))
+    for e in eph_list:
+        st_e = [str(e.get("state_text") or "在线")]
+        if e.get("project"):
+            st_e.append(f"项目 {e['project']}")
+        if e.get("ttl_end"):
+            st_e.append(f"24h线 {fmt_time(e['ttl_end'])}")
+        table_rows.append((
+            str(e["id"]),
+            " · ".join(st_e),
+            str(e.get("gpus_text") or e.get("spec") or "-"),
+            _tags_text(e.get("tags")),
+        ))
+    if table_rows:
+        for ln in _render_host_table(table_rows):
+            print(ln)
+    elif not a.project:
+        print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
+    groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
+    for h in hosts_list:
+        if h.get("home_with") and not h.get("returned"):
+            groups.setdefault(h.get("worker_home"), {str(h["id"])}).update(h["home_with"])
+    for home, ids in groups.items():
+        order = [str(h["id"]) for h in hosts_list if str(h["id"]) in ids]
+        print(f"  共用 worker 目录 {home}（同一块共享盘，放在这块盘上的文件各台都读得到）：{'、'.join(order)}")
+    for p in pools_list:
+        u_root = p.get("user_root")
+        d_root = p.get("data_root")
+        if u_root:
+            print(f"  {p['host_id']} 你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+        elif d_root:
+            print(f"  {p['host_id']} 共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
+    if a.project and not hosts_list and not pools_list and not eph_list:
+        print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
+    return 0
+
+
+def _cmd_host_return(sub: str, rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog=f"labmon host {sub}")
+    ap.add_argument("id", help="主机 id")
+    if sub == "return":
+        ap.add_argument("--at", help="归还时间（缺省现在）：2026-11-04 18:40、11-04 18:40、18:40、明天 9:00")
+        ap.add_argument("--now", action="store_true", help="借来的组内服务器：正在跑的按各自的停法停下，不等跑完")
+    a = ap.parse_args(rest)
+    at = None
+    if sub == "return" and a.at:
+        at = parse_time(a.at, rel=True)
+        if at is None:
+            print(f"[labmon] 看不懂归还时间：{a.at}（用 2026-11-04 18:40、11-04 18:40、18:40 或 明天 9:00）", file=sys.stderr)
+            return 3
+    return client.run("POST", f"/api/host/{sub}", {"id": a.id, "at": at, "now": bool(getattr(a, "now", False))}, admin=True, ap=ap)
+
+
+def _cmd_host_save(sub: str, rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog=f"labmon host {sub}", description="新增或修改外部主机（支持入站 SSH 零私钥上传或出站 HTTPS Agent）")
+    ap.add_argument("id", help="主机 id（小写字母/数字/-/_，如 ext-4090）")
+    ap.add_argument("--transport", choices=["ssh", "agent"], help="接入方式：ssh（入站 SSH，缺省）或 agent（出站 HTTPS，免开入站 SSH）")
+    ap.add_argument("--ssh", help="SSH 地址，如 user@203.0.113.10（transport=agent 时不填；管理员留空表示看板本机）")
+    ap.add_argument("--port", type=int, help="SSH 端口（缺省 22）")
+    ap.add_argument("--label", help="页面显示名称")
+    ap.add_argument("--platform", dest="platform_kind", choices=["other", "none"], help="平台分类：other（外租平台）或 none（自有机器）")
+    ap.add_argument("--key-mode", dest="ssh_key", choices=["managed", "system"], help="密钥模式：managed（看板专用密钥，缺省）或 system（仅管理员）")
+    ap.add_argument("--owner", help="归属看板账号（仅管理员可代指；留空表示公共固定主机）")
+    ap.add_argument("--users", help="共享/授权使用的账号列表，逗号分隔（传空串 \"\" 清空共享；个人独立机与公共固定机均适用）")
+    if sub == "edit":
+        ap.add_argument("--stop-revoked", dest="stop_revoked", action="store_true",
+                        help="撤回共享时，同时受控终止被撤回账号在本机正在运行的任务（缺省温和收尾，在跑任务自然跑完）")
+    ap.add_argument("--until", dest="lease_until", help="到期时间（外租平台提醒用，空串清除）")
+    ap.add_argument("--data-root", dest="data_root", help="独立工作根目录（缺省 ~/.local/share/labmon/work）")
+    ap.add_argument("--python", help="远端 python 路径（缺省 python3）")
+    ap.add_argument("--disk-warn", dest="disk_warn_gb", type=float, help="磁盘低水位预警线 GiB（缺省 20）")
+    ap.add_argument("--disk-stop", dest="disk_stop_gb", type=float, help="磁盘准入停止线 GiB（缺省 10，0 关闭）")
+    ap.add_argument("--disk-quota", dest="disk_quota_gb", type=float, help="工作目录软配额 GiB")
+    ap.add_argument("--cpu-quota", dest="cpu_quota", type=float, help="允许占用的 CPU 核数上限")
+    ap.add_argument("--mem-quota", dest="mem_quota_gb", type=float, help="允许占用的内存上限 GiB（防卡顿）")
+    ap.add_argument("--vram-quota", dest="vram_quota_gb", type=float, help="单卡显存上限 GiB（防卡顿）")
+    ap.add_argument("--mps-vram", dest="mps_vram_gb", type=float, help="Apple Silicon 统一内存显存上限 GiB")
+    ap.add_argument("--allow-shared-gpu", dest="allow_shared_gpu", action=argparse.BooleanOptionalAction, default=None,
+                    help="检测到宿主机等外部活跃占卡时，允许按剩余显存共享放行而非默认整卡暂停（可用 --no-allow-shared-gpu 关闭）")
+    ap.add_argument("--allow-outside-root", dest="allow_outside_root", action=argparse.BooleanOptionalAction, default=None,
+                    help="允许在工作目录 <data_root>/projects/ 之外原地运行项目，queue new 自动将状态与日志外置到 data_root/runs/（可用 --no-allow-outside-root 关闭）")
+    ap.add_argument("--admin", action="store_true", help="使用管理员令牌（管理员操作或内网管理他人/本机外部主机时使用）")
+    a = ap.parse_args(rest)
+    body: dict = {}
+    if sub == "add":
+        body["id"] = a.id
+        if a.transport:
+            body["transport"] = a.transport
+        if a.ssh is not None:
+            body["ssh"] = a.ssh
+        elif a.transport != "agent" and not a.admin:
+            ap.error("labmon host add 需要 --ssh user@host 或 --transport agent")
+    else:
+        if a.transport is not None:
+            body["transport"] = a.transport
+        if a.ssh is not None:
+            body["ssh"] = a.ssh
+    for k in ("port", "label", "platform_kind", "ssh_key", "owner", "users", "lease_until", "data_root", "python",
+              "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb",
+              "mps_vram_gb", "allow_shared_gpu", "allow_outside_root"):
+        v = getattr(a, k)
+        if v is not None:
+            body[k] = v
+    if sub == "edit" and getattr(a, "stop_revoked", False):
+        body["force_stop_revoked"] = True
+    path = "/api/hosts/external" if sub == "add" else f"/api/hosts/external/{quote(a.id, safe='')}"
+    r = _call("POST" if sub == "add" else "PATCH", path, body, admin=a.admin)
+    if isinstance(r, int):
+        return r
+    print(f"[labmon] {r.get('msg') or '已保存'}")
+    rev = r.get("revoked_summary")
+    if isinstance(rev, dict) and rev.get("revoked"):
+        print(f"  已撤回共享：{', '.join(rev['revoked'])}（模式：{'同时强停在跑任务' if rev.get('mode') == 'force_stop' else '温和收尾'}）")
+        if rev.get("stopped_count"):
+            print(f"  已发受控终止：{rev['stopped_count']} 个在跑任务")
+        if rev.get("stop_failed_count"):
+            print(f"  终止失败：{rev['stop_failed_count']} 个在跑任务（可能主机离线或 worker 未运行）")
+        if rev.get("graceful_running_count"):
+            print(f"  温和收尾中：{rev['graceful_running_count']} 个在跑任务将自然跑完，不再放行新任务")
+    if r.get("pubkey"):
+        print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
+        print(f"  专用公钥：{r['pubkey']}")
+        print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
+    if r.get("agent_token"):
+        print(f"  一次性 Agent 主机令牌（仅显示这一次，请妥善保存）：\n    {r['agent_token']}")
+    if isinstance(r.get("agent_guide"), dict):
+        g = r["agent_guide"]
+        if g.get("install_cmd"):
+            print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
+        if g.get("win_install_cmd"):
+            print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
+    return 0
+
+
+def _cmd_host_token(rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon host token", description="查看或轮换出站 Agent 主机的专用受限令牌")
+    ap.add_argument("id", help="Agent 主机 id")
+    ap.add_argument("--rotate", action="store_true", help="轮换生成新 Agent 令牌（旧令牌立即失效）")
+    ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
+    a = ap.parse_args(rest)
+    r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/token", {"rotate": a.rotate}, admin=a.admin)
+    if isinstance(r, int):
+        return r
+    print(f"[labmon] {r.get('msg') or 'Agent 令牌'}")
+    if r.get("agent_token"):
+        print(f"  一次性 Agent 主机令牌（仅显示这一次）：\n    {r['agent_token']}")
+    elif isinstance(r.get("token_info"), dict):
+        print(f"  当前令牌前缀：{r['token_info'].get('prefix') or '-'}…（明文不落盘，如需重新获取请加 --rotate）")
+    if isinstance(r.get("agent_guide"), dict):
+        g = r["agent_guide"]
+        if g.get("install_cmd"):
+            print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
+        if g.get("win_install_cmd"):
+            print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
+    return 0
+
+
+def _cmd_host_test(rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon host test", description="单次测试外部主机 SSH 连通性、GPU、Python 与工作目录")
+    ap.add_argument("id", help="外部主机 id")
+    ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
+    a = ap.parse_args(rest)
+    r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/test", {}, admin=a.admin, timeout=30)
+    if isinstance(r, int):
+        return r
+    if r.get("ok"):
+        print(f"[labmon] {r.get('msg') or '连通正常'}")
+        return 0
+    print(f"[labmon] 连通测试失败：{r.get('error') or '未知错误'}", file=sys.stderr)
+    if r.get("hint"):
+        print(f"  建议：{r['hint']}", file=sys.stderr)
+    return 1
+
+
+def _cmd_host_key(rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon host key", description="查看或轮换外部主机专用 Ed25519 公钥（零私钥上传）")
+    ap.add_argument("id", help="外部主机 id")
+    ap.add_argument("--rotate", action="store_true", help="轮换生成新密钥对（旧连接将被断开，需重新授权公钥）")
+    ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
+    a = ap.parse_args(rest)
+    r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/key", {"rotate": a.rotate}, admin=a.admin)
+    if isinstance(r, int):
+        return r
+    print(f"[labmon] {r.get('msg') or '专用公钥'}")
+    print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
+    print(f"  专用公钥：{r.get('pubkey')}")
+    print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
+    return 0
+
+
+def _cmd_host_remove(rest: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="labmon host rm", description="删除外部主机并销毁看板专用私钥")
+    ap.add_argument("id", help="外部主机 id")
+    ap.add_argument("--force", action="store_true", help="强制删除（即使仍有在跑或排队任务）")
+    ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
+    a = ap.parse_args(rest)
+    r = _call("DELETE", f"/api/hosts/external/{quote(a.id, safe='')}", {"force": a.force}, admin=a.admin)
+    if isinstance(r, int):
+        return r
+    print(f"[labmon] {r.get('msg') or '已删除'}")
+    return 0
+
+
 def cmd_host(argv: list[str]) -> int:
     """用户级主机清单与外部主机管理：
     - list / return / restore（查看、标记已归还与恢复在用）；
@@ -159,241 +409,19 @@ def cmd_host(argv: list[str]) -> int:
     sub = argv[0] if argv and not argv[0].startswith("-") else "list"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     if sub == "list":
-        ap = argparse.ArgumentParser(prog="labmon host list", description="查看可用算力统一单表（含固定/个人/借用/独立主机、共有算力池与在线临时实例）")
-        ap.add_argument("-p", "--project", help="按项目可用算力范围过滤可用主机、共有算力池、借用机与在线临时实例")
-        a = ap.parse_args(rest)
-        path = f"/api/hosts?project={quote(a.project, safe='')}" if a.project else "/api/hosts"
-        r = _call("GET", path)
-        if isinstance(r, int):
-            return r
-        pools_list = r.get("pools") or []
-        hosts_list = r.get("hosts") or []
-        eph_list = r.get("ephemeral_hosts") or []
-        if r.get("missing") and not eph_list:
-            print(f"[labmon] 没有用户级主机清单 {r['missing']}")
-            return 1
-        cs = r.get("compute_scope") if a.project else None
-        if isinstance(cs, dict):
-            mode_s = "指定范围" if cs.get("restricted") else "不限"
-            print(f"[labmon] 项目 {a.project} 可用算力范围（{mode_s}）：主机 {len(hosts_list)} 台，共有算力池 {len(pools_list)} 个"
-                  + (f"，含借用机 {len(cs.get('borrowed_hosts') or [])} 台" if cs.get("borrowed_hosts") else "")
-                  + (f"，在线临时实例 {len(eph_list)} 台" if eph_list else ""))
-            if cs.get("stale"):
-                print(f"[labmon] 注意：已自动忽略失效项 {'、'.join(cs['stale'])}（可在看板项目「管理 → 主机与队列 → 可用算力」清理）")
-        table_rows: list[tuple[str, str, str, str]] = []
-        for p in pools_list:
-            act_hs = "、".join(p.get("active_hosts") or [])
-            st_p = p.get("state_text") or (f"{len(p.get('active_hosts') or [])} 台在用" if act_hs else "暂无在用主机")
-            if act_hs:
-                st_p = f"{st_p}（{act_hs}）"
-            p_tags = _tags_text(p.get("tags"))
-            if p_tags == "-":
-                p_tags = "共有池·独占" if p.get("exclusive", True) else "共有池·开放"
-            if p.get("label") and p["label"] != p.get("id"):
-                p_tags = f"{p_tags} · {p['label']}"
-            table_rows.append((str(p["host_id"]), st_p, str(p.get("gpus_text") or "-"), p_tags))
-        for h in hosts_list:
-            st_parts = [str(h.get("state_text") or (f"已归还 {h['returned']}" if h.get("returned") else "在用"))]
-            if not h.get("returned"):
-                bt = borrow_text(h.get("borrow"))
-                if bt:
-                    st_parts.append(bt)
-                if h.get("lease_end"):
-                    st_parts.append(f"租期到 {fmt_time(h['lease_end'])}")
-            table_rows.append((
-                str(h["id"]),
-                " · ".join(st_parts),
-                str(h.get("gpus_text") or "-"),
-                _tags_text(h.get("tags")),
-            ))
-        for e in eph_list:
-            st_e = [str(e.get("state_text") or "在线")]
-            if e.get("project"):
-                st_e.append(f"项目 {e['project']}")
-            if e.get("ttl_end"):
-                st_e.append(f"24h线 {fmt_time(e['ttl_end'])}")
-            table_rows.append((
-                str(e["id"]),
-                " · ".join(st_e),
-                str(e.get("gpus_text") or e.get("spec") or "-"),
-                _tags_text(e.get("tags")),
-            ))
-        if table_rows:
-            for ln in _render_host_table(table_rows):
-                print(ln)
-        elif not a.project:
-            print("[labmon] 当前账号暂无可用主机或共有算力池：请联系管理员分配主机或加入共有算力池，也可通过 labmon host add 接入个人主机或使用 Colab 临时实例。")
-        groups: dict = {}                   # 共用 worker 目录的在用主机按目录分组（#35 A；旧看板没有 home_with 时不打）
-        for h in hosts_list:
-            if h.get("home_with") and not h.get("returned"):
-                groups.setdefault(h.get("worker_home"), {str(h["id"])}).update(h["home_with"])
-        for home, ids in groups.items():
-            order = [str(h["id"]) for h in hosts_list if str(h["id"]) in ids]
-            print(f"  共用 worker 目录 {home}（同一块共享盘，放在这块盘上的文件各台都读得到）：{'、'.join(order)}")
-        for p in pools_list:
-            u_root = p.get("user_root")
-            d_root = p.get("data_root")
-            if u_root:
-                print(f"  {p['host_id']} 你的项目目录：{u_root}（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
-            elif d_root:
-                print(f"  {p['host_id']} 共享盘目录：{str(d_root).rstrip('/')}/projects/（共享盘同池各机互通；上传代码可经池内任一在线主机或入口机 SSH 写入，计算任务请提交到 {p['host_id']}）")
-        if a.project and not hosts_list and not pools_list and not eph_list:
-            print(f"[labmon] 项目 {a.project} 当前范围内暂无可用主机或算力池：请前往看板项目「管理 → 主机与队列 → 可用算力」开启")
-        return 0
+        return _cmd_host_list(rest)
     if sub in ("return", "restore"):
-        ap = argparse.ArgumentParser(prog=f"labmon host {sub}")
-        ap.add_argument("id", help="主机 id")
-        if sub == "return":
-            ap.add_argument("--at", help="归还时间（缺省现在）：2026-11-04 18:40、11-04 18:40、18:40、明天 9:00")
-            ap.add_argument("--now", action="store_true", help="借来的组内服务器：正在跑的按各自的停法停下，不等跑完")
-        a = ap.parse_args(rest)
-        at = None
-        if sub == "return" and a.at:
-            at = parse_time(a.at, rel=True)
-            if at is None:
-                print(f"[labmon] 看不懂归还时间：{a.at}（用 2026-11-04 18:40、11-04 18:40、18:40 或 明天 9:00）", file=sys.stderr)
-                return 3
-        return client.run("POST", f"/api/host/{sub}", {"id": a.id, "at": at, "now": bool(getattr(a, "now", False))}, admin=True, ap=ap)
+        return _cmd_host_return(sub, rest)
     if sub in ("add", "edit"):
-        ap = argparse.ArgumentParser(prog=f"labmon host {sub}", description="新增或修改外部主机（支持入站 SSH 零私钥上传或出站 HTTPS Agent）")
-        ap.add_argument("id", help="主机 id（小写字母/数字/-/_，如 ext-4090）")
-        ap.add_argument("--transport", choices=["ssh", "agent"], help="接入方式：ssh（入站 SSH，缺省）或 agent（出站 HTTPS，免开入站 SSH）")
-        ap.add_argument("--ssh", help="SSH 地址，如 user@203.0.113.10（transport=agent 时不填；管理员留空表示看板本机）")
-        ap.add_argument("--port", type=int, help="SSH 端口（缺省 22）")
-        ap.add_argument("--label", help="页面显示名称")
-        ap.add_argument("--platform", dest="platform_kind", choices=["other", "none"], help="平台分类：other（外租平台）或 none（自有机器）")
-        ap.add_argument("--key-mode", dest="ssh_key", choices=["managed", "system"], help="密钥模式：managed（看板专用密钥，缺省）或 system（仅管理员）")
-        ap.add_argument("--owner", help="归属看板账号（仅管理员可代指；留空表示公共固定主机）")
-        ap.add_argument("--users", help="共享/授权使用的账号列表，逗号分隔（传空串 \"\" 清空共享；个人独立机与公共固定机均适用）")
-        if sub == "edit":
-            ap.add_argument("--stop-revoked", dest="stop_revoked", action="store_true",
-                            help="撤回共享时，同时受控终止被撤回账号在本机正在运行的任务（缺省温和收尾，在跑任务自然跑完）")
-        ap.add_argument("--until", dest="lease_until", help="到期时间（外租平台提醒用，空串清除）")
-        ap.add_argument("--data-root", dest="data_root", help="独立工作根目录（缺省 ~/.local/share/labmon/work）")
-        ap.add_argument("--python", help="远端 python 路径（缺省 python3）")
-        ap.add_argument("--disk-warn", dest="disk_warn_gb", type=float, help="磁盘低水位预警线 GiB（缺省 20）")
-        ap.add_argument("--disk-stop", dest="disk_stop_gb", type=float, help="磁盘准入停止线 GiB（缺省 10，0 关闭）")
-        ap.add_argument("--disk-quota", dest="disk_quota_gb", type=float, help="工作目录软配额 GiB")
-        ap.add_argument("--cpu-quota", dest="cpu_quota", type=float, help="允许占用的 CPU 核数上限")
-        ap.add_argument("--mem-quota", dest="mem_quota_gb", type=float, help="允许占用的内存上限 GiB（防卡顿）")
-        ap.add_argument("--vram-quota", dest="vram_quota_gb", type=float, help="单卡显存上限 GiB（防卡顿）")
-        ap.add_argument("--mps-vram", dest="mps_vram_gb", type=float, help="Apple Silicon 统一内存显存上限 GiB")
-        ap.add_argument("--allow-shared-gpu", dest="allow_shared_gpu", action=argparse.BooleanOptionalAction, default=None,
-                        help="检测到宿主机等外部活跃占卡时，允许按剩余显存共享放行而非默认整卡暂停（可用 --no-allow-shared-gpu 关闭）")
-        ap.add_argument("--allow-outside-root", dest="allow_outside_root", action=argparse.BooleanOptionalAction, default=None,
-                        help="允许在工作目录 <data_root>/projects/ 之外原地运行项目，queue new 自动将状态与日志外置到 data_root/runs/（可用 --no-allow-outside-root 关闭）")
-        ap.add_argument("--admin", action="store_true", help="使用管理员令牌（管理员操作或内网管理他人/本机外部主机时使用）")
-        a = ap.parse_args(rest)
-        body: dict = {}
-        if sub == "add":
-            body["id"] = a.id
-            if a.transport:
-                body["transport"] = a.transport
-            if a.ssh is not None:
-                body["ssh"] = a.ssh
-            elif a.transport != "agent" and not a.admin:
-                ap.error("labmon host add 需要 --ssh user@host 或 --transport agent")
-        else:
-            if a.transport is not None:
-                body["transport"] = a.transport
-            if a.ssh is not None:
-                body["ssh"] = a.ssh
-        for k in ("port", "label", "platform_kind", "ssh_key", "owner", "users", "lease_until", "data_root", "python",
-                  "disk_warn_gb", "disk_stop_gb", "disk_quota_gb", "cpu_quota", "mem_quota_gb", "vram_quota_gb",
-                  "mps_vram_gb", "allow_shared_gpu", "allow_outside_root"):
-            v = getattr(a, k)
-            if v is not None:
-                body[k] = v
-        if sub == "edit" and getattr(a, "stop_revoked", False):
-            body["force_stop_revoked"] = True
-        path = "/api/hosts/external" if sub == "add" else f"/api/hosts/external/{quote(a.id, safe='')}"
-        r = _call("POST" if sub == "add" else "PATCH", path, body, admin=a.admin)
-        if isinstance(r, int):
-            return r
-        print(f"[labmon] {r.get('msg') or '已保存'}")
-        rev = r.get("revoked_summary")
-        if isinstance(rev, dict) and rev.get("revoked"):
-            print(f"  已撤回共享：{', '.join(rev['revoked'])}（模式：{'同时强停在跑任务' if rev.get('mode') == 'force_stop' else '温和收尾'}）")
-            if rev.get("stopped_count"):
-                print(f"  已发受控终止：{rev['stopped_count']} 个在跑任务")
-            if rev.get("stop_failed_count"):
-                print(f"  终止失败：{rev['stop_failed_count']} 个在跑任务（可能主机离线或 worker 未运行）")
-            if rev.get("graceful_running_count"):
-                print(f"  温和收尾中：{rev['graceful_running_count']} 个在跑任务将自然跑完，不再放行新任务")
-        if r.get("pubkey"):
-            print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
-            print(f"  专用公钥：{r['pubkey']}")
-            print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
-        if r.get("agent_token"):
-            print(f"  一次性 Agent 主机令牌（仅显示这一次，请妥善保存）：\n    {r['agent_token']}")
-        if isinstance(r.get("agent_guide"), dict):
-            g = r["agent_guide"]
-            if g.get("install_cmd"):
-                print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
-            if g.get("win_install_cmd"):
-                print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
-        return 0
+        return _cmd_host_save(sub, rest)
     if sub == "token":
-        ap = argparse.ArgumentParser(prog="labmon host token", description="查看或轮换出站 Agent 主机的专用受限令牌")
-        ap.add_argument("id", help="Agent 主机 id")
-        ap.add_argument("--rotate", action="store_true", help="轮换生成新 Agent 令牌（旧令牌立即失效）")
-        ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
-        a = ap.parse_args(rest)
-        r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/token", {"rotate": a.rotate}, admin=a.admin)
-        if isinstance(r, int):
-            return r
-        print(f"[labmon] {r.get('msg') or 'Agent 令牌'}")
-        if r.get("agent_token"):
-            print(f"  一次性 Agent 主机令牌（仅显示这一次）：\n    {r['agent_token']}")
-        elif isinstance(r.get("token_info"), dict):
-            print(f"  当前令牌前缀：{r['token_info'].get('prefix') or '-'}…（明文不落盘，如需重新获取请加 --rotate）")
-        if isinstance(r.get("agent_guide"), dict):
-            g = r["agent_guide"]
-            if g.get("install_cmd"):
-                print(f"  目标机常驻安装命令（macOS / Linux）：\n    {g['install_cmd']}")
-            if g.get("win_install_cmd"):
-                print(f"  目标机常驻安装命令（Windows PowerShell）：\n    {g['win_install_cmd']}")
-        return 0
+        return _cmd_host_token(rest)
     if sub == "test":
-        ap = argparse.ArgumentParser(prog="labmon host test", description="单次测试外部主机 SSH 连通性、GPU、Python 与工作目录")
-        ap.add_argument("id", help="外部主机 id")
-        ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
-        a = ap.parse_args(rest)
-        r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/test", {}, admin=a.admin, timeout=30)
-        if isinstance(r, int):
-            return r
-        if r.get("ok"):
-            print(f"[labmon] {r.get('msg') or '连通正常'}")
-            return 0
-        print(f"[labmon] 连通测试失败：{r.get('error') or '未知错误'}", file=sys.stderr)
-        if r.get("hint"):
-            print(f"  建议：{r['hint']}", file=sys.stderr)
-        return 1
+        return _cmd_host_test(rest)
     if sub == "key":
-        ap = argparse.ArgumentParser(prog="labmon host key", description="查看或轮换外部主机专用 Ed25519 公钥（零私钥上传）")
-        ap.add_argument("id", help="外部主机 id")
-        ap.add_argument("--rotate", action="store_true", help="轮换生成新密钥对（旧连接将被断开，需重新授权公钥）")
-        ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
-        a = ap.parse_args(rest)
-        r = _call("POST", f"/api/hosts/external/{quote(a.id, safe='')}/key", {"rotate": a.rotate}, admin=a.admin)
-        if isinstance(r, int):
-            return r
-        print(f"[labmon] {r.get('msg') or '专用公钥'}")
-        print(f"  公钥指纹：{r.get('fingerprint') or '-'}")
-        print(f"  专用公钥：{r.get('pubkey')}")
-        print(f"  目标机一行授权命令：\n    {r.get('auth_cmd')}")
-        return 0
+        return _cmd_host_key(rest)
     if sub == "rm":
-        ap = argparse.ArgumentParser(prog="labmon host rm", description="删除外部主机并销毁看板专用私钥")
-        ap.add_argument("id", help="外部主机 id")
-        ap.add_argument("--force", action="store_true", help="强制删除（即使仍有在跑或排队任务）")
-        ap.add_argument("--admin", action="store_true", help="使用管理员令牌")
-        a = ap.parse_args(rest)
-        r = _call("DELETE", f"/api/hosts/external/{quote(a.id, safe='')}", {"force": a.force}, admin=a.admin)
-        if isinstance(r, int):
-            return r
-        print(f"[labmon] {r.get('msg') or '已删除'}")
-        return 0
+        return _cmd_host_remove(rest)
     print("用法：labmon host list | return <id> [--at 时间 | --now] | restore <id> | add|edit|test|key|rm <id> ...", file=sys.stderr)
     return 2
 
@@ -754,6 +782,11 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
         print(f"[labmon] 等告警：每轮先同步一次 {cfg_path}，再问看板 {b['id']} 有没有告警（看板那边最多挂 {HOLD_MAX}s）", flush=True)
     if prob := dist.skill_problem_hint():
         print(f"[labmon] {prob}", file=sys.stderr, flush=True)
+    return _wait_poll(cfg_path, jobs, take, b, limit, saved)
+
+
+def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: dict, limit: int, saved: dict) -> int:
+    """沿用恢复的等待状态，处理长轮询、断线重试与版本更新。"""
     first, synced, watch = not saved, bool(saved), saved.get("watch")
     wid = None if jobs else (saved.get("wid") if isinstance(saved.get("wid"), str) and saved.get("wid") else uuid.uuid4().hex[:16])
     rid, down, back, sess, told = uuid.uuid4().hex, None, 1.0, client.session_id(), False
@@ -1171,8 +1204,7 @@ def _queue_project(pid: str | None, cfg: str | None) -> str | None:
         return None
 
 
-def cmd_queue(argv: list[str]) -> int:
-    """受控队列操作命令行（#304、#336、#340、#409）：labmon queue ls|add|rm|move|par|new|kill|retry，经看板 /api/queue/* 原子校验与读写/受控终止/重跑。"""
+def _queue_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="labmon queue", description="受控队列查看、追加、移除、跨清单挪行、调并行数、新建登记、终止与重跑失败任务（#304、#336、#340、#409）")
     sub = ap.add_subparsers(dest="sub", required=True)
 
@@ -1272,7 +1304,22 @@ def cmd_queue(argv: list[str]) -> int:
     p_log.add_argument("--root", help="清单目录绝对路径（同名清单歧义时指定）")
     p_log.add_argument("-n", "--lines", type=int, default=200, help="读取末尾行数（1..1000，缺省 200）")
     p_log.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    return ap
 
+
+def _queue_output(a: argparse.Namespace, r: dict | int, field: str = "out") -> int:
+    if isinstance(r, int):
+        return r
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    else:
+        sys.stdout.write(r.get(field) or "")
+    return 0
+
+
+def cmd_queue(argv: list[str]) -> int:
+    """受控队列操作命令行（#304、#336、#340、#409）：labmon queue ls|add|rm|move|par|new|kill|retry，经看板 /api/queue/* 原子校验与读写/受控终止/重跑。"""
+    ap = _queue_parser()
     a = ap.parse_args(argv)
     pid = _queue_project(a.project, a.config)
     if not pid:
@@ -1281,13 +1328,7 @@ def cmd_queue(argv: list[str]) -> int:
     if a.sub == "ls":
         q = urlencode({k: v for k, v in (("project", pid), ("host", a.host), ("jobs", a.jobs), ("root", a.root)) if v})
         r = _call("GET", f"/api/queue/ls?{q}")
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "add":
         if bool(a.lines) == bool(a.stdin):
@@ -1301,13 +1342,7 @@ def cmd_queue(argv: list[str]) -> int:
         body = {"project": pid, "host": a.host, "jobs": a.jobs, "lines": lines,
                 **({"root": a.root} if a.root else {}), **({"before": a.before} if a.before else {})}
         r = _call("POST", "/api/queue/add", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "rm":
         body = {
@@ -1317,13 +1352,7 @@ def cmd_queue(argv: list[str]) -> int:
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/rm", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "move":
         try:
@@ -1339,25 +1368,13 @@ def cmd_queue(argv: list[str]) -> int:
             **({"before": a.before} if a.before else {}),
         }
         r = _call("POST", "/api/queue/move", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "par":
         body = {"project": pid, "host": a.host, "jobs": a.jobs, "par": a.par,
                 **({"root": a.root} if a.root else {})}
         r = _call("POST", "/api/queue/par", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "new":
         body = {
@@ -1367,13 +1384,7 @@ def cmd_queue(argv: list[str]) -> int:
             **({"stop": a.stop} if a.stop else {}),
         }
         r = _call("POST", "/api/queue/new", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "kill":
         body = {
@@ -1382,13 +1393,7 @@ def cmd_queue(argv: list[str]) -> int:
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/kill", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "retry":
         if bool(a.job_names) == bool(a.all_failed):
@@ -1402,13 +1407,7 @@ def cmd_queue(argv: list[str]) -> int:
             **({"root": a.root} if a.root else {}),
         }
         r = _call("POST", "/api/queue/retry", body)
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("out") or "")
-        return 0
+        return _queue_output(a, r)
 
     if a.sub == "log":
         qs = [f"project={quote(pid, safe='')}", f"host={quote(a.host, safe='')}",
@@ -1416,13 +1415,7 @@ def cmd_queue(argv: list[str]) -> int:
         if a.root:
             qs.append(f"root={quote(a.root, safe='')}")
         r = _call("GET", "/api/queue/log?" + "&".join(qs))
-        if isinstance(r, int):
-            return r
-        if a.json:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-        else:
-            sys.stdout.write(r.get("text") or "")
-        return 0
+        return _queue_output(a, r, "text")
     return 2
 
 
@@ -1450,6 +1443,220 @@ def cmd_skill(argv: list[str]) -> int:
     for line in dist.skill_status_lines():
         print(f"[labmon] {line}")
     return 0
+
+
+def _cmd_url(argv: list[str]) -> int:
+    up = argparse.ArgumentParser(prog="labmon url", description="看板入口链接（服务端配置了推模式边缘入口时一并输出 Colab LABMON_URL）")
+    up.add_argument("project", nargs="?", help="项目 id（省略时输出看板根地址）")
+    up.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 输出 urls、ephemeral_urls 与 labmon_url")
+    ua = up.parse_args(argv)
+    try:
+        info = client.url_info(ua.project)
+    except ConfigError as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 3
+    if ua.as_json:
+        print(json.dumps(info, ensure_ascii=False, indent=1))
+    else:
+        for u in info["urls"]:
+            print(u)
+        suf = f"/p/{ua.project}/" if ua.project else ""
+        local_roots = {
+            (u[:-len(suf)] if suf and u.endswith(suf) else u).rstrip("/")
+            for u in info["urls"]
+        }
+        extra_pub = any(
+            u not in local_roots
+            for u in (info["labmon_url"].split(",") if info["labmon_url"] else [])
+        )
+        if info["ephemeral_urls"] or extra_pub:
+            print(f"推模式入口（Colab LABMON_URL）：{info['labmon_url']}")
+    return 0
+
+
+def _main_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
+    # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
+    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
+                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
+                    help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
+    ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
+                                               "archive", "push", "pull"],
+                    help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
+                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import）")
+    ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
+    ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
+    ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
+    ap.add_argument("--project", help="worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）")
+    ap.add_argument("--tag", help="worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
+    ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
+    ap.add_argument("--all-tags", dest="all_tags", action="store_true", help="worker reset-hist：按项目一键重置全部历史资源峰值与 OOM 下限（与 --tag/--name 互斥）")
+    ap.add_argument("--stop", help="worker add：暂停时怎么停：boundary（缺省）/ term / file:<相对 ROOT 的路径>")
+    ap.add_argument("--par", type=int, help=f"worker add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..{PAR_MAX} 正整数，不读 .env）")
+    ap.add_argument("--list", action="store_true", help="worker fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在共用 worker 目录的几台在用主机上再开几条车道（要 --project）")
+    ap.add_argument("--cache", action="store_true", help="worker clean：仅清理自管缓存（<LOCAL>/cache）")
+    ap.add_argument("--scratch", action="store_true", help="worker clean：仅清理已结束任务的临时目录（<LOCAL>/jobs）")
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="worker clean：仅列出可清理项，不删文件（默认行为）")
+    ap.add_argument("--yes", action="store_true", help="worker clean：显式确认实际删除自管缓存/临时目录（绝不碰 projects/ 产物）")
+    ap.add_argument("--at", help="host return 的归还时间（缺省为现在）：2026-11-04 18:40、11-04 18:40、18:40、明天 9:00，写进清单的是带年份的")
+    ap.add_argument("--now", action="store_true", help="host return 借来的组内服务器：正在跑的按各自的停法停下，不等跑完")
+    ap.add_argument("-c", "--config", action="append", help="项目目录里的配置文件（缺省 monitor.toml）")
+    ap.add_argument("--probe", action="store_true", help="check：打印各主机的完整探针规格 JSON")
+    ap.add_argument("--out", help="render 的输出目录（缺省看板上这个项目的输出目录）")
+    ap.add_argument("--admin", action="store_true", help="使用 labmon login --admin 建的管理员令牌（project push 改 [[hosts]]/[[queues]] 或管理员 worker start/stop/limit 时用）")
+    ap.add_argument("--job", action="append", help="wait：同时等这个任务跑完（可多次、也可逗号分隔；写法同清单 after=，别的项目的写 项目/任务）")
+    ap.add_argument("--take", action="store_true", help="wait：改由本会话等这个项目（另一个会话正挂着的 wait 下一轮退出，#142）")
+    ap.add_argument("--interval", type=int, help="serve / service install 的采集间隔（秒，缺省取配置）")
+    ap.add_argument("--port", type=int, help=f"serve 的端口（缺省 {PORT}）")
+    ap.add_argument("--public-port", type=int, help="serve / service install：另起公网入口（只绑 127.0.0.1，给隧道接；平台操作不在这里做）；service install 写 0 去掉")
+    return ap
+
+
+def _cmd_fleet(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
+    if a.sub not in (None, "status", "probe", "boot", "import") or (a.sub in ("probe", "import") and not a.target) \
+            or (a.sub == "import" and len(a.rest) != 1):
+        ap.error("用法：labmon fleet [status [id]] | probe <id> | boot [id] | import <id> <Json 文件>")
+    try:
+        if a.sub == "boot":
+            return FO.show_boot(a.target)
+        if a.sub == "import":
+            e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text(encoding="utf-8"))
+            print(f"[labmon] 已存 {a.target} 的开机参数：{e.get('image')}，端口 {e.get('ports')}，{e.get('cpu')} 核 / {e.get('memory')} GB")
+            return 0
+        return FV.show(a.target, probe=a.sub == "probe")
+    except PlatformError as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 2
+    except ConfigError as e:
+        print(f"[labmon] {e}", file=sys.stderr)
+        return 3
+
+
+def _cmd_project(ap: argparse.ArgumentParser, a: argparse.Namespace, configs: list[str]) -> int:
+    if a.sub in ("push", "pull"):
+        if a.target or len(configs) > 1:
+            ap.error(f"用法：labmon project {a.sub} [-c monitor.toml]")
+        try:
+            print("[labmon] " + (PS.push(configs[0], admin=a.admin) if a.sub == "push" else PS.pull(configs[0])), flush=True)
+            return 0
+        except (ConfigError, PJ.Refused) as e:
+            print(f"[labmon] {e}", file=sys.stderr)
+            return 3
+        except client.Unreachable as e:
+            print(f"[labmon] {e}", file=sys.stderr)
+            return 2
+    if a.sub not in ("init", "archive", "restore") or not a.target or len(a.rest) > (a.sub == "init"):
+        ap.error("用法：labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
+    if a.sub == "init":
+        return client.run("POST", "/api/project/init", {"host": a.target, "name": a.rest[0] if a.rest else None}, ap=ap)
+    r = _call("POST", f"/project/{a.sub}", {"project": a.target})
+    if isinstance(r, int):
+        return r
+    print("[labmon] " + r["msg"], flush=True)
+    return 0
+
+
+def _cmd_worker(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
+    if a.sub not in WORKER_ACTS or not a.target:
+        ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0] [--par N]"
+                 " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
+                 " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
+                 " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
+                 " | labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+    if a.list and (a.sub != "fit" or len(a.rest) != 2 or not a.project):
+        ap.error("--list 只用于 worker fit：labmon worker fit <主机> ROOT JOBS --list --project <项目 id>")
+    if (a.cache or a.scratch or a.dry_run or a.yes) and a.sub != "clean":
+        ap.error("--cache、--scratch、--dry-run、--yes 只用于 worker clean")
+    if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
+        ap.error("--tag、--name、--all-tags 只用于 worker reset-hist")
+    if a.par is not None:
+        if a.sub != "add":
+            ap.error("--par 只用于 worker add")
+        if a.par < 1 or a.par > PAR_MAX:
+            ap.error(f"--par 必须是 1..{PAR_MAX} 的正整数")
+    if a.sub == "clean" and a.rest:
+        ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
+    if a.sub == "reset-hist":
+        if a.rest:
+            ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
+        if not a.project:
+            ap.error("worker reset-hist 需要 --project <项目 id>（monitor.toml 里的 id）")
+        if a.all_tags and (a.tag or a.name):
+            ap.error("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
+        if not (a.tag or a.name or a.all_tags):
+            ap.error("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
+        return client.run("POST", "/api/worker/reset-hist", {
+            "host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name,
+            **({"all_tags": True} if a.all_tags else {}),
+        }, ap=ap)
+    if a.sub == "fit" and not a.rest:
+        ap.error("worker fit 需要任务名")
+    if a.sub in ("add", "rm") and len(a.rest) != 2:
+        ap.error(f"worker {a.sub} 需要 ROOT JOBS")
+    if a.sub == "add" and not a.project:            # worker 缺省取共享盘目录名，与看板的项目 id 常不一样：暂停、优先、借卡的“只给谁用”就对不上
+        ap.error("worker add 需要 --project <项目 id>（monitor.toml 里的 id）")
+    use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
+    return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
+                                                       **({"par": a.par} if a.par is not None else {}),
+                                                       **({"list": True} if a.list else {}),
+                                                       **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},
+                      admin=use_admin, ap=ap)
+
+
+def _run_main_command(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
+    """执行共用主解析器的命令，先校验跨命令选项。"""
+    configs = a.config or ["monitor.toml"]
+    if (a.job or a.take) and a.cmd != "wait":
+        ap.error("--job、--take 只用于 wait")
+    if a.probe and a.cmd != "check":
+        ap.error("--probe 只用于 check")
+    if a.out and a.cmd != "render":
+        ap.error("--out 只用于 render（collect 由看板采，写看板上这个项目的输出目录）")
+    if a.cmd == "hostcheck":
+        if a.sub or a.target:
+            ap.error("用法：labmon hostcheck")
+        from . import hostcheck
+        return hostcheck.cli()
+    if a.cmd == "fleet":
+        return _cmd_fleet(ap, a)
+    if a.cmd == "project":
+        return _cmd_project(ap, a, configs)
+    if a.cmd == "worker":
+        return _cmd_worker(ap, a)
+    if a.cmd == "serve":
+        if a.config:
+            ap.error("serve 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
+        return serve(a.port or PORT, a.interval, a.public_port or None)
+    if a.cmd == "service":
+        if a.config:
+            ap.error("service 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
+        fn = {"install": lambda: S.install(a.port, a.interval, a.public_port),
+              "status": S.status, "restart": S.restart, "stop": S.stop}.get(a.sub or "status")
+        if fn is None:
+            ap.error("用法：labmon service install [--port P] [--public-port Q] [--interval 秒] | labmon service status|restart|stop")
+        return fn()
+    if len(configs) > 1:
+        ap.error(f"{a.cmd} 只认一个 -c（给了 {len(configs)} 个）")
+    if a.cmd == "check":
+        return cmd_check(configs[0], probe=a.probe)
+    if a.cmd == "collect":
+        return cmd_collect(configs[0])
+    if a.cmd == "render":                             # 看板服务那台机器上：只用上次的快照重新渲染（改页面时用）
+        try:
+            pid = brief(configs[0])["id"]
+        except ConfigError as e:
+            print(f"[labmon] 配置错误：{e}", file=sys.stderr)
+            return 3
+        out = Path(a.out or PJ.out_dir(pid)).expanduser()
+        snap = load_json(out / "snapshot.json", None)
+        if snap is None:
+            print(f"[labmon] {out / 'snapshot.json'} 不存在，先跑一次 collect", file=sys.stderr)
+            return 2
+        print(C.render(snap, out))
+        return 0
+    return cmd_wait(configs[0], jobs=[x.strip() for v in a.job or [] for x in v.split(",") if x.strip()], take=a.take)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1496,198 +1703,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["skill"]:
         return cmd_skill(argv[1:])
     if argv[:1] == ["url"]:
-        up = argparse.ArgumentParser(prog="labmon url", description="看板入口链接（服务端配置了推模式边缘入口时一并输出 Colab LABMON_URL）")
-        up.add_argument("project", nargs="?", help="项目 id（省略时输出看板根地址）")
-        up.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 输出 urls、ephemeral_urls 与 labmon_url")
-        ua = up.parse_args(argv[1:])
-        try:
-            info = client.url_info(ua.project)
-        except ConfigError as e:
-            print(f"[labmon] {e}", file=sys.stderr)
-            return 3
-        if ua.as_json:
-            print(json.dumps(info, ensure_ascii=False, indent=1))
-        else:
-            for u in info["urls"]:
-                print(u)
-            suf = f"/p/{ua.project}/" if ua.project else ""
-            local_roots = {
-                (u[:-len(suf)] if suf and u.endswith(suf) else u).rstrip("/")
-                for u in info["urls"]
-            }
-            extra_pub = any(
-                u not in local_roots
-                for u in (info["labmon_url"].split(",") if info["labmon_url"] else [])
-            )
-            if info["ephemeral_urls"] or extra_pub:
-                print(f"推模式入口（Colab LABMON_URL）：{info['labmon_url']}")
-        return 0
-    ap = argparse.ArgumentParser(prog="labmon", description="本机各项目在实验室 GPU 服务器上跑实验的统一工具（看板、worker、组内服务器）", epilog=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-V", "--version", action="version", version=f"labmon {dist.version()}", help="显示当前客户端版本并退出")
-    # pause 等临时指令、borrow、user、server、secret、backup、login、url、update、skill、status、disk、records 有自己的参数解析（上面先截走），列在这里只为 --help 能看到
-    ap.add_argument("cmd", choices=["collect", "render", "check", "serve", "wait", "service", "host", "worker", "queue", "project", "fleet", "notify", "hostcheck", *OVR, "borrow", "user",
-                                    "server", "secret", "backup", "login", "url", "update", "skill", "report", "colab", *READS],
-                    help="见下面的用法；pause / resume / focus / unfocus / drain / undrain / borrow / user / server / secret / backup / login / colab / status / disk / records 各有自己的 --help")
-    ap.add_argument("sub", nargs="?", choices=["install", "add", "status", "restart", "stop", "list", "return", "restore", "start", "rm", "init", "limit", "probe", "boot", "import", "fit", "clean", "reset-hist",
-                                               "archive", "push", "pull"],
-                    help="service 的动作（install/status/restart/stop），host 的动作（list/return/restore/add/edit/test/key/rm），"
-                         "worker 的动作（start/stop/status/add/rm/limit/fit/clean/reset-hist），project 的动作（push/pull/init/archive/restore），fleet 的动作（status/probe/boot/import）")
-    ap.add_argument("target", nargs="?", help="host / worker / fleet 的主机 id；project init 的主机或算力池（<主机|pool|pool:<id>>）；project archive / restore 的项目 id；notify test 的文字")
-    ap.add_argument("rest", nargs="*", help="worker add / rm 的 ROOT JOBS；worker fit 的任务名；project init 的项目名；fleet import 的 Json 文件")
-    ap.add_argument("--gpus", help="worker add：这条队列只用这些卡（nvidia-smi 序号，逗号分隔）")
-    ap.add_argument("--project", help="worker add / reset-hist 必写（worker clean 可选）：看板的项目 id（monitor.toml 里的 id；pause、focus、借卡的“只给谁用”都按它认）")
-    ap.add_argument("--tag", help="worker reset-hist：按任务 tag 重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
-    ap.add_argument("--name", help="worker reset-hist：按任务名或去种子前缀重置历史资源峰值与 OOM 下限（与 --all-tags 互斥）")
-    ap.add_argument("--all-tags", dest="all_tags", action="store_true", help="worker reset-hist：按项目一键重置全部历史资源峰值与 OOM 下限（与 --tag/--name 互斥）")
-    ap.add_argument("--stop", help="worker add：暂停时怎么停：boundary（缺省）/ term / file:<相对 ROOT 的路径>")
-    ap.add_argument("--par", type=int, help=f"worker add：登记后通过唯一 op_queue_par 写入清单头 # labmon: par=N（1..{PAR_MAX} 正整数，不读 .env）")
-    ap.add_argument("--list", action="store_true", help="worker fit：位置参数是 ROOT JOBS，看这条清单还会跑的行能在共用 worker 目录的几台在用主机上再开几条车道（要 --project）")
-    ap.add_argument("--cache", action="store_true", help="worker clean：仅清理自管缓存（<LOCAL>/cache）")
-    ap.add_argument("--scratch", action="store_true", help="worker clean：仅清理已结束任务的临时目录（<LOCAL>/jobs）")
-    ap.add_argument("--dry-run", dest="dry_run", action="store_true", help="worker clean：仅列出可清理项，不删文件（默认行为）")
-    ap.add_argument("--yes", action="store_true", help="worker clean：显式确认实际删除自管缓存/临时目录（绝不碰 projects/ 产物）")
-    ap.add_argument("--at", help="host return 的归还时间（缺省为现在）：2026-11-04 18:40、11-04 18:40、18:40、明天 9:00，写进清单的是带年份的")
-    ap.add_argument("--now", action="store_true", help="host return 借来的组内服务器：正在跑的按各自的停法停下，不等跑完")
-    ap.add_argument("-c", "--config", action="append", help="项目目录里的配置文件（缺省 monitor.toml）")
-    ap.add_argument("--probe", action="store_true", help="check：打印各主机的完整探针规格 JSON")
-    ap.add_argument("--out", help="render 的输出目录（缺省看板上这个项目的输出目录）")
-    ap.add_argument("--admin", action="store_true", help="使用 labmon login --admin 建的管理员令牌（project push 改 [[hosts]]/[[queues]] 或管理员 worker start/stop/limit 时用）")
-    ap.add_argument("--job", action="append", help="wait：同时等这个任务跑完（可多次、也可逗号分隔；写法同清单 after=，别的项目的写 项目/任务）")
-    ap.add_argument("--take", action="store_true", help="wait：改由本会话等这个项目（另一个会话正挂着的 wait 下一轮退出，#142）")
-    ap.add_argument("--interval", type=int, help="serve / service install 的采集间隔（秒，缺省取配置）")
-    ap.add_argument("--port", type=int, help=f"serve 的端口（缺省 {PORT}）")
-    ap.add_argument("--public-port", type=int, help="serve / service install：另起公网入口（只绑 127.0.0.1，给隧道接；平台操作不在这里做）；service install 写 0 去掉")
-    a = ap.parse_args(argv)
-    configs = a.config or ["monitor.toml"]
-    if (a.job or a.take) and a.cmd != "wait":
-        ap.error("--job、--take 只用于 wait")
-    if a.probe and a.cmd != "check":
-        ap.error("--probe 只用于 check")
-    if a.out and a.cmd != "render":
-        ap.error("--out 只用于 render（collect 由看板采，写看板上这个项目的输出目录）")
-    if a.cmd == "hostcheck":
-        if a.sub or a.target:
-            ap.error("用法：labmon hostcheck")
-        from . import hostcheck
-        return hostcheck.cli()
-    if a.cmd == "fleet":
-        if a.sub not in (None, "status", "probe", "boot", "import") or (a.sub in ("probe", "import") and not a.target) \
-                or (a.sub == "import" and len(a.rest) != 1):
-            ap.error("用法：labmon fleet [status [id]] | probe <id> | boot [id] | import <id> <Json 文件>")
-        try:
-            if a.sub == "boot":
-                return FO.show_boot(a.target)
-            if a.sub == "import":
-                e = FO.import_json(a.target, Path(a.rest[0]).expanduser().read_text(encoding="utf-8"))
-                print(f"[labmon] 已存 {a.target} 的开机参数：{e.get('image')}，端口 {e.get('ports')}，{e.get('cpu')} 核 / {e.get('memory')} GB")
-                return 0
-            return FV.show(a.target, probe=a.sub == "probe")
-        except PlatformError as e:
-            print(f"[labmon] {e}", file=sys.stderr)
-            return 2
-        except ConfigError as e:
-            print(f"[labmon] {e}", file=sys.stderr)
-            return 3
-    if a.cmd == "project":
-        if a.sub in ("push", "pull"):
-            if a.target or len(configs) > 1:
-                ap.error(f"用法：labmon project {a.sub} [-c monitor.toml]")
-            try:
-                print("[labmon] " + (PS.push(configs[0], admin=a.admin) if a.sub == "push" else PS.pull(configs[0])), flush=True)
-                return 0
-            except (ConfigError, PJ.Refused) as e:
-                print(f"[labmon] {e}", file=sys.stderr)
-                return 3
-            except client.Unreachable as e:
-                print(f"[labmon] {e}", file=sys.stderr)
-                return 2
-        if a.sub not in ("init", "archive", "restore") or not a.target or len(a.rest) > (a.sub == "init"):
-            ap.error("用法：labmon project push|pull [-c monitor.toml] | labmon project init <主机|pool|pool:<id>> [项目名] | labmon project archive|restore <项目 id>")
-        if a.sub == "init":
-            return client.run("POST", "/api/project/init", {"host": a.target, "name": a.rest[0] if a.rest else None}, ap=ap)
-        r = _call("POST", f"/project/{a.sub}", {"project": a.target})
-        if isinstance(r, int):
-            return r
-        print("[labmon] " + r["msg"], flush=True)
-        return 0
-    if a.cmd == "worker":
-        if a.sub not in WORKER_ACTS or not a.target:
-            ap.error("用法：labmon worker start|stop|status <主机> | labmon worker add <主机> ROOT JOBS --project <项目 id> [--gpus 0] [--par N]"
-                     " | labmon worker rm <主机> ROOT JOBS | labmon worker limit <主机> tag=N | labmon worker fit <主机> 任务名… [--project <项目 id>]"
-                     " | labmon worker fit <主机> ROOT JOBS --list --project <项目 id>"
-                     " | labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--dry-run] [--yes]"
-                     " | labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
-        if a.list and (a.sub != "fit" or len(a.rest) != 2 or not a.project):
-            ap.error("--list 只用于 worker fit：labmon worker fit <主机> ROOT JOBS --list --project <项目 id>")
-        if (a.cache or a.scratch or a.dry_run or a.yes) and a.sub != "clean":
-            ap.error("--cache、--scratch、--dry-run、--yes 只用于 worker clean")
-        if (a.tag or a.name or a.all_tags) and a.sub != "reset-hist":
-            ap.error("--tag、--name、--all-tags 只用于 worker reset-hist")
-        if a.par is not None:
-            if a.sub != "add":
-                ap.error("--par 只用于 worker add")
-            if a.par < 1 or a.par > PAR_MAX:
-                ap.error(f"--par 必须是 1..{PAR_MAX} 的正整数")
-        if a.sub == "clean" and a.rest:
-            ap.error("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
-        if a.sub == "reset-hist":
-            if a.rest:
-                ap.error("worker reset-hist 不接受额外位置参数：labmon worker reset-hist <主机|pool|all> --project <项目 id> (--tag <tag> | --name <任务名或前缀> | --all-tags)")
-            if not a.project:
-                ap.error("worker reset-hist 需要 --project <项目 id>（monitor.toml 里的 id）")
-            if a.all_tags and (a.tag or a.name):
-                ap.error("worker reset-hist 的 --all-tags 与 --tag / --name 互斥，请勿同时指定")
-            if not (a.tag or a.name or a.all_tags):
-                ap.error("worker reset-hist 需要指定 --tag、--name 或 --all-tags（防止误清全项目历史）")
-            return client.run("POST", "/api/worker/reset-hist", {
-                "host": a.target, "args": [], "project": a.project, "tag": a.tag, "name": a.name,
-                **({"all_tags": True} if a.all_tags else {}),
-            }, ap=ap)
-        if a.sub == "fit" and not a.rest:
-            ap.error("worker fit 需要任务名")
-        if a.sub in ("add", "rm") and len(a.rest) != 2:
-            ap.error(f"worker {a.sub} 需要 ROOT JOBS")
-        if a.sub == "add" and not a.project:            # worker 缺省取共享盘目录名，与看板的项目 id 常不一样：暂停、优先、借卡的“只给谁用”就对不上
-            ap.error("worker add 需要 --project <项目 id>（monitor.toml 里的 id）")
-        use_admin = a.admin or (a.sub in ("start", "stop", "limit") and client.has_valid_admin_token())
-        return client.run("POST", f"/api/worker/{a.sub}", {"host": a.target, "args": a.rest, "gpus": a.gpus, "project": a.project, "stop": a.stop,
-                                                           **({"par": a.par} if a.par is not None else {}),
-                                                           **({"list": True} if a.list else {}),
-                                                           **({"cache": a.cache, "scratch": a.scratch, "dry_run": a.dry_run, "yes": a.yes} if a.sub == "clean" else {})},
-                          admin=use_admin, ap=ap)
-    if a.cmd == "serve":
-        if a.config:
-            ap.error("serve 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
-        return serve(a.port or PORT, a.interval, a.public_port or None)
-    if a.cmd == "service":
-        if a.config:
-            ap.error("service 不再带 -c：项目用 labmon project push 登记、labmon project archive 收起")
-        fn = {"install": lambda: S.install(a.port, a.interval, a.public_port),
-              "status": S.status, "restart": S.restart, "stop": S.stop}.get(a.sub or "status")
-        if fn is None:
-            ap.error("用法：labmon service install [--port P] [--public-port Q] [--interval 秒] | labmon service status|restart|stop")
-        return fn()
-    if len(configs) > 1:
-        ap.error(f"{a.cmd} 只认一个 -c（给了 {len(configs)} 个）")
-    if a.cmd == "check":
-        return cmd_check(configs[0], probe=a.probe)
-    if a.cmd == "collect":
-        return cmd_collect(configs[0])
-    if a.cmd == "render":                             # 看板服务那台机器上：只用上次的快照重新渲染（改页面时用）
-        try:
-            pid = brief(configs[0])["id"]
-        except ConfigError as e:
-            print(f"[labmon] 配置错误：{e}", file=sys.stderr)
-            return 3
-        out = Path(a.out or PJ.out_dir(pid)).expanduser()
-        snap = load_json(out / "snapshot.json", None)
-        if snap is None:
-            print(f"[labmon] {out / 'snapshot.json'} 不存在，先跑一次 collect", file=sys.stderr)
-            return 2
-        print(C.render(snap, out))
-        return 0
-    return cmd_wait(configs[0], jobs=[x.strip() for v in a.job or [] for x in v.split(",") if x.strip()], take=a.take)
+        return _cmd_url(argv[1:])
+    ap = _main_parser()
+    return _run_main_command(ap, ap.parse_args(argv))
 
 
 if __name__ == "__main__":

@@ -180,36 +180,11 @@ def _ephemeral_host_rows(who: U.Ident | None, snap_raw: dict, project: str | Non
     return eph_out
 
 
-def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
-    """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
-    传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
-    管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
-    worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
-    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）。
-    同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
-    snap_raw = snapshot() or {}
-    eph_out = _ephemeral_host_rows(who, snap_raw, project=project)
-    hf = hosts_file()
-    if not hf.exists():
-        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out}
-        if project:
-            res["project"] = project
-            res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
-        return res
+def _configured_host_rows(who: U.Ident | None, act: list[dict], full: dict, pm: dict, scope: dict | None,
+                          filter_other: bool, snap_raw: dict, snap_hosts: dict) -> list[dict]:
+    """按项目范围筛选主机，按管理权补充共享成员与托管公钥指纹。"""
     keys = ("id", "returned", "ssh", "port", "label", "borrow", "owner", "lease_until", "python",
             "cpu_quota", "mem_quota_gb", "vram_quota_gb", "mps_vram_gb", "allow_shared_gpu", "allow_outside_root")
-    filter_other = who is None or who.role == "admin"
-    act_all = active_hosts()
-    act = own_hosts(who, hosts=act_all) if filter_other else act_all
-    full = {str(h["id"]): h for h in all_hosts()}
-    try:
-        pm = pools()
-    except ConfigError:
-        pm = {}
-    scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
-    if scope is not None:
-        act = [h for h in act if str(h.get("id")) in scope["hosts"]]
-    snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
     from . import exthost as EH
     out = []
     for raw in user_hosts():
@@ -285,46 +260,79 @@ def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
         if tr == "agent":
             row["agent"] = AG.host_runtime_view(hid)
         out.append(row)
+    return out
 
-    def _pool_data_root(p: dict) -> str | None:
-        for hid in list(p.get("active_hosts") or []) + list(p.get("hosts") or []):
-            hc_p = full.get(str(hid))
-            if hc_p and hc_p.get("data_root"):
-                return str(hc_p["data_root"])
-        return None
 
-    def _pool_row(p: dict) -> dict:
-        act_ids = [str(x) for x in (p.get("active_hosts") or [])]
-        online_cnt = 0
-        all_gpus: list[dict] = []
-        has_snap = False
-        for pid_h in act_ids:
-            se_p = snap_hosts.get(pid_h)
-            if isinstance(se_p, dict):
-                has_snap = True
-                if not se_p.get("error") and worker_on(se_p):
-                    online_cnt += 1
-                    p_info = (se_p.get("status") or {}).get("info")
-                    if isinstance(p_info, dict) and isinstance(p_info.get("gpus"), list):
-                        all_gpus.extend(p_info["gpus"])
-        if not act_ids:
-            p_state = "暂无在用主机"
-        elif has_snap:
-            p_state = f"{online_cnt}/{len(act_ids)} 在线"
-        else:
-            p_state = f"{len(act_ids)} 台在用"
-        p_tags = [{"k": "pool", "text": "共有池·独占" if p["exclusive"] else "共有池·开放"}]
-        return {
-            "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
-            "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
-            "data_root": _pool_data_root(p), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
-            "online_hosts": online_cnt,
-            "state_text": p_state,
-            "gpus_text": _gpus_summary(all_gpus) if all_gpus else "-",
-            "tags": p_tags,
-        }
+def _pool_data_root(p: dict, full: dict) -> str | None:
+    for hid in list(p.get("active_hosts") or []) + list(p.get("hosts") or []):
+        hc_p = full.get(str(hid))
+        if hc_p and hc_p.get("data_root"):
+            return str(hc_p["data_root"])
+    return None
 
-    p_out = [_pool_row(p) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
+
+def _pool_row(p: dict, full: dict, snap_hosts: dict, who: U.Ident | None) -> dict:
+    act_ids = [str(x) for x in (p.get("active_hosts") or [])]
+    online_cnt = 0
+    all_gpus: list[dict] = []
+    has_snap = False
+    for pid_h in act_ids:
+        se_p = snap_hosts.get(pid_h)
+        if isinstance(se_p, dict):
+            has_snap = True
+            if not se_p.get("error") and worker_on(se_p):
+                online_cnt += 1
+                p_info = (se_p.get("status") or {}).get("info")
+                if isinstance(p_info, dict) and isinstance(p_info.get("gpus"), list):
+                    all_gpus.extend(p_info["gpus"])
+    if not act_ids:
+        p_state = "暂无在用主机"
+    elif has_snap:
+        p_state = f"{online_cnt}/{len(act_ids)} 在线"
+    else:
+        p_state = f"{len(act_ids)} 台在用"
+    p_tags = [{"k": "pool", "text": "共有池·独占" if p["exclusive"] else "共有池·开放"}]
+    return {
+        "id": p["id"], "host_id": p["host_id"], "label": p["label"], "hosts": p["hosts"],
+        "active_hosts": p["active_hosts"], "exclusive": p["exclusive"], "worker_home": p["worker_home"],
+        "data_root": _pool_data_root(p, full), "user_root": QCTL.user_root_prefix_for(who, pool_cfg=p)[0],
+        "online_hosts": online_cnt,
+        "state_text": p_state,
+        "gpus_text": _gpus_summary(all_gpus) if all_gpus else "-",
+        "tags": p_tags,
+    }
+
+
+def hosts(who: U.Ident | None = None, project: str | None = None) -> dict:
+    """GET /api/hosts：用户级主机清单里的主机（labmon host list、labmon borrow 不给参数时列）。没有清单时 missing 是它的路径。
+    传了 project 时经唯一三层求值 projects.compute_scope(project, who=who) 过滤为该项目当前可用主机、共有算力池与借用机，并附 compute_scope 摘要（#357）。
+    管理员（或 who=None）默认排除他人私有的 member_auto 主机及其 home_with 引用（#236）；普通用户交由 serve.py 按 access 筛选本人可用主机（含本人 member_auto）。
+    worker_home 已补缺省值；home_with 是与它共用 worker_home 的别的在用主机（config.home_peers，#35 A；已归还或独立机为 []）。
+    每台主机附带服务端唯一实现 caps / tags（caps.host_tags）与实时状态/卡汇总；顶层 ephemeral_hosts 列出当前用户可见的在线临时实例（不依赖 hosts.toml，#690 U9 / S4）。
+    同时返回分类字段与托管公钥指纹（绝不返回私钥路径或原文）。"""
+    snap_raw = snapshot() or {}
+    eph_out = _ephemeral_host_rows(who, snap_raw, project=project)
+    hf = hosts_file()
+    if not hf.exists():
+        res = {"missing": str(hf), "hosts": [], "pools": [], "ephemeral_hosts": eph_out}
+        if project:
+            res["project"] = project
+            res["compute_scope"] = PJ.compute_view(project, who=who, hosts=[], pool_map={})
+        return res
+    filter_other = who is None or who.role == "admin"
+    act_all = active_hosts()
+    act = own_hosts(who, hosts=act_all) if filter_other else act_all
+    full = {str(h["id"]): h for h in all_hosts()}
+    try:
+        pm = pools()
+    except ConfigError:
+        pm = {}
+    scope = PJ.compute_scope(project, who=who, hosts=act_all, pool_map=pm) if project else None
+    if scope is not None:
+        act = [h for h in act if str(h.get("id")) in scope["hosts"]]
+    snap_hosts = {str(e["id"]): e for e in snap_raw.get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+    out = _configured_host_rows(who, act, full, pm, scope, filter_other, snap_raw, snap_hosts)
+    p_out = [_pool_row(p, full, snap_hosts, who) for p in pm.values() if scope is None or p["id"] in scope["pools"]]
 
     res = {"missing": None, "hosts": out, "pools": p_out, "ephemeral_hosts": eph_out}
     if scope is not None:
@@ -507,6 +515,208 @@ def override(verb: str, target: str, host_ids: list[str] | None, until: float | 
     return o.done(rc)
 
 
+def _worker_domain_home(sub: str, rest: list[str], project: str | None) -> str:
+    # 一个项目的域只在一块盘上（pool.domain_home）：add 新登记只落在那块盘，rm 撤那块盘上的；rm 没带 --project 按看板上这条域登记的项目定
+    pj, sn = project, snapshot()
+    if not pj:
+        ps = U.reg_projects(sn, rest[0], rest[1], DOMAIN) - {None, ""}
+        if len(ps) != 1:
+            raise ConfigError(f"域 {DOMAIN} 下" + (f"清单 {rest[0]}/{rest[1]} 登记在几个项目名下（{'、'.join(sorted(ps))}）" if ps
+                                                   else f"看板上没有清单 {rest[0]}/{rest[1]} 的登记") + "：带上 --project <项目>")
+        pj = next(iter(ps))
+    return P.domain_home(pj, new=sub == "add", root=rest[0], jobs=rest[1], snap=sn)
+
+
+def _worker_pool_clean(pcfg: dict, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may, *,
+                       cache: bool, scratch: bool, dry_run: bool, yes: bool) -> dict:
+    if rest:
+        return usage("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
+    proj = (project or "").strip() or None
+    if own or (who is not None and who.role != "admin"):
+        if not proj:
+            raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
+        if who is not None:
+            U.need_project(who, proj)
+    active = [str(x) for x in (pcfg.get("active_hosts") or []) if may is None or may(str(x))]
+    if not active:
+        return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有可用的在用主机\n"}
+    yes_eff = bool(yes and not dry_run)
+    if yes_eff:
+        LS.need("worker clean")
+    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
+    cands = sorted(
+        active,
+        key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
+    )
+    lines, fail_rcs, ok_cnt = [], [], 0
+    for via in cands:
+        h_rc, h_out = W.run_out(
+            "clean", via, [], project=proj,
+            cache=cache, scratch=scratch, dry_run=dry_run, yes=yes_eff,
+        )
+        body = (h_out or "").strip()
+        if h_rc == 0:
+            ok_cnt += 1
+            lines.append(f"[{via}] {body or '完成'}")
+        elif h_rc == 255:
+            fail_rcs.append(h_rc)
+            lines.append(f"[{via}] 不可达，已跳过（{body or '主机不可达'}）")
+        else:
+            fail_rcs.append(h_rc)
+            lines.append(f"[{via}] 清理失败（退出码 {h_rc}）：{body or f'退出码 {h_rc}'}")
+    non_unreach = [x for x in fail_rcs if x != 255]
+    rc = (fail_rcs[0] if fail_rcs else 3) if ok_cnt == 0 else (non_unreach[0] if non_unreach else 0)
+    return {"rc": rc, "out": ("\n".join(lines) + "\n") if lines else "", "err": ""}
+
+
+def _worker_pool_fit(pcfg: dict, rest: list[str], project: str | None, lst: bool, who: U.Ident | None) -> dict:
+    if not lst:
+        return usage(f"算力池评估请用：labmon worker fit {pcfg['host_id']} ROOT JOBS --list --project <项目>")
+    if not pcfg["active_hosts"]:
+        return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机\n"}
+    if project and (reason := unknown_project(project, require=False)):
+        return usage(reason)
+    # 优先选全局快照里在线且 worker 运行中的池主机；仅 SSH 不可达（rc == 255）时回退其余在用主机，业务错立即返回
+    snap_hosts = {e.get("id"): e for e in (snapshot() or {}).get("hosts") or []}
+    cands = sorted(
+        pcfg["active_hosts"],
+        key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
+    )
+    hosts_arg = ",".join(pcfg["active_hosts"])
+    fit_fence: dict = {}
+    if len(rest) == 2:
+        QCTL.check_queue_path(rest[0], rest[1])
+        QCTL.check_user_root_fence(who, rest[0], pcfg)
+        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=pcfg)
+        if uf:
+            fit_fence = {"user_fence": uf, "user_fence_child": uf_child}
+    rc, out = 3, ""
+    for via in cands:
+        rc, out = W.run_out("fit", via, rest, project=project, list=True, hosts=hosts_arg, **fit_fence)
+        if rc != 255:
+            break
+    return {"rc": rc, "out": out, "err": ""}
+
+
+def _worker_pool(sub: str, hid: str, rest: list[str], project: str | None, own: bool, who: U.Ident | None, may, lst: bool, *,
+                 cache: bool, scratch: bool, dry_run: bool, yes: bool) -> dict | tuple[str, str | None]:
+    """池内直接处理的动作返回响应，登记与撤登记返回目标主机和代办目录。"""
+    rm_home = None
+    if sub not in ("add", "rm", "status", "fit", "clean"):
+        return usage(f"算力池入口只支持 worker add / rm / status / fit --list / clean（不支持 worker {sub}）")
+    pcfg, res_err = None, None
+    try:
+        pcfg = resolve_pool(hid, who=who)
+    except ConfigError as e:
+        if sub != "rm":
+            raise
+        res_err = e
+    if pcfg is None:
+        if sub == "rm" and len(rest) == 2:
+            pid = pool_id_of(hid)
+            target_h = P.locate(rest[0], rest[1], pid=pid)
+            rm_home = P.reg_home(target_h, rest[0], rest[1])
+            if res_err is not None and not rm_home and is_pool_id(target_h):
+                raise res_err
+            hid = target_h
+        elif res_err is not None:
+            raise res_err
+        elif who is not None and who.role != "admin":
+            return {"rc": 3, "out": "", "err": f"[labmon] 你没有使用算力池 {hid} 的权限或尚未配置可用算力池\n"}
+        else:
+            return {"rc": 3, "out": "", "err": "[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）\n"}
+    else:
+        if sub == "status":
+            projs = (U.access(who).projects if own else U.admin_projects(who)) if who else None
+            return {"rc": 0, "out": P.status_text(pcfg, snapshot(), own=own, projects=projs), "err": ""}
+        if sub == "clean":
+            return _worker_pool_clean(pcfg, rest, project, own, who, may, cache=cache, scratch=scratch, dry_run=dry_run, yes=yes)
+        if sub == "fit":
+            return _worker_pool_fit(pcfg, rest, project, lst, who)
+        if sub == "rm" and len(rest) == 2:
+            hid = P.locate(rest[0], rest[1], pid=pcfg["id"])
+            rm_home = P.reg_home(hid, rest[0], rest[1]) or (pcfg.get("worker_home") if hid == pcfg["host_id"] else None)
+        else:
+            hid = pcfg["host_id"]
+    return hid, rm_home
+
+
+def _worker_add_error(hid: str, who: U.Ident | None, project: str | None) -> dict | None:
+    if ep := P.exclusive_pool(hid):
+        return {"rc": 2, "out": "",
+                "err": f"[labmon] 主机 {hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），禁止直接登记到单台；"
+                       f"请改用：labmon worker add {ep['host_id']} ROOT JOBS --project <项目>"
+                       "（如需允许直投，在 hosts.toml 对应池下设 exclusive = false）\n"}
+    hc = next((h for h in active_hosts() if str(h["id"]) == str(hid)), None)
+    if hc and is_other_private_host(hc, who):
+        holder = hc.get("member_holder") or host_owner(hc) or "他人"
+        return {"rc": 2, "out": "",
+                "err": f"[labmon] 主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用\n"}
+    if hc and is_personal_host(hc) and project:
+        from . import overview as O
+        allowed = O._host_allowed_projects(hc)
+        if allowed is not None and project not in allowed:
+            return {"rc": 2, "out": "",
+                    "err": f"[labmon] 主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}\n"}
+    return None
+
+
+def _worker_queue_fence(sub: str, hid: str, rest: list[str], project: str | None, who: U.Ident | None,
+                        lst: bool, rm_home: str | None) -> tuple[dict, dict | None, dict | None]:
+    """核对清单路径与项目归属，保留登记时要用的池或主机配置。"""
+    add_fence: dict = {}
+    add_pool, add_host_cfg = None, None
+    if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
+        QCTL.check_queue_path(rest[0], rest[1])
+        target_pool = QCTL.pool_for_target(hid, who=who)
+        if sub == "add" and project:
+            if hid == DOMAIN:
+                t_home, t_sa = rm_home, False
+            elif target_pool and (is_entry(hid)):
+                add_pool = target_pool
+                t_home, t_sa = target_pool.get("worker_home"), False
+            else:
+                add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None) or EP.active_agent_host(str(hid))
+                t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
+                t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
+            QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
+        QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, require_child=(sub == "add"))
+        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
+        if uf:
+            add_fence = {"user_fence": uf, "user_fence_child": bool(uf_child or sub == "add")}
+    return add_fence, add_pool, add_host_cfg
+
+
+def _worker_record_reg(hid: str, rest: list[str], project: str, stop: str | None, rm_home: str | None,
+                       add_pool: dict | None, add_host_cfg: dict | None, par_val: int | None) -> dict | None:
+    """在登记锁内记录清单，按需返回锁外设置并行度用的快照。"""
+    par_snap = None
+    dom = hid == DOMAIN
+    want_pool = add_pool is not None or dom
+    if par_val is not None:
+        sn0 = snapshot()
+        par_snap = {
+            **(sn0 if isinstance(sn0, dict) else {}),
+            "regs": [{**x, "queues": list(x.get("queues") or [])} if isinstance(x, dict) else x
+                     for x in (sn0 or {}).get("regs") or []],
+        }
+    QCTL.record_reg(
+        par_snap,
+        host=hid,
+        root=rest[0],
+        jobs=rest[1],
+        project=project,
+        home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
+        standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared"),
+        label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
+        is_pool=want_pool,
+        pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
+        platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
+        stop=stop,
+    )
+    return par_snap
+
+
 def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project: str | None = None, stop: str | None = None, own: bool = False,
            lst: bool = False, may=None, who: U.Ident | None = None, *,
            par=None, cache: bool = False, scratch: bool = False, dry_run: bool = False, yes: bool = False) -> dict:
@@ -537,114 +747,13 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and not project:
                 return usage(f"登记到域 {DOMAIN} 要带 --project <项目>：清单登记在这个项目所在的共享盘上，由它可用算力里那几台逐行认领")
             if len(rest) == 2:
-                # 一个项目的域只在一块盘上（pool.domain_home）：add 新登记只落在那块盘，rm 撤那块盘上的；rm 没带 --project 按看板上这条域登记的项目定
-                pj, sn = project, snapshot()
-                if not pj:
-                    ps = U.reg_projects(sn, rest[0], rest[1], DOMAIN) - {None, ""}
-                    if len(ps) != 1:
-                        raise ConfigError(f"域 {DOMAIN} 下" + (f"清单 {rest[0]}/{rest[1]} 登记在几个项目名下（{'、'.join(sorted(ps))}）" if ps
-                                                               else f"看板上没有清单 {rest[0]}/{rest[1]} 的登记") + "：带上 --project <项目>")
-                    pj = next(iter(ps))
-                rm_home = P.domain_home(pj, new=sub == "add", root=rest[0], jobs=rest[1], snap=sn)
+                rm_home = _worker_domain_home(sub, rest, project)
         elif is_entry(hid):
-            if sub not in ("add", "rm", "status", "fit", "clean"):
-                return usage(f"算力池入口只支持 worker add / rm / status / fit --list / clean（不支持 worker {sub}）")
-            pcfg, res_err = None, None
-            try:
-                pcfg = resolve_pool(hid, who=who)
-            except ConfigError as e:
-                if sub != "rm":
-                    raise
-                res_err = e
-            if pcfg is None:
-                if sub == "rm" and len(rest) == 2:
-                    pid = pool_id_of(hid)
-                    target_h = P.locate(rest[0], rest[1], pid=pid)
-                    rm_home = P.reg_home(target_h, rest[0], rest[1])
-                    if res_err is not None and not rm_home and is_pool_id(target_h):
-                        raise res_err
-                    hid = target_h
-                elif res_err is not None:
-                    raise res_err
-                elif who is not None and who.role != "admin":
-                    return {"rc": 3, "out": "", "err": f"[labmon] 你没有使用算力池 {hid} 的权限或尚未配置可用算力池\n"}
-                else:
-                    return {"rc": 3, "out": "", "err": "[labmon] 主机清单（hosts.toml）尚未配置共有型算力池（[pools.<id>]）\n"}
-            else:
-                if sub == "status":
-                    projs = (U.access(who).projects if own else U.admin_projects(who)) if who else None
-                    return {"rc": 0, "out": P.status_text(pcfg, snapshot(), own=own, projects=projs), "err": ""}
-                if sub == "clean":
-                    if rest:
-                        return usage("worker clean 不接受额外位置参数：labmon worker clean <主机|pool[:<池id>]> [--project <项目 id>] [--cache] [--scratch] [--yes]")
-                    proj = (project or "").strip() or None
-                    if own or (who is not None and who.role != "admin"):
-                        if not proj:
-                            raise U.Denied(403, "普通用户运行 worker clean 必须通过 --project 指定自己的项目")
-                        if who is not None:
-                            U.need_project(who, proj)
-                    active = [str(x) for x in (pcfg.get("active_hosts") or []) if may is None or may(str(x))]
-                    if not active:
-                        return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有可用的在用主机\n"}
-                    yes_eff = bool(yes and not dry_run)
-                    if yes_eff:
-                        LS.need("worker clean")
-                    snap_hosts = {str(e.get("id")): e for e in (snapshot() or {}).get("hosts") or []}
-                    cands = sorted(
-                        active,
-                        key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
-                    )
-                    lines, fail_rcs, ok_cnt = [], [], 0
-                    for via in cands:
-                        h_rc, h_out = W.run_out(
-                            "clean", via, [], project=proj,
-                            cache=cache, scratch=scratch, dry_run=dry_run, yes=yes_eff,
-                        )
-                        body = (h_out or "").strip()
-                        if h_rc == 0:
-                            ok_cnt += 1
-                            lines.append(f"[{via}] {body or '完成'}")
-                        elif h_rc == 255:
-                            fail_rcs.append(h_rc)
-                            lines.append(f"[{via}] 不可达，已跳过（{body or '主机不可达'}）")
-                        else:
-                            fail_rcs.append(h_rc)
-                            lines.append(f"[{via}] 清理失败（退出码 {h_rc}）：{body or f'退出码 {h_rc}'}")
-                    non_unreach = [x for x in fail_rcs if x != 255]
-                    rc = (fail_rcs[0] if fail_rcs else 3) if ok_cnt == 0 else (non_unreach[0] if non_unreach else 0)
-                    return {"rc": rc, "out": ("\n".join(lines) + "\n") if lines else "", "err": ""}
-                if sub == "fit":
-                    if not lst:
-                        return usage(f"算力池评估请用：labmon worker fit {pcfg['host_id']} ROOT JOBS --list --project <项目>")
-                    if not pcfg["active_hosts"]:
-                        return {"rc": 3, "out": "", "err": f"[labmon] 算力池「{pcfg['label']}」（{pcfg['host_id']}）目前没有在用主机\n"}
-                    if project and (reason := unknown_project(project, require=False)):
-                        return usage(reason)
-                    # 优先选全局快照里在线且 worker 运行中的池主机；仅 SSH 不可达（rc == 255）时回退其余在用主机，业务错立即返回
-                    snap_hosts = {e.get("id"): e for e in (snapshot() or {}).get("hosts") or []}
-                    cands = sorted(
-                        pcfg["active_hosts"],
-                        key=lambda h: 0 if (snap_hosts.get(h) and not snap_hosts[h].get("error") and snap_hosts[h].get("worker_up")) else 1,
-                    )
-                    hosts_arg = ",".join(pcfg["active_hosts"])
-                    fit_fence: dict = {}
-                    if len(rest) == 2:
-                        QCTL.check_queue_path(rest[0], rest[1])
-                        QCTL.check_user_root_fence(who, rest[0], pcfg)
-                        uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=pcfg)
-                        if uf:
-                            fit_fence = {"user_fence": uf, "user_fence_child": uf_child}
-                    rc, out = 3, ""
-                    for via in cands:
-                        rc, out = W.run_out("fit", via, rest, project=project, list=True, hosts=hosts_arg, **fit_fence)
-                        if rc != 255:
-                            break
-                    return {"rc": rc, "out": out, "err": ""}
-                if sub == "rm" and len(rest) == 2:
-                    hid = P.locate(rest[0], rest[1], pid=pcfg["id"])
-                    rm_home = P.reg_home(hid, rest[0], rest[1]) or (pcfg.get("worker_home") if hid == pcfg["host_id"] else None)
-                else:
-                    hid = pcfg["host_id"]
+            result = _worker_pool(sub, hid, rest, project, own, who, may, lst,
+                                  cache=cache, scratch=scratch, dry_run=dry_run, yes=yes)
+            if isinstance(result, dict):
+                return result
+            hid, rm_home = result
         else:
             feat = "worker_ctrl" if sub in ("start", "stop", "limit") else "queue"
             if why := U.check_host_feature(hid, feat, who=who):
@@ -665,45 +774,13 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                     out = out.rstrip("\n") + "\n" + extra
                 return {"rc": 0, "out": out, "err": ""}
             if sub == "add":
-                if ep := P.exclusive_pool(hid):
-                    return {"rc": 2, "out": "",
-                            "err": f"[labmon] 主机 {hid} 属于独占共有算力池「{ep['label']}」（{ep['host_id']}），禁止直接登记到单台；"
-                                   f"请改用：labmon worker add {ep['host_id']} ROOT JOBS --project <项目>"
-                                   "（如需允许直投，在 hosts.toml 对应池下设 exclusive = false）\n"}
-                hc = next((h for h in active_hosts() if str(h["id"]) == str(hid)), None)
-                if hc and is_other_private_host(hc, who):
-                    holder = hc.get("member_holder") or host_owner(hc) or "他人"
-                    return {"rc": 2, "out": "",
-                            "err": f"[labmon] 主机 {hid} 是 {holder} 的个人私有主机，不能给他人项目使用\n"}
-                if hc and is_personal_host(hc) and project:
-                    from . import overview as O
-                    allowed = O._host_allowed_projects(hc)
-                    if allowed is not None and project not in allowed:
-                        return {"rc": 2, "out": "",
-                                "err": f"[labmon] 主机 {hid} 仅限机主及已授权成员名下的项目使用，不能登记项目 {project}\n"}
+                error = _worker_add_error(hid, who, project)
+                if error is not None:
+                    return error
         if sub == "add" and project:
             if err := PJ.check_compute_target(project, hid, who=who):
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
-        add_fence: dict = {}
-        add_pool, add_host_cfg = None, None
-        if (sub == "add" or (sub == "fit" and lst)) and len(rest) == 2:
-            QCTL.check_queue_path(rest[0], rest[1])
-            target_pool = QCTL.pool_for_target(hid, who=who)
-            if sub == "add" and project:
-                if hid == DOMAIN:
-                    t_home, t_sa = rm_home, False
-                elif target_pool and (is_entry(hid)):
-                    add_pool = target_pool
-                    t_home, t_sa = target_pool.get("worker_home"), False
-                else:
-                    add_host_cfg = next((h for h in all_hosts() if str(h.get("id")) == str(hid)), None) or EP.active_agent_host(str(hid))
-                    t_home = add_host_cfg.get("worker_home") if add_host_cfg else None
-                    t_sa = bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared")
-                QCTL.check_cross_project(rest[0], rest[1], project, snapshot(), home=t_home, host=hid, standalone=t_sa)
-            QCTL.check_user_root_fence(who, rest[0], target_pool, hid=hid, project=project, require_child=(sub == "add"))
-            uf, _, uf_child = QCTL.user_root_prefix_for(who, pool_cfg=target_pool, hid=hid, project=project)
-            if uf:
-                add_fence = {"user_fence": uf, "user_fence_child": bool(uf_child or sub == "add")}
+        add_fence, add_pool, add_host_cfg = _worker_queue_fence(sub, hid, rest, project, who, lst, rm_home)
         par_snap: dict | None = None
         with PJ._reg_locked() if sub == "add" else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
@@ -719,29 +796,7 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
             if sub == "add" and rc != 0:
                 QCTL.raise_add_conflict(out)
             if sub == "add" and rc == 0 and len(rest) == 2 and project:
-                dom = hid == DOMAIN
-                want_pool = add_pool is not None or dom
-                if par_val is not None:
-                    sn0 = snapshot()
-                    par_snap = {
-                        **(sn0 if isinstance(sn0, dict) else {}),
-                        "regs": [{**x, "queues": list(x.get("queues") or [])} if isinstance(x, dict) else x
-                                 for x in (sn0 or {}).get("regs") or []],
-                    }
-                QCTL.record_reg(
-                    par_snap,
-                    host=hid,
-                    root=rest[0],
-                    jobs=rest[1],
-                    project=project,
-                    home=(rm_home if dom else add_pool.get("worker_home") if add_pool else (add_host_cfg.get("worker_home") if add_host_cfg else None)),
-                    standalone=False if want_pool else bool(add_host_cfg and host_caps(add_host_cfg).home[0] != "shared"),
-                    label=(DOMAIN_LABEL if dom else add_pool["label"] if add_pool else ((add_host_cfg.get("label") if add_host_cfg else None) or hid)),
-                    is_pool=want_pool,
-                    pool_id=(DOMAIN if dom else add_pool["id"] if add_pool else None),
-                    platform_pool=(None if want_pool else (add_host_cfg.get("platform_pool") if add_host_cfg else None)),
-                    stop=stop,
-                )
+                par_snap = _worker_record_reg(hid, rest, project, stop, rm_home, add_pool, add_host_cfg, par_val)
         if sub == "add" and rc == 0 and len(rest) == 2 and project and par_val is not None:
             try:
                 par_res = QCTL.set_par(who, project, hid, rest[1], par_val, root=rest[0], snap=par_snap)
@@ -1015,36 +1070,7 @@ def _colab_budget_lines(o: Out, b: dict, now: float) -> None:
         o.p("  " + dt)
 
 
-def status(pid: str, glob: dict | None = None, now: float | None = None, *,
-           viewer: str | None = None, raw_glob: dict | None = None) -> dict:
-    """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
-    排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
-    raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
-    viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
-    快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是项目快照原样（没有为 None）。"""
-    now = time.time() if now is None else now
-    o = Out()
-    gone = PJ.archived_msg(pid)
-    if gone:
-        o.p(f"[labmon] {gone}")
-    snap = load_json(PJ.out_dir(pid) / "snapshot.json", None)
-    if not snap:
-        o.p(f"[labmon] 项目 {pid} 的第一次采集还没完成，过一两分钟再看")
-        return o.done(0, data=None)
-    age = now - (snap.get("generated") or now)
-    stale = (snap.get("thresholds") or {}).get("stale_s")
-    head = f"[labmon] {snap.get('title') or pid}（{pid}）快照 {fmt_time(snap.get('generated') or now)}（{fmt_dur(age)}前）"
-    if stale and age > stale:
-        head += "：看板没在采集，告诉用户（会话不重启看板）"
-    if snap.get("all_done_ts"):
-        head += f"；预计全部跑完 {fmt_time(snap['all_done_ts'])}"
-    elif any(ln.get("prep") and ln.get("unfinished") and not ln.get("paused") for ln in snap.get("lanes") or []):
-        head += "；临时主机还在准备，全部跑完时刻暂不推演"   # #576：准备期完成时刻未知
-    if snap.get("no_work_since"):
-        head += f"；暂时没实验（{fmt_time(snap['no_work_since'])} 起）"
-    o.p(head)
-    if (snap.get("lan") or {}).get("ok") is False:
-        o.p("  看板那台此刻不在内网：数据是离开前的")
+def _status_hosts(o: Out, pid: str, snap: dict, glob: dict | None) -> None:
     o.p("主机：")
     g_hosts = {e.get("id"): e for e in (glob or {}).get("hosts") or [] if e.get("id")}
     wst = {hid: e.get("status") for hid, e in g_hosts.items() if e.get("worker_up")}   # worker 不在时状态是旧的，不报保活
@@ -1109,9 +1135,9 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
                 else f"意外离线：{h.get('error') or '离线'}"
             when = f"，{fmt_time(h['down_at'])} 结束" if h.get("down_at") else ""
             o.p(f"  {h.get('spec') or EP.spec_of(h.get('accel'))}（{h['id']}）：{st}{when}")
-    cb = EP.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
-    if cb:
-        _colab_budget_lines(o, cb, now)
+
+
+def _status_lanes(o: Out, snap: dict) -> dict:
     lanes = {ln["id"]: ln for ln in snap.get("lanes") or []}
     o.p("车道：")
     active_lanes = [ln for ln in lanes.values() if not ln.get("done_lane")]
@@ -1125,6 +1151,10 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
         o.p(f"  {_lane_name(ln)}：{cnt}{end}" + (f"；{why}" if why else ""))
     if done_lanes and len(show_lanes) < len(lanes):
         o.p(f"  另有 {len(done_lanes)} 条已跑完的车道（共 {sum(ln.get('total', 0) for ln in done_lanes)} 个任务，不占车道编号）")
+    return lanes
+
+
+def _status_jobs(o: Out, pid: str, snap: dict, lanes: dict, now: float, glob: dict | None, raw_glob: dict | None) -> None:
     jobs = snap.get("jobs") or []
 
     def _job_host(j: dict) -> str | None:
@@ -1213,6 +1243,44 @@ def status(pid: str, glob: dict | None = None, now: float | None = None, *,
                 + (f"：{j['last_line']}" if j.get("last_line") else "") + (f"；日志 {log}" if log else ""))
             if (art_s := _art_line(j)):
                 o.p(f"      产物：{art_s}")
+
+
+def status(pid: str, glob: dict | None = None, now: float | None = None, *,
+           viewer: str | None = None, raw_glob: dict | None = None) -> dict:
+    """labmon status（#52、#902）：项目快照（docs/schema.md）排成几段：各主机与卡、Colab 额度、各车道、运行中（进度、预计结束、此刻 CPU、日志最后一行）、
+    排队的预计开始、最近失败、计划项、此刻的告警。glob：看的人能看的全局快照（users.view 过的），取各主机的保活与 CPU 配额（worker 状态，ka_lines、cpu_line）；
+    raw_glob：可选未裁剪全局快照，仅用于按 r['project'] == pid 提取本项目自身在跑任务的实时 CPU 核数（解决删池/退池后无单机权限的普通用户漏显核数，绝不暴露他项或未授权主机信息）。
+    viewer：看的人的账号；是项目主人本人时才写「Colab 额度」段（ephemeral.colab_budget，#700；与 my_colab 只本人可见同口径）。
+    快照还没有：rc 0、一句话；已归档的另写那句（projects.archived_msg）。data 是项目快照原样（没有为 None）。"""
+    now = time.time() if now is None else now
+    o = Out()
+    gone = PJ.archived_msg(pid)
+    if gone:
+        o.p(f"[labmon] {gone}")
+    snap = load_json(PJ.out_dir(pid) / "snapshot.json", None)
+    if not snap:
+        o.p(f"[labmon] 项目 {pid} 的第一次采集还没完成，过一两分钟再看")
+        return o.done(0, data=None)
+    age = now - (snap.get("generated") or now)
+    stale = (snap.get("thresholds") or {}).get("stale_s")
+    head = f"[labmon] {snap.get('title') or pid}（{pid}）快照 {fmt_time(snap.get('generated') or now)}（{fmt_dur(age)}前）"
+    if stale and age > stale:
+        head += "：看板没在采集，告诉用户（会话不重启看板）"
+    if snap.get("all_done_ts"):
+        head += f"；预计全部跑完 {fmt_time(snap['all_done_ts'])}"
+    elif any(ln.get("prep") and ln.get("unfinished") and not ln.get("paused") for ln in snap.get("lanes") or []):
+        head += "；临时主机还在准备，全部跑完时刻暂不推演"   # #576：准备期完成时刻未知
+    if snap.get("no_work_since"):
+        head += f"；暂时没实验（{fmt_time(snap['no_work_since'])} 起）"
+    o.p(head)
+    if (snap.get("lan") or {}).get("ok") is False:
+        o.p("  看板那台此刻不在内网：数据是离开前的")
+    _status_hosts(o, pid, snap, glob)
+    cb = EP.colab_budget(pid, snap, now) if viewer and viewer == U.owner_of(pid) else None
+    if cb:
+        _colab_budget_lines(o, cb, now)
+    lanes = _status_lanes(o, snap)
+    _status_jobs(o, pid, snap, lanes, now, glob, raw_glob)
     groups = snap.get("groups") or []
     if groups:
         o.p("计划项：")
