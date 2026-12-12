@@ -42,6 +42,8 @@ while True:
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "ka.sh 读 /proc/<pid>/cwd、用 flock 与 setsid：只在 Linux 上跑")
 class KaTest(LargeTest):
+    REQUIRES = frozenset({"bash", "posix"})
+
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.d = d = Path(self.td.name).resolve()

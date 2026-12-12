@@ -850,6 +850,8 @@ class EphemeralCapsTest(_CapsFixture, MediumTest):
 
 
 class HostCapsRenderTest(_CapsFixture, LargeTest):
+    REQUIRES = frozenset({"node"})
+
     def test_ephemeral_ended_entry_caps_and_frontend_render(self):
         """回归（#723 Codex P1）：真实 ephemeral._ended_entry() 必须附带 caps/tags，经前端 hostState/ephEndedRows 正确渲染「已释放」而非「worker 不在」。"""
 
