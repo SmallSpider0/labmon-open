@@ -622,16 +622,7 @@ def pool_gpu_stats(hviews: list[dict]) -> dict:
     return {"max_free_gpus": max_free, "gpu_specs": specs}
 
 
-def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
-                      hviews: list[dict] | None = None, now: float | None = None) -> tuple[list[dict], int]:
-    """汇总共有算力池 pid 的池级去重排队列表（唯一实现，#859）：
-    - 合并两类来源：
-      1) 池共享清单待认领任务（同一 (project, 规范清单路径, name) 全池去重只保留 1 行；优先取积压推演机 fc 的排位、
-         预计落机主机 est_host 与预计开跑 start，并合入尚未进 waiting 但已在 todo/plan 中的待认领积压行，排除 running/frozen/verify）；
-      2) 直投池内单台成员机的等待任务（标明绑定主机 host）；
-    - 按「已排位（屏障优先 → pos.n）→ 有推演时刻的积压 → 其余积压/等待 → 被阻塞/异常/暂停项」稳定排序，
-      为正常排队项编池级顺位 pool_rank，并在超 POOL_QUEUE_ITEMS_MAX 时截留返回 (items, total_n)。"""
-    pool_hosts = [str(h) for h in pcfg.get("hosts") or []]
+def _pool_known_links(by_host: dict) -> set[str]:
     known_links: set[str] = set()
     for e in by_host.values():
         st = (e or {}).get("status")
@@ -645,91 +636,104 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
         known_links |= set(PJ.project_ids())
     except Exception:  # noqa: BLE001 — 单测或未初始化项目库时优雅回退
         pass
+    return known_links
 
-    # 1. 识别本池活跃消费者、积压推演机 fc、共享清单路径集、正在跑/冻结/待核验集合
-    shared_pks: set[str] = set()
-    other_shared_pks: set[str] = set()
-    for x in regs or []:
-        is_this_pool = x.get("host") == pcfg["host_id"]
-        for q in x.get("queues") or []:
-            if isinstance(q, dict) and q.get("shared") and q.get("root") and q.get("jobs"):
-                pk = _list_pk(q["root"], q["jobs"])
-                if not pk:
-                    continue
-                if is_this_pool or q.get("shared") == pid:
-                    shared_pks.add(pk)
-                else:
-                    other_shared_pks.add(pk)
 
-    consumers: list[tuple[str, dict]] = []
-    fc_hosts: set[str] = set()
-    run_pn_all: set[tuple[str, str]] = set()
-    run_pn_nopk: set[tuple[str, str]] = set()
-    run_pkn: set[tuple[str, str, str]] = set()
-    skip_pn_all: set[tuple[str, str]] = set()
-    skip_pn_nopk: set[tuple[str, str]] = set()
-    skip_pkn: set[tuple[str, str, str]] = set()
-    todo_held_seen: dict[tuple[str, str], list[str | None]] = {}
-    pool_host_set = set(pool_hosts)
-    for hid in sorted(by_host):
-        e = by_host.get(hid) or {}
-        st = e.get("status")
-        if not isinstance(st, dict):
-            continue
-        if hid in pool_host_set:
+class _PoolQueueIndex:
+    """单次汇总使用的共享清单、活跃消费者与任务状态索引。"""
+
+    def __init__(self, pid, pcfg, regs, by_host):
+        self.pid = pid
+        self.pool_hosts = [str(h) for h in pcfg.get("hosts") or []]
+        self.known_links = _pool_known_links(by_host)
+        self.shared_pks: set[str] = set()
+        self.other_shared_pks: set[str] = set()
+        self._registrations(pid, pcfg, regs)
+        self.consumers: list[tuple[str, dict]] = []
+        self.fc_hosts: set[str] = set()
+        self.run_pn_all: set[tuple[str, str]] = set()
+        self.run_pn_nopk: set[tuple[str, str]] = set()
+        self.run_pkn: set[tuple[str, str, str]] = set()
+        self.skip_pn_all: set[tuple[str, str]] = set()
+        self.skip_pn_nopk: set[tuple[str, str]] = set()
+        self.skip_pkn: set[tuple[str, str, str]] = set()
+        self.todo_held_seen: dict[tuple[str, str], list[str | None]] = {}
+        self.pool_host_set = set(self.pool_hosts)
+        self._scan_hosts(pid, by_host)
+
+    def _registrations(self, pid, pcfg, regs):
+        for x in regs or []:
+            is_this_pool = x.get("host") == pcfg["host_id"]
+            for q in x.get("queues") or []:
+                if isinstance(q, dict) and q.get("shared") and q.get("root") and q.get("jobs"):
+                    pk = _list_pk(q["root"], q["jobs"])
+                    if not pk:
+                        continue
+                    if is_this_pool or q.get("shared") == pid:
+                        self.shared_pks.add(pk)
+                    else:
+                        self.other_shared_pks.add(pk)
+
+    def _scan_hosts(self, pid, by_host):
+        for hid in sorted(by_host):
+            e = by_host.get(hid) or {}
+            st = e.get("status")
+            if not isinstance(st, dict):
+                continue
+            if hid in self.pool_host_set:
+                for sl in st.get("shared_lists") or []:
+                    if isinstance(sl, dict) and sl.get("pool") and sl.get("pool") != pid:
+                        pk = _list_pk(sl.get("root"), sl.get("jobs"))
+                        if pk:
+                            self.other_shared_pks.add(pk)
+                for ln in st.get("todo") or []:
+                    if isinstance(ln, dict) and ln.get("shared") and ln.get("shared") != pid:
+                        pk = _list_pk(ln.get("root"), ln.get("queue"))
+                        if pk:
+                            self.other_shared_pks.add(pk)
+            if e.get("error") or not e.get("worker_up"):
+                continue
+            if not consumes(st, pid):
+                continue
+            self.consumers.append((hid, st))
             for sl in st.get("shared_lists") or []:
-                if isinstance(sl, dict) and sl.get("pool") and sl.get("pool") != pid:
+                if isinstance(sl, dict) and sl.get("pool") == pid:
                     pk = _list_pk(sl.get("root"), sl.get("jobs"))
                     if pk:
-                        other_shared_pks.add(pk)
-            for ln in st.get("todo") or []:
-                if isinstance(ln, dict) and ln.get("shared") and ln.get("shared") != pid:
-                    pk = _list_pk(ln.get("root"), ln.get("queue"))
-                    if pk:
-                        other_shared_pks.add(pk)
-        if e.get("error") or not e.get("worker_up"):
-            continue
-        if not consumes(st, pid):
-            continue
-        consumers.append((hid, st))
-        for sl in st.get("shared_lists") or []:
-            if isinstance(sl, dict) and sl.get("pool") == pid:
-                pk = _list_pk(sl.get("root"), sl.get("jobs"))
+                        self.shared_pks.add(pk)
+                    if sl.get("fc"):
+                        self.fc_hosts.add(hid)
+            for j in st.get("running") or []:
+                if not isinstance(j, dict) or not j.get("name"):
+                    continue
+                p, n = str(j.get("project") or ""), str(j["name"])
+                self.run_pn_all.add((p, n))
+                pk = _list_pk(j.get("root"), j.get("queue"))
                 if pk:
-                    shared_pks.add(pk)
-                if sl.get("fc"):
-                    fc_hosts.add(hid)
-        for j in st.get("running") or []:
-            if not isinstance(j, dict) or not j.get("name"):
-                continue
-            p, n = str(j.get("project") or ""), str(j["name"])
-            run_pn_all.add((p, n))
-            pk = _list_pk(j.get("root"), j.get("queue"))
-            if pk:
-                run_pkn.add((p, pk, n))
-            else:
-                run_pn_nopk.add((p, n))
-        for ln in st.get("todo") or []:
-            if not isinstance(ln, dict) or ln.get("shared") != pid:
-                continue
-            p = str(ln.get("project") or "")
-            pk = _list_pk(ln.get("root"), ln.get("queue"))
-            if pk:
-                shared_pks.add(pk)
-            h_raw = ln.get("held")
-            todo_held_seen.setdefault((p, pk), []).append(str(h_raw) if h_raw else None)
-            for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ()):
-                sn = str(n)
-                skip_pn_all.add((p, sn))
-                if pk:
-                    skip_pkn.add((p, pk, sn))
+                    self.run_pkn.add((p, pk, n))
                 else:
-                    skip_pn_nopk.add((p, sn))
+                    self.run_pn_nopk.add((p, n))
+            for ln in st.get("todo") or []:
+                if not isinstance(ln, dict) or ln.get("shared") != pid:
+                    continue
+                p = str(ln.get("project") or "")
+                pk = _list_pk(ln.get("root"), ln.get("queue"))
+                if pk:
+                    self.shared_pks.add(pk)
+                h_raw = ln.get("held")
+                self.todo_held_seen.setdefault((p, pk), []).append(str(h_raw) if h_raw else None)
+                for n in list(ln.get("frozen") or ()) + list(ln.get("verify") or ()):
+                    sn = str(n)
+                    self.skip_pn_all.add((p, sn))
+                    if pk:
+                        self.skip_pkn.add((p, pk, sn))
+                    else:
+                        self.skip_pn_nopk.add((p, sn))
 
-    def _pool_lane_held(p: str, pk: str, fallback: str | None = None) -> str | None:
+    def _pool_lane_held(self, p: str, pk: str, fallback: str | None = None) -> str | None:
         """汇总多消费者对同一共享清单的 held 状态：仅清单级 paused（共享状态目录哨兵文件）单点即全池生效；
         单机/局部指令（pause / drain / deadline）仅当所有活跃消费者均被挡住时才算全池暂停。"""
-        vals = todo_held_seen.get((p, pk))
+        vals = self.todo_held_seen.get((p, pk))
         if not vals:
             return str(fallback) if fallback else None
         if "paused" in vals:
@@ -741,21 +745,25 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             return vals[0]
         return None
 
-    def _held_why(held_v: str) -> str:
-        if held_v == "paused":
-            return "清单已暂停（状态目录有 paused），恢复后继续认领"
-        if held_v == "pause":
-            return "项目已暂停，恢复后继续认领"
-        if held_v == "deadline":
-            return "临近截止时间，暂不放行新任务"
-        return "池内节点均已暂停放行，恢复后继续认领"
-
-    def _is_skipped(p: str, pk: str, n: str) -> bool:
+    def _is_skipped(self, p: str, pk: str, n: str) -> bool:
         if pk:
-            return (p, pk, n) in run_pkn or (p, pk, n) in skip_pkn or (p, n) in run_pn_nopk or (p, n) in skip_pn_nopk
-        return (p, n) in run_pn_all or (p, n) in skip_pn_all
+            return (p, pk, n) in self.run_pkn or (p, pk, n) in self.skip_pkn or (p, n) in self.run_pn_nopk or (p, n) in self.skip_pn_nopk
+        return (p, n) in self.run_pn_all or (p, n) in self.skip_pn_all
 
-    # 1.5 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）；
+
+def _held_why(held_v: str) -> str:
+    if held_v == "paused":
+        return "清单已暂停（状态目录有 paused），恢复后继续认领"
+    if held_v == "pause":
+        return "项目已暂停，恢复后继续认领"
+    if held_v == "deadline":
+        return "临近截止时间，暂不放行新任务"
+    return "池内节点均已暂停放行，恢复后继续认领"
+
+
+def _pool_gpu_classifier(index: _PoolQueueIndex, by_host, hviews, now):
+    pid = index.pid
+    # 计算池成员机与在线借用代领机的单机卡数能力，用于区分「全池无匹配卡数主机 (no_host)」与「匹配主机维护 (drain) / 离线 (offline)」（#889）；
     # 池外借用代领机与带受限 shared_scope 的主机按任务所属 project 经唯一 consumes(st, pid, project) 过滤，防跨项目能力误算
     now_ts = float(now) if now is not None else util.now()
     member_caps: list[tuple[str, int, bool, bool, dict | None]] = []
@@ -768,7 +776,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             st = e.get("status") if isinstance(e.get("status"), dict) else None
             member_caps.append((hid, int(hv.get("gpus") or 0), bool(hv.get("online")), bool(hv.get("drain")), st))
     else:
-        for hid in pool_hosts:
+        for hid in index.pool_hosts:
             e = by_host.get(hid) or {}
             st = e.get("status") if isinstance(e.get("status"), dict) else None
             online = bool(e and not e.get("error") and e.get("worker_up"))
@@ -776,8 +784,8 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             ng = len((((st or {}).get("info") or {}).get("gpus") or []))
             member_caps.append((hid, ng, online, drain, st))
     aid_caps: list[tuple[str, int, bool, dict]] = []
-    for hid, st in consumers:
-        if hid in pool_host_set:
+    for hid, st in index.consumers:
+        if hid in index.pool_host_set:
             continue
         ng = len(((st.get("info") or {}).get("gpus") or []))
         if ng > 0:
@@ -821,12 +829,16 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             return "no_host", f"全池无匹配卡数主机（需 {gpu_n} 卡，池内单机最多 {max(known_gpus)} 卡）"
         return None, None
 
+    return _classify_gpu_nofit
+
+
+def _pool_queue_plan(index: _PoolQueueIndex, by_host):
     # 2. 收集积压推演 plan 信息（优先积压推演机 fc，其次跨池/同盘域代理 fc，最后其余消费者）
     plan_shared: dict[tuple[str, str, str], dict] = {}
     lane_stuck: dict[tuple[str, str], str] = {}
-    ordered_consumers = sorted(consumers, key=lambda x: (0 if x[0] in fc_hosts else 1, x[0]))
-    if not fc_hosts:
-        cons_ids = {hid for hid, _ in consumers}
+    ordered_consumers = sorted(index.consumers, key=lambda x: (0 if x[0] in index.fc_hosts else 1, x[0]))
+    if not index.fc_hosts:
+        cons_ids = {hid for hid, _ in index.consumers}
         cons_homes = {eh for hid in cons_ids for eh in (CP.shared_home_of_entry(by_host.get(hid)),) if eh}
         proxies: list[tuple[str, dict]] = []
         for hid in sorted(by_host):
@@ -839,14 +851,14 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             eh = CP.shared_home_of_entry(e)
             if cons_homes and eh not in cons_homes:
                 continue
-            if any(isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("shared") == pid
+            if any(isinstance(ln, dict) and ln.get("fc") and ln.get("proxy") and ln.get("shared") == index.pid
                    for ln in (st.get("plan") or {}).get("lanes") or ()):
                 proxies.append((hid, st))
         ordered_consumers = proxies + ordered_consumers
     plan_seq = 0
     for hid, st in ordered_consumers:
         for ln in (st.get("plan") or {}).get("lanes") or []:
-            if not isinstance(ln, dict) or ln.get("shared") != pid:
+            if not isinstance(ln, dict) or ln.get("shared") != index.pid:
                 continue
             p = str(ln.get("project") or "")
             pk = _list_pk(ln.get("root"), ln.get("queue"))
@@ -870,7 +882,10 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     "queue": ln.get("queue"),
                     "order": plan_seq,
                 }
+    return ordered_consumers, plan_shared, lane_stuck, plan_seq
 
+
+def _pool_waiting(index: _PoolQueueIndex, by_host, ordered_consumers):
     # 3. 扫描池内成员主机与池外共享消费者（aid 借来代领机）的 waiting：
     #    - 正式成员机：在线时拆分 A 类（池共享清单，跨机去重）与 B 类（直投单机）；
     #      状态过期/异常（worker_up=False）但仍保留最后已知 status 时，不参与在线共享队列竞争，
@@ -878,13 +893,13 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
     #    - 池外共享消费者：仅在线时收集属于本池的 A 类共享等待项进 shared_cands，不收其非共享直投等待项。
     shared_cands: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
     direct_items: list[dict] = []
-    scan_wait_hosts = list(pool_hosts) + [hid for hid, _ in ordered_consumers if hid not in pool_host_set]
+    scan_wait_hosts = list(index.pool_hosts) + [hid for hid, _ in ordered_consumers if hid not in index.pool_host_set]
     for hid in scan_wait_hosts:
         e = by_host.get(hid) or {}
         st = e.get("status")
         if not isinstance(st, dict):
             continue
-        is_member = hid in pool_host_set
+        is_member = hid in index.pool_host_set
         online_ok = not e.get("error") and bool(e.get("worker_up"))
         if not is_member and not online_ok:
             continue
@@ -894,12 +909,12 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             p = str(w.get("project") or "")
             n = str(w["name"])
             pk = _list_pk(w.get("root"), w.get("queue"))
-            is_shared = (w.get("shared") == pid) or (bool(pk) and pk in shared_pks)
+            is_shared = (w.get("shared") == index.pid) or (bool(pk) and pk in index.shared_pks)
             if is_shared:
-                if not online_ok or _is_skipped(p, pk, n):
+                if not online_ok or index._is_skipped(p, pk, n):
                     continue
                 shared_cands.setdefault((p, pk, n), []).append((hid, w))
-            elif is_member and not w.get("shared") and not (pk and pk in other_shared_pks):
+            elif is_member and not w.get("shared") and not (pk and pk in index.other_shared_pks):
                 st_code = wait_state(w)
                 item = {
                     "kind": w.get("kind") or "queue",
@@ -907,7 +922,7 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     "name": n,
                     "root": w.get("root"),
                     "queue": w.get("queue"),
-                    "link": w.get("link") or (p if p in known_links else None),
+                    "link": w.get("link") or (p if p in index.known_links else None),
                     "host": hid,
                     "est_host": None,
                     "shared": None,
@@ -929,115 +944,113 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     **({"stale": True} if not online_ok else {}),
                 }
                 direct_items.append(item)
+    return shared_cands, direct_items
 
-    # 4. 合并 A 类池共享清单等待项（每个 dk 严格输出 1 行）
-    items: list[dict] = []
-    seen_shared: set[tuple[str, str, str]] = set()
-    for dk, cands in shared_cands.items():
-        p, pk, n = dk
-        seen_shared.add(dk)
 
-        def _cand_key(pair: tuple[str, dict]):
-            ch, cw = pair
-            pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
-            st_t = _num_or_none(cw.get("start"))
-            return (
-                shared_wait_tier(cw),
-                0 if cw.get("code") != "pool_hold_other" else 1,
-                0 if pos and pos.get("barrier") else 1,
-                0 if ch in pool_host_set else 1,
-                0 if ch in fc_hosts else 1,
-                pos.get("n", 10**9) if pos else 10**9,
-                st_t if st_t is not None else 1e18,
-                ch,
-            )
+def _shared_wait_item(index: _PoolQueueIndex, dk, cands, plan_shared, lane_stuck, _classify_gpu_nofit):
+    p, pk, n = dk
 
-        cands.sort(key=_cand_key)
-        rep_h, rep = cands[0]
-        pinfo = plan_shared.get(dk) or {}
-        active_cands = [pair for pair in cands if shared_wait_tier(pair[1]) <= 1] or cands
-        sinces = [v for _, cw in active_cands if (v := _num_or_none(cw.get("since"))) is not None]
-        since_v = min(sinces) if sinces else None
-        starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]
-        start_v = pinfo.get("t0") if pinfo.get("t0") is not None else (min(starts) if starts else None)
-        # 单机/局部指令（pause / drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
-        rep_held = rep.get("held")
-        local_only_held = (
-            rep_held in ("pause", "drain", "guest", "deadline")
-            and (p, pk) in todo_held_seen
-            and _pool_lane_held(p, pk) is None
+    def _cand_key(pair: tuple[str, dict]):
+        ch, cw = pair
+        pos = cw.get("pos") if isinstance(cw.get("pos"), dict) else None
+        st_t = _num_or_none(cw.get("start"))
+        return (
+            shared_wait_tier(cw),
+            0 if cw.get("code") != "pool_hold_other" else 1,
+            0 if pos and pos.get("barrier") else 1,
+            0 if ch in index.pool_host_set else 1,
+            0 if ch in index.fc_hosts else 1,
+            pos.get("n", 10**9) if pos else 10**9,
+            st_t if st_t is not None else 1e18,
+            ch,
         )
-        pos_v = None if local_only_held else (dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None)
-        est_host = pinfo.get("est_host")
-        if not est_host and not local_only_held and rep.get("code") != "pool_hold_other":
-            if (pos_v and pos_v.get("barrier")) or rep.get("code") in ("xhost_wait", "xgpu_wait"):
-                est_host = rep_h
-        gpu_n = waiting_gpu_n(rep)
-        if gpu_n is None:
-            gpu_n = pinfo.get("gpu_n")
-        excl = rep.get("excl") or pinfo.get("excl")
-        if local_only_held:
-            has_wait = bool(pinfo.get("wait"))
-            st_code = "dep" if has_wait else "backlog"
-            why_txt = "等待前置依赖完成" if has_wait else "共享队列待认领，按公平份额与空卡顺序自动认领"
-            item_held = None
-            item_dep = "wait" if has_wait else None
-            is_bl = True
-        else:
-            st_code = wait_state(rep)
-            why_txt = str(rep.get("why") or "")
-            item_held = rep_held
-            item_dep = rep.get("dep")
-            is_bl = False
-        nofit_reason = None
-        if item_held not in ("paused", "pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
-            nr, nr_why = _classify_gpu_nofit(gpu_n, p or rep.get("project"))
-            if nr is not None:
-                nofit_reason = nr
-                st_code = "nofit"
-                why_txt = nr_why or why_txt
-                is_bl = False
-                pos_v = None
-                est_host = None
-                start_v = None
-        item = {
-            "kind": rep.get("kind") or "queue",
-            "project": rep.get("project"),
-            "name": n,
-            "root": rep.get("root") or pinfo.get("root"),
-            "queue": rep.get("queue") or pinfo.get("queue"),
-            "link": rep.get("link") or (p if p in known_links else None),
-            "host": None,
-            "est_host": est_host,
-            "shared": pid,
-            "backlog": is_bl,
-            "gpu_n": gpu_n,
-            "excl": excl,
-            "est": rep.get("est"),
-            "cpus": rep.get("cpus"),
-            "io": rep.get("io"),
-            "cpu_wait": rep.get("cpu_wait"),
-            "miss": False if local_only_held else bool(rep.get("miss")),
-            "held": item_held,
-            "dep": item_dep,
-            "pos": pos_v,
-            "state": st_code,
-            **({"nofit_reason": nofit_reason} if nofit_reason else {}),
-            "why": why_txt,
-            "since": None if local_only_held else since_v,
-            "start": start_v,
-            **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
-            "_ord": pinfo.get("order", 10**9),
-        }
-        items.append(item)
 
-    # 5. 合入尚未进 waiting 的共享清单待认领积压行（先按 plan_shared 推演顺序，再补 todo 中未排出的行）
+    cands.sort(key=_cand_key)
+    rep_h, rep = cands[0]
+    pinfo = plan_shared.get(dk) or {}
+    active_cands = [pair for pair in cands if shared_wait_tier(pair[1]) <= 1] or cands
+    sinces = [v for _, cw in active_cands if (v := _num_or_none(cw.get("since"))) is not None]
+    since_v = min(sinces) if sinces else None
+    starts = [v for _, cw in active_cands if (v := _num_or_none(cw.get("start"))) is not None]
+    start_v = pinfo.get("t0") if pinfo.get("t0") is not None else (min(starts) if starts else None)
+    # 单机/局部指令（pause / drain / guest / deadline）不得在池内仍有其他未受阻活跃消费者时误提升为全池暂停
+    rep_held = rep.get("held")
+    local_only_held = (
+        rep_held in ("pause", "drain", "guest", "deadline")
+        and (p, pk) in index.todo_held_seen
+        and index._pool_lane_held(p, pk) is None
+    )
+    pos_v = None if local_only_held else (dict(rep["pos"]) if isinstance(rep.get("pos"), dict) else None)
+    est_host = pinfo.get("est_host")
+    if not est_host and not local_only_held and rep.get("code") != "pool_hold_other":
+        if (pos_v and pos_v.get("barrier")) or rep.get("code") in ("xhost_wait", "xgpu_wait"):
+            est_host = rep_h
+    gpu_n = waiting_gpu_n(rep)
+    if gpu_n is None:
+        gpu_n = pinfo.get("gpu_n")
+    excl = rep.get("excl") or pinfo.get("excl")
+    if local_only_held:
+        has_wait = bool(pinfo.get("wait"))
+        st_code = "dep" if has_wait else "backlog"
+        why_txt = "等待前置依赖完成" if has_wait else "共享队列待认领，按公平份额与空卡顺序自动认领"
+        item_held = None
+        item_dep = "wait" if has_wait else None
+        is_bl = True
+    else:
+        st_code = wait_state(rep)
+        why_txt = str(rep.get("why") or "")
+        item_held = rep_held
+        item_dep = rep.get("dep")
+        is_bl = False
+    nofit_reason = None
+    if item_held not in ("paused", "pause", "drain", "deadline") and not item_dep and not (False if local_only_held else bool(rep.get("miss"))):
+        nr, nr_why = _classify_gpu_nofit(gpu_n, p or rep.get("project"))
+        if nr is not None:
+            nofit_reason = nr
+            st_code = "nofit"
+            why_txt = nr_why or why_txt
+            is_bl = False
+            pos_v = None
+            est_host = None
+            start_v = None
+    return {
+        "kind": rep.get("kind") or "queue",
+        "project": rep.get("project"),
+        "name": n,
+        "root": rep.get("root") or pinfo.get("root"),
+        "queue": rep.get("queue") or pinfo.get("queue"),
+        "link": rep.get("link") or (p if p in index.known_links else None),
+        "host": None,
+        "est_host": est_host,
+        "shared": index.pid,
+        "backlog": is_bl,
+        "gpu_n": gpu_n,
+        "excl": excl,
+        "est": rep.get("est"),
+        "cpus": rep.get("cpus"),
+        "io": rep.get("io"),
+        "cpu_wait": rep.get("cpu_wait"),
+        "miss": False if local_only_held else bool(rep.get("miss")),
+        "held": item_held,
+        "dep": item_dep,
+        "pos": pos_v,
+        "state": st_code,
+        **({"nofit_reason": nofit_reason} if nofit_reason else {}),
+        "why": why_txt,
+        "since": None if local_only_held else since_v,
+        "start": start_v,
+        **({"stuck": lane_stuck[(p, pk)]} if (p, pk) in lane_stuck else {}),
+        "_ord": pinfo.get("order", 10**9),
+    }
+
+
+def _append_planned_jobs(index: _PoolQueueIndex, items, seen_shared, plan_shared, lane_stuck, _classify_gpu_nofit):
     for dk, pinfo in plan_shared.items():
         p, pk, n = dk
-        if dk in seen_shared or _is_skipped(p, pk, n):
+        if dk in seen_shared or index._is_skipped(p, pk, n):
             continue
         seen_shared.add(dk)
-        held_v = _pool_lane_held(p, pk)
+        held_v = index._pool_lane_held(p, pk)
         has_wait = bool(pinfo.get("wait"))
         nofit_reason = None
         if held_v:
@@ -1061,10 +1074,10 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "name": n,
             "root": pinfo.get("root"),
             "queue": pinfo.get("queue"),
-            "link": p if p in known_links else None,
+            "link": p if p in index.known_links else None,
             "host": None,
             "est_host": None if (held_v or nofit_reason) else pinfo.get("est_host"),
-            "shared": pid,
+            "shared": index.pid,
             "backlog": is_bl,
             "gpu_n": pinfo.get("gpu_n"),
             "excl": pinfo.get("excl"),
@@ -1081,18 +1094,20 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             "_ord": pinfo.get("order", 10**9),
         })
 
+
+def _append_todo_jobs(index: _PoolQueueIndex, items, seen_shared, ordered_consumers, lane_stuck, plan_seq):
     todo_seq = plan_seq
     for _, st in ordered_consumers:
         for ln in st.get("todo") or []:
-            if not isinstance(ln, dict) or ln.get("shared") != pid:
+            if not isinstance(ln, dict) or ln.get("shared") != index.pid:
                 continue
             p = str(ln.get("project") or "")
             pk = _list_pk(ln.get("root"), ln.get("queue"))
-            held_v = _pool_lane_held(p, pk, ln.get("held"))
+            held_v = index._pool_lane_held(p, pk, ln.get("held"))
             for raw_n in ln.get("jobs") or []:
                 n = str(raw_n)
                 dk = (p, pk, n)
-                if dk in seen_shared or _is_skipped(p, pk, n):
+                if dk in seen_shared or index._is_skipped(p, pk, n):
                     continue
                 seen_shared.add(dk)
                 todo_seq += 1
@@ -1110,10 +1125,10 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     "name": n,
                     "root": ln.get("root"),
                     "queue": ln.get("queue"),
-                    "link": p if p in known_links else None,
+                    "link": p if p in index.known_links else None,
                     "host": None,
                     "est_host": None,
-                    "shared": pid,
+                    "shared": index.pid,
                     "backlog": is_bl,
                     "gpu_n": 0 if is_hold(n) else None,
                     "excl": None,
@@ -1128,8 +1143,8 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
                     "_ord": todo_seq,
                 })
 
-    items.extend(direct_items)
 
+def _rank_pool_items(items: list[dict]) -> tuple[list[dict], int]:
     # 6. 统一 4 档稳定排序：已排位（屏障优先 → pos.n）→ 积压有推演时刻 → 其余积压/等待 → 阻塞/异常/暂停
     def _sort_key(x: dict):
         stc = x.get("state") or "other"
@@ -1160,6 +1175,32 @@ def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list
             x["pool_rank"] = None
         out_items.append(x)
     return out_items, total_n
+
+
+def _pool_queue_items(pid: str, pcfg: dict, by_host: dict[str, dict], regs: list[dict], *,
+                      hviews: list[dict] | None = None, now: float | None = None) -> tuple[list[dict], int]:
+    """汇总共有算力池 pid 的池级去重排队列表（唯一实现，#859）：
+    - 合并两类来源：
+      1) 池共享清单待认领任务（同一 (project, 规范清单路径, name) 全池去重只保留 1 行；优先取积压推演机 fc 的排位、
+         预计落机主机 est_host 与预计开跑 start，并合入尚未进 waiting 但已在 todo/plan 中的待认领积压行，排除 running/frozen/verify）；
+      2) 直投池内单台成员机的等待任务（标明绑定主机 host）；
+    - 按「已排位（屏障优先 → pos.n）→ 有推演时刻的积压 → 其余积压/等待 → 被阻塞/异常/暂停项」稳定排序，
+      为正常排队项编池级顺位 pool_rank，并在超 POOL_QUEUE_ITEMS_MAX 时截留返回 (items, total_n)。"""
+    index = _PoolQueueIndex(pid, pcfg, regs, by_host)
+    classify = _pool_gpu_classifier(index, by_host, hviews, now)
+    ordered_consumers, plan_shared, lane_stuck, plan_seq = _pool_queue_plan(index, by_host)
+    shared_cands, direct_items = _pool_waiting(index, by_host, ordered_consumers)
+
+    # 每组共享等待项只保留一行，再依次补齐推演和待办中的积压。
+    items: list[dict] = []
+    seen_shared: set[tuple[str, str, str]] = set()
+    for dk, cands in shared_cands.items():
+        seen_shared.add(dk)
+        items.append(_shared_wait_item(index, dk, cands, plan_shared, lane_stuck, classify))
+    _append_planned_jobs(index, items, seen_shared, plan_shared, lane_stuck, classify)
+    _append_todo_jobs(index, items, seen_shared, ordered_consumers, lane_stuck, plan_seq)
+    items.extend(direct_items)
+    return _rank_pool_items(items)
 
 
 def _host_view(hid: str, hmap: dict[str, dict], by_host: dict[str, dict], t: float) -> dict:
@@ -1565,26 +1606,7 @@ def demote_fleet_server(sid: str, *, by: str, snap: dict | None = None, stop_fn=
     }
 
 
-def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict:
-    """管理员 GUI 新建/编辑算力池所需的候选数据（GET /api/pools/options，仅内网管理员调用，绝不下发给普通用户）。
-    实时读取 hosts.toml 与 users.json，返回当前池定义（含 user_root_prefix）、候选 [[hosts]]（含 worker_home、已归属池、是否源自组内及可撤回状态；
-    自动排除他人个人私有主机，#479）、尚未接入 [[hosts]] 的 [[fleet.servers]] 组内服务器只读摘要与可登记状态（复用 config.member_manage_state，零 SSH）与已开通普通账号列表。"""
-    snap = snapshot() if snap is None else snap
-    hf = CF.hosts_file()
-    raw = CF._read_toml(hf) if hf.exists() else {}
-    pool_error = None
-    try:
-        pm = CF.pools(raw)
-    except CF.ConfigError as e:
-        pm, pool_error = {}, str(e)
-    host_to_pool: dict[str, dict] = {}
-    for pcfg in pm.values():
-        for hid in pcfg["hosts"]:
-            host_to_pool[hid] = pcfg
-    fleet_raw = [dict(s) for s in (raw.get("fleet") or {}).get("servers") or [] if isinstance(s, dict) and s.get("id")]
-    fleet_by_id = {str(s["id"]): s for s in fleet_raw}
-    raw_hosts = [dict(h) for h in raw.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
-    snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+def _manage_hosts(raw_hosts, who, host_to_pool, fleet_by_id, snap, snap_by_id) -> list[dict]:
     hosts_out: list[dict] = []
     for raw_h in raw_hosts:
         h = dict(raw_h)
@@ -1642,6 +1664,30 @@ def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict
             "can_demote": can_demote,
             "demote_why": demote_why,
         })
+    return hosts_out
+
+
+def manage_data(snap: dict | None = None, *, who: U.Ident | None = None) -> dict:
+    """管理员 GUI 新建/编辑算力池所需的候选数据（GET /api/pools/options，仅内网管理员调用，绝不下发给普通用户）。
+    实时读取 hosts.toml 与 users.json，返回当前池定义（含 user_root_prefix）、候选 [[hosts]]（含 worker_home、已归属池、是否源自组内及可撤回状态；
+    自动排除他人个人私有主机，#479）、尚未接入 [[hosts]] 的 [[fleet.servers]] 组内服务器只读摘要与可登记状态（复用 config.member_manage_state，零 SSH）与已开通普通账号列表。"""
+    snap = snapshot() if snap is None else snap
+    hf = CF.hosts_file()
+    raw = CF._read_toml(hf) if hf.exists() else {}
+    pool_error = None
+    try:
+        pm = CF.pools(raw)
+    except CF.ConfigError as e:
+        pm, pool_error = {}, str(e)
+    host_to_pool: dict[str, dict] = {}
+    for pcfg in pm.values():
+        for hid in pcfg["hosts"]:
+            host_to_pool[hid] = pcfg
+    fleet_raw = [dict(s) for s in (raw.get("fleet") or {}).get("servers") or [] if isinstance(s, dict) and s.get("id")]
+    fleet_by_id = {str(s["id"]): s for s in fleet_raw}
+    raw_hosts = [dict(h) for h in raw.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
+    snap_by_id = {str(e["id"]): e for e in (snap or {}).get("hosts") or [] if isinstance(e, dict) and e.get("id")}
+    hosts_out = _manage_hosts(raw_hosts, who, host_to_pool, fleet_by_id, snap, snap_by_id)
     pools_out: list[dict] = []
     for pid, pcfg in pm.items():
         act = pool_activity(pid, snap=snap, pool_map=pm)

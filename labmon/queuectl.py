@@ -1094,6 +1094,42 @@ def _run_remote(hid: str, home: str | None, op: str, spec: dict, *, ssh_fn=None,
 
 
 # ---------- 四个受控队列操作 ----------
+def _read_queue_groups(who, project, found, snap, ssh_fn) -> list[dict]:
+    # 按共享域/主机分组批量读，减少 SSH 次数
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for it in found:
+        gkey = ("home", it["home"].rstrip("/")) if it["home"] and not it.get("standalone") else ("host", it["host"])
+        groups.setdefault(gkey, []).append(it)
+
+    queues_out: list[dict] = []
+    for _gk, items in groups.items():
+        rep = items[0]
+        res = _run_remote(rep["host"], rep["home"], "queue_ls",
+                          {"items": [{"root": it["root"], "jobs": it["jobs"]} for it in items]},
+                          ssh_fn=ssh_fn, who=who)
+        by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
+        for it in items:
+            raw = by_rj.get((it["root"], it["jobs"])) or {}
+            snap_run = _snap_running_names(
+                snap, it["root"], it["jobs"],
+                host=it["host"], home=it["home"], standalone=it.get("standalone", False),
+            )
+            rows = []
+            counts = {"total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "verify": 0}
+            for row in raw.get("rows") or []:
+                st = "running" if row["name"] in snap_run else row["status"]
+                rows.append({"name": row["name"], "status": st, "line": row["line"],
+                             **({"host": row["host"]} if st == "running" and row.get("host") else {})})
+                counts["total"] += 1
+                counts[st] = counts.get(st, 0) + 1
+            queues_out.append({
+                "host": it["host"], "root": it["root"], "jobs": it["jobs"],
+                "project": project, "pool": it["pool"], "par": raw.get("par", 1),
+                "error": raw.get("error"), "rows": rows, "counts": counts,
+            })
+    return queues_out
+
+
 def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, jobs: str | None = None,
               root: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
     """列出项目已登记队列及任务行状态（按共享域合并单条 SSH 读取）。"""
@@ -1170,39 +1206,7 @@ def ls_queues(who: U.Ident | None, project: str, *, host: str | None = None, job
     if blocked_personal and not found:
         raise QueueError(403, "在他人共享的个人主机上只能操作你自己名下的项目")
 
-    # 按共享域/主机分组批量读，减少 SSH 次数
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for it in found:
-        gkey = ("home", it["home"].rstrip("/")) if it["home"] and not it.get("standalone") else ("host", it["host"])
-        groups.setdefault(gkey, []).append(it)
-
-    queues_out: list[dict] = []
-    for _gk, items in groups.items():
-        rep = items[0]
-        res = _run_remote(rep["host"], rep["home"], "queue_ls",
-                          {"items": [{"root": it["root"], "jobs": it["jobs"]} for it in items]},
-                          ssh_fn=ssh_fn, who=who)
-        by_rj = {(r["root"], r["jobs"]): r for r in res.get("items") or []}
-        for it in items:
-            raw = by_rj.get((it["root"], it["jobs"])) or {}
-            snap_run = _snap_running_names(
-                snap, it["root"], it["jobs"],
-                host=it["host"], home=it["home"], standalone=it.get("standalone", False),
-            )
-            rows = []
-            counts = {"total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "verify": 0}
-            for row in raw.get("rows") or []:
-                st = "running" if row["name"] in snap_run else row["status"]
-                rows.append({"name": row["name"], "status": st, "line": row["line"],
-                             **({"host": row["host"]} if st == "running" and row.get("host") else {})})
-                counts["total"] += 1
-                counts[st] = counts.get(st, 0) + 1
-            queues_out.append({
-                "host": it["host"], "root": it["root"], "jobs": it["jobs"],
-                "project": project, "pool": it["pool"], "par": raw.get("par", 1),
-                "error": raw.get("error"), "rows": rows, "counts": counts,
-            })
-
+    queues_out = _read_queue_groups(who, project, found, snap, ssh_fn)
     lines_out = []
     if not queues_out:
         lines_out.append(f"项目 {project} 当前没有匹配的已登记队列")
@@ -1416,6 +1420,267 @@ def retry_jobs(who: U.Ident | None, project: str, host: str, jobs: str,
     }
 
 
+def _reorder_jobs(who, project, src, dst, clean_names, before_name, snap, ssh_fn) -> dict:
+    if before_name and before_name in clean_names:
+        raise QueueError(400, f"插前目标 {before_name} 不能与被重排任务同名")
+    snap_run = _snap_running_names(
+        snap, src["root"], src["jobs"],
+        host=src["host"], home=src["home"], standalone=src.get("standalone", False),
+    )
+    busy = [n for n in clean_names if n in snap_run]
+    if busy:
+        raise QueueError(409, f"任务正在运行中，禁止重排：{'、'.join(busy)}")
+    if before_name and before_name in snap_run:
+        raise QueueError(409, f"任务 {before_name} 已在运行，不能插在它前面")
+
+    dep_ctx = _dep_status_context(src, snap) if before_name else {}
+    res = _run_remote(src["host"], src["home"], "queue_reorder", {
+        "root": src["root"], "jobs": src["jobs"], "project": project,
+        "names": clean_names, "before": before_name,
+        **dep_ctx,
+    }, ssh_fn=ssh_fn, who=who)
+    changed = bool(res.get("changed"))
+    actor = who.name if who else "system"
+    pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
+    summary = "、".join(clean_names[:5]) + (f" 等 {len(clean_names)} 条" if len(clean_names) > 5 else "")
+    if changed:
+        msg = f"{actor} 重排 {src['host']}:{src['jobs']} 的 {len(clean_names)} 条任务（{pos}）：{summary}"
+        log_events([{
+            "kind": "queue_edit", "host": src["host"], "project": project,
+            "action": "reorder", "actor": actor,
+            "queue": f"{src['root']}/{src['jobs']}",
+            "jobs": clean_names, "before": before_name, "msg": msg,
+        }])
+    else:
+        msg = f"{src['host']}:{src['jobs']} 任务顺序无变化（{pos}）：{summary}"
+    return {
+        "ok": True, "project": project,
+        "from": {"host": src["host"], "root": src["root"], "jobs": src["jobs"]},
+        "to": {"host": dst["host"], "root": dst["root"], "jobs": dst["jobs"]},
+        "moved": clean_names, "before": before_name,
+        "reordered": True, "changed": changed,
+        "out": f"[labmon] {msg}\n",
+    }
+
+
+class _QueueMove:
+    """一次跨清单挪行。预检、幂等核对和回滚都使用同一批源清单原行。"""
+
+    def __init__(self, who, project, src, dst, clean_names, before_name, ssh_fn):
+        self.who = who
+        self.project = project
+        self.src = src
+        self.dst = dst
+        self.clean_names = clean_names
+        self.before_name = before_name
+        self.ssh_fn = ssh_fn
+
+    def _preflight(self, snap):
+        snap_run = _snap_running_names(
+            snap, self.src["root"], self.src["jobs"],
+            host=self.src["host"], home=self.src["home"], standalone=self.src.get("standalone", False),
+        )
+        busy = [n for n in self.clean_names if n in snap_run]
+        if busy:
+            raise QueueError(409, f"源任务正在运行中，禁止挪行：{'、'.join(busy)}")
+
+        peer_queues = _peer_queues(self.src, snap) if self.before_name else None
+
+        # 步骤 1：在源清单锁内预检并抽取原行（只读）。算力池共享清单（#581）的源在校验都过了之后，再进同一把锁剪掉（步骤 1b）：
+        # 池内各台随时在这把锁里认领，先写目标再删源的话，中间被认领的行会两边都跑
+        self.cut = bool(self.src.get("shared"))
+        self.ext_spec = {
+            "root": self.src["root"], "jobs": self.src["jobs"], "names": self.clean_names, "project": self.project,
+            **({"peer_queues": peer_queues} if peer_queues is not None else {}),
+        }
+        self.ext = _run_remote(self.src["host"], self.src["home"], "queue_extract", self.ext_spec, ssh_fn=self.ssh_fn, who=self.who)
+        self.raw_lines = self.ext.get("lines") or []
+        d_done = {(x[0], x[1]) for x in (self.ext.get("disk_done") or ())}
+        d_failed = {(x[0], x[1]) for x in (self.ext.get("disk_failed") or ())}
+        d_pending = {(x[0], x[1]) for x in (self.ext.get("disk_pending") or ())}
+
+        self.actor = self.who.name if self.who else "system"
+        self.where_src, self.where_dst = f"{self.src['host']}:{self.src['jobs']}", f"{self.dst['host']}:{self.dst['jobs']}"
+        self.want = {n: (ln or "").strip() for n, ln in zip(self.clean_names, self.raw_lines)}   # 挪的每一行按内容认：名称 + 整行
+
+        parsed_items: list[dict] = []
+        for ln in self.raw_lines:
+            parsed_items.append(validate_line(ln, is_pool=self.dst["is_pool"]))
+
+        # 复用 #291 口径：若指定了 before 且被迁行自身带未完成 after=/afterany= 依赖，禁止插前
+        if self.before_name:
+            if self.before_name in self.clean_names:
+                raise QueueError(400, f"插前目标 {self.before_name} 不能与被迁任务同名")
+            item_deps = [(it["name"], WP.dep_keys(it["job"], self.project)) for it in parsed_items]
+            dep_projs = {p for _, keys in item_deps for p, _, _ in keys}
+            if dep_projs:
+                dep_ctx = _dep_status_context(self.src, snap, projects=dep_projs)
+                dep_idx = WP.merge_dep_state(
+                    dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
+                    d_done, d_failed, d_pending,
+                )
+                dep_blocked = []
+                for it_name, keys in item_deps:
+                    for p, dn, anyok in keys:
+                        st = dep_idx.get((p, dn))
+                        satisfied = (st == "done") or (anyok and st == "failed")
+                        if not satisfied:
+                            dep_blocked.append(it_name)
+                            break
+                if dep_blocked:
+                    raise QueueError(
+                        400,
+                        f"被迁任务 {'、'.join(dep_blocked)} 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 {self.before_name} 前面（防止逆序阻塞或成环）",
+                    )
+        self._check_destination()
+        return parsed_items
+
+    def _check_destination(self):
+        # 步骤 1a：只读预检目标清单，动源之前把目标会拒的先拒掉：清单在不在、同名行（整行一字不差且还没跑的算上次已挪过，
+        # 写入时不重写；内容不同、在跑、已结束的拒绝）、插前锚点。成环等只有写入时才知道的，写入拒了共享清单源照样写回
+        rows = self._rows(self.dst)
+        if rows is None:
+            raise QueueError(502, f"读不了目标清单 {self.where_dst}，没有挪：请确认清单存在、主机连得上后重试")
+        clash = [n for n in self.clean_names if n in rows and rows[n] != (self.want[n], "pending")]
+        if clash:
+            raise QueueError(409, f"目标清单 {self.where_dst} 里已有同名任务（内容不同，或在跑、已结束），没有挪：{'、'.join(clash)}")
+        if self.before_name and self.before_name not in rows:
+            raise QueueError(404, f"找不到插前目标任务：{self.before_name}")
+        if self.before_name and rows[self.before_name][1] != "pending":
+            raise QueueError(409, f"任务 {self.before_name} 已在运行或已结束，不能插在它前面")
+
+    def _rows(self, reg: dict) -> dict | None:
+        """只读读一份清单：{任务: (整行, 状态)}；连不上、读不了 None。"""
+        try:
+            res = _run_remote(reg["host"], reg["home"], "queue_ls", {"items": [{"root": reg["root"], "jobs": reg["jobs"]}]},
+                              ssh_fn=self.ssh_fn, who=self.who)
+        except QueueError:
+            return None
+        it = (res.get("items") or [{}])[0]
+        if it.get("error"):
+            return None
+        rows: dict = {}
+        for r in it.get("rows") or []:
+            rows.setdefault(r.get("name"), ((r.get("line") or "").strip(), r.get("status")))
+        return rows
+
+    def _seen(self, reg: dict, kind: str) -> str:
+        """按内容只读核一份清单里这几行：写入（add）整行一字不差地都在算做成了、一行都没有（同名但内容不同的不是这次写的）算没做；
+        删除（rm、剪）这几个名字都不在了算做成了、整行原样都还在算没做；其余（只有一部分、读不了）不知道。"""
+        rows = self._rows(reg)
+        if rows is None:
+            return "unknown"
+        ident = sum(1 for n, ln in self.want.items() if n in rows and rows[n][0] == ln)
+        named = sum(1 for n in self.want if n in rows)
+        if kind == "add":
+            return "done" if ident == len(self.want) else "refused" if not ident else "unknown"
+        return "done" if not named else "refused" if ident == len(self.want) else "unknown"
+
+    def _apply(self, reg: dict, op: str, spec: dict, kind: str) -> tuple[str, QueueError | None, dict]:
+        """挪行的一步写（剪源、写目标、写回源、删源）：done 做成了、refused 没做（远端明确拒了，或核过没做）、unknown 不知道。
+        写入带 same_ok、删除带 expect，都按内容幂等；回包丢了（502）原样再发一次，再发还不成就按内容只读核一遍
+        （旧版 Agent 不认这两个参数时，再发会报同名已在或找不到，靠这一遍不误判）；核不清就是不知道。"""
+        def _call() -> dict:
+            return _run_remote(reg["host"], reg["home"], op, spec, ssh_fn=self.ssh_fn, who=self.who)
+        try:
+            return "done", None, _call()
+        except QueueError as e:
+            if e.code != 502 and not e.maybe:     # maybe：先前一台连接断了才换到这台拒的，那次可能已做成，同回包丢了一样再发、按内容核
+                return "refused", e, {}
+        try:
+            return "done", None, _call()
+        except QueueError as e:
+            return self._seen(reg, kind), e, {}
+
+    def _unresolved(self, msg: str, code: int = 502) -> QueueError:
+        """挪到一半、这几行在哪确定不了（或两边都有）：报错带原行，同时记一条队列改动记录（原行、源与目标清单），
+        不看返回值的调用方也能从「记录」里找回。"""
+        log_events([{
+            "kind": "queue_edit", "hosts": sorted({self.src["host"], self.dst["host"]}), "project": self.project,
+            "action": "move_unresolved", "actor": self.actor,
+            "from_queue": f"{self.src['root']}/{self.src['jobs']}", "to_queue": f"{self.dst['root']}/{self.dst['jobs']}",
+            "jobs": self.clean_names, "msg": f"挪行没收尾，要人核对（{self.where_src} → {self.where_dst}）：{msg}", "detail": "\n".join(self.raw_lines),
+        }])
+        return QueueError(code, msg)
+
+    def _restore(self, why: str, maybe: bool = False) -> QueueError:
+        """共享清单源已剪掉（maybe：剪的那一步结果确定不了）、后面一步失败：按预读的原行写回源清单，各回原位置（anchors）。
+        写回按内容幂等：整行原样已在的不重写（没剪）；写不回也核不清就把原行写进报错并记录，绝不静默丢任务。"""
+        anchors = self.ext.get("anchors") or {}
+        st, e, res = self._apply(self.src, "queue_add", {
+            "root": self.src["root"], "jobs": self.src["jobs"], "project": self.project, "restore": True, "same_ok": True,
+            "items": [{"name": n, "line": ln, "before": anchors.get(n)} for n, ln in zip(self.clean_names, self.raw_lines)],
+        }, "add")
+        code = 502 if maybe else 409
+        if st == "done":
+            if res.get("added"):
+                return QueueError(code, f"{why}；已把剪下的行写回源清单 {self.where_src}（各回原位置）")
+            return QueueError(code, f"{why}；按整行核对过，这几行都在源清单 {self.where_src} 原处，没有挪")
+        return self._unresolved(f"{why}；剪下的行写回源清单 {self.where_src} 时也出错（{e.msg if e else '结果确定不了'}）：请核对源清单，"
+                                "没有这几行就按原位置补回：" + " | ".join(self.raw_lines))
+
+    def _transfer(self, parsed_items):
+        # 步骤 1b：共享清单的源在清单锁内再核一遍（没被认领、没标完、没待核验，行文本还是预读的原样）后剪掉。
+        # 远端明确拒了的没剪；回包丢了先原样再发、按内容核，还确定不了就按预读的原行写回（整行原样已在的不重写）
+        if self.cut:
+            st, e, _ = self._apply(self.src, "queue_extract", dict(self.ext_spec, cut=True, expect=self.raw_lines), "rm")
+            if st == "refused" and e.code == 502:
+                raise QueueError(502, f"从源清单剪下这几行时出错（{e.msg}）；按整行核对过，源清单没动，没有挪") from e
+            if st == "refused":
+                raise e
+            if st == "unknown":
+                raise self._restore(f"从源清单剪下这几行时出错（{e.msg}）", maybe=True) from e
+
+        # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
+        # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
+        st, e, _ = self._apply(self.dst, "queue_add", {
+            "root": self.dst["root"], "jobs": self.dst["jobs"], "project": self.project, "same_ok": True,
+            "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
+            "before": self.before_name,
+        }, "add")
+        if st == "refused":
+            if self.cut:
+                raise self._restore(f"写入目标清单 {self.where_dst} 失败（{e.msg}）") from e
+            raise e
+        if st == "unknown":
+            raise self._unresolved(f"写入目标清单 {self.where_dst} 时回包丢了（{e.msg}），再发一次、按整行核对也确定不了写进去没有：" + (
+                f"源清单 {self.where_src} 里这几行已剪下。请先核对目标清单：有这几行就不用管；没有就把它们补回源清单：" + " | ".join(self.raw_lines)
+                if self.cut else "源清单没动。请先核对目标清单：有这几行就从源清单删掉它们（labmon queue rm），免得两边都跑；没有就重试")) from e
+
+        # 步骤 3：从源清单删掉原样的这几行（共享清单源在步骤 1b 已剪掉）：只删整行一字不差的，已经不在的算删过；
+        # 删不掉或确定不了就报错带原行并记录（任务已在目标清单，绝不静默两边都跑）
+        if not self.cut:
+            st, e, _ = self._apply(self.src, "queue_rm", {
+                "root": self.src["root"], "jobs": self.src["jobs"], "names": self.clean_names, "expect": self.want,
+            }, "rm")
+            if st != "done":
+                raise self._unresolved(
+                    f"任务已写入目标清单 {self.where_dst}，但从源清单 {self.where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{e.msg}）；"
+                    f"请检查两份清单并清理重复行（任务：{'、'.join(self.clean_names)}）",
+                    e.code if st == "refused" and e.code < 500 else 502) from e
+
+    def _run(self, snap):
+        parsed_items = self._preflight(snap)
+        self._transfer(parsed_items)
+        # 步骤 4：审计日志
+        pos = f"（插在 {self.before_name} 前）" if self.before_name else ""
+        msg = (f"{self.actor} 将 {len(self.clean_names)} 条任务从 {self.src['host']}:{self.src['jobs']} 挪到 {self.dst['host']}:{self.dst['jobs']}{pos}："
+               f"{'、'.join(self.clean_names[:5])}" + (f" 等 {len(self.clean_names)} 条" if len(self.clean_names) > 5 else ""))
+        log_events([{
+            "kind": "queue_edit", "hosts": sorted({self.src["host"], self.dst["host"]}), "project": self.project,
+            "action": "move", "actor": self.actor,
+            "from_queue": f"{self.src['root']}/{self.src['jobs']}", "to_queue": f"{self.dst['root']}/{self.dst['jobs']}",
+            "jobs": self.clean_names, "msg": msg,
+        }])
+        return {
+            "ok": True, "project": self.project,
+            "from": {"host": self.src["host"], "root": self.src["root"], "jobs": self.src["jobs"]},
+            "to": {"host": self.dst["host"], "root": self.dst["root"], "jobs": self.dst["jobs"]},
+            "moved": self.clean_names, "before": self.before_name,
+            "out": f"[labmon] {msg}\n",
+        }
+
+
 def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str, to_host: str, to_jobs: str,
               job_names: list[str], *, from_root: str | None = None, to_root: str | None = None,
               before: str | None = None, snap: dict | None = None, ssh_fn=None) -> dict:
@@ -1454,240 +1719,8 @@ def move_jobs(who: U.Ident | None, project: str, from_host: str, from_jobs: str,
         )
     )
     if same_file:
-        if before_name and before_name in clean_names:
-            raise QueueError(400, f"插前目标 {before_name} 不能与被重排任务同名")
-        snap_run = _snap_running_names(
-            snap, src["root"], src["jobs"],
-            host=src["host"], home=src["home"], standalone=src.get("standalone", False),
-        )
-        busy = [n for n in clean_names if n in snap_run]
-        if busy:
-            raise QueueError(409, f"任务正在运行中，禁止重排：{'、'.join(busy)}")
-        if before_name and before_name in snap_run:
-            raise QueueError(409, f"任务 {before_name} 已在运行，不能插在它前面")
-
-        dep_ctx = _dep_status_context(src, snap) if before_name else {}
-        res = _run_remote(src["host"], src["home"], "queue_reorder", {
-            "root": src["root"], "jobs": src["jobs"], "project": project,
-            "names": clean_names, "before": before_name,
-            **dep_ctx,
-        }, ssh_fn=ssh_fn, who=who)
-        changed = bool(res.get("changed"))
-        actor = who.name if who else "system"
-        pos = f"插到 {before_name} 前" if before_name else "移至清单末尾"
-        summary = "、".join(clean_names[:5]) + (f" 等 {len(clean_names)} 条" if len(clean_names) > 5 else "")
-        if changed:
-            msg = f"{actor} 重排 {src['host']}:{src['jobs']} 的 {len(clean_names)} 条任务（{pos}）：{summary}"
-            log_events([{
-                "kind": "queue_edit", "host": src["host"], "project": project,
-                "action": "reorder", "actor": actor,
-                "queue": f"{src['root']}/{src['jobs']}",
-                "jobs": clean_names, "before": before_name, "msg": msg,
-            }])
-        else:
-            msg = f"{src['host']}:{src['jobs']} 任务顺序无变化（{pos}）：{summary}"
-        return {
-            "ok": True, "project": project,
-            "from": {"host": src["host"], "root": src["root"], "jobs": src["jobs"]},
-            "to": {"host": dst["host"], "root": dst["root"], "jobs": dst["jobs"]},
-            "moved": clean_names, "before": before_name,
-            "reordered": True, "changed": changed,
-            "out": f"[labmon] {msg}\n",
-        }
-
-    snap_run = _snap_running_names(
-        snap, src["root"], src["jobs"],
-        host=src["host"], home=src["home"], standalone=src.get("standalone", False),
-    )
-    busy = [n for n in clean_names if n in snap_run]
-    if busy:
-        raise QueueError(409, f"源任务正在运行中，禁止挪行：{'、'.join(busy)}")
-
-    peer_queues = _peer_queues(src, snap) if before_name else None
-
-    # 步骤 1：在源清单锁内预检并抽取原行（只读）。算力池共享清单（#581）的源在校验都过了之后，再进同一把锁剪掉（步骤 1b）：
-    # 池内各台随时在这把锁里认领，先写目标再删源的话，中间被认领的行会两边都跑
-    cut = bool(src.get("shared"))
-    ext_spec = {"root": src["root"], "jobs": src["jobs"], "names": clean_names, "project": project,
-                **({"peer_queues": peer_queues} if peer_queues is not None else {})}
-    ext = _run_remote(src["host"], src["home"], "queue_extract", ext_spec, ssh_fn=ssh_fn, who=who)
-    raw_lines = ext.get("lines") or []
-    d_done = {(x[0], x[1]) for x in (ext.get("disk_done") or ())}
-    d_failed = {(x[0], x[1]) for x in (ext.get("disk_failed") or ())}
-    d_pending = {(x[0], x[1]) for x in (ext.get("disk_pending") or ())}
-
-    actor = who.name if who else "system"
-    where_src, where_dst = f"{src['host']}:{src['jobs']}", f"{dst['host']}:{dst['jobs']}"
-    want = {n: (ln or "").strip() for n, ln in zip(clean_names, raw_lines)}   # 挪的每一行按内容认：名称 + 整行
-
-    def _rows(reg: dict) -> dict | None:
-        """只读读一份清单：{任务: (整行, 状态)}；连不上、读不了 None。"""
-        try:
-            res = _run_remote(reg["host"], reg["home"], "queue_ls", {"items": [{"root": reg["root"], "jobs": reg["jobs"]}]},
-                              ssh_fn=ssh_fn, who=who)
-        except QueueError:
-            return None
-        it = (res.get("items") or [{}])[0]
-        if it.get("error"):
-            return None
-        rows: dict = {}
-        for r in it.get("rows") or []:
-            rows.setdefault(r.get("name"), ((r.get("line") or "").strip(), r.get("status")))
-        return rows
-
-    def _seen(reg: dict, kind: str) -> str:
-        """按内容只读核一份清单里这几行：写入（add）整行一字不差地都在算做成了、一行都没有（同名但内容不同的不是这次写的）算没做；
-        删除（rm、剪）这几个名字都不在了算做成了、整行原样都还在算没做；其余（只有一部分、读不了）不知道。"""
-        rows = _rows(reg)
-        if rows is None:
-            return "unknown"
-        ident = sum(1 for n, ln in want.items() if n in rows and rows[n][0] == ln)
-        named = sum(1 for n in want if n in rows)
-        if kind == "add":
-            return "done" if ident == len(want) else "refused" if not ident else "unknown"
-        return "done" if not named else "refused" if ident == len(want) else "unknown"
-
-    def _apply(reg: dict, op: str, spec: dict, kind: str) -> tuple[str, QueueError | None, dict]:
-        """挪行的一步写（剪源、写目标、写回源、删源）：done 做成了、refused 没做（远端明确拒了，或核过没做）、unknown 不知道。
-        写入带 same_ok、删除带 expect，都按内容幂等；回包丢了（502）原样再发一次，再发还不成就按内容只读核一遍
-        （旧版 Agent 不认这两个参数时，再发会报同名已在或找不到，靠这一遍不误判）；核不清就是不知道。"""
-        def call() -> dict:
-            return _run_remote(reg["host"], reg["home"], op, spec, ssh_fn=ssh_fn, who=who)
-        try:
-            return "done", None, call()
-        except QueueError as e:
-            if e.code != 502 and not e.maybe:     # maybe：先前一台连接断了才换到这台拒的，那次可能已做成，同回包丢了一样再发、按内容核
-                return "refused", e, {}
-        try:
-            return "done", None, call()
-        except QueueError as e:
-            return _seen(reg, kind), e, {}
-
-    def _unresolved(msg: str, code: int = 502) -> QueueError:
-        """挪到一半、这几行在哪确定不了（或两边都有）：报错带原行，同时记一条队列改动记录（原行、源与目标清单），
-        不看返回值的调用方也能从「记录」里找回。"""
-        log_events([{
-            "kind": "queue_edit", "hosts": sorted({src["host"], dst["host"]}), "project": project,
-            "action": "move_unresolved", "actor": actor,
-            "from_queue": f"{src['root']}/{src['jobs']}", "to_queue": f"{dst['root']}/{dst['jobs']}",
-            "jobs": clean_names, "msg": f"挪行没收尾，要人核对（{where_src} → {where_dst}）：{msg}", "detail": "\n".join(raw_lines),
-        }])
-        return QueueError(code, msg)
-
-    def _restore(why: str, maybe: bool = False) -> QueueError:
-        """共享清单源已剪掉（maybe：剪的那一步结果确定不了）、后面一步失败：按预读的原行写回源清单，各回原位置（anchors）。
-        写回按内容幂等：整行原样已在的不重写（没剪）；写不回也核不清就把原行写进报错并记录，绝不静默丢任务。"""
-        anchors = ext.get("anchors") or {}
-        st, e, res = _apply(src, "queue_add", {
-            "root": src["root"], "jobs": src["jobs"], "project": project, "restore": True, "same_ok": True,
-            "items": [{"name": n, "line": ln, "before": anchors.get(n)} for n, ln in zip(clean_names, raw_lines)],
-        }, "add")
-        code = 502 if maybe else 409
-        if st == "done":
-            if res.get("added"):
-                return QueueError(code, f"{why}；已把剪下的行写回源清单 {where_src}（各回原位置）")
-            return QueueError(code, f"{why}；按整行核对过，这几行都在源清单 {where_src} 原处，没有挪")
-        return _unresolved(f"{why}；剪下的行写回源清单 {where_src} 时也出错（{e.msg if e else '结果确定不了'}）：请核对源清单，"
-                           "没有这几行就按原位置补回：" + " | ".join(raw_lines))
-
-    parsed_items: list[dict] = []
-    for ln in raw_lines:
-        parsed_items.append(validate_line(ln, is_pool=dst["is_pool"]))
-
-    # 复用 #291 口径：若指定了 before 且被迁行自身带未完成 after=/afterany= 依赖，禁止插前
-    if before_name:
-        if before_name in clean_names:
-            raise QueueError(400, f"插前目标 {before_name} 不能与被迁任务同名")
-        item_deps = [(it["name"], WP.dep_keys(it["job"], project)) for it in parsed_items]
-        dep_projs = {p for _, keys in item_deps for p, _, _ in keys}
-        if dep_projs:
-            dep_ctx = _dep_status_context(src, snap, projects=dep_projs)
-            dep_idx = WP.merge_dep_state(
-                dep_ctx.get("board_done"), dep_ctx.get("board_failed"), dep_ctx.get("board_pending"),
-                d_done, d_failed, d_pending,
-            )
-            dep_blocked = []
-            for it_name, keys in item_deps:
-                for p, dn, anyok in keys:
-                    st = dep_idx.get((p, dn))
-                    satisfied = (st == "done") or (anyok and st == "failed")
-                    if not satisfied:
-                        dep_blocked.append(it_name)
-                        break
-            if dep_blocked:
-                raise QueueError(
-                    400,
-                    f"被迁任务 {'、'.join(dep_blocked)} 带有未完成的 after=/afterany= 依赖，禁止使用 --before 插到 {before_name} 前面（防止逆序阻塞或成环）",
-                )
-
-    # 步骤 1a：只读预检目标清单，动源之前把目标会拒的先拒掉：清单在不在、同名行（整行一字不差且还没跑的算上次已挪过，
-    # 写入时不重写；内容不同、在跑、已结束的拒绝）、插前锚点。成环等只有写入时才知道的，写入拒了共享清单源照样写回
-    rows = _rows(dst)
-    if rows is None:
-        raise QueueError(502, f"读不了目标清单 {where_dst}，没有挪：请确认清单存在、主机连得上后重试")
-    clash = [n for n in clean_names if n in rows and rows[n] != (want[n], "pending")]
-    if clash:
-        raise QueueError(409, f"目标清单 {where_dst} 里已有同名任务（内容不同，或在跑、已结束），没有挪：{'、'.join(clash)}")
-    if before_name and before_name not in rows:
-        raise QueueError(404, f"找不到插前目标任务：{before_name}")
-    if before_name and rows[before_name][1] != "pending":
-        raise QueueError(409, f"任务 {before_name} 已在运行或已结束，不能插在它前面")
-
-    # 步骤 1b：共享清单的源在清单锁内再核一遍（没被认领、没标完、没待核验，行文本还是预读的原样）后剪掉。
-    # 远端明确拒了的没剪；回包丢了先原样再发、按内容核，还确定不了就按预读的原行写回（整行原样已在的不重写）
-    if cut:
-        st, e, _ = _apply(src, "queue_extract", dict(ext_spec, cut=True, expect=raw_lines), "rm")
-        if st == "refused" and e.code == 502:
-            raise QueueError(502, f"从源清单剪下这几行时出错（{e.msg}）；按整行核对过，源清单没动，没有挪") from e
-        if st == "refused":
-            raise e
-        if st == "unknown":
-            raise _restore(f"从源清单剪下这几行时出错（{e.msg}）", maybe=True) from e
-
-    # 步骤 2：写入目标清单（整份原子替换；按内容幂等，回包丢了原样再发、按内容核）。明确没写进去：共享清单源写回，别的源本来没动；
-    # 确定不了：不写回也不删源，报错带原行并记录，免得同一行两边都能放行
-    st, e, _ = _apply(dst, "queue_add", {
-        "root": dst["root"], "jobs": dst["jobs"], "project": project, "same_ok": True,
-        "items": [{"name": it["name"], "line": it["line"]} for it in parsed_items],
-        "before": before_name,
-    }, "add")
-    if st == "refused":
-        if cut:
-            raise _restore(f"写入目标清单 {where_dst} 失败（{e.msg}）") from e
-        raise e
-    if st == "unknown":
-        raise _unresolved(f"写入目标清单 {where_dst} 时回包丢了（{e.msg}），再发一次、按整行核对也确定不了写进去没有：" + (
-            f"源清单 {where_src} 里这几行已剪下。请先核对目标清单：有这几行就不用管；没有就把它们补回源清单：" + " | ".join(raw_lines)
-            if cut else "源清单没动。请先核对目标清单：有这几行就从源清单删掉它们（labmon queue rm），免得两边都跑；没有就重试")) from e
-
-    # 步骤 3：从源清单删掉原样的这几行（共享清单源在步骤 1b 已剪掉）：只删整行一字不差的，已经不在的算删过；
-    # 删不掉或确定不了就报错带原行并记录（任务已在目标清单，绝不静默两边都跑）
-    if not cut:
-        st, e, _ = _apply(src, "queue_rm", {"root": src["root"], "jobs": src["jobs"], "names": clean_names, "expect": want},
-                          "rm")
-        if st != "done":
-            raise _unresolved(
-                f"任务已写入目标清单 {where_dst}，但从源清单 {where_src} 移除{'失败' if st == 'refused' else '的结果确定不了'}（{e.msg}）；"
-                f"请检查两份清单并清理重复行（任务：{'、'.join(clean_names)}）",
-                e.code if st == "refused" and e.code < 500 else 502) from e
-
-    # 步骤 4：审计日志
-    pos = f"（插在 {before_name} 前）" if before_name else ""
-    msg = (f"{actor} 将 {len(clean_names)} 条任务从 {src['host']}:{src['jobs']} 挪到 {dst['host']}:{dst['jobs']}{pos}："
-           f"{'、'.join(clean_names[:5])}" + (f" 等 {len(clean_names)} 条" if len(clean_names) > 5 else ""))
-    log_events([{
-        "kind": "queue_edit", "hosts": sorted({src["host"], dst["host"]}), "project": project,
-        "action": "move", "actor": actor,
-        "from_queue": f"{src['root']}/{src['jobs']}", "to_queue": f"{dst['root']}/{dst['jobs']}",
-        "jobs": clean_names, "msg": msg,
-    }])
-    return {
-        "ok": True, "project": project,
-        "from": {"host": src["host"], "root": src["root"], "jobs": src["jobs"]},
-        "to": {"host": dst["host"], "root": dst["root"], "jobs": dst["jobs"]},
-        "moved": clean_names, "before": before_name,
-        "out": f"[labmon] {msg}\n",
-    }
+        return _reorder_jobs(who, project, src, dst, clean_names, before_name, snap, ssh_fn)
+    return _QueueMove(who, project, src, dst, clean_names, before_name, ssh_fn)._run(snap)
 
 
 def parse_queue_target(spec: str) -> tuple[str, str]:
@@ -2109,55 +2142,35 @@ def _resolve_env_source(who: U.Ident | None, project: str, env_from: str, *,
     return chosen
 
 
-def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
-              root: str | None = None, par: int = 1, env_from: str | None = None,
-              stop: str | None = None, snap: dict | None = None,
-              ssh_fn=None, worker_fn=None) -> dict:
-    """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
-    from . import api as API
-    try:
-        LS.need("修改队列清单")
-    except CF.ConfigError as e:
-        raise QueueError(409, str(e)) from e
-    if not project or not PJ.ID_RE.fullmatch(project):
-        raise QueueError(400, "缺少或非法的项目 id")
-    if bad := API.unknown_project(project, require=True):
-        raise QueueError(404 if "没有项目" in bad else 409, bad)
-    if not host or not isinstance(host, str) or not host.strip():
-        raise QueueError(400, "缺少目标主机或算力池标识")
-    hid = host.strip()
-    par_val = validate_par(par)
-    if stop is not None and stop not in ("boundary", "term"):
-        raise QueueError(400, f"非法的停止策略 stop：{stop}（仅支持 boundary 或 term）")
-    nj_raw = validate_new_queue_name(jobs)
+class _NewQueueTarget:
+    """保留目标解析时的主机、共享盘和围栏信息，供新建、登记和回滚共用。"""
 
-    snap = snapshot() if snap is None else snap
-    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw)
-    target_hid = tctx["target_hid"]
-    target_home = tctx["target_home"]
-    standalone = tctx["standalone"]
-    want_pool = tctx["want_pool"]
-    eff_pool = tctx["eff_pool"]
-    hc = tctx["hc"]
-    data_root = tctx["data_root"]
-    host_data_root = tctx["host_data_root"]
-    allow_outside = tctx["allow_outside"]
-    non_owner_personal = tctx["non_owner_personal"]
-    host_urp = tctx["host_urp"]
+    def __init__(self, tctx: dict):
+        self.hid = tctx["target_hid"]
+        self.home = tctx["target_home"]
+        self.standalone = tctx["standalone"]
+        self.want_pool = tctx["want_pool"]
+        self.eff_pool = tctx["eff_pool"]
+        self.hc = tctx["hc"]
+        self.data_root = tctx["data_root"]
+        self.host_data_root = tctx["host_data_root"]
+        self.allow_outside = tctx["allow_outside"]
+        self.non_owner_personal = tctx["non_owner_personal"]
+        self.host_urp = tctx["host_urp"]
 
-    src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap, default_host=hid) if env_from else None
 
+def _new_queue_root(who, project, root, src_reg, snap, target: _NewQueueTarget):
     eff_root = root.strip() if isinstance(root, str) and root.strip() else None
     auto_inferred = False
     inferred_root: str | None = None
     if not eff_root and src_reg:
         same_fs = (
             src_reg.get("registered", True)
-            or src_reg["host"] == target_hid
+            or src_reg["host"] == target.hid
             or (
-                not src_reg.get("standalone") and not standalone
-                and bool(src_reg.get("home") and target_home)
-                and src_reg["home"].rstrip("/") == target_home.rstrip("/")
+                not src_reg.get("standalone") and not target.standalone
+                and bool(src_reg.get("home") and target.home)
+                and src_reg["home"].rstrip("/") == target.home.rstrip("/")
             )
         )
         if same_fs:
@@ -2167,21 +2180,16 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 inferred_root = eff_root
     if not eff_root:
         eff_root, auto_inferred = _infer_project_root(
-            who, project, target_hid, target_home,
-            standalone=standalone, want_pool=want_pool, eff_pool=eff_pool, hc=hc, snap=snap,
+            who, project, target.hid, target.home,
+            standalone=target.standalone, want_pool=target.want_pool, eff_pool=target.eff_pool, hc=target.hc, snap=snap,
             purpose="新清单",
         )
         if auto_inferred:
             inferred_root = eff_root
+    return eff_root, auto_inferred, inferred_root
 
-    nr, nj = check_queue_path(eff_root, nj_raw)
-    check_user_root_fence(
-        who, nr, eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project,
-        require_child=True,
-    )
-    _check_standalone_data_root(nr, data_root, host_urp)
-    check_cross_project(nr, nj, project, snap, home=target_home, host=target_hid, standalone=standalone)
 
+def _read_new_queue_env(who, src_reg, ssh_fn) -> str | None:
     base_env: str | None = None
     if src_reg:
         env_spec: dict = {"root": src_reg["root"], "jobs": src_reg["jobs"]}
@@ -2208,15 +2216,18 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
                 404,
                 f"未找到未登记源清单 {src_reg['host']}:{src_reg['jobs']} 的磁盘 .env 文件（{src_reg['root']}/{src_env_rel}）{hint}",
             )
+    return base_env
 
+
+def _build_new_queue_env(project, nr, nj, base_env, target: _NewQueueTarget):
     external_runs: dict | None = None
-    if standalone and allow_outside and host_data_root:
+    if target.standalone and target.allow_outside and target.host_data_root:
         fb_env, fb_st, fb_lg = build_env_text(nj, base_env)
-        ext_st, ext_lg, ext_slug = external_run_dirs(host_data_root, project, nr, nj)
+        ext_st, ext_lg, ext_slug = external_run_dirs(target.host_data_root, project, nr, nj)
         # 无论 data_root 是绝对路径还是 ~，一律交由执行端按 os.path.realpath 精确判定是否在 projects/ 之外（防符号链接误判）
         env_text, state_rel, logs_rel = build_env_text(nj, base_env, state_dir=ext_st, logs_dir=ext_lg)
         external_runs = {
-            "data_root": host_data_root,
+            "data_root": target.host_data_root,
             "project": project,
             "slug": ext_slug,
             "fallback_env_text": fb_env,
@@ -2225,42 +2236,19 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         }
     else:
         env_text, state_rel, logs_rel = build_env_text(nj, base_env)
-    jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
-    env_rel = re.sub(r"\.txt$", ".env", nj)
+    return env_text, state_rel, logs_rel, external_runs
 
-    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=eff_pool, host_cfg=None if want_pool else hc, hid=target_hid, project=project)
-    new_spec: dict = {
-        "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
-        "data_root": data_root, "user_root_prefix": host_urp,
-        "user_fence": user_fence, "user_fence_child": bool(user_fence_child or user_fence),
-    }
-    if external_runs is not None:
-        new_spec["external_runs"] = external_runs
-    try:
-        new_res = _run_remote(target_hid, target_home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
-    except QueueError as e:
-        if auto_inferred and e.code == 404:
-            raise QueueError(
-                400,
-                f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target_hid} {project}）",
-            ) from e
-        raise
-    if isinstance(new_res, dict):
-        if new_res.get("queue_state"):
-            state_rel = str(new_res["queue_state"])
-        if new_res.get("queue_logs"):
-            logs_rel = str(new_res["queue_logs"])
 
+def _register_new_queue(who, project, hid, nr, nj, stop, target: _NewQueueTarget, ssh_fn, wfn):
     def _rollback():
         try:
-            _run_remote(target_hid, target_home, "queue_rollback_new", {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, who=who)
+            _run_remote(target.hid, target.home, "queue_rollback_new", {"root": nr, "jobs": nj}, ssh_fn=ssh_fn, who=who)
         except Exception:
             pass
 
-    wfn = worker_fn or API.worker
     try:
         wres = wfn("add", hid, [nr, nj], project=project, stop=stop,
-                   own=bool(who and (who.role != "admin" or non_owner_personal)), who=who)
+                   own=bool(who and (who.role != "admin" or target.non_owner_personal)), who=who)
     except Exception:
         _rollback()
         raise
@@ -2271,32 +2259,100 @@ def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
         code = 400 if (isinstance(wres, dict) and wres.get("usage")) else 409
         raise QueueError(code, f"新建清单后自动登记失败，已回滚清理新建文件：{detail}")
 
+
+def new_queue(who: U.Ident | None, project: str, host: str, jobs: str, *,
+              root: str | None = None, par: int = 1, env_from: str | None = None,
+              stop: str | None = None, snap: dict | None = None,
+              ssh_fn=None, worker_fn=None) -> dict:
+    """受控新建清单与配套 .env 并自动完成 worker add 登记（防覆盖、路径围栏、跨项目互斥与失败回滚）。"""
+    from . import api as API
+    try:
+        LS.need("修改队列清单")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    if not project or not PJ.ID_RE.fullmatch(project):
+        raise QueueError(400, "缺少或非法的项目 id")
+    if bad := API.unknown_project(project, require=True):
+        raise QueueError(404 if "没有项目" in bad else 409, bad)
+    if not host or not isinstance(host, str) or not host.strip():
+        raise QueueError(400, "缺少目标主机或算力池标识")
+    hid = host.strip()
+    par_val = validate_par(par)
+    if stop is not None and stop not in ("boundary", "term"):
+        raise QueueError(400, f"非法的停止策略 stop：{stop}（仅支持 boundary 或 term）")
+    nj_raw = validate_new_queue_name(jobs)
+
+    snap = snapshot() if snap is None else snap
+    tctx = _resolve_queue_target(who, project, hid, snap=snap, for_write=True, nj_raw=nj_raw)
+    target = _NewQueueTarget(tctx)
+
+    src_reg = _resolve_env_source(who, project, env_from, root=root, snap=snap, default_host=hid) if env_from else None
+
+    eff_root, auto_inferred, inferred_root = _new_queue_root(who, project, root, src_reg, snap, target)
+    nr, nj = check_queue_path(eff_root, nj_raw)
+    check_user_root_fence(
+        who, nr, target.eff_pool, host_cfg=None if target.want_pool else target.hc, hid=target.hid, project=project,
+        require_child=True,
+    )
+    _check_standalone_data_root(nr, target.data_root, target.host_urp)
+    check_cross_project(nr, nj, project, snap, home=target.home, host=target.hid, standalone=target.standalone)
+
+    base_env = _read_new_queue_env(who, src_reg, ssh_fn)
+    env_text, state_rel, logs_rel, external_runs = _build_new_queue_env(project, nr, nj, base_env, target)
+    jobs_text = f"# labmon: par={par_val}\n" if par_val > 1 else ""
+    env_rel = re.sub(r"\.txt$", ".env", nj)
+
+    user_fence, _, user_fence_child = user_root_prefix_for(who, pool_cfg=target.eff_pool, host_cfg=None if target.want_pool else target.hc, hid=target.hid, project=project)
+    new_spec: dict = {
+        "root": nr, "jobs": nj, "jobs_text": jobs_text, "env_text": env_text,
+        "data_root": target.data_root, "user_root_prefix": target.host_urp,
+        "user_fence": user_fence, "user_fence_child": bool(user_fence_child or user_fence),
+    }
+    if external_runs is not None:
+        new_spec["external_runs"] = external_runs
+    try:
+        new_res = _run_remote(target.hid, target.home, "queue_new", new_spec, ssh_fn=ssh_fn, who=who)
+    except QueueError as e:
+        if auto_inferred and e.code == 404:
+            raise QueueError(
+                400,
+                f"请用 --root 明确指定新清单所在目录（规范目录 {inferred_root} 尚未初始化，例如 --root {inferred_root}；尚未建目录可先运行：labmon project init {target.hid} {project}）",
+            ) from e
+        raise
+    if isinstance(new_res, dict):
+        if new_res.get("queue_state"):
+            state_rel = str(new_res["queue_state"])
+        if new_res.get("queue_logs"):
+            logs_rel = str(new_res["queue_logs"])
+
+    _register_new_queue(who, project, hid, nr, nj, stop, target, ssh_fn, worker_fn or API.worker)
+
     record_reg(
         snap,
-        host=target_hid,
+        host=target.hid,
         root=nr,
         jobs=nj,
         project=project,
-        home=target_home,
-        standalone=standalone,
-        label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else eff_pool["label"] if want_pool else (hc.get("label") or target_hid)),
-        is_pool=want_pool,
-        pool_id=(WP.DOMAIN if hid == WP.DOMAIN else eff_pool["id"] if want_pool and eff_pool else None),
-        platform_pool=(None if want_pool else (hc.get("platform_pool") if hc else None)),
+        home=target.home,
+        standalone=target.standalone,
+        label=(CF.DOMAIN_LABEL if hid == WP.DOMAIN else target.eff_pool["label"] if target.want_pool else (target.hc.get("label") or target.hid)),
+        is_pool=target.want_pool,
+        pool_id=(WP.DOMAIN if hid == WP.DOMAIN else target.eff_pool["id"] if target.want_pool and target.eff_pool else None),
+        platform_pool=(None if target.want_pool else (target.hc.get("platform_pool") if target.hc else None)),
         stop=stop,
     )
 
     actor = who.name if who else "system"
     src_desc = f"{src_reg['host']}:{src_reg['jobs']}" if src_reg else None
     extra = f"（复用 {src_desc} 的 .env，par={par_val}）" if src_desc else (f"（par={par_val}）" if par_val > 1 else "")
-    msg = f"{actor} 在 {target_hid} 新建并登记清单 {nr}/{nj}{extra}（QUEUE_STATE={state_rel}，QUEUE_LOGS={logs_rel}）"
+    msg = f"{actor} 在 {target.hid} 新建并登记清单 {nr}/{nj}{extra}（QUEUE_STATE={state_rel}，QUEUE_LOGS={logs_rel}）"
     log_events([{
-        "kind": "queue_edit", "host": target_hid, "project": project,
+        "kind": "queue_edit", "host": target.hid, "project": project,
         "action": "new", "actor": actor, "queue": f"{nr}/{nj}",
         "par": par_val, "env_from": src_desc, "msg": msg,
     }])
     return {
-        "ok": True, "host": target_hid, "root": nr, "jobs": nj, "env": env_rel,
+        "ok": True, "host": target.hid, "root": nr, "jobs": nj, "env": env_rel,
         "project": project, "par": par_val, "queue_state": state_rel, "queue_logs": logs_rel,
         "env_from": src_desc, "out": f"[labmon] {msg}\n",
     }
@@ -2309,37 +2365,7 @@ def _kill_down(hid: str, e: dict) -> str:
     return f"主机 {hid} 当前离线或 worker 未运行"
 
 
-def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
-             requeue: bool = False, root: str | None = None,
-             snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
-    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
-    向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
-    try:
-        LS.need("终止运行中任务")
-    except CF.ConfigError as e:
-        raise QueueError(409, str(e)) from e
-    if not project or not PJ.ID_RE.fullmatch(project):
-        raise QueueError(400, "缺少或非法的项目 id")
-    if not host or not isinstance(host, str) or not host.strip():
-        raise QueueError(400, "缺少目标主机或算力池标识")
-    hid = host.strip()
-    job_name = validate_job_name(job)
-    norm_r: str | None = None
-    if root is not None and str(root).strip():
-        r_raw = str(root).strip()
-        if "\x00" in r_raw or "\r" in r_raw or "\n" in r_raw or not WP.is_abs_path(r_raw) or ".." in WP.path_parts(r_raw):
-            raise QueueError(400, f"清单目录 root 无效：{root}")
-        norm_r = WP.norm_path(r_raw)
-
-    want_pool = CF.is_entry(hid)
-    if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):
-        raise QueueError(400, why)
-    if who is not None and who.role != "admin":
-        try:
-            U.need_project(who, project)
-        except U.Denied as e:
-            raise QueueError(e.code, e.msg) from e
-    snap = snapshot() if snap is None else snap
+def _kill_targets(who, project, hid, snap, want_pool):
     pcfg: dict | None = None
     pool_id: str | None = None
     pool_host: str | None = None
@@ -2380,7 +2406,11 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
                 U.need_host_project(who, hid, project)
         except U.Denied as e:
             raise QueueError(e.code, e.msg) from e
+    return pcfg, pool_id, pool_host, active_set, target_hosts, target_label
 
+
+def _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r):
+    pcfg, pool_id, pool_host, active_set, target_hosts, target_label = _kill_targets(who, project, hid, snap, want_pool)
     snap_hosts = {str(e.get("id")): e for e in (snap or {}).get("hosts") or []}
     matches: list[dict] = []
     waiting_hosts: list[str] = []
@@ -2444,6 +2474,43 @@ def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
     target_home = (hc or {}).get("worker_home") or e.get("home") or (pcfg.get("worker_home") if pcfg else None)
     if not target_home:
         raise QueueError(409, f"无法确定主机 {th} 的 worker_home，无法写入终止请求")
+    return chosen, pid, target_home, pcfg, pool_host
+
+
+def kill_job(who: U.Ident | None, project: str, host: str, job: str, *,
+             requeue: bool = False, root: str | None = None,
+             snap: dict | None = None, ssh_fn=None, actor_override: str | None = None) -> dict:
+    """受控终止单个正在运行的任务（#340）：校验主租约、权限隔离、快照定位运行实例（算力池共享清单的行定位到认领它的那台），
+    向目标机 hosts/<host>/kills.json 写入控制请求，由 worker 按进程组优雅 SIGTERM → SIGKILL 终止并干净记账。"""
+    try:
+        LS.need("终止运行中任务")
+    except CF.ConfigError as e:
+        raise QueueError(409, str(e)) from e
+    if not project or not PJ.ID_RE.fullmatch(project):
+        raise QueueError(400, "缺少或非法的项目 id")
+    if not host or not isinstance(host, str) or not host.strip():
+        raise QueueError(400, "缺少目标主机或算力池标识")
+    hid = host.strip()
+    job_name = validate_job_name(job)
+    norm_r: str | None = None
+    if root is not None and str(root).strip():
+        r_raw = str(root).strip()
+        if "\x00" in r_raw or "\r" in r_raw or "\n" in r_raw or not WP.is_abs_path(r_raw) or ".." in WP.path_parts(r_raw):
+            raise QueueError(400, f"清单目录 root 无效：{root}")
+        norm_r = WP.norm_path(r_raw)
+
+    want_pool = CF.is_entry(hid)
+    if not want_pool and (why := U.check_host_feature(hid, "job_kill", who=who, snap=snap)):
+        raise QueueError(400, why)
+    if who is not None and who.role != "admin":
+        try:
+            U.need_project(who, project)
+        except U.Denied as e:
+            raise QueueError(e.code, e.msg) from e
+    snap = snapshot() if snap is None else snap
+    chosen, pid, target_home, pcfg, pool_host = _locate_kill_job(who, project, hid, snap, want_pool, job_name, norm_r)
+    th = chosen["host"]
+    j = chosen["job"]
 
     actor = actor_override or (who.name if who else "system")
     now = time.time()

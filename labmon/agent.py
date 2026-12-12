@@ -1039,6 +1039,263 @@ def _validate_ephemeral_payload(
                     raise U.Denied(403, f"临时主机 {hid} 的存储映射仅限包含所属项目 {bound_pid}")
 
 
+class _AgentSync:
+    """单次同步的上报内容与校验结果。通道锁由 sync 统一持有。"""
+
+    def __init__(self, hid: str, body: dict, instance_id: str | None, t: float):
+        self.hid = hid
+        self.instance_id = instance_id
+        self.t = t
+        self.status_unchanged_req = body.get("status_unchanged") is True
+        self.probe_unchanged_req = body.get("probe_unchanged") is True
+        self.probe_delta_req = body.get("probe_delta") is True
+        if self.probe_unchanged_req and self.probe_delta_req:
+            raise U.Denied(400, "probe_unchanged 与 probe_delta 不能同时为真")
+        if not self.status_unchanged_req:
+            self.raw_status = body.get("status")
+            if self.raw_status is not None and not isinstance(self.raw_status, dict):
+                raise U.Denied(400, "status 须为对象或 null")
+        else:
+            self.raw_status = None
+
+        self.client_status_sha = body.get("status_sha") if isinstance(body.get("status_sha"), str) and body.get("status_sha") else None
+        self.client_probe_sha = body.get("probe_sha") if isinstance(body.get("probe_sha"), str) and body.get("probe_sha") else None
+        self.status_error = str(body.get("status_error"))[:300] if body.get("status_error") else None
+        clock_raw = body.get("clock")
+        try:
+            self.clock = int(clock_raw) if clock_raw is not None and not isinstance(clock_raw, bool) else round(t)
+        except (TypeError, ValueError):
+            self.clock = round(t)
+        self.stopped = str(body.get("stopped")).strip()[:200] if body.get("stopped") else None
+        self.worker_alive = body["worker_alive"] if isinstance(body.get("worker_alive"), bool) else None   # 状态过期时 Agent 核实的 worker 进程在不在（#599）
+        self.log_lines = _clean_lines(body.get("log_lines"), LOG_MAX_LINES)
+        self.events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
+        self.usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
+        self.regs = _clean_rows(body.get("regs"), 500)
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        self.clean_meta = {
+            k: meta.get(k)
+            for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "agent_ver")
+            if k in meta
+        }
+
+    def _merge_status(self, ch, prev_disk, trusted):
+        # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
+        prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
+        self.status_reused = False
+        if self.status_unchanged_req:
+            base_st_sha = None
+            if prev_st is not None:
+                cached = prev_disk.get("status_sha") if trusted else None
+                base_st_sha = cached if isinstance(cached, str) and cached else sync_content_hash(prev_st)
+            self.status, self.status_sha = prev_st, base_st_sha
+            if base_st_sha is not None and self.client_status_sha == base_st_sha:
+                self.status_reused = True
+                self.need_full_status = not ch.status_verified   # 服务端重启后首次：当轮复用落盘防闪烁，下一轮全量校准
+            else:
+                self.need_full_status = True
+                ch.status_verified = False
+        else:
+            self.status = self.raw_status
+            self.status_sha = sync_content_hash(self.status) if isinstance(self.status, dict) else None
+            self.need_full_status = False
+            ch.status_verified = True
+
+    def _merge_probe(self, ch, body, prev_disk, prev, trusted):
+        # 2. probe：Level 1 整份跳过 / Level 2 清单级增量合并 / 全量覆盖（兼容旧 Agent）；
+        #    哈希经 probe_hashes 每条清单只序列化一次，复用落盘里已核对过的 probe_sha / probe_queue_shas，不重复整份重算（#572 审查）
+        self.prev_pr = prev_disk.get("probe") if (prev_disk is not None and isinstance(prev_disk.get("probe"), dict)) else None
+        if self.prev_pr is None:
+            self.prev_pr_sha, self.prev_q_shas = None, {}
+        elif trusted and isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
+            self.prev_pr_sha, self.prev_q_shas = prev_disk["probe_sha"], prev_disk["probe_queue_shas"]
+        else:
+            self.prev_pr_sha, self.prev_q_shas = probe_hashes(self.prev_pr)
+        self.probe_reused = self.probe_merged = False
+        if self.probe_unchanged_req or self.probe_delta_req:
+            self.probe, self.probe_sha, self.probe_queue_shas = self.prev_pr, self.prev_pr_sha, self.prev_q_shas
+            ok = False
+            if self.probe_unchanged_req:
+                if self.prev_pr_sha is not None and self.client_probe_sha == self.prev_pr_sha:
+                    pt = body.get("probe_t")
+                    if isinstance(pt, (int, float)) and not isinstance(pt, bool):
+                        self.probe = dict(self.prev_pr, t=pt)
+                    elif isinstance(prev, dict) and isinstance(prev.get("probe"), dict) and prev["probe"].get("t") is not None:
+                        self.probe = dict(self.prev_pr, t=prev["probe"]["t"])
+                    self.probe_reused = ok = True
+            elif self.client_probe_sha is not None:
+                raw_unchanged_qs = body.get("probe_unchanged_queues")
+                merged, m_sha, m_q_shas, merge_err = merge_probe_delta(
+                    self.prev_pr, body.get("probe"), raw_unchanged_qs if isinstance(raw_unchanged_qs, dict) else {},
+                    expected_probe_sha=self.client_probe_sha, prev_queue_shas=self.prev_q_shas,
+                )
+                if merge_err is None:
+                    self.probe, self.probe_sha, self.probe_queue_shas = merged, m_sha, m_q_shas
+                    self.probe_merged = ok = True
+            if ok:
+                self.need_full_probe = not ch.probe_verified   # 服务端重启后首次：本轮已核对可采纳，下一轮全量校准
+            else:
+                # 缺基线、清单缺失或哈希失配：拒收残缺增量，保留旧落盘并要求下一轮全量补发
+                self.need_full_probe = True
+                ch.probe_verified = False
+        else:
+            self.probe = body.get("probe") if isinstance(body.get("probe"), dict) else None
+            self.probe_sha, self.probe_queue_shas = probe_hashes(self.probe)
+            self.need_full_probe = False
+            ch.probe_verified = True
+
+    def _save_history(self, h, body, prev):
+        hid, instance_id, t = self.hid, self.instance_id, self.t
+        # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
+        # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
+        is_eph = CP.host_caps(h).source == "ephemeral"
+        ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
+        eph_res: dict | None = None
+        bound_pid = str(h.get("project") or "").strip() if is_eph else ""
+        if is_eph:
+            # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
+            _validate_ephemeral_payload(
+                hid, bound_pid, status=self.status, events=self.events, usage=self.usage, regs=self.regs,
+            )
+            # 再在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
+            # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
+            from . import ephemeral as EP
+            eph_res = EP.sync_agent_state(
+                hid,
+                status=self.status,
+                meta=ephemeral_meta,
+                usage=self.usage,
+                client_clock=self.clock,
+                instance_id=instance_id,
+                t=t,
+            )
+            if not eph_res or eph_res.get("stale_instance"):
+                raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
+            if not eph_res.get("closing"):
+                h = EP.active_agent_host(hid) or h
+        saved_usage = self.usage
+        if self.events or self.usage:
+            from . import overview as OV
+            sd = OV.state_dir()
+            if self.events:
+                OV._keep_log(sd, hid, self.events, t)
+            if self.usage:
+                st_idx = self.status if isinstance(self.status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
+                gpu_idx = {
+                    g["uuid"]: g["i"]
+                    for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
+                    if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
+                }
+                if is_eph:
+                    # 临时 Agent 主机补全规格与 CU 速率元数据，使 /api/ephemeral/usage 与 spec_cu_rates 透明兼容（#739）
+                    accel_v = (ephemeral_meta or {}).get("accel") or h.get("accel")
+                    if not accel_v:
+                        gs_i = ((st_idx or {}).get("info") or {}).get("gpus") or []
+                        if gs_i and isinstance(gs_i[0], dict):
+                            accel_v = gs_i[0].get("name")
+                    cu_v = (ephemeral_meta or {}).get("cu_rate") if (ephemeral_meta and ephemeral_meta.get("cu_rate") is not None) else h.get("cu_rate")
+                    mem_info = ((st_idx or {}).get("info") or {}).get("mem")
+                    mem_gb = mem_info.get("limit") if isinstance(mem_info, dict) else None
+                    enriched_usage = []
+                    for row in self.usage:
+                        r2 = dict(row)
+                        r2["project"] = bound_pid
+                        r2["eph"] = 1
+                        if accel_v and not r2.get("accel"):
+                            r2["accel"] = accel_v
+                        if cu_v is not None and r2.get("cu_rate") is None:
+                            r2["cu_rate"] = cu_v
+                        if isinstance(mem_gb, (int, float)) and mem_gb > 0 and r2.get("mem_gb") is None:
+                            r2["mem_gb"] = round(float(mem_gb), 2)
+                        enriched_usage.append(r2)
+                    saved_usage = enriched_usage
+                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
+                else:
+                    OV._keep_usage(sd, hid, self.usage, t, gpu_idx)
+        return h, is_eph, eph_res, saved_usage
+
+    def _persist(self, ch, sf, prev_disk, disk_sig, was_offline, saved_usage, is_eph, eph_res):
+        hid, instance_id, t = self.hid, self.instance_id, self.t
+        # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
+        prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
+        prev_usage = prev_disk.get("usage") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
+        recent_events = (prev_events + self.events)[-60:] if self.events else prev_events[-60:]
+        recent_usage = (prev_usage + saved_usage)[-60:] if saved_usage else prev_usage[-60:]
+        if not self.log_lines and isinstance(prev_disk, dict) and isinstance(prev_disk.get("log"), list):
+            self.log_lines = prev_disk["log"][-LOG_MAX_LINES:]
+
+        is_eph_closing = bool(is_eph and eph_res and eph_res.get("closing"))
+        # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层；
+        # 临时 Agent 终态 closing=True 时 events/usage 已直落 SQLite，不再重写 state 文件避免清理后复活（#739）
+        disk_last = float(prev_disk.get("last_sync") or 0) if prev_disk is not None else 0.0
+        skip_persist = (
+            prev_disk is not None
+            and disk_sig is not None
+            and not was_offline
+            and not self.need_full_status
+            and not self.need_full_probe
+            and (self.status_reused or (self.status is None and prev_disk.get("status") is None))
+            and (self.probe_reused or (self.probe is None and prev_disk.get("probe") is None))
+            and not self.events
+            and not self.usage
+            and self.status_error == prev_disk.get("status_error")
+            and self.stopped == prev_disk.get("stopped")
+            and self.worker_alive == prev_disk.get("worker_alive")
+            and self.log_lines == (prev_disk.get("log") or [])
+            and self.regs == (prev_disk.get("regs") or [])
+            and self.clean_meta == (prev_disk.get("meta") or {})
+            and prev_disk.get("status_sha") == self.status_sha
+            and prev_disk.get("probe_sha") == self.probe_sha
+            and 0.0 <= (t - disk_last) < HEARTBEAT_PERSIST_S
+        )
+        if is_eph_closing:
+            pass
+        elif skip_persist:
+            with ch.cond:
+                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                ch.hb_sig = disk_sig
+                ch.hb_last_sync = round(t, 3)
+                ch.hb_clock = self.clock
+                ch.hb_probe_t = self.probe.get("t") if isinstance(self.probe, dict) else None
+        else:
+            rec = {
+                "host_id": hid,
+                "last_sync": round(t, 3),
+                "clock": self.clock,
+                "status": self.status,
+                "status_sha": self.status_sha,
+                "status_error": self.status_error,
+                "stopped": self.stopped,
+                "worker_alive": self.worker_alive,
+                "log": self.log_lines,
+                "events": recent_events,
+                "usage": recent_usage,
+                "regs": self.regs,
+                "probe": self.probe,
+                "probe_sha": self.probe_sha,
+                "probe_queue_shas": self.probe_queue_shas,
+                "meta": self.clean_meta,
+            }
+            raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))   # 同 save_json 的写法，序列化一次兼作总量核对
+            if self.probe_merged and len(raw.encode("utf-8")) > SYNC_MAX_BYTES:
+                # 合并后的记录也守单次 sync 上限：未变清单不随请求体计入 16 MiB，防止逐轮只增不删把落盘撑大（#572 审查）；
+                # 拒收这次合并、保留旧 probe，要求全量（全量请求自身受请求体上限约束）
+                self.probe, self.probe_sha, self.probe_queue_shas = self.prev_pr, self.prev_pr_sha, self.prev_q_shas
+                self.need_full_probe = True
+                ch.probe_verified = False
+                rec.update(probe=self.probe, probe_sha=self.probe_sha, probe_queue_shas=self.probe_queue_shas)
+                raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+            with _STATE_IO_LOCK:
+                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
+                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
+                _agent_dir().mkdir(parents=True, exist_ok=True)
+                write_atomic(sf, raw)
+                ch.saved_sig = file_sig(sf)
+            with ch.cond:
+                ch.hb_sig = None
+
+
 def sync(
     hid: str,
     body: dict,
@@ -1057,39 +1314,7 @@ def sync(
     if not isinstance(body, dict):
         raise U.Denied(400, "sync 请求体须为 JSON 对象")
 
-    status_unchanged_req = body.get("status_unchanged") is True
-    probe_unchanged_req = body.get("probe_unchanged") is True
-    probe_delta_req = body.get("probe_delta") is True
-    if probe_unchanged_req and probe_delta_req:
-        raise U.Denied(400, "probe_unchanged 与 probe_delta 不能同时为真")
-    if not status_unchanged_req:
-        raw_status = body.get("status")
-        if raw_status is not None and not isinstance(raw_status, dict):
-            raise U.Denied(400, "status 须为对象或 null")
-    else:
-        raw_status = None
-
-    client_status_sha = body.get("status_sha") if isinstance(body.get("status_sha"), str) and body.get("status_sha") else None
-    client_probe_sha = body.get("probe_sha") if isinstance(body.get("probe_sha"), str) and body.get("probe_sha") else None
-    status_error = str(body.get("status_error"))[:300] if body.get("status_error") else None
-    clock_raw = body.get("clock")
-    try:
-        clock = int(clock_raw) if clock_raw is not None and not isinstance(clock_raw, bool) else round(t)
-    except (TypeError, ValueError):
-        clock = round(t)
-    stopped = str(body.get("stopped")).strip()[:200] if body.get("stopped") else None
-    worker_alive = body["worker_alive"] if isinstance(body.get("worker_alive"), bool) else None   # 状态过期时 Agent 核实的 worker 进程在不在（#599）
-    log_lines = _clean_lines(body.get("log_lines"), LOG_MAX_LINES)
-    events = _clean_rows(body.get("events"), EVENTS_MAX_ROWS)
-    usage = _clean_rows(body.get("usage"), USAGE_MAX_ROWS)
-    regs = _clean_rows(body.get("regs"), 500)
-    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
-    clean_meta = {
-        k: meta.get(k)
-        for k in ("os", "release", "arch", "is_wsl", "py", "gpus", "data_root", "free_gb", "writable", "worker_sha", "agent_ver")
-        if k in meta
-    }
-
+    report = _AgentSync(hid, body, instance_id, t)
     ch = _chan(hid)
     with ch.sync_lock:
         sf = _state_file(hid)
@@ -1101,217 +1326,13 @@ def sync(
         disk_sig = file_sig(sf) if prev_disk is not None else None
         trusted = disk_sig is not None and disk_sig == ch.saved_sig   # 落盘是本进程写的：摘要字段可直接用
 
-        # 1. status：整份内容哈希（含 t，防 STALE_S 误判）与上次落盘一致才复用；缺基线或失配保留旧落盘并要求下一轮全量
-        prev_st = prev_disk.get("status") if (prev_disk is not None and isinstance(prev_disk.get("status"), dict)) else None
-        status_reused = False
-        if status_unchanged_req:
-            base_st_sha = None
-            if prev_st is not None:
-                cached = prev_disk.get("status_sha") if trusted else None
-                base_st_sha = cached if isinstance(cached, str) and cached else sync_content_hash(prev_st)
-            status, status_sha = prev_st, base_st_sha
-            if base_st_sha is not None and client_status_sha == base_st_sha:
-                status_reused = True
-                need_full_status = not ch.status_verified   # 服务端重启后首次：当轮复用落盘防闪烁，下一轮全量校准
-            else:
-                need_full_status = True
-                ch.status_verified = False
-        else:
-            status = raw_status
-            status_sha = sync_content_hash(status) if isinstance(status, dict) else None
-            need_full_status = False
-            ch.status_verified = True
-
-        # 2. probe：Level 1 整份跳过 / Level 2 清单级增量合并 / 全量覆盖（兼容旧 Agent）；
-        #    哈希经 probe_hashes 每条清单只序列化一次，复用落盘里已核对过的 probe_sha / probe_queue_shas，不重复整份重算（#572 审查）
-        prev_pr = prev_disk.get("probe") if (prev_disk is not None and isinstance(prev_disk.get("probe"), dict)) else None
-        if prev_pr is None:
-            prev_pr_sha, prev_q_shas = None, {}
-        elif trusted and isinstance(prev_disk.get("probe_sha"), str) and prev_disk.get("probe_sha") and isinstance(prev_disk.get("probe_queue_shas"), dict):
-            prev_pr_sha, prev_q_shas = prev_disk["probe_sha"], prev_disk["probe_queue_shas"]
-        else:
-            prev_pr_sha, prev_q_shas = probe_hashes(prev_pr)
-        probe_reused = probe_merged = False
-        if probe_unchanged_req or probe_delta_req:
-            probe, probe_sha, probe_queue_shas = prev_pr, prev_pr_sha, prev_q_shas
-            ok = False
-            if probe_unchanged_req:
-                if prev_pr_sha is not None and client_probe_sha == prev_pr_sha:
-                    pt = body.get("probe_t")
-                    if isinstance(pt, (int, float)) and not isinstance(pt, bool):
-                        probe = dict(prev_pr, t=pt)
-                    elif isinstance(prev, dict) and isinstance(prev.get("probe"), dict) and prev["probe"].get("t") is not None:
-                        probe = dict(prev_pr, t=prev["probe"]["t"])
-                    probe_reused = ok = True
-            elif client_probe_sha is not None:
-                raw_unchanged_qs = body.get("probe_unchanged_queues")
-                merged, m_sha, m_q_shas, merge_err = merge_probe_delta(
-                    prev_pr, body.get("probe"), raw_unchanged_qs if isinstance(raw_unchanged_qs, dict) else {},
-                    expected_probe_sha=client_probe_sha, prev_queue_shas=prev_q_shas,
-                )
-                if merge_err is None:
-                    probe, probe_sha, probe_queue_shas = merged, m_sha, m_q_shas
-                    probe_merged = ok = True
-            if ok:
-                need_full_probe = not ch.probe_verified   # 服务端重启后首次：本轮已核对可采纳，下一轮全量校准
-            else:
-                # 缺基线、清单缺失或哈希失配：拒收残缺增量，保留旧落盘并要求下一轮全量补发
-                need_full_probe = True
-                ch.probe_verified = False
-        else:
-            probe = body.get("probe") if isinstance(body.get("probe"), dict) else None
-            probe_sha, probe_queue_shas = probe_hashes(probe)
-            need_full_probe = False
-            ch.probe_verified = True
-
-        # 返回 200 确认客户端游标前，立即复用 overview 唯一历史落盘逻辑持久化全部增量 events / usage，
-        # 避免连续补传速度超过 overview 采集速度时因内存/状态文件截断而丢历史（#402）
-        is_eph = CP.host_caps(h).source == "ephemeral"
-        ephemeral_meta = body.get("ephemeral_meta") if (is_eph and isinstance(body.get("ephemeral_meta"), dict)) else None
-        eph_res: dict | None = None
-        bound_pid = str(h.get("project") or "").strip() if is_eph else ""
-        if is_eph:
-            # 落盘任何临时实例状态、事件与用量前，先严格核对载荷全部归属令牌绑定项目，防止跨项目污染（#739）
-            _validate_ephemeral_payload(
-                hid, bound_pid, status=status, events=events, usage=usage, regs=regs,
-            )
-            # 再在 ephemeral 锁内按 instance_id 原子核对并更新临时实例状态：
-            # 若同名主机已被新实例接替，直接 401 拒绝，绝不写入旧实例的 events/usage/state 或吊销新令牌（#739）
-            from . import ephemeral as EP
-            eph_res = EP.sync_agent_state(
-                hid,
-                status=status,
-                meta=ephemeral_meta,
-                usage=usage,
-                client_clock=clock,
-                instance_id=instance_id,
-                t=t,
-            )
-            if not eph_res or eph_res.get("stale_instance"):
-                raise U.Denied(401, f"临时主机 {hid} 已被新实例接替，忽略过期同步")
-            if not eph_res.get("closing"):
-                h = EP.active_agent_host(hid) or h
-        saved_usage = usage
-        if events or usage:
-            from . import overview as OV
-            sd = OV.state_dir()
-            if events:
-                OV._keep_log(sd, hid, events, t)
-            if usage:
-                st_idx = status if isinstance(status, dict) else (prev.get("status") if isinstance(prev, dict) else None)
-                gpu_idx = {
-                    g["uuid"]: g["i"]
-                    for g in ((st_idx or {}).get("info") or {}).get("gpus") or []
-                    if isinstance(g, dict) and g.get("uuid") is not None and g.get("i") is not None
-                }
-                if is_eph:
-                    # 临时 Agent 主机补全规格与 CU 速率元数据，使 /api/ephemeral/usage 与 spec_cu_rates 透明兼容（#739）
-                    accel_v = (ephemeral_meta or {}).get("accel") or h.get("accel")
-                    if not accel_v:
-                        gs_i = ((st_idx or {}).get("info") or {}).get("gpus") or []
-                        if gs_i and isinstance(gs_i[0], dict):
-                            accel_v = gs_i[0].get("name")
-                    cu_v = (ephemeral_meta or {}).get("cu_rate") if (ephemeral_meta and ephemeral_meta.get("cu_rate") is not None) else h.get("cu_rate")
-                    mem_info = ((st_idx or {}).get("info") or {}).get("mem")
-                    mem_gb = mem_info.get("limit") if isinstance(mem_info, dict) else None
-                    enriched_usage = []
-                    for row in usage:
-                        r2 = dict(row)
-                        r2["project"] = bound_pid
-                        r2["eph"] = 1
-                        if accel_v and not r2.get("accel"):
-                            r2["accel"] = accel_v
-                        if cu_v is not None and r2.get("cu_rate") is None:
-                            r2["cu_rate"] = cu_v
-                        if isinstance(mem_gb, (int, float)) and mem_gb > 0 and r2.get("mem_gb") is None:
-                            r2["mem_gb"] = round(float(mem_gb), 2)
-                        enriched_usage.append(r2)
-                    saved_usage = enriched_usage
-                    OV._keep_usage(sd, hid, enriched_usage, t, gpu_idx)
-                else:
-                    OV._keep_usage(sd, hid, usage, t, gpu_idx)
-
-        # 状态文件仅保留最近窗口供 overview._host_entry 展示 e["done"][-60:]，完整历史已安全落盘
-        prev_events = prev_disk.get("events") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("events"), list) else []
-        prev_usage = prev_disk.get("usage") if isinstance(prev_disk, dict) and isinstance(prev_disk.get("usage"), list) else []
-        recent_events = (prev_events + events)[-60:] if events else prev_events[-60:]
-        recent_usage = (prev_usage + saved_usage)[-60:] if saved_usage else prev_usage[-60:]
-        if not log_lines and isinstance(prev_disk, dict) and isinstance(prev_disk.get("log"), list):
-            log_lines = prev_disk["log"][-LOG_MAX_LINES:]
-
-        is_eph_closing = bool(is_eph and eph_res and eph_res.get("closing"))
-        # 纯心跳零变化时在 HEARTBEAT_PERSIST_S 窗口内跳过重盘重写，仅更新受 file_sig 守卫的内存心跳叠加层；
-        # 临时 Agent 终态 closing=True 时 events/usage 已直落 SQLite，不再重写 state 文件避免清理后复活（#739）
-        disk_last = float(prev_disk.get("last_sync") or 0) if prev_disk is not None else 0.0
-        skip_persist = (
-            prev_disk is not None
-            and disk_sig is not None
-            and not was_offline
-            and not need_full_status
-            and not need_full_probe
-            and (status_reused or (status is None and prev_disk.get("status") is None))
-            and (probe_reused or (probe is None and prev_disk.get("probe") is None))
-            and not events
-            and not usage
-            and status_error == prev_disk.get("status_error")
-            and stopped == prev_disk.get("stopped")
-            and worker_alive == prev_disk.get("worker_alive")
-            and log_lines == (prev_disk.get("log") or [])
-            and regs == (prev_disk.get("regs") or [])
-            and clean_meta == (prev_disk.get("meta") or {})
-            and prev_disk.get("status_sha") == status_sha
-            and prev_disk.get("probe_sha") == probe_sha
-            and 0.0 <= (t - disk_last) < HEARTBEAT_PERSIST_S
-        )
-        if is_eph_closing:
-            pass
-        elif skip_persist:
-            with ch.cond:
-                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
-                ch.hb_sig = disk_sig
-                ch.hb_last_sync = round(t, 3)
-                ch.hb_clock = clock
-                ch.hb_probe_t = probe.get("t") if isinstance(probe, dict) else None
-        else:
-            rec = {
-                "host_id": hid,
-                "last_sync": round(t, 3),
-                "clock": clock,
-                "status": status,
-                "status_sha": status_sha,
-                "status_error": status_error,
-                "stopped": stopped,
-                "worker_alive": worker_alive,
-                "log": log_lines,
-                "events": recent_events,
-                "usage": recent_usage,
-                "regs": regs,
-                "probe": probe,
-                "probe_sha": probe_sha,
-                "probe_queue_shas": probe_queue_shas,
-                "meta": clean_meta,
-            }
-            raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))   # 同 save_json 的写法，序列化一次兼作总量核对
-            if probe_merged and len(raw.encode("utf-8")) > SYNC_MAX_BYTES:
-                # 合并后的记录也守单次 sync 上限：未变清单不随请求体计入 16 MiB，防止逐轮只增不删把落盘撑大（#572 审查）；
-                # 拒收这次合并、保留旧 probe，要求全量（全量请求自身受请求体上限约束）
-                probe, probe_sha, probe_queue_shas = prev_pr, prev_pr_sha, prev_q_shas
-                need_full_probe = True
-                ch.probe_verified = False
-                rec.update(probe=probe, probe_sha=probe_sha, probe_queue_shas=probe_queue_shas)
-                raw = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
-            with _STATE_IO_LOCK:
-                if ch.closed or (instance_id and ch.instance_id and ch.instance_id != instance_id):
-                    raise U.Denied(401, f"临时主机 {hid} 通道已关闭或已被新实例接替")
-                _agent_dir().mkdir(parents=True, exist_ok=True)
-                write_atomic(sf, raw)
-                ch.saved_sig = file_sig(sf)
-            with ch.cond:
-                ch.hb_sig = None
+        report._merge_status(ch, prev_disk, trusted)
+        report._merge_probe(ch, body, prev_disk, prev, trusted)
+        h, is_eph, eph_res, saved_usage = report._save_history(h, body, prev)
+        report._persist(ch, sf, prev_disk, disk_sig, was_offline, saved_usage, is_eph, eph_res)
 
         # 同步更新令牌元数据中的 os / arch / agent_ver（仅变化时写盘；按 token_hash 精准更新避免误改新实例令牌）
-        _update_token_meta(hid, clean_meta, token_hash=token_hash)
+        _update_token_meta(hid, report.clean_meta, token_hash=token_hash)
 
         merged_spec = _merged_probe_spec(hid, h)
 
@@ -1325,7 +1346,7 @@ def sync(
         send_put = put_files if (put_files and put_sig != client_put_sig) else None
 
         wake_overview, wake_projects = sync_wakes(
-            prev, status, probe, events, usage, probe_specs, was_offline, stopped=stopped,
+            prev, report.status, report.probe, report.events, report.usage, probe_specs, was_offline, stopped=report.stopped,
         )
 
     eph_action: str | None = None
@@ -1350,11 +1371,11 @@ def sync(
         "put_sig": put_sig,
         "worker_bundle_sha": _bundle_sha(),
         "commands": cmds,
-        "status_sha": status_sha,
-        "probe_sha": probe_sha,
-        "probe_queue_shas": probe_queue_shas,
-        "need_full_status": need_full_status,
-        "need_full_probe": need_full_probe,
+        "status_sha": report.status_sha,
+        "probe_sha": report.probe_sha,
+        "probe_queue_shas": report.probe_queue_shas,
+        "need_full_status": report.need_full_status,
+        "need_full_probe": report.need_full_probe,
     }
     if eph_action:
         resp["action"] = eph_action
