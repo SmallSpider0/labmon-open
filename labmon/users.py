@@ -2452,6 +2452,186 @@ def _clean_room(st: dict, own_set: set[str], *, show_others: bool,
     return nroom
 
 
+def _clean_restricted_fields(nh: dict, own_set: set, *, admin: bool) -> None:
+    """裁剪成员和被共享管理员看到的工作盘、借用、续租与平台状态。"""
+    if isinstance(nh.get("work_disk"), dict):
+        nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
+    if isinstance(nh.get("borrow"), dict):
+        nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=admin)
+    if isinstance(nh.get("renew"), dict):
+        # 普通用户/非机主视图剥离续租详情中的他人任务名、阻塞清单与本地路径，仅保留脱敏阶段与时间窗口（#908）
+        rr = nh["renew"]
+        st_name = rr.get("stage") or (
+            "held" if rr.get("state") == "held"
+            else "ready" if rr.get("state") == "ready"
+            else "draining" if rr.get("mode") == "drain"
+            else "deadline"
+        )
+        safe_why = {
+            "deadline": "软截止控流中，截止前跑得完的任务照常放行",
+            "draining": "排空中，等待当前在跑任务完成",
+            "grace_stop": "续租前优雅停宽限中，等待任务退出",
+            "ready": "已排空，准备续租",
+            "renewing": "自动续租中",
+            "held": "续租后待管理员恢复放行",
+        }.get(st_name, "续租维护准备中")
+        nh["renew"] = {
+            k: rr[k] for k in ("state", "mode", "deadline", "end", "drain_s", "auto") if k in rr
+        }
+        nh["renew"]["stage"] = st_name
+        nh["renew"]["why"] = safe_why
+    if not admin and not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
+        sc = nh["lw"]["scan"]
+        nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}
+    if not admin:
+        has_op = bool(nh.get("op_kind") or nh.get("op_label"))
+        hl = nh.get("health")
+        is_renew_hl = isinstance(hl, dict) and hl.get("state") == "renew"
+        if has_op or is_renew_hl:
+            from .fleetops import op_view
+            ov = op_view(str(nh.get("op_kind") or ""), admin=False)
+            if has_op:
+                nh["op_kind"], nh["op_label"] = ov["kind"], ov["label"]
+            if is_renew_hl:
+                nh["health"] = {**hl, "why": ov["label"]}
+
+
+def _clean_restricted_jobs(nst: dict, st: dict, own_set: set, own_run_names: set, own_all_names: set,
+                           raw_run: list, raw_ext: list, vis_hosts, vis_pools) -> None:
+    """仅展示本人任务明细，其他项目仅留匿名占用。"""
+    # 预先通过唯一实现 worker.pure.other_load 算出他项纯数字聚合（queued/until），供普通用户 labmon status 零泄露汇总
+    ol = other_load(st, own_set)
+    if ol["queued"] > 0 or ol["until"] is not None:
+        nst["other_load"] = {"queued": ol["queued"], "until": ol["until"]}
+    else:
+        nst.pop("other_load", None)
+
+    if isinstance(st.get("running"), list):
+        nst["running"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_run]
+    if isinstance(st.get("external"), list):
+        nst["external"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_ext]
+    if isinstance(st.get("waiting"), list):
+        sp_map = _shared_pool_map(st)
+        clean_wait: list[dict] = []
+        for w in st["waiting"]:
+            if not isinstance(w, dict):
+                continue
+            w2 = _with_shared_pool(w, sp_map)
+            if w2.get("project") in own_set:
+                clean_wait.append(_clean_waiting_row(w2, own_set, vis_hosts=vis_hosts))
+            elif w2.get("name") or w2.get("other"):
+                clean_wait.append(_anon_waiting(w2, vis_hosts=vis_hosts, vis_pools=vis_pools))
+        nst["waiting"] = clean_wait
+    if isinstance(st.get("queues"), list):
+        own_qs = []
+        for q in st["queues"]:
+            if not isinstance(q, dict) or q.get("project") not in own_set:
+                continue
+            if isinstance(q.get("dur"), dict):
+                own_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in own_run_names}})
+            else:
+                own_qs.append(q)
+        nst["queues"] = own_qs
+    if isinstance(st.get("todo"), list):
+        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict) and t.get("project") in own_set]
+    if isinstance(st.get("plan"), dict):
+        pl = dict(st["plan"])
+        if isinstance(pl.get("lanes"), list):
+            pl["lanes"] = [_clean_plan_lane(ln, own_set) for ln in pl["lanes"] if isinstance(ln, dict) and ln.get("project") in own_set]
+        nst["plan"] = pl
+    if isinstance(st.get("voided"), list):
+        nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
+    if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
+        nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
+    if isinstance(st.get("room"), dict):
+        nst["room"] = _clean_room(st, own_set, show_others=False)
+
+
+def _clean_restricted_resources(nst: dict, st: dict, own_set: set) -> None:
+    """按项目裁剪限流、指令、用量与存储。"""
+    if isinstance(st.get("throttle"), dict):
+        th = dict(st["throttle"])
+        if isinstance(th.get("over"), list):
+            th["over"] = [o for o in th["over"] if isinstance(o, dict) and o.get("project") in own_set]
+        nst["throttle"] = th
+    if isinstance(st.get("overrides"), list):
+        nst["overrides"] = _clean_overrides(st["overrides"], own_set)
+    if isinstance(st.get("local"), dict):
+        loc = dict(st["local"])
+        if isinstance(loc.get("jobs"), list):
+            loc["jobs"] = [r for r in loc["jobs"] if isinstance(r, dict) and r.get("project") in own_set]
+        nst["local"] = loc
+    if isinstance(st.get("share"), dict):
+        sh = st["share"]
+        nsh = {k: sh[k] for k in ("wait_cap_min", "half_life_h", "contended") if k in sh}
+        if isinstance(sh.get("weight"), dict):
+            nsh["weight"] = {k: v for k, v in sh["weight"].items() if k in own_set}
+        if isinstance(sh.get("use"), dict):
+            nsh["use"] = {k: v for k, v in sh["use"].items() if k in own_set}
+            nsh["use_total"] = round(sum(v for v in sh["use"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
+        if isinstance(sh.get("cuse"), dict):
+            nsh["cuse"] = {k: v for k, v in sh["cuse"].items() if k in own_set}
+            nsh["cuse_total"] = round(sum(v for v in sh["cuse"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
+        if isinstance(sh.get("wait"), list):
+            nsh["wait"] = [p for p in sh["wait"] if p in own_set]
+        if isinstance(sh.get("run"), list):
+            nsh["run"] = [r for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
+        elif isinstance(sh.get("run"), dict):
+            nsh["run"] = {k: v for k, v in sh["run"].items() if k in own_set}
+        nst["share"] = nsh
+    if isinstance(st.get("storage"), dict):
+        sg = st["storage"]
+        nsg = {k: sg[k] for k in ("t", "own") if k in sg}
+        if isinstance(sg.get("local"), dict):
+            nsg["local"] = {k: v for k, v in sg["local"].items() if k in own_set}
+        if isinstance(sg.get("projects"), dict):
+            nsg["projects"] = {k: v for k, v in sg["projects"].items() if v in own_set}
+        if isinstance(sg.get("work"), dict):
+            wk = sg["work"]
+            nwk = {k: wk[k] for k in ("root", "t", "b", "pending", "common") if k in wk}
+            if isinstance(wk.get("projects"), dict):
+                nwk["projects"] = {k: v for k, v in wk["projects"].items() if k in own_set}
+            nsg["work"] = nwk
+        if isinstance(sg.get("wrote"), dict):
+            wr = sg["wrote"]
+            nsg["wrote"] = {k: wr[k] for k in ("since", "b", "n", "pending", "t") if k in wr}
+        nst["storage"] = nsg
+    if isinstance(st.get("disk"), dict):
+        nst["disk"] = {**st["disk"], "now": None}
+
+
+def _clean_restricted_gpu_procs(nst: dict, st: dict, own_set: set, own_run_names: set,
+                                other_run_names: set, own_run_pids: set) -> None:
+    """保留本人任务与保活进程明细，匿名展示其他 GPU 占用。"""
+    if isinstance(st.get("gpu_procs"), list):
+        clean_gp = []
+        for p in st["gpu_procs"]:
+            if not isinstance(p, dict):
+                continue
+            owner = p.get("owner")
+            if owner == "keepalive":
+                clean_gp.append(p)
+            elif owner == "job":
+                proj = p.get("project")
+                jname = p.get("job")
+                is_own = (proj in own_set) if proj else (
+                    bool(jname) and jname in own_run_names and (jname not in other_run_names or p.get("pid") in own_run_pids)
+                )
+                if is_own:
+                    clean_gp.append(p)
+                else:
+                    clean_gp.append({"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other_job"})
+            else:
+                item = {"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other"}
+                if p.get("ka"):
+                    item["ka"] = True
+                    for kf in ("hpid", "pid", "t0"):
+                        if kf in p:
+                            item[kf] = p[kf]
+                clean_gp.append(item)
+        nst["gpu_procs"] = clean_gp
+
+
 def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
                 keep_others: bool | None = None, exclude_projs: set[str] | None = None,
                 vis_hosts: set[str] | frozenset[str] | None = None,
@@ -2556,176 +2736,17 @@ def _clean_host(h: dict, own, *, admin: bool = False, lite: bool = False,
     if "done" in nh and isinstance(nh["done"], list):
         own_done = [_clean_done_row(r, own_all_names) for r in raw_done if r.get("project") in own_set]
         nh["done"] = _trim_done(own_done)
-    if isinstance(nh.get("work_disk"), dict):
-        nh["work_disk"] = _clean_work_disk(nh["work_disk"], own_set)
-    if isinstance(nh.get("borrow"), dict):
-        nh["borrow"] = _clean_host_borrow(nh["borrow"], own_set, admin=admin)
-    if isinstance(nh.get("renew"), dict):
-        # 普通用户/非机主视图剥离续租详情中的他人任务名、阻塞清单与本地路径，仅保留脱敏阶段与时间窗口（#908）
-        rr = nh["renew"]
-        st_name = rr.get("stage") or (
-            "held" if rr.get("state") == "held"
-            else "ready" if rr.get("state") == "ready"
-            else "draining" if rr.get("mode") == "drain"
-            else "deadline"
-        )
-        safe_why = {
-            "deadline": "软截止控流中，截止前跑得完的任务照常放行",
-            "draining": "排空中，等待当前在跑任务完成",
-            "grace_stop": "续租前优雅停宽限中，等待任务退出",
-            "ready": "已排空，准备续租",
-            "renewing": "自动续租中",
-            "held": "续租后待管理员恢复放行",
-        }.get(st_name, "续租维护准备中")
-        nh["renew"] = {
-            k: rr[k] for k in ("state", "mode", "deadline", "end", "drain_s", "auto") if k in rr
-        }
-        nh["renew"]["stage"] = st_name
-        nh["renew"]["why"] = safe_why
-    if not admin and not nh.get("standalone") and isinstance(nh.get("lw"), dict) and isinstance(nh["lw"].get("scan"), dict):
-        sc = nh["lw"]["scan"]
-        nh["lw"] = {**nh["lw"], "scan": {k: ([] if k == "top" else v) for k, v in sc.items() if k != "more"}}
-    if not admin:
-        has_op = bool(nh.get("op_kind") or nh.get("op_label"))
-        hl = nh.get("health")
-        is_renew_hl = isinstance(hl, dict) and hl.get("state") == "renew"
-        if has_op or is_renew_hl:
-            from .fleetops import op_view
-            ov = op_view(str(nh.get("op_kind") or ""), admin=False)
-            if has_op:
-                nh["op_kind"], nh["op_label"] = ov["kind"], ov["label"]
-            if is_renew_hl:
-                nh["health"] = {**hl, "why": ov["label"]}
-
+    _clean_restricted_fields(nh, own_set, admin=admin)
     if not isinstance(st, dict):
         return nh
 
     nst = dict(st)
-    # 预先通过唯一实现 worker.pure.other_load 算出他项纯数字聚合（queued/until），供普通用户 labmon status 零泄露汇总
-    ol = other_load(st, own_set)
-    if ol["queued"] > 0 or ol["until"] is not None:
-        nst["other_load"] = {"queued": ol["queued"], "until": ol["until"]}
-    else:
-        nst.pop("other_load", None)
-
-    if isinstance(st.get("running"), list):
-        nst["running"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_run]
-    if isinstance(st.get("external"), list):
-        nst["external"] = [_clean_own_job(j, own_all_names) if j.get("project") in own_set else _anon_job(j) for j in raw_ext]
-    if isinstance(st.get("waiting"), list):
-        sp_map = _shared_pool_map(st)
-        clean_wait: list[dict] = []
-        for w in st["waiting"]:
-            if not isinstance(w, dict):
-                continue
-            w2 = _with_shared_pool(w, sp_map)
-            if w2.get("project") in own_set:
-                clean_wait.append(_clean_waiting_row(w2, own_set, vis_hosts=vis_hosts))
-            elif w2.get("name") or w2.get("other"):
-                clean_wait.append(_anon_waiting(w2, vis_hosts=vis_hosts, vis_pools=vis_pools))
-        nst["waiting"] = clean_wait
-    if isinstance(st.get("queues"), list):
-        own_qs = []
-        for q in st["queues"]:
-            if not isinstance(q, dict) or q.get("project") not in own_set:
-                continue
-            if isinstance(q.get("dur"), dict):
-                own_qs.append({**q, "dur": {k: v for k, v in q["dur"].items() if k in own_run_names}})
-            else:
-                own_qs.append(q)
-        nst["queues"] = own_qs
-    if isinstance(st.get("todo"), list):
-        nst["todo"] = [t for t in st["todo"] if isinstance(t, dict) and t.get("project") in own_set]
-    if isinstance(st.get("plan"), dict):
-        pl = dict(st["plan"])
-        if isinstance(pl.get("lanes"), list):
-            pl["lanes"] = [_clean_plan_lane(ln, own_set) for ln in pl["lanes"] if isinstance(ln, dict) and ln.get("project") in own_set]
-        nst["plan"] = pl
-    if isinstance(st.get("voided"), list):
-        nst["voided"] = [v for v in st["voided"] if isinstance(v, dict) and v.get("project") in own_set]
-    if isinstance(st.get("shared_lists"), list):   # 算力池共享清单（#581）每项带项目名与清单路径：只留本人项目的
-        nst["shared_lists"] = [x for x in st["shared_lists"] if isinstance(x, dict) and x.get("project") in own_set]
-    if isinstance(st.get("room"), dict):
-        nst["room"] = _clean_room(st, own_set, show_others=False)
+    _clean_restricted_jobs(nst, st, own_set, own_run_names, own_all_names, raw_run, raw_ext, vis_hosts, vis_pools)
     # 前端零消费的后端内部字段在视图层彻底剔除（落盘 snapshot.json 不受影响，#518）
     for k in VIEW_INTERNAL:
         nst.pop(k, None)
-    if isinstance(st.get("throttle"), dict):
-        th = dict(st["throttle"])
-        if isinstance(th.get("over"), list):
-            th["over"] = [o for o in th["over"] if isinstance(o, dict) and o.get("project") in own_set]
-        nst["throttle"] = th
-    if isinstance(st.get("overrides"), list):
-        nst["overrides"] = _clean_overrides(st["overrides"], own_set)
-    if isinstance(st.get("local"), dict):
-        loc = dict(st["local"])
-        if isinstance(loc.get("jobs"), list):
-            loc["jobs"] = [r for r in loc["jobs"] if isinstance(r, dict) and r.get("project") in own_set]
-        nst["local"] = loc
-    if isinstance(st.get("share"), dict):
-        sh = st["share"]
-        nsh = {k: sh[k] for k in ("wait_cap_min", "half_life_h", "contended") if k in sh}
-        if isinstance(sh.get("weight"), dict):
-            nsh["weight"] = {k: v for k, v in sh["weight"].items() if k in own_set}
-        if isinstance(sh.get("use"), dict):
-            nsh["use"] = {k: v for k, v in sh["use"].items() if k in own_set}
-            nsh["use_total"] = round(sum(v for v in sh["use"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
-        if isinstance(sh.get("cuse"), dict):
-            nsh["cuse"] = {k: v for k, v in sh["cuse"].items() if k in own_set}
-            nsh["cuse_total"] = round(sum(v for v in sh["cuse"].values() if isinstance(v, (int, float)) and not isinstance(v, bool)), 3)
-        if isinstance(sh.get("wait"), list):
-            nsh["wait"] = [p for p in sh["wait"] if p in own_set]
-        if isinstance(sh.get("run"), list):
-            nsh["run"] = [r for r in sh["run"] if isinstance(r, (list, tuple)) and r and r[0] in own_set]
-        elif isinstance(sh.get("run"), dict):
-            nsh["run"] = {k: v for k, v in sh["run"].items() if k in own_set}
-        nst["share"] = nsh
-    if isinstance(st.get("storage"), dict):
-        sg = st["storage"]
-        nsg = {k: sg[k] for k in ("t", "own") if k in sg}
-        if isinstance(sg.get("local"), dict):
-            nsg["local"] = {k: v for k, v in sg["local"].items() if k in own_set}
-        if isinstance(sg.get("projects"), dict):
-            nsg["projects"] = {k: v for k, v in sg["projects"].items() if v in own_set}
-        if isinstance(sg.get("work"), dict):
-            wk = sg["work"]
-            nwk = {k: wk[k] for k in ("root", "t", "b", "pending", "common") if k in wk}
-            if isinstance(wk.get("projects"), dict):
-                nwk["projects"] = {k: v for k, v in wk["projects"].items() if k in own_set}
-            nsg["work"] = nwk
-        if isinstance(sg.get("wrote"), dict):
-            wr = sg["wrote"]
-            nsg["wrote"] = {k: wr[k] for k in ("since", "b", "n", "pending", "t") if k in wr}
-        nst["storage"] = nsg
-    if isinstance(st.get("disk"), dict):
-        nst["disk"] = {**st["disk"], "now": None}
-    if isinstance(st.get("gpu_procs"), list):
-        clean_gp = []
-        for p in st["gpu_procs"]:
-            if not isinstance(p, dict):
-                continue
-            owner = p.get("owner")
-            if owner == "keepalive":
-                clean_gp.append(p)
-            elif owner == "job":
-                proj = p.get("project")
-                jname = p.get("job")
-                is_own = (proj in own_set) if proj else (
-                    bool(jname) and jname in own_run_names and (jname not in other_run_names or p.get("pid") in own_run_pids)
-                )
-                if is_own:
-                    clean_gp.append(p)
-                else:
-                    clean_gp.append({"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other_job"})
-            else:
-                item = {"uuid": p.get("uuid"), "mb": p.get("mb"), "owner": "other"}
-                if p.get("ka"):
-                    item["ka"] = True
-                    for kf in ("hpid", "pid", "t0"):
-                        if kf in p:
-                            item[kf] = p[kf]
-                clean_gp.append(item)
-        nst["gpu_procs"] = clean_gp
+    _clean_restricted_resources(nst, st, own_set)
+    _clean_restricted_gpu_procs(nst, st, own_set, own_run_names, other_run_names, own_run_pids)
     if "watchdogs" in nst and not is_admin_borrow:
         nst["watchdogs"] = None
     if not is_admin_borrow and isinstance(st.get("guest"), dict) and isinstance(st["guest"].get("back"), list) and st["guest"]["back"]:
