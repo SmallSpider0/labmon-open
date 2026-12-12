@@ -887,7 +887,7 @@ class BorrowTest(_BorrowFixture, MediumTest):
 
 
 class BorrowProcessTest(_BorrowFixture, LargeTest):
-    REQUIRES = frozenset({"bash"})
+    REQUIRES = frozenset({"bash", "posix"})
 
     def test_stopped_down_auto_returns_and_unblocks_renew(self):
         """#171：借用中服务器被平台强停（link_step 判掉线 + 平台核对显示作业不在运行）→ 按 gone='stopped' 自动归还、

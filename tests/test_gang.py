@@ -144,6 +144,8 @@ class GangHostsTest(LargeTest):
     """两台 worker（t、o）共享一个 HOME（fixtures.Hosts）：各自清单里一个成员，经共享盘上的 status.json（todo）与 gang.json 认组、一起开跑、一起停。
     任务停在闸门上（fixtures.gate），看完再放行；不要卡（gpus=0），不碰本机 GPU。"""
 
+    REQUIRES = frozenset({"bash", "posix"})
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name).resolve()

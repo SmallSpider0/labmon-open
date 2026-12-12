@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import no_git_env, skip_on_windows  # noqa: E402
-from tests.sizes import LargeTest  # noqa: E402
+from tests.sizes import LargeTest, check_requires  # noqa: E402
 from labmon import dist  # noqa: E402
 
 
@@ -1458,6 +1458,9 @@ raise SystemExit(main(["host", "list"]))
     @skip_on_windows("依赖 POSIX bash 客户端安装脚本")
     def test_ca_cert_validation_and_root_install_scripts(self):
         """#477：dist.ca_cert 仅放行纯 PEM 公钥；根目录 install.sh 语法与参数解析正确，install.ps1 与 client.toml 路径一致。"""
+        reason = check_requires(("bash", "posix"))
+        if reason:
+            self.skipTest(reason)
         repo_root = Path(__file__).resolve().parent.parent
         sh_path = self._check_root_install_scripts_contract(repo_root)
         env = self._check_install_sh_e2e(sh_path)
