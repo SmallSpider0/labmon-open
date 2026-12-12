@@ -39,7 +39,14 @@
     "labmon/dist.py",
     "labmon/hostcheck.py",
     "labmon/link.py",
-    "labmon/maint.py"
+    "labmon/maint.py",
+    "labmon/collect.py",
+    "labmon/service.py",
+    "labmon/workerctl.py",
+    "labmon/__main__.py",
+    "labmon/fleetview.py",
+    "labmon/fleetboot.py",
+    "labmon/platform.py"
   ],
   "reportMissingImports": "error",
   "reportMissingTypeStubs": "none"

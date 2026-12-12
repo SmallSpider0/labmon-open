@@ -74,6 +74,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack, cast
 from urllib.parse import quote, urlencode
 
 from . import backup as BK
@@ -99,6 +100,20 @@ from .waits import JOB_BAD_RC, HOLD_MAX
 GAP = 0              # wait：一轮问下来没有消息时隔多久再问（长轮询已在看板那边等过，0；测试改它的 sleep 推进场景）
 
 
+if TYPE_CHECKING:
+    from .config import ProjectBrief
+
+    class _CallOptions(TypedDict, total=False):
+        admin: bool
+        timeout: float
+        patience: float
+        idem: bool | None
+        headers: dict[str, str] | None
+        token_path: Path | None
+        only: str | None
+        auth_token: str | None
+
+
 def _summary(snap: dict, where: str) -> None:
     hosts = "，".join(f"{h['label']}{'正常' if h['ok'] else '失败：' + str(h['error'])}" for h in snap["hosts"])
     print(f"[labmon] {fmt_time(snap['generated'])} {hosts}；告警 {len(snap['alerts'])} 条；页面 {where}", flush=True)
@@ -106,7 +121,7 @@ def _summary(snap: dict, where: str) -> None:
         print("  告警：" + a["msg"], flush=True)
 
 
-def _call(method: str, path: str, body=None, **kw) -> dict | int:
+def _call(method: str, path: str, body: dict[str, Any] | None = None, **kw: Unpack[_CallOptions]) -> dict[str, Any] | int:
     """一次性命令的一个请求：成了回 JSON；看板拒绝打原因回 3，连不上回 2（调用方原样返回这个退出码）。"""
     try:
         return client.call(method, path, body, **kw)
@@ -128,7 +143,7 @@ def _pad_cell(s: str, width: int) -> str:
     return s + (" " * pad)
 
 
-def _tags_text(tags) -> str:
+def _tags_text(tags: object) -> str:
     if not isinstance(tags, list):
         return "-"
     parts = [str(t.get("text") or "").strip() for t in tags if isinstance(t, dict) and t.get("text")]
@@ -553,7 +568,8 @@ def cmd_server(argv: list[str]) -> int:
         else:
             w = a.until.strip()
             end = parse_until("+" + w if re.fullmatch(r"\d+(?:\.\d+)?[mhd]", w) else w)     # 30m、2h 不带 + 也认
-            print(f"[labmon] {MT.start(end, '本机命令行')}")
+            # 仅含空白的参数经 strip 后会让 parse_until 返回 None，保留原调用。
+            print(f"[labmon] {MT.start(end, '本机命令行')}")  # pyright: ignore[reportGeneralTypeIssues]
     except ConfigError as e:
         print(f"[labmon] {e}", file=sys.stderr)
         return 3
@@ -769,7 +785,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     except ConfigError as e:
         print(f"[labmon] 配置错误：{e}", file=sys.stderr)
         return 3
-    limit = stale_limit(b["interval"], b["stale_min"])
+    limit = stale_limit(b["interval"], b["stale_min"])  # pyright: ignore[reportGeneralTypeIssues]  brief 允许小数，stale_limit 声明为整数
     jobs = jobs or []
     saved = _wait_resume(cfg_path, jobs)
     if saved:
@@ -785,7 +801,7 @@ def cmd_wait(cfg_path: str, jobs: list[str] | None = None, take: bool = False) -
     return _wait_poll(cfg_path, jobs, take, b, limit, saved)
 
 
-def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: dict, limit: int, saved: dict) -> int:
+def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: ProjectBrief, limit: float, saved: dict) -> int:
     """沿用恢复的等待状态，处理长轮询、断线重试与版本更新。"""
     first, synced, watch = not saved, bool(saved), saved.get("watch")
     wid = None if jobs else (saved.get("wid") if isinstance(saved.get("wid"), str) and saved.get("wid") else uuid.uuid4().hex[:16])
@@ -815,7 +831,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: dict, limit: int, 
                 if r["act"] in ("push", "pull"):
                     print(f"[labmon] {fmt_time(time.time())} {r['msg']}", flush=True)
                     b = brief(cfg_path)                    # 推上去、拉回来的采集间隔、stale_min 改了：连不上的门槛跟着变
-                    limit = stale_limit(b["interval"], b["stale_min"])
+                    limit = stale_limit(b["interval"], b["stale_min"])  # pyright: ignore[reportGeneralTypeIssues]  brief 允许小数，stale_limit 声明为整数
                 extra = {r["key"]: r["msg"]} if r.get("key") else {}
                 client._LAST_SERVER = None
                 res = client.call("POST", "/api/wait", {"project": b["id"], "jobs": jobs or [], "watch": watch, "hold": 0 if first else HOLD_MAX,
@@ -843,7 +859,7 @@ def _wait_poll(cfg_path: str, jobs: list[str], take: bool, b: dict, limit: int, 
         watch, new, st, done = res.get("watch"), res.get("new") or {}, res.get("jobs") or [], bool(res.get("done"))
         if told:                                       # 这段断网过了门槛：连回来的这一轮叫醒会话，回头看有没有错过的事
             now = time.time()
-            new = {"server_back": f"看板服务又连上了：{fmt_time(down)} 到 {fmt_time(now)} 连不上（{(now - down) / 60:.0f} 分钟）。这期间出现又消失的告警不会再报，"
+            new = {"server_back": f"看板服务又连上了：{fmt_time(cast(float, down))} 到 {fmt_time(now)} 连不上（{(now - cast(float, down)) / 60:.0f} 分钟）。这期间出现又消失的告警不会再报，"
                                   "用 labmon status、labmon check 看看有没有错过的事（任务失败、借到卡、页面上的改动）", **new}
         down, back, rid, take, told = None, 1.0, uuid.uuid4().hex, False, False
         b_urls = res.get("board_urls")

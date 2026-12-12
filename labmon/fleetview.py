@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import time
+from typing import TYPE_CHECKING, Required, TypedDict, cast
 
 from . import borrow as B
 from . import caps as CAP
@@ -19,6 +20,31 @@ from .config import POOL_LABEL, ConfigError, _read_toml, active_hosts, all_hosts
 from .state import iter_rows, load_json, read_rows_since, state_dir
 
 
+if TYPE_CHECKING:
+    class _Stats(TypedDict, total=False):
+        n: Required[int]
+        hours: float
+        frac: dict[str, float]
+        h: dict[str, float]
+        share: float
+        share_h: float
+        util_job: float | None
+        vram_job: int | None
+        cpu_real: float | None
+        mem_real: float | None
+
+    _Borrowed = TypedDict("_Borrowed", {"id": str, "from": str, "h": float})
+
+    class _Lent(TypedDict):
+        id: str
+        to: str
+        h: float
+
+    class _Lending(TypedDict):
+        borrowed: list[_Borrowed]
+        lent: list[_Lent]
+
+
 def _hours(sid: str, since: float | None = None) -> list[dict]:
     f = F.state_dir() / "hours" / f"{sid}.jsonl"
     if since is not None:
@@ -26,7 +52,7 @@ def _hours(sid: str, since: float | None = None) -> list[dict]:
     return list(iter_rows(f))
 
 
-def _stats(rows: list[dict], since: float) -> dict:
+def _stats(rows: list[dict], since: float) -> _Stats:
     """一组小时行（或 _parts 拆出的份）的统计。按小时归一：每份的计数先除以那一小时整台的样本数 N（缺省就是自己的 n），
     再相加。自用主机每分钟一次、探针约 10 分钟一次，混在一个人身上也按小时算；借的人那份只占一小时的一部分。
     lent（借出）只在主人那份里有：算进时间占比，不算进利用率与可共享。"""
@@ -97,7 +123,7 @@ def _by_person(since: float, *, only: str | None = None) -> dict[str, dict[str, 
     return out
 
 
-def _lending(by: dict[str, list[dict]]) -> dict:
+def _lending(by: dict[str, list[dict]]) -> _Lending:
     """一人的借来、借出：borrowed [{id, from, h}]、lent [{id, to, h}]（小时数按那一小时整台的样本数折算）。"""
     bo, le = {}, {}
     for sid, ps in by.items():
@@ -110,7 +136,7 @@ def _lending(by: dict[str, list[dict]]) -> dict:
             "lent": [{"id": k[0], "to": k[1], "h": round(v, 1)} for k, v in sorted(le.items(), key=lambda kv: -kv[1])]}
 
 
-def _strip(rows: list[dict], h0: int) -> tuple[list, int]:
+def _strip(rows: list[dict], h0: int) -> tuple[list[list[str | float | list[str]] | None], int]:
     """近 7 天逐小时：[占多数的状态, 可共享比例(, 借给谁)] 或 None；以及最近连着几小时只有保活或空闲（卡片上标「闲置」）。"""
     cells = {r["h"]: r for r in rows if r["h"] >= h0}
     strip = [[_dominant(c), round(c["sh"] / c["n"], 2)] + ([sorted(c["bw"])] if c.get("bw") else []) if c else None
@@ -162,7 +188,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
         # 实时 sample 改用 worker 状态，避免滞后最多 10 分钟；worker 过期、不在内网或掉线时回退探测样本。小时使用记录（hours/ 的 bw）仍由探针统一记，保持同一小时采样密度一致。
         e = snap_e if F.borrowed(s) or ms["on"] or is_hosted else None
         live = F.worker_fresh(e)
-        smp = F.from_worker(e["status"], cfg, s["holder"], job_owner=F.borrower(s, cfg) if F.borrowed(s) else s["holder"]) if live else st.get("sample") or {}
+        smp = F.from_worker(cast(dict, e)["status"], cfg, s["holder"], job_owner=F.borrower(s, cfg) if F.borrowed(s) else s["holder"]) if live else st.get("sample") or {}
         if smp:                                          # 每组实验归谁：按路径，对不上算兜底归属（借用中 labmon 任务归借用方，其余归使用人）
             smp = {**smp, "work": [w if w["kind"] == "keepalive" else {**w, "owner": who([w.get("cwd"), *reversed(w.get("chain") or [])]) or w.get("owner") or s["holder"],
                                                                        **({"ka_word": F.keepalive_word(w)} if w["kind"] == "job" and w.get("pid") else {})}
@@ -295,7 +321,7 @@ def show(sid: str | None = None, probe: bool = False) -> int:
         F.notify_tick(groups, per_user)            # 与看板一样按类别与持有人弹通知（已提醒过的看板不会再弹）
         for m in msgs:
             print("  通知：" + m)
-    v = view(cfg=cfg)
+    v = cast(dict, view(cfg=cfg))
     for x in v["servers"]:
         if sid and x["id"] != sid:
             continue

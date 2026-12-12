@@ -34,6 +34,7 @@ import time
 import tokenize
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, Protocol, cast
 
 from . import agent as AG
 from . import caps as CP
@@ -44,7 +45,23 @@ from .config import DOMAIN, ConfigError, active_hosts, all_hosts, home_host, hom
 from .disk import DEFAULT_WORKER_HOME_DIR, PUBLIC_RES_DIRS
 from .state import snapshot
 
-from .worker import queue_stop_path
+# worker 门面按导出表动态绑定 common.queue_stop_path。
+from .worker import queue_stop_path  # pyright: ignore[reportGeneralTypeIssues]
+
+if TYPE_CHECKING:
+    from .config import SshRunner
+
+    _DocOwner = ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+
+    class _TimedSSH(Protocol):
+        def __call__(self, h: dict, cmd: str, /, *, timeout: float | None) -> tuple[int, str]: ...
+
+    _RunSSH = Callable[[dict, str], tuple[int, str]]
+    # link.op 还会转交声明了必填 stdin 的回调，清理和重置的原调用只传主机和命令。
+    _CleanupSSH = _RunSSH | SshRunner
+    _HomeKey = tuple[Literal["shared"], str] | tuple[Literal["host"], str, str]
+    # 沿用 agent 已导入的身份类型，保持 users 的延迟导入。
+    _Ident = AG.U.Ident
 
 HERE = Path(__file__).resolve().parent
 
@@ -72,7 +89,7 @@ def _rank_online(cands: list[dict]) -> list[dict]:
     return cands
 
 
-def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers: bool = False, who=None) -> list[dict]:
+def via_candidates(hid: str, home: str | _HomeKey | None = None, *, fallback_peers: bool = False, who: _Ident | None = None) -> list[dict]:
     """返回可代办 hid 登记/共享盘操作的主机候选列表（在线且 worker 运行中的排最前，供 via、run_out、project_init 与 queuectl 共用）：
     - 在用主机返回它自己；当 fallback_peers=True 且为非独立共享盘主机时，将同 worker_home 其余在用非独立主机按在线健康排前作为 rc==255 备选
       （严格排除他人个人私有主机，对普通用户还须满足 users.may_host 权限边界）；
@@ -91,7 +108,7 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
             if str(x["id"]) != hid
             and CP.host_caps(x).home[0] == "shared"
             and not is_other_private_host(x, who)
-            and (not non_admin or U.may_host(who, str(x["id"])))
+            and (not non_admin or U.may_host(cast("_Ident", who), str(x["id"])))
         ]
         peers = []
         while (o := home_host(key, rest)) is not None:
@@ -123,7 +140,7 @@ def via_candidates(hid: str, home: str | tuple | None = None, *, fallback_peers:
     return _rank_online(cands)
 
 
-def via(hid: str, home: str | tuple | None = None) -> dict:
+def via(hid: str, home: str | _HomeKey | None = None) -> dict:
     """在哪台上操作这台目录下的登记（worker rm 与共有池 add/rm）：返回 via_candidates 的首选主机。"""
     return via_candidates(hid, home)[0]
 
@@ -290,7 +307,7 @@ _CODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)"
 _DOC_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _iter_doc_stmts(root: ast.AST):
+def _iter_doc_stmts(root: ast.AST) -> Iterator[tuple[_DocOwner, ast.Expr]]:
     """仅遍历语句树，枚举 Module / ClassDef / FunctionDef / AsyncFunctionDef 体中真正的 docstring 语句。"""
     stack = [root]
     while stack:
@@ -314,7 +331,7 @@ def _doc_strip_edits(
     lines: list[str],
     line_starts: list[int],
     tokens: list[tokenize.TokenInfo],
-    doc_nodes: list[tuple[ast.AST, ast.Expr]],
+    doc_nodes: list[tuple[_DocOwner, ast.Expr]],
 ) -> tuple[list[tuple[int, int, str]], list[tuple[int, int]]]:
     """为每个真正的 docstring 计算精确字符替换跨度（向外吸收包裹括号，按语法上下文决定替空或替 pass）。"""
     tok_starts = [t.start for t in tokens]
@@ -341,7 +358,7 @@ def _doc_strip_edits(
     doc_ranges: list[tuple[int, int]] = []
     for owner, stmt in doc_nodes:
         s_pos = (stmt.lineno, _byte_to_char(stmt.lineno, stmt.col_offset))
-        e_pos = (stmt.end_lineno, _byte_to_char(stmt.end_lineno, stmt.end_col_offset))
+        e_pos = (cast(int, stmt.end_lineno), _byte_to_char(cast(int, stmt.end_lineno), cast(int, stmt.end_col_offset)))
         i = bisect.bisect_left(tok_starts, s_pos)
         first_i = last_i = None
         while i < n_tok and tokens[i].start < e_pos:
@@ -541,7 +558,7 @@ def worker_zipapp_bytes(*, from_committed: bool = False) -> bytes:
     out = buf.getvalue()
     if not from_committed:
         with _ZIPAPP_LOCK:
-            _ZIPAPP_CACHE[False] = (sig, out)
+            _ZIPAPP_CACHE[False] = (sig, out)  # pyright: ignore[reportUnboundVariable]  只有读取本地文件的分支会写缓存，该分支已计算 sig
     return out
 
 
@@ -570,7 +587,7 @@ def _ssh_hint(h: dict) -> str:
     return f"{s}（端口 {port}）" if port and int(port) != 22 else str(s)
 
 
-def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
+def project_init(hid: str, name: str | None, *, who: _Ident | None = None) -> tuple[int, str]:
     """一条连接：建规范目录（和 projects/<名称>/），更新根目录 README，列出现有的环境、数据集与权重。返回 (退出码, 输出)。
     - 支持共有算力池入口 pool / pool:<id>（按 resolve_pool(..., who=who) 解析，经 via_candidates 优先选池内在线健康机，SSH 255 回退同池下一台）；
     - 独立主机（is_standalone）建立 labmon/.tmp 与 projects/<名称>/{code,queues,runs} 隔离分层并写独立机版 README；
@@ -616,7 +633,7 @@ def project_init(hid: str, name: str | None, *, who=None) -> tuple[int, str]:
                 base = user_pref.rstrip("/")
                 proj_base = base if base.endswith("/projects") else f"{base}/projects"
             else:
-                proj_rel = f"users/{who.name}/projects"
+                proj_rel = f"users/{cast('_Ident', who).name}/projects"
         if h0_caps.link == "agent":
             return AG.project_init(h0, name, proj_rel=proj_rel, proj_base=proj_base)
         rq = shell_path(root)
@@ -846,7 +863,7 @@ def _clear_queues_cmd(home: str, hid: str, *, keep_projects: set[str] | None = N
     return f"{shlex.quote(code)} {shlex.quote(json.dumps(spec, ensure_ascii=False))}"
 
 
-def stop_managed_worker(h: dict, reason: str, *, ssh_fn=None, timeout: float | None = 15) -> tuple[int, str]:
+def stop_managed_worker(h: dict, reason: str, *, ssh_fn: _RunSSH | None = None, timeout: float | None = 15) -> tuple[int, str]:
     """停止组员自动接入服务器（member_auto）的 worker，并写入带 auto:<reason> 前缀的 stopped 标记（#224）：
     - 仅停进程、绝不上传或替换 worker 代码；
     - 与管理员手动 labmon worker stop 留下的 manual:<ts> 标记区分开：重新开通账号或切回接入调度后，
@@ -864,10 +881,10 @@ def stop_managed_worker(h: dict, reason: str, *, ssh_fn=None, timeout: float | N
     tag = f"auto:{reason}"
     cmd = f"{w} stop --host {shlex.quote(hid)}; rc=$?; mkdir -p {hd} && printf '%s %s\\n' {shlex.quote(tag)} \"$(date '+%F %T')\" > {sf}; exit $rc"
     run = ssh_fn or ssh
-    return run(hc, cmd, timeout=timeout) if ssh_fn is None else run(hc, cmd)
+    return cast("_TimedSSH", run)(hc, cmd, timeout=timeout) if ssh_fn is None else run(hc, cmd)
 
 
-def _cleanup_candidates(hid: str, *, home: str | None = None, skip=(), target: dict | None = None) -> tuple[list[dict], str | None, str | None]:
+def _cleanup_candidates(hid: str, *, home: str | None = None, skip: Iterable[str] = (), target: dict | None = None) -> tuple[list[dict], str | None, str | None]:
     """清理共享盘或本机 hosts/<hid>/ 下文件时的代办主机候选与 worker_home 唯一选择逻辑（clear_stopped 与 clear_overrides 共用，#236）：
     - target 给了直接返回该主机；
     - 独立主机只允许自身执行（不跨共享域代办）；
@@ -906,7 +923,7 @@ def _cleanup_candidates(hid: str, *, home: str | None = None, skip=(), target: d
     return cands, home, None
 
 
-def clear_stopped(hid: str, *, home: str | None = None, skip=(), ssh_fn=None, target: dict | None = None,
+def clear_stopped(hid: str, *, home: str | None = None, skip: Iterable[str] = (), ssh_fn: _CleanupSSH | None = None, target: dict | None = None,
                   timeout: float | None = 15) -> tuple[bool, str]:
     """清除远端/共享盘上 hosts/<hid>/stopped 停用标记（#236，切换接入调度/恢复拉起时调用）：
     - 绝不推送或替换 worker 代码，仅执行单条轻量 rm -f；
@@ -928,7 +945,7 @@ def clear_stopped(hid: str, *, home: str | None = None, skip=(), ssh_fn=None, ta
             last_err = msg
             continue
         try:
-            rc, out = run(cand, cmd, timeout=timeout) if ssh_fn is None else run(cand, cmd)
+            rc, out = cast("_TimedSSH", run)(cand, cmd, timeout=timeout) if ssh_fn is None else run(cand, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
         except (OSError, subprocess.TimeoutExpired) as e:
             last_err = f"{cand['id']}：{e}"
             continue
@@ -940,8 +957,8 @@ def clear_stopped(hid: str, *, home: str | None = None, skip=(), ssh_fn=None, ta
     return False, last_err or "无可达主机"
 
 
-def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = False, skip=(),
-                    ssh_fn=None, target: dict | None = None, clear_queues: dict | None = None) -> tuple[bool, str]:
+def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = False, skip: Iterable[str] = (),
+                    ssh_fn: _CleanupSSH | None = None, target: dict | None = None, clear_queues: dict | None = None) -> tuple[bool, str]:
     """清理共享盘上 hosts/<hid>/overrides.json：借用归还连不上目标机时删整份（borrow_only=False）；
     换人或开机接成自用主机时只清遗留借用指令 guest 与 target=borrow 的 deadline（borrow_only=True，保留其它主机级指令）。
     clear_queues 非空时在同一条 ssh 中顺带清理 hosts/<hid>/queues 遗留登记与旧 sched.json（#224，一条连接不加额外 ssh）。
@@ -972,7 +989,7 @@ def clear_overrides(hid: str, *, home: str | None = None, borrow_only: bool = Fa
         cmd = f"{shlex.quote(c['python'])} -c {_clear_borrow_cmd(ovr)}" if borrow_only else f"rm -f {shell_path(ovr)}"
         if q_extra:
             cmd = f"{cmd} && {shlex.quote(c['python'])} -c {q_extra}"
-        rc, out = run(c, cmd)
+        rc, out = run(c, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
         if rc == 0:
             if borrow_only:
                 m = re.search(r"ok (\d+)", out or "")
@@ -1059,7 +1076,7 @@ def _reset_hist_cmd(home: str, project: str, tag: str | None = None, name: str |
 
 
 def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name: str | None = None,
-               all_tags: bool = False, ssh_fn=None) -> list[dict]:
+               all_tags: bool = False, ssh_fn: _CleanupSSH | None = None) -> list[dict]:
     """向目标主机所在的 worker_home 原子写入历史峰值水印（#300/#784）：
     - 按 config.home_key 分组去重，同一共享盘只写一次；独立主机各自独立写入；
     - 组内优先挑全局快照里在线且 worker 运行中的主机，SSH 不可达（rc == 255）顺延试下一台；
@@ -1098,7 +1115,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
                     break
                 continue
             cmd = f"{shlex.quote(cand['python'])} -c {_reset_hist_cmd(cand['worker_home'], project, tg, nm, all_tags=all_tags)}"
-            rc, out = run(cand, cmd)
+            rc, out = run(cand, cmd)  # pyright: ignore[reportGeneralTypeIssues]  注入回调须支持省略 stdin
             if rc == 0:
                 for ln in reversed((out or "").splitlines()):
                     ln = ln.strip()
@@ -1118,7 +1135,7 @@ def reset_hist(hosts: list[dict], project: str, *, tag: str | None = None, name:
     return results
 
 
-def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
+def _check_standalone_root(h: dict, root: str, *, who: _Ident | None = None) -> str | None:
     """看板侧独立主机路径边界前置校验（复用 worker.pure.sensitive_root_reason 与 standalone_root_inside，与 worker/common.py:queue_root_ok 同口径，防旧 worker 绕过）：
     - 始终执行敏感系统目录、根目录、.. 与控制字符校验；
     - 未开 allow_outside_root 时（以及个人共享独立机上的非机主，含被共享管理员，绝不受机主 allow_outside_root 豁免），
@@ -1161,10 +1178,10 @@ def _check_standalone_root(h: dict, root: str, *, who=None) -> str | None:
     return None
 
 
-def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts) -> tuple[int, str]:
+def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts: str | bool | _Ident | None) -> tuple[int, str]:
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
     rm 对已归还的主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
-    who = opts.pop("who", None)
+    who = cast("_Ident | None", opts.pop("who", None))
     if sub == "add":
         try:
             queue_stop_path(opts.get("stop"))
@@ -1181,7 +1198,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
     if (sub == "add" or (sub == "fit" and opts.get("list"))) and not is_shared_host(hid) and args:
         if bad := _check_standalone_root(h, args[0], who=who):
             return 2, bad
-    user_fence = opts.pop("user_fence", None)
+    user_fence = cast(str | None, opts.pop("user_fence", None))
     user_fence_child = bool(opts.pop("user_fence_child", False))
     h_caps = CP.host_caps(h)
     if h_caps.link == "agent":
@@ -1200,7 +1217,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return (f"env {we} " if we else "env ") + f"{shlex.quote(hc['python'])} {shell_path(hc['worker_home'].rstrip('/') + '/labmon_worker.py')}"
     if sub == "start":
         deploy = opts.pop("deploy", True)
-        home = h["worker_home"]
+        home = cast(str, h["worker_home"])
         w = _wcmd(h)
         hcaps = CP.host_caps(h)
         sh = f" --shared {shlex.quote(h['shared'][0])}" if h["shared"] and hcaps.disk_scan == "shared" else ""      # 共享盘用量由这台的 worker 统计

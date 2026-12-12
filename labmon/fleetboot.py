@@ -20,6 +20,7 @@ import re
 from collections import Counter
 import socket
 import time
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence, TypedDict, cast, overload
 
 from . import caps as CAP
 from . import fleet as F
@@ -38,6 +39,21 @@ OPEN_POOL_ONLY = "开机只选资源池开新的：关了机的服务器已从�
 
 
 # ---------- 人 ----------
+if TYPE_CHECKING:
+    _Probe = Callable[[str, int], bool]
+    _Endpoints = Iterable[tuple[str, str | int]]
+
+    class _Quota(TypedDict):
+        private: int
+        public: int
+        private_servers: int
+        public_servers: int
+        private_max: int | None
+        public_max: int | None
+        private_pools: list[str]
+        by_id: dict[str, int]
+
+
 def image_of(e: dict) -> str | None:
     c = e.get("clone") or {}
     return ((c.get("cloneTaskRoleVOList") or [{}])[0]).get("imageName") or e.get("image")
@@ -73,7 +89,7 @@ def worker_probe_state(e: dict | None, *, borrowed: bool = False) -> tuple[str |
     return state, work
 
 
-def mine(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
+def mine(cfg: dict | None, hosts: Sequence[dict] = ()) -> list[dict]:
     """自用主机（主机清单写了 platform_job、platform_pool 的）当成组内的一台：换人、关机、续租、配额与组内页列表里的一行都用它。
     holder 是这台自用主机的人员归属（fleet.host_holder），job 是平台作业名；known_hosts 是拉起 worker 的 ssh 用的那份（forget 删旧密钥、fleet._ssh_cmd 等 ssh 时记新密钥都用它，#109）。
     hosts：工作台快照里的主机，给了就带上状态。两种口径分开：
@@ -138,7 +154,7 @@ def _active_gpu_people(st: dict, cfg: dict | None) -> list[str]:
     return sorted({str(person) for person in people_map.values() if person})
 
 
-def public_fixed(cfg: dict | None, hosts: list[dict] = (), *, skip_ids: set[str] | None = None) -> list[dict]:
+def public_fixed(cfg: dict | None, hosts: Sequence[dict] = (), *, skip_ids: set[str] | None = None) -> list[dict]:
     """除 SCM 自用主机与组内服务器外，基于 host_caps(h) 判定应纳入组内「使用记录」的公共固定机（SSH / Agent / 外租公共机，#716）：
     严格限定 tenancy == "public" 且 supports(caps, "fleet_usage")，个人私有/个人共享机与临时实例一律不进入。
     holder 为 None（不经 legacy_person 误归管理员）；此刻在跑 GPU 实验的组内人员写入 by，供 fleet._hour 记入按人统计。"""
@@ -165,7 +181,7 @@ def public_fixed(cfg: dict | None, hosts: list[dict] = (), *, skip_ids: set[str]
     return out
 
 
-def usage_hosts(cfg: dict | None, hosts: list[dict] = ()) -> list[dict]:
+def usage_hosts(cfg: dict | None, hosts: Sequence[dict] = ()) -> list[dict]:
     """全部应经 fleet.record_mine 记入组内使用记录的 [[hosts]] 主机：SCM 自用主机 + 公共固定机（#716）。"""
     mine_rows = mine(cfg, hosts)
     return mine_rows + public_fixed(cfg, hosts, skip_ids={x["id"] for x in mine_rows})
@@ -234,7 +250,7 @@ def _seed(cfg: dict | None) -> dict:
            if (s["holder"] not in saved or saved[s["holder"]].get("src") == "roster") and s["holder"] in jobs}
     if new:
         t = round(time.time())
-        def seed(d):
+        def seed(d: dict[str, dict]) -> None:
             for n, v in new.items():
                 old = d.get(n, {})
                 if n not in d or old.get("src") == "roster":
@@ -260,7 +276,7 @@ def people(cfg: dict | None = None) -> dict:
     return out
 
 
-def taken_jobs(cfg: dict, release: str | None = None, running=None) -> set[str]:
+def taken_jobs(cfg: dict, release: str | None = None, running: Iterable[str] | None = None) -> set[str]:
     """已在用的平台作业名：登记的各台、在用的自用主机，加上平台上运行中的。release：马上要停掉的那个。
     running：刚读的平台作业列表里运行中的名字（真操作时给，只认它）；没给（预览）用上次核对存的 platform.json，
     labmon 自己停掉的作业已从里面删去（fleetops._mark_off），免得关了的自用主机还算占着名字。"""
@@ -321,7 +337,7 @@ def set_person(name: str, image: str | None = None, run_cmd: str | None = None, 
         return people(cfg)
     old = F.registered_people().get(name)
     if roster_only:
-        rec = {"src": "roster"}
+        rec: dict[str, str | None] = {"src": "roster"}
     else:
         rec = {"image": (image or "").strip(), "run_cmd": (run_cmd or "").strip()}
         _check_image(rec["image"])
@@ -334,7 +350,7 @@ def set_person(name: str, image: str | None = None, run_cmd: str | None = None, 
     if note is not None:
         rec["note"] = note.strip() or None
     t = time.time() if t is None else t
-    def save(d):
+    def save(d: dict[str, dict]) -> None:
         if create and any(n.casefold() == name.casefold() for n in d):
             raise P.PlatformError(f"已登记组内人员 {name}，请在名单中选择")
         d[name] = {**d.get(name, {}), **rec, "t": round(t)}
@@ -401,7 +417,7 @@ def _has_spec_id(specs: list[dict] | None) -> bool:
     return bool(specs) and any(isinstance(x, dict) and x.get("specificationId") not in (None, "") for x in specs)
 
 
-def specs_from_pools(rows: list[dict] | None, pool_id) -> list[dict]:
+def specs_from_pools(rows: list[dict] | None, pool_id: str | int | None) -> list[dict]:
     """从 cli.pools() 返回的行里按 poolId 提取规格列表（唯一实现），按 specificationId 去重并保留顺序。"""
     if pool_id in (None, ""):
         return []
@@ -418,7 +434,7 @@ def specs_from_pools(rows: list[dict] | None, pool_id) -> list[dict]:
     return out
 
 
-def parse_gpus(val) -> int | None:
+def parse_gpus(val: object) -> int | None:
     """校验可选单容器 GPU 卡数（allocatedQuantity 唯一解析实现，#890）：空值返回 None；须为 1..GPU_MAX 整数，拒绝 bool/浮点/负数/0/非数字。"""
     if val is None or (isinstance(val, str) and not val.strip()):
         return None
@@ -464,7 +480,7 @@ def gpus_of_clone(c: dict | None) -> int:
     return _clone_gpu_info(c)[0] or 1
 
 
-def _opt_int(v) -> int | None:
+def _opt_int(v: str | float | None) -> int | None:
     if v is None or isinstance(v, bool):
         return None
     try:
@@ -473,7 +489,7 @@ def _opt_int(v) -> int | None:
         return None
 
 
-def _pos_gpus(v) -> int | None:
+def _pos_gpus(v: object) -> int | None:
     if v is None or isinstance(v, bool):
         return None
     try:
@@ -481,6 +497,18 @@ def _pos_gpus(v) -> int | None:
         return n if n is not None and n >= 1 else None
     except P.PlatformError:
         return None
+
+
+if TYPE_CHECKING:
+    @overload
+    def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
+                    host: dict | None = None, fallback_sample: dict | None = None,
+                    fallback_host: dict | None = None, default: int = 1) -> int: ...
+
+    @overload
+    def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
+                    host: dict | None = None, fallback_sample: dict | None = None,
+                    fallback_host: dict | None = None, default: None) -> int | None: ...
 
 
 def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
@@ -526,7 +554,7 @@ def server_gpus(*, sample: dict | None = None, boot_rec: dict | None = None,
     return default
 
 
-def pool_avail_gpus(specs: list[dict] | None, checked_at) -> tuple[int | None, bool]:
+def pool_avail_gpus(specs: list[dict] | None, checked_at: float | None) -> tuple[int | None, bool]:
     """核算资源池平台实测可用 GPU 卡数与是否已满（唯一实现，#903）：
     返回 (avail_gpus, exhausted)：
     - checked_at 为空（从未查询过平台余量）：(None, False)，不误判已满；
@@ -547,7 +575,7 @@ def pool_avail_gpus(specs: list[dict] | None, checked_at) -> tuple[int | None, b
 
 def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
                 sts: dict | None = None, boots: dict | None = None,
-                servers: list[dict] | None = None, mine_rows: list[dict] | None = None) -> dict:
+                servers: list[dict] | None = None, mine_rows: list[dict] | None = None) -> _Quota:
     """看板口径专用/公用池 GPU 卡数与台数唯一汇总（fleetview.view 与 fleetboot.preview 共用，#903）：
     - private / public 为已占 GPU 卡数（与 private_max / public_max 同口径，单卡时与台数完全相等）；
     - private_servers / public_servers 为对应台数；
@@ -575,7 +603,7 @@ def quota_usage(cfg: dict, hosts: list[dict] | None = None, *,
             live = F.worker_fresh(snap_e) if snap_e else False
             g = _pos_gpus(x.get("gpus")) or server_gpus(
                 sample=None if (x.get("down") and not live) else x.get("sample"),
-                boot_rec=boots.get(x["id"]),
+                boot_rec=cast(dict, boots).get(x["id"]),
                 host=snap_e if live else None,
                 fallback_sample=x.get("sample"),
                 fallback_host=snap_e,
@@ -641,7 +669,7 @@ def _matches_person_job(jn: str, pn: str) -> bool:
     return jn == pn or any(jn.startswith(pn + sep) for sep in _JOB_SEPS)
 
 
-def own_scm_job(job_name: str | None, person: str | None, other_people=()) -> bool:
+def own_scm_job(job_name: str | None, person: str | None, other_people: Iterable[str] = ()) -> bool:
     """判定未登记 SCM 作业名是否归属 person（唯一实现，#890）：
     严格要求作业名精确等于 person（忽略大小写）或以 person + (-/_/~) 为边界前缀，
     且不得命中名册/主机清单中的其他人员（避免短名误匹配他人作业）。"""
@@ -711,7 +739,7 @@ def job_platform_user(j: dict | None) -> str | None:
     return None
 
 
-def norm_platform_uid(val) -> str | None:
+def norm_platform_uid(val: object) -> str | None:
     """归一化 SCM 平台用户 ID（如 userId，兼容 int 与 str、排除 bool）：空或无效返回 None（唯一实现，#890）。"""
     if isinstance(val, bool) or val is None:
         return None
@@ -733,7 +761,7 @@ def job_platform_user_id(j: dict | None) -> str | None:
     return None
 
 
-def platform_owner_check(row_user, row_uid, *, plat_user: str | None, plat_uid=None,
+def platform_owner_check(row_user: str | None, row_uid: str | int | None, *, plat_user: str | None, plat_uid: str | int | None = None,
                          other_account: bool = False) -> tuple[bool, str | None]:
     """核验 SCM 作业或核对缓存行是否归属当前平台账号（run_sync 与 adopt_unlisted 热/离线态共用唯一实现，#890）：
     返回 (is_other_account, deny_reason)：
@@ -860,7 +888,7 @@ def pool_nodes(cfg: dict, pool: str) -> list[str]:
     return list(dict.fromkeys(n for n in ns if n))
 
 
-def used_ports(cfg: dict, extra=()) -> dict[str, set[int]]:
+def used_ports(cfg: dict, extra: _Endpoints = ()) -> dict[str, set[int]]:
     """各节点上已占的 ssh 端口：登记的服务器、自用主机，加上平台上没登记的运行中作业（extra：(节点, 端口)）。"""
     out: dict[str, set[int]] = {}
     pairs = [(s["ssh"], s["port"]) for s in cfg["servers"]]
@@ -884,10 +912,10 @@ def tcp_open(node: str, port: int, timeout: float = 2) -> bool:
 
 TCP_MAX = 6                   # 一次挑端口最多向节点试连这么多个候选（对节点 sshd 连发新连接会被限流）
 TCP_TTL = 600                 # 向导预览里试连的结果缓存这么久：每次 /fleet/plan.json 不再连节点；真提交前（run_swap）另探一次
-_TCP: dict = {}               # {(节点, 端口): (时刻, 占着没有)}
+_TCP: dict[tuple[str, int], tuple[float, bool]] = {}               # {(节点, 端口): (时刻, 占着没有)}
 
 
-def tcp_cached(node: str, port: int, t: float | None = None, tcp=tcp_open) -> bool:
+def tcp_cached(node: str, port: int, t: float | None = None, tcp: _Probe = tcp_open) -> bool:
     """预览用的端口试连：TCP_TTL 内同一个 (节点, 端口) 只连一次。"""
     t = time.time() if t is None else t
     c = _TCP.get((node, port))
@@ -897,7 +925,7 @@ def tcp_cached(node: str, port: int, t: float | None = None, tcp=tcp_open) -> bo
 
 
 def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: int | None = None,
-              release=(), tcp=tcp_open, what: str = "原端口") -> tuple[int, str]:
+              release: _Endpoints = (), tcp: _Probe = tcp_open, what: str = "原端口") -> tuple[int, str]:
     """挑端口，返回 (端口, 为什么选它)。prefer：优先的端口（接替的那台的“原端口”，或 back_port 给的“上次的端口”，说法由 what 给）；
     release：马上要停掉的 (节点, 端口)，不算占用。登记里没占的候选才向节点试连，最多 TCP_MAX 个；都占着就停下报错，不接着扫整段。
     “为什么”只在这里生成，向导预览与真操作（fleetops._new_job）同一句。"""
@@ -925,7 +953,7 @@ def pick_port(cfg: dict, nodes: list[str], used: dict[str, set[int]], prefer: in
     raise P.PlatformError(f"{'、'.join(nodes)} 上 {lo}–{hi} 都占满了：在 [fleet] port_range 里放宽")
 
 
-def sid_of(node: str, port) -> str:
+def sid_of(node: str, port: str | int) -> str:
     return f"{_octet(node)}-{port}"
 
 
@@ -939,7 +967,7 @@ def _repo_of(image: str) -> tuple[str, str]:
     return "/".join(parts), tag
 
 
-def find_image(cli: P.Client, image: str, human=lambda: None) -> tuple[bool | None, str]:
+def find_image(cli: P.Client, image: str, human: Callable[[], None] = lambda: None) -> tuple[bool | None, str]:
     """镜像在不在仓库里：(True/False/None 认不出格式, 说明)。"""
     repo, tag = _repo_of(image)
     rows = cli.image_repos()
@@ -950,7 +978,7 @@ def find_image(cli: P.Client, image: str, human=lambda: None) -> tuple[bool | No
     if hit is None:
         return False, f"仓库里没有 {repo}"
     human()
-    tags = cli.image_tags(hit.get("id"))
+    tags = cli.image_tags(hit.get("id"))  # pyright: ignore[reportGeneralTypeIssues]  存量逻辑未排除仓库行缺少 id 的情况
     if not tags or not any("fullPath" in x or "tagName" in x for x in tags):
         return None, f"{repo} 的标签列表格式认不出，没核对 {tag}"
     if any(x.get("fullPath") == image or x.get("tagName") == tag for x in tags):
@@ -958,7 +986,7 @@ def find_image(cli: P.Client, image: str, human=lambda: None) -> tuple[bool | No
     return False, f"{repo} 里没有标签 {tag}"
 
 
-def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False,
+def check(cli: P.Client, c: dict, human: Callable[[], None] = lambda: None, freed: bool = False,
           freed_gpus: int | None = None) -> list[dict]:
     """提交前逐项核对（只读）：[{"item", "ok": True/False/None, "note"}]。freed：同池同规格先停一台再开（按 freed_gpus 或默认 1 计入空出卡数）。"""
     s = summary(c)
@@ -988,7 +1016,7 @@ def check(cli: P.Client, c: dict, human=lambda: None, freed: bool = False,
         req_gpus = s["gpus"]
     human()
     pool_id = c.get("poolId")
-    specs = cli.specs(pool_id)
+    specs = cli.specs(pool_id)  # pyright: ignore[reportGeneralTypeIssues]  存量逻辑在检查 pool_id 前就查询规格
     if pool_id and not _has_spec_id(specs):
         human()
         specs = specs_from_pools(cli.pools(), pool_id) or specs
@@ -1079,7 +1107,7 @@ def merge_pool_rows(rows: list[dict] | None, t: float, *,
     return res
 
 
-def read_pools(cli: P.Client, cfg: dict, human, t: float) -> dict:
+def read_pools(cli: P.Client, cfg: dict, human: Callable[[], None], t: float) -> dict:
     """资源池（含节点）、各池规格、存储卷、人用到的镜像仓库标签 → pools.json。每样只读一次，步骤间像人一样停一下。"""
     rows = cli.pools()
     row_ids = {r.get("poolName"): r.get("poolId") for r in rows or []
@@ -1105,7 +1133,7 @@ def read_pools(cli: P.Client, cfg: dict, human, t: float) -> dict:
         if r.get("depositoryName") in want or any(str(r.get("depositoryName", "")).endswith("/" + w) or w.endswith("/" + str(r.get("depositoryName")))
                                                   for w in want):
             human()
-            images[r["depositoryName"]] = [x.get("fullPath") or x.get("tagName") for x in cli.image_tags(r.get("id"))]
+            images[r["depositoryName"]] = [x.get("fullPath") or x.get("tagName") for x in cli.image_tags(r.get("id"))]  # pyright: ignore[reportGeneralTypeIssues]  同 find_image，仓库行可能缺少 id
     res = _merge_pools(pools_info(), rows, t, extra_specs=extra_specs, extra_ids=extra_ids)
     res.update(volumes=vols, images=images,
                sample={"pool": list((rows or [])[:1]), "repo": list((repos or [])[:1])})     # 头一行原样留着，接口格式与文档对照用
@@ -1124,7 +1152,7 @@ def settings_of(pp: dict) -> tuple[str | None, str | None, str]:
 
 
 def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = None, pool: str | None = None,
-            tcp=tcp_open, *, account: str | None = None, spec: str | None = None, gpus=None) -> dict:
+            tcp: _Probe = tcp_open, *, account: str | None = None, spec: str | None = None, gpus: str | int | None = None) -> dict:
     """向导里的预览：要提交的参数、挑出的端口、可选规格与 GPU 卡数、本地能核对的各项（真正提交前还会连平台再核一次，端口也再探一次）。
     端口试连的结果按 tcp_cached 缓存：页面每改一下就取一次预览，不能每次都去连节点的 sshd。"""
     if kind not in ("open", "swap", "move"):
@@ -1145,9 +1173,9 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     spec = (spec or "").strip() or None
     ppl = people(cfg)
     if kind == "move":
-        name = old["holder"]
+        name = cast(dict, old)["holder"]
         pp = ppl.get(name) or {}
-        mine = bool(old.get("mine"))
+        mine = bool(cast(dict, old).get("mine"))
     else:
         name = (person or "").strip()     # 换人不默认原来的人
         pp = ppl.get(name) or {}
@@ -1156,10 +1184,10 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
             raise P.PlatformError(error)
         mine = bool(name and actor and name.casefold() == actor.casefold())
         if mine:
-            name = actor
+            name = cast(str, actor)
             pp = ppl.get(name) or {}
     stopping = bool(old and kind in ("swap", "move"))
-    job_n = job_name(name, taken_jobs(cfg, old["job"] if stopping else None)) if P.NAME_RE.match(name) else name
+    job_n = job_name(name, taken_jobs(cfg, cast(dict, old)["job"] if stopping else None)) if P.NAME_RE.match(name) else name
     job, base, ref_sid = ref(pool, old["id"] if old else None)        # 换人、换节点：先用这台自己的克隆配置
     info = pools_info()
     specs = ((info.get("pools") or {}).get(pool) or {}).get("specs") or []
@@ -1172,7 +1200,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
         items.append({"item": "模板作业", "ok": False, "note": "开机参数里没有这个池的克隆配置：先与平台核对"})
         return out
     nodes = pool_nodes(cfg, pool)
-    release = [(old["ssh"], old["port"])] if stopping else []
+    release = [(cast(dict, old)["ssh"], cast(dict, old)["port"])] if stopping else []
     prefer = int(old["port"]) if old else back_port(cfg, pool, name)
     try:
         port, why = pick_port(cfg, nodes, used_ports(cfg), prefer, release, lambda n, p: tcp_cached(n, p, tcp=tcp), what="原端口" if old else "上次的端口")
@@ -1187,8 +1215,8 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     out.update(summary(c), spec=chosen_spec, spec_name=spec_name(specs, chosen_spec), orig_gpus=orig_gpus, nodes=nodes,
                sid=sid_of(nodes[0], port) if port and len(nodes) == 1 and same_spec else None, image_src=src, job=job_n)
     if kind == "move":
-        out["after"] = (f"换好后原自用主机 {old['id']} 标成已归还，新节点接入自用（照抄现有自用主机，worker 自动拉起；原来的队列登记可到新主机页接上）" if mine
-                        else f"换好后按新节点与端口重新登记（删掉旧的 {old['id']}），给出新的连接命令")
+        out["after"] = (f"换好后原自用主机 {cast(dict, old)['id']} 标成已归还，新节点接入自用（照抄现有自用主机，worker 自动拉起；原来的队列登记可到新主机页接上）" if mine
+                        else f"换好后按新节点与端口重新登记（删掉旧的 {cast(dict, old)['id']}），给出新的连接命令")
     elif mine and old and not old.get("mine"):
         out["after"] = "开好后接入自用：主机清单里这台从组内服务器移到自用主机（照抄现有自用主机，worker 自动拉起、开保活）"
     elif mine and not old:
@@ -1199,7 +1227,7 @@ def preview(cfg: dict, kind: str, sid: str | None = None, person: str | None = N
     elif mine and old:
         out["after"] = "开好后接成你的自用主机，worker 自动拉起、开保活"
     elif (old or {}).get("mine"):
-        out["after"] = f"开好后这台从 {old['holder']} 的自用主机移到组内服务器，交给 {name or '？'}（自用主机 {old['id']} 标成已归还）"
+        out["after"] = f"开好后这台从 {cast(dict, old)['holder']} 的自用主机移到组内服务器，交给 {name or '？'}（自用主机 {cast(dict, old)['id']} 标成已归还）"
     elif old and chosen_spec and orig_spec and not same_spec:
         out["after"] = f"改选了规格，开好后若落到新节点会按新 id 重新登记、删掉旧的 {old['id']}"
     known = info.get("images") or {}
