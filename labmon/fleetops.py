@@ -38,6 +38,7 @@ import re
 import threading
 import time
 import urllib.error
+from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Literal, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
 from . import config as C
 from . import deploy as DP
@@ -55,6 +56,63 @@ from .state import load_json, save_json, snapshot
 from .users import person_of
 from .worker import osutil as _WOS
 from .workerctl import clear_overrides
+
+if TYPE_CHECKING:
+    _T = TypeVar("_T")
+    _Args = TypeVarTuple("_Args")
+    _Probe = Callable[[str], tuple[str | None, str]]
+    _TCP = Callable[[str, int], bool]
+    _RunSSH = Callable[[dict, str], tuple[int, str]]
+    _HostEdits = dict[str, Callable[..., object]]
+    _Counts = tuple[int, dict[str, int]]
+    _UnknownCounts = tuple[int, dict[str, int], list[dict]]
+    _Quota = tuple[int, int | None, bool]
+    _QuotaMap = tuple[int, int | None, bool, dict[str, int]]
+    _Candidate = tuple[float, float, dict, bool, str, bool, str | None]
+    _Caps = list[str] | tuple[str, ...] | set[str] | None
+
+    class _Reconciliation(TypedDict):
+        changes: list[tuple[str, str]]
+        rows: list[dict]
+        pools: dict[str | None, int]
+        public: int
+        issues: list[str]
+
+    class _ClearTarget(TypedDict, total=False):
+        skip: set[str]
+        target: dict
+
+    class _AfterOptions(TypedDict, total=False):
+        start_worker: Callable[[str], tuple[int, str]]
+        ovr: R.Override
+
+    class _MineProbe(Protocol):
+        def __call__(self, hid: str, /, *, borrowed: bool) -> tuple[str | None, str]: ...
+
+    # 用户模块仅在纳管入口延迟导入，此处只需要其拒绝异常。
+    class _Users(Protocol):
+        Denied: type[Exception]
+
+    class _Clear(Protocol):
+        def __call__(self, hid: str, /, *, home: str, borrow_only: bool, skip: set[str] = ...,
+                     ssh_fn: _RunSSH | None, target: dict | None = None,
+                     clear_queues: dict | None = None) -> tuple[bool, str]: ...
+
+    class _Begin(Protocol):
+        def __call__(self, sid: str, until: float | None, projects: Iterable[str] | None, /, *,
+                     step: Callable[[str], None], light: bool, away: bool, account: str | None) -> str: ...
+
+    class _Start(Protocol):
+        def __call__(self, kind: str, cfg: dict, /, *, ids: list[str], **kw: object) -> None: ...
+
+    class _Alert(Protocol):
+        def __call__(self, s: dict, msg: str, holder_msg: str | None = None, /) -> None: ...
+
+    class _Notify(Protocol):
+        def __call__(self, messages: list[str], /, *, to: list[str]) -> None: ...
+
+    class _Stop(Protocol):
+        def __call__(self, hid: str, job: dict, /, *, actor: str, home: str | None, caps: _Caps) -> dict: ...
 
 LOCK = threading.Lock()
 _RELOGIN_LOCK = threading.Lock()        # 会话原子互斥锁：串行自动续登、探活/刷池/核对及 start() 占位，防单会话互顶（#917）
@@ -112,14 +170,14 @@ SYNC_STEPS = ["登录", "读作业列表", "核对各台", "补克隆配置", "�
 RENEW_EACH = ["停止旧作业", "提交新作业、等运行", "等 ssh、开保活"]
 TAIL_MINE = "等 ssh、拉起 worker"            # 自用主机续租的最后一步：保活由 worker 管
 KINDS = ("sync", "renew", "ka", "off", "swap", "move", "open")  # 页面组内面板里的操作；借来用（borrow）与自动拉起（recover）同样走 op.json 串行锁
-OP_NAMES = {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"}
+OP_NAMES: dict[str | None, str] = {"sync": "与平台核对", "renew": "续租", "ka": "开保活", "off": "关机", "swap": "换人", "move": "换节点", "open": "开机", "borrow": "借来用", "recover": "自动拉起"}
 
 
 def boot() -> dict:
     return load_json(F.state_file("boot.json"), {})
 
 
-def _alive(pid) -> bool:
+def _alive(pid: object) -> bool:
     """检查 op.json 记录的看板进程是否存活：直接复用跨平台唯一实现 worker.osutil.is_pid_alive。"""
     if isinstance(pid, bool):
         return False
@@ -148,7 +206,7 @@ def op() -> dict:
     st = load_json(F.state_file("op.json"), {})
     if st.get("active") and not _live(st):
         why, cut = "看板服务中途重启（或操作线程出错退出），操作停在这一步；平台与服务器此刻的状态要到平台上看", []
-        def f(d):
+        def f(d: dict[str, Any]) -> dict[str, Any]:
             if d.get("active") and not _live(d):
                 for x in d.get("steps") or []:
                     if x["state"] == "run":
@@ -192,7 +250,7 @@ def busy() -> dict[str, str]:
 
 def _created(j: dict) -> str:
     """平台作业的创建时间给人看：createTime 文字 → 时刻 → 与别处一致的 MM-DD HH:MM。"""
-    return fmt_time(parse_time(j["createTime"]))
+    return fmt_time(parse_time(j["createTime"]))  # pyright: ignore[reportGeneralTypeIssues]  存量调用未处理创建时间解析失败返回的 None
 
 
 def _op_event(ev: str, st: dict, tail: str) -> None:
@@ -253,7 +311,7 @@ def _relogin_conf(cfg: dict | None = None) -> tuple[bool, float, int]:
 
 
 def _mark_session_ok(at: float, *, expect_cli: P.Client | None = None) -> None:
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         if expect_cli is not None:
             with LOCK:
                 if SESS.get("cli") is not expect_cli:
@@ -270,7 +328,7 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
     auto_relogin, lead_h, cool_min = _relogin_conf(cfg)
     warn_s = lead_h * 3600
     ps = _probe_state()
-    rl = ps.get("relogin") if isinstance(ps.get("relogin"), dict) else {}
+    rl = cast(dict, ps.get("relogin")) if isinstance(ps.get("relogin"), dict) else {}
     with LOCK:
         cli, at, mem_manual_out = SESS["cli"], SESS["at"], _is_mem_manual_logout()
     until = P.token_exp(cli.token, at) if cli is not None else None
@@ -309,9 +367,9 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
         {
             "attempts": bo_att,
             "max_attempts": len(RELOGIN_BACKOFF_DELAYS),
-            "next_retry_at": round(float(bo_next)),
-            "last_error": bo_raw.get("last_error"),
-            "at": bo_raw.get("at"),
+            "next_retry_at": round(float(cast(float, bo_next))),
+            "last_error": cast(dict, bo_raw).get("last_error"),
+            "at": cast(dict, bo_raw).get("at"),
         }
         if in_backoff
         else None
@@ -328,7 +386,7 @@ def session(now: float | None = None, cfg: dict | None = None) -> dict:
         "tripped_at": rl.get("tripped_at") if tripped else None,
         "tripped_why": rl.get("tripped_why") if tripped else None,
         "tripped_kind": rl.get("tripped_kind") if tripped else None,
-        "cooldown_until": round(float(cool_until)) if in_cool else None,
+        "cooldown_until": round(float(cast(float, cool_until))) if in_cool else None,
         "cooldown_why": rl.get("cooldown_why") if in_cool else None,
         "backoff": backoff_info,
         "manual_logout": manual_logout,
@@ -402,7 +460,7 @@ def import_json(sid: str, text: str, cfg: dict | None = None, t: float | None = 
         raise P.PlatformError(f"Json 里的资源池是 {d['pool']}，主机清单写的是 {s['pool']}")
     t = time.time() if t is None else t
 
-    def f(b):
+    def f(b: dict[str, Any]) -> dict[str, Any]:
         e = b.setdefault(sid, {})
         e.update(d, holder=s["holder"], job=s["holder"], src="网页 Json 文件", t=round(t))
         return e
@@ -452,7 +510,7 @@ def _trip_relogin(why: str, *, kind: str = "error", t: float | None = None, who:
     now = round(UT.now() if t is None else t)
     aborted = False
 
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         nonlocal aborted
         if expect_gen is not None:
             with LOCK:
@@ -484,7 +542,7 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
     escalated = False
     res: dict = {}
 
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         nonlocal aborted, escalated
         if expect_gen is not None:
             with LOCK:
@@ -533,8 +591,8 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
     return res
 
 
-def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.password,
-                client_factory=None, account: str | None = None, t: float | None = None,
+def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password: Callable[[str], str] = P.password,
+                client_factory: Callable[[str], P.Client] | None = None, account: str | None = None, t: float | None = None,
                 clear_guard: bool = False, _locked: bool = False, wait_lock_s: float = 0.0,
                 expect_gen: int | None = None) -> P.Client:
     """全站唯一的 SCM 平台无感自动登录实现（#917/#934）：
@@ -621,7 +679,7 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password=P.pas
 
         aborted_disk = False
 
-        def upd(d):
+        def upd(d: dict[str, Any]) -> None:
             nonlocal aborted_disk
             with LOCK:
                 if int(SESS.get("gen") or 0) != new_gen:
@@ -676,7 +734,7 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
     at = round(UT.now() if t is None else t)
     if mark_expired:
         kind = lost_kind or "kicked"
-        def upd(d):
+        def upd(d: dict[str, Any]) -> None:
             with LOCK:
                 if int(SESS.get("gen") or 0) != new_gen:
                     return
@@ -684,7 +742,7 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
             d.setdefault("relogin", {})["manual_logout"] = False
         F.edit_state("session_probe.json", upd)
     else:
-        def upd(d):
+        def upd(d: dict[str, Any]) -> None:
             with LOCK:
                 if int(SESS.get("gen") or 0) != new_gen:
                     return
@@ -706,7 +764,7 @@ def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_
     return True
 
 
-def reconnect(cfg: dict, *, password=P.password, client_factory=None, account: str | None = None, t: float | None = None) -> dict:
+def reconnect(cfg: dict, *, password: Callable[[str], str] = P.password, client_factory: Callable[[str], P.Client] | None = None, account: str | None = None, t: float | None = None) -> dict:
     """无验证码一键恢复/重连平台（#917/#934）：在线态、退避态、熔断态与手动退出态均可立即重置并执行单次自动登录。"""
     if not LS.primary():
         raise P.PlatformError(f"重连平台没做：{LS.text()}")
@@ -743,7 +801,7 @@ def steps_of(kind: str, cfg: dict, ids: list[str], person: str | None = None) ->
     return SYNC_STEPS
 
 
-def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
+def _check_hosted_fleet(cfg: dict, ids: Sequence[str], kind: str) -> None:
     """源自 [[fleet.servers]] 且已登记为常驻 [[hosts]] 的服务器，关机/换人/换节点前须先移出算力池并撤回常驻登记（#434、#901）。"""
     if kind not in ("off", "swap", "move") or not ids:
         return
@@ -756,7 +814,7 @@ def _check_hosted_fleet(cfg: dict, ids, kind: str) -> None:
     try:
         pm = C.pools(raw)
     except C.ConfigError:
-        raw_pools = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+        raw_pools = cast(dict, raw.get("pools")) if isinstance(raw.get("pools"), dict) else {}
         pm = {
             str(pid): {"hosts": [str(x) for x in pval["hosts"]]}
             for pid, pval in raw_pools.items()
@@ -823,7 +881,7 @@ def _check_start(kind: str, cfg: dict, ids: list[str], kw: dict) -> None:
             raise P.PlatformError(f"使用人的名字也是平台作业名：只能用字母、数字、_ ~ -，最多 32 个：{kw['person']}")
 
 
-def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | None = None, **kw) -> None:
+def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | None = None, **kw: object) -> None:
     """开始一次平台操作（#917 起无需前端传验证码）：
     已登录且令牌有效时沿用当前会话；无有效会话时由后台线程第一步自动完成一次无感登录。
     ids：要动的服务器（关机、换人、换节点、开机、自动拉起一次一台）。开保活与借用不碰平台，不用登录。"""
@@ -837,17 +895,17 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
     needs_plat = kind not in ("ka", "borrow")
     if needs_plat:                                # 需要访问平台的操作：先核配置
         platform_conf(cfg)
-    steps = steps_of(kind, cfg, ids, kw.get("person"))
+    steps = steps_of(kind, cfg, ids, cast(str | None, kw.get("person")))
     sl = {x["id"]: x for x in [*cfg["servers"], *FB.slots(cfg)]}
     what = "、".join(f"{sl[i]['holder']} {i}" if i in sl else i for i in ids) or kw.get("pool")
     spec_label = None
     if kind in ("swap", "open") and kw.get("person"):
         what = f"{what} → {kw['person']}"
-        if kind == "open" and kw.get("gpus") and kw["gpus"] > 1:
+        if kind == "open" and kw.get("gpus") and cast(int, kw["gpus"]) > 1:
             what = f"{what}（{kw['gpus']} 卡）"
     elif kind == "move" and kw.get("spec"):
         pl = sl[ids[0]]["pool"] if ids and ids[0] in sl else None
-        spec_label = FB.spec_name(FB.pool_specs(pl), kw["spec"]) if pl else kw["spec"]
+        spec_label = FB.spec_name(FB.pool_specs(pl), cast(str, kw["spec"])) if pl else kw["spec"]
         what = f"{what} → {spec_label}"
 
     fn = {"sync": run_sync, "renew": run_renew, "ka": run_ka, "off": run_swap, "swap": run_swap, "move": run_swap, "open": run_swap, "borrow": run_borrow, "recover": run_recover}[kind]
@@ -867,7 +925,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
     try:
         now = time.time()
 
-        def init(st):
+        def init(st: dict[str, Any]) -> str:
             if st.get("active") and _live(st):
                 return "正在操作，等它做完"
             if DP.restarting():                       # 与部署后安排重启在同一把锁里判定（deploy._claim）：重启会把操作杀在半路
@@ -888,7 +946,7 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
             st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
                       person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
                       auto_mode=kw.get("auto_mode"),
-                      servers={i: {} for i in ids}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
+                      servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
             th.start()                                # 写进 op.json 的同时拉起线程：op() 按线程判活，中间不留空档
             return ""
         if (why := F.edit_state("op.json", init)):
@@ -908,28 +966,28 @@ def dismiss() -> None:
 class _Run:
     """一次操作的进度：每步写进 op.json 供页面看；出错停在那一步，不自动重试。"""
 
-    def __init__(self, pace: float):
+    def __init__(self, pace: float) -> None:
         self.i = 0
         self.pace = pace
         self.cli: P.Client | None = None
 
-    def human(self):
+    def human(self) -> None:
         if self.pace:
             time.sleep(self.pace * (0.7 + random.random()))
 
-    def mark(self, s: str, note: str | None = None, **flags):
-        def f(st):
+    def mark(self, s: str, note: str | None = None, **flags: object) -> None:
+        def f(st: dict[str, Any]) -> None:
             if self.i < len(st["steps"]):
                 st["steps"][self.i].update(state=s, note=note)
             st.update(flags)
         F.edit_state("op.json", f)
 
-    def step(self, note: str | None = None, **flags):
+    def step(self, note: str | None = None, **flags: object) -> None:
         self.mark("ok", note, **flags)
         self.i += 1
         self.mark("run")
 
-    def fail(self, x: Exception, server: str | None = None):
+    def fail(self, x: Exception, server: str | None = None) -> None:
         """停在这一步；server 是这几台此刻状态的说明（写给人看，也进记录）。"""
         if isinstance(x, P.AuthError) and self.cli is not None:
             logout(f"平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), expect_cli=self.cli)
@@ -938,13 +996,13 @@ class _Run:
         steps = st.get("steps") or []
         _op_event("op_fail", st, f"停在「{steps[self.i]['name'] if self.i < len(steps) else '?'}」：{x}{f'。{server}' if server else ''}")
 
-    def done(self, note: str | None = None):
+    def done(self, note: str | None = None) -> None:
         self.mark("ok", note)
         _op_event("op_done", F.edit_state("op.json", lambda st: st.update(active=False, done=round(time.time())) or st), f"完成{f'：{note}' if note else ''}")
 
 
-def login(r: _Run, cli: P.Client | None, cfg: dict, password=P.password,
-          client_factory=None, account: str | None = None) -> P.Client:
+def login(r: _Run, cli: P.Client | None, cfg: dict, password: Callable[[str], str] = P.password,
+          client_factory: Callable[[str], P.Client] | None = None, account: str | None = None) -> P.Client:
     """平台操作第一步：有可用会话直接沿用，否则调用唯一 _auto_login 按需无感登录一次。"""
     r.mark("run")
     if cli is not None:
@@ -1014,7 +1072,7 @@ def _clear_stopped(sid: str) -> None:
         return
     tag = f"（{sid}）："
 
-    def upd(d):
+    def upd(d: dict[str, Any]) -> None:
         if sid in (d.get("stopped") or ()):
             d["stopped"] = [x for x in d["stopped"] if x != sid]
         if any(tag in m for m in d.get("issues") or ()):
@@ -1022,10 +1080,10 @@ def _clear_stopped(sid: str) -> None:
     F.edit_state("platform.json", upd)
 
 
-def _find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | None, list[dict], str | None, bool]:
+def _find_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], None]) -> tuple[dict | None, list[dict], str | None, bool]:
     """平台上这一台运行中的作业：作业名（s["job"]）、资源池对、端口 22→port。返回 (作业, 角色, 对不上的原因, 作业是否确实不在运行)。
     第一页里没有就按名字查一次（像在网页上搜名字）。"""
-    def cands(js):
+    def cands(js: list[dict]) -> list[dict]:
         return [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"] and _running(j)]
     cs = cands(jobs)
     if not cs:
@@ -1041,13 +1099,13 @@ def _find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | N
     return None, [], f"运行中的 {s['job']} 端口映射都不是 22→{s['port']}", False
 
 
-def find_job(cli: P.Client, jobs: list[dict], s: dict, human) -> tuple[dict | None, list[dict], str | None]:
+def find_job(cli: P.Client, jobs: list[dict], s: dict, human: Callable[[], None]) -> tuple[dict | None, list[dict], str | None]:
     """平台上这一台运行中的作业：作业名（s["job"]）、资源池对、端口 22→port。返回 (作业, 角色, 对不上的原因)。"""
     return _find_job(cli, jobs, s, human)[:3]
 
 
 def _job_gpus(j: dict | None, *, detail: dict | None = None, boot_rec: dict | None = None,
-              state_rec: dict | None = None, host: dict | None = None, cached_gpu=None,
+              state_rec: dict | None = None, host: dict | None = None, cached_gpu: int | None = None,
               default: int | None = 1) -> int | None:
     """平台运行中作业占用 GPU 卡数的唯一实现（reconcile / _quota / _enforce_pool_quota 共用，#903）：
     1) 优先取本次详情 detail["gpu"]（from_detail 或 _unlisted_ports 刚读回的 gpuTotal 汇总）；
@@ -1112,7 +1170,7 @@ def _quota_context(cfg: dict) -> dict:
 
 
 def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, tuple[dict, dict]], old: dict, own: dict,
-              unlisted_meta: dict[str, dict] | None = None) -> dict:
+              unlisted_meta: dict[str | int | None, dict] | None = None) -> _Reconciliation:
     """与平台核对的比对（纯函数，不连平台）。running：平台上运行中的作业；found：各台（sl 里的）找到的作业与详情 {id: (作业, from_detail 的字段)}；
     old：核对前本机的开机参数（boot.json）；own：自用主机的平台作业名 → 主机 id；
     unlisted_meta：可选 {job_id: {...}}，仅对未登记自有作业附带只读详情与默认纳管元数据（#890）。
@@ -1146,7 +1204,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
                 row["platform_user"] = pu
             if "platform_user_id" not in row and (puid := FB.job_platform_user_id(j)):
                 row["platform_user_id"] = puid
-        detail = found[raw_sid][1] if raw_sid in found else (meta_map.get(jid) if sid is None else None)
+        detail = found[cast(str, raw_sid)][1] if raw_sid in found else (meta_map.get(jid) if sid is None else None)
         boot_rec = old.get(raw_sid) if raw_sid else None
         jg_known = _job_gpus(j, detail=detail, boot_rec=boot_rec, default=None)
         if jg_known is not None and row.get("gpu") is None:
@@ -1162,7 +1220,7 @@ def reconcile(cfg: dict, sl: list[dict], running: list[dict], found: dict[str, t
     return {"changes": changes, "rows": rows, "pools": pools, "public": pub, "issues": issues}
 
 
-def _sync_clones(r: _Run, cli: P.Client, sl: list[dict], found: dict, issues: list, t: float) -> None:
+def _sync_clones(r: _Run, cli: P.Client, sl: list[dict], found: dict[str, tuple[dict, dict]], issues: list[str], t: float) -> None:
     cloned = 0
     for s in sl:
         j, e = (found.get(s["id"]) or (None,))[0], boot().get(s["id"]) or {}
@@ -1178,8 +1236,8 @@ def _sync_clones(r: _Run, cli: P.Client, sl: list[dict], found: dict, issues: li
     r.step(f"新存 {cloned} 份" if cloned else "都已有，没再克隆")
 
 
-def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float = 3, t: float | None = None,
-             account: str | None = None, client_factory=None) -> None:
+def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P.password, pace: float = 3, t: float | None = None,
+             account: str | None = None, client_factory: Callable[[str], P.Client] | None = None) -> None:
     r = _Run(pace)
     try:
         url, user = platform_conf(cfg)
@@ -1203,7 +1261,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
             if j not in running:
                 running.append(j)
 
-            def upd(b, s=s, j=j, d=d):
+            def upd(b: dict[str, Any], s: dict[str, Any] = s, j: dict[str, Any] = j, d: dict[str, Any] = d) -> None:
                 e = b.setdefault(s["id"], {})
                 if e.get("clone") and (e.get("clone_job") != j.get("id")
                                        or (j.get("poolName") and e.get("pool") and e.get("pool") != j.get("poolName"))):
@@ -1222,7 +1280,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
             issues.append(f"读资源池与镜像没成功：{x}")
             r.step(f"没读成：{x}")
         own = {h.get("platform_job"): h["id"] for h in active_hosts() if h.get("platform_job")}
-        unlisted_meta: dict[str, dict] = {}
+        unlisted_meta: dict[str | int | None, dict] = {}
         found_ids = {j.get("id") for j, _ in found.values()}
         own_cands = FB.own_candidate_people(cfg, account)
         all_ppl = FB.known_people_names(cfg)
@@ -1238,7 +1296,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
             row_uid = FB.job_platform_user_id(j)
             is_other, deny_why = FB.platform_owner_check(row_user, row_uid, plat_user=user, plat_uid=cli_uid)
             if deny_why:
-                m: dict = {}
+                m = cast(dict[str, Any], {})
                 if is_other:
                     m["other_account"] = True
                 if row_user:
@@ -1258,7 +1316,7 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
                 meta["platform_user_id"] = row_uid
             try:
                 r.human()
-                roles = cli.roles(jid)
+                roles = cli.roles(jid)  # pyright: ignore[reportGeneralTypeIssues]  平台作业行可能缺少 id，原逻辑直接请求角色
                 d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
                 ip = d.get("ip")
                 p22 = (d.get("ports") or {}).get("22")
@@ -1294,22 +1352,22 @@ def run_sync(cfg: dict, cli: P.Client | None, password=P.password, pace: float =
         r.fail(x)
 
 
-def _clear_mine_overrides(hid: str, mine_h: dict, *, borrow_only: bool, ovr_fn=clear_overrides,
-                          ovr_run=None) -> tuple[bool, str]:
+def _clear_mine_overrides(hid: str, mine_h: dict, *, borrow_only: bool, ovr_fn: _Clear = clear_overrides,
+                          ovr_run: _RunSSH | None = None) -> tuple[bool, str]:
     """纳管或接成自用主机时清理共享盘 hosts/<hid>/overrides.json 遗留借用指令（优先同盘在用主机代办，失败回退目标机自身，异常不抛错）。"""
     home = mine_h["worker_home"]
     for kw in ({"skip": {hid}}, {"target": mine_h}):
         try:
-            ok, msg = ovr_fn(hid, home=home, borrow_only=borrow_only, ssh_fn=ovr_run, **kw)
+            ok, msg = ovr_fn(hid, home=home, borrow_only=borrow_only, ssh_fn=ovr_run, **cast("_ClearTarget", kw))
         except Exception as x:  # noqa: BLE001 — 远端清理异常不阻断已落盘的自用主机登记
             ok, msg = False, str(x)
         if ok:
             return True, msg
-    return False, msg
+    return False, msg  # pyright: ignore[reportUnboundVariable]  固定先后尝试两种目标，失败时均有消息
 
 
-def _unlisted_detail(cfg: dict, client, now: float, plat: dict, row: dict, plat_user: str,
-                     jid: str, job_name: str, pool: str, actor: str, U) -> tuple[dict, dict | None, object]:
+def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict, row: dict, plat_user: str,
+                     jid: str, job_name: str, pool: str, actor: str, U: _Users) -> tuple[dict, dict | None, object]:
     """校验归属并复核作业。复用热会话时持有续登锁，返回前释放。"""
     _restore()
     locked_adopt = False
@@ -1436,8 +1494,8 @@ def _unlisted_target(cfg: dict, detail: dict, jid: str, job_name: str, pool: str
 
 
 def _record_adoption(hid: str, detail: dict, actor: str, job_name: str, jid: str, pool: str,
-                     port: int, now: float, created, clone_cfg: dict | None) -> None:
-    def upd_boot(b):
+                     port: int, now: float, created: object, clone_cfg: dict | None) -> None:
+    def upd_boot(b: dict[str, Any]) -> None:
         # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
         e = {
             **detail,
@@ -1460,7 +1518,7 @@ def _record_adoption(hid: str, detail: dict, actor: str, job_name: str, jid: str
 
     unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
 
-    def upd_plat(d):
+    def upd_plat(d: dict[str, Any]) -> None:
         for item in d.get("running") or []:
             if str(item.get("id")) == jid:
                 item["sid"] = f"自用 {hid}"
@@ -1473,7 +1531,7 @@ def _record_adoption(hid: str, detail: dict, actor: str, job_name: str, jid: str
 
 
 def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, label: str | None = None,
-                   cfg: dict | None = None, client=None, forget_fn=None, clear_ovr=None, ssh_fn=None,
+                   cfg: dict | None = None, client: P.Client | None = None, forget_fn: Callable[[dict], None] | None = None, clear_ovr: _Clear | None = None, ssh_fn: F.SSH | None = None,
                    t: float | None = None) -> dict:
     """将「与平台核对」发现的自有未登记运行中 SCM 作业一键纳管为当前管理员的自用主机（唯一实现，#890）：
     - 强制过服务租约 LS.need()（备节点拒绝）；
@@ -1519,7 +1577,7 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
     if not job_name or not pool:
         raise P.PlatformError("该平台作业记录缺少作业名或资源池：请重新「与平台核对」")
     _, plat_user = platform_conf(cfg)
-    plat_cached_user = plat.get("user").strip() if isinstance(plat.get("user"), str) and plat.get("user").strip() else None
+    plat_cached_user = cast(str, plat.get("user")).strip() if isinstance(plat.get("user"), str) and cast(str, plat.get("user")).strip() else None
     if plat_cached_user and plat_cached_user != plat_user:
         raise U.Denied(403, f"最近一次平台核对账号（{plat_cached_user}）与当前配置（{plat_user}）不一致，请重新「与平台核对」")
 
@@ -1577,7 +1635,7 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
 
 
 # ---------- 续租、开保活 ----------
-def _until(fn, what: str, wait_s: float, poll: float):
+def _until(fn: Callable[[], _T | Literal[False] | None], what: str, wait_s: float, poll: float) -> _T:
     t0 = time.time()
     while True:
         v = fn()
@@ -1588,7 +1646,7 @@ def _until(fn, what: str, wait_s: float, poll: float):
         time.sleep(poll)
 
 
-def _srv(sid: str, **flags) -> None:
+def _srv(sid: str, **flags: object) -> None:
     F.edit_state("op.json", lambda st: st.setdefault("servers", {}).setdefault(sid, {}).update(flags))
 
 
@@ -1647,7 +1705,7 @@ def _risk(s: dict, st: str | None, what: str, lw: dict | None = None, kind: str 
     return F.lw_text(lw, OP_NAMES.get(kind, kind)) or None
 
 
-def _need_ack(kind: str, s: dict, st: str | None, what: str, ack, tail: str, lw: dict | None = None, *, ignore_lw: bool = False) -> None:
+def _need_ack(kind: str, s: dict, st: str | None, what: str, ack: Container[str], tail: str, lw: dict | None = None, *, ignore_lw: bool = False) -> None:
     """续租、关机、换人开始前：这一台此刻能不能动。在跑实验、有未识别的 GPU 进程、没探到的、本地盘写了不少（lw 的 risk）的，要页面上勾过「已说好」（ack 里有它）。
     自用与升格常驻主机上 worker 还有任务在跑：续租勾「可以中断」就行；关机、换人不行，先在主机页暂停队列（不中断任务）。"""
     if kind != "renew" and C.is_scm_slot(s) and st == "job":
@@ -1657,7 +1715,7 @@ def _need_ack(kind: str, s: dict, st: str | None, what: str, ack, tail: str, lw:
         raise P.PlatformError(f"{s['label'] if s.get('mine') else s['holder']}（{s['id']}）现在{why}，选的时候没确认；{tail}")
 
 
-def find_old(cli: P.Client, s: dict, human) -> tuple[dict | None, str | None, bool]:
+def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | None, str | None, bool]:
     """续租要换掉的作业，返回 (作业, 对不上的原因, 已被平台停掉)。按名字查一次：运行中的找端口 22→port 的那个；
     没有运行中的（平台到期停掉了）就取同池最近一个同名作业，克隆重开（端口在克隆配置上核对）。"""
     js = [j for j in cli.jobs(s["job"]) if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"]]
@@ -1667,7 +1725,7 @@ def find_old(cli: P.Client, s: dict, human) -> tuple[dict | None, str | None, bo
         return j, why, False
     if not js:
         return None, f"平台上没有 {s['job']}（{s['pool']}）的作业", False
-    return max(js, key=lambda j: parse_time(j["createTime"])), None, True
+    return max(js, key=lambda j: parse_time(j["createTime"])), None, True  # pyright: ignore[reportGeneralTypeIssues]  存量排序未处理创建时间解析失败返回的 None
 
 
 def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float) -> None:
@@ -1785,19 +1843,30 @@ def _note(kind: str, old: dict | None, name: str | None, x: dict) -> str:
     if x.get("stopped"):
         if kind == "renew":
             return f"{name} 的旧作业已停、新作业没提交成，这台现在不可用：再点一次续租会克隆重开。"
-        if old.get("mine"):
-            return (f"你的自用主机 {old['id']} 的作业已停、已标成归还"
+        # 已发停止请求或已停的操作必有旧服务器。
+        if cast(dict, old).get("mine"):
+            return (f"你的自用主机 {cast(dict, old)['id']} 的作业已停、已标成归还"
                     + (f"；{name} 的新作业还没提交：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
-        return (f"{old['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
+        return (f"{cast(dict, old)['holder']} 的作业已停，这台从清单删掉登记（这次没删成的，看板下一轮自动再删）"
                 + ("；新作业还没登记上：要接着开就在这个池点「+ 开新的」。" if kind in ("swap", "move") else "。"))
     if x.get("stop_sent"):
-        return f"{old['label'] if old.get('mine') else old['holder']} 的停止请求已发出，还没确认停下：到平台上看它的状态。"
+        return f"{cast(dict, old)['label'] if cast(dict, old).get('mine') else cast(dict, old)['holder']} 的停止请求已发出，还没确认停下：到平台上看它的状态。"
     return "平台上什么都没动。"
+
+
+@overload
+def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *, unlisted_gpus: dict | None = None,
+                       return_unknown: Literal[True]) -> _UnknownCounts: ...
+
+
+@overload
+def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *, unlisted_gpus: dict | None = None,
+                       return_unknown: Literal[False] = False) -> _Counts: ...
 
 
 def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
                        unlisted_gpus: dict | None = None,
-                       return_unknown: bool = False):
+                       return_unknown: bool = False) -> _Counts | _UnknownCounts:
     """平台运行中作业按专用/公用池汇总占用 GPU 总卡数（_quota 与 _enforce_pool_quota 共用唯一实现，#903）。
     本地及 unlisted_gpus 均无确切卡数的作业按至少 1 卡计入下界，并在 return_unknown=True 时额外返回这些未知作业列表。"""
     ctx = _quota_context(cfg)
@@ -1832,7 +1901,7 @@ def _pool_running_gpus(jobs: list[dict], cfg: dict, priv: bool, *,
 
 
 def _resolve_unknown_job_gpus(cli: P.Client, unknown: list[dict], *,
-                              human=lambda: None, skip_ids: set[str] | None = None) -> tuple[dict[str, int], list[dict]]:
+                              human: Callable[[], None] = lambda: None, skip_ids: set[str] | None = None) -> tuple[dict[str, int], list[dict]]:
     """按需向平台实查缺少本地卡数缓存的运行中作业真实 GPU 总卡数（唯一实现，#903）：
     - 仅查传入的未知作业（跳过已查过的 skip_ids），严守不连刷平台红线；
     - 遇 AuthError 立即上抛，遇网络/平台错误或未返回合法正整数 gpuTotal 时记入 unresolved，绝不重试。"""
@@ -1859,9 +1928,9 @@ def _resolve_unknown_job_gpus(cli: P.Client, unknown: list[dict], *,
 
 
 def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
-                        jobs: list[dict], old_jid=None, old_fallback_gpus: int = 0,
+                        jobs: list[dict], old_jid: str | int | None = None, old_fallback_gpus: int = 0,
                         unlisted_gpus: dict | None = None, probed_ids: set[str] | None = None,
-                        human=lambda: None, action_name: str | None = None,
+                        human: Callable[[], None] = lambda: None, action_name: str | None = None,
                         suffix: str = "；什么都没动") -> tuple[int, int | None, bool]:
     """即将新增平台占用前的统一 GPU 卡数配额门禁（run_renew 停机重开、run_recover、_new_job 共用唯一实现，#903）：
     1) 先按本地缓存与已有实查结果算下界，已超限则立刻拦截（零额外平台请求）；
@@ -1908,7 +1977,7 @@ def _enforce_pool_quota(cli: P.Client, cfg: dict, pool: str, add_gpus: int, *,
     return n2, lim, priv
 
 
-def keepalive(s: dict, cfg: dict, ssh_fn, poll: float, wait_s: float) -> str:
+def keepalive(s: dict, cfg: dict, ssh_fn: F.SSH, poll: float, wait_s: float) -> str:
     """等这一台 ssh 连得上，开保活（fleet.ka_start：已在跑不重开，GPU 上还有别的进程不开，开了以后盯一阵、有实验上来就让出）。
     每次尝试只连一次：连不上隔 poll 秒再试；连上了但保活没开成就报错，不重试。"""
     if not F.ka_cmd(s, cfg):
@@ -1922,7 +1991,7 @@ def keepalive(s: dict, cfg: dict, ssh_fn, poll: float, wait_s: float) -> str:
     return "ssh 已连上，保活已在跑" if note.startswith("already") else "ssh 已连上，保活已开"
 
 
-def mine_up(s: dict, ssh_fn, poll: float, wait_s: float, start_worker=None, ovr=None, lease_days: int | None = None) -> str:
+def mine_up(s: dict, ssh_fn: F.SSH, poll: float, wait_s: float, start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None, lease_days: int | None = None) -> str:
     """自用主机、升格常驻主机与借用中组内服务器续租后：等 ssh 连得上（每次只连一次，连不上隔 poll 秒再试），再交给 renew.after 挡住或放行、拉起 worker。"""
     _until(lambda: ssh_fn(s, "true", timeout=60)[0] != 255, "连上", wait_s, poll)
     hid = C.fleet_host_id(s) or s["id"]
@@ -1933,10 +2002,10 @@ def mine_up(s: dict, ssh_fn, poll: float, wait_s: float, start_worker=None, ovr=
     end = lease_end(parse_time(brec.get("created")), days)   # 没存开机参数的没有租期
     label = s.get("label") or h.get("label") or (f"{s['holder']}（{s['id']}）" if s.get("holder") else s["id"])
     kw = {k: v for k, v in (("start_worker", start_worker), ("ovr", ovr)) if v}
-    return R.after(hid, label, end, **kw)
+    return R.after(hid, label, end, **cast("_AfterOptions", kw))
 
 
-def _renew_plan(r: _Run, cli: P.Client, ids: list[str], srv: dict, probe, probe_mine, ack, ignore_lw: bool) -> list:
+def _renew_plan(r: _Run, cli: P.Client, ids: list[str], srv: dict, probe: _Probe, probe_mine: _Probe, ack: Container[str], ignore_lw: bool) -> list[tuple[dict, dict, dict, bool]]:
     """逐台核对风险和克隆配置，整批通过后才开始续租。"""
     plan, notes = [], []
     for sid in ids:
@@ -1944,7 +2013,7 @@ def _renew_plan(r: _Run, cli: P.Client, ids: list[str], srv: dict, probe, probe_
         use_worker = C.is_fleet_worker_managed(s)
         if use_worker:
             hid = C.fleet_host_id(s) or sid
-            st, what = probe_mine(hid, borrowed=F.borrowed(s)) if probe_mine is _probe_mine else probe_mine(hid)
+            st, what = cast("_MineProbe", probe_mine)(hid, borrowed=F.borrowed(s)) if probe_mine is _probe_mine else probe_mine(hid)
         else:
             st, what = probe(sid)
         _need_ack("renew", s, st, what, ack, "哪台都没动", _lw(s), ignore_lw=ignore_lw)
@@ -1959,16 +2028,17 @@ def _renew_plan(r: _Run, cli: P.Client, ids: list[str], srv: dict, probe, probe_
                                   f"端口要 22→{s['port']}）；哪台都没动")
         plan.append((s, j, c, stopped))
         notes.append(f"{s['holder']}：" + ("已被平台停掉，克隆重开" if stopped else
-                                            {"down": "连不上", None: "没探到"}.get(st, F.NAMES.get(st, st))))
+                                            cast(str, {"down": "连不上", None: "没探到"}.get(st, F.NAMES.get(st, st)))))
     r.step("；".join(notes))
     return plan
 
 
-def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack=(), password=P.password,
+def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[str] = (), password: Callable[[str], str] = P.password,
               pace: float = 3, poll: float = 20, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
-              probe=_probe, probe_mine=_probe_mine, ssh_fn=None, forget_fn=None, start_worker=None, ovr=None, t: float | None = None,
+              probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
+              start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None, t: float | None = None,
               auto_mode: str | None = None, auto_end: int | None = None, auto_summary: str | None = None,
-              ignore_lw: bool = False, client_factory=None) -> None:
+              ignore_lw: bool = False, client_factory: Callable[[str], P.Client] | None = None) -> None:
     """后台线程：批量续租，组内服务器与自用主机同一条流程。ack：页面上确认过“会中断在跑的实验”的服务器。
     auto_mode："gentle"（温和空闲自动续租）或 "force"（临期强续保卡），完成或失败后回写 auto_renew.json 按期熔断记录（绝不重试）。
     ignore_lw：仅对受管 SCM 常驻主机（C.is_scm_slot(s)，含自用主机与算力池升格常驻主机）跳过本地盘写入风险确认，仍严格拦截在跑任务与未识别占卡（#326/#908）。
@@ -2065,10 +2135,11 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack=(), password=
         notify([f"续租失败（{step_name}）：{x}。{note}"], cat="fleet_ops")
 
 
-def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password=P.password,
+def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password: Callable[[str], str] = P.password,
                 pace: float = 3, poll: float = 20, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
-                probe=_probe, ssh_fn=None, forget_fn=None, start_worker=None, ovr=None, t: float | None = None,
-                down_since: int | None = None, client_factory=None) -> None:
+                probe: _Probe = _probe, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
+                start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None, t: float | None = None,
+                down_since: int | None = None, client_factory: Callable[[str], P.Client] | None = None) -> None:
     """后台线程：平台异常停机自动按 boot.json 克隆配置重新开机并善后（#321）。
     严格复用 submit_job、mine_up、keepalive 唯一实现；任一步失败即熔断并推送紧急告警转人工，绝不重试。"""
     ssh_fn = ssh_fn or F.ssh
@@ -2140,8 +2211,9 @@ def run_recover(cfg: dict, cli: P.Client | None, ids: list[str], password=P.pass
             notify([holder_err], to=accts, cat="host_lease")
 
 
-def run_ka(cfg: dict, cli, ids: list[str], ssh_poll: float = 30, ssh_wait_s: float = 300,
-           probe=_probe, ssh_fn=None, forget_fn=None, start_worker=None, ovr=None) -> None:
+def run_ka(cfg: dict, cli: P.Client | None, ids: list[str], ssh_poll: float = 30, ssh_wait_s: float = 300,
+           probe: _Probe = _probe, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
+           start_worker: Callable[[str], tuple[int, str]] | None = None, ovr: R.Override | None = None) -> None:
     """后台线程：给选的服务器开保活，不碰平台。上次探测报主机密钥变了的，先清掉旧密钥；先探一次，在跑实验或有未识别进程的不开。
     自用主机（续租停在最后一步时的「继续」）：等 ssh、拉起 worker、解除预备。"""
     ssh_fn = ssh_fn or F.ssh
@@ -2172,7 +2244,7 @@ def run_ka(cfg: dict, cli, ids: list[str], ssh_poll: float = 30, ssh_wait_s: flo
         r.fail(x)
 
 
-def run_borrow(cfg: dict, cli, ids: list[str], until: float | None = None, projects=None, begin=None, light: bool = False,
+def run_borrow(cfg: dict, cli: P.Client | None, ids: list[str], until: float | None = None, projects: Iterable[str] | None = None, begin: _Begin | None = None, light: bool = False,
                away: bool = False, account: str | None = None) -> None:
     """后台线程：借来用（borrow.begin），每做完一步写进 op.json，页面上和别的操作一样显示进度；借不了就停在那一步。"""
     from . import borrow as B                     # borrow 在上层 import 本模块，这里只能延迟 import
@@ -2184,7 +2256,17 @@ def run_borrow(cfg: dict, cli, ids: list[str], until: float | None = None, proje
         r.fail(x)
 
 
-def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None = None, return_map: bool = False):
+@overload
+def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None = None,
+           return_map: Literal[True]) -> _QuotaMap: ...
+
+
+@overload
+def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None = None,
+           return_map: Literal[False] = False) -> _Quota: ...
+
+
+def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None = None, return_map: bool = False) -> _Quota | _QuotaMap:
     """平台上与这个池同类（专用或公用）的运行中 GPU 卡数、上限、是否专用（return_map=True 时附带 {job_id: gpus}）。"""
     priv = FB.is_private(cfg, pool)
     n, by_jid = _pool_running_gpus(jobs, cfg, priv, unlisted_gpus=unlisted_gpus)
@@ -2192,7 +2274,7 @@ def _quota(jobs: list[dict], cfg: dict, pool: str, *, unlisted_gpus: dict | None
     return (n, lim, priv, by_jid) if return_map else (n, lim, priv)
 
 
-def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lambda m: None,
+def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human: Callable[[], None], note: Callable[[str], None] = lambda m: None,
                     gpus_out: dict | None = None, probed_out: set[str] | None = None) -> list[tuple[str, int]]:
     """平台上运行中、看板没登记的作业占的端口（各取一次详情，每次隔几秒）：挑端口时避开。note(文字)：进度写给页面看。
     gpus_out：可选 dict，顺带写入各未登记作业从 roles 读到的 GPU 卡数汇总（零额外平台请求，供 _new_job 复核多卡配额）；
@@ -2218,12 +2300,12 @@ def _unlisted_ports(cli: P.Client, cfg: dict, jobs: list[dict], human, note=lamb
     return out
 
 
-def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_mine) -> tuple[dict | None, list[dict], str | None]:
+def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack: Container[str], probe: _Probe, probe_mine: _Probe) -> tuple[dict | None, list[dict], str | None]:
     """关机、换人：核对要停掉的那台。先探一次（按 _need_ack 的规则，在跑、未识别、没探到的要勾过确认），再在平台上找到它运行中的作业。
     返回 (作业, 角色, 探到的状态)。关机时连不上、平台上也没有它运行中的作业（多半已被平台停掉）：作业 None，只在看板上标关机。"""
     if C.is_fleet_worker_managed(old):
         hid = C.fleet_host_id(old) or old["id"]
-        st, what = probe_mine(hid, borrowed=F.borrowed(old)) if probe_mine is _probe_mine else probe_mine(hid)
+        st, what = cast("_MineProbe", probe_mine)(hid, borrowed=F.borrowed(old)) if probe_mine is _probe_mine else probe_mine(hid)
     else:
         st, what = probe(old["id"])
     _need_ack(kind, old, st, what, ack, "什么都没动", _lw(old))
@@ -2240,17 +2322,17 @@ def _old_job(r: _Run, cli: P.Client, kind: str, old: dict, ack, probe, probe_min
     return oj, roles, st
 
 
-def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | None, prev: dict | None, pool: str | None, name: str, tcp,
+def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | None, prev: dict | None, pool: str | None, name: str, tcp: _TCP,
              *, kind: str = "swap", spec: str | None = None, gpus: int | None = None) -> dict:
     """换人、换节点、开机：拼好要提交的新作业并逐项核对（不提交）。模板：换人/换节点克隆旧作业，开机用这个池的模板作业；
     数配额、定作业名（同名在跑就加后缀）、挑端口（接替的那台的端口优先，没登记的运行中作业占的也避开）、核对规格与卡数、挂载卷、镜像。
     返回 {job 作业名, pool, port, c 克隆配置, nodes 池的节点, spec, spec_name, gpus, note 核对步骤的说明}；有一项不对就抛错，什么都没动。"""
-    pl = prev["pool"] if prev else pool
+    pl = prev["pool"] if prev else cast(str, pool)
     if old:
         r.human()
-        base = cli.clone(oj["id"])
+        base = cli.clone(cast(dict, oj)["id"])
         if not base or not P.clone_port_ok(base, old["port"]):
-            raise P.PlatformError(f"克隆出的配置端口不是 22→{old['port']}（作业 {oj['id']}）；什么都没动")
+            raise P.PlatformError(f"克隆出的配置端口不是 22→{old['port']}（作业 {cast(dict, oj)['id']}）；什么都没动")
     else:
         base = FB.ref(pl)[1]                                      # 开新的：这个池最近一份克隆配置（含关机删了登记的那台留下的）
         if base is None:
@@ -2277,7 +2359,7 @@ def _new_job(r: _Run, cli: P.Client, cfg: dict, old: dict | None, oj: dict | Non
     if lim is not None and after > lim:
         raise P.PlatformError(f"{'专用' if priv else '公用'}池运行中 {n} 卡（上限 {lim} 卡），再开 {final_gpus} 卡会超（开完 {after} 卡）；什么都没动")
     job = FB.job_name(name, FB.taken_jobs(cfg, old["job"] if old else None,
-                                          [j.get("taskName") for j in jobs if _running(j) and (not oj or j.get("id") != oj.get("id"))]))
+                                          [j.get("taskName") for j in jobs if _running(j) and (not oj or j.get("id") != oj.get("id"))]))  # pyright: ignore[reportGeneralTypeIssues]  平台作业缺少 taskName 时列表可能含 None
     nodes = FB.pool_nodes(cfg, pl)
     unlisted_gpus: dict[str, int] = {}
     probed_ids: set[str] = set()
@@ -2390,7 +2472,7 @@ def migrate_off(t: float | None = None) -> None:
     reg = {x["id"]: x for x in (F.conf() or {"servers": []})["servers"]}
     now = round(time.time() if t is None else t)
 
-    def upd(b):
+    def upd(b: dict[str, Any]) -> None:
         for sid, e in b.items():
             if isinstance(o := e.get("off"), dict):
                 s = reg.get(sid) or {"id": sid, "pool": e.get("pool"), "port": (e.get("ports") or {}).get("22") or 0}
@@ -2435,7 +2517,7 @@ def _adopt(cli: P.Client, cfg: dict, kind: str, prev: dict | None, roles: list[d
 
     reused = []                                    # 开新的落回关机删掉的那台的 ssh 与端口：同一个 id 重新登记（上一任可能是别人）
 
-    def upd(b):
+    def upd(b: dict[str, Any]) -> None:
         if prev and prev["id"] != nsid:
             b.pop(prev["id"], None)
         x = b.setdefault(nsid, {})
@@ -2470,7 +2552,7 @@ def _mine_host_spec(hid: str, tgt: dict) -> dict:
     return C.host_defaults({**{k: tpl[k] for k in ("python", "data_root", "worker_home", "ka_bin") if k in tpl}, **tgt})
 
 
-def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn, ovr_run) -> None:
+def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn: _Clear, ovr_run: _RunSSH | None) -> None:
     from . import overview as O
     from .config import _member_account
     from .users import people_of
@@ -2483,11 +2565,12 @@ def _reset_member_host(new: dict, conn: dict, kind: str, ovr_fn, ovr_run) -> Non
     O.clear_relaunch(new["id"])
 
 
-def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person: str | None = None,
-             pool: str | None = None, spec: str | None = None, gpus: int | None = None, ack=(), password=P.password,
+def run_swap(cfg: dict, cli: P.Client | None, ids: Sequence[str] = (), kind: str = "swap", person: str | None = None,
+             pool: str | None = None, spec: str | None = None, gpus: int | None = None, ack: Container[str] = (), password: Callable[[str], str] = P.password,
              pace: float = 3, poll: float = 20, fast: float = 6, wait_s: float = 900, ssh_poll: float = 30, ssh_wait_s: float = 900,
-             probe=_probe, probe_mine=_probe_mine, ssh_fn=None, forget_fn=None, tcp=None, hosts=None, t: float | None = None,
-             account: str | None = None, clear_ovr=None, client_factory=None) -> None:
+             probe: _Probe = _probe, probe_mine: _Probe = _probe_mine, ssh_fn: F.SSH | None = None, forget_fn: Callable[[dict], None] | None = None,
+             tcp: _TCP | None = None, hosts: _HostEdits | None = None, t: float | None = None,
+             account: str | None = None, clear_ovr: _Clear | None = None, client_factory: Callable[[str], P.Client] | None = None) -> None:
     """后台线程：关机（off）、换人（swap：同一个池，停旧作业后立刻开新的，沿用端口，可选换规格）、
     换节点（move：同人同池，停旧作业后立刻按新规格开新的，端口按现有规则挑）、开机（open：在一个池开新的，可选规格；关了机的已删掉登记，#632）。
     登录 → 核对（_old_job：探旧服务器、在平台上找到旧作业；_new_job：拼好新作业并逐项核对），有一项不对就什么都不动 →
@@ -2512,8 +2595,8 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
     r = _Run(pace)
     stopped, touched = False, []                                               # 旧作业停了；_adopt 已改过主机清单（改 holder、加新的、删旧的）：出错时据此决定删不删旧登记
 
-    def track(f):
-        def g(*a):
+    def track(f: Callable[[Unpack[_Args]], _T]) -> Callable[[Unpack[_Args]], _T]:
+        def g(*a: Unpack[_Args]) -> _T:
             out = f(*a)
             touched.append(f)
             return out
@@ -2534,7 +2617,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
         to_me = False
         if kind != "off":
             if kind == "move":
-                to_me = bool(old.get("mine"))
+                to_me = bool(cast(dict, old).get("mine"))
             else:
                 actor, error = person_of(account)
                 if error:
@@ -2542,23 +2625,24 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
                 to_me = bool(name and actor and name.casefold() == actor.casefold())
                 if to_me:
                     name = actor
-            plan = _new_job(r, cli, cfg, old, oj, prev, pool, name, tcp, kind=kind, spec=spec, gpus=gpus)
+            plan = _new_job(r, cli, cfg, old, oj, prev, pool, cast(str, name), tcp, kind=kind, spec=spec, gpus=gpus)
             notes.append(plan["note"])
         r.step("；".join(notes))
         if old:
-            stop_job(r, cli, key, oj, old["job"], wait_s, fast)
+            stop_job(r, cli, key, cast(dict, oj), old["job"], wait_s, fast)
             stopped = True
             _mark_off(hosts, old, oj, time.time() if t is None else t, drop=kind == "off")
             if kind == "off":
                 r.done("已停；自用主机已标成归还，看板不再连它" if old.get("mine") else "已停；已从清单删掉登记（开机参数、事件与用量留着）")
                 notify([f"{old['holder']}（{sid0}）关机完成"], cat="fleet_ops")
                 return
-            r.step(f"{_created(oj)} 创建的已停")
+            r.step(f"{_created(cast(dict, oj))} 创建的已停")
         else:
             r.human()
-        nj = submit_job(r, cli, key, plan["c"], plan["job"], plan["pool"], wait_s, poll)
+        # 关机分支已返回，开机、换人和换节点都已完成新作业核对。
+        nj = submit_job(r, cli, key, cast(dict, plan)["c"], cast(dict, plan)["job"], cast(dict, plan)["pool"], wait_s, poll)
         r.human()
-        new, conn = _adopt(cli, cfg, kind, prev, roles, plan, nj, name, {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
+        new, conn = _adopt(cli, cfg, kind, prev, roles, cast(dict, plan), nj, cast(str, name), {**hosts, **{k: track(hosts[k]) for k in ("holder", "add", "add_mine", "remove")}},
                            time.time() if t is None else t, to_me)
         r.step(f"{_created(nj)} 创建，{new['id']}" + ("（自用主机）" if conn["mine"] else ""))
         # 接成自用主机的用 fleetboot.mine 里那一项（与续租同口径）：它带着拉起 worker 用的那份 known_hosts。
@@ -2574,7 +2658,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
         _srv(key, ka=True)
         if conn["mine"]:
             if not ovr_cleared:
-                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=mine_h["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
+                ovr_cleared, ovr_msg = ovr_fn(new["id"], home=cast(dict, mine_h)["worker_home"], borrow_only=not conn.get("reused"), target=mine_h, ssh_fn=ovr_run)
             if ovr_cleared and ovr_msg.startswith("已清"):
                 note += f"；{ovr_msg}"
                 log(f"接成自用主机 {new['id']}：{ovr_msg}")
@@ -2587,9 +2671,9 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
         r.done(note)
         notify([f"{name}（{new['id']}）{'换节点' if kind == 'move' else '开机'}完成：{conn['cmd']}"], cat="fleet_ops")
     except Exception as x:  # noqa: BLE001 — 停在出错的那一步，页面写明这一台此刻的状态
-        if stopped and not touched and kind in ("swap", "move") and not old.get("mine"):
+        if stopped and not touched and kind in ("swap", "move") and not cast(dict, old).get("mine"):
             try:                                     # 旧作业停了、主机清单还没被 _adopt 动过：旧的那台与关机一样删掉登记，要接着开就在池里「+ 开新的」（#632）
-                _drop(hosts, old, {"t": round(time.time() if t is None else t), "holder": old["holder"]}, oj)
+                _drop(hosts, cast(dict, old), {"t": round(time.time() if t is None else t), "holder": cast(dict, old)["holder"]}, oj)  # pyright: ignore[reportUnboundVariable]  只有已获得旧作业并成功停机才会设置 stopped
             except Exception as y:  # noqa: BLE001 — 删登记没成只记下，原来的错照常报
                 log(f"{OP_NAMES[kind]} {sid0} 停下后没删成登记：{y!r}")
         note = _note(kind, old, name, op().get("servers", {}).get(key, {}))
@@ -2598,7 +2682,7 @@ def run_swap(cfg: dict, cli: P.Client | None, ids=(), kind: str = "swap", person
 
 
 # ---------- 平台登录态低频探活与两段式自动续租（#319） ----------
-def _same_period(end1, end2) -> bool:
+def _same_period(end1: float | str | None, end2: float | str | None) -> bool:
     return bool(end1 and end2 and abs(float(end1) - float(end2)) < LEASE_PERIOD_TOL_S)
 
 
@@ -2640,7 +2724,7 @@ def slot_pool_id(s: dict | None, *, pool_map: dict[str, dict] | None = None) -> 
     严格排除未入池组内他人机、借用中组内机、member_auto 与非 SCM 外租机。"""
     if not C.is_scm_slot(s):
         return None
-    hid = C.fleet_host_id(s) or str(s.get("id") or "")
+    hid = C.fleet_host_id(s) or str(cast(dict, s).get("id") or "")
     if not hid:
         return None
     pm = _pools_safe() if pool_map is None else pool_map
@@ -2854,11 +2938,11 @@ def _tried_mode(ar: dict, sid: str, end: float, mode: str) -> dict | None:
 
 def _mark_auto_try(sid: str, end: int, mode: str, now: float) -> None:
     ts = round(now)
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         tried = d.setdefault("tried", {})
         cur = tried.get(sid)
         if not isinstance(cur, dict) or not _same_period(cur.get("lease_end"), end):
-            cur = {"lease_end": end}
+            cur = cast(dict[str, Any], {"lease_end": end})
         cur[mode] = {"t": ts, "ok": None, "err": None}
         tried[sid] = cur
     F.edit_state("auto_renew.json", f)
@@ -2866,7 +2950,7 @@ def _mark_auto_try(sid: str, end: int, mode: str, now: float) -> None:
 
 def _unmark_auto_try(sid: str, end: int, mode: str) -> None:
     """start() 遇瞬态锁忙未启动后台线程时撤回本次尝试占位，绝不消耗本期尝试配额。"""
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         tried = d.get("tried")
         if not isinstance(tried, dict):
             return
@@ -2881,12 +2965,12 @@ def _unmark_auto_try(sid: str, end: int, mode: str) -> None:
 
 def _finish_auto_try(sid: str, end: int | None, mode: str, *, ok: bool, err: str | None, t: float | None = None) -> None:
     now = round(time.time() if t is None else t)
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         tried = d.setdefault("tried", {})
         cur = tried.get(sid)
         if not isinstance(cur, dict) or (end and not _same_period(cur.get("lease_end"), end)):
-            cur = {"lease_end": end}
-        prev = cur.get(mode) if isinstance(cur.get(mode), dict) else {}
+            cur = cast(dict[str, Any], {"lease_end": end})
+        prev = cast(dict, cur.get(mode)) if isinstance(cur.get(mode), dict) else {}
         cur[mode] = {"t": prev.get("t") or now, "done_t": now, "ok": ok, "err": err}
         tried[sid] = cur
     F.edit_state("auto_renew.json", f)
@@ -2908,7 +2992,7 @@ def set_skip_renew(sid: str, skip: bool, *, cfg: dict | None = None, hosts: list
     if not end:
         raise P.PlatformError(f"{s['holder']}（{sid}）当前没有租期信息，无法设置「本期不续」")
     now = round(time.time() if t is None else t)
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         sk = d.setdefault("skip", {})
         if skip:
             sk[sid] = {"lease_end": round(end), "by": account, "t": now}
@@ -2921,7 +3005,7 @@ def set_skip_renew(sid: str, skip: bool, *, cfg: dict | None = None, hosts: list
     return view(cfg)
 
 
-def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float | None = None, client=None) -> dict:
+def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float | None = None, client: P.Client | None = None) -> dict:
     """平台登录态低频探活（#319）：
     - 仅主租约节点、已有登录态且无在途平台操作时执行；
     - 每 PROBE_INTERVAL_S（5h）调一次只读 pools()；若开启自动续租且有主机将在 6h 内进入续租窗口，可提前探一次；
@@ -2978,7 +3062,7 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
             return {"action": "auth_failed", "error": err}
         except (P.PlatformError, OSError) as x:
             err = str(x)
-            def upd_err(d, err=err):
+            def upd_err(d: dict[str, Any], err: str = err) -> None:
                 with LOCK:
                     if client is None and SESS.get("cli") is not cli:
                         return
@@ -2987,7 +3071,7 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
             return {"action": "error", "error": err}
         if isinstance(rows, list):
             FB.merge_pool_rows(rows, now)                 # 零额外平台请求：顺手把探活拿回的池余量落盘（#328）
-        def upd(d):
+        def upd(d: dict[str, Any]) -> None:
             with LOCK:
                 if client is None and SESS.get("cli") is not cli:
                     return
@@ -3035,7 +3119,7 @@ def _relogin_failure(x: Exception, cfg: dict, now: float, gen0: int, reason: str
 
 
 def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = None, t: float | None = None,
-                      password=P.password, client_factory=None) -> dict:
+                      password: Callable[[str], str] = P.password, client_factory: Callable[[str], P.Client] | None = None) -> dict:
     """平台登录态自动续登调度（#917/#934）：
     - 仅主租约节点、开启 [fleet].auto_relogin、无在途平台操作且服务未准备重启时执行；
     - 覆盖三类触发：临期平滑换新令牌（until - now <= lead_h）、已掉线自动恢复（expired）、启动后无会话初始化登录（none 且非手动退出）；
@@ -3096,7 +3180,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
                     return {"action": "tripped", "kind": "short_token", "error": why}
                 reason = "expiring"
             else:
-                rl = ps.get("relogin") if isinstance(ps.get("relogin"), dict) else {}
+                rl = cast(dict, ps.get("relogin")) if isinstance(ps.get("relogin"), dict) else {}
                 kick_ts = [int(x) for x in (rl.get("kick_ts") or []) if isinstance(x, (int, float)) and now - float(x) <= RELOGIN_STORM_WIN_S]
                 cool_s = int(sess["cool_min"]) * 60
                 if len(kick_ts) >= RELOGIN_STORM_MAX:
@@ -3109,7 +3193,7 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
                     why = f"短时间内再次被异地登录踢下线，暂停自动续登 {sess['cool_min']} 分钟，请核查共用账号是否在别处使用"
                     aborted_cool = False
 
-                    def upd(d):
+                    def upd(d: dict[str, Any]) -> None:
                         nonlocal aborted_cool
                         with LOCK:
                             if int(SESS.get("gen") or 0) != gen0 or _is_mem_manual_logout():
@@ -3234,8 +3318,8 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     return _emit(nkey, f"{hint}{due_tail}；{auto_label}已暂停，请到看板点「重新连接」恢复")
 
 
-def _force_renew(cfg: dict, candidate: tuple, sid: str, label: str, now: float, logged_in: bool,
-                 same_warn: bool, warned: dict, *, start_fn, alert) -> bool:
+def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: float, logged_in: bool,
+                 same_warn: bool, warned: dict, *, start_fn: _Start | None, alert: _Alert) -> bool:
     """返回是否结束本轮。登录失效时仍需检查后续主机。"""
     left, end, s, _, summary, _, _ = candidate
     if not logged_in:
@@ -3271,8 +3355,8 @@ def _force_renew(cfg: dict, candidate: tuple, sid: str, label: str, now: float, 
     return True
 
 
-def _warn_force_renew(cfg: dict, candidate: tuple, sid: str, label: str, now: float,
-                      force_s: float, alert) -> None:
+def _warn_force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: float,
+                      force_s: float, alert: _Alert) -> None:
     left, end, s, _, summary, _, _ = candidate
     F.edit_state("auto_renew.json", lambda d, sid=sid, end=end: d.setdefault("warned", {}).__setitem__(
         sid, {"lease_end": round(end), "kind": "force_warn", "t": round(now)}))
@@ -3285,7 +3369,7 @@ def _warn_force_renew(cfg: dict, candidate: tuple, sid: str, label: str, now: fl
     alert(s, msg, holder_msg)
 
 
-def _pending_grace_jobs(run_jobs: list[dict], prev_keys: set) -> tuple[list[tuple[str, dict]], list[str]]:
+def _pending_grace_jobs(run_jobs: list[dict], prev_keys: set[str]) -> tuple[list[tuple[str, dict]], list[str]]:
     pending_jobs: list[tuple[str, dict]] = []
     skip_bnd: list[str] = []
     for j in run_jobs:
@@ -3318,7 +3402,7 @@ def _save_grace_stop(ar: dict, sid: str, hid: str, rec_gs: dict) -> None:
 
 
 def _send_grace_stops(pending_jobs: list[tuple[str, dict]], hid: str, hc: dict, e_host: dict | None,
-                      caps, stop_fn) -> tuple[list[str], set[str], set[str], list[str]]:
+                      caps: _Caps, stop_fn: _Stop) -> tuple[list[str], set[str], set[str], list[str]]:
     new_sent_names: list[str] = []
     new_sent_keys: set[str] = set()
     perm_skip_keys: set[str] = set()
@@ -3341,8 +3425,8 @@ def _send_grace_stops(pending_jobs: list[tuple[str, dict]], hid: str, hc: dict, 
     return new_sent_names, new_sent_keys, perm_skip_keys, skip_other
 
 
-def _renew_grace_stop(candidate: tuple, sid: str, hid: str, label: str, now: float, ar: dict, e_host: dict | None,
-                      hosts_cfg: dict, drain_s: float, *, use_ovr, grace_stop_fn, out: list[str]) -> bool:
+def _renew_grace_stop(candidate: _Candidate, sid: str, hid: str, label: str, now: float, ar: dict, e_host: dict | None,
+                      hosts_cfg: dict, drain_s: float, *, use_ovr: R.Override, grace_stop_fn: _Stop | None, out: list[str]) -> bool:
     """处理本期尚未发过优雅停的任务。缺少能力或排空失败时返回 True，跳过当前主机。"""
     left, end, s, _, _, _, _ = candidate
     if F.worker_fresh(e_host):
@@ -3351,11 +3435,11 @@ def _renew_grace_stop(candidate: tuple, sid: str, hid: str, label: str, now: flo
         gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
         same_gs = isinstance(gs_prev, dict) and _same_period(gs_prev.get("lease_end"), end)
         # 兼容历史无 sent_keys 字段的同租期记录：避免升级瞬间对旧记录整机重发
-        legacy_done = same_gs and "sent_keys" not in gs_prev
+        legacy_done = same_gs and "sent_keys" not in cast(dict, gs_prev)
         if run_jobs and not legacy_done:
-            prev_keys = set(gs_prev.get("sent_keys") or ()) if same_gs else set()
-            prev_jobs = list(gs_prev.get("jobs") or ()) if same_gs else []
-            prev_skipped = list(gs_prev.get("skipped") or ()) if same_gs else []
+            prev_keys = set(cast(dict, gs_prev).get("sent_keys") or ()) if same_gs else set()
+            prev_jobs = list(cast(dict, gs_prev).get("jobs") or ()) if same_gs else []
+            prev_skipped = list(cast(dict, gs_prev).get("skipped") or ()) if same_gs else []
             pending_jobs, skip_bnd = _pending_grace_jobs(run_jobs, prev_keys)
             if pending_jobs:
                 from . import queuectl as QCTL
@@ -3414,8 +3498,8 @@ def _renew_grace_stop(candidate: tuple, sid: str, hid: str, label: str, now: flo
     return False
 
 
-def _gentle_renew(cfg: dict, candidate: tuple, sid: str, hid: str, label: str, now: float, is_scm: bool,
-                  hosts_by_id: dict, rst: dict, drain_s: float, *, ovr_fn, use_ovr, start_fn, out: list[str]) -> bool:
+def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: str, now: float, is_scm: bool,
+                  hosts_by_id: dict, rst: dict, drain_s: float, *, ovr_fn: R.Override | None, use_ovr: R.Override, start_fn: _Start | None, out: list[str]) -> bool:
     """返回是否结束本轮。排空锁下发失败时继续检查下一台。"""
     left, end, s, _, summary, _, pid = candidate
     if start_fn is None and _RELOGIN_LOCK.locked():
@@ -3457,7 +3541,7 @@ def _gentle_renew(cfg: dict, candidate: tuple, sid: str, hid: str, label: str, n
 
 
 def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
-                    start_fn=None, notify_fn=None, ovr_fn=None, grace_stop_fn=None) -> list[str]:
+                    start_fn: _Start | None = None, notify_fn: _Notify | None = None, ovr_fn: R.Override | None = None, grace_stop_fn: _Stop | None = None) -> list[str]:
     """四阶段算力池优雅自动续租 + 组内两段式自动续租主调度（#319/#908）：
     - 仅主租约节点、无在途平台操作、服务未准备重启时执行；
     - 开关解耦：算力池受管 SCM 常驻主机由 pool_auto_renew（默认 True，支持池级/单机/本期不续关闭）控制；
@@ -3599,7 +3683,7 @@ def _unmark_recover_try(sid: str) -> None:
 
 def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | None, t: float | None = None) -> None:
     now = round(time.time() if t is None else t)
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         tried = d.setdefault("tried", {})
         prev = tried.get(sid) if isinstance(tried.get(sid), dict) else {}
         tried[sid] = {"since": since if since is not None else prev.get("since"),
@@ -3609,7 +3693,7 @@ def _finish_recover_try(sid: str, since: int | None, *, ok: bool, err: str | Non
 
 def _clear_recover_host(sid: str) -> None:
     """主机重新上线后清除本次掉线事件的熔断、告警与冷却记录，使下一次新掉线可重新触发。"""
-    def f(d):
+    def f(d: dict[str, Any]) -> bool:
         changed = False
         tr = (d.get("tried") or {}).get(sid)
         if isinstance(tr, dict) and tr.get("ok") is not None:
@@ -3636,7 +3720,7 @@ def set_skip_recover(sid: str, skip: bool, *, cfg: dict | None = None, hosts: li
     if s is None:
         raise P.PlatformError(f"找不到在用的服务器 {sid}")
     now = round(time.time() if t is None else t)
-    def f(d):
+    def f(d: dict[str, Any]) -> None:
         sk = d.setdefault("skip", {})
         if skip:
             sk[sid] = {"by": account, "t": now}
@@ -3673,7 +3757,7 @@ def _host_down_info(s: dict, hosts_by_id: dict[str, dict], fleet_sts: dict[str, 
 
 
 def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, ar: dict,
-                        boots: dict, now: float, down_s: float) -> list:
+                        boots: dict, now: float, down_s: float) -> list[tuple[float, dict]]:
     """清除已恢复主机的记录，按失联起点排列本轮可核对的主机。"""
     cands = []
     for s in slots:
@@ -3701,7 +3785,7 @@ def _recover_candidates(slots: list[dict], hosts_by_id: dict, fleet_sts: dict, a
 
 
 def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
-                      start_fn=None, notify_fn=None) -> list[str]:
+                      start_fn: _Start | None = None, notify_fn: _Notify | None = None) -> list[str]:
     """平台异常停机自动核对并重新开机保卡（#321，默认关闭）：
     - 仅主租约节点、开启 [fleet] auto_recover、无在途平台操作、服务未准备重启时执行；
     - 仅对登记着的（关了机的已删掉登记）、未设单台「不自动拉起」豁免且 boot.json 存有有效克隆配置的主机生效；
@@ -3743,7 +3827,7 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         prev = ar["warned"].get(sid)
         if _same_down(prev, since) and (prev or {}).get("kind") == "auth_lost":
             return
-        F.edit_state("auto_recover.json", lambda d, sid=sid, since=round(since): d.setdefault("warned", {}).__setitem__(
+        F.edit_state("auto_recover.json", lambda d, sid=sid, since=cast(int, round(since)): d.setdefault("warned", {}).__setitem__(
             sid, {"since": since, "kind": "auth_lost", "t": round(now)}))
         ar["warned"][sid] = {"since": round(since), "kind": "auth_lost", "t": round(now)}
         tail = f"（{why}）" if why else ""
@@ -3961,8 +4045,8 @@ def pools_view(cfg: dict | None = None, *, t: float | None = None) -> dict:
     return {"t": info.get("t"), "pools": _pools_data(cfg, info), "session": session(now, cfg)}
 
 
-def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=None, human=None,
-                  password=P.password, client_factory=None) -> dict:
+def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client: P.Client | None = None, human: Callable[[], None] | None = None,
+                  password: Callable[[str], str] = P.password, client_factory: Callable[[str], P.Client] | None = None) -> dict:
     """只读刷新各资源池可用余量（#328/#917）：
     - 仅主租约节点（LS.need()）；
     - 在途平台操作期间不并发碰平台，返回上次缓存；
@@ -4023,7 +4107,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
                     return _ret(True, True, f"自动登录平台失败：{err}", info, error=err)
             pace_fn = human if human is not None else (lambda: time.sleep(0.5))
             try:
-                rows = cli.pools()
+                rows = cast(P.Client, cli).pools()
                 row_ids = {r.get("poolName"): r.get("poolId") for r in rows or []
                            if isinstance(r, dict) and r.get("poolName") and r.get("poolId") not in (None, "")}
                 extra_specs: dict[str, list[dict]] = {}
@@ -4033,7 +4117,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client=Non
                     if pid and not FB.specs_from_pools(rows, pid):
                         extra_ids[name] = pid
                         pace_fn()
-                        raw = cli.specs(pid)
+                        raw = cast(P.Client, cli).specs(pid)
                         if FB._has_spec_id(raw) or raw == []:
                             extra_specs[name] = raw
             except P.AuthError as x:
@@ -4112,7 +4196,7 @@ def show_boot(sid: str | None = None) -> int:
         role = (c.get("cloneTaskRoleVOList") or [{}])[0]
         print(f"{e.get('holder', '?'):<5} {k:<12} {e.get('pool', '—')}  镜像 {e.get('image', '—')}  端口 {e.get('ports', {})}"
               f"  {e.get('cpu', '—')} 核 / {e.get('memory', '—')} GB / {e.get('disk', '—')} GB / {e.get('gpu', '—')} 卡"
-              f"  作业 {fmt_time(parse_time(e['created'])) if e.get('created') else '—'} 创建  来源 {e.get('src')} {fmt_time(e.get('t', 0))}")
+              f"  作业 {fmt_time(parse_time(e['created'])) if e.get('created') else '—'} 创建  来源 {e.get('src')} {fmt_time(e.get('t', 0))}")  # pyright: ignore[reportGeneralTypeIssues]  存量调用未处理非空创建时间解析失败的情况
         if sid:
             print(json.dumps({k2: v for k2, v in e.items() if k2 != "clone"}, ensure_ascii=False, indent=2))
             if c:

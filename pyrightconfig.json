@@ -46,7 +46,12 @@
     "labmon/__main__.py",
     "labmon/fleetview.py",
     "labmon/fleetboot.py",
-    "labmon/platform.py"
+    "labmon/platform.py",
+    "labmon/fleet.py",
+    "labmon/fleetops.py",
+    "labmon/overview.py",
+    "labmon/renew.py",
+    "labmon/serve.py"
   ],
   "reportMissingImports": "error",
   "reportMissingTypeStubs": "none"

@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol, TypedDict, TypeVar, cast
 
 from . import fleet as F
 from . import health as H
@@ -31,6 +33,22 @@ from .records import log_events
 from .service import log
 from .state import load_json, save_json, state_dir
 from .workerctl import override_each, run_out
+
+if TYPE_CHECKING:
+    _T = TypeVar("_T")
+
+    class _Loss(TypedDict):
+        fatal: list[str]
+        copy: list[str]
+        heal: list[str]
+        dirs: list[str]
+
+    class Override(Protocol):
+        def __call__(self, action: str, kind: str, hid: str, until: float | None = None,
+                     at: float | None = None, /) -> int: ...
+
+    class _Reserve(Protocol):
+        def __call__(self, hid: str, lease_end: float | None, /, *, auto: bool) -> str: ...
 
 DEFAULT_DRAIN_H = 2              # 缺省硬排空提前量（小时，#908 替代写死 1 小时，可由 [fleet] auto_renew_drain_h 配置）
 MARGIN_S = DEFAULT_DRAIN_H * 3600  # 缺省截止提前秒数（2 小时）
@@ -58,7 +76,7 @@ def _fmt_margin_h(margin_s: float) -> str:
     return f"{int(round(h))} 小时" if abs(h - round(h)) < 0.05 else f"{h:.1f} 小时"
 
 
-def _file():
+def _file() -> Path:
     return state_dir() / "renew.json"
 
 
@@ -86,7 +104,7 @@ def wakes(t: float | None = None) -> list[dict]:
             for w in state().get("wakes") or [] if w.get("key") and w.get("host") and now - (w.get("t") or 0) < WAKE_KEEP_S]
 
 
-def _update(fn):
+def _update(fn: Callable[[dict[str, Any]], _T]) -> _T:
     with LOCK:
         st = state()
         out = fn(st)
@@ -106,12 +124,12 @@ def _ovr(action: str, kind: str, hid: str, until: float | None = None, at: float
     return r["rc"]
 
 
-def _release(hid: str, ovr=_ovr) -> int:
+def _release(hid: str, ovr: Override = _ovr) -> int:
     """撤掉预备时下的 drain 与截止指令。"""
     return ovr("rm", "drain", hid) | ovr("rm", "deadline", hid)
 
 
-def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr, drain_s: float | None = None) -> str:
+def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr: Override = _ovr, drain_s: float | None = None) -> str:
     if hid in state()["res"]:
         return "已经预备过了"
     margin = float(MARGIN_S) if drain_s is None else float(drain_s)
@@ -127,7 +145,7 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr, dra
         raise P.PlatformError(f"给 worker 下指令失败（退出码 {rc}）")
     stage = "deadline" if mode == "deadline" else "draining"
 
-    def put(st):
+    def put(st: dict[str, Any]) -> None:
         st["res"][hid] = {"t": round(time.time()), "auto": auto, "mode": mode, "stage": stage, "state": "waiting",
                           "deadline": dl, "drain_s": round(margin),
                           "end": round(lease_end) if lease_end else None}
@@ -138,7 +156,7 @@ def reserve(hid: str, lease_end: float | None, auto: bool = False, ovr=_ovr, dra
     return msg
 
 
-def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_ovr,
+def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr: Override = _ovr,
                drain_s: float | None = None, t: float | None = None) -> tuple[bool, dict]:
     """S2 原子先锁 drain（#908 唯一实现）：温和自动续租或硬排空前必须先下发 drain 并确认落盘（rc == 0），
     锁住 worker 不再放行新任务，再由调用方发起续租。返回 (是否落盘成功, 最新 res 条目)。"""
@@ -150,7 +168,7 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_
     margin = float(MARGIN_S) if drain_s is None else float(drain_s)
     dl = lease_end - margin if lease_end else None
 
-    def put(st):
+    def put(st: dict[str, Any]) -> dict[str, Any]:
         cur = st["res"].get(hid)
         if isinstance(cur, dict) and cur.get("state") != "held":
             same_lease = bool(not lease_end or not cur.get("end") or abs(float(cur["end"]) - float(lease_end)) <= 600)
@@ -185,7 +203,7 @@ def lock_drain(hid: str, lease_end: float | None, *, reason: str = "auto", ovr=_
     return True, rec
 
 
-def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr=_ovr, drain_s: float | None = None,
+def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr: Override = _ovr, drain_s: float | None = None,
                       t: float | None = None, reasons: tuple[str, ...] = ("idle_fast",)) -> bool:
     """未到硬排空时刻（t < end - drain_h）提前排空锁的安全解挂（#908 唯一实现）：
     仅当主机处于 mode == 'drain' 且 drain_reason 命中 reasons（默认仅 'idle_fast'，S4-b 回滚可传 ('grace_stop',)）
@@ -201,7 +219,7 @@ def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr=_ovr, drain_s: f
     if dl:
         ovr("add", "deadline", hid, until, dl)
 
-    def put(st):
+    def put(st: dict[str, Any]) -> None:
         r = st["res"].get(hid)
         if isinstance(r, dict) and r.get("state") != "held":
             r.update(mode="deadline", stage="deadline", state="waiting",
@@ -213,7 +231,7 @@ def unlock_idle_drain(hid: str, lease_end: float | None, *, ovr=_ovr, drain_s: f
     return True
 
 
-def cancel(hid: str, lease_end: float | None = None, ovr=_ovr, t: float | None = None) -> str:
+def cancel(hid: str, lease_end: float | None = None, ovr: Override = _ovr, t: float | None = None) -> str:
     """撤掉预备、恢复放行。记下这一期的到期时刻：在自动预备的时段里取消的，check 这一期不再自动预备。"""
     cur = state()["res"].get(hid)
     if cur is None:
@@ -224,7 +242,7 @@ def cancel(hid: str, lease_end: float | None = None, ovr=_ovr, t: float | None =
     now = round(t if t is not None else time.time())
     was_held = cur.get("state") == "held"
 
-    def put(st):
+    def put(st: dict[str, Any]) -> None:
         st["res"].pop(hid, None)
         if lease_end:
             st["kept"][hid] = {"end": round(lease_end), "t": now}
@@ -245,7 +263,7 @@ def _held(w: dict) -> bool:
     return bool(w.get("held"))
 
 
-def loss_of(status: dict | None) -> dict | None:
+def loss_of(status: dict | None) -> _Loss | None:
     """worker 扫出的、续租会清空的本地文件依赖。fatal：会失败的任务；copy：共享盘有主副本、放行前拷回的任务；heal：命令能自己补、续租后重新生成的任务。"""
     rows = ((status or {}).get("local") or {}).get("jobs") or []
     if not rows:
@@ -260,7 +278,7 @@ def _names(js: list[str]) -> str:
     return "、".join(js[:3]) + (f" 等 {len(js)} 格" if len(js) > 3 else "")
 
 
-def loss_text(l: dict | None) -> str:
+def loss_text(l: _Loss | None) -> str:
     if not l:
         return ""
     out = []
@@ -274,7 +292,7 @@ def loss_text(l: dict | None) -> str:
     return "；".join(out)
 
 
-def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, busy=()) -> list[str]:
+def check(hosts: list[dict], cfg: dict, t: float, reserve_fn: _Reserve = reserve, ovr: Override = _ovr, busy: Iterable[str] = ()) -> list[str]:
     """每轮全局采集后调用：到期前自动预备（S1 软截止控流 → S2 排空）；预备中的主机判断阶段与能否续租。给每台主机填 e["renew"] 与 e["auto_res"]
     （自动预备的时刻 at、这一期取消过不再自动预备 off；页面据此决定「取消预备」要不要先确认），返回要弹通知的消息。
     busy：正在做平台操作的主机（fleetops.busy()，调用方给）：不预备。renew.json 一轮只读一次；本地文件依赖、预备的状态变了才写（一次写完）。"""
@@ -291,7 +309,10 @@ def check(hosts: list[dict], cfg: dict, t: float, reserve_fn=reserve, ovr=_ovr, 
 class _RenewRound:
     """一轮检查共用的配置、续租状态与待写回改动。每台主机都能看到前面主机刚做的排空决定。"""
 
-    def __init__(self, cfg: dict, t: float, reserve_fn, ovr, busy):
+    out: list[str]
+    changes: list[Callable[[dict[str, Any]], object]]
+
+    def __init__(self, cfg: dict, t: float, reserve_fn: _Reserve, ovr: Override, busy: Iterable[str]) -> None:
         from . import config as _CF
         from . import fleetboot as FB
         from . import fleetops as FO
@@ -326,7 +347,7 @@ class _RenewRound:
                     self.slot_by_hid[shid] = s
         self.fcfg = fcfg
 
-    def _change(self, fn):
+    def _change(self, fn: Callable[[dict[str, Any]], object]) -> None:
         """先应用到本轮状态，结束时再按原顺序应用到最新文件，保留页面并发修改。"""
         fn(self.st)
         self.changes.append(fn)
@@ -381,7 +402,7 @@ class _RenewRound:
         if gentle_rec is None and fid and fid != hid and end:
             gentle_rec = self.FO._tried_mode(ar, hid, end, "gentle")
         gentle_failed = bool(gentle_rec and gentle_rec.get("ok") is False)
-        if (hid not in st["res"] and at and at <= t < end and not off and not stale_lease
+        if (hid not in st["res"] and at and at <= t < cast(float, end) and not off and not stale_lease
                 and not e.get("error") and not is_busy and not is_skipped):    # 正在续租/本期不续的不预备；刚续租完且快照仍持旧租期的不预备
             try:
                 if self.reserve_fn is reserve:
@@ -422,8 +443,9 @@ class _RenewRound:
         # 暂停占位（等人删标记才退出）不算在跑：不等它，续租打断了也只是重开后接着停（同借卡的跑完就还）
         run, wait = [j for j in sts.get("running", []) if not j.get("hold")], sts.get("waiting", [])
         names = [j.get("name") for j in run]
-        late = [j for j in run if dl and eta_of(j) and eta_of(j) > dl]
-        late_meta = [{"name": j.get("name"), "eta": round(eta_of(j))} for j in late]
+        # late 中每条任务都有预计结束时刻，且已设置截止时刻。
+        late = [j for j in run if dl and eta_of(j) and cast(float, eta_of(j)) > dl]
+        late_meta = [{"name": j.get("name"), "eta": round(cast(float, eta_of(j)))} for j in late]
         gs_rec = (ar.get("grace_stop") or {}).get(hid) or ((ar.get("grace_stop") or {}).get(fid) if fid else None)
         gs_active = bool(gs_rec and end and abs(float(gs_rec.get("lease_end") or 0) - float(end)) < 600 and gs_rec.get("jobs"))
         ext_busy = False
@@ -472,18 +494,18 @@ class _RenewRound:
         elif late:
             if r.get("mode") == "deadline" and r.get("auto") and auto_en and not is_skipped:
                 # S1 软截止控流（#908）：单卡超长任务仅记录并提示预警，绝不提前整机 drain，让其余空卡继续跑短任务
-                late_desc = "、".join(f"{j.get('name')} 预计 {fmt_time(eta_of(j), date=False)} 跑完" for j in late)
-                why = f"截止 {fmt_time(dl)} 前跑得完的照常放行（超长任务 {late_desc}，晚于截止）"
+                late_desc = "、".join(f"{j.get('name')} 预计 {fmt_time(cast(float, eta_of(j)), date=False)} 跑完" for j in late)
+                why = f"截止 {fmt_time(cast(float, dl))} 前跑得完的照常放行（超长任务 {late_desc}，晚于截止）"
                 ready, stage = False, "deadline"
                 if not r.get("late_warned"):
-                    _event(hid, f"{e['label']} 软截止控流预警：{late_desc}，晚于截止 {fmt_time(dl)}（其余空卡照常接短任务）")
+                    _event(hid, f"{e['label']} 软截止控流预警：{late_desc}，晚于截止 {fmt_time(cast(float, dl))}（其余空卡照常接短任务）")
                     self._change(lambda s, hid=hid: s["res"].get(hid, {}).update(late_warned=True))
             else:
-                why = ("、".join(f"{j.get('name')} 预计 {fmt_time(eta_of(j), date=False)} 跑完" for j in late)
+                why = ("、".join(f"{j.get('name')} 预计 {fmt_time(cast(float, eta_of(j)), date=False)} 跑完" for j in late)
                        + f"，晚于截止（到期前 {_fmt_margin_h(r_margin)}），等不了：续租会中断" + ("它" if len(late) == 1 else "它们"))
                 ready, stage = True, "ready"
         elif r.get("mode") == "deadline":
-            why, ready, stage = f"截止 {fmt_time(dl)} 前跑得完的照常放行", False, "deadline"
+            why, ready, stage = f"截止 {fmt_time(cast(float, dl))} 前跑得完的照常放行", False, "deadline"
         else:
             why = f"已发优雅停，等待 {'、'.join(names)} 退出" if (gs_active and names) else "等正在跑的跑完"
             ready, stage = False, ("grace_stop" if gs_active else "draining")
@@ -508,7 +530,7 @@ class _RenewRound:
         e["renew"] = dict(r)
 
     def _reconcile_early_drain(self, r: dict, hid: str, end: float | None, dl: float | None, r_margin: float,
-                               is_busy: bool, defer_idle_in_dl: bool, auto_en: bool, run: list,
+                               is_busy: bool, defer_idle_in_dl: bool, auto_en: bool, run: list[dict],
                                ext_busy: bool, gs_active: bool) -> dict:
         t = self.t
         # 提前锁的 drain（idle_fast / 未实际发出的 grace_stop）在 t < dl 的安全收敛：
@@ -534,8 +556,8 @@ class _RenewRound:
                 r["drain_reason"] = next_reason
         return r
 
-    def _idle_stage(self, r: dict, dl: float | None, is_skipped: bool, pid: str | None, other_dr: list,
-                    auto_en: bool, has_fatal: bool, loss_cur: dict | None, gentle_failed: bool) -> tuple[str, bool, str]:
+    def _idle_stage(self, r: dict, dl: float | None, is_skipped: bool, pid: str | None, other_dr: list[str],
+                    auto_en: bool, has_fatal: bool, loss_cur: _Loss | None, gentle_failed: bool) -> tuple[str, bool, str]:
         """空闲时依次核对本期跳过、同池错峰、本地文件依赖和平台登录状态。"""
         t = self.t
         if r.get("mode") == "deadline" and dl and t < dl and is_skipped:
@@ -545,7 +567,7 @@ class _RenewRound:
             why = f"同池 {'、'.join(other_dr)} 正在排空/续租，错峰等待中"
             ready, stage = False, "deadline"
         elif r.get("mode") == "deadline" and auto_en and has_fatal:
-            why = f"存在不可自愈本地文件依赖（{_names(loss_cur['fatal'])}），需人工处理后再续租"
+            why = f"存在不可自愈本地文件依赖（{_names(cast('_Loss', loss_cur)['fatal'])}），需人工处理后再续租"
             ready, stage = False, "deadline"
         elif r.get("mode") == "deadline" and auto_en and dl and t < dl and (not self.logged_in or gentle_failed):
             why = (
@@ -574,7 +596,8 @@ def begin(hid: str) -> None:
     _update(lambda st: st["renewing"].__setitem__(hid, {"t": round(time.time()), "loss": st["loss"].get(hid)}))
 
 
-def after(hid: str, label: str, lease_end: float | None, start_worker=_start_worker, ovr=_ovr, t: float | None = None) -> str:
+def after(hid: str, label: str, lease_end: float | None,
+          start_worker: Callable[[str], tuple[int, str]] = _start_worker, ovr: Override = _ovr, t: float | None = None) -> str:
     """新容器 ssh 已连上：本地文件已丢的先挡住，再拉起 worker；预备过的撤掉指令恢复放行。返回说明，worker 拉不起来就报错。"""
     loss = (state()["renewing"].get(hid) or {}).get("loss") or {}
     notes = []
@@ -603,7 +626,7 @@ def after(hid: str, label: str, lease_end: float | None, start_worker=_start_wor
     wake_msg = (f"{label} 续租已完成" + (f"（新租期约到 {fmt_time(lease_end)}）" if lease_end else "")
                 + "，预备已解除、worker 已恢复可用，可恢复安排任务")
 
-    def finish(st):
+    def finish(st: dict[str, Any]) -> None:
         if drop_res:
             st["res"].pop(hid, None)
         st["renewing"].pop(hid, None)

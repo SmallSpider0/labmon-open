@@ -59,6 +59,7 @@ GPU 进程（宿主机 PID 经 /proc/<pid>/sched 对回容器 PID）与其父进
 这里只管探测、归类、保活守护与状态文件；给页面算的数据在 fleetview.py，平台操作在 fleetops.py，自用主机当成一台在 fleetboot.mine。
 """
 from __future__ import annotations
+from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Protocol, TypeGuard, TypeVar, cast
 
 from .worker.osutil import file_lock
 import hashlib
@@ -80,6 +81,18 @@ from .records import log_events
 from .state import append_row, load_json, save_json, snapshot, state_dir as _state_dir
 from .worker.pure import mem_unevictable, proc_tree, script_arg
 
+if TYPE_CHECKING:
+    from .health import LinkState
+
+    _T = TypeVar("_T")
+
+    class SSH(Protocol):
+        def __call__(self, s: dict, remote: str, /, *, input: str | None = None,
+                     timeout: int = 60) -> tuple[int, str, str]: ...
+
+    class _Fetch(Protocol):
+        def __call__(self, s: dict, scan: float | None = None, /) -> tuple[str | None, str | None]: ...
+
 HERE = Path(__file__).resolve().parent
 PROBE = HERE / "fleet_probe.sh"
 GUARD = HERE / "fleet_guard.sh"
@@ -98,7 +111,7 @@ SCAN_S = 60                     # 探针扫路径最多跑这么久，超时这�
 SCAN_GAP = 3600                 # 两次扫路径至少隔这么久；没扫完的间隔翻倍，最长一天
 SCAN_TOP = 8                    # 存下的目录取前这么多个，其余合成一项（同 worker 的 LOCAL_TOP）
 STATES = ("job", "unknown", "keepalive", "idle", "down")     # 同一小时里取占多数的；一样多时按这个顺序
-NAMES = {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}
+NAMES: dict[str | None, str] = {"job": "实验", "unknown": "未识别", "keepalive": "只有保活", "idle": "空闲", "down": "掉线"}
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "tmux", "screen", "nohup", "setsid", "timeout", "sudo", "su", "login",
           "sshd:", "sshd", "sleep", "tini", "dumb-init", "env", "stdbuf", "nice", "ionice", "xargs", "parallel"}
 
@@ -115,7 +128,7 @@ def state_file(name: str) -> Path:
 _EDIT_LOCK = threading.Lock()
 
 
-def edit_state(name: str, fn):
+def edit_state(name: str, fn: Callable[[dict[str, Any]], _T]) -> _T:
     """读改写状态目录里的一个 JSON 文件（op.json、boot.json、people.json 等；平台操作线程、HTTP 线程都会改）：
     fn(字典) 原地改，返回值原样返回。进程内用 _EDIT_LOCK，本机命令行登记人员与看板并行时也用文件锁。"""
     path = state_file(name)
@@ -216,7 +229,7 @@ def conf(path: Path | None = None) -> dict | None:
     return c
 
 
-def _legacy_pool_check(hf, s: dict) -> None:
+def _legacy_pool_check(hf: Path, s: dict) -> None:
     """复用 config.check_legacy_pool 拦截旧借用型算力池字段（#212），校验可选共享分类（share，#114）与自动接入开关（manage，#224）。"""
     from .config import SHARE_MODES
     check_legacy_pool(hf, s)
@@ -241,7 +254,7 @@ def legacy_person(cfg: dict | None) -> str | None:
     """组内默认管理员/原主人员名兜底（常设）：优先取 [fleet].me，否则从缺少 platform_holder 的自用机 platform_job 推导；
     供无主项目归属、单管理员权重映射、缺归属字段的自用主机/借用与磁盘归属统计共用。"""
     if (cfg or {}).get("me"):
-        return str(cfg["me"])
+        return str(cast(dict, cfg)["me"])
     job = next((h["platform_job"] for h in all_hosts() if h.get("platform_job") and not h.get("platform_holder")), None)
     return re.sub(r"-\d+$", "", str(job)) if job else None
 
@@ -288,7 +301,7 @@ def account_person(account: str | None, cfg: dict | None = None, *,
     return nmap.get(k, (None, None))[0] or f"账号 {k}"
 
 
-def project_people(pids, cfg: dict | None = None) -> dict[str, str]:
+def project_people(pids: Iterable[str], cfg: dict | None = None) -> dict[str, str]:
     """各项目算在谁名下（按人的公平份额，#23；同一人的几个项目合起来算一份）：项目主人（users.owner_of）绑着的组内人员（users.people_of）；
     没关联人员的账号按账号自己算一人（「账号 名字」）；没有主人的（归管理员，#167 之前的项目、主人账号已删的）取 legacy_person，再没有就是 ADMIN_PERSON。"""
     from .users import _read, owner_of, people_of          # 与 users 互相用到，放在函数里 import
@@ -388,14 +401,14 @@ def _secs(s: str) -> int:
     return (int(d) if d else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def _num(s, default=None):
+def _num(s: str | None, default: float | None = None) -> float | None:
     try:
-        return float(s)
+        return float(cast(str, s))  # 缺值沿用下方 TypeError 回退。
     except (TypeError, ValueError):
         return default
 
 
-def _guard_identity(p1: int | None, reg_t: int, pgids: list[int], idents: dict) -> list | None:
+def _guard_identity(p1: int | None, reg_t: int, pgids: list[int], idents: dict) -> list[int | str] | None:
     """构造看板登记保活的空转身份（唯一实现，parse 与 analyze 共用，#889）：
     - 单组沿用 [p1, reg_t, pgid, birth]；
     - 多组按登记顺序写成 [p1, reg_t, "pg1,pg2", "b1,b2"]，与 _guard_stall / _guard_track / _guard_repair 及 fleet_guard.sh repair 端到端对齐。
@@ -424,7 +437,7 @@ def parse(raw: str) -> dict:
         elif cur is not None and line.strip():
             cur.append(line)
     info = dict((l.split(None, 1) + [""])[:2] for l in sec.get("info", []))
-    smp = {"clock": _num(info.get("clock")), "nproc": _num(info.get("nproc"))}
+    smp: dict[str, Any] = {"clock": _num(info.get("clock")), "nproc": _num(info.get("nproc"))}
     bt, tck, p1 = _num(info.get("btime")), _num(info.get("tck")), _num(info.get("p1"))
     smp["started"] = round(bt + p1 / tck) if bt and tck and p1 is not None else None
     smp["btime"], smp["tck"] = bt, tck              # 进程出生时钟换成墙上时刻（analyze 的 ka_group）
@@ -486,7 +499,7 @@ def parse(raw: str) -> dict:
     smp["pss"] = {int(p[0]): int(p[1]) * 1024 for p in (l.split() for l in sec.get("pss", [])) if len(p) == 2 and p[0].isdigit() and p[1].isdigit()}
     smp["ka_groups"] = {int(p[0]): [int(p[1]), int(p[2])] for p in (l.split() for l in sec.get("ka_groups", []))
                         if len(p) == 3 and all(x.isdigit() for x in p)}
-    smp["p1"] = int(p1) if smp["started"] is not None else None
+    smp["p1"] = int(cast(float, p1)) if smp["started"] is not None else None
     smp["guard"] = None              # labmon 开的保活（fleet_guard.sh 登记的：单卡单组，多卡逗号分隔 + 可选第 7 列卡号映射，#889）
     borns, idents, mismatch = {}, {}, False
     for l in sec.get("guard", []):
@@ -679,7 +692,7 @@ def brief(args: str) -> str:
 
 def _chain(ps: dict, pid: int | None) -> list[int]:
     out = []
-    while pid in ps and pid not in out and pid > 1:
+    while pid in ps and pid not in out and cast(int, pid) > 1:
         out.append(pid)
         pid = ps[pid]["ppid"]
     return out
@@ -720,7 +733,8 @@ def mark_keepalive(sid: str, pid: int) -> str:
     word = keepalive_word(w)
     if not word:
         raise ConfigError("认不出它跑的脚本，请在主机清单里加一条 [[fleet.rules]]（match 写正则，kind = \"keepalive\"）")
-    cfg = conf()
+    # 该操作沿用产生上方探测样本的组内配置。
+    cfg = cast(dict, conf())
     if word not in cfg["keepalive"]:
         who = " ".join(filter(None, [next((x["holder"] for x in cfg["servers"] if x["id"] == sid), None), sid]))
         set_fleet_keys({"keepalive": [*cfg["keepalive"], word]}, f"把 {who} 上的 {word} 认作保活")
@@ -784,7 +798,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
     if g:                                                # labmon 开的保活还在不在（支持单卡单组与多卡多组，#889）
         pgids = g.get("pgids") or ([g["pgid"]] if g.get("pgid") else [])
         live_pgs = {pg for pg in pgids if any(k in (ps.get(pg) or {}).get("args", "") for k in cfg["keepalive"])}
-        g = {**g, "running": not g.get("end") and bool(live_pgs)}
+        g = cast(dict[str, Any], {**g, "running": not g.get("end") and bool(live_pgs)})
         if "pgids" in g and live_pgs:
             live_ord = [pg for pg in pgids if pg in live_pgs]
             ident = _guard_identity(smp.get("p1"), g["t"], live_ord, g.get("identities") or {})
@@ -823,7 +837,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
         groups = [by_pid.get(pid) for pid in sorted(ka_gpu)]
         target = None
         if p1 is not None and groups and all(group and group == groups[0] and group[0] > 1 and group[1] >= p1 for group in groups):
-            target = [p1, "manual", *groups[0], zero_cards]
+            target = [p1, "manual", *cast(list[int], groups[0]), zero_cards]
         signature = target or ["manual", p1, zero_cards, [[pid, by_pid.get(pid)] for pid in sorted(ka_gpu)]]
         manual_guard = {"identity": signature, "target": target}
     # GPU 上只有保活、不是看板登记的：单组记 ka_group，多卡多组（都在同一借用时段起来）记 ka_group.multi 供归还后补登记（#102/#889）
@@ -867,7 +881,7 @@ def analyze(smp: dict, cfg: dict) -> dict:
             "scan": smp.get("scan")}
 
 
-def shareable(vr, vt, ur, cr, cq, mr, ml, cfg: dict) -> bool:
+def shareable(vr: float, vt: float | None, ur: float | None, cr: float | None, cq: float | None, mr: float | None, ml: float | None, cfg: dict) -> bool:
     """可共享（还能给别人并行用）：除保活外的显存、利用率、CPU、内存都低于 [fleet] share 的阈值。探针（analyze）与自用主机（from_worker）共用。
     mr 是收不回的内存（不算页缓存：探针传 mem_anon，自用主机传 worker 的 mem.anon，即 mem_unevictable；没有时退回含页缓存的）。"""
     s = cfg["share"]
@@ -876,7 +890,7 @@ def shareable(vr, vt, ur, cr, cq, mr, ml, cfg: dict) -> bool:
                 and (mr is None or not ml or mr / ml < s["mem"]))
 
 
-def worker_fresh(e: dict | None) -> bool:
+def worker_fresh(e: dict | None) -> TypeGuard[dict]:
     """工作台快照里这台主机的 worker 状态新不新鲜（本机在内网、没掉线、有状态且未过 STALE_S）：
     自用主机（fleetboot.mine）与借用中的组内服务器（fleetview.view）共用同一门槛（#174）。"""
     return bool(e and e.get("status") and (e.get("health") or {}).get("state") != "down"
@@ -934,7 +948,7 @@ def from_worker(st: dict, cfg: dict | None, holder: str | None = None, *, job_ow
 
 
 # ---------- 记录 ----------
-def _event(kind: str, sid: str, msg: str, t: float, who: str | None = None, **extra) -> None:
+def _event(kind: str, sid: str, msg: str, t: float, who: str | None = None, **extra: object) -> None:
     log_events([{"kind": kind, "host": sid, "who": who, "msg": msg, **extra}], t)
 
 
@@ -1073,14 +1087,15 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
         except Exception as x:  # noqa: BLE001 — 解析出错当作这次没探到，不影响别的服务器
             err = f"探针输出解析不了：{x}"
     sc = a.pop("scan", None) if a else None
-    if sc and a["started"] and a.get("root"):      # 顺带扫了路径（scan_due）：存下，不进样本
-        st["wrote"] = _wrote(sc, a, st.get("wrote"), t)
+    # sc 只会从非空样本取出。
+    if sc and cast(dict, a)["started"] and cast(dict, a).get("root"):      # 顺带扫了路径（scan_due）：存下，不进样本
+        st["wrote"] = _wrote(sc, cast(dict, a), st.get("wrote"), t)
     label = f"{s['holder']}（{s['id']}）"
     if a is None:
         st["error"] = err
         st["idle_since"] = None
         st.pop("idle_cards", None)
-        if link_step(st, False, t) == "down":
+        if link_step(cast("LinkState", st), False, t) == "down":
             boots = load_json(state_file("boot.json"), {})
             boot_rec = boots.get(s["id"]) if isinstance(boots, dict) else None
             end = lease_end(st, cfg, boot_rec=boot_rec)
@@ -1090,14 +1105,14 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
             _event("fleet_down", s["id"], msg, t, s["holder"])
             out.append(msg)
     else:
-        if link_step(st, True, t) == "up":
+        if link_step(cast("LinkState", st), True, t) == "up":
             msg = f"{label} 恢复连接：离线 {round((t - st['since']) / 60)} 分钟"
             _event("fleet_up", s["id"], msg, t, s["holder"])
             if not suppress_up:
                 out.append(msg)
         if a["started"] and st.get("started") != a["started"]:
             st.pop("guard_repair_at", None)
-        ev = container_step(st, a["started"], label)
+        ev = container_step(cast("LinkState", st), a["started"], label)
         if ev:
             log_events([{"host": s["id"], "who": s["holder"], **ev}], t)
         st.update(error=None, since=None)
@@ -1182,8 +1197,8 @@ def _guard_track(s: dict, st: dict, cfg: dict, t: float, a: dict | None, prev: f
         return
     z = st.get("guard_zero") or {}
     identity = stall["identity"]
-    if z.get("identity") != identity or z.get("container") != a["started"] or prev is None or not 0 <= t - prev <= 2.5 * cfg["interval"]:
-        st["guard_zero"] = {"identity": identity, "container": a["started"], "since": t}
+    if z.get("identity") != identity or z.get("container") != cast(dict, a)["started"] or prev is None or not 0 <= t - prev <= 2.5 * cfg["interval"]:
+        st["guard_zero"] = {"identity": identity, "container": cast(dict, a)["started"], "since": t}
 
 
 def _guard_repair(st: dict, stall: dict, t: float, managed: bool) -> dict | None:
@@ -1272,7 +1287,7 @@ def _adopt_due(s: dict, st: dict, a: dict) -> dict | None:
     kg = a.get("ka_group")
     since, back = parse_time(s.get("borrow_since")), parse_time(s.get("borrow_returned"))
     t_hi = kg.get("t_max", kg["t"]) if kg else None
-    if not (kg and since and back) or not (since - 60 <= kg["t"] and t_hi <= back + 60):
+    if not (kg and since and back) or not (since - 60 <= kg["t"] and cast(float, t_hi) <= back + 60):
         return None
     key = kg["multi"] if kg.get("multi") else [kg["pgid"], kg["birth"]]
     if (st.get("guard_adopt") or {}).get("key") == key:
@@ -1287,7 +1302,7 @@ def ka_env(s: dict) -> str:
     return (h.get("ka_bin") or h["worker_home"].rstrip("/") + "/keepalive/bin").rstrip("/") + "/ka.env"
 
 
-def ka_adopt(s: dict, cfg: dict, since: float, until: float, mine: dict | None = None, ssh_fn=None) -> tuple[str, str]:
+def ka_adopt(s: dict, cfg: dict, since: float, until: float, mine: dict | None = None, ssh_fn: SSH | None = None) -> tuple[str, str]:
     """把卡上借用期间这台 worker 开的保活登记成看板的保活（fleet_guard.sh 的 adopt：不动进程，现场核对身份；borrow.finish 与补登记共用，#102/#889）。
     mine：worker 状态的 keepalive.mine（单卡 {g, born}，多卡另带 by_gpu），有就按它认，没有就按 ka.sh 的事件日志认。返回 (ok | no | unsure | busy | fail | ssh, 说明)。"""
     ident = []
@@ -1307,13 +1322,13 @@ def ka_cmd(s: dict, cfg: dict) -> str | None:
     return s.get("keepalive_cmd") or cfg.get("keepalive_cmd")
 
 
-def _guard_run(s: dict, cfg: dict, args: list, ssh_fn=None) -> tuple[str, str]:
+def _guard_run(s: dict, cfg: dict, args: list[str | int], ssh_fn: SSH | None = None) -> tuple[str, str]:
     """在这一台上跑 fleet_guard.sh（一条 ssh，脚本经标准输入送去）。返回 (ok | busy | fail | unmanaged | gap | ssh, 说明)：
     gap 是重开时停了旧的、新的没开成，ssh 是连不上。"""
     cmd = ka_cmd(s, cfg)
     if not cmd:
         return "fail", "[fleet] 没写 keepalive_cmd"
-    rc, out, err = (ssh_fn or ssh)(s, "bash -s -- " + shlex.join([args[0], cmd, *map(str, args[1:])]), input=GUARD.read_text(encoding="utf-8"), timeout=120)
+    rc, out, err = (ssh_fn or ssh)(s, "bash -s -- " + shlex.join([cast(str, args[0]), cmd, *map(str, args[1:])]), input=GUARD.read_text(encoding="utf-8"), timeout=120)
     res, note = ((out.strip().splitlines() or [""])[-1].split(None, 1) + ["", ""])[:2]
     if res in ("ok", "busy", "fail", "unmanaged", "gap", "no", "unsure"):
         return res, note
@@ -1321,26 +1336,26 @@ def _guard_run(s: dict, cfg: dict, args: list, ssh_fn=None) -> tuple[str, str]:
     return ("ssh" if rc == 255 else "fail"), tail[-1] if tail else f"退出码 {rc}"
 
 
-def ka_start(s: dict, cfg: dict, by: str, ssh_fn=None, gpus: list[int] | None = None) -> tuple[str, str]:
+def ka_start(s: dict, cfg: dict, by: str, ssh_fn: SSH | None = None, gpus: list[int] | None = None) -> tuple[str, str]:
     """在这一台上开保活（守护、手动、续租后都走这里；gpus 可选指定多卡空闲卡号列表，#889）：已在跑不重开（ok already）、GPU 上还有进程不开（busy N）、
     开了（ok start 进程组）以后在服务器上盯 guard_watch_min 分钟，有实验上来就让出。by：谁开的，记在服务器上。"""
     extra = [",".join(str(int(i)) for i in gpus)] if gpus else []
     return _guard_run(s, cfg, ["start", int(cfg["guard_watch_min"] * 60), by, *extra], ssh_fn)
 
 
-def ka_stop(s: dict, cfg: dict, why: str, ssh_fn=None, gpus: list[int] | None = None) -> tuple[str, str]:
+def ka_stop(s: dict, cfg: dict, why: str, ssh_fn: SSH | None = None, gpus: list[int] | None = None) -> tuple[str, str]:
     """停掉 labmon 在这一台上开的（或指定卡上的，#889）保活（进程组对得上才停）：ok stopped / ok gone（已经不在）/ ok notours（不是我们开的）。"""
     extra = [",".join(str(int(i)) for i in gpus)] if gpus else []
     return _guard_run(s, cfg, ["stop", why, *extra], ssh_fn)
 
 
-def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -> tuple[str | None, list[str]]:
+def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn: SSH | None = None) -> tuple[str | None, list[str]]:
     """探完一台后按 guard_state 开、重开或让出。返回 (动作, 要弹的通知：只有没开成，连着失败只弹一次；停了没开成的每次都弹)。"""
     g = guard_state(s, st, cfg, t, busy)
     label = f"{s['holder']}（{s['id']}）"
     act = g.get("act")
 
-    def warn(why):
+    def warn(why: str) -> tuple[None, list[str]]:
         zero = st["guard_zero"]
         if zero.get("warning"):
             return None, []
@@ -1369,7 +1384,7 @@ def guard_act(s: dict, st: dict, cfg: dict, t: float, busy: bool, ssh_fn=None) -
     if act in ("start", "repair"):
         repair = act == "repair"
 
-        def delay(why):
+        def delay(why: str) -> tuple[None, list[str]]:
             key = [act, g["since"]]
             deferred = st.get("guard_delay") or {}
             if deferred.get("key") != key:
@@ -1441,7 +1456,7 @@ def guard_conf(cfg: dict | None) -> dict:
     return {"idle_min": cfg["guard_idle_min"], "watch_min": cfg["guard_watch_min"]}
 
 
-def set_guard(sid: str | None = None, on: bool | None = None, idle_min=None, watch_min=None) -> None:
+def set_guard(sid: str | None = None, on: bool | None = None, idle_min: int | str | None = None, watch_min: int | str | None = None) -> None:
     """页面上改保活守护：某一台开或关（写进它的 [[fleet.servers]] 块），或空闲多久开、开后盯多久（写进 [fleet]）。改动进记录。"""
     cfg = conf() or {}
     if sid is not None:
@@ -1466,7 +1481,9 @@ def set_guard(sid: str | None = None, on: bool | None = None, idle_min=None, wat
         set_fleet_keys(keys, "改保活守护的时间")
 
 
-def set_member_manage(sid: str, on: bool, by: str, *, stop_fn=None, clear_relaunch_fn=None, clear_stopped_fn=None) -> dict:
+def set_member_manage(sid: str, on: bool, by: str, *, stop_fn: Callable[[str], tuple[int, str]] | None = None,
+                      clear_relaunch_fn: Callable[[str], None] | None = None,
+                      clear_stopped_fn: Callable[[str], tuple[bool, str]] | None = None) -> dict:
     """单台组员服务器一键切换「接入调度 / 仅监控（停 worker）」（#224/#236，POST /api/fleet/manage 调用）：
     - 过 lease.need 主备守门；
     - 仅适用于已开通看板账号、未在 [[hosts]] 显式配置且未借出的 [[fleet.servers]]；
@@ -1596,7 +1613,7 @@ def notify_tick(groups: dict[str, list[str]], per_user: dict[str, list[str]]) ->
             notify(umsgs, to=[acct], cat="host_lease")
 
 
-def _valid_ts(v) -> float | None:
+def _valid_ts(v: object) -> float | None:
     if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
         return float(v)
     return None
@@ -1714,7 +1731,7 @@ def _save_state(sts: dict) -> None:
     save_json(state_dir() / "state.json", sts)
 
 
-def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: str | None = None, ssh_fn=None, busy=(),
+def tick(t: float | None = None, fetch_fn: _Fetch | None = None, cfg: dict | None = None, force: str | None = None, ssh_fn: SSH | None = None, busy: Container[str] = (),
          *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
          suppress_up: bool = False) -> list[str]:
     """看板每分钟调一次：最多探一台（到期最久的；刚连不上的隔一分钟再试，确认掉线后回到正常间隔），探完按保活守护开保活或让出，
@@ -1735,7 +1752,7 @@ def tick(t: float | None = None, fetch_fn=None, cfg: dict | None = None, force: 
                      suppress_up=suppress_up)
 
 
-def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn=None, busy=(),
+def _tick(t: float, fetch_fn: _Fetch, cfg: dict, force: str | None, probe: bool = True, lan: bool = False, ssh_fn: SSH | None = None, busy: Container[str] = (),
           *, groups: dict[str, list[str]] | None = None, per_user: dict[str, list[str]] | None = None,
           suppress_up: bool = False) -> list[str]:
     sts = _load_state()
@@ -1757,7 +1774,7 @@ def _tick(t: float, fetch_fn, cfg: dict, force: str | None, probe: bool = True, 
             for acct in holder_notify_accounts(srv):
                 per_user.setdefault(acct, []).extend(msgs)
 
-    def due(s):
+    def due(s: dict[str, Any]) -> float:
         st = sts.get(s["id"]) or {}
         gap = TICK if st.get("fails") and not st.get("down") else cfg["interval"]
         return t - st.get("last", 0) - gap
