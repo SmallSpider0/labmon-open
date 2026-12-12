@@ -176,6 +176,7 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
     since30 = min(h0, t - 30 * 86400)
     snap = {e["id"]: e for e in hosts or []}
     servers = []
+    faults = FO.auto_recover_state()["platform_fault"]
     for s in cfg["servers"]:
         st = sts.get(s["id"]) or {}
         rows = _rows(s["id"], accs.get(s["id"]), since=since30)
@@ -206,7 +207,8 @@ def view(hosts: list[dict] | None = None, t: float | None = None, cfg: dict | No
                                host=snap_e if live else None,
                                fallback_sample=st.get("sample"),
                                fallback_host=snap_e)
-        servers.append({**{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
+        fault = FO.host_fault(s["id"], faults)
+        servers.append({**({"platform_fault": fault} if fault else {}), **{k: s.get(k) for k in ("id", "holder", "job", "label", "ssh", "port", "pool")},
                         **({"promoted": True} if is_hosted else {}),
                         **({"host_id": hid} if is_hosted and hid != s["id"] else {}),
                         "gpus": g_cnt,

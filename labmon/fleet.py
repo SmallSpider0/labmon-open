@@ -1078,6 +1078,8 @@ def _brief_work(a: dict, but_ours: bool = False) -> str:
 
 def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: float, *, suppress_up: bool = False) -> list[str]:
     """一次探测的结果：更新这台的状态、写曲线与小时累计、记事件。返回要弹通知的消息（只有掉线与恢复；suppress_up 时仅记 fleet_up 事件、不返恢复推送）。"""
+    from . import fleetops as FO
+
     out, prev = [], st.get("last")
     st["last"] = t
     a = None
@@ -1103,8 +1105,10 @@ def record(s: dict, raw: str | None, err: str | None, cfg: dict, st: dict, t: fl
             st["down"] = why
             msg = f"{label} 掉线：{fmt_time(st['since'], date=False)} 起，{why}"
             _event("fleet_down", s["id"], msg, t, s["holder"])
-            out.append(msg)
+            if not FO.host_fault(s["id"]):
+                out.append(msg)
     else:
+        FO.clear_host_fault(s["id"])
         if link_step(cast("LinkState", st), True, t) == "up":
             msg = f"{label} 恢复连接：离线 {round((t - st['since']) / 60)} 分钟"
             _event("fleet_up", s["id"], msg, t, s["holder"])

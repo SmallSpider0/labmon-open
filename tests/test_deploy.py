@@ -202,6 +202,16 @@ class DeployTest(MediumTest):
         self.assertFalse([c for c in r.calls if c.startswith("start")])
         self.assertFalse([l for l in out if l.startswith("✗")], out)
 
+    def test_worker_deploy_defers_only_known_platform_fault(self):
+        host = {"id": "srv-a", "auto": True, "worker_up": False, "error": "连不上"}
+        for fault, expected in (({"src": "auto"}, 0), (None, 1)):
+            with self.subTest(fault=fault):
+                r = self.rig(files=["labmon/worker/core.py"], hosts=[{**host, "platform_fault": fault}])
+                rc, out = r.run()
+                self.assertEqual(rc, expected, out)
+                self.assertNotIn("start srv-a", r.calls)
+                self.assertEqual(any("跳过已知平台故障待修主机 srv-a" in line for line in out), bool(fault))
+
     def test_worker_change_starts_live_hosts_only(self):
         """改了 worker：没 stop 过、连得上、有 worker 的主机拉起，再采集一次；stop 过的、没 worker 的不拉，连不上的记为不过。"""
         hosts = [{"id": "a", "auto": True, "status": {"t": 1}, "worker_up": True, "age": 5},

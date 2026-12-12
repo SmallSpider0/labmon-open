@@ -81,6 +81,7 @@ _OPS_EXTRA_KINDS = frozenset({"override", "queue_edit", "kill", "relaunch", "poo
 EVENT_KINDS = {
     "report": ("问题报告", "mute", "report"),
     "host_down": ("掉线", "bad", "link"), "host_up": ("恢复", "ok", "link"), "container_new": ("新容器", "warn", "link"),
+    "platform_fault": ("平台故障待修", "mute", "link"),
     "ephemeral_closed": ("已关机", "mute", "link"),
     "fleet_down": ("掉线", "bad", "link"), "fleet_up": ("恢复", "ok", "link"), "fleet_unknown": ("未识别", "warn", "link"),
     "missing": ("缺文件", "bad", "link"), "lan": ("内网", "mute", "link"),

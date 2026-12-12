@@ -190,7 +190,7 @@ function alertsOf(h) {
   const out = [], add = (to, msg, kind = "") => out.push(kind ? {to, msg, kind} : {to, msg});
   if (isEphemeralHost(h)) return out;            // 主机里的临时实例都在线；意外掉线的提示随刚结束的记录出（endedAlerts，#677）
   const hl = h.health || {};
-  if (hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
+  if (h.platform_fault || hl.state === "lan") {}                     // 本机不在内网：不是这台的问题，页顶统一说
   else if (hl.state === "renew" || (h.error && hostOpLabel(h))) {}  // 在途平台操作期间连不上是预期的，不报掉线或连不上告警（#562）
   else if (hl.state === "down") add("user", `${h.label}：掉线 ${dur(D.generated - hl.since)}。${hl.why}`);
   else if (h.error) add("user", `${h.label}：连不上（${h.error}），持续 3 分钟才算掉线`);

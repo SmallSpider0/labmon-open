@@ -144,6 +144,20 @@ async function fopPersonAct(act, body) {
   }
   return 0;
 }
+async function fopPlatformFaultSave(body) {
+  const pop = POP;
+  if (!pop || pop.busy) return;
+  pop.busy = true;
+  render(false);
+  try {
+    await fleetPost("platform_fault", {id: pop.id, marked: body.kind === "1"});
+    popClose();
+    await collectNow(true);
+  } catch (e) {
+    pop.busy = false;
+    pop.err = e.message || String(e);
+  }
+}
 async function fopAct(act, body) {
   FERR = null;
   const onFleet = onFleetPage(), panel = async () => {          // 开新面板：上一次已结束的操作结果先收起，免得挡住它
@@ -179,6 +193,8 @@ async function fopAct(act, body) {
     else if (act === "skiprenew") {
       OPS = await fleetPost("skip_renew", {id: body.ids[0], skip: body.kind === "1"});
     }
+    else if (act === "platform-fault-pop") popToggle(act, body.ids[0]);
+    else if (act === "platform-fault-save") await fopPlatformFaultSave(body);
     else if (act === "skiprecover") {
       OPS = await fleetPost("skip_recover", {id: body.ids[0], skip: body.kind === "1"});
     }
@@ -290,6 +306,17 @@ function skipRenewBtn(x) {
   return `<button class="btn${sk ? " undo" : ""}" data-fop="skiprenew" data-id="${esc(x.id)}" data-kind="${sk ? "0" : "1"}" ${dis} ${tip(sk ? "恢复这台参与本期自动续租（含临期强续保卡）" : "标记本期不自动续租（绑定当前到期时刻，换期自动清除）")}>${sk ? "恢复自动续租" : "本期不续"}</button>`;
 }
 // 单台「不自动拉起」豁免（#321）：卡片、详情抽屉、主机页共用
+function platformFaultBtn(x) {
+  if (!canOps() || !ME?.admin || ME.entry !== "lan" || !(x.down || x.error || x.platform_fault)) return "";
+  const mark = !x.platform_fault, title = mark ? "标为故障待修" : "解除故障待修";
+  const id = esc(x.id), open = popIs("platform-fault-pop", x.id);
+  const btn = `<button class="btn" data-fop="platform-fault-pop" data-id="${id}">${title}</button>`;
+  if (!open) return popConfirm(btn, false);
+  const why = mark ? "暂停普通掉线提醒。已启用的自动拉起照常巡检，SSH 恢复后自动解除。"
+    : "恢复普通掉线提醒。后续仍符合自动识别条件时会再次标记。";
+  const go = `<button class="btn pri" data-fop="platform-fault-save" data-kind="${mark ? "1" : "0"}" ${POP.busy ? "disabled" : ""}>${title}</button>`;
+  return popConfirm(btn, true, `<div>${why}</div>${POP.err ? `<div class="rn-err">${esc(POP.err)}</div>` : ""}`, go, false);
+}
 const skipRecoverInfo = x => x ? (fops().auto_recover?.skip?.[x.id] || null) : null;
 const skipRecoverBadge = x => { const r = skipRecoverInfo(x); return r ? `<span class="badge b-warn" ${tip(`已设「不自动拉起」（平台异常停机时不自动重新开机${r.by ? "，由 " + r.by + " 设置" : ""}）`)}>不自动拉起</span>` : ""; };
 function skipRecoverBtn(x) {
@@ -1004,7 +1031,7 @@ function autoOpsDrawer() {
         <label class="ac-chk"><input type="checkbox" data-acsw="auto_renew_ignore_mine_lw" ${dr.auto_renew_ignore_mine_lw ? "checked" : ""}${!ops || ACFG?.busy ? " disabled" : ""}><span>温和续租忽略非池自用机本地盘写入风险<span class="sm mut">（算力池 SCM 主机默认忽略常规缓存；组内他人机仍严格拦住本地盘大写入）</span></span></label>
       </section>
       <section class="ao-sec" id="ao-recover">
-        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联超阈值后核对平台，确认异常停机则自动克隆拉起保卡")}
+        ${acSw("auto_recover", "平台异常停机自动拉起", "连续失联达门槛后逐台只读核对。作业仍活跃时标记故障待修，冷却到期继续核对，确认停机后尝试拉起保卡")}
         <div class="ao-grid">${acNum("auto_recover_min")}${acNum("auto_recover_cool_min")}</div>
       </section>
     </div>

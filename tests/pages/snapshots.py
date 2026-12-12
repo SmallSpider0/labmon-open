@@ -277,7 +277,8 @@ def _fleet(mine_host: dict) -> dict:
                        "top": [["/root/data/out/run1", 4.0e9, NOW - 5 * H], ["/root/.vscode-server", 1.2e9, NOW - 2 * H], ["/home/u/.cache/pip", 6e8, NOW - 50 * H]]},
                 manage={"on": False, "auto": False, "opt_out": True, "hosted": False, "account": "person3", "can_toggle": True, "worker_up": False, "state": "opt_out", "blocked": False, "why": "已切为仅监控（不自动拉起 worker）"},
                 guard={"on": True, "status": "ours", "since": NOW - 2 * H, "t": NOW - H, "until": NOW + 5 * 60, "by": "看板", "at": NOW - H}),
-        _server("srv-e", "PERSON4", "down", down="连不上：timeout", since=NOW - H, last=NOW - H, fails=3, lease_end=NOW + 2 * 86400, strip=[None] * 168,
+        _server("srv-e", "PERSON4", "down", down="连不上：timeout",
+                platform_fault={"src": "auto", "since": NOW - H, "t": NOW - 900, "reason": "SSH 持续失联，平台作业仍在运行或排队"}, since=NOW - H, last=NOW - H, fails=3, lease_end=NOW + 2 * 86400, strip=[None] * 168,
                 guard={"on": True, "status": "fail", "fail": {"msg": "ssh 失败"}, "at": NOW + 600, "since": NOW - H}, reserve=None),
         _server("srv-g", "PERSON6", "idle", pool="pool-private", public=False, guard={"on": True, "status": "wait", "since": NOW - 30 * 60, "at": NOW + 30 * 60}),
         _server("srv-h", "PERSON7", "job", guard={"on": False, "status": "off", "since": None}, reserve=None)]
@@ -321,7 +322,7 @@ def _fleet(mine_host: dict) -> dict:
                     "auto_renew": {"enabled": False, "pool_enabled": True, "window_h": 24, "drain_h": 2,
                                    "force_warn_min": 60, "grace_stop_min": 40, "force_renew_min": 30,
                                    "ignore_mine_lw": False, "skip": {}, "tried": {}, "grace_stop": {}, "blocked": {}},
-                    "auto_recover": {"enabled": False, "down_min": 3, "cool_min": 30, "skip": {}, "tried": {}, "cooldown": {}},
+                    "auto_recover": {"enabled": False, "down_min": 3, "skip": {}, "tried": {}, "cooldown": {}},
                     "people": {"ME": person(["srv-a"]), "OWNER": person(["srv-b"]), "PERSON3": person(["srv-d"]), "PERSON4": person(["srv-e"]),
                                "PERSON5": person([]), "PERSON6": person(["srv-g"]), "NEWBIE": {**person([]), "src": "default", "note": "下个月来"}},
                     "defaults": {"image": "registry.local/lab/ubuntu:base", "run_cmd": "/etc/init.d/ssh restart && sleep infinity", "saved": True},

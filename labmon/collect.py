@@ -40,7 +40,7 @@ from . import projects as PJ
 from . import store as DB
 from . import users as U
 from .caps import HostCaps, caps_of_entry, host_caps, supports
-from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
+from .config import AUTO_GROUP_RE, GIB, POOL_LABEL, STALE_S, ConfigError, fleet_server_for_host, fmt_dur, fmt_time, home_key, host_pool, is_shared_host, parse_time, pick_color, pools, reg_key, stale_limit, user_hosts, with_queues, worker_on
 from .fleet import worker_fresh
 from .health import LEASE_WARN_H, lease_end, link_step
 from .probe import aggregate_lane_waiting, par_dead_dep_stall
@@ -769,6 +769,7 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
     lent = {e["id"]: e["borrow"] for e in glob_snap.get("hosts", []) if e.get("borrow")}   # 借来的主机：没有就用主机清单里记的
     busy = {e["id"]: e["busy"] for e in glob_snap.get("hosts", []) if e.get("busy")}       # 各卡的吃满程度（工作台那一轮 overview.gpu_busy 算好的，#51）
     busy_ops = FO.busy_ops()
+    faults = FO.auto_recover_state()["platform_fault"]
     owner_admin = _owner_is_admin(cfg["id"])
     try:
         pm = pools()
@@ -830,7 +831,15 @@ def _hosts(cfg: dict, probes: dict, lan_off: bool, glob_snap: dict, snap: dict, 
         else:
             save_json(last_path, p)
         raw_by_host[h["id"]] = p
-        if hs.get("down") and not bop:
+        if not hd["ok"] and faults:
+            e = w_hosts.get(h["id"]) or {}
+            sid = (e.get("platform") or {}).get("fleet_id")
+            if not sid:
+                fs = fleet_server_for_host(h)
+                sid = fs["id"] if fs else h["id"]
+            if fault := FO.host_fault(sid, faults):
+                hd["platform_fault"] = fault
+        if hs.get("down") and not bop and not hd.get("platform_fault"):
             alerts.append(host_down_alert(hcaps, h["id"], h["label"], fails=hs["fails"], since=hs["since"], err=err))
         if hcaps.platform_ops == "remind" and le is not None:
             exp_a = host_expiring_lease_alert(h["id"], h["label"], float(le), t)

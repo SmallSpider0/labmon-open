@@ -21,7 +21,7 @@ labmon 帮实验室统一调度和监控 GPU 实验。[图文指南](docs/intro.
 | 看板服务与命令、工作台各块、项目页各块、告警清单、掉线与租期、预备续租、借用与归还 | [docs/workbench.md](docs/workbench.md)（告警清单在 [这里](docs/workbench.md#告警)） |
 | worker：命令、清单写法、资源提示、占位、依赖、独占、准入与公平份额、预计时长、推演、临时指令、单元申请 | [docs/worker.md](docs/worker.md) |
 | 跨项目调度的设计与依据、分期、改动记录 | [docs/scheduler.md](docs/scheduler.md) |
-| 组内服务器：配置、探测与归类、保活守护、平台操作（核对、续租、开关机、换人）、借用、共享盘 | [docs/fleet.md](docs/fleet.md) |
+| 组内服务器：配置、探测与归类、保活守护、平台操作（核对、续租、开关机、换人）、故障待修、借用、共享盘 | [docs/fleet.md](docs/fleet.md) |
 | 快照与状态文件的字段 | [docs/schema.md](docs/schema.md) |
 | 看板的登录、账号与令牌、两个入口、各路由要的权限与账号接口 | [docs/api.md](docs/api.md) |
 | 看板服务所在机：装服务、平台密码、部署（远端模式）、体检、内网 CA、TX 公网入口与看门狗、计划维护、主与备用、冷备与恢复 | [docs/deploy.md](docs/deploy.md) |

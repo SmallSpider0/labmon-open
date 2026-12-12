@@ -116,6 +116,7 @@ def mine(cfg: dict | None, hosts: Sequence[dict] = ()) -> list[dict]:
                     "public": h["platform_pool"] not in priv, "ssh": h["ssh"], "port": int(h["port"]), "mine": True,
                     "known_hosts": h.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts"),
                     "state": state, "lease_end": e.get("lease_end"),
+                    **({"platform_fault": e["platform_fault"]} if e.get("platform_fault") else {}),
                     "work": work,
                     "last": st.get("t"), "error": error, "down": hl.get("why") or "连不上" if state == "down" else None,
                     "since": hl.get("since") if state == "down" else None, "started": (st.get("info") or {}).get("started"),
