@@ -14,11 +14,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import no_git_env, skip_on_windows  # noqa: E402
+from sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import workerctl  # noqa: E402
 
 
 @skip_on_windows("依赖 POSIX bash 与进程组信号")
-class StartTest(unittest.TestCase):
+class StartTest(LargeTest):
     def test_crash_on_start_is_failure(self):
         """worker 拉起后 START_CHECK_S 秒内就退出了（ls 说未运行）：退出码非 0，输出带 worker.log 末尾的出错位置。"""
         with tempfile.TemporaryDirectory() as td:
@@ -30,23 +31,16 @@ class StartTest(unittest.TestCase):
             log.parent.mkdir(parents=True)
             log.write_text("worker 启动 PID=1\nKeyError: 'stop'\n")
             (d / "hosts.toml").write_text(f'[[hosts]]\nid = "here"\ndata_root = "{d / "alice"}"\npython = "{py}"\n')
-            old = os.environ.get("LABMON_HOSTS")
-            os.environ["LABMON_HOSTS"] = str(d / "hosts.toml")
             # 记下 run_out 当时取到的 main 版本来比，不在拉起等的那几秒后再取一次：别的 agent 在主 checkout 里 pull（本地 main 各 worktree 共用）
             # 正好落在这几秒里，两次取到的就不同（11-08 整套跑时偶发失败一次，怀疑是它）
             sent = []
             real = workerctl.committed
-            try:
+            with mock.patch.dict(os.environ, {"LABMON_HOSTS": str(d / "hosts.toml")}):
                 # ka.sh 同一条连接写进去（#105）：内容换成固定的一句，不依赖本地 main 上有没有它（PR 合并前 CI 的 main 还没有）
                 with mock.patch.object(workerctl, "committed", lambda name: sent.append((name, real(name) if name == "labmon_worker.py" else "#!/bin/sh\n# 假 ka.sh\n"))
                                        or sent[-1][1]), \
                         mock.patch.object(workerctl, "START_CHECK_S", 0.3):      # 假 python 的 run 立刻退出，不用等 3 秒
                     rc, out = workerctl.run_out("start", "here", [])
-            finally:
-                if old is None:
-                    os.environ.pop("LABMON_HOSTS")
-                else:
-                    os.environ["LABMON_HOSTS"] = old
             self.assertEqual(rc, 3)
             self.assertIn("worker：未运行", out)
             self.assertIn("KeyError: 'stop'", out)
@@ -158,7 +152,7 @@ class StartTest(unittest.TestCase):
         self.assertEqual((h["data_root"], h["ka_bin"]), ("/shared", "/shared/ka"))
 
 
-class AddTest(unittest.TestCase):
+class AddTest(SmallTest):
     def test_refuses_outside_stop_path_before_ssh(self):
         with mock.patch.object(workerctl, "ssh") as ssh, mock.patch.object(workerctl, "host_conf",
                 return_value={"worker_home": "/worker", "python": "python3"}):
@@ -168,7 +162,7 @@ class AddTest(unittest.TestCase):
         ssh.assert_not_called()
 
 
-class FitListTest(unittest.TestCase):
+class FitListTest(SmallTest):
     def test_fit_list_passes_flag_and_hosts(self):
         # fit --list（#35 B）：--list 是不带值的开关，--hosts 逗号分隔；位置参数在 --host 前
         with mock.patch.object(workerctl, "ssh", return_value=(0, "")) as ssh, mock.patch.object(workerctl, "host_conf",
@@ -177,7 +171,7 @@ class FitListTest(unittest.TestCase):
         self.assertIn("fit /root jobs/q.txt --list --project p --hosts a,b --host a", ssh.call_args.args[1])
 
 
-class OverrideCliTest(unittest.TestCase):
+class OverrideCliTest(LargeTest):
     def test_project_pause_focus_global_unless_host(self):
         """#96：labmon pause / focus <项目> 不带 --host 只改主机清单（所有主机，含之后加入的），不连服务器；
         带 --host 照旧只下给那几台；不带 --host 的 pause --now 另给各在用主机下“只停一次”（once），resume 一条撤干净。
@@ -216,7 +210,7 @@ class OverrideCliTest(unittest.TestCase):
                 self.assertIn("labmon login --admin", err.getvalue())
 
 
-class CommittedTest(unittest.TestCase):
+class CommittedTest(LargeTest):
     def test_takes_main_not_branch(self):
         """在分支的 worktree 里跑：部署取 main 上已提交的版本，不取分支上提交了的、也不取工作区改了的；路径相对包目录，不相对仓库根。"""
         no_git_env(self)
@@ -243,25 +237,7 @@ class CommittedTest(unittest.TestCase):
         no_git_env(self)
         with tempfile.TemporaryDirectory() as td:
             d = Path(td).resolve()
-            repo = d / "repo"
-            pkg = repo / "labmon"
-            (pkg / "worker").mkdir(parents=True)
-            git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],   # noqa: E731
-                                            capture_output=True, text=True, check=True)
-            git("init", "-q", "-b", "main")
-            (pkg / "labmon_worker.py").write_text("#!/usr/bin/env python3\n# main 入口\n")
-            (pkg / "ka.sh").write_text("#!/bin/sh\n# main ka\n")
-            (pkg / "worker" / "__init__.py").write_text("# main init\n")
-            (pkg / "worker" / "pure.py").write_text("# main pure\n")
-            (pkg / "worker" / "sched.py").write_text("# main sched\n")
-            git("add", "-A")
-            git("commit", "-q", "-m", "main")
-            git("checkout", "-q", "-b", "feat")
-            (pkg / "worker" / "sched.py").write_text("# 分支 sched\n")
-            (pkg / "worker" / "extra.py").write_text("# 分支新增\n")
-            git("add", "-A")
-            git("commit", "-q", "-m", "feat")
-            (pkg / "worker" / "sched.py").write_text("# 未提交 sched\n")
+            pkg = self._prepare_divergent_worker_tree(d)
 
             wh = d / "alice" / "labmon"
             (wh / "worker" / "__pycache__").mkdir(parents=True)
@@ -301,6 +277,28 @@ class CommittedTest(unittest.TestCase):
             self.assertEqual((wh / "worker" / "sched.py").read_text(), "# main sched\n")
             self.assertEqual(list(wh.glob(".deploy.*")), [])
 
+    def _prepare_divergent_worker_tree(self, d):
+        repo = d / "repo"
+        pkg = repo / "labmon"
+        (pkg / "worker").mkdir(parents=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],   # noqa: E731
+                                        capture_output=True, text=True, check=True)
+        git("init", "-q", "-b", "main")
+        (pkg / "labmon_worker.py").write_text("#!/usr/bin/env python3\n# main 入口\n")
+        (pkg / "ka.sh").write_text("#!/bin/sh\n# main ka\n")
+        (pkg / "worker" / "__init__.py").write_text("# main init\n")
+        (pkg / "worker" / "pure.py").write_text("# main pure\n")
+        (pkg / "worker" / "sched.py").write_text("# main sched\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "main")
+        git("checkout", "-q", "-b", "feat")
+        (pkg / "worker" / "sched.py").write_text("# 分支 sched\n")
+        (pkg / "worker" / "extra.py").write_text("# 分支新增\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "feat")
+        (pkg / "worker" / "sched.py").write_text("# 未提交 sched\n")
+        return pkg
+
     def test_start_if_missing_compat_legacy_and_daemon_worker(self):
         """#114 P4 + #224：deploy='if_missing' 保留远端已有旧 worker 时不传 --daemon（走 setsid/nohup 回退），
         新版 worker（run --help 含 --daemon）走 --daemon 后台启动。"""
@@ -336,33 +334,36 @@ class CommittedTest(unittest.TestCase):
             self.assertEqual((wh_old / "labmon_worker.py").read_text(), "# legacy worker\n")
             self.assertNotIn("--daemon", rec_old.read_text())
 
-            # 2) 新 worker：run --help 含 --daemon，走 --daemon 启动且不覆盖已有文件
-            wh_new = d / "new" / "labmon"
-            wh_new.mkdir(parents=True)
-            (wh_new / "labmon_worker.py").write_text("# existing new worker\n")
-            rec_new = d / "new.rec"
-            up_new = d / "new.up"
-            py_new = d / "py_new"
-            py_new.write_text(
-                "#!/bin/sh\n"
-                "shift\n"
-                "case \"$1\" in\n"
-                f"  ls) [ -f {up_new} ] && echo 'worker：运行中 PID 2' || echo 'worker：未运行'; exit 0;;\n"
-                "  run)\n"
-                "    for a in \"$@\"; do [ \"$a\" = --help ] && echo 'usage: run [--daemon] [--host H]' && exit 0; done\n"
-                f"    echo \"$*\" > {rec_new}; touch {up_new}; exit 0;;\n"
-                "esac\n"
-            )
-            py_new.chmod(0o755)
-            h_new = {"id": "here", "worker_home": str(wh_new), "python": str(py_new), "shared": []}
-            with mock.patch.object(workerctl, "host_conf", return_value=h_new), \
-                    mock.patch.object(workerctl.LS, "need"), \
-                    mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
-                    mock.patch.object(workerctl, "worker_bundle", return_value=("", [])):
-                rc2, out2 = workerctl.run_out("start", "here", [], deploy="if_missing")
-            self.assertEqual(rc2, 0, out2)
-            self.assertEqual((wh_new / "labmon_worker.py").read_text(), "# existing new worker\n")
-            self.assertIn("--daemon", rec_new.read_text())
+            self._assert_daemon_start_if_missing(d)
+
+    def _assert_daemon_start_if_missing(self, d):
+        # 2) 新 worker：run --help 含 --daemon，走 --daemon 启动且不覆盖已有文件
+        wh_new = d / "new" / "labmon"
+        wh_new.mkdir(parents=True)
+        (wh_new / "labmon_worker.py").write_text("# existing new worker\n")
+        rec_new = d / "new.rec"
+        up_new = d / "new.up"
+        py_new = d / "py_new"
+        py_new.write_text(
+            "#!/bin/sh\n"
+            "shift\n"
+            "case \"$1\" in\n"
+            f"  ls) [ -f {up_new} ] && echo 'worker：运行中 PID 2' || echo 'worker：未运行'; exit 0;;\n"
+            "  run)\n"
+            "    for a in \"$@\"; do [ \"$a\" = --help ] && echo 'usage: run [--daemon] [--host H]' && exit 0; done\n"
+            f"    echo \"$*\" > {rec_new}; touch {up_new}; exit 0;;\n"
+            "esac\n"
+        )
+        py_new.chmod(0o755)
+        h_new = {"id": "here", "worker_home": str(wh_new), "python": str(py_new), "shared": []}
+        with mock.patch.object(workerctl, "host_conf", return_value=h_new), \
+                mock.patch.object(workerctl.LS, "need"), \
+                mock.patch.object(workerctl, "START_CHECK_S", 0.05), \
+                mock.patch.object(workerctl, "worker_bundle", return_value=("", [])):
+            rc2, out2 = workerctl.run_out("start", "here", [], deploy="if_missing")
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual((wh_new / "labmon_worker.py").read_text(), "# existing new worker\n")
+        self.assertIn("--daemon", rec_new.read_text())
 
 
 if __name__ == "__main__":

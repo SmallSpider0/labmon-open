@@ -21,6 +21,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import fixtures as FX  # noqa: E402
+from sizes import LargeTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import client  # noqa: E402
@@ -58,15 +59,17 @@ def _args_part(stdin_text: str) -> str:
     return stdin_text.rsplit("', '", 1)[-1]
 
 
-def _wait_dead(pid: int, timeout: float = 15.0) -> None:
+def _wait_detached(predicate, timeout: float) -> None:
+    # 已脱离 kernel 的进程不是本进程的子进程，只能短轮询日志或存活状态。
     end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if not LE._is_target_alive(pid, None):
-            return
-        time.sleep(0.1)
+    while not predicate():
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("等待脱离 kernel 的进程更新状态超时")
+        time.sleep(min(0.05, left))
 
 
-class TestRemoteEntries(unittest.TestCase):
+class TestRemoteEntries(LargeTest):
     def test_launch_entries_are_labmon_ephemeral_code_py38_and_per_entry(self):
         """远端只送 labmon_ephemeral 里现成的 launch_detached / launch_check（按入口收齐），能在 3.8 上解析；relay 入口不被带上。"""
         for e in ("launch_detached", "launch_check"):
@@ -85,11 +88,11 @@ class TestRemoteEntries(unittest.TestCase):
             log = str(Path(td) / "l.log")
             calls: list = []
             run = _kernel(calls)
-            code = f"import sys,time; print('hello'); sys.stderr.write('x {LE.ONLINE_MARK} y\\n'); sys.stderr.flush(); time.sleep(2)"
+            code = f"import sys,time; print('hello', flush=True); sys.stderr.write('x {LE.ONLINE_MARK} y\\n'); sys.stderr.flush(); time.sleep(2)"
             res = CR.exec_remote(run, "colab", "launch_detached", {"argv": [sys.executable, "-c", code], "log": log, "env": {"K_X": "1"}})
             self.assertNotIn("error", res)
             pid = res["pid"]
-            time.sleep(0.6)
+            _wait_detached(lambda: Path(log).is_file() and LE.ONLINE_MARK.encode() in Path(log).read_bytes(), 5.0)
             c1 = CR.exec_remote(run, "colab", "launch_check", {"pid": pid, "starttime": res["starttime"], "log": log, "tail": True})
             self.assertTrue(c1["alive"])                      # kernel 那次 exec 已结束，子进程还在
             self.assertTrue(c1["online"])
@@ -97,7 +100,7 @@ class TestRemoteEntries(unittest.TestCase):
             c2 = CR.exec_remote(run, "colab", "launch_check", {"pid": pid, "starttime": res["starttime"], "log": log,
                                                                "inode": c1["inode"], "offset": c1["offset"]})
             self.assertFalse(c2["online"])                    # 增量读：标记只认一次
-            _wait_dead(pid)
+            _wait_detached(lambda: not LE._is_target_alive(pid, res["starttime"]), 15.0)
             self.assertFalse(CR.exec_remote(run, "colab", "launch_check", {"pid": pid, "starttime": res["starttime"]})["alive"])
             bad = CR.exec_remote(run, "colab", "launch_detached", {"argv": ["run"], "log": log, "client_path": str(Path(td) / "none.py")})
             self.assertIn("远端没有 labmon 客户端", bad["error"])
@@ -129,7 +132,7 @@ class TestRemoteEntries(unittest.TestCase):
         self.assertEqual(CL.split_launch_argv(["--server=attach", "worker", "x"]), (["--server=attach"], "worker", ["x"]))
 
 
-class LaunchBoardBase(unittest.TestCase):
+class LaunchBoardBase(LargeTest):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
@@ -302,7 +305,7 @@ class TestLaunchEndToEnd(LaunchBoardBase):
         self.assertIn("labmon colab relay", err)
 
 
-class TestKeepaliveAndStop(unittest.TestCase):
+class TestKeepaliveAndStop(SmallTest):
     def setUp(self):
         p = mock.patch.object(EP, "find_colab_bin", return_value="colab")
         p.start()
@@ -382,7 +385,7 @@ class TestKeepaliveAndStop(unittest.TestCase):
         self.assertEqual(CL.split_launch_argv(["--wait", "9", "--", "python", "run"]), (["--wait", "9"], None, ["python", "run"]))
 
 
-class TestSyncAfterStopHint(unittest.TestCase):
+class TestSyncAfterStopHint(SmallTest):
     def test_after_stop_hint_says_stop_not_attach(self):
         proc = subprocess.CompletedProcess(["colab", "usage"], 0, stdout="Current balance: 10 CU\nUsage rate: 1.5 CU/hr\nActive assignments: 2\n", stderr="")
         for after_stop, want, unwanted in ((True, "逐个执行 labmon colab stop", "attach"), (False, "labmon colab launch [-s <会话>] attach", "逐个")):

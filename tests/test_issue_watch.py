@@ -15,6 +15,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
+
 _P = Path(__file__).resolve().parent.parent / "tools" / "issue_watch.py"
 _spec = importlib.util.spec_from_file_location("issue_watch", _P)
 IW = importlib.util.module_from_spec(_spec)
@@ -31,7 +34,7 @@ class Stop(Exception):
     pass
 
 
-class WaitTest(unittest.TestCase):
+class WaitTest(MediumTest):
     """gh 每一轮的返回值按 rounds 给（列表或异常）；rounds 用完时 sleep 抛 Stop，表示一直没退出。"""
 
     def setUp(self):
@@ -318,7 +321,7 @@ class WaitTest(unittest.TestCase):
         self.assertIsNone(IW.load_seen(self.path))
 
 
-class GhTest(unittest.TestCase):
+class GhTest(SmallTest):
     def test_gh_failures_raise_runtime_error(self):
         bad = [subprocess.CompletedProcess([], 1, "", "error connecting to api.github.com\n"),
                subprocess.CompletedProcess([], 0, "not json", ""),
@@ -364,7 +367,7 @@ class GhTest(unittest.TestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "wait_hint.sh 为 POSIX shell hook")
-class WaitHintHookTest(unittest.TestCase):
+class WaitHintHookTest(LargeTest):
     """SessionStart hook：启动、续接、压缩之后查本机等待在不在跑，只读进程表（#658）。pgrep 打桩，不看本机真进程。"""
     ROOT = _P.parent.parent
 
@@ -402,7 +405,7 @@ class WaitHintHookTest(unittest.TestCase):
         self.assertIn("查不了", self.run_hook(None))
 
 
-class StatePathTest(unittest.TestCase):
+class StatePathTest(SmallTest):
     def test_state_file_uses_labmon_state_root(self):
         """状态根目录只在 labmon.state 解析一处（AGENTS.md「一个概念只有一处实现」）。"""
         from labmon import state
@@ -421,7 +424,7 @@ class StatePathTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
-class CliTest(unittest.TestCase):
+class CliTest(MediumTest):
     def test_seen_and_forget(self):
         with tempfile.TemporaryDirectory() as d:
             p = str(Path(d) / "w.json")
@@ -455,7 +458,7 @@ class CliTest(unittest.TestCase):
             self.assertFalse(p.exists())
 
 
-class TriageTest(unittest.TestCase):
+class TriageTest(MediumTest):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.env = mock.patch.dict("os.environ", {"LABMON_STATE": self.tmp.name})
@@ -539,6 +542,9 @@ class TriageTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("已记录", out)
 
+        self._assert_triage_list_and_find(rid)
+
+    def _assert_triage_list_and_find(self, rid):
         # list 默认倒序、支持 --decision 与 --limit 与 --json
         rc, out, _ = self._run_cli(["triage", "list", "--json"])
         self.assertEqual(rc, 0)

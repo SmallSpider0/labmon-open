@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import fixtures as FX  # noqa: E402
+from sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import __main__ as CLI  # noqa: E402
 from labmon import agent as AG  # noqa: E402
@@ -90,7 +92,7 @@ def _register_agent_with_queue(
         "mounts": {}, "checks": [],
         "queues": {
             qid: {
-                "root": qroot, "jobs": qname, "par": par, "jobs_txt": jobs_txt,
+                "root": qroot, "par": par, "jobs_txt": jobs_txt,
                 "jobs": parsed_jobs,
                 "current": [{"name": r["id"], "alive": True, "host": hid, "pid": 1001, "t0": r["start_ts"], "gpus": [0]} for r in running],
                 "worker": {"par": par, "dur": dur_map, "plan": plan_map},
@@ -119,7 +121,9 @@ def _seed_default_colab_agent(hid: str, now: float, *, cu_rate: float | None = 4
     )
 
 
-class ColabBudgetTest(unittest.TestCase):
+class ColabBudgetTest(LargeTest):
+    # 真实 AG.sync 会调用 Git 核对 worker 包版本，_bundle_sha 会捕获子进程错误并降级。
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -295,7 +299,7 @@ class ColabBudgetTest(unittest.TestCase):
         self.assertIsNone(EP.save_colab("alice", {"drive": None}, t=T0 + 7)["drive"])
 
 
-class CuLedgerTest(unittest.TestCase):
+class CuLedgerTest(MediumTest):
     """CU 批次账（_ledger_apply / colab_lots）：余额上升记一批发放（发放 + 90 天到期），消耗先扣最早的一批。"""
 
     def test_grant_fifo_and_pre_ledger(self):
@@ -339,7 +343,7 @@ class CuLedgerTest(unittest.TestCase):
             self.assertEqual(v["next_lot"]["exp"], t0 + 1800 + EP.CU_LOT_TTL_S)
 
 
-class DriveQuotaTest(unittest.TestCase):
+class DriveQuotaTest(MediumTest):
     """#700/#712：本机 rclone 只打桩（绝不连真 Drive），覆盖 trashed 键名、rclone-gdrive.env、方案 D 门控扫描、脱敏聚合、超时/规模降级与服务端走势点。"""
 
     def _run(self, remotes: str, about: dict | None, lsjson=None, *, labmon_lsjson=None):
@@ -351,17 +355,17 @@ class DriveQuotaTest(unittest.TestCase):
             def __init__(self, target: str, payload: bytes | None, *, rc: int = 0, block_until_kill: bool = False):
                 self._target = target
                 self.returncode = rc
-                self._killed = False
+                self._killed = threading.Event()
                 self._block = block_until_kill
                 self._buf = io.BytesIO(payload or b"")
                 self.stdout = self
 
             def read(self, n: int = -1) -> bytes:
                 if self._block:
-                    while not self._killed:
-                        time.sleep(0.005)
+                    if not self._killed.wait(timeout=5):
+                        raise TimeoutError("模拟的 rclone 未收到终止信号")
                     return b""
-                if self._killed:
+                if self._killed.is_set():
                     return b""
                 return self._buf.read(n)
 
@@ -369,7 +373,7 @@ class DriveQuotaTest(unittest.TestCase):
                 self._buf.close()
 
             def kill(self) -> None:
-                self._killed = True
+                self._killed.set()
                 killed.append(self._target)
                 self.returncode = -9
 
@@ -614,34 +618,7 @@ class DriveQuotaTest(unittest.TestCase):
                 self.assertEqual(c1[-1][-1], "gdrive:labmon")
                 self.assertIn("gdrive:", k1, "超时应立即 kill 全盘子进程")
 
-                # 2) 全盘流式输出超过 max_out_bytes -> 读满即 kill 不收全量并降级扫 gdrive:labmon
-                huge_stream = b"[" + (b'{"Path":"a/b.bin","Size":1,"IsDir":false},' * 3000) + b"]"
-                c_big, _, fr_big, fp_big, k_big = self._run(
-                    "gdrive: drive\n",
-                    {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
-                    huge_stream,
-                    labmon_lsjson=labmon_entries,
-                )
-                p1, p2, p3 = self._patch_rclone(fr_big, fp_big)
-                with p1, p2, p3:
-                    d_big = EP.read_drive_quota(now=T0 + 5, scan=True, max_out_bytes=1024)
-                self.assertEqual(d_big["scan"]["scope"], "labmon_only")
-                self.assertIn("gdrive:", k_big, "输出超限时应在流式读取期间立即 kill 子进程")
-                self.assertEqual(c_big[-1][-1], "gdrive:labmon")
-
-                # 3) 全盘条目超过 max_entries -> 降级扫 gdrive:labmon
-                too_many = [{"Path": f"f{i}.bin", "Size": 10, "IsDir": False} for i in range(6)]
-                c2, _, fr2, fp2, _ = self._run(
-                    "gdrive: drive\n",
-                    {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
-                    too_many,
-                    labmon_lsjson=labmon_entries,
-                )
-                p1, p2, p3 = self._patch_rclone(fr2, fp2)
-                with p1, p2, p3:
-                    d2 = EP.read_drive_quota(now=T0 + 10, scan=True, max_entries=5)
-                self.assertEqual(d2["scan"]["scope"], "labmon_only")
-                self.assertEqual(c2[-1][-1], "gdrive:labmon")
+                self._assert_scan_limits_fall_back(labmon_entries)
 
                 # 4) 全盘与降级都超时 -> 静默沿用上次缓存，并同步最新 trashed_gb
                 _, _, fr3, fp3, k3 = self._run(
@@ -658,6 +635,36 @@ class DriveQuotaTest(unittest.TestCase):
                 self.assertEqual(d3["scan"]["projects"], {"proj-a": 4.0}, "失败沿用上次缓存")
                 self.assertEqual(d3["scan"]["trashed_gb"], 8.0, "沿用缓存时同步最新回收站体积")
                 self.assertEqual(k3, ["gdrive:", "gdrive:labmon"])
+
+    def _assert_scan_limits_fall_back(self, labmon_entries):
+        # 2) 全盘流式输出超过 max_out_bytes -> 读满即 kill 不收全量并降级扫 gdrive:labmon
+        huge_stream = b"[" + (b'{"Path":"a/b.bin","Size":1,"IsDir":false},' * 3000) + b"]"
+        c_big, _, fr_big, fp_big, k_big = self._run(
+            "gdrive: drive\n",
+            {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
+            huge_stream,
+            labmon_lsjson=labmon_entries,
+        )
+        p1, p2, p3 = self._patch_rclone(fr_big, fp_big)
+        with p1, p2, p3:
+            d_big = EP.read_drive_quota(now=T0 + 5, scan=True, max_out_bytes=1024)
+        self.assertEqual(d_big["scan"]["scope"], "labmon_only")
+        self.assertIn("gdrive:", k_big, "输出超限时应在流式读取期间立即 kill 子进程")
+        self.assertEqual(c_big[-1][-1], "gdrive:labmon")
+
+        # 3) 全盘条目超过 max_entries -> 降级扫 gdrive:labmon
+        too_many = [{"Path": f"f{i}.bin", "Size": 10, "IsDir": False} for i in range(6)]
+        c2, _, fr2, fp2, _ = self._run(
+            "gdrive: drive\n",
+            {"total": 100 * GIB, "used": 25 * GIB, "trashed": 5 * GIB, "free": 75 * GIB},
+            too_many,
+            labmon_lsjson=labmon_entries,
+        )
+        p1, p2, p3 = self._patch_rclone(fr2, fp2)
+        with p1, p2, p3:
+            d2 = EP.read_drive_quota(now=T0 + 10, scan=True, max_entries=5)
+        self.assertEqual(d2["scan"]["scope"], "labmon_only")
+        self.assertEqual(c2[-1][-1], "gdrive:labmon")
 
     def test_server_save_colab_scan_validation_carryover_history_and_view(self):
         """#712：服务端严格校验 scan 白名单、同远端沿用 scan、维护近 30 天走势点，并经 users.view 仅本人可见。"""
@@ -826,7 +833,7 @@ class DriveQuotaTest(unittest.TestCase):
             sync_m.assert_not_called()
 
 
-class PeriodicSyncTest(unittest.TestCase):
+class PeriodicSyncTest(SmallTest):
     """keepalive 与 relay 共用 EP.PeriodicSync：核对到远端还在时每 15 分钟顺带同步一次 CU 余额（relay 不跑 keepalive，同样要同步）。"""
 
     def test_keepalive_syncs_every_15_minutes(self):
@@ -865,7 +872,7 @@ class PeriodicSyncTest(unittest.TestCase):
         self.assertEqual(sync.call_count, 1)
 
 
-class ColabSubscriptionExpiryTest(unittest.TestCase):
+class ColabSubscriptionExpiryTest(MediumTest):
     """#742：按月度订阅周期与实时余额 FIFO 逆序精确推算 CU 到期日（含短月/闰年、90 天过期、超额买包兜底、校验与 CLI）。"""
 
     @staticmethod
