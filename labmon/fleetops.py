@@ -38,7 +38,8 @@ import re
 import threading
 import time
 import urllib.error
-from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Literal, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Container, Iterable, Iterator, Literal, Protocol, Sequence, TypeVar, TypeVarTuple, TypedDict, Unpack, cast, overload
 
 from . import config as C
 from . import deploy as DP
@@ -115,7 +116,10 @@ if TYPE_CHECKING:
         def __call__(self, hid: str, job: dict, /, *, actor: str, home: str | None, caps: _Caps) -> dict: ...
 
 LOCK = threading.Lock()
-_RELOGIN_LOCK = threading.Lock()        # 会话原子互斥锁：串行自动续登、探活/刷池/核对及 start() 占位，防单会话互顶（#917）
+_RELOGIN_LOCK = threading.Lock()        # 只保护共用账号的占用标记，网络请求在锁外执行
+_PLATFORM_IDLE = threading.Condition(_RELOGIN_LOCK)
+_PLATFORM_BUSY = False
+_STARTING: set[threading.Thread] = set()  # op.json 发布到线程可判活之间，由 LOCK 保护
 _POOL_REFRESH_LOCK = threading.Lock()   # 防止并发刷新穿透 60s 冷却并发打平台（#328）
 POOL_REFRESH_COOL_S = 60         # 资源池余量只读刷新的冷却节流（秒，#328）
 PROBE_INTERVAL_S = 5 * 3600      # 平台登录态低频探活间隔（4–6 小时，单次只读 pools()，失败即停不重试，#319）
@@ -148,6 +152,31 @@ _ROLE_FAIL_CODES = frozenset({"3"})
 _ROLE_TERMINAL_CODES = frozenset({"2", "4", "5"})
 _FAIL_DETAIL_KEYS = ("errorMsg", "failReason", "errMsg", "reason", "remark", "message", "msg", "statusMsg")
 SESS: dict = {"cli": None, "at": None, "user": None, "tried": False, "gen": 0, "manual_out_dir": None}   # 当前平台会话、世代与手动退出标记（绑定 state_dir 防测试串味）；读写都在 LOCK 里
+
+
+@contextmanager
+def _platform_slot(wait_s: float = 0.0) -> Iterator[bool]:
+    """共用账号只放行一个调用方。仅操作线程按需登录时短等，其他入口忙时立即让路。"""
+    global _PLATFORM_BUSY
+    claimed = False
+    if _RELOGIN_LOCK.acquire(timeout=wait_s):
+        try:
+            if _PLATFORM_IDLE.wait_for(lambda: not _PLATFORM_BUSY, timeout=wait_s):
+                _PLATFORM_BUSY = claimed = True
+        finally:
+            _RELOGIN_LOCK.release()
+    try:
+        yield claimed
+    finally:
+        if claimed:
+            with _PLATFORM_IDLE:
+                _PLATFORM_BUSY = False
+                _PLATFORM_IDLE.notify_all()
+
+
+def _platform_busy() -> bool:
+    """排空和记尝试前快速让路，最终由 start 原子占位。"""
+    return _RELOGIN_LOCK.locked() or _PLATFORM_BUSY
 
 
 def _is_mem_manual_logout() -> bool:
@@ -192,13 +221,17 @@ def _alive(pid: object) -> bool:
 
 
 def _live(st: dict) -> bool:
-    """这个操作还在做：记下的进程在；是本进程的话，那个线程（按名字 fleet-<kind> 找）也还在。
+    """记录的进程还在，本进程的操作还需有正在启动或存活的同名线程。
     线程在收尾里再出错退出了（没来得及把 active 清掉），不算在做，否则 op.json 永远“正在操作”。"""
     if not _alive(st.get("pid")):
         return False
     if int(st["pid"]) != os.getpid():
         return True
-    return any(t.name == f"fleet-{st.get('kind')}" and t.is_alive() for t in threading.enumerate())
+    name = f"fleet-{st.get('kind')}"
+    with LOCK:
+        if any(t.name == name for t in _STARTING):
+            return True
+    return any(t.name == name and t.is_alive() for t in threading.enumerate())
 
 
 def op() -> dict:
@@ -594,18 +627,16 @@ def _record_relogin_backoff(why: str, *, t: float | None = None, who: str | None
 
 def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password: Callable[[str], str] = P.password,
                 client_factory: Callable[[str], P.Client] | None = None, account: str | None = None, t: float | None = None,
-                clear_guard: bool = False, _locked: bool = False, wait_lock_s: float = 0.0,
+                clear_guard: bool = False, _claimed: bool = False, wait_lock_s: float = 0.0,
                 expect_gen: int | None = None) -> P.Client:
     """全站唯一的 SCM 平台无感自动登录实现（#917/#934）：
     - 复用 platform.password 与 platform.save_session，不新增凭据配置，原文绝不落盘/打印/进 URL；
-    - 与 start() / probe_session() / refresh_pools() 共用非阻塞互斥锁 _RELOGIN_LOCK，持锁后二次核对 op().active 防单会话互顶；
+    - 与 start() / probe_session() / refresh_pools() 共用账号占位，取得后复核 op().active 防单会话互顶；
     - 发起状态检查与网络请求前先在 LOCK 内捕获会话世代 gen0（支持上层透传 expect_gen），发布结果或落盘失败状态前均在 LOCK 内做 CAS 校验：若期间发生手动退出（logout(manual=True)）或会话变更，立即丢弃结果绝不覆写；
     - 先核对密码存在再建连接，无密码零平台请求直接熔断；失败按 _classify_relogin_error 二分：A 类确定性错误立即永久硬熔断，B 类瞬态故障按 1h → 2h → 4h 最多自动重试 3 次，全败升级硬熔断。"""
-    if not _locked:
-        got_lock = _RELOGIN_LOCK.acquire(timeout=wait_lock_s) if wait_lock_s > 0 else _RELOGIN_LOCK.acquire(blocking=False)
-        if not got_lock:
+    with nullcontext(True) if _claimed else _platform_slot(wait_lock_s) as claimed:
+        if not claimed:
             raise TransientBusyError("正在自动登录平台，请稍候重试")
-    try:
         if trigger in ("auto", "manual") and (op().get("active") or DP.restarting()):
             raise TransientBusyError("正在操作平台，跳过续登" if trigger == "auto" else "正在操作平台，等它做完")
         now = UT.now() if t is None else t
@@ -707,9 +738,6 @@ def _auto_login(cfg: dict, *, reason: str, trigger: str = "auto", password: Call
         who = f"，{account}" if account else ""
         log_events([{"kind": "login", "who": account, "msg": f"{reason_lbl}（{user}{who}）"}])
         return cli
-    finally:
-        if not _locked:
-            _RELOGIN_LOCK.release()
 
 
 def logout(why: str = "退出平台登录", *, mark_expired: bool = False, lost_why: str | None = None,
@@ -920,42 +948,52 @@ def start(kind: str, cfg: dict, ids: list[str] | None = None, *, account: str | 
         kw["account"] = account
     who = kw.get("person") or (sl[ids[0]]["holder"] if kind == "move" and ids and ids[0] in sl else None)
 
-    # 平台操作与后台自动续登共用 _RELOGIN_LOCK 原子边界：先占锁，再在同一临界区内读最新会话、写 op.json 并拉起线程，防止拿到即将被替换的旧令牌
-    if needs_plat and not _RELOGIN_LOCK.acquire(blocking=False):
-        raise TransientBusyError("正在自动续登平台，请稍候重试")
-    try:
-        now = time.time()
+    # 在同一次 op.json 读改写中检查互斥、登记待启动线程。保存成功后才交给线程执行。
+    reserved: threading.Thread | None = None
 
-        def init(st: dict[str, Any]) -> str:
-            if st.get("active") and _live(st):
-                return "正在操作，等它做完"
-            if DP.restarting():                       # 与部署后安排重启在同一把锁里判定（deploy._claim）：重启会把操作杀在半路
-                return "看板服务马上要重启（刚部署了新代码），等它起来再做"
-            cli = None
-            if needs_plat:
-                with LOCK:
-                    cur_cli, cur_at = SESS.get("cli"), SESS.get("at")
-                if cur_cli is not None:
-                    until = P.token_exp(getattr(cur_cli, "token", None), cur_at)
-                    if until is None or until - now > 600:
-                        cli = cur_cli
-                # 后台自动运维（auto_mode / recover）禁止在热会话失效或已退出时借道 trigger="op" 偷登，返回暂缓让上层撤回占位并走正常未登录路径
-                if (bool(kw.get("auto_mode")) or kind == "recover") and cli is None:
-                    return "平台会话已失效或已退出，本轮自动运维暂缓"
-            th = threading.Thread(target=fn, args=(cfg, cli), kwargs=kw, name=f"fleet-{kind}", daemon=True)
-            st.clear()
-            st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
-                      person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
-                      auto_mode=kw.get("auto_mode"),
-                      servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
-            th.start()                                # 写进 op.json 的同时拉起线程：op() 按线程判活，中间不留空档
-            return ""
-        if (why := F.edit_state("op.json", init)):
-            raise TransientBusyError(why)
-    finally:
+    def init(st: dict[str, Any]) -> tuple[threading.Thread, dict[str, Any]]:
+        nonlocal reserved
+        if st.get("active") and _live(st):
+            raise TransientBusyError("正在操作，等它做完")
+        if DP.restarting():  # 与 deploy._claim 在同一个 op.json 文件锁内判定
+            raise TransientBusyError("看板服务马上要重启（刚部署了新代码），等它起来再做")
+        now = UT.now()
+        cli = None
         if needs_plat:
-            _RELOGIN_LOCK.release()
-    _op_event("op_start", op(), "")
+            with LOCK:
+                cur_cli, cur_at = SESS.get("cli"), SESS.get("at")
+            if cur_cli is not None:
+                until = P.token_exp(getattr(cur_cli, "token", None), cur_at)
+                if until is None or until - now > 600:
+                    cli = cur_cli
+            # 自动运维不得借道操作登录。热会话失效时让上层撤回本次尝试。
+            if (kw.get("auto_mode") or kind == "recover") and cli is None:
+                raise TransientBusyError("平台会话已失效或已退出，本轮自动运维暂缓")
+        reserved = threading.Thread(target=fn, args=(cfg, cli), kwargs=kw, name=f"fleet-{kind}", daemon=True)
+        with LOCK:
+            _STARTING.add(reserved)
+        st.clear()
+        st.update(kind=kind, t0=round(now), active=True, error=None, pid=os.getpid(), ids=ids, what=what,
+                  person=who, pool=kw.get("pool"), spec=kw.get("spec"), spec_name=spec_label, gpus=kw.get("gpus"),
+                  auto_mode=kw.get("auto_mode"),
+                  servers={i: {} for i in cast(list[str], ids)}, steps=[{"name": n, "state": "wait", "note": None} for n in steps])
+        return reserved, st
+
+    try:
+        with _platform_slot() if needs_plat else nullcontext(True) as claimed:
+            if not claimed:
+                raise TransientBusyError("正在自动续登平台，请稍候重试")
+            th, record = F.edit_state("op.json", init)
+        try:
+            _op_event("op_start", record, "")
+            th.start()
+        except Exception as exc:
+            _Run(0).fail(exc)
+            raise
+    finally:
+        if reserved is not None:
+            with LOCK:
+                _STARTING.discard(reserved)
 
 
 def dismiss() -> None:
@@ -1375,86 +1413,74 @@ def _clear_mine_overrides(hid: str, mine_h: dict, *, borrow_only: bool, ovr_fn: 
 
 def _unlisted_detail(cfg: dict, client: P.Client | None, now: float, plat: dict, row: dict, plat_user: str,
                      jid: str, job_name: str, pool: str, actor: str, U: _Users) -> tuple[dict, dict | None, object]:
-    """校验归属并复核作业。复用热会话时持有续登锁，返回前释放。"""
+    """纳管已占用共用账号，优先用热会话复核作业，无会话时沿用核对缓存。"""
     _restore()
-    locked_adopt = False
-    if client is not None:
-        cli = client
-    elif _RELOGIN_LOCK.acquire(blocking=False):
-        locked_adopt = True
-        with LOCK:
-            cli = SESS.get("cli")
+    with LOCK:
+        cli = client if client is not None else SESS.get("cli")
+        at = SESS.get("at") if cli is SESS.get("cli") else None
+    if cli is not None:
+        until = P.token_exp(getattr(cli, "token", None), at)
+        if until is not None and until - now <= 600:
+            cli = None
+
+    cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None)) if cli is not None else None
+    cached_uid = FB.norm_platform_uid(plat.get("user_id"))
+    eff_uid = cli_uid or cached_uid
+    _, deny_why = FB.platform_owner_check(
+        row.get("platform_user"),
+        row.get("platform_user_id"),
+        plat_user=plat_user,
+        plat_uid=eff_uid,
+        other_account=bool(row.get("other_account")),
+    )
+    if deny_why:
+        raise U.Denied(403, f"作业 {job_name} {deny_why}")
+    all_ppl = FB.known_people_names(cfg)
+    if not FB.own_scm_job(job_name, actor, all_ppl):
+        raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
+
+    detail: dict = {}
+    clone_cfg: dict | None = None
+    created = row.get("created")
+    if cli is not None:
+        try:
+            js = [x for x in cli.jobs(job_name) if str(x.get("id")) == jid and x.get("taskName") == job_name and x.get("poolName") == pool]
+            live_j = next((x for x in js if _running(x)), None)
+            if live_j is None:
+                raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
+            _, live_deny = FB.platform_owner_check(
+                FB.job_platform_user(live_j),
+                FB.job_platform_user_id(live_j),
+                plat_user=plat_user,
+                plat_uid=eff_uid,
+            )
+            if live_deny:
+                raise U.Denied(403, f"作业 {job_name} {live_deny}")
+            created = live_j.get("createTime") or created
+            roles = cli.roles(jid)
+            detail = from_detail({"workTaskRoleVOList": roles, "poolName": pool, "createTime": created})
+            p22 = (detail.get("ports") or {}).get("22")
+            if p22 and str(p22).isdigit():
+                try:
+                    c_raw = cli.clone(jid)
+                    if (c_raw or {}).get("taskName") == job_name and P.clone_port_ok(c_raw, int(p22)):
+                        clone_cfg = c_raw
+                except P.AuthError:
+                    raise
+                except Exception:  # noqa: BLE001 — 克隆只读补全失败不阻断纳管，后续核对可再补
+                    clone_cfg = None
+        except P.AuthError as x:
+            logout(f"纳管核对时平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now, expect_cli=cli)
+            raise P.PlatformError(f"平台登录已失效，无法复核作业状态：{x}") from None
     else:
-        cli = None
-    try:
-        if cli is not None:
-            with LOCK:
-                at = SESS.get("at") if cli is SESS.get("cli") else None
-            until = P.token_exp(getattr(cli, "token", None), at)
-            if until is not None and until - now <= 600:
-                cli = None
-
-        cli_uid = FB.norm_platform_uid(getattr(cli, "user_id", None)) if cli is not None else None
-        cached_uid = FB.norm_platform_uid(plat.get("user_id"))
-        eff_uid = cli_uid or cached_uid
-        _, deny_why = FB.platform_owner_check(
-            row.get("platform_user"),
-            row.get("platform_user_id"),
-            plat_user=plat_user,
-            plat_uid=eff_uid,
-            other_account=bool(row.get("other_account")),
-        )
-        if deny_why:
-            raise U.Denied(403, f"作业 {job_name} {deny_why}")
-        all_ppl = FB.known_people_names(cfg)
-        if not FB.own_scm_job(job_name, actor, all_ppl):
-            raise U.Denied(403, f"作业 {job_name} 不属于本人（{actor}），严禁纳管他人作业")
-
-        detail: dict = {}
-        clone_cfg: dict | None = None
-        created = row.get("created")
-        if cli is not None:
-            try:
-                js = [x for x in cli.jobs(job_name) if str(x.get("id")) == jid and x.get("taskName") == job_name and x.get("poolName") == pool]
-                live_j = next((x for x in js if _running(x)), None)
-                if live_j is None:
-                    raise P.PlatformError(f"平台上作业 {job_name}（{pool}）已不在运行：请重新「与平台核对」")
-                _, live_deny = FB.platform_owner_check(
-                    FB.job_platform_user(live_j),
-                    FB.job_platform_user_id(live_j),
-                    plat_user=plat_user,
-                    plat_uid=eff_uid,
-                )
-                if live_deny:
-                    raise U.Denied(403, f"作业 {job_name} {live_deny}")
-                created = live_j.get("createTime") or created
-                roles = cli.roles(jid)
-                detail = from_detail({"workTaskRoleVOList": roles, "poolName": pool, "createTime": created})
-                p22 = (detail.get("ports") or {}).get("22")
-                if p22 and str(p22).isdigit():
-                    try:
-                        c_raw = cli.clone(jid)
-                        if (c_raw or {}).get("taskName") == job_name and P.clone_port_ok(c_raw, int(p22)):
-                            clone_cfg = c_raw
-                    except P.AuthError:
-                        raise
-                    except Exception:  # noqa: BLE001 — 克隆只读补全失败不阻断纳管，后续核对可再补
-                        clone_cfg = None
-            except P.AuthError as x:
-                logout(f"纳管核对时平台登录失效，已退出：{x}", mark_expired=True, lost_why=str(x), t=now, expect_cli=cli)
-                raise P.PlatformError(f"平台登录已失效，无法复核作业状态：{x}") from None
-        else:
-            for k in ("ip", "gpu", "image", "cpu", "memory", "disk"):
-                if row.get(k) is not None:
-                    detail[k] = row[k]
-            if row.get("port") is not None:
-                detail["ports"] = {"22": str(row["port"])}
-            if created:
-                detail["created"] = created
-            detail["pool"] = pool
-    finally:
-        if locked_adopt:
-            _RELOGIN_LOCK.release()
+        for k in ("ip", "gpu", "image", "cpu", "memory", "disk"):
+            if row.get(k) is not None:
+                detail[k] = row[k]
+        if row.get("port") is not None:
+            detail["ports"] = {"22": str(row["port"])}
+        if created:
+            detail["created"] = created
+        detail["pool"] = pool
     return detail, clone_cfg, created
 
 
@@ -1545,11 +1571,21 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
     - 强制经账号库 users.person_of(account) 与 fleetboot.platform_owner_check 二次校验本人归属与平台账号/userId 一致（绝不信前端传参，严禁纳管他人作业）；
     - 优先复用热登录态实时复核作业仍在运行并补拉克隆配置，无热态时回退 platform.json 核对缓存；
     - 严格防重后复用 config.add_mine_host 写回 hosts.toml，更新 boot.json / platform.json，清旧 host key、共享盘遗留借用指令与本机拉起冷却。"""
+    LS.need("纳管平台作业")
+    # 纳管同步执行，没有 op.json 接手。查重、复核和登记共用一次占位，忙时不能绕到缓存重复纳管。
+    with _platform_slot() as claimed:
+        if not claimed:
+            raise TransientBusyError("正在自动续登平台，请稍候重试")
+        return _adopt_unlisted(job_id, account, host_id, label, cfg, client, forget_fn, clear_ovr, ssh_fn, t)
+
+
+def _adopt_unlisted(job_id: str, account: str, host_id: str | None, label: str | None, cfg: dict | None,
+                    client: P.Client | None, forget_fn: Callable[[dict], None] | None, clear_ovr: _Clear | None,
+                    ssh_fn: F.SSH | None, t: float | None) -> dict:
     from . import overview as O
     from . import users as U
     from .worker.pure import POOL, is_pool_id
 
-    LS.need("纳管平台作业")
     cfg = cfg if cfg is not None else F.conf()
     if not cfg:
         raise U.Denied(404, "主机清单里没有 [fleet] 段")
@@ -3037,9 +3073,9 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
         return {"action": "skip", "reason": "no_cfg"}
     if op().get("active"):
         return {"action": "skip", "reason": "op_active"}
-    if not _RELOGIN_LOCK.acquire(blocking=False):
-        return {"action": "skip", "reason": "busy"}
-    try:
+    with _platform_slot() as claimed:
+        if not claimed:
+            return {"action": "skip", "reason": "busy"}
         if op().get("active"):
             return {"action": "skip", "reason": "op_active"}
         _restore()
@@ -3100,12 +3136,10 @@ def probe_session(cfg: dict | None = None, *, hosts: list[dict] | None = None, t
                 d.setdefault("pre_probed", {}).update(pre_targets)
         F.edit_state("session_probe.json", upd)
         return {"action": "ok", "pre": sorted(pre_targets)}
-    finally:
-        _RELOGIN_LOCK.release()
 
 
 def _relogin_failure(x: Exception, cfg: dict, now: float, gen0: int, reason: str) -> dict:
-    """在续登锁内核对会话变化和退避状态，给出本轮结果。"""
+    """续登占位期间核对会话变化和退避状态，给出本轮结果。"""
     err = str(x)
     if isinstance(x, TransientBusyError) or "正在自动登录平台" in err:
         if "正在操作平台" in err:
@@ -3158,9 +3192,9 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
         platform_conf(cfg)
     except (P.PlatformError, C.ConfigError):
         return {"action": "skip", "reason": "no_platform_conf"}
-    if not _RELOGIN_LOCK.acquire(blocking=False):
-        return {"action": "skip", "reason": "busy"}
-    try:
+    with _platform_slot() as claimed:
+        if not claimed:
+            return {"action": "skip", "reason": "busy"}
         if op().get("active") or DP.restarting():
             return {"action": "skip", "reason": "op_active"}
         now = UT.now() if t is None else t
@@ -3233,12 +3267,10 @@ def auto_relogin_tick(cfg: dict | None = None, *, hosts: list[dict] | None = Non
             reason = "init"
         try:
             _auto_login(cfg, reason=reason, trigger="auto", password=password, client_factory=client_factory,
-                        t=now, _locked=True, expect_gen=gen0)
+                        t=now, _claimed=True, expect_gen=gen0)
         except (P.PlatformError, OSError, http.client.HTTPException) as x:
             return _relogin_failure(x, cfg, now, gen0, reason)
         return {"action": "ok", "reason": reason}
-    finally:
-        _RELOGIN_LOCK.release()
 
 
 def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None) -> list[str]:
@@ -3352,8 +3384,8 @@ def _force_renew(cfg: dict, candidate: _Candidate, sid: str, label: str, now: fl
             log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
             alert(s, msg, holder_msg)
         return False
-    if start_fn is None and _RELOGIN_LOCK.locked():
-        log(f"自动强续 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+    if start_fn is None and _platform_busy():
+        log(f"自动强续 {label}：平台会话正忙，本轮暂缓，下一轮继续")
         return True
     _mark_auto_try(sid, round(end), "force", now)
     audit_msg = f"{label} 开始强续：剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前{summary}"
@@ -3522,8 +3554,8 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
                   hosts_by_id: dict, rst: dict, drain_s: float, *, ovr_fn: R.Override | None, use_ovr: R.Override, start_fn: _Start | None, out: list[str]) -> bool:
     """返回是否结束本轮。排空锁下发失败时继续检查下一台。"""
     left, end, s, _, summary, _, pid = candidate
-    if start_fn is None and _RELOGIN_LOCK.locked():
-        log(f"自动续租 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+    if start_fn is None and _platform_busy():
+        log(f"自动续租 {label}：平台会话正忙，本轮暂缓，下一轮继续")
         return True
     # S2 原子先锁 drain（#908）：受管 SCM 主机发起温和续租前必先落盘 drain 锁住 worker，彻底消除抢跑短任务熔断竞态
     locked_now_idle = False
@@ -3864,9 +3896,9 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
         if not logged_in or cli is None:
             _warn_auth_lost(s, since)
             continue
-        if not _RELOGIN_LOCK.acquire(blocking=False):
-            break
-        try:
+        with _platform_slot() as claimed:
+            if not claimed or op().get("active") or DP.restarting():
+                break
             with LOCK:
                 cur_cli, cur_at = SESS.get("cli"), SESS.get("at")
             if cur_cli is None:
@@ -3887,8 +3919,6 @@ def auto_recover_tick(cfg: dict | None = None, hosts: list[dict] | None = None, 
                     sid, {"until": round(now + RECOVER_ERR_COOL_S), "t": round(now), "reason": f"平台查询失败：{err}"}))
                 log(f"自动拉起核对 {sid} 平台查询失败：{err}")
                 break
-        finally:
-            _RELOGIN_LOCK.release()
         same = [j for j in js if j.get("taskName") == s["job"] and j.get("poolName") == s["pool"]]
         if any(_job_active(j) for j in same):
             F.edit_state("auto_recover.json", lambda d, sid=sid: d.setdefault("cooldown", {}).__setitem__(
@@ -4099,9 +4129,9 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client: P.
         last_t = info.get("t")
         if last_t is not None and (now - float(last_t)) < POOL_REFRESH_COOL_S:
             return _ret(True, False, f"距上次刷新不足 {POOL_REFRESH_COOL_S} 秒，返回上次缓存", info)
-        if not _RELOGIN_LOCK.acquire(blocking=False):
-            return _ret(True, False, "正在自动续登平台，返回上次缓存", info)
-        try:
+        with _platform_slot() as claimed:
+            if not claimed:
+                return _ret(True, False, "正在自动续登平台，返回上次缓存", info)
             if op().get("active"):
                 return _ret(True, False, "平台操作进行中，返回上次缓存", info)
             _restore()
@@ -4121,7 +4151,7 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client: P.
                     return _ret(True, True, "未配置 [fleet] 平台信息，无法刷新余量", info)
                 try:
                     cli = _auto_login(cfg, reason="op", trigger="op", password=password,
-                                      client_factory=client_factory, t=now, clear_guard=True, _locked=True)
+                                      client_factory=client_factory, t=now, clear_guard=True, _claimed=True)
                 except (P.PlatformError, OSError) as x:
                     err = str(x)
                     return _ret(True, True, f"自动登录平台失败：{err}", info, error=err)
@@ -4150,8 +4180,6 @@ def refresh_pools(cfg: dict | None = None, *, t: float | None = None, client: P.
             info = FB.merge_pool_rows(rows, now, extra_specs=extra_specs or None, extra_ids=extra_ids or None)
             _mark_session_ok(now, expect_cli=cli)
             return _ret(False, False, None, info)
-        finally:
-            _RELOGIN_LOCK.release()
     finally:
         _POOL_REFRESH_LOCK.release()
 
