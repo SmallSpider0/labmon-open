@@ -19,7 +19,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import Hosts, fake_host, fake_status, make_token, running_job, worker_module  # noqa: E402
+from fixtures import isolated, Hosts, fake_host, fake_status, make_token, running_job, worker_module  # noqa: E402
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 from labmon import borrow as B  # noqa: E402
 from labmon import config as K  # noqa: E402
 from labmon import fleet as F  # noqa: E402
@@ -55,21 +56,15 @@ pool = "p"
 SID = "27-15152"
 
 
-class Base(unittest.TestCase):
+class _BorrowFixture:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
-        self.env = mock.patch.dict(os.environ, {"LABMON_HOSTS": str(self.d / "hosts.toml"), "LABMON_STATE": str(self.d / "state")})
-        self.env.start()
+        self.d = isolated(self, reset_overview=True).resolve()
         (self.d / "hosts.toml").write_text(HOSTS)
         for name in ("me", "second", "third"):                              # 借用人按登录账号绑着的组内人员认（#19：只认账号库的绑定）
             make_token(name)
         self.calls, self.keeps = [], []
         B._REC.clear()                                                        # 推荐的预留按小时缓存，各测试的状态目录不同
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
+        self.addCleanup(B._REC.clear)
 
     def ovr(self, action, kind, hid, target=None, until=None, now=False, at=None, keep=None):
         self.calls.append((action, kind, hid, target, round(at) if at else None))
@@ -90,8 +85,16 @@ class Base(unittest.TestCase):
             return B.begin(SID, until, projects, fetch=lambda s: ("raw", None), ssh=lambda s, cmd, input=None: self.remote.append((cmd, input)) or (0, ssh_out, ssh_err),
                            start=lambda hid: (0, "ok\n"), ovr=self.ovr, light=light, away=away, account=account)
 
+    def host_entry(self, running=(), back=(), overrides=None, voided=(), hit=None):
+        """借来的 27 在工作台快照里的样子：running 是 [(任务名, pid)]，占位任务名里带 hold。"""
+        return fake_host(SID, label="27（借 BOB）", status=dict(
+            running=[running_job(n, "a1", pid=pid, hold=n.startswith("hold")) for n, pid in running],
+            guest={"back": list(back), "hit": hit}, voided=list(voided), overrides=overrides or [], info={"gpus": [{"name": "A6000"}] * 4}))
 
-class BorrowTest(Base):
+    KEEP = {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": False}
+
+
+class BorrowTest(_BorrowFixture, MediumTest):
     def test_guest_host_copies_template(self):
         self.assertEqual([h["id"] for h in user_hosts()], ["29"])             # 没借：只有自用主机
         self.begin(until=time.time() + 3600, projects="a1")
@@ -170,16 +173,6 @@ class BorrowTest(Base):
         m = told()[-1]["msg"]
         self.assertNotIn("撤销还", m)
         self.assertIn("正在停下", m)
-
-    def test_begin_refuses(self):
-        train = {"kind": "job", "label": "train", "names": [], "owner": None, "mb": 1000}
-        with self.assertRaises(ConfigError) as c:
-            self.begin(work=[train])
-        self.assertIn("不是轻用，不能借", str(c.exception))
-        with self.assertRaises(ConfigError) as c:                            # 轻用：要勾「对方在轻用」
-            self.begin(work=[train], share=True, vscode=True)
-        self.assertIn("在轻用（train、VS Code）", str(c.exception))
-        self.assertNotIn("borrow_since", self.server())
 
     def test_begin_checks_each_keepalive(self):
         """借用前逐个保活 GPU 进程核对在不在 ka.sh running 的进程组里（fleet_guard.sh 的 kacheck，与查共享盘同一条 ssh，#29）：
@@ -279,48 +272,6 @@ class BorrowTest(Base):
         B.check([e], t + 10, ovr=self.ovr)
         self.assertEqual(self.server()["borrow_away"], K.fmt_time(until, year=True))
 
-
-    def test_reserve_from_history(self):
-        """给对方留的量：近 7 天对方轻用时用量的加权 95 分位 ×1.15，不低于下限；内存直接取不算页缓存的 ma；跑大实验时、借用中（bw）的样本不算；被挤到后乘倍数。"""
-        t = time.time()
-        f = self.d / "state" / "overview" / "fleet" / "series" / f"{SID}.jsonl"
-        f.parent.mkdir(parents=True)
-        rows = [{"t": t - i * 600, "st": "job", "sh": True, "vr": 6144, "m": 17.0, "mr": 15.8, "ma": 6.0, "mk": 1.2, "cr": 2.0} for i in range(100)]
-        rows += [{"t": t - i * 600 - 100, "st": "job", "sh": False, "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0} for i in range(100)]   # 跑大实验时
-        rows += [{"t": t - i * 600 - 300, "st": "idle", "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0, "bw": 1} for i in range(100)]   # 借用中：有我们的
-        rows += [{"t": t - 8 * 86400, "st": "idle", "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0}]                                  # 7 天前的不算
-        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        k = B.reserve_for(SID, t)
-        self.assertEqual((k["vram"], k["ram"], k["cpu"], k["n"]), (6.9, 6.9, 2.3, 100))
-        self.assertEqual(k["peak"], {"vram": 6.0, "ram": 6.0, "cpu": 2.0})
-        self.assertEqual(B.reserve_for(SID, t, 1.2)["vram"], 8.3)
-        self.assertEqual(B.reserve_for("nohist", t)["vram"], B.RESERVE_MIN["vram"])
-        # ma 为 None 时不退回含页缓存的 mr，回落到下限（生产覆写经 write_atomic 换 inode）
-        from labmon import state as ST
-        ST.write_atomic(f, "".join(json.dumps({**r, "ma": None} if r.get("sh") else r) + "\n" for r in rows))
-        B._REC.clear()
-        k = B.reserve_for(SID, t)
-        self.assertEqual((k["ram"], k["peak"]["ram"]), (B.RESERVE_MIN["ram"], 0.0))
-
-    def test_reserve_filters_idle_zeros_and_cold_start(self):
-        """#331：区分活跃轻用样本与纯 0 空转样本，避免大量空转点稀释 95 分位拉回下限；长借样本不足时回落至提升后的 CPU 下限 2.0 核。"""
-        t = time.time()
-        f = self.d / "state" / "overview" / "fleet" / "series" / f"{SID}.jsonl"
-        f.parent.mkdir(parents=True)
-        # 200 条纯 0 空转样本 + 10 条活跃轻用样本（占比不到 5%，旧实现加权 95 分位会被空转稀释到 0 并拉死在下限）
-        rows = [{"t": t - i * 600, "st": "keepalive", "sh": True, "vr": 0, "ma": 0.2, "cr": 0.02} for i in range(200)]
-        rows += [{"t": t - i * 600 - 300, "st": "idle", "sh": True, "vr": 4096, "ma": 7.0, "cr": 2.6} for i in range(10)]
-        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        B._REC.clear()
-        k = B.reserve_for(SID, t)
-        self.assertEqual((k["vram"], k["ram"], k["cpu"], k["n"]), (4.6, 8.0, 3.0, 210))
-        self.assertEqual(k["peak"], {"vram": 4.0, "ram": 7.0, "cpu": 2.6})
-        # 长借导致近 7 天非借用样本极少（仅 1 条纯空转）：回落至下限（CPU 至少 2.0 核）
-        f.write_text(json.dumps({"t": t - 600, "st": "idle", "sh": True, "vr": 0, "ma": 0.1, "cr": 0.0}) + "\n")
-        B._REC.clear()
-        k2 = B.reserve_for(SID, t)
-        self.assertEqual((k2["vram"], k2["ram"], k2["cpu"]), (2.0, 4.0, 2.0))
-
     def test_begin_as_op_shows_progress(self):
         """看板上的借来用在后台跑（fleetops.run_borrow）：每步写进 op.json；开始与完成只记借用那一条，不另记平台操作。"""
         from labmon import fleetops as FO
@@ -345,14 +296,6 @@ class BorrowTest(Base):
         kinds = [r["kind"] for r in records()]
         self.assertIn("borrow", kinds)
         self.assertNotIn("op_start", kinds)
-
-    def test_cutoff_takes_earlier(self):
-        b = {"holder": "BOB", "until": time.time() + 86400}                 # 主机清单里的 borrow_until 读进来已是 epoch 秒
-        lease = time.time() + 3 * 3600
-        cut, why = B.cutoff(b, lease)
-        self.assertAlmostEqual(cut, lease - B.MARGIN_S)
-        self.assertIn("租期", why)
-        self.assertEqual(B.cutoff({**b, "until": None}, None), (None, None))
 
     def test_until_minutes(self):
         """约定精确到分（Issue #9）：主机清单里写 YYYY-MM-DD HH:MM、读回同一分；与对方租期截止按分钟取早；
@@ -396,14 +339,6 @@ class BorrowTest(Base):
             set_fleet_keys({"borrow_until": raw}, "手改", sid=SID)
             b = next(h for h in user_hosts() if h["id"] == SID)["borrow"]
             self.assertEqual((b["until"], b["until_bad"]), (want.timestamp(), None))
-
-    def host_entry(self, running=(), back=(), overrides=None, voided=(), hit=None):
-        """借来的 27 在工作台快照里的样子：running 是 [(任务名, pid)]，占位任务名里带 hold。"""
-        return fake_host(SID, label="27（借 BOB）", status=dict(
-            running=[running_job(n, "a1", pid=pid, hold=n.startswith("hold")) for n, pid in running],
-            guest={"back": list(back), "hit": hit}, voided=list(voided), overrides=overrides or [], info={"gpus": [{"name": "A6000"}] * 4}))
-
-    KEEP = {"vram": 2.0, "ram": 4.0, "cpu": 2.0, "hold": False}
 
     def test_idle_borrowed_host_does_not_wake_session(self):
         # #457：移除 borrow_idle 提醒——借来的主机持续空置超过 30 分钟也不再生成 borrow_idle: 唤醒消息，
@@ -537,24 +472,6 @@ class BorrowTest(Base):
         B.check([e], cut + 600, finish_fn=lambda *a, **k: "已还", ovr=self.ovr)
         self.assertTrue(e["borrow"]["returning"])
         self.assertEqual([(x["queue"], x["n"]) for x in e["borrow"]["late"]], [("jobs/p1f.txt", 3)])
-
-    def test_late_do_by_cutoff_source(self):
-        """截止是约定时间时提示请用户延长约定；取的是对方租期（提前 1 小时）时延长约定推不迟，不这么提，写明截止从哪来。"""
-        self.assertIn("或请用户延长约定", B.late_do("约定"))
-        lease = time.time() + 86400
-        _, why = B.cutoff({"holder": "BOB", "until": lease + 7200}, lease)
-        txt = B.late_do(why)
-        self.assertNotIn("请用户延长约定", txt)
-        self.assertIn("BOB 的租期", txt)
-        self.assertIn("labmon worker add", txt)
-        self.assertIn(txt, B._late_text([{"project": "a1", "queue": "jobs/q.txt", "n": 2}], why))
-        # 给用户的那份（#142）：不写命令，写看板上能做什么、交给实验会话的
-        self.assertIn("「改约定」", B.late_do("约定", user=True))
-        say = B.late_do(why, user=True)
-        self.assertNotIn("labmon", say)
-        self.assertNotIn("改约定", say)
-        self.assertIn("BOB 的租期", say)
-        self.assertIn("实验会话", say)
 
     def test_rewake_due_and_back(self):
         """#129：borrow_due 的 key 带要还的时刻：点了跑完就还、撤销、再点是新的一次，6 小时内也叫醒；
@@ -755,80 +672,6 @@ class BorrowTest(Base):
         self.assertIn("容器换了", out)
         self.assertTrue(self.server()["borrow_returned"])
 
-    def test_stopped_down_auto_returns_and_unblocks_renew(self):
-        """#171：借用中服务器被平台强停（link_step 判掉线 + 平台核对显示作业不在运行）→ 按 gone='stopped' 自动归还、
-        不 ssh 目标机、经共用 worker_home 的在用主机删共享盘 overrides.json、续租不再被挡，未核对/旧核对/离线/端口错均不误还。"""
-        import subprocess
-        wh = self.d / "shared_home"
-        ovr = wh / "hosts" / SID / "overrides.json"
-        ovr.parent.mkdir(parents=True)
-        ovr.write_text(json.dumps([{"kind": "guest", "target": "a1", "keep": self.KEEP},
-                                   {"kind": "deadline", "target": "borrow", "at": time.time() + 3600}]))
-        (self.d / "hosts.toml").write_text(
-            f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\npython = "{sys.executable}"\n'
-            f'worker_home = "{wh}"\nshared = ["/root/data1"]\nworker = "auto"\n\n'
-            '[fleet]\nkeepalive_cmd = "bash ka.sh"\n\n'
-            f'[[fleet.servers]]\nid = "{SID}"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "p"\n'
-        )
-        t0 = round(time.time())
-        self.begin(until=t0 + 86400, projects="a1")
-        # 借用中关机被挡，且报错写清掉线后的解开办法（#316 续租已放开，关机/换人/换节点/开保活仍拦截）
-        with self.assertRaises(PF.PlatformError) as cm:
-            FO.start("off", F.conf(), ids=[SID])
-        self.assertIn("先在它的「借用」里还掉", str(cm.exception))
-        self.assertIn("与平台核对", str(cm.exception))
-
-        # 经 overview.health（health.link_step）连续两轮间隔 >= DOWN_S 连不上 → 判掉线
-        e = {"id": SID, "label": "27（借 BOB）", "error": "ssh: Connection refused", "status": None, "worker_up": False}
-        O.health([e], {SID: {}}, t0 + 10)
-        self.assertEqual(e["health"]["state"], "suspect")
-        O.health([e], {SID: {}}, t0 + 10 + 160)
-        self.assertEqual(e["health"]["state"], "down")
-        down_since = e["health"]["since"]
-
-        # 1) 还没核对平台：不归还
-        msgs, _ = B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("没核对平台不该归还"), ovr=self.ovr)
-        self.assertEqual(msgs, [])
-
-        # 2) 旧核对（早于借来时刻、或早于 down_since - 300）或不在 stopped（如端口配置不对）：不归还
-        F.state_dir().mkdir(parents=True, exist_ok=True)
-        for bad_plat in ({"t": t0 - 600, "running": [], "stopped": [SID]},
-                         {"t": t0 + 200, "running": [], "stopped": []}):
-            save_json(F.state_file("platform.json"), bad_plat)
-            B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("无效核对不该归还"), ovr=self.ovr)
-        # 核对早于 down_since - SYNC_GRACE_S 也不触发
-        e_later = dict(e, health={"state": "down", "fails": 3, "since": t0 + 1000, "why": "连不上"})
-        save_json(F.state_file("platform.json"), {"t": t0 + 200, "running": [], "stopped": [SID]})
-        B.check([e_later], t0 + 1200, finish_fn=lambda *a, **k: self.fail("过旧核对不该归还"), ovr=self.ovr)
-
-        # 3) 本机离线（lan_off）：health.state == "lan"，不误还
-        e_lan = dict(e, lan_off=True, health={"state": "lan", "fails": 0, "since": None, "why": None})
-        save_json(F.state_file("platform.json"), {"t": down_since + 10, "running": [], "stopped": [SID]})
-        B.check([e_lan], down_since + 20, finish_fn=lambda *a, **k: self.fail("离线不该归还"), ovr=self.ovr)
-
-        # 4) 有效平台核对（作业不在运行）+ link_step 已判掉线 → 自动按 gone="stopped" 归还
-        via_calls = []
-
-        def fake_peer_ssh(h, cmd):
-            via_calls.append((h["id"], cmd))
-            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
-            return r.returncode, r.stdout + r.stderr
-
-        fin = lambda hid, **k: B.finish(hid, ssh=lambda *a: self.fail("作业已停不该 ssh 目标机"),
-                                        probe=lambda *a: self.fail("作业已停不该探目标机"),
-                                        clear_ovr=lambda i, **ck: W.clear_overrides(i, ssh_fn=fake_peer_ssh, **ck), **k)
-        msgs, wake = B.check([e], down_since + 20, finish_fn=fin, ovr=self.ovr)
-        self.assertTrue(self.server().get("borrow_returned"))
-        self.assertFalse(ovr.exists())                                         # 已通过共用 worker_home 的 29 删掉 overrides.json
-        self.assertEqual([h for h, _ in via_calls], ["29"])
-        self.assertTrue(any("已掉线且平台核对显示作业不在运行" in m for m in msgs), msgs)
-        self.assertIn(f"borrow_done:{SID}:{self.ep('borrow_returned')}", [w["key"] for w in wake])
-        # 归还后关机与续租均不再被借用挡住（已越过借用拦截，仅因测试清单未写 platform 停在平台配置检查）
-        FO.logout()
-        with self.assertRaises(PF.PlatformError) as cm:
-            FO.start("off", F.conf(), ids=[SID])
-        self.assertTrue("platform" in str(cm.exception) and "借用" not in str(cm.exception))
-
     def test_finish_gone_unreachable_falls_back_to_peer_and_no_peer(self):
         """#171 评论 #1：finish(gone=True) 连不上目标机（255）时不抛错卡住，回退经共用 worker_home 的在用主机删 overrides.json；
         没有任何在线代办主机时也照常记归还解死锁，并在结果里写明暂未删成。"""
@@ -860,52 +703,6 @@ class BorrowTest(Base):
         with self.assertRaises(ConfigError) as c2:
             B.finish(SID, ssh=lambda s, cmd: (255, "", "Connection refused"))
         self.assertIn("与平台核对", str(c2.exception))
-
-    def test_cross_host_clear_overrides_and_adopt_mine(self):
-        """多主机夹具（fixtures.Hosts）：共用 worker_home 的两台主机，借用机连不上时经在用主机删 overrides.json；
-        残留 guest（带 target）与 deadline(borrow) 时经 borrow_only=True 仅清借用指令、保留 pause，接成自用主机后新 worker 正常放行。"""
-        import subprocess
-        H = Hosts(self.d / "multi")
-        try:
-            (self.d / "hosts.toml").write_text(
-                f'[[hosts]]\nid = "h1"\nssh = "root@198.51.100.29"\nport = 15155\npython = "{sys.executable}"\n'
-                f'worker_home = "{H.home}"\nshared = ["{self.d}"]\nworker = "auto"\n\n'
-                '[fleet]\nkeepalive_cmd = "bash ka.sh"\n\n'
-                f'[[fleet.servers]]\nid = "h2"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "p"\n'
-                'borrow_since = "2026-11-20 10:00"\n'
-            )
-            ovr = H.home / "hosts" / "h2" / "overrides.json"
-            ovr.parent.mkdir(parents=True, exist_ok=True)
-            items = [{"kind": "guest", "target": "a1,b2", "keep": {"vram": 2.0, "ram": 4.0, "cpu": 1.0, "hold": True}},
-                     {"kind": "deadline", "target": "borrow", "at": round(H.now() + 60)},
-                     {"kind": "pause", "target": "other-proj", "until": round(H.now() + 3600)}]
-            ovr.write_text(json.dumps(items, ensure_ascii=False))
-
-            def local_run(h, cmd):
-                r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
-                return r.returncode, r.stdout + r.stderr
-
-            # 1) 换人接成自用主机场景：borrow_only=True 经 h1 仅清 guest（含 target）与 deadline(borrow)，保留 pause
-            ok, msg = W.clear_overrides("h2", home=str(H.home), borrow_only=True, skip={"h2"}, ssh_fn=local_run)
-            self.assertTrue(ok, msg)
-            self.assertIn("已清 2 条", msg)
-            left = json.loads(ovr.read_text())
-            self.assertEqual([(o["kind"], o.get("target")) for o in left], [("pause", "other-proj")])
-
-            # 新自用主机 h2 的 worker 读 overrides.json，不再被当借用主机（a1 之外的项目也不被 guest 挡住，也不受借用截止挡住）
-            w2 = H.worker("h2")
-            w2.ovr = w2.load_overrides()
-            self.assertFalse(any(o.get("kind") == "guest" or o.get("target") == "borrow" for o in w2.ovr))
-            self.assertIsNone(w2.override_hit({"project": "demo-c", "name": "x", "est_min": 600}))
-            self.assertEqual(w2.override_hit({"project": "other-proj", "name": "y", "est_min": 5})[0], "pause")
-
-            # 2) 归还连不上场景：borrow_only=False 经 h1 整份删掉 h2 的 overrides.json
-            ok2, msg2 = W.clear_overrides("h2", home=str(H.home), borrow_only=False, skip={"h2"}, ssh_fn=local_run)
-            self.assertTrue(ok2, msg2)
-            self.assertIn("经 h1", msg2)
-            self.assertFalse(ovr.exists())
-        finally:
-            H.close()
 
     def test_finish_thaws_watchdogs_after_keepalive(self):
         """还卡：保活开了之后再恢复借来时暂停的看门狗（worker thaw），结果写进归还的说明。"""
@@ -1088,6 +885,210 @@ class BorrowTest(Base):
         self.assertIn(("rm", "deadline", "29", "borrow", None), self.calls)
         self.assertNotIn("borrow", next(x for x in user_hosts() if x["id"] == "29"))
 
+
+class BorrowProcessTest(_BorrowFixture, LargeTest):
+    def test_stopped_down_auto_returns_and_unblocks_renew(self):
+        """#171：借用中服务器被平台强停（link_step 判掉线 + 平台核对显示作业不在运行）→ 按 gone='stopped' 自动归还、
+        不 ssh 目标机、经共用 worker_home 的在用主机删共享盘 overrides.json、续租不再被挡，未核对/旧核对/离线/端口错均不误还。"""
+        import subprocess
+        wh = self.d / "shared_home"
+        ovr = wh / "hosts" / SID / "overrides.json"
+        ovr.parent.mkdir(parents=True)
+        ovr.write_text(json.dumps([{"kind": "guest", "target": "a1", "keep": self.KEEP},
+                                   {"kind": "deadline", "target": "borrow", "at": time.time() + 3600}]))
+        (self.d / "hosts.toml").write_text(
+            f'[[hosts]]\nid = "29"\nssh = "root@198.51.100.29"\nport = 15155\npython = "{sys.executable}"\n'
+            f'worker_home = "{wh}"\nshared = ["/root/data1"]\nworker = "auto"\n\n'
+            '[fleet]\nkeepalive_cmd = "bash ka.sh"\n\n'
+            f'[[fleet.servers]]\nid = "{SID}"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "p"\n'
+        )
+        t0 = round(time.time())
+        self.begin(until=t0 + 86400, projects="a1")
+        # 借用中关机被挡，且报错写清掉线后的解开办法（#316 续租已放开，关机/换人/换节点/开保活仍拦截）
+        with self.assertRaises(PF.PlatformError) as cm:
+            FO.start("off", F.conf(), ids=[SID])
+        self.assertIn("先在它的「借用」里还掉", str(cm.exception))
+        self.assertIn("与平台核对", str(cm.exception))
+
+        # 经 overview.health（health.link_step）连续两轮间隔 >= DOWN_S 连不上 → 判掉线
+        e = {"id": SID, "label": "27（借 BOB）", "error": "ssh: Connection refused", "status": None, "worker_up": False}
+        O.health([e], {SID: {}}, t0 + 10)
+        self.assertEqual(e["health"]["state"], "suspect")
+        O.health([e], {SID: {}}, t0 + 10 + 160)
+        self.assertEqual(e["health"]["state"], "down")
+        down_since = e["health"]["since"]
+
+        self._assert_no_premature_return(e, t0, down_since)
+
+        # 4) 有效平台核对（作业不在运行）+ link_step 已判掉线 → 自动按 gone="stopped" 归还
+        via_calls = []
+
+        def fake_peer_ssh(h, cmd):
+            via_calls.append((h["id"], cmd))
+            r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+            return r.returncode, r.stdout + r.stderr
+
+        fin = lambda hid, **k: B.finish(hid, ssh=lambda *a: self.fail("作业已停不该 ssh 目标机"),
+                                        probe=lambda *a: self.fail("作业已停不该探目标机"),
+                                        clear_ovr=lambda i, **ck: W.clear_overrides(i, ssh_fn=fake_peer_ssh, **ck), **k)
+        msgs, wake = B.check([e], down_since + 20, finish_fn=fin, ovr=self.ovr)
+        self.assertTrue(self.server().get("borrow_returned"))
+        self.assertFalse(ovr.exists())                                         # 已通过共用 worker_home 的 29 删掉 overrides.json
+        self.assertEqual([h for h, _ in via_calls], ["29"])
+        self.assertTrue(any("已掉线且平台核对显示作业不在运行" in m for m in msgs), msgs)
+        self.assertIn(f"borrow_done:{SID}:{self.ep('borrow_returned')}", [w["key"] for w in wake])
+        # 归还后关机与续租均不再被借用挡住（已越过借用拦截，仅因测试清单未写 platform 停在平台配置检查）
+        FO.logout()
+        with self.assertRaises(PF.PlatformError) as cm:
+            FO.start("off", F.conf(), ids=[SID])
+        self.assertTrue("platform" in str(cm.exception) and "借用" not in str(cm.exception))
+
+    def _assert_no_premature_return(self, e, t0, down_since):
+        # 1) 还没核对平台：不归还
+        msgs, _ = B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("没核对平台不该归还"), ovr=self.ovr)
+        self.assertEqual(msgs, [])
+
+        # 2) 旧核对（早于借来时刻、或早于 down_since - 300）或不在 stopped（如端口配置不对）：不归还
+        F.state_dir().mkdir(parents=True, exist_ok=True)
+        for bad_plat in ({"t": t0 - 600, "running": [], "stopped": [SID]},
+                         {"t": t0 + 200, "running": [], "stopped": []}):
+            save_json(F.state_file("platform.json"), bad_plat)
+            B.check([e], t0 + 200, finish_fn=lambda *a, **k: self.fail("无效核对不该归还"), ovr=self.ovr)
+        # 核对早于 down_since - SYNC_GRACE_S 也不触发
+        e_later = dict(e, health={"state": "down", "fails": 3, "since": t0 + 1000, "why": "连不上"})
+        save_json(F.state_file("platform.json"), {"t": t0 + 200, "running": [], "stopped": [SID]})
+        B.check([e_later], t0 + 1200, finish_fn=lambda *a, **k: self.fail("过旧核对不该归还"), ovr=self.ovr)
+
+        # 3) 本机离线（lan_off）：health.state == "lan"，不误还
+        e_lan = dict(e, lan_off=True, health={"state": "lan", "fails": 0, "since": None, "why": None})
+        save_json(F.state_file("platform.json"), {"t": down_since + 10, "running": [], "stopped": [SID]})
+        B.check([e_lan], down_since + 20, finish_fn=lambda *a, **k: self.fail("离线不该归还"), ovr=self.ovr)
+
+    def test_cross_host_clear_overrides_and_adopt_mine(self):
+        """多主机夹具（fixtures.Hosts）：共用 worker_home 的两台主机，借用机连不上时经在用主机删 overrides.json；
+        残留 guest（带 target）与 deadline(borrow) 时经 borrow_only=True 仅清借用指令、保留 pause，接成自用主机后新 worker 正常放行。"""
+        import subprocess
+        H = Hosts(self.d / "multi")
+        try:
+            (self.d / "hosts.toml").write_text(
+                f'[[hosts]]\nid = "h1"\nssh = "root@198.51.100.29"\nport = 15155\npython = "{sys.executable}"\n'
+                f'worker_home = "{H.home}"\nshared = ["{self.d}"]\nworker = "auto"\n\n'
+                '[fleet]\nkeepalive_cmd = "bash ka.sh"\n\n'
+                f'[[fleet.servers]]\nid = "h2"\nholder = "BOB"\nssh = "root@198.51.100.27"\nport = 15152\npool = "p"\n'
+                'borrow_since = "2026-11-20 10:00"\n'
+            )
+            ovr = H.home / "hosts" / "h2" / "overrides.json"
+            ovr.parent.mkdir(parents=True, exist_ok=True)
+            items = [{"kind": "guest", "target": "a1,b2", "keep": {"vram": 2.0, "ram": 4.0, "cpu": 1.0, "hold": True}},
+                     {"kind": "deadline", "target": "borrow", "at": round(H.now() + 60)},
+                     {"kind": "pause", "target": "other-proj", "until": round(H.now() + 3600)}]
+            ovr.write_text(json.dumps(items, ensure_ascii=False))
+
+            def local_run(h, cmd):
+                r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+                return r.returncode, r.stdout + r.stderr
+
+            # 1) 换人接成自用主机场景：borrow_only=True 经 h1 仅清 guest（含 target）与 deadline(borrow)，保留 pause
+            ok, msg = W.clear_overrides("h2", home=str(H.home), borrow_only=True, skip={"h2"}, ssh_fn=local_run)
+            self.assertTrue(ok, msg)
+            self.assertIn("已清 2 条", msg)
+            left = json.loads(ovr.read_text())
+            self.assertEqual([(o["kind"], o.get("target")) for o in left], [("pause", "other-proj")])
+
+            # 新自用主机 h2 的 worker 读 overrides.json，不再被当借用主机（a1 之外的项目也不被 guest 挡住，也不受借用截止挡住）
+            w2 = H.worker("h2")
+            w2.ovr = w2.load_overrides()
+            self.assertFalse(any(o.get("kind") == "guest" or o.get("target") == "borrow" for o in w2.ovr))
+            self.assertIsNone(w2.override_hit({"project": "demo-c", "name": "x", "est_min": 600}))
+            self.assertEqual(w2.override_hit({"project": "other-proj", "name": "y", "est_min": 5})[0], "pause")
+
+            # 2) 归还连不上场景：borrow_only=False 经 h1 整份删掉 h2 的 overrides.json
+            ok2, msg2 = W.clear_overrides("h2", home=str(H.home), borrow_only=False, skip={"h2"}, ssh_fn=local_run)
+            self.assertTrue(ok2, msg2)
+            self.assertIn("经 h1", msg2)
+            self.assertFalse(ovr.exists())
+        finally:
+            H.close()
+
+
+class BorrowRulesTest(_BorrowFixture, SmallTest):
+    def test_begin_refuses(self):
+        train = {"kind": "job", "label": "train", "names": [], "owner": None, "mb": 1000}
+        with self.assertRaises(ConfigError) as c:
+            self.begin(work=[train])
+        self.assertIn("不是轻用，不能借", str(c.exception))
+        with self.assertRaises(ConfigError) as c:                            # 轻用：要勾「对方在轻用」
+            self.begin(work=[train], share=True, vscode=True)
+        self.assertIn("在轻用（train、VS Code）", str(c.exception))
+        self.assertNotIn("borrow_since", self.server())
+
+    def test_reserve_from_history(self):
+        """给对方留的量：近 7 天对方轻用时用量的加权 95 分位 ×1.15，不低于下限；内存直接取不算页缓存的 ma；跑大实验时、借用中（bw）的样本不算；被挤到后乘倍数。"""
+        t = time.time()
+        f = self.d / "state" / "overview" / "fleet" / "series" / f"{SID}.jsonl"
+        f.parent.mkdir(parents=True)
+        rows = [{"t": t - i * 600, "st": "job", "sh": True, "vr": 6144, "m": 17.0, "mr": 15.8, "ma": 6.0, "mk": 1.2, "cr": 2.0} for i in range(100)]
+        rows += [{"t": t - i * 600 - 100, "st": "job", "sh": False, "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0} for i in range(100)]   # 跑大实验时
+        rows += [{"t": t - i * 600 - 300, "st": "idle", "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0, "bw": 1} for i in range(100)]   # 借用中：有我们的
+        rows += [{"t": t - 8 * 86400, "st": "idle", "vr": 40000, "mr": 60.0, "ma": 50.0, "mk": 1.2, "cr": 20.0}]                                  # 7 天前的不算
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        k = B.reserve_for(SID, t)
+        self.assertEqual((k["vram"], k["ram"], k["cpu"], k["n"]), (6.9, 6.9, 2.3, 100))
+        self.assertEqual(k["peak"], {"vram": 6.0, "ram": 6.0, "cpu": 2.0})
+        self.assertEqual(B.reserve_for(SID, t, 1.2)["vram"], 8.3)
+        self.assertEqual(B.reserve_for("nohist", t)["vram"], B.RESERVE_MIN["vram"])
+        # ma 为 None 时不退回含页缓存的 mr，回落到下限（生产覆写经 write_atomic 换 inode）
+        from labmon import state as ST
+        ST.write_atomic(f, "".join(json.dumps({**r, "ma": None} if r.get("sh") else r) + "\n" for r in rows))
+        B._REC.clear()
+        k = B.reserve_for(SID, t)
+        self.assertEqual((k["ram"], k["peak"]["ram"]), (B.RESERVE_MIN["ram"], 0.0))
+
+    def test_reserve_filters_idle_zeros_and_cold_start(self):
+        """#331：区分活跃轻用样本与纯 0 空转样本，避免大量空转点稀释 95 分位拉回下限；长借样本不足时回落至提升后的 CPU 下限 2.0 核。"""
+        t = time.time()
+        f = self.d / "state" / "overview" / "fleet" / "series" / f"{SID}.jsonl"
+        f.parent.mkdir(parents=True)
+        # 200 条纯 0 空转样本 + 10 条活跃轻用样本（占比不到 5%，旧实现加权 95 分位会被空转稀释到 0 并拉死在下限）
+        rows = [{"t": t - i * 600, "st": "keepalive", "sh": True, "vr": 0, "ma": 0.2, "cr": 0.02} for i in range(200)]
+        rows += [{"t": t - i * 600 - 300, "st": "idle", "sh": True, "vr": 4096, "ma": 7.0, "cr": 2.6} for i in range(10)]
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        B._REC.clear()
+        k = B.reserve_for(SID, t)
+        self.assertEqual((k["vram"], k["ram"], k["cpu"], k["n"]), (4.6, 8.0, 3.0, 210))
+        self.assertEqual(k["peak"], {"vram": 4.0, "ram": 7.0, "cpu": 2.6})
+        # 长借导致近 7 天非借用样本极少（仅 1 条纯空转）：回落至下限（CPU 至少 2.0 核）
+        f.write_text(json.dumps({"t": t - 600, "st": "idle", "sh": True, "vr": 0, "ma": 0.1, "cr": 0.0}) + "\n")
+        B._REC.clear()
+        k2 = B.reserve_for(SID, t)
+        self.assertEqual((k2["vram"], k2["ram"], k2["cpu"]), (2.0, 4.0, 2.0))
+
+    def test_cutoff_takes_earlier(self):
+        b = {"holder": "BOB", "until": time.time() + 86400}                 # 主机清单里的 borrow_until 读进来已是 epoch 秒
+        lease = time.time() + 3 * 3600
+        cut, why = B.cutoff(b, lease)
+        self.assertAlmostEqual(cut, lease - B.MARGIN_S)
+        self.assertIn("租期", why)
+        self.assertEqual(B.cutoff({**b, "until": None}, None), (None, None))
+
+    def test_late_do_by_cutoff_source(self):
+        """截止是约定时间时提示请用户延长约定；取的是对方租期（提前 1 小时）时延长约定推不迟，不这么提，写明截止从哪来。"""
+        self.assertIn("或请用户延长约定", B.late_do("约定"))
+        lease = time.time() + 86400
+        _, why = B.cutoff({"holder": "BOB", "until": lease + 7200}, lease)
+        txt = B.late_do(why)
+        self.assertNotIn("请用户延长约定", txt)
+        self.assertIn("BOB 的租期", txt)
+        self.assertIn("labmon worker add", txt)
+        self.assertIn(txt, B._late_text([{"project": "a1", "queue": "jobs/q.txt", "n": 2}], why))
+        # 给用户的那份（#142）：不写命令，写看板上能做什么、交给实验会话的
+        self.assertIn("「改约定」", B.late_do("约定", user=True))
+        say = B.late_do(why, user=True)
+        self.assertNotIn("labmon", say)
+        self.assertNotIn("改约定", say)
+        self.assertIn("BOB 的租期", say)
+        self.assertIn("实验会话", say)
+
     def test_wait_merges_wake(self):
         (self.d / "m.toml").write_text(f'out_dir = "{self.d}/a1"\nid = "a1"\n')
         cfg = load(self.d / "m.toml")
@@ -1099,9 +1100,7 @@ class BorrowTest(Base):
                                 {"key": "void:29:j:1", "projects": None, "msg": "作废"},
                                 {"key": "host_expiring:x", "projects": None, "host": "x", "msg": "要还"}]})   # 只报给在 x 上有车道的项目
         self.assertEqual(wait_check(cfg, out, self.d / "w.json", ov), {"borrow:x": "借到", "void:29:j:1": "作废"})
-
-
-class GuestWorkerTest(unittest.TestCase):
+class GuestWorkerTest(SmallTest):
     """worker 的 guest 指令、约定归还的准入与独占任务被打扰作废（不起任务进程）。"""
 
     def setUp(self):

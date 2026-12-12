@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import os
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +16,8 @@ from labmon import ephemeral as EP
 from labmon import projects as PJ
 from labmon import state as ST
 from labmon import waits as W
+from tests.sizes import MediumTest, SmallTest  # noqa: E402
+from tests.fixtures import isolated  # noqa: E402
 
 T0 = 1766000000.0
 
@@ -40,6 +40,13 @@ def _make_project(root: Path, pid: str = "proj-colab", *, gpu_idle_min: int = 15
     cfg_path.write_text(cfg_text, encoding="utf-8")
     cfg = CF.load(cfg_path)
     return cfg, out_dir
+
+
+def _colab_storage() -> list[dict]:
+    return [
+        {"kind": "local", "label": "容器本地盘", "path": "/content", "total_gb": 100.0, "avail_gb": 80.0},
+        {"kind": "cloud", "label": "Google Drive", "path": "/content/drive/MyDrive", "total_gb": 15.0, "avail_gb": 10.0},
+    ]
 
 
 def _push_colab(
@@ -67,10 +74,7 @@ def _push_colab(
     if gpus is None:
         gpus = [{"index": 0, "name": f"NVIDIA {accel}", "util": gpu_util, "mem_used": 1024, "mem_total": 40960}]
     if storage is None:
-        storage = [
-            {"kind": "local", "label": "容器本地盘", "path": "/content", "total_gb": 100.0, "avail_gb": 80.0},
-            {"kind": "cloud", "label": "Google Drive", "path": "/content/drive/MyDrive", "total_gb": 15.0, "avail_gb": 10.0},
-        ]
+        storage = _colab_storage()
     job = {
         "id": job_id,
         "status": job_status,
@@ -132,51 +136,19 @@ def _build_with_ephemeral(cfg: dict, out_dir: Path, hid: str, *, t: float) -> di
         return C.build(ecfg, probes, out_dir, {"ok": True, "since": None}, {"hosts": []})
 
 
-class ColabAlertsTest(unittest.TestCase):
+class _ColabFixture:
     """S7 + S8 真实上游构造器集成测试。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self._env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.root / "state"),
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-            "LABMON_LAN": "off",
-        })
-        self._env.start()
+        self.root = isolated(self, reset_overview=True)
         # 登记测试项目供 ephemeral.push 校验
         pdir = PJ.root() / "proj-colab"
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "monitor.toml").write_text('id = "proj-colab"\ntitle = "Colab"\n', encoding="utf-8")
 
-    def tearDown(self):
-        self._env.stop()
-        self._tmp.cleanup()
 
+class ColabAlertsTest(_ColabFixture, MediumTest):
     # ---------------- S7：按 CU 速率收紧 gpu_idle ----------------
-
-    def test_gpu_idle_threshold_tiers_and_caps(self):
-        """验证不同 CU 速率与型号的收紧分档，以及 base_min 更短时不放松。"""
-        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 11.8, "accel": "A100"}, 15)[0], 5.0)
-        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 4.8, "accel": "L4"}, 15)[0], 8.0)
-        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 1.96, "accel": "T4"}, 15)[0], 10.0)
-        # 未报 cu_rate 时优先读 spec_rates，再按型号兜底
-        eff, rate, desc = EP.gpu_idle_threshold({"accel": "A100"}, 15, spec_rates={"A100": 12.5})
-        self.assertEqual((eff, rate), (5.0, 12.5))
-        self.assertIn("12.5 CU/hr", desc)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "A100"}, 15)[0], 5.0)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "L4"}, 15)[0], 8.0)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "T4"}, 15)[0], 10.0)
-        # 项目配置的 gpu_idle_min 比收紧档更短时，取更短值
-        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 11.8, "accel": "A100"}, 3)[0], 3.0)
-        # 能力声明核对
-        c_eph = CP.host_caps(CP.CAP_PROFILES["colab_ephemeral"].cfg)
-        self.assertTrue(CP.supports(c_eph, "gpu_idle_tight")[0])
-        c_scm = CP.host_caps(CP.CAP_PROFILES["scm_self"].cfg)
-        ok_scm, why_scm = CP.supports(c_scm, "gpu_idle_tight")
-        self.assertFalse(ok_scm)
-        self.assertIn("不按小时/CU 计费", why_scm)
 
     def test_s7_a100_triggers_at_5min_while_t4_waits_until_10min(self):
         """真实上游链路：A100（11.8 CU/hr）空转 5 分钟即报 gpu_idle，T4（1.96 CU/hr）5 分钟不报、10 分钟才报。"""
@@ -245,67 +217,10 @@ class ColabAlertsTest(unittest.TestCase):
 
     # ---------------- S8：产物落盘位置提示 ----------------
 
-    def test_artifact_vol_unique_classifier(self):
-        """验证 artifact_vol 对挂载点最长前缀、路径边界、Drive、rclone 与本地盘的唯一判定。"""
-        storage = [
-            {"kind": "local", "path": "/content"},
-            {"kind": "cloud", "path": "/content/drive/MyDrive"},
-        ]
-        v_drive = EP.artifact_vol("/content/drive/MyDrive/labmon/projects/p/runs/r1", storage)
-        self.assertEqual(v_drive["vol"], "drive")
-        self.assertTrue(v_drive["persistent"])
-        self.assertIn("实例释放后保留", EP.artifact_vol_text("/content/drive/MyDrive/labmon/r1", storage))
-
-        v_local = EP.artifact_vol("/content/work/runs/r1", storage)
-        self.assertEqual(v_local["vol"], "local")
-        self.assertFalse(v_local["persistent"])
-        self.assertIn("实例销毁即丢失", EP.artifact_vol_text("/content/work/runs/r1", storage))
-
-        # 路径边界：/content/drive2 不得被 /content/drive 误判为 Drive
-        v_edge = EP.artifact_vol("/content/drive2/runs/r1")
-        self.assertEqual(v_edge["vol"], "local")
-
-        # rclone 远端前缀判为 Drive，Windows 盘符 C:\... 不得误判为 rclone
-        self.assertEqual(EP.artifact_vol("gdrive:labmon/projects/p/runs/r1")["vol"], "drive")
-        self.assertEqual(EP.artifact_vol("C:\\work\\runs\\r1")["vol"], "local")
-        self.assertIsNone(EP.artifact_vol(None))
-        self.assertIsNone(EP.artifact_vol("   "))
-
     def test_s8_waits_status_alerts_and_launch_hint(self):
         """真实上游链路：done/failed 通知、host_down/host_expiring 告警、labmon status 与 launch 输出均区分本地盘 vs Drive。"""
         cfg, out_dir = _make_project(self.root)
-        # 1. 本地盘任务完成与 Drive 任务完成
-        _push_colab(
-            hid="colab-loc", label="Colab Local", accel="L4", cu_rate=4.8,
-            job_id="job_local_done", job_status="done",
-            artifact_dir="/content/work/runs/job_local_done", t=T0,
-        )
-        _push_colab(
-            hid="colab-drv", label="Colab Drive", accel="L4", cu_rate=4.8,
-            job_id="job_drive_done", job_status="done",
-            artifact_dir="/content/drive/MyDrive/labmon/projects/proj-colab/runs/job_drive_done", t=T0,
-        )
-        snap = _build_with_ephemeral(cfg, out_dir, "colab-loc", t=T0)
-        ST.save_json(PJ.out_dir("proj-colab") / "snapshot.json", snap)
-
-        # waits.job_state：done 态应清晰区分本地盘 vs Drive
-        st_loc = W.job_state(snap, "job_local_done", [])
-        self.assertEqual(st_loc["st"], "done")
-        self.assertIn("容器本地盘", st_loc["text"])
-        self.assertIn("实例销毁即丢失", st_loc["text"])
-
-        st_drv = W.job_state(snap, "job_drive_done", [])
-        self.assertEqual(st_drv["st"], "done")
-        self.assertIn("Google Drive", st_drv["text"])
-        self.assertIn("实例释放后保留", st_drv["text"])
-
-        # api.status：应展示临时实例已完成产物及落盘位置
-        res_st = API.status("proj-colab", glob={"hosts": []}, now=T0)
-        self.assertEqual(res_st["rc"], 0)
-        self.assertIn("临时实例已完成产物", res_st["out"])
-        self.assertIn("容器本地盘", res_st["out"])
-        self.assertIn("Google Drive", res_st["out"])
-
+        self._assert_completed_artifacts(cfg, out_dir)
         # 2. 本地盘任务失败与临期告警：不得误导去云盘续跑，应提醒本地盘易失
         _push_colab(
             hid="colab-fail-loc", label="Colab FailLocal", accel="A100", cu_rate=11.8,
@@ -349,6 +264,39 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("产物落盘：/content/work/runs/j1（容器本地盘", buf.getvalue())
 
+    def _assert_completed_artifacts(self, cfg, out_dir):
+        # 1. 本地盘任务完成与 Drive 任务完成
+        _push_colab(
+            hid="colab-loc", label="Colab Local", accel="L4", cu_rate=4.8,
+            job_id="job_local_done", job_status="done",
+            artifact_dir="/content/work/runs/job_local_done", t=T0,
+        )
+        _push_colab(
+            hid="colab-drv", label="Colab Drive", accel="L4", cu_rate=4.8,
+            job_id="job_drive_done", job_status="done",
+            artifact_dir="/content/drive/MyDrive/labmon/projects/proj-colab/runs/job_drive_done", t=T0,
+        )
+        snap = _build_with_ephemeral(cfg, out_dir, "colab-loc", t=T0)
+        ST.save_json(PJ.out_dir("proj-colab") / "snapshot.json", snap)
+
+        # waits.job_state：done 态应清晰区分本地盘 vs Drive
+        st_loc = W.job_state(snap, "job_local_done", [])
+        self.assertEqual(st_loc["st"], "done")
+        self.assertIn("容器本地盘", st_loc["text"])
+        self.assertIn("实例销毁即丢失", st_loc["text"])
+
+        st_drv = W.job_state(snap, "job_drive_done", [])
+        self.assertEqual(st_drv["st"], "done")
+        self.assertIn("Google Drive", st_drv["text"])
+        self.assertIn("实例释放后保留", st_drv["text"])
+
+        # api.status：应展示临时实例已完成产物及落盘位置
+        res_st = API.status("proj-colab", glob={"hosts": []}, now=T0)
+        self.assertEqual(res_st["rc"], 0)
+        self.assertIn("临时实例已完成产物", res_st["out"])
+        self.assertIn("容器本地盘", res_st["out"])
+        self.assertIn("Google Drive", res_st["out"])
+
     # ---------------- Codex P2 回归用例（5 条全覆盖） ----------------
 
     def test_p2_explicit_no_gpu_job_on_gpu_instance_no_false_idle(self):
@@ -369,17 +317,6 @@ class ColabAlertsTest(unittest.TestCase):
             }, who="alice", who_role="admin", t=T0 + dt)
             snap = _build_with_ephemeral(cfg, out_dir, "colab-nogpu-job", t=T0 + dt)
         self.assertFalse(any(a["key"].startswith("gpu_idle:colab-nogpu-job:") for a in snap["alerts"]))
-
-    def test_p2_local_parent_does_not_shadow_known_drive_subpath(self):
-        """P2-2：客户端未传 --drive-root 仅上报 /content 本地盘时，/content/drive/MyDrive/... 仍须判为 Google Drive。"""
-        only_local = [{"kind": "local", "label": "容器本地盘", "path": "/content", "total_gb": 100.0, "avail_gb": 80.0}]
-        v = EP.artifact_vol("/content/drive/MyDrive/labmon/projects/proj-colab/runs/exp1", only_local)
-        self.assertEqual(v["vol"], "drive")
-        self.assertTrue(v["persistent"])
-        self.assertIn("实例释放后保留", EP.artifact_vol_text("/content/drive/MyDrive/labmon/runs/exp1", only_local))
-        # 本地目录仍判 local
-        v_loc = EP.artifact_vol("/content/work/runs/exp1", only_local)
-        self.assertEqual(v_loc["vol"], "local")
 
     def test_p2_par_mixed_staging_and_running_still_triggers_gpu_idle(self):
         """P2-3：同一实例多路并行一路 staging、另一路 running 且 GPU 0% 满 5 分钟，不得因车道 prep 汇总而误豁免。"""
@@ -449,6 +386,9 @@ class ColabAlertsTest(unittest.TestCase):
         snap_new0 = _build_with_ephemeral(cfg, out_dir, "colab-reuse", t=T0 + 400)
         self.assertFalse(any(a["key"].startswith("gpu_idle:colab-reuse:") for a in snap_new0["alerts"]))
 
+        self._assert_replacement_idle(cfg, out_dir, old_keys)
+
+    def _assert_replacement_idle(self, cfg, out_dir, old_keys):
         # 新实例空转满 5 分钟（t=T0+700）：应生成与旧实例不同的新告警键
         EP.push({
             "project": "proj-colab",
@@ -466,13 +406,6 @@ class ColabAlertsTest(unittest.TestCase):
         new_keys = [a["key"] for a in snap_new5["alerts"] if a["key"].startswith("gpu_idle:colab-reuse:")]
         self.assertEqual(len(new_keys), 1)
         self.assertNotEqual(new_keys[0], old_keys[0], "新实例空转应生成独立告警键，避免被旧实例去重吞掉")
-
-    def test_p2_multi_gpu_spec_prefix_fallback(self):
-        """P2-5：无 cu_rate 时，2xA100 / 2xL4 等多卡前缀规格须命中对应高耗/中耗收紧档。"""
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xA100"}, 15)[0], 5.0)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "4xH100"}, 15)[0], 5.0)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xL4"}, 15)[0], 8.0)
-        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xT4"}, 15)[0], 10.0)
 
     def test_p2_real_overview_busy_m10_does_not_delay_tight_gpu_idle(self):
         """复审 P2-A：走真实 ephemeral.overview_hosts() 注入 m10（10 分钟均值）到全局快照，
@@ -563,22 +496,6 @@ class ColabAlertsTest(unittest.TestCase):
             }, who="alice", who_role="admin", t=T0 + dt)
             snap = _build_with_ephemeral(cfg, out_dir, "colab-q-stage", t=T0 + dt)
         self.assertFalse(any(a["key"].startswith("gpu_idle:colab-q-stage:") for a in snap["alerts"]))
-
-    def test_p2_compact_history_preserves_raw_util_active_pulses_for_ephemeral(self):
-        """复审 P2-2：历史压实须对临时实例按 raw_util=True 保留原始 util 活跃脉冲，避免被残留 m10 盖掉导致误报 gpu_idle。"""
-        rows = [
-            # 同一个 60s 桶内先有 util=90 活跃脉冲、后有 util=0，但 m10 仍高达 50
-            {"t": T0 + 10, "host": "colab-cmp", "ok": True, "util": [90.0], "busy": [55.0]},
-            {"t": T0 + 50, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [50.0]},
-            {"t": T0 + 70, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [45.0]},
-            {"t": T0 + 130, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [40.0]},
-        ]
-        slim = C._compact_history_rows(
-            rows, T0 + 130, keep_s=3600, step=60, gpu_idle_util=5.0,
-            raw_util_hosts=frozenset({"colab-cmp"}),
-        )
-        kept_ts = {r["t"] for r in slim}
-        self.assertIn(T0 + 10, kept_ts, "压实后必须保留临时实例同桶内原始 util=90 的活跃脉冲")
 
     def test_p2_large_interval_still_triggers_tight_gpu_idle(self):
         """复审 P2-3：当项目 interval=180s 时，A100（收紧窗口 300s）连续空转满门槛后仍须正常触发 gpu_idle。"""
@@ -688,14 +605,6 @@ class ColabAlertsTest(unittest.TestCase):
             any(a["key"].startswith("gpu_idle:colab-cpu-hot:") for a in snap["alerts"]),
             f"running 阶段高 CPU + PROGRESS 推进不得压制 gpu_idle：{snap['alerts']}",
         )
-
-    def test_phase_gpu_idle_mode_mixed_parallel_jobs(self):
-        """#786：多路混排只要存在任意 running 要卡任务就绝不豁免；全非 running 且含 postprocess 走硬上限模式。"""
-        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "running"}]), "running")
-        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", [{"phase": "postprocess"}, {"phase": None}]), "running")
-        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "staging"}]), "postprocess")
-        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", []), "postprocess")
-        self.assertEqual(EP.phase_gpu_idle_mode("staging", []), "prep")
 
     def test_postprocess_timer_per_job_not_reset_when_peer_job_ends_or_changes(self):
         """#786 审查回归（P2）：多路并行时任务 A 从 t=0 持续 postprocess，任务 B 处于 staging 并在第 19 分钟结束/换 C，
@@ -839,6 +748,98 @@ class ColabAlertsTest(unittest.TestCase):
         self.assertNotIn("None", a_none["msg"])
         self.assertNotIn("NaN", a_none["page"])
         self.assertIn("低于 5%（剩 1 个任务", a_none["page"])
+
+
+class ColabRulesTest(_ColabFixture, SmallTest):
+    def test_gpu_idle_threshold_tiers_and_caps(self):
+        """验证不同 CU 速率与型号的收紧分档，以及 base_min 更短时不放松。"""
+        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 11.8, "accel": "A100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 4.8, "accel": "L4"}, 15)[0], 8.0)
+        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 1.96, "accel": "T4"}, 15)[0], 10.0)
+        # 未报 cu_rate 时优先读 spec_rates，再按型号兜底
+        eff, rate, desc = EP.gpu_idle_threshold({"accel": "A100"}, 15, spec_rates={"A100": 12.5})
+        self.assertEqual((eff, rate), (5.0, 12.5))
+        self.assertIn("12.5 CU/hr", desc)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "A100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "L4"}, 15)[0], 8.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "T4"}, 15)[0], 10.0)
+        # 项目配置的 gpu_idle_min 比收紧档更短时，取更短值
+        self.assertEqual(EP.gpu_idle_threshold({"cu_rate": 11.8, "accel": "A100"}, 3)[0], 3.0)
+        # 能力声明核对
+        c_eph = CP.host_caps(CP.CAP_PROFILES["colab_ephemeral"].cfg)
+        self.assertTrue(CP.supports(c_eph, "gpu_idle_tight")[0])
+        c_scm = CP.host_caps(CP.CAP_PROFILES["scm_self"].cfg)
+        ok_scm, why_scm = CP.supports(c_scm, "gpu_idle_tight")
+        self.assertFalse(ok_scm)
+        self.assertIn("不按小时/CU 计费", why_scm)
+
+    def test_artifact_vol_unique_classifier(self):
+        """验证 artifact_vol 对挂载点最长前缀、路径边界、Drive、rclone 与本地盘的唯一判定。"""
+        storage = [
+            {"kind": "local", "path": "/content"},
+            {"kind": "cloud", "path": "/content/drive/MyDrive"},
+        ]
+        v_drive = EP.artifact_vol("/content/drive/MyDrive/labmon/projects/p/runs/r1", storage)
+        self.assertEqual(v_drive["vol"], "drive")
+        self.assertTrue(v_drive["persistent"])
+        self.assertIn("实例释放后保留", EP.artifact_vol_text("/content/drive/MyDrive/labmon/r1", storage))
+
+        v_local = EP.artifact_vol("/content/work/runs/r1", storage)
+        self.assertEqual(v_local["vol"], "local")
+        self.assertFalse(v_local["persistent"])
+        self.assertIn("实例销毁即丢失", EP.artifact_vol_text("/content/work/runs/r1", storage))
+
+        # 路径边界：/content/drive2 不得被 /content/drive 误判为 Drive
+        v_edge = EP.artifact_vol("/content/drive2/runs/r1")
+        self.assertEqual(v_edge["vol"], "local")
+
+        # rclone 远端前缀判为 Drive，Windows 盘符 C:\... 不得误判为 rclone
+        self.assertEqual(EP.artifact_vol("gdrive:labmon/projects/p/runs/r1")["vol"], "drive")
+        self.assertEqual(EP.artifact_vol("C:\\work\\runs\\r1")["vol"], "local")
+        self.assertIsNone(EP.artifact_vol(None))
+        self.assertIsNone(EP.artifact_vol("   "))
+
+    def test_p2_local_parent_does_not_shadow_known_drive_subpath(self):
+        """P2-2：客户端未传 --drive-root 仅上报 /content 本地盘时，/content/drive/MyDrive/... 仍须判为 Google Drive。"""
+        only_local = [{"kind": "local", "label": "容器本地盘", "path": "/content", "total_gb": 100.0, "avail_gb": 80.0}]
+        v = EP.artifact_vol("/content/drive/MyDrive/labmon/projects/proj-colab/runs/exp1", only_local)
+        self.assertEqual(v["vol"], "drive")
+        self.assertTrue(v["persistent"])
+        self.assertIn("实例释放后保留", EP.artifact_vol_text("/content/drive/MyDrive/labmon/runs/exp1", only_local))
+        # 本地目录仍判 local
+        v_loc = EP.artifact_vol("/content/work/runs/exp1", only_local)
+        self.assertEqual(v_loc["vol"], "local")
+
+    def test_p2_multi_gpu_spec_prefix_fallback(self):
+        """P2-5：无 cu_rate 时，2xA100 / 2xL4 等多卡前缀规格须命中对应高耗/中耗收紧档。"""
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xA100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "4xH100"}, 15)[0], 5.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xL4"}, 15)[0], 8.0)
+        self.assertEqual(EP.gpu_idle_threshold({"accel": "2xT4"}, 15)[0], 10.0)
+
+    def test_p2_compact_history_preserves_raw_util_active_pulses_for_ephemeral(self):
+        """复审 P2-2：历史压实须对临时实例按 raw_util=True 保留原始 util 活跃脉冲，避免被残留 m10 盖掉导致误报 gpu_idle。"""
+        rows = [
+            # 同一个 60s 桶内先有 util=90 活跃脉冲、后有 util=0，但 m10 仍高达 50
+            {"t": T0 + 10, "host": "colab-cmp", "ok": True, "util": [90.0], "busy": [55.0]},
+            {"t": T0 + 50, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [50.0]},
+            {"t": T0 + 70, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [45.0]},
+            {"t": T0 + 130, "host": "colab-cmp", "ok": True, "util": [0.0], "busy": [40.0]},
+        ]
+        slim = C._compact_history_rows(
+            rows, T0 + 130, keep_s=3600, step=60, gpu_idle_util=5.0,
+            raw_util_hosts=frozenset({"colab-cmp"}),
+        )
+        kept_ts = {r["t"] for r in slim}
+        self.assertIn(T0 + 10, kept_ts, "压实后必须保留临时实例同桶内原始 util=90 的活跃脉冲")
+
+    def test_phase_gpu_idle_mode_mixed_parallel_jobs(self):
+        """#786：多路混排只要存在任意 running 要卡任务就绝不豁免；全非 running 且含 postprocess 走硬上限模式。"""
+        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "running"}]), "running")
+        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", [{"phase": "postprocess"}, {"phase": None}]), "running")
+        self.assertEqual(EP.phase_gpu_idle_mode("running", [{"phase": "postprocess"}, {"phase": "staging"}]), "postprocess")
+        self.assertEqual(EP.phase_gpu_idle_mode("postprocess", []), "postprocess")
+        self.assertEqual(EP.phase_gpu_idle_mode("staging", []), "prep")
 
     def test_gpu_idle_res_summary_edge_nan_bool_and_small_vram(self):
         """#848 单元测试：NaN/inf/bool 等脏值静默跳过，小显存与 3% 边界格式准确。"""

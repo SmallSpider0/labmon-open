@@ -1,7 +1,7 @@
 """labmon/ka.sh（停启 GPU 保活，#105）的测试：几种起法下 running、stop、start 的退出码与进程组；认保活与发信号同一套规则；
 失败的原因写到标准错误；与 worker 的 ka_owned 结论一致（两份：worker 在服务器上跑、不 import 本包，ka.sh 是 shell）。
 
-用真进程（一个只 sleep 的 python 脚本当保活）、真 ps 与 /proc：只在 Linux 上跑（macOS 没有 /proc、flock、setsid、realpath -m；
+用真进程（一个等待信号的 Python 脚本当保活）、真 ps 与 /proc：只在 Linux 上跑（macOS 没有 /proc、flock、setsid、realpath -m；
 CI 在 Linux 上跑）。脚本路径都在临时目录里，ps 扫到的别的进程对不上，不会误停。
 
     python -m unittest tests.test_ka -v
@@ -13,30 +13,35 @@ try:
 except ImportError:
     fcntl = None  # type: ignore[assignment]
 import os
+import select
 import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import worker_module  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 
 KA = Path(__file__).resolve().parent.parent / "labmon" / "ka.sh"
-# 假保活：起一个子进程（DataLoader 那样 fork 出来，命令行与工作目录同父进程），父子都 sleep；TERM 照常退出
-KEEP = """import os, signal, sys, time
-if os.environ.get("KA_CHILD") and os.fork() == 0:
-    pass
+# 假保活：父子各自在装好信号处理器后通知测试，再阻塞到收到退出信号。
+KEEP = """import os, signal, sys
+if os.environ.get("KA_CHILD"):
+    os.fork()
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+if "KA_READY_FD" in os.environ:
+    fd = int(os.environ["KA_READY_FD"])
+    os.write(fd, b"1")
+    os.close(fd)
 while True:
-    time.sleep(0.2)
+    signal.pause()
 """
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "ka.sh 读 /proc/<pid>/cwd、用 flock 与 setsid：只在 Linux 上跑")
-class KaTest(unittest.TestCase):
+class KaTest(LargeTest):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.d = d = Path(self.td.name).resolve()
@@ -68,26 +73,27 @@ class KaTest(unittest.TestCase):
 
     def launch(self, args, cwd, child=False):
         """自己起一个保活（setsid：自成进程组），等它真起来；返回 Popen。"""
-        p = subprocess.Popen(args, cwd=cwd, start_new_session=True, env=dict(os.environ, **({"KA_CHILD": "1"} if child else {})))
-        self.procs.append(p)
-        for _ in range(50):
-            if Path(f"/proc/{p.pid}/cmdline").exists() and Path(f"/proc/{p.pid}/cmdline").read_bytes():
-                break
-            time.sleep(0.05)
-        time.sleep(0.2)
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as ready:
+            with os.fdopen(write_fd, "wb"):
+                env = dict(os.environ, KA_READY_FD=str(write_fd), KA_CHILD="1" if child else "")
+                p = subprocess.Popen(args, cwd=cwd, start_new_session=True, env=env, pass_fds=(write_fd,))
+                self.procs.append(p)
+            for _ in range(2 if child else 1):
+                self.assertTrue(select.select([ready], [], [], 5)[0], "等待假保活就绪超时")
+                self.assertEqual(ready.read(1), b"1", "假保活就绪前已退出")
         return p
 
     def gone(self, pid, s=5.0):
-        end = time.time() + s
-        while time.time() < end:
-            try:
-                st = Path(f"/proc/{pid}/stat").read_text()
-                if st.rsplit(")", 1)[1].split()[0] == "Z":
-                    return True
-            except OSError:
-                return True
-            time.sleep(0.05)
-        return False
+        # ka.sh 拉起的进程并非本测试的直接子进程，pidfd 同样能报告退出（含僵尸）。
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return True
+        try:
+            return bool(select.select([fd], [], [], s)[0])
+        finally:
+            os.close(fd)
 
     def ways(self):
         """几种起法：(说明, 命令行, 工作目录)。都跑同一个保活脚本，只有最后一种不是它。"""
@@ -129,13 +135,9 @@ class KaTest(unittest.TestCase):
 
     def test_mixed_group_only_matched(self):
         """同一进程组里还有别的程序（如包着保活的 shell）：只给认出来的保活进程发信号，组里别的进程不动。"""
-        sh = subprocess.Popen(["bash", "-c", f'"{sys.executable}" train_keep_alive.py & sleep 30; wait'], cwd=self.d / "kad", start_new_session=True)
-        self.procs.append(sh)
-        for _ in range(50):
-            r = self.ka("running")
-            if r.returncode == 0:
-                break
-            time.sleep(0.1)
+        sh = self.launch(["bash", "-c", f'"{sys.executable}" train_keep_alive.py & sleep 30; wait'], self.d / "kad")
+        r = self.ka("running")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.split(), [str(sh.pid)])
         self.assertEqual(self.ka("stop").returncode, 0)
         self.assertEqual(self.ka("running").returncode, 1)

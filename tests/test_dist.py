@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import no_git_env, skip_on_windows  # noqa: E402
+from tests.sizes import LargeTest  # noqa: E402
 from labmon import dist  # noqa: E402
 
 
@@ -33,7 +34,7 @@ name: lab-experiments
 """
 
 
-class GitEnvTest(unittest.TestCase):
+class GitEnvTest(LargeTest):
     def test_setup_ignores_inherited_git_env(self):
         """带着 GIT_DIR、GIT_WORK_TREE 跑整套测试（在 worktree 里 export 过）：建临时仓库的 git 不能改到那个仓库。诱饵是临时仓库，不拿真仓库试。"""
         with tempfile.TemporaryDirectory() as td:
@@ -97,7 +98,7 @@ class GitEnvTest(unittest.TestCase):
             self.assertEqual(before, ((decoy / ".git/config").read_text(encoding="utf-8"), git("rev-parse", "HEAD"), git("status", "--porcelain")))
 
 
-class ClientDistTest(unittest.TestCase):
+class ClientDistTest(LargeTest):
     _tpl_tmp: tempfile.TemporaryDirectory | None = None
     _tpl_root: Path | None = None
     _tpl_repo: Path | None = None
@@ -285,41 +286,7 @@ class ClientDistTest(unittest.TestCase):
         self.assertEqual(dist.client_status("0" * 40, current, minimum), "unknown")
 
     def test_install_update_and_failed_install(self):
-        self._use_writable_repo()
-        home = self.root / "home with spaces"
-        config = home / ".config/labmon"
-        config.mkdir(parents=True)
-        (config / "client.toml").write_text("# 保留\n")
-        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), PYTHON=sys.executable)
-        fixed, old = home / "data/labmon/bin/labmon", home / ".local/bin/labmon"
-        old.parent.mkdir(parents=True)
-        old.write_text("旧安装")
-        (home / ".claude").mkdir()                     # 装了 Claude Code：建 skill 入口
-        codex = home / ".agents/skills/lab-experiments"
-        codex.parent.mkdir(parents=True)
-        codex.symlink_to(self.skill)                   # 指向仓库的软链：不覆盖、只提示
-        name, script = dist.install_sh("https://tx.example/labmon/", b"private", True, self.commit)
-        f = self.root / name
-        f.write_text(script)
-        out = subprocess.run(["sh", str(f)], env=env, capture_output=True, check=True, text=True).stdout
-        claude = home / ".claude/skills/lab-experiments"
-        entry = home / "data/labmon/skills/lab-experiments"
-        self.assertEqual(entry, claude.readlink())
-        self.assertEqual(SKILL_MD, (claude / "SKILL.md").read_text())
-        self.assertTrue(str(entry.resolve()).startswith(str(home / "data/labmon/versions" / self.commit)))
-        self.assertTrue((claude / "../../docs/api.md").resolve().is_file())   # SKILL 里的相对链接打得开
-        self.assertEqual(self.skill, codex.readlink())
-        self.assertIn(f"已把 skill 装到 {claude}", out)
-        self.assertIn(f"{codex} 已有（指向 {self.skill}），没改", out)
-        self.assertEqual("# 保留\n", (config / "client.toml").read_text())
-        new_config = (config / "client.toml.new").read_text()
-        self.assertIn('url = "https://tx.example/labmon"', new_config)
-        self.assertIn("# cert =", new_config)
-        self.assertNotIn("ca =", new_config)
-        self.assertEqual("旧安装", old.read_text())
-        self.assertTrue(fixed.is_symlink())
-        original = fixed.resolve()
-
+        config, env, entry, claude, fixed, original = self._install_initial_client()
         (self.package / "next.txt").touch()
         (self.skill / "SKILL.md").write_text(SKILL_MD.replace("挂 wait。", "挂 wait，换版本后重读。"))
         (self.skill / "alerts.md").write_text("# 告警\n")
@@ -365,17 +332,7 @@ class ClientDistTest(unittest.TestCase):
                 self.assertEqual(3, failed.returncode, failed.stderr)
                 self.assertEqual(original, fixed.resolve())
                 response["data"] = wheel
-                self.assertEqual(SKILL_MD, (claude / "SKILL.md").read_text())    # 没装成：skill 也留在原来那版
-                succeeded = update()
-                self.assertEqual(0, succeeded.returncode, succeeded.stderr)
-                self.assertIn("skill 已更新", succeeded.stdout)
-                self.assertIn("改了 SKILL.md「跑和盯」、新增 alerts.md", succeeded.stdout)
-                self.assertIn(str(entry / "SKILL.md"), succeeded.stdout)
-                self.assertIn(str(entry / "alerts.md"), succeeded.stdout)
-                self.assertIn("精简变更摘要", succeeded.stdout)
-                self.assertIn("[SKILL.md「跑和盯」] + 挂 wait，换版本后重读。", succeeded.stdout)
-                self.assertNotIn("「红线」", succeeded.stdout)
-                self.assertIn("换版本后重读", (claude / "SKILL.md").read_text())
+                self._assert_updated_skill(claude, update, entry)
             finally:
                 server.shutdown()
                 thread.join()
@@ -383,6 +340,56 @@ class ClientDistTest(unittest.TestCase):
         self.assertIn(next_commit, str(entry.resolve()))
         self.assertEqual(entry, claude.readlink())
         self.assertTrue(original.is_file())
+
+    def _install_initial_client(self):
+        self._use_writable_repo()
+        home = self.root / "home with spaces"
+        config = home / ".config/labmon"
+        config.mkdir(parents=True)
+        (config / "client.toml").write_text("# 保留\n")
+        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"), PYTHON=sys.executable)
+        fixed, old = home / "data/labmon/bin/labmon", home / ".local/bin/labmon"
+        old.parent.mkdir(parents=True)
+        old.write_text("旧安装")
+        (home / ".claude").mkdir()                     # 装了 Claude Code：建 skill 入口
+        codex = home / ".agents/skills/lab-experiments"
+        codex.parent.mkdir(parents=True)
+        codex.symlink_to(self.skill)                   # 指向仓库的软链：不覆盖、只提示
+        name, script = dist.install_sh("https://tx.example/labmon/", b"private", True, self.commit)
+        f = self.root / name
+        f.write_text(script)
+        out = subprocess.run(["sh", str(f)], env=env, capture_output=True, check=True, text=True).stdout
+        claude = home / ".claude/skills/lab-experiments"
+        entry = home / "data/labmon/skills/lab-experiments"
+        self.assertEqual(entry, claude.readlink())
+        self.assertEqual(SKILL_MD, (claude / "SKILL.md").read_text())
+        self.assertTrue(str(entry.resolve()).startswith(str(home / "data/labmon/versions" / self.commit)))
+        self.assertTrue((claude / "../../docs/api.md").resolve().is_file())   # SKILL 里的相对链接打得开
+        self.assertEqual(self.skill, codex.readlink())
+        self.assertIn(f"已把 skill 装到 {claude}", out)
+        self.assertIn(f"{codex} 已有（指向 {self.skill}），没改", out)
+        self.assertEqual("# 保留\n", (config / "client.toml").read_text())
+        new_config = (config / "client.toml.new").read_text()
+        self.assertIn('url = "https://tx.example/labmon"', new_config)
+        self.assertIn("# cert =", new_config)
+        self.assertNotIn("ca =", new_config)
+        self.assertEqual("旧安装", old.read_text())
+        self.assertTrue(fixed.is_symlink())
+        original = fixed.resolve()
+        return config, env, entry, claude, fixed, original
+
+    def _assert_updated_skill(self, claude, update, entry):
+        self.assertEqual(SKILL_MD, (claude / "SKILL.md").read_text())    # 没装成：skill 也留在原来那版
+        succeeded = update()
+        self.assertEqual(0, succeeded.returncode, succeeded.stderr)
+        self.assertIn("skill 已更新", succeeded.stdout)
+        self.assertIn("改了 SKILL.md「跑和盯」、新增 alerts.md", succeeded.stdout)
+        self.assertIn(str(entry / "SKILL.md"), succeeded.stdout)
+        self.assertIn(str(entry / "alerts.md"), succeeded.stdout)
+        self.assertIn("精简变更摘要", succeeded.stdout)
+        self.assertIn("[SKILL.md「跑和盯」] + 挂 wait，换版本后重读。", succeeded.stdout)
+        self.assertNotIn("「红线」", succeeded.stdout)
+        self.assertIn("换版本后重读", (claude / "SKILL.md").read_text())
 
     def test_install_prunes_old_versions(self):
         # 装好新版、切换入口后删掉没有入口指着的旧版本目录（#18）；切换前那版（别的会话里还在跑的旧 wait 要跑完这一轮）与当前进程这版留着
@@ -411,10 +418,12 @@ class ClientDistTest(unittest.TestCase):
         _, run_pkg = version(running)
         shutil.copytree(Path(dist.__file__).parent, run_pkg, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "_build.py"))
         (run_pkg / "_build.py").write_text(f'COMMIT = "{running}"\n')
-        holder = subprocess.Popen([sys.executable, "-c", "import sys, time\nfrom labmon import dist\ndist.hold_version()\nprint('held', flush=True)\ntime.sleep(30)\n"],
-                                  cwd=str(self.root), stdout=subprocess.PIPE, text=True,
+        holder = subprocess.Popen([sys.executable, "-c", "import sys\nfrom labmon import dist\ndist.hold_version()\nprint('held', flush=True)\nsys.stdin.read()\n"],
+                                  cwd=str(self.root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                   env=dict(os.environ, PYTHONPATH=str(run_pkg.parent), XDG_DATA_HOME=str(data)))
         self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdin.close)
+        self.addCleanup(holder.stdout.close)
         self.addCleanup(holder.kill)
         self.assertEqual("held", holder.stdout.readline().strip())
         with patch.dict(os.environ, {"HOME": str(home), "XDG_DATA_HOME": str(data)}), patch.object(dist, "HERE", pkg):
@@ -571,6 +580,9 @@ class ClientDistTest(unittest.TestCase):
         self.assertTrue(cut_chars[0].endswith("…"), cut_chars)
         self.assertIn("已省略，请重读上述文件全文", cut_chars[-1])
 
+        self._assert_indent_and_missing_dirs(old, new)
+
+    def _assert_indent_and_missing_dirs(self, old, new):
         # 仅改缩进并伴随删行时，精准报删除行、不误报未改行
         ind_old, ind_new = self.root / "ind-old", self.root / "ind-new"
         for d in (ind_old, ind_new):
@@ -623,6 +635,9 @@ class ClientDistTest(unittest.TestCase):
             body = line.split("] + ", 1)[1]
             self.assertLessEqual(len(body), dist.SKILL_SUMMARY_LINE_CHARS, body)
 
+        self._assert_adjacent_edits(prefix)
+
+    def _assert_adjacent_edits(self, prefix):
         # 紧邻多行 replace hunk 中两条同前缀超长规则同时尾部修改（防集合截断碰撞吞并）
         adj_old, adj_new = self.root / "long-adj-old", self.root / "long-adj-new"
         for d in (adj_old, adj_new):
@@ -793,43 +808,46 @@ class ClientDistTest(unittest.TestCase):
             self.assertIsNotNone(hint0)
             self.assertIn("--force-skill", hint0)
 
-            # 默认 ensure_skill：自动补建 claude、自动修复 agents 断链；gemini 旧副本不覆盖并输出醒目告警
-            notes = dist.ensure_skill()
-            self.assertEqual(entry, (home / ".claude/skills/lab-experiments").readlink())
-            self.assertEqual(entry, agents.readlink())
-            self.assertTrue(any("已自动修复断链" in n and str(agents) in n for n in notes))
-            self.assertTrue(any("告警" in n and str(gemini) in n and "--force-skill" in n for n in notes))
-            self.assertFalse(gemini.is_symlink())
+            self._assert_skill_repairs(entry, home, agents, gemini, M)
 
-            st1 = dist.skill_status()
-            self.assertFalse(st1["ok"])
-            self.assertEqual(st1["fixed"]["status"], "ok")
-            by_path1 = {x["path"]: x["status"] for x in st1["entries"]}
-            self.assertEqual(by_path1[str(home / ".claude/skills/lab-experiments")], "ok")
-            self.assertEqual(by_path1[str(agents)], "ok")
-            self.assertEqual(by_path1[str(gemini)], "stale_copy")
+    def _assert_skill_repairs(self, entry, home, agents, gemini, M):
+        # 默认 ensure_skill：自动补建 claude、自动修复 agents 断链；gemini 旧副本不覆盖并输出醒目告警
+        notes = dist.ensure_skill()
+        self.assertEqual(entry, (home / ".claude/skills/lab-experiments").readlink())
+        self.assertEqual(entry, agents.readlink())
+        self.assertTrue(any("已自动修复断链" in n and str(agents) in n for n in notes))
+        self.assertTrue(any("告警" in n and str(gemini) in n and "--force-skill" in n for n in notes))
+        self.assertFalse(gemini.is_symlink())
 
-            # labmon skill sync --force：一键覆盖旧静态副本指向当前固定入口
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc = M.main(["skill", "sync", "--force"])
-            self.assertEqual(rc, 0)
-            self.assertIn("已强制覆盖", buf.getvalue())
-            self.assertTrue(gemini.is_symlink())
-            self.assertEqual(entry, gemini.readlink())
-            self.assertEqual(SKILL_MD, (gemini / "SKILL.md").read_text())
+        st1 = dist.skill_status()
+        self.assertFalse(st1["ok"])
+        self.assertEqual(st1["fixed"]["status"], "ok")
+        by_path1 = {x["path"]: x["status"] for x in st1["entries"]}
+        self.assertEqual(by_path1[str(home / ".claude/skills/lab-experiments")], "ok")
+        self.assertEqual(by_path1[str(agents)], "ok")
+        self.assertEqual(by_path1[str(gemini)], "stale_copy")
 
-            st2 = dist.skill_status()
-            self.assertTrue(st2["ok"])
-            self.assertIsNone(dist.skill_problem_hint(st2))
+        # labmon skill sync --force：一键覆盖旧静态副本指向当前固定入口
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            rc = M.main(["skill", "sync", "--force"])
+        self.assertEqual(rc, 0)
+        self.assertIn("已强制覆盖", buf.getvalue())
+        self.assertTrue(gemini.is_symlink())
+        self.assertEqual(entry, gemini.readlink())
+        self.assertEqual(SKILL_MD, (gemini / "SKILL.md").read_text())
 
-            # 固定入口目标缺少 SKILL.md 时体检为 no_skill
-            empty_dir = self.root / "empty-skill"
-            empty_dir.mkdir()
-            entry.unlink()
-            entry.symlink_to(empty_dir)
-            st3 = dist.skill_status()
-            self.assertEqual(st3["fixed"]["status"], "no_skill")
+        st2 = dist.skill_status()
+        self.assertTrue(st2["ok"])
+        self.assertIsNone(dist.skill_problem_hint(st2))
+
+        # 固定入口目标缺少 SKILL.md 时体检为 no_skill
+        empty_dir = self.root / "empty-skill"
+        empty_dir.mkdir()
+        entry.unlink()
+        entry.symlink_to(empty_dir)
+        st3 = dist.skill_status()
+        self.assertEqual(st3["fixed"]["status"], "no_skill")
 
     def test_update_prints_skill_status_and_force_skill_flag(self):
         """#335：labmon update 结尾显式打印各客户端 skill 入口体检结果，并支持 --force-skill。"""
@@ -939,17 +957,7 @@ class ClientDistTest(unittest.TestCase):
 
         requests = []
 
-        class Board(BaseHTTPRequestHandler):
-            def do_GET(self):
-                requests.append(self.path)
-                authorized = self.headers.get("Authorization") == "Bearer test-token"
-                self.send_response(200 if authorized else 401)
-                self.end_headers()
-                if authorized:
-                    self.wfile.write(b'{"hosts": []}')
-
-            def log_message(self, *_args):
-                pass
+        Board = self._host_list_server(requests)
 
         home = self.root / "home"
         home.mkdir()
@@ -995,44 +1003,61 @@ raise SystemExit(main(["host", "list"]))
 """
                     return subprocess.run([str(python), "-Ic", command], env=env, capture_output=True, text=True, timeout=25)
 
-                hint = install(None)
-                self.assertIn("未附 CA", hint)
-                self.assertIn("向看板管理员领取", hint)
-                self.assertIn(str(config), hint)
-                self.assertNotIn("ca", tomllib.loads(config.read_text())["servers"][0])
-                failed = connect(fast_fail=True)
-                self.assertEqual(2, failed.returncode, failed.stderr)
-                self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
-                self.assertIn("向看板管理员要签发内网入口证书的 CA 公钥", failed.stderr)    # 装好以后连不上时也说清向谁要哪张、写到哪（#96）
-                self.assertIn(str(config), failed.stderr)
-                self.assertEqual([], requests)
-
-                hint = install(None)
-                self.assertIn(str(config.with_suffix(".toml.new")), hint)
-                self.assertIn("合并", hint)
-                config.unlink()
-                pem = (certs / "ca.crt").read_bytes()
-                self.assertNotIn("未附 CA", install(pem))
-                cert = tomllib.loads(config.read_text())["servers"][0]["ca"]
-                saved = home / cert.removeprefix("~/")
-                self.assertEqual(pem, saved.read_bytes())
-                unauthenticated = connect()
-                self.assertEqual(3, unauthenticated.returncode, unauthenticated.stderr)
-                self.assertIn("labmon login", unauthenticated.stderr)
-                self.assertEqual(["/api/hosts"], requests)
-                config.with_name("client.token").write_text("test-token\n")
-                authenticated = strict_connect()
-                self.assertEqual(0, authenticated.returncode, authenticated.stderr)
-                self.assertEqual(["/api/hosts"] * 2, requests)
-
-                saved.write_bytes((certs / "other.crt").read_bytes())
-                failed = connect(fast_fail=True)
-                self.assertEqual(2, failed.returncode, failed.stderr)
-                self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
-                self.assertEqual(["/api/hosts"] * 2, requests)
+                self._assert_first_connection(install, config, connect, requests, certs, home, strict_connect)
             finally:
                 server.shutdown()
                 thread.join()
+
+    def _assert_first_connection(self, install, config, connect, requests, certs, home, strict_connect):
+        hint = install(None)
+        self.assertIn("未附 CA", hint)
+        self.assertIn("向看板管理员领取", hint)
+        self.assertIn(str(config), hint)
+        self.assertNotIn("ca", tomllib.loads(config.read_text())["servers"][0])
+        failed = connect(fast_fail=True)
+        self.assertEqual(2, failed.returncode, failed.stderr)
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
+        self.assertIn("向看板管理员要签发内网入口证书的 CA 公钥", failed.stderr)    # 装好以后连不上时也说清向谁要哪张、写到哪（#96）
+        self.assertIn(str(config), failed.stderr)
+        self.assertEqual([], requests)
+
+        hint = install(None)
+        self.assertIn(str(config.with_suffix(".toml.new")), hint)
+        self.assertIn("合并", hint)
+        config.unlink()
+        pem = (certs / "ca.crt").read_bytes()
+        self.assertNotIn("未附 CA", install(pem))
+        cert = tomllib.loads(config.read_text())["servers"][0]["ca"]
+        saved = home / cert.removeprefix("~/")
+        self.assertEqual(pem, saved.read_bytes())
+        unauthenticated = connect()
+        self.assertEqual(3, unauthenticated.returncode, unauthenticated.stderr)
+        self.assertIn("labmon login", unauthenticated.stderr)
+        self.assertEqual(["/api/hosts"], requests)
+        config.with_name("client.token").write_text("test-token\n")
+        authenticated = strict_connect()
+        self.assertEqual(0, authenticated.returncode, authenticated.stderr)
+        self.assertEqual(["/api/hosts"] * 2, requests)
+
+        saved.write_bytes((certs / "other.crt").read_bytes())
+        failed = connect(fast_fail=True)
+        self.assertEqual(2, failed.returncode, failed.stderr)
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr)
+        self.assertEqual(["/api/hosts"] * 2, requests)
+
+    def _host_list_server(self, requests):
+        class Board(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                authorized = self.headers.get("Authorization") == "Bearer test-token"
+                self.send_response(200 if authorized else 401)
+                self.end_headers()
+                if authorized:
+                    self.wfile.write(b'{"hosts": []}')
+
+            def log_message(self, *_args):
+                pass
+        return Board
 
     @unittest.skipUnless(shutil.which("openssl"), "要 openssl 生成测试 CA")
     def test_dual_entry_order_ca_and_validation(self):
@@ -1088,6 +1113,9 @@ raise SystemExit(main(["host", "list"]))
         self.assertEqual(["https://tx.example/labmon"], [s["url"] for s in tomllib.loads(extract_toml(single_pub))["servers"]])
         self.assertNotIn("<<'LABMON_CA'", single_pub)
 
+        self._assert_invalid_peers()
+
+    def _assert_invalid_peers(self):
         # peer_base 校验：公网必须 https、路径不能含 ..
         for bad_peer, is_pub in (
             ("http://tx.example", False),
@@ -1291,6 +1319,11 @@ raise SystemExit(main(["host", "list"]))
             env={**env, "PYTHONPATH": str(repo_root)}, capture_output=True, text=True, check=True,
         )
         self.assertEqual(win_probe.returncode, 0)
+        self._check_win_launchers()
+        self._check_win_skill_copy()
+        self._check_win_config()
+
+    def _check_win_launchers(self):
         # dist.resolve_fixed 解析 Windows 历史 .cmd 与新版原生 .exe 固定入口均返回实际版本可执行文件
         fake_exe = self.root / "versions" / self.commit / "Scripts" / "labmon.exe"
         fake_exe.parent.mkdir(parents=True, exist_ok=True)
@@ -1334,6 +1367,8 @@ raise SystemExit(main(["host", "list"]))
                 dist._install_win_entry(locked_dir, fake_exe)
         self.assertFalse((locked_dir / "labmon.cmd").exists(), "旧 exe 仍在时不应写入被遮蔽的 labmon.cmd")
         self.assertEqual(dist.resolve_fixed(locked_dir / "labmon.exe"), old_exe.resolve())
+
+    def _check_win_skill_copy(self):
         # 未检测到任何 AI 客户端时，skill_status_lines 列出 ~/.cursor 并提醒 labmon skill sync
         empty_home = self.root / "empty_ai_home"
         empty_home.mkdir()
@@ -1385,6 +1420,8 @@ raise SystemExit(main(["host", "list"]))
             st_drift = dist.skill_status()
             self.assertFalse(st_drift["ok"])
             self.assertEqual(st_drift["entries"][0]["status"], "stale_copy")
+
+    def _check_win_config(self):
         # 模拟 Windows 无 os.fchmod：write_atomic(..., mode=0o600) 与 upsert_client_toml 正常写入
         import types
         from labmon import state as ST
@@ -1455,6 +1492,22 @@ raise SystemExit(main(["host", "list"]))
         claude_link.symlink_to(fixed)
         orig_exists = Path.exists
 
+        self._assert_broken_links(claude_link, fixed, err_448, orig_exists, err_perm)
+        # 3) _entry_state：非软链 NTFS Junction（is_symlink=False）上 is_dir() 抛 OSError -> broken + error
+        bad_junc = home / ".agents/skills/lab-experiments"
+        bad_junc.mkdir()
+        orig_is_dir = Path.is_dir
+
+        def bad_junc_is_dir(p):
+            if p == bad_junc:
+                raise err_448
+            return orig_is_dir(p)
+
+        win_copy = self._assert_unreadable_dirs(bad_junc_is_dir, bad_junc, fixed, home, err_perm, claude_link, err_448, orig_is_dir)
+        self._assert_link_repair(win_copy, claude_link, home, data, bad_junc_is_dir, src, fixed, err_448, orig_exists, bad_junc)
+        self._assert_probe_errors(fixed, src, bad_junc, err_448)
+
+    def _assert_broken_links(self, claude_link, fixed, err_448, orig_exists, err_perm):
         def bad_exists(p):
             if p == claude_link:
                 raise err_448
@@ -1479,16 +1532,7 @@ raise SystemExit(main(["host", "list"]))
         self.assertEqual(st["status"], "broken")
         self.assertIn("权限不足", st["error"])
 
-        # 3) _entry_state：非软链 NTFS Junction（is_symlink=False）上 is_dir() 抛 OSError -> broken + error
-        bad_junc = home / ".agents/skills/lab-experiments"
-        bad_junc.mkdir()
-        orig_is_dir = Path.is_dir
-
-        def bad_junc_is_dir(p):
-            if p == bad_junc:
-                raise err_448
-            return orig_is_dir(p)
-
+    def _assert_unreadable_dirs(self, bad_junc_is_dir, bad_junc, fixed, home, err_perm, claude_link, err_448, orig_is_dir):
         with patch.object(Path, "is_dir", bad_junc_is_dir):
             st = dist._entry_state(bad_junc, fixed)
         self.assertEqual(st["status"], "broken")
@@ -1517,7 +1561,9 @@ raise SystemExit(main(["host", "list"]))
             found = dist._skill_entries()
         self.assertNotIn(claude_link, found)
         self.assertIn(win_copy, found)
+        return win_copy
 
+    def _assert_link_repair(self, win_copy, claude_link, home, data, bad_junc_is_dir, src, fixed, err_448, orig_exists, bad_junc):
         # 6) _link_skill：单入口 OSError 隔离——软链 exists() 抛 OSError 按断链自动修复，非软链坏装入点输出可读提示并继续同步其余入口
         shutil.rmtree(win_copy)
         claude_link.unlink()
@@ -1547,6 +1593,7 @@ raise SystemExit(main(["host", "list"]))
         self.assertTrue(any("无法访问" in n and str(bad_junc) in n and "无法遍历不受信任的装入点" in n for n in notes))
         self.assertEqual(win_copy.readlink(), fixed)
 
+    def _assert_probe_errors(self, fixed, src, bad_junc, err_448):
         # 7) skill_status_lines / skill_problem_hint 透出简短 error 原因，且外层对意外 OSError 兜底不抛出
         sample = {
             "fixed": {"path": str(fixed), "status": "ok", "target": str(src)},

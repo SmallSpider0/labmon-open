@@ -15,7 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import fixtures  # noqa: F401  测试环境（不弹通知、LABMON_NO_HOSTCHECK）
+import fixtures
+from tests.sizes import LargeTest, MediumTest, SmallTest  # noqa: E402
 
 from labmon import hostcheck as HC
 from labmon.records import EVENT_KINDS, records
@@ -52,15 +53,11 @@ def item(uid: str, sec: bool = False, title: str | None = None) -> dict:
     return {"id": uid, "title": title or f"更新 {uid}", "kb": "5050505", "sec": sec, "driver": False}
 
 
-class Base(unittest.TestCase):
+class _HostcheckFixture:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        d = Path(self.tmp.name)
-        self.addCleanup(self.tmp.cleanup)
-        env = mock.patch.dict(os.environ, {"LABMON_STATE": str(d / "state")})
-        env.start()
-        self.addCleanup(env.stop)
-        os.environ.pop("LABMON_NO_HOSTCHECK", None)
+        self.d = d = fixtures.isolated(self, reset_overview=True)
+        env = {k: v for k, v in os.environ.items() if k != "LABMON_NO_HOSTCHECK"}
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         interop = d / "WSLInterop-late"
         interop.write_text("enabled\n")
         self.patch("INTEROP", (d / "WSLInterop", interop))
@@ -90,10 +87,10 @@ class Base(unittest.TestCase):
         return set(HC.view(t)["warn"])
 
 
-class EnableTest(Base):
+class EnableTest(_HostcheckFixture, SmallTest):
     def test_not_wsl_does_nothing(self):
         """没有 WSL interop（笔记本、普通 Linux、CI）：不启用，不调 powershell.exe，快照里没有这张卡。"""
-        d = Path(self.tmp.name)
+        d = self.d
         self.patch("INTEROP", (d / "nope1", d / "nope2"))
         self.patch("run_ps", mock.Mock(side_effect=AssertionError("不该调 powershell.exe")))
         self.patch("read_wsl", mock.Mock(side_effect=AssertionError("不该读 WSL")))
@@ -103,7 +100,7 @@ class EnableTest(Base):
         self.assertFalse((HC._file()).exists())
 
     def test_wsl_interop_either_name(self):
-        d = Path(self.tmp.name)
+        d = self.d
         self.assertTrue(HC.enabled())                        # 只有 WSLInterop-late（开了 systemd 的新版 WSL）
         self.patch("INTEROP", (d / "WSLInterop-late", d / "nope"))
         self.assertTrue(HC.enabled())
@@ -118,7 +115,7 @@ class EnableTest(Base):
         self.assertIn('os.environ["LABMON_NO_HOSTCHECK"] = "1"', Path(fixtures.__file__).read_text(encoding="utf-8"))
 
 
-class ThresholdTest(Base):
+class ThresholdTest(_HostcheckFixture, SmallTest):
     def test_uptime_over_30_days(self):
         self.win = win(boot=T0 - 30 * DAY_S)
         self.assertNotIn("uptime", self.warn(T0))
@@ -258,7 +255,7 @@ class ThresholdTest(Base):
         self.assertFalse(HC.view(T0 + 120)["au"]["manual"])                # 没有组策略：Windows 缺省自动装
 
 
-class SendTest(Base):
+class SendTest(_HostcheckFixture, MediumTest):
     def setUp(self):
         super().setUp()
         self.win = win(boot=at(1, 9) - 40 * DAY_S)                         # 开机 40 天：一直成立
@@ -328,7 +325,7 @@ class SendTest(Base):
         self.assertEqual(self.tick(at(10, 15)), [])                        # 同一天不再推
 
 
-class UpdateSourceTest(Base):
+class UpdateSourceTest(_HostcheckFixture, SmallTest):
     def test_search_every_six_hours(self):
         self.upd = upd(item("a"))
         self.tick(T0)
@@ -400,7 +397,7 @@ class UpdateSourceTest(Base):
             self.assertTrue((HC.WU_SCRIPT.parent / f).read_bytes().startswith(b"\xef\xbb\xbf"), f)
 
 
-class ReadTest(unittest.TestCase):
+class ReadTest(SmallTest):
     def test_run_ps_full_path_encoded(self):
         """powershell.exe 用全路径（appendWindowsPath=false），脚本经 -EncodedCommand（UTF-16LE base64），cwd 在 /mnt/c；输出带 BOM 也认。"""
         seen = {}
@@ -455,7 +452,7 @@ class ReadTest(unittest.TestCase):
             self.assertIn("bus", err)
 
 
-class SnapshotTest(Base):
+class SnapshotTest(_HostcheckFixture, LargeTest):
     def test_overview_snapshot_carries_view(self):
         from labmon import overview as O
         self.tick(T0)
@@ -464,6 +461,8 @@ class SnapshotTest(Base):
         with mock.patch.dict(os.environ, {"LABMON_NO_HOSTCHECK": "1"}):
             self.assertIsNone(O.collect([], use_ssh=False)["hostcheck"])
 
+
+class HostcheckViewTest(_HostcheckFixture, SmallTest):
     def test_view_shape(self):
         self.tick(T0)
         v = HC.view(T0)
@@ -478,7 +477,7 @@ class SnapshotTest(Base):
         self.assertEqual(v["warn"], {})
 
 
-class CliTest(Base):
+class CliTest(_HostcheckFixture, MediumTest):
     def test_cli_prints_and_does_not_push(self):
         self.win = win(boot=T0 - 40 * DAY_S)
         self.upd = upd(item("k1", sec=True, title="2026-11 安全更新"))
@@ -492,8 +491,10 @@ class CliTest(Base):
         self.assertIn("会提醒", text)
         self.assertEqual(len(self.tick(at(10, 11))), 1)                    # 命令行跑过不算已发
 
+
+class CliOutsideWslTest(_HostcheckFixture, SmallTest):
     def test_cli_not_wsl(self):
-        d = Path(self.tmp.name)
+        d = self.d
         self.patch("INTEROP", (d / "x", d / "y"))
         with mock.patch("builtins.print"):
             self.assertEqual(HC.cli(), 1)

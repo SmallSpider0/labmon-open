@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tests import _repo_scan as SCAN  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from tests._repo_scan import (  # noqa: E402
     py_code_lines as _py_code_lines,
     strip_js_html_comments as _strip_js_html_comments,
@@ -98,7 +99,7 @@ def check_ratchet(actual: dict[str, dict[str, int]], baseline: dict[str, dict[st
     return errors
 
 
-class CapsRatchetTest(unittest.TestCase):
+class CapsRatchetTest(SmallTest):
     """防回退棘轮与工作流静态契约校验。"""
 
     def test_baseline_schema_valid(self):
@@ -114,16 +115,6 @@ class CapsRatchetTest(unittest.TestCase):
                 self.assertIn(key, PATTERNS, f"未知模式键：{key}")
                 self.assertIsInstance(val, int)
                 self.assertGreaterEqual(val, 0)
-
-    def test_ratchet_no_regressions(self):
-        baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["files"]
-        actual = scan_repo(ROOT)
-        errors = check_ratchet(actual, baseline)
-        self.assertEqual(
-            errors,
-            [],
-            "检测到新增旧主机类别条件判断（违反 #690 U1 棘轮红线）：\n  - " + "\n  - ".join(errors),
-        )
 
     def test_ratchet_scanner_semantics(self):
         # 1. Python 注释与 docstring 不应触发计数，真实代码行必须触发
@@ -187,6 +178,17 @@ if (h.ephemeral && isColabHost(h) && !cur.member_auto) {
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("labmon/caps.py", readme, "README.md 模块列表未登记 labmon/caps.py")
 
+
+class CapsSourceScanTest(LargeTest):
+    def test_ratchet_no_regressions(self):
+        baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["files"]
+        actual = scan_repo(ROOT)
+        errors = check_ratchet(actual, baseline)
+        self.assertEqual(
+            errors,
+            [],
+            "检测到新增旧主机类别条件判断（违反 #690 U1 棘轮红线）：\n  - " + "\n  - ".join(errors),
+        )
 
 if __name__ == "__main__":
     unittest.main()
