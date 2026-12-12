@@ -331,6 +331,23 @@ module.exports = function register(ctx) {
     const F = mkCtx(ovSrc, OV, {hash: "#/p/proj-b/manage", filename: "overview.js", protocol: "file:"});
     run(F, "render(true)"); ok(!run(F, 'document.getElementById("drwp").innerHTML').includes("data-reg"), "file:// 打开的离线页不该有搬、移除");
   });
+  t("reg", "共享盘主机失联时，旧车道在跑记录不阻断「不用这台」，实时运行状态仍阻断", () => {
+    const b = run(O, `(() => {
+      const x = D.regs.find(r => r.host === "srv-a");
+      const h = D.hosts.find(r => r.id === x.host);
+      const q = x.queues.find(q => q.project === "proj-b");
+      const p = {id: "proj-b", lanes: [{host: x.host, root: q.root, queue: q.jobs, run: 1, stale: true}]};
+      const st = h.status;
+      try {
+        h.status = null;
+        const stale = regHostBtns({...x, stale: true}, [q], p);
+        h.status = {running: [{root: q.root, queue: q.jobs}]};
+        return [stale, regHostBtns({...x, stale: true}, [q], p)];
+      } finally { h.status = st; }
+    })()`);
+    ok(!/data-reg="rm"[^>]* disabled/.test(b[0]), "旧车道在跑记录不该置灰");
+    ok(/data-reg="rm"[^>]* disabled/.test(b[1]), "实时在跑时应保持置灰");
+  });
   t("reg", "换到别的主机：能去的是同一 worker 目录的别的在用主机，借来的只给别的项目用的置灰；几台能去时弹窗里单选（写空几张卡、租期）；卡号不带、在跑的跑完再走；提交这台这项目的全部清单", () => {
     const to = run(O, `regTo(D.regs[0], "proj-a")`);           // srv-a 上的 proj-a：srv-b 借来只给 proj-b
     ok(to.length === 1 && to[0].id === "srv-b" && to[0].no, JSON.stringify(to));

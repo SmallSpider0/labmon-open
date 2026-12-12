@@ -5,7 +5,7 @@
     labmon worker status 29                       登记的队列、运行中与等待中的任务
     labmon worker add    29 ROOT JOBS --project a1 [--gpus 0] [--stop term]
                                                    登记一条队列（ROOT 是服务器上的绝对路径，JOBS 相对 ROOT）
-    labmon worker rm     29 ROOT JOBS              移除登记（已归还的主机经与它共用 worker_home 的在用主机代办，见 via）
+    labmon worker rm     29 ROOT JOBS              移除登记（已归还或 SSH 失联的共享盘主机可经同盘在用主机代办）
     labmon worker limit  29 [heavy=2 …]           同 tag 同时运行数的上限（heavy= 删掉）
     labmon pause demo-b [--host 29] [--until 11-10] [--now]   临时指令：暂停、恢复、优先、drain（项目的不带 --host 记在主机清单、所有主机生效；
     labmon resume demo-b | focus a1 [--until 11-17] | unfocus a1 | drain 29 [--until …] | undrain 29     带 --host 的经 override_each 只下给那几台）
@@ -1171,7 +1171,7 @@ def _check_standalone_root(h: dict, root: str, *, who: _Ident | None = None) -> 
 
 def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: str | None = None, **opts: str | bool | _Ident | None) -> tuple[int, str]:
     """worker 的部署拉起、停、看状态、登记队列：返回 (退出码, 输出)。add 登记到这台（别的主机上同一条清单的登记搬过来，页面上的「搬到…」就是它）；
-    rm 对已归还的主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
+    rm 对已归还或 SSH 失联的共享盘主机经共用 worker_home 的在用主机代办（via；home 同 via）；算力池（pool）的 add、rm 都经 via 代办。备用的看板服务上只许看（status、fit），改 worker 的到主那台做（#163）。"""
     who = cast("_Ident | None", opts.pop("who", None))
     if sub == "add":
         try:
@@ -1180,7 +1180,7 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
             return 2, str(e)
     if sub in CHANGE or (sub == "clean" and opts.get("yes")):
         LS.need(f"worker {sub}")
-    cands = via_candidates(hid, home, who=who) if (sub == "rm" or is_shared_host(hid)) else [host_conf(hid)]
+    cands = via_candidates(hid, home, fallback_peers=sub == "rm", who=who) if (sub == "rm" or is_shared_host(hid)) else [host_conf(hid)]
     h = cands[0]
     if who is not None and not is_shared_host(hid):
         target_h = next((x for x in all_hosts() if str(x.get("id")) == str(hid)), None) or h
@@ -1310,7 +1310,8 @@ def run_out(sub: str, hid: str, args: list[str], gpus: str | None = None, home: 
         return rc, "这台主机的 worker 还不支持按项目核对登记，请让管理员更新 worker 后再试"
     if sub == "rm" and rc == 0 and len(args) == 2:
         from . import queuectl as QCTL
-        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"))
+        QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"),
+                        remember_removal=h["id"] == hid and h_caps.home[0] == "shared")
     elif sub == "add" and rc == 0 and len(args) == 2 and h_caps.home[0] == "shared":
         from . import queuectl as QCTL
         QCTL.forget_reg(hid, args[0], args[1], home=h.get("worker_home"), peer_only=True)

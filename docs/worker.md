@@ -21,7 +21,7 @@ labmon worker limit 29 heavy=2                           # 同 tag 同时运行�
 labmon worker status 29                                  # 这台的 CPU 配额与已记的核、登记的队列（清单跑空的标“空着”，空满 2 天自动休眠的标“已休眠”，休眠超过 3 条合并汇总）、运行中（各记几核）与等待中的任务（等待行带排第几、是不是屏障、预计开始）；末尾一句与哪几台共用 worker 目录（看板按主机清单补）；普通用户查具体单机时仅展示本人队列/任务与匿名他人聚合负载（#444）
 labmon worker fit 29 x4_s110_seed2 --project a1          # 开并行车道前：与真放行同一份准入放不放得下，同卡并行时同类约要多久、卡吃不满是不是 CPU 受限（见“资源估计”）；普通用户必须通过 --project 指定本人项目（管理员可省略，#444）
 labmon worker fit 29 ROOT JOBS --list --project a1      # 这条清单还会跑的行此刻能在共用 worker 目录的几台上再开几条车道
-labmon worker rm 29 /root/data1/alice/proj jobs/a6000.txt  # 按清单文件认登记：ROOT 与 JOBS 拼起来是同一个文件就算（status 列的 ROOT/JOBS 从哪里断开都行，目录已删也撤得掉），只删这一条；已归还的主机经与它共用 worker_home 的在用主机代办（不连已归还的那台）
+labmon worker rm 29 /root/data1/alice/proj jobs/a6000.txt  # 按清单文件认登记：ROOT 与 JOBS 拼起来是同一个文件就算（status 列的 ROOT/JOBS 从哪里断开都行，目录已删也撤得掉），只删这一条；已归还或 SSH 失联的共享盘主机可经同 worker_home 的在用主机代办
 labmon worker clean ext-4090|pool[:<池id>] [--project proj] [--cache] [--scratch] [--dry-run] [--yes]
                                                           # 仅清理 <LABMON_LOCAL>/{cache,jobs} 自管缓存与已结束任务的临时目录（跳过运行中任务），默认 --dry-run 仅列清单，显式 --yes 才删，绝不触碰 projects/ 产物；共有池入口按池内在线在用主机汇总清理，普通用户必须指定本人 --project（#535）
 labmon worker reset-hist 29|pool|all --project proj (--tag heavy | --name train_a | --all-tags)

@@ -84,7 +84,7 @@
                             compute {"project", "compute": null | [主机或 pool:<id>, …]}（设置项目级可用算力范围，projects.set_compute；写 meta.json 并经 records.tell 通知实验会话，#357）。
                             成功回 {"msg"}；不能做、没做完、校验不过回 409 {"error"}
     POST /reg/<动作>        队列登记（project 作用域，#95，#121 按主机成批）：move {"to", "items": [{"host", "root", "jobs", "project", "stop"}]}（逐条在 to 上 worker add：
-                            别的主机上同一条清单的登记搬过来；--gpus 不带；尊重项目 compute_scope 硬约束）、rm {"host", "home", "project", "items": [{"root", "jobs"}]}（逐条 worker rm，已不在用的主机经在用主机代办；
+                            别的主机上同一条清单的登记搬过来；--gpus 不带；尊重项目 compute_scope 硬约束）、rm {"host", "home", "project", "items": [{"root", "jobs"}]}（逐条 worker rm，已归还或 SSH 失联的共享盘主机可经同盘在用主机代办；
                             有一条在这台上有任务在跑就整批拒绝）。成功回 {"msg"}；失败回 409 {"error"}（做了几条后失败的，error 里带已做的）。
                             做成的按项目给实验会话一条消息（records.tell → 全局快照的 wake）
 """
@@ -784,8 +784,9 @@ class Overview(_Collector):
                                     for j in s.get("jobs", []) if j.get("status") == "running"],
                         # 车道名（项目看板定的）与里程碑：工作台的时间线按主机、目录、清单认出 worker 推演里的任务属于哪条车道
                         # 项目「管理」抽屉按 主机 + root + 清单 对上登记（全局快照的 regs），另取未完成几个（unfinished）、在跑几个（run）、主机已归还（returned）；
-                        # 项目探针没读到的车道（collect._lane 的 missing 占位）两个数写空值：说不出，页面退回 worker 状态，不当成空着
+                        # 探针没读到时两个数写空值；失联缓存保留 stale，供移除登记时区分实时运行状态。
                         "lanes": [{**{k: ln.get(k) for k in ("host", "root", "queue", "label", "returned")},
+                                   **({"stale": True} if ln.get("stale") else {}),
                                    **({"unfinished": None, "run": None} if ln.get("missing") else
                                       {"unfinished": ln.get("unfinished"),
                                        "run": sum(1 for j in s.get("jobs", []) if j.get("lane") == ln.get("id") and j.get("status") == "running")})}
@@ -3978,7 +3979,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _reg(self, act: str, who: U.Ident) -> None:
         """搬、移除队列登记（#95；#121 起页面上按主机成批）：搬是在目标主机上 worker add（把别的主机上同一条清单的登记删掉、写到这台），移除是 worker rm
-        （已归还、主机清单里没有的主机经 worker_home 相同的在用主机代办）。每条记一条配置改动，按项目告诉实验会话一次（records.tell）；页面随后立即采集。"""
+        （已归还、主机清单里没有或 SSH 失联的共享盘主机可经同盘在用主机代办）。每条记一条配置改动，按项目告诉实验会话一次（records.tell）；页面随后立即采集。"""
         body = self._body()
         if body is None:
             return
@@ -4210,7 +4211,7 @@ def reg_move(to: str, items: list, own: bool = False, *, who: U.Ident | None = N
 
 def reg_rm(hid: str, items: list, home: str | None = None, project: str | None = None, own: bool = False, *, who: U.Ident | None = None) -> str:
     """移除一台主机上的几条登记（项目抽屉的「从这台移除」：这个项目在这台的全部登记）：先查一遍，有一条在这台上有任务在跑就整批拒绝（先暂停或等跑完）；
-    再逐条 workerctl.run_out("rm")（已不在用的主机经在用主机代办），一条失败就停、报已移除几条。移除成的告诉一次实验会话（records.tell）。"""
+    再逐条 workerctl.run_out("rm")（已归还或 SSH 失联的共享盘主机可经同盘在用主机代办），一条失败就停、报已移除几条。移除成的告诉一次实验会话（records.tell）。"""
     qs = [(str(it.get("root") or ""), str(it.get("jobs") or "")) for it in items or []]
     if not hid or not qs or not all(r and j for r, j in qs):
         raise ConfigError("没说是哪台主机的哪几条登记")
@@ -4243,7 +4244,8 @@ def reg_rm(hid: str, items: list, home: str | None = None, project: str | None =
     done = []
     try:
         for root, jobs in qs:
-            rc, out = W.run_out("rm", hid, [root, jobs], home=home, **({"expect_project": project} if (own or non_owner_rm) else {}))
+            with PJ._reg_locked():
+                rc, out = W.run_out("rm", hid, [root, jobs], home=home, who=who, **({"expect_project": project} if (own or non_owner_rm) else {}))
             text = " ".join(out.strip().splitlines()[-2:])
             if rc != 0 or "没登记过" in text:              # 已被别的页面、会话搬走或移除了：不记一条“移除了”
                 raise ConfigError(f"{_qname(root, jobs)} 没从 {hid} 上移除：{text}" + (f"（已移除 {len(done)} 条）" if done else ""))

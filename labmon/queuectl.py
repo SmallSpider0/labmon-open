@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -24,6 +25,7 @@ from . import waits as WA
 from . import workerctl as W
 from .records import log_events
 from .state import snapshot
+from .util import now
 from .worker import common as WC
 from .worker import ops as WOPS
 from .worker import pure as WP
@@ -477,9 +479,64 @@ def record_reg(snap: dict | None, *, host: str, root: str, jobs: str, project: s
                 ST.save_json(snap_path, disk)
 
 
-def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False) -> None:
+def removed_reg_key(host: str, home: str | None, path: str) -> tuple[str, str, str]:
+    """一次撤登记仅影响目标主机、共享盘及清单。"""
+    return host, str(home or "").rstrip("/"), WP.path_key(path)
+
+
+def _write_removed_reg(host: str, home: str | None, root: str, jobs: str, *, remove: bool) -> None:
+    f = ST.state_dir() / "removed_regs.json"
+    key = removed_reg_key(host, home, WP.list_path(root, jobs))
+    k = json.dumps(key, ensure_ascii=False)
+    with ST._lock(f):
+        old = ST.load_json(f, {}) or {}
+        if remove:
+            old[k] = {"t": now()}
+            ST.save_json(f, old)
+        elif k in old:
+            del old[k]
+            ST.save_json(f, old)
+
+
+def removed_regs(regs: list[dict], t: float, *, grace: float, confirm: bool = False) -> tuple[list[dict], set[tuple[str, str, str]]]:
+    """用成功撤登记的记录过滤旧快照。真实采集确认撤掉后，再给项目端留一个宽限窗口。"""
+    f = ST.state_dir() / "removed_regs.json"
+    with ST._lock(f):
+        old = ST.load_json(f, {}) or {}
+        if not old:
+            return regs, set()
+        active = {tuple(json.loads(k)): m for k, m in old.items()}
+        by_host: dict[tuple[str, str], set[tuple[str, str, str]]] = {}
+        for k in active:
+            by_host.setdefault((k[0], k[1]), set()).add(k)
+        out = []
+        for x in regs:
+            if x.get("queues") is None or x.get("standalone"):
+                out.append(x)
+                continue
+            key = removed_reg_key(x["host"], x.get("home"), "")
+            keys = by_host.get(key[:2])
+            if not keys:
+                out.append(x)
+                continue
+            keyed = [(removed_reg_key(x["host"], x.get("home"), WP.list_path(q.get("root"), q.get("jobs"))), q) for q in x["queues"]]
+            if confirm and not x.get("stale"):
+                for k in keys.difference(k for k, _ in keyed):
+                    m = active[k]
+                    if t > m["t"] and "confirmed" not in m:
+                        active[k] = {**m, "confirmed": t}
+            out.append({**x, "queues": [q for k, q in keyed if k not in active]})
+        if confirm:
+            saved = {json.dumps(k, ensure_ascii=False): m for k, m in active.items()
+                     if m.get("confirmed") is None or t - m["confirmed"] < grace}
+            if saved != old:
+                ST.save_json(f, saved)
+        return out, set(active)
+
+
+def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer_only: bool = False, remember_removal: bool = False) -> None:
     """撤登记（worker rm）或同共享盘搬移登记（worker add，peer_only=True）后清除短期保护窗口中的对应条目。
-    清单身份复用 worker.pure.same_list（docs/concepts.md 第 33 项），主机/共享盘域严格隔离，不误伤独立主机。"""
+    在用共享盘主机成功撤登记时（remember_removal）持久记录摘除，重新登记成功时清除该记录。"""
     try:
         nr, nj = WP.norm_path(root), WP.norm_path(jobs)
     except Exception:
@@ -499,6 +556,8 @@ def forget_reg(host: str, root: str, jobs: str, *, home: str | None = None, peer
                     _RECENT_REGS.pop(k, None)
             elif k[1] == CF.reg_key(str(host), home):
                 _RECENT_REGS.pop(k, None)
+    if remember_removal or peer_only:
+        _write_removed_reg(host, home, nr, nj, remove=remember_removal)
 
 
 def merge_recent_regs(regs: list[dict], now: float | None = None, *, prune: bool = True) -> list[dict]:

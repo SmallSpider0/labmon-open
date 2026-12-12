@@ -6,11 +6,11 @@ const stopText = s => !s || s === "boundary" ? "" : s === "term" ? "暂停时优
 // 一条登记此刻的进度（项目抽屉的行、主机页「队列」、接上卡共用）：ln 对上的车道（项目快照里 主机 + root + 清单），run 在跑几个，left 还有几个没跑（含在跑的），idle 空着；说不出的为 null。
 // 在跑与没跑优先取车道；对不上车道、或车道这轮没读到（run、unfinished 为空值）时在用主机取 worker 状态：running 与 todo（这条清单还会跑的，在跑的在内；暂停、drain 的推演里没有，todo 里照样有），
 // todo 里没有的只有标了 empty 才算空着，否则说不出；已归还的对不上车道也说不出。/overview.json 的 todo 只带行数 n（#603），离线导出是全量、数 jobs
-function regLeft(x, q, p) {
+function regLeft(x, q, p, {liveOnly = false} = {}) {
   const ln = (p?.lanes || []).find(l => l.host === x.host && sameQ(l, q.root, q.jobs));
   const h = x.state === "active" && D.hosts.find(e => e.id === x.host), st = h?.status;
   const td = st && (st.todo || []).find(l => l.root != null && sameQ(l, q.root, q.jobs));
-  const run = ln && ln.run != null ? ln.run : st ? (st.running || []).filter(j => sameQ(j, q.root, q.jobs)).length : null;
+  const run = ln && ln.run != null && !(liveOnly && ln.stale) ? ln.run : st ? (st.running || []).filter(j => sameQ(j, q.root, q.jobs)).length : null;
   const left = ln && ln.unfinished != null ? ln.unfinished : td ? td.n ?? (td.jobs || []).length : (q.empty || q.sleeping) ? 0 : null;
   return {ln, run, left, sleeping: !!q.sleeping, idle: !run && (left === 0 || !!q.empty || !!q.sleeping)};
 }
@@ -46,7 +46,7 @@ const tallyHtml = (n, all) => `<span class="rg-n">${all} 条清单：${REG_ST.fi
 // 项目页收起的车道（只在登记里有的、跑完久了没动，collect._quiet；项目快照的 quiet）：抽屉的逐条清单不列
 const regQuiet = (p, x, q) => (p?.quiet || []).some(l => l.host === x.host && sameQ(l, q.root, q.jobs));
 /* 按主机换、不用一台（#95 起，#121 改成按主机，#133 改名）：「换到其他主机」= 这个项目在这台的清单全在目标主机上登记（worker add 把原来那份删掉），
-   「不用这台」= 这些登记逐条 worker rm（已不在用的主机经在用主机代办）；接上卡一次搬勾上的几条（adoptCard）。都经 POST /reg/…，做完立即采集；
+   「不用这台」= 这些登记逐条 worker rm（已归还或 SSH 失联的共享盘主机可由同盘在用主机代办）；接上卡一次搬勾上的几条（adoptCard）。都经 POST /reg/…，做完立即采集；
    服务端按项目给实验会话一条消息（records.tell）。页面上的悬停与确认不写“登记”“整台”这类内部词 */
 let RMSG = null;                                          // 上一次换、不用的结果（一分钟后收起）
 const regId = (x, q) => `${x.host}\n${nrm(q.root)}\n${q.jobs}`;
@@ -97,9 +97,12 @@ function regHostBtns(x, qs, p) {
     `<div class="rn-note">把 <b>${who}</b> 在 <b>${from}</b> 上的 ${n} 条清单改到${to.length > 1 ? "哪台跑：" : ` ${tn} 跑`}</div>${pick}
     <div class="sm mut">${[run ? `${from} 上正在跑的 ${run} 个跑完再走，没跑的到 ${tn} 接着跑` : `没跑的到 ${tn} 接着跑`, gp ? `${gp} 条原来限定了 ${from} 的卡号，换过去不限` : "",
       "暂停时怎么停跟着走；实验会话会收到一条消息"].filter(Boolean).join("。")}。</div>${err()}`, go("mvgo", "换过去"), true);
+  const proxyRm = !x.standalone && x.state === "active" && x.stale;
+  const blocking = proxyRm
+    ? qs.reduce((a, q) => a + (regLeft(x, q, p, {liveOnly: true}).run || 0), 0) : run;
   const pool = x.state === "pool", dom = x.host === DOMAIN_ID, rmText = dom ? "撤回共享清单" : pool ? "从算力池撤回" : "不用这台";
-  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, run ? `有 ${run} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!run), popIs("rrm", id), !popIs("rrm", id) ? "" :
-    `<div class="rn-note">${dom ? `把 <b>${who}</b> 的 ${n} 条同盘共享清单撤回：这块共享盘上各台不再认领其中的任务` : pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
+  const rm = !canUseHost(x.host) ? "" : popConfirm(b("rm", rmText, blocking ? `有 ${blocking} 个任务在跑：先暂停或等跑完` : `${from} 不再跑这项目的 ${n} 条清单（清单文件、结果和日志都不删）`, !!blocking), popIs("rrm", id), !popIs("rrm", id) ? "" :
+    `<div class="rn-note">${dom ? `把 <b>${who}</b> 的 ${n} 条同盘共享清单撤回：这块共享盘上各台不再认领其中的任务` : pool ? `把 <b>${who}</b> 交给算力池的 ${n} 条清单撤回：池内各台不再认领其中的任务` : `<b>${from}</b> 不再跑 <b>${who}</b> 的 ${n} 条清单：worker 不再从这几条清单里取任务${proxyRm ? "（可经同盘在用主机代办）" : x.state === "active" ? "" : "（经在用主机代办）"}`}。</div>
     <div class="sm mut">清单文件、结果和日志都不删；要再用，可在实验会话重新提交清单。有任务在跑时会拒绝。实验会话会收到一条消息。</div>${err()}`, go("rmgo", rmText));
   return `<div class="rg-b">${mv}${rm}</div>`;
 }

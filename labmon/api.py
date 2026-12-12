@@ -826,14 +826,14 @@ def worker(sub: str, hid: str, rest: list[str], gpus: str | None = None, project
                 return {"rc": 2, "out": "", "err": f"[labmon] {err}\n"}
         add_fence, add_pool, add_host_cfg = _worker_queue_fence(sub, hid, rest, project, who, lst, rm_home)
         par_snap: dict | None = None
-        with PJ._reg_locked() if sub == "add" else nullcontext():
+        with PJ._reg_locked() if sub in ("add", "rm") else nullcontext():
             if project and sub not in ("rm", "clean") and (reason := unknown_project(project, require=sub == "add")):
                 return usage(reason)
             peer_pool = [h for h in active_hosts() if str(h["id"]) == str(hid) or not is_other_private_host(h, who)] if (who is None or who.role == "admin") else None
             fl = {"list": True, "hosts": ",".join(h for h in home_peers(hid, peer_pool) if h == hid or may is None or may(h))} if lst and sub == "fit" else {}
             cl = {"cache": cache, "scratch": scratch, "dry_run": dry_run, "yes": yes} if sub == "clean" else {}
             rc, out = W.run_out(sub, hid, rest, gpus, project=project if sub != "rm" else None, stop=stop,
-                                **({"who": who} if who is not None and (sub == "add" or (sub == "fit" and lst)) else {}),
+                                **({"who": who} if who is not None and (sub in ("add", "rm") or (sub == "fit" and lst)) else {}),
                                 **({"home": rm_home} if rm_home else {}),
                                 **({"expect_project": project} if (own or non_owner_personal) and sub in ("add", "rm") and project else {}),
                                 **fl, **cl, **add_fence)

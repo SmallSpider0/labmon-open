@@ -74,7 +74,7 @@ description: 本机所有科研项目在已接入 labmon 的算力（含实验�
 5. **查状态、停与收尾**：
    - 综合状态与推演 ETA：`labmon status [项目]`（位置参数；不拿 `est_min` 自己外推）；单机/池详情：`labmon worker status <主机|pool[:<id>]>`；磁盘：`labmon disk [--me]`；清理自管缓存：`labmon worker clean <主机|pool[:<id>]> [--project <id>] [--yes]`；事件历史：`labmon records [--host <主机>]`。
    - 临时让路：`labmon pause <项目> [--until …] [--host …]` / `labmon resume <项目>`（`--now` 需先 `--stop term`）；中止单任务：`labmon queue kill <主机|pool> <任务名> [--project <id>] [--requeue]`；重置过时峰值：`labmon worker reset-hist <主机|pool|all> --project <id> (--tag … | --name … | --all-tags)`。
-   - 完成后打包取回至约定的本机新目录（不覆盖已有产物）。
+   - 完成后打包取回至约定的本机新目录（不覆盖已有产物）。共享盘主机失联后，已确认废弃的单机清单可用 `labmon worker rm <主机> ROOT JOBS` 经同盘主机撤登记，下一轮采集收起旧车道。
 
 ## 看到某个标签时多做一步
 

@@ -194,7 +194,7 @@ curl -s -X POST -H "Authorization: Bearer $(cat ~/.config/labmon/deploy.token)" 
 ### 普通用户的对象权限
 
 - 第一次推一个新项目时成为项目主人。已登记项目的读取、推送、等待、立即采集、项目级暂停与优先、配置、归档和恢复都要核对主人。没有有效主人账号的项目归管理员。管理员改主人后，下一次请求按新主人核对。
-- 主机清单的自用主机项可写 `users = ["账号名"]`，按账号名授权。带主机的调度指令及 `worker status`、`fit`、`project init` 都要通过主机权限核对。只能开放经 SSH 访问的远端主机。本机执行型主机和回环 SSH 主机仅供管理员使用。同一台远端主机上的任务以共享的系统账号运行，只给可以相互信任的人开这台主机。获准的已归还主机可通过代办移除该账号自己项目的登记。
+- 主机清单的自用主机项可写 `users = ["账号名"]`，按账号名授权。带主机的调度指令及 `worker status`、`fit`、`project init` 都要通过主机权限核对。只能开放经 SSH 访问的远端主机。本机执行型主机和回环 SSH 主机仅供管理员使用。同一台远端主机上的任务以共享的系统账号运行，只给可以相互信任的人开这台主机。获准的已归还主机可通过代办移除该账号自己项目的登记。在用共享盘主机 SSH 失联时，`POST /api/worker/rm` 与 `POST /reg/rm` 只尝试调用者有权使用的同盘在用主机。
 - 共有型算力池入口 `pool` 与 `pool:<id>` 按用户有权池解析（`config.resolve_pool(..., who=who)`，[fleet.md「算力池」](fleet.md#算力池)）：管理员视角下裸 `pool` 指向 `[pools.pool]` 或全局唯一池；普通用户视角下先经 `pool.user_pools` 筛出本人有权池再解析——仅属 1 个池时裸 `pool` 自动指向该唯一池，属多个池时报错仅列有权池（绝不泄露无权池 ID），属 0 个池或访问无权命名池统一回 403（防枚举）。池成员同时获准只读查看所属池内主机（`status`/`fit` 与页面主机页），当池为 `exclusive = true`（缺省）时，`worker add <单台>`、`POST /reg/move` 与 `POST /project/compute` 勾选单台对所有人（含管理员）一律拦截并引导改用池入口。
 - 同盘域入口 `domain`（#671 B4，[worker.md「共享队列」](worker.md#共享队列)）：`queue new|move|par|ls|add|rm|kill|retry`、`worker add|rm`、`reg/move` 的主机都可写 `domain`（`move` 的目标写 `domain:<清单>`），登记落在项目的域盘的 `hosts/domain/shared/`（`pool.domain_home`：已有域登记就是登记所在的那块盘，看、调已有清单与新建都只在这块盘上；还没有时按可用算力，要都在一块盘上。可用算力里已没有这块盘上的主机时新建被拒，定不了盘时回 409 或 `usage` 说明原因，[worker.md「共享队列」](worker.md#共享队列)）。鉴权按项目（`need_project` 与 `projects.check_compute_target`），不按主机；领它的主机由看板按项目可用算力写进各台的 `claim`。
 

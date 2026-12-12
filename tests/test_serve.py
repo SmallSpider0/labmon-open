@@ -1848,7 +1848,9 @@ class AuthTest(_AuthFixture, MediumTest):
             with mock.patch.object(S.L, "check", return_value={"ok": True}):
                 self.assertEqual(self.call(self.lan + "/reg/rm", {"host": "a", "home": "/fake", "project": "exp",
                                       "items": [{"root": "/root", "jobs": "own.txt"}]}, tok=amy)[0], 200)
-            self.assertEqual(run.call_args.kwargs, {"home": None, "expect_project": "exp"})
+            self.assertEqual(run.call_args.kwargs["home"], None)
+            self.assertEqual(run.call_args.kwargs["expect_project"], "exp")
+            self.assertEqual(run.call_args.kwargs["who"].name, "amy")
 
     def test_reg_rm_and_move_domain_home_from_snapshot(self):
         """#671 B4（Codex 审查）：在页面上撤回、搬走同盘域 domain 的登记：请求里的 home 不算数，按 pool.domain_home 定的盘代办
@@ -1865,7 +1867,9 @@ class AuthTest(_AuthFixture, MediumTest):
                                                      "items": [{"root": "/disk1/exp", "jobs": "d.txt"}]}, tok=amy)
             self.assertEqual(st, 200, r)
             self.assertEqual(run.call_args.args[:2], ("rm", "domain"))
-            self.assertEqual(run.call_args.kwargs, {"home": "/disk1/labmon", "expect_project": "exp"})
+            self.assertEqual(run.call_args.kwargs["home"], "/disk1/labmon")
+            self.assertEqual(run.call_args.kwargs["expect_project"], "exp")
+            self.assertEqual(run.call_args.kwargs["who"].name, "amy")
             run.reset_mock()
             st, _, r = self.call(self.lan + "/reg/rm", {"host": "domain", "project": "exp", "items": [
                 {"root": "/disk1/exp", "jobs": "d.txt"}, {"root": "/disk2/exp", "jobs": "other.txt"}]}, tok=amy)
