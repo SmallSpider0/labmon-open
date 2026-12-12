@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import io
 import json
 import multiprocessing
@@ -464,6 +465,22 @@ class WriteTransactionTest(SmallTest):
         self.assertEqual(DB.records_sig()[-2:], (0, 0))
         self.assertEqual(RC.records(), [])
 
+    def test_external_writes_leave_closed_pool_and_initialization_cache_untouched(self):
+        DB.close_all()
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as ext, \
+                mock.patch.object(DB, "_db_lock", side_effect=AssertionError("外部写入不能取按库写锁")):
+            ext.execute("BEGIN IMMEDIATE")
+            DB.keep_hostlog("h1", [self.row], t=1, conn=ext)
+            DB.append_events([self.row], conn=ext)
+            DB.set_cursor("h2", "events", offset=2, conn=ext)
+            self.assertEqual(DB.delete_host_cursors("h1", conn=ext), 1)
+            ext.execute("ROLLBACK")
+        self.assertNotIn(str(self.path), DB._INITIALIZED)
+        self.assertNotIn(str(self.path), DB._POOLS)
+        self.assertEqual(DB.records_sig()[-2:], (0, 0))
+        self.assertEqual(DB.get_cursor("h1", "events")["offset"], 1)
+        self.assertIsNone(DB.get_cursor("h2", "events"))
+
     def test_external_sqlite_rollback_keeps_original_error(self):
         with closing(sqlite3.connect(self.path, isolation_level=None)) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
@@ -491,6 +508,36 @@ class WriteTransactionTest(SmallTest):
             conn.execute("DELETE FROM hostlog WHERE host='h1'")
             self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1, skip_kinds={"wait"}, conn=conn), 0)
         self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1), 1)
+
+    def test_deferred_prune_invalidates_memo_created_before_first_write(self):
+        # BEGIN 尚未取得写锁，外部连接执行首条写语句前，普通批次仍可提交并生成备忘。
+        inserted = []
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as ext:
+            ext.execute("BEGIN")
+            ext.set_trace_callback(lambda sql: inserted.append(DB.keep_hostlog("h1", [self.row], t=1))
+                                   if sql.startswith("INSERT OR IGNORE INTO hostlog") else None)
+            self.assertEqual(DB.keep_hostlog("h1", [{"t": 10}], t=10, keep_s=2, conn=ext), 1)
+            ext.execute("COMMIT")
+        self.assertEqual(inserted, [1])
+        self.assertEqual(DB.keep_hostlog("h1", [self.row], t=10), 1)
+        self.assertEqual(DB.records_sig()[-1], 3)
+
+    def test_failed_hostlog_commit_does_not_skip_retry(self):
+        def deny_commit(action, arg, *unused):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        writer = DB._pool(self.path).writer
+        writer.set_authorizer(deny_commit)
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                DB.keep_hostlog("h1", [self.row], t=1)
+        finally:
+            writer.set_authorizer(None)
+        self.assertEqual(DB.records_sig()[-1], 0)
+        self.assertEqual(DB.keep_hostlog("h1", [self.row], t=1), 1)
+        self.assertEqual(DB.records_sig()[-1], 1)
 
     def test_external_retention_requires_foreign_keys_and_cascades(self):
         DB.append_events([self.row])
@@ -538,6 +585,58 @@ class WriteTransactionTest(SmallTest):
             self.assertTrue(outer.in_transaction)
             DB.append_events([self.row], conn=outer)
         self.assertEqual(len(RC.records()), 1)
+
+
+class ExternalWriterLockTest(MediumTest):
+    def setUp(self):
+        fixtures.isolated(self)
+        DB.set_cursor("old", "events", offset=1)
+        self.path = DB.db_path()
+
+    @contextmanager
+    def _waiting_writer(self, write, *args, **kwargs):
+        # 主线程先拿 SQLite 写锁。常驻连接开始执行 BEGIN 时，工作线程已持有按库写锁。
+        started = threading.Event()
+        writer = DB._pool(self.path).writer
+        writer.set_trace_callback(lambda sql: started.set() if sql == "BEGIN IMMEDIATE" else None)
+        self.addCleanup(writer.set_trace_callback, None)
+        with ThreadPoolExecutor(max_workers=1) as executor, closing(sqlite3.connect(self.path, isolation_level=None)) as ext:
+            ext.execute("BEGIN IMMEDIATE")
+            task = executor.submit(write, *args, **kwargs)
+            self.assertTrue(started.wait(2), "普通写入未进入 BEGIN IMMEDIATE")
+            lock = DB._db_lock(self.path)
+            if lock.acquire(blocking=False):
+                lock.release()
+                self.fail("普通写入未持有按库写锁")
+            start = time.monotonic()
+            yield ext
+            ext.execute("COMMIT")
+            self.assertEqual(task.result(timeout=2), 1)
+            self.assertLess(time.monotonic() - start, 2)
+
+    def test_external_transaction_does_not_wait_for_pool_writer(self):
+        event = {"host": "h1", "kind": "wait", "t": 1}
+        other = {"host": "h2", "kind": "config", "t": 2}
+        with self._waiting_writer(DB.append_events, [other]) as ext:
+            self.assertEqual(DB.keep_hostlog("h1", [event], t=1, conn=ext), 1)
+            self.assertEqual(DB.append_events([event], conn=ext), 1)
+            DB.set_cursor("h1", "events", inode="a", offset=42, updated_at=1, conn=ext)
+            self.assertEqual(DB.delete_host_cursors("old", conn=ext), 1)
+        self.assertEqual(DB.records_sig()[-2:], (2, 1))
+        self.assertEqual(DB.get_cursor("h1", "events"), {"inode": "a", "offset": 42, "updated_at": 1, "meta": {}})
+        self.assertIsNone(DB.get_cursor("old", "events"))
+        with closing(sqlite3.connect(self.path)) as reader:
+            self.assertEqual([json.loads(r[0]) for r in reader.execute("SELECT payload FROM events ORDER BY id")], [event, other])
+            self.assertEqual(reader.execute("SELECT host FROM event_hosts ORDER BY event_id").fetchall(), [("h1",), ("h2",)])
+            self.assertEqual([json.loads(r[0]) for r in reader.execute("SELECT payload FROM hostlog")], [event])
+
+    def test_waiting_hostlog_rechecks_memo_after_external_prune(self):
+        old = {"kind": "wait", "t": 1}
+        DB.keep_hostlog("h1", [old], t=1)
+        with self._waiting_writer(DB.keep_hostlog, "h1", [old], t=10) as ext:
+            self.assertEqual(DB.keep_hostlog("h1", [{"kind": "wait", "t": 10}], t=10, keep_s=2, conn=ext), 1)
+        self.assertEqual(DB.records_sig()[-1], 3)
+        self.assertEqual(sorted(row["t"] for row in RC.records(host="h1")), [1, 10])
 
 
 class SchemaLockTest(MediumTest):

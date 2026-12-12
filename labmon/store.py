@@ -72,7 +72,9 @@ def db_path(root: Path | None = None) -> Path:
 
 
 def is_db_file(name: str) -> bool:
-    """冷备打包与恢复共用：主库、附属文件、暂存文件和升级快照均不按普通文件复制。"""
+    """按根目录文件名识别主库、附属文件、暂存文件和升级快照。业务文件可以与暂存文件同前缀。"""
+    if name.endswith((".json", ".jsonl")):
+        return False
     return (name == DB_NAME or name.startswith((DB_NAME + ".tmp", DB_NAME + ".stage", DB_NAME + ".copy"))
             or name.endswith((".db-wal", ".db-shm", ".db-journal"))
             or (".db." in name and name.endswith(".bak")))
@@ -419,6 +421,9 @@ def _immediate(conn: sqlite3.Connection, *, pool: _Pool | None = None):
         yield conn
         conn.execute("COMMIT")
     except BaseException:
+        if pool is not None:
+            # hostlog 在释放 SQLite 写锁前更新备忘，提交失败时须在放开按库写锁前撤销。
+            pool.recent.clear()
         try:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -529,7 +534,8 @@ def _pool(path: Path) -> _Pool:
 
 @contextlib.contextmanager
 def _write_tx(path: Path, *, conn: sqlite3.Connection | None = None):
-    """受管事务由外层统一回滚。独立外部事务只撤销本批，保留调用方之前的写入。"""
+    """受管事务已先取按库写锁，由外层统一回滚。外部连接可能已持 SQLite 写锁，
+    只能用保存点撤销本批，不能反向申请按库写锁或初始化连接池。"""
     if conn is not None:
         if not conn.in_transaction:
             raise ValueError("外部连接须先开启写事务")
@@ -1455,8 +1461,33 @@ def _recent_split(pool: _Pool, table: str, hid: str, items: list[tuple]) -> tupl
 
 
 def _recent_save(pool: _Pool, table: str, hid: str, memo: dict, cutoff: float | None) -> None:
-    """写事务提交后记下本批（持按库写锁调用）：本批里不早于这次保留期界的行此刻都在表里，下一批只按备忘跳过这些。"""
+    """持按库写锁记下本批，下一批只跳过不早于这次保留期界的行。"""
     pool.recent[(table, hid)] = (float("-inf") if cutoff is None else cutoff, memo)
+
+
+def _write_hostlog_batch(tx: sqlite3.Connection, hid: str, todo: list[dict], cutoff: float | None) -> int:
+    """在当前事务内按去重键合批，插入和裁剪共用一次版本推进。"""
+    batch: list[tuple] = []
+    seen_dedup: set[str] = set()
+    for e in todo:
+        params = _hostlog_params(hid, e)
+        dk = params[6]
+        if dk in seen_dedup:
+            continue
+        seen_dedup.add(dk)
+        batch.append(params)
+    inserted = 0
+    if batch:
+        before_changes = tx.total_changes
+        tx.executemany(_HOSTLOG_INSERT, batch)
+        inserted = tx.total_changes - before_changes
+    deleted = 0
+    if cutoff is not None:
+        del_cur = tx.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
+        deleted = max(0, del_cur.rowcount)
+    if inserted > 0 or deleted > 0:
+        _bump_gen(tx, "hostlog")
+    return inserted
 
 
 @_guard_write
@@ -1473,55 +1504,38 @@ def keep_hostlog(
     自管单批写入复用上一批备忘。传入连接时以该事务内的实际数据为准。"""
     if not events and conn is None:
         return 0
-    external = conn is not None
-    if not external:
+    if conn is None:
         migrate_hostlogs()
     cutoff = None if keep_s is None else (t - keep_s)
     items = [((_num_ts(e.get("t")), e.get("kind")), e, _num_ts(e.get("t"))) for e in events
              if isinstance(e, dict) and e.get("kind") not in skip_kinds and (cutoff is None or _num_ts(e.get("t")) >= cutoff)]
-    if not items and not external:
+    if not items and conn is None:
         return 0
     path = db_path()
-    if not external:
-        _ensure_db(path)
-    with _db_lock(path):
-        if external:
-            # 调用方可能已经删过行，即使本批全被过滤，也要让下一次普通写入重新查重。
-            with _LOCKS_GUARD:
-                pool = _POOLS.get(str(path))
-                if pool is not None:
-                    pool.recent.pop(("hostlog", hid), None)
-            if not items:
-                return 0
-            todo = [row for _, row, _ in items]
-        else:
-            pool = _pool(path)
-            todo, memo = _recent_split(pool, "hostlog", hid, items)
-            pool.recent.pop(("hostlog", hid), None)          # 写失败时不留半截备忘
-        batch: list[tuple] = []
-        seen_dedup: set[str] = set()
-        for e in todo:
-            params = _hostlog_params(hid, e)
-            dk = params[6]
-            if dk in seen_dedup:
-                continue
-            seen_dedup.add(dk)
-            batch.append(params)
-        with _write_tx(path, conn=conn) as conn:
-            inserted = 0
-            if batch:
-                before_changes = conn.total_changes
-                conn.executemany(_HOSTLOG_INSERT, batch)
-                inserted = conn.total_changes - before_changes
-            deleted = 0
-            if cutoff is not None:
-                del_cur = conn.execute("DELETE FROM hostlog WHERE host = ? AND t < ?", (hid, cutoff))
-                deleted = max(0, del_cur.rowcount)
-            if inserted > 0 or deleted > 0:
-                _bump_gen(conn, "hostlog")
-        if not external:  # 外层尚未提交，不能让回滚后的重试误跳过这一批
-            _recent_save(pool, "hostlog", hid, memo, cutoff)
-    return inserted
+    with _write_tx(path, conn=conn) as tx:
+        if conn is not None:
+            try:
+                if not items:
+                    return 0
+                return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
+            finally:
+                # 延迟事务在首条写语句前仍可能有普通批次提交，须在写后作废备忘。
+                # 调用方也可能已自行删行，空批次同样作废。只查现有池，避免换池反抢按库写锁。
+                with _LOCKS_GUARD:
+                    pool = _POOLS.get(str(path))
+                    if pool is not None:
+                        pool.recent.pop(("hostlog", hid), None)
+        # 等到 BEGIN IMMEDIATE 成功才读备忘，排队期间外部事务可能裁剪了旧行。
+        # 只用本次写连接所属的池，事务中途换池时不能把旧库的备忘写入新池。
+        with _LOCKS_GUARD:
+            pool = _POOLS.get(str(path))
+        if pool is None or pool.writer is not tx:
+            return _write_hostlog_batch(tx, hid, [row for _, row, _ in items], cutoff)
+        todo, memo = _recent_split(pool, "hostlog", hid, items)
+        inserted = _write_hostlog_batch(tx, hid, todo, cutoff)
+        # 提交后外部事务就能删行，不能在它作废备忘后再写回。提交失败由 _immediate 清理。
+        _recent_save(pool, "hostlog", hid, memo, cutoff)
+        return inserted
 
 
 # ==============================================================================

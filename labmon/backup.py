@@ -50,14 +50,19 @@ UNIT = "labmon-backup"
 UNIT_DIR = Path("~/.config/systemd/user").expanduser()
 
 
-def _skip(p: Path) -> bool:
+def _is_root_db_file(rel: str) -> bool:
+    """只按状态根下的相对路径识别数据库文件，子目录可以有同名业务文件。"""
+    return "/" not in rel and "\\" not in rel and DB.is_db_file(rel)
+
+
+def _skip(p: Path, rel: str) -> bool:
     """不进包的：本机身份、服务日志（Linux 上在状态根下）、锁与临时文件、SQLite 活库、附属文件与升级快照（仅打包在线导出的单文件）、迁移留档 *.migrated、非普通文件。"""
     n = p.name
     return (
         n in SKIP
         or n.startswith("labmon.log")
         or n.endswith((".lock", ".tmp"))
-        or DB.is_db_file(n)
+        or _is_root_db_file(rel)
         or DB.is_migrated_file(n)
         or not p.is_file()
         or p.is_symlink()
@@ -83,13 +88,14 @@ def _write(fh, t: float) -> int:
     with tarfile.open(fileobj=fh, mode="w:gz") as tf:
         if root.is_dir():
             for p in sorted(root.rglob("*")):
-                if _skip(p):
+                rel = p.relative_to(root).as_posix()
+                if _skip(p, rel):
                     continue
                 if DB.is_legacy_file(root, p):
                     if not primary:
                         raise ConfigError("备用节点仍有待迁移的 JSONL，请在主节点打包或等本机接管后再试")
                     continue
-                n += _add(tf, p, f"state/{p.relative_to(root).as_posix()}")
+                n += _add(tf, p, f"state/{rel}")
             if DB.db_path(root).is_file():
                 with tempfile.TemporaryDirectory() as td:
                     snap_db = Path(td) / DB.DB_NAME
@@ -330,7 +336,7 @@ def restore(archive: str, t: float | None = None) -> str:
                     dest = hf
                 elif m.name.startswith("state/"):
                     rel = m.name[len("state/"):]
-                    if DB.is_db_file(Path(rel).name):
+                    if _is_root_db_file(rel):
                         continue                     # SQLite 统一走下方 sqlite3.backup() 恢复，忽略任何残留附属文件
                     dest = root / rel
                 else:
