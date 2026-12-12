@@ -521,7 +521,9 @@ pool = "{PUB}"
         self.assertEqual(started_workers, ["fsrv_old"])
         self.assertEqual(ka_calls, [])
 
-        # 为 fsrv_new 跑一次 run_recover（boot.json 已在步骤 1 写入有效 clone）
+        # 模拟步骤 1 续出的作业在平台异常停机，保留旧编号，再用已存克隆拉起。
+        jid = FO.boot()["fsrv_new"]["job_id"]
+        next(j for j in self.plat.jobs if j["id"] == jid)["runningCount"] = 0
         started_workers.clear()
         init_op("recover", ["fsrv_new"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):

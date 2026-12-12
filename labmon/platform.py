@@ -432,9 +432,12 @@ class Client:
             raise TransientError("没取到验证码")
         return str(code)
 
-    def login(self, user: str, password: str, code: str) -> None:
-        d = self.call("POST", "/user/login", {"loginName": user, "passWord": rsa_encrypt(self.public_key(), password),
-                                              "verifyCode": code, "time": fmt_time(time.time(), year=True, sec=True)})
+    def login(self, user: str, password: str, code: str, *, before_post=None) -> None:
+        body = {"loginName": user, "passWord": rsa_encrypt(self.public_key(), password),
+                "verifyCode": code, "time": fmt_time(time.time(), year=True, sec=True)}
+        if before_post is not None:
+            before_post()
+        d = self.call("POST", "/user/login", body)
         self.token = (d or {}).get("token")
         self.user_id = (d or {}).get("userId")
         if not self.token:

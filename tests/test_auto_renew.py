@@ -32,6 +32,7 @@ from labmon import platform as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import renew as R  # noqa: E402
 from labmon import users as U  # noqa: E402
+from labmon import util as UT  # noqa: E402
 from labmon import waits as WT  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import save_json, state_dir  # noqa: E402
@@ -742,9 +743,8 @@ class AutoRenewTest(unittest.TestCase):
             cli = self._login_sess(now)
             self.assertIsNotNone(cli)
             end = now + 45 * 60
-            self._set_fleet_state("a", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_a"}])
-            self._set_fleet_state("b", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_b"}])
-            self._set_fleet_state("c", lease_end=end, state="job", work=[{"kind": "job", "label": "exp_c"}])
+            for sid in ("a", "b", "c"):
+                self._set_fleet_state(sid, lease_end=end, state="job", work=[{"kind": "job", "label": f"exp_{sid}"}])
             sent_to = []
             msgs = FO.auto_renew_tick(cfg, hosts=[], t=now, notify_fn=lambda ms, to=None: sent_to.append((ms, to)))
             # 三台都发管理员全局通知
@@ -762,7 +762,8 @@ class AutoRenewTest(unittest.TestCase):
                 pushed.append((ms, to, cat))
             def run_force(sid):
                 pushed.clear()
-                with mock.patch.object(FO, "notify", side_effect=fake_notify):
+                # 预警后推进到同一期强续窗口，后台复核读取触发时的模拟配置。
+                with UT.freeze_clock(end - 15 * 60), mock.patch.object(F, "conf", return_value=cfg), mock.patch.object(FO, "notify", side_effect=fake_notify):
                     FO.start("renew", cfg, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
                              ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None),
                              probe_mine=lambda x, **k: ("idle", ""),
@@ -777,16 +778,14 @@ class AutoRenewTest(unittest.TestCase):
                             th.join(10)
                 self.assertFalse(FO.op().get("active"))
                 self.assertIsNone(FO.op().get("error"), FO.op())
+                self.assertTrue(FO.op()["servers"][sid]["up"])
 
-            run_force("a")
-            # a 已入池：只有 1 条管理员 fleet_ops 通知，没有推给 aa_user 的定向通知
-            self.assertFalse(any(to for _, to, _ in pushed), pushed)
-            self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
-
-            run_force("b")
-            # b 未入池但持有人 boss 本身是管理员：同样只推 1 条管理员通知，不重复定向推 boss
-            self.assertFalse(any(to for _, to, _ in pushed), pushed)
-            self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
+            # a 已入池，b 的持有人是管理员。两台都只发一条管理员通知。
+            for sid in ("a", "b"):
+                with self.subTest(sid=sid):
+                    run_force(sid)
+                    self.assertFalse(any(to for _, to, _ in pushed), pushed)
+                    self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
 
             run_force("c")
             # c 未入池且持有人为普通成员 cc_user：管理员收到 1 条 fleet_ops，cc_user 收到 1 条 host_lease

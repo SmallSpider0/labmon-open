@@ -33,6 +33,7 @@ from labmon.state import save_json  # noqa: E402
 from labmon import overview as O  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import renew as R  # noqa: E402
+from labmon import util as UT  # noqa: E402
 from labmon.records import records  # noqa: E402
 from labmon.state import load_json, load_rows, save_json, state_dir  # noqa: E402
 
@@ -186,7 +187,7 @@ class FleetPlat:
             self.n_new += 1
             pool_name = next(k for k, v in PID.items() if v == body["poolId"])
             spec_id = role.get("specificationId") or "s"
-            new = {"id": f"n{self.n_new}", "taskName": body["taskName"], "poolName": pool_name, "createTime": f"2026-11-06 0{self.n_new}:00:00",
+            new = {"id": f"n{self.n_new}", "taskName": body["taskName"], "poolName": pool_name, "createTime": C.fmt_time(UT.now(), year=True, sec=True),
                    "runningCount": 0, "port": role["taskHostPortAddDTOList"][0]["hostPort"], "image": role["imageName"],
                    "spec": spec_id, "gpu": role.get("allocatedQuantity", 1), "ip": self.spec_ip.get(spec_id, IP[pool_name])}
             self.jobs.insert(0, new)
@@ -3057,6 +3058,16 @@ class FleetOpsTest(unittest.TestCase):
         end_29_3d, _, _, _, _ = FO._host_lease_and_state(mine_slot, c, {"29": e_29_min}, F._load_state(), boots={})
         self.assertAlmostEqual(end_29_3d, old_started + 3 * 86400, delta=1)
 
+    def _recover_down(self, c, sid, since, remote, **kw):
+        """把触发拉起的同一次连续掉线写进探测状态，供后台重新核对。"""
+        F.edit_state("state.json", lambda d: d.setdefault(sid, {}).update(fails=3, down="连不上", since=since))
+        FO.start("recover", c, ids=[sid], probe=remote.probe, ssh_fn=remote.ssh, forget_fn=remote.forget,
+                 ssh_poll=0.01, password=lambda u: "pw", pace=0, poll=0.01, down_since=since, **kw)
+        for th in threading.enumerate():
+            if th.name == "fleet-recover":
+                th.join(10)
+                self.assertFalse(th.is_alive())
+
     def test_renew_and_recover_sync_fleet_started_without_probe(self):
         """#904 善后同步回归：
         1. 借用中组内服务器续租走 mine_up（不跑 _probe），写完 boot.json 后即同步刷新 state.json[sid]['started'] 并清旧 warned；
@@ -3065,12 +3076,11 @@ class FleetOpsTest(unittest.TestCase):
         3. 异常停机自动拉起 run_recover 走借用机 mine_up 分支时，同样同步刷新 state.json[sid]['started']。"""
         self.sync()
         c = cfg(self.plat.url)
-        c.update(auto_renew=True, auto_renew_h=24, public_max=4)
+        c.update(auto_renew=True, auto_renew_h=24, auto_recover=True, public_max=4)
         c["servers"][1].update(borrow_since="2026-11-06 10:00", borrow_until="2026-11-20 18:00", borrow_for=["p1"])
-        # FleetPlat 提交第 1/2/3 个新作业的 createTime 分别为 "2026-11-06 01/02/03:00:00"
-        ct1 = C.parse_time("2026-11-06 01:00:00")
-        ct2 = C.parse_time("2026-11-06 02:00:00")
-        ct3 = C.parse_time("2026-11-06 03:00:00")
+        # 提交、模拟平台受理和后台核对共用同一时钟，分三次推进。
+        ct1, ct2, ct3 = (C.parse_time(f"2026-11-06 0{h}:00:00") for h in (1, 2, 3))
+        clock = self.enterContext(UT.freeze_clock(ct1))
         old_started = ct1 - 6.5 * 86400
         save_json(F.state_dir() / "state.json", {
             "a": {"started": old_started, "warned": [24], "lease_end": round(old_started + 7 * 86400),
@@ -3104,6 +3114,7 @@ class FleetOpsTest(unittest.TestCase):
             raise RuntimeError("ssh 探测临时失败")
 
         rem_a = Remote(down=0)
+        clock.set(ct2)
         FO.start("renew", c, ids=["a"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
                  probe=lambda sid: ("keepalive", "") if sid == "a" and not rem_a.ssh_calls else boom_probe(sid),
                  ssh_fn=rem_a.ssh, forget_fn=rem_a.forget, t=ct2)
@@ -3121,14 +3132,9 @@ class FleetOpsTest(unittest.TestCase):
         st_all["b"]["warned"] = [24]
         save_json(F.state_dir() / "state.json", st_all)
         self.plat.jobs = [j for j in self.plat.jobs if j["taskName"] != "BB"]
-        seq2 = []
-        rem_r = Remote(down=0)
-        FO.start("recover", c, ids=["b"], password=lambda u: "pw", pace=0, poll=0.01, wait_s=5, ssh_poll=0.01, ssh_wait_s=5,
-                 probe=rem_r.probe, ssh_fn=rem_r.ssh, forget_fn=rem_r.forget, t=ct3, down_since=round(ct3 - 300),
-                 **self.mine_kw(seq2))
-        for th in threading.enumerate():
-            if th.name == "fleet-recover":
-                th.join(10)
+        clock.set(ct3)
+        with unittest.mock.patch.object(F, "conf", return_value=c):
+            self._recover_down(c, "b", round(ct3 - 300), Remote(down=0), wait_s=5, ssh_wait_s=5, t=ct3, **self.mine_kw([]))
         self.assertIsNone(FO.op()["error"], FO.op())
         st_b2 = F._load_state()["b"]
         self.assertEqual(st_b2["started"], round(ct3))
@@ -3192,7 +3198,7 @@ class FleetOpsTest(unittest.TestCase):
     def _quota_private_remaining(self, hf):
         # 2) 1 台 2 卡 + 1 台 1 卡剩 1 卡（private_max=4）：开 1 卡放行，开 2 卡在 preview 与 _new_job 均拦截
         hf.write_text(
-            f'[fleet]\nprivate_pools = ["{PRIV}"]\nprivate_max = 4\npublic_max = 2\n'
+            f'[fleet]\nauto_recover = true\nprivate_pools = ["{PRIV}"]\nprivate_max = 4\npublic_max = 2\n'
             f'platform = "{self.plat.url}"\nplatform_user = "u"\n'
             f'[[fleet.servers]]\nid = "a2"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n'
             f'[[fleet.servers]]\nid = "a1"\nholder = "CC"\nssh = "root@198.51.100.29"\nport = 15003\npool = "{PRIV}"\n'
@@ -3277,12 +3283,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.paths(n3), [])
 
         n4 = len(self.plat.calls)
-        FO.start("recover", c3, ids=["b2"], probe=self.remote.probe,
-                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
-                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000000)
-        for th in threading.enumerate():
-            if th.name == "fleet-recover":
-                th.join(10)
+        self._recover_down(c3, "b2", 1700000000, self.remote)
         self.assertIn("公用池已占 1 卡（全组上限 2 卡），再开 DD（2 卡）会超", FO.op()["error"])
         self.assertEqual(self.paths(n4), [])
 
@@ -3386,7 +3387,7 @@ class FleetOpsTest(unittest.TestCase):
         self.remote = Remote()
         hf = Path(os.environ["LABMON_HOSTS"])
         hf.write_text(
-            f'[fleet]\nprivate_pools = ["{PRIV}"]\nprivate_max = 2\npublic_max = 2\n'
+            f'[fleet]\nauto_recover = true\nprivate_pools = ["{PRIV}"]\nprivate_max = 2\npublic_max = 2\n'
             f'platform = "{self.plat.url}"\nplatform_user = "u"\n'
             f'[[fleet.servers]]\nid = "b1"\nholder = "BB"\nssh = "root@198.51.100.27"\nport = 15002\npool = "{PUB}"\n'
             f'[[fleet.servers]]\nid = "a1"\nholder = "AA"\nssh = "root@198.51.100.29"\nport = 15001\npool = "{PRIV}"\n',
@@ -3438,12 +3439,7 @@ class FleetOpsTest(unittest.TestCase):
 
         # 2) run_recover（公用池自动拉起）：实查 jun_pub2 roles=2 卡，2+1>2 拦截，零 submit
         n1 = len(self.plat.calls)
-        FO.start("recover", c, ids=["b1"], probe=self.remote.probe,
-                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
-                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000000)
-        for th in threading.enumerate():
-            if th.name == "fleet-recover":
-                th.join(10)
+        self._recover_down(c, "b1", 1700000000, self.remote)
         self.assertIn("公用池已占 2 卡（全组上限 2 卡），再开 BB（1 卡）会超", FO.op()["error"])
         self.assertEqual(self.paths(n1), [])
         self.assertIn("/workManage/getWorkTaskInfo/jun_pub2", [p for p, *_ in self.plat.calls[n1:]])
@@ -3460,12 +3456,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertEqual(self.paths(n2), [])
 
         n3 = len(self.plat.calls)
-        FO.start("recover", c, ids=["a1"], probe=self.remote.probe,
-                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
-                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000001)
-        for th in threading.enumerate():
-            if th.name == "fleet-recover":
-                th.join(10)
+        self._recover_down(c, "a1", 1700000001, self.remote)
         self.assertIn("专用池已占 2 卡（上限 2 卡），再开 AA（1 卡）会超", FO.op()["error"])
         self.assertEqual(self.paths(n3), [])
 
@@ -3515,12 +3506,7 @@ class FleetOpsTest(unittest.TestCase):
              "runningCount": 1, "port": "15188", "image": REG + "ubuntu:bb", "gpu": None},
         ]
         n4 = len(self.plat.calls)
-        FO.start("recover", c, ids=["b1"], probe=self.remote.probe,
-                 ssh_fn=self.remote.ssh, forget_fn=self.remote.forget, ssh_poll=0.01,
-                 password=lambda u: "pw", pace=0, poll=0.01, down_since=1700000002)
-        for th in threading.enumerate():
-            if th.name == "fleet-recover":
-                th.join(10)
+        self._recover_down(c, "b1", 1700000002, self.remote)
         self.assertIn("无法确认 GPU 卡数", FO.op()["error"])
         self.assertIn("MYSTERY", FO.op()["error"])
         self.assertEqual(self.paths(n4), [])
