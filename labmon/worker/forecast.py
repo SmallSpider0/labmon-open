@@ -2057,7 +2057,7 @@ def dur_on(r, S, cs, model=None, cache=None):
     return _dur_cut_on(r, S, cs, model=model, cache=cache)[0]
 
 
-ROOM_JOB = ("t0", "t1", "name", "gpus", "vram", "ram", "cpu", "ngpu", "excl", "tag", "hold", "idle", "wait")   # shared_room 的 jobs 每行的各项（顺序即下标）
+ROOM_JOB = _P.ROOM_JOB
 
 
 def _ps_k_of(durk, dur1, model, dkc):
@@ -2179,6 +2179,13 @@ def _pack_priv(qs, run_by_lane=None, model=None, ref_names=None, dkc=None, dead_
     return out
 
 
+def _priv_ri(ri, valid):
+    """只认有效原行号，按首次出现顺序去重。"""
+    if not isinstance(ri, (list, tuple)):
+        return []
+    return list(dict.fromkeys(i for i in ri if _iint(i) and i in valid))
+
+
 def _unpack_priv(h_id, priv, V, now):
     """解析 shared_room['priv'] 为惰性私有车道（#920）。"""
     out, ng_h = [], _S.snap_ngpus(V.S)
@@ -2226,13 +2233,15 @@ def _unpack_priv(h_id, priv, V, now):
         if not chunks:
             continue
         run, rip = [], []
-        for jidx in pl.get("ri") or ():
-            if _iint(jidx) and 0 <= jidx < len(V.own):
-                y = V.own[jidx]
-                gs = y.get("gpus") or ()
-                rc = 0.0 if y.get("hold") else _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), V.hw_vram, ng_h)
-                rip.append((jidx, len(run)))
-                run.append((proj, y["name"], _rel_t1(y), rc, bool(y.get("est_end")), h_id))
+        for raw_i in _priv_ri(pl.get("ri"), V.own_index):
+            jidx = V.own_index[raw_i]
+            if V.nrun is not None and jidx >= V.nrun:
+                continue
+            y = V.own[jidx]
+            gs = y.get("gpus") or ()
+            rc = 0.0 if y.get("hold") else _S.card_share(y.get("ngpu") or 0, (sum((y.get("vram") or {}).values()) / (1024.0 * len(gs))) if gs else 0.0, y.get("excl"), V.hw_vram, ng_h)
+            rip.append((jidx, len(run)))
+            run.append((proj, y["name"], _rel_t1(y), rc, bool(y.get("est_end")), h_id))
         out.append({"key": "_priv:%s:%d" % (h_id, pi), "project": proj, "par": par, "since": since, "hosts": [h_id],
                     "allowed": al, "wpar": pi_ok(pl.get("wp")), "gpar": pi_ok(pl.get("gp")), "par_lvl": pi_ok(pl.get("pl")) or 0,
                     "gpar_until": float(pl["gu"]) if _fin(pl.get("gu")) else None, "gpar_empty": bool(pl.get("ge")), "cap_new": bool(pl.get("cn")),
@@ -2320,9 +2329,10 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
         if (rt1 is not None and rt1 <= now) or (y.get("hold") and not any(vr) and not y.get("ram") and not y.get("cpu")):
             continue
         jidx = len(jobs)
-        jobs.append([y.get("t0"), y.get("t1"), y["name"], [idx[u] for u in g], vr, y.get("ram") or 0.0, y.get("cpu") or 0.0,
-                     _S.job_ngpu(y), y.get("excl"), y.get("tag"), 1 if y.get("hold") else 0, 1 if _C.idle_job(y) else 0,
-                     (wait or {}).get((y.get("project"), y["name"])) or []])
+        jobs.append(_P.encode_room_job(dict(
+            t0=y.get("t0"), t1=y.get("t1"), name=y["name"], gpus=[idx[u] for u in g], vram=vr,
+            ram=y.get("ram") or 0.0, cpu=y.get("cpu") or 0.0, ngpu=_S.job_ngpu(y), excl=y.get("excl"), tag=y.get("tag"),
+            hold=1 if y.get("hold") else 0, idle=1 if _C.idle_job(y) else 0, wait=(wait or {}).get((y.get("project"), y["name"])) or [])))
         if y.get("t1") is None and _fin(y.get("est_t1")):
             est_t1[str(jidx)] = int(round(float(y["est_t1"])))
         if y.get("vrel"):
@@ -2404,12 +2414,20 @@ def shared_room(S, done, now, cut=None, wait=None, nrun=None, model=None, _live_
             **({"plan_runs": plan_runs} if plan_runs else {}), **({"cut": [cut[0], bool(cut[1])]} if cut else {})}
 
 
+def _room_count(v, key):
+    n = v.get(key)
+    return n if _iint(n) and n >= 0 else None
+
+
 def room_key(v):
     """shared_room 粗化签名（按分/256 MB/整数与 10 分外部回归取粗，防抖动打穿 plan_key）。"""
     if not v:
         return None
     m = lambda t: None if t is None else round(t / 60)
-    rows = [(m(r[0]), m(r[1]), r[2], tuple(r[3]), tuple(round(x / 256) for x in r[4]), round(r[5]), round(r[6])) + tuple(r[7:]) for r in v.get("jobs") or ()]
+    rows = []
+    for n, y in _P.decode_room_jobs(v.get("jobs")):
+        y.update(t0=m(y["t0"]), t1=m(y["t1"]), vram=[round(x / 256) for x in y["vram"]], ram=round(y["ram"]), cpu=round(y["cpu"]))
+        rows.append((n, _P.encode_room_job(y)))
     pr = [(r[0], round(r[1], 3), m(r[2]), m(r[3])) for r in v.get("plan_runs") or ()]
     cards = [[c[0], c[1], round(c[2] / 64), c[3]] for c in v.get("cards") or ()]
     base = {k: val for k, val in v.items() if k not in ("mem_anon", "est_t1", "cards", "job_util", "reclaim", "ps_d0", "ps_cr", "ext_reg", "priv", "cu", "keep", "hw", "ocpu")}
@@ -2423,8 +2441,12 @@ def room_key(v):
     if _fin(v.get("ocpu")) and float(v["ocpu"]) > _C.VOID_CPU:
         extra["ocpu"] = True
     if isinstance(v.get("priv"), list):
+        limit = _room_count(v, "nrun")
+        if limit is None:
+            limit = _room_count(v, "nkeep")
+        live = {n for n, _ in rows if limit is None or n < limit}
         extra["priv"] = [
-            [pl.get("p"), pl.get("par") or 1, m(pl.get("s")), pl.get("al"), pl.get("ri"),
+            [pl.get("p"), pl.get("par") or 1, m(pl.get("s")), pl.get("al"), _priv_ri(pl.get("ri"), live),
              pl.get("wp"), m(pl.get("gu")), bool(pl.get("ge")), pl.get("gp"), pl.get("pl") or 0, bool(pl.get("cn")),
              [[r[0], r[1], round(r[2]), round(r[3]), round(r[4]), r[5], r[6], None if r[7] is None else round(r[7]),
                None if r[8] is None else round(r[8]), r[9],
@@ -2512,7 +2534,7 @@ class _RoomHost:
         hw = v.get("hw_vram")
         self.hw_vram = (float(hw) if isinstance(hw, (int, float)) and not isinstance(hw, bool) and hw > 0
                         else (min((c.get("total") or 0.0) for c in self.S["cards"]) / 1024.0 if self.S["cards"] else None))
-        self.nrun = v.get("nrun") if _iint(v.get("nrun")) and v.get("nrun") >= 0 else None
+        self.nrun = _room_count(v, "nrun")
         rh_map = v.get("ram_hint") if isinstance(v.get("ram_hint"), dict) else {}
         et_map = v.get("est_t1") if isinstance(v.get("est_t1"), dict) else {}
         ju_map = v.get("job_util") if isinstance(v.get("job_util"), dict) else {}
@@ -2523,12 +2545,11 @@ class _RoomHost:
         cr_map = v.get("ps_cr") if isinstance(v.get("ps_cr"), dict) else {}
         pr_map = v.get("proj") if isinstance(v.get("proj"), dict) else {}
         self.unk_n = 0
-        raw_jobs = v.get("jobs") or ()
-        cut_n = v.get("nkeep") if (_iint(v.get("nkeep")) and v["nkeep"] >= (self.nrun or 0)) else self.nrun
-        if drop_book and cut_n is not None:
-            raw_jobs = raw_jobs[:cut_n]
-        for n, r in enumerate(raw_jobs):
-            y = dict(zip(ROOM_JOB, r))
+        self.own_index = {}  # 原行号 → 过滤坏行后的下标；旁表按原行号读取，推演按 own 下标访问
+        nkeep = _room_count(v, "nkeep")
+        cut_n = nkeep if nkeep is not None and nkeep >= (self.nrun or 0) else self.nrun
+        for n, y in _P.decode_room_jobs(v.get("jobs"), cut_n if drop_book else None):
+            self.own_index[n] = len(self.own)
             gs = ["c%d" % i for i in y["gpus"]]
             rh = rh_map.get(str(n))
             u_y = {"cores": 0.0} if y["idle"] else {}
@@ -2572,7 +2593,9 @@ class _RoomHost:
                                  gpus=gs, vram=dict(zip(gs, y["vram"])), hold=bool(y["hold"]),
                                  use=u_y, cards=0.0, **extra_y))
             for p, w in y.get("wait") or ():
-                self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (n,)
+                self.waiters[(p, w)] = self.waiters.get((p, w), ()) + (self.own_index[n],)
+        if self.nrun is not None:
+            self.nrun = sum(i < self.nrun for i in self.own_index)
         _init_ufull(self.S, self.own, uf_cards, limit=self.nrun)
         self.card_cap = {"c%s" % k: int(val) for k, val in v["cc"].items() if str(k).isdigit() and _iint(val) and val > 0} if isinstance(v.get("cc"), dict) else None
         self._cu_raw = {"c%s" % k: float(val) for k, val in v["cu"].items() if str(k).isdigit() and _fin(val)} if isinstance(v.get("cu"), dict) else {}
@@ -3141,8 +3164,9 @@ class _BacklogRunner:
                     all_nm_cnt[nm] = all_nm_cnt.get(nm, 0) + 1
         for h_id, V in H.items():
             hc = host_nm_cnt[h_id]
-            for jidx, y in enumerate(V.own):
-                y["_own_i"] = (h_id, jidx)
+            for raw_i, jidx in V.own_index.items():
+                y = V.own[jidx]
+                y["_own_i"] = (h_id, raw_i)
                 if y.get("_run_ref") is not None or (V.nrun is not None and jidx >= V.nrun):
                     continue
                 pr_y, nm = y.get("project"), y.get("name")
@@ -4522,15 +4546,14 @@ class ForecastMixin:
         """为旧版未报 est_t1 的健康同伴机 shared_room 补齐在跑未知时长任务的推演释放时刻（不改原 dict，#920）。"""
         if not isinstance(v, dict) or v.get("est_t1"):
             return v
-        nrun = v.get("nrun")
-        jobs = v.get("jobs") or ()
-        if not _iint(nrun) or nrun <= 0:
+        nrun = _room_count(v, "nrun")
+        if not nrun:
             return v
         et = {}
         pm = v.get("model") or ((((self.peer_st.get(h) or {}).get("info") or {}).get("gpus") or [{}])[0]).get("name")
-        for idx, r in enumerate(jobs[:nrun]):
-            if len(r) >= 11 and r[1] is None and not r[10]:
-                t_est = _S.fallback_run_end({"t0": r[0], "name": r[2], "hold": False}, now, self.hist, host=h, model=pm, pol=pol)
+        for idx, r in _P.decode_room_jobs(v.get("jobs"), nrun):
+            if r["t1"] is None and not r["hold"]:
+                t_est = _S.fallback_run_end(r, now, self.hist, host=h, model=pm, pol=pol)
                 if t_est is not None:
                     et[str(idx)] = int(round(t_est))
         if not et:
@@ -4608,8 +4631,9 @@ class ForecastMixin:
                                 priv_refs.add((d[0], d[1]))
         own_map = []
         self.shv = view = self._make_room(base, book, now, cut, owner_extra, wait, _norm_ext_reg(ext_reg, bool(reg_lanes)), own_map, priv_qs=priv_qs, priv_refs=priv_refs, card_cap=card_cap, card_cap_until=card_cap_until, live_ram=live_ram)
-        views = dict({h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol)
-                      for ps in speers.values() for h in ps if h != self.host}, **{self.host: view})
+        peers = dict.fromkeys(h for ps in speers.values() for h in ps if h != self.host)
+        views = {h: self._peer_room_fallback(h, self.peer_st[h].get("shared_room"), now, pol) for h in peers}
+        views[self.host] = view
         init_holds = {}
         for h_k, phs in [(self.host, getattr(self, "pool_holds", None))] + [
             (h, (self.peer_st.get(h) or {}).get("pool_holds")) for h in views if h != self.host
@@ -4859,6 +4883,14 @@ class ForecastMixin:
         ks_cur = self.ka_stuck()
         ka_stuck_u = frozenset(g["uuid"] for g in (self.info.get("gpus") or ()) if isinstance(g, dict) and g.get("uuid") and _K.ka_card_stuck(ks_cur, g.get("i")))
         ext_cpu_busy = bool(getattr(self, "cpu_n", 0) >= 2 and float((self.other.get("cpu") or 0.0)) > _C.VOID_CPU)
+        # 同一台同伴机可能消费多条清单，每次构造 plan_key 只解码一次。
+        room_keys = {}
+
+        def peer_key_for(h):
+            if h not in room_keys:
+                room_keys[h] = room_key(self.peer_st[h].get("shared_room"))
+            return room_keys[h]
+
         key += (bool(shut), throttled, gpar_empty_lanes, gpar_empty_cards, gpar_ext_busy, tuple(cards or ()), tuple(spare), tuple(sorted(lvl.items())), bool(g_whole), frozenset(g_gpus),
                 bool((getattr(self, "disk_gate", None) or {}).get("on")), bool(getattr(self, "gate", False)),
                 ext_gp_u, ext_leg_u, ka_stuck_u, ext_cpu_busy,
@@ -4867,7 +4899,7 @@ class ForecastMixin:
                        (_P.file_sig(q["jobs_path"]), _P.file_sig(q["state"])) if q.get("_proxy") else None,
                        tuple(sorted((c[0], c[3], c[3] in self.peer_st and round(((self.peer_ends.get(c[3]) or {}).get((q["project"], c[0])) or 0) / 60))
                                     for c in _Q.claims(q))),
-                       tuple(sorted((h, bool(x.get("take")), x.get("more"), room_key(self.peer_st[h].get("shared_room")))
+                       tuple(sorted((h, bool(x.get("take")), x.get("more"), peer_key_for(h))
                                     for h, x in speers[q["key"]].items() if h != self.host)) if fchs.get(backlog_group(q["shared"], q["project"])) == self.host else ())
                       for q in all_sh_qs))
         ctx = {"fchs": fchs, "proxy_qs": proxy_qs, "speers": speers, "cards": cards, "shut": shut,
@@ -4936,18 +4968,17 @@ class ForecastMixin:
                             pr_rm = pst.get("shared_room") or {}
                             pr_et = pr_rm.get("est_t1") if isinstance(pr_rm.get("est_t1"), dict) else {}
                             pr_proj = pr_rm.get("proj") if isinstance(pr_rm.get("proj"), dict) else {}
-                            pr_jobs = pr_rm.get("jobs") or ()
-                            pr_nrun = pr_rm.get("nrun") if (_iint(pr_rm.get("nrun")) and pr_rm.get("nrun") >= 0) else len(pr_jobs)
+                            pr_nrun = _room_count(pr_rm, "nrun")
                             cand_et = []
                             pj_t0 = pj.get("t0") if _fin(pj.get("t0")) else None
-                            for jidx, rj in enumerate(pr_jobs[:pr_nrun]):
-                                if len(rj) >= 3 and rj[2] == c[0] and rj[1] is None and str(jidx) in pr_et:
+                            for jidx, rj in _P.decode_room_jobs(pr_rm.get("jobs") if pr_et else None, pr_nrun):
+                                if rj["name"] == c[0] and rj["t1"] is None and str(jidx) in pr_et:
                                     if str(jidx) in pr_proj and pr_proj[str(jidx)] != q["project"]:
                                         continue
                                     ev_raw = pr_et[str(jidx)]
                                     if not _fin(ev_raw):
                                         continue
-                                    if pj_t0 is not None and _fin(rj[0]) and abs(float(rj[0]) - float(pj_t0)) > 2.0:
+                                    if pj_t0 is not None and rj["t0"] is not None and abs(rj["t0"] - pj_t0) > 2.0:
                                         continue
                                     cand_et.append(float(ev_raw))
                             if len(cand_et) == 1:
