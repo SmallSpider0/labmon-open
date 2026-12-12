@@ -7,11 +7,12 @@
      "checks": [{"id": "keepalive", "if": "test -x ka.sh", "cmd": "ka.sh running", "detail": ["tail -n1 ka.log"]}],
      "queues": [{"id": "q1", "type": "gpu_queue", "root": "/data/proj/code", "jobs": "jobs/q1.txt", ...}]}
 
-新增队列类型：写一个 `queue_<type>(spec) -> dict` 函数并登记到 QUEUE_ADAPTERS，
+新增队列类型：写一个 `queue_<type>(spec, proc) -> dict` 函数并登记到 QUEUE_ADAPTERS，
 返回的原始数据由本机 collect.py 里同名类型的解析函数转成统一的任务结构。
 """
 import base64
 import datetime
+import functools
 import glob
 import json
 import os
@@ -131,7 +132,8 @@ def num(x):
 
 
 # ---------------- 硬件 ----------------
-def gpus():
+def gpus(proc=None):
+    proc = proc or _ProcSnapshot()
     rc, txt = sh("nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
                  "power.draw,power.limit,uuid --format=csv,noheader,nounits")
     out = []
@@ -149,7 +151,7 @@ def gpus():
         for line in txt.splitlines():
             p = [x.strip() for x in line.split(",")]
             if len(p) in (2, 3) and p[0].isdigit():
-                args = read("/proc/%s/cmdline" % p[0], "") or ""
+                args = proc.cmdline(int(p[0])) or ""
                 pr = {"pid": int(p[0]), "mem": num(p[1]), "cmd": args.replace("\0", " ")[:200]}
                 if len(p) == 3 and p[2]:
                     pr["gpu_uuid"] = p[2]
@@ -224,19 +226,64 @@ def checks(entries):
 # ---------------- 队列适配器 ----------------
 TAIL_BYTES = 32768
 PROG_TAIL_MAX_BYTES = 262144   # 进度行被高频 \r 进度条刷出 32 KiB 窗口时的单次封顶回溯字节数（256 KiB）
+QLOG_TAIL_MAX_BYTES = 1 << 20
+QLOG_LINES = 400
 
 
-def _tail(path, nbytes=TAIL_BYTES):
-    """文件末尾 nbytes 字节的文字；从中间读起时丢掉开头那半行（按首个 \\r 或 \\n 切，兼容连续 \\r 进度条）。"""
+def _tail_size(f):
+    """始终从已打开的文件取长度，路径被替换时仍以原文件为准。"""
+    try:
+        return os.fstat(f.fileno()).st_size
+    except (AttributeError, OSError):
+        return f.seek(0, os.SEEK_END)
+
+
+def _tail_text(chunks, truncated, lines):
+    data = b"".join(reversed(chunks))
+    if truncated:
+        end = re.search(br"\r\n?|\n", data)
+        if not end:
+            return ""
+        data = data[end.end():]
+    text = data.decode("utf-8", "replace")
+    if lines is None:
+        return text
+    return text.rstrip() if truncated else text.strip()
+
+
+def _tail(path, nbytes=TAIL_BYTES, lines=None):
+    """最多取末尾 nbytes 字节，额外看前一字节以保留恰好对齐的首行。
+    指定 lines 时按队列日志的口径去掉文件首尾空白，已读够行数就停止回溯。
+    """
     try:
         with open(path, "rb") as f:
-            f.seek(0, 2)
-            n = f.tell()
-            f.seek(max(0, n - nbytes))
-            text = f.read().decode("utf-8", "replace")
+            size = pos = _tail_size(f)
+            start = max(0, pos - nbytes - 1)
+            chunks = []
+            candidates = 0
+            text = ""
+            while pos > start:
+                count = min(pos - start, TAIL_BYTES) if lines else pos - start
+                pos -= count
+                f.seek(pos)
+                block = f.read(count)
+                if len(block) != count:   # 读取期间缩容，不能把不连续的块拼成一行
+                    return ""
+                chunks.append(block)
+                if lines and pos > start:
+                    # 字节计数只用于初筛，解码后全角空格等也会被清掉。
+                    candidates += block.strip().count(b"\n")
+                    if candidates < lines:
+                        continue
+                text = _tail_text(chunks, pos > 0 or size > nbytes, lines)
+                if pos == start or sum(bool(line.strip()) for line in text.splitlines()) >= lines:
+                    break
+            # 截断重写后，较早的块仍可能读满。只检查缩容，不追读追加的内容。
+            if len(chunks) > 1 and _tail_size(f) < size:
+                return ""
+            return text
     except OSError:
         return ""
-    return re.split(r"[\r\n]", text, maxsplit=1)[-1] if n > nbytes else text
 
 
 def _attempt_lines(raw_text):
@@ -254,32 +301,46 @@ def _pick_progress(lines, prog_re):
     return prog[-1][-300:] if prog else None
 
 
-def _tree_stopped(pid):
-    """pid 及其子孙进程里是否有被 SIGSTOP 挂起的（/proc/<pid>/stat 状态为 T）。没有 /proc 时返回 None。"""
-    if not pid or not os.path.isdir("/proc"):
-        return None
-    kids, state = {}, {}
-    for d in os.listdir("/proc"):
-        if not d.isdigit():
-            continue
+class _ProcSnapshot:
+    """一轮探针内按需读取，GPU 与队列锁共用命令行，只有本机存活任务需要进程树。"""
+
+    def __init__(self):
+        self._cmdlines = {}
+
+    def cmdline(self, pid):
+        if pid not in self._cmdlines:
+            self._cmdlines[pid] = read("/proc/%d/cmdline" % pid)
+        return self._cmdlines[pid]
+
+    @functools.cached_property
+    def stopped(self):
+        """挂起进程及其全部祖先。沿父链遇到已标记的进程即停，每条边至多走一次。"""
         try:
-            with open("/proc/%s/stat" % d) as f:
-                s = f.read()
-            rest = s[s.rfind(")") + 2:].split()
-            state[int(d)] = rest[0]
-            kids.setdefault(int(rest[1]), []).append(int(d))
-        except (OSError, IndexError, ValueError):
-            pass
-    stack, seen = [pid], set()
-    while stack:
-        p = stack.pop()
-        if p in seen:
-            continue
-        seen.add(p)
-        if state.get(p) == "T":
-            return True
-        stack.extend(kids.get(p, []))
-    return False
+            names = os.listdir("/proc")
+        except OSError:
+            return None
+        parents, stopped = {}, set()
+        for d in names:
+            if not d.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % d) as f:
+                    rest = f.read().rsplit(")", 1)[1].split()
+                pid = int(d)
+                parents[pid] = int(rest[1])
+                if rest[0] == "T":
+                    stopped.add(pid)
+            except (OSError, IndexError, ValueError):
+                continue
+        for pid in list(stopped):
+            parent = parents[pid]
+            while parent and parent not in stopped:
+                stopped.add(parent)
+                parent = parents.get(parent)
+        return stopped
+
+    def tree_stopped(self, pid):
+        return pid in self.stopped if pid and self.stopped is not None else None
 
 
 _WIN_K32_CACHE = None
@@ -368,7 +429,7 @@ def _win_pid_alive_fallback(pid):
         return False
 
 
-def _pid_alive(pid, match=None):
+def _pid_alive(pid, match=None, proc=None):
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
@@ -390,7 +451,7 @@ def _pid_alive(pid, match=None):
     if not os.path.exists("/proc/%d" % pid) and not _ps_alive(pid):
         return False
     if match:
-        args = read("/proc/%d/cmdline" % pid, None)
+        args = (proc or _ProcSnapshot()).cmdline(pid)
         if args is None:
             args = sh("ps -p %d -o args=" % pid)[1]
         return match in (args or "")
@@ -435,7 +496,7 @@ def _fs_skew(qlog):
     return sk if 5 < abs(sk) < 86400 else 0.0
 
 
-def queue_gpu_queue(q):
+def queue_gpu_queue(q, proc=None):
     """文件标记式队列（labmon worker，或 A1 原来的 scripts/gpu_queue.sh）：
 
     - 清单 `<root>/<jobs>`：每行 `名称|命令`，# 开头为注释；行内 `est_min=N` 为估时（分钟）；
@@ -476,15 +537,17 @@ def queue_gpu_queue(q):
     state = env("QUEUE_STATE", q.get("state", "results/_queue"))
     logs = env("QUEUE_LOGS", q.get("logs", "results/_logs"))
     out = {"jobs": [], "marks": {}, "state_dir": state, "logs_dir": logs, "worker": q.get("worker")}   # worker 在管这条队列时为 {"wait": 等待原因或 None}
-    skew = _fs_skew(os.path.join(state, "queue.log"))
+    qlog = os.path.join(state, "queue.log")
+    skew = _fs_skew(qlog)
     out["fs_skew"] = round(skew, 1) if skew else None
 
     def mtime(f):                                # 文件修改时间换算成本机时钟
         return os.path.getmtime(f) - skew
 
+    proc = proc or _ProcSnapshot()
     lock = read(os.path.join(state, "lock"))
     out["lock_pid"] = int(lock) if lock and lock.isdigit() else None
-    out["lock_alive"] = False if ro else any(_pid_alive(out["lock_pid"], m) for m in (
+    out["lock_alive"] = False if ro else any(_pid_alive(out["lock_pid"], m, proc) for m in (
         [q["lock_match"]] if q.get("lock_match") else ["gpu_queue", "labmon_worker"]))
     pf = os.path.join(state, "paused")
     out["paused"] = (read(pf, "") or "有意暂停")[:200] if os.path.exists(pf) else None
@@ -522,7 +585,7 @@ def queue_gpu_queue(q):
             c["alive"] = away or (who == q.get("me") and _pid_alive(c["pid"]))
         else:                                    # 已归还主机的（readonly）都不算在跑
             c["alive"] = False if ro else True if away else _pid_alive(c["pid"])
-        c["stopped"] = _tree_stopped(c["pid"]) if c["alive"] and not away else None
+        c["stopped"] = proc.tree_stopped(c["pid"]) if c["alive"] and not away else None
         if who:
             c["host"] = who                      # 在哪台跑：清单搬走后原主机接着跑完手上那一格，项目页画到那台（#100）
         am = re.match(r"^a(\d{1,9})$", p[5]) if len(p) > 5 else None
@@ -565,7 +628,7 @@ def queue_gpu_queue(q):
                     out["jobs_sig"] = jsig       # 仅在正文与 .env 均成功读取且读前后签名一致时输出 jobs_sig
             except OSError:
                 pass
-    raw_lines = (read(os.path.join(state, "queue.log"), "") or "").splitlines()[-400:]
+    raw_lines = _tail(qlog, QLOG_TAIL_MAX_BYTES, QLOG_LINES).splitlines()[-QLOG_LINES:]
     out["log_tail"] = [_attach_local_tz(l) for l in raw_lines]
     return out
 
@@ -818,7 +881,8 @@ def main():
     spec = json.loads(base64.b64decode(sys.argv[1]).decode()) if len(sys.argv) > 1 else {}
     OUT["t"] = time.time()
     OUT["tz_offset"] = _local_tz_offset(OUT["t"])
-    OUT["gpu"], OUT["gpu_procs"] = gpus()
+    proc = _ProcSnapshot()
+    OUT["gpu"], OUT["gpu_procs"] = gpus(proc)
     OUT["cgroup"] = cgroup()
     la = read("/proc/loadavg", "")
     if la:
@@ -844,7 +908,7 @@ def main():
             q = dict(q, worker=wv[k])
         q = dict(q, me=spec.get("host"))         # 这台主机的 id：current 里放行的主机不是它时不查 PID
         try:
-            OUT["queues"][q["id"]] = fn(q)
+            OUT["queues"][q["id"]] = fn(q, proc)
             if "discovered" in q:                # 带上实际的目录与清单：页面按它认 worker 事件属于哪条车道
                 OUT["queues"][q["id"]]["discovered"] = dict(q["discovered"], root=q["root"], jobs=q["jobs"])
         except Exception as e:  # noqa: BLE001
