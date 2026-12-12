@@ -3139,8 +3139,15 @@ class FleetOpsTest(unittest.TestCase):
         self.remote = Remote()
         self.plat.avail[PID[PRIV]] = 4
         self.plat.avail[PID[PUB]] = 4
-        # 1) 1 台 4 卡容器占满 private_max=4：open 预检与提交均拦截，原地换人（4 - 4 + 4 = 4）守恒放行
         hf = Path(os.environ["LABMON_HOSTS"])
+        self._quota_private_full(hf)
+        c2 = self._quota_private_remaining(hf)
+        self._quota_public_limit(hf, c2)
+        self._quota_unlisted_and_availability(c2)
+        self._quota_gpu_counts(c2)
+
+    def _quota_private_full(self, hf):
+        # 1) 1 台 4 卡容器占满 private_max=4：open 预检与提交均拦截，原地换人（4 - 4 + 4 = 4）守恒放行
         hf.write_text(
             f'[fleet]\nprivate_pools = ["{PRIV}"]\nprivate_max = 4\npublic_max = 2\n'
             f'platform = "{self.plat.url}"\nplatform_user = "u"\n'
@@ -3182,6 +3189,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("专用池运行中 4 卡（上限 4 卡），再开 1 卡会超（开完 5 卡）", FO.op()["error"])
         self.assertEqual(self.paths(n0), [])
 
+    def _quota_private_remaining(self, hf):
         # 2) 1 台 2 卡 + 1 台 1 卡剩 1 卡（private_max=4）：开 1 卡放行，开 2 卡在 preview 与 _new_job 均拦截
         hf.write_text(
             f'[fleet]\nprivate_pools = ["{PRIV}"]\nprivate_max = 4\npublic_max = 2\n'
@@ -3218,7 +3226,9 @@ class FleetOpsTest(unittest.TestCase):
                 th.join(10)
         self.assertIn("专用池运行中 3 卡（上限 4 卡），再开 2 卡会超（开完 5 卡）", FO.op()["error"])
         self.assertEqual(self.paths(n1), [])
+        return c2
 
+    def _quota_public_limit(self, hf, c2):
         # 3) 公用池多卡超 public_max=2：open 2 卡（1+2>2）、reconcile、停机重开 renew 与异常拉起 recover 均拦截
         n2 = len(self.plat.calls)
         FO.start("open", c2, ids=[], person="EE", pool=PUB, gpus=2, probe=self.remote.probe,
@@ -3276,6 +3286,7 @@ class FleetOpsTest(unittest.TestCase):
         self.assertIn("公用池已占 1 卡（全组上限 2 卡），再开 DD（2 卡）会超", FO.op()["error"])
         self.assertEqual(self.paths(n4), [])
 
+    def _quota_unlisted_and_availability(self, c2):
         # 4) 未登记多卡作业（列表行不带 gpu，经 _unlisted_ports 顺带读 roles 的 gpuTotal=3）复核拦截
         c4 = dict(c2, public_max=4)
         self.plat.jobs.append({"id": "jun3", "taskName": "ZZ3", "poolName": PUB, "createTime": "2026-11-05 11:00:00",
@@ -3300,6 +3311,7 @@ class FleetOpsTest(unittest.TestCase):
         pd_never = FO._pools_data(c2, {"pools": {PRIV: {"id": "p1", "hosts": [], "specs": []}}})
         self.assertEqual((pd_never[PRIV]["avail_gpus"], pd_never[PRIV]["exhausted"]), (None, False))
 
+    def _quota_gpu_counts(self, c2):
         # 6) 回归（#903 预审项 2/3/4）：_job_gpus 穿透命中 cached_gpu、reconcile 写回已知 row["gpu"]（未知不写假 1）、
         #    from_detail 多 role 汇总、_pool_running_gpus 实时 unlisted_gpus 优先级高于旧缓存、_new_job 多 role 模板同源拦截
         self.assertEqual(

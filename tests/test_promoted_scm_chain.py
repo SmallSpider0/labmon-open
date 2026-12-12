@@ -445,6 +445,11 @@ pool = "{PUB}"
                 "servers": {},
             })
 
+        self._chain_promoted_renew(fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls)
+        self._chain_promoted_ka_recover(fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls)
+        self._chain_plain_and_borrowed(fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls)
+
+    def _chain_promoted_renew(self, fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls):
         # 1. 升格新主机 fsrv_new 无 fatal 本地依赖：续租走 R.begin + mine_up/R.after，写 renew_ready 唤醒，绝不调 keepalive
         init_op("renew", ["fsrv_new"])
         with mock.patch.object(FO, "keepalive", side_effect=fake_ka):
@@ -500,6 +505,7 @@ pool = "{PUB}"
         self.assertIsNotNone(res_addr)
         self.assertEqual(res_addr["state"], "held")
 
+    def _chain_promoted_ka_recover(self, fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls):
         # 3. 升格主机续租停在最后一步后点「继续」（run_ka）与异常停机自动拉起（run_recover）均走 mine_up 而非 keepalive
         started_workers.clear()
         init_op("ka", ["fsrv_old"])
@@ -533,6 +539,7 @@ pool = "{PUB}"
         self.assertEqual(started_workers, ["fsrv_new"])
         self.assertEqual(ka_calls, [])
 
+    def _chain_plain_and_borrowed(self, fcfg, cli, now, init_op, fake_ka, fake_start_worker, fake_ovr, started_workers, ka_calls):
         # 4. 红线回归：未入池、未借用的普通组内他人机 fsrv_plain 续租走 keepalive，绝不调 R.begin / start_worker
         started_workers.clear()
         ka_calls.clear()

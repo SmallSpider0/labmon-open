@@ -1356,6 +1356,78 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
         raise U.Denied(403, f"最近一次平台核对账号（{plat_cached_user}）与当前配置（{plat_user}）不一致，请重新「与平台核对」")
 
     now = time.time() if t is None else t
+    detail, clone_cfg, created = _adopt_detail(cfg, plat, row, jid, job_name, pool, plat_user, actor, client, now)
+    ssh, port, target_id, restore_host = _adopt_target(cfg, detail, jid, job_name, pool, custom_id)
+    target_label = custom_label or f"{target_id}（自用）"
+    _, hid = C.add_mine_host(target_id, job_name, ssh, port, pool, target_label, actor, update_label=bool(custom_label))
+    saved_host = next((h for h in active_hosts() if str(h["id"]) == hid), {})
+    final_label = str(saved_host.get("label") or target_label)
+
+    was_dropped = bool((boot().get(hid) or {}).get("dropped"))
+
+    def upd_boot(b):
+        # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
+        e = {
+            **detail,
+            "holder": actor,
+            "job": job_name,
+            "job_id": jid,
+            "pool": pool,
+            "ports": {"22": str(port), **(detail.get("ports") or {})},
+            "src": "平台纳管",
+            "t": round(now),
+        }
+        if created:
+            e["created"] = created
+        if clone_cfg is not None:
+            e.update(clone=clone_cfg, clone_job=jid, clone_t=round(now))
+        b[hid] = e
+
+    F.edit_state("boot.json", upd_boot)
+    _forget_id(hid)
+
+    unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
+
+    def upd_plat(d):
+        for item in d.get("running") or []:
+            if str(item.get("id")) == jid:
+                item["sid"] = f"自用 {hid}"
+                for k in ("suggested_id", "restore_id"):
+                    item.pop(k, None)
+        if d.get("issues"):
+            d["issues"] = [m for m in d["issues"] if not str(m).startswith(unlisted_prefix)]
+
+    F.edit_state("platform.json", upd_plat)
+
+    tgt = next((s for s in FB.mine(cfg) if s["id"] == hid),
+               {"id": hid, "ssh": ssh, "port": port, "mine": True,
+                "known_hosts": saved_host.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts")})
+    (forget_fn or F.forget)(tgt)
+    mine_h = _mine_host_spec(hid, tgt)
+    ovr_fn = clear_ovr or clear_overrides
+    ovr_run = (lambda h, cmd: ssh_fn(h, cmd)[:2]) if ssh_fn is not None else None
+    ovr_cleared, ovr_msg = _clear_mine_overrides(
+        hid, mine_h, borrow_only=not was_dropped, ovr_fn=ovr_fn, ovr_run=ovr_run,
+    )
+    if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令":
+        log(f"平台纳管 {hid}：{ovr_msg}")
+    elif not ovr_cleared:
+        log(f"平台纳管 {hid}：未能清理遗留借用指令：{ovr_msg}")
+    O.clear_sent(hid)
+    O.clear_relaunch(hid)
+    F._event("fleet_boot", hid, f"{actor}（{hid}）平台纳管：接管运行中作业 {job_name}（{pool}，22→{port}）", now, actor)
+    ovr_note = f"；{ovr_msg}" if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令" else ""
+    msg = (f"已纳管为自用主机 {hid}（{ssh}:{port}），已清理旧主机密钥{ovr_note}，看板下一轮采集将自动拉起 worker"
+           + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
+    return {"id": hid, "label": final_label, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
+            "holder": actor, "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "restored": bool(restore_host),
+            "msg": msg, "ops": view(cfg, t=now)}
+
+
+def _adopt_detail(cfg, plat, row, jid, job_name, pool, plat_user, actor, client, now):
+    """复核未登记作业的归属，优先取在线详情与克隆，缺会话时用核对缓存。"""
+    from . import users as U
+
     _restore()
     locked_adopt = False
     if client is not None:
@@ -1435,6 +1507,13 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
     finally:
         if locked_adopt:
             _RELOGIN_LOCK.release()
+    return detail, clone_cfg, created
+
+
+def _adopt_target(cfg, detail, jid, job_name, pool, custom_id):
+    """核对端口、清单占用与历史归还记录，确定可登记的目标。"""
+    from . import users as U
+    from .worker.pure import POOL, is_pool_id
 
     ip = detail.get("ip")
     p22 = (detail.get("ports") or {}).get("22")
@@ -1488,71 +1567,7 @@ def adopt_unlisted(job_id: str, account: str, *, host_id: str | None = None, lab
         if custom_id is None:
             raise P.PlatformError(f"默认主机 id {target_id} 已在主机清单中存在，请指定一个不冲突的主机 id")
         raise P.PlatformError(f"主机清单里已有主机 id {target_id}，请换一个 id")
-
-    target_label = custom_label or f"{target_id}（自用）"
-    _, hid = C.add_mine_host(target_id, job_name, ssh, port, pool, target_label, actor, update_label=bool(custom_label))
-    saved_host = next((h for h in active_hosts() if str(h["id"]) == hid), {})
-    final_label = str(saved_host.get("label") or target_label)
-
-    was_dropped = bool((boot().get(hid) or {}).get("dropped"))
-
-    def upd_boot(b):
-        # 重建干净条目：未取得当前作业有效克隆配置时绝不保留旧条目遗留的 clone/clone_job/clone_t/dropped 等脏字段
-        e = {
-            **detail,
-            "holder": actor,
-            "job": job_name,
-            "job_id": jid,
-            "pool": pool,
-            "ports": {"22": str(port), **(detail.get("ports") or {})},
-            "src": "平台纳管",
-            "t": round(now),
-        }
-        if created:
-            e["created"] = created
-        if clone_cfg is not None:
-            e.update(clone=clone_cfg, clone_job=jid, clone_t=round(now))
-        b[hid] = e
-
-    F.edit_state("boot.json", upd_boot)
-    _forget_id(hid)
-
-    unlisted_prefix = f"平台上运行中、看板没登记：{job_name}（{pool}，"
-
-    def upd_plat(d):
-        for item in d.get("running") or []:
-            if str(item.get("id")) == jid:
-                item["sid"] = f"自用 {hid}"
-                for k in ("suggested_id", "restore_id"):
-                    item.pop(k, None)
-        if d.get("issues"):
-            d["issues"] = [m for m in d["issues"] if not str(m).startswith(unlisted_prefix)]
-
-    F.edit_state("platform.json", upd_plat)
-
-    tgt = next((s for s in FB.mine(cfg) if s["id"] == hid),
-               {"id": hid, "ssh": ssh, "port": port, "mine": True,
-                "known_hosts": saved_host.get("known_hosts") or os.path.expanduser("~/.ssh/known_hosts")})
-    (forget_fn or F.forget)(tgt)
-    mine_h = _mine_host_spec(hid, tgt)
-    ovr_fn = clear_ovr or clear_overrides
-    ovr_run = (lambda h, cmd: ssh_fn(h, cmd)[:2]) if ssh_fn is not None else None
-    ovr_cleared, ovr_msg = _clear_mine_overrides(
-        hid, mine_h, borrow_only=not was_dropped, ovr_fn=ovr_fn, ovr_run=ovr_run,
-    )
-    if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令":
-        log(f"平台纳管 {hid}：{ovr_msg}")
-    elif not ovr_cleared:
-        log(f"平台纳管 {hid}：未能清理遗留借用指令：{ovr_msg}")
-    O.clear_sent(hid)
-    O.clear_relaunch(hid)
-    F._event("fleet_boot", hid, f"{actor}（{hid}）平台纳管：接管运行中作业 {job_name}（{pool}，22→{port}）", now, actor)
-    ovr_note = f"；{ovr_msg}" if ovr_cleared and ovr_msg and ovr_msg != "无遗留借用指令" else ""
-    msg = (f"已纳管为自用主机 {hid}（{ssh}:{port}），已清理旧主机密钥{ovr_note}，看板下一轮采集将自动拉起 worker"
-           + ("" if clone_cfg else "；克隆配置将在下次「与平台核对」补存"))
-    return {"id": hid, "label": final_label, "ssh": ssh, "port": port, "job": job_name, "pool": pool,
-            "holder": actor, "gpu": detail.get("gpu"), "has_clone": bool(clone_cfg), "restored": bool(restore_host),
-            "msg": msg, "ops": view(cfg, t=now)}
+    return ssh, port, target_id, restore_host
 
 
 # ---------- 续租、开保活 ----------
@@ -3198,6 +3213,20 @@ def session_notices(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     return _emit(nkey, f"{hint}{due_tail}；{auto_label}已暂停，请到看板点「重新连接」恢复")
 
 
+def _auto_alert(out, notify_fn):
+    """汇总管理员告警，并向持有人发送对应提醒。"""
+    def alert(s: dict, msg: str, holder_msg: str | None = None) -> None:
+        out.append(msg)
+        accts = _holder_notify_accounts(s)
+        if accts:
+            hmsg = holder_msg or msg
+            if notify_fn is not None:
+                notify_fn([hmsg], to=accts)
+            else:
+                notify([hmsg], to=accts, cat="host_lease")
+    return alert
+
+
 def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *, t: float | None = None,
                     start_fn=None, notify_fn=None, ovr_fn=None, grace_stop_fn=None) -> list[str]:
     """四阶段算力池优雅自动续租 + 组内两段式自动续租主调度（#319/#908）：
@@ -3229,33 +3258,14 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
     ar = auto_renew_state()
     sess = session(now, cfg)
     logged_in = bool(sess["logged_in"] and sess["state"] != "expired")
-    cands = []
-    for s in slots:
-        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
-        if not en:
-            continue
-        end, is_idle, summary, worker_side, _ = _host_lease_and_state(
-            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
-        )
-        if not end or end <= now:
-            continue
-        cands.append((end - now, end, s, is_idle, summary, worker_side, pid))
+    cands = _renew_candidates(cfg, slots, hosts_by_id, fleet_sts, pool_map, hosts_cfg, boots, rst, now)
     if not cands:
         return []
     cands.sort(key=lambda x: x[0])
 
     out: list[str] = []
     use_ovr = ovr_fn or R._ovr
-
-    def _alert_holder_and_admin(s: dict, msg: str, holder_msg: str | None = None) -> None:
-        out.append(msg)
-        accts = _holder_notify_accounts(s)
-        if accts:
-            hmsg = holder_msg or msg
-            if notify_fn is not None:
-                notify_fn([hmsg], to=accts)
-            else:
-                notify([hmsg], to=accts, cat="host_lease")
+    alert = _auto_alert(out, notify_fn)
 
     for left, end, s, is_idle, summary, worker_side, pid in cands:
         sid = s["id"]
@@ -3284,28 +3294,9 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     msg = f"{label} 强续受阻：剩 {left_m} 分钟到期（{fmt_time(end)}），平台登录已失效，请到看板检查自动续登状态或手动续租"
                     holder_msg = f"{label} 强续受阻：剩 {left_m} 分钟到期（{fmt_time(end)}），平台登录已失效，联系管理员续租"
                     log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
-                    _alert_holder_and_admin(s, msg, holder_msg)
+                    alert(s, msg, holder_msg)
                 continue
-            if start_fn is None and _RELOGIN_LOCK.locked():
-                log(f"自动强续 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
-                break
-            _mark_auto_try(sid, round(end), "force", now)
-            audit_msg = f"{label} 开始强续：剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前{summary}"
-            try:
-                (start_fn or start)("renew", cfg, ids=[sid], ack=[sid],
-                                    auto_mode="force", auto_end=round(end), auto_summary=summary)
-            except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
-                if _is_transient_start_busy(x):
-                    _unmark_auto_try(sid, round(end), "force")
-                    log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
-                    break
-                _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
-                err_msg = f"{label} 强续启动失败：{x}（本期不再重试）"
-                log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
-                _alert_holder_and_admin(s, err_msg)
-                break
-            log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
-            _alert_holder_and_admin(s, audit_msg)
+            _start_force_renew(cfg, s, sid, label, left, end, summary, now, start_fn, alert)
             break
 
         # S4-a：到期前 force_warn_min 分钟预警（发完预警后不阻断落入 S4-b 优雅停或 S3 温和续租，#326/#908）
@@ -3319,129 +3310,15 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                 msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续{force_at}；不续去看板标「本期不续」"
                 holder_msg = f"{label} 即将强续：剩 {left_m} 分钟到期（{fmt_time(end)}，{summary}），到期前 {fm} 分钟自动强续；不续联系管理员"
                 log_events([{"kind": "lease", "host": sid, "who": s.get("holder"), "msg": msg}])
-                _alert_holder_and_admin(s, msg, holder_msg)
+                alert(s, msg, holder_msg)
 
         # S4-b：T-40m 优雅停兜底（#908）：仅限受管 SCM 常驻/升格池机，且受温和续租窗口 win_s 夹紧（绝不在温和窗口外提前锁卡空烧）
         grace_win_s = min(grace_s, win_s) if win_s > 0 else 0.0
         if is_scm and grace_win_s > force_s and left <= grace_win_s and not is_idle:
             e_host = hosts_by_id.get(hid)
-            if F.worker_fresh(e_host):
-                st_obj = (e_host or {}).get("status") or {}
-                run_jobs = [j for j in (st_obj.get("running") or []) if isinstance(j, dict) and not j.get("hold")]
-                gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
-                same_gs = isinstance(gs_prev, dict) and _same_period(gs_prev.get("lease_end"), end)
-                # 兼容历史无 sent_keys 字段的同租期记录：避免升级瞬间对旧记录整机重发
-                legacy_done = same_gs and "sent_keys" not in gs_prev
-                if run_jobs and not legacy_done:
-                    prev_keys = set(gs_prev.get("sent_keys") or ()) if same_gs else set()
-                    prev_jobs = list(gs_prev.get("jobs") or ()) if same_gs else []
-                    prev_skipped = list(gs_prev.get("skipped") or ()) if same_gs else []
-                    pending_jobs: list[tuple[str, dict]] = []
-                    skip_bnd: list[str] = []
-                    for j in run_jobs:
-                        smode = str(j.get("stop") or "boundary").strip()
-                        jname = str(j.get("name") or "?")
-                        if smode != "term" and not smode.startswith("file:"):
-                            skip_bnd.append(jname)
-                            continue
-                        t0_raw = j.get("t0")
-                        t0_s = (
-                            str(round(float(t0_raw)))
-                            if isinstance(t0_raw, (int, float)) and not isinstance(t0_raw, bool) and math.isfinite(float(t0_raw))
-                            else ""
-                        )
-                        jkey = f"{j.get('project') or ''}/{jname}:{j.get('pid')}:{t0_s}"
-                        if jkey in prev_keys:
-                            continue
-                        pending_jobs.append((jkey, j))
-                    if pending_jobs:
-                        from . import queuectl as QCTL
-                        from .worker import common as _WC
-                        stop_fn = grace_stop_fn or QCTL.graceful_stop_job
-                        hc = hosts_cfg.get(hid) or {}
-                        caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), (list, tuple, set)) else None
-                        # 双重防守①：锁 drain 前先核对目标 worker 是否已上报 gstop1 能力，旧 worker 绝不提前锁卡空烧
-                        if not isinstance(caps, (list, tuple, set)) or _WC.GRACE_STOP_CAP not in caps:
-                            merged_keys = sorted(prev_keys | {jk for jk, _ in pending_jobs})
-                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
-                            rec_gs = {
-                                "lease_end": round(end), "t": round(now),
-                                "jobs": prev_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
-                            }
-                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
-                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
-                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
-                            ))
-                            ar["grace_stop"][sid] = rec_gs
-                            if hid != sid:
-                                ar["grace_stop"][hid] = rec_gs
-                            log(f"续租优雅停 {label}：目标 worker 未报 {_WC.GRACE_STOP_CAP} 能力，跳过提前排空与优雅停")
-                            continue
-                        # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
-                        cur_ovrs = st_obj.get("overrides") or []
-                        locked_gs_now = False
-                        if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
-                            ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
-                            if not ok_dr:
-                                log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
-                                continue
-                            locked_gs_now = True
-                        new_sent_names: list[str] = []
-                        new_sent_keys: set[str] = set()
-                        perm_skip_keys: set[str] = set()
-                        skip_other: list[str] = []
-                        for jkey, j in pending_jobs:
-                            jname = str(j.get("name") or "?")
-                            try:
-                                res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
-                                if isinstance(res, dict) and res.get("ok"):
-                                    new_sent_names.append(jname)
-                                    new_sent_keys.add(jkey)
-                                else:
-                                    sk_code = (res or {}).get("skipped")
-                                    if sk_code in ("boundary", "old_worker", "no_pid", "invalid_job", "no_home"):
-                                        perm_skip_keys.add(jkey)
-                                    skip_other.append(f"{jname}（{(res or {}).get('reason', '未发送')}）")
-                            except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志，不写死 sent_keys 以便下轮补发
-                                log(f"续租优雅停 {hid}:{jname} 失败：{x}")
-                                skip_other.append(f"{jname}（{x}）")
-                        merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
-                        # 双重防守②：本轮在尚未到硬排空时刻（left > drain_s）刚锁了 grace_stop drain 但实际 0 任务发出，立即回滚回 deadline 防空烧
-                        if locked_gs_now and left > drain_s and not merged_jobs:
-                            R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now, reasons=("grace_stop",))
-                        # 仅落盘已成功发送与不可恢复跳过的任务键；瞬时失败的任务留待后续轮次补发
-                        if new_sent_keys or perm_skip_keys:
-                            merged_keys = sorted(prev_keys | new_sent_keys | perm_skip_keys)
-                            merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
-                            rec_gs = {
-                                "lease_end": round(end), "t": round(now),
-                                "jobs": merged_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
-                            }
-                            F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
-                                d.setdefault("grace_stop", {}).__setitem__(sid, r),
-                                d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
-                            ))
-                            ar["grace_stop"][sid] = rec_gs
-                            if hid != sid:
-                                ar["grace_stop"][hid] = rec_gs
-                        if new_sent_names:
-                            bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd and not prev_jobs else ""
-                            act_lbl = "补发优雅停" if prev_jobs else "发优雅停"
-                            gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(new_sent_names)} {act_lbl}（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
-                            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
-                            out.append(gmsg)
-                        elif skip_other:
-                            log(f"续租优雅停 {hid} 未能发送：{'；'.join(skip_other)}")
-                    elif not same_gs:
-                        # 首次扫描且全为 boundary 不可中断任务：落盘空 jobs 记录（renew.py 依赖 jobs 非空不误展 grace_stop）
-                        rec_gs = {"lease_end": round(end), "t": round(now), "jobs": [], "sent_keys": [], "skipped": skip_bnd}
-                        F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
-                            d.setdefault("grace_stop", {}).__setitem__(sid, r),
-                            d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
-                        ))
-                        ar["grace_stop"][sid] = rec_gs
-                        if hid != sid:
-                            ar["grace_stop"][hid] = rec_gs
+            if _renew_grace_stop(s, sid, hid, label, e_host, hosts_cfg, ar, left, end, now,
+                                 drain_s, use_ovr, grace_stop_fn, out):
+                continue
 
         # S1/S2/S3：温和空闲自动续租（同期本段最多 1 次，失败即熔断本段不重试）
         if win_s > 0 and left <= win_s and is_idle:
@@ -3458,43 +3335,213 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
                     ]
                     if other_dr:
                         continue
-            if start_fn is None and _RELOGIN_LOCK.locked():
-                log(f"自动续租 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+            if _start_gentle_renew(cfg, s, sid, hid, is_scm, label, pid, left, end, summary, now, drain_s,
+                                   hosts_by_id, rst, ovr_fn, use_ovr, start_fn, out):
                 break
-            # S2 原子先锁 drain（#908）：受管 SCM 主机发起温和续租前必先落盘 drain 锁住 worker，彻底消除抢跑短任务熔断竞态
-            locked_now_idle = False
-            if is_scm and (pid is not None or ovr_fn is not None or start_fn is None):
-                e_host = hosts_by_id.get(hid) or {}
-                cur_ovrs = (e_host.get("status") or {}).get("overrides") or []
-                has_drain_ovr = any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs)
-                cur_res = (rst.get("res") or {}).get(hid) or {}
-                if not has_drain_ovr or cur_res.get("mode") != "drain":
-                    dr_reason = "deadline_reached" if left <= drain_s else "idle_fast"
-                    ok_dr, _ = R.lock_drain(hid, end, reason=dr_reason, ovr=use_ovr, drain_s=drain_s, t=now)
-                    if not ok_dr:
-                        log(f"自动续租 {label}：下发 drain 锁失败，本轮暂不发起续租")
-                        continue
-                    locked_now_idle = dr_reason == "idle_fast"
-            _mark_auto_try(sid, round(end), "gentle", now)
-            msg = f"空闲自动续租：{label} 剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
-            ignore_lw = True if pid is not None else bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
-            try:
-                (start_fn or start)("renew", cfg, ids=[sid], ack=[],
-                                    auto_mode="gentle", auto_end=round(end), auto_summary=summary,
-                                    ignore_lw=ignore_lw)
-            except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
-                if locked_now_idle and left > drain_s:
-                    R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now)
-                if _is_transient_start_busy(x):
-                    _unmark_auto_try(sid, round(end), "gentle")
-                    log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
-                    break
-                _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
-                out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
-                break
-            log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
-            break
     return out
+
+
+def _renew_candidates(cfg, slots, hosts_by_id, fleet_sts, pool_map, hosts_cfg, boots, rst, now):
+    """收集已开启自动续租且租期未到的主机。"""
+    cands = []
+    for s in slots:
+        en, pid = slot_auto_renew_enabled(s, cfg, pool_map=pool_map, hosts_cfg=hosts_cfg)
+        if not en:
+            continue
+        end, is_idle, summary, worker_side, _ = _host_lease_and_state(
+            s, cfg, hosts_by_id, fleet_sts, boots=boots, pool_map=pool_map, renew_st=rst,
+        )
+        if not end or end <= now:
+            continue
+        cands.append((end - now, end, s, is_idle, summary, worker_side, pid))
+    return cands
+
+
+def _start_force_renew(cfg, s, sid, label, left, end, summary, now, start_fn, alert):
+    """发起临期强续，遇瞬态锁忙时撤回本期尝试记录。"""
+    if start_fn is None and _RELOGIN_LOCK.locked():
+        log(f"自动强续 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+        return
+    _mark_auto_try(sid, round(end), "force", now)
+    audit_msg = f"{label} 开始强续：剩 {max(1, round(left / 60))} 分钟到期（{fmt_time(end)}），当前{summary}"
+    try:
+        (start_fn or start)("renew", cfg, ids=[sid], ack=[sid],
+                            auto_mode="force", auto_end=round(end), auto_summary=summary)
+    except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
+        if _is_transient_start_busy(x):
+            _unmark_auto_try(sid, round(end), "force")
+            log(f"自动强续 {label} 暂缓：{x}（保留本期强续机会，下一轮继续）")
+            return
+        _finish_auto_try(sid, round(end), "force", ok=False, err=str(x), t=now)
+        err_msg = f"{label} 强续启动失败：{x}（本期不再重试）"
+        log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": err_msg}])
+        alert(s, err_msg)
+        return
+    log_events([{"kind": "auto_force_renew", "host": sid, "who": s.get("holder"), "msg": audit_msg}])
+    alert(s, audit_msg)
+
+
+def _start_gentle_renew(cfg, s, sid, hid, is_scm, label, pid, left, end, summary, now, drain_s,
+                        hosts_by_id, rst, ovr_fn, use_ovr, start_fn, out) -> bool:
+    """返回是否结束本轮续租。排空失败时继续看下一台。"""
+    if start_fn is None and _RELOGIN_LOCK.locked():
+        log(f"自动续租 {label}：平台会话锁正忙，本轮暂缓，下一轮继续")
+        return True
+    # S2 原子先锁 drain（#908）：受管 SCM 主机发起温和续租前必先落盘 drain 锁住 worker，彻底消除抢跑短任务熔断竞态
+    locked_now_idle = False
+    if is_scm and (pid is not None or ovr_fn is not None or start_fn is None):
+        e_host = hosts_by_id.get(hid) or {}
+        cur_ovrs = (e_host.get("status") or {}).get("overrides") or []
+        has_drain_ovr = any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs)
+        cur_res = (rst.get("res") or {}).get(hid) or {}
+        if not has_drain_ovr or cur_res.get("mode") != "drain":
+            dr_reason = "deadline_reached" if left <= drain_s else "idle_fast"
+            ok_dr, _ = R.lock_drain(hid, end, reason=dr_reason, ovr=use_ovr, drain_s=drain_s, t=now)
+            if not ok_dr:
+                log(f"自动续租 {label}：下发 drain 锁失败，本轮暂不发起续租")
+                return False
+            locked_now_idle = dr_reason == "idle_fast"
+    _mark_auto_try(sid, round(end), "gentle", now)
+    msg = f"空闲自动续租：{label} 剩 {left / 3600:.1f} 小时到期（{fmt_time(end)}），当前空闲（{summary}）"
+    ignore_lw = True if pid is not None else bool(cfg.get("auto_renew_ignore_mine_lw") and s.get("mine"))
+    try:
+        (start_fn or start)("renew", cfg, ids=[sid], ack=[],
+                            auto_mode="gentle", auto_end=round(end), auto_summary=summary,
+                            ignore_lw=ignore_lw)
+    except Exception as x:  # noqa: BLE001 — 瞬态锁忙暂缓不耗配额，真实启动失败即熔断不重试
+        if locked_now_idle and left > drain_s:
+            R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now)
+        if _is_transient_start_busy(x):
+            _unmark_auto_try(sid, round(end), "gentle")
+            log(f"自动续租 {label} 暂缓：{x}（保留本期尝试机会，下一轮继续）")
+            return True
+        _finish_auto_try(sid, round(end), "gentle", ok=False, err=str(x), t=now)
+        out.append(f"{label} 自动续租失败：{x}（本期不再重试）")
+        return True
+    log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": msg}])
+    return True
+
+
+def _grace_candidates(run_jobs, prev_keys):
+    """按本期已处理的任务键去重，分出不可提前打断的任务。"""
+    pending_jobs: list[tuple[str, dict]] = []
+    skip_bnd: list[str] = []
+    for j in run_jobs:
+        smode = str(j.get("stop") or "boundary").strip()
+        jname = str(j.get("name") or "?")
+        if smode != "term" and not smode.startswith("file:"):
+            skip_bnd.append(jname)
+            continue
+        t0_raw = j.get("t0")
+        t0_s = (
+            str(round(float(t0_raw)))
+            if isinstance(t0_raw, (int, float)) and not isinstance(t0_raw, bool) and math.isfinite(float(t0_raw))
+            else ""
+        )
+        jkey = f"{j.get('project') or ''}/{jname}:{j.get('pid')}:{t0_s}"
+        if jkey in prev_keys:
+            continue
+        pending_jobs.append((jkey, j))
+    return pending_jobs, skip_bnd
+
+
+def _save_grace_stop(ar, sid, hid, rec_gs):
+    """组内编号与对应 worker 编号共享本期优雅停记录。"""
+    F.edit_state("auto_renew.json", lambda d, sid=sid, hid=hid, r=rec_gs: (
+        d.setdefault("grace_stop", {}).__setitem__(sid, r),
+        d["grace_stop"].__setitem__(hid, r) if hid != sid else None,
+    ))
+    ar["grace_stop"][sid] = rec_gs
+    if hid != sid:
+        ar["grace_stop"][hid] = rec_gs
+
+
+def _renew_grace_stop(s, sid, hid, label, e_host, hosts_cfg, ar, left, end, now,
+                      drain_s, use_ovr, grace_stop_fn, out) -> bool:
+    """处理优雅停。缺少能力或排空失败时返回真，跳到下一台。"""
+    if F.worker_fresh(e_host):
+        st_obj = (e_host or {}).get("status") or {}
+        run_jobs = [j for j in (st_obj.get("running") or []) if isinstance(j, dict) and not j.get("hold")]
+        gs_prev = (ar.get("grace_stop") or {}).get(sid) or (ar.get("grace_stop") or {}).get(hid)
+        same_gs = isinstance(gs_prev, dict) and _same_period(gs_prev.get("lease_end"), end)
+        # 兼容历史无 sent_keys 字段的同租期记录：避免升级瞬间对旧记录整机重发
+        legacy_done = same_gs and "sent_keys" not in gs_prev
+        if run_jobs and not legacy_done:
+            prev_keys = set(gs_prev.get("sent_keys") or ()) if same_gs else set()
+            prev_jobs = list(gs_prev.get("jobs") or ()) if same_gs else []
+            prev_skipped = list(gs_prev.get("skipped") or ()) if same_gs else []
+            pending_jobs, skip_bnd = _grace_candidates(run_jobs, prev_keys)
+            if pending_jobs:
+                from . import queuectl as QCTL
+                from .worker import common as _WC
+                stop_fn = grace_stop_fn or QCTL.graceful_stop_job
+                hc = hosts_cfg.get(hid) or {}
+                caps = st_obj.get("caps") if isinstance(st_obj.get("caps"), (list, tuple, set)) else None
+                # 双重防守①：锁 drain 前先核对目标 worker 是否已上报 gstop1 能力，旧 worker 绝不提前锁卡空烧
+                if not isinstance(caps, (list, tuple, set)) or _WC.GRACE_STOP_CAP not in caps:
+                    merged_keys = sorted(prev_keys | {jk for jk, _ in pending_jobs})
+                    merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                    rec_gs = {
+                        "lease_end": round(end), "t": round(now),
+                        "jobs": prev_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                    }
+                    _save_grace_stop(ar, sid, hid, rec_gs)
+                    log(f"续租优雅停 {label}：目标 worker 未报 {_WC.GRACE_STOP_CAP} 能力，跳过提前排空与优雅停")
+                    return True
+                # 发优雅停前必先确认已锁 drain，防任务退出后瞬间放行新任务；锁 drain 失败直接中止不发优雅停
+                cur_ovrs = st_obj.get("overrides") or []
+                locked_gs_now = False
+                if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
+                    ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
+                    if not ok_dr:
+                        log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
+                        return True
+                    locked_gs_now = True
+                new_sent_names: list[str] = []
+                new_sent_keys: set[str] = set()
+                perm_skip_keys: set[str] = set()
+                skip_other: list[str] = []
+                for jkey, j in pending_jobs:
+                    jname = str(j.get("name") or "?")
+                    try:
+                        res = stop_fn(hid, j, actor="auto_renew", home=hc.get("worker_home") or (e_host or {}).get("home"), caps=caps)
+                        if isinstance(res, dict) and res.get("ok"):
+                            new_sent_names.append(jname)
+                            new_sent_keys.add(jkey)
+                        else:
+                            sk_code = (res or {}).get("skipped")
+                            if sk_code in ("boundary", "old_worker", "no_pid", "invalid_job", "no_home"):
+                                perm_skip_keys.add(jkey)
+                            skip_other.append(f"{jname}（{(res or {}).get('reason', '未发送')}）")
+                    except Exception as x:  # noqa: BLE001 — 单条优雅停失败记录日志，不写死 sent_keys 以便下轮补发
+                        log(f"续租优雅停 {hid}:{jname} 失败：{x}")
+                        skip_other.append(f"{jname}（{x}）")
+                merged_jobs = list(dict.fromkeys([*prev_jobs, *new_sent_names]))
+                # 双重防守②：本轮在尚未到硬排空时刻（left > drain_s）刚锁了 grace_stop drain 但实际 0 任务发出，立即回滚回 deadline 防空烧
+                if locked_gs_now and left > drain_s and not merged_jobs:
+                    R.unlock_idle_drain(hid, end, ovr=use_ovr, drain_s=drain_s, t=now, reasons=("grace_stop",))
+                # 仅落盘已成功发送与不可恢复跳过的任务键；瞬时失败的任务留待后续轮次补发
+                if new_sent_keys or perm_skip_keys:
+                    merged_keys = sorted(prev_keys | new_sent_keys | perm_skip_keys)
+                    merged_skipped = list(dict.fromkeys([*prev_skipped, *skip_bnd]))
+                    rec_gs = {
+                        "lease_end": round(end), "t": round(now),
+                        "jobs": merged_jobs, "sent_keys": merged_keys, "skipped": merged_skipped,
+                    }
+                    _save_grace_stop(ar, sid, hid, rec_gs)
+                if new_sent_names:
+                    bnd_tail = f"；未声明可中断的 {'、'.join(skip_bnd)} 保持运行不打断" if skip_bnd and not prev_jobs else ""
+                    act_lbl = "补发优雅停" if prev_jobs else "发优雅停"
+                    gmsg = f"{label} 续租前优雅停：已向可中断任务 {'、'.join(new_sent_names)} {act_lbl}（退出后干净重排，宽限清空将转温和续租）{bnd_tail}"
+                    log_events([{"kind": "auto_renew", "host": sid, "who": s.get("holder"), "msg": gmsg}])
+                    out.append(gmsg)
+                elif skip_other:
+                    log(f"续租优雅停 {hid} 未能发送：{'；'.join(skip_other)}")
+            elif not same_gs:
+                # 首次扫描且全为 boundary 不可中断任务：落盘空 jobs 记录（renew.py 依赖 jobs 非空不误展 grace_stop）
+                rec_gs = {"lease_end": round(end), "t": round(now), "jobs": [], "sent_keys": [], "skipped": skip_bnd}
+                _save_grace_stop(ar, sid, hid, rec_gs)
+    return False
 
 
 # ---------- 平台异常停机自动核对并重新开机保卡（#321） ----------
