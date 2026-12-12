@@ -54,27 +54,11 @@
     "manual_env_state": {
       "tests/pages/preview.py": 2,
       "tests/test_client.py": 2,
-      "tests/test_fleetops.py": 26,
       "tests/test_member_onboard.py": 9,
       "tests/test_queue_api.py": 13,
       "tests/test_serve.py": 34
     },
     "long_test_methods": {
-      "tests/test_fleetops.py::FleetOpsTest.test_adopt_unlisted_clears_leftover_borrow_overrides_and_state": 106,
-      "tests/test_fleetops.py::FleetOpsTest.test_adopt_unlisted_security_and_duplicate_guards": 62,
-      "tests/test_fleetops.py::FleetOpsTest.test_auto_renew_and_borrow_respect_fresh_worker_and_boot_lease": 105,
-      "tests/test_fleetops.py::FleetOpsTest.test_borrowed_holder_gpu_job_and_host_unknown": 72,
-      "tests/test_fleetops.py::FleetOpsTest.test_check_hosted_fleet_message_distinguishes_pool": 179,
-      "tests/test_fleetops.py::FleetOpsTest.test_gpu_quota_preview_open_swap_reconcile_renew_recover": 233,
-      "tests/test_fleetops.py::FleetOpsTest.test_merge_pool_rows_and_probe_session_persist": 73,
-      "tests/test_fleetops.py::FleetOpsTest.test_refresh_pools_all_branches": 129,
-      "tests/test_fleetops.py::FleetOpsTest.test_renew_and_recover_sync_fleet_started_without_probe": 76,
-      "tests/test_fleetops.py::FleetOpsTest.test_specs_fallback_from_pools": 86,
-      "tests/test_fleetops.py::FleetOpsTest.test_submit_job_scm_role_status_and_waiting_count": 111,
-      "tests/test_fleetops.py::FleetOpsTest.test_swap_to_me_clears_legacy_borrow_overrides": 63,
-      "tests/test_fleetops.py::FleetOpsTest.test_sync_and_adopt_enforce_platform_user_id_without_username": 86,
-      "tests/test_fleetops.py::FleetOpsTest.test_sync_populates_own_unlisted_only_and_adopt_unlisted": 69,
-      "tests/test_fleetops.py::FleetOpsTest.test_unknown_unlisted_job_quota_enforced_across_renew_recover_open": 144,
       "tests/test_serve.py::AuthTest.test_cli_version_response_headers_and_hint": 136,
       "tests/test_serve.py::AuthTest.test_issue444_cli_echo_and_fit_isolation": 101,
       "tests/test_serve.py::AuthTest.test_issue535_diff_no_leak_and_pool_worker_clean": 90,
@@ -113,7 +97,6 @@
       "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80
     },
     "unclassified_test_files": [
-      "tests/test_fleetops.py",
       "tests/test_serve.py"
     ],
     "board_time_time": {
@@ -133,7 +116,7 @@
       "labmon/ephemeral.py": 17,
       "labmon/fleet.py": 1,
       "labmon/fleetboot.py": 4,
-      "labmon/fleetops.py": 27,
+      "labmon/fleetops.py": 26,
       "labmon/fleetview.py": 3,
       "labmon/hostcheck.py": 2,
       "labmon/lan.py": 2,
