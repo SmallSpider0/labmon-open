@@ -353,6 +353,9 @@ def host(sub: str, target: str, at: float | None = None, now: bool = False, *, w
             return o.done(0)
         when = fmt_time(at or time.time(), year=True) if sub == "return" else None
         p = set_returned(target, when)
+        if when is not None:
+            from . import overview as O
+            O.clear_sent(target)
     except ConfigError as e:
         o.err(f"[labmon] {e}")
         return o.done(3)
