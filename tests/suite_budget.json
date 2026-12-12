@@ -24,7 +24,6 @@
       "tests/fixtures.py": 3,
       "tests/test_colab_launch.py": 1,
       "tests/test_colab_relay.py": 2,
-      "tests/test_fleet.py": 7,
       "tests/test_macos_posix_mps.py": 1,
       "tests/test_orphan_guard.py": 1,
       "tests/test_serve.py": 8
@@ -55,21 +54,12 @@
     "manual_env_state": {
       "tests/pages/preview.py": 2,
       "tests/test_client.py": 2,
-      "tests/test_fleet.py": 38,
       "tests/test_fleetops.py": 26,
       "tests/test_member_onboard.py": 9,
       "tests/test_queue_api.py": 13,
       "tests/test_serve.py": 34
     },
     "long_test_methods": {
-      "tests/test_fleet.py::FleetGpuQuotaTest.test_4gpu_fills_private_max_and_offline_boot_fallback": 127,
-      "tests/test_fleet.py::FleetGpuQuotaTest.test_multi_gpu_role_not_overridden_by_single_container_probe": 97,
-      "tests/test_fleet.py::GuardTest.test_repair_script_checks_live_identity_all_cards_and_processes": 84,
-      "tests/test_fleet.py::GuardTest.test_script": 67,
-      "tests/test_fleet.py::MultiGpuGuardTest.test_multi_gpu_zero_util_stall_track_and_repair": 81,
-      "tests/test_fleet.py::ParseTest.test_probe_ps_utf8_safe_truncation": 66,
-      "tests/test_fleet.py::TickTest.test_mine_drawer_fields": 68,
-      "tests/test_fleet.py::TickTest.test_worker_fresh_started_syncs_view_lease_and_notices": 138,
       "tests/test_fleetops.py::FleetOpsTest.test_adopt_unlisted_clears_leftover_borrow_overrides_and_state": 106,
       "tests/test_fleetops.py::FleetOpsTest.test_adopt_unlisted_security_and_duplicate_guards": 62,
       "tests/test_fleetops.py::FleetOpsTest.test_auto_renew_and_borrow_respect_fresh_worker_and_boot_lease": 105,
@@ -123,7 +113,6 @@
       "tests/test_serve.py::UiVersionHeader559Test.test_ui_version_header_on_authed_200_304_and_omitted_when_unauthed": 80
     },
     "unclassified_test_files": [
-      "tests/test_fleet.py",
       "tests/test_fleetops.py",
       "tests/test_serve.py"
     ],
