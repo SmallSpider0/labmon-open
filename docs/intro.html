@@ -3,9 +3,6 @@
 <title>labmon 介绍</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <meta name="description" content="labmon 是什么、各部分怎么配合、看板上各块的意思、日常怎么用，以及准入、保底 CPU 核、放行顺序、推演、依赖、成组起跑、估时、借用、共有型算力池、普通用户与组员机自动接入、外部独立机（Linux/WSL2/原生 Windows/macOS MPS）、Colab 临时主机、保活、续租、掉线判定这些关键机制的图解。">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Noto+Sans+SC:wght@400;500;700&display=swap">
 <style>
 /* 布局：正文一栏约 44rem，图与表放宽到 64rem。和 docs/workflow.html 同一套底色与字体（同一项目的两页）。
    图里的颜色按“这是谁的”分：labmon 的任务（蓝）、在跑 / 放行（青）、labmon 之外与对方（琥珀，斜纹）、平台（紫）、出问题（红）。 */
@@ -79,13 +76,12 @@ section { margin-top: 52px; scroll-margin-top: 16px; }
 h2 { font-size: 23px; line-height: 1.35; margin: 0 0 10px; font-weight: 700; text-wrap: balance; }
 h3 { font-size: 16px; margin: 22px 0 6px; text-wrap: balance; }
 .src { font-size: 13px; color: var(--muted); margin-top: 8px; }
-.src a { margin-right: 12px; white-space: nowrap; }
+.src a { margin-right: 12px; overflow-wrap: anywhere; }
 
 /* 各部分 */
 .parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 14px; margin: 16px 0 0; }
 .part { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
 .part h3 { margin: 0 0 4px; font-size: 15px; }
-.part .where { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-bottom: 6px; overflow-wrap: anywhere; }
 .part p { margin: 0; font-size: 14px; }
 
 /* 步骤（日常怎么用是真的先后顺序，所以编号） */
@@ -94,14 +90,22 @@ ol.steps > li { display: grid; grid-template-columns: 2.2em minmax(0, 1fr); gap:
 ol.steps > li::before { content: counter(st); font-family: var(--mono); font-weight: 600; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: 50%; width: 1.9em; height: 1.9em; display: grid; place-items: center; margin-top: 2px; }
 ol.steps > li > div { min-width: 0; }
 ol.steps pre { margin: 6px 0 0; }
-
-/* 两栏的行：窄屏叠成一栏 */
-.rows { display: grid; border-top: 1px solid var(--line); }
-.row { display: grid; grid-template-columns: minmax(0, 13em) minmax(0, 1fr); gap: 4px 24px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
-.row > div { min-width: 0; }
-.row .k { font-weight: 700; }
-.row .k small { display: block; font-weight: 400; font-family: var(--mono); font-size: 12px; color: var(--muted); }
-@media (max-width: 640px) { .row { grid-template-columns: minmax(0, 1fr); } }
+/* 按导览可用宽度换行，桌面侧边抽屉也能上下读图。 */
+.guide { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 18px 0; margin: 0; border-bottom: 1px solid var(--line); }
+.guide h3 { flex-basis: 100%; margin: 0; }
+.guide code, .routes code { color: var(--muted); font-weight: 400; }
+.guide svg { flex: 1 1 20rem; width: 100%; min-width: 0; max-width: 26rem; height: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.guide text { font-size: 14px; }
+.guide .pin { font-size: 20px; font-weight: 700; fill: var(--link); }
+.guide figcaption { flex: 2 1 23rem; min-width: 0; margin: 0; color: var(--ink); font-size: 14px; }
+.guide ol { padding-left: 1.8em; margin: 0; }
+.guide li { margin: .35em 0; padding-left: .2em; }
+.guide li::marker { color: var(--link); font-weight: 700; font-size: 1.15em; }
+.guide li:nth-child(1)::marker { content: "① "; }
+.guide li:nth-child(2)::marker { content: "② "; }
+.guide li:nth-child(3)::marker { content: "③ "; }
+.guide li:nth-child(4)::marker { content: "④ "; }
+.routes { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; margin: 12px 0; }
 
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
 .tbl { overflow-x: auto; }
@@ -114,10 +118,9 @@ td code { overflow-wrap: normal; }
 .algo { margin-top: 40px; padding-top: 4px; scroll-margin-top: 16px; }
 .algo + .algo { border-top: 1px solid var(--line); padding-top: 28px; }
 .algo h3 { font-size: 18px; margin: 0 0 8px; }
-.algo h3 .tag { font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 8px; }
 figure { margin: 14px 0 12px; }
 .frame { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow-x: auto; }
-.frame svg { display: block; width: 100%; height: auto; min-width: 600px; }
+.frame svg { display: block; width: 100%; height: auto; min-width: 0; }
 figcaption { font-size: 13px; color: var(--muted); margin-top: 8px; max-width: 44rem; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12.5px; color: var(--muted); margin: 8px 0 0; }
 .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; border: 1px solid transparent; }
@@ -189,7 +192,7 @@ footer ul { margin: 6px 0 10px; }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
 html { scroll-behavior: smooth; }
-/* 看板帮助抽屉内嵌模式（#769，挂载在 Shadow DOM 内，零污染主页面，宽/窄屏均不溢出） */
+/* 看板帮助抽屉内嵌模式（挂载在 Shadow DOM 内，零污染主页面，宽/窄屏均不溢出） */
 .intro-embed { box-sizing: border-box; color: var(--ink); font-family: var(--sans); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .intro-embed *, .intro-embed *::before, .intro-embed *::after { box-sizing: border-box; }
 .intro-embed .wrap { max-width: none; margin: 0; padding: 0; }
@@ -221,23 +224,23 @@ html { scroll-behavior: smooth; }
   <div class="quick-card" id="quick">
     <div class="quick-hd">
       <h2><span class="layer-tag">面向使用者</span>3 分钟看懂怎么用</h2>
-      <span class="sm" style="color:var(--muted);font-size:13px">只想马上跑实验看这里；想看系统设计和算法图解直接点下方跳转</span>
     </div>
     <ul class="quick-grid">
-      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的 → 账号与安装」复制上手指令交给 AI 助手，按提示在终端运行 <code>labmon login</code>，AI 会帮你配好项目和任务清单。</li>
-      <li><b>2. 在总览与项目页盯进度</b>总览首屏直接展示 KPI（点击直达）、告警、「项目与调度」融合进度、可折叠时间线的在跑/等待任务及紧凑主机与算力池水位，并支持顶栏「自定义」按桌面/手机端独立切换场景预设、模块显隐调序、密度开关与星标置顶；点进项目页看完整时间线、等待原因与预计完成时间。</li>
+      <li><b>1. 拿账号，让 AI 接项目</b>登录后去「我的账号 → 账号与安装」复制上手指令交给 AI 助手，按提示在终端运行 <code>labmon login</code>，AI 会帮你配好项目和任务清单。</li>
+      <li><b>2. 在总览与项目页盯进度</b>先看告警和排队原因，点项目看时间线与预计完成时间。</li>
       <li><b>3. 随时加自己的算力</b>点侧栏「接入主机」可把个人电脑或外租服务器加进来一起排队；Google Colab 在实验会话里按需自动调用，余额与用量仅本人可见。</li>
     </ul>
     <div class="jump-bar">
-      <a class="jump-btn pri" href="#arch">查看整体架构与协作图 ↓</a>
-      <a class="jump-btn pri" href="#algo">查看调度与算法原理（图文版）↓</a>
+      <a class="jump-btn pri" href="#board">看板六张图 ↓</a>
+      <a class="jump-btn" href="#arch">查看整体架构与协作图 ↓</a>
+      <a class="jump-btn" href="#algo">查看调度与算法原理（图文版）↓</a>
       <a class="jump-btn" href="#push-guide">手机推送配置图解</a>
       <a class="jump-btn" href="#colab-guide">Colab 图文教程</a>
       <a class="jump-btn" href="#alerts">常见告警处理</a>
     </div>
   </div>
   <ul class="facts" aria-label="核心速览">
-    <li><b>每台 1 个 worker · 10 秒一轮</b>单文件、零第三方依赖；支持 Linux / WSL2 / 原生 Windows / macOS</li>
+    <li><b>每台主机一个 worker</b>仅用 Python 标准库；支持 Linux / WSL2 / 原生 Windows / macOS</li>
     <li><b>共有算力池 · 共享队列</b>多池隔离，池内各台逐行认领，失联的行冻结等确认</li>
     <li><b>推演往后排 7 天</b>页面上的预计开始/结束时间与真实放行共用同一套规则</li>
     <li><b>账号隔离 · 按需查看</b>普通成员只看自己的项目与有权主机；完整架构与算法按需打开</li>
@@ -268,7 +271,7 @@ html { scroll-behavior: smooth; }
   <h2><span class="layer-tag">一看就懂</span>AI 3 步上手与时间线色块图例</h2>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：第 1 步登录看板拿上手指令，第 2 步交给 AI 安装并本人在终端 labmon login，第 3 步 AI 写清单排队、看板自动盯进度与发告警">
+      <svg viewBox="0 0 840 138" role="img" aria-label="AI 3 步上手流程：第 1 步登录看板拿上手指令，第 2 步交给 AI 安装并本人在终端 labmon login，第 3 步 AI 写清单排队、看板自动跟踪进度并发告警">
         <defs>
           <marker id="aq1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
         </defs>
@@ -277,7 +280,7 @@ html { scroll-behavior: smooth; }
         <text class="t-on" x="36" y="49">1</text>
         <text class="t" x="62" y="49">登录看板拿指令</text>
         <text class="s" x="30" y="76">用设置码设口令登录看板</text>
-        <text class="s" x="30" y="98">进「我的 → 账号与安装」复制指令</text>
+        <text class="s" x="30" y="98">进「我的账号 → 账号与安装」复制指令</text>
 
         <path class="edge" d="M258,69 H294" marker-end="url(#aq1)"/>
 
@@ -326,7 +329,7 @@ html { scroll-behavior: smooth; }
 
         <line class="gate" x1="654" y1="22" x2="654" y2="82"/>
         <text class="lbl-b" x="624" y="16">租期到期线</text>
-        <text class="s" x="620" y="102">到期前停放新任务</text>
+        <text class="s" x="620" y="102">临期限制新任务</text>
 
         <line x1="766" y1="22" x2="766" y2="82" stroke="var(--oth)" stroke-width="1.6" stroke-dasharray="5 3"/>
         <text x="726" y="16" fill="var(--oth)" font-size="12">Colab 24h 线</text>
@@ -335,7 +338,7 @@ html { scroll-behavior: smooth; }
         <text class="s" x="28" y="102">实心 = 已跑完</text>
         <text class="s" x="164" y="102">青色 = 正在跑</text>
         <text class="s" x="324" y="102">淡色 = 预计何时排到</text>
-        <text class="s" x="488" y="102">斜纹 = 占位或他人/外部</text>
+        <text class="s" x="488" y="102">斜纹 = 占位或外部任务</text>
       </svg>
     </div>
     <figcaption>看板总览与项目页的时间线都用这套颜色：一眼分清已跑完、正在跑、排队中以及到期红线。</figcaption>
@@ -349,7 +352,7 @@ html { scroll-behavior: smooth; }
   <h3>方式一：iPhone 使用 Bark（只填设备 Key，无需整条链接）</h3>
   <figure>
     <div class="frame">
-      <svg viewBox="0 0 860 326" role="img" aria-label="Bark 配置 3 步示意图：第 1 步打开 Bark 主页，红框圈出只复制域名后的设备 Key（如 AbCdEf123456）；第 2 步粘贴到看板我的通知推送的推送密钥框；第 3 步保存并点测试推送确认手机收到">
+      <svg viewBox="0 0 860 326" role="img" aria-label="Bark 配置 3 步示意图：第 1 步打开 Bark 主页，红框圈出只复制域名后的设备 Key（如 AbCdEf1234）；第 2 步粘贴到看板我的通知推送的推送密钥框；第 3 步保存并点测试推送确认手机收到">
         <defs>
           <marker id="apb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           <marker id="apr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
@@ -385,10 +388,9 @@ html { scroll-behavior: smooth; }
 
         <!-- 箭头 ① → ② -->
         <path class="edge" d="M342,124 H396" marker-end="url(#apb)"/>
-
-        <!-- 右侧：模拟看板「我的 → 通知推送」卡片 -->
+        <!-- 右侧：模拟看板「我的账号 → 通知推送」卡片 -->
         <rect x="402" y="14" width="438" height="296" rx="10" class="node-k"/>
-        <text class="t" x="422" y="46">看板：我的 → 通知推送</text>
+        <text class="t" x="422" y="46">看板：我的账号 → 通知推送</text>
         <text class="s" x="422" y="68">路径：点击左下角头像 → 通知推送 → 选 Bark</text>
 
         <!-- 输入框 ② -->
@@ -443,7 +445,7 @@ html { scroll-behavior: smooth; }
         <circle cx="330" cy="44" r="12" class="f-lab"/>
         <text class="t-on" x="326" y="48">2</text>
         <text class="t" x="350" y="48">填进看板「主题」框</text>
-        <text class="s" x="320" y="74">进「我的 → 通知推送」选 ntfy</text>
+        <text class="s" x="320" y="74">进「我的账号 → 通知推送」选 ntfy</text>
         <text class="s" x="320" y="98">直接填主题名（公开服令牌留空）</text>
 
         <path class="edge" d="M554,71 H590" marker-end="url(#an1)"/>
@@ -525,8 +527,8 @@ html { scroll-behavior: smooth; }
 <section id="what">
   <h2>它是什么</h2>
   <div class="prose">
-    <p>组里的 GPU 服务器是平台上租来的容器，每期 7 天，到期要续租，续租就是重启容器、清空本地盘。几个项目同时在上面跑实验时，要有人决定谁先用卡、显存和内存够不够、等了多久该轮到谁，还要盯着续租、保活、掉线，组里别人的服务器空着时还想借来用。</p>
-    <p>labmon 把这些事收在一起：<b>labmon 管资源</b>（哪台、哪张卡、占多少内存、何时开始何时停、保活、项目之间怎么轮），<b>项目管内容</b>（跑哪些任务、按什么顺序、怎么续跑）。一个项目接进来只写两样东西：一份 <code>monitor.toml</code>（看板怎么画它）和若干份任务清单（每行 <code>名称|命令</code>）；清单用 <code>labmon worker add</code> 登记到哪台，项目页的车道就在哪台。所有执行端（共享盘集群、独立 SSH / Agent 主机与 Colab 临时实例）启动任务时统一注入只读环境变量 <code>$LABMON_PROJ</code>（本机项目目录绝对路径）与 <code>$LABMON_SHARED</code>（可访问的共享盘/Drive 根，无共享盘为空），脚本与清单不必按主机类别硬编码路径。</p>
+    <p>把实验写进清单，labmon 会按资源余量和排队顺序分卡，跟踪进度，在需要处理时提醒你。</p>
+    <p>你和 AI 负责代码、环境、数据和实验顺序。看板按项目汇总结果，主机上的 worker 决定每个任务何时开跑。</p>
   </div>
 </section>
 
@@ -543,7 +545,7 @@ html { scroll-behavior: smooth; }
         <rect class="region" x="16" y="16" width="320" height="524" rx="10"/>
         <text class="m" x="32" y="38">使用端与看板服务</text>
         <rect class="region" x="506" y="16" width="398" height="330" rx="10"/>
-        <text class="m" x="522" y="38">实验室集群（共享盘 /root/data1）</text>
+        <text class="m" x="522" y="38">实验室集群（共享盘）</text>
 
         <rect class="node" x="36" y="56" width="280" height="86" rx="6"/>
         <text class="t" x="52" y="82">实验会话 + skill</text>
@@ -562,9 +564,9 @@ html { scroll-behavior: smooth; }
         <rect class="node" x="36" y="398" width="280" height="122" rx="6"/>
         <text class="t" x="52" y="424">浏览器（管理员 / 普通用户）</text>
         <text class="s" x="52" y="446">管理员：全组、续租、借还、池 GUI</text>
-        <text class="s" x="52" y="466">普通用户：本人项目/主机/池与公共盘只读</text>
+        <text class="s" x="52" y="466">成员：本人项目、可用主机与池</text>
         <text class="s" x="52" y="486">公网零客户端证书直连（前缀 + HTTPS）</text>
-        <text class="s" x="52" y="506">平台自动无感续登：瞬态退避、确定性熔断</text>
+        <text class="s" x="52" y="506">平台会话自动续登，认证失败时暂停</text>
 
         <path class="edge" d="M110,182 V144" marker-end="url(#a1)"/>
         <text class="lbl" x="120" y="168">labmon wait / 命令行经 API</text>
@@ -587,166 +589,235 @@ html { scroll-behavior: smooth; }
         <text class="s" x="724" y="150">可一键切回「仅监控」</text>
 
         <rect class="band" x="522" y="182" width="366" height="54" rx="6"/>
-        <text class="t" x="536" y="204">共享盘 /root/data1（NFS）</text>
+        <text class="t" x="536" y="204">共享盘（NFS）</text>
         <text class="s" x="536" y="224">status.json · usage.jsonl · 池共享队列，各台互读</text>
         <path class="edge-d" d="M611,162 V182"/><path class="edge-d" d="M799,162 V182"/>
 
         <rect class="node-o" x="522" y="254" width="366" height="76" rx="6"/>
-        <text class="t" x="536" y="276">未开账号组员机（严格只读）</text>
+        <text class="t" x="536" y="276">未开账号组员机（默认只监控）</text>
         <text class="s" x="536" y="296">每 10 分钟只读探针 · 顺带低优扫本地盘元数据</text>
-        <text class="s" x="536" y="316">动手例外仅：保活守护、平台操作、手动借用</text>
+        <text class="s" x="536" y="316">按授权守护、借用或执行平台操作</text>
 
         <rect class="node-r" x="506" y="362" width="194" height="96" rx="6"/>
         <text class="t" x="520" y="384">外部独立主机</text>
-        <text class="s" x="520" y="404">Linux / WSL2 / Windows / macOS</text>
-        <text class="s" x="520" y="422">零私钥 SSH 或出站 HTTPS Agent</text>
-        <text class="s" x="520" y="440">免开 SSH 穿透 NAT · 本地工作盘</text>
+        <text class="s" x="520" y="404">Linux · Windows · macOS</text>
+        <text class="s" x="520" y="422">SSH 公钥 / HTTPS Agent</text>
+        <text class="s" x="520" y="440">主动连免开 SSH · 本地盘</text>
 
         <rect class="node-c" x="710" y="362" width="194" height="96" rx="6"/>
         <text class="t" x="724" y="384">Colab 临时实例</text>
-        <text class="s" x="724" y="404">主力：launch worker 轻量 zipapp</text>
-        <text class="s" x="724" y="422">临时 Agent 双向长轮询（完整队列）</text>
-        <text class="s" x="724" y="440">兜底：attach Push / 内网 relay</text>
+        <text class="s" x="724" y="404">主力：launch worker</text>
+        <text class="s" x="724" y="422">临时 Agent 双向长轮询</text>
+        <text class="s" x="724" y="440">补挂 attach / 内网 relay</text>
 
         <rect class="node-p" x="506" y="476" width="398" height="64" rx="6"/>
         <text class="t" x="522" y="500">SCM 平台</text>
         <text class="s" x="522" y="522">续租 · 开机（按卡配额）· 关机 · 换人 · 换节点 · 一键纳管</text>
 
         <path class="edge" d="M316,98 H520" marker-end="url(#a1)"/>
-        <text class="lbl" x="330" y="90">经看板 API → SSH 登记与控制</text>
+        <text class="lbl" x="346" y="90">SSH 登记与控制</text>
         <path class="edge" d="M316,216 H520" marker-end="url(#a1)"/>
-        <text class="lbl" x="330" y="208">工作台每分钟读状态（长连接）</text>
-        <text class="lbl" x="330" y="234">写回 eta / sched / 池调度</text>
+        <text class="lbl" x="346" y="208">每分钟读状态</text>
+        <text class="lbl" x="346" y="234">写回估时与调度指令</text>
         <path class="edge" d="M316,292 H520" marker-end="url(#a1)"/>
-        <text class="lbl" x="330" y="284">只读探测、保活守护</text>
+        <text class="lbl" x="346" y="284">只读探测、保活守护</text>
         <path class="edge" d="M316,336 H414 V410 H504" marker-end="url(#a1)" marker-start="url(#a1)"/>
-        <text class="lbl" x="326" y="362">专用 SSH / 出站 Agent</text>
-        <path class="edge-r" d="M710,378 H454 V318 H318" marker-end="url(#a1r)" marker-start="url(#a1r)"/>
-        <text class="lbl-r" x="462" y="354">长轮询 / Push</text>
-        <text class="s" x="462" y="370">（内网可 relay）</text>
+        <text class="lbl" x="344" y="362">SSH/Agent</text>
+        <path class="edge-r" d="M710,410 H705 V356 H454 V318 H318" marker-end="url(#a1r)" marker-start="url(#a1r)"/>
+        <text class="lbl-r" x="348" y="310">Colab 上报</text>
         <path class="edge" d="M316,506 H504" marker-end="url(#a1)"/>
-        <text class="lbl" x="330" y="498">经看板：续租、换人、纳管（管理员）</text>
+        <text class="lbl" x="346" y="498">管理员操作平台</text>
       </svg>
     </div>
-    <figcaption>实验室主机走 SSH 长连接（每台一条）；外部独立机支持零私钥 SSH 或出站 HTTPS Agent（免 SSH、穿透 NAT）；Colab 主力通过 <code>labmon colab launch worker</code> 下发轻量 zipapp 并以临时 Agent 双向长轮询接入（纯内网可经本机 <code>colab relay</code> 中继，已有单进程可用 <code>attach</code> 30 秒 Push 兜底）。集群内 worker 靠共享盘互读状态，独立机由看板下发裁剪历史 <code>hist_shared.json</code>。</figcaption>
+    <figcaption>实验室主机通过 SSH 长连接收发指令，在共享盘互读状态。独立主机可用 SSH 或主动连接看板。Colab 默认用临时 Agent，已有进程可用 <code>attach</code>，纯内网可用本机中继。</figcaption>
   </figure>
   <div class="parts">
-    <div class="part"><h3>服务器端 worker</h3><div class="where">labmon/worker/ · labmon_worker.py</div><p>每台常驻主机一个（兼容 Linux、WSL2、原生 Windows 与 macOS），调度这台上所有项目的队列：资源估计、准入、GPU 保底核、放行顺序、推演、保活、记用量。worker 被停或升级时任务照跑，新 worker 接管。</p></div>
-    <div class="part"><h3>工作台与共有算力池</h3><div class="where">/ · #/pool · #/help · overview.html</div><p>总览首屏依次呈现可点击 KPI、置顶告警、「项目与调度」融合卡、任务卡（时间线与运行/等待列表支持按桌面与手机端独立开关）、高密度主机与算力池水位条，以及沉底的 Colab / 看板服务 / 记录卡；支持顶栏「自定义」切换 3 档预设、显隐调序与星标置顶。工作台和项目页点「立即采集」后仍可浏览，采集完成自动刷新，失败时顶栏提示原因。全站右侧抽屉就地打开不丢滚动位置，并内置 <code>?</code> 微提示与角色感知 <code>#/help</code> 抽屉；前端升级后轮询遇空闲静默刷新，编辑或抽屉打开时不打断。</p></div>
-    <div class="part"><h3>账号与两个入口</h3><div class="where">users.py · /login · #/people</div><p>看板一律要登录（浏览器用口令，CLI 用令牌）。管理员管全组平台服务器、共有算力池、共享盘全局与人员账号，可在内网为自己开启「公网平台操作许可」（部署、冷备、账号与池管理始终限内网）；管理员日常总览同样隔离他人私人项目、他人独立机/Colab 与公共机任务明细。普通用户管自己的项目（最多 20 个）、最多 3 台私有独立机，并在顶层「主机（<code>#/hosts</code>）」与「共享盘（<code>#/disk</code>）」查看全部可见主机、本人共享盘、只读脱敏后的共享盘「公共资源」分组与所属算力池概况。内网可配 HTTPS，公网经反代随机路径前缀 + HTTPS + 账号登录直连（无需客户端证书），看门狗每 5 分钟探 <code>/healthz</code>。</p></div>
-    <div class="part"><h3>项目看板</h3><div class="where">/p/&lt;id&gt;/ · page.html</div><p>一个项目一张：时间线（已跑、在跑、推演排队、依赖连线、空档原因、主机行 GPU + CPU 双折线与纯 CPU 行）、计划项进度、运行中任务速度与「基准 ~ 保守」预计完成区间、告警与 Colab 引导。</p></div>
-    <div class="part"><h3>统一主机、存储与管理</h3><div class="where">#/hosts · #/hosts/scm · #/hosts/custom · #/hosts/colab · #/disk · #/people</div><p>桌面侧栏顶层固定为「总览 / 主机 / 算力池 / 共享盘」，底部管理区放「人员与账号（管理员）」与「记录」；手机底栏固定 4 格「总览 · 项目 · 主机 · 我的」+「更多」。统一「主机」页（<code>#/hosts</code>）按「全部 / 平台服务器 / 独立主机 / Colab」切换并常驻「+ 接入主机」，点击任意卡片就地打开详情抽屉查看实时占用、记录与「这台能做什么」能力清单。组内 30 天使用记录统计平台机、自用机与公共固定机，与公平份额（卡·时）和个人 Colab 用量口径各自独立、不直接相加。</p></div>
-    <div class="part"><h3>实验会话与 skill</h3><div class="where">skills/lab-experiments/SKILL.md</div><p>各项目的编码会话照这份规程接入项目、写清单、投单机或算力池、挂 <code>labmon wait</code> 等告警（含 Colab 按 <code>colab.md</code> 跑实验）；租期、借卡、权重由管理员定，会话不碰。skill 随命令行一起更新，有改动时 <code>labmon wait</code> 与 <code>labmon update</code> 会列出待重读路径与变更摘要，提醒继续操作前先重读核对。</p></div>
+    <div class="part"><h3>实验会话</h3><p>在项目里写 <code>monitor.toml</code> 和任务清单，用 <code>labmon wait</code> 等结果或告警。</p></div>
+    <div class="part"><h3>看板服务</h3><p>主看板负责采集、下发指令和通知。备用看板接管前不会重复执行。</p></div>
+    <div class="part"><h3>主机上的 worker</h3><p>按主机统一分配资源，推算排队时间。升级时在跑的任务继续执行。</p></div>
+    <div class="part"><h3>账号与权限</h3><p>浏览器用口令，命令行用令牌。公网入口无需客户端证书，账号和池管理限内网管理员。</p></div>
+    <div class="part"><h3>工作台</h3><p>跨项目看告警、主机与共享盘。点「使用说明」可就地展开图文。手机上从「更多」进入。</p></div>
+    <div class="part"><h3>项目看板</h3><p>按时间线追踪每条清单。到「管理」选可用算力、改配置、搬清单或归档项目。</p></div>
   </div>
 </section>
 
 <section id="daily">
   <h2>日常怎么用</h2>
   <ol class="steps prose">
-    <li><div><b>接入项目。</b>项目根目录写 <code>monitor.toml</code>（<code>id</code>、标题、截稿日；车道按清单登记自动生成，跑空收起），运行 <code>labmon project push -c monitor.toml</code> 登记到看板。之后以看板那份为准，<code>labmon wait</code> 每轮双向同步，两边都改时才提醒先 <code>labmon project pull</code>。</div></li>
-    <li><div><b>登录看板与安装客户端。</b>看板一律要登录：首次自建先执行 <code>labmon user person &lt;人员名&gt;</code> 与 <code>labmon user add &lt;账号&gt; --person &lt;人员名&gt; --admin</code>，拿一次性设置码到登录页「用设置码激活」设个人口令（浏览器 30 天免重登）。新组员向管理员要三样：看板网址、登录名和一次性设置码；可用服务器或共有算力池；上传代码用的 SSH（尚未配好本机 SSH 时，由管理员开启「配本机 SSH」并私下发固定私钥，已配好直接沿用）。登录后在首页或「我的 → 账号与安装」点「复制给 AI 开始上手」交给 AI 助手安装命令行与 skill，AI 停下时本人在终端跑 <code>labmon login</code>（口令、设置码、令牌与私钥内容绝不贴给 AI）；不用 AI 时复制对应系统的一键安装命令（双入口环境自动带齐内网与公网地址，后续新装 AI 客户端跑 <code>labmon skill sync</code>，版本落后随时跑 <code>labmon update</code>，详见 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/onboarding.md">onboarding.md</a>）。</div></li>
-    <li><div><b>写清单、登记队列。</b>清单每行一个任务，资源提示写在行尾 <code>#</code> 之后；登记一次，之后整体替换清单就行，worker 每次开跑前重读。
-<pre><code>train_s42|$PY train.py --seed 42   # est_min=300 vram=20 ram=30
-eval_s42|$PY eval.py --seed 42     # est_min=30 after=train_s42
-
-labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par 2]</code></pre>
-    并发度唯一以清单头 <code># labmon: par=N</code> 为准（用 <code>queue new --par</code>、<code>worker add --par</code> 或 <code>queue par</code> 写入）；新建清单加 <code>--env-from</code> 可复用同项目围栏内既有 <code>.env</code> 并自动隔离状态与日志目录。<code>labmon host list</code> 末尾按共享盘列出互通主机，排程时不必 SSH 确认。</div></li>
-    <li><div><b>挂上 wait。</b>实验会话持续运行 <code>labmon wait -c monitor.toml</code>：每轮同步配置并长轮询新告警，出现新告警或看板停采才退出（断网自动退避重试，连回补报 <code>server_back</code>，满 1 小时才退出一次 <code>server_unreachable</code>）；等指定任务跑完加 <code>--job 任务名</code>。所有命令行操作经看板 API 鉴权，首次先跑 <code>labmon login</code>；本人私有独立机可用常规令牌自助启停/限流 worker，集群与借用操作需 <code>labmon login --admin</code>。</div></li>
-    <li><div><b>看看板与只读命令。</b>项目页看进度、时间线与预计完成，工作台看多机总览与排队原因；实验会话不开浏览器，用只读命令拿同等数据：<code>labmon status</code>（车道、在跑进度与 ETA、排队预计开始、告警、他项简数与保活 PID）、<code>labmon disk</code>（共享盘目录增量与本地盘缓存）、<code>labmon records</code>（项目相关记录），加 <code>--json</code> 输出原始数据。</div></li>
-    <li><div><b>让路与插队。</b>让卡用 <code>labmon pause &lt;项目&gt;</code>（在跑的自然跑完，急停加 <code>--now</code>）；优先与权重在工作台调度卡点。不要手动 kill 任务，会被记成失败。</div></li>
-    <li><div><b>续租、借卡、归还。</b>管理员在工作台内网入口点主机页或平台服务器抽屉的「预备续租」「续租」「借来用」「跑完就还」。无有效会话时后端自动无感登录平台，无需手动输入验证码。换机后到新主机页点「接上原来的项目」一键搬登记（原机在跑的跑完新机接着放）。</div></li>
+    <li><div><b>激活账号。</b>向管理员领看板网址、登录名、一次性设置码和算力权限。在登录页选「用设置码激活」，设好个人口令。</div></li>
+    <li><div><b>准备本机。</b>按<a href="#quick-visuals">上手图</a>安装并登录。上传代码沿用本机 SSH。还没配好时，请管理员开启「配本机 SSH」并私下发送固定私钥。</div></li>
+    <li><div><b>登记项目。</b>在项目根目录写好 <code>monitor.toml</code>，运行 <code>labmon project push -c monitor.toml</code>。</div></li>
+    <li><div><b>提交清单。</b>每行写一个任务。下例先训练，成功后再评估。
+<pre><code>train|$PY train.py  # est_min=300 vram=20 ram=30
+eval|$PY eval.py    # est_min=30 after=train</code></pre>
+    用 <code>labmon host list</code> 查可用算力，再用 <code>labmon worker add</code> 登记清单。</div></li>
+    <li><div><b>等结果。</b>让实验会话运行 <code>labmon wait -c monitor.toml</code> 同步配置、等告警。等指定任务加 <code>--job 任务名</code>。</div></li>
+    <li><div><b>查进度。</b>在看板查等待原因，或用 <code>labmon status</code>、<code>labmon disk</code>、<code>labmon records</code> 分别查任务、磁盘和记录。</div></li>
   </ol>
 </section>
 
 <section id="board">
   <h2>看板上看到什么</h2>
-  <figure>
-    <div class="frame">
-      <svg viewBox="0 0 860 226" role="img" aria-label="左侧为工作台页面地图：顶栏与侧栏含总览、主机（全部/平台/独立/Colab）、算力池、共享盘、人员与记录，右侧主区依次是 KPI 与告警、项目与调度、任务时间线、紧凑主机与水位条；右侧为项目看板四区：顶栏与 6 张指标卡、双折线时间线、计划项与运行中、资源与任务明细">
-        <!-- 左：工作台 -->
-        <rect class="region" x="12" y="12" width="414" height="202" rx="10"/>
-        <text class="m" x="26" y="32">工作台（/）· 多机统一入口</text>
-        <rect class="node" x="24" y="42" width="112" height="158" rx="6"/>
-        <text class="t" x="34" y="64">侧栏导航</text>
-        <text class="s" x="34" y="84">· 总览 #/</text>
-        <text class="s" x="34" y="102">· 主机 #/hosts</text>
-        <text class="s" x="34" y="120">· 算力池 #/pool</text>
-        <text class="s" x="34" y="138">· 共享盘 #/disk</text>
-        <text class="s" x="34" y="156">· 人员 · 记录</text>
-        <text class="s" x="34" y="174">· 使用说明 #/help</text>
-
-        <rect class="node-k" x="148" y="42" width="264" height="34" rx="6"/>
-        <text class="t" x="160" y="64">① KPI · 置顶告警 · 顶栏自定义</text>
-        <rect class="node-r" x="148" y="84" width="264" height="34" rx="6"/>
-        <text class="t" x="160" y="106">② 项目与调度（份额 / 优先 / 暂停）</text>
-        <rect class="node" x="148" y="126" width="264" height="34" rx="6"/>
-        <text class="t" x="160" y="148">③ 任务卡（时间线 + 在跑 / 排队）</text>
-        <rect class="node-o" x="148" y="168" width="264" height="32" rx="6"/>
-        <text class="t" x="160" y="189">④ 紧凑主机概况 · 池水位 · 详情抽屉</text>
-
-        <!-- 右：项目看板 -->
-        <rect class="region" x="438" y="12" width="410" height="202" rx="10"/>
-        <text class="m" x="452" y="32">项目看板（/p/&lt;id&gt;/）· 单项目全貌</text>
-        <rect class="node-k" x="452" y="42" width="382" height="34" rx="6"/>
-        <text class="t" x="464" y="64">① 顶栏主机范围 · 6 张指标卡（点击看明细）</text>
-        <rect class="node-r" x="452" y="84" width="382" height="34" rx="6"/>
-        <text class="t" x="464" y="106">② 时间线（GPU+CPU 折线 · 推演 · 依赖 · 空档）</text>
-        <rect class="node" x="452" y="126" width="186" height="74" rx="6"/>
-        <text class="t" x="464" y="148">③ 计划项 | 运行中</text>
-        <text class="s" x="464" y="168">堆叠进度与预计完成</text>
-        <text class="s" x="464" y="186">在跑速率与剩余时间</text>
-        <rect class="node-o" x="648" y="126" width="186" height="74" rx="6"/>
-        <text class="t" x="660" y="148">④ 资源与任务明细</text>
-        <text class="s" x="660" y="168">主机资源与共享盘占用</text>
-        <text class="s" x="660" y="186">搜索筛选与逐卡显存</text>
-      </svg>
-    </div>
-    <figcaption>工作台管全局算力、跨项目调度与平台运维；项目看板聚焦单项目的时间线、计划项进度与瓶颈归因。细节规格见下方规则文档。</figcaption>
+  <p class="prose">先在总览找异常，再点进项目或主机查原因。按图中编号查找操作。</p>
+  <figure class="guide">
+    <h3>总览 <code>#/</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="总览中有一条临期告警，两台主机一忙一闲，训练在跑，评估排队">
+      <rect class="shade-b" x="10" y="9" width="204" height="30" rx="6"/>
+      <text class="pin" x="16" y="31">①</text><text x="44" y="29">告警 1 · 主机临期</text>
+      <rect class="band" x="230" y="9" width="88" height="30" rx="6"/><text x="253" y="29">自定义</text>
+      <text class="pin" x="16" y="66">②</text><text x="44" y="64">项目与调度</text>
+      <rect class="f-lab2" x="148" y="53" width="160" height="12" rx="4"/><rect class="f-lab" x="148" y="53" width="96" height="12" rx="4"/>
+      <path class="axis" d="M12 79H316 M12 119H316"/>
+      <text class="pin" x="16" y="106">③</text><text x="44" y="104">任务</text>
+      <rect class="f-run2" x="102" y="86" width="105" height="26" rx="5"/><text x="119" y="104">训练在跑</text>
+      <rect class="f-lab2" x="212" y="86" width="96" height="26" rx="5"/><text x="232" y="104">评估等待</text>
+      <text class="pin" x="16" y="146">④</text><text x="44" y="144">主机概况</text>
+      <circle class="dot-ok" cx="150" cy="139" r="5"/><text x="163" y="144">在跑 1</text>
+      <circle class="pt" cx="242" cy="139" r="5"/><text x="255" y="144">空闲 1</text>
+    </svg>
+    <figcaption><ol>
+      <li>先看置顶告警。用「自定义」分别调整手机和电脑上的布局。</li>
+      <li>在「项目与调度」设优先或暂停。暂停只拦新任务。</li>
+      <li>在任务卡看谁在跑、谁在等，点开等待项查原因。</li>
+      <li>点主机看每张卡的占用，点星标把常用主机置顶。</li>
+    </ol></figcaption>
   </figure>
-  <h3>工作台</h3>
-  <div class="rows">
-    <div class="row"><div class="k">总览<small>#/</small></div><div>首屏依次呈现可点击 KPI 与置顶告警、「项目与调度」融合卡、任务卡（占用时间线与运行/等待列表按端形态独立开关）及高密度主机与算力池水位条（多卡机展示逐卡微状态条、混合保活与排空留卡态，星标置顶常用项，支持顶栏「自定义」切换预设与布局）。尚未分配算力或无项目时，首页以 4 步实时清单引导上手，完成后自动收起。</div></div>
-    <div class="row"><div class="k">共有算力池<small>#/pool</small></div><div>管理员在内网可视化新建、编辑与删除共有池（选同共享盘集群主机、设独占/开放模式、配成员权重），并支持一键将组内服务器「登记为常驻」或「撤回常驻」（平台服务器与主机详情抽屉亦提供同一撤回入口）。页面汇总算力/显存/CPU/内存四行水位、单机最大空卡与规格分布、多卡同组徽标与排空留卡槽位，以及去重后的池级排队表；普通池成员仅见所属池聚合与匿名他人排队。</div></div>
-    <div class="row"><div class="k">任务卡</div><div>占用时间线每张卡一行（有纯 CPU 任务时动态加 CPU 行），实心为已跑、渐变在跑、淡色推演、红虚线为租期到期，支持平移缩放与按池筛选；下方运行中列表直出多卡占用卡号、逐卡显存分布与不均衡提醒，等待列表标明排位、屏障与阻塞原因（区分无匹配规格 / 匹配机维护 / 匹配机离线）。</div></div>
-    <div class="row"><div class="k">调度卡</div><div>人层与项目层严格两层解耦：人层只计 ≥2 人并发时的竞争期卡·时（单人独用不攒人层债，低样本改中性提示），项目层展示本人名下多项目内部分配（单项目自动收起）。总览只列本人项目，全站项目与调权重在算力池页；管理员可调权重，普通用户可对本人项目设「优先」或「暂停」。</div></div>
-    <div class="row"><div class="k">主机页<small>#/host/&lt;id&gt;</small></div><div>顶部复用统一主机卡（5 状态词、能力标签、到期倒计时与独立操作区），资源卡分段展示显存/CPU/内存/共享盘与本地盘（记账预留超实际时标竖标，容器内存单画可回收页缓存）。独立主机改显持久「本地工作盘」与磁盘闸门，并提供「预览清理缓存」（只清 <code>.tmp/</code> 绝不删 <code>projects/</code>）。换机后顶部提供「接上原来的项目」一键搬登记。</div></div>
-    <div class="row"><div class="k">接入主机<small>#/ext/new</small></div><div>点击「+ 接入主机」默认以 AI 优先引导（选个人电脑或外部服务器即可生成交互式提示词，手动表单按需展开）。支持零私钥 SSH 与出站 HTTPS Agent（免开 SSH / 穿透 NAT，兼容 Linux / WSL2 / 原生 Windows / macOS MPS）；普通用户可自助管最多 3 台私有机，并支持选人共享（被共享者受目录围栏隔离、公共目录已有只读且新增原子建独立子目录、机主项目享有非抢占优先，撤回默认温和收尾）。外租机配到期时间后自动接通提前 15 分钟截止保护。</div></div>
-    <div class="row"><div class="k">项目的「管理」<small>#/p/&lt;id&gt;/manage</small></div><div>上半区配置项目可用算力范围（支持选单机或逻辑池 <code>pool:&lt;id&gt;</code>，借用机与在线 Colab 自动关联显示），下半区查看已登记清单并支持按主机搬登记或移除；同时提供调度操作、项目配置编辑（标题、计划项、里程碑、告警阈值，保存即写回看板 <code>monitor.toml</code> 并通知实验会话）、归属查看与项目归档/恢复。</div></div>
-    <div class="row"><div class="k">统一主机与共享盘<small>#/hosts · #/disk</small></div><div>「主机」页按「全部 / 平台服务器 / 独立主机 / Colab」统一管理全部可见算力，点击任意卡片就地打开详情抽屉（含「这台能做什么」能力清单与不支持原因）。已开账号组员名下服务器默认自动接入本人调度（私有隔离，可一键切回「仅监控」）；平台服务器支持与平台核对、一键纳管本人未登记作业、按卡数配额开新机、批量续租与无感自动续登。共享盘页「公共资源」分组（<code>envs/datasets/weights</code> 与系统目录）对普通用户开放只读可见与脱敏明细（系统目录仅汇总不展开子路径），并按增速标示「⇈暴涨 / ↑在涨」。</div></div>
-    <div class="row"><div class="k">记录、人员与我的账号<small>#/log · #/people · #/me</small></div><div>「记录」默认打开「关键动态」过滤高频队列等待噪音。SSH 主机首次只读末尾 64 KiB 内的完整事件，后续积压分轮补齐。检测到文件轮转、截短、重写或跳过超长、损坏行时，可搜「事件缺口」查看原因。顶栏提供关键动态 / 异常与提醒 / 运维与变更 / 全部原始四视角切换，并可按细分分类、时间窗、服务器、人筛，汇聚掉线、平台操作、续租、保活、高价值队列事件、推送审计与 <code>labmon report</code> 问题报告（带处置回执，按权限隔离）；「人员与账号」供管理员管名册、账号角色、「配本机 SSH」二选一开关与一键复制精简接入指引；「我的账号」收拢为「账号与安装 / 通知推送 / 安全与令牌」3 个页签。看板重启期间顶栏提示「看板服务连不上」，只读请求自动重试、写操作不重复提交。</div></div>
-  </div>
-  <h3>项目看板</h3>
-  <div class="rows">
-    <div class="row"><div class="k">顶栏与指标</div><div>顶栏按本项目可用算力范围展示连通与告警，同池正常多机自动折叠为紧凑池药丸；6 张指标卡展示「全部完成」（含「基准 ~ 保守」完成区间与瓶颈归因）、去保活 GPU 利用率、显存、CPU、完成比例与磁盘余量，多机时自动切换包络/分桶摘要，点击任意卡片打开抽屉看完整可复制明细。</div></div>
-    <div class="row"><div class="k">时间线</div><div>按主机分组（共享清单支持「按车道 | 按主机」切换），主机表头同轴绘制 GPU 与 CPU 双折线；实心已完成、渐变在跑、淡色推演、斜纹占位、红细条为失败尝试，跨车道依赖画细连线，空档标明最可能原因（掉线、drain、让位、等资源）。近景默认按在跑与排队自动缩放，拖放与缩放保持道号稳定。</div></div>
-    <div class="row"><div class="k">计划项 | 运行中</div><div>左侧每项展示堆叠进度条与自适应列宽的预计完成，已完成项自动收起为小方块可点选定位；右侧列出在跑任务的剩余时间与速度曲线，同时跑超过 6 个自动切紧凑视图并支持切回详细。</div></div>
-    <div class="row"><div class="k">资源与任务明细</div><div>展示整机资源小图与共享盘「本项目占用」近 24 小时增量；任务明细支持状态/计划项筛选与本地关键词搜索（输入时不被轮询打断），直出步数进度、多卡占用卡号、逐卡显存分布与不均衡提醒、失败原因与排队依赖，默认分批展开。</div></div>
-  </div>
+
+  <figure class="guide">
+    <h3>项目 <code>#/p/&lt;id&gt;</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="项目时间线中训练正在运行，评估依赖训练，预计全项目在下午四点到五点间完成">
+      <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部完成　16:00 ~ 17:00</text>
+      <path class="axis" d="M12 39H316 M12 121H316"/>
+      <text class="pin" x="16" y="69">②</text><text x="44" y="67">GPU 0</text>
+      <rect class="f-lab" x="102" y="51" width="30" height="22" rx="3"/>
+      <rect class="f-run2" x="135" y="51" width="86" height="22" rx="3"/><text x="148" y="67">训练</text>
+      <path class="now" d="M184 42V115"/><text class="lbl-b" x="191" y="100">现在</text>
+      <text class="pin" x="16" y="102">③</text><text x="44" y="100">GPU 1</text>
+      <path class="edge" d="M221 62h9v33h11m-5 -5 5 5 -5 5"/>
+      <rect class="f-lab2" x="246" y="84" width="64" height="22" rx="3"/><text x="264" y="100">评估</text>
+      <text class="pin" x="16" y="148">④</text><text x="44" y="146">计划项</text>
+      <rect class="band" x="102" y="135" width="114" height="12" rx="4"/><rect class="f-run" x="102" y="135" width="76" height="12" rx="4"/>
+      <text x="245" y="146">任务明细</text>
+    </svg>
+    <figcaption><ol>
+      <li>点「全部完成」看预计区间，找出拖慢进度的任务。</li>
+      <li>红线是现在。蓝块已完成，青块在跑，淡蓝块是预计排到的时间。</li>
+      <li>沿连线找前置任务。图里要等训练成功，评估才能开始。</li>
+      <li>按计划项筛选任务明细。想看最新进度就点「立即采集」，完成后自动刷新。</li>
+    </ol></figcaption>
+  </figure>
+
+  <figure class="guide">
+    <h3>主机 <code>#/hosts</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="主机页可切换类型或接入主机，示例双卡主机一张在跑、一张空闲，下方是能力和续租状态">
+      <text class="pin" x="16" y="28">①</text><text x="44" y="26">全部　平台服务器　独立主机　Colab</text>
+      <path class="fit" d="M44 34h28"/>
+      <rect class="node-k" x="175" y="44" width="136" height="30" rx="6"/>
+      <text class="pin" x="186" y="66">②</text><text x="216" y="64">+ 接入主机</text>
+      <text class="t" x="18" y="64">主机 A</text>
+      <rect class="band" x="12" y="83" width="304" height="34" rx="6"/>
+      <text class="pin" x="16" y="107">③</text><text x="44" y="105">在跑</text>
+      <rect class="f-run" x="92" y="93" width="46" height="14" rx="3"/><rect class="node" x="143" y="93" width="46" height="14" rx="3"/>
+      <text x="207" y="105">这台能做什么</text>
+      <text class="pin" x="16" y="145">④</text><text x="44" y="143">平台续租</text><text class="lbl-b" x="206" y="143">待恢复放行</text>
+    </svg>
+    <figcaption><ol>
+      <li>按类型切换主机。到「Colab」看个人额度和在线实例。</li>
+      <li>点「+ 接入主机」，选个人电脑或外部服务器，把指令交给 AI。</li>
+      <li>点主机卡查看逐卡显存和「这台能做什么」。</li>
+      <li>续租后若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</li>
+    </ol></figcaption>
+  </figure>
+
+  <figure class="guide">
+    <h3>算力池 <code>#/pool</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="池内有两台双卡主机，各空一张卡，排队的双卡任务还要等一台腾出两张卡">
+      <text class="pin" x="16" y="28">①</text><text x="44" y="26">算力</text>
+      <rect class="band" x="90" y="15" width="110" height="12" rx="4"/><rect class="f-run" x="90" y="15" width="48" height="12" rx="4"/>
+      <text x="226" y="26">空卡 2 / 4</text>
+      <text class="pin" x="16" y="65">②</text><text x="44" y="63">单机最大空卡　1</text>
+      <rect class="f-run2" x="200" y="44" width="50" height="25" rx="4"/><text x="211" y="62">在跑</text>
+      <rect class="node" x="258" y="44" width="50" height="25" rx="4"/><text x="269" y="62">空闲</text>
+      <path class="axis" d="M12 78H316"/>
+      <text class="pin" x="16" y="106">③</text><text x="44" y="104">主机 A</text>
+      <rect class="f-run" x="96" y="89" width="30" height="20" rx="4"/><rect class="node" x="130" y="89" width="30" height="20" rx="4"/>
+      <text x="190" y="104">主机 B</text>
+      <rect class="f-run" x="242" y="89" width="30" height="20" rx="4"/><rect class="node" x="276" y="89" width="30" height="20" rx="4"/>
+      <rect class="f-oth2" x="12" y="122" width="304" height="32" rx="6"/>
+      <text class="pin" x="16" y="145">④</text><text x="44" y="143">排队中　　 双卡训练　　 等空卡</text>
+    </svg>
+    <figcaption><ol>
+      <li>先看全池算力、显存、CPU 和内存，判断哪项紧张。</li>
+      <li>双卡任务要看「单机最大空卡」。两台各空一卡，凑不出一台双卡机。</li>
+      <li>看每台的卡槽，分清同一任务占了几张卡、哪些卡在等排空。</li>
+      <li>在「排队中」查预计主机和开跑时间。其他成员的任务只显示匿名摘要。</li>
+    </ol></figcaption>
+  </figure>
+
+  <figure class="guide">
+    <h3>共享盘 <code>#/disk</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="共享盘还剩四分之一，个人目录近一天增长较快，公共资源单独统计">
+      <text class="pin" x="16" y="29">①</text><text x="44" y="27">已用 75%</text><text x="233" y="27">剩余 25%</text>
+      <rect class="band" x="18" y="39" width="292" height="12" rx="5"/><rect class="f-lab" x="18" y="39" width="219" height="12" rx="5"/>
+      <text class="pin" x="16" y="80">②</text><text x="44" y="78">个人目录</text><text x="218" y="78">+36 GiB</text>
+      <text class="pin" x="16" y="115">③</text><text x="44" y="113">近 24 小时</text>
+      <path class="shade" d="M142 116V109l48 -2 24 1 48 -8 46 -12v28Z"/><path class="fit" d="M142 109l48 -2 24 1 48 -8 46 -12"/>
+      <path class="axis" d="M12 125H316"/>
+      <text class="pin" x="16" y="149">④</text><text x="44" y="147">公共资源</text><text x="180" y="147">环境　数据集　权重</text>
+    </svg>
+    <figcaption><ol>
+      <li>先看还剩多少空间，再决定是否解压数据。</li>
+      <li>展开自己的目录，按增量找出最近写得最多的项目。</li>
+      <li>「在涨」和「暴涨」按近一天的增速估算。能重建的缓存放本地盘。</li>
+      <li>公共资源单独统计，成员可只读查看。系统目录只显示总量。</li>
+    </ol></figcaption>
+  </figure>
+
+  <figure class="guide">
+    <h3>记录 <code>#/log</code></h3>
+    <svg viewBox="0 0 328 164" role="img" aria-label="从关键动态切到全部原始，按时间和主机筛选，搜索事件缺口">
+      <text class="pin" x="16" y="29">①</text><text x="44" y="27">关键动态</text><path class="fit" d="M44 35h56"/>
+      <text class="pin" x="198" y="29">②</text><text x="226" y="27">全部原始</text>
+      <text class="pin" x="16" y="69">③</text>
+      <rect class="band" x="44" y="46" width="112" height="30" rx="5"/><text x="60" y="66">近 24 小时 ▾</text>
+      <rect class="band" x="168" y="46" width="140" height="30" rx="5"/><text x="188" y="66">主机 A　 ▾</text>
+      <text class="pin" x="16" y="109">④</text><rect class="node-k" x="44" y="86" width="264" height="30" rx="5"/>
+      <circle class="edge" cx="62" cy="99" r="6"/><path class="edge" d="M66 103l6 6"/><text x="84" y="106">事件缺口</text>
+      <text class="s" x="44" y="143">09:40</text><text x="104" y="143">主机 A　事件文件已轮转</text>
+    </svg>
+    <figcaption><ol>
+      <li>默认看「关键动态」，先找故障和操作结果。</li>
+      <li>想追查每次排队等待，切到「全部原始」。</li>
+      <li>按时间、主机和分类缩小范围。没收到通知就查「推送」。</li>
+      <li>记录不连贯时搜「事件缺口」，查看文件轮转或跳过损坏行的原因。</li>
+    </ol></figcaption>
+  </figure>
+  <p class="routes"><span>平台服务器 <code>#/hosts/scm</code></span><span>独立主机 <code>#/hosts/custom</code></span><span>Colab <code>#/hosts/colab</code></span></p>
+  <p class="routes"><span>我的账号 <code>#/me</code></span><span>人员与账号 <code>#/people</code>（管理员）</span></p>
   <p class="src">细节：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">docs/workbench.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#页面">fleet.md「页面」</a></p>
 </section>
 
 <section id="alerts">
   <h2>告警与该怎么办</h2>
-  <p class="prose">实验会话或用户遇到 labmon 自身的问题、使用摩擦或改进建议时，用 <code>labmon report</code>（可选 <code>--kind bug|friction|idea</code>）把现象和证据交给看板。管理员可在记录页弹窗或用 <code>labmon report triage</code>（一次可标多份，支持 <code>--token-file</code> 专用 <code>reports</code> 令牌，开发与部署流程零依赖高危管理员令牌）标定处置回执并关联公开单号；关联的公开单关闭后报告自动变成「已修复」，部署核对通过后自动变成「已部署」并告诉报告人（实验会话的 <code>labmon wait</code> 与个人推送），管理员确认处理完再标「已完成」。提交者本人在看板「记录 → 问题报告」即可看到最新回执，不泄露他人报告。</p>
-  <p class="prose">项目看板的告警经 <code>labmon wait</code> 叫醒实验会话。每种告警报一次，条件消失后 6 小时内再出现不再叫醒（任务失败每次都报；同一台还了又借算新的一件，照样叫醒）；只给你的（连不上主机）不叫醒会话。项目暂时没实验时不报主机的事；项目刚跑空时叫醒会话一次（<code>no_work:</code>：要接着跑就追加下一批），只给会话、不推给你；跑空满 2 天的登记由 worker 自动转休眠（只查清单文件是否变动，追加任务自动醒来），不再发提醒。</p>
-  <p class="prose">告警分给谁看：要你处理的（连不上这台主机、租期、可以续租等）在看板上显眼列出、算进告警数；会话自己能处理的（任务失败、依赖、CPU 被挡、GPU 空转、调 par 等）不算告警数、不进红框，收在项目页与主机页红框下面默认折叠的“给实验会话的提示”里；两边都要的（磁盘快满、主机空着可能被回收、借来的约定前跑不完、主机已还还有任务）你看到的是人话、看板上能点什么，会话收到的是照着做的操作。下表“给谁”一列就是这个。</p>
+  <p class="prose">标「你」的告警需要你处理。标「会话」的由 <code>labmon wait</code> 提醒实验会话。标「两边」的请先和会话确认谁来处理。</p>
+  <p class="prose">遇到 labmon 自身的问题，用 <code>labmon report</code> 报告，去「记录」看处理进展。</p>
   <div class="tbl">
     <table>
       <thead><tr><th>告警</th><th>给谁</th><th>意思</th><th>该怎么办</th></tr></thead>
       <tbody>
-        <tr><td><code>failed:</code></td><td>会话</td><td>任务失败或被终止</td><td>看日志末尾；修好后用 <code>labmon queue retry</code> 受控重跑，确认作废可用 <code>labmon queue rm --cascade-after</code> 一并移除并清理 <code>.failed</code>/<code>.verify</code>/<code>.rc</code>（可用 <code>--dry-run</code> 先预览）</td></tr>
-        <tr><td><code>gpu_idle:</code></td><td>会话 / 临时实例两边</td><td>有要用卡的未完成任务，GPU 却持续空着（看近 10 分钟的平均利用率，只有保活时按 0；常驻多卡主机按每个在跑任务的绑定卡集合整体判活，任 1 张卡活跃即整任务活跃、全绑定卡持续低载才报，PP 气泡不误报且不同任务互不掩盖；<code>gpus=0</code> 的纯 CPU 任务不算；实时利用率已达阈值或刚切入未满时长的不误报）。Colab 等按 CU 计费的临时实例按速率收紧门槛（A100/≥10 CU/hr 为 5 分钟、L4/≥3 CU/hr 为 8 分钟、T4 为 10 分钟，准备/保修期豁免）并同时提醒页面用户，告警附带当前 CPU 与显存占用摘要</td><td>先看消息里当前 CPU/显存与各车道原因（区分高危挂死与正常收尾）；Colab 临时实例若已卡住或无需继续，及时 <code>labmon colab stop</code> 或在看板点「停止实例」止损</td></tr>
-        <tr><td><code>host_down:</code></td><td>你 / 两边</td><td>主机掉线或失联：SSH / 出站 Agent 常驻主机连续失败 ≥ 2 次且持续 150 秒（<a href="#a-down">掉线判定</a>，只给你，在途平台操作期间暂停计数）；Colab 等临时主机心跳超时且有中断任务（两边都要）</td><td>按消息里的连通方式与原因处置：SSH 查租期/平台/限流（勿频繁裸 ssh）；出站 Agent 查目标机网络与本机 <code>labmon-agent</code>；临时主机核对云盘 <code>artifact_dir</code> 后新开实例续跑</td></tr>
+        <tr><td><code>failed:</code></td><td>会话</td><td>任务失败或被终止</td><td>看日志末尾，修好后用 <code>labmon queue retry</code> 重跑。</td></tr>
+        <tr><td><code>gpu_idle:</code></td><td>会话 / 临时实例两边</td><td>任务需要 GPU，绑定的卡却持续低载。多卡任务按整组判断。</td><td>查数据加载、依赖和日志。临时实例不用就及时释放。</td></tr>
+        <tr><td><code>host_down:</code></td><td>你 / 两边</td><td>常驻主机<a href="#a-down">掉线</a>，或临时主机失联且任务中断。</td><td>查网络和租期。临时实例先核对运行状态，避免重复提交。</td></tr>
         <tr><td><code>lock_dead:</code></td><td>会话</td><td>车道还有任务，队列进程不在</td><td>多半是容器重启；看记录页有没有“拉起”，没有就 <code>labmon worker start</code></td></tr>
         <tr><td><code>dep:</code></td><td>会话</td><td>队首的依赖等不来：等的失败了、找不到、成环</td><td>重跑被等的、改对名字、改清单顺序或删 <code>after=</code></td></tr>
         <tr><td><code>cpu:</code></td><td>会话</td><td>队首因 CPU 被挡满 10 分钟</td><td>按原因：别的任务占着就等；<code>cpus=</code> 写多了就改小</td></tr>
-        <tr><td><code>throttle:</code></td><td>两边</td><td>容器 CPU 被配额限流 ≥ 25% 持续 10 分钟，本项目有任务实测核数远超给的核数</td><td>查写死的线程数、进程数（没设的 OMP 等已缺省成 <code>$LABMON_CPUS</code>，多卡默认按 <code>max(1, n // ngpu)</code> 分摊），改成按它；确实要更多核就写 <code>cpus=</code></td></tr>
-        <tr><td><code>shm_small:</code></td><td>你</td><td>多卡任务所在容器 <code>/dev/shm</code> 容量低于 2 GiB（常见 Docker 默认 64 MiB）</td><td>多卡 NCCL/DataLoader 易触发 SIGBUS 崩溃；建议重建容器调大 <code>--shm-size</code>，或临时在环境里设 <code>NCCL_SHM_DISABLE=1</code></td></tr>
-        <tr><td><code>cpu_low:</code> <code>cpu_high:</code></td><td>会话</td><td>开跑满 10 分钟：用满了给的核、卡又吃不满（给少了；若 `.env`/命令行显式锁线程或同类更高核历史仍未吃核则自动抑制）；或写了 <code>cpus=</code> 峰值却不到一半（给多了）</td><td>同类一条、不重复叫醒。给少了：没开跑的同类照消息把 <code>cpus=</code> 写大一点（建议值已按这台的配额、同机别的车道记的核与同类几条同时在跑算过，不会超配额）；给多了：同类跑完几次都这样后自动按实测记账（开跑仍给 <code>cpus=</code> 的核），不必改，急着让出再写小</td></tr>
-        <tr><td><code>noprogress:</code></td><td>会话</td><td>在跑的任务超了预计、已跑满 30 分钟且日志一直没有有效进度更新（<code>PROGRESS k/N</code> 且 <code>k &gt; 0</code>；仅打 <code>0/1</code> 或停在 <code>0/N</code> 照报）；若严重超估时且日志连续静默满 1h/2h/4h/8h 则按阶梯升级 key 再次唤醒</td><td>看它还在不在干活；仍在推进则别停并给同类补随步骤推进的 <code>PROGRESS k/N</code>（勿用外层 <code>0/1</code> 假壳），若确认卡死可用 <code>labmon queue kill</code> 受控终止</td></tr>
-        <tr><td><code>progress_skew:</code></td><td>会话</td><td>同类任务近期已完成样本（≥ 3 条）持续出现未满即退（最终 <code>k/N &lt; 75%</code>）或尾部非线性瞬跳（线性外推偏大 &gt; 1.4×）</td><td>在跑任务不必停（看板已按历史实测自动夹逼 ETA）；请让多阶段 <code>PROGRESS k/N</code> 刻度与墙钟耗时大致同权，轻收尾折叠为 1–2 步，连跑 2 条正常样本后自动消警</td></tr>
+        <tr><td><code>throttle:</code></td><td>两边</td><td>容器持续限流，任务实际用核远超分配。</td><td>检查进程数与线程数，按 <code>$LABMON_CPUS</code> 分配。</td></tr>
+        <tr><td><code>shm_small:</code></td><td>你</td><td>多卡任务的容器共享内存不足 2 GiB。</td><td>联系管理员调整共享内存，避免训练中途崩溃。</td></tr>
+        <tr><td><code>cpu_low:</code> <code>cpu_high:</code></td><td>会话</td><td>分配核数偏少拖慢 GPU，或实际用核远低于申请值。</td><td>检查线程数，按实际峰值调整后续任务的 <code>cpus=</code>。</td></tr>
+        <tr><td><code>noprogress:</code></td><td>会话</td><td>超出预计时长，日志缺少有效进度或长时间没更新。</td><td>先看任务是否还在计算，再检查 <code>PROGRESS k/N</code> 是否递增。</td></tr>
+        <tr><td><code>progress_skew:</code></td><td>会话</td><td>同类任务的进度比例与实际耗时差距大。</td><td>按各阶段耗时分配进度刻度，在跑任务可继续。</td></tr>
         <tr><td><code>drain:</code></td><td>会话</td><td>主机 drain 中，挡着本项目的任务</td><td>续租预备或要还了；需要就换主机</td></tr>
-        <tr><td><code>host_cut:</code></td><td>两边</td><td>借来主机或外租短租主机上到期截止前跑不完，这台不会再放它</td><td>把清单行换到别的在用主机，或拆进同盘共享清单由别的台来拉（<code>queue move --to domain:&lt;清单&gt;</code>）；借用约定或外租可延长时也可请你改约定/外平台续租</td></tr>
+        <tr><td><code>host_cut:</code></td><td>两边</td><td>借用或外租截止前预计跑不完。</td><td>改投可用主机，或协商延期。外租机要自行续费。</td></tr>
         <tr><td><code>dep_blocked:</code></td><td>会话</td><td>上游清单滞留在受阻的车道上，写了 <code>after=</code> 等它的下游跟着空等，而项目能用的别的主机空着</td><td>把上游拆进共享清单让空着的台来拉（<a href="#a-pull">见下</a>）</td></tr>
         <tr><td><code>par:</code></td><td>会话</td><td>清单的并行窗口占满、还有行没开跑，领它的台此刻还能再放行，调大 <code>par</code> 按推演能早 15 分钟以上</td><td>照句子里的 <code>labmon queue par … N</code> 调；只是估计，真放行照样过加行门槛（<a href="#a-par">见下</a>）</td></tr>
         <tr><td><code>void:</code></td><td>会话</td><td>独占任务被打扰作废，或被挤掉（借来的主机上被对方挤掉；同卡让出显存的任务回到卡上后 CUDA OOM），已重新排队</td><td>不用删 <code>.failed</code>；反复作废的挪到自用主机</td></tr>
@@ -761,24 +832,22 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
       </tbody>
     </table>
   </div>
-  <p class="prose">要你处理的事（掉线与恢复、租期、可以续租、借用到点、保活守护失败、共享盘、平台操作的结果）另发系统通知：笔记本上弹窗；手机推送统一在网页「我的 → 通知推送」配置（iPhone 用 Bark，可加密；安卓用 ntfy），配好后可直接点「测试推送」或在看板主机用 <code>labmon notify test [--user 账号]</code> 试推。所有系统推送、测试推送与实验会话主动推送均强制绑定明确类别 tag，并将发送成功、静音跳过、未配通道/限流拦截与失败全量轻量入库（保留 30 天，绝不存密钥），可在「记录 → 推送」（<code>#/log?cat=notify</code>）按类别与状态色标核查（普通用户仅看本人历史，管理员可查看全部成员推送并从人员抽屉直达，便于排查误报、刷屏或通道异常）。管理员接收系统运维提醒及本人/无主项目告警（可按类别静音）；普通成员接收本人未入池服务器的租期与掉线提醒、个人私有主机的掉线/租期提醒、当前有活跃任务/排队的公共机与算力池物理机掉线/恢复提醒、本人共享盘超线/暴涨提醒以及自己项目的用户告警；也可按项目、分时段与中国法定节假日/调休白名单按需开启实验会话主动推送（<code>labmon notify send</code>，同项目 10 分钟冷却、24 小时 30/100 条上限，全量记审计）。空消息不推，太长的截短并注明“详见看板”；推成功、失败都在服务日志记一行。</p>
-  <p class="prose">看板服务跑在 Windows 机的 WSL 里时，总览另有一张「看板服务」小卡，体检它所在的那台机器：待装的 Windows 更新、待重启、开机多久、更新方式与暂停到期、Windows 与 WSL 的内存、OOM、服务进程内存、到公网入口的隧道。该处理的（开机超过 30 天、内存持续不够等）白天推到手机，每件事一天一次；待装更新只在卡上显示，不推。装更新、重启之前跑 <code>labmon server maint 30m</code> 开计划维护：期间体检与 TX 的看门狗都不推，卡上写着维护到几点。笔记本上没有这张卡。</p>
-  <p class="prose">同一时间只有一个看板服务在动东西：每个 <code>worker_home</code> 下有一份服务租约，持有它的是“主”，采集、写 worker 的输入、平台操作、借用、发通知都只在主上做；另一个以“备”待着，每轮只读租约，页面顶上写主是谁、最晚何时自动接管。主停服务时释放租约，备用下一轮就接管；被硬杀的等 10 分钟。看板高频事件、主机日志、用量与项目采样历史存在内置 SQLite（WAL）数据库 <code>labmon.db</code>；笔记本只当冷备：每天经 API 取一份不含秘密的在线一致备份（内置数据库走 <code>sqlite3.backup()</code>）、留 14 份（<code>labmon backup schedule</code>），要换机器时 <code>labmon server restore</code> 校验后恢复，再停旧的那台。</p>
-  <p class="src">全表：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#告警">workbench.md「告警」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#跑和盯">SKILL「跑和盯」</a></p>
+  <p class="prose">去「我的账号 → 通知推送」配<a href="#push-guide">手机提醒</a>。看板服务连不上时，只读请求会重试。写操作请先查记录，确认结果后再决定是否重做。</p>
+  <p class="src">全表：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#告警">workbench.md「告警」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#一套统一实验流程">SKILL「统一实验流程」</a></p>
 </section>
 
 <span id="algo" class="anchor-pt"></span>
 <section id="algos">
   <h2><span class="layer-tag">进阶 · 图文详解</span>调度与算法原理</h2>
-  <p class="prose">本部分面向维护者和想深入了解调度机制的同学。每节先用一两句话和示意图讲清思路，边界与参数细节收在折叠区里；真放行与推演共用同一份准入（<code>place</code>）与放行顺序（<code>admit</code>），页面上的预计时间和真实放行口径一致。</p>
+  <p class="prose">推演和实际开跑共用准入与排序规则。先看图，想了解条件和例外再展开。</p>
 
   <!-- 准入 -->
   <div class="algo" id="a-place">
-    <h3>准入：放不放得下<span class="tag">place</span></h3>
-    <p class="prose">每个请求（清单队首的任务或一次单元申请）带一份资源估计。worker 拿此刻的资源快照，一样一样核：某张卡的空闲显存、容器内存、CPU 核数、同 tag 的上限、独占。都够才放；运行中的任务按“估计与实测取大”记账，刚起来还没涨上去的照样占着位；显存另有一处让出：命令里用卡的那一段跑完（训练进程退出满 3 分钟）、之后只做 CPU 的事，且同类近几次 GPU 段结束后都没再回卡时，显存改按实测记，卡空出来给下一行（回卡的同卡任务 OOM 按被挤掉重排，这一类不再让出）；CPU 也例外：开跑满 3 分钟后按近 3 分钟的实测峰值记，突发升核当轮立即跟进、低用平滑回落，开头加载阶段之后没用上的核更快让给别的任务（内存、显存超了会 OOM，不回收）。</p>
+    <h3>准入：放不放得下</h3>
+    <p class="prose">新任务要同时满足显存、内存和 CPU 要求。计算余量时，要扣掉为在跑任务预留的资源。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 300" role="img" aria-label="三条资源条：一张 48 GiB 显卡上新任务要估计 20 加 1 GiB，空闲 24 GiB 放得下；122 GiB 容器内存里页缓存不算，新任务 30 GiB 加 8 GiB 余量放得下，90% 处是内存闸门；17 核 CPU 配额里新任务 4 核放得下">
+        <svg viewBox="0 0 760 300" role="img" aria-label="三条资源条：一张 48 GiB 显卡上新任务要估计 20 加 1 GiB，空闲 24 GiB 放得下；122 GiB 容器内存里页缓存不算，新任务 30 GiB 加 8 GiB 余量放得下，90% 处是内存闸门；17 核可用 CPU里新任务 4 核放得下">
           <defs>
             <pattern id="h2" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect class="f-oth2" width="6" height="6"/><line class="s-oth" x1="0" y1="0" x2="0" y2="6"/></pattern>
           </defs>
@@ -804,8 +873,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <line class="gate" x1="642" y1="140" x2="642" y2="186"/>
           <text class="lbl-b" x="648" y="146">闸门 90%</text>
           <text class="m" x="120" y="192">0</text><text class="m" x="700" y="192" text-anchor="end">122 GiB</text>
-
-          <text class="t" x="20" y="252">CPU</text><text class="s" x="20" y="270">配额 17 核</text>
+          <text class="t" x="20" y="252">CPU</text><text class="s" x="20" y="270">可用 17 核</text>
           <rect x="120" y="240" width="68.2" height="26" fill="url(#h2)"/>
           <rect class="f-lab" x="188.2" y="240" width="204.7" height="26"/>
           <text class="t-on" x="198" y="258">任务记账 6 核</text>
@@ -816,20 +884,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>labmon 任务（记账）</span><span><i class="lg-lab2"></i>记账还没占上</span><span><i class="lg-oth"></i>labmon 之外</span><span><i class="lg-need"></i>新任务要的</span></div>
-      <figcaption>数字是示意。显存另留 1 GiB；内存余量取 8 GiB 与上限 5% 中的大者；容器里收不回的内存超过上限 90% 时停止放行（只停放行、不杀任务）。</figcaption>
+      <figcaption>数字是示意。显存另留 1 GiB；图中内存余量为 8 GiB，小于 64 GiB 的主机按比例缩小余量；容器里收不回的内存超过上限 90% 时停止放行（只停放行、不杀任务）。</figcaption>
     </figure>
-    <details><summary>细节：每一项怎么核</summary><div class="in">
+    <details><summary>有空卡为什么还要等？</summary><div class="in">
       <ul>
-        <li><b>显存</b>：选一张卡，空闲显存减去各任务还没占上的记账，够“估计值 + 1 GiB”（<code>need_mb</code>）。按历史估的超过一张卡腾空后能给的，按整卡算（<code>card_need</code>）：卡上没有别的任务就放。不封顶的话，一次 OOM 的峰值 ×1.1 比卡还大，同类任务永远排不上。</li>
-        <li><b>内存</b>：容器上限减去 labmon 之外收不回的内存、减去全部记账，够“估计值 + 余量”。按历史估的（含 OOM 后翻倍的）超过 labmon 全停时能给的减余量，按这整份算（<code>ram_need</code>）：labmon 别的任务都没在跑就放。收不回的内存 <code>anon</code> = cgroup 用量 − 文件页（v1：<code>usage − total_active_file − total_inactive_file</code>），含 shmem 与内核占用；读数据留下的页缓存内核会先回收，不算别人的。</li>
-        <li><b>CPU</b>：记账上限是配额向下取整，真实 Linux CFS 容器另扣约 8%、至少 1 核安全留白（如 17 核按 16 核记账，低配保底 1 核），专门吸收多任务 100ms 周期抖动与系统开销（容器里 <code>nproc</code> 可能报告宿主机核数，实际配额可能更低）。减去 labmon 之外的（连着两轮超过 1 核才算）与全部记账，够这个任务的核数；不够写“CPU 不够”，括号里写核被谁记着。带 GPU 的主机会为 GPU 任务预留保底核（每卡 2 核、至多记账上限 1/4，无 GPU 机不扣）：纯 CPU（<code>gpus=0</code>）声明超过纯 CPU 上限但未超记账上限时自动封顶并导出封顶后的 <code>LABMON_CPUS</code>，启动时自动降优先级（<code>nice +10</code>）；若纯 CPU 实测超核把记账挤满而 GPU 空闲，允许低核 GPU 任务在保底核范围内有限弹性放行（只放空闲卡且 GPU 总核数不超过保底核，不无限超卖）。读不到配额时不记 CPU；写 <code>cpus=0</code> 的不记账。运行中的任务开跑满 3 分钟后，估计那一份换成近 3 分钟各 1 分钟窗口核数的最大值（不超过给它的、不低于 1 核），突增当轮立即跟进、低用平滑回落；排队准入时若同变体已有完赛历史（≥1 次）或在跑满 10 分钟的稳定峰值轨迹，且按实测峰值 ×1.1 取整比声明 <code>cpus=</code> 至少小 1 核，即自动连续收敛排队记账（开跑导出的 <code>LABMON_CPUS</code> 仍按声明值给足）。核真被自己的任务用着时是正常排队，不告警；记账比实测多挡住的、labmon 之外占着的，挡满 10 分钟才告警。</li>
-        <li><b>tag 上限</b>：<code>labmon worker limit 29 heavy=2</code>，整台主机共用，各项目同名 tag 合并计数。</li>
-        <li><b>独占与多卡模型并行</b>：<code>exclusive=gpu|host|none</code>；<code>gpus &ge; 2</code> 未显式放开时默认按 <code>exclusive=gpu</code> 整卡独占保护（自动预约排空、防单卡拼入与 <code>vram_release</code> 误释放，物理卡序升序且 2 卡优先相邻偶对，并自动分摊多线程环境变量与分配 <code>LABMON_MASTER_PORT</code>）。轮到它时先把卡留住，上面的任务跑完才启动，留着期间预计在腾空前跑完的照样放（回填）。只为 labmon 的任务留卡；挡着的是 labmon 之外的进程时不留卡、不算卡在资源上。运行中连着两轮有别的进程就作废重排（<code>void:</code>），外层退出残留孤儿 rank 与暂停/作废统一经 <code>SIGTERM &rarr; SIGKILL</code> 清净。</li>
-        <li><b>放不下</b>：labmon 的任务全停也放不下的（<code>ram=</code> 超过容器、GPU 卡数或满足显存要求的卡数不足、<code>cpus=</code> 超过配额）写“放不下”，每轮照样再试，但不成屏障，免得整台主机都停住。</li>
-        <li><b>本地工作盘闸门（独立主机）</b>：独立主机没有集群共享盘，由 <code>WorkDisk</code> 限速仅扫 <code>data_root</code>（不跟随软链），并由 <code>disk_gate</code> 守住空间防爆（默认余量低于 20 GiB 预警、低于 10 GiB 或超软配额触发闸门停止放行新任务，恢复需回升至停止线 + 2 GiB 滞回线以上；只停放行、不杀在跑任务）。主机页支持「预览清理缓存」按钮：先预览 <code>.tmp/{cache,jobs}</code> 清单与体积，勾选不可恢复风险确认后清理（绝不触碰 <code>projects/</code>）。看板同时把历史用量裁剪下发成 <code>hist_shared.json</code> 喂给估计与估时（与公平份额、盘写入隔离），并通过 <code>deps_board.json</code> 中转跨主机依赖状态，让独立机、Agent 机与共享盘主机双向支持跨主机 <code>after=</code>/<code>afterany=</code>（含 Colab 推模式任务作为上游；看板失联超 15 分钟自动 fail-closed 停放跨机依赖）。</li>
-        <li><b>外部（如宿主机）占卡暂停放行</b>：在 WSL2 等看不到宿主机 GPU 进程的环境里，worker 逐卡用卡总已用显存减去可见 <code>compute-apps</code> 显存算未归因差额（<code>unacct_vram</code>，过滤 &lt; 512 MiB 驱动底噪）。差额 ≥ 1.5 GiB 或无可见进程时利用率 ≥ 15%（带 1.0 GiB / 5% 滞回）视为外部活跃占卡，<b>默认整卡暂停放新任务</b>且不成屏障、不挡纯 CPU 任务、不杀已跑任务、不报异常也不唤醒 <code>labmon wait</code>，外部释放后下一轮自动恢复；若确需同卡共享，可在主机配置开启 <code>allow_shared_gpu = true</code>（免重启即时生效）改为按剩余显存调度。</li>
-        <li><b>macOS 轻量 POSIX 与 Apple Silicon MPS</b>：无 <code>/proc</code>、cgroup 与 <code>nvidia-smi</code> 的 macOS 主机改用 <code>run --daemon</code> 无 <code>setsid</code> 启动并回退 <code>ps</code>（<code>ppid + pgid</code>）+ <code>vm_stat</code> + <code>sysctl</code> + <code>statvfs</code>，<b>默认留 2 核给桌面</b>（可经 <code>cpu_quota</code> 覆盖），小内存机（&lt; 64 GiB）按比例缩放内存余量（上限 12.5%，1–8 GiB）。Apple Silicon 暴露单逻辑 MPS 卡（保守容量 <code>min(0.65×总内存, 总内存−4 GiB)</code>，可经 <code>mps_vram_gb</code> 覆盖，可用余量受统一内存约束），<b>默认单卡互斥</b>（纯 CPU 任务照常并发），放行时导出 <code>CUDA_VISIBLE_DEVICES=""</code> 与 <code>LABMON_ACCEL=mps</code>，不误报 <code>nvidia-smi</code> 与 <code>gpu_idle</code>。</li>
-        <li>请求一直因 CPU 被挡满 10 分钟才在等待项写 <code>cpu_wait</code>，看板据此报 <code>cpu:</code>。</li>
+        <li>先扣除外部占用和已预留的资源。Linux 容器还会给系统留出 CPU 余量。页缓存可以回收，不占内存额度。</li>
+        <li>多卡任务默认独占所选卡，每张卡都要放得下。整机独占还要等同机任务退出。</li>
+        <li>看等待原因。缺文件、到达同类任务上限、工作盘快满或租期不够，都会阻止新任务开跑。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#独占">「独占」</a></p>
     </div></details>
@@ -837,15 +898,12 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- GPU 保底 CPU 核与 CPU 可视化 -->
   <div class="algo" id="a-cpu">
-    <h3>GPU 保底 CPU 核、纯 CPU 降优与 CPU 可视化<span class="tag">cpu_limit · nice +10 · 双折线</span></h3>
-    <p class="prose">带 GPU 的主机上，如果纯 CPU 任务（<code>gpus=0</code>）把全部 CPU 配额吃满，空闲显卡就会因为拿不到哪怕 1–2 个驱动/加载核而干等。worker 为 GPU 任务划出保底核（每卡 2 核、至多总配额 1/4），对纯 CPU 自动封顶并降优先级（<code>nice +10</code>），在纯 CPU 实测挤满记账且 GPU 空闲时允许低核 GPU 任务在保底核内有限弹性放行；总览与项目页时间线则在主机行叠加青绿色整机 CPU 折线，并在有纯 CPU 任务时于卡行下方动态画出纯 CPU 行。</p>
+    <h3>GPU 保底 CPU 核、纯 CPU 降优与 CPU 可视化</h3>
+    <p class="prose">给 GPU 任务留出几核 CPU，避免数据预处理占满全部核数，让显卡一直空等。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 285" role="img" aria-label="上半部分：4 卡 32 核容器划出 8 核 GPU 保底与 24 核纯 CPU 上限，纯 CPU 声明 30 核自动封顶 24 核并降 nice +10，纯 CPU 挤满记账且 GPU 空闲时允许低核 GPU 任务在 8 核保底内有限弹性放行；下半部分：主机表头行以浅蓝 GPU 曲线同轴叠加青绿 CPU 折线，GPU 卡行下方动态加一行 CPU 显示纯 CPU 任务">
-          <defs>
-            <marker id="ac-cpu" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
-          </defs>
-          <text class="m" x="20" y="24">带 GPU 主机 CPU 配额划分（例：4 卡 · 总配额 32 核）</text>
+        <svg viewBox="0 0 760 285" role="img" aria-label="4 卡主机可用 32 核，划出 8 核 GPU 保底与 24 核纯 CPU 上限，纯 CPU 声明 30 核自动封顶 24 核并降 nice +10，纯 CPU 挤满记账且 GPU 空闲时允许低核 GPU 任务在 8 核保底内有限弹性放行；下半部分：主机表头行以浅蓝 GPU 曲线同轴叠加青绿 CPU 折线，GPU 卡行下方动态加一行 CPU 显示纯 CPU 任务">
+          <text class="m" x="20" y="24">带 GPU 主机 CPU 配额划分（例：4 卡 · 可用 32 核）</text>
 
           <rect class="f-cpu2" x="20" y="38" width="540" height="32" rx="4" stroke="var(--cpu)" stroke-width="1.2"/>
           <text class="t" x="34" y="59">纯 CPU 上限：24 核</text>
@@ -876,7 +934,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
           <!-- GPU 卡行 -->
           <text class="m" x="38" y="238">GPU 0</text>
-          <rect class="f-lab" x="108" y="226" width="210" height="16" rx="3"/><text class="t-on" x="116" y="238">train_s42（在跑）</text>
+          <rect class="f-run" x="108" y="226" width="210" height="16" rx="3"/><text class="t-on" x="116" y="238">train_s42（在跑）</text>
           <rect class="f-lab2" x="324" y="226" width="150" height="16" rx="3"/><text x="332" y="238">eval_s42（排队）</text>
 
           <!-- 动态纯 CPU 行 -->
@@ -886,13 +944,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>GPU 利用率 / GPU 任务</span><span><i class="lg-cpu"></i>整机 CPU 折线 / 纯 CPU 任务</span><span><i class="lg-run2"></i>GPU 保底核</span></div>
-      <figcaption>项目页「别的项目」占用行同样区分 GPU 卡序号与纯 CPU，并严格排除他人自动接入组员机的实时数据；悬停主机表头折线可同时读出该时刻 GPU 与 CPU 双指标。</figcaption>
+      <figcaption>项目页「别的项目」占用行同样区分 GPU 卡序号与纯 CPU，不显示其他成员自动接入主机的实时数据；悬停主机表头折线可同时读出该时刻 GPU 与 CPU 双指标。</figcaption>
     </figure>
-    <details><summary>细节：保底核公式、封顶规则与弹性边界</summary><div class="in">
+    <details><summary>保底核怎么算？</summary><div class="in">
       <ul>
-        <li><b>保底核与动态按需预留</b>：仅对带 GPU 主机生效，静态保底 <code>reserve = min(卡数 × 2, floor(配额 / 4))</code>，纯 CPU 上限为 <code>配额 − reserve</code>；同轮存在卡/显存/内存等条件均满足的待跑非占位 GPU 任务时，额外按需将其核需求计入纯 CPU 的临时预留（封顶到整机可用核），防止 GPU 交接间隙被纯 CPU 长任务抢核，且因让核被挡的纯 CPU 不成公平份额屏障（无待跑 GPU 或卡满时动态预留为 0，不浪费核）；无 GPU 主机（如纯 CPU 独立机）不扣减。</li>
-        <li><b>纯 CPU 自动封顶与降优</b>：<code>gpus=0</code> 任务声明 <code>cpus=</code> 超过纯 CPU 上限但未超过记账上限时，不报“放不下”，而是自动封顶到纯 CPU 上限并导出封顶后的 <code>LABMON_CPUS</code>（仍超过记账上限才报放不下）；启动时自动加 <code>nice +10</code>，避免与 GPU 训练的数据加载线程争抢 CPU 时间片。在未绑 <code>cpuset</code> 的 Linux CFS 配额容器下，声明了 <code>cpus≥1</code> 的纯 CPU 清单任务还会错峰绑定互不重叠的逻辑核（<code>sched_setaffinity</code>），若已触发 <code>cpu_shrink</code> 收小排队记账，绑核上限同步封顶为 <code>min(原绑核上限, ceil(收小后记账核数) + 1)</code>，从内核层防止按低核放行后中途冲高打爆容器配额连坐同机 GPU 任务（GPU 任务保持不绑核）。</li>
-        <li><b>低核 GPU 有限弹性放行</b>：若纯 CPU 任务实测超核把总记账挤满、而机器仍有空闲 GPU，允许低核 GPU 任务在保底核内放行（要求放到空闲卡，且该机所有在跑 GPU 任务的 CPU 核数之和不超过保底核），防止空卡饿死又不无限超卖。</li>
+        <li>每张 GPU 留 2 核，合计最多占可用核数的四分之一。没有 GPU 就不扣这部分。</li>
+        <li>纯 CPU 任务写 <code>gpus=0</code>。申请值在整机上限内、高于纯 CPU 上限时会自动下调，并降低运行优先级。</li>
+        <li>纯 CPU 任务超用时，空卡仍可接小任务，但新旧 GPU 任务合计所需的核数要在保底范围内。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#工作台">workbench.md「工作台」</a></p>
     </div></details>
@@ -900,8 +958,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 放行顺序 -->
   <div class="algo" id="a-order">
-    <h3>放行顺序：按人的公平份额、focus、屏障与回填<span class="tag">admit</span></h3>
-    <p class="prose">放得下的请求不止一个时，先比人：同一人（项目主人）的几个项目在<b>多人竞争期</b>（全池/同盘有 ≥2 人在跑或排队要 GPU 卡）的 GPU 用量合起来算一份，小的先，1 人独用空闲卡不背人层债；同一人的项目之间 focus 的先，再比项目<b>全量</b>用量 ÷ 权重，小的先；项目内先来先跑。大任务等不到卡时，小任务可以先插进空档，但一个请求卡在资源上等满 30 分钟就成为<b>屏障</b>：排在它后面的只有预计在它放行前跑完的才放（回填），其余让位。全池当前 0 卡在跑且等满 4 小时的请求获单条保底排到同层最前（防饿死，含非预约机放得下照常抢跑；已有在跑任务或放行 1 条后同人其余请求退回公平份额，个人共享机仍守在机主优先位之后）。</p>
+    <h3>放行顺序：公平份额、优先与回填</h3>
+    <p class="prose">多人争卡时，先比较每人用掉的卡·时除以权重，再排同一人的项目。排在前面的大任务暂时放不下，短任务可以利用空档。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 270" role="img" aria-label="时间轴上，在跑的任务约 70 分钟后结束，届时屏障 proj-a 的大任务放行；proj-c 的 20 分钟短任务乘 1.2 后在 70 分钟前跑得完，回填放行；3 小时的长任务会越过屏障，让位">
@@ -917,7 +975,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text x="596" y="26">屏障预计放行</text>
 
           <text class="t" x="20" y="64">在跑</text><text class="s" x="120" y="64">占着卡，约 70 分钟后结束</text>
-          <rect class="f-lab" x="380" y="50" width="210" height="22" rx="3"/>
+          <rect class="f-run" x="380" y="50" width="210" height="22" rx="3"/>
 
           <text class="t" x="20" y="104">第 1 · proj-a</text><text class="s" x="120" y="104">大任务，等了 42 分</text>
           <rect class="f-lab2" x="590" y="90" width="150" height="22" rx="3"/>
@@ -934,7 +992,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="lbl-b" x="390" y="185">会越过屏障 → 让位</text>
 
           <text class="s" x="20" y="246">排队顺序：</text>
-          <rect class="node" x="92" y="230" width="130" height="24" rx="12"/><text x="157" y="247" text-anchor="middle">人的用量 小的先</text>
+          <rect class="node" x="92" y="230" width="130" height="24" rx="12"/><text x="157" y="247" text-anchor="middle">按人比用量 ÷ 权重</text>
           <rect class="node" x="248" y="230" width="140" height="24" rx="12"/><text x="318" y="247" text-anchor="middle">同一人里 focus 先</text>
           <rect class="node" x="414" y="230" width="160" height="24" rx="12"/><text x="494" y="247" text-anchor="middle">用量 ÷ 权重 小的先</text>
           <rect class="node" x="600" y="230" width="130" height="24" rx="12"/><text x="665" y="247" text-anchor="middle">项目内先来先跑</text>
@@ -942,18 +1000,14 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
         </svg>
       </div>
       <div class="legend"><span><i class="lg-lab"></i>在跑</span><span><i class="lg-lab2"></i>屏障预计的放行</span><span><i class="lg-run"></i>回填（浅色段是 ×1.2 的余量）</span><span><i class="lg-bad"></i>让位</span></div>
-      <figcaption>屏障不排到权重前面（等满 4 小时的例外），也不让整台主机停下等它，只拦会耽误它的。屏障预计何时放行，由推演只排它一个算出（<code>shadow</code>）。</figcaption>
+      <figcaption>图中大任务还要等 70 分钟。短任务加上余量只要 24 分钟，可以先跑。长任务会拖延大任务，必须让位。</figcaption>
     </figure>
-    <details><summary>细节：公平份额怎么算、什么不算等待</summary><div class="in">
+    <details><summary>谁能先跑，谁要让位？</summary><div class="in">
       <ul>
-        <li><b>按人与两层解耦（支持按算力池独立配权重）</b>：组内几个人共用时默认一人一份，一个人开几个项目不会多分；共有算力池另可按池独立配置各成员调度权重（<code>member_weights</code>，省略或 <code>1</code> 为均分），按「这人近期<b>竞争期</b>用量 ÷ 人员权重」比较先后，池外主机维持均分。仅当口径内有 ≥2 个不同人在跑或排队要 GPU 卡时才进入竞争期并动态切记 <code>c_spans</code>（闲时独用不记人层债，他人上线后在跑长任务实时切入竞争期）；同一人名下多项目之间仍按<b>全量</b>用量 ÷ 项目权重（<code>[sched.weight]</code>）与 <code>focus</code> 排序，优先只排在同一人别的项目前面，不越过别人（维护者 2026-11-17 定）。只有一个人时顺序与按项目比一样。</li>
-        <li><b>用量与无估时默认充电</b>：用量是各项目在同一共享盘各主机上的 GPU 卡·时，跑过的按半衰期衰减（缺省 24 小时）。算力池成员只算池成员主机上的：借来的卡、同盘未入池的主机不算，它们不是池里的卡。在跑的与刚放行的，预计还要跑的整段先记上一笔（没写估时的任务按保守 30 分钟预记，防止同轮扫空空卡；人层仅在当前处于竞争期时预记），所以同一轮里一个项目放了一个，它后面的请求随之往后排。</li>
-        <li><b>占几张卡</b>（<code>card_share</code>）：独占整机算这台的全部卡，独占卡或未写显存提示（<code>vram=0</code>）算整卡数，否则 卡数 × min(1, 估计显存 ÷ 卡的显存)；多卡显存按单卡最重峰值 <code>vram_card_peak</code> 估算。几个小任务分着一张卡时不按整卡记。</li>
-        <li><b>跨主机</b>：跑过的读各主机共享盘上的 <code>usage.jsonl</code>（任务结束显式写 <code>c_spans</code>，无竞争写 <code>[]</code>）；别的主机在跑与排队读它们 <code>status.json</code> 里的 <code>share.run</code> 与 <code>share.wait</code>（按状态里写的时刻 <code>t</code>，3 分钟内的才算，池内每 15 秒同步、池外每 60 秒同步，跳过未变文件；不看文件修改时间：共享盘服务器与容器的时钟可能不同）。一个项目在 29 上用得多，在别的主机上就让别的项目先。</li>
-        <li><b>屏障</b>：按顺序第一个卡在资源上、等满 <code>wait_cap_min</code>（缺省 30 分钟）的请求。回填条件 <code>fits_before</code>：现在 + 预计时长 × 1.2 不晚于屏障预计放行的时刻。时长不知道的不回填；放不下的请求不成屏障；占位任务不受屏障限制。</li>
-        <li><b>防饿死（零在跑单条保底）</b>：屏障只拦排在它后面的。按权重折算用得更少的项目一直有请求时，每次先用掉腾出的资源，大请求永远凑不够。因此当某人（按人合并，无人员映射按项目）当前全池无在跑非占位 GPU 任务且请求等满 4 小时（<code>STARVE_S</code>，不少于 <code>wait_cap_min</code>）时，该请求排到同层没等这么久的前面（个人共享机仍位于机主优先位之后），它们之间仍按公平份额排；每人至多获 1 条保底放行，放行 1 条后同人其余已满 4 小时请求立即退回公平份额（已有在跑任务时不触发，防止低权重多行连环反超高权重）。在多人竞争态下，若该请求因内存受阻且使用清单手写 <code>ram=</code> 并命中客观虚高证据（假性等内存 <code>ram_est</code>、触发粗粒度保守保护或同机/同池已有同变体稳定在跑峰值低于声明一半），则暂缓其 4 小时反超公平份额更优成员（保留 30 分钟屏障与单人独用原语义，记 <code>pos.starve_hold</code>，不误伤合理大内存任务）。共有算力池非预约主机（<code>no_hold</code>）上若此刻直接放得下照常优先抢跑并释放预约，放不下时仍不建屏障不留卡；在预约机或单机放不下则成屏障，前后的都只许回填。</li>
-        <li><b>等了多久</b>只算没被临时指令挡住的时间：pause 半小时一 resume，等待从 resume 时重新起算，不会立刻成屏障。依赖没满足的同样不算。</li>
-        <li><b>不抢占</b>在跑的任务。半衰期、等待上限、各项目权重与项目级的优先、暂停写在主机清单的 <code>[sched]</code>，也能在调度卡上改，所有主机生效；项目不能越过他人给自己提优先级：权重只有管理员能改，优先（仅在本人名下多个项目之间排前）向项目主人与管理员开放，管理员下的暂停（所有主机的，或只在某几台下的）普通用户撤不掉。</li>
+        <li>两人以上同时在跑或等卡才计入个人竞争用量。单独使用不影响下一次轮流用卡，多开项目也不会多分一份。</li>
+        <li>同一人的项目先看「优先」，再比各项目累计用量与权重。暂停只拦新任务。</li>
+        <li>轮到大任务却放不下时，后面的短任务要留出两成时间余量，确认赶在大任务之前跑完才能回填。</li>
+        <li>默认等满 4 小时且这人在全池没有任务占卡时，可优先放行一条。疑似内存申请虚高造成的等待会暂缓这项优先。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」排序、屏障与回填、公平份额</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md#设计要点为什么这样">scheduler.md「设计要点」</a></p>
     </div></details>
@@ -961,8 +1015,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 推演 -->
   <div class="algo" id="a-sim">
-    <h3>推演：排队任务何时开始、何时结束<span class="tag">simulate · forecast</span></h3>
-    <p class="prose">worker 从现在起按同一套准入与放行顺序一轮轮“假装放行”：在跑的到预计结束时腾出资源（无估时/无历史在跑任务按同项目/同人/同机统计寿命中位数或默认 60 分钟兜底释放，杜绝锁卡 7 天）；同卡并发数变化时按 Processor-Sharing 动态重算剩余时间（不重复惩罚已拼卡历史），并复用真放行的算力吃满门控与稳态资源回收事件；结合外部占用历史统计回归与大队列「近景精确 + 远景流体」混合推进，往后排 7 天，并输出 Top 瓶颈归因与「基准 ~ 保守」完成时间区间（<code>eta_hi</code>）供项目页呈现。各页面上排队任务的预计时间都只取这份结果。</p>
+    <h3>推演：排队任务何时开始、何时结束</h3>
+    <p class="prose">看板从当前占用开始，逐次模拟任务结束、资源腾出和下一次放行。实际进度、外部占用或同卡并发变化时，预计时间也会变。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 278" role="img" aria-label="三条车道推演示意：车道 1 超预计后按已跑 20% 估剩余，并与同卡并发任务按 Processor-Sharing 动态重算；车道 2 大任务等车道 1 腾显存，外部占用过典型驻留后回归稳态；车道 3 时长不明在跑任务按统计寿命中位数兜底释放，后续任务照常推演并输出基准到保守完成区间 eta_hi">
@@ -977,13 +1031,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="lbl-b" x="340" y="22" text-anchor="middle">现在</text>
 
           <text class="t" x="20" y="60">车道 1</text>
-          <rect class="f-lab" x="140" y="46" width="200" height="22"/>
+          <rect class="f-run" x="140" y="46" width="200" height="22"/>
           <line stroke="var(--surface)" stroke-width="2" x1="273" y1="46" x2="273" y2="68"/>
           <text class="m" x="273" y="40" text-anchor="middle">预计 2 小时</text>
           <rect x="340" y="46" width="40" height="22" fill="url(#h4)"/>
           <rect class="f-lab2" x="383" y="46" width="130" height="22" rx="3"/>
-          <text x="390" y="61">拼卡 PS 动态重算</text>
-          <text class="s" x="146" y="86">超预计按已跑 20%（≥10m）；同卡并发变化按 PS 加减速</text>
+          <text x="390" y="61">同卡并发重算</text>
+          <text class="s" x="146" y="86">超预计按已跑 20%（≥10m）；同卡并发变化重算速度</text>
 
           <text class="t" x="20" y="128">车道 2</text>
           <rect class="f-oth2" x="340" y="114" width="110" height="22" rx="3" stroke="var(--oth)" stroke-dasharray="3 2"/>
@@ -991,32 +1045,28 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <rect class="f-lab2" x="516" y="114" width="196" height="22" rx="3"/>
           <text x="524" y="129">要 40 GiB 的任务</text>
           <path class="edge-d" d="M513,68 C513,92 516,98 516,112" marker-end="url(#a4)"/>
-          <text class="s" x="146" y="152">等车道 1 腾显存（after）；外部占用过驻留点后回归稳态</text>
+          <text class="s" x="146" y="152">等车道 1 腾显存；外部占用过驻留点后回归稳态</text>
 
           <text class="t" x="20" y="190">车道 3</text>
-          <rect class="f-lab" x="200" y="176" width="140" height="22"/>
+          <rect class="f-run" x="200" y="176" width="140" height="22"/>
           <rect class="f-lab2" x="340" y="176" width="76" height="22" stroke="var(--lab)" stroke-dasharray="3 2"/>
-          <text class="s" x="346" y="191">中位寿命兜底</text>
+          <text class="s" x="346" y="191">按中位数估</text>
           <rect class="f-run2" x="420" y="176" width="136" height="22" rx="3"/>
           <text x="428" y="191">基准完成</text>
           <rect class="f-oth2" x="556" y="176" width="84" height="22" rx="3" stroke="var(--oth)" stroke-dasharray="4 2"/>
-          <text class="s" x="564" y="191">~ 保守 eta_hi</text>
+          <text class="s" x="564" y="191">~ 保守完成</text>
           <text class="s" x="146" y="214">时长不明在跑任务按统计中位数（兜底 60m）释放，不确定性以「基准 ~ 保守」呈现</text>
-
-          <text class="s" x="20" y="266">注：缺本地文件、内存闸门、超租期截止等不可推原因仍记 stuck 并标明瓶颈；大队列越过近景保护窗自动切远景流体混合推进。</text>
+          <text class="s" x="20" y="266">缺本地文件、内存不足或超过租期等情况可能排不出时间，先看等待原因。</text>
         </svg>
       </div>
-      <figcaption>推演模拟显存、内存、CPU、同卡 Processor-Sharing 加减速、稳态资源回收、外部占用回归、独占、tag 上限、截止准入与公平份额；不确定的外部占卡或未知时长占位会额外推算保守上界 <code>eta_hi</code>，真放行始终守住保守底线。</figcaption>
+      <figcaption>「基准」按常见情况估算，「保守」考虑占用持续更久的情况。两者都可能随采集结果变化。</figcaption>
     </figure>
-    <details><summary>细节：运行中任务的结束、拼卡加减速与稳态回收、何时重推、排不上的原因</summary><div class="in">
+    <details><summary>怎样读预计时间？</summary><div class="in">
       <ul>
-        <li><b>运行中任务的预计结束</b>先取看板写回服务器的 <code>eta.json</code>（<a href="#a-eta">见下</a>），没有就按 <code>开始 + 累计挂起 + 预计时长</code>（<code>run_end</code>，按同卡并行数挑历史）。超过预计的剩余按已跑时长（不含挂起）的 20%、至少 10 分钟（<code>overrun_left</code>），不当“马上结束”。</li>
-        <li><b>拼卡动态加减速（Processor-Sharing）与统一 <code>UTIL_FULL</code> 门控</b>：同卡多任务并发数变化时，按剩余归一化工作量重算同卡任务结束时间（优先按实测 <code>durk(k)/durk(1)</code>；无多档差异进入单跑利用率分摊时按命中样本参考并发度归一化，避免把已拼卡历史再乘一遍），主机截止复审与真放行严格守住保守下界；算力吃满门控统一经 <code>sched.card_util_full</code> 与真放行 <code>par_gate</code> 零分叉。</li>
-        <li><b>运行中稳态资源回收事件</b>：推演事件堆复用真放行 <code>cpu_warm</code>（满 3 分钟按 1 分钟窗口峰值回收）、<code>ram_acct</code>（手写 <code>ram=</code> 满足防 OOM 护栏满 30 分钟收缩）与 <code>vram_release</code>（已离卡满 3 分钟或稳定纯 CPU 尾段下界提前释放显存）；无实测证据、借用机或高水位期绝不乐观释放。</li>
-        <li><b>外部占用统计回归与完成时间区间</b>：推演层按 <code>press.jsonl</code> 近 14 天样本统计外部占用典型驻留时长（30 分钟 ~ 6 小时）与稳态背景基线，短期保留实测、过驻留点后回归稳态容量（真放行零松动）；外部回归或未知时长占位带来显著不确定性时，通过单遍保守推演输出 <code>eta_hi</code>，在项目页呈现「基准 ~ 保守」区间。</li>
-        <li><b>近景精确 + 远景流体双层混合推演</b>：单机与多机共用 <code>fluid_plan</code> 核心：前 30 分钟且前 32 条放行窗口内及中小队列 100% 逐任务精确推演；越过保护窗且同质连续长尾达 48 行时按分层公平份额批量推进，遇租期截止、外部回归、稳态回收、依赖解锁或份额追平等拐点即刻切回精确重算。</li>
-        <li><b>时长不明与 <code>stuck</code></b>：无估时且无历史记录的在跑任务在推演释放层按统计寿命中位数（兜底 60 分钟）释放，不阻塞后续任务；真正排不上的原因（放不下、截止前跑不完、依赖失败、推演 7 天未轮到）车道写 <code>stuck</code> 与原因。</li>
-        <li><b>结果与重推</b>：写在状态的 <code>plan</code>，供各页面时间线与空档说明共用；队列、临时指令、eta、跨机依赖或同伴份额变化时在下轮 15 秒同步内重推，否则 2 分钟一次，有依赖链时迭代至收敛（最多 6 遍）。</li>
+        <li>在跑任务优先按<a href="#a-eta">日志进度</a>估算。超过原估时后按已跑时长的两成估剩余，至少 10 分钟。</li>
+        <li>不知道时长时参考同类任务寿命的中位数。外部占用按历史驻留时长估算，到了预计时间并不会强停进程。</li>
+        <li>同卡任务增减会改变各自速度。队列较长时，近期任务逐条推算，远期相似任务合并估算。</li>
+        <li>缺文件、超过租期等情况可能排不出开跑时间。先看阻塞原因，再调整清单。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#推演">worker.md「推演」</a></p>
     </div></details>
@@ -1024,17 +1074,17 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 依赖 -->
   <div class="algo" id="a-dep">
-    <h3>任务依赖与占位任务<span class="tag">after= · afterany= · hold</span></h3>
-    <p class="prose">“A 跑完再跑 B”直接写在 B 的行尾：<code>after=A</code> 要 A 跑成功，<code>afterany=A</code> 只要 A 跑完。A 可以在别的清单、别的主机、别的项目。没满足时 B 那条清单停在这一行，不排位、不占卡、不算等待；推演把 B 排在 A 预计结束之后。</p>
+    <h3>任务依赖与占位任务</h3>
+    <p class="prose">训练成功才能评估，用 <code>after=</code>。只要前一项结束就要汇总，用 <code>afterany=</code>。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 250" role="img" aria-label="主机 29 上 train_s42 在跑，eval_s42 写了 after=train_s42；主机 27 上 plot_all 等 eval_s42 跑成功和 project-b 项目的 probe_x 跑完；各台经共享盘上的 todo 与用量记录知道对方的任务还会不会跑">
+        <svg viewBox="0 0 760 250" role="img" aria-label="主机 A 上 train_s42 在跑，eval_s42 写了 after=train_s42；主机 B 上 plot_all 等 eval_s42 跑成功和 demo 项目的 probe 跑完；各台经共享盘上的 todo 与用量记录知道对方的任务还会不会跑">
           <defs>
             <marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
             <marker id="a5d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
-          <rect class="region" x="20" y="22" width="340" height="146" rx="8"/><text class="m" x="34" y="42">主机 29 · 清单 a6000.txt</text>
-          <rect class="region" x="400" y="22" width="340" height="146" rx="8"/><text class="m" x="414" y="42">主机 27 · 清单 plot.txt</text>
+          <rect class="region" x="20" y="22" width="340" height="146" rx="8"/><text class="m" x="34" y="42">主机 A · 清单 train.txt</text>
+          <rect class="region" x="400" y="22" width="340" height="146" rx="8"/><text class="m" x="414" y="42">主机 B · 清单 plot.txt</text>
 
           <rect class="node-r" x="40" y="58" width="140" height="44" rx="6"/>
           <text class="t" x="52" y="78">train_s42</text><text class="s" x="52" y="95">在跑</text>
@@ -1048,9 +1098,9 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="lbl-r" x="420" y="72">after=eval_s42</text>
 
           <rect class="node" x="420" y="112" width="140" height="44" rx="6"/>
-          <text class="t" x="432" y="132">probe_x</text><text class="s" x="432" y="149">项目 project-b</text>
+          <text class="t" x="432" y="132">probe</text><text class="s" x="432" y="149">项目 demo</text>
           <path class="edge-d" d="M560,134 C600,134 630,120 640,104" marker-end="url(#a5d)"/>
-          <text class="lbl" x="600" y="150">afterany=project-b/probe_x</text>
+          <text class="lbl" x="600" y="150">afterany=demo/probe</text>
 
           <rect class="band" x="20" y="190" width="720" height="44" rx="6"/>
           <text class="t" x="36" y="210">共享盘</text>
@@ -1059,22 +1109,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <path class="edge-d" d="M190,168 V190"/><path class="edge-d" d="M570,168 V190"/>
         </svg>
       </div>
-      <figcaption>被等的跑失败了、哪里都找不到（持续 2 分钟才算）、或依赖成环（清单顺序也算依赖：等排在自己后面的永远轮不到），单机与算力池共享车道统一经 <code>dep</code> 透传并报告警（并行窗口被不可自愈依赖占满致 <code>0/par</code> 停摆时会升级停摆告警并写明连带堵死的后段行数与处置命令），改好下一轮生效。</figcaption>
+      <figcaption>图中汇总任务要等评估成功，还要等另一个项目的探测结束。找不到前置任务持续 2 分钟后才会告警。</figcaption>
     </figure>
-    <details><summary>细节：被等的任务算什么状态、占位任务怎么用</summary><div class="in">
-      <p>被等的状态（<code>dep_state</code>）按这个顺序认：</p>
-      <ol>
-        <li>还会跑的（本机清单里没标完的、在跑的、别的主机 <code>todo</code> 里的）盖过以前的结果：删了 <code>.failed</code> 重跑的、挪到别的主机重跑的接着等。那台 worker 不在（续租重启）时它的 <code>todo</code> 一天内照样算；<code>worker stop</code> 过的不算。</li>
-        <li>本机清单里有这一行的按标记：<code>.done</code> 成功、<code>.failed</code> 失败。</li>
-        <li>其余看各主机用量记录里的最后一次（作废、被挤掉重排的不算）。</li>
-      </ol>
+    <details><summary>前置任务一直等不到怎么办？</summary><div class="in">
       <ul>
-        <li>等待原因写“等 X 跑完（预计 …）”，在同轮推演收敛后刷新、与推演预计开始同源同轮（跨主机只认归属有效主机的 <code>plan</code>，跳过已 <code>worker stop</code> 的主机）；X 眼下不会动的另写明（所在清单暂停中、所在主机 drain 中、那台 worker 已 N 分钟没更新）。</li>
-        <li><b>不可自愈死依赖与传递闭包</b>：上游已失败、持续 2 分钟找不到或固有成环的任务，其多波次 <code>after=</code> 传递下游会由唯一线性算法一并识别为死依赖（<code>afterany=</code> 在上游已失败时视为已满足，不传染）；串行清单（<code>par=1</code>）仍严格停在队首，并行清单（<code>par&gt;1</code>，含共享并行清单）则自动跳过这些死依赖不占窗口格、放行后续无依赖行，同时持续保留 <code>dep:</code> 告警，待 <code>labmon queue retry</code> 修好上游后自动恢复。</li>
-        <li><b>找不到</b>要持续 2 分钟才报：两边清单同时加行时，被等的那台可能还没认出新行，别的主机的状态又是每分钟读一次。时限内照样挡着（并行清单也照常占格），原因写“还没在哪台主机的清单里见到它”，不告警；起算时刻写进状态，worker 重启接管不重等。</li>
-        <li><b>占位任务</b>：名字里按词含 <code>hold</code> 或 <code>pause</code>（<code>hold_x</code>、<code>pause-1</code> 算，<code>threshold</code> 不算），命令是“等某个标记再退出”。它不要卡、不独占、不受屏障限制，也不为它停保活；续租、约定归还的截止不挡它。时长只按 <code>est_min</code>。</li>
-        <li>占位任务只留给 labmon 看不到的条件（外部数据到位、人工确认）；等别的任务跑完写依赖。也不要在 GPU 任务的命令里先等再跑：等的时候照样占着卡、记着份额。</li>
-        <li>项目页时间线从被等的任务结束连一条细线到它开始，压在任务条下面、走行缝；平时只画跨车道、推不出来的，悬停一个任务（触屏点一下）高亮它的整条上下游；<code>labmon worker status</code> 的“依赖”几行列出各任务等谁、预计何时开始。</li>
+        <li>正在重跑的任务优先于旧结果。跨项目等待写成 <code>项目名/任务名</code>。</li>
+        <li>检查任务名、前置任务结果和清单顺序。上游失败会挡住整条成功依赖链，修好后重跑上游。</li>
+        <li>只有等待外部数据或人工确认时才用 <code>hold</code> 占位。别让训练进程占着 GPU 等文件。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#依赖">worker.md「依赖」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#资源提示">「资源提示」占位任务</a></p>
     </div></details>
@@ -1082,15 +1123,15 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 成组 -->
   <div class="algo" id="a-gang">
-    <h3>成组起跑<span class="tag">gang=组名:人数</span></h3>
-    <p class="prose">多机 DDP 的几个 rank 要一起开跑、一个没了其余的也跑不下去：每个成员各写一行，行尾写同一个 <code>gang=组名:人数</code>，可以在不同清单、不同主机（一台自用、一台借来的也行）。成员轮到、放得下时先把资源留着，等组里的都留好了再一起开跑，开跑一般相差几秒；一个失败或被作废，其余的按登记的停法停下，都记失败。</p>
+    <h3>成组起跑</h3>
+    <p class="prose">分布式训练要多台一起启动时，给各行写相同的 <code>gang=组名:人数</code>。各台准备好资源后再一起开跑。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 236" role="img" aria-label="主机 29 上 ddp_r0 先放得下，留着资源，留着期间短任务照样回填；借来的主机上 ddp_r1 等资源，放得下后两边一起开跑；之后 ddp_r1 失败，29 按停法停下 ddp_r0，两个都记失败">
+        <svg viewBox="0 0 760 236" role="img" aria-label="主机 A 上 ddp_r0 先放得下，留着资源，留着期间短任务照样回填；借来的主机上 ddp_r1 等资源，放得下后两边一起开跑；之后 ddp_r1 失败，主机 A 按停法停下 ddp_r0，两个都记失败">
           <defs>
             <marker id="a12" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-r" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
-          <rect class="region" x="20" y="18" width="720" height="78" rx="8"/><text class="m" x="34" y="38">主机 29 · 清单 r0.txt</text>
+          <rect class="region" x="20" y="18" width="720" height="78" rx="8"/><text class="m" x="34" y="38">主机 A · 清单 r0.txt</text>
           <rect class="region" x="20" y="108" width="720" height="78" rx="8"/><text class="m" x="34" y="128">借来的主机 · 清单 r1.txt</text>
 
           <rect class="node" x="40" y="48" width="250" height="38" rx="6"/>
@@ -1111,16 +1152,12 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <path class="edge-r" d="M655,138 V88" marker-end="url(#a12)"/>
         </svg>
       </div>
-      <figcaption>worker 之间不直连：成员按各台状态的 <code>todo</code> 认，此刻怎样（等着、已留好、在跑、结果）各写在共享盘上自己的 <code>gang.json</code>，同组的每轮读，留着资源时每 2 秒读一次。</figcaption>
+      <figcaption>图中第二台先等资源。两台都准备好后共同启动，一个成员失败会连带整组失败。</figcaption>
     </figure>
-    <details><summary>细节：留资源、一起停、截止与推演</summary><div class="in">
+    <details><summary>成组等待时能做什么？</summary><div class="in">
       <ul>
-        <li><b>留到何时</b>：组里预计能一起开跑的时刻（别的主机上的成员报的“最早何时放得下”里最晚的）。留着的不算卡在资源上、不成屏障，但同放行一样记进项目用量（留着就占着）；同组成员留的彼此不算回填（要同时占着）。组里有成员说不出何时能放行（那台 worker 不在、推演里排不上）就不留，原因写明是谁。两组在两台各留了一个、互相挡着时，组名排后的让出。回填用了留着的资源时，成员就不再报“已留好”，同伴不会先跑。</li>
-        <li><b>一起开跑</b>：本机的成员都留好、别的主机上的成员 1 分钟内报了“已留好”或刚开跑不到 90 秒。先看到全员就绪的那台先跑，另一台见它开跑就跟上；开跑 3 分钟同伴还没跟上（资源刚被占、清单刚暂停），停下重排。</li>
-        <li><b>一起停</b>：同伴失败（含被作废）→ 按登记的停法停下、记失败（还没跟上开跑的也记失败）；同伴停下重排（暂停、被挤掉、容器重启）或所在主机已归还 → 停下重排，下次整组一起重来。停法 <code>boundary</code> 的停不下，所以成组的清单登记 <code>--stop term</code>。</li>
-        <li><b>写错了</b>：人数没写、写得不一样、凑不齐、多了都不排（凑不齐等 2 分钟才报，两边清单同时加行时那台可能还没认出）；同一条清单里放两个成员会成环（后一个要等前一个跑完），报 <code>dep:</code>。</li>
-        <li><b>截止与推演</b>：续租、约定归还前跑不跑得完按组里最长的成员算；推演里同一套规则，成员一起排。同组还排不上的清单照实写等待原因。</li>
-        <li>labmon 只管一起放行，不传地址：rendezvous（<code>MASTER_ADDR</code>、共享盘上的 init 文件）由项目自己做。</li>
+        <li>跨主机成组需要共享盘。先准备好的主机留出资源，能提前跑完的短任务可以回填。</li>
+        <li>有成员失败，其余成员按约定的停法收尾。排查时先看最早失败的那一行。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#成组">worker.md「成组」</a></p>
     </div></details>
@@ -1128,12 +1165,12 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 并行清单 -->
   <div class="algo" id="a-par">
-    <h3>并行清单：一条清单同时跑几行<span class="tag"># labmon: par=N</span></h3>
-    <p class="prose">一批互不依赖的行要在一台上多条同时跑时，不用拆成几条清单：在清单里写一行 <code># labmon: par=N</code>，worker 按清单顺序取前几行同时跑，至多 N 行，跑完一行补一行。每行仍是一个普通请求，照常排队、算份额、回填。卡吃满了、容器在限流时不再加行，同一条清单两次加行至少隔 1 分钟，好让利用率反映刚加的那行。</p>
+    <h3>并行清单：一条清单同时跑几行</h3>
+    <p class="prose">清单头写 <code># labmon: par=3</code>，就能同时跑最多三行。要保证先后顺序，另写 <code>after=</code>。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 200" role="img" aria-label="par=3 的清单：前三行同时在跑；第一行跑完后第四行补上；卡都吃满时第五行等着，原因写不再给这条清单加行">
-          <rect class="region" x="20" y="18" width="720" height="166" rx="8"/><text class="m" x="34" y="38">主机 29 · 清单 sweep.txt（par=3）</text>
+          <rect class="region" x="20" y="18" width="720" height="166" rx="8"/><text class="m" x="34" y="38">主机 A · 清单 sweep.txt（par=3）</text>
           <rect class="node-r" x="40" y="50" width="200" height="34" rx="6"/><text class="t" x="52" y="72">s1 在跑</text>
           <rect class="node-r" x="40" y="92" width="300" height="34" rx="6"/><text class="t" x="52" y="114">s2 在跑</text>
           <rect class="node-r" x="40" y="134" width="260" height="34" rx="6"/><text class="t" x="52" y="156">s3 在跑</text>
@@ -1141,15 +1178,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <rect class="node" x="490" y="92" width="230" height="34" rx="6"/><text class="t" x="502" y="108">s5 等着</text><text class="s" x="502" y="121">卡都吃满：不再给这条清单加行</text>
         </svg>
       </div>
-      <figcaption>par 只管登记的那一台，“一条清单只归一台”不变；要几台一起分担，交给共享清单（池或同盘域 <code>domain</code>，<a href="#a-pull">拉取与外援</a>），那时 par 是领它的各台合计。窗口占满、卡还有空时看板给会话一条 <code>par:</code> 提示，说调到几、早多少（见细节「调 par 提示」）。项目页车道名后写「并行 k/N」，同时在跑的格子分道画。</figcaption>
+      <figcaption>单机清单只统计登记的那台。<a href="#a-pull">共享清单</a>按所有认领主机合计，三台各跑一行也会占满三个位置。</figcaption>
     </figure>
-    <details><summary>细节：窗口、门槛、接管、推演与调 par 提示</summary><div class="in">
+    <details><summary>并发数没跑满怎么办？</summary><div class="in">
       <ul>
-        <li><b>窗口</b>：取“没标完、也没在跑”的前 N − 在跑行数行。上游仍在跑或排队的正常 <code>wait</code> 行照样占一格（保留既有窗口占位语义；N=1 串行清单遇任何依赖都挡住整条清单），要先建一次缓存的，开头放一行建缓存、其余 <code>after=</code> 它；但当 N &gt; 1 遇固有不可自愈死依赖（直接或跨多波次 <code>after=</code> 传递的失败、满 2 分钟找不到或固有显式环；<code>afterany=</code> 上游失败视为已满足，不算死依赖）时，跳过窗口占格、不堵后续无依赖行，并持续在等待表保留 <code>dep:</code> 告警。</li>
-        <li><b>加行门槛</b>：与 <code>fit</code>、调 par 提示同一条规则：容器在限流不加；只放到没吃满、上面没有被 CPU 卡住的任务的卡上（近 10 分钟利用率到 90% 算吃满，吃满后降到 85% 以下才算又有余量：利用率贴着 90% 摆动时，加行与预计完工不跟着来回翻）；往上加一行后隔 1 分钟再看利用率加下一行。跑完一行补回近 10 分钟跑到过的行数是补位，当场补、不等（短任务也能稳在 N 行）。不用卡的行只看准入。挡住时等待原因写明，不告警。</li>
-        <li><b>接管</b>：状态目录的 <code>current</code> 一行一个在跑的，worker 重启后几行都接管；进程没了又没有退出码的那一行记中断、重排。清单搬到别的主机时原主机把手上几行跑完，新主机等它们都结束。</li>
-        <li><b>推演</b>：每条清单同时排至多 N 行；瞬态 CFS 限流只锁 10 分钟恢复窗（<code>gpar_until</code>），非限流导致的卡吃满按每张满载卡此刻在跑非占位 GPU 任务数记卡级并发容量基线（<code>card_cap</code>）并绑定初始吃满任务生命周期——单车道自身吃满保留对该车道约束，异车道重任务吃满在初始任务全退后自动对其他车道解除封顶，前任重任务刚退的 10 分钟 <code>uwin</code> 滑窗残影按 10 分钟定时唤醒解除（并保留 <code>par_lvl</code> 补位语义）；算力池同项目多条并行共享清单在积压推演中按车道实时负载与虚拟累积用量均衡推进，竞争结束后不再退化为串行或出现数小时 ETA 跳变。</li>
-        <li><b>调 par 提示</b>：窗口占满（本机在跑的加别处认领着的 = N）、还有行没开跑时，领它的台用准入核心在此刻的快照上逐行试放：只放在加行门槛认的卡上、且近 10 分钟没有新开跑的行（刚开跑的还在爬坡，利用率反映不出它），只有提示值的行同 <code>fit</code> 与别的任务互不同卡、成组留着的资源照扣；几条占满的清单轮流各放一行，一张空卡不算两次。再把这几条的 par 换成 N + 能放的行数、别的输入不变推一遍，比没开跑的行最晚何时跑完，早 15 分钟以上才给会话一条 <code>par:&lt;项目&gt;:&lt;车道&gt;:&lt;N&gt;</code>：“还能再放：T 机 2 行，执行 <code>labmon queue par … 4</code>，按推演从 02:00 提前到 23:40”。共享清单由池的积压推演机把各台报的数合起来出，句子写明积压推演不建模的约束。每台每轮至多多推一次，超了推演时间预算那一轮不算；只是估计，真放行照样过加行门槛。</li>
+        <li>等待正常依赖的行会占一个位置。上游失败或成环等无法自行恢复的行会被跳过，请按告警修复。</li>
+        <li>卡已经吃满或 CPU 被限流时，调高并发也不一定更快。看板估计能提前至少 15 分钟时会提示调整。</li>
+        <li>用 <code>labmon queue par</code> 调整并发上限。调低不会停掉已经在跑的任务。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#并行清单">worker.md「并行清单」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#调-par-提示">worker.md「调 par 提示」</a></p>
     </div></details>
@@ -1157,8 +1192,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 估计与时长 -->
   <div class="algo" id="a-est">
-    <h3>资源估计与预计时长<span class="tag">estimate · duration</span></h3>
-    <p class="prose">显存、内存与时长，有同类任务跑过就按同类的实测：资源取近 5 次峰值的最大值 ×1.1，时长优先取同型号同类实测与全池汇聚的同型号在跑实时进度（<code>prog_min</code>），目标型号尚无同类历史时基于共享盘 <code>usage.jsonl</code> 中共同任务类统计的跨卡型相对速度比 <code>speed_ratio(B/A)</code> 自动换算，再按同类的“实际 ÷ 估时”折算清单估时。显存、内存的同类依次认“同 tag 下去种子同名 › 同 tag › 去种子号同名”，同批 tag 下的轻量变体已有自身实测时不被重变体污染，新变体尚无自身历史再回退到同 tag；若跨模型复用旧 tag（无自身 <code>tag_name</code> 历史而回退粗粒度 <code>tag</code> / <code>name</code> 档）且显式 <code>vram=</code>（≥ 2 倍旧估且多 ≥ 4 GiB）或 <code>ram=</code>（≥ 2 倍且多 ≥ 8 GiB）显著高于旧历史，则先按提示值保守估算并在 <code>fit</code> / 调 <code>par</code> 提示中按无实测隔离，跑出首条自身实测即自动切回 <code>tag_name</code> 历史；都没跑过时用清单写的 <code>vram=</code>、<code>ram=</code>，没写的那一项才看同一条清单里别的任务的峰值（这一档最弱，不盖过明写的提示值）。同类 OOM 失败过的，下一次至少按那次放行时估计的两倍（与 OOM 时峰值 ×1.1 取大），连续 OOM 连续翻倍、封顶到整卡或整个容器，跑成功一次后回到按实测（已有自身画像的变体不继承同 tag 粗粒度 OOM 下限）。CPU 反过来：清单写了 <code>cpus=</code> 就以它为准，没写才看同类的峰值核数。准入、推演、回填、截止前的准入和 <code>labmon worker fit</code> 都用这一份。</p>
+    <h3>资源估计与预计时长</h3>
+    <p class="prose">提交任务时可以写资源和时长提示。跑过相似任务后，worker 会参考实际峰值和用时，逐项估算下一次需要多少资源。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 290" role="img" aria-label="三列退路：显存与内存先看同 tag 同名、同 tag、同名近 5 次峰值乘 1.1，没有用清单提示值，没写的那一项再看同一条清单的峰值乘 1.1，再按 0；同类 OOM 过的至少按上次估计的两倍，封顶到整卡、整个容器；CPU 先看清单 cpus=，再看同类 1 分钟峰值核数乘 1.1，再按 1 核；时长先看同类的实际除以估时的中位数，再依次借同 tag、同名字前缀、同一清单、本项目的比值中位数，再用清单 est_min，都没有就是时长不明">
@@ -1168,7 +1203,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="t" x="520" y="28">预计时长</text>
 
           <rect class="node-k" x="20" y="42" width="220" height="48" rx="6"/>
-          <text x="32" y="62">同 tag 同名 › 同 tag › 同名</text><text class="s" x="32" y="80">近 5 次峰值 ×1.1；粗粒度回退受提示值保护</text>
+          <text x="32" y="62">同 tag 同名 › 同 tag › 同名</text><text class="s" x="32" y="80">近 5 次最高峰值 ×1.1</text>
           <path class="edge" d="M130,90 V108" marker-end="url(#a6)"/>
           <rect class="node" x="20" y="110" width="220" height="48" rx="6"/>
           <text x="32" y="130">清单提示 vram= ram=</text><text class="s" x="32" y="148">逐项：写了的那一项就用它</text>
@@ -1193,7 +1228,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text x="532" y="62">同类 实际/估时 的中位数</text><text class="s" x="532" y="80">按同卡并行数挑记录</text>
           <path class="edge" d="M630,90 V108" marker-end="url(#a6)"/>
           <rect class="node" x="520" y="110" width="220" height="48" rx="6"/>
-          <text x="532" y="130">在跑同类按进度估 › 借来的比值</text><text class="s" x="532" y="148">同 tag › 前缀 › 清单 › 项目，中位数</text>
+          <text x="532" y="130">在跑同类按进度估 › 借来的比值</text><text class="s" x="532" y="148">同标签 › 前缀 › 清单 › 项目</text>
           <path class="edge" d="M630,158 V176" marker-end="url(#a6)"/>
           <rect class="node" x="520" y="178" width="220" height="30" rx="6"/>
           <text x="532" y="198">清单 est_min › 时长不明</text>
@@ -1201,21 +1236,14 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text x="532" y="232">回填 ×1.2；截止取大</text><text class="s" x="532" y="248">×1.2 与同类最长的一次</text><text class="s" x="532" y="263">估时、别的型号 ×1.5</text>
         </svg>
       </div>
-      <figcaption>每列自上而下，有上一级就不看下一级；底下绿框是结果怎么用。蓝框是最常用到的那一级。</figcaption>
+      <figcaption>从每列上方往下读。资源按峰值留余量，时长按实际与预估的比例修正。接近租期时还要检查能否及时跑完。</figcaption>
     </figure>
-    <details><summary>细节：同类怎么认、哪些记录算数</summary><div class="in">
+    <details><summary>换模型或卡型时怎么估？</summary><div class="in">
       <ul>
-        <li><b>资源的同类</b>：同 tag 下去种子同名（<code>(tag, base_name)</code>），否则同 tag，否则去掉种子编号后同名（<code>p1_sst2_bert_clean_s44</code> → <code>p1_sst2_bert_clean</code>）；都没有时显存、内存逐项用清单提示值，没写的那一项再看同一条队列（同一份清单里可以是完全不同的任务：新 tag 的大任务追加进跑过小任务的清单，以前按小任务的峰值估，一张卡同时放行几个、OOM）。另外，带 <code>tag</code> 的新变体尚无自身 <code>tag_name</code> 实测而回退粗粒度 <code>tag</code> / <code>name</code> 档时，若显式 <code>vram=</code> ≥ 2×旧估且差 ≥ 4 GiB（或对称的 <code>ram=</code> ≥ 2×旧估且差 ≥ 8 GiB），逐项按提示值保守估算并视为无实测来源（<code>fit</code> 与调 <code>par</code> 提示仅放空卡、超整卡/容器直接判放不下），首条自身实测落盘即自动切回 <code>tag_name</code> 历史。CPU 的同类同理为 同 tag 同名 › 同 tag › 同名 › 同队列。同时算出这类任务单跑时的平均 GPU 利用率，<code>fit</code> 只列出来、不据此劝阻（利用率到 100% 不等于算满）；反过来，卡利用率低于 50% 而上面在跑的任务近 10 分钟跑满了给它的核，或容器在被限流，<code>fit</code> 说先加核、先减线程，不开新车道。<code>fit --list</code> 一次看整份清单，在共用 worker 目录的几台上按同一份准入逐行试，回答能再开几条车道；每台主机摘要行仅当存在其他项目在跑或排队时附极短聚合提示（如 <code>他项 2 跑/8 排，忙至 23:40</code>，卡行他项任务同步脱敏，绝不暴露他人项目名与任务名），贪心选机时在本次已分车道数相同时优先挑他项压力更轻（在跑+排队数更少、其次预计忙到时刻更早）的主机；登记的那台上的写进清单的 <code>par</code>（<a href="#a-par">并行清单</a>），别的主机上的另建清单。</li>
-        <li><b>在跑手写 <code>ram=</code> 保守收缩、连续瘦身离群淘汰与显式历史水印重置</b>：按历史估或 OOM 下限的内存与显存仍是硬资源，绝不在跑下调（显存仅在用卡进程退出满 3 分钟且同类历史从不回卡时离卡让出）；仅当在跑非占位任务使用清单手写 <code>ram=</code> 提示，扣除挂起有效观察满 30 分钟且近 10 分钟峰值稳定，且整机物理水位充裕（<code>anon/limit &lt; 0.75</code>，超线立即全机撤销、降至 <code>&lt; 0.65</code> 恢复）、无近 6 小时容器 OOM 冷却且非借用机时，才按单调峰值有界保守收缩至 <code>max(peak×1.5+2, 4, est×0.25)</code>（降幅 ≥ 4 GiB，突发当轮立刻撤销，且不向未开跑排队行传递，保持新行前 30 分钟渐进背压；同时向实验会话发 <code>ram_high:</code> 提醒下调清单）。修复泄漏或显存优化后，同一档近 5 次窗口内若最近连续至少 3 次跑成功且非 OOM 的记录（含期间与之后的非 OOM 记录）峰值均严格低于窗口全量最大值的 50%（显存按单卡 GiB 折算），且这批记录之间及之后无同资源 OOM，则截断旧离群尖峰、仅按瘦身后的连续低峰算 <code>max × 1.1</code>，不再被旧尖峰钉死 5 次；仅 1–2 次低峰、中间穿插高点或近期有同资源 OOM 时仍按原窗口与 OOM 下限兜底。若旧尖峰或 OOM 下限已把队首卡死、连前 3 次低峰都放不进去，可运行 <code>labmon worker reset-hist &lt;主机|pool|all&gt; --project &lt;项目&gt; (--tag &lt;tag&gt; | --name &lt;前缀&gt; | --all-tags)</code> 在 <code>worker_home/hist_reset.json</code> 写入时间戳水印，仅让水印前的资源峰值（<code>ram</code>/<code>vram</code>/<code>cores</code>）与 OOM 下限失效，绝不删 <code>usage.jsonl</code>，也不影响时间线、公平份额与时长统计。</li>
-        <li><b>OOM 之后</b>：清单任务失败时 worker 认一下是不是 OOM（日志末尾是 CUDA OOM，或容器内存撞上限被杀），记进用量行。OOM 那次的峰值是被当时可用的量截住的，不当历史；同 tag 同名、同 tag、同名各档里最近一次跑成功之后的 OOM 给那一项下限 max(那次放行时的估计 ×2, OOM 时峰值 ×1.1)，几条取大，提示值写小了的同样抬高；其中粗粒度同 tag 档的 OOM 下限只在同 tag 同名档尚无自身画像时回退采纳，避免重变体 OOM 污染已有自身样本的轻变体。峰值 10 秒一采，几十秒就 OOM 的常常采不全，所以两头都取。例：同队列估 7.1 GiB 的 ViT 一 OOM，下一次按 14.2 GiB 估，再 OOM 按 28.4，再往上按整卡；有一次跑成功（实测 15.9 GiB）就按 17.5 估，一张 47.5 GiB 的卡放两条。借来的主机上被对方挤掉的、同卡让出显存的任务回卡后 OOM 的，不算我们的 OOM（照旧重排）。别的 OOM 不自动重排：OOM 也可能是程序错误，照旧留 <code>.failed</code> 给实验会话看日志。</li>
-        <li><b>CPU 封顶</b>：核数四舍五入、至少 1。清单写的 <code>cpus=</code> 不封顶，超过配额的写“放不下”，要改小；封顶只针对按历史估的（见下一条）与开跑导出的 <code>LABMON_CPUS</code>（封顶到配额向下取整）。</li>
-        <li><b>CPU</b>：开跑时没设的 <code>OMP_NUM_THREADS</code>、<code>MKL_NUM_THREADS</code>、<code>OPENBLAS_NUM_THREADS</code> 缺省同 <code>LABMON_CPUS</code>（清单行或 <code>.env</code> 里写了的不盖），不再按宿主机核数起线程。按 <code>LABMON_CPUS</code> 设并行数的任务（含靠这个缺省的），历史峰值只会照着给它的核数长（给 1 核就只开 1 个），所以第一次要写 <code>cpus=</code>。按历史估的超过全停时能给的，按那整份算，原因里写估计与封顶后的核数。</li>
-        <li><b><code>cpus=</code> 写多了</b>：同 tag 同名 › 同 tag › 同名第一档有峰值的近 5 次里至少 3 次、每次开跑实际导出的 <code>LABMON_CPUS</code> 都不少于现在写的（在配额更小的主机上跑的，线程数被配额封住、峰值也低，不算数）、1 分钟峰值都不到一半且少至少 1 核，没开跑的按峰值 ×1.1 取整记账（例：写 4、峰值 1.0–1.2 → 记 1 核），开跑仍按 4 给 <code>LABMON_CPUS</code>，线程数不变；有一次峰值过了一半就回到按 4，改大了旧记录不算数。</li>
-        <li><b>时长的同类</b>：同项目、去掉种子编号的名字，跑成功过的。两边都有估时就按 实际/估时 的中位数折算，否则取同类实际用时的中位数。估时改过的，按新估时跑过一次就以它为准；旧记录的 实际/估时 偏出 1/3–3 倍（当时写错了），直接取同类实际用时，不拿错的比值放大。同型号没有同类、这一个写了估时的，借别的型号上同类的 实际/估时（速度不同，只借比值）。</li>
-        <li><b>没有同类时借比值</b>：写了 <code>est_min</code> 的，依次借同 <code>tag=</code>、同名字前缀（如 <code>exp_</code>）、同一条清单、本项目的 实际/估时，每档至少 2 条，取中位数；实际/估时 偏出 1/3–3 倍的记录只在离这一档的中位数 3 倍内、且至少两类任务都这么偏（项目一贯少估）时才借，只有一类偏的（一次写错）不借；新清单冷启动期若已有 1 条完赛样本且与粗粒度比值反向则停止反向放大并向 1.0 等权收缩（截止下界不低于清单估时），0 样本新清单显著高估尺度跳变（<code>est_min ≥ 120m</code>、<code>≥ 3×</code> 历史估时中位数且高于历史实测中位数）时抑制项目级 <code>&gt; 1</code> 盲目放大并退回清单估时；同型号的都没有再看别的型号的。没写 <code>est_min</code> 的不借，仍是时长不明。</li>
-        <li>只认跑完的记录，同型号 GPU 的优先。每条记录记着运行期间同卡平均几条 labmon 任务（<code>conc</code>）：取与这个任务预计会遇到的条数最接近的那一档（按比例比，单跑与两条挤一张卡分开；推演按开跑时卡上的条数，在跑的按它自己的）。并行的拖慢因类而异：27 上的小任务并行 4 条与 6 条都是约 20 分钟，有的类挤着跑要慢好几倍，单跑的记录估不了。占位任务只按 <code>est_min</code>，也不进借来的比值。</li>
-        <li>同类还没有跑完的、有在跑的：排队的按在跑同类的日志进度估的总时长，不按清单估时。</li>
-        <li>各主机的用量记录都在共享盘上，worker 一起读：借来的主机一上来就有同类记录。</li>
+        <li>显存和内存优先参考同标签同名任务近 5 次的最高峰值，另加一成。仅有粗略历史时，明显更大的手写提示可防止低估。</li>
+        <li>发生内存或显存不足后，同类任务相应估计至少翻倍，最多按整份资源算。手写内存预留在运行稳定满 30 分钟、整机宽裕时才可能收缩。</li>
+        <li>CPU 优先用 <code>cpus=</code>。程序可读取 <code>$LABMON_CPUS</code> 控制实际线程数。</li>
+        <li>时长优先参考同型号、同类、并发相近的成功记录。换卡时按历史速度比折算，没有可比记录时再参考 <code>est_min=</code>。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#准入">worker.md「准入」资源估计</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#预计时长">「预计时长」</a></p>
     </div></details>
@@ -1223,8 +1251,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 按进度估结束 -->
   <div class="algo" id="a-eta">
-    <h3>按进度算运行中任务的预计结束<span class="tag">collect · _segment_eta</span></h3>
-    <p class="prose">任务日志里打 <code>PROGRESS k/N</code>，看板就按速度外推：优先用近 30 分钟的进度采样（跨度至少 5 分钟）。开头加载、预热常常很久不打进度，所以第一段从第一个步数 &gt; 0 的采样算起，不从任务开始算。若同类任务近期已完成样本（≥ 3 条）证实存在刻度与耗时失衡（未满即退或尾部瞬跳导致线性外推偏大 &gt; 1.4×），看板与 worker 会按历史实测区间自动夹逼 ETA 并发出 <code>progress_skew:</code> 提醒，同时放行历史已证实刻度均匀的真实慢任务。每个任务都该打随步骤推进的进度行：没有有效步进（<code>k &gt; 0</code>）只能按估时猜，超了估时还一直没有有效进度更新（含仅停在 <code>0/1</code> 或 <code>0/N</code>）的报 <code>noprogress:</code>；这台探针这一轮没读成、显示的是上一次的数据时不报它与 <code>log_silent:</code>（已用时间是照旧数据算的）。</p>
+    <h3>按进度算运行中任务的预计结束</h3>
+    <p class="prose">日志输出 <code>PROGRESS k/N</code> 后，看板按最近的推进速度估算结束时间，避免把开头的加载时间算进每一步。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 260" role="img" aria-label="步数随时间的曲线：开头 40 分钟没有进度，之后每分钟约 5 步；用近 30 分钟的采样外推，约第 154 分钟到总步数；如果从任务开始算平均速度，会算成第 182 分钟，偏晚">
@@ -1254,16 +1282,11 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
       </div>
       <figcaption>只有一个步数 &gt; 0 的采样时，按 预计时长 − 已用；没有估时或已超估时，按已用的 20%（至少 10 分钟，与 worker 估超了预计的任务同一口径），下一轮有了第二个采样就换成速度外推。</figcaption>
     </figure>
-    <details><summary>细节：退路的顺序、分段任务、谁用这个值</summary><div class="in">
+    <details><summary>为什么时间线百分比和步数不同？</summary><div class="in">
       <ul>
-        <li>近 30 分钟的采样不够时，按这一段里第一个采样到最新采样的平均速度外推（第一段的起点同上）。</li>
-        <li>外推从最后一个进度采样的时刻起算：日志隔一阵才打一行时，两行之间看到的预计结束不变，不随刷新往后漂；进度行被高频 <code>\r</code> 进度条刷出日志末尾窗口时，探针单次封顶回溯最多 256 KiB（严守本次分隔行），看板侧也在同一次运行内继续沿用上次真实进度与速度曲线而不伪造新时间戳。</li>
-        <li>进度停了一阵（不打进度的段）按估时，没有估时才按平均速度，起点同上；没有进度行时按预计时长减已用。</li>
-        <li>多阶段任务最好打一个贯穿全程、只增不减的计数。各段各自从头数时，看板把回退或总步数变化当换段，按当前这段估速度，剩余至少按估时兜底。</li>
-        <li>算出的预计结束写进服务器上的 <code>eta.json</code>（<code>jobs</code> 给 <code>run_end</code> 用；另在 <code>prog</code> 里标出真正按日志进度外推的任务，worker 的 <code>run_tot</code> 只把这些算作“同类在跑按进度估”，无进度时不再形成估时回声），worker 推演里在跑的任务取它（任务开始之后写的才用；占位任务不用）。工作台运行中任务的预计结束按“项目看板按进度算的 → 推演里的在跑条 → 清单估时”取（<code>etaOf</code>）。</li>
-        <li>推演用的是看板上一轮写的、整分钟取整的值，与这一轮按进度算的差一点。项目页同一车道上，推演里接着在跑任务开始的排队条跟着这一轮的预计结束挪，不是接着的（等资源、等依赖）只在会重叠时往后挪，免得前后两条叠在一起或留出假空档（<code>collect._queued_times</code>）。</li>
-        <li>挂起（<code>kill -STOP</code>）的时长由看板与 worker 各自按进程树 <code>T</code> 状态单独累计，从已用时间、<code>run_end</code>/<code>run_tot</code> 与 <code>usage.jsonl</code> 的 <code>min</code> 中扣除（worker 另记 <code>sus</code> 秒，重启接管找回）。</li>
-        <li>项目页时间线上运行中的条从开始画到预计结束，条上写的百分比就是红色现在线在条上的位置（开始到现在 ÷ 开始到预计结束），不是步数比例：步数只是当前这段的，开头加载不打进度、多段任务时与它差得远，写在悬停里，连同预计结束的依据。</li>
+        <li>时间线按已用时间占预计总时长的比例画。步骤耗时不同，跑完一半步数未必用掉一半时间。</li>
+        <li>优先用近 30 分钟、跨度至少 5 分钟的样本。样本不足就看当前阶段的平均速度，挂起时间不计入运行时长。</li>
+        <li>步数回退或总数改变时按新阶段计算。最好用贯穿全程、只增不减的进度计数。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#估时与-eta">workbench.md「估时与 ETA」</a></p>
     </div></details>
@@ -1271,8 +1294,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- CPU 与读写 -->
   <div class="algo" id="a-io">
-    <h3>CPU 与读写：测量与压力<span class="tag">measure · press · io_base</span></h3>
-    <p class="prose">worker 每轮把每个任务进程树的 CPU 时间与读写字节加起来，两轮相减得此刻的速率、按 1 分钟窗口留峰值。主机这边看共享盘每次读写要多久：超过这台自己的基线、且每秒不少于 2 次，就算“共享盘慢”，这时 worker 自己的扫盘与拷本地依赖先让路。CPU 被配额限流（近 1 分钟被限流的周期 ≥ 25%）持续 10 分钟，且有任务实测核数远超 <code>$LABMON_CPUS</code> 或 labmon 之外进程占 ≥ 1 核时，在工作台弹红框告警（无超核且无外部抢核时不报告警，总览主机卡片与资源卡上的限流比例仍标红显示）。</p>
+    <h3>CPU 与读写：测量与压力</h3>
+    <p class="prose">比较相邻两次采样的累计用量，就知道任务用了几核、每秒读写多少。共享盘变慢时，后台扫盘和拷贝会给训练让路。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 250" role="img" aria-label="左边：任务会话下各进程的读写与 CPU 计数加总后两轮相减得速率；右边：共享盘每次读写的毫秒数柱状图，中间一段超过基线变红，这段时间推迟扫盘与拷贝">
@@ -1329,13 +1352,10 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
       </div>
       <figcaption>读写不设闸门：准入与推演不看它，只让 worker 自己的扫盘与拷贝让路，同一件事最多推迟 30 分钟。CPU 的峰值进 CPU 记账的估计（<a href="#a-est">见上</a>）。</figcaption>
     </figure>
-    <details><summary>细节：主机的几项压力、基线怎么算、拥塞嫌疑</summary><div class="in">
+    <details><summary>如何判断读写拥塞？</summary><div class="in">
       <ul>
-        <li><b>主机压力</b>（状态的 <code>info.press</code>，此刻取近 1 分钟的差值）：CPU 被配额限流的周期占比 <code>thr</code>；共享盘 READ、WRITE 每次平均执行时间（<code>/proc/self/mountstats</code>，含客户端排队）、每秒次数、MiB/s；本地盘忙碌占比与每次用时（<code>/proc/diskstats</code>）；有 <code>/proc/pressure</code> 的内核另记 PSI（部分旧内核不提供）。</li>
-        <li><b>基线</b>（<code>io_base</code>）：每 5 分钟往 <code>press.jsonl</code> 记一行，留 14 天；取每秒不少于 2 次读写的样本的 95 分位、不低于 20 ms，样本不到 288 个（约一天）时取 20 ms。次数下限把 worker 自己每 10 秒一次的小写排除在外。</li>
-        <li><b>CPU 限流</b>（状态的 <code>throttle</code>）：<code>thr</code> ≥ 25% 起算一段，降到 10% 以下才结束（滞回）；持续满 10 分钟标 <code>alert</code>。总览主机卡片与资源卡上的限流比例在限流中标琥珀、<code>alert</code> 时标红；工作台总览/主机红框仅在 <code>alert</code> 且有超核任务或 labmon 之外进程占 ≥ 1 核时才报告警（无超核且无外部抢核时不弹冗余红框），项目里有超核任务的另报 <code>throttle:</code>。超核：最近 1 分钟窗口的核数 ≥ 给的核数 × 1.5 且多出至少 1 核，占位任务不算。门槛只在 worker，看板只读字段；worker 重启时找回起点。</li>
-        <li><b>读写拥塞嫌疑</b>（事件 <code>io_suspect</code>）：在跑的非占位任务已跑过同类历史预计时长的 1.5 倍、此刻共享盘又慢，记一条，同一任务一次。只记录，不告警、不改准入。同一物理机的几个容器按共享盘客户端地址归并，计数不相加。</li>
-        <li>这些计数都是同一物理机几个容器共用的，组里别人读写重也会变慢。主机页的“共享盘读写”一行把基线画成条一半处的竖线，慢时条变红。</li>
+        <li>共享盘读写延迟基线取近 14 天的第 95 百分位，最低 20 毫秒。延迟偏高且任务明显慢于同类时会提示排查。</li>
+        <li>CPU 持续限流时，先看线程数是否超过分配。读写压力不直接阻止任务开跑。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#cpu-与读写">worker.md「CPU 与读写」</a></p>
     </div></details>
@@ -1343,8 +1363,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 借用 -->
   <div class="algo" id="a-borrow">
-    <h3>借用组里别人的服务器<span class="tag">borrow.py · guest</span></h3>
-    <p class="prose">对方空着或只是轻用时，你和这人说好，在组内抽屉里点“借来用”：labmon 拉起 worker，只给你勾的项目用，给对方留一份余量。约定时间与对方租期截止（到期前 1 小时）取早的那个是截止：之前跑不完的任务不放，正在跑的不停，跑完自动还。约定时间在弹窗里选：日期框加时、分两个下拉，缺省是现在，点 +1 小时、+3 小时、+1 天、+3 天往后加（可连点），也可点“不约定”；优先的到期也用这个选择。</p>
+    <h3>借用组里别人的服务器</h3>
+    <p class="prose">管理员先和机主说好，再点「借来用」，选项目和归还时间。借用期间给机主留余量，临近约定时间只接来得及跑完的任务。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 260" role="img" aria-label="借来后 A、B 依次放行；E 预计在 22:00 前跑完而放行，实际超出也不停，跑完 22:40 自动归还；C 乘 1.2 后赶不上截止，不放，报 host_cut；截止取约定 22:00 与对方租期截止次日 09:00 中早的">
@@ -1378,20 +1398,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="lbl-b" x="503" y="175" text-anchor="end">不放，报 host_cut</text>
         </svg>
       </div>
-      <figcaption>没估时也没同类历史的任务到点前照常放。到点后看板对这台下 drain，只等正在跑的跑完。还的时候只停自己的 worker、占位任务与保活，只删 <code>/tmp/labmon</code> 与这台的临时指令。</figcaption>
+      <figcaption>约定和租期截止取较早的一个。图中 E 按预计能赶上，实际超时就等它跑完再还。C 预计赶不上，不再放行。</figcaption>
     </figure>
-    <details><summary>细节：能不能借、给对方留多少、对方回来用怎么办、归还</summary><div class="in">
+    <details><summary>机主回来用怎么办？</summary><div class="in">
       <ul>
-        <li><b>能不能借</b>：对方 GPU 上没有进程或只有 <code>ka.sh</code> 管的保活（空着），或除保活外显存、利用率、CPU、内存都低于“可共享”阈值（轻用，要勾“也借”）。同一个保活脚本先进目录、用相对路径起的也算 <code>ka.sh</code> 管的；借前逐个保活进程核对，脚本不同、<code>ka.sh</code> 停不了的要对方先停，提示里写明是哪个进程。要勾“已和这人说好”。</li>
-        <li><b>给对方留的量</b>（<code>reserve_for</code>，借鉴 Kubernetes VPA）：取组内探测近 7 天里对方空着或轻用时的活跃样本（除保活，过滤纯 0 空转点避免稀释，内存不算页缓存；保活连同它的子进程按 PSS 扣，worker 判超出时同一口径），按时间衰减加权（半衰期 1 天）取 95 分位再乘 1.15，下限显存 2 GiB、内存 4 GiB、CPU 2 核。借来时对方在轻用才预先扣掉；借用中对方被挤到一次，这次借用的预留乘 1.2（最多 3 倍）。</li>
-        <li><b>对方说好不用</b>：借卡或改约定时勾“某某说好约定时间前不用”（要有约定时间），这段时间不给对方留余量：对方此刻占着的照算，空着的都能用，对方的内存、CPU 超过推荐量也不挡。对方有了新的 GPU 进程（连着两轮都在；勾的时候已开着的不算）、或我们没有任务在跑时内核杀了 labmon 之外的进程，就当这人回来了，立刻退回按预留借卡、提醒一次。</li>
-        <li><b>对方用得比预留多</b>：那张卡（内存或 CPU 超出时整台；内存连着两轮超出滞回上限 <code>预留 + max(0.5, 10%)</code> 才触发退让，回落至预留以下才进入 10 分钟冷却，避免贴线微幅波动反复重置冷却窗；CPU 对称采用滞回上限 <code>预留 + max(0.5, 20%)</code> 与连着两轮防抖，且对方未占 GPU、非 CPU 重载且整机 CPU 充裕时不因轻度波动一刀切整机退让，仅按实际占用扣减可用核数；收不回的内存到上限 95% 或整机 CPU 紧张/限流时硬底线立即生效）不放新任务，回到预留以内 10 分钟后恢复；持续受阻满 10 分钟后纳入推演受阻（下游依赖链空等时经 <code>dep_blocked:</code> 主动唤醒 <code>labmon wait</code>）；正在跑的不停（停了白跑），快撞上限（那张卡空闲不到 1 GiB，或收不回的内存到上限 95%）时提醒你线下商量。</li>
-        <li><b>先牺牲我们的</b>：我们的任务 <code>oom_score_adj</code> 设 1000，真撞容器内存上限时内核先杀我们的；被挤掉的不记失败、重新排队（同一任务最多两次），经 <code>void:</code> 报。</li>
-        <li><b>约定前跑不完的</b>：这台不会再放它，项目看板报 <code>host_cut:&lt;车道&gt;</code>，写明还剩几个任务，可以换到别的在用主机，或拆进同盘共享清单由别的台来拉（<a href="#a-pull">拉取与外援</a>）；截止是约定时间时提示可以请你延长，取的是对方租期时不这么提。提前 2 小时、到点、超时 1 小时各提醒一次。</li>
-        <li><b>看门狗</b>：一借来就找会把保活又拉起来的脚本，平时只列出来；要卡时保活真被拉起了，才暂停确定的那些（SIGSTOP），还卡时核对 PID 与启动时刻再恢复。它此刻持着平时不持的文件锁（多半正在拉起保活、持着对方的锁）时等它放了再暂停，免得对方的锁一直被占到还卡。</li>
-        <li><b>归还</b>（<code>borrow.finish</code>）：一条 ssh 停 worker、停占位任务、清 <code>/tmp/labmon</code> 与临时指令；卡上的保活是借用期间 worker 开的，就核对身份后登记成看板的保活（不停再开，没有空档），之后照常盯着让路；认不出的照旧（借来时没有保活的停掉再开，有对方保活的不碰）；再恢复看门狗、探一次，通知“可以告诉这人了”。已经还掉、卡上留着 worker 当时开的保活的，保活守护探测时按 <code>ka.sh</code> 的事件日志认回来、登记上。“跑完就还”在还掉之前可以撤销。若借用中服务器被平台强停，经掉线判定且「与平台核对」确认作业不在运行后会自动按已停归还（不连目标机，改经共用 <code>worker_home</code> 的在用主机删共享盘上的临时指令），解除续租死锁；换人或开机接成自用主机时也会清掉同 id 遗留的借用指令。</li>
-        <li>借用中这台的换人、换节点、关机、开保活都收起，后端也拒绝，并提示先还掉（若已被平台停掉连不上则先点「与平台核对」自动归还）；在线时允许直接续租（组内抽屉、主机页与批量续租抽屉均可操作，批量续租默认不自动勾选），续租前按 worker 口径核对在跑任务与本地盘写入，重启容器后自动保持借用状态不归还并重新拉起借用中的 worker（保留共享盘上的 <code>guest</code> 与 <code>deadline borrow</code> 指令）。</li>
-        <li><b>实时状态与历史记录</b>：借用中且 worker 状态新鲜时，组内页卡片与抽屉的实时状态改用 worker 状态（含对方 GPU 进程与保活），不滞后最多 10 分钟，worker 过期或连不上时回退探测样本；小时使用记录（<code>bw</code>）与曲线仍由探针按固定间隔统一采样，保证同一小时内借前、借中、还后的统计口径一致。</li>
+        <li>只能借空闲或轻用的机器。默认按近期用量预留资源，只有明确约好这段时间不用才取消预留。</li>
+        <li>机主用量超过预留时，相关卡或整机暂停接新任务。需要提前归还时选「跑完就还」。</li>
+        <li>到点不再接新任务，在跑的可以收尾。「现在停」会中断任务，操作前确认影响。归还只清本次借用的临时内容。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#借用">fleet.md「借用」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#借来的主机给对方留余量">worker.md「借来的主机给对方留余量」</a></p>
     </div></details>
@@ -1399,8 +1412,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 拉取与外援 -->
   <div class="algo" id="a-pull">
-    <h3>拉取与外援：几台一起跑一条清单<span class="tag">pool.claim_sources · domain</span></h3>
-    <p class="prose">清单登记到单台主机，就只在那台跑；一台排到第二天、另一台下午就空了的时候，labmon 不替你估算该挪哪几行。要几台一起跑的清单交给共享清单，空着的台自己来拉：每台 worker 在清单旁的短锁里一次领一行，<code>par=N</code> 是所有领它的台合计同时跑几行，去处在开跑时由各台的真放行定。谁来拉由看板写进各台 <code>sched.json</code> 的 <code>claim</code>：算力池成员领整池（<a href="#a-pool">共有算力池</a>）；同一块共享盘上，项目「管理 → 可用算力」里的主机和借给这个项目的主机来外援，领同盘域 <code>domain</code> 的共享清单（<code>labmon queue new domain 新清单.txt --project &lt;项目&gt;</code>）。</p>
+    <h3>拉取与外援：几台一起跑一条清单</h3>
+    <p class="prose">单机清单只在登记的主机上跑。想让同一共享盘上的几台主机分担，把清单交给 <code>domain</code>，哪台放得下就领下一行。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 230" role="img" aria-label="同盘域的共享清单登记在 hosts/domain/shared，par=3；本项目可用算力里的自用主机 A、B 与借给本项目的主机 C 各自在清单锁里逐行认领，三台合计最多同时跑 3 行；独立主机、出站 Agent 主机和自动接入的组员服务器不领">
@@ -1437,33 +1450,30 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="s" x="16" y="218">箭头是“来拉”：清单不落到某一台，哪台此刻放得下哪台领下一行</text>
         </svg>
       </div>
-      <figcaption>池和域走同一套共享协议（认领、冻结、待核验、<code>queue retry</code>），区别只在谁来领：池按成员领整池，域按项目领。一个项目的域只在一块盘上：已有域清单就一直用那块盘，可用算力换到别的盘时要先撤掉或搬走旧的才能新建；还没有时项目能用的主机分在几块共享盘上就定不了盘，<code>queue new domain</code> 会报错，改为登记到某一台。</figcaption>
+      <figcaption>同盘域按项目确定参与主机，<a href="#a-pool">算力池</a>按池成员分配。两种方式都按行认领。</figcaption>
     </figure>
-    <details><summary>细节：外援的边界、积压推演、要提醒会话的两件事</summary><div class="in">
+    <details><summary>哪些主机能来领？</summary><div class="in">
       <ul>
-        <li><b>谁来外援</b>：看板每轮按项目算（<code>pool.claim_sources</code>）：这块盘上有这个项目的域共享清单、这台在项目可用算力里（自用主机，或借来且借给了这个项目、没进入归还阶段），worker 报了会领域清单的能力（<code>caps</code> 的 <code>dom1</code>），就把 <code>{pool: "domain", projects: [...]}</code> 写进它的 <code>claim</code>。池内成员同样可以另领域里的项目。借来的主机要还了起不再领新行，在跑的照常跑完、在锁里收尾，剩下的别的台接着领。</li>
-        <li><b>积压推演</b>：还没认领的行由积压推演机联合推演：无重叠物理机时池按池选一台、域按（域, 项目）各选一台；当多个池或同盘域共享来源消费重叠物理机时，按物理机-共享来源二分图连通分量确定性合选 1 台推演机，在同一事件堆中联合推演全部分量来源与各机私有队列，消除重复预约（只影响预计时刻；真放行照样过准入）。</li>
-        <li><b>调 par 提示</b>：窗口占满、领它的台此刻还能多放时给会话一条 <code>par:</code>，说调到几、早多少（<a href="#a-par">并行清单</a>）。</li>
-        <li><b>依赖链空等</b>：上游清单滞留在受阻的车道上（掉线、worker 停了、drain、约定截止、对方持续用回），写了 <code>after=</code> 等它的下游跟着空等，而项目能用的别的主机空着时，给会话一条 <code>dep_blocked:</code>，建议把上游拆进共享清单（<code>labmon queue new</code> 加 <code>queue move</code>），让空着的台来拉。</li>
-        <li><b>以前的挪法建议</b>（各台算“我能接哪几行”、看板挑一种报 <code>rebalance:</code>）已删：估得准不准都要会话来回剪行，空着的台自己拉更直接。</li>
+        <li>限本项目可用的同盘自用主机，以及借给本项目、还没开始归还的主机。独立主机和自动接入的组员机不参与。</li>
+        <li>一个项目的同盘域只能选一块共享盘。可用主机分布在多块盘时，先明确要用哪块盘。</li>
+        <li>几份共享清单用到同一台主机时，会合在一起推演，避免把这台的卡重复计算。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#共享队列">worker.md「共享队列」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#多台一起跑共享清单">workbench.md「多台一起跑：共享清单」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#跑和盯">SKILL「跑和盯」</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#共享队列">worker.md「共享队列」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#多台一起跑共享清单">workbench.md「多台一起跑：共享清单」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md#一套统一实验流程">SKILL「统一实验流程」</a></p>
     </div></details>
   </div>
 
   <!-- 共有型算力池 -->
   <div class="algo" id="a-pool">
-    <h3>共有型算力池：多池与共享队列<span class="tag">pool.py · #/pool</span></h3>
-    <p class="prose">多台共用同一块共享盘的常驻集群主机可以组成一个或多个共有型算力池（<code>[pools.&lt;id&gt;]</code>，多人共享盘池推荐配置可选 <code>user_root_prefix</code> 用户目录围栏——支持 <code>{user}</code>/<code>{user_lower}</code>/<code>{person}</code>/<code>{disk_dir}</code> 占位符——避免普通成员向共享盘他人未登记目录提交路径，并支持 <code>member_weights</code> 多用户调度权重），管理员可在内网入口 <code>#/pool</code> 直接可视化新建、编辑与删除（公网只读），并在抽屉内通过实时彩色分段份额条、步进/直输、滑块与快捷档按成员调节权重（支持一键恢复均分），还可一键将在线未借用的组内服务器「登记为常驻」（需确认已与持有人说好）或将已移出池且空闲的源自组内主机「撤回常驻」（平台服务器详情与主机详情抽屉同步提供同一内网直达入口，删空算力池后亦可直接撤回再关机）；算力池页以成员调度份额条（本池普通成员只读透明可见、不可修改）、全池算力（去保活利用率）+ 显存（分项目/他人/外部/空闲）+ CPU（全任务按项目拆核）+ 内存（任务实测按项目/他人 + 系统与其他 + 页缓存 + 空闲）四行水位条、主机实体卡槽矩阵（单卡双微条同显算力与显存余量 + 紧凑 CPU 与内存占用栏与纯 CPU 任务标示）与共享队列统计（共享清单几条、各台认领着几行、积压几行）及机架区下方「排队中」统一 6 列去重排队表（合并共享清单待认领与直投单机等待，前置卡数/独占胶囊、红黄蓝灰分级短状态、预计落机与开跑时刻，默认前 8 条可一键展开，与总览页共用同一排队组件且按池去重）直观展示池内占用、空槽、排队先后与整机预计忙至时间（普通成员看他人占卡与纯 CPU 任务继续严格脱敏为「他人占用」，看他人排队任务严格脱敏为「他人排队」）。实验会话只需把清单交到统一入口 <code>pool</code>（普通成员按本人有权池解析，仅属单池时自动指向）或 <code>pool:&lt;id&gt;</code>，并可直接执行 <code>labmon project init pool[:&lt;id&gt;] [项目名]</code> 在个人受控目录下初始化项目。日常增删已登记清单任务行首选受控命令 <code>labmon queue ls / add / rm / move / par</code>（底层保留 <code>.txt</code> 唯一真相源，内置权限隔离、跨项目互斥、语法/成环校验、远端 <code>flock</code> 原子替换与审计日志）。独占模式（<code>exclusive = true</code>，缺省）禁止绕过池入口直投池内单机；开放模式（<code>exclusive = false</code>）允许单机直投。出站 Agent 主机不在共享盘上逐行认领，不能入池。</p>
-    <details><summary>细节：强校验、入池清单规则与为什么删掉整条调度</summary><div class="in">
+    <h3>共有型算力池：多池与共享队列</h3>
+    <p class="prose">把清单交给 <code>pool</code> 或 <code>pool:&lt;id&gt;</code>，由池内主机逐行认领。独占池只接受池入口，开放池也允许直投单机。</p>
+    <details><summary>入池、排空和异常如何处理？</summary><div class="in">
       <ul>
-        <li><b>强校验</b>：池内主机须为同 <code>worker_home</code>（同一共享盘）的常驻远端主机（不含本机、<code>standalone</code> 独立机、借用机与出站 Agent 主机），一台主机至多属一个池；池 id 不得与任何主机重名。</li>
-        <li><b>清单限制与退池/删池收尾</b>：入池仅拒绝指定卡号（<code>--gpus</code>）与成组起跑（<code>gang=</code>）；默认停法 <code>boundary</code> 与占位任务 <code>hold_*</code> 均可入池。空清单连续 2 天同样自动休眠，改文件即唤醒。成员机退池或管理员强制删除算力池后，已在跑任务不中断，<code>labmon status</code> 仍标注实际运行宿主机 id 与实时 <code>CPU x.x 核</code>（并对已移除池伪主机提示仅余收尾），项目方仍可经 <code>pool:&lt;id&gt;</code> 受控执行 <code>queue kill / ls / log / rm / move --from</code>、<code>pause / resume --host pool:&lt;id&gt;</code> 与 <code>worker rm</code> 收尾，禁止新投或迁入。</li>
-        <li><b>为什么删掉整条调度</b>：以前看板替各台估“立刻可放行”再把整条清单落到一台、空闲时窃取、出事时撤离，估不准就让清单在几台之间来回搬（现场一条清单 1.5 小时搬了 6 台）。现在去处交给各台开跑时的真放行，看板只记失联、出统计。</li>
+        <li>同盘常驻主机才能入池，一台最多加入一个池。内网管理员可登记常驻，移出池且空闲后可「撤回常驻」。</li>
+        <li>池内不能指定物理卡号或成组起跑。独占任务只预约一台适合的主机等它腾空，其余主机继续接任务。</li>
+        <li>认领主机失联满 10 分钟会冻结相应任务。结果未知时先核验，确认需要重跑后再用 <code>labmon queue retry</code>。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#算力池">fleet.md「算力池」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
-    <p class="prose"><b>共享队列：池内各台逐行认领与单点预约排空。</b>池里的清单不整条落到一台：池内各台 worker 在清单旁的短锁里逐行认领，<code>par=N</code> 是全池合计同时跑几行（缺省 1 仍串行），行序只作领取先后，严格先后写 <code>after=</code>；多机并发认领同一行撞车时静默跳过并同轮继续看下一行，不产生瞬态等待噪音。池内保留 <code>exclusive=host</code> 与 <code>exclusive=gpu</code> 支持（满足科研开销/耗时评估 benchmark）：共享清单的单条独占或超等待上限大任务，由各主机按共享状态确定性算出全池预计最早腾空的 1 台主机单点承接排空预约（等腾空期间允许已知估时短任务回填，整机独占按全卡计竞争期用量，原预约机掉线或满盘时自动切到次快主机），其余主机完全不陪等、照常满速跑其他任务。还没认领的行按物理机-共享来源连通分量由 1 台“积压推演机”联合推演（无跨源重叠物理机时退化为每个池一台，池里几条共享清单一起推，同一台的卡只算一份）：各台报自己的资源快照、在跑行与压缩私有待排摘要 <code>priv</code>（卡与显存、内存、CPU、独占、tag、截止），推演机把私有队列与共享清单同入统一事件堆，按真放行同一套准入与公平份额规则联合竞争（仅旧版缺 <code>priv</code> 的同伴机平滑退化为只往本机计划留下的空当里插空），按“最早放得下的那台领下一行”把各台合起来推（多条清单同刻竞争时接入与真放行同源的公平份额、按人合并与人员权重，防止同人拆多清单多拿槽位），池的预计完工按多台一起领来算，项目页仍是一条车道，在跑的行写由哪台认领。别的成员领不到行（剩下的都被认领了，或全池已跑满 <code>par</code>）是清单在正常跑，总览不列进「队列受阻」；认领它的主机失联、那一行冻结时由项目页的「冻结」与推演排不上的原因说明。同一共享盘上借来的服务器按借用项目一起逐行认领（<code>par</code> 照样是全部认领者合计），给对方留的、对方回来用、约定前跑不完的不领；要还了起只把在跑的跑完、在锁里收尾，剩下的池接着领。去处在开跑时由各台的真放行定；池外同一块盘上的几台一起跑用同盘域（<a href="#a-pull">拉取与外援</a>）。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 210" role="img" aria-label="共享清单登记在池伪主机的 shared 目录；主机 A、B 在清单锁里逐行认领，全池同时最多 par 行；还没认领的积压每个池只由一台积压推演机按各台报的容量、用准入规则一起推一次（最早放得下的领下一行）；认领它的主机失联时那一行冻结，结果未知的行待核验，都等项目方 labmon queue retry">
@@ -1481,7 +1491,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="s" x="304" y="72">核对没被领走、全池未满 par</text>
           <rect class="node" x="292" y="100" width="190" height="56" rx="6"/>
           <text class="t" x="304" y="122">主机 B · 积压推演机</text>
-          <text class="s" x="304" y="142">合各台容量 · 最早放得下的领下一行</text>
+          <text class="s" x="304" y="142">合并容量，谁先空出来谁领</text>
           <path class="edge" d="M216,62 H288" marker-end="url(#ash)"/>
           <path class="edge" d="M216,124 H288" marker-end="url(#ash)"/>
           <rect class="band" x="520" y="30" width="224" height="126" rx="6"/>
@@ -1493,17 +1503,17 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="s" x="16" y="186">按主机算的负载与租期只算本机认领在跑的；同共享盘借来的主机按借用项目一起认领</text>
         </svg>
       </div>
-      <figcaption>看板不落机、不窃取、不撤离：池内主机 drain、续租、移出池时只是不再认领新行；认领它的主机失联满 10 分钟，那一行冻结等项目方确认。</figcaption>
+      <figcaption>图中清单最多同时跑两行，两台各领一行就已满额。预计落机仅供参考，真正开跑时才确定由谁执行。</figcaption>
     </figure>
   </div>
 
   <!-- 普通用户入口与组员机自动接入 -->
   <div class="algo" id="a-member">
-    <h3>普通用户入口与已开账号组员机自动接入<span class="tag">users.py · member_auto</span></h3>
-    <p class="prose">看板按登录账号严格划分可见范围：管理员看全组并做平台操作与池管理；普通用户在顶层「主机（<code>#/hosts</code>）」与「共享盘（<code>#/disk</code>）」仅看本人持有的服务器、所属算力池聚合、最多 3 台私有独立机、本人共享盘与只读脱敏后的共享盘「公共资源」分组。已开通看板账号且绑定持有人的组员，其名下组内服务器默认自动接入本人调度（<code>member_auto</code>），仅归本人私有、不动已有实验与用户自开保活，也可单台一键切回「仅监控」。</p>
+    <h3>成员权限与组员机自动接入</h3>
+    <p class="prose">普通成员可以看自己的项目、有权限的主机和所属池的汇总。组员开通账号后，名下平台服务器默认接入本人调度。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 256" role="img" aria-label="左侧按账号区分管理员与普通用户视图边界；右侧展示组内服务器按持有人是否开通账号分流：未开账号的严格只读，已开账号的默认自动部署并拉起 worker 接入本人调度，支持单台一键切换为仅监控；底部列出五条安全护栏">
+        <svg viewBox="0 0 760 256" role="img" aria-label="左侧区分管理员与普通成员能看到的内容；右侧展示组内服务器按持有人是否开通账号分流：未开账号的默认只监控，已开账号的默认接入本人调度，支持单台一键切换为仅监控；底部列出五条安全护栏">
           <defs>
             <marker id="am1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
@@ -1525,8 +1535,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <text class="m" x="368" y="34">组内服务器按账号分流</text>
 
           <rect class="node-o" x="368" y="44" width="362" height="50" rx="6"/>
-          <text class="t" x="382" y="65">未开账号组员机 → 严格只读</text>
-          <text class="s" x="382" y="84">10 分钟只读探针；仅保活守护 / 平台操作 / 手动借用可动手</text>
+          <text class="t" x="382" y="65">未开账号组员机 → 默认只监控</text>
+          <text class="s" x="382" y="84">10 分钟只读探针；守护、借用和平台操作按授权执行</text>
 
           <rect class="node-r" x="368" y="106" width="194" height="74" rx="6"/>
           <text class="t" x="382" y="127">已开账号组员机</text>
@@ -1544,96 +1554,95 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <!-- 底部安全护栏 -->
           <rect class="band" x="16" y="206" width="728" height="36" rx="6"/>
           <text class="t" x="30" y="229">安全护栏</text>
-          <text class="s" x="108" y="229">仅归持有人私有（不混入管理员总览或他人项目页）· 不动已有实验 · 不动自开保活 · 不自动入池 · 换卡/重启自动跟随</text>
+          <text class="s" x="108" y="229">归持有人调度 · 保留已有实验和自开保活 · 不自动入池 · 换卡或重启后重新接入</text>
         </svg>
       </div>
       <figcaption>入口在「平台服务器」卡片详情抽屉与主机页；本人服务器处于借出期间时，卡片显示借用人名并脱敏对方进程明细。</figcaption>
     </figure>
-    <details><summary>细节：四态标记、隔离边界与自动恢复</summary><div class="in">
+    <details><summary>怎么看接入状态？</summary><div class="in">
       <ul>
-        <li><b>卡片状态</b>：已开账号组员机按当前连通与拉起结果标为「已接入调度」「接入受阻」「拉起失败」或「仅监控」；主机换卡、容器重启或历史 <code>stopped</code> 清理后，主服务自动跟随重新部署并拉起 worker（切「仅监控」的除外）。</li>
-        <li><b>强隔离</b>：<code>member_auto</code> 主机仅出现在持有人本人视角（总览、项目页与 <code>labmon host list</code>），不混入管理员总览主机卡片墙，也不向其他项目的「别的项目」占用行泄露实时状态。</li>
+        <li>主机卡会显示「已接入调度」「接入受阻」「拉起失败」或「仅监控」。换卡或重启后，自动接入的主机会重新拉起 worker。</li>
+        <li>切到「仅监控」就停止自动接入。个人主机和项目不会出现在其他成员的总览里。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md">fleet.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md">api.md</a></p>
     </div></details>
   </div>
-
-  <!-- 外部独立主机兼容与零私钥接入 -->
+  <!-- 外部独立主机兼容与公钥接入 -->
   <div class="algo" id="a-ext">
-    <h3>外部独立主机兼容与零私钥接入<span class="tag">Linux · WSL2 · 原生 Windows · macOS MPS · HTTPS Agent · disk_gate</span></h3>
-    <p class="prose">外租短租云主机、实验室固定 GPU 服务器或常驻个人机（Linux / 原生或 WSL2 Windows / macOS 含 Apple Silicon MPS）无需挂实验室共享盘即可接入调度。通过「主机 → 独立主机（<code>#/hosts/custom</code>）」或「+ 接入主机（<code>#/ext/new</code>）」抽屉（命令行 <code>labmon host add|edit|test|key|token|rm</code>）支持两种接入方式：<strong>入站 SSH（零私钥上传）</strong>由看板生成专用 Ed25519 公钥与一行授权命令；<strong>出站 HTTPS Agent（免开 SSH / 穿透 NAT）</strong>颁发绑定单台的受限令牌与一键常驻安装命令（macOS <code>launchd</code> / Linux <code>systemd</code> / 原生 Windows 无弹窗计划任务），支持 Windows 盘符路径且绝不开放任意远程 shell。外租短租机配置 <code>lease_until</code> 后自动接通提前 15 分钟的 <code>deadline</code> 保护；普通用户可自助管最多 3 台私有独立机并支持选人共享与防卡顿软上限。</p>
+    <h3>独立主机：SSH 公钥与主动连接</h3>
+    <p class="prose">能从看板连到主机时，可把看板生成的专用公钥加到主机。个人电脑或内网机也可用 HTTPS Agent 主动连接，无需开放 SSH。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 396" role="img" aria-label="上半部分：独立主机双通道接入——入站 SSH 零私钥生成专用 Ed25519 公钥，出站 HTTPS Agent 免开 SSH 穿透 NAT；中间部分：独立 Linux、Windows WSL2、原生 Windows、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘 WorkDisk 与 disk_gate 闸门">
+        <svg viewBox="0 0 760 396" role="img" aria-label="独立主机可选两种接入方式，入站 SSH 仅授权专用公钥，出站 HTTPS Agent 免开 SSH 穿透 NAT；中间部分：独立 Linux、Windows WSL2、原生 Windows、macOS / Apple Silicon MPS 四平台适配；底部为本地工作盘的空间保护">
           <defs>
             <marker id="ae1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
           </defs>
           <text class="m" x="20" y="22">独立主机双通道接入（主机 → 独立主机 #/hosts/custom · + 接入主机 #/ext/new · labmon host add）</text>
 
           <rect class="node-k" x="20" y="32" width="220" height="58" rx="6"/>
-          <text class="t" x="34" y="54">方式 A：入站 SSH（零私钥）</text>
-          <text class="s" x="34" y="74">看板生成专用 Ed25519，仅授权公钥</text>
+          <text class="t" x="34" y="54">方式 A：入站 SSH（授权公钥）</text>
+          <text class="s" x="34" y="74">只授权看板生成的公钥</text>
 
           <rect class="node" x="270" y="32" width="220" height="58" rx="6"/>
           <text class="t" x="284" y="54">方式 B：出站 HTTPS Agent</text>
-          <text class="s" x="284" y="74">免开 SSH 穿透 NAT · 单台受限令牌</text>
+          <text class="s" x="284" y="74">免开 SSH · 单机受限令牌</text>
 
           <rect class="node-r" x="520" y="32" width="220" height="58" rx="6"/>
           <text class="t" x="534" y="54">统一调度 / 轮换 / 销毁</text>
-          <text class="s" x="534" y="74">下发独立配置与裁剪历史，支持选人共享</text>
+          <text class="s" x="534" y="74">支持指定成员共享</text>
 
-          <path class="edge" d="M240,61 H268" marker-end="url(#ae1)"/>
+          <text class="t" x="255" y="66" text-anchor="middle">或</text>
           <path class="edge" d="M490,61 H518" marker-end="url(#ae1)"/>
 
-          <text class="m" x="20" y="114">四平台 worker 兼容（共用唯一 labmon/worker/ 调度核）</text>
+          <text class="m" x="20" y="114">各系统都使用同一套队列和调度规则</text>
 
           <rect class="node" x="20" y="124" width="352" height="94" rx="6"/>
           <text class="t" x="34" y="146">独立 Linux</text>
-          <text class="s" x="34" y="166">· 完整 nvidia-smi + cgroup，无共享盘依赖独立记账</text>
-          <text class="s" x="34" y="184">· 看板下发裁剪历史 hist_shared.json 供估计与估时</text>
-          <text class="s" x="34" y="202">· 同一份准入、保底核、推演与 disk_gate 闸门</text>
+          <text class="s" x="34" y="166">· 无需挂载实验室共享盘</text>
+          <text class="s" x="34" y="184">· 根据历史用量估算资源和时长</text>
+          <text class="s" x="34" y="202">· 为 GPU 任务预留 CPU 核</text>
 
           <rect class="node-o" x="388" y="124" width="352" height="94" rx="6"/>
           <text class="t" x="402" y="146">Windows WSL2</text>
-          <text class="s" x="402" y="166">· unacct_vram ≥1.5G / 利用率≥15% 整卡暂停放行</text>
-          <text class="s" x="402" y="184">· 不杀已跑任务、不挡纯 CPU、不触发异常告警</text>
-          <text class="s" x="402" y="202">· /mnt/c 等 9p 路径自动提示性能与文件锁风险</text>
+          <text class="s" x="402" y="166">· 宿主机占卡时暂停向这张卡派发任务</text>
+          <text class="s" x="402" y="184">· 在跑任务和纯 CPU 任务继续</text>
+          <text class="s" x="402" y="202">· 跨系统路径可能拖慢读写</text>
 
           <rect class="node-k" x="20" y="230" width="352" height="94" rx="6"/>
           <text class="t" x="34" y="252">原生 Windows（免 WSL2）</text>
-          <text class="s" x="34" y="272">· 薄 OS 适配层：LockFileEx · Job Object 整树终止与 detach</text>
-          <text class="s" x="34" y="290">· 纯 Python .env + PowerShell/cmd · Win32 API + nvidia-smi</text>
-          <text class="s" x="34" y="308">· labmon_agent install 无弹窗自启 · install-worker-task.ps1</text>
+          <text class="s" x="34" y="272">· 支持 PowerShell 和 cmd</text>
+          <text class="s" x="34" y="290">· Agent 可在后台自动启动</text>
+          <text class="s" x="34" y="308">· 常驻脚本 install-worker-task.ps1</text>
 
           <rect class="node-c" x="388" y="230" width="352" height="94" rx="6"/>
           <text class="t" x="402" y="252">macOS / Apple Silicon</text>
-          <text class="s" x="402" y="272">· 轻量 POSIX（ps/vm_stat/sysctl），桌面默认留 2 核</text>
+          <text class="s" x="402" y="272">· 桌面默认预留 2 核</text>
           <text class="s" x="402" y="290">· 小内存（&lt;64 GiB）按比例缩放安全余量（1–8 GiB）</text>
           <text class="s" x="402" y="308">· 单逻辑 MPS 卡默认互斥，纯 CPU 照常并发</text>
 
           <!-- 底部本地工作盘与 disk_gate -->
           <rect class="band" x="20" y="338" width="720" height="46" rx="6"/>
-          <text class="t" x="34" y="358">本地工作盘 WorkDisk 与 disk_gate 防撑爆防污染</text>
-          <text class="s" x="34" y="376">仅扫 data_root（跳过软链与 Windows junction）｜ 余量 &lt;20 GiB 预警 · &lt;10 GiB 停放行（+2 GiB 滞回）｜ 清理 .tmp/ 绝不删 projects/</text>
+          <text class="t" x="34" y="358">本地工作盘的空间提醒</text>
+          <text class="s" x="34" y="376">只统计工作目录 · 余量低于 20 GiB 提醒，低于 10 GiB 暂停接新 · 清理缓存保留项目</text>
         </svg>
       </div>
-      <figcaption>独立主机与 Agent 机支持经看板 <code>deps_board.json</code> 双向跨主机 <code>after=</code>/<code>afterany=</code>（跨主机 <code>gang=</code> 成组仍需共享盘并会显式提示）；普通用户私有外部机严禁回环/内网保留地址或与组内机冲突，删除时同步销毁服务端私钥。</figcaption>
+      <figcaption>独立主机能跨机等待前置任务。跨机成组起跑需要共享盘，独立主机也不能加入共有算力池。</figcaption>
     </figure>
-    <details><summary>细节：原生 Windows、WSL2 外部占卡滞回、macOS MPS 口径与工作盘清理</summary><div class="in">
+    <details><summary>怎么保护本地文件和桌面性能？</summary><div class="in">
       <ul>
-        <li><b>原生 Windows（不依赖 WSL2）</b>：不另写第二套调度器，沿用唯一 <code>labmon/worker/</code> 经薄适配层 <code>osutil.py</code> 运行（Python 3.8+ 标准库 + <code>ctypes</code> + <code>nvidia-smi</code>，零第三方依赖）；文件锁走 <code>LockFileEx</code>/<code>msvcrt</code>，任务进程绑定 Win32 Job Object 可靠终止整树并在 worker 退出/替换前 <code>detach</code> 保运行中任务不中断；纯 Python 解析 <code>.env</code> 并以 PowerShell/cmd 执行队列命令；默认旁路保活（<code>LABMON_NO_KA=1</code>），<code>WorkDisk</code> 显式跳过 NTFS junction/重解析点；个人机与出站 Agent 主机可直接用 <code>labmon_agent.py install</code> 注册免提权无弹窗 Task Scheduler 计划任务（<code>pythonw.exe</code> + 跨 <code>labmon update</code> 稳定入口 + <code>icacls</code> 令牌保护 + 可选 <code>--at-startup</code> S4U 开机自启）；固定服务器 <code>MachineBoot</code>（SYSTEM）与纯本地模式可通过 <code>tools/win/install-worker-task.ps1</code> 安装常驻计划任务。</li>
-        <li><b>WSL2 外部占卡（<code>unacct_vram</code>）</b>：逐卡用总已用显存减可见 <code>compute-apps</code> 显存（过滤 &lt;512 MiB 驱动底噪）；差额 ≥1.5 GiB 或无可见进程时利用率 ≥15% 判外部占卡（滞回 1.0 GiB / 5%），默认整卡暂停放新任务、不成屏障、不挡纯 CPU、不杀已跑任务也不唤醒 <code>labmon wait</code>；确需共享可配 <code>allow_shared_gpu = true</code>（免重启生效）。</li>
-        <li><b>macOS 与 Apple Silicon MPS</b>：无 <code>/proc</code>、cgroup 与 <code>nvidia-smi</code>，改用 <code>run --daemon</code> 无 <code>setsid</code> 启动；桌面默认留 2 核（可经 <code>cpu_quota</code> 覆盖）；小内存机（&lt;64 GiB）内存余量按上限 12.5% 缩放（1–8 GiB）；Apple Silicon 暴露单逻辑 MPS 卡，保守容量 <code>min(0.65×总内存, 总内存−4 GiB)</code>（可经 <code>mps_vram_gb</code> 覆盖），默认单卡互斥、纯 CPU 照常并发，放行导出 <code>CUDA_VISIBLE_DEVICES=""</code> 与 <code>LABMON_ACCEL=mps</code>。</li>
-        <li><b>本地工作盘与历史转送</b>：<code>WorkDisk</code> 限速仅扫 <code>data_root</code>（不跟随软链与 Windows 目录联接），<code>disk_gate</code> 达停放线只停放行不杀任务；主机页「预览清理缓存」只清理 <code>.tmp/{cache,jobs}</code> 且须勾选确认，绝不碰 <code>projects/</code>；看板下发的 <code>hist_shared.json</code> 仅喂资源估计与估时，与公平份额和盘统计隔离。</li>
+        <li>独立主机可限制 CPU、内存和显存。桌面程序占用显卡时会暂停向这张卡派新任务。</li>
+        <li>原生 Windows 可以用 <code>install-worker-task.ps1</code> 常驻。Apple Silicon 上的 MPS 任务默认独占逻辑卡。</li>
+        <li>本地工作盘默认剩余不到 20 GiB 时提醒，不到 10 GiB 时暂停接新。预览清理只针对缓存，保留项目目录。</li>
+        <li>共享给指定成员后，已有公共目录只读。新增内容放进独立子目录，撤回默认等在跑任务结束。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#原生-windows-worker-常驻计划任务">deploy.md「原生 Windows Worker 常驻计划任务」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md">worker.md</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#原生-windows-worker-常驻计划任务不依赖-wsl2">deploy.md「原生 Windows Worker 常驻计划任务」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md">workbench.md</a></p>
     </div></details>
   </div>
 
   <!-- 保活 -->
   <div class="algo" id="a-ka">
-    <h3>保活与保活守护<span class="tag">keepalive · fleet_guard.sh</span></h3>
-    <p class="prose">GPU 长时间空着的服务器会被平台释放，所以空卡要跑占卡保活进程（多卡机逐卡管理：<b>闲哪张保哪张</b>）。自用主机与借来的主机由 worker 管：有任务要占用的卡停保活、其余闲卡继续保活不闪断、某张闲卡上来别的 GPU 进程仅停该卡让路。组里别人的服务器由看板的保活守护管：开着守护的那台任一闲卡连着空闲满 60 分钟，替这人只给闲卡开保活并确认占卡，有人用哪张就让出哪张。看板登记的保活持续没有 GPU 活动时，守护会复查后重开；这人自己开的保活持续空转、且配置的保活脚本能核实是哪一个进程组时，守护停掉它换成看板保活，核实不了只提醒。重开时旧的停了、新的没开起来，下次探测直接再开，不等一小时。</p>
+    <h3>保活与保活守护</h3>
+    <p class="prose">平台可能回收长期空闲的卡。worker 逐卡保活，训练要用哪张就让出哪张，其余空卡继续保活。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 250" role="img" aria-label="上排 worker：有 GPU 任务或会放行的请求就停保活；都没有、约 30 秒看一次、连续两次 GPU 上没进程才开；开着时 GPU 上有了别的进程就让路。下排保活守护：GPU 连着空闲满 60 分钟就开保活并记下进程组，盯 5 分钟，有别的进程就让出，之后靠每次探测">
@@ -1650,7 +1659,7 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <path class="edge" d="M330,78 H192" marker-end="url(#a10)"/>
           <text class="lbl" x="200" y="108">都没了；连续两次 GPU 上没进程</text>
           <path class="edge" d="M105,92 V122 H660 V94" marker-end="url(#a10)"/>
-          <text class="lbl" x="420" y="138">保活在跑时有了别的 GPU 进程</text>
+          <text class="lbl" x="420" y="138">保活期间有其他 GPU 进程</text>
 
           <text class="m" x="20" y="164">保活守护（组内别人的服务器，开着守护的那台）</text>
           <rect class="node" x="20" y="176" width="170" height="56" rx="6"/>
@@ -1668,15 +1677,11 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
       </div>
       <figcaption>多卡与单卡统一按物理卡逐卡管理（闲哪张保哪张）：部分卡跑任务时仅停目标卡保活，其余闲卡照常保活；任一闲卡出现别的 GPU 进程时只让出对应卡。保活进程一律经 worker 或 <code>ka.sh</code> 停启，不直接 kill。</figcaption>
     </figure>
-    <details><summary>细节：被拉起、看门狗、守护的计时与失败</summary><div class="in">
+    <details><summary>两种保活有什么区别？</summary><div class="in">
       <ul>
-        <li>worker 只在 GPU 请求真会放行时停保活：被临时指令挡住的（暂停、drain、续租截止）、依赖没满足的、等不来的（放不下、缺本地文件、tag 到上限）不算，卡空着时保活照开。</li>
-        <li><b>被拉起</b>：要卡的这段里保活停过又被拉起来，下一轮照样停，再记一条“保活被拉起”事件，写明 <code>ka.sh</code> 记的调用者和找到的看门狗；状态的 <code>kafight</code> 让工作台这台主机出告警，1 小时没再被拉起就消失。</li>
-        <li><b>ka.sh</b>：停启保活的脚本在仓库里（<code>labmon/ka.sh</code>），随 worker 一起发到服务器；支持逐卡 <code>status</code> / <code>running</code> / <code>start &lt;gpu...&gt;</code> / <code>stop &lt;gpu...&gt;</code> 与按卡隔离 PID 文件，认保活与停保活同一条规则，相对路径起的保活也停得掉；停不下来时原因写到标准错误。命令行里照旧带保活脚本的名字，有人 <code>pkill</code> 它就是没了，下次按规则再开。</li>
-        <li><b>停不下来</b>：要卡时 <code>ka.sh stop</code> 连着两分钟没停成，记一条“保活停不下”事件、工作台给你一条告警（多卡标明具体卡号），写明原因；这时照放这张卡（显存按实测扣），推演与 fit 也仅对卡住的卡当保活一直占着，其余正常卡保活照常可回收，worker 每轮再停。</li>
-        <li><b>看门狗认定</b>（<code>watchdogs</code>）：只看 shell 与 python 跑的脚本。确定的：保活的父进程、保活的上级或同一会话里提到保活程序的、提到保活程序又在循环里的。下面在跑程序的（对方的实验队列跑完一批再拉保活）只算可能的，不暂停。自用主机上只记事件，不暂停。出借方自己的保活管理器（如按登记文件拉起保活的 <code>keepalive_control.py</code>）也按脚本内容认，不调用它的让路接口。</li>
-        <li><b>守护</b>：开之前再看一眼 GPU，有任何进程就不开；开后在服务器上起一个小循环，每 20 秒看一次，出现不属于这个进程组的进程就 <code>ka.sh stop</code>。有一次没探到、或两次探测隔了超过 2.5 个间隔就从头计时。没开成的 30 分钟后再试，连着失败只在第一次弹通知。公用池缺省开守护、专用池缺省关。</li>
-        <li><b>空转重开</b>：至少两次探测、相隔 10 分钟以上，每张卡的利用率样本都是零才算空转（多卡时一张有活动就不算）。认看板登记的保活只比登记时记下的进程出生时钟（开机以来的时钟数），不看墙上时钟。重开时停了旧的、新的没开成，下次探测直接再开一次；再不成回到 30 分钟后再试。</li>
+        <li>自用和借用主机由 worker 管理。没有待放行请求且连续两次没发现 GPU 进程时，才启动保活。</li>
+        <li>开启守护的组内主机，默认空闲满 60 分钟才启动保活。头 5 分钟密切检查，之后随例行探测让路。</li>
+        <li>请通过 worker 或 <code>ka.sh</code> 停启保活，避免直接结束进程。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/worker.md#保活">worker.md「保活」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#保活守护">fleet.md「保活守护」</a></p>
     </div></details>
@@ -1684,13 +1689,13 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 续租 -->
   <div class="algo" id="a-renew">
-    <h3>平台操作与四阶段优雅自动续租<span class="tag">renew.py · fleetops</span></h3>
-    <p class="prose">平台上的作业每期 7 天，续租会重启容器并清空本地盘。算力池受管 SCM 常驻主机默认开启四阶段优雅自动续租（S1 软截止控流 → S2 先锁 drain → S3 温和续租 → S4 临期预警 / 优雅停 / 强续保卡），同池默认滚动错峰排空；单台也可设「本期不续」或手动预备续租。平台登录态由主节点自动无感续登，无需手动输验证码。</p>
+    <h3>平台操作与四阶段自动续租</h3>
+    <p class="prose">续租会重启容器并清空本地盘，先把重要文件存到共享盘。池内受管平台主机默认自动续租，临近到期可能中断任务。</p>
     <figure>
       <div class="frame">
-        <svg viewBox="0 0 760 286" role="img" aria-label="上排为算力池 SCM 四阶段优雅自动续租时间线：T-24h S1 软截止控流，T-2h 或自然空闲 S2 先锁 drain，空闲后 S3 温和续租，临期进入 S4 T-60m 预警、T-40m 优雅停可中断任务、T-30m 强续保卡；下排为 5 步平台续租流程：无感自动续登、探测核对、停旧作业、提交克隆、等 ssh 开保活拉 worker">
+        <svg viewBox="0 0 760 286" role="img" aria-label="上排为算力池平台主机四阶段自动续租时间线：T-24h S1 软截止控流，T-2h 或自然空闲 S2 先锁 drain，空闲后 S3 温和续租，临期进入 S4 T-60m 预警、T-40m 尝试停可中断任务、T-30m 强续保卡；下排为 5 步平台续租流程：无感自动续登、探测核对、停旧作业、提交克隆、等 ssh 开保活拉 worker">
           <defs><marker id="a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker></defs>
-          <text class="m" x="20" y="20">算力池 SCM 四阶段优雅自动续租（默认开启，max_draining=1 错峰；未入池他人机默认关闭）</text>
+          <text class="m" x="20" y="20">池内受管平台主机默认自动续租，通常同池错峰排空</text>
           <line class="axis" x1="36" y1="68" x2="726" y2="68"/>
           <circle cx="36" cy="68" r="4" fill="var(--muted)"/><text class="s" x="36" y="52">容器启动</text>
           <text class="s" x="106" y="88">7 天租期</text>
@@ -1718,12 +1723,11 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <rect class="shade-b" x="582" y="56" width="136" height="24" rx="4"/>
           <line class="gate" x1="582" y1="42" x2="582" y2="92"/>
           <text class="lbl-b" x="650" y="36" text-anchor="middle">S4 红线兜底</text>
-          <text class="lbl-b" x="588" y="72" font-size="11">60m预警·40m停·30m强续</text>
-          <text class="s" x="584" y="106">仅停 --stop term/file:</text>
+          <text class="lbl-b" x="588" y="72" font-size="11">60分预警 → 30分强续</text>
+          <text class="s" x="584" y="106">40 分尝试停可中断任务</text>
 
           <circle cx="726" cy="68" r="5" class="dot-bad"/><text class="lbl-b" x="726" y="92" text-anchor="end">到期</text>
-
-          <text class="m" x="20" y="142">统一平台续租 5 步执行（op.json 记进度）</text>
+          <text class="m" x="20" y="142">平台续租的五个步骤</text>
           <rect class="node-p" x="20" y="154" width="128" height="66" rx="6"/>
           <text class="t" x="32" y="178">无感续登</text><text class="s" x="32" y="198">瞬态 1/2/4h 重试</text><text class="s" x="32" y="213">认证错硬熔断</text>
           <rect class="node-p" x="168" y="154" width="138" height="66" rx="6"/>
@@ -1733,25 +1737,21 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <rect class="node-p" x="474" y="154" width="128" height="66" rx="6"/>
           <text class="t" x="486" y="178">提交克隆</text><text class="s" x="486" y="198">等新作业运行</text>
           <rect class="node-r" x="622" y="154" width="128" height="66" rx="6"/>
-          <text class="t" x="634" y="178">等 ssh 善后</text><text class="s" x="634" y="198">开保活、拉 worker</text><text class="s" x="634" y="213">撤 drain 唤醒会话</text>
+          <text class="t" x="634" y="178">等待 SSH</text><text class="s" x="634" y="198">开保活、拉 worker</text><text class="s" x="634" y="213">缺文件暂不放行</text>
           <path class="edge" d="M148,187 H166" marker-end="url(#a11)"/><path class="edge" d="M306,187 H324" marker-end="url(#a11)"/><path class="edge" d="M454,187 H472" marker-end="url(#a11)"/><path class="edge" d="M602,187 H620" marker-end="url(#a11)"/>
-          <text class="lbl-b" x="20" y="250">出错即停在该步并标明状态，不盲目重试；平台操作之间保持人工节奏间隔。</text>
-          <text class="s" x="20" y="270">单台手动预备续租仍沿用 T−24h 截止准入 → 空闲提醒续租；未入池未借用组内他人机严格只读，绝不自动 drain 或强停。</text>
+          <text class="lbl-b" x="20" y="250">新作业已运行但 worker 未恢复时，自用与升格常驻主机可点「继续恢复」。</text>
+          <text class="s" x="20" y="270">若提示「待恢复放行」，先补文件或改清单，再点「恢复放行」。</text>
         </svg>
       </div>
-      <figcaption>续租、换人、关机共用同一套“停作业、提交、等运行”步骤。在跑实验的机器手动续租须勾「已说好」（自用机勾「可以中断」），本地盘 labmon 之外写满 1 GiB 须勾「本地盘可以清空」；算力池温和自动续租在无不可自愈本地依赖（<code>loss.fatal</code>）时默认忽略常规缓存。</figcaption>
+      <figcaption>管理员手动续租前要确认中断影响和本地盘能否清空。操作组员正在跑实验的机器前，先与机主说好。</figcaption>
     </figure>
-    <details><summary>细节：预备续租、本地盘、平台会话、其他平台操作</summary><div class="in">
+    <details><summary>预备续租后，什么时候需要动手？</summary><div class="in">
       <ul>
-        <li><b>预备续租</b>：点了先确认（列出在跑的任务与续租会丢的本地文件），之后对主机下 drain，正在跑的跑完、不再放新的；全部跑完通知“可以续租了”（占位任务不算在跑）。自动预备（到期前 <code>lease_reserve_h</code> 小时，缺省 24）用截止准入：截止是到期前 1 小时，预计时长 ×1.2 赶得上的照常放。这 24 小时里取消预备的，这一期不再自动预备。</li>
-        <li><b>继续恢复</b>　新作业已运行、worker 待恢复时，自用与升格常驻主机可在主机页点“继续恢复”。收起操作结果后仍可用，采集确认恢复后入口自动消失。</li>
-        <li><b>本地盘</b>：worker 算出每个待跑任务 <code>needs=</code> 声明的本地文件能不能自愈（有共享盘主副本就拷、能重算就重算）；有不能自愈的，续租完先 drain 再拉 worker、保持不放行。补好文件或改好清单后，点「恢复放行」。旧页的「取消预备」不能解除这层保护。</li>
-        <li><b>开机以来新写的</b>：续租、关机、换人、换节点清空的是整个容器根盘，不只 <code>/tmp</code>。根盘是有配额的 overlay 时已用就是开机以来写的量；worker 用共享盘扫描那一套限速扫自己的根盘（只进开机后动过的目录，按前三级目录汇总），组内别人的服务器在平常的探测里顺带用 <code>find</code> 扫（只读元数据、最低优先级、限时 60 秒，对方在跑实验照样扫，借用中不扫）。labmon 之外写的（加容器私有的 <code>/dev/shm</code>）到 1 GiB，续租、关机、换人、换节点前要勾确认，确认里写着大头在哪几个目录，要留的先挪到共享盘。借来的主机归还时只删 <code>/tmp/labmon</code>，借用期间我们在别处写的会列在还的确认里。</li>
-        <li><b>核对</b>：在平台上按名字找运行中的作业，作业名、资源池、端口 22→port 都对上才动；克隆只返回配置，不建作业。等作业停下、跑起来时 20 秒查一次，最多等 15 分钟。</li>
-        <li><b>平台会话与无感自动续登</b>：账号全组共用，同一账号只保留一个登录，令牌连着几次操作复用、与平台密码存在一处（macOS 钥匙串，Linux 600 权限的文件，不新增凭据配置）。主节点每 5 小时用只读接口低频探活一次，并在令牌临期（默认提前 12 小时）或检测到掉线（code <code>-2</code>）时自动完成无感续登，管理操作无有效会话时亦按需自动登录一次；按失败类型二分——未配密码、账号认证拒绝、异常短寿令牌与异地高频互踢等确定性错误立即永久硬熔断并推送管理员，而网络超时/5xx/维护页非 JSON/偶发验证码失效等瞬态故障按 <code>1h → 2h → 4h</code>（最多 3 次、总跨度 7 小时）低频指数退避自愈，3 次全败再升级硬熔断，首次瞬态失败无 24h 临期主机时仅页面黄条提示不打扰推送。首页仅对具平台操作权限的管理员在顶栏与主机标题行常驻登录态胶囊（正常在线静默展示，退避/熔断/冷却/手动退出时在顶部展开提示条并提供无验证码一键「重新连接」；平台卡标题行与自动运维抽屉在正常在线态亦保留次要「重新连接」入口），全站无手动补登弹窗与验证码输入框。</li>
-        <li><b>算力池四阶段优雅自动续租与组内自动续租</b>：算力池受管 SCM 常驻主机独立默认开启 <code>[fleet] pool_auto_renew = true</code>（与组内他人机开关 <code>[fleet] auto_renew = false</code> 彻底解耦，并支持按池/单机/单期「本期不续」关闭），具备平台操作许可的管理员可在平台服务器页的统一「自动运维」抽屉（<code>#/hosts/scm/auto</code>，宽屏右侧滑出、窄屏底部升起）直接开关与调整窗口（<code>auto_renew_h = 24h</code>、<code>auto_renew_drain_h = 2h</code>、<code>force_warn_min = 60m</code>、<code>grace_stop_min = 40m</code>、<code>force_renew_min = 30m</code>，保存后原子写回 <code>hosts.toml</code> 并免重启热生效）。算力池 SCM 主机按 <b>S1 软截止控流</b>（下发 <code>deadline = end - drain_h</code>，单卡超长任务仅预警不再提前 23 小时冻死整机）→ <b>S2 原子先锁 <code>drain</code></b>（自然空闲快车道或到期前 <code>drain_h</code> 必先落盘 <code>drain</code> 锁新任务防抢跑竞态，登录失效未到硬排空时自动安全解挂）→ <b>S3 温和自动续租与善后</b>（无不可自愈本地依赖 <code>loss.fatal</code> 时默认忽略容器根盘常规缓存，续租后自动拉起 worker、撤 <code>drain</code>/<code>deadline</code> 并发 <code>renew_ready:</code> 唤醒实验会话）→ <b>S4 撞红线兜底</b>（60m 预警 → 40m 仅向已声明 <code>--stop term</code>/<code>file:</code> 的阻塞任务发优雅停干净重排绝不打断 <code>boundary</code> → 30m 强续保卡记 <code>auto_force_renew</code> 审计）；同池默认按 <code>max_draining = 1</code> 滚动错峰排空（临期红线豁免防掉卡），<code>host_can_hold</code> 过滤临期机避免多卡预约踩坑。未入池未借用组内他人机严格只读，绝不自动下发 <code>deadline</code>/<code>drain</code> 或发优雅停。</li>
-        <li><b>异常停机自动核对与拉起</b>：<code>[fleet] auto_recover</code> 默认关闭（同样在组内「自动运维」抽屉内开关并配置失联门槛与冷却分钟，免重启热生效）；开启后覆盖清单里登记着的（关了机的已删掉登记）、存有克隆配置的受管主机（支持单台切换「不自动拉起」豁免）。仅当主机 SSH 连续失联满门槛（连续 ≥ 2 轮探测失败且 ≥ 3 分钟）时，主节点用有效登录态只读查 1 次平台作业列表核对：作业仍在运行/排队中则判定为 SSH 抖动/限流，加 30 分钟冷却不动平台；确认已停机则按克隆配置走唯一提交流程重新开机（自用、算力池常驻与借用机拉起 worker，未入池未借用组内他人机只拉起保活），记 <code>auto_recover</code> 审计并通知持有人与管理员（已加入共有算力池的服务器同样仅通知管理员不再打扰普通持有人，持有人即管理员时自动去重）。登录态失效绝不自动登录只推紧急告警；同次掉线最多尝试 1 次、失败即熔断转人工，与人工操作和自动续租共用串行锁。</li>
-        <li><b>其他平台操作</b>：与平台核对（只读，更新开机参数与各池规格空位；发现本人自有未登记运行中作业时，内网管理员可在核对列表一键「纳管到本机」写入自用主机并自动拉起 worker，服务端严格校验归属、严禁纳管他人作业）、关机（停作业并从清单删掉这台的登记，开机参数、事件与用量留着）、开机（只在池里「+ 开新的」，专用/公用池配额按 GPU 卡数核算并联动平台实测余量——配额满隐藏、平台余量为 0 置灰禁用，支持按所选规格选择单容器 GPU 卡数并二次核对配额与余量，端口优先沿用这人上次关掉的那台）、换人（停旧与开新连成一步，免得停旧之后被别人占走；与开机一样可选同池各规格/物理节点）、换节点（同人同池先停后开换到另一个规格，新节点重新登记并给新连接命令）、开保活，都在组内服务器抽屉里，一次一台。</li>
+        <li>手动点「预备续租」会立即暂停接新，等在跑任务结束后提醒你续租。自动控流默认提前 24 小时开始，短任务仍可跑到排空前。</li>
+        <li>默认提前 2 小时排空，控流期间自然空闲可提前排空。距到期 60 分钟时预警，剩 40 分钟时尝试停止可中断任务，剩 30 分钟时强续可能中断其他任务。</li>
+        <li>新作业已运行但 worker 没起来时，自用与升格常驻主机可点「继续恢复」，不会重开作业。收起回执后仍可操作。借用机等采集恢复。</li>
+        <li>显示「待恢复放行」时，先补齐本地文件或改清单，再点「恢复放行」。「取消预备」不能解除保护。</li>
+        <li>管理员可为单台选「本期不续」。组内非池主机的自动续租和异常停机自动拉起需要单独开启。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#平台续租">workbench.md「平台续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#续租">fleet.md「续租」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#平台登录态低频探活与无感自动续登">「平台登录态低频探活与无感自动续登」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/fleet.md#关机开机换人与换节点">「关机、开机、换人与换节点」</a></p>
     </div></details>
@@ -1759,8 +1759,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- 掉线 -->
   <div class="algo" id="a-down">
-    <h3>掉线判定<span class="tag">health.link_step</span></h3>
-    <p class="prose">连不上至少 2 次、持续 150 秒才算掉线（工作台每分钟探一次，约第 4 次连不上时判；项目看板缺省 2 分钟一次，约第 3 次），网络抖一下不报；之后连上一次就算恢复。工作台主机、组内服务器、项目页用的是同一条规则。</p>
+    <h3>掉线判定</h3>
+    <p class="prose">常驻主机连续至少两次连不上，且从首次失败起已满 150 秒，才判掉线。再连通一次就恢复。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 170" role="img" aria-label="工作台每分钟一次探测：中间单独一次连不上不算掉线；之后连着连不上，满 150 秒时判掉线；再连上一次就算恢复">
@@ -1782,12 +1782,10 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
       </div>
       <figcaption>判定发生在满 150 秒后的第一次探测：工作台是第 4 次连不上时（图），项目看板缺省 2 分钟采集一次，是第 3 次（约 4 分钟）。正在做平台操作（续租、换人、关机）的主机连不上是预期的，不算掉线。</figcaption>
     </figure>
-    <details><summary>细节：掉线的原因、本机不在内网</summary><div class="in">
+    <details><summary>掉线时先查什么？</summary><div class="in">
       <ul>
-        <li><b>原因</b>：按主机清单的 <code>lease_days</code>（从容器启动时间算）与 <code>platform</code>（掉线时探一下能否打开）给：租期到了、平台本身打不开、或平台能打开而这台连不上（作业多半被平台停掉）。掉线、恢复、换了新容器都记进事件。</li>
-        <li><b>本机不在内网</b>（电脑带出去用）：最近 3 分钟 ssh 连上过、之后没有连不上就算在内网，不试连；有连不上时才先试平台网页端口、再并发试各主机。离线期间不连 ssh、不报掉线，页面沿用离开前的数据（日志多久没更新、一直没进度行这类按旧数据算不准的告警也不报；在内网、只是某台探针没读成时同样），要连网的操作直接提示“回到内网再操作”；服务器上的 worker 与实验不受影响。</li>
-        <li><b>worker 慢不算不在</b>：连得上、状态却超过 3 分钟没更新时，看板顺带看 worker 进程还在不在（同一条 ssh 读 <code>worker.pid</code> 的命令行）。进程在就是这一轮慢（如推演跑了几分钟）：显示黄色「worker 慢」，不自动拉起、不替换（替换也要等它这一轮跑完）；worker 那边整轮超过 60 秒会在 worker.log 记一行各阶段耗时。进程不在才是红色「worker 不在」，标了 <code>worker = "auto"</code> 的由看板拉起。worker 慢、或清单刚搬到这台（池落机、撤离、整条↔共享切换）状态还没跟上时，它的车道照样算在管，不报 <code>lock_dead</code>、也不当成登记没了收起。</li>
-        <li><b>连接</b>：所有 ssh 走 ControlMaster 复用（<code>ControlPersist=15m</code>），每个 sshd 只保持一条长连接；服务器对短时间大量新连接限流，会失联约 10 分钟。</li>
+        <li>先看租期和平台状态，再检查网络。正在续租、换人或关机时，预期中的短暂断开不计掉线。</li>
+        <li>主机能连通但 worker 状态过旧时，先查「记录」确认 worker 是否还在运行，避免重复启动。</li>
       </ul>
       <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/workbench.md#连通内网与租期">workbench.md「连通、内网与租期」</a></p>
     </div></details>
@@ -1795,8 +1793,8 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
   <!-- Colab 临时主机 -->
   <div class="algo" id="a-ephemeral">
-    <h3>Colab 临时主机与个人额度<span class="tag">colab_launch · ephemeral.py</span></h3>
-    <p class="prose">Google Colab 等临时 GPU / TPU 实例没有入站 SSH、不挂实验室共享盘，最长运行 24 小时就会回收。现行主力路径通过 <code>labmon colab launch worker</code> 下发轻量 zipapp，在远端以临时 Agent 双向长轮询运行统一的 <code>labmon/worker/</code>，完整支持 <code>labmon queue *</code>、并行 <code>par=</code>、跨主机依赖、失败热停保修与秒级远程停机释放；已有单进程可用最薄 30 秒 Push（<code>launch attach</code> / <code>labmon_ephemeral.py</code>）兜底，纯内网看板可经本机 <code>labmon colab relay</code> 中继上报。CU 余额、Drive 空间与在线实例仅本人可见，不计入课题组公平份额，看板绝不托管 Google 凭据。</p>
+    <h3>Colab 临时主机与个人额度</h3>
+    <p class="prose">临时实例用你的个人额度，不占实验室份额。默认用 <code>labmon colab launch worker</code> 启动队列，由临时 Agent 主动连接看板。</p>
     <figure>
       <div class="frame">
         <svg viewBox="0 0 760 242" role="img" aria-label="Colab 临时主机架构：主力经 labmon colab launch worker 下发轻量 zipapp 运行统一 worker 并以临时 Agent 双向长轮询连看板，支持完整 queue 命令、失败保修与秒级远程停机；兜底通道为 attach 30 秒 HTTPS Push 与纯内网本机 colab relay；产物存 Google Drive，看板负责 180s TTL 结转、24h 提醒、本人 CU 与 Drive 摘要及 labmon wait 唤醒">
@@ -1812,29 +1810,29 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
 
           <rect class="node-o" x="18" y="120" width="222" height="54" rx="6"/>
           <text class="t" x="32" y="142">兜底：attach / 内网 relay</text>
-          <text class="s" x="32" y="162">补挂单进程 30s Push · 纯内网本机中继</text>
+          <text class="s" x="32" y="162">单进程每 30 秒上报 · 本机中继</text>
 
           <rect class="band" x="18" y="184" width="222" height="44" rx="6"/>
           <text class="t" x="32" y="204">Google Drive 云盘</text>
           <text class="s" x="32" y="220">数据、checkpoint、artifact_dir</text>
 
           <rect class="node-k" x="316" y="18" width="214" height="210" rx="6"/>
-          <text class="t" x="330" y="42">看板 ephemeral.py</text>
+          <text class="t" x="330" y="42">看板</text>
           <text class="s" x="330" y="64">· 预换 25h 单机单项目临时令牌</text>
           <text class="s" x="330" y="84">· 长期 client.token 不离本机</text>
-          <text class="s" x="330" y="104">· 不写 hosts.toml · 不污染 disk.py</text>
-          <text class="s" x="330" y="124">· 180s 无心跳自动结转 failed</text>
+          <text class="s" x="330" y="104">· 临时主机单独统计</text>
+          <text class="s" x="330" y="124">· 失联时在跑任务记失败</text>
           <text class="s" x="330" y="144">· 24h 琥珀参考线与 22h 提醒</text>
-          <text class="s" x="330" y="164">· 按 CU 速率收紧空转告警（5/8/10m）</text>
-          <text class="s" x="330" y="184">· 网页一键停止 → unassign 止损</text>
-          <text class="s" x="330" y="204">· 独立 SQLite usage 记 30 天用量</text>
+          <text class="s" x="330" y="164">· 按 CU 费率提醒空转</text>
+          <text class="s" x="330" y="184">· 网页停止并释放实例</text>
+          <text class="s" x="330" y="204">· 汇总近期个人用量</text>
 
           <rect class="node-r" x="562" y="18" width="180" height="210" rx="6"/>
           <text class="t" x="576" y="42">统一视图与控制</text>
           <text class="s" x="576" y="66">· #/hosts/colab 独立页</text>
           <text class="s" x="576" y="88">· #/colab 右侧管理抽屉</text>
           <text class="s" x="576" y="110">· 本人 CU 订阅 FIFO 推算</text>
-          <text class="s" x="576" y="132">· Drive 走势与清空回收站</text>
+          <text class="s" x="576" y="132">· Drive 用量与趋势</text>
           <text class="s" x="576" y="154">· 完整 labmon queue *</text>
           <text class="s" x="576" y="176">· labmon wait --job 唤醒</text>
           <text class="s" x="576" y="198">· 仅本人可见，不占组份额</text>
@@ -1849,33 +1847,27 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
           <path class="edge" d="M530,118 H560" marker-end="url(#a13)"/>
         </svg>
       </div>
-      <figcaption>主力路径直接复用 <code>labmon/worker/</code> 提供完整队列、并行与跨主机依赖（不另写第二套调度器），不接管文件传输或源码同步；已有单进程可用 <code>attach</code> 补挂，纯内网看板可走本机 <code>labmon colab relay</code> 中继。</figcaption>
+      <figcaption>已有单进程可用 <code>attach</code> 补挂上报。纯内网看板可经本机 <code>labmon colab relay</code> 中继。</figcaption>
     </figure>
-    <details><summary>细节：配额、启动链、失败保修、阶段标注与云盘防呆</summary><div class="in">
+    <details><summary>临时实例何时需要处理？</summary><div class="in">
       <ul>
-        <li><b>鉴权与配额</b>：主力 <code>launch worker</code> 由本机调 <code>POST /api/ephemeral/register</code> 预换绑定单台单项目的 25h 受限临时 Agent 令牌（长期 <code>client.token</code> 不离本机，失败自动吊销）；Push 兜底复用项目令牌。单项目最多 5 台同时在线，不入 <code>hosts.toml</code>。</li>
-        <li><b>本机启动链与内网中继</b>：只用带超时的短 <code>colab exec</code>，不前台附着长连接。<code>launch worker</code> 通过 <code>workerctl.worker_zipapp_bytes</code> 将纯标准库 <code>labmon/worker/</code>、<code>probe.py</code> 与 <code>labmon_agent.py</code> 打包为轻量 zipapp 写到容器本地盘 <code>/tmp/labmon</code> 启动（状态与队列锁一律放本地盘，不依赖 Drive FUSE 锁），完整支持 <code>labmon queue ls/add/rm/move/par/new/kill/retry/log</code>、<code>par=</code>、跨主机 <code>after=</code> 与 <code>--keep-vm</code> 交棒待命；<code>keepalive</code> 每 5 分钟短 exec 保活并每 15 分钟顺带同步 CU/Drive。纯内网无公网入口看板可用 <code>labmon colab relay</code> 在本机每 30 秒中继上报（令牌不下发远端）。</li>
-        <li><b>延迟释放与失败热停保修</b>：短跑免 Drive 模式传 <code>--unassign-delay 300</code>，退出后先上报终态唤醒 <code>labmon wait</code>，留宽限期给本机拉产物，超时自动 <code>runtime.unassign()</code> 兜底；高难抢规格传 <code>--fail-grace 900</code>，非零退出先保活报 <code>failed</code>，期内可经 <code>labmon queue retry</code> 原地修 bug 续跑，网页点「停止实例」立即止损。</li>
-        <li><b>运行阶段标注（<code>phase</code>）</b>：统一支持 <code>provisioning</code> / <code>staging</code> / <code>running</code> / <code>postprocess</code> / <code>grace</code>（支持 <code>--phase</code> 与日志行首 <code>PHASE &lt;phase&gt;</code>），非 <code>running</code> 暂停 <code>noprogress</code> 与 ETA 推演；<code>postprocess</code> 提供 20 分钟硬上限 <code>gpu_idle</code> 豁免，超时立即恢复告警防空烧。</li>
-        <li><b>终态收起、超时与防僵尸</b>：正常释放标 <code>released: true</code> 留 1 小时记录不告警；180 秒无心跳判 <code>down</code>，残留任务结转 <code>failed</code> 发 <code>host_down</code>（留 24 小时记录，可网页点「清除」或 <code>labmon colab cleanup</code>）。在线实例画 24h 琥珀参考线并在 22h 预警；同名换新实例按 SQLite <code>usage</code> 表回填近期已完成记录，跨实例空窗画中性灰「已关机/无实例」。</li>
-        <li><b>个人 CU、Drive 与边缘入口</b>：<code>labmon colab sync</code> 同步 CU 余额、消耗速率与 Drive 空间（支持月度订阅 FIFO 逆序推算各期到期日，过期快照自动弱化速率与活跃数防误导）；<code>--drive-root</code> 强制校验独立挂载点防误写本地盘，<code>storage[]</code> 仅用 <code>statvfs</code> 不污染实验室共享盘；看板配置 <code>[server].ephemeral_urls</code> 时自动按「海外边缘 → 公网入口」保序拼接。</li>
+        <li>同一项目最多同时在线 5 台。主通道只下发绑定单机单项目的临时令牌，个人 Google 凭据留在本机。</li>
+        <li>满 22 小时或任务预计跨过 24 小时参考线时，尽快把产物保存到 Drive。实例也可能提前结束。</li>
+        <li>默认 180 秒收不到心跳会判失联，未结束的任务记失败。先核对云端实际状态和日志再重跑。</li>
+        <li>在「主机 → Colab」查余额和实例。用 <code>labmon colab sync</code> 更新余额与云盘摘要，任务结束后确认实例已释放。</li>
       </ul>
-      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机213">api.md「推模式临时主机」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
+      <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/api.md#推模式临时主机与个人-colab-额度213281">api.md「推模式临时主机」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/deploy.md#tx公网入口与看门狗">deploy.md「海外边缘反代」</a><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/colab.md">skills/lab-experiments/colab.md</a></p>
     </div></details>
   </div>
 </section>
 
 <section id="bounds">
   <h2>labmon 不做的事</h2>
-  <p class="prose">这些是有意不做的，碰了会出事：</p>
   <ul class="edges">
-    <li><b>不抢占在跑的任务</b>暂停、drain、截止都只挡新的放行；要停正在跑的只有 <code>pause --now</code>、借用的“现在停”，按登记的停法停。</li>
-    <li><b>内存闸门只停放行</b>被 cgroup 杀掉比等一会儿代价大得多，所以撞线只停放行、不杀任务。</li>
-    <li><b>不直接 kill 保活</b>保活只经 worker 或 <code>ka.sh</code> 停启。</li>
-    <li><b>未开账号的别人服务器只读</b>例外只有保活守护、平台操作、手动借用，都由管理员点了才动；在跑实验的那台要勾“已说好”。已开账号组员机仅自动接入持有人本人调度，不动已有实验与自开保活。本地盘路径只在平常探测里顺带读元数据，不在对方盘上写。</li>
-    <li><b>平台只做像人的操作</b>不反复登录、不连刷列表、平台操作出错停在那一步不自动重试；自动续登遇确定性错误立即硬熔断、遇瞬态网络/5xx 故障仅按 <code>1h → 2h → 4h</code> 最多低频自愈 3 次、短时间异地互踢自动冷却/熔断；共用账号只留一个登录。</li>
-    <li><b>单机清单不替你挪任务</b>登记到单台主机的清单绑定该机，剪行、追加由实验会话做；交给共享清单（算力池 <code>pool</code> / <code>pool:&lt;id&gt;</code>，或同盘域 <code>domain</code>）的由领它的各台逐行认领，去处由各台开跑时定。</li>
-    <li><b>不冗余扫盘</b>共享盘用量只有一处在扫，自己数元数据操作限速；临时文件放容器的 <code>/tmp</code>（独立机放 <code>data_root/.tmp</code>）。</li>
+    <li><b>暂停不抢卡</b>普通暂停、排空和内存保护只挡新任务。强制续租、主动停止等操作仍可能中断任务。</li>
+    <li><b>组内机器按权限操作</b>未开账号的组员机默认只监控。借用或手动续租正在跑实验的机器前，管理员要先和机主说好。</li>
+    <li><b>不代管代码和数据</b>实验会话准备环境与文件。容器本地盘放缓存，重要日志和结果放持久存储。</li>
+    <li><b>不自动搬单机清单</b>要让多台主机分担任务，请用算力池或同盘域共享清单。</li>
   </ul>
   <p class="src">规则：<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#只守真会出事的规则">AGENTS.md「只守真会出事的规则」</a></p>
 </section>
@@ -1891,6 +1883,6 @@ labmon worker add 29 /root/data1/alice/proj jobs/a6000.txt --project proj [--par
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/scheduler.md">docs/scheduler.md</a>：跨项目调度为什么这样设计、改动记录</li>
     <li><a href="https://github.com/SmallSpider0/labmon-open/blob/main/skills/lab-experiments/SKILL.md">skills/lab-experiments/SKILL.md</a>：实验会话的做法；<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md">AGENTS.md</a>：改 labmon 本身的规则</li>
   </ul>
-  <div>本页源文件 <a href="https://github.com/SmallSpider0/labmon-open/blob/main/docs/intro.html">docs/intro.html</a>，内容随当前源码版本维护。改了用户看得到的功能或关键算法的 PR 同步改它，由把改动落到 main 的 agent 核对该 HTML 与同一版本源码、文档一致（<a href="https://github.com/SmallSpider0/labmon-open/blob/main/AGENTS.md#项目介绍页">AGENTS.md「项目介绍页」</a>）。</div>
+  <div>本页内容随当前源码版本维护。</div>
 </footer>
 </div>
