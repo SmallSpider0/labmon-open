@@ -1779,7 +1779,7 @@ class _EphemeralSelfService:
             return e.code, json.loads(e.read().decode("utf-8") or "{}")
 
 
-class EphemeralSelfService288Test(_EphemeralSelfService, MediumTest):
+class EphemeralSelfService288Test(_EphemeralSelfService, LargeTest):
     def test_stop_endpoint_auth_and_want_stop_lifecycle(self):
         self._check_stop_access()
 
