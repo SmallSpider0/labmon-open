@@ -517,7 +517,7 @@ document.addEventListener("click", e => {
   }
   const rb = e.target.closest?.("[data-renew]");
   if (rb && LANOFF()) return noNet(e, rb);
-  if (rb) { if (rb.disabled) return; rb.disabled = true; POP = null; return renewAct(rb.dataset.renew, rb.dataset.host); }
+  if (rb) { if (rb.disabled) return; rb.disabled = true; POP = null; return renewAct(rb.dataset.renew, rb.dataset.host, rb.dataset.t); }
   if (e.target.closest?.("[data-side]")) {
     document.body.classList.toggle("mini"); ST.set("mini", document.body.classList.contains("mini")); hideTip();
     render(false); return;

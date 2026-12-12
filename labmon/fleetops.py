@@ -1321,6 +1321,8 @@ def run_sync(cfg: dict, cli: P.Client | None, password: Callable[[str], str] = P
                 continue
             d = from_detail({"workTaskRoleVOList": roles, "poolName": j.get("poolName"), "createTime": j.get("createTime")})
             found[s["id"]] = (j, d)
+            if C.is_scm_slot(s):
+                R.confirm_running(C.fleet_host_id(s) or s["id"], j)
             if j not in running:
                 running.append(j)
 
@@ -1675,7 +1677,8 @@ def _adopt_unlisted(job_id: str, account: str, host_id: str | None, label: str |
 
     target_label = custom_label or f"{target_id}（自用）"
     # 新增与恢复旧条目都可能在替换文件后的审计写入阶段失败。锁内按原字节回滚，避免再次依赖审计库。
-    with C.HOSTS_LOCK:
+    # 登记清理会调用 renew.forget，与 worker 恢复回调保持主机锁在前的顺序。
+    with R._host_lock(target_id), C.HOSTS_LOCK:
         path = C.hosts_file()
         original = path.read_bytes()
         try:
@@ -1818,12 +1821,21 @@ def find_old(cli: P.Client, s: dict, human: Callable[[], None]) -> tuple[dict | 
     return latest, None, True
 
 
-def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float) -> None:
+def stop_job(r: _Run, cli: P.Client, key: str, j: dict, name: str, wait_s: float, poll: float, *, hid: str | None = None) -> None:
     """停掉平台上的作业 j、等它停下（每 poll 秒按名字查一次列表，最多 wait_s 秒）。续租与换人、关机共用。
     进度记进 op.json 这一台（key）：stop_sent（停止请求已发）→ stopped（确认停下）。"""
     r.human()
     _srv(key, stop_sent=True)
-    cli.stop(j["id"])
+    created = R.begin(hid, j) if hid else None
+    try:
+        cli.stop(j["id"])
+    except (P.Refused, P.AuthError):
+        # 仅停旧接口本身明确拒绝才撤销；后续查列表失效时，停止请求可能已执行。
+        if hid:
+            if created is not None:
+                R.abort(hid, created)
+            _srv(key, stop_sent=False)
+        raise
     _until(lambda: not any(x.get("id") == j["id"] and _running(x) for x in _named_jobs(cli, name)), "停下", wait_s, poll)
     _srv(key, stopped=True)
 
@@ -2197,6 +2209,7 @@ def recover_pending_worker(h: dict, sid: str, marker: dict, start_worker: Callab
         return result if result[0] else (1, str(exc))
 
 
+@R._serialized
 def _preserve_held(hid: str, *, pending: bool) -> None:
     """旧容器的不可自愈依赖在新容器里扫不到，二次续租仍须先挡住再拉 worker。"""
     def merge(st: dict[str, Any]) -> None:
@@ -2213,8 +2226,7 @@ def _preserve_held(hid: str, *, pending: bool) -> None:
         loss = frozen.get("loss") or {}
         if not prior.get("fatal") and not loss.get("fatal"):
             raise P.PlatformError("缺少保持不放行的依赖记录，请先核对本地文件")
-        frozen["loss"] = {**loss, **{k: list(dict.fromkeys([*prior.get(k, []), *loss.get(k, [])]))
-                                     for k in ("fatal", "dirs")}}
+        frozen["loss"] = R._protected_loss(prior, loss)
     if (R.state()["res"].get(hid) or {}).get("state") == "held":
         R._update(merge)
 
@@ -2307,9 +2319,7 @@ def run_renew(cfg: dict, cli: P.Client | None, ids: list[str], ack: Container[st
                 _srv(sid, stopped=True)
                 r.step("作业已被平台停掉，跳过")
             else:
-                if scm_slot:
-                    R.begin(hid)                         # 停旧作业前记下本地文件依赖，续租后据此决定放不放行
-                stop_job(r, cli, sid, j, name, wait_s, poll)
+                stop_job(r, cli, sid, j, name, wait_s, poll, hid=hid if scm_slot else None)
                 r.step(f"{_created(j)} 创建的已停")
             r.human()
             new = submit_job(r, cli, sid, c, name, s["pool"], wait_s, poll)
@@ -2666,8 +2676,7 @@ def _forget_id(sid: str) -> None:
     for name in ("auto_renew.json", "auto_recover.json"):
         if F.state_file(name).exists():
             F.edit_state(name, lambda d: [v.pop(sid, None) for v in d.values() if isinstance(v, dict)])
-    if any(sid in v for v in R.state().values() if isinstance(v, dict)):
-        R._update(lambda st: [v.pop(sid, None) for v in st.values() if isinstance(v, dict)])
+    R.forget(sid)
     _clear_stopped(sid)
 
 
@@ -3665,7 +3674,7 @@ def _send_grace_stops(pending_jobs: list[tuple[str, dict]], hid: str, hc: dict, 
 
 
 def _renew_grace_stop(candidate: _Candidate, sid: str, hid: str, label: str, now: float, ar: dict, e_host: dict | None,
-                      hosts_cfg: dict, drain_s: float, *, use_ovr: R.Override, grace_stop_fn: _Stop | None, out: list[str]) -> bool:
+                      hosts_cfg: dict, drain_s: float, *, rst: dict, use_ovr: R.Override, grace_stop_fn: _Stop | None, out: list[str]) -> bool:
     """处理本期尚未发过优雅停的任务。缺少能力或排空失败时返回 True，跳过当前主机。"""
     left, end, s, _, _, _, _ = candidate
     if F.worker_fresh(e_host):
@@ -3701,7 +3710,7 @@ def _renew_grace_stop(candidate: _Candidate, sid: str, hid: str, label: str, now
                 cur_ovrs = st_obj.get("overrides") or []
                 locked_gs_now = False
                 if not any(isinstance(o, dict) and o.get("kind") == "drain" for o in cur_ovrs):
-                    ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now)
+                    ok_dr, _ = R.lock_drain(hid, end, reason="grace_stop", ovr=use_ovr, drain_s=drain_s, t=now, expected=rst)
                     if not ok_dr:
                         log(f"续租优雅停 {label}：下发 drain 锁失败，本轮暂不发优雅停")
                         return True
@@ -3753,7 +3762,7 @@ def _gentle_renew(cfg: dict, candidate: _Candidate, sid: str, hid: str, label: s
         cur_res = (rst.get("res") or {}).get(hid) or {}
         if not has_drain_ovr or cur_res.get("mode") != "drain":
             dr_reason = "deadline_reached" if left <= drain_s else "idle_fast"
-            ok_dr, _ = R.lock_drain(hid, end, reason=dr_reason, ovr=use_ovr, drain_s=drain_s, t=now)
+            ok_dr, _ = R.lock_drain(hid, end, reason=dr_reason, ovr=use_ovr, drain_s=drain_s, t=now, expected=rst)
             if not ok_dr:
                 log(f"自动续租 {label}：下发 drain 锁失败，本轮暂不发起续租")
                 return False
@@ -3873,7 +3882,7 @@ def auto_renew_tick(cfg: dict | None = None, hosts: list[dict] | None = None, *,
         if is_scm and grace_win_s > force_s and left <= grace_win_s and not is_idle:
             e_host = hosts_by_id.get(hid)
             skip_host = _renew_grace_stop(candidate, sid, hid, label, now, ar, e_host, hosts_cfg, drain_s,
-                                          use_ovr=use_ovr, grace_stop_fn=grace_stop_fn, out=out)
+                                          rst=rst, use_ovr=use_ovr, grace_stop_fn=grace_stop_fn, out=out)
             if skip_host:
                 continue
 
