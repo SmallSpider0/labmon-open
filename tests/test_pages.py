@@ -7,7 +7,6 @@ node 只起一个进程，所有断言跑完后把结果以 JSON 回给这里，
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -21,32 +20,35 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HERE = os.path.join(ROOT, "tests")
-os.environ.setdefault("LABMON_NO_NOTIFY", "1")
-os.environ.setdefault("LABMON_NO_KEYCHAIN", "1")
-os.environ.setdefault("LABMON_LAN", "on")
-os.environ.setdefault("LABMON_HOSTS", os.path.join(HERE, "_no_user_hosts.toml"))
 for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from tests.fixtures import isolated  # noqa: E402
+from tests.sizes import LargeTest, SmallTest  # noqa: E402
 from labmon import collect as C  # noqa: E402
 from pages import preview  # noqa: E402
 from pages import snapshots as S  # noqa: E402
 
-NODE = shutil.which("node")
+NODE = "node"
 SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
 
 
-class PagesTest(unittest.TestCase):
+class PagesTest(LargeTest):
     """渲染一次、node 跑一次，结果按分组分到各测试方法。"""
+
+    REQUIRES = frozenset({"node"})
 
     @classmethod
     def setUpClass(cls):
-        if not NODE:
-            raise unittest.SkipTest("没有 node，页面的行为测试跳过")
+        super().setUpClass()
+        # 在 setUpClass 内也走统一隔离，避免直接跑本文件时 S.auth_cases()/users.view 读到本机生产 state
+        class _ClassScope:
+            addCleanup = staticmethod(cls.addClassCleanup)
+        isolated(_ClassScope(), lan="on")
         t0 = time.time()
-        cls.tmp = tempfile.TemporaryDirectory()
-        w = cls.tmp.name
+        cls.render_dir = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        w = cls.render_dir
         # 用恶意快照渲染：数据里带 </script> 与 <!--，页面必须仍只有一个 <script>；脚本本身与数据无关（第一行 let D 由桩替换）
         C.write_page("overview.html", S.overview_evil(), Path(w, "overview.html"), title="调度总览")
         C.write_page("page.html", S.project_evil(), Path(w, "page.html"), title="题" + S.BAD)
@@ -74,10 +76,14 @@ class PagesTest(unittest.TestCase):
         cls.results = json.loads(r.stdout)
         cls.elapsed = time.time() - t0
 
-    @classmethod
-    def tearDownClass(cls):
-        if getattr(cls, "tmp", None):
-            cls.tmp.cleanup()
+    def setUp(self):
+        self.root = isolated(self, lan="on")
+
+    def _run_node(self, js, payload):
+        return subprocess.run(
+            [NODE, "-e", js], input=json.dumps(payload), cwd=ROOT,
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
 
     def _group(self, g):
         rows = [x for x in self.results if x["g"] == g]
@@ -285,46 +291,7 @@ class PagesTest(unittest.TestCase):
         self.assertEqual(dead, [], f"页面引用了未在 help.js 定义的微提示 key：{dead}")
         self.assertEqual(orphan, [], f"help.js 中存在未被页面引用的孤儿微提示 key：{orphan}")
 
-        # 校验 HELP_TIPS 中的 deep 字段均指向有效的 HELP_DEEP_SPECS，且对应 sec/userSec 章节包含该展开块，
-        # 同时校验全仓所有手写 data-help-go + data-help-deep 链接与目标章节匹配，且 help.js 不再跳新标签打开 intro.html（#769）
-        dm = re.search(r"const HELP_DEEP_SPECS\s*=\s*\{(.*?)\n\};", help_src, re.S)
-        self.assertIsNotNone(dm, "help.js 缺少 HELP_DEEP_SPECS 定义")
-        deep_ids = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", dm.group(1), re.M))
-        used_deeps = set(re.findall(r'\bdeep:\s*"([a-zA-Z0-9_]+)"', m.group(1)))
-        self.assertEqual(sorted(used_deeps - deep_ids), [], f"HELP_TIPS.deep 引用了不存在的展开规格：{sorted(used_deeps - deep_ids)}")
-        sec_deeps = {}
-        sm = re.search(r"const HELP_SECTIONS\s*=\s*\[(.*?)\n\];", help_src, re.S)
-        self.assertIsNotNone(sm, "help.js 缺少 HELP_SECTIONS 定义")
-        for blk in re.split(r"\n  \{\n", sm.group(1)):
-            im = re.search(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', blk, re.M)
-            if not im:
-                continue
-            dsm = re.search(r'\bdeeps:\s*\[([^\]]*)\]', blk)
-            sec_deeps[im.group(1)] = set(re.findall(r'"([a-zA-Z0-9_]+)"', dsm.group(1))) if dsm else set()
-        for tip_blk in re.split(r"\n  (?=[a-zA-Z0-9_]+\s*:\s*\{)", m.group(1)):
-            km = re.match(r"\s*([a-zA-Z0-9_]+)\s*:\s*\{", tip_blk)
-            dkm = re.search(r'\bdeep:\s*"([a-zA-Z0-9_]+)"', tip_blk)
-            if not km or not dkm:
-                continue
-            dk = dkm.group(1)
-            for field in ("sec", "userSec"):
-                fm = re.search(rf'\b{field}:\s*"([a-zA-Z0-9_]+)"', tip_blk)
-                if fm:
-                    sid = fm.group(1)
-                    self.assertTrue(
-                        dk == "full" or dk in sec_deeps.get(sid, set()),
-                        f"HELP_TIPS.{km.group(1)}.{field}={sid} 缺少对应的展开块 {dk}",
-                    )
-        for p in sorted((pkg / "overview_js").glob("*.js")):
-            src = p.read_text(encoding="utf-8")
-            for sid, dk in re.findall(r'data-help-go="([a-zA-Z0-9_]+)"[^>]*data-help-deep="([a-zA-Z0-9_]+)"', src):
-                self.assertIn(sid, sec_deeps, f"{p.name} 的 data-help-go 指向不存在的章节：{sid}")
-                self.assertTrue(
-                    dk == "full" or dk in sec_deeps[sid],
-                    f"{p.name} 的 data-help-go={sid} 缺少展开块 data-help-deep={dk}",
-                )
-        self.assertNotIn("helpIntroLink", help_src, "help.js 不得再保留跳出独立页面的 helpIntroLink")
-        self.assertNotRegex(help_src, r'href="[^"]*intro\.html', "help.js 不得再生成跳去 intro.html 的外链")
+        self._assert_help_deep_links(pkg, help_src, m.group(1))
 
         # 校验项目页 page.js 的 PAGE_HELP_TIPS 双向匹配（零死 key、零孤儿 key，#769）
         page_js = (pkg / "page.js").read_text(encoding="utf-8")
@@ -361,6 +328,48 @@ class PagesTest(unittest.TestCase):
         agents = Path(ROOT, "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("help.js", agents, "AGENTS.md 审查清单未写入同步核对 help.js 的约束")
 
+    def _assert_help_deep_links(self, pkg, help_src, tips):
+        # 校验 HELP_TIPS 中的 deep 字段均指向有效的 HELP_DEEP_SPECS，且对应 sec/userSec 章节包含该展开块，
+        # 同时校验全仓所有手写 data-help-go + data-help-deep 链接与目标章节匹配，且 help.js 不再跳新标签打开 intro.html（#769）
+        dm = re.search(r"const HELP_DEEP_SPECS\s*=\s*\{(.*?)\n\};", help_src, re.S)
+        self.assertIsNotNone(dm, "help.js 缺少 HELP_DEEP_SPECS 定义")
+        deep_ids = set(re.findall(r"^\s{2}([a-zA-Z0-9_]+)\s*:\s*\{", dm.group(1), re.M))
+        used_deeps = set(re.findall(r'\bdeep:\s*"([a-zA-Z0-9_]+)"', tips))
+        self.assertEqual(sorted(used_deeps - deep_ids), [], f"HELP_TIPS.deep 引用了不存在的展开规格：{sorted(used_deeps - deep_ids)}")
+        sec_deeps = {}
+        sm = re.search(r"const HELP_SECTIONS\s*=\s*\[(.*?)\n\];", help_src, re.S)
+        self.assertIsNotNone(sm, "help.js 缺少 HELP_SECTIONS 定义")
+        for blk in re.split(r"\n  \{\n", sm.group(1)):
+            im = re.search(r'^\s+id:\s*"([a-zA-Z0-9_]+)"', blk, re.M)
+            if not im:
+                continue
+            dsm = re.search(r'\bdeeps:\s*\[([^\]]*)\]', blk)
+            sec_deeps[im.group(1)] = set(re.findall(r'"([a-zA-Z0-9_]+)"', dsm.group(1))) if dsm else set()
+        for tip_blk in re.split(r"\n  (?=[a-zA-Z0-9_]+\s*:\s*\{)", tips):
+            km = re.match(r"\s*([a-zA-Z0-9_]+)\s*:\s*\{", tip_blk)
+            dkm = re.search(r'\bdeep:\s*"([a-zA-Z0-9_]+)"', tip_blk)
+            if not km or not dkm:
+                continue
+            dk = dkm.group(1)
+            for field in ("sec", "userSec"):
+                fm = re.search(rf'\b{field}:\s*"([a-zA-Z0-9_]+)"', tip_blk)
+                if fm:
+                    sid = fm.group(1)
+                    self.assertTrue(
+                        dk == "full" or dk in sec_deeps.get(sid, set()),
+                        f"HELP_TIPS.{km.group(1)}.{field}={sid} 缺少对应的展开块 {dk}",
+                    )
+        for p in sorted((pkg / "overview_js").glob("*.js")):
+            src = p.read_text(encoding="utf-8")
+            for sid, dk in re.findall(r'data-help-go="([a-zA-Z0-9_]+)"[^>]*data-help-deep="([a-zA-Z0-9_]+)"', src):
+                self.assertIn(sid, sec_deeps, f"{p.name} 的 data-help-go 指向不存在的章节：{sid}")
+                self.assertTrue(
+                    dk == "full" or dk in sec_deeps[sid],
+                    f"{p.name} 的 data-help-go={sid} 缺少展开块 data-help-deep={dk}",
+                )
+        self.assertNotIn("helpIntroLink", help_src, "help.js 不得再保留跳出独立页面的 helpIntroLink")
+        self.assertNotRegex(help_src, r'href="[^"]*intro\.html', "help.js 不得再生成跳去 intro.html 的外链")
+
     def test_u3b_source_contract(self):
         """#690 U3b / #736 静态源码契约：唯一 aiOnboardPrompt/aiPromptBox、共享盘与 Drive 共用唯一存储组件、无网页直建项目后端写接口。"""
         pkg = Path(ROOT, "labmon")
@@ -392,57 +401,24 @@ class PagesTest(unittest.TestCase):
         for tok in ("aiOnboardPrompt", "aiPromptBox", "storageBar", "storageTrendSvg", "storageOverviewCard", "colabDriveSec"):
             self.assertIn(tok, concepts, f"docs/concepts.md 漏登记 {tok}")
 
-    def test_drive_only_colab_upstream_to_frontend_e2e(self):
-        """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
-        from labmon import ephemeral as EP
+    def _colab_view(self, base_snap):
         from labmon import users as U
 
-        now = float(S.NOW)
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d}):
-            EP.save_colab(
-                "alice",
-                {
-                    "drive": {
-                        "remote": "gdrive",
-                        "total_gb": 100.0,
-                        "used_gb": 45.5,
-                        "trash_gb": 3.5,
-                        "free_gb": 54.5,
-                        "scan": {
-                            "at": now - 120,
-                            "scope": "full",
-                            "projects": {"proj-a": 20.0},
-                            "shared": {"datasets": 5.0},
-                            "other_drive_gb": 17.0,
-                            "trashed_gb": 3.5,
-                        },
-                    }
-                },
-                t=now,
-            )
-            cv = EP.colab_view("alice")
-            self.assertIsNotNone(cv, "仅保存 Drive 额度时服务端 colab_view 不得返回 None")
-            self.assertEqual(cv["drive"]["used_gb"], 45.5)
-            self.assertEqual(EP.colab_sig("alice")[0], "file")
+        ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
+        base_snap["my_colab"] = None
+        with mock.patch.object(U, "user_hosts", return_value=[]):
+            acc = U.access(ident, base_snap)
+            viewed = U.view(ident, base_snap, acc)
+            me_obj = U.me(ident, "lan")
+        return viewed, me_obj
 
-            ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
-            base_snap = S.overview()
-            base_snap["my_colab"] = None
-            with mock.patch.object(U, "user_hosts", return_value=[]):
-                acc = U.access(ident, base_snap)
-                viewed = U.view(ident, base_snap, acc)
-                me_obj = U.me(ident, "lan")
-            self.assertIsNotNone(viewed.get("my_colab"), "users.view 必须为仅含 Drive 额度的本人注入 my_colab")
-            self.assertEqual(viewed["my_colab"]["drive"]["total_gb"], 100.0)
-            self.assertEqual(EP.get_colab("alice")["drive"]["used_gb"], 45.5)
-
-            # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 存储块（初始 ME 不带 colab，由 viewed.my_colab 注入）
-            ov_js = Path(self.tmp.name, "overview.js")
-            snap_f = Path(d, "viewed.json")
-            me_f = Path(d, "me.json")
-            snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
-            me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
-            js_check = r"""
+    def _render_colab(self, viewed, me_obj, checks):
+        ov_js = self.render_dir / "overview.js"
+        snap_f = self.root / "viewed.json"
+        me_f = self.root / "me.json"
+        snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
+        me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
+        js_check = r"""
 const fs = require("fs");
 const {mkCtx, run, leak} = require("./tests/pages/dom.js");
 const src = fs.readFileSync(process.argv[1], "utf8");
@@ -452,54 +428,73 @@ const C = mkCtx(src, snap, {hash: "#/hosts/colab", filename: "overview.js", me})
 run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
 const html = C.document.getElementById("view").innerHTML;
 if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
+""" + checks
+        return subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", cwd=ROOT, timeout=30)
+
+    def test_drive_only_colab_upstream_to_frontend_e2e(self):
+        """回归（#736 Codex P2）：真实 save_colab(仅 drive) → colab_view → users.view 注入 my_colab → 前端 syncColabFromSnap 与渲染不清空。"""
+        from labmon import ephemeral as EP
+
+        now = float(S.NOW)
+        EP.save_colab(
+            "alice",
+            {
+                "drive": {
+                    "remote": "gdrive",
+                    "total_gb": 100.0,
+                    "used_gb": 45.5,
+                    "trash_gb": 3.5,
+                    "free_gb": 54.5,
+                    "scan": {
+                        "at": now - 120,
+                        "scope": "full",
+                        "projects": {"proj-a": 20.0},
+                        "shared": {"datasets": 5.0},
+                        "other_drive_gb": 17.0,
+                        "trashed_gb": 3.5,
+                    },
+                }
+            },
+            t=now,
+        )
+        cv = EP.colab_view("alice")
+        self.assertIsNotNone(cv, "仅保存 Drive 额度时服务端 colab_view 不得返回 None")
+        self.assertEqual(cv["drive"]["used_gb"], 45.5)
+        self.assertEqual(EP.colab_sig("alice")[0], "file")
+
+        viewed, me_obj = self._colab_view(S.overview())
+        self.assertIsNotNone(viewed.get("my_colab"), "users.view 必须为仅含 Drive 额度的本人注入 my_colab")
+        self.assertEqual(viewed["my_colab"]["drive"]["total_gb"], 100.0)
+        self.assertEqual(EP.get_colab("alice")["drive"]["used_gb"], 45.5)
+
+        # 注入真实前端渲染与 syncColabFromSnap()，确认轮询同步后不清空 Drive 存储块（初始 ME 不带 colab，由 viewed.my_colab 注入）
+        r = self._render_colab(viewed, me_obj, r"""
 if (!run(C, "ME.colab && ME.colab.drive && ME.colab.drive.used_gb === 45.5")) throw new Error("syncColabFromSnap 清空了 ME.colab.drive");
 if (!html.includes("45.5<small> / 100 GiB</small>") || !html.includes("全盘扫描") || !html.includes("回收站占用 <b>3.5 GiB</b>")) {
   throw new Error("页面未渲染真实上游注入的 Drive 存储块");
 }
-"""
-            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", timeout=30)
-            self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
+""")
+        self.assertEqual(r.returncode, 0, f"真实上游 Drive-only 端到端渲染失败：\n{r.stderr}")
 
     def test_colab_subscription_upstream_to_frontend_e2e(self):
         """#742：真实 save_colab(subscription + balance) → colab_view → users.view → 前端精确批次与订阅表单交互。"""
         from labmon import ephemeral as EP
-        from labmon import users as U
 
         now = float(time.time())
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"LABMON_STATE": d}):
-            EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}}, t=now)
-            EP.save_colab("alice", {"balance": 145.0, "rate": 2.5}, t=now)
-            cv = EP.colab_view("alice")
-            self.assertIsNotNone(cv)
-            self.assertEqual(cv["subscription"]["grant_day"], 15)
-            self.assertEqual(len(cv["lots"]), 2)
-            self.assertFalse(cv["pre_open"])
+        EP.save_colab("alice", {"subscription": {"grant_day": 15, "monthly_cu": 100.0, "start_date": None}}, t=now)
+        EP.save_colab("alice", {"balance": 145.0, "rate": 2.5}, t=now)
+        cv = EP.colab_view("alice")
+        self.assertIsNotNone(cv)
+        self.assertEqual(cv["subscription"]["grant_day"], 15)
+        self.assertEqual(len(cv["lots"]), 2)
+        self.assertFalse(cv["pre_open"])
 
-            ident = U.Ident(name="alice", role="user", scopes=frozenset({"read", "project", "account"}), via="session", key="k1")
-            base_snap = S.overview()
-            base_snap["generated"] = now
-            base_snap["my_colab"] = None
-            with mock.patch.object(U, "user_hosts", return_value=[]):
-                acc = U.access(ident, base_snap)
-                viewed = U.view(ident, base_snap, acc)
-                me_obj = U.me(ident, "lan")
-            self.assertIsNotNone(viewed.get("my_colab"))
+        base_snap = S.overview()
+        base_snap["generated"] = now
+        viewed, me_obj = self._colab_view(base_snap)
+        self.assertIsNotNone(viewed.get("my_colab"))
 
-            ov_js = Path(self.tmp.name, "overview.js")
-            snap_f = Path(d, "viewed.json")
-            me_f = Path(d, "me.json")
-            snap_f.write_text(json.dumps(viewed, ensure_ascii=False), encoding="utf-8")
-            me_f.write_text(json.dumps(me_obj, ensure_ascii=False), encoding="utf-8")
-            js_check = r"""
-const fs = require("fs");
-const {mkCtx, run, leak} = require("./tests/pages/dom.js");
-const src = fs.readFileSync(process.argv[1], "utf8");
-const snap = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-const me = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-const C = mkCtx(src, snap, {hash: "#/hosts/colab", filename: "overview.js", me});
-run(C, "ACC.at.me = 1; ACC.me = ME; ACC.colabUsageLoad = true; syncColabFromSnap(); render(true);");
-const html = C.document.getElementById("view").innerHTML;
-if (leak(html)) throw new Error("leak: " + JSON.stringify(leak(html)));
+        r = self._render_colab(viewed, me_obj, r"""
 if (!html.includes("额度到期") || !html.includes("按月度订阅推算：每月 <b>15</b> 日发放 <b>100</b> CU")) {
   throw new Error("页面未渲染月度订阅摘要");
 }
@@ -521,9 +516,8 @@ if (!afterErrHtml.includes("每月发放日须为 1–31 的整数")) throw new 
 if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"') || !afterErrHtml.includes('value="2026-02-01"')) {
   throw new Error("校验失败重绘后订阅表单草稿被清空或覆盖");
 }
-"""
-            r = subprocess.run([NODE, "-e", js_check, str(ov_js), str(snap_f), str(me_f)], capture_output=True, text=True, encoding="utf-8", timeout=30)
-            self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")
+""")
+        self.assertEqual(r.returncode, 0, f"真实上游 Colab 订阅端到端渲染失败：\n{r.stderr}")
 
     def test_overview_profiles_snapshot_contract(self):
         """#690 U2 + S5：全档案快照覆盖 CAP_PROFILES 全部 10 类主机，且各工作台快照主机均带合法 caps 与 tags。"""
@@ -603,7 +597,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "const st=run(w, 'workDiskAlertState(D.hosts[0])');\n"
             "console.log(JSON.stringify({st, hasWarn: out.includes('1 台接近软配额'), hasCls: out.includes('class=\"fs warn\"'), hasAlert: out.includes('接近软配额 100 GiB')}));\n"
         )
-        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        p = self._run_node(js, {"html": src, "ov": ov})
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         self.assertEqual(res["st"]["kind"], "quota")
@@ -662,7 +656,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "  hasSplitOpt: drw.includes('<option value=\"sys_wk\">单独列出（sys_wk/）</option>') && drw.includes('<option value=\"\">默认（公共）</option>'),\n"
             "}));\n"
         )
-        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        p = self._run_node(js, {"html": src, "ov": ov})
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         for k, val in res.items():
@@ -713,7 +707,7 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
             "  noMeStillPub: h2.includes('共享盘上暂无本人目录') && h2.includes('公共资源 70.0 GiB') && h2.includes('其他已用 430 GiB') && !h2.includes('本人（公共）'),\n"
             "}));\n"
         )
-        p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov_u": ov_u, "ov_no_me": ov_no_me, "me": me_u}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        p = self._run_node(js, {"html": src, "ov_u": ov_u, "ov_no_me": ov_no_me, "me": me_u})
         self.assertEqual(p.returncode, 0, p.stderr)
         res = json.loads(p.stdout.strip())
         for k, val in res.items():
@@ -722,8 +716,54 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
     def test_shared_claimers_upstream_returned_host_e2e(self):
         """#906 真实上游集成断言：collect._hosts 产出的 pool 伪主机、池成员、已归还 rhd 与池外借用机喂给 page.html 后，
         表头仅计现役池外借用机、绝不把已归还/不在 D.hosts 的历史机计入 +N外部，悬停弹窗精准区分三类标签。"""
-        from labmon import config as CFG
         now = 1793600000.0
+        snap = self._shared_claimers_snapshot(now)
+        # 验证上游 collect._hosts 对已归还主机产出 pool_map={}（无 pool_id 且 caps.pool=None）
+        rhd = next(h for h in snap["hosts"] if h["id"] == "srv-old-ret")
+        self.assertTrue(rhd.get("returned"))
+        self.assertIsNone((rhd.get("caps") or {}).get("pool"))
+        self.assertNotIn("pool_id", rhd)
+        snap["groups"] = [{"id": "g1", "label": "实验组", "color": "#2f6fdd", "total": 4, "done": 3, "running": 1, "failed": 0, "queued": 0, "ratios": []}]
+        snap["lanes"] = [{
+            "id": "ps/jobs/s.txt", "label": "车道 1", "queue": "s.txt", "host": "pool:shared", "shared": "shared",
+            "pool": True, "type": "gpu_queue", "par": 4, "running_n": 1, "total": 4, "done": 3, "failed": 0,
+            "unfinished": 1, "alive": True, "managed": True, "stale": False,
+        }]
+        snap["jobs"] = [
+            {"id": "j_new", "lane": "ps/jobs/s.txt", "group": "g1", "status": "running", "start_ts": now - 1800, "eta_ts": now + 1800, "est_min": 60, "dur_min": 60, "host": "srv-new"},
+            {"id": "j_ret", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 14400, "end_ts": now - 10800, "est_min": 60, "actual_min": 60, "host": "srv-old-ret"},
+            {"id": "j_gone", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 18000, "end_ts": now - 14400, "est_min": 60, "actual_min": 60, "host": "srv-old-gone"},
+            {"id": "j_ext", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 7200, "end_ts": now - 3600, "est_min": 60, "actual_min": 60, "host": "srv-ext"},
+        ]
+        page_html = C.render_page("page.html", snap, title=snap["title"])
+        src = SCRIPT.findall(page_html)[0]
+        js = (
+            "const fs = require('fs'), {mkCtx, run} = require('./tests/pages/dom.js');\n"
+            "const inp = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const ctx = mkCtx(inp.src, inp.snap, {filename: 'page-upstream.js'});\n"
+            "run(ctx, 'EV = {occ: {}, host: {}, lane: {}}; render(); TL.v = {a: -21600, b: 7200}; drawTimeline();');\n"
+            "const head = run(ctx, 'poolHeadText(hostOf(\"pool:shared\"))');\n"
+            "const cl = run(ctx, 'sharedClaimers(hostOf(\"pool:shared\")).map(x => ({hid: x.hid, external: x.external, historical: x.historical, tag: x.tag}))');\n"
+            "const tl = ctx.document.getElementById('tlbox').innerHTML;\n"
+            "console.log(JSON.stringify({head, cl, tl}));\n"
+        )
+        p = self._run_node(js, {"src": src, "snap": snap})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        self.assertEqual(res["head"], "共有算力池 +借 组员乙")
+        self.assertNotIn("外部", res["head"])
+        by_id = {x["hid"]: x for x in res["cl"]}
+        self.assertEqual((by_id["srv-new"]["external"], by_id["srv-new"]["historical"], by_id["srv-new"]["tag"]), (False, False, ""))
+        self.assertEqual((by_id["srv-ext"]["external"], by_id["srv-ext"]["historical"], by_id["srv-ext"]["tag"]), (True, False, "（池外借用）"))
+        self.assertEqual((by_id["srv-old-ret"]["external"], by_id["srv-old-ret"]["historical"], by_id["srv-old-ret"]["tag"]), (False, True, "（已归还）"))
+        self.assertEqual((by_id["srv-old-gone"]["external"], by_id["srv-old-gone"]["historical"], by_id["srv-old-gone"]["tag"]), (False, True, "（历史主机）"))
+        self.assertIn("srv-old-ret（已归还）：完成 1", res["tl"])
+        self.assertIn("srv-old-gone（历史主机）：完成 1", res["tl"])
+        self.assertNotIn("srv-old-ret（池外", res["tl"])
+        self.assertNotIn("srv-old-gone（池外", res["tl"])
+
+    def _shared_claimers_snapshot(self, now):
+        from labmon import config as CFG
         h_pool = CFG._norm_host({"id": "pool:shared", "label": "共有算力池", "pool": True})
         h_new = CFG._norm_host({"id": "srv-new", "label": "srv-new", "ssh": "u@h1"})
         h_ret = CFG._norm_host({"id": "srv-old-ret", "label": "srv-old-ret", "ssh": "u@h2", "returned": CFG.fmt_time(now - 7200)})
@@ -751,152 +791,108 @@ if (!afterErrHtml.includes('value="99"') || !afterErrHtml.includes('value="500"'
                 mock.patch.object(C, "_owner_can_see_pool", return_value=True), \
                 mock.patch.object(C.FO, "busy_ops", return_value={}):
             C._hosts(cfg, probes, False, {"hosts": []}, snap, {}, [], Path(td), now)
-        # 验证上游 collect._hosts 对已归还主机产出 pool_map={}（无 pool_id 且 caps.pool=None）
-        rhd = next(h for h in snap["hosts"] if h["id"] == "srv-old-ret")
-        self.assertTrue(rhd.get("returned"))
-        self.assertIsNone((rhd.get("caps") or {}).get("pool"))
-        self.assertNotIn("pool_id", rhd)
-        snap["groups"] = [{"id": "g1", "label": "实验组", "color": "#2f6fdd", "total": 4, "done": 3, "running": 1, "failed": 0, "queued": 0, "ratios": []}]
-        snap["lanes"] = [{
-            "id": "ps/jobs/s.txt", "label": "车道 1", "queue": "s.txt", "host": "pool:shared", "shared": "shared",
-            "pool": True, "type": "gpu_queue", "par": 4, "running_n": 1, "total": 4, "done": 3, "failed": 0,
-            "unfinished": 1, "alive": True, "managed": True, "stale": False,
-        }]
-        snap["jobs"] = [
-            {"id": "j_new", "lane": "ps/jobs/s.txt", "group": "g1", "status": "running", "start_ts": now - 1800, "eta_ts": now + 1800, "est_min": 60, "dur_min": 60, "host": "srv-new"},
-            {"id": "j_ret", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 14400, "end_ts": now - 10800, "est_min": 60, "actual_min": 60, "host": "srv-old-ret"},
-            {"id": "j_gone", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 18000, "end_ts": now - 14400, "est_min": 60, "actual_min": 60, "host": "srv-old-gone"},
-            {"id": "j_ext", "lane": "ps/jobs/s.txt", "group": "g1", "status": "done", "start_ts": now - 7200, "end_ts": now - 3600, "est_min": 60, "actual_min": 60, "host": "srv-ext"},
-        ]
-        page_html = C.render_page("page.html", snap, title=cfg["title"])
-        src = SCRIPT.findall(page_html)[0]
-        js = (
-            "const fs = require('fs'), {mkCtx, run} = require('./tests/pages/dom.js');\n"
-            "const inp = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
-            "const ctx = mkCtx(inp.src, inp.snap, {filename: 'page-upstream.js'});\n"
-            "run(ctx, 'EV = {occ: {}, host: {}, lane: {}}; render(); TL.v = {a: -21600, b: 7200}; drawTimeline();');\n"
-            "const head = run(ctx, 'poolHeadText(hostOf(\"pool:shared\"))');\n"
-            "const cl = run(ctx, 'sharedClaimers(hostOf(\"pool:shared\")).map(x => ({hid: x.hid, external: x.external, historical: x.historical, tag: x.tag}))');\n"
-            "const tl = ctx.document.getElementById('tlbox').innerHTML;\n"
-            "console.log(JSON.stringify({head, cl, tl}));\n"
-        )
-        p = subprocess.run([NODE, "-e", js], input=json.dumps({"src": src, "snap": snap}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        res = json.loads(p.stdout.strip())
-        self.assertEqual(res["head"], "共有算力池 +借 组员乙")
-        self.assertNotIn("外部", res["head"])
-        by_id = {x["hid"]: x for x in res["cl"]}
-        self.assertEqual((by_id["srv-new"]["external"], by_id["srv-new"]["historical"], by_id["srv-new"]["tag"]), (False, False, ""))
-        self.assertEqual((by_id["srv-ext"]["external"], by_id["srv-ext"]["historical"], by_id["srv-ext"]["tag"]), (True, False, "（池外借用）"))
-        self.assertEqual((by_id["srv-old-ret"]["external"], by_id["srv-old-ret"]["historical"], by_id["srv-old-ret"]["tag"]), (False, True, "（已归还）"))
-        self.assertEqual((by_id["srv-old-gone"]["external"], by_id["srv-old-gone"]["historical"], by_id["srv-old-gone"]["tag"]), (False, True, "（历史主机）"))
-        self.assertIn("srv-old-ret（已归还）：完成 1", res["tl"])
-        self.assertIn("srv-old-gone（历史主机）：完成 1", res["tl"])
-        self.assertNotIn("srv-old-ret（池外", res["tl"])
-        self.assertNotIn("srv-old-gone（池外", res["tl"])
+        return snap
 
     def test_fleet_gpu_quota_upstream_to_frontend_e2e(self):
         """#903 真实上游集成断言：由 fleetview.view() 与 fleetops._pools_data() 产出真实 quota/avail_gpus/exhausted，喂给前端渲染器验证 4 卡占满与余量归零联动。"""
-        from labmon import collect, fleet as F, fleetops as FO, fleetview as FV, state as ST
+        ov_full, ov_zero = self._quota_overviews()
+        src = C.render_page("overview.html", ov_full)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w1=mkCtx(m[1], payload.ovFull, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+            "const h1=w1.document.getElementById('view').innerHTML;\n"
+            "const g1=run(w1, 'givePicker(\"NEWBIE\")');\n"
+            "const w2=mkCtx(m[1], payload.ovZero, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+            "const h2=w2.document.getElementById('view').innerHTML;\n"
+            "const g2=run(w2, 'givePicker(\"NEWBIE\")');\n"
+            "const nd2=run(w2, 'newDrawer(\"pool-priv\")');\n"
+            "console.log(JSON.stringify({\n"
+            "  fullQuotaText: h1.includes('专用池已占 4 / 4 卡（1 台）'),\n"
+            "  fullBadge: h1.includes('>已满</span>'),\n"
+            "  fullNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h1),\n"
+            "  fullNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g1),\n"
+            "  zeroDisabled: /<button type=\"button\" class=\"fc add\" disabled aria-disabled=\"true\"/.test(h2),\n"
+            "  zeroReason: h2.includes('节点/池余量已满，需先关机或换人'),\n"
+            "  zeroNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h2),\n"
+            "  zeroNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g2),\n"
+            "  zeroNoNewDrw: /data-kind=\"open\" data-pool=\"pool-priv\"[^>]*disabled/.test(nd2),\n"
+            "}));\n"
+        )
+        p = self._run_node(js, {"html": src, "ovFull": ov_full, "ovZero": ov_zero})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"端到端断言失败 {k}: {res}")
+
+    def _quota_overviews(self):
+        from labmon import fleet as F, fleetops as FO, fleetview as FV, state as ST
         from tests.fixtures import fleet_cfg
         from tests.pages import snapshots as SN
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": os.path.join(td, "no_hosts.toml")}):
-            cfg = fleet_cfg(
-                servers=[
-                    {"id": "srv-4g", "holder": "ALICE", "job": "ALICE", "pool": "pool-priv", "ssh": "u@198.51.100.1", "port": 15151},
-                ],
-                private_pools=["pool-priv"],
-                private_max=4,
-                public_max=2,
-            )
-            sample4 = {"t": SN.NOW, "state": "job", "gpus": [{"i": k, "util": 40, "used": 2000, "total": 24000} for k in range(4)]}
-            ST.save_json(F.state_file("state.json"), {
-                "srv-4g": {"last": SN.NOW, "sample": sample4},
-            })
-            clone4 = {"taskName": "ALICE", "poolId": "p1", "cloneTaskRoleVOList": [{"specificationId": "s4", "allocatedQuantity": 4, "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]}]}
-            ST.save_json(F.state_file("boot.json"), {
-                "srv-4g": {"pool": "pool-priv", "holder": "ALICE", "job": "ALICE", "gpu": 4, "clone": clone4, "t": SN.NOW - 60},
-            })
-            ST.save_json(F.state_file("pools.json"), {
-                "t": SN.NOW - 30,
-                "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": []}},
-            })
-            fv_full = FV.view([], t=SN.NOW, cfg=cfg)
-            pools_full = FO._pools_data(cfg)
-            self.assertEqual(fv_full["quota"]["private"], 4)
-            self.assertEqual(fv_full["quota"]["private_servers"], 1)
-            self.assertEqual(fv_full["servers"][0]["gpus"], 4)
-            self.assertEqual(pools_full["pool-priv"]["avail_gpus"], 0)
-            self.assertTrue(pools_full["pool-priv"]["exhausted"])
+        cfg = fleet_cfg(
+            servers=[
+                {"id": "srv-4g", "holder": "ALICE", "job": "ALICE", "pool": "pool-priv", "ssh": "u@198.51.100.1", "port": 15151},
+            ],
+            private_pools=["pool-priv"],
+            private_max=4,
+            public_max=2,
+        )
+        sample4 = {"t": SN.NOW, "state": "job", "gpus": [{"i": k, "util": 40, "used": 2000, "total": 24000} for k in range(4)]}
+        ST.save_json(F.state_file("state.json"), {
+            "srv-4g": {"last": SN.NOW, "sample": sample4},
+        })
+        clone4 = {"taskName": "ALICE", "poolId": "p1", "cloneTaskRoleVOList": [{"specificationId": "s4", "allocatedQuantity": 4, "cloneTaskHostPortDTOList": [{"containerPort": "22", "hostPort": "15151"}]}]}
+        ST.save_json(F.state_file("boot.json"), {
+            "srv-4g": {"pool": "pool-priv", "holder": "ALICE", "job": "ALICE", "gpu": 4, "clone": clone4, "t": SN.NOW - 60},
+        })
+        ST.save_json(F.state_file("pools.json"), {
+            "t": SN.NOW - 30,
+            "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": []}},
+        })
+        fv_full = FV.view([], t=SN.NOW, cfg=cfg)
+        pools_full = FO._pools_data(cfg)
+        self.assertEqual(fv_full["quota"]["private"], 4)
+        self.assertEqual(fv_full["quota"]["private_servers"], 1)
+        self.assertEqual(fv_full["servers"][0]["gpus"], 4)
+        self.assertEqual(pools_full["pool-priv"]["avail_gpus"], 0)
+        self.assertTrue(pools_full["pool-priv"]["exhausted"])
 
-            # 场景 B：仅 1 台 1 卡机（配额 1/4 未满），但平台所有规格 quantityAvailable == 0
-            sample1 = {"t": SN.NOW, "state": "job", "gpus": [{"i": 0, "util": 40, "used": 2000, "total": 24000}]}
-            ST.save_json(F.state_file("state.json"), {
-                "srv-4g": {"last": SN.NOW, "sample": sample1},
-            })
-            ST.save_json(F.state_file("pools.json"), {
-                "t": SN.NOW - 30,
-                "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": [
-                    {"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 0, "specificationAmount": 4},
-                ]}},
-            })
-            fv_zero = FV.view([], t=SN.NOW, cfg=cfg)
-            pools_zero = FO._pools_data(cfg)
-            self.assertEqual(fv_zero["quota"]["private"], 1)
-            self.assertEqual(pools_zero["pool-priv"]["avail_gpus"], 0)
-            self.assertTrue(pools_zero["pool-priv"]["exhausted"])
+        # 场景 B：仅 1 台 1 卡机（配额 1/4 未满），但平台所有规格 quantityAvailable == 0
+        sample1 = {"t": SN.NOW, "state": "job", "gpus": [{"i": 0, "util": 40, "used": 2000, "total": 24000}]}
+        ST.save_json(F.state_file("state.json"), {
+            "srv-4g": {"last": SN.NOW, "sample": sample1},
+        })
+        ST.save_json(F.state_file("pools.json"), {
+            "t": SN.NOW - 30,
+            "pools": {"pool-priv": {"id": "p1", "hosts": ["192.0.2.1"], "specs": [
+                {"specificationId": "s1", "specificationName": "priv-1GPU", "quantityAvailable": 0, "specificationAmount": 4},
+            ]}},
+        })
+        fv_zero = FV.view([], t=SN.NOW, cfg=cfg)
+        pools_zero = FO._pools_data(cfg)
+        self.assertEqual(fv_zero["quota"]["private"], 1)
+        self.assertEqual(pools_zero["pool-priv"]["avail_gpus"], 0)
+        self.assertTrue(pools_zero["pool-priv"]["exhausted"])
 
-            def _ov_with(fv_part, pools_part):
-                ov = SN.overview()
-                ov["fleet"]["quota"] = fv_part["quota"]
-                ov["fleet"]["servers"] = fv_part["servers"]
-                ov["fleet"]["mine"] = fv_part["mine"]
-                ov["fleet"]["ops"]["pools"] = pools_part
-                ov["fleet"]["ops"]["pools_t"] = SN.NOW - 30
-                return ov
+        def _ov_with(fv_part, pools_part):
+            ov = SN.overview()
+            ov["fleet"]["quota"] = fv_part["quota"]
+            ov["fleet"]["servers"] = fv_part["servers"]
+            ov["fleet"]["mine"] = fv_part["mine"]
+            ov["fleet"]["ops"]["pools"] = pools_part
+            ov["fleet"]["ops"]["pools_t"] = SN.NOW - 30
+            return ov
 
-            ov_full = _ov_with(fv_full, pools_full)
-            ov_zero = _ov_with(fv_zero, pools_zero)
-            src = collect.render_page("overview.html", ov_full)
-            js = (
-                "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
-                "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
-                "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
-                "const w1=mkCtx(m[1], payload.ovFull, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
-                "const h1=w1.document.getElementById('view').innerHTML;\n"
-                "const g1=run(w1, 'givePicker(\"NEWBIE\")');\n"
-                "const w2=mkCtx(m[1], payload.ovZero, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
-                "const h2=w2.document.getElementById('view').innerHTML;\n"
-                "const g2=run(w2, 'givePicker(\"NEWBIE\")');\n"
-                "const nd2=run(w2, 'newDrawer(\"pool-priv\")');\n"
-                "console.log(JSON.stringify({\n"
-                "  fullQuotaText: h1.includes('专用池已占 4 / 4 卡（1 台）'),\n"
-                "  fullBadge: h1.includes('>已满</span>'),\n"
-                "  fullNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h1),\n"
-                "  fullNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g1),\n"
-                "  zeroDisabled: /<button type=\"button\" class=\"fc add\" disabled aria-disabled=\"true\"/.test(h2),\n"
-                "  zeroReason: h2.includes('节点/池余量已满，需先关机或换人'),\n"
-                "  zeroNoOpen: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(h2),\n"
-                "  zeroNoGive: !/data-kind=\"open\" data-pool=\"pool-priv\"/.test(g2),\n"
-                "  zeroNoNewDrw: /data-kind=\"open\" data-pool=\"pool-priv\"[^>]*disabled/.test(nd2),\n"
-                "}));\n"
-            )
-            p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ovFull": ov_full, "ovZero": ov_zero}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            res = json.loads(p.stdout.strip())
-            for k, v in res.items():
-                self.assertTrue(v, f"端到端断言失败 {k}: {res}")
+        return _ov_with(fv_full, pools_full), _ov_with(fv_zero, pools_zero)
 
     def test_fleet_demote_upstream_to_frontend_e2e(self):
         """#901 真实上游集成断言：由真实 hosts.toml + overview._host_entry + fleetview.view + pool.manage_data 产出快照，验证前后端撤回判定 1:1 等价。"""
-        from labmon import caps as CP, collect, config as CF, fleet as F, fleetview as FV, overview as OV, pool as PO, state as ST
+        from labmon import fleet as F, state as ST
         from tests.pages import snapshots as SN
-        with tempfile.TemporaryDirectory() as td:
-            hf = Path(td) / "hosts.toml"
-            sd = Path(td) / "st"
-            sd.mkdir()
-            with mock.patch.dict(os.environ, {"LABMON_STATE": str(sd), "LABMON_HOSTS": str(hf)}):
-                toml_pool = """
+
+        hf = self.root / "hosts.toml"
+        toml_pool = """
 [[hosts]]
 id = "srv-h1"
 label = "91（ALICE）"
@@ -920,264 +916,266 @@ ssh = "u@198.51.100.91"
 port = 15091
 pool = "pool-pub"
 """
-                hf.write_text(toml_pool, encoding="utf-8")
-                ST.save_json(F.state_file("state.json"), {
-                    "srv-h1": {"last": SN.NOW, "sample": {"t": SN.NOW, "state": "idle", "gpus": [{"i": 0, "util": 0, "used": 0, "total": 24000}]}},
-                })
+        hf.write_text(toml_pool, encoding="utf-8")
+        ST.save_json(F.state_file("state.json"), {
+            "srv-h1": {"last": SN.NOW, "sample": {"t": SN.NOW, "state": "idle", "gpus": [{"i": 0, "util": 0, "used": 0, "total": 24000}]}},
+        })
 
-                def _build_ov(running_jobs):
-                    hcfg = next(h for h in CF.active_hosts() if h["id"] == "srv-h1")
-                    pm = CF.pools()
-                    raw_status = {"t": SN.NOW - 5, "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "RTX 4090", "used": 0, "total": 24576, "util": 0}]},
-                                  "running": running_jobs, "waiting": [], "external": []}
-                    e = OV._host_entry(hcfg, {"status": raw_status}, None, False, None, sd, SN.NOW, pool_map=pm)
-                    e["worker_up"] = True
-                    hp = CF.host_pool("srv-h1", pm)
-                    if hp:
-                        e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
-                        CP.attach_caps(e, pool_map=pm)
-                    fv = FV.view([e], t=SN.NOW, cfg=F.conf(hf))
-                    ov = SN.overview()
-                    ov["hosts"] = [e]
-                    ov["regs"] = []
-                    ov["pool"] = PO.tick([e], [], SN.NOW, lan_ok=True, pool_map=pm)
-                    ov["fleet"]["servers"] = fv["servers"]
-                    ov["fleet"]["mine"] = fv["mine"]
-                    opts = PO.manage_data(ov)
-                    return ov, next(h for h in opts["hosts"] if h["id"] == "srv-h1")
+        ov_pooled, opt_pooled = self._demote_overview(hf, [])
+        # 删光算力池后的空闲态与有任务态
+        no_pool = toml_pool.split("[pools.shared]")[0] + "[fleet]\n" + toml_pool.split("[fleet]\n")[1]
+        hf.write_text(no_pool, encoding="utf-8")
+        ov_free, opt_free = self._demote_overview(hf, [])
+        ov_busy, opt_busy = self._demote_overview(hf, [{"project": "proj-a", "name": "j1"}])
+        self.assertEqual(opt_pooled["pool_id"], "shared")
+        self.assertTrue(opt_free["from_fleet"] and opt_free["can_demote"])
+        self.assertTrue(opt_busy["from_fleet"] and not opt_busy["can_demote"])
+        self._assert_demote_controls(ov_pooled, ov_free, ov_busy, opt_free, opt_busy)
 
-                ov_pooled, opt_pooled = _build_ov([])
-                # 删光算力池后的空闲态与有任务态
-                hf.write_text(toml_pool.split("[pools.shared]")[0] + "[fleet]\n" + toml_pool.split("[fleet]\n")[1], encoding="utf-8")
-                ov_free, opt_free = _build_ov([])
-                ov_busy, opt_busy = _build_ov([{"project": "proj-a", "name": "j1"}])
-                self.assertEqual(opt_pooled["pool_id"], "shared")
-                self.assertTrue(opt_free["from_fleet"] and opt_free["can_demote"])
-                self.assertTrue(opt_busy["from_fleet"] and not opt_busy["can_demote"])
+    def _demote_overview(self, hf, running_jobs):
+        from labmon import caps as CP, config as CF, fleet as F, fleetview as FV, overview as OV, pool as PO
+        from tests.pages import snapshots as SN
+        sd = self.root / "state"
+        hcfg = next(h for h in CF.active_hosts() if h["id"] == "srv-h1")
+        pm = CF.pools()
+        raw_status = {"t": SN.NOW - 5, "info": {"gpus": [{"i": 0, "uuid": "G0", "name": "RTX 4090", "used": 0, "total": 24576, "util": 0}]},
+                      "running": running_jobs, "waiting": [], "external": []}
+        e = OV._host_entry(hcfg, {"status": raw_status}, None, False, None, sd, SN.NOW, pool_map=pm)
+        e["worker_up"] = True
+        hp = CF.host_pool("srv-h1", pm)
+        if hp:
+            e["pool_id"], e["pool_label"], e["pool_exclusive"] = hp["id"], hp["label"], bool(hp["exclusive"])
+            CP.attach_caps(e, pool_map=pm)
+        fv = FV.view([e], t=SN.NOW, cfg=F.conf(hf))
+        ov = SN.overview()
+        ov["hosts"] = [e]
+        ov["regs"] = []
+        ov["pool"] = PO.tick([e], [], SN.NOW, lan_ok=True, pool_map=pm)
+        ov["fleet"]["servers"] = fv["servers"]
+        ov["fleet"]["mine"] = fv["mine"]
+        opts = PO.manage_data(ov)
+        return ov, next(h for h in opts["hosts"] if h["id"] == "srv-h1")
 
-                src = collect.render_page("overview.html", ov_free)
-                js = (
-                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
-                    "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
-                    "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
-                    "const me={name:'boss',admin:true,entry:'lan',ops:true,scopes:['admin']};\n"
-                    "const mk=(ov)=>mkCtx(m[1], ov, {hash:'#/hosts/scm',filename:'overview.js',live:true,me});\n"
-                    "const wP=mk(p.ovPooled), wF=mk(p.ovFree), wB=mk(p.ovBusy);\n"
-                    "const stP=run(wP,'fleetDemoteState(\"srv-h1\")');\n"
-                    "const stF=run(wF,'fleetDemoteState(\"srv-h1\")');\n"
-                    "const stB=run(wB,'fleetDemoteState(\"srv-h1\")');\n"
-                    "const srvP=run(wP,'srvDrawer(\"srv-h1\")');\n"
-                    "const srvF=run(wF,'srvDrawer(\"srv-h1\")');\n"
-                    "const hostF=run(wF,'hostDrawer(\"srv-h1\")');\n"
-                    "console.log(JSON.stringify({\n"
-                    "  pooledMatch: !stP.canDemote && stP.poolId === 'shared' && srvP.includes('data-drw=\"#/pool/edit/shared\"'),\n"
-                    "  freeMatch: stF.canDemote === p.optFree.can_demote && srvF.includes('data-dem=\"ask\"') && hostF.includes('data-dem=\"ask\"'),\n"
-                    "  busyMatch: stB.canDemote === p.optBusy.can_demote && stB.why === p.optBusy.demote_why,\n"
-                    "}));\n"
-                )
-                proc = subprocess.run([NODE, "-e", js], input=json.dumps({
-                    "html": src, "ovPooled": ov_pooled, "ovFree": ov_free, "ovBusy": ov_busy,
-                    "optFree": opt_free, "optBusy": opt_busy,
-                }), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                res = json.loads(proc.stdout.strip())
-                for k, v in res.items():
-                    self.assertTrue(v, f"#901 上游集成断言失败 {k}: {res}")
+    def _assert_demote_controls(self, ov_pooled, ov_free, ov_busy, opt_free, opt_busy):
+        src = C.render_page("overview.html", ov_free)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const me={name:'boss',admin:true,entry:'lan',ops:true,scopes:['admin']};\n"
+            "const mk=(ov)=>mkCtx(m[1], ov, {hash:'#/hosts/scm',filename:'overview.js',live:true,me});\n"
+            "const wP=mk(p.ovPooled), wF=mk(p.ovFree), wB=mk(p.ovBusy);\n"
+            "const stP=run(wP,'fleetDemoteState(\"srv-h1\")');\n"
+            "const stF=run(wF,'fleetDemoteState(\"srv-h1\")');\n"
+            "const stB=run(wB,'fleetDemoteState(\"srv-h1\")');\n"
+            "const srvP=run(wP,'srvDrawer(\"srv-h1\")');\n"
+            "const srvF=run(wF,'srvDrawer(\"srv-h1\")');\n"
+            "const hostF=run(wF,'hostDrawer(\"srv-h1\")');\n"
+            "console.log(JSON.stringify({\n"
+            "  pooledMatch: !stP.canDemote && stP.poolId === 'shared' && srvP.includes('data-drw=\"#/pool/edit/shared\"'),\n"
+            "  freeMatch: stF.canDemote === p.optFree.can_demote && srvF.includes('data-dem=\"ask\"') && hostF.includes('data-dem=\"ask\"'),\n"
+            "  busyMatch: stB.canDemote === p.optBusy.can_demote && stB.why === p.optBusy.demote_why,\n"
+            "}));\n"
+        )
+        proc = self._run_node(js, {
+            "html": src, "ovPooled": ov_pooled, "ovFree": ov_free, "ovBusy": ov_busy,
+            "optFree": opt_free, "optBusy": opt_busy,
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"#901 上游集成断言失败 {k}: {res}")
 
     def test_promoted_scm_host_upstream_to_frontend_e2e(self):
         """#907 真实上游集成断言：经 pool.promote_fleet_server() + overview._host_entry() + fleetview.view() 产出真实快照喂给前端渲染器，
         验证升格入池 SCM 主机展示预备续租、worker 节与 renewAsk(affects/lossNote)，未入池他人机严格不误展。"""
-        from labmon import collect, config as CF, fleet as F, fleetview as FV, lease as LS, overview as O, pool as PO, state as ST
+        from labmon import config as CF, fleet as F, fleetview as FV, lease as LS, overview as O, pool as PO, state as ST
         from tests.pages import snapshots as SN
-        with tempfile.TemporaryDirectory() as td:
-            hf = Path(td) / "hosts.toml"
-            hf.write_text(
-                '[[hosts]]\nid = "mine1"\nlabel = "自用机"\nssh = "root@198.51.100.10"\nport = 15100\n'
-                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
-                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\nplatform_job = "ME"\nplatform_pool = "priv"\nlease_days = 10\n'
-                '[[hosts]]\nid = "h_legacy_plat"\nlabel = "显式平台异名升格机"\nssh = "root@198.51.100.25"\nport = 15005\n'
-                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
-                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\n'
-                '[fleet]\nplatform = "http://127.0.0.1:9/"\nplatform_user = "u"\nprivate_pools = ["priv"]\npublic_max = 4\nlease_days = 10\n'
-                '[[fleet.servers]]\nid = "fsrv_promo"\nholder = "AA"\njob = "AA"\nssh = "root@198.51.100.21"\nport = 15001\npool = "priv"\n'
-                'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n'
-                '[[fleet.servers]]\nid = "fsrv_legacy_plat"\nholder = "EE"\njob = "JOB_EE"\nssh = "root@198.51.100.25"\nport = 15005\npool = "priv"\n'
-                '[[fleet.servers]]\nid = "fsrv_plain"\nholder = "DD"\njob = "DD"\nssh = "root@198.51.100.24"\nport = 15004\npool = "pub"\n',
-                encoding="utf-8",
-            )
-            with mock.patch.dict(os.environ, {"LABMON_STATE": td, "LABMON_HOSTS": str(hf), "LABMON_LAN": "on"}):
-                with mock.patch.object(LS, "primary", return_value=True):
-                    PO.promote_fleet_server("fsrv_promo", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
-                active = {h["id"]: h for h in CF.active_hosts()}
-                now = SN.NOW
-                st_promo = {
-                    "t": now - 5,
-                    "info": {
-                        "started": now - 3600,
-                        "gpus": [{"i": 0, "name": "A100", "total": 80000, "used": 2000, "util": 0, "uuid": "GPU-0"}],
-                        "cpu_quota": 16, "nproc": 64,
-                        "mem": {"used": 4 * CF.GIB, "limit": 64 * CF.GIB},
-                    },
-                    "running": [
-                        {"name": "job_a", "project": "proj-a", "gpus": [0], "t0": now - 600},
-                        {"name": "job_b", "project": "proj-b", "gpus": [], "t0": now - 300},
-                    ],
-                    "waiting": [], "external": [], "queues": [],
-                    "local": {"jobs": [{"project": "proj-a", "job": "job_fatal", "heal": False, "bytes": 4096, "files": ["/tmp/f.bin"]}]},
-                }
-                entry_promo = O._host_entry(active["fsrv_promo"], {"status": st_promo, "clock": int(now)}, None, False, None, Path(td), now)
-                entry_promo.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
-                entry_legacy = O._host_entry(active["h_legacy_plat"], {"status": st_promo, "clock": int(now)}, None, False, None, Path(td), now)
-                entry_legacy.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
-                self.assertEqual((entry_legacy.get("platform") or {}).get("fleet_id"), "fsrv_legacy_plat")
-                ST.save_json(F.state_file("state.json"), {
-                    "fsrv_plain": {"last": now - 60, "started": now - 7200, "sample": {"t": now - 60, "state": "idle", "work": [], "gpus": [{"i": 0, "util": 0, "used": 100, "total": 80000}]}},
-                })
-                fv = FV.view([entry_promo, entry_legacy], t=now, cfg=F.conf())
-                ov = SN.overview()
-                ov["hosts"] = [entry_promo, entry_legacy]
-                ov["fleet"]["servers"] = fv["servers"]
-                ov["fleet"]["mine"] = fv["mine"]
-                ov["fleet"]["quota"] = fv["quota"]
-                ov["fleet"]["ops"]["op"] = {"active": True, "kind": "renew", "ids": ["fsrv_legacy_plat"], "label": "显式平台异名升格机", "steps": [{"name": "停旧作业", "state": "run"}]}
-                src = collect.render_page("overview.html", ov)
-                js = (
-                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
-                    "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
-                    "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
-                    "const w=mkCtx(m[1], payload.ov, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
-                    "const hp=run(w, 'hostPage(\"fsrv_promo\")');\n"
-                    "const hd=run(w, 'hostDrawer(\"fsrv_promo\")');\n"
-                    "const sd=run(w, 'srvDrawer(\"fsrv_promo\")');\n"
-                    "const ask=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_promo\",ack:false}; const s=renewAsk(srvById(\"fsrv_promo\")); POP=null; return s; })()');\n"
-                    "const legSrv=run(w, 'srvForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))?.id || null');\n"
-                    "const legOp=run(w, '!!renewOpForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))');\n"
-                    "const legBtns=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const b=renewBtns(D.hosts.find(e=>e.id===\"h_legacy_plat\")); D.fleet.ops.op=saved; return b; })()');\n"
-                    "const legHd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=hostDrawer(\"h_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
-                    "const legSd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=srvDrawer(\"fsrv_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
-                    "const plainSd=run(w, 'srvDrawer(\"fsrv_plain\")');\n"
-                    "const plainAsk=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_plain\",ack:false}; const s=renewAsk(srvById(\"fsrv_plain\")); POP=null; return s; })()');\n"
-                    "console.log(JSON.stringify({\n"
-                    "  hpReserve: hp.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
-                    "  hdReserve: hd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
-                    "  sdReserve: sd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
-                    "  sdWorker: sd.includes('<b>worker</b>'),\n"
-                    "  askWorker: ask.includes('等 ssh、拉起 worker'),\n"
-                    "  askAffects: ask.includes('管整台主机：'),\n"
-                    "  askLossHold: ask.includes('续租完先不恢复放行'),\n"
-                    "  legSrvOk: legSrv === 'fsrv_legacy_plat',\n"
-                    "  legOpOk: legOp === true,\n"
-                    "  legBtnsRenew: legBtns.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legBtns.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
-                    "  legHdRenew: legHd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"'),\n"
-                    "  legSdRenew: legSd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legSd.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
-                    "  plainNoReserve: !plainSd.includes('data-kind=\"reserve\"'),\n"
-                    "  plainNoWorker: !plainSd.includes('<b>worker</b>'),\n"
-                    "  plainKa: plainAsk.includes('ssh 上去开保活'),\n"
-                    "}));\n"
-                )
-                try:
-                    p = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "ov": ov}), capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
-                    self.assertEqual(p.returncode, 0, p.stderr)
-                    res = json.loads(p.stdout.strip())
-                    for k, v in res.items():
-                        self.assertTrue(v, f"#907 端到端断言失败 {k}: {res}")
-                finally:
-                    from labmon import store as _store
-                    _store.close_all()
+        hf = self.root / "hosts.toml"
+        hf.write_text(
+            '[[hosts]]\nid = "mine1"\nlabel = "自用机"\nssh = "root@198.51.100.10"\nport = 15100\n'
+            'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+            'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\nplatform_job = "ME"\nplatform_pool = "priv"\nlease_days = 10\n'
+            '[[hosts]]\nid = "h_legacy_plat"\nlabel = "显式平台异名升格机"\nssh = "root@198.51.100.25"\nport = 15005\n'
+            'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+            'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9/"\n'
+            '[fleet]\nplatform = "http://127.0.0.1:9/"\nplatform_user = "u"\nprivate_pools = ["priv"]\npublic_max = 4\nlease_days = 10\n'
+            '[[fleet.servers]]\nid = "fsrv_promo"\nholder = "AA"\njob = "AA"\nssh = "root@198.51.100.21"\nport = 15001\npool = "priv"\n'
+            'worker_home = "/data/lab/labmon"\nka_bin = "/data/lab/ka/bin"\n'
+            '[[fleet.servers]]\nid = "fsrv_legacy_plat"\nholder = "EE"\njob = "JOB_EE"\nssh = "root@198.51.100.25"\nport = 15005\npool = "priv"\n'
+            '[[fleet.servers]]\nid = "fsrv_plain"\nholder = "DD"\njob = "DD"\nssh = "root@198.51.100.24"\nport = 15004\npool = "pub"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(LS, "primary", return_value=True):
+            PO.promote_fleet_server("fsrv_promo", confirmed=True, by="boss", snap={"hosts": [], "regs": []})
+        active = {h["id"]: h for h in CF.active_hosts()}
+        now = SN.NOW
+        st_promo = {
+            "t": now - 5,
+            "info": {
+                "started": now - 3600,
+                "gpus": [{"i": 0, "name": "A100", "total": 80000, "used": 2000, "util": 0, "uuid": "GPU-0"}],
+                "cpu_quota": 16, "nproc": 64,
+                "mem": {"used": 4 * CF.GIB, "limit": 64 * CF.GIB},
+            },
+            "running": [
+                {"name": "job_a", "project": "proj-a", "gpus": [0], "t0": now - 600},
+                {"name": "job_b", "project": "proj-b", "gpus": [], "t0": now - 300},
+            ],
+            "waiting": [], "external": [], "queues": [],
+            "local": {"jobs": [{"project": "proj-a", "job": "job_fatal", "heal": False, "bytes": 4096, "files": ["/tmp/f.bin"]}]},
+        }
+        entry_promo = O._host_entry(active["fsrv_promo"], {"status": st_promo, "clock": int(now)}, None, False, None, self.root / "state", now)
+        entry_promo.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
+        entry_legacy = O._host_entry(active["h_legacy_plat"], {"status": st_promo, "clock": int(now)}, None, False, None, self.root / "state", now)
+        entry_legacy.update(worker_up=True, age=5.0, health={"state": "ok", "fails": 0, "since": None, "why": None}, lease_end=now + 8 * 86400)
+        self.assertEqual((entry_legacy.get("platform") or {}).get("fleet_id"), "fsrv_legacy_plat")
+        ST.save_json(F.state_file("state.json"), {
+            "fsrv_plain": {"last": now - 60, "started": now - 7200, "sample": {"t": now - 60, "state": "idle", "work": [], "gpus": [{"i": 0, "util": 0, "used": 100, "total": 80000}]}},
+        })
+        fv = FV.view([entry_promo, entry_legacy], t=now, cfg=F.conf())
+        ov = SN.overview()
+        ov["hosts"] = [entry_promo, entry_legacy]
+        ov["fleet"]["servers"] = fv["servers"]
+        ov["fleet"]["mine"] = fv["mine"]
+        ov["fleet"]["quota"] = fv["quota"]
+        ov["fleet"]["ops"]["op"] = {"active": True, "kind": "renew", "ids": ["fsrv_legacy_plat"], "label": "显式平台异名升格机", "steps": [{"name": "停旧作业", "state": "run"}]}
+        self._assert_promoted_scm_controls(ov)
+
+    def _assert_promoted_scm_controls(self, ov):
+        src = C.render_page("overview.html", ov)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const payload=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=payload.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const w=mkCtx(m[1], payload.ov, {hash: '#/hosts/scm', filename: 'overview.js', live: true, me: {name: 'boss', admin: true, entry: 'lan', ops: true}});\n"
+            "const hp=run(w, 'hostPage(\"fsrv_promo\")');\n"
+            "const hd=run(w, 'hostDrawer(\"fsrv_promo\")');\n"
+            "const sd=run(w, 'srvDrawer(\"fsrv_promo\")');\n"
+            "const ask=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_promo\",ack:false}; const s=renewAsk(srvById(\"fsrv_promo\")); POP=null; return s; })()');\n"
+            "const legSrv=run(w, 'srvForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))?.id || null');\n"
+            "const legOp=run(w, '!!renewOpForHost(D.hosts.find(e=>e.id===\"h_legacy_plat\"))');\n"
+            "const legBtns=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const b=renewBtns(D.hosts.find(e=>e.id===\"h_legacy_plat\")); D.fleet.ops.op=saved; return b; })()');\n"
+            "const legHd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=hostDrawer(\"h_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
+            "const legSd=run(w, '(() => { const saved=D.fleet.ops.op; D.fleet.ops.op=null; const s=srvDrawer(\"fsrv_legacy_plat\"); D.fleet.ops.op=saved; return s; })()');\n"
+            "const plainSd=run(w, 'srvDrawer(\"fsrv_plain\")');\n"
+            "const plainAsk=run(w, '(() => { POP={k:\"renew\",id:\"fsrv_plain\",ack:false}; const s=renewAsk(srvById(\"fsrv_plain\")); POP=null; return s; })()');\n"
+            "console.log(JSON.stringify({\n"
+            "  hpReserve: hp.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+            "  hdReserve: hd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+            "  sdReserve: sd.includes('data-kind=\"reserve\" data-id=\"fsrv_promo\"'),\n"
+            "  sdWorker: sd.includes('<b>worker</b>'),\n"
+            "  askWorker: ask.includes('等 ssh、拉起 worker'),\n"
+            "  askAffects: ask.includes('管整台主机：'),\n"
+            "  askLossHold: ask.includes('续租完先不恢复放行'),\n"
+            "  legSrvOk: legSrv === 'fsrv_legacy_plat',\n"
+            "  legOpOk: legOp === true,\n"
+            "  legBtnsRenew: legBtns.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legBtns.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
+            "  legHdRenew: legHd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"'),\n"
+            "  legSdRenew: legSd.includes('data-fop=\"renewone\" data-id=\"fsrv_legacy_plat\"') && legSd.includes('data-kind=\"reserve\" data-id=\"h_legacy_plat\"'),\n"
+            "  plainNoReserve: !plainSd.includes('data-kind=\"reserve\"'),\n"
+            "  plainNoWorker: !plainSd.includes('<b>worker</b>'),\n"
+            "  plainKa: plainAsk.includes('ssh 上去开保活'),\n"
+            "}));\n"
+        )
+        p = self._run_node(js, {"html": src, "ov": ov})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout.strip())
+        for k, v in res.items():
+            self.assertTrue(v, f"#907 端到端断言失败 {k}: {res}")
 
     def test_pool_graceful_autorenew_upstream_to_frontend_e2e(self):
         """#908 真实上游端到端集成断言：由真实 hosts.toml + renew.check + fleetops.view + users._clean_host 双序投影喂给前端渲染器，
         验证软截止控流、排空中等待在跑完、算力池优雅续租开关与普通用户脱敏零泄露。"""
-        from labmon import collect, config as CF, fleet as F, fleetops as FO, overview as O, renew as R, users as U
+        from labmon import fleet as F, fleetops as FO, renew as R, users as U
         from tests.pages import snapshots as SN
-        with tempfile.TemporaryDirectory() as d:
-            hp = Path(d) / "hosts.toml"
-            st_dir = Path(d) / "state"
-            now = 1_800_000_000.0
-            end = now + 8 * 3600
-            hp.write_text(
-                '[[hosts]]\n'
-                'id = "m1"\nlabel = "池自用1"\nssh = "root@198.51.100.11"\nport = 15101\n'
-                'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
-                'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
-                'platform_job = "ME1"\nplatform_pool = "priv"\nlease_days = 7\n\n'
-                '[pools.p_main]\nlabel = "共有算力池"\nhosts = ["m1"]\nmembers = ["alice"]\n\n'
-                '[fleet]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
-                'private_pools = ["priv"]\nlease_days = 7\n',
-                encoding="utf-8",
-            )
-            env = {
-                "LABMON_HOSTS": str(hp),
-                "LABMON_STATE": str(st_dir),
-                "LABMON_NO_NOTIFY": "1",
-                "LABMON_NO_KEYCHAIN": "1",
-                "LABMON_LAN": "on",
-            }
-            with mock.patch.dict(os.environ, env):
-                hcfg = {h["id"]: h for h in CF.active_hosts()}
-                st_m1 = {
-                    "t": now,
-                    "running": [{"name": "secret_long_run", "project": "proj_adm", "pid": 1001, "gpus": [0],
-                                 "prog": {"eta_ts": end - 1800}, "stop": "boundary"}],
-                    "waiting": [], "overrides": [], "external": [], "queues": [],
-                    "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "total": 24000, "used": 12000, "util": 50},
-                                      {"i": 1, "uuid": "GPU-1", "total": 24000, "used": 0, "util": 0}],
-                             "mem": {"used": 8, "limit": 64}, "cpu_used": 2, "cpu_quota": 16},
-                }
-                e_m1 = O._host_entry(hcfg["m1"], {"status": st_m1, "clock": int(now)}, None, False, None, Path(d), now)
-                e_m1.update(worker_up=True, age=5.0, lease_end=end, pool_id="p_main", pool_label="共有算力池")
-                R.check([e_m1], hcfg, now, ovr=lambda *a, **kw: 0)
-                self.assertEqual(e_m1["renew"]["stage"], "deadline")
-                # 双序隐私脱敏：先普通用户再管理员，确保绝不原地污染 raw
-                usr_h = U._clean_host(e_m1, {"proj_alice"}, admin=False)
-                adm_h = U._clean_host(e_m1, {"proj_adm"}, admin=True)
-                self.assertNotIn("secret_long_run", json.dumps(usr_h["renew"], ensure_ascii=False))
-                self.assertIn("secret_long_run", adm_h["renew"]["why"])
 
-                ops_view = FO.view(F.conf(), hosts=[e_m1], t=now)
-                self.assertTrue(ops_view["auto_renew"]["pool_enabled"])
-                self.assertTrue(ops_view["auto_renew"]["any_enabled"])
-                self.assertTrue(ops_view["auto_renew"]["enabled_by_id"].get("m1"))
-                self.assertEqual(ops_view["auto_renew"]["drain_h"], 2)
-                self.assertEqual(ops_view["auto_renew"]["grace_stop_min"], 40)
+        now = 1_800_000_000.0
+        end = now + 8 * 3600
+        hcfg, e_m1 = self._pool_host_with_running_job(now, end)
+        R.check([e_m1], hcfg, now, ovr=lambda *a, **kw: 0)
+        self.assertEqual(e_m1["renew"]["stage"], "deadline")
+        # 双序隐私脱敏：先普通用户再管理员，确保绝不原地污染 raw
+        usr_h = U._clean_host(e_m1, {"proj_alice"}, admin=False)
+        adm_h = U._clean_host(e_m1, {"proj_adm"}, admin=True)
+        self.assertNotIn("secret_long_run", json.dumps(usr_h["renew"], ensure_ascii=False))
+        self.assertIn("secret_long_run", adm_h["renew"]["why"])
 
-                ov_adm = SN.overview()
-                ov_adm["generated"] = now
-                ov_adm["lan"] = {"ok": True}
-                ov_adm["hosts"] = [adm_h]
-                ov_adm["fleet"]["servers"] = []
-                ov_adm["fleet"]["mine"] = [{"id": "m1", "label": "池自用1", "holder": "ME", "ssh": "root@198.51.100.11",
-                                            "port": 15101, "pool": "priv", "job": "ME1", "mine": True,
-                                            "lease_end": end, "state": "job", "sample": {"gpus": []}, "guard": {"status": "worker"}}]
-                ov_adm["fleet"]["ops"] = ops_view
-                ov_adm["pool"] = {"pools": [{"id": "p_main", "host_id": "pool:p_main", "label": "共有算力池", "exclusive": True,
-                                             "auto_renew": None, "members": ["alice"], "shares": [], "online": 1, "total": 1,
-                                             "gpus": 2, "free_gpus": 1, "running": 1, "queued": 0, "queue": {"lists": 0, "backlog": 0, "items": []},
-                                             "hosts": [{"id": "m1", "label": "池自用1", "online": True, "returned": False, "gpus": 2, "free_gpus": 1}]}]}
-                ov_usr = {**ov_adm, "hosts": [usr_h], "fleet": None}
-                src = collect.render_page("overview.html", ov_adm)
-                js = (
-                    "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
-                    "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
-                    "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
-                    "const wa=mkCtx(m[1], p.adm, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'boss', admin:true, entry:'lan', ops:true, lan:true}});\n"
-                    "const poolAdm=run(wa, 'poolPage()');\n"
-                    "const autoAdm=run(wa, 'autoOpsDrawer()');\n"
-                    "const wu=mkCtx(m[1], p.usr, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'alice', admin:false, entry:'lan', ops:false, lan:true}});\n"
-                    "const poolUsr=run(wu, 'poolPage()');\n"
-                    "console.log(JSON.stringify({\n"
-                    "  admStage: poolAdm.includes('软截止控流'),\n"
-                    "  admSwitch: autoAdm.includes('算力池优雅自动续租（默认开启）') && autoAdm.includes('data-acsw=\"pool_auto_renew\"'),\n"
-                    "  usrStage: poolUsr.includes('软截止控流'),\n"
-                    "  usrNoSecret: !poolUsr.includes('secret_long_run'),\n"
-                    "}));\n"
-                )
-                r = subprocess.run([NODE, "-e", js], input=json.dumps({"html": src, "adm": ov_adm, "usr": ov_usr}),
-                                   capture_output=True, text=True, cwd=ROOT)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                out = json.loads(r.stdout.strip())
-                for k, v in out.items():
-                    self.assertTrue(v, f"#908 端到端断言失败 {k}: {out}")
+        ops_view = FO.view(F.conf(), hosts=[e_m1], t=now)
+        self.assertTrue(ops_view["auto_renew"]["pool_enabled"])
+        self.assertTrue(ops_view["auto_renew"]["any_enabled"])
+        self.assertTrue(ops_view["auto_renew"]["enabled_by_id"].get("m1"))
+        self.assertEqual(ops_view["auto_renew"]["drain_h"], 2)
+        self.assertEqual(ops_view["auto_renew"]["grace_stop_min"], 40)
+
+        ov_adm = SN.overview()
+        ov_adm["generated"] = now
+        ov_adm["lan"] = {"ok": True}
+        ov_adm["hosts"] = [adm_h]
+        ov_adm["fleet"]["servers"] = []
+        ov_adm["fleet"]["mine"] = [{"id": "m1", "label": "池自用1", "holder": "ME", "ssh": "root@198.51.100.11",
+                                    "port": 15101, "pool": "priv", "job": "ME1", "mine": True,
+                                    "lease_end": end, "state": "job", "sample": {"gpus": []}, "guard": {"status": "worker"}}]
+        ov_adm["fleet"]["ops"] = ops_view
+        ov_adm["pool"] = {"pools": [{"id": "p_main", "host_id": "pool:p_main", "label": "共有算力池", "exclusive": True,
+                                     "auto_renew": None, "members": ["alice"], "shares": [], "online": 1, "total": 1,
+                                     "gpus": 2, "free_gpus": 1, "running": 1, "queued": 0, "queue": {"lists": 0, "backlog": 0, "items": []},
+                                     "hosts": [{"id": "m1", "label": "池自用1", "online": True, "returned": False, "gpus": 2, "free_gpus": 1}]}]}
+        ov_usr = {**ov_adm, "hosts": [usr_h], "fleet": None}
+        self._assert_pool_autorenew_views(ov_adm, ov_usr)
+
+    def _pool_host_with_running_job(self, now, end):
+        from labmon import config as CF, overview as O
+
+        hp = self.root / "hosts.toml"
+        hp.write_text(
+            '[[hosts]]\n'
+            'id = "m1"\nlabel = "池自用1"\nssh = "root@198.51.100.11"\nport = 15101\n'
+            'worker_home = "/data/lab/labmon"\ndata_root = "/data/lab"\nka_bin = "/data/lab/ka/bin"\n'
+            'shared = ["/data/lab"]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
+            'platform_job = "ME1"\nplatform_pool = "priv"\nlease_days = 7\n\n'
+            '[pools.p_main]\nlabel = "共有算力池"\nhosts = ["m1"]\nmembers = ["alice"]\n\n'
+            '[fleet]\nplatform = "http://127.0.0.1:9"\nplatform_user = "u"\n'
+            'private_pools = ["priv"]\nlease_days = 7\n',
+            encoding="utf-8",
+        )
+        hcfg = {h["id"]: h for h in CF.active_hosts()}
+        st_m1 = {
+            "t": now,
+            "running": [{"name": "secret_long_run", "project": "proj_adm", "pid": 1001, "gpus": [0],
+                         "prog": {"eta_ts": end - 1800}, "stop": "boundary"}],
+            "waiting": [], "overrides": [], "external": [], "queues": [],
+            "info": {"gpus": [{"i": 0, "uuid": "GPU-0", "total": 24000, "used": 12000, "util": 50},
+                              {"i": 1, "uuid": "GPU-1", "total": 24000, "used": 0, "util": 0}],
+                     "mem": {"used": 8, "limit": 64}, "cpu_used": 2, "cpu_quota": 16},
+        }
+        e_m1 = O._host_entry(hcfg["m1"], {"status": st_m1, "clock": int(now)}, None, False, None, self.root, now)
+        e_m1.update(worker_up=True, age=5.0, lease_end=end, pool_id="p_main", pool_label="共有算力池")
+        return hcfg, e_m1
+
+    def _assert_pool_autorenew_views(self, ov_adm, ov_usr):
+        src = C.render_page("overview.html", ov_adm)
+        js = (
+            "const fs=require('fs'), {mkCtx, run}=require('./tests/pages/dom.js');\n"
+            "const p=JSON.parse(fs.readFileSync(0,'utf8'));\n"
+            "const m=p.html.match(/<script>([\\s\\S]*)<\\/script>/);\n"
+            "const wa=mkCtx(m[1], p.adm, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'boss', admin:true, entry:'lan', ops:true, lan:true}});\n"
+            "const poolAdm=run(wa, 'poolPage()');\n"
+            "const autoAdm=run(wa, 'autoOpsDrawer()');\n"
+            "const wu=mkCtx(m[1], p.usr, {hash:'#/pool', filename:'overview.js', live:true, me:{name:'alice', admin:false, entry:'lan', ops:false, lan:true}});\n"
+            "const poolUsr=run(wu, 'poolPage()');\n"
+            "console.log(JSON.stringify({\n"
+            "  admStage: poolAdm.includes('软截止控流'),\n"
+            "  admSwitch: autoAdm.includes('算力池优雅自动续租（默认开启）') && autoAdm.includes('data-acsw=\"pool_auto_renew\"'),\n"
+            "  usrStage: poolUsr.includes('软截止控流'),\n"
+            "  usrNoSecret: !poolUsr.includes('secret_long_run'),\n"
+            "}));\n"
+        )
+        r = self._run_node(js, {"html": src, "adm": ov_adm, "usr": ov_usr})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout.strip())
+        for k, v in out.items():
+            self.assertTrue(v, f"#908 端到端断言失败 {k}: {out}")
 
     def test_plan_cols_adaptive_contract(self):
         """#937 静态结构契约：计划项 .grow 与运行中数字列自适应不写死窄像素列。"""
@@ -1203,8 +1201,11 @@ pool = "pool-pub"
         print(f"\n[test_pages] elapsed={self.elapsed:.2f}s", file=sys.stderr)
 
 
-class PreviewTest(unittest.TestCase):
+class PreviewTest(SmallTest):
     """离线预览（tests/pages/preview.py）：快照改名后它不会悄悄坏掉；退出时删掉自己的临时目录。不需要 node。"""
+
+    def setUp(self):
+        isolated(self, lan="on")
 
     def test_build_writes_pages_and_json(self):
         for kind in preview.KINDS:

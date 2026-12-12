@@ -8,7 +8,6 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 import unittest
@@ -16,14 +15,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixtures import NO_HOSTS, board, make_token, post_req, register  # noqa: E402
+from fixtures import NO_HOSTS, board, isolated, make_token, post_req, register  # noqa: E402
 from test_fleetops import FleetPlat, PRIV, cfg as plat_fleet_cfg  # noqa: E402
-from labmon import serve as SV  # noqa: E402
-
-os.environ["LABMON_LAN"] = "on"
-os.environ["LABMON_HOSTS"] = NO_HOSTS
-os.environ["LABMON_NO_NOTIFY"] = "1"
-os.environ["LABMON_NO_KEYCHAIN"] = "1"
+from tests.sizes import MediumTest  # noqa: E402
 
 from labmon import fleet as F  # noqa: E402
 from labmon import fleetops as FO  # noqa: E402
@@ -31,6 +25,7 @@ from labmon import lease as LS  # noqa: E402
 from labmon import platform as P  # noqa: E402
 from labmon import projects as PJ  # noqa: E402
 from labmon import renew as R  # noqa: E402
+from labmon import serve as SV  # noqa: E402
 from labmon import users as U  # noqa: E402
 from labmon import waits as WT  # noqa: E402
 from labmon.records import records  # noqa: E402
@@ -55,24 +50,13 @@ def _jwt_with_exp(exp: float) -> str:
     return f"{hdr}.{pay}.sig"
 
 
-class AutoRenewTest(unittest.TestCase):
+class AutoRenewTest(MediumTest):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.d = Path(self.tmp.name).resolve()
+        self.d = isolated(self, lan="on", hosts_toml=NO_HOSTS).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {"LABMON_SECRETS": str(self.d / "secrets")}))
         self.plat = FleetPlat(lag=0)
-        self.addCleanup(self.plat.srv.shutdown)
         self.addCleanup(self.plat.srv.server_close)
-        self.addCleanup(self.tmp.cleanup)
-        self.env = mock.patch.dict(os.environ, {
-            "LABMON_STATE": str(self.d / "state"),
-            "LABMON_SECRETS": str(self.d / "secrets"),
-            "LABMON_HOSTS": NO_HOSTS,
-            "LABMON_LAN": "on",
-            "LABMON_NO_NOTIFY": "1",
-            "LABMON_NO_KEYCHAIN": "1",
-        })
-        self.env.start()
-        self.addCleanup(self.env.stop)
+        self.addCleanup(self.plat.srv.shutdown)
         FO.SESS.update(cli=None, at=None, user=None, tried=True)
         self.addCleanup(lambda: FO.SESS.update(cli=None, at=None, user=None, tried=False))
 
@@ -242,6 +226,9 @@ class AutoRenewTest(unittest.TestCase):
         self.assertIn("临期主机：", m5[0])
         self.assertIn("重新连接", m5[0])
 
+        self._assert_notices_without_session(now, cfg_plain, cfg_rec)
+
+    def _assert_notices_without_session(self, now, cfg_plain, cfg_rec):
         # 6. none（从未登录）：未开自动化即使有临期主机仍静默；开 auto_recover 无临期主机即推并去重
         FO.SESS.update(cli=None, at=None, user=None, tried=True)
         F.edit_state("session_probe.json", lambda d: d.clear())
@@ -275,7 +262,6 @@ class AutoRenewTest(unittest.TestCase):
             P.set_secret("platform", "u", "pw")
             self._set_fleet_state("s1", lease_end=time.time() + 12 * 3600)
             srv = board(self, scopes=("admin",))
-            import threading
             pub = SV.Listener(("127.0.0.1", 0), srv)
             threading.Thread(target=pub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
             self.addCleanup(pub.server_close)
@@ -672,6 +658,9 @@ class AutoRenewTest(unittest.TestCase):
             FO.auto_renew_tick(cfg_on, hosts=[mine_host, borrow_host], t=now + 60, start_fn=lambda *a, **kw: called.append(kw))
             self.assertEqual(called, [])
 
+        self._assert_lw_recheck(mine_slot, other_slot, borrow_slot, lw_big)
+
+    def _assert_lw_recheck(self, mine_slot, other_slot, borrow_slot, lw_big):
         # 3. _need_ack 现场复核硬安全边界：
         #    - 自用机空闲 + lw_big + ignore_lw=True → 放行
         FO._need_ack("renew", mine_slot, "keepalive", "", ack=[], tail="哪台都没动", lw=lw_big, ignore_lw=True)
@@ -757,41 +746,43 @@ class AutoRenewTest(unittest.TestCase):
             self.assertTrue(any("本期不续" in m for m in msgs))
 
             # 校验 run_renew(auto_mode="force") 完成后同样遵守：已入池 a 不推 aa_user，未入池管理员 b 不重推 boss，未入池普通 c 推 cc_user
-            pushed = []
-            def fake_notify(ms, force=False, to=None, cat=None):
-                pushed.append((ms, to, cat))
-            def run_force(sid):
-                pushed.clear()
-                with mock.patch.object(FO, "notify", side_effect=fake_notify):
-                    FO.start("renew", cfg, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
-                             ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None),
-                             probe_mine=lambda x, **k: ("idle", ""),
-                             ssh_fn=lambda *a, **k: (0, "ok", ""),
-                             forget_fn=lambda s: None,
-                             start_worker=lambda hid: (0, "ok"), ovr=lambda *a, **k: (0, ""),
-                             auto_mode="force", auto_end=round(end))
-                    # 等操作线程本身退出，而不是等 op.json 的 active 变 False：r.done() 先清 active，
-                    # 线程随后才发收尾的 fleet_ops 通知，只看 active 会在通知发出前就断言（#615）。
-                    for th in threading.enumerate():
-                        if th.name == "fleet-renew":
-                            th.join(10)
-                self.assertFalse(FO.op().get("active"))
-                self.assertIsNone(FO.op().get("error"), FO.op())
-
-            run_force("a")
+            pushed = self._run_force(cfg, end, "a")
             # a 已入池：只有 1 条管理员 fleet_ops 通知，没有推给 aa_user 的定向通知
             self.assertFalse(any(to for _, to, _ in pushed), pushed)
             self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
 
-            run_force("b")
+            pushed = self._run_force(cfg, end, "b")
             # b 未入池但持有人 boss 本身是管理员：同样只推 1 条管理员通知，不重复定向推 boss
             self.assertFalse(any(to for _, to, _ in pushed), pushed)
             self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
 
-            run_force("c")
+            pushed = self._run_force(cfg, end, "c")
             # c 未入池且持有人为普通成员 cc_user：管理员收到 1 条 fleet_ops，cc_user 收到 1 条 host_lease
             self.assertEqual([to for _, to, cat in pushed if to], [["cc_user"]])
             self.assertEqual(sum(1 for _, to, cat in pushed if to is None and cat == "fleet_ops"), 1)
+
+    def _run_force(self, cfg, end, sid):
+        pushed = []
+
+        def fake_notify(ms, force=False, to=None, cat=None):
+            pushed.append((ms, to, cat))
+
+        with mock.patch.object(FO, "notify", side_effect=fake_notify):
+            FO.start("renew", cfg, ids=[sid], ack=[sid], pace=0, poll=0.01, wait_s=5,
+                     ssh_poll=0.01, ssh_wait_s=5, probe=lambda x: ("idle", None),
+                     probe_mine=lambda x, **k: ("idle", ""),
+                     ssh_fn=lambda *a, **k: (0, "ok", ""),
+                     forget_fn=lambda s: None,
+                     start_worker=lambda hid: (0, "ok"), ovr=lambda *a, **k: (0, ""),
+                     auto_mode="force", auto_end=round(end))
+            # 等操作线程本身退出，而不是等 op.json 的 active 变 False：r.done() 先清 active，
+            # 线程随后才发收尾的 fleet_ops 通知，只看 active 会在通知发出前就断言（#615）。
+            for th in threading.enumerate():
+                if th.name == "fleet-renew":
+                    th.join(10)
+        self.assertFalse(FO.op().get("active"))
+        self.assertIsNone(FO.op().get("error"), FO.op())
+        return pushed
 
 
 if __name__ == "__main__":
